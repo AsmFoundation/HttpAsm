@@ -856,6 +856,12 @@ HTTPASM_TLS_SERVER_GROUP_ORDER  equ 4       ; our first group the client support
                                             ; of a HelloRetryRequest (default: the first one the
                                             ; client sent a share for, no round trip)
 
+; httpasm_tls13_client_config.flags (a bit of its own: a server's flags given to a client are
+; refused, not read as something else)
+HTTPASM_TLS_CLIENT_POST_AUTH    equ 8       ; offer post_handshake_auth (4.3.6): a server's later
+                                            ; CertificateRequest is answered with our certificate
+                                            ; (or declined without one)
+
 ; httpasm_tls13_event.kind
 HTTPASM_TLS_EVENT_NONE          equ 0       ; the record was taken; nothing for the caller (output may wait)
 HTTPASM_TLS_EVENT_CONNECTED     equ 1       ; the handshake completed
@@ -889,6 +895,33 @@ struc httpasm_tls13_server_config
     .reserved:          resq 4
 endstruc
 
+; httpasm_tls13_client_config: a client's settings, shared by its connections and read-only while
+; they run (152 octets, struct size id 34). Every field up to .memory sits where the server
+; configuration's does and means the same for a client (the engine's shared routines read
+; either: the random source, the key, the lists, max_message, the Certificate message, the sizes;
+; tls/config.asm asserts the offsets); .share_count takes the server's reserved space.
+struc httpasm_tls13_client_config
+    .key:               resq 1      ; in: our key for client authentication, or 0 (a request is
+                                    ; then declined: an empty Certificate, 4.5.1-3#2)
+    .random:            resq 1      ; in: int (*)(void *context, uint8_t *out, size_t length): 0 = filled
+    .random_context:    resq 1      ; in: the callback's first argument
+    .groups:            resw HTTPASM_TLS_GROUPS_MAX     ; in: NamedGroups, our order (supported_groups)
+    .group_count:       resd 1      ; in: 0 = the library's order
+    .suites:            resw 4      ; in: cipher suites, our order
+    .suite_count:       resd 1      ; in: 0 = the library's order
+    .flags:             resd 1      ; in: HTTPASM_TLS_CLIENT_POST_AUTH
+    .max_message:       resd 1      ; in: the largest handshake message gathered (0: the default)
+    .certificate:       resq 1      ; out: our Certificate message (a key and a chain given), or 0
+    .certificate_length: resq 1     ; out
+    .schemes:           resq 1      ; out: HTTPASM_TLS_SCHEME_BIT_* of the schemes our key makes (0: no key)
+    .output_min:        resq 1      ; out: the output span a connection needs at least
+    .memory:            resq 1      ; out: a connection's memory: 2 .max_message + .output_min
+    .share_count:       resd 1      ; in: key shares in the first ClientHello, for the list's
+                                    ; first groups (1 to TE_SHARES_MAX; 0: two, or one with one group)
+    .reserved0:         resd 1
+    .reserved:          resq 3
+endstruc
+
 ; httpasm_tls13_event: what httpasm_tls13_receive reports (32 octets, struct size id 32).
 struc httpasm_tls13_event
     .kind:              resd 1      ; HTTPASM_TLS_EVENT_*
@@ -899,9 +932,10 @@ struc httpasm_tls13_event
     .reserved:          resd 1
 endstruc
 
-; httpasm_tls13_connection: one connection's state (3008 octets, struct size id 33), in the
+; httpasm_tls13_connection: one connection's state (3040 octets, struct size id 33), in the
 ; caller's memory; opaque to callers (the C header gives its size only). Its secrets and keys
-; are secret: wipe it when done (httpasm_tls13_wipe).
+; are secret: wipe it when done (httpasm_tls13_wipe). The same fields serve both roles; where a
+; client uses one differently, its comment says so (the client's: 4d).
 struc httpasm_tls13_connection
     .config:            resq 1      ; the configuration
     .state:             resd 1      ; TS_* (tls/engine.asm)
@@ -916,7 +950,9 @@ struc httpasm_tls13_connection
     .session_id_length: resb 1
     .reserved0:         resb 1
     .peer_limit:        resw 1      ; the peer's record_size_limit (RFC 8449), 2^14 + 1 at most; 0: none
-    .reserved1:         resb 4
+    .own_scheme:        resw 1      ; the client's: its CertificateVerify's scheme, chosen when the
+                                    ; server's CertificateRequest came (0: it declines)
+    .reserved1:         resb 2
     .session_id:        resb 32     ; the client's legacy_session_id (echoed; the second hello repeats it)
     .skipped:           resq 1      ; octets of rejected early data dropped (4.3.10)
     .message:           resq 1      ; the reassembly span: its start
@@ -927,11 +963,14 @@ struc httpasm_tls13_connection
     .output_start:      resq 1      ; the first octet the caller has not taken
     .output_end:        resq 1      ; the end of what is queued
     .transcript:        resb httpasm_sha512_ctx_size    ; the running transcript hash (a SHA-256
-                                    ; context in its first octets under a SHA-256 suite)
+                                    ; context in its first octets under a SHA-256 suite; the
+                                    ; client's runs SHA-256 here and SHA-384 in .auth_base over its
+                                    ; first hello, until the ServerHello names the suite)
     .secret:            resb 48     ; the handshake secret, then the master secret
     .client_handshake:  resb 48     ; client_handshake_traffic_secret (its Finished's key)
     .client_secret:     resb 48     ; the client's application traffic secret (the current one)
-    .server_secret:     resb 48     ; the server's
+    .server_secret:     resb 48     ; the server's (the client keeps server_handshake_traffic_
+                                    ; secret here until the server's Finished, which it verifies)
     .exporter:          resb 48     ; exporter_master_secret
     .resumption:        resb 48     ; resumption_master_secret
     .flight:            resq 1      ; a flight's open record: its content's octets so far, past
@@ -939,17 +978,23 @@ struc httpasm_tls13_connection
     .read:              resb httpasm_tls13_record_key_size  ; the peer's records
     .write:             resb httpasm_tls13_record_key_size  ; ours
     ; client authentication (4c4), after the keys so their offsets and alignment stay
-    .peer:              resq 1      ; the peer-chain span (client authentication configured), or 0
+    .peer:              resq 1      ; the peer-chain span (client authentication configured, and
+                                    ; always a client's), or 0; a client's holds its shares'
+                                    ; private parts there until the ServerHello
     .peer_capacity:     resq 1      ; its size (the configuration's max_message)
-    .peer_length:       resq 1      ; the client's certificate_list's octets kept there
-    .peer_count:        resd 1      ; its entries (TF_PEER_CHAIN: the client's Certificate came)
+    .peer_length:       resq 1      ; the peer's certificate_list's octets kept there
+    .peer_count:        resd 1      ; its entries (TF_PEER_CHAIN: the peer's Certificate came)
     ; post-handshake authentication (4c5, 4.7.2): one request outstanding at most
     .auth_state:        resd 1      ; TA_* (tls/engine.inc): none, or which of the client's
                                     ; Certificate, CertificateVerify, Finished comes next
     .auth_context:      resb 16     ; the request's certificate_request_context (random)
     .auth_base:         resb httpasm_sha512_ctx_size    ; the transcript through the client's
                                     ; Finished, kept while an exchange adds its messages to
-                                    ; .transcript (each exchange's starts there, 4.4)
+                                    ; .transcript (each exchange's starts there, 4.4; a client
+                                    ; uses it so for its answers, and for its first hello's
+                                    ; SHA-384 transcript before the ServerHello)
+    ; the client (4d)
+    .client_random:     resb 32     ; our ClientHello's random, which the second hello repeats
 endstruc
 
 ; -----------------------------------------------------------------------------

@@ -14,8 +14,11 @@
 %ifndef HTTPASM_TLS_ENGINE_INC
 %define HTTPASM_TLS_ENGINE_INC
 
-; httpasm_tls13_connection.state: the server's places in RFC 9846 Appendix A.2 (the client's,
-; 4d, will follow from 16). START and WAIT_CH2 read plaintext records, the others protected ones.
+; httpasm_tls13_connection.state: the server's places in RFC 9846 Appendix A.2, then the
+; client's of Appendix A.1 from 16, so that a state names its role; CONNECTED and FAILED are both
+; roles'. The server's START and WAIT_CH2 and the client's WAIT_SH read plaintext records, the
+; others protected ones. Only CONNECTED and FAILED may be compared as ordered (nothing above
+; FAILED is the server's: the engine tests equality against the shared states).
 TS_START            equ 0       ; waiting for the ClientHello
 TS_WAIT_CH2         equ 1       ; a HelloRetryRequest sent: waiting for the second ClientHello
 TS_WAIT_CERT        equ 2       ; a CertificateRequest sent: the client's Certificate (4c4)
@@ -23,6 +26,13 @@ TS_WAIT_CV          equ 3       ; its CertificateVerify (4c4)
 TS_WAIT_FINISHED    equ 4       ; the client's Finished
 TS_CONNECTED        equ 5       ; the handshake completed
 TS_FAILED           equ 6       ; ended by an alert (.alert): every call answers it again
+TC_WAIT_SH          equ 16      ; the client: its ClientHello sent (the first, or the second
+                                ; after a retry: TF_RETRIED), the ServerHello next
+TC_WAIT_EE          equ 17      ; the ServerHello taken: EncryptedExtensions next
+TC_WAIT_CERT_CR     equ 18      ; a CertificateRequest or the server's Certificate next
+TC_WAIT_CERT        equ 19      ; a CertificateRequest came: the server's Certificate next
+TC_WAIT_CV          equ 20      ; the server's CertificateVerify next
+TC_WAIT_FINISHED    equ 21      ; the server's Finished next
 
 ; httpasm_tls13_connection.flags
 TF_CLIENT           equ 0x0001  ; the client's side (4d); clear: the server's
@@ -31,7 +41,7 @@ TF_COMPAT           equ 0x0002  ; the client's legacy_session_id was not empty: 
                                 ; our first handshake message)
 TF_SKIP_EARLY       equ 0x0004  ; early data offered and not taken: records that fail to open
                                 ; under the handshake key are dropped (4.3.10)
-TF_RETRIED          equ 0x0008  ; a HelloRetryRequest was sent
+TF_RETRIED          equ 0x0008  ; a HelloRetryRequest was sent (the server) or taken (the client)
 TF_READ_KEY         equ 0x0010  ; the peer's records are protected (.read is live)
 TF_WRITE_KEY        equ 0x0020  ; ours are (.write is live)
 TF_PEER_CLOSED      equ 0x0040  ; the peer's close_notify arrived
@@ -41,9 +51,12 @@ TF_SENT_FINISHED    equ 0x0200  ; our Finished is out: application data may be s
 TF_POST_AUTH        equ 0x0400  ; the client offered post_handshake_auth (4c5)
 TF_PEER_ALERT       equ 0x0800  ; FAILED by the peer's alert, not ours
 TF_UPDATE_OWED      equ 0x1000  ; the peer asked for a KeyUpdate: ours goes before our next data
-TF_PEER_CHAIN       equ 0x2000  ; the client's Certificate came: .peer_length and .peer_count
+TF_PEER_CHAIN       equ 0x2000  ; the peer's Certificate came: .peer_length and .peer_count
                                 ; say what it held (httpasm_tls13_peer_certificates)
-TF_ASKED            equ 0x4000  ; a CertificateRequest went in our flight (client authentication)
+TF_ASKED            equ 0x4000  ; a CertificateRequest went in our flight (the server) or came in
+                                ; the server's (the client: our Certificate is owed)
+TF_CCS_SENT         equ 0x8000  ; the client's one change_cipher_spec is out (Appendix E.4: right
+                                ; before its second flight, a second hello or its Finished's)
 
 ; The engine's bounds
 TE_IGNORED_MAX      equ 32      ; records that bring nothing (change_cipher_spec, empty data,
@@ -56,6 +69,11 @@ TE_ALERT_RESERVE    equ 64      ; output octets every write but an alert's leave
 TE_FRAGMENT         equ 16384   ; the content we put in one record at most (2^14, 5.1)
 TE_REQUEST_LENGTH   equ 35      ; our CertificateRequest's octets, header included (tls/sign.asm's
                                 ; ha_tls_request: an empty context, 11 signature schemes)
+TE_COOKIE_MAX       equ 4096    ; a HelloRetryRequest's cookie a client echoes, at most (our
+                                ; bound, which the output span is sized for: a longer one fails
+                                ; the handshake with internal_error; OpenSSL's are a few hundred)
+TE_SHARES_MAX       equ 4       ; key shares in a client's first ClientHello at most (four of the
+                                ; largest still fit one record with room to spare)
 
 ; The internal routines (rbx = the connection, kept):
 ;   tls/engine.asm:
@@ -79,21 +97,45 @@ TE_REQUEST_LENGTH   equ 35      ; our CertificateRequest's octets, header includ
 ;     ha_tls_server_message    rsi = a whole handshake message, rdx = its octets (header and
 ;                              body), in a state before CONNECTED -> eax = TM_* flags, or
 ;                              minus an alert
+;   tls/client.asm (4d):
+;     ha_tls_client_message    the same for a client connection, in any state but FAILED (after
+;                              the handshake: NewSessionTicket and a post-handshake
+;                              CertificateRequest; KeyUpdate stays tls/engine.asm's)
 ;   tls/kex.asm:
 ;     ha_tls_kex_server        edi = group, rsi = the client's share, rdx = its octets,
 ;                              rcx = our share's out, r8 = the shared secret's out -> rax =
 ;                              our share's octets | the secret's octets << 32, or minus an alert
+;     ha_tls_kex_client_share  edi = group, rsi = its private parts' place, rdx = our share's
+;                              out, ecx = 1 to draw new private parts (0: the second hello
+;                              repeats the share they make) -> rax = the share's octets, or
+;                              minus an alert
+;     ha_tls_kex_client_secret edi = group, rsi = the private parts, rdx = the server's share,
+;                              rcx = its octets, r8 = the secret's out -> rax = the secret's
+;                              octets, or minus an alert (illegal_parameter: a share the group
+;                              refuses)
+;     ha_tls_kex_share_length  edi = group -> eax = the server's share's octets (0: no group)
+;     ha_tls_kex_client_length edi = group -> eax = the client's share's octets, edx = its
+;                              private parts' (0, 0: no group)
 ;   tls/sign.asm:
-;     ha_tls_sign              rdi = out, rsi = the transcript's hash: the server's
-;                              CertificateVerify signature under .scheme -> rax = its octets,
-;                              or minus an alert
+;     ha_tls_sign              rdi = out, rsi = the transcript's hash, edx = the scheme: our
+;                              CertificateVerify's signature (the role's context string: the
+;                              server's, or with TF_CLIENT the client's) under the
+;                              configuration's key -> rax = its octets, or minus an alert
 ;     ha_tls_peer_leaf         rsi = a certificate_list, rdx = its octets: each entry without
 ;                              extensions and its cert_data a certificate, the leaf's key a
 ;                              kind the engine verifies -> eax = 0, or minus an alert
 ;                              (unsupported_extension, bad_certificate, unsupported_certificate)
-;     ha_tls_verify            rsi = the client's CertificateVerify (header and body), rdx =
+;     ha_tls_verify            rsi = the peer's CertificateVerify (header and body), rdx =
 ;                              its octets: verified against the leaf kept in .peer over the
-;                              transcript so far -> eax = 0, or minus an alert
+;                              transcript so far (the peer's context string: the client's, or
+;                              with TF_CLIENT the server's) -> eax = 0, or minus an alert
+;   tls/config.asm:
+;     ha_tls_config_lists      rbx = a configuration (either role's): groups, suites and
+;                              max_message checked or given their defaults -> eax = 0 or -1
+;     ha_tls_config_chain      rbx = a configuration, rdi = chain, rsi = lengths, rdx = count,
+;                              rcx = buffer, r8 = capacity: the Certificate message built ->
+;                              eax = 0, -2 (a bad chain) or -3 (the buffer too small)
+;     ha_tls_key_schemes       rsi = a private key -> rax = HTTPASM_TLS_SCHEME_BIT_* it makes
 TM_BOUNDARY         equ 1       ; the message must end its record (a key change, 5.1; or a
                                 ; HelloRetryRequest sent: nothing may follow a ClientHello)
 TM_CONNECTED        equ 2       ; the handshake completed with this message

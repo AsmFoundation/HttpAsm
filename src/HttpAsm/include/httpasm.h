@@ -257,7 +257,8 @@ uint32_t httpasm_abi_version(void);
  * 22 httpasm_hmac_sha512_ctx, 23 httpasm_asn1, 24 httpasm_pem, 25 httpasm_private_key,
  * 26 httpasm_certificate, 27 httpasm_public_key, 28 httpasm_tls13_record_key,
  * 29 httpasm_tls_extensions, 30 httpasm_tls13_hello, 31 httpasm_tls13_server_config,
- * 32 httpasm_tls13_event, 33 httpasm_tls13_connection; 0 for any other value. */
+ * 32 httpasm_tls13_event, 33 httpasm_tls13_connection, 34 httpasm_tls13_client_config; 0 for
+ * any other value. */
 uint32_t httpasm_struct_size(uint32_t which);
 
 /* ------------------------------------------------------------------------------------------
@@ -1636,11 +1637,13 @@ int httpasm_tls13_new_session_ticket_read(httpasm_tls_extensions *ext, const uin
 int httpasm_tls13_key_update_read(const uint8_t *body, size_t length);
 
 /* ------------------------------------------------------------------------------------------
- * The TLS 1.3 engine (RFC 9846; docs/DESIGN.md M2 4c): a server's handshake and records,
- * sans-I/O. Bytes in (httpasm_tls13_receive, one record a call, opened in place), bytes out (the
- * connection's output span, drained by the caller: httpasm_tls13_output and _output_done).
- * Memory, randomness and time are the caller's: a configuration shared by connections, each
- * connection's state and spans in memory the caller gives, randomness through a callback.
+ * The TLS 1.3 engine (RFC 9846; docs/DESIGN.md M2 4c, 4d): a server's and a client's handshake
+ * and records, sans-I/O. Bytes in (httpasm_tls13_receive, one record a call, opened in place),
+ * bytes out (the connection's output span, drained by the caller: httpasm_tls13_output and
+ * _output_done). Memory, randomness and time are the caller's: a configuration shared by
+ * connections, each connection's state and spans in memory the caller gives, randomness through
+ * a callback. A client connection starts with httpasm_tls13_client_init, a server's with
+ * httpasm_tls13_server_init; every other call takes either.
  * ------------------------------------------------------------------------------------------ */
 
 #define HTTPASM_TLS_GROUP_SECP256R1          0x0017  /* NamedGroup (RFC 9846 4.3.7) */
@@ -1697,6 +1700,10 @@ int httpasm_tls13_key_update_read(const uint8_t *body, size_t length);
 #define HTTPASM_TLS_SERVER_GROUP_ORDER  4   /* the server's first group the client supports, even
                                              * at the cost of a HelloRetryRequest (default: its
                                              * first group the client sent a share for) */
+#define HTTPASM_TLS_CLIENT_POST_AUTH    8   /* client config flags: offer post_handshake_auth
+                                             * (RFC 9846 4.3.6); a server's later
+                                             * CertificateRequest is then answered with the
+                                             * configured certificate, or declined without one */
 
 #define HTTPASM_TLS_EVENT_NONE      0   /* the record was taken; nothing to report (output may wait) */
 #define HTTPASM_TLS_EVENT_CONNECTED 1   /* the handshake completed */
@@ -1739,6 +1746,40 @@ typedef struct httpasm_tls13_server_config {
     uint64_t reserved[4];
 } httpasm_tls13_server_config;
 
+/* A client's settings (152 octets), shared by its connections and read-only while they run;
+ * the server configuration's layout for every field both have. The caller sets the "in" fields,
+ * then httpasm_tls13_client_config_init sets the rest. What a client offers: TLS 1.3 alone (TLS
+ * 1.2 is M3's), the suites and groups in this order, key shares for the first share_count
+ * groups, the 11 signature schemes the engine verifies, post_handshake_auth with
+ * HTTPASM_TLS_CLIENT_POST_AUTH, and middlebox compatibility (a legacy_session_id and one
+ * change_cipher_spec). Server name, ALPN and the other extensions of the other documents are
+ * M2 step 4f's. */
+typedef struct httpasm_tls13_client_config {
+    const httpasm_private_key *key;     /* in: our key for client authentication, or NULL (a
+                                           CertificateRequest is then declined); must outlive
+                                           the configuration */
+    httpasm_tls_random_fn random;       /* in: the random source */
+    void *random_context;               /* in: its first argument */
+    uint16_t groups[HTTPASM_TLS_GROUPS_MAX];    /* in: NamedGroups in our order */
+    uint32_t group_count;               /* in: 0 = the library's order */
+    uint16_t suites[4];                 /* in: cipher suites in our order */
+    uint32_t suite_count;               /* in: 0 = the library's order */
+    uint32_t flags;                     /* in: HTTPASM_TLS_CLIENT_POST_AUTH */
+    uint32_t max_message;               /* in: the largest handshake message gathered; 0 = the
+                                           default. It must hold the shares' private parts too
+                                           (kept in the peer-chain span until the ServerHello:
+                                           3,216 octets for SecP384r1MLKEM1024) */
+    const uint8_t *certificate;         /* out: our Certificate message (with a key), else NULL */
+    size_t certificate_length;          /* out */
+    uint64_t schemes;                   /* out: HTTPASM_TLS_SCHEME_BIT_* our key makes (0: none) */
+    size_t output_min;                  /* out: the output span a connection needs at least */
+    size_t memory;                      /* out: a connection's memory (2 max_message + output_min) */
+    uint32_t share_count;               /* in: key shares in the first ClientHello, for the
+                                           first groups (1 to 4; 0: two, or one with one group) */
+    uint32_t reserved0;
+    uint64_t reserved[3];
+} httpasm_tls13_client_config;
+
 /* What httpasm_tls13_receive reports (32 octets). */
 typedef struct httpasm_tls13_event {
     uint32_t kind;                      /* HTTPASM_TLS_EVENT_* */
@@ -1749,10 +1790,10 @@ typedef struct httpasm_tls13_event {
     uint32_t reserved;
 } httpasm_tls13_event;
 
-/* One connection's state (3008 octets), opaque; its secrets are secret: httpasm_tls13_wipe it.
+/* One connection's state (3040 octets), opaque; its secrets are secret: httpasm_tls13_wipe it.
  * Best 16-aligned (its record keys are then 16-aligned inside it). */
 typedef struct httpasm_tls13_connection {
-    uint64_t opaque[376];
+    uint64_t opaque[380];
 } httpasm_tls13_connection;
 
 /* Checks a server's configuration and fills its "out" fields: the Certificate message built from
@@ -1779,6 +1820,39 @@ int httpasm_tls13_server_config_init(httpasm_tls13_server_config *config,
  * Footgun: an output_min lowered by hand is not caught; such a connection fails its handshake
  * with internal_error when its flight does not fit, without writing past its spans. */
 int httpasm_tls13_server_init(httpasm_tls13_connection *c, const httpasm_tls13_server_config *config,
+                              uint8_t *memory, size_t length);
+
+/* Checks a client's configuration and fills its "out" fields: with a key, the Certificate
+ * message built from chain[0..count) (DER certificates, the leaf first) into buffer[0..capacity)
+ * and the leaf's public key matched to config->key; the library's groups and suites where none
+ * are given; share_count's default; the sizes a connection needs. Without a key, count must be
+ * 0 (a chain proves nothing without its key). Returns 0; -1 for no random source, a key without
+ * a chain or a chain without a key, a list over its bound or naming a group or suite the engine
+ * lacks, a share_count over the groups' count or 4, a flag the engine does not know, a
+ * max_message under 512 or too small for the shares' private parts, or a key that makes no TLS
+ * 1.3 signature; -2 for a certificate that does not parse or a leaf whose key is not
+ * config->key's; -3 when buffer is too small (config->certificate_length then holds the octets
+ * needed). */
+int httpasm_tls13_client_config_init(httpasm_tls13_client_config *config,
+                                     const uint8_t *const *chain, const size_t *lengths,
+                                     size_t count, uint8_t *buffer, size_t capacity);
+
+/* Starts a client connection in memory[0..length), at least config->memory octets (the
+ * reassembly span, the peer-chain span, then the output span), and queues its ClientHello in the
+ * output (httpasm_tls13_output: send it, then feed the server's records to
+ * httpasm_tls13_receive). The randomness is drawn in a fixed order: the client random (32
+ * octets), the legacy_session_id (32), then each share's private parts in the hello's order
+ * (X25519MLKEM768: ML-KEM's seed d || z, 64 octets, then X25519's scalar; the SecP hybrids: the
+ * ECDH scalar, again while out of range, then the seed); after a HelloRetryRequest, its group's
+ * share's; then a CertificateVerify's salt or hedging when the server asks for our certificate.
+ * Returns 0; -1 when length is too small or the configuration was edited since init past the
+ * bounds that keep a connection inside its memory (nothing written); -1 when the random source
+ * failed (the connection is failed, internal_error, nothing queued: wipe it).
+ * The engine proves the server holds its certificate's key: whether that certificate is to be
+ * trusted (its issuer, its names, its dates) is the CALLER's decision until M3's validation -
+ * look at httpasm_tls13_peer_certificates before sending or taking any application data.
+ * The configuration must outlive the connection and stay as init left it. */
+int httpasm_tls13_client_init(httpasm_tls13_connection *c, const httpasm_tls13_client_config *config,
                               uint8_t *memory, size_t length);
 
 /* Takes the record at the start of in[0..length), opened in place (in is the caller's and is
@@ -1819,8 +1893,8 @@ int httpasm_tls13_close(httpasm_tls13_connection *c);
  * or close_notify, or when the output is full. */
 int httpasm_tls13_key_update(httpasm_tls13_connection *c, int request);
 
-/* Post-handshake authentication (RFC 9846 4.7.2): queues a CertificateRequest (16 random octets
- * of context, the handshake's signature schemes). The client's answer comes through
+/* Post-handshake authentication (RFC 9846 4.7.2), a server's: queues a CertificateRequest (16
+ * random octets of context, the handshake's signature schemes). The client's answer comes through
  * httpasm_tls13_receive - its Certificate, its CertificateVerify, its Finished, each judged as
  * in the handshake - and ends with HTTPASM_TLS_EVENT_AUTHENTICATED, its chain then
  * httpasm_tls13_peer_certificates' (0 entries: the client declined; whether to go on is the
@@ -1828,22 +1902,28 @@ int httpasm_tls13_key_update(httpasm_tls13_connection *c, int request);
  * messages (unexpected_message). Returns 0; or -1 with nothing sent: the handshake not
  * completed, a failure or our close_notify, a client that did not offer post_handshake_auth, a
  * connection started without client authentication configured (its chain would have no span),
- * a request already outstanding, the random source failing, or the output full. */
+ * a request already outstanding, the random source failing, the output full, or a client
+ * connection (a client answers requests; it does not make them). */
 int httpasm_tls13_request_certificate(httpasm_tls13_connection *c);
 
 /* What the handshake chose: the suite, the group and the signature scheme (0 for those not
- * chosen yet). Returns the connection's state's progress: 0 before a ServerHello, 1 while the
- * handshake goes on, 2 once connected, -1 after a failure. */
+ * chosen yet; the scheme is the server's CertificateVerify's, on both sides). Returns the
+ * connection's state's progress: 0 before a ServerHello (a client's until the server's
+ * ServerHello came, even after a HelloRetryRequest, whose suite and group it reports), 1 while
+ * the handshake goes on, 2 once connected, -1 after a failure. */
 int httpasm_tls13_negotiated(const httpasm_tls13_connection *c, uint32_t *suite, uint32_t *group,
                              uint32_t *scheme);
 
-/* The client's certificate_list as it sent it (each CertificateEntry: cert_data, extensions;
- * the leaf first; walk it with httpasm_tls13_certificate_entry): *list and *length (either may
- * be NULL), valid until the connection is wiped. Returns its entries' count (0: the client sent
- * an empty Certificate, which HTTPASM_TLS_CLIENT_AUTH_REQUEST takes), or -1 before the client's
- * Certificate came (no client authentication configured, or the handshake not that far). Once
- * the handshake completed with entries, the client proved it holds the leaf's key; trusting
- * the chain is the caller's decision (see HTTPASM_TLS_CLIENT_AUTH_REQUEST). */
+/* The peer's certificate_list as it sent it (each CertificateEntry: cert_data, extensions; the
+ * leaf first; walk it with httpasm_tls13_certificate_entry): a server's client's, a client's
+ * server's. *list and *length (either may be NULL), valid until the connection is wiped. Returns
+ * its entries' count (0: a client sent an empty Certificate, which
+ * HTTPASM_TLS_CLIENT_AUTH_REQUEST takes; a server's is never empty), or -1 before the peer's
+ * Certificate came (on a server, no client authentication configured; or the handshake not that
+ * far). Once the handshake completed with entries, the peer proved it holds the leaf's key;
+ * trusting the chain - for a client, that it names the server it meant to reach - is the
+ * caller's decision until M3's validation (see HTTPASM_TLS_CLIENT_AUTH_REQUEST and
+ * httpasm_tls13_client_init). */
 int httpasm_tls13_peer_certificates(const httpasm_tls13_connection *c, const uint8_t **list,
                                     size_t *length);
 

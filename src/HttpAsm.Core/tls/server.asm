@@ -197,7 +197,7 @@ httpasm_tls13_server_init:
 ;   completed, the connection failed or our close_notify sent, the client not having offered
 ;   post_handshake_auth (4.3.6-1#1), no peer-chain span (client authentication not configured
 ;   when the connection started), a request already outstanding (one at a time), the random
-;   source failing, or no room in the output (drain it and call again).
+;   source failing, no room in the output (drain it and call again), or a client's connection.
 ;   Frame: the message (51 octets). Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 RQ_MESSAGE      equ 0                       ; the CertificateRequest built
@@ -212,8 +212,10 @@ httpasm_tls13_request_certificate:
     mov     eax, -1
     cmp     dword [rbx + httpasm_tls13_connection.state], TS_CONNECTED
     jne     .done                           ; (FAILED included)
-    test    dword [rbx + httpasm_tls13_connection.flags], TF_CLOSED
-    jnz     .done
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_CLOSED | TF_CLIENT
+    jnz     .done                           ; our close_notify sent; or a client's connection,
+                                            ; whose TF_POST_AUTH means it offered (4d): a client
+                                            ; answers requests, it never makes one
     test    dword [rbx + httpasm_tls13_connection.flags], TF_POST_AUTH
     jz      .done                           ; the client did not offer it (4.3.6-1#1)
     cmp     qword [rbx + httpasm_tls13_connection.peer], 0
@@ -772,6 +774,7 @@ ha_tls_server_message:
     call    ha_tls_transcript_hash
     lea     rdi, [rbp + SV_SIGNATURE]
     lea     rsi, [rbp + SV_HASH]
+    movzx   edx, word [rbx + httpasm_tls13_connection.scheme]   ; (the one the hello's list chose)
     call    ha_tls_sign
     test    rax, rax
     js      .answer

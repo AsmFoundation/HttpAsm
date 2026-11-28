@@ -1,11 +1,14 @@
 ; =============================================================================
-; tls/sign.asm - the CertificateVerify (RFC 9846 4.5.2) both ways: the server's signature in each
-; scheme a server's key makes, and the client's verified against its certificate (client
-; authentication, 4c4: ha_tls_peer_leaf, ha_tls_verify, and the CertificateRequest they answer,
-; ha_tls_request). The server signs over 64 octets of 0x20, the context string "TLS 1.3, server
-; CertificateVerify", one 0 octet and the transcript's hash (Transcript-Hash(ClientHello ..
-; Certificate)), under .scheme, which the handshake chose from the client's list among the key's
-; (httpasm_tls13_server_config.schemes).
+; tls/sign.asm - the CertificateVerify (RFC 9846 4.5.2) both ways and in both roles: our
+; signature in each scheme a key makes, and the peer's verified against its certificate's key
+; (ha_tls_peer_leaf, ha_tls_verify; the CertificateRequest a server sends and the
+; signature_algorithms a client offers are one list, ha_tls_request's). We sign over 64 octets
+; of 0x20, the context string ("TLS 1.3, server CertificateVerify" as a server, "TLS 1.3, client
+; CertificateVerify" as a client, by TF_CLIENT), one 0 octet and the transcript's hash
+; (Transcript-Hash(ClientHello .. Certificate)), under the scheme the caller chose: a server's
+; from the client's list among the key's (httpasm_tls13_server_config.schemes), a client's from
+; the CertificateRequest's list among its key's (4d). The peer's context string is the other
+; role's.
 ;
 ;   rsa_pss_rsae_sha256/384/512, rsa_pss_pss_*   RSASSA-PSS over the content's hash, MGF1 of
 ;                                                the same hash, a salt of the hash's length
@@ -17,9 +20,10 @@
 ;                                                Ed448's context empty: RFC 8032, 4.3.3)
 ;
 ; The private key is the configuration's (httpasm_private_key: the prepared key of its kind in
-; .secret); the signers are constant time in it. The randomness (the salt, the hedge) is drawn
-; from the configuration's source after the key share's (httpasm_tls13_receive's order). The
-; frame's copies (digest, salt, hedge, the raw ECDSA signature) are wiped before the return.
+; .secret; a server's or a client's configuration, whose .key sits at the same offset); the
+; signers are constant time in it. The randomness (the salt, the hedge) is drawn from the
+; configuration's source after the key share's (httpasm_tls13_receive's order). The frame's
+; copies (digest, salt, hedge, the raw ECDSA signature) are wiped before the return.
 ; =============================================================================
 default rel
 %include "httpasm_core.inc"
@@ -109,9 +113,10 @@ section .text
 
 ; -----------------------------------------------------------------------------
 ; ha_tls_sign: rbx = the connection, rdi = out (1024 octets at most: an 8192-bit modulus), rsi =
-;   the transcript's hash (.hash_length octets) -> rax = the signature's octets, or minus an
-;   alert: internal_error when the random source or the signer fails. Clobbers the caller-saved
-;   registers; rbx kept.
+;   the transcript's hash (.hash_length octets), edx = the scheme (one the configuration's key
+;   makes: its .schemes) -> rax = the signature's octets, or minus an alert: internal_error when
+;   the random source or the signer fails. Our role's context string (TF_CLIENT: the client's).
+;   Clobbers the caller-saved registers; rbx kept.
 ; -----------------------------------------------------------------------------
 global ha_tls_sign:function hidden (ha_tls_sign.end - ha_tls_sign)
 align 16
@@ -123,6 +128,7 @@ ha_tls_sign:
     push    r15
     sub     rsp, SG_FRAME
     mov     r12, rdi                        ; out
+    mov     r15d, edx                       ; the scheme (r15 is free until the dispatch below)
     mov     rax, [rbx + httpasm_tls13_connection.config]
     mov     r13, [rax + httpasm_tls13_server_config.key]
     ; the content (4.5.2)
@@ -131,7 +137,11 @@ ha_tls_sign:
     mov     al, 0x20
     mov     ecx, 64
     rep     stosb
-    lea     rsi, [rel sg_context]
+    lea     rsi, [rel sg_context]           ; a server's
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_CLIENT
+    jz      .context
+    lea     rsi, [rel sg_client]            ; a client's (4d: client authentication)
+.context:
     mov     ecx, 34                         ; the string and its 0 octet
     rep     movsb
     mov     rsi, rdx
@@ -139,7 +149,7 @@ ha_tls_sign:
     rep     movsb
     movzx   r14d, byte [rbx + httpasm_tls13_connection.hash_length]
     add     r14d, SG_FIXED                  ; the content's octets
-    movzx   eax, word [rbx + httpasm_tls13_connection.scheme]
+    mov     eax, r15d
     cmp     eax, HTTPASM_TLS_SCHEME_ED25519
     je      .ed25519
     cmp     eax, HTTPASM_TLS_SCHEME_ED448
@@ -387,11 +397,12 @@ ha_tls_sign:
 .end:
 
 ; -----------------------------------------------------------------------------
-; ha_tls_peer_leaf: rbx = the connection, rsi = the client's certificate_list (of a Certificate
-;   message httpasm_tls13_certificate_read accepted), rdx = its octets: each entry judged as a
-;   client's answer to our CertificateRequest -> eax = 0, or minus an alert:
-;     unsupported_extension    an entry carries an extension (4.5.1-6.6.1#2: a client's must
-;                              answer one the request asked for, and ours asks for none);
+; ha_tls_peer_leaf: rbx = the connection, rsi = the peer's certificate_list (of a Certificate
+;   message httpasm_tls13_certificate_read accepted), rdx = its octets: each entry judged as an
+;   answer to what we sent -> eax = 0, or minus an alert:
+;     unsupported_extension    an entry carries an extension (4.5.1-6.6.1#1, #2: a server's must
+;                              answer one our ClientHello offered, a client's one our
+;                              CertificateRequest asked for, and we offer and ask for none);
 ;     bad_certificate          a cert_data that is no certificate (httpasm_certificate_read);
 ;     unsupported_certificate  the leaf's key is none the engine verifies (httpasm_public_key_read
 ;                              reads exactly the kinds the request's schemes name).
@@ -465,23 +476,26 @@ ha_tls_peer_leaf:
 .end:
 
 ; -----------------------------------------------------------------------------
-; ha_tls_verify: rbx = the connection (its client's chain kept in .peer, the leaf first), rsi =
-;   the client's CertificateVerify (header and body), rdx = its octets: verified (4.5.2) ->
+; ha_tls_verify: rbx = the connection (its peer's chain kept in .peer, the leaf first), rsi =
+;   the peer's CertificateVerify (header and body), rdx = its octets: verified (4.5.2) ->
 ;   eax = 0, or minus an alert:
 ;     decode_error       the message does not parse (httpasm_tls13_certificate_verify_read);
-;     illegal_parameter  a scheme our CertificateRequest did not list (4.5.2-15), or one the
-;                        leaf's key does not make (4.5.2-16#1: an ECDSA scheme of the key's own
-;                        curve; rsae for an rsaEncryption key; pss for an RSASSA-PSS key whose
-;                        parameters allow that hash and a salt of its length, as tls/config.asm
-;                        holds our own keys to; ed25519 and ed448 for theirs);
+;     illegal_parameter  a scheme we did not list (4.5.2-15 for a client's: our
+;                        CertificateRequest's; 4.5.2-14 for a server's: our signature_algorithms,
+;                        the same list), or one the leaf's key does not make (4.5.2-16#1: an
+;                        ECDSA scheme of the key's own curve; rsae for an rsaEncryption key; pss
+;                        for an RSASSA-PSS key whose parameters allow that hash and a salt of its
+;                        length, as tls/config.asm holds our own keys to; ed25519 and ed448 for
+;                        theirs);
 ;     decrypt_error      the signature does not verify (4.5.2-19), counting an ECDSA signature
 ;                        whose DER is not strict (.der_raw) and an EdDSA one of the wrong length.
-;   What was signed: 64 octets of 0x20, "TLS 1.3, client CertificateVerify", 0, and Transcript-
-;   Hash(ClientHello .. the client's Certificate), the transcript as it stands (the caller adds
-;   this message after). The leaf is read again from .peer (ha_tls_peer_leaf judged it when the
-;   Certificate came: those reads cannot fail now). All of it is public - the peer's key and
-;   signature, the transcript's hash - so nothing is wiped and nothing needs constant time.
-;   Clobbers the caller-saved registers; rbx kept.
+;   What was signed: 64 octets of 0x20, the peer's context string ("TLS 1.3, client
+;   CertificateVerify" to a server; "TLS 1.3, server CertificateVerify" to a client, TF_CLIENT),
+;   0, and Transcript-Hash(ClientHello .. the peer's Certificate), the transcript as it stands
+;   (the caller adds this message after). The leaf is read again from .peer (ha_tls_peer_leaf
+;   judged it when the Certificate came: those reads cannot fail now). All of it is public - the
+;   peer's key and signature, the transcript's hash - so nothing is wiped and nothing needs
+;   constant time. Clobbers the caller-saved registers; rbx kept.
 ; -----------------------------------------------------------------------------
 global ha_tls_verify:function hidden (ha_tls_verify.end - ha_tls_verify)
 align 16
@@ -537,12 +551,16 @@ ha_tls_verify:
     test    eax, eax
     js      .internal                       ; (never, likewise)
     mov     r15d, eax                       ; the key's kind
-    ; what the client signed
+    ; what the peer signed: a client's context string to a server, a server's to a client
     lea     rdi, [rsp + VF_CONTENT]
     mov     al, 0x20
     mov     ecx, 64
     rep     stosb
     lea     rsi, [rel sg_client]
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_CLIENT
+    jz      .context
+    lea     rsi, [rel sg_context]           ; (4d: we are the client, the server signed)
+.context:
     mov     ecx, 34                         ; the string and its 0 octet
     rep     movsb
     call    ha_tls_transcript_hash          ; (rdi: right after them)

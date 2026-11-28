@@ -1,0 +1,448 @@
+using System.Runtime.InteropServices;
+
+namespace HttpAsm.Tests;
+
+/// <summary>Changes a client configuration in place (a pointer type cannot be a generic argument,
+/// so not an Action).</summary>
+/// <param name="config">The configuration.</param>
+internal unsafe delegate void ClientConfigSetter(TlsClientConfig* config);
+
+/// <summary>
+/// One TLS 1.3 client connection of the library's engine (M2 step 4d), in native memory this
+/// harness owns: our private key when client authentication is wanted (httpasm_private_key_load),
+/// the configuration, our Certificate message's buffer, the connection and its spans, and an input
+/// buffer records are copied into (a protected record is opened in place there). The ClientHello is
+/// queued by the constructor (httpasm_tls13_client_init): <see cref="TakeOutput()"/> takes it;
+/// the server's records go in through <see cref="Receive"/>. The random source is a
+/// <see cref="RandomScript"/>, whose <see cref="RandomScript.Lengths"/> show the draws the client
+/// made in order.
+/// </summary>
+internal sealed unsafe class TlsClientHarness : IDisposable
+{
+    /// <summary>The input buffer's size: several whole records.</summary>
+    private const int InputSize = 1 << 18;
+
+    /// <summary>Our loaded private key, or null without client authentication.</summary>
+    private readonly PrivateKey* key;
+
+    /// <summary>The configuration (kept by pointer by the connection).</summary>
+    private readonly TlsClientConfig* config;
+
+    /// <summary>Our Certificate message's buffer (a byte when there is no chain: never null, so
+    /// the init call always gets a pointer it may ignore).</summary>
+    private readonly byte* certificate;
+
+    /// <summary>The connection.</summary>
+    private readonly TlsConnection* connection;
+
+    /// <summary>The connection's spans (null until the configuration was accepted).</summary>
+    private readonly byte* memory;
+
+    /// <summary>Where records are copied for the engine.</summary>
+    private readonly byte* input;
+
+    /// <summary>The script's handle, the random callback's context.</summary>
+    private GCHandle source;
+
+    /// <summary>Whether client_init wrote the connection (started it, or failed it on a refused
+    /// draw), so Dispose wipes it and its spans.</summary>
+    private bool written;
+
+    /// <summary>The random source the engine draws from.</summary>
+    public RandomScript Random { get; }
+
+    /// <summary>httpasm_tls13_client_config_init's answer (0: accepted).</summary>
+    public int ConfigAnswer { get; }
+
+    /// <summary>httpasm_tls13_client_init's answer (0: started, the hello queued; -1 when it was
+    /// refused or the random source failed; not run when the configuration was refused).</summary>
+    public int InitAnswer { get; } = -1;
+
+    /// <summary>The configuration as initialized (a copy).</summary>
+    public TlsClientConfig Config => *config;
+
+    /// <summary>
+    /// Loads our key (when given), initializes the configuration and starts the connection, which
+    /// queues the ClientHello. A refused configuration or start is reported, not thrown
+    /// (<see cref="ConfigAnswer"/>, <see cref="InitAnswer"/>), so the tests of refusals use the same
+    /// harness.
+    /// </summary>
+    /// <param name="keyFile">Our private key's file (DER or PEM), or null: no client
+    /// authentication (a CertificateRequest is then declined).</param>
+    /// <param name="chain">Our DER certificates, the leaf first (with a key; null or empty
+    /// without).</param>
+    /// <param name="random">The random source (a fresh random one when null).</param>
+    /// <param name="groups">Our groups in order (null: the library's).</param>
+    /// <param name="suites">Our suites in order (null: the library's).</param>
+    /// <param name="flags">HTTPASM_TLS_CLIENT_POST_AUTH (<see cref="TlsEngine.ClientPostAuth"/>).</param>
+    /// <param name="maxMessage">The largest handshake message gathered (0: the default).</param>
+    /// <param name="shareCount">The first hello's key shares (0: the library's default).</param>
+    /// <param name="beforeStart">Changes the configuration after init and before the connection
+    /// starts (what a caller that edits a configuration it already initialized does), so a test
+    /// can prove client_init refuses what would break its memory. Null: nothing changed.</param>
+    /// <param name="libraryRandom">Draw from the library's own source (httpasm_tls_random).</param>
+    /// <param name="forceChain">Pass the chain even without a key (and the key without a chain
+    /// when the chain is empty): for the refusals of a key and a chain not given together.</param>
+    /// <exception cref="InvalidOperationException">The key does not load.</exception>
+    public TlsClientHarness(byte[]? keyFile = null, IReadOnlyList<byte[]>? chain = null, RandomScript? random = null,
+        ushort[]? groups = null, ushort[]? suites = null, uint flags = 0, uint maxMessage = 0, uint shareCount = 0,
+        ClientConfigSetter? beforeStart = null, bool libraryRandom = false, bool forceChain = false)
+    {
+        chain ??= [];
+        Random = random ?? new RandomScript();
+        source = GCHandle.Alloc(Random);
+        config = (TlsClientConfig*)NativeMemory.AllocZeroed((nuint)sizeof(TlsClientConfig));
+        int total = 8 + chain.Sum(c => c.Length + 5);
+        certificate = (byte*)NativeMemory.AllocZeroed((nuint)total);
+        connection = (TlsConnection*)NativeMemory.AlignedAlloc((nuint)sizeof(TlsConnection), 16);
+        // zeroed: a connection client_init refused is left as it was, and Dispose must not take
+        // garbage for span pointers
+        new Span<byte>(connection, sizeof(TlsConnection)).Clear();
+        input = (byte*)NativeMemory.AllocZeroed(InputSize);
+        if (keyFile is not null)
+        {
+            key = (PrivateKey*)NativeMemory.AllocZeroed((nuint)sizeof(PrivateKey));
+            fixed (byte* k = keyFile)
+            {
+                if (Native.PrivateKeyLoad(key, k, (nuint)keyFile.Length) <= 0)
+                {
+                    Dispose();
+                    throw new InvalidOperationException("the key does not load");
+                }
+            }
+        }
+
+        config->Key = key;
+        config->Random = &TlsServerHarness.Draw;
+        config->RandomContext = (void*)GCHandle.ToIntPtr(source);
+        if (libraryRandom)
+        {
+            // the export the C header documents for this field (its context unused)
+            nint library = NativeLibrary.Load("httpasm", typeof(Native).Assembly, null);
+            config->Random = (delegate* unmanaged<void*, byte*, nuint, int>)NativeLibrary.GetExport(library, "httpasm_tls_random");
+            config->RandomContext = null;
+        }
+
+        if (groups is not null)
+        {
+            for (int i = 0; i < groups.Length; i++)
+            {
+                config->Groups[i] = groups[i];
+            }
+
+            config->GroupCount = (uint)groups.Length;
+        }
+
+        if (suites is not null)
+        {
+            for (int i = 0; i < suites.Length; i++)
+            {
+                config->Suites[i] = suites[i];
+            }
+
+            config->SuiteCount = (uint)suites.Length;
+        }
+
+        config->Flags = flags;
+        config->MaxMessage = maxMessage;
+        config->ShareCount = shareCount;
+        // the "out" fields start set to garbage-like values, so what they hold after init is
+        // init's own (a client without a key must get a null certificate, not a leftover)
+        config->Certificate = (byte*)1;
+        config->CertificateLength = 1;
+        config->Schemes = ulong.MaxValue;
+        config->OutputMin = 0;
+        config->Memory = 0;
+        IReadOnlyList<byte[]> given = keyFile is not null || forceChain ? chain : [];
+        ConfigAnswer = InitConfig(config, given, certificate, (nuint)total);
+        if (ConfigAnswer != 0)
+        {
+            return;
+        }
+
+        // the memory is sized before the change: client_init measures it against config->memory
+        nuint size = config->Memory;
+        beforeStart?.Invoke(config);
+        memory = (byte*)NativeMemory.AllocZeroed(size);
+        InitAnswer = Native.Tls13ClientInit(connection, config, memory, size);
+        // a refused draw fails a connection client_init already wrote; a refused bound writes
+        // nothing (the connection stays zeroed): wiping either is safe
+        written = true;
+    }
+
+    /// <summary>httpasm_tls13_client_config_init over a managed chain.</summary>
+    /// <param name="config">The configuration.</param>
+    /// <param name="chain">Our certificates (empty: none).</param>
+    /// <param name="buffer">Our Certificate message's buffer.</param>
+    /// <param name="capacity">Its octets.</param>
+    /// <returns>The library's answer.</returns>
+    internal static int InitConfig(TlsClientConfig* config, IReadOnlyList<byte[]> chain, byte* buffer, nuint capacity)
+    {
+        // the chain's arrays pinned for the call only: the library copies them into the buffer
+        var handles = chain.Select(c => GCHandle.Alloc(c, GCHandleType.Pinned)).ToArray();
+        try
+        {
+            byte** pointers = stackalloc byte*[Math.Max(1, chain.Count)];
+            nuint* lengths = stackalloc nuint[Math.Max(1, chain.Count)];
+            for (int i = 0; i < chain.Count; i++)
+            {
+                pointers[i] = (byte*)handles[i].AddrOfPinnedObject();
+                lengths[i] = (nuint)chain[i].Length;
+            }
+
+            return Native.Tls13ClientConfigInit(config, chain.Count == 0 ? null : pointers, lengths, (nuint)chain.Count, buffer, capacity);
+        }
+        finally
+        {
+            foreach (GCHandle h in handles)
+            {
+                h.Free();
+            }
+        }
+    }
+
+    /// <summary>Gives the engine octets (copied into the native input buffer) and calls
+    /// httpasm_tls13_receive once.</summary>
+    /// <param name="octets">What arrived: one record or more, or part of one.</param>
+    /// <returns>Its answer.</returns>
+    /// <exception cref="ArgumentException">More octets than the input buffer holds.</exception>
+    public TlsServerHarness.Received Receive(ReadOnlySpan<byte> octets)
+    {
+        if (octets.Length > InputSize)
+        {
+            throw new ArgumentException("too long for the input buffer", nameof(octets));
+        }
+
+        octets.CopyTo(new Span<byte>(input, octets.Length));
+        TlsEvent e;
+        long answer = Native.Tls13Receive(connection, input, (nuint)octets.Length, &e);
+        byte[] data = e.Kind == TlsEngine.EventData ? new ReadOnlySpan<byte>(e.Data, (int)e.Length).ToArray() : [];
+        return new TlsServerHarness.Received(answer, e, data);
+    }
+
+    /// <summary>Gives the engine a stream of records, one call a record until it is all taken or
+    /// a call answers 0 or -1.</summary>
+    /// <param name="octets">The records.</param>
+    /// <returns>Each call's answer.</returns>
+    public List<TlsServerHarness.Received> ReceiveAll(ReadOnlySpan<byte> octets)
+    {
+        var answers = new List<TlsServerHarness.Received>();
+        while (octets.Length > 0)
+        {
+            TlsServerHarness.Received r = Receive(octets);
+            answers.Add(r);
+            if (r.Answer <= 0)
+            {
+                break;
+            }
+
+            octets = octets[(int)r.Answer..];
+        }
+
+        return answers;
+    }
+
+    /// <summary>Takes everything queued in the output.</summary>
+    /// <returns>The octets.</returns>
+    public byte[] TakeOutput() => TakeOutput(int.MaxValue);
+
+    /// <summary>Takes the first octets queued in the output (the rest stays queued).</summary>
+    /// <param name="most">The octets to take at most.</param>
+    /// <returns>The octets taken.</returns>
+    public byte[] TakeOutput(int most)
+    {
+        byte* o;
+        nuint n = Native.Tls13Output(connection, &o);
+        n = Math.Min(n, (nuint)most);
+        byte[] taken = new ReadOnlySpan<byte>(o, (int)n).ToArray();
+        Native.Tls13OutputDone(connection, n);
+        return taken;
+    }
+
+    /// <summary>The octets queued in the output, left there.</summary>
+    public int Queued
+    {
+        get
+        {
+            byte* o;
+            return (int)Native.Tls13Output(connection, &o);
+        }
+    }
+
+    /// <summary>httpasm_tls13_negotiated's progress alone (every out pointer NULL).</summary>
+    /// <returns>0 before the ServerHello, 1 during the handshake, 2 connected, -1 failed.</returns>
+    public int Progress() => Native.Tls13Negotiated(connection, null, null, null);
+
+    /// <summary>httpasm_tls13_negotiated.</summary>
+    /// <returns>The progress and what was chosen (the scheme: the server's CertificateVerify's).</returns>
+    public (int Progress, uint Suite, uint Group, uint Scheme) Negotiated()
+    {
+        uint suite, group, scheme;
+        int progress = Native.Tls13Negotiated(connection, &suite, &group, &scheme);
+        return (progress, suite, group, scheme);
+    }
+
+    /// <summary>httpasm_tls13_peer_certificates with both out pointers NULL: the server's chain's
+    /// entries, or -1 before its Certificate.</summary>
+    /// <returns>The count, or -1.</returns>
+    public int PeerCount() => Native.Tls13PeerCertificates(connection, null, null);
+
+    /// <summary>The server's certificates, walked out of the list the connection keeps by the
+    /// library's own entry reader.</summary>
+    /// <returns>The DER certificates, the leaf first (empty before the server's Certificate).</returns>
+    /// <exception cref="InvalidDataException">The kept list does not walk.</exception>
+    public List<byte[]> PeerChain()
+    {
+        byte* list;
+        nuint length;
+        var chain = new List<byte[]>();
+        if (Native.Tls13PeerCertificates(connection, &list, &length) <= 0)
+        {
+            return chain;
+        }
+
+        TlsExtensions extensions;
+        nuint at = 0;
+        while (at < length)
+        {
+            byte* cert;
+            nuint n;
+            long next = Native.Tls13CertificateEntry(list, length, at, &cert, &n, &extensions);
+            if (next <= (long)at)
+            {
+                throw new InvalidDataException($"the kept list does not walk at {at}: {next}");
+            }
+
+            chain.Add(new ReadOnlySpan<byte>(cert, (int)n).ToArray());
+            at = (nuint)next;
+        }
+
+        return chain;
+    }
+
+    /// <summary>Changes the live configuration of a started connection (the C header forbids
+    /// it; the engine must stay inside its memory all the same).</summary>
+    /// <param name="edit">The change.</param>
+    public void EditConfig(ClientConfigSetter edit) => edit(config);
+
+    /// <summary>httpasm_tls13_send.</summary>
+    /// <param name="data">Application data.</param>
+    /// <returns>The octets taken, or -1.</returns>
+    public long Send(ReadOnlySpan<byte> data)
+    {
+        fixed (byte* d = data)
+        {
+            return Native.Tls13Send(connection, d, (nuint)data.Length);
+        }
+    }
+
+    /// <summary>httpasm_tls13_close.</summary>
+    /// <returns>0, or -1.</returns>
+    public int Close() => Native.Tls13Close(connection);
+
+    /// <summary>httpasm_tls13_key_update.</summary>
+    /// <param name="request">Whether the server is asked to update too.</param>
+    /// <returns>0, or -1.</returns>
+    public int KeyUpdate(bool request) => Native.Tls13KeyUpdate(connection, request ? 1 : 0);
+
+    /// <summary>httpasm_tls13_request_certificate on this client connection: a client never
+    /// makes a request, so the library must refuse it.</summary>
+    /// <returns>The library's answer (-1 expected).</returns>
+    public int RequestCertificate() => Native.Tls13RequestCertificate(connection);
+
+    /// <summary>Wipes the connection and frees everything the harness holds.</summary>
+    public void Dispose()
+    {
+        if (written)
+        {
+            Native.Tls13Wipe(connection);
+            written = false;
+        }
+
+        NativeMemory.Free(memory);
+        NativeMemory.AlignedFree(connection);
+        NativeMemory.Free(input);
+        NativeMemory.Free(certificate);
+        NativeMemory.Free(config);
+        if (key != null)
+        {
+            new Span<byte>(key, sizeof(PrivateKey)).Clear();   // the key's octets are the secret
+            NativeMemory.Free(key);
+        }
+
+        if (source.IsAllocated)
+        {
+            source.Free();
+        }
+    }
+}
+
+/// <summary>
+/// Pumps records between a client and a server connection of the engine (both in this process),
+/// as a network would: each side's output given to the other, one record a receive call, until
+/// neither has anything to send. Each side's answers are kept for the test to judge.
+/// </summary>
+internal static class TlsPump
+{
+    /// <summary>What a pump saw.</summary>
+    /// <param name="Client">The client's receive answers, in order.</param>
+    /// <param name="Server">The server's.</param>
+    internal sealed record Seen(List<TlsServerHarness.Received> Client, List<TlsServerHarness.Received> Server)
+    {
+        /// <summary>Whether the client reported an event of a kind.</summary>
+        /// <param name="kind">HTTPASM_TLS_EVENT_*.</param>
+        /// <returns>True when one of its answers carried it.</returns>
+        public bool ClientSaw(uint kind) => Client.Any(r => r.Event.Kind == kind);
+
+        /// <summary>Whether the server reported an event of a kind.</summary>
+        /// <param name="kind">HTTPASM_TLS_EVENT_*.</param>
+        /// <returns>True when one of its answers carried it.</returns>
+        public bool ServerSaw(uint kind) => Server.Any(r => r.Event.Kind == kind);
+
+        /// <summary>The application data the client received, in order.</summary>
+        public byte[] ClientData => [.. Client.SelectMany(r => r.Data)];
+
+        /// <summary>The application data the server received, in order.</summary>
+        public byte[] ServerData => [.. Server.SelectMany(r => r.Data)];
+
+        /// <summary>The client's failure alert, or null.</summary>
+        public uint? ClientAlert => Client.FirstOrDefault(r => r.Event.Kind == TlsEngine.EventFailed).Event.Kind == TlsEngine.EventFailed
+            ? Client.First(r => r.Event.Kind == TlsEngine.EventFailed).Event.Alert : null;
+
+        /// <summary>The server's failure alert, or null.</summary>
+        public uint? ServerAlert => Server.FirstOrDefault(r => r.Event.Kind == TlsEngine.EventFailed).Event.Kind == TlsEngine.EventFailed
+            ? Server.First(r => r.Event.Kind == TlsEngine.EventFailed).Event.Alert : null;
+    }
+
+    /// <summary>Pumps until both sides are quiet (or a round limit: a loop that never settles is
+    /// a failure the test sees as a missing event).</summary>
+    /// <param name="client">The client.</param>
+    /// <param name="server">The server.</param>
+    /// <param name="rounds">The most round trips.</param>
+    /// <returns>Both sides' answers.</returns>
+    public static Seen Run(TlsClientHarness client, TlsServerHarness server, int rounds = 16)
+    {
+        var seen = new Seen([], []);
+        for (int round = 0; round < rounds; round++)
+        {
+            byte[] toServer = client.TakeOutput();
+            if (toServer.Length > 0)
+            {
+                seen.Server.AddRange(server.ReceiveAll(toServer));
+            }
+
+            byte[] toClient = server.TakeOutput();
+            if (toClient.Length > 0)
+            {
+                seen.Client.AddRange(client.ReceiveAll(toClient));
+            }
+
+            if (toServer.Length == 0 && toClient.Length == 0)
+            {
+                break;
+            }
+        }
+
+        return seen;
+    }
+}

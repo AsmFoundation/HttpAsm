@@ -1,8 +1,12 @@
 ; =============================================================================
-; tls/config.asm - a TLS 1.3 server's configuration (httpasm_tls13_server_config): checked once,
-; and what every connection would otherwise work out again made once: the Certificate message
-; (RFC 9846 4.5.1) built from the chain, the signature schemes the key makes (4.3.3), the
-; library's default groups and suites, and the sizes a connection needs.
+; tls/config.asm - TLS 1.3's configurations, a server's (httpasm_tls13_server_config) and a
+; client's (httpasm_tls13_client_config, 4d): each checked once, and what every connection would
+; otherwise work out again made once: the Certificate message (RFC 9846 4.5.1) built from the
+; chain, the signature schemes the key makes (4.3.3), the library's default groups and suites,
+; and the sizes a connection needs. The two configurations share their fields' layout up to
+; .memory (asserted below), so the routines both inits call (ha_tls_config_lists,
+; ha_tls_config_chain, ha_tls_key_schemes, ha_tls_key_signature_length) take either, and the
+; engine's shared routines read either.
 ;
 ; The key's schemes:
 ;   rsaEncryption   rsa_pss_rsae_sha256/384/512, each when the modulus holds RSASSA-PSS's
@@ -15,12 +19,20 @@
 ;                   each curve to its hash)
 ;   Ed25519, Ed448  ed25519, ed448
 ;
-; The sizes (output_min): what the largest exchange queues before the caller takes any of it: a
-; HelloRetryRequest and its change_cipher_spec, then the ServerHello with the largest share the
-; groups make, then the flight (EncryptedExtensions and a CertificateRequest with room for the
-; extensions 4c4 and 4f add, the Certificate, a CertificateVerify of the key's largest
-; signature, Finished) in records as small as a client's record_size_limit may make them (64:
-; 63 octets of content each), with their overhead, and the alert reserve.
+; The sizes (output_min), each what the largest exchange queues before the caller takes any of
+; it:
+;   a server's: a HelloRetryRequest and its change_cipher_spec, then the ServerHello with the
+;     largest share the groups make, then the flight (EncryptedExtensions and a
+;     CertificateRequest with room for the extensions 4c4 and 4f add, the Certificate, a
+;     CertificateVerify of the key's largest signature, Finished) in records as small as a
+;     client's record_size_limit may make them (64: 63 octets of content each), with their
+;     overhead, and the alert reserve;
+;   a client's: the larger of its first ClientHello (its shares) and a second one (the largest
+;     share a retry may name, or the first's shares again, with a cookie of TE_COOKIE_MAX), and
+;     the change_cipher_spec; then its flight or a post-handshake answer, the larger (a
+;     Certificate with a context of 255 octets, a CertificateVerify of the key's largest
+;     signature, Finished), in records of 63 octets of content (record_size_limit, 4f), with
+;     their overhead; a KeyUpdate's record and the alert reserve.
 ; =============================================================================
 default rel
 %include "httpasm_core.inc"
@@ -30,21 +42,26 @@ extern httpasm_certificate_read
 extern httpasm_public_key_read
 extern httpasm_private_key_matches
 extern ha_tls_kex_share_length
+extern ha_tls_kex_client_length
 
 CF_CERT         equ 0                               ; an httpasm_certificate
 CF_PUBLIC       equ httpasm_certificate_size        ; the leaf's httpasm_public_key
 CF_BUFFER       equ (CF_PUBLIC + httpasm_public_key_size + 15) / 16 * 16   ; the caller's buffer
-CF_LENGTH       equ CF_BUFFER + 8                   ; the Certificate message's octets so far
-CF_FRAME        equ CF_BUFFER + 16 + 8              ; (six pushes + this: rsp 16-aligned)
+CF_CAPACITY     equ CF_BUFFER + 8                   ; its octets
+CF_LENGTH       equ CF_CAPACITY + 8                 ; the Certificate message's octets so far
+CF_FRAME        equ CF_LENGTH + 8 + 8               ; (five pushes + this: rsp 16-aligned)
 
 CF_EXTENSIONS   equ 64                              ; EncryptedExtensions' and CertificateRequest's
-                                                    ; room each (4c4, 4f)
+                                                    ; room each (4c4, 4f); a ClientHello's for 4f's
+CF_CONTEXT      equ 255                             ; a post-handshake request's context at most
+                                                    ; (certificate_request_context<0..2^8-1>)
 
 section .rodata
 align 2
 ; The library's group order: post-quantum hybrid first where the client sent its share (Chrome
 ; and Firefox do), then the classical curves by cost, then the hybrids NIST's curves make, then
-; the finite fields (slowest: offered last).
+; the finite fields (slowest: offered last). A client's default shares are its first two: the
+; hybrid and x25519, as those browsers send.
 cf_groups:
     dw HTTPASM_TLS_GROUP_X25519MLKEM768, HTTPASM_TLS_GROUP_X25519, HTTPASM_TLS_GROUP_SECP256R1
     dw HTTPASM_TLS_GROUP_X448, HTTPASM_TLS_GROUP_SECP384R1, HTTPASM_TLS_GROUP_SECP521R1
@@ -57,6 +74,28 @@ cf_suites:
     dw HTTPASM_TLS_CHACHA20_POLY1305_SHA256
 CF_SUITES       equ ($ - cf_suites) / 2
 
+; static checks (a TIMES of -1 stops the assembly; of 0 emits nothing): every field the two
+; configurations share sits at the same offset, and they are the same size, so a routine reading
+; one reads the other
+%macro CF_SAME 1
+    times -(httpasm_tls13_client_config.%1 != httpasm_tls13_server_config.%1) db 0
+%endmacro
+    CF_SAME key
+    CF_SAME random
+    CF_SAME random_context
+    CF_SAME groups
+    CF_SAME group_count
+    CF_SAME suites
+    CF_SAME suite_count
+    CF_SAME flags
+    CF_SAME max_message
+    CF_SAME certificate
+    CF_SAME certificate_length
+    CF_SAME schemes
+    CF_SAME output_min
+    CF_SAME memory
+    times -(httpasm_tls13_client_config_size != httpasm_tls13_server_config_size) db 0
+
 section .text
 
 ; -----------------------------------------------------------------------------
@@ -65,10 +104,11 @@ section .text
 ;                                      size_t count, uint8_t *buffer, size_t capacity)
 ;   Checks a server's configuration and fills its "out" fields (the C header says what each
 ;   holds). Returns 0; -1 for no key or random source, no chain, a list over its bound, a group
-;   or suite the engine lacks, a max_message under 512, or a key that makes no TLS 1.3 signature;
-;   -2 for a certificate that does not parse, one over 2^24 - 1 octets, or a leaf whose key is
-;   not config->key's; -3 when buffer is too small (config->certificate_length then holds the
-;   octets needed). Clobbers the caller-saved registers.
+;   or suite the engine lacks, a max_message under 512, a flag the engine does not know, or a
+;   key that makes no TLS 1.3 signature; -2 for a certificate that does not parse, one over
+;   2^24 - 1 octets, or a leaf whose key is not config->key's; -3 when buffer is too small
+;   (config->certificate_length then holds the octets needed). Clobbers the caller-saved
+;   registers.
 ; -----------------------------------------------------------------------------
 global httpasm_tls13_server_config_init:function (httpasm_tls13_server_config_init.end - httpasm_tls13_server_config_init)
 align 16
@@ -79,13 +119,13 @@ httpasm_tls13_server_config_init:
     push    r13
     push    r14
     push    r15
-    sub     rsp, CF_FRAME
+    sub     rsp, 8                          ; (six pushes + 8: rsp 16-aligned at the calls)
     mov     rbx, rdi                        ; the configuration
     mov     r12, rsi                        ; the chain
     mov     r13, rdx                        ; its lengths
     mov     r14, rcx                        ; its count
-    mov     [rsp + CF_BUFFER], r8        ; (the buffer and its capacity, kept for the end)
-    mov     rbp, r9
+    mov     r15, r8                         ; the buffer
+    mov     rbp, r9                         ; its capacity
     mov     eax, -1
     cmp     qword [rbx + httpasm_tls13_server_config.key], 0
     je      .done
@@ -93,6 +133,310 @@ httpasm_tls13_server_config_init:
     je      .done
     test    r14, r14
     jz      .done
+    ; ---- groups, suites, max_message
+    call    ha_tls_config_lists
+    test    eax, eax
+    jnz     .done
+    ; ---- the flags: only the ones the engine knows (a caller asking for a behavior this
+    ; library lacks is told so, not served without it)
+    test    dword [rbx + httpasm_tls13_server_config.flags], ~(HTTPASM_TLS_CLIENT_AUTH_REQUEST | HTTPASM_TLS_CLIENT_AUTH_REQUIRE | HTTPASM_TLS_SERVER_GROUP_ORDER)
+    jnz     .refused
+    ; ---- the chain: each certificate read, the leaf's key the configuration's, the message built
+    mov     rdi, r12
+    mov     rsi, r13
+    mov     rdx, r14
+    mov     rcx, r15
+    mov     r8, rbp
+    call    ha_tls_config_chain
+    test    eax, eax
+    jnz     .done                           ; (-2 or -3)
+    ; ---- the schemes the key makes
+    mov     rsi, [rbx + httpasm_tls13_server_config.key]
+    call    ha_tls_key_schemes
+    test    rax, rax
+    jz      .refused                        ; none: the key cannot sign a TLS 1.3 handshake
+    mov     [rbx + httpasm_tls13_server_config.schemes], rax
+    ; ---- the sizes a connection needs
+    call    .sizes
+    xor     eax, eax
+    jmp     .done
+.refused:
+    mov     eax, -1
+.done:
+    add     rsp, 8
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; .sizes: the configuration's output_min and memory (the file's header says what output_min
+; holds). Calls leaves only: clobbers rax, rcx, rdx, rsi, rdi, r8, r9, r10.
+.sizes:
+    ; the largest share the groups make
+    xor     r8d, r8d
+    xor     edx, edx
+.share:
+    movzx   edi, word [rbx + httpasm_tls13_server_config.groups + rdx * 2]
+    call    ha_tls_kex_share_length         ; (the table tls/server.asm sizes a ServerHello from)
+    cmp     r8d, eax
+    cmovb   r8d, eax
+    inc     edx
+    cmp     edx, [rbx + httpasm_tls13_server_config.group_count]
+    jb      .share
+    ; the key's largest signature
+    mov     rsi, [rbx + httpasm_tls13_server_config.key]
+    call    ha_tls_key_signature_length
+    mov     r9d, eax
+    ; the flight's plaintext: EncryptedExtensions, CertificateRequest, Certificate,
+    ; CertificateVerify, Finished
+    mov     rax, [rbx + httpasm_tls13_server_config.certificate_length]
+    add     rax, 4 + 2 + CF_EXTENSIONS      ; EncryptedExtensions
+    add     rax, 4 + 1 + 2 + CF_EXTENSIONS  ; CertificateRequest
+    lea     rax, [rax + r9 + 4 + 2 + 2]     ; CertificateVerify
+    add     rax, 4 + 48                     ; Finished
+    ; its records' overhead (header, type, tag) at the smallest records a client may ask for: a
+    ; record_size_limit of 64 (RFC 8449 4) leaves 63 octets of content to a record, so any valid
+    ; client's flight fits
+    mov     r10, rax
+    lea     rax, [rax + 62]
+    xor     edx, edx
+    mov     ecx, 63
+    div     rcx                             ; the records
+    imul    rax, rax, HTTPASM_TLS_RECORD_HEADER + 1 + HTTPASM_TLS_TAG
+    add     rax, r10
+    ; then the HelloRetryRequest's record (93) and change_cipher_spec's (6), the ServerHello's
+    ; (95 and the share), the alert reserve and a KeyUpdate's record (27), rounded up
+    lea     rax, [rax + r8 + 93 + 6 + 95 + TE_ALERT_RESERVE + 27 + 63]
+    and     rax, -64
+    mov     [rbx + httpasm_tls13_server_config.output_min], rax
+    ; memory: the reassembly span (max_message), with client authentication the peer-chain span
+    ; (max_message again: server_init's split), and output_min, rounded to 16
+    mov     ecx, [rbx + httpasm_tls13_server_config.max_message]
+    add     rax, rcx
+    test    dword [rbx + httpasm_tls13_server_config.flags], HTTPASM_TLS_CLIENT_AUTH_REQUEST | HTTPASM_TLS_CLIENT_AUTH_REQUIRE
+    jz      .rounded
+    add     rax, rcx
+.rounded:
+    add     rax, 15
+    and     rax, -16
+    mov     [rbx + httpasm_tls13_server_config.memory], rax
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; int httpasm_tls13_client_config_init(httpasm_tls13_client_config *config,
+;                                      const uint8_t *const *chain, const size_t *lengths,
+;                                      size_t count, uint8_t *buffer, size_t capacity)
+;   Checks a client's configuration and fills its "out" fields (the C header says what each
+;   holds). The key and the chain go together: both (client authentication: the Certificate
+;   message built, the leaf matched to the key, its schemes) or neither (certificate 0, schemes
+;   0: a CertificateRequest is then declined). Returns 0; -1 for no random source, a key without
+;   a chain or a chain without a key, a list over its bound, a group or suite the engine lacks, a
+;   share_count over the groups' count or TE_SHARES_MAX, a flag the engine does not know, a
+;   max_message under 512 or one that cannot hold the shares' private parts (the peer-chain
+;   span keeps them until the ServerHello: the first hello's together, and each group's alone,
+;   since a retry may name any), or a key that makes no TLS 1.3 signature; -2 for a certificate
+;   that does not parse, one over 2^24 - 1 octets, or a leaf whose key is not config->key's; -3
+;   when buffer is too small (config->certificate_length then holds the octets needed). A
+;   share_count of 0 becomes 2 (1 with one group). Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+global httpasm_tls13_client_config_init:function (httpasm_tls13_client_config_init.end - httpasm_tls13_client_config_init)
+align 16
+httpasm_tls13_client_config_init:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 8                          ; (six pushes + 8: rsp 16-aligned at the calls)
+    mov     rbx, rdi
+    mov     r12, rsi
+    mov     r13, rdx
+    mov     r14, rcx
+    mov     r15, r8
+    mov     rbp, r9
+    mov     eax, -1
+    cmp     qword [rbx + httpasm_tls13_client_config.random], 0
+    je      .done
+    ; a key with its chain, or neither (a chain alone proves nothing: no key signs for it)
+    cmp     qword [rbx + httpasm_tls13_client_config.key], 0
+    je      .no_key
+    test    r14, r14
+    jz      .done
+    jmp     .lists
+.no_key:
+    test    r14, r14
+    jnz     .done
+.lists:
+    call    ha_tls_config_lists
+    test    eax, eax
+    jnz     .done
+    test    dword [rbx + httpasm_tls13_client_config.flags], ~HTTPASM_TLS_CLIENT_POST_AUTH
+    jnz     .refused
+    ; ---- the shares: share_count of the list's first groups
+    mov     eax, [rbx + httpasm_tls13_client_config.share_count]
+    test    eax, eax
+    jnz     .shares_given
+    mov     eax, 2                          ; the default: the hybrid and x25519 in our order
+    cmp     dword [rbx + httpasm_tls13_client_config.group_count], 2
+    jae     .shares_set
+    mov     eax, 1
+.shares_set:
+    mov     [rbx + httpasm_tls13_client_config.share_count], eax
+    jmp     .shares_checked
+.shares_given:
+    cmp     eax, TE_SHARES_MAX
+    ja      .refused
+    cmp     eax, [rbx + httpasm_tls13_client_config.group_count]
+    ja      .refused
+.shares_checked:
+    ; their private parts live in the peer-chain span (max_message octets) until the ServerHello
+    call    .privates                       ; -> r8 = the first hello's, r9 = any one group's most
+    mov     eax, [rbx + httpasm_tls13_client_config.max_message]
+    cmp     r8, rax
+    ja      .refused
+    cmp     r9, rax
+    ja      .refused
+    ; ---- our certificate, when there is a key
+    cmp     qword [rbx + httpasm_tls13_client_config.key], 0
+    je      .anonymous
+    mov     rdi, r12
+    mov     rsi, r13
+    mov     rdx, r14
+    mov     rcx, r15
+    mov     r8, rbp
+    call    ha_tls_config_chain
+    test    eax, eax
+    jnz     .done                           ; (-2 or -3)
+    mov     rsi, [rbx + httpasm_tls13_client_config.key]
+    call    ha_tls_key_schemes
+    test    rax, rax
+    jz      .refused                        ; none: the key cannot answer a CertificateRequest
+    mov     [rbx + httpasm_tls13_client_config.schemes], rax
+    jmp     .sized
+.anonymous:
+    xor     eax, eax
+    mov     [rbx + httpasm_tls13_client_config.certificate], rax
+    mov     [rbx + httpasm_tls13_client_config.certificate_length], rax
+    mov     [rbx + httpasm_tls13_client_config.schemes], rax
+.sized:
+    call    .sizes
+    xor     eax, eax
+    jmp     .done
+.refused:
+    mov     eax, -1
+.done:
+    add     rsp, 8
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; .privates: -> r8 = the private parts of the first share_count groups' shares together (the
+; first hello's), r9 = the most any one group of the list takes (a retry's), r10 = the shares'
+; octets in the first hello together, r11 = the largest share any one group makes. Calls a leaf:
+; clobbers rax, rcx, rdx, rsi, rdi.
+.privates:
+    xor     r8d, r8d
+    xor     r9d, r9d
+    xor     r10d, r10d
+    xor     r11d, r11d
+    xor     esi, esi                        ; the group's place
+.private_next:
+    movzx   edi, word [rbx + httpasm_tls13_client_config.groups + rsi * 2]
+    call    ha_tls_kex_client_length        ; -> eax = its share's octets, edx = its private parts'
+    cmp     r9d, edx
+    cmovb   r9d, edx
+    cmp     r11d, eax
+    cmovb   r11d, eax
+    cmp     esi, [rbx + httpasm_tls13_client_config.share_count]
+    jae     .private_later                  ; past the first hello's
+    add     r8d, edx
+    lea     r10d, [r10 + rax + 4]           ; (each KeyShareEntry's group and length too)
+.private_later:
+    inc     esi
+    cmp     esi, [rbx + httpasm_tls13_client_config.group_count]
+    jb      .private_next
+    ret
+
+; .sizes: output_min and memory (the file's header says what output_min holds). Calls leaves
+; only: clobbers rax, rcx, rdx, rsi, rdi, r8-r11.
+.sizes:
+    call    .privates                       ; (r10: the first hello's shares, r11: the largest)
+    ; a ClientHello's octets but its shares: the record's header, the message's, legacy_version,
+    ; random, the session id, the suites, compression, the extensions' length, supported_versions
+    ; (7), supported_groups (6 + the list), key_share's headers (6), signature_algorithms (28),
+    ; post_handshake_auth (4), and CF_EXTENSIONS for 4f's
+    mov     eax, [rbx + httpasm_tls13_client_config.suite_count]
+    mov     ecx, [rbx + httpasm_tls13_client_config.group_count]
+    lea     rax, [rax * 2 + HTTPASM_TLS_RECORD_HEADER + 4 + 2 + 32 + 1 + 32 + 2 + 2 + 2]
+    lea     rax, [rax + rcx * 2 + 7 + 6 + 6 + 28 + 4 + CF_EXTENSIONS]
+    ; the second hello's shares: one of the largest, or the first's again (a cookie-only retry),
+    ; the larger, with the cookie's extension (4 + 2 + TE_COOKIE_MAX); it is larger than the first
+    ; hello's whatever its shares
+    lea     rcx, [r11 + 4]
+    cmp     rcx, r10
+    cmovb   rcx, r10
+    lea     rax, [rax + rcx + 4 + 2 + TE_COOKIE_MAX + 6]   ; (+ change_cipher_spec's record)
+    mov     r10, rax                        ; the hello's room
+    ; the flight or a post-handshake answer: Certificate (ours, or an empty one) with a 255-octet
+    ; context, CertificateVerify of the key's largest signature, Finished
+    mov     rax, [rbx + httpasm_tls13_client_config.certificate_length]
+    test    rax, rax
+    jnz     .certified
+    mov     eax, 4 + 1 + 3                  ; an empty Certificate
+.certified:
+    add     rax, CF_CONTEXT
+    xor     r9d, r9d
+    mov     rsi, [rbx + httpasm_tls13_client_config.key]
+    test    rsi, rsi
+    jz      .verified                       ; no key: no CertificateVerify
+    push    rax
+    call    ha_tls_key_signature_length
+    mov     r9d, eax
+    pop     rax
+    lea     rax, [rax + r9 + 4 + 2 + 2]     ; CertificateVerify
+.verified:
+    add     rax, 4 + 48                     ; Finished
+    ; its records' overhead at 63 octets of content to a record (see the server's .sizes)
+    mov     r9, rax
+    lea     rax, [rax + 62]
+    xor     edx, edx
+    mov     ecx, 63
+    div     rcx
+    imul    rax, rax, HTTPASM_TLS_RECORD_HEADER + 1 + HTTPASM_TLS_TAG
+    add     rax, r9
+    ; with the hello's room, a KeyUpdate's record (27) and the alert reserve, rounded up
+    lea     rax, [rax + r10 + 27 + TE_ALERT_RESERVE + 63]
+    and     rax, -64
+    mov     [rbx + httpasm_tls13_client_config.output_min], rax
+    ; memory: the reassembly span and the peer-chain span (max_message each: client_init's
+    ; split) and output_min, rounded to 16
+    mov     ecx, [rbx + httpasm_tls13_client_config.max_message]
+    lea     rax, [rax + rcx * 2 + 15]
+    and     rax, -16
+    mov     [rbx + httpasm_tls13_client_config.memory], rax
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_tls_config_lists: rbx = a configuration (a server's or a client's: the fields both share):
+;   the groups given each checked against the engine's (cf_groups), or the library's order put
+;   in when none are; the suites likewise (RFC 9846 9.1's three AEAD suites); max_message 0
+;   made HTTPASM_TLS_MESSAGE_DEFAULT, or a given one held to 512 at least -> eax = 0, or -1 (the
+;   configuration then partly filled: init failed, and the caller says so). A leaf: clobbers
+;   rax, rcx, rdx, rsi, rdi.
+; -----------------------------------------------------------------------------
+global ha_tls_config_lists:function hidden (ha_tls_config_lists.end - ha_tls_config_lists)
+align 16
+ha_tls_config_lists:
     ; ---- groups: the library's order when none are given; each one the engine has
     mov     ecx, [rbx + httpasm_tls13_server_config.group_count]
     test    ecx, ecx
@@ -105,7 +449,7 @@ httpasm_tls13_server_config_init:
     jmp     .suites
 .groups_given:
     cmp     ecx, HTTPASM_TLS_GROUPS_MAX
-    ja      .done
+    ja      .refused
     xor     edx, edx
 .group_check:
     movzx   eax, word [rbx + httpasm_tls13_server_config.groups + rdx * 2]
@@ -143,15 +487,61 @@ httpasm_tls13_server_config_init:
     test    eax, eax
     jnz     .message_given
     mov     dword [rbx + httpasm_tls13_server_config.max_message], HTTPASM_TLS_MESSAGE_DEFAULT
-    jmp     .chain
+    xor     eax, eax
+    ret
 .message_given:
     cmp     eax, 512
     jb      .refused
-.chain:
-    ; ---- the flags: only the ones the engine knows (a caller asking for a behavior this
-    ; library lacks is told so, not served without it)
-    test    dword [rbx + httpasm_tls13_server_config.flags], ~(HTTPASM_TLS_CLIENT_AUTH_REQUEST | HTTPASM_TLS_CLIENT_AUTH_REQUIRE | HTTPASM_TLS_SERVER_GROUP_ORDER)
-    jnz     .refused
+    xor     eax, eax
+    ret
+.refused:
+    mov     eax, -1
+    ret
+
+; .group_index: eax = a NamedGroup -> rax = its index in cf_groups, or -1. A leaf: clobbers rcx,
+; rsi, rdi.
+.group_index:
+    lea     rsi, [rel cf_groups]
+    xor     ecx, ecx
+.group_scan:
+    cmp     ax, [rsi + rcx * 2]
+    je      .group_found
+    inc     ecx
+    cmp     ecx, CF_GROUPS
+    jb      .group_scan
+    mov     rax, -1
+    ret
+.group_found:
+    mov     eax, ecx
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_tls_config_chain: rbx = a configuration (either role's), rdi = the chain (pointers to DER
+;   certificates, the leaf first), rsi = their lengths, rdx = their count (1 at least), rcx = the
+;   caller's buffer, r8 = its capacity: each certificate read (httpasm_certificate_read), the
+;   leaf's public key matched to config->key (httpasm_private_key_matches), and the Certificate
+;   message (4.5.1: header, an empty certificate_request_context, each entry its cert_data and no
+;   extensions) built into the buffer: config->certificate and ->certificate_length -> eax = 0;
+;   -2 for a certificate that does not parse or is over 2^24 - 1 octets, a message body over a
+;   uint24, or a leaf whose key is not the configuration's; -3 when the buffer is too small
+;   (config->certificate_length then holds the octets needed, the buffer untouched). Clobbers
+;   the caller-saved registers; rbx kept.
+; -----------------------------------------------------------------------------
+global ha_tls_config_chain:function hidden (ha_tls_config_chain.end - ha_tls_config_chain)
+align 16
+ha_tls_config_chain:
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, CF_FRAME
+    mov     r12, rdi                        ; the chain
+    mov     r13, rsi                        ; its lengths
+    mov     r14, rdx                        ; its count
+    mov     [rsp + CF_BUFFER], rcx
+    mov     [rsp + CF_CAPACITY], r8
     ; ---- the chain: each certificate read; the leaf's key the configuration's
     xor     r15d, r15d                      ; the certificate
     mov     qword [rsp + CF_LENGTH], 4 + 1 + 3      ; the message's octets: header, context, list
@@ -190,7 +580,7 @@ httpasm_tls13_server_config_init:
     cmp     rcx, 0x00FFFFFF
     ja      .bad_chain                      ; the message's body over a uint24
     mov     [rbx + httpasm_tls13_server_config.certificate_length], rax
-    cmp     rax, rbp
+    cmp     rax, [rsp + CF_CAPACITY]
     ja      .small                          ; the buffer cannot hold it
     mov     rdi, [rsp + CF_BUFFER]
     mov     [rbx + httpasm_tls13_server_config.certificate], rdi
@@ -223,14 +613,6 @@ httpasm_tls13_server_config_init:
     inc     r15
     cmp     r15, r14
     jb      .entry
-    ; ---- the schemes the key makes
-    mov     rsi, [rbx + httpasm_tls13_server_config.key]
-    call    .schemes
-    test    rax, rax
-    jz      .refused                        ; none: the key cannot sign a TLS 1.3 handshake
-    mov     [rbx + httpasm_tls13_server_config.schemes], rax
-    ; ---- the sizes a connection needs
-    call    .sizes
     xor     eax, eax
     jmp     .done
 .small:
@@ -238,9 +620,6 @@ httpasm_tls13_server_config_init:
     jmp     .done
 .bad_chain:
     mov     eax, -2
-    jmp     .done
-.refused:
-    mov     eax, -1
 .done:
     add     rsp, CF_FRAME
     pop     r15
@@ -248,29 +627,16 @@ httpasm_tls13_server_config_init:
     pop     r13
     pop     r12
     pop     rbp
-    pop     rbx
     ret
+.end:
 
-; .group_index: eax = a NamedGroup -> rax = its index in cf_groups, or -1. A leaf: clobbers rcx,
-; rsi, rdi.
-.group_index:
-    lea     rsi, [rel cf_groups]
-    xor     ecx, ecx
-.group_scan:
-    cmp     ax, [rsi + rcx * 2]
-    je      .group_found
-    inc     ecx
-    cmp     ecx, CF_GROUPS
-    jb      .group_scan
-    mov     rax, -1
-    ret
-.group_found:
-    mov     eax, ecx
-    ret
-
-; .schemes: rsi = the private key -> rax = its HTTPASM_TLS_SCHEME_BIT_* (the file's header has
-; the rules). A leaf: clobbers rcx, rdx, rdi, r8, r9.
-.schemes:
+; -----------------------------------------------------------------------------
+; ha_tls_key_schemes: rsi = a private key -> rax = its HTTPASM_TLS_SCHEME_BIT_* (the file's
+;   header has the rules; 0: none, which init refuses). A leaf: clobbers rcx, rdx, rdi, r8, r9.
+; -----------------------------------------------------------------------------
+global ha_tls_key_schemes:function hidden (ha_tls_key_schemes.end - ha_tls_key_schemes)
+align 16
+ha_tls_key_schemes:
     xor     eax, eax
     mov     ecx, [rsi + httpasm_private_key.kind]
     cmp     ecx, HTTPASM_KEY_P256
@@ -338,75 +704,36 @@ httpasm_tls13_server_config_init:
     mov     eax, 1 << HTTPASM_TLS_SCHEME_BIT_ED448
 .schemes_done:
     ret
+.end:
 
-; .sizes: the configuration's output_min and memory (the file's header says what output_min
-; holds). Calls leaves only: clobbers rax, rcx, rdx, rsi, rdi, r8, r9, r10.
-.sizes:
-    ; the largest share the groups make
-    xor     r8d, r8d
-    xor     edx, edx
-.share:
-    movzx   edi, word [rbx + httpasm_tls13_server_config.groups + rdx * 2]
-    call    ha_tls_kex_share_length         ; (the table tls/server.asm sizes a ServerHello from)
-    cmp     r8d, eax
-    cmovb   r8d, eax
-    inc     edx
-    cmp     edx, [rbx + httpasm_tls13_server_config.group_count]
-    jb      .share
-    ; the key's largest signature: an RSA modulus' octets, or the curves' DER and EdDSA's
-    mov     rsi, [rbx + httpasm_tls13_server_config.key]
+; -----------------------------------------------------------------------------
+; ha_tls_key_signature_length: rsi = a private key -> eax = the octets of its largest
+;   CertificateVerify signature: an RSA modulus' octets, the curves' DER at its longest (a 0
+;   octet before each scalar with its top bit set), EdDSA's fixed lengths. The sizes are what a
+;   flight's room is reserved for. A leaf: clobbers rcx.
+; -----------------------------------------------------------------------------
+global ha_tls_key_signature_length:function hidden (ha_tls_key_signature_length.end - ha_tls_key_signature_length)
+align 16
+ha_tls_key_signature_length:
     mov     ecx, [rsi + httpasm_private_key.kind]
-    mov     r9d, 72                         ; P-256: 30 46 (02 21 00 r) (02 21 00 s)
+    mov     eax, 72                         ; P-256: 30 46 (02 21 00 r) (02 21 00 s)
     cmp     ecx, HTTPASM_KEY_P256
-    je      .signature
-    mov     r9d, 104                        ; P-384
+    je      .done
+    mov     eax, 104                        ; P-384
     cmp     ecx, HTTPASM_KEY_P384
-    je      .signature
-    mov     r9d, 141                        ; P-521: 30 81 8a ...
+    je      .done
+    mov     eax, 141                        ; P-521: 30 81 8a ...
     cmp     ecx, HTTPASM_KEY_P521
-    je      .signature
-    mov     r9d, 64
+    je      .done
+    mov     eax, 64
     cmp     ecx, HTTPASM_KEY_ED25519
-    je      .signature
-    mov     r9d, 114
+    je      .done
+    mov     eax, 114
     cmp     ecx, HTTPASM_KEY_ED448
-    je      .signature
-    mov     r9d, [rsi + httpasm_private_key.bits]
-    add     r9d, 7
-    shr     r9d, 3
-.signature:
-    ; the flight's plaintext: EncryptedExtensions, CertificateRequest, Certificate,
-    ; CertificateVerify, Finished
-    mov     rax, [rbx + httpasm_tls13_server_config.certificate_length]
-    add     rax, 4 + 2 + CF_EXTENSIONS      ; EncryptedExtensions
-    add     rax, 4 + 1 + 2 + CF_EXTENSIONS  ; CertificateRequest
-    lea     rax, [rax + r9 + 4 + 2 + 2]     ; CertificateVerify
-    add     rax, 4 + 48                     ; Finished
-    ; its records' overhead (header, type, tag) at the smallest records a client may ask for: a
-    ; record_size_limit of 64 (RFC 8449 4) leaves 63 octets of content to a record, so any valid
-    ; client's flight fits
-    mov     r10, rax
-    lea     rax, [rax + 62]
-    xor     edx, edx
-    mov     ecx, 63
-    div     rcx                             ; the records
-    imul    rax, rax, HTTPASM_TLS_RECORD_HEADER + 1 + HTTPASM_TLS_TAG
-    add     rax, r10
-    ; then the HelloRetryRequest's record (93) and change_cipher_spec's (6), the ServerHello's
-    ; (95 and the share), the alert reserve and a KeyUpdate's record (27), rounded up
-    lea     rax, [rax + r8 + 93 + 6 + 95 + TE_ALERT_RESERVE + 27 + 63]
-    and     rax, -64
-    mov     [rbx + httpasm_tls13_server_config.output_min], rax
-    ; memory: the reassembly span (max_message), with client authentication the peer-chain span
-    ; (max_message again: server_init's split), and output_min, rounded to 16
-    mov     ecx, [rbx + httpasm_tls13_server_config.max_message]
-    add     rax, rcx
-    test    dword [rbx + httpasm_tls13_server_config.flags], HTTPASM_TLS_CLIENT_AUTH_REQUEST | HTTPASM_TLS_CLIENT_AUTH_REQUIRE
-    jz      .rounded
-    add     rax, rcx
-.rounded:
-    add     rax, 15
-    and     rax, -16
-    mov     [rbx + httpasm_tls13_server_config.memory], rax
+    je      .done
+    mov     eax, [rsi + httpasm_private_key.bits]
+    add     eax, 7
+    shr     eax, 3
+.done:
     ret
 .end:

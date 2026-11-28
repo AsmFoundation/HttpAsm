@@ -2107,9 +2107,72 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
      key-exchange draw corrupted the caller's memory (now the whole of rax); and
      `httpasm_tls13_server_init` checks again the configuration's bounds that keep a connection
      inside its memory (a caller may edit a configuration after init).
-   - **4d, the client**: the client's state machine (Appendix A.1) on the same engine, against
-     the 4c server and against OpenSSL, BoringSSL-style servers and .NET; then **4e**, PSK
-     resumption, tickets, ticket requests and 0-RTT with anti-replay.
+   - **4d, the client** (planned 2026-11-28; `tls/client.asm`, with `tls/engine.asm`,
+     `tls/kex.asm`, `tls/sign.asm` and `tls/config.asm` shared with the server): the client's
+     state machine of RFC 9846 Appendix A.1 on the same engine, against the 4c server and against
+     OpenSSL, BoringSSL-style servers and .NET. Decisions:
+     - **The configuration** (`httpasm_tls13_client_config`, 152 octets) has the server
+       configuration's layout for the fields both read (the key, the random source, groups,
+       suites, flags, max_message, the Certificate message built from a chain, the key's
+       schemes, output_min, memory), so the engine's shared routines take either, and adds
+       `share_count`: the first ClientHello carries shares for the list's first share_count
+       groups (1 to 4; 0: two, X25519MLKEM768 and x25519 in the library's order, as Chrome and
+       Firefox send). A key and a chain are optional (client authentication: without them a
+       CertificateRequest is answered with an empty Certificate, 4.5.1-3#2). The one flag is
+       `HTTPASM_TLS_CLIENT_POST_AUTH` (post_handshake_auth offered; a request is then answered
+       with the configured certificate, or declined).
+     - **Memory and randomness are the caller's**, as the server's: the reassembly span, the
+       peer-chain span (the server's certificate_list, kept for the caller), the output span.
+       Before the ServerHello the peer-chain span holds the shares' private parts (an ML-KEM
+       decapsulation key is 2,400 or 3,168 octets: too large for the connection, and the chain
+       comes only after them), so the configuration's check requires max_message to hold the
+       first hello's private parts together and any one group's alone (a retry may name any).
+       The random source is drawn in a documented order: the client random, the
+       legacy_session_id, each share's private parts in the hello's order, a retry's share,
+       then a CertificateVerify's salt or hedge.
+     - **The first ClientHello** is queued by `httpasm_tls13_client_init`: TLS 1.3 alone in
+       supported_versions (until M3), the configured suites and groups, the shares, the 11
+       signature schemes the engine verifies (the CertificateRequest's list: the offer and the
+       check cannot disagree), post_handshake_auth when configured, and a 32-octet
+       legacy_session_id with one change_cipher_spec before the second flight (middlebox
+       compatibility, Appendix E.4, as OpenSSL, BoringSSL and Go always do). Its transcript runs
+       under both hashes until the ServerHello names the suite (the second context is the one
+       post-handshake authentication uses later).
+     - **The ServerHello** (4.2.3, 4.3.1, 4.3.8): legacy_version 0x0303 (protocol_version
+       otherwise, 4.2.3-4.2.1#2); supported_versions present (TLS 1.2 and older are M3's:
+       protocol_version) and 0x0304 (illegal_parameter otherwise); our legacy_session_id echoed,
+       a suite we offered, compression 0 (illegal_parameter each); its share in a group we sent a
+       share for (after a retry, the retry's group: illegal_parameter), checked by the group's own
+       code (a point off the curve, X25519's zero, an FFDHE value outside 1 < Y < p - 1, an
+       ML-KEM ciphertext's length: illegal_parameter). **A HelloRetryRequest** (4.2.4) once only
+       (a second: unexpected_message), its selected_group one of our supported_groups without a
+       share in the first hello (illegal_parameter), a change in the hello required
+       (illegal_parameter), its cookie echoed (TE_COOKIE_MAX octets at most: our bound); the
+       ServerHello after it keeps its suite and version (illegal_parameter).
+     - **The server's flight**: EncryptedExtensions with nothing we did not offer
+       (unsupported_extension; supported_groups is the server's information and taken), a
+       CertificateRequest with an empty context (illegal_parameter), its unknown extensions
+       ignored (4.4.2-4.4.1#2), a Certificate with an empty context and at least one entry
+       (decode_error, 4.5.1.3-2), entries without extensions (we offer none in 4d), the leaf's
+       key one the engine verifies (unsupported_certificate), the CertificateVerify under a
+       scheme we offered and the leaf's kind, verified (decrypt_error, 4.5.2-19), and Finished
+       compared in constant time (decrypt_error). **What the engine proves is that the server
+       holds its leaf's key; whether the chain is trusted and names the server is the caller's
+       until M3's validation** (`httpasm_tls13_peer_certificates` hands the chain over before
+       any application data is sent or taken: the CONNECTED event).
+     - **The client's flight**: change_cipher_spec (once), our Certificate and CertificateVerify
+       when asked (the scheme by the server's order among our key's), Finished; then the
+       application, exporter and resumption secrets (4e's tickets will use the last).
+     - **After the handshake**: NewSessionTicket is ignored until 4e (4.7.1-2#2), a
+       CertificateRequest is answered when post_handshake_auth was offered (unexpected_message
+       otherwise), and KeyUpdate, data and close_notify are the engine's, shared with the server.
+     - **Proof**: the 4c server engine as the peer (every group, suite, key kind, retry, client
+       authentication both ways and after the handshake); .NET's SslStream and `openssl
+       s_server` as the peers; a scripted server in the tests that breaks each rule above in
+       turn; a fuzzer of hostile server flights (`tests/fuzz/tls_client.c`); the constant-time
+       check with the engine's client against its server (both sides' secrets marked); the
+       stack check; the coverage gate.
+     Then **4e**, PSK resumption, tickets, ticket requests and 0-RTT with anti-replay.
    - **4f, the extensions** of the other documents (SNI, ALPN, record size limit, delegated
      credentials, ECH with HPKE, the key log), and **4g, certificate compression**.
 5. *HTTPS:*

@@ -186,6 +186,8 @@ extern httpasm_tls13_key_update_read ; int (body, length): 0, 1, -alert
 extern httpasm_tls_random            ; int (context, out, length): getrandom as the engine's random source
 extern httpasm_tls13_server_config_init ; int (config, chain, lengths, count, buffer, capacity): 0, -1, -2, -3
 extern httpasm_tls13_server_init     ; int (connection, config, memory, length): 0, -1
+extern httpasm_tls13_client_config_init ; int (config, chain, lengths, count, buffer, capacity): 0, -1, -2, -3
+extern httpasm_tls13_client_init     ; int (connection, config, memory, length): 0, -1 (the ClientHello queued)
 extern httpasm_tls13_receive         ; int64_t (connection, in, length, event): consumed, 0 (more), -1 (failed)
 extern httpasm_tls13_output          ; size_t (connection, const uint8_t **out): octets queued
 extern httpasm_tls13_output_done     ; void (connection, n)

@@ -274,13 +274,14 @@ internal sealed unsafe class TlsServerHarness : IDisposable
         }
     }
 
-    /// <summary>The engine's random callback: the script in the context fills the draw.</summary>
+    /// <summary>The engine's random callback: the script in the context fills the draw. Shared
+    /// with <see cref="TlsClientHarness"/>: both roles draw through the same configuration field.</summary>
     /// <param name="context">The script's GCHandle.</param>
     /// <param name="output">The octets to fill.</param>
     /// <param name="length">How many.</param>
     /// <returns>0, or -1 when the script refuses.</returns>
     [UnmanagedCallersOnly]
-    private static int Draw(void* context, byte* output, nuint length)
+    internal static int Draw(void* context, byte* output, nuint length)
     {
         var script = (RandomScript)GCHandle.FromIntPtr((nint)context).Target!;
         return script.Next(new Span<byte>(output, (int)length)) ? 0 : -1;

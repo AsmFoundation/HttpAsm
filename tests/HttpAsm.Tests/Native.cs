@@ -1098,6 +1098,34 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_tls13_server_init")]
     internal static partial int Tls13ServerInit(TlsConnection* connection, TlsServerConfig* config, byte* memory, nuint length);
 
+    /// <summary>int httpasm_tls13_client_config_init(config, chain, lengths, count, buffer,
+    /// capacity): a client's configuration checked and its "out" fields filled; the key and the
+    /// chain go together (both for client authentication, or neither).</summary>
+    /// <param name="config">The configuration, its "in" fields set.</param>
+    /// <param name="chain">Our DER certificates, the leaf first (null with count 0: no key).</param>
+    /// <param name="lengths">Their octets.</param>
+    /// <param name="count">How many (0 without a key).</param>
+    /// <param name="buffer">Where our Certificate message is built (it must outlive the
+    /// configuration); unused without a key.</param>
+    /// <param name="capacity">Its octets.</param>
+    /// <returns>0; -1 (a setting refused, or the key and chain not given together), -2 (the
+    /// chain or the key's match), -3 (buffer too small).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_tls13_client_config_init")]
+    internal static partial int Tls13ClientConfigInit(TlsClientConfig* config, byte** chain, nuint* lengths, nuint count, byte* buffer, nuint capacity);
+
+    /// <summary>int httpasm_tls13_client_init(connection, config, memory, length): a client
+    /// connection started, its ClientHello queued in the output (the random source drawn: the
+    /// client random, the legacy_session_id, the shares' private parts).</summary>
+    /// <param name="connection">The connection to start.</param>
+    /// <param name="config">An initialized client configuration (kept by pointer).</param>
+    /// <param name="memory">The connection's spans (kept until it is wiped).</param>
+    /// <param name="length">Their octets: config->memory at least.</param>
+    /// <returns>0; -1 when length is too small or the configuration's bounds were edited away
+    /// (nothing written), or when the random source failed (the connection failed with
+    /// internal_error, nothing queued).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_tls13_client_init")]
+    internal static partial int Tls13ClientInit(TlsConnection* connection, TlsClientConfig* config, byte* memory, nuint length);
+
     /// <summary>int64_t httpasm_tls13_receive(connection, in, length, event).</summary>
     /// <param name="connection">The connection.</param>
     /// <param name="input">What arrived (a protected record is opened in place).</param>

@@ -1483,6 +1483,69 @@ internal unsafe struct TlsServerConfig
     public fixed ulong Reserved[4];
 }
 
+/// <summary>
+/// httpasm_tls13_client_config (httpasm.h): a TLS 1.3 client's settings, 152 octets, laid out as
+/// <see cref="TlsServerConfig"/> for every field both have (the library asserts the offsets).
+/// The caller fills the "in" fields and httpasm_tls13_client_config_init fills the rest; like the
+/// server's, it must stay where it was initialized while connections use it.
+/// </summary>
+internal unsafe struct TlsClientConfig
+{
+    /// <summary>In: our key for client authentication, or null (a CertificateRequest is then
+    /// declined with an empty Certificate); it must outlive the configuration.</summary>
+    public PrivateKey* Key;
+
+    /// <summary>In: the random source, int (*)(void *context, uint8_t *out, size_t length).</summary>
+    public delegate* unmanaged<void*, byte*, nuint, int> Random;
+
+    /// <summary>In: its first argument.</summary>
+    public void* RandomContext;
+
+    /// <summary>In: NamedGroups in our order (supported_groups).</summary>
+    public fixed ushort Groups[16];
+
+    /// <summary>In: how many; 0 asks for the library's order.</summary>
+    public uint GroupCount;
+
+    /// <summary>In: cipher suites in our order.</summary>
+    public fixed ushort Suites[4];
+
+    /// <summary>In: how many; 0 asks for the library's order.</summary>
+    public uint SuiteCount;
+
+    /// <summary>In: HTTPASM_TLS_CLIENT_POST_AUTH (<see cref="TlsEngine.ClientPostAuth"/>).</summary>
+    public uint Flags;
+
+    /// <summary>In: the largest handshake message a connection gathers (0: 16,384); it must also
+    /// hold the shares' private parts, which wait in the peer-chain span for the ServerHello.</summary>
+    public uint MaxMessage;
+
+    /// <summary>Out: our Certificate message when a key and a chain were given, else null.</summary>
+    public byte* Certificate;
+
+    /// <summary>Out: its octets (or, after -3, the octets the buffer must hold).</summary>
+    public nuint CertificateLength;
+
+    /// <summary>Out: the HTTPASM_TLS_SCHEME_BIT_* of the schemes our key makes (0: no key).</summary>
+    public ulong Schemes;
+
+    /// <summary>Out: the output span a connection needs at least.</summary>
+    public nuint OutputMin;
+
+    /// <summary>Out: a connection's memory: two max_message spans plus output_min.</summary>
+    public nuint Memory;
+
+    /// <summary>In: key shares in the first ClientHello, for the first groups (1 to 4; 0: two, or
+    /// one with a single group).</summary>
+    public uint ShareCount;
+
+    /// <summary>Unused.</summary>
+    public uint Reserved0;
+
+    /// <summary>Unused.</summary>
+    public fixed ulong Reserved[3];
+}
+
 /// <summary>httpasm_tls13_event (httpasm.h): what httpasm_tls13_receive reports, 32 octets.</summary>
 internal unsafe struct TlsEvent
 {
@@ -1505,11 +1568,11 @@ internal unsafe struct TlsEvent
     public uint Reserved;
 }
 
-/// <summary>httpasm_tls13_connection (httpasm.h): one connection's state, 3,008 octets, opaque.</summary>
+/// <summary>httpasm_tls13_connection (httpasm.h): one connection's state, 3,040 octets, opaque.</summary>
 internal unsafe struct TlsConnection
 {
     /// <summary>The state (its secrets included: httpasm_tls13_wipe it).</summary>
-    public fixed ulong Opaque[376];
+    public fixed ulong Opaque[380];
 }
 
 /// <summary>The engine's constants (httpasm.h): NamedGroups, SignatureSchemes, their bits, the
@@ -1559,6 +1622,10 @@ internal static class TlsEngine
     /// <summary>HTTPASM_TLS_SERVER_GROUP_ORDER: the server's first group the client supports,
     /// even at the cost of a HelloRetryRequest.</summary>
     public const uint ServerGroupOrder = 4;
+
+    /// <summary>HTTPASM_TLS_CLIENT_POST_AUTH (a client configuration's flag): post_handshake_auth
+    /// offered, and a server's later CertificateRequest answered (or declined without a key).</summary>
+    public const uint ClientPostAuth = 8;
 
     /// <summary>HTTPASM_TLS_EVENT_NONE.</summary>
     public const uint EventNone = 0;

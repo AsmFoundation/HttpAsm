@@ -3,10 +3,11 @@
 ; in (one a call, opened in place in the caller's buffer) and out (sealed into the caller's
 ; output span), the handshake messages' reassembly across records and their transcript, the
 ; alerts, application data, close_notify and KeyUpdate. What a handshake says is the role's
-; (tls/server.asm; the client's is 4d's): the engine hands it whole messages and sends what it
-; answers.
+; (tls/server.asm, tls/client.asm): the engine hands it whole messages and sends what it answers.
 ;
-; The caller's memory (httpasm_tls13_server_init) holds two spans beside the connection:
+; The caller's memory (httpasm_tls13_server_init, httpasm_tls13_client_init) holds two spans
+; beside the connection, and with client authentication (a server's) or always (a client's) a
+; third, the peer's chain between them:
 ;   - the reassembly span (.message): a handshake message that goes on past its record is
 ;     gathered there, the configuration's max_message octets at most (illegal_parameter past
 ;     that, also for a message whole in one record, so that what is accepted does not depend
@@ -53,6 +54,7 @@ extern httpasm_tls13_record_key_init
 extern httpasm_tls13_update_secret
 extern httpasm_tls13_key_update_read
 extern ha_tls_server_message
+extern ha_tls_client_message
 
 section .text
 
@@ -516,10 +518,10 @@ ha_tls_key_update_send:
 ; -----------------------------------------------------------------------------
 ; ha_tls_message: rbx = the connection, rsi = a whole handshake message (header and body), rdx =
 ;   its octets -> eax = TM_* flags, or minus an alert. Before the handshake completes, the role
-;   reads it (tls/server.asm; the client's machine is 4d's); after, the messages either side may
-;   get: KeyUpdate (4.7.3) here, and the server's post-handshake authentication's (the client's
-;   answer to our CertificateRequest: tls/server.asm, which refuses whatever else comes); the
-;   client's NewSessionTicket with 4d.
+;   reads it (tls/server.asm, tls/client.asm); after, the messages either side may get:
+;   KeyUpdate (4.7.3) here, the server's post-handshake authentication's (the client's answer to
+;   our CertificateRequest: tls/server.asm, which refuses whatever else comes), and the client's
+;   NewSessionTicket and post-handshake CertificateRequest (tls/client.asm, likewise).
 ; -----------------------------------------------------------------------------
 align 16
 ha_tls_message:
@@ -527,13 +529,13 @@ ha_tls_message:
     je      .post
     mov     dword [rbx + httpasm_tls13_connection.ignored], 0  ; a handshake message is progress
     test    dword [rbx + httpasm_tls13_connection.flags], TF_CLIENT
-    jnz     .unexpected
+    jnz     ha_tls_client_message           ; (a tail call: the client's machine, 4d)
     jmp     ha_tls_server_message           ; (a tail call)
 .post:
     cmp     byte [rsi], HTTPASM_TLS_KEY_UPDATE
     je      .key_update
     test    dword [rbx + httpasm_tls13_connection.flags], TF_CLIENT
-    jnz     .unexpected
+    jnz     ha_tls_client_message           ; (a tail call: it counts what it ignores itself)
     mov     dword [rbx + httpasm_tls13_connection.ignored], 0  ; (an answer's message is progress)
     jmp     ha_tls_server_message           ; (a tail call: CONNECTED's messages, 4.7.2)
 .key_update:
@@ -778,9 +780,10 @@ httpasm_tls13_receive:
     cmp     eax, HTTPASM_TLS_CONTENT_ALERT
     jne     .open
     ; a plaintext alert under the peer's keys: a peer that failed before it had its keys, until
-    ; the handshake completes (Appendix A.1's note); none after
+    ; the handshake completes (Appendix A.1's note); none after. Equality, not order: the
+    ; client's states lie above CONNECTED (FAILED never reaches here: the call's start answers it)
     cmp     dword [rbx + httpasm_tls13_connection.state], TS_CONNECTED
-    jae     .unexpected
+    je      .unexpected
     lea     rsi, [r12 + HTTPASM_TLS_RECORD_HEADER]
     lea     rdx, [r13 - HTTPASM_TLS_RECORD_HEADER]
     jmp     .alert
@@ -1118,9 +1121,11 @@ httpasm_tls13_key_update:
 ; -----------------------------------------------------------------------------
 ; int httpasm_tls13_negotiated(const httpasm_tls13_connection *c, uint32_t *suite, uint32_t *group,
 ;                              uint32_t *scheme)
-;   What the handshake chose so far (0 for what is not chosen; any pointer may be NULL). Returns
-;   0 before a ServerHello or HelloRetryRequest, 1 while the handshake goes on, 2 once connected,
-;   -1 after a failure. A leaf: clobbers rax.
+;   What the handshake chose so far (0 for what is not chosen; any pointer may be NULL; a
+;   client's scheme is the server's CertificateVerify's). Returns 0 before a ServerHello (a
+;   server's before it sent its ServerHello or HelloRetryRequest; a client's until the server's
+;   ServerHello came, a HelloRetryRequest's suite and group already reported), 1 while the
+;   handshake goes on, 2 once connected, -1 after a failure. A leaf: clobbers rax.
 ; -----------------------------------------------------------------------------
 global httpasm_tls13_negotiated:function (httpasm_tls13_negotiated.end - httpasm_tls13_negotiated)
 align 16
@@ -1147,6 +1152,8 @@ httpasm_tls13_negotiated:
     je      .connected
     test    eax, eax
     jz      .start
+    cmp     eax, TC_WAIT_SH
+    je      .start                          ; a client before the ServerHello (a retry's included)
     mov     eax, 1
     ret
 .connected:
