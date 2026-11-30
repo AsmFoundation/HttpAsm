@@ -2467,6 +2467,25 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
          server_init, asking for client certificates with no span kept for one (internal_error:
          a test case), and the switch's check of the peer-chain span's size, which nothing
          reaches (both spans are server_init's max_message: proven in `unreachable.tsv`).
+     - **4f2, RFC 9963's legacy RSASSA-PKCS1-v1_5 code points** (`tls/sign.asm`,
+       `tls/server.asm`): rsa_pkcs1_sha256_legacy (0x0420), _sha384_legacy (0x0520) and
+       _sha512_legacy (0x0620), for the client's CertificateVerify alone, behind a server flag,
+       `HTTPASM_TLS_LEGACY_PKCS1` (off by default: 9963 3's SHOULD). With it, every
+       CertificateRequest - the handshake's and a post-handshake one - lists the three after the
+       11 schemes (last: a client that can sign better picks that), and a client's signature
+       under one is verified as RSASSA-PKCS1-v1_5 (RFC 8017 8.2.2: the DigestInfo compared whole,
+       its NULL parameter and DER included, 9963 4.2), the hash by the code point's high octet,
+       for an rsaEncryption leaf alone (an RSASSA-PSS key makes PSS only, RFC 4055). Without
+       the flag a client signing under one gets illegal_parameter (a scheme we did not list,
+       9963 3's MUST NOT). The client never lists them and refuses a server's CertificateVerify
+       under one (illegal_parameter: 9963 3), and never signs with them (our RSA keys make PSS,
+       so a request listing only the legacy points is declined with an empty Certificate).
+       **Proof**: `TlsLegacyPkcs1Tests` (7: each code point taken when configured, .NET's
+       PKCS#1 v1.5 signing; refused without the flag; a DigestInfo without its NULL, another
+       hash's, a PSS signature and one of other content refused, a hand-made well-formed one
+       the control; an RSASSA-PSS key's certificate refused; a post-handshake request and its
+       answer; the client's three refusals), the stack check (the post-handshake request's frame
+       grew by 16 octets), the coverage gate.
 5. *HTTPS:*
    - TLS in the drivers on both backends, with h2 or http/1.1 chosen by ALPN;
    - TLS in the C ABI client;

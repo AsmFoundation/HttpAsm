@@ -779,8 +779,12 @@ public sealed class Http2FrameTests
     {
         Platform.RequireLinuxX64();
         using var server = NewServer(idleMs: 300);
-        using var c = new H2Connection(server.Port);
+        // the clock starts before the connection: a field block that never ends is no progress,
+        // so the server's idle time runs from the connection's preface, not from the HEADERS -
+        // a clock started after the handshake (slow under the Coverage build on a loaded
+        // machine: 213 and 236 ms were seen) would see the cut "early" by the handshake's time
         var clock = Stopwatch.StartNew();
+        using var c = new H2Connection(server.Port);
         if (attack == "slow-headers")
         {
             c.SendFrame(Headers, EndStream, 1, c.RequestBlock()[..1]); // a block that never ends

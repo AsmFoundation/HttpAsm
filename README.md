@@ -68,7 +68,9 @@ family, next to [KvAsm](https://github.com/AsmFoundation/KvAsm) and
 >   record_size_limit, tickets and sessions bound to their server name and protocol, and the key
 >   log (RFC 9850's labels, through a callback; against OpenSSL's `-keylogfile` line for line).
 >   **The key log hands every secret to the caller: never in production - a build with
->   `HttpAsmNoKeyLog=true` cannot log at all.**
+>   `HttpAsmNoKeyLog=true` cannot log at all.** A server may also take RFC 9963's legacy RSA
+>   PKCS#1 v1.5 signatures from clients whose keys make nothing else (smart cards:
+>   `HTTPASM_TLS_LEGACY_PKCS1`, off by default); a client never offers or takes them.
 >
 > [docs/DESIGN.md](docs/DESIGN.md) holds the decisions, the architecture and the milestones;
 > [benchmarks/](benchmarks/README.md) holds the measurements.
