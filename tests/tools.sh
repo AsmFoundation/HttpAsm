@@ -270,5 +270,14 @@ for pin in \
   rsa_pkcs1_4096_sig_gen_test.json:f13eadbec6c45291cb33e6b2fa0a0c2b862d0bd2eaec29f930d3b78067cd48c7; do
   fetch "wycheproof/${pin%%:*}" "$wycheproof/${pin%%:*}" "${pin##*:}"
 done
+#   HPKE (HpkeTests): the CFRG's test vectors of RFC 9180, the file RFC 9180 A names, at
+#   cfrg/draft-irtf-cfrg-hpke commit 5f503c5: 128 setups - DHKEM(P-256), DHKEM(P-521),
+#   DHKEM(X25519) and DHKEM(X448), HKDF-SHA256 and HKDF-SHA512, every AEAD and export-only, all
+#   four modes - each with its keys, secrets, 257 messages (an AEAD's) and 3 exports.
+#   DHKEM(P-384) and HKDF-SHA384 are not in it: HpkeTests holds those to a reference of its own.
+mkdir -p "$tools/cfrg"
+fetch cfrg/hpke-test-vectors.json \
+  https://raw.githubusercontent.com/cfrg/draft-irtf-cfrg-hpke/5f503c564da00b0687b3de75f1dfbdfc4079ad31/test-vectors.json \
+  61fc662f01996cd06d713dacf5e133167bd309a1f329442d53f1e21a47b3ede6
 
 echo "$tools"

@@ -43,7 +43,7 @@ public sealed unsafe class TlsServerTests
         Assert.Equal((uint)sizeof(TlsClientOptions), Native.StructSize(38));
         Assert.Equal(96, sizeof(TlsDelegation));
         Assert.Equal((uint)sizeof(TlsDelegation), Native.StructSize(39));
-        Assert.Equal(0u, Native.StructSize(40));
+        Assert.Equal(0u, Native.StructSize(42));                    // past the table (40, 41: HpkeTests')
     }
 
     /// <summary>One section of RFC 8448 as a server sees it.</summary>

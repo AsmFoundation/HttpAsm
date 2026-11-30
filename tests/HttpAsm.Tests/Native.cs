@@ -1324,6 +1324,73 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_tls_delegated_credential_make")]
     internal static partial long TlsDelegatedCredentialMake(byte* output, nuint capacity, TlsDelegation* delegation);
 
+    /// <summary>int64_t httpasm_hpke_setup_sender(ctx, params, enc, capacity) (4f4): RFC 9180's
+    /// SetupS of the params' mode.</summary>
+    /// <param name="context">The context to set up.</param>
+    /// <param name="parameters">The setup's inputs.</param>
+    /// <param name="enc">Where enc goes.</param>
+    /// <param name="capacity">Its room.</param>
+    /// <returns>Npk; -1 refused (the context zeroed); -2 too little room; -3 the random source failed.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_hpke_setup_sender")]
+    internal static partial long HpkeSetupSender(HpkeContext* context, HpkeParams* parameters, byte* enc, nuint capacity);
+
+    /// <summary>int httpasm_hpke_setup_receiver(ctx, params, enc, enc_length) (4f4): RFC 9180's
+    /// SetupR of the params' mode.</summary>
+    /// <param name="context">The context to set up.</param>
+    /// <param name="parameters">The setup's inputs.</param>
+    /// <param name="enc">The encapsulated key.</param>
+    /// <param name="encLength">Its octets.</param>
+    /// <returns>0; -1 refused (the context zeroed).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_hpke_setup_receiver")]
+    internal static partial int HpkeSetupReceiver(HpkeContext* context, HpkeParams* parameters, byte* enc, nuint encLength);
+
+    /// <summary>int64_t httpasm_hpke_seal(ctx, aad, aad_length, plaintext, length, out) (4f4).</summary>
+    /// <param name="context">A sender's context.</param>
+    /// <param name="aad">The associated data.</param>
+    /// <param name="aadLength">Its octets.</param>
+    /// <param name="plaintext">The plaintext.</param>
+    /// <param name="length">Its octets.</param>
+    /// <param name="output">Where the ciphertext and tag go (may be the plaintext).</param>
+    /// <returns>length + 16, or -1 (nothing written, the sequence kept).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_hpke_seal")]
+    internal static partial long HpkeSeal(HpkeContext* context, byte* aad, nuint aadLength, byte* plaintext, nuint length, byte* output);
+
+    /// <summary>int64_t httpasm_hpke_open(ctx, aad, aad_length, ciphertext, length, out) (4f4).</summary>
+    /// <param name="context">A recipient's context.</param>
+    /// <param name="aad">The associated data.</param>
+    /// <param name="aadLength">Its octets.</param>
+    /// <param name="ciphertext">The ciphertext, its tag last.</param>
+    /// <param name="length">Its octets.</param>
+    /// <param name="output">Where the plaintext goes (may be the ciphertext).</param>
+    /// <returns>length - 16, or -1 (a tag that fails: the output zeroed, the sequence kept).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_hpke_open")]
+    internal static partial long HpkeOpen(HpkeContext* context, byte* aad, nuint aadLength, byte* ciphertext, nuint length, byte* output);
+
+    /// <summary>int httpasm_hpke_export(ctx, exporter_context, context_length, out, length) (4f4).</summary>
+    /// <param name="context">Either role's context.</param>
+    /// <param name="exporterContext">exporter_context.</param>
+    /// <param name="contextLength">Its octets.</param>
+    /// <param name="output">Where the secret goes.</param>
+    /// <param name="length">L.</param>
+    /// <returns>0, or -1.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_hpke_export")]
+    internal static partial int HpkeExport(HpkeContext* context, byte* exporterContext, nuint contextLength, byte* output, nuint length);
+
+    /// <summary>int httpasm_hpke_derive_key_pair(kem, ikm, ikm_length, private_key, public_key) (4f4).</summary>
+    /// <param name="kem">kem_id.</param>
+    /// <param name="ikm">The input keying material.</param>
+    /// <param name="ikmLength">Its octets (Nsk at least).</param>
+    /// <param name="privateKey">Where the private key goes (Nsk octets).</param>
+    /// <param name="publicKey">Where the public key goes (Npk octets).</param>
+    /// <returns>0, or -1.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_hpke_derive_key_pair")]
+    internal static partial int HpkeDeriveKeyPair(uint kem, byte* ikm, nuint ikmLength, byte* privateKey, byte* publicKey);
+
+    /// <summary>void httpasm_hpke_wipe(ctx) (4f4): the context zeroed.</summary>
+    /// <param name="context">The context.</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_hpke_wipe")]
+    internal static partial void HpkeWipe(HpkeContext* context);
+
     /// <summary>void httpasm_tls13_wipe(connection).</summary>
     /// <param name="connection">The connection (its spans zeroed too).</param>
     [LibraryImport(Library, EntryPoint = "httpasm_tls13_wipe")]

@@ -95,7 +95,9 @@ public sealed class TlsResumptionInteropTests
 
             run = TlsOpenSslCliTests.SClient(credential, $"-sess_in {sessionFile}", ["second\n"], configure: settings, inspect: s => resumed = s.Resumed().Answer);
             Assert.Contains("second", run.Out);
-            Assert.Equal(1, resumed);
+            // (once, under a whole suite's load in the coverage gate, this run was a full
+            // handshake: s_client's own words then say whether it offered the session at all)
+            Assert.True(resumed == 1, $"not resumed ({resumed}):\n{run.Out}\n{run.Err}");
 
             var seen = new List<TlsServerHarness.Received>();
             run = TlsOpenSslCliTests.SClient(credential, $"-sess_in {sessionFile} -early_data {earlyFile}", ["third\n"], configure: settings, seen: seen,

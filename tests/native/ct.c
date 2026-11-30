@@ -39,7 +39,10 @@
  * record, a named hello with both sides' protocols and key logs (4f); resumption with 0-RTT
  * (ct_resumption: 4e's tickets, binders and early data, and a named resumption, 4f); and
  * delegated credentials (ct_delegated, 4f3: the maker with the leaf's key secret, both engines
- * with the server's credential, its key secret).
+ * with the server's credential, its key secret); and HPKE (hpke(), 4f4: every KEM in base and
+ * auth_psk mode, the AEADs in turn, DeriveKeyPair's ikm, both private keys, the PSK and the
+ * plaintext secret - what HPKE publishes by design is crypto/hpke.asm's HP_VERDICT: a NIST
+ * candidate refused, a key or DH refused - and the AEAD's tag verdict).
  *
  * Outside valgrind the client requests do nothing and the run proves nothing: the program then
  * says so and exits 2. Usage: valgrind --error-exitcode=1 ct (tests/ct/run.sh).
@@ -2674,6 +2677,104 @@ static void engine(const char *tier)
     }
 }
 
+/* hpke: RFC 9180 under memcheck (4f4): for each KEM (P-256, P-384, P-521, X25519, X448, on
+ * HKDF-SHA256/384/512 in turn) in base and auth_psk mode, the AEADs rotated (AES-128-GCM,
+ * AES-256-GCM, ChaCha20Poly1305, export-only): DeriveKeyPair of a secret ikm for both parties'
+ * keys (the public keys published after), the sender's setup from a secret ephemeral ikm with
+ * the secret skS and PSK, the recipient's with the secret skR, a secret plaintext sealed and
+ * opened, a forged ciphertext refused, an export from each side. Outputs are published before
+ * the program compares them (its own branches are not the library's). */
+static void hpke(const char *tier)
+{
+    static const struct {
+        uint16_t kem, kdf;
+        size_t nsk, npk;
+    } suites[] = {
+        { HTTPASM_HPKE_KEM_P256_SHA256, HTTPASM_HPKE_KDF_SHA256, 32, 65 },
+        { HTTPASM_HPKE_KEM_P384_SHA384, HTTPASM_HPKE_KDF_SHA384, 48, 97 },
+        { HTTPASM_HPKE_KEM_P521_SHA512, HTTPASM_HPKE_KDF_SHA512, 66, 133 },
+        { HTTPASM_HPKE_KEM_X25519_SHA256, HTTPASM_HPKE_KDF_SHA384, 32, 32 },
+        { HTTPASM_HPKE_KEM_X448_SHA512, HTTPASM_HPKE_KDF_SHA256, 56, 56 },
+    };
+    static const uint16_t aeads[] = { HTTPASM_HPKE_AEAD_AES128_GCM, HTTPASM_HPKE_AEAD_AES256_GCM,
+                                      HTTPASM_HPKE_AEAD_CHACHA20_POLY1305, HTTPASM_HPKE_AEAD_EXPORT_ONLY };
+    static httpasm_hpke_context sender, receiver;
+    for (size_t k = 0; k < sizeof suites / sizeof suites[0]; k++) {
+        for (uint8_t mode = 0; mode <= 3; mode = (uint8_t)(mode + 3)) {
+            size_t nsk = suites[k].nsk, npk = suites[k].npk;
+            uint8_t ikm_r[66], ikm_s[66], ikm_e[66], sk_r[66], pk_r[133], sk_s[66], pk_s[133], enc[133];
+            uint8_t psk[40], info[23], aad[9], plain[77], sealed[93], opened[77], ex_s[48], ex_r[48];
+            fill(ikm_r, nsk, (unsigned)(300 + k));
+            fill(ikm_s, nsk, (unsigned)(310 + k));
+            fill(ikm_e, nsk, (unsigned)(320 + k + mode));
+            fill(psk, sizeof psk, (unsigned)(330 + k));
+            fill(info, sizeof info, 340);
+            fill(aad, sizeof aad, 341);
+            fill(plain, sizeof plain, (unsigned)(350 + k));
+            secret(ikm_r, nsk);
+            secret(ikm_s, nsk);
+            expect(httpasm_hpke_derive_key_pair(suites[k].kem, ikm_r, nsk, sk_r, pk_r) == 0, "hpke_derive_key_pair", tier);
+            expect(httpasm_hpke_derive_key_pair(suites[k].kem, ikm_s, nsk, sk_s, pk_s) == 0, "hpke_derive_key_pair", tier);
+            public(pk_r, npk);                  /* the parties' public keys: published */
+            public(pk_s, npk);
+            secret(ikm_e, nsk);
+            secret(psk, sizeof psk);
+            secret(plain, sizeof plain);
+            uint16_t aead = aeads[(k + mode) % 4];
+            httpasm_hpke_params s, r;
+            memset(&s, 0, sizeof s);
+            s.kem = suites[k].kem;
+            s.kdf = suites[k].kdf;
+            s.aead = aead;
+            s.mode = mode;
+            s.info = info;
+            s.info_length = sizeof info;
+            if (mode & HTTPASM_HPKE_MODE_PSK) {
+                s.psk = psk;
+                s.psk_length = sizeof psk;
+                s.psk_id = info;
+                s.psk_id_length = 5;
+            }
+            r = s;
+            s.peer = pk_r;
+            s.peer_length = npk;
+            s.ikm = ikm_e;
+            s.ikm_length = nsk;
+            r.key = sk_r;
+            r.key_length = nsk;
+            if (mode & HTTPASM_HPKE_MODE_AUTH) {
+                s.key = sk_s;
+                s.key_length = nsk;
+                r.peer = pk_s;
+                r.peer_length = npk;
+            }
+            int64_t n = httpasm_hpke_setup_sender(&sender, &s, enc, sizeof enc);
+            public(enc, npk);                   /* enc is sent */
+            expect(n == (int64_t)npk, "hpke_setup_sender", tier);
+            expect(httpasm_hpke_setup_receiver(&receiver, &r, enc, npk) == 0, "hpke_setup_receiver", tier);
+            if (aead != HTTPASM_HPKE_AEAD_EXPORT_ONLY) {
+                int64_t c = httpasm_hpke_seal(&sender, aad, sizeof aad, plain, sizeof plain, sealed);
+                public(sealed, sizeof sealed);  /* the ciphertext is sent */
+                expect(c == (int64_t)sizeof sealed, "hpke_seal", tier);
+                sealed[17] ^= 0x10;
+                expect(httpasm_hpke_open(&receiver, aad, sizeof aad, sealed, sizeof sealed, opened) == -1, "hpke_open (forged)", tier);
+                sealed[17] ^= 0x10;
+                expect(httpasm_hpke_open(&receiver, aad, sizeof aad, sealed, sizeof sealed, opened) == (int64_t)sizeof opened, "hpke_open", tier);
+                public(opened, sizeof opened);
+                public(plain, sizeof plain);
+                expect(memcmp(opened, plain, sizeof plain) == 0, "hpke_open's plaintext", tier);
+            }
+            expect(httpasm_hpke_export(&sender, aad, sizeof aad, ex_s, sizeof ex_s) == 0
+                       && httpasm_hpke_export(&receiver, aad, sizeof aad, ex_r, sizeof ex_r) == 0, "hpke_export", tier);
+            public(ex_s, sizeof ex_s);
+            public(ex_r, sizeof ex_r);
+            expect(memcmp(ex_s, ex_r, sizeof ex_s) == 0, "hpke_export's secrets", tier);
+            httpasm_hpke_wipe(&sender);
+            httpasm_hpke_wipe(&receiver);
+        }
+    }
+}
+
 /* checks: every primitive at every tier valgrind's CPU offers (a tier whose features equal the
  * one before is skipped: valgrind's CPU tops out below it). */
 static void *checks(void *unused)
@@ -2701,6 +2802,7 @@ static void *checks(void *unused)
         weierstrass(names[t]);
         edwards(names[t]);
         kem(names[t]);
+        hpke(names[t]);
         ffdhe(names[t]);
         rsa(rsa_1024, names[t]);
         rsa(rsa_2048, names[t]);

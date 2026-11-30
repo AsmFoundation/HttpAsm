@@ -17,7 +17,10 @@
  * Ed25519's verification and signing), and 4f3's delegated credentials (the maker's 6 KiB frame
  * above Ed25519's signing over parts and its own check; a configuration's init with its 4.8 KiB
  * check frame; the server signing with the credential's key; the client checking a credential
- * under its leaf's frame) - at v1 and at the best tier:
+ * under its leaf's frame), and 4f4's HPKE (a P-521 sender's and recipient's setup in
+ * auth_psk mode: DeriveKeyPair's candidates and P-521's ECDH and public key under HPKE's 2 KiB
+ * frame; an X448 sender's, its ladder below; Seal, Open, Export, DeriveKeyPair) - at v1 and at
+ * the best tier:
  *   - its depth is measured: run on a painted 128 KiB stack, the lowest octet it changed;
  *   - it runs again, in a forked child, on stacks too small for that depth (from 64 octets short
  *     down to 1 KiB, every 1000 octets: the guard page sits at every kind of place in the frame),
@@ -1301,6 +1304,155 @@ static int prepare_tls_resume(void)
     return 0;
 }
 
+/* ---- 4f4: HPKE (RFC 9180) ----
+ * The deepest setups and the context's calls: a sender's and a recipient's in auth_psk mode under
+ * DHKEM(P-521, HKDF-SHA512) with HKDF-SHA512 and AES-256-GCM (DeriveKeyPair's candidates, the
+ * ECDHs and pk(skS) at P-521 under HPKE's frame, the schedule), an X448 sender in base mode (its
+ * ladder), Seal and Open from a template context each run (the sequence at 0 every time, so each
+ * returns what the main stack's did), a 4096-octet Export, and DeriveKeyPair at P-521.
+ * prepare_hpke derives the keys and sets the templates up once. */
+static uint8_t hp_ikm_e[66], hp_ikm_r[66], hp_ikm_s[66], hp_psk[48], hp_info[40];
+static uint8_t hp_sk_r[66], hp_pk_r[133], hp_sk_s[66], hp_pk_s[133], hp_enc[133];
+static uint8_t hp_x448_sk[56], hp_x448_pk[56];
+static uint8_t hp_message[200], hp_sealed[216];
+static httpasm_hpke_context hp_sender, hp_receiver, hp_work;
+
+/* hp_inputs: the P-521 suite's parameters in auth_psk mode: a sender's (peer pkR, key skS, the
+ * ephemeral ikm) or a recipient's (key skR, peer pkS).
+ *   sender  nonzero for the sender's. Returns them. */
+static httpasm_hpke_params hp_inputs(int sender)
+{
+    httpasm_hpke_params p;
+    memset(&p, 0, sizeof p);
+    p.kem = HTTPASM_HPKE_KEM_P521_SHA512;
+    p.kdf = HTTPASM_HPKE_KDF_SHA512;
+    p.aead = HTTPASM_HPKE_AEAD_AES256_GCM;
+    p.mode = HTTPASM_HPKE_MODE_AUTH_PSK;
+    p.info = hp_info;
+    p.info_length = sizeof hp_info;
+    p.psk = hp_psk;
+    p.psk_length = sizeof hp_psk;
+    p.psk_id = hp_info;
+    p.psk_id_length = 7;
+    p.peer = sender ? hp_pk_r : hp_pk_s;
+    p.peer_length = sizeof hp_pk_r;
+    p.key = sender ? hp_sk_s : hp_sk_r;
+    p.key_length = sizeof hp_sk_r;
+    if (sender) {
+        p.ikm = hp_ikm_e;
+        p.ikm_length = sizeof hp_ikm_e;
+    }
+    return p;
+}
+
+/* run_hpke_sender: the P-521 sender's setup: result its answer, out enc. */
+static void run_hpke_sender(void)
+{
+    httpasm_hpke_params p = hp_inputs(1);
+    int64_t n = httpasm_hpke_setup_sender(&hp_work, &p, out, sizeof out);
+    result = (long)n;
+    out_n = n > 0 ? (size_t)n : 0;
+}
+
+/* run_hpke_receiver: the P-521 recipient's setup: result its answer, out the context's key and
+ * exporter_secret. */
+static void run_hpke_receiver(void)
+{
+    httpasm_hpke_params p = hp_inputs(0);
+    result = httpasm_hpke_setup_receiver(&hp_work, &p, hp_enc, sizeof hp_enc);
+    memcpy(out, hp_work.key, 32);
+    memcpy(out + 32, hp_work.exporter_secret, 64);
+    out_n = 96;
+}
+
+/* run_hpke_sender_x448: an X448 sender in base mode (HKDF-SHA512, ChaCha20Poly1305): result its
+ * answer, out enc. */
+static void run_hpke_sender_x448(void)
+{
+    httpasm_hpke_params p;
+    memset(&p, 0, sizeof p);
+    p.kem = HTTPASM_HPKE_KEM_X448_SHA512;
+    p.kdf = HTTPASM_HPKE_KDF_SHA512;
+    p.aead = HTTPASM_HPKE_AEAD_CHACHA20_POLY1305;
+    p.peer = hp_x448_pk;
+    p.peer_length = sizeof hp_x448_pk;
+    p.ikm = hp_ikm_e;
+    p.ikm_length = 56;
+    int64_t n = httpasm_hpke_setup_sender(&hp_work, &p, out, sizeof out);
+    result = (long)n;
+    out_n = n > 0 ? (size_t)n : 0;
+}
+
+/* run_hpke_seal: Seal from the sender's template (sequence 0): result its answer, out the
+ * ciphertext. */
+static void run_hpke_seal(void)
+{
+    hp_work = hp_sender;
+    int64_t n = httpasm_hpke_seal(&hp_work, hp_info, sizeof hp_info, hp_message, sizeof hp_message, out);
+    result = (long)n;
+    out_n = n > 0 ? (size_t)n : 0;
+}
+
+/* run_hpke_open: Open of the sealed message from the recipient's template: result its answer, out
+ * the plaintext. */
+static void run_hpke_open(void)
+{
+    hp_work = hp_receiver;
+    int64_t n = httpasm_hpke_open(&hp_work, hp_info, sizeof hp_info, hp_sealed, sizeof hp_sealed, out);
+    result = (long)n;
+    out_n = n > 0 ? (size_t)n : 0;
+}
+
+/* run_hpke_export: 4096 octets exported from the sender's template: result its answer, out them. */
+static void run_hpke_export(void)
+{
+    result = httpasm_hpke_export(&hp_sender, hp_info, sizeof hp_info, out, 4096);
+    out_n = 4096;
+}
+
+/* run_hpke_derive: DeriveKeyPair at P-521: result its answer, out the pair. */
+static void run_hpke_derive(void)
+{
+    result = httpasm_hpke_derive_key_pair(HTTPASM_HPKE_KEM_P521_SHA512, hp_ikm_r, sizeof hp_ikm_r, out, out + 66);
+    out_n = 66 + 133;
+}
+
+/* prepare_hpke: the inputs filled, the key pairs derived, the sender's and the recipient's
+ * templates set up, one message sealed by a copy of the sender's. Returns 0, or 1 with the
+ * reason printed. */
+static int prepare_hpke(void)
+{
+    for (size_t k = 0; k < sizeof hp_ikm_e; k++) {
+        hp_ikm_e[k] = (uint8_t)(0x31 ^ (7 * k));
+        hp_ikm_r[k] = (uint8_t)(0x52 ^ (13 * k));
+        hp_ikm_s[k] = (uint8_t)(0x73 ^ (17 * k));
+    }
+    for (size_t k = 0; k < sizeof hp_psk; k++)
+        hp_psk[k] = (uint8_t)(0x94 ^ k);
+    for (size_t k = 0; k < sizeof hp_info; k++)
+        hp_info[k] = (uint8_t)('a' + k % 26);
+    for (size_t k = 0; k < sizeof hp_message; k++)
+        hp_message[k] = (uint8_t)(3 * k);
+    if (httpasm_hpke_derive_key_pair(HTTPASM_HPKE_KEM_P521_SHA512, hp_ikm_r, sizeof hp_ikm_r, hp_sk_r, hp_pk_r) != 0
+        || httpasm_hpke_derive_key_pair(HTTPASM_HPKE_KEM_P521_SHA512, hp_ikm_s, sizeof hp_ikm_s, hp_sk_s, hp_pk_s) != 0
+        || httpasm_hpke_derive_key_pair(HTTPASM_HPKE_KEM_X448_SHA512, hp_ikm_r, 56, hp_x448_sk, hp_x448_pk) != 0) {
+        fprintf(stderr, "stack: HPKE's DeriveKeyPair refused its inputs\n");
+        return 1;
+    }
+    httpasm_hpke_params s = hp_inputs(1), r = hp_inputs(0);
+    if (httpasm_hpke_setup_sender(&hp_sender, &s, hp_enc, sizeof hp_enc) != (int64_t)sizeof hp_enc
+        || httpasm_hpke_setup_receiver(&hp_receiver, &r, hp_enc, sizeof hp_enc) != 0) {
+        fprintf(stderr, "stack: HPKE's setups refused their inputs\n");
+        return 1;
+    }
+    hp_work = hp_sender;
+    if (httpasm_hpke_seal(&hp_work, hp_info, sizeof hp_info, hp_message, sizeof hp_message, hp_sealed) != (int64_t)sizeof hp_sealed) {
+        fprintf(stderr, "stack: HPKE's seal refused its message\n");
+        return 1;
+    }
+    return 0;
+}
+
 static const stack_call calls[] = {
     { "mlkem512 keypair", run_mk512_keypair }, { "mlkem512 encaps", run_mk512_encaps },
     { "mlkem512 decaps", run_mk512_decaps }, { "mlkem768 keypair", run_mk768_keypair },
@@ -1340,6 +1492,13 @@ static const stack_call calls[] = {
     { "delegated credential: a server configuration's init taking it (its check, its second message)", run_dc_config },
     { "tls13 server: a hello offering delegated_credential (the credential's P-256 key signing)", run_tls13_server_dc },
     { "tls13 client: a server's flight with a delegated credential (its check, P-256 verify)", run_tls13_client_dc },
+    { "hpke: a P-521 sender's setup in auth_psk mode (DeriveKeyPair, three P-521 operations, the schedule)", run_hpke_sender },
+    { "hpke: a P-521 recipient's setup in auth_psk mode (pk(skR), two ECDHs, the schedule)", run_hpke_receiver },
+    { "hpke: an X448 sender's setup (its ladder under HPKE's frame)", run_hpke_sender_x448 },
+    { "hpke: seal (AES-256-GCM, 200 octets)", run_hpke_seal },
+    { "hpke: open (AES-256-GCM, 200 octets)", run_hpke_open },
+    { "hpke: export (4096 octets, HKDF-SHA512)", run_hpke_export },
+    { "hpke: derive_key_pair (P-521's candidates)", run_hpke_derive },
 };
 
 /* ---- running a call on a stack of our own ---- */
@@ -1739,7 +1898,7 @@ static int prepare(void)
     }
     if (prepare_tls() != 0 || prepare_tls_client() != 0 || prepare_tls_names() != 0   /* (after prepare_tls: they use
                                                                                           the key it loads) */
-        || prepare_dc() != 0)
+        || prepare_dc() != 0 || prepare_hpke() != 0)
         return 1;
     return prepare_tls_resume();
 }

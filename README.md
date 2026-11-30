@@ -74,7 +74,11 @@ family, next to [KvAsm](https://github.com/AsmFoundation/KvAsm) and
 >   delegated credentials (RFC 9345): `httpasm_tls_delegated_credential_make` signs a
 >   short-lived key with the certificate's, a configuration serves it to peers that ask for one
 >   (both roles), and a peer's credential is checked against the clock and the leaf before its
->   key is trusted (`httpasm_tls13_peer_delegated`).
+>   key is trusted (`httpasm_tls13_peer_delegated`). And HPKE (RFC 9180), for ECH and for the
+>   caller's own use: every DHKEM (P-256, P-384, P-521, X25519, X448), HKDF-SHA256/384/512,
+>   AES-128-GCM, AES-256-GCM, ChaCha20Poly1305 and export-only, all four modes
+>   (`httpasm_hpke_setup_sender` / `_receiver`, `_seal`, `_open`, `_export`,
+>   `_derive_key_pair`), held to the CFRG's 128 vectors octet for octet.
 >
 > [docs/DESIGN.md](docs/DESIGN.md) holds the decisions, the architecture and the milestones;
 > [benchmarks/](benchmarks/README.md) holds the measurements.

@@ -494,6 +494,86 @@ struc httpasm_hmac_sha512_ctx
 endstruc
 
 ; -----------------------------------------------------------------------------
+; HPKE (RFC 9180; crypto/hpke.asm, M2 step 4f4): the suites' identifiers (RFC 9180 7's registry
+; values), the modes, the roles, and the two structures - a setup's parameters and the context it
+; makes. ECH (RFC 9849) is HPKE's TLS user.
+; -----------------------------------------------------------------------------
+HTTPASM_HPKE_KEM_P256_SHA256        equ 0x0010  ; DHKEM(P-256, HKDF-SHA256)
+HTTPASM_HPKE_KEM_P384_SHA384        equ 0x0011  ; DHKEM(P-384, HKDF-SHA384)
+HTTPASM_HPKE_KEM_P521_SHA512        equ 0x0012  ; DHKEM(P-521, HKDF-SHA512)
+HTTPASM_HPKE_KEM_X25519_SHA256      equ 0x0020  ; DHKEM(X25519, HKDF-SHA256)
+HTTPASM_HPKE_KEM_X448_SHA512        equ 0x0021  ; DHKEM(X448, HKDF-SHA512)
+HTTPASM_HPKE_KDF_SHA256             equ 0x0001  ; HKDF-SHA256
+HTTPASM_HPKE_KDF_SHA384             equ 0x0002  ; HKDF-SHA384
+HTTPASM_HPKE_KDF_SHA512             equ 0x0003  ; HKDF-SHA512
+HTTPASM_HPKE_AEAD_AES128_GCM        equ 0x0001
+HTTPASM_HPKE_AEAD_AES256_GCM        equ 0x0002
+HTTPASM_HPKE_AEAD_CHACHA20_POLY1305 equ 0x0003
+HTTPASM_HPKE_AEAD_EXPORT_ONLY       equ 0xFFFF  ; no AEAD: a context that only exports
+HTTPASM_HPKE_MODE_BASE              equ 0
+HTTPASM_HPKE_MODE_PSK               equ 1       ; (bit 0: the modes with a PSK, 1 and 3)
+HTTPASM_HPKE_MODE_AUTH              equ 2       ; (bit 1: the modes that authenticate the sender)
+HTTPASM_HPKE_MODE_AUTH_PSK          equ 3
+HTTPASM_HPKE_SENDER                 equ 1       ; httpasm_hpke_context.role
+HTTPASM_HPKE_RECEIVER               equ 2
+HTTPASM_HPKE_PSK_MIN                equ 32      ; a PSK's octets at least (5.1.2: 32 of entropy)
+HTTPASM_HPKE_ENC_MAX                equ 133     ; the largest enc (Npk): DHKEM(P-521)'s
+HTTPASM_HPKE_NONCE                  equ 12      ; Nn of every AEAD here
+HTTPASM_HPKE_TAG                    equ 16      ; Nt of every AEAD here
+
+; httpasm_hpke_params: a setup's inputs (RFC 9180 5.1), 136 octets. Every length goes with its
+; pointer (NULL with 0 is "none", the RFC's default ""); the keys are SerializePublicKey's and
+; SerializePrivateKey's octets (a NIST curve's 04 || x || y and big-endian scalar; X25519's and
+; X448's raw octets). Who reads what:
+;   the sender:    peer = pkR; key = skS (auth modes); ikm = the ephemeral key's material
+;                  (DeriveKeyPair's, Nsk octets at least), or NULL to draw Nsk octets from random
+;   the recipient: key = skR; peer = pkS (auth modes)
+; A field the role or the mode does not read must be empty (refused otherwise: a key handed to
+; the wrong field is a mistake, not a default).
+struc httpasm_hpke_params
+    .kem:               resw 1      ; HTTPASM_HPKE_KEM_*
+    .kdf:               resw 1      ; HTTPASM_HPKE_KDF_*
+    .aead:              resw 1      ; HTTPASM_HPKE_AEAD_*
+    .mode:              resb 1      ; HTTPASM_HPKE_MODE_*
+    .reserved0:         resb 1      ; 0
+    .info:              resq 1      ; the application's info (any octets, no limit)
+    .info_length:       resq 1
+    .psk:               resq 1      ; the PSK (modes 1 and 3: HTTPASM_HPKE_PSK_MIN octets at least)
+    .psk_length:        resq 1
+    .psk_id:            resq 1      ; its identifier (with the PSK, and only with it)
+    .psk_id_length:     resq 1
+    .peer:              resq 1      ; the peer's public key (Npk octets)
+    .peer_length:       resq 1
+    .key:               resq 1      ; our private key (Nsk octets)
+    .key_length:        resq 1
+    .ikm:               resq 1      ; the sender's ephemeral key material, or NULL
+    .ikm_length:        resq 1
+    .random:            resq 1      ; int (*)(void *context, uint8_t *out, size_t length): 0 when filled
+    .random_context:    resq 1
+    .reserved:          resq 2      ; 0
+endstruc
+
+; httpasm_hpke_context: a set-up context (RFC 9180 5.1's Context), 1160 octets: the suite, the
+; role, the AEAD's key, base_nonce and the running sequence, exporter_secret, and AES-GCM's
+; prepared key. Its secrets are live while it is: httpasm_hpke_wipe it when done. A failed setup
+; leaves it zeroed (role 0: nothing seals, opens or exports with it).
+struc httpasm_hpke_context
+    .kem:               resw 1      ; the suite's ids, as set up
+    .kdf:               resw 1
+    .aead:              resw 1
+    .mode:              resb 1
+    .role:              resb 1      ; HTTPASM_HPKE_SENDER or _RECEIVER; 0: not set up
+    .key_length:        resd 1      ; Nk: 16 or 32; 0 for export-only
+    .hash_length:       resd 1      ; the KDF's Nh: 32, 48, 64
+    .sequence:          resq 1      ; the next message's number (2^64 - 1: no more messages)
+    .base_nonce:        resb 12
+    .reserved:          resd 1      ; 0
+    .key:               resb 32     ; the AEAD's key (Nk octets used)
+    .exporter_secret:   resb 64     ; Nh octets used
+    .aead_key:          resb httpasm_aes_gcm_key_size   ; AES-GCM's prepared key (unused otherwise)
+endstruc
+
+; -----------------------------------------------------------------------------
 ; httpasm_hpack_output: where httpasm_hpack_decode puts one header block's fields (48 octets).
 ; Strings from the static table point at the library's constant text; every other name and
 ; value is copied into space, so the fields stay valid however the dynamic table changes

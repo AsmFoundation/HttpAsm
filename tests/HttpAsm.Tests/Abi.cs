@@ -1745,6 +1745,125 @@ internal unsafe struct TlsDelegation
 }
 
 /// <summary>
+/// httpasm_hpke_params (httpasm.h, 4f4): an HPKE setup's inputs, 136 octets (struct size 40).
+/// Every length goes with its pointer; the setup reads them during the call alone. The sender
+/// reads Peer (pkR), Key (skS, auth modes) and Ikm or Random; the recipient Key (skR) and Peer
+/// (pkS, auth modes); a field the role or mode does not read must be empty.
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct HpkeParams
+{
+    /// <summary>kem_id (HTTPASM_HPKE_KEM_*).</summary>
+    public ushort Kem;
+
+    /// <summary>kdf_id (HTTPASM_HPKE_KDF_*).</summary>
+    public ushort Kdf;
+
+    /// <summary>aead_id (HTTPASM_HPKE_AEAD_*, 0xFFFF export-only).</summary>
+    public ushort Aead;
+
+    /// <summary>The mode: 0 base, 1 psk, 2 auth, 3 auth_psk.</summary>
+    public byte Mode;
+
+    /// <summary>Zero.</summary>
+    public byte Reserved0;
+
+    /// <summary>info.</summary>
+    public byte* Info;
+
+    /// <summary>Its octets.</summary>
+    public nuint InfoLength;
+
+    /// <summary>The PSK (psk modes: 32 octets at least).</summary>
+    public byte* Psk;
+
+    /// <summary>Its octets.</summary>
+    public nuint PskLength;
+
+    /// <summary>psk_id (with the PSK only).</summary>
+    public byte* PskId;
+
+    /// <summary>Its octets.</summary>
+    public nuint PskIdLength;
+
+    /// <summary>The peer's public key (Npk octets).</summary>
+    public byte* Peer;
+
+    /// <summary>Its octets.</summary>
+    public nuint PeerLength;
+
+    /// <summary>Our private key (Nsk octets).</summary>
+    public byte* Key;
+
+    /// <summary>Its octets.</summary>
+    public nuint KeyLength;
+
+    /// <summary>The sender's ephemeral key material (Nsk octets at least), or null to draw.</summary>
+    public byte* Ikm;
+
+    /// <summary>Its octets.</summary>
+    public nuint IkmLength;
+
+    /// <summary>The random source (0 when filled), for the drawn ephemeral key.</summary>
+    public delegate* unmanaged<void*, byte*, nuint, int> Random;
+
+    /// <summary>Its context.</summary>
+    public void* RandomContext;
+
+    /// <summary>Zero.</summary>
+    public fixed ulong Reserved[2];
+}
+
+/// <summary>
+/// httpasm_hpke_context (httpasm.h, 4f4): a set-up HPKE context, 1160 octets (struct size 41):
+/// the suite, the role, the AEAD's key and base_nonce, the sequence, exporter_secret, AES-GCM's
+/// prepared key. The library's to write: tests read it, and write Sequence and Role only to reach
+/// the sequence's end and refusals white-box.
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct HpkeContext
+{
+    /// <summary>kem_id.</summary>
+    public ushort Kem;
+
+    /// <summary>kdf_id.</summary>
+    public ushort Kdf;
+
+    /// <summary>aead_id.</summary>
+    public ushort Aead;
+
+    /// <summary>The mode.</summary>
+    public byte Mode;
+
+    /// <summary>1 sender, 2 recipient, 0 not set up (or wiped).</summary>
+    public byte Role;
+
+    /// <summary>Nk (0: export-only).</summary>
+    public uint KeyLength;
+
+    /// <summary>The KDF's Nh.</summary>
+    public uint HashLength;
+
+    /// <summary>The next message's sequence number.</summary>
+    public ulong Sequence;
+
+    /// <summary>base_nonce.</summary>
+    public fixed byte BaseNonce[12];
+
+    /// <summary>Zero.</summary>
+    public uint Reserved;
+
+    /// <summary>The AEAD's key (Nk octets used).</summary>
+    public fixed byte Key[32];
+
+    /// <summary>exporter_secret (Nh octets used).</summary>
+    public fixed byte ExporterSecret[64];
+
+    /// <summary>AES-GCM's prepared key.</summary>
+    public AesGcmKey AeadKey;
+}
+
+/// <summary>
 /// httpasm_tls13_client_options (httpasm.h, 4f): what one client connection offers beyond its
 /// configuration, 64 octets, httpasm_tls13_client_init's last argument (null: none of it). init
 /// reads it whole and keeps what it needs; only the session must outlive the handshake.

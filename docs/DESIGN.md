@@ -2567,6 +2567,54 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
          read, the maker's room counted for the largest signature, ha_tls_out_handshake's room
          and key limit counted), and ha_tls_sign's six entries moved with its body to
          ha_tls_sign_parts; its second run clean: 243 markers not run, all listed).
+     - **4f4, HPKE (RFC 9180)** (`crypto/hpke.asm`): the base of ECH (4f5), and a public API of
+       its own. Every suite RFC 9180 7 registers but none: DHKEM(P-256, HKDF-SHA256),
+       DHKEM(P-384, HKDF-SHA384), DHKEM(P-521, HKDF-SHA512), DHKEM(X25519, HKDF-SHA256),
+       DHKEM(X448, HKDF-SHA512); HKDF-SHA256/384/512; AES-128-GCM, AES-256-GCM,
+       ChaCha20Poly1305 and export-only; base, psk, auth and auth_psk with every KEM.
+       - **Streamed labels.** LabeledExtract and LabeledExpand run the library's HMACs over
+         parts ("HPKE-v1", the suite_id, the label, then the inputs as they lie), so info, the
+         PSK, its id and an exporter's context are never copied together and have no length
+         limit but HMAC's own; the KEM's steps run on its own KDF with "KEM" || kem_id, the
+         schedule's on the suite's KDF with "HPKE" || the three ids (4-11, 4.1-7).
+       - **The API**: `httpasm_hpke_setup_sender` (enc out; the ephemeral key DeriveKeyPair's
+         of the caller's ikm, or of Nsk octets from the random source), `_setup_receiver`,
+         `_seal`, `_open`, `_export`, `_derive_key_pair`, `_wipe`; `httpasm_hpke_params` (136
+         octets: the ids, the mode, every input as pointer and length, the random source) and
+         `httpasm_hpke_context` (1160: the suite, the role, Nk and Nh, the sequence, base_nonce,
+         the key, exporter_secret, AES-GCM's prepared key), struct sizes 40 and 41.
+       - **The rules held**: 5.1.2's VerifyPSKInputs and a PSK of 32 octets at least; a field
+         the role or the mode does not read must be empty; an ikm of Nsk octets at least
+         (7.1.3-1's SHOULD, held as a rule); 7.1.4's validation (a NIST key on its curve, an
+         X25519/X448 secret not all zeros; a private key in range); a recipient's context never
+         seals and a sender's never opens (5.2-13); the sequence stops at 2^64 - 1 (5.2-14: the
+         count kept in 64 bits); Open moves it on success alone and zeroes what it wrote on a
+         failed tag (9.7.1: the right message still opens next); Export up to 255 Nh.
+       - **Constant time**: every secret through the constant-time curves, HMACs and AEADs; the
+         branches on secret-derived values are verdicts public by design, declassified where
+         taken (HP_VERDICT: a NIST candidate refused, a key or a DH refused; the AEAD's tag).
+         The frame's copies of secrets are wiped before every return; a failed setup zeroes the
+         context.
+       - **Proof**: `HpkeTests` (11: the CFRG's 128 vectors - tests/tools.sh pins the file of
+         cfrg/draft-irtf-cfrg-hpke at 5f503c5 by SHA-256 - octet for octet: every key pair
+         DeriveKeyPair makes, enc, key, base_nonce, exporter_secret, the 24,672 messages sealed
+         and opened at their sequence numbers, the 384 exports from both sides; a reference
+         written apart from the library, `HpkeReference` (RFC 9180's pseudocode over .NET's HMAC,
+         HKDF, ECDH and AEADs; X25519 and X448 the library's, Wycheproof-proven), held to the same
+         vectors, then run against the library in all 240 suites and modes - DHKEM(P-384) and
+         HKDF-SHA384, which the vectors lack, among them; the drawn ephemeral key; 36 parameter
+         refusals; 7.1.4's key refusals for each KEM; Seal, Open and Export by their rules,
+         sequence ends, a plaintext past each AEAD's limit, tags that fail, in place;
+         DeriveKeyPair's bounds; the wipe), the stack check (seven HPKE calls: a P-521 sender's
+         setup in auth_psk mode the deepest at 10,432 octets; 2,337 sized runs), the
+         constant-time check (every KEM in base and auth_psk mode, the AEADs in turn, all four
+         keys, the PSK and the plaintext secret: no secret reached a branch at v1, v2 and v3),
+         the new `hpke` fuzzer (the parameters, enc and ciphertexts mutated, every answer held to
+         a model of the rules written apart: 42,035 inputs, nothing found, its corpus merged), and
+         the coverage gate (its first run: 6 markers no test reached, all DeriveKeyPair's
+         candidate retries - about once in 2^32 derivations at P-256 - the errors after them, and
+         the auth sender's second DH, proven unreachable in `unreachable.tsv`; and the struct
+         size table's end, which TlsServerTests asserted at 40, moved to 42).
 5. *HTTPS:*
    - TLS in the drivers on both backends, with h2 or http/1.1 chosen by ALPN;
    - TLS in the C ABI client;
