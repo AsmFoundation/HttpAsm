@@ -55,8 +55,12 @@ public sealed class TlsResumptionInteropTests
             Assert.True(c.ConnectedFlags == (TlsEngine.EventResumed | TlsEngine.EventEarlyAccepted), $"flags {c.ConnectedFlags}\n{server.Printed}");
             TlsClientInteropTests.Lines(server, c);
         }, before: c => c.Send(Encoding.ASCII.GetBytes("early from httpasm\n")));
-        Assert.Contains("Early data received:", server.Printed);
-        Assert.Contains("early from httpasm", server.Printed);
+        // s_server writes the early data itself unbuffered and its header through a buffered BIO,
+        // read here line by line on another thread: waited for, as every s_server line is (CI's
+        // slow tiers saw the header missing at a bare look, after our client had seen the 0-RTT
+        // accepted); the whole output in the message when it never comes
+        Assert.True(server.WaitFor("Early data received:"), $"s_server printed no early data:\n{server.Printed}");
+        Assert.True(server.WaitFor("early from httpasm"), $"s_server printed another early data:\n{server.Printed}");
         Assert.Equal(2, second.Resumed().Answer);
     }
 
