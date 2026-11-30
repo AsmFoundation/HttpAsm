@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
@@ -9,10 +10,29 @@ namespace HttpAsm.Tests;
 /// TCP: the engine's client takes openssl s_server's tickets and resumes with them, its early data
 /// accepted (s_server -early_data prints it); the engine's server issues tickets openssl s_client
 /// saves (-sess_out), resumes s_client with them (-sess_in), and takes its early data
-/// (-early_data), the PSKs and binders each side computes checked by the other.
+/// (-early_data), the PSKs and binders each side computes checked by the other. OpenSSL reads the
+/// real clock, so the world's clocks follow real time here (<see cref="Follow"/>): 0-RTT is taken
+/// only when both sides' ages of a ticket agree (RFC 9846 8.3).
 /// </summary>
 public sealed class TlsResumptionInteropTests
 {
+    /// <summary>
+    /// Moves a world's clocks on by the real time a stopwatch measured since the ticket came,
+    /// before a resumption: OpenSSL measures a ticket's age on the real clock (s_server refuses
+    /// 0-RTT when the client's age is more than 9 s short of its own, s_client reports its real
+    /// age), and a fixed test clock would report 0 - a test that passes only while the machine is
+    /// fast (CI's emulated tiers were not: s_server refused our 0-RTT there).
+    /// </summary>
+    /// <param name="world">The world whose clocks move.</param>
+    /// <param name="start">Their reading when the stopwatch started.</param>
+    /// <param name="since">The stopwatch, started as the tickets came.</param>
+    private static void Follow(TlsTickets world, ulong start, Stopwatch since)
+    {
+        ulong now = start + (ulong)since.ElapsedMilliseconds;
+        world.Server.Now = now;
+        world.Client.Now = now;
+    }
+
     /// <summary>
     /// The engine's client against s_server (two connections, -early_data): the first a full
     /// handshake whose tickets (OpenSSL sends two, allowing 16,384 octets of 0-RTT) the client
@@ -27,6 +47,8 @@ public sealed class TlsResumptionInteropTests
         using var world = new TlsTickets();
         using var server = new TlsClientInteropTests.SServer(TlsOpenSslCliTests.Make("p256"), "-naccept 2 -early_data");
         byte[] session;
+        ulong start = world.Client.Now;
+        Stopwatch since;
         using (var first = new TlsClientHarness(configure: world.ClientSettings()))
         using (var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp))
         {
@@ -37,12 +59,14 @@ public sealed class TlsResumptionInteropTests
             Assert.Equal(0u, driven.ConnectedFlags);
             TlsClientInteropTests.Lines(server, driven);
             Assert.True(driven.Until(_ => first.Sessions.Count >= 2), $"no tickets: {first.Sessions.Count}\n{server.Printed}");
+            since = Stopwatch.StartNew();
             Assert.Equal(16384u, BitConverter.ToUInt32(first.Sessions[0], TlsSession.Early));
             session = first.Sessions[0];
             Assert.Equal(0, first.Close());
             driven.Flush();
         }
 
+        Follow(world, start, since);           // (the ticket's real age, as s_server measures it)
         using var second = new TlsClientHarness(configure: world.ClientSettings(), session: session, resumeFlags: TlsEngine.ResumeEarlyData);
         Assert.Equal(0, second.InitAnswer);
         TlsClientInteropTests.Connect(server, second, c =>
@@ -82,12 +106,17 @@ public sealed class TlsResumptionInteropTests
             Assert.Contains("first", run.Out);
             Assert.Equal(0, resumed);
             Assert.True(File.Exists(sessionFile), $"no session saved:\n{run.Err}");
+            var since = Stopwatch.StartNew();       // (s_client ages its ticket on the real clock)
+            ulong start = world.Server.Now;
+
+            Follow(world, start, since);
 
             run = TlsOpenSslCliTests.SClient(credential, $"-sess_in {sessionFile}", ["second\n"], configure: settings, inspect: s => resumed = s.Resumed().Answer);
             Assert.Contains("second", run.Out);
             Assert.Equal(1, resumed);
 
             var seen = new List<TlsServerHarness.Received>();
+            Follow(world, start, since);
             run = TlsOpenSslCliTests.SClient(credential, $"-sess_in {sessionFile} -early_data {earlyFile}", ["third\n"], configure: settings, seen: seen,
                 inspect: s => resumed = s.Resumed().Answer);
             Assert.Contains("third", run.Out);
