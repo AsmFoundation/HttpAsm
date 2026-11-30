@@ -19,6 +19,16 @@
 ;                   each curve to its hash)
 ;   Ed25519, Ed448  ed25519, ed448
 ;
+; A delegated credential (4f3, RFC 9345), in either configuration: its presence checked with
+; the protocols (ha_tls_config_names: .dc with .dc_length and .dc_key, or none of them), a second
+; Certificate message built right after the first in the caller's buffer, the leaf's entry
+; carrying the credential (ha_tls_config_chain), and the credential validated as a peer would,
+; the clock aside (ha_tls_config_dc: tls/delegated.asm's ha_tls_dc_check, then .dc_key the
+; credential's key's half and a maker of its dc_cert_verify_algorithm): .dc_expiry and
+; .dc_schemes out. A configuration that takes the peer's credentials (HTTPASM_TLS_DELEGATED_
+; CREDENTIALS, a server's; HTTPASM_TLS_CLIENT_DELEGATED_CREDENTIALS, a client's) needs a clock:
+; a credential's whole point is its expiry.
+;
 ; The sizes (output_min), each what the largest exchange queues before the caller takes any of
 ; it:
 ;   a server's: a HelloRetryRequest and its change_cipher_spec, then the ServerHello with the
@@ -44,6 +54,8 @@ extern httpasm_private_key_matches
 extern ha_tls_kex_share_length
 extern ha_tls_kex_client_length
 extern ha_tls_alpn_check                    ; (4f: tls/names.asm)
+extern ha_tls_dc_check                      ; (4f3: tls/delegated.asm)
+extern ha_tls_dc_read
 
 CF_CERT         equ 0                               ; an httpasm_certificate
 CF_PUBLIC       equ httpasm_certificate_size        ; the leaf's httpasm_public_key
@@ -102,6 +114,11 @@ CF_SUITES       equ ($ - cf_suites) / 2
     CF_SAME keylog_context                          ; protocols are either role's)
     CF_SAME alpn
     CF_SAME alpn_length
+    CF_SAME dc                                      ; (4f3: either role's credential)
+    CF_SAME dc_length
+    CF_SAME dc_key
+    CF_SAME dc_expiry
+    CF_SAME dc_schemes
     CF_SAME reserved4
     times -(httpasm_tls13_client_config_size != httpasm_tls13_server_config_size) db 0
 
@@ -119,13 +136,16 @@ section .text
 ;   store's callbacks without the other, ticket keys or a store without a clock, a lifetime over
 ;   seven days, a ticket count over HTTPASM_TLS_TICKETS_MAX, or max_early_data without a replay
 ;   filter or a store (RFC 9846 8), protocols (4f) that are not a ProtocolNameList's contents
-;   (ha_tls_alpn_check; a length without a list or a list without a length), or a reserved field
-;   not zero (a field of a later library, which this one would not honor); -2 for a certificate
-;   that does not parse, one over 2^24 - 1 octets, or a leaf whose key is not config->key's; -3
-;   when buffer is too small (config->certificate_length then holds the octets needed). With an
-;   SNI callback (4f) a connection's memory holds the peer-chain span whatever the flags (the
-;   configuration it may switch to can ask for a client certificate). Clobbers the caller-saved
-;   registers.
+;   (ha_tls_alpn_check; a length without a list or a list without a length), a reserved field
+;   not zero (a field of a later library, which this one would not honor), HTTPASM_TLS_DELEGATED_
+;   CREDENTIALS without a clock, or a delegated credential (4f3) that is not one the leaf could
+;   have delegated to .dc_key (ha_tls_config_dc: a .dc without .dc_length or .dc_key, or with them
+;   and invalid, expiring at or past the leaf's notAfter, its key not .dc_key's or not making its
+;   scheme); -2 for a certificate that does not parse, one over 2^24 - 1 octets, or a leaf whose
+;   key is not config->key's; -3 when buffer is too small (config->certificate_length then holds
+;   the octets needed: both messages' with a credential). With an SNI callback (4f) a
+;   connection's memory holds the peer-chain span whatever the flags (the configuration it may
+;   switch to can ask for a client certificate). Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 global httpasm_tls13_server_config_init:function (httpasm_tls13_server_config_init.end - httpasm_tls13_server_config_init)
 align 16
@@ -156,8 +176,14 @@ httpasm_tls13_server_config_init:
     jnz     .done
     ; ---- the flags: only the ones the engine knows (a caller asking for a behavior this
     ; library lacks is told so, not served without it)
-    test    dword [rbx + httpasm_tls13_server_config.flags], ~(HTTPASM_TLS_CLIENT_AUTH_REQUEST | HTTPASM_TLS_CLIENT_AUTH_REQUIRE | HTTPASM_TLS_SERVER_GROUP_ORDER | HTTPASM_TLS_LEGACY_PKCS1)
+    test    dword [rbx + httpasm_tls13_server_config.flags], ~(HTTPASM_TLS_CLIENT_AUTH_REQUEST | HTTPASM_TLS_CLIENT_AUTH_REQUIRE | HTTPASM_TLS_SERVER_GROUP_ORDER | HTTPASM_TLS_LEGACY_PKCS1 | HTTPASM_TLS_DELEGATED_CREDENTIALS)
     jnz     .refused
+    ; (4f3) taking a client's credential needs a clock to judge its expiry by
+    test    dword [rbx + httpasm_tls13_server_config.flags], HTTPASM_TLS_DELEGATED_CREDENTIALS
+    jz      .flags_set
+    cmp     qword [rbx + httpasm_tls13_server_config.time], 0
+    je      .refused
+.flags_set:
     ; ---- tickets (4e): the store's two callbacks together or neither; a clock with any ticket
     ; source (a ticket's age is judged by it); the lifetime within seven days (4.7.1); the
     ; counts within our bound; 0-RTT only behind a replay filter or the caller's own store (RFC
@@ -213,10 +239,8 @@ httpasm_tls13_server_config_init:
     call    ha_tls_config_names
     test    eax, eax
     jnz     .refused
-    mov     rax, [rbx + httpasm_tls13_server_config.reserved]
-    or      rax, [rbx + httpasm_tls13_server_config.reserved + 8]
-    jnz     .refused                        ; a later library's field: not honored here
     ; ---- the chain: each certificate read, the leaf's key the configuration's, the message built
+    ; (two with a credential)
     mov     rdi, r12
     mov     rsi, r13
     mov     rdx, r14
@@ -225,6 +249,13 @@ httpasm_tls13_server_config_init:
     call    ha_tls_config_chain
     test    eax, eax
     jnz     .done                           ; (-2 or -3)
+    ; ---- 4f3: the credential, against the leaf (chain[0])
+    mov     rsi, [r12]
+    mov     rdx, [r13]
+    mov     ecx, HTTPASM_TLS_DELEGATION_SERVER
+    call    ha_tls_config_dc
+    test    eax, eax
+    jnz     .refused
     ; ---- the schemes the key makes
     mov     rsi, [rbx + httpasm_tls13_server_config.key]
     call    ha_tls_key_schemes
@@ -261,13 +292,26 @@ httpasm_tls13_server_config_init:
     inc     edx
     cmp     edx, [rbx + httpasm_tls13_server_config.group_count]
     jb      .share
-    ; the key's largest signature
+    ; the key's largest signature (4f3: or the credential key's, the larger)
     mov     rsi, [rbx + httpasm_tls13_server_config.key]
     call    ha_tls_key_signature_length
     mov     r9d, eax
+    mov     rsi, [rbx + httpasm_tls13_server_config.dc_key]
+    test    rsi, rsi
+    jz      .signature_sized
+    call    ha_tls_key_signature_length
+    cmp     r9d, eax
+    cmovb   r9d, eax
+.signature_sized:
     ; the flight's plaintext: EncryptedExtensions (4f: with ALPN's one name, 255 octets at most,
-    ; and its 7 octets of framing), CertificateRequest, Certificate, CertificateVerify, Finished
+    ; and its 7 octets of framing), CertificateRequest, Certificate (4f3: the credential's, the
+    ; larger: its extension's 4 octets and the credential besides), CertificateVerify, Finished
     mov     rax, [rbx + httpasm_tls13_server_config.certificate_length]
+    cmp     qword [rbx + httpasm_tls13_server_config.dc], 0
+    je      .certificate_sized
+    add     rax, [rbx + httpasm_tls13_server_config.dc_length]
+    add     rax, 4
+.certificate_sized:
     add     rax, 4 + 2 + CF_EXTENSIONS + 7 + 255    ; EncryptedExtensions
     add     rax, 4 + 1 + 2 + CF_EXTENSIONS  ; CertificateRequest
     lea     rax, [rax + r9 + 4 + 2 + 2]     ; CertificateVerify
@@ -343,12 +387,14 @@ httpasm_tls13_server_config_init:
 ;   max_message under 512 or one that cannot hold the shares' private parts (the peer-chain
 ;   span keeps them until the ServerHello: the first hello's together, and each group's alone,
 ;   since a retry may name any), a key that makes no TLS 1.3 signature, protocols (4f) that are
-;   not a ProtocolNameList's contents, a reserved field not zero, or lists so long that the
+;   not a ProtocolNameList's contents, a reserved field not zero, lists so long that the
 ;   largest ClientHello would not fit one record (2^14 octets: the protocols' list is what can
-;   make it so); -2 for a certificate that does not parse, one over 2^24 - 1 octets, or a leaf
-;   whose key is not config->key's; -3 when buffer is too small (config->certificate_length then
-;   holds the octets needed). A share_count of 0 becomes 2 (1 with one group). Clobbers the
-;   caller-saved registers.
+;   make it so), HTTPASM_TLS_CLIENT_DELEGATED_CREDENTIALS without a clock, or a delegated
+;   credential (4f3: .dc) without a key and chain, or one the leaf could not have delegated to
+;   .dc_key (ha_tls_config_dc); -2 for a certificate that does not parse, one over 2^24 - 1
+;   octets, or a leaf whose key is not config->key's; -3 when buffer is too small
+;   (config->certificate_length then holds the octets needed: both messages' with a credential).
+;   A share_count of 0 becomes 2 (1 with one group). Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 global httpasm_tls13_client_config_init:function (httpasm_tls13_client_config_init.end - httpasm_tls13_client_config_init)
 align 16
@@ -382,8 +428,14 @@ httpasm_tls13_client_config_init:
     call    ha_tls_config_lists
     test    eax, eax
     jnz     .done
-    test    dword [rbx + httpasm_tls13_client_config.flags], ~(HTTPASM_TLS_CLIENT_POST_AUTH | HTTPASM_TLS_CLIENT_TICKET_REQUEST)
+    test    dword [rbx + httpasm_tls13_client_config.flags], ~(HTTPASM_TLS_CLIENT_POST_AUTH | HTTPASM_TLS_CLIENT_TICKET_REQUEST | HTTPASM_TLS_CLIENT_DELEGATED_CREDENTIALS)
     jnz     .refused
+    ; (4f3) taking a server's credential needs a clock to judge its expiry by
+    test    dword [rbx + httpasm_tls13_client_config.flags], HTTPASM_TLS_CLIENT_DELEGATED_CREDENTIALS
+    jz      .flags_set
+    cmp     qword [rbx + httpasm_tls13_client_config.time], 0
+    je      .refused
+.flags_set:
     ; ---- 4f: the protocols offered and the reserved fields (both roles' shared check)
     call    ha_tls_config_names
     test    eax, eax
@@ -423,6 +475,12 @@ httpasm_tls13_client_config_init:
     call    ha_tls_config_chain
     test    eax, eax
     jnz     .done                           ; (-2 or -3)
+    mov     rsi, [r12]                      ; (4f3: our credential, against our leaf)
+    mov     rdx, [r13]
+    mov     ecx, HTTPASM_TLS_DELEGATION_CLIENT
+    call    ha_tls_config_dc
+    test    eax, eax
+    jnz     .refused
     mov     rsi, [rbx + httpasm_tls13_client_config.key]
     call    ha_tls_key_schemes
     test    rax, rax
@@ -430,7 +488,11 @@ httpasm_tls13_client_config_init:
     mov     [rbx + httpasm_tls13_client_config.schemes], rax
     jmp     .sized
 .anonymous:
+    cmp     qword [rbx + httpasm_tls13_client_config.dc], 0
+    jne     .refused                        ; (4f3) a credential needs the leaf that delegates it
     xor     eax, eax
+    mov     [rbx + httpasm_tls13_client_config.dc_expiry], rax
+    mov     [rbx + httpasm_tls13_client_config.dc_schemes], rax
     mov     [rbx + httpasm_tls13_client_config.certificate], rax
     mov     [rbx + httpasm_tls13_client_config.certificate_length], rax
     mov     [rbx + httpasm_tls13_client_config.schemes], rax
@@ -500,6 +562,11 @@ httpasm_tls13_client_config_init:
     jz      .alpn_sized
     lea     rax, [rax + rcx + 6]
 .alpn_sized:
+    ; 4f3's delegated_credential (ha_tls_dc_offer), when we take a server's credential
+    test    dword [rbx + httpasm_tls13_client_config.flags], HTTPASM_TLS_CLIENT_DELEGATED_CREDENTIALS
+    jz      .offer_sized
+    add     rax, TE_DC_OFFER_LENGTH
+.offer_sized:
     ; the second hello's shares: one of the largest, or the first's again (a cookie-only retry),
     ; the larger, with the cookie's extension (4 + 2 + TE_COOKIE_MAX); it is larger than the first
     ; hello's whatever its shares
@@ -519,6 +586,11 @@ httpasm_tls13_client_config_init:
     jnz     .certified
     mov     eax, 4 + 1 + 3                  ; an empty Certificate
 .certified:
+    cmp     qword [rbx + httpasm_tls13_client_config.dc], 0
+    je      .credential_sized
+    add     rax, [rbx + httpasm_tls13_client_config.dc_length]   ; (4f3: the credential's message,
+    add     rax, 4                                               ; the larger)
+.credential_sized:
     add     rax, CF_CONTEXT
     xor     r9d, r9d
     mov     rsi, [rbx + httpasm_tls13_client_config.key]
@@ -527,6 +599,13 @@ httpasm_tls13_client_config_init:
     push    rax
     call    ha_tls_key_signature_length
     mov     r9d, eax
+    mov     rsi, [rbx + httpasm_tls13_client_config.dc_key]
+    test    rsi, rsi
+    jz      .client_signature_sized
+    call    ha_tls_key_signature_length     ; (4f3: the credential's key's, the larger)
+    cmp     r9d, eax
+    cmovb   r9d, eax
+.client_signature_sized:
     pop     rax
     lea     rax, [rax + r9 + 4 + 2 + 2]     ; CertificateVerify
 .verified:
@@ -559,9 +638,11 @@ httpasm_tls13_client_config_init:
 ; -----------------------------------------------------------------------------
 ; ha_tls_config_names: rbx = a configuration (either role's: the fields both have, 4f) -> eax = 0,
 ;   or -1 for protocols that are not a ProtocolNameList's contents (a list without a length, a
-;   length without a list, or ha_tls_alpn_check's refusal), a .reserved4 octet not zero (a later
-;   library's field, which this one would not honor), or in a build assembled with
-;   HTTPASM_NO_KEYLOG a key log callback (tls/keylog.asm). A leaf: clobbers rax, rcx, rdx, rsi.
+;   length without a list, or ha_tls_alpn_check's refusal), a delegated credential's fields
+;   apart (4f3: .dc without .dc_length of 1 to HTTPASM_TLS_DC_MAX and .dc_key, or either of
+;   those without .dc), a .reserved4 octet not zero (a later library's field, which this one
+;   would not honor), or in a build assembled with HTTPASM_NO_KEYLOG a key log callback
+;   (tls/keylog.asm). A leaf: clobbers rax, rcx, rdx, rsi.
 ; -----------------------------------------------------------------------------
 global ha_tls_config_names:function hidden (ha_tls_config_names.end - ha_tls_config_names)
 align 16
@@ -586,12 +667,26 @@ ha_tls_config_names:
     cmp     qword [rbx + httpasm_tls13_server_config.keylog], 0
     jne     .bad
 %endif
+    ; 4f3: a credential with its octets and its key, or none of the three
+    mov     rax, [rbx + httpasm_tls13_server_config.dc_length]
+    cmp     qword [rbx + httpasm_tls13_server_config.dc], 0
+    jne     .credential
+    or      rax, [rbx + httpasm_tls13_server_config.dc_key]
+    jnz     .bad
+    jmp     .reserved_fields
+.credential:
+    dec     rax
+    cmp     rax, HTTPASM_TLS_DC_MAX - 1
+    ja      .bad                            ; 0 (dec: 2^64 - 1) or past HTTPASM_TLS_DC_MAX
+    cmp     qword [rbx + httpasm_tls13_server_config.dc_key], 0
+    je      .bad
+.reserved_fields:
     xor     eax, eax
     xor     ecx, ecx
 .zero:
     or      rax, [rbx + httpasm_tls13_server_config.reserved4 + rcx * 8]
     inc     ecx
-    cmp     ecx, 8
+    cmp     ecx, 5
     jb      .zero
     test    rax, rax
     jnz     .bad
@@ -697,11 +792,15 @@ ha_tls_config_lists:
 ;   caller's buffer, r8 = its capacity: each certificate read (httpasm_certificate_read), the
 ;   leaf's public key matched to config->key (httpasm_private_key_matches), and the Certificate
 ;   message (4.5.1: header, an empty certificate_request_context, each entry its cert_data and no
-;   extensions) built into the buffer: config->certificate and ->certificate_length -> eax = 0;
+;   extensions) built into the buffer: config->certificate and ->certificate_length; with a
+;   delegated credential (4f3: .dc, its fields already checked by ha_tls_config_names) a second
+;   message right after it, the same but for the leaf's entry, whose extensions carry
+;   delegated_credential (RFC 9345 4.1.1-5#1: the end-entity's CertificateEntry) - at
+;   .certificate + .certificate_length, .certificate_length + 4 + .dc_length octets -> eax = 0;
 ;   -2 for a certificate that does not parse or is over 2^24 - 1 octets, a message body over a
-;   uint24, or a leaf whose key is not the configuration's; -3 when the buffer is too small
-;   (config->certificate_length then holds the octets needed, the buffer untouched). Clobbers
-;   the caller-saved registers; rbx kept.
+;   uint24 (the second's included), or a leaf whose key is not the configuration's; -3 when the
+;   buffer is too small for both (config->certificate_length then holds the octets needed, the
+;   buffer untouched). Clobbers the caller-saved registers; rbx kept.
 ; -----------------------------------------------------------------------------
 global ha_tls_config_chain:function hidden (ha_tls_config_chain.end - ha_tls_config_chain)
 align 16
@@ -755,8 +854,20 @@ ha_tls_config_chain:
     cmp     rcx, 0x00FFFFFF
     ja      .bad_chain                      ; the message's body over a uint24
     mov     [rbx + httpasm_tls13_server_config.certificate_length], rax
-    cmp     rax, [rsp + CF_CAPACITY]
-    ja      .small                          ; the buffer cannot hold it
+    ; (4f3) with a credential, the second message's room too: the first's octets, the
+    ; extension's 4 and the credential's, its body within a uint24 as well
+    mov     rdx, rax
+    cmp     qword [rbx + httpasm_tls13_server_config.dc], 0
+    je      .room
+    mov     r9, [rbx + httpasm_tls13_server_config.dc_length]
+    lea     r10, [rcx + r9 + 4]             ; the second's body
+    cmp     r10, 0x00FFFFFF
+    ja      .bad_chain
+    lea     rdx, [rax + rax + 4]
+    add     rdx, r9                         ; both messages' octets
+.room:
+    cmp     rdx, [rsp + CF_CAPACITY]
+    ja      .small_both                     ; the buffer cannot hold them
     mov     rdi, [rsp + CF_BUFFER]
     mov     [rbx + httpasm_tls13_server_config.certificate], rdi
     mov     edx, ecx                        ; the body's length
@@ -788,8 +899,52 @@ ha_tls_config_chain:
     inc     r15
     cmp     r15, r14
     jb      .entry
+    ; ---- 4f3: the credential's message after it (rdi: right there), the first's octets copied
+    ; with the leaf entry's extensions in place of its empty ones
+    cmp     qword [rbx + httpasm_tls13_server_config.dc], 0
+    je      .built
+    mov     rsi, [rbx + httpasm_tls13_server_config.certificate]
+    mov     rax, [rbx + httpasm_tls13_server_config.certificate_length]
+    mov     r9, [rbx + httpasm_tls13_server_config.dc_length]
+    lea     edx, [rax + r9]                 ; the body: the first's (its octets less 4) + 4 + dc
+    bswap   edx
+    mov     dl, HTTPASM_TLS_CERTIFICATE
+    mov     [rdi], edx
+    mov     byte [rdi + 4], 0               ; the empty context
+    lea     edx, [rax + r9 - 4]             ; certificate_list: the first's (less 8) + 4 + dc
+    bswap   edx
+    shr     edx, 8
+    mov     [rdi + 5], dx
+    shr     edx, 16
+    mov     [rdi + 7], dl
+    add     rdi, 8
+    mov     rcx, [r13]                      ; the leaf's entry: its length and DER, as the first's
+    add     rcx, 3
+    add     rsi, 8
+    rep     movsb
+    lea     eax, [r9 + 4]                   ; its extensions: delegated_credential (34) alone
+    xchg    al, ah
+    mov     [rdi], ax
+    mov     word [rdi + 2], 0x2200          ; (34, big-endian)
+    mov     eax, r9d
+    xchg    al, ah
+    mov     [rdi + 4], ax
+    add     rdi, 6
+    push    rsi                             ; (the first message's place after the leaf's DER)
+    mov     rsi, [rbx + httpasm_tls13_server_config.dc]
+    mov     rcx, r9
+    rep     movsb
+    pop     rsi
+    add     rsi, 2                          ; past the first's empty extensions
+    mov     rcx, [rbx + httpasm_tls13_server_config.certificate]
+    add     rcx, [rbx + httpasm_tls13_server_config.certificate_length]
+    sub     rcx, rsi                        ; the other entries, as they are
+    rep     movsb
+.built:
     xor     eax, eax
     jmp     .done
+.small_both:
+    mov     [rbx + httpasm_tls13_server_config.certificate_length], rdx
 .small:
     mov     eax, -3
     jmp     .done
@@ -801,6 +956,118 @@ ha_tls_config_chain:
     pop     r14
     pop     r13
     pop     r12
+    pop     rbp
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_tls_config_dc: rbx = a configuration (either role's), rsi = its leaf's DER (chain[0], read by
+;   ha_tls_config_chain), rdx = its octets, ecx = the credential's role (HTTPASM_TLS_DELEGATION_
+;   SERVER for a server's configuration, _CLIENT for a client's) -> eax = 0 with .dc_expiry and
+;   .dc_schemes filled (zeros without a credential), or -1: the credential is not one this leaf
+;   delegated for that role (ha_tls_dc_check without a clock: its schemes, its key not
+;   rsaEncryption, its expiry before the leaf's notAfter, the leaf's DelegationUsage and
+;   digitalSignature, the delegation's signature), its key is not .dc_key's half
+;   (httpasm_private_key_matches), or .dc_key does not make its dc_cert_verify_algorithm
+;   (ha_tls_key_schemes: a curve, an RSASSA-PSS key's bound hash or salt, a modulus too small for
+;   the hash). Whether it has expired is each handshake's question (a configuration outlives a
+;   credential: the engines then leave it out). Clobbers the caller-saved registers; rbx kept.
+; -----------------------------------------------------------------------------
+CD_CERT         equ 0                                   ; the leaf (httpasm_certificate)
+CD_KEY          equ (CD_CERT + httpasm_certificate_size + 15) / 16 * 16   ; its key
+CD_DC_KEY       equ CD_KEY + httpasm_public_key_size    ; the credential's key
+CD_READ         equ CD_DC_KEY + httpasm_public_key_size ; the credential's fields (DR_SIZE)
+CD_CHECK        equ CD_READ + DR_SIZE                   ; its check (DK_SIZE)
+CD_LEAF         equ CD_CHECK + DK_SIZE                  ; the leaf's DER, its octets
+CD_LEAF_LENGTH  equ CD_LEAF + 8
+CD_ROLE         equ CD_LEAF_LENGTH + 8
+CD_FRAME        equ (CD_ROLE + 8 + 15) / 16 * 16        ; (one push + this: rsp 16-aligned)
+
+global ha_tls_config_dc:function hidden (ha_tls_config_dc.end - ha_tls_config_dc)
+align 16
+ha_tls_config_dc:
+    cmp     qword [rbx + httpasm_tls13_server_config.dc], 0
+    jne     .credential
+    xor     eax, eax
+    mov     [rbx + httpasm_tls13_server_config.dc_expiry], rax
+    mov     [rbx + httpasm_tls13_server_config.dc_schemes], rax
+    ret
+.credential:
+    push    rbp
+    HA_STACK_DOWN CD_FRAME, r11d            ; (past a page: touched a page at a time)
+    mov     [rsp + CD_LEAF], rsi
+    mov     [rsp + CD_LEAF_LENGTH], rdx
+    mov     [rsp + CD_ROLE], ecx
+    lea     rdi, [rsp + CD_CERT]
+    call    httpasm_certificate_read        ; (read before by ha_tls_config_chain: cannot fail)
+    test    eax, eax
+    jnz     .bad
+    lea     rdi, [rsp + CD_KEY]
+    mov     rsi, [rsp + CD_CERT + httpasm_certificate.spki]
+    mov     rdx, [rsp + CD_CERT + httpasm_certificate.spki_length]
+    call    httpasm_public_key_read
+    test    eax, eax
+    js      .bad
+    ; the credential as a peer checks it, the clock aside
+    mov     rax, [rbx + httpasm_tls13_server_config.dc]
+    mov     [rsp + CD_CHECK + DK_DC], rax
+    mov     rax, [rbx + httpasm_tls13_server_config.dc_length]
+    mov     [rsp + CD_CHECK + DK_DC_LENGTH], rax
+    mov     rax, [rsp + CD_LEAF]
+    mov     [rsp + CD_CHECK + DK_LEAF], rax
+    mov     rax, [rsp + CD_LEAF_LENGTH]
+    mov     [rsp + CD_CHECK + DK_LEAF_LENGTH], rax
+    lea     rax, [rsp + CD_CERT]
+    mov     [rsp + CD_CHECK + DK_CERT], rax
+    lea     rax, [rsp + CD_KEY]
+    mov     [rsp + CD_CHECK + DK_KEY], rax
+    mov     qword [rsp + CD_CHECK + DK_NOW], DK_NO_TIME
+    mov     eax, [rsp + CD_ROLE]
+    mov     [rsp + CD_CHECK + DK_ROLE], eax
+    lea     rdi, [rsp + CD_CHECK]
+    call    ha_tls_dc_check
+    test    eax, eax
+    jnz     .bad
+    ; its key: .dc_key's half, and a maker of its dc_cert_verify_algorithm
+    lea     rdi, [rsp + CD_READ]
+    mov     rsi, [rbx + httpasm_tls13_server_config.dc]
+    mov     rdx, [rbx + httpasm_tls13_server_config.dc_length]
+    call    ha_tls_dc_read                  ; (it read in the check: cannot fail)
+    test    eax, eax
+    jnz     .bad
+    lea     rdi, [rsp + CD_DC_KEY]
+    mov     rsi, [rsp + CD_READ + DR_SPKI]
+    mov     rdx, [rsp + CD_READ + DR_SPKI_LENGTH]
+    call    httpasm_public_key_read
+    test    eax, eax
+    js      .bad
+    mov     rdi, [rbx + httpasm_tls13_server_config.dc_key]
+    lea     rsi, [rsp + CD_DC_KEY]
+    call    httpasm_private_key_matches
+    test    eax, eax
+    jnz     .bad
+    mov     eax, [rsp + CD_READ + DR_SCHEME]
+    call    ha_tls_scheme_bit
+    test    eax, eax
+    js      .bad
+    mov     ebp, eax
+    mov     rsi, [rbx + httpasm_tls13_server_config.dc_key]
+    call    ha_tls_key_schemes
+    bt      rax, rbp
+    jnc     .bad
+    ; what the engines read each handshake
+    mov     rax, [rsp + CD_CHECK + DK_EXPIRY]
+    mov     [rbx + httpasm_tls13_server_config.dc_expiry], rax
+    mov     eax, [rsp + CD_READ + DR_ALGORITHM]
+    shl     eax, 16
+    or      eax, [rsp + CD_READ + DR_SCHEME]
+    mov     [rbx + httpasm_tls13_server_config.dc_schemes], rax
+    xor     eax, eax
+    jmp     .done
+.bad:
+    mov     eax, -1
+.done:
+    add     rsp, CD_FRAME
     pop     rbp
     ret
 .end:
@@ -878,6 +1145,49 @@ ha_tls_key_schemes:
 .ed448:
     mov     eax, 1 << HTTPASM_TLS_SCHEME_BIT_ED448
 .schemes_done:
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_tls_scheme_bit: eax = a SignatureScheme -> eax = its HTTPASM_TLS_SCHEME_BIT_* (the bit
+;   ha_tls_key_schemes sets for a key that makes it), or -1 for one no key of ours makes (RFC
+;   9963's legacy points, PKCS#1, SHA-1, anything else). For 4f3's delegated credentials (the
+;   maker's algorithm, a configuration's dc_cert_verify_algorithm); the engines' own scheme
+;   choices keep their local copies. A leaf: clobbers rdx.
+; -----------------------------------------------------------------------------
+global ha_tls_scheme_bit:function hidden (ha_tls_scheme_bit.end - ha_tls_scheme_bit)
+align 16
+ha_tls_scheme_bit:
+    lea     edx, [rax - HTTPASM_TLS_SCHEME_RSA_PSS_RSAE_SHA256]
+    cmp     edx, 2
+    jbe     .rsae                           ; 0x0804-0x0806: bits 0-2
+    lea     edx, [rax - HTTPASM_TLS_SCHEME_RSA_PSS_PSS_SHA256]
+    cmp     edx, 2
+    jbe     .pss                            ; 0x0809-0x080B: bits 3-5
+    mov     edx, eax
+    mov     eax, HTTPASM_TLS_SCHEME_BIT_ECDSA_SECP256R1_SHA256
+    cmp     edx, HTTPASM_TLS_SCHEME_ECDSA_SECP256R1_SHA256
+    je      .done
+    mov     eax, HTTPASM_TLS_SCHEME_BIT_ECDSA_SECP384R1_SHA384
+    cmp     edx, HTTPASM_TLS_SCHEME_ECDSA_SECP384R1_SHA384
+    je      .done
+    mov     eax, HTTPASM_TLS_SCHEME_BIT_ECDSA_SECP521R1_SHA512
+    cmp     edx, HTTPASM_TLS_SCHEME_ECDSA_SECP521R1_SHA512
+    je      .done
+    mov     eax, HTTPASM_TLS_SCHEME_BIT_ED25519
+    cmp     edx, HTTPASM_TLS_SCHEME_ED25519
+    je      .done
+    mov     eax, HTTPASM_TLS_SCHEME_BIT_ED448
+    cmp     edx, HTTPASM_TLS_SCHEME_ED448
+    je      .done
+    mov     eax, -1
+.done:
+    ret
+.rsae:
+    mov     eax, edx
+    ret
+.pss:
+    lea     eax, [rdx + HTTPASM_TLS_SCHEME_BIT_RSA_PSS_PSS_SHA256]
     ret
 .end:
 

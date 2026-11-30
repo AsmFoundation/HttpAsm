@@ -145,7 +145,9 @@ EF_IDX      equ EF_P2LEN + 8                ; a loop's index
 EF_TOP      equ EF_IDX + 8                  ; verification: the top digit's index
 EF_PAR      equ EF_TOP + 8                  ; a parity / sign bit kept across calls
 EF_RES      equ EF_PAR + 8                  ; the result
-EF_END      equ EF_RES + 8
+EF_PARTS    equ EF_RES + 8                  ; 1: the message is parts (4f3's _parts entries: EF_MSG
+                                            ; their {address, length} pairs, EF_LEN their count)
+EF_END      equ EF_PARTS + 8
 EF_OLDSP    equ EF_END                      ; rsp before the frame (read last: not wiped)
 EF_FRAME    equ EF_OLDSP + 8
 
@@ -433,12 +435,15 @@ sc_reduce912:
 ; -----------------------------------------------------------------------------
 ; ed448_hash: EF_HASH = SHAKE256(dom4(0, context) || part 1 || part 2 || message, 114) (RFC 8032
 ; 5.2's H with dom4), part 1 at EF_P1 (EF_P1LEN octets), part 2 at EF_P2 (EF_P2LEN, 0 for none),
-; the context and the message at EF_CTX/EF_CTXLEN and EF_MSG/EF_LEN; EF_DOM holds dom4's first
-; ten octets. C calls: clobbers every caller-saved register.
+; the context and the message at EF_CTX/EF_CTXLEN and EF_MSG/EF_LEN - or, with EF_PARTS set
+; (4f3), the message's EF_LEN {address, length} pairs at EF_MSG, in their order; EF_DOM holds
+; dom4's first ten octets. The message is public at every caller (walking its parts is no leak).
+; C calls: clobbers every caller-saved register; keeps rbx.
 ; -----------------------------------------------------------------------------
 align 16
 ed448_hash:
-    sub         rsp, 8                      ; (called from a 16-aligned frame: the C calls need it again)
+    push        rbx                         ; (called from a 16-aligned frame: the push realigns
+                                            ; for the C calls, and rbx walks the parts)
     lea         rdi, [rbp + EF_SHA3]
     call        httpasm_shake256_init
     lea         rdi, [rbp + EF_SHA3]
@@ -457,14 +462,32 @@ ed448_hash:
     mov         rsi, [rbp + EF_P2]
     mov         rdx, [rbp + EF_P2LEN]
     call        httpasm_sha3_update
+    cmp         qword [rbp + EF_PARTS], 0
+    jne         .parts
     lea         rdi, [rbp + EF_SHA3]
     mov         rsi, [rbp + EF_MSG]
     mov         rdx, [rbp + EF_LEN]
     call        httpasm_sha3_update
+    jmp         .squeeze
+.parts:
+    xor         ebx, ebx                    ; the part
+.part:
+    cmp         rbx, [rbp + EF_LEN]
+    jae         .squeeze
+    mov         rax, rbx
+    shl         rax, 4                      ; (16 octets a pair)
+    add         rax, [rbp + EF_MSG]
+    lea         rdi, [rbp + EF_SHA3]
+    mov         rsi, [rax]
+    mov         rdx, [rax + 8]
+    call        httpasm_sha3_update         ; (a part of 0 octets reads nothing)
+    inc         rbx
+    jmp         .part
+.squeeze:
     lea         rdi, [rbp + EF_SHA3]
     lea         rsi, [rbp + EF_HASH]
     mov         edx, 114
-    add         rsp, 8
+    pop         rbx
     jmp         httpasm_shake_squeeze       ; (its ret returns for us)
 
 ; -----------------------------------------------------------------------------
@@ -963,6 +986,7 @@ ed448_private_key_init_%1:
 align 32
 ed448_sign_%1:
     ED_ENTER
+    mov         [rbp + EF_PARTS], r10       ; (the entry's: one span, or parts)
     mov         qword [rbp + EF_RES], -1
     cmp         r9, 255
     ja          .done                       ; a context over 255 octets: refused, nothing written
@@ -1070,6 +1094,7 @@ ed448_sign_%1:
 align 32
 ed448_verify_%1:
     ED_ENTER
+    mov         [rbp + EF_PARTS], r10       ; (the entry's: one span, or parts)
     mov         qword [rbp + EF_RES], -1
     cmp         r8, 255
     ja          .done
@@ -1306,6 +1331,24 @@ httpasm_ed448_private_key_init:
 global httpasm_ed448_sign:function (httpasm_ed448_sign.end - httpasm_ed448_sign)
 align 16
 httpasm_ed448_sign:
+    xor         r10d, r10d                  ; one span (the body keeps r10: EF_PARTS)
+    HA_CPU_PICK HTTPASM_CPU_V3, .v3
+    jmp         ed448_sign_v1
+.v3:
+    jmp         ed448_sign_v3
+.end:
+
+; -----------------------------------------------------------------------------
+; int ha_ed448_sign_parts(uint8_t signature[114], const httpasm_ed448_private_key *key,
+;                         const ha_part *parts, size_t count, const uint8_t *context,
+;                         size_t context_length)
+;   httpasm_ed448_sign over the concatenation of count parts, each 16 octets: its address, its
+;   length (4f3: RFC 9345's delegation signature). The signature may not overlap a part.
+; -----------------------------------------------------------------------------
+global ha_ed448_sign_parts:function hidden (ha_ed448_sign_parts.end - ha_ed448_sign_parts)
+align 16
+ha_ed448_sign_parts:
+    mov         r10d, 1                     ; parts
     HA_CPU_PICK HTTPASM_CPU_V3, .v3
     jmp         ed448_sign_v1
 .v3:
@@ -1321,6 +1364,23 @@ httpasm_ed448_sign:
 global httpasm_ed448_verify:function (httpasm_ed448_verify.end - httpasm_ed448_verify)
 align 16
 httpasm_ed448_verify:
+    xor         r10d, r10d                  ; one span (the body keeps r10: EF_PARTS)
+    HA_CPU_PICK HTTPASM_CPU_V3, .v3
+    jmp         ed448_verify_v1
+.v3:
+    jmp         ed448_verify_v3
+.end:
+
+; -----------------------------------------------------------------------------
+; int ha_ed448_verify_parts(const uint8_t public_key[57], const ha_part *parts, size_t count,
+;                           const uint8_t *context, size_t context_length,
+;                           const uint8_t signature[114])
+;   httpasm_ed448_verify over the concatenation of count parts (4f3). 0 when valid, else -1.
+; -----------------------------------------------------------------------------
+global ha_ed448_verify_parts:function hidden (ha_ed448_verify_parts.end - ha_ed448_verify_parts)
+align 16
+ha_ed448_verify_parts:
+    mov         r10d, 1                     ; parts
     HA_CPU_PICK HTTPASM_CPU_V3, .v3
     jmp         ed448_verify_v1
 .v3:

@@ -2,7 +2,10 @@
 ; crypto/ed25519.asm - Ed25519 (RFC 8032 5.1, pure EdDSA over edwards25519), for TLS 1.3's
 ; ed25519 signature scheme (RFC 9846 4.2.3) and Ed25519 certificates (RFC 8410): the C ABI's
 ; httpasm_ed25519_public_key, httpasm_ed25519_private_key_init, httpasm_ed25519_sign and
-; httpasm_ed25519_verify.
+; httpasm_ed25519_verify; and, hidden, ha_ed25519_sign_parts and ha_ed25519_verify_parts (4f3),
+; the same over a message given in parts - an array of {address, length} pairs hashed in turn,
+; for RFC 9345's delegation signature, whose content (64 spaces, a context string, a whole
+; certificate, the credential) lies in three places and is never copied together.
 ;
 ; The field is include/crypto/fe25519.inc's (X25519's), in its two versions, one chosen per call:
 ; v3 FE64 (four 64-bit limbs, mulx with adcx/adox), v1 FE51 (five 51-bit limbs, mul). Every
@@ -102,6 +105,9 @@ EF_LEN1     equ 1304                        ; verification: the wNAFs' lengths
 EF_LEN2     equ 1312
 FE51_T19    equ 1320                        ; FE51's scratch (40)
 EF_INV      equ 1360                        ; ed_invert's value, canonical (32)
+EF_PARTS    equ 1392                        ; 1: the message is parts (the _parts entries: EF_ARG2
+                                            ; their {address, length} pairs, EF_ARG3 their count);
+                                            ; 0: one span (EF_ARG2, EF_ARG3)
 EF_FIELD    equ 1408                        ; the field slots from here (64-aligned)
 
 ; ED_COPY dst, src, qwords: memory to memory through rax (no flags).
@@ -901,6 +907,7 @@ ed_sign_%3:
     mov         [rbp + EF_ARG], rsi
     mov         [rbp + EF_ARG2], rdx
     mov         [rbp + EF_ARG3], rcx
+    mov         [rbp + EF_PARTS], r10       ; (the entry's: one span, or parts)
     ; r = SHA-512(prefix || M) mod L
     lea         rdi, [rbp + EF_CTX]
     call        httpasm_sha512_init
@@ -909,10 +916,7 @@ ed_sign_%3:
     add         rsi, httpasm_ed25519_private_key.prefix
     mov         edx, 32
     call        httpasm_sha512_update
-    lea         rdi, [rbp + EF_CTX]
-    mov         rsi, [rbp + EF_ARG2]
-    mov         rdx, [rbp + EF_ARG3]
-    call        httpasm_sha512_update
+    call        ed_message
     lea         rdi, [rbp + EF_CTX]
     lea         rsi, [rbp + EF_HASH]
     call        httpasm_sha512_final
@@ -939,10 +943,7 @@ ed_sign_%3:
     add         rsi, httpasm_ed25519_private_key.public
     mov         edx, 32
     call        httpasm_sha512_update
-    lea         rdi, [rbp + EF_CTX]
-    mov         rsi, [rbp + EF_ARG2]
-    mov         rdx, [rbp + EF_ARG3]
-    call        httpasm_sha512_update
+    call        ed_message
     lea         rdi, [rbp + EF_CTX]
     lea         rsi, [rbp + EF_HASH]
     call        httpasm_sha512_final
@@ -980,6 +981,7 @@ ed_verify_%3:
     mov         [rbp + EF_ARG2], rsi
     mov         [rbp + EF_ARG3], rdx
     mov         [rbp + EF_OUT], rcx         ; (the signature)
+    mov         [rbp + EF_PARTS], r10       ; (the entry's: one span, or parts)
     ; S below L (RFC 8032 5.1.7: the non-malleability check)
     mov         rax, [rcx + 32]
     sub         rax, [rel ed25519_l]
@@ -1007,10 +1009,7 @@ ed_verify_%3:
     mov         rsi, [rbp + EF_ARG]
     mov         edx, 32
     call        httpasm_sha512_update
-    lea         rdi, [rbp + EF_CTX]
-    mov         rsi, [rbp + EF_ARG2]
-    mov         rdx, [rbp + EF_ARG3]
-    call        httpasm_sha512_update
+    call        ed_message
     lea         rdi, [rbp + EF_CTX]
     lea         rsi, [rbp + EF_HASH]
     call        httpasm_sha512_final
@@ -1295,6 +1294,43 @@ ed_clamp:
     mov         [rbp + EF_ST + 24], rax
     ret
 
+; -----------------------------------------------------------------------------
+; ed_message: the running SHA-512 at EF_CTX takes the message: the one span EF_ARG2 (EF_ARG3
+; octets), or with EF_PARTS set each of EF_ARG3 {address, length} pairs at EF_ARG2 in their
+; order (4f3's parts: the hash of their concatenation, which nothing here builds). The message is
+; public at every caller (the signer's secret is the prefix and the scalar, never M), so walking
+; its parts by their count and lengths is no leak. Called from a routine's body (rsp 16-aligned
+; there: the push realigns it for the C calls); keeps rbx; clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+ed_message:
+    push        rbx
+    cmp         qword [rbp + EF_PARTS], 0
+    jne         .parts
+    lea         rdi, [rbp + EF_CTX]
+    mov         rsi, [rbp + EF_ARG2]
+    mov         rdx, [rbp + EF_ARG3]
+    call        httpasm_sha512_update
+    pop         rbx
+    ret
+.parts:
+    xor         ebx, ebx                    ; the part
+.part:
+    cmp         rbx, [rbp + EF_ARG3]
+    jae         .done
+    mov         rax, rbx
+    shl         rax, 4                      ; (16 octets a pair)
+    add         rax, [rbp + EF_ARG2]
+    lea         rdi, [rbp + EF_CTX]
+    mov         rsi, [rax]
+    mov         rdx, [rax + 8]
+    call        httpasm_sha512_update       ; (a part of 0 octets reads nothing)
+    inc         rbx
+    jmp         .part
+.done:
+    pop         rbx
+    ret
+
 ED_ROUTINES FE64, 32, v3
 ED_ROUTINES FE51, 40, v1
 
@@ -1327,6 +1363,22 @@ httpasm_ed25519_private_key_init:
 global httpasm_ed25519_sign:function (httpasm_ed25519_sign.end - httpasm_ed25519_sign)
 align 16
 httpasm_ed25519_sign:
+    xor         r10d, r10d                  ; one span (the body keeps r10: EF_PARTS)
+    HA_CPU_PICK HTTPASM_CPU_V3 | HTTPASM_CPU_ADX, .v3
+    jmp         ed_sign_v1
+.v3:
+    jmp         ed_sign_v3
+.end:
+
+; void ha_ed25519_sign_parts(uint8_t signature[64], const httpasm_ed25519_private_key *key,
+;                            const ha_part *parts, size_t count)
+;   httpasm_ed25519_sign over the concatenation of count parts, each 16 octets: its address,
+;   its length (4f3: RFC 9345's delegation signature). The signature may not overlap a part (R
+;   is kept in the frame until the end, as for one span).
+global ha_ed25519_sign_parts:function hidden (ha_ed25519_sign_parts.end - ha_ed25519_sign_parts)
+align 16
+ha_ed25519_sign_parts:
+    mov         r10d, 1                     ; parts
     HA_CPU_PICK HTTPASM_CPU_V3 | HTTPASM_CPU_ADX, .v3
     jmp         ed_sign_v1
 .v3:
@@ -1338,6 +1390,20 @@ httpasm_ed25519_sign:
 global httpasm_ed25519_verify:function (httpasm_ed25519_verify.end - httpasm_ed25519_verify)
 align 16
 httpasm_ed25519_verify:
+    xor         r10d, r10d                  ; one span (the body keeps r10: EF_PARTS)
+    HA_CPU_PICK HTTPASM_CPU_V3 | HTTPASM_CPU_ADX, .v3
+    jmp         ed_verify_v1
+.v3:
+    jmp         ed_verify_v3
+.end:
+
+; int ha_ed25519_verify_parts(const uint8_t public_key[32], const ha_part *parts, size_t count,
+;                             const uint8_t signature[64])
+;   httpasm_ed25519_verify over the concatenation of count parts (4f3). 0 when valid, else -1.
+global ha_ed25519_verify_parts:function hidden (ha_ed25519_verify_parts.end - ha_ed25519_verify_parts)
+align 16
+ha_ed25519_verify_parts:
+    mov         r10d, 1                     ; parts
     HA_CPU_PICK HTTPASM_CPU_V3 | HTTPASM_CPU_ADX, .v3
     jmp         ed_verify_v1
 .v3:

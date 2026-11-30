@@ -102,8 +102,18 @@ internal sealed class TlsTestServer : IDisposable
     /// <summary>The leaf entry's extensions (raw block contents).</summary>
     public byte[] LeafExtensions { get; set; } = [];
 
+    /// <summary>Each entry's extensions by its place (raw block contents; 4f3: a credential on an
+    /// entry past the leaf); null, or a place past its count: the leaf's
+    /// <see cref="LeafExtensions"/>, the others none.</summary>
+    public List<byte[]>? ChainExtensions { get; set; }
+
     /// <summary>The CertificateVerify's scheme (null: the key's).</summary>
     public ushort? VerifyScheme { get; set; }
+
+    /// <summary>Signs the CertificateVerify's content in place of the credential's key (4f3: a
+    /// delegated credential's key, or the leaf's against a credential); null: the key of
+    /// <see cref="KeyKind"/>. Its scheme is <see cref="VerifyScheme"/>'s, which a signer needs.</summary>
+    public Func<byte[], byte[]>? Signer { get; set; }
 
     /// <summary>Flips the CertificateVerify signature's last octet.</summary>
     public bool CorruptSignature { get; set; }
@@ -334,7 +344,7 @@ internal sealed class TlsTestServer : IDisposable
     {
         List<byte[]> chain = Chain ?? [TlsClientTests.Credential(KeyKind).Certificate];
         byte[] entries = [.. chain.SelectMany((c, i) => (byte[])[.. TlsTestClient.U24(c.Length), .. c,
-            .. TlsTestClient.V16(i == 0 ? LeafExtensions : [])])];
+            .. TlsTestClient.V16(ChainExtensions is { } x && i < x.Count ? x[i] : i == 0 ? LeafExtensions : [])])];
         return TlsTestClient.Message(11, [.. TlsTestClient.V8(CertificateContext), .. TlsTestClient.U24(entries.Length), .. entries]);
     }
 
@@ -343,7 +353,8 @@ internal sealed class TlsTestServer : IDisposable
     /// <returns>The message.</returns>
     private byte[] VerifyMessage()
     {
-        (ushort scheme, Func<byte[], byte[]> sign) = TlsTestClient.ClientSigner(KeyKind, TlsClientTests.Credential(KeyKind).Key);
+        (ushort scheme, Func<byte[], byte[]> sign) = Signer is { } other ? ((ushort)0, other)
+            : TlsTestClient.ClientSigner(KeyKind, TlsClientTests.Credential(KeyKind).Key);
         byte[] content = [.. Enumerable.Repeat((byte)0x20, 64), .. "TLS 1.3, server CertificateVerify"u8, 0, .. TranscriptHash()];
         byte[] signature = sign(content);
         if (CorruptSignature)

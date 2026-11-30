@@ -18,6 +18,10 @@
  *   - httpasm_private_key_matches pairing an Ed25519 private key (loaded from the input's first 32
  *     octets as a seed) with the key read exactly when that key is the Ed25519 key of the same
  *     public octets, whatever the kind read;
+ *   - httpasm_certificate_extension (4f3) on a certificate read, for DelegationUsage, keyUsage,
+ *     basicConstraints and the first extension's own OID: 0 when the model's walk of the
+ *     extensions (its own DER reader) finds none, 1 or 2 for one (not critical, critical), -1 for
+ *     two or more, the value the first instance's extnValue contents, inside the input;
  *   - no read past the input: it sits against an inaccessible page.
  */
 #include "fuzz.h"
@@ -120,6 +124,103 @@ static int model_rsa_key(const uint8_t *spki, size_t length)
     return httpasm_rsa_public_key_init(&model_rsa, n, nl, e, el);
 }
 
+/* extension_model: the model's walk of a certificate's extensions (the [3] SEQUENCE OF
+ * Extension the reader returned whole) for one extnID: how many carry it (0, 1, 2 meaning two or
+ * more), the first's critical flag and extnValue contents. Returns 0, or -1 when the walk finds
+ * a shape the reader should have refused (itself a finding on a certificate it accepted). */
+static int extension_model(const httpasm_certificate *c, const uint8_t *oid, size_t oid_length, int *count, int *critical,
+                           const uint8_t **value, size_t *value_length)
+{
+    *count = 0;
+    *critical = 0;
+    *value = NULL;
+    *value_length = 0;
+    if (c->extensions == NULL)
+        return 0;
+    const uint8_t *p = c->extensions, *contents;
+    size_t length;
+    int tag;
+    if (der_next(&p, c->extensions + c->extensions_length, &tag, &contents, &length) != 0 || tag != 0x30)
+        return -1;
+    const uint8_t *end = contents + length;
+    p = contents;
+    while (p < end) {
+        const uint8_t *e, *id, *field;
+        size_t el, il, fl;
+        if (der_next(&p, end, &tag, &e, &el) != 0 || tag != 0x30)
+            return -1;
+        const uint8_t *q = e, *qe = e + el;
+        if (der_next(&q, qe, &tag, &id, &il) != 0 || tag != 0x06)
+            return -1;
+        if (der_next(&q, qe, &tag, &field, &fl) != 0)
+            return -1;
+        int is_critical = 0;
+        if (tag == 0x01) {
+            if (fl != 1)
+                return -1;
+            is_critical = field[0] != 0;
+            if (der_next(&q, qe, &tag, &field, &fl) != 0)
+                return -1;
+        }
+        if (tag != 0x04)
+            return -1;
+        if (il == oid_length && memcmp(id, oid, il) == 0) {
+            if (*count == 0) {
+                *critical = is_critical;
+                *value = field;
+                *value_length = fl;
+            }
+            if (*count < 2)
+                (*count)++;
+        }
+    }
+    return 0;
+}
+
+/* extensions_hold: httpasm_certificate_extension against the model, for DelegationUsage, keyUsage,
+ * basicConstraints and the first extension's own extnID, on a certificate read from in[0..n). */
+static void extensions_hold(const httpasm_certificate *c, const uint8_t *in, size_t n)
+{
+    static const uint8_t usage[] = { 0x2B, 0x06, 0x01, 0x04, 0x01, 0x82, 0xDA, 0x4B, 0x2C };
+    static const uint8_t key_usage[] = { 0x55, 0x1D, 0x0F };
+    static const uint8_t basic[] = { 0x55, 0x1D, 0x13 };
+    const uint8_t *oids[4] = { usage, key_usage, basic, NULL };
+    size_t lengths[4] = { sizeof usage, sizeof key_usage, sizeof basic, 0 };
+    /* the first extension's own OID (when there is one, and it walks) */
+    if (c->extensions != NULL) {
+        const uint8_t *p = c->extensions, *contents, *e, *id;
+        size_t length, el, il;
+        int tag;
+        if (der_next(&p, c->extensions + c->extensions_length, &tag, &contents, &length) == 0 && length > 0) {
+            p = contents;
+            if (der_next(&p, contents + length, &tag, &e, &el) == 0) {
+                const uint8_t *q = e;
+                if (der_next(&q, e + el, &tag, &id, &il) == 0 && tag == 0x06) {
+                    oids[3] = id;
+                    lengths[3] = il;
+                }
+            }
+        }
+    }
+    for (int i = 0; i < 4; i++) {
+        if (oids[i] == NULL)
+            continue;
+        int count, critical;
+        const uint8_t *model_value;
+        size_t model_length;
+        FUZZ_CHECK(extension_model(c, oids[i], lengths[i], &count, &critical, &model_value, &model_length) == 0,
+                   "the extensions of a certificate read do not walk");
+        const uint8_t *value = NULL;
+        size_t value_length = 0;
+        int found = httpasm_certificate_extension(c, oids[i], lengths[i], &value, &value_length);
+        int expected = count == 0 ? 0 : count >= 2 ? -1 : critical ? 2 : 1;
+        FUZZ_CHECK(found == expected, "OID %d: answered %d, the model %d", i, found, expected);
+        if (count > 0)
+            FUZZ_CHECK(value == model_value && value_length == model_length && fuzz_within(value, value_length, in, n),
+                       "OID %d: another value (%zu octets, the model's %zu)", i, value_length, model_length);
+    }
+}
+
 /* key_holds: the checks of a public key read as kind from spki[0..n). */
 static void key_holds(const httpasm_public_key *k, int kind, const uint8_t *spki, size_t n)
 {
@@ -200,6 +301,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t n)
         key_answer[t] = -1;
         if (cert_answer[t] == 0) {
             certificate_holds(&certs[t], in, n);
+            extensions_hold(&certs[t], in, n);
             key_answer[t] = httpasm_public_key_read(&keys[t], certs[t].spki, certs[t].spki_length);
             FUZZ_CHECK(key_answer[t] == -1 || (key_answer[t] >= 1 && key_answer[t] <= 7), "key answer %d", key_answer[t]);
             if (key_answer[t] > 0) {

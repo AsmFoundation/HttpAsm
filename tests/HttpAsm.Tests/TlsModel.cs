@@ -105,6 +105,7 @@ internal static class TlsModel
                 8 => Alpn(d, message),
                 15 => Compression(d),
                 16 => d.Length != 2 ? DecodeError : U16(d, 0) < 64 ? IllegalParameter : 0,
+                17 => message == 8 ? DelegatedCredential(d) : Pairs16(d),
                 20 => PreSharedKey(d, message),
                 21 => message == 32 ? (d.Length == 4 ? 0 : DecodeError) : (d.Length == 0 ? 0 : DecodeError),
                 22 => message == 1 ? Vector8Pairs(d) : (d.Length == 2 ? 0 : DecodeError),
@@ -155,6 +156,31 @@ internal static class TlsModel
     /// <param name="d">The data.</param>
     /// <returns>0 or decode_error.</returns>
     private static int Vector8Pairs(ReadOnlySpan<byte> d) => Vector8(d, out int n) && n >= 2 && n % 2 == 0 ? 0 : DecodeError;
+
+    /// <summary>
+    /// delegated_credential's DelegatedCredential (RFC 9345 4: a CertificateEntry's): a uint32
+    /// valid_time, a SignatureScheme, ASN1_subjectPublicKeyInfo&lt;1..2^24-1&gt;, a SignatureScheme,
+    /// signature&lt;1..2^16-1&gt;, nothing after. (In a ClientHello or a CertificateRequest it is a
+    /// SignatureSchemeList: <see cref="Pairs16"/>.)
+    /// </summary>
+    /// <param name="d">The data.</param>
+    /// <returns>0 or decode_error.</returns>
+    private static int DelegatedCredential(ReadOnlySpan<byte> d)
+    {
+        if (d.Length < 4 + 2 + 3 + 1 + 2 + 2 + 1)
+        {
+            return DecodeError;
+        }
+
+        int key = (d[6] << 16) | U16(d, 7);
+        if (key == 0 || 9 + key + 4 > d.Length)
+        {
+            return DecodeError;
+        }
+
+        int signature = U16(d, 9 + key + 2);
+        return signature != 0 && 9 + key + 4 + signature == d.Length ? 0 : DecodeError;
+    }
 
     /// <summary>compress_certificate's algorithms (RFC 8879).</summary>
     /// <param name="d">The data.</param>

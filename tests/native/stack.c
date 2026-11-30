@@ -14,7 +14,10 @@
  * engine's frames above ML-KEM-768's encapsulation and Ed25519's signing) and its client
  * engine's (init: ML-KEM-768's and X25519's key generation under the hello's builder; a server's
  * whole flight through the client's own: its message frame above ML-KEM-768's decapsulation,
- * Ed25519's verification and signing) - at v1 and at the best tier:
+ * Ed25519's verification and signing), and 4f3's delegated credentials (the maker's 6 KiB frame
+ * above Ed25519's signing over parts and its own check; a configuration's init with its 4.8 KiB
+ * check frame; the server signing with the credential's key; the client checking a credential
+ * under its leaf's frame) - at v1 and at the best tier:
  *   - its depth is measured: run on a painted 128 KiB stack, the lowest octet it changed;
  *   - it runs again, in a forked child, on stacks too small for that depth (from 64 octets short
  *     down to 1 KiB, every 1000 octets: the guard page sits at every kind of place in the frame),
@@ -45,6 +48,7 @@
 #include <unistd.h>
 
 #include "httpasm.h"
+#include "delegation.h"                  /* (4f3: the delegated credential's fixtures) */
 
 #define PAGE 4096
 #define SENTINEL (64 * 1024)                /* below the guard: where a frame that stepped over it lands */
@@ -776,6 +780,210 @@ static int prepare_tls_client(void)
     return 0;
 }
 
+/* ---- delegated credentials (4f3, RFC 9345) -----------------------------------------------------
+ * The maker (httpasm_tls_delegated_credential_make: the leaf's Ed25519 key signing the delegation
+ * over its three parts, then the result checked as a peer checks it: the certificate's extensions
+ * found, the signature verified over the parts), a server configuration's init taking the
+ * credential (its second Certificate message built, the credential checked again, its key
+ * matched), and both engines' handshake with it: the server choosing its credential for a client
+ * that offers delegated_credential (its CertificateVerify by the credential's P-256 key), and the
+ * client receiving that flight (the leaf's credential checked against its clock in the leaf's
+ * frame, then the CertificateVerify verified by the credential's key). The fixtures are
+ * tests/native/delegation.h's; prepare_dc makes the credential and the flights once. */
+static httpasm_private_key dc_leaf_key, dc_key;
+static uint8_t dc_credential[512];
+static size_t dc_credential_n;
+static httpasm_tls13_server_config dc_server_config;
+static httpasm_tls13_client_config dc_client_config;
+static uint8_t dc_server_certificate[2048];
+static uint8_t dc_server_memory[64 * 1024], dc_client_memory[64 * 1024];
+static uint8_t dc_hello[4096], dc_hello_copy[4096], dc_flight[4096], dc_flight_copy[4096];
+static size_t dc_hello_n, dc_flight_n;
+static httpasm_tls13_connection dc_connection;
+
+/* dc_clock: both configurations' clock, fixed an hour past the leaf's notBefore.
+ *   context  unused. Returns DC_NOW_MS. */
+static uint64_t dc_clock(void *context)
+{
+    (void)context;
+    return DC_NOW_MS;
+}
+
+/* run_dc_make: the maker over the fixtures (Ed25519 draws nothing; tls_draw stands by): result its
+ * answer, out the credential. */
+static void run_dc_make(void)
+{
+    httpasm_tls_delegation d;
+    memset(&d, 0, sizeof d);
+    d.certificate = dc_leaf_der;
+    d.certificate_length = sizeof dc_leaf_der;
+    d.certificate_key = &dc_leaf_key;
+    d.public_key = dc_spki_der;
+    d.public_key_length = sizeof dc_spki_der;
+    d.algorithm = HTTPASM_TLS_SCHEME_ED25519;
+    d.dc_cert_verify_algorithm = HTTPASM_TLS_SCHEME_ECDSA_SECP256R1_SHA256;
+    d.valid_time = DC_VALID_TIME;
+    d.role = HTTPASM_TLS_DELEGATION_SERVER;
+    d.random = tls_draw;
+    d.now = DC_NOW_MS / 1000;
+    tls_counter = 0;
+    int64_t n = httpasm_tls_delegated_credential_make(out, sizeof out, &d);
+    result = (long)n;
+    out_n = n > 0 ? (size_t)n : 0;
+}
+
+/* run_dc_config: a server configuration's init with the credential (the leaf's key, the
+ * credential's key, the clock): result its answer, out the second Certificate message. */
+static void run_dc_config(void)
+{
+    const uint8_t *chain[1] = { dc_leaf_der };
+    size_t lengths[1] = { sizeof dc_leaf_der };
+    memset(&dc_server_config, 0, sizeof dc_server_config);
+    dc_server_config.key = &dc_leaf_key;
+    dc_server_config.random = tls_draw;
+    dc_server_config.time = dc_clock;
+    dc_server_config.dc = dc_credential;
+    dc_server_config.dc_length = dc_credential_n;
+    dc_server_config.dc_key = &dc_key;
+    result = httpasm_tls13_server_config_init(&dc_server_config, chain, lengths, 1, dc_server_certificate,
+                                              sizeof dc_server_certificate);
+    out_n = 0;
+    if (result == 0) {
+        out_n = dc_server_config.certificate_length + 4 + dc_credential_n;
+        memcpy(out, dc_server_config.certificate + dc_server_config.certificate_length, out_n);
+    }
+}
+
+/* run_tls13_server_dc: the server on the client's hello (it offers delegated_credential): its
+ * flight with the credential, signed by the credential's key, copied out. result: the hello's
+ * octets taken (all of them when the server answered), or -(1000 + alert). */
+static void run_tls13_server_dc(void)
+{
+    httpasm_tls13_event e;
+    const uint8_t *queued;
+    tls_counter = 1000;                         /* (the server's draws apart from the client's) */
+    out_n = 0;
+    if (httpasm_tls13_server_init(&dc_connection, &dc_server_config, dc_server_memory, dc_server_config.memory) != 0) {
+        result = -2;
+        return;
+    }
+    memcpy(dc_hello_copy, dc_hello, dc_hello_n);
+    size_t at = 0;
+    result = 0;
+    while (at < dc_hello_n) {
+        int64_t r = httpasm_tls13_receive(&dc_connection, dc_hello_copy + at, dc_hello_n - at, &e);
+        if (r <= 0) {
+            result = r < 0 ? -1000 - (long)e.alert : -4;
+            break;
+        }
+        at += (size_t)r;
+        result = (long)at;
+    }
+    out_n = httpasm_tls13_output(&dc_connection, &queued);
+    if (out_n > sizeof out)
+        out_n = sizeof out;
+    memcpy(out, queued, out_n);
+    httpasm_tls13_wipe(&dc_connection);
+}
+
+/* run_tls13_client_dc: the client (offering delegated_credential, its clock DC_NOW_MS) started,
+ * its hello taken off, then the server's flight received record by record: CONNECTED's octets in
+ * result (-2 init refused, -3 the flight ran out, -4 a cut record, -(1000 + alert) failed), the
+ * client's Finished copied out. */
+static void run_tls13_client_dc(void)
+{
+    httpasm_tls13_event e;
+    const uint8_t *queued;
+    tls_counter = 0;
+    out_n = 0;
+    if (httpasm_tls13_client_init(&dc_connection, &dc_client_config, dc_client_memory, dc_client_config.memory, NULL) != 0) {
+        result = -2;
+        return;
+    }
+    httpasm_tls13_output_done(&dc_connection, httpasm_tls13_output(&dc_connection, &queued));
+    memcpy(dc_flight_copy, dc_flight, dc_flight_n);
+    size_t at = 0;
+    result = -3;
+    while (at < dc_flight_n) {
+        int64_t r = httpasm_tls13_receive(&dc_connection, dc_flight_copy + at, dc_flight_n - at, &e);
+        if (r <= 0) {
+            result = r < 0 ? -1000 - (long)e.alert : -4;
+            break;
+        }
+        at += (size_t)r;
+        if (e.kind == HTTPASM_TLS_EVENT_CONNECTED)
+            result = (long)at;
+    }
+    out_n = httpasm_tls13_output(&dc_connection, &queued);
+    if (out_n > sizeof out)
+        out_n = sizeof out;
+    memcpy(out, queued, out_n);
+    httpasm_tls13_wipe(&dc_connection);
+}
+
+/* prepare_dc: the keys loaded, the credential made, the server's configuration taking it, the
+ * client's (offering delegated_credential, x25519 alone: a small hello), the client's hello and
+ * the server's flight recorded, and the proof that the client completes on that flight with the
+ * credential reported (a refusal would leave the deep frames untaken). Returns 0, or 1 with the
+ * reason printed. */
+static int prepare_dc(void)
+{
+    if (httpasm_private_key_load(&dc_leaf_key, dc_leaf_key_der, sizeof dc_leaf_key_der) != HTTPASM_KEY_ED25519
+        || httpasm_private_key_load(&dc_key, dc_key_der, sizeof dc_key_der) != HTTPASM_KEY_P256) {
+        fprintf(stderr, "stack: the delegation's keys do not load\n");
+        return 1;
+    }
+    run_dc_make();
+    if (result <= 0 || out_n > sizeof dc_credential) {
+        fprintf(stderr, "stack: the maker refused the fixtures (%ld)\n", result);
+        return 1;
+    }
+    dc_credential_n = out_n;
+    memcpy(dc_credential, out, out_n);
+    run_dc_config();
+    if (result != 0 || dc_server_config.memory > sizeof dc_server_memory) {
+        fprintf(stderr, "stack: the server's configuration refused the credential (%ld)\n", result);
+        return 1;
+    }
+    memset(&dc_client_config, 0, sizeof dc_client_config);
+    dc_client_config.random = tls_draw;
+    dc_client_config.time = dc_clock;
+    dc_client_config.flags = HTTPASM_TLS_CLIENT_DELEGATED_CREDENTIALS;
+    dc_client_config.groups[0] = HTTPASM_TLS_GROUP_X25519;
+    dc_client_config.group_count = 1;
+    if (httpasm_tls13_client_config_init(&dc_client_config, NULL, NULL, 0, NULL, 0) != 0
+        || dc_client_config.memory > sizeof dc_client_memory) {
+        fprintf(stderr, "stack: the delegation's client configuration was refused\n");
+        return 1;
+    }
+    const uint8_t *queued;
+    tls_counter = 0;
+    if (httpasm_tls13_client_init(&dc_connection, &dc_client_config, dc_client_memory, dc_client_config.memory, NULL) != 0) {
+        fprintf(stderr, "stack: the delegation's client refused to start\n");
+        return 1;
+    }
+    dc_hello_n = httpasm_tls13_output(&dc_connection, &queued);
+    if (dc_hello_n == 0 || dc_hello_n > sizeof dc_hello) {
+        httpasm_tls13_wipe(&dc_connection);
+        return 1;
+    }
+    memcpy(dc_hello, queued, dc_hello_n);
+    httpasm_tls13_wipe(&dc_connection);
+    run_tls13_server_dc();
+    if (result != (long)dc_hello_n || out_n == 0 || out_n > sizeof dc_flight) {
+        fprintf(stderr, "stack: the server refused the delegation's hello (%ld, %zu octets out)\n", result, out_n);
+        return 1;
+    }
+    dc_flight_n = out_n;
+    memcpy(dc_flight, out, out_n);
+    run_tls13_client_dc();
+    if (result != (long)dc_flight_n) {
+        fprintf(stderr, "stack: the client did not complete on the server's credential (%ld)\n", result);
+        return 1;
+    }
+    return 0;
+}
+
 /* TLS 1.3 resumption and 0-RTT (M2 step 4e): the library's default client (its 13 groups,
  * X25519MLKEM768's and x25519's shares) and a server with the Ed25519 pair, ticket keys, a fixed
  * clock, a replay filter and an allowance of 1,024 octets of 0-RTT. prepare_tls_resume runs a full
@@ -1128,6 +1336,10 @@ static const stack_call calls[] = {
     { "tls13 server: a 0-RTT hello and its early record (a ticket opened, the binder, the replay filter)", run_tls13_server_resume },
     { "tls13 client: a resumed hello with 0-RTT (the binder, the early traffic key)", run_tls13_client_resume_hello },
     { "tls13 client: a resumed flight and its ticket (EndOfEarlyData, Finished, the ticket's PSK)", run_tls13_client_resume_flight },
+    { "delegated credential: the maker (Ed25519 over three parts, its own check)", run_dc_make },
+    { "delegated credential: a server configuration's init taking it (its check, its second message)", run_dc_config },
+    { "tls13 server: a hello offering delegated_credential (the credential's P-256 key signing)", run_tls13_server_dc },
+    { "tls13 client: a server's flight with a delegated credential (its check, P-256 verify)", run_tls13_client_dc },
 };
 
 /* ---- running a call on a stack of our own ---- */
@@ -1525,8 +1737,9 @@ static int prepare(void)
         fprintf(stderr, "stack: FFDHE refused its own exponent\n");
         return 1;
     }
-    if (prepare_tls() != 0 || prepare_tls_client() != 0 || prepare_tls_names() != 0)   /* (after prepare_tls: they use
-                                                                                           the key it loads) */
+    if (prepare_tls() != 0 || prepare_tls_client() != 0 || prepare_tls_names() != 0   /* (after prepare_tls: they use
+                                                                                          the key it loads) */
+        || prepare_dc() != 0)
         return 1;
     return prepare_tls_resume();
 }

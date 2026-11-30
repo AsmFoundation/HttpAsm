@@ -874,6 +874,17 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_public_key_read")]
     internal static partial int PublicKeyRead(PublicKey* key, byte* spki, nuint length);
 
+    /// <summary>int httpasm_certificate_extension(certificate, oid, oid_length, &amp;value,
+    /// &amp;value_length) (4f3).</summary>
+    /// <param name="certificate">A certificate httpasm_certificate_read read.</param>
+    /// <param name="oid">The extnID's contents octets.</param>
+    /// <param name="oidLength">Their count.</param>
+    /// <param name="value">Receives the extnValue's contents (or null).</param>
+    /// <param name="valueLength">Receives their count (or null).</param>
+    /// <returns>0 none; 1 one, not critical; 2 one, critical; -1 two or more.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_certificate_extension")]
+    internal static partial int CertificateExtension(Certificate* certificate, byte* oid, nuint oidLength, byte** value, nuint* valueLength);
+
     /// <summary>int httpasm_private_key_matches(const httpasm_private_key *key, const httpasm_public_key *pub).</summary>
     /// <param name="key">A loaded private key.</param>
     /// <param name="publicKey">A read public key.</param>
@@ -1294,6 +1305,24 @@ internal static unsafe partial class Native
     /// <returns>Its entries (0: an empty Certificate), or -1 before the client's Certificate.</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_tls13_peer_certificates")]
     internal static partial int Tls13PeerCertificates(TlsConnection* connection, byte** list, nuint* length);
+
+    /// <summary>size_t httpasm_tls13_peer_delegated(connection, &amp;dc) (4f3): the delegated
+    /// credential the peer authenticated with.</summary>
+    /// <param name="connection">The connection.</param>
+    /// <param name="dc">Receives the credential's octets, inside the peer chain (or null).</param>
+    /// <returns>Its octets; 0 when the peer's leaf carried none.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_tls13_peer_delegated")]
+    internal static partial nuint Tls13PeerDelegated(TlsConnection* connection, byte** dc);
+
+    /// <summary>int64_t httpasm_tls_delegated_credential_make(out, capacity, delegation) (4f3): a
+    /// DelegatedCredential signed by the certificate's key.</summary>
+    /// <param name="output">Where it goes.</param>
+    /// <param name="capacity">Its room.</param>
+    /// <param name="delegation">What it signs.</param>
+    /// <returns>Its octets; -1 a delegation that fails a check; -2 too little room; -3 the
+    /// random source or the signer failed.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_tls_delegated_credential_make")]
+    internal static partial long TlsDelegatedCredentialMake(byte* output, nuint capacity, TlsDelegation* delegation);
 
     /// <summary>void httpasm_tls13_wipe(connection).</summary>
     /// <param name="connection">The connection (its spans zeroed too).</param>

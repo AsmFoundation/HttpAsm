@@ -70,7 +70,11 @@ family, next to [KvAsm](https://github.com/AsmFoundation/KvAsm) and
 >   **The key log hands every secret to the caller: never in production - a build with
 >   `HttpAsmNoKeyLog=true` cannot log at all.** A server may also take RFC 9963's legacy RSA
 >   PKCS#1 v1.5 signatures from clients whose keys make nothing else (smart cards:
->   `HTTPASM_TLS_LEGACY_PKCS1`, off by default); a client never offers or takes them.
+>   `HTTPASM_TLS_LEGACY_PKCS1`, off by default); a client never offers or takes them. And
+>   delegated credentials (RFC 9345): `httpasm_tls_delegated_credential_make` signs a
+>   short-lived key with the certificate's, a configuration serves it to peers that ask for one
+>   (both roles), and a peer's credential is checked against the clock and the leaf before its
+>   key is trusted (`httpasm_tls13_peer_delegated`).
 >
 > [docs/DESIGN.md](docs/DESIGN.md) holds the decisions, the architecture and the milestones;
 > [benchmarks/](benchmarks/README.md) holds the measurements.

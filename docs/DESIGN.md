@@ -2486,6 +2486,87 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
        the control; an RSASSA-PSS key's certificate refused; a post-handshake request and its
        answer; the client's three refusals), the stack check (the post-handshake request's frame
        grew by 16 octets), the coverage gate.
+     - **4f3, delegated credentials (RFC 9345)** (`tls/delegated.asm`, `tls/sign.asm`,
+       `tls/config.asm`, the engines, `asn1/x509.asm`'s `httpasm_certificate_extension`): a
+       short-lived key a certificate's owner delegates TLS authentication to (a front end
+       serving with a key that expires within days, the certificate's key kept by its owner).
+       - **Signatures over parts.** A delegation signs 64 spaces, the role's context ("TLS,
+         server delegated credentials" or "TLS, client delegated credentials"), 0, the whole
+         delegating certificate and the credential: tens of kilobytes that are never copied
+         together. `tls/sign.asm`'s work moved under jobs (`ha_tls_sign_parts`,
+         `ha_tls_verify_parts`: the key, the scheme, the content as {address, length} parts, the
+         signature, the random source), ECDSA and RSASSA-PSS hashing the parts in turn
+         (`ha_tls_hash_parts`), Ed25519 and Ed448 hashing them inside their own passes (hidden
+         `_parts` entries: a frame flag the public entries clear); the CertificateVerify is one
+         part, so every handshake runs the same code the delegation does.
+       - **The maker**, `httpasm_tls_delegated_credential_make(out, capacity, delegation)`: checks
+         everything before it signs (the certificate reads and is the key's; its DelegationUsage,
+         1.3.6.1.4.1.44363.44 NULL not critical, and keyUsage's digitalSignature, 4.2; algorithm a
+         scheme the certificate's key makes among the 11; dc_cert_verify_algorithm one the
+         credential's key makes, never rsa_pss_rsae_* and never an rsaEncryption key, 4; the
+         expiry before the certificate's notAfter, and with `now` neither passed nor more than
+         seven days ahead, 3-6), then checks its result as a peer would; -1, -2 (room), -3 (the
+         random source or the signer).
+       - **The check**, `ha_tls_dc_check` (4.1.3): the credential read whole (decode_error
+         otherwise), its schemes ours (ha_tls_dc_offer's 8 for the credential, ha_tls_request's
+         11 for the delegation), its key not rsaEncryption, its expiry (the leaf's notBefore +
+         valid_time) under the leaf's notAfter and - against the clock - not passed and within
+         seven days, the leaf's DelegationUsage and digitalSignature (each present once:
+         `httpasm_certificate_extension`, 0/1/2/-1 for none, one, one critical, two), the
+         delegation verified with the leaf's key; every failure illegal_parameter.
+       - **Configurations** (both roles, the same offsets): `dc`, `dc_length`, `dc_key` in;
+         `dc_expiry` and `dc_schemes` out. Init checks the credential as a peer would (the clock
+         aside), its key `dc_key`'s half and a maker of its scheme, and builds a second
+         Certificate message right after the first, the leaf's entry carrying
+         delegated_credential (4.1.1-5#1); its sizes count the larger message and signature.
+         `HTTPASM_TLS_DELEGATED_CREDENTIALS` (a server's) and
+         `HTTPASM_TLS_CLIENT_DELEGATED_CREDENTIALS` (a client's) take the peer's credential and
+         need a clock. Fields 256-279 of both configurations; five reserved qwords left for ECH.
+       - **The server** chooses its credential at each hello (TF_OWN_DC, `.dc_choose`) when the
+         client offered delegated_credential listing its scheme, the client's
+         signature_algorithms list the delegation's, and by its clock (when it has one) the
+         credential is neither expired nor more than seven days ahead - else its leaf's key, as
+         4.1.1-4#1 allows; its CertificateVerify is then the credential key's under its scheme.
+         With the flag, every CertificateRequest carries delegated_credential (4.1.2-1#1), the
+         post-handshake one in as many records as the client's record_size_limit needs
+         (`ha_tls_out_handshake`: 73 or 79 octets against 63 a record at a limit of 64; under
+         AES-GCM a KeyUpdate first when the records would eat the two `send` keeps).
+       - **The client** offers delegated_credential with the flag (the hello's size counts it);
+         a credential not asked for is unexpected_message (4.1.1-3, 4.1.2-1#2); one on an entry
+         past the leaf's is ignored (4.1.1-5#3); two in an entry are the reader's
+         illegal_parameter (4.1.1-5#5); the leaf's is checked when the Certificate comes
+         (ha_tls_peer_leaf, against the clock: TF_PEER_DC), and the CertificateVerify must then
+         be under its scheme and verify with its key. Answering a request that asks, it sends its
+         own credential the same way (TF_OWN_DC per request). `httpasm_tls13_peer_delegated`
+         reports the peer's.
+       - **Not done, on purpose**: RFC 9345 7.4's re-validation on resumption applies to a peer
+         that caches and re-validates chains; ours keeps the leaf's hash for the caller and
+         validates nothing on resumption, so there is nothing to re-validate.
+       - **Proof**: `TlsDelegatedTests` (31: the maker for every kind of delegating key and both
+         roles, OpenSSL's pkeyutl verifying each signature and refusing the other role's
+         context; EdDSA over parts equal to the one-shot signature of the concatenation; 37
+         refusals of the maker - every field, the leaf's DelegationUsage and keyUsage values
+         broken eleven ways, RSASSA-PSS parameters; the extension finder, and over Extensions
+         that do not read; a server's credential for every kind of credential key; the leaf's key
+         where a credential would not be taken (an RSA leaf for signature_algorithms without the
+         delegation's, a clock that gives no reading); our client's key where its own would not
+         be taken; 25 refusals by the client, each against a scripted server breaking one rule;
+         client authentication with a credential, in the handshake and after it; the requests'
+         extension, the two-record post-handshake request, and one at AES-GCM's limit (a
+         KeyUpdate first); the configurations' rules, a second message past a uint24 among them;
+         credentials made by OpenSSL taken by both engines), the C# extension model (`TlsModel`), the stack check (the maker, a
+         configuration's init, the server and the client with a credential: 2,230 sized runs),
+         the constant-time check (the maker with the leaf's key secret, both engines with the
+         credential's key secret; its first run found the maker's own check reading its new
+         signature before the signature was declassified - public by design, now marked so),
+         the new `delegated` fuzzer (its input as a credential, or written over a valid one, for
+         both inits: 512,325 inputs, its corpus merged), the x509 fuzzer checking the extension
+         finder against a model (4,591,634 inputs), the client fuzzer offering credentials, the
+         coverage gate (its first run: 73 markers no test ran - 54 then reached by the tests
+         above, 13 proven unreachable in `unreachable.tsv` (re-reads of octets the same call had
+         read, the maker's room counted for the largest signature, ha_tls_out_handshake's room
+         and key limit counted), and ha_tls_sign's six entries moved with its body to
+         ha_tls_sign_parts; its second run clean: 243 markers not run, all listed).
 5. *HTTPS:*
    - TLS in the drivers on both backends, with h2 or http/1.1 chosen by ALPN;
    - TLS in the C ABI client;

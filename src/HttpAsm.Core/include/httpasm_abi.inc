@@ -863,6 +863,9 @@ HTTPASM_TLS_LEGACY_PKCS1        equ 32      ; (4f2, RFC 9963) a CertificateReque
                                             ; CertificateVerify may use them: for clients whose RSA
                                             ; keys make PKCS#1 v1.5 alone (smart cards); off by
                                             ; default (9963 3's SHOULD)
+HTTPASM_TLS_DELEGATED_CREDENTIALS equ 64    ; (4f3, RFC 9345 4.1.2) every CertificateRequest carries
+                                            ; delegated_credential, and a client's credential is
+                                            ; taken (validated against the clock: .time required)
 
 ; httpasm_tls13_client_config.flags (a bit of its own: a server's flags given to a client are
 ; refused, not read as something else)
@@ -871,6 +874,39 @@ HTTPASM_TLS_CLIENT_POST_AUTH    equ 8       ; offer post_handshake_auth (4.3.6):
                                             ; (or declined without one)
 HTTPASM_TLS_CLIENT_TICKET_REQUEST equ 16    ; send ticket_request (RFC 9149) with the configuration's
                                             ; .tickets_new and .tickets_resumed
+HTTPASM_TLS_CLIENT_DELEGATED_CREDENTIALS equ 128   ; (4f3, RFC 9345 4.1.1) the ClientHello offers
+                                            ; delegated_credential, and a server's credential is
+                                            ; taken (validated against the clock: .time required)
+
+; Delegated credentials (4f3, RFC 9345)
+HTTPASM_TLS_DC_MAX              equ 65531   ; a credential's octets at most: its extension (4 octets
+                                            ; of header) within a CertificateEntry's extensions<0..2^16-1>
+HTTPASM_TLS_DC_VALIDITY_MAX     equ 604800  ; seconds: a credential expires at most 7 days ahead (9345
+                                            ; 4.1.3's default maximum validity period)
+HTTPASM_TLS_DELEGATION_SERVER   equ 0       ; a credential for a server ("TLS, server delegated
+                                            ; credentials")
+HTTPASM_TLS_DELEGATION_CLIENT   equ 1       ; for a client ("TLS, client delegated credentials")
+
+; httpasm_tls_delegation: what httpasm_tls_delegated_credential_make signs (96 octets, struct size
+; id 39). Read by the call alone.
+struc httpasm_tls_delegation
+    .certificate:       resq 1      ; in: the delegating end-entity certificate (DER): DelegationUsage
+                                    ; and keyUsage's digitalSignature required (9345 4.2)
+    .certificate_length: resq 1     ; in
+    .certificate_key:   resq 1      ; in: its private key (httpasm_private_key_load)
+    .public_key:        resq 1      ; in: the credential's SubjectPublicKeyInfo (DER): not rsaEncryption
+    .public_key_length: resq 1      ; in: its octets (1 to 2^24 - 1)
+    .algorithm:         resd 1      ; in: the delegation's SignatureScheme: one certificate_key makes
+    .dc_cert_verify_algorithm: resd 1   ; in: the credential's: one its key makes, not rsa_pss_rsae_*
+    .valid_time:        resd 1      ; in: seconds after the certificate's notBefore when it expires
+    .role:              resd 1      ; in: HTTPASM_TLS_DELEGATION_SERVER or _CLIENT
+    .random:            resq 1      ; in: int (*)(void *context, uint8_t *out, size_t length): 0 = filled
+                                    ; (RSASSA-PSS's salt, ECDSA's hedge)
+    .random_context:    resq 1      ; in: its first argument
+    .now:               resq 1      ; in: seconds since 1970: the credential may not have expired nor
+                                    ; expire past now + HTTPASM_TLS_DC_VALIDITY_MAX (0: not checked)
+    .reserved:          resq 2      ; zero
+endstruc
 
 ; httpasm_tls13_client_options.flags (4e; the options are 4f's)
 HTTPASM_TLS_RESUME_EARLY_DATA   equ 1       ; with a session that allows it, offer early data (0-RTT)
@@ -945,7 +981,12 @@ struc httpasm_tls13_server_config
                                     ; *config (another configuration switches to it), an alert
                                     ; (1-255) ends the handshake with it; 0: names taken as they come
     .sni_context:       resq 1      ; in: its first argument
-    .reserved:          resq 2      ; zero (4f's delegated credential)
+    ; a delegated credential (4f3, RFC 9345): a short-lived key the leaf's key signed, used in its
+    ; place with peers that take one (a client's delegated_credential, a server's request)
+    .dc:                resq 1      ; in: the DelegatedCredential's octets
+                                    ; (httpasm_tls_delegated_credential_make), kept by pointer;
+                                    ; 0: none
+    .dc_length:         resq 1      ; in: its octets (1 to HTTPASM_TLS_DC_MAX)
     ; resumption and 0-RTT (4e): the clock both configurations read where the client's does
     .time:              resq 1      ; in: uint64_t (*)(void *context): wall-clock milliseconds
                                     ; (0: none to read); required with tickets
@@ -971,7 +1012,13 @@ struc httpasm_tls13_server_config
                                     ; preference; kept by pointer; 0: none offered or chosen
     .alpn_length:       resd 1      ; in: its octets (0: none; 2 to 65,535)
     .reserved3:         resd 1
-    .reserved4:         resq 8      ; zero (4f's delegated credential and ECH keys)
+    ; the delegated credential's key and what init works out of it (4f3; both roles here)
+    .dc_key:            resq 1      ; in: the credential's private key (its key's half), with .dc
+    .dc_expiry:         resq 1      ; out: when the credential expires, seconds since 1970 (the
+                                    ; leaf's notBefore + valid_time); 0 without one
+    .dc_schemes:        resq 1      ; out: its dc_cert_verify_algorithm (bits 0-15) and its
+                                    ; algorithm (16-31); 0 without one
+    .reserved4:         resq 5      ; zero (4f's ECH keys)
 endstruc
 
 ; httpasm_tls13_client_config: a client's settings, shared by its connections and read-only while
@@ -999,7 +1046,11 @@ struc httpasm_tls13_client_config
     .share_count:       resd 1      ; in: key shares in the first ClientHello, for the list's
                                     ; first groups (1 to TE_SHARES_MAX; 0: two, or one with one group)
     .reserved0:         resd 1
-    .reserved:          resq 3
+    .reserved:          resq 1
+    ; our delegated credential for client authentication (4f3: where the server configuration's is)
+    .dc:                resq 1      ; in: the DelegatedCredential's octets (a client's: role
+                                    ; HTTPASM_TLS_DELEGATION_CLIENT), kept by pointer; 0: none
+    .dc_length:         resq 1      ; in: its octets (1 to HTTPASM_TLS_DC_MAX)
     ; resumption (4e): the clock where the server configuration's is
     .time:              resq 1      ; in: uint64_t (*)(void *context): wall-clock milliseconds
                                     ; (0: none; sessions are then neither saved nor resumed)
@@ -1017,7 +1068,11 @@ struc httpasm_tls13_client_config
     .alpn_length:       resd 1      ; in: its octets (0: none; 2 to 65,535, and a ClientHello that
                                     ; still fits one record: init's check)
     .reserved3:         resd 1
-    .reserved4:         resq 8      ; zero
+    .dc_key:            resq 1      ; in: our credential's private key, with .dc (4f3)
+    .dc_expiry:         resq 1      ; out: its expiry (seconds since 1970); 0 without one
+    .dc_schemes:        resq 1      ; out: its dc_cert_verify_algorithm and algorithm (as the
+                                    ; server configuration's)
+    .reserved4:         resq 5      ; zero
 endstruc
 
 ; httpasm_tls13_client_options: what one client connection offers beyond its configuration (64

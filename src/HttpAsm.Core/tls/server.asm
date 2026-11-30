@@ -71,6 +71,8 @@ extern ha_tls_peer_leaf
 extern ha_tls_verify
 extern ha_tls_request
 extern ha_tls_request_legacy                ; (4f2: RFC 9963's code points listed too)
+extern ha_tls_dc_offer                      ; (4f3: delegated_credential in our requests)
+extern ha_tls_out_handshake                 ; (4f3: a post-handshake request in records)
 extern httpasm_tls13_certificate_read
 extern ha_tls_now                           ; (4e: tickets, resumption and 0-RTT)
 extern ha_tls_ticket_open
@@ -243,16 +245,21 @@ httpasm_tls13_server_init:
 ;   when the connection started), a request already outstanding (one at a time), the random
 ;   source failing, no room in the output (drain it and call again), or a client's connection.
 ;   With HTTPASM_TLS_LEGACY_PKCS1 (4f2) the request lists RFC 9963's code points too, as the
-;   handshake's does. Frame: the message (51 octets; 57 with the legacy ones). Clobbers the
-;   caller-saved registers.
+;   handshake's does; with HTTPASM_TLS_DELEGATED_CREDENTIALS (4f3) it carries delegated_credential
+;   (ha_tls_dc_offer: RFC 9345 4.1.2-1#1's SHALL), and then may pass one record of a small
+;   record_size_limit: ha_tls_out_handshake queues it in as many as it takes. Frame: the message
+;   (51 octets; 57 with the legacy points; 22 more with the credential's extension). Clobbers
+;   the caller-saved registers.
 ; -----------------------------------------------------------------------------
-RQ_MESSAGE      equ 0                       ; the CertificateRequest built
+RQ_MESSAGE      equ 0                       ; the CertificateRequest built (96 octets of room)
 RQ_LENGTH       equ 4 + 1 + TA_CONTEXT + 2 + (TE_REQUEST_LENGTH - 7)  ; 51: the handshake's
                                             ; request with our context in its empty one's place
 RQ_LEGACY_LENGTH equ RQ_LENGTH + (TE_REQUEST_LEGACY_LENGTH - TE_REQUEST_LENGTH)  ; 57
-RQ_OCTETS       equ 64                      ; (4f2) the message's octets, kept over the calls
-RQ_FRAME        equ 80                      ; (one push + this: rsp 16-aligned at the calls)
-    times -(RQ_LEGACY_LENGTH > RQ_OCTETS) db 0   ; (the message's room holds either)
+RQ_MAX          equ RQ_LEGACY_LENGTH + TE_DC_OFFER_LENGTH   ; 79: both the legacy points and the
+                                            ; credential's extension (4f3)
+RQ_OCTETS       equ 96                      ; (4f2) the message's octets, kept over the calls
+RQ_FRAME        equ 112                     ; (one push + this: rsp 16-aligned at the calls)
+    times -(RQ_MAX > RQ_OCTETS) db 0        ; (the message's room holds any of them)
 global httpasm_tls13_request_certificate:function (httpasm_tls13_request_certificate.end - httpasm_tls13_request_certificate)
 align 16
 httpasm_tls13_request_certificate:
@@ -300,16 +307,38 @@ httpasm_tls13_request_certificate:
 .request_body:
     mov     [rsp + RQ_OCTETS], edx          ; (the message's octets, kept over the calls)
     rep     movsb
+    ; (4f3) delegated_credential after signature_algorithms, when we take a client's credential:
+    ; the message's and the extensions' lengths grow by its 22 octets
+    mov     rax, [rbx + httpasm_tls13_connection.config]
+    test    dword [rax + httpasm_tls13_server_config.flags], HTTPASM_TLS_DELEGATED_CREDENTIALS
+    jz      .request_ready
+    mov     edx, [rsp + RQ_OCTETS]
+    lea     rdi, [rsp + RQ_MESSAGE + rdx]
+    lea     rsi, [rel ha_tls_dc_offer]
+    mov     ecx, TE_DC_OFFER_LENGTH
+    rep     movsb
+    add     edx, TE_DC_OFFER_LENGTH
+    mov     [rsp + RQ_OCTETS], edx
+    sub     edx, 4
+    shl     edx, 24                         ; (the body, under 256 octets: the length's low octet)
+    or      edx, HTTPASM_TLS_CERTIFICATE_REQUEST
+    mov     [rsp + RQ_MESSAGE], edx
+    movzx   eax, word [rsp + RQ_MESSAGE + 5 + TA_CONTEXT]   ; the extensions' length
+    xchg    al, ah
+    add     eax, TE_DC_OFFER_LENGTH
+    xchg    al, ah
+    mov     [rsp + RQ_MESSAGE + 5 + TA_CONTEXT], ax
+    or      dword [rbx + httpasm_tls13_connection.flags], TF_DC_ASKED
+.request_ready:
     ; the context is drawn (a secret until now) and published by this message
-    HA_DECLASSIFY_MEM rsp + RQ_MESSAGE, RQ_LEGACY_LENGTH   ; (public by design: a message we send;
-                                            ; the longer length covers either)
-    ; one record (52 octets of content, 58 with the legacy code points: within the smallest
-    ; record_size_limit, 64)
-    mov     esi, HTTPASM_TLS_CONTENT_HANDSHAKE
+    HA_DECLASSIFY_MEM rsp + RQ_MESSAGE, RQ_MAX   ; (public by design: a message we send; the
+                                            ; longest length covers each)
+    ; its records: one (52 octets of content, 58 with the legacy code points: within the
+    ; smallest record_size_limit, 64), or with the credential's extension (74, 80) two under
+    ; such a limit (ha_tls_out_handshake: nothing queued when they do not all fit)
     lea     rdx, [rsp + RQ_MESSAGE]
     mov     ecx, [rsp + RQ_OCTETS]
-    xor     r8d, r8d                        ; (the alert reserve stays)
-    call    ha_tls_out_record
+    call    ha_tls_out_handshake
     test    eax, eax
     jnz     .refused
     ; the exchange's transcript: the handshake's kept aside, the request after it (4.4's
@@ -539,6 +568,7 @@ ha_tls_server_message:
     ; with nothing in common waits for .psk's verdict (the scheme 0 meanwhile), refused only if
     ; no PSK is taken (.scheme_check)
     mov     word [rbx + httpasm_tls13_connection.scheme], 0
+    and     dword [rbx + httpasm_tls13_connection.flags], ~TF_OWN_DC   ; (4f3: chosen per hello)
     bt      qword [rbp + SV_PRESENT], HTTPASM_TLS_EXT_SIGNATURE_ALGORITHMS
     jnc     .scheme_absent
     mov     rsi, [rbp + SV_DATA + HTTPASM_TLS_EXT_SIGNATURE_ALGORITHMS * 8]
@@ -565,6 +595,7 @@ ha_tls_server_message:
     movzx   eax, word [rsi]
     xchg    al, ah
     mov     [rbx + httpasm_tls13_connection.scheme], ax
+    call    .dc_choose                      ; (4f3: our delegated credential instead, when taken)
     jmp     .groups
 .scheme_absent:
     call    .psk_possible
@@ -976,6 +1007,30 @@ ha_tls_server_message:
     lea     rsi, [rel ha_tls_request_legacy] ; (4f2: RFC 9963's code points after the 11)
     mov     edx, TE_REQUEST_LEGACY_LENGTH
 .request_put:
+    test    dword [rax + httpasm_tls13_server_config.flags], HTTPASM_TLS_DELEGATED_CREDENTIALS
+    jz      .request_send
+    ; (4f3, RFC 9345 4.1.2-1#1) delegated_credential after signature_algorithms: the request
+    ; copied into SV_MESSAGE, the extension appended, the message's and the extensions' lengths
+    ; grown by its 22 octets
+    lea     rdi, [rbp + SV_MESSAGE]
+    mov     ecx, edx
+    rep     movsb
+    lea     rsi, [rel ha_tls_dc_offer]
+    mov     ecx, TE_DC_OFFER_LENGTH
+    rep     movsb
+    add     edx, TE_DC_OFFER_LENGTH
+    lea     eax, [rdx - 4]
+    shl     eax, 24                         ; (the body, under 256 octets: the length's low octet)
+    or      eax, HTTPASM_TLS_CERTIFICATE_REQUEST
+    mov     [rbp + SV_MESSAGE], eax
+    movzx   eax, word [rbp + SV_MESSAGE + 5] ; the extensions' length (after the empty context)
+    xchg    al, ah
+    add     eax, TE_DC_OFFER_LENGTH
+    xchg    al, ah
+    mov     [rbp + SV_MESSAGE + 5], ax
+    lea     rsi, [rbp + SV_MESSAGE]
+    or      dword [rbx + httpasm_tls13_connection.flags], TF_DC_ASKED
+.request_send:
     call    .put
     test    eax, eax
     jnz     .answer
@@ -984,6 +1039,12 @@ ha_tls_server_message:
     mov     rax, [rbx + httpasm_tls13_connection.config]
     mov     rsi, [rax + httpasm_tls13_server_config.certificate]
     mov     rdx, [rax + httpasm_tls13_server_config.certificate_length]
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_OWN_DC
+    jz      .certificate_put
+    add     rsi, rdx                        ; (4f3: the credential's message, right after the
+    add     rdx, [rax + httpasm_tls13_server_config.dc_length]   ; first: the leaf's entry
+    add     rdx, 4                          ; carrying it, 9345 4.1.1-5#1)
+.certificate_put:
     call    .put
     test    eax, eax
     jnz     .answer
@@ -1349,6 +1410,77 @@ ha_tls_server_message:
     ret
 .pair_none:
     clc
+    ret
+
+; .dc_choose: (4f3, RFC 9345 4.1.1) the configuration's delegated credential in place of the
+; leaf's key, when the hello offered delegated_credential listing our dc_cert_verify_algorithm,
+; its signature_algorithms list our credential's algorithm (4.1.1-6#1: else not valid to it),
+; and - by our clock, when we have one - the credential has not expired and expires within the
+; maximum validity period (a client judges it so, 4.1.3: no use sending one it must refuse):
+; TF_OWN_DC set and .scheme its dc_cert_verify_algorithm. Otherwise the leaf's key as chosen
+; (4.1.1-4#1: the server MAY send one). Called from the body (rsp 8 below 16-aligned: realigned
+; for the clock's call); keeps the callee-saved registers.
+.dc_choose:
+    sub     rsp, 8
+    mov     rax, [rbx + httpasm_tls13_connection.config]
+    cmp     qword [rax + httpasm_tls13_server_config.dc], 0
+    je      .dc_done
+    bt      qword [rbp + SV_PRESENT], HTTPASM_TLS_EXT_DELEGATED_CREDENTIAL
+    jnc     .dc_done
+    movzx   edx, word [rax + httpasm_tls13_server_config.dc_schemes]       ; dc_cert_verify_algorithm
+    xchg    dl, dh                          ; big-endian, as the lists hold it
+    mov     rsi, [rbp + SV_DATA + HTTPASM_TLS_EXT_DELEGATED_CREDENTIAL * 8]
+    call    .dc_listed
+    jne     .dc_done
+    mov     rax, [rbx + httpasm_tls13_connection.config]
+    movzx   edx, word [rax + httpasm_tls13_server_config.dc_schemes + 2]   ; its algorithm
+    xchg    dl, dh
+    mov     rsi, [rbp + SV_DATA + HTTPASM_TLS_EXT_SIGNATURE_ALGORITHMS * 8]
+    call    .dc_listed
+    jne     .dc_done
+    mov     rax, [rbx + httpasm_tls13_connection.config]
+    cmp     qword [rax + httpasm_tls13_server_config.time], 0
+    je      .dc_take                        ; no clock: the client's alone judges its time
+    call    ha_tls_now
+    test    rax, rax
+    jz      .dc_done                        ; (unreadable: the leaf's key instead)
+    xor     edx, edx
+    mov     ecx, 1000
+    div     rcx                             ; seconds
+    mov     rcx, [rbx + httpasm_tls13_connection.config]
+    mov     rdx, [rcx + httpasm_tls13_server_config.dc_expiry]
+    cmp     rax, rdx
+    jg      .dc_done                        ; expired
+    add     rax, HTTPASM_TLS_DC_VALIDITY_MAX
+    cmp     rdx, rax
+    jg      .dc_done                        ; past the maximum validity period
+.dc_take:
+    or      dword [rbx + httpasm_tls13_connection.flags], TF_OWN_DC
+    mov     rax, [rbx + httpasm_tls13_connection.config]
+    mov     eax, [rax + httpasm_tls13_server_config.dc_schemes]
+    mov     [rbx + httpasm_tls13_connection.scheme], ax
+.dc_done:
+    add     rsp, 8
+    ret
+
+; .dc_listed: dx = a SignatureScheme (big-endian), rsi = a SignatureSchemeList's extension data
+; (its uint16 length, then the pairs: the reader checked them whole) -> ZF set when it is listed.
+; A leaf: clobbers rcx, rsi.
+.dc_listed:
+    movzx   ecx, word [rsi]
+    xchg    cl, ch
+    add     rsi, 2
+.dc_next:
+    test    ecx, ecx
+    jz      .dc_absent
+    cmp     [rsi], dx
+    je      .dc_found
+    add     rsi, 2
+    sub     ecx, 2
+    jmp     .dc_next
+.dc_absent:
+    or      ecx, 1                          ; (ZF clear: not there)
+.dc_found:
     ret
 
 ; .scheme_bit: eax = a SignatureScheme -> eax = its HTTPASM_TLS_SCHEME_BIT_*, or -1 for a

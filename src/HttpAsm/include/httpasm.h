@@ -1334,6 +1334,16 @@ int httpasm_public_key_read(httpasm_public_key *key, const uint8_t *spki, size_t
  * else -1. */
 int httpasm_private_key_matches(const httpasm_private_key *key, const httpasm_public_key *pub);
 
+/* Finds the extension whose extnID is oid - the OBJECT IDENTIFIER's contents octets as DER writes
+ * them (keyUsage, 2.5.29.15: 55 1D 0F), without tag and length - among a certificate's extensions
+ * (httpasm_certificate_read's). Returns 0 when there is none; 1 when there is one, not critical;
+ * 2 when there is one, critical; -1 when there are two or more (RFC 5280 4.2's MUST NOT), *value
+ * naming the first. When found, *value and *value_length (either may be NULL) are the extnValue
+ * OCTET STRING's contents: the extension's own DER, for the caller to read. (4f3: a delegated
+ * credential's leaf needs DelegationUsage and keyUsage's digitalSignature; M3 reads the rest.) */
+int httpasm_certificate_extension(const httpasm_certificate *certificate, const uint8_t *oid,
+                                  size_t oid_length, const uint8_t **value, size_t *value_length);
+
 /* ------------------------------------------------------------------------------------------
  * TLS 1.3 (RFC 9846): the key schedule (7.1-7.5) and the record layer (5). The handshake that
  * chains them is built on these; they are usable alone (tests, a QUIC stack's own labels).
@@ -1713,6 +1723,11 @@ int httpasm_tls13_key_update_read(const uint8_t *body, size_t length);
                                              * whole): for clients whose RSA keys sign nothing else
                                              * (smart cards, TPMs). Off by default, as 9963 3
                                              * advises; a client never offers or takes them */
+#define HTTPASM_TLS_DELEGATED_CREDENTIALS 64 /* (RFC 9345 4.1.2) every CertificateRequest carries
+                                             * delegated_credential, and a client's delegated
+                                             * credential is taken - validated against the clock,
+                                             * which this flag requires (time) - its key then
+                                             * verifying the client's CertificateVerify */
 #define HTTPASM_TLS_CLIENT_POST_AUTH    8   /* client config flags: offer post_handshake_auth
                                              * (RFC 9846 4.3.6); a server's later
                                              * CertificateRequest is then answered with the
@@ -1721,6 +1736,25 @@ int httpasm_tls13_key_update_read(const uint8_t *body, size_t length);
                                              * 9149) with tickets_new and tickets_resumed: the
                                              * tickets we want after a full and a resumed
                                              * handshake (0, 0: none) */
+#define HTTPASM_TLS_CLIENT_DELEGATED_CREDENTIALS 128 /* client config flags: (RFC 9345 4.1.1) the
+                                             * ClientHello offers delegated_credential, and a
+                                             * server's delegated credential is taken - validated
+                                             * against the clock, which this flag requires (time)
+                                             * - its key then verifying the server's
+                                             * CertificateVerify; httpasm_tls13_peer_delegated
+                                             * reports it */
+
+/* Delegated credentials (RFC 9345; 4f3): a short-lived key a certificate's owner delegates TLS
+ * authentication to - a front end serving with a key that expires within days, the certificate's
+ * key staying with its owner. httpasm_tls_delegated_credential_make signs one; a configuration's
+ * dc, dc_length and dc_key send it (to a peer that asked); the flags above take a peer's. */
+#define HTTPASM_TLS_DC_MAX              65531   /* a credential's octets at most (its extension
+                                                 * within a CertificateEntry's extensions) */
+#define HTTPASM_TLS_DC_VALIDITY_MAX     604800  /* seconds: a credential may expire at most 7 days
+                                                 * ahead (9345 4.1.3's maximum validity period) */
+#define HTTPASM_TLS_DELEGATION_SERVER   0       /* a server's credential ("TLS, server delegated
+                                                 * credentials") */
+#define HTTPASM_TLS_DELEGATION_CLIENT   1       /* a client's ("TLS, client delegated credentials") */
 
 #define HTTPASM_TLS_RESUME_EARLY_DATA   1   /* httpasm_tls13_client_options.flags: with a session
                                              * that allows it, offer 0-RTT (early data) */
@@ -1927,6 +1961,44 @@ typedef int (*httpasm_tls_sni_fn)(void *context, const uint8_t *name, size_t len
 typedef void (*httpasm_tls_keylog_fn)(void *context, const char *label, const uint8_t client_random[32],
                                       const uint8_t *secret, size_t length);
 
+/* What httpasm_tls_delegated_credential_make signs (96 octets). */
+typedef struct httpasm_tls_delegation {
+    const uint8_t *certificate;         /* the delegating end-entity certificate (DER): it must
+                                           carry DelegationUsage (1.3.6.1.4.1.44363.44, NULL, not
+                                           critical) and keyUsage with digitalSignature (9345
+                                           4.2: a peer refuses a credential from any other) */
+    size_t certificate_length;
+    const httpasm_private_key *certificate_key;   /* its private key */
+    const uint8_t *public_key;          /* the credential's SubjectPublicKeyInfo (DER): an EC, an
+                                           Edwards or an RSASSA-PSS key - not rsaEncryption (4) */
+    size_t public_key_length;           /* 1 to 2^24 - 1 */
+    uint32_t algorithm;                 /* the delegation's SignatureScheme: one the certificate's
+                                           key makes, among the 11 the engine verifies */
+    uint32_t dc_cert_verify_algorithm;  /* the credential's: one its key makes; no
+                                           rsa_pss_rsae_* */
+    uint32_t valid_time;                /* seconds AFTER THE CERTIFICATE'S notBefore (not after
+                                           now) when it expires: before the certificate's
+                                           notAfter */
+    uint32_t role;                      /* HTTPASM_TLS_DELEGATION_SERVER or _CLIENT */
+    httpasm_tls_random_fn random;       /* the random source (RSASSA-PSS's salt, ECDSA's hedge) */
+    void *random_context;               /* its first argument */
+    uint64_t now;                       /* seconds since 1970: the credential may neither have
+                                           expired nor expire past now + 7 days (0: not checked) */
+    uint64_t reserved[2];               /* zero */
+} httpasm_tls_delegation;
+
+/* Makes a DelegatedCredential (RFC 9345 4) for delegation->public_key, signed by the certificate's
+ * key (the context of delegation->role), into out[0..capacity): the octets to give a
+ * configuration's dc, with the credential's private key as its dc_key. Everything is checked
+ * before it is signed (the certificate reads and is certificate_key's, its DelegationUsage and
+ * digitalSignature, the schemes, the key, the times), and the result is checked as a peer checks
+ * it. Returns its octets; -1 for a delegation that fails a check (nothing written); -2 when
+ * capacity cannot hold it with the largest signature the certificate's key makes (nothing
+ * written); -3 when the random source or the signer fails. Footgun: valid_time counts from the
+ * certificate's notBefore - a certificate issued months ago needs months plus the days. */
+int64_t httpasm_tls_delegated_credential_make(uint8_t *out, size_t capacity,
+                                              const httpasm_tls_delegation *delegation);
+
 /* A server's settings (320 octets), shared by its connections and read-only while they run. The
  * caller sets the "in" fields, then httpasm_tls13_server_config_init sets the rest. Resumption
  * (4e): with ticket_keys (or a ticket store) and a clock, tickets go out after every handshake
@@ -1955,8 +2027,16 @@ typedef struct httpasm_tls13_server_config {
     httpasm_tls_sni_fn sni;             /* in: the SNI callback (4f), or NULL: every name is
                                            served by this configuration */
     void *sni_context;                  /* in: its first argument */
-    uint64_t reserved[2];               /* zero (init refuses other values) */
-    httpasm_tls_time_fn time;           /* in: the clock (4e: required with tickets) */
+    const uint8_t *dc;                  /* in: a delegated credential (4f3, RFC 9345:
+                                           httpasm_tls_delegated_credential_make's octets, for the
+                                           chain's leaf, role SERVER), kept by pointer; NULL: none.
+                                           Sent, in place of the leaf's key, to a client that
+                                           offers delegated_credential with its schemes - and, by
+                                           the clock when there is one, not expired: otherwise
+                                           the leaf's key as without one */
+    size_t dc_length;                   /* in: its octets (1 to HTTPASM_TLS_DC_MAX; 0 with NULL) */
+    httpasm_tls_time_fn time;           /* in: the clock (4e: required with tickets, and with
+                                           HTTPASM_TLS_DELEGATED_CREDENTIALS) */
     void *time_context;                 /* in: its argument */
     httpasm_tls13_ticket_keys *ticket_keys; /* in: the keys that seal our tickets, or NULL */
     httpasm_tls_ticket_store_fn ticket_store;   /* in: the caller's store instead (with take) */
@@ -1978,7 +2058,14 @@ typedef struct httpasm_tls13_server_config {
                                            configuration); NULL: none */
     uint32_t alpn_length;               /* in: its octets (0 with NULL; else 2 to 65,535) */
     uint32_t reserved3;
-    uint64_t reserved4[8];              /* zero (init refuses other values) */
+    const httpasm_private_key *dc_key;   /* in: the credential's private key, with dc
+                                           (init checks it is the credential's key's half and
+                                           makes its scheme); NULL without one */
+    uint64_t dc_expiry;                 /* out: when the credential expires, seconds since 1970
+                                           (the leaf's notBefore + valid_time); 0 without one */
+    uint64_t dc_schemes;                /* out: its dc_cert_verify_algorithm (bits 0-15) and
+                                           algorithm (16-31); 0 without one */
+    uint64_t reserved4[5];              /* zero (init refuses other values) */
 } httpasm_tls13_server_config;
 
 /* A client's settings (320 octets), shared by its connections and read-only while they run;
@@ -2012,9 +2099,15 @@ typedef struct httpasm_tls13_client_config {
     uint32_t share_count;               /* in: key shares in the first ClientHello, for the
                                            first groups (1 to 4; 0: two, or one with one group) */
     uint32_t reserved0;
-    uint64_t reserved[3];
+    uint64_t reserved;
+    const uint8_t *dc;                  /* in: our delegated credential for client authentication
+                                           (4f3: role CLIENT, for our chain's leaf), kept by
+                                           pointer; NULL: none. Sent, in place of our key, when a
+                                           CertificateRequest asks for one with its schemes */
+    size_t dc_length;                   /* in: its octets (1 to HTTPASM_TLS_DC_MAX; 0 with NULL) */
     httpasm_tls_time_fn time;           /* in: the clock (4e: sessions are saved and resumed by
-                                           it; without one, neither) */
+                                           it; without one, neither; required with
+                                           HTTPASM_TLS_CLIENT_DELEGATED_CREDENTIALS) */
     void *time_context;                 /* in: its argument */
     uint8_t tickets_new;                /* in: ticket_request's new_session_count (with
                                            HTTPASM_TLS_CLIENT_TICKET_REQUEST) */
@@ -2030,7 +2123,11 @@ typedef struct httpasm_tls13_client_config {
     uint32_t alpn_length;               /* in: its octets (0 with NULL; else 2 to 65,535, and a
                                            ClientHello that still fits one record: init's -1) */
     uint32_t reserved3;
-    uint64_t reserved4[8];              /* zero (init refuses other values) */
+    const httpasm_private_key *dc_key;   /* in: our credential's private key, with dc */
+    uint64_t dc_expiry;                 /* out: its expiry (seconds since 1970); 0 without one */
+    uint64_t dc_schemes;                /* out: its dc_cert_verify_algorithm and algorithm (as
+                                           the server configuration's) */
+    uint64_t reserved4[5];              /* zero (init refuses other values) */
 } httpasm_tls13_client_config;
 
 /* What one client connection offers beyond its configuration (64 octets; 4f),
@@ -2226,6 +2323,13 @@ int httpasm_tls13_negotiated(const httpasm_tls13_connection *c, uint32_t *suite,
  * httpasm_tls13_client_init). */
 int httpasm_tls13_peer_certificates(const httpasm_tls13_connection *c, const uint8_t **list,
                                     size_t *length);
+
+/* The delegated credential the peer authenticated with (4f3, RFC 9345: its CertificateVerify was
+ * made by the credential's key, which its leaf's key had signed, both checked): *dc = the
+ * DelegatedCredential's octets, inside the chain httpasm_tls13_peer_certificates reports (dc may
+ * be NULL), their count returned; 0 and *dc = NULL when the peer's leaf carried none. Trusting
+ * the leaf's chain remains the caller's, as without a credential. */
+size_t httpasm_tls13_peer_delegated(const httpasm_tls13_connection *c, const uint8_t **dc);
 
 /* A client's session (4e) from the index-th ticket the last TICKET event reported (event.length
  * of them; valid until the next httpasm_tls13_receive): HTTPASM_TLS_SESSION_HEADER octets (the

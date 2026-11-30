@@ -36,8 +36,10 @@
  * own two-share offer, every group, each kind of server key verified and of client key signing,
  * each suite, a HelloRetryRequest, client authentication declined, post-handshake requests
  * answered and declined, KeyUpdates, application data and close_notify both ways, a forged
- * record, a named hello with both sides' protocols and key logs (4f); and resumption with 0-RTT
- * (ct_resumption: 4e's tickets, binders and early data, and a named resumption, 4f).
+ * record, a named hello with both sides' protocols and key logs (4f); resumption with 0-RTT
+ * (ct_resumption: 4e's tickets, binders and early data, and a named resumption, 4f); and
+ * delegated credentials (ct_delegated, 4f3: the maker with the leaf's key secret, both engines
+ * with the server's credential, its key secret).
  *
  * Outside valgrind the client requests do nothing and the run proves nothing: the program then
  * says so and exits 2. Usage: valgrind --error-exitcode=1 ct (tests/ct/run.sh).
@@ -54,6 +56,7 @@
 #include <string.h>
 
 #include "httpasm.h"
+#include "delegation.h"                  /* (4f3: the delegated credential's fixtures) */
 
 /* ---- valgrind's client requests, without valgrind.h ------------------------------------------
  * valgrind.h's amd64 sequence: rax = the request's six qwords (the code and five arguments), rdx
@@ -2523,6 +2526,122 @@ static void ct_resumption(const char *tier)
     memset(ct_sessions, 0, sizeof ct_sessions);
 }
 
+/* ---- delegated credentials (4f3, RFC 9345) under the check ------------------------------------
+ * The maker with the delegating leaf's Ed25519 key loaded from a PEM text whose base64 is secret:
+ * its delegation signed over three parts (ha_tls_sign_parts, ha_ed25519_sign_parts), then the
+ * result checked as a peer checks it (public). Both engines with the server's credential: its
+ * P-256 key loaded secret the same way, the server choosing it for a client that offers
+ * delegated_credential and signing its CertificateVerify by it (ECDSA, its hedge drawn by ct_draw:
+ * secret), the client checking the credential against its clock and verifying by its key (all
+ * public), every draw secret. What 4f3 publishes by design: the credential (made to be sent),
+ * the delegation's and the CertificateVerify's signatures. The fixtures:
+ * tests/native/delegation.h. */
+static httpasm_private_key ct_dc_leaf_key, ct_dc_key;
+static uint8_t ct_dc[512];
+static httpasm_tls13_server_config ct_dc_server;
+static httpasm_tls13_client_config ct_dc_client;
+static uint8_t ct_dc_certificate[2048];
+
+/* ct_dc_clock: both configurations' clock (the fixtures' time: an hour past the leaf's notBefore).
+ *   context  unused. Returns DC_NOW_MS. */
+static uint64_t ct_dc_clock(void *context)
+{
+    (void)context;
+    return DC_NOW_MS;
+}
+
+/* ct_dc_load: a fixture's key loaded from a PEM text whose base64 is secret (the loader's outputs
+ * as the engines use them), the text made public again.
+ *   key  where it goes; der, n  its PKCS#8; kind  the kind it must load as; what, tier  for the
+ *   message. */
+static void ct_dc_load(httpasm_private_key *key, const uint8_t *der, size_t n, int kind, const char *what, const char *tier)
+{
+    static char text[1024];
+    size_t body, body_length;
+    size_t length = pem_key("PRIVATE KEY", der, n, text, &body, &body_length);
+    secret(text + body, body_length);
+    expect(httpasm_private_key_load(key, (const uint8_t *)text, length) == kind, what, tier);
+    public(text, length);
+}
+
+/* ct_delegated: 4f3 at this tier (see the section's header), each step's outcome checked, the
+ * connections wiped, the keys made public and zeroed at the end.
+ *   tier  its name, for the messages. */
+static void ct_delegated(const char *tier)
+{
+    char what[200];
+    ct_dc_load(&ct_dc_leaf_key, dc_leaf_key_der, sizeof dc_leaf_key_der, HTTPASM_KEY_ED25519, "4f3: the leaf's key", tier);
+    ct_dc_load(&ct_dc_key, dc_key_der, sizeof dc_key_der, HTTPASM_KEY_P256, "4f3: the credential's key", tier);
+
+    /* the maker: the delegation signed by the secret leaf key over three parts */
+    httpasm_tls_delegation d;
+    memset(&d, 0, sizeof d);
+    d.certificate = dc_leaf_der;
+    d.certificate_length = sizeof dc_leaf_der;
+    d.certificate_key = &ct_dc_leaf_key;
+    d.public_key = dc_spki_der;
+    d.public_key_length = sizeof dc_spki_der;
+    d.algorithm = HTTPASM_TLS_SCHEME_ED25519;
+    d.dc_cert_verify_algorithm = HTTPASM_TLS_SCHEME_ECDSA_SECP256R1_SHA256;
+    d.valid_time = DC_VALID_TIME;
+    d.role = HTTPASM_TLS_DELEGATION_SERVER;
+    d.random = ct_draw;
+    d.now = DC_NOW_MS / 1000;
+    int64_t made = httpasm_tls_delegated_credential_make(ct_dc, sizeof ct_dc, &d);
+    snprintf(what, sizeof what, "4f3: the maker (%lld)", (long long)made);
+    expect(made > 0, what, tier);
+    if (made > 0) {
+        /* both engines: the server's credential chosen, its key signing; the client checking it */
+        const uint8_t *chain[1] = { dc_leaf_der };
+        size_t lengths[1] = { sizeof dc_leaf_der };
+        memset(&ct_dc_server, 0, sizeof ct_dc_server);
+        ct_dc_server.key = &ct_dc_leaf_key;
+        ct_dc_server.random = ct_draw;
+        ct_dc_server.time = ct_dc_clock;
+        ct_dc_server.dc = ct_dc;
+        ct_dc_server.dc_length = (size_t)made;
+        ct_dc_server.dc_key = &ct_dc_key;
+        memset(&ct_dc_client, 0, sizeof ct_dc_client);
+        ct_dc_client.random = ct_draw;
+        ct_dc_client.time = ct_dc_clock;
+        ct_dc_client.flags = HTTPASM_TLS_CLIENT_DELEGATED_CREDENTIALS;
+        ct_dc_client.groups[0] = HTTPASM_TLS_GROUP_X25519;
+        ct_dc_client.group_count = 1;
+        snprintf(what, sizeof what, "4f3: the configurations and the starts");
+        if (httpasm_tls13_server_config_init(&ct_dc_server, chain, lengths, 1, ct_dc_certificate, sizeof ct_dc_certificate) != 0
+            || ct_dc_server.memory > sizeof ct_peer_memory
+            || httpasm_tls13_client_config_init(&ct_dc_client, NULL, NULL, 0, NULL, 0) != 0
+            || ct_dc_client.memory > sizeof ct_client_memory
+            || httpasm_tls13_server_init(&ct_peer, &ct_dc_server, ct_peer_memory, ct_dc_server.memory) != 0) {
+            expect(0, what, tier);
+        } else if (httpasm_tls13_client_init(&ct_client_connection, &ct_dc_client, ct_client_memory, ct_dc_client.memory, NULL) != 0) {
+            expect(0, what, tier);
+            httpasm_tls13_wipe(&ct_peer);
+        } else {
+            ct_events cev, sev;
+            ct_pair_pump(&cev, &sev);
+            const uint8_t *dc = NULL;
+            uint32_t suite = 0, group = 0, scheme = 0;
+            snprintf(what, sizeof what, "4f3: a handshake by the server's credential (client %#x alert %u, server %#x alert %u)",
+                     cev.kinds, cev.alert, sev.kinds, sev.alert);
+            expect((cev.kinds & 1u << HTTPASM_TLS_EVENT_CONNECTED) && (sev.kinds & 1u << HTTPASM_TLS_EVENT_CONNECTED)
+                   && httpasm_tls13_peer_delegated(&ct_client_connection, &dc) == (size_t)made && dc != NULL
+                   && memcmp(dc, ct_dc, (size_t)made) == 0
+                   && httpasm_tls13_negotiated(&ct_client_connection, &suite, &group, &scheme) == 2
+                   && scheme == HTTPASM_TLS_SCHEME_ECDSA_SECP256R1_SHA256, what, tier);
+            httpasm_tls13_wipe(&ct_client_connection);
+            httpasm_tls13_wipe(&ct_peer);
+        }
+    }
+
+    public(&ct_dc_leaf_key, sizeof ct_dc_leaf_key);
+    memset(&ct_dc_leaf_key, 0, sizeof ct_dc_leaf_key);
+    public(&ct_dc_key, sizeof ct_dc_key);
+    memset(&ct_dc_key, 0, sizeof ct_dc_key);
+    public(ct_dc, sizeof ct_dc);
+    memset(ct_dc, 0, sizeof ct_dc);
+}
+
 /* engine: the server engine's handshakes (ct_scenarios), then the client engine's
  * (ct_client_scenarios), then 4e's (ct_resumption), at this tier: the keys loaded from PEM texts whose base64 is secret (so
  * the loader's own outputs are checked as the engines use them: what it leaves secret stays so)
@@ -2547,6 +2666,7 @@ static void engine(const char *tier)
     for (size_t s = 0; s < sizeof ct_client_scenarios / sizeof ct_client_scenarios[0]; s++)
         ct_client_handshake(&ct_client_scenarios[s], tier);
     ct_resumption(tier);
+    ct_delegated(tier);
     for (int k = 0; k < CK_COUNT; k++) {
         public(&ct_server_keys[k], sizeof ct_server_keys[k]);
         memset(&ct_server_keys[k], 0, sizeof ct_server_keys[k]);

@@ -41,7 +41,9 @@ public sealed unsafe class TlsServerTests
         Assert.Equal((uint)sizeof(TicketState), Native.StructSize(36));
         Assert.Equal((uint)sizeof(Replay), Native.StructSize(37));
         Assert.Equal((uint)sizeof(TlsClientOptions), Native.StructSize(38));
-        Assert.Equal(0u, Native.StructSize(39));
+        Assert.Equal(96, sizeof(TlsDelegation));
+        Assert.Equal((uint)sizeof(TlsDelegation), Native.StructSize(39));
+        Assert.Equal(0u, Native.StructSize(40));
     }
 
     /// <summary>One section of RFC 8448 as a server sees it.</summary>

@@ -117,7 +117,9 @@ static void setup(void)
             configs[i].alpn = protocols;                /* (4f: a server's ALPN judged against them) */
             configs[i].alpn_length = sizeof protocols;
         } else {
-            configs[i].flags = HTTPASM_TLS_CLIENT_POST_AUTH;
+            /* (4f3: offering delegated_credential too - the hello's offer and its size; a
+               server's credential sits under keys no input can make) */
+            configs[i].flags = HTTPASM_TLS_CLIENT_POST_AUTH | HTTPASM_TLS_CLIENT_DELEGATED_CREDENTIALS;
         }
         configs[i].time = fuzz_clock;
         if (httpasm_tls13_client_config_init(&configs[i], NULL, NULL, 0, NULL, 0) != 0)

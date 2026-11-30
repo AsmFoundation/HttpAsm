@@ -483,6 +483,13 @@ internal sealed class TlsTestClient : IDisposable
     /// server offering RFC 9963's legacy code points lists them there too).</summary>
     public ushort[] PostRequestedSchemes { get; private set; } = [];
 
+    /// <summary>The handshake's CertificateRequest's extensions, as sent (4f3: delegated_credential
+    /// beside signature_algorithms).</summary>
+    public List<(ushort Type, byte[] Data)> RequestExtensions { get; private set; } = [];
+
+    /// <summary>The last post-handshake CertificateRequest's extensions, as sent.</summary>
+    public List<(ushort Type, byte[] Data)> PostRequestExtensions { get; private set; } = [];
+
     /// <summary>
     /// A client key's CertificateVerify scheme and signer: ECDSA (P-256/384/521, DER as TLS sends
     /// it) and RSA-PSS (rsaEncryption keys: rsa_pss_rsae_sha256; an RSASSA-PSS key's
@@ -877,6 +884,7 @@ internal sealed class TlsTestClient : IDisposable
                     PostRequestContext = body[1..(1 + context)];
                     postRequest = message;
                     PostRequestedSchemes = Schemes(body, 1 + context);
+                    PostRequestExtensions = Entries(body, 1 + context);
                     break;
                 }
 
@@ -887,6 +895,7 @@ internal sealed class TlsTestClient : IDisposable
                     int context = body[0];
                     RequestContext = body[1..(1 + context)];
                     RequestedSchemes = Schemes(body, 1 + context);
+                    RequestExtensions = Entries(body, 1 + context);
                     messages.Add(message);
                     break;
                 }
@@ -1186,6 +1195,26 @@ internal sealed class TlsTestClient : IDisposable
         }
 
         return [.. schemes];
+    }
+
+    /// <summary>A message's extensions (4f3: a CertificateRequest's, as sent), each its type and
+    /// data, in order.</summary>
+    /// <param name="body">The message's body.</param>
+    /// <param name="at">Where its extensions' uint16 length is.</param>
+    /// <returns>The extensions.</returns>
+    private static List<(ushort Type, byte[] Data)> Entries(byte[] body, int at)
+    {
+        var entries = new List<(ushort, byte[])>();
+        at += 2;
+        while (at + 4 <= body.Length)
+        {
+            int type = (body[at] << 8) | body[at + 1];
+            int n = (body[at + 2] << 8) | body[at + 3];
+            entries.Add(((ushort)type, body[(at + 4)..(at + 4 + n)]));
+            at += 4 + n;
+        }
+
+        return entries;
     }
 
     /// <summary>The extension types of an extensions block's entries.</summary>

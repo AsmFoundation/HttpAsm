@@ -234,6 +234,7 @@ ha_tls_check_extensions:
     XC_CHECK HTTPASM_TLS_EXT_ALPN, xc_alpn
     XC_CHECK HTTPASM_TLS_EXT_COMPRESS_CERTIFICATE, xc_compression
     XC_CHECK HTTPASM_TLS_EXT_RECORD_SIZE_LIMIT, xc_record_size_limit
+    XC_CHECK HTTPASM_TLS_EXT_DELEGATED_CREDENTIAL, xc_delegated
     XC_CHECK HTTPASM_TLS_EXT_PRE_SHARED_KEY, xc_pre_shared_key
     XC_CHECK HTTPASM_TLS_EXT_EARLY_DATA, xc_early_data
     XC_CHECK HTTPASM_TLS_EXT_SUPPORTED_VERSIONS, xc_versions
@@ -666,6 +667,36 @@ xc_shares:
 .illegal:
     mov     eax, -HTTPASM_TLS_ALERT_ILLEGAL_PARAMETER
     jmp     .done
+
+; xc_delegated (RFC 9345 4.1.1, 4.1.2, 4): a ClientHello's or a CertificateRequest's
+; SignatureSchemeList<2..2^16-2> (xc_pairs16's); a CertificateEntry's DelegatedCredential: a
+; uint32 valid_time, a SignatureScheme, ASN1_subjectPublicKeyInfo<1..2^24-1>, a SignatureScheme,
+; signature<1..2^16-1>, nothing after (decode_error otherwise). Its meaning - whether it was asked
+; for, its schemes, its time, its signature - is tls/delegated.asm's.
+align 16
+xc_delegated:
+    cmp     ebp, HTTPASM_TLS_IN_CT
+    jne     xc_pairs16
+    cmp     rdx, 4 + 2 + 3 + 1 + 2 + 2 + 1
+    jb      xc_decode                       ; (the smallest: one octet of key, one of signature)
+    movzx   eax, byte [rsi + 6]             ; the key's uint24 length
+    shl     eax, 16
+    movzx   ecx, word [rsi + 7]
+    xchg    cl, ch
+    or      eax, ecx
+    test    eax, eax
+    jz      xc_decode
+    lea     rax, [rax + 9 + 4]              ; through algorithm and the signature's length
+    cmp     rax, rdx
+    ja      xc_decode
+    movzx   ecx, word [rsi + rax - 2]
+    xchg    cl, ch
+    test    ecx, ecx
+    jz      xc_decode
+    add     rax, rcx
+    cmp     rax, rdx
+    jne     xc_decode
+    jmp     xc_good
 
 ; xc_ticket_request (RFC 9149 3): a ClientHello's ClientTicketRequest { uint8 new_session_count;
 ; uint8 resumption_count; }; EncryptedExtensions' ServerTicketRequestHint { uint8

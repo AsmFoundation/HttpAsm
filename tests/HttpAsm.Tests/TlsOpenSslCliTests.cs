@@ -21,7 +21,7 @@ public sealed class TlsOpenSslCliTests
     /// <param name="directory">Its working directory.</param>
     /// <returns>The exit code and both outputs.</returns>
     /// <exception cref="TimeoutException">It ran over a minute.</exception>
-    private static (int Exit, string Out, string Err) Run(string file, string arguments, string directory)
+    internal static (int Exit, string Out, string Err) Run(string file, string arguments, string directory)
     {
         var start = new ProcessStartInfo(file, arguments)
         {

@@ -103,6 +103,7 @@ extern ha_tls_kex_client_length
 extern ha_tls_sign
 extern ha_tls_peer_leaf
 extern ha_tls_verify
+extern ha_tls_dc_offer                      ; (4f3: delegated_credential in our hellos)
 extern ha_tls_request
 extern ha_tls_host_name_check               ; (4f: tls/names.asm)
 extern ha_tls_keylog                        ; (4f: tls/keylog.asm)
@@ -390,8 +391,12 @@ httpasm_tls13_client_init:
     mov     dword [rbx + httpasm_tls13_connection.state], TC_WAIT_SH
     mov     eax, TF_CLIENT
     test    dword [r12 + httpasm_tls13_client_config.flags], HTTPASM_TLS_CLIENT_POST_AUTH
-    jz      .role
+    jz      .credentials
     or      eax, TF_POST_AUTH               ; (we offer post_handshake_auth: 4.3.6)
+.credentials:
+    test    dword [r12 + httpasm_tls13_client_config.flags], HTTPASM_TLS_CLIENT_DELEGATED_CREDENTIALS
+    jz      .role
+    or      eax, TF_DC_ASKED                ; (4f3: our hellos offer delegated_credential)
 .role:
     mov     [rbx + httpasm_tls13_connection.flags], eax
     ; the server_name (4f), kept for the hellos (a second repeats it) and the caller, with its hash
@@ -723,8 +728,9 @@ ha_tls_client_early:
 ;   output cannot hold the hello (the configuration's output_min holds any hello: only a caller
 ;   that left output untaken meets this). The hello is built in place as a plaintext record at
 ;   the output's end (4f's server_name when there is one, TLS 1.3 alone, our suites and groups,
-;   the shares, our 11 signature schemes, 4f's protocols and record_size_limit,
-;   post_handshake_auth when we offer it, the cookie), its message published (HA_DECLASSIFY_MEM:
+;   the shares, our 11 signature schemes, 4f's protocols and record_size_limit, 4f3's
+;   delegated_credential when we take a server's credential, post_handshake_auth when we offer
+;   it, the cookie; its size counted first, each of them in it), its message published (HA_DECLASSIFY_MEM:
 ;   the drawn random and session id and our shares go out as they are) and added to the
 ;   transcript: the first hello to both contexts (.transcript's SHA-256, .auth_base's SHA-384:
 ;   the ServerHello's suite picks one), a second to .transcript (the retry's suite chose). The
@@ -767,6 +773,11 @@ ha_tls_client_hello:
     je      .no_alpn_room
     lea     r13, [r13 + rax + 6]
 .no_alpn_room:
+    ; 4f3: delegated_credential (ha_tls_dc_offer) when we take a server's credential
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_DC_ASKED
+    jz      .no_offer_room
+    add     r13, TE_DC_OFFER_LENGTH
+.no_offer_room:
     mov     rax, [rsp + CH_COOKIE_LENGTH]
     test    rax, rax
     jz      .no_cookie_room
@@ -978,6 +989,14 @@ ha_tls_client_hello:
     mov     dword [rdi], 0x02001C00         ; 00 1c 00 02
     mov     word [rdi + 4], 0x0140          ; 40 01
     add     rdi, 6
+    ; delegated_credential (RFC 9345 4.1.1-1; 4f3) when we take a server's credential: the
+    ; schemes we take one's CertificateVerify under (ha_tls_dc_offer)
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_DC_ASKED
+    jz      .post_auth
+    lea     rsi, [rel ha_tls_dc_offer]
+    mov     ecx, TE_DC_OFFER_LENGTH
+    rep     movsb
+.post_auth:
     ; post_handshake_auth (4.3.6), empty, when we answer post-handshake requests
     test    dword [rbx + httpasm_tls13_connection.flags], TF_POST_AUTH
     jz      .cookie
@@ -1652,6 +1671,7 @@ ha_tls_client_message:
     cmp     qword [rbp + CL_CONTEXT_LENGTH], 0
     jne     .illegal                        ; the handshake's is empty (4.4.2-4.2.1#2)
     call    .choose_scheme
+    call    .choose_credential              ; (4f3)
     or      dword [rbx + httpasm_tls13_connection.flags], TF_ASKED
     call    .add
     mov     dword [rbx + httpasm_tls13_connection.state], TC_WAIT_CERT
@@ -1885,6 +1905,7 @@ ha_tls_client_message:
     test    dword [rbx + httpasm_tls13_connection.flags], TF_CLOSED
     jnz     .ignored
     call    .choose_scheme
+    call    .choose_credential              ; (4f3)
     ; the exchange's transcript (4.4): ClientHello .. our Finished, kept aside, + the request
     lea     rdi, [rbx + httpasm_tls13_connection.auth_base]
     lea     rsi, [rbx + httpasm_tls13_connection.transcript]
@@ -2124,6 +2145,78 @@ ha_tls_client_message:
 .chosen:
     ret
 
+; .choose_credential: (4f3, RFC 9345 4.1.2) after .choose_scheme, for the CertificateRequest at
+; CL_BLOCK: our delegated credential in place of our key when the request carries
+; delegated_credential listing our dc_cert_verify_algorithm, its signature_algorithms list our
+; credential's algorithm (4.1.2-4#1), and - by our clock, when we have one - the credential has
+; not expired and expires within the maximum validity period (the server judges it so): TF_OWN_DC
+; set and .own_scheme its dc_cert_verify_algorithm. Otherwise TF_OWN_DC clear and our key as
+; .choose_scheme chose (4.1.2-2#2: without the extension, never the credential). Called from the
+; body (rsp 8 below 16-aligned: realigned for the clock's call); keeps the callee-saved registers.
+.choose_credential:
+    sub     rsp, 8
+    and     dword [rbx + httpasm_tls13_connection.flags], ~TF_OWN_DC
+    mov     rax, [rbx + httpasm_tls13_connection.config]
+    cmp     qword [rax + httpasm_tls13_client_config.dc], 0
+    je      .credential_done
+    bt      qword [rbp + CL_BLOCK_PRESENT], HTTPASM_TLS_EXT_DELEGATED_CREDENTIAL
+    jnc     .credential_done
+    movzx   edx, word [rax + httpasm_tls13_client_config.dc_schemes]       ; dc_cert_verify_algorithm
+    xchg    dl, dh                          ; big-endian, as the lists hold it
+    mov     rsi, [rbp + CL_BLOCK_DATA + HTTPASM_TLS_EXT_DELEGATED_CREDENTIAL * 8]
+    call    .credential_listed
+    jne     .credential_done
+    mov     rax, [rbx + httpasm_tls13_connection.config]
+    movzx   edx, word [rax + httpasm_tls13_client_config.dc_schemes + 2]   ; its algorithm
+    xchg    dl, dh
+    mov     rsi, [rbp + CL_BLOCK_DATA + HTTPASM_TLS_EXT_SIGNATURE_ALGORITHMS * 8]
+    call    .credential_listed
+    jne     .credential_done
+    mov     rax, [rbx + httpasm_tls13_connection.config]
+    cmp     qword [rax + httpasm_tls13_client_config.time], 0
+    je      .credential_take                ; no clock: the server's alone judges its time
+    call    ha_tls_now
+    test    rax, rax
+    jz      .credential_done                ; (unreadable: our key instead)
+    xor     edx, edx
+    mov     ecx, 1000
+    div     rcx                             ; seconds
+    mov     rcx, [rbx + httpasm_tls13_connection.config]
+    mov     rdx, [rcx + httpasm_tls13_client_config.dc_expiry]
+    cmp     rax, rdx
+    jg      .credential_done                ; expired
+    add     rax, HTTPASM_TLS_DC_VALIDITY_MAX
+    cmp     rdx, rax
+    jg      .credential_done                ; past the maximum validity period
+.credential_take:
+    or      dword [rbx + httpasm_tls13_connection.flags], TF_OWN_DC
+    mov     rax, [rbx + httpasm_tls13_connection.config]
+    mov     eax, [rax + httpasm_tls13_client_config.dc_schemes]
+    mov     [rbx + httpasm_tls13_connection.own_scheme], ax
+.credential_done:
+    add     rsp, 8
+    ret
+
+; .credential_listed: dx = a SignatureScheme (big-endian), rsi = a SignatureSchemeList's extension
+; data (its uint16 length, then the pairs: the reader checked them whole) -> ZF set when it is
+; listed. A leaf: clobbers rcx, rsi.
+.credential_listed:
+    movzx   ecx, word [rsi]
+    xchg    cl, ch
+    add     rsi, 2
+.credential_next:
+    test    ecx, ecx
+    jz      .credential_absent
+    cmp     [rsi], dx
+    je      .credential_found
+    add     rsi, 2
+    sub     ecx, 2
+    jmp     .credential_next
+.credential_absent:
+    or      ecx, 1                          ; (ZF clear: not there)
+.credential_found:
+    ret
+
 ; .scheme_bit: eax = a SignatureScheme -> eax = its HTTPASM_TLS_SCHEME_BIT_*, or -1 for one the
 ; engine does not make. A leaf: clobbers rdx.
 .scheme_bit:
@@ -2179,9 +2272,15 @@ ha_tls_client_message:
     cmp     word [rbx + httpasm_tls13_connection.own_scheme], 0
     je      .decline
     ; the configuration's message: header, its empty context's octet, then its certificate_list
-    ; (from octet 5); ours carries the request's context instead
+    ; (from octet 5); ours carries the request's context instead - (4f3) with TF_OWN_DC the
+    ; second message, our leaf's entry carrying our credential
     mov     rax, [rbx + httpasm_tls13_connection.config]
     mov     rcx, [rax + httpasm_tls13_client_config.certificate_length]
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_OWN_DC
+    jz      .own_length
+    add     rcx, [rax + httpasm_tls13_client_config.dc_length]
+    add     rcx, 4
+.own_length:
     lea     rax, [rcx + r15 - 4]            ; the body's octets with the context
     bswap   eax
     mov     al, HTTPASM_TLS_CERTIFICATE
@@ -2202,8 +2301,14 @@ ha_tls_client_message:
 .our_list:
     mov     rax, [rbx + httpasm_tls13_connection.config]
     mov     rsi, [rax + httpasm_tls13_client_config.certificate]
-    add     rsi, 5
     mov     rdx, [rax + httpasm_tls13_client_config.certificate_length]
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_OWN_DC
+    jz      .plain_list
+    add     rsi, rdx                        ; (4f3: the credential's message, after the first)
+    add     rdx, [rax + httpasm_tls13_client_config.dc_length]
+    add     rdx, 4
+.plain_list:
+    add     rsi, 5
     sub     rdx, 5
     call    .put
     test    eax, eax
@@ -2283,6 +2388,11 @@ ha_tls_client_message:
     mov     rcx, [rbx + httpasm_tls13_connection.config]
     mov     rax, [rcx + httpasm_tls13_client_config.certificate_length]
     add     rax, CL_ANSWER_SLACK
+    cmp     qword [rcx + httpasm_tls13_client_config.dc], 0
+    je      .room_counted
+    add     rax, [rcx + httpasm_tls13_client_config.dc_length]   ; (4f3: the credential's message,
+    add     rax, 4                                               ; the larger)
+.room_counted:
     mov     ecx, [rbx + httpasm_tls13_connection.write + httpasm_tls13_record_key.limit]
     dec     ecx                             ; a record's content: the limit less the type octet
     xor     edx, edx

@@ -314,6 +314,92 @@ ha_tls_out_record:
 .end:
 
 ; -----------------------------------------------------------------------------
+; ha_tls_out_handshake: rbx = the connection (its keys in use: after the handshake), rdx = a whole
+;   handshake message, rcx = its octets -> eax = 0 with the message queued in records of the
+;   write key's content size (its limit less the type octet): one record when it fits one, more
+;   under a small record_size_limit (4f3: a post-handshake CertificateRequest carrying
+;   delegated_credential is 73 octets, 79 with RFC 9963's code points, and a limit of 64 leaves
+;   63 to a record); or -1 with nothing queued, when the output cannot hold them all with the
+;   alert reserve kept. Under AES-GCM, when the records would leave the write key fewer than the
+;   two of HTTPASM_TLS_GCM_RECORDS that httpasm_tls13_send keeps (a KeyUpdate needs one), our
+;   KeyUpdate (update_not_requested) goes first, its record in the room counted. Clobbers the
+;   caller-saved registers.
+; -----------------------------------------------------------------------------
+OH_NEEDED       equ 0                       ; the output the records need
+OH_UPDATE       equ 8                       ; 1: our KeyUpdate first
+OH_CHUNK        equ 16                      ; the record being queued: its content's octets
+
+global ha_tls_out_handshake:function hidden (ha_tls_out_handshake.end - ha_tls_out_handshake)
+align 16
+ha_tls_out_handshake:
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 24                         ; (four pushes + 24: rsp 16-aligned at the calls)
+    mov     r12, rdx                        ; the message
+    mov     r13, rcx                        ; its octets
+    mov     r14d, [rbx + httpasm_tls13_connection.write + httpasm_tls13_record_key.limit]
+    dec     r14                             ; a record's content (the limit is 64 at least)
+    lea     rax, [r13 + r14 - 1]
+    xor     edx, edx
+    div     r14
+    mov     r15, rax                        ; the records, rounded up
+    imul    rcx, r15, HTTPASM_TLS_RECORD_HEADER + 1 + HTTPASM_TLS_TAG
+    add     rcx, r13
+    mov     [rsp + OH_NEEDED], rcx
+    mov     qword [rsp + OH_UPDATE], 0
+    cmp     word [rbx + httpasm_tls13_connection.suite], HTTPASM_TLS_CHACHA20_POLY1305_SHA256
+    je      .measure                        ; (2^64 - 1 records: no connection reaches them)
+    mov     rax, [rbx + httpasm_tls13_connection.write + httpasm_tls13_record_key.sequence]
+    lea     rax, [rax + r15 + 2]
+    cmp     rax, HTTPASM_TLS_GCM_RECORDS
+    jbe     .measure
+    add     qword [rsp + OH_NEEDED], HTTPASM_TLS_RECORD_HEADER + 5 + 1 + HTTPASM_TLS_TAG   ; a KeyUpdate's
+    mov     qword [rsp + OH_UPDATE], 1
+.measure:
+    xor     edx, edx                        ; (the alert reserve kept)
+    call    ha_tls_out_free
+    cmp     rax, [rsp + OH_NEEDED]
+    jb      .refused
+    cmp     qword [rsp + OH_UPDATE], 0
+    je      .records
+    xor     esi, esi                        ; update_not_requested
+    call    ha_tls_key_update_send
+    test    eax, eax
+    jnz     .refused                        ; (never: its room was counted)
+.records:
+    test    r13, r13
+    jz      .sent
+    mov     rcx, r14
+    cmp     rcx, r13
+    cmova   rcx, r13
+    mov     [rsp + OH_CHUNK], rcx
+    mov     esi, HTTPASM_TLS_CONTENT_HANDSHAKE
+    mov     rdx, r12
+    xor     r8d, r8d                        ; (the alert reserve stays)
+    call    ha_tls_out_record
+    test    eax, eax
+    jnz     .refused                        ; (never past the first: the room was counted)
+    mov     rcx, [rsp + OH_CHUNK]
+    add     r12, rcx
+    sub     r13, rcx
+    jmp     .records
+.sent:
+    xor     eax, eax
+    jmp     .done
+.refused:
+    mov     eax, -1
+.done:
+    add     rsp, 24
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
 ; A flight: handshake messages in protected records under .write, built in place in the output.
 ;   ha_tls_flight_begin   opens the first record at the output's end (queued octets moved to
 ;                         the front first: a flight wants all the room there is)

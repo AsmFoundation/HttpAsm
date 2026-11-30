@@ -34,6 +34,7 @@ default rel
 %include "httpasm_core.inc"
 
 extern ha_asn1_read
+extern httpasm_asn1_read                   ; (httpasm_certificate_extension, 4f3: the C ABI's reader)
 extern ha_asn1_type
 extern httpasm_asn1_check_set_of
 extern httpasm_rsa_public_key_init
@@ -1158,5 +1159,156 @@ httpasm_private_key_matches:
     ret
 .no:
     mov     eax, -1
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; int httpasm_certificate_extension(const httpasm_certificate *certificate, const uint8_t *oid,
+;                                   size_t oid_length, const uint8_t **value,
+;                                   size_t *value_length)
+;   Finds the extension whose extnID is oid - the OBJECT IDENTIFIER's contents octets, as DER
+;   writes them (2.5.29.15, keyUsage: 55 1D 0F), without its tag and length - among a
+;   certificate's extensions (httpasm_certificate_read's .extensions; none in a v1 or v2
+;   certificate). Returns 0 when it has none; 1 when it has one, not critical; 2 when it has one,
+;   critical; -1 when it has two or more (RFC 5280 4.2: "A certificate MUST NOT include more
+;   than one instance of a particular extension"), *value naming the first. When found, *value
+;   and *value_length are the extnValue OCTET STRING's contents: the extension's own DER, for
+;   the caller to read (either pointer may be NULL). The extensions' structure was checked by
+;   httpasm_certificate_read (each a SEQUENCE { OBJECT IDENTIFIER, BOOLEAN DEFAULT FALSE,
+;   OCTET STRING }); one that does not read here (a certificate structure it did not fill)
+;   answers -1 too. Every field is public. Clobbers the caller-saved registers.
+;   (M2 step 4f3: RFC 9345's DelegationUsage and keyUsage on a credential's leaf; M3's path
+;   validation reads the rest.)
+; -----------------------------------------------------------------------------
+XE_E1           equ 0                       ; httpasm_asn1 elements: the Extensions SEQUENCE
+XE_E2           equ 32                      ; an Extension
+XE_E3           equ 64                      ; its parts
+XE_END          equ 96                      ; the Extensions' end
+XE_INNER        equ 104                     ; an Extension's end
+XE_ANSWER       equ 112                     ; 0, 1, 2 (found once), -1 (twice)
+XE_FRAME        equ 120                     ; (six pushes + 120: rsp 16-aligned at the calls)
+
+global httpasm_certificate_extension:function (httpasm_certificate_extension.end - httpasm_certificate_extension)
+align 16
+httpasm_certificate_extension:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, XE_FRAME
+    mov     r12, rdi                        ; the certificate
+    mov     r13, rsi                        ; the OID
+    mov     r14, rdx                        ; its octets
+    mov     rbx, rcx                        ; value
+    mov     rbp, r8                         ; value_length
+    mov     qword [rsp + XE_ANSWER], 0
+    mov     rsi, [r12 + httpasm_certificate.extensions]
+    test    rsi, rsi
+    jz      .done                           ; no extensions: none found
+    lea     rdi, [rsp + XE_E1]
+    mov     rdx, [r12 + httpasm_certificate.extensions_length]
+    xor     ecx, ecx                        ; HTTPASM_ASN1_DER
+    call    httpasm_asn1_read
+    test    eax, eax
+    jnz     .bad
+    cmp     dword [rsp + XE_E1 + httpasm_asn1.tag], HTTPASM_ASN1_SEQUENCE
+    jne     .bad
+    mov     r15, [rsp + XE_E1 + httpasm_asn1.content]   ; the next Extension
+    mov     rax, r15
+    add     rax, [rsp + XE_E1 + httpasm_asn1.content_length]
+    mov     [rsp + XE_END], rax
+.extension:
+    cmp     r15, [rsp + XE_END]
+    jae     .done
+    lea     rdi, [rsp + XE_E2]
+    mov     rsi, r15
+    mov     rdx, [rsp + XE_END]
+    sub     rdx, r15
+    xor     ecx, ecx
+    call    httpasm_asn1_read
+    test    eax, eax
+    jnz     .bad
+    cmp     dword [rsp + XE_E2 + httpasm_asn1.tag], HTTPASM_ASN1_SEQUENCE
+    jne     .bad
+    add     r15, [rsp + XE_E2 + httpasm_asn1.length]
+    ; its extnID
+    mov     rsi, [rsp + XE_E2 + httpasm_asn1.content]
+    mov     rax, rsi
+    add     rax, [rsp + XE_E2 + httpasm_asn1.content_length]
+    mov     [rsp + XE_INNER], rax
+    lea     rdi, [rsp + XE_E3]
+    mov     rdx, rax
+    sub     rdx, rsi
+    xor     ecx, ecx
+    call    httpasm_asn1_read
+    test    eax, eax
+    jnz     .bad
+    cmp     dword [rsp + XE_E3 + httpasm_asn1.tag], HTTPASM_ASN1_OID
+    jne     .bad
+    cmp     [rsp + XE_E3 + httpasm_asn1.content_length], r14
+    jne     .extension                      ; another extension
+    mov     rsi, [rsp + XE_E3 + httpasm_asn1.content]
+    mov     rdi, r13
+    mov     rcx, r14
+    repe    cmpsb
+    jne     .extension
+    ; ours: twice is RFC 5280 4.2's MUST NOT (the first's value kept)
+    cmp     qword [rsp + XE_ANSWER], 0
+    jne     .twice
+    mov     rsi, [rsp + XE_E3 + httpasm_asn1.content]
+    add     rsi, [rsp + XE_E3 + httpasm_asn1.content_length]   ; past the OID
+    mov     qword [rsp + XE_ANSWER], 1      ; not critical (BOOLEAN DEFAULT FALSE, absent)
+    lea     rdi, [rsp + XE_E3]
+    mov     rdx, [rsp + XE_INNER]
+    sub     rdx, rsi
+    xor     ecx, ecx
+    call    httpasm_asn1_read
+    test    eax, eax
+    jnz     .bad
+    cmp     dword [rsp + XE_E3 + httpasm_asn1.tag], HTTPASM_ASN1_BOOLEAN
+    jne     .value
+    mov     rax, [rsp + XE_E3 + httpasm_asn1.content]
+    cmp     byte [rax], 0
+    je      .not_critical                   ; (DER omits FALSE: the reader refused it before)
+    mov     qword [rsp + XE_ANSWER], 2
+.not_critical:
+    mov     rsi, [rsp + XE_E3 + httpasm_asn1.content]
+    add     rsi, [rsp + XE_E3 + httpasm_asn1.content_length]   ; past the BOOLEAN
+    lea     rdi, [rsp + XE_E3]
+    mov     rdx, [rsp + XE_INNER]
+    sub     rdx, rsi
+    xor     ecx, ecx
+    call    httpasm_asn1_read
+    test    eax, eax
+    jnz     .bad
+.value:
+    cmp     dword [rsp + XE_E3 + httpasm_asn1.tag], HTTPASM_ASN1_OCTET_STRING
+    jne     .bad
+    test    rbx, rbx
+    jz      .value_length
+    mov     rax, [rsp + XE_E3 + httpasm_asn1.content]
+    mov     [rbx], rax
+.value_length:
+    test    rbp, rbp
+    jz      .extension
+    mov     rax, [rsp + XE_E3 + httpasm_asn1.content_length]
+    mov     [rbp], rax
+    jmp     .extension                      ; (on: a second instance is looked for)
+.twice:
+    mov     qword [rsp + XE_ANSWER], -1
+    jmp     .done
+.bad:
+    mov     qword [rsp + XE_ANSWER], -1
+.done:
+    mov     rax, [rsp + XE_ANSWER]
+    add     rsp, XE_FRAME
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
     ret
 .end:

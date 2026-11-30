@@ -704,10 +704,8 @@ public sealed unsafe class TlsNamesTests
 
         foreach ((string what, ConfigSetter edit) in new (string, ConfigSetter)[]
         {
-            ("reserved[0]", c => c->Reserved[0] = 1),
-            ("reserved[1]", c => c->Reserved[1] = 1),
             ("reserved4[0]", c => c->Reserved4[0] = 1),
-            ("reserved4[7]", c => c->Reserved4[7] = 1UL << 63),
+            ("reserved4[4]", c => c->Reserved4[4] = 1UL << 63),
         })
         {
             using var server = new TlsServerHarness(P256.Key, [P256.Certificate], groups: X25519, configure: edit);

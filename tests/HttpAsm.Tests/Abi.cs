@@ -1491,8 +1491,14 @@ internal unsafe struct TlsServerConfig
     /// <summary>In: its first argument.</summary>
     public void* SniContext;
 
-    /// <summary>Zero (init refuses other values).</summary>
-    public fixed ulong Reserved[2];
+    /// <summary>In (4f3, RFC 9345): a delegated credential's octets (the maker's, for the
+    /// chain's leaf, role server), kept by pointer; null: none. Sent in place of the leaf's key to
+    /// a client that offers delegated_credential with its schemes and, by the clock, while it has
+    /// not expired.</summary>
+    public byte* Dc;
+
+    /// <summary>In: its octets (1 to <see cref="TlsEngine.DcMax"/>).</summary>
+    public nuint DcLength;
 
     /// <summary>In (4e): the clock, uint64_t (*)(void *context), wall-clock milliseconds (0
     /// answered: none to read); required with tickets, which are judged by it (their ages, their
@@ -1555,8 +1561,19 @@ internal unsafe struct TlsServerConfig
     /// <summary>Unused.</summary>
     public uint Reserved3;
 
+    /// <summary>In (4f3): the credential's private key, with <see cref="Dc"/> (init checks it
+    /// is the credential's key's half and makes its scheme).</summary>
+    public PrivateKey* DcKey;
+
+    /// <summary>Out: when the credential expires, seconds since 1970 (the leaf's notBefore +
+    /// valid_time); 0 without one.</summary>
+    public ulong DcExpiry;
+
+    /// <summary>Out: its dc_cert_verify_algorithm (bits 0-15) and algorithm (16-31).</summary>
+    public ulong DcSchemes;
+
     /// <summary>Zero (init refuses other values).</summary>
-    public fixed ulong Reserved4[8];
+    public fixed ulong Reserved4[5];
 }
 
 /// <summary>
@@ -1620,7 +1637,15 @@ internal unsafe struct TlsClientConfig
     public uint Reserved0;
 
     /// <summary>Unused.</summary>
-    public fixed ulong Reserved[3];
+    public ulong Reserved;
+
+    /// <summary>In (4f3): our delegated credential for client authentication (role client, for
+    /// our chain's leaf), kept by pointer; null: none. Sent in place of our key when a
+    /// CertificateRequest asks for one with its schemes.</summary>
+    public byte* Dc;
+
+    /// <summary>In: its octets.</summary>
+    public nuint DcLength;
 
     /// <summary>In (4e): the clock, where the server configuration's is: sessions are saved
     /// and resumed by it (a ticket's age is its reading less the session's); without one, neither
@@ -1659,8 +1684,64 @@ internal unsafe struct TlsClientConfig
     /// <summary>Unused.</summary>
     public uint Reserved3;
 
+    /// <summary>In (4f3): our credential's private key, with <see cref="Dc"/>.</summary>
+    public PrivateKey* DcKey;
+
+    /// <summary>Out: its expiry (seconds since 1970); 0 without one.</summary>
+    public ulong DcExpiry;
+
+    /// <summary>Out: its dc_cert_verify_algorithm and algorithm.</summary>
+    public ulong DcSchemes;
+
     /// <summary>Zero (init refuses other values).</summary>
-    public fixed ulong Reserved4[8];
+    public fixed ulong Reserved4[5];
+}
+
+/// <summary>
+/// httpasm_tls_delegation (httpasm.h, 4f3): what httpasm_tls_delegated_credential_make signs, 96
+/// octets. Read by the call alone.
+/// </summary>
+internal unsafe struct TlsDelegation
+{
+    /// <summary>The delegating end-entity certificate's DER (DelegationUsage and keyUsage's
+    /// digitalSignature required).</summary>
+    public byte* Certificate;
+
+    /// <summary>Its octets.</summary>
+    public nuint CertificateLength;
+
+    /// <summary>Its private key.</summary>
+    public PrivateKey* CertificateKey;
+
+    /// <summary>The credential's SubjectPublicKeyInfo (DER): not rsaEncryption.</summary>
+    public byte* PublicKey;
+
+    /// <summary>Its octets.</summary>
+    public nuint PublicKeyLength;
+
+    /// <summary>The delegation's SignatureScheme (one the certificate's key makes).</summary>
+    public uint Algorithm;
+
+    /// <summary>The credential's own SignatureScheme (one its key makes; no rsa_pss_rsae_*).</summary>
+    public uint DcCertVerifyAlgorithm;
+
+    /// <summary>Seconds after the certificate's notBefore when it expires.</summary>
+    public uint ValidTime;
+
+    /// <summary><see cref="TlsEngine.DelegationServer"/> or <see cref="TlsEngine.DelegationClient"/>.</summary>
+    public uint Role;
+
+    /// <summary>The random source (RSASSA-PSS's salt, ECDSA's hedge).</summary>
+    public delegate* unmanaged<void*, byte*, nuint, int> Random;
+
+    /// <summary>Its first argument.</summary>
+    public void* RandomContext;
+
+    /// <summary>Seconds since 1970: neither expired nor past now + 7 days (0: not checked).</summary>
+    public ulong Now;
+
+    /// <summary>Zero.</summary>
+    public fixed ulong Reserved[2];
 }
 
 /// <summary>
@@ -1870,6 +1951,28 @@ internal static class TlsEngine
     /// RSASSA-PKCS1-v1_5 code points listed in every CertificateRequest and taken in a client's
     /// CertificateVerify.</summary>
     public const uint LegacyPkcs1 = 32;
+
+    /// <summary>HTTPASM_TLS_DELEGATED_CREDENTIALS (a server configuration's flag, RFC 9345
+    /// 4.1.2): every CertificateRequest carries delegated_credential, and a client's credential
+    /// is taken (a clock required).</summary>
+    public const uint DelegatedCredentials = 64;
+
+    /// <summary>HTTPASM_TLS_CLIENT_DELEGATED_CREDENTIALS (a client configuration's flag, RFC 9345
+    /// 4.1.1): the ClientHello offers delegated_credential, and a server's credential is taken
+    /// (a clock required).</summary>
+    public const uint ClientDelegatedCredentials = 128;
+
+    /// <summary>HTTPASM_TLS_DC_MAX: a credential's octets at most.</summary>
+    public const int DcMax = 65531;
+
+    /// <summary>HTTPASM_TLS_DC_VALIDITY_MAX: seconds a credential may expire ahead at most.</summary>
+    public const long DcValidityMax = 604800;
+
+    /// <summary>HTTPASM_TLS_DELEGATION_SERVER: a server's credential.</summary>
+    public const uint DelegationServer = 0;
+
+    /// <summary>HTTPASM_TLS_DELEGATION_CLIENT: a client's credential.</summary>
+    public const uint DelegationClient = 1;
 
     /// <summary>HTTPASM_TLS_CLIENT_POST_AUTH (a client configuration's flag): post_handshake_auth
     /// offered, and a server's later CertificateRequest answered (or declined without a key).</summary>

@@ -117,18 +117,21 @@ internal sealed unsafe class TlsClientHarness : IDisposable
     /// <param name="optionsSetter">Edits the options after they were filled and before
     /// client_init reads them (4f: the refusals); giving one makes the harness pass options even
     /// when nothing else would. Null: as filled.</param>
+    /// <param name="certificateExtra">Octets of the init's buffer past the Certificate message's
+    /// (4f3: our delegated credential's second message: init answers -3 without them). 0: the
+    /// message's exactly.</param>
     /// <exception cref="InvalidOperationException">The key does not load.</exception>
     public TlsClientHarness(byte[]? keyFile = null, IReadOnlyList<byte[]>? chain = null, RandomScript? random = null,
         ushort[]? groups = null, ushort[]? suites = null, uint flags = 0, uint maxMessage = 0, uint shareCount = 0,
         ClientConfigSetter? beforeStart = null, bool libraryRandom = false, bool forceChain = false, nuint memoryLength = 0,
         ClientConfigSetter? configure = null, byte[]? session = null, uint resumeFlags = 0, string? serverName = null,
-        ClientOptionsSetter? optionsSetter = null)
+        ClientOptionsSetter? optionsSetter = null, int certificateExtra = 0)
     {
         chain ??= [];
         Random = random ?? new RandomScript();
         source = GCHandle.Alloc(Random);
         config = (TlsClientConfig*)NativeMemory.AllocZeroed((nuint)sizeof(TlsClientConfig));
-        int total = 8 + chain.Sum(c => c.Length + 5);
+        int total = 8 + chain.Sum(c => c.Length + 5) + certificateExtra;
         certificate = (byte*)NativeMemory.AllocZeroed((nuint)total);
         connection = (TlsConnection*)NativeMemory.AlignedAlloc((nuint)sizeof(TlsConnection), 16);
         // zeroed: a connection client_init refused is left as it was, and Dispose must not take
@@ -447,6 +450,21 @@ internal sealed unsafe class TlsClientHarness : IDisposable
     /// entries, or -1 before its Certificate.</summary>
     /// <returns>The count, or -1.</returns>
     public int PeerCount() => Native.Tls13PeerCertificates(connection, null, null);
+
+    /// <summary>The delegated credential the peer authenticated with (4f3,
+    /// httpasm_tls13_peer_delegated), copied out; null when its leaf carried none.</summary>
+    /// <returns>The DelegatedCredential's octets, or null.</returns>
+    public byte[]? PeerDelegated()
+    {
+        byte* dc = null;
+        nuint n = Native.Tls13PeerDelegated(connection, &dc);
+        return n == 0 ? null : new ReadOnlySpan<byte>(dc, (int)n).ToArray();
+    }
+
+    /// <summary>httpasm_tls13_peer_delegated with its out pointer NULL (the C header allows it): the
+    /// credential's octets alone, for a caller that only asks whether there is one.</summary>
+    /// <returns>The DelegatedCredential's octets, 0 when the peer's leaf carried none.</returns>
+    public nuint PeerDelegatedLength() => Native.Tls13PeerDelegated(connection, null);
 
     /// <summary>The server's certificates, walked out of the list the connection keeps by the
     /// library's own entry reader.</summary>

@@ -70,6 +70,78 @@ TF_EARLY_WRITE      equ 0x80000     ; a client's: httpasm_tls13_send seals early
                                     ; early traffic key in .write)
 TF_OFFER_PSK        equ 0x200000    ; a client's: our hellos offer the session's PSK
 TF_TICKET_REQUEST   equ 0x400000    ; a server's: the client sent ticket_request (.ticket_request)
+; delegated credentials (4f3, RFC 9345)
+TF_DC_ASKED         equ 0x800000    ; we asked for the peer's credential: our ClientHello offered
+                                    ; delegated_credential (a client), our CertificateRequests carry
+                                    ; it (a server); a peer's credential without it is
+                                    ; unexpected_message (4.1.1-3, 4.1.2-1#2)
+TF_PEER_DC          equ 0x1000000   ; the peer's leaf carried a credential, validated
+                                    ; (ha_tls_dc_check): its CertificateVerify is the credential's key's,
+                                    ; under its dc_cert_verify_algorithm (tls/sign.asm)
+TF_OWN_DC           equ 0x2000000   ; we authenticate with our credential: the Certificate carrying it
+                                    ; (the configuration's second message), our CertificateVerify by
+                                    ; .dc_key under its scheme
+
+; A signature's content in parts (4f3: tls/sign.asm's jobs, the EdDSA _parts entries): each part
+; 16 octets, its address then its length; the content is their concatenation, never built. The
+; CertificateVerify's is one part (64 spaces, the context string, 0, the transcript's hash); RFC
+; 9345's delegation signature three (those 98 octets with its own context, the delegating
+; certificate's DER, the credential with its algorithm).
+HA_PART             equ 16
+HA_PARTS_MAX        equ 4       ; a job's parts at most (the delegation's 3, one to spare)
+
+; tls/sign.asm's ha_tls_request: where its signature_algorithms' schemes start (after the header,
+; the empty context, the extensions' length, the extension's header and the list's length)
+TE_REQUEST_SCHEMES  equ 13
+; tls/delegated.asm's ha_tls_dc_offer: the delegated_credential extension's octets (its header and
+; a SignatureSchemeList of 8)
+TE_DC_OFFER_LENGTH  equ 22
+
+; A DelegatedCredential's fields (tls/delegated.asm's ha_tls_dc_read fills them)
+DR_VALID            equ 0       ; valid_time (uint32)
+DR_SCHEME           equ 4       ; dc_cert_verify_algorithm (uint32)
+DR_ALGORITHM        equ 8       ; algorithm (uint32)
+DR_SPKI             equ 16      ; ASN1_subjectPublicKeyInfo: its octets, their count
+DR_SPKI_LENGTH      equ 24
+DR_SIGNED           equ 32      ; cred || algorithm: what the delegation signed after the certificate
+DR_SIGNED_LENGTH    equ 40
+DR_SIGNATURE        equ 48      ; the signature, its octets
+DR_SIGNATURE_LENGTH equ 56
+DR_SIZE             equ 64
+
+; A credential's check (tls/delegated.asm's ha_tls_dc_check: rdi), in the caller's memory
+DK_DC               equ 0       ; the DelegatedCredential's octets
+DK_DC_LENGTH        equ 8       ; their count
+DK_LEAF             equ 16      ; the delegating leaf's DER
+DK_LEAF_LENGTH      equ 24
+DK_CERT             equ 32      ; the leaf as httpasm_certificate_read read it
+DK_KEY              equ 40      ; its key as httpasm_public_key_read read it
+DK_NOW              equ 48      ; the time (seconds since 1970), or DK_NO_TIME (not checked)
+DK_ROLE             equ 56      ; HTTPASM_TLS_DELEGATION_SERVER or _CLIENT (uint32): its context
+DK_EXPIRY           equ 64      ; out: the expiry, seconds since 1970
+DK_SIZE             equ 72
+DK_NO_TIME          equ -1
+
+; A signing job (tls/sign.asm's ha_tls_sign_parts: rdi), in the caller's memory
+SJ_KEY              equ 0       ; the private key (httpasm_private_key: its kind and prepared secret)
+SJ_SCHEME           equ 8       ; the SignatureScheme (uint32): one the key makes (the caller's check)
+SJ_COUNT            equ 12      ; the parts (uint32: 1 to HA_PARTS_MAX)
+SJ_PARTS            equ 16      ; their HA_PARTs
+SJ_OUT              equ 24      ; the signature's room: 1,024 octets at most (an 8192-bit modulus)
+SJ_RANDOM           equ 32      ; int (*)(void *context, uint8_t *out, size_t length): 0 = filled
+                                ; (RSASSA-PSS's salt, ECDSA's hedge)
+SJ_RANDOM_CONTEXT   equ 40      ; its first argument
+SJ_SIZE             equ 48
+
+; A verification job (tls/sign.asm's ha_tls_verify_parts: rdi), in the caller's memory; all of it
+; public
+VJ_KEY              equ 0       ; the public key (an httpasm_public_key httpasm_public_key_read filled)
+VJ_SCHEME           equ 8       ; the SignatureScheme (uint32)
+VJ_COUNT            equ 12      ; the parts (uint32: 1 to HA_PARTS_MAX)
+VJ_PARTS            equ 16      ; their HA_PARTs
+VJ_SIGNATURE        equ 24      ; the signature
+VJ_SIGNATURE_LENGTH equ 32      ; its octets
+VJ_SIZE             equ 40
 
 ; ha_tls_keylog's labels (tls/keylog.asm, 4f; RFC 9850 2.1), in the order its table holds them
 KL_EARLY            equ 0       ; CLIENT_EARLY_TRAFFIC_SECRET
