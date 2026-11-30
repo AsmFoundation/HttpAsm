@@ -70,6 +70,7 @@ extern ha_tls_sign
 extern ha_tls_peer_leaf
 extern ha_tls_verify
 extern ha_tls_request
+extern ha_tls_request_legacy                ; (4f2: RFC 9963's code points listed too)
 extern httpasm_tls13_certificate_read
 extern ha_tls_now                           ; (4e: tickets, resumption and 0-RTT)
 extern ha_tls_ticket_open
@@ -241,16 +242,22 @@ httpasm_tls13_server_init:
 ;   post_handshake_auth (4.3.6-1#1), no peer-chain span (client authentication not configured
 ;   when the connection started), a request already outstanding (one at a time), the random
 ;   source failing, no room in the output (drain it and call again), or a client's connection.
-;   Frame: the message (51 octets). Clobbers the caller-saved registers.
+;   With HTTPASM_TLS_LEGACY_PKCS1 (4f2) the request lists RFC 9963's code points too, as the
+;   handshake's does. Frame: the message (51 octets; 57 with the legacy ones). Clobbers the
+;   caller-saved registers.
 ; -----------------------------------------------------------------------------
 RQ_MESSAGE      equ 0                       ; the CertificateRequest built
 RQ_LENGTH       equ 4 + 1 + TA_CONTEXT + 2 + (TE_REQUEST_LENGTH - 7)  ; 51: the handshake's
                                             ; request with our context in its empty one's place
+RQ_LEGACY_LENGTH equ RQ_LENGTH + (TE_REQUEST_LEGACY_LENGTH - TE_REQUEST_LENGTH)  ; 57
+RQ_OCTETS       equ 64                      ; (4f2) the message's octets, kept over the calls
+RQ_FRAME        equ 80                      ; (one push + this: rsp 16-aligned at the calls)
+    times -(RQ_LEGACY_LENGTH > RQ_OCTETS) db 0   ; (the message's room holds either)
 global httpasm_tls13_request_certificate:function (httpasm_tls13_request_certificate.end - httpasm_tls13_request_certificate)
 align 16
 httpasm_tls13_request_certificate:
     push    rbx
-    sub     rsp, 64                         ; (one push + 64: rsp 16-aligned at the calls)
+    sub     rsp, RQ_FRAME
     mov     rbx, rdi
     mov     eax, -1
     cmp     dword [rbx + httpasm_tls13_connection.state], TS_CONNECTED
@@ -266,8 +273,14 @@ httpasm_tls13_request_certificate:
     cmp     dword [rbx + httpasm_tls13_connection.auth_state], TA_NONE
     jne     .done                           ; one outstanding already
     ; the message: 13, its length; the context; signature_algorithms as the handshake's request
-    ; carries it (ha_tls_request: its extensions' length and block after its empty context)
+    ; carries it (ha_tls_request: its extensions' length and block after its empty context; with
+    ; HTTPASM_TLS_LEGACY_PKCS1, ha_tls_request_legacy's: 4f2)
     mov     dword [rsp + RQ_MESSAGE], ((RQ_LENGTH - 4) << 24) | HTTPASM_TLS_CERTIFICATE_REQUEST
+    mov     rax, [rbx + httpasm_tls13_connection.config]
+    test    dword [rax + httpasm_tls13_server_config.flags], HTTPASM_TLS_LEGACY_PKCS1
+    jz      .request_head
+    mov     dword [rsp + RQ_MESSAGE], ((RQ_LEGACY_LENGTH - 4) << 24) | HTTPASM_TLS_CERTIFICATE_REQUEST
+.request_head:
     mov     byte [rsp + RQ_MESSAGE + 4], TA_CONTEXT
     lea     rdi, [rsp + RQ_MESSAGE + 5]
     mov     esi, TA_CONTEXT
@@ -277,13 +290,24 @@ httpasm_tls13_request_certificate:
     lea     rdi, [rsp + RQ_MESSAGE + 5 + TA_CONTEXT]
     lea     rsi, [rel ha_tls_request + 5]
     mov     ecx, TE_REQUEST_LENGTH - 5
+    mov     edx, RQ_LENGTH
+    mov     rax, [rbx + httpasm_tls13_connection.config]
+    test    dword [rax + httpasm_tls13_server_config.flags], HTTPASM_TLS_LEGACY_PKCS1
+    jz      .request_body
+    lea     rsi, [rel ha_tls_request_legacy + 5]
+    mov     ecx, TE_REQUEST_LEGACY_LENGTH - 5
+    mov     edx, RQ_LEGACY_LENGTH
+.request_body:
+    mov     [rsp + RQ_OCTETS], edx          ; (the message's octets, kept over the calls)
     rep     movsb
     ; the context is drawn (a secret until now) and published by this message
-    HA_DECLASSIFY_MEM rsp + RQ_MESSAGE, RQ_LENGTH   ; (public by design: a message we send)
-    ; one record (52 octets of content: within the smallest record_size_limit, 64)
+    HA_DECLASSIFY_MEM rsp + RQ_MESSAGE, RQ_LEGACY_LENGTH   ; (public by design: a message we send;
+                                            ; the longer length covers either)
+    ; one record (52 octets of content, 58 with the legacy code points: within the smallest
+    ; record_size_limit, 64)
     mov     esi, HTTPASM_TLS_CONTENT_HANDSHAKE
     lea     rdx, [rsp + RQ_MESSAGE]
-    mov     ecx, RQ_LENGTH
+    mov     ecx, [rsp + RQ_OCTETS]
     xor     r8d, r8d                        ; (the alert reserve stays)
     call    ha_tls_out_record
     test    eax, eax
@@ -299,7 +323,7 @@ httpasm_tls13_request_certificate:
     mov     ecx, TA_CONTEXT
     rep     movsb
     lea     rsi, [rsp + RQ_MESSAGE]
-    mov     edx, RQ_LENGTH
+    mov     edx, [rsp + RQ_OCTETS]
     call    ha_tls_transcript_add
     mov     dword [rbx + httpasm_tls13_connection.auth_state], TA_CERT
     xor     eax, eax
@@ -307,7 +331,7 @@ httpasm_tls13_request_certificate:
 .refused:
     mov     eax, -1
 .done:
-    add     rsp, 64
+    add     rsp, RQ_FRAME
     pop     rbx
     ret
 .end:
@@ -947,6 +971,11 @@ ha_tls_server_message:
     je      .server_certificate
     lea     rsi, [rel ha_tls_request]
     mov     edx, TE_REQUEST_LENGTH
+    test    dword [rax + httpasm_tls13_server_config.flags], HTTPASM_TLS_LEGACY_PKCS1
+    jz      .request_put
+    lea     rsi, [rel ha_tls_request_legacy] ; (4f2: RFC 9963's code points after the 11)
+    mov     edx, TE_REQUEST_LEGACY_LENGTH
+.request_put:
     call    .put
     test    eax, eax
     jnz     .answer

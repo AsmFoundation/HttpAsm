@@ -156,7 +156,7 @@ httpasm_tls13_server_config_init:
     jnz     .done
     ; ---- the flags: only the ones the engine knows (a caller asking for a behavior this
     ; library lacks is told so, not served without it)
-    test    dword [rbx + httpasm_tls13_server_config.flags], ~(HTTPASM_TLS_CLIENT_AUTH_REQUEST | HTTPASM_TLS_CLIENT_AUTH_REQUIRE | HTTPASM_TLS_SERVER_GROUP_ORDER)
+    test    dword [rbx + httpasm_tls13_server_config.flags], ~(HTTPASM_TLS_CLIENT_AUTH_REQUEST | HTTPASM_TLS_CLIENT_AUTH_REQUIRE | HTTPASM_TLS_SERVER_GROUP_ORDER | HTTPASM_TLS_LEGACY_PKCS1)
     jnz     .refused
     ; ---- tickets (4e): the store's two callbacks together or neither; a clock with any ticket
     ; source (a ticket's age is judged by it); the lifetime within seven days (4.7.1); the

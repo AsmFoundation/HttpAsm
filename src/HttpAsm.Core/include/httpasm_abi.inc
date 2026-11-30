@@ -836,6 +836,9 @@ HTTPASM_TLS_SCHEME_ED448        equ 0x0808
 HTTPASM_TLS_SCHEME_RSA_PSS_PSS_SHA256 equ 0x0809
 HTTPASM_TLS_SCHEME_RSA_PSS_PSS_SHA384 equ 0x080A
 HTTPASM_TLS_SCHEME_RSA_PSS_PSS_SHA512 equ 0x080B
+HTTPASM_TLS_SCHEME_RSA_PKCS1_SHA256_LEGACY equ 0x0420   ; RFC 9963: a client's CertificateVerify
+HTTPASM_TLS_SCHEME_RSA_PKCS1_SHA384_LEGACY equ 0x0520   ; only, and only from a server that
+HTTPASM_TLS_SCHEME_RSA_PKCS1_SHA512_LEGACY equ 0x0620   ; offers them (HTTPASM_TLS_LEGACY_PKCS1)
 HTTPASM_TLS_SCHEME_BIT_RSA_PSS_RSAE_SHA256 equ 0
 HTTPASM_TLS_SCHEME_BIT_RSA_PSS_RSAE_SHA384 equ 1
 HTTPASM_TLS_SCHEME_BIT_RSA_PSS_RSAE_SHA512 equ 2
@@ -855,6 +858,11 @@ HTTPASM_TLS_CLIENT_AUTH_REQUIRE equ 2       ; and end the handshake without one 
 HTTPASM_TLS_SERVER_GROUP_ORDER  equ 4       ; our first group the client supports, even at the cost
                                             ; of a HelloRetryRequest (default: the first one the
                                             ; client sent a share for, no round trip)
+HTTPASM_TLS_LEGACY_PKCS1        equ 32      ; (4f2, RFC 9963) a CertificateRequest also lists
+                                            ; rsa_pkcs1_sha256/384/512_legacy, and a client's
+                                            ; CertificateVerify may use them: for clients whose RSA
+                                            ; keys make PKCS#1 v1.5 alone (smart cards); off by
+                                            ; default (9963 3's SHOULD)
 
 ; httpasm_tls13_client_config.flags (a bit of its own: a server's flags given to a client are
 ; refused, not read as something else)

@@ -479,6 +479,10 @@ internal sealed class TlsTestClient : IDisposable
     /// <summary>The schemes the server's CertificateRequest listed (signature_algorithms), in its order.</summary>
     public ushort[] RequestedSchemes { get; private set; } = [];
 
+    /// <summary>The signature schemes the last post-handshake CertificateRequest listed (4f2: a
+    /// server offering RFC 9963's legacy code points lists them there too).</summary>
+    public ushort[] PostRequestedSchemes { get; private set; } = [];
+
     /// <summary>
     /// A client key's CertificateVerify scheme and signer: ECDSA (P-256/384/521, DER as TLS sends
     /// it) and RSA-PSS (rsaEncryption keys: rsa_pss_rsae_sha256; an RSASSA-PSS key's
@@ -872,6 +876,7 @@ internal sealed class TlsTestClient : IDisposable
                     int context = body[0];
                     PostRequestContext = body[1..(1 + context)];
                     postRequest = message;
+                    PostRequestedSchemes = Schemes(body, 1 + context);
                     break;
                 }
 
@@ -881,24 +886,7 @@ internal sealed class TlsTestClient : IDisposable
                     // from its extensions (the only one this client reads)
                     int context = body[0];
                     RequestContext = body[1..(1 + context)];
-                    int at = 1 + context + 2;
-                    var schemes = new List<ushort>();
-                    while (at < body.Length)
-                    {
-                        int type = (body[at] << 8) | body[at + 1];
-                        int n = (body[at + 2] << 8) | body[at + 3];
-                        if (type == 13)
-                        {
-                            for (int i = at + 6; i < at + 4 + n; i += 2)
-                            {
-                                schemes.Add((ushort)((body[i] << 8) | body[i + 1]));
-                            }
-                        }
-
-                        at += 4 + n;
-                    }
-
-                    RequestedSchemes = [.. schemes];
+                    RequestedSchemes = Schemes(body, 1 + context);
                     messages.Add(message);
                     break;
                 }
@@ -1172,6 +1160,33 @@ internal sealed class TlsTestClient : IDisposable
 
     /// <summary>The EndOfEarlyData message sent instead of the empty one (one with a body).</summary>
     public byte[]? EndOfEarlyData { get; set; }
+
+    /// <summary>A CertificateRequest's signature_algorithms list (the one extension this client
+    /// reads from it), in its order; empty when it has none.</summary>
+    /// <param name="body">The message's body.</param>
+    /// <param name="at">Where its extensions' length starts (past the context).</param>
+    /// <returns>The schemes.</returns>
+    private static ushort[] Schemes(byte[] body, int at)
+    {
+        var schemes = new List<ushort>();
+        at += 2;
+        while (at < body.Length)
+        {
+            int type = (body[at] << 8) | body[at + 1];
+            int n = (body[at + 2] << 8) | body[at + 3];
+            if (type == 13)
+            {
+                for (int i = at + 6; i < at + 4 + n; i += 2)
+                {
+                    schemes.Add((ushort)((body[i] << 8) | body[i + 1]));
+                }
+            }
+
+            at += 4 + n;
+        }
+
+        return [.. schemes];
+    }
 
     /// <summary>The extension types of an extensions block's entries.</summary>
     /// <param name="block">The entries (the block past its uint16 length).</param>

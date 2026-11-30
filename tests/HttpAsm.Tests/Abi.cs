@@ -1866,6 +1866,11 @@ internal static class TlsEngine
     /// even at the cost of a HelloRetryRequest.</summary>
     public const uint ServerGroupOrder = 4;
 
+    /// <summary>HTTPASM_TLS_LEGACY_PKCS1 (a server configuration's flag, RFC 9963): the legacy
+    /// RSASSA-PKCS1-v1_5 code points listed in every CertificateRequest and taken in a client's
+    /// CertificateVerify.</summary>
+    public const uint LegacyPkcs1 = 32;
+
     /// <summary>HTTPASM_TLS_CLIENT_POST_AUTH (a client configuration's flag): post_handshake_auth
     /// offered, and a server's later CertificateRequest answered (or declined without a key).</summary>
     public const uint ClientPostAuth = 8;

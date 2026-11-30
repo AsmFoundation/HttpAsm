@@ -1673,6 +1673,11 @@ int httpasm_tls13_key_update_read(const uint8_t *body, size_t length);
 #define HTTPASM_TLS_SCHEME_RSA_PSS_PSS_SHA256     0x0809
 #define HTTPASM_TLS_SCHEME_RSA_PSS_PSS_SHA384     0x080A
 #define HTTPASM_TLS_SCHEME_RSA_PSS_PSS_SHA512     0x080B
+#define HTTPASM_TLS_SCHEME_RSA_PKCS1_SHA256_LEGACY 0x0420  /* RFC 9963: a client's CertificateVerify
+                                                           * only, from a server that offers them
+                                                           * (HTTPASM_TLS_LEGACY_PKCS1) */
+#define HTTPASM_TLS_SCHEME_RSA_PKCS1_SHA384_LEGACY 0x0520
+#define HTTPASM_TLS_SCHEME_RSA_PKCS1_SHA512_LEGACY 0x0620
 
 /* The bits of httpasm_tls13_server_config.schemes: the schemes the server's key can make. */
 #define HTTPASM_TLS_SCHEME_BIT_RSA_PSS_RSAE_SHA256    0
@@ -1701,6 +1706,13 @@ int httpasm_tls13_key_update_read(const uint8_t *body, size_t length);
 #define HTTPASM_TLS_SERVER_GROUP_ORDER  4   /* the server's first group the client supports, even
                                              * at the cost of a HelloRetryRequest (default: its
                                              * first group the client sent a share for) */
+#define HTTPASM_TLS_LEGACY_PKCS1        32  /* (RFC 9963) every CertificateRequest also lists
+                                             * rsa_pkcs1_sha256/384/512_legacy, after the 11, and a
+                                             * client's CertificateVerify may use them (verified as
+                                             * RSASSA-PKCS1-v1_5, the DigestInfo's NULL and DER
+                                             * whole): for clients whose RSA keys sign nothing else
+                                             * (smart cards, TPMs). Off by default, as 9963 3
+                                             * advises; a client never offers or takes them */
 #define HTTPASM_TLS_CLIENT_POST_AUTH    8   /* client config flags: offer post_handshake_auth
                                              * (RFC 9846 4.3.6); a server's later
                                              * CertificateRequest is then answered with the

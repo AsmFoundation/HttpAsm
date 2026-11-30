@@ -39,6 +39,7 @@ extern httpasm_p521_sign
 extern httpasm_ed25519_sign
 extern httpasm_ed448_sign
 extern httpasm_rsa_verify_pss
+extern httpasm_rsa_verify_pkcs1             ; (4f2: RFC 9963's legacy client signatures)
 extern httpasm_p256_verify
 extern httpasm_p384_verify
 extern httpasm_p521_verify
@@ -102,10 +103,29 @@ ha_tls_request:
     db 0x04, 0x03, 0x08, 0x07, 0x05, 0x03, 0x08, 0x08, 0x06, 0x03
     db 0x08, 0x04, 0x08, 0x05, 0x08, 0x06, 0x08, 0x09, 0x08, 0x0A, 0x08, 0x0B
 .end:
-; static checks (a TIMES of -1 stops the assembly; of 0 emits nothing): the message is the
-; TE_REQUEST_LENGTH octets tls/server.asm puts, and both frames below stay under a page's
-; probe distance, so one subtraction takes them (HA_STACK_DOWN's rule: 4032)
+; The same with RFC 9963's legacy code points after the 11 (4f2: a server configured with
+; HTTPASM_TLS_LEGACY_PKCS1 sends this one, and a client's CertificateVerify may then use them):
+; rsa_pkcs1_sha256_legacy, _sha384_legacy, _sha512_legacy - last, so a client that can sign
+; anything better picks that (9963 3: clients SHOULD NOT use them with keys that make PSS).
+global ha_tls_request_legacy:data hidden (ha_tls_request_legacy.end - ha_tls_request_legacy)
+ha_tls_request_legacy:
+    db HTTPASM_TLS_CERTIFICATE_REQUEST, 0, 0, TE_REQUEST_LEGACY_LENGTH - 4
+    db 0                                    ; certificate_request_context: empty
+    db 0, 34                                ; extensions: 34 octets
+    db 0, 13, 0, 30                         ; signature_algorithms, 30 octets
+    db 0, 28                                ; supported_signature_algorithms: 14 schemes
+.schemes:
+    db 0x04, 0x03, 0x08, 0x07, 0x05, 0x03, 0x08, 0x08, 0x06, 0x03
+    db 0x08, 0x04, 0x08, 0x05, 0x08, 0x06, 0x08, 0x09, 0x08, 0x0A, 0x08, 0x0B
+    db 0x04, 0x20, 0x05, 0x20, 0x06, 0x20
+.end:
+; static checks (a TIMES of -1 stops the assembly; of 0 emits nothing): the messages are the
+; TE_REQUEST_LENGTH and TE_REQUEST_LEGACY_LENGTH octets tls/server.asm puts, the legacy one
+; the other's 11 schemes and 3 more, and both frames below stay under a page's probe distance,
+; so one subtraction takes them (HA_STACK_DOWN's rule: 4032)
     times -((ha_tls_request.end - ha_tls_request) != TE_REQUEST_LENGTH) db 0
+    times -((ha_tls_request_legacy.end - ha_tls_request_legacy) != TE_REQUEST_LEGACY_LENGTH) db 0
+    times -((ha_tls_request_legacy.end - ha_tls_request_legacy.schemes) != (ha_tls_request.end - ha_tls_request.schemes) + 6) db 0
     times -(VF_FRAME > 4032) db 0
     times -(PL_FRAME > 4032) db 0
 
@@ -481,12 +501,14 @@ ha_tls_peer_leaf:
 ;   eax = 0, or minus an alert:
 ;     decode_error       the message does not parse (httpasm_tls13_certificate_verify_read);
 ;     illegal_parameter  a scheme we did not list (4.5.2-15 for a client's: our
-;                        CertificateRequest's; 4.5.2-14 for a server's: our signature_algorithms,
-;                        the same list), or one the leaf's key does not make (4.5.2-16#1: an
-;                        ECDSA scheme of the key's own curve; rsae for an rsaEncryption key; pss
-;                        for an RSASSA-PSS key whose parameters allow that hash and a salt of its
-;                        length, as tls/config.asm holds our own keys to; ed25519 and ed448 for
-;                        theirs);
+;                        CertificateRequest's - with HTTPASM_TLS_LEGACY_PKCS1 the legacy one's
+;                        (4f2), RFC 9963's three code points included; 4.5.2-14 for a server's:
+;                        our signature_algorithms, the 11 always: 9963 3, a client MUST NOT take
+;                        them), or one the leaf's key does not make (4.5.2-16#1: an ECDSA scheme
+;                        of the key's own curve; rsae - and the legacy PKCS#1 v1.5 ones - for an
+;                        rsaEncryption key; pss for an RSASSA-PSS key whose parameters allow that
+;                        hash and a salt of its length, as tls/config.asm holds our own keys to;
+;                        ed25519 and ed448 for theirs);
 ;     decrypt_error      the signature does not verify (4.5.2-19), counting an ECDSA signature
 ;                        whose DER is not strict (.der_raw) and an EdDSA one of the wrong length.
 ;   What was signed: 64 octets of 0x20, the peer's context string ("TLS 1.3, client
@@ -515,11 +537,20 @@ ha_tls_verify:
     call    httpasm_tls13_certificate_verify_read
     test    eax, eax
     jnz     .done                           ; decode_error
-    ; the scheme: one our CertificateRequest listed (the list as the request carries it)
+    ; the scheme: one our CertificateRequest listed (the list as the request carries it: a
+    ; server's configured with HTTPASM_TLS_LEGACY_PKCS1 sent the legacy one, 4f2; a client
+    ; judges a server's against our signature_algorithms, the 11 alone)
     mov     eax, [rsp + VF_SCHEME]
     xchg    al, ah                          ; big-endian, as the list stores it
     lea     rsi, [rel ha_tls_request.schemes]
     mov     ecx, (ha_tls_request.end - ha_tls_request.schemes) / 2
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_CLIENT
+    jnz     .offered
+    mov     rdx, [rbx + httpasm_tls13_connection.config]
+    test    dword [rdx + httpasm_tls13_server_config.flags], HTTPASM_TLS_LEGACY_PKCS1
+    jz      .offered
+    lea     rsi, [rel ha_tls_request_legacy.schemes]
+    mov     ecx, (ha_tls_request_legacy.end - ha_tls_request_legacy.schemes) / 2
 .offered:
     cmp     [rsi], ax
     je      .listed
@@ -580,6 +611,12 @@ ha_tls_verify:
     je      .p384
     cmp     eax, HTTPASM_TLS_SCHEME_ECDSA_SECP521R1_SHA512
     je      .p521
+    cmp     eax, HTTPASM_TLS_SCHEME_RSA_PKCS1_SHA256_LEGACY
+    je      .pkcs1
+    cmp     eax, HTTPASM_TLS_SCHEME_RSA_PKCS1_SHA384_LEGACY
+    je      .pkcs1
+    cmp     eax, HTTPASM_TLS_SCHEME_RSA_PKCS1_SHA512_LEGACY
+    je      .pkcs1
     ; RSASSA-PSS (listed: rsae 0x0804-0x0806 or pss 0x0809-0x080B are what is left), the hash by
     ; the scheme's last digit
     mov     ecx, HTTPASM_KEY_RSA
@@ -618,6 +655,29 @@ ha_tls_verify:
     mov     r8, r12
     mov     r9, r13
     call    httpasm_rsa_verify_pss
+    jmp     .verdict
+
+.pkcs1:
+    ; RFC 9963's legacy code points (4f2; listed only when the server offered them): an
+    ; rsaEncryption key (an RSASSA-PSS key makes PSS alone: RFC 4055), RSASSA-PKCS1-v1_5 over the
+    ; content's hash - SHA-256, -384, -512 by the scheme's high octet (4, 5, 6) - verified by RFC
+    ; 8017 8.2.2, the DigestInfo compared whole with its NULL parameter (9963 4.2: a signature
+    ; without it, or in any other encoding, is rejected)
+    cmp     r15d, HTTPASM_KEY_RSA
+    jne     .illegal
+    shr     eax, 8                          ; 4, 5, 6
+    lea     ebp, [rax - 4 + HTTPASM_HASH_SHA256]   ; SHA-256, -384, -512 (consecutive codes)
+    lea     rdi, [rsp + VF_CONTENT]
+    movzx   esi, byte [rbx + httpasm_tls13_connection.hash_length]
+    add     esi, SG_FIXED
+    lea     rdx, [rsp + VF_DIGEST]
+    call    ha_tls_sign.hash                ; (ebp: the hash)
+    lea     rdi, [rsp + VF_KEY + httpasm_public_key.rsa]   ; verify_pkcs1(key, hash, digest, s, n)
+    mov     esi, ebp
+    lea     rdx, [rsp + VF_DIGEST]
+    mov     rcx, r12
+    mov     r8, r13
+    call    httpasm_rsa_verify_pkcs1
     jmp     .verdict
 
 .p256:

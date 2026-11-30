@@ -92,6 +92,8 @@ TE_ALERT_RESERVE    equ 64      ; output octets every write but an alert's leave
 TE_FRAGMENT         equ 16384   ; the content we put in one record at most (2^14, 5.1)
 TE_REQUEST_LENGTH   equ 35      ; our CertificateRequest's octets, header included (tls/sign.asm's
                                 ; ha_tls_request: an empty context, 11 signature schemes)
+TE_REQUEST_LEGACY_LENGTH equ TE_REQUEST_LENGTH + 6  ; (4f2) ha_tls_request_legacy's: RFC 9963's
+                                ; three legacy schemes after the 11
 TE_COOKIE_MAX       equ 4096    ; a HelloRetryRequest's cookie a client echoes, at most (our
                                 ; bound, which the output span is sized for: a longer one fails
                                 ; the handshake with internal_error; OpenSSL's are a few hundred)
