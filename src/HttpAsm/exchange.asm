@@ -29,6 +29,22 @@ httpasm_exchange_request:
 .end:
 
 ; -----------------------------------------------------------------------------
+; const httpasm_tls13_connection *httpasm_exchange_tls(const httpasm_exchange *exchange)
+;   HTTPS (M2 step 5): the TLS state of the exchange's connection (the engine's connection, at
+;   the start of its TLS layer: tls.asm's struc tlsc), or NULL on a cleartext connection. The
+;   connection outlives its exchanges (a closed one with a deferred exchange is a zombie: its
+;   memory, the TLS layer's included, stays until the answer), so the pointer is valid while the
+;   exchange is. Read only (httpasm.h says why).
+; -----------------------------------------------------------------------------
+global httpasm_exchange_tls:function (httpasm_exchange_tls.end - httpasm_exchange_tls)
+align 16
+httpasm_exchange_tls:
+    mov     rax, [rdi + exchange.conn]      ; the HTTP/1.1 connection's, or an HTTP/2 stream's
+    mov     rax, [rax + conn.tls]
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
 ; const uint8_t *httpasm_exchange_body(const httpasm_exchange *exchange, size_t *length)
 ;   The request's body, decoded (chunked framing removed), and its length in *length; valid
 ;   until the exchange is answered. An empty body is a valid pointer with length 0.

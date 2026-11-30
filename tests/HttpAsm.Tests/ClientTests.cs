@@ -50,6 +50,50 @@ internal sealed unsafe class AsmClient : IDisposable
         }
     }
 
+    /// <summary>Takes over a client a connect made.</summary>
+    /// <param name="handle">The native client (not 0).</param>
+    private AsmClient(nint handle) => client = handle;
+
+    /// <summary>The native client, for the calls the wrapper does not make (httpasm_client_tls,
+    /// httpasm_client_session). 0 once disposed.</summary>
+    public nint Handle => client;
+
+    /// <summary>
+    /// HTTPS (M2 step 5): httpasm_client_connect_tls to 127.0.0.1 - the connect and the whole
+    /// handshake - reported rather than thrown, so the tests of its refusals use it too.
+    /// </summary>
+    /// <param name="port">The server's port.</param>
+    /// <param name="config">The client configuration (it must outlive the client).</param>
+    /// <param name="serverName">The options' server_name (null: none).</param>
+    /// <param name="session">A session to offer (null: none).</param>
+    /// <param name="flags">The options' flags (HTTPASM_TLS_RESUME_EARLY_DATA is refused).</param>
+    /// <param name="timeoutMs">The connect's and every I/O's timeout.</param>
+    /// <param name="noOptions">Pass NULL options (the other option parameters then unused).</param>
+    /// <returns>The client (null on failure) and the error the call reported (0 on success).</returns>
+    public static (AsmClient? Client, int Error) ConnectTls(int port, HttpsClientConfig config, string? serverName = "localhost", byte[]? session = null,
+        uint flags = 0, uint timeoutMs = 10000, bool noOptions = false)
+    {
+        byte[] name = serverName is null ? [] : Encoding.ASCII.GetBytes(serverName);
+        byte[] saved = session ?? [];
+        fixed (byte* n = name)
+        fixed (byte* s = saved)
+        {
+            // the options and what they point at live through the call only: the client reads
+            // them during its handshake, which ends before it returns
+            var options = new TlsClientOptions
+            {
+                Session = session is null ? null : s,
+                SessionLength = (nuint)saved.Length,
+                ServerName = serverName is null ? null : n,
+                ServerNameLength = (nuint)name.Length,
+                Flags = flags,
+            };
+            int error = 0;
+            nint handle = Native.ClientConnectTls(0x0100007F, (ushort)port, timeoutMs, config.Pointer, noOptions ? null : &options, &error);
+            return (handle == 0 ? null : new AsmClient(handle), error);
+        }
+    }
+
     /// <summary>Sends a request and reads its response.</summary>
     /// <param name="method">The method.</param>
     /// <param name="target">The request-target.</param>

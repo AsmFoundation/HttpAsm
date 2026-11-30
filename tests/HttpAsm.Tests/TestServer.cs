@@ -153,11 +153,14 @@ internal sealed unsafe class TestServer : IDisposable
     /// io_uring run: <see cref="UringRun"/>).</param>
     /// <param name="minDataRate">Octets a second a transfer keeps to outlive the idle timeout
     /// (0: the library's default, 240).</param>
+    /// <param name="tls">HTTPS (M2 step 5): a TLS server configuration (<see cref="HttpsConfig"/>:
+    /// it must outlive the server) for every connection; null: cleartext.</param>
     /// <exception cref="InvalidOperationException">The server could not be created or started, or an io_uring run
     /// (<see cref="UringRun"/>) that requires io_uring (<see cref="RequireUring"/>) did not get it for every worker.</exception>
     public TestServer(Action<Exchange> handler, uint workers = 2, uint idleMs = 0, ulong maxBody = 0, H1Limits limits = default, ushort flags = 0,
-        uint minDataRate = 0)
+        uint minDataRate = 0, HttpsConfig? tls = null)
     {
+        Https = tls is not null;
         this.handler = handler;
         self = GCHandle.Alloc(this);
         var options = new ServerOptions
@@ -171,6 +174,7 @@ internal sealed unsafe class TestServer : IDisposable
             Limits = limits,
             Flags = (ushort)(flags | (UringRun ? ServerIo.AskUring : 0)),
             MinDataRate = minDataRate,
+            Tls = tls?.Pointer ?? 0,
         };
         int error = 0;
         server = Native.ServerCreate(&options, &error);
@@ -210,8 +214,11 @@ internal sealed unsafe class TestServer : IDisposable
     /// <see cref="ServerIo.None"/> while stopped.</summary>
     public uint Io => Native.ServerIoUsed(server);
 
-    /// <summary>The base address for HttpClient.</summary>
-    public Uri Address => new($"http://127.0.0.1:{Port}/");
+    /// <summary>Whether every connection speaks TLS (the server was given a configuration).</summary>
+    public bool Https { get; }
+
+    /// <summary>The base address for HttpClient (https:// on an HTTPS server).</summary>
+    public Uri Address => new($"{(Https ? "https" : "http")}://127.0.0.1:{Port}/");
 
     /// <summary>How many requests the handler threw on (answered 500 by the harness).</summary>
     public int HandlerFailures;

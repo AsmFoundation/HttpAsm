@@ -129,6 +129,7 @@ struc server
     .min_rate:          resd 1  ; octets a second (options.min_data_rate, or HA_DEFAULT_MIN_RATE)
     .pad:               resd 1  ; keeps .limits 8-octet aligned (copied as two qwords)
     .limits:            resb httpasm_h1_limits_size
+    .tls:               resq 1  ; HTTPS: the options' TLS server configuration, or 0 (tls.asm)
 endstruc
 
 ; -----------------------------------------------------------------------------
@@ -192,6 +193,10 @@ struc conn
     .uflags:            resd 1  ; U_*
     .ring_gen:          resd 1  ; the ring the counts above belong to (worker.ring_gen at accept)
     .upad:              resd 1
+    .tls:               resq 1  ; HTTPS: the connection's TLS layer (struc tlsc, tls.asm), or 0.
+                                ; With it the socket's octets are records: reads land in tlsc.tin
+                                ; and sends leave from tlsc.tout, while rbuf and wbuf keep the
+                                ; plaintext the HTTP layers parse and write, as on cleartext
     .chunked:           resb httpasm_h1_chunked_size
     .request:           resb httpasm_request_size
     .exchange:          resb exchange_size
@@ -320,6 +325,47 @@ struc worker
 endstruc
 
 ; -----------------------------------------------------------------------------
+; HTTPS (M2 step 5, tls.asm): a connection's TLS layer, between its socket and the HTTP layers.
+; One allocation (TLS_ALIGN-aligned): this header, which starts with the engine's connection
+; (its record keys 16-aligned inside it), then the engine's memory (the configuration's
+; .memory), then the ciphertext buffers. The layer reads like a socket for the HTTP layers:
+; tls_read copies plaintext into rbuf's room and keeps the rest of a record's (.pt, .pt_len)
+; for the next call, so a full input stops it as a full socket buffer would - the HTTP layers'
+; limits (431, 413) and back-pressure work unchanged. Its writes seal wbuf's plaintext through
+; the engine and copy the records into .tout, which never moves while io_uring's SEND reads it
+; (the engine's output span is compacted by output_done).
+; -----------------------------------------------------------------------------
+TLS_IN_SIZE         equ 17408   ; ciphertext read: one whole record at the most (2^14 + 256 + 5)
+                                ; and part of the next
+TLS_OUT_SIZE        equ 17408   ; ciphertext to send: a whole record at a time at least
+TLS_ALIGN           equ 64
+
+struc tlsc
+    .engine:            resb httpasm_tls13_connection_size  ; first: TLS_ALIGN-aligned
+    .tin:               resq 1  ; ciphertext from the socket: [tin_off, tin_len) not taken yet
+    .tin_off:           resq 1  ;  (taken records before tin_off hold the plaintext .pt points
+    .tin_len:           resq 1  ;  into, kept until .pt_len is 0)
+    .pt:                resq 1  ; the last DATA record's plaintext not copied into rbuf yet
+    .pt_len:            resq 1
+    .tout:              resq 1  ; ciphertext for the socket: [tout_sent, tout_len) waiting
+    .tout_len:          resq 1
+    .tout_sent:         resq 1
+    .early_end:         resq 1  ; the plaintext input's octets [0, early_end) came in 0-RTT data
+                                ; (moved down as messages leave the input: ha_tls_consumed)
+    .flags:             resd 1  ; TC_*
+    .pad:               resd 1
+endstruc
+TLSC_SIZE           equ (tlsc_size + TLS_ALIGN - 1) / TLS_ALIGN * TLS_ALIGN   ; the engine's memory after it
+
+; tlsc.flags
+TC_OPEN             equ 0x01    ; the protocol is chosen (ALPN): plaintext may flow to the HTTP layers
+TC_H2               equ 0x02    ; ALPN chose h2: the connection must open with HTTP/2's preface
+TC_FAILED           equ 0x04    ; the engine failed: its alert goes out, then the connection closes
+TC_CLOSING          equ 0x08    ; our close_notify is queued (the connection closes after it)
+TC_PEER_CLOSED      equ 0x10    ; the peer's close_notify came: it sends nothing more
+TC_EARLY            equ 0x20    ; the plaintext .pt holds is 0-RTT data
+
+; -----------------------------------------------------------------------------
 ; A response posted from another thread to a deferred exchange's worker. HTTP/1.1's is
 ; serialized by the answering thread (the writer is pure). HTTP/2's cannot be: its HPACK
 ; encoder belongs to the connection, so the completion carries copies of the fields and the
@@ -425,6 +471,8 @@ H2K_DISCARD         equ 3       ; decoded only to keep HPACK in step, then dropp
 H2K_REFUSE          equ 4       ; a new stream over the concurrency limit: RST_STREAM REFUSED_STREAM
 H2K_CLOSED          equ 5       ; a half-closed or reset stream: RST_STREAM STREAM_CLOSED after decoding
 H2B_SELF_DEPENDENT  equ 0x100   ; block_flags: the HEADERS' priority named the stream itself
+H2B_EARLY           equ 0x200   ; block_flags: the HEADERS frame began in TLS 0-RTT data (HTTPS):
+                                ; its request is HTTPASM_REQUEST_EARLY_DATA (RFC 8470)
 
 struc h2stream
     .send_window:       resq 1  ; signed: what this side may still send on the stream
@@ -500,6 +548,12 @@ extern ha_h2_notice         ; (rdi = conn) -> eax 1 if closed: a graceful stop's
 extern ha_h2_sweep          ; (rdi = conn): every stream judged on its own progress; stuck ones 408 or reset
 extern ha_check_fields      ; (rdi = fields, esi = count, edx = HA_CHECK_*) -> eax 0 or HTTPASM_ERROR_*
 extern ha_status_reason     ; (edi = status) -> rax = its reason phrase, edx = its length (0: none)
+extern ha_tls_open          ; (rdi = conn) -> eax 0, -ENOMEM, -EINVAL: its TLS layer (HTTPS, tls.asm)
+extern ha_tls_free          ; (rdi = conn): the TLS layer's secrets wiped and its memory freed (none: nothing)
+extern ha_tls_read          ; (rdi = conn) -> eax 1 when something moved: records' plaintext into the input
+extern ha_tls_flush         ; (rdi = conn) -> eax 0 or 1 (closed): ha_conn_flush for a TLS connection
+extern ha_tls_consumed      ; (rdi = conn, rsi = octets): they left the input's front (the 0-RTT mark moves)
+extern ha_tls_early         ; (rdi = conn, rsi = offset) -> eax 1 when that input octet came in 0-RTT data
 
 ; ha_check_fields' modes (the core's h1/write.asm WR_*)
 HA_CHECK_RESPONSE       equ 0
@@ -510,6 +564,7 @@ extern malloc
 extern calloc
 extern realloc
 extern free
+extern posix_memalign
 extern pthread_create
 extern pthread_join
 extern clock_gettime

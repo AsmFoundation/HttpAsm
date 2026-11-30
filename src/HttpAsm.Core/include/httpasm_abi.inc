@@ -66,6 +66,8 @@ HTTPASM_REQUEST_HOST            equ 0x0010  ; a Host field was present
 HTTPASM_REQUEST_TE_TRAILERS     equ 0x0020  ; TE lists "trailers": the client accepts trailer fields
 HTTPASM_REQUEST_UPGRADE         equ 0x0040  ; an Upgrade field was present (HttpAsm does not switch)
 HTTPASM_REQUEST_CLOSE           equ 0x0080  ; Connection: close was present
+HTTPASM_REQUEST_EARLY_DATA      equ 0x0100  ; (HTTPS, M2 step 5) the request's head began in TLS 0-RTT
+                                            ; data: replayable (RFC 8470: 425 unless harmless twice)
 
 ; httpasm_request.method_id: the methods of RFC 9110 section 9.3, and PATCH (RFC 5789)
 HTTPASM_METHOD_GET              equ 1
@@ -125,6 +127,14 @@ HTTPASM_ERROR_H2_PSEUDO             equ 34  ; a pseudo-field unknown, repeated, 
 HTTPASM_ERROR_H2_MISSING            equ 35  ; :method, :scheme or :path (CONNECT: :authority) missing or empty
 HTTPASM_ERROR_H2_CONNECTION_FIELD   equ 36  ; Connection, Keep-Alive, Proxy-Connection, Transfer-Encoding, Upgrade; TE other than "trailers"
 HTTPASM_ERROR_H2_AUTHORITY          equ 37  ; :authority empty, not uri-host [ ":" port ], a CONNECT's without a port of 1-65535, or Host naming another authority
+
+; HTTPS clients (M2 step 5): a TLS failure as an error code. httpasm_client_connect_tls and
+; httpasm_client_send answer -(HTTPASM_ERROR_TLS_ALERT + the alert's description), plus
+; HTTPASM_ERROR_TLS_PEER when the server sent the alert (it refused something of ours) rather
+; than our engine (it refused something of the server's). Above every errno (Linux's stay below
+; 4096) and every HTTPASM_ERROR_* rule, so no code is two things.
+HTTPASM_ERROR_TLS_ALERT             equ 0x1000
+HTTPASM_ERROR_TLS_PEER              equ 0x0100
 
 ; -----------------------------------------------------------------------------
 ; httpasm_response: what a server answers (48 octets), for httpasm_h1_write_response. flags is

@@ -109,6 +109,15 @@ internal sealed unsafe class TlsServerHarness : IDisposable
     /// </summary>
     internal const int WriteSequenceOffset = 1696 + 8;
 
+    /// <summary>
+    /// Where the connection keeps the peer's record key's sequence number: .read, the record key
+    /// right before .write (1696 less httpasm_tls13_record_key's 1,056 octets), plus .sequence
+    /// (8). White-box, for the HTTPS tests (step 5) that see a server's KeyUpdate by its effect:
+    /// the client's read sequence starts over at 0 under the server's next key. Those tests check
+    /// first that it counts the records received, so a moved field fails them loudly.
+    /// </summary>
+    internal const int ReadSequenceOffset = 1696 - 1056 + 8;
+
     /// <summary>The loaded private key.</summary>
     private readonly PrivateKey* key;
 

@@ -148,6 +148,36 @@ public sealed partial class Http2Tests
     public async Task PassesH2spec()
     {
         Platform.RequireLinuxX64();
+        using var server = new TestServer(x => x.Respond(200, "Hello, World!\n", ("Content-Type", "text/plain")), maxBody: 1 << 20);
+        await RunH2spec(server.Port, tls: false);
+    }
+
+    /// <summary>
+    /// h2spec 2.6.0 over TLS (M2 step 5: its -t, with -k for the test's self-signed
+    /// certificate): the same 146 cases against the HTTPS server, HTTP/2 chosen by ALPN "h2" -
+    /// every frame of them sealed in TLS 1.3 records by the driver's TLS layer, on each backend.
+    /// </summary>
+    /// <returns>The test.</returns>
+    /// <exception cref="InvalidOperationException">The h2spec process could not be started.</exception>
+    [Fact]
+    public async Task PassesH2specOverTls()
+    {
+        Platform.RequireLinuxX64();
+        using HttpsConfig config = HttpsServerTests.Config(protocols: ["h2"]);
+        using var server = new TestServer(x => x.Respond(200, "Hello, World!\n", ("Content-Type", "text/plain")), maxBody: 1 << 20, tls: config);
+        await RunH2spec(server.Port, tls: true);
+    }
+
+    /// <summary>
+    /// Runs h2spec against a server and requires every case passed, or skips (fails, with
+    /// HTTPASM_REQUIRE_H2SPEC=1) when the binary is not there.
+    /// </summary>
+    /// <param name="port">The server's port on 127.0.0.1.</param>
+    /// <param name="tls">Whether h2spec connects over TLS (-t -k).</param>
+    /// <returns>The run.</returns>
+    /// <exception cref="InvalidOperationException">The h2spec process could not be started.</exception>
+    private static async Task RunH2spec(int port, bool tls)
+    {
         var ct = TestContext.Current.CancellationToken;
         string? h2spec = Environment.GetEnvironmentVariable("HTTPASM_H2SPEC");
         if (string.IsNullOrEmpty(h2spec) || !File.Exists(h2spec))
@@ -161,12 +191,24 @@ public sealed partial class Http2Tests
             Assert.Skip(reason);
         }
 
-        using var server = new TestServer(x => x.Respond(200, "Hello, World!\n", ("Content-Type", "text/plain")), maxBody: 1 << 20);
-        var start = new ProcessStartInfo(h2spec, ["-h", "127.0.0.1", "-p", server.Port.ToString(System.Globalization.CultureInfo.InvariantCulture), "-o", "2"])
+        List<string> arguments = ["-h", "127.0.0.1", "-p", port.ToString(System.Globalization.CultureInfo.InvariantCulture), "-o", "2"];
+        if (tls)
+        {
+            arguments.AddRange(["-t", "-k"]);
+        }
+
+        var start = new ProcessStartInfo(h2spec, arguments)
         {
             RedirectStandardOutput = true,
             RedirectStandardError = true,
         };
+        if (tls)
+        {
+            // h2spec 2.6.0 is built with Go 1.12.7, whose crypto/tls offers TLS 1.3 only when
+            // asked (GODEBUG tls13=1; Go 1.13 made it the default); the server speaks only 1.3
+            // (TLS 1.2 is M3's), so without it every case meets protocol_version
+            start.Environment["GODEBUG"] = "tls13=1";
+        }
         using var process = Process.Start(start) ?? throw new InvalidOperationException("h2spec did not start.");
         Task<string> output = process.StandardOutput.ReadToEndAsync(ct);
         Task<string> errors = process.StandardError.ReadToEndAsync(ct);

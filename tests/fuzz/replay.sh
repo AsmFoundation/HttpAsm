@@ -62,7 +62,7 @@ for name in "${names[@]}"; do
   twin="$name"
   # The library: cpu_abi.o (the tiers) for the codec fuzzers, every object but the SDK's libc
   # stubs for the server's; and coverage_rt.o whenever the build has it (Coverage).
-  if [ "$name" = server ] || [ "$name" = client ]; then
+  if [ "$name" = server ] || [ "$name" = client ] || [ "$name" = server_tls ] || [ "$name" = client_tls ]; then
     mapfile -t lib < <(find "src/HttpAsm/obj/$config" -name '*.o' -not -path '*/stubs/*' | sort)
   else
     mapfile -t lib < <(find "src/HttpAsm/obj/$config" \( -name 'cpu_abi.o' -o -name 'coverage_rt.o' \) | sort)
@@ -88,6 +88,10 @@ for name in "${names[@]}"; do
     zlib|brotli|zstd)
       mapfile -t refs < <(codec_objects "$name" "$out/refs" cc -O1 -g -w)
       includes=(-I "$(codec_include "$name" "$out/refs")")
+      ;;
+    server_tls|client_tls)
+      # the HTTPS twins (M2 step 5) replay their cleartext twin's seeds (one.sh's rule)
+      twin="${name%_tls}"
       ;;
   esac
   program="$out/replay-$name"

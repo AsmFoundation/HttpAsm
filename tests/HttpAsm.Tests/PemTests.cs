@@ -436,6 +436,163 @@ public sealed unsafe class PemTests(ITestOutputHelper output)
         Assert.Equal(0, Read(Encoding.ASCII.GetBytes("-----BEGIN X-----\n\n-----END X-----"), 0).Status);
     }
 
+    /// <summary>
+    /// A capacity of 0 measures a block without decoding it (M2 step 5: what
+    /// httpasm_pem_certificates relies on): -2 with the room needed, and the label and the end
+    /// set as a decode sets them - so a caller learns which block it is, and where the next one
+    /// starts, before any octet of it is written.
+    /// </summary>
+    [Fact]
+    public void MeasuresABlockWithItsLabelAndEnd()
+    {
+        Platform.RequireLinuxX64();
+        byte[] text = Encoding.ASCII.GetBytes("intro\n" + Figure6 + "more\n");
+        Decoded whole = Read(text);
+        fixed (byte* t = text)
+        {
+            PemBlock b;
+            Assert.Equal(-2, Native.PemRead(&b, t, (nuint)text.Length, null, 0));
+            Assert.Equal("CERTIFICATE", Encoding.ASCII.GetString(b.Label, (int)b.LabelLength));
+            Assert.Equal((nuint)whole.Der.Length, b.DerLength);
+            Assert.Equal((nuint)whole.End, b.End);
+            Assert.True(b.Label > t && b.Label + b.LabelLength <= t + text.Length, "the label points outside the text");
+        }
+    }
+
+    /// <summary>What one httpasm_pem_certificates call reported.</summary>
+    /// <param name="Status">0, -1 or -2.</param>
+    /// <param name="Capacity">*capacity after the call.</param>
+    /// <param name="Count">*count after the call.</param>
+    /// <param name="Certificates">The certificates' DER (on 0), as the pointers and lengths name them.</param>
+    /// <param name="Der">The whole buffer after the call.</param>
+    private readonly record struct Chain(int Status, long Capacity, long Count, List<byte[]> Certificates, byte[] Der);
+
+    /// <summary>httpasm_pem_certificates over a text, with a buffer of a given room (poisoned with
+    /// 0xA5 first, so what it wrote shows) and arrays of a given count.</summary>
+    /// <param name="text">The PEM text.</param>
+    /// <param name="capacity">der's octets (-1: a null der, capacity 0).</param>
+    /// <param name="count">The arrays' entries.</param>
+    /// <returns>The call's results.</returns>
+    private static Chain Certificates(byte[] text, int capacity, int count)
+    {
+        byte[] der = new byte[Math.Max(capacity, 1)];
+        Array.Fill(der, (byte)0xA5);
+        var pointers = new nint[Math.Max(count, 1)];
+        var lengths = new nuint[Math.Max(count, 1)];
+        fixed (byte* t = text)
+        fixed (byte* d = der)
+        fixed (nint* p = pointers)
+        fixed (nuint* l = lengths)
+        {
+            nuint room = capacity < 0 ? 0 : (nuint)capacity;
+            nuint entries = (nuint)count;
+            int status = Native.PemCertificates(t, (nuint)text.Length, capacity < 0 ? null : d, &room, (byte**)p, l, &entries);
+            var certificates = new List<byte[]>();
+            if (status == 0)
+            {
+                for (int i = 0; i < (int)entries; i++)
+                {
+                    Assert.True((byte*)pointers[i] >= d && (byte*)pointers[i] + lengths[i] <= d + der.Length, "a certificate outside der");
+                    certificates.Add(new ReadOnlySpan<byte>((byte*)pointers[i], (int)lengths[i]).ToArray());
+                }
+            }
+
+            return new Chain(status, (long)room, (long)entries, certificates, der);
+        }
+    }
+
+    /// <summary>
+    /// httpasm_pem_certificates (M2 step 5): a fullchain-style file - explanatory text, the leaf,
+    /// its private key, an intermediate, EC parameters, a "TRUSTED CERTIFICATE", another
+    /// certificate - gives the three CERTIFICATE blocks' DER in the file's order, one after
+    /// another in der, and nothing else: the key's octets are never written (der holds exactly
+    /// the certificates; the key appears nowhere in it). The two-call sizing: measuring (der
+    /// null, 0 room, 0 entries) answers -2 with the room and entries needed; that much reads;
+    /// one octet less, or one entry less, is -2 again with the same needs.
+    /// </summary>
+    [Fact]
+    public void ReadsAChainAndNeverDecodesItsKey()
+    {
+        Platform.RequireLinuxX64();
+        TlsInteropTests.Credential leaf = TlsInteropTests.Make("p256"), middle = TlsInteropTests.Make("p384"), root = TlsInteropTests.Make("rsa2048");
+        string text = "subject=CN = localhost\nissuer=CN = localhost\n"
+            + new string(PemEncoding.Write("CERTIFICATE", leaf.Certificate)) + "\n"
+            + new string(PemEncoding.Write("PRIVATE KEY", leaf.Key)) + "\n"
+            + new string(PemEncoding.Write("CERTIFICATE", middle.Certificate)) + "\n"
+            + "-----BEGIN EC PARAMETERS-----\nBggqhkjOPQMBBw==\n-----END EC PARAMETERS-----\n"
+            + new string(PemEncoding.Write("TRUSTED CERTIFICATE", middle.Certificate)) + "\n"
+            + new string(PemEncoding.Write("CERTIFICATE", root.Certificate)) + "\n";
+        byte[] octets = Encoding.ASCII.GetBytes(text);
+        int total = leaf.Certificate.Length + middle.Certificate.Length + root.Certificate.Length;
+
+        Chain measured = Certificates(octets, -1, 0);
+        Assert.Equal((-2, (long)total, 3L), (measured.Status, measured.Capacity, measured.Count));
+
+        Chain read = Certificates(octets, total, 3);
+        Assert.Equal((0, (long)total, 3L), (read.Status, read.Capacity, read.Count));
+        Assert.Equal(leaf.Certificate, read.Certificates[0]);
+        Assert.Equal(middle.Certificate, read.Certificates[1]);
+        Assert.Equal(root.Certificate, read.Certificates[2]);
+        Assert.Equal([.. leaf.Certificate, .. middle.Certificate, .. root.Certificate], read.Der);
+        // the key's secret scalar appears nowhere (its PKCS#8 ends with the public key, which the
+        // leaf certificate holds too: the scalar is what must never be decoded into der)
+        using (ECDsa key = ECDsa.Create())
+        {
+            key.ImportPkcs8PrivateKey(leaf.Key, out _);
+            byte[] scalar = key.ExportParameters(includePrivateParameters: true).D!;
+            Assert.Equal(-1, read.Der.AsSpan().IndexOf(scalar));
+        }
+
+        Chain roomy = Certificates(octets, total + 100, 8);
+        Assert.Equal((0, (long)total, 3L), (roomy.Status, roomy.Capacity, roomy.Count));
+        Assert.All(roomy.Der[total..], x => Assert.Equal(0xA5, x));            // nothing past them
+
+        Chain oneShort = Certificates(octets, total - 1, 3);
+        Assert.Equal((-2, (long)total, 3L), (oneShort.Status, oneShort.Capacity, oneShort.Count));
+        Chain fewEntries = Certificates(octets, total, 2);
+        Assert.Equal((-2, (long)total, 3L), (fewEntries.Status, fewEntries.Capacity, fewEntries.Count));
+    }
+
+    /// <summary>
+    /// What httpasm_pem_certificates refuses or finds nothing in: any malformed block refuses the
+    /// whole text (-1), even after good certificates and even a block it would skip (a damaged
+    /// key); a text of no certificate - empty, only a key, labels that are not exactly
+    /// "CERTIFICATE" ("X509 CERTIFICATE", "Certificate", eleven octets differing in their last
+    /// three or their last) - answers 0 with none and no room.
+    /// </summary>
+    [Fact]
+    public void RefusesDamagedTextsAndCountsOnlyCertificates()
+    {
+        Platform.RequireLinuxX64();
+        TlsInteropTests.Credential c = TlsInteropTests.Make("p256");
+        string good = new(PemEncoding.Write("CERTIFICATE", c.Certificate));
+        foreach (string damaged in new[]
+        {
+            good + "\n-----BEGIN CERTIFICATE-----\nAAA*\n-----END CERTIFICATE-----\n",
+            good + "\n-----BEGIN PRIVATE KEY-----\nA\n-----END PRIVATE KEY-----\n",
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICAT-----\n" + good,
+        })
+        {
+            Assert.Equal(-1, Certificates(Encoding.ASCII.GetBytes(damaged), 4096, 4).Status);
+        }
+
+        foreach (string none in new[]
+        {
+            "",
+            "no blocks at all\n",
+            new string(PemEncoding.Write("PRIVATE KEY", c.Key)),
+            new string(PemEncoding.Write("X509 CERTIFICATE", c.Certificate)),
+            new string(PemEncoding.Write("Certificate", c.Certificate)),
+            new string(PemEncoding.Write("CERTIFICXTE", c.Certificate)),                 // eleven octets, differing late
+            new string(PemEncoding.Write("CERTIFICATX", c.Certificate)),                 // and at the last
+        })
+        {
+            Chain r = Certificates(Encoding.ASCII.GetBytes(none), 4096, 4);
+            Assert.Equal((0, 0L, 0L), (r.Status, r.Capacity, r.Count));
+            Assert.All(r.Der, x => Assert.Equal(0xA5, x));
+        }
+    }
+
     /// <summary>Every prefix of a block is refused or finds no block, without reading past it:
     /// each is placed at the end of a page before a guard page.</summary>
     [Fact]

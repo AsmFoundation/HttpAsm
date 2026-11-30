@@ -859,6 +859,20 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_pem_read")]
     internal static partial int PemRead(PemBlock* block, byte* text, nuint length, byte* der, nuint capacity);
 
+    /// <summary>int httpasm_pem_certificates(text, length, der, size_t *capacity, const uint8_t
+    /// **certificates, size_t *lengths, size_t *count) (HTTPS, M2 step 5): every CERTIFICATE
+    /// block decoded, the rest skipped undecoded.</summary>
+    /// <param name="text">The PEM text.</param>
+    /// <param name="length">Its octets.</param>
+    /// <param name="der">Receives the certificates' DER, one after another (null to measure).</param>
+    /// <param name="capacity">In: der's room; out: the octets taken (or needed, on -2).</param>
+    /// <param name="certificates">Receives a pointer into der per certificate.</param>
+    /// <param name="lengths">Receives each certificate's octets.</param>
+    /// <param name="count">In: the entries the arrays hold; out: the certificates found (or needed).</param>
+    /// <returns>0; -1 for a malformed block; -2 when der or the arrays are too small.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_pem_certificates")]
+    internal static partial int PemCertificates(byte* text, nuint length, byte* der, nuint* capacity, byte** certificates, nuint* lengths, nuint* count);
+
     /// <summary>int httpasm_private_key_load(httpasm_private_key *key, const uint8_t *data, size_t length).</summary>
     /// <param name="key">Receives the prepared key (all zeros when refused).</param>
     /// <param name="data">The key's file: DER, or PEM text.</param>
@@ -1745,6 +1759,34 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_client_close")]
     internal static partial void ClientClose(nint client);
 
+    /// <summary>httpasm_client *httpasm_client_connect_tls(address, port, timeout_ms, config,
+    /// options, int *error) (HTTPS, M2 step 5): the connect, then the whole TLS 1.3 handshake.</summary>
+    /// <param name="address">IPv4, network byte order.</param>
+    /// <param name="port">The port.</param>
+    /// <param name="timeoutMs">The connect's and every I/O's timeout (0: none).</param>
+    /// <param name="config">An initialized client configuration (kept by pointer: it outlives the client).</param>
+    /// <param name="options">The connection's options (server_name, a session), or null.</param>
+    /// <param name="error">Receives -errno or -(HTTPASM_ERROR_TLS_ALERT + alert [+ _PEER]) on failure.</param>
+    /// <returns>The client, or null.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_client_connect_tls")]
+    internal static partial nint ClientConnectTls(uint address, ushort port, uint timeoutMs, TlsClientConfig* config, TlsClientOptions* options, int* error);
+
+    /// <summary>const httpasm_tls13_connection *httpasm_client_tls(client): the TLS state, or
+    /// null (cleartext, or a null client). Read only.</summary>
+    /// <param name="client">The client (0 allowed).</param>
+    /// <returns>The engine's connection, or null.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_client_tls")]
+    internal static partial TlsConnection* ClientTls(nint client);
+
+    /// <summary>int64_t httpasm_client_session(client, session, capacity): the newest session the
+    /// server's tickets gave the connection.</summary>
+    /// <param name="client">The client (0 allowed).</param>
+    /// <param name="session">Where it goes (null with capacity 0 asks for its length).</param>
+    /// <param name="capacity">The room.</param>
+    /// <returns>The octets copied, 0 for none, or minus the octets needed.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_client_session")]
+    internal static partial long ClientSession(nint client, byte* session, nuint capacity);
+
     /// <summary>httpasm_server *httpasm_server_create(options, int *error).</summary>
     /// <param name="options">The options.</param>
     /// <param name="error">Receives -errno on failure.</param>
@@ -1817,6 +1859,13 @@ internal static unsafe partial class Native
     /// <returns>0 or a negative error.</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_exchange_respond")]
     internal static partial int ExchangeRespond(nint exchange, ushort status, HttpField* fields, uint count, byte* body, nuint length);
+
+    /// <summary>const httpasm_tls13_connection *httpasm_exchange_tls(const httpasm_exchange
+    /// *exchange): HTTPS's state of the exchange's connection, or NULL on cleartext.</summary>
+    /// <param name="exchange">The exchange.</param>
+    /// <returns>The engine's connection (read only), or 0.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_exchange_tls")]
+    internal static partial nint ExchangeTls(nint exchange);
 
     /// <summary>void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset).</summary>
     /// <param name="addr">A placement hint; zero lets the kernel choose.</param>

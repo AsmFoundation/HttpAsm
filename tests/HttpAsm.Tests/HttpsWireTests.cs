@@ -1,0 +1,517 @@
+using System.Net.Sockets;
+using System.Text;
+
+namespace HttpAsm.Tests;
+
+/// <summary>
+/// HTTPS on the driver (M2 step 5) with the client side exact: our own TLS engine as the client
+/// over a socket (<see cref="HttpsWire"/>), on both backends (tests/run-linux.sh runs the suite
+/// with each). What HttpClient cannot show: close_notify before the server's FIN, whichever side
+/// ends the connection; records cut into a few octets a segment, a request one octet a record,
+/// and a record holding hundreds of requests; KeyUpdates both ways; 0-RTT requests flagged for
+/// the handler on HTTP/1.1 and HTTP/2, and a replayed first flight that never reaches it;
+/// back-pressure with a record's plaintext waiting; the alerts the driver sends and the
+/// connections it closes (a corrupted record, no common protocol, a stalled handshake).
+/// </summary>
+public sealed class HttpsWireTests
+{
+    /// <summary>The protocols an HTTP/1.1 client offers.</summary>
+    private static readonly string[] Http11 = ["http/1.1"];
+
+    /// <summary>The protocols an HTTP/2 client offers.</summary>
+    private static readonly string[] Http2 = ["h2"];
+
+    /// <summary>
+    /// The handler of these tests: GET answers n octets of the pattern (?n=...; 5 without),
+    /// anything else its body back; every answer says whether the request's head came in 0-RTT
+    /// data (X-Early: 1 or 0, HTTPASM_REQUEST_EARLY_DATA).
+    /// </summary>
+    /// <param name="x">The exchange.</param>
+    internal static void Early(Exchange x)
+    {
+        string early = (x.Flags & Abi.RequestEarlyData) != 0 ? "1" : "0";
+        if (x.Method == "GET")
+        {
+            int n = x.Target.StartsWith("/?n=", StringComparison.Ordinal) ? int.Parse(x.Target[4..], System.Globalization.CultureInfo.InvariantCulture) : 5;
+            x.Respond(200, HttpsServerTests.Pattern(n), ("X-Early", early));
+            return;
+        }
+
+        x.Respond(200, x.Body, ("X-Early", early));
+    }
+
+    /// <summary>A GET of n octets of the pattern, as HTTP/1.1 text.</summary>
+    /// <param name="n">The octets asked for.</param>
+    /// <param name="extra">More header lines (each ending in CRLF), or none.</param>
+    /// <returns>The request.</returns>
+    private static string Get(int n, string extra = "") => $"GET /?n={n} HTTP/1.1\r\nHost: localhost\r\n{extra}\r\n";
+
+    /// <summary>
+    /// The server sends close_notify before its FIN (RFC 9846 6.1: a closing side sends it, so the
+    /// peer can tell the end from a truncation), however the connection ends: a request asking
+    /// to close; an HTTP/1.0 request, which does not persist; our close_notify after a request,
+    /// which the server still answers (the request came before it); our FIN without
+    /// close_notify, likewise. Each time the response comes whole, then CLOSED, then the end -
+    /// a FIN, never a reset - and no alert.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9846-6.1-4", "RFC9112-9.8-10#1", "RFC9112-9.8-9")]
+    public void SendsCloseNotifyBeforeItsFin()
+    {
+        Platform.RequireLinuxX64();
+        using HttpsConfig config = HttpsServerTests.Config();
+        using var server = new TestServer(Early, tls: config);
+        var endings = new (string Name, string Request, Action<HttpsWire>? After)[]
+        {
+            ("Connection: close", Get(10, "Connection: close\r\n"), null),
+            ("HTTP/1.0", "GET /?n=10 HTTP/1.0\r\nHost: localhost\r\n\r\n", null),
+            ("our close_notify", Get(10), w => Assert.Equal(0, w.Close())),
+            ("our FIN", Get(10), w => w.ShutdownSend()),
+        };
+        foreach ((string name, string request, Action<HttpsWire>? after) in endings)
+        {
+            using var wire = new HttpsWire(server.Port, Http11);
+            Assert.True(wire.Handshake(), name);
+            Assert.True(wire.Write(request) > 0, name);
+            after?.Invoke(wire);
+            Assert.True(wire.PumpToEnd(), $"{name}: the server did not end the connection");
+            Assert.Null(wire.Alert);
+            Assert.False(wire.Reset, $"{name}: a reset, not a FIN");
+            Assert.True(wire.PeerClosed, $"{name}: no close_notify before the FIN");
+            HttpsPlain.Response r = Assert.Single(HttpsPlain.Responses(wire.Plain));
+            Assert.True(r.Status == 200 && r.Body.AsSpan().SequenceEqual(HttpsServerTests.Pattern(10)), name);
+            int closed = wire.Events.FindIndex(e => e.Event.Kind == TlsEngine.EventClosed);
+            int lastData = wire.Events.FindLastIndex(e => e.Event.Kind == TlsEngine.EventData);
+            Assert.True(closed > lastData, $"{name}: close_notify came before the response's last record");
+        }
+    }
+
+    /// <summary>
+    /// Records arrive however TCP cuts them, and hold whatever the client put in them: the
+    /// handshake in 7-octet segments a millisecond apart (the server reads every record in
+    /// pieces: tlsc.tin keeps the partial one); a request sealed one octet a record; 300
+    /// pipelined requests in one record arriving in 1,000-octet segments; then 1,500 in records
+    /// of 16 KiB, requests straddling the records' ends - each answered, in order, on the one
+    /// connection.
+    /// </summary>
+    [Fact]
+    public void HandlesRecordsCutAnywhere()
+    {
+        Platform.RequireLinuxX64();
+        using HttpsConfig config = HttpsServerTests.Config();
+        using var server = new TestServer(Early, tls: config);
+        using var wire = new HttpsWire(server.Port, Http11) { Segment = 7, SegmentPauseMs = 1 };
+        Assert.True(wire.Handshake(30_000));
+        wire.Segment = 0;
+        wire.SegmentPauseMs = 0;
+        int expected = 0;
+
+        void Answered(int count, string what)
+        {
+            expected += count;
+            Assert.True(wire.Pump(w => HttpsPlain.Responses(w.Plain).Count >= expected, 30_000), $"{what}: {HttpsPlain.Responses(wire.Plain).Count} of {expected}");
+        }
+
+        Assert.Equal(Get(3).Length, wire.Write(Get(3), perRecord: 1));
+        Answered(1, "one octet a record");
+
+        wire.Segment = 1000;
+        wire.SegmentPauseMs = 1;
+        string many = string.Concat(Enumerable.Range(0, 300).Select(i => Get(i % 50)));
+        Assert.Equal(many.Length, wire.Write(many));
+        Answered(300, "300 requests in one record");
+
+        wire.Segment = 0;
+        wire.SegmentPauseMs = 0;
+        string more = string.Concat(Enumerable.Range(0, 1500).Select(i => Get(i % 70)));
+        Assert.Equal(more.Length, wire.Write(more));
+        Answered(1500, "1,500 requests across records");
+
+        List<HttpsPlain.Response> all = HttpsPlain.Responses(wire.Plain);
+        Assert.Equal(1801, all.Count);
+        Assert.Equal(HttpsServerTests.Pattern(3), all[0].Body);
+        for (int i = 0; i < 300; i++)
+        {
+            Assert.Equal(HttpsServerTests.Pattern(i % 50), all[1 + i].Body);
+        }
+
+        for (int i = 0; i < 1500; i++)
+        {
+            Assert.Equal(HttpsServerTests.Pattern(i % 70), all[301 + i].Body);
+        }
+
+        Assert.Null(wire.Alert);
+    }
+
+    /// <summary>
+    /// KeyUpdate (RFC 9846 4.7.3) mid-connection, both kinds: after ten exchanges (the client's
+    /// read sequence counts the server's records: the white-box offset checked), our KeyUpdate
+    /// that does not ask the server to update keeps the server's key (the count goes on) while
+    /// the server opens our records under our next key; one that asks makes the server send its
+    /// own KeyUpdate before its next application data - the count starts over: the answer is
+    /// the first record under the server's next key. Requests go on being answered after both.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9846-4.7.3-4#1")]
+    public void UpdatesKeysWhenAsked()
+    {
+        Platform.RequireLinuxX64();
+        using HttpsConfig config = HttpsServerTests.Config();
+        using var server = new TestServer(Early, tls: config);
+        using var wire = new HttpsWire(server.Port, Http11);
+        Assert.True(wire.Handshake());
+        int expected = 0;
+
+        void Exchange(int n)
+        {
+            expected++;
+            Assert.True(wire.Write(Get(n)) > 0);
+            Assert.True(wire.Pump(w => HttpsPlain.Responses(w.Plain).Count >= expected));
+            Assert.Equal(HttpsServerTests.Pattern(n), HttpsPlain.Responses(wire.Plain)[^1].Body);
+        }
+
+        for (int i = 0; i < 10; i++)
+        {
+            Exchange(i);
+        }
+
+        ulong before = wire.Tls.ReadSequence;
+        Assert.True(before >= 10, $"the read sequence counts the records received: {before}");
+        Assert.Equal(0, wire.Tls.KeyUpdate(request: false));
+        Assert.Equal(0ul, wire.Tls.WriteSequence);              // our next key, from 0
+        Exchange(20);
+        Assert.Equal(before + 1, wire.Tls.ReadSequence);         // the server's key unchanged
+
+        Assert.Equal(0, wire.Tls.KeyUpdate(request: true));
+        Exchange(30);
+        Assert.Equal(1ul, wire.Tls.ReadSequence);                // its KeyUpdate, then the answer under its next key
+        Exchange(40);
+        Assert.Equal(2ul, wire.Tls.ReadSequence);
+        Assert.Null(wire.Alert);
+    }
+
+    /// <summary>A world of tickets on the real clock (the server's worker threads read it at once)
+    /// and a configuration that takes 0-RTT under it.</summary>
+    /// <param name="protocols">The protocols the server offers.</param>
+    /// <returns>Both (dispose the configuration, then the world, after the server).</returns>
+    private static (TlsTickets World, HttpsConfig Config) EarlyConfig(IReadOnlyList<string> protocols)
+    {
+        var world = new TlsTickets();
+        world.UseRealTime();
+        return (world, HttpsServerTests.Config(protocols: protocols, configure: world.ServerSettings(maxEarlyData: 16_384)));
+    }
+
+    /// <summary>A first connection's session: a full handshake, then the tickets the server sent
+    /// after it (saved by the client as they come).</summary>
+    /// <param name="port">The server's port.</param>
+    /// <param name="world">The tickets' world (the client's clock).</param>
+    /// <param name="protocols">The protocols offered.</param>
+    /// <returns>The first session.</returns>
+    private static byte[] FirstSession(int port, TlsTickets world, IReadOnlyList<string> protocols)
+    {
+        using var first = new HttpsWire(port, protocols, world);
+        Assert.True(first.Handshake());
+        Assert.True(first.Pump(w => w.Tls.Sessions.Count > 0), "no ticket came after the handshake");
+        return first.Tls.Sessions[0];
+    }
+
+    /// <summary>
+    /// 0-RTT over HTTP/1.1 (RFC 9846 4.3.10, RFC 8470): a request sent as early data on a
+    /// resumed connection is answered before the handshake ends, flagged
+    /// HTTPASM_REQUEST_EARLY_DATA for the handler (X-Early: 1); the request after the handshake
+    /// is not. The first flight replayed on another connection - ClientHello and early data,
+    /// octet for octet - gets a handshake the replayer cannot finish and its early request
+    /// never reaches the handler (the replay filter: 8.2): three requests answered in all.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9846-8.2-3#2", "RFC9846-8-5", "RFC9113-9.2.3-5")]
+    public void FlagsEarlyRequestsAndNeverServesAReplay()
+    {
+        Platform.RequireLinuxX64();
+        (TlsTickets world, HttpsConfig config) = EarlyConfig(Http11);
+        using (world)
+        using (config)
+        {
+            int requests = 0;
+            using var server = new TestServer(x =>
+            {
+                Interlocked.Increment(ref requests);
+                Early(x);
+            }, tls: config);
+            byte[] session = FirstSession(server.Port, world, Http11);
+
+            byte[] flight;
+            using (var wire = new HttpsWire(server.Port, Http11, world, session, early: true))
+            {
+                Assert.Equal(Get(7).Length, wire.Write(Get(7)));
+                flight = [.. wire.Sent];                             // ClientHello, change_cipher_spec, the early record
+                Assert.True(wire.Pump(w => HttpsPlain.Responses(w.Plain).Count >= 1));
+                Assert.Equal(TlsEngine.EventResumed | TlsEngine.EventEarlyAccepted, wire.ConnectedFlags);
+                HttpsPlain.Response early = HttpsPlain.Responses(wire.Plain)[0];
+                Assert.Equal("1", early.Field("X-Early"));
+                Assert.Equal(HttpsServerTests.Pattern(7), early.Body);
+                Assert.True(wire.Write(Get(8)) > 0);
+                Assert.True(wire.Pump(w => HttpsPlain.Responses(w.Plain).Count >= 2));
+                Assert.Equal("0", HttpsPlain.Responses(wire.Plain)[1].Field("X-Early"));
+            }
+
+            Assert.Equal(2, Volatile.Read(ref requests));
+            using (var replay = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp))
+            {
+                replay.Connect(System.Net.IPAddress.Loopback, server.Port);
+                replay.Send(flight);
+                // the server's answer (its ServerHello flight) proves it took the hello in
+                byte[] buffer = new byte[1 << 16];
+                Assert.True(replay.Poll(10_000_000, SelectMode.SelectRead), "the replay got no answer");
+                Assert.True(replay.Receive(buffer) > 0);
+                Thread.Sleep(300);
+            }
+
+            Assert.Equal(2, Volatile.Read(ref requests));            // the replayed request never ran
+        }
+    }
+
+    /// <summary>
+    /// 0-RTT over HTTP/2 (ALPN "h2" kept from the session): the preface, SETTINGS and a request's
+    /// HEADERS sent as early data are taken before the handshake ends; the stream's request is
+    /// flagged HTTPASM_REQUEST_EARLY_DATA (its HEADERS frame lay in the early octets), a stream
+    /// opened after the handshake is not.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9846-8-5", "RFC9113-9.2.3-5")]
+    public void FlagsEarlyHttp2Streams()
+    {
+        Platform.RequireLinuxX64();
+        (TlsTickets world, HttpsConfig config) = EarlyConfig(Http2);
+        using (world)
+        using (config)
+        {
+            using var server = new TestServer(Early, tls: config);
+            byte[] session = FirstSession(server.Port, world, Http2);
+            using var wire = new HttpsWire(server.Port, Http2, world, session, early: true);
+            using var encoder = new HpackTable(4096);
+            using var decoder = new HpackTable(4096);
+            byte[] opening = HttpsPlain.Get(encoder, 1, "/?n=9");
+            Assert.Equal(opening.Length, wire.Write(opening));
+
+            static bool Ended(HttpsWire w, int stream) => HttpsPlain.Frames(w.Plain).Any(f =>
+                f.Stream == stream && (f.Type == H2Connection.Data || f.Type == H2Connection.Headers) && (f.Flags & H2Connection.EndStream) != 0);
+
+            Assert.True(wire.Pump(w => Ended(w, 1)), "stream 1 was not answered");
+            Assert.Equal(TlsEngine.EventResumed | TlsEngine.EventEarlyAccepted, wire.ConnectedFlags);
+            Assert.True(wire.Write([.. HttpsPlain.Frame9(H2Connection.Settings, H2Connection.Ack, 0, []), .. HttpsPlain.Get(encoder, 3, "/?n=4", preface: false)]) > 0);
+            Assert.True(wire.Pump(w => Ended(w, 3)), "stream 3 was not answered");
+
+            List<HttpsPlain.Frame> frames = HttpsPlain.Frames(wire.Plain);
+            // decoded in order over the connection's one decoder: stream 1's block came first
+            (List<HpackField> fields1, byte[] body1) = HttpsPlain.Response2(frames, decoder, 1)!.Value;
+            Assert.Contains(fields1, f => f.Name == ":status" && f.Value == "200");
+            Assert.Contains(fields1, f => f.Name == "x-early" && f.Value == "1");
+            Assert.Equal(HttpsServerTests.Pattern(9), body1);
+            using var decoder3 = new HpackTable(4096);
+            List<HpackField> all = [.. frames.Where(f => f.Type == H2Connection.Headers).SelectMany(f => decoder3.Decode(f.Payload).Fields)];
+            List<HttpsPlain.Frame> headers = [.. frames.Where(f => f.Type == H2Connection.Headers)];
+            Assert.Equal(2, headers.Count);
+            Assert.Contains(all, f => f.Name == "x-early" && f.Value == "0");
+            Assert.Equal(HttpsServerTests.Pattern(4), frames.Where(f => f.Stream == 3 && f.Type == H2Connection.Data).SelectMany(f => f.Payload).ToArray());
+            Assert.Null(wire.Alert);
+        }
+    }
+
+    /// <summary>
+    /// 0-RTT data past the input's room: 600 pipelined early GETs sealed in records of 8,300
+    /// octets and sent once the ClientHello went (so the records reach an empty tlsc.tin
+    /// together) - the second record's plaintext does not fit the 16 KiB input whole, so its rest
+    /// waits (tlsc.pt) and comes in as the answers make room, still marked early - and an early
+    /// POST of 24 KiB, whose input grows for its body: every request answered, each flagged early.
+    /// </summary>
+    [Fact]
+    public void TakesEarlyDataPastTheInputsRoom()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new TlsTickets();
+        world.UseRealTime();
+        using HttpsConfig config = HttpsServerTests.Config(protocols: Http11, configure: world.ServerSettings(maxEarlyData: 65_536));
+        using var server = new TestServer(Early, tls: config);
+
+        byte[] session = FirstSession(server.Port, world, Http11);
+        using (var wire = new HttpsWire(server.Port, Http11, world, session, early: true))
+        {
+            wire.Flush();                                       // the ClientHello and change_cipher_spec first
+            Thread.Sleep(100);                                  // taken in before the early records come
+            // the early records sealed one by one into one send (the engine's output span holds
+            // about one record: written as Write writes, they would leave and arrive apart)
+            byte[] gets = Encoding.ASCII.GetBytes(string.Concat(Enumerable.Range(0, 600).Select(i => Get(i % 30))));
+            var records = new List<byte>();
+            for (int at = 0; at < gets.Length;)
+            {
+                long n = wire.Tls.Send(gets.AsSpan(at, Math.Min(8_300, gets.Length - at)));
+                Assert.True(n > 0, $"early data refused at {at}: {n}");
+                records.AddRange(wire.Tls.TakeOutput());
+                at += (int)n;
+            }
+
+            wire.SendRaw(records.ToArray());
+            Assert.True(wire.Pump(w => HttpsPlain.Responses(w.Plain).Count >= 600, 30_000), $"{HttpsPlain.Responses(wire.Plain).Count} of 600");
+            Assert.Equal(TlsEngine.EventResumed | TlsEngine.EventEarlyAccepted, wire.ConnectedFlags);
+            List<HttpsPlain.Response> answers = HttpsPlain.Responses(wire.Plain);
+            for (int i = 0; i < 600; i++)
+            {
+                Assert.True(answers[i].Field("X-Early") == "1", $"request {i} not flagged early");
+                Assert.Equal(HttpsServerTests.Pattern(i % 30), answers[i].Body);
+            }
+        }
+
+        byte[] again = FirstSession(server.Port, world, Http11);
+        using (var wire = new HttpsWire(server.Port, Http11, world, again, early: true))
+        {
+            byte[] body = HttpsServerTests.Pattern(24 << 10);
+            byte[] request = [.. Encoding.ASCII.GetBytes($"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: {body.Length}\r\n\r\n"), .. body];
+            Assert.Equal(request.Length, wire.Write(request, perRecord: 10_000));
+            Assert.True(wire.Pump(w => HttpsPlain.Responses(w.Plain).Count >= 1, 20_000));
+            HttpsPlain.Response r = HttpsPlain.Responses(wire.Plain)[0];
+            Assert.Equal("1", r.Field("X-Early"));
+            Assert.Equal(body, r.Body);
+        }
+    }
+
+    /// <summary>
+    /// A protocol of two octets other than "h2" (here "h3", offered by both sides) is no HTTP/2:
+    /// only ALPN's "h2" leaves the connection to HTTP/2's preface, anything else is HTTP/1.1.
+    /// </summary>
+    [Fact]
+    public void ServesHttp11UnderAnyOtherProtocol()
+    {
+        Platform.RequireLinuxX64();
+        using HttpsConfig config = HttpsServerTests.Config(protocols: ["h3", "http/1.1"]);
+        using var server = new TestServer(Early, tls: config);
+        using var wire = new HttpsWire(server.Port, ["h3"]);
+        Assert.True(wire.Handshake());
+        Assert.Equal("h3", wire.Tls.Alpn());
+        Assert.True(wire.Write(Get(6)) > 0);
+        Assert.True(wire.Pump(w => HttpsPlain.Responses(w.Plain).Count >= 1));
+        Assert.Equal(HttpsServerTests.Pattern(6), HttpsPlain.Responses(wire.Plain)[0].Body);
+    }
+
+    /// <summary>
+    /// Back-pressure across the TLS layer: 200 pipelined GETs of 64 KiB answers in one go, the
+    /// client reading nothing until all are sent - the server stops taking records while its
+    /// output is past HA_OUTPUT_HIGH (a record's plaintext waits in tlsc.pt, the records in
+    /// tlsc.tin), and every answer comes whole, in order, once the client reads.
+    /// </summary>
+    [Fact]
+    public void KeepsBackPressureAcrossRecords()
+    {
+        Platform.RequireLinuxX64();
+        using HttpsConfig config = HttpsServerTests.Config();
+        using var server = new TestServer(Early, tls: config);
+        using var wire = new HttpsWire(server.Port, Http11);
+        Assert.True(wire.Handshake());
+        string requests = string.Concat(Enumerable.Range(0, 200).Select(_ => Get(65_536)));
+        Assert.Equal(requests.Length, wire.Write(requests));
+        Thread.Sleep(200);                                           // the server fills its output and stops
+        Assert.True(wire.Pump(w => HttpsPlain.Responses(w.Plain).Count >= 200, 60_000), $"{HttpsPlain.Responses(wire.Plain).Count} of 200");
+        byte[] pattern = HttpsServerTests.Pattern(65_536);
+        Assert.All(HttpsPlain.Responses(wire.Plain), r => Assert.True(r.Body.AsSpan().SequenceEqual(pattern)));
+    }
+
+    /// <summary>
+    /// What TLS refuses ends the connection with the alert the engine chose, sent before the
+    /// close, and nothing of it reaches the handler: no protocol in common over ALPN
+    /// (no_application_protocol, RFC 7301 3.2); a record whose ciphertext was changed after the
+    /// handshake (bad_record_mac, RFC 9846 5.2); a ClientHello cut short in its length
+    /// (decode_error).
+    /// </summary>
+    [Fact]
+    [Requirement("RFC7301-3.2-p1#2")]
+    public void SendsItsAlertThenCloses()
+    {
+        Platform.RequireLinuxX64();
+        using HttpsConfig config = HttpsServerTests.Config();
+        int requests = 0;
+        using var server = new TestServer(x =>
+        {
+            Interlocked.Increment(ref requests);
+            Early(x);
+        }, tls: config);
+
+        using (var h3 = new HttpsWire(server.Port, ["h3"]))
+        {
+            Assert.False(h3.Handshake());
+            Assert.True(h3.PumpToEnd());
+            Assert.Equal(120u, h3.Alert);                            // no_application_protocol
+            Assert.True(h3.AlertFromPeer);
+        }
+
+        using (var wire = new HttpsWire(server.Port, Http11))
+        {
+            Assert.True(wire.Handshake());
+            Assert.True(wire.Tls.Send(Encoding.ASCII.GetBytes(Get(5))) > 0);
+            byte[] record = wire.Tls.TakeOutput();
+            record[^3] ^= 0x40;                                     // inside the tag
+            wire.SendRaw(record);
+            Assert.True(wire.PumpToEnd());
+            Assert.Equal(20u, wire.Alert);                           // bad_record_mac
+            Assert.True(wire.AlertFromPeer);
+            Assert.Empty(wire.Plain);
+        }
+
+        using (var cut = new HttpsWire(server.Port, Http11))
+        {
+            byte[] hello = cut.Tls.TakeOutput();
+            // the handshake message's length (octets 6-8) one less than its body: a ClientHello
+            // whose extensions overrun it
+            hello[8]--;
+            cut.SendRaw(hello);
+            Assert.True(cut.PumpToEnd());
+            Assert.Equal(50u, cut.Alert);                            // decode_error
+        }
+
+        Assert.Equal(0, Volatile.Read(ref requests));
+    }
+
+    /// <summary>
+    /// A handshake is held to the idle timeout as a request head is (slowloris): a client that
+    /// connects and says nothing, one that sends part of a record header, and one whose
+    /// ClientHello is answered but who never sends its Finished are each closed within two
+    /// windows of 400 ms; a client that completes its handshake in time is served.
+    /// </summary>
+    [Fact]
+    public void ClosesStalledHandshakes()
+    {
+        Platform.RequireLinuxX64();
+        using HttpsConfig config = HttpsServerTests.Config();
+        using var server = new TestServer(Early, idleMs: 400, tls: config);
+        var stalls = new (string Name, Action<HttpsWire> Act)[]
+        {
+            ("nothing sent", _ => { }),
+            ("part of a record header", w => w.SendRaw(w.Tls.TakeOutput().AsSpan(0, 3))),
+            ("no Finished", w => w.Flush()),
+        };
+        foreach ((string name, Action<HttpsWire> act) in stalls)
+        {
+            using var wire = new HttpsWire(server.Port, Http11);
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            act(wire);
+            Assert.True(StalledEnd(wire, 5_000), $"{name}: still open after {clock.ElapsedMilliseconds} ms");
+            Assert.True(clock.ElapsedMilliseconds < 3_000, $"{name}: closed after {clock.ElapsedMilliseconds} ms");
+        }
+
+        using var served = new HttpsWire(server.Port, Http11);
+        Assert.True(served.Handshake());
+        Assert.True(served.Write(Get(5)) > 0);
+        Assert.True(served.Pump(w => HttpsPlain.Responses(w.Plain).Count >= 1));
+    }
+
+    /// <summary>Waits for the server to end a stalled connection, sending nothing more.</summary>
+    /// <param name="wire">The connection.</param>
+    /// <param name="timeoutMs">The most it waits.</param>
+    /// <returns>Whether it ended.</returns>
+    private static bool StalledEnd(HttpsWire wire, int timeoutMs)
+    {
+        // nothing more goes: what the engine queues (its Finished after the server's flight)
+        // stays queued, so the handshake stays stalled
+        wire.AutoFlush = false;
+        return wire.PumpToEnd(timeoutMs);
+    }
+}

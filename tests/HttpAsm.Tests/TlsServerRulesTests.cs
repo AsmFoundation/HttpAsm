@@ -399,7 +399,9 @@ public sealed class TlsServerRulesTests
 
     /// <summary>
     /// The record layer's rules before any key (RFC 9846 5): change_cipher_spec before the first
-    /// ClientHello, application data in the clear, a type no document defines, an empty
+    /// ClientHello, application data in the clear, a type no document defines - refused at its
+    /// first octet, before the length its header announces (an HTTP request sent in the clear to
+    /// an HTTPS port, whose "GET /" reads as 8,239 octets, learns it at once) - an empty
     /// handshake record (unexpected_message, 5.1); a plaintext record over 2^14 octets
     /// (record_overflow); an alert record of other than two octets (decode_error: one alert to a
     /// record); two ClientHellos in one record (the first changes the read key: 5.1); and, once
@@ -417,6 +419,8 @@ public sealed class TlsServerRulesTests
             ("change_cipher_spec first", _ => TlsTestClient.Plain(20, [1]), 10),
             ("application data in the clear", _ => TlsTestClient.Plain(23, [1, 2, 3]), 10),
             ("a record of type 24", _ => TlsTestClient.Plain(24, [1]), 10),
+            ("type 24's octet alone", _ => [24], 10),
+            ("an HTTP request in the clear", _ => "GET / HTTP/1.1\r\n"u8.ToArray(), 10),
             ("an empty handshake record", _ => TlsTestClient.Plain(22, []), 10),
             ("2^14 + 1 octets in the clear", _ => TlsTestClient.Plain(22, new byte[16385]), 22),
             ("an alert of three octets", _ => TlsTestClient.Plain(21, [2, 40, 0]), 50),
@@ -506,6 +510,8 @@ public sealed class TlsServerRulesTests
             byte[] after = c3.SealData([1, 2, 3]);
             TlsServerHarness.Received r = s3.Receive(after);
             Assert.True(r.Answer == after.Length && r.Event.Kind == TlsEngine.EventNone, "after close_notify: ignored");
+            Assert.Equal(0, s3.Receive([24]).Answer);                               // an unknown type too: not
+            Assert.Equal(6, s3.Receive(TlsTestClient.Plain(24, [1])).Answer);       // refused at its first octet
             Assert.Equal(3, s3.Send([7, 8, 9]));                                    // our side is still open
             Assert.Equal(0, s3.Close());
             Assert.Equal(-1, s3.Close());
@@ -634,9 +640,10 @@ public sealed class TlsServerRulesTests
     }
 
     /// <summary>
-    /// The calls' own refusals: send and KeyUpdate before the handshake allows them; a random
-    /// source that fails (internal_error, in the clear, at the first draw); KeyUpdate asking the
-    /// peer to update too; close twice; memory under the configuration's (server_init refuses).
+    /// The calls' own refusals: send and KeyUpdate before the handshake allows them; a receive
+    /// of no octets (no whole record: 0, nothing taken); a random source that fails
+    /// (internal_error, in the clear, at the first draw); KeyUpdate asking the peer to update too;
+    /// close twice; memory under the configuration's (server_init refuses).
     /// </summary>
     [Fact]
     public unsafe void RefusesTheCallsItMust()
@@ -647,6 +654,10 @@ public sealed class TlsServerRulesTests
             Assert.Equal((0, 0u, 0u, 0u), server.Negotiated());
             Assert.Equal(-1, server.Send([1]));
             Assert.Equal(-1, server.KeyUpdate(false));
+            // no octets at all: no whole record, nothing taken, no event (the type's first-octet
+            // check needs an octet to look at)
+            TlsServerHarness.Received empty = server.Receive([]);
+            Assert.True(empty.Answer == 0 && empty.Event.Kind == TlsEngine.EventNone, $"empty input: {empty.Answer}, {empty.Event.Kind}");
         }
 
         var broken = new RandomScript { Broken = true };

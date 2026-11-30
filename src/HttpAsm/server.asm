@@ -98,8 +98,9 @@ cpu_count:
 ; -----------------------------------------------------------------------------
 ; httpasm_server *httpasm_server_create(const httpasm_server_options *options, int *error)
 ;   A server with these options, not started. NULL on failure with *error = -errno (EINVAL: no
-;   handler; ENOMEM; EMFILE/ENFILE: no descriptor for a worker's eventfd). error may be NULL.
-;   See httpasm.h for the options' defaults.
+;   handler, or a TLS configuration init has not filled - its memory 0; ENOMEM; EMFILE/ENFILE:
+;   no descriptor for a worker's eventfd). error may be NULL. See httpasm.h for the options'
+;   defaults.
 ; -----------------------------------------------------------------------------
 global httpasm_server_create:function (httpasm_server_create.end - httpasm_server_create)
 align 16
@@ -114,6 +115,14 @@ httpasm_server_create:
     jz      .fail
     cmp     qword [r12 + httpasm_server_options.handler], 0
     je      .fail
+    ; HTTPS: a configuration httpasm_tls13_server_config_init filled (it sizes a connection's
+    ; memory; each connection's httpasm_tls13_server_init checks the rest against it again)
+    mov     rcx, [r12 + httpasm_server_options.tls]
+    test    rcx, rcx
+    jz      .options_checked
+    cmp     qword [rcx + httpasm_tls13_server_config.memory], 0
+    je      .fail
+.options_checked:
     mov     edi, 1
     mov     esi, server_size
     call    calloc wrt ..plt
@@ -149,6 +158,8 @@ httpasm_server_create:
     mov     [rbx + server.limits], rax
     mov     rax, [r12 + httpasm_server_options.limits + 8]
     mov     [rbx + server.limits + 8], rax
+    mov     rax, [r12 + httpasm_server_options.tls]
+    mov     [rbx + server.tls], rax         ; kept by pointer: it outlives the server (httpasm.h)
     mov     eax, [r12 + httpasm_server_options.workers]
     test    eax, eax
     jnz     .count_set
@@ -843,6 +854,15 @@ accept_all:
     mov     [r14 + conn.fields], rax
     test    rax, rax
     jz      .free_conn
+    ; HTTPS: the connection's TLS layer (tls.asm). A configuration the engine refuses now (edited
+    ; since create checked it) or no memory: the connection closes, nothing said.
+    cmp     qword [r12 + server.tls], 0
+    je      .cleartext
+    mov     rdi, r14
+    call    ha_tls_open
+    test    eax, eax
+    jnz     .free_conn
+.cleartext:
     ; TCP_NODELAY: responses leave as soon as they are written (each flush is one whole batch).
     mov     dword [rsp + 16], 1
     mov     edi, r13d
@@ -908,7 +928,8 @@ accept_all:
     ret
 
 ; -----------------------------------------------------------------------------
-; read_ready: a connection's socket is readable (or its peer half-closed).
+; read_ready: a connection's socket is readable (or its peer half-closed). HTTPS (conn.tls): the
+; records land in tlsc.tin instead of the input, and ha_conn_drive takes them in (tls.asm).
 ;   In: rdi = conn, esi = the epoll events. Keeps rbx, rbp, r12-r15 (r13 saved here). Clobbers
 ;   the caller-saved registers.
 ; -----------------------------------------------------------------------------
@@ -920,10 +941,14 @@ read_ready:
     jnz     .drain
     test    dword [r13 + conn.flags], C_DEFERRED
     jnz     .deferred_event
+    mov     rax, [r13 + conn.tls]
+    test    rax, rax
+    jnz     .tls
     mov     rax, [r13 + conn.rlen]
     cmp     rax, [r13 + conn.rcap]
     jb      .read
     ; The input is full: the processing will make room or answer 413/431.
+.full:
     mov     rdi, r13
     call    ha_conn_drive
     jmp     .out
@@ -950,6 +975,36 @@ read_ready:
     mov     rdi, r13
     call    ha_conn_drive
     jmp     .out
+.tls:
+    ; HTTPS: into tin's room. A full tin waits for the records it holds to be taken in, which the
+    ; processing allows once it made room in the input (or answered 413/431) - as a full input.
+    mov     rdx, TLS_IN_SIZE
+    sub     rdx, [rax + tlsc.tin_len]
+    jz      .full
+    mov     edi, [r13 + conn.fd]
+    mov     rsi, [rax + tlsc.tin]
+    add     rsi, [rax + tlsc.tin_len]
+    xor     r10d, r10d
+    xor     r8d, r8d
+    xor     r9d, r9d
+    mov     eax, SYS_recvfrom
+    syscall
+    cmp     rax, -EINTR
+    je      .tls_again
+    cmp     rax, -EAGAIN
+    je      .out
+    test    rax, rax
+    jz      .eof
+    js      .close
+    mov     rcx, [r13 + conn.tls]
+    add     [rcx + tlsc.tin_len], rax
+    INPUT_PROGRESS r13, rax                 ; (a body's records count, as its octets do)
+    mov     rdi, r13
+    call    ha_conn_drive
+    jmp     .out
+.tls_again:
+    mov     rax, [r13 + conn.tls]
+    jmp     .tls
 .eof:
     ; The peer finished sending (it may have half-closed after its last request and still
     ; read the answer): whatever it sent is answered first, then the connection closes

@@ -908,6 +908,20 @@ httpasm_tls13_receive:
     mov     dword [rbx + httpasm_tls13_connection.tickets_pending], 0
     cmp     dword [rbx + httpasm_tls13_connection.state], TS_FAILED
     je      .failed
+    ; An unknown content type is refused at its first octet (5.1: unexpected_message), not once
+    ; the length its header announces is all here: a peer that does not speak TLS - an HTTP
+    ; request in the clear on an HTTPS port, whose "GET /" reads as a length of 8,239 - learns
+    ; so at once instead of waiting on octets it will never send (M2 step 5). After the peer's
+    ; close_notify every record is ignored, unknown ones too (6.1): judged below as before.
+    test    r13, r13
+    jz      .typed
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_PEER_CLOSED
+    jnz     .typed
+    movzx   eax, byte [r12]
+    sub     eax, HTTPASM_TLS_CONTENT_CHANGE_CIPHER_SPEC
+    cmp     eax, HTTPASM_TLS_CONTENT_APPLICATION_DATA - HTTPASM_TLS_CONTENT_CHANGE_CIPHER_SPEC
+    ja      .unexpected                     ; (20 to 23 are the types TLS 1.3 has)
+.typed:
     mov     rdi, r12
     mov     rsi, r13
     call    httpasm_tls_record_length
@@ -929,7 +943,8 @@ httpasm_tls13_receive:
     cmp     eax, HTTPASM_TLS_CONTENT_HANDSHAKE
     je      .plain_handshake
     cmp     eax, HTTPASM_TLS_CONTENT_APPLICATION_DATA
-    jne     .unexpected                     ; an unknown type
+    jne     .unexpected                     ; an unknown type (refused at its first octet since
+                                            ; M2 step 5: this compare is the dispatch's last word)
     ; a protected record while we read plaintext: early data the client sent before our
     ; HelloRetryRequest reached it, rejected and skipped by its outer type (4.3.10), up to the
     ; bound; any other is unexpected

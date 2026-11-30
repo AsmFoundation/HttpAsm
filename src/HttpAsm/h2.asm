@@ -1163,10 +1163,14 @@ ha_h2_process:
     pop     rbx
     ret
 ; .compact: the consumed octets leave the input (a local routine: called with rsp 8 below the
-; aligned frame, it makes no call itself).
+; aligned frame, it calls only ha_tls_consumed, a leaf that needs no alignment), the HTTPS 0-RTT
+; mark moved down with them.
 .compact:
     test    r13, r13
     jz      .compacted
+    mov     rdi, rbx
+    mov     rsi, r13
+    call    ha_tls_consumed                 ; (clobbers rax, rcx)
     mov     rdi, [rbx + conn.rbuf]
     lea     rsi, [rdi + r13]
     mov     rcx, [rbx + conn.rlen]
@@ -1600,6 +1604,23 @@ h2_headers:
     call    h2_payload                      ; rsi, ecx: without padding
     jc      .protocol_error
     mov     r15d, [r12 + h2.frame_flags]    ; END_STREAM, and H2B_* below
+    ; HTTPS: a HEADERS frame that began in 0-RTT data makes its request early (RFC 8470: the
+    ; head began in replayable data), whatever its CONTINUATIONs bring after the handshake
+    cmp     qword [rbx + conn.tls], 0
+    je      .early_known
+    push    rsi
+    push    rcx                             ; (two pushes: still aligned)
+    mov     rax, [r12 + h2.frame_payload]   ; the frame's payload, its header just before
+    sub     rax, [rbx + conn.rbuf]
+    lea     rsi, [rax - H2_FRAME_HEADER]    ; the frame's offset in the input
+    mov     rdi, rbx
+    call    ha_tls_early                    ; (clobbers rax, rcx)
+    pop     rcx
+    pop     rsi
+    test    eax, eax
+    jz      .early_known
+    or      r15d, H2B_EARLY
+.early_known:
     test    r15d, H2_FLAG_PRIORITY
     jz      .no_priority
     cmp     ecx, 5
@@ -1899,6 +1920,10 @@ h2_block_done:
     je      .expectation_failed
     test    eax, eax
     jnz     .bad_request                    ; 400, then the reset (h2_bad_request)
+    test    dword [rsp + B_FLAGS], H2B_EARLY
+    jz      .not_early
+    or      dword [r13 + h2stream.request + httpasm_request.flags], HTTPASM_REQUEST_EARLY_DATA
+.not_early:
     lea     rdi, [rsp + B_OUTPUT]
     mov     rsi, r13
     call    h2_keep_head                    ; into the stream's own memory, cookies joined

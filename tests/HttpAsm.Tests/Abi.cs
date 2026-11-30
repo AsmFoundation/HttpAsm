@@ -783,7 +783,7 @@ internal static class ServerIo
     public const uint Mixed = 3;
 }
 
-/// <summary>httpasm_server_options (httpasm.h): 64 octets; zero fields take their defaults.</summary>
+/// <summary>httpasm_server_options (httpasm.h): 72 octets; zero fields take their defaults.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal struct ServerOptions
 {
@@ -819,6 +819,10 @@ internal struct ServerOptions
 
     /// <summary>Reserved.</summary>
     public uint Reserved;
+
+    /// <summary>HTTPS (M2 step 5): const httpasm_tls13_server_config * - every connection TLS 1.3
+    /// under it (initialized, outliving the server); 0 for cleartext.</summary>
+    public nint Tls;
 }
 
 /// <summary>The constants of httpasm.h that the tests use.</summary>
@@ -962,6 +966,10 @@ internal static class Abi
 
     /// <summary>HTTPASM_REQUEST_CLOSE.</summary>
     public const uint RequestClose = 0x0080;
+
+    /// <summary>HTTPASM_REQUEST_EARLY_DATA (HTTPS, M2 step 5): the head began in TLS 0-RTT data,
+    /// which an attacker may replay - the handler's to refuse (425) or act on.</summary>
+    public const uint RequestEarlyData = 0x0100;
 
     /// <summary>The HTTPASM_METHOD_* ids, by method.</summary>
     public static readonly IReadOnlyDictionary<string, int> Methods = new Dictionary<string, int>

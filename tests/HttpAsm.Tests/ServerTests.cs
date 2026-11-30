@@ -21,7 +21,7 @@ public sealed class ServerTests
     public void OptionsMatchTheLibrary()
     {
         Platform.RequireLinuxX64();
-        Assert.Equal(64, Unsafe.SizeOf<ServerOptions>());
+        Assert.Equal(72, Unsafe.SizeOf<ServerOptions>());
         Assert.Equal((uint)Unsafe.SizeOf<ServerOptions>(), Native.StructSize(7));
     }
 

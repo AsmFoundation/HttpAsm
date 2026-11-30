@@ -20,12 +20,25 @@
 ;
 ; Not thread-safe: one thread at a time per client. Timeouts (SO_RCVTIMEO, SO_SNDTIMEO) bound
 ; the connect and every read and write.
+;
+; HTTPS (M2 step 5, httpasm_client_connect_tls): the same client over TLS 1.3, the handshake
+; completed before the connect returns. Only the socket's side changes, as in the server's
+; tls.asm: requests are sealed into records and sent as they are sealed (ct_write, blocking
+; under SO_SNDTIMEO), records read land in the TLS block's tin and their plaintext is copied
+; into the input (ct_receive, in client_receive's place), so the response parser, the chunked
+; decoder and every pointer rule above stay as they are. The idle check before a send reads
+; records instead of peeking at octets: NewSessionTicket and KeyUpdate may come while idle
+; (the newest ticket is saved as a session, httpasm_client_session), application data may not
+; (-EPROTO), and close_notify or a FIN is the server closing (-ECONNRESET). A FIN without
+; close_notify ends a body delimited by the close as a truncation (-ECONNRESET: RFC 9112 9.8),
+; never as its end. Closing sends close_notify first (RFC 9846 6.1), best effort.
 ; =============================================================================
 default rel
 %include "httpasm.inc"
 %include "internal/driver.inc"
 
 extern ha_method_lookup
+extern httpasm_tls13_alpn                ; (the rest of the engine's: httpasm.inc)
 
 SYS_connect         equ 42
 SYS_sendmsg         equ 46
@@ -71,6 +84,12 @@ struc client
     .fd:                resd 1
     .open:              resd 1  ; 1 while the connection may carry another request
     .chunked:           resb httpasm_h1_chunked_size
+    .tls:               resq 1  ; HTTPS: the TLS block (driver.inc's struc tlsc: the engine, then
+                                ; its memory, then tin; tout unused - records leave as sealed),
+                                ; or 0 on a cleartext client
+    .session:           resq 1  ; the newest session the server's tickets gave (malloc'd, exactly
+                                ; .session_length octets; a secret: wiped before it is freed)
+    .session_length:    resq 1
 endstruc
 
 section .text
@@ -105,6 +124,9 @@ CC_FRAME    equ 40      ; five pushes + 40: aligned for the calls
 
 global httpasm_client_connect:function (httpasm_client_connect.end - httpasm_client_connect)
 align 16
+client_connect:                             ; (the library's own calls - httpasm_client_connect_tls -
+                                            ;  not through the PLT; before the global label, so
+                                            ;  the local labels below stay httpasm_client_connect's)
 httpasm_client_connect:
     push    rbx
     push    r12
@@ -290,12 +312,31 @@ httpasm_client_connect:
     ret
 .end:
 
-; free_client: closes the socket if it is open and frees the client's memory.
+; free_client: closes the socket if it is open and frees the client's memory. HTTPS: an open
+;   connection says close_notify first (client_hangup), then the engine's secrets are wiped
+;   (httpasm_tls13_wipe) and its block freed, and the saved session - a secret too - is zeroed
+;   before it is freed.
 ;   In: rdi = client. Clobbers every caller-saved register.
 align 16
 free_client:
     push    rbx
     mov     rbx, rdi
+    cmp     qword [rbx + client.tls], 0
+    je      .socket
+    call    client_hangup                   ; close_notify (best effort) and the close
+    mov     rdi, [rbx + client.tls]
+    call    httpasm_tls13_wipe
+    mov     rdi, [rbx + client.tls]
+    call    free wrt ..plt
+    mov     rdi, [rbx + client.session]
+    test    rdi, rdi
+    jz      .socket
+    mov     rcx, [rbx + client.session_length]
+    xor     eax, eax
+    rep     stosb                           ; the resumption secret gone before free sees it
+    mov     rdi, [rbx + client.session]
+    call    free wrt ..plt
+.socket:
     mov     edi, [rbx + client.fd]
     test    edi, edi
     js      .closed
@@ -330,10 +371,14 @@ httpasm_client_close:
 
 ; -----------------------------------------------------------------------------
 ; client_hangup: the connection carries no more requests: the socket closes (the input stays,
-; so the last response remains readable). In: rbx = client. Clobbers rax, rcx, rdi, r11.
+; so the last response remains readable). HTTPS: ct_hangup instead (its tail call), which says
+; close_notify before the close. In: rbx = client. Clobbers every caller-saved register (the
+; cleartext path only rax, rcx, rdi, r11; no caller keeps another across it).
 ; -----------------------------------------------------------------------------
 align 16
 client_hangup:
+    cmp     qword [rbx + client.tls], 0
+    jne     ct_hangup
     mov     dword [rbx + client.open], 0
     mov     edi, [rbx + client.fd]
     test    edi, edi
@@ -348,9 +393,13 @@ client_hangup:
 ; client_receive: reads what the socket has into the input, growing it when full.
 ;   In: rbx = client. Out: rax = octets read (> 0), 0 at the end of the stream, or -errno
 ;   (-ETIMEDOUT when the read timed out). Clobbers every caller-saved register.
+;   HTTPS: ct_receive instead (its tail call), to the same contract over records: plaintext
+;   octets, 0 only at the server's close_notify, a FIN without it -ECONNRESET.
 ; -----------------------------------------------------------------------------
 align 16
 client_receive:
+    cmp     qword [rbx + client.tls], 0
+    jne     ct_receive
     sub     rsp, 8
     mov     rax, [rbx + client.rlen]
     cmp     rax, [rbx + client.rcap]
@@ -461,7 +510,15 @@ httpasm_client_send:
     ; them as this request's response (-EPROTO; RFC9112-9.2-3#2). A server that closed the idle
     ; connection shows here as well, before this request goes out: -ECONNRESET then tells the
     ; caller it was never sent, so retrying it on a new connection is safe. One non-blocking
-    ; peek; the usual answer is EAGAIN.
+    ; peek; the usual answer is EAGAIN. HTTPS: the records read instead (ct_idle), which the
+    ; server may send while idle - tickets, KeyUpdates - with the same answers for the rest.
+    cmp     qword [rbx + client.tls], 0
+    je      .peek
+    call    ct_idle
+    test    rax, rax
+    jz      .quiet
+    jmp     .broken                         ; -EPROTO, -ECONNRESET, an I/O or TLS failure
+.peek:
     mov     edi, [rbx + client.fd]
     lea     rsi, [rsp + S_PEEK]
     mov     edx, 1
@@ -521,6 +578,9 @@ httpasm_client_send:
     mov     [rbx + client.wbuf], rax
     jmp     .write_head
 .head_written:
+    ; HTTPS: head and body sealed into records and sent as they are sealed (ct_write)
+    cmp     qword [rbx + client.tls], 0
+    jne     .tls_send
     ; Head and body in one sendmsg (MSG_NOSIGNAL: a vanished server is an error, not SIGPIPE).
     mov     rcx, [rbx + client.wbuf]
     mov     [rsp + S_IOV], rcx
@@ -564,6 +624,17 @@ httpasm_client_send:
     add     [rsp + S_IOV], rax
     sub     [rsp + S_IOV + 8], rax
     jmp     .send
+.tls_send:
+    mov     rsi, rax                        ; the head's octets
+    mov     rdi, [rbx + client.wbuf]
+    call    ct_write
+    test    rax, rax
+    js      .io_error_rax
+    mov     rdi, r13                        ; the body (none: ct_write sends nothing)
+    mov     rsi, r14
+    call    ct_write
+    test    rax, rax
+    js      .io_error_rax
 .sent:
 
     ; The response head; interim (1xx) responses are dropped (RFC 9110 15.2).
@@ -913,3 +984,691 @@ httpasm_client_send:
     pop     rbx
     ret
 .end:
+
+; =============================================================================
+; HTTPS (M2 step 5): the client's TLS layer. The routines below keep rbx = the client and, where
+; they say so, r12 = its TLS block (struc tlsc, driver.inc: the engine's connection first, its
+; memory after the header, tin after the memory).
+; =============================================================================
+
+; -----------------------------------------------------------------------------
+; httpasm_client *httpasm_client_connect_tls(uint32_t address, uint16_t port,
+;     uint32_t timeout_ms, const httpasm_tls13_client_config *config,
+;     const httpasm_tls13_client_options *options, int *error)
+;   httpasm_client_connect, then a TLS 1.3 handshake under config (httpasm_tls13_client_config_init
+;   filled it, its memory set; kept by pointer: it outlives the client) and options (server_name,
+;   a session to resume, ECH; read during the call; NULL: none), complete before it returns, each
+;   read and write bounded by timeout_ms. A session the engine cannot offer (expired, got under
+;   another name: client_init's -2) is dropped and the handshake goes on in full. The protocol
+;   must be this client's: none chosen, or "http/1.1"; another (the configuration offered it)
+;   closes the connection with close_notify and -EPROTO. NULL on failure with *error (error may
+;   be NULL): -EINVAL (no configuration, one init did not fill, options the engine refuses, 0-RTT
+;   asked for - this client completes the handshake before its first request - or the random
+;   source failed), -ENOMEM, the connect's -errno, -ETIMEDOUT, -ECONNRESET (the server closed
+;   during the handshake), -EPROTO, or the TLS failure, -(HTTPASM_ERROR_TLS_ALERT + alert
+;   [+ HTTPASM_ERROR_TLS_PEER]), our alert sent first.
+; -----------------------------------------------------------------------------
+CT_OPTIONS  equ 0       ; the options without their session (64): the start that drops it
+CT_NAME     equ 64      ; httpasm_tls13_alpn's answer: the protocol's name
+CT_BLOCK    equ 72      ; posix_memalign's answer; before it, the connect's error
+CT_FRAME    equ 88      ; six pushes + 88 + the return address: aligned
+
+global httpasm_client_connect_tls:function (httpasm_client_connect_tls.end - httpasm_client_connect_tls)
+align 16
+httpasm_client_connect_tls:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, CT_FRAME
+    mov     r13, rcx                        ; config
+    mov     r14, r8                         ; options
+    mov     r15, r9                         ; error
+    mov     ebp, -EINVAL
+    ; what the engine would refuse later is refused before a socket is opened
+    test    r13, r13
+    jz      .fail
+    cmp     qword [r13 + httpasm_tls13_client_config.memory], 0
+    je      .fail                           ; init never filled it
+    test    r14, r14
+    jz      .connect
+    test    dword [r14 + httpasm_tls13_client_options.flags], HTTPASM_TLS_RESUME_EARLY_DATA
+    jnz     .fail                           ; 0-RTT would need a request before the handshake ends
+.connect:
+    lea     rcx, [rsp + CT_BLOCK]           ; (edi, esi, edx: the caller's address, port, timeout)
+    call    client_connect
+    test    rax, rax
+    jz      .connect_failed
+    mov     rbx, rax
+    ; the TLS block, zeroed through its header (a refused start writes nothing: the wipe below
+    ; then meets zeros, never garbage)
+    mov     rdx, [r13 + httpasm_tls13_client_config.memory]
+    add     rdx, TLSC_SIZE + TLS_IN_SIZE
+    lea     rdi, [rsp + CT_BLOCK]
+    mov     esi, TLS_ALIGN
+    call    posix_memalign wrt ..plt
+    test    eax, eax
+    jnz     .no_memory
+    mov     r12, [rsp + CT_BLOCK]
+    mov     rdi, r12
+    xor     eax, eax
+    mov     ecx, tlsc_size / 8
+    rep     stosq
+    mov     rax, [r13 + httpasm_tls13_client_config.memory]
+    lea     rax, [r12 + TLSC_SIZE + rax]
+    mov     [r12 + tlsc.tin], rax
+    mov     rdi, r12
+    mov     rsi, r13
+    lea     rdx, [r12 + TLSC_SIZE]
+    mov     rcx, [r13 + httpasm_tls13_client_config.memory]
+    mov     r8, r14
+    call    httpasm_tls13_client_init
+    cmp     eax, -2
+    jne     .started
+    ; a session the engine cannot offer: started again without it (a full handshake)
+    lea     rdi, [rsp + CT_OPTIONS]
+    mov     rsi, r14
+    mov     ecx, httpasm_tls13_client_options_size
+    rep     movsb
+    xor     eax, eax
+    mov     [rsp + CT_OPTIONS + httpasm_tls13_client_options.session], rax
+    mov     [rsp + CT_OPTIONS + httpasm_tls13_client_options.session_length], rax
+    mov     rdi, r12
+    mov     rsi, r13
+    lea     rdx, [r12 + TLSC_SIZE]
+    mov     rcx, [r13 + httpasm_tls13_client_config.memory]
+    lea     r8, [rsp + CT_OPTIONS]
+    call    httpasm_tls13_client_init
+.started:
+    test    eax, eax
+    jnz     .refused                        ; -1, -3 (-2 needs a session: there is none now)
+    mov     [rbx + client.tls], r12         ; (freed with the client from here on)
+.handshake:
+    xor     esi, esi
+    call    ct_flush                        ; our flight: the hello first, then each answer
+    test    rax, rax
+    js      .io_failed
+    call    ct_record
+    cmp     eax, HTTPASM_TLS_EVENT_CONNECTED
+    je      .connected
+    cmp     eax, -2
+    je      .tls_failed
+    cmp     eax, -1
+    jne     .handshake                      ; a message taken: the next record
+.read:
+    ; a wait for more (tin's room holds a record whole: the engine refuses a longer one at its
+    ; header, so a partial record never fills tin)
+    mov     edi, [rbx + client.fd]
+    mov     rsi, [r12 + tlsc.tin]
+    add     rsi, [r12 + tlsc.tin_len]
+    mov     rdx, TLS_IN_SIZE
+    sub     rdx, [r12 + tlsc.tin_len]
+    xor     r10d, r10d
+    xor     r8d, r8d
+    xor     r9d, r9d
+    mov     eax, SYS_recvfrom
+    syscall
+    cmp     rax, -EINTR
+    je      .read
+    cmp     rax, -EAGAIN
+    je      .timed_out                      ; SO_RCVTIMEO passed
+    test    rax, rax
+    js      .io_failed
+    jz      .closed
+    add     [r12 + tlsc.tin_len], rax
+    jmp     .handshake
+.connected:
+    xor     esi, esi
+    call    ct_flush                        ; our Finished (with our certificate, when asked)
+    test    rax, rax
+    js      .io_failed
+    ; the protocol: none, or http/1.1 - nothing else is this client's to speak (records that
+    ; came after the server's Finished stay in tin for the first request's idle check)
+    mov     rdi, r12
+    lea     rsi, [rsp + CT_NAME]
+    call    httpasm_tls13_alpn
+    test    rax, rax
+    jz      .done
+    cmp     rax, 8
+    jne     .not_http11
+    mov     rcx, [rsp + CT_NAME]
+    mov     rdx, 'http/1.1'
+    cmp     [rcx], rdx
+    je      .done
+.not_http11:
+    mov     ebp, -EPROTO
+    jmp     .free_client                    ; (its close says close_notify)
+.done:
+    mov     rax, rbx
+    jmp     .out
+.refused:
+    mov     rdi, r12
+    call    httpasm_tls13_wipe              ; a start whose draw failed wrote the connection
+    mov     rdi, r12
+    call    free wrt ..plt
+    mov     ebp, -EINVAL
+    jmp     .free_client
+.tls_failed:
+    mov     rbp, rdx                        ; the failure's code
+    mov     esi, MSG_DONTWAIT
+    call    ct_flush                        ; our alert, if ours, before the close
+    jmp     .free_client
+.timed_out:
+    mov     ebp, -ETIMEDOUT
+    jmp     .free_client
+.closed:
+    mov     ebp, -ECONNRESET
+    jmp     .free_client
+.io_failed:
+    mov     rbp, rax
+    jmp     .free_client
+.no_memory:
+    mov     ebp, -ENOMEM
+.free_client:
+    mov     rdi, rbx
+    call    free_client
+    jmp     .fail
+.connect_failed:
+    mov     ebp, [rsp + CT_BLOCK]
+.fail:
+    test    r15, r15
+    jz      .null
+    mov     [r15], ebp
+.null:
+    xor     eax, eax
+.out:
+    add     rsp, CT_FRAME
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; const httpasm_tls13_connection *httpasm_client_tls(const httpasm_client *client)
+;   The client's TLS state, or NULL (a cleartext client, or none): for the caller to read what
+;   the handshake established - the server's certificates (httpasm_tls13_peer_certificates;
+;   whether to trust them is the caller's until M3), the protocol, the suite, whether it resumed.
+;   Read only (sending or receiving through it breaks the client's records); valid until
+;   httpasm_client_close, the handshake's results also after the connection closed.
+; -----------------------------------------------------------------------------
+global httpasm_client_tls:function (httpasm_client_tls.end - httpasm_client_tls)
+align 16
+httpasm_client_tls:
+    xor     eax, eax
+    test    rdi, rdi
+    jz      .out
+    mov     rax, [rdi + client.tls]
+.out:
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; int64_t httpasm_client_session(const httpasm_client *client, uint8_t *session,
+;                                size_t capacity)
+;   The newest session the server's NewSessionTickets gave this connection, saved as each came
+;   (httpasm_tls13_session_save's octets: the next connect's options.session): the octets
+;   copied; 0 when there is none (none came yet - tickets follow the handshake, with or before
+;   the first response - or never: a configuration without a clock saves none, a cleartext or
+;   NULL client has none); or -(the octets needed) when capacity is too small, nothing copied
+;   (session may be NULL then). A session holds the resumption secret: keep it as one.
+; -----------------------------------------------------------------------------
+global httpasm_client_session:function (httpasm_client_session.end - httpasm_client_session)
+align 16
+httpasm_client_session:
+    xor     eax, eax
+    test    rdi, rdi
+    jz      .out
+    mov     rcx, [rdi + client.session_length]
+    test    rcx, rcx
+    jz      .out                            ; none
+    mov     rax, rcx
+    neg     rax
+    cmp     rdx, rcx
+    jb      .out                            ; too small: minus what it needs
+    mov     rax, rcx
+    mov     r8, rdi
+    mov     rdi, rsi
+    mov     rsi, [r8 + client.session]
+    rep     movsb
+.out:
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ct_record: the next whole record in tin, through the engine (httpasm_tls13_receive opens it in
+;   place). Only with the last record's plaintext all copied (tlsc.pt_len 0): taking the next may
+;   move tin's octets, which that plaintext lies in.
+;   In: rbx = client, r12 = its tlsc; called with rsp 16-aligned. Out: eax = the event's kind
+;   (DATA: tlsc.pt and pt_len set; CLOSED: TC_PEER_CLOSED set; TICKET: the newest of the
+;   record's tickets saved as the client's session), -1 when tin holds no whole record (the
+;   partial one moved to tin's start), or -2 when the connection failed (TC_FAILED set, our
+;   alert - when it is ours - queued; rdx = the error code, -(HTTPASM_ERROR_TLS_ALERT + alert
+;   [+ HTTPASM_ERROR_TLS_PEER])). Clobbers every caller-saved register.
+; -----------------------------------------------------------------------------
+align 16
+ct_record:
+    sub     rsp, 40                         ; [rsp] the event (32): 8 + 40, aligned for the calls
+    mov     rsi, [r12 + tlsc.tin]
+    mov     rax, [r12 + tlsc.tin_off]
+    mov     rdx, [r12 + tlsc.tin_len]
+    sub     rdx, rax                        ; the octets not taken yet
+    jz      .empty
+    add     rsi, rax
+    mov     rdi, r12                        ; the engine's connection: the block's start
+    mov     rcx, rsp
+    call    httpasm_tls13_receive
+    test    rax, rax
+    jz      .partial
+    js      .failed
+    add     [r12 + tlsc.tin_off], rax
+    mov     eax, [rsp + httpasm_tls13_event.kind]
+    cmp     eax, HTTPASM_TLS_EVENT_DATA
+    je      .data
+    cmp     eax, HTTPASM_TLS_EVENT_CLOSED
+    je      .closed
+    cmp     eax, HTTPASM_TLS_EVENT_TICKET
+    jne     .out                            ; NONE, CONNECTED, AUTHENTICATED: as they are
+    ; the newest of the record's tickets: the engine's only until its next call, so saved now
+    mov     rsi, [rsp + httpasm_tls13_event.length]
+    dec     rsi
+    call    ct_save_session
+    mov     eax, HTTPASM_TLS_EVENT_TICKET
+    jmp     .out
+.data:
+    mov     rcx, [rsp + httpasm_tls13_event.data]
+    mov     [r12 + tlsc.pt], rcx
+    mov     rcx, [rsp + httpasm_tls13_event.length]
+    mov     [r12 + tlsc.pt_len], rcx
+    jmp     .out
+.closed:
+    or      dword [r12 + tlsc.flags], TC_PEER_CLOSED
+    jmp     .out
+.failed:
+    or      dword [r12 + tlsc.flags], TC_FAILED
+    mov     edx, [rsp + httpasm_tls13_event.alert]
+    add     edx, HTTPASM_ERROR_TLS_ALERT
+    lea     ecx, [rdx + HTTPASM_ERROR_TLS_PEER]
+    test    dword [rsp + httpasm_tls13_event.flags], HTTPASM_TLS_EVENT_PEER
+    cmovnz  edx, ecx                        ; the server's alert: it refused something of ours
+    neg     edx
+    movsxd  rdx, edx
+    mov     eax, -2
+    jmp     .out
+.partial:
+    ; no whole record: the records before it leave tin, its octets move to tin's start
+    mov     rdi, [r12 + tlsc.tin]
+    mov     rax, [r12 + tlsc.tin_off]
+    mov     rcx, [r12 + tlsc.tin_len]
+    sub     rcx, rax
+    mov     [r12 + tlsc.tin_len], rcx
+    mov     qword [r12 + tlsc.tin_off], 0
+    test    rax, rax
+    jz      .moved                          ; at the start already
+    lea     rsi, [rdi + rax]
+    rep     movsb                           ; (forward: the destination is below the source)
+.moved:
+    mov     eax, -1
+    jmp     .out
+.empty:
+    mov     qword [r12 + tlsc.tin_off], 0   ; all taken: tin starts over
+    mov     qword [r12 + tlsc.tin_len], 0
+    mov     eax, -1
+.out:
+    add     rsp, 40
+    ret
+
+; -----------------------------------------------------------------------------
+; ct_save_session: a ticket of the last record's saved as the client's session
+;   (httpasm_tls13_session_save, asked first for its length): the newest replaces the one before,
+;   which is zeroed before it is freed (a secret). Memory it cannot get keeps the one before.
+;   In: rbx = client, r12 = its tlsc, rsi = the ticket's index (one a TICKET event counted).
+;   Called with rsp 16-aligned. Clobbers every caller-saved register.
+; -----------------------------------------------------------------------------
+align 16
+ct_save_session:
+    push    r13
+    push    r14
+    push    r15                             ; three pushes: aligned for the calls
+    mov     r13, rsi
+    mov     rdi, r12
+    xor     edx, edx
+    xor     ecx, ecx
+    call    httpasm_tls13_session_save      ; -(the octets it needs), for a ticket counted
+    neg     rax
+    mov     r14, rax
+    mov     rdi, rax
+    call    malloc wrt ..plt
+    test    rax, rax
+    jz      .out                            ; no memory: the session before stays
+    mov     r15, rax
+    mov     rdi, r12
+    mov     rsi, r13
+    mov     rdx, r15
+    mov     rcx, r14
+    call    httpasm_tls13_session_save      ; the r14 octets the first call named
+    mov     rdi, [rbx + client.session]
+    test    rdi, rdi
+    jz      .keep
+    mov     rcx, [rbx + client.session_length]
+    xor     eax, eax
+    rep     stosb                           ; the one before: zeroed, then freed
+    mov     rdi, [rbx + client.session]
+    call    free wrt ..plt
+.keep:
+    mov     [rbx + client.session], r15
+    mov     [rbx + client.session_length], r14
+.out:
+    pop     r15
+    pop     r14
+    pop     r13
+    ret
+
+; -----------------------------------------------------------------------------
+; ct_flush: the engine's output to the socket (sendto, MSG_NOSIGNAL: a vanished server is an
+;   error code, not SIGPIPE), each part sent taken off it (httpasm_tls13_output_done), until it
+;   is empty.
+;   In: rbx = client, r12 = its tlsc, esi = 0 (wait as SO_SNDTIMEO allows) or MSG_DONTWAIT (send
+;   what fits now: the best effort of an alert or a close). Called with rsp 16-aligned.
+;   Out: rax = 0 when all of it went; -ETIMEDOUT (waiting: the timeout passed); -EAGAIN (not
+;   waiting: the socket is full, the rest stays queued); the socket's -errno.
+;   Clobbers every caller-saved register.
+; -----------------------------------------------------------------------------
+align 16
+ct_flush:
+    push    r13
+    sub     rsp, 16                         ; [rsp] the output's address; one push + 16: aligned
+    mov     r13d, esi
+.more:
+    mov     rdi, r12
+    mov     rsi, rsp
+    call    httpasm_tls13_output
+    test    rax, rax
+    jz      .out                            ; empty (rax 0)
+    mov     edi, [rbx + client.fd]
+    mov     rsi, [rsp]
+    mov     rdx, rax
+    mov     r10d, r13d
+    or      r10d, MSG_NOSIGNAL
+    xor     r8d, r8d
+    xor     r9d, r9d
+    mov     eax, SYS_sendto
+    syscall
+    cmp     rax, -EINTR
+    je      .more
+    test    rax, rax
+    js      .error
+    mov     rdi, r12
+    mov     rsi, rax
+    call    httpasm_tls13_output_done
+    jmp     .more
+.error:
+    cmp     rax, -EAGAIN
+    jne     .out
+    test    r13d, r13d
+    jnz     .out                            ; not waiting: -EAGAIN as it is
+    mov     rax, -ETIMEDOUT                 ; waiting: SO_SNDTIMEO passed
+.out:
+    add     rsp, 16
+    pop     r13
+    ret
+
+; -----------------------------------------------------------------------------
+; ct_write: plaintext sealed into records (httpasm_tls13_send takes what the output holds) and
+;   sent as they are sealed (ct_flush, waiting), until all of it went.
+;   In: rbx = client, rdi = the data, rsi = its octets (0: nothing). Called with rsp 16-aligned.
+;   Out: rax = 0, or ct_flush's -errno; -ENOTCONN when the engine takes no more data (after a
+;   failure or our close_notify - which close the client first: httpasm_client_send never meets
+;   it). Clobbers every caller-saved register.
+; -----------------------------------------------------------------------------
+align 16
+ct_write:
+    push    r12
+    push    r13
+    push    r14                             ; three pushes: aligned for the calls
+    mov     r12, [rbx + client.tls]
+    mov     r13, rdi
+    mov     r14, rsi
+.more:
+    xor     eax, eax
+    test    r14, r14
+    jz      .out                            ; all of it went
+    mov     rdi, r12
+    mov     rsi, r13
+    mov     rdx, r14
+    call    httpasm_tls13_send              ; the octets it took (0: the output is full)
+    test    rax, rax
+    js      .refused
+    add     r13, rax
+    sub     r14, rax
+    xor     esi, esi
+    call    ct_flush
+    test    rax, rax
+    jz      .more
+    jmp     .out
+.refused:
+    mov     rax, -ENOTCONN
+.out:
+    pop     r14
+    pop     r13
+    pop     r12
+    ret
+
+; -----------------------------------------------------------------------------
+; ct_receive: client_receive over TLS (its tail call, the same contract): the plaintext of the
+;   next record that holds some, copied into the input, which grows to hold it all (to twice its
+;   size, or what it needs: a record's plaintext is 16 KiB at most); records without plaintext
+;   (tickets, KeyUpdates, a post-handshake CertificateRequest) taken on the way, and what the
+;   engine queues for them sent; a read that waits (SO_RCVTIMEO) when tin holds no whole record.
+;   In: rbx = client; called with rsp 8 below 16-aligned (client_receive's entry).
+;   Out: rax = octets copied (> 0); 0 at the server's close_notify; -ECONNRESET at a FIN without
+;   it (an incomplete close, RFC 9112 9.8: a body delimited by the close is never whole without
+;   close_notify, and nothing else ends at a FIN); -ETIMEDOUT; -ENOMEM; the socket's -errno; or
+;   the TLS failure's code (our alert sent first, best effort). Clobbers every caller-saved
+;   register.
+; -----------------------------------------------------------------------------
+align 16
+ct_receive:
+    push    r12
+    push    r13
+    sub     rsp, 8                          ; two pushes + 8: aligned for the calls
+    mov     r12, [rbx + client.tls]
+.again:
+    mov     r13, [r12 + tlsc.pt_len]
+    test    r13, r13
+    jnz     .copy
+    test    dword [r12 + tlsc.flags], TC_PEER_CLOSED
+    jnz     .end                            ; nothing is read after close_notify (RFC 9846 6.1)
+    call    ct_record
+    cmp     eax, -1
+    je      .read
+    cmp     eax, -2
+    je      .failed
+    cmp     eax, HTTPASM_TLS_EVENT_CLOSED
+    je      .end
+    cmp     eax, HTTPASM_TLS_EVENT_DATA
+    je      .again                          ; its plaintext copied next (an empty one: the next)
+    ; a record without plaintext: whatever the engine queued for it goes now (a post-handshake
+    ; Certificate the server waits for; a KeyUpdate's answer waits for our next data anyway)
+    xor     esi, esi
+    call    ct_flush
+    test    rax, rax
+    js      .out
+    jmp     .again
+.copy:
+    mov     rax, [rbx + client.rlen]
+    add     rax, r13                        ; the room it all needs
+    cmp     rax, [rbx + client.rcap]
+    jbe     .room
+    mov     rsi, [rbx + client.rcap]
+    shl     rsi, 1
+    cmp     rsi, rax
+    cmovb   rsi, rax
+    mov     [rsp], rsi                      ; (the new capacity, kept across the call)
+    mov     rdi, [rbx + client.rbuf]
+    call    realloc wrt ..plt
+    test    rax, rax
+    jz      .no_memory
+    mov     [rbx + client.rbuf], rax
+    mov     rsi, [rsp]
+    mov     [rbx + client.rcap], rsi
+.room:
+    mov     rdi, [rbx + client.rbuf]
+    add     rdi, [rbx + client.rlen]
+    mov     rsi, [r12 + tlsc.pt]
+    mov     rcx, r13
+    rep     movsb
+    add     [rbx + client.rlen], r13
+    mov     qword [r12 + tlsc.pt_len], 0
+    mov     rax, r13
+    jmp     .out
+.read:
+    ; a wait for more (tin's room holds a record whole: the engine refuses a longer one at its
+    ; header, so a partial record never fills tin)
+    mov     edi, [rbx + client.fd]
+    mov     rsi, [r12 + tlsc.tin]
+    add     rsi, [r12 + tlsc.tin_len]
+    mov     rdx, TLS_IN_SIZE
+    sub     rdx, [r12 + tlsc.tin_len]
+    xor     r10d, r10d
+    xor     r8d, r8d
+    xor     r9d, r9d
+    mov     eax, SYS_recvfrom
+    syscall
+    cmp     rax, -EINTR
+    je      .read
+    cmp     rax, -EAGAIN
+    je      .timed_out                      ; SO_RCVTIMEO passed
+    test    rax, rax
+    js      .out
+    jz      .truncated
+    add     [r12 + tlsc.tin_len], rax
+    jmp     .again
+.end:
+    xor     eax, eax
+    jmp     .out
+.truncated:
+    mov     rax, -ECONNRESET
+    jmp     .out
+.timed_out:
+    mov     rax, -ETIMEDOUT
+    jmp     .out
+.no_memory:
+    mov     rax, -ENOMEM
+    jmp     .out
+.failed:
+    mov     r13, rdx
+    mov     esi, MSG_DONTWAIT
+    call    ct_flush                        ; our alert, if ours (best effort)
+    mov     rax, r13
+.out:
+    add     rsp, 8
+    pop     r13
+    pop     r12
+    ret
+
+; -----------------------------------------------------------------------------
+; ct_idle: httpasm_client_send's idle check over TLS: the records already in tin, then what one
+;   read that does not wait brings. NewSessionTicket (the session saved) and KeyUpdate are the
+;   server's to send while the connection is idle; application data is not (-EPROTO: it answers
+;   no request, RFC 9112 9.2); close_notify or a FIN is the server closing (-ECONNRESET: nothing
+;   was sent, so the request may go on a new connection).
+;   In: rbx = client (open); called with rsp 16-aligned. Out: rax = 0 (quiet: send), or the
+;   error to close with: -EPROTO, -ECONNRESET, the socket's -errno, or the TLS failure's code
+;   (our alert sent first, best effort). Clobbers every caller-saved register.
+; -----------------------------------------------------------------------------
+align 16
+ct_idle:
+    push    r12
+    push    r13
+    sub     rsp, 8                          ; two pushes + 8: aligned for the calls
+    mov     r12, [rbx + client.tls]
+.record:
+    call    ct_record
+    cmp     eax, -1
+    je      .read
+    cmp     eax, -2
+    je      .failed
+    cmp     eax, HTTPASM_TLS_EVENT_DATA
+    je      .unasked
+    cmp     eax, HTTPASM_TLS_EVENT_CLOSED
+    je      .reset
+    xor     esi, esi
+    call    ct_flush                        ; what the engine queued for it, if anything
+    test    rax, rax
+    js      .out
+    jmp     .record                         ; a ticket, a KeyUpdate: taken, quietly
+.read:
+    mov     edi, [rbx + client.fd]
+    mov     rsi, [r12 + tlsc.tin]
+    add     rsi, [r12 + tlsc.tin_len]
+    mov     rdx, TLS_IN_SIZE
+    sub     rdx, [r12 + tlsc.tin_len]
+    mov     r10d, MSG_DONTWAIT
+    xor     r8d, r8d
+    xor     r9d, r9d
+    mov     eax, SYS_recvfrom
+    syscall
+    cmp     rax, -EAGAIN
+    je      .quiet                          ; the usual answer
+    cmp     rax, -EINTR
+    je      .quiet                          ; a signal: nothing learned, as the cleartext peek
+    test    rax, rax
+    js      .out                            ; a socket error
+    jz      .reset                          ; the server closed (close_notify or not)
+    add     [r12 + tlsc.tin_len], rax
+    jmp     .record
+.quiet:
+    xor     eax, eax
+    jmp     .out
+.unasked:
+    mov     qword [r12 + tlsc.pt_len], 0    ; never read as a response
+    mov     rax, -EPROTO
+    jmp     .out
+.reset:
+    mov     rax, -ECONNRESET
+    jmp     .out
+.failed:
+    mov     r13, rdx
+    mov     esi, MSG_DONTWAIT
+    call    ct_flush                        ; our alert, if ours (best effort)
+    mov     rax, r13
+.out:
+    add     rsp, 8
+    pop     r13
+    pop     r12
+    ret
+
+; -----------------------------------------------------------------------------
+; ct_hangup: client_hangup over TLS (its tail call): no more requests; close_notify queued
+;   (RFC 9846 6.1: before the write side closes, unless an alert went - a failed engine's) and
+;   sent without waiting (a full socket drops it: the close must not block on a server that
+;   reads nothing), then the socket closes.
+;   In: rbx = client; called with rsp 8 below 16-aligned. Clobbers every caller-saved register.
+; -----------------------------------------------------------------------------
+align 16
+ct_hangup:
+    push    r12                             ; one push: aligned for the calls
+    mov     dword [rbx + client.open], 0
+    cmp     dword [rbx + client.fd], 0
+    jl      .out                            ; closed already
+    mov     r12, [rbx + client.tls]
+    test    dword [r12 + tlsc.flags], TC_FAILED
+    jnz     .send                           ; its alert said it
+    mov     rdi, r12
+    call    httpasm_tls13_close             ; (-1 when it cannot: nothing more goes)
+.send:
+    mov     esi, MSG_DONTWAIT
+    call    ct_flush
+    mov     edi, [rbx + client.fd]
+    mov     eax, SYS_close
+    syscall
+    mov     dword [rbx + client.fd], -1
+.out:
+    pop     r12
+    ret

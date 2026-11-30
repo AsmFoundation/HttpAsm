@@ -123,7 +123,8 @@ section .text
 ;   decoded into der and the text's offset just past the END boundary (where the next block's
 ;   search starts). Returns 0; 1 when the text holds no BEGIN line at a line's start (the end of
 ;   a file of blocks); -1 when the block found is malformed; -2 when its octets do not fit
-;   capacity (block->der_length is then the room it needs, and der is untouched). Nothing past
+;   capacity (block->der_length is then the room it needs, its label and end are set as on 0,
+;   and der is untouched: a capacity of 0 measures a block without decoding it). Nothing past
 ;   text + length is read, nothing past der + capacity written, and der is written only once
 ;   the whole block has been checked.
 ;   Clobbers the caller-saved registers.
@@ -360,6 +361,13 @@ httpasm_pem_read:
     cmovz   edx, eax                        ; 0 -> 0, 2 -> 1, 3 -> 2
     add     rcx, rdx
     mov     [r12 + httpasm_pem.der_length], rcx
+    ; the label too, before the room is judged: a caller measuring first (httpasm_pem_certificates)
+    ; learns which block it is without having it decoded - a key's octets never land in its buffer
+    mov     rax, [rsp + PF_LABEL]
+    add     rax, r13
+    mov     [r12 + httpasm_pem.label], rax
+    mov     rax, [rsp + PF_LABEL_LENGTH]
+    mov     [r12 + httpasm_pem.label_length], rax
     cmp     rcx, [rsp + PF_CAPACITY]
     ja      .small
 
@@ -410,11 +418,6 @@ httpasm_pem_read:
 .filled:
     xor     r8d, r8d                        ; no secret bits left in a register
     xor     r10d, r10d
-    mov     rax, [rsp + PF_LABEL]
-    add     rax, r13
-    mov     [r12 + httpasm_pem.label], rax
-    mov     rax, [rsp + PF_LABEL_LENGTH]
-    mov     [r12 + httpasm_pem.label_length], rax
     xor     eax, eax
 .done:
     add     rsp, PF_SIZE
@@ -435,4 +438,143 @@ httpasm_pem_read:
     xor     r10d, r10d
     mov     eax, -1
     jmp     .done
+.end:
+
+; -----------------------------------------------------------------------------
+; int httpasm_pem_certificates(const uint8_t *text, size_t length, uint8_t *der,
+;                              size_t *capacity, const uint8_t **certificates, size_t *lengths,
+;                              size_t *count)
+;   (M2 step 5: the C ABI's certificates) Every "CERTIFICATE" block of text[0..length) decoded
+;   into der, one after another: certificates[i] (a pointer into der) and lengths[i] name each
+;   block's DER in the text's order - a chain as fullchain.pem holds it, the leaf first, ready
+;   for httpasm_tls13_server_config_init (or the client's). Other blocks (a private key,
+;   parameters, "TRUSTED CERTIFICATE") are skipped without being decoded: each block is
+;   measured first (httpasm_pem_read with no room), so a key's octets never land in der.
+;   *capacity: in, der's octets; out, the octets the certificates take (on -2: need). *count:
+;   in, the entries certificates and lengths hold; out, the certificates found (on -2: the
+;   entries needed). Returns 0 (a text without a certificate too: *count 0); -1 when any block
+;   is malformed (a damaged file is refused whole, as a key file's is); -2 when der or the
+;   arrays are too small - the outs then say how much to give, and what was written is not to
+;   be used (call with der NULL and *capacity and *count 0 to measure).
+;   Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+PC_BLOCK        equ 0                       ; httpasm_pem (32): the block read
+PC_OFFSET       equ 32                      ; the text's offset where the next search starts
+PC_USED         equ 40                      ; der's octets the certificates take (or need)
+PC_FOUND        equ 48                      ; the certificates found
+PC_SHORT        equ 56                      ; 1 once der or the arrays proved too small
+PC_LIST         equ 64                      ; certificates
+PC_LENGTHS      equ 72                      ; lengths
+PC_COUNT        equ 80                      ; count (in/out)
+PC_SIZE         equ 88                      ; six pushes + 88 + the return address: aligned
+
+global httpasm_pem_certificates:function (httpasm_pem_certificates.end - httpasm_pem_certificates)
+align 16
+httpasm_pem_certificates:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, PC_SIZE
+    mov     r12, rdi                        ; text
+    mov     r13, rsi                        ; length
+    mov     r14, rdx                        ; der
+    mov     r15, rcx                        ; capacity (in/out)
+    mov     [rsp + PC_LIST], r8
+    mov     [rsp + PC_LENGTHS], r9
+    mov     rax, [rsp + PC_SIZE + 6 * 8 + 8] ; the seventh argument, past the pushes and the return
+    mov     [rsp + PC_COUNT], rax
+    xor     eax, eax
+    mov     [rsp + PC_OFFSET], rax
+    mov     [rsp + PC_USED], rax
+    mov     [rsp + PC_FOUND], rax
+    mov     [rsp + PC_SHORT], rax
+.next:
+    ; the next block, measured (no room: nothing decoded, its label and end reported)
+    lea     rdi, [rsp + PC_BLOCK]
+    mov     rsi, r12
+    add     rsi, [rsp + PC_OFFSET]
+    mov     rdx, r13
+    sub     rdx, [rsp + PC_OFFSET]
+    xor     ecx, ecx
+    xor     r8d, r8d
+    call    httpasm_pem_read
+    cmp     eax, 1
+    je      .finished                       ; no more blocks
+    cmp     eax, -1
+    je      .malformed
+    ; 0 (a block of no octets fits no room) or -2: measured
+    mov     rbx, [rsp + PC_BLOCK + httpasm_pem.end]
+    add     rbx, [rsp + PC_OFFSET]          ; where the search goes on, in the whole text
+    cmp     qword [rsp + PC_BLOCK + httpasm_pem.label_length], 11
+    jne     .skip
+    mov     rsi, [rsp + PC_BLOCK + httpasm_pem.label]
+    mov     rax, 'CERTIFIC'
+    cmp     [rsi], rax
+    jne     .skip
+    cmp     word [rsi + 8], 'AT'
+    jne     .skip
+    cmp     byte [rsi + 10], 'E'
+    jne     .skip
+    mov     rbp, [rsp + PC_BLOCK + httpasm_pem.der_length]
+    cmp     qword [rsp + PC_SHORT], 0
+    jne     .counted                        ; too small already: only counted from here on
+    mov     rax, [rsp + PC_FOUND]
+    mov     rcx, [rsp + PC_COUNT]
+    cmp     rax, [rcx]
+    jae     .short                          ; no entry left for it
+    mov     rax, [rsp + PC_USED]
+    add     rax, rbp
+    cmp     rax, [r15]
+    ja      .short                          ; no room left for it
+    ; decoded into its place (the same block and text as measured, with its room: answers 0)
+    lea     rdi, [rsp + PC_BLOCK]
+    mov     rsi, r12
+    add     rsi, [rsp + PC_OFFSET]
+    mov     rdx, r13
+    sub     rdx, [rsp + PC_OFFSET]
+    mov     rcx, r14
+    add     rcx, [rsp + PC_USED]
+    mov     r8, rbp
+    call    httpasm_pem_read
+    mov     rax, [rsp + PC_FOUND]
+    mov     rdx, r14
+    add     rdx, [rsp + PC_USED]
+    mov     rcx, [rsp + PC_LIST]
+    mov     [rcx + rax * 8], rdx
+    mov     rcx, [rsp + PC_LENGTHS]
+    mov     [rcx + rax * 8], rbp
+    jmp     .counted
+.short:
+    mov     qword [rsp + PC_SHORT], 1
+.counted:
+    add     [rsp + PC_USED], rbp
+    inc     qword [rsp + PC_FOUND]
+.skip:
+    mov     [rsp + PC_OFFSET], rbx
+    jmp     .next
+.finished:
+    mov     rax, [rsp + PC_USED]
+    mov     [r15], rax
+    mov     rcx, [rsp + PC_COUNT]
+    mov     rax, [rsp + PC_FOUND]
+    mov     [rcx], rax
+    xor     eax, eax
+    cmp     qword [rsp + PC_SHORT], 0
+    je      .done
+    mov     eax, -2
+    jmp     .done
+.malformed:
+    mov     eax, -1
+.done:
+    add     rsp, PC_SIZE
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
 .end:

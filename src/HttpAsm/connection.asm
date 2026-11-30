@@ -420,12 +420,14 @@ ha_conn_reap:
     ret
 .end:
 
-; ha_conn_free: frees a closed connection's memory. In: rdi = conn. Keeps rbx, rbp, r12-r15.
+; ha_conn_free: frees a closed connection's memory - with its TLS layer, whose secrets are wiped
+; first (ha_tls_free). In: rdi = conn. Keeps rbx, rbp, r12-r15.
 global ha_conn_free:function hidden (ha_conn_free.end - ha_conn_free)
 align 16
 ha_conn_free:
     push    rbx
     mov     rbx, rdi
+    call    ha_tls_free                     ; (nothing without one)
     mov     rdi, [rbx + conn.rbuf]
     call    free wrt ..plt
     mov     rdi, [rbx + conn.wbuf]
@@ -449,11 +451,15 @@ ha_conn_free:
 ;   could turn the unread request bytes into a reset that destroys the response in flight).
 ;   When the peer's end was already read (C_PEER_DONE), no request byte can be left unread, so
 ;   it closes at once instead.
+;   HTTPS (conn.tls): ha_tls_flush does all of it instead (its tail call): the output's
+;   plaintext sealed into records, close_notify before the FIN (tls.asm).
 ;   Clobbers every caller-saved register. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 global ha_conn_flush:function hidden (ha_conn_flush.end - ha_conn_flush)
 align 16
 ha_conn_flush:
+    cmp     qword [rdi + conn.tls], 0
+    jne     ha_tls_flush                    ; a tail call: it keeps to this contract
     push    rbx
     mov     rbx, rdi
 .send:
@@ -904,6 +910,12 @@ send_continue:
 ; RFC9112-6.3-2.6), its deferred ones included: an HTTP/1.1 exchange (C_DEFERRED) or an HTTP/2
 ; stream (conn.deferred) still owed an answer keeps it open, and the answer's completion drives
 ; it again. A FIN only seen (C_FIN_SEEN) closes nothing: requests may still wait ahead of it.
+; HTTPS (conn.tls, tls.asm): each round first takes what the records in tlsc.tin hold into the
+; input (ha_tls_read: as a recv would, up to the input's room), and goes round again while that
+; moved something - the answers may have made room for the rest; the peer's close_notify, its
+; plaintext all in, ends the input as a FIN does (C_PEER_DONE); a TLS failure sends its alert
+; (the engine queued it) and closes after it, with a closing response's linger. So every caller
+; - a read's completion, a send's, a deferred answer - moves the records too.
 ;   In: rdi = conn (open: neither closed nor a zombie). Clobbers every caller-saved register.
 ;   Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
@@ -912,9 +924,25 @@ align 16
 ha_conn_drive:
     push    rbx
     push    r12
-    sub     rsp, 8                          ; two pushes + 8: aligned for the calls below
+    push    r13                             ; three pushes: aligned for the calls below
     mov     rbx, rdi
 .again:
+    xor     r13d, r13d                      ; 1: the TLS layer moved something this round
+    cmp     qword [rbx + conn.tls], 0
+    je      .process
+    mov     rdi, rbx
+    call    ha_tls_read
+    mov     r13d, eax
+    mov     rax, [rbx + conn.tls]
+    mov     ecx, [rax + tlsc.flags]
+    test    ecx, TC_FAILED
+    jnz     .tls_failed
+    test    ecx, TC_PEER_CLOSED
+    jz      .process
+    cmp     qword [rax + tlsc.pt_len], 0
+    jne     .process                        ; its last plaintext is not all in the input yet
+    or      dword [rbx + conn.flags], C_PEER_DONE
+.process:
     mov     rdi, rbx
     call    ha_conn_process
     mov     r12d, eax                       ; 1: stopped for back-pressure, requests wait
@@ -934,13 +962,21 @@ ha_conn_drive:
     test    eax, eax
     jnz     .out                            ; closed
     test    r12d, r12d
-    jz      .out                            ; it needs input, waits for an answer, or closes
+    jz      .tls_more                       ; it needs input, waits for an answer, or closes
     test    dword [rbx + conn.flags], C_WANT_WRITE | C_SEND_QUEUED
     jnz     .out                            ; the socket is full (EPOLLOUT resumes it), or the
                                             ; output is with io_uring (its SEND's completion does)
     jmp     .again
+.tls_more:
+    test    r13d, r13d
+    jnz     .again                          ; records moved: the rest may fit now
+    jmp     .out
+.tls_failed:
+    or      dword [rbx + conn.flags], C_CLOSE_AFTER
+    mov     rdi, rbx
+    call    ha_conn_flush                   ; the alert, then FIN and the linger (or the close)
 .out:
-    add     rsp, 8
+    pop     r13
     pop     r12
     pop     rbx
     ret
@@ -1026,6 +1062,11 @@ ha_conn_process:
     mov     dword [rbx + conn.proto], HA_PROTO_H2
     jmp     .h2
 .is_h1:
+    ; HTTPS: only ALPN's "h2" leaves the protocol to the preface (tls.asm's tls_choose makes
+    ; every other connection HTTP/1.1 at the handshake), and then it must be HTTP/2's
+    ; (RFC 9113 3.4: a connection error otherwise; nothing can be said in HTTP/2 yet): close
+    cmp     qword [rbx + conn.tls], 0
+    jne     .not_http
     mov     dword [rbx + conn.proto], HA_PROTO_H1
 .parse_head:
     mov     rdi, [rbx + conn.rbuf]
@@ -1040,6 +1081,21 @@ ha_conn_process:
     js      .head_refused
     or      dword [rbx + conn.flags], C_SPOKE
     mov     [rbx + conn.head_length], rax
+    ; HTTPS: a head that began in 0-RTT data (it starts at the input's offset 0) is flagged for
+    ; the handler (RFC 8470: replayable)
+    cmp     qword [rbx + conn.tls], 0
+    je      .not_early
+    push    rax
+    sub     rsp, 8
+    mov     rdi, rbx
+    xor     esi, esi
+    call    ha_tls_early
+    add     rsp, 8
+    test    eax, eax
+    pop     rax
+    jz      .not_early
+    or      dword [rbx + conn.request + httpasm_request.flags], HTTPASM_REQUEST_EARLY_DATA
+.not_early:
     xor     ecx, ecx
     mov     [rbx + conn.exchange + exchange.state], ecx
     mov     [rbx + conn.exchange + exchange.trailer_count], ecx
@@ -1345,7 +1401,8 @@ ha_conn_process:
 ; ha_conn_finish: the current message is answered. Its octets leave the input (what follows
 ; moves to the front), the head parser starts over, and the deadline moves on: the next request
 ; gets a full timeout. A request that does not persist the connection was answered with a
-; closing response (C_CLOSE_AFTER), so nothing more is parsed.
+; closing response (C_CLOSE_AFTER), so nothing more is parsed. HTTPS: the 0-RTT mark moves down
+; with the octets that left (ha_tls_consumed), so a later request is judged by its own start.
 ;   In: rdi = conn. Clobbers every caller-saved register. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 global ha_conn_finish:function hidden (ha_conn_finish.end - ha_conn_finish)
@@ -1353,6 +1410,8 @@ align 16
 ha_conn_finish:
     push    rbx
     mov     rbx, rdi
+    mov     rsi, [rbx + conn.message_end]
+    call    ha_tls_consumed                 ; HTTPS: the 0-RTT mark moves down with the message
     mov     rdx, [rbx + conn.message_end]
     mov     rcx, [rbx + conn.rlen]
     sub     rcx, rdx                        ; the octets after the message

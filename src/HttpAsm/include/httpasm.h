@@ -86,6 +86,12 @@ typedef struct httpasm_request {
 #define HTTPASM_REQUEST_TE_TRAILERS     0x0020  /* TE lists "trailers" */
 #define HTTPASM_REQUEST_UPGRADE         0x0040  /* an Upgrade field was present */
 #define HTTPASM_REQUEST_CLOSE           0x0080  /* Connection: close was present */
+/* (HTTPS, M2 step 5) The request's head began in TLS 0-RTT data (the server's configuration
+ * allows early data: max_early_data, tickets and a replay filter). Such data is REPLAYABLE (RFC
+ * 9846 8: an attacker may deliver it again on another connection): answer 425 (Too Early, RFC
+ * 8470 5.2) unless acting on the request twice is harmless; the client then sends it again after
+ * the handshake. */
+#define HTTPASM_REQUEST_EARLY_DATA      0x0100
 
 /* Methods of RFC 9110 section 9.3, and PATCH (RFC 5789). Methods are case-sensitive. */
 #define HTTPASM_METHOD_GET      1
@@ -150,6 +156,15 @@ typedef struct httpasm_request {
                                                    (userinfo included), a CONNECT's without a
                                                    port of 1-65535, or a Host naming another
                                                    authority */
+
+/* HTTPS clients (M2 step 5): a TLS failure as an error code. httpasm_client_connect_tls and
+ * httpasm_client_send answer -(HTTPASM_ERROR_TLS_ALERT + the alert's description: one of
+ * HTTPASM_TLS_ALERT_*), plus HTTPASM_ERROR_TLS_PEER when the server sent the alert (it refused
+ * something of ours: our certificate, our hello) rather than our engine (it refused the
+ * server's: its certificate's signature, a record that does not open). Above every errno and
+ * every HTTPASM_ERROR_* rule, so no code means two things. */
+#define HTTPASM_ERROR_TLS_ALERT           0x1000
+#define HTTPASM_ERROR_TLS_PEER            0x0100
 
 /* What a server answers (48 octets), for httpasm_h1_write_response. flags is in and out. */
 typedef struct httpasm_response {
@@ -1224,10 +1239,26 @@ typedef struct httpasm_pem {
  * BEGIN line's; pads absent or right, a final quantum's pad bits zero. Returns 0 (block filled);
  * 1 when no BEGIN line is found (a file's blocks are all read: call again from block->end until
  * then); -1 for a malformed block; -2 when the octets need more than capacity (block->der_length
- * says how much; der untouched). der is written only once the whole block was checked; a
- * private key's octets in it are the caller's to wipe. */
+ * says how much, the label and end are set as on 0, der is untouched: a capacity of 0 measures a
+ * block without decoding it). der is written only once the whole block was checked; a private
+ * key's octets in it are the caller's to wipe. */
 int httpasm_pem_read(httpasm_pem *block, const uint8_t *text, size_t length, uint8_t *der,
                      size_t capacity);
+
+/* (HTTPS, M2 step 5) Every "CERTIFICATE" block of a PEM text decoded into der, one after
+ * another - a chain as fullchain.pem holds it, the leaf first - for
+ * httpasm_tls13_server_config_init (or the client's): certificates[i] (into der) and lengths[i]
+ * name each certificate's DER in the text's order. Other blocks (a private key in the same
+ * file, parameters, "TRUSTED CERTIFICATE") are skipped and never decoded: each block is
+ * measured first, so a key's octets never land in der. *capacity: in, der's octets; out, the
+ * octets the certificates take. *count: in, the entries certificates and lengths hold; out, the
+ * certificates found. Returns 0 (a text without any: *count 0); -1 when any block is malformed
+ * (a damaged file is refused whole); -2 when der or the arrays are too small - *capacity and
+ * *count then say what is needed (measure with der NULL, *capacity 0 and *count 0, then call
+ * again with that much), and nothing written is to be used. The DER is only decoded, not read
+ * as certificates: httpasm_certificate_read, and the configuration's init, judge them. */
+int httpasm_pem_certificates(const uint8_t *text, size_t length, uint8_t *der, size_t *capacity,
+                             const uint8_t **certificates, size_t *lengths, size_t *count);
 
 /* ------------------------------------------------------------------------------------------
  * Private keys from their files: the key a server signs its handshakes with. PEM or DER, in
@@ -3004,7 +3035,7 @@ typedef struct httpasm_exchange httpasm_exchange;   /* one request and its respo
  * connection. */
 typedef void (*httpasm_handler)(void *context, httpasm_exchange *exchange);
 
-/* The server's settings (64 octets). A zero field takes its default. */
+/* The server's settings (72 octets). A zero field takes its default. */
 typedef struct httpasm_server_options {
     httpasm_handler handler;    /* required */
     void *context;              /* passed to the handler */
@@ -3019,6 +3050,20 @@ typedef struct httpasm_server_options {
     uint32_t min_data_rate;     /* octets a second a transfer must keep to outlive the idle
                                    timeout; default 240 (ASP.NET Core Kestrel's) */
     uint32_t reserved;
+    /* HTTPS (M2 step 5): every connection speaks TLS 1.3 under this configuration, initialized
+     * by httpasm_tls13_server_config_init (its memory set), outliving the server and left as
+     * init made it while the server runs; NULL: cleartext, as before (HTTP/1.1, and HTTP/2 with
+     * prior knowledge). Its alpn decides the protocol: "h2" chosen - HTTP/2, the connection
+     * opening with HTTP/2's preface (RFC 9113 3.4: anything else closes it); "http/1.1" chosen,
+     * or no ALPN - HTTP/1.1 (no HTTP/2 over TLS without ALPN: RFC 9113 3.3). Offer
+     * "\x02h2\x08http/1.1" to serve both. Each connection holds the configuration's memory and
+     * about 34 KiB of records besides. The configuration's callbacks (random, time, SNI,
+     * tickets, key log) run on every worker thread at once: they must be thread-safe
+     * (httpasm_tls_random and httpasm_tls_time are). 0-RTT is the configuration's choice
+     * (max_early_data); the requests that came in it carry HTTPASM_REQUEST_EARLY_DATA.
+     * A handshake counts as a request head against idle_timeout_ms (slowloris), and a TLS
+     * failure closes the connection after its alert. */
+    const httpasm_tls13_server_config *tls;
 } httpasm_server_options;
 
 /* Timeouts. idle_timeout_ms is a window, judged when it ends:
@@ -3108,9 +3153,20 @@ int httpasm_exchange_respond(httpasm_exchange *exchange, uint16_t status,
                              const httpasm_field *fields, uint32_t count, const uint8_t *body,
                              size_t length);
 
+/* HTTPS (M2 step 5): the TLS state of the exchange's connection, or NULL on a cleartext
+ * connection - for the handler to read what the handshake established: the client's
+ * certificates under client authentication (httpasm_tls13_peer_certificates: whether to trust
+ * them is the handler's until M3's validation), the server name (httpasm_tls13_server_name),
+ * the protocol (httpasm_tls13_alpn), the suite and group (httpasm_tls13_negotiated), the
+ * compression used (httpasm_tls13_compression). Valid while the exchange is (a deferred one's
+ * too). Footgun: read only - a handler that sends, receives, updates keys or wipes through it
+ * breaks the connection's records under the server. */
+const httpasm_tls13_connection *httpasm_exchange_tls(const httpasm_exchange *exchange);
+
 /* ------------------------------------------------------------------------------------------
- * The client (Linux): one blocking HTTP/1.1 connection, requests answered in order. Not
- * thread-safe: one thread at a time per client.
+ * The client (Linux): one blocking HTTP/1.1 connection, requests answered in order, in the
+ * clear (httpasm_client_connect) or over TLS 1.3 (httpasm_client_connect_tls). Not thread-safe:
+ * one thread at a time per client.
  * ------------------------------------------------------------------------------------------ */
 
 typedef struct httpasm_client httpasm_client;       /* opaque */
@@ -3154,8 +3210,64 @@ httpasm_client *httpasm_client_connect(uint32_t address, uint16_t port, uint32_t
 int httpasm_client_send(httpasm_client *client, const httpasm_request *request,
                         const uint8_t *body, size_t length, httpasm_client_response *response);
 
-/* Closes the connection and frees the client. NULL does nothing. */
+/* Closes the connection and frees the client. NULL does nothing. HTTPS: close_notify goes
+ * first (best effort: a full socket drops it rather than block the close), then the TLS state's
+ * secrets and the saved session are wiped. */
 void httpasm_client_close(httpasm_client *client);
+
+/* HTTPS (M2 step 5): httpasm_client_connect, then a TLS 1.3 handshake, complete before it
+ * returns; every request and response after it travels in records, with httpasm_client_send and
+ * httpasm_client_close as on cleartext.
+ * config: initialized by httpasm_tls13_client_config_init (its memory set), kept by pointer -
+ * it must outlive the client and stay as init made it. options (NULL: none): server_name (send
+ * it: servers choose their certificate by it), a session to resume (httpasm_client_session's,
+ * from an earlier connection to this server - one the engine cannot offer, expired or got
+ * under another name, is dropped and the handshake is a full one: httpasm_tls13_resumed tells),
+ * ECH configs; read during the call only. 0-RTT is refused (HTTPASM_TLS_RESUME_EARLY_DATA:
+ * -EINVAL): this client completes the handshake before its first request. timeout_ms bounds the
+ * connect and every read and write of the handshake, as later.
+ * The protocol is HTTP/1.1: a configuration with ALPN must let the server choose "http/1.1"
+ * (or nothing); a server choosing another protocol it offered (h2) gets close_notify, and the
+ * connect fails with -EPROTO.
+ * Returns the client, or NULL with *error (error may be NULL): -EINVAL (no configuration, one
+ * init did not fill, options the engine refuses, 0-RTT asked for, or the random source failed),
+ * -ENOMEM, the connect's -errno, -ETIMEDOUT, -ECONNRESET (the server closed during the
+ * handshake), -EPROTO, or the TLS failure, -(HTTPASM_ERROR_TLS_ALERT + alert
+ * [+ HTTPASM_ERROR_TLS_PEER]), our alert sent before the close.
+ * Footgun: the engine proves the server holds the key of the certificate it sent, not who the
+ * server is: until M3's validation, check httpasm_tls13_peer_certificates on httpasm_client_tls
+ * (pin the leaf, or validate its chain yourself) before sending anything the wrong server must
+ * not see. ECH a server rejects fails the connect with ech_required's code, and the retry
+ * configs go with the connection: a caller that wants them drives the engine itself
+ * (httpasm_tls13_ech). Stack: the handshake runs on the calling thread, as deep as the engine
+ * goes (an FFDHE group's or RSA signing's frame: about 50 KiB; Brotli certificates: about 60
+ * KiB - see the engine's sections).
+ * httpasm_client_send over TLS: the idle check before a request takes the records the server
+ * may send while idle (NewSessionTicket: saved for httpasm_client_session; KeyUpdate) and keeps
+ * its answers for the rest (application data: -EPROTO; close_notify or FIN: -ECONNRESET, the
+ * request not sent); a body delimited by the close ends only at close_notify - a FIN without it
+ * is a truncation (RFC 9112 9.8): -ECONNRESET; a record that fails (a changed octet, the
+ * server's alert) fails the call with its TLS code and closes the connection. */
+httpasm_client *httpasm_client_connect_tls(uint32_t address, uint16_t port, uint32_t timeout_ms,
+                                           const httpasm_tls13_client_config *config,
+                                           const httpasm_tls13_client_options *options,
+                                           int *error);
+
+/* The client's TLS state (httpasm_client_connect_tls's), or NULL for a cleartext client or a
+ * NULL one: the server's certificates (httpasm_tls13_peer_certificates), the protocol
+ * (httpasm_tls13_alpn), the suite and group (httpasm_tls13_negotiated), whether it resumed
+ * (httpasm_tls13_resumed). Valid until httpasm_client_close. Footgun: read only - sending,
+ * receiving, updating keys or wiping through it breaks the client's records. */
+const httpasm_tls13_connection *httpasm_client_tls(const httpasm_client *client);
+
+/* The newest session the server's tickets (NewSessionTicket) gave this connection, saved as it
+ * came - the next httpasm_client_connect_tls's options.session: returns the octets copied into
+ * session; 0 when there is none (none came yet: tickets follow the handshake, with or before
+ * the first response; or none ever: a configuration without a clock saves none, a cleartext or
+ * NULL client has none); or minus the octets needed when capacity is too small, nothing copied
+ * (session may be NULL then). Footgun: a session holds the resumption secret - keep it as a
+ * secret (memory others cannot read; wiped when done). */
+int64_t httpasm_client_session(const httpasm_client *client, uint8_t *session, size_t capacity);
 
 #ifdef __cplusplus
 }

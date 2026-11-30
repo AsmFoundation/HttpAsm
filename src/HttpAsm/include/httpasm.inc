@@ -13,7 +13,7 @@
 HTTPASM_ABI_VERSION equ 0
 
 ; -----------------------------------------------------------------------------
-; httpasm_server_options (httpasm.h): 64 octets. Zero fields take their defaults.
+; httpasm_server_options (httpasm.h): 72 octets. Zero fields take their defaults.
 ; -----------------------------------------------------------------------------
 struc httpasm_server_options
     .handler:           resq 1  ; void (*)(void *context, httpasm_exchange *exchange)
@@ -27,6 +27,7 @@ struc httpasm_server_options
     .limits:            resb httpasm_h1_limits_size
     .min_data_rate:     resd 1  ; octets a second a transfer keeps to outlive idle_timeout_ms; default 240
     .reserved:          resd 1
+    .tls:               resq 1  ; HTTPS (M2 step 5): const httpasm_tls13_server_config *, or 0 for cleartext
 endstruc
 
 ; httpasm_server_options.flags
@@ -192,8 +193,9 @@ extern httpasm_tls13_replay_check    ; int (filter, key, length, expected, now):
 extern httpasm_tls13_server_config_init ; int (config, chain, lengths, count, buffer, capacity): 0, -1, -2, -3
 extern httpasm_tls13_server_init     ; int (connection, config, memory, length): 0, -1
 extern httpasm_tls13_client_config_init ; int (config, chain, lengths, count, buffer, capacity): 0, -1, -2, -3
-extern httpasm_tls13_client_init     ; int (connection, config, memory, length, session, session_length, flags):
-                                     ; 0, -1, -2 (the ClientHello queued; a session's PSK offered)
+extern httpasm_tls13_client_init     ; int (connection, config, memory, length, options): 0, -1,
+                                     ; -2 (a session it cannot offer), -3 (options it refuses);
+                                     ; 0 queued the ClientHello (a session's PSK offered)
 extern httpasm_tls13_session_save    ; int64_t (connection, index, out, capacity): a TICKET event's session's
                                      ; octets, 0, or minus those it needs
 extern httpasm_tls13_resumed         ; int (connection, uint8_t leaf[32]): -1, 0, 1, 2
@@ -240,6 +242,7 @@ extern httpasm_exchange_body        ; const uint8_t * (exchange, size_t *length)
 extern httpasm_exchange_trailers    ; const httpasm_field * (exchange, uint32_t *count)
 extern httpasm_exchange_defer       ; int (exchange)
 extern httpasm_exchange_respond     ; int (exchange, status, fields, count, body, length)
+extern httpasm_exchange_tls         ; const httpasm_tls13_connection * (exchange): HTTPS's state, or 0
 extern httpasm_client_connect       ; httpasm_client * (address, port, timeout_ms, int *error)
 extern httpasm_client_send          ; int (client, request, body, length, response)
 extern httpasm_client_close         ; void (client)

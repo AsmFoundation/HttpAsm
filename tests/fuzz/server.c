@@ -28,8 +28,18 @@
  *   - HTTP/2: the answer is a sequence of whole frames, SETTINGS first;
  *   - the server still serves: a plain GET on a new connection is answered 200, after every
  *     input, so a finding names the input that broke it.
+ *
+ * HTTPS (M2 step 5): server_tls.c compiles this file with FUZZ_TLS: both servers take a TLS
+ * configuration (ALPN h2 and http/1.1), and each connection is the TLS engine's as a client of
+ * its own (tls_peer.h): the handshake (offering h2 for an HTTP/2 input, http/1.1 otherwise), the
+ * input sealed in records of the size the first octet's bits 2-3 pick (16 KiB, 1, 7 or 1000
+ * octets of plaintext each: the server reassembles every cut), then close_notify and the FIN,
+ * the answer's records opened as they come. The same rules then judge the plaintext.
  */
 #include "fuzz.h"
+#ifdef FUZZ_TLS
+#include "tls_peer.h"
+#endif
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -49,6 +59,20 @@ enum { ANSWER_MAX = 4 << 20, MAX_BODY = 4096, TIMEOUT_MS = 5000, MAX_FIELDS = 12
 static httpasm_server *servers[2];
 static uint16_t ports[2];
 static uint16_t port;
+#ifdef FUZZ_TLS
+/* The configurations (LLVMFuzzerInitialize): the servers' (h2, then http/1.1), and a client's
+ * per protocol offered; and the current connection's choices (TestOneInput sets them): whether
+ * it offers h2, and its records' plaintext size. */
+static httpasm_private_key tls_key;
+static httpasm_tls13_server_config tls_server;
+static httpasm_tls13_client_config tls_client_h1, tls_client_h2;
+static uint8_t tls_server_certificate[400], tls_h1_certificate[8], tls_h2_certificate[8];
+static const uint8_t tls_server_protocols[] = "\x02h2\x08http/1.1";
+static const uint8_t tls_h1_protocols[] = "\x08http/1.1";
+static const uint8_t tls_h2_protocols[] = "\x02h2";
+static int tls_h2;
+static size_t tls_record = 16384;
+#endif
 
 /* handler: answers every request 200 with "<method> <target> <body octets>", at once. The
  * server refuses to send a 2xx to CONNECT (it would open a tunnel it cannot carry yet:
@@ -79,6 +103,13 @@ int LLVMFuzzerInitialize(int *argc, char ***argv)
     options.max_body = MAX_BODY;
     options.idle_timeout_ms = 2000;
     options.bind_address = htonl(INADDR_LOOPBACK);
+#ifdef FUZZ_TLS
+    tls_peer_server_config(&tls_server, &tls_key, tls_server_certificate, sizeof tls_server_certificate, tls_server_protocols,
+                           sizeof tls_server_protocols - 1);
+    tls_peer_client_config(&tls_client_h1, tls_h1_certificate, sizeof tls_h1_certificate, tls_h1_protocols, sizeof tls_h1_protocols - 1);
+    tls_peer_client_config(&tls_client_h2, tls_h2_certificate, sizeof tls_h2_certificate, tls_h2_protocols, sizeof tls_h2_protocols - 1);
+    options.tls = &tls_server;
+#endif
     for (int i = 0; i < 2; i++) {
         int error = 0;
         options.flags = i == 1 ? HTTPASM_SERVER_URING : 0;
@@ -97,6 +128,58 @@ static int64_t now_ms(void)
     return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
+#ifdef FUZZ_TLS
+/* talk (FUZZ_TLS): one connection through the TLS engine as the client: the handshake (h2
+ * offered when tls_h2), a then b sealed in records of tls_record octets while the answer's
+ * records are read and opened, close_notify and the FIN, then the rest read to the close.
+ * Returns the plaintext octets read (at most cap kept in answer); *closed is 1 when the server
+ * closed within TIMEOUT_MS (a reset after its answer counts, as in the clear). */
+static size_t talk(const uint8_t *a, size_t an, const uint8_t *b, size_t bn, uint8_t *answer, size_t cap, int *closed)
+{
+    static struct tls_peer peer;
+    *closed = 0;
+    /* non-blocking, as the cleartext talk's: libFuzzer's timer signal interrupts a blocking
+     * connect (EINTR, found by this fuzzer's first runs); tls_peer.h's helpers poll anyway, and a
+     * send before the connection is up waits for POLLOUT like any full socket */
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    FUZZ_CHECK(fd >= 0, "socket: %d", errno);
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    if (connect(fd, (struct sockaddr *)&to, sizeof to) != 0)
+        FUZZ_CHECK(errno == EINPROGRESS, "connect: %d", errno);
+    const httpasm_tls13_client_config *config = tls_h2 ? &tls_client_h2 : &tls_client_h1;
+    memset(&peer.c, 0, sizeof peer.c);
+    peer.have = 0;
+    peer.fd = fd;
+    peer.connected = peer.closed = peer.failed = 0;
+    peer.memory = malloc(config->memory);
+    FUZZ_CHECK(peer.memory != NULL, "the client connection's memory");
+    FUZZ_CHECK(httpasm_tls13_client_init(&peer.c, config, peer.memory, config->memory, NULL) == 0, "the client's start");
+    int64_t deadline = now_ms() + TIMEOUT_MS;
+    size_t got = 0;
+    /* the handshake precedes every octet of the input: a server that fails it fails them all */
+    FUZZ_CHECK(tls_peer_handshake(&peer, deadline, answer, &got, cap) == 0, "the handshake failed (engine %d)", peer.failed);
+    if (tls_peer_write(&peer, a, an, tls_record, deadline, answer, &got, cap) == 0
+        && tls_peer_write(&peer, b, bn, tls_record, deadline, answer, &got, cap) == 0) {
+        httpasm_tls13_close(&peer.c);
+        tls_peer_flush(&peer, deadline, answer, &got, cap);
+    }
+    shutdown(fd, SHUT_WR);
+    for (;;) {
+        int r = tls_peer_receive(&peer, answer, &got, cap, deadline);
+        if (r == 0) {
+            *closed = 1;
+            break;
+        }
+        if (r < 0)
+            break;
+    }
+    tls_peer_end(&peer);
+    close(fd);
+    return got < cap ? got : cap;
+}
+#else
 /* talk: one connection: sends a then b (either may be empty) while reading, shuts the write
  * side, reads to the close. Returns the octets read (at most cap kept in answer); *closed is 1
  * when the server closed within TIMEOUT_MS. A server that resets the connection after its
@@ -151,6 +234,7 @@ static size_t talk(const uint8_t *a, size_t an, const uint8_t *b, size_t bn, uin
     close(fd);
     return got < cap ? got : cap;
 }
+#endif
 
 /* body_complete: whether the body the head at in[0..head) announces is whole in in[head..n),
  * and its length (decoded, for chunked); -1 when the chunked framing is malformed. */
@@ -292,6 +376,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     size_t n = size - 1;
     memcpy(input, data + 1, n);
     int closed = 0;
+#ifdef FUZZ_TLS
+    tls_h2 = h2;
+    tls_record = tls_peer_records[(data[0] >> 2) & 3];
+#endif
     size_t got = talk(h2 ? preface : NULL, h2 ? sizeof preface - 1 : 0, input, n, answer, sizeof answer, &closed);
     FUZZ_CHECK(closed, "the server did not close the connection within %d ms of the client's FIN (%zu octets read)", TIMEOUT_MS, got);
     if (h2)
@@ -300,6 +388,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         check_h1(input, n, answer, got);
 
     /* Still serving. */
+#ifdef FUZZ_TLS
+    tls_h2 = 0;
+    tls_record = 16384;
+#endif
     static const uint8_t ping[] = "GET /alive HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
     got = talk(ping, sizeof ping - 1, NULL, 0, answer, sizeof answer, &closed);
     FUZZ_CHECK(closed && got >= 12 && memcmp(answer, "HTTP/1.1 200", 12) == 0, "the server stopped serving after this input (%zu octets)", got);

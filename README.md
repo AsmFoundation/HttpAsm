@@ -8,9 +8,10 @@ family, next to [KvAsm](https://github.com/AsmFoundation/KvAsm) and
 [AsmSdk](https://asmfoundation.github.io/AsmSdk/).
 
 > **Status: in development; nothing is released.** Milestone 1 (the shared semantics, HTTP/1.1
-> and HTTP/2) is complete. Next: hardening and CPU acceleration of all of it, then our own
-> crypto with TLS 1.3 (M2), then TLS 1.2 and certificates (M3) ([docs/DESIGN.md](docs/DESIGN.md)
-> section 7). What works today, on Linux x64:
+> and HTTP/2) is complete, and so is its hardening and CPU acceleration (phase H). M2 - our own
+> crypto with TLS 1.3 - has its engine and HTTPS built; its proof (the registry gate, BoGo,
+> tlsfuzzer, interop, benchmarks) is next, then TLS 1.2 and certificates (M3)
+> ([docs/DESIGN.md](docs/DESIGN.md) section 7). What works today, on Linux x64:
 > - **a server** (`httpasm_server_*`): HTTP/1.1 and HTTP/2 (h2c with prior knowledge) on one
 >   port, one worker per core on epoll, or on its own io_uring when asked
 >   (`HTTPASM_SERVER_URING`; epoll measured as cheap or cheaper, so it is the default),
@@ -20,9 +21,20 @@ family, next to [KvAsm](https://github.com/AsmFoundation/KvAsm) and
 >   `min_data_rate` octets a second, so large transfers take as long as they need while
 >   slowloris, slow bodies and slow reads are cut. Every published request-smuggling mutation
 >   (defparam/smuggler's and PortSwigger's, 1,671 requests with the variants) is framed as RFC
->   9112 frames it, or refused;
+>   9112 frames it, or refused. **HTTPS** (M2 step 5): with a TLS configuration in its options
+>   (`httpasm_server_options.tls`) every connection speaks TLS 1.3 on either backend, HTTP/2
+>   chosen by ALPN "h2" and HTTP/1.1 otherwise (h2spec's 146 cases pass over TLS too),
+>   close_notify before every FIN, 0-RTT requests flagged `HTTPASM_REQUEST_EARLY_DATA` for the
+>   handler (replayable: answer 425 unless acting twice is harmless), and the connection's TLS
+>   state - the client's certificates among it - read by handlers through
+>   `httpasm_exchange_tls`;
 > - **a client** (`httpasm_client_*`): one blocking HTTP/1.1 connection, tested against this
->   server and against Kestrel;
+>   server and against Kestrel; over TLS 1.3 too (`httpasm_client_connect_tls`: the handshake
+>   done before it returns, the server's tickets saved as sessions for the next connect -
+>   `httpasm_client_session` - TLS failures reported as `-(HTTPASM_ERROR_TLS_ALERT + alert)`, a
+>   body cut by a FIN without close_notify refused as truncated). **It proves the server holds
+>   its certificate's key; whether to trust that certificate is the caller's until M3**
+>   (`httpasm_client_tls`, then `httpasm_tls13_peer_certificates`);
 > - **the codecs** behind them, callable on their own: HTTP/1.1 parsing and writing in both
 >   directions, chunked bodies, HPACK, HTTP/2's request rules;
 > - **the cryptography** TLS 1.3 is being built from (M2): SHA-2, SHA-3, HMAC and HKDF, AES-GCM,
@@ -30,7 +42,8 @@ family, next to [KvAsm](https://github.com/AsmFoundation/KvAsm) and
 >   FFDHE and RSA, each with a constant-time baseline and accelerated tiers, held to NIST's and
 >   Project Wycheproof's vectors and checked for constant time by valgrind (`tests/ct/`); and
 >   the keys' formats: an ASN.1 reader of BER and DER (`httpasm_asn1_*`, linear in its input
->   however deep BER nests), PEM (`httpasm_pem_read`), private keys from their files
+>   however deep BER nests), PEM (`httpasm_pem_read`; a fullchain file's certificates in order,
+>   its key never decoded: `httpasm_pem_certificates`), private keys from their files
 >   (`httpasm_private_key_load`: PKCS#8, PKCS#1, SEC1), and certificates' structure and public
 >   keys (`httpasm_certificate_read`, `httpasm_public_key_read`, `httpasm_private_key_matches`;
 >   chain validation is M3's); and the TLS 1.3 engine as far as it goes: its key schedule and

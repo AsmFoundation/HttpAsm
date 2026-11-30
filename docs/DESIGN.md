@@ -2836,10 +2836,99 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
        octets: Kraft's sum keeps them near 92); its second run left one more (a raw block joined
        to the one before it, short of room), tested since - 19,108 markers, blocks 99.45%,
        branch edges 97.77%, 2,579 tests a suite run at v1-v3 on both backends.
-5. *HTTPS:*
-   - TLS in the drivers on both backends, with h2 or http/1.1 chosen by ALPN;
-   - TLS in the C ABI client;
-   - the C ABI for certificates, keys and configurations.
+5. *HTTPS* (built 2026-12-01; `src/HttpAsm/tls.asm`, the drivers, `client.asm`'s TLS layer,
+   `asn1/pem.asm`'s chain reader):
+   - **TLS in the drivers, both backends.** `httpasm_server_options.tls` (the options grow to 72
+     octets) points at a configuration `httpasm_tls13_server_config_init` filled - create refuses
+     one whose memory is 0 (-EINVAL) - kept by pointer: every connection then speaks TLS 1.3
+     under it. A connection's TLS layer is one allocation (posix_memalign, 64-aligned: the
+     engine's connection, its memory, 17 KiB of records in, 17 KiB out - about 34 KiB besides the
+     configuration's memory), wiped (`httpasm_tls13_wipe`) and freed with the connection. The
+     HTTP layers do not change: plaintext stays in the input and output buffers. The socket's
+     octets land in the block's tin, and `ha_tls_read` takes whole records from it (opened in
+     place) into the input's room as a recv would - a full input stops it, so the heads' and
+     bodies' limits and the back-pressure hold as in the clear, and a record's plaintext the
+     input cannot take whole waits in the block until it can. Sending seals the output's
+     plaintext into records as the engine's output takes it (`httpasm_tls13_send`) and copies
+     them into tout, which io_uring's SEND reads in place: nothing moves tout while a SEND is
+     out (records are appended after it, and it starts over only once all of it went). The
+     protocol is ALPN's: "h2" chosen makes HTTP/2, the connection then opening with HTTP/2's
+     preface (RFC 9113 3.4: anything else closes it); "http/1.1" or none makes HTTP/1.1 (RFC 9113
+     3.3: no HTTP/2 over TLS without ALPN). A closing response sends close_notify before the FIN
+     (RFC 9846 6.1, RFC 9112 9.8); the client's close_notify ends the input as a FIN does; a TLS
+     failure sends the engine's alert, then the connection closes. 0-RTT, when the configuration
+     takes it (max_early_data, tickets, a replay filter shared by the workers), reaches the HTTP
+     layers before the handshake ends, and each request whose head began in it carries
+     `HTTPASM_REQUEST_EARLY_DATA` - an HTTP/1.1 head at the input's start, an HTTP/2 HEADERS
+     frame's offset: the block's early_end marks the input's early octets and moves down as
+     messages leave it - so RFC 8470's 425 is the handler's call (httpasm.h says when to make
+     it). A handshake counts as a request head against the idle timeout (slowloris). Handlers
+     read the connection's TLS state through `httpasm_exchange_tls` (the client's certificates
+     under client authentication, the protocol, the suite). Found on the way, in the engine: a
+     peer that does not speak TLS - an HTTP request in the clear on the HTTPS port, whose
+     "GET /" reads as a record of 8,239 octets - was answered only after 8 KiB more had come;
+     an unknown content type is refused at the record's first octet now (unexpected_message).
+   - **TLS in the C ABI client.** `httpasm_client_connect_tls` connects and completes the
+     handshake before it returns (the configuration kept by pointer; the options read during the
+     call; a session the engine cannot offer dropped for a full handshake; 0-RTT refused, -EINVAL:
+     no request precedes the handshake's end); `httpasm_client_send` and `httpasm_client_close`
+     keep their contracts over records (`ct_*` in `client.asm`: the plaintext copied into the
+     client's input as a recv would put it, so the response parser and every pointer rule stay as
+     they are). The idle check before a request reads records instead of peeking at octets:
+     NewSessionTicket (the newest saved, wiped when replaced: `httpasm_client_session`) and
+     KeyUpdate are the server's to send while idle; application data is -EPROTO; close_notify or
+     a FIN is -ECONNRESET, the request unsent. A body delimited by the close ends only at
+     close_notify: a FIN without it is a truncation, -ECONNRESET (RFC 9112 9.8); a framed answer
+     followed by a FIN alone is whole (9.8-4). Records without plaintext met while waiting for an
+     answer (a post-handshake CertificateRequest) have the engine's answers sent at once. TLS
+     failures have codes of their own: -(`HTTPASM_ERROR_TLS_ALERT` + alert
+     [+ `HTTPASM_ERROR_TLS_PEER`]). The protocol must be http/1.1 or none (another: close_notify
+     and -EPROTO). `httpasm_client_tls` exposes the handshake's results; whether the server's
+     certificate is to be trusted stays the caller's until M3.
+   - **The C ABI for certificates, keys and configurations.** Keys load from PEM or DER
+     (`httpasm_private_key_load`, step 3); `httpasm_pem_certificates` reads a fullchain file's
+     CERTIFICATE blocks into one buffer, in order, for the configurations' inits, skipping the
+     rest without decoding it - each block is measured first: `httpasm_pem_read` reports a
+     block's label and end on -2 too, so a capacity of 0 measures a block, and a private key in
+     the same file never lands in the caller's buffer; a two-call sizing (-2 with the octets and
+     entries needed).
+   - **Proof**: `HttpsServerTests` (9: HttpClient over HTTP/1.1 and HTTP/2 - answers to 3 MiB,
+     uploads to 2 MiB, 32 streams at once -, what ALPN chose, a cleartext request answered with
+     an alert, client certificates read by the handler over both versions, the cleartext server's
+     NULL and the empty configuration's refusal, 64 connections carrying 640 requests, a server
+     set up from PEM files whose chain the client receives as written, a configuration edited
+     after create: its connections closed without a word), `HttpsWireTests` (10, our
+     engine as the client over a socket, `HttpsWire`: close_notify before the FIN however the
+     connection ends, records cut 7 octets a segment, a request one octet a record, 1,800
+     pipelined requests in and across records, KeyUpdates both ways seen by the read sequence,
+     0-RTT requests flagged on HTTP/1.1 and HTTP/2, a replayed first flight never reaching the
+     handler, back-pressure with 13 MiB of answers waiting, no_application_protocol,
+     bad_record_mac and decode_error alerts before the close, stalled handshakes closed within two
+     idle windows, 600 early GETs past the input's room, "h3" chosen and served as HTTP/1.1),
+     `HttpsClientTests` (12: against our server, Kestrel's HTTPS and our engine as
+     a scripted server, `EngineTlsServer`: KeyUpdates, a post-handshake CertificateRequest, the
+     close with and without close_notify, the idle connection's records, sessions saved and
+     resumed, an upload cut off, an answer that stops, and every refusal by its code), `PemTests`' chain reader (3), h2spec over TLS (146
+     of 146 on both backends; h2spec 2.6.0 is built with Go 1.12, whose TLS 1.3 needs
+     GODEBUG=tls13=1), each test run on epoll and io_uring; three mutations (no close_notify, no
+     early flag on either version) each failed by the tests meant to catch it; the faults
+     scenario's HTTPS half (141 allocations a run from 98 call sites of 19 steps, each failed in
+     turn, 17 system calls failed for good and 43 one call at a time - 1,130 runs, the HTTPS
+     steps first where a call's first 48 would miss them, `getrandom` among them: every child
+     ended by itself, 170 of them inside the HTTPS steps' API calls); the `server_tls` and `client_tls` fuzzers (`server.c` and `client.c` compiled with
+     `FUZZ_TLS`, `tls_peer.h` the engine's side: 1.37 and 1.75 million runs, nothing found in
+     the library; their first runs found the harness's own blocking connect interrupted by
+     libFuzzer's timer, made non-blocking); and
+     the coverage gate: of the 352 markers its run left unrun (19,561 markers; blocks 99.4%,
+     branch edges 97.7%; 2,610 tests a suite run, v1 to v3 on both backends), 22 were new and
+     unlisted - 7 tested since (a receive of no octets, an upload the server cuts off, a FIN
+     alone while idle, a configuration edited after create, a two-octet protocol other than h2,
+     early records past the input's room, sent together), 11 proven unreachable in
+     `tests/coverage/unreachable.tsv` (the engine's last type compare now that unknown types are
+     refused at their first octet, the client's send never refused while open, nothing read
+     after close_notify, a full tin under back-pressure, the engine always taking plaintext once
+     its output is empty), 2 rare (the socket refusing a post-handshake CertificateRequest's
+     answer) and 2 races (io_uring's readable poll on a full tin).
 6. *Proof:*
    - the registry gate for M2's documents;
    - RFC 8448's example handshakes, where they still hold under RFC 9846;

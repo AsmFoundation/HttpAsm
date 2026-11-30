@@ -501,28 +501,42 @@ uring_conn_work:
     test    dword [rbx + conn.flags], C_CLOSED | C_ZOMBIE
     jnz     .closed
 
-    ; The output.
+    ; The output (HTTPS: the records in tlsc.tout, which nothing moves while the SEND reads them:
+    ; tls.asm appends after them and starts tout over only once they all went).
     test    dword [rbx + conn.flags], C_SEND_QUEUED
     jz      .recv
     test    dword [rbx + conn.uflags], U_SEND
     jnz     .recv                           ; submitted already: its completion is coming
-    mov     rax, [rbx + conn.wlen]
-    cmp     rax, [rbx + conn.wsent]
+    mov     rdx, [rbx + conn.tls]
+    test    rdx, rdx
+    jnz     .tls_output
+    mov     rsi, [rbx + conn.wbuf]
+    mov     rcx, [rbx + conn.wsent]
+    mov     r8, [rbx + conn.wlen]
+    jmp     .output_known
+.tls_output:
+    mov     rsi, [rdx + tlsc.tout]
+    mov     rcx, [rdx + tlsc.tout_sent]
+    mov     r8, [rdx + tlsc.tout_len]
+.output_known:
+    cmp     r8, rcx
     jne     .send
     and     dword [rbx + conn.flags], ~C_SEND_QUEUED    ; nothing waits after all
     jmp     .recv
 .send:
+    add     rsi, rcx                        ; the first octet not sent
+    sub     r8, rcx                         ; the octets waiting
+    push    rsi
+    push    r8                              ; (kept over ha_uring_sqe; rsp stays aligned)
     mov     rdi, r12
     call    ha_uring_sqe
+    pop     r8
+    pop     rsi
     mov     byte [rax + SQE_OPCODE], IORING_OP_SEND
     mov     ecx, [rbx + conn.fd]
     mov     [rax + SQE_FD], ecx
-    mov     rcx, [rbx + conn.wbuf]
-    add     rcx, [rbx + conn.wsent]
-    mov     [rax + SQE_ADDR], rcx
-    mov     rcx, [rbx + conn.wlen]
-    sub     rcx, [rbx + conn.wsent]
-    mov     [rax + SQE_LEN], ecx            ; far below 4 GiB: reading stops at HA_OUTPUT_HIGH
+    mov     [rax + SQE_ADDR], rsi
+    mov     [rax + SQE_LEN], r8d            ; far below 4 GiB: reading stops at HA_OUTPUT_HIGH
     mov     dword [rax + SQE_OPFLAGS], MSG_DONTWAIT | MSG_NOSIGNAL
     lea     rcx, [rbx + UT_SEND]
     mov     [rax + SQE_USER_DATA], rcx
@@ -543,10 +557,23 @@ uring_conn_work:
     mov     rcx, [rbx + conn.rbuf]
     test    dword [rbx + conn.flags], C_DRAINING
     jnz     .discard
+    mov     rdx, [rbx + conn.tls]
+    test    rdx, rdx
+    jnz     .tls_input
     add     rcx, [rbx + conn.rlen]          ; after what is held
     mov     [rax + SQE_ADDR], rcx
     mov     rcx, [rbx + conn.rcap]
     sub     rcx, [rbx + conn.rlen]          ; > 0: a full input is processed, never received into
+    jmp     .recv_length
+.tls_input:
+    ; HTTPS: the records land in tlsc.tin's room (> 0: a full tin is taken in first, never
+    ; received into). Nothing moves tin while the RECV is out: only ha_conn_drive does, and it
+    ; runs from this RECV's completion (or after it: a SEND's completion waits for it).
+    mov     rcx, [rdx + tlsc.tin]
+    add     rcx, [rdx + tlsc.tin_len]
+    mov     [rax + SQE_ADDR], rcx
+    mov     rcx, TLS_IN_SIZE
+    sub     rcx, [rdx + tlsc.tin_len]
     jmp     .recv_length
 .discard:
     mov     [rax + SQE_ADDR], rcx           ; draining: whatever comes is thrown away
@@ -740,11 +767,25 @@ ha_uring_conn:
     jnz     .out
     test    r13, r13
     js      .send_error
-    add     [rbx + conn.wsent], r13
     add     [rbx + conn.progress], r13      ; octets that left: a transfer's progress
+    mov     rax, [rbx + conn.tls]
+    test    rax, rax
+    jnz     .send_tls
+    add     [rbx + conn.wsent], r13
     mov     rax, [rbx + conn.wlen]
     cmp     [rbx + conn.wsent], rax
     jb      .send_full                      ; the socket took part: wait until writable
+    jmp     .sent
+.send_tls:
+    ; HTTPS: the records in tlsc.tout; once all of it went it starts over (ha_conn_flush fills
+    ; it again with what is still to seal)
+    add     [rax + tlsc.tout_sent], r13
+    mov     rcx, [rax + tlsc.tout_sent]
+    cmp     rcx, [rax + tlsc.tout_len]
+    jb      .send_full                      ; the socket took part (or tout grew): wait until writable
+    mov     qword [rax + tlsc.tout_sent], 0
+    mov     qword [rax + tlsc.tout_len], 0
+.sent:
     mov     rdi, rbx
     call    ha_conn_flush                   ; nothing left: the rest of a flush's work
     test    eax, eax
@@ -782,7 +823,14 @@ ha_uring_conn:
     test    r13, r13
     jz      .eof
     js      .recv_error
+    mov     rax, [rbx + conn.tls]
+    test    rax, rax
+    jnz     .recv_tls
     add     [rbx + conn.rlen], r13
+    jmp     .received
+.recv_tls:
+    add     [rax + tlsc.tin_len], r13       ; HTTPS: records, taken in by ha_conn_drive
+.received:
     INPUT_PROGRESS rbx, r13                 ; a body's octets keep it alive, a head's do not
     mov     rdi, rbx
     call    ha_conn_drive
@@ -842,12 +890,20 @@ ha_uring_conn:
     jnz     .deferred
     test    dword [rbx + conn.flags], C_DRAINING
     jnz     .want_recv
+    mov     rcx, [rbx + conn.tls]
+    test    rcx, rcx
+    jnz     .tls_room
     mov     rax, [rbx + conn.rlen]
     cmp     rax, [rbx + conn.rcap]
     jb      .want_recv
+.input_full:
     mov     rdi, rbx                        ; the input is full: processing makes room (or
     call    ha_conn_drive                   ; answers 413/431) before anything more is read
     jmp     .rearm
+.tls_room:
+    cmp     qword [rcx + tlsc.tin_len], TLS_IN_SIZE
+    jb      .want_recv                      ; HTTPS: tin has room
+    jmp     .input_full                     ; full: its records are taken in first
 .want_recv:
     or      dword [rbx + conn.uflags], U_WANT_RECV
     mov     rdi, rbx

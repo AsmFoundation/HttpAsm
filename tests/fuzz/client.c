@@ -18,8 +18,18 @@
  *     framing says - Content-Length octets, the chunked body decoded by httpasm_h1_chunked_decode
  *     with its trailers by httpasm_h1_parse_trailers, the rest to the close, or none;
  *   - a refusal agrees with them too: the answer holds no complete, valid final response.
+ *
+ * HTTPS (M2 step 5): client_tls.c compiles this file with FUZZ_TLS: the server thread speaks TLS
+ * 1.3 through the engine (tls_peer.h), the client connects with httpasm_client_connect_tls, and
+ * the answer travels in records of the size the first octet's bits 2-3 pick (16 KiB, 1, 7 or
+ * 1000 octets of plaintext each), followed by close_notify when its bit 1 is set. The oracle
+ * adds RFC 9112 9.8's rule: a body that runs to the close is whole only at close_notify - after
+ * a FIN without it the client must refuse the answer with -ECONNRESET.
  */
 #include "fuzz.h"
+#ifdef FUZZ_TLS
+#include "tls_peer.h"
+#endif
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -43,6 +53,50 @@ static pthread_cond_t ready = PTHREAD_COND_INITIALIZER, done = PTHREAD_COND_INIT
 static uint8_t answer[FUZZ_MAX];
 static size_t answer_length;
 static int answer_pending, served;
+#ifdef FUZZ_TLS
+/* The input's control octet (its bits 1-3: close_notify, the record size), the answer's twin;
+ * and the configurations, made once (LLVMFuzzerInitialize): the server's under the pair, the
+ * client's offering http/1.1. */
+static uint8_t answer_control;
+static httpasm_private_key tls_key;
+static httpasm_tls13_server_config tls_server;
+static httpasm_tls13_client_config tls_client;
+static uint8_t tls_server_certificate[400], tls_client_certificate[8];
+static const uint8_t tls_protocols[] = "\x08http/1.1";
+
+/* serve_tls: one connection's TLS side (the server thread's, FUZZ_TLS): the handshake, the
+ * request's head read out of the records, the answer sealed in records of the chosen size, then
+ * close_notify when chosen, the FIN, and the drain until the client closes. A step that fails
+ * (the client gave up) ends the connection: the client's verdict is what the input judges. */
+static void serve_tls(int fd, const uint8_t *a, size_t n, uint8_t control)
+{
+    static struct tls_peer peer;
+    static uint8_t head[8192];
+    size_t got = 0;
+    int64_t deadline = tls_peer_now_ms() + 5000;
+    memset(&peer.c, 0, sizeof peer.c);
+    peer.have = 0;
+    peer.fd = fd;
+    peer.connected = peer.closed = peer.failed = 0;
+    peer.memory = malloc(tls_server.memory);
+    FUZZ_CHECK(peer.memory != NULL, "the server connection's memory");
+    if (httpasm_tls13_server_init(&peer.c, &tls_server, peer.memory, tls_server.memory) == 0
+        && tls_peer_handshake(&peer, deadline, head, &got, sizeof head) == 0) {
+        while (got < sizeof head && memmem(head, got, "\r\n\r\n", 4) == NULL)
+            if (tls_peer_receive(&peer, head, &got, sizeof head, deadline) != 1)
+                break;
+        if (tls_peer_write(&peer, a, n, tls_peer_records[(control >> 2) & 3], deadline, NULL, NULL, 0) == 0 && (control & 2)) {
+            httpasm_tls13_close(&peer.c);
+            tls_peer_flush(&peer, deadline, NULL, NULL, 0);
+        }
+    }
+    shutdown(fd, SHUT_WR);
+    char drain[4096];
+    while (recv(fd, drain, sizeof drain, 0) > 0)
+        ;
+    tls_peer_end(&peer);
+}
+#endif
 
 /* serve: the server thread: per connection, reads the request head, sends the current answer,
  * half-closes, and drains until the client closes. */
@@ -60,6 +114,15 @@ static void *serve(void *unused)
         answer_pending = 0;
         pthread_mutex_unlock(&lock);
         const uint8_t *a = answer;
+#ifdef FUZZ_TLS
+        serve_tls(fd, a, n, answer_control);
+        close(fd);
+        pthread_mutex_lock(&lock);
+        served = 1;
+        pthread_cond_signal(&done);
+        pthread_mutex_unlock(&lock);
+        continue;
+#endif
         char head[8192];
         size_t got = 0;
         while (got < sizeof head) {
@@ -101,6 +164,11 @@ int LLVMFuzzerInitialize(int *argc, char ***argv)
                    && getsockname(listener, (struct sockaddr *)&at, &len) == 0,
                "the listener: %d", errno);
     port = ntohs(at.sin_port);
+#ifdef FUZZ_TLS
+    tls_peer_server_config(&tls_server, &tls_key, tls_server_certificate, sizeof tls_server_certificate, tls_protocols,
+                           sizeof tls_protocols - 1);
+    tls_peer_client_config(&tls_client, tls_client_certificate, sizeof tls_client_certificate, tls_protocols, sizeof tls_protocols - 1);
+#endif
     pthread_t t;
     FUZZ_CHECK(pthread_create(&t, NULL, serve, NULL) == 0, "the server thread");
     return 0;
@@ -183,13 +251,20 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     pthread_mutex_lock(&lock);
     memcpy(answer, data + 1, size - 1);
     answer_length = size - 1;
+#ifdef FUZZ_TLS
+    answer_control = data[0];
+#endif
     answer_pending = 1;
     served = 0;
     pthread_cond_signal(&ready);
     pthread_mutex_unlock(&lock);
 
     int error = 0;
+#ifdef FUZZ_TLS
+    httpasm_client *client = httpasm_client_connect_tls(htonl(INADDR_LOOPBACK), port, 2000, &tls_client, NULL, &error);
+#else
     httpasm_client *client = httpasm_client_connect(htonl(INADDR_LOOPBACK), port, 2000, &error);
+#endif
     FUZZ_CHECK(client != NULL, "connect: %d", error);
     httpasm_request q;
     memset(&q, 0, sizeof q);
@@ -209,6 +284,14 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     size_t body_length = 0;
     uint32_t trailer_count = 0;
     int valid = expected(copy, size - 1, method, &h, fields, &body, &body_length, trailers, &trailer_count);
+#ifdef FUZZ_TLS
+    /* A body that runs to the close is whole only at close_notify (RFC 9112 9.8): after a FIN
+     * without it, anyone on the path may have cut it short, and the client must say so. */
+    if (valid && !(data[0] & 2) && (h.flags & HTTPASM_RESPONSE_HEAD_UNTIL_CLOSE)) {
+        FUZZ_CHECK(r == -ECONNRESET, "a body ended by a FIN without close_notify was taken (%d)", r);
+        valid = 0;
+    }
+#endif
     if (r == 0) {
         FUZZ_CHECK(valid, "the client took an answer the parsers find incomplete or invalid");
         FUZZ_CHECK(resp.head.status == h.status && resp.head.field_count == h.field_count && resp.head.flags == h.flags,

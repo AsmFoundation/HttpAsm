@@ -558,6 +558,13 @@ internal sealed unsafe class TlsClientHarness : IDisposable
         set => *(ulong*)((byte*)connection + TlsServerHarness.WriteSequenceOffset) = value;
     }
 
+    /// <summary>
+    /// The peer's record key's next sequence number (<see cref="TlsServerHarness.ReadSequenceOffset"/>):
+    /// the records opened under the server's current key. White-box and read only: a server's
+    /// KeyUpdate shows as this count starting over (step 5's tests), which no event reports.
+    /// </summary>
+    public ulong ReadSequence => *(ulong*)((byte*)connection + TlsServerHarness.ReadSequenceOffset);
+
     /// <summary>Changes the live configuration of a started connection (the C header forbids
     /// it; the engine must stay inside its memory all the same).</summary>
     /// <param name="edit">The change.</param>

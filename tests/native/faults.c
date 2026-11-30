@@ -12,7 +12,12 @@
  * stream's first window (the rest waits, copied, for the WINDOW_UPDATE that follows); then the
  * httpasm client's own requests (a small answer, one whose 64 KB head outgrows the client's
  * input, a 256 KiB one, and one whose own 5 KB head outgrows its output), the stop and the
- * destroy.
+ * destroy. Then HTTPS (M2 step 5): a second server under a TLS configuration (tickets issued),
+ * the httpasm client's same four requests over TLS (httpasm_client_connect_tls: the handshake,
+ * the records both ways, the sessions its tickets give), an HTTP/2 request over TLS through the
+ * engine as a client of its own (ALPN h2), an HTTP/1.1 request in the clear on the HTTPS port
+ * (answered with an alert), and that server's stop and destroy. A sweep entry may run the HTTPS
+ * steps first (scenario_https_first), so a system call's first calls are TLS paths' too.
  *
  *   1. Allocation failures. This program defines malloc, calloc and realloc (they interpose on
  *      the C library's for the whole process, libhttpasm.so included) and counts the calls; the
@@ -87,6 +92,7 @@
 extern void *__libc_malloc(size_t);
 extern void *__libc_calloc(size_t, size_t);
 extern void *__libc_realloc(void *, size_t);
+extern void *__libc_memalign(size_t, size_t);
 
 static _Atomic long allocations;     /* every allocation so far, both roles */
 
@@ -108,9 +114,11 @@ static long main_fail_at = -1;
  * call site instead (below). */
 static _Atomic long other_allocations;
 
-/* STEPS: the scenario steps the site tables have room for. The scenario takes 13: its
- * server's create and start, its ten raw connections, the client's, its stop and destroy. */
-#define STEPS 16
+/* STEPS: the scenario steps the site tables have room for. The scenario takes 18: its
+ * server's create and start, its ten raw connections, the client's, its stop and destroy; the
+ * HTTPS server's create and start, its client, its HTTP/2 and its cleartext connections, its
+ * stop and destroy. */
+#define STEPS 20
 
 /* step: the scenario's step, moved on by its own thread alone (step_enter) and only once the
  * server's threads are done with the step before: every step is one connection, and the next
@@ -304,6 +312,23 @@ void *realloc(void *p, size_t n)
         return __libc_realloc(p, n);
     failed_from(__builtin_return_address(0));
     return NULL;
+}
+
+/* posix_memalign: the TLS blocks' allocator (the server's connections, the client's), counted
+ * and failed as the others: glibc's own posix_memalign never calls the malloc above, so without
+ * this its failures would go untried. Returns 0 with *p set, or ENOMEM (*p left as it was, as
+ * POSIX has it). */
+int posix_memalign(void **p, size_t alignment, size_t n)
+{
+    if (fails(__builtin_return_address(0))) {
+        failed_from(__builtin_return_address(0));
+        return ENOMEM;
+    }
+    void *q = __libc_memalign(alignment, n);
+    if (q == NULL)
+        return ENOMEM;
+    *p = q;
+    return 0;
 }
 
 /* step_reset: empties the site tables and returns to step 0 (the server's create and start), at
@@ -560,6 +585,176 @@ static void build_messages(void)
     put_frame_into(h2_window, &h2_window_length, 8, 0, 3, raise, sizeof raise);     /* WINDOW_UPDATE, stream 3 */
 }
 
+/* ---- HTTPS (M2 step 5): the TLS layers under the same failures. */
+
+/* The HTTPS server's credential: tests/fuzz/tls_server.c's Ed25519 key and its self-signed
+ * certificate for "fuzz" (stack.c's too): a test pair, no secret of anyone's. */
+static const uint8_t tls_key_der[48] = {
+    0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+    0x05, 0x55, 0x06, 0x5a, 0xde, 0x7a, 0x65, 0xe3, 0x96, 0x71, 0x53, 0x36, 0x26, 0x7d, 0x7b, 0x22,
+    0xc8, 0x82, 0xde, 0x0a, 0xa2, 0xd4, 0x8a, 0xc0, 0x61, 0x68, 0xee, 0x4e, 0x6e, 0x82, 0xa8, 0x41,
+};
+static const uint8_t tls_cert_der[312] = {
+    0x30, 0x82, 0x01, 0x34, 0x30, 0x81, 0xe7, 0xa0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x14, 0x4b, 0xd7,
+    0x09, 0x49, 0xd0, 0xc0, 0xda, 0x8f, 0x6a, 0xb7, 0x51, 0x2a, 0x28, 0x13, 0x87, 0x8a, 0x3e, 0x94,
+    0x3f, 0xe2, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x30, 0x0f, 0x31, 0x0d, 0x30, 0x0b, 0x06,
+    0x03, 0x55, 0x04, 0x03, 0x0c, 0x04, 0x66, 0x75, 0x7a, 0x7a, 0x30, 0x20, 0x17, 0x0d, 0x32, 0x36,
+    0x31, 0x31, 0x32, 0x38, 0x30, 0x34, 0x32, 0x35, 0x34, 0x31, 0x5a, 0x18, 0x0f, 0x32, 0x31, 0x32,
+    0x36, 0x31, 0x31, 0x30, 0x34, 0x30, 0x34, 0x32, 0x35, 0x34, 0x31, 0x5a, 0x30, 0x0f, 0x31, 0x0d,
+    0x30, 0x0b, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x04, 0x66, 0x75, 0x7a, 0x7a, 0x30, 0x2a, 0x30,
+    0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00, 0x43, 0xdf, 0x9b, 0xa0, 0x7b, 0xcb, 0xf6,
+    0xd3, 0x6f, 0x1f, 0x2d, 0x95, 0xe6, 0x84, 0xa4, 0xf1, 0x5e, 0x5a, 0x34, 0xa3, 0x60, 0xf8, 0x54,
+    0x64, 0x3a, 0xd4, 0xc9, 0x53, 0x34, 0xcd, 0x2a, 0x19, 0xa3, 0x53, 0x30, 0x51, 0x30, 0x1d, 0x06,
+    0x03, 0x55, 0x1d, 0x0e, 0x04, 0x16, 0x04, 0x14, 0xb9, 0x3c, 0xa5, 0x04, 0x44, 0xe6, 0x1f, 0x04,
+    0x43, 0x15, 0xba, 0x69, 0x64, 0xd7, 0xf6, 0xeb, 0xe9, 0xba, 0x58, 0x90, 0x30, 0x1f, 0x06, 0x03,
+    0x55, 0x1d, 0x23, 0x04, 0x18, 0x30, 0x16, 0x80, 0x14, 0xb9, 0x3c, 0xa5, 0x04, 0x44, 0xe6, 0x1f,
+    0x04, 0x43, 0x15, 0xba, 0x69, 0x64, 0xd7, 0xf6, 0xeb, 0xe9, 0xba, 0x58, 0x90, 0x30, 0x0f, 0x06,
+    0x03, 0x55, 0x1d, 0x13, 0x01, 0x01, 0xff, 0x04, 0x05, 0x30, 0x03, 0x01, 0x01, 0xff, 0x30, 0x05,
+    0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x41, 0x00, 0x1f, 0xdd, 0x64, 0x30, 0x0f, 0x64, 0x6b, 0xb9,
+    0xee, 0x3a, 0x8b, 0xd2, 0x47, 0x5e, 0xb4, 0x84, 0xb9, 0x80, 0xbf, 0x58, 0xe4, 0x8e, 0xaa, 0x8d,
+    0x90, 0x65, 0xea, 0x58, 0xb1, 0x19, 0xce, 0x52, 0x4a, 0x5b, 0x4f, 0x95, 0x26, 0x93, 0x22, 0x4e,
+    0x04, 0x59, 0x01, 0x8d, 0x30, 0x03, 0x03, 0xbd, 0x58, 0x2d, 0x9e, 0x5e, 0x72, 0x0a, 0x13, 0xf5,
+    0xc7, 0x1e, 0xed, 0xc8, 0x82, 0x0c, 0x5b, 0x0b,
+};
+/* The configurations, built once by build_tls before any run (children inherit them): the
+ * server's (the library's random source and clock, h2 and http/1.1 over ALPN, one ticket key so
+ * tickets go out and the client saves sessions), the httpasm client's (http/1.1) and the engine
+ * client's for HTTP/2 (h2). */
+static httpasm_private_key tls_key;
+static httpasm_tls13_ticket_keys tls_ticket_keys;
+static httpasm_tls13_server_config tls_server_config;
+static httpasm_tls13_client_config tls_client_config;
+static httpasm_tls13_client_config tls_h2_config;
+static uint8_t tls_server_certificate[400], tls_client_certificate[8], tls_h2_certificate[8];
+static const uint8_t tls_server_protocols[] = "\x02h2\x08http/1.1";
+static const uint8_t tls_client_protocols[] = "\x08http/1.1";
+static const uint8_t tls_h2_protocols[] = "\x02h2";
+
+/* scenario_https_first: 1 runs the HTTPS steps before the cleartext ones (a sweep entry's
+ * choice: a system call's first SWEEP_LIMIT calls then include the TLS layers' own). */
+static int scenario_https_first;
+
+/* build_tls: the key loaded, the ticket key added, the three configurations initialized.
+ * Returns 0, or -1 when the library refused one (the program cannot test HTTPS then). */
+static int build_tls(void)
+{
+    static const uint8_t ticket_name[16] = "faults: ticket!";
+    static const uint8_t ticket_secret[32] = "faults: the ticket key's secret";
+    const uint8_t *chain[1] = { tls_cert_der };
+    size_t lengths[1] = { sizeof tls_cert_der };
+    if (httpasm_private_key_load(&tls_key, tls_key_der, sizeof tls_key_der) != HTTPASM_KEY_ED25519
+        || httpasm_tls13_ticket_keys_add(&tls_ticket_keys, ticket_name, ticket_secret) != 0)
+        return -1;
+    tls_server_config.key = &tls_key;
+    tls_server_config.random = httpasm_tls_random;
+    tls_server_config.time = httpasm_tls_time;
+    tls_server_config.ticket_keys = &tls_ticket_keys;
+    tls_server_config.alpn = tls_server_protocols;
+    tls_server_config.alpn_length = sizeof tls_server_protocols - 1;
+    if (httpasm_tls13_server_config_init(&tls_server_config, chain, lengths, 1, tls_server_certificate,
+                                         sizeof tls_server_certificate) != 0)
+        return -1;
+    tls_client_config.random = httpasm_tls_random;
+    tls_client_config.time = httpasm_tls_time;
+    tls_client_config.alpn = tls_client_protocols;
+    tls_client_config.alpn_length = sizeof tls_client_protocols - 1;
+    tls_h2_config.random = httpasm_tls_random;
+    tls_h2_config.time = httpasm_tls_time;
+    tls_h2_config.alpn = tls_h2_protocols;
+    tls_h2_config.alpn_length = sizeof tls_h2_protocols - 1;
+    if (httpasm_tls13_client_config_init(&tls_client_config, NULL, NULL, 0, tls_client_certificate, sizeof tls_client_certificate) != 0
+        || httpasm_tls13_client_config_init(&tls_h2_config, NULL, NULL, 0, tls_h2_certificate, sizeof tls_h2_certificate) != 0)
+        return -1;
+    return 0;
+}
+
+/* tls_flush: sends what the engine queued. Returns 0, or -1 when the socket refused it (the
+ * server closed). */
+static int tls_flush(int fd, httpasm_tls13_connection *c)
+{
+    const uint8_t *out;
+    size_t n;
+    while ((n = httpasm_tls13_output(c, &out)) > 0) {
+        ssize_t w = send(fd, out, n, MSG_NOSIGNAL);
+        if (w <= 0)
+            return -1;
+        httpasm_tls13_output_done(c, (size_t)w);
+    }
+    return 0;
+}
+
+/* tls_exchange: one connection to the HTTPS server through the TLS engine as a client of its
+ * own (httpasm_tls13_client_init, _receive, _send over the socket by hand): what the httpasm
+ * client cannot send - HTTP/2 (ALPN h2). The handshake under config; then the plaintext and our
+ * close_notify after it (the server answers what came before it, then closes: its close_notify,
+ * then its FIN); everything read until the FIN, each wait 1 s at most as exchange_raw's.
+ * Returns the plaintext octets received, or -1 when the connection or the handshake failed (an
+ * injected failure's outcome: the server's side is what is under test). */
+static ssize_t tls_exchange(uint16_t port, const httpasm_tls13_client_config *config, const void *plaintext, size_t n)
+{
+    static httpasm_tls13_connection c;          /* the scenario's thread's alone */
+    static uint8_t in[64 << 10];
+    uint8_t *memory = malloc(config->memory);
+    if (memory == NULL)
+        return -1;
+    memset(&c, 0, sizeof c);                    /* a refused start writes nothing: the wipe below meets zeros */
+    ssize_t received = 0;
+    int connected = 0, sent = 0;
+    size_t have = 0;
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    if (fd < 0 || connect(fd, (struct sockaddr *)&to, sizeof to) != 0
+        || httpasm_tls13_client_init(&c, config, memory, config->memory, NULL) != 0)
+        goto done;
+    for (;;) {
+        if (tls_flush(fd, &c) != 0)
+            break;
+        if (connected && !sent) {
+            const uint8_t *p = plaintext;
+            size_t left = n;
+            while (left > 0) {
+                int64_t taken = httpasm_tls13_send(&c, p, left);
+                if (taken < 0 || (taken == 0 && tls_flush(fd, &c) != 0))
+                    goto done;
+                p += taken;
+                left -= (size_t)taken;
+            }
+            httpasm_tls13_close(&c);
+            sent = 1;
+            continue;                           /* the data and close_notify go out */
+        }
+        struct pollfd pf = { .fd = fd, .events = POLLIN };
+        if (poll(&pf, 1, 1000) <= 0)
+            break;
+        ssize_t r = recv(fd, in + have, sizeof in - have, 0);
+        if (r <= 0)
+            break;
+        have += (size_t)r;
+        size_t at = 0;
+        while (at < have) {
+            httpasm_tls13_event e;
+            int64_t k = httpasm_tls13_receive(&c, in + at, have - at, &e);
+            if (k == 0)
+                break;                          /* the next record is not whole yet */
+            if (k < 0)
+                goto done;                      /* failed: its alert is queued, the end */
+            at += (size_t)k;
+            if (e.kind == HTTPASM_TLS_EVENT_CONNECTED)
+                connected = 1;
+            else if (e.kind == HTTPASM_TLS_EVENT_DATA)
+                received += (ssize_t)e.length;
+        }
+        memmove(in, in + at, have - at);
+        have -= at;
+    }
+done:
+    httpasm_tls13_wipe(&c);
+    free(memory);
+    if (fd >= 0)
+        close(fd);
+    return connected ? received : -1;
+}
+
 /* client_get: one GET by the httpasm client. Returns httpasm_client_send's result. */
 static int client_get(httpasm_client *c, const char *target)
 {
@@ -597,11 +792,12 @@ static int client_get_padded(httpasm_client *c)
     return httpasm_client_send(c, &q, NULL, 0, &r);
 }
 
-/* scenario: a server's whole life (this file's header lists its steps). Returns how far it
- * got: 0 all of it, 1-4 the step that reported a failure (an API's failure, which is an
- * acceptable outcome under injection). The raw connections' own failures are not counted:
- * they are this program's, and the steps after them go on. */
-static int scenario(void)
+/* cleartext_steps: the scenario's first half, a cleartext server's whole life (this file's
+ * header lists its steps). Returns how far it got: 0 all of it, 1-4 the step that reported a
+ * failure (an API's failure, which is an acceptable outcome under injection). The raw
+ * connections' own failures are not counted: they are this program's, and the steps after them
+ * go on. */
+static int cleartext_steps(void)
 {
     static const char h1[] = "GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
     static const char h1_defer[] = "GET /defer HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
@@ -621,7 +817,7 @@ static int scenario(void)
     /* Each connection below is a step of its own (step_enter before it): the other threads'
      * allocations are keyed by step and call site (fails), and exchange_raw returns only once
      * the server closed the connection, so a step's allocations never spill into the next. */
-    step_reset();
+    step_enter("the server's create and start");
     int error = 0;
     httpasm_server *s = httpasm_server_create(&o, &error);
     if (s == NULL)
@@ -671,6 +867,73 @@ static int scenario(void)
     return result;
 }
 
+/* https_steps: the scenario's HTTPS half (this file's header): a server under
+ * tls_server_config and the connections to it, each a step. Returns 0, or how far it got as
+ * scenario() reports it: 5 the server's create refused, 6 its start, 7 the client's TLS
+ * connect (the handshake included), 8 a request over it. */
+static int https_steps(void)
+{
+    static const char h1[] = "GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
+    static const unsigned char h2[] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+                                      "\x00\x00\x00\x04\x00\x00\x00\x00\x00"                              /* SETTINGS */
+                                      "\x00\x00\x06\x01\x05\x00\x00\x00\x01\x82\x87\x84\x41\x01\x61";    /* HEADERS: GET https / a */
+    static const char name[] = "fuzz";         /* the certificate's name, as server_name */
+    httpasm_server_options o;
+    memset(&o, 0, sizeof o);
+    o.handler = handler;
+    o.workers = scenario_workers;
+    o.flags = scenario_flags;
+    o.bind_address = htonl(INADDR_LOOPBACK);
+    o.tls = &tls_server_config;
+    step_enter("the HTTPS server's create and start");
+    int error = 0;
+    httpasm_server *s = httpasm_server_create(&o, &error);
+    if (s == NULL)
+        return 5;
+    if (httpasm_server_start(s) != 0) {
+        httpasm_server_destroy(s);
+        return 6;
+    }
+    uint16_t port = httpasm_server_port(s);
+    step_enter("HTTPS: the client's requests");
+    int result = 0;
+    httpasm_tls13_client_options options;
+    memset(&options, 0, sizeof options);
+    options.server_name = name;
+    options.server_name_length = sizeof name - 1;
+    httpasm_client *c = httpasm_client_connect_tls(htonl(INADDR_LOOPBACK), port, 3000, &tls_client_config, &options, &error);
+    if (c == NULL) {
+        result = 7;
+    } else {
+        /* the same four as in the clear: the records carry a 64 KB head, a 256 KiB body and a
+         * 5 KB request head; the tickets that came are saved as sessions on the way */
+        if (client_get(c, "/") != 0 || client_get(c, "/large-head") != 0 || client_get(c, "/big") != 0 || client_get_padded(c) != 0)
+            result = 8;
+        uint8_t session[1024];
+        (void)httpasm_client_session(c, session, sizeof session);
+        httpasm_client_close(c);
+    }
+    step_enter("HTTPS: HTTP/2 GET / over TLS");
+    tls_exchange(port, &tls_h2_config, h2, sizeof h2 - 1);
+    step_enter("HTTPS: HTTP/1.1 in the clear (an alert)");
+    exchange_raw(port, h1, sizeof h1 - 1);
+    step_enter("the HTTPS server's stop and destroy");
+    httpasm_server_stop(s);
+    httpasm_server_destroy(s);
+    return result;
+}
+
+/* scenario: both halves, cleartext then HTTPS (HTTPS first when scenario_https_first is set),
+ * from step 0. Returns 0 when both went whole, else the first half's failure code (1-4 the
+ * cleartext steps', 5-8 the HTTPS steps'), as cleartext_steps and https_steps report them. */
+static int scenario(void)
+{
+    step_reset();
+    int first = scenario_https_first ? https_steps() : cleartext_steps();
+    int second = scenario_https_first ? cleartext_steps() : https_steps();
+    return first != 0 ? first : second;
+}
+
 /* ---- 2. System calls: a seccomp filter failing one, with an errno. */
 
 /* fail_syscall: installs a filter on this process that fails syscall nr with err. Returns 0, or
@@ -693,8 +956,9 @@ static int fail_syscall(int nr, int err)
 }
 
 /* outcomes[k]: how many children ended with scenario() returning k (0: the whole scenario,
- * 1-4: the step whose API reported the failure, 100: the filter could not be installed) - the
- * evidence that the injected failures reach the library rather than passing unnoticed. */
+ * 1-4: the cleartext step whose API reported the failure, 5-8: the HTTPS step's, 100: the
+ * filter could not be installed) - the evidence that the injected failures reach the library
+ * rather than passing unnoticed. */
 static long outcomes[101];
 
 /* CHILD_CPU_LIMIT: the most CPU seconds a child may use. A whole scenario takes tens of
@@ -1162,13 +1426,15 @@ static void start_supervised(long unused)
 /* sweep_entry: one system call, the errno its failing call returns, and the scenario's server
  * options for it (thread creation is swept with two workers, so the second one's failure
  * leaves a server partly started; the CPU count with workers 0; io_uring's calls on a server
- * asking for io_uring). */
+ * asking for io_uring), and whether the HTTPS steps run first (https: a call the cleartext
+ * steps make more than SWEEP_LIMIT times would otherwise never fail inside the TLS layers). */
 struct sweep_entry {
     int nr;
     int err;
     uint32_t workers;
     uint16_t flags;
     const char *name;
+    int https;
 };
 
 /* The entry sweep() is running, and its count: for configure_call and report_call. */
@@ -1195,6 +1461,7 @@ static int sweep(const struct sweep_entry *entry, long *runs)
     char how[128];
     scenario_workers = entry->workers;
     scenario_flags = entry->flags;
+    scenario_https_first = entry->https;
     notify_nr = entry->nr;
     notify_err = entry->err;
     notify_fail_at = 0;
@@ -1212,6 +1479,7 @@ static int sweep(const struct sweep_entry *entry, long *runs)
     *runs += 1 + last;
     scenario_workers = 1;
     scenario_flags = 0;
+    scenario_https_first = 0;
     return failed;
 }
 
@@ -1396,6 +1664,10 @@ int main(int argc, char **argv)
     char how[128];
     main_thread = 1;
     build_messages();
+    if (build_tls() != 0) {
+        fprintf(stderr, "faults: the library refused the HTTPS configurations\n");
+        return 1;
+    }
     if (argc == 3 && strcmp(argv[1], "alloc-main") == 0) {
         main_fail_at = main_allocations + atol(argv[2]);    /* from the scenario's start, as a child's */
         debug_alloc = 1;
@@ -1454,6 +1726,7 @@ int main(int argc, char **argv)
         { SYS_sendmsg, ENOBUFS, "sendmsg ENOBUFS" },     { SYS_connect, ECONNREFUSED, "connect ECONNREFUSED" },
         { SYS_clone3, EAGAIN, "clone3 EAGAIN" },         { SYS_clone, EAGAIN, "clone EAGAIN" },
         { SYS_shutdown, ENOTCONN, "shutdown ENOTCONN" }, { SYS_timerfd_create, EMFILE, "timerfd_create EMFILE" },
+        { SYS_getrandom, ENOSYS, "getrandom ENOSYS (no TLS handshake can draw)" },
     };
     int syscall_failures = 0;
     for (size_t i = 0; i < sizeof calls / sizeof calls[0]; i++) {
@@ -1468,39 +1741,52 @@ int main(int argc, char **argv)
      * the errnos those calls can see: the transient ones (EINTR, EAGAIN, a peer gone) as well
      * as the lasting ones section 2 tries. */
     static const struct sweep_entry entries[] = {
-        { SYS_socket, EMFILE, 1, 0, "socket EMFILE" },
-        { SYS_setsockopt, ENOMEM, 1, 0, "setsockopt ENOMEM" },
-        { SYS_bind, EADDRINUSE, 1, 0, "bind EADDRINUSE" },
-        { SYS_listen, ENOBUFS, 1, 0, "listen ENOBUFS" },
-        { SYS_getsockname, ENOBUFS, 1, 0, "getsockname ENOBUFS" },
-        { SYS_epoll_create1, EMFILE, 1, 0, "epoll_create1 EMFILE" },
-        { SYS_epoll_ctl, ENOMEM, 1, 0, "epoll_ctl ENOMEM" },
-        { SYS_epoll_wait, EINTR, 1, 0, "epoll_wait EINTR" },
-        { SYS_eventfd2, EMFILE, 1, 0, "eventfd2 EMFILE" },
-        { SYS_accept4, ECONNABORTED, 1, 0, "accept4 ECONNABORTED" },
-        { SYS_accept4, EINTR, 1, 0, "accept4 EINTR" },
-        { SYS_accept4, ENFILE, 1, 0, "accept4 ENFILE" },
-        { SYS_accept4, ENOBUFS, 1, 0, "accept4 ENOBUFS" },
-        { SYS_accept4, ENOMEM, 1, 0, "accept4 ENOMEM" },
-        { SYS_recvfrom, EINTR, 1, 0, "recvfrom EINTR" },
-        { SYS_recvfrom, EAGAIN, 1, 0, "recvfrom EAGAIN" },
-        { SYS_recvfrom, ECONNRESET, 1, 0, "recvfrom ECONNRESET" },
-        { SYS_sendto, EINTR, 1, 0, "sendto EINTR" },
-        { SYS_sendto, EAGAIN, 1, 0, "sendto EAGAIN" },
-        { SYS_sendto, EPIPE, 1, 0, "sendto EPIPE" },
-        { SYS_sendmsg, EINTR, 1, 0, "sendmsg EINTR" },
-        { SYS_sendmsg, EAGAIN, 1, 0, "sendmsg EAGAIN" },
-        { SYS_sendmsg, EPIPE, 1, 0, "sendmsg EPIPE" },
-        { SYS_connect, ECONNREFUSED, 1, 0, "connect ECONNREFUSED" },
-        { SYS_poll, EINTR, 1, 0, "poll EINTR" },
-        { SYS_getsockopt, ENOBUFS, 1, 0, "getsockopt ENOBUFS" },
-        { SYS_shutdown, ENOTCONN, 1, 0, "shutdown ENOTCONN" },
-        { SYS_read, EAGAIN, 1, 0, "read EAGAIN" },
-        { SYS_clone3, EAGAIN, 2, 0, "clone3 EAGAIN (two workers)" },
-        { SYS_sched_getaffinity, EINVAL, 0, 0, "sched_getaffinity EINVAL (one worker per CPU)" },
-        { SYS_io_uring_setup, ENOMEM, 1, HTTPASM_SERVER_URING, "io_uring_setup ENOMEM" },
-        { SYS_io_uring_setup, ENOMEM, 2, HTTPASM_SERVER_URING, "io_uring_setup ENOMEM (two workers: one on epoll)" },
-        { SYS_mmap, ENOMEM, 1, HTTPASM_SERVER_URING, "mmap ENOMEM (io_uring)" },
+        { SYS_socket, EMFILE, 1, 0, "socket EMFILE", 0 },
+        { SYS_setsockopt, ENOMEM, 1, 0, "setsockopt ENOMEM", 0 },
+        { SYS_bind, EADDRINUSE, 1, 0, "bind EADDRINUSE", 0 },
+        { SYS_listen, ENOBUFS, 1, 0, "listen ENOBUFS", 0 },
+        { SYS_getsockname, ENOBUFS, 1, 0, "getsockname ENOBUFS", 0 },
+        { SYS_epoll_create1, EMFILE, 1, 0, "epoll_create1 EMFILE", 0 },
+        { SYS_epoll_ctl, ENOMEM, 1, 0, "epoll_ctl ENOMEM", 0 },
+        { SYS_epoll_wait, EINTR, 1, 0, "epoll_wait EINTR", 0 },
+        { SYS_eventfd2, EMFILE, 1, 0, "eventfd2 EMFILE", 0 },
+        { SYS_accept4, ECONNABORTED, 1, 0, "accept4 ECONNABORTED", 0 },
+        { SYS_accept4, EINTR, 1, 0, "accept4 EINTR", 0 },
+        { SYS_accept4, ENFILE, 1, 0, "accept4 ENFILE", 0 },
+        { SYS_accept4, ENOBUFS, 1, 0, "accept4 ENOBUFS", 0 },
+        { SYS_accept4, ENOMEM, 1, 0, "accept4 ENOMEM", 0 },
+        { SYS_recvfrom, EINTR, 1, 0, "recvfrom EINTR", 0 },
+        { SYS_recvfrom, EAGAIN, 1, 0, "recvfrom EAGAIN", 0 },
+        { SYS_recvfrom, ECONNRESET, 1, 0, "recvfrom ECONNRESET", 0 },
+        { SYS_sendto, EINTR, 1, 0, "sendto EINTR", 0 },
+        { SYS_sendto, EAGAIN, 1, 0, "sendto EAGAIN", 0 },
+        { SYS_sendto, EPIPE, 1, 0, "sendto EPIPE", 0 },
+        { SYS_sendmsg, EINTR, 1, 0, "sendmsg EINTR", 0 },
+        { SYS_sendmsg, EAGAIN, 1, 0, "sendmsg EAGAIN", 0 },
+        { SYS_sendmsg, EPIPE, 1, 0, "sendmsg EPIPE", 0 },
+        { SYS_connect, ECONNREFUSED, 1, 0, "connect ECONNREFUSED", 0 },
+        { SYS_poll, EINTR, 1, 0, "poll EINTR", 0 },
+        { SYS_getsockopt, ENOBUFS, 1, 0, "getsockopt ENOBUFS", 0 },
+        { SYS_shutdown, ENOTCONN, 1, 0, "shutdown ENOTCONN", 0 },
+        { SYS_read, EAGAIN, 1, 0, "read EAGAIN", 0 },
+        { SYS_clone3, EAGAIN, 2, 0, "clone3 EAGAIN (two workers)", 0 },
+        { SYS_sched_getaffinity, EINVAL, 0, 0, "sched_getaffinity EINVAL (one worker per CPU)", 0 },
+        { SYS_io_uring_setup, ENOMEM, 1, HTTPASM_SERVER_URING, "io_uring_setup ENOMEM", 0 },
+        { SYS_io_uring_setup, ENOMEM, 2, HTTPASM_SERVER_URING, "io_uring_setup ENOMEM (two workers: one on epoll)", 0 },
+        { SYS_mmap, ENOMEM, 1, HTTPASM_SERVER_URING, "mmap ENOMEM (io_uring)", 0 },
+        /* HTTPS first: the TLS layers' own calls among each one's first SWEEP_LIMIT (records read
+         * into tlsc.tin and the client's, sent from tout and the engine's output, close_notify's
+         * shutdown, the handshakes' draws) */
+        { SYS_recvfrom, EINTR, 1, 0, "recvfrom EINTR (HTTPS first)", 1 },
+        { SYS_recvfrom, EAGAIN, 1, 0, "recvfrom EAGAIN (HTTPS first)", 1 },
+        { SYS_recvfrom, ECONNRESET, 1, 0, "recvfrom ECONNRESET (HTTPS first)", 1 },
+        { SYS_sendto, EINTR, 1, 0, "sendto EINTR (HTTPS first)", 1 },
+        { SYS_sendto, EAGAIN, 1, 0, "sendto EAGAIN (HTTPS first)", 1 },
+        { SYS_sendto, EPIPE, 1, 0, "sendto EPIPE (HTTPS first)", 1 },
+        { SYS_shutdown, ENOTCONN, 1, 0, "shutdown ENOTCONN (HTTPS first)", 1 },
+        { SYS_getrandom, EINTR, 1, 0, "getrandom EINTR", 1 },
+        { SYS_getrandom, EIO, 1, 0, "getrandom EIO", 1 },
+        { SYS_recvfrom, EINTR, 1, HTTPASM_SERVER_URING, "recvfrom EINTR (HTTPS first, io_uring)", 1 },
     };
     /* Not swept, measured 2026-11-26: io_uring_enter, whose completions run as the caller's
      * task work, which the notification's wait holds back - even a counting run, failing
@@ -1525,8 +1811,10 @@ int main(int argc, char **argv)
     }
 
     printf("faults: the children's scenarios: %ld whole, %ld refused at create, %ld at start, %ld at the client's connect, "
-           "%ld at its send, %ld without a filter; the most CPU a child used: %.2f s (the limit is %.1f s)\n",
-           outcomes[0], outcomes[1], outcomes[2], outcomes[3], outcomes[4], outcomes[100], child_cpu_most, CHILD_CPU_LIMIT);
+           "%ld at its send; HTTPS: %ld at create, %ld at start, %ld at the client's TLS connect, %ld at its send; %ld without "
+           "a filter; the most CPU a child used: %.2f s (the limit is %.1f s)\n",
+           outcomes[0], outcomes[1], outcomes[2], outcomes[3], outcomes[4], outcomes[5], outcomes[6], outcomes[7], outcomes[8],
+           outcomes[100], child_cpu_most, CHILD_CPU_LIMIT);
 
     int exhausted = exhaustion(0, "epoll", 0) + exhaustion(HTTPASM_SERVER_URING, "io_uring", 0)
                     + exhaustion(0, "epoll, 50 ms idle", 50) + exhaustion(HTTPASM_SERVER_URING, "io_uring, 50 ms idle", 50)
