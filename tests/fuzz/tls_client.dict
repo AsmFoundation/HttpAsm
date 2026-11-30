@@ -5,7 +5,9 @@
 # Finished, NewSessionTicket, KeyUpdate), a HelloRetryRequest's random, the client's
 # legacy_session_id as the fuzzer's counter draws it (draws 33..64), legacy_version, the
 # extension types a ServerHello and a retry carry (and some they may not), supported_versions'
-# selected versions, the groups, the suites, and the key_share entries' heads.
+# selected versions, the groups, the suites, and the key_share entries' heads; 4e's: a
+# ServerHello's pre_shared_key (identity 0 and 1), early_data and ticket_request answers,
+# EndOfEarlyData, and a NewSessionTicket's early_data extension.
 "\x16\x03\x03"
 "\x17\x03\x03"
 "\x15\x03\x03\x00\x02"
@@ -49,3 +51,9 @@
 "\x00\x1d\x00\x20"
 "\x00\x17\x00\x41\x04"
 "\x00\x33\x00\x02\x00\x17"
+"\x00\x29\x00\x02\x00\x00"
+"\x00\x29\x00\x02\x00\x01"
+"\x00\x2a\x00\x00"
+"\x00\x3a\x00\x01"
+"\x05\x00\x00\x00"
+"\x00\x2a\x00\x04\x00\x00\x04\x00"

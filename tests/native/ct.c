@@ -1669,6 +1669,9 @@ typedef struct {
     uint32_t alert;                             /* a failure's alert */
     uint8_t data[4096];                         /* application data delivered (public once taken) */
     size_t data_length;
+    uint8_t early[4096];                        /* 0-RTT data delivered (4e: EARLY_DATA, public once taken) */
+    size_t early_length;
+    uint32_t connected;                         /* CONNECTED's flags (4e: RESUMED, EARLY_*) */
 } ct_events;
 
 /* ct_pump: the client's records to the server, one receive each (what it reports kept in ev; a
@@ -1927,6 +1930,24 @@ static int ct_peer_draw(void *context, uint8_t *out, size_t length)
     return 0;
 }
 
+/* The sessions a client saved from its TICKET events (4e: ct_resumption's), the last first out of
+ * room: each holds its PSK, secret as the resumption secret it came from. */
+static uint8_t ct_sessions[8][512];
+static size_t ct_session_lengths[8];
+static unsigned ct_session_count;
+
+/* ct_keep_tickets: a TICKET event's tickets saved (httpasm_tls13_session_save) while they are
+ * still the connection's (until its next receive).
+ *   c  the client connection; count  the event's length. */
+static void ct_keep_tickets(httpasm_tls13_connection *c, size_t count)
+{
+    for (size_t i = 0; i < count && ct_session_count < 8; i++) {
+        int64_t n = httpasm_tls13_session_save(c, i, ct_sessions[ct_session_count], sizeof ct_sessions[0]);
+        if (n > 0)
+            ct_session_lengths[ct_session_count++] = (size_t)n;
+    }
+}
+
 /* ct_feed: octets to a connection, one receive each, until they are taken or it fails; what it
  * reports kept in ev (application data marked public first: the caller's to read).
  *   c  the connection; in, n  whole records (opened in place: the caller's copy); ev  the
@@ -1949,6 +1970,17 @@ static void ct_feed(httpasm_tls13_connection *c, uint8_t *in, size_t n, ct_event
                 ev->data_length += e.length;
             }
         }
+        if (e.kind == HTTPASM_TLS_EVENT_EARLY_DATA) {
+            public(e.data, e.length);           /* (the caller's to read, as DATA's) */
+            if (ev->early_length + e.length <= sizeof ev->early) {
+                memcpy(ev->early + ev->early_length, e.data, e.length);
+                ev->early_length += e.length;
+            }
+        }
+        if (e.kind == HTTPASM_TLS_EVENT_CONNECTED)
+            ev->connected = e.flags;
+        if (e.kind == HTTPASM_TLS_EVENT_TICKET)
+            ct_keep_tickets(c, e.length);
         at += (size_t)taken;
     }
 }
@@ -2175,8 +2207,185 @@ static const ct_client_scenario ct_client_scenarios[] = {
       CK_ED25519, 0, { 0 }, CT_NONE, 0, CT_FORGE_RECORD },
 };
 
+/* ---- the engine: resumption and 0-RTT (M2 step 4e) --------------------------------------------
+ * Both engines with every 4e secret marked: the server's ticket keys (their secrets: loaded into
+ * httpasm_tls13_ticket_keys by plain moves, read under its sequence lock), both sides' draws
+ * (ct_draw: the server's ticket_age_add and ticket salts among them, the client's shares), the
+ * client's sessions (their PSKs, from the resumption secret through session_save), the early
+ * data the client sends; the server's key is the engine scenarios' (secret, from its PEM). What
+ * 4e publishes by design: a NewSessionTicket once built (its sealed ticket, salt and age_add go to
+ * the client), an opened ticket's state but its PSK (the suite, times and flags steer the
+ * handshake), the binder the client sends (its hello is on the wire), the AEAD's and the binder
+ * comparison's verdicts, and the replay filter (keyed by the verified binder, public on the
+ * wire). Down every 4e path: tickets sealed after a full handshake and saved by the client; a
+ * resumption with 0-RTT accepted (the binder made and checked, the early secret and keys, early
+ * data both ways of the record layer, EndOfEarlyData), new tickets after it; 0-RTT rejected (its
+ * records skipped by trial decryption); a resumption after a HelloRetryRequest (the binder over
+ * the transcript's copy); a binder forged on the wire (decrypt_error). */
+static httpasm_tls13_ticket_keys ct_ticket_keys;
+static uint8_t ct_replay_memory[64 + 8 * 64];
+
+/* ct_clock: the configurations' clock (a fixed instant: every tier sees the same tickets' ages).
+ *   context  unused. Returns 2027-01-01T00:00:00Z in milliseconds. */
+static uint64_t ct_clock(void *context)
+{
+    (void)context;
+    return 1798761600000ull;
+}
+
+/* ct_resume_pair: both sides configured for 4e and started: the server (ct_peer) with the engine
+ * scenarios' secret Ed25519 key, ct_draw, the ticket keys, the replay filter and max_early_data;
+ * the client (ct_client_connection) with ct_draw and the clock, offering a session when given.
+ *   early  the server's max_early_data (0: no 0-RTT); groups, server_groups  the client's two
+ *   groups (one share: the first's) and the server's one group; session, length  the session (NULL:
+ *   none); flags  client_init's. Returns 0, or 1 when a configuration or a start was refused. */
+static int ct_resume_pair(uint32_t early, const uint16_t groups[2], uint16_t server_group, const uint8_t *session,
+                          size_t length, uint32_t flags)
+{
+    memset(&ct_peer_config, 0, sizeof ct_peer_config);
+    ct_peer_config.key = &ct_server_keys[CK_ED25519];
+    ct_peer_config.random = ct_draw;
+    ct_peer_config.groups[0] = server_group;
+    ct_peer_config.group_count = 1;
+    ct_peer_config.time = ct_clock;
+    ct_peer_config.ticket_keys = &ct_ticket_keys;
+    ct_peer_config.replay = (httpasm_tls13_replay *)ct_replay_memory;
+    ct_peer_config.max_early_data = early;
+    const uint8_t *chain[1] = { ct_keys[CK_ED25519].certificate };
+    size_t lengths[1] = { ct_keys[CK_ED25519].certificate_length };
+    memset(&ct_client_config, 0, sizeof ct_client_config);
+    ct_client_config.random = ct_draw;
+    ct_client_config.time = ct_clock;
+    ct_client_config.suites[0] = HTTPASM_TLS_AES_128_GCM_SHA256;
+    ct_client_config.suite_count = 1;
+    ct_client_config.groups[0] = groups[0];
+    ct_client_config.groups[1] = groups[1];
+    ct_client_config.group_count = 2;
+    ct_client_config.share_count = 1;
+    if (httpasm_tls13_server_config_init(&ct_peer_config, chain, lengths, 1, ct_peer_certificate_message,
+                                         sizeof ct_peer_certificate_message) != 0
+        || ct_peer_config.memory > sizeof ct_peer_memory
+        || httpasm_tls13_client_config_init(&ct_client_config, NULL, NULL, 0, ct_client_certificate_message,
+                                            sizeof ct_client_certificate_message) != 0
+        || ct_client_config.memory > sizeof ct_client_memory
+        || httpasm_tls13_server_init(&ct_peer, &ct_peer_config, ct_peer_memory, ct_peer_config.memory) != 0)
+        return 1;
+    if (httpasm_tls13_client_init(&ct_client_connection, &ct_client_config, ct_client_memory, ct_client_config.memory,
+                                  session, length, flags) != 0) {
+        httpasm_tls13_wipe(&ct_peer);
+        return 1;
+    }
+    return 0;
+}
+
+/* ct_resumption: the 4e scenarios at this tier (see the section's header), each step's outcome
+ * checked, both connections wiped after each, the keys and sessions made public and zeroed at the
+ * end.
+ *   tier  its name, for the messages. */
+static void ct_resumption(const char *tier)
+{
+    static const uint16_t x25519[2] = { HTTPASM_TLS_GROUP_X25519, HTTPASM_TLS_GROUP_SECP256R1 };
+    char what[200];
+    uint8_t name[16], key[32];
+    fill(name, sizeof name, 7000);
+    fill(key, sizeof key, 7001);
+    secret(key, sizeof key);
+    memset(&ct_ticket_keys, 0, sizeof ct_ticket_keys);
+    expect(httpasm_tls13_ticket_keys_add(&ct_ticket_keys, name, key) == 0, "4e: the ticket key", tier);
+    expect(httpasm_tls13_replay_init((httpasm_tls13_replay *)ct_replay_memory, sizeof ct_replay_memory, 10000,
+                                     ct_clock(NULL) - 20000) == 0, "4e: the replay filter", tier);
+    ct_session_count = 0;
+    ct_events cev, sev;
+
+    /* a full handshake: two tickets sealed under the secret key, saved by the client */
+    snprintf(what, sizeof what, "4e: a full handshake's tickets");
+    if (ct_resume_pair(4096, x25519, HTTPASM_TLS_GROUP_X25519, NULL, 0, 0) != 0) {
+        expect(0, what, tier);
+        return;
+    }
+    ct_pair_pump(&cev, &sev);
+    expect((cev.kinds & 1u << HTTPASM_TLS_EVENT_CONNECTED) && (sev.kinds & 1u << HTTPASM_TLS_EVENT_CONNECTED)
+           && (cev.kinds & 1u << HTTPASM_TLS_EVENT_TICKET) && ct_session_count == 2, what, tier);
+    httpasm_tls13_wipe(&ct_client_connection);
+    httpasm_tls13_wipe(&ct_peer);
+    if (ct_session_count < 2)
+        return;
+
+    /* a resumption with 0-RTT accepted: early data out under the early key, in at the server */
+    static uint8_t early[700];
+    fill(early, sizeof early, 7002);
+    snprintf(what, sizeof what, "4e: a resumption with 0-RTT accepted");
+    if (ct_resume_pair(4096, x25519, HTTPASM_TLS_GROUP_X25519, ct_sessions[0], ct_session_lengths[0],
+                       HTTPASM_TLS_RESUME_EARLY_DATA) != 0) {
+        expect(0, what, tier);
+        return;
+    }
+    secret(early, sizeof early);
+    expect(httpasm_tls13_send(&ct_client_connection, early, sizeof early) == (int64_t)sizeof early, what, tier);
+    public(early, sizeof early);
+    ct_pair_pump(&cev, &sev);
+    expect(cev.connected == (HTTPASM_TLS_EVENT_RESUMED | HTTPASM_TLS_EVENT_EARLY_ACCEPTED)
+           && sev.connected == (HTTPASM_TLS_EVENT_RESUMED | HTTPASM_TLS_EVENT_EARLY_ACCEPTED)
+           && sev.early_length == sizeof early && memcmp(sev.early, early, sizeof early) == 0
+           && httpasm_tls13_resumed(&ct_client_connection, NULL) == 2 && httpasm_tls13_resumed(&ct_peer, NULL) == 1, what, tier);
+    httpasm_tls13_wipe(&ct_client_connection);
+    httpasm_tls13_wipe(&ct_peer);
+
+    /* 0-RTT rejected (the server allows none now): the early records skipped by trial decryption */
+    snprintf(what, sizeof what, "4e: a resumption with 0-RTT rejected");
+    if (ct_resume_pair(0, x25519, HTTPASM_TLS_GROUP_X25519, ct_sessions[1], ct_session_lengths[1],
+                       HTTPASM_TLS_RESUME_EARLY_DATA) != 0) {
+        expect(0, what, tier);
+        return;
+    }
+    secret(early, sizeof early);
+    expect(httpasm_tls13_send(&ct_client_connection, early, sizeof early) == (int64_t)sizeof early, what, tier);
+    public(early, sizeof early);
+    ct_pair_pump(&cev, &sev);
+    expect(cev.connected == (HTTPASM_TLS_EVENT_RESUMED | HTTPASM_TLS_EVENT_EARLY_REJECTED)
+           && sev.connected == (HTTPASM_TLS_EVENT_RESUMED | HTTPASM_TLS_EVENT_EARLY_REJECTED) && sev.early_length == 0, what, tier);
+    httpasm_tls13_wipe(&ct_client_connection);
+    httpasm_tls13_wipe(&ct_peer);
+
+    /* a resumption after a HelloRetryRequest (x25519 shared, secp256r1 the server's one group) */
+    snprintf(what, sizeof what, "4e: a resumption after a retry");
+    if (ct_resume_pair(4096, x25519, HTTPASM_TLS_GROUP_SECP256R1, ct_sessions[2], ct_session_lengths[2], 0) != 0) {
+        expect(0, what, tier);
+        return;
+    }
+    ct_pair_pump(&cev, &sev);
+    expect(cev.connected == HTTPASM_TLS_EVENT_RESUMED && sev.connected == HTTPASM_TLS_EVENT_RESUMED, what, tier);
+    httpasm_tls13_wipe(&ct_client_connection);
+    httpasm_tls13_wipe(&ct_peer);
+
+    /* a binder forged on the wire: its last octet flipped (the hello's last: pre_shared_key is
+       the last extension, its binder the last field): decrypt_error, the verdict public */
+    snprintf(what, sizeof what, "4e: a forged binder");
+    if (ct_resume_pair(4096, x25519, HTTPASM_TLS_GROUP_X25519, ct_sessions[3], ct_session_lengths[3], 0) != 0) {
+        expect(0, what, tier);
+        return;
+    }
+    const uint8_t *queued;
+    size_t n = httpasm_tls13_output(&ct_client_connection, &queued);
+    public(queued, n);
+    memcpy(ct_wire, queued, n);
+    httpasm_tls13_output_done(&ct_client_connection, n);
+    ct_wire[n - 1] ^= 1;
+    memset(&sev, 0, sizeof sev);
+    ct_feed(&ct_peer, ct_wire, n, &sev);
+    expect((sev.kinds & 1u << HTTPASM_TLS_EVENT_FAILED) && sev.alert == HTTPASM_TLS_ALERT_DECRYPT_ERROR, what, tier);
+    httpasm_tls13_wipe(&ct_client_connection);
+    httpasm_tls13_wipe(&ct_peer);
+
+    public(&ct_ticket_keys, sizeof ct_ticket_keys);
+    memset(&ct_ticket_keys, 0, sizeof ct_ticket_keys);
+    public(key, sizeof key);
+    public(ct_sessions, sizeof ct_sessions);
+    memset(ct_sessions, 0, sizeof ct_sessions);
+}
+
 /* engine: the server engine's handshakes (ct_scenarios), then the client engine's
- * (ct_client_scenarios), at this tier: the keys loaded from PEM texts whose base64 is secret (so
+ * (ct_client_scenarios), then 4e's (ct_resumption), at this tier: the keys loaded from PEM texts whose base64 is secret (so
  * the loader's own outputs are checked as the engines use them: what it leaves secret stays so)
  * for the engine under test, and from their DER files unmarked for the client engine's server;
  * made public and zeroed again after the last.
@@ -2198,6 +2407,7 @@ static void engine(const char *tier)
         ct_handshake(&ct_scenarios[s], tier);
     for (size_t s = 0; s < sizeof ct_client_scenarios / sizeof ct_client_scenarios[0]; s++)
         ct_client_handshake(&ct_client_scenarios[s], tier);
+    ct_resumption(tier);
     for (int k = 0; k < CK_COUNT; k++) {
         public(&ct_server_keys[k], sizeof ct_server_keys[k]);
         memset(&ct_server_keys[k], 0, sizeof ct_server_keys[k]);

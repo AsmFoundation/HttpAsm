@@ -36,6 +36,7 @@ public sealed class TlsServerPskTests
         state.Suite = 0x1301;
         state.AgeAdd = AgeAdd;
         state.Created = world.Server.Now - 1000;
+        state.Authenticated = state.Created;
         state.Lifetime = 7200;
         state.MaxEarlyData = 1024;
         psk.CopyTo(new Span<byte>(state.Psk, 48));
@@ -344,5 +345,165 @@ public sealed class TlsServerPskTests
             client.Take(server.TakeOutput());
             Assert.Equal(asked, client.Tickets.Count);
         }
+    }
+    /// <summary>
+    /// A hello without signature_algorithms (RFC 9846 9.2: required only without a PSK): resumed
+    /// when the server takes its PSK (the scheme left unchosen: no CertificateVerify is made), and
+    /// missing_extension when the PSK it offers is not one the server holds (a full handshake would
+    /// need the list).
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9846-4.3.11-7#2")]
+    public void NeedsSignatureAlgorithmsOnlyWithoutAPsk()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new TlsTickets();
+        using TicketStore store = Store(world, out byte[] psk);
+        using (TlsServerHarness server = Server(world, store))
+        using (TlsTestClient client = Offering(psk))
+        {
+            client.Omit.Add(13);
+            TlsServerRulesTests.Complete(server, client);
+            Assert.Equal(0, client.SelectedIdentity);
+            Assert.Equal(1, server.Resumed().Answer);
+        }
+
+        using (TlsServerHarness server = Server(world, store))
+        using (var client = new TlsTestClient { Suites = [0x1301] })
+        {
+            client.Psks.Add(("not-ours"u8.ToArray(), 0u, RandomNumberGenerator.GetBytes(32)));
+            client.Omit.Add(13);
+            TlsServerRulesTests.Refused(server, client, server.Receive(client.Hello()), 109, "no signature_algorithms and no PSK taken");
+        }
+    }
+
+    /// <summary>
+    /// After a HelloRetryRequest the second hello's binder is judged (over message_hash, the retry
+    /// and that hello): resumed when it validates; decrypt_error when it does not.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9846-4.3.11-8#1", "RFC9846-4.3.11-8#2")]
+    public void JudgesTheBinderOfASecondHello()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new TlsTickets();
+        using TicketStore store = Store(world, out byte[] psk);
+        foreach (bool forged in new[] { false, true })
+        {
+            using TlsServerHarness server = Server(world, store, [TlsEngine.Secp256r1]);
+            using TlsTestClient client = Offering(psk);
+            Assert.True(server.Receive(client.Hello()).Answer > 0);
+            client.Take(server.TakeOutput());
+            Assert.True(client.Retried);
+            if (forged)
+            {
+                client.BinderEdit = (_, b) => { b[0] ^= 0x80; return b; };
+                TlsServerRulesTests.Refused(server, client, server.Receive(client.Hello()), 51, "a second hello's binder forged");
+            }
+            else
+            {
+                Assert.True(server.Receive(client.Hello()).Answer > 0);
+                client.Take(server.TakeOutput());
+                Assert.True(client.ServerFinished);
+                Assert.Equal(0, client.SelectedIdentity);
+            }
+        }
+    }
+
+    /// <summary>
+    /// A server that cannot take a PSK passes every offer over and completes a full handshake: one
+    /// without any 4e configuration (no clock), and one with a clock but neither ticket keys nor a
+    /// store (which also owes no ticket after it).
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9846-4.3.11-7#2")]
+    public unsafe void PassesOverPsksItCannotTake()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new TlsTickets();
+        byte[] psk = RandomNumberGenerator.GetBytes(32);
+        foreach (bool clock in new[] { false, true })
+        {
+            ConfigSetter? withClock = clock
+                ? c =>
+                {
+                    c->Time = &TlsClock.Read;
+                    c->TimeContext = world.Server.Cell;
+                }
+                : null;
+            using var server = new TlsServerHarness(P256.Key, [P256.Certificate], configure: withClock);
+            using TlsTestClient client = Offering(psk);
+            TlsServerRulesTests.Complete(server, client);
+            Assert.Null(client.SelectedIdentity);
+            Assert.NotEmpty(client.Certificate);
+            client.Take(server.TakeOutput());
+            Assert.Empty(client.Tickets);
+        }
+    }
+
+    /// <summary>
+    /// psk_key_exchange_modes read whole: psk_dhe_ke found wherever it stands in the list (here
+    /// first, before psk_ke), and the PSK taken.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9846-4.3.9-2#3")]
+    public void FindsPskDheKeAnywhereInTheModes()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new TlsTickets();
+        using TicketStore store = Store(world, out byte[] psk);
+        using TlsServerHarness server = Server(world, store);
+        using TlsTestClient client = Offering(psk);
+        client.PskModes = [1, 0];
+        TlsServerRulesTests.Complete(server, client);
+        Assert.Equal(0, client.SelectedIdentity);
+    }
+
+    /// <summary>
+    /// 0-RTT only under the first identity (4.3.10-10#1): early_data offered with two PSKs, the
+    /// first one the server does not hold, the second taken - resumed, 0-RTT rejected, the early
+    /// record skipped.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9846-4.3.10-10#1", "RFC9846-4.3.10-5")]
+    public void TakesEarlyDataOnlyUnderTheFirstIdentity()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new TlsTickets();
+        using TicketStore store = Store(world, out byte[] psk);
+        using TlsServerHarness server = Server(world, store);
+        using var client = new TlsTestClient { Suites = [0x1301], OfferEarlyData = true };
+        client.Psks.Add(("not-ours"u8.ToArray(), 0u, RandomNumberGenerator.GetBytes(32)));
+        client.Psks.Add(("id-1"u8.ToArray(), unchecked(1000u + AgeAdd), psk));
+        var first = server.ReceiveAll([.. client.Hello(), .. client.EarlySeal(23, new byte[100])]);
+        Assert.All(first, r => Assert.True(r.Answer > 0 && r.Event.Kind == TlsEngine.EventNone, $"alert {r.Event.Alert}"));
+        client.Take(server.TakeOutput());
+        Assert.Equal(1, client.SelectedIdentity);
+        Assert.False(client.EarlyAccepted);
+        Assert.Equal(TlsEngine.EventResumed | TlsEngine.EventEarlyRejected, server.ReceiveAll(client.Finished())[^1].Event.Flags);
+    }
+
+    /// <summary>
+    /// Early records under the accepted early key: an empty one brings nothing (no event: 5.4's
+    /// zero-length application data), and application data inside a handshake message being
+    /// gathered (EndOfEarlyData's first two octets came in a record of their own) is
+    /// unexpected_message (5.1: no interleaving).
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9846-4.3.10-15#1")]
+    public void KeepsTheRecordRulesUnderTheEarlyKey()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new TlsTickets();
+        using TicketStore store = Store(world, out byte[] psk);
+        using TlsServerHarness server = Server(world, store);
+        using TlsTestClient client = Offering(psk);
+        client.OfferEarlyData = true;
+        Assert.All(server.ReceiveAll(client.Hello()), r => Assert.True(r.Answer > 0));
+        TlsServerHarness.Received empty = server.Receive(client.EarlySeal(23, []));
+        Assert.True(empty.Answer > 0 && empty.Event.Kind == TlsEngine.EventNone, $"an empty early record: {empty.Event.Kind}, alert {empty.Event.Alert}");
+        Assert.True(server.Receive(client.EarlySeal(22, [5, 0])).Answer > 0);
+        TlsServerHarness.Received inside = server.Receive(client.EarlySeal(23, [1]));
+        Assert.True(inside.Answer == -1 && inside.Event.Alert == 10, $"data inside a message: {inside.Answer}, alert {inside.Event.Alert}");
     }
 }

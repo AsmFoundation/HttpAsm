@@ -15,7 +15,7 @@ public sealed unsafe class TlsServerTests
     /// <summary>
     /// The .NET copies of httpasm_tls13_server_config, httpasm_tls13_event,
     /// httpasm_tls13_connection, httpasm_tls13_client_config, and 4e's ticket keys, ticket state
-    /// and replay filter header have the library's sizes, 256, 32, 3,488, 256, 112, 128 and 64
+    /// and replay filter header have the library's sizes, 256, 32, 3,496, 256, 112, 128 and 64
     /// octets, under struct ids 31 to 37, the registry's last: id 38 answers 0. A copy of the
     /// wrong size would make the library write past the tests' memory (the connection's zeroing
     /// runs to the size it knows; a store callback writes a whole state), so this is checked
@@ -27,7 +27,7 @@ public sealed unsafe class TlsServerTests
         Platform.RequireLinuxX64();
         Assert.Equal(256, sizeof(TlsServerConfig));
         Assert.Equal(32, sizeof(TlsEvent));
-        Assert.Equal(3488, sizeof(TlsConnection));
+        Assert.Equal(3496, sizeof(TlsConnection));
         Assert.Equal(256, sizeof(TlsClientConfig));
         Assert.Equal(112, sizeof(TicketKeys));
         Assert.Equal(128, sizeof(TicketState));

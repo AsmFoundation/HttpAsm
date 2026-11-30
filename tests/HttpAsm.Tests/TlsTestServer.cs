@@ -4,7 +4,7 @@ using System.Security.Cryptography;
 namespace HttpAsm.Tests;
 
 /// <summary>
-/// A TLS 1.3 server of the tests' own (RFC 9846, AES-128-GCM-SHA256 or AES-256-GCM-SHA384), written
+/// A TLS 1.3 server of the tests' own (RFC 9846; AES-128-GCM-SHA256, AES-256-GCM-SHA384 or ChaCha20-Poly1305-SHA256), written
 /// apart from the engine, so the engine's client (M2 step 4d) can be shown a flight that breaks one
 /// rule at a time: it reads the client's hello, answers with a ServerHello or a HelloRetryRequest
 /// and its flight (EncryptedExtensions, a CertificateRequest when asked, Certificate,
@@ -534,8 +534,18 @@ internal sealed class TlsTestServer : IDisposable
         byte[] header = [23, 3, 3, .. TlsTestClient.U16((ushort)(inner.Length + 16))];
         byte[] cipher = new byte[inner.Length];
         byte[] tag = new byte[16];
-        using var aes = new AesGcm(write.Key, 16);
-        aes.Encrypt(Nonce(write.Iv, write.Sequence++), inner, cipher, tag, header);
+        byte[] nonce = Nonce(write.Iv, write.Sequence++);
+        if (Suite == 0x1303)
+        {
+            using var chacha = new ChaCha20Poly1305(write.Key);
+            chacha.Encrypt(nonce, inner, cipher, tag, header);
+        }
+        else
+        {
+            using var aes = new AesGcm(write.Key, 16);
+            aes.Encrypt(nonce, inner, cipher, tag, header);
+        }
+
         return [.. header, .. cipher, .. tag];
     }
 
@@ -549,8 +559,17 @@ internal sealed class TlsTestServer : IDisposable
         byte[] body = records[5..];
         byte[] cipher = body[..^16];
         byte[] plain = new byte[cipher.Length];
-        using var aes = new AesGcm(read.Key, 16);
-        aes.Decrypt(Nonce(read.Iv, read.Sequence++), cipher, body[^16..], plain, header);
+        byte[] nonce = Nonce(read.Iv, read.Sequence++);
+        if (Suite == 0x1303)
+        {
+            using var chacha = new ChaCha20Poly1305(read.Key);
+            chacha.Decrypt(nonce, cipher, body[^16..], plain, header);
+        }
+        else
+        {
+            using var aes = new AesGcm(read.Key, 16);
+            aes.Decrypt(nonce, cipher, body[^16..], plain, header);
+        }
         int end = plain.Length - 1;
         while (end >= 0 && plain[end] == 0)
         {
@@ -659,7 +678,7 @@ internal sealed class TlsTestServer : IDisposable
     /// <param name="secret">The secret.</param>
     /// <returns>The key, the IV and the sequence.</returns>
     private (byte[] Key, byte[] Iv, ulong Sequence) Keys(byte[] secret) =>
-        (ExpandLabel(secret, "key", [], Suite == 0x1302 ? 32 : 16), ExpandLabel(secret, "iv", [], 12), 0);
+        (ExpandLabel(secret, "key", [], Suite == 0x1301 ? 16 : 32), ExpandLabel(secret, "iv", [], 12), 0);
 
     /// <summary>A record's nonce: the IV XOR the sequence number, left-padded (5.3).</summary>
     /// <param name="iv">The IV.</param>

@@ -2035,7 +2035,8 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
        offered, the one share of the retry's group, no early_data, the same legacy_session_id.
        PSKs offered before 4e are passed over (a full handshake), and early data offered is
        skipped as 4.3.10 says: records that fail to open under the handshake key are dropped,
-       16 KiB of them at most.
+       16 KiB of them at most (4e: their content counted, against the larger of 16 KiB and the
+       configuration's max_early_data).
      - **Every group of RFC 9846 and RFC 10024:** x25519, x448, secp256r1/384r1/521r1 (points
        checked by the curves' own ECDH), ffdhe2048-8192 (the peer's value checked, the secret
        padded to the prime's length, 7.4.1), and X25519MLKEM768, SecP256r1MLKEM768,
@@ -2183,8 +2184,9 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
        any application data is sent or taken: the CONNECTED event).
      - **The client's flight**: change_cipher_spec (once), our Certificate and CertificateVerify
        when asked (the scheme by the server's order among our key's), Finished; then the
-       application, exporter and resumption secrets (4e's tickets will use the last).
-     - **After the handshake**: NewSessionTicket is ignored until 4e (4.7.1-2#2), a
+       application, exporter and resumption secrets (4e's tickets use the last).
+     - **After the handshake**: NewSessionTicket is ignored until 4e (4.7.1-2#2; from 4e, by a
+       client without a clock only), a
        CertificateRequest is answered when post_handshake_auth was offered (unexpected_message
        otherwise), and KeyUpdate, data and close_notify are the engine's, shared with the server.
      - **Proof**: the 4c server engine as the peer (every group, suite, key kind, retry, client
@@ -2227,7 +2229,7 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
      64): a client that had sent close to the limit would have failed its answer with
      internal_error. The answer now goes after a KeyUpdate when its records could pass the limit
      (`.answer_room`; the server takes a KeyUpdate before an answer begins, 4.7.2).
-   - **4e, resumption and 0-RTT** (planned 2026-11-30; RFC 9846 2.2, 2.3, 4.3.9-4.3.11, 4.6,
+   - **4e, resumption and 0-RTT** (planned and built 2026-11-30; RFC 9846 2.2, 2.3, 4.3.9-4.3.11, 4.6,
      4.7.1, 7.1, 8 and RFC 9149; `tls/ticket.asm` and `tls/replay.asm` new, the server, the
      client and the schedule extended). Decisions:
      - **Time is the caller's**, as randomness is: `httpasm_tls_time_fn` (milliseconds of wall
@@ -2238,10 +2240,13 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
        PSK (forward secrecy; BoringSSL's choice); a client offering psk_ke alone gets a full
        handshake, never a PSK-only one. A pre_shared_key without psk_key_exchange_modes is
        refused (missing_extension, 4.3.9-2#2).
-     - **The server's tickets** are self-encrypted (stateless): a 16-octet key name, a 16-octet
-       salt, then the session's state sealed by AES-256-GCM under a key derived for that ticket
-       alone (HKDF-Expand of the ticket key's secret with the salt: no nonce is ever reused,
-       however many tickets a key seals), the name and salt as associated data. The state: the
+     - **The server's tickets** are self-encrypted (stateless), 176 octets: a 16-octet key name,
+       a 16-octet salt, then the session's state (128 octets) sealed by ChaCha20-Poly1305 under a
+       key of that ticket's own, HMAC-SHA256(the key's secret, "httpasm ticket" || salt), with a
+       zero nonce (each ticket's key seals once: no nonce repeats however many tickets one secret
+       seals; ChaCha20 has no key schedule, so a key per ticket costs one HMAC; AES-256-GCM, the
+       plan's first choice, would have paid an expansion per ticket for nothing), the name and
+       salt as associated data, then the tag. The state: the
        suite, the PSK (HKDF-Expand-Label(resumption_secret, "resumption", ticket_nonce)), the
        ticket_age_add, the creation time, the lifetime, the early-data allowance and, when the
        client authenticated, its leaf certificate's SHA-256 (a resumed connection has no chain:
@@ -2280,10 +2285,13 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
        shared by its threads; RFC 9846 8.2 and 8.3): 64-bit slots, each a validated binder's
        first 48 bits beside a 16-bit generation (a generation is twice the tolerance, so a
        ClientHello's record outlives every time its replay could pass the freshness check); a
-       lookup and insert in one cache line of 8 slots, by compare-and-swap, a second scan after
-       an insert making two racing inserters both see a replay. A replay, a line without a free
-       slot and the first two generations after init (8.2: a fresh start may not know what came
-       before) all reject 0-RTT, never the handshake: false positives are allowed only so.
+       lookup and insert in one cache line of 8 slots, by compare-and-swap against the value the
+       scan judged free, a second scan after an insert making two racing inserters both see a
+       replay; the generations before, of and after a check's own counted live (a thread whose
+       clock read a moment later may have recorded under the next). A replay, a line without a
+       free slot and the first generation after init (two tolerances: 8.2, a fresh start may not
+       know what came before, and a hello accepted just before it stays fresh that long) all
+       reject 0-RTT, never the handshake: false positives are allowed only so.
      - **The client's tickets**: NewSessionTicket read (a lifetime over 604,800 is
        illegal_parameter, Go's choice; 0 drops the ticket; unknown extensions ignored), then the
        event TICKET, during which `httpasm_tls13_session_save` writes the session (the ticket,
@@ -2304,6 +2312,15 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
        before our flight; rejected (no early_data, or a retry), CONNECTED says so
        (EARLY_REJECTED) and resending is the caller's (4.3.10: an implementation SHOULD NOT
        resend on its own).
+     - **A chain of resumptions lasts seven days** (decided while building: 4.7.1-15 RECOMMENDS a
+       limit on the keying material's total lifetime, counted from the peer's online signature;
+       BoringSSL's bound). Every ticket state and every client session carries `authenticated`,
+       the time of the full handshake behind it, copied on through resumptions; the server passes
+       over a ticket whose authentication is more than seven days old and cuts a new ticket's
+       lifetime to what is left (none left: no ticket), and the client refuses (-2) such a
+       session whatever its lifetime says. Without it a client resuming every few hours could keep
+       one authentication of the server - or the server one of the client's certificate - alive
+       forever, past a revocation the full handshake would have noticed.
      - **Proof**: RFC 8448 section 4 (a resumed 0-RTT handshake) reproduced octet for octet by
        the server (`ticket_take` returning the trace's state, the trace's randomness and clock
        replayed: its ServerHello and flight, the early data, EndOfEarlyData, the client's
@@ -2318,6 +2335,44 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
        different binders, across generations; the fuzzers given tickets, PSKs and early data;
        the constant-time check (the PSK, the ticket keys and the binder compare secret); the
        stack check; the coverage gate.
+     State (2026-11-30): 4e done. The server issues and takes tickets (`tls/ticket.asm`: sealed
+     ones under the caller's rotating keys, or the caller's store), resumes with psk_dhe_ke,
+     takes 0-RTT behind the replay filter (`tls/replay.asm`) or a single-use store; the client
+     saves sessions from its TICKET events and resumes them, 0-RTT included; both keep a chain
+     of resumptions within seven days of its full handshake. The configurations grew to 256
+     octets, the connection to 3,496, a session's header is 122 octets, a ticket 176. Proven by
+     `TlsTicketTests` (13: the keys' rotation; the filter's sizing, freshness at its edges, first
+     generation, expiry, full lines, collisions, the tags' wraps, eight threads racing across a
+     boundary; RFC 8448 section 4's binder and a .NET model's), `TlsResumptionTests` (37: every
+     suite, the sealed state opened by .NET, retries under both hashes, a retry naming another
+     hash, a suite of the ticket's hash, every session the client refuses or cannot judge, the
+     server's lifetime, rotation, names matched whole, a reader waiting out a key being added,
+     foreign and forged tickets, empty keys, client certificates carried, declined and required,
+     ticket counts and ticket_request, 0-RTT accepted under both hashes and rejected for each
+     reason, its allowance, its skip budget, its record limit, the output room at its
+     change_cipher_spec and its EndOfEarlyData, the random source failing at a ticket, tickets
+     without room, the caller's store, no clock, the configurations refused, the seven-day chain,
+     and RFC 8448 section 4 reproduced by the server octet for octet), `TlsServerPskTests` (14)
+     and `TlsClientPskTests` (5) against the tests' own client and server (their binders, PSK
+     schedules and 0-RTT records written apart from the engine: each rule by its alert),
+     `TlsResumptionInteropTests` (2: openssl s_server's tickets resumed with 0-RTT, openssl
+     s_client -sess_out / -sess_in / -early_data resumed and its 0-RTT taken); the fuzzers (the
+     server given a 0-RTT resumption and a plain one to fuzz behind, its PSK walk and ticket
+     opening reached by raw hellos; the client offering a session and 0-RTT: 165,856 and 452,590 inputs in 90 s each, every one at every tier, nothing found); the stack
+     check (the server sealing tickets 24,096 octets deep at the best tier, taking a 0-RTT hello
+     24,032; the client's resumed hello 21,152, its resumed flight 23,840); the constant-time
+     check (both engines with the ticket keys, the sessions' PSKs, every draw and the early data
+     secret: tickets, 0-RTT accepted and rejected, a retry, a forged binder - no report); and the
+     coverage gate (every block of `tls/ticket.asm`, `tls/replay.asm` and `tls/client.asm` run, the library at 99.5% of its blocks and 97.9% of its branch edges, each edge not run listed with its proof or its race). Found by this step's tests and review, all fixed: the replay filter
+     took a slot another thread had just recorded under the next generation's tag for free (two
+     threads straddling a generation's boundary both accepted one hello), and its
+     compare-and-swap expected a value read again after the slot was judged free (17 of 4,096
+     racing keys accepted twice in the thread test); a client writing 0-RTT at AES-GCM's record
+     limit would have queued a KeyUpdate under the early key; a server rejecting 0-RTT counted
+     whole records against 16 KiB, aborting a client that used a larger allowance; a ticket state
+     of another version opened under our key was left in the caller's memory; client_init,
+     failing at 0-RTT's change_cipher_spec (an output span edited below its measure), left its
+     hello queued on the failed connection.
    - **4f, the extensions** of the other documents (SNI, ALPN, record size limit, delegated
      credentials, ECH with HPKE, the key log), and **4g, certificate compression**.
 5. *HTTPS:*

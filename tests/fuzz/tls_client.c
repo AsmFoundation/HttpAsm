@@ -10,7 +10,11 @@
  * configuration: x25519, secp256r1 and x448 with one share (x25519's), or the library's default
  * (13 groups, X25519MLKEM768's and x25519's shares) offering post_handshake_auth. The random
  * source is a counter (the same octets at every tier, so outputs compare; the seeds' session ids
- * echo its draws 33..64). For every input, at every CPU tier, it requires:
+ * echo its draws 33..64). 4e: both configurations have a clock, and the hash's next two bits may
+ * make the client offer a session (built here: its PSK, a ticket, 0-RTT allowed) - 1 plainly, 2
+ * with 0-RTT and five octets of early data sent at once - so a hostile ServerHello's
+ * pre_shared_key, a retry dropping the PSK and a rejected or forged early_data meet the checks
+ * of a resuming client. For every input, at every CPU tier, it requires:
  *   - the ClientHello queued by init, the same at every tier;
  *   - each call's answer one receive may give: the octets of one record (no more than given), 0
  *     only when no record is whole and with no event, -1 with EVENT_FAILED; the events only those
@@ -28,6 +32,7 @@
 #include "fuzz.h"
 
 static httpasm_tls13_client_config configs[2];      /* [0] three groups, one share; [1] the defaults */
+static uint8_t session[122 + 32];                   /* 4e: a session to offer (the header, a 32-octet ticket) */
 static uint8_t *memories[2];                        /* each config's memory, between guard pages */
 static httpasm_tls13_connection connection;
 static uint64_t counter;
@@ -56,8 +61,46 @@ static uint8_t *guarded(size_t size)
     return map + (pages + 1) * FUZZ_PAGE - size;
 }
 
-/* setup: the two configurations and their memories, once. Aborts on any refusal (the fuzzer would
- * test nothing). */
+/* fuzz_clock: the configurations' clock (4e), a fixed instant: every tier judges the same ages.
+ *   context  unused. Returns 2027-01-01T00:00:00Z in milliseconds. */
+static uint64_t fuzz_clock(void *context)
+{
+    (void)context;
+    return 1798761600000ull;
+}
+
+/* put32, put64: a value's octets in native order (the session's header: only this library reads it).
+ *   p  the place; v  the value. */
+static void put32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+static void put64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
+
+/* make_session: a session as httpasm_tls13_session_save writes one (tls/client.asm's layout:
+ * version 1, 0-RTT allowed, AES-128-GCM-SHA256, a lifetime of 7,200 s, ticket_age_add, 1,024
+ * octets of early data, received a second before the clock, a 32-octet PSK, a leaf hash, the
+ * server authenticated a second before the clock, then the ticket): a hostile server cannot open
+ * its ticket, so only the client's checks of the answer matter, which need no real one. */
+static void make_session(void)
+{
+    session[0] = 1;
+    session[1] = HTTPASM_TLS_TICKET_EARLY_DATA;
+    session[2] = 0x01, session[3] = 0x13;           /* 0x1301, native order */
+    put32(session + 4, 7200);
+    put32(session + 8, 0x01020304);
+    put32(session + 12, 1024);
+    put64(session + 16, fuzz_clock(NULL) - 1000);
+    session[24] = 32;
+    for (int i = 0; i < 48; i++)
+        session[32 + i] = i < 32 ? (uint8_t)(0x40 + i) : 0;
+    for (int i = 0; i < 32; i++)
+        session[80 + i] = (uint8_t)(0xC0 ^ i);
+    put64(session + 112, fuzz_clock(NULL) - 1000);
+    session[120] = 32, session[121] = 0;            /* the ticket's length, native order */
+    for (int i = 0; i < 32; i++)
+        session[122 + i] = (uint8_t)(0x70 + i);
+}
+
+/* setup: the two configurations and their memories, and the session, once. Aborts on any refusal
+ * (the fuzzer would test nothing). */
 static void setup(void)
 {
     static const uint16_t few[3] = { HTTPASM_TLS_GROUP_X25519, HTTPASM_TLS_GROUP_SECP256R1, HTTPASM_TLS_GROUP_X448 };
@@ -70,10 +113,12 @@ static void setup(void)
         } else {
             configs[i].flags = HTTPASM_TLS_CLIENT_POST_AUTH;
         }
+        configs[i].time = fuzz_clock;
         if (httpasm_tls13_client_config_init(&configs[i], NULL, NULL, 0, NULL, 0) != 0)
             abort();
         memories[i] = guarded(configs[i].memory);
     }
+    make_session();
 }
 
 /* What one tier saw: each call's answer and event, and the output. */
@@ -130,15 +175,20 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t n)
     uint64_t hash = fuzz_hash(data, n);
     const httpasm_tls13_client_config *config = &configs[hash & 1];
     uint8_t *memory = memories[hash & 1];
+    unsigned mode = (unsigned)(hash >> 1) & 3;              /* 1: a session; 2: with 0-RTT; else none */
     size_t cuts[16];
-    size_t k = fuzz_cuts(hash >> 1, n, cuts, 16);
+    size_t k = fuzz_cuts(hash >> 3, n, cuts, 16);
     for (size_t t = 0; t < FUZZ_TIERS; t++) {
         httpasm_cpu_limit(fuzz_caps[t]);
         counter = 0;
         calls[t] = 0;
         output_n[t] = 0;
-        FUZZ_CHECK(httpasm_tls13_client_init(&connection, config, memory, config->memory, NULL, 0, 0) == 0, "init");
-        take(t);                                            /* the ClientHello */
+        FUZZ_CHECK(httpasm_tls13_client_init(&connection, config, memory, config->memory, mode == 1 || mode == 2 ? session : NULL,
+                                             mode == 1 || mode == 2 ? sizeof session : 0, mode == 2 ? HTTPASM_TLS_RESUME_EARLY_DATA : 0) == 0,
+                   "init");
+        if (mode == 2)
+            FUZZ_CHECK(httpasm_tls13_send(&connection, (const uint8_t *)"early", 5) == 5, "the early data");
+        take(t);                                            /* the ClientHello (and its 0-RTT) */
         uint8_t *in = fuzz_place(data, n);
         size_t at = 0;
         int failed = 0;

@@ -1732,7 +1732,10 @@ int httpasm_tls13_key_update_read(const uint8_t *body, size_t length);
                                          * deliver it again on another connection) - act on it
                                          * only when doing so twice is harmless (RFC 8470) */
 #define HTTPASM_TLS_EVENT_PEER      1   /* event->flags: the alert was the peer's */
-#define HTTPASM_TLS_EVENT_RESUMED   2   /* CONNECTED's flags: a PSK from a ticket was taken */
+#define HTTPASM_TLS_EVENT_RESUMED   2   /* CONNECTED's flags: a PSK from a ticket was taken. A
+                                         * client that offered a session and connects without it
+                                         * should drop that session's other tickets too (RFC 9149
+                                         * 3: the server no longer takes them) */
 #define HTTPASM_TLS_EVENT_EARLY_ACCEPTED 4  /* CONNECTED's flags: 0-RTT was offered and accepted */
 #define HTTPASM_TLS_EVENT_EARLY_REJECTED 8  /* CONNECTED's flags: 0-RTT was offered and rejected:
                                          * a client's early data never reached the server (send
@@ -1785,7 +1788,7 @@ int httpasm_tls13_ticket_keys_add(httpasm_tls13_ticket_keys *keys, const uint8_t
 #define HTTPASM_TLS_TICKET_CLIENT_AUTH 2    /* the client authenticated: client_leaf its hash */
 #define HTTPASM_TLS_IDENTITY_MAX       1024 /* a ticket_store's identity, octets at most */
 #define HTTPASM_TLS_TICKETS_MAX        8    /* tickets after one handshake, at most */
-#define HTTPASM_TLS_SESSION_HEADER     114  /* a client's session: these octets, then its ticket */
+#define HTTPASM_TLS_SESSION_HEADER     122  /* a client's session: these octets, then its ticket */
 
 /* What a ticket stands for (128 octets): the engine seals it into its own tickets, or hands it
  * to the configuration's ticket_store and gets it back from ticket_take. Its psk is a secret;
@@ -1799,7 +1802,12 @@ typedef struct httpasm_tls13_ticket_state {
     uint32_t lifetime;                  /* its ticket_lifetime (s) */
     uint32_t max_early_data;            /* its 0-RTT allowance (0: none) */
     uint8_t client_leaf[32];            /* CLIENT_AUTH: SHA-256 of the client's leaf certificate */
-    uint8_t reserved[24];               /* zero */
+    uint64_t authenticated;             /* when the full handshake behind it authenticated (the
+                                           server's clock, ms), carried through resumptions:
+                                           nothing resumes seven days past it, and tickets made
+                                           from a resumption live no longer than what is left
+                                           (RFC 9846 4.7.1: the keying material's total lifetime) */
+    uint8_t reserved[16];               /* zero */
     uint8_t psk[48];                    /* the PSK: the suite's hash's length used */
 } httpasm_tls13_ticket_state;
 
@@ -1950,10 +1958,10 @@ typedef struct httpasm_tls13_event {
     uint32_t reserved;
 } httpasm_tls13_event;
 
-/* One connection's state (3488 octets), opaque; its secrets are secret: httpasm_tls13_wipe it.
+/* One connection's state (3496 octets), opaque; its secrets are secret: httpasm_tls13_wipe it.
  * Best 16-aligned (its record keys are then 16-aligned inside it). */
 typedef struct httpasm_tls13_connection {
-    uint64_t opaque[436];
+    uint64_t opaque[437];
 } httpasm_tls13_connection;
 
 /* Checks a server's configuration and fills its "out" fields: the Certificate message built from
@@ -2015,8 +2023,9 @@ int httpasm_tls13_client_config_init(httpasm_tls13_client_config *config,
  * Returns 0; -1 when length is too small or the configuration was edited since init past the
  * bounds that keep a connection inside its memory (nothing written); -2 for a session that
  * cannot be offered (not one session_save wrote, past its lifetime or seven days by the
- * configuration's clock, no clock to judge it by, or no configured suite of its hash: nothing
- * written; start without it); -1 when the random source failed (the connection is failed,
+ * configuration's clock, seven days past the full handshake that authenticated the server - a
+ * chain of resumptions does not stretch it - no clock to judge it by, or no configured suite of
+ * its hash: nothing written; start without it); -1 when the random source failed (the connection is failed,
  * internal_error, nothing queued: wipe it).
  * The engine proves the server holds its certificate's key: whether that certificate is to be
  * trusted (its issuer, its names, its dates) is the CALLER's decision until M3's validation -
@@ -2108,7 +2117,8 @@ int httpasm_tls13_peer_certificates(const httpasm_tls13_connection *c, const uin
 /* A client's session (4e) from the index-th ticket the last TICKET event reported (event.length
  * of them; valid until the next httpasm_tls13_receive): HTTPASM_TLS_SESSION_HEADER octets (the
  * suite, the ticket's lifetime, age_add and 0-RTT allowance, when it came, its PSK, the server
- * leaf certificate's SHA-256) then the ticket, into out[0..capacity), for httpasm_tls13_client_init
+ * leaf certificate's SHA-256, when the full handshake behind it authenticated the server) then the
+ * ticket, into out[0..capacity), for httpasm_tls13_client_init
  * to resume with. Returns its octets; 0 when there is no such ticket (index past the count, no
  * TICKET event since the last call, a server connection); or minus the octets it needs when
  * capacity is too small (nothing written). Footgun: the session holds the PSK, a secret - keep it

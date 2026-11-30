@@ -54,6 +54,14 @@ family, next to [KvAsm](https://github.com/AsmFoundation/KvAsm) and
 >   rule at a time. **The client proves that the server holds its certificate's key; whether
 >   that certificate is to be trusted, and names the server meant, is the caller's to judge
 >   until M3's validation** (`httpasm_tls13_peer_certificates`, before any application data).
+>   And resumption with 0-RTT on both sides: the server's tickets sealed under keys the caller
+>   rotates (`httpasm_tls13_ticket_keys_add`) or kept in the caller's own store, its 0-RTT
+>   behind a replay filter shared by its threads (`httpasm_tls13_replay_*`); the client's
+>   sessions saved from its tickets (`httpasm_tls13_session_save`) and offered again, early data
+>   included; a chain of resumptions kept within seven days of its full handshake; RFC 8448's
+>   resumed handshake octet for octet, against OpenSSL both ways. **0-RTT data is replayable:
+>   the server hands it over as EARLY_DATA, the caller's to act on only where doing it twice is
+>   harmless.**
 >
 > [docs/DESIGN.md](docs/DESIGN.md) holds the decisions, the architecture and the milestones;
 > [benchmarks/](benchmarks/README.md) holds the measurements.
@@ -128,7 +136,10 @@ engine through 13 whole handshakes (its key and every random octet it draws secr
 key kind and suite, client authentication, KeyUpdates, forgeries), and its client engine through
 13 more against the server engine (the client's key and draws secret, the server holding none;
 every group, server key kind verified and client key kind signing, suite, a retry,
-post-handshake requests, a forged record): a branch, a memory address or a system call argument
+post-handshake requests, a forged record), and resumption with 0-RTT through both engines (the
+server's ticket keys, both sides' draws, the sessions' PSKs and the early data secret: tickets
+sealed and saved, 0-RTT accepted and rejected, a resumption after a retry, a forged binder): a
+branch, a memory address or a system call argument
 that a secret reaches fails it, and a negative control must be caught first. `dudect.sh` times the Release library on this CPU, every tier it has included: a fixed
 special secret against random ones, compared by Welch's t-test. It runs locally, like the
 benchmarks, because timing on a shared CI runner is noise.

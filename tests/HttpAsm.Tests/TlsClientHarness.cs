@@ -319,6 +319,11 @@ internal sealed unsafe class TlsClientHarness : IDisposable
         }
     }
 
+    /// <summary>httpasm_tls13_resumed with a NULL leaf (the C header allows it: the answer
+    /// alone).</summary>
+    /// <returns>Its answer.</returns>
+    public int ResumedAlone() => Native.Tls13Resumed(connection, null);
+
     /// <summary>Gives the engine a stream of records, one call a record until it is all taken or
     /// a call answers 0 or -1.</summary>
     /// <param name="octets">The records.</param>

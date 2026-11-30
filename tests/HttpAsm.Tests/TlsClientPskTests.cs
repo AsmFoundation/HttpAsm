@@ -66,12 +66,14 @@ public sealed class TlsClientPskTests
     /// <param name="resume">client_init's flags.</param>
     /// <param name="flags">The client configuration's flags.</param>
     /// <param name="settings">The client's 4e fields (null: the world's clock alone).</param>
+    /// <param name="suites">The client's suites (null: AES-128-GCM and AES-256-GCM).</param>
     /// <returns>What happened.</returns>
-    private static Outcome Run(TlsTickets world, byte[]? session, Action<TlsTestServer> knob, uint resume = 0, uint flags = 0, ClientConfigSetter? settings = null)
+    private static Outcome Run(TlsTickets world, byte[]? session, Action<TlsTestServer> knob, uint resume = 0, uint flags = 0, ClientConfigSetter? settings = null,
+        ushort[]? suites = null)
     {
         var server = new TlsTestServer();
         knob(server);
-        var client = new TlsClientHarness(groups: [TlsEngine.X25519, TlsEngine.Secp256r1], shareCount: 1, suites: [0x1301, 0x1302], flags: flags,
+        var client = new TlsClientHarness(groups: [TlsEngine.X25519, TlsEngine.Secp256r1], shareCount: 1, suites: suites ?? [0x1301, 0x1302], flags: flags,
             configure: settings ?? world.ClientSettings(), session: session, resumeFlags: resume);
         Assert.Equal(0, client.InitAnswer);
         var answers = new List<TlsServerHarness.Received>();
@@ -204,6 +206,27 @@ public sealed class TlsClientPskTests
                 Assert.Contains((byte)alert, run.Server.Alerts);
             }
         }
+    }
+
+    /// <summary>
+    /// EncryptedExtensions accepting our 0-RTT while the server chose another suite than the
+    /// session's (one of its hash, so the PSK itself was taken): our early data went under the
+    /// session's suite (4.3.10), so the acceptance is refused with illegal_parameter.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9846-4.3.11-10#2")]
+    public void RefusesEarlyDataAcceptedUnderAnotherSuite()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new TlsTickets();
+        byte[] session = Session(world, 1024);
+        using Outcome run = Run(world, session, s =>
+        {
+            Resuming(session)(s);
+            s.Suite = 0x1303;
+            s.EncryptedExtensions.Add((42, []));
+        }, TlsEngine.ResumeEarlyData, suites: [0x1301, 0x1303]);
+        Assert.Equal(47u, run.Alert);
     }
 
     /// <summary>

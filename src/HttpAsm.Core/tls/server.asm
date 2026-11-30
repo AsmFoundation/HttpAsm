@@ -1468,6 +1468,16 @@ ha_tls_server_message:
     cmp     rax, rcx
     ja      .psk_skip
 .psk_fresh:
+    ; the full handshake behind the ticket no more than seven days ago (4.7.1-15: a chain of
+    ; resumptions does not stretch one authentication further; a time ahead of our clock counts
+    ; as now). The tickets we seal never outlive it (ha_tls_tickets_send cuts their lifetimes);
+    ; a store's state may (a store keeps and returns what it likes), and this check holds it too
+    mov     rax, [rbp + SV_NOW]
+    sub     rax, [rbp + SV_TICKET + httpasm_tls13_ticket_state.authenticated]
+    jb      .psk_authenticated
+    cmp     rax, HTTPASM_TLS_TICKET_LIFETIME_MAX * 1000
+    ja      .psk_skip
+.psk_authenticated:
     ; a configuration that requires a client certificate takes only a ticket that carried one
     ; (4.4.2: a resumed handshake asks for none)
     mov     rax, [rbx + httpasm_tls13_connection.config]
@@ -1553,6 +1563,8 @@ ha_tls_server_message:
     or      dword [rbx + httpasm_tls13_connection.flags], TF_RESUMED
     mov     al, [rbp + SV_TICKET + httpasm_tls13_ticket_state.flags]
     mov     [rbx + httpasm_tls13_connection.resumed_flags], al
+    mov     rax, [rbp + SV_TICKET + httpasm_tls13_ticket_state.authenticated]
+    mov     [rbx + httpasm_tls13_connection.authenticated], rax   ; (carried into new tickets)
     lea     rdi, [rbx + httpasm_tls13_connection.resumed_leaf]
     lea     rsi, [rbp + SV_TICKET + httpasm_tls13_ticket_state.client_leaf]
     mov     ecx, 32

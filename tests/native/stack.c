@@ -666,6 +666,317 @@ static int prepare_tls_client(void)
     return 0;
 }
 
+/* TLS 1.3 resumption and 0-RTT (M2 step 4e): the library's default client (its 13 groups,
+ * X25519MLKEM768's and x25519's shares) and a server with the Ed25519 pair, ticket keys, a fixed
+ * clock, a replay filter and an allowance of 1,024 octets of 0-RTT. prepare_tls_resume runs a full
+ * handshake (its tickets saved: the session), then a resumption with 0-RTT, recording every
+ * flight and the counter where each side started; the calls replay them on sized stacks: the
+ * server sealing its tickets after the client's Finished (HMAC-SHA256's key derivation and
+ * ChaCha20-Poly1305 under the ticket frame of about 1.2 KiB), the server taking a 0-RTT hello (the
+ * ticket opened, the binder's HMAC over a copy of the transcript's context, the replay filter, the
+ * early secret) and its early record, the client building a resumed hello (the session checked,
+ * the binder over a one-shot hash, the early traffic key, change_cipher_spec), and the client
+ * taking the server's resumed flight and its ticket (EndOfEarlyData, Finished, the ticket's PSK
+ * from the resumption secret). */
+static httpasm_tls13_ticket_keys tls_ticket_keys;
+static uint8_t tls_replay_memory[64 + 8 * 64];
+static httpasm_tls13_server_config tls_resume_config;
+static httpasm_tls13_client_config tls_resume_client_config;
+static uint8_t tls_resume_certificate[400], tls_resume_client_certificate[400];
+static uint8_t tls_resume_memory[64 * 1024], tls_resume_client_memory[64 * 1024];
+static uint8_t tls_session[512];
+static size_t tls_session_n;
+static uint8_t tls_full_hello[4096], tls_full_answer[4096], tls_resume_first[4096], tls_resume_flight[4096];
+static size_t tls_full_hello_n, tls_full_answer_n, tls_resume_first_n, tls_resume_flight_n;
+static uint8_t tls_replay_copy[4096];           /* a flight's fresh copy: receive opens records in place */
+static uint64_t tls_full_server_counter, tls_resume_server_counter;
+static httpasm_tls13_connection tls_resume_server;
+static const uint8_t tls_early[100] = { 'e', 'a', 'r', 'l', 'y' };
+
+/* tls_clock: the configurations' clock, a fixed instant (the tickets' ages the same at every run).
+ *   context  unused. Returns 2027-01-01T00:00:00Z in milliseconds. */
+static uint64_t tls_clock(void *context)
+{
+    (void)context;
+    return 1798761600000ull;
+}
+
+/* tls_feed: records to a connection, one receive each, until they are taken or a call answers
+ * otherwise; the events' kinds or-ed into *kinds (1 << kind), a TICKET event's first session
+ * saved into tls_session (when save is set).
+ *   c  the connection; in, n  whole records (opened in place); kinds  the events seen; save
+ *   whether to keep a ticket. Returns the octets taken, or -(1000 + alert) on a failure, -1 for a
+ *   cut record. */
+static long tls_feed(httpasm_tls13_connection *c, uint8_t *in, size_t n, unsigned *kinds, int save)
+{
+    size_t at = 0;
+    while (at < n) {
+        httpasm_tls13_event e;
+        int64_t r = httpasm_tls13_receive(c, in + at, n - at, &e);
+        if (r <= 0)
+            return r < 0 ? -1000 - (long)e.alert : -1;
+        *kinds |= 1u << e.kind;
+        if (e.kind == HTTPASM_TLS_EVENT_TICKET && save && tls_session_n == 0) {
+            int64_t saved = httpasm_tls13_session_save(c, 0, tls_session, sizeof tls_session);
+            tls_session_n = saved > 0 ? (size_t)saved : 0;
+        }
+        at += (size_t)r;
+    }
+    return (long)at;
+}
+
+/* run_tls13_server_tickets: the server started where the full handshake's did (its counter), the
+ * hello and the client's flight received (connected), its tickets sealed: the output copied out,
+ * result the client flight's octets taken (or tls_feed's failure), the connection wiped. */
+static void run_tls13_server_tickets(void)
+{
+    const uint8_t *queued;
+    unsigned kinds = 0;
+    tls_counter = tls_full_server_counter;
+    out_n = 0;
+    if (httpasm_tls13_server_init(&tls_resume_server, &tls_resume_config, tls_resume_memory, tls_resume_config.memory) != 0) {
+        result = -2;
+        return;
+    }
+    memcpy(tls_replay_copy, tls_full_hello, tls_full_hello_n);
+    result = tls_feed(&tls_resume_server, tls_replay_copy, tls_full_hello_n, &kinds, 0);
+    if (result > 0) {
+        httpasm_tls13_output_done(&tls_resume_server, httpasm_tls13_output(&tls_resume_server, &queued));
+        memcpy(tls_replay_copy, tls_full_answer, tls_full_answer_n);
+        result = tls_feed(&tls_resume_server, tls_replay_copy, tls_full_answer_n, &kinds, 0);
+        if (!(kinds & 1u << HTTPASM_TLS_EVENT_CONNECTED))
+            result = -3;
+    }
+    out_n = httpasm_tls13_output(&tls_resume_server, &queued);
+    if (out_n > sizeof out)
+        out_n = sizeof out;
+    memcpy(out, queued, out_n);
+    httpasm_tls13_wipe(&tls_resume_server);
+}
+
+/* run_tls13_server_resume: the replay filter started afresh (the hello is not a replay at any run),
+ * the server started where the resumption's did, the 0-RTT hello, change_cipher_spec and early
+ * record received: the flight copied out, result the octets taken (or tls_feed's failure; -4 when
+ * the early data was not delivered), the connection wiped. */
+static void run_tls13_server_resume(void)
+{
+    const uint8_t *queued;
+    unsigned kinds = 0;
+    tls_counter = tls_resume_server_counter;
+    out_n = 0;
+    if (httpasm_tls13_replay_init((httpasm_tls13_replay *)tls_replay_memory, sizeof tls_replay_memory, 10000,
+                                  tls_clock(NULL) - 20000) != 0
+        || httpasm_tls13_server_init(&tls_resume_server, &tls_resume_config, tls_resume_memory, tls_resume_config.memory) != 0) {
+        result = -2;
+        return;
+    }
+    memcpy(tls_replay_copy, tls_resume_first, tls_resume_first_n);
+    result = tls_feed(&tls_resume_server, tls_replay_copy, tls_resume_first_n, &kinds, 0);
+    if (result > 0 && !(kinds & 1u << HTTPASM_TLS_EVENT_EARLY_DATA))
+        result = -4;
+    out_n = httpasm_tls13_output(&tls_resume_server, &queued);
+    if (out_n > sizeof out)
+        out_n = sizeof out;
+    memcpy(out, queued, out_n);
+    httpasm_tls13_wipe(&tls_resume_server);
+}
+
+/* run_tls13_client_resume_hello: a client started with the session and 0-RTT, its early data
+ * sent: the hello, change_cipher_spec and early record copied out, result init's answer (or -5
+ * when send took less), the connection wiped. */
+static void run_tls13_client_resume_hello(void)
+{
+    const uint8_t *queued;
+    tls_counter = 0;
+    result = httpasm_tls13_client_init(&tls_client, &tls_resume_client_config, tls_resume_client_memory,
+                                       tls_resume_client_config.memory, tls_session, tls_session_n, HTTPASM_TLS_RESUME_EARLY_DATA);
+    if (result == 0 && httpasm_tls13_send(&tls_client, tls_early, sizeof tls_early) != (int64_t)sizeof tls_early)
+        result = -5;
+    out_n = httpasm_tls13_output(&tls_client, &queued);
+    if (out_n > sizeof out)
+        out_n = sizeof out;
+    memcpy(out, queued, out_n);
+    httpasm_tls13_wipe(&tls_client);
+}
+
+/* run_tls13_client_resume_flight: the client started as above (its first flight taken off), then
+ * the server's resumed flight and ticket received: its EndOfEarlyData and Finished copied out,
+ * result the octets taken (or tls_feed's failure; -3 when it did not connect, -6 without the
+ * ticket's event), the connection wiped. */
+static void run_tls13_client_resume_flight(void)
+{
+    const uint8_t *queued;
+    unsigned kinds = 0;
+    tls_counter = 0;
+    out_n = 0;
+    if (httpasm_tls13_client_init(&tls_client, &tls_resume_client_config, tls_resume_client_memory,
+                                  tls_resume_client_config.memory, tls_session, tls_session_n, HTTPASM_TLS_RESUME_EARLY_DATA) != 0
+        || httpasm_tls13_send(&tls_client, tls_early, sizeof tls_early) != (int64_t)sizeof tls_early) {
+        result = -2;
+        return;
+    }
+    httpasm_tls13_output_done(&tls_client, httpasm_tls13_output(&tls_client, &queued));
+    memcpy(tls_replay_copy, tls_resume_flight, tls_resume_flight_n);
+    result = tls_feed(&tls_client, tls_replay_copy, tls_resume_flight_n, &kinds, 0);
+    if (result > 0 && !(kinds & 1u << HTTPASM_TLS_EVENT_CONNECTED))
+        result = -3;
+    else if (result > 0 && !(kinds & 1u << HTTPASM_TLS_EVENT_TICKET))
+        result = -6;
+    out_n = httpasm_tls13_output(&tls_client, &queued);
+    if (out_n > sizeof out)
+        out_n = sizeof out;
+    memcpy(out, queued, out_n);
+    httpasm_tls13_wipe(&tls_client);
+}
+
+/* tls_take: a connection's whole output, copied into a buffer and taken off.
+ *   c  the connection; o, room  the buffer. Returns the octets, or 0 when they do not fit. */
+static size_t tls_take(httpasm_tls13_connection *c, uint8_t *o, size_t room)
+{
+    const uint8_t *queued;
+    size_t n = httpasm_tls13_output(c, &queued);
+    if (n > room)
+        return 0;
+    memcpy(o, queued, n);
+    httpasm_tls13_output_done(c, n);
+    return n;
+}
+
+/* prepare_tls_resume: the configurations; the full handshake (the hello and the client's flight
+ * recorded, the server's counter at its start, the first ticket saved as the session); the
+ * resumption with 0-RTT (its first flight and the server's flight recorded, the server's counter
+ * at its start, the handshake completed both ways: the client gets its ticket); then the calls'
+ * reference runs, each required to succeed. Runs after prepare_tls (its key loaded). Returns 0,
+ * or 1 with the reason printed. */
+static int prepare_tls_resume(void)
+{
+    static httpasm_tls13_connection server, client;
+    static uint8_t buffer[8192];
+    const uint8_t *chain[1] = { tls_cert_der };
+    size_t lengths[1] = { sizeof tls_cert_der };
+    uint8_t name[16], key[32];
+    for (int k = 0; k < 16; k++)
+        name[k] = (uint8_t)(0x10 + k);
+    for (int k = 0; k < 32; k++)
+        key[k] = (uint8_t)(0xA0 ^ (7 * k));
+    memset(&tls_ticket_keys, 0, sizeof tls_ticket_keys);
+    memset(&tls_resume_config, 0, sizeof tls_resume_config);
+    memset(&tls_resume_client_config, 0, sizeof tls_resume_client_config);
+    tls_resume_config.key = &tls_key;
+    tls_resume_config.random = tls_draw;
+    tls_resume_config.time = tls_clock;
+    tls_resume_config.ticket_keys = &tls_ticket_keys;
+    tls_resume_config.replay = (httpasm_tls13_replay *)tls_replay_memory;
+    tls_resume_config.max_early_data = 1024;
+    tls_resume_client_config.random = tls_draw;
+    tls_resume_client_config.time = tls_clock;
+    tls_session_n = 0;
+    if (httpasm_tls13_ticket_keys_add(&tls_ticket_keys, name, key) != 0
+        || httpasm_tls13_replay_init((httpasm_tls13_replay *)tls_replay_memory, sizeof tls_replay_memory, 10000,
+                                     tls_clock(NULL) - 20000) != 0
+        || httpasm_tls13_server_config_init(&tls_resume_config, chain, lengths, 1, tls_resume_certificate,
+                                            sizeof tls_resume_certificate) != 0
+        || tls_resume_config.memory > sizeof tls_resume_memory
+        || httpasm_tls13_client_config_init(&tls_resume_client_config, NULL, NULL, 0, tls_resume_client_certificate,
+                                            sizeof tls_resume_client_certificate) != 0
+        || tls_resume_client_config.memory > sizeof tls_resume_client_memory) {
+        fprintf(stderr, "stack: the TLS resumption configurations were refused\n");
+        return 1;
+    }
+
+    /* the full handshake: the client's draws first on the counter, then the server's */
+    unsigned kinds = 0;
+    tls_counter = 0;
+    if (httpasm_tls13_client_init(&client, &tls_resume_client_config, tls_resume_client_memory,
+                                  tls_resume_client_config.memory, NULL, 0, 0) != 0
+        || (tls_full_hello_n = tls_take(&client, tls_full_hello, sizeof tls_full_hello)) == 0) {
+        fprintf(stderr, "stack: the TLS resumption client did not start\n");
+        return 1;
+    }
+    tls_full_server_counter = tls_counter;
+    long r = -1;
+    if (httpasm_tls13_server_init(&server, &tls_resume_config, tls_resume_memory, tls_resume_config.memory) == 0) {
+        memcpy(buffer, tls_full_hello, tls_full_hello_n);
+        r = tls_feed(&server, buffer, tls_full_hello_n, &kinds, 0);
+    }
+    size_t n = r > 0 ? tls_take(&server, buffer, sizeof buffer) : 0;
+    if (n > 0)
+        r = tls_feed(&client, buffer, n, &kinds, 0);
+    if (n == 0 || r <= 0 || (tls_full_answer_n = tls_take(&client, tls_full_answer, sizeof tls_full_answer)) == 0) {
+        fprintf(stderr, "stack: the TLS resumption's full handshake failed at the flight (%ld)\n", r);
+        return 1;
+    }
+    memcpy(buffer, tls_full_answer, tls_full_answer_n);
+    kinds = 0;
+    r = tls_feed(&server, buffer, tls_full_answer_n, &kinds, 0);
+    n = r > 0 ? tls_take(&server, buffer, sizeof buffer) : 0;
+    if (n > 0)
+        r = tls_feed(&client, buffer, n, &kinds, 1);
+    httpasm_tls13_wipe(&server);
+    httpasm_tls13_wipe(&client);
+    if (n == 0 || r <= 0 || tls_session_n == 0) {
+        fprintf(stderr, "stack: the TLS resumption's full handshake made no session (%ld)\n", r);
+        return 1;
+    }
+
+    /* the resumption with 0-RTT: the client's first flight, the server's answer, the rest */
+    tls_counter = 0;
+    if (httpasm_tls13_client_init(&client, &tls_resume_client_config, tls_resume_client_memory,
+                                  tls_resume_client_config.memory, tls_session, tls_session_n, HTTPASM_TLS_RESUME_EARLY_DATA) != 0
+        || httpasm_tls13_send(&client, tls_early, sizeof tls_early) != (int64_t)sizeof tls_early
+        || (tls_resume_first_n = tls_take(&client, tls_resume_first, sizeof tls_resume_first)) == 0) {
+        fprintf(stderr, "stack: the TLS resumption's client did not offer its session\n");
+        return 1;
+    }
+    tls_resume_server_counter = tls_counter;
+    kinds = 0;
+    r = -1;
+    if (httpasm_tls13_server_init(&server, &tls_resume_config, tls_resume_memory, tls_resume_config.memory) == 0) {
+        memcpy(buffer, tls_resume_first, tls_resume_first_n);
+        r = tls_feed(&server, buffer, tls_resume_first_n, &kinds, 0);
+    }
+    if (r <= 0 || !(kinds & 1u << HTTPASM_TLS_EVENT_EARLY_DATA)
+        || (tls_resume_flight_n = tls_take(&server, tls_resume_flight, sizeof tls_resume_flight)) == 0) {
+        fprintf(stderr, "stack: the TLS resumption's server did not take the 0-RTT hello (%ld, kinds %#x)\n", r, kinds);
+        return 1;
+    }
+    memcpy(buffer, tls_resume_flight, tls_resume_flight_n);
+    kinds = 0;
+    r = tls_feed(&client, buffer, tls_resume_flight_n, &kinds, 0);
+    n = r > 0 ? tls_take(&client, buffer, sizeof buffer) : 0;
+    unsigned server_kinds = 0;
+    if (n > 0)
+        r = tls_feed(&server, buffer, n, &server_kinds, 0);
+    n = r > 0 ? tls_take(&server, buffer, sizeof buffer) : 0;
+    httpasm_tls13_wipe(&server);
+    httpasm_tls13_wipe(&client);
+    if (n == 0 || r <= 0 || !(server_kinds & 1u << HTTPASM_TLS_EVENT_CONNECTED)) {
+        fprintf(stderr, "stack: the TLS resumption did not complete (%ld, kinds %#x)\n", r, server_kinds);
+        return 1;
+    }
+    /* the server's ticket after the resumed handshake joins its flight for the client's call */
+    if (tls_resume_flight_n + n > sizeof tls_resume_flight) {
+        fprintf(stderr, "stack: the TLS resumption's ticket does not fit\n");
+        return 1;
+    }
+    memcpy(tls_resume_flight + tls_resume_flight_n, buffer, n);
+    tls_resume_flight_n += n;
+
+    /* the reference runs: each call as the sized runs will make it */
+    run_tls13_server_tickets();
+    long tickets = result;
+    run_tls13_server_resume();
+    long resumed = result;
+    run_tls13_client_resume_hello();
+    long hello = result;
+    run_tls13_client_resume_flight();
+    if (tickets != (long)tls_full_answer_n || resumed != (long)tls_resume_first_n || hello != 0 || result != (long)tls_resume_flight_n) {
+        fprintf(stderr, "stack: a TLS resumption call failed its reference run (%ld %ld %ld %ld)\n", tickets, resumed, hello, result);
+        return 1;
+    }
+    return 0;
+}
+
 static const stack_call calls[] = {
     { "mlkem512 keypair", run_mk512_keypair }, { "mlkem512 encaps", run_mk512_encaps },
     { "mlkem512 decaps", run_mk512_decaps }, { "mlkem768 keypair", run_mk768_keypair },
@@ -696,6 +1007,10 @@ static const stack_call calls[] = {
     { "tls13 server: a ClientHello through the flight (X25519MLKEM768, Ed25519)", run_tls13_server_hello },
     { "tls13 client: init, its ClientHello (X25519MLKEM768's and x25519's shares)", run_tls13_client_hello },
     { "tls13 client: a server's flight through its own (ML-KEM-768, Ed25519 verify and sign)", run_tls13_client_flight },
+    { "tls13 server: the client's Finished through its tickets (HMAC-SHA256, ChaCha20-Poly1305 sealing)", run_tls13_server_tickets },
+    { "tls13 server: a 0-RTT hello and its early record (a ticket opened, the binder, the replay filter)", run_tls13_server_resume },
+    { "tls13 client: a resumed hello with 0-RTT (the binder, the early traffic key)", run_tls13_client_resume_hello },
+    { "tls13 client: a resumed flight and its ticket (EndOfEarlyData, Finished, the ticket's PSK)", run_tls13_client_resume_flight },
 };
 
 /* ---- running a call on a stack of our own ---- */
@@ -1093,9 +1408,9 @@ static int prepare(void)
         fprintf(stderr, "stack: FFDHE refused its own exponent\n");
         return 1;
     }
-    if (prepare_tls() != 0)
+    if (prepare_tls() != 0 || prepare_tls_client() != 0)   /* (after prepare_tls: they use the key it loads) */
         return 1;
-    return prepare_tls_client();                /* after prepare_tls: it uses the key prepare_tls loads */
+    return prepare_tls_resume();
 }
 
 int main(void)

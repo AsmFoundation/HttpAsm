@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 
@@ -163,11 +164,14 @@ public sealed unsafe class TlsResumptionTests
 
     /// <summary>
     /// A full handshake in each suite leaves the client two sessions (the server's default): each
-    /// a header of 114 octets (version 1, no 0-RTT, the suite, a lifetime of 7,200 s, the client's
-    /// clock as it came, a PSK of the hash's length, the server leaf's SHA-256) and the 176-octet
-    /// ticket sealed under the current key; their PSKs and ticket_age_adds differ (a fresh value
-    /// each: 4.7.1). The server drew each ticket's age_add (4) and salt (16) after the handshake's
-    /// draws. Resumed with the first: the hello offers psk_dhe_ke and the ticket last, its age
+    /// a header of 122 octets (version 1, no 0-RTT, the suite, a lifetime of 7,200 s, the client's
+    /// clock as it came, a PSK of the hash's length, the server leaf's SHA-256, the handshake's
+    /// time) and the 176-octet ticket sealed under the current key; their PSKs and
+    /// ticket_age_adds differ (a fresh value each: 4.7.1). The server drew each ticket's age_add (4)
+    /// and salt (16) after the handshake's draws, the tickets coming after the client's Finished
+    /// only (4.7.1-7's MAY, sending them with the server's Finished, not taken: the client could
+    /// not have read them in the flight, which it would refuse). Resumed with the first: the hello
+    /// offers psk_dhe_ke and the ticket last, its age
     /// obfuscated (the 5 s the clocks moved plus age_add); the server takes it with a key
     /// exchange still (the client's share, its own drawn) and no certificate: no CertificateVerify
     /// draw, no chain either side keeps; both report RESUMED, the client the leaf's hash the
@@ -178,7 +182,8 @@ public sealed unsafe class TlsResumptionTests
     [Theory]
     [MemberData(nameof(Suites))]
     [Requirement("RFC9846-4.7.1-1", "RFC9846-4.7.1-2#1", "RFC9846-4.7.1-2#4", "RFC9846-4.7.1-9.4.1", "RFC9846-2.2-5", "RFC9846-4.3.9-1",
-        "RFC9846-4.3.9-2#1", "RFC9846-4.3.9-5.4.1", "RFC9846-4.3.11-8#1", "RFC9846-C.4-1#2", "RFC9846-C.4-1#3", "RFC9846-4.3.11-11#1")]
+        "RFC9846-4.3.9-2#1", "RFC9846-4.3.9-5.4.1", "RFC9846-4.3.11-8#1", "RFC9846-C.4-1#2", "RFC9846-C.4-1#3", "RFC9846-4.3.11-11#1",
+        "RFC9846-4.7.1-7")]
     public void ResumesInEverySuite(ushort suite)
     {
         Platform.RequireLinuxX64();
@@ -209,6 +214,7 @@ public sealed unsafe class TlsResumptionTests
             Assert.Equal(7200u, BitConverter.ToUInt32(s, TlsSession.Lifetime));
             Assert.Equal(0u, BitConverter.ToUInt32(s, TlsSession.Early));
             Assert.Equal(world.Client.Now, BitConverter.ToUInt64(s, TlsSession.Received));
+            Assert.Equal(world.Client.Now, BitConverter.ToUInt64(s, TlsSession.Authenticated));
             Assert.Equal(hashLength, s[TlsSession.PskLength]);
             Assert.Equal(leaf, s[TlsSession.Leaf..(TlsSession.Leaf + 32)]);
             Assert.Equal(world.Added[^1].Name, TlsSession.TicketOf(s)[..16]);
@@ -307,7 +313,9 @@ public sealed unsafe class TlsResumptionTests
             Assert.Equal(world.Server.Now, BitConverter.ToUInt64(state, 8));
             Assert.Equal(7200u, BitConverter.ToUInt32(state, 16));
             Assert.Equal(early, BitConverter.ToUInt32(state, 20));
-            Assert.True(state.AsSpan(24, 56).IndexOfAnyExcept((byte)0) < 0, "client leaf and reserved");
+            Assert.True(state.AsSpan(24, 32).IndexOfAnyExcept((byte)0) < 0, "no client leaf");
+            Assert.Equal(world.Server.Now, BitConverter.ToUInt64(state, 56));             // authenticated: this handshake
+            Assert.True(state.AsSpan(64, 16).IndexOfAnyExcept((byte)0) < 0, "reserved");
             Assert.Equal(TlsSession.PskOf(session), state[80..128]);
             Assert.Equal(early == 0 ? 0 : TlsEngine.TicketEarlyData, session[TlsSession.Flags]);
             Assert.Equal(early, BitConverter.ToUInt32(session, TlsSession.Early));
@@ -474,6 +482,83 @@ public sealed unsafe class TlsResumptionTests
     }
 
     /// <summary>
+    /// RFC 9846 4.7.1-15 (RECOMMENDED: a limit on the keying material's total lifetime, counted from
+    /// the peer's online signature): a chain of resumptions stays within seven days of the full
+    /// handshake that authenticated the server. With tickets of a week's lifetime, a resumption six
+    /// days on gets a ticket of one day (what is left), carrying the first handshake's time in its
+    /// sealed state and in the client's session. A week and a second on, the client refuses that
+    /// session (-2) though its lifetime, forged, says a week; at exactly a week it still offers it.
+    /// The server passes over a ticket whose state was authenticated a week and a millisecond ago
+    /// (sealed under its own key, created now, its lifetime fresh), takes one a day old, and takes
+    /// one exactly a week old, or with less than a second left, but sends no ticket after it.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9846-4.7.1-15")]
+    public void BoundsAResumptionChainToSevenDays()
+    {
+        Platform.RequireLinuxX64();
+        const ulong day = 86_400_000;
+        using var world = new TlsTickets();
+        ulong start = world.Server.Now;
+        byte[] first = Tickets(world, world.ServerSettings(lifetime: 604_800))[0];
+        Assert.Equal(start, BitConverter.ToUInt64(first, TlsSession.Authenticated));
+        world.Server.Now = world.Client.Now = start + (6 * day);
+        byte[] second;
+        using (TlsServerHarness server = Server(world.ServerSettings(lifetime: 604_800)))
+        using (TlsClientHarness client = Client(world.ClientSettings(), first))
+        {
+            Assert.Equal(TlsEngine.EventResumed, TlsPump.Run(client, server).ServerConnected);
+            second = Assert.Single(client.Sessions);
+        }
+
+        Assert.Equal(86_400u, BitConverter.ToUInt32(second, TlsSession.Lifetime));
+        Assert.Equal(start, BitConverter.ToUInt64(second, TlsSession.Authenticated));
+        (byte[] name, byte[] secret) = world.Added[^1];
+        byte[] state = OpenTicket(TlsSession.TicketOf(second), secret);
+        Assert.Equal(start, BitConverter.ToUInt64(state, 56));
+        Assert.Equal(86_400u, BitConverter.ToUInt32(state, 16));
+
+        // the client: a week and a second past the first handshake, refused whatever the lifetime
+        byte[] stretched = (byte[])second.Clone();
+        BitConverter.TryWriteBytes(stretched.AsSpan(TlsSession.Lifetime), 604_800u);
+        world.Client.Now = start + (7 * day) + 1000;
+        using (TlsClientHarness client = Client(world.ClientSettings(), stretched))
+        {
+            Assert.Equal(-2, client.InitAnswer);
+        }
+
+        world.Client.Now = start + (7 * day);
+        using (TlsClientHarness client = Client(world.ClientSettings(), stretched))
+        {
+            Assert.Equal(0, client.InitAnswer);
+        }
+
+        // the server: states sealed under its own key, created now with a fresh lifetime, their
+        // authentication a week and a millisecond, a day, and exactly a week old
+        world.Server.Now = world.Client.Now = start + (8 * day);
+        (bool Resumed, int Tickets) Offer(ulong age)
+        {
+            byte[] aged = (byte[])state.Clone();
+            BitConverter.TryWriteBytes(aged.AsSpan(8), world.Server.Now);
+            BitConverter.TryWriteBytes(aged.AsSpan(16), 7200u);
+            BitConverter.TryWriteBytes(aged.AsSpan(56), world.Server.Now - age);
+            byte[] offered = WithTicket(second, SealTicket(aged, name, secret));
+            BitConverter.TryWriteBytes(offered.AsSpan(TlsSession.Authenticated), world.Client.Now);   // (the client's own check passes)
+            BitConverter.TryWriteBytes(offered.AsSpan(TlsSession.Received), world.Client.Now);
+            using TlsServerHarness server = Server(world.ServerSettings(lifetime: 604_800));
+            using TlsClientHarness client = Client(world.ClientSettings(), offered);
+            TlsPump.Seen seen = TlsPump.Run(client, server);
+            Assert.True(seen.ServerConnected is not null, $"alerts {seen.ClientAlert}/{seen.ServerAlert}");
+            return (seen.ServerConnected == TlsEngine.EventResumed, client.Sessions.Count);
+        }
+
+        Assert.Equal((false, 2), Offer((7 * day) + 1));
+        Assert.Equal((true, 1), Offer(day));
+        Assert.Equal((true, 0), Offer((7 * day) - 500));            // (less than a second left: no ticket)
+        Assert.Equal((true, 0), Offer(7 * day));
+    }
+
+    /// <summary>
     /// Key rotation: tickets sealed under a key resume while it is current and after the next key
     /// is added (it is kept for opening), and new tickets carry the new key's name; one more key
     /// drops it, and its tickets get a full handshake (an unknown PSK is ignored, 4.3.11) while the
@@ -636,11 +721,13 @@ public sealed unsafe class TlsResumptionTests
     /// its one PSK last. The server takes the PSK and the 0-RTT (early_data in its
     /// EncryptedExtensions), hands the data over as EARLY_DATA events in order, takes the client's
     /// EndOfEarlyData and Finished; both report RESUMED and EARLY_ACCEPTED. Data after the
-    /// handshake goes as DATA.
+    /// handshake goes as DATA. The client's early records carry no padding (each its content, the
+    /// type octet and the tag: 4.7.1's SHOULD NOT depend on padding in early data, kept by sending
+    /// none).
     /// </summary>
     [Fact]
     [Requirement("RFC9846-4.3.10-1", "RFC9846-4.3.10-5", "RFC9846-4.3.10-8", "RFC9846-4.3.10-10#1", "RFC9846-4.3.10-10#2", "RFC9846-4.6-2#1",
-        "RFC9846-8-3#1", "RFC9846-8-3#2", "RFC9846-8-5")]
+        "RFC9846-8-3#1", "RFC9846-8-3#2", "RFC9846-8-5", "RFC9846-4.7.1-11.2.1#2")]
     public void SendsAndTakesEarlyData()
     {
         Platform.RequireLinuxX64();
@@ -667,7 +754,15 @@ public sealed unsafe class TlsResumptionTests
         while ((n = client.Send(data.AsSpan(sent))) > 0)
         {
             sent += (int)n;
-            early.AddRange(server.ReceiveAll(client.TakeOutput()));
+            byte[] records = client.TakeOutput();
+            int count = 0;
+            for (int at = 0; at < records.Length; at += 5 + BinaryPrimitives.ReadUInt16BigEndian(records.AsSpan(at + 3)))
+            {
+                count++;
+            }
+
+            Assert.Equal(n + (count * (5 + 1 + 16)), records.Length);           // no padding
+            early.AddRange(server.ReceiveAll(records));
         }
 
         Assert.Equal(0, n);                                                      // spent, not refused
@@ -948,6 +1043,7 @@ public sealed unsafe class TlsResumptionTests
         Assert.Equal(7200u, stored.Lifetime);
         Assert.Equal(2048u, stored.MaxEarlyData);
         Assert.Equal(BitConverter.ToUInt32(sessions[0], TlsSession.AgeAdd), stored.AgeAdd);
+        Assert.Equal(world.Server.Now, stored.Authenticated);
         Assert.Equal(Encoding.ASCII.GetBytes("ticket-1"), TlsSession.TicketOf(sessions[0]));
         Assert.Equal(TlsSession.PskOf(sessions[0]), new ReadOnlySpan<byte>(stored.Psk, 32).ToArray());
 
@@ -1064,6 +1160,7 @@ public sealed unsafe class TlsResumptionTests
         state.Suite = 0x1301;
         state.AgeAdd = ageAdd;
         state.Created = world.Server.Now - age;
+        state.Authenticated = state.Created;
         state.Lifetime = lifetime;
         state.MaxEarlyData = 1024;
         psk.CopyTo(new Span<byte>(state.Psk, 48));
@@ -1106,6 +1203,403 @@ public sealed unsafe class TlsResumptionTests
         r = server.Receive(Field("client", "send alert record", "complete record"));
         Assert.Equal(TlsEngine.EventClosed, r.Event.Kind);
         Assert.Empty(store.Failures);
+    }
+    /// <summary>
+    /// The client offers 0-RTT only when its session allows it: a session from a ticket without
+    /// early_data, a session forged to flag 0-RTT with an allowance of 0, and a session whose suite
+    /// the configuration no longer has (only another of its hash: 4.3.10, early data is under the
+    /// ticket's very suite) all make a hello with the PSK and no early_data, no
+    /// change_cipher_spec after it, and a send before the handshake refused (-1).
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9846-4.3.10-1")]
+    public void OffersEarlyDataOnlyWhenItsSessionAllows()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new TlsTickets();
+        byte[] plain = Tickets(world)[0];
+        byte[] allowing = Tickets(world, world.ServerSettings(maxEarlyData: 1024))[0];
+        byte[] noAllowance = (byte[])allowing.Clone();
+        BitConverter.TryWriteBytes(noAllowance.AsSpan(TlsSession.Early), 0u);
+        foreach ((string what, byte[] session, ushort[]? suites) in new (string, byte[], ushort[]?)[]
+        {
+            ("a ticket without early_data", plain, null),
+            ("an allowance of 0", noAllowance, null),
+            ("the ticket's suite not configured", allowing, [0x1303]),
+        })
+        {
+            using TlsClientHarness client = Client(world.ClientSettings(), session, TlsEngine.ResumeEarlyData, suites);
+            Assert.True(client.InitAnswer == 0, what);
+            byte[] queued = client.Peek();
+            byte[] hello = FirstHello(queued);
+            Assert.True(queued.Length == hello.Length + 5, $"{what}: something after the hello");
+            var extensions = TlsClientTests.Extensions(hello);
+            Assert.True(extensions[^1].Type == 41 && !extensions.Any(e => e.Type == 42), what);
+            Assert.True(client.Send("x"u8) == -1, $"{what}: early data taken");
+        }
+    }
+
+    /// <summary>
+    /// Sessions client_init cannot judge, refused (-2): one whose ticket length says 0 though
+    /// octets follow the header, and any session when the configuration's clock reads 0.
+    /// </summary>
+    [Fact]
+    public void RefusesSessionsItCannotJudge()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new TlsTickets();
+        byte[] session = Tickets(world)[0];
+        byte[] noTicket = [.. WithTicket(session, []), 9];
+        using (TlsClientHarness client = Client(world.ClientSettings(), noTicket))
+        {
+            Assert.Equal(-2, client.InitAnswer);
+        }
+
+        world.Client.Now = 0;
+        using (TlsClientHarness client = Client(world.ClientSettings(), session))
+        {
+            Assert.Equal(-2, client.InitAnswer);
+        }
+    }
+
+    /// <summary>The configuration edits that size a client's output span to the octets a test
+    /// wants (the C header's footgun, which client_init meets inside its memory).</summary>
+    /// <param name="octets">The output span.</param>
+    /// <returns>The configuration setter (run after init, before the start).</returns>
+    private static ClientConfigSetter Output(int octets) => c =>
+    {
+        c->OutputMin = (nuint)octets;
+        c->Memory = (nuint)((2 * 16384) + octets);
+    };
+
+    /// <summary>
+    /// 0-RTT's change_cipher_spec needs room after the hello: with the output span edited to the
+    /// hello's record and the alert reserve exactly, the hello is built and the change_cipher_spec
+    /// does not fit - client_init answers -1, the connection failed with internal_error and
+    /// nothing queued (no peer has heard from it). With six octets more it starts.
+    /// </summary>
+    [Fact]
+    public void FailsWhenItsOutputCannotHoldTheChangeCipherSpec()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new TlsTickets();
+        byte[] session = Tickets(world, world.ServerSettings(maxEarlyData: 1024))[0];
+        int hello;
+        using (TlsClientHarness measure = Client(world.ClientSettings(), session, TlsEngine.ResumeEarlyData))
+        {
+            hello = measure.Peek().Length - 6;
+        }
+
+        foreach ((int extra, int answer) in new[] { (0, -1), (6, 0) })
+        {
+            using var client = new TlsClientHarness(groups: X25519, configure: world.ClientSettings(), session: session,
+                resumeFlags: TlsEngine.ResumeEarlyData, beforeStart: Output(hello + 64 + extra), memoryLength: (nuint)((2 * 16384) + hello + 64 + extra));
+            Assert.Equal(answer, client.InitAnswer);
+            if (answer < 0)
+            {
+                Assert.Equal(-1, client.Progress());
+                Assert.Equal(0, client.Queued);
+            }
+        }
+    }
+
+    /// <summary>
+    /// SHA-384's paths: a session of AES-256-GCM-SHA384 resumed with 0-RTT (the early secret and
+    /// key over SHA-384's hash of the hello), and resumed after a HelloRetryRequest (the second
+    /// binder over SHA-384's copy of the transcript).
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9846-4.3.11-8#1", "RFC9846-4.7.1-4")]
+    public void ResumesUnderSha384WithAndWithoutARetry()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new TlsTickets();
+        List<byte[]> sessions = Tickets(world, world.ServerSettings(maxEarlyData: 1024), [0x1302]);
+        using (TlsServerHarness server = Server(world.ServerSettings(maxEarlyData: 1024), [0x1302]))
+        using (TlsClientHarness client = Client(world.ClientSettings(), sessions[0], TlsEngine.ResumeEarlyData, [0x1302]))
+        {
+            Assert.Equal(5, client.Send("early"u8));
+            TlsPump.Seen seen = TlsPump.Run(client, server);
+            Assert.Equal(TlsEngine.EventResumed | TlsEngine.EventEarlyAccepted, seen.ServerConnected);
+            Assert.Equal("early"u8.ToArray(), seen.ServerEarlyData);
+        }
+
+        using (TlsServerHarness server = Server(world.ServerSettings(), [0x1302], [TlsEngine.Secp256r1]))
+        using (TlsClientHarness client = Client(world.ClientSettings(), sessions[1], 0, [0x1302], [TlsEngine.X25519, TlsEngine.Secp256r1], shares: 1))
+        {
+            TlsPump.Seen seen = TlsPump.Run(client, server);
+            Assert.Equal(TlsEngine.EventResumed, seen.ServerConnected);
+            Assert.Equal(TlsEngine.Secp256r1, (ushort)client.Negotiated().Group);
+        }
+    }
+
+    /// <summary>
+    /// A HelloRetryRequest naming a suite of another hash than the session's (4.1.2: the binder
+    /// could not cover the retry's transcript) makes the second hello drop the PSK: no
+    /// pre_shared_key in it, a full handshake.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9846-4.7.1-4")]
+    public void DropsItsPskWhenARetryNamesAnotherHash()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new TlsTickets();
+        byte[] session = Tickets(world, suites: [0x1301])[0];
+        using TlsServerHarness server = Server(world.ServerSettings(), [0x1302], [TlsEngine.Secp256r1]);
+        using TlsClientHarness client = Client(world.ClientSettings(), session, 0, [0x1301, 0x1302], [TlsEngine.X25519, TlsEngine.Secp256r1], shares: 1);
+        Assert.All(server.ReceiveAll(client.TakeOutput()), r => Assert.True(r.Answer > 0));
+        Assert.All(client.ReceiveAll(server.TakeOutput()), r => Assert.True(r.Answer > 0, $"alert {r.Event.Alert}"));
+        byte[] second = client.Peek();
+        byte[] hello = FirstHello(second[0] == 20 ? second[6..] : second);
+        Assert.DoesNotContain(TlsClientTests.Extensions(hello), e => e.Type == 41);
+        TlsPump.Seen seen = TlsPump.Run(client, server);
+        Assert.Equal(0u, seen.ClientConnected);
+        Assert.Equal(0, client.Resumed().Answer);
+    }
+
+    /// <summary>
+    /// EndOfEarlyData needs room in the output when the server's Finished comes: a client whose
+    /// caller left early data filling its output span (none of it taken) fails with internal_error
+    /// on the server's flight, the one octet of room the record lacks being the caller's fault.
+    /// </summary>
+    [Fact]
+    public void FailsWhenEndOfEarlyDataHasNoRoom()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new TlsTickets();
+        byte[] session = Tickets(world, world.ServerSettings(maxEarlyData: 65536))[0];
+        using TlsServerHarness server = Server(world.ServerSettings(maxEarlyData: 65536));
+        using TlsClientHarness client = Client(world.ClientSettings(), session, TlsEngine.ResumeEarlyData);
+        while (client.Send(new byte[4096]) > 0)
+        {
+        }
+
+        Assert.All(server.ReceiveAll(client.Peek()), r => Assert.True(r.Answer > 0, $"alert {r.Event.Alert}"));
+        var answers = client.ReceiveAll(server.TakeOutput());
+        Assert.Equal(-1, answers[^1].Answer);
+        Assert.Equal(80u, answers[^1].Event.Alert);
+    }
+
+    /// <summary>
+    /// httpasm_tls13_resumed's early answers: -1 on a client before its ServerHello and on a failed
+    /// connection; 2 on a resumed client with a NULL leaf (the answer alone). session_save on a
+    /// server connection answers 0.
+    /// </summary>
+    [Fact]
+    public void AnswersResumedOnlyOnceSettled()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new TlsTickets();
+        byte[] session = Tickets(world)[0];
+        using (TlsServerHarness server = Server(world.ServerSettings()))
+        using (TlsClientHarness client = Client(world.ClientSettings(), session))
+        {
+            Assert.Equal(-1, client.Resumed().Answer);
+            Assert.Equal(-1, server.Resumed().Answer);
+            TlsPump.Run(client, server);
+            Assert.Equal(2, client.ResumedAlone());
+            Assert.Equal(0, server.SessionSaveAnswer());
+        }
+
+        using (TlsClientHarness client = Client(world.ClientSettings(), session))
+        {
+            Assert.Equal(-1, client.Receive([22, 3, 3, 0, 4, 2, 0, 0, 0]).Answer);
+            Assert.Equal(-1, client.Resumed().Answer);
+        }
+    }
+
+    /// <summary>
+    /// The server's ticket configuration refused by config init (-1): a store's callback without
+    /// the other (either way), a lifetime past seven days, tickets_resumed past 8, and
+    /// max_early_data with neither a replay filter nor a store (RFC 9846 8: nothing would stop
+    /// the replays).
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9846-4.7.1-9.2.1#1", "RFC9846-8-3#1")]
+    public void RefusesTicketConfigurationsItCannotKeep()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new TlsTickets();
+        using var store = new TicketStore();
+        ConfigSetter[] refused =
+        [
+            world.ServerSettings(keys: false, also: c => { store.Settings(c); c->TicketTake = null; }),
+            world.ServerSettings(keys: false, also: c => { store.Settings(c); c->TicketStore = null; }),
+            world.ServerSettings(lifetime: 604_801),
+            world.ServerSettings(resumed: 9),
+            world.ServerSettings(maxEarlyData: 1, replay: false),
+        ];
+        foreach (ConfigSetter settings in refused)
+        {
+            using TlsServerHarness server = Server(settings);
+            Assert.Equal(-1, server.ConfigAnswer);
+        }
+
+        using (TlsServerHarness server = Server(world.ServerSettings(lifetime: 604_800, resumed: 8)))
+        {
+            Assert.Equal(0, server.ConfigAnswer);
+        }
+    }
+
+    /// <summary>
+    /// Ticket keys that hold no key (zeroed: the C header's start) seal nothing - no ticket after a
+    /// full handshake - and open nothing (a ticket of another server's keys gets a full
+    /// handshake); a configuration whose keys are taken away after the hello (the C header forbids
+    /// it; the engine stays safe) sends no ticket either.
+    /// </summary>
+    [Fact]
+    public void GoesWithoutTicketsWhenItsKeysHoldNone()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new TlsTickets();
+        byte[] session = Tickets(world)[0];
+        TicketKeys* none = (TicketKeys*)NativeMemory.AllocZeroed((nuint)sizeof(TicketKeys));
+        try
+        {
+            ConfigSetter empty = world.ServerSettings(also: c => c->TicketKeys = none);
+            Assert.Empty(Tickets(world, empty));
+            using (TlsServerHarness server = Server(empty))
+            using (TlsClientHarness client = Client(world.ClientSettings(), session))
+            {
+                Assert.Equal(0u, TlsPump.Run(client, server).ServerConnected);
+            }
+        }
+        finally
+        {
+            NativeMemory.Free(none);
+        }
+
+        using (TlsServerHarness server = Server(world.ServerSettings()))
+        using (TlsClientHarness client = Client(world.ClientSettings()))
+        {
+            Assert.All(server.ReceiveAll(client.TakeOutput()), r => Assert.True(r.Answer > 0));
+            server.EditConfig(c => c->TicketKeys = null);
+            TlsPump.Seen seen = TlsPump.Run(client, server);
+            Assert.Equal(0u, seen.ServerConnected);
+            Assert.Empty(client.Sessions);
+        }
+    }
+
+    /// <summary>
+    /// A ticket's name is matched whole: with a current key whose name shares the previous one's
+    /// first eight octets (added as a key of its own: the add compares all sixteen), a ticket named
+    /// like both but for its last octet is not ours (a full handshake), while the session sealed
+    /// under the previous key still resumes.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9846-4.3.11-7#1")]
+    public void MatchesATicketsNameWhole()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new TlsTickets();
+        byte[] session = Tickets(world)[0];
+        byte[] state = OpenTicket(TlsSession.TicketOf(session), world.Added[^1].Secret);
+        byte[] twin = (byte[])world.Added[^1].Name.Clone();
+        twin[15] ^= 1;
+        Assert.Equal(0, TlsTicketTests.AddKey(world.Keys, twin, RandomNumberGenerator.GetBytes(32)));
+        Assert.Equal(2u, world.Keys->Count);
+        byte[] neither = (byte[])world.Added[^1].Name.Clone();
+        neither[15] ^= 2;
+        using (TlsServerHarness server = Server(world.ServerSettings()))
+        using (TlsClientHarness client = Client(world.ClientSettings(), WithTicket(session, SealTicket(state, neither, RandomNumberGenerator.GetBytes(32)))))
+        {
+            Assert.Equal(0u, TlsPump.Run(client, server).ServerConnected);
+        }
+
+        using (TlsServerHarness server = Server(world.ServerSettings()))
+        using (TlsClientHarness client = Client(world.ClientSettings(), session))
+        {
+            Assert.Equal(TlsEngine.EventResumed, TlsPump.Run(client, server).ServerConnected);
+        }
+    }
+
+    /// <summary>
+    /// A connection reading the keys while one is being added (the sequence odd) waits for the
+    /// write to end: the client's Finished, whose tickets seal under the current key, is held until
+    /// the sequence is even again, then completes with its tickets.
+    /// </summary>
+    [Fact]
+    public void WaitsOutAKeyBeingAdded()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new TlsTickets();
+        using TlsServerHarness server = Server(world.ServerSettings());
+        using TlsClientHarness client = Client(world.ClientSettings());
+        Assert.All(server.ReceiveAll(client.TakeOutput()), r => Assert.True(r.Answer > 0));
+        Assert.All(client.ReceiveAll(server.TakeOutput()), r => Assert.True(r.Answer > 0));
+        byte[] finished = client.TakeOutput();
+        ulong sequence = world.Keys->Sequence;
+        world.Keys->Sequence = sequence + 1;                        // a writer in the middle of an add
+        List<TlsServerHarness.Received>? answers = null;
+        var reader = new Thread(() => answers = server.ReceiveAll(finished));
+        reader.Start();
+        Assert.False(reader.Join(TimeSpan.FromMilliseconds(300)), "the reader did not wait for the write");
+        world.Keys->Sequence = sequence;
+        Assert.True(reader.Join(TimeSpan.FromSeconds(10)), "the reader did not resume");
+        Assert.Equal(TlsEngine.EventConnected, answers![^1].Event.Kind);
+        Assert.Equal(2, client.ReceiveAll(server.TakeOutput()).Count(r => r.Event.Kind == TlsEngine.EventTicket));
+    }
+
+    /// <summary>
+    /// The random source failing at a ticket's draws (its ticket_age_add, or the salt sealing it)
+    /// fails the connection with internal_error when the client's Finished comes, as at any draw.
+    /// </summary>
+    [Fact]
+    public void FailsWhenItsRandomSourceFailsAtATicket()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new TlsTickets();
+        foreach (int draw in new[] { 4, 5 })
+        {
+            using TlsServerHarness server = Server(world.ServerSettings(), random: new RandomScript { FailAt = draw });
+            using TlsClientHarness client = Client(world.ClientSettings());
+            TlsPump.Seen seen = TlsPump.Run(client, server);
+            Assert.True(seen.ServerAlert == 80u, $"draw {draw}: server alert {seen.ServerAlert}");
+        }
+    }
+
+    /// <summary>
+    /// Tickets are an offer: when the output span cannot hold the next one (the server filled it
+    /// with 0.5-RTT data after its flight, none of it taken), none is sent, and the connection is as
+    /// connected as with them.
+    /// </summary>
+    [Fact]
+    public void SendsNoTicketWithoutRoom()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new TlsTickets();
+        using TlsServerHarness server = Server(world.ServerSettings());
+        using TlsClientHarness client = Client(world.ClientSettings());
+        Assert.All(server.ReceiveAll(client.TakeOutput()), r => Assert.True(r.Answer > 0));
+        while (server.Send(new byte[1000]) > 0)
+        {
+        }
+
+        byte[] queued = server.Peek();
+        Assert.All(client.ReceiveAll(queued), r => Assert.True(r.Answer > 0, $"alert {r.Event.Alert}"));
+        var answers = server.ReceiveAll(client.TakeOutput());
+        Assert.Equal(TlsEngine.EventConnected, answers[^1].Event.Kind);
+        Assert.Equal(queued, server.TakeOutput());                  // what was queued alone: no ticket after it
+    }
+
+    /// <summary>
+    /// A client that declined a CertificateRequest (an empty Certificate) leaves no certificate
+    /// behind its tickets: their state has no CLIENT_AUTH flag and no leaf hash, and a resumption
+    /// with one reports 1.
+    /// </summary>
+    [Fact]
+    public void RecordsNoCertificateWhenTheClientDeclined()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new TlsTickets();
+        byte[] session = Tickets(world, serverFlags: TlsEngine.ClientAuthRequest)[0];
+        byte[] state = OpenTicket(TlsSession.TicketOf(session), world.Added[^1].Secret);
+        Assert.Equal(0, state[1]);
+        Assert.True(state.AsSpan(24, 32).IndexOfAnyExcept((byte)0) < 0);
+        using TlsServerHarness server = Server(world.ServerSettings(), flags: TlsEngine.ClientAuthRequest);
+        using TlsClientHarness client = Client(world.ClientSettings(), session);
+        Assert.Equal(TlsEngine.EventResumed, TlsPump.Run(client, server).ServerConnected);
+        Assert.Equal(1, server.Resumed().Answer);
     }
 }
 

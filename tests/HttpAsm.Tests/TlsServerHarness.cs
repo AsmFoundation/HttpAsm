@@ -332,6 +332,29 @@ internal sealed unsafe class TlsServerHarness : IDisposable
         }
     }
 
+    /// <summary>httpasm_tls13_session_save on this server connection (a client's call: the
+    /// library must answer 0, there being no session for a server to save).</summary>
+    /// <returns>The library's answer.</returns>
+    public long SessionSaveAnswer()
+    {
+        byte[] buffer = new byte[512];
+        fixed (byte* b = buffer)
+        {
+            return Native.Tls13SessionSave(connection, 0, b, (nuint)buffer.Length);
+        }
+    }
+
+    /// <summary>A copy of what is queued in the output, left queued: a test that keeps the
+    /// server's flight in its output (as a caller whose socket has not taken it) still gives the
+    /// client what the server sent.</summary>
+    /// <returns>The octets.</returns>
+    public byte[] Peek()
+    {
+        byte* o;
+        nuint n = Native.Tls13Output(connection, &o);
+        return new ReadOnlySpan<byte>(o, (int)n).ToArray();
+    }
+
     /// <summary>Gives the engine a stream of records, one call a record until it is all taken or
     /// a call answers 0 or -1.</summary>
     /// <param name="octets">The records.</param>

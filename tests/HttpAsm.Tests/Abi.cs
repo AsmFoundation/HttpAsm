@@ -1671,8 +1671,13 @@ internal unsafe struct TicketState
     /// <summary>CLIENT_AUTH: the SHA-256 of the client's leaf certificate.</summary>
     public fixed byte ClientLeaf[32];
 
+    /// <summary>When the full handshake behind it authenticated (the server's clock, ms), carried
+    /// through resumptions: nothing resumes seven days past it (RFC 9846 4.7.1-15). Footgun: a
+    /// store's state of 0 here is seven days past the epoch - passed over.</summary>
+    public ulong Authenticated;
+
     /// <summary>Zero.</summary>
-    public fixed byte Reserved[24];
+    public fixed byte Reserved[16];
 
     /// <summary>The PSK, the suite's hash's length used.</summary>
     public fixed byte Psk[48];
@@ -1723,11 +1728,11 @@ internal unsafe struct TlsEvent
     public uint Reserved;
 }
 
-/// <summary>httpasm_tls13_connection (httpasm.h): one connection's state, 3,488 octets, opaque.</summary>
+/// <summary>httpasm_tls13_connection (httpasm.h): one connection's state, 3,496 octets, opaque.</summary>
 internal unsafe struct TlsConnection
 {
     /// <summary>The state (its secrets included: httpasm_tls13_wipe it).</summary>
-    public fixed ulong Opaque[436];
+    public fixed ulong Opaque[437];
 }
 
 /// <summary>The engine's constants (httpasm.h): NamedGroups, SignatureSchemes, their bits, the
@@ -1802,7 +1807,7 @@ internal static class TlsEngine
     public const int TicketLength = 176;
 
     /// <summary>HTTPASM_TLS_SESSION_HEADER: a client session's octets before its ticket.</summary>
-    public const int SessionHeader = 114;
+    public const int SessionHeader = 122;
 
     /// <summary>HTTPASM_TLS_IDENTITY_MAX: a ticket store's identity, octets at most.</summary>
     public const int IdentityMax = 1024;

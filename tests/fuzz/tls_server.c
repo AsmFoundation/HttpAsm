@@ -9,11 +9,18 @@
  * group policy (by share, or HTTPASM_TLS_SERVER_GROUP_ORDER: every retry path). The server: an
  * Ed25519 key and certificate (fixed below: a fuzz key, nothing else signs with it), the
  * library's 13 groups and 3 suites, a random source that is a counter (the same octets at every
- * tier, so outputs compare). For every input, at every CPU tier, it requires:
+ * tier, so outputs compare), and 4e's: ticket keys, a fixed clock, a replay filter started afresh
+ * at every tier, 1,024 octets of 0-RTT allowed - so a hello's pre_shared_key is walked, its
+ * identities opened as tickets and its binder judged. The hash's next two bits may put a prefix
+ * before the input, made in setup by the library's own client against this server: a 0-RTT
+ * resumption's first flight (its hello offering a ticket this server sealed, change_cipher_spec,
+ * an early record), or a plain resumption's hello; the input then fuzzes what a server takes
+ * after it accepted a PSK (and 0-RTT). For every input, at every CPU tier, it requires:
  *   - each call's answer one receive may give: the octets of one record (no more than given), 0
  *     only when no record is whole and with no event, -1 with EVENT_FAILED; the events only
- *     those a client that cannot key may cause (NONE, CLOSED; DATA and CONNECTED need the
- *     client's Finished, which no input can make without the handshake keys);
+ *     those a client that cannot key may cause (NONE, CLOSED; and EARLY_DATA, the prefix's own
+ *     early record; DATA and CONNECTED need the client's Finished, which no input can make
+ *     without the handshake keys);
  *   - after a failure, every call answering -1 again with the same alert, and nothing more out;
  *   - the output a sequence of whole records of the types a server sends (handshake, alert,
  *     change_cipher_spec, application_data), each within TLS 1.3's lengths, a plaintext alert
@@ -57,6 +64,10 @@ static const uint8_t cert_der[312] = {
 
 static httpasm_private_key key;
 static httpasm_tls13_server_config configs[2];     /* [0] by share, [1] the server's group order */
+static httpasm_tls13_ticket_keys ticket_keys;       /* 4e: one fixed key (a fuzz key) */
+static uint8_t replay_memory[64 + 8 * 64];          /* the 0-RTT replay filter: afresh at every tier */
+static uint8_t prefixes[2][4096];                   /* [0] a 0-RTT resumption's first flight, [1] a plain resumption's hello */
+static size_t prefix_n[2];
 static uint8_t certificates[2][400];
 static uint8_t *memories[2];                        /* each config's memory, between guard pages */
 static httpasm_tls13_connection connection;
@@ -89,11 +100,101 @@ static uint8_t *guarded(size_t size)
     return map + (pages + 1) * FUZZ_PAGE - size;
 }
 
-/* setup: the key, the two configurations and their memories, once. Aborts on any refusal (the
- * fuzzer would test nothing). */
+/* fuzz_clock: the configurations' clock (4e), a fixed instant: every tier judges the same ages.
+ *   context  unused. Returns 2027-01-01T00:00:00Z in milliseconds. */
+static uint64_t fuzz_clock(void *context)
+{
+    (void)context;
+    return 1798761600000ull;
+}
+
+/* reset_replay: the replay filter started afresh (a generation past its start: 0-RTT is not
+ * refused for that), so a tier sees the prefix's hello as new as the first tier did. */
+static void reset_replay(void)
+{
+    if (httpasm_tls13_replay_init((httpasm_tls13_replay *)replay_memory, sizeof replay_memory, 10000, fuzz_clock(NULL) - 20000) != 0)
+        abort();
+}
+
+/* pump: one side's whole output fed to the other, record by record (copied: receive opens records
+ * in place). A session saved from the first TICKET event the receiver reports, when asked.
+ *   from, to  the connections; session, session_n  where a ticket's session goes (NULL: none
+ *   wanted). Returns the octets moved; aborts when the receiver fails. */
+static size_t pump(httpasm_tls13_connection *from, httpasm_tls13_connection *to, uint8_t *session, size_t *session_n)
+{
+    static uint8_t wire[1 << 16];
+    const uint8_t *queued;
+    size_t n = httpasm_tls13_output(from, &queued);
+    if (n > sizeof wire)
+        abort();
+    memcpy(wire, queued, n);
+    httpasm_tls13_output_done(from, n);
+    for (size_t at = 0; at < n;) {
+        httpasm_tls13_event e;
+        int64_t r = httpasm_tls13_receive(to, wire + at, n - at, &e);
+        if (r <= 0)
+            abort();
+        if (e.kind == HTTPASM_TLS_EVENT_TICKET && session != NULL && *session_n == 0) {
+            int64_t saved = httpasm_tls13_session_save(to, 0, session, 512);
+            *session_n = saved > 0 ? (size_t)saved : 0;
+        }
+        at += (size_t)r;
+    }
+    return n;
+}
+
+/* make_prefixes: the two prefixes, by the library's own client (the defaults, the clock) against
+ * configs[0]: a full handshake for a ticket, then the resumptions' first flights (0-RTT with a
+ * 5-octet early record; plain), taken off the client unsent. The counter runs on: the inputs'
+ * runs reset it. Aborts when anything is refused. */
+static void make_prefixes(void)
+{
+    static httpasm_tls13_client_config client_config;
+    static httpasm_tls13_connection client, server;
+    static uint8_t client_memory[64 * 1024], server_memory[64 * 1024], session[512];
+    size_t session_n = 0;
+    client_config.random = draw;
+    client_config.time = fuzz_clock;
+    if (httpasm_tls13_client_config_init(&client_config, NULL, NULL, 0, NULL, 0) != 0
+        || client_config.memory > sizeof client_memory || configs[0].memory > sizeof server_memory)
+        abort();
+    reset_replay();
+    if (httpasm_tls13_client_init(&client, &client_config, client_memory, client_config.memory, NULL, 0, 0) != 0
+        || httpasm_tls13_server_init(&server, &configs[0], server_memory, configs[0].memory) != 0)
+        abort();
+    pump(&client, &server, NULL, NULL);             /* the hello */
+    pump(&server, &client, NULL, NULL);             /* the flight */
+    pump(&client, &server, NULL, NULL);             /* the client's Finished: tickets queued */
+    pump(&server, &client, session, &session_n);    /* the tickets */
+    httpasm_tls13_wipe(&client);
+    httpasm_tls13_wipe(&server);
+    if (session_n == 0)
+        abort();
+    for (int p = 0; p < 2; p++) {
+        const uint8_t *queued;
+        if (httpasm_tls13_client_init(&client, &client_config, client_memory, client_config.memory, session, session_n,
+                                      p == 0 ? HTTPASM_TLS_RESUME_EARLY_DATA : 0) != 0
+            || (p == 0 && httpasm_tls13_send(&client, (const uint8_t *)"early", 5) != 5))
+            abort();
+        prefix_n[p] = httpasm_tls13_output(&client, &queued);
+        if (prefix_n[p] > sizeof prefixes[p])
+            abort();
+        memcpy(prefixes[p], queued, prefix_n[p]);
+        httpasm_tls13_wipe(&client);
+    }
+    memset(session, 0, sizeof session);
+}
+
+/* setup: the key, the ticket key, the two configurations and their memories, and the prefixes,
+ * once. Aborts on any refusal (the fuzzer would test nothing). */
 static void setup(void)
 {
     if (httpasm_private_key_load(&key, key_der, sizeof key_der) != HTTPASM_KEY_ED25519)
+        abort();
+    static const uint8_t name[16] = { 'h', 't', 't', 'p', 'a', 's', 'm', ' ', 'f', 'u', 'z', 'z', 0, 0, 0, 1 };
+    static const uint8_t secret[32] = { 0x5e, 0xc2, 0xe7, 0x01, 0x23, 0x45, 0x67, 0x89, 0x9a, 0xbc, 0xde, 0xf0, 0x0f, 0x1e, 0x2d, 0x3c,
+                                        0x4b, 0x5a, 0x69, 0x78, 0x87, 0x96, 0xa5, 0xb4, 0xc3, 0xd2, 0xe1, 0xf0, 0x11, 0x22, 0x33, 0x44 };
+    if (httpasm_tls13_ticket_keys_add(&ticket_keys, name, secret) != 0)
         abort();
     const uint8_t *chain[1] = { cert_der };
     size_t lengths[1] = { sizeof cert_der };
@@ -101,10 +202,15 @@ static void setup(void)
         configs[i].key = &key;
         configs[i].random = draw;
         configs[i].flags = i ? HTTPASM_TLS_SERVER_GROUP_ORDER : 0;
+        configs[i].time = fuzz_clock;
+        configs[i].ticket_keys = &ticket_keys;
+        configs[i].replay = (httpasm_tls13_replay *)replay_memory;
+        configs[i].max_early_data = 1024;
         if (httpasm_tls13_server_config_init(&configs[i], chain, lengths, 1, certificates[i], sizeof certificates[i]) != 0)
             abort();
         memories[i] = guarded(configs[i].memory);
     }
+    make_prefixes();
 }
 
 /* What one tier saw: each call's answer and event, and the output. */
@@ -161,18 +267,40 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t n)
     uint64_t hash = fuzz_hash(data, n);
     const httpasm_tls13_server_config *config = &configs[hash & 1];
     uint8_t *memory = memories[hash & 1];
+    unsigned mode = (unsigned)(hash >> 1) & 3;              /* 2: the 0-RTT prefix, 3: the plain one */
     size_t cuts[16];
-    size_t k = fuzz_cuts(hash >> 1, n, cuts, 16);
+    size_t k = fuzz_cuts(hash >> 3, n, cuts, 16);
     for (size_t t = 0; t < FUZZ_TIERS; t++) {
         httpasm_cpu_limit(fuzz_caps[t]);
         counter = 0;
         calls[t] = 0;
         output_n[t] = 0;
+        reset_replay();
         FUZZ_CHECK(httpasm_tls13_server_init(&connection, config, memory, config->memory) == 0, "init");
-        uint8_t *in = fuzz_place(data, n);
-        size_t at = 0;
         int failed = 0;
         uint32_t alert = 0;
+        if (mode >= 2) {
+            /* the prefix, whole records (copied: receive opens them in place): the PSK taken, with
+               0-RTT and its early record for the first */
+            static uint8_t prefix[4096];
+            const size_t p = mode - 2;
+            memcpy(prefix, prefixes[p], prefix_n[p]);
+            for (size_t at = 0; at < prefix_n[p];) {
+                httpasm_tls13_event e;
+                int64_t r = httpasm_tls13_receive(&connection, prefix + at, prefix_n[p] - at, &e);
+                FUZZ_CHECK(r > 0 && (e.kind == HTTPASM_TLS_EVENT_NONE || e.kind == HTTPASM_TLS_EVENT_EARLY_DATA),
+                           "the prefix: %lld, event %u, alert %u", (long long)r, e.kind, e.alert);
+                FUZZ_CHECK(calls[t] < CALLS_MAX, "calls");
+                answers[t][calls[t]] = r;
+                events[t][calls[t]] = e.kind | e.alert << 8 | e.flags << 16;
+                calls[t]++;
+                take(t);
+                at += (size_t)r;
+            }
+            FUZZ_CHECK(httpasm_tls13_resumed(&connection, NULL) == 1, "the prefix was not resumed");
+        }
+        uint8_t *in = fuzz_place(data, n);
+        size_t at = 0;
         for (size_t c = 0; c <= k && !failed; c++) {
             size_t have = c < k ? cuts[c] : n;              /* what TCP delivered so far */
             while (at < have && !failed) {
@@ -195,6 +323,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t n)
                 }
                 FUZZ_CHECK((size_t)r <= have - at, "consumed %lld of %zu", (long long)r, have - at);
                 FUZZ_CHECK(e.kind == HTTPASM_TLS_EVENT_NONE || e.kind == HTTPASM_TLS_EVENT_CLOSED, "event %u", e.kind);
+                FUZZ_CHECK(!(mode < 2 && httpasm_tls13_resumed(&connection, NULL) > 0), "a PSK taken from the input alone");
                 at += (size_t)r;
             }
         }

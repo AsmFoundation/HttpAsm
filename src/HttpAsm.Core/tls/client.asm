@@ -112,8 +112,10 @@ CS_RECEIVED     equ 16                              ; when the ticket came (our 
 CS_PSK_LENGTH   equ 24                              ; the PSK's octets (the suite's hash's)
 CS_PSK          equ 32                              ; the PSK (48 octets of room)
 CS_LEAF         equ 80                              ; SHA-256 of the server's leaf certificate
-CS_TICKET_LENGTH equ 112                            ; the ticket's octets
-CS_TICKET       equ 114                             ; the ticket: our PSK identity
+CS_AUTHENTICATED equ 112                            ; when the full handshake behind it authenticated
+                                                    ; the server (our clock, ms: 4.7.1-15)
+CS_TICKET_LENGTH equ 120                            ; the ticket's octets
+CS_TICKET       equ 122                             ; the ticket: our PSK identity
     times -(CS_TICKET != HTTPASM_TLS_SESSION_HEADER) db 0
 
 ; ha_tls_client_hello's modes: which shares the hello carries
@@ -318,6 +320,8 @@ httpasm_tls13_client_init:
     lea     rsi, [rbp + CS_LEAF]
     mov     ecx, 32
     rep     movsb
+    mov     rax, [rbp + CS_AUTHENTICATED]   ; (carried into this connection's own sessions)
+    mov     [rbx + httpasm_tls13_connection.authenticated], rax
     movzx   eax, word [rbp + CS_SUITE]
     mov     [rbx + httpasm_tls13_connection.early_suite], ax
     mov     al, [rbp + CS_FLAGS]
@@ -385,9 +389,15 @@ httpasm_tls13_client_init:
     xor     eax, eax
     jmp     .done
 .failed:
-    ; nothing was queued (the hello commits only when whole; 0-RTT's change_cipher_spec, the
-    ; only record after it, fits wherever the hello did): the connection fails, quietly (no peer
-    ; has heard from it), and every call answers its internal_error
+    ; nothing stays queued: the hello commits only when whole, and when 0-RTT's
+    ; change_cipher_spec finds no room after it (init's measure holds both, so only an output
+    ; span edited below it - the C header's footgun - gets here) the hello is taken back, the
+    ; output empty again (a finding of the edge tests: it was left queued on the failed
+    ; connection). The connection fails, quietly (no peer has heard from it), and every call
+    ; answers its internal_error
+    xor     eax, eax
+    mov     [rbx + httpasm_tls13_connection.output_start], rax
+    mov     [rbx + httpasm_tls13_connection.output_end], rax
     mov     dword [rbx + httpasm_tls13_connection.state], TS_FAILED
     mov     dword [rbx + httpasm_tls13_connection.alert], HTTPASM_TLS_ALERT_INTERNAL_ERROR
     mov     eax, -1
@@ -405,10 +415,12 @@ httpasm_tls13_client_init:
 ; can be offered, or -2: its layout one httpasm_tls13_session_save wrote (this version, a ticket of
 ; 1 to TE_SESSION_TICKET_MAX octets filling the rest, a suite of RFC 9846 9.1's with its hash's
 ; PSK length), a suite of its hash among ours (4.3.11: the server must choose one; we could not
-; resume otherwise), and its age by the configuration's clock (no clock: -2) within its lifetime
-; and seven days (4.7.1: a client MUST NOT use a ticket longer, whatever its lifetime said; an
-; age below 0 - the clock set back - counts as 0). Called from the body (rsp 8 below 16-aligned:
-; realigned for the clock's call); keeps the callee-saved registers.
+; resume otherwise), its age by the configuration's clock (no clock: -2) within its lifetime and
+; seven days (4.7.1: a client MUST NOT use a ticket longer, whatever its lifetime said), and the
+; full handshake behind it no more than seven days ago (4.7.1-15: a chain of resumptions does not
+; stretch one authentication of the server further); a time "ahead" of the clock - the clock set
+; back - counts as now. Called from the body (rsp 8 below 16-aligned: realigned for the clock's
+; call); keeps the callee-saved registers.
 .session_check:
     cmp     rdx, HTTPASM_TLS_SESSION_HEADER + 1
     jb      .unusable
@@ -459,6 +471,12 @@ httpasm_tls13_client_init:
     pop     rsi
     test    rax, rax
     jz      .unusable
+    mov     rcx, rax
+    sub     rcx, [rsi + CS_AUTHENTICATED]
+    jb      .check_received                 ; (authenticated "later" than now: the clock went back)
+    cmp     rcx, HTTPASM_TLS_TICKET_LIFETIME_MAX * 1000
+    ja      .unusable                       ; the chain's seven days are over
+.check_received:
     sub     rax, [rsi + CS_RECEIVED]
     jae     .check_age
     xor     eax, eax                        ; received "later" than now: the clock went back
@@ -1566,6 +1584,13 @@ ha_tls_client_message:
     mov     ecx, 10
     lea     r9, [rbx + httpasm_tls13_connection.resumption]
     call    .derive_n
+    ; a full handshake authenticated the server now: its sessions' chain starts here (4.7.1-15); a
+    ; resumed one keeps the session's time (client_init copied it)
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_RESUMED
+    jnz     .authenticated_kept
+    call    ha_tls_now                      ; (0 without a clock: no session is kept then anyway)
+    mov     [rbx + httpasm_tls13_connection.authenticated], rax
+.authenticated_kept:
     mov     dword [rbx + httpasm_tls13_connection.state], TS_CONNECTED
     mov     eax, TM_CONNECTED | TM_BOUNDARY ; the read key changed: the Finished ends its record
     jmp     .answer
@@ -2164,6 +2189,8 @@ httpasm_tls13_session_save:
     mov     ecx, 32
     rep     movsb
     pop     rdi
+    mov     rax, [rdi + httpasm_tls13_connection.authenticated]
+    mov     [rdx + CS_AUTHENTICATED], rax
     mov     eax, r9d
     mov     [rdx + CS_TICKET_LENGTH], ax
     mov     rsi, [r8 + httpasm_tls13_pending.ticket]

@@ -896,7 +896,7 @@ HTTPASM_TLS_TICKET_LIFETIME_DEFAULT equ 7200    ; seconds (OpenSSL's): 0 in the 
 HTTPASM_TLS_TICKET_LIFETIME_MAX equ 604800  ; seven days (4.7.1: no ticket lives longer)
 HTTPASM_TLS_TICKETS_MAX         equ 8       ; tickets after one handshake at most (the configuration's
                                             ; bound; a client's ticket_request asks for fewer or none)
-HTTPASM_TLS_SESSION_HEADER      equ 114     ; a client's session: these octets, then the ticket
+HTTPASM_TLS_SESSION_HEADER      equ 122     ; a client's session: these octets, then the ticket
 HTTPASM_TLS_SESSION_VERSION     equ 1
 HTTPASM_TLS_REPLAY_HEADER       equ 64      ; httpasm_tls13_replay's octets before its slots
 HTTPASM_TLS_REPLAY_MIN          equ 128     ; the header and one line of 8 slots
@@ -998,7 +998,10 @@ struc httpasm_tls13_ticket_state
     .lifetime:          resd 1      ; its ticket_lifetime (s)
     .max_early_data:    resd 1      ; its max_early_data_size (0: no 0-RTT)
     .client_leaf:       resb 32     ; CLIENT_AUTH: SHA-256 of the client's leaf certificate
-    .reserved:          resb 24     ; zero (4f: the ALPN protocol's and the server name's hashes)
+    .authenticated:     resq 1      ; when the full handshake behind it authenticated (ms): its own
+                                    ; time, carried through resumptions; nothing resumes seven
+                                    ; days past it (4.7.1-15: the keying material's total lifetime)
+    .reserved:          resb 16     ; zero (4f's)
     .psk:               resb 48     ; the PSK, the suite's hash's length used
 endstruc
 
@@ -1036,7 +1039,7 @@ struc httpasm_tls13_pending
     .reserved:          resd 1
 endstruc
 
-; httpasm_tls13_connection: one connection's state (3488 octets, struct size id 33), in the
+; httpasm_tls13_connection: one connection's state (3496 octets, struct size id 33), in the
 ; caller's memory; opaque to callers (the C header gives its size only). Its secrets and keys
 ; are secret: wipe it when done (httpasm_tls13_wipe). The same fields serve both roles; where a
 ; client uses one differently, its comment says so (the client's: 4d).
@@ -1104,6 +1107,9 @@ struc httpasm_tls13_connection
     .session:           resq 1      ; a client's: the caller's session (its ticket is our PSK
                                     ; identity; a second hello names it again), until connected
     .session_length:    resq 1
+    .authenticated:     resq 1      ; when the full handshake behind this connection authenticated
+                                    ; the peer (ms): its own (set as it completes or as its first
+                                    ; ticket is made), or the resumed ticket's or session's (4.7.1-15)
     .resumed_leaf:      resb 32     ; the peer's leaf certificate's SHA-256 a resumption carries
                                     ; (httpasm_tls13_resumed): the ticket's client's, the session's server's
     .early_limit:       resd 1      ; 0-RTT octets allowed: the ticket's (a server's), the session's (a client's)

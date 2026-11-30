@@ -4,7 +4,9 @@
 # sends (ClientHello, Finished, KeyUpdate and its two values), the extension types a ClientHello
 # carries that the server reads, supported_versions' lists (TLS 1.3, and 1.2 alone), the groups
 # (every NamedGroup the engine has, and one it lacks), the suites, the signature schemes, and
-# record_size_limit's floor.
+# record_size_limit's floor; 4e's: psk_key_exchange_modes whole (psk_dhe_ke, psk_ke, both),
+# ticket_request, an empty identity's length and a binder list's head (32 and 48 octets),
+# EndOfEarlyData, and the fuzzer's ticket key name (a sealed ticket's first 16 octets).
 "\x16\x03\x03"
 "\x17\x03\x03"
 "\x15\x03\x03\x00\x02"
@@ -56,3 +58,11 @@
 "\x08\x04"
 "\x08\x09"
 "\x00\x40"
+"\x00\x2d\x00\x02\x01\x01"
+"\x00\x2d\x00\x02\x01\x00"
+"\x00\x2d\x00\x03\x02\x00\x01"
+"\x00\x3a\x00\x02"
+"\x00\x21\x20"
+"\x00\x31\x30"
+"\x05\x00\x00\x00"
+"\x68\x74\x74\x70\x61\x73\x6d\x20\x66\x75\x7a\x7a\x00\x00\x00\x01"

@@ -374,8 +374,10 @@ tk_derive:
 ;   tls/server.asm's count), each a NewSessionTicket (4.7.1) sealed into the output - its
 ;   ticket_age_add drawn fresh (4 octets), its ticket_nonce the connection's counter (one octet:
 ;   unique per connection, 4.7.1), its PSK HKDF-Expand-Label(resumption_secret, "resumption",
-;   nonce, Hash.length), the state (the suite, the PSK, the times, the 0-RTT allowance, the
-;   client's authentication: this handshake's leaf hashed, or a resumed one's carried over)
+;   nonce, Hash.length), the state (the suite, the PSK, the times - the chain's authentication,
+;   carried through resumptions, and the lifetime cut to what is left of its seven days
+;   (4.7.1-15) - the 0-RTT allowance, the client's authentication: this handshake's leaf hashed,
+;   or a resumed one's carried over)
 ;   sealed by ha_tls_ticket_seal (a salt drawn) or kept by the caller's store, and early_data
 ;   with the configuration's max_early_data when 0-RTT is configured. As many as fit: a full
 ;   output (the caller left too much untaken), a clock that reads 0, a store that declines, and
@@ -408,9 +410,33 @@ ha_tls_tickets_send:
     movzx   eax, word [rbx + httpasm_tls13_connection.suite]
     mov     [rsp + TT_STATE + httpasm_tls13_ticket_state.suite], ax
     mov     [rsp + TT_STATE + httpasm_tls13_ticket_state.created], r12
+    ; the chain's authentication (4.7.1-15): a resumed handshake's is its ticket's (.psk kept it);
+    ; a full one authenticated now (its first ticket records the time for the rest)
+    mov     rax, [rbx + httpasm_tls13_connection.authenticated]
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_RESUMED
+    jnz     .chain_known
+    test    rax, rax
+    jnz     .chain_known
+    mov     rax, r12
+    mov     [rbx + httpasm_tls13_connection.authenticated], rax
+.chain_known:
+    mov     [rsp + TT_STATE + httpasm_tls13_ticket_state.authenticated], rax
+    ; the lifetime: the configuration's, cut to the whole seconds left of the chain's seven days;
+    ; none left, no more tickets (the next connection authenticates afresh)
+    add     rax, HTTPASM_TLS_TICKET_LIFETIME_MAX * 1000
+    sub     rax, r12
+    jbe     .stop                           ; (its seven days are over, or end now)
+    xor     edx, edx
+    mov     ecx, 1000
+    div     rcx
+    test    rax, rax
+    jz      .stop                           ; (less than a second left)
+    mov     rcx, [rbx + httpasm_tls13_connection.config]
+    mov     ecx, [rcx + httpasm_tls13_server_config.ticket_lifetime]
+    cmp     rax, rcx
+    cmova   rax, rcx
+    mov     [rsp + TT_STATE + httpasm_tls13_ticket_state.lifetime], eax
     mov     rax, [rbx + httpasm_tls13_connection.config]
-    mov     ecx, [rax + httpasm_tls13_server_config.ticket_lifetime]
-    mov     [rsp + TT_STATE + httpasm_tls13_ticket_state.lifetime], ecx
     mov     ecx, [rax + httpasm_tls13_server_config.max_early_data]
     test    ecx, ecx
     jz      .allowance

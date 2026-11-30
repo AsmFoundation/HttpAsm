@@ -338,11 +338,15 @@ internal static class TlsSession
     /// <summary>The server leaf's SHA-256.</summary>
     public const int Leaf = 80;
 
+    /// <summary>When the full handshake behind it authenticated the server (uint64, the client's
+    /// clock: 4.7.1-15's bound).</summary>
+    public const int Authenticated = 112;
+
     /// <summary>The ticket's octets (uint16).</summary>
-    public const int TicketLength = 112;
+    public const int TicketLength = 120;
 
     /// <summary>The ticket.</summary>
-    public const int Ticket = 114;
+    public const int Ticket = 122;
 
     /// <summary>The PSK a session holds.</summary>
     /// <param name="session">The session.</param>
