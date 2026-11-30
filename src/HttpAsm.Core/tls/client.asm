@@ -48,7 +48,9 @@
 ; application key. A post-handshake request is answered the same way under our application key,
 ; over ClientHello .. our Finished + the request (the handshake's transcript kept aside in
 ; .auth_base, as the server's 4c5 keeps it), its Finished under our current application traffic
-; secret (4.4's Base Key).
+; secret (4.4's Base Key); under AES-GCM a KeyUpdate of ours goes first when the answer's records
+; could pass the key's 2^24.5-record limit (5.5: .answer_room), as httpasm_tls13_send updates
+; the key before data could.
 ;
 ; State kept between messages (httpasm_abi.inc): the server's handshake traffic secret in
 ; .server_secret until its Finished is verified; our shares' private parts in the peer-chain span
@@ -56,7 +58,10 @@
 ; .own_scheme from the request to our flight; the client random in .client_random for a second
 ; hello. Constant time: the secrets go through the key schedule, the exchange and the signer;
 ; the Finished check is an OR of XORs with only its verdict declassified; the frame is wiped
-; before every return.
+; before every return. Declassified by design (the constant-time build's HA_DECLASSIFY sites,
+; tests/native/ct.c's client handshakes): the messages we send once built, those we receive once
+; opened, the legacy_session_id once drawn (it goes out in the hello's clear text, and the
+; ServerHello's echo is compared with our copy of it).
 ; =============================================================================
 default rel
 %include "httpasm_core.inc"
@@ -81,6 +86,7 @@ extern ha_tls_flight_put
 extern ha_tls_flight_end
 extern ha_tls_set_read
 extern ha_tls_set_write
+extern ha_tls_key_update_send
 extern ha_tls_kex_client_share
 extern ha_tls_kex_client_secret
 extern ha_tls_kex_client_length
@@ -130,6 +136,11 @@ CL_LIST_LENGTH  equ CL_LIST + 8
 CL_SECRET       equ CL_LIST_LENGTH + 8              ; the exchange's secret (1024: ffdhe8192's)
 CL_SIGNATURE    equ CL_SECRET + 1024                ; our CertificateVerify's signature (1024)
 CL_FRAME        equ (CL_SIGNATURE + 1024 + 15) / 16 * 16   ; (five pushes + this: aligned)
+
+; A post-handshake answer's octets beyond our Certificate message, at most: the request's context
+; (255), our CertificateVerify (its header's 8 and RSA-4096's 512-octet signature, the largest the
+; engine makes) and our Finished (4 + 48), rounded up: the bound .answer_room counts records by
+CL_ANSWER_SLACK equ 1024
 
 section .rodata
 cl_derived:     db "derived"                        ; the key schedule's labels (7.1)
@@ -260,6 +271,10 @@ httpasm_tls13_client_init:
     call    ha_tls_draw
     test    rax, rax
     jnz     .failed
+    ; (public by design: the legacy_session_id goes out in the hello's clear text, and the
+    ; ServerHello's echo is compared with this copy, not the hello's; the random source's octets
+    ; are secret to a constant-time check until the engine says otherwise)
+    HA_DECLASSIFY_MEM rbx + httpasm_tls13_connection.session_id, 32
     xor     esi, esi                        ; no cookie
     xor     edx, edx
     mov     ecx, CH_FIRST
@@ -1048,6 +1063,11 @@ ha_tls_client_message:
     mov     ecx, httpasm_sha512_ctx_size
     rep     movsb
     call    .add
+    ; under AES-GCM a KeyUpdate of ours goes first when the answer's records could pass the
+    ; write key's limit (5.5), as send keeps the key from refusing data
+    call    .answer_room
+    test    eax, eax
+    jnz     .answer
     mov     r14, [rbp + CL_CONTEXT]         ; our Certificate echoes its context
     mov     r15, [rbp + CL_CONTEXT_LENGTH]
     call    ha_tls_flight_begin
@@ -1352,6 +1372,44 @@ ha_tls_client_message:
     call    .put
 .authenticated:
     add     rsp, 8
+    ret
+
+; .answer_room: before a post-handshake answer, the write key's room for its records (RFC 9846
+; 5.5): under AES-GCM, when the records the answer may take - our Certificate message and
+; CL_ANSWER_SLACK, in records of the key's content size, rounded up, and two to spare as
+; httpasm_tls13_send keeps - would pass HTTPASM_TLS_GCM_RECORDS, our KeyUpdate (not requesting
+; the server's) moves us to the next key first; the server takes a KeyUpdate before an answer
+; begins (4.7.2: not between its messages). Without it, a client that had sent close to 2^24.5
+; records would fail its answer with internal_error where send would have updated its key.
+; ChaCha20-Poly1305's 2^64 - 1 records no connection reaches. -> eax = 0, or
+; -HTTPASM_TLS_ALERT_INTERNAL_ERROR when the KeyUpdate does not fit the output (no room: the
+; answer could not have either). Realigns as .add does; keeps r12-r15.
+.answer_room:
+    xor     eax, eax
+    cmp     word [rbx + httpasm_tls13_connection.suite], HTTPASM_TLS_CHACHA20_POLY1305_SHA256
+    je      .room_done
+    mov     rcx, [rbx + httpasm_tls13_connection.config]
+    mov     rax, [rcx + httpasm_tls13_client_config.certificate_length]
+    add     rax, CL_ANSWER_SLACK
+    mov     ecx, [rbx + httpasm_tls13_connection.write + httpasm_tls13_record_key.limit]
+    dec     ecx                             ; a record's content: the limit less the type octet
+    xor     edx, edx
+    div     rcx                             ; (the limit is 64 at least: no division by 0)
+    add     rax, 3                          ; rounded up, and the two send keeps to spare
+    add     rax, [rbx + httpasm_tls13_connection.write + httpasm_tls13_record_key.sequence]
+    cmp     rax, HTTPASM_TLS_GCM_RECORDS
+    jbe     .room_kept
+    sub     rsp, 8
+    xor     esi, esi                        ; update_not_requested
+    call    ha_tls_key_update_send
+    add     rsp, 8
+    test    eax, eax
+    jz      .room_done
+    mov     eax, -HTTPASM_TLS_ALERT_INTERNAL_ERROR
+    ret
+.room_kept:
+    xor     eax, eax
+.room_done:
     ret
 
 ; .finished: rsi = the Base Key (our handshake traffic secret, or after the handshake our current

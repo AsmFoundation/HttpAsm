@@ -107,7 +107,7 @@ internal sealed unsafe class TlsServerHarness : IDisposable
     /// 2^24.5-record limit set it instead of sealing 23 million records, and check first that it
     /// holds what it must (the records sent so far), so a moved field fails them loudly.
     /// </summary>
-    private const int WriteSequenceOffset = 1696 + 8;
+    internal const int WriteSequenceOffset = 1696 + 8;
 
     /// <summary>The loaded private key.</summary>
     private readonly PrivateKey* key;

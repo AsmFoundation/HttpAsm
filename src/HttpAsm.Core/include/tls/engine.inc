@@ -93,6 +93,8 @@ TE_SHARES_MAX       equ 4       ; key shares in a client's first ClientHello at 
 ;     ha_tls_flight_end        seals the flight's last record -> eax = 0 or -INTERNAL_ERROR
 ;     ha_tls_set_read          rsi = a traffic secret: .read under the suite, TF_READ_KEY
 ;     ha_tls_set_write         rsi = a traffic secret: .write likewise, TF_WRITE_KEY
+;     ha_tls_key_update_send   esi = request_update: our KeyUpdate sealed, then our next write
+;                              key (7.2) -> eax = 0, or -1 when it did not fit (nothing changed)
 ;   tls/server.asm:
 ;     ha_tls_server_message    rsi = a whole handshake message, rdx = its octets (header and
 ;                              body), in a state before CONNECTED -> eax = TM_* flags, or

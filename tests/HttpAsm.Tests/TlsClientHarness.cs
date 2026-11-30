@@ -83,10 +83,14 @@ internal sealed unsafe class TlsClientHarness : IDisposable
     /// <param name="libraryRandom">Draw from the library's own source (httpasm_tls_random).</param>
     /// <param name="forceChain">Pass the chain even without a key (and the key without a chain
     /// when the chain is empty): for the refusals of a key and a chain not given together.</param>
+    /// <param name="memoryLength">The memory given to client_init (0: config->memory as init
+    /// measured it, before <paramref name="beforeStart"/>). An edit that lowers output_min (the
+    /// C header's footgun) gives the connection an output span of exactly the octets a test
+    /// wants only with the length lowered to match, and config->memory with it.</param>
     /// <exception cref="InvalidOperationException">The key does not load.</exception>
     public TlsClientHarness(byte[]? keyFile = null, IReadOnlyList<byte[]>? chain = null, RandomScript? random = null,
         ushort[]? groups = null, ushort[]? suites = null, uint flags = 0, uint maxMessage = 0, uint shareCount = 0,
-        ClientConfigSetter? beforeStart = null, bool libraryRandom = false, bool forceChain = false)
+        ClientConfigSetter? beforeStart = null, bool libraryRandom = false, bool forceChain = false, nuint memoryLength = 0)
     {
         chain ??= [];
         Random = random ?? new RandomScript();
@@ -160,8 +164,9 @@ internal sealed unsafe class TlsClientHarness : IDisposable
             return;
         }
 
-        // the memory is sized before the change: client_init measures it against config->memory
-        nuint size = config->Memory;
+        // the memory is sized before the change (client_init measures it against config->memory),
+        // unless the test names its length
+        nuint size = memoryLength != 0 ? memoryLength : config->Memory;
         beforeStart?.Invoke(config);
         memory = (byte*)NativeMemory.AllocZeroed(size);
         InitAnswer = Native.Tls13ClientInit(connection, config, memory, size);
@@ -259,6 +264,16 @@ internal sealed unsafe class TlsClientHarness : IDisposable
         return taken;
     }
 
+    /// <summary>A copy of what is queued in the output, left queued: a test that keeps the
+    /// output untaken (so it fills the span) still gives the peer what the client sent.</summary>
+    /// <returns>The octets.</returns>
+    public byte[] Peek()
+    {
+        byte* o;
+        nuint n = Native.Tls13Output(connection, &o);
+        return new ReadOnlySpan<byte>(o, (int)n).ToArray();
+    }
+
     /// <summary>The octets queued in the output, left there.</summary>
     public int Queued
     {
@@ -318,6 +333,19 @@ internal sealed unsafe class TlsClientHarness : IDisposable
         }
 
         return chain;
+    }
+
+    /// <summary>
+    /// Our record key's next sequence number, read and written in the connection itself (the
+    /// server harness's offset: the connection's layout is one for both roles): white-box, for
+    /// the tests of AES-GCM's record limit, which set it instead of sealing 23 million records.
+    /// </summary>
+    /// <remarks>Footgun: written while the peer keeps its own count, the two disagree until the
+    /// peer's is set to match (<see cref="TlsTestServer.SetReadSequence"/>).</remarks>
+    public ulong WriteSequence
+    {
+        get => *(ulong*)((byte*)connection + TlsServerHarness.WriteSequenceOffset);
+        set => *(ulong*)((byte*)connection + TlsServerHarness.WriteSequenceOffset) = value;
     }
 
     /// <summary>Changes the live configuration of a started connection (the C header forbids

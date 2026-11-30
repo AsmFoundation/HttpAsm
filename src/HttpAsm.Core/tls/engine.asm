@@ -471,8 +471,10 @@ ha_tls_fail:
 ; ha_tls_key_update_send: rbx = the connection, esi = request_update (0 or 1): our KeyUpdate
 ;   (4.7.3), sealed under the current write key, then our next application traffic secret and
 ;   key (7.2: "traffic upd"); the old secret is overwritten. -> eax = 0, or -1 when the record did
-;   not fit (nothing changed). Clobbers the caller-saved registers.
+;   not fit (nothing changed). Clobbers the caller-saved registers. tls/client.asm calls it
+;   before a post-handshake answer whose records could pass AES-GCM's limit (5.5).
 ; -----------------------------------------------------------------------------
+global ha_tls_key_update_send:function hidden (ha_tls_key_update_send.end - ha_tls_key_update_send)
 align 16
 ha_tls_key_update_send:
     push    r12
@@ -514,6 +516,7 @@ ha_tls_key_update_send:
     add     rsp, 64
     pop     r12
     ret
+.end:
 
 ; -----------------------------------------------------------------------------
 ; ha_tls_message: rbx = the connection, rsi = a whole handshake message (header and body), rdx =

@@ -10,9 +10,11 @@
  * Ed25519's, X25519's, X448's (its ladder's frame, then its inverse's below it), Ed448's, the
  * key loader's (33 KiB, an RSA key's preparation under it: from DER and from PEM), TLS 1.3's
  * handshake readers' (the extension walk's and key_share's 8 KiB bitmaps, a Certificate's entry
- * frame above the walk's) and its server engine's (a ClientHello through the flight: the
- * engine's frames above ML-KEM-768's encapsulation and Ed25519's signing) - at v1 and at the
- * best tier:
+ * frame above the walk's), its server engine's (a ClientHello through the flight: the
+ * engine's frames above ML-KEM-768's encapsulation and Ed25519's signing) and its client
+ * engine's (init: ML-KEM-768's and X25519's key generation under the hello's builder; a server's
+ * whole flight through the client's own: its message frame above ML-KEM-768's decapsulation,
+ * Ed25519's verification and signing) - at v1 and at the best tier:
  *   - its depth is measured: run on a painted 128 KiB stack, the lowest octet it changed;
  *   - it runs again, in a forked child, on stacks too small for that depth (from 64 octets short
  *     down to 1 KiB, every 1000 octets: the guard page sits at every kind of place in the frame),
@@ -503,6 +505,167 @@ static int prepare_tls(void)
     return 0;
 }
 
+/* TLS 1.3's client engine (tls/client.asm, tls/engine.asm, tls/kex.asm, tls/sign.asm; M2 step
+ * 4d): the library's default client (its 13 groups, X25519MLKEM768's and x25519's shares) with
+ * the server's Ed25519 key and certificate as its own, for client authentication. Two calls:
+ * init, which draws the private parts and builds the ClientHello (ML-KEM-768's and X25519's key
+ * generation under the hello's builder); and a handshake's receiving side - init again (the
+ * counter reset: the same hello, the same private parts), then a server's whole flight, made
+ * once by prepare_tls_client with the 4c server requiring a client certificate (ServerHello,
+ * change_cipher_spec, EncryptedExtensions, CertificateRequest, Certificate, CertificateVerify,
+ * Finished), received record by record through the client's own flight (Certificate,
+ * CertificateVerify, Finished): the client's message frame above ML-KEM-768's decapsulation,
+ * X25519, Ed25519's verification and Ed25519's signing. */
+static httpasm_tls13_client_config tls_client_config;
+static httpasm_tls13_server_config tls_auth_config;     /* the 4c server, requiring a client certificate */
+static uint8_t tls_client_certificate[400], tls_auth_certificate[400];
+static uint8_t tls_client_memory[64 * 1024], tls_auth_memory[64 * 1024];
+static uint8_t tls_flight[4096], tls_flight_copy[4096];
+static size_t tls_flight_n;
+static httpasm_tls13_connection tls_client;
+
+/* run_tls13_client_hello: a client connection started - its ClientHello built and queued - and
+ * the output copied out (result: init's answer), the connection wiped. */
+static void run_tls13_client_hello(void)
+{
+    const uint8_t *queued;
+    tls_counter = 0;                            /* the same draws at every run: the same hello */
+    result = httpasm_tls13_client_init(&tls_client, &tls_client_config, tls_client_memory, tls_client_config.memory);
+    out_n = httpasm_tls13_output(&tls_client, &queued);
+    if (out_n > sizeof out)
+        out_n = sizeof out;
+    memcpy(out, queued, out_n);
+    httpasm_tls13_wipe(&tls_client);
+}
+
+/* run_tls13_client_flight: a client connection started and its ClientHello taken off (sent), then
+ * the server's flight received record by record, the client's own flight copied out, the
+ * connection wiped. result: the octets taken when the handshake completed (the whole flight's);
+ * -2 when init was refused, -3 when the flight ran out before the handshake completed, -4 when
+ * it ended in a cut record, -(1000 + alert) when the client failed. */
+static void run_tls13_client_flight(void)
+{
+    httpasm_tls13_event e;
+    const uint8_t *queued;
+    tls_counter = 0;
+    out_n = 0;
+    if (httpasm_tls13_client_init(&tls_client, &tls_client_config, tls_client_memory, tls_client_config.memory) != 0) {
+        result = -2;
+        return;
+    }
+    httpasm_tls13_output_done(&tls_client, httpasm_tls13_output(&tls_client, &queued));
+    /* the engine opens records in place (their plaintext over their ciphertext): a fresh copy,
+       or the second run would be fed the first's plaintext */
+    memcpy(tls_flight_copy, tls_flight, tls_flight_n);
+    size_t at = 0;
+    result = -3;
+    while (at < tls_flight_n) {
+        int64_t r = httpasm_tls13_receive(&tls_client, tls_flight_copy + at, tls_flight_n - at, &e);
+        if (r <= 0) {
+            result = r < 0 ? -1000 - (long)e.alert : -4;
+            break;
+        }
+        at += (size_t)r;
+        if (e.kind == HTTPASM_TLS_EVENT_CONNECTED)
+            result = (long)at;
+    }
+    out_n = httpasm_tls13_output(&tls_client, &queued);
+    if (out_n > sizeof out)
+        out_n = sizeof out;
+    memcpy(out, queued, out_n);
+    httpasm_tls13_wipe(&tls_client);
+}
+
+/* prepare_tls_client: the client's configuration and the server's flight for its ClientHello, and
+ * the proof that the handshake closes: the client completes on that flight, and the server
+ * completes on the client's answer (a refusal anywhere would leave the deep frames untaken: the
+ * calls would prove the frames of an alert). Runs after prepare_tls (its key loaded). Returns 0,
+ * or 1 with the reason printed. */
+static int prepare_tls_client(void)
+{
+    const uint8_t *chain[1] = { tls_cert_der };
+    size_t lengths[1] = { sizeof tls_cert_der };
+    /* zeroed each time: prepare runs at every tier, and init fills the lists it was not given */
+    memset(&tls_client_config, 0, sizeof tls_client_config);
+    tls_client_config.key = &tls_key;
+    tls_client_config.random = tls_draw;
+    memset(&tls_auth_config, 0, sizeof tls_auth_config);
+    tls_auth_config.key = &tls_key;
+    tls_auth_config.random = tls_draw;
+    tls_auth_config.flags = HTTPASM_TLS_CLIENT_AUTH_REQUIRE;
+    if (httpasm_tls13_client_config_init(&tls_client_config, chain, lengths, 1, tls_client_certificate,
+                                         sizeof tls_client_certificate) != 0
+        || tls_client_config.memory > sizeof tls_client_memory
+        || httpasm_tls13_server_config_init(&tls_auth_config, chain, lengths, 1, tls_auth_certificate,
+                                            sizeof tls_auth_certificate) != 0
+        || tls_auth_config.memory > sizeof tls_auth_memory) {
+        fprintf(stderr, "stack: the TLS client's or its server's configuration was refused\n");
+        return 1;
+    }
+    run_tls13_client_hello();
+    if (result != 0 || out_n < 1200) {
+        fprintf(stderr, "stack: the TLS client refused to start (%ld, %zu octets out)\n", result, out_n);
+        return 1;
+    }
+    static uint8_t hello[4096], answer[4096];
+    size_t hello_n = out_n;
+    memcpy(hello, out, hello_n);
+
+    /* the server's flight: its draws follow the client's on the counter (made once, kept) */
+    static httpasm_tls13_connection server;
+    httpasm_tls13_event e;
+    const uint8_t *queued;
+    size_t at = 0;
+    if (httpasm_tls13_server_init(&server, &tls_auth_config, tls_auth_memory, tls_auth_config.memory) != 0) {
+        fprintf(stderr, "stack: the TLS server for the client refused to start\n");
+        return 1;
+    }
+    while (at < hello_n) {
+        int64_t r = httpasm_tls13_receive(&server, hello + at, hello_n - at, &e);
+        if (r <= 0) {
+            fprintf(stderr, "stack: the TLS server refused the client's hello (%lld, alert %u)\n", (long long)r, e.alert);
+            httpasm_tls13_wipe(&server);
+            return 1;
+        }
+        at += (size_t)r;
+    }
+    tls_flight_n = httpasm_tls13_output(&server, &queued);
+    if (tls_flight_n < 1200 || tls_flight_n > sizeof tls_flight) {
+        fprintf(stderr, "stack: the TLS server's flight is %zu octets\n", tls_flight_n);
+        httpasm_tls13_wipe(&server);
+        return 1;
+    }
+    memcpy(tls_flight, queued, tls_flight_n);
+    httpasm_tls13_output_done(&server, tls_flight_n);
+
+    /* the client on that flight (the reference run), then the server on the client's answer */
+    run_tls13_client_flight();
+    if (result != (long)tls_flight_n || out_n == 0 || out_n > sizeof answer) {
+        fprintf(stderr, "stack: the TLS client did not complete on the server's flight (%ld, %zu octets out)\n",
+                result, out_n);
+        httpasm_tls13_wipe(&server);
+        return 1;
+    }
+    size_t answer_n = out_n;
+    memcpy(answer, out, answer_n);
+    int connected = 0;
+    at = 0;
+    while (at < answer_n) {
+        int64_t r = httpasm_tls13_receive(&server, answer + at, answer_n - at, &e);
+        if (r <= 0)
+            break;
+        at += (size_t)r;
+        if (e.kind == HTTPASM_TLS_EVENT_CONNECTED)
+            connected = 1;
+    }
+    httpasm_tls13_wipe(&server);
+    if (!connected) {
+        fprintf(stderr, "stack: the TLS server did not complete on the client's flight (alert %u)\n", e.alert);
+        return 1;
+    }
+    return 0;
+}
+
 static const stack_call calls[] = {
     { "mlkem512 keypair", run_mk512_keypair }, { "mlkem512 encaps", run_mk512_encaps },
     { "mlkem512 decaps", run_mk512_decaps }, { "mlkem768 keypair", run_mk768_keypair },
@@ -531,6 +694,8 @@ static const stack_call calls[] = {
     { "tls_extensions_read", run_tls_extensions_read }, { "tls13_hello_read (key_share)", run_tls13_hello_read },
     { "tls13_certificate_read", run_tls13_certificate_read },
     { "tls13 server: a ClientHello through the flight (X25519MLKEM768, Ed25519)", run_tls13_server_hello },
+    { "tls13 client: init, its ClientHello (X25519MLKEM768's and x25519's shares)", run_tls13_client_hello },
+    { "tls13 client: a server's flight through its own (ML-KEM-768, Ed25519 verify and sign)", run_tls13_client_flight },
 };
 
 /* ---- running a call on a stack of our own ---- */
@@ -928,7 +1093,9 @@ static int prepare(void)
         fprintf(stderr, "stack: FFDHE refused its own exponent\n");
         return 1;
     }
-    return prepare_tls();
+    if (prepare_tls() != 0)
+        return 1;
+    return prepare_tls_client();                /* after prepare_tls: it uses the key prepare_tls loads */
 }
 
 int main(void)

@@ -111,6 +111,9 @@ public sealed class TlsClientRulesTests
         ("a retry for x448, not ours", s => { s.Retry = true; s.RetryGroup = TlsEngine.X448; }, 47),
         ("a retry asking for nothing", s => s.Retry = true, 47),
         ("a retry with an unknown extension", s => { s.Retry = true; s.RetryGroup = TlsEngine.Secp256r1; s.RetryExtra.Add((0x1234, [])); }, 110),
+        // encrypted_client_hello (its 8-octet confirmation) passes the reader, which lets a retry
+        // carry it (RFC 9849), and is refused by our own list: we offered no ECH (4f's)
+        ("a retry with encrypted_client_hello", s => { s.Retry = true; s.RetryGroup = TlsEngine.Secp256r1; s.RetryExtra.Add((0xFE0D, new byte[8])); }, 110),
         ("a retry without supported_versions", s => { s.Retry = true; s.RetryGroup = TlsEngine.Secp256r1; s.RetryVersion = null; }, 70),
         ("a cookie of 4,097 octets", s => { s.Retry = true; s.RetryGroup = TlsEngine.Secp256r1; s.RetryCookie = new byte[4097]; }, 80),
         ("a second retry", s => { s.Retry = true; s.RetryGroup = TlsEngine.Secp256r1; s.RetryTwice = true; }, 10),
@@ -126,6 +129,9 @@ public sealed class TlsClientRulesTests
         ("a Certificate before EncryptedExtensions", s => s.Order = [11, 8, 15, 20], 10),
         ("a CertificateRequest with a context", s => { s.Request = true; s.RequestContext = [1]; }, 47),
         ("a CertificateRequest without signature_algorithms", s => { s.Request = true; s.RequestExtensions = []; }, 109),
+        ("a CertificateVerify right after a CertificateRequest", s => { s.Request = true; s.Order = [8, 13, 15, 20]; }, 10),
+        // a certificate_list announcing 9 octets with 4 there: the reader's own decode_error
+        ("a Certificate whose list is cut", s => s.Edits[11] = _ => TlsTestClient.Message(11, [0, 0, 0, 9, 0, 0, 5, 1]), 50),
         ("a Certificate with a context", s => s.CertificateContext = [1], 47),
         ("an empty Certificate", s => s.Chain = [], 50),
         ("an entry with status_request", s => s.LeafExtensions = [0, 5, 0, 0], 110),

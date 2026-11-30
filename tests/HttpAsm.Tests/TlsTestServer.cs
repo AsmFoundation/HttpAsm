@@ -491,6 +491,11 @@ internal sealed class TlsTestServer : IDisposable
     public byte[] Ticket(byte[] extensions) => Seal(22, TlsTestClient.Message(4, [0, 0, 0x1C, 0x20, 1, 2, 3, 4,
         .. TlsTestClient.V8(1, 2), .. TlsTestClient.V16(9, 9, 9), .. TlsTestClient.V16(extensions)]));
 
+    /// <summary>Moves the client's record count we expect next: the counterpart of a test
+    /// moving the client's own (<see cref="TlsClientHarness.WriteSequence"/>).</summary>
+    /// <param name="sequence">The next record's sequence number.</param>
+    public void SetReadSequence(ulong sequence) => read.Sequence = sequence;
+
     /// <summary>A record under our current write key.</summary>
     /// <param name="type">The inner content type.</param>
     /// <param name="content">The content.</param>

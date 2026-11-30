@@ -45,7 +45,15 @@ family, next to [KvAsm](https://github.com/AsmFoundation/KvAsm) and
 >   tests' own; and client authentication, in the handshake (`HTTPASM_TLS_CLIENT_AUTH_*`) and
 >   after it (`httpasm_tls13_request_certificate`): every kind of client key verified, the chain
 >   handed to the caller by `httpasm_tls13_peer_certificates`, whose trust is the caller's until
->   M3's validation.
+>   M3's validation. And the client's handshake on the same engine (`httpasm_tls13_client_*`):
+>   the library's offer (13 groups, X25519MLKEM768's and x25519's shares, middlebox
+>   compatibility), a HelloRetryRequest, the server's flight verified (its CertificateVerify
+>   under every scheme the engine verifies, its Finished in constant time), client
+>   authentication with every kind of client key, post-handshake requests answered; against the
+>   server engine, SslStream, `openssl s_server` and a server of the tests' own that breaks one
+>   rule at a time. **The client proves that the server holds its certificate's key; whether
+>   that certificate is to be trusted, and names the server meant, is the caller's to judge
+>   until M3's validation** (`httpasm_tls13_peer_certificates`, before any application data).
 >
 > [docs/DESIGN.md](docs/DESIGN.md) holds the decisions, the architecture and the milestones;
 > [benchmarks/](benchmarks/README.md) holds the measurements.
@@ -115,11 +123,13 @@ tests/ct/dudect.sh                                 # constant time on the hardwa
 
 `tests/ct/` checks that no secret steers the code. `run.sh` builds the ConstantTime
 configuration and runs every function of the C ABI that takes a secret under valgrind's memcheck
-with the secret marked undefined, at every tier valgrind's CPU offers, and TLS 1.3's server
+with the secret marked undefined, at every tier valgrind's CPU offers, TLS 1.3's server
 engine through 13 whole handshakes (its key and every random octet it draws secret; every group,
-key kind and suite, client authentication, KeyUpdates, forgeries): a branch, a memory address
-or a system call argument that a secret reaches fails it, and a negative control must be caught
-first. `dudect.sh` times the Release library on this CPU, every tier it has included: a fixed
+key kind and suite, client authentication, KeyUpdates, forgeries), and its client engine through
+13 more against the server engine (the client's key and draws secret, the server holding none;
+every group, server key kind verified and client key kind signing, suite, a retry,
+post-handshake requests, a forged record): a branch, a memory address or a system call argument
+that a secret reaches fails it, and a negative control must be caught first. `dudect.sh` times the Release library on this CPU, every tier it has included: a fixed
 special secret against random ones, compared by Welch's t-test. It runs locally, like the
 benchmarks, because timing on a shared CI runner is noise.
 

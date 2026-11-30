@@ -30,7 +30,13 @@
  * each kind of server key, each suite, a HelloRetryRequest,
  * client authentication in the handshake and after it, KeyUpdates, application data and
  * close_notify both ways, a forged Finished and a forged record (see "the engine" below for
- * what the engine publishes by design, and where).
+ * what the engine publishes by design, and where); and the client engine (engine() too): 13
+ * whole handshakes against the server engine, the client's key loaded from a secret PEM text and
+ * every octet its random source draws secret, the server holding nothing secret - the library's
+ * own two-share offer, every group, each kind of server key verified and of client key signing,
+ * each suite, a HelloRetryRequest, client authentication declined, post-handshake requests
+ * answered and declined, KeyUpdates, application data and close_notify both ways, a forged
+ * record.
  *
  * Outside valgrind the client requests do nothing and the run proves nothing: the program then
  * says so and exits 2. Usage: valgrind --error-exitcode=1 ct (tests/ct/run.sh).
@@ -1863,9 +1869,317 @@ static const ct_scenario ct_scenarios[] = {
       { 0 }, CK_ED25519, 0, { 0 }, CT_NONE, CT_NONE, 0, CT_FORGE_RECORD },
 };
 
-/* engine: the server engine's handshakes (ct_scenarios) at this tier, its keys loaded from PEM
- * texts whose base64 is secret (so the loader's own outputs are checked as the engine uses them:
- * what it leaves secret stays so), made public and zeroed again after the last.
+/* ---- the engine: whole TLS 1.3 handshakes through the client engine -------------------------
+ * The client engine (M2 step 4d) against the server engine. A client connection's secrets: its
+ * key for client authentication (ct_server_keys: loaded from the secret PEM texts above), every
+ * octet its random source draws (ct_draw: the client random and the legacy_session_id, which the
+ * engine publishes as parts of its ClientHello once built; the shares' private parts; the
+ * signatures' salts and hedging), everything derived from them (shared secrets, traffic secrets,
+ * record keys), and application data (secret when the client sends it; opened under a secret key
+ * when it receives it). What the client engine publishes by design is what the server engine
+ * does (see above): the handshake messages it sends once built, those it receives once opened, an
+ * opened record's content type and length, ECDSA's r and s before their DER. The server is the
+ * library's 4c engine with no secret of its own - its key loaded from the public DER file
+ * (ct_peer_keys), its draws unmarked (ct_peer_draw) - and the client's output reaches it marked
+ * public (on the wire), so memcheck's reports can come from the client's side only. Down every
+ * path a client secret takes: the library's own offer (two shares, X25519MLKEM768's and x25519's,
+ * the one not taken wiped), each group's key exchange, each kind of server key's CertificateVerify
+ * verified, each kind of client key signing its own, the three suites, a HelloRetryRequest (a
+ * second share drawn), client authentication declined (an empty Certificate), post-handshake
+ * requests answered and declined, KeyUpdates both ways, application data both ways, close_notify
+ * both ways, a forged record. No forged Finished: the server engine cannot be made to send one,
+ * and the client's comparison of a bad one runs a good one's instructions up to its verdict,
+ * which is public by design. */
+
+/* A client handshake to run: the client's offer and key, the server's configuration. */
+typedef struct {
+    const char *name;
+    uint16_t suite;                             /* the client's only suite (0: the library's three) */
+    uint16_t groups[2];                         /* its groups, a share for the first alone (0: the
+                                                 * library's 13, two shares) */
+    uint16_t group;                             /* the group the handshake must end in */
+    int server_key;                             /* CK_*: the server's key (its public copy) */
+    uint32_t flags;                             /* the server configuration's */
+    uint16_t server_groups[2];                  /* the server configuration's groups (0: the library's) */
+    int client_key;                             /* CK_*: the client's key, secret; CT_NONE: none, a
+                                                 * request declined with an empty Certificate */
+    int post;                                   /* post_handshake_auth offered: two requests after */
+    int forge;                                  /* CT_FORGE_RECORD: a server record forged */
+} ct_client_scenario;
+
+static httpasm_private_key ct_peer_keys[CK_COUNT];
+static httpasm_tls13_client_config ct_client_config;
+static httpasm_tls13_server_config ct_peer_config;
+static uint8_t ct_client_certificate_message[4096], ct_peer_certificate_message[4096];
+static uint8_t ct_client_memory[160 * 1024], ct_peer_memory[160 * 1024];
+static uint8_t ct_wire[CT_TLS_BUFFER];          /* one side's output, in flight to the other */
+static httpasm_tls13_connection ct_client_connection, ct_peer;
+static unsigned ct_peer_draws;
+static int ct_forge_next;                       /* the server's next output: its last octet flipped */
+
+/* ct_peer_draw: the server's random source here: fill's octets, unmarked (the server's secrets are
+ * not under test in these handshakes).
+ *   context  unused; out, length  where the octets go. Returns 0. */
+static int ct_peer_draw(void *context, uint8_t *out, size_t length)
+{
+    (void)context;
+    fill(out, length, 9000 + ct_peer_draws++);
+    return 0;
+}
+
+/* ct_feed: octets to a connection, one receive each, until they are taken or it fails; what it
+ * reports kept in ev (application data marked public first: the caller's to read).
+ *   c  the connection; in, n  whole records (opened in place: the caller's copy); ev  the
+ *   events so far. */
+static void ct_feed(httpasm_tls13_connection *c, uint8_t *in, size_t n, ct_events *ev)
+{
+    size_t at = 0;
+    while (at < n) {
+        httpasm_tls13_event e;
+        int64_t taken = httpasm_tls13_receive(c, in + at, n - at, &e);
+        ev->kinds |= 1u << e.kind;
+        if (taken <= 0) {                       /* a failure (whole records never answer 0) */
+            ev->alert = e.alert;
+            return;
+        }
+        if (e.kind == HTTPASM_TLS_EVENT_DATA) {
+            public(e.data, e.length);
+            if (ev->data_length + e.length <= sizeof ev->data) {
+                memcpy(ev->data + ev->data_length, e.data, e.length);
+                ev->data_length += e.length;
+            }
+        }
+        at += (size_t)taken;
+    }
+}
+
+/* ct_pair_pump: the client's output to the server (marked public first: it is on the wire), then
+ * the server's to the client (its last octet flipped once when ct_forge_next is set); again until
+ * neither side has anything to send (32 rounds at most). Each side's output is copied to ct_wire
+ * before it is fed: the receiver opens records in place, and the sender's span is not its to write.
+ *   client_ev, server_ev  zeroed, then what each side reported. */
+static void ct_pair_pump(ct_events *client_ev, ct_events *server_ev)
+{
+    memset(client_ev, 0, sizeof *client_ev);
+    memset(server_ev, 0, sizeof *server_ev);
+    for (int round = 0; round < 32; round++) {
+        int moved = 0;
+        const uint8_t *queued;
+        size_t n = httpasm_tls13_output(&ct_client_connection, &queued);
+        if (n > 0 && n <= sizeof ct_wire) {
+            public(queued, n);
+            memcpy(ct_wire, queued, n);
+            httpasm_tls13_output_done(&ct_client_connection, n);
+            ct_feed(&ct_peer, ct_wire, n, server_ev);
+            moved = 1;
+        }
+        n = httpasm_tls13_output(&ct_peer, &queued);
+        if (n > 0 && n <= sizeof ct_wire) {
+            memcpy(ct_wire, queued, n);
+            httpasm_tls13_output_done(&ct_peer, n);
+            if (ct_forge_next) {
+                ct_wire[n - 1] ^= 1;            /* the last record's tag */
+                ct_forge_next = 0;
+            }
+            ct_feed(&ct_client_connection, ct_wire, n, client_ev);
+            moved = 1;
+        }
+        if (!moved)
+            break;
+    }
+}
+
+/* ct_client_handshake: one client scenario: both sides configured and started, the handshake
+ * pumped through, then (unless a forgery ends it) application data each way, a KeyUpdate asked by
+ * each side, the post-handshake requests, a forged record, close_notify each way; each step's
+ * outcome checked (a failure counted and printed with the scenario's name), both connections
+ * wiped.
+ *   s  the scenario; tier  its name, for the messages. */
+static void ct_client_handshake(const ct_client_scenario *s, const char *tier)
+{
+    char what[200];
+    snprintf(what, sizeof what, "the client engine (%s): its configurations", s->name);
+    memset(&ct_peer_config, 0, sizeof ct_peer_config);
+    ct_peer_config.key = &ct_peer_keys[s->server_key];
+    ct_peer_config.random = ct_peer_draw;
+    ct_peer_config.flags = s->flags;
+    for (int g = 0; g < 2 && s->server_groups[g]; g++)
+        ct_peer_config.groups[ct_peer_config.group_count++] = s->server_groups[g];
+    const uint8_t *chain[1] = { ct_keys[s->server_key].certificate };
+    size_t lengths[1] = { ct_keys[s->server_key].certificate_length };
+    memset(&ct_client_config, 0, sizeof ct_client_config);
+    ct_client_config.random = ct_draw;
+    if (s->suite) {
+        ct_client_config.suites[0] = s->suite;
+        ct_client_config.suite_count = 1;
+    }
+    if (s->groups[0]) {
+        for (int g = 0; g < 2 && s->groups[g]; g++)
+            ct_client_config.groups[ct_client_config.group_count++] = s->groups[g];
+        ct_client_config.share_count = 1;
+    }
+    if (s->post)
+        ct_client_config.flags = HTTPASM_TLS_CLIENT_POST_AUTH;
+    const uint8_t *client_chain[1] = { NULL };
+    size_t client_lengths[1] = { 0 }, client_count = 0;
+    if (s->client_key != CT_NONE) {
+        ct_client_config.key = &ct_server_keys[s->client_key];  /* secret: loaded from its PEM in engine() */
+        client_chain[0] = ct_keys[s->client_key].certificate;
+        client_lengths[0] = ct_keys[s->client_key].certificate_length;
+        client_count = 1;
+    }
+    if (httpasm_tls13_server_config_init(&ct_peer_config, chain, lengths, 1, ct_peer_certificate_message,
+                                         sizeof ct_peer_certificate_message) != 0
+        || ct_peer_config.memory > sizeof ct_peer_memory
+        || httpasm_tls13_client_config_init(&ct_client_config, client_chain, client_lengths, client_count,
+                                            ct_client_certificate_message, sizeof ct_client_certificate_message) != 0
+        || ct_client_config.memory > sizeof ct_client_memory
+        || httpasm_tls13_server_init(&ct_peer, &ct_peer_config, ct_peer_memory, ct_peer_config.memory) != 0) {
+        expect(0, what, tier);
+        return;
+    }
+    snprintf(what, sizeof what, "the client engine (%s): init", s->name);
+    if (httpasm_tls13_client_init(&ct_client_connection, &ct_client_config, ct_client_memory, ct_client_config.memory) != 0) {
+        expect(0, what, tier);
+        httpasm_tls13_wipe(&ct_peer);
+        return;
+    }
+    ct_events cev, sev;
+    ct_pair_pump(&cev, &sev);
+    uint32_t suite = 0, group = 0, scheme = 0;
+    uint32_t expected_suite = s->suite ? s->suite : HTTPASM_TLS_AES_128_GCM_SHA256;
+    snprintf(what, sizeof what, "the client engine (%s): the handshake (client %#x alert %u, server %#x alert %u)",
+             s->name, cev.kinds, cev.alert, sev.kinds, sev.alert);
+    int connected = (cev.kinds & 1u << HTTPASM_TLS_EVENT_CONNECTED) && (sev.kinds & 1u << HTTPASM_TLS_EVENT_CONNECTED);
+    expect(connected && httpasm_tls13_negotiated(&ct_client_connection, &suite, &group, &scheme) == 2
+           && suite == expected_suite && group == s->group && scheme == ct_keys[s->server_key].scheme, what, tier);
+    if (!connected) {
+        httpasm_tls13_wipe(&ct_client_connection);
+        httpasm_tls13_wipe(&ct_peer);
+        return;
+    }
+    int expected_count = (s->flags & (HTTPASM_TLS_CLIENT_AUTH_REQUEST | HTTPASM_TLS_CLIENT_AUTH_REQUIRE)) == 0 ? -1
+                       : s->client_key == CT_NONE ? 0 : 1;
+    snprintf(what, sizeof what, "the client engine (%s): the chains", s->name);
+    expect(httpasm_tls13_peer_certificates(&ct_client_connection, NULL, NULL) == 1
+           && httpasm_tls13_peer_certificates(&ct_peer, NULL, NULL) == expected_count, what, tier);
+
+    /* application data each way: the client's secret, the server's opened under the client's
+       secret key */
+    static uint8_t data[300], back[200];
+    fill(data, sizeof data, 1200);
+    fill(back, sizeof back, 1201);
+    secret(data, sizeof data);
+    snprintf(what, sizeof what, "the client engine (%s): application data out", s->name);
+    expect(httpasm_tls13_send(&ct_client_connection, data, sizeof data) == (int64_t)sizeof data, what, tier);
+    public(data, sizeof data);
+    ct_pair_pump(&cev, &sev);
+    expect(sev.data_length == sizeof data && memcmp(sev.data, data, sizeof data) == 0, what, tier);
+    snprintf(what, sizeof what, "the client engine (%s): application data in", s->name);
+    expect(httpasm_tls13_send(&ct_peer, back, sizeof back) == (int64_t)sizeof back, what, tier);
+    ct_pair_pump(&cev, &sev);
+    expect(cev.data_length == sizeof back && memcmp(cev.data, back, sizeof back) == 0, what, tier);
+
+    /* KeyUpdates: the client's asking for the server's (which the server's next send carries),
+       then the server's asking for the client's; data under the new keys each way */
+    snprintf(what, sizeof what, "the client engine (%s): KeyUpdates", s->name);
+    expect(httpasm_tls13_key_update(&ct_client_connection, 1) == 0, what, tier);
+    ct_pair_pump(&cev, &sev);
+    expect(httpasm_tls13_send(&ct_peer, back, 100) == 100, what, tier);
+    ct_pair_pump(&cev, &sev);
+    expect(cev.data_length == 100 && memcmp(cev.data, back, 100) == 0, what, tier);
+    expect(httpasm_tls13_key_update(&ct_peer, 1) == 0, what, tier);
+    ct_pair_pump(&cev, &sev);
+    secret(data, 50);
+    expect(httpasm_tls13_send(&ct_client_connection, data, 50) == 50, what, tier);
+    public(data, 50);
+    ct_pair_pump(&cev, &sev);
+    expect(sev.data_length == 50 && memcmp(sev.data, data, 50) == 0, what, tier);
+
+    /* post-handshake authentication: two requests, each answered with the client's key (or
+       declined without one) */
+    if (s->post) {
+        for (int round = 0; round < 2; round++) {
+            snprintf(what, sizeof what, "the client engine (%s): post-handshake authentication %d", s->name, round + 1);
+            expect(httpasm_tls13_request_certificate(&ct_peer) == 0, what, tier);
+            ct_pair_pump(&cev, &sev);
+            expect((sev.kinds & 1u << HTTPASM_TLS_EVENT_AUTHENTICATED) && !(cev.kinds & 1u << HTTPASM_TLS_EVENT_FAILED)
+                   && httpasm_tls13_peer_certificates(&ct_peer, NULL, NULL) == (s->client_key == CT_NONE ? 0 : 1), what, tier);
+        }
+    }
+
+    if (s->forge == CT_FORGE_RECORD) {
+        /* a server record whose tag does not verify: bad_record_mac, the verdict public by design */
+        expect(httpasm_tls13_send(&ct_peer, back, 60) == 60, what, tier);
+        ct_forge_next = 1;
+        ct_pair_pump(&cev, &sev);
+        snprintf(what, sizeof what, "the client engine (%s): bad_record_mac", s->name);
+        expect((cev.kinds & 1u << HTTPASM_TLS_EVENT_FAILED) && cev.alert == HTTPASM_TLS_ALERT_BAD_RECORD_MAC
+               && (sev.kinds & 1u << HTTPASM_TLS_EVENT_FAILED) && sev.alert == HTTPASM_TLS_ALERT_BAD_RECORD_MAC, what, tier);
+        httpasm_tls13_wipe(&ct_client_connection);
+        httpasm_tls13_wipe(&ct_peer);
+        return;
+    }
+
+    /* close_notify each way */
+    snprintf(what, sizeof what, "the client engine (%s): close_notify", s->name);
+    expect(httpasm_tls13_close(&ct_client_connection) == 0, what, tier);
+    ct_pair_pump(&cev, &sev);
+    expect(sev.kinds & 1u << HTTPASM_TLS_EVENT_CLOSED, what, tier);
+    expect(httpasm_tls13_close(&ct_peer) == 0, what, tier);
+    ct_pair_pump(&cev, &sev);
+    expect(cev.kinds & 1u << HTTPASM_TLS_EVENT_CLOSED, what, tier);
+    httpasm_tls13_wipe(&ct_client_connection);
+    httpasm_tls13_wipe(&ct_peer);
+}
+
+/* The client's handshakes: the library's own offer, every group (the client's one share in it),
+ * each server key kind verified, each client key kind signing, each suite, and the paths around
+ * them. */
+static const ct_client_scenario ct_client_scenarios[] = {
+    { "the library's offer (X25519MLKEM768's and x25519's shares), Ed25519", 0, { 0 }, HTTPASM_TLS_GROUP_X25519MLKEM768,
+      CK_ED25519, 0, { 0 }, CT_NONE, 0, CT_FORGE_NOTHING },
+    { "x448, AES-256-GCM, Ed448, an Ed25519 client", HTTPASM_TLS_AES_256_GCM_SHA384, { HTTPASM_TLS_GROUP_X448 },
+      HTTPASM_TLS_GROUP_X448, CK_ED448, HTTPASM_TLS_CLIENT_AUTH_REQUEST, { 0 }, CK_ED25519, 0, CT_FORGE_NOTHING },
+    { "secp256r1, ChaCha20-Poly1305, ECDSA P-256, a P-384 client", HTTPASM_TLS_CHACHA20_POLY1305_SHA256,
+      { HTTPASM_TLS_GROUP_SECP256R1 }, HTTPASM_TLS_GROUP_SECP256R1, CK_P256, HTTPASM_TLS_CLIENT_AUTH_REQUEST, { 0 },
+      CK_P384, 0, CT_FORGE_NOTHING },
+    { "secp384r1, AES-256-GCM, ECDSA P-384, a P-521 client required", HTTPASM_TLS_AES_256_GCM_SHA384,
+      { HTTPASM_TLS_GROUP_SECP384R1 }, HTTPASM_TLS_GROUP_SECP384R1, CK_P384, HTTPASM_TLS_CLIENT_AUTH_REQUIRE, { 0 },
+      CK_P521, 0, CT_FORGE_NOTHING },
+    { "secp521r1, AES-128-GCM, ECDSA P-521, an RSA-PSS (id-RSASSA-PSS) client", HTTPASM_TLS_AES_128_GCM_SHA256,
+      { HTTPASM_TLS_GROUP_SECP521R1 }, HTTPASM_TLS_GROUP_SECP521R1, CK_P521, HTTPASM_TLS_CLIENT_AUTH_REQUEST, { 0 },
+      CK_RSA_PSS, 0, CT_FORGE_NOTHING },
+    { "ffdhe2048, AES-128-GCM, RSA-PSS (rsaEncryption)", HTTPASM_TLS_AES_128_GCM_SHA256, { HTTPASM_TLS_GROUP_FFDHE2048 },
+      HTTPASM_TLS_GROUP_FFDHE2048, CK_RSA, 0, { 0 }, CT_NONE, 0, CT_FORGE_NOTHING },
+    { "X25519MLKEM768, ChaCha20-Poly1305, RSA-PSS (id-RSASSA-PSS), an RSA client required",
+      HTTPASM_TLS_CHACHA20_POLY1305_SHA256, { HTTPASM_TLS_GROUP_X25519MLKEM768 }, HTTPASM_TLS_GROUP_X25519MLKEM768,
+      CK_RSA_PSS, HTTPASM_TLS_CLIENT_AUTH_REQUIRE, { 0 }, CK_RSA, 0, CT_FORGE_NOTHING },
+    { "SecP256r1MLKEM768, AES-128-GCM, Ed25519, a P-256 client", HTTPASM_TLS_AES_128_GCM_SHA256,
+      { HTTPASM_TLS_GROUP_SECP256R1MLKEM768 }, HTTPASM_TLS_GROUP_SECP256R1MLKEM768, CK_ED25519,
+      HTTPASM_TLS_CLIENT_AUTH_REQUEST, { 0 }, CK_P256, 0, CT_FORGE_NOTHING },
+    { "SecP384r1MLKEM1024, AES-256-GCM, ECDSA P-256, a request declined", HTTPASM_TLS_AES_256_GCM_SHA384,
+      { HTTPASM_TLS_GROUP_SECP384R1MLKEM1024 }, HTTPASM_TLS_GROUP_SECP384R1MLKEM1024, CK_P256,
+      HTTPASM_TLS_CLIENT_AUTH_REQUEST, { 0 }, CT_NONE, 0, CT_FORGE_NOTHING },
+    { "a HelloRetryRequest (x25519's share, secp256r1 the server's first)", HTTPASM_TLS_AES_128_GCM_SHA256,
+      { HTTPASM_TLS_GROUP_X25519, HTTPASM_TLS_GROUP_SECP256R1 }, HTTPASM_TLS_GROUP_SECP256R1, CK_ED25519,
+      HTTPASM_TLS_SERVER_GROUP_ORDER, { HTTPASM_TLS_GROUP_SECP256R1, HTTPASM_TLS_GROUP_X25519 }, CT_NONE, 0,
+      CT_FORGE_NOTHING },
+    { "post-handshake authentication (an Ed448 client: in the handshake, then twice after)",
+      HTTPASM_TLS_AES_128_GCM_SHA256, { HTTPASM_TLS_GROUP_X25519 }, HTTPASM_TLS_GROUP_X25519, CK_ED25519,
+      HTTPASM_TLS_CLIENT_AUTH_REQUEST, { 0 }, CK_ED448, 1, CT_FORGE_NOTHING },
+    { "post-handshake authentication declined (no client key)", HTTPASM_TLS_CHACHA20_POLY1305_SHA256,
+      { HTTPASM_TLS_GROUP_X25519 }, HTTPASM_TLS_GROUP_X25519, CK_ED25519, HTTPASM_TLS_CLIENT_AUTH_REQUEST, { 0 },
+      CT_NONE, 1, CT_FORGE_NOTHING },
+    { "a forged record", HTTPASM_TLS_CHACHA20_POLY1305_SHA256, { HTTPASM_TLS_GROUP_X25519 }, HTTPASM_TLS_GROUP_X25519,
+      CK_ED25519, 0, { 0 }, CT_NONE, 0, CT_FORGE_RECORD },
+};
+
+/* engine: the server engine's handshakes (ct_scenarios), then the client engine's
+ * (ct_client_scenarios), at this tier: the keys loaded from PEM texts whose base64 is secret (so
+ * the loader's own outputs are checked as the engines use them: what it leaves secret stays so)
+ * for the engine under test, and from their DER files unmarked for the client engine's server;
+ * made public and zeroed again after the last.
  *   tier  the tier's name, for the messages. */
 static void engine(const char *tier)
 {
@@ -1877,12 +2191,17 @@ static void engine(const char *tier)
         expect(httpasm_private_key_load(&ct_server_keys[k], (const uint8_t *)text, n) == ct_keys[k].kind,
                "private_key_load (the engine's keys)", tier);
         public(text, n);
+        expect(httpasm_private_key_load(&ct_peer_keys[k], ct_keys[k].der, ct_keys[k].der_length) == ct_keys[k].kind,
+               "private_key_load (the client engine's server's keys)", tier);
     }
     for (size_t s = 0; s < sizeof ct_scenarios / sizeof ct_scenarios[0]; s++)
         ct_handshake(&ct_scenarios[s], tier);
+    for (size_t s = 0; s < sizeof ct_client_scenarios / sizeof ct_client_scenarios[0]; s++)
+        ct_client_handshake(&ct_client_scenarios[s], tier);
     for (int k = 0; k < CK_COUNT; k++) {
         public(&ct_server_keys[k], sizeof ct_server_keys[k]);
         memset(&ct_server_keys[k], 0, sizeof ct_server_keys[k]);
+        memset(&ct_peer_keys[k], 0, sizeof ct_peer_keys[k]);
     }
 }
 

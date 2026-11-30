@@ -891,6 +891,27 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
      reported at its site (then reverted). Shipped code is unchanged but for the Edwards
      compare's source (the same octets). Measured: the memcheck run grew from about 5 to about
      10.5 seconds (WSL, all three tiers).
+     *The client engine* (2026-11-30, `ct_client_handshake` in `tests/native/ct.c`): 13 whole
+     handshakes of the client engine against the server engine, which holds nothing secret there
+     (its keys loaded from their DER files unmarked, its draws unmarked, the client's output
+     reaching it marked public: on the wire), so every report is the client's. The client's key is
+     loaded from a PEM text whose base64 is secret, and every octet its random source draws is
+     secret: the library's own offer (two shares, X25519MLKEM768's and x25519's, the one not taken
+     wiped), every group's key exchange with one share, each kind of server key's
+     CertificateVerify verified and each kind of client key signing its own (RSA, RSA-PSS, P-256,
+     P-384, P-521, Ed25519, Ed448), the three suites, a HelloRetryRequest (a second share drawn),
+     client authentication requested, required and declined, post-handshake requests answered and
+     declined, KeyUpdates asked by each side, application data and close_notify each way, a
+     forged record. What the client publishes by design is what the server does (the messages it
+     sends once built, those it receives once opened, a record's content type, ECDSA's r and s),
+     and its legacy_session_id once drawn. *Its first run found* one report: the ServerHello's
+     legacy_session_id_echo compared with the connection's copy of our session id, which the
+     engine had published only inside the hello it sent; public by design (it goes out in the
+     hello's clear text), the copy is now declassified where it is drawn. No forged Finished: the
+     server engine cannot be made to send one, and a bad Finished runs a good one's compare up to
+     its verdict, which is public by design. A mutation proves the check sees the client: its
+     Finished compare exiting at the first differing octet was reported at its site, 1,392 times
+     over the three tiers (then reverted).
      *On the hardware,* `tests/ct/dudect.sh` (local only, like the benchmarks: a shared runner's
      timing is noise) applies dudect's method (Reparaz, Balasch and Verbauwhede, DATE 2017) to
      what memcheck cannot run or cannot see: the best tier's SHA-extension and VAES versions (and
@@ -2056,7 +2077,7 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
      same transcript, only the allowed answers); the constant-time check over the engine's
      secret handling.
      State (2026-11-28): 4c1-4c5 done, and the engine's constant-time check (M2's proof below:
-     13 whole handshakes under memcheck); 4d next.
+     13 whole handshakes under memcheck); 4d followed (below).
      Post-handshake authentication (4c5, 4.7.2): `httpasm_tls13_request_certificate` queues a
      CertificateRequest with 16 random octets of context (one record of 52 octets: the smallest
      record_size_limit holds it) when the client offered post_handshake_auth and the connection
@@ -2170,9 +2191,133 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
        authentication both ways and after the handshake); .NET's SslStream and `openssl
        s_server` as the peers; a scripted server in the tests that breaks each rule above in
        turn; a fuzzer of hostile server flights (`tests/fuzz/tls_client.c`); the constant-time
-       check with the engine's client against its server (both sides' secrets marked); the
+       check with the engine's client against its server (the client's secrets marked, the
+       server holding none, so every report is the client's); the stack check; the coverage
+       gate.
+     State (2026-11-30): 4d done. `httpasm_tls13_client_config_init` and
+     `httpasm_tls13_client_init` (the connection grew to 3040 octets: .client_random for a second
+     hello, .own_scheme from a request to our flight), proven by the 4c server as the peer
+     (`TlsClientTests`, 35 cases at v1 and v3: every group, suite and server key kind, a retry,
+     client authentication with each kind of client key and declined, post-handshake requests,
+     KeyUpdates, data and close_notify both ways); by SslStream and `openssl s_server` over
+     loopback TCP (`TlsClientInteropTests`, 35: every suite with RSA and the three curves under
+     SslStream and its client-certificate requests; each of s_server's 10 groups, each server key
+     kind it makes, its retry for X448, `-Verify` with all 7 client key kinds, its KeyUpdates and
+     post-handshake request, its tickets dropped); by a scripted server of the tests' own that
+     breaks one rule at a time (`TlsClientRulesTests`, 57: 51 refusals with their alerts, a
+     cookie-only retry, every correct flight shape, tickets dropped and a flood of them refused, a
+     server's KeyUpdate, post-handshake requests answered and declined); by the edges
+     (`TlsClientEdgeTests`, 46: a configuration edited past each bound client_init checks
+     again, and to a group the engine lacks; the random source failing at every draw of every
+     group, of a retry, of our CertificateVerify in the handshake and after it; ECDH scalars out
+     of range drawn again, eight in a row refused; a cookie-only retry rebuilding every group's
+     share octet for octet, nothing drawn; every group's checks of the server's share; the
+     scheme by the request's order; an output_min that lies met at every point the client
+     writes, inside its spans; AES-GCM's record limit before a post-handshake answer); by the fuzzer
+     `tests/fuzz/tls_client.c` (hostile servers before anything is authenticated, at every tier,
+     the spans between guard pages: 336,774 inputs in its first minute, nothing found); by
+     `tests/native/stack.c` (init 20,832 octets deep at the best tier and 9,192 at v1; a server's
+     whole flight through the client's own 23,776 and 14,784: every smaller stack faults in its
+     guard); by the constant-time check's 13 client handshakes (M2's proof above: its one report,
+     the legacy_session_id compared while still marked secret, is public by design and now
+     declassified where it is drawn); and by the coverage gate. Found by the edges: a
+     post-handshake answer goes under our application key, which httpasm_tls13_send keeps two
+     records short of AES-GCM's 2^24.5-record limit with a KeyUpdate of its own, while an answer
+     may take more records than two (its chain in 63-octet records under a record_size_limit of
+     64): a client that had sent close to the limit would have failed its answer with
+     internal_error. The answer now goes after a KeyUpdate when its records could pass the limit
+     (`.answer_room`; the server takes a KeyUpdate before an answer begins, 4.7.2).
+   - **4e, resumption and 0-RTT** (planned 2026-11-30; RFC 9846 2.2, 2.3, 4.3.9-4.3.11, 4.6,
+     4.7.1, 7.1, 8 and RFC 9149; `tls/ticket.asm` and `tls/replay.asm` new, the server, the
+     client and the schedule extended). Decisions:
+     - **Time is the caller's**, as randomness is: `httpasm_tls_time_fn` (milliseconds of wall
+       clock; `httpasm_tls_time` is CLOCK_REALTIME's) in both configurations. Tickets outlive
+       processes, so their times are wall-clock times; the engine reads the clock only when a
+       ticket is made or judged.
+     - **psk_dhe_ke only.** Resumption always runs a fresh (EC)DHE or hybrid exchange beside the
+       PSK (forward secrecy; BoringSSL's choice); a client offering psk_ke alone gets a full
+       handshake, never a PSK-only one. A pre_shared_key without psk_key_exchange_modes is
+       refused (missing_extension, 4.3.9-2#2).
+     - **The server's tickets** are self-encrypted (stateless): a 16-octet key name, a 16-octet
+       salt, then the session's state sealed by AES-256-GCM under a key derived for that ticket
+       alone (HKDF-Expand of the ticket key's secret with the salt: no nonce is ever reused,
+       however many tickets a key seals), the name and salt as associated data. The state: the
+       suite, the PSK (HKDF-Expand-Label(resumption_secret, "resumption", ticket_nonce)), the
+       ticket_age_add, the creation time, the lifetime, the early-data allowance and, when the
+       client authenticated, its leaf certificate's SHA-256 (a resumed connection has no chain:
+       `httpasm_tls13_resumed` reports that hash, and whether to trust it again is the caller's).
+       The keys are the caller's (`httpasm_tls13_ticket_keys`, shared by connections and
+       threads): adding a key makes it current and keeps the one before for opening only, under
+       a sequence lock so a rotation never stops the workers; processes that share keys resume
+       each other's tickets. No keys: no tickets and no resumption. Alternatively the caller's
+       own store (`ticket_store` / `ticket_take` callbacks: the identity a lookup key, the state
+       kept by the caller), for single-use tickets (RFC 9846 8.1) and stores shared across
+       machines; the state's layout is then ABI (`httpasm_tls13_ticket_state`).
+     - **Tickets sent**: after the client's Finished, `tickets` of them on a full handshake
+       (default 2) and `tickets_resumed` on a resumed one (default 1), each fewer when the
+       client's ticket_request (RFC 9149) asks for fewer, its ServerTicketRequestHint in
+       EncryptedExtensions then saying how many will come; `ticket_lifetime` (default 7,200 s, at
+       most 604,800); a fresh ticket_age_add and salt drawn for each; ticket_nonce a counter.
+     - **A PSK taken by the server**: the suite chosen first, then the first identity that opens
+       (its key name known, its tag verified), whose state parses, whose hash is the suite's,
+       which has not expired (by the server's clock and by the client's age) and, when the
+       configuration requires client authentication, which records a client certificate; the
+       others are passed over unopened beyond that (unknown identities SHOULD be ignored). Only
+       that identity's binder is computed and compared, in constant time (decrypt_error, 4.3.11-
+       11#2). The ServerHello carries pre_shared_key and key_share; the flight has no
+       CertificateRequest, Certificate or CertificateVerify. After a HelloRetryRequest the
+       choice is made on the second hello, whose binder covers the first hello's hash and the
+       retry.
+     - **0-RTT on the server**: only with `max_early_data` set and a replay filter given; only
+       for the first identity, a ticket issued with early data, the same suite (and, from 4f, the
+       same ALPN), no retry, a ClientHello fresh (its expected arrival, the ticket's creation time
+       plus the client's age, within the filter's tolerance of now) and not seen before. Then
+       early_data in EncryptedExtensions, the client's early records opened under its early
+       traffic key and delivered as the event EARLY_DATA (not DATA: the caller must treat them as
+       replayable, RFC 8470 in step 5), more than max_early_data unexpected_message, then
+       EndOfEarlyData under that key. Rejected 0-RTT is skipped as 4c already skips it.
+     - **The replay filter** (`httpasm_tls13_replay`, the caller's memory, one per process and
+       shared by its threads; RFC 9846 8.2 and 8.3): 64-bit slots, each a validated binder's
+       first 48 bits beside a 16-bit generation (a generation is twice the tolerance, so a
+       ClientHello's record outlives every time its replay could pass the freshness check); a
+       lookup and insert in one cache line of 8 slots, by compare-and-swap, a second scan after
+       an insert making two racing inserters both see a replay. A replay, a line without a free
+       slot and the first two generations after init (8.2: a fresh start may not know what came
+       before) all reject 0-RTT, never the handshake: false positives are allowed only so.
+     - **The client's tickets**: NewSessionTicket read (a lifetime over 604,800 is
+       illegal_parameter, Go's choice; 0 drops the ticket; unknown extensions ignored), then the
+       event TICKET, during which `httpasm_tls13_session_save` writes the session (the ticket,
+       the PSK, the suite, the times, the early-data allowance, the server leaf's SHA-256) into
+       the caller's memory: it holds a secret, and storing it is the caller's.
+     - **Resumption on the client**: `httpasm_tls13_client_init` takes a session (and the flag
+       for early data); the hello offers it as its one identity (psk_key_exchange_modes
+       psk_dhe_ke, the age obfuscated, the binder over the truncated hello, pre_shared_key last),
+       still with key shares; a session expired or without a configured suite of its hash is
+       refused by init. The ServerHello's pre_shared_key: identity 0, a suite of the session's
+       hash, a key_share (illegal_parameter each); the flight then without Certificate,
+       CertificateVerify or CertificateRequest (unexpected_message). A retry keeps the PSK when
+       its suite has the session's hash (the binder recomputed), else drops it.
+     - **0-RTT on the client**: with a session allowing it, the hello carries early_data,
+       change_cipher_spec follows the hello at once (Appendix E.4), and `httpasm_tls13_send`
+       seals early data under the client's early traffic key, up to max_early_data, until the
+       server's Finished; accepted (early_data in EncryptedExtensions), EndOfEarlyData goes
+       before our flight; rejected (no early_data, or a retry), CONNECTED says so
+       (EARLY_REJECTED) and resending is the caller's (4.3.10: an implementation SHOULD NOT
+       resend on its own).
+     - **Proof**: RFC 8448 section 4 (a resumed 0-RTT handshake) reproduced octet for octet by
+       the server (`ticket_take` returning the trace's state, the trace's randomness and clock
+       replayed: its ServerHello and flight, the early data, EndOfEarlyData, the client's
+       Finished); the client's side of the trace where a different ClientHello allows it (the
+       trace's client is NSS, whose hello ours does not copy): its binder and early keys from the
+       trace's PSK (`httpasm_tls13_binder`, public like the rest of the schedule); the engines
+       against each other
+       (every suite and hash, retries with a PSK, client authentication carried over, early data
+       accepted and each rejection's reason, ticket requests, key rotation, expiry); OpenSSL's
+       `-sess_out`/`-sess_in` and `-early_data` both ways; the scripted server and the tests'
+       client breaking each rule; the replay filter under threads racing on the same and on
+       different binders, across generations; the fuzzers given tickets, PSKs and early data;
+       the constant-time check (the PSK, the ticket keys and the binder compare secret); the
        stack check; the coverage gate.
-     Then **4e**, PSK resumption, tickets, ticket requests and 0-RTT with anti-replay.
    - **4f, the extensions** of the other documents (SNI, ALPN, record size limit, delegated
      credentials, ECH with HPKE, the key log), and **4g, certificate compression**.
 5. *HTTPS:*
