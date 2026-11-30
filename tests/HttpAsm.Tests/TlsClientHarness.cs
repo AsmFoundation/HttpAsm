@@ -7,6 +7,11 @@ namespace HttpAsm.Tests;
 /// <param name="config">The configuration.</param>
 internal unsafe delegate void ClientConfigSetter(TlsClientConfig* config);
 
+/// <summary>Changes a connection's options in place before client_init reads them (4f: what a
+/// caller may get wrong, for the refusals' tests).</summary>
+/// <param name="options">The options.</param>
+internal unsafe delegate void ClientOptionsSetter(TlsClientOptions* options);
+
 /// <summary>
 /// One TLS 1.3 client connection of the library's engine (M2 step 4d), in native memory this
 /// harness owns: our private key when client authentication is wanted (httpasm_private_key_load),
@@ -47,6 +52,13 @@ internal sealed unsafe class TlsClientHarness : IDisposable
 
     /// <summary>Its octets (the copy is wiped with them: the session holds a PSK).</summary>
     private readonly int sessionLength;
+
+    /// <summary>The options client_init was given (4f; native, the harness's), or null when the
+    /// test gave none of them: client_init then got NULL.</summary>
+    private readonly TlsClientOptions* options;
+
+    /// <summary>The server name's native copy the options point at, or null.</summary>
+    private readonly byte* serverName;
 
     /// <summary>The script's handle, the random callback's context.</summary>
     private GCHandle source;
@@ -100,12 +112,17 @@ internal sealed unsafe class TlsClientHarness : IDisposable
     /// <param name="session">A session to offer (httpasm_tls13_session_save's octets, or any
     /// octets a test wants refused), copied into native memory the harness owns for the
     /// connection's life; null: none.</param>
-    /// <param name="resumeFlags">client_init's flags (<see cref="TlsEngine.ResumeEarlyData"/>).</param>
+    /// <param name="resumeFlags">The options' flags (<see cref="TlsEngine.ResumeEarlyData"/>).</param>
+    /// <param name="serverName">The options' server_name (4f; ASCII), or null: none.</param>
+    /// <param name="optionsSetter">Edits the options after they were filled and before
+    /// client_init reads them (4f: the refusals); giving one makes the harness pass options even
+    /// when nothing else would. Null: as filled.</param>
     /// <exception cref="InvalidOperationException">The key does not load.</exception>
     public TlsClientHarness(byte[]? keyFile = null, IReadOnlyList<byte[]>? chain = null, RandomScript? random = null,
         ushort[]? groups = null, ushort[]? suites = null, uint flags = 0, uint maxMessage = 0, uint shareCount = 0,
         ClientConfigSetter? beforeStart = null, bool libraryRandom = false, bool forceChain = false, nuint memoryLength = 0,
-        ClientConfigSetter? configure = null, byte[]? session = null, uint resumeFlags = 0)
+        ClientConfigSetter? configure = null, byte[]? session = null, uint resumeFlags = 0, string? serverName = null,
+        ClientOptionsSetter? optionsSetter = null)
     {
         chain ??= [];
         Random = random ?? new RandomScript();
@@ -193,7 +210,27 @@ internal sealed unsafe class TlsClientHarness : IDisposable
         nuint size = memoryLength != 0 ? memoryLength : config->Memory;
         beforeStart?.Invoke(config);
         memory = (byte*)NativeMemory.AllocZeroed(size);
-        InitAnswer = Native.Tls13ClientInit(connection, config, memory, size, this.session, (nuint)sessionLength, resumeFlags);
+        // the options (4f), when the test gave any of them: native, the harness's (client_init
+        // reads them during the call; the session they point at stays for the handshake)
+        if (session is not null || resumeFlags != 0 || serverName is not null || optionsSetter is not null)
+        {
+            options = (TlsClientOptions*)NativeMemory.AllocZeroed((nuint)sizeof(TlsClientOptions));
+            options->Session = this.session;
+            options->SessionLength = (nuint)sessionLength;
+            options->Flags = resumeFlags;
+            if (serverName is not null)
+            {
+                byte[] name = System.Text.Encoding.ASCII.GetBytes(serverName);
+                this.serverName = (byte*)NativeMemory.Alloc((nuint)Math.Max(1, name.Length));
+                name.CopyTo(new Span<byte>(this.serverName, name.Length));
+                options->ServerName = this.serverName;
+                options->ServerNameLength = (nuint)name.Length;
+            }
+
+            optionsSetter?.Invoke(options);
+        }
+
+        InitAnswer = Native.Tls13ClientInit(connection, config, memory, size, options);
         // a refused draw fails a connection client_init already wrote; a refused bound or session
         // writes nothing (the connection stays zeroed): wiping either is safe
         written = true;
@@ -323,6 +360,16 @@ internal sealed unsafe class TlsClientHarness : IDisposable
     /// alone).</summary>
     /// <returns>Its answer.</returns>
     public int ResumedAlone() => Native.Tls13Resumed(connection, null);
+
+    /// <summary>httpasm_tls13_server_name (4f): the server_name this client sent.</summary>
+    /// <returns>It, as ASCII, or null when none (the call's NULL pointer and 0 checked to agree).</returns>
+    /// <exception cref="InvalidOperationException">The answer and the pointer disagree.</exception>
+    public string? ServerName() => TlsServerHarness.NameOf(connection, &Native.Tls13ServerName);
+
+    /// <summary>httpasm_tls13_alpn (4f): the protocol the server chose.</summary>
+    /// <returns>It, as ASCII, or null when none.</returns>
+    /// <exception cref="InvalidOperationException">The answer and the pointer disagree.</exception>
+    public string? Alpn() => TlsServerHarness.NameOf(connection, &Native.Tls13Alpn);
 
     /// <summary>Gives the engine a stream of records, one call a record until it is all taken or
     /// a call answers 0 or -1.</summary>
@@ -491,6 +538,8 @@ internal sealed unsafe class TlsClientHarness : IDisposable
         NativeMemory.Free(input);
         NativeMemory.Free(certificate);
         NativeMemory.Free(config);
+        NativeMemory.Free(options);
+        NativeMemory.Free(serverName);
         if (session != null)
         {
             new Span<byte>(session, sessionLength).Clear();     // its PSK is a secret

@@ -186,7 +186,10 @@ public sealed class TlsClientTests
         Assert.Equal(32, hello.SessionIdLength);
         Assert.Equal(6u, hello.CipherSuitesLength);
         var extensions = Extensions(message);
-        Assert.Equal([43, 10, 51, 13, .. (postAuth ? new ushort[] { 49 } : []), 45], extensions.Select(e => e.Type).ToArray());
+        // (4f: record_size_limit after signature_algorithms, 2^14 + 1; no server_name without the
+        // options' name, no ALPN without the configuration's list)
+        Assert.Equal([43, 10, 51, 13, 28, .. (postAuth ? new ushort[] { 49 } : []), 45], extensions.Select(e => e.Type).ToArray());
+        Assert.Equal([0x40, 0x01], extensions[4].Data);
         Assert.Equal([1, 1], extensions[^1].Data);
         Assert.Equal([2, 0x03, 0x04], extensions[0].Data);
         byte[] groups = [.. extensions[1].Data.Skip(2)];
@@ -203,7 +206,7 @@ public sealed class TlsClientTests
         Assert.Equal(OfferedSchemes, Enumerable.Range(0, schemes.Length / 2).Select(i => BinaryPrimitives.ReadUInt16BigEndian(schemes.AsSpan(2 * i))).ToArray());
         if (postAuth)
         {
-            Assert.Empty(extensions[4].Data);
+            Assert.Empty(extensions[5].Data);
         }
     }
 

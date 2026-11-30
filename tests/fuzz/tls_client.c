@@ -31,8 +31,8 @@
  */
 #include "fuzz.h"
 
-static httpasm_tls13_client_config configs[2];      /* [0] three groups, one share; [1] the defaults */
-static uint8_t session[122 + 32];                   /* 4e: a session to offer (the header, a 32-octet ticket) */
+static httpasm_tls13_client_config configs[2];      /* [0] three groups, one share, protocols (4f); [1] the defaults */
+static uint8_t session[HTTPASM_TLS_SESSION_HEADER + 32];  /* 4e: a session to offer (the header, a 32-octet ticket) */
 static uint8_t *memories[2];                        /* each config's memory, between guard pages */
 static httpasm_tls13_connection connection;
 static uint64_t counter;
@@ -75,13 +75,15 @@ static void put32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
 static void put64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
 
 /* make_session: a session as httpasm_tls13_session_save writes one (tls/client.asm's layout:
- * version 1, 0-RTT allowed, AES-128-GCM-SHA256, a lifetime of 7,200 s, ticket_age_add, 1,024
- * octets of early data, received a second before the clock, a 32-octet PSK, a leaf hash, the
- * server authenticated a second before the clock, then the ticket): a hostile server cannot open
- * its ticket, so only the client's checks of the answer matter, which need no real one. */
+ * version 2, 0-RTT allowed, AES-128-GCM-SHA256, a lifetime of 7,200 s, ticket_age_add, 1,024
+ * octets of early data, received a second before the clock, a 32-octet PSK and no record limit,
+ * a leaf hash, the server authenticated a second before the clock, 4f's server name and protocol
+ * hashes zero (none: the fuzzed client names no server and offers no protocol), then the
+ * ticket): a hostile server cannot open its ticket, so only the client's checks of the answer
+ * matter, which need no real one. */
 static void make_session(void)
 {
-    session[0] = 1;
+    session[0] = 2;
     session[1] = HTTPASM_TLS_TICKET_EARLY_DATA;
     session[2] = 0x01, session[3] = 0x13;           /* 0x1301, native order */
     put32(session + 4, 7200);
@@ -94,9 +96,10 @@ static void make_session(void)
     for (int i = 0; i < 32; i++)
         session[80 + i] = (uint8_t)(0xC0 ^ i);
     put64(session + 112, fuzz_clock(NULL) - 1000);
-    session[120] = 32, session[121] = 0;            /* the ticket's length, native order */
+    memset(session + 120, 0, 64);                   /* no server name, no protocol (4f) */
+    session[184] = 32, session[185] = 0;            /* the ticket's length, native order */
     for (int i = 0; i < 32; i++)
-        session[122 + i] = (uint8_t)(0x70 + i);
+        session[HTTPASM_TLS_SESSION_HEADER + i] = (uint8_t)(0x70 + i);
 }
 
 /* setup: the two configurations and their memories, and the session, once. Aborts on any refusal
@@ -110,6 +113,9 @@ static void setup(void)
             memcpy(configs[i].groups, few, sizeof few);
             configs[i].group_count = 3;
             configs[i].share_count = 1;
+            static const uint8_t protocols[] = { 2, 'h', '2', 8, 'h', 't', 't', 'p', '/', '1', '.', '1' };
+            configs[i].alpn = protocols;                /* (4f: a server's ALPN judged against them) */
+            configs[i].alpn_length = sizeof protocols;
         } else {
             configs[i].flags = HTTPASM_TLS_CLIENT_POST_AUTH;
         }
@@ -176,6 +182,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t n)
     const httpasm_tls13_client_config *config = &configs[hash & 1];
     uint8_t *memory = memories[hash & 1];
     unsigned mode = (unsigned)(hash >> 1) & 3;              /* 1: a session; 2: with 0-RTT; else none */
+    int named = (int)(hash >> 63);                          /* 4f: a server_name offered (the top bit: the cuts use the low ones) */
     size_t cuts[16];
     size_t k = fuzz_cuts(hash >> 3, n, cuts, 16);
     for (size_t t = 0; t < FUZZ_TIERS; t++) {
@@ -183,9 +190,16 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t n)
         counter = 0;
         calls[t] = 0;
         output_n[t] = 0;
-        FUZZ_CHECK(httpasm_tls13_client_init(&connection, config, memory, config->memory, mode == 1 || mode == 2 ? session : NULL,
-                                             mode == 1 || mode == 2 ? sizeof session : 0, mode == 2 ? HTTPASM_TLS_RESUME_EARLY_DATA : 0) == 0,
-                   "init");
+        httpasm_tls13_client_options options = {
+            .session = mode == 1 || mode == 2 ? session : NULL,
+            .session_length = mode == 1 || mode == 2 ? sizeof session : 0,
+            .flags = mode == 2 ? HTTPASM_TLS_RESUME_EARLY_DATA : 0,
+        };
+        if (named && mode == 0) {                       /* (4f: a session is bound to no name) */
+            options.server_name = "fuzz.example";
+            options.server_name_length = 12;
+        }
+        FUZZ_CHECK(httpasm_tls13_client_init(&connection, config, memory, config->memory, &options) == 0, "init");
         if (mode == 2)
             FUZZ_CHECK(httpasm_tls13_send(&connection, (const uint8_t *)"early", 5) == 5, "the early data");
         take(t);                                            /* the ClientHello (and its 0-RTT) */

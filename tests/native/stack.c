@@ -505,6 +505,116 @@ static int prepare_tls(void)
     return 0;
 }
 
+/* 4f's server path: the hello of prepare_tls with server_name ("stack.example") and ALPN (h2,
+ * http/1.1) first in its block, to a configuration whose SNI callback switches to a second one
+ * (the same key, protocols http/1.1 then h2, a key log): the engine's callback calls (the SNI
+ * callback's and every key log line's frames above the server's message frame), the protocol's
+ * choice and the names' hashing, under the same X25519MLKEM768 exchange and Ed25519 signature. */
+static httpasm_tls13_server_config tls_names_config, tls_names_target;
+static uint8_t tls_names_certificate[400], tls_names_target_certificate[400], tls_names_record[1400];
+static size_t tls_names_record_n;
+static const uint8_t tls_names_alpn[] = { 2, 'h', '2', 8, 'h', 't', 't', 'p', '/', '1', '.', '1' };
+static const uint8_t tls_names_target_alpn[] = { 8, 'h', 't', 't', 'p', '/', '1', '.', '1', 2, 'h', '2' };
+static int tls_names_switched;
+static volatile uint64_t tls_names_logged;
+
+/* tls_names_sni: the SNI callback: the name must be the hello's; the connection switches to the
+ * target configuration. Returns 0 (go on). */
+static int tls_names_sni(void *context, const uint8_t *name, size_t length, const httpasm_tls13_server_config **config)
+{
+    (void)context;
+    if (length == 13 && memcmp(name, "stack.example", 13) == 0) {
+        *config = &tls_names_target;
+        tls_names_switched++;
+    }
+    return 0;
+}
+
+/* tls_names_keylog: the key log: each secret's octets summed (so the line is read), counted. */
+static void tls_names_keylog(void *context, const char *label, const uint8_t random[32], const uint8_t *secret, size_t length)
+{
+    (void)context;
+    uint64_t sum = (uint8_t)label[0] + random[0];
+    for (size_t i = 0; i < length; i++)
+        sum += secret[i];
+    tls_names_logged += sum | 1;
+}
+
+/* run_tls13_server_names: a connection started on the SNI configuration, the hello received, the
+ * output copied out (result: receive's answer, -2 when the start was refused), wiped. */
+static void run_tls13_server_names(void)
+{
+    httpasm_tls13_event e;
+    const uint8_t *queued;
+    tls_counter = 0;
+    if (httpasm_tls13_server_init(&tls_connection, &tls_names_config, tls_memory, tls_names_config.memory) != 0) {
+        result = -2;
+        out_n = 0;
+        return;
+    }
+    result = httpasm_tls13_receive(&tls_connection, tls_names_record, tls_names_record_n, &e);
+    out_n = httpasm_tls13_output(&tls_connection, &queued);
+    if (out_n > sizeof out)
+        out_n = sizeof out;
+    memcpy(out, queued, out_n);
+    httpasm_tls13_wipe(&tls_connection);
+}
+
+/* prepare_tls_names: the two configurations and the hello (prepare_tls's record with server_name
+ * and ALPN put first in its block), and a reference run, which must switch, choose http/1.1 (the
+ * target's first: the hello offers both) and log. Runs after prepare_tls (its key loaded and its
+ * record built). Returns 0, or 1 with the reason printed. */
+static int prepare_tls_names(void)
+{
+    const uint8_t *chain[1] = { tls_cert_der };
+    size_t lengths[1] = { sizeof tls_cert_der };
+    tls_names_config.key = &tls_key;
+    tls_names_config.random = tls_draw;
+    tls_names_config.sni = tls_names_sni;
+    tls_names_config.alpn = tls_names_alpn;
+    tls_names_config.alpn_length = sizeof tls_names_alpn;
+    tls_names_target.key = &tls_key;
+    tls_names_target.random = tls_draw;
+    tls_names_target.alpn = tls_names_target_alpn;
+    tls_names_target.alpn_length = sizeof tls_names_target_alpn;
+    tls_names_target.keylog = tls_names_keylog;
+    if (httpasm_tls13_server_config_init(&tls_names_config, chain, lengths, 1, tls_names_certificate, sizeof tls_names_certificate) != 0
+        || httpasm_tls13_server_config_init(&tls_names_target, chain, lengths, 1, tls_names_target_certificate,
+                                            sizeof tls_names_target_certificate) != 0
+        || tls_names_config.memory > sizeof tls_memory) {
+        fprintf(stderr, "stack: the TLS names configurations were refused\n");
+        return 1;
+    }
+
+    /* the hello: prepare_tls's record, server_name and ALPN put first in its extensions */
+    static const uint8_t names[] = {
+        0, 0, 0, 18, 0, 16, 0, 0, 13, 's', 't', 'a', 'c', 'k', '.', 'e', 'x', 'a', 'm', 'p', 'l', 'e',
+        0, 16, 0, 14, 0, 12, 2, 'h', '2', 8, 'h', 't', 't', 'p', '/', '1', '.', '1',
+    };
+    size_t extensions_at = 5 + 4 + 2 + 32 + 1 + 4 + 2;      /* the record's extensions' length */
+    if (tls_record_n + sizeof names > sizeof tls_names_record)
+        return 1;
+    memcpy(tls_names_record, tls_record, extensions_at + 2);
+    memcpy(tls_names_record + extensions_at + 2, names, sizeof names);
+    memcpy(tls_names_record + extensions_at + 2 + sizeof names, tls_record + extensions_at + 2, tls_record_n - extensions_at - 2);
+    tls_names_record_n = tls_record_n + sizeof names;
+    size_t block = (size_t)((tls_names_record[extensions_at] << 8) | tls_names_record[extensions_at + 1]) + sizeof names;
+    put_u16(tls_names_record + extensions_at, block);
+    size_t body = tls_names_record_n - 5 - 4;
+    tls_names_record[6] = (uint8_t)(body >> 16), tls_names_record[7] = (uint8_t)(body >> 8), tls_names_record[8] = (uint8_t)body;
+    put_u16(tls_names_record + 3, body + 4);
+
+    tls_names_switched = 0;
+    tls_names_logged = 0;
+    run_tls13_server_names();
+    if (result != (long)tls_names_record_n || out_n < 1200 || tls_names_switched != 1 || tls_names_logged == 0) {
+        fprintf(stderr, "stack: the TLS names server refused its hello (%ld, %zu octets out, switched %d)\n", result, out_n,
+                tls_names_switched);
+        return 1;
+    }
+    return 0;
+}
+
 /* TLS 1.3's client engine (tls/client.asm, tls/engine.asm, tls/kex.asm, tls/sign.asm; M2 step
  * 4d): the library's default client (its 13 groups, X25519MLKEM768's and x25519's shares) with
  * the server's Ed25519 key and certificate as its own, for client authentication. Two calls:
@@ -530,7 +640,7 @@ static void run_tls13_client_hello(void)
 {
     const uint8_t *queued;
     tls_counter = 0;                            /* the same draws at every run: the same hello */
-    result = httpasm_tls13_client_init(&tls_client, &tls_client_config, tls_client_memory, tls_client_config.memory, NULL, 0, 0);
+    result = httpasm_tls13_client_init(&tls_client, &tls_client_config, tls_client_memory, tls_client_config.memory, NULL);
     out_n = httpasm_tls13_output(&tls_client, &queued);
     if (out_n > sizeof out)
         out_n = sizeof out;
@@ -549,7 +659,7 @@ static void run_tls13_client_flight(void)
     const uint8_t *queued;
     tls_counter = 0;
     out_n = 0;
-    if (httpasm_tls13_client_init(&tls_client, &tls_client_config, tls_client_memory, tls_client_config.memory, NULL, 0, 0) != 0) {
+    if (httpasm_tls13_client_init(&tls_client, &tls_client_config, tls_client_memory, tls_client_config.memory, NULL) != 0) {
         result = -2;
         return;
     }
@@ -789,7 +899,9 @@ static void run_tls13_client_resume_hello(void)
     const uint8_t *queued;
     tls_counter = 0;
     result = httpasm_tls13_client_init(&tls_client, &tls_resume_client_config, tls_resume_client_memory,
-                                       tls_resume_client_config.memory, tls_session, tls_session_n, HTTPASM_TLS_RESUME_EARLY_DATA);
+                                       tls_resume_client_config.memory,
+                                       &(httpasm_tls13_client_options){ .session = tls_session, .session_length = tls_session_n,
+                                                                        .flags = HTTPASM_TLS_RESUME_EARLY_DATA });
     if (result == 0 && httpasm_tls13_send(&tls_client, tls_early, sizeof tls_early) != (int64_t)sizeof tls_early)
         result = -5;
     out_n = httpasm_tls13_output(&tls_client, &queued);
@@ -810,7 +922,9 @@ static void run_tls13_client_resume_flight(void)
     tls_counter = 0;
     out_n = 0;
     if (httpasm_tls13_client_init(&tls_client, &tls_resume_client_config, tls_resume_client_memory,
-                                  tls_resume_client_config.memory, tls_session, tls_session_n, HTTPASM_TLS_RESUME_EARLY_DATA) != 0
+                                  tls_resume_client_config.memory,
+                                  &(httpasm_tls13_client_options){ .session = tls_session, .session_length = tls_session_n,
+                                                                   .flags = HTTPASM_TLS_RESUME_EARLY_DATA }) != 0
         || httpasm_tls13_send(&tls_client, tls_early, sizeof tls_early) != (int64_t)sizeof tls_early) {
         result = -2;
         return;
@@ -888,7 +1002,7 @@ static int prepare_tls_resume(void)
     unsigned kinds = 0;
     tls_counter = 0;
     if (httpasm_tls13_client_init(&client, &tls_resume_client_config, tls_resume_client_memory,
-                                  tls_resume_client_config.memory, NULL, 0, 0) != 0
+                                  tls_resume_client_config.memory, NULL) != 0
         || (tls_full_hello_n = tls_take(&client, tls_full_hello, sizeof tls_full_hello)) == 0) {
         fprintf(stderr, "stack: the TLS resumption client did not start\n");
         return 1;
@@ -922,7 +1036,9 @@ static int prepare_tls_resume(void)
     /* the resumption with 0-RTT: the client's first flight, the server's answer, the rest */
     tls_counter = 0;
     if (httpasm_tls13_client_init(&client, &tls_resume_client_config, tls_resume_client_memory,
-                                  tls_resume_client_config.memory, tls_session, tls_session_n, HTTPASM_TLS_RESUME_EARLY_DATA) != 0
+                                  tls_resume_client_config.memory,
+                                  &(httpasm_tls13_client_options){ .session = tls_session, .session_length = tls_session_n,
+                                                                   .flags = HTTPASM_TLS_RESUME_EARLY_DATA }) != 0
         || httpasm_tls13_send(&client, tls_early, sizeof tls_early) != (int64_t)sizeof tls_early
         || (tls_resume_first_n = tls_take(&client, tls_resume_first, sizeof tls_resume_first)) == 0) {
         fprintf(stderr, "stack: the TLS resumption's client did not offer its session\n");
@@ -1005,6 +1121,7 @@ static const stack_call calls[] = {
     { "tls_extensions_read", run_tls_extensions_read }, { "tls13_hello_read (key_share)", run_tls13_hello_read },
     { "tls13_certificate_read", run_tls13_certificate_read },
     { "tls13 server: a ClientHello through the flight (X25519MLKEM768, Ed25519)", run_tls13_server_hello },
+    { "tls13 server: a hello naming a server and protocols (the SNI callback's switch, ALPN, the key log)", run_tls13_server_names },
     { "tls13 client: init, its ClientHello (X25519MLKEM768's and x25519's shares)", run_tls13_client_hello },
     { "tls13 client: a server's flight through its own (ML-KEM-768, Ed25519 verify and sign)", run_tls13_client_flight },
     { "tls13 server: the client's Finished through its tickets (HMAC-SHA256, ChaCha20-Poly1305 sealing)", run_tls13_server_tickets },
@@ -1408,7 +1525,8 @@ static int prepare(void)
         fprintf(stderr, "stack: FFDHE refused its own exponent\n");
         return 1;
     }
-    if (prepare_tls() != 0 || prepare_tls_client() != 0)   /* (after prepare_tls: they use the key it loads) */
+    if (prepare_tls() != 0 || prepare_tls_client() != 0 || prepare_tls_names() != 0)   /* (after prepare_tls: they use
+                                                                                           the key it loads) */
         return 1;
     return prepare_tls_resume();
 }

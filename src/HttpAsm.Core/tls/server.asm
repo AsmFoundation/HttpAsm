@@ -21,15 +21,23 @@
 ;     (illegal_parameter for each);
 ;   - PSKs offered before 4e are passed over (a full handshake) and early data is skipped
 ;     (tls/engine.asm, TF_SKIP_EARLY); a client's legacy_session_id is echoed, and when it is not
-;     empty one change_cipher_spec follows our first handshake message (Appendix E.4).
+;     empty one change_cipher_spec follows our first handshake message (Appendix E.4);
+;   - the server name (4f, RFC 6066 3): the first hello's host_name (255 octets at most, no NUL
+;     octet: illegal_parameter) kept for httpasm_tls13_server_name and handed to the
+;     configuration's SNI callback, which may switch the connection to another configuration
+;     (held to the connection's spans) or end the handshake with an alert of its choosing; a
+;     second hello names the same (illegal_parameter);
+;   - the protocol (4f, RFC 7301 3.2): the configuration's first protocol the client offers (none
+;     in common: no_application_protocol), chosen again from a second hello; none when either
+;     side lists none.
 ;
 ; What our messages carry: the ServerHello, key_share then supported_versions (RFC 8448's
 ; server's order); the HelloRetryRequest, the same with key_share's selected_group (no cookie:
 ; the server keeps its state); EncryptedExtensions, supported_groups (the configuration's list:
 ; 4.3.7's SHOULD, sent always, as RFC 8448's server does), record_size_limit when the client sent
 ; one (2^14 + 1: we take whole records, and the client's own limit then bounds every record we
-; protect, RFC 8449), server_name empty when the client named one (RFC 6066's acknowledgment;
-; choosing among names is 4f's).
+; protect, RFC 8449), server_name empty when the client named one (RFC 6066's acknowledgment),
+; the protocol chosen (4f).
 ;
 ; Constant time: the secrets go through the key schedule, the exchange and the signer, constant
 ; time in them; the Finished check is an OR of XORs over the whole MAC with only its verdict
@@ -68,6 +76,10 @@ extern ha_tls_ticket_open
 extern ha_tls_tickets_send
 extern httpasm_tls13_binder
 extern httpasm_tls13_replay_check
+extern ha_tls_alpn_choose                   ; (4f: tls/names.asm)
+extern ha_tls_keylog                        ; (4f: tls/keylog.asm)
+extern ha_tls_name_hash
+extern ha_tls_alpn_hash
 
 ; The frame (rbp-based: the local subroutines below are leaves but .put, which realigns)
 SV_HELLO        equ 0                               ; the ClientHello read (httpasm_tls13_hello)
@@ -80,8 +92,9 @@ SV_DERIVED      equ SV_EARLY + 48                   ; Derive-Secret(., "derived"
 SV_SERVER_HS    equ SV_DERIVED + 48                 ; server_handshake_traffic_secret
 SV_VERIFY       equ SV_SERVER_HS + 48               ; a Finished's verify_data
 SV_MESSAGE      equ SV_VERIFY + 48                  ; a short message built: the HelloRetryRequest
-                                                    ; (88 at most), EE (54), CV's header, Finished
-SV_SHARE        equ SV_MESSAGE + 128                ; the client's share taken: its key_exchange
+                                                    ; (88 at most), EE (325 at most with 4f's
+                                                    ; ALPN), CV's header, Finished
+SV_SHARE        equ SV_MESSAGE + 512                ; the client's share taken: its key_exchange
 SV_SHARE_LENGTH equ SV_SHARE + 8
 SV_RANK         equ SV_SHARE_LENGTH + 8             ; its group's place in our order (16: none)
 SV_SH           equ SV_RANK + 8                     ; the ServerHello's first octet, in the output
@@ -109,7 +122,8 @@ SV_INDEX        equ SV_AGE + 8                      ; the identity's place in th
 SV_PSK          equ SV_SIGNATURE + 1024             ; the identity taken: its index (-1: none)
 SV_KEY_SHARE    equ SV_PSK + 8                      ; the ServerHello's key_share base (past a
                                                     ; pre_shared_key extension when there is one)
-SV_FRAME        equ (SV_KEY_SHARE + 8 + 15) / 16 * 16   ; (five pushes + this: aligned)
+SV_CONFIG       equ SV_KEY_SHARE + 8                ; (4f) the SNI callback's configuration
+SV_FRAME        equ (SV_CONFIG + 8 + 15) / 16 * 16  ; (five pushes + this: aligned)
     times -(SV_INDEX + 8 > SV_SIGNATURE + 1024) db 0
     times -(SV_FRAME > 4032) db 0                   ; (one subtraction takes it: HA_STACK_DOWN's rule)
 SV_SH_FIXED     equ HTTPASM_TLS_RECORD_HEADER + 4 + 2 + 32 + 1 + 32 + 2 + 1 + 2 + 8 + 6 + 6 + 6
@@ -155,7 +169,9 @@ section .text
 ;   output_min than the flight needs is not caught (nothing here can measure a flight): the
 ;   engine's own room checks then fail the handshake with internal_error, inside the spans. A
 ;   connection started without the peer-chain span never asks for a certificate, whatever the
-;   flags say later (tls/server.asm's flight).
+;   flags say later (tls/server.asm's flight); a configuration with an SNI callback (4f) gets
+;   the span whatever its flags, since the one it switches to may ask (that one is held to the
+;   spans when the switch is made: .sni_switch).
 ; -----------------------------------------------------------------------------
 global httpasm_tls13_server_init:function (httpasm_tls13_server_init.end - httpasm_tls13_server_init)
 align 16
@@ -174,7 +190,11 @@ httpasm_tls13_server_init:
     mov     r8d, [rsi + httpasm_tls13_server_config.max_message]
     xor     r9d, r9d                        ; the peer-chain span: none without client authentication
     test    dword [rsi + httpasm_tls13_server_config.flags], HTTPASM_TLS_CLIENT_AUTH_REQUEST | HTTPASM_TLS_CLIENT_AUTH_REQUIRE
-    jz      .spans
+    jnz     .peer_span
+    cmp     qword [rsi + httpasm_tls13_server_config.sni], 0
+    je      .spans                          ; (4f: a configuration the SNI callback switches to
+                                            ; may ask for a certificate: the span is kept for it)
+.peer_span:
     mov     r9, r8                          ; a Certificate message's most: max_message
 .spans:
     lea     r10, [r8 + r9]                  ; (two uint32s: no carry)
@@ -368,10 +388,33 @@ ha_tls_server_message:
     cmova   eax, ecx
 .limited:
     mov     [rbx + httpasm_tls13_connection.peer_limit], ax
+    ; ---- the server name (RFC 6066 3; 4f): a first hello's kept (httpasm_tls13_server_name) and
+    ; given to the SNI callback, which may switch the configuration; a second's held to the
+    ; first's (.second)
+    call    .server_name_read               ; -> rsi = the host_name, edx = its octets (0: none)
+    test    eax, eax
+    jnz     .answer
     cmp     dword [rbx + httpasm_tls13_connection.state], TS_WAIT_CH2
     je      .second
+    mov     [rbx + httpasm_tls13_connection.server_name], dl
+    lea     rdi, [rbx + httpasm_tls13_connection.server_name + 1]
+    mov     ecx, edx
+    rep     movsb
+    lea     rdi, [rbx + httpasm_tls13_connection.name_hash]  ; (what tickets bind: tls/names.asm)
+    lea     rsi, [rbx + httpasm_tls13_connection.server_name + 1]
+    movzx   edx, byte [rbx + httpasm_tls13_connection.server_name]
+    call    ha_tls_name_hash
+    ; the client random, kept for the key log (RFC 9850: each line names its connection by it)
+    mov     rsi, [rbp + SV_HELLO + httpasm_tls13_hello.random]
+    lea     rdi, [rbx + httpasm_tls13_connection.client_random]
+    mov     ecx, 32
+    rep     movsb
+    call    .sni
+    test    eax, eax
+    jnz     .answer
 
-    ; ---- the first ClientHello: the suite, by our order among the client's
+    ; ---- the first ClientHello: the suite, by our order among the client's (the configuration
+    ; the SNI callback chose from here on)
     mov     r8, [rbx + httpasm_tls13_connection.config]
     xor     r9d, r9d
 .suite_next:
@@ -417,7 +460,14 @@ ha_tls_server_message:
 
 .second:
     ; ---- the second ClientHello (4.2.2): what the retry asked for changed, and nothing else:
-    ; the same legacy_session_id
+    ; the same server_name (4f: the configuration was chosen by the first's; rsi, edx from
+    ; .server_name_read), the same legacy_session_id
+    movzx   ecx, byte [rbx + httpasm_tls13_connection.server_name]
+    cmp     edx, ecx
+    jne     .illegal
+    lea     rdi, [rbx + httpasm_tls13_connection.server_name + 1]
+    repe    cmpsb                           ; (no octets: ZF still the length compare's)
+    jne     .illegal
     movzx   ecx, byte [rbp + SV_HELLO + httpasm_tls13_hello.session_id_length]
     cmp     cl, [rbx + httpasm_tls13_connection.session_id_length]
     jne     .illegal
@@ -436,6 +486,30 @@ ha_tls_server_message:
     jc      .illegal
 
 .negotiate:
+    ; ---- the protocol (RFC 7301 3.2; 4f), chosen from each hello (a second's choice is the one
+    ; that stands: it is the hello the ServerHello answers), before .psk, whose 0-RTT check
+    ; compares it with the ticket's: our first the client offers; none in common,
+    ; no_application_protocol; no list of ours, or none from the client, no protocol
+    mov     qword [rbx + httpasm_tls13_connection.alpn], 0
+    bt      qword [rbp + SV_PRESENT], HTTPASM_TLS_EXT_ALPN
+    jnc     .alpn_chosen
+    mov     rax, [rbx + httpasm_tls13_connection.config]
+    mov     rdi, [rax + httpasm_tls13_server_config.alpn]
+    test    rdi, rdi
+    jz      .alpn_chosen                    ; (we offer none: the client's list is passed over)
+    mov     esi, [rax + httpasm_tls13_server_config.alpn_length]
+    mov     rdx, [rbp + SV_DATA + HTTPASM_TLS_EXT_ALPN * 8]
+    movzx   ecx, word [rdx]
+    xchg    cl, ch                          ; ProtocolNameList's octets (the reader's check: whole)
+    add     rdx, 2
+    call    ha_tls_alpn_choose
+    test    rax, rax
+    jz      .no_protocol
+    mov     [rbx + httpasm_tls13_connection.alpn], rax
+.alpn_chosen:
+    lea     rdi, [rbx + httpasm_tls13_connection.alpn_hash] ; (0-RTT's binding; zeros for none)
+    mov     rsi, [rbx + httpasm_tls13_connection.alpn]
+    call    ha_tls_alpn_hash
     ; ---- the signature scheme: the client's order among the key's (4.3.3). Required without a
     ; PSK (9.2); when the hello offers one this server might take (4e), its absence or a list
     ; with nothing in common waits for .psk's verdict (the scheme 0 meanwhile), refused only if
@@ -599,6 +673,9 @@ ha_tls_server_message:
     lea     r8, [rbp + SV_HASH]
     lea     r9, [rbp + SV_VERIFY]           ; (free until the Finished: the early secret's slot)
     call    httpasm_tls13_derive_secret
+    mov     esi, KL_EARLY                   ; (4f: the key log, when one is installed; RFC 9850
+    lea     rdx, [rbp + SV_VERIFY]          ; 2.1: a server logs it only when it takes 0-RTT)
+    call    ha_tls_keylog
 .resumption:
     ; ---- a full handshake needs the scheme .negotiate may have left open (4e); then the
     ; tickets this connection will owe (4.7.1, RFC 9149)
@@ -831,6 +908,12 @@ ha_tls_server_message:
     lea     rdx, [rel sv_s_hs]
     lea     r9, [rbp + SV_SERVER_HS]
     call    .derive
+    mov     esi, KL_CLIENT_HS               ; (4f: the key log)
+    lea     rdx, [rbx + httpasm_tls13_connection.client_handshake]
+    call    ha_tls_keylog
+    mov     esi, KL_SERVER_HS
+    lea     rdx, [rbp + SV_SERVER_HS]
+    call    ha_tls_keylog
     lea     rsi, [rbx + httpasm_tls13_connection.client_handshake]
     test    dword [rbx + httpasm_tls13_connection.flags], TF_EARLY_ACCEPTED
     jz      .read_set
@@ -957,6 +1040,7 @@ ha_tls_server_message:
     mov     ecx, 10
     lea     r9, [rbx + httpasm_tls13_connection.exporter]
     call    .derive_n
+    call    .keylog_application             ; (4f: the key log)
     lea     rsi, [rbx + httpasm_tls13_connection.server_secret]
     call    ha_tls_set_write                ; our application data may go now (0.5-RTT)
     or      dword [rbx + httpasm_tls13_connection.flags], TF_SENT_FINISHED
@@ -1194,6 +1278,9 @@ ha_tls_server_message:
 .decrypt_error:
     mov     eax, -HTTPASM_TLS_ALERT_DECRYPT_ERROR
     jmp     .answer
+.no_protocol:
+    mov     eax, -HTTPASM_TLS_ALERT_NO_APPLICATION_PROTOCOL ; (RFC 7301 3.2: SHALL)
+    jmp     .answer
 .certificate_required:
     mov     eax, -HTTPASM_TLS_ALERT_CERTIFICATE_REQUIRED
     jmp     .answer
@@ -1299,6 +1386,142 @@ ha_tls_server_message:
     clc
     ret
 
+; .server_name_read: the hello's server_name (RFC 6066 3; 4f) -> eax = 0 with rsi = its
+; host_name and edx = its octets (0, rsi then undefined, when the hello names none); or eax =
+; -illegal_parameter for a name over HTTPASM_TLS_HOST_NAME_MAX octets (no DNS name is: they end at
+; 253) or holding a NUL octet (no DNS name does, and a callback reading the name as a C string
+; would read a shorter one than the ticket binding and the SNI choice judged; BoringSSL refuses
+; it too). The extension's reader checked the syntax: exactly one entry, a host_name (type 0) of
+; one octet at least. A leaf: clobbers rax, rcx, rdx, rsi.
+.server_name_read:
+    xor     eax, eax
+    xor     edx, edx
+    bt      qword [rbp + SV_PRESENT], HTTPASM_TLS_EXT_SERVER_NAME
+    jnc     .name_none
+    mov     rsi, [rbp + SV_DATA + HTTPASM_TLS_EXT_SERVER_NAME * 8]
+    movzx   edx, word [rsi + 3]             ; after the list's length and the entry's type
+    xchg    dl, dh                          ; HostName's octets
+    add     rsi, 5
+    cmp     edx, HTTPASM_TLS_HOST_NAME_MAX
+    ja      .name_bad
+    xor     ecx, ecx
+.name_octet:
+    cmp     byte [rsi + rcx], 0
+    je      .name_bad
+    inc     ecx
+    cmp     ecx, edx
+    jb      .name_octet
+.name_none:
+    ret
+.name_bad:
+    mov     eax, -HTTPASM_TLS_ALERT_ILLEGAL_PARAMETER
+    ret
+
+; .sni: the first hello's server_name in .server_name: the configuration's SNI callback (4f) asked
+; which configuration serves it - sni(context, name, length, &config), name NULL and length 0 when
+; the hello named none (RFC 9846 9.2: a server that requires a name answers missing_extension) -
+; answering 0 to go on with *config (left as it was, or another configuration the connection
+; switches to: .sni_switch), or an alert to end the handshake with (1 to 255: RFC 6066 3's
+; unrecognized_name for a name it does not serve, 3's first way; its second, going on with a
+; default configuration, is a 0). No callback: every name goes on with this configuration. ->
+; eax = 0, or minus an alert (internal_error for an answer out of range, or a configuration that
+; cannot serve this connection). Called from the body (rsp 8 below 16-aligned: realigned for the
+; call); keeps the callee-saved registers (the callback is C's: it keeps them too).
+.sni:
+    sub     rsp, 8
+    mov     rax, [rbx + httpasm_tls13_connection.config]
+    mov     r8, [rax + httpasm_tls13_server_config.sni]
+    test    r8, r8
+    jz      .sni_kept
+    mov     [rbp + SV_CONFIG], rax
+    mov     rdi, [rax + httpasm_tls13_server_config.sni_context]
+    xor     esi, esi                        ; (no name: NULL and 0)
+    movzx   edx, byte [rbx + httpasm_tls13_connection.server_name]
+    test    edx, edx
+    jz      .sni_call
+    lea     rsi, [rbx + httpasm_tls13_connection.server_name + 1]
+.sni_call:
+    lea     rcx, [rbp + SV_CONFIG]
+    call    r8
+    test    eax, eax
+    jnz     .sni_refused
+    mov     rsi, [rbp + SV_CONFIG]
+    cmp     rsi, [rbx + httpasm_tls13_connection.config]
+    je      .sni_kept
+    call    .sni_switch
+    jmp     .sni_done
+.sni_refused:
+    cmp     eax, 255
+    ja      .sni_internal                   ; (unsigned: a negative answer too) not an alert
+    neg     eax                             ; the caller's alert
+    jmp     .sni_done
+.sni_internal:
+    mov     eax, -HTTPASM_TLS_ALERT_INTERNAL_ERROR
+    jmp     .sni_done
+.sni_kept:
+    xor     eax, eax
+.sni_done:
+    add     rsp, 8
+    ret
+
+; .sni_switch: rsi = the configuration the SNI callback chose (4f): the connection switches to it
+; when it can serve the connection in the memory server_init split by the first configuration -
+; one httpasm_tls13_server_config_init filled (its memory set), its lists within the arrays (1 to
+; 16 groups, 1 to 4 suites), its max_message within the reassembly span, with client
+; authentication a peer-chain span its max_message fits, its output_min within the output span -
+; -> eax = 0 (switched), or -internal_error (the caller sized the connection for a smaller
+; configuration, or handed back one it never initialized: nothing switches, the handshake ends).
+; Nothing is queued yet at the first hello, so no span moves. A leaf: clobbers rax, rcx.
+.sni_switch:
+    mov     eax, -HTTPASM_TLS_ALERT_INTERNAL_ERROR
+    test    rsi, rsi
+    jz      .switch_done
+    cmp     qword [rsi + httpasm_tls13_server_config.memory], 0
+    je      .switch_done                    ; never initialized
+    mov     ecx, [rsi + httpasm_tls13_server_config.group_count]
+    dec     ecx
+    cmp     ecx, HTTPASM_TLS_GROUPS_MAX - 1
+    ja      .switch_done
+    mov     ecx, [rsi + httpasm_tls13_server_config.suite_count]
+    dec     ecx
+    cmp     ecx, 4 - 1
+    ja      .switch_done
+    mov     ecx, [rsi + httpasm_tls13_server_config.max_message]
+    cmp     rcx, [rbx + httpasm_tls13_connection.message_capacity]
+    ja      .switch_done
+    test    dword [rsi + httpasm_tls13_server_config.flags], HTTPASM_TLS_CLIENT_AUTH_REQUEST | HTTPASM_TLS_CLIENT_AUTH_REQUIRE
+    jz      .switch_output
+    cmp     qword [rbx + httpasm_tls13_connection.peer], 0
+    je      .switch_done                    ; (a span the first configuration did not have)
+    cmp     rcx, [rbx + httpasm_tls13_connection.peer_capacity]
+    ja      .switch_done
+.switch_output:
+    mov     rcx, [rsi + httpasm_tls13_server_config.output_min]
+    cmp     rcx, [rbx + httpasm_tls13_connection.output_capacity]
+    ja      .switch_done
+    mov     [rbx + httpasm_tls13_connection.config], rsi
+    xor     eax, eax
+.switch_done:
+    ret
+
+; .keylog_application: the application traffic secrets and the exporter secret, just made, to the
+; key log (4f, RFC 9850 2.1: CLIENT_TRAFFIC_SECRET_0, SERVER_TRAFFIC_SECRET_0, EXPORTER_SECRET).
+; Called from the body (rsp 8 below 16-aligned: realigned for its calls); clobbers the caller-saved
+; registers.
+.keylog_application:
+    sub     rsp, 8
+    mov     esi, KL_CLIENT_AP
+    lea     rdx, [rbx + httpasm_tls13_connection.client_secret]
+    call    ha_tls_keylog
+    mov     esi, KL_SERVER_AP
+    lea     rdx, [rbx + httpasm_tls13_connection.server_secret]
+    call    ha_tls_keylog
+    mov     esi, KL_EXPORTER
+    lea     rdx, [rbx + httpasm_tls13_connection.exporter]
+    call    ha_tls_keylog
+    add     rsp, 8
+    ret
+
 ; .psk_possible: CF set when the hello offers a PSK (pre_shared_key) that this server could take
 ; (4e: ticket keys or a store, a clock, and psk_dhe_ke among the client's modes, the one mode we
 ; take); clear otherwise. A leaf: clobbers rax, rcx, rdx, rsi.
@@ -1381,7 +1604,8 @@ ha_tls_server_message:
 ; .psk: the hello at r12/r13 (its extensions in the frame), the transcript as it stands before
 ; the hello joins it: the PSK the hello offers, judged (4.3.11, 4e). When .psk_possible, its
 ; identities are walked in order and the first that is ours is taken - opened (tls/ticket.asm's
-; ha_tls_ticket_open, or the caller's ticket_take), of the suite's hash, unexpired by our clock,
+; ha_tls_ticket_open, or the caller's ticket_take), of the suite's hash, issued under this
+; hello's server_name (4f: RFC 6066 3), unexpired by our clock, within its chain's seven days,
 ; and with a client certificate behind it when the configuration requires one; the others are
 ; passed over unopened past that (4.3.11: unknown PSKs SHOULD be ignored, and only one binder is
 ; checked). Its binder is computed over the transcript and the hello cut before the binders
@@ -1457,6 +1681,14 @@ ha_tls_server_message:
 .psk_hash:
     movzx   eax, byte [rbx + httpasm_tls13_connection.hash]
     cmp     eax, ecx
+    jne     .psk_skip
+    ; issued under this hello's server_name (4f, RFC 6066 3: a server MUST NOT resume a session
+    ; under another name; a name's case does not count, a hello without a name matches only a
+    ; ticket issued without one)
+    lea     rsi, [rbp + SV_TICKET + httpasm_tls13_ticket_state.server_name]
+    lea     rdi, [rbx + httpasm_tls13_connection.name_hash]
+    mov     ecx, 32
+    repe    cmpsb
     jne     .psk_skip
     ; unexpired by our clock: issued no more than its lifetime ago (a creation time ahead of
     ; our clock - another server's skew - counts as just issued)
@@ -1592,12 +1824,13 @@ ha_tls_server_message:
 ; SV_WALK the client's binder, validated): 0-RTT accepted - TF_EARLY_ACCEPTED, TF_SKIP_EARLY
 ; cleared, .early_limit the lesser of the ticket's allowance and ours - when everything RFC 9846
 ; 4.3.10 and 8 ask holds: the client offered it in this (first) hello, for its first identity;
-; this configuration allows 0-RTT; the ticket was issued with it, under this very suite (4.3.10:
-; the version, the suite, and from 4f the ALPN); and the hello is fresh and not seen before (the
-; replay filter, keyed by the binder: 8.2, 8.3), or the tickets are the caller's store's, whose
-; single use is its guarantee (8.1). A refusal is quiet: the early data is skipped (4.3.10's
-; first way). Called from .psk (rsp 8 below 16-aligned here: realigned for its call); keeps
-; r12-r15.
+; this configuration allows 0-RTT; the ticket was issued with it, under this very suite and the
+; protocol just chosen (4.3.10: the version, the suite, "the selected ALPN protocol, if any" -
+; 4f: the ticket's hash of it, zeros for none, against .alpn_hash); and the hello is fresh and
+; not seen before (the replay filter, keyed by the binder: 8.2, 8.3), or the tickets are the
+; caller's store's, whose single use is its guarantee (8.1). A refusal is quiet: the early data
+; is skipped (4.3.10's first way). Called from .psk (rsp 8 below 16-aligned here: realigned for
+; its call); keeps r12-r15.
 .early:
     test    dword [rbx + httpasm_tls13_connection.flags], TF_EARLY_OFFERED
     jz      .early_no
@@ -1605,6 +1838,11 @@ ha_tls_server_message:
     jnz     .early_no                       ; (never: a second hello's early_data is refused)
     cmp     qword [rbp + SV_INDEX], 0
     jne     .early_no                       ; the first identity's alone (4.3.10)
+    lea     rsi, [rbp + SV_TICKET + httpasm_tls13_ticket_state.alpn]
+    lea     rdi, [rbx + httpasm_tls13_connection.alpn_hash]
+    mov     ecx, 32
+    repe    cmpsb
+    jne     .early_no                       ; another protocol than the ticket's (or one, or none)
     mov     rax, [rbx + httpasm_tls13_connection.config]
     mov     ecx, [rax + httpasm_tls13_server_config.max_early_data]
     test    ecx, ecx
@@ -1645,8 +1883,13 @@ ha_tls_server_message:
 
 ; .encrypted_extensions: EncryptedExtensions (4.4.1) built at SV_MESSAGE -> rax = its octets:
 ; supported_groups (the configuration's list, 4.3.7), record_size_limit (2^14 + 1) when the
-; client sent one, server_name empty when the client named one, early_data when we take its 0-RTT
-; and ticket_request's count when it asked (4e). A leaf: clobbers rax, rcx, rdx, rsi, rdi.
+; client sent one, server_name empty when the client named one (RFC 6066 3's acknowledgment: the
+; name served its configuration; on a resumption too, as RFC 8448's resumed trace and OpenSSL
+; send it - 6066's "MUST NOT include a server_name extension in the server hello" when resuming
+; was TLS 1.2's ServerHello, and no TLS 1.3 ServerHello carries server_name at all), the protocol
+; chosen (RFC 7301 3.1: one name; 4f), early_data when we take its 0-RTT and ticket_request's
+; count when it asked (4e). 325 octets at most (SV_MESSAGE's room: 16 groups, a name of 255). A
+; leaf: clobbers rax, rcx, rdx, rsi, rdi.
 .encrypted_extensions:
     lea     rdi, [rbp + SV_MESSAGE + 6]     ; past the header and the extensions' length
     mov     word [rdi], 0x0A00              ; supported_groups: 00 0a
@@ -1675,9 +1918,25 @@ ha_tls_server_message:
     add     rdi, 6
 .ee_name:
     bt      qword [rbp + SV_PRESENT], HTTPASM_TLS_EXT_SERVER_NAME
-    jnc     .ee_early
+    jnc     .ee_alpn
     mov     dword [rdi], 0                  ; server_name: 00 00 00 00
     add     rdi, 4
+.ee_alpn:
+    ; the protocol chosen (4f): ProtocolNameList with its one name
+    mov     rsi, [rbx + httpasm_tls13_connection.alpn]
+    test    rsi, rsi
+    jz      .ee_early
+    movzx   ecx, byte [rsi]                 ; the name's octets
+    mov     word [rdi], 0x1000              ; application_layer_protocol_negotiation: 00 10
+    lea     eax, [rcx + 3]
+    xchg    al, ah
+    mov     [rdi + 2], ax                   ; extension_data's octets
+    lea     eax, [rcx + 1]
+    xchg    al, ah
+    mov     [rdi + 4], ax                   ; ProtocolNameList's
+    add     rdi, 6
+    inc     ecx
+    rep     movsb                           ; the name, its length octet first
 .ee_early:
     ; early_data, empty, when we take the client's 0-RTT (4.3.10; 4e), after the others (RFC
     ; 8448's server's order)

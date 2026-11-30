@@ -163,11 +163,14 @@ internal sealed unsafe class TlsServerHarness : IDisposable
     /// keys or store, the replay filter, the lifetime, max_early_data, the ticket counts), as a
     /// caller fills its configuration before initializing it; init judges them. Null: nothing
     /// more.</param>
+    /// <param name="memoryLength">The memory given to server_init (0: config->memory as init
+    /// measured it). 4f: a server whose SNI callback switches to a larger configuration gives its
+    /// connections the larger one's memory.</param>
     /// <exception cref="InvalidOperationException">The key does not load, or the configuration
     /// is accepted but the connection does not start.</exception>
     public TlsServerHarness(byte[] keyFile, IReadOnlyList<byte[]> chain, RandomScript? random = null, ushort[]? groups = null,
         ushort[]? suites = null, uint flags = 0, uint maxMessage = 0, ConfigSetter? beforeStart = null, bool libraryRandom = false,
-        ConfigSetter? configure = null)
+        ConfigSetter? configure = null, nuint memoryLength = 0)
     {
         Random = random ?? new RandomScript();
         source = GCHandle.Alloc(Random);
@@ -238,7 +241,7 @@ internal sealed unsafe class TlsServerHarness : IDisposable
 
         // the memory is sized before the change: a changed configuration meets the memory init
         // measured (server_init checks the length against config->memory, which init wrote)
-        nuint size = config->Memory;
+        nuint size = memoryLength != 0 ? memoryLength : config->Memory;
         beforeStart?.Invoke(config);
         memory = (byte*)NativeMemory.AllocZeroed(size);
         started = Native.Tls13ServerInit(connection, config, memory, size) == 0;
@@ -321,6 +324,10 @@ internal sealed unsafe class TlsServerHarness : IDisposable
         return new Received(answer, e, data);
     }
 
+    /// <summary>The configuration itself (4f: another server's SNI callback switches its
+    /// connection to it); valid while this harness lives.</summary>
+    internal TlsServerConfig* ConfigPointer => config;
+
     /// <summary>httpasm_tls13_resumed.</summary>
     /// <returns>Its answer and the leaf hash it wrote (zeros unless the answer is 2).</returns>
     public (int Answer, byte[] Leaf) Resumed()
@@ -330,6 +337,39 @@ internal sealed unsafe class TlsServerHarness : IDisposable
         {
             return (Native.Tls13Resumed(connection, l), leaf);
         }
+    }
+
+    /// <summary>httpasm_tls13_server_name (4f): the server_name the client's hello carried.</summary>
+    /// <returns>It, as ASCII, or null when none.</returns>
+    /// <exception cref="InvalidOperationException">The answer and the pointer disagree.</exception>
+    public string? ServerName() => NameOf(connection, &Native.Tls13ServerName);
+
+    /// <summary>httpasm_tls13_alpn (4f): the protocol this server chose.</summary>
+    /// <returns>It, as ASCII, or null when none.</returns>
+    /// <exception cref="InvalidOperationException">The answer and the pointer disagree.</exception>
+    public string? Alpn() => NameOf(connection, &Native.Tls13Alpn);
+
+    /// <summary>
+    /// One of the name calls (httpasm_tls13_server_name, httpasm_tls13_alpn), asked twice: with a
+    /// NULL out pointer (the answer alone, as the C header allows) and with one; the two answers
+    /// must agree, and the pointer must be NULL exactly when the answer is 0.
+    /// </summary>
+    /// <param name="connection">The connection.</param>
+    /// <param name="call">The call.</param>
+    /// <returns>The name as ASCII, or null when the answer is 0.</returns>
+    /// <exception cref="InvalidOperationException">The two answers differ, or the pointer and the
+    /// answer disagree about there being a name.</exception>
+    internal static string? NameOf(TlsConnection* connection, delegate*<TlsConnection*, byte**, nuint> call)
+    {
+        nuint alone = call(connection, null);
+        byte* name = (byte*)1;                      // (a value the call must overwrite)
+        nuint length = call(connection, &name);
+        if (alone != length || (length == 0) != (name == null))
+        {
+            throw new InvalidOperationException($"answers {alone} and {length}, pointer {(nint)name:x}");
+        }
+
+        return length == 0 ? null : System.Text.Encoding.ASCII.GetString(name, (int)length);
     }
 
     /// <summary>httpasm_tls13_session_save on this server connection (a client's call: the

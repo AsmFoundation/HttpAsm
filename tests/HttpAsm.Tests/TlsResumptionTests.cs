@@ -121,21 +121,22 @@ public sealed unsafe class TlsResumptionTests
     /// associated data, the tag).</summary>
     /// <param name="ticket">The ticket.</param>
     /// <param name="secret">The key's secret.</param>
-    /// <returns>The state's 128 octets.</returns>
+    /// <returns>The state's 192 octets (4f's).</returns>
     internal static byte[] OpenTicket(byte[] ticket, byte[] secret)
     {
         Assert.Equal(TlsEngine.TicketLength, ticket.Length);
+        int size = sizeof(TicketState);
         byte[] info = [.. "httpasm ticket"u8, .. ticket[16..32]];
         byte[] key = HMACSHA256.HashData(secret, info);
-        byte[] state = new byte[128];
+        byte[] state = new byte[size];
         using var aead = new ChaCha20Poly1305(key);
-        aead.Decrypt(new byte[12], ticket[32..160], ticket[160..176], state, ticket[..32]);
+        aead.Decrypt(new byte[12], ticket[32..(32 + size)], ticket[(32 + size)..(48 + size)], state, ticket[..32]);
         return state;
     }
 
     /// <summary>Seals a state into a ticket of the engine's format under a key the test holds
     /// (a forged ticket, or one under a key the server lacks).</summary>
-    /// <param name="state">The state's 128 octets.</param>
+    /// <param name="state">The state's octets (192: 4f's).</param>
     /// <param name="name">The key's name.</param>
     /// <param name="secret">Its secret.</param>
     /// <returns>The ticket.</returns>
@@ -144,7 +145,7 @@ public sealed unsafe class TlsResumptionTests
         byte[] salt = RandomNumberGenerator.GetBytes(16);
         byte[] info = [.. "httpasm ticket"u8, .. salt];
         byte[] key = HMACSHA256.HashData(secret, info);
-        byte[] sealedState = new byte[128], tag = new byte[16];
+        byte[] sealedState = new byte[state.Length], tag = new byte[16];
         using var aead = new ChaCha20Poly1305(key);
         byte[] associated = [.. name, .. salt];
         aead.Encrypt(new byte[12], state, sealedState, tag, associated);
@@ -164,9 +165,10 @@ public sealed unsafe class TlsResumptionTests
 
     /// <summary>
     /// A full handshake in each suite leaves the client two sessions (the server's default): each
-    /// a header of 122 octets (version 1, no 0-RTT, the suite, a lifetime of 7,200 s, the client's
-    /// clock as it came, a PSK of the hash's length, the server leaf's SHA-256, the handshake's
-    /// time) and the 176-octet ticket sealed under the current key; their PSKs and
+    /// a header of 186 octets (version 2, no 0-RTT, the suite, a lifetime of 7,200 s, the client's
+    /// clock as it came, a PSK of the hash's length, the server's record_size_limit (2^14 + 1: ours
+    /// answered), the server leaf's SHA-256, the handshake's time, no server name and no protocol)
+    /// and the 240-octet ticket sealed under the current key; their PSKs and
     /// ticket_age_adds differ (a fresh value each: 4.7.1). The server drew each ticket's age_add (4)
     /// and salt (16) after the handshake's draws, the tickets coming after the client's Finished
     /// only (4.7.1-7's MAY, sending them with the server's Finished, not taken: the client could
@@ -208,7 +210,9 @@ public sealed unsafe class TlsResumptionTests
         foreach (byte[] s in sessions)
         {
             Assert.Equal(TlsEngine.SessionHeader + TlsEngine.TicketLength, s.Length);
-            Assert.Equal(1, s[TlsSession.Version]);
+            Assert.Equal(2, s[TlsSession.Version]);
+            Assert.Equal(16385, BitConverter.ToUInt16(s, TlsSession.Limit));
+            Assert.Equal(new byte[64], s[TlsSession.ServerName..(TlsSession.Alpn + 32)]);
             Assert.Equal(0, s[TlsSession.Flags]);
             Assert.Equal(suite, BitConverter.ToUInt16(s, TlsSession.Suite));
             Assert.Equal(7200u, BitConverter.ToUInt32(s, TlsSession.Lifetime));
@@ -290,7 +294,7 @@ public sealed unsafe class TlsResumptionTests
 
     /// <summary>
     /// The ticket opened with .NET under the current key's secret holds the state the C header
-    /// documents: version 1, no flags, the suite, the age_add the client saved, the server's clock
+    /// documents: version 2, no flags, the suite, the age_add the client saved, the server's clock
     /// as created, the lifetime, no 0-RTT allowance, no client leaf, the reserved octets zero, and
     /// the PSK the client derived on its side (the two ends agree on the resumption secret).
     /// With max_early_data configured, the state carries the allowance and its flag, and the
@@ -306,7 +310,7 @@ public sealed unsafe class TlsResumptionTests
         {
             byte[] session = Tickets(world, world.ServerSettings(maxEarlyData: early), [0x1302])[0];
             byte[] state = OpenTicket(TlsSession.TicketOf(session), world.Added[^1].Secret);
-            Assert.Equal(1, state[0]);
+            Assert.Equal(TlsEngine.TicketVersion, state[0]);
             Assert.Equal(early == 0 ? 0 : TlsEngine.TicketEarlyData, state[1]);
             Assert.Equal(0x1302, BitConverter.ToUInt16(state, 2));
             Assert.Equal(BitConverter.ToUInt32(session, TlsSession.AgeAdd), BitConverter.ToUInt32(state, 4));
@@ -315,8 +319,9 @@ public sealed unsafe class TlsResumptionTests
             Assert.Equal(early, BitConverter.ToUInt32(state, 20));
             Assert.True(state.AsSpan(24, 32).IndexOfAnyExcept((byte)0) < 0, "no client leaf");
             Assert.Equal(world.Server.Now, BitConverter.ToUInt64(state, 56));             // authenticated: this handshake
-            Assert.True(state.AsSpan(64, 16).IndexOfAnyExcept((byte)0) < 0, "reserved");
-            Assert.Equal(TlsSession.PskOf(session), state[80..128]);
+            Assert.True(state.AsSpan(64, 64).IndexOfAnyExcept((byte)0) < 0, "no server name, no protocol (4f)");
+            Assert.True(state.AsSpan(128, 16).IndexOfAnyExcept((byte)0) < 0, "reserved");
+            Assert.Equal(TlsSession.PskOf(session), state[144..192]);
             Assert.Equal(early == 0 ? 0 : TlsEngine.TicketEarlyData, session[TlsSession.Flags]);
             Assert.Equal(early, BitConverter.ToUInt32(session, TlsSession.Early));
         }
@@ -431,7 +436,8 @@ public sealed unsafe class TlsResumptionTests
         Assert.Equal(-2, Answer(session[..TlsSession.Ticket]));
         Assert.Equal(-2, Answer(session[..^1]));
         Assert.Equal(-2, Answer([.. session, 0]));
-        Assert.Equal(-2, Answer(Edit(session, s => s[TlsSession.Version] = 2)));
+        Assert.Equal(-2, Answer(Edit(session, s => s[TlsSession.Version] = 1)));                     // 4e's
+        Assert.Equal(-2, Answer(Edit(session, s => s[TlsSession.Version] = 3)));
         Assert.Equal(-2, Answer(Edit(session, s => s[TlsSession.Suite] = 0x04)));                    // 0x1304
         Assert.Equal(-2, Answer(Edit(session, s => s[TlsSession.PskLength] = 48)));
         Assert.Equal(-2, Answer(WithTicket(session, [])));
@@ -608,7 +614,7 @@ public sealed unsafe class TlsResumptionTests
         byte[] flipped = (byte[])ticket.Clone();
         flipped[100] ^= 1;
         byte[] otherVersion = (byte[])state.Clone();
-        otherVersion[0] = 2;
+        otherVersion[0] = 1;                                // (4e's, before 4f's version 2)
         byte[][] forged =
         [
             SealTicket(state, RandomNumberGenerator.GetBytes(16), RandomNumberGenerator.GetBytes(32)),
@@ -1036,7 +1042,7 @@ public sealed unsafe class TlsResumptionTests
         Assert.Empty(store.Failures);
         Assert.Equal(2, store.Stored.Count);
         TicketState stored = store.Stored[0];
-        Assert.Equal(1, stored.Version);
+        Assert.Equal(TlsEngine.TicketVersion, stored.Version);
         Assert.Equal(TlsEngine.TicketEarlyData, stored.Flags);
         Assert.Equal(0x1301, stored.Suite);
         Assert.Equal(world.Server.Now, stored.Created);
@@ -1155,8 +1161,9 @@ public sealed unsafe class TlsResumptionTests
         using var world = new TlsTickets();
         using var store = new TicketStore { Naming = _ => null };
         TicketState state = default;
-        state.Version = 1;
+        state.Version = TlsEngine.TicketVersion;
         state.Flags = TlsEngine.TicketEarlyData;
+        SHA256.HashData("server"u8).CopyTo(new Span<byte>(state.ServerName, 32));   // (the trace's server_name: 4f)
         state.Suite = 0x1301;
         state.AgeAdd = ageAdd;
         state.Created = world.Server.Now - age;
@@ -1172,11 +1179,16 @@ public sealed unsafe class TlsResumptionTests
         byte[] ephemeral = Field("server", "create an ephemeral x25519 key pair", "private key");
         var script = new RandomScript().Then(random, ephemeral);
         ushort[] groups = [TlsEngine.X25519, TlsEngine.Secp256r1, TlsEngine.Secp384r1, TlsEngine.Secp521r1, 0x0100, 0x0101, 0x0102, 0x0103, 0x0104];
+        using var book = new KeyLogBook();                     // (4f: the trace's early secret logged)
         using var server = new TlsServerHarness(Rfc8448.ServerRsaKey, [Rfc8448Server.Certificate(3)], script, groups,
-            configure: world.ServerSettings(maxEarlyData: 1024, keys: false, also: store.Settings));
+            configure: world.ServerSettings(maxEarlyData: 1024, keys: false, also: c => { store.Settings(c); book.Install(c); }));
         Assert.Equal(0, server.ConfigAnswer);
 
         TlsServerHarness.Received r = server.Receive(clientHello);
+        // the key log (RFC 9850): the 0-RTT taken, so the early secret first, the trace's own
+        Assert.Equal("CLIENT_EARLY_TRAFFIC_SECRET", book.Lines[0].Label);
+        Assert.Equal(Field("client", "derive secret \"tls13 c e traffic\"", "expanded"), book.Lines[0].Secret);
+        Assert.Equal(clientHello[11..43], book.Lines[0].Random);
         Assert.True(r.Answer == clientHello.Length, $"answer {r.Answer}, alert {r.Event.Alert}");
         Assert.Equal([32, 32], script.Lengths);
         Assert.Equal(Convert.ToHexString([.. serverHello, .. flight]), Convert.ToHexString(server.TakeOutput()));

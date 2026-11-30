@@ -17,6 +17,10 @@
 #             on a stack too small, a fault in the guard page and nothing written below it
 #   forks     tests/native/forks.c: a child holding copies of the server's descriptors (what
 #             every fork does until its exec): no event for a connection or listener closed
+#   keylog    tests/native/keylog.c (4f): the TLS key log logs both sides' secrets ("keylog on");
+#             keylog-off, the same program against the NoKeyLog configuration's library (built
+#             when that library is there: run-linux.sh builds it), whose inits refuse a key log
+#             ("keylog-off off": RFC 9850 1.1's conditional compilation)
 # (The benchmarks build apart, with their rivals: benchmarks/bench.sh.)
 #
 # Usage: tests/native/build.sh [Debug|Release] [output dir]   (default Release, tests/native/bin)
@@ -34,7 +38,7 @@ lib="$here/src/HttpAsm/bin/$config/libc/linux-x64"
 [ -f "$lib/libhttpasm.so" ] || { echo "build.sh: $lib/libhttpasm.so is missing: build $config first" >&2; exit 2; }
 mkdir -p "$out"
 
-for source in tests/native/tiers.c tests/native/fallback.c tests/native/signals.c tests/native/cpu.c tests/native/faults.c tests/native/floods.c tests/native/dates.c tests/native/random.c tests/native/stack.c tests/native/forks.c; do
+for source in tests/native/tiers.c tests/native/fallback.c tests/native/signals.c tests/native/cpu.c tests/native/faults.c tests/native/floods.c tests/native/dates.c tests/native/random.c tests/native/stack.c tests/native/forks.c tests/native/keylog.c; do
   program="$(basename "$source" .c)"
   cc -O2 -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror \
     -I "$here/src/HttpAsm/include" \
@@ -42,4 +46,12 @@ for source in tests/native/tiers.c tests/native/fallback.c tests/native/signals.
     -L "$lib" -l:libhttpasm.so -Wl,-rpath,"$lib" -lpthread \
     -o "$out/$program"
 done
+nokeylog="$here/src/HttpAsm/bin/NoKeyLog/libc/linux-x64"
+if [ -f "$nokeylog/libhttpasm.so" ]; then
+  cc -O2 -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror \
+    -I "$here/src/HttpAsm/include" \
+    "$here/tests/native/keylog.c" \
+    -L "$nokeylog" -l:libhttpasm.so -Wl,-rpath,"$nokeylog" \
+    -o "$out/keylog-off"
+fi
 echo "$out"

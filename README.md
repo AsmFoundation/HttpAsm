@@ -61,7 +61,14 @@ family, next to [KvAsm](https://github.com/AsmFoundation/KvAsm) and
 >   included; a chain of resumptions kept within seven days of its full handshake; RFC 8448's
 >   resumed handshake octet for octet, against OpenSSL both ways. **0-RTT data is replayable:
 >   the server hands it over as EARLY_DATA, the caller's to act on only where doing it twice is
->   harmless.**
+>   harmless.** And the extensions of TLS 1.3's other documents, the first of them: the server
+>   name (a client's `httpasm_tls13_client_options`; a server's SNI callback, which may switch
+>   the connection to another configuration or refuse the name), the application protocol (ALPN:
+>   the server's preference among the client's, `httpasm_tls13_alpn`), the client's
+>   record_size_limit, tickets and sessions bound to their server name and protocol, and the key
+>   log (RFC 9850's labels, through a callback; against OpenSSL's `-keylogfile` line for line).
+>   **The key log hands every secret to the caller: never in production - a build with
+>   `HttpAsmNoKeyLog=true` cannot log at all.**
 >
 > [docs/DESIGN.md](docs/DESIGN.md) holds the decisions, the architecture and the milestones;
 > [benchmarks/](benchmarks/README.md) holds the measurements.
@@ -134,11 +141,13 @@ configuration and runs every function of the C ABI that takes a secret under val
 with the secret marked undefined, at every tier valgrind's CPU offers, TLS 1.3's server
 engine through 13 whole handshakes (its key and every random octet it draws secret; every group,
 key kind and suite, client authentication, KeyUpdates, forgeries), and its client engine through
-13 more against the server engine (the client's key and draws secret, the server holding none;
+14 more against the server engine (the client's key and draws secret, the server holding none;
 every group, server key kind verified and client key kind signing, suite, a retry,
-post-handshake requests, a forged record), and resumption with 0-RTT through both engines (the
-server's ticket keys, both sides' draws, the sessions' PSKs and the early data secret: tickets
-sealed and saved, 0-RTT accepted and rejected, a resumption after a retry, a forged binder): a
+post-handshake requests, a forged record, a named hello with both sides' protocols and key
+logs), and resumption with 0-RTT through both engines (the server's ticket keys, both sides'
+draws, the sessions' PSKs and the early data secret: tickets sealed and saved, 0-RTT accepted
+and rejected, a resumption after a retry, a forged binder, and a named full handshake and 0-RTT
+resumption, every secret handed to the key logs on the way): a
 branch, a memory address or a system call argument
 that a secret reaches fails it, and a negative control must be caught first. `dudect.sh` times the Release library on this CPU, every tier it has included: a fixed
 special secret against random ones, compared by Welch's t-test. It runs locally, like the

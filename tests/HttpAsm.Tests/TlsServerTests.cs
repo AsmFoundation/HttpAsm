@@ -25,13 +25,14 @@ public sealed unsafe class TlsServerTests
     public void StructuresMatchTheLibrary()
     {
         Platform.RequireLinuxX64();
-        Assert.Equal(256, sizeof(TlsServerConfig));
+        Assert.Equal(320, sizeof(TlsServerConfig));
         Assert.Equal(32, sizeof(TlsEvent));
-        Assert.Equal(3496, sizeof(TlsConnection));
-        Assert.Equal(256, sizeof(TlsClientConfig));
+        Assert.Equal(3824, sizeof(TlsConnection));
+        Assert.Equal(320, sizeof(TlsClientConfig));
         Assert.Equal(112, sizeof(TicketKeys));
-        Assert.Equal(128, sizeof(TicketState));
+        Assert.Equal(192, sizeof(TicketState));
         Assert.Equal(64, sizeof(Replay));
+        Assert.Equal(64, sizeof(TlsClientOptions));
         Assert.Equal((uint)sizeof(TlsServerConfig), Native.StructSize(31));
         Assert.Equal((uint)sizeof(TlsEvent), Native.StructSize(32));
         Assert.Equal((uint)sizeof(TlsConnection), Native.StructSize(33));
@@ -39,7 +40,8 @@ public sealed unsafe class TlsServerTests
         Assert.Equal((uint)sizeof(TicketKeys), Native.StructSize(35));
         Assert.Equal((uint)sizeof(TicketState), Native.StructSize(36));
         Assert.Equal((uint)sizeof(Replay), Native.StructSize(37));
-        Assert.Equal(0u, Native.StructSize(38));
+        Assert.Equal((uint)sizeof(TlsClientOptions), Native.StructSize(38));
+        Assert.Equal(0u, Native.StructSize(39));
     }
 
     /// <summary>One section of RFC 8448 as a server sees it.</summary>
@@ -148,6 +150,45 @@ public sealed unsafe class TlsServerTests
         using var gcm = new AesGcm(key, 16);
         gcm.Decrypt(nonce, record.AsSpan(5, length - 16), record.AsSpan(5 + length - 16, 16), plain, record.AsSpan(0, 5));
         return plain;
+    }
+
+    /// <summary>
+    /// The key log (M2 step 4f, RFC 9850) against RFC 8448 section 3: the server replaying the
+    /// trace with a key log installed logs, in the order it makes them, CLIENT_HANDSHAKE_TRAFFIC_
+    /// SECRET, SERVER_HANDSHAKE_TRAFFIC_SECRET, CLIENT_TRAFFIC_SECRET_0, SERVER_TRAFFIC_SECRET_0
+    /// and EXPORTER_SECRET, each the trace's own derivation ("expanded" of its derive secret step)
+    /// and each with the trace's ClientHello random (no ECH: 9850 2.1, the hello's own); the
+    /// handshake's octets are the trace's still (the log changes nothing it sends).
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9850-2.1-1#2")]
+    public unsafe void LogsRfc8448sSecrets()
+    {
+        Platform.RequireLinuxX64();
+        var trace = new Trace(3);
+        byte[] serverHello = trace.Field("server", "send handshake record", "complete record", 0);
+        byte[] flight = trace.Field("server", "send handshake record", "complete record", 1);
+        byte[] salt = PssSalt(trace.Signature, Rfc8448.ServerRsaKey, 32);
+        var script = new RandomScript { Fallback = false }.Then(serverHello[11..43], trace.Field("server", "create an ephemeral x25519 key pair", "private key"), salt);
+        ushort[] groups = [TlsEngine.X25519, TlsEngine.Secp256r1, TlsEngine.Secp384r1, TlsEngine.Secp521r1, 0x0100, 0x0101, 0x0102, 0x0103, 0x0104];
+        using var book = new KeyLogBook();
+        using var server = new TlsServerHarness(Rfc8448.ServerRsaKey, [trace.Certificate], script, groups, configure: c => book.Install(c));
+        byte[] clientHello = trace.Field("client", "send handshake record", "complete record", 0);
+        Assert.Equal(clientHello.Length, server.Receive(clientHello).Answer);
+        Assert.Equal(Convert.ToHexString([.. serverHello, .. flight]), Convert.ToHexString(server.TakeOutput()));
+        Assert.Equal(TlsEngine.EventConnected, server.Receive(trace.Field("client", "send handshake record", "complete record", 1)).Event.Kind);
+        (string Label, string Derived)[] expected =
+        [
+            ("CLIENT_HANDSHAKE_TRAFFIC_SECRET", "c hs traffic"), ("SERVER_HANDSHAKE_TRAFFIC_SECRET", "s hs traffic"),
+            ("CLIENT_TRAFFIC_SECRET_0", "c ap traffic"), ("SERVER_TRAFFIC_SECRET_0", "s ap traffic"), ("EXPORTER_SECRET", "exp master"),
+        ];
+        Assert.Equal(expected.Select(e => e.Label).ToArray(), book.Lines.Select(l => l.Label).ToArray());
+        byte[] random = clientHello[11..43];
+        for (int i = 0; i < expected.Length; i++)
+        {
+            Assert.Equal(random, book.Lines[i].Random);
+            Assert.Equal(trace.Field("server", $"derive secret \"tls13 {expected[i].Derived}\"", "expanded"), book.Lines[i].Secret);
+        }
     }
 
     /// <summary>

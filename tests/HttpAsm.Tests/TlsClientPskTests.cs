@@ -230,6 +230,38 @@ public sealed class TlsClientPskTests
     }
 
     /// <summary>
+    /// 4f: EncryptedExtensions accepting our 0-RTT under another protocol than the session's (the
+    /// session's protocol h2, white-box; the server choosing http/1.1, which we offered too): our
+    /// early data was written for h2 (RFC 9846 4.3.10: 0-RTT goes under the PSK's protocol), so the
+    /// acceptance is refused with illegal_parameter. (The acceptance under the session's protocol
+    /// is TlsNamesTests.TakesEarlyDataUnderTheTicketsProtocolAlone's, with the engine's server: the
+    /// script reads no early data.)
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9846-4.3.10-10#2")]
+    public unsafe void RefusesEarlyDataAcceptedUnderAnotherProtocol()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new TlsTickets();
+        byte[] session = Session(world, 1024);
+        SHA256.HashData("h2"u8).CopyTo(session.AsSpan(TlsSession.Alpn));
+        using var list = new NativeOctets(Protocols.List("h2", "http/1.1"));
+        ClientConfigSetter settings = c =>
+        {
+            world.ClientSettings()(c);
+            c->Alpn = list.Pointer;
+            c->AlpnLength = (uint)list.Length;
+        };
+        using Outcome run = Run(world, session, s =>
+        {
+            Resuming(session)(s);
+            s.EncryptedExtensions.Add((42, []));
+            s.EncryptedExtensions.Add((16, Protocols.Extension("http/1.1")));
+        }, TlsEngine.ResumeEarlyData, settings: settings);
+        Assert.Equal(47u, run.Alert);
+    }
+
+    /// <summary>
     /// ticket_request (RFC 9149): a client configured with it sends new_session_count and
     /// resumption_count as configured, and its second hello after a retry carries the very same
     /// extension (3-13); a client not configured with it sends none.

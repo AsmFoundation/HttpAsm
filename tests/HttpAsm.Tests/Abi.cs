@@ -1429,7 +1429,7 @@ internal static class TlsExtension
 }
 
 /// <summary>
-/// httpasm_tls13_server_config (httpasm.h): a TLS 1.3 server's settings, 256 octets, shared by its
+/// httpasm_tls13_server_config (httpasm.h): a TLS 1.3 server's settings, 320 octets, shared by its
 /// connections. The test fills the "in" fields (the key, the random source, the lists, the flags,
 /// max_message, and for resumption the clock, the ticket keys or store, the replay filter and the
 /// ticket counts) and httpasm_tls13_server_config_init fills the rest; the structure must stay
@@ -1478,11 +1478,21 @@ internal unsafe struct TlsServerConfig
     /// <summary>Out: the output span a connection needs at least.</summary>
     public nuint OutputMin;
 
-    /// <summary>Out: a connection's memory: max_message plus output_min.</summary>
+    /// <summary>Out: a connection's memory: max_message plus output_min (and max_message again
+    /// with client authentication or an SNI callback).</summary>
     public nuint Memory;
 
-    /// <summary>Unused.</summary>
-    public fixed ulong Reserved[4];
+    /// <summary>In (4f): the SNI callback, int (*)(void *context, const uint8_t *name, size_t
+    /// length, const config **config): 0 goes on with *config (another configuration switches
+    /// the connection to it), an alert ends the handshake with it; null: every name is served by
+    /// this configuration.</summary>
+    public delegate* unmanaged<void*, byte*, nuint, TlsServerConfig**, int> Sni;
+
+    /// <summary>In: its first argument.</summary>
+    public void* SniContext;
+
+    /// <summary>Zero (init refuses other values).</summary>
+    public fixed ulong Reserved[2];
 
     /// <summary>In (4e): the clock, uint64_t (*)(void *context), wall-clock milliseconds (0
     /// answered: none to read); required with tickets, which are judged by it (their ages, their
@@ -1527,12 +1537,30 @@ internal unsafe struct TlsServerConfig
     /// <summary>Unused.</summary>
     public fixed byte Reserved1[6];
 
+    /// <summary>In (4f): the key log, void (*)(void *context, const char *label, const uint8_t
+    /// client_random[32], const uint8_t *secret, size_t length): RFC 9850's labels, each secret as
+    /// it is made; null: none. Never in production.</summary>
+    public delegate* unmanaged<void*, byte*, byte*, byte*, nuint, void> KeyLog;
+
+    /// <summary>In: its first argument.</summary>
+    public void* KeyLogContext;
+
+    /// <summary>In (4f): the protocols (a ProtocolNameList's contents, our order of preference),
+    /// kept by pointer; null: none chosen.</summary>
+    public byte* Alpn;
+
+    /// <summary>In: their octets.</summary>
+    public uint AlpnLength;
+
     /// <summary>Unused.</summary>
-    public fixed ulong Reserved2[4];
+    public uint Reserved3;
+
+    /// <summary>Zero (init refuses other values).</summary>
+    public fixed ulong Reserved4[8];
 }
 
 /// <summary>
-/// httpasm_tls13_client_config (httpasm.h): a TLS 1.3 client's settings, 256 octets, laid out as
+/// httpasm_tls13_client_config (httpasm.h): a TLS 1.3 client's settings, 320 octets, laid out as
 /// <see cref="TlsServerConfig"/> for every field both have (the library asserts the offsets,
 /// the clock's included). The caller fills the "in" fields and httpasm_tls13_client_config_init
 /// fills the rest; like the server's, it must stay where it was initialized while connections
@@ -1613,7 +1641,55 @@ internal unsafe struct TlsClientConfig
     public fixed byte Reserved1[6];
 
     /// <summary>Unused.</summary>
-    public fixed ulong Reserved2[10];
+    public fixed ulong Reserved2[6];
+
+    /// <summary>In (4f): the key log, where the server configuration's is; null: none.</summary>
+    public delegate* unmanaged<void*, byte*, byte*, byte*, nuint, void> KeyLog;
+
+    /// <summary>In: its first argument.</summary>
+    public void* KeyLogContext;
+
+    /// <summary>In (4f): the protocols offered (a ProtocolNameList's contents, our order), kept by
+    /// pointer; null: none.</summary>
+    public byte* Alpn;
+
+    /// <summary>In: their octets.</summary>
+    public uint AlpnLength;
+
+    /// <summary>Unused.</summary>
+    public uint Reserved3;
+
+    /// <summary>Zero (init refuses other values).</summary>
+    public fixed ulong Reserved4[8];
+}
+
+/// <summary>
+/// httpasm_tls13_client_options (httpasm.h, 4f): what one client connection offers beyond its
+/// configuration, 64 octets, httpasm_tls13_client_init's last argument (null: none of it). init
+/// reads it whole and keeps what it needs; only the session must outlive the handshake.
+/// </summary>
+internal unsafe struct TlsClientOptions
+{
+    /// <summary>A session httpasm_tls13_session_save wrote, or null.</summary>
+    public byte* Session;
+
+    /// <summary>Its octets.</summary>
+    public nuint SessionLength;
+
+    /// <summary>The server's DNS name (not NUL-terminated), or null for no server_name.</summary>
+    public byte* ServerName;
+
+    /// <summary>Its octets (1 to 253).</summary>
+    public nuint ServerNameLength;
+
+    /// <summary>HTTPASM_TLS_RESUME_EARLY_DATA.</summary>
+    public uint Flags;
+
+    /// <summary>Zero.</summary>
+    public uint Reserved0;
+
+    /// <summary>Zero (init refuses other values).</summary>
+    public fixed ulong Reserved[3];
 }
 
 /// <summary>
@@ -1640,13 +1716,13 @@ internal unsafe struct TicketKeys
 }
 
 /// <summary>
-/// httpasm_tls13_ticket_state (httpasm.h): what a ticket stands for, 128 octets: sealed into the
+/// httpasm_tls13_ticket_state (httpasm.h): what a ticket stands for, 192 octets: sealed into the
 /// engine's tickets, or handed to and taken back from the caller's store. Its fields before
 /// <see cref="Psk"/> are what the engine judges a ticket by; the PSK is a secret.
 /// </summary>
 internal unsafe struct TicketState
 {
-    /// <summary>HTTPASM_TLS_TICKET_VERSION (1): another is passed over.</summary>
+    /// <summary>HTTPASM_TLS_TICKET_VERSION (2): another is passed over.</summary>
     public byte Version;
 
     /// <summary>HTTPASM_TLS_TICKET_* (<see cref="TlsEngine.TicketEarlyData"/>,
@@ -1675,6 +1751,13 @@ internal unsafe struct TicketState
     /// through resumptions: nothing resumes seven days past it (RFC 9846 4.7.1-15). Footgun: a
     /// store's state of 0 here is seven days past the epoch - passed over.</summary>
     public ulong Authenticated;
+
+    /// <summary>(4f) SHA-256 of the server_name it was issued under, ASCII letters lowered (zeros:
+    /// none): the server takes it back under that name alone.</summary>
+    public fixed byte ServerName[32];
+
+    /// <summary>(4f) SHA-256 of the protocol negotiated (zeros: none): 0-RTT under it alone.</summary>
+    public fixed byte Alpn[32];
 
     /// <summary>Zero.</summary>
     public fixed byte Reserved[16];
@@ -1728,11 +1811,11 @@ internal unsafe struct TlsEvent
     public uint Reserved;
 }
 
-/// <summary>httpasm_tls13_connection (httpasm.h): one connection's state, 3,496 octets, opaque.</summary>
+/// <summary>httpasm_tls13_connection (httpasm.h): one connection's state, 3,824 octets, opaque.</summary>
 internal unsafe struct TlsConnection
 {
     /// <summary>The state (its secrets included: httpasm_tls13_wipe it).</summary>
-    public fixed ulong Opaque[437];
+    public fixed ulong Opaque[478];
 }
 
 /// <summary>The engine's constants (httpasm.h): NamedGroups, SignatureSchemes, their bits, the
@@ -1791,9 +1874,19 @@ internal static class TlsEngine
     /// (RFC 9149) sent with the configuration's TicketsNew and TicketsResumed.</summary>
     public const uint ClientTicketRequest = 16;
 
-    /// <summary>HTTPASM_TLS_RESUME_EARLY_DATA (httpasm_tls13_client_init's flags): with a session
+    /// <summary>HTTPASM_TLS_RESUME_EARLY_DATA (httpasm_tls13_client_options.flags): with a session
     /// that allows it, 0-RTT is offered.</summary>
     public const uint ResumeEarlyData = 1;
+
+    /// <summary>HTTPASM_TLS_SERVER_NAME_MAX: a client's server_name, octets at most.</summary>
+    public const int ServerNameMax = 253;
+
+    /// <summary>HTTPASM_TLS_HOST_NAME_MAX: a host_name a server takes, octets at most.</summary>
+    public const int HostNameMax = 255;
+
+    /// <summary>HTTPASM_TLS_TICKET_VERSION: a ticket state's version (2: 4f's, with the server
+    /// name and the protocol).</summary>
+    public const byte TicketVersion = 2;
 
     /// <summary>HTTPASM_TLS_TICKET_EARLY_DATA: a ticket state's flag, 0-RTT allowed.</summary>
     public const byte TicketEarlyData = 1;
@@ -1802,12 +1895,12 @@ internal static class TlsEngine
     /// authenticated (its leaf's hash is in the state).</summary>
     public const byte TicketClientAuth = 2;
 
-    /// <summary>HTTPASM_TLS_TICKET_LENGTH: a ticket the engine seals (name 16, salt 16, state 128,
+    /// <summary>HTTPASM_TLS_TICKET_LENGTH: a ticket the engine seals (name 16, salt 16, state 192,
     /// tag 16).</summary>
-    public const int TicketLength = 176;
+    public const int TicketLength = 240;
 
     /// <summary>HTTPASM_TLS_SESSION_HEADER: a client session's octets before its ticket.</summary>
-    public const int SessionHeader = 122;
+    public const int SessionHeader = 186;
 
     /// <summary>HTTPASM_TLS_IDENTITY_MAX: a ticket store's identity, octets at most.</summary>
     public const int IdentityMax = 1024;

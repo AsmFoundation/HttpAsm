@@ -43,6 +43,7 @@ extern httpasm_public_key_read
 extern httpasm_private_key_matches
 extern ha_tls_kex_share_length
 extern ha_tls_kex_client_length
+extern ha_tls_alpn_check                    ; (4f: tls/names.asm)
 
 CF_CERT         equ 0                               ; an httpasm_certificate
 CF_PUBLIC       equ httpasm_certificate_size        ; the leaf's httpasm_public_key
@@ -52,7 +53,8 @@ CF_LENGTH       equ CF_CAPACITY + 8                 ; the Certificate message's 
 CF_FRAME        equ CF_LENGTH + 8 + 8               ; (five pushes + this: rsp 16-aligned)
 
 CF_EXTENSIONS   equ 64                              ; EncryptedExtensions' and CertificateRequest's
-                                                    ; room each (4c4, 4f); a ClientHello's for 4f's
+                                                    ; room each (4c4, 4f), ALPN's name besides (a
+                                                    ; ClientHello's 4f extensions are counted whole)
 CF_CONTEXT      equ 255                             ; a post-handshake request's context at most
                                                     ; (certificate_request_context<0..2^8-1>)
 
@@ -96,6 +98,11 @@ CF_SUITES       equ ($ - cf_suites) / 2
     CF_SAME memory
     CF_SAME time                                    ; (4e: ha_tls_now reads either)
     CF_SAME time_context
+    CF_SAME keylog                                  ; (4f: the engine's key log and the
+    CF_SAME keylog_context                          ; protocols are either role's)
+    CF_SAME alpn
+    CF_SAME alpn_length
+    CF_SAME reserved4
     times -(httpasm_tls13_client_config_size != httpasm_tls13_server_config_size) db 0
 
 section .text
@@ -111,9 +118,13 @@ section .text
 ;   a flag the engine does not know, a key that makes no TLS 1.3 signature, one of the ticket
 ;   store's callbacks without the other, ticket keys or a store without a clock, a lifetime over
 ;   seven days, a ticket count over HTTPASM_TLS_TICKETS_MAX, or max_early_data without a replay
-;   filter or a store (RFC 9846 8); -2 for a certificate that does not parse, one over
-;   2^24 - 1 octets, or a leaf whose key is not config->key's; -3 when buffer is too small
-;   (config->certificate_length then holds the octets needed). Clobbers the caller-saved
+;   filter or a store (RFC 9846 8), protocols (4f) that are not a ProtocolNameList's contents
+;   (ha_tls_alpn_check; a length without a list or a list without a length), or a reserved field
+;   not zero (a field of a later library, which this one would not honor); -2 for a certificate
+;   that does not parse, one over 2^24 - 1 octets, or a leaf whose key is not config->key's; -3
+;   when buffer is too small (config->certificate_length then holds the octets needed). With an
+;   SNI callback (4f) a connection's memory holds the peer-chain span whatever the flags (the
+;   configuration it may switch to can ask for a client certificate). Clobbers the caller-saved
 ;   registers.
 ; -----------------------------------------------------------------------------
 global httpasm_tls13_server_config_init:function (httpasm_tls13_server_config_init.end - httpasm_tls13_server_config_init)
@@ -198,6 +209,13 @@ httpasm_tls13_server_config_init:
     cmp     qword [rbx + httpasm_tls13_server_config.ticket_store], 0
     je      .refused                        ; 0-RTT with nothing that stops its replays
 .early_set:
+    ; ---- 4f: the protocols and the reserved fields (both roles' shared check)
+    call    ha_tls_config_names
+    test    eax, eax
+    jnz     .refused
+    mov     rax, [rbx + httpasm_tls13_server_config.reserved]
+    or      rax, [rbx + httpasm_tls13_server_config.reserved + 8]
+    jnz     .refused                        ; a later library's field: not honored here
     ; ---- the chain: each certificate read, the leaf's key the configuration's, the message built
     mov     rdi, r12
     mov     rsi, r13
@@ -247,10 +265,10 @@ httpasm_tls13_server_config_init:
     mov     rsi, [rbx + httpasm_tls13_server_config.key]
     call    ha_tls_key_signature_length
     mov     r9d, eax
-    ; the flight's plaintext: EncryptedExtensions, CertificateRequest, Certificate,
-    ; CertificateVerify, Finished
+    ; the flight's plaintext: EncryptedExtensions (4f: with ALPN's one name, 255 octets at most,
+    ; and its 7 octets of framing), CertificateRequest, Certificate, CertificateVerify, Finished
     mov     rax, [rbx + httpasm_tls13_server_config.certificate_length]
-    add     rax, 4 + 2 + CF_EXTENSIONS      ; EncryptedExtensions
+    add     rax, 4 + 2 + CF_EXTENSIONS + 7 + 255    ; EncryptedExtensions
     add     rax, 4 + 1 + 2 + CF_EXTENSIONS  ; CertificateRequest
     lea     rax, [rax + r9 + 4 + 2 + 2]     ; CertificateVerify
     add     rax, 4 + 48                     ; Finished
@@ -294,12 +312,16 @@ httpasm_tls13_server_config_init:
     add     rax, 63
     and     rax, -64
     mov     [rbx + httpasm_tls13_server_config.output_min], rax
-    ; memory: the reassembly span (max_message), with client authentication the peer-chain span
-    ; (max_message again: server_init's split), and output_min, rounded to 16
+    ; memory: the reassembly span (max_message), with client authentication - or an SNI callback
+    ; (4f), whose configurations may ask for it - the peer-chain span (max_message again:
+    ; server_init's split), and output_min, rounded to 16
     mov     ecx, [rbx + httpasm_tls13_server_config.max_message]
     add     rax, rcx
     test    dword [rbx + httpasm_tls13_server_config.flags], HTTPASM_TLS_CLIENT_AUTH_REQUEST | HTTPASM_TLS_CLIENT_AUTH_REQUIRE
-    jz      .rounded
+    jnz     .peer_span
+    cmp     qword [rbx + httpasm_tls13_server_config.sni], 0
+    je      .rounded
+.peer_span:
     add     rax, rcx
 .rounded:
     add     rax, 15
@@ -320,10 +342,13 @@ httpasm_tls13_server_config_init:
 ;   share_count over the groups' count or TE_SHARES_MAX, a flag the engine does not know, a
 ;   max_message under 512 or one that cannot hold the shares' private parts (the peer-chain
 ;   span keeps them until the ServerHello: the first hello's together, and each group's alone,
-;   since a retry may name any), or a key that makes no TLS 1.3 signature; -2 for a certificate
-;   that does not parse, one over 2^24 - 1 octets, or a leaf whose key is not config->key's; -3
-;   when buffer is too small (config->certificate_length then holds the octets needed). A
-;   share_count of 0 becomes 2 (1 with one group). Clobbers the caller-saved registers.
+;   since a retry may name any), a key that makes no TLS 1.3 signature, protocols (4f) that are
+;   not a ProtocolNameList's contents, a reserved field not zero, or lists so long that the
+;   largest ClientHello would not fit one record (2^14 octets: the protocols' list is what can
+;   make it so); -2 for a certificate that does not parse, one over 2^24 - 1 octets, or a leaf
+;   whose key is not config->key's; -3 when buffer is too small (config->certificate_length then
+;   holds the octets needed). A share_count of 0 becomes 2 (1 with one group). Clobbers the
+;   caller-saved registers.
 ; -----------------------------------------------------------------------------
 global httpasm_tls13_client_config_init:function (httpasm_tls13_client_config_init.end - httpasm_tls13_client_config_init)
 align 16
@@ -358,6 +383,10 @@ httpasm_tls13_client_config_init:
     test    eax, eax
     jnz     .done
     test    dword [rbx + httpasm_tls13_client_config.flags], ~(HTTPASM_TLS_CLIENT_POST_AUTH | HTTPASM_TLS_CLIENT_TICKET_REQUEST)
+    jnz     .refused
+    ; ---- 4f: the protocols offered and the reserved fields (both roles' shared check)
+    call    ha_tls_config_names
+    test    eax, eax
     jnz     .refused
     ; ---- the shares: share_count of the list's first groups
     mov     eax, [rbx + httpasm_tls13_client_config.share_count]
@@ -406,8 +435,7 @@ httpasm_tls13_client_config_init:
     mov     [rbx + httpasm_tls13_client_config.certificate_length], rax
     mov     [rbx + httpasm_tls13_client_config.schemes], rax
 .sized:
-    call    .sizes
-    xor     eax, eax
+    call    .sizes                          ; -> eax = 0, or -1: a hello past one record
     jmp     .done
 .refused:
     mov     eax, -1
@@ -448,8 +476,10 @@ httpasm_tls13_client_config_init:
     jb      .private_next
     ret
 
-; .sizes: output_min and memory (the file's header says what output_min holds). Calls leaves
-; only: clobbers rax, rcx, rdx, rsi, rdi, r8-r11.
+; .sizes: output_min and memory (the file's header says what output_min holds) -> eax = 0, or -1
+; when the largest ClientHello this configuration could build would not fit one record (2^14
+; octets: the hello goes out as one plaintext record; 4f's protocol list is what can make it so).
+; Calls leaves only: clobbers rax, rcx, rdx, rsi, rdi, r8-r11.
 .sizes:
     call    .privates                       ; (r10: the first hello's shares, r11: the largest)
     ; a ClientHello's octets but its shares: the record's header, the message's, legacy_version,
@@ -457,19 +487,30 @@ httpasm_tls13_client_config_init:
     ; (7), supported_groups (6 + the list), key_share's headers (6), signature_algorithms (28),
     ; post_handshake_auth (4), psk_key_exchange_modes (6), ticket_request (6), early_data (4),
     ; pre_shared_key with a session's ticket of TE_SESSION_TICKET_MAX and its binder (63 and the
-    ; ticket: 4e), and CF_EXTENSIONS for 4f's
+    ; ticket: 4e), 4f's server_name with the longest name (9 + 253), record_size_limit (6) and
+    ; ALPN with the configuration's list (6 + the list, when there is one)
     mov     eax, [rbx + httpasm_tls13_client_config.suite_count]
     mov     ecx, [rbx + httpasm_tls13_client_config.group_count]
     lea     rax, [rax * 2 + HTTPASM_TLS_RECORD_HEADER + 4 + 2 + 32 + 1 + 32 + 2 + 2 + 2]
-    lea     rax, [rax + rcx * 2 + 7 + 6 + 6 + 28 + 4 + CF_EXTENSIONS]
+    lea     rax, [rax + rcx * 2 + 7 + 6 + 6 + 28 + 4]
     add     rax, 6 + 6 + 4 + 63 + TE_SESSION_TICKET_MAX
+    add     rax, 9 + HTTPASM_TLS_SERVER_NAME_MAX + 6
+    mov     ecx, [rbx + httpasm_tls13_client_config.alpn_length]
+    test    ecx, ecx
+    jz      .alpn_sized
+    lea     rax, [rax + rcx + 6]
+.alpn_sized:
     ; the second hello's shares: one of the largest, or the first's again (a cookie-only retry),
     ; the larger, with the cookie's extension (4 + 2 + TE_COOKIE_MAX); it is larger than the first
     ; hello's whatever its shares
     lea     rcx, [r11 + 4]
     cmp     rcx, r10
     cmovb   rcx, r10
-    lea     rax, [rax + rcx + 4 + 2 + TE_COOKIE_MAX + 6]   ; (+ change_cipher_spec's record)
+    lea     rax, [rax + rcx + 4 + 2 + TE_COOKIE_MAX]
+    ; one record holds it (its content, the message, 2^14 octets at most)
+    cmp     rax, HTTPASM_TLS_RECORD_HEADER + HTTPASM_TLS_PLAINTEXT_MAX
+    ja      .too_long
+    add     rax, 6                          ; (+ change_cipher_spec's record)
     mov     r10, rax                        ; the hello's room
     ; the flight or a post-handshake answer: Certificate (ours, or an empty one) with a 255-octet
     ; context, CertificateVerify of the key's largest signature, Finished
@@ -508,6 +549,55 @@ httpasm_tls13_client_config_init:
     lea     rax, [rax + rcx * 2 + 15]
     and     rax, -16
     mov     [rbx + httpasm_tls13_client_config.memory], rax
+    xor     eax, eax
+    ret
+.too_long:
+    mov     eax, -1
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_tls_config_names: rbx = a configuration (either role's: the fields both have, 4f) -> eax = 0,
+;   or -1 for protocols that are not a ProtocolNameList's contents (a list without a length, a
+;   length without a list, or ha_tls_alpn_check's refusal), a .reserved4 octet not zero (a later
+;   library's field, which this one would not honor), or in a build assembled with
+;   HTTPASM_NO_KEYLOG a key log callback (tls/keylog.asm). A leaf: clobbers rax, rcx, rdx, rsi.
+; -----------------------------------------------------------------------------
+global ha_tls_config_names:function hidden (ha_tls_config_names.end - ha_tls_config_names)
+align 16
+ha_tls_config_names:
+    mov     rsi, [rbx + httpasm_tls13_server_config.alpn]
+    mov     edx, [rbx + httpasm_tls13_server_config.alpn_length]
+    test    rsi, rsi
+    jnz     .listed
+    test    edx, edx
+    jnz     .bad                            ; a length without a list
+    jmp     .reserved
+.listed:
+    sub     rsp, 8
+    call    ha_tls_alpn_check               ; (a length of 0 fails it: under 2 octets)
+    add     rsp, 8
+    test    eax, eax
+    jnz     .bad
+.reserved:
+%ifdef HTTPASM_NO_KEYLOG
+    ; a build without the key log (RFC 9850 1.1's conditional compilation) refuses one: its
+    ; binaries cannot log keys whatever their callers set
+    cmp     qword [rbx + httpasm_tls13_server_config.keylog], 0
+    jne     .bad
+%endif
+    xor     eax, eax
+    xor     ecx, ecx
+.zero:
+    or      rax, [rbx + httpasm_tls13_server_config.reserved4 + rcx * 8]
+    inc     ecx
+    cmp     ecx, 8
+    jb      .zero
+    test    rax, rax
+    jnz     .bad
+    ret
+.bad:
+    mov     eax, -1
     ret
 .end:
 

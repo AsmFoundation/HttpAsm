@@ -124,7 +124,13 @@ public sealed class TlsClientRulesTests
         ("EncryptedExtensions with server_name", s => s.EncryptedExtensions.Add((0, [])), 110),
         ("EncryptedExtensions with an unknown extension", s => s.EncryptedExtensions.Add((0x1234, [1])), 110),
         ("EncryptedExtensions with ALPN", s => s.EncryptedExtensions.Add((16, [0, 3, 2, (byte)'h', (byte)'2'])), 110),
-        ("EncryptedExtensions with record_size_limit", s => s.EncryptedExtensions.Add((28, [0x40, 0x00])), 110),
+        // 4f: record_size_limit is ours to receive (we always send ours: RFC 8449 4), its value held
+        // to TLS 1.3's 2^14 + 1 (4's MAY) and 64 (4's MUST); max_fragment_length, which we never
+        // send, is an extension we did not offer (8449 5's error, by RFC 9846 4.3's alert)
+        ("record_size_limit 2^14 + 2", s => s.EncryptedExtensions.Add((28, [0x40, 0x02])), 47),
+        ("record_size_limit 63", s => s.EncryptedExtensions.Add((28, [0x00, 63])), 47),
+        ("record_size_limit of three octets", s => s.EncryptedExtensions.Add((28, [0x40, 0x00, 0])), 50),
+        ("max_fragment_length beside record_size_limit", s => { s.EncryptedExtensions.Add((28, [0x40, 0x01])); s.EncryptedExtensions.Add((1, [4])); }, 110),
         ("EncryptedExtensions with key_share", s => s.EncryptedExtensions.Add((51, [0, 0x1D, 0, 1, 1])), 47),
         ("a Certificate before EncryptedExtensions", s => s.Order = [11, 8, 15, 20], 10),
         ("a CertificateRequest with a context", s => { s.Request = true; s.RequestContext = [1]; }, 47),
@@ -227,6 +233,8 @@ public sealed class TlsClientRulesTests
             ("one record", s => s.OneRecord = true, false),
             ("SHA-384", s => s.Suite = 0x1302, false),
             ("supported_groups in EncryptedExtensions", s => s.EncryptedExtensions.Add((10, [0, 2, 0, 0x1D])), false),
+            ("record_size_limit 2^14 + 1 (4f)", s => s.EncryptedExtensions.Add((28, [0x40, 0x01])), false),
+            ("record_size_limit 64 (4f)", s => s.EncryptedExtensions.Add((28, [0x00, 64])), false),
             ("a request answered", s => s.Request = true, true),
             ("a request declined", s => s.Request = true, false),
             ("a request with an unknown extension", s => { s.Request = true; s.RequestExtensions = [(0x1234, [1, 2]), (13, [0, 2, 0x05, 0x03])]; }, true),

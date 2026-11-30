@@ -189,12 +189,13 @@ public sealed unsafe class TlsConfigTests
         Assert.Equal(1ul << 6, config.Schemes);
 
         // output_min, by the file's rule: the flight's plaintext (EncryptedExtensions and a
-        // CertificateRequest with 64 octets of room each, the Certificate, a CertificateVerify of
-        // the largest P-256 signature, Finished) at 63-octet records, then the retry (93), a
-        // change_cipher_spec (6), the ServerHello (95 and the largest share: SecP384r1MLKEM1024's
-        // 1665), the reserve (64), a KeyUpdate's record (27), rounded up to 64; memory adds
-        // max_message, rounded to 16
-        long plain = expected.Length + (4 + 2 + 64) + (4 + 1 + 2 + 64) + (72 + 8) + (4 + 48);
+        // CertificateRequest with 64 octets of room each - EncryptedExtensions with 4f's ALPN
+        // besides, one name of 255 octets at most and its 7 of framing - the Certificate, a
+        // CertificateVerify of the largest P-256 signature, Finished) at 63-octet records, then
+        // the retry (93), a change_cipher_spec (6), the ServerHello (95 and the largest share:
+        // SecP384r1MLKEM1024's 1665), the reserve (64), a KeyUpdate's record (27), rounded up to
+        // 64; memory adds max_message, rounded to 16
+        long plain = expected.Length + (4 + 2 + 64 + 7 + 255) + (4 + 1 + 2 + 64) + (72 + 8) + (4 + 48);
         long records = (plain + 62) / 63;
         long outputMin = (plain + 22 * records + 1665 + 93 + 6 + 95 + 64 + 27 + 63) & ~63L;
         Assert.Equal((nuint)outputMin, config.OutputMin);

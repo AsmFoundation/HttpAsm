@@ -21,7 +21,8 @@ public sealed class TlsServerPskTests
     private const uint AgeAdd = 0x1234_5678;
 
     /// <summary>A store holding one state under "id-1": a PSK of AES-128-GCM-SHA256's hash, issued
-    /// a second ago by the world's server clock, allowing 1,024 octets of 0-RTT.</summary>
+    /// a second ago by the world's server clock, allowing 1,024 octets of 0-RTT, under the
+    /// server_name the test client sends ("localhost": 4f's binding) and no protocol.</summary>
     /// <param name="world">The world (its server clock dates the state).</param>
     /// <param name="psk">The PSK (32 random octets: returned for the test client).</param>
     /// <param name="flags">The state's flags (0-RTT allowed by default).</param>
@@ -31,8 +32,9 @@ public sealed class TlsServerPskTests
         psk = RandomNumberGenerator.GetBytes(32);
         var store = new TicketStore { SingleUse = false, Naming = _ => null };
         TicketState state = default;
-        state.Version = 1;
+        state.Version = TlsEngine.TicketVersion;
         state.Flags = flags;
+        SHA256.HashData("localhost"u8).CopyTo(new Span<byte>(state.ServerName, 32));
         state.Suite = 0x1301;
         state.AgeAdd = AgeAdd;
         state.Created = world.Server.Now - 1000;
@@ -180,7 +182,7 @@ public sealed class TlsServerPskTests
 
     /// <summary>
     /// The server's tickets, read by the test client: two after a full handshake, each with a
-    /// lifetime of 7,200 s, a fresh ticket_age_add, a nonce of its own (0, 1), a 176-octet ticket
+    /// lifetime of 7,200 s, a fresh ticket_age_add, a nonce of its own (0, 1), a 240-octet ticket
     /// and early_data's allowance; the PSK the test client derives from its own resumption secret
     /// is the one the server sealed (the ticket opened with .NET). Resumed with it by the test
     /// client, 0-RTT included: the early data arrives as EARLY_DATA, the client's EndOfEarlyData
@@ -205,15 +207,15 @@ public sealed class TlsServerPskTests
                 byte[] t = client.Tickets[i];
                 Assert.Equal(7200u, BinaryPrimitives.ReadUInt32BigEndian(t));
                 Assert.Equal([1, (byte)i], t[8..10]);
-                Assert.Equal(176, BinaryPrimitives.ReadUInt16BigEndian(t.AsSpan(10)));
-                Assert.Equal([0, 8, 0, 42, 0, 4, 0, 0, 4, 0], t[(12 + 176)..]);
+                Assert.Equal(TlsEngine.TicketLength, BinaryPrimitives.ReadUInt16BigEndian(t.AsSpan(10)));
+                Assert.Equal([0, 8, 0, 42, 0, 4, 0, 0, 4, 0], t[(12 + TlsEngine.TicketLength)..]);
             }
 
             Assert.NotEqual(client.Tickets[0][4..8], client.Tickets[1][4..8]);
-            ticket = client.Tickets[0][12..(12 + 176)];
+            ticket = client.Tickets[0][12..(12 + TlsEngine.TicketLength)];
             ticketPsk = client.TicketPsk(client.Tickets[0]);
             byte[] state = TlsResumptionTests.OpenTicket(ticket, world.Added[^1].Secret);
-            Assert.Equal(ticketPsk, state[80..112]);
+            Assert.Equal(ticketPsk, state[144..176]);
             uint ageAdd = BinaryPrimitives.ReadUInt32BigEndian(client.Tickets[0].AsSpan(4));
             world.Server.Now += 3000;
 

@@ -15,7 +15,11 @@
  * before the input, made in setup by the library's own client against this server: a 0-RTT
  * resumption's first flight (its hello offering a ticket this server sealed, change_cipher_spec,
  * an early record), or a plain resumption's hello; the input then fuzzes what a server takes
- * after it accepted a PSK (and 0-RTT). For every input, at every CPU tier, it requires:
+ * after it accepted a PSK (and 0-RTT). 4f's: configuration [0] lists protocols (h2, http/1.1:
+ * a hello's ALPN chosen from, or no_application_protocol) and keeps a key log (each secret read
+ * whole); [1] has an SNI callback - a name beginning "x" refused with unrecognized_name, one
+ * beginning "s" switched to [0], any other kept - so a hello's server_name reaches the copy, the
+ * callback and the switch. For every input, at every CPU tier, it requires:
  *   - each call's answer one receive may give: the octets of one record (no more than given), 0
  *     only when no record is whole and with no event, -1 with EVENT_FAILED; the events only
  *     those a client that cannot key may cause (NONE, CLOSED; and EARLY_DATA, the prefix's own
@@ -108,6 +112,34 @@ static uint64_t fuzz_clock(void *context)
     return 1798761600000ull;
 }
 
+/* fuzz_sni: configuration [1]'s SNI callback (4f): "x..." refused (unrecognized_name), "s..."
+ * switched to configuration [0], others (and none) kept: deterministic, the same at every tier.
+ *   context  unused; name, length  the host_name (NULL, 0: none); config  the switch's.
+ *   Returns 0 or 112. */
+static int fuzz_sni(void *context, const uint8_t *name, size_t length, const httpasm_tls13_server_config **config)
+{
+    (void)context;
+    if (length > 0 && name[0] == 'x')
+        return HTTPASM_TLS_ALERT_UNRECOGNIZED_NAME;
+    if (length > 0 && name[0] == 's')
+        *config = &configs[0];
+    return 0;
+}
+
+static volatile uint64_t fuzz_logged;               /* (the key log's lines, read whole) */
+
+/* fuzz_keylog: configuration [0]'s key log (4f): every octet of each line read, so a line past
+ * its bounds would fault; nothing kept.
+ *   context  unused; label  the label; random  32 octets; secret, length  the secret. */
+static void fuzz_keylog(void *context, const char *label, const uint8_t random[32], const uint8_t *secret, size_t length)
+{
+    (void)context;
+    uint64_t sum = strlen(label) + random[31];
+    for (size_t i = 0; i < length; i++)
+        sum += secret[i];
+    fuzz_logged += sum;
+}
+
 /* reset_replay: the replay filter started afresh (a generation past its start: 0-RTT is not
  * refused for that), so a tier sees the prefix's hello as new as the first tier did. */
 static void reset_replay(void)
@@ -159,7 +191,7 @@ static void make_prefixes(void)
         || client_config.memory > sizeof client_memory || configs[0].memory > sizeof server_memory)
         abort();
     reset_replay();
-    if (httpasm_tls13_client_init(&client, &client_config, client_memory, client_config.memory, NULL, 0, 0) != 0
+    if (httpasm_tls13_client_init(&client, &client_config, client_memory, client_config.memory, NULL) != 0
         || httpasm_tls13_server_init(&server, &configs[0], server_memory, configs[0].memory) != 0)
         abort();
     pump(&client, &server, NULL, NULL);             /* the hello */
@@ -172,8 +204,9 @@ static void make_prefixes(void)
         abort();
     for (int p = 0; p < 2; p++) {
         const uint8_t *queued;
-        if (httpasm_tls13_client_init(&client, &client_config, client_memory, client_config.memory, session, session_n,
-                                      p == 0 ? HTTPASM_TLS_RESUME_EARLY_DATA : 0) != 0
+        if (httpasm_tls13_client_init(&client, &client_config, client_memory, client_config.memory,
+                                      &(httpasm_tls13_client_options){ .session = session, .session_length = session_n,
+                                                                       .flags = p == 0 ? HTTPASM_TLS_RESUME_EARLY_DATA : 0 }) != 0
             || (p == 0 && httpasm_tls13_send(&client, (const uint8_t *)"early", 5) != 5))
             abort();
         prefix_n[p] = httpasm_tls13_output(&client, &queued);
@@ -206,6 +239,14 @@ static void setup(void)
         configs[i].ticket_keys = &ticket_keys;
         configs[i].replay = (httpasm_tls13_replay *)replay_memory;
         configs[i].max_early_data = 1024;
+        static const uint8_t protocols[] = { 2, 'h', '2', 8, 'h', 't', 't', 'p', '/', '1', '.', '1' };
+        if (i == 0) {
+            configs[i].alpn = protocols;
+            configs[i].alpn_length = sizeof protocols;
+            configs[i].keylog = fuzz_keylog;
+        } else {
+            configs[i].sni = fuzz_sni;
+        }
         if (httpasm_tls13_server_config_init(&configs[i], chain, lengths, 1, certificates[i], sizeof certificates[i]) != 0)
             abort();
         memories[i] = guarded(configs[i].memory);

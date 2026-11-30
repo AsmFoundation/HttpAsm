@@ -381,6 +381,10 @@ internal static class TlsSession
     /// <summary>The PSK's octets (one octet).</summary>
     public const int PskLength = 24;
 
+    /// <summary>(4f) The server's record_size_limit on the connection that got the ticket
+    /// (uint16; 0: none): its 0-RTT records' bound.</summary>
+    public const int Limit = 26;
+
     /// <summary>The PSK (48 octets of room).</summary>
     public const int Psk = 32;
 
@@ -391,11 +395,17 @@ internal static class TlsSession
     /// clock: 4.7.1-15's bound).</summary>
     public const int Authenticated = 112;
 
+    /// <summary>(4f) SHA-256 of the server_name it was got under, letters lowered (zeros: none).</summary>
+    public const int ServerName = 120;
+
+    /// <summary>(4f) SHA-256 of the protocol negotiated (zeros: none).</summary>
+    public const int Alpn = 152;
+
     /// <summary>The ticket's octets (uint16).</summary>
-    public const int TicketLength = 120;
+    public const int TicketLength = 184;
 
     /// <summary>The ticket.</summary>
-    public const int Ticket = 122;
+    public const int Ticket = 186;
 
     /// <summary>The PSK a session holds.</summary>
     /// <param name="session">The session.</param>

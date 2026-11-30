@@ -30,13 +30,14 @@
  * each kind of server key, each suite, a HelloRetryRequest,
  * client authentication in the handshake and after it, KeyUpdates, application data and
  * close_notify both ways, a forged Finished and a forged record (see "the engine" below for
- * what the engine publishes by design, and where); and the client engine (engine() too): 13
+ * what the engine publishes by design, and where); and the client engine (engine() too): 14
  * whole handshakes against the server engine, the client's key loaded from a secret PEM text and
  * every octet its random source draws secret, the server holding nothing secret - the library's
  * own two-share offer, every group, each kind of server key verified and of client key signing,
  * each suite, a HelloRetryRequest, client authentication declined, post-handshake requests
  * answered and declined, KeyUpdates, application data and close_notify both ways, a forged
- * record.
+ * record, a named hello with both sides' protocols and key logs (4f); and resumption with 0-RTT
+ * (ct_resumption: 4e's tickets, binders and early data, and a named resumption, 4f).
  *
  * Outside valgrind the client requests do nothing and the run proves nothing: the program then
  * says so and exits 2. Usage: valgrind --error-exitcode=1 ct (tests/ct/run.sh).
@@ -1908,6 +1909,9 @@ typedef struct {
                                                  * request declined with an empty Certificate */
     int post;                                   /* post_handshake_auth offered: two requests after */
     int forge;                                  /* CT_FORGE_RECORD: a server record forged */
+    int names;                                  /* 4f: a server_name through the server's SNI
+                                                 * callback, both sides' protocols and key logs
+                                                 * (ct_name_both); 0 in the scenarios before 4f */
 } ct_client_scenario;
 
 static httpasm_private_key ct_peer_keys[CK_COUNT];
@@ -2021,6 +2025,73 @@ static void ct_pair_pump(ct_events *client_ev, ct_events *server_ev)
     }
 }
 
+/* ---- 4f's names, protocols and key logs under the check ----------------------------------------
+ * A named hello (the client's server_name, the server's SNI callback, both sides' name hashes),
+ * both sides' protocol lists (the server's choice, its hash, a ticket's and a session's copies),
+ * and both sides' key logs, whose callback gets every secret of the schedule as it is made: the
+ * engines hand each over by pointer and length, and memcheck checks here that nothing of theirs
+ * branches on its octets or addresses memory by them on the way (RFC 9850's log is a deliberate
+ * export of the secrets: what the callback does with them is the caller's). The name, the
+ * protocols, the labels and the client random are public by design (all on the wire). */
+static const uint8_t ct_alpn[] = { 2, 'h', '2', 8, 'h', 't', 't', 'p', '/', '1', '.', '1' };
+static const char ct_server_name[] = "ct.example";
+static uint8_t ct_logged[64];                   /* the last secret logged: a copy, never read */
+static unsigned ct_log_lines, ct_sni_calls;     /* the key logs' lines and the SNI callback's calls */
+static int ct_naming;                           /* ct_resume_pair's pairs named (ct_name_both) */
+
+/* ct_keylog: both configurations' key log: the secret copied as a caller's log would take it
+ * (memcpy: nothing branches on its octets; the length, the suite's hash's, is public), the line
+ * counted.
+ *   context  unused; label  the line's label; client_random  the hello's random; secret, length
+ *   the secret (48 octets at most: SHA-384's). */
+static void ct_keylog(void *context, const char *label, const uint8_t client_random[32], const uint8_t *secret,
+                      size_t length)
+{
+    (void)context;
+    (void)label;
+    (void)client_random;
+    memcpy(ct_logged, secret, length <= sizeof ct_logged ? length : sizeof ct_logged);
+    ct_log_lines++;
+}
+
+/* ct_sni: the server's SNI callback: the configuration kept for ct_server_name (the hello's name,
+ * public), unrecognized_name for any other.
+ *   context  unused; name, length  the hello's host_name; config  the connection's (unchanged).
+ *   Returns 0, or 112 (unrecognized_name). */
+static int ct_sni(void *context, const uint8_t *name, size_t length, const httpasm_tls13_server_config **config)
+{
+    (void)context;
+    (void)config;
+    ct_sni_calls++;
+    return length == sizeof ct_server_name - 1 && memcmp(name, ct_server_name, length) == 0 ? 0 : 112;
+}
+
+/* ct_name_both: 4f's settings on both configurations, after their memsets and before their
+ * inits: the same two protocols on each (h2 first: the server's choice), both key logs, and the
+ * server's SNI callback (which also makes its init keep the peer-chain span). */
+static void ct_name_both(void)
+{
+    ct_peer_config.alpn = ct_alpn;
+    ct_peer_config.alpn_length = sizeof ct_alpn;
+    ct_peer_config.keylog = ct_keylog;
+    ct_peer_config.sni = ct_sni;
+    ct_client_config.alpn = ct_alpn;
+    ct_client_config.alpn_length = sizeof ct_alpn;
+    ct_client_config.keylog = ct_keylog;
+}
+
+/* ct_named: whether both connections report 4f's outcome: the server the hello's name, both the
+ * protocol h2 (the server's first, which the client offered).
+ *   Returns 1 when they do, else 0. */
+static int ct_named(void)
+{
+    const uint8_t *name = NULL, *client_protocol = NULL, *server_protocol = NULL;
+    return httpasm_tls13_server_name(&ct_peer, &name) == sizeof ct_server_name - 1
+        && memcmp(name, ct_server_name, sizeof ct_server_name - 1) == 0
+        && httpasm_tls13_alpn(&ct_client_connection, &client_protocol) == 2 && memcmp(client_protocol, "h2", 2) == 0
+        && httpasm_tls13_alpn(&ct_peer, &server_protocol) == 2 && memcmp(server_protocol, "h2", 2) == 0;
+}
+
 /* ct_client_handshake: one client scenario: both sides configured and started, the handshake
  * pumped through, then (unless a forgery ends it) application data each way, a KeyUpdate asked by
  * each side, the post-handshake requests, a forged record, close_notify each way; each step's
@@ -2052,6 +2123,11 @@ static void ct_client_handshake(const ct_client_scenario *s, const char *tier)
     }
     if (s->post)
         ct_client_config.flags = HTTPASM_TLS_CLIENT_POST_AUTH;
+    if (s->names) {
+        ct_name_both();
+        ct_log_lines = 0;
+        ct_sni_calls = 0;
+    }
     const uint8_t *client_chain[1] = { NULL };
     size_t client_lengths[1] = { 0 }, client_count = 0;
     if (s->client_key != CT_NONE) {
@@ -2071,7 +2147,10 @@ static void ct_client_handshake(const ct_client_scenario *s, const char *tier)
         return;
     }
     snprintf(what, sizeof what, "the client engine (%s): init", s->name);
-    if (httpasm_tls13_client_init(&ct_client_connection, &ct_client_config, ct_client_memory, ct_client_config.memory, NULL, 0, 0) != 0) {
+    /* (a named scenario's server_name: the options need not outlive init, which copies it) */
+    httpasm_tls13_client_options named = { .server_name = ct_server_name, .server_name_length = sizeof ct_server_name - 1 };
+    if (httpasm_tls13_client_init(&ct_client_connection, &ct_client_config, ct_client_memory, ct_client_config.memory,
+                                  s->names ? &named : NULL) != 0) {
         expect(0, what, tier);
         httpasm_tls13_wipe(&ct_peer);
         return;
@@ -2095,6 +2174,11 @@ static void ct_client_handshake(const ct_client_scenario *s, const char *tier)
     snprintf(what, sizeof what, "the client engine (%s): the chains", s->name);
     expect(httpasm_tls13_peer_certificates(&ct_client_connection, NULL, NULL) == 1
            && httpasm_tls13_peer_certificates(&ct_peer, NULL, NULL) == expected_count, what, tier);
+    if (s->names) {
+        /* the callback asked once; each side logged its five secrets (no 0-RTT: no early one) */
+        snprintf(what, sizeof what, "the client engine (%s): the name, the protocol, %u key log lines", s->name, ct_log_lines);
+        expect(ct_named() && ct_sni_calls == 1 && ct_log_lines == 10, what, tier);
+    }
 
     /* application data each way: the client's secret, the server's opened under the client's
        secret key */
@@ -2170,41 +2254,44 @@ static void ct_client_handshake(const ct_client_scenario *s, const char *tier)
  * them. */
 static const ct_client_scenario ct_client_scenarios[] = {
     { "the library's offer (X25519MLKEM768's and x25519's shares), Ed25519", 0, { 0 }, HTTPASM_TLS_GROUP_X25519MLKEM768,
-      CK_ED25519, 0, { 0 }, CT_NONE, 0, CT_FORGE_NOTHING },
+      CK_ED25519, 0, { 0 }, CT_NONE, 0, CT_FORGE_NOTHING, 0 },
     { "x448, AES-256-GCM, Ed448, an Ed25519 client", HTTPASM_TLS_AES_256_GCM_SHA384, { HTTPASM_TLS_GROUP_X448 },
-      HTTPASM_TLS_GROUP_X448, CK_ED448, HTTPASM_TLS_CLIENT_AUTH_REQUEST, { 0 }, CK_ED25519, 0, CT_FORGE_NOTHING },
+      HTTPASM_TLS_GROUP_X448, CK_ED448, HTTPASM_TLS_CLIENT_AUTH_REQUEST, { 0 }, CK_ED25519, 0, CT_FORGE_NOTHING, 0 },
     { "secp256r1, ChaCha20-Poly1305, ECDSA P-256, a P-384 client", HTTPASM_TLS_CHACHA20_POLY1305_SHA256,
       { HTTPASM_TLS_GROUP_SECP256R1 }, HTTPASM_TLS_GROUP_SECP256R1, CK_P256, HTTPASM_TLS_CLIENT_AUTH_REQUEST, { 0 },
-      CK_P384, 0, CT_FORGE_NOTHING },
+      CK_P384, 0, CT_FORGE_NOTHING, 0 },
     { "secp384r1, AES-256-GCM, ECDSA P-384, a P-521 client required", HTTPASM_TLS_AES_256_GCM_SHA384,
       { HTTPASM_TLS_GROUP_SECP384R1 }, HTTPASM_TLS_GROUP_SECP384R1, CK_P384, HTTPASM_TLS_CLIENT_AUTH_REQUIRE, { 0 },
-      CK_P521, 0, CT_FORGE_NOTHING },
+      CK_P521, 0, CT_FORGE_NOTHING, 0 },
     { "secp521r1, AES-128-GCM, ECDSA P-521, an RSA-PSS (id-RSASSA-PSS) client", HTTPASM_TLS_AES_128_GCM_SHA256,
       { HTTPASM_TLS_GROUP_SECP521R1 }, HTTPASM_TLS_GROUP_SECP521R1, CK_P521, HTTPASM_TLS_CLIENT_AUTH_REQUEST, { 0 },
-      CK_RSA_PSS, 0, CT_FORGE_NOTHING },
+      CK_RSA_PSS, 0, CT_FORGE_NOTHING, 0 },
     { "ffdhe2048, AES-128-GCM, RSA-PSS (rsaEncryption)", HTTPASM_TLS_AES_128_GCM_SHA256, { HTTPASM_TLS_GROUP_FFDHE2048 },
-      HTTPASM_TLS_GROUP_FFDHE2048, CK_RSA, 0, { 0 }, CT_NONE, 0, CT_FORGE_NOTHING },
+      HTTPASM_TLS_GROUP_FFDHE2048, CK_RSA, 0, { 0 }, CT_NONE, 0, CT_FORGE_NOTHING, 0 },
     { "X25519MLKEM768, ChaCha20-Poly1305, RSA-PSS (id-RSASSA-PSS), an RSA client required",
       HTTPASM_TLS_CHACHA20_POLY1305_SHA256, { HTTPASM_TLS_GROUP_X25519MLKEM768 }, HTTPASM_TLS_GROUP_X25519MLKEM768,
-      CK_RSA_PSS, HTTPASM_TLS_CLIENT_AUTH_REQUIRE, { 0 }, CK_RSA, 0, CT_FORGE_NOTHING },
+      CK_RSA_PSS, HTTPASM_TLS_CLIENT_AUTH_REQUIRE, { 0 }, CK_RSA, 0, CT_FORGE_NOTHING, 0 },
     { "SecP256r1MLKEM768, AES-128-GCM, Ed25519, a P-256 client", HTTPASM_TLS_AES_128_GCM_SHA256,
       { HTTPASM_TLS_GROUP_SECP256R1MLKEM768 }, HTTPASM_TLS_GROUP_SECP256R1MLKEM768, CK_ED25519,
-      HTTPASM_TLS_CLIENT_AUTH_REQUEST, { 0 }, CK_P256, 0, CT_FORGE_NOTHING },
+      HTTPASM_TLS_CLIENT_AUTH_REQUEST, { 0 }, CK_P256, 0, CT_FORGE_NOTHING, 0 },
     { "SecP384r1MLKEM1024, AES-256-GCM, ECDSA P-256, a request declined", HTTPASM_TLS_AES_256_GCM_SHA384,
       { HTTPASM_TLS_GROUP_SECP384R1MLKEM1024 }, HTTPASM_TLS_GROUP_SECP384R1MLKEM1024, CK_P256,
-      HTTPASM_TLS_CLIENT_AUTH_REQUEST, { 0 }, CT_NONE, 0, CT_FORGE_NOTHING },
+      HTTPASM_TLS_CLIENT_AUTH_REQUEST, { 0 }, CT_NONE, 0, CT_FORGE_NOTHING, 0 },
     { "a HelloRetryRequest (x25519's share, secp256r1 the server's first)", HTTPASM_TLS_AES_128_GCM_SHA256,
       { HTTPASM_TLS_GROUP_X25519, HTTPASM_TLS_GROUP_SECP256R1 }, HTTPASM_TLS_GROUP_SECP256R1, CK_ED25519,
       HTTPASM_TLS_SERVER_GROUP_ORDER, { HTTPASM_TLS_GROUP_SECP256R1, HTTPASM_TLS_GROUP_X25519 }, CT_NONE, 0,
-      CT_FORGE_NOTHING },
+      CT_FORGE_NOTHING, 0 },
     { "post-handshake authentication (an Ed448 client: in the handshake, then twice after)",
       HTTPASM_TLS_AES_128_GCM_SHA256, { HTTPASM_TLS_GROUP_X25519 }, HTTPASM_TLS_GROUP_X25519, CK_ED25519,
-      HTTPASM_TLS_CLIENT_AUTH_REQUEST, { 0 }, CK_ED448, 1, CT_FORGE_NOTHING },
+      HTTPASM_TLS_CLIENT_AUTH_REQUEST, { 0 }, CK_ED448, 1, CT_FORGE_NOTHING, 0 },
     { "post-handshake authentication declined (no client key)", HTTPASM_TLS_CHACHA20_POLY1305_SHA256,
       { HTTPASM_TLS_GROUP_X25519 }, HTTPASM_TLS_GROUP_X25519, CK_ED25519, HTTPASM_TLS_CLIENT_AUTH_REQUEST, { 0 },
-      CT_NONE, 1, CT_FORGE_NOTHING },
+      CT_NONE, 1, CT_FORGE_NOTHING, 0 },
     { "a forged record", HTTPASM_TLS_CHACHA20_POLY1305_SHA256, { HTTPASM_TLS_GROUP_X25519 }, HTTPASM_TLS_GROUP_X25519,
-      CK_ED25519, 0, { 0 }, CT_NONE, 0, CT_FORGE_RECORD },
+      CK_ED25519, 0, { 0 }, CT_NONE, 0, CT_FORGE_RECORD, 0 },
+    { "a named hello, both protocol lists, both key logs (4f: x25519, AES-256-GCM, Ed25519)",
+      HTTPASM_TLS_AES_256_GCM_SHA384, { HTTPASM_TLS_GROUP_X25519 }, HTTPASM_TLS_GROUP_X25519, CK_ED25519, 0, { 0 },
+      CT_NONE, 0, CT_FORGE_NOTHING, 1 },
 };
 
 /* ---- the engine: resumption and 0-RTT (M2 step 4e) --------------------------------------------
@@ -2235,7 +2322,9 @@ static uint64_t ct_clock(void *context)
 
 /* ct_resume_pair: both sides configured for 4e and started: the server (ct_peer) with the engine
  * scenarios' secret Ed25519 key, ct_draw, the ticket keys, the replay filter and max_early_data;
- * the client (ct_client_connection) with ct_draw and the clock, offering a session when given.
+ * the client (ct_client_connection) with ct_draw and the clock, offering a session when given;
+ * with ct_naming set, both named as ct_name_both says and the client's hello naming
+ * ct_server_name (4f).
  *   early  the server's max_early_data (0: no 0-RTT); groups, server_groups  the client's two
  *   groups (one share: the first's) and the server's one group; session, length  the session (NULL:
  *   none); flags  client_init's. Returns 0, or 1 when a configuration or a start was refused. */
@@ -2262,6 +2351,8 @@ static int ct_resume_pair(uint32_t early, const uint16_t groups[2], uint16_t ser
     ct_client_config.groups[1] = groups[1];
     ct_client_config.group_count = 2;
     ct_client_config.share_count = 1;
+    if (ct_naming)
+        ct_name_both();
     if (httpasm_tls13_server_config_init(&ct_peer_config, chain, lengths, 1, ct_peer_certificate_message,
                                          sizeof ct_peer_certificate_message) != 0
         || ct_peer_config.memory > sizeof ct_peer_memory
@@ -2271,7 +2362,10 @@ static int ct_resume_pair(uint32_t early, const uint16_t groups[2], uint16_t ser
         || httpasm_tls13_server_init(&ct_peer, &ct_peer_config, ct_peer_memory, ct_peer_config.memory) != 0)
         return 1;
     if (httpasm_tls13_client_init(&ct_client_connection, &ct_client_config, ct_client_memory, ct_client_config.memory,
-                                  session, length, flags) != 0) {
+                                  &(httpasm_tls13_client_options){ .session = session, .session_length = length,
+                                                                   .flags = flags,
+                                                                   .server_name = ct_naming ? ct_server_name : NULL,
+                                                                   .server_name_length = ct_naming ? sizeof ct_server_name - 1 : 0 }) != 0) {
         httpasm_tls13_wipe(&ct_peer);
         return 1;
     }
@@ -2376,6 +2470,51 @@ static void ct_resumption(const char *tier)
     expect((sev.kinds & 1u << HTTPASM_TLS_EVENT_FAILED) && sev.alert == HTTPASM_TLS_ALERT_DECRYPT_ERROR, what, tier);
     httpasm_tls13_wipe(&ct_client_connection);
     httpasm_tls13_wipe(&ct_peer);
+
+    /* 4f: a named full handshake (the SNI callback, both protocol lists, both key logs) whose
+       tickets carry the name's and the protocol's hashes, saved afresh (the earlier sessions are
+       spent: the room holds 8), then a named resumption of the first with 0-RTT accepted, the
+       early secret logged on both sides (RFC 9850 2.1: the server's only as it accepts) */
+    ct_naming = 1;
+    ct_session_count = 0;
+    ct_log_lines = 0;
+    ct_sni_calls = 0;
+    snprintf(what, sizeof what, "4f: a named full handshake's tickets");
+    if (ct_resume_pair(4096, x25519, HTTPASM_TLS_GROUP_X25519, NULL, 0, 0) != 0) {
+        expect(0, what, tier);
+        ct_naming = 0;
+        return;
+    }
+    ct_pair_pump(&cev, &sev);
+    expect((cev.kinds & 1u << HTTPASM_TLS_EVENT_CONNECTED) && (sev.kinds & 1u << HTTPASM_TLS_EVENT_CONNECTED)
+           && ct_session_count == 2 && ct_named() && ct_sni_calls == 1 && ct_log_lines == 10, what, tier);
+    httpasm_tls13_wipe(&ct_client_connection);
+    httpasm_tls13_wipe(&ct_peer);
+    if (ct_session_count < 1) {
+        ct_naming = 0;
+        return;
+    }
+    snprintf(what, sizeof what, "4f: a named resumption with 0-RTT accepted");
+    ct_log_lines = 0;                           /* (the client logs its early secret at init) */
+    if (ct_resume_pair(4096, x25519, HTTPASM_TLS_GROUP_X25519, ct_sessions[0], ct_session_lengths[0],
+                       HTTPASM_TLS_RESUME_EARLY_DATA) != 0) {
+        expect(0, what, tier);
+        ct_naming = 0;
+        return;
+    }
+    secret(early, sizeof early);
+    expect(httpasm_tls13_send(&ct_client_connection, early, sizeof early) == (int64_t)sizeof early, what, tier);
+    public(early, sizeof early);
+    ct_pair_pump(&cev, &sev);
+    expect(cev.connected == (HTTPASM_TLS_EVENT_RESUMED | HTTPASM_TLS_EVENT_EARLY_ACCEPTED)
+           && sev.connected == (HTTPASM_TLS_EVENT_RESUMED | HTTPASM_TLS_EVENT_EARLY_ACCEPTED)
+           && sev.early_length == sizeof early && memcmp(sev.early, early, sizeof early) == 0
+           && ct_named() && ct_sni_calls == 2 && ct_log_lines == 12, what, tier);
+    httpasm_tls13_wipe(&ct_client_connection);
+    httpasm_tls13_wipe(&ct_peer);
+    ct_naming = 0;
+    public(ct_logged, sizeof ct_logged);
+    memset(ct_logged, 0, sizeof ct_logged);
 
     public(&ct_ticket_keys, sizeof ct_ticket_keys);
     memset(&ct_ticket_keys, 0, sizeof ct_ticket_keys);

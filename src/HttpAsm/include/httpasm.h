@@ -259,7 +259,7 @@ uint32_t httpasm_abi_version(void);
  * 29 httpasm_tls_extensions, 30 httpasm_tls13_hello, 31 httpasm_tls13_server_config,
  * 32 httpasm_tls13_event, 33 httpasm_tls13_connection, 34 httpasm_tls13_client_config,
  * 35 httpasm_tls13_ticket_keys, 36 httpasm_tls13_ticket_state, 37 httpasm_tls13_replay (its
- * header); 0 for any other value. */
+ * header), 38 httpasm_tls13_client_options; 0 for any other value. */
 uint32_t httpasm_struct_size(uint32_t which);
 
 /* ------------------------------------------------------------------------------------------
@@ -1710,8 +1710,14 @@ int httpasm_tls13_key_update_read(const uint8_t *body, size_t length);
                                              * tickets we want after a full and a resumed
                                              * handshake (0, 0: none) */
 
-#define HTTPASM_TLS_RESUME_EARLY_DATA   1   /* httpasm_tls13_client_init's flags: with a session
+#define HTTPASM_TLS_RESUME_EARLY_DATA   1   /* httpasm_tls13_client_options.flags: with a session
                                              * that allows it, offer 0-RTT (early data) */
+
+#define HTTPASM_TLS_SERVER_NAME_MAX 253     /* a client's server_name, octets at most (a DNS name
+                                             * without its trailing dot) */
+#define HTTPASM_TLS_HOST_NAME_MAX   255     /* a ClientHello's host_name a server takes, octets at
+                                             * most (longer, or holding a NUL octet:
+                                             * illegal_parameter) */
 
 #define HTTPASM_TLS_EVENT_NONE      0   /* the record was taken; nothing to report (output may wait) */
 #define HTTPASM_TLS_EVENT_CONNECTED 1   /* the handshake completed: event->flags say how
@@ -1782,17 +1788,19 @@ typedef struct httpasm_tls13_ticket_keys {
 int httpasm_tls13_ticket_keys_add(httpasm_tls13_ticket_keys *keys, const uint8_t name[16],
                                   const uint8_t secret[32]);
 
-#define HTTPASM_TLS_TICKET_VERSION     1    /* httpasm_tls13_ticket_state.version */
-#define HTTPASM_TLS_TICKET_LENGTH      176  /* a ticket the engine seals: name, salt, state, tag */
+#define HTTPASM_TLS_TICKET_VERSION     2    /* httpasm_tls13_ticket_state.version (2: with the
+                                               server name and the protocol) */
+#define HTTPASM_TLS_TICKET_LENGTH      240  /* a ticket the engine seals: name, salt, state, tag */
 #define HTTPASM_TLS_TICKET_EARLY_DATA  1    /* ticket state flags: 0-RTT allowed with it */
 #define HTTPASM_TLS_TICKET_CLIENT_AUTH 2    /* the client authenticated: client_leaf its hash */
 #define HTTPASM_TLS_IDENTITY_MAX       1024 /* a ticket_store's identity, octets at most */
 #define HTTPASM_TLS_TICKETS_MAX        8    /* tickets after one handshake, at most */
-#define HTTPASM_TLS_SESSION_HEADER     122  /* a client's session: these octets, then its ticket */
+#define HTTPASM_TLS_SESSION_HEADER     186  /* a client's session: these octets, then its ticket */
 
-/* What a ticket stands for (128 octets): the engine seals it into its own tickets, or hands it
+/* What a ticket stands for (192 octets): the engine seals it into its own tickets, or hands it
  * to the configuration's ticket_store and gets it back from ticket_take. Its psk is a secret;
- * the fields before it are what the engine judges a ticket by. */
+ * the fields before it are what the engine judges a ticket by. A store keeps every field as it
+ * was given: the hashes bind the ticket to its server name and protocol. */
 typedef struct httpasm_tls13_ticket_state {
     uint8_t version;                    /* HTTPASM_TLS_TICKET_VERSION: another is passed over */
     uint8_t flags;                      /* HTTPASM_TLS_TICKET_* */
@@ -1807,6 +1815,12 @@ typedef struct httpasm_tls13_ticket_state {
                                            nothing resumes seven days past it, and tickets made
                                            from a resumption live no longer than what is left
                                            (RFC 9846 4.7.1: the keying material's total lifetime) */
+    uint8_t server_name[32];            /* SHA-256 of the server_name it was issued under, ASCII
+                                           letters lowered (zeros: none): taken back under that
+                                           name alone (RFC 6066 3) */
+    uint8_t alpn[32];                   /* SHA-256 of the protocol negotiated (zeros: none): its
+                                           0-RTT is taken under that protocol alone (RFC 9846
+                                           4.3.10) */
     uint8_t reserved[16];               /* zero */
     uint8_t psk[48];                    /* the PSK: the suite's hash's length used */
 } httpasm_tls13_ticket_state;
@@ -1867,12 +1881,48 @@ int httpasm_tls13_replay_check(httpasm_tls13_replay *filter, const uint8_t *key,
 int httpasm_tls13_binder(int hash, const uint8_t *psk, size_t psk_length, int external,
                          const uint8_t *transcript_hash, uint8_t *binder);
 
-/* A server's settings (256 octets), shared by its connections and read-only while they run. The
+/* The SNI callback (4f, RFC 6066 3): which configuration serves the ClientHello's server_name -
+ * name[0..length), not NUL-terminated (NULL and 0 when the hello named none; a name never holds a
+ * NUL octet and is at most HTTPASM_TLS_HOST_NAME_MAX octets: the engine refuses others). Return 0
+ * to go on with *config: as it is (the configuration the connection started with), or set to
+ * another one - initialized by httpasm_tls13_server_config_init, and fitting the connection's
+ * memory (its max_message no larger, its output_min no larger than the started configuration's
+ * spans left; with client authentication the started configuration's memory must have the
+ * peer-chain span, which a configuration with an SNI callback always has) - which then serves
+ * the whole handshake: its key and certificate, lists, protocols, tickets. Or return an alert to
+ * end the handshake with: HTTPASM_TLS_ALERT_UNRECOGNIZED_NAME for a name this server does not
+ * serve (RFC 6066 3's first way; going on with a default configuration is its second), or
+ * HTTPASM_TLS_ALERT_MISSING_EXTENSION when no name came and one is required (RFC 9846 9.2). Any
+ * other value (negative, over 255) ends it with internal_error, as does a configuration that does
+ * not fit. Called once per connection, on its thread, during httpasm_tls13_receive; it must not
+ * call back into the connection. The name a session resumes under is checked by the engine
+ * (tickets are bound to their server_name), not by the callback. */
+struct httpasm_tls13_server_config;     /* (below: the callback's configuration) */
+typedef int (*httpasm_tls_sni_fn)(void *context, const uint8_t *name, size_t length,
+                                  const struct httpasm_tls13_server_config **config);
+
+/* The key log (4f, RFC 9850's SSLKEYLOGFILE labels): each secret of the key schedule as it is made
+ * - label (a NUL-terminated string: CLIENT_EARLY_TRAFFIC_SECRET, CLIENT_HANDSHAKE_TRAFFIC_SECRET,
+ * SERVER_HANDSHAKE_TRAFFIC_SECRET, CLIENT_TRAFFIC_SECRET_0, SERVER_TRAFFIC_SECRET_0,
+ * EXPORTER_SECRET), the connection's client random, the secret (length octets: the suite's hash's)
+ * - for a diagnostic tool to read a capture with (write each as "label hex(random) hex(secret)").
+ * Called on the connection's thread during the engine's calls; it must not call back into the
+ * connection. A server logs the early secret only when it takes the 0-RTT (9850 2.1).
+ * Footgun: RFC 9850 1.1 - this "MUST NOT be used in a production system": whoever reads the log
+ * reads, and can forge, every logged connection's traffic. A library built with
+ * HttpAsmNoKeyLog=true (or its NoKeyLog configuration) has no key log at all: its configuration
+ * inits refuse one (-1), the guarantee conditional compilation gives a deployment. */
+typedef void (*httpasm_tls_keylog_fn)(void *context, const char *label, const uint8_t client_random[32],
+                                      const uint8_t *secret, size_t length);
+
+/* A server's settings (320 octets), shared by its connections and read-only while they run. The
  * caller sets the "in" fields, then httpasm_tls13_server_config_init sets the rest. Resumption
  * (4e): with ticket_keys (or a ticket store) and a clock, tickets go out after every handshake
  * of a client that offered psk_dhe_ke, and the PSKs they carry are taken back (psk_dhe_ke only:
  * a key exchange beside every PSK); 0-RTT also needs max_early_data and a replay filter (or a
- * single-use store). */
+ * single-use store). Names and protocols (4f): an SNI callback picks the configuration by the
+ * server_name, and alpn lists the protocols in our order of preference - the first the client
+ * also offers is chosen (none in common: no_application_protocol; no list: none chosen). */
 typedef struct httpasm_tls13_server_config {
     const httpasm_private_key *key;     /* in: the server's key; must outlive the configuration */
     httpasm_tls_random_fn random;       /* in: the random source */
@@ -1888,8 +1938,12 @@ typedef struct httpasm_tls13_server_config {
     uint64_t schemes;                   /* out: HTTPASM_TLS_SCHEME_BIT_* the key makes */
     size_t output_min;                  /* out: the output span a connection needs at least */
     size_t memory;                      /* out: a connection's memory (max_message + output_min,
-                                           + max_message with client authentication) */
-    uint64_t reserved[4];
+                                           + max_message with client authentication or an SNI
+                                           callback) */
+    httpasm_tls_sni_fn sni;             /* in: the SNI callback (4f), or NULL: every name is
+                                           served by this configuration */
+    void *sni_context;                  /* in: its first argument */
+    uint64_t reserved[2];               /* zero (init refuses other values) */
     httpasm_tls_time_fn time;           /* in: the clock (4e: required with tickets) */
     void *time_context;                 /* in: its argument */
     httpasm_tls13_ticket_keys *ticket_keys; /* in: the keys that seal our tickets, or NULL */
@@ -1903,17 +1957,26 @@ typedef struct httpasm_tls13_server_config {
     uint8_t tickets;                    /* in: tickets after a full handshake; 0 = 2 (at most 8) */
     uint8_t tickets_resumed;            /* in: after a resumed one; 0 = 1 */
     uint8_t reserved1[6];
-    uint64_t reserved2[4];
+    httpasm_tls_keylog_fn keylog;       /* in: the key log (4f), or NULL. NEVER in production */
+    void *keylog_context;               /* in: its first argument */
+    const uint8_t *alpn;                /* in: the protocols (RFC 7301), a ProtocolNameList's
+                                           contents - each name a length octet then 1 to 255
+                                           octets, e.g. "\x02h2\x08http/1.1" - in our order of
+                                           preference; kept by pointer (it must outlive the
+                                           configuration); NULL: none */
+    uint32_t alpn_length;               /* in: its octets (0 with NULL; else 2 to 65,535) */
+    uint32_t reserved3;
+    uint64_t reserved4[8];              /* zero (init refuses other values) */
 } httpasm_tls13_server_config;
 
-/* A client's settings (256 octets), shared by its connections and read-only while they run;
+/* A client's settings (320 octets), shared by its connections and read-only while they run;
  * the server configuration's layout for every field both have. The caller sets the "in" fields,
  * then httpasm_tls13_client_config_init sets the rest. What a client offers: TLS 1.3 alone (TLS
  * 1.2 is M3's), the suites and groups in this order, key shares for the first share_count
  * groups, the 11 signature schemes the engine verifies, post_handshake_auth with
- * HTTPASM_TLS_CLIENT_POST_AUTH, and middlebox compatibility (a legacy_session_id and one
- * change_cipher_spec). Server name, ALPN and the other extensions of the other documents are
- * M2 step 4f's. */
+ * HTTPASM_TLS_CLIENT_POST_AUTH, middlebox compatibility (a legacy_session_id and one
+ * change_cipher_spec), record_size_limit (2^14 + 1: whole records), the protocols listed in alpn
+ * (4f), and the server_name a connection's options give (httpasm_tls13_client_options). */
 typedef struct httpasm_tls13_client_config {
     const httpasm_private_key *key;     /* in: our key for client authentication, or NULL (a
                                            CertificateRequest is then declined); must outlive
@@ -1945,8 +2008,36 @@ typedef struct httpasm_tls13_client_config {
                                            HTTPASM_TLS_CLIENT_TICKET_REQUEST) */
     uint8_t tickets_resumed;            /* in: its resumption_count */
     uint8_t reserved1[6];
-    uint64_t reserved2[10];
+    uint64_t reserved2[6];
+    httpasm_tls_keylog_fn keylog;       /* in: the key log (4f), or NULL. NEVER in production */
+    void *keylog_context;               /* in: its first argument */
+    const uint8_t *alpn;                /* in: the protocols offered (RFC 7301), a
+                                           ProtocolNameList's contents in our order; kept by
+                                           pointer; NULL: none. The server's choice must be one
+                                           of them (illegal_parameter otherwise) */
+    uint32_t alpn_length;               /* in: its octets (0 with NULL; else 2 to 65,535, and a
+                                           ClientHello that still fits one record: init's -1) */
+    uint32_t reserved3;
+    uint64_t reserved4[8];              /* zero (init refuses other values) */
 } httpasm_tls13_client_config;
+
+/* What one client connection offers beyond its configuration (64 octets; 4f),
+ * httpasm_tls13_client_init's last argument (NULL: none of it). init reads it and keeps what it
+ * needs: the options need not outlive the call, the session must (a second hello names its
+ * ticket again). */
+typedef struct httpasm_tls13_client_options {
+    const uint8_t *session;             /* a session httpasm_tls13_session_save wrote, or NULL */
+    size_t session_length;              /* its octets (0 with NULL) */
+    const char *server_name;            /* the server's DNS name (RFC 6066 3: ASCII, no trailing
+                                           dot, not an IP address; an IDN as its A-labels), not
+                                           NUL-terminated, or NULL for no server_name. Send one
+                                           whenever the server is reached by name (RFC 9846
+                                           4.5.1.2: servers may require it) */
+    size_t server_name_length;          /* its octets (1 to HTTPASM_TLS_SERVER_NAME_MAX; 0 with NULL) */
+    uint32_t flags;                     /* HTTPASM_TLS_RESUME_EARLY_DATA */
+    uint32_t reserved0;                 /* zero */
+    uint64_t reserved[3];               /* zero (init refuses other values) */
+} httpasm_tls13_client_options;
 
 /* What httpasm_tls13_receive reports (32 octets). */
 typedef struct httpasm_tls13_event {
@@ -1958,10 +2049,10 @@ typedef struct httpasm_tls13_event {
     uint32_t reserved;
 } httpasm_tls13_event;
 
-/* One connection's state (3496 octets), opaque; its secrets are secret: httpasm_tls13_wipe it.
+/* One connection's state (3824 octets), opaque; its secrets are secret: httpasm_tls13_wipe it.
  * Best 16-aligned (its record keys are then 16-aligned inside it). */
 typedef struct httpasm_tls13_connection {
-    uint64_t opaque[437];
+    uint64_t opaque[478];
 } httpasm_tls13_connection;
 
 /* Checks a server's configuration and fills its "out" fields: the Certificate message built from
@@ -1971,7 +2062,8 @@ typedef struct httpasm_tls13_connection {
  * SecP384r1MLKEM1024, ffdhe2048-8192) and suites (AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305)
  * where none are given; the sizes a connection needs. Returns 0; -1 for no key or no random
  * source, a list over its bound or naming a group or suite the engine lacks, a flag the engine
- * does not know, or no chain; -2
+ * does not know, no chain, protocols that are not a ProtocolNameList's contents, a reserved field
+ * not zero, or a keylog in a library built without the key log; -2
  * for a certificate that does not parse or a leaf whose key is not config->key's; -3 when
  * buffer is too small (config->certificate_length then holds the octets needed). */
 int httpasm_tls13_server_config_init(httpasm_tls13_server_config *config,
@@ -1979,8 +2071,9 @@ int httpasm_tls13_server_config_init(httpasm_tls13_server_config *config,
                                      size_t count, uint8_t *buffer, size_t capacity);
 
 /* Starts a server connection in memory[0..length), at least config->memory octets (the
- * reassembly span, the peer chain's with client authentication, then the output span), which
- * the connection uses until it is wiped. The configuration must outlive the connection and stay
+ * reassembly span, the peer chain's with client authentication or an SNI callback, then the
+ * output span: a server whose SNI callback switches configurations sizes it for the largest of
+ * them), which the connection uses until it is wiped. The configuration must outlive the connection and stay
  * as init left it while any connection uses it (every connection reads it live). Returns 0, or
  * -1 when length is too small, or when the configuration was edited since init past the bounds
  * that keep a connection inside its memory (the spans' sum over length, 0 or more than 16
@@ -1997,10 +2090,12 @@ int httpasm_tls13_server_init(httpasm_tls13_connection *c, const httpasm_tls13_s
  * 0 (a chain proves nothing without its key). Returns 0; -1 for no random source, a key without
  * a chain or a chain without a key, a list over its bound or naming a group or suite the engine
  * lacks, a share_count over the groups' count or 4, a flag the engine does not know, a
- * max_message under 512 or too small for the shares' private parts, or a key that makes no TLS
- * 1.3 signature; -2 for a certificate that does not parse or a leaf whose key is not
- * config->key's; -3 when buffer is too small (config->certificate_length then holds the octets
- * needed). */
+ * max_message under 512 or too small for the shares' private parts, a key that makes no TLS
+ * 1.3 signature, protocols that are not a ProtocolNameList's contents, so many that the largest
+ * ClientHello would not fit one record (2^14 octets), a reserved field not zero, or a keylog in a
+ * library built without the key log; -2 for a certificate that does not parse or a leaf whose
+ * key is not config->key's; -3 when buffer is too small (config->certificate_length then holds
+ * the octets needed). */
 int httpasm_tls13_client_config_init(httpasm_tls13_client_config *config,
                                      const uint8_t *const *chain, const size_t *lengths,
                                      size_t count, uint8_t *buffer, size_t capacity);
@@ -2013,20 +2108,26 @@ int httpasm_tls13_client_config_init(httpasm_tls13_client_config *config,
  * (X25519MLKEM768: ML-KEM's seed d || z, 64 octets, then X25519's scalar; the SecP hybrids: the
  * ECDH scalar, again while out of range, then the seed); after a HelloRetryRequest, its group's
  * share's; then a CertificateVerify's salt or hedging when the server asks for our certificate.
- * session (4e; NULL and 0 for none): a session httpasm_tls13_session_save wrote, whose PSK the
- * hello offers (with key shares still: psk_dhe_ke); flags HTTPASM_TLS_RESUME_EARLY_DATA with a
- * session that allows it offers 0-RTT: change_cipher_spec follows the hello at once, and
- * httpasm_tls13_send seals early data (up to the session's allowance) until the server's
- * Finished - CONNECTED's flags then say whether the server took it (EARLY_ACCEPTED) or not
- * (EARLY_REJECTED: it never arrived; sending it again is the caller's choice). The session and
- * the configuration must outlive the handshake and stay as given.
+ * options (4f; NULL: none): a server_name for the hello (kept by the connection:
+ * httpasm_tls13_server_name), and a session httpasm_tls13_session_save wrote, whose PSK the
+ * hello offers (with key shares still: psk_dhe_ke) - only under the server_name the session was
+ * got under (RFC 9846 4.7.1-5) - with HTTPASM_TLS_RESUME_EARLY_DATA, and a session that allows
+ * it, 0-RTT: offered only under the session's protocol (none, or one the configuration offers
+ * again), change_cipher_spec right after the hello, and httpasm_tls13_send sealing early data
+ * (up to the session's allowance, in records within its server's record_size_limit) until the
+ * server's Finished - CONNECTED's flags then say whether the server took it (EARLY_ACCEPTED) or
+ * not (EARLY_REJECTED: it never arrived; sending it again is the caller's choice, and only under
+ * the same protocol: httpasm_tls13_alpn, RFC 9846 4.3.10). The session and the configuration must
+ * outlive the handshake and stay as given.
  * Returns 0; -1 when length is too small or the configuration was edited since init past the
- * bounds that keep a connection inside its memory (nothing written); -2 for a session that
- * cannot be offered (not one session_save wrote, past its lifetime or seven days by the
- * configuration's clock, seven days past the full handshake that authenticated the server - a
- * chain of resumptions does not stretch it - no clock to judge it by, or no configured suite of
- * its hash: nothing written; start without it); -1 when the random source failed (the connection is failed,
- * internal_error, nothing queued: wipe it).
+ * bounds that keep a connection inside its memory (nothing written); -3 for options init cannot
+ * take: a flag or a reserved field it does not know, a length without its pointer, a server_name
+ * that is not a DNS host name (nothing written); -2 for a session that cannot be offered (not
+ * one session_save wrote, past its lifetime or seven days by the configuration's clock, seven
+ * days past the full handshake that authenticated the server - a chain of resumptions does not
+ * stretch it - no clock to judge it by, no configured suite of its hash, or got under another
+ * server_name: nothing written; start without it); -1 when the random source failed (the
+ * connection is failed, internal_error, nothing queued: wipe it).
  * The engine proves the server holds its certificate's key: whether that certificate is to be
  * trusted (its issuer, its names, its dates) is the CALLER's decision until M3's validation -
  * look at httpasm_tls13_peer_certificates (or, resumed, httpasm_tls13_resumed's hash of the
@@ -2034,8 +2135,8 @@ int httpasm_tls13_client_config_init(httpasm_tls13_client_config *config,
  * data. Footgun: 0-RTT data is replayable (RFC 9846 8) - send early only what the server may
  * act on twice. */
 int httpasm_tls13_client_init(httpasm_tls13_connection *c, const httpasm_tls13_client_config *config,
-                              uint8_t *memory, size_t length, const uint8_t *session,
-                              size_t session_length, uint32_t flags);
+                              uint8_t *memory, size_t length,
+                              const httpasm_tls13_client_options *options);
 
 /* Takes the record at the start of in[0..length), opened in place (in is the caller's and is
  * written: decrypted records become their plaintext). Returns the record's octets, consumed,
@@ -2133,6 +2234,19 @@ int64_t httpasm_tls13_session_save(const httpasm_tls13_connection *c, size_t ind
  * the chain is not sent again), for a server the client's. A resumed connection has no peer
  * chain (httpasm_tls13_peer_certificates answers -1). */
 int httpasm_tls13_resumed(const httpasm_tls13_connection *c, uint8_t leaf[32]);
+
+/* The server_name of the connection's ClientHello (4f): a server's, as the client sent it (a
+ * resumption's own: RFC 9846 4.7.1-6), or a client's, the one it offered - in *name (NULL
+ * allowed; NULL when none), not NUL-terminated, valid until the connection is wiped. Returns its
+ * octets, 0 when there is none (no server_name, or no ClientHello yet). An HTTP server compares it
+ * with the request's authority (RFC 9110 7.4: a request for another origin is misdirected). */
+size_t httpasm_tls13_server_name(const httpasm_tls13_connection *c, const uint8_t **name);
+
+/* The application protocol the handshake negotiated (4f, RFC 7301: definitive for the connection,
+ * 3.2) in *name (NULL allowed; NULL when none), not NUL-terminated, inside the configuration's own
+ * list (valid while the configuration is). Returns its octets, 0 when none was negotiated or not
+ * yet (a server's is chosen from the ClientHello, a client's arrives in EncryptedExtensions). */
+size_t httpasm_tls13_alpn(const httpasm_tls13_connection *c, const uint8_t **name);
 
 /* Zeroes the connection (its secrets and keys) and its spans' octets. */
 void httpasm_tls13_wipe(httpasm_tls13_connection *c);

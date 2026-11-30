@@ -1113,27 +1113,44 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_tls13_client_config_init")]
     internal static partial int Tls13ClientConfigInit(TlsClientConfig* config, byte** chain, nuint* lengths, nuint count, byte* buffer, nuint capacity);
 
-    /// <summary>int httpasm_tls13_client_init(connection, config, memory, length, session,
-    /// session_length, flags): a client connection started, its ClientHello queued in the output
-    /// (the random source drawn: the client random, the legacy_session_id, the shares' private
-    /// parts), offering the session's PSK when one is given, and 0-RTT with
+    /// <summary>int httpasm_tls13_client_init(connection, config, memory, length, options): a
+    /// client connection started, its ClientHello queued in the output (the random source drawn:
+    /// the client random, the legacy_session_id, the shares' private parts), naming the options'
+    /// server_name (4f), offering their session's PSK when one is given, and 0-RTT with
     /// <see cref="TlsEngine.ResumeEarlyData"/> (change_cipher_spec then follows the hello, and
     /// <see cref="Tls13Send"/> seals early data until the server's Finished).</summary>
     /// <param name="connection">The connection to start.</param>
     /// <param name="config">An initialized client configuration (kept by pointer).</param>
     /// <param name="memory">The connection's spans (kept until it is wiped).</param>
     /// <param name="length">Their octets: config->memory at least.</param>
-    /// <param name="session">A session <see cref="Tls13SessionSave"/> wrote, or null (kept by
-    /// pointer until the handshake completes: a second hello names its ticket again).</param>
-    /// <param name="sessionLength">Its octets (0 with null).</param>
-    /// <param name="flags">HTTPASM_TLS_RESUME_* (0: no 0-RTT).</param>
+    /// <param name="options">The connection's options, or null: read during the call (only
+    /// their session is kept by pointer until the handshake completes: a second hello names its
+    /// ticket again).</param>
     /// <returns>0; -1 when length is too small or the configuration's bounds were edited away
     /// (nothing written), or when the random source failed (the connection failed with
-    /// internal_error, nothing queued); -2 for a session that cannot be offered (malformed,
-    /// expired by the configuration's clock, no clock, no configured suite of its hash: nothing
+    /// internal_error, nothing queued); -3 for options init cannot take (a reserved field or flag,
+    /// a length without its pointer, a server_name that is not a DNS host name: nothing written);
+    /// -2 for a session that cannot be offered (malformed, expired by the configuration's clock,
+    /// no clock, no configured suite of its hash, got under another server_name: nothing
     /// written).</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_tls13_client_init")]
-    internal static partial int Tls13ClientInit(TlsConnection* connection, TlsClientConfig* config, byte* memory, nuint length, byte* session, nuint sessionLength, uint flags);
+    internal static partial int Tls13ClientInit(TlsConnection* connection, TlsClientConfig* config, byte* memory, nuint length, TlsClientOptions* options);
+
+    /// <summary>size_t httpasm_tls13_server_name(connection, &amp;name) (4f): the ClientHello's
+    /// server_name (a server's: the client's; a client's: its own), not NUL-terminated.</summary>
+    /// <param name="connection">The connection.</param>
+    /// <param name="name">Receives the name (null when none); may be null.</param>
+    /// <returns>Its octets (0: none).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_tls13_server_name")]
+    internal static partial nuint Tls13ServerName(TlsConnection* connection, byte** name);
+
+    /// <summary>size_t httpasm_tls13_alpn(connection, &amp;name) (4f): the protocol the handshake
+    /// negotiated, inside the configuration's list.</summary>
+    /// <param name="connection">The connection.</param>
+    /// <param name="name">Receives the name (null when none); may be null.</param>
+    /// <returns>Its octets (0: none, or not yet).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_tls13_alpn")]
+    internal static partial nuint Tls13Alpn(TlsConnection* connection, byte** name);
 
     /// <summary>int64_t httpasm_tls13_session_save(connection, index, out, capacity): a client's
     /// session from the index-th ticket the last TICKET event reported, its header (suite,

@@ -864,8 +864,15 @@ HTTPASM_TLS_CLIENT_POST_AUTH    equ 8       ; offer post_handshake_auth (4.3.6):
 HTTPASM_TLS_CLIENT_TICKET_REQUEST equ 16    ; send ticket_request (RFC 9149) with the configuration's
                                             ; .tickets_new and .tickets_resumed
 
-; httpasm_tls13_client_init's flags (4e)
+; httpasm_tls13_client_options.flags (4e; the options are 4f's)
 HTTPASM_TLS_RESUME_EARLY_DATA   equ 1       ; with a session that allows it, offer early data (0-RTT)
+
+; Server names and protocols (4f: RFC 6066 3, RFC 7301)
+HTTPASM_TLS_SERVER_NAME_MAX     equ 253     ; a client's server_name, octets at most (a DNS name
+                                            ; without its trailing dot: RFC 1035's 255 less the
+                                            ; root's length octets)
+HTTPASM_TLS_HOST_NAME_MAX       equ 255     ; a host_name a server keeps, octets at most (a longer
+                                            ; one, or one holding a NUL octet: illegal_parameter)
 
 ; httpasm_tls13_event.kind
 HTTPASM_TLS_EVENT_NONE          equ 0       ; the record was taken; nothing for the caller (output may wait)
@@ -886,9 +893,10 @@ HTTPASM_TLS_EVENT_EARLY_REJECTED equ 8      ; CONNECTED's flags: 0-RTT was offer
                                             ; client's early data is lost: resending is the caller's)
 
 ; Tickets and resumption (4e; RFC 9846 4.7.1, 4.3.11, 8)
-HTTPASM_TLS_TICKET_VERSION      equ 1       ; httpasm_tls13_ticket_state.version
-HTTPASM_TLS_TICKET_STATE        equ 128     ; httpasm_tls13_ticket_state's octets
-HTTPASM_TLS_TICKET_LENGTH       equ 176     ; a sealed ticket: name 16, salt 16, state, tag 16
+HTTPASM_TLS_TICKET_VERSION      equ 2       ; httpasm_tls13_ticket_state.version (2: 4f's state,
+                                            ; which binds the server name and the protocol)
+HTTPASM_TLS_TICKET_STATE        equ 192     ; httpasm_tls13_ticket_state's octets
+HTTPASM_TLS_TICKET_LENGTH       equ 240     ; a sealed ticket: name 16, salt 16, state, tag 16
 HTTPASM_TLS_TICKET_EARLY_DATA   equ 1       ; ticket state flags: 0-RTT allowed with it
 HTTPASM_TLS_TICKET_CLIENT_AUTH  equ 2       ; the client authenticated: .client_leaf its leaf's hash
 HTTPASM_TLS_IDENTITY_MAX        equ 1024    ; a ticket_store identity's octets at most
@@ -896,8 +904,9 @@ HTTPASM_TLS_TICKET_LIFETIME_DEFAULT equ 7200    ; seconds (OpenSSL's): 0 in the 
 HTTPASM_TLS_TICKET_LIFETIME_MAX equ 604800  ; seven days (4.7.1: no ticket lives longer)
 HTTPASM_TLS_TICKETS_MAX         equ 8       ; tickets after one handshake at most (the configuration's
                                             ; bound; a client's ticket_request asks for fewer or none)
-HTTPASM_TLS_SESSION_HEADER      equ 122     ; a client's session: these octets, then the ticket
-HTTPASM_TLS_SESSION_VERSION     equ 1
+HTTPASM_TLS_SESSION_HEADER      equ 186     ; a client's session: these octets, then the ticket
+HTTPASM_TLS_SESSION_VERSION     equ 2       ; (2: 4f's header, with the server name, the protocol
+                                            ; and the server's record_size_limit)
 HTTPASM_TLS_REPLAY_HEADER       equ 64      ; httpasm_tls13_replay's octets before its slots
 HTTPASM_TLS_REPLAY_MIN          equ 128     ; the header and one line of 8 slots
 HTTPASM_TLS_REPLAY_TOLERANCE_MAX equ 86400000   ; a day, in milliseconds
@@ -905,7 +914,7 @@ HTTPASM_TLS_REPLAY_TOLERANCE_MAX equ 86400000   ; a day, in milliseconds
 HTTPASM_TLS_MESSAGE_DEFAULT     equ 16384   ; the largest handshake message gathered by default
 
 ; httpasm_tls13_server_config: a server's settings, shared by its connections and read-only while
-; they run (256 octets, struct size id 31). The caller fills the "in" fields and calls
+; they run (320 octets, struct size id 31). The caller fills the "in" fields and calls
 ; httpasm_tls13_server_config_init, which fills the rest.
 struc httpasm_tls13_server_config
     .key:               resq 1      ; in: the private key (httpasm_private_key_load), kept by pointer
@@ -922,7 +931,13 @@ struc httpasm_tls13_server_config
     .schemes:           resq 1      ; out: HTTPASM_TLS_SCHEME_BIT_* of the schemes the key makes
     .output_min:        resq 1      ; out: the output span a connection needs at least
     .memory:            resq 1      ; out: a connection's memory: .max_message + .output_min
-    .reserved:          resq 4
+    ; the server name (4f, RFC 6066 3): the caller's choice of a configuration by the name
+    .sni:               resq 1      ; in: int (*)(void *context, const uint8_t *name, size_t length,
+                                    ; const httpasm_tls13_server_config **config): 0 goes on with
+                                    ; *config (another configuration switches to it), an alert
+                                    ; (1-255) ends the handshake with it; 0: names taken as they come
+    .sni_context:       resq 1      ; in: its first argument
+    .reserved:          resq 2      ; zero (4f's delegated credential)
     ; resumption and 0-RTT (4e): the clock both configurations read where the client's does
     .time:              resq 1      ; in: uint64_t (*)(void *context): wall-clock milliseconds
                                     ; (0: none to read); required with tickets
@@ -937,14 +952,26 @@ struc httpasm_tls13_server_config
     .tickets:           resb 1      ; in: tickets after a full handshake (0: 2; at most HTTPASM_TLS_TICKETS_MAX)
     .tickets_resumed:   resb 1      ; in: after a resumed one (0: 1)
     .reserved1:         resb 6
-    .reserved2:         resq 4
+    ; both roles' (4f), where the client configuration has them too: the key log and the protocols
+    .keylog:            resq 1      ; in: void (*)(void *context, const char *label, const uint8_t
+                                    ; client_random[32], const uint8_t *secret, size_t length): each
+                                    ; secret as it is made (RFC 9850's labels); 0: none. NEVER in
+                                    ; production (9850 1.1): whoever holds the log reads the traffic
+    .keylog_context:    resq 1      ; in: its first argument
+    .alpn:              resq 1      ; in: the protocols (RFC 7301), a ProtocolNameList's contents
+                                    ; (each name its length octet, then its octets), our order of
+                                    ; preference; kept by pointer; 0: none offered or chosen
+    .alpn_length:       resd 1      ; in: its octets (0: none; 2 to 65,535)
+    .reserved3:         resd 1
+    .reserved4:         resq 8      ; zero (4f's delegated credential and ECH keys)
 endstruc
 
 ; httpasm_tls13_client_config: a client's settings, shared by its connections and read-only while
-; they run (256 octets, struct size id 34). Every field up to .memory sits where the server
+; they run (320 octets, struct size id 34). Every field up to .memory sits where the server
 ; configuration's does and means the same for a client (the engine's shared routines read
 ; either: the random source, the key, the lists, max_message, the Certificate message, the sizes;
-; tls/config.asm asserts the offsets); .share_count takes the server's reserved space.
+; tls/config.asm asserts the offsets), and so do the clock, the key log and the protocols;
+; .share_count takes the server's .sni.
 struc httpasm_tls13_client_config
     .key:               resq 1      ; in: our key for client authentication, or 0 (a request is
                                     ; then declined: an empty Certificate, 4.5.1-3#2)
@@ -973,7 +1000,31 @@ struc httpasm_tls13_client_config
                                     ; HTTPASM_TLS_CLIENT_TICKET_REQUEST)
     .tickets_resumed:   resb 1      ; in: its resumption_count
     .reserved1:         resb 6
-    .reserved2:         resq 10
+    .reserved2:         resq 6
+    ; where the server configuration has them (4f)
+    .keylog:            resq 1      ; in: the key log (the server configuration's says what), or 0
+    .keylog_context:    resq 1      ; in: its first argument
+    .alpn:              resq 1      ; in: the protocols offered (ProtocolNameList's contents, our
+                                    ; order), kept by pointer; 0: none
+    .alpn_length:       resd 1      ; in: its octets (0: none; 2 to 65,535, and a ClientHello that
+                                    ; still fits one record: init's check)
+    .reserved3:         resd 1
+    .reserved4:         resq 8      ; zero
+endstruc
+
+; httpasm_tls13_client_options: what one client connection offers beyond its configuration (64
+; octets, struct size id 38), httpasm_tls13_client_init's last argument (NULL: nothing). Read by
+; init alone: nothing in it need outlive the call but the session, which a second ClientHello
+; names again.
+struc httpasm_tls13_client_options
+    .session:           resq 1      ; in: a session httpasm_tls13_session_save wrote, or 0 (4e)
+    .session_length:    resq 1      ; in: its octets
+    .server_name:       resq 1      ; in: the server's DNS name (RFC 6066 3: ASCII, no trailing dot,
+                                    ; not an IP address), not NUL-terminated; 0: no server_name
+    .server_name_length: resq 1     ; in: its octets (1 to HTTPASM_TLS_SERVER_NAME_MAX)
+    .flags:             resd 1      ; in: HTTPASM_TLS_RESUME_EARLY_DATA
+    .reserved0:         resd 1      ; zero
+    .reserved:          resq 3      ; zero (4f's ECH configurations)
 endstruc
 
 ; httpasm_tls13_ticket_keys: the server's ticket keys (112 octets, struct size id 35), the
@@ -986,7 +1037,7 @@ struc httpasm_tls13_ticket_keys
     .secrets:           resb 64     ; their secrets (32 each)
 endstruc
 
-; httpasm_tls13_ticket_state: what a ticket stands for (128 octets, struct size id 36): sealed
+; httpasm_tls13_ticket_state: what a ticket stands for (192 octets, struct size id 36): sealed
 ; into the engine's tickets, or kept by the caller's store. The fields before .psk are public
 ; (they steer the handshake); .psk is a secret.
 struc httpasm_tls13_ticket_state
@@ -1001,7 +1052,12 @@ struc httpasm_tls13_ticket_state
     .authenticated:     resq 1      ; when the full handshake behind it authenticated (ms): its own
                                     ; time, carried through resumptions; nothing resumes seven
                                     ; days past it (4.7.1-15: the keying material's total lifetime)
-    .reserved:          resb 16     ; zero (4f's)
+    .server_name:       resb 32     ; (4f) SHA-256 of the server_name it was issued under, ASCII
+                                    ; letters lowered (zeros: none): taken under that name alone
+                                    ; (RFC 6066 3: a server MUST NOT resume under another)
+    .alpn:              resb 32     ; (4f) SHA-256 of the protocol negotiated (zeros: none): 0-RTT
+                                    ; only under the same one (RFC 9846 4.3.10)
+    .reserved:          resb 16     ; zero
     .psk:               resb 48     ; the PSK, the suite's hash's length used
 endstruc
 
@@ -1039,7 +1095,7 @@ struc httpasm_tls13_pending
     .reserved:          resd 1
 endstruc
 
-; httpasm_tls13_connection: one connection's state (3496 octets, struct size id 33), in the
+; httpasm_tls13_connection: one connection's state (3824 octets, struct size id 33), in the
 ; caller's memory; opaque to callers (the C header gives its size only). Its secrets and keys
 ; are secret: wipe it when done (httpasm_tls13_wipe). The same fields serve both roles; where a
 ; client uses one differently, its comment says so (the client's: 4d).
@@ -1127,6 +1183,15 @@ struc httpasm_tls13_connection
     .tickets_pending:   resd 1      ; how many (0 to HTTPASM_TLS_TICKETS_PENDING)
     .reserved5:         resd 1
     .tickets:           resb HTTPASM_TLS_TICKETS_PENDING * httpasm_tls13_pending_size
+    ; the server name and the protocol (4f)
+    .alpn:              resq 1      ; the protocol negotiated (RFC 7301): its length octet, then its
+                                    ; name, inside the configuration's own list (0: none)
+    .name_hash:         resb 32     ; SHA-256 of .server_name, letters lowered (zeros: none): what
+                                    ; tickets and sessions bind (tls/names.asm)
+    .alpn_hash:         resb 32     ; SHA-256 of the protocol's name (zeros: none): 0-RTT's binding
+    .server_name:       resb 256    ; [0] the server_name's octets (0: none), then the name: a
+                                    ; server's, the ClientHello's (a second must repeat it); a
+                                    ; client's, the one it sent (httpasm_tls13_server_name)
 endstruc
 
 ; -----------------------------------------------------------------------------

@@ -40,6 +40,24 @@
   </PropertyGroup>
 
   <!--
+    HttpAsmNoKeyLog=true, with any configuration (dotnet build -p:HttpAsmNoKeyLog=true): the TLS
+    key log (RFC 9850, tls/keylog.asm) assembled out - the configuration inits refuse a keylog
+    callback, so the binary cannot log a key whatever its caller sets. RFC 9850 1.1: the key log
+    "MUST NOT be used in a production system", and conditional compilation is "the best way to
+    ensure that deployed binaries cannot be configured to enable key logging": a deployment that
+    wants that guarantee builds with this. The NoKeyLog configuration (dotnet build -c NoKeyLog)
+    is Release with it, in a folder of its own: tests/run-linux.sh builds it, and
+    tests/native/keylog proves the refusal ("keylog-off off") beside the default build's logging
+    ("keylog on").
+  -->
+  <PropertyGroup Condition="'$(Configuration)' == 'NoKeyLog'">
+    <HttpAsmNoKeyLog>true</HttpAsmNoKeyLog>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(UsingAsmFoundationSdk)' == 'true' and '$(HttpAsmNoKeyLog)' == 'true'">
+    <AsmFlags>$(AsmFlags) -DHTTPASM_NO_KEYLOG</AsmFlags>
+  </PropertyGroup>
+
+  <!--
     The ConstantTime configuration (tests/ct/run.sh builds it; nothing ships it): the same
     sources with HA_DECLASSIFY's body assembled in (httpasm_core.inc): at the few branches on a
     value derived from a secret whose outcome is public by design, the value is marked public

@@ -4,14 +4,14 @@
 ; a sequence lock so a rotation never makes a worker wait), and a ticket sealed from a session's
 ; state and opened back.
 ;
-; A ticket (HTTPASM_TLS_TICKET_LENGTH, 176 octets): the key's 16-octet name, a 16-octet salt
-; drawn for it, the state (httpasm_tls13_ticket_state, 128 octets) sealed by ChaCha20-Poly1305
+; A ticket (HTTPASM_TLS_TICKET_LENGTH, 240 octets): the key's 16-octet name, a 16-octet salt
+; drawn for it, the state (httpasm_tls13_ticket_state, 192 octets) sealed by ChaCha20-Poly1305
 ; under a key of its own - HMAC-SHA256(the key's secret, "httpasm ticket" || salt) - with a zero
 ; nonce (each ticket's key seals once, so no nonce repeats however many tickets one secret
 ; seals; ChaCha20 keeps no key schedule, so a key per ticket costs one HMAC), the name and the
 ; salt as associated data, then the tag. Opening matches the name against the current key's and
 ; the previous one's, derives the same key and verifies the tag. Anything else - a length not
-; 176, a name of no key we hold, a tag that does not verify, a version not ours - is not one of
+; 240, a name of no key we hold, a tag that does not verify, a version not ours - is not one of
 ; our tickets: the caller passes it over (4.3.11: unknown PSKs SHOULD simply be ignored).
 ;
 ; The keys (httpasm_tls13_ticket_keys): a sequence number, odd while httpasm_tls13_ticket_keys_add
@@ -60,6 +60,9 @@ TT_FRAME        equ (TT_IDENTITY + HTTPASM_TLS_IDENTITY_MAX + 2 + 8 + 15) / 16 *
     times -(TT_FRAME > 4032) db 0                   ; (one subtraction takes it)
     times -(TT_MESSAGE + 16 + httpasm_tls_extensions_size > TT_FRAME) db 0
                                                     ; (the leaf's walk uses the message's room)
+    ; (4f: the state's two hashes and the connection's sit side by side, copied as one)
+    times -(httpasm_tls13_ticket_state.alpn != httpasm_tls13_ticket_state.server_name + 32) db 0
+    times -(httpasm_tls13_connection.alpn_hash != httpasm_tls13_connection.name_hash + 32) db 0
 
 section .rodata
 tk_label:       db "httpasm ticket"
@@ -250,7 +253,7 @@ ha_tls_ticket_seal:
     mov     ecx, 32
     mov     r8, r12
     mov     r9d, HTTPASM_TLS_TICKET_STATE
-    call    httpasm_chacha20_poly1305_seal  ; (refuses only lengths past its bounds: 128 is not)
+    call    httpasm_chacha20_poly1305_seal  ; (refuses only lengths past its bounds: 192 is not)
     add     rsp, 16
     mov     r14d, HTTPASM_TLS_TICKET_LENGTH
 .done:
@@ -377,7 +380,7 @@ tk_derive:
 ;   nonce, Hash.length), the state (the suite, the PSK, the times - the chain's authentication,
 ;   carried through resumptions, and the lifetime cut to what is left of its seven days
 ;   (4.7.1-15) - the 0-RTT allowance, the client's authentication: this handshake's leaf hashed,
-;   or a resumed one's carried over)
+;   or a resumed one's carried over; 4f's hashes of the server_name and the protocol)
 ;   sealed by ha_tls_ticket_seal (a salt drawn) or kept by the caller's store, and early_data
 ;   with the configuration's max_early_data when 0-RTT is configured. As many as fit: a full
 ;   output (the caller left too much untaken), a clock that reads 0, a store that declines, and
@@ -410,6 +413,12 @@ ha_tls_tickets_send:
     movzx   eax, word [rbx + httpasm_tls13_connection.suite]
     mov     [rsp + TT_STATE + httpasm_tls13_ticket_state.suite], ax
     mov     [rsp + TT_STATE + httpasm_tls13_ticket_state.created], r12
+    ; the name and the protocol it is issued under (4f): taken back under that server_name alone
+    ; (RFC 6066 3), its 0-RTT under that protocol alone (RFC 9846 4.3.10)
+    lea     rdi, [rsp + TT_STATE + httpasm_tls13_ticket_state.server_name]
+    lea     rsi, [rbx + httpasm_tls13_connection.name_hash]
+    mov     ecx, 64                         ; (.name_hash and .alpn_hash, as the state's two)
+    rep     movsb
     ; the chain's authentication (4.7.1-15): a resumed handshake's is its ticket's (.psk kept it);
     ; a full one authenticated now (its first ticket records the time for the rest)
     mov     rax, [rbx + httpasm_tls13_connection.authenticated]

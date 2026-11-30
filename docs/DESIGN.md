@@ -911,7 +911,12 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
      server engine cannot be made to send one, and a bad Finished runs a good one's compare up to
      its verdict, which is public by design. A mutation proves the check sees the client: its
      Finished compare exiting at the first differing octet was reported at its site, 1,392 times
-     over the three tiers (then reverted).
+     over the three tiers (then reverted). *4f1 added* a 14th, a named hello (the server's SNI
+     callback), both sides' protocol lists and both sides' key logs, whose callback copies each
+     secret as a caller's log would; and to the resumption runs a named full handshake and a
+     named 0-RTT resumption (the early secret logged on both sides): the engines hand the logs
+     every secret by pointer and length, and nothing of theirs branched on one or addressed
+     memory by it.
      *On the hardware,* `tests/ct/dudect.sh` (local only, like the benchmarks: a shared runner's
      timing is noise) applies dudect's method (Reparaz, Balasch and Verbauwhede, DATE 2017) to
      what memcheck cannot run or cannot see: the best tier's SHA-extension and VAES versions (and
@@ -2274,8 +2279,8 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
        choice is made on the second hello, whose binder covers the first hello's hash and the
        retry.
      - **0-RTT on the server**: only with `max_early_data` set and a replay filter given; only
-       for the first identity, a ticket issued with early data, the same suite (and, from 4f, the
-       same ALPN), no retry, a ClientHello fresh (its expected arrival, the ticket's creation time
+       for the first identity, a ticket issued with early data, the same suite (and the same
+       ALPN: 4f1), no retry, a ClientHello fresh (its expected arrival, the ticket's creation time
        plus the client's age, within the filter's tolerance of now) and not seen before. Then
        early_data in EncryptedExtensions, the client's early records opened under its early
        traffic key and delivered as the event EARLY_DATA (not DATA: the caller must treat them as
@@ -2374,7 +2379,94 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
      failing at 0-RTT's change_cipher_spec (an output span edited below its measure), left its
      hello queued on the failed connection.
    - **4f, the extensions** of the other documents (SNI, ALPN, record size limit, delegated
-     credentials, ECH with HPKE, the key log), and **4g, certificate compression**.
+     credentials, ECH with HPKE, the key log), and **4g, certificate compression**. Built in
+     parts, each proven before the next (2026-11-30):
+     - **4f1, names, protocols, record limits and the key log** (`tls/names.asm`,
+       `tls/keylog.asm`, the engines):
+       - **The client's options** (`httpasm_tls13_client_options`, 64 octets, client_init's
+         last argument, NULL for none; 4e's session, length and flags arguments moved into it,
+         no compatibility kept): a session, its flags, and a server_name - a DNS host name (RFC
+         6066 3: ASCII letters, digits, hyphens and underscores in labels of 1 to 63 octets, 253
+         at most, no trailing dot, a last label not all digits: no IP address), else -3 with
+         nothing written, as for a reserved field set or a flag unknown. The name is kept in the
+         connection (the options need not outlive init) and goes first in every hello.
+       - **The server name on the server**: the first hello's host_name (255 octets at most and
+         no NUL octet: illegal_parameter - a callback reading it as a C string would read
+         another name) kept for `httpasm_tls13_server_name` (a resumption's own: RFC 9846
+         4.7.1-6) and handed to the configuration's SNI callback, which answers 0 to go on -
+         with the configuration as it is, or another one, which the connection switches to when
+         it fits the memory the first one split (initialized, its lists within bounds, its
+         max_message and output_min within the spans, a peer-chain span when it asks for client
+         certificates: a configuration with an SNI callback always keeps that span) - or an alert
+         to end with (unrecognized_name, RFC 6066 3; missing_extension for a server that requires
+         a name, RFC 9846 9.2); anything else, and a configuration that does not fit, is
+         internal_error. A second hello must name the same server (illegal_parameter: the
+         configuration was chosen by the first). EncryptedExtensions acknowledges the name with
+         an empty server_name on every handshake, resumptions too: RFC 8448's resumed trace and
+         OpenSSL do, and RFC 6066's "MUST NOT include a server_name extension in the server
+         hello" when resuming was TLS 1.2's ServerHello, where TLS 1.3 never puts one.
+       - **The protocol** (RFC 7301): both configurations list protocols (a ProtocolNameList's
+         contents, kept by pointer, checked at init: names of 1 to 255 octets, 2 to 65,535
+         octets in all; a client's list must leave its largest ClientHello within one record).
+         The server chooses its first protocol the client offers (its own preference, 3.2's
+         SHOULD), from each hello (a retry's second hello decides), before the PSK is judged;
+         none in common is no_application_protocol; no list on either side, no protocol. The
+         client holds the answer to its offer (illegal_parameter for another name; the reader's
+         decode_error for two). `httpasm_tls13_alpn` reports it, inside the configuration's list.
+       - **record_size_limit on the client** (RFC 8449): every hello sends 2^14 + 1 (4's SHOULD:
+         we take whole records). The server's value (64 at least: the reader's illegal_parameter;
+         over 2^14 + 1: illegal_parameter, 4's MAY) bounds every record we protect under this
+         handshake's keys, the handshake key set before EncryptedExtensions included; 0-RTT goes
+         under the session's handshake's limit (4: records keep the limits of the handshake that
+         made their keys), which the session records. max_fragment_length is never sent (an
+         answer carrying it is an extension we did not offer: unsupported_extension; a server
+         ignores a hello's beside record_size_limit, 5).
+       - **Bindings**: the connection keeps SHA-256 of the server name (ASCII letters lowered:
+         DNS names compare so) and of the protocol (zeros for none). A ticket's state carries
+         both (the state grows to 192 octets, version 2, a sealed ticket to 240), and the server
+         takes a ticket only under its own name (RFC 6066 3: a server MUST NOT resume under
+         another; servers whose names share ticket keys would otherwise let a ticket authenticate
+         a client of another name) and its 0-RTT only under its own protocol (RFC 9846 4.3.10).
+         A client's session carries both and the server's record limit (its header grows to 186
+         octets, version 2): it is offered only under its own name (4.7.1-5, 4.3.11-6: -2
+         otherwise), its 0-RTT only when its protocol is none or one the configuration offers
+         again, and a server accepting 0-RTT under another protocol is illegal_parameter
+         (BoringSSL's check).
+       - **The key log** (RFC 9850): a keylog callback in either configuration gets each secret as
+         it is made - CLIENT_EARLY_TRAFFIC_SECRET (the client's when it offers 0-RTT, the
+         server's only when it accepts: 2.1), the handshake and application traffic secrets, the
+         exporter secret - with the label and the connection's client random (the server keeps
+         the hello's). 9850 1.1: "MUST NOT be used in a production system", and conditional
+         compilation is "the best way": the hook is installed in code only (no environment
+         variable is read), and a build with HttpAsmNoKeyLog=true (the NoKeyLog configuration)
+         has none - its inits refuse a keylog callback.
+       - **Configurations grow to 320 octets** (the SNI callback, the key log and the protocols;
+         room for the delegated credential and the ECH keys), their reserved fields refused
+         unless zero; the connection to 3,824.
+       - **Proof**: `TlsNamesTests` (17: the name end to end and its acknowledgment; the
+         callback's switch to configurations of other keys, client authentication included, and
+         its refusals - alerts, answers that are not alerts, configurations that do not fit; the
+         host names a server keeps; a second hello's name; what a client offers, resumptions
+         included; every name client_init refuses and every option; the server's record limit on
+         every record, after a KeyUpdate, and the session's on 0-RTT; the protocol's choice, each
+         side's refusals, the lists both inits refuse; resumption under the same name alone, a
+         name's case aside; the hashes .NET recomputes; 0-RTT under the ticket's protocol alone;
+         the key log on both sides, with 0-RTT accepted and rejected), `TlsNamesInteropTests`
+         (OpenSSL: s_server's -servername with -cert2 and -servername_fatal, its -alpn, s_client's
+         -servername and -alpn, no_application_protocol both ways, and both tools' -keylogfile
+         against our key log line for line), the key log against RFC 8448 sections 3 and 4 (every
+         logged secret the trace's own), TlsClientPskTests' refusal of 0-RTT accepted under
+         another protocol, TlsClientRulesTests' record limits, `tests/native/keylog` (on: both
+         sides log; off: the NoKeyLog build refuses), the stack check (a named hello through the
+         callback's switch, ALPN and the key log), both fuzzers taught names, protocols and the
+         key log (90 s each: the server's 181,904 inputs, the client's 441,817, nothing found),
+         the constant-time check (its handshakes now named, with protocols and the key log: no
+         secret reached a branch), and the coverage gate, whose first run named three markers no test ran: a
+         client with no protocol list resuming a session got under one (no 0-RTT: a test case),
+         a configuration chosen by a callback put on its first configuration after
+         server_init, asking for client certificates with no span kept for one (internal_error:
+         a test case), and the switch's check of the peer-chain span's size, which nothing
+         reaches (both spans are server_init's max_message: proven in `unreachable.tsv`).
 5. *HTTPS:*
    - TLS in the drivers on both backends, with h2 or http/1.1 chosen by ALPN;
    - TLS in the C ABI client;

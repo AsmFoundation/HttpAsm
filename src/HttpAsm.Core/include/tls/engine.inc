@@ -71,6 +71,15 @@ TF_EARLY_WRITE      equ 0x80000     ; a client's: httpasm_tls13_send seals early
 TF_OFFER_PSK        equ 0x200000    ; a client's: our hellos offer the session's PSK
 TF_TICKET_REQUEST   equ 0x400000    ; a server's: the client sent ticket_request (.ticket_request)
 
+; ha_tls_keylog's labels (tls/keylog.asm, 4f; RFC 9850 2.1), in the order its table holds them
+KL_EARLY            equ 0       ; CLIENT_EARLY_TRAFFIC_SECRET
+KL_CLIENT_HS        equ 1       ; CLIENT_HANDSHAKE_TRAFFIC_SECRET
+KL_SERVER_HS        equ 2       ; SERVER_HANDSHAKE_TRAFFIC_SECRET
+KL_CLIENT_AP        equ 3       ; CLIENT_TRAFFIC_SECRET_0
+KL_SERVER_AP        equ 4       ; SERVER_TRAFFIC_SECRET_0
+KL_EXPORTER         equ 5       ; EXPORTER_SECRET
+KL_COUNT            equ 6
+
 ; The engine's bounds
 TE_IGNORED_MAX      equ 32      ; records that bring nothing (change_cipher_spec, empty data,
                                 ; KeyUpdate, user_canceled) taken in a row at most: then
@@ -149,6 +158,24 @@ TE_SESSION_TICKET_MAX equ 4096  ; a ticket a client keeps, at most (4e): a large
 ;                              its octets: verified against the leaf kept in .peer over the
 ;                              transcript so far (the peer's context string: the client's, or
 ;                              with TF_CLIENT the server's) -> eax = 0, or minus an alert
+;   tls/names.asm (4f: the server name and the protocol):
+;     ha_tls_host_name_check   rsi = a name, rdx = its octets -> eax = 0 for a DNS host name a
+;                              client may send (RFC 6066 3), -1 otherwise
+;     ha_tls_alpn_check        rsi = a configuration's protocols, rdx = their octets -> eax = 0
+;                              for a well-formed ProtocolNameList's contents, -1 otherwise
+;     ha_tls_alpn_find         rsi = a list's entry, rdi = a list, rdx = its octets -> rax = the
+;                              list's entry of that name, or 0
+;     ha_tls_alpn_choose       rdi = our list, rsi = its octets, rdx = the client's, rcx = its
+;                              octets -> rax = our first entry the client offers, or 0
+;     ha_tls_name_hash         rdi = out, rsi = a host_name, rdx = its octets: SHA-256 of the
+;                              name lowered (zeros: none, rdx 0); no connection needed
+;     ha_tls_alpn_hash         rdi = out, rsi = a protocol's list entry (or 0): SHA-256 of its
+;                              name (zeros: none)
+;     ha_tls_alpn_listed       rsi = a protocol's hash, rdi = a list, rdx = its octets -> eax = 1
+;                              when one of the list's names has that hash
+;   tls/keylog.asm (4f):
+;     ha_tls_keylog            esi = a KL_* label, rdx = a secret (.hash_length octets): the
+;                              configuration's key log called with it, when there is one
 ;   tls/config.asm:
 ;     ha_tls_config_lists      rbx = a configuration (either role's): groups, suites and
 ;                              max_message checked or given their defaults -> eax = 0 or -1

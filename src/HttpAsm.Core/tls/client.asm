@@ -13,7 +13,9 @@
 ; the 11 signature schemes the engine verifies (tls/sign.asm's ha_tls_request list: what we
 ; offer and what ha_tls_verify accepts are one list), post_handshake_auth when configured, and a
 ; 32-octet legacy_session_id with one change_cipher_spec before our second flight (middlebox
-; compatibility, Appendix E.4, as OpenSSL, BoringSSL and Go always do).
+; compatibility, Appendix E.4, as OpenSSL, BoringSSL and Go always do). 4f: the options'
+; server_name first (a DNS host name client_init checked), the configuration's protocols (ALPN),
+; and record_size_limit of 2^14 + 1 always (RFC 8449 4's SHOULD).
 ;
 ; What we hold the server to:
 ;   - the ServerHello (4.2.3, 4.3.1, 4.3.8): supported_versions present (else protocol_version:
@@ -29,7 +31,11 @@
 ;     (TE_COOKIE_MAX octets at most: internal_error past our bound); the ServerHello after it
 ;     keeps its suite (illegal_parameter, 4.2.4-6#3);
 ;   - EncryptedExtensions with nothing we did not offer (unsupported_extension; supported_groups,
-;     the server's information, 4.3.7, is taken); a CertificateRequest with an empty context
+;     the server's information, 4.3.7, is taken); 4f's: record_size_limit 64 to 2^14 + 1
+;     (illegal_parameter past TLS 1.3's: RFC 8449 4's MAY), bounding our records under this
+;     handshake's keys; server_name's empty acknowledgment when we named the server; one
+;     protocol we offered (illegal_parameter for another: RFC 7301), and with 0-RTT accepted the
+;     session's own (illegal_parameter: 4.3.10); a CertificateRequest with an empty context
 ;     (illegal_parameter, 4.4.2-4.2.1#2; its other extensions ignored, 4.4.2-4.4.1#2); a
 ;     Certificate with an empty context and at least one entry (decode_error, 4.5.1.3-2), its
 ;     entries judged by ha_tls_peer_leaf; the CertificateVerify by ha_tls_verify (a scheme we
@@ -98,6 +104,12 @@ extern ha_tls_sign
 extern ha_tls_peer_leaf
 extern ha_tls_verify
 extern ha_tls_request
+extern ha_tls_host_name_check               ; (4f: tls/names.asm)
+extern ha_tls_keylog                        ; (4f: tls/keylog.asm)
+extern ha_tls_name_hash
+extern ha_tls_alpn_find
+extern ha_tls_alpn_hash
+extern ha_tls_alpn_listed
 
 ; A session (4e): what httpasm_tls13_session_save writes and httpasm_tls13_client_init takes,
 ; HTTPASM_TLS_SESSION_HEADER octets and the ticket. Opaque to the caller (the C header gives its
@@ -110,13 +122,24 @@ CS_AGE_ADD      equ 8                               ; ticket_age_add
 CS_EARLY        equ 12                              ; max_early_data_size
 CS_RECEIVED     equ 16                              ; when the ticket came (our clock, ms)
 CS_PSK_LENGTH   equ 24                              ; the PSK's octets (the suite's hash's)
+CS_LIMIT        equ 26                              ; (4f) the server's record_size_limit on the
+                                                    ; connection that got the ticket (0: none):
+                                                    ; its 0-RTT records' bound (RFC 8449 4: records
+                                                    ; go under the limits of the handshake that
+                                                    ; made their keys)
 CS_PSK          equ 32                              ; the PSK (48 octets of room)
 CS_LEAF         equ 80                              ; SHA-256 of the server's leaf certificate
 CS_AUTHENTICATED equ 112                            ; when the full handshake behind it authenticated
                                                     ; the server (our clock, ms: 4.7.1-15)
-CS_TICKET_LENGTH equ 120                            ; the ticket's octets
-CS_TICKET       equ 122                             ; the ticket: our PSK identity
+CS_SERVER_NAME  equ 120                             ; (4f) SHA-256 of the server_name it was got
+                                                    ; under, lowered (zeros: none): resumed under
+                                                    ; that name alone (4.7.1-5, 4.3.11-6)
+CS_ALPN         equ 152                             ; (4f) SHA-256 of the protocol negotiated
+                                                    ; (zeros: none): 0-RTT under it alone (4.3.10)
+CS_TICKET_LENGTH equ 184                            ; the ticket's octets
+CS_TICKET       equ 186                             ; the ticket: our PSK identity
     times -(CS_TICKET != HTTPASM_TLS_SESSION_HEADER) db 0
+    times -(CS_ALPN != CS_SERVER_NAME + 32) db 0    ; (copied from the connection's two as one)
 
 ; ha_tls_client_hello's modes: which shares the hello carries
 CH_FIRST        equ 0                               ; the first hello's, each drawn
@@ -192,30 +215,44 @@ section .text
 
 ; -----------------------------------------------------------------------------
 ; int httpasm_tls13_client_init(httpasm_tls13_connection *c, const httpasm_tls13_client_config *config,
-;                               uint8_t *memory, size_t length, const uint8_t *session,
-;                               size_t session_length, uint32_t flags)
+;                               uint8_t *memory, size_t length,
+;                               const httpasm_tls13_client_options *options)
 ;   Starts a client connection and queues its ClientHello: the connection zeroed and kept to the
 ;   configuration, memory[0..length) split into the reassembly span (config->max_message octets),
 ;   the peer-chain span (max_message again: our shares' private parts until the ServerHello, then
 ;   the server's certificate_list, kept for the caller) and the output span (the rest,
 ;   config->output_min at least); the random source drawn (the client random, the
 ;   legacy_session_id, then each share's private parts in the hello's order) and the hello
-;   queued in the output (httpasm_tls13_output). With a session (4e: one
-;   httpasm_tls13_session_save wrote) the hello offers its PSK (psk_dhe_ke: still with key
-;   shares), and with HTTPASM_TLS_RESUME_EARLY_DATA in flags and a session that allows it, 0-RTT:
-;   change_cipher_spec follows the hello at once and httpasm_tls13_send seals early data under
-;   the early traffic key until the server's Finished. Returns 0; -1 when length is under
+;   queued in the output (httpasm_tls13_output). options (4f; NULL: none of them): a server_name
+;   (RFC 6066 3, kept in the connection: the options need not outlive the call), and a session
+;   (4e: one httpasm_tls13_session_save wrote) whose PSK the hello offers (psk_dhe_ke: still with
+;   key shares) - only under the server_name it was got under (RFC 9846 4.7.1-5: the client
+;   SHOULD resume only under the same name, and MUST only under one its certificate is valid
+;   for, which the same name is) - and with HTTPASM_TLS_RESUME_EARLY_DATA and a session that
+;   allows it, 0-RTT: under the session's protocol alone (none, or one the configuration offers
+;   again: 4.3.10), in records within the session's record_size_limit (RFC 8449 4),
+;   change_cipher_spec right after the hello, and httpasm_tls13_send sealing early data under the
+;   early traffic key until the server's Finished. Returns 0; -1 when length is under
 ;   config->memory or the configuration no longer holds init's bounds (1 to 16 groups, 1 to 4
 ;   suites, 1 to TE_SHARES_MAX shares and no more than the groups, the shares' private parts
 ;   within max_message: a caller may edit a configuration after init, and these bound what the
-;   engine writes into memory), nothing written; -2 for a session that cannot be offered (one
-;   not written by httpasm_tls13_session_save, a ticket past TE_SESSION_TICKET_MAX, past its
-;   lifetime or seven days by the configuration's clock, no clock to judge it by, or no suite of
-;   its hash in the configuration), nothing written; or -1 when the random source failed (the
-;   connection is then failed, internal_error, and nothing is queued: wipe it). The
-;   configuration and the session must outlive the connection's handshake and stay as given (a
-;   second hello names the session's ticket again). Clobbers the caller-saved registers.
+;   engine writes into memory), nothing written; -3 for options init cannot take (a reserved
+;   field or a flag it does not know, a length without its pointer, a server_name that is not a
+;   DNS host name: ha_tls_host_name_check), nothing written; -2 for a session that cannot be
+;   offered (one not written by httpasm_tls13_session_save, a ticket past TE_SESSION_TICKET_MAX,
+;   past its lifetime or seven days by the configuration's clock, no clock to judge it by, no
+;   suite of its hash in the configuration, or got under another server_name), nothing written;
+;   or -1 when the random source failed (the connection is then failed, internal_error, and
+;   nothing is queued: wipe it). The configuration and the session must outlive the connection's
+;   handshake and stay as given (a second hello names the session's ticket again). Clobbers the
+;   caller-saved registers.
 ; -----------------------------------------------------------------------------
+CI_OPTIONS      equ 0                               ; the options (0: none)
+CI_SESSION_LENGTH equ 8                             ; the session's octets
+CI_FLAGS        equ 16                              ; the options' flags
+CI_NAME_HASH    equ 24                              ; the server_name's hash (32: zeros for none)
+CI_FRAME        equ 56                              ; (six pushes + this: rsp 16-aligned at the calls)
+
 global httpasm_tls13_client_init:function (httpasm_tls13_client_init.end - httpasm_tls13_client_init)
 align 16
 httpasm_tls13_client_init:
@@ -225,16 +262,15 @@ httpasm_tls13_client_init:
     push    r14
     push    r15
     push    rbp
-    sub     rsp, 24                         ; [rsp]: the session's length, [rsp + 8]: flags
-                                            ; (six pushes + 24: rsp 16-aligned at the calls)
+    sub     rsp, CI_FRAME
     mov     rbx, rdi                        ; the connection
     mov     r12, rsi                        ; the configuration
     mov     r13, rdx                        ; memory
     mov     r14, rcx                        ; its length
-    mov     rbp, r8                         ; the session (0: none)
-    mov     [rsp], r9
-    mov     eax, [rsp + 24 + 6 * 8 + 8]     ; flags: the seventh argument, on the caller's stack
-    mov     [rsp + 8], rax
+    mov     [rsp + CI_OPTIONS], r8
+    xor     ebp, ebp                        ; the session (0: none)
+    mov     qword [rsp + CI_SESSION_LENGTH], 0
+    mov     qword [rsp + CI_FLAGS], 0
     mov     eax, -1
     cmp     r14, [r12 + httpasm_tls13_client_config.memory]
     jb      .done
@@ -281,15 +317,69 @@ httpasm_tls13_client_init:
     jc      .done
     cmp     r14, rcx
     jb      .done
+    ; ---- the options (4f), checked whole before anything is written (-3): nothing reserved set
+    ; (a later library's field this one would not honor), the flags this one knows, pointers
+    ; with their lengths, a server_name that is a DNS host name
+    mov     rsi, [rsp + CI_OPTIONS]
+    xor     edx, edx                        ; (no options: no name)
+    test    rsi, rsi
+    jz      .options_hashed
+    mov     eax, -3
+    cmp     dword [rsi + httpasm_tls13_client_options.reserved0], 0
+    jne     .done
+    mov     rcx, [rsi + httpasm_tls13_client_options.reserved]
+    or      rcx, [rsi + httpasm_tls13_client_options.reserved + 8]
+    or      rcx, [rsi + httpasm_tls13_client_options.reserved + 16]
+    jnz     .done
+    mov     ecx, [rsi + httpasm_tls13_client_options.flags]
+    test    ecx, ~HTTPASM_TLS_RESUME_EARLY_DATA
+    jnz     .done
+    mov     [rsp + CI_FLAGS], rcx
+    mov     rbp, [rsi + httpasm_tls13_client_options.session]
+    mov     rcx, [rsi + httpasm_tls13_client_options.session_length]
+    mov     [rsp + CI_SESSION_LENGTH], rcx
+    test    rbp, rbp
+    jnz     .options_session
+    test    rcx, rcx
+    jnz     .done                           ; a length without a session
+.options_session:
+    mov     rdx, [rsi + httpasm_tls13_client_options.server_name_length]
+    mov     rsi, [rsi + httpasm_tls13_client_options.server_name]
+    test    rsi, rsi
+    jnz     .options_named
+    test    rdx, rdx
+    jnz     .done                           ; a length without a name
+    jmp     .options_hashed
+.options_named:
+    call    ha_tls_host_name_check          ; (1 to 253 octets, labels, no address)
+    test    eax, eax
+    mov     eax, -3
+    jnz     .done
+    mov     rsi, [rsp + CI_OPTIONS]
+    mov     rdx, [rsi + httpasm_tls13_client_options.server_name_length]
+    mov     rsi, [rsi + httpasm_tls13_client_options.server_name]
+.options_hashed:
+    ; the name's hash (zeros for none): what the session must have been got under, and what this
+    ; connection's own sessions will carry
+    lea     rdi, [rsp + CI_NAME_HASH]
+    call    ha_tls_name_hash
     ; ---- a session to resume (4e): checked whole before anything is written (-2: the caller
     ; drops it and starts without one)
     test    rbp, rbp
     jz      .fresh
     mov     rsi, rbp
-    mov     rdx, [rsp]
+    mov     rdx, [rsp + CI_SESSION_LENGTH]
     call    .session_check                  ; -> eax = 0, or -2
     test    eax, eax
     jnz     .done
+    ; got under this very server_name (4f: 4.7.1-5; a name's case does not count; no name
+    ; matches only a session got without one)
+    lea     rsi, [rbp + CS_SERVER_NAME]
+    lea     rdi, [rsp + CI_NAME_HASH]
+    mov     ecx, 32
+    repe    cmpsb
+    mov     eax, -2
+    jne     .done
 .fresh:
     ; ---- the connection: zeroed, then the configuration, the role, the spans
     mov     rdi, rbx
@@ -304,12 +394,28 @@ httpasm_tls13_client_init:
     or      eax, TF_POST_AUTH               ; (we offer post_handshake_auth: 4.3.6)
 .role:
     mov     [rbx + httpasm_tls13_connection.flags], eax
+    ; the server_name (4f), kept for the hellos (a second repeats it) and the caller, with its hash
+    mov     rsi, [rsp + CI_OPTIONS]
+    test    rsi, rsi
+    jz      .named
+    mov     rcx, [rsi + httpasm_tls13_client_options.server_name_length]
+    mov     rsi, [rsi + httpasm_tls13_client_options.server_name]
+    test    rsi, rsi
+    jz      .named
+    mov     [rbx + httpasm_tls13_connection.server_name], cl
+    lea     rdi, [rbx + httpasm_tls13_connection.server_name + 1]
+    rep     movsb
+.named:
+    lea     rdi, [rbx + httpasm_tls13_connection.name_hash]
+    lea     rsi, [rsp + CI_NAME_HASH]
+    mov     ecx, 32
+    rep     movsb
     test    rbp, rbp
     jz      .spans
     ; the session kept (its ticket names our PSK in every hello), its PSK copied, its facts for
     ; httpasm_tls13_resumed; 0-RTT when asked for and the session allows it with a suite we offer
     mov     [rbx + httpasm_tls13_connection.session], rbp
-    mov     rax, [rsp]
+    mov     rax, [rsp + CI_SESSION_LENGTH]
     mov     [rbx + httpasm_tls13_connection.session_length], rax
     or      dword [rbx + httpasm_tls13_connection.flags], TF_OFFER_PSK
     lea     rdi, [rbx + httpasm_tls13_connection.psk]
@@ -326,13 +432,30 @@ httpasm_tls13_client_init:
     mov     [rbx + httpasm_tls13_connection.early_suite], ax
     mov     al, [rbp + CS_FLAGS]
     mov     [rbx + httpasm_tls13_connection.resumed_flags], al
-    test    dword [rsp + 8], HTTPASM_TLS_RESUME_EARLY_DATA
+    test    dword [rsp + CI_FLAGS], HTTPASM_TLS_RESUME_EARLY_DATA
     jz      .spans
     test    byte [rbp + CS_FLAGS], HTTPASM_TLS_TICKET_EARLY_DATA
     jz      .spans
-    mov     eax, [rbp + CS_EARLY]
+    cmp     dword [rbp + CS_EARLY], 0
+    je      .spans
+    ; (4f) under the session's protocol: none, or one we offer again (4.3.10: the server takes
+    ; 0-RTT only when it chooses the ticket's protocol; offering it with that protocol missing
+    ; from our list would only lose the early data)
+    mov     rax, [rbp + CS_ALPN]
+    or      rax, [rbp + CS_ALPN + 8]
+    or      rax, [rbp + CS_ALPN + 16]
+    or      rax, [rbp + CS_ALPN + 24]
+    jz      .early_protocol
+    mov     rdi, [r12 + httpasm_tls13_client_config.alpn]
+    test    rdi, rdi
+    jz      .spans                          ; we offer none: the server can choose no protocol
+    lea     rsi, [rbp + CS_ALPN]
+    mov     edx, [r12 + httpasm_tls13_client_config.alpn_length]
+    call    ha_tls_alpn_listed
     test    eax, eax
     jz      .spans
+.early_protocol:
+    mov     eax, [rbp + CS_EARLY]
     movzx   edx, word [rbp + CS_SUITE]      ; the very suite offered (4.3.10: 0-RTT is under it)
     xor     ecx, ecx
 .early_suite:
@@ -345,6 +468,11 @@ httpasm_tls13_client_init:
 .early_offered:
     mov     [rbx + httpasm_tls13_connection.early_limit], eax
     or      dword [rbx + httpasm_tls13_connection.flags], TF_EARLY_OFFERED
+    ; its records within the session's record_size_limit (4f, RFC 8449 4: the early key is the
+    ; session's handshake's; ha_tls_set_write gives it .peer_limit, which this handshake's
+    ; EncryptedExtensions replaces before any other key of ours writes)
+    movzx   eax, word [rbp + CS_LIMIT]
+    mov     [rbx + httpasm_tls13_connection.peer_limit], ax
 .spans:
     mov     [rbx + httpasm_tls13_connection.message], r13
     mov     [rbx + httpasm_tls13_connection.message_capacity], r15
@@ -402,7 +530,7 @@ httpasm_tls13_client_init:
     mov     dword [rbx + httpasm_tls13_connection.alert], HTTPASM_TLS_ALERT_INTERNAL_ERROR
     mov     eax, -1
 .done:
-    add     rsp, 24
+    add     rsp, CI_FRAME
     pop     rbp
     pop     r15
     pop     r14
@@ -572,6 +700,9 @@ ha_tls_client_early:
     lea     rsi, [rsp + CE_TRAFFIC]
     call    ha_tls_set_write
     or      dword [rbx + httpasm_tls13_connection.flags], TF_EARLY_WRITE
+    mov     esi, KL_EARLY                   ; (4f: the key log, when one is installed; under the
+    lea     rdx, [rsp + CE_TRAFFIC]         ; session's hash, still .hash_length's here)
+    call    ha_tls_keylog
 .done:
     xor     eax, eax
     mov     [rbx + httpasm_tls13_connection.suite], ax          ; (the ServerHello's to name)
@@ -591,7 +722,8 @@ ha_tls_client_early:
 ;   CH_AGAIN) -> eax = 0, or minus an alert: internal_error when the random source fails or the
 ;   output cannot hold the hello (the configuration's output_min holds any hello: only a caller
 ;   that left output untaken meets this). The hello is built in place as a plaintext record at
-;   the output's end (TLS 1.3 alone, our suites and groups, the shares, our 11 signature schemes,
+;   the output's end (4f's server_name when there is one, TLS 1.3 alone, our suites and groups,
+;   the shares, our 11 signature schemes, 4f's protocols and record_size_limit,
 ;   post_handshake_auth when we offer it, the cookie), its message published (HA_DECLASSIFY_MEM:
 ;   the drawn random and session id and our shares go out as they are) and added to the
 ;   transcript: the first hello to both contexts (.transcript's SHA-256, .auth_base's SHA-384:
@@ -622,6 +754,19 @@ ha_tls_client_hello:
     jz      .no_post
     add     r13, 4
 .no_post:
+    ; 4f: record_size_limit (6) always; server_name (9 and the name) when the options gave one;
+    ; ALPN (6 and the list) when the configuration offers protocols
+    add     r13, 6
+    movzx   eax, byte [rbx + httpasm_tls13_connection.server_name]
+    test    eax, eax
+    jz      .no_name_room
+    lea     r13, [r13 + rax + 9]
+.no_name_room:
+    mov     eax, [r12 + httpasm_tls13_client_config.alpn_length]
+    cmp     qword [r12 + httpasm_tls13_client_config.alpn], 0
+    je      .no_alpn_room
+    lea     r13, [r13 + rax + 6]
+.no_alpn_room:
     mov     rax, [rsp + CH_COOKIE_LENGTH]
     test    rax, rax
     jz      .no_cookie_room
@@ -707,6 +852,25 @@ ha_tls_client_hello:
     add     rdi, 2
     mov     r15, rdi                        ; the extensions' length, set at the end
     add     rdi, 2
+    ; server_name (RFC 6066 3; 4f), first as browsers send it: one host_name, the options' name
+    movzx   ecx, byte [rbx + httpasm_tls13_connection.server_name]
+    test    ecx, ecx
+    jz      .versions
+    mov     word [rdi], 0x0000              ; 00 00
+    lea     eax, [rcx + 5]
+    xchg    al, ah
+    mov     [rdi + 2], ax                   ; extension_data's octets
+    lea     eax, [rcx + 3]
+    xchg    al, ah
+    mov     [rdi + 4], ax                   ; ServerNameList's
+    mov     byte [rdi + 6], 0               ; NameType host_name
+    mov     eax, ecx
+    xchg    al, ah
+    mov     [rdi + 7], ax                   ; HostName's
+    add     rdi, 9
+    lea     rsi, [rbx + httpasm_tls13_connection.server_name + 1]
+    rep     movsb
+.versions:
     ; supported_versions: TLS 1.3 alone (until M3)
     lea     rsi, [rel cl_versions]
     mov     ecx, 7
@@ -793,6 +957,27 @@ ha_tls_client_hello:
     lea     rsi, [rel ha_tls_request + TE_REQUEST_LENGTH - 22]
     mov     ecx, 22
     rep     movsb
+    ; application_layer_protocol_negotiation (RFC 7301 3.1; 4f): the configuration's list, our
+    ; order of preference (the server chooses by its own)
+    mov     rsi, [r12 + httpasm_tls13_client_config.alpn]
+    test    rsi, rsi
+    jz      .limit
+    mov     ecx, [r12 + httpasm_tls13_client_config.alpn_length]
+    mov     word [rdi], 0x1000              ; 00 10
+    lea     eax, [rcx + 2]
+    xchg    al, ah
+    mov     [rdi + 2], ax                   ; extension_data's octets
+    mov     eax, ecx
+    xchg    al, ah
+    mov     [rdi + 4], ax                   ; ProtocolNameList's
+    add     rdi, 6
+    rep     movsb
+.limit:
+    ; record_size_limit (RFC 8449 4; 4f): 2^14 + 1, the most TLS 1.3 allows - we take whole
+    ; records, and advertising it lets a server state its own limit (4's SHOULD)
+    mov     dword [rdi], 0x02001C00         ; 00 1c 00 02
+    mov     word [rdi + 4], 0x0140          ; 40 01
+    add     rdi, 6
     ; post_handshake_auth (4.3.6), empty, when we answer post-handshake requests
     test    dword [rbx + httpasm_tls13_connection.flags], TF_POST_AUTH
     jz      .cookie
@@ -1190,6 +1375,12 @@ ha_tls_client_message:
     lea     rdx, [rel cl_s_hs]
     lea     r9, [rbx + httpasm_tls13_connection.server_secret]
     call    .derive
+    mov     esi, KL_CLIENT_HS               ; (4f: the key log)
+    lea     rdx, [rbx + httpasm_tls13_connection.client_handshake]
+    call    ha_tls_keylog
+    mov     esi, KL_SERVER_HS
+    lea     rdx, [rbx + httpasm_tls13_connection.server_secret]
+    call    ha_tls_keylog
     lea     rsi, [rbx + httpasm_tls13_connection.server_secret]
     call    ha_tls_set_read
     ; our handshake key writes from here (an alert goes protected, 6.2) - unless our early data
@@ -1322,30 +1513,89 @@ ha_tls_client_message:
     jnz     .answer
     ; what may come (4e besides supported_groups): early_data when the hello it answers offered
     ; 0-RTT (not after a retry), ticket_request when we sent one (RFC 9149 3: its expected_count,
-    ; the server's information)
+    ; the server's information); 4f's record_size_limit (we always send ours), server_name (its
+    ; empty acknowledgment, the reader's check) when we named the server, and the protocol when
+    ; we offered protocols
     mov     rax, [rbp + CL_BLOCK_PRESENT]
-    mov     edx, 1 << HTTPASM_TLS_EXT_SUPPORTED_GROUPS
+    mov     edx, (1 << HTTPASM_TLS_EXT_SUPPORTED_GROUPS) | (1 << HTTPASM_TLS_EXT_RECORD_SIZE_LIMIT)
     test    dword [rbx + httpasm_tls13_connection.flags], TF_EARLY_WRITE
     jz      .ee_request
     or      edx, 1 << HTTPASM_TLS_EXT_EARLY_DATA
 .ee_request:
     mov     rcx, [rbx + httpasm_tls13_connection.config]
     test    dword [rcx + httpasm_tls13_client_config.flags], HTTPASM_TLS_CLIENT_TICKET_REQUEST
-    jz      .ee_allowed
+    jz      .ee_named
     bts     rdx, HTTPASM_TLS_EXT_TICKET_REQUEST ; (bit 34: past an immediate's reach)
+.ee_named:
+    cmp     byte [rbx + httpasm_tls13_connection.server_name], 0
+    je      .ee_protocols
+    or      edx, 1 << HTTPASM_TLS_EXT_SERVER_NAME
+.ee_protocols:
+    cmp     qword [rcx + httpasm_tls13_client_config.alpn], 0
+    je      .ee_allowed
+    or      edx, 1 << HTTPASM_TLS_EXT_ALPN
 .ee_allowed:
     not     rdx
     test    rax, rdx
     jnz     .unsupported_extension
-    xor     ecx, ecx
+    xor     ecx, ecx                        ; (counted bit by bit: POPCNT is not x86-64-v1's)
     bt      rax, HTTPASM_TLS_EXT_SUPPORTED_GROUPS
     adc     ecx, 0
     bt      rax, HTTPASM_TLS_EXT_EARLY_DATA
     adc     ecx, 0
     bt      rax, HTTPASM_TLS_EXT_TICKET_REQUEST
     adc     ecx, 0
+    bt      rax, HTTPASM_TLS_EXT_RECORD_SIZE_LIMIT
+    adc     ecx, 0
+    bt      rax, HTTPASM_TLS_EXT_SERVER_NAME
+    adc     ecx, 0
+    bt      rax, HTTPASM_TLS_EXT_ALPN
+    adc     ecx, 0
     cmp     [rbp + CL_BLOCK_COUNT], ecx
     jne     .unsupported_extension          ; an unknown type: none we offered
+    ; ---- the server's record_size_limit (RFC 8449 4; 4f): over TLS 1.3's 2^14 + 1 is
+    ; illegal_parameter (4's MAY: no server may send more; one that does is broken), under 64 the
+    ; reader's illegal_parameter; it bounds every record we protect under this handshake's keys
+    ; (.peer_limit: ha_tls_set_write gives it to each key set from now; the handshake key, set at
+    ; the ServerHello, takes it here). None sent: whole records (0). The early key, the session's
+    ; handshake's, keeps the session's limit until EndOfEarlyData
+    xor     eax, eax
+    bt      qword [rbp + CL_BLOCK_PRESENT], HTTPASM_TLS_EXT_RECORD_SIZE_LIMIT
+    jnc     .ee_limited
+    mov     rsi, [rbp + CL_BLOCK_DATA + HTTPASM_TLS_EXT_RECORD_SIZE_LIMIT * 8]
+    movzx   eax, word [rsi]                 ; (checked: two octets, 64 at least)
+    xchg    al, ah
+    cmp     eax, HTTPASM_TLS_INNER_MAX
+    ja      .illegal
+.ee_limited:
+    mov     [rbx + httpasm_tls13_connection.peer_limit], ax
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_EARLY_WRITE
+    jnz     .ee_protocol
+    test    eax, eax
+    jnz     .ee_limit_set
+    mov     eax, HTTPASM_TLS_INNER_MAX
+.ee_limit_set:
+    mov     [rbx + httpasm_tls13_connection.write + httpasm_tls13_record_key.limit], eax
+.ee_protocol:
+    ; ---- the protocol (RFC 7301 3.1; 4f): one name (the reader's check), one we offered
+    ; (illegal_parameter: a server may not choose what we did not offer), kept as our list's
+    ; entry with its hash
+    bt      qword [rbp + CL_BLOCK_PRESENT], HTTPASM_TLS_EXT_ALPN
+    jnc     .ee_early
+    mov     rsi, [rbp + CL_BLOCK_DATA + HTTPASM_TLS_EXT_ALPN * 8]
+    add     rsi, 2                          ; the one name, its length octet first
+    mov     rcx, [rbx + httpasm_tls13_connection.config]
+    mov     rdi, [rcx + httpasm_tls13_client_config.alpn]
+    mov     edx, [rcx + httpasm_tls13_client_config.alpn_length]
+    call    ha_tls_alpn_find
+    test    rax, rax
+    jz      .illegal
+    mov     [rbx + httpasm_tls13_connection.alpn], rax
+    lea     rdi, [rbx + httpasm_tls13_connection.alpn_hash]
+    mov     rsi, rax
+    call    ha_tls_alpn_hash
+.ee_early:
+    mov     rax, [rbp + CL_BLOCK_PRESENT]
     ; 0-RTT's answer (4.3.10): early_data takes our early data - only with our PSK taken under
     ; the session's very suite (4.3.11: the server's selected_identity 0; illegal_parameter
     ; otherwise); without it our early data is rejected, its key stops, ours for the handshake
@@ -1358,6 +1608,15 @@ ha_tls_client_message:
     jz      .illegal
     movzx   ecx, word [rbx + httpasm_tls13_connection.early_suite]
     cmp     cx, [rbx + httpasm_tls13_connection.suite]
+    jne     .illegal
+    ; (4f) under the session's protocol (4.3.10: the server takes 0-RTT only so; one that takes
+    ; it under another would have our early data read as the other protocol: illegal_parameter,
+    ; BoringSSL's check)
+    mov     rsi, [rbx + httpasm_tls13_connection.session]
+    add     rsi, CS_ALPN
+    lea     rdi, [rbx + httpasm_tls13_connection.alpn_hash]
+    mov     ecx, 32
+    repe    cmpsb
     jne     .illegal
     or      dword [rbx + httpasm_tls13_connection.flags], TF_EARLY_ACCEPTED
     jmp     .ee_done
@@ -1532,6 +1791,15 @@ ha_tls_client_message:
     mov     ecx, 10
     lea     r9, [rbx + httpasm_tls13_connection.exporter]
     call    .derive_n
+    mov     esi, KL_CLIENT_AP               ; (4f: the key log)
+    lea     rdx, [rbx + httpasm_tls13_connection.client_secret]
+    call    ha_tls_keylog
+    mov     esi, KL_SERVER_AP
+    lea     rdx, [rbx + httpasm_tls13_connection.server_secret]
+    call    ha_tls_keylog
+    mov     esi, KL_EXPORTER
+    lea     rdx, [rbx + httpasm_tls13_connection.exporter]
+    call    ha_tls_keylog
     lea     rsi, [rbx + httpasm_tls13_connection.server_secret]
     call    ha_tls_set_read                 ; the server's records from here: its application key
     ; ---- 0-RTT accepted (4e): EndOfEarlyData (4.6) closes our early data, under the early key,
@@ -2131,7 +2399,8 @@ ha_tls_client_message:
 ;   length field: how many; valid until the next httpasm_tls13_receive, which also forgets
 ;   them): HTTPASM_TLS_SESSION_HEADER octets - the suite, the ticket's lifetime, ticket_age_add
 ;   and 0-RTT allowance, when it came, its PSK, the server's leaf certificate's SHA-256 (this
-;   connection's, or the session it resumed carried) - then the ticket, into out[0..capacity),
+;   connection's, or the session it resumed carried), and 4f's server_name and protocol hashes
+;   and the server's record_size_limit - then the ticket, into out[0..capacity),
 ;   for httpasm_tls13_client_init to resume with. Returns its octets; 0 when there is no such
 ;   ticket (index past the count, no TICKET event since the last call, a server connection); or
 ;   minus the octets it needs when capacity is too small (nothing written). The session holds the
@@ -2173,9 +2442,11 @@ httpasm_tls13_session_save:
     mov     rax, [rdi + httpasm_tls13_connection.ticket_received]
     mov     [rdx + CS_RECEIVED], rax
     xor     eax, eax
-    mov     [rdx + CS_PSK_LENGTH], rax      ; (its octet and the 7 reserved: zero)
+    mov     [rdx + CS_PSK_LENGTH], rax      ; (its octet, the limit and the rest: zero)
     movzx   eax, byte [rdi + httpasm_tls13_connection.hash_length]
     mov     [rdx + CS_PSK_LENGTH], al
+    movzx   eax, word [rdi + httpasm_tls13_connection.peer_limit]
+    mov     [rdx + CS_LIMIT], ax            ; (4f: the server's limit, 0-RTT's bound)
     ; the PSK (48 octets of room: SHA-256's 32 used, the rest zero as the entry holds it)
     push    rdi
     lea     rsi, [r8 + httpasm_tls13_pending.psk]
@@ -2191,6 +2462,12 @@ httpasm_tls13_session_save:
     pop     rdi
     mov     rax, [rdi + httpasm_tls13_connection.authenticated]
     mov     [rdx + CS_AUTHENTICATED], rax
+    push    rdi                             ; (4f: the name and the protocol, as one copy)
+    lea     rsi, [rdi + httpasm_tls13_connection.name_hash]
+    lea     rdi, [rdx + CS_SERVER_NAME]
+    mov     ecx, 64
+    rep     movsb
+    pop     rdi
     mov     eax, r9d
     mov     [rdx + CS_TICKET_LENGTH], ax
     mov     rsi, [r8 + httpasm_tls13_pending.ticket]
