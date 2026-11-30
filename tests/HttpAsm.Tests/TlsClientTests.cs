@@ -110,7 +110,7 @@ public sealed class TlsClientTests
         Assert.Equal(-1, Answer(new TlsClientHarness(groups: [0x001D, 0x0017], shareCount: 3)));
         Assert.Equal(-1, Answer(new TlsClientHarness(flags: TlsEngine.ClientAuthRequest)));
         Assert.Equal(-1, Answer(new TlsClientHarness(flags: TlsEngine.ServerGroupOrder)));
-        Assert.Equal(-1, Answer(new TlsClientHarness(flags: 16)));
+        Assert.Equal(-1, Answer(new TlsClientHarness(flags: 32)));                                    // (16: ticket_request, 4e)
         Assert.Equal(-1, Answer(new TlsClientHarness(maxMessage: 511)));
         Assert.Equal(-1, Answer(new TlsClientHarness(groups: [0x11ED, 0x001D], shareCount: 1, maxMessage: 3215)));
         Assert.Equal(-1, Answer(new TlsClientHarness(groups: [0x001D, 0x11ED], shareCount: 1, maxMessage: 3215)));
@@ -151,15 +151,17 @@ public sealed class TlsClientTests
     /// key_share one entry per configured share in the list's order, each its group's length,
     /// its private parts drawn after the session id (ML-KEM's 64-octet seed then X25519's 32 for
     /// X25519MLKEM768; 32 for x25519); signature_algorithms the 11 schemes; post_handshake_auth
-    /// only when configured. The record_size_limit, server_name and ALPN extensions are absent
-    /// (M2 step 4f). The connection is before its ServerHello (progress 0).
+    /// only when configured; psk_key_exchange_modes always, psk_dhe_ke alone (4e: a server sends
+    /// tickets only to a client that lists a mode, and the engine resumes in that one). The
+    /// record_size_limit, server_name and ALPN extensions are absent (M2 step 4f). The connection
+    /// is before its ServerHello (progress 0).
     /// </summary>
     /// <param name="postAuth">Whether post_handshake_auth is configured.</param>
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
     [Requirement("RFC9846-4.2.2-7.2.1#1", "RFC9846-4.2.2-7.6.1#3", "RFC9846-4.2.2-7.10.1#1", "RFC9846-4.3.1-2#1", "RFC9846-4.3.8-8#2", "RFC9846-4.3.8-10#2",
-        "RFC9846-4.3.8-10#3")]
+        "RFC9846-4.3.8-10#3", "RFC9846-4.3.9-1")]
     public unsafe void SendsItsClientHello(bool postAuth)
     {
         Platform.RequireLinuxX64();
@@ -184,7 +186,8 @@ public sealed class TlsClientTests
         Assert.Equal(32, hello.SessionIdLength);
         Assert.Equal(6u, hello.CipherSuitesLength);
         var extensions = Extensions(message);
-        Assert.Equal([43, 10, 51, 13, .. (postAuth ? new ushort[] { 49 } : [])], extensions.Select(e => e.Type).ToArray());
+        Assert.Equal([43, 10, 51, 13, .. (postAuth ? new ushort[] { 49 } : []), 45], extensions.Select(e => e.Type).ToArray());
+        Assert.Equal([1, 1], extensions[^1].Data);
         Assert.Equal([2, 0x03, 0x04], extensions[0].Data);
         byte[] groups = [.. extensions[1].Data.Skip(2)];
         Assert.Equal(LibraryGroups, Enumerable.Range(0, groups.Length / 2).Select(i => BinaryPrimitives.ReadUInt16BigEndian(groups.AsSpan(2 * i))).ToArray());

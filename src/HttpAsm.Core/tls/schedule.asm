@@ -48,6 +48,8 @@ ks_empty384:    db 0x38, 0xB0, 0x60, 0xA7, 0x51, 0xAC, 0x96, 0x38, 0x4C, 0xD9, 0
 ks_finished:    db "finished"               ; (4.5.3)
 ks_update:      db "traffic upd"            ; (7.2)
 ks_exporter:    db "exporter"               ; (7.5)
+ks_res_binder:  db "res binder"             ; (7.1: the binder key of a resumption PSK)
+ks_ext_binder:  db "ext binder"             ; (an external PSK's)
 
 section .text
 
@@ -275,6 +277,77 @@ httpasm_tls13_finished:
     movdqu  [rsp + FN_KEY + 16], xmm0
     movdqu  [rsp + FN_KEY + 32], xmm0
     add     rsp, FN_FRAME
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    xor     eax, eax
+    ret
+.bad:
+    mov     eax, -1
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; int httpasm_tls13_binder(int hash, const uint8_t *psk, size_t psk_length, int external,
+;                          const uint8_t *transcript_hash, uint8_t *binder)
+;   A PSK binder (RFC 9846 4.3.11.2): computed as a Finished (4.5.3) whose BaseKey is the
+;   binder_key, Derive-Secret(Early Secret, "ext binder" when external is nonzero, else "res
+;   binder", ""), Early Secret = HKDF-Extract(0, PSK) (7.1); into binder[0..Hash.length) over
+;   transcript_hash (Transcript-Hash(Truncate(ClientHello1)), or after a HelloRetryRequest the
+;   hash of message_hash, the retry and Truncate(ClientHello2): the caller hashes them, under the
+;   PSK's hash). The two labels keep a resumption PSK from passing for an external one and back.
+;   Returns 0, or -1 (nothing written) for an unknown hash or a PSK of no octets. The early
+;   secret and the binder key are wiped. Clobbers the caller-saved registers.
+;   Frame: the early secret at BD_EARLY, the binder key at BD_KEY; four pushes + BD_FRAME keep
+;   rsp 16-aligned at the calls.
+; -----------------------------------------------------------------------------
+BD_EARLY        equ 0
+BD_KEY          equ 48
+BD_FRAME        equ 104                             ; (four pushes + 104: rsp 16-aligned at the calls)
+
+global httpasm_tls13_binder:function (httpasm_tls13_binder.end - httpasm_tls13_binder)
+align 16
+httpasm_tls13_binder:
+    KS_LENGTH edi, eax, .bad
+    test    rdx, rdx
+    jz      .bad                            ; no PSK: its "0" would pose as no PSK at all
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    sub     rsp, BD_FRAME
+    mov     ebx, edi                        ; the hash
+    mov     r12d, ecx                       ; external
+    mov     r13, r8                         ; the transcript hash
+    mov     r14, r9                         ; the binder
+    mov     rcx, rsi                        ; extract(hash, salt: none, ikm: the PSK, early)
+    mov     r8, rdx
+    xor     esi, esi
+    xor     edx, edx
+    lea     r9, [rsp + BD_EARLY]
+    call    httpasm_tls13_extract
+    mov     edi, ebx                        ; derive_secret(hash, early, label, 10, Hash(""), key)
+    lea     rsi, [rsp + BD_EARLY]
+    lea     rdx, [rel ks_res_binder]
+    test    r12d, r12d
+    jz      .label
+    lea     rdx, [rel ks_ext_binder]
+.label:
+    mov     ecx, 10
+    xor     r8d, r8d
+    lea     r9, [rsp + BD_KEY]
+    call    httpasm_tls13_derive_secret
+    mov     edi, ebx                        ; finished(hash, binder key, transcript hash, binder)
+    lea     rsi, [rsp + BD_KEY]
+    mov     rdx, r13
+    mov     rcx, r14
+    call    httpasm_tls13_finished
+    mov     rdi, rsp                        ; the early secret and the binder key are secrets
+    xor     eax, eax
+    mov     ecx, BD_FRAME
+    rep     stosb
+    add     rsp, BD_FRAME
     pop     r14
     pop     r13
     pop     r12

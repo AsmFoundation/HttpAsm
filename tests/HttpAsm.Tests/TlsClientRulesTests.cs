@@ -246,8 +246,10 @@ public sealed class TlsClientRulesTests
     }
 
     /// <summary>
-    /// After the handshake: NewSessionTickets are dropped (4.7.1-2#2), no event, data after them
-    /// delivered; 33 in a row are a flood (unexpected_message); a server's KeyUpdate asking for
+    /// After the handshake, for a client without a clock (4e: no session could be judged, so it
+    /// resumes none - TlsClientPskTests has the client that keeps them): NewSessionTickets are
+    /// dropped (4.7.1-2#2), no event, data after them delivered; 33 in a row are a flood
+    /// (unexpected_message); a server's KeyUpdate asking for
     /// ours is followed (our data after it under our next key); a post-handshake request without
     /// our having offered post_handshake_auth is unexpected_message; a ServerHello after the
     /// handshake too.

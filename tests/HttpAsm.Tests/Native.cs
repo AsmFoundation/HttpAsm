@@ -1113,18 +1113,98 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_tls13_client_config_init")]
     internal static partial int Tls13ClientConfigInit(TlsClientConfig* config, byte** chain, nuint* lengths, nuint count, byte* buffer, nuint capacity);
 
-    /// <summary>int httpasm_tls13_client_init(connection, config, memory, length): a client
-    /// connection started, its ClientHello queued in the output (the random source drawn: the
-    /// client random, the legacy_session_id, the shares' private parts).</summary>
+    /// <summary>int httpasm_tls13_client_init(connection, config, memory, length, session,
+    /// session_length, flags): a client connection started, its ClientHello queued in the output
+    /// (the random source drawn: the client random, the legacy_session_id, the shares' private
+    /// parts), offering the session's PSK when one is given, and 0-RTT with
+    /// <see cref="TlsEngine.ResumeEarlyData"/> (change_cipher_spec then follows the hello, and
+    /// <see cref="Tls13Send"/> seals early data until the server's Finished).</summary>
     /// <param name="connection">The connection to start.</param>
     /// <param name="config">An initialized client configuration (kept by pointer).</param>
     /// <param name="memory">The connection's spans (kept until it is wiped).</param>
     /// <param name="length">Their octets: config->memory at least.</param>
+    /// <param name="session">A session <see cref="Tls13SessionSave"/> wrote, or null (kept by
+    /// pointer until the handshake completes: a second hello names its ticket again).</param>
+    /// <param name="sessionLength">Its octets (0 with null).</param>
+    /// <param name="flags">HTTPASM_TLS_RESUME_* (0: no 0-RTT).</param>
     /// <returns>0; -1 when length is too small or the configuration's bounds were edited away
     /// (nothing written), or when the random source failed (the connection failed with
-    /// internal_error, nothing queued).</returns>
+    /// internal_error, nothing queued); -2 for a session that cannot be offered (malformed,
+    /// expired by the configuration's clock, no clock, no configured suite of its hash: nothing
+    /// written).</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_tls13_client_init")]
-    internal static partial int Tls13ClientInit(TlsConnection* connection, TlsClientConfig* config, byte* memory, nuint length);
+    internal static partial int Tls13ClientInit(TlsConnection* connection, TlsClientConfig* config, byte* memory, nuint length, byte* session, nuint sessionLength, uint flags);
+
+    /// <summary>int64_t httpasm_tls13_session_save(connection, index, out, capacity): a client's
+    /// session from the index-th ticket the last TICKET event reported, its header (suite,
+    /// lifetime, age_add, 0-RTT allowance, arrival time, PSK, the server leaf's SHA-256) then the
+    /// ticket.</summary>
+    /// <param name="connection">A client connection whose last receive reported EVENT_TICKET.</param>
+    /// <param name="index">The ticket's index, below the event's length.</param>
+    /// <param name="output">Where the session goes (a secret: it holds the PSK).</param>
+    /// <param name="capacity">Its octets.</param>
+    /// <returns>The session's octets; 0 for no such ticket (or a server connection); minus the
+    /// octets it needs when capacity is too small (nothing written).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_tls13_session_save")]
+    internal static partial long Tls13SessionSave(TlsConnection* connection, nuint index, byte* output, nuint capacity);
+
+    /// <summary>int httpasm_tls13_resumed(connection, leaf): whether the handshake resumed, and the
+    /// peer leaf certificate's SHA-256 the session carried.</summary>
+    /// <param name="connection">The connection.</param>
+    /// <param name="leaf">Receives the hash with 2 (32 octets; null allowed).</param>
+    /// <returns>-1 before the ServerHello or after a failure; 0 full; 1 resumed with no peer
+    /// certificate behind the PSK; 2 resumed with one (leaf written).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_tls13_resumed")]
+    internal static partial int Tls13Resumed(TlsConnection* connection, byte* leaf);
+
+    /// <summary>int httpasm_tls13_ticket_keys_add(keys, name, secret): makes name and secret the
+    /// current ticket key, the old current one kept to open its tickets, an older one dropped.</summary>
+    /// <param name="keys">The keys (zeroed at first).</param>
+    /// <param name="name">16 octets naming it in its tickets.</param>
+    /// <param name="secret">32 octets its sealing keys are derived from.</param>
+    /// <returns>0, or -1 when name is the current key's.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_tls13_ticket_keys_add")]
+    internal static partial int Tls13TicketKeysAdd(TicketKeys* keys, byte* name, byte* secret);
+
+    /// <summary>int httpasm_tls13_replay_init(filter, size, tolerance, now): a 0-RTT replay filter
+    /// in filter[0..size), all slots free, its windows tolerance ms wide, started at now.</summary>
+    /// <param name="filter">The memory (header then slots).</param>
+    /// <param name="size">Its octets (HTTPASM_TLS_REPLAY_MIN at least).</param>
+    /// <param name="tolerance">The freshness bound (ms; 1 to HTTPASM_TLS_REPLAY_TOLERANCE_MAX).</param>
+    /// <param name="now">The clock the checks will be given.</param>
+    /// <returns>0, or -1 for a size or tolerance out of range.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_tls13_replay_init")]
+    internal static partial int Tls13ReplayInit(Replay* filter, nuint size, ulong tolerance, ulong now);
+
+    /// <summary>int httpasm_tls13_replay_check(filter, key, length, expected, now): whether a
+    /// hello's 0-RTT may be accepted (and, when it may, recorded).</summary>
+    /// <param name="filter">An initialized filter.</param>
+    /// <param name="key">The hello's validated octets (14 at least).</param>
+    /// <param name="length">Their count.</param>
+    /// <param name="expected">The hello's expected arrival (ms).</param>
+    /// <param name="now">The clock's time (ms).</param>
+    /// <returns>0 when it may, 1 when it may not.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_tls13_replay_check")]
+    internal static partial int Tls13ReplayCheck(Replay* filter, byte* key, nuint length, ulong expected, ulong now);
+
+    /// <summary>int httpasm_tls13_binder(hash, psk, psk_length, external, transcript_hash,
+    /// binder): a PSK binder (RFC 9846 4.3.11.2) over a transcript hash.</summary>
+    /// <param name="hash">HTTPASM_HASH_SHA256 (3) or HTTPASM_HASH_SHA384 (4).</param>
+    /// <param name="psk">The PSK.</param>
+    /// <param name="pskLength">Its octets (nonzero).</param>
+    /// <param name="external">Nonzero: "ext binder"; 0: "res binder".</param>
+    /// <param name="transcriptHash">The hash of the hello cut before its binders.</param>
+    /// <param name="binder">Receives Hash.length octets.</param>
+    /// <returns>0, or -1 for an unknown hash or an empty PSK.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_tls13_binder")]
+    internal static partial int Tls13Binder(int hash, byte* psk, nuint pskLength, int external, byte* transcriptHash, byte* binder);
+
+    /// <summary>uint64_t httpasm_tls_time(context): CLOCK_REALTIME in milliseconds, the library's
+    /// own clock for configurations' Time.</summary>
+    /// <param name="context">Unused.</param>
+    /// <returns>Milliseconds since the Unix epoch.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_tls_time")]
+    internal static partial ulong TlsTime(void* context);
 
     /// <summary>int64_t httpasm_tls13_receive(connection, in, length, event).</summary>
     /// <param name="connection">The connection.</param>
@@ -1189,8 +1269,8 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_tls13_request_certificate")]
     internal static partial int Tls13RequestCertificate(TlsConnection* connection);
 
-    /// <summary>int httpasm_tls13_peer_certificates(connection, &amp;list, &amp;length): the client's
-    /// certificate_list kept by the connection.</summary>
+    /// <summary>int httpasm_tls13_peer_certificates(connection, &amp;list, &amp;length): the peer's
+    /// certificate_list kept by the connection (none on a resumed one).</summary>
     /// <param name="connection">The connection.</param>
     /// <param name="list">Receives the list (or null).</param>
     /// <param name="length">Receives its octets (or null).</param>

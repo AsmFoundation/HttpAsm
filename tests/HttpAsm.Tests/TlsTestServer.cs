@@ -259,9 +259,10 @@ internal sealed class TlsTestServer : IDisposable
         transcript.Add(serverHello);
         byte[] output = [.. TlsTestClient.Plain(22, serverHello), .. TlsTestClient.Plain(20, [1])];
 
-        // the key schedule (7.1)
+        // the key schedule (7.1): the early secret from the test's PSK when it gives one (4e: the
+        // script resumes; the ServerHello's pre_shared_key is the test's to put in HelloExtra)
         byte[] zeros = new byte[Hash.Length];
-        byte[] early = HKDF.Extract(Hash.Name, zeros, zeros);
+        byte[] early = HKDF.Extract(Hash.Name, Psk ?? zeros, zeros);
         byte[] derived = DeriveSecret(early, "derived", Digest([]));
         handshakeSecret = HKDF.Extract(Hash.Name, secret, derived);
         byte[] th = TranscriptHash();
@@ -453,6 +454,8 @@ internal sealed class TlsTestServer : IDisposable
                         {
                             handshakeTranscript = [.. transcript];
                             read = Keys(clientApplication);
+                            // the resumption secret over ClientHello .. the client's Finished (7.1)
+                            ResumptionSecret = DeriveSecret(master, "res master", TranscriptHash());
                         }
                         else
                         {
@@ -488,8 +491,33 @@ internal sealed class TlsTestServer : IDisposable
     /// <summary>A NewSessionTicket (4.7.1) under our application key.</summary>
     /// <param name="extensions">Its extensions' block contents.</param>
     /// <returns>Its record.</returns>
-    public byte[] Ticket(byte[] extensions) => Seal(22, TlsTestClient.Message(4, [0, 0, 0x1C, 0x20, 1, 2, 3, 4,
-        .. TlsTestClient.V8(1, 2), .. TlsTestClient.V16(9, 9, 9), .. TlsTestClient.V16(extensions)]));
+    public byte[] Ticket(byte[] extensions) => Seal(22, TicketMessage(7200, 0x01020304, [1, 2], [9, 9, 9], extensions));
+
+    /// <summary>A NewSessionTicket message of any shape (4.7.1), not sealed: its fields as given.</summary>
+    /// <param name="lifetime">ticket_lifetime.</param>
+    /// <param name="ageAdd">ticket_age_add.</param>
+    /// <param name="nonce">ticket_nonce.</param>
+    /// <param name="ticket">The ticket.</param>
+    /// <param name="extensions">Its extensions' block contents.</param>
+    /// <returns>The message.</returns>
+    public static byte[] TicketMessage(uint lifetime, uint ageAdd, byte[] nonce, byte[] ticket, byte[] extensions) => TlsTestClient.Message(4,
+        [(byte)(lifetime >> 24), (byte)(lifetime >> 16), (byte)(lifetime >> 8), (byte)lifetime,
+         (byte)(ageAdd >> 24), (byte)(ageAdd >> 16), (byte)(ageAdd >> 8), (byte)ageAdd,
+         .. TlsTestClient.V8(nonce), .. TlsTestClient.V16(ticket), .. TlsTestClient.V16(extensions)]);
+
+    /// <summary>The PSK our key schedule starts from (4e), or null for none (a full handshake's
+    /// zeros). The test puts the ServerHello's pre_shared_key in <see cref="HelloExtra"/> itself, so
+    /// it may also name an identity the client never offered.</summary>
+    public byte[]? Psk { get; set; }
+
+    /// <summary>The resumption secret (7.1), once the client's Finished came.</summary>
+    public byte[] ResumptionSecret { get; private set; } = [];
+
+    /// <summary>A ticket's PSK as the client must derive it (4.7.1): HKDF-Expand-Label of our
+    /// resumption secret, "resumption", the ticket's nonce, Hash.length.</summary>
+    /// <param name="nonce">The ticket's nonce.</param>
+    /// <returns>The PSK.</returns>
+    public byte[] TicketPsk(byte[] nonce) => ExpandLabel(ResumptionSecret, "resumption", nonce, Hash.Length);
 
     /// <summary>Moves the client's record count we expect next: the counterpart of a test
     /// moving the client's own (<see cref="TlsClientHarness.WriteSequence"/>).</summary>

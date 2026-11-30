@@ -63,6 +63,11 @@ extern ha_tls_peer_leaf
 extern ha_tls_verify
 extern ha_tls_request
 extern httpasm_tls13_certificate_read
+extern ha_tls_now                           ; (4e: tickets, resumption and 0-RTT)
+extern ha_tls_ticket_open
+extern ha_tls_tickets_send
+extern httpasm_tls13_binder
+extern httpasm_tls13_replay_check
 
 ; The frame (rbp-based: the local subroutines below are leaves but .put, which realigns)
 SV_HELLO        equ 0                               ; the ClientHello read (httpasm_tls13_hello)
@@ -90,12 +95,29 @@ SV_EXPECT_LENGTH equ SV_SIGNATURE + 8               ; carried, its octets (a Cer
                                                     ; signs nothing: the slots are free)
 SV_SECRET       equ SV_EXTENSIONS + 8               ; the exchange's secret (1024: ffdhe8192's)
 SV_SIGNATURE    equ SV_SECRET + 1024                ; the CertificateVerify's signature (1024)
-SV_FRAME        equ (SV_SIGNATURE + 1024 + 15) / 16 * 16   ; (five pushes + this: aligned)
-SV_SH_FIXED     equ HTTPASM_TLS_RECORD_HEADER + 4 + 2 + 32 + 1 + 32 + 2 + 1 + 2 + 8 + 6 + 6
+SV_TICKET       equ SV_SIGNATURE                    ; 4e: a ticket's state while a PSK is judged
+                                                    ; (a resumed handshake signs nothing; a full
+                                                    ; one signs after the PSKs were passed over)
+SV_COPY         equ SV_TICKET + HTTPASM_TLS_TICKET_STATE   ; the transcript's context, copied for
+                                                    ; the binder's hash
+SV_BINDER       equ SV_COPY + httpasm_sha512_ctx_size      ; the binder we compute (48)
+SV_WALK         equ SV_BINDER + 48                  ; .psk's walk: the next identity
+SV_WALK_END     equ SV_WALK + 8                     ; the identities' end (the binders' length field)
+SV_NOW          equ SV_WALK_END + 8                 ; the clock's time, read once for the walk
+SV_AGE          equ SV_NOW + 8                      ; the identity's obfuscated_ticket_age
+SV_INDEX        equ SV_AGE + 8                      ; the identity's place in the list
+SV_PSK          equ SV_SIGNATURE + 1024             ; the identity taken: its index (-1: none)
+SV_KEY_SHARE    equ SV_PSK + 8                      ; the ServerHello's key_share base (past a
+                                                    ; pre_shared_key extension when there is one)
+SV_FRAME        equ (SV_KEY_SHARE + 8 + 15) / 16 * 16   ; (five pushes + this: aligned)
+    times -(SV_INDEX + 8 > SV_SIGNATURE + 1024) db 0
+    times -(SV_FRAME > 4032) db 0                   ; (one subtraction takes it: HA_STACK_DOWN's rule)
+SV_SH_FIXED     equ HTTPASM_TLS_RECORD_HEADER + 4 + 2 + 32 + 1 + 32 + 2 + 1 + 2 + 8 + 6 + 6 + 6
                                                     ; a ServerHello's record but its share (the
                                                     ; longest session id echoed, key_share's and
-                                                    ; supported_versions' headers), and a
-                                                    ; change_cipher_spec's record after it
+                                                    ; supported_versions' headers, pre_shared_key's
+                                                    ; 6: 4e), and a change_cipher_spec's record
+                                                    ; after it
 
 section .rodata
 ; SHA-256("HelloRetryRequest"): a HelloRetryRequest's random (4.2.3)
@@ -104,6 +126,7 @@ sv_retry_random:
     db 0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C
 sv_derived:     db "derived"                ; the key schedule's labels (7.1), "tls13 " added by
 sv_c_hs:        db "c hs traffic"           ; httpasm_tls13_expand_label
+sv_c_e:         db "c e traffic"            ; (4e: the client's early traffic secret)
 sv_s_hs:        db "s hs traffic"
 sv_c_ap:        db "c ap traffic"
 sv_s_ap:        db "s ap traffic"
@@ -292,6 +315,8 @@ ha_tls_server_message:
     mov     ecx, [rbx + httpasm_tls13_connection.state]
     cmp     ecx, TS_WAIT_FINISHED
     je      .wait_finished
+    cmp     ecx, TS_WAIT_EOED
+    je      .wait_eoed
     cmp     ecx, TS_WAIT_CERT
     je      .wait_cert
     cmp     ecx, TS_WAIT_CV
@@ -324,6 +349,13 @@ ha_tls_server_message:
     mov     edx, 0x0304
     call    .find_pair
     jnc     .protocol_version
+    ; a PSK offered without psk_key_exchange_modes: the server MUST abort (4.3.9-2#2), whatever
+    ; it would have done with the PSK
+    bt      qword [rbp + SV_PRESENT], HTTPASM_TLS_EXT_PRE_SHARED_KEY
+    jnc     .modes_known
+    bt      qword [rbp + SV_PRESENT], HTTPASM_TLS_EXT_PSK_KEY_EXCHANGE_MODES
+    jnc     .missing
+.modes_known:
     ; the client's record_size_limit (RFC 8449), 2^14 + 1 at most, bounds what we protect
     xor     eax, eax
     bt      qword [rbp + SV_PRESENT], HTTPASM_TLS_EXT_RECORD_SIZE_LIMIT
@@ -372,10 +404,11 @@ ha_tls_server_message:
     je      .compat_known
     or      dword [rbx + httpasm_tls13_connection.flags], TF_COMPAT
 .compat_known:
-    ; early data offered: not taken (no PSK before 4e), so its records are skipped (4.3.10)
+    ; early data offered: its records are skipped (4.3.10) unless .psk accepts the 0-RTT (4e),
+    ; which then clears TF_SKIP_EARLY
     bt      qword [rbp + SV_PRESENT], HTTPASM_TLS_EXT_EARLY_DATA
     jnc     .early_known
-    or      dword [rbx + httpasm_tls13_connection.flags], TF_SKIP_EARLY
+    or      dword [rbx + httpasm_tls13_connection.flags], TF_SKIP_EARLY | TF_EARLY_OFFERED
 .early_known:
     bt      qword [rbp + SV_PRESENT], HTTPASM_TLS_EXT_POST_HANDSHAKE_AUTH
     jnc     .negotiate
@@ -403,9 +436,13 @@ ha_tls_server_message:
     jc      .illegal
 
 .negotiate:
-    ; ---- the signature scheme: the client's order among the key's (4.3.3)
+    ; ---- the signature scheme: the client's order among the key's (4.3.3). Required without a
+    ; PSK (9.2); when the hello offers one this server might take (4e), its absence or a list
+    ; with nothing in common waits for .psk's verdict (the scheme 0 meanwhile), refused only if
+    ; no PSK is taken (.scheme_check)
+    mov     word [rbx + httpasm_tls13_connection.scheme], 0
     bt      qword [rbp + SV_PRESENT], HTTPASM_TLS_EXT_SIGNATURE_ALGORITHMS
-    jnc     .missing
+    jnc     .scheme_absent
     mov     rsi, [rbp + SV_DATA + HTTPASM_TLS_EXT_SIGNATURE_ALGORITHMS * 8]
     movzx   ecx, word [rsi]
     xchg    cl, ch                          ; the list's octets (checked: pairs, one at least)
@@ -414,7 +451,7 @@ ha_tls_server_message:
     mov     r9, [r8 + httpasm_tls13_server_config.schemes]
 .scheme_next:
     test    ecx, ecx
-    jz      .handshake_failure
+    jz      .scheme_none
     movzx   eax, word [rsi]
     xchg    al, ah
     call    .scheme_bit
@@ -430,7 +467,16 @@ ha_tls_server_message:
     movzx   eax, word [rsi]
     xchg    al, ah
     mov     [rbx + httpasm_tls13_connection.scheme], ax
+    jmp     .groups
+.scheme_absent:
+    call    .psk_possible
+    jnc     .missing                        ; no PSK we could take: signature_algorithms required
+    jmp     .groups
+.scheme_none:
+    call    .psk_possible
+    jnc     .handshake_failure
 
+.groups:
     ; ---- the groups (9.2: both lists required without a PSK)
     bt      qword [rbp + SV_PRESENT], HTTPASM_TLS_EXT_SUPPORTED_GROUPS
     jnc     .missing
@@ -519,19 +565,52 @@ ha_tls_server_message:
     jne     .illegal
     cmp     qword [rbp + SV_RANK], HTTPASM_TLS_GROUPS_MAX
     jae     .illegal                        ; (never: the retry named one of ours)
+    ; a PSK (4e) judged before the hello joins the transcript: its binder covers message_hash,
+    ; the retry and this hello cut before the binders (4.3.11.2)
+    call    .psk
+    test    eax, eax
+    jnz     .answer
     mov     rsi, r12                        ; after message_hash and the retry: this hello
     mov     rdx, r13
     call    ha_tls_transcript_add
-    jmp     .exchange
+    jmp     .resumption
 .chosen:
     mov     rax, [rbp + SV_RANK]
     mov     rcx, [rbx + httpasm_tls13_connection.config]
     movzx   eax, word [rcx + httpasm_tls13_server_config.groups + rax * 2]
     mov     [rbx + httpasm_tls13_connection.group], ax
     call    ha_tls_transcript_init          ; the transcript starts with this hello (4.1)
+    call    .psk                            ; (4e: its binder covers this hello, cut)
+    test    eax, eax
+    jnz     .answer
     mov     rsi, r12
     mov     rdx, r13
     call    ha_tls_transcript_add
+    ; 0-RTT accepted: the client's early traffic secret, over this hello (7.1), opens its early
+    ; data from now; its handshake key waits for its EndOfEarlyData
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_EARLY_ACCEPTED
+    jz      .resumption
+    lea     rdi, [rbp + SV_HASH]
+    call    ha_tls_transcript_hash
+    movzx   edi, byte [rbx + httpasm_tls13_connection.hash]
+    lea     rsi, [rbp + SV_EARLY]
+    lea     rdx, [rel sv_c_e]
+    mov     ecx, 11
+    lea     r8, [rbp + SV_HASH]
+    lea     r9, [rbp + SV_VERIFY]           ; (free until the Finished: the early secret's slot)
+    call    httpasm_tls13_derive_secret
+.resumption:
+    ; ---- a full handshake needs the scheme .negotiate may have left open (4e); then the
+    ; tickets this connection will owe (4.7.1, RFC 9149)
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_RESUMED
+    jnz     .tickets_count
+    cmp     word [rbx + httpasm_tls13_connection.scheme], 0
+    jne     .tickets_count
+    bt      qword [rbp + SV_PRESENT], HTTPASM_TLS_EXT_SIGNATURE_ALGORITHMS
+    jnc     .missing
+    jmp     .handshake_failure
+.tickets_count:
+    call    .tickets_owed
     jmp     .exchange
 
 .retry:
@@ -642,6 +721,17 @@ ha_tls_server_message:
     mov     [rdi], ax                       ; cipher_suite
     mov     byte [rdi + 2], 0               ; legacy_compression_method
     mov     [rbp + SV_EXTENSIONS], rdi      ; (+3: the extensions' length, set below)
+    ; a PSK taken (4e): pre_shared_key first, naming the identity (RFC 8448's server's order);
+    ; key_share then starts 6 octets on (SV_KEY_SHARE: its base, as SV_EXTENSIONS is without)
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_RESUMED
+    jz      .sh_key_share
+    mov     dword [rdi + 5], 0x02002900     ; pre_shared_key: 00 29 00 02
+    movzx   eax, word [rbp + SV_PSK]        ; selected_identity (an index below 2^16)
+    xchg    al, ah
+    mov     [rdi + 9], ax
+    add     rdi, 6
+.sh_key_share:
+    mov     [rbp + SV_KEY_SHARE], rdi
     mov     word [rdi + 5], 0x3300          ; key_share: 00 33, its length below
     movzx   eax, word [rbx + httpasm_tls13_connection.group]
     xchg    al, ah
@@ -649,7 +739,7 @@ ha_tls_server_message:
     movzx   edi, word [rbx + httpasm_tls13_connection.group]
     mov     rsi, [rbp + SV_SHARE]
     mov     rdx, [rbp + SV_SHARE_LENGTH]
-    mov     rcx, [rbp + SV_EXTENSIONS]
+    mov     rcx, [rbp + SV_KEY_SHARE]
     add     rcx, 13                         ; key_exchange: made in place
     lea     r8, [rbp + SV_SECRET]
     call    ha_tls_kex_server
@@ -658,7 +748,7 @@ ha_tls_server_message:
     mov     r14d, eax                       ; our share's octets
     shr     rax, 32
     mov     r15d, eax                       ; the secret's
-    mov     rdi, [rbp + SV_EXTENSIONS]
+    mov     rdi, [rbp + SV_KEY_SHARE]
     mov     eax, r14d
     xchg    al, ah
     mov     [rdi + 11], ax                  ; key_exchange's length
@@ -668,10 +758,13 @@ ha_tls_server_message:
     lea     rsi, [rdi + 13 + r14]
     mov     dword [rsi], 0x02002B00         ; supported_versions: 00 2b 00 02
     mov     word [rsi + 4], 0x0403          ; selected_version 03 04
-    lea     eax, [r14 + 8 + 6]
-    xchg    al, ah
-    mov     [rdi + 3], ax                   ; the extensions' length
     add     rsi, 6
+    mov     rdi, [rbp + SV_EXTENSIONS]
+    lea     rax, [rdi + 5]
+    mov     rcx, rsi
+    sub     rcx, rax                        ; the extensions' octets (pre_shared_key's too)
+    xchg    cl, ch
+    mov     [rdi + 3], cx                   ; the extensions' length
     mov     rdi, [rbp + SV_SH]
     sub     rsi, rdi
     mov     r12, rsi                        ; the message's octets
@@ -703,7 +796,10 @@ ha_tls_server_message:
     jnz     .answer
 
 .secrets:
-    ; ---- the handshake secret: Extract(Derive-Secret(Extract(0, 0), "derived", ""), (EC)DHE)
+    ; ---- the handshake secret: Extract(Derive-Secret(early, "derived", ""), (EC)DHE), the early
+    ; secret Extract(0, PSK) when .psk took one (made there, at SV_EARLY), else Extract(0, 0)
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_RESUMED
+    jnz     .early_made
     movzx   edi, byte [rbx + httpasm_tls13_connection.hash]
     xor     esi, esi                        ; no salt (HKDF's zeros)
     xor     edx, edx
@@ -711,6 +807,7 @@ ha_tls_server_message:
     xor     r8d, r8d
     lea     r9, [rbp + SV_EARLY]
     call    httpasm_tls13_extract
+.early_made:
     movzx   edi, byte [rbx + httpasm_tls13_connection.hash]
     lea     rsi, [rbp + SV_EARLY]
     lea     rdx, [rel sv_derived]
@@ -735,6 +832,11 @@ ha_tls_server_message:
     lea     r9, [rbp + SV_SERVER_HS]
     call    .derive
     lea     rsi, [rbx + httpasm_tls13_connection.client_handshake]
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_EARLY_ACCEPTED
+    jz      .read_set
+    lea     rsi, [rbp + SV_VERIFY]          ; 0-RTT (4e): the client's early traffic key first;
+                                            ; its handshake key after its EndOfEarlyData (4.6)
+.read_set:
     call    ha_tls_set_read
     lea     rsi, [rbp + SV_SERVER_HS]
     call    ha_tls_set_write
@@ -747,6 +849,10 @@ ha_tls_server_message:
     call    .put
     test    eax, eax
     jnz     .answer
+    ; a resumed handshake (4e) is authenticated by its PSK: no CertificateRequest (4.4.2: not in
+    ; a PSK handshake's main flight), no Certificate, no CertificateVerify (4.4)
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_RESUMED
+    jnz     .server_finished
     ; CertificateRequest (4.4.2), right after EncryptedExtensions (4.4.2-1#2), when the
     ; configuration asks for the client's certificate (tls/sign.asm's ha_tls_request: an empty
     ; context, the schemes the engine verifies). A connection without the peer-chain span
@@ -799,7 +905,9 @@ ha_tls_server_message:
     call    .put
     test    eax, eax
     jnz     .answer
-    ; Finished (4.5.3) over ClientHello .. CertificateVerify, under the server's handshake secret
+.server_finished:
+    ; Finished (4.5.3) over ClientHello .. CertificateVerify (.. EncryptedExtensions when
+    ; resumed), under the server's handshake secret
     lea     rdi, [rbp + SV_HASH]
     call    ha_tls_transcript_hash
     movzx   edi, byte [rbx + httpasm_tls13_connection.hash]
@@ -853,6 +961,11 @@ ha_tls_server_message:
     call    ha_tls_set_write                ; our application data may go now (0.5-RTT)
     or      dword [rbx + httpasm_tls13_connection.flags], TF_SENT_FINISHED
     mov     dword [rbx + httpasm_tls13_connection.state], TS_WAIT_FINISHED
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_EARLY_ACCEPTED
+    jz      .flight_asked
+    mov     dword [rbx + httpasm_tls13_connection.state], TS_WAIT_EOED   ; its early data first
+    jmp     .flight_done
+.flight_asked:
     test    dword [rbx + httpasm_tls13_connection.flags], TF_ASKED
     jz      .flight_done
     mov     dword [rbx + httpasm_tls13_connection.state], TS_WAIT_CERT   ; its Certificate first
@@ -984,6 +1097,23 @@ ha_tls_server_message:
     mov     dword [rbx + httpasm_tls13_connection.auth_state], TA_FINISHED
     jmp     .client_message
 
+.wait_eoed:
+    ; ---- 0-RTT accepted (4e): the client's EndOfEarlyData (4.6), empty, under its early traffic
+    ; key (its early data before it is the engine's: the EARLY_DATA events); then its handshake
+    ; key reads, its Finished next. Any other message under the early key: unexpected_message
+    cmp     eax, HTTPASM_TLS_END_OF_EARLY_DATA
+    jne     .unexpected
+    cmp     r13, 4
+    jne     .decode                         ; struct {} EndOfEarlyData: no body
+    mov     rsi, r12
+    mov     rdx, r13
+    call    ha_tls_transcript_add           ; (the client's Finished covers it)
+    lea     rsi, [rbx + httpasm_tls13_connection.client_handshake]
+    call    ha_tls_set_read
+    mov     dword [rbx + httpasm_tls13_connection.state], TS_WAIT_FINISHED
+    mov     eax, TM_BOUNDARY                ; the read key changed: it ends its record (5.1)
+    jmp     .answer
+
 .wait_finished:
     ; ---- the client's Finished (4.5.3) over ClientHello .. server Finished
     cmp     eax, HTTPASM_TLS_FINISHED
@@ -1035,6 +1165,11 @@ ha_tls_server_message:
     rep     stosb
     or      dword [rbx + httpasm_tls13_connection.flags], TF_PEER_FINISHED
     mov     dword [rbx + httpasm_tls13_connection.state], TS_CONNECTED
+    ; the tickets this connection owes (4e, 4.7.1), under our application key now that the
+    ; resumption secret is made: as many as fit, each a fresh PSK
+    call    ha_tls_tickets_send
+    test    eax, eax
+    jnz     .answer                         ; (the random source failed: internal_error)
     mov     eax, TM_BOUNDARY | TM_CONNECTED
     jmp     .answer
 
@@ -1164,10 +1299,342 @@ ha_tls_server_message:
     clc
     ret
 
+; .psk_possible: CF set when the hello offers a PSK (pre_shared_key) that this server could take
+; (4e: ticket keys or a store, a clock, and psk_dhe_ke among the client's modes, the one mode we
+; take); clear otherwise. A leaf: clobbers rax, rcx, rdx, rsi.
+.psk_possible:
+    bt      qword [rbp + SV_PRESENT], HTTPASM_TLS_EXT_PRE_SHARED_KEY
+    jnc     .possible_no
+    mov     rax, [rbx + httpasm_tls13_connection.config]
+    cmp     qword [rax + httpasm_tls13_server_config.time], 0
+    je      .possible_no
+    cmp     qword [rax + httpasm_tls13_server_config.ticket_keys], 0
+    jne     .dhe_mode
+    cmp     qword [rax + httpasm_tls13_server_config.ticket_take], 0
+    jne     .dhe_mode                       ; (a tail call: its CF is the answer)
+.possible_no:
+    clc
+    ret
+
+; .dhe_mode: CF set when the hello's psk_key_exchange_modes lists psk_dhe_ke (4.3.9: 1), the
+; mode a PSK is taken in here (with a key exchange beside it: forward secrecy, BoringSSL's
+; choice; psk_ke alone gets a full handshake). A leaf: clobbers rcx, rsi.
+.dhe_mode:
+    bt      qword [rbp + SV_PRESENT], HTTPASM_TLS_EXT_PSK_KEY_EXCHANGE_MODES
+    jnc     .dhe_no
+    mov     rsi, [rbp + SV_DATA + HTTPASM_TLS_EXT_PSK_KEY_EXCHANGE_MODES * 8]
+    movzx   ecx, byte [rsi]                 ; ke_modes' octets (the reader's check: 1 at least)
+.dhe_next:
+    cmp     byte [rsi + rcx], 1             ; psk_dhe_ke (from the list's last octet back)
+    je      .dhe_yes
+    dec     ecx
+    jnz     .dhe_next
+.dhe_no:
+    clc
+    ret
+.dhe_yes:
+    stc
+    ret
+
+; .tickets_owed: the tickets this connection sends after the client's Finished (4.7.1, 4e) into
+; .tickets_owed: none without a ticket source and a clock, or when the client's modes leave out
+; psk_dhe_ke (4.3.9: a ticket for a mode it cannot use is waste); else the configuration's count
+; for a full or a resumed handshake, fewer when the client's ticket_request asks for fewer (RFC
+; 9149 3), which TF_TICKET_REQUEST then answers in EncryptedExtensions. A leaf: clobbers rax,
+; rcx, rdx, rsi.
+.tickets_owed:
+    mov     byte [rbx + httpasm_tls13_connection.tickets_owed], 0
+    mov     rax, [rbx + httpasm_tls13_connection.config]
+    cmp     qword [rax + httpasm_tls13_server_config.time], 0
+    je      .owed_done
+    cmp     qword [rax + httpasm_tls13_server_config.ticket_keys], 0
+    jne     .owed_source
+    cmp     qword [rax + httpasm_tls13_server_config.ticket_store], 0
+    je      .owed_done
+.owed_source:
+    call    .dhe_mode
+    jnc     .owed_done
+    mov     rax, [rbx + httpasm_tls13_connection.config]
+    movzx   edx, byte [rax + httpasm_tls13_server_config.tickets]
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_RESUMED
+    jz      .owed_counted
+    movzx   edx, byte [rax + httpasm_tls13_server_config.tickets_resumed]
+.owed_counted:
+    bt      qword [rbp + SV_PRESENT], HTTPASM_TLS_EXT_TICKET_REQUEST
+    jnc     .owed_set
+    or      dword [rbx + httpasm_tls13_connection.flags], TF_TICKET_REQUEST
+    mov     rsi, [rbp + SV_DATA + HTTPASM_TLS_EXT_TICKET_REQUEST * 8]   ; (the reader's check:
+    movzx   ecx, word [rsi]                 ; ClientTicketRequest's two octets)
+    mov     [rbx + httpasm_tls13_connection.ticket_request], cx
+    movzx   ecx, byte [rsi]                 ; new_session_count
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_RESUMED
+    jz      .owed_asked
+    movzx   ecx, byte [rsi + 1]             ; resumption_count
+.owed_asked:
+    cmp     edx, ecx
+    cmova   edx, ecx                        ; (3: no more than asked for)
+.owed_set:
+    mov     [rbx + httpasm_tls13_connection.tickets_owed], dl
+.owed_done:
+    ret
+
+; .psk: the hello at r12/r13 (its extensions in the frame), the transcript as it stands before
+; the hello joins it: the PSK the hello offers, judged (4.3.11, 4e). When .psk_possible, its
+; identities are walked in order and the first that is ours is taken - opened (tls/ticket.asm's
+; ha_tls_ticket_open, or the caller's ticket_take), of the suite's hash, unexpired by our clock,
+; and with a client certificate behind it when the configuration requires one; the others are
+; passed over unopened past that (4.3.11: unknown PSKs SHOULD be ignored, and only one binder is
+; checked). Its binder is computed over the transcript and the hello cut before the binders
+; (4.3.11.2) and compared with the client's in constant time (decrypt_error: 4.3.11-11#2, one
+; that does not validate); then TF_RESUMED, its index at SV_PSK, the early secret at SV_EARLY,
+; the ticket's flags and client leaf kept (httpasm_tls13_resumed), and 0-RTT accepted when 4.3.10
+; and 8 allow it (.early). None taken: SV_PSK -1, a full handshake. -> eax = 0, or minus an
+; alert. The ticket's state (its PSK) is wiped before the return. Called from the body (rsp 8
+; below 16-aligned: realigned here); keeps r12, r13.
+.psk:
+    push    r14
+    push    r15
+    sub     rsp, 8
+    mov     qword [rbp + SV_PSK], -1
+    call    .psk_possible
+    jnc     .psk_out
+    call    ha_tls_now
+    mov     [rbp + SV_NOW], rax
+    test    rax, rax
+    jz      .psk_out                        ; (a clock that cannot be read: no PSK judged)
+    ; OfferedPsks (the reader checked its syntax): identities<7..2^16-1>, then binders
+    mov     rsi, [rbp + SV_DATA + HTTPASM_TLS_EXT_PRE_SHARED_KEY * 8]
+    movzx   eax, word [rsi]
+    xchg    al, ah
+    lea     rcx, [rsi + 2]
+    mov     [rbp + SV_WALK], rcx
+    lea     rcx, [rsi + 2 + rax]
+    mov     [rbp + SV_WALK_END], rcx
+    mov     qword [rbp + SV_INDEX], 0
+.psk_next:
+    mov     r14, [rbp + SV_WALK]
+    cmp     r14, [rbp + SV_WALK_END]
+    jae     .psk_out                        ; none of ours: a full handshake
+    movzx   r15d, word [r14]
+    rol     r15w, 8                         ; the identity's octets (the reader's check: 1 at least)
+    mov     eax, [r14 + 2 + r15]
+    bswap   eax
+    mov     [rbp + SV_AGE], rax             ; its obfuscated_ticket_age
+    lea     rax, [r14 + 2 + r15 + 4]
+    mov     [rbp + SV_WALK], rax            ; the next identity
+    ; ours? the engine's own sealed ticket, or the caller's store's identity
+    mov     rax, [rbx + httpasm_tls13_connection.config]
+    mov     r8, [rax + httpasm_tls13_server_config.ticket_take]
+    test    r8, r8
+    jz      .psk_sealed
+    mov     rdi, [rax + httpasm_tls13_server_config.ticket_context]   ; take(context, identity,
+    lea     rsi, [r14 + 2]                  ; length, state)
+    mov     rdx, r15
+    lea     rcx, [rbp + SV_TICKET]
+    call    r8
+    test    eax, eax
+    jnz     .psk_skip
+    ; (the store's state: its fields before the PSK steer the handshake, as a sealed one's do)
+    lea     rax, [rbp + SV_TICKET]
+    HA_DECLASSIFY_MEM rax, httpasm_tls13_ticket_state.psk
+    cmp     byte [rbp + SV_TICKET + httpasm_tls13_ticket_state.version], HTTPASM_TLS_TICKET_VERSION
+    jne     .psk_skip
+    jmp     .psk_opened
+.psk_sealed:
+    lea     rdi, [rbp + SV_TICKET]
+    lea     rsi, [r14 + 2]
+    mov     rdx, r15
+    call    ha_tls_ticket_open
+    test    eax, eax
+    jnz     .psk_skip
+.psk_opened:
+    ; of the suite's hash (4.3.11: a PSK is bound to its hash; the suite was chosen first)
+    movzx   eax, word [rbp + SV_TICKET + httpasm_tls13_ticket_state.suite]
+    mov     ecx, HTTPASM_HASH_SHA256
+    cmp     eax, HTTPASM_TLS_AES_256_GCM_SHA384
+    jne     .psk_hash
+    mov     ecx, HTTPASM_HASH_SHA384
+.psk_hash:
+    movzx   eax, byte [rbx + httpasm_tls13_connection.hash]
+    cmp     eax, ecx
+    jne     .psk_skip
+    ; unexpired by our clock: issued no more than its lifetime ago (a creation time ahead of
+    ; our clock - another server's skew - counts as just issued)
+    mov     rax, [rbp + SV_NOW]
+    sub     rax, [rbp + SV_TICKET + httpasm_tls13_ticket_state.created]
+    jb      .psk_fresh
+    mov     ecx, [rbp + SV_TICKET + httpasm_tls13_ticket_state.lifetime]
+    imul    rcx, rcx, 1000
+    cmp     rax, rcx
+    ja      .psk_skip
+.psk_fresh:
+    ; a configuration that requires a client certificate takes only a ticket that carried one
+    ; (4.4.2: a resumed handshake asks for none)
+    mov     rax, [rbx + httpasm_tls13_connection.config]
+    test    dword [rax + httpasm_tls13_server_config.flags], HTTPASM_TLS_CLIENT_AUTH_REQUIRE
+    jz      .psk_take
+    test    byte [rbp + SV_TICKET + httpasm_tls13_ticket_state.flags], HTTPASM_TLS_TICKET_CLIENT_AUTH
+    jnz     .psk_take
+.psk_skip:
+    inc     qword [rbp + SV_INDEX]
+    jmp     .psk_next
+.psk_take:
+    ; ---- the binder (4.3.11.2): the transcript so far and this hello cut before the binders,
+    ; hashed under the suite's hash on a copy of the running context
+    lea     rdi, [rbp + SV_COPY]
+    lea     rsi, [rbx + httpasm_tls13_connection.transcript]
+    mov     ecx, httpasm_sha512_ctx_size
+    rep     movsb
+    lea     rdi, [rbp + SV_COPY]
+    mov     rsi, r12
+    mov     rdx, [rbp + SV_WALK_END]
+    sub     rdx, r12                        ; Truncate(ClientHello): through its identities
+    cmp     byte [rbx + httpasm_tls13_connection.hash], HTTPASM_HASH_SHA384
+    je      .psk_384
+    call    httpasm_sha256_update
+    lea     rdi, [rbp + SV_COPY]
+    lea     rsi, [rbp + SV_HASH]
+    call    httpasm_sha256_final
+    jmp     .psk_hashed
+.psk_384:
+    call    httpasm_sha512_update           ; (SHA-384's update is SHA-512's)
+    lea     rdi, [rbp + SV_COPY]
+    lea     rsi, [rbp + SV_HASH]
+    call    httpasm_sha384_final
+.psk_hashed:
+    movzx   edi, byte [rbx + httpasm_tls13_connection.hash]   ; binder(hash, psk, Hash.length,
+    lea     rsi, [rbp + SV_TICKET + httpasm_tls13_ticket_state.psk]   ; resumption, hash, out)
+    movzx   edx, byte [rbx + httpasm_tls13_connection.hash_length]
+    xor     ecx, ecx
+    lea     r8, [rbp + SV_HASH]
+    lea     r9, [rbp + SV_BINDER]
+    call    httpasm_tls13_binder
+    ; the client's binder at this identity's place: the binders list after the identities (the
+    ; reader's check: one binder each, of 32 to 255 octets)
+    mov     rsi, [rbp + SV_WALK_END]
+    add     rsi, 2
+    mov     rcx, [rbp + SV_INDEX]
+.psk_binder:
+    test    rcx, rcx
+    jz      .psk_binder_found
+    movzx   eax, byte [rsi]
+    lea     rsi, [rsi + rax + 1]
+    dec     rcx
+    jmp     .psk_binder
+.psk_binder_found:
+    movzx   eax, byte [rsi]
+    movzx   ecx, byte [rbx + httpasm_tls13_connection.hash_length]
+    cmp     eax, ecx
+    jne     .psk_bad                        ; another length cannot validate
+    inc     rsi
+    mov     [rbp + SV_WALK], rsi            ; (validated below: the replay filter's key, .early)
+    xor     eax, eax
+    xor     edx, edx
+.psk_compare:
+    movzx   r8d, byte [rsi + rdx]
+    xor     r8b, [rbp + SV_BINDER + rdx]
+    or      eax, r8d
+    inc     edx
+    cmp     edx, ecx
+    jb      .psk_compare
+    HA_DECLASSIFY rax                       ; (compared whole: only the verdict is public)
+    test    eax, eax
+    jnz     .psk_bad
+    ; ---- taken: the early secret Extract(0, PSK) (7.1); the ticket's facts kept
+    movzx   edi, byte [rbx + httpasm_tls13_connection.hash]
+    xor     esi, esi
+    xor     edx, edx
+    lea     rcx, [rbp + SV_TICKET + httpasm_tls13_ticket_state.psk]
+    movzx   r8d, byte [rbx + httpasm_tls13_connection.hash_length]
+    lea     r9, [rbp + SV_EARLY]
+    call    httpasm_tls13_extract
+    mov     rax, [rbp + SV_INDEX]
+    mov     [rbp + SV_PSK], rax
+    or      dword [rbx + httpasm_tls13_connection.flags], TF_RESUMED
+    mov     al, [rbp + SV_TICKET + httpasm_tls13_ticket_state.flags]
+    mov     [rbx + httpasm_tls13_connection.resumed_flags], al
+    lea     rdi, [rbx + httpasm_tls13_connection.resumed_leaf]
+    lea     rsi, [rbp + SV_TICKET + httpasm_tls13_ticket_state.client_leaf]
+    mov     ecx, 32
+    rep     movsb
+    call    .early
+.psk_out:
+    xor     eax, eax
+.psk_done:
+    ; the ticket's state wiped (its PSK), whatever the outcome
+    mov     r8d, eax
+    lea     rdi, [rbp + SV_TICKET]
+    xor     eax, eax
+    mov     ecx, HTTPASM_TLS_TICKET_STATE
+    rep     stosb
+    mov     eax, r8d
+    add     rsp, 8
+    pop     r15
+    pop     r14
+    ret
+.psk_bad:
+    mov     eax, -HTTPASM_TLS_ALERT_DECRYPT_ERROR   ; (4.3.11-11#2: a binder that does not validate)
+    jmp     .psk_done
+
+; .early: a PSK just taken (SV_TICKET its state, SV_INDEX its place, SV_AGE its obfuscated age,
+; SV_WALK the client's binder, validated): 0-RTT accepted - TF_EARLY_ACCEPTED, TF_SKIP_EARLY
+; cleared, .early_limit the lesser of the ticket's allowance and ours - when everything RFC 9846
+; 4.3.10 and 8 ask holds: the client offered it in this (first) hello, for its first identity;
+; this configuration allows 0-RTT; the ticket was issued with it, under this very suite (4.3.10:
+; the version, the suite, and from 4f the ALPN); and the hello is fresh and not seen before (the
+; replay filter, keyed by the binder: 8.2, 8.3), or the tickets are the caller's store's, whose
+; single use is its guarantee (8.1). A refusal is quiet: the early data is skipped (4.3.10's
+; first way). Called from .psk (rsp 8 below 16-aligned here: realigned for its call); keeps
+; r12-r15.
+.early:
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_EARLY_OFFERED
+    jz      .early_no
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_RETRIED
+    jnz     .early_no                       ; (never: a second hello's early_data is refused)
+    cmp     qword [rbp + SV_INDEX], 0
+    jne     .early_no                       ; the first identity's alone (4.3.10)
+    mov     rax, [rbx + httpasm_tls13_connection.config]
+    mov     ecx, [rax + httpasm_tls13_server_config.max_early_data]
+    test    ecx, ecx
+    jz      .early_no
+    test    byte [rbp + SV_TICKET + httpasm_tls13_ticket_state.flags], HTTPASM_TLS_TICKET_EARLY_DATA
+    jz      .early_no
+    movzx   edx, word [rbp + SV_TICKET + httpasm_tls13_ticket_state.suite]
+    cmp     dx, [rbx + httpasm_tls13_connection.suite]
+    jne     .early_no
+    mov     edx, [rbp + SV_TICKET + httpasm_tls13_ticket_state.max_early_data]
+    cmp     ecx, edx
+    cmova   ecx, edx
+    mov     [rbx + httpasm_tls13_connection.early_limit], ecx
+    mov     rdi, [rax + httpasm_tls13_server_config.replay]
+    test    rdi, rdi
+    jz      .early_yes                      ; (a store's single use stands for the filter)
+    ; the expected arrival: the ticket's creation plus the client's age of it, the obfuscation
+    ; undone mod 2^32 (8.3)
+    mov     ecx, [rbp + SV_AGE]
+    sub     ecx, [rbp + SV_TICKET + httpasm_tls13_ticket_state.age_add]
+    add     rcx, [rbp + SV_TICKET + httpasm_tls13_ticket_state.created]
+    mov     rsi, [rbp + SV_WALK]            ; check(filter, binder, Hash.length, expected, now)
+    movzx   edx, byte [rbx + httpasm_tls13_connection.hash_length]
+    mov     r8, [rbp + SV_NOW]
+    sub     rsp, 8
+    call    httpasm_tls13_replay_check
+    add     rsp, 8
+    test    eax, eax
+    jnz     .early_no                       ; stale, early, seen, or the filter full: 1-RTT
+.early_yes:
+    or      dword [rbx + httpasm_tls13_connection.flags], TF_EARLY_ACCEPTED
+    and     dword [rbx + httpasm_tls13_connection.flags], ~TF_SKIP_EARLY
+    mov     dword [rbx + httpasm_tls13_connection.early_count], 0
+    ret
+.early_no:
+    mov     dword [rbx + httpasm_tls13_connection.early_limit], 0
+    ret
+
 ; .encrypted_extensions: EncryptedExtensions (4.4.1) built at SV_MESSAGE -> rax = its octets:
 ; supported_groups (the configuration's list, 4.3.7), record_size_limit (2^14 + 1) when the
-; client sent one, server_name empty when the client named one. A leaf: clobbers rax, rcx, rdx,
-; rsi, rdi.
+; client sent one, server_name empty when the client named one, early_data when we take its 0-RTT
+; and ticket_request's count when it asked (4e). A leaf: clobbers rax, rcx, rdx, rsi, rdi.
 .encrypted_extensions:
     lea     rdi, [rbp + SV_MESSAGE + 6]     ; past the header and the extensions' length
     mov     word [rdi], 0x0A00              ; supported_groups: 00 0a
@@ -1196,9 +1663,25 @@ ha_tls_server_message:
     add     rdi, 6
 .ee_name:
     bt      qword [rbp + SV_PRESENT], HTTPASM_TLS_EXT_SERVER_NAME
-    jnc     .ee_done
+    jnc     .ee_early
     mov     dword [rdi], 0                  ; server_name: 00 00 00 00
     add     rdi, 4
+.ee_early:
+    ; early_data, empty, when we take the client's 0-RTT (4.3.10; 4e), after the others (RFC
+    ; 8448's server's order)
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_EARLY_ACCEPTED
+    jz      .ee_tickets
+    mov     dword [rdi], 0x00002A00         ; early_data: 00 2a 00 00
+    add     rdi, 4
+.ee_tickets:
+    ; ticket_request's answer (RFC 9149 3: a server that uses the client's request MUST send
+    ; it): how many tickets we will send
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_TICKET_REQUEST
+    jz      .ee_done
+    mov     dword [rdi], 0x01003A00         ; ticket_request: 00 3a 00 01
+    movzx   eax, byte [rbx + httpasm_tls13_connection.tickets_owed]
+    mov     [rdi + 4], al                   ; expected_count
+    add     rdi, 5
 .ee_done:
     lea     rax, [rbp + SV_MESSAGE]
     sub     rdi, rax                        ; the message's octets

@@ -34,7 +34,8 @@
 ;   - records that bring nothing (change_cipher_spec, empty application data, KeyUpdate,
 ;     user_canceled) are taken TE_IGNORED_MAX in a row at most;
 ;   - rejected early data (TF_SKIP_EARLY): records that fail to open under the handshake key are
-;     dropped, TE_EARLY_MAX octets at most, until one opens (4.3.10);
+;     dropped until one opens (4.3.10), their content counted against the larger of TE_EARLY_MAX
+;     and the configuration's max_early_data (4e);
 ;   - an alert: close_notify after the handshake ends the peer's side (EVENT_CLOSED; what follows
 ;     is ignored, 6.1); before it, it is a failure; user_canceled is a warning; every other
 ;     alert, unknown ones too, ends the connection (6: error alerts, whatever their level).
@@ -83,6 +84,30 @@ ha_tls_draw:
     ret
 .failed:
     mov     rax, -HTTPASM_TLS_ALERT_INTERNAL_ERROR   ; (sign-extended: all of rax)
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_tls_now: rbx = the connection -> rax = its configuration's clock (wall-clock milliseconds,
+;   4e), or 0 when the configuration has none or it cannot be read (the caller then makes,
+;   takes and offers no ticket: an age cannot be judged without it). Either role's
+;   configuration (.time sits at one offset in both: tls/config.asm asserts it). Clobbers the
+;   caller-saved registers (the clock is the caller's C function).
+; -----------------------------------------------------------------------------
+global ha_tls_now:function hidden (ha_tls_now.end - ha_tls_now)
+align 16
+ha_tls_now:
+    mov     rax, [rbx + httpasm_tls13_connection.config]
+    mov     rcx, [rax + httpasm_tls13_server_config.time]
+    test    rcx, rcx
+    jz      .none
+    mov     rdi, [rax + httpasm_tls13_server_config.time_context]
+    sub     rsp, 8                          ; (rsp 16-aligned at the call)
+    call    rcx
+    add     rsp, 8
+    ret
+.none:
+    xor     eax, eax
     ret
 .end:
 
@@ -742,6 +767,9 @@ httpasm_tls13_receive:
     mov     [r14 + 8], rax
     mov     [r14 + 16], rax
     mov     [r14 + 24], rax
+    ; a TICKET event's tickets lie in the input the last call was given: no longer ours to read
+    ; (httpasm_tls13_session_save answers 0 for them from here on)
+    mov     dword [rbx + httpasm_tls13_connection.tickets_pending], 0
     cmp     dword [rbx + httpasm_tls13_connection.state], TS_FAILED
     je      .failed
     mov     rdi, r12
@@ -771,10 +799,7 @@ httpasm_tls13_receive:
     ; bound; any other is unexpected
     test    dword [rbx + httpasm_tls13_connection.flags], TF_SKIP_EARLY
     jz      .unexpected
-    add     [rbx + httpasm_tls13_connection.skipped], r13
-    cmp     qword [rbx + httpasm_tls13_connection.skipped], TE_EARLY_MAX
-    ja      .unexpected                     ; (4.3.10: more than the bound, unexpected_message)
-    jmp     .consumed
+    jmp     .skip_early
 .plain_handshake:
     test    rdx, rdx
     jz      .unexpected                     ; no handshake record is empty (5.1)
@@ -825,12 +850,31 @@ httpasm_tls13_receive:
     jne     .alert_answer
     test    dword [rbx + httpasm_tls13_connection.flags], TF_SKIP_EARLY
     jz      .alert_answer
-    add     [rbx + httpasm_tls13_connection.skipped], r13
-    cmp     qword [rbx + httpasm_tls13_connection.skipped], TE_EARLY_MAX
+.skip_early:
+    ; a rejected early record dropped (4.3.10): its content - the record less its header, inner
+    ; type and tag, padding included (it cannot be told apart), 1 at least so empty junk is
+    ; bounded too - counted against the larger of TE_EARLY_MAX and our max_early_data (4.3.10:
+    ; "up to the configured max_early_data_size"; OpenSSL counts so): a client sending what its
+    ; ticket allows is never cut off when we reject it. Only a server sets TF_SKIP_EARLY, so the
+    ; configuration is a server's.
+    lea     rax, [r13 - HTTPASM_TLS_RECORD_HEADER - 1 - HTTPASM_TLS_TAG]
+    mov     ecx, 1
+    test    rax, rax
+    cmovle  rax, rcx
+    add     [rbx + httpasm_tls13_connection.skipped], rax
+    mov     rax, [rbx + httpasm_tls13_connection.config]
+    mov     eax, [rax + httpasm_tls13_server_config.max_early_data]
+    mov     ecx, TE_EARLY_MAX
+    cmp     eax, ecx
+    cmovb   eax, ecx
+    cmp     [rbx + httpasm_tls13_connection.skipped], rax
     ja      .unexpected                     ; (4.3.10: more than the bound, unexpected_message)
     jmp     .consumed
 .data:
-    ; application data: once the handshake completed only (no 0-RTT is taken)
+    ; application data: once the handshake completed, or a server's accepted 0-RTT (4e) before
+    ; the client's EndOfEarlyData (the EARLY_DATA event: the caller must treat it as replayable)
+    cmp     dword [rbx + httpasm_tls13_connection.state], TS_WAIT_EOED
+    je      .early
     cmp     dword [rbx + httpasm_tls13_connection.state], TS_CONNECTED
     jne     .unexpected
     cmp     qword [rbx + httpasm_tls13_connection.message_length], 0
@@ -842,6 +886,25 @@ httpasm_tls13_receive:
     jz      .nothing                        ; an empty record (5.4 allows it): counted
     mov     dword [rbx + httpasm_tls13_connection.ignored], 0
     mov     dword [r14 + httpasm_tls13_event.kind], HTTPASM_TLS_EVENT_DATA
+    mov     [r14 + httpasm_tls13_event.data], rsi
+    mov     [r14 + httpasm_tls13_event.length], rdx
+    jmp     .consumed
+.early:
+    ; 0-RTT data (4.3.10): between messages only (5.1), its content counted against the
+    ; allowance - past it, unexpected_message (4.7.1: a server receiving more than
+    ; max_early_data_size SHOULD end the connection so); padding and the type octet do not count
+    cmp     qword [rbx + httpasm_tls13_connection.message_length], 0
+    jne     .unexpected
+    mov     eax, [rbx + httpasm_tls13_connection.early_count]
+    add     rax, rdx
+    mov     ecx, [rbx + httpasm_tls13_connection.early_limit]
+    cmp     rax, rcx
+    ja      .unexpected
+    mov     [rbx + httpasm_tls13_connection.early_count], eax
+    test    rdx, rdx
+    jz      .nothing                        ; an empty record (5.4): counted as one that brings nothing
+    mov     dword [rbx + httpasm_tls13_connection.ignored], 0
+    mov     dword [r14 + httpasm_tls13_event.kind], HTTPASM_TLS_EVENT_EARLY_DATA
     mov     [r14 + httpasm_tls13_event.data], rsi
     mov     [r14 + httpasm_tls13_event.length], rdx
     jmp     .consumed
@@ -871,9 +934,33 @@ httpasm_tls13_receive:
     js      .alert_answer
     test    eax, TM_AUTHENTICATED
     jnz     .authenticated
+    test    eax, TM_TICKET
+    jnz     .ticket
     test    eax, TM_CONNECTED
     jz      .consumed
     mov     dword [r14 + httpasm_tls13_event.kind], HTTPASM_TLS_EVENT_CONNECTED
+    ; its flags (4e): a PSK taken; 0-RTT offered, then accepted or rejected
+    xor     ecx, ecx
+    mov     edx, [rbx + httpasm_tls13_connection.flags]
+    test    edx, TF_RESUMED
+    jz      .resumed_known
+    or      ecx, HTTPASM_TLS_EVENT_RESUMED
+.resumed_known:
+    test    edx, TF_EARLY_OFFERED
+    jz      .flags_set
+    or      ecx, HTTPASM_TLS_EVENT_EARLY_REJECTED
+    test    edx, TF_EARLY_ACCEPTED
+    jz      .flags_set
+    xor     ecx, HTTPASM_TLS_EVENT_EARLY_REJECTED | HTTPASM_TLS_EVENT_EARLY_ACCEPTED
+.flags_set:
+    mov     [r14 + httpasm_tls13_event.flags], ecx
+    jmp     .consumed
+.ticket:
+    ; a client's NewSessionTicket(s) (4e): the event's length is how many this record brought,
+    ; each httpasm_tls13_session_save's until the next call
+    mov     dword [r14 + httpasm_tls13_event.kind], HTTPASM_TLS_EVENT_TICKET
+    mov     eax, [rbx + httpasm_tls13_connection.tickets_pending]
+    mov     [r14 + httpasm_tls13_event.length], rax
     jmp     .consumed
 .authenticated:
     mov     dword [r14 + httpasm_tls13_event.kind], HTTPASM_TLS_EVENT_AUTHENTICATED
@@ -1001,7 +1088,10 @@ httpasm_tls13_send:
     test    dword [rbx + httpasm_tls13_connection.flags], TF_CLOSED
     jnz     .done
     test    dword [rbx + httpasm_tls13_connection.flags], TF_SENT_FINISHED
-    jz      .done
+    jnz     .sending
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_EARLY_WRITE
+    jz      .done                           ; before our Finished, and no 0-RTT to write (4e)
+.sending:
     test    dword [rbx + httpasm_tls13_connection.flags], TF_UPDATE_OWED
     jz      .next
     xor     esi, esi                        ; update_not_requested
@@ -1015,6 +1105,11 @@ httpasm_tls13_send:
     je      .room
     cmp     qword [rbx + httpasm_tls13_connection.write + httpasm_tls13_record_key.sequence], HTTPASM_TLS_GCM_RECORDS - 2
     jb      .room
+    ; 0-RTT (4e) under AES-GCM at the key's record limit: no KeyUpdate exists before the
+    ; handshake completes (4.7.3 is post-handshake), so the early data ends here - a session whose
+    ; allowance passes 2^24.5 records (QUIC-style tickets allow 2^32 - 1 octets) never overruns
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_SENT_FINISHED
+    jz      .taken
     xor     esi, esi                        ; two records short of the limit: a new key first
     call    ha_tls_key_update_send
     test    eax, eax
@@ -1032,6 +1127,17 @@ httpasm_tls13_send:
     dec     rcx
     cmp     r15, rcx
     cmova   r15, rcx                        ; one record's content at most
+    ; early data (4e): no more than the session's allowance (4.7.1: max_early_data_size counts
+    ; the content alone); spent, nothing more until the handshake completes
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_EARLY_WRITE
+    jz      .sized
+    mov     ecx, [rbx + httpasm_tls13_connection.early_limit]
+    sub     ecx, [rbx + httpasm_tls13_connection.early_count]
+    jz      .taken
+    cmp     r15, rcx
+    cmova   r15, rcx
+    add     [rbx + httpasm_tls13_connection.early_count], r15d
+.sized:
     lea     rax, [r15 + HTTPASM_TLS_RECORD_HEADER + 1 + HTTPASM_TLS_TAG]
     mov     [rsp], rax
     lea     rdi, [rbx + httpasm_tls13_connection.write]
@@ -1199,6 +1305,52 @@ httpasm_tls13_peer_certificates:
     mov     [rdx], rcx
 .count:
     mov     eax, [rdi + httpasm_tls13_connection.peer_count]
+.done:
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; int httpasm_tls13_resumed(const httpasm_tls13_connection *c, uint8_t leaf[32])
+;   Whether the handshake resumed a session (4e) and whose certificate stands behind it: -1
+;   before the ServerHello settled it, or after a failure; 0 for a full handshake; 1 resumed with
+;   no certificate behind the PSK (a server's ticket from a client that did not authenticate);
+;   2 resumed, leaf (NULL allowed) then the SHA-256 of the peer's leaf certificate the session
+;   carried - for a client the server's, which its first handshake proved and its caller then
+;   judged (judge it again: the chain is not sent again); for a server the client's. A resumed
+;   connection has no peer chain (httpasm_tls13_peer_certificates: -1). A leaf: clobbers rax,
+;   rcx, rdx.
+; -----------------------------------------------------------------------------
+global httpasm_tls13_resumed:function (httpasm_tls13_resumed.end - httpasm_tls13_resumed)
+align 16
+httpasm_tls13_resumed:
+    mov     eax, -1
+    mov     ecx, [rdi + httpasm_tls13_connection.state]
+    cmp     ecx, TS_FAILED
+    je      .done
+    cmp     ecx, TS_START
+    je      .done
+    cmp     ecx, TS_WAIT_CH2
+    je      .done
+    cmp     ecx, TC_WAIT_SH
+    je      .done                           ; (a ServerHello not taken yet: unsettled)
+    xor     eax, eax
+    test    dword [rdi + httpasm_tls13_connection.flags], TF_RESUMED
+    jz      .done
+    mov     eax, 1
+    test    dword [rdi + httpasm_tls13_connection.flags], TF_CLIENT
+    jnz     .leaf                           ; (a client's session always names its server)
+    test    byte [rdi + httpasm_tls13_connection.resumed_flags], HTTPASM_TLS_TICKET_CLIENT_AUTH
+    jz      .done
+.leaf:
+    mov     eax, 2
+    test    rsi, rsi
+    jz      .done
+%assign k 0
+%rep 4
+    mov     rdx, [rdi + httpasm_tls13_connection.resumed_leaf + k]
+    mov     [rsi + k], rdx
+%assign k k + 8
+%endrep
 .done:
     ret
 .end:

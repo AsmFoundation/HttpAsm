@@ -41,6 +41,13 @@ internal sealed unsafe class TlsClientHarness : IDisposable
     /// <summary>Where records are copied for the engine.</summary>
     private readonly byte* input;
 
+    /// <summary>The session offered (a native copy the connection keeps by pointer until its
+    /// handshake completes), or null.</summary>
+    private readonly byte* session;
+
+    /// <summary>Its octets (the copy is wiped with them: the session holds a PSK).</summary>
+    private readonly int sessionLength;
+
     /// <summary>The script's handle, the random callback's context.</summary>
     private GCHandle source;
 
@@ -87,10 +94,18 @@ internal sealed unsafe class TlsClientHarness : IDisposable
     /// measured it, before <paramref name="beforeStart"/>). An edit that lowers output_min (the
     /// C header's footgun) gives the connection an output span of exactly the octets a test
     /// wants only with the length lowered to match, and config->memory with it.</param>
+    /// <param name="configure">Sets more "in" fields before config init (4e: the clock, the
+    /// ticket_request counts), as a caller fills its configuration before initializing it. Null:
+    /// nothing more.</param>
+    /// <param name="session">A session to offer (httpasm_tls13_session_save's octets, or any
+    /// octets a test wants refused), copied into native memory the harness owns for the
+    /// connection's life; null: none.</param>
+    /// <param name="resumeFlags">client_init's flags (<see cref="TlsEngine.ResumeEarlyData"/>).</param>
     /// <exception cref="InvalidOperationException">The key does not load.</exception>
     public TlsClientHarness(byte[]? keyFile = null, IReadOnlyList<byte[]>? chain = null, RandomScript? random = null,
         ushort[]? groups = null, ushort[]? suites = null, uint flags = 0, uint maxMessage = 0, uint shareCount = 0,
-        ClientConfigSetter? beforeStart = null, bool libraryRandom = false, bool forceChain = false, nuint memoryLength = 0)
+        ClientConfigSetter? beforeStart = null, bool libraryRandom = false, bool forceChain = false, nuint memoryLength = 0,
+        ClientConfigSetter? configure = null, byte[]? session = null, uint resumeFlags = 0)
     {
         chain ??= [];
         Random = random ?? new RandomScript();
@@ -103,6 +118,14 @@ internal sealed unsafe class TlsClientHarness : IDisposable
         // garbage for span pointers
         new Span<byte>(connection, sizeof(TlsConnection)).Clear();
         input = (byte*)NativeMemory.AllocZeroed(InputSize);
+        if (session is not null)
+        {
+            // a native copy: the connection reads the session again for a second hello, after
+            // this constructor returned (a managed array could move under it)
+            sessionLength = session.Length;
+            this.session = (byte*)NativeMemory.Alloc((nuint)Math.Max(1, session.Length));
+            session.CopyTo(new Span<byte>(this.session, session.Length));
+        }
         if (keyFile is not null)
         {
             key = (PrivateKey*)NativeMemory.AllocZeroed((nuint)sizeof(PrivateKey));
@@ -150,6 +173,7 @@ internal sealed unsafe class TlsClientHarness : IDisposable
         config->Flags = flags;
         config->MaxMessage = maxMessage;
         config->ShareCount = shareCount;
+        configure?.Invoke(config);
         // the "out" fields start set to garbage-like values, so what they hold after init is
         // init's own (a client without a key must get a null certificate, not a leftover)
         config->Certificate = (byte*)1;
@@ -169,9 +193,9 @@ internal sealed unsafe class TlsClientHarness : IDisposable
         nuint size = memoryLength != 0 ? memoryLength : config->Memory;
         beforeStart?.Invoke(config);
         memory = (byte*)NativeMemory.AllocZeroed(size);
-        InitAnswer = Native.Tls13ClientInit(connection, config, memory, size);
-        // a refused draw fails a connection client_init already wrote; a refused bound writes
-        // nothing (the connection stays zeroed): wiping either is safe
+        InitAnswer = Native.Tls13ClientInit(connection, config, memory, size, this.session, (nuint)sessionLength, resumeFlags);
+        // a refused draw fails a connection client_init already wrote; a refused bound or session
+        // writes nothing (the connection stays zeroed): wiping either is safe
         written = true;
     }
 
@@ -222,7 +246,77 @@ internal sealed unsafe class TlsClientHarness : IDisposable
         TlsEvent e;
         long answer = Native.Tls13Receive(connection, input, (nuint)octets.Length, &e);
         byte[] data = e.Kind == TlsEngine.EventData ? new ReadOnlySpan<byte>(e.Data, (int)e.Length).ToArray() : [];
+        if (e.Kind == TlsEngine.EventTicket)
+        {
+            // the tickets are valid until the next receive call only (the C header): a pump that
+            // goes on receiving would lose them, so each is saved here, as a caller must
+            for (nuint i = 0; i < e.Length; i++)
+            {
+                byte[]? saved = SessionSave(i);
+                if (saved is not null)
+                {
+                    Sessions.Add(saved);
+                }
+            }
+        }
+
         return new TlsServerHarness.Received(answer, e, data);
+    }
+
+    /// <summary>The sessions saved from every TICKET event so far, in order (each a secret: the
+    /// tests' own memory, dropped with the harness).</summary>
+    public List<byte[]> Sessions { get; } = [];
+
+    /// <summary>httpasm_tls13_session_save of the index-th ticket the last TICKET event reported,
+    /// asked first with no room (the needed length), then into a buffer of exactly that.</summary>
+    /// <param name="index">The ticket's index.</param>
+    /// <returns>The session, or null when there is no such ticket (an answer of 0).</returns>
+    /// <exception cref="InvalidOperationException">The two calls disagree: the needed length and
+    /// the length written differ.</exception>
+    public byte[]? SessionSave(nuint index)
+    {
+        long needed = Native.Tls13SessionSave(connection, index, null, 0);
+        if (needed == 0)
+        {
+            return null;
+        }
+
+        byte[] saved = new byte[-needed];
+        fixed (byte* s = saved)
+        {
+            long written = Native.Tls13SessionSave(connection, index, s, (nuint)saved.Length);
+            if (written != -needed)
+            {
+                throw new InvalidOperationException($"session_save asked for {-needed} octets and wrote {written}");
+            }
+        }
+
+        return saved;
+    }
+
+    /// <summary>httpasm_tls13_session_save's raw answer into a buffer of a given room (what a
+    /// caller with too little room, or asking past the count, gets).</summary>
+    /// <param name="index">The ticket's index.</param>
+    /// <param name="capacity">The buffer's octets.</param>
+    /// <returns>The octets written, 0, or minus the octets needed.</returns>
+    public long SessionSaveAnswer(nuint index, int capacity)
+    {
+        byte[] buffer = new byte[Math.Max(1, capacity)];
+        fixed (byte* b = buffer)
+        {
+            return Native.Tls13SessionSave(connection, index, b, (nuint)capacity);
+        }
+    }
+
+    /// <summary>httpasm_tls13_resumed.</summary>
+    /// <returns>Its answer and the leaf hash it wrote (zeros unless the answer is 2).</returns>
+    public (int Answer, byte[] Leaf) Resumed()
+    {
+        byte[] leaf = new byte[32];
+        fixed (byte* l = leaf)
+        {
+            return (Native.Tls13Resumed(connection, l), leaf);
+        }
     }
 
     /// <summary>Gives the engine a stream of records, one call a record until it is all taken or
@@ -392,6 +486,12 @@ internal sealed unsafe class TlsClientHarness : IDisposable
         NativeMemory.Free(input);
         NativeMemory.Free(certificate);
         NativeMemory.Free(config);
+        if (session != null)
+        {
+            new Span<byte>(session, sessionLength).Clear();     // its PSK is a secret
+            NativeMemory.Free(session);
+        }
+
         if (key != null)
         {
             new Span<byte>(key, sizeof(PrivateKey)).Clear();   // the key's octets are the secret
@@ -428,10 +528,23 @@ internal static class TlsPump
         public bool ServerSaw(uint kind) => Server.Any(r => r.Event.Kind == kind);
 
         /// <summary>The application data the client received, in order.</summary>
-        public byte[] ClientData => [.. Client.SelectMany(r => r.Data)];
+        public byte[] ClientData => [.. Client.Where(r => r.Event.Kind == TlsEngine.EventData).SelectMany(r => r.Data)];
 
-        /// <summary>The application data the server received, in order.</summary>
-        public byte[] ServerData => [.. Server.SelectMany(r => r.Data)];
+        /// <summary>The application data the server received after the handshake (DATA events),
+        /// in order.</summary>
+        public byte[] ServerData => [.. Server.Where(r => r.Event.Kind == TlsEngine.EventData).SelectMany(r => r.Data)];
+
+        /// <summary>The 0-RTT data the server received (EARLY_DATA events: 4e), in order.</summary>
+        public byte[] ServerEarlyData => [.. Server.Where(r => r.Event.Kind == TlsEngine.EventEarlyData).SelectMany(r => r.Data)];
+
+        /// <summary>The client's CONNECTED event's flags (HTTPASM_TLS_EVENT_RESUMED, _EARLY_*), or
+        /// null when it did not connect.</summary>
+        public uint? ClientConnected => Client.Any(r => r.Event.Kind == TlsEngine.EventConnected)
+            ? Client.First(r => r.Event.Kind == TlsEngine.EventConnected).Event.Flags : null;
+
+        /// <summary>The server's CONNECTED event's flags, or null when it did not connect.</summary>
+        public uint? ServerConnected => Server.Any(r => r.Event.Kind == TlsEngine.EventConnected)
+            ? Server.First(r => r.Event.Kind == TlsEngine.EventConnected).Event.Flags : null;
 
         /// <summary>The client's failure alert, or null.</summary>
         public uint? ClientAlert => Client.FirstOrDefault(r => r.Event.Kind == TlsEngine.EventFailed).Event.Kind == TlsEngine.EventFailed

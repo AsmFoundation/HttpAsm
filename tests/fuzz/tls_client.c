@@ -137,7 +137,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t n)
         counter = 0;
         calls[t] = 0;
         output_n[t] = 0;
-        FUZZ_CHECK(httpasm_tls13_client_init(&connection, config, memory, config->memory) == 0, "init");
+        FUZZ_CHECK(httpasm_tls13_client_init(&connection, config, memory, config->memory, NULL, 0, 0) == 0, "init");
         take(t);                                            /* the ClientHello */
         uint8_t *in = fuzz_place(data, n);
         size_t at = 0;

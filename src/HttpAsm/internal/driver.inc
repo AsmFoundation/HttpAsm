@@ -63,6 +63,7 @@ ENOMEM              equ 12
 ENFILE              equ 23      ; the system's descriptor table is full
 EMFILE              equ 24      ; this process's descriptor limit (RLIMIT_NOFILE) is reached
 ENOBUFS             equ 105
+CLOCK_REALTIME         equ 0
 CLOCK_REALTIME_COARSE  equ 5
 CLOCK_MONOTONIC_COARSE equ 6
 

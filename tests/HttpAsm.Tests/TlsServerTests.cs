@@ -14,24 +14,32 @@ public sealed unsafe class TlsServerTests
 {
     /// <summary>
     /// The .NET copies of httpasm_tls13_server_config, httpasm_tls13_event,
-    /// httpasm_tls13_connection and httpasm_tls13_client_config have the library's sizes, 152,
-    /// 32, 3,040 and 152 octets, under struct ids 31 to 34, the registry's last: id 35 answers 0.
-    /// A copy of the wrong size would make the library write past the tests' memory (the
-    /// connection's zeroing runs to the size it knows), so this is checked before anything else.
+    /// httpasm_tls13_connection, httpasm_tls13_client_config, and 4e's ticket keys, ticket state
+    /// and replay filter header have the library's sizes, 256, 32, 3,488, 256, 112, 128 and 64
+    /// octets, under struct ids 31 to 37, the registry's last: id 38 answers 0. A copy of the
+    /// wrong size would make the library write past the tests' memory (the connection's zeroing
+    /// runs to the size it knows; a store callback writes a whole state), so this is checked
+    /// before anything else.
     /// </summary>
     [Fact]
     public void StructuresMatchTheLibrary()
     {
         Platform.RequireLinuxX64();
-        Assert.Equal(152, sizeof(TlsServerConfig));
+        Assert.Equal(256, sizeof(TlsServerConfig));
         Assert.Equal(32, sizeof(TlsEvent));
-        Assert.Equal(3040, sizeof(TlsConnection));
-        Assert.Equal(152, sizeof(TlsClientConfig));
+        Assert.Equal(3488, sizeof(TlsConnection));
+        Assert.Equal(256, sizeof(TlsClientConfig));
+        Assert.Equal(112, sizeof(TicketKeys));
+        Assert.Equal(128, sizeof(TicketState));
+        Assert.Equal(64, sizeof(Replay));
         Assert.Equal((uint)sizeof(TlsServerConfig), Native.StructSize(31));
         Assert.Equal((uint)sizeof(TlsEvent), Native.StructSize(32));
         Assert.Equal((uint)sizeof(TlsConnection), Native.StructSize(33));
         Assert.Equal((uint)sizeof(TlsClientConfig), Native.StructSize(34));
-        Assert.Equal(0u, Native.StructSize(35));
+        Assert.Equal((uint)sizeof(TicketKeys), Native.StructSize(35));
+        Assert.Equal((uint)sizeof(TicketState), Native.StructSize(36));
+        Assert.Equal((uint)sizeof(Replay), Native.StructSize(37));
+        Assert.Equal(0u, Native.StructSize(38));
     }
 
     /// <summary>One section of RFC 8448 as a server sees it.</summary>

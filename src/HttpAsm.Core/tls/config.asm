@@ -94,6 +94,8 @@ CF_SUITES       equ ($ - cf_suites) / 2
     CF_SAME schemes
     CF_SAME output_min
     CF_SAME memory
+    CF_SAME time                                    ; (4e: ha_tls_now reads either)
+    CF_SAME time_context
     times -(httpasm_tls13_client_config_size != httpasm_tls13_server_config_size) db 0
 
 section .text
@@ -103,9 +105,13 @@ section .text
 ;                                      const uint8_t *const *chain, const size_t *lengths,
 ;                                      size_t count, uint8_t *buffer, size_t capacity)
 ;   Checks a server's configuration and fills its "out" fields (the C header says what each
-;   holds). Returns 0; -1 for no key or random source, no chain, a list over its bound, a group
-;   or suite the engine lacks, a max_message under 512, a flag the engine does not know, or a
-;   key that makes no TLS 1.3 signature; -2 for a certificate that does not parse, one over
+;   holds), and gives the ticket fields left 0 their defaults (a lifetime of 7,200 s, 2 tickets
+;   after a full handshake and 1 after a resumed one). Returns 0; -1 for no key or random source,
+;   no chain, a list over its bound, a group or suite the engine lacks, a max_message under 512,
+;   a flag the engine does not know, a key that makes no TLS 1.3 signature, one of the ticket
+;   store's callbacks without the other, ticket keys or a store without a clock, a lifetime over
+;   seven days, a ticket count over HTTPASM_TLS_TICKETS_MAX, or max_early_data without a replay
+;   filter or a store (RFC 9846 8); -2 for a certificate that does not parse, one over
 ;   2^24 - 1 octets, or a leaf whose key is not config->key's; -3 when buffer is too small
 ;   (config->certificate_length then holds the octets needed). Clobbers the caller-saved
 ;   registers.
@@ -141,6 +147,57 @@ httpasm_tls13_server_config_init:
     ; library lacks is told so, not served without it)
     test    dword [rbx + httpasm_tls13_server_config.flags], ~(HTTPASM_TLS_CLIENT_AUTH_REQUEST | HTTPASM_TLS_CLIENT_AUTH_REQUIRE | HTTPASM_TLS_SERVER_GROUP_ORDER)
     jnz     .refused
+    ; ---- tickets (4e): the store's two callbacks together or neither; a clock with any ticket
+    ; source (a ticket's age is judged by it); the lifetime within seven days (4.7.1); the
+    ; counts within our bound; 0-RTT only behind a replay filter or the caller's own store (RFC
+    ; 9846 8: at most once per instance - single use is the store's to keep)
+    mov     rax, [rbx + httpasm_tls13_server_config.ticket_store]
+    mov     rcx, [rbx + httpasm_tls13_server_config.ticket_take]
+    test    rax, rax
+    setnz   dl
+    test    rcx, rcx
+    setnz   dh
+    cmp     dl, dh
+    jne     .refused                        ; one callback without the other
+    or      rax, [rbx + httpasm_tls13_server_config.ticket_keys]
+    jz      .tickets_none
+    cmp     qword [rbx + httpasm_tls13_server_config.time], 0
+    je      .refused                        ; tickets without a clock
+.tickets_none:
+    mov     eax, [rbx + httpasm_tls13_server_config.ticket_lifetime]
+    test    eax, eax
+    jnz     .lifetime_given
+    mov     dword [rbx + httpasm_tls13_server_config.ticket_lifetime], HTTPASM_TLS_TICKET_LIFETIME_DEFAULT
+    jmp     .lifetime_set
+.lifetime_given:
+    cmp     eax, HTTPASM_TLS_TICKET_LIFETIME_MAX
+    ja      .refused
+.lifetime_set:
+    movzx   eax, byte [rbx + httpasm_tls13_server_config.tickets]
+    test    eax, eax
+    jnz     .tickets_given
+    mov     byte [rbx + httpasm_tls13_server_config.tickets], 2
+    jmp     .tickets_set
+.tickets_given:
+    cmp     eax, HTTPASM_TLS_TICKETS_MAX
+    ja      .refused
+.tickets_set:
+    movzx   eax, byte [rbx + httpasm_tls13_server_config.tickets_resumed]
+    test    eax, eax
+    jnz     .resumed_given
+    mov     byte [rbx + httpasm_tls13_server_config.tickets_resumed], 1
+    jmp     .resumed_set
+.resumed_given:
+    cmp     eax, HTTPASM_TLS_TICKETS_MAX
+    ja      .refused
+.resumed_set:
+    cmp     dword [rbx + httpasm_tls13_server_config.max_early_data], 0
+    je      .early_set
+    cmp     qword [rbx + httpasm_tls13_server_config.replay], 0
+    jne     .early_set
+    cmp     qword [rbx + httpasm_tls13_server_config.ticket_store], 0
+    je      .refused                        ; 0-RTT with nothing that stops its replays
+.early_set:
     ; ---- the chain: each certificate read, the leaf's key the configuration's, the message built
     mov     rdi, r12
     mov     rsi, r13
@@ -208,8 +265,33 @@ httpasm_tls13_server_config_init:
     imul    rax, rax, HTTPASM_TLS_RECORD_HEADER + 1 + HTTPASM_TLS_TAG
     add     rax, r10
     ; then the HelloRetryRequest's record (93) and change_cipher_spec's (6), the ServerHello's
-    ; (95 and the share), the alert reserve and a KeyUpdate's record (27), rounded up
-    lea     rax, [rax + r8 + 93 + 6 + 95 + TE_ALERT_RESERVE + 27 + 63]
+    ; (95, the share, and pre_shared_key's 6), the alert reserve and a KeyUpdate's record (27)
+    lea     r10, [rax + r8 + 93 + 6 + 95 + 6 + TE_ALERT_RESERVE + 27]
+    ; the tickets the client's Finished sends (4e), the flight long taken by then: each a
+    ; NewSessionTicket of 26 octets and its identity (a sealed ticket's, or the most a store's
+    ; may be), in 63-octet records like the flight; the larger count, the reserve and a
+    ; KeyUpdate's record; output_min is the larger of the two peaks, rounded up
+    mov     eax, HTTPASM_TLS_TICKET_LENGTH + 26
+    cmp     qword [rbx + httpasm_tls13_server_config.ticket_store], 0
+    je      .ticket_sized
+    mov     eax, HTTPASM_TLS_IDENTITY_MAX + 26
+.ticket_sized:
+    mov     r9d, eax
+    add     eax, 62
+    xor     edx, edx
+    mov     ecx, 63
+    div     ecx
+    imul    eax, eax, HTTPASM_TLS_RECORD_HEADER + 1 + HTTPASM_TLS_TAG
+    add     eax, r9d                        ; one ticket's records
+    movzx   ecx, byte [rbx + httpasm_tls13_server_config.tickets]
+    movzx   edx, byte [rbx + httpasm_tls13_server_config.tickets_resumed]
+    cmp     ecx, edx
+    cmovb   ecx, edx
+    imul    eax, ecx
+    add     eax, TE_ALERT_RESERVE + 27
+    cmp     rax, r10
+    cmovb   rax, r10
+    add     rax, 63
     and     rax, -64
     mov     [rbx + httpasm_tls13_server_config.output_min], rax
     ; memory: the reassembly span (max_message), with client authentication the peer-chain span
@@ -275,7 +357,7 @@ httpasm_tls13_client_config_init:
     call    ha_tls_config_lists
     test    eax, eax
     jnz     .done
-    test    dword [rbx + httpasm_tls13_client_config.flags], ~HTTPASM_TLS_CLIENT_POST_AUTH
+    test    dword [rbx + httpasm_tls13_client_config.flags], ~(HTTPASM_TLS_CLIENT_POST_AUTH | HTTPASM_TLS_CLIENT_TICKET_REQUEST)
     jnz     .refused
     ; ---- the shares: share_count of the list's first groups
     mov     eax, [rbx + httpasm_tls13_client_config.share_count]
@@ -373,11 +455,14 @@ httpasm_tls13_client_config_init:
     ; a ClientHello's octets but its shares: the record's header, the message's, legacy_version,
     ; random, the session id, the suites, compression, the extensions' length, supported_versions
     ; (7), supported_groups (6 + the list), key_share's headers (6), signature_algorithms (28),
-    ; post_handshake_auth (4), and CF_EXTENSIONS for 4f's
+    ; post_handshake_auth (4), psk_key_exchange_modes (6), ticket_request (6), early_data (4),
+    ; pre_shared_key with a session's ticket of TE_SESSION_TICKET_MAX and its binder (63 and the
+    ; ticket: 4e), and CF_EXTENSIONS for 4f's
     mov     eax, [rbx + httpasm_tls13_client_config.suite_count]
     mov     ecx, [rbx + httpasm_tls13_client_config.group_count]
     lea     rax, [rax * 2 + HTTPASM_TLS_RECORD_HEADER + 4 + 2 + 32 + 1 + 32 + 2 + 2 + 2]
     lea     rax, [rax + rcx * 2 + 7 + 6 + 6 + 28 + 4 + CF_EXTENSIONS]
+    add     rax, 6 + 6 + 4 + 63 + TE_SESSION_TICKET_MAX
     ; the second hello's shares: one of the largest, or the first's again (a cookie-only retry),
     ; the larger, with the cookie's extension (4 + 2 + TE_COOKIE_MAX); it is larger than the first
     ; hello's whatever its shares

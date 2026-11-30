@@ -530,7 +530,7 @@ static void run_tls13_client_hello(void)
 {
     const uint8_t *queued;
     tls_counter = 0;                            /* the same draws at every run: the same hello */
-    result = httpasm_tls13_client_init(&tls_client, &tls_client_config, tls_client_memory, tls_client_config.memory);
+    result = httpasm_tls13_client_init(&tls_client, &tls_client_config, tls_client_memory, tls_client_config.memory, NULL, 0, 0);
     out_n = httpasm_tls13_output(&tls_client, &queued);
     if (out_n > sizeof out)
         out_n = sizeof out;
@@ -549,7 +549,7 @@ static void run_tls13_client_flight(void)
     const uint8_t *queued;
     tls_counter = 0;
     out_n = 0;
-    if (httpasm_tls13_client_init(&tls_client, &tls_client_config, tls_client_memory, tls_client_config.memory) != 0) {
+    if (httpasm_tls13_client_init(&tls_client, &tls_client_config, tls_client_memory, tls_client_config.memory, NULL, 0, 0) != 0) {
         result = -2;
         return;
     }

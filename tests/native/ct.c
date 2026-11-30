@@ -2039,7 +2039,7 @@ static void ct_client_handshake(const ct_client_scenario *s, const char *tier)
         return;
     }
     snprintf(what, sizeof what, "the client engine (%s): init", s->name);
-    if (httpasm_tls13_client_init(&ct_client_connection, &ct_client_config, ct_client_memory, ct_client_config.memory) != 0) {
+    if (httpasm_tls13_client_init(&ct_client_connection, &ct_client_config, ct_client_memory, ct_client_config.memory, NULL, 0, 0) != 0) {
         expect(0, what, tier);
         httpasm_tls13_wipe(&ct_peer);
         return;

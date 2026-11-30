@@ -42,6 +42,9 @@ public sealed class TlsClientInteropTests
         /// <summary>Whether the client reported CONNECTED.</summary>
         public bool Connected { get; private set; }
 
+        /// <summary>CONNECTED's flags (4e: RESUMED, EARLY_ACCEPTED or _REJECTED).</summary>
+        public uint ConnectedFlags { get; private set; }
+
         /// <summary>Whether the client reported the server's close_notify.</summary>
         public bool Closed { get; private set; }
 
@@ -119,6 +122,7 @@ public sealed class TlsClientInteropTests
                     {
                         case TlsEngine.EventConnected:
                             Connected = true;
+                            ConnectedFlags = r.Event.Flags;
                             break;
                         case TlsEngine.EventData:
                             Data.AddRange(r.Data);
@@ -476,12 +480,15 @@ public sealed class TlsClientInteropTests
     /// <param name="server">The running s_server.</param>
     /// <param name="client">Our client (its hello queued).</param>
     /// <param name="drive">What happens on the connection.</param>
-    private static void Connect(SServer server, TlsClientHarness client, Action<SocketClient> drive)
+    /// <param name="before">What happens before the handshake completes (4e: 0-RTT data sent
+    /// right after the hello), or null.</param>
+    internal static void Connect(SServer server, TlsClientHarness client, Action<SocketClient> drive, Action<SocketClient>? before = null)
     {
         using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
         socket.NoDelay = true;
         socket.Connect(IPAddress.Loopback, server.Port);
         var driven = new SocketClient(client, socket);
+        before?.Invoke(driven);
         Assert.True(driven.Until(c => c.Connected), $"not connected: alert {driven.Failed}\n{server.Printed}");
         drive(driven);
         Assert.Equal(0, client.Close());
@@ -492,7 +499,7 @@ public sealed class TlsClientInteropTests
     /// <summary>The conversation most s_server runs have: a line each way, then our close.</summary>
     /// <param name="server">The server.</param>
     /// <param name="client">The driven client.</param>
-    private static void Lines(SServer server, SocketClient client)
+    internal static void Lines(SServer server, SocketClient client)
     {
         client.Send(Encoding.ASCII.GetBytes("hello from httpasm\n"));
         Assert.True(server.WaitFor("hello from httpasm"), $"s_server did not print our line:\n{server.Printed}");

@@ -17,8 +17,8 @@
 ; httpasm_tls13_connection.state: the server's places in RFC 9846 Appendix A.2, then the
 ; client's of Appendix A.1 from 16, so that a state names its role; CONNECTED and FAILED are both
 ; roles'. The server's START and WAIT_CH2 and the client's WAIT_SH read plaintext records, the
-; others protected ones. Only CONNECTED and FAILED may be compared as ordered (nothing above
-; FAILED is the server's: the engine tests equality against the shared states).
+; others protected ones. The engine tests states for equality only (4e's WAIT_EOED, a server's,
+; came after CONNECTED and FAILED were numbered: no order among them means anything).
 TS_START            equ 0       ; waiting for the ClientHello
 TS_WAIT_CH2         equ 1       ; a HelloRetryRequest sent: waiting for the second ClientHello
 TS_WAIT_CERT        equ 2       ; a CertificateRequest sent: the client's Certificate (4c4)
@@ -26,6 +26,8 @@ TS_WAIT_CV          equ 3       ; its CertificateVerify (4c4)
 TS_WAIT_FINISHED    equ 4       ; the client's Finished
 TS_CONNECTED        equ 5       ; the handshake completed
 TS_FAILED           equ 6       ; ended by an alert (.alert): every call answers it again
+TS_WAIT_EOED        equ 7       ; 0-RTT accepted (4e): the client's early data under its early
+                                ; traffic key, then its EndOfEarlyData (4.6)
 TC_WAIT_SH          equ 16      ; the client: its ClientHello sent (the first, or the second
                                 ; after a retry: TF_RETRIED), the ServerHello next
 TC_WAIT_EE          equ 17      ; the ServerHello taken: EncryptedExtensions next
@@ -56,14 +58,26 @@ TF_PEER_CHAIN       equ 0x2000  ; the peer's Certificate came: .peer_length and 
 TF_ASKED            equ 0x4000  ; a CertificateRequest went in our flight (the server) or came in
                                 ; the server's (the client: our Certificate is owed)
 TF_CCS_SENT         equ 0x8000  ; the client's one change_cipher_spec is out (Appendix E.4: right
-                                ; before its second flight, a second hello or its Finished's)
+                                ; before its second flight, a second hello or its Finished's; right
+                                ; after the first hello when it offers early data)
+; resumption and 0-RTT (4e)
+TF_RESUMED          equ 0x10000     ; a PSK from a ticket was taken (the ServerHello's pre_shared_key)
+TF_EARLY_OFFERED    equ 0x20000     ; 0-RTT offered: our hello's early_data (a client), the
+                                    ; client's (a server)
+TF_EARLY_ACCEPTED   equ 0x40000     ; 0-RTT accepted: ours (a server), the server's
+                                    ; EncryptedExtensions said so (a client)
+TF_EARLY_WRITE      equ 0x80000     ; a client's: httpasm_tls13_send seals early data now (its
+                                    ; early traffic key in .write)
+TF_OFFER_PSK        equ 0x200000    ; a client's: our hellos offer the session's PSK
+TF_TICKET_REQUEST   equ 0x400000    ; a server's: the client sent ticket_request (.ticket_request)
 
 ; The engine's bounds
 TE_IGNORED_MAX      equ 32      ; records that bring nothing (change_cipher_spec, empty data,
                                 ; KeyUpdate, user_canceled) taken in a row at most: then
                                 ; unexpected_message (BoringSSL's bound against such floods)
-TE_EARLY_MAX        equ 16384   ; octets of rejected early data dropped at most (4.3.10's
-                                ; "configured max_early_data_size"; BoringSSL's bound)
+TE_EARLY_MAX        equ 16384   ; content octets of rejected early data dropped at least (4.3.10's
+                                ; "configured max_early_data_size"; BoringSSL's bound), or the
+                                ; configuration's max_early_data when larger (4e)
 TE_ALERT_RESERVE    equ 64      ; output octets every write but an alert's leaves free, so a
                                 ; failure's alert always fits
 TE_FRAGMENT         equ 16384   ; the content we put in one record at most (2^14, 5.1)
@@ -74,6 +88,10 @@ TE_COOKIE_MAX       equ 4096    ; a HelloRetryRequest's cookie a client echoes, 
                                 ; the handshake with internal_error; OpenSSL's are a few hundred)
 TE_SHARES_MAX       equ 4       ; key shares in a client's first ClientHello at most (four of the
                                 ; largest still fit one record with room to spare)
+TE_SESSION_TICKET_MAX equ 4096  ; a ticket a client keeps, at most (4e): a larger one is dropped,
+                                ; as a client that does not resume would (4.7.1-2#2); our hello's
+                                ; room is sized for one this long (OpenSSL's, with a client
+                                ; certificate inside, are about 2,000 octets)
 
 ; The internal routines (rbx = the connection, kept):
 ;   tls/engine.asm:
@@ -142,6 +160,8 @@ TM_BOUNDARY         equ 1       ; the message must end its record (a key change,
                                 ; HelloRetryRequest sent: nothing may follow a ClientHello)
 TM_CONNECTED        equ 2       ; the handshake completed with this message
 TM_AUTHENTICATED    equ 4       ; a post-handshake authentication completed with this message
+TM_TICKET           equ 8       ; a client's: a NewSessionTicket came, kept in .tickets for the
+                                ; TICKET event (whose length is the count .tickets_pending holds)
 
 ; httpasm_tls13_connection.auth_state: post-handshake authentication (4.7.2), the server's
 TA_NONE             equ 0       ; no request outstanding

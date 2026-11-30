@@ -184,10 +184,19 @@ extern httpasm_tls13_certificate_verify_read ; int (body, length, uint32_t *sche
 extern httpasm_tls13_new_session_ticket_read ; int (ext, body, length, uint64_t *lifetime_age_add, **nonce, **ticket): 0, -alert
 extern httpasm_tls13_key_update_read ; int (body, length): 0, 1, -alert
 extern httpasm_tls_random            ; int (context, out, length): getrandom as the engine's random source
+extern httpasm_tls_time              ; uint64_t (context): CLOCK_REALTIME's milliseconds as the engine's clock (4e)
+extern httpasm_tls13_binder          ; int (hash, psk, psk_length, external, transcript_hash, binder): 0, -1
+extern httpasm_tls13_ticket_keys_add ; int (httpasm_tls13_ticket_keys *keys, name[16], secret[32]): 0, -1
+extern httpasm_tls13_replay_init     ; int (httpasm_tls13_replay *filter, size, tolerance, now): 0, -1
+extern httpasm_tls13_replay_check    ; int (filter, key, length, expected, now): 0 (fresh: recorded), 1 (refuse 0-RTT)
 extern httpasm_tls13_server_config_init ; int (config, chain, lengths, count, buffer, capacity): 0, -1, -2, -3
 extern httpasm_tls13_server_init     ; int (connection, config, memory, length): 0, -1
 extern httpasm_tls13_client_config_init ; int (config, chain, lengths, count, buffer, capacity): 0, -1, -2, -3
-extern httpasm_tls13_client_init     ; int (connection, config, memory, length): 0, -1 (the ClientHello queued)
+extern httpasm_tls13_client_init     ; int (connection, config, memory, length, session, session_length, flags):
+                                     ; 0, -1, -2 (the ClientHello queued; a session's PSK offered)
+extern httpasm_tls13_session_save    ; int64_t (connection, index, out, capacity): a TICKET event's session's
+                                     ; octets, 0, or minus those it needs
+extern httpasm_tls13_resumed         ; int (connection, uint8_t leaf[32]): -1, 0, 1, 2
 extern httpasm_tls13_receive         ; int64_t (connection, in, length, event): consumed, 0 (more), -1 (failed)
 extern httpasm_tls13_output          ; size_t (connection, const uint8_t **out): octets queued
 extern httpasm_tls13_output_done     ; void (connection, n)

@@ -70,3 +70,37 @@ httpasm_tls_random:
     mov     rsi, rdx
     jmp     httpasm_random
 .end:
+
+; -----------------------------------------------------------------------------
+; uint64_t httpasm_tls_time(void *context)
+;   The wall clock as the TLS engine's clock (httpasm_tls_time_fn, 4e: the core makes no system
+;   call, so a configuration carries its clock; this is the library's): CLOCK_REALTIME in
+;   milliseconds since the Unix epoch, or 0 when it cannot be read (the engine then makes, takes
+;   and offers no ticket). Tickets outlive processes and cross machines, whose monotonic clocks
+;   share nothing, so a wall clock; the precise one, since a ticket's age is judged to the
+;   millisecond and the call is made once a ticket. context is not used. Clobbers the
+;   caller-saved registers.
+; -----------------------------------------------------------------------------
+global httpasm_tls_time:function (httpasm_tls_time.end - httpasm_tls_time)
+align 16
+httpasm_tls_time:
+    sub     rsp, 24                         ; struct timespec (16); rsp 16-aligned at the call
+    mov     edi, CLOCK_REALTIME
+    mov     rsi, rsp
+    call    clock_gettime wrt ..plt
+    test    eax, eax
+    jnz     .none
+    mov     rax, [rsp]                      ; seconds
+    imul    rax, rax, 1000
+    mov     rcx, [rsp + 8]                  ; nanoseconds, below 10^9
+    mov     edx, 0x431BDE83                 ; / 10^6: the reciprocal ceil(2^50 / 10^6), exact for
+    imul    rcx, rdx                        ; every count below 10^9 (the error stays under one
+    shr     rcx, 50                         ; unit there)
+    add     rax, rcx
+    jmp     .done
+.none:
+    xor     eax, eax
+.done:
+    add     rsp, 24
+    ret
+.end:

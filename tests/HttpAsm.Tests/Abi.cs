@@ -1429,10 +1429,12 @@ internal static class TlsExtension
 }
 
 /// <summary>
-/// httpasm_tls13_server_config (httpasm.h): a TLS 1.3 server's settings, 152 octets, shared by its
+/// httpasm_tls13_server_config (httpasm.h): a TLS 1.3 server's settings, 256 octets, shared by its
 /// connections. The test fills the "in" fields (the key, the random source, the lists, the flags,
-/// max_message) and httpasm_tls13_server_config_init fills the rest; the structure must stay
-/// where it was initialized while connections use it (they keep a pointer to it).
+/// max_message, and for resumption the clock, the ticket keys or store, the replay filter and the
+/// ticket counts) and httpasm_tls13_server_config_init fills the rest; the structure must stay
+/// where it was initialized while connections use it (they keep a pointer to it, and read the
+/// ticket keys and the replay filter through it on every handshake).
 /// </summary>
 internal unsafe struct TlsServerConfig
 {
@@ -1481,13 +1483,60 @@ internal unsafe struct TlsServerConfig
 
     /// <summary>Unused.</summary>
     public fixed ulong Reserved[4];
+
+    /// <summary>In (4e): the clock, uint64_t (*)(void *context), wall-clock milliseconds (0
+    /// answered: none to read); required with tickets, which are judged by it (their ages, their
+    /// lifetimes, the replay filter's windows).</summary>
+    public delegate* unmanaged<void*, ulong> Time;
+
+    /// <summary>In: its argument.</summary>
+    public void* TimeContext;
+
+    /// <summary>In: the keys that seal the engine's own tickets, or null; read under their
+    /// sequence lock on every ticket, so they must outlive the configuration.</summary>
+    public TicketKeys* TicketKeys;
+
+    /// <summary>In: the caller's ticket store instead of sealed tickets, int64_t (*)(void
+    /// *context, const state *, uint8_t *identity, size_t capacity): the identity's octets, or 0
+    /// for no ticket (with <see cref="TicketTake"/>, or both null).</summary>
+    public delegate* unmanaged<void*, TicketState*, byte*, nuint, long> TicketStore;
+
+    /// <summary>In: its lookup, int (*)(void *context, const uint8_t *identity, size_t length,
+    /// state *): 0 with the state written, or -1 for none.</summary>
+    public delegate* unmanaged<void*, byte*, nuint, TicketState*, int> TicketTake;
+
+    /// <summary>In: both callbacks' first argument.</summary>
+    public void* TicketContext;
+
+    /// <summary>In: the 0-RTT replay filter (required for 0-RTT unless the store is
+    /// single-use).</summary>
+    public Replay* Replay;
+
+    /// <summary>In: a ticket's lifetime in seconds (0: 7,200; at most 604,800).</summary>
+    public uint TicketLifetime;
+
+    /// <summary>In: the 0-RTT octets a ticket allows (0: no 0-RTT).</summary>
+    public uint MaxEarlyData;
+
+    /// <summary>In: tickets after a full handshake (0: 2; at most 8).</summary>
+    public byte Tickets;
+
+    /// <summary>In: tickets after a resumed one (0: 1).</summary>
+    public byte TicketsResumed;
+
+    /// <summary>Unused.</summary>
+    public fixed byte Reserved1[6];
+
+    /// <summary>Unused.</summary>
+    public fixed ulong Reserved2[4];
 }
 
 /// <summary>
-/// httpasm_tls13_client_config (httpasm.h): a TLS 1.3 client's settings, 152 octets, laid out as
-/// <see cref="TlsServerConfig"/> for every field both have (the library asserts the offsets).
-/// The caller fills the "in" fields and httpasm_tls13_client_config_init fills the rest; like the
-/// server's, it must stay where it was initialized while connections use it.
+/// httpasm_tls13_client_config (httpasm.h): a TLS 1.3 client's settings, 256 octets, laid out as
+/// <see cref="TlsServerConfig"/> for every field both have (the library asserts the offsets,
+/// the clock's included). The caller fills the "in" fields and httpasm_tls13_client_config_init
+/// fills the rest; like the server's, it must stay where it was initialized while connections
+/// use it.
 /// </summary>
 internal unsafe struct TlsClientConfig
 {
@@ -1544,6 +1593,112 @@ internal unsafe struct TlsClientConfig
 
     /// <summary>Unused.</summary>
     public fixed ulong Reserved[3];
+
+    /// <summary>In (4e): the clock, where the server configuration's is: sessions are saved
+    /// and resumed by it (a ticket's age is its reading less the session's); without one, neither
+    /// (session_save answers 0, client_init refuses a session with -2).</summary>
+    public delegate* unmanaged<void*, ulong> Time;
+
+    /// <summary>In: its argument.</summary>
+    public void* TimeContext;
+
+    /// <summary>In: ticket_request's new_session_count (with
+    /// <see cref="TlsEngine.ClientTicketRequest"/>).</summary>
+    public byte TicketsNew;
+
+    /// <summary>In: its resumption_count.</summary>
+    public byte TicketsResumed;
+
+    /// <summary>Unused.</summary>
+    public fixed byte Reserved1[6];
+
+    /// <summary>Unused.</summary>
+    public fixed ulong Reserved2[10];
+}
+
+/// <summary>
+/// httpasm_tls13_ticket_keys (httpasm.h): a server's ticket keys, 112 octets, the caller's memory.
+/// Configurations point at it and every connection reads it under its sequence lock, so a key
+/// added (httpasm_tls13_ticket_keys_add) while handshakes run never stops them; start it zeroed.
+/// </summary>
+internal unsafe struct TicketKeys
+{
+    /// <summary>Odd while a key is being added (readers then try again).</summary>
+    public ulong Sequence;
+
+    /// <summary>Keys held: 0, 1 or 2.</summary>
+    public uint Count;
+
+    /// <summary>Unused.</summary>
+    public uint Reserved;
+
+    /// <summary>[0..16) the current key's name, [16..32) the previous one's.</summary>
+    public fixed byte Names[32];
+
+    /// <summary>Their secrets, 32 octets each.</summary>
+    public fixed byte Secrets[64];
+}
+
+/// <summary>
+/// httpasm_tls13_ticket_state (httpasm.h): what a ticket stands for, 128 octets: sealed into the
+/// engine's tickets, or handed to and taken back from the caller's store. Its fields before
+/// <see cref="Psk"/> are what the engine judges a ticket by; the PSK is a secret.
+/// </summary>
+internal unsafe struct TicketState
+{
+    /// <summary>HTTPASM_TLS_TICKET_VERSION (1): another is passed over.</summary>
+    public byte Version;
+
+    /// <summary>HTTPASM_TLS_TICKET_* (<see cref="TlsEngine.TicketEarlyData"/>,
+    /// <see cref="TlsEngine.TicketClientAuth"/>).</summary>
+    public byte Flags;
+
+    /// <summary>The suite of the connection that issued it.</summary>
+    public ushort Suite;
+
+    /// <summary>Its ticket_age_add.</summary>
+    public uint AgeAdd;
+
+    /// <summary>When it was issued: the server's clock (ms).</summary>
+    public ulong Created;
+
+    /// <summary>Its ticket_lifetime (s).</summary>
+    public uint Lifetime;
+
+    /// <summary>Its 0-RTT allowance (0: none).</summary>
+    public uint MaxEarlyData;
+
+    /// <summary>CLIENT_AUTH: the SHA-256 of the client's leaf certificate.</summary>
+    public fixed byte ClientLeaf[32];
+
+    /// <summary>Zero.</summary>
+    public fixed byte Reserved[24];
+
+    /// <summary>The PSK, the suite's hash's length used.</summary>
+    public fixed byte Psk[48];
+}
+
+/// <summary>
+/// httpasm_tls13_replay (httpasm.h): the 0-RTT replay filter's 64-octet header; its slots (8 octets
+/// each, a power of two of them) follow it in the caller's memory, so the tests allocate the
+/// header and the slots as one block.
+/// </summary>
+internal unsafe struct Replay
+{
+    /// <summary>Init's time (ms).</summary>
+    public ulong Start;
+
+    /// <summary>The freshness check's bound (ms).</summary>
+    public ulong Tolerance;
+
+    /// <summary>A generation's length: twice the tolerance.</summary>
+    public ulong Generation;
+
+    /// <summary>The slots' count less one.</summary>
+    public ulong Mask;
+
+    /// <summary>Unused.</summary>
+    public fixed ulong Reserved[4];
 }
 
 /// <summary>httpasm_tls13_event (httpasm.h): what httpasm_tls13_receive reports, 32 octets.</summary>
@@ -1568,11 +1723,11 @@ internal unsafe struct TlsEvent
     public uint Reserved;
 }
 
-/// <summary>httpasm_tls13_connection (httpasm.h): one connection's state, 3,040 octets, opaque.</summary>
+/// <summary>httpasm_tls13_connection (httpasm.h): one connection's state, 3,488 octets, opaque.</summary>
 internal unsafe struct TlsConnection
 {
     /// <summary>The state (its secrets included: httpasm_tls13_wipe it).</summary>
-    public fixed ulong Opaque[380];
+    public fixed ulong Opaque[436];
 }
 
 /// <summary>The engine's constants (httpasm.h): NamedGroups, SignatureSchemes, their bits, the
@@ -1627,6 +1782,40 @@ internal static class TlsEngine
     /// offered, and a server's later CertificateRequest answered (or declined without a key).</summary>
     public const uint ClientPostAuth = 8;
 
+    /// <summary>HTTPASM_TLS_CLIENT_TICKET_REQUEST (a client configuration's flag): ticket_request
+    /// (RFC 9149) sent with the configuration's TicketsNew and TicketsResumed.</summary>
+    public const uint ClientTicketRequest = 16;
+
+    /// <summary>HTTPASM_TLS_RESUME_EARLY_DATA (httpasm_tls13_client_init's flags): with a session
+    /// that allows it, 0-RTT is offered.</summary>
+    public const uint ResumeEarlyData = 1;
+
+    /// <summary>HTTPASM_TLS_TICKET_EARLY_DATA: a ticket state's flag, 0-RTT allowed.</summary>
+    public const byte TicketEarlyData = 1;
+
+    /// <summary>HTTPASM_TLS_TICKET_CLIENT_AUTH: a ticket state's flag, the client
+    /// authenticated (its leaf's hash is in the state).</summary>
+    public const byte TicketClientAuth = 2;
+
+    /// <summary>HTTPASM_TLS_TICKET_LENGTH: a ticket the engine seals (name 16, salt 16, state 128,
+    /// tag 16).</summary>
+    public const int TicketLength = 176;
+
+    /// <summary>HTTPASM_TLS_SESSION_HEADER: a client session's octets before its ticket.</summary>
+    public const int SessionHeader = 114;
+
+    /// <summary>HTTPASM_TLS_IDENTITY_MAX: a ticket store's identity, octets at most.</summary>
+    public const int IdentityMax = 1024;
+
+    /// <summary>HTTPASM_TLS_TICKETS_MAX: tickets after one handshake, at most.</summary>
+    public const int TicketsMax = 8;
+
+    /// <summary>HTTPASM_TLS_REPLAY_MIN: a replay filter's octets at least.</summary>
+    public const int ReplayMin = 128;
+
+    /// <summary>HTTPASM_TLS_REPLAY_TOLERANCE_MAX: its tolerance (ms) at most, a day.</summary>
+    public const ulong ReplayToleranceMax = 86_400_000;
+
     /// <summary>HTTPASM_TLS_EVENT_NONE.</summary>
     public const uint EventNone = 0;
 
@@ -1646,8 +1835,24 @@ internal static class TlsEngine
     /// CertificateRequest (its chain: httpasm_tls13_peer_certificates).</summary>
     public const uint EventAuthenticated = 5;
 
+    /// <summary>HTTPASM_TLS_EVENT_TICKET (a client's): NewSessionTicket(s) came, the event's
+    /// length of them, each httpasm_tls13_session_save's until the next receive.</summary>
+    public const uint EventTicket = 6;
+
+    /// <summary>HTTPASM_TLS_EVENT_EARLY_DATA (a server's): 0-RTT application data, replayable.</summary>
+    public const uint EventEarlyData = 7;
+
     /// <summary>HTTPASM_TLS_EVENT_PEER: a failure's alert was the peer's.</summary>
     public const uint EventPeer = 1;
+
+    /// <summary>HTTPASM_TLS_EVENT_RESUMED: CONNECTED's flag, a PSK from a ticket was taken.</summary>
+    public const uint EventResumed = 2;
+
+    /// <summary>HTTPASM_TLS_EVENT_EARLY_ACCEPTED: CONNECTED's flag, 0-RTT offered and accepted.</summary>
+    public const uint EventEarlyAccepted = 4;
+
+    /// <summary>HTTPASM_TLS_EVENT_EARLY_REJECTED: CONNECTED's flag, 0-RTT offered and rejected.</summary>
+    public const uint EventEarlyRejected = 8;
 
     /// <summary>The SignatureSchemes by their bit in httpasm_tls13_server_config.schemes, in bit
     /// order (rsa_pss_rsae_sha256 .. ed448).</summary>

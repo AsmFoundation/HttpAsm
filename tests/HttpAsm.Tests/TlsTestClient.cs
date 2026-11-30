@@ -347,6 +347,40 @@ internal sealed class TlsTestClient : IDisposable
     /// retry's group alone, as a client must).</summary>
     public ushort[]? RetryShareGroups { get; set; }
 
+    /// <summary>The PSKs offered (4e: pre_shared_key, the hello's last extension), in order: each
+    /// identity, its obfuscated_ticket_age and its key. Their binders are computed over the hello
+    /// cut before the binders (4.3.11.2) under <see cref="PskSuite"/>'s hash.</summary>
+    public List<(byte[] Identity, uint Age, byte[] Key)> Psks { get; } = [];
+
+    /// <summary>The suite the PSKs belong to (its hash makes the binders; its AEAD seals 0-RTT).</summary>
+    public ushort PskSuite { get; set; } = 0x1301;
+
+    /// <summary>psk_key_exchange_modes' list (1: psk_dhe_ke; 0: psk_ke).</summary>
+    public byte[] PskModes { get; set; } = [1];
+
+    /// <summary>Whether the first hello offers early_data (0-RTT, under the first PSK).</summary>
+    public bool OfferEarlyData { get; set; }
+
+    /// <summary>Edits a binder before it is sent (its index, its octets: a binder that does not
+    /// validate, or of another length).</summary>
+    public Func<int, byte[], byte[]>? BinderEdit { get; set; }
+
+    /// <summary>When set, pre_shared_key goes before the hello's last other extension (4.3.11:
+    /// it must be the last).</summary>
+    public bool PskNotLast { get; set; }
+
+    /// <summary>The ServerHello's selected_identity, when it took a PSK.</summary>
+    public int? SelectedIdentity { get; private set; }
+
+    /// <summary>Whether the server's EncryptedExtensions accepted 0-RTT (early_data in it).</summary>
+    public bool EarlyAccepted { get; private set; }
+
+    /// <summary>Our early write key (the first PSK's client early traffic secret), once offered.</summary>
+    private (byte[] Key, byte[] Iv, ulong Sequence) early;
+
+    /// <summary>The NewSessionTickets the server sent after the handshake (their bodies).</summary>
+    public List<byte[]> Tickets { get; } = [];
+
     /// <summary>The client random.</summary>
     private readonly byte[] random = RandomNumberGenerator.GetBytes(32);
 
@@ -603,18 +637,151 @@ internal sealed class TlsTestClient : IDisposable
         Add(10, V16([.. Groups.SelectMany(U16)]));
         Add(13, V16([.. SignatureAlgorithms.SelectMany(U16)]));
         Add(43, V8([.. Versions.SelectMany(U16)]));
-        Add(45, V8(1));
+        Add(45, V8(PskModes));
         Add(51, V16([.. shares.SelectMany(s => (byte[])[.. U16(s.Group), .. V16(ShareOverride.TryGetValue(s.Group, out byte[]? o) ? o : s.Public)])]));
         foreach ((ushort type, byte[] data) in Extra)
         {
             e.Add((type, data));
         }
 
-        byte[] block = [.. e.SelectMany(x => (byte[])[.. U16(x.Item1), .. V16(x.Item2)])];
-        byte[] body = [.. U16(LegacyVersion), .. random, .. V8(SessionId), .. V16([.. Suites.SelectMany(U16)]), 1, 0, .. V16(block)];
-        byte[] message = Message(1, body);
+        if (OfferEarlyData && !Retried)
+        {
+            e.Add((42, []));
+        }
+
+        byte[] message = Psks.Count == 0 ? Assemble(e) : WithPsks(e);
         messages.Add(message);
+        if (OfferEarlyData && !Retried && Psks.Count > 0)
+        {
+            // the first PSK's early secret, its client early traffic secret over this hello (7.1)
+            (HashAlgorithmName pskHash, int length) = PskHash;
+            byte[] secret = HKDF.Extract(pskHash, Psks[0].Key, new byte[length]);
+            byte[] traffic = PskExpand(secret, "c e traffic", PskDigest(message), length);
+            early = (PskExpand(traffic, "key", [], PskSuite == 0x1301 ? 16 : 32), PskExpand(traffic, "iv", [], 12), 0);
+        }
+
         return Plain(22, message);
+    }
+
+    /// <summary>A ClientHello message of these extensions.</summary>
+    /// <param name="extensions">The extensions, in order.</param>
+    /// <returns>The message.</returns>
+    private byte[] Assemble(List<(ushort Type, byte[] Data)> extensions)
+    {
+        byte[] block = [.. extensions.SelectMany(x => (byte[])[.. U16(x.Type), .. V16(x.Data)])];
+        byte[] body = [.. U16(LegacyVersion), .. random, .. V8(SessionId), .. V16([.. Suites.SelectMany(U16)]), 1, 0, .. V16(block)];
+        return Message(1, body);
+    }
+
+    /// <summary>The hello with pre_shared_key (4.3.11): its identities, then binders of the PSKs'
+    /// hash's length, each HMAC under the finished key of Derive-Secret(Extract(0, PSK), "res
+    /// binder", "") over the transcript so far (message_hash and the retry after a retry) and the
+    /// hello cut before the binders list.</summary>
+    /// <param name="extensions">The other extensions.</param>
+    /// <returns>The message.</returns>
+    private byte[] WithPsks(List<(ushort Type, byte[] Data)> extensions)
+    {
+        (HashAlgorithmName name, int length) = PskHash;
+        byte[] identities = [.. Psks.SelectMany(p => (byte[])[.. V16(p.Identity), (byte)(p.Age >> 24), (byte)(p.Age >> 16), (byte)(p.Age >> 8), (byte)p.Age])];
+        int bindersLength = Psks.Count * (1 + length);
+        byte[] placeholder = [.. V16(identities), (byte)(bindersLength >> 8), (byte)bindersLength, .. new byte[bindersLength]];
+        var withPlaceholder = new List<(ushort Type, byte[] Data)>(extensions);
+        withPlaceholder.Insert(PskNotLast && extensions.Count > 0 ? extensions.Count - 1 : extensions.Count, (41, placeholder));
+        byte[] message = Assemble(withPlaceholder);
+        // the binders' place: their list's length and the lists after it (none when last)
+        int tail = PskNotLast && extensions.Count > 0 ? 4 + extensions[^1].Data.Length : 0;
+        int cut = message.Length - tail - 2 - bindersLength;
+        byte[] transcript = PskDigest([.. messages.SelectMany(m => m), .. message[..cut]]);
+        int at = cut + 2;
+        for (int i = 0; i < Psks.Count; i++)
+        {
+            byte[] secret = HKDF.Extract(name, Psks[i].Key, new byte[length]);
+            byte[] binderKey = PskExpand(secret, "res binder", PskDigest([]), length);
+            byte[] finishedKey = PskExpand(binderKey, "finished", [], length);
+            byte[] binder = length == 48 ? HMACSHA384.HashData(finishedKey, transcript) : HMACSHA256.HashData(finishedKey, transcript);
+            binder = BinderEdit?.Invoke(i, binder) ?? binder;
+            if (binder.Length != length)
+            {
+                // another length: the extension rebuilt around it (its lengths too), placed as before
+                return Rebuild(extensions, identities, i, binder);
+            }
+
+            message[at] = (byte)length;
+            binder.CopyTo(message, at + 1);
+            at += 1 + length;
+        }
+
+        return message;
+    }
+
+    /// <summary>The hello again with one binder of another length (the others zeros: the
+    /// server checks one binder only, and a test of a binder's length makes it the one).</summary>
+    /// <param name="extensions">The other extensions.</param>
+    /// <param name="identities">The identities' encoding.</param>
+    /// <param name="index">The binder's index.</param>
+    /// <param name="binder">Its octets.</param>
+    /// <returns>The message.</returns>
+    private byte[] Rebuild(List<(ushort Type, byte[] Data)> extensions, byte[] identities, int index, byte[] binder)
+    {
+        int length = PskHash.Length;
+        byte[] binders = [.. Enumerable.Range(0, Psks.Count).SelectMany(i => i == index ? V8(binder) : V8(new byte[length]))];
+        var all = new List<(ushort Type, byte[] Data)>(extensions);
+        all.Insert(PskNotLast && extensions.Count > 0 ? extensions.Count - 1 : extensions.Count, (41, [.. V16(identities), .. V16(binders)]));
+        return Assemble(all);
+    }
+
+    /// <summary>The PSKs' hash (<see cref="PskSuite"/>'s).</summary>
+    private (HashAlgorithmName Name, int Length) PskHash => PskSuite == 0x1302 ? (HashAlgorithmName.SHA384, 48) : (HashAlgorithmName.SHA256, 32);
+
+    /// <summary>The PSKs' hash of octets.</summary>
+    /// <param name="data">The octets.</param>
+    /// <returns>The digest.</returns>
+    private byte[] PskDigest(byte[] data) => PskHash.Length == 48 ? SHA384.HashData(data) : SHA256.HashData(data);
+
+    /// <summary>HKDF-Expand-Label under the PSKs' hash.</summary>
+    /// <param name="secret">The secret.</param>
+    /// <param name="label">The label, "tls13 " added.</param>
+    /// <param name="context">The context.</param>
+    /// <param name="length">The octets.</param>
+    /// <returns>The expansion.</returns>
+    private byte[] PskExpand(byte[] secret, string label, byte[] context, int length)
+    {
+        byte[] full = System.Text.Encoding.ASCII.GetBytes("tls13 " + label);
+        byte[] info = [(byte)(length >> 8), (byte)length, (byte)full.Length, .. full, (byte)context.Length, .. context];
+        return HKDF.Expand(PskHash.Name, secret, length, info);
+    }
+
+    /// <summary>A record under our early key (0-RTT: application data, or EndOfEarlyData), sealed
+    /// with <see cref="PskSuite"/>'s AEAD.</summary>
+    /// <param name="type">The inner content type.</param>
+    /// <param name="content">The content.</param>
+    /// <returns>The record.</returns>
+    /// <exception cref="InvalidOperationException">No 0-RTT was offered.</exception>
+    public byte[] EarlySeal(byte type, byte[] content)
+    {
+        if (early.Key is null)
+        {
+            throw new InvalidOperationException("no 0-RTT offered");
+        }
+
+        byte[] inner = [.. content, type];
+        int length = inner.Length + 16;
+        byte[] header = [23, 3, 3, (byte)(length >> 8), (byte)length];
+        byte[] nonce = Nonce(early.Iv, early.Sequence++);
+        byte[] cipher = new byte[inner.Length];
+        byte[] tag = new byte[16];
+        if (PskSuite == 0x1303)
+        {
+            using var c = new ChaCha20Poly1305(early.Key);
+            c.Encrypt(nonce, inner, cipher, tag, header);
+        }
+        else
+        {
+            using var g = new AesGcm(early.Key, 16);
+            g.Encrypt(nonce, inner, cipher, tag, header);
+        }
+
+        return [.. header, .. cipher, .. tag];
     }
 
     /// <summary>
@@ -692,7 +859,11 @@ internal sealed class TlsTestClient : IDisposable
                 break;
             case 8:
                 EncryptedExtensions = body;
+                EarlyAccepted = ExtensionTypes(body[2..]).Contains((ushort)42);
                 messages.Add(message);
+                break;
+            case 4 when ServerFinished:
+                Tickets.Add(body);                  // (4e: a NewSessionTicket, kept for the test)
                 break;
             case 13 when ServerFinished:
                 {
@@ -776,7 +947,7 @@ internal sealed class TlsTestClient : IDisposable
                     break;
                 }
 
-            case 24:
+            case 24 when ServerFinished:
                 KeyUpdates.Add(body[0]);
                 ServerApplication = ExpandLabel(ServerApplication, "traffic upd", [], Hash.Length);
                 read = Keys(ServerApplication);
@@ -819,6 +990,11 @@ internal sealed class TlsTestClient : IDisposable
                 share = retry ? null : data[4..];
             }
 
+            if (type == 41 && !retry)
+            {
+                SelectedIdentity = (data[0] << 8) | data[1];
+            }
+
             at += 4 + n;
         }
 
@@ -835,7 +1011,8 @@ internal sealed class TlsTestClient : IDisposable
         messages.Add(message);
         TlsShare? mine = shares.FirstOrDefault(s => s.Group == Group) ?? throw new InvalidDataException($"a share for {Group:X4}, which was not offered");
         byte[] secret = mine.Secret(share!) ?? throw new InvalidDataException("the server's share makes no secret");
-        byte[] early = HKDF.Extract(Hash.Name, new byte[Hash.Length], new byte[Hash.Length]);
+        byte[] psk = SelectedIdentity is { } chosen && chosen < Psks.Count ? Psks[chosen].Key : new byte[Hash.Length];
+        byte[] early = HKDF.Extract(Hash.Name, psk, new byte[Hash.Length]);
         handshakeSecret = HKDF.Extract(Hash.Name, secret, DeriveSecret(early, "derived", Digest([])));
         byte[] h = TranscriptHash();
         clientHandshake = DeriveSecret(handshakeSecret, "c hs traffic", h);
@@ -871,6 +1048,15 @@ internal sealed class TlsTestClient : IDisposable
             records.AddRange(Plain(20, [1]));
         }
 
+        // EndOfEarlyData under the early key when the server took our 0-RTT (4.6), first in the
+        // flight and in the transcript
+        if (EarlyAccepted && !OmitEndOfEarlyData)
+        {
+            byte[] end = EndOfEarlyData ?? Message(5, []);
+            messages.Add(end);
+            records.AddRange(EarlySeal(22, end));
+        }
+
         if (RequestContext is { } asked)
         {
             byte[] context = AnswerContext ?? asked;
@@ -900,8 +1086,21 @@ internal sealed class TlsTestClient : IDisposable
         messages.Add(message);
         records.AddRange(Seal(22, message));
         write = Keys(ClientApplication);
+        // the resumption secret over the transcript through our Finished (7.1): the PSK of each
+        // ticket the server sends is HKDF-Expand-Label(it, "resumption", nonce) (4.7.1)
+        ResumptionSecret = DeriveSecret(master, "res master", TranscriptHash());
         return [.. records];
     }
+
+    /// <summary>The resumption secret (7.1), once our Finished is made: what a ticket's PSK
+    /// comes from.</summary>
+    public byte[] ResumptionSecret { get; private set; } = [];
+
+    /// <summary>The PSK of a NewSessionTicket the server sent (4.7.1): HKDF-Expand-Label of the
+    /// resumption secret, "resumption", its nonce, Hash.length.</summary>
+    /// <param name="ticket">The ticket's body (<see cref="Tickets"/>' entry).</param>
+    /// <returns>The PSK.</returns>
+    public byte[] TicketPsk(byte[] ticket) => ExpandLabel(ResumptionSecret, "resumption", ticket[9..(9 + ticket[8])], Hash.Length);
 
     /// <summary>A uint24, big-endian.</summary>
     /// <param name="v">The value (under 2^24).</param>
@@ -966,6 +1165,27 @@ internal sealed class TlsTestClient : IDisposable
     /// <summary>When set, <see cref="PostAnswer"/> leaves out its Finished (a test seals one of
     /// its own after the answer's other records).</summary>
     public bool OmitFinished { get; set; }
+
+    /// <summary>When set, <see cref="Finished"/> sends no EndOfEarlyData though the server took
+    /// our 0-RTT (4.6: the server then refuses what comes under the early key).</summary>
+    public bool OmitEndOfEarlyData { get; set; }
+
+    /// <summary>The EndOfEarlyData message sent instead of the empty one (one with a body).</summary>
+    public byte[]? EndOfEarlyData { get; set; }
+
+    /// <summary>The extension types of an extensions block's entries.</summary>
+    /// <param name="block">The entries (the block past its uint16 length).</param>
+    /// <returns>The types, in order.</returns>
+    internal static List<ushort> ExtensionTypes(byte[] block)
+    {
+        var types = new List<ushort>();
+        for (int at = 0; at + 4 <= block.Length; at += 4 + ((block[at + 2] << 8) | block[at + 3]))
+        {
+            types.Add((ushort)((block[at] << 8) | block[at + 1]));
+        }
+
+        return types;
+    }
 
     /// <summary>A protected record under our current write key (the handshake key before our
     /// Finished, the application key after).</summary>

@@ -110,16 +110,20 @@ public sealed class TlsOpenSslCliTests
     /// <param name="flags">The server's configuration flags (client authentication's).</param>
     /// <param name="inspect">Called with the server's connection once the run ended, before it
     /// is wiped (what it kept: the client's certificates), or null.</param>
+    /// <param name="configure">The server configuration's 4e fields (a ticket world's settings),
+    /// or null: no tickets.</param>
+    /// <param name="seen">Collects every record the server took (on the pump's thread; read it
+    /// after the run), or null.</param>
     /// <returns>What happened.</returns>
     /// <exception cref="InvalidOperationException">The server pump failed.</exception>
     /// <exception cref="TimeoutException">s_client did not end.</exception>
     internal static SClientRun SClient(TlsInteropTests.Credential credential, string arguments, string[] lines, bool waitBetween = false,
-        uint flags = 0, Action<TlsServerHarness>? inspect = null)
+        uint flags = 0, Action<TlsServerHarness>? inspect = null, ConfigSetter? configure = null, List<TlsServerHarness.Received>? seen = null)
     {
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         int port = ((IPEndPoint)listener.LocalEndpoint).Port;
-        using var server = new TlsServerHarness(credential.Key, [credential.Certificate], flags: flags);
+        using var server = new TlsServerHarness(credential.Key, [credential.Certificate], flags: flags, configure: configure);
         Assert.Equal(0, server.ConfigAnswer);
         var served = new TlsInteropTests.Served();
         using var records = new SemaphoreSlim(0);
@@ -131,6 +135,7 @@ public sealed class TlsOpenSslCliTests
             using Socket s = listener.AcceptSocket();
             TlsInteropTests.Serve(server, s, 1, served, r =>
             {
+                seen?.Add(r);
                 if (r.Event.Kind == TlsEngine.EventNone && server.Negotiated().Progress == 2)
                 {
                     records.Release();

@@ -33,7 +33,9 @@ httpasm_abi_version:
 ;   22 httpasm_hmac_sha512_ctx, 23 httpasm_asn1, 24 httpasm_pem, 25 httpasm_private_key,
 ;   26 httpasm_certificate, 27 httpasm_public_key, 28 httpasm_tls13_record_key,
 ;   29 httpasm_tls_extensions, 30 httpasm_tls13_hello, 31 httpasm_tls13_server_config,
-;   32 httpasm_tls13_event, 33 httpasm_tls13_connection, 34 httpasm_tls13_client_config; 0 for
+;   32 httpasm_tls13_event, 33 httpasm_tls13_connection, 34 httpasm_tls13_client_config,
+;   35 httpasm_tls13_ticket_keys, 36 httpasm_tls13_ticket_state, 37 httpasm_tls13_replay (its
+;   header: the slots follow); 0 for
 ;   anything else.
 ;   In: edi. Out: eax. Clobbers rcx and the flags.
 ; -----------------------------------------------------------------------------
@@ -75,6 +77,9 @@ struct_sizes:
     dd httpasm_tls13_event_size
     dd httpasm_tls13_connection_size
     dd httpasm_tls13_client_config_size
+    dd httpasm_tls13_ticket_keys_size
+    dd httpasm_tls13_ticket_state_size
+    dd httpasm_tls13_replay_size
 STRUCT_SIZES equ ($ - struct_sizes) / 4
 
 section .text

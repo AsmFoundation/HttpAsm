@@ -159,10 +159,15 @@ internal sealed unsafe class TlsServerHarness : IDisposable
     /// its spans. Null: nothing changed.</param>
     /// <param name="libraryRandom">Draw from the library's own source (httpasm_tls_random) instead
     /// of <see cref="Random"/>, whose script then sees no draws.</param>
+    /// <param name="configure">Sets more "in" fields before config init (4e: the clock, the ticket
+    /// keys or store, the replay filter, the lifetime, max_early_data, the ticket counts), as a
+    /// caller fills its configuration before initializing it; init judges them. Null: nothing
+    /// more.</param>
     /// <exception cref="InvalidOperationException">The key does not load, or the configuration
     /// is accepted but the connection does not start.</exception>
     public TlsServerHarness(byte[] keyFile, IReadOnlyList<byte[]> chain, RandomScript? random = null, ushort[]? groups = null,
-        ushort[]? suites = null, uint flags = 0, uint maxMessage = 0, ConfigSetter? beforeStart = null, bool libraryRandom = false)
+        ushort[]? suites = null, uint flags = 0, uint maxMessage = 0, ConfigSetter? beforeStart = null, bool libraryRandom = false,
+        ConfigSetter? configure = null)
     {
         Random = random ?? new RandomScript();
         source = GCHandle.Alloc(Random);
@@ -217,6 +222,7 @@ internal sealed unsafe class TlsServerHarness : IDisposable
 
         config->Flags = flags;
         config->MaxMessage = maxMessage;
+        configure?.Invoke(config);
 
         // the "out" fields start cleared, so what they hold after init is init's own
         config->Certificate = null;
@@ -290,7 +296,8 @@ internal sealed unsafe class TlsServerHarness : IDisposable
     /// <summary>What one call of httpasm_tls13_receive answered.</summary>
     /// <param name="Answer">The octets consumed, 0, or -1.</param>
     /// <param name="Event">The event.</param>
-    /// <param name="Data">DATA's plaintext, copied out (empty otherwise).</param>
+    /// <param name="Data">DATA's or EARLY_DATA's plaintext, copied out (empty otherwise; which of
+    /// the two it was is the event's kind).</param>
     internal readonly record struct Received(long Answer, TlsEvent Event, byte[] Data);
 
     /// <summary>Gives the engine octets (copied into the native input buffer) and calls
@@ -308,8 +315,21 @@ internal sealed unsafe class TlsServerHarness : IDisposable
         octets.CopyTo(new Span<byte>(input, octets.Length));
         TlsEvent e;
         long answer = Native.Tls13Receive(connection, input, (nuint)octets.Length, &e);
-        byte[] data = e.Kind == TlsEngine.EventData ? new ReadOnlySpan<byte>(e.Data, (int)e.Length).ToArray() : [];
+        byte[] data = e.Kind is TlsEngine.EventData or TlsEngine.EventEarlyData
+            ? new ReadOnlySpan<byte>(e.Data, (int)e.Length).ToArray()
+            : [];
         return new Received(answer, e, data);
+    }
+
+    /// <summary>httpasm_tls13_resumed.</summary>
+    /// <returns>Its answer and the leaf hash it wrote (zeros unless the answer is 2).</returns>
+    public (int Answer, byte[] Leaf) Resumed()
+    {
+        byte[] leaf = new byte[32];
+        fixed (byte* l = leaf)
+        {
+            return (Native.Tls13Resumed(connection, l), leaf);
+        }
     }
 
     /// <summary>Gives the engine a stream of records, one call a record until it is all taken or
