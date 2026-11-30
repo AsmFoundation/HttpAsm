@@ -49,7 +49,11 @@
  * GREASE; accepted and rejected again through a HelloRetryRequest, the retry's confirmation and a
  * rejecting server's 8 drawn octets - what ECH publishes by design being the decrypted
  * EncodedClientHelloInner, the server's to read, the client's confirmation verdict, and the
- * rejecting retry's octets, which go out in it).
+ * rejecting retry's octets, which go out in it); and certificate compression (4g, RFC 8879: a
+ * client handshake whose two configurations compress in every algorithm - each init running the
+ * encoders under a configuration with a secret key, each Certificate sent compressed and the
+ * other side decoding it, then post-handshake requests carrying compress_certificate - nothing in
+ * it secret: the certificates are public, the peer's messages declassified as they arrive).
  *
  * Outside valgrind the client requests do nothing and the run proves nothing: the program then
  * says so and exits 2. Usage: valgrind --error-exitcode=1 ct (tests/ct/run.sh).
@@ -1925,12 +1929,16 @@ typedef struct {
     int names;                                  /* 4f: a server_name through the server's SNI
                                                  * callback, both sides' protocols and key logs
                                                  * (ct_name_both); 0 in the scenarios before 4f */
+    int compress;                               /* 4g: both configurations compress their
+                                                 * Certificates in every algorithm, each side's
+                                                 * going compressed and decoded by the other (RFC
+                                                 * 8879); 0 in the scenarios before 4g */
 } ct_client_scenario;
 
 static httpasm_private_key ct_peer_keys[CK_COUNT];
 static httpasm_tls13_client_config ct_client_config;
 static httpasm_tls13_server_config ct_peer_config;
-static uint8_t ct_client_certificate_message[4096], ct_peer_certificate_message[4096];
+static uint8_t ct_client_certificate_message[8192], ct_peer_certificate_message[8192];  /* (4g: the compressed ones too) */
 static uint8_t ct_client_memory[160 * 1024], ct_peer_memory[160 * 1024];
 static uint8_t ct_wire[CT_TLS_BUFFER];          /* one side's output, in flight to the other */
 static httpasm_tls13_connection ct_client_connection, ct_peer;
@@ -2141,6 +2149,13 @@ static void ct_client_handshake(const ct_client_scenario *s, const char *tier)
         ct_log_lines = 0;
         ct_sni_calls = 0;
     }
+    if (s->compress) {
+        /* (4g) every algorithm on both sides: each init compresses its Certificate message (the
+           client's under its secret key's configuration: the message is public), each side
+           decodes the other's */
+        ct_peer_config.compression = HTTPASM_TLS_COMPRESS_ALL;
+        ct_client_config.compression = HTTPASM_TLS_COMPRESS_ALL;
+    }
     const uint8_t *client_chain[1] = { NULL };
     size_t client_lengths[1] = { 0 }, client_count = 0;
     if (s->client_key != CT_NONE) {
@@ -2191,6 +2206,16 @@ static void ct_client_handshake(const ct_client_scenario *s, const char *tier)
         /* the callback asked once; each side logged its five secrets (no 0-RTT: no early one) */
         snprintf(what, sizeof what, "the client engine (%s): the name, the protocol, %u key log lines", s->name, ct_log_lines);
         expect(ct_named() && ct_sni_calls == 1 && ct_log_lines == 10, what, tier);
+    }
+    if (s->compress) {
+        /* (4g) each Certificate went compressed and the other side took it in that algorithm */
+        uint32_t client_sent = 0, client_received = 0, server_sent = 0, server_received = 0;
+        httpasm_tls13_compression(&ct_client_connection, &client_sent, &client_received);
+        httpasm_tls13_compression(&ct_peer, &server_sent, &server_received);
+        snprintf(what, sizeof what, "the client engine (%s): compression (client %u/%u, server %u/%u)", s->name,
+                 client_sent, client_received, server_sent, server_received);
+        expect(client_sent != 0 && client_sent == server_received && server_sent != 0 && server_sent == client_received,
+               what, tier);
     }
 
     /* application data each way: the client's secret, the server's opened under the client's
@@ -2267,44 +2292,47 @@ static void ct_client_handshake(const ct_client_scenario *s, const char *tier)
  * them. */
 static const ct_client_scenario ct_client_scenarios[] = {
     { "the library's offer (X25519MLKEM768's and x25519's shares), Ed25519", 0, { 0 }, HTTPASM_TLS_GROUP_X25519MLKEM768,
-      CK_ED25519, 0, { 0 }, CT_NONE, 0, CT_FORGE_NOTHING, 0 },
+      CK_ED25519, 0, { 0 }, CT_NONE, 0, CT_FORGE_NOTHING, 0, 0 },
     { "x448, AES-256-GCM, Ed448, an Ed25519 client", HTTPASM_TLS_AES_256_GCM_SHA384, { HTTPASM_TLS_GROUP_X448 },
-      HTTPASM_TLS_GROUP_X448, CK_ED448, HTTPASM_TLS_CLIENT_AUTH_REQUEST, { 0 }, CK_ED25519, 0, CT_FORGE_NOTHING, 0 },
+      HTTPASM_TLS_GROUP_X448, CK_ED448, HTTPASM_TLS_CLIENT_AUTH_REQUEST, { 0 }, CK_ED25519, 0, CT_FORGE_NOTHING, 0, 0 },
     { "secp256r1, ChaCha20-Poly1305, ECDSA P-256, a P-384 client", HTTPASM_TLS_CHACHA20_POLY1305_SHA256,
       { HTTPASM_TLS_GROUP_SECP256R1 }, HTTPASM_TLS_GROUP_SECP256R1, CK_P256, HTTPASM_TLS_CLIENT_AUTH_REQUEST, { 0 },
-      CK_P384, 0, CT_FORGE_NOTHING, 0 },
+      CK_P384, 0, CT_FORGE_NOTHING, 0, 0 },
     { "secp384r1, AES-256-GCM, ECDSA P-384, a P-521 client required", HTTPASM_TLS_AES_256_GCM_SHA384,
       { HTTPASM_TLS_GROUP_SECP384R1 }, HTTPASM_TLS_GROUP_SECP384R1, CK_P384, HTTPASM_TLS_CLIENT_AUTH_REQUIRE, { 0 },
-      CK_P521, 0, CT_FORGE_NOTHING, 0 },
+      CK_P521, 0, CT_FORGE_NOTHING, 0, 0 },
     { "secp521r1, AES-128-GCM, ECDSA P-521, an RSA-PSS (id-RSASSA-PSS) client", HTTPASM_TLS_AES_128_GCM_SHA256,
       { HTTPASM_TLS_GROUP_SECP521R1 }, HTTPASM_TLS_GROUP_SECP521R1, CK_P521, HTTPASM_TLS_CLIENT_AUTH_REQUEST, { 0 },
-      CK_RSA_PSS, 0, CT_FORGE_NOTHING, 0 },
+      CK_RSA_PSS, 0, CT_FORGE_NOTHING, 0, 0 },
     { "ffdhe2048, AES-128-GCM, RSA-PSS (rsaEncryption)", HTTPASM_TLS_AES_128_GCM_SHA256, { HTTPASM_TLS_GROUP_FFDHE2048 },
-      HTTPASM_TLS_GROUP_FFDHE2048, CK_RSA, 0, { 0 }, CT_NONE, 0, CT_FORGE_NOTHING, 0 },
+      HTTPASM_TLS_GROUP_FFDHE2048, CK_RSA, 0, { 0 }, CT_NONE, 0, CT_FORGE_NOTHING, 0, 0 },
     { "X25519MLKEM768, ChaCha20-Poly1305, RSA-PSS (id-RSASSA-PSS), an RSA client required",
       HTTPASM_TLS_CHACHA20_POLY1305_SHA256, { HTTPASM_TLS_GROUP_X25519MLKEM768 }, HTTPASM_TLS_GROUP_X25519MLKEM768,
-      CK_RSA_PSS, HTTPASM_TLS_CLIENT_AUTH_REQUIRE, { 0 }, CK_RSA, 0, CT_FORGE_NOTHING, 0 },
+      CK_RSA_PSS, HTTPASM_TLS_CLIENT_AUTH_REQUIRE, { 0 }, CK_RSA, 0, CT_FORGE_NOTHING, 0, 0 },
     { "SecP256r1MLKEM768, AES-128-GCM, Ed25519, a P-256 client", HTTPASM_TLS_AES_128_GCM_SHA256,
       { HTTPASM_TLS_GROUP_SECP256R1MLKEM768 }, HTTPASM_TLS_GROUP_SECP256R1MLKEM768, CK_ED25519,
-      HTTPASM_TLS_CLIENT_AUTH_REQUEST, { 0 }, CK_P256, 0, CT_FORGE_NOTHING, 0 },
+      HTTPASM_TLS_CLIENT_AUTH_REQUEST, { 0 }, CK_P256, 0, CT_FORGE_NOTHING, 0, 0 },
     { "SecP384r1MLKEM1024, AES-256-GCM, ECDSA P-256, a request declined", HTTPASM_TLS_AES_256_GCM_SHA384,
       { HTTPASM_TLS_GROUP_SECP384R1MLKEM1024 }, HTTPASM_TLS_GROUP_SECP384R1MLKEM1024, CK_P256,
-      HTTPASM_TLS_CLIENT_AUTH_REQUEST, { 0 }, CT_NONE, 0, CT_FORGE_NOTHING, 0 },
+      HTTPASM_TLS_CLIENT_AUTH_REQUEST, { 0 }, CT_NONE, 0, CT_FORGE_NOTHING, 0, 0 },
     { "a HelloRetryRequest (x25519's share, secp256r1 the server's first)", HTTPASM_TLS_AES_128_GCM_SHA256,
       { HTTPASM_TLS_GROUP_X25519, HTTPASM_TLS_GROUP_SECP256R1 }, HTTPASM_TLS_GROUP_SECP256R1, CK_ED25519,
       HTTPASM_TLS_SERVER_GROUP_ORDER, { HTTPASM_TLS_GROUP_SECP256R1, HTTPASM_TLS_GROUP_X25519 }, CT_NONE, 0,
-      CT_FORGE_NOTHING, 0 },
+      CT_FORGE_NOTHING, 0, 0 },
     { "post-handshake authentication (an Ed448 client: in the handshake, then twice after)",
       HTTPASM_TLS_AES_128_GCM_SHA256, { HTTPASM_TLS_GROUP_X25519 }, HTTPASM_TLS_GROUP_X25519, CK_ED25519,
-      HTTPASM_TLS_CLIENT_AUTH_REQUEST, { 0 }, CK_ED448, 1, CT_FORGE_NOTHING, 0 },
+      HTTPASM_TLS_CLIENT_AUTH_REQUEST, { 0 }, CK_ED448, 1, CT_FORGE_NOTHING, 0, 0 },
     { "post-handshake authentication declined (no client key)", HTTPASM_TLS_CHACHA20_POLY1305_SHA256,
       { HTTPASM_TLS_GROUP_X25519 }, HTTPASM_TLS_GROUP_X25519, CK_ED25519, HTTPASM_TLS_CLIENT_AUTH_REQUEST, { 0 },
-      CT_NONE, 1, CT_FORGE_NOTHING, 0 },
+      CT_NONE, 1, CT_FORGE_NOTHING, 0, 0 },
     { "a forged record", HTTPASM_TLS_CHACHA20_POLY1305_SHA256, { HTTPASM_TLS_GROUP_X25519 }, HTTPASM_TLS_GROUP_X25519,
-      CK_ED25519, 0, { 0 }, CT_NONE, 0, CT_FORGE_RECORD, 0 },
+      CK_ED25519, 0, { 0 }, CT_NONE, 0, CT_FORGE_RECORD, 0, 0 },
     { "a named hello, both protocol lists, both key logs (4f: x25519, AES-256-GCM, Ed25519)",
       HTTPASM_TLS_AES_256_GCM_SHA384, { HTTPASM_TLS_GROUP_X25519 }, HTTPASM_TLS_GROUP_X25519, CK_ED25519, 0, { 0 },
-      CT_NONE, 0, CT_FORGE_NOTHING, 1 },
+      CT_NONE, 0, CT_FORGE_NOTHING, 1, 0 },
+    { "certificate compression both ways (4g: an Ed448 server, an Ed25519 client required, then two requests)",
+      HTTPASM_TLS_AES_128_GCM_SHA256, { HTTPASM_TLS_GROUP_X25519 }, HTTPASM_TLS_GROUP_X25519, CK_ED448,
+      HTTPASM_TLS_CLIENT_AUTH_REQUIRE, { 0 }, CK_ED25519, 1, CT_FORGE_NOTHING, 0, 1 },
 };
 
 /* ---- the engine: resumption and 0-RTT (M2 step 4e) --------------------------------------------

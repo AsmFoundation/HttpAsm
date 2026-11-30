@@ -185,8 +185,12 @@ internal sealed class TlsTestServer : IDisposable
     /// <summary>The alerts the client sent (description), in order.</summary>
     public List<byte> Alerts { get; } = [];
 
-    /// <summary>The client's Certificate (whole message) when it sent one, and its CertificateVerify.</summary>
+    /// <summary>The client's Certificate (whole message) when it sent one, and its CertificateVerify
+    /// (4g: a CompressedCertificate's decoded Certificate, type 11).</summary>
     public byte[]? ClientCertificate { get; private set; }
+
+    /// <summary>(4g) The algorithm the client's last Certificate came compressed in (0: as it is).</summary>
+    public int ClientCompression { get; private set; }
 
     /// <summary>Its CertificateVerify, when it sent one.</summary>
     public byte[]? ClientVerify { get; private set; }
@@ -640,8 +644,20 @@ internal sealed class TlsTestServer : IDisposable
             {
                 case 11:
                     ClientCertificate = message;
+                    ClientCompression = 0;
                     transcript.Add(message);
                     break;
+                case TlsEngine.CompressedCertificate:
+                    {
+                        // (4g, RFC 8879 4) decoded by the reference libraries; the transcript
+                        // takes the message as it came (the client's CertificateVerify and
+                        // Finished must be over it)
+                        (int algorithm, byte[] certificate) = CertificateCompression.Read(message);
+                        ClientCertificate = certificate;
+                        ClientCompression = algorithm;
+                        transcript.Add(message);
+                        break;
+                    }
                 case 15:
                     ClientVerify = message;
                     transcript.Add(message);
@@ -678,10 +694,12 @@ internal sealed class TlsTestServer : IDisposable
     /// <summary>A post-handshake CertificateRequest (4.7.2) under our application key; the
     /// client's answer is then judged over ClientHello .. its Finished + the request.</summary>
     /// <param name="context">The request's context.</param>
+    /// <param name="extensions">Extensions after signature_algorithms (4g: compress_certificate),
+    /// or null for none.</param>
     /// <returns>Its record.</returns>
-    public byte[] PostRequest(byte[] context)
+    public byte[] PostRequest(byte[] context, List<(ushort Type, byte[] Data)>? extensions = null)
     {
-        byte[] message = TlsTestClient.Message(13, [.. TlsTestClient.V8(context), .. Block([(13, SchemeList)])]);
+        byte[] message = TlsTestClient.Message(13, [.. TlsTestClient.V8(context), .. Block([(13, SchemeList), .. extensions ?? []])]);
         transcript.Clear();
         transcript.AddRange(handshakeTranscript);
         transcript.Add(message);

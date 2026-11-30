@@ -19,7 +19,9 @@
 #      the 4-isogeny's image of B is u = 5, X448's base point) must match the committed include.
 #      And specs/p521.cs --check: P-521's constants (p = 2^521 - 1 and n prime, G of order n)
 #      and its fixed-base table (2,784 points, each by another route) must match the committed
-#      include.
+#      include. And specs/brotli.cs --check (4g): Brotli's static dictionary, context tables and
+#      121 transforms read from the pinned RFC 7932, each proven by the CRC-32 the RFC gives for
+#      it, must match the committed include.
 #   2. dotnet build HttpAsm.slnx -c Release: the core, libhttpasm.so and the tests.
 #      AsmFoundation.Sdk's bundled toolchain (NASM, lld, from nuget.org) assembles and links on
 #      this runner, as it does on Windows and macOS.
@@ -38,7 +40,10 @@
 #        replayed with every check of theirs against the Release objects.
 #      HTTPASM_REQUIRE_LINUX=1: a native test that would skip fails instead, so nothing passes
 #      by not running. h2spec and Intel SDE come from tests/tools.sh, pinned by version and
-#      SHA-256; h2spec's 146 cases are required. HTTPASM_REQUIRE_URING=1: the runner's kernel
+#      SHA-256; h2spec's 146 cases are required. The interop peers too: Go's ECH peer, and
+#      (4g) OpenSSL 3.5.9 built with zlib, Brotli and zstd from tests/tools.sh's pinned archives
+#      (tests/interop/openssl/build.sh, its work dir cached by those pins: certificate
+#      compression against an implementation of its own). HTTPASM_REQUIRE_URING=1: the runner's kernel
 #      has io_uring, so a server that asks for it and silently falls back to epoll fails the
 #      run. Runner kernels differ in whether they charge rings to RLIMIT_MEMLOCK (8 MiB
 #      there; upstream b59cabf9b4ac reverted the charge, and backports reach kernels at
@@ -133,6 +138,9 @@ jobs:
       - name: P-521's constants and fixed-base table are proven and current
         run: dotnet run specs/p521.cs -- --check
 
+      - name: Brotli's static dictionary, context tables and transforms are proven (RFC 7932's check values) and current
+        run: dotnet run specs/brotli.cs -- --check
+
       - name: Build (core, libhttpasm.so, tests)
         run: dotnet build HttpAsm.slnx -c Release
 
@@ -140,6 +148,15 @@ jobs:
         run: |
           grep -m1 'model name' /proc/cpuinfo
           echo "AVX-512: $(grep -m1 -o -w -E 'avx512[a-z_0-9]*' /proc/cpuinfo | sort -u | tr '\n' ' ')"
+
+      - name: The certificate compression interop peer's build (OpenSSL 3.5.9 with zlib, Brotli and zstd), cached by its pins
+        # tests/interop/openssl/build.sh reuses a work dir whose stamp names the pinned archives'
+        # hashes; the cache keeps that dir between runs (the build takes minutes on a runner), keyed
+        # by the scripts that pin the archives and build them, so a new pin builds afresh
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/httpasm/openssl-3.5.9
+          key: openssl-3.5.9-${{ hashFiles('tests/tools.sh', 'tests/interop/openssl/build.sh') }}
 
       - name: Tests - every CPU tier on both backends; the tier program natively and under Intel SDE
         env:

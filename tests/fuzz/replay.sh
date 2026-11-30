@@ -48,6 +48,11 @@ ref_objects() {
   done
 }
 
+# The certificate compression codecs' references (zlib, brotli, zstd), as one.sh builds them.
+# shellcheck source=codecs.sh
+. "$repo/tests/fuzz/codecs.sh"
+TOOLS="$tools"
+
 mapfile -t core < <(find "src/HttpAsm.Core/obj/$config" -name '*.o' | sort)
 [ "${#core[@]}" -gt 0 ] || { echo "replay.sh: no $config objects: build $config first" >&2; exit 2; }
 status=0
@@ -80,10 +85,14 @@ for name in "${names[@]}"; do
       twin=h1_request
       export HTTPASM_FUZZ_TRIAGE="$repo/tests/fuzz/h1_request_diff.triage"
       ;;
+    zlib|brotli|zstd)
+      mapfile -t refs < <(codec_objects "$name" "$out/refs" cc -O1 -g -w)
+      includes=(-I "$(codec_include "$name" "$out/refs")")
+      ;;
   esac
   program="$out/replay-$name"
   cc -O1 -g -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -Wl,-z,noexecstack -I src/HttpAsm/include "${includes[@]}" \
-    "tests/fuzz/$name.c" tests/fuzz/replay.c "${core[@]}" "${lib[@]}" "${refs[@]}" -lpthread -o "$program"
+    "tests/fuzz/$name.c" tests/fuzz/replay.c "${core[@]}" "${lib[@]}" "${refs[@]}" -lpthread -lm -o "$program"
   inputs=()
   [ -d "tests/fuzz/seeds/$twin" ] && inputs+=("tests/fuzz/seeds/$twin")
   [ -d "tests/fuzz/corpus/$name" ] && inputs+=("tests/fuzz/corpus/$name")

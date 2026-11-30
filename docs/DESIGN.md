@@ -2721,6 +2721,121 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
          a sender's context that cannot fail, `ha_tls_out_split`'s records that always fit, and
          ech_outer_extensions' check that always refuses; its second run clean: 260 markers not
          run, all listed; 2,147 tests at v1, v2 and v3, servers on epoll and io_uring).
+   - **4g, certificate compression (RFC 8879)** (built 2026-11-30; `compress/*.asm`: zlib,
+     Brotli and Zstandard, each an encoder and a decoder of the library's own; `tls/compression.asm`
+     and the engines): RFC 1950/1951 (ZLIB over DEFLATE), RFC 7932 (Brotli) and RFC 8878
+     (Zstandard) one-shot over the caller's memory, nothing allocated, no constant-time promise
+     (a certificate is public), and RFC 8879 in both roles.
+     - **The decoders**, RFC-strict and held by differential fuzzers to their reference libraries
+       (zlib 1.3.1, Brotli 1.1.0, zstd 1.5.7, pinned in `tests/tools.sh` and compiled into the
+       fuzzers: whatever ours takes the reference takes with the same output, every stream the
+       reference writes ours takes), each bounded by its output: capacity = the length announced,
+       never a write past it (-2), `httpasm_zlib_decompress` (inflate: stored, fixed and dynamic
+       codes, the window to 32 KiB, its Adler-32 and nothing after; 4 KiB of stack, the copies
+       SSE2/AVX2), `httpasm_brotli_decompress` (every meta-block kind, block switches, both context
+       maps, every prefix code form, the static dictionary under its 121 transforms - its tables
+       generated and proven by `specs/brotli.cs` from the pinned RFC 7932's CRC-32 check values;
+       the codes held to a 56 KiB arena on the stack, -3 past it: RFC 8879 5's bounded memory;
+       60 KiB of stack), `httpasm_zstd_decompress` (frames back to back, skippable frames, raw,
+       RLE and compressed blocks, Huffman literals in one or four streams, FSE tables
+       predefined, RLE, described or repeated, the bitstream read to its first bit exactly, the
+       XXH64 checksum: `httpasm_xxh64`; where zstd 1.5.7's one-shot mode is laxer than the RFC -
+       raw and RLE blocks past Block_Maximum_Size, its FSE description reader wrapping at its
+       buffer's end, an empty input as 0 octets - the RFC holds; 21 KiB of stack). The fuzzers'
+       findings, all fixed before this record: Brotli refusing a stream that would pass the
+       room at the first write that would (the reference's ring makes faults ahead of output
+       wait), zlib given every octet after its header so a stream short of room answers -2 not
+       -1, zstd's RLE block checked in the reference's order (its octet, the room, then
+       Block_Maximum_Size).
+     - **The encoders**, ratio before speed (a configuration compresses once, at init) and
+       deterministic: `httpasm_zlib_compress` (one DEFLATE block - dynamic, fixed or stored,
+       the smallest - an 8 KiB window, hash chains and lazy matching; 29 KiB of stack),
+       `httpasm_brotli_compress` (one meta-block of one block type each, one literal and one
+       distance code, no dictionary word and no literal context - so its meta-blocks stay valid
+       after octets framed before them - or uncompressed meta-blocks; 39 KiB),
+       `httpasm_zstd_compress` (a single segment to 2^27 octets, blocks of 16 KiB of input
+       ending early at 2,048 sequences, matches chosen by gain - 4 x the length less the
+       offset's bits, the three repeat offsets first - with lazy matching, literals raw, RLE or
+       Huffman in one or four streams with FSE-coded or direct weights, each sequence table
+       predefined, RLE or FSE-described by an estimate in 1/256 bits, RLE blocks extended, raw
+       blocks merged; 85 KiB): within 0.1% of `zstd -19` on certificate chains (659 octets
+       against 659, 1,809 against 1,811), smaller on runs and small alphabets. Each has a bound,
+       `httpasm_*_compress_bound`, its stored, uncompressed or raw form's size, which it never
+       passes (the codes are taken only when smaller). Found writing them: zstd's documented
+       "3 octets per 16 KiB block" was wrong - a block of 2,048 short matches ends at 6 KiB of
+       input - and its bound is now 3 per 6,144 octets, proven by the argument in its comment
+       and by inputs of short matches. Found by the coverage gate: the zstd encoder composed the
+       5-octet literals header (Size_Format 3, 18-bit sizes: a 16 KiB block of 16,384 literals
+       that Huffman-codes smaller) in rax and set its format bits with a 32-bit `or eax`, which
+       cleared Compressed_Size's top 8 bits - a frame zstd and our own decoder refused. The
+       fuzzer's round trip never met such a block (16 KiB with no 3-octet repeat); a de Bruijn
+       sequence in `ZstdTests` and a fuzz seed hold it now.
+     - **RFC 8879 in the engines.** Both configurations take `compression`
+       (`HTTPASM_TLS_COMPRESS_ZLIB`, `_BROTLI`, `_ZSTD`; another bit: -1) and grow to 352 octets:
+       init precompresses each Certificate message it built - the plain one and, with a
+       delegated credential, the credential's - in each algorithm into the caller's buffer
+       after them (`compressed`, `compressed_lengths`: six slots, variant x algorithm), keeping
+       a CompressedCertificate only when it is smaller than the message it stands for; its -3
+       counts each encoder's bound, so the buffer it asks for always suffices. A client offers
+       compress_certificate in its ClientHello (zstd, brotli, zlib of those enabled; the outer
+       hello copies it under ECH), a server in every CertificateRequest, the handshake's and a
+       post-handshake one's. A sender puts the smallest message init made in an algorithm the
+       peer listed in its Certificate's place (ties to zstd, then brotli), else the Certificate
+       as it is; the messages carry the handshake's empty context, so a post-handshake answer to
+       a request with a context of its own goes as it is (4's MAY), one to an empty context
+       compressed. A receiver takes a CompressedCertificate only where it offered one
+       (unexpected_message otherwise): its fields whole (decode_error), its algorithm one it
+       listed (illegal_parameter), its uncompressed_length within max_message less the header
+       (illegal_parameter: 5's same limit as without compression, before any decoding), its
+       data decoded into the peer-chain span with exactly that room - a stream that does not
+       decode, would pass it or ends short of it is bad_certificate (4's MUSTs) - and the body
+       then read as the Certificate (5: its rules, its alerts), while the transcript hashes the
+       message as it came. The span's earlier chain is given up when decoding begins (a failed
+       answer leaves no chain its lengths no longer describe). `httpasm_tls13_compression`
+       reports the peer's offer and the algorithms each side's last Certificate went in.
+     - **Proof**: `ZlibTests`, `BrotliTests` and `ZstdTests` (391: every reference
+       setting's streams decoded, crafted streams for every rule and every refusal - Brotli's
+       working memory included - the encoders' outputs read back by the references, every
+       truncation, every capacity below a stream's content writing nothing past it - for the
+       encoders every capacity one by one, over deterministic inputs, two of them chosen by their
+       streams' layout so a field ends a 32-bit word; 4 GiB of zero pages for zstd's 8-octet
+       content size, read back by zstd without decompressing; literals counted as Fibonacci
+       numbers so the 11-bit limit folds a 13-deep code; streams cut inside 15-bit codes; chain
+       links exactly 65,536 back; 2^24 + 1 octets through Brotli; hand-built Brotli streams
+       switching block types at every symbol in twelve bit alignments, wrapping and named type
+       codes, uppercase dictionary words across 3-octet UTF-8 - all of them, and every prefix,
+       read alike by the reference), `TlsCompressionTests`
+       (33: the bounds' formulas and every input within them, zlib's and Brotli's met exactly;
+       init's messages read back by .NET's zlib and Brotli and the system's libzstd, its buffer
+       measure, its refusals, a chain zlib and Brotli cannot shrink - zstd held to its own
+       output: on 32 KiB of random octets it gains a few octets about half the time, which made
+       the test's first form flaky under the coverage run; the server's choice for eight offers
+       and through a HelloRetryRequest, the list's syntax, TLS 1.2's hello; the client taking
+       each algorithm and 27 refusals by their alerts; client authentication engine to engine,
+       with delegated credentials, after the handshake, empty and own contexts; the server's
+       seven refusals and the chain it keeps; a compressed answer meeting a full output, a
+       CompressedCertificate out of its turn), `TlsCompressionInteropTests` (8, OpenSSL 3.5.9
+       built by `tests/interop/openssl/build.sh` with the three codecs from the pinned archives:
+       our server's certificate in each algorithm taken by s_client, s_server's (-cert_comp)
+       taken by our client in each, s_client's compressed client certificate taken by our
+       server, ours by s_server - a third-party proof of the framing and the transcript), the
+       `zlib`, `brotli` and `zstd` differential fuzzers (three passes, the last 120 s each:
+       94,714, 125,793 and 7,856 runs, nothing found) and the new `certcomp` fuzzer (its input
+       written into the sender's precompressed slot, so the library seals it into a real flight
+       and the other engine decodes it, both directions: 70,906 runs in 90 s, nothing found),
+       `tls_server` and `tls_client` taught compress_certificate (178,022 and 421,615 runs), the
+       stack check (each encoder and decoder, an init with all three - 89,840 octets - and both
+       engines decoding Brotli under their message frames - 62,648 and 63,144), the
+       constant-time check (both engines compressing every algorithm, then post-handshake
+       requests: no report), and the coverage gate: of the 138 markers its first run found unrun
+       and unlisted, 66 are tested now, 71 proven unreachable in `tests/coverage/unreachable.tsv`
+       (the encoders never pass their bounds; the peer-chain span is always there and
+       max_message long; Brotli's arena cannot fill before its trees, whose room is checked
+       whole; complete prefix codes end every walk; Kraft's inequality; the zstd tables'
+       description buffers hold their worst cases) and 1 rare (zstd's FSE-coded weights past 127
+       octets: Kraft's sum keeps them near 92); its second run left one more (a raw block joined
+       to the one before it, short of room), tested since - 19,108 markers, blocks 99.45%,
+       branch edges 97.77%, 2,579 tests a suite run at v1-v3 on both backends.
 5. *HTTPS:*
    - TLS in the drivers on both backends, with h2 or http/1.1 chosen by ALPN;
    - TLS in the C ABI client;

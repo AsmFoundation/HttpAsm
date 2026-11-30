@@ -39,7 +39,11 @@
 ; 4.3.7's SHOULD, sent always, as RFC 8448's server does), record_size_limit when the client sent
 ; one (2^14 + 1: we take whole records, and the client's own limit then bounds every record we
 ; protect, RFC 8449), server_name empty when the client named one (RFC 6066's acknowledgment),
-; the protocol chosen (4f).
+; the protocol chosen (4f). Certificate compression (4g, RFC 8879; tls/compression.asm): every
+; CertificateRequest - the handshake's and a post-handshake one - carries compress_certificate
+; with the configuration's algorithms, and the client's Certificate may then come compressed
+; (.inflate); our Certificate goes as the configuration's smallest CompressedCertificate in an
+; algorithm the hello's compress_certificate lists, when init made one.
 ;
 ; Constant time: the secrets go through the key schedule, the exchange and the signer, constant
 ; time in them; the Finished check is an OR of XORs over the whole MAC with only its verdict
@@ -88,6 +92,10 @@ extern ha_tls_alpn_choose                   ; (4f: tls/names.asm)
 extern ha_tls_keylog                        ; (4f: tls/keylog.asm)
 extern ha_tls_name_hash
 extern ha_tls_alpn_hash
+extern ha_tls_compress_offer                ; (4g: tls/compression.asm)
+extern ha_tls_compress_listed
+extern ha_tls_compress_choose
+extern ha_tls_compress_take
 
 ; The frame (rbp-based: the local subroutines below are leaves but .put, which realigns)
 SV_HELLO        equ 0                               ; the ClientHello read (httpasm_tls13_hello)
@@ -114,6 +122,9 @@ SV_LIST_LENGTH  equ SV_SH                           ; hello or a Certificate, ne
 SV_EXPECT       equ SV_SIGNATURE                    ; .take_certificate: the context the request
 SV_EXPECT_LENGTH equ SV_SIGNATURE + 8               ; carried, its octets (a Certificate's call
                                                     ; signs nothing: the slots are free)
+SV_ORIGINAL     equ SV_SIGNATURE + 16               ; (4g) a CompressedCertificate as it came, its
+SV_ORIGINAL_LENGTH equ SV_SIGNATURE + 24            ; octets: the transcript's, while .take_certificate
+                                                    ; reads its decoded body
 SV_SECRET       equ SV_EXTENSIONS + 8               ; the exchange's secret (1024: ffdhe8192's)
 SV_SIGNATURE    equ SV_SECRET + 1024                ; the CertificateVerify's signature (1024)
 SV_TICKET       equ SV_SIGNATURE                    ; 4e: a ticket's state while a PSK is judged
@@ -268,17 +279,20 @@ httpasm_tls13_server_init:
 ;   source failing, no room in the output (drain it and call again), or a client's connection.
 ;   With HTTPASM_TLS_LEGACY_PKCS1 (4f2) the request lists RFC 9963's code points too, as the
 ;   handshake's does; with HTTPASM_TLS_DELEGATED_CREDENTIALS (4f3) it carries delegated_credential
-;   (ha_tls_dc_offer: RFC 9345 4.1.2-1#1's SHALL), and then may pass one record of a small
-;   record_size_limit: ha_tls_out_handshake queues it in as many as it takes. Frame: the message
-;   (51 octets; 57 with the legacy points; 22 more with the credential's extension). Clobbers
-;   the caller-saved registers.
+;   (ha_tls_dc_offer: RFC 9345 4.1.2-1#1's SHALL); with .compression (4g) compress_certificate
+;   (RFC 8879 3: the client's answer may then come compressed, as the handshake's may) - and then
+;   may pass one record of a small record_size_limit: ha_tls_out_handshake queues it in as many
+;   as it takes. Frame: the message (51 octets; 57 with the legacy points; 22 more with the
+;   credential's extension; 11 at most with compress_certificate). Clobbers the caller-saved
+;   registers.
 ; -----------------------------------------------------------------------------
 RQ_MESSAGE      equ 0                       ; the CertificateRequest built (96 octets of room)
 RQ_LENGTH       equ 4 + 1 + TA_CONTEXT + 2 + (TE_REQUEST_LENGTH - 7)  ; 51: the handshake's
                                             ; request with our context in its empty one's place
 RQ_LEGACY_LENGTH equ RQ_LENGTH + (TE_REQUEST_LEGACY_LENGTH - TE_REQUEST_LENGTH)  ; 57
-RQ_MAX          equ RQ_LEGACY_LENGTH + TE_DC_OFFER_LENGTH   ; 79: both the legacy points and the
-                                            ; credential's extension (4f3)
+RQ_MAX          equ RQ_LEGACY_LENGTH + TE_DC_OFFER_LENGTH + TE_COMPRESS_OFFER_MAX   ; 90: the legacy
+                                            ; points, the credential's extension (4f3) and
+                                            ; compress_certificate (4g), all three
 RQ_OCTETS       equ 96                      ; (4f2) the message's octets, kept over the calls
 RQ_FRAME        equ 112                     ; (one push + this: rsp 16-aligned at the calls)
     times -(RQ_MAX > RQ_OCTETS) db 0        ; (the message's room holds any of them)
@@ -352,6 +366,27 @@ httpasm_tls13_request_certificate:
     mov     [rsp + RQ_MESSAGE + 5 + TA_CONTEXT], ax
     or      dword [rbx + httpasm_tls13_connection.flags], TF_DC_ASKED
 .request_ready:
+    ; (4g) compress_certificate last, when we take a compressed Certificate: appended, then the
+    ; message's length (its body under 256 octets: the low octet) and the extensions' (past the
+    ; header, the context and their own length field) set from the octets as they now are
+    mov     rax, [rbx + httpasm_tls13_connection.config]
+    mov     esi, [rax + httpasm_tls13_server_config.compression]
+    test    esi, esi
+    jz      .request_built
+    mov     edx, [rsp + RQ_OCTETS]
+    lea     rdi, [rsp + RQ_MESSAGE + rdx]
+    call    ha_tls_compress_offer           ; -> rax = past it (a leaf)
+    lea     rcx, [rsp + RQ_MESSAGE]
+    sub     rax, rcx
+    mov     [rsp + RQ_OCTETS], eax
+    lea     edx, [rax - 4]
+    shl     edx, 24
+    or      edx, HTTPASM_TLS_CERTIFICATE_REQUEST
+    mov     [rsp + RQ_MESSAGE], edx
+    sub     eax, 5 + TA_CONTEXT + 2
+    xchg    al, ah
+    mov     [rsp + RQ_MESSAGE + 5 + TA_CONTEXT], ax
+.request_built:
     ; the context is drawn (a secret until now) and published by this message
     HA_DECLASSIFY_MEM rsp + RQ_MESSAGE, RQ_MAX   ; (public by design: a message we send; the
                                             ; longest length covers each)
@@ -590,6 +625,16 @@ ha_tls_server_message:
     lea     rdi, [rbx + httpasm_tls13_connection.alpn_hash] ; (0-RTT's binding; zeros for none)
     mov     rsi, [rbx + httpasm_tls13_connection.alpn]
     call    ha_tls_alpn_hash
+    ; ---- (4g, RFC 8879 3) the algorithms the client takes our Certificate in: its
+    ; compress_certificate's that we know (the reader checked the syntax), from each hello (a
+    ; second's stands: it is the one our flight answers); none, 0
+    xor     eax, eax
+    bt      qword [rbp + SV_PRESENT], HTTPASM_TLS_EXT_COMPRESS_CERTIFICATE
+    jnc     .compress_known
+    mov     rsi, [rbp + SV_DATA + HTTPASM_TLS_EXT_COMPRESS_CERTIFICATE * 8]
+    call    ha_tls_compress_listed
+.compress_known:
+    mov     [rbx + httpasm_tls13_connection.peer_compress], al
     ; ---- the signature scheme: the client's order among the key's (4.3.3). Required without a
     ; PSK (9.2); when the hello offers one this server might take (4e), its absence or a list
     ; with nothing in common waits for .psk's verdict (the scheme 0 meanwhile), refused only if
@@ -1094,34 +1139,55 @@ ha_tls_server_message:
     mov     edx, TE_REQUEST_LEGACY_LENGTH
 .request_put:
     test    dword [rax + httpasm_tls13_server_config.flags], HTTPASM_TLS_DELEGATED_CREDENTIALS
-    jz      .request_send
-    ; (4f3, RFC 9345 4.1.2-1#1) delegated_credential after signature_algorithms: the request
-    ; copied into SV_MESSAGE, the extension appended, the message's and the extensions' lengths
-    ; grown by its 22 octets
+    jnz     .request_extended
+    cmp     dword [rax + httpasm_tls13_server_config.compression], 0
+    je      .request_send
+.request_extended:
+    ; extensions after signature_algorithms - (4f3, RFC 9345 4.1.2-1#1) delegated_credential when
+    ; we take a client's credential, (4g, RFC 8879 3) compress_certificate when we take a
+    ; compressed Certificate: the request copied into SV_MESSAGE, each appended, then the
+    ; message's length (its body under 256 octets: the low octet) and the extensions' (past the
+    ; header, the empty context and their own length field) set from the octets as they now are
     lea     rdi, [rbp + SV_MESSAGE]
     mov     ecx, edx
     rep     movsb
+    mov     rax, [rbx + httpasm_tls13_connection.config]
+    test    dword [rax + httpasm_tls13_server_config.flags], HTTPASM_TLS_DELEGATED_CREDENTIALS
+    jz      .request_compress
     lea     rsi, [rel ha_tls_dc_offer]
     mov     ecx, TE_DC_OFFER_LENGTH
     rep     movsb
-    add     edx, TE_DC_OFFER_LENGTH
+    or      dword [rbx + httpasm_tls13_connection.flags], TF_DC_ASKED
+.request_compress:
+    mov     rax, [rbx + httpasm_tls13_connection.config]
+    mov     esi, [rax + httpasm_tls13_server_config.compression]
+    test    esi, esi
+    jz      .request_lengths
+    call    ha_tls_compress_offer           ; -> rax = past it (a leaf)
+    mov     rdi, rax
+.request_lengths:
+    lea     rsi, [rbp + SV_MESSAGE]
+    mov     rdx, rdi
+    sub     rdx, rsi                        ; the message's octets
     lea     eax, [rdx - 4]
-    shl     eax, 24                         ; (the body, under 256 octets: the length's low octet)
+    shl     eax, 24
     or      eax, HTTPASM_TLS_CERTIFICATE_REQUEST
     mov     [rbp + SV_MESSAGE], eax
-    movzx   eax, word [rbp + SV_MESSAGE + 5] ; the extensions' length (after the empty context)
-    xchg    al, ah
-    add     eax, TE_DC_OFFER_LENGTH
+    lea     eax, [rdx - 4 - 1 - 2]
     xchg    al, ah
     mov     [rbp + SV_MESSAGE + 5], ax
-    lea     rsi, [rbp + SV_MESSAGE]
-    or      dword [rbx + httpasm_tls13_connection.flags], TF_DC_ASKED
 .request_send:
     call    .put
     test    eax, eax
     jnz     .answer
     or      dword [rbx + httpasm_tls13_connection.flags], TF_ASKED
 .server_certificate:
+    ; (4g, RFC 8879 4) the configuration's CompressedCertificate in the Certificate's place when the
+    ; hello's compress_certificate listed an algorithm we made one in (tls/compression.asm's
+    ; choice: the smallest; the credential's variant with TF_OWN_DC; .compress_sent says which)
+    call    ha_tls_compress_choose          ; -> rsi, rdx: the message (rdx 0: none to send)
+    test    rdx, rdx
+    jnz     .certificate_put
     mov     rax, [rbx + httpasm_tls13_connection.config]
     mov     rsi, [rax + httpasm_tls13_server_config.certificate]
     mov     rdx, [rax + httpasm_tls13_server_config.certificate_length]
@@ -1241,11 +1307,15 @@ ha_tls_server_message:
     ; requires a certificate (4.5.1.3-3#1). The list is kept in the peer-chain span (the message
     ; lies in the caller's record or the reassembly span, neither of which lasts) for the
     ; CertificateVerify and for the caller (httpasm_tls13_peer_certificates).
+    cmp     eax, HTTPASM_TLS_COMPRESSED_CERTIFICATE
+    je      .wait_compressed
     cmp     eax, HTTPASM_TLS_CERTIFICATE
     jne     .unexpected
+    mov     byte [rbx + httpasm_tls13_connection.compress_received], 0   ; (4g: as it is)
     xor     esi, esi                        ; the main handshake's request: an empty context
     xor     edx, edx
     call    .take_certificate               ; -> 1 (certificates), 0 (none), or minus an alert
+.wait_taken:
     test    eax, eax
     js      .answer
     jnz     .main_chain
@@ -1264,6 +1334,19 @@ ha_tls_server_message:
     call    ha_tls_transcript_add
     xor     eax, eax
     jmp     .answer
+.wait_compressed:
+    ; (4g, RFC 8879 4) the client's Certificate compressed, answering our request's
+    ; compress_certificate: decoded (.inflate), read as the Certificate it stands for, and the
+    ; message as it came back in r12, r13 for the transcript
+    call    .inflate
+    test    eax, eax
+    js      .answer
+    xor     esi, esi                        ; the main handshake's request: an empty context
+    xor     edx, edx
+    call    .take_certificate
+    mov     r12, [rbp + SV_ORIGINAL]
+    mov     r13, [rbp + SV_ORIGINAL_LENGTH]
+    jmp     .wait_taken
 
 .wait_cv:
     ; ---- its CertificateVerify (4.5.2), which must come right after a Certificate with
@@ -1290,6 +1373,8 @@ ha_tls_server_message:
     mov     ecx, [rbx + httpasm_tls13_connection.auth_state]
     cmp     eax, HTTPASM_TLS_CERTIFICATE
     je      .post_certificate
+    cmp     eax, HTTPASM_TLS_COMPRESSED_CERTIFICATE
+    je      .post_compressed
     cmp     eax, HTTPASM_TLS_CERTIFICATE_VERIFY
     je      .post_verify
     cmp     eax, HTTPASM_TLS_FINISHED
@@ -1335,9 +1420,11 @@ ha_tls_server_message:
 .post_certificate:
     cmp     ecx, TA_CERT
     jne     .unexpected
+    mov     byte [rbx + httpasm_tls13_connection.compress_received], 0   ; (4g: as it is)
     lea     rsi, [rbx + httpasm_tls13_connection.auth_context]
     mov     edx, TA_CONTEXT
     call    .take_certificate
+.post_taken:
     test    eax, eax
     js      .answer
     mov     ecx, TA_FINISHED                ; declined: its Finished next, no CertificateVerify
@@ -1356,6 +1443,20 @@ ha_tls_server_message:
     jnz     .answer
     mov     dword [rbx + httpasm_tls13_connection.auth_state], TA_FINISHED
     jmp     .client_message
+.post_compressed:
+    ; (4g) the answer's Certificate compressed (our requests list compress_certificate): as the
+    ; handshake's (.wait_compressed), against the request's context
+    cmp     ecx, TA_CERT
+    jne     .unexpected
+    call    .inflate
+    test    eax, eax
+    js      .answer
+    lea     rsi, [rbx + httpasm_tls13_connection.auth_context]
+    mov     edx, TA_CONTEXT
+    call    .take_certificate
+    mov     r12, [rbp + SV_ORIGINAL]
+    mov     r13, [rbp + SV_ORIGINAL_LENGTH]
+    jmp     .post_taken
 
 .wait_eoed:
     ; ---- 0-RTT accepted (4e): the client's EndOfEarlyData (4.6), empty, under its early traffic
@@ -2410,6 +2511,38 @@ ha_tls_server_message:
 .take_done:
     pop     r14
     ret
+
+; .inflate: (4g, RFC 8879 4) r12, r13 = a CompressedCertificate, where our requests carry
+; compress_certificate (a configuration with .compression: unexpected_message without - we never
+; said we take one) -> eax = 0 with r12, r13 its decoded body in the peer-chain span as a
+; message's place (r12 = .peer - 4, the header never read; r13 = the body's octets + 4) and the
+; message as it came at SV_ORIGINAL (the transcript's: the caller puts it back in r12, r13); or
+; minus an alert (tls/compression.asm's ha_tls_compress_take: its rules), r12 and r13 then as they
+; were. .take_certificate's copy of the list to the span's start then moves it down over itself:
+; a forward copy, safe so. Called from the body (rsp then 8 below 16-aligned: realigned for the
+; decoder's call); keeps r14, r15.
+.inflate:
+    sub     rsp, 8
+    mov     rax, [rbx + httpasm_tls13_connection.config]
+    cmp     dword [rax + httpasm_tls13_server_config.compression], 0
+    je      .inflate_unexpected
+    mov     [rbp + SV_ORIGINAL], r12
+    mov     [rbp + SV_ORIGINAL_LENGTH], r13
+    mov     rsi, r12
+    mov     rdx, r13
+    call    ha_tls_compress_take            ; -> rax = the body's octets at .peer, or minus an alert
+    test    rax, rax
+    js      .inflated                       ; (eax: minus the alert)
+    mov     r12, [rbx + httpasm_tls13_connection.peer]
+    sub     r12, 4
+    lea     r13, [rax + 4]
+    xor     eax, eax
+.inflated:
+    add     rsp, 8
+    ret
+.inflate_unexpected:
+    mov     eax, -HTTPASM_TLS_ALERT_UNEXPECTED_MESSAGE
+    jmp     .inflated
 
 ; .put: rsi = octets, rdx = their count: into the transcript and the flight -> eax = 0 or minus
 ; an alert. Called from the body (rsp then 8 below 16-aligned: realigned here); keeps r12-r15.

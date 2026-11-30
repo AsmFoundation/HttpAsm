@@ -24,7 +24,10 @@
  * key; a client's init sealing its inner hello into the outer one under ha_tls_ech_outer's frame;
  * the server opening it - ha_tls_ech_open's frame above SetupBaseR's ECDH, the inner hello rebuilt
  * and answered with the flight; the client checking the confirmation under its ServerHello's
- * step) - at v1 and at the best tier:
+ * step), and 4g's certificate compression (each codec's encoder and decoder - zstd's 85 KiB
+ * encoder frame, Brotli's 60 KiB decoder with its arena; a configuration's init running the
+ * three encoders; the client and the server each decoding a Brotli CompressedCertificate under
+ * its message frame) - at v1 and at the best tier:
  *   - its depth is measured: run on a painted 128 KiB stack, the lowest octet it changed;
  *   - it runs again, in a forked child, on stacks too small for that depth (from 64 octets short
  *     down to 1 KiB, every 1000 octets: the guard page sits at every kind of place in the frame),
@@ -1661,6 +1664,204 @@ static int prepare_ech(void)
     return 0;
 }
 
+/* ---- 4g: the certificate compression codecs and RFC 8879 in the engines ----
+ * The codecs one at a time on a chain-like input (tls_cert_der seven times with a counter
+ * between: matches, literals and a few KiB): each encoder (zlib's 29 KiB frame, Brotli's 39 KiB,
+ * zstd's 85 KiB) into its bound, each decoder (zlib's, Brotli's 60 KiB with its 56 KiB arena,
+ * zstd's 21 KiB) on its encoder's stream. Then the engines: a server configuration's init with
+ * every algorithm (the three encoders under init's frames), the library's client (every
+ * algorithm) taking a flight whose Certificate came compressed with Brotli (its decoder under
+ * the client's message frame, then the client's own flight) and the library's server taking the
+ * client's Certificate compressed with Brotli (its decoder under the server's message frame):
+ * the server enables Brotli alone, so both directions decode with the deepest decoder. */
+static uint8_t cc_input[8 * 400], cc_stream[3][8 * 400 + 1024];
+static size_t cc_input_n, cc_stream_n[3];
+
+/* the encoders, each with its bound's room */
+static void run_cc_zlib_compress(void) { result = httpasm_zlib_compress(out, httpasm_zlib_compress_bound(cc_input_n), cc_input, cc_input_n); out_n = result > 0 ? (size_t)result : 0; }
+static void run_cc_brotli_compress(void) { result = httpasm_brotli_compress(out, httpasm_brotli_compress_bound(cc_input_n), cc_input, cc_input_n); out_n = result > 0 ? (size_t)result : 0; }
+static void run_cc_zstd_compress(void) { result = httpasm_zstd_compress(out, httpasm_zstd_compress_bound(cc_input_n), cc_input, cc_input_n); out_n = result > 0 ? (size_t)result : 0; }
+/* the decoders, each on its encoder's stream, with the input's octets of room */
+static void run_cc_zlib_decompress(void) { result = httpasm_zlib_decompress(out, cc_input_n, cc_stream[0], cc_stream_n[0]); out_n = result > 0 ? (size_t)result : 0; }
+static void run_cc_brotli_decompress(void) { result = httpasm_brotli_decompress(out, cc_input_n, cc_stream[1], cc_stream_n[1]); out_n = result > 0 ? (size_t)result : 0; }
+static void run_cc_zstd_decompress(void) { result = httpasm_zstd_decompress(out, cc_input_n, cc_stream[2], cc_stream_n[2]); out_n = result > 0 ? (size_t)result : 0; }
+
+static httpasm_tls13_client_config cc_client_config;
+static httpasm_tls13_server_config cc_server_config, cc_all_config;
+static uint8_t cc_client_certificate[4096], cc_server_certificate[4096], cc_all_certificate[4096];
+static uint8_t cc_client_memory[64 * 1024], cc_server_memory[64 * 1024];
+static uint8_t cc_hello[4096], cc_flight[4096], cc_answer[4096], cc_copy[4096];
+static size_t cc_hello_n, cc_flight_n, cc_answer_n;
+static uint64_t cc_server_counter;                  /* where the server's draws start (after the client's) */
+static httpasm_tls13_connection cc_client, cc_server;
+
+/* run_cc_config: a server configuration's init with every algorithm: its messages compressed
+ * by the three encoders. result: init's answer; out: the compressed messages. */
+static void run_cc_config(void)
+{
+    const uint8_t *chain[1] = { tls_cert_der };
+    size_t lengths[1] = { sizeof tls_cert_der };
+    memset(&cc_all_config, 0, sizeof cc_all_config);
+    cc_all_config.key = &tls_key;
+    cc_all_config.random = tls_draw;
+    cc_all_config.compression = HTTPASM_TLS_COMPRESS_ALL;
+    result = httpasm_tls13_server_config_init(&cc_all_config, chain, lengths, 1, cc_all_certificate, sizeof cc_all_certificate);
+    out_n = 0;
+    for (int i = 0; result == 0 && i < HTTPASM_TLS_COMPRESSED_MESSAGES; i++)
+        out_n += cc_all_config.compressed_lengths[i];
+    if (out_n > sizeof out)
+        out_n = 0;
+    if (out_n)
+        memcpy(out, cc_all_config.compressed, out_n);
+}
+
+/* run_cc_client_flight: the client started (its counter from 0: the same hello), its hello taken
+ * off, the server's flight received (its CompressedCertificate decoded) through the client's own
+ * flight: out the client's answer; result the flight's octets taken when it connected, -2 when
+ * init was refused, -3 when it did not connect, tls_feed's failure. */
+static void run_cc_client_flight(void)
+{
+    const uint8_t *queued;
+    unsigned kinds = 0;
+    tls_counter = 0;
+    out_n = 0;
+    if (httpasm_tls13_client_init(&cc_client, &cc_client_config, cc_client_memory, cc_client_config.memory, NULL) != 0) {
+        result = -2;
+        return;
+    }
+    httpasm_tls13_output_done(&cc_client, httpasm_tls13_output(&cc_client, &queued));
+    memcpy(cc_copy, cc_flight, cc_flight_n);
+    result = tls_feed(&cc_client, cc_copy, cc_flight_n, &kinds, 0);
+    if (result > 0 && !(kinds & 1u << HTTPASM_TLS_EVENT_CONNECTED))
+        result = -3;
+    out_n = httpasm_tls13_output(&cc_client, &queued);
+    if (out_n > sizeof out)
+        out_n = sizeof out;
+    memcpy(out, queued, out_n);
+    httpasm_tls13_wipe(&cc_client);
+}
+
+/* run_cc_server_answer: the server started where the prepared one did (its counter), the hello
+ * received, then the client's flight (its CompressedCertificate decoded): connected. result the
+ * answer's octets taken (or tls_feed's failure; -3 when not connected), out the server's last
+ * output, the connection wiped. */
+static void run_cc_server_answer(void)
+{
+    const uint8_t *queued;
+    unsigned kinds = 0;
+    tls_counter = cc_server_counter;
+    out_n = 0;
+    if (httpasm_tls13_server_init(&cc_server, &cc_server_config, cc_server_memory, cc_server_config.memory) != 0) {
+        result = -2;
+        return;
+    }
+    memcpy(cc_copy, cc_hello, cc_hello_n);
+    result = tls_feed(&cc_server, cc_copy, cc_hello_n, &kinds, 0);
+    if (result > 0) {
+        httpasm_tls13_output_done(&cc_server, httpasm_tls13_output(&cc_server, &queued));
+        memcpy(cc_copy, cc_answer, cc_answer_n);
+        result = tls_feed(&cc_server, cc_copy, cc_answer_n, &kinds, 0);
+        if (!(kinds & 1u << HTTPASM_TLS_EVENT_CONNECTED))
+            result = -3;
+    }
+    out_n = httpasm_tls13_output(&cc_server, &queued);
+    if (out_n > sizeof out)
+        out_n = sizeof out;
+    memcpy(out, queued, out_n);
+    httpasm_tls13_wipe(&cc_server);
+}
+
+/* prepare_cc: the codecs' input and streams; the configurations; the hello, the server's flight
+ * and the client's answer, and the proof that both directions decoded Brotli and connected (a
+ * refusal anywhere would leave the decoders untaken: the calls would prove an alert's frames).
+ * Runs after prepare_tls (its key and certificate). Returns 0, or 1 with the reason printed. */
+static int prepare_cc(void)
+{
+    cc_input_n = 0;
+    for (int i = 0; i < 7; i++) {
+        memcpy(cc_input + cc_input_n, tls_cert_der, sizeof tls_cert_der);
+        cc_input_n += sizeof tls_cert_der;
+        cc_input[cc_input_n++] = (uint8_t)i;
+    }
+    int64_t (*encoders[3])(uint8_t *, size_t, const uint8_t *, size_t) = { httpasm_zlib_compress, httpasm_brotli_compress, httpasm_zstd_compress };
+    for (int a = 0; a < 3; a++) {
+        int64_t made = encoders[a](cc_stream[a], sizeof cc_stream[a], cc_input, cc_input_n);
+        if (made <= 0) {
+            fprintf(stderr, "stack: encoder %d refused the input (%lld)\n", a, (long long)made);
+            return 1;
+        }
+        cc_stream_n[a] = (size_t)made;
+    }
+    const uint8_t *chain[1] = { tls_cert_der };
+    size_t lengths[1] = { sizeof tls_cert_der };
+    memset(&cc_client_config, 0, sizeof cc_client_config);
+    cc_client_config.key = &tls_key;
+    cc_client_config.random = tls_draw;
+    cc_client_config.compression = HTTPASM_TLS_COMPRESS_ALL;
+    memset(&cc_server_config, 0, sizeof cc_server_config);
+    cc_server_config.key = &tls_key;
+    cc_server_config.random = tls_draw;
+    cc_server_config.flags = HTTPASM_TLS_CLIENT_AUTH_REQUIRE;
+    cc_server_config.compression = HTTPASM_TLS_COMPRESS_BROTLI;
+    if (httpasm_tls13_client_config_init(&cc_client_config, chain, lengths, 1, cc_client_certificate, sizeof cc_client_certificate) != 0
+        || cc_client_config.memory > sizeof cc_client_memory
+        || httpasm_tls13_server_config_init(&cc_server_config, chain, lengths, 1, cc_server_certificate, sizeof cc_server_certificate) != 0
+        || cc_server_config.memory > sizeof cc_server_memory
+        || cc_server_config.compressed_lengths[1] == 0) {
+        fprintf(stderr, "stack: a compression configuration was refused, or made no Brotli message\n");
+        return 1;
+    }
+    /* the hello, by the client from a counter of 0 (as run_cc_client_flight starts it) */
+    const uint8_t *queued;
+    tls_counter = 0;
+    if (httpasm_tls13_client_init(&cc_client, &cc_client_config, cc_client_memory, cc_client_config.memory, NULL) != 0) {
+        fprintf(stderr, "stack: the compressing client refused to start\n");
+        return 1;
+    }
+    cc_hello_n = httpasm_tls13_output(&cc_client, &queued);
+    if (cc_hello_n == 0 || cc_hello_n > sizeof cc_hello)
+        return 1;
+    memcpy(cc_hello, queued, cc_hello_n);
+    httpasm_tls13_wipe(&cc_client);
+    /* the server's flight, its draws after the client's */
+    cc_server_counter = tls_counter;
+    unsigned kinds = 0;
+    if (httpasm_tls13_server_init(&cc_server, &cc_server_config, cc_server_memory, cc_server_config.memory) != 0)
+        return 1;
+    memcpy(cc_copy, cc_hello, cc_hello_n);
+    if (tls_feed(&cc_server, cc_copy, cc_hello_n, &kinds, 0) != (long)cc_hello_n) {
+        fprintf(stderr, "stack: the compressing server refused the hello\n");
+        httpasm_tls13_wipe(&cc_server);
+        return 1;
+    }
+    cc_flight_n = httpasm_tls13_output(&cc_server, &queued);
+    if (cc_flight_n == 0 || cc_flight_n > sizeof cc_flight) {
+        httpasm_tls13_wipe(&cc_server);
+        return 1;
+    }
+    memcpy(cc_flight, queued, cc_flight_n);
+    httpasm_tls13_output_done(&cc_server, cc_flight_n);
+    /* the client on it (the reference run), then the server on the client's answer */
+    run_cc_client_flight();
+    if (result != (long)cc_flight_n || out_n == 0 || out_n > sizeof cc_answer) {
+        fprintf(stderr, "stack: the compressing client did not complete (%ld, %zu octets out)\n", result, out_n);
+        httpasm_tls13_wipe(&cc_server);
+        return 1;
+    }
+    cc_answer_n = out_n;
+    memcpy(cc_answer, out, cc_answer_n);
+    memcpy(cc_copy, cc_answer, cc_answer_n);
+    uint32_t received = 0;
+    long taken = tls_feed(&cc_server, cc_copy, cc_answer_n, &kinds, 0);
+    httpasm_tls13_compression(&cc_server, NULL, &received);
+    httpasm_tls13_wipe(&cc_server);
+    if (taken != (long)cc_answer_n || !(kinds & 1u << HTTPASM_TLS_EVENT_CONNECTED) || received != 2) {
+        fprintf(stderr, "stack: the compressing server did not take the client's Brotli Certificate (%ld, %u)\n", taken, received);
+        return 1;
+    }
+    return 0;
+}
+
 static const stack_call calls[] = {
     { "mlkem512 keypair", run_mk512_keypair }, { "mlkem512 encaps", run_mk512_encaps },
     { "mlkem512 decaps", run_mk512_decaps }, { "mlkem768 keypair", run_mk768_keypair },
@@ -1711,6 +1912,15 @@ static const stack_call calls[] = {
     { "ech client: init offering ECH to a P-521 config (the outer hello sealed around the inner)", run_ech_client_hello },
     { "ech server: an outer hello opened by a P-521 key, the inner hello answered (the flight)", run_ech_server },
     { "ech client: the server's flight (the ServerHello's confirmation checked, its own Finished)", run_ech_client_flight },
+    { "zlib compress (a chain-like input, its bound's room)", run_cc_zlib_compress },
+    { "brotli compress", run_cc_brotli_compress },
+    { "zstd compress", run_cc_zstd_compress },
+    { "zlib decompress", run_cc_zlib_decompress },
+    { "brotli decompress (its 56 KiB arena)", run_cc_brotli_decompress },
+    { "zstd decompress", run_cc_zstd_decompress },
+    { "tls13 config: init with every compression algorithm (the three encoders)", run_cc_config },
+    { "tls13 client: a flight whose Certificate came Brotli-compressed, through its own compressed one", run_cc_client_flight },
+    { "tls13 server: the client's Brotli-compressed Certificate (its decoder under the server's frame)", run_cc_server_answer },
 };
 
 /* ---- running a call on a stack of our own ---- */
@@ -2110,7 +2320,7 @@ static int prepare(void)
     }
     if (prepare_tls() != 0 || prepare_tls_client() != 0 || prepare_tls_names() != 0   /* (after prepare_tls: they use
                                                                                           the key it loads) */
-        || prepare_dc() != 0 || prepare_hpke() != 0 || prepare_ech() != 0)
+        || prepare_dc() != 0 || prepare_hpke() != 0 || prepare_ech() != 0 || prepare_cc() != 0)
         return 1;
     return prepare_tls_resume();
 }

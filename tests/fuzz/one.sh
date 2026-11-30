@@ -67,6 +67,12 @@ source_objects() {
   done
 }
 
+# The certificate compression codecs' references (zlib, brotli, zstd): their archives, sources
+# and flags, shared with replay.sh.
+# shellcheck source=codecs.sh
+. "$repo/tests/fuzz/codecs.sh"
+TOOLS="$repo/tests/.tools"
+
 # The fuzzer's references: objects to link and the include directories its source needs; and
 # the fuzzer whose seeds and dictionary it shares (a differential fuzzer reads its plain
 # twin's input format, so the twin's seeds and words serve it unchanged).
@@ -84,6 +90,10 @@ case "$name" in
     includes=(-I "$repo/tests/.tools/llhttp-9.4.4" -I "$repo/tests/.tools/picohttpparser-dd573d8")
     twin=h1_request
     ;;
+  zlib|brotli|zstd)
+    mapfile -t refs < <(codec_objects "$name" "$work/refs" clang "${refcflags[@]}")
+    includes=(-I "$(codec_include "$name" "$work/refs")")
+    ;;
   server|client)
     # The whole library, not only cpu_abi.o: the drivers (server.c) and the client (client.c)
     # are what these fuzzers are for. The SDK's
@@ -100,7 +110,7 @@ mapfile -t core < <(find src/HttpAsm.Core/obj/Fuzz -name '*.o' | sort)
 mapfile -t lib < <(find src/HttpAsm/obj/Fuzz -name 'cpu_abi.o')
 clang -g -O1 -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -fsanitize=fuzzer,address,undefined \
   -Wl,-z,noexecstack -I src/HttpAsm/include "${includes[@]}" "tests/fuzz/$name.c" "${core[@]}" "${lib[@]}" \
-  "${refs[@]}" -o "$work/bin/$name"
+  "${refs[@]}" -lm -o "$work/bin/$name"
 
 seeds=()
 if [ -d "$repo/tests/fuzz/seeds/$twin" ]; then seeds=("$repo/tests/fuzz/seeds/$twin"); fi

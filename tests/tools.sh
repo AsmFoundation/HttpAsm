@@ -73,6 +73,26 @@ fi
 #   mlkem-native 2.1.0 (2026-11-26), pq-code-package's ML-KEM (C with an AVX2 backend whose kernels
 #   are formally verified), the benchmark's ML-KEM rival: bench.sh builds its multilevel native
 #   example with -O3 -march=native. The tag's source archive (the release has no assets).
+#   The certificate compression codecs' references (M2 step 4g; tests/fuzz/zlib.c, brotli.c,
+#   zstd.c): zlib 1.3.1 (2024-01-22), the release tarball (the hash zlib.net publishes); Brotli
+#   1.1.0 (2023-08-31), the tag's source archive (the release has no source asset); zstd 1.5.7
+#   (2025-02-19), the release tarball (the hash its .sha256 asset publishes).
+fetch zlib-1.3.1.tar.gz \
+  https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz \
+  9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23
+fetch brotli-1.1.0.tar.gz \
+  https://github.com/google/brotli/archive/refs/tags/v1.1.0.tar.gz \
+  e720a6ca29428b803f4ad165371771f5398faba397edf6778837a18599ea13ff
+fetch zstd-1.5.7.tar.gz \
+  https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz \
+  eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3
+#   OpenSSL 3.5.9 (2026-09-29, the LTS line): the interop peer of RFC 8879's certificate
+#   compression (4g) - the WSL image's and CI's OpenSSL (3.0) has none - built by
+#   tests/interop/openssl/build.sh with the three codecs above linked in. The release tarball (the
+#   hash its .sha256 asset publishes).
+fetch openssl-3.5.9.tar.gz \
+  https://github.com/openssl/openssl/releases/download/openssl-3.5.9/openssl-3.5.9.tar.gz \
+  603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a
 fetch mlkem-native-2.1.0.tar.gz \
   https://github.com/pq-code-package/mlkem-native/archive/refs/tags/v2.1.0.tar.gz \
   ae8d178cc14c15721644898cbe36234a434568306e8d5e3000e36b538f41d598

@@ -480,6 +480,23 @@ internal sealed unsafe class TlsClientHarness : IDisposable
     /// <returns>The count, or -1.</returns>
     public int PeerCount() => Native.Tls13PeerCertificates(connection, null, null);
 
+    /// <summary>(4g) httpasm_tls13_compression on this connection: certificate compression as it
+    /// went.</summary>
+    /// <returns>The last CertificateRequest's compress_certificate (HTTPASM_TLS_COMPRESS_* bits),
+    /// the algorithm our Certificate went in and the one the server's came in (0: none, or as it
+    /// is).</returns>
+    public (uint Offered, uint Sent, uint Received) Compression()
+    {
+        uint sent, received;
+        uint offered = Native.Tls13Compression(connection, &sent, &received);
+        return (offered, sent, received);
+    }
+
+    /// <summary>(4g) httpasm_tls13_compression with both out pointers NULL (the C header allows
+    /// it): the peer's offer alone.</summary>
+    /// <returns>The last CertificateRequest's compress_certificate bits.</returns>
+    public uint CompressionOffered() => Native.Tls13Compression(connection, null, null);
+
     /// <summary>The delegated credential the peer authenticated with (4f3,
     /// httpasm_tls13_peer_delegated), copied out; null when its leaf carried none.</summary>
     /// <returns>The DelegatedCredential's octets, or null.</returns>

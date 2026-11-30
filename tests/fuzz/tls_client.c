@@ -150,8 +150,10 @@ static void setup(void)
             configs[i].flags = HTTPASM_TLS_CLIENT_ECH;  /* (4f5: its connections may offer ECH) */
         } else {
             /* (4f3: offering delegated_credential too - the hello's offer and its size; a
-               server's credential sits under keys no input can make) */
+               server's credential sits under keys no input can make; 4g: compress_certificate
+               likewise - a CompressedCertificate is certcomp.c's to fuzz, sealed by the library) */
             configs[i].flags = HTTPASM_TLS_CLIENT_POST_AUTH | HTTPASM_TLS_CLIENT_DELEGATED_CREDENTIALS;
+            configs[i].compression = HTTPASM_TLS_COMPRESS_ALL;
         }
         configs[i].time = fuzz_clock;
         if (httpasm_tls13_client_config_init(&configs[i], NULL, NULL, 0, NULL, 0) != 0)

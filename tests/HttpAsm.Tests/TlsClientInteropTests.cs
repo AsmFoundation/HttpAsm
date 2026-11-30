@@ -374,8 +374,10 @@ public sealed class TlsClientInteropTests
         /// <param name="arguments">Its extra arguments.</param>
         /// <param name="trust">A certificate (DER) it takes as a client's trust anchor (-CAfile),
         /// or null.</param>
+        /// <param name="openssl">The openssl binary: the PATH's (3.0 in the WSL image), or (4g)
+        /// tests/interop/openssl/build.sh's 3.5.9 with certificate compression.</param>
         /// <exception cref="TimeoutException">It did not start listening.</exception>
-        public SServer(TlsInteropTests.Credential credential, string arguments, byte[]? trust = null)
+        public SServer(TlsInteropTests.Credential credential, string arguments, byte[]? trust = null, string openssl = "openssl")
         {
             directory = Directory.CreateTempSubdirectory("httpasm-sserver-").FullName;
             File.WriteAllBytes(Path.Combine(directory, "key.pem"), credential.Key);
@@ -395,7 +397,7 @@ public sealed class TlsClientInteropTests
                 probe.Stop();
             }
 
-            var start = new ProcessStartInfo("openssl",
+            var start = new ProcessStartInfo(openssl,
                 $"s_server -accept 127.0.0.1:{Port} -naccept 1 -tls1_3 -cert cert.der -certform DER -key key.pem {anchor} {arguments}")
             {
                 WorkingDirectory = directory,

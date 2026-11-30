@@ -17,7 +17,8 @@
  * an early record), or a plain resumption's hello; the input then fuzzes what a server takes
  * after it accepted a PSK (and 0-RTT). 4f's: configuration [0] lists protocols (h2, http/1.1:
  * a hello's ALPN chosen from, or no_application_protocol) and keeps a key log (each secret read
- * whole); [1] has an SNI callback - a name beginning "x" refused with unrecognized_name, one
+ * whole), and (4g) compresses its Certificate in every algorithm - a hello's compress_certificate
+ * read, its flight's CompressedCertificate chosen by it; [1] has an SNI callback - a name beginning "x" refused with unrecognized_name, one
  * beginning "s" switched to [0], any other kept - so a hello's server_name reaches the copy, the
  * callback and the switch. 4f5's: configuration [1] holds an ECH key (X25519, its config and retry
  * list), so a hello's encrypted_client_hello is judged - its syntax, an inner one from the
@@ -76,7 +77,7 @@ static httpasm_tls13_ticket_keys ticket_keys;       /* 4e: one fixed key (a fuzz
 static uint8_t replay_memory[64 + 8 * 64];          /* the 0-RTT replay filter: afresh at every tier */
 static uint8_t prefixes[2][4096];                   /* [0] a 0-RTT resumption's first flight, [1] a plain resumption's hello */
 static size_t prefix_n[2];
-static uint8_t certificates[2][400];
+static uint8_t certificates[2][2048];               /* the Certificate message, and (4g) [0]'s compressed ones */
 static uint8_t *memories[2];                        /* each config's memory, between guard pages */
 static httpasm_tls13_connection connection;
 static uint64_t counter;
@@ -278,6 +279,8 @@ static void setup(void)
             configs[i].alpn = protocols;
             configs[i].alpn_length = sizeof protocols;
             configs[i].keylog = fuzz_keylog;
+            configs[i].compression = HTTPASM_TLS_COMPRESS_ALL;  /* (4g: a hello's compress_certificate
+                                                                   read, the flight's message chosen) */
         } else {
             configs[i].sni = fuzz_sni;
             configs[i].ech_keys = &ech_key;             /* (4f5) */

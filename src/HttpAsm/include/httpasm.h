@@ -1503,6 +1503,7 @@ int64_t httpasm_tls13_open(httpasm_tls13_record_key *key, uint8_t *record, size_
 #define HTTPASM_TLS_CERTIFICATE_VERIFY   15
 #define HTTPASM_TLS_FINISHED             20
 #define HTTPASM_TLS_KEY_UPDATE           24
+#define HTTPASM_TLS_COMPRESSED_CERTIFICATE 25   /* RFC 8879 4: a Certificate compressed (4g) */
 #define HTTPASM_TLS_MESSAGE_HASH         254
 
 /* The messages an extension may appear in: the columns of RFC 9846 4.3's table, as bits. */
@@ -1869,6 +1870,22 @@ int64_t httpasm_tls_ech_config_make(uint8_t *out, size_t capacity,
 
 #define HTTPASM_TLS_MESSAGE_DEFAULT 16384   /* the largest handshake message gathered by default */
 
+/* Certificate compression (4g, RFC 8879): a configuration's compression field, one bit per
+ * CertificateCompressionAlgorithm (1 << its code point). A configuration with any of them
+ * precompresses its Certificate message(s) in each at init (kept where smaller), sends the
+ * smallest one in an algorithm the peer's compress_certificate lists in place of its
+ * Certificate, and offers them all for the peer's (its ClientHello, its CertificateRequests).
+ * A post-handshake answer to a request with a context of its own goes uncompressed (the
+ * messages are made for the handshake's empty context; RFC 8879 4 lets a sender choose).
+ * Taking a peer's compressed Certificate decodes it inside httpasm_tls13_receive: about 60 KiB
+ * more stack with brotli. */
+#define HTTPASM_TLS_COMPRESS_ZLIB    (1u << 1)  /* zlib (1): RFC 1950 */
+#define HTTPASM_TLS_COMPRESS_BROTLI  (1u << 2)  /* brotli (2): RFC 7932 */
+#define HTTPASM_TLS_COMPRESS_ZSTD    (1u << 3)  /* zstd (3): RFC 8878 */
+#define HTTPASM_TLS_COMPRESS_ALL     (HTTPASM_TLS_COMPRESS_ZLIB | HTTPASM_TLS_COMPRESS_BROTLI | HTTPASM_TLS_COMPRESS_ZSTD)
+#define HTTPASM_TLS_COMPRESSED_MESSAGES 6       /* compressed_lengths' entries: 2 variants x 3 */
+#define HTTPASM_TLS_COMPRESSED_HEAD  12         /* a CompressedCertificate's octets before its data */
+
 /* The random source the engine draws from: fills out[0..length) and returns 0, or nonzero when
  * it cannot (the handshake then ends with internal_error). httpasm_tls_random is getrandom's. */
 typedef int (*httpasm_tls_random_fn)(void *context, uint8_t *out, size_t length);
@@ -2073,7 +2090,7 @@ typedef struct httpasm_tls_delegation {
 int64_t httpasm_tls_delegated_credential_make(uint8_t *out, size_t capacity,
                                               const httpasm_tls_delegation *delegation);
 
-/* A server's settings (320 octets), shared by its connections and read-only while they run. The
+/* A server's settings (352 octets), shared by its connections and read-only while they run. The
  * caller sets the "in" fields, then httpasm_tls13_server_config_init sets the rest. Resumption
  * (4e): with ticket_keys (or a ticket store) and a clock, tickets go out after every handshake
  * of a client that offered psk_dhe_ke, and the PSKs they carry are taken back (psk_dhe_ke only:
@@ -2131,7 +2148,11 @@ typedef struct httpasm_tls13_server_config {
                                            preference; kept by pointer (it must outlive the
                                            configuration); NULL: none */
     uint32_t alpn_length;               /* in: its octets (0 with NULL; else 2 to 65,535) */
-    uint32_t reserved3;
+    uint32_t compression;               /* in (4g): HTTPASM_TLS_COMPRESS_* - the Certificate
+                                           message(s) precompressed in each at init, sent
+                                           compressed to a client listing one, and a client's
+                                           taken compressed (every CertificateRequest offers
+                                           them); 0: none */
     const httpasm_private_key *dc_key;   /* in: the credential's private key, with dc
                                            (init checks it is the credential's key's half and
                                            makes its scheme); NULL without one */
@@ -2148,10 +2169,19 @@ typedef struct httpasm_tls13_server_config {
                                            whose ECH is not accepted - required with keys (RFC 9849
                                            7.1's MUST: the current configs), NULL without */
     uint64_t ech_retry_length;          /* in: its octets (6 to HTTPASM_TLS_ECH_RETRY_MAX) */
+    const uint8_t *compressed;          /* out (4g): the first CompressedCertificate message in
+                                           the buffer, after the Certificate message(s); the
+                                           others follow it in compressed_lengths' order; NULL:
+                                           none made */
+    uint32_t compressed_lengths[HTTPASM_TLS_COMPRESSED_MESSAGES];   /* out: each message's
+                                           octets, [variant * 3 + algorithm - 1] (variant 0 the
+                                           Certificate message's, 1 the credential's); 0: not
+                                           made (not enabled, no credential, or not smaller
+                                           than the message it compresses) */
     uint64_t reserved4;                 /* zero (init refuses other values) */
 } httpasm_tls13_server_config;
 
-/* A client's settings (320 octets), shared by its connections and read-only while they run;
+/* A client's settings (352 octets), shared by its connections and read-only while they run;
  * the server configuration's layout for every field both have. The caller sets the "in" fields,
  * then httpasm_tls13_client_config_init sets the rest. What a client offers: TLS 1.3 alone (TLS
  * 1.2 is M3's), the suites and groups in this order, key shares for the first share_count
@@ -2205,12 +2235,18 @@ typedef struct httpasm_tls13_client_config {
                                            of them (illegal_parameter otherwise) */
     uint32_t alpn_length;               /* in: its octets (0 with NULL; else 2 to 65,535, and a
                                            ClientHello that still fits one record: init's -1) */
-    uint32_t reserved3;
+    uint32_t compression;               /* in (4g): HTTPASM_TLS_COMPRESS_* - offered in our
+                                           ClientHello (the server's Certificate taken compressed),
+                                           and, with a key and chain, our Certificate
+                                           precompressed for a request listing one; 0: none */
     const httpasm_private_key *dc_key;   /* in: our credential's private key, with dc */
     uint64_t dc_expiry;                 /* out: its expiry (seconds since 1970); 0 without one */
     uint64_t dc_schemes;                /* out: its dc_cert_verify_algorithm and algorithm (as
                                            the server configuration's) */
     uint64_t reserved5[4];              /* zero (init refuses other values) */
+    const uint8_t *compressed;          /* out (4g): our CompressedCertificate messages, as the
+                                           server configuration's; NULL: none */
+    uint32_t compressed_lengths[HTTPASM_TLS_COMPRESSED_MESSAGES];   /* out: their octets */
     uint64_t reserved4;                 /* zero (init refuses other values) */
 } httpasm_tls13_client_config;
 
@@ -2262,9 +2298,12 @@ typedef struct httpasm_tls13_connection {
  * where none are given; the sizes a connection needs. Returns 0; -1 for no key or no random
  * source, a list over its bound or naming a group or suite the engine lacks, a flag the engine
  * does not know, no chain, protocols that are not a ProtocolNameList's contents, a reserved field
- * not zero, or a keylog in a library built without the key log; -2
- * for a certificate that does not parse or a leaf whose key is not config->key's; -3 when
- * buffer is too small (config->certificate_length then holds the octets needed). */
+ * not zero, a compression bit RFC 8879 does not define (4g), or a keylog in a library built
+ * without the key log; -2 for a certificate that does not parse or a leaf whose key is not
+ * config->key's; -3 when buffer is too small (config->certificate_length then holds the octets
+ * needed: with compression, the CompressedCertificate messages' room by their encoders' bounds -
+ * more than they end up taking, so call once with a NULL buffer and 0 capacity to learn it).
+ * With compression (4g) init runs the encoders: about 88 KiB of stack. */
 int httpasm_tls13_server_config_init(httpasm_tls13_server_config *config,
                                      const uint8_t *const *chain, const size_t *lengths,
                                      size_t count, uint8_t *buffer, size_t capacity);
@@ -2291,10 +2330,12 @@ int httpasm_tls13_server_init(httpasm_tls13_connection *c, const httpasm_tls13_s
  * lacks, a share_count over the groups' count or 4, a flag the engine does not know, a
  * max_message under 512 or too small for the shares' private parts, a key that makes no TLS
  * 1.3 signature, protocols that are not a ProtocolNameList's contents, so many that the largest
- * ClientHello would not fit one record (2^14 octets), a reserved field not zero, or a keylog in a
- * library built without the key log; -2 for a certificate that does not parse or a leaf whose
- * key is not config->key's; -3 when buffer is too small (config->certificate_length then holds
- * the octets needed). */
+ * ClientHello would not fit one record (2^14 octets), a reserved field not zero, a compression
+ * bit RFC 8879 does not define (4g), or a keylog in a library built without the key log; -2 for
+ * a certificate that does not parse or a leaf whose key is not config->key's; -3 when buffer is
+ * too small (config->certificate_length then holds the octets needed, with compression and a
+ * key the compressed messages' room too). With compression and a key (4g) init runs the
+ * encoders: about 88 KiB of stack. */
 int httpasm_tls13_client_config_init(httpasm_tls13_client_config *config,
                                      const uint8_t *const *chain, const size_t *lengths,
                                      size_t count, uint8_t *buffer, size_t capacity);
@@ -2370,8 +2411,8 @@ int httpasm_tls13_client_init(httpasm_tls13_connection *c, const httpasm_tls13_c
  * CertificateVerify's (an RSA-PSS salt of the hash's length, or ECDSA hedging of the curve's
  * scalar size; none for EdDSA; none at all when a PSK was taken); then, after the client's
  * Finished, each ticket's ticket_age_add (4 octets) and, sealed by the engine, its salt (16).
- * The stack it needs: about 64 KiB (RSA's signing and FFDHE's frames), touched a page at a
- * time. */
+ * The stack it needs: about 64 KiB (RSA's signing and FFDHE's frames; 4g's Brotli decoder,
+ * taking a compressed Certificate, about as much), touched a page at a time. */
 int64_t httpasm_tls13_receive(httpasm_tls13_connection *c, uint8_t *in, size_t length,
                               httpasm_tls13_event *event);
 
@@ -2440,6 +2481,15 @@ int httpasm_tls13_peer_certificates(const httpasm_tls13_connection *c, const uin
  * be NULL), their count returned; 0 and *dc = NULL when the peer's leaf carried none. Trusting
  * the leaf's chain remains the caller's, as without a credential. */
 size_t httpasm_tls13_peer_delegated(const httpasm_tls13_connection *c, const uint8_t **dc);
+
+/* Certificate compression (4g, RFC 8879) as it went: *sent = the CertificateCompressionAlgorithm
+ * (1 zlib, 2 brotli, 3 zstd) our last Certificate went in, 0 when none was sent or it went as it
+ * is; *received = the peer's last one's, 0 when none came or it came as it is (either pointer
+ * may be NULL). Returns HTTPASM_TLS_COMPRESS_* of the peer's compress_certificate - what it
+ * takes: a server's, the ClientHello's; a client's, the last CertificateRequest's (0: none, or
+ * none of the three). A peer's compressed chain is httpasm_tls13_peer_certificates' as if it had
+ * come as it is. */
+uint32_t httpasm_tls13_compression(const httpasm_tls13_connection *c, uint32_t *sent, uint32_t *received);
 
 /* A client's session (4e) from the index-th ticket the last TICKET event reported (event.length
  * of them; valid until the next httpasm_tls13_receive): HTTPASM_TLS_SESSION_HEADER octets (the
@@ -2640,6 +2690,131 @@ int httpasm_hpke_public_key(uint32_t kem, const uint8_t *private_key, uint8_t *p
 
 /* Zeroes ctx whole (its key, nonce, exporter secret; role 0). */
 void httpasm_hpke_wipe(httpasm_hpke_context *ctx);
+
+/* ------------------------------------------------------------------------------------------
+ * Compression (RFC 1950, 1951, 7932, 8878): the codecs of TLS certificate compression (RFC
+ * 8879, M2 step 4g) - zlib, Brotli, Zstandard - one-shot over memory the caller provides: the
+ * whole input in, the whole output out (no window apart from the output itself), nothing
+ * allocated, nothing secret (a certificate is public: no constant-time promise). Each decoder
+ * is held by a differential fuzzer to its reference library (zlib 1.3.1, Brotli 1.1.0, zstd
+ * 1.5.7): whatever it takes, the reference takes with the same output, and every stream the
+ * reference writes, it takes.
+ * ------------------------------------------------------------------------------------------ */
+
+/* The Adler-32 of p[0..n) continued from adler (1 for a new checksum; a previous answer to go on
+ * over more octets): zlib's adler32() in its argument order. p may be NULL when n is 0. SSE2,
+ * SSSE3 or AVX2 by the CPU tier, the same answer from each. */
+uint32_t httpasm_adler32(uint32_t adler, const uint8_t *p, size_t n);
+
+/* Decompresses the ZLIB stream (RFC 1950) that is in[0..length) whole into out[0..capacity):
+ * method 8 (DEFLATE, RFC 1951) with a window of 32 KiB or less, the header's check, no preset
+ * dictionary; the DEFLATE blocks as zlib 1.3's inflate takes them (stored, fixed and dynamic
+ * codes; incomplete codes only where zlib takes them; no distance before the output's start);
+ * the output's Adler-32 after the final block, and no octet after that. Returns the octets
+ * written; -1 for a stream that does not read, ends early, fails its check or has octets after
+ * its end; -2 when its output would pass capacity (nothing is written past out + capacity: RFC
+ * 8879 5's bound, capacity = the uncompressed length announced). out[returned..capacity) may be
+ * overwritten (the copies write up to 15 octets past a match's end where room allows). out may
+ * be NULL with a capacity of 0, in with a length of 0. */
+int64_t httpasm_zlib_decompress(uint8_t *out, size_t capacity, const uint8_t *in, size_t length);
+
+/* Compresses in[0..length) into a ZLIB stream in out[0..capacity): CMF 0x78, FLG 0x9C, one
+ * DEFLATE block - dynamic codes, the fixed codes or stored octets, whichever is smallest - of an
+ * LZ77 parse over an 8 KiB window (hash chains, one step of lazy matching), the Adler-32. Returns
+ * the stream's octets, or -2 when capacity cannot hold it (out's octets then unspecified); a
+ * capacity of httpasm_zlib_compress_bound(length) always suffices. Deterministic: the same input
+ * gives the same stream. About 29 KiB of stack. in may be NULL with a length of 0. */
+int64_t httpasm_zlib_compress(uint8_t *out, size_t capacity, const uint8_t *in, size_t length);
+
+/* The most octets httpasm_zlib_compress writes for length octets of input: its stored form's,
+ * length + 6 + 5 per stored block of 65,535 octets (one block at least), which it never passes.
+ * SIZE_MAX when that would pass it. */
+size_t httpasm_zlib_compress_bound(size_t length);
+
+/* Decompresses the Brotli stream (RFC 7932) that is in[0..length) whole into out[0..capacity):
+ * WBITS 10 to 24 (the large-window form, 0010001, refused); empty, metadata (skipped, its fill
+ * bits zero), uncompressed (its fill bits zero) and compressed meta-blocks, with block switches,
+ * NPOSTFIX and NDIRECT, the literal context modes, both context maps (run-length zeros, the
+ * inverse move-to-front) and every prefix code form (simple: 1 to 4 distinct symbols within the
+ * alphabet; complex: a complete code, or one symbol); commands to MLEN exactly; distances from
+ * the ring of the last four (short codes resolving to 0 or less refused); past min(window,
+ * output so far) a static dictionary word (Appendix A) under its 121 transforms (Appendix B);
+ * the last meta-block's unused bits zero, and no octet after the stream. Returns the octets
+ * written; -1 for a stream that does not read, ends early or has octets after its end; -2 when
+ * its output would pass capacity (nothing is written past out + capacity: RFC 8879 5's bound);
+ * -3 when a meta-block's prefix codes and context maps need more than the 56 KiB of working
+ * memory kept on the stack (they can need ~800 KiB: 256 trees of each kind; RFC 8879 7 asks
+ * decompression to bound its memory, and an encoder compressing a certificate uses a handful of
+ * codes). out[returned..capacity) may be overwritten. About 60 KiB of stack. out may be NULL
+ * with a capacity of 0, in with a length of 0. */
+int64_t httpasm_brotli_decompress(uint8_t *out, size_t capacity, const uint8_t *in, size_t length);
+
+/* Compresses in[0..length) into a Brotli stream in out[0..capacity): the smallest window that
+ * holds the input (WBITS 10 to 24), then one compressed meta-block - one block type of each
+ * category, NPOSTFIX 0, NDIRECT 0, one literal and one distance code, an LZ77 parse over an 8 KiB
+ * window using the ring of last distances - or, when that is not smaller or the input passes one
+ * meta-block's 2^24 octets, uncompressed meta-blocks. No static dictionary word is referenced and
+ * no literal context is used, so the stream's meta-blocks stay valid after octets the TLS layer
+ * frames before them. Returns the stream's octets, or -2 when capacity cannot hold it (out's
+ * octets then unspecified); a capacity of httpasm_brotli_compress_bound(length) always suffices.
+ * Deterministic. About 39 KiB of stack. in may be NULL with a length of 0. */
+int64_t httpasm_brotli_compress(uint8_t *out, size_t capacity, const uint8_t *in, size_t length);
+
+/* The most octets httpasm_brotli_compress writes for length octets of input: its uncompressed
+ * form's, length + 1 + 4 per meta-block of 2^24 octets (one at least), which it never passes
+ * (the compressed form goes only when it is smaller). SIZE_MAX when that would pass it. */
+size_t httpasm_brotli_compress_bound(size_t length);
+
+/* XXH64 (Collet's xxHash, 64-bit) of p[0..n) with seed: a Zstandard frame's Content_Checksum is
+ * its low 32 bits with seed 0 (RFC 8878 3.1.1). Scalar (four 64-bit lanes); not a cryptographic
+ * hash. p may be NULL when n is 0. */
+uint64_t httpasm_xxh64(const uint8_t *p, size_t n, uint64_t seed);
+
+/* Decompresses the Zstandard frames (RFC 8878) that are in[0..length) whole into
+ * out[0..capacity): frames back to back (one at least), skippable frames (0x184D2A50-5F)
+ * skipped. Refused, where the RFC or zstd 1.5.7's ZSTD_decompress refuses: a descriptor's
+ * reserved bit; a windowLog past 31; a Dictionary_ID other than 0 (no dictionary is defined for
+ * RFC 8879); a Frame_Content_Size other than the output; a Reserved block; any block past
+ * Block_Maximum_Size = min(Window_Size, 128 KiB) - raw, RLE (its count), compressed (its size and
+ * its output); literals that do not read (four Huffman streams need 6 literals, a jump table and
+ * an octet each; Huffman weights 12 at most, the implied last one a power of two, rank 1 even and
+ * 2 at least; FSE-coded weights of accuracy 6 at most, 255 at most; a treeless block with no
+ * earlier tree in the frame); sequences that do not read (FSE descriptions of accuracy 9, 8 and 9
+ * at most for literal lengths, offsets and match lengths, symbols within 35, 31 and 52; an RLE
+ * symbol past those; Repeat with no earlier block of sequences in the frame; the modes' reserved
+ * bits; octets after a count of 0); a bitstream not read to its first bit exactly (the last
+ * sequence's state update is not read); a sequence's literals past those decoded, its offset
+ * before the frame's output (a repeat offset resolving to 0 included); a checksum (XXH64's low
+ * 32 bits) that differs. Where zstd 1.5.7 is laxer than the RFC, the RFC holds here: its one-shot
+ * mode lets raw and RLE blocks pass Block_Maximum_Size, its FSE description reader can wrap at
+ * its buffer's end, and it reads an empty input as 0 octets. Returns the octets written; -1 for
+ * input that does not read, ends early or has octets after its last frame; -2 when its output
+ * would pass capacity (nothing is written past out + capacity: RFC 8879 5's bound).
+ * out[returned..capacity) may hold scratch (a block's literals are decoded into the buffer's
+ * tail). in and out must not overlap. About 21 KiB of stack. out may be NULL with a capacity of
+ * 0 (then any frame with content is -2), in must not be NULL with a length past 0. */
+int64_t httpasm_zstd_decompress(uint8_t *out, size_t capacity, const uint8_t *in, size_t length);
+
+/* Compresses in[0..length) into one Zstandard frame in out[0..capacity): its Frame_Content_Size
+ * given, a single segment up to 2^27 octets (else a 16 KiB window), no checksum, no dictionary.
+ * Blocks of 16 KiB of input at most, each the smallest of an RLE block (extended while its octet
+ * repeats), a compressed block (an LZ77 parse over a 16 KiB window choosing matches by gain - 4 x
+ * the length less the offset's bits, the decoder's three repeat offsets first - with one step of
+ * lazy matching; literals raw, RLE or Huffman-coded in one or four streams; each sequence table
+ * predefined, RLE or FSE-described, the cheapest by estimate) and a raw block (joined to a raw
+ * block before it while they fit 128 KiB). A compressed block never references a table or tree
+ * of an earlier block, so blocks stay valid after a raw block the TLS layer frames before them.
+ * Returns the frame's octets, or -2 when capacity cannot hold it (out's octets then
+ * unspecified); a capacity of httpasm_zstd_compress_bound(length) always suffices.
+ * Deterministic. About 85 KiB of stack. in may be NULL with a length of 0. */
+int64_t httpasm_zstd_compress(uint8_t *out, size_t capacity, const uint8_t *in, size_t length);
+
+/* The most octets httpasm_zstd_compress writes for length octets of input: length + 14 (the
+ * frame header at most) + 3 per block, a block sent no larger than its raw form and covering
+ * 6,144 octets of input at least but the last (it ends at 16 KiB, or when its 2,048 sequences -
+ * each a match of 3 octets or more - run out; one block at least). Footgun: not 3 per 16 KiB -
+ * a block of short matches can end at 6 KiB. SIZE_MAX when the sum would pass it. */
+size_t httpasm_zstd_compress_bound(size_t length);
 
 /* ------------------------------------------------------------------------------------------
  * Field rules (RFC 9110 sections 5.1, 5.5, 5.6.2)

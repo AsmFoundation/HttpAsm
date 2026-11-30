@@ -47,7 +47,12 @@
 # Linux side into the tools directory - GOTOOLCHAIN=go1.24.4 makes any Go 1.21 or later fetch that
 # release and check it against Go's checksum database - and named in HTTPASM_ECHPEER with
 # HTTPASM_REQUIRE_ECHPEER=1 (TlsEchInteropTests then fails instead of skipping); Go must be on the
-# Linux side (PATH, or a runner's toolcache). Docker's image has no Go: its run skips them.
+# Linux side (PATH, or a runner's toolcache). Docker's image has no Go: its run skips them. The
+# certificate compression peer (4g: OpenSSL 3.5.9 with zlib, Brotli and zstd linked in, from
+# tests/tools.sh's pinned archives) is built likewise by tests/interop/openssl/build.sh (once: its
+# work dir, ~/.cache/httpasm/openssl-3.5.9, is reused while the archives' hashes match) and named
+# in HTTPASM_OPENSSL35 with HTTPASM_REQUIRE_OPENSSL35=1 (TlsCompressionInteropTests); docker's run
+# skips it too.
 #
 # Exit status: 0 when every run passes, else the first failing run's (3: a docker run, which
 # cannot run step 2).
@@ -104,6 +109,10 @@ if [ "$runner" != docker ]; then
   on_linux "cd '$(lpath "$here/tests/interop/echpeer")' && go=\$(command -v go || ls -d /opt/hostedtoolcache/go/*/x64/bin/go /usr/local/go/bin/go 2>/dev/null | sort -V | tail -1) && [ -n \"\$go\" ] && GOTOOLCHAIN=go1.24.4 CGO_ENABLED=0 \"\$go\" build -trimpath -o '$(lpath "$tools")/echpeer' ." \
     || { echo "run-linux.sh: the ECH interop peer did not build: Go 1.21 or later must be on the Linux side" >&2; exit 2; }
   echpeer_env="HTTPASM_ECHPEER='$(lpath "$tools")/echpeer' HTTPASM_REQUIRE_ECHPEER=1"
+  # (4g) OpenSSL 3.5.9, the certificate compression peer: its path is the build's last line
+  openssl35="$(on_linux "bash '$(lpath "$here/tests/interop/openssl/build.sh")'" | tail -1)" \
+    || { echo "run-linux.sh: OpenSSL 3.5.9 did not build (tests/interop/openssl/build.sh)" >&2; exit 2; }
+  echpeer_env="$echpeer_env HTTPASM_OPENSSL35='$openssl35' HTTPASM_REQUIRE_OPENSSL35=1"
 fi
 
 # A coverage run (tests/coverage/run.sh) names the directory its processes write their markers

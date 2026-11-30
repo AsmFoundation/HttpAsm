@@ -85,7 +85,15 @@ family, next to [KvAsm](https://github.com/AsmFoundation/KvAsm) and
 >   inner hello sealed to the server's key - or send GREASE - with `httpasm_tls13_ech` saying how
 >   it went; against Go's crypto/tls both ways. **A rejected client fails with ech_required and
 >   holds the server's retry configs: trust them only after checking that server's certificate
->   for the config's public_name.**
+>   for the config's public_name.** And certificate compression (RFC 8879), both roles: a
+>   configuration's `compression` names the algorithms - zlib, Brotli, Zstandard, each with an
+>   encoder and a decoder of the library's own (`httpasm_*_compress` / `_decompress` /
+>   `_compress_bound`), each decoder held by a differential fuzzer to its reference library -
+>   its Certificate is precompressed in each at init and the smallest one a peer lists goes in its
+>   place, and a peer's is decoded into exactly the length it announces (`httpasm_tls13_compression`
+>   says what went); against OpenSSL 3.5 both ways, client certificates included. **Decoding a
+>   Brotli certificate takes about 60 KiB of stack inside `httpasm_tls13_receive`, and a
+>   configuration's init about 88 KiB with every encoder.**
 >
 > [docs/DESIGN.md](docs/DESIGN.md) holds the decisions, the architecture and the milestones;
 > [benchmarks/](benchmarks/README.md) holds the measurements.

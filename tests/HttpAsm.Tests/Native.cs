@@ -29,6 +29,15 @@ internal static unsafe partial class Native
     /// <summary>mmap's MAP_PRIVATE | MAP_ANONYMOUS on Linux x64.</summary>
     internal const int MapPrivateAnonymous = 0x02 | 0x20;
 
+    /// <summary>mmap's PROT_READ: an anonymous mapping read before any write reads the kernel's
+    /// shared zero page, so even gigabytes of it cost no memory (ZstdTests.CompressesPast4GiB).</summary>
+    internal const int ProtRead = 0x1;
+
+    /// <summary>mmap's MAP_NORESERVE on Linux x64: no swap reserved and no commit charge, so a
+    /// mapping larger than the machine's memory is granted under the default overcommit
+    /// heuristic (pages are only charged when written).</summary>
+    internal const int MapNoReserve = 0x4000;
+
     /// <summary>uint32_t httpasm_abi_version(void).</summary>
     /// <returns>The loaded library's ABI version; 0 before the first release.</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_abi_version")]
@@ -1398,6 +1407,117 @@ internal static unsafe partial class Native
     /// <returns>0, or -1 (an unknown kem, a key out of range).</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_hpke_public_key")]
     internal static partial int HpkePublicKey(uint kem, byte* privateKey, byte* publicKey);
+
+    /// <summary>uint32_t httpasm_adler32(adler, p, n) (4g): the Adler-32 of p[0..n) continued from
+    /// adler (1 for a new one).</summary>
+    /// <param name="adler">The checksum so far.</param>
+    /// <param name="p">The octets (NULL with n 0).</param>
+    /// <param name="n">Their count.</param>
+    /// <returns>The checksum after them.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_adler32")]
+    internal static partial uint Adler32(uint adler, byte* p, nuint n);
+
+    /// <summary>int64_t httpasm_zlib_decompress(out, capacity, in, length) (4g): a ZLIB stream
+    /// whole into out.</summary>
+    /// <param name="output">Where the octets go (NULL with capacity 0).</param>
+    /// <param name="capacity">Its octets: the most written.</param>
+    /// <param name="input">The stream (NULL with length 0).</param>
+    /// <param name="length">Its octets: all of them the stream.</param>
+    /// <returns>The octets written; -1 for a stream that does not read (or octets after it), -2 for
+    /// output past capacity.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_zlib_decompress")]
+    internal static partial long ZlibDecompress(byte* output, nuint capacity, byte* input, nuint length);
+
+    /// <summary>int64_t httpasm_zlib_compress(out, capacity, in, length) (4g): a ZLIB stream of
+    /// in.</summary>
+    /// <param name="output">Where the stream goes.</param>
+    /// <param name="capacity">Its octets.</param>
+    /// <param name="input">The octets (NULL with length 0).</param>
+    /// <param name="length">Their count.</param>
+    /// <returns>The stream's octets, or -2 when capacity cannot hold it.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_zlib_compress")]
+    internal static partial long ZlibCompress(byte* output, nuint capacity, byte* input, nuint length);
+
+    /// <summary>int64_t httpasm_brotli_decompress(out, capacity, in, length) (4g): a Brotli stream
+    /// (RFC 7932) whole into out.</summary>
+    /// <param name="output">Where the octets go (NULL with capacity 0).</param>
+    /// <param name="capacity">Its octets: the most written.</param>
+    /// <param name="input">The stream (NULL with length 0).</param>
+    /// <param name="length">Its octets: all of them the stream.</param>
+    /// <returns>The octets written; -1 for a stream that does not read (or octets after it), -2 for
+    /// output past capacity, -3 for codes needing more than the decoder's 56 KiB arena.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_brotli_decompress")]
+    internal static partial long BrotliDecompress(byte* output, nuint capacity, byte* input, nuint length);
+
+    /// <summary>int64_t httpasm_brotli_compress(out, capacity, in, length) (4g): a Brotli stream of
+    /// in.</summary>
+    /// <param name="output">Where the stream goes.</param>
+    /// <param name="capacity">Its octets.</param>
+    /// <param name="input">The octets (NULL with length 0).</param>
+    /// <param name="length">Their count.</param>
+    /// <returns>The stream's octets, or -2 when capacity cannot hold it.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_brotli_compress")]
+    internal static partial long BrotliCompress(byte* output, nuint capacity, byte* input, nuint length);
+
+    /// <summary>uint64_t httpasm_xxh64(p, n, seed) (4g): XXH64, Zstandard's content checksum's
+    /// hash.</summary>
+    /// <param name="p">The octets (NULL with n 0).</param>
+    /// <param name="n">Their count.</param>
+    /// <param name="seed">The seed (0 for Zstandard).</param>
+    /// <returns>The 64-bit hash.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_xxh64")]
+    internal static partial ulong Xxh64(byte* p, nuint n, ulong seed);
+
+    /// <summary>int64_t httpasm_zstd_decompress(out, capacity, in, length) (4g): Zstandard frames
+    /// (RFC 8878) whole into out.</summary>
+    /// <param name="output">Where the octets go (NULL with capacity 0).</param>
+    /// <param name="capacity">Its octets: the most written (the rest may hold scratch).</param>
+    /// <param name="input">The frames (NULL with length 0); never overlapping output.</param>
+    /// <param name="length">Their octets: all of them frames.</param>
+    /// <returns>The octets written; -1 for frames that do not read (or octets after them), -2 for
+    /// output past capacity.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_zstd_decompress")]
+    internal static partial long ZstdDecompress(byte* output, nuint capacity, byte* input, nuint length);
+
+    /// <summary>int64_t httpasm_zstd_compress(out, capacity, in, length) (4g): one Zstandard frame
+    /// of in.</summary>
+    /// <param name="output">Where the frame goes.</param>
+    /// <param name="capacity">Its octets.</param>
+    /// <param name="input">The octets (NULL with length 0).</param>
+    /// <param name="length">Their count.</param>
+    /// <returns>The frame's octets, or -2 when capacity cannot hold it.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_zstd_compress")]
+    internal static partial long ZstdCompress(byte* output, nuint capacity, byte* input, nuint length);
+
+    /// <summary>size_t httpasm_zlib_compress_bound(length) (4g): the most octets
+    /// httpasm_zlib_compress writes for length octets of input.</summary>
+    /// <param name="length">The input's octets.</param>
+    /// <returns>The bound (SIZE_MAX when it would pass it).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_zlib_compress_bound")]
+    internal static partial nuint ZlibCompressBound(nuint length);
+
+    /// <summary>size_t httpasm_brotli_compress_bound(length) (4g): the most octets
+    /// httpasm_brotli_compress writes.</summary>
+    /// <param name="length">The input's octets.</param>
+    /// <returns>The bound (SIZE_MAX when it would pass it).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_brotli_compress_bound")]
+    internal static partial nuint BrotliCompressBound(nuint length);
+
+    /// <summary>size_t httpasm_zstd_compress_bound(length) (4g): the most octets
+    /// httpasm_zstd_compress writes.</summary>
+    /// <param name="length">The input's octets.</param>
+    /// <returns>The bound (SIZE_MAX when it would pass it).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_zstd_compress_bound")]
+    internal static partial nuint ZstdCompressBound(nuint length);
+
+    /// <summary>uint32_t httpasm_tls13_compression(connection, &amp;sent, &amp;received) (4g, RFC
+    /// 8879): the algorithms our last Certificate and the peer's went in.</summary>
+    /// <param name="connection">The connection.</param>
+    /// <param name="sent">Receives ours (0: none, or uncompressed); may be null.</param>
+    /// <param name="received">Receives the peer's (0: none, or uncompressed); may be null.</param>
+    /// <returns>HTTPASM_TLS_COMPRESS_* of the peer's compress_certificate (0: none).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_tls13_compression")]
+    internal static partial uint Tls13Compression(TlsConnection* connection, uint* sent, uint* received);
 
     /// <summary>int64_t httpasm_tls_ech_config_make(out, capacity, params) (4f5): an ECHConfig.</summary>
     /// <param name="output">Where it goes.</param>

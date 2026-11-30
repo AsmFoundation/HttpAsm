@@ -1429,7 +1429,7 @@ internal static class TlsExtension
 }
 
 /// <summary>
-/// httpasm_tls13_server_config (httpasm.h): a TLS 1.3 server's settings, 320 octets, shared by its
+/// httpasm_tls13_server_config (httpasm.h): a TLS 1.3 server's settings, 352 octets, shared by its
 /// connections. The test fills the "in" fields (the key, the random source, the lists, the flags,
 /// max_message, and for resumption the clock, the ticket keys or store, the replay filter and the
 /// ticket counts) and httpasm_tls13_server_config_init fills the rest; the structure must stay
@@ -1558,8 +1558,10 @@ internal unsafe struct TlsServerConfig
     /// <summary>In: their octets.</summary>
     public uint AlpnLength;
 
-    /// <summary>Unused.</summary>
-    public uint Reserved3;
+    /// <summary>In (4g, RFC 8879): <see cref="TlsEngine.CompressZlib"/> and its siblings - the
+    /// Certificate message(s) precompressed in each at init, sent compressed to a client listing
+    /// one, and a client's taken compressed; 0: none.</summary>
+    public uint Compression;
 
     /// <summary>In (4f3): the credential's private key, with <see cref="Dc"/> (init checks it
     /// is the credential's key's half and makes its scheme).</summary>
@@ -1584,12 +1586,21 @@ internal unsafe struct TlsServerConfig
     /// <summary>In: its octets.</summary>
     public ulong EchRetryLength;
 
+    /// <summary>Out (4g): the first CompressedCertificate message init made, in the buffer after
+    /// the Certificate message(s); the others follow in <see cref="CompressedLengths"/>' order;
+    /// null: none.</summary>
+    public byte* Compressed;
+
+    /// <summary>Out: each message's octets, [variant * 3 + algorithm - 1] (variant 0 the
+    /// Certificate message's, 1 the credential's); 0: not made.</summary>
+    public fixed uint CompressedLengths[6];
+
     /// <summary>Zero (init refuses other values).</summary>
     public ulong Reserved4;
 }
 
 /// <summary>
-/// httpasm_tls13_client_config (httpasm.h): a TLS 1.3 client's settings, 320 octets, laid out as
+/// httpasm_tls13_client_config (httpasm.h): a TLS 1.3 client's settings, 352 octets, laid out as
 /// <see cref="TlsServerConfig"/> for every field both have (the library asserts the offsets,
 /// the clock's included). The caller fills the "in" fields and httpasm_tls13_client_config_init
 /// fills the rest; like the server's, it must stay where it was initialized while connections
@@ -1693,8 +1704,10 @@ internal unsafe struct TlsClientConfig
     /// <summary>In: their octets.</summary>
     public uint AlpnLength;
 
-    /// <summary>Unused.</summary>
-    public uint Reserved3;
+    /// <summary>In (4g): the compression algorithms offered in our ClientHello (the server's
+    /// Certificate taken compressed) and, with a key, ours precompressed for a request listing
+    /// one; 0: none.</summary>
+    public uint Compression;
 
     /// <summary>In (4f3): our credential's private key, with <see cref="Dc"/>.</summary>
     public PrivateKey* DcKey;
@@ -1707,6 +1720,13 @@ internal unsafe struct TlsClientConfig
 
     /// <summary>Zero (the server's ECH keys' place; init refuses other values).</summary>
     public fixed ulong Reserved5[4];
+
+    /// <summary>Out (4g): our CompressedCertificate messages, as the server configuration's;
+    /// null: none.</summary>
+    public byte* Compressed;
+
+    /// <summary>Out: their octets.</summary>
+    public fixed uint CompressedLengths[6];
 
     /// <summary>Zero (init refuses other values).</summary>
     public ulong Reserved4;
@@ -2281,6 +2301,26 @@ internal static class TlsEngine
 
     /// <summary>HTTPASM_TLS_EVENT_EARLY_REJECTED: CONNECTED's flag, 0-RTT offered and rejected.</summary>
     public const uint EventEarlyRejected = 8;
+
+    /// <summary>HTTPASM_TLS_COMPRESSED_CERTIFICATE (RFC 8879 4): the handshake message a
+    /// compressed Certificate travels in.</summary>
+    public const byte CompressedCertificate = 25;
+
+    /// <summary>HTTPASM_TLS_COMPRESS_ZLIB (4g): a configuration's compression bit for zlib (1).</summary>
+    public const uint CompressZlib = 1 << 1;
+
+    /// <summary>HTTPASM_TLS_COMPRESS_BROTLI: brotli (2).</summary>
+    public const uint CompressBrotli = 1 << 2;
+
+    /// <summary>HTTPASM_TLS_COMPRESS_ZSTD: zstd (3).</summary>
+    public const uint CompressZstd = 1 << 3;
+
+    /// <summary>HTTPASM_TLS_COMPRESS_ALL: the three.</summary>
+    public const uint CompressAll = CompressZlib | CompressBrotli | CompressZstd;
+
+    /// <summary>HTTPASM_TLS_COMPRESSED_HEAD: a CompressedCertificate's octets before its data
+    /// (the header, the algorithm, uncompressed_length, the data's length).</summary>
+    public const int CompressedHead = 12;
 
     /// <summary>The SignatureSchemes by their bit in httpasm_tls13_server_config.schemes, in bit
     /// order (rsa_pss_rsae_sha256 .. ed448).</summary>

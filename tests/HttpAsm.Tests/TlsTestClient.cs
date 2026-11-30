@@ -448,6 +448,18 @@ internal sealed class TlsTestClient : IDisposable
     /// <summary>The server's leaf certificate.</summary>
     public byte[] Certificate { get; private set; } = [];
 
+    /// <summary>The server's Certificate message, whole (4g: a CompressedCertificate's decoded
+    /// one, type 11, as the reference read it).</summary>
+    public byte[] CertificateMessage { get; private set; } = [];
+
+    /// <summary>(4g) The algorithm the server's Certificate came compressed in (0: it came as it is).</summary>
+    public int CertificateAlgorithm { get; private set; }
+
+    /// <summary>(4g) Turns our Certificate message (its header included) into what goes in its
+    /// place - a CompressedCertificate made by the reference, or a broken one - for the handshake's
+    /// answer and a post-handshake one alike; the transcript takes what went. Null: as it is.</summary>
+    public Func<byte[], byte[]>? CompressAnswer { get; set; }
+
     /// <summary>Whether the server's Finished verified.</summary>
     public bool ServerFinished { get; private set; }
 
@@ -1091,6 +1103,23 @@ internal sealed class TlsTestClient : IDisposable
                     int at = 4 + body[0];
                     int n = (body[at] << 16) | (body[at + 1] << 8) | body[at + 2];
                     Certificate = body[(at + 3)..(at + 3 + n)];
+                    CertificateMessage = message;
+                    messages.Add(message);
+                    break;
+                }
+
+            case TlsEngine.CompressedCertificate:
+                {
+                    // (4g, RFC 8879 4) decoded by the reference libraries (CertificateCompression),
+                    // read as the Certificate it stands for; the transcript takes the message as it
+                    // came, which the server's CertificateVerify and Finished then prove it hashed
+                    (int algorithm, byte[] certificate) = CertificateCompression.Read(message);
+                    byte[] decoded = certificate[4..];
+                    int at = 4 + decoded[0];
+                    int n = (decoded[at] << 16) | (decoded[at + 1] << 8) | decoded[at + 2];
+                    Certificate = decoded[(at + 3)..(at + 3 + n)];
+                    CertificateMessage = certificate;
+                    CertificateAlgorithm = algorithm;
                     messages.Add(message);
                     break;
                 }
@@ -1307,6 +1336,7 @@ internal sealed class TlsTestClient : IDisposable
             IReadOnlyList<byte[]> chain = ClientChain ?? [];
             byte[] entries = [.. chain.SelectMany((c, i) => (byte[])[.. U24(c.Length), .. c, .. V16(i == 0 && LeafExtensions is { } e ? e : [])])];
             byte[] certificate = Message(11, [.. V8(context), .. U24(entries.Length), .. entries]);
+            certificate = CompressAnswer?.Invoke(certificate) ?? certificate;     // (4g: what goes)
             messages.Add(certificate);
             records.AddRange(Seal(22, certificate));
             if ((chain.Count > 0 && !OmitCertificateVerify) || VerifyEmpty)
@@ -1379,6 +1409,7 @@ internal sealed class TlsTestClient : IDisposable
         IReadOnlyList<byte[]> chain = ClientChain ?? [];
         byte[] entries = [.. chain.SelectMany((c, i) => (byte[])[.. U24(c.Length), .. c, .. V16(i == 0 && LeafExtensions is { } e ? e : [])])];
         byte[] certificate = Message(11, [.. V8(AnswerContext ?? PostRequestContext!), .. U24(entries.Length), .. entries]);
+        certificate = CompressAnswer?.Invoke(certificate) ?? certificate;         // (4g: what goes)
         exchange.Add(certificate);
         records.AddRange(Seal(22, certificate));
         if ((chain.Count > 0 && !OmitCertificateVerify) || VerifyEmpty)

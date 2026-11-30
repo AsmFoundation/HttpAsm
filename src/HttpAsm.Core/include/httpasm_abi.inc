@@ -805,6 +805,7 @@ HTTPASM_TLS_CERTIFICATE_REQUEST equ 13
 HTTPASM_TLS_CERTIFICATE_VERIFY  equ 15
 HTTPASM_TLS_FINISHED            equ 20
 HTTPASM_TLS_KEY_UPDATE          equ 24
+HTTPASM_TLS_COMPRESSED_CERTIFICATE equ 25   ; (4g, RFC 8879 4) a Certificate compressed
 HTTPASM_TLS_MESSAGE_HASH        equ 254
 
 HTTPASM_TLS_IN_CH       equ 1       ; ClientHello
@@ -1080,8 +1081,22 @@ HTTPASM_TLS_REPLAY_TOLERANCE_MAX equ 86400000   ; a day, in milliseconds
 
 HTTPASM_TLS_MESSAGE_DEFAULT     equ 16384   ; the largest handshake message gathered by default
 
+; Certificate compression (4g, RFC 8879): a configuration's .compression, one bit per
+; CertificateCompressionAlgorithm (bit = 1 << the algorithm's code point), and the messages
+; init precompresses (.compressed_lengths' order: variant, then algorithm)
+HTTPASM_TLS_COMPRESS_ZLIB       equ 1 << 1  ; zlib (1): RFC 1950
+HTTPASM_TLS_COMPRESS_BROTLI     equ 1 << 2  ; brotli (2): RFC 7932
+HTTPASM_TLS_COMPRESS_ZSTD       equ 1 << 3  ; zstd (3): RFC 8878
+HTTPASM_TLS_COMPRESS_ALL        equ HTTPASM_TLS_COMPRESS_ZLIB | HTTPASM_TLS_COMPRESS_BROTLI | HTTPASM_TLS_COMPRESS_ZSTD
+HTTPASM_TLS_COMPRESSED_MESSAGES equ 6       ; two variants (the Certificate message, the
+                                            ; credential's: 4f3) x three algorithms
+HTTPASM_TLS_COMPRESSED_HEAD     equ 12      ; a CompressedCertificate's octets before the
+                                            ; compressed data: the message's header (4),
+                                            ; algorithm (2), uncompressed_length (3), the data's
+                                            ; uint24 length (3)
+
 ; httpasm_tls13_server_config: a server's settings, shared by its connections and read-only while
-; they run (320 octets, struct size id 31). The caller fills the "in" fields and calls
+; they run (352 octets, struct size id 31). The caller fills the "in" fields and calls
 ; httpasm_tls13_server_config_init, which fills the rest.
 struc httpasm_tls13_server_config
     .key:               resq 1      ; in: the private key (httpasm_private_key_load), kept by pointer
@@ -1134,7 +1149,10 @@ struc httpasm_tls13_server_config
                                     ; (each name its length octet, then its octets), our order of
                                     ; preference; kept by pointer; 0: none offered or chosen
     .alpn_length:       resd 1      ; in: its octets (0: none; 2 to 65,535)
-    .reserved3:         resd 1
+    .compression:       resd 1      ; in (4g, RFC 8879): HTTPASM_TLS_COMPRESS_* - the algorithms
+                                    ; our Certificate is precompressed in (at init) and sent in to
+                                    ; a peer that lists one, and in which a peer's is taken
+                                    ; (offered in our ClientHello / CertificateRequests); 0: none
     ; the delegated credential's key and what init works out of it (4f3; both roles here)
     .dc_key:            resq 1      ; in: the credential's private key (its key's half), with .dc
     .dc_expiry:         resq 1      ; out: when the credential expires, seconds since 1970 (the
@@ -1147,15 +1165,24 @@ struc httpasm_tls13_server_config
     .ech_retry:         resq 1      ; in: the ECHConfigList sent as retry_configs when ECH is not
                                     ; accepted (required with keys: 7.1's MUST)
     .ech_retry_length:  resq 1      ; in: its octets (6 to HTTPASM_TLS_ECH_RETRY_MAX)
+    ; certificate compression (4g, RFC 8879): what init precompressed (both roles here)
+    .compressed:        resq 1      ; out: the first CompressedCertificate message, in the caller's
+                                    ; buffer after the Certificate message(s); the others follow it
+                                    ; in .compressed_lengths' order; 0: none made
+    .compressed_lengths: resd HTTPASM_TLS_COMPRESSED_MESSAGES   ; out: each message's octets, header
+                                    ; included, [variant * 3 + algorithm - 1] (variant 0: the
+                                    ; Certificate message's; 1: the credential's, 4f3); 0: not
+                                    ; made (the algorithm not enabled, no such variant, or not
+                                    ; smaller than the message it compresses)
     .reserved4:         resq 1      ; zero
 endstruc
 
 ; httpasm_tls13_client_config: a client's settings, shared by its connections and read-only while
-; they run (320 octets, struct size id 34). Every field up to .memory sits where the server
+; they run (352 octets, struct size id 34). Every field up to .memory sits where the server
 ; configuration's does and means the same for a client (the engine's shared routines read
 ; either: the random source, the key, the lists, max_message, the Certificate message, the sizes;
-; tls/config.asm asserts the offsets), and so do the clock, the key log and the protocols;
-; .share_count takes the server's .sni.
+; tls/config.asm asserts the offsets), and so do the clock, the key log, the protocols and
+; certificate compression (4g); .share_count takes the server's .sni.
 struc httpasm_tls13_client_config
     .key:               resq 1      ; in: our key for client authentication, or 0 (a request is
                                     ; then declined: an empty Certificate, 4.5.1-3#2)
@@ -1196,12 +1223,16 @@ struc httpasm_tls13_client_config
                                     ; order), kept by pointer; 0: none
     .alpn_length:       resd 1      ; in: its octets (0: none; 2 to 65,535, and a ClientHello that
                                     ; still fits one record: init's check)
-    .reserved3:         resd 1
+    .compression:       resd 1      ; in (4g): HTTPASM_TLS_COMPRESS_* (the server configuration's
+                                    ; says what; offered in our ClientHello)
     .dc_key:            resq 1      ; in: our credential's private key, with .dc (4f3)
     .dc_expiry:         resq 1      ; out: its expiry (seconds since 1970); 0 without one
     .dc_schemes:        resq 1      ; out: its dc_cert_verify_algorithm and algorithm (as the
                                     ; server configuration's)
     .reserved5:         resq 4      ; zero (the server's ECH keys' place)
+    .compressed:        resq 1      ; out (4g): our CompressedCertificate messages (a key and a
+                                    ; chain given), as the server configuration's; 0: none
+    .compressed_lengths: resd HTTPASM_TLS_COMPRESSED_MESSAGES   ; out: their octets
     .reserved4:         resq 1      ; zero
 endstruc
 
@@ -1373,7 +1404,8 @@ struc httpasm_tls13_connection
                                     ; resumption_count), with TF_TICKET_REQUEST
     .early_suite:       resw 1      ; a client's: its session's suite (its early data's)
     .resumed_flags:     resb 1      ; HTTPASM_TLS_TICKET_* of the PSK taken (a server) or the session (a client)
-    .reserved4:         resb 1
+    .peer_compress:     resb 1      ; (4g) HTTPASM_TLS_COMPRESS_* of the peer's compress_certificate:
+                                    ; a server's, the hello's; a client's, the last request's (0: none)
     ; a client's tickets of one record (a TICKET event: httpasm_tls13_session_save reads them
     ; until the next call; a server may put several NewSessionTickets in one record)
     .ticket_received:   resq 1      ; when their record came (our clock, ms: their ages' start)
@@ -1398,7 +1430,10 @@ struc httpasm_tls13_connection
     .ech_state:         resb 1      ; httpasm_tls13_ech's answer + 1: 0 undecided, then 1 + NONE,
                                     ; ACCEPTED or REJECTED (a server's at the hello, a client's at
                                     ; the server's first answer)
-    .reserved6:         resw 1
+    ; certificate compression (4g): what httpasm_tls13_compression reports
+    .compress_sent:     resb 1      ; the CertificateCompressionAlgorithm of our last Certificate
+                                    ; (0: none sent, or sent uncompressed)
+    .compress_received: resb 1      ; the peer's last one's (0: none came, or it came uncompressed)
 endstruc
 
 ; -----------------------------------------------------------------------------

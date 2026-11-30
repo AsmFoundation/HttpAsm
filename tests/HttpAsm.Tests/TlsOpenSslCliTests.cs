@@ -114,16 +114,24 @@ public sealed class TlsOpenSslCliTests
     /// or null: no tickets.</param>
     /// <param name="seen">Collects every record the server took (on the pump's thread; read it
     /// after the run), or null.</param>
+    /// <param name="openssl">The openssl binary: the PATH's (3.0 in the WSL image), or (4g)
+    /// tests/interop/openssl/build.sh's 3.5.9 with certificate compression.</param>
+    /// <param name="chain">The server's chain (DER, the leaf first: the credential's key is the
+    /// leaf's), or null for the credential's certificate alone.</param>
+    /// <param name="certificateExtra">Octets of the configuration init's buffer past the
+    /// Certificate message's (4g: the compressed messages' room).</param>
     /// <returns>What happened.</returns>
     /// <exception cref="InvalidOperationException">The server pump failed.</exception>
     /// <exception cref="TimeoutException">s_client did not end.</exception>
     internal static SClientRun SClient(TlsInteropTests.Credential credential, string arguments, string[] lines, bool waitBetween = false,
-        uint flags = 0, Action<TlsServerHarness>? inspect = null, ConfigSetter? configure = null, List<TlsServerHarness.Received>? seen = null)
+        uint flags = 0, Action<TlsServerHarness>? inspect = null, ConfigSetter? configure = null, List<TlsServerHarness.Received>? seen = null,
+        string openssl = "openssl", IReadOnlyList<byte[]>? chain = null, int certificateExtra = 0)
     {
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         int port = ((IPEndPoint)listener.LocalEndpoint).Port;
-        using var server = new TlsServerHarness(credential.Key, [credential.Certificate], flags: flags, configure: configure);
+        using var server = new TlsServerHarness(credential.Key, chain ?? [credential.Certificate], flags: flags, configure: configure,
+            certificateExtra: certificateExtra);
         Assert.Equal(0, server.ConfigAnswer);
         var served = new TlsInteropTests.Served();
         using var records = new SemaphoreSlim(0);
@@ -144,7 +152,7 @@ public sealed class TlsOpenSslCliTests
         }) { IsBackground = true };
         pump.Start();
 
-        var start = new ProcessStartInfo("openssl", $"s_client -connect 127.0.0.1:{port} -tls1_3 -brief -servername localhost {arguments}")
+        var start = new ProcessStartInfo(openssl, $"s_client -connect 127.0.0.1:{port} -tls1_3 -brief -servername localhost {arguments}")
         {
             RedirectStandardInput = true,
             RedirectStandardOutput = true,

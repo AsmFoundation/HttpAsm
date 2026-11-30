@@ -174,6 +174,9 @@ TE_REQUEST_SCHEMES  equ 13
 ; tls/delegated.asm's ha_tls_dc_offer: the delegated_credential extension's octets (its header and
 ; a SignatureSchemeList of 8)
 TE_DC_OFFER_LENGTH  equ 22
+; tls/compression.asm's ha_tls_compress_offer (4g): compress_certificate's octets at most (its
+; header, the list's length octet, three algorithms)
+TE_COMPRESS_OFFER_MAX equ 4 + 1 + 6
 
 ; A DelegatedCredential's fields (tls/delegated.asm's ha_tls_dc_read fills them)
 DR_VALID            equ 0       ; valid_time (uint32)

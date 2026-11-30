@@ -12,7 +12,7 @@ namespace HttpAsm.Tests;
 public sealed unsafe class TlsConfigTests
 {
     /// <summary>A loaded private key in native memory, freed (and zeroed) with the object.</summary>
-    private sealed class LoadedKey : IDisposable
+    internal sealed class LoadedKey : IDisposable
     {
         /// <summary>The key.</summary>
         public PrivateKey* Key { get; }
@@ -47,7 +47,7 @@ public sealed unsafe class TlsConfigTests
     /// <summary>Sets a configuration's "in" fields before init (a pointer type cannot be a
     /// generic argument, so not an Action).</summary>
     /// <param name="config">The configuration.</param>
-    private delegate void Setter(TlsServerConfig* config);
+    internal delegate void Setter(TlsServerConfig* config);
 
     /// <summary>Runs init over a configuration set by the test, a buffer of the given size.</summary>
     /// <param name="key">The key (or null).</param>
@@ -57,7 +57,7 @@ public sealed unsafe class TlsConfigTests
     /// <param name="config">The configuration after init.</param>
     /// <param name="message">The buffer's octets after init (the Certificate message).</param>
     /// <returns>init's answer.</returns>
-    private static int Init(PrivateKey* key, IReadOnlyList<byte[]> chain, Setter? set, int capacity, out TlsServerConfig config, out byte[] message)
+    internal static int Init(PrivateKey* key, IReadOnlyList<byte[]> chain, Setter? set, int capacity, out TlsServerConfig config, out byte[] message)
     {
         TlsServerConfig* c = (TlsServerConfig*)NativeMemory.AllocZeroed((nuint)sizeof(TlsServerConfig));
         byte* buffer = (byte*)NativeMemory.AllocZeroed((nuint)Math.Max(1, capacity));
@@ -189,15 +189,18 @@ public sealed unsafe class TlsConfigTests
         Assert.Equal(1ul << 6, config.Schemes);
 
         // output_min, by the file's rule: the flight's plaintext (EncryptedExtensions and a
-        // CertificateRequest with 64 octets of room each - EncryptedExtensions with 4f's ALPN
-        // besides, one name of 255 octets at most and its 7 of framing - the Certificate, a
-        // CertificateVerify of the largest P-256 signature, Finished) at 63-octet records, then
-        // the retry (93), a change_cipher_spec (6), the ServerHello (95 and the largest share:
-        // SecP384r1MLKEM1024's 1665), the reserve (64), a KeyUpdate's record (27), rounded up to
-        // 64; memory adds max_message, rounded to 16
-        long plain = expected.Length + (4 + 2 + 64 + 7 + 255) + (4 + 1 + 2 + 64) + (72 + 8) + (4 + 48);
+        // CertificateRequest with 80 octets of room each - 4g's compress_certificate in a request
+        // among them; EncryptedExtensions with 4f's ALPN besides, one name of 255 octets at most
+        // and its 7 of framing - the Certificate, a CertificateVerify of the largest P-256
+        // signature, Finished) at 63-octet records, then the retry (93), a change_cipher_spec (6),
+        // the ServerHello (95, its pre_shared_key's 6 - 4e: a resumption's ServerHello carries it -
+        // and the largest share: SecP384r1MLKEM1024's 1665), the reserve (64), a KeyUpdate's
+        // record (27), rounded up to 64; memory adds max_message, rounded to 16. (The
+        // pre_shared_key's 6 were left out here until 4g's larger request room moved the sum past
+        // a multiple of 64: the rounding had hidden them.)
+        long plain = expected.Length + (4 + 2 + 80 + 7 + 255) + (4 + 1 + 2 + 80) + (72 + 8) + (4 + 48);
         long records = (plain + 62) / 63;
-        long outputMin = (plain + 22 * records + 1665 + 93 + 6 + 95 + 64 + 27 + 63) & ~63L;
+        long outputMin = (plain + 22 * records + 1665 + 93 + 6 + 95 + 6 + 64 + 27 + 63) & ~63L;
         Assert.Equal((nuint)outputMin, config.OutputMin);
         Assert.Equal((nuint)((outputMin + 16384 + 15) & ~15L), config.Memory);
 

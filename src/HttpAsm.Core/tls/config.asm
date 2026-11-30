@@ -60,17 +60,25 @@ extern ha_tls_kex_client_length
 extern ha_tls_alpn_check                    ; (4f: tls/names.asm)
 extern ha_tls_dc_check                      ; (4f3: tls/delegated.asm)
 extern ha_tls_dc_read
+extern ha_tls_compress_room                 ; (4g: tls/compression.asm)
+extern ha_tls_compress_chain
 
 CF_CERT         equ 0                               ; an httpasm_certificate
 CF_PUBLIC       equ httpasm_certificate_size        ; the leaf's httpasm_public_key
 CF_BUFFER       equ (CF_PUBLIC + httpasm_public_key_size + 15) / 16 * 16   ; the caller's buffer
 CF_CAPACITY     equ CF_BUFFER + 8                   ; its octets
 CF_LENGTH       equ CF_CAPACITY + 8                 ; the Certificate message's octets so far
-CF_FRAME        equ CF_LENGTH + 8 + 8               ; (five pushes + this: rsp 16-aligned)
+CF_ROOM         equ CF_LENGTH + 8                   ; (4g) both messages' octets, while the
+                                                    ; compressed ones' room is measured
+CF_FRAME        equ CF_ROOM + 8                     ; (five pushes + this: rsp 16-aligned)
 
-CF_EXTENSIONS   equ 64                              ; EncryptedExtensions' and CertificateRequest's
-                                                    ; room each (4c4, 4f), ALPN's name besides (a
-                                                    ; ClientHello's 4f extensions are counted whole)
+CF_EXTENSIONS   equ 80                              ; EncryptedExtensions' and CertificateRequest's
+                                                    ; room each (4c4, 4f; 4g's compress_certificate
+                                                    ; in a request: TE_COMPRESS_OFFER_MAX), ALPN's
+                                                    ; name besides (a ClientHello's 4f extensions
+                                                    ; are counted whole)
+    times -(TE_REQUEST_LEGACY_LENGTH + TE_DC_OFFER_LENGTH + TE_COMPRESS_OFFER_MAX > 4 + 1 + 2 + CF_EXTENSIONS) db 0
+                                                    ; (the largest request we make fits its room)
 CF_CONTEXT      equ 255                             ; a post-handshake request's context at most
                                                     ; (certificate_request_context<0..2^8-1>)
 
@@ -123,6 +131,9 @@ CF_SUITES       equ ($ - cf_suites) / 2
     CF_SAME dc_key
     CF_SAME dc_expiry
     CF_SAME dc_schemes
+    CF_SAME compression                             ; (4g: tls/compression.asm reads either
+    CF_SAME compressed                              ; role's algorithms and messages)
+    CF_SAME compressed_lengths
     CF_SAME reserved4
     times -(httpasm_tls13_client_config_size != httpasm_tls13_server_config_size) db 0
 
@@ -145,11 +156,14 @@ section .text
 ;   CREDENTIALS without a clock, or a delegated credential (4f3) that is not one the leaf could
 ;   have delegated to .dc_key (ha_tls_config_dc: a .dc without .dc_length or .dc_key, or with them
 ;   and invalid, expiring at or past the leaf's notAfter, its key not .dc_key's or not making its
-;   scheme); -2 for a certificate that does not parse, one over 2^24 - 1 octets, or a leaf whose
-;   key is not config->key's; -3 when buffer is too small (config->certificate_length then holds
-;   the octets needed: both messages' with a credential). With an SNI callback (4f) a
-;   connection's memory holds the peer-chain span whatever the flags (the configuration it may
-;   switch to can ask for a client certificate). Clobbers the caller-saved registers.
+;   scheme), or a .compression bit RFC 8879 does not define (4g); -2 for a certificate that does
+;   not parse, one over 2^24 - 1 octets, or a leaf whose key is not config->key's; -3 when buffer
+;   is too small (config->certificate_length then holds the octets needed: both messages' with a
+;   credential, and with .compression the room its encoders' bounds ask for the compressed
+;   ones). With an SNI callback (4f) a connection's memory holds the peer-chain span whatever the
+;   flags (the configuration it may switch to can ask for a client certificate). With
+;   .compression (4g) init runs the encoders: about 88 KiB of stack (tests/native/stack.c
+;   measures 89,840 octets). Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 global httpasm_tls13_server_config_init:function (httpasm_tls13_server_config_init.end - httpasm_tls13_server_config_init)
 align 16
@@ -416,10 +430,12 @@ httpasm_tls13_server_config_init:
 ;   the inner hello and 1,024 is what is refused),
 ;   HTTPASM_TLS_CLIENT_DELEGATED_CREDENTIALS without a clock, or a delegated
 ;   credential (4f3: .dc) without a key and chain, or one the leaf could not have delegated to
-;   .dc_key (ha_tls_config_dc); -2 for a certificate that does not parse, one over 2^24 - 1
-;   octets, or a leaf whose key is not config->key's; -3 when buffer is too small
-;   (config->certificate_length then holds the octets needed: both messages' with a credential).
-;   A share_count of 0 becomes 2 (1 with one group). Clobbers the caller-saved registers.
+;   .dc_key (ha_tls_config_dc), or a .compression bit RFC 8879 does not define (4g); -2 for a
+;   certificate that does not parse, one over 2^24 - 1 octets, or a leaf whose key is not
+;   config->key's; -3 when buffer is too small (config->certificate_length then holds the octets
+;   needed: both messages' with a credential, and with .compression the compressed ones' room).
+;   A share_count of 0 becomes 2 (1 with one group). With .compression and a chain (4g) init
+;   runs the encoders: about 88 KiB of stack. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 global httpasm_tls13_client_config_init:function (httpasm_tls13_client_config_init.end - httpasm_tls13_client_config_init)
 align 16
@@ -527,6 +543,10 @@ httpasm_tls13_client_config_init:
     mov     [rbx + httpasm_tls13_client_config.certificate], rax
     mov     [rbx + httpasm_tls13_client_config.certificate_length], rax
     mov     [rbx + httpasm_tls13_client_config.schemes], rax
+    mov     [rbx + httpasm_tls13_client_config.compressed], rax   ; (4g: nothing of ours to
+    mov     [rbx + httpasm_tls13_client_config.compressed_lengths], rax       ; compress; the
+    mov     [rbx + httpasm_tls13_client_config.compressed_lengths + 8], rax   ; algorithms still
+    mov     [rbx + httpasm_tls13_client_config.compressed_lengths + 16], rax  ; take a server's)
 .sized:
     call    .sizes                          ; -> eax = 0, or -1: a hello past one record
     jmp     .done
@@ -581,7 +601,8 @@ httpasm_tls13_client_config_init:
     ; post_handshake_auth (4), psk_key_exchange_modes (6), ticket_request (6), early_data (4),
     ; pre_shared_key with a session's ticket of TE_SESSION_TICKET_MAX and its binder (63 and the
     ; ticket: 4e), 4f's server_name with the longest name (9 + 253), record_size_limit (6) and
-    ; ALPN with the configuration's list (6 + the list, when there is one)
+    ; ALPN with the configuration's list (6 + the list, when there is one), 4f3's
+    ; delegated_credential and 4g's compress_certificate when configured
     mov     eax, [rbx + httpasm_tls13_client_config.suite_count]
     mov     ecx, [rbx + httpasm_tls13_client_config.group_count]
     lea     rax, [rax * 2 + HTTPASM_TLS_RECORD_HEADER + 4 + 2 + 32 + 1 + 32 + 2 + 2 + 2]
@@ -598,6 +619,12 @@ httpasm_tls13_client_config_init:
     jz      .offer_sized
     add     rax, TE_DC_OFFER_LENGTH
 .offer_sized:
+    ; 4g's compress_certificate (tls/compression.asm's ha_tls_compress_offer), when we take a
+    ; server's Certificate compressed
+    cmp     dword [rbx + httpasm_tls13_client_config.compression], 0
+    je      .compress_sized
+    add     rax, TE_COMPRESS_OFFER_MAX
+.compress_sized:
     ; the second hello's shares: one of the largest, or the first's again (a cookie-only retry),
     ; the larger, with the cookie's extension (4 + 2 + TE_COOKIE_MAX); it is larger than the first
     ; hello's whatever its shares
@@ -828,10 +855,11 @@ ha_tls_config_ech:
 ;   or -1 for protocols that are not a ProtocolNameList's contents (a list without a length, a
 ;   length without a list, or ha_tls_alpn_check's refusal), a delegated credential's fields
 ;   apart (4f3: .dc without .dc_length of 1 to HTTPASM_TLS_DC_MAX and .dc_key, or either of
-;   those without .dc), .reserved4 not zero (a later library's field, which this one would not
-;   honor; 4f5's ECH fields precede it: the server's keys, the client's .reserved5, each role's
-;   init checks its own), or in a build assembled with HTTPASM_NO_KEYLOG a key log callback
-;   (tls/keylog.asm). A leaf: clobbers rax, rcx, rdx, rsi.
+;   those without .dc), a .compression bit past HTTPASM_TLS_COMPRESS_ALL (4g: an algorithm RFC
+;   8879 does not define), .reserved4 not zero (a later library's field, which this one would
+;   not honor; 4f5's ECH fields precede it: the server's keys, the client's .reserved5, each
+;   role's init checks its own), or in a build assembled with HTTPASM_NO_KEYLOG a key log
+;   callback (tls/keylog.asm). A leaf: clobbers rax, rcx, rdx, rsi.
 ; -----------------------------------------------------------------------------
 global ha_tls_config_names:function hidden (ha_tls_config_names.end - ha_tls_config_names)
 align 16
@@ -870,6 +898,10 @@ ha_tls_config_names:
     cmp     qword [rbx + httpasm_tls13_server_config.dc_key], 0
     je      .bad
 .reserved_fields:
+    ; 4g: certificate compression's algorithms, the three RFC 8879 defines alone (a bit of a later
+    ; document's would be an algorithm this library would offer and cannot decode)
+    test    dword [rbx + httpasm_tls13_server_config.compression], ~HTTPASM_TLS_COMPRESS_ALL
+    jnz     .bad
     xor     eax, eax
     cmp     qword [rbx + httpasm_tls13_server_config.reserved4], 0
     jne     .bad
@@ -979,11 +1011,16 @@ ha_tls_config_lists:
 ;   delegated credential (4f3: .dc, its fields already checked by ha_tls_config_names) a second
 ;   message right after it, the same but for the leaf's entry, whose extensions carry
 ;   delegated_credential (RFC 9345 4.1.1-5#1: the end-entity's CertificateEntry) - at
-;   .certificate + .certificate_length, .certificate_length + 4 + .dc_length octets -> eax = 0;
-;   -2 for a certificate that does not parse or is over 2^24 - 1 octets, a message body over a
-;   uint24 (the second's included), or a leaf whose key is not the configuration's; -3 when the
-;   buffer is too small for both (config->certificate_length then holds the octets needed, the
-;   buffer untouched). Clobbers the caller-saved registers; rbx kept.
+;   .certificate + .certificate_length, .certificate_length + 4 + .dc_length octets; then (4g)
+;   the CompressedCertificate messages after them (tls/compression.asm's ha_tls_compress_chain:
+;   .compressed, .compressed_lengths) -> eax = 0; -2 for a certificate that does not parse or is
+;   over 2^24 - 1 octets, a message body over a uint24 (the second's included), or a leaf whose
+;   key is not the configuration's; -3 when the buffer is too small for the messages and the
+;   compressed ones' room - each enabled algorithm's encoder bound for each message, as
+;   ha_tls_compress_room counts it (config->certificate_length then holds the octets needed, the
+;   buffer untouched: the encoders' bounds, so a buffer of that many always does). Calls the
+;   encoders with .compression: about 88 KiB of stack. Clobbers the caller-saved registers;
+;   rbx kept.
 ; -----------------------------------------------------------------------------
 global ha_tls_config_chain:function hidden (ha_tls_config_chain.end - ha_tls_config_chain)
 align 16
@@ -1049,8 +1086,19 @@ ha_tls_config_chain:
     lea     rdx, [rax + rax + 4]
     add     rdx, r9                         ; both messages' octets
 .room:
+    ; (4g) and the CompressedCertificate messages' room after them: each enabled algorithm's
+    ; encoder bound for each message (0 without compression)
+    mov     [rsp + CF_ROOM], rdx
+    mov     rdi, rax                        ; the Certificate message's octets
+    mov     rsi, rdx
+    sub     rsi, rax                        ; the credential's message's (0 without one)
+    call    ha_tls_compress_room
+    add     rax, [rsp + CF_ROOM]
+    mov     rdx, rax
     cmp     rdx, [rsp + CF_CAPACITY]
     ja      .small_both                     ; the buffer cannot hold them
+    mov     rcx, [rbx + httpasm_tls13_server_config.certificate_length]
+    sub     rcx, 4                          ; the first message's body (the room's call took rcx)
     mov     rdi, [rsp + CF_BUFFER]
     mov     [rbx + httpasm_tls13_server_config.certificate], rdi
     mov     edx, ecx                        ; the body's length
@@ -1124,6 +1172,9 @@ ha_tls_config_chain:
     sub     rcx, rsi                        ; the other entries, as they are
     rep     movsb
 .built:
+    ; (4g) the CompressedCertificate messages right after the last message (rdi: there), in the
+    ; room just checked
+    call    ha_tls_compress_chain
     xor     eax, eax
     jmp     .done
 .small_both:

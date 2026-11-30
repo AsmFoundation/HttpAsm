@@ -50,6 +50,29 @@ static inline uint8_t *fuzz_place(const uint8_t *data, size_t n)
     return p;
 }
 
+/* The most a codec fuzzer lets a decoder write (tests/fuzz/zlib.c, brotli.c, zstd.c): a 64 KiB
+ * stream can promise gigabytes (a Zstandard RLE block is 4 octets for 128 KiB), so the decoders
+ * meet this bound, and their -2, instead. */
+enum { FUZZ_OUT_MAX = 1 << 20 };
+
+/* fuzz_out: a place for capacity octets of output whose last octet is the last writable one
+ * before an inaccessible page, so a write past capacity is a crash, not a silent overrun. The
+ * mapping is made once and reused: what an earlier call left there stays (a decoder's output is
+ * compared over [0, its answer) only).
+ *   capacity  <= FUZZ_OUT_MAX. Aborts if the pages cannot be mapped (no fuzzing then). */
+static inline uint8_t *fuzz_out(size_t capacity)
+{
+    static uint8_t *end;
+    if (end == NULL) {
+        size_t pages = FUZZ_OUT_MAX / FUZZ_PAGE;
+        uint8_t *map = mmap(NULL, (pages + 1) * FUZZ_PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (map == MAP_FAILED || mprotect(map + pages * FUZZ_PAGE, FUZZ_PAGE, PROT_NONE) != 0)
+            abort();
+        end = map + pages * FUZZ_PAGE;
+    }
+    return end - capacity;
+}
+
 /* FUZZ_CHECK: an invariant every input must keep. When it does not, the message goes to stderr
  * and the process aborts, which libFuzzer records as a crash with the input that caused it. */
 #define FUZZ_CHECK(condition, ...)                                                                \
