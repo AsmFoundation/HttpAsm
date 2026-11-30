@@ -42,7 +42,12 @@
 # (HTTPASM_H2SPEC, with HTTPASM_REQUIRE_H2SPEC=1: Http2Tests.PassesH2spec must run its 146
 # cases), Intel SDE (unpacked into ~/.cache/httpasm/sde inside WSL), and the crypto's official
 # test vectors (HTTPASM_VECTORS = the tools directory, with HTTPASM_REQUIRE_VECTORS=1: a vector
-# test that finds no vectors fails instead of skipping).
+# test that finds no vectors fails instead of skipping). The ECH interop peer (4f5:
+# tests/interop/echpeer, Go's crypto/tls at the release its go.mod pins) is built here on the
+# Linux side into the tools directory - GOTOOLCHAIN=go1.24.4 makes any Go 1.21 or later fetch that
+# release and check it against Go's checksum database - and named in HTTPASM_ECHPEER with
+# HTTPASM_REQUIRE_ECHPEER=1 (TlsEchInteropTests then fails instead of skipping); Go must be on the
+# Linux side (PATH, or a runner's toolcache). Docker's image has no Go: its run skips them.
 #
 # Exit status: 0 when every run passes, else the first failing run's (3: a docker run, which
 # cannot run step 2).
@@ -91,6 +96,16 @@ on_linux() {
   fi
 }
 
+# The ECH interop peer (see the header), built once for every run below.
+echpeer_env=""
+if [ "$runner" != docker ]; then
+  # (go: the PATH's, else the newest of a runner's toolcache or /usr/local/go: GOTOOLCHAIN
+  # switches it to the pinned release either way)
+  on_linux "cd '$(lpath "$here/tests/interop/echpeer")' && go=\$(command -v go || ls -d /opt/hostedtoolcache/go/*/x64/bin/go /usr/local/go/bin/go 2>/dev/null | sort -V | tail -1) && [ -n \"\$go\" ] && GOTOOLCHAIN=go1.24.4 CGO_ENABLED=0 \"\$go\" build -trimpath -o '$(lpath "$tools")/echpeer' ." \
+    || { echo "run-linux.sh: the ECH interop peer did not build: Go 1.21 or later must be on the Linux side" >&2; exit 2; }
+  echpeer_env="HTTPASM_ECHPEER='$(lpath "$tools")/echpeer' HTTPASM_REQUIRE_ECHPEER=1"
+fi
+
 # A coverage run (tests/coverage/run.sh) names the directory its processes write their markers
 # to; every Linux-side command gets it, as the Linux side sees that path.
 linux_env=""
@@ -118,7 +133,7 @@ run_suite() {
     native|wsl)
       local dotnet=dotnet
       if [ "$runner" = wsl ]; then dotnet='$HOME/.dotnet/dotnet'; fi
-      on_linux "$linux_env cd '$(lpath "$out")' && HTTPASM_CPU=$cpu HTTPASM_REQUIRE_LINUX=1 HTTPASM_H2SPEC='$(lpath "$tools")/h2spec' HTTPASM_REQUIRE_H2SPEC=1 HTTPASM_VECTORS='$(lpath "$tools")' HTTPASM_REQUIRE_VECTORS=1 HTTPASM_REQUIRE_URING=$require_uring HTTPASM_TEST_IO=$test_io DOTNET_NOLOGO=1 $dotnet HttpAsm.Tests.dll $*"
+      on_linux "$linux_env cd '$(lpath "$out")' && HTTPASM_CPU=$cpu HTTPASM_REQUIRE_LINUX=1 HTTPASM_H2SPEC='$(lpath "$tools")/h2spec' HTTPASM_REQUIRE_H2SPEC=1 HTTPASM_VECTORS='$(lpath "$tools")' HTTPASM_REQUIRE_VECTORS=1 HTTPASM_REQUIRE_URING=$require_uring HTTPASM_TEST_IO=$test_io $echpeer_env DOTNET_NOLOGO=1 $dotnet HttpAsm.Tests.dll $*"
       ;;
     docker)
       # Docker Desktop on Windows needs a Windows path; Git Bash's /k/... form means nothing to it.

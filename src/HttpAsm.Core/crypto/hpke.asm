@@ -1396,6 +1396,35 @@ httpasm_hpke_derive_key_pair:
 .end:
 
 ; -----------------------------------------------------------------------------
+; int httpasm_hpke_public_key(uint32_t kem, const uint8_t *private_key, uint8_t *public_key)
+;   SerializePublicKey(pk(sk)) (RFC 9180 7.1.1): public_key[0..Npk) of kem's private_key[0..Nsk)
+;   - a NIST curve's 04 || x || y, X25519's and X448's u-coordinate. For a key from elsewhere (a
+;   file, an ECH key's pair: httpasm_tls_ech_config_make derives its public key so). Returns 0;
+;   -1 for an unknown kem or a key out of range (a NIST scalar 0 or n and over; X448's 4q:
+;   public_key then zeros). Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+global httpasm_hpke_public_key:function (httpasm_hpke_public_key.end - httpasm_hpke_public_key)
+align 16
+httpasm_hpke_public_key:
+    HP_ENTER
+    mov     r12, rsi                        ; the private key
+    mov     r13, rdx                        ; the public key's out
+    xor     esi, esi                        ; (no kdf, no aead: the KEM's alone)
+    xor     edx, edx
+    call    hp_suite
+    test    eax, eax
+    jnz     .done                           ; (eax -1)
+    mov     rdi, r13
+    mov     rsi, r12
+    call    hp_public
+    HP_VERDICT                              ; (a key refused as out of range: public by design)
+    jz      .done
+    mov     eax, -1                         ; (the curve's function zeroed the output)
+.done:
+    HP_LEAVE
+.end:
+
+; -----------------------------------------------------------------------------
 ; void httpasm_hpke_wipe(httpasm_hpke_context *ctx)
 ;   Zeroes a context (its key, nonce and exporter secret; role 0: nothing seals, opens or exports
 ;   with it after). Call it when done with one. A leaf: rax, rcx, rdi.

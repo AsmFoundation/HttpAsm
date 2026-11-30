@@ -260,7 +260,8 @@ uint32_t httpasm_abi_version(void);
  * 32 httpasm_tls13_event, 33 httpasm_tls13_connection, 34 httpasm_tls13_client_config,
  * 35 httpasm_tls13_ticket_keys, 36 httpasm_tls13_ticket_state, 37 httpasm_tls13_replay (its
  * header), 38 httpasm_tls13_client_options, 39 httpasm_tls_delegation, 40 httpasm_hpke_params,
- * 41 httpasm_hpke_context; 0 for any other value. */
+ * 41 httpasm_hpke_context, 42 httpasm_tls_ech_key, 43 httpasm_tls_ech_config_params; 0 for any
+ * other value. */
 uint32_t httpasm_struct_size(uint32_t which);
 
 /* ------------------------------------------------------------------------------------------
@@ -1744,6 +1745,16 @@ int httpasm_tls13_key_update_read(const uint8_t *body, size_t length);
                                              * - its key then verifying the server's
                                              * CertificateVerify; httpasm_tls13_peer_delegated
                                              * reports it */
+#define HTTPASM_TLS_CLIENT_ECH          256 /* client config flags: (RFC 9849; 4f5) connections may
+                                             * offer Encrypted Client Hello (their options'
+                                             * ech_configs) or GREASE it: memory counts the ECH
+                                             * span (1,936 octets and three max_message areas:
+                                             * the inner hello, its encoding, the first outer
+                                             * extension) and output_min the outer ClientHello
+                                             * (twice the inner and 1,024 octets at most, in
+                                             * records of 2^14: an outer hello may take two);
+                                             * init refuses a max_message under the largest
+                                             * inner hello and 1,024 */
 
 /* Delegated credentials (RFC 9345; 4f3): a short-lived key a certificate's owner delegates TLS
  * authentication to - a front end serving with a key that expires within days, the certificate's
@@ -1759,6 +1770,68 @@ int httpasm_tls13_key_update_read(const uint8_t *body, size_t length);
 
 #define HTTPASM_TLS_RESUME_EARLY_DATA   1   /* httpasm_tls13_client_options.flags: with a session
                                              * that allows it, offer 0-RTT (early data) */
+#define HTTPASM_TLS_GREASE_ECH          2   /* httpasm_tls13_client_options.flags (4f5): without
+                                             * ECH configurations, a GREASE encrypted_client_hello
+                                             * (RFC 9849 6.2: random config_id, enc and payload, so
+                                             * connections without ECH look like those with it) */
+
+/* Encrypted Client Hello (RFC 9849; 4f5): a client encrypts its real ClientHello (the inner one:
+ * the server name it wants, its protocols, its session) to a key the server published in an
+ * ECHConfig (in DNS: RFC 9848), inside an outer ClientHello naming the server's public_name; a
+ * server holding the key opens it and answers the inner hello (ECH accepted: confirmed in the
+ * ServerHello's random), and one that cannot answers the outer and sends its current ECHConfigs
+ * back (retry configs) for the client's next connection. A server here plays both of RFC 9849's
+ * roles at once (shared mode); every HPKE suite of httpasm_hpke_* serves (RFC 9849 9's mandatory
+ * one: DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-128-GCM). */
+#define HTTPASM_TLS_ECH_VERSION        0xFE0Du /* ECHConfig.version, and the extension's type */
+#define HTTPASM_TLS_ALERT_ECH_REQUIRED 121     /* a client's alert when the server rejected its
+                                                * ECH (6.1.6): its connection then fails */
+#define HTTPASM_TLS_ECH_KEYS_MAX       16      /* a server configuration's ECH keys at most */
+#define HTTPASM_TLS_ECH_RETRY_MAX      4096    /* a server's retry ECHConfigList, octets at most */
+#define HTTPASM_TLS_ECH_NONE           0       /* httpasm_tls13_ech: not offered, or GREASE */
+#define HTTPASM_TLS_ECH_ACCEPTED       1       /* the inner ClientHello was answered */
+#define HTTPASM_TLS_ECH_REJECTED       2       /* the outer was: retry configs, or ECH disabled */
+
+/* One ECH key of a server's configuration (32 octets): an ECHConfig (one, whole) and its private
+ * key, both the caller's memory, read on every hello whose encrypted_client_hello names its
+ * config_id. */
+typedef struct httpasm_tls_ech_key {
+    const uint8_t *config;              /* the ECHConfig (version 0xfe0d), as published */
+    size_t config_length;               /* its octets (with "tls ech" and a zero octet, the
+                                           configuration's max_message at most) */
+    const uint8_t *key;                 /* its private key, Nsk octets: a secret */
+    size_t key_length;
+} httpasm_tls_ech_key;
+
+/* What httpasm_tls_ech_config_make builds an ECHConfig from (80 octets). */
+typedef struct httpasm_tls_ech_config_params {
+    uint8_t config_id;                  /* distinct among one server's keys (RFC 9849 4.1) */
+    uint8_t maximum_name_length;        /* the longest name the server answers for: clients pad
+                                           their inner hello to it (6.1.3) */
+    uint16_t kem;                       /* HTTPASM_HPKE_KEM_* */
+    uint32_t suite_count;               /* 1 to 16,383 */
+    const uint16_t *suites;             /* suite_count pairs: kdf_id, aead_id (no export-only) */
+    const uint8_t *key;                 /* the private key (Nsk octets): the public key derived */
+    size_t key_length;
+    const uint8_t *public_name;         /* an LDH host name whose last label is no IPv4 literal
+                                           (6.1.7); the outer hello's server_name */
+    size_t public_name_length;
+    const uint8_t *extensions;          /* ECHConfigExtension entries as they go out, or NULL */
+    size_t extensions_length;
+    uint64_t reserved[2];               /* zero */
+} httpasm_tls_ech_config_params;
+
+/* An ECHConfig (version 0xfe0d) for a server to publish and to hold with its private key, into
+ * out[0..capacity): the public key derived from params->key (so the pair always matches), the
+ * suites, maximum_name_length, the public_name, the extensions as given. Returns its octets; -1
+ * for parameters it refuses (a reserved field set, an unknown KEM, a key not Nsk octets or out of
+ * range, a suite count past 16,383 or 0, a suite with an unknown KDF or AEAD or export-only, a
+ * public_name refused, extensions that do not read or repeat a type, contents past 65,535
+ * octets, a length without its pointer); -2 when capacity is under its octets (nothing written
+ * either way). An ECHConfigList - what a server's retry configs and a client's options take - is
+ * a uint16 length then ECHConfigs, most preferred first: the caller writes it. */
+int64_t httpasm_tls_ech_config_make(uint8_t *out, size_t capacity,
+                                    const httpasm_tls_ech_config_params *params);
 
 #define HTTPASM_TLS_SERVER_NAME_MAX 253     /* a client's server_name, octets at most (a DNS name
                                              * without its trailing dot) */
@@ -2066,7 +2139,16 @@ typedef struct httpasm_tls13_server_config {
                                            (the leaf's notBefore + valid_time); 0 without one */
     uint64_t dc_schemes;                /* out: its dc_cert_verify_algorithm (bits 0-15) and
                                            algorithm (16-31); 0 without one */
-    uint64_t reserved4[5];              /* zero (init refuses other values) */
+    const httpasm_tls_ech_key *ech_keys; /* in (4f5): the ECH keys (a shared-mode ECH server), the
+                                           caller's memory, or NULL for none */
+    uint64_t ech_key_count;             /* in: 0 to HTTPASM_TLS_ECH_KEYS_MAX; with keys the memory
+                                           counts the ECH span (two max_message areas and an HPKE
+                                           context) */
+    const uint8_t *ech_retry;           /* in: the ECHConfigList sent as retry_configs to a client
+                                           whose ECH is not accepted - required with keys (RFC 9849
+                                           7.1's MUST: the current configs), NULL without */
+    uint64_t ech_retry_length;          /* in: its octets (6 to HTTPASM_TLS_ECH_RETRY_MAX) */
+    uint64_t reserved4;                 /* zero (init refuses other values) */
 } httpasm_tls13_server_config;
 
 /* A client's settings (320 octets), shared by its connections and read-only while they run;
@@ -2128,7 +2210,8 @@ typedef struct httpasm_tls13_client_config {
     uint64_t dc_expiry;                 /* out: its expiry (seconds since 1970); 0 without one */
     uint64_t dc_schemes;                /* out: its dc_cert_verify_algorithm and algorithm (as
                                            the server configuration's) */
-    uint64_t reserved4[5];              /* zero (init refuses other values) */
+    uint64_t reserved5[4];              /* zero (init refuses other values) */
+    uint64_t reserved4;                 /* zero (init refuses other values) */
 } httpasm_tls13_client_config;
 
 /* What one client connection offers beyond its configuration (64 octets; 4f),
@@ -2144,9 +2227,15 @@ typedef struct httpasm_tls13_client_options {
                                            whenever the server is reached by name (RFC 9846
                                            4.5.1.2: servers may require it) */
     size_t server_name_length;          /* its octets (1 to HTTPASM_TLS_SERVER_NAME_MAX; 0 with NULL) */
-    uint32_t flags;                     /* HTTPASM_TLS_RESUME_EARLY_DATA */
+    uint32_t flags;                     /* HTTPASM_TLS_RESUME_EARLY_DATA, HTTPASM_TLS_GREASE_ECH */
     uint32_t reserved0;                 /* zero */
-    uint64_t reserved[3];               /* zero (init refuses other values) */
+    const uint8_t *ech_configs;         /* (4f5) an ECHConfigList (from DNS, RFC 9848, or a server's
+                                           retry configs, once the caller verified that server for
+                                           the config's public_name): the first usable config is
+                                           offered - a configuration with HTTPASM_TLS_CLIENT_ECH -
+                                           or, with none usable, GREASE under the flag; NULL: none */
+    size_t ech_configs_length;          /* its octets */
+    uint64_t reserved;                  /* zero (init refuses other values) */
 } httpasm_tls13_client_options;
 
 /* What httpasm_tls13_receive reports (32 octets). */
@@ -2159,10 +2248,10 @@ typedef struct httpasm_tls13_event {
     uint32_t reserved;
 } httpasm_tls13_event;
 
-/* One connection's state (3824 octets), opaque; its secrets are secret: httpasm_tls13_wipe it.
+/* One connection's state (3856 octets), opaque; its secrets are secret: httpasm_tls13_wipe it.
  * Best 16-aligned (its record keys are then 16-aligned inside it). */
 typedef struct httpasm_tls13_connection {
-    uint64_t opaque[478];
+    uint64_t opaque[482];
 } httpasm_tls13_connection;
 
 /* Checks a server's configuration and fills its "out" fields: the Certificate message built from
@@ -2217,7 +2306,10 @@ int httpasm_tls13_client_config_init(httpasm_tls13_client_config *config,
  * octets), the legacy_session_id (32), then each share's private parts in the hello's order
  * (X25519MLKEM768: ML-KEM's seed d || z, 64 octets, then X25519's scalar; the SecP hybrids: the
  * ECDH scalar, again while out of range, then the seed); after a HelloRetryRequest, its group's
- * share's; then a CertificateVerify's salt or hedging when the server asks for our certificate.
+ * share's; (4f5) offering ECH, then the outer hello's random (32) and the HPKE ikm (Nsk octets of
+ * the config's KEM), and with a session the outer hello's GREASE pre_shared_key (its identity with
+ * its age, its binder); sending GREASE, its config_id (1), an X25519 scalar (32) and its payload;
+ * then a CertificateVerify's salt or hedging when the server asks for our certificate.
  * options (4f; NULL: none): a server_name for the hello (kept by the connection:
  * httpasm_tls13_server_name), and a session httpasm_tls13_session_save wrote, whose PSK the
  * hello offers (with key shares still: psk_dhe_ke) - only under the server_name the session was
@@ -2228,15 +2320,30 @@ int httpasm_tls13_client_config_init(httpasm_tls13_client_config *config,
  * server's Finished - CONNECTED's flags then say whether the server took it (EARLY_ACCEPTED) or
  * not (EARLY_REJECTED: it never arrived; sending it again is the caller's choice, and only under
  * the same protocol: httpasm_tls13_alpn, RFC 9846 4.3.10). The session and the configuration must
- * outlive the handshake and stay as given.
+ * outlive the handshake and stay as given. (4f5) ech_configs, on a configuration with
+ * HTTPASM_TLS_CLIENT_ECH: the list's first config the client can use (version 0xfe0d, a KEM and
+ * suite of httpasm_hpke_*'s, a public_name of RFC 9849 6.1.7's syntax, no mandatory extension)
+ * is offered - the hello built is ClientHelloInner (the server_name, protocols and session the
+ * real server is asked for) and what goes out is ClientHelloOuter (the config's public_name, no
+ * protocols, the inner hello sealed to the config's key: 6.1); none usable, GREASE (6.1). The list
+ * is read during the call alone. HTTPASM_TLS_GREASE_ECH without a list: GREASE (6.2: an
+ * encrypted_client_hello no server opens, so connections without ECH look like those with it).
+ * httpasm_tls13_ech reports how ECH went; a rejected connection fails with ech_required once the
+ * server's Finished verified, its retry configs held for the caller.
  * Returns 0; -1 when length is too small or the configuration was edited since init past the
  * bounds that keep a connection inside its memory (nothing written); -3 for options init cannot
  * take: a flag or a reserved field it does not know, a length without its pointer, a server_name
- * that is not a DNS host name (nothing written); -2 for a session that cannot be offered (not
+ * that is not a DNS host name, ech_configs or HTTPASM_TLS_GREASE_ECH on a configuration without
+ * HTTPASM_TLS_CLIENT_ECH, ech_configs that are not an ECHConfigList (a length not the rest, a
+ * config past it, a 0xfe0d config whose contents do not read) (nothing written); -2 for a session that cannot be offered (not
  * one session_save wrote, past its lifetime or seven days by the configuration's clock, seven
  * days past the full handshake that authenticated the server - a chain of resumptions does not
  * stretch it - no clock to judge it by, no configured suite of its hash, or got under another
- * server_name: nothing written; start without it); -1 when the random source failed (the
+ * server_name: nothing written; start without it); -1 when the random source failed, or (4f5)
+ * when the chosen config's public key is one HPKE's Encap refuses (an X25519 or X448 key making
+ * the all-zero shared secret, a NIST curve point off its curve: RFC 9180 7.1.4 - the config reads,
+ * its key's value is found out only by sealing; no hello goes that could not hide its name), or
+ * when a configuration whose output_min was edited down leaves no room for the hello (the
  * connection is failed, internal_error, nothing queued: wipe it).
  * The engine proves the server holds its certificate's key: whether that certificate is to be
  * trusted (its issuer, its names, its dates) is the CALLER's decision until M3's validation -
@@ -2255,7 +2362,9 @@ int httpasm_tls13_client_init(httpasm_tls13_connection *c, const httpasm_tls13_c
  * HTTPASM_TLS_EVENT_PEER when the peer sent it; ours is queued in the output). After a failure
  * every call answers the same. Whatever the call answers, output may wait: check
  * httpasm_tls13_output. The engine's randomness is drawn in a fixed order (for replaying a
- * trace): the server random (32 octets); then the key share's private parts in the order its
+ * trace): a HelloRetryRequest answering an outer hello whose ECH was rejected (no key opened it,
+ * GREASE among those) first draws its encrypted_client_hello's 8 octets (RFC 9849 7.1); then,
+ * at the ServerHello, the server random (32 octets); then the key share's private parts in the order its
  * share carries them (X25519MLKEM768: ML-KEM's m, then X25519's scalar; an ECDH scalar drawn
  * again while out of range; P-521's 66 octets with the first masked to its one bit); then the
  * CertificateVerify's (an RSA-PSS salt of the hash's length, or ECDSA hedging of the curve's
@@ -2364,6 +2473,21 @@ size_t httpasm_tls13_server_name(const httpasm_tls13_connection *c, const uint8_
  * list (valid while the configuration is). Returns its octets, 0 when none was negotiated or not
  * yet (a server's is chosen from the ClientHello, a client's arrives in EncryptedExtensions). */
 size_t httpasm_tls13_alpn(const httpasm_tls13_connection *c, const uint8_t **name);
+
+/* The connection's Encrypted Client Hello (4f5, RFC 9849): -1 while undecided (a client before the
+ * server's first answer; after a failure that came first), HTTPASM_TLS_ECH_NONE (not offered, or
+ * GREASE), _ACCEPTED (the inner hello answered: its server name and protocols hold), _REJECTED
+ * (the outer answered). A rejected client's connection fails with ech_required
+ * (HTTPASM_TLS_ALERT_ECH_REQUIRED, ours) once the server's Finished verified; *retry = the
+ * server's ECHConfigList (retry configs; NULL and 0 when it sent none: ECH securely disabled,
+ * 6.1.6 - and when the handshake failed before the server's Finished verified: 6.1.6-1 forbids
+ * using a failed handshake's), valid until the connection is wiped. Footgun: retry configs are the client-facing
+ * server's word only once the caller verified that server's certificate chain for the offered
+ * config's public_name (6.1.7: the engine checks the handshake, not the chain); use them for one
+ * new connection, and do not take retry configs from a connection made with retry configs (6.1.6).
+ * A server reports _ACCEPTED, _REJECTED (an outer hello it could not open: retry configs sent) or
+ * _NONE. retry and length may be NULL. */
+int httpasm_tls13_ech(const httpasm_tls13_connection *c, const uint8_t **retry, size_t *length);
 
 /* Zeroes the connection (its secrets and keys) and its spans' octets. */
 void httpasm_tls13_wipe(httpasm_tls13_connection *c);
@@ -2506,6 +2630,13 @@ int httpasm_hpke_export(const httpasm_hpke_context *ctx, const uint8_t *exporter
  * DeriveKeyPairError (no candidate in 256: never met in practice; both outputs zeroed). */
 int httpasm_hpke_derive_key_pair(uint32_t kem, const uint8_t *ikm, size_t ikm_length,
                                  uint8_t *private_key, uint8_t *public_key);
+
+/* SerializePublicKey(pk(sk)) (RFC 9180 7.1.1; 4f5): public_key[0..Npk) of kem's
+ * private_key[0..Nsk) - a NIST curve's 04 || x || y, X25519's and X448's u-coordinate - for a key
+ * from elsewhere (a file; an ECH key: httpasm_tls_ech_config_make derives its public key so).
+ * Returns 0; -1 for an unknown kem or a key out of range (a NIST scalar 0, or n and over; X448's
+ * 4q), public_key then zeros. */
+int httpasm_hpke_public_key(uint32_t kem, const uint8_t *private_key, uint8_t *public_key);
 
 /* Zeroes ctx whole (its key, nonce, exporter secret; role 0). */
 void httpasm_hpke_wipe(httpasm_hpke_context *ctx);

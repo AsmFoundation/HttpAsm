@@ -299,6 +299,32 @@ internal sealed unsafe class TlsServerHarness : IDisposable
         return script.Next(new Span<byte>(output, (int)length)) ? 0 : -1;
     }
 
+    /// <summary>httpasm_tls13_ech on this connection (4f5): its ECH state, and the retry configs
+    /// (a client's alone: a server's answer carries none, which this checks by returning them).</summary>
+    /// <returns>-1 undecided, 0 none, 1 accepted, 2 rejected; the retry configs or null.</returns>
+    /// <exception cref="InvalidOperationException">The call left the outputs as they were, or
+    /// answered a pointer without a length (or the reverse).</exception>
+    public (int State, byte[]? Retry) Ech() => EchOf(connection);
+
+    /// <summary>httpasm_tls13_ech on a connection, its outputs checked to be written (both
+    /// roles' harnesses ask through this).</summary>
+    /// <param name="connection">The connection.</param>
+    /// <returns>The state and the retry configs (null: none).</returns>
+    /// <exception cref="InvalidOperationException">The outputs were left as they were, or a
+    /// pointer came without a length (or the reverse).</exception>
+    internal static (int State, byte[]? Retry) EchOf(TlsConnection* connection)
+    {
+        byte* retry = (byte*)1;                     // (values the call must overwrite: never read)
+        nuint length = 1;
+        int state = Native.Tls13Ech(connection, &retry, &length);
+        if (retry == (byte*)1 || (retry == null) != (length == 0))
+        {
+            throw new InvalidOperationException($"httpasm_tls13_ech answered {(nint)retry:X} with {length} octets");
+        }
+
+        return (state, retry == null ? null : new ReadOnlySpan<byte>(retry, (int)length).ToArray());
+    }
+
     /// <summary>What one call of httpasm_tls13_receive answered.</summary>
     /// <param name="Answer">The octets consumed, 0, or -1.</param>
     /// <param name="Event">The event.</param>
@@ -330,6 +356,10 @@ internal sealed unsafe class TlsServerHarness : IDisposable
     /// <summary>The configuration itself (4f: another server's SNI callback switches its
     /// connection to it); valid while this harness lives.</summary>
     internal TlsServerConfig* ConfigPointer => config;
+
+    /// <summary>The connection itself (4f5: httpasm_tls13_ech asked with NULL outputs). Footgun:
+    /// it is freed with this harness.</summary>
+    internal TlsConnection* ConnectionPointer => connection;
 
     /// <summary>httpasm_tls13_resumed.</summary>
     /// <returns>Its answer and the leaf hash it wrote (zeros unless the answer is 2).</returns>

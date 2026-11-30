@@ -27,7 +27,7 @@ public sealed unsafe class TlsServerTests
         Platform.RequireLinuxX64();
         Assert.Equal(320, sizeof(TlsServerConfig));
         Assert.Equal(32, sizeof(TlsEvent));
-        Assert.Equal(3824, sizeof(TlsConnection));
+        Assert.Equal(3856, sizeof(TlsConnection));
         Assert.Equal(320, sizeof(TlsClientConfig));
         Assert.Equal(112, sizeof(TicketKeys));
         Assert.Equal(192, sizeof(TicketState));
@@ -43,7 +43,11 @@ public sealed unsafe class TlsServerTests
         Assert.Equal((uint)sizeof(TlsClientOptions), Native.StructSize(38));
         Assert.Equal(96, sizeof(TlsDelegation));
         Assert.Equal((uint)sizeof(TlsDelegation), Native.StructSize(39));
-        Assert.Equal(0u, Native.StructSize(42));                    // past the table (40, 41: HpkeTests')
+        Assert.Equal(32, sizeof(TlsEchKey));
+        Assert.Equal((uint)sizeof(TlsEchKey), Native.StructSize(42));
+        Assert.Equal(80, sizeof(TlsEchConfigParams));
+        Assert.Equal((uint)sizeof(TlsEchConfigParams), Native.StructSize(43));
+        Assert.Equal(0u, Native.StructSize(44));                    // past the table (40, 41: HpkeTests')
     }
 
     /// <summary>One section of RFC 8448 as a server sees it.</summary>

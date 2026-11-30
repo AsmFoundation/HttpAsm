@@ -1572,8 +1572,20 @@ internal unsafe struct TlsServerConfig
     /// <summary>Out: its dc_cert_verify_algorithm (bits 0-15) and algorithm (16-31).</summary>
     public ulong DcSchemes;
 
+    /// <summary>In (4f5): the ECH keys (httpasm_tls_ech_key[EchKeyCount]), or null.</summary>
+    public TlsEchKey* EchKeys;
+
+    /// <summary>In: their count (0 to 16).</summary>
+    public ulong EchKeyCount;
+
+    /// <summary>In: the ECHConfigList sent as retry_configs (required with keys).</summary>
+    public byte* EchRetry;
+
+    /// <summary>In: its octets.</summary>
+    public ulong EchRetryLength;
+
     /// <summary>Zero (init refuses other values).</summary>
-    public fixed ulong Reserved4[5];
+    public ulong Reserved4;
 }
 
 /// <summary>
@@ -1693,8 +1705,11 @@ internal unsafe struct TlsClientConfig
     /// <summary>Out: its dc_cert_verify_algorithm and algorithm.</summary>
     public ulong DcSchemes;
 
+    /// <summary>Zero (the server's ECH keys' place; init refuses other values).</summary>
+    public fixed ulong Reserved5[4];
+
     /// <summary>Zero (init refuses other values).</summary>
-    public fixed ulong Reserved4[5];
+    public ulong Reserved4;
 }
 
 /// <summary>
@@ -1864,10 +1879,76 @@ internal unsafe struct HpkeContext
 }
 
 /// <summary>
+/// httpasm_tls_ech_key (httpasm.h, 4f5): one ECH key of a server's configuration, 32 octets
+/// (struct size 42): an ECHConfig and its private key, both read on every hello naming its
+/// config_id (native memory: they must not move while the configuration is used).
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct TlsEchKey
+{
+    /// <summary>The ECHConfig.</summary>
+    public byte* Config;
+
+    /// <summary>Its octets.</summary>
+    public nuint ConfigLength;
+
+    /// <summary>Its private key (Nsk octets).</summary>
+    public byte* Key;
+
+    /// <summary>Its octets.</summary>
+    public nuint KeyLength;
+}
+
+/// <summary>
+/// httpasm_tls_ech_config_params (httpasm.h, 4f5): what httpasm_tls_ech_config_make builds an
+/// ECHConfig from, 80 octets (struct size 43). Read during the call alone.
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct TlsEchConfigParams
+{
+    /// <summary>config_id.</summary>
+    public byte ConfigId;
+
+    /// <summary>maximum_name_length.</summary>
+    public byte MaximumNameLength;
+
+    /// <summary>kem_id.</summary>
+    public ushort Kem;
+
+    /// <summary>The suites' count (1 to 16,383).</summary>
+    public uint SuiteCount;
+
+    /// <summary>The suites: kdf_id, aead_id pairs (host order).</summary>
+    public ushort* Suites;
+
+    /// <summary>The private key (Nsk octets).</summary>
+    public byte* Key;
+
+    /// <summary>Its octets.</summary>
+    public nuint KeyLength;
+
+    /// <summary>public_name.</summary>
+    public byte* PublicName;
+
+    /// <summary>Its octets.</summary>
+    public nuint PublicNameLength;
+
+    /// <summary>ECHConfigExtension entries, or null.</summary>
+    public byte* Extensions;
+
+    /// <summary>Their octets.</summary>
+    public nuint ExtensionsLength;
+
+    /// <summary>Zero.</summary>
+    public fixed ulong Reserved[2];
+}
+
+/// <summary>
 /// httpasm_tls13_client_options (httpasm.h, 4f): what one client connection offers beyond its
 /// configuration, 64 octets, httpasm_tls13_client_init's last argument (null: none of it). init
 /// reads it whole and keeps what it needs; only the session must outlive the handshake.
 /// </summary>
+[StructLayout(LayoutKind.Sequential)]
 internal unsafe struct TlsClientOptions
 {
     /// <summary>A session httpasm_tls13_session_save wrote, or null.</summary>
@@ -1889,7 +1970,14 @@ internal unsafe struct TlsClientOptions
     public uint Reserved0;
 
     /// <summary>Zero (init refuses other values).</summary>
-    public fixed ulong Reserved[3];
+    /// <summary>(4f5) An ECHConfigList to offer the first usable config of, or null.</summary>
+    public byte* EchConfigs;
+
+    /// <summary>Its octets.</summary>
+    public nuint EchConfigsLength;
+
+    /// <summary>Zero.</summary>
+    public ulong Reserved;
 }
 
 /// <summary>
@@ -2015,7 +2103,7 @@ internal unsafe struct TlsEvent
 internal unsafe struct TlsConnection
 {
     /// <summary>The state (its secrets included: httpasm_tls13_wipe it).</summary>
-    public fixed ulong Opaque[478];
+    public fixed ulong Opaque[482];
 }
 
 /// <summary>The engine's constants (httpasm.h): NamedGroups, SignatureSchemes, their bits, the
@@ -2092,6 +2180,21 @@ internal static class TlsEngine
 
     /// <summary>HTTPASM_TLS_DELEGATION_CLIENT: a client's credential.</summary>
     public const uint DelegationClient = 1;
+
+    /// <summary>HTTPASM_TLS_CLIENT_ECH (4f5): a client configuration whose connections may offer ECH.</summary>
+    public const uint ClientEch = 256;
+
+    /// <summary>HTTPASM_TLS_GREASE_ECH: an options flag - GREASE ECH without configurations.</summary>
+    public const uint GreaseEch = 2;
+
+    /// <summary>HTTPASM_TLS_ALERT_ECH_REQUIRED: a client's alert when its ECH was rejected.</summary>
+    public const uint AlertEchRequired = 121;
+
+    /// <summary>HTTPASM_TLS_ECH_VERSION: ECHConfig.version and the extension's type.</summary>
+    public const ushort EchVersion = 0xFE0D;
+
+    /// <summary>httpasm_tls13_ech's answers: none, accepted, rejected (-1: undecided).</summary>
+    public const int EchNone = 0, EchAccepted = 1, EchRejected = 2;
 
     /// <summary>HTTPASM_TLS_CLIENT_POST_AUTH (a client configuration's flag): post_handshake_auth
     /// offered, and a server's later CertificateRequest answered (or declined without a key).</summary>

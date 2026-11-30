@@ -246,6 +246,8 @@ ha_tls_check_extensions:
     XC_CHECK HTTPASM_TLS_EXT_SIGNATURE_ALGORITHMS_CERT, xc_pairs16
     XC_CHECK HTTPASM_TLS_EXT_KEY_SHARE, xc_key_share
     XC_CHECK HTTPASM_TLS_EXT_TICKET_REQUEST, xc_ticket_request
+    XC_CHECK HTTPASM_TLS_EXT_ECH_OUTER_EXTENSIONS, xc_ech_outer
+    XC_CHECK HTTPASM_TLS_EXT_ENCRYPTED_CLIENT_HELLO, xc_ech
     xor     eax, eax
 .done:
     add     rsp, 8
@@ -697,6 +699,78 @@ xc_delegated:
     cmp     rax, rdx
     jne     xc_decode
     jmp     xc_good
+
+; xc_ech (RFC 9849 5): a ClientHello's ECHClientHello - type outer (0): a HpkeSymmetricCipherSuite,
+; config_id, enc<0..2^16-1>, payload<1..2^16-1> and nothing after; type inner (1): the type alone;
+; another type: illegal_parameter (7's MUST) - a HelloRetryRequest's: 8 octets (6.1.4: decode_error
+; otherwise); EncryptedExtensions': an ECHConfigList<4..2^16-1> whose ECHConfigs each frame
+; whole (a version, a length, that many octets: decode_error otherwise, 6.1.6) - their contents
+; are read when used (tls/ech.asm's ha_tls_ech_config_read).
+align 16
+xc_ech:
+    cmp     ebp, HTTPASM_TLS_IN_HRR
+    je      .hrr
+    cmp     ebp, HTTPASM_TLS_IN_EE
+    je      .ee
+    test    rdx, rdx
+    jz      xc_decode                       ; (no type)
+    movzx   eax, byte [rsi]
+    cmp     eax, 1
+    je      .inner
+    test    eax, eax
+    jnz     xc_illegal                      ; a type that is neither outer nor inner
+    cmp     rdx, 1 + 4 + 1 + 2 + 2 + 1
+    jb      xc_decode                       ; (the smallest: enc empty, one octet of payload)
+    movzx   ecx, word [rsi + 6]             ; enc's length
+    xchg    cl, ch
+    lea     rax, [rcx + 8 + 2]              ; through the payload's length
+    cmp     rax, rdx
+    ja      xc_decode
+    movzx   ecx, word [rsi + rax - 2]
+    xchg    cl, ch
+    test    ecx, ecx
+    jz      xc_decode                       ; payload<1..>
+    add     rax, rcx
+    cmp     rax, rdx
+    jne     xc_decode                       ; past the extension, or octets after the payload
+    jmp     xc_good
+.inner:
+    cmp     rdx, 1
+    jne     xc_decode
+    jmp     xc_good
+.hrr:
+    cmp     rdx, 8
+    jne     xc_decode
+    jmp     xc_good
+.ee:
+    cmp     rdx, 2 + 4
+    jb      xc_decode                       ; ECHConfigList<4..>
+    movzx   ecx, word [rsi]
+    xchg    cl, ch
+    lea     rax, [rcx + 2]
+    cmp     rax, rdx
+    jne     xc_decode                       ; the list is not the extension whole
+    add     rdx, rsi                        ; the end
+    add     rsi, 2
+.config:
+    cmp     rsi, rdx
+    je      xc_good
+    lea     rax, [rsi + 4]
+    cmp     rax, rdx
+    ja      xc_decode                       ; a version and a length cut short
+    movzx   ecx, word [rsi + 2]
+    xchg    cl, ch
+    add     rax, rcx
+    cmp     rax, rdx
+    ja      xc_decode                       ; an ECHConfig past the list
+    mov     rsi, rax
+    jmp     .config
+
+; xc_ech_outer (RFC 9849 5.1): ech_outer_extensions MUST NOT appear in a ClientHello as sent
+; (outer or inner); only an EncodedClientHelloInner carries it (tls/ech.asm replaces it).
+align 16
+xc_ech_outer:
+    jmp     xc_illegal
 
 ; xc_ticket_request (RFC 9149 3): a ClientHello's ClientTicketRequest { uint8 new_session_count;
 ; uint8 resumption_count; }; EncryptedExtensions' ServerTicketRequestHint { uint8

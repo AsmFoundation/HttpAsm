@@ -2615,6 +2615,112 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
          candidate retries - about once in 2^32 derivations at P-256 - the errors after them, and
          the auth sender's second DH, proven unreachable in `unreachable.tsv`; and the struct
          size table's end, which TlsServerTests asserted at 40, moved to 42).
+     - **4f5, Encrypted Client Hello (RFC 9849)** (`tls/ech.asm`, the engines, `tls/config.asm`,
+       `tls/engine.asm`'s `ha_tls_out_split`): a shared-mode server (client-facing and backend in
+       one engine), a client offering real ECH or GREASE, on every HPKE suite of 4f4 but
+       export-only (ECH seals), configs of version 0xfe0d.
+       - **Configs.** `httpasm_tls_ech_config_make` writes an ECHConfig from a private key (the
+         public key derived: the pair always matches), config_id, the suites (1 to 16,383),
+         maximum_name_length, a public_name of 6.1.7's syntax (LDH labels of 1 to 63 octets not
+         beginning or ending with a hyphen, 1 to 253 octets, the last label no IPv4 literal: all
+         digits, or 0x with hex digits) and extensions (whole, no type twice: 4.2). Readers
+         (`ha_tls_ech_config_read`) frame every version, read 0xfe0d's contents exactly, and say
+         why a client ignores one (another version, a KEM or key length, no suite of ours, the
+         name, a mandatory extension).
+       - **The server** (`ech_keys`, `ech_key_count`, `ech_retry`, `ech_retry_length` in its
+         configuration: up to 16 keys, each a config and its private key, checked by init - the
+         key the config's public key's half - and the retry ECHConfigList). An outer hello's
+         payload is opened by each key naming its config_id whose config lists the client's
+         suite (7.1's first method; no trial decryption), SetupBaseR with "tls ech" || 0 ||
+         ECHConfig as info, the hello with its payload zeroed as AAD; ClientHelloInner rebuilt
+         from EncodedClientHelloInner (`ha_tls_ech_inner`: linear, 5.1's every refusal - a
+         padding octet not zero, a session id, ech_outer_extensions naming
+         encrypted_client_hello, a missing, repeated or reordered extension, a list of the wrong
+         shape) and read in the outer's place, held to 7.1's rules (its own extension of type
+         inner, no TLS 1.2 or older), answered, its acceptance confirmed in the ServerHello's
+         random (7.2) - and in a HelloRetryRequest's extension (7.2.1), the second hello then
+         opened under the first's context with enc empty (7.1.1: missing_extension,
+         illegal_parameter, decrypt_error). An outer hello no key opens - GREASE among them - is
+         answered as it is, retry_configs in EncryptedExtensions (7.1-14); a HelloRetryRequest to
+         it carries encrypted_client_hello with 8 random octets (7.1's MAY, so that, as 10.10.4
+         asks, a retry does not tell acceptance from rejection or GREASE: they are the server's
+         first draw). An inner hello off the network is illegal_parameter (7-5).
+         `httpasm_tls13_ech` reports none, accepted, rejected. The connection memory grows by the
+         ECH span: the HPKE context and two max_message areas.
+       - **The client** (`HTTPASM_TLS_CLIENT_ECH` in its configuration; the options'
+         `ech_configs`, an ECHConfigList read during client_init alone, or
+         `HTTPASM_TLS_GREASE_ECH`). The list's first usable config is offered (`ha_tls_ech_choose`;
+         one whose HPKE info would not fit its area is skipped; none usable: GREASE, 6.1). The
+         hello built is ClientHelloInner (in the ECH span, its encrypted_client_hello of type
+         inner right after server_name); what goes out is ClientHelloOuter (`ha_tls_ech_outer`):
+         its own random, the inner's session id and suites, the public_name, the inner's
+         extensions in its order but the name, its ECH, ALPN, the PSK and early_data; early_data
+         again when the inner has it; the outer encrypted_client_hello; a GREASE pre_shared_key
+         last when the inner offers a PSK (6.1.2). EncodedClientHelloInner compresses
+         supported_versions, supported_groups, key_share and signature_algorithms into one
+         ech_outer_extensions and pads as 6.1.3 recommends (max(0, M - D) for the name, then to
+         32); it is sealed in place and copied into the payload. A config whose key HPKE's Encap
+         refuses (an all-zero X25519 shared secret, a point off its curve) fails client_init with
+         internal_error: no hello goes that would hide nothing. The first answer settles
+         acceptance by its confirmation (`.ech_settle`, the verdict alone declassified; a retry's
+         8 octets that do not confirm are a rejection, 6.1.4): the transcript the inner hellos'
+         (accepted) or the outer's (rejected: both hashes kept until the suite is known); after
+         an accepting retry the ServerHello must confirm too (illegal_parameter); rejected, a
+         ServerHello taking a PSK is illegal_parameter (6.1.2), retry_configs are kept from
+         EncryptedExtensions (`ES_RETRY`) and handed over only once the server's Finished
+         verified (6.1.6: never a failed handshake's), the handshake ending there with
+         ech_required (121), `httpasm_tls13_ech` giving the retry configs to the caller (who
+         checks the chain for the public_name: 6.1.7). Accepted, an ECH extension in
+         EncryptedExtensions is unsupported_extension (5). GREASE (6.2.1): HKDF-SHA256 with
+         AES-128-GCM, a random config_id, an X25519 key of a random scalar as enc, a payload as
+         long as a real one, repeated whole by a second hello; its answers read for syntax and
+         ignored. 0-RTT inside ECH is keyed from the inner hello.
+       - **Hellos past one record.** A large inner hello (a 4 KiB ticket and cookie, a long ALPN
+         list) makes an outer hello of up to twice its size: `ha_tls_out_split` sends a handshake
+         message in records of 2^14 (RFC 9846 5.1); a client configuration with ECH counts the
+         outer hello (twice the inner and 1,024 octets, in records) in output_min, and its memory
+         the ECH span (1,936 octets and three max_message areas: the inner hello, its encoding,
+         the first extension). Found on the way: two ECH frames misaligned for their calls (an ECH
+         acceptance crashed in SHA-256's aligned stores until fixed), client_init's choice slot
+         read uninitialized when no options came, and the public_name check taking labels that
+         begin or end with a hyphen.
+       - **Proof**: `TlsEchServerTests` (141: the maker against the reference encoding for every
+         KEM and its 31 name cases and 24 refusals; HPKE's public key refusals; 40 init refusals
+         - every way a config's contents fail to read among them - and the sizes; ECH accepted
+         under all 45 suites; rejected six ways with retry_configs; no role without keys; the
+         extension's syntax and type (12); 18 EncodedClientHelloInner violations by alert; the
+         inner hello's rules (6); through a retry accepted and rejected; a rejecting retry's 8
+         octets the server's first draw, real ECH and GREASE, and that draw refused; the output
+         check at retry_configs; a second hello leaving the first's ECH (5); every candidate key
+         tried; the name answered; PSK and 0-RTT inside ECH), `TlsEchClientTests` (55, against the
+         tests' own shared-mode server written apart - `EchReference` and `HpkeReference` - and
+         against the engine's server: accepted under 15 suites; the outer hello and
+         EncodedClientHelloInner octet for octet the reference's, the name's padding three ways;
+         rejected three ways ending in ech_required with the retry configs; none handed over from
+         a failed handshake; through a retry three ways (a rejecting retry's random octets among
+         them); 10 rules held by their alerts; GREASE four ways; the config chosen past six
+         unusable; client_init's 22 refusals and config init's 2; the sizes; the draws and a
+         failure at each, the GREASE PSK's two among them; the output checks at both outer
+         hellos; hellos past 2^14 octets in records, real and GREASE; keys HPKE refuses; engine
+         to engine both ways, directly and through a retry; 0-RTT inside ECH),
+         `TlsEchInteropTests` (12, Go 1.24.4's crypto/tls built from tests/interop/echpeer by
+         tests/run-linux.sh: Go's client accepted by our server under each AEAD and given our
+         retry configs octet for octet; our client accepted by Go's server under each AEAD and
+         taking Go's retry configs; each side through the other's HelloRetryRequest, accepted and
+         rejected - Go taking our rejecting retry's random octets as 7.1 means them), the stack
+         check (P-521 ECH: the maker, the client's outer hello, the server's opening and flight,
+         the client's confirmation: 2,472 sized runs, the deepest 24,352 octets), the
+         constant-time check (ECH keys from secret ikm, X25519 and P-256: accepted, rejected and
+         GREASE handshakes of both engines, accepted and rejected again through a retry), the
+         new `ech` fuzzer (inputs sealed into an outer hello so they reach the decoder: 1,445,562
+         runs, nothing found, its corpus merged), the server fuzzer's configuration holding an
+         ECH key and the client fuzzer's offering ECH and GREASE, and the coverage gate
+         (its first run: 43 markers no test ran - 34 then reached by the tests above, 9 proven
+         unreachable in `unreachable.tsv`: the inner hello's five room checks, as it is never longer
+         than the outer hello max_message bounds, the KEM size of a KEM no caller passes, a seal on
+         a sender's context that cannot fail, `ha_tls_out_split`'s records that always fit, and
+         ech_outer_extensions' check that always refuses; its second run clean: 260 markers not
+         run, all listed; 2,147 tests at v1, v2 and v3, servers on epoll and io_uring).
 5. *HTTPS:*
    - TLS in the drivers on both backends, with h2 or http/1.1 chosen by ALPN;
    - TLS in the C ABI client;

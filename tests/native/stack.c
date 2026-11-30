@@ -19,8 +19,12 @@
  * check frame; the server signing with the credential's key; the client checking a credential
  * under its leaf's frame), and 4f4's HPKE (a P-521 sender's and recipient's setup in
  * auth_psk mode: DeriveKeyPair's candidates and P-521's ECDH and public key under HPKE's 2 KiB
- * frame; an X448 sender's, its ladder below; Seal, Open, Export, DeriveKeyPair) - at v1 and at
- * the best tier:
+ * frame; an X448 sender's, its ladder below; Seal, Open, Export, DeriveKeyPair), and 4f5's
+ * Encrypted Client Hello under P-521's HPKE (the config maker's frame above the key's public
+ * key; a client's init sealing its inner hello into the outer one under ha_tls_ech_outer's frame;
+ * the server opening it - ha_tls_ech_open's frame above SetupBaseR's ECDH, the inner hello rebuilt
+ * and answered with the flight; the client checking the confirmation under its ServerHello's
+ * step) - at v1 and at the best tier:
  *   - its depth is measured: run on a painted 128 KiB stack, the lowest octet it changed;
  *   - it runs again, in a forked child, on stacks too small for that depth (from 64 octets short
  *     down to 1 KiB, every 1000 octets: the guard page sits at every kind of place in the frame),
@@ -1453,6 +1457,210 @@ static int prepare_hpke(void)
     return 0;
 }
 
+/* ---- Encrypted Client Hello (4f5, RFC 9849) ----------------------------------------------------
+ * A P-521 ECH key (DeriveKeyPair from a fixed ikm), its ECHConfig by the maker and its list; the
+ * server configuration holding it (tls_key's Ed25519 credential), the client configuration keeping
+ * the ECH span; the client's outer hello, the server's flight for it, both made once by
+ * prepare_ech, which also proves the handshake closes with ECH accepted (a refusal anywhere would
+ * leave the deep frames untaken). */
+static uint8_t ech_ikm[66], ech_sk[66], ech_pk[133], ech_config[512], ech_list[2 + 512];
+static size_t ech_config_n;
+static httpasm_tls_ech_key ech_key;
+static httpasm_tls13_server_config ech_server_config;
+static httpasm_tls13_client_config ech_client_config;
+static uint8_t ech_server_certificate[512], ech_client_certificate[512];
+static uint8_t ech_server_memory[160 * 1024], ech_client_memory[160 * 1024];
+static uint8_t ech_hello[8192], ech_hello_copy[8192], ech_flight[8192], ech_flight_copy[8192];
+static size_t ech_hello_n, ech_flight_n;
+static httpasm_tls13_connection ech_connection;
+static const uint16_t ech_suites[2] = { HTTPASM_HPKE_KDF_SHA512, HTTPASM_HPKE_AEAD_AES256_GCM };
+
+/* ech_params: the maker's parameters for the P-521 key (config_id 9, maximum_name_length 64). */
+static httpasm_tls_ech_config_params ech_params(void)
+{
+    httpasm_tls_ech_config_params params;
+    memset(&params, 0, sizeof params);
+    params.config_id = 9;
+    params.maximum_name_length = 64;
+    params.kem = HTTPASM_HPKE_KEM_P521_SHA512;
+    params.suite_count = 1;
+    params.suites = ech_suites;
+    params.key = ech_sk;
+    params.key_length = 66;
+    params.public_name = (const uint8_t *)"public.example";
+    params.public_name_length = 14;
+    return params;
+}
+
+/* run_ech_make: the ECHConfig made (result: its octets, the config out). */
+static void run_ech_make(void)
+{
+    httpasm_tls_ech_config_params params = ech_params();
+    result = (long)httpasm_tls_ech_config_make(out, sizeof out, &params);
+    out_n = result > 0 ? (size_t)result : 0;
+}
+
+/* run_ech_client_hello: a client connection offering ECH started - its inner hello built, the outer
+ * sealed around it and queued - the output copied out (result: init's answer), the connection
+ * wiped. */
+static void run_ech_client_hello(void)
+{
+    const uint8_t *queued;
+    tls_counter = 0;                            /* the same draws every run: the same hello */
+    httpasm_tls13_client_options options;
+    memset(&options, 0, sizeof options);
+    options.server_name = "secret.example";
+    options.server_name_length = 14;
+    options.ech_configs = ech_list;
+    options.ech_configs_length = 2 + ech_config_n;
+    result = httpasm_tls13_client_init(&ech_connection, &ech_client_config, ech_client_memory, ech_client_config.memory, &options);
+    out_n = httpasm_tls13_output(&ech_connection, &queued);
+    if (out_n > sizeof out)
+        out_n = sizeof out;
+    memcpy(out, queued, out_n);
+    httpasm_tls13_wipe(&ech_connection);
+}
+
+/* run_ech_server: a server holding the ECH key fed the client's outer hello (a fresh copy: records
+ * open in place) record by record; its flight copied out; result: 1000 times httpasm_tls13_ech's
+ * answer plus the octets taken, or -(1000 + alert) when it failed. */
+static void run_ech_server(void)
+{
+    httpasm_tls13_event e;
+    const uint8_t *queued;
+    tls_counter = 0x1000;                       /* (the server's draws: their own run of the counter) */
+    out_n = 0;
+    if (httpasm_tls13_server_init(&ech_connection, &ech_server_config, ech_server_memory, ech_server_config.memory) != 0) {
+        result = -2;
+        return;
+    }
+    memcpy(ech_hello_copy, ech_hello, ech_hello_n);
+    size_t at = 0;
+    result = 0;
+    while (at < ech_hello_n) {
+        int64_t r = httpasm_tls13_receive(&ech_connection, ech_hello_copy + at, ech_hello_n - at, &e);
+        if (r <= 0) {
+            result = -1000 - (long)e.alert;
+            break;
+        }
+        at += (size_t)r;
+    }
+    if (result == 0)
+        result = 1000L * httpasm_tls13_ech(&ech_connection, NULL, NULL) + (long)at;
+    out_n = httpasm_tls13_output(&ech_connection, &queued);
+    if (out_n > sizeof out)
+        out_n = sizeof out;
+    memcpy(out, queued, out_n);
+    httpasm_tls13_wipe(&ech_connection);
+}
+
+/* run_ech_client_flight: the client offering ECH started, its outer hello taken off (sent), then the
+ * server's flight received record by record (a fresh copy), its own flight copied out; result: the
+ * octets taken when it connected with ECH accepted, -2 init refused, -3 the flight ran out, -4 a
+ * cut record, -(1000 + alert) failed. */
+static void run_ech_client_flight(void)
+{
+    httpasm_tls13_event e;
+    const uint8_t *queued;
+    tls_counter = 0;
+    out_n = 0;
+    httpasm_tls13_client_options options;
+    memset(&options, 0, sizeof options);
+    options.server_name = "secret.example";
+    options.server_name_length = 14;
+    options.ech_configs = ech_list;
+    options.ech_configs_length = 2 + ech_config_n;
+    if (httpasm_tls13_client_init(&ech_connection, &ech_client_config, ech_client_memory, ech_client_config.memory, &options) != 0) {
+        result = -2;
+        return;
+    }
+    httpasm_tls13_output_done(&ech_connection, httpasm_tls13_output(&ech_connection, &queued));
+    memcpy(ech_flight_copy, ech_flight, ech_flight_n);
+    size_t at = 0;
+    result = -3;
+    while (at < ech_flight_n) {
+        int64_t r = httpasm_tls13_receive(&ech_connection, ech_flight_copy + at, ech_flight_n - at, &e);
+        if (r <= 0) {
+            result = r < 0 ? -1000 - (long)e.alert : -4;
+            break;
+        }
+        at += (size_t)r;
+        if (e.kind == HTTPASM_TLS_EVENT_CONNECTED && httpasm_tls13_ech(&ech_connection, NULL, NULL) == HTTPASM_TLS_ECH_ACCEPTED)
+            result = (long)at;
+    }
+    out_n = httpasm_tls13_output(&ech_connection, &queued);
+    if (out_n > sizeof out)
+        out_n = sizeof out;
+    memcpy(out, queued, out_n);
+    httpasm_tls13_wipe(&ech_connection);
+}
+
+/* prepare_ech: the key, its config and list, both configurations, the client's outer hello and the
+ * server's flight, and the proof that they close with ECH accepted. Runs after prepare_tls (its key
+ * and certificate). Returns 0, or 1 with the reason printed. */
+static int prepare_ech(void)
+{
+    for (size_t k = 0; k < sizeof ech_ikm; k++)
+        ech_ikm[k] = (uint8_t)(0xE4 ^ (19 * k));
+    if (httpasm_hpke_derive_key_pair(HTTPASM_HPKE_KEM_P521_SHA512, ech_ikm, sizeof ech_ikm, ech_sk, ech_pk) != 0) {
+        fprintf(stderr, "stack: the ECH key pair was refused\n");
+        return 1;
+    }
+    run_ech_make();
+    if (result <= 0 || (size_t)result > sizeof ech_config) {
+        fprintf(stderr, "stack: the ECH config was refused (%ld)\n", result);
+        return 1;
+    }
+    ech_config_n = (size_t)result;
+    memcpy(ech_config, out, ech_config_n);
+    ech_list[0] = (uint8_t)(ech_config_n >> 8);
+    ech_list[1] = (uint8_t)ech_config_n;
+    memcpy(ech_list + 2, ech_config, ech_config_n);
+    ech_key.config = ech_config;
+    ech_key.config_length = ech_config_n;
+    ech_key.key = ech_sk;
+    ech_key.key_length = 66;
+    const uint8_t *chain[1] = { tls_cert_der };
+    size_t lengths[1] = { sizeof tls_cert_der };
+    memset(&ech_server_config, 0, sizeof ech_server_config);
+    ech_server_config.key = &tls_key;
+    ech_server_config.random = tls_draw;
+    ech_server_config.ech_keys = &ech_key;
+    ech_server_config.ech_key_count = 1;
+    ech_server_config.ech_retry = ech_list;
+    ech_server_config.ech_retry_length = 2 + ech_config_n;
+    memset(&ech_client_config, 0, sizeof ech_client_config);
+    ech_client_config.random = tls_draw;
+    ech_client_config.flags = HTTPASM_TLS_CLIENT_ECH;
+    if (httpasm_tls13_server_config_init(&ech_server_config, chain, lengths, 1, ech_server_certificate, sizeof ech_server_certificate) != 0
+        || ech_server_config.memory > sizeof ech_server_memory
+        || httpasm_tls13_client_config_init(&ech_client_config, NULL, NULL, 0, ech_client_certificate, sizeof ech_client_certificate) != 0
+        || ech_client_config.memory > sizeof ech_client_memory) {
+        fprintf(stderr, "stack: an ECH configuration was refused, or its memory is past the check's\n");
+        return 1;
+    }
+    run_ech_client_hello();
+    if (result != 0 || out_n == 0 || out_n > sizeof ech_hello) {
+        fprintf(stderr, "stack: the ECH client refused to start (%ld, %zu octets out)\n", result, out_n);
+        return 1;
+    }
+    ech_hello_n = out_n;
+    memcpy(ech_hello, out, ech_hello_n);
+    run_ech_server();
+    if (result != 1000L * HTTPASM_TLS_ECH_ACCEPTED + (long)ech_hello_n || out_n == 0 || out_n > sizeof ech_flight) {
+        fprintf(stderr, "stack: the ECH server did not accept the outer hello (%ld, %zu octets out)\n", result, out_n);
+        return 1;
+    }
+    ech_flight_n = out_n;
+    memcpy(ech_flight, out, ech_flight_n);
+    run_ech_client_flight();
+    if (result != (long)ech_flight_n) {
+        fprintf(stderr, "stack: the ECH client did not complete on the server's flight (%ld)\n", result);
+        return 1;
+    }
+    return 0;
+}
+
 static const stack_call calls[] = {
     { "mlkem512 keypair", run_mk512_keypair }, { "mlkem512 encaps", run_mk512_encaps },
     { "mlkem512 decaps", run_mk512_decaps }, { "mlkem768 keypair", run_mk768_keypair },
@@ -1499,6 +1707,10 @@ static const stack_call calls[] = {
     { "hpke: open (AES-256-GCM, 200 octets)", run_hpke_open },
     { "hpke: export (4096 octets, HKDF-SHA512)", run_hpke_export },
     { "hpke: derive_key_pair (P-521's candidates)", run_hpke_derive },
+    { "ech: the config maker (a P-521 key's public key under its frame)", run_ech_make },
+    { "ech client: init offering ECH to a P-521 config (the outer hello sealed around the inner)", run_ech_client_hello },
+    { "ech server: an outer hello opened by a P-521 key, the inner hello answered (the flight)", run_ech_server },
+    { "ech client: the server's flight (the ServerHello's confirmation checked, its own Finished)", run_ech_client_flight },
 };
 
 /* ---- running a call on a stack of our own ---- */
@@ -1898,7 +2110,7 @@ static int prepare(void)
     }
     if (prepare_tls() != 0 || prepare_tls_client() != 0 || prepare_tls_names() != 0   /* (after prepare_tls: they use
                                                                                           the key it loads) */
-        || prepare_dc() != 0 || prepare_hpke() != 0)
+        || prepare_dc() != 0 || prepare_hpke() != 0 || prepare_ech() != 0)
         return 1;
     return prepare_tls_resume();
 }

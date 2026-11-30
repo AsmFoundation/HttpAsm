@@ -81,6 +81,84 @@ TF_PEER_DC          equ 0x1000000   ; the peer's leaf carried a credential, vali
 TF_OWN_DC           equ 0x2000000   ; we authenticate with our credential: the Certificate carrying it
                                     ; (the configuration's second message), our CertificateVerify by
                                     ; .dc_key under its scheme
+; Encrypted Client Hello (4f5, RFC 9849)
+TF_ECH_OFFERED      equ 0x4000000   ; a server's: an outer encrypted_client_hello came, keys of ours
+                                    ; (retry configs owed in EncryptedExtensions unless accepted);
+                                    ; a client's: our outer hello offers a real one (the ECH span's)
+TF_ECH_ACCEPTED     equ 0x8000000   ; the inner hello is the handshake's: opened and confirmed (a
+                                    ; server), or the confirmation matched (a client)
+TF_ECH_REJECTED     equ 0x10000000  ; a client's: the outer hello is the handshake's (no confirmation:
+                                    ; ech_required at the server's Finished)
+TF_ECH_GREASE       equ 0x20000000  ; a client's: our encrypted_client_hello is GREASE (6.2): a
+                                    ; second hello repeats it, the server's answers are only syntax
+TF_ECH_HRR          equ 0x40000000  ; a client's: the HelloRetryRequest confirmed ECH (7.2.1): the
+                                    ; ServerHello must confirm it too
+
+; -----------------------------------------------------------------------------
+; The ECH span (a connection's .ech: a server's when its configuration holds ECH keys, a client's
+; when it offers ECH), its areas .ech_capacity octets each (the configuration's max_message).
+; A server's: the HPKE context (the first hello's, kept for a second after a retry: 7.1.1), area A
+; (the HPKE info, then the payload's copy while the outer hello is AAD, then ClientHelloInner) and
+; area B (EncodedClientHelloInner).
+; A client's: the HPKE context (its sender's: a second outer hello seals with it, 6.1.5), the outer
+; hello's transcript contexts (SHA-256 and SHA-384, until the ServerHello settles which hello the
+; handshake is), the outer random, the config's public_name (its length octet first),
+; maximum_name_length and kem_id, the facts client_init leaves the first hello (the HPKE info's
+; octets and the public key's place in area E, where client_init copied "tls ech" || 0 ||
+; ECHConfig: the caller's list need not outlive client_init), the first encrypted_client_hello's
+; octets in area O, ClientHelloInner's octets in area I, the retry configs' octets; then area I (ClientHelloInner as built;
+; after the handshake's hellos, the server's retry configs), area E (the HPKE info until the
+; first outer hello is sealed, then EncodedClientHelloInner, sealed in place) and area O (the
+; first hello's encrypted_client_hello data - real or GREASE - which a second hello repeats when
+; it must keep the first's: after a retry that rejected ECH, or GREASE's 6.2.1).
+; -----------------------------------------------------------------------------
+ES_CONTEXT      equ 0
+ES_A            equ (httpasm_hpke_context_size + 15) / 16 * 16  ; a server's area A (B after it)
+ES_OUTER256     equ ES_A                                        ; a client's outer transcripts
+ES_OUTER384     equ ES_OUTER256 + httpasm_sha512_ctx_size
+ES_RANDOM       equ ES_OUTER384 + httpasm_sha512_ctx_size       ; the outer random (32)
+ES_NAME         equ ES_RANDOM + 32                              ; [0] its octets, then public_name
+ES_MAX_NAME     equ ES_NAME + 256                               ; maximum_name_length (one octet)
+ES_KEM          equ ES_MAX_NAME + 2                             ; the config's kem_id (uint16)
+ES_INFO         equ ES_MAX_NAME + 8                             ; the HPKE info's octets in area E
+ES_KEY          equ ES_INFO + 8                                 ; pkR's offset in area E
+ES_KEY_LENGTH   equ ES_KEY + 8                                  ; its octets (Npk)
+ES_FIRST        equ ES_KEY_LENGTH + 8                           ; area O's extension data's octets
+ES_INNER        equ ES_FIRST + 8                                ; area I's hello's octets
+ES_RETRY        equ ES_INNER + 8                                ; the retry configs' octets in area I,
+                                                                ; kept at EncryptedExtensions; handed
+                                                                ; on (.ech_retry_length) only once the
+                                                                ; server's Finished verified (6.1.6)
+ES_AREAS        equ (ES_RETRY + 8 + 15) / 16 * 16               ; a client's area I (E, O after it)
+ES_SERVER       equ ES_A                                        ; a server's span: + 2 areas
+ES_CLIENT       equ ES_AREAS                                    ; a client's: + 3 areas
+
+; -----------------------------------------------------------------------------
+; The fields ha_tls_ech_config_read fills (EC_*: a frame's or a structure's octets, 96).
+; -----------------------------------------------------------------------------
+EC_LENGTH       equ 0                       ; the ECHConfig's octets: 4 + its length field
+EC_VERSION      equ 8                       ; version (uint16)
+EC_CONFIG_ID    equ 12                      ; config_id
+EC_KEM          equ 16                      ; kem_id
+EC_MAX_NAME     equ 20                      ; maximum_name_length
+EC_KEY          equ 24                      ; public_key, its octets
+EC_KEY_LENGTH   equ 32
+EC_SUITES       equ 40                      ; cipher_suites' pairs, their count
+EC_SUITE_COUNT  equ 48
+EC_NAME         equ 56                      ; public_name, its octets
+EC_NAME_LENGTH  equ 64
+EC_EXTENSIONS   equ 72                      ; the extensions' octets, their count
+EC_EXTENSIONS_LENGTH equ 80
+EC_SUITE        equ 88                      ; the first suite we take: kdf_id (low 16), aead_id (high 16)
+EC_USABLE       equ 92                      ; 0: usable; else why it is ignored (EC_IGNORE_*)
+EC_SIZE         equ 96
+
+EC_IGNORE_VERSION   equ 1                   ; another version (9849 4: clients MUST ignore it)
+EC_IGNORE_KEM       equ 2                   ; a KEM we do not have (4: MUST ignore), or a key of
+                                            ; another length than its Npk
+EC_IGNORE_SUITES    equ 3                   ; no suite of ours (6.1: none supported)
+EC_IGNORE_NAME      equ 4                   ; a public_name 6.1.7 says to ignore
+EC_IGNORE_MANDATORY equ 5                   ; a mandatory extension (high bit) we do not know (4.2)
 
 ; A signature's content in parts (4f3: tls/sign.asm's jobs, the EdDSA _parts entries): each part
 ; 16 octets, its address then its length; the content is their concatenation, never built. The

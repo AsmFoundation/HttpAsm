@@ -116,6 +116,8 @@ internal static class TlsModel
                 27 => d.Length == 0 ? 0 : DecodeError,
                 29 => KeyShare(d, message),
                 34 => d.Length == (message == 1 ? 2 : 1) ? 0 : DecodeError,
+                35 => IllegalParameter,
+                36 => EncryptedClientHello(d, message),
                 _ => 0,
             };
             if (answer != 0)
@@ -180,6 +182,75 @@ internal static class TlsModel
 
         int signature = U16(d, 9 + key + 2);
         return signature != 0 && 9 + key + 4 + signature == d.Length ? 0 : DecodeError;
+    }
+
+    /// <summary>
+    /// encrypted_client_hello (RFC 9849 5; 4f5): a ClientHello's ECHClientHello - type outer (0): a
+    /// cipher suite (4 octets), config_id, enc&lt;0..2^16-1&gt;, payload&lt;1..2^16-1&gt;, nothing after;
+    /// type inner (1): the type alone; another type: illegal_parameter - a HelloRetryRequest's 8
+    /// octets; EncryptedExtensions' ECHConfigList&lt;4..2^16-1&gt; of whole ECHConfigs (a version, a
+    /// length, that many octets). (ech_outer_extensions, index 35, is illegal_parameter in any
+    /// ClientHello: only an EncodedClientHelloInner carries it.)
+    /// </summary>
+    /// <param name="d">The data.</param>
+    /// <param name="message">The message's bit.</param>
+    /// <returns>0 or minus an alert.</returns>
+    private static int EncryptedClientHello(ReadOnlySpan<byte> d, int message)
+    {
+        if (message == 64)
+        {
+            return d.Length == 8 ? 0 : DecodeError;
+        }
+
+        if (message == 4)
+        {
+            if (d.Length < 6 || U16(d, 0) != d.Length - 2)
+            {
+                return DecodeError;
+            }
+
+            int at = 2;
+            while (at < d.Length)
+            {
+                if (at + 4 > d.Length || at + 4 + U16(d, at + 2) > d.Length)
+                {
+                    return DecodeError;
+                }
+
+                at += 4 + U16(d, at + 2);
+            }
+
+            return 0;
+        }
+
+        if (d.Length == 0)
+        {
+            return DecodeError;
+        }
+
+        if (d[0] == 1)
+        {
+            return d.Length == 1 ? 0 : DecodeError;
+        }
+
+        if (d[0] != 0)
+        {
+            return IllegalParameter;
+        }
+
+        if (d.Length < 1 + 4 + 1 + 2 + 2 + 1)
+        {
+            return DecodeError;
+        }
+
+        int payloadAt = 8 + U16(d, 6);
+        if (payloadAt + 2 > d.Length)
+        {
+            return DecodeError;
+        }
+
+        int payload = U16(d, payloadAt);
+        return payload != 0 && payloadAt + 2 + payload == d.Length ? 0 : DecodeError;
     }
 
     /// <summary>compress_certificate's algorithms (RFC 8879).</summary>

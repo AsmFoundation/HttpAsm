@@ -1391,6 +1391,30 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_hpke_wipe")]
     internal static partial void HpkeWipe(HpkeContext* context);
 
+    /// <summary>int httpasm_hpke_public_key(kem, private_key, public_key) (4f5): pk(sk), serialized.</summary>
+    /// <param name="kem">kem_id.</param>
+    /// <param name="privateKey">The private key (Nsk octets).</param>
+    /// <param name="publicKey">Where the public key goes (Npk octets).</param>
+    /// <returns>0, or -1 (an unknown kem, a key out of range).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_hpke_public_key")]
+    internal static partial int HpkePublicKey(uint kem, byte* privateKey, byte* publicKey);
+
+    /// <summary>int64_t httpasm_tls_ech_config_make(out, capacity, params) (4f5): an ECHConfig.</summary>
+    /// <param name="output">Where it goes.</param>
+    /// <param name="capacity">Its room.</param>
+    /// <param name="parameters">What it is made of.</param>
+    /// <returns>Its octets; -1 refused; -2 too little room.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_tls_ech_config_make")]
+    internal static partial long TlsEchConfigMake(byte* output, nuint capacity, TlsEchConfigParams* parameters);
+
+    /// <summary>int httpasm_tls13_ech(connection, &amp;retry, &amp;length) (4f5): the connection's ECH.</summary>
+    /// <param name="connection">The connection.</param>
+    /// <param name="retry">Receives a rejected client's retry configs (or null).</param>
+    /// <param name="length">Receives their octets (or null).</param>
+    /// <returns>-1 undecided, 0 none, 1 accepted, 2 rejected.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_tls13_ech")]
+    internal static partial int Tls13Ech(TlsConnection* connection, byte** retry, nuint* length);
+
     /// <summary>void httpasm_tls13_wipe(connection).</summary>
     /// <param name="connection">The connection (its spans zeroed too).</param>
     [LibraryImport(Library, EntryPoint = "httpasm_tls13_wipe")]

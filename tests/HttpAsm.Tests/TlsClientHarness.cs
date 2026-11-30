@@ -120,12 +120,17 @@ internal sealed unsafe class TlsClientHarness : IDisposable
     /// <param name="certificateExtra">Octets of the init's buffer past the Certificate message's
     /// (4f3: our delegated credential's second message: init answers -3 without them). 0: the
     /// message's exactly.</param>
+    /// <param name="echConfigs">(4f5) The options' ech_configs (an ECHConfigList's octets), or
+    /// null: none. Copied into native memory for client_init alone, then overwritten and freed
+    /// (the C header says the list need not outlive the call: a connection that kept a pointer
+    /// into it would read the garbage and fail its tests). The configuration needs
+    /// <see cref="TlsEngine.ClientEch"/> in <paramref name="flags"/>.</param>
     /// <exception cref="InvalidOperationException">The key does not load.</exception>
     public TlsClientHarness(byte[]? keyFile = null, IReadOnlyList<byte[]>? chain = null, RandomScript? random = null,
         ushort[]? groups = null, ushort[]? suites = null, uint flags = 0, uint maxMessage = 0, uint shareCount = 0,
         ClientConfigSetter? beforeStart = null, bool libraryRandom = false, bool forceChain = false, nuint memoryLength = 0,
         ClientConfigSetter? configure = null, byte[]? session = null, uint resumeFlags = 0, string? serverName = null,
-        ClientOptionsSetter? optionsSetter = null, int certificateExtra = 0)
+        ClientOptionsSetter? optionsSetter = null, int certificateExtra = 0, byte[]? echConfigs = null)
     {
         chain ??= [];
         Random = random ?? new RandomScript();
@@ -215,7 +220,8 @@ internal sealed unsafe class TlsClientHarness : IDisposable
         memory = (byte*)NativeMemory.AllocZeroed(size);
         // the options (4f), when the test gave any of them: native, the harness's (client_init
         // reads them during the call; the session they point at stays for the handshake)
-        if (session is not null || resumeFlags != 0 || serverName is not null || optionsSetter is not null)
+        NativeOctets? ech = null;
+        if (session is not null || resumeFlags != 0 || serverName is not null || optionsSetter is not null || echConfigs is not null)
         {
             options = (TlsClientOptions*)NativeMemory.AllocZeroed((nuint)sizeof(TlsClientOptions));
             options->Session = this.session;
@@ -230,10 +236,26 @@ internal sealed unsafe class TlsClientHarness : IDisposable
                 options->ServerNameLength = (nuint)name.Length;
             }
 
+            if (echConfigs is not null)
+            {
+                ech = new NativeOctets(echConfigs);
+                options->EchConfigs = ech.Pointer;
+                options->EchConfigsLength = (nuint)ech.Length;
+            }
+
             optionsSetter?.Invoke(options);
         }
 
         InitAnswer = Native.Tls13ClientInit(connection, config, memory, size, options);
+        if (ech is not null)
+        {
+            // the list is the caller's for the call alone: overwritten and freed now, so a
+            // connection still pointing into it would read garbage
+            new Span<byte>(ech.Pointer, ech.Length).Fill(0xA5);
+            ech.Dispose();
+            options->EchConfigs = null;
+            options->EchConfigsLength = 0;
+        }
         // a refused draw fails a connection client_init already wrote; a refused bound or session
         // writes nothing (the connection stays zeroed): wiping either is safe
         written = true;
@@ -373,6 +395,13 @@ internal sealed unsafe class TlsClientHarness : IDisposable
     /// <returns>It, as ASCII, or null when none.</returns>
     /// <exception cref="InvalidOperationException">The answer and the pointer disagree.</exception>
     public string? Alpn() => TlsServerHarness.NameOf(connection, &Native.Tls13Alpn);
+
+    /// <summary>httpasm_tls13_ech on this connection (4f5): its ECH state and, rejected, the
+    /// server's retry configs (copied out of the connection's span).</summary>
+    /// <returns>-1 undecided, 0 none, 1 accepted, 2 rejected; the retry configs or null.</returns>
+    /// <exception cref="InvalidOperationException">The call left its outputs as they were, or
+    /// answered a pointer without a length (or the reverse).</exception>
+    public (int State, byte[]? Retry) Ech() => TlsServerHarness.EchOf(connection);
 
     /// <summary>Gives the engine a stream of records, one call a record until it is all taken or
     /// a call answers 0 or -1.</summary>

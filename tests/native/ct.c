@@ -42,7 +42,14 @@
  * with the server's credential, its key secret); and HPKE (hpke(), 4f4: every KEM in base and
  * auth_psk mode, the AEADs in turn, DeriveKeyPair's ikm, both private keys, the PSK and the
  * plaintext secret - what HPKE publishes by design is crypto/hpke.asm's HP_VERDICT: a NIST
- * candidate refused, a key or DH refused - and the AEAD's tag verdict).
+ * candidate refused, a key or DH refused - and the AEAD's tag verdict); and Encrypted Client
+ * Hello (ct_ech, 4f5: ECH keys from a secret ikm, X25519's and P-256's, the config maker over the
+ * secret key, both engines' handshakes - accepted, the server opening the outer hello with its
+ * secret key and the client sealing it from secret draws; rejected, ending in ech_required; and
+ * GREASE; accepted and rejected again through a HelloRetryRequest, the retry's confirmation and a
+ * rejecting server's 8 drawn octets - what ECH publishes by design being the decrypted
+ * EncodedClientHelloInner, the server's to read, the client's confirmation verdict, and the
+ * rejecting retry's octets, which go out in it).
  *
  * Outside valgrind the client requests do nothing and the run proves nothing: the program then
  * says so and exits 2. Usage: valgrind --error-exitcode=1 ct (tests/ct/run.sh).
@@ -2645,6 +2652,131 @@ static void ct_delegated(const char *tier)
     memset(ct_dc, 0, sizeof ct_dc);
 }
 
+/* ---- 4f5's Encrypted Client Hello under the check -----------------------------------------------
+ * Two ECH keys whose private keys come from secret ikm (DeriveKeyPair: X25519's and P-256's, the
+ * DHKEM families), each ECHConfig made by the maker over the secret key (its public key, and so
+ * the config, published by design: the maker's HA_DECLASSIFY); then four handshakes of the
+ * engines, every draw secret (ct_draw) and the server's Ed25519 key secret (engine()'s): ECH
+ * accepted under each key - the client sealing its inner hello (the outer random, the HPKE ikm
+ * drawn secret), the server opening it with its secret key, rebuilding and answering the inner
+ * hello, confirming, the client checking the confirmation (its verdict published) - ECH rejected
+ * (the client offering the other key's config: the outer handshake, then ech_required), and
+ * GREASE (its config_id, scalar and payload drawn secret, published once the hello is). */
+static uint8_t ct_ech_config[2][256], ct_ech_list[2][2 + 256], ct_ech_sk[2][32];
+static size_t ct_ech_config_n[2];
+static httpasm_tls_ech_key ct_ech_keys[2];
+static httpasm_tls13_server_config ct_ech_server;
+static httpasm_tls13_client_config ct_ech_client;
+static uint8_t ct_ech_certificate[4096];
+
+/* ct_ech: the section's keys and handshakes at this tier (engine()'s keys loaded), each outcome
+ * checked, the connections wiped after each, the secrets published and zeroed at the end.
+ *   tier  its name, for the messages. */
+static void ct_ech(const char *tier)
+{
+    static const uint16_t kems[2] = { HTTPASM_HPKE_KEM_X25519_SHA256, HTTPASM_HPKE_KEM_P256_SHA256 };
+    static const uint16_t suites[2] = { HTTPASM_HPKE_KDF_SHA256, HTTPASM_HPKE_AEAD_AES128_GCM };
+    char what[200];
+    for (int k = 0; k < 2; k++) {
+        uint8_t ikm[32], pk[65];
+        fill(ikm, sizeof ikm, (unsigned)(7300 + k));
+        secret(ikm, sizeof ikm);
+        expect(httpasm_hpke_derive_key_pair(kems[k], ikm, sizeof ikm, ct_ech_sk[k], pk) == 0, "4f5: the ECH key pair", tier);
+        httpasm_tls_ech_config_params params;
+        memset(&params, 0, sizeof params);
+        params.config_id = (uint8_t)(1 + k);
+        params.maximum_name_length = 32;
+        params.kem = kems[k];
+        params.suite_count = 1;
+        params.suites = suites;
+        params.key = ct_ech_sk[k];
+        params.key_length = 32;
+        params.public_name = (const uint8_t *)"public.example";
+        params.public_name_length = 14;
+        int64_t made = httpasm_tls_ech_config_make(ct_ech_config[k], sizeof ct_ech_config[k], &params);
+        expect(made > 0, "4f5: the ECH config maker", tier);
+        ct_ech_config_n[k] = made > 0 ? (size_t)made : 0;
+        ct_ech_list[k][0] = (uint8_t)(ct_ech_config_n[k] >> 8);
+        ct_ech_list[k][1] = (uint8_t)ct_ech_config_n[k];
+        memcpy(ct_ech_list[k] + 2, ct_ech_config[k], ct_ech_config_n[k]);
+        ct_ech_keys[k].config = ct_ech_config[k];
+        ct_ech_keys[k].config_length = ct_ech_config_n[k];
+        ct_ech_keys[k].key = ct_ech_sk[k];
+        ct_ech_keys[k].key_length = 32;
+    }
+    /* 0, 1: accepted under each key; 2: rejected (the client's config for key 1, the server holding
+       key 0); 3: GREASE; 4, 5: accepted and rejected through a HelloRetryRequest (the server takes
+       P-256 alone, the client shares X25519): the retry's confirmation, and the 8 octets a
+       rejecting server draws for it (RFC 9849 7.1) */
+    for (int s = 0; s < 6; s++) {
+        int held = s == 1 ? 1 : 0;
+        int retried = s >= 4;
+        memset(&ct_ech_server, 0, sizeof ct_ech_server);
+        ct_ech_server.key = &ct_server_keys[CK_ED25519];
+        ct_ech_server.random = ct_draw;
+        ct_ech_server.ech_keys = &ct_ech_keys[held];
+        ct_ech_server.ech_key_count = 1;
+        ct_ech_server.ech_retry = ct_ech_list[held];
+        ct_ech_server.ech_retry_length = 2 + ct_ech_config_n[held];
+        if (retried) {
+            ct_ech_server.groups[0] = HTTPASM_TLS_GROUP_SECP256R1;
+            ct_ech_server.group_count = 1;
+        }
+        memset(&ct_ech_client, 0, sizeof ct_ech_client);
+        ct_ech_client.random = ct_draw;
+        ct_ech_client.flags = HTTPASM_TLS_CLIENT_ECH;
+        ct_ech_client.groups[0] = HTTPASM_TLS_GROUP_X25519;
+        ct_ech_client.groups[1] = HTTPASM_TLS_GROUP_SECP256R1;
+        ct_ech_client.group_count = retried ? 2 : 1;
+        ct_ech_client.share_count = 1;
+        const uint8_t *chain[1] = { ct_keys[CK_ED25519].certificate };
+        size_t lengths[1] = { ct_keys[CK_ED25519].certificate_length };
+        httpasm_tls13_client_options options;
+        memset(&options, 0, sizeof options);
+        options.server_name = "secret.example";
+        options.server_name_length = 14;
+        if (s == 3) {
+            options.flags = HTTPASM_TLS_GREASE_ECH;
+        } else {
+            int offered = s == 2 || s == 5 ? 1 : s == 4 ? 0 : s;
+            options.ech_configs = ct_ech_list[offered];
+            options.ech_configs_length = 2 + ct_ech_config_n[offered];
+        }
+        snprintf(what, sizeof what, "4f5: ECH scenario %d: the configurations and the starts", s);
+        if (httpasm_tls13_server_config_init(&ct_ech_server, chain, lengths, 1, ct_ech_certificate, sizeof ct_ech_certificate) != 0
+            || ct_ech_server.memory > sizeof ct_peer_memory
+            || httpasm_tls13_client_config_init(&ct_ech_client, NULL, NULL, 0, NULL, 0) != 0
+            || ct_ech_client.memory > sizeof ct_client_memory
+            || httpasm_tls13_server_init(&ct_peer, &ct_ech_server, ct_peer_memory, ct_ech_server.memory) != 0) {
+            expect(0, what, tier);
+            continue;
+        }
+        if (httpasm_tls13_client_init(&ct_client_connection, &ct_ech_client, ct_client_memory, ct_ech_client.memory, &options) != 0) {
+            expect(0, what, tier);
+            httpasm_tls13_wipe(&ct_peer);
+            continue;
+        }
+        ct_events cev, sev;
+        ct_pair_pump(&cev, &sev);
+        int client_state = httpasm_tls13_ech(&ct_client_connection, NULL, NULL);
+        int server_state = httpasm_tls13_ech(&ct_peer, NULL, NULL);
+        int connected = (cev.kinds & 1u << HTTPASM_TLS_EVENT_CONNECTED) && (sev.kinds & 1u << HTTPASM_TLS_EVENT_CONNECTED);
+        snprintf(what, sizeof what, "4f5: ECH scenario %d (client %#x alert %u ech %d, server %#x alert %u ech %d)", s,
+                 cev.kinds, cev.alert, client_state, sev.kinds, sev.alert, server_state);
+        if (s < 2 || s == 4)
+            expect(connected && client_state == HTTPASM_TLS_ECH_ACCEPTED && server_state == HTTPASM_TLS_ECH_ACCEPTED, what, tier);
+        else if (s == 2 || s == 5)
+            expect(cev.alert == HTTPASM_TLS_ALERT_ECH_REQUIRED && client_state == HTTPASM_TLS_ECH_REJECTED
+                   && server_state == HTTPASM_TLS_ECH_REJECTED, what, tier);
+        else
+            expect(connected && client_state == HTTPASM_TLS_ECH_NONE && server_state == HTTPASM_TLS_ECH_REJECTED, what, tier);
+        httpasm_tls13_wipe(&ct_client_connection);
+        httpasm_tls13_wipe(&ct_peer);
+    }
+    public(ct_ech_sk, sizeof ct_ech_sk);
+    memset(ct_ech_sk, 0, sizeof ct_ech_sk);
+}
+
 /* engine: the server engine's handshakes (ct_scenarios), then the client engine's
  * (ct_client_scenarios), then 4e's (ct_resumption), at this tier: the keys loaded from PEM texts whose base64 is secret (so
  * the loader's own outputs are checked as the engines use them: what it leaves secret stays so)
@@ -2670,6 +2802,7 @@ static void engine(const char *tier)
         ct_client_handshake(&ct_client_scenarios[s], tier);
     ct_resumption(tier);
     ct_delegated(tier);
+    ct_ech(tier);
     for (int k = 0; k < CK_COUNT; k++) {
         public(&ct_server_keys[k], sizeof ct_server_keys[k]);
         memset(&ct_server_keys[k], 0, sizeof ct_server_keys[k]);

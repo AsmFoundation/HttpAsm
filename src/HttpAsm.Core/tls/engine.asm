@@ -263,6 +263,56 @@ ha_tls_out_plain:
 .end:
 
 ; -----------------------------------------------------------------------------
+; ha_tls_out_split: rbx = the connection, rdx = a handshake message (a ClientHello: 4f5's outer
+;   hello, or a GREASE one, may pass 2^14 octets), rcx = its octets -> eax = 0 with it queued as
+;   plaintext handshake records of 2^14 octets each and one of the rest (RFC 9846 5.1: a
+;   handshake message may span records), or -HTTPASM_TLS_ALERT_INTERNAL_ERROR when the output
+;   cannot hold them (the caller measured the room for the message and a header per 2^14 octets:
+;   never then). A message built in place, where the output's next record's content goes, stays
+;   there: before each record past the first, the rest moves 5 octets up (backward: the move
+;   overlaps) for that record's header; one elsewhere is copied. Clobbers the caller-saved
+;   registers.
+; -----------------------------------------------------------------------------
+global ha_tls_out_split:function hidden (ha_tls_out_split.end - ha_tls_out_split)
+align 16
+ha_tls_out_split:
+    push    r12
+    push    r13
+    push    r14                             ; (three pushes: rsp 16-aligned at the calls)
+    mov     r12, rdx                        ; the next record's content
+    mov     r13, rcx                        ; the octets left
+.next:
+    mov     r14, r13
+    cmp     r14, HTTPASM_TLS_PLAINTEXT_MAX
+    jbe     .record
+    mov     r14d, HTTPASM_TLS_PLAINTEXT_MAX
+    lea     rsi, [r12 + r13 - 1]            ; the rest, 5 up, its last octet first
+    lea     rdi, [rsi + HTTPASM_TLS_RECORD_HEADER]
+    mov     rcx, r13
+    sub     rcx, r14
+    std
+    rep     movsb
+    cld
+.record:
+    mov     esi, HTTPASM_TLS_CONTENT_HANDSHAKE
+    mov     rdx, r12
+    mov     rcx, r14
+    xor     r8d, r8d
+    call    ha_tls_out_plain
+    test    eax, eax
+    jnz     .done
+    sub     r13, r14
+    jz      .done
+    lea     r12, [r12 + r14 + HTTPASM_TLS_RECORD_HEADER]   ; the rest, where it moved
+    jmp     .next
+.done:
+    pop     r14
+    pop     r13
+    pop     r12
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
 ; ha_tls_out_record: rbx = the connection, esi = the content type, rdx = the content, rcx = its
 ;   octets (a few: an alert, a KeyUpdate, a post-handshake CertificateRequest), r8d = 1 when the
 ;   alert reserve may be used: one record, sealed under .write once TF_WRITE_KEY is set (6.2:

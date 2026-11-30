@@ -433,9 +433,9 @@ public sealed unsafe class TlsNamesTests
         foreach ((string what, ClientOptionsSetter edit) in new (string, ClientOptionsSetter)[]
         {
             ("reserved0", o => o->Reserved0 = 1),
-            ("reserved[0]", o => o->Reserved[0] = 1),
-            ("reserved[2]", o => o->Reserved[2] = 1UL << 63),
-            ("flag 2", o => o->Flags = 2),
+            ("reserved", o => o->Reserved = 1UL << 63),
+            ("an ech_configs length without them", o => o->EchConfigsLength = 5),
+            ("flag 4", o => o->Flags = 4),
             ("flag 2^31", o => o->Flags = 1u << 31),
             ("a session length without a session", o => o->SessionLength = 5),
             ("a name length without a name", o => o->ServerNameLength = 3),
@@ -704,15 +704,15 @@ public sealed unsafe class TlsNamesTests
 
         foreach ((string what, ConfigSetter edit) in new (string, ConfigSetter)[]
         {
-            ("reserved4[0]", c => c->Reserved4[0] = 1),
-            ("reserved4[4]", c => c->Reserved4[4] = 1UL << 63),
+            ("reserved4", c => c->Reserved4 = 1UL << 63),
+            ("ech_keys without a count", c => c->EchKeys = (TlsEchKey*)8),
         })
         {
             using var server = new TlsServerHarness(P256.Key, [P256.Certificate], groups: X25519, configure: edit);
             Assert.True(server.ConfigAnswer == -1, $"server, {what}");
         }
 
-        using (var client = new TlsClientHarness(groups: X25519, configure: c => c->Reserved4[3] = 1))
+        using (var client = new TlsClientHarness(groups: X25519, configure: c => c->Reserved5[3] = 1))
         {
             Assert.Equal(-1, client.ConfigAnswer);
         }

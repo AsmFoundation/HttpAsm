@@ -14,7 +14,11 @@
  * make the client offer a session (built here: its PSK, a ticket, 0-RTT allowed) - 1 plainly, 2
  * with 0-RTT and five octets of early data sent at once - so a hostile ServerHello's
  * pre_shared_key, a retry dropping the PSK and a rejected or forged early_data meet the checks
- * of a resuming client. For every input, at every CPU tier, it requires:
+ * of a resuming client. 4f5: configuration [0] keeps the ECH span, and the hash's top bits make
+ * a client that offers no session offer ECH (to a fuzz config: the hostile server's answers then
+ * settle it - its ServerHello's or retry's confirmation, retry configs in EncryptedExtensions) or
+ * send GREASE (6.2: a retry's and EncryptedExtensions' extension read and ignored). For every
+ * input, at every CPU tier, it requires:
  *   - the ClientHello queued by init, the same at every tier;
  *   - each call's answer one receive may give: the octets of one record (no more than given), 0
  *     only when no record is whole and with no event, -1 with EVENT_FAILED; the events only those
@@ -45,6 +49,33 @@ static int draw(void *context, uint8_t *out, size_t length)
     for (size_t i = 0; i < length; i++)
         out[i] = (uint8_t)((++counter * 0x9E3779B97F4A7C15ull) >> 56);
     return 0;
+}
+
+/* (4f5) an ECH key (X25519, a fuzz key), its ECHConfig made at setup, and its retry list */
+static const uint8_t ech_sk[32] = {
+    0x61, 0x0e, 0xc8, 0x4f, 0x1b, 0x22, 0x9d, 0x70, 0x38, 0x55, 0xa7, 0x0c, 0x13, 0x9f, 0x44, 0xe2,
+    0x5a, 0x80, 0x07, 0xbd, 0x2e, 0x63, 0x91, 0xd4, 0x7c, 0x0f, 0x36, 0xaa, 0x58, 0x1d, 0xc9, 0x40,
+};
+static uint8_t ech_config[128];
+static size_t ech_config_n;
+static uint8_t ech_list[2 + 128];
+
+/* make_ech: the ECHConfig of ech_sk (config_id 7, HKDF-SHA256 with AES-128-GCM, maximum name
+ * length 32, public_name public.example) and its ECHConfigList. Aborts when the maker refuses. */
+static void make_ech(void)
+{
+    static const uint16_t suites[2] = { HTTPASM_HPKE_KDF_SHA256, HTTPASM_HPKE_AEAD_AES128_GCM };
+    httpasm_tls_ech_config_params params = {
+        .config_id = 7, .maximum_name_length = 32, .kem = HTTPASM_HPKE_KEM_X25519_SHA256,
+        .suite_count = 1, .suites = suites, .key = ech_sk, .key_length = sizeof ech_sk,
+        .public_name = (const uint8_t *)"public.example", .public_name_length = 14,
+    };
+    int64_t made = httpasm_tls_ech_config_make(ech_config, sizeof ech_config, &params);
+    if (made <= 0)
+        abort();
+    ech_config_n = (size_t)made;
+    ech_list[0] = (uint8_t)(ech_config_n >> 8), ech_list[1] = (uint8_t)ech_config_n;
+    memcpy(ech_list + 2, ech_config, ech_config_n);
 }
 
 /* guarded: `size` octets (a multiple of 16) ending exactly against an inaccessible page, with
@@ -116,6 +147,7 @@ static void setup(void)
             static const uint8_t protocols[] = { 2, 'h', '2', 8, 'h', 't', 't', 'p', '/', '1', '.', '1' };
             configs[i].alpn = protocols;                /* (4f: a server's ALPN judged against them) */
             configs[i].alpn_length = sizeof protocols;
+            configs[i].flags = HTTPASM_TLS_CLIENT_ECH;  /* (4f5: its connections may offer ECH) */
         } else {
             /* (4f3: offering delegated_credential too - the hello's offer and its size; a
                server's credential sits under keys no input can make) */
@@ -127,6 +159,7 @@ static void setup(void)
         memories[i] = guarded(configs[i].memory);
     }
     make_session();
+    make_ech();
 }
 
 /* What one tier saw: each call's answer and event, and the output. */
@@ -185,6 +218,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t n)
     uint8_t *memory = memories[hash & 1];
     unsigned mode = (unsigned)(hash >> 1) & 3;              /* 1: a session; 2: with 0-RTT; else none */
     int named = (int)(hash >> 63);                          /* 4f: a server_name offered (the top bit: the cuts use the low ones) */
+    unsigned ech = (hash & 1) == 0 && mode == 0 ? (unsigned)(hash >> 61) & 3 : 0;   /* (4f5) 1: ECH; 2: GREASE */
     size_t cuts[16];
     size_t k = fuzz_cuts(hash >> 3, n, cuts, 16);
     for (size_t t = 0; t < FUZZ_TIERS; t++) {
@@ -200,6 +234,12 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t n)
         if (named && mode == 0) {                       /* (4f: a session is bound to no name) */
             options.server_name = "fuzz.example";
             options.server_name_length = 12;
+        }
+        if (ech == 1) {
+            options.ech_configs = ech_list;
+            options.ech_configs_length = 2 + ech_config_n;
+        } else if (ech == 2) {
+            options.flags |= HTTPASM_TLS_GREASE_ECH;
         }
         FUZZ_CHECK(httpasm_tls13_client_init(&connection, config, memory, config->memory, &options) == 0, "init");
         if (mode == 2)

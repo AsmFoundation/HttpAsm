@@ -78,7 +78,14 @@ family, next to [KvAsm](https://github.com/AsmFoundation/KvAsm) and
 >   caller's own use: every DHKEM (P-256, P-384, P-521, X25519, X448), HKDF-SHA256/384/512,
 >   AES-128-GCM, AES-256-GCM, ChaCha20Poly1305 and export-only, all four modes
 >   (`httpasm_hpke_setup_sender` / `_receiver`, `_seal`, `_open`, `_export`,
->   `_derive_key_pair`), held to the CFRG's 128 vectors octet for octet.
+>   `_derive_key_pair`), held to the CFRG's 128 vectors octet for octet. And Encrypted Client
+>   Hello (RFC 9849), both roles: `httpasm_tls_ech_config_make` makes a server's ECHConfig, a
+>   server configuration's `ech_keys` open outer hellos and answer the inner one (retry configs
+>   to clients it cannot), and a client's `ech_configs` hide its server name and protocols in an
+>   inner hello sealed to the server's key - or send GREASE - with `httpasm_tls13_ech` saying how
+>   it went; against Go's crypto/tls both ways. **A rejected client fails with ech_required and
+>   holds the server's retry configs: trust them only after checking that server's certificate
+>   for the config's public_name.**
 >
 > [docs/DESIGN.md](docs/DESIGN.md) holds the decisions, the architecture and the milestones;
 > [benchmarks/](benchmarks/README.md) holds the measurements.

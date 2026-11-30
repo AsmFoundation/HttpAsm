@@ -773,6 +773,8 @@ HTTPASM_TLS_ALERT_UNKNOWN_PSK_IDENTITY  equ 115
 HTTPASM_TLS_ALERT_CERTIFICATE_REQUIRED  equ 116
 HTTPASM_TLS_ALERT_GENERAL_ERROR         equ 117
 HTTPASM_TLS_ALERT_NO_APPLICATION_PROTOCOL equ 120
+HTTPASM_TLS_ALERT_ECH_REQUIRED          equ 121     ; (4f5, RFC 9849 11.2) a client whose ECH the server
+                                                    ; rejected: sent once the server's Finished verified
 
 HTTPASM_TLS_RECORD_HEADER       equ 5               ; type, legacy_record_version, length
 HTTPASM_TLS_PLAINTEXT_MAX       equ 16384           ; 2^14: a record's content at most (5.1)
@@ -957,6 +959,9 @@ HTTPASM_TLS_CLIENT_TICKET_REQUEST equ 16    ; send ticket_request (RFC 9149) wit
 HTTPASM_TLS_CLIENT_DELEGATED_CREDENTIALS equ 128   ; (4f3, RFC 9345 4.1.1) the ClientHello offers
                                             ; delegated_credential, and a server's credential is
                                             ; taken (validated against the clock: .time required)
+HTTPASM_TLS_CLIENT_ECH          equ 256     ; (4f5, RFC 9849) connections may offer ECH (their options'
+                                            ; .ech_configs): .memory and .output_min count the ECH
+                                            ; span and the outer ClientHello's room
 
 ; Delegated credentials (4f3, RFC 9345)
 HTTPASM_TLS_DC_MAX              equ 65531   ; a credential's octets at most: its extension (4 octets
@@ -990,6 +995,44 @@ endstruc
 
 ; httpasm_tls13_client_options.flags (4e; the options are 4f's)
 HTTPASM_TLS_RESUME_EARLY_DATA   equ 1       ; with a session that allows it, offer early data (0-RTT)
+HTTPASM_TLS_GREASE_ECH          equ 2       ; (4f5, RFC 9849 6.2) without ECH configurations, a GREASE
+                                            ; encrypted_client_hello (random config_id, enc, payload)
+
+; Encrypted Client Hello (4f5, RFC 9849)
+HTTPASM_TLS_ECH_VERSION         equ 0xFE0D  ; ECHConfig.version, and the extension's type
+HTTPASM_TLS_ECH_KEYS_MAX        equ 16      ; a server configuration's ECH keys at most
+HTTPASM_TLS_ECH_RETRY_MAX       equ 4096    ; a server's retry ECHConfigList's octets at most (within
+                                            ; EncryptedExtensions; a config is about 70 octets)
+HTTPASM_TLS_ECH_NONE            equ 0       ; httpasm_tls13_ech: not offered (or GREASE)
+HTTPASM_TLS_ECH_ACCEPTED        equ 1       ; the inner ClientHello answered
+HTTPASM_TLS_ECH_REJECTED        equ 2       ; the outer answered: retry configs, or ECH disabled
+
+; httpasm_tls_ech_key: one ECH key of a server configuration (32 octets, struct size id 42): an
+; ECHConfig (one, whole) and its private key, both the caller's memory, read on every hello whose
+; encrypted_client_hello names its config_id.
+struc httpasm_tls_ech_key
+    .config:            resq 1      ; in: the ECHConfig (version 0xfe0d), as published
+    .config_length:     resq 1      ; in: its octets (with "tls ech" || 0: max_message at most)
+    .key:               resq 1      ; in: its private key, Nsk octets (the public key's half)
+    .key_length:        resq 1      ; in
+endstruc
+
+; httpasm_tls_ech_config_params: what httpasm_tls_ech_config_make builds an ECHConfig from (80
+; octets, struct size id 43).
+struc httpasm_tls_ech_config_params
+    .config_id:         resb 1      ; in: distinct among one server's keys (RFC 9849 4.1)
+    .maximum_name_length: resb 1    ; in: the longest name the server answers for (clients pad to it)
+    .kem:               resw 1      ; in: HTTPASM_HPKE_KEM_*
+    .suite_count:       resd 1      ; in: 1 to 16,383
+    .suites:            resq 1      ; in: suite_count pairs (kdf_id, aead_id), host-order uint16s
+    .key:               resq 1      ; in: the private key (Nsk octets): the public key derived from it
+    .key_length:        resq 1      ; in
+    .public_name:       resq 1      ; in: an LDH host name, not an IPv4 literal (6.1.7)
+    .public_name_length: resq 1     ; in
+    .extensions:        resq 1      ; in: ECHConfigExtension entries as they go out, or 0
+    .extensions_length: resq 1      ; in
+    .reserved:          resq 2      ; zero
+endstruc
 
 ; Server names and protocols (4f: RFC 6066 3, RFC 7301)
 HTTPASM_TLS_SERVER_NAME_MAX     equ 253     ; a client's server_name, octets at most (a DNS name
@@ -1098,7 +1141,13 @@ struc httpasm_tls13_server_config
                                     ; leaf's notBefore + valid_time); 0 without one
     .dc_schemes:        resq 1      ; out: its dc_cert_verify_algorithm (bits 0-15) and its
                                     ; algorithm (16-31); 0 without one
-    .reserved4:         resq 5      ; zero (4f's ECH keys)
+    ; Encrypted Client Hello (4f5, RFC 9849): a shared-mode server's keys
+    .ech_keys:          resq 1      ; in: httpasm_tls_ech_key[ech_key_count] (the caller's memory), or 0
+    .ech_key_count:     resq 1      ; in: 0 to HTTPASM_TLS_ECH_KEYS_MAX
+    .ech_retry:         resq 1      ; in: the ECHConfigList sent as retry_configs when ECH is not
+                                    ; accepted (required with keys: 7.1's MUST)
+    .ech_retry_length:  resq 1      ; in: its octets (6 to HTTPASM_TLS_ECH_RETRY_MAX)
+    .reserved4:         resq 1      ; zero
 endstruc
 
 ; httpasm_tls13_client_config: a client's settings, shared by its connections and read-only while
@@ -1152,7 +1201,8 @@ struc httpasm_tls13_client_config
     .dc_expiry:         resq 1      ; out: its expiry (seconds since 1970); 0 without one
     .dc_schemes:        resq 1      ; out: its dc_cert_verify_algorithm and algorithm (as the
                                     ; server configuration's)
-    .reserved4:         resq 5      ; zero
+    .reserved5:         resq 4      ; zero (the server's ECH keys' place)
+    .reserved4:         resq 1      ; zero
 endstruc
 
 ; httpasm_tls13_client_options: what one client connection offers beyond its configuration (64
@@ -1165,9 +1215,13 @@ struc httpasm_tls13_client_options
     .server_name:       resq 1      ; in: the server's DNS name (RFC 6066 3: ASCII, no trailing dot,
                                     ; not an IP address), not NUL-terminated; 0: no server_name
     .server_name_length: resq 1     ; in: its octets (1 to HTTPASM_TLS_SERVER_NAME_MAX)
-    .flags:             resd 1      ; in: HTTPASM_TLS_RESUME_EARLY_DATA
+    .flags:             resd 1      ; in: HTTPASM_TLS_RESUME_EARLY_DATA, HTTPASM_TLS_GREASE_ECH
     .reserved0:         resd 1      ; zero
-    .reserved:          resq 3      ; zero (4f's ECH configurations)
+    .ech_configs:       resq 1      ; in: an ECHConfigList (4f5, RFC 9849; from DNS, RFC 9848, or a
+                                    ; server's retry configs): the first usable config is offered
+                                    ; (a configuration with HTTPASM_TLS_CLIENT_ECH); 0: none
+    .ech_configs_length: resq 1     ; in: its octets
+    .reserved:          resq 1      ; zero
 endstruc
 
 ; httpasm_tls13_ticket_keys: the server's ticket keys (112 octets, struct size id 35), the
@@ -1238,7 +1292,7 @@ struc httpasm_tls13_pending
     .reserved:          resd 1
 endstruc
 
-; httpasm_tls13_connection: one connection's state (3824 octets, struct size id 33), in the
+; httpasm_tls13_connection: one connection's state (3856 octets, struct size id 33), in the
 ; caller's memory; opaque to callers (the C header gives its size only). Its secrets and keys
 ; are secret: wipe it when done (httpasm_tls13_wipe). The same fields serve both roles; where a
 ; client uses one differently, its comment says so (the client's: 4d).
@@ -1335,6 +1389,16 @@ struc httpasm_tls13_connection
     .server_name:       resb 256    ; [0] the server_name's octets (0: none), then the name: a
                                     ; server's, the ClientHello's (a second must repeat it); a
                                     ; client's, the one it sent (httpasm_tls13_server_name)
+    ; Encrypted Client Hello (4f5)
+    .ech:               resq 1      ; the ECH span (tls/ech.asm's layout), or 0: none
+    .ech_capacity:      resq 1      ; each of its areas' octets (the configuration's max_message)
+    .ech_retry_length:  resq 1      ; a client's: the server's retry configs' octets, kept in the span
+    .ech_suite:         resd 1      ; the HPKE suite in use: kdf_id (bits 0-15), aead_id (16-31)
+    .ech_config_id:     resb 1      ; the config_id in use
+    .ech_state:         resb 1      ; httpasm_tls13_ech's answer + 1: 0 undecided, then 1 + NONE,
+                                    ; ACCEPTED or REJECTED (a server's at the hello, a client's at
+                                    ; the server's first answer)
+    .reserved6:         resw 1
 endstruc
 
 ; -----------------------------------------------------------------------------

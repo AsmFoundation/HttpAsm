@@ -372,6 +372,39 @@ internal sealed class TlsTestClient : IDisposable
     /// <summary>The ServerHello's selected_identity, when it took a PSK.</summary>
     public int? SelectedIdentity { get; private set; }
 
+    /// <summary>
+    /// (4f5) The Encrypted Client Hello offered (RFC 9849 6.1), or null for none. With one, the
+    /// hello <see cref="Hello"/> builds is ClientHelloInner (its encrypted_client_hello of type
+    /// inner after key_share, unless <see cref="Omit"/> names 0xfe0d), and what it sends is
+    /// ClientHelloOuter: the config's public_name as server_name, the inner's other extensions
+    /// but the PSKs and early_data copied, early_data again when the inner offers it, the outer
+    /// encrypted_client_hello sealing EncodedClientHelloInner under the hello as AAD, then a
+    /// GREASE pre_shared_key when the inner offers PSKs (6.1.2). The transcript holds the inner
+    /// hello until the server's answer settles <see cref="EchAccepted"/>.
+    /// </summary>
+    public TlsEchOffer? Ech { get; set; }
+
+    /// <summary>(4f5) Whether the server accepted ECH: null until its first answer settles it (a
+    /// ServerHello's random confirming it, or a HelloRetryRequest's encrypted_client_hello).</summary>
+    public bool? EchAccepted { get; private set; }
+
+    /// <summary>(4f5) The ClientHelloInner messages built, in order.</summary>
+    public List<byte[]> InnerHellos { get; } = [];
+
+    /// <summary>(4f5) The ClientHelloOuter messages sent, in order.</summary>
+    public List<byte[]> OuterHellos { get; } = [];
+
+    /// <summary>The ECH sender's HPKE context (the first hello's; the second seals with it again,
+    /// RFC 9849 6.1.5).</summary>
+    private HpkeReference.Context? echContext;
+
+    /// <summary>The first outer hello's encrypted_client_hello data, sealed: a second hello after
+    /// a retry that rejected ECH carries it again (RFC 8446 4.1.2's same hello).</summary>
+    private byte[]? echFirst;
+
+    /// <summary>The outer hellos' random (both hellos': a second hello keeps the first's).</summary>
+    private readonly byte[] echRandom = RandomNumberGenerator.GetBytes(32);
+
     /// <summary>Whether the server's EncryptedExtensions accepted 0-RTT (early_data in it).</summary>
     public bool EarlyAccepted { get; private set; }
 
@@ -393,6 +426,12 @@ internal sealed class TlsTestClient : IDisposable
     /// <summary>Whether a HelloRetryRequest came (the transcript's first message is then
     /// message_hash's).</summary>
     public bool Retried { get; private set; }
+
+    /// <summary>(4f5) The HelloRetryRequest's encrypted_client_hello data as it came (null: no
+    /// retry, or one without the extension): an accepting server's confirmation, a rejecting
+    /// one's 8 random octets (RFC 9849 7.1's MAY) - which a test tells apart by
+    /// <see cref="EchAccepted"/>.</summary>
+    public byte[]? RetryEch { get; private set; }
 
     /// <summary>The suite the server chose.</summary>
     public ushort Suite { get; private set; }
@@ -650,6 +689,11 @@ internal sealed class TlsTestClient : IDisposable
         Add(43, V8([.. Versions.SelectMany(U16)]));
         Add(45, V8(PskModes));
         Add(51, V16([.. shares.SelectMany(s => (byte[])[.. U16(s.Group), .. V16(ShareOverride.TryGetValue(s.Group, out byte[]? o) ? o : s.Public)])]));
+        if (Ech is not null)
+        {
+            Add(EchReference.Version, [1]);         // (4f5) ClientHelloInner's: type inner (5)
+        }
+
         foreach ((ushort type, byte[] data) in Extra)
         {
             e.Add((type, data));
@@ -661,7 +705,18 @@ internal sealed class TlsTestClient : IDisposable
         }
 
         byte[] message = Psks.Count == 0 ? Assemble(e) : WithPsks(e);
-        messages.Add(message);
+        byte[] sent = message;
+        if (Ech is { } offer)
+        {
+            // (4f5) the hello built is ClientHelloInner, carried encrypted in ClientHelloOuter;
+            // the transcript keeps the inner one (the binders above were over it too) unless a
+            // retry already rejected ECH, when the outer hello is the one the server answers
+            InnerHellos.Add(message);
+            sent = EchOuter(offer, message);
+            OuterHellos.Add(sent);
+        }
+
+        messages.Add(Ech is not null && EchAccepted == false ? sent : message);
         if (OfferEarlyData && !Retried && Psks.Count > 0)
         {
             // the first PSK's early secret, its client early traffic secret over this hello (7.1)
@@ -671,7 +726,137 @@ internal sealed class TlsTestClient : IDisposable
             early = (PskExpand(traffic, "key", [], PskSuite == 0x1301 ? 16 : 32), PskExpand(traffic, "iv", [], 12), 0);
         }
 
-        return Plain(22, message);
+        return Plain(22, sent);
+    }
+
+    /// <summary>
+    /// ClientHelloOuter for a ClientHelloInner (RFC 9849 6.1): legacy_version, the outer random
+    /// (the same in both hellos), the inner's session id, suites and compression methods;
+    /// server_name the config's public_name, the inner's other extensions (not its own
+    /// encrypted_client_hello, the PSKs, early_data) in its order, early_data when the inner
+    /// offers it, the outer encrypted_client_hello, a GREASE pre_shared_key last when the inner
+    /// offers PSKs. The payload: Seal(the hello with the payload zeroed as AAD,
+    /// EncodedClientHelloInner) - the first hello's under a fresh SetupBaseS(pkR, "tls ech" || 0 ||
+    /// ECHConfig) with its enc, a second's under the same context, enc empty (6.1.5). A second
+    /// hello after a retry that rejected ECH carries the first's extension as it was.
+    /// </summary>
+    /// <param name="offer">The offer.</param>
+    /// <param name="innerMessage">ClientHelloInner (the message).</param>
+    /// <returns>ClientHelloOuter (the message).</returns>
+    /// <exception cref="InvalidOperationException">The config's public key makes no shared secret.</exception>
+    private byte[] EchOuter(TlsEchOffer offer, byte[] innerMessage)
+    {
+        EchReference.Hello inner = EchReference.ReadHello(innerMessage[4..], out _);
+        int index = OuterHellos.Count;
+        byte[] name = System.Text.Encoding.ASCII.GetBytes(offer.OuterName ?? offer.Fields.PublicName);
+        var extensions = new List<(ushort Type, byte[] Data)> { (0, V16([0, .. V16(name)])) };
+        foreach ((ushort type, byte[] data) in inner.Extensions)
+        {
+            if (type is not (0 or EchReference.Version or 41 or 42))
+            {
+                extensions.Add((type, data));
+            }
+        }
+
+        if (inner.Extensions.Any(x => x.Type == 42))
+        {
+            extensions.Add((42, []));               // 6.1: early_data in both, or neither
+        }
+
+        offer.OuterEdit?.Invoke(index, extensions);
+        bool copied = index > 0 && EchAccepted == false;
+        byte[] encoded = [];
+        byte[] ech;
+        if (copied)
+        {
+            ech = echFirst ?? throw new InvalidOperationException("no first hello to copy the extension of");
+        }
+        else
+        {
+            encoded = offer.Encode?.Invoke(inner) ?? EchReference.EncodeInner(inner, offer.Compress, offer.Fields.MaximumNameLength);
+            byte[] enc = [];
+            if (index == 0)
+            {
+                HpkeReference.Kem kem = HpkeReference.Kems[offer.Fields.Kem];
+                (byte[] shared, enc) = HpkeReference.Encap(kem, offer.Fields.PublicKey, RandomNumberGenerator.GetBytes(Math.Max(32, kem.Nsk)), null)
+                    ?? throw new InvalidOperationException("the config's key makes no shared secret");
+                echContext = HpkeReference.KeySchedule(kem.Id, offer.Kdf, offer.Aead, 0, shared, EchReference.Info(offer.Octets), [], []);
+            }
+
+            ech = EchReference.Outer(offer.Kdf, offer.Aead, offer.ConfigId ?? offer.Fields.ConfigId, enc, new byte[encoded.Length + 16]);
+            ech = offer.ExtensionEdit?.Invoke(index, ech) ?? ech;
+        }
+
+        int echIndex = extensions.Count;
+        extensions.Add((EchReference.Version, ech));
+        if (inner.Extensions.FirstOrDefault(x => x.Type == 41).Data is byte[] psks)
+        {
+            extensions.Add((41, GreasePsks(psks)));
+        }
+
+        EchReference.Hello outer = inner with { Random = echRandom, Extensions = extensions };
+        byte[] body = EchReference.WriteHello(outer);
+        if (copied)
+        {
+            return Message(1, body);
+        }
+
+        // the payload's place: the fixed fields, the extensions before ours, our header, then the
+        // data's last octets (the AAD is the body as it is: the payload zeros)
+        int at = 2 + 32 + 1 + inner.SessionId.Length + 2 + inner.Suites.Length + 1 + inner.Compression.Length + 2
+            + extensions.Take(echIndex).Sum(x => 4 + x.Data.Length) + 4 + ech.Length - (encoded.Length + 16);
+        byte[] sealedPayload = HpkeReference.Seal(offer.Aead, echContext!, (ulong)index, body, encoded);
+        sealedPayload = offer.PayloadEdit?.Invoke(index, sealedPayload) ?? sealedPayload;
+        if (sealedPayload.Length == encoded.Length + 16)
+        {
+            sealedPayload.CopyTo(body, at);
+            ech = body[(at - (ech.Length - (encoded.Length + 16)))..(at + sealedPayload.Length)];
+        }
+        else
+        {
+            // another length: the extension rebuilt around it (the AAD the server computes then
+            // differs from the one sealed under, as a test of it wants)
+            ech = [.. ech[..^(encoded.Length + 16 + 2)], .. V16(sealedPayload)];
+            extensions[echIndex] = (EchReference.Version, ech);
+            body = EchReference.WriteHello(outer with { Extensions = extensions });
+        }
+
+        if (index == 0)
+        {
+            echFirst = ech;
+        }
+
+        return Message(1, body);
+    }
+
+    /// <summary>A GREASE pre_shared_key (RFC 9849 6.1.2) for the inner hello's: each identity
+    /// random of its length with a random obfuscated_ticket_age, each binder random of its
+    /// length.</summary>
+    /// <param name="psks">The inner hello's OfferedPsks.</param>
+    /// <returns>The GREASE OfferedPsks.</returns>
+    private static byte[] GreasePsks(byte[] psks)
+    {
+        var identities = new List<byte>();
+        int at = 2;
+        int end = 2 + ((psks[0] << 8) | psks[1]);
+        while (at < end)
+        {
+            int n = (psks[at] << 8) | psks[at + 1];
+            identities.AddRange(V16(RandomNumberGenerator.GetBytes(n)));
+            identities.AddRange(RandomNumberGenerator.GetBytes(4));
+            at += 2 + n + 4;
+        }
+
+        var binders = new List<byte>();
+        at = end + 2;
+        while (at < psks.Length)
+        {
+            int n = psks[at];
+            binders.AddRange(V8(RandomNumberGenerator.GetBytes(n)));
+            at += 1 + n;
+        }
+
+        return [.. V16([.. identities]), .. V16([.. binders])];
     }
 
     /// <summary>A ClientHello message of these extensions.</summary>
@@ -976,6 +1161,8 @@ internal sealed class TlsTestClient : IDisposable
         int end = at + 2 + ((body[at] << 8) | body[at + 1]);
         at += 2;
         byte[]? share = null;
+        byte[]? ech = null;
+        int echAt = 0;
         while (at < end)
         {
             int type = (body[at] << 8) | body[at + 1];
@@ -992,17 +1179,77 @@ internal sealed class TlsTestClient : IDisposable
                 SelectedIdentity = (data[0] << 8) | data[1];
             }
 
+            if (type == EchReference.Version)
+            {
+                ech = data;
+                echAt = 4 + at + 4;                 // (in the message: its header first)
+            }
+
             at += 4 + n;
         }
 
         if (retry)
         {
+            RetryEch = ech;
+            if (Ech is not null && EchAccepted is null)
+            {
+                // (4f5, RFC 9849 6.1.4) the retry's encrypted_client_hello settles ECH: none,
+                // rejected; not 8 octets, decode_error; else accepted when its octets are the
+                // confirmation over message_hash(ClientHelloInner1) and this retry with them
+                // zeroed (7.2.1). Rejected: the outer hello is the transcript's from here
+                if (ech is null)
+                {
+                    EchAccepted = false;
+                }
+                else
+                {
+                    if (ech.Length != 8)
+                    {
+                        throw new InvalidDataException("decode_error: a HelloRetryRequest's encrypted_client_hello is not 8 octets");
+                    }
+
+                    byte[] zeroed = [.. message];
+                    zeroed.AsSpan(echAt, 8).Clear();
+                    byte[] inner = Digest(messages[0]);
+                    byte[] th = Digest([254, 0, 0, (byte)inner.Length, .. inner, .. zeroed]);
+                    EchAccepted = CryptographicOperations.FixedTimeEquals(EchReference.Confirmation(Hash.Name, random, th, true), ech);
+                }
+
+                if (EchAccepted == false)
+                {
+                    messages[0] = OuterHellos[0];
+                }
+            }
+
             // 4.1: the transcript's first hello becomes message_hash(Hash(ClientHello1))
             byte[] first = Digest(messages[0]);
             messages[0] = [254, 0, 0, (byte)first.Length, .. first];
             messages.Add(message);
             Retried = true;
             return;
+        }
+
+        if (Ech is not null && EchAccepted is not false)
+        {
+            // (4f5, RFC 9849 6.1.4, 7.2) the random's last 8 octets against the confirmation over
+            // the inner transcript through this ServerHello with them zeroed: equal, accepted;
+            // else rejected (the outer hello the transcript's) - after a retry that accepted,
+            // a ServerHello that does not confirm is illegal_parameter (6.1.5)
+            byte[] zeroed = [.. message];
+            zeroed.AsSpan(4 + 2 + 24, 8).Clear();
+            byte[] th = Digest([.. messages.SelectMany(m => m), .. zeroed]);
+            bool confirmed = CryptographicOperations.FixedTimeEquals(EchReference.Confirmation(Hash.Name, random, th, false), body.AsSpan(26, 8));
+            if (EchAccepted == true && !confirmed)
+            {
+                throw new InvalidDataException("illegal_parameter: the ServerHello after an accepting HelloRetryRequest does not confirm ECH");
+            }
+
+            if (!confirmed)
+            {
+                messages[0] = OuterHellos[0];
+            }
+
+            EchAccepted = confirmed;
         }
 
         messages.Add(message);

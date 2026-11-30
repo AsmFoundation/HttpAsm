@@ -19,7 +19,11 @@
  * a hello's ALPN chosen from, or no_application_protocol) and keeps a key log (each secret read
  * whole); [1] has an SNI callback - a name beginning "x" refused with unrecognized_name, one
  * beginning "s" switched to [0], any other kept - so a hello's server_name reaches the copy, the
- * callback and the switch. For every input, at every CPU tier, it requires:
+ * callback and the switch. 4f5's: configuration [1] holds an ECH key (X25519, its config and retry
+ * list), so a hello's encrypted_client_hello is judged - its syntax, an inner one from the
+ * network refused, an outer one opened by no key (random octets do not open: tests/fuzz/ech.c
+ * seals inputs that do) rejected with retry configs. For every input, at every CPU tier, it
+ * requires:
  *   - each call's answer one receive may give: the octets of one record (no more than given), 0
  *     only when no record is whole and with no event, -1 with EVENT_FAILED; the events only
  *     those a client that cannot key may cause (NONE, CLOSED; and EARLY_DATA, the prefix's own
@@ -140,6 +144,33 @@ static void fuzz_keylog(void *context, const char *label, const uint8_t random[3
     fuzz_logged += sum;
 }
 
+/* (4f5) an ECH key (X25519, a fuzz key), its ECHConfig made at setup, and its retry list */
+static const uint8_t ech_sk[32] = {
+    0x61, 0x0e, 0xc8, 0x4f, 0x1b, 0x22, 0x9d, 0x70, 0x38, 0x55, 0xa7, 0x0c, 0x13, 0x9f, 0x44, 0xe2,
+    0x5a, 0x80, 0x07, 0xbd, 0x2e, 0x63, 0x91, 0xd4, 0x7c, 0x0f, 0x36, 0xaa, 0x58, 0x1d, 0xc9, 0x40,
+};
+static uint8_t ech_config[128];
+static size_t ech_config_n;
+static uint8_t ech_list[2 + 128];
+
+/* make_ech: the ECHConfig of ech_sk (config_id 7, HKDF-SHA256 with AES-128-GCM, maximum name
+ * length 32, public_name public.example) and its ECHConfigList. Aborts when the maker refuses. */
+static void make_ech(void)
+{
+    static const uint16_t suites[2] = { HTTPASM_HPKE_KDF_SHA256, HTTPASM_HPKE_AEAD_AES128_GCM };
+    httpasm_tls_ech_config_params params = {
+        .config_id = 7, .maximum_name_length = 32, .kem = HTTPASM_HPKE_KEM_X25519_SHA256,
+        .suite_count = 1, .suites = suites, .key = ech_sk, .key_length = sizeof ech_sk,
+        .public_name = (const uint8_t *)"public.example", .public_name_length = 14,
+    };
+    int64_t made = httpasm_tls_ech_config_make(ech_config, sizeof ech_config, &params);
+    if (made <= 0)
+        abort();
+    ech_config_n = (size_t)made;
+    ech_list[0] = (uint8_t)(ech_config_n >> 8), ech_list[1] = (uint8_t)ech_config_n;
+    memcpy(ech_list + 2, ech_config, ech_config_n);
+}
+
 /* reset_replay: the replay filter started afresh (a generation past its start: 0-RTT is not
  * refused for that), so a tier sees the prefix's hello as new as the first tier did. */
 static void reset_replay(void)
@@ -231,6 +262,9 @@ static void setup(void)
         abort();
     const uint8_t *chain[1] = { cert_der };
     size_t lengths[1] = { sizeof cert_der };
+    make_ech();
+    static httpasm_tls_ech_key ech_key;
+    ech_key = (httpasm_tls_ech_key){ ech_config, ech_config_n, ech_sk, sizeof ech_sk };
     for (int i = 0; i < 2; i++) {
         configs[i].key = &key;
         configs[i].random = draw;
@@ -246,6 +280,10 @@ static void setup(void)
             configs[i].keylog = fuzz_keylog;
         } else {
             configs[i].sni = fuzz_sni;
+            configs[i].ech_keys = &ech_key;             /* (4f5) */
+            configs[i].ech_key_count = 1;
+            configs[i].ech_retry = ech_list;
+            configs[i].ech_retry_length = 2 + ech_config_n;
         }
         if (httpasm_tls13_server_config_init(&configs[i], chain, lengths, 1, certificates[i], sizeof certificates[i]) != 0)
             abort();

@@ -48,6 +48,10 @@ default rel
 %include "httpasm_core.inc"
 %include "tls/engine.inc"
 
+extern ha_tls_ech_config_read
+extern ha_tls_ech_nsk
+extern httpasm_hpke_public_key
+
 extern httpasm_certificate_read
 extern httpasm_public_key_read
 extern httpasm_private_key_matches
@@ -239,6 +243,10 @@ httpasm_tls13_server_config_init:
     call    ha_tls_config_names
     test    eax, eax
     jnz     .refused
+    ; ---- 4f5: the ECH keys and the retry configs (RFC 9849 7), against max_message
+    call    ha_tls_config_ech
+    test    eax, eax
+    jnz     .refused
     ; ---- the chain: each certificate read, the leaf's key the configuration's, the message built
     ; (two with a credential)
     mov     rdi, r12
@@ -313,6 +321,11 @@ httpasm_tls13_server_config_init:
     add     rax, 4
 .certificate_sized:
     add     rax, 4 + 2 + CF_EXTENSIONS + 7 + 255    ; EncryptedExtensions
+    cmp     qword [rbx + httpasm_tls13_server_config.ech_key_count], 0
+    je      .ee_sized
+    add     rax, 4                          ; (4f5) encrypted_client_hello's retry configs
+    add     rax, [rbx + httpasm_tls13_server_config.ech_retry_length]
+.ee_sized:
     add     rax, 4 + 1 + 2 + CF_EXTENSIONS  ; CertificateRequest
     lea     rax, [rax + r9 + 4 + 2 + 2]     ; CertificateVerify
     add     rax, 4 + 48                     ; Finished
@@ -329,6 +342,10 @@ httpasm_tls13_server_config_init:
     ; then the HelloRetryRequest's record (93) and change_cipher_spec's (6), the ServerHello's
     ; (95, the share, and pre_shared_key's 6), the alert reserve and a KeyUpdate's record (27)
     lea     r10, [rax + r8 + 93 + 6 + 95 + 6 + TE_ALERT_RESERVE + 27]
+    cmp     qword [rbx + httpasm_tls13_server_config.ech_key_count], 0
+    je      .retry_sized
+    add     r10, 12                         ; (4f5) the retry's encrypted_client_hello (7.2.1)
+.retry_sized:
     ; the tickets the client's Finished sends (4e), the flight long taken by then: each a
     ; NewSessionTicket of 26 octets and its identity (a sealed ticket's, or the most a store's
     ; may be), in 63-octet records like the flight; the larger count, the reserve and a
@@ -368,6 +385,11 @@ httpasm_tls13_server_config_init:
 .peer_span:
     add     rax, rcx
 .rounded:
+    ; (4f5) with ECH keys, the ECH span: the HPKE context and two max_message areas
+    cmp     qword [rbx + httpasm_tls13_server_config.ech_key_count], 0
+    je      .ech_sized
+    lea     rax, [rax + rcx * 2 + ES_SERVER]
+.ech_sized:
     add     rax, 15
     and     rax, -16
     mov     [rbx + httpasm_tls13_server_config.memory], rax
@@ -389,7 +411,10 @@ httpasm_tls13_server_config_init:
 ;   since a retry may name any), a key that makes no TLS 1.3 signature, protocols (4f) that are
 ;   not a ProtocolNameList's contents, a reserved field not zero, lists so long that the
 ;   largest ClientHello would not fit one record (2^14 octets: the protocols' list is what can
-;   make it so), HTTPASM_TLS_CLIENT_DELEGATED_CREDENTIALS without a clock, or a delegated
+;   make it so; with HTTPASM_TLS_CLIENT_ECH, 4f5, the hello that goes is the outer one - twice
+;   the inner and 1,024 octets at most, in as many records as it takes - and a max_message under
+;   the inner hello and 1,024 is what is refused),
+;   HTTPASM_TLS_CLIENT_DELEGATED_CREDENTIALS without a clock, or a delegated
 ;   credential (4f3: .dc) without a key and chain, or one the leaf could not have delegated to
 ;   .dc_key (ha_tls_config_dc); -2 for a certificate that does not parse, one over 2^24 - 1
 ;   octets, or a leaf whose key is not config->key's; -3 when buffer is too small
@@ -428,7 +453,7 @@ httpasm_tls13_client_config_init:
     call    ha_tls_config_lists
     test    eax, eax
     jnz     .done
-    test    dword [rbx + httpasm_tls13_client_config.flags], ~(HTTPASM_TLS_CLIENT_POST_AUTH | HTTPASM_TLS_CLIENT_TICKET_REQUEST | HTTPASM_TLS_CLIENT_DELEGATED_CREDENTIALS)
+    test    dword [rbx + httpasm_tls13_client_config.flags], ~(HTTPASM_TLS_CLIENT_POST_AUTH | HTTPASM_TLS_CLIENT_TICKET_REQUEST | HTTPASM_TLS_CLIENT_DELEGATED_CREDENTIALS | HTTPASM_TLS_CLIENT_ECH)
     jnz     .refused
     ; (4f3) taking a server's credential needs a clock to judge its expiry by
     test    dword [rbx + httpasm_tls13_client_config.flags], HTTPASM_TLS_CLIENT_DELEGATED_CREDENTIALS
@@ -439,6 +464,12 @@ httpasm_tls13_client_config_init:
     ; ---- 4f: the protocols offered and the reserved fields (both roles' shared check)
     call    ha_tls_config_names
     test    eax, eax
+    jnz     .refused
+    ; (4f5) .reserved5: the server's ECH keys' place, zero in a client's
+    mov     rax, [rbx + httpasm_tls13_client_config.reserved5]
+    or      rax, [rbx + httpasm_tls13_client_config.reserved5 + 8]
+    or      rax, [rbx + httpasm_tls13_client_config.reserved5 + 16]
+    or      rax, [rbx + httpasm_tls13_client_config.reserved5 + 24]
     jnz     .refused
     ; ---- the shares: share_count of the list's first groups
     mov     eax, [rbx + httpasm_tls13_client_config.share_count]
@@ -574,9 +605,31 @@ httpasm_tls13_client_config_init:
     cmp     rcx, r10
     cmovb   rcx, r10
     lea     rax, [rax + rcx + 4 + 2 + TE_COOKIE_MAX]
+    ; (4f5) with ECH: the inner hello's encrypted_client_hello (5); the ECH span's areas
+    ; (max_message each) hold the inner hello with 1,024 octets to spare (its encoding's padding
+    ; and tag, the first outer extension's head and enc: ha_tls_ech_outer); and what goes out is
+    ; the outer hello, twice the inner's and 1,024 at most (the public_name, the extension's head
+    ; and enc, EncodedClientHelloInner) - or a GREASE hello, which is less
+    test    dword [rbx + httpasm_tls13_client_config.flags], HTTPASM_TLS_CLIENT_ECH
+    jz      .ech_sized
+    add     rax, 5
+    mov     ecx, [rbx + httpasm_tls13_client_config.max_message]
+    lea     rdx, [rax + 1024]
+    cmp     rdx, rcx
+    ja      .too_long                       ; areas too small for the inner hello
+    lea     rax, [rax * 2 + 1024]
+    ; that many octets go in records of 2^14 (ha_tls_out_split: the outer hello, or a GREASE
+    ; one, may span them - RFC 9846 5.1), each its header
+    lea     rcx, [rax + HTTPASM_TLS_PLAINTEXT_MAX - 1]
+    shr     rcx, 14
+    lea     rcx, [rcx + rcx * 4]
+    add     rax, rcx
+    jmp     .hello_sized
+.ech_sized:
     ; one record holds it (its content, the message, 2^14 octets at most)
     cmp     rax, HTTPASM_TLS_RECORD_HEADER + HTTPASM_TLS_PLAINTEXT_MAX
     ja      .too_long
+.hello_sized:
     add     rax, 6                          ; (+ change_cipher_spec's record)
     mov     r10, rax                        ; the hello's room
     ; the flight or a post-handshake answer: Certificate (ours, or an empty one) with a 255-octet
@@ -623,9 +676,16 @@ httpasm_tls13_client_config_init:
     and     rax, -64
     mov     [rbx + httpasm_tls13_client_config.output_min], rax
     ; memory: the reassembly span and the peer-chain span (max_message each: client_init's
-    ; split) and output_min, rounded to 16
+    ; split), with ECH (4f5) the ECH span (its head and three max_message areas), and
+    ; output_min, rounded to 16
     mov     ecx, [rbx + httpasm_tls13_client_config.max_message]
-    lea     rax, [rax + rcx * 2 + 15]
+    lea     rax, [rax + rcx * 2]
+    test    dword [rbx + httpasm_tls13_client_config.flags], HTTPASM_TLS_CLIENT_ECH
+    jz      .memory_summed
+    lea     rax, [rax + rcx * 2 + ES_CLIENT]
+    add     rax, rcx
+.memory_summed:
+    add     rax, 15
     and     rax, -16
     mov     [rbx + httpasm_tls13_client_config.memory], rax
     xor     eax, eax
@@ -636,12 +696,141 @@ httpasm_tls13_client_config_init:
 .end:
 
 ; -----------------------------------------------------------------------------
+; ha_tls_config_ech: rbx = a server configuration (max_message set) -> eax = 0, or -1: keys
+;   without a retry list or a retry list without keys, more than HTTPASM_TLS_ECH_KEYS_MAX keys or
+;   none behind a count (a NULL array), a key whose config is not one usable ECHConfig exactly
+;   (ha_tls_ech_config_read: version 0xfe0d, a KEM and a suite of ours, a public_name 6.1.7
+;   takes, no mandatory extension we lack - the octets past it refused too), whose config and
+;   "tls ech" || 0 do not fit the ECH span's area A (max_message), whose private key is not Nsk
+;   octets or not its public key's half (httpasm_hpke_public_key's answer compared), a retry list
+;   that is not an ECHConfigList (a uint16 length, the rest whole ECHConfigs, 4 octets at least:
+;   httpasm_tls13_ech's syntax) or does not fit EncryptedExtensions (HTTPASM_TLS_ECH_RETRY_MAX).
+;   Keys the configuration's own memory: read at every hello naming their config_id. Called from
+;   an aligned body (its pushes realign); keeps rbx, r12-r15.
+; -----------------------------------------------------------------------------
+CE_FIELDS       equ 0                       ; ha_tls_ech_config_read's (EC_SIZE)
+CE_PUBLIC       equ EC_SIZE                 ; the public key derived (133 at most)
+CE_INDEX        equ CE_PUBLIC + 144
+CE_FRAME        equ (CE_INDEX + 8 + 15) / 16 * 16 + 8   ; (two pushes + this: rsp 16-aligned at the calls)
+
+global ha_tls_config_ech:function hidden (ha_tls_config_ech.end - ha_tls_config_ech)
+align 16
+ha_tls_config_ech:
+    push    rbp
+    push    r12
+    sub     rsp, CE_FRAME
+    mov     rcx, [rbx + httpasm_tls13_server_config.ech_key_count]
+    mov     rdx, [rbx + httpasm_tls13_server_config.ech_retry_length]
+    test    rcx, rcx
+    jnz     .keys
+    test    rdx, rdx
+    jnz     .bad                            ; a retry list without keys: nothing would send it
+    cmp     qword [rbx + httpasm_tls13_server_config.ech_keys], 0
+    jne     .bad                            ; (keys given, none counted: a caller's slip)
+    cmp     qword [rbx + httpasm_tls13_server_config.ech_retry], 0
+    jne     .bad
+    xor     eax, eax
+    jmp     .done
+.keys:
+    cmp     rcx, HTTPASM_TLS_ECH_KEYS_MAX
+    ja      .bad
+    cmp     qword [rbx + httpasm_tls13_server_config.ech_keys], 0
+    je      .bad
+    ; ---- the retry list: an ECHConfigList whole, within EncryptedExtensions' bound
+    mov     rsi, [rbx + httpasm_tls13_server_config.ech_retry]
+    test    rsi, rsi
+    jz      .bad
+    cmp     rdx, 2 + 4
+    jb      .bad
+    cmp     rdx, HTTPASM_TLS_ECH_RETRY_MAX
+    ja      .bad
+    movzx   eax, word [rsi]
+    xchg    al, ah
+    add     rax, 2
+    cmp     rax, rdx
+    jne     .bad
+    add     rdx, rsi                        ; the end
+    add     rsi, 2
+.retry_config:
+    cmp     rsi, rdx
+    je      .retry_read
+    lea     rax, [rsi + 4]
+    cmp     rax, rdx
+    ja      .bad
+    movzx   ecx, word [rsi + 2]
+    xchg    cl, ch
+    add     rax, rcx
+    cmp     rax, rdx
+    ja      .bad
+    mov     rsi, rax
+    jmp     .retry_config
+.retry_read:
+    ; ---- each key: its config, its fit, its private key's half
+    mov     qword [rsp + CE_INDEX], 0
+.key:
+    mov     rcx, [rsp + CE_INDEX]
+    cmp     rcx, [rbx + httpasm_tls13_server_config.ech_key_count]
+    jae     .good
+    shl     rcx, 5                          ; (httpasm_tls_ech_key: 32 octets)
+    add     rcx, [rbx + httpasm_tls13_server_config.ech_keys]
+    mov     rbp, rcx
+    mov     rsi, [rbp + httpasm_tls_ech_key.config]
+    mov     rdx, [rbp + httpasm_tls_ech_key.config_length]
+    test    rsi, rsi
+    jz      .bad
+    lea     rax, [rdx + 8]
+    mov     ecx, [rbx + httpasm_tls13_server_config.max_message]
+    cmp     rax, rcx
+    ja      .bad                            ; "tls ech" || 0 || ECHConfig past area A
+    lea     rdi, [rsp + CE_FIELDS]
+    call    ha_tls_ech_config_read
+    test    eax, eax
+    jnz     .bad
+    cmp     dword [rsp + CE_FIELDS + EC_USABLE], 0
+    jne     .bad                            ; one a client would ignore: ours to fix
+    mov     rax, [rsp + CE_FIELDS + EC_LENGTH]
+    cmp     rax, [rbp + httpasm_tls_ech_key.config_length]
+    jne     .bad                            ; octets past the one config
+    mov     eax, [rsp + CE_FIELDS + EC_KEM]
+    call    ha_tls_ech_nsk
+    cmp     rax, [rbp + httpasm_tls_ech_key.key_length]
+    jne     .bad
+    cmp     qword [rbp + httpasm_tls_ech_key.key], 0
+    je      .bad
+    mov     edi, [rsp + CE_FIELDS + EC_KEM]
+    mov     rsi, [rbp + httpasm_tls_ech_key.key]
+    lea     rdx, [rsp + CE_PUBLIC]
+    call    httpasm_hpke_public_key
+    test    eax, eax                        ; (declassified there: a key out of range)
+    jnz     .bad
+    HA_DECLASSIFY_MEM rsp + CE_PUBLIC, 133  ; (a public key: compared with the published one)
+    lea     rsi, [rsp + CE_PUBLIC]
+    mov     rdi, [rsp + CE_FIELDS + EC_KEY]
+    mov     rcx, [rsp + CE_FIELDS + EC_KEY_LENGTH]
+    repe    cmpsb
+    jne     .bad                            ; the private key is not the config's key's half
+    inc     qword [rsp + CE_INDEX]
+    jmp     .key
+.good:
+    xor     eax, eax
+    jmp     .done
+.bad:
+    mov     eax, -1
+.done:
+    add     rsp, CE_FRAME
+    pop     r12
+    pop     rbp
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
 ; ha_tls_config_names: rbx = a configuration (either role's: the fields both have, 4f) -> eax = 0,
 ;   or -1 for protocols that are not a ProtocolNameList's contents (a list without a length, a
 ;   length without a list, or ha_tls_alpn_check's refusal), a delegated credential's fields
 ;   apart (4f3: .dc without .dc_length of 1 to HTTPASM_TLS_DC_MAX and .dc_key, or either of
-;   those without .dc), a .reserved4 octet not zero (a later library's field, which this one
-;   would not honor), or in a build assembled with HTTPASM_NO_KEYLOG a key log callback
+;   those without .dc), .reserved4 not zero (a later library's field, which this one would not
+;   honor; 4f5's ECH fields precede it: the server's keys, the client's .reserved5, each role's
+;   init checks its own), or in a build assembled with HTTPASM_NO_KEYLOG a key log callback
 ;   (tls/keylog.asm). A leaf: clobbers rax, rcx, rdx, rsi.
 ; -----------------------------------------------------------------------------
 global ha_tls_config_names:function hidden (ha_tls_config_names.end - ha_tls_config_names)
@@ -682,14 +871,8 @@ ha_tls_config_names:
     je      .bad
 .reserved_fields:
     xor     eax, eax
-    xor     ecx, ecx
-.zero:
-    or      rax, [rbx + httpasm_tls13_server_config.reserved4 + rcx * 8]
-    inc     ecx
-    cmp     ecx, 5
-    jb      .zero
-    test    rax, rax
-    jnz     .bad
+    cmp     qword [rbx + httpasm_tls13_server_config.reserved4], 0
+    jne     .bad
     ret
 .bad:
     mov     eax, -1

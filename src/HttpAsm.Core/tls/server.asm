@@ -33,7 +33,9 @@
 ;
 ; What our messages carry: the ServerHello, key_share then supported_versions (RFC 8448's
 ; server's order); the HelloRetryRequest, the same with key_share's selected_group (no cookie:
-; the server keeps its state); EncryptedExtensions, supported_groups (the configuration's list:
+; the server keeps its state), then (4f5) encrypted_client_hello answering an outer hello - its
+; confirmation when ECH was accepted, 8 random octets when it was rejected (RFC 9849 7.1's MAY,
+; so the retry does not tell the two apart); EncryptedExtensions, supported_groups (the configuration's list:
 ; 4.3.7's SHOULD, sent always, as RFC 8448's server does), record_size_limit when the client sent
 ; one (2^14 + 1: we take whole records, and the client's own limit then bounds every record we
 ; protect, RFC 8449), server_name empty when the client named one (RFC 6066's acknowledgment),
@@ -54,6 +56,9 @@ extern httpasm_tls13_derive_secret
 extern httpasm_tls13_finished
 extern ha_tls_draw
 extern ha_tls_transcript_init
+extern ha_tls_ech_open                     ; (4f5: tls/ech.asm)
+extern ha_tls_ech_inner
+extern ha_tls_ech_confirm
 extern ha_tls_transcript_add
 extern ha_tls_transcript_hash
 extern ha_tls_out_free
@@ -200,30 +205,47 @@ httpasm_tls13_server_init:
 .peer_span:
     mov     r9, r8                          ; a Certificate message's most: max_message
 .spans:
+    ; (4f5) with ECH keys, the ECH span: the HPKE context and two max_message areas (r11: eax
+    ; is the -1 every refusal below answers)
+    xor     r11d, r11d
+    cmp     qword [rsi + httpasm_tls13_server_config.ech_key_count], 0
+    je      .ech_measured
+    lea     r11, [r8 * 2 + ES_SERVER]
+.ech_measured:
     lea     r10, [r8 + r9]                  ; (two uint32s: no carry)
+    add     r10, r11
     add     r10, [rsi + httpasm_tls13_server_config.output_min]
     jc      .done                           ; (an output_min near 2^64: no length holds it)
     cmp     rcx, r10
     jb      .done
+    push    r11                             ; (the ECH span's octets, past the zeroing)
     mov     r10, rdx                        ; memory
     mov     r11, rcx                        ; its length
     mov     rdx, rdi                        ; the connection (rdi goes to the zeroing)
     xor     eax, eax
     mov     ecx, httpasm_tls13_connection_size / 8
     rep     stosq                           ; TS_START, no flags, no keys, no peer span
+    pop     rax                             ; the ECH span's octets (0: none)
     mov     [rdx + httpasm_tls13_connection.config], rsi
     mov     [rdx + httpasm_tls13_connection.message], r10
     mov     [rdx + httpasm_tls13_connection.message_capacity], r8
     add     r10, r8                         ; past the reassembly span
     test    r9, r9
-    jz      .output
+    jz      .ech_span
     mov     [rdx + httpasm_tls13_connection.peer], r10
     mov     [rdx + httpasm_tls13_connection.peer_capacity], r9
     add     r10, r9
+.ech_span:
+    test    rax, rax
+    jz      .output
+    mov     [rdx + httpasm_tls13_connection.ech], r10
+    mov     [rdx + httpasm_tls13_connection.ech_capacity], r8
+    add     r10, rax
 .output:
     mov     [rdx + httpasm_tls13_connection.output], r10
     sub     r11, r8
     sub     r11, r9
+    sub     r11, rax
     mov     [rdx + httpasm_tls13_connection.output_capacity], r11
     xor     eax, eax
 .done:
@@ -407,6 +429,11 @@ ha_tls_server_message:
     lea     rdx, [r12 + 4]
     lea     rcx, [r13 - 4]
     call    httpasm_tls13_hello_read
+    test    eax, eax
+    jnz     .answer
+    ; (4f5) Encrypted Client Hello: an outer hello our keys open is answered as its inner one
+    ; (r12, r13 and SV_HELLO then the inner hello's: .ech)
+    call    .ech
     test    eax, eax
     jnz     .answer
     ; legacy_version 0x0303 (4.2.2: a server receiving another value MUST abort with
@@ -792,6 +819,29 @@ ha_tls_server_message:
     mov     dword [rdi + 11], 0x02002B00    ; supported_versions: 00 2b 00 02
     mov     word [rdi + 15], 0x0403         ; 03 04
     add     rdi, 17
+    ; (4f5) an outer hello's ECH: encrypted_client_hello with 8 octets - accepted, zeros, its
+    ; confirmation below (7.2.1); rejected (no key opened it, GREASE among those), 8 random
+    ; octets (7.1's MAY, 10.10.4: the retry then looks the same whether ECH was accepted, so an
+    ; observer cannot tell a rejection or GREASE from an acceptance by its extensions; a client
+    ; checks them as a confirmation, which they are not: 6.1.4's rejection). An inner hello off
+    ; the network or none: no extension
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_ECH_OFFERED
+    jz      .retry_measured
+    mov     dword [rdi], 0x08000DFE         ; fe 0d 00 08
+    mov     qword [rdi + 4], 0
+    add     rdi, 12
+    mov     byte [rdi - 12 - 17 + 4], 24    ; the extensions' length: 12 + 12
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_ECH_ACCEPTED
+    jnz     .retry_measured
+    lea     r12, [rdi - 8]                  ; (r12: free until the message's octets below; the
+    mov     rdi, r12                        ;  draw calls the caller's C source, clobbering rdi)
+    mov     esi, 8
+    call    ha_tls_draw
+    test    eax, eax
+    jnz     .answer                         ; the random source failed: internal_error, in the clear
+    HA_DECLASSIFY_MEM r12, 8                ; (public by design: they go out in the retry)
+    lea     rdi, [r12 + 8]
+.retry_measured:
     lea     rax, [rbp + SV_MESSAGE]
     sub     rdi, rax
     mov     r12, rdi                        ; the message's octets
@@ -799,6 +849,17 @@ ha_tls_server_message:
     bswap   eax
     mov     al, HTTPASM_TLS_SERVER_HELLO
     mov     [rbp + SV_MESSAGE], eax
+    ; (4f5) the retry's confirmation (7.2.1) over message_hash and this retry, its 8 octets zeros
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_ECH_ACCEPTED
+    jz      .retry_confirmed
+    lea     rsi, [rbp + SV_MESSAGE]
+    lea     rdi, [rsi + r12 - 8]            ; the extension's 8 octets, the message's last
+    mov     rdx, r12
+    lea     rcx, [rbx + httpasm_tls13_connection.client_random]
+    mov     r8d, 1
+    lea     r9, [rbx + httpasm_tls13_connection.transcript]   ; (message_hash in it)
+    call    ha_tls_ech_confirm
+.retry_confirmed:
     lea     rsi, [rbp + SV_MESSAGE]
     mov     rdx, r12
     call    ha_tls_transcript_add
@@ -904,6 +965,21 @@ ha_tls_server_message:
     bswap   eax
     mov     al, HTTPASM_TLS_SERVER_HELLO
     mov     [rdi], eax
+    ; (4f5) ECH accepted: the random's last 8 octets the confirmation (RFC 9849 7.2) - zeroed,
+    ; the transcript through this ServerHello hashed, HKDF-Expand-Label over it written in
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_ECH_ACCEPTED
+    jz      .sh_confirmed
+    mov     qword [rdi + 4 + 2 + 24], 0     ; random[24..32)
+    HA_DECLASSIFY_MEM rdi, r12              ; (public by design: the message we send, hashed now)
+    mov     rsi, rdi
+    lea     rdi, [rsi + 4 + 2 + 24]         ; (written after the hash: ha_tls_ech_confirm hashes first)
+    mov     rdx, r12
+    lea     rcx, [rbx + httpasm_tls13_connection.client_random]   ; (ClientHelloInner's)
+    xor     r8d, r8d
+    lea     r9, [rbx + httpasm_tls13_connection.transcript]
+    call    ha_tls_ech_confirm
+    mov     rdi, [rbp + SV_SH]
+.sh_confirmed:
     ; the ServerHello goes out as it is: its random and our share, drawn and computed from
     ; secrets, are published with it (and hashed into the transcript, which signatures and
     ; verifications then read)
@@ -982,11 +1058,21 @@ ha_tls_server_message:
     ; ---- the flight
     call    ha_tls_flight_begin
     call    .encrypted_extensions
+    mov     r14, rdx                        ; (4f5) the retry configs' octets to put after it
     lea     rsi, [rbp + SV_MESSAGE]
     mov     rdx, rax
     call    .put
     test    eax, eax
     jnz     .answer
+    test    r14, r14
+    jz      .ee_put
+    mov     rax, [rbx + httpasm_tls13_connection.config]
+    mov     rsi, [rax + httpasm_tls13_server_config.ech_retry]
+    mov     rdx, r14
+    call    .put
+    test    eax, eax
+    jnz     .answer
+.ee_put:
     ; a resumed handshake (4e) is authenticated by its PSK: no CertificateRequest (4.4.2: not in
     ; a PSK handshake's main flight), no Certificate, no CertificateVerify (4.4)
     test    dword [rbx + httpasm_tls13_connection.flags], TF_RESUMED
@@ -2109,22 +2195,155 @@ ha_tls_server_message:
     ; ticket_request's answer (RFC 9149 3: a server that uses the client's request MUST send
     ; it): how many tickets we will send
     test    dword [rbx + httpasm_tls13_connection.flags], TF_TICKET_REQUEST
-    jz      .ee_done
+    jz      .ee_ech
     mov     dword [rdi], 0x01003A00         ; ticket_request: 00 3a 00 01
     movzx   eax, byte [rbx + httpasm_tls13_connection.tickets_owed]
     mov     [rdi + 4], al                   ; expected_count
     add     rdi, 5
+.ee_ech:
+    ; (4f5) ECH offered and not accepted, with keys of ours: our retry configs (RFC 9849 7.1),
+    ; last; the list itself the caller puts after this part (its octets in rdx)
+    xor     r8d, r8d
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_ECH_OFFERED
+    jz      .ee_done
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_ECH_ACCEPTED
+    jnz     .ee_done
+    mov     rax, [rbx + httpasm_tls13_connection.config]
+    mov     r8, [rax + httpasm_tls13_server_config.ech_retry_length]
+    mov     word [rdi], 0x0DFE              ; encrypted_client_hello: fe 0d
+    mov     eax, r8d
+    xchg    al, ah
+    mov     [rdi + 2], ax                   ; its data: the ECHConfigList, its own length within
+    add     rdi, 4
 .ee_done:
     lea     rax, [rbp + SV_MESSAGE]
-    sub     rdi, rax                        ; the message's octets
-    lea     edx, [rdi - 6]
+    sub     rdi, rax                        ; the message's part in SV_MESSAGE
+    lea     edx, [rdi + r8 - 6]
     xchg    dl, dh
-    mov     [rax + 4], dx                   ; the extensions' length
-    lea     edx, [rdi - 4]
+    mov     [rax + 4], dx                   ; the extensions' length (the retry list's within)
+    lea     edx, [rdi + r8 - 4]
     bswap   edx
     mov     dl, HTTPASM_TLS_ENCRYPTED_EXTENSIONS
     mov     [rax], edx
     mov     rax, rdi
+    mov     rdx, r8                         ; -> the retry list's octets, put after this part
+    ret
+
+; .ech: (4f5, RFC 9849 7) the hello's encrypted_client_hello, after httpasm_tls13_hello_read read
+; the hello at r12 (r13 octets) into SV_HELLO. Outer, with ECH keys configured: a first hello's
+; payload opened by the key its config_id names (ha_tls_ech_open; none opens it: rejected, the
+; outer hello goes on, TF_ECH_OFFERED asking for retry configs in EncryptedExtensions); a
+; second's by the first's context when the first was accepted (7.1.1); ClientHelloInner rebuilt
+; in the ECH span's area A (ha_tls_ech_inner), read into SV_HELLO in its place, r12 and r13 then
+; the inner hello's - what the rest of the call answers - with its own rules: its
+; encrypted_client_hello of type inner, no TLS 1.2 or older offered (illegal_parameter). Inner,
+; straight off the network: illegal_parameter with keys (7: a shared-mode server), ignored
+; without (we play no ECH role then). Without the extension, a second hello after an accepted
+; first is missing_extension (7.1.1). -> eax = 0, or minus an alert. Called from the body (rsp 8
+; below 16-aligned: realigned for the calls); keeps rbx, rbp, r14, r15.
+.ech:
+    sub     rsp, 8
+    bt      qword [rbp + SV_PRESENT], HTTPASM_TLS_EXT_ENCRYPTED_CLIENT_HELLO
+    jnc     .ech_absent
+    mov     rsi, [rbp + SV_DATA + HTTPASM_TLS_EXT_ENCRYPTED_CLIENT_HELLO * 8]
+    mov     rax, [rbx + httpasm_tls13_connection.config]
+    cmp     qword [rax + httpasm_tls13_server_config.ech_key_count], 0
+    je      .ech_none                       ; no keys: a GREASE extension to us, or not ours
+    cmp     byte [rsi], 1
+    je      .ech_illegal                    ; an inner hello off the network (7)
+    or      dword [rbx + httpasm_tls13_connection.flags], TF_ECH_OFFERED
+    xor     edi, edi                        ; a first hello: the keys tried
+    cmp     dword [rbx + httpasm_tls13_connection.state], TS_WAIT_CH2
+    jne     .ech_open
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_ECH_ACCEPTED
+    jz      .ech_none                       ; rejected at the first: the second not opened (7.1.1)
+    mov     edi, 1
+.ech_open:
+    xchg    rdi, rsi                        ; rdi = the extension's data, esi = first or second
+    mov     rdx, r12
+    mov     rcx, r13
+    call    ha_tls_ech_open
+    test    rax, rax
+    jns     .ech_inner
+    cmp     rax, -1
+    jne     .ech_done                       ; a second hello's alert
+    jmp     .ech_none                       ; a first hello no key opened: rejected
+.ech_inner:
+    ; ClientHelloInner from EncodedClientHelloInner (area B) and the outer hello, into area A
+    mov     rdi, [rbx + httpasm_tls13_connection.ech]
+    add     rdi, ES_A
+    mov     r9, [rbx + httpasm_tls13_connection.ech_capacity]
+    lea     rsi, [rdi + r9]                 ; area B
+    mov     rdx, rax
+    mov     rcx, r12
+    mov     r8, r13
+    call    ha_tls_ech_inner
+    test    rax, rax
+    js      .ech_done
+    mov     r12, [rbx + httpasm_tls13_connection.ech]
+    add     r12, ES_A
+    mov     r13, rax
+    ; the inner hello read in the outer's place: its own rules from here
+    lea     rdi, [rbp + SV_HELLO]
+    mov     esi, HTTPASM_TLS_CLIENT_HELLO
+    lea     rdx, [r12 + 4]
+    lea     rcx, [r13 - 4]
+    call    httpasm_tls13_hello_read
+    test    eax, eax
+    jnz     .ech_done
+    bt      qword [rbp + SV_PRESENT], HTTPASM_TLS_EXT_ENCRYPTED_CLIENT_HELLO
+    jnc     .ech_illegal                    ; no encrypted_client_hello of type inner (7.1)
+    mov     rsi, [rbp + SV_DATA + HTTPASM_TLS_EXT_ENCRYPTED_CLIENT_HELLO * 8]
+    cmp     byte [rsi], 1
+    jne     .ech_illegal
+    ; TLS 1.2 or older not offered (7.1): every version of supported_versions 0x0304 and up, or
+    ; GREASE (a high octet other than 03); none: illegal_parameter too (it offers 1.2 alone)
+    bt      qword [rbp + SV_PRESENT], HTTPASM_TLS_EXT_SUPPORTED_VERSIONS
+    jnc     .ech_illegal
+    mov     rsi, [rbp + SV_DATA + HTTPASM_TLS_EXT_SUPPORTED_VERSIONS * 8]
+    movzx   ecx, byte [rsi]                 ; (pairs: the reader checked them)
+    inc     rsi
+.ech_version:
+    test    ecx, ecx
+    jz      .ech_accepted
+    movzx   eax, word [rsi]
+    xchg    al, ah
+    add     rsi, 2
+    sub     ecx, 2
+    cmp     ah, 0x03
+    jne     .ech_version                    ; not TLS's (GREASE: 0x?A?A)
+    cmp     al, 0x03
+    jbe     .ech_illegal                    ; 0x0300-0x0303: SSL 3.0 to TLS 1.2
+    jmp     .ech_version
+.ech_accepted:
+    or      dword [rbx + httpasm_tls13_connection.flags], TF_ECH_ACCEPTED
+.ech_none:
+    ; the state httpasm_tls13_ech reports (.ech_state: the C ABI's value + 1, 0 undecided):
+    ; accepted; rejected (an outer hello with keys of ours that none opened: retry configs owed);
+    ; or none
+    mov     al, HTTPASM_TLS_ECH_NONE + 1
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_ECH_OFFERED
+    jz      .ech_settled
+    mov     al, HTTPASM_TLS_ECH_REJECTED + 1
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_ECH_ACCEPTED
+    jz      .ech_settled
+    mov     al, HTTPASM_TLS_ECH_ACCEPTED + 1
+.ech_settled:
+    mov     [rbx + httpasm_tls13_connection.ech_state], al
+    xor     eax, eax
+    jmp     .ech_done
+.ech_absent:
+    cmp     dword [rbx + httpasm_tls13_connection.state], TS_WAIT_CH2
+    jne     .ech_none                       ; a first hello without one: none
+    xor     eax, eax
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_ECH_ACCEPTED
+    jz      .ech_done
+    mov     eax, -HTTPASM_TLS_ALERT_MISSING_EXTENSION   ; accepted, then a second hello without it
+    jmp     .ech_done
+.ech_illegal:
+    mov     eax, -HTTPASM_TLS_ALERT_ILLEGAL_PARAMETER
+.ech_done:
+    add     rsp, 8
     ret
 
 ; .take_certificate: r12 = the client's Certificate message (header and body), r13 = its octets,
