@@ -18,8 +18,10 @@
 // Client: echpeer client ADDR SNI ECHCONFIGLIST ROOT
 //
 //	connects to ADDR offering ECH with ECHCONFIGLIST (hex, its length first), the inner hello
-//	naming SNI; on success writes "ping\n", reads the echo, and prints "ech accepted SUBJECT ECHO"
-//	(or "ech not accepted ..."); when the server rejected ECH, Go's ECHRejectionError - the
+//	naming SNI; on success writes "ping\n", reads the echo, prints "ech accepted SUBJECT ECHO"
+//	(or "ech not accepted ...") and closes gracefully (its close_notify, the server's read to
+//	EOF, then the socket: no reset for the server's pump to race); when the server rejected ECH,
+//	Go's ECHRejectionError - the
 //	handshake completed with the outer hello, its certificate verified for the config's
 //	public_name (RFC 9849 6.1.7) against ROOT (a PEM file: the tests' self-signed certificate
 //	as the one trusted root), ech_required sent - prints "ech rejected RETRYHEX" (the server's
@@ -34,6 +36,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"strings"
@@ -189,5 +192,10 @@ func client(args []string) error {
 		verdict = "ech not accepted"
 	}
 	fmt.Println(verdict, subject, strings.TrimSpace(echo))
+	// a graceful end: our close_notify, then the server's read to EOF before the socket closes
+	// (deferred), so neither side closes with octets unread - which TCP answers with a reset,
+	// failing the tests' server pump on a race
+	conn.CloseWrite()
+	io.Copy(io.Discard, conn)
 	return nil
 }
