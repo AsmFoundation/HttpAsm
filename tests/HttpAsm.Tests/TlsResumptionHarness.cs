@@ -70,6 +70,57 @@ internal sealed unsafe class TlsTickets : IDisposable
     /// <summary>The keys added, in order: each name and secret (the last is current).</summary>
     public List<(byte[] Name, byte[] Secret)> Added { get; } = [];
 
+    /// <summary>Whether the configurations read the real clock (<see cref="UseRealTime"/>) instead
+    /// of the test clocks.</summary>
+    public bool RealTime { get; private set; }
+
+    /// <summary>
+    /// Moves this world onto the real clock: the configurations it sets read the library's own
+    /// httpasm_tls_time (CLOCK_REALTIME, milliseconds), and the replay filter starts over two
+    /// tolerances before the real time (past its first generation, as it is at construction).
+    /// For interop with a peer that ages tickets on the real clock (OpenSSL): two clocks that
+    /// both run agree on a ticket's age however long a step takes, where a test clock that stands
+    /// still between its settings does not. Call it before any configuration is set.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The library refused the filter.</exception>
+    public void UseRealTime()
+    {
+        RealTime = true;
+        if (Native.Tls13ReplayInit(Filter, (nuint)(64 + (8 * Slots)), Tolerance, Native.TlsTime(null) - (2 * Tolerance)) != 0)
+        {
+            throw new InvalidOperationException("the replay filter was refused");
+        }
+    }
+
+    /// <summary>The library's real clock, httpasm_tls_time: the export the C header documents for
+    /// a configuration's time field (its context unused); the library is the one the bindings
+    /// already loaded, so Load only finds it.</summary>
+    /// <returns>The function.</returns>
+    private static delegate* unmanaged<void*, ulong> LibraryClock()
+    {
+        nint library = NativeLibrary.Load("httpasm", typeof(Native).Assembly, null);
+        return (delegate* unmanaged<void*, ulong>)NativeLibrary.GetExport(library, "httpasm_tls_time");
+    }
+
+    /// <summary>Sets a server configuration's clock: the library's real one (<see cref="RealTime"/>),
+    /// or a test clock's cell.</summary>
+    /// <param name="c">The configuration.</param>
+    /// <param name="clock">The test clock.</param>
+    private void SetClock(TlsServerConfig* c, TlsClock clock)
+    {
+        c->Time = RealTime ? LibraryClock() : &TlsClock.Read;
+        c->TimeContext = RealTime ? null : clock.Cell;
+    }
+
+    /// <summary>Sets a client configuration's clock, as <see cref="SetClock(TlsServerConfig*, TlsClock)"/>.</summary>
+    /// <param name="c">The configuration.</param>
+    /// <param name="clock">The test clock.</param>
+    private void SetClock(TlsClientConfig* c, TlsClock clock)
+    {
+        c->Time = RealTime ? LibraryClock() : &TlsClock.Read;
+        c->TimeContext = RealTime ? null : clock.Cell;
+    }
+
     /// <summary>Allocates the keys (one added) and the filter (initialized a generation
     /// before the server's clock).</summary>
     /// <exception cref="InvalidOperationException">The library refused the key or the filter.</exception>
@@ -111,8 +162,7 @@ internal sealed unsafe class TlsTickets : IDisposable
     public ConfigSetter ServerSettings(uint maxEarlyData = 0, bool replay = true, uint lifetime = 0, byte tickets = 0,
         byte resumed = 0, bool keys = true, ConfigSetter? also = null) => c =>
     {
-        c->Time = &TlsClock.Read;
-        c->TimeContext = Server.Cell;
+        SetClock(c, Server);
         c->TicketKeys = keys ? Keys : null;
         c->Replay = replay ? Filter : null;
         c->MaxEarlyData = maxEarlyData;
@@ -131,8 +181,7 @@ internal sealed unsafe class TlsTickets : IDisposable
     /// <returns>The setter.</returns>
     public ClientConfigSetter ClientSettings(bool request = false, byte fresh = 0, byte resumed = 0) => c =>
     {
-        c->Time = &TlsClock.Read;
-        c->TimeContext = Client.Cell;
+        SetClock(c, Client);
         if (request)
         {
             c->TicketsNew = fresh;
