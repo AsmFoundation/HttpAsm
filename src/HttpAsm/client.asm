@@ -735,14 +735,20 @@ httpasm_client_send:
     cmp     [rbx + client.rlen], rax
     jae     .length_whole
     ; Room for more of the body, then read. Content-Length is the server's word, not yet its
-    ; octets: the input grows to twice its size per step at most (to the message's end when
-    ; that is nearer), as client_receive grows it for a body of unknown length, so a head that
-    ; names 5 GB costs what actually arrives. Sizing it for the whole body at once let a
-    ; 60-octet response make the client ask for 5.7 GB (tests/fuzz/client in CI, 2026-11-26:
-    ; "out-of-memory (malloc(5777777824))"). The capacity is set only once realloc succeeded
-    ; (rbp holds it across the call: free in this function, and kept by the callee).
-    cmp     rax, [rbx + client.rcap]
-    jbe     .length_receive
+    ; octets: the input grows only once the octets that arrived filled it, to twice its size
+    ; (to the message's end when that is nearer), as client_receive grows it for a body of
+    ; unknown length - so the room is never more than twice what arrived (or the first 16 KiB),
+    ; and a head that names 5 GB costs what actually comes. Sizing it for the whole body at once
+    ; let a 60-octet response make the client ask for 5.7 GB (tests/fuzz/client in CI,
+    ; 2026-11-26: "out-of-memory (malloc(5777777824))"); doubling it on every read, full or not,
+    ; did the same a read at a time: about twenty TLS records of a few octets each made it ask
+    ; for 2 GiB (tests/fuzz/client_tls in CI run 46750084387, 2026-12-01:
+    ; "out-of-memory (malloc(2147483648))"), any segments as small over plain TCP alike. The
+    ; capacity is set only once realloc succeeded (rbp holds it across the call: free in this
+    ; function, and kept by the callee).
+    mov     rcx, [rbx + client.rlen]
+    cmp     rcx, [rbx + client.rcap]
+    jb      .length_receive                 ; room left: the next octets go into it
     mov     rbp, [rbx + client.rcap]
     shl     rbp, 1
     cmp     rbp, rax

@@ -170,8 +170,9 @@ internal sealed unsafe class AsmClient : IDisposable
 internal sealed class CannedServer : IDisposable
 {
     /// <summary>
-    /// Inside an answer, a pause: the octets before it are sent, then 100 ms pass before the
-    /// rest, so the client reads them apart (U+0001 never occurs in a canned answer otherwise).
+    /// Inside an answer, a pause: the octets before it are sent, then 100 ms pass (or the
+    /// constructor's <c>pauseMs</c>) before the rest, so the client reads them apart (U+0001
+    /// never occurs in a canned answer otherwise).
     /// </summary>
     public const string Pause = "\u0001";
 
@@ -187,8 +188,13 @@ internal sealed class CannedServer : IDisposable
     /// <param name="close">Close after the last answer (true) or keep the connection open.</param>
     /// <param name="after">Octets sent 200 ms after the last answer, when no request is
     /// outstanding (null or empty: none): what a client must never take for a response.</param>
+    /// <param name="pauseMs">The milliseconds each <see cref="Pause"/> waits (default 100: a
+    /// client blocked in its read has long taken the octets before it). A few milliseconds still
+    /// part the pieces on loopback - each Send leaves at once, and the client is back in its read
+    /// within microseconds - which lets a test send dozens of pieces without waiting seconds; a
+    /// piece that does land with the next only means one read fewer, never a different answer.</param>
     /// <remarks>
-    /// An answer may hold <see cref="Pause"/>s: it is sent in pieces, 100 ms apart.
+    /// An answer may hold <see cref="Pause"/>s: it is sent in pieces, <c>pauseMs</c> apart.
     /// The server runs on a thread of its own (LongRunning), not the thread pool: under load
     /// (the coverage run's instrumented build, tests in parallel) a pool task started after the
     /// test had ended and Dispose had stopped the listener, and its AcceptSocket then threw
@@ -199,7 +205,7 @@ internal sealed class CannedServer : IDisposable
     /// last act is done. A test that waited a fixed time for the later octets lost the race now
     /// and then (1 run in 6, WSL, 2026-11-26): the client took them for the next answer.
     /// </remarks>
-    public CannedServer(IReadOnlyList<string> answers, bool close, string? after = null)
+    public CannedServer(IReadOnlyList<string> answers, bool close, string? after = null, int pauseMs = 100)
     {
         listener.Start();
         serving = Task.Factory.StartNew(() =>
@@ -229,7 +235,7 @@ internal sealed class CannedServer : IDisposable
                         {
                             if (i > 0)
                             {
-                                Tests.Pause.AtLeast(100);                      // the client reads what came so far
+                                Tests.Pause.AtLeast(pauseMs);                  // the client reads what came so far
                             }
 
                             socket.Send(Encoding.Latin1.GetBytes(pieces[i]));
@@ -485,6 +491,35 @@ public sealed class ClientTests
         int got = client.Send("GET", "/").Result;
 
         Assert.True(got == result || (result == -400 && got < 0), $"expected {result}, got {got}");
+        Assert.Equal(-107, client.Send("GET", "/").Result);
+    }
+
+    /// <summary>
+    /// A Content-Length is the server's word, not its octets: the client's input grows only once
+    /// the octets that arrived fill it (to twice its size at most), never because the named end
+    /// lies past it. A head naming 2^62 octets, then 64 octets sent one at a time 5 ms apart
+    /// (each its own segment, so each its own read), then the close: the client must answer
+    /// -ECONNRESET (closed before the body's end), never -ENOMEM. Until 2026-12-02 the input
+    /// doubled on every read while the named end lay past it, full or not: 34 one-octet reads
+    /// asked realloc for 2^48 octets, past any machine's address space (and fewer past its memory
+    /// under the kernel's overcommit heuristic), so the answer was -ENOMEM - and before that the
+    /// client held a reservation of up to 2^47 octets for a few dozen that came.
+    /// tests/fuzz/client_tls found it as "malloc(2147483648)" after about twenty one-octet TLS
+    /// records (CI run 46750084387; the seed huge-content-length-records keeps the fuzzer's
+    /// memory limit on it). A piece that lands with the next only costs this test a read, and
+    /// 64 leave room for 30 such: the old code fails it whatever the timing.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9112-6.3-2.6")]
+    public void GrowsItsInputOnlyAsOctetsArrive()
+    {
+        Platform.RequireLinuxX64();
+        string answer = "HTTP/1.1 200 OK\r\nContent-Length: 4611686018427387904\r\n\r\n"
+            + string.Concat(Enumerable.Repeat("x" + CannedServer.Pause, 64));
+        using var server = new CannedServer([answer], close: true, pauseMs: 5);
+        using var client = new AsmClient(server.Port, timeoutMs: 2000);
+
+        Assert.Equal(-104, client.Send("GET", "/").Result);          // -ECONNRESET, not -ENOMEM (-12)
         Assert.Equal(-107, client.Send("GET", "/").Result);
     }
 
