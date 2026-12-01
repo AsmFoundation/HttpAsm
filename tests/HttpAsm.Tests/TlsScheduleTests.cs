@@ -93,6 +93,7 @@ public sealed unsafe class TlsScheduleTests
     /// rule of RFC 9846 4.4.1 applied in section 5) and each PSK binder; each resumption secret.
     /// </summary>
     [Fact]
+    [Requirement("RFC5869-3.3-p1", "RFC5869-3.3-p2")]
     public void DerivesEverySecretOfRfc8448sTraces()
     {
         Platform.RequireLinuxX64();

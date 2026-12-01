@@ -137,8 +137,8 @@ public sealed unsafe class TlsClientEdgeTests
     /// The random source failing at each draw of client_init in turn - the client random, the
     /// legacy_session_id, each private part of the share (both halves of a hybrid's) - fails the
     /// connection at that draw (init -1), no later draw made, nothing queued (no peer heard from
-    /// it: no alert either), every later call answering internal_error. Past the last draw init
-    /// starts.
+    /// it: no alert either), every later call answering internal_error, and the private parts
+    /// drawn before it forgotten (RFC 9846 6). Past the last draw init starts.
     /// </summary>
     /// <param name="group">The group shared alone.</param>
     [Theory]
@@ -156,6 +156,12 @@ public sealed unsafe class TlsClientEdgeTests
             Assert.Equal(draws[..k], script.Lengths);
             Assert.Equal(0, client.Queued);
             Assert.Equal(-1, client.Progress());
+            // the shares' private parts drawn before the refused draw went with the failure (RFC
+            // 9846 6: a failed connection forgets its secrets): the peer span, where client_init
+            // keeps them until a ServerHello, is zeros (white-box: right after the reassembly span)
+            int span = (int)client.Config.MaxMessage;
+            int kept = Array.FindIndex(client.MemoryOctets(), span, span, o => o != 0);
+            Assert.True(kept < 0, $"{what}: a private part kept at {kept}");
             TlsServerHarness.Received r = client.Receive(TlsTestClient.Plain(21, [1, 0]));
             Assert.True(r.Answer == -1 && r.Event.Alert == 80, $"{what}: then {r.Answer}, alert {r.Event.Alert}");
         }
@@ -331,7 +337,7 @@ public sealed unsafe class TlsClientEdgeTests
     /// <param name="name">The case (its group and edit in <see cref="BadShares"/>).</param>
     [Theory]
     [MemberData(nameof(BadShareNames))]
-    [Requirement("RFC9846-4.3.8-19#3", "RFC9846-4.3.8-19#5")]
+    [Requirement("RFC9846-4.3.8-19#3", "RFC9846-4.3.8-19#5", "RFC10024-4.2-5#1")]
     public void RefusesEachGroupsBadShare(string name)
     {
         Platform.RequireLinuxX64();
@@ -350,7 +356,7 @@ public sealed unsafe class TlsClientEdgeTests
     /// rsa_pkcs1_sha256 then ecdsa_secp384r1_sha384 gets the latter. Both handshakes complete.
     /// </summary>
     [Fact]
-    [Requirement("RFC9846-4.5.1-3#2")]
+    [Requirement("RFC9846-4.5.1-3#2", "RFC9846-4.5.1.2-9")]
     public void ChoosesItsSchemeByTheRequestsOrder()
     {
         Platform.RequireLinuxX64();

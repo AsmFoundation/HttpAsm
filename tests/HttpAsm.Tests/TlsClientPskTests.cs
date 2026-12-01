@@ -126,7 +126,7 @@ public sealed class TlsClientPskTests
     /// 0-RTT allowance the ticket said, the client's clock as it came, and the leaf carried on.
     /// </summary>
     [Fact]
-    [Requirement("RFC9846-4.7.1-2#1", "RFC9846-4.7.1-2#3", "RFC9846-4.3.11-9#1")]
+    [Requirement("RFC9846-4.7.1-2#1", "RFC9846-4.7.1-2#3", "RFC9846-4.3.11-9#1", "RFC9846-9.2-4.5.1")]
     public void ResumesWithTheTestServerAndSavesItsTickets()
     {
         Platform.RequireLinuxX64();
@@ -299,7 +299,7 @@ public sealed class TlsClientPskTests
     /// receive call (the tickets are gone with the input).
     /// </summary>
     [Fact]
-    [Requirement("RFC9846-4.7.1-9.2.1#1", "RFC9846-4.7.1-9.10.1", "RFC9846-4.7.1-2#4", "RFC9149-6-1#2")]
+    [Requirement("RFC9846-4.7.1-9.2.1#1", "RFC9846-4.7.1-9.10.1", "RFC9846-4.7.1-2#4", "RFC9149-6-1#2", "RFC9846-9.3-4.2.1#2")]
     public void TakesTicketsOfEveryShape()
     {
         Platform.RequireLinuxX64();

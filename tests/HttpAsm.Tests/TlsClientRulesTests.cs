@@ -120,6 +120,9 @@ public sealed class TlsClientRulesTests
         ("a ServerHello after a retry in another group", s => { s.Retry = true; s.RetryGroup = TlsEngine.Secp256r1; }, 47),
         ("a ServerHello after a retry with another suite", s =>
             { s.Retry = true; s.RetryGroup = TlsEngine.Secp256r1; s.Group = TlsEngine.Secp256r1; s.RetrySuite = 0x1302; }, 47),
+        // (M2 step 6) the retry's selected_version kept (4.2.4: a client aborts if it changes)
+        ("a ServerHello after a retry naming another version", s =>
+            { s.Retry = true; s.RetryGroup = TlsEngine.Secp256r1; s.Group = TlsEngine.Secp256r1; s.SupportedVersion = 0x7F1C; }, 47),
         // the flight (4.3, 4.4, 4.5)
         ("EncryptedExtensions with server_name", s => s.EncryptedExtensions.Add((0, [])), 110),
         ("EncryptedExtensions with an unknown extension", s => s.EncryptedExtensions.Add((0x1234, [1])), 110),
@@ -145,6 +148,7 @@ public sealed class TlsClientRulesTests
         ("a leaf with an X25519 key", s => s.Chain = [X25519Leaf()], 43),
         ("a CertificateVerify under rsa_pkcs1_sha256", s => s.VerifyScheme = 0x0401, 47),
         ("a CertificateVerify under Ed25519 with a P-256 key", s => s.VerifyScheme = 0x0807, 47),
+        ("a CertificateVerify under SHA-1's rsa_pkcs1_sha1", s => s.VerifyScheme = 0x0201, 47),             // (4.5.2: never SHA-1)
         ("a CertificateVerify that does not verify", s => s.CorruptSignature = true, 51),
         ("a Finished that does not verify", s => s.CorruptFinished = true, 51),
         ("a Finished of 31 octets", s => s.Edits[20] = m => TlsTestClient.Message(20, m[4..^1]), 50),
@@ -166,11 +170,14 @@ public sealed class TlsClientRulesTests
     /// <param name="name">The rule (its knob and alert in <see cref="Rules"/>).</param>
     [Theory]
     [MemberData(nameof(Refusals))]
-    [Requirement("RFC9846-4.2.3-4.2.1#2", "RFC9846-4.2.3-4.6.1", "RFC9846-4.2.3-4.8.1", "RFC9846-4.2.3-4.10.1#2", "RFC9846-4.2.4-3#1",
-        "RFC9846-4.2.4-3#2", "RFC9846-4.2.4-3#3", "RFC9846-4.2.4-6#1", "RFC9846-4.2.4-6#3", "RFC9846-4.3.1-6#1", "RFC9846-4.3.1-6#4",
-        "RFC9846-4.3.8-15#1", "RFC9846-4.3.8-15#2", "RFC9846-4.3.8-19#3", "RFC9846-4.3.8-19#5", "RFC9846-4.4.2-4.2.1#2",
-        "RFC9846-4.4.2-4.4.1#1", "RFC9846-4.5.1-6.2.1", "RFC9846-4.5.1-6.6.1#1", "RFC9846-4.5.1.3-2", "RFC9846-4.5.2-19",
-        "RFC9846-4.5.3-2#2", "RFC9846-4.5.1.2-10")]
+    [Requirement("RFC9846-4.2.3-4.2.1#2", "RFC9846-4.2.3-4.6.1", "RFC9846-4.2.3-4.8.1", "RFC9846-4.2.3-4.10.1#2",
+        "RFC9846-4.2.4-3#1", "RFC9846-4.2.4-3#2", "RFC9846-4.2.4-3#3", "RFC9846-4.2.4-6#1", "RFC9846-4.2.4-6#3",
+        "RFC9846-4.3.1-6#1", "RFC9846-4.3.1-6#4", "RFC9846-4.3.8-15#1", "RFC9846-4.3.8-15#2", "RFC9846-4.3.8-19#3",
+        "RFC9846-4.3.8-19#5", "RFC9846-4.4.2-4.2.1#2", "RFC9846-4.4.2-4.4.1#1", "RFC9846-4.5.1-6.2.1", "RFC9846-4.5.1-6.6.1#1",
+        "RFC9846-4.5.1.3-2", "RFC9846-4.5.2-19", "RFC9846-4.5.3-2#2", "RFC9846-4.5.1.2-10", "RFC8449-4-p6#3", "RFC8449-5-p1#2",
+        "RFC9846-4-3#2", "RFC9846-4.3-9#2", "RFC9846-4.3.1-6#2", "RFC9846-4.3.1-6#3", "RFC9846-4.4.1-2#1", "RFC9846-4.4.1-2#2",
+        "RFC9846-4.5.2-1#3", "RFC9846-6-5#1", "RFC9846-7.4.2-4#2", "RFC9846-4.2.4-8#2", "RFC9846-4.5.2-16#2",
+        "RFC9846-4.3.3-7.12.1#2")]
     public void RefusesWhatAServerMayNotSend(string name)
     {
         Platform.RequireLinuxX64();
@@ -224,7 +231,7 @@ public sealed class TlsClientRulesTests
     /// server's information, taken); a CertificateRequest's unknown extension ignored.
     /// </summary>
     [Fact]
-    [Requirement("RFC9846-4.4.2-4.4.1#2", "RFC9846-4.5.1-3#2")]
+    [Requirement("RFC9846-4.4.2-4.4.1#2", "RFC9846-4.5.1-3#2", "RFC9846-4.3.7-7#1", "RFC9846-9.3-4.2.1#2")]
     public void TakesEveryCorrectFlight()
     {
         Platform.RequireLinuxX64();
@@ -263,7 +270,7 @@ public sealed class TlsClientRulesTests
     /// handshake too.
     /// </summary>
     [Fact]
-    [Requirement("RFC9846-4.7.1-2#2", "RFC9846-4.7.1-9.10.1")]
+    [Requirement("RFC9846-4.7.1-2#2", "RFC9846-4.7.1-9.10.1", "RFC9846-4.7.2-2")]
     public void TakesWhatComesAfterTheHandshake()
     {
         Platform.RequireLinuxX64();

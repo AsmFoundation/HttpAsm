@@ -131,7 +131,8 @@ public sealed class TlsServerPskTests
     /// psk_ke then psk_dhe_ke resumes. The server never sends the extension (4.3.9-3).
     /// </summary>
     [Fact]
-    [Requirement("RFC9846-4.3.9-2#2", "RFC9846-4.3.9-2#3", "RFC9846-4.3.9-2#4", "RFC9846-4.3.9-3", "RFC9846-4.3.9-5.2.1", "RFC9846-4.7.1-1")]
+    [Requirement("RFC9846-4.3.9-2#2", "RFC9846-4.3.9-2#3", "RFC9846-4.3.9-2#4", "RFC9846-4.3.9-3", "RFC9846-4.3.9-5.2.1",
+        "RFC9846-4.7.1-1", "RFC9846-4.2.1-4", "RFC9846-9.2-4.6.1")]
     public void KeepsToPskKeyExchangeModes()
     {
         Platform.RequireLinuxX64();
@@ -168,7 +169,7 @@ public sealed class TlsServerPskTests
 
     /// <summary>pre_shared_key anywhere but last is illegal_parameter (4.3.11-11#2).</summary>
     [Fact]
-    [Requirement("RFC9846-4.3.11-11#1", "RFC9846-4.3.11-11#2")]
+    [Requirement("RFC9846-4.3.11-11#1", "RFC9846-4.3.11-11#2", "RFC9846-4.3-13#2")]
     public void RefusesAPskThatIsNotLast()
     {
         Platform.RequireLinuxX64();
@@ -190,7 +191,8 @@ public sealed class TlsServerPskTests
     /// EARLY_ACCEPTED.
     /// </summary>
     [Fact]
-    [Requirement("RFC9846-4.7.1-1", "RFC9846-4.7.1-9.4.1", "RFC9846-4.3.10-1", "RFC9846-4.3.10-5", "RFC9846-4.6-2#1", "RFC9846-4.3.10-10#1")]
+    [Requirement("RFC9846-4.7.1-1", "RFC9846-4.7.1-9.4.1", "RFC9846-4.3.10-1", "RFC9846-4.3.10-5", "RFC9846-4.6-2#1",
+        "RFC9846-4.3.10-10#1", "RFC9846-4.3-8#2", "RFC9846-4.3.11.3-1")]
     public void IssuesTicketsATestClientResumesWith()
     {
         Platform.RequireLinuxX64();

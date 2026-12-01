@@ -1,0 +1,383 @@
+# deferred-m2.tsv - the requirement rows milestone 2 does not prove, and why.
+#
+# RegistryTests.AccountsForEveryM2Row is M2's gate (docs/DESIGN.md section 7, M2 step 6): every
+# row of M2's documents in requirements.tsv is either named by a test ([Requirement]) or matched
+# by a rule here, as deferred.tsv does for M1 (its header has the rules' semantics: the first
+# match wins, so narrow rules come before broad ones; stale rules fail the gate).
+#
+# Columns (tab-separated): match (a row id, or a glob with * over ids), actor (empty: any),
+# keyword (empty: any), milestone (where the work belongs), reason.
+#
+# Milestones and kinds as in deferred.tsv: M3 (TLS 1.2 + certificates: validation, revocation,
+# OCSP and SCT, certificate selection), option (a MAY/OPTIONAL or an extension this library
+# does not take, the reason says what it does instead), design (met by construction, nothing a
+# test could observe), spec (addressed to specification authors), app (the caller's).
+#
+# match	actor	keyword	milestone	reason
+# ---- RFC 6066: of its extensions TLS 1.3 keeps server_name (section 3, proven) and status_request (OCSP: M3)
+RFC6066-4-*			option	max_fragment_length: not offered and ignored when received; RFC 8449's record_size_limit replaces it (RFC 8449 5), which both engines implement
+RFC6066-5-*			option	client_certificate_url: not implemented (a server fetching URLs during a handshake; RFC 6066 11.3 recommends it be off); never offered, ignored when received
+RFC6066-6-*			option	trusted_ca_keys: not implemented (TLS 1.3's certificate_authorities is the mechanism M3's certificate selection may use); never offered, ignored when received
+RFC6066-7-*			option	truncated_hmac: TLS 1.3 protects records with AEADs only (RFC 9846 E.5 forbids it); never offered, ignored when received
+RFC6066-8-*			M3	status_request (OCSP stapling) comes with M3's revocation checking
+RFC6066-11.6-*			M3	OCSP validation comes with M3's revocation checking
+RFC6066-10.1-*			spec	the pkipath MIME registration describes a format for client_certificate_url, which this library does not implement
+RFC6066-11.3-*			option	client_certificate_url is not implemented
+RFC6066-1.1-p16			M3	resuming a TLS 1.2 session (by session ID) comes with M3; a TLS 1.3 resumption is a PSK handshake whose ServerHello carries what RFC 9846 4.1.3 lists
+RFC6066-3-p9#1			spec	addressed to specifications of new NameTypes
+RFC6066-3-p15#*			app	names negotiated at the application layer (an upgrade to TLS) are the application's
+RFC6066-9-p1			design	every TLS 1.3 hello is an extended hello: the alerts RFC 6066 adds are only ever sent to a peer that sent extensions
+RFC6066-11.1-p2			app	checking the application protocol's name (HTTP's Host or :authority) against server_name is the application's: the engines report both (httpasm_tls13_server_name; the request's own head)
+# ---- RFC 10024 (the ML-KEM hybrids)
+RFC10024-4.2-5#2			design	ML-KEM decapsulation cannot fail on a ciphertext of its group's length (FIPS 203's implicit rejection answers a pseudorandom secret instead), and the length is checked first (4.2-5#1, TlsClientEdgeTests.RefusesEachGroupsBadShare): no other failure exists to send internal_error for
+# ---- RFC 9963 (legacy PKCS#1 client signatures)
+RFC9963-3-6#1			option	the client never offers or uses the legacy PKCS#1 schemes for its own signatures: RFC 9963 is taken on the server's side alone (HTTPASM_TLS_LEGACY_PKCS1)
+# ---- RFC 8449 (record_size_limit)
+RFC8449-4-p8#2			option	DTLS is not implemented
+RFC8449-4-p13			design	TLS here runs over TCP: no path MTU discovery happens at this layer for the limit to affect
+RFC8449-4.1-p2			design	the engines pad no record (RFC 9846 5.4's padding is not used): a protected record never passes the size the limit's plaintext makes
+RFC8449-5-p1#3			option	the client never offers max_fragment_length, so a server's is an extension not offered, which RFC 9846 4.3 makes unsupported_extension - a MUST this SHOULD gives way to (TlsClientRulesTests.RefusesWhatAServerMayNotSend: fatal, unsupported_extension)
+RFC8449-5-p2			option	the client never sends max_fragment_length: it always sends record_size_limit
+# ---- RFC 7301 (ALPN)
+RFC7301-5-p3#*			app	which protocol identifiers a configuration offers, in the clear or inside ECH, is the caller's choice
+# ---- RFC 9149 (ticket requests)
+RFC9149-3-7			app	the client's sessions are the caller's to keep or drop (httpasm_tls13_session_save, httpasm_client_session): the engine keeps none across connections
+RFC9149-3-8#3			option	the server sends tickets only right after a handshake, as many as its configuration and the client's ticket_request say; none later
+RFC9149-6-1#1			app	the client's sessions are the caller's to keep or drop
+RFC9149-6-2			design	over TCP the handshake comes after the client's address answered the SYN-ACK, so tickets go only to verified addresses; their count is bounded (HTTPASM_TLS_TICKETS_MAX: 8)
+# ---- RFC 9850 (the key log)
+RFC9850-1.1-1			design	keys are logged only through a callback the caller sets (none by default), and a build with HttpAsmNoKeyLog=true refuses one at init (tests/native/keylog.c's keylog-off run)
+RFC9850-2-1#1			app	the file is the caller's: the callback gets each line's parts
+RFC9850-2-1#2			design	the library hands each line's parts to the callback and writes no file: it has no byte order mark to write
+RFC9850-2.3-2			option	the ECH labels (ECH_SECRET, ECH_CONFIG) are not logged
+# ---- RFC 7748 (X25519, X448)
+RFC7748-5-p17			design	the ladder's swap is a masked exchange: tests/ct/run.sh (valgrind memcheck over the secret scalar, in CI) finds no branch or address that depends on it
+RFC7748-A-*			spec	the criteria a new curve's designers apply; the library implements the two curves RFC 7748 fixed
+# ---- RFC 8032 (EdDSA)
+RFC8032-5.1-p4			design	Ed25519 here is the pure variant, which takes no context (Ed25519ctx and Ed25519ph are not implemented)
+RFC8032-5.1-p5			option	Ed25519ctx is not implemented
+RFC8032-8.3-*			app	which context a protocol uses is the protocol's: TLS 1.3 signs with the empty one, and the library takes the caller's for Ed448 (Ed448Tests.SeparatesContextsAndRefusesLongOnes)
+RFC8032-8.5-p2			design	the prehash variants (Ed25519ph, Ed448ph) are not implemented
+RFC8032-8.5-p5#*			app	which scheme to use is the caller's (a key's kind); the library implements both
+RFC8032-8.7-p1			design	verification takes the whole message in one call over the caller's memory: nothing is streamed before the verdict
+# ---- RFC 8439 (ChaCha20-Poly1305)
+RFC8439-2.4-p2			spec	addressed to protocols built on ChaCha20
+RFC8439-2.5-p3#2			design	each Poly1305 key (r, s) is made by ChaCha20 under its message's unique nonce (2.6), as the AEAD construction makes it
+RFC8439-2.6-p2			spec	addressed to documents that specify Poly1305 as a MAC
+RFC8439-2.6-p6#3			design	TLS 1.3's per-record nonce (RFC 9846 5.3): each sender has its own key and IV, its sequence starting at 0 (TlsRecordTests.MatchesDotNetsAeads)
+RFC8439-4-p6			design	the Poly1305 key comes from ChaCha20 under the secret AEAD key (2.6): unpredictable without that key
+RFC8439-4-p9			design	the tag compare is an OR of XORs over all 16 octets: tests/ct/run.sh's memcheck (CI) finds no branch on it, and ChaCha20Poly1305Tests.ChecksEveryOctetOfTheTag refuses every one-octet change
+# ---- RFC 6979 (deterministic ECDSA)
+RFC6979-3.6-p6			design	the hedging's additional data is drawn from the configuration's random source, the group's size in octets (P-256 32, P-384 48, P-521 66): n bits at least
+RFC6979-4-p7			design	ECDSA signing runs in constant time in the key and the nonce: tests/ct/run.sh (valgrind memcheck, CI) finds no secret-dependent branch or address
+RFC6979-A.3-*			spec	the comments of the RFC's sample Java code
+# ---- RFC 8017 (PKCS #1)
+RFC8017-6-p4			option	RSA encryption (RSAES-OAEP, RSAES-PKCS1-v1_5) is not implemented: TLS 1.3 uses RSA keys only to sign, and the library does nothing else with them
+RFC8017-7-p3			option	RSA encryption is not implemented (TLS 1.3 signs with RSA, never encrypts)
+RFC8017-7.2-*			option	RSAES-PKCS1-v1_5 is not implemented
+RFC8017-A.2.1-*			option	RSAES-OAEP is not implemented
+RFC8017-A.2.2-*			option	RSAES-PKCS1-v1_5 is not implemented
+RFC8017-C-p12#*			option	RSAES-OAEP is not implemented
+RFC8017-C-p13			option	RSAES-OAEP's label (id-pSpecified) is not implemented
+RFC8017-A.1.2-p4#2			option	multi-prime RSA keys (version 1) are refused (KeyTests.RefusesWhatItCannotUse): two primes only
+RFC8017-A.1.2-p14#*			option	multi-prime RSA keys are refused: a two-prime key has no otherPrimeInfos to read, and elements after its coefficient are refused as trailing
+RFC8017-C-p45#2			option	multi-prime RSA keys are refused (version 1)
+RFC8017-A.2.4-*			M3	RSASSA-PKCS1-v1_5 in signature AlgorithmIdentifiers is read by M3's certificate validation; a TLS 1.3 handshake names its schemes by code point, not OID
+RFC8017-C-p14#*			M3	id-RSASSA-PSS in signature AlgorithmIdentifiers comes with M3's certificate validation; a key's may omit its parameters (RFC 4055 3.1), which the loader takes (KeyTests.LoadsPssKeysAndTheirParameters)
+RFC8017-C-p15#*			M3	the hash OIDs' NULL parameters in signature AlgorithmIdentifiers come with M3's certificate validation
+RFC8017-C-p11#1			design	the loader takes rsaEncryption keys with NULL or absent parameters (writers that leave them out exist), and writes no AlgorithmIdentifier: the DER writer is M3's
+RFC8017-C-p21			spec	the ASN.1 information object class's definition
+RFC8017-C-p29#1			spec	addressed to writers of hash AlgorithmIdentifiers; the library writes none (M3's DER writer will omit them)
+RFC8017-C-p29#2			M3	hash AlgorithmIdentifiers' parameters are written by M3's DER writer; read, both forms are taken (C-p29#3, KeyTests.LoadsPssKeysAndTheirParameters)
+RFC8017-B.1-p2#*			app	which hash a key's caller chooses: TLS 1.3 signs with SHA-256/384/512 only
+RFC8017-B.1-p12			M3	the hash OIDs' parameters in AlgorithmIdentifiers M3's certificate validation reads; a key's PSS parameters take NULL or none (KeyTests.LoadsPssKeysAndTheirParameters)
+RFC8017-B.1-p17			design	MD4 (and MD2, MD5, SHA-1 for signatures) is not implemented
+RFC8017-B.1-p20#*			app	which hash and seed lengths a protocol uses: TLS 1.3 fixes them
+# ---- RFC 4055 (RSA's identifiers: PSS, OAEP)
+RFC4055-1.2-*			M3	the keyUsage and the use of certified RSA keys come with M3's certificate validation
+RFC4055-2.1-p4#*			spec	the history of the AlgorithmIdentifier parameters' OPTIONAL
+RFC4055-2.1-p6			spec	the identifiers' definitions with their NULL parameter, as a writer encodes them (the library writes none until M3's DER writer; it reads both forms: 2.1-p5)
+RFC4055-2.2-p4#2			design	TLS 1.3 signs with PSS over SHA-256/384/512 only (RFC 9846 4.3.3), so the loader binds a PSS key to one of those, MGF1 over the same hash: SHA-1 and SHA-224 are refused (KeyTests.LoadsPssKeysAndTheirParameters)
+RFC4055-2.2-p4#3			design	SHA-1 is refused in PSS parameters: TLS 1.3 never signs with it (RFC 9846 4.3.3, 4.5.2)
+RFC4055-2.2-p4#4			design	of the other hashes SHA-256, SHA-384 and SHA-512 are taken (TLS 1.3's), SHA-224 is not
+RFC4055-3-p*			M3	CAs' issuance and the validation of PSS-signed certificates and CRLs come with M3
+RFC4055-3.1-p1#2			M3	signature values' AlgorithmIdentifiers are read by M3's certificate validation
+RFC4055-3.1-p2			app	the parameters a key signs under are the key's (and its caller's): the library signs with the hash its PSS parameters bind
+RFC4055-3.1-p7#1			design	the loader binds a PSS key to SHA-256/384/512 (an absent hashAlgorithm means SHA-1, which TLS 1.3 never signs with: refused)
+RFC4055-3.1-p7#2			design	SHA-1 is refused for PSS: TLS 1.3 never signs with it (RFC 9846 4.3.3)
+RFC4055-3.1-p7#3			design	SHA-256/384/512 are taken, as TLS 1.3 needs
+RFC4055-3.1-p7#4			M3	the library generates no PSS AlgorithmIdentifier until M3's DER writer
+RFC4055-3.1-p9#3			design	MGF1 over SHA-1 is refused with the rest of SHA-1 (TLS 1.3 never signs with it)
+RFC4055-3.1-p9#4			design	MGF1 over SHA-256/384/512 is taken, the same hash as the signature's
+RFC4055-3.1-p9#5			M3	the library generates no PSS AlgorithmIdentifier until M3's DER writer
+RFC4055-3.1-p14#2			M3	the library generates no PSS AlgorithmIdentifier until M3's DER writer
+RFC4055-3.2-*			M3	signature values in certificates' BIT STRINGs come with M3's certificate validation
+RFC4055-3.3-*			M3	matching a signature's PSS parameters against its key's comes with M3's certificate validation
+RFC4055-4-*			option	RSAES-OAEP is not implemented: TLS 1.3 never encrypts with RSA
+RFC4055-4.1-*			option	RSAES-OAEP is not implemented
+RFC4055-5-p5			M3	signature AlgorithmIdentifiers of PKCS #1 v1.5 come with M3's certificate validation
+RFC4055-5-p14#1			M3	written by M3's DER writer; read, both forms are taken (5-p14#2)
+RFC4055-6-p8#1			design	the loader takes rsaEncryption keys with NULL or absent parameters (writers that leave them out exist); the library writes none until M3's DER writer
+RFC4055-6-p10			option	RSAES-OAEP is not implemented
+RFC4055-6-p12			option	RSAES-OAEP's label is not implemented
+RFC4055-6-p18#*			M3	the hash OIDs' parameters in signature AlgorithmIdentifiers come with M3's certificate validation
+RFC4055-6-p22#*			M3	PKCS #1 v1.5 signature OIDs in certificates come with M3's certificate validation
+# ---- X.690 (the BER and DER reader, proven by Asn1Tests; the writer is M3's, section 7 M3 step 2)
+X690-8.10.3			M3	a sender's rule (a SEQUENCE OF's encodings in the order of its values): the DER writer is M3's; the reader leaves a SEQUENCE OF's components in place for the caller to walk in order, and no SEQUENCE OF that M2 reads gives the order a meaning
+X690-10.3			design	no type the library reads is a SET (X.509, PKCS #8, SEC 1 and RFC 8410 use SEQUENCE and SET OF): SET OF's DER order (11.6) is checked and proven (Asn1Tests.ChecksSetOfOrder, CertificateTests' unsorted RDN)
+# ---- RFC 5958 (OneAsymmetricKey: PKCS #8)
+RFC5958-2-p1#1			M3	CMS-protected key packages (EncryptedPrivateKeyInfo, PBES2) come with M3's PKCS #12; until then httpasm_key_read answers -2 for an "ENCRYPTED PRIVATE KEY" block (KeyTests.FindsTheKeyInAFile)
+RFC5958-2-p1#2			M3	a generator's rule: the DER writer is M3's; M2 reads keys and writes none
+RFC5958-3-p9#1			M3	a generator's rule: the DER writer is M3's; M2 reads keys and writes none
+RFC5958-7.1-p8			app	the application/pkcs8 media type is the caller's to label and serve; the loader reads BER as well as DER, as receivers must (3-p9#2, KeyTests.LoadsBerEncodedKeys)
+RFC5958-A-p25#*			spec	the 1988-syntax module's comments restate section 2's structure (proven by KeyTests under 2-p6 and A-p16)
+# ---- RFC 5915 (ECPrivateKey: SEC 1)
+RFC5915-3-p5#2			M3	a generator's rule (always include parameters): the DER writer is M3's; the loader also takes OpenSSL's PKCS #8 shape, the curve named by the algorithm and none in ECPrivateKey (KeyTests.LoadsEcKeysThatSign), and refuses a key that names no curve anywhere
+RFC5915-3-p6#2			M3	a generator's rule (include publicKey): the DER writer is M3's; the loader takes keys with and without it, and refuses one whose publicKey is not the scalar's (KeyTests.RefusesWhatItCannotUse)
+RFC5915-4-p1#1			M3	a generator's rule: the DER writer is M3's; M2 reads keys and writes none
+# ---- RFC 5480 (EC public keys): keyUsage is M3's path validation
+RFC5480-2.1-p3			option	id-ecDH keys are refused (TLS 1.3 certificates and keys carry id-ecPublicKey, RFC 9846 4.4.2.2): an unknown algorithm to the readers
+RFC5480-2.1-p4			option	id-ecMQV keys are refused (TLS 1.3 certificates and keys carry id-ecPublicKey, RFC 9846 4.4.2.2): an unknown algorithm to the readers
+RFC5480-2.1.2-p1			option	the restricted identifiers (id-ecDH, id-ecMQV) are not taken (2.1-p3, 2.1-p4): their parameters never meet the readers
+RFC5480-3-*			M3	keyUsage of EC certificates is checked by M3's path validation (RFC 5280 6, key usage)
+RFC5480-4-p7			design	TLS 1.3's signature schemes pair each curve with the table's digest (ecdsa_secp256r1_sha256, ecdsa_secp384r1_sha384, ecdsa_secp521r1_sha512: RFC 9846 4.2.3), the only pairs the engines sign or verify with; certificate signatures' pairs come with M3's validation
+RFC5480-A-p32#*			spec	the module's DomainParameters (Diffie-Hellman's, X9.42) belong to no key the library reads
+# ---- RFC 8410 (Edwards and Montgomery keys)
+RFC8410-5-*			M3	keyUsage of X25519, X448, Ed25519 and Ed448 certificates is checked by M3's path validation (RFC 5280 6, key usage)
+RFC8410-6-p3			M3	signature AlgorithmIdentifiers (a certificate's signatureAlgorithm) are checked with M3's certificate signature validation; TLS 1.3's CertificateVerify names schemes, not AlgorithmIdentifiers
+RFC8410-8-p1			design	the library names the algorithms as RFC 8410 does: Ed25519, Ed448, X25519, X448 (httpasm.h: HTTPASM_KEY_ED25519, HTTPASM_KEY_ED448, HTTPASM_TLS_GROUP_X25519, HTTPASM_TLS_GROUP_X448, the X25519 and X448 functions)
+# ---- RFC 7468 (PEM): M2 reads PEM (CERTIFICATE blocks, the private key labels, PUBLIC KEY) and writes none
+RFC7468-2-p2#1			M3	a generator's rule: PEM writing comes with M3's DER writer; the reader refuses a mismatched END label (PemTests.RefusesMalformedBlocks)
+RFC7468-2-p8#*			M3	a generator's rule (64-character lines, no extraneous whitespace): PEM writing comes with M3's DER writer; the reader takes the lax layouts too (PemTests.DecodesEveryLengthInEveryLayout)
+RFC7468-3-p22			M3	a generator's rule (the strict format): PEM writing comes with M3's DER writer
+RFC7468-2-p4#2			option	the readers take a block by its label alone and never reinterpret its contents as another label's: a key whose PEM label names another format than its block holds is refused (KeyTests.RefusesWhatItCannotUse)
+RFC7468-5.1-p4#1			M3	a generator's rule: PEM writing comes with M3's DER writer
+RFC7468-5.1-p4#2			M3	a generator's rule: PEM writing comes with M3's DER writer
+RFC7468-5.2-p1			M3	a generator's rule (explanatory text): PEM writing comes with M3's DER writer; the reader skips such text (PemTests.DecodesTheRfcsExamples, figure 7)
+RFC7468-5.3-p1			app	file names are the caller's: the library reads texts, not files
+RFC7468-6-*			M3	CRLs ("X509 CRL" blocks) come with M3's revocation checking
+RFC7468-7-*			option	certification requests (PKCS #10, "CERTIFICATE REQUEST") are not read or written
+RFC7468-8-*			option	PKCS #7 ("PKCS7") is not read or written: chains are read as CERTIFICATE blocks (httpasm_pem_certificates skips every other label)
+RFC7468-9-*			option	CMS ("CMS" blocks) is not read or written as PEM (M3's PKCS #12 reads the CMS structures inside .pfx files)
+RFC7468-12-p1			option	attribute certificates are not read
+# ---- RFC 9345 (delegated credentials, M2 step 4f3)
+RFC9345-4.1.1-4#3			M3	TLS 1.2 comes with M3: M2 negotiates TLS 1.3 alone, so no handshake below it carries the extension
+RFC9345-4.1.2-2#3			M3	TLS 1.2 comes with M3: M2 negotiates TLS 1.3 alone, so no handshake below it carries the extension
+RFC9345-4.1.1-5#4			option	the client ignores a credential on an entry past the leaf's (4.1.1-5#3, TlsDelegatedTests.RefusesServerCredentialsItMustNot) rather than aborting
+RFC9345-4.1.2-3#4			option	the server ignores a credential on an entry past the leaf's (4.1.2-3#3, TlsDelegatedTests.RefusesClientCredentialsItMustNot) rather than aborting
+RFC9345-7.1-2			app	the credential key's storage and its protection (file system controls, hardware modules) are the caller's: a configuration only points at the key its caller loaded
+RFC9345-7.4-1			M3	re-validating a resumed session's chain (and so its credential) belongs to M3's validation; M2 validates no chain and keeps only the leaf's hash across resumption
+# ---- RFC 9180 (HPKE, M2 step 4f4)
+RFC9180-4-3			option	SerializePrivateKey and DeserializePrivateKey are not exposed: a setup takes a private key as DeriveKeyPair hands it out (RFC 9180 A's skRm form)
+RFC9180-7.1.2-3#1			option	no SerializePrivateKey is exposed: DeriveKeyPair's sk is handed out as RFC 9180 A's vectors give skRm (unclamped), and every use clamps it (7.1.2-3#2, HpkeTests.MatchesTheCfrgVectors)
+RFC9180-5-8			spec	addressed to specifications of new KEMs
+RFC9180-7.1.5-2#2			spec	addressed to specifications of new KEMs
+RFC9180-7.1.5-3			spec	addressed to specifications of new KEMs
+RFC9180-7.2.1-3			spec	addressed to specifications of new KDFs
+RFC9180-9.2-1			spec	a condition on KEMs admitted to HPKE: the library has RFC 9180's DHKEMs alone
+RFC9180-9.4-1			spec	a condition on AEADs admitted to HPKE: the library has RFC 9180's (AES-128-GCM, AES-256-GCM, ChaCha20Poly1305) alone
+RFC9180-9.6-2#*			spec	addressed to specifications of new KEMs (their internal Extract and Expand calls)
+RFC9180-9.2-2			design	DHKEM's shared secret is ExtractAndExpand's Nsecret octets (RFC 9180 4.1), the key schedule the CFRG's vectors check through key, base_nonce and exporter_secret (HpkeTests.MatchesTheCfrgVectors) and the reference through shared_secret itself
+RFC9180-5.1.2-3#2			app	the PSK is the caller's: the library enforces the 32 octets the MUST asks (5.1.2-3#1, 5.1.4-3#1), and a PSK of Nh octets (32, 48 or 64) is the caller's to choose
+RFC9180-5.1.4-3#2			app	the PSK is the caller's: the library enforces the 32 octets the MUST asks (5.1.4-3#1), and a PSK of Nh octets is the caller's to choose
+RFC9180-9.5-1#2			app	the PSK is the caller's: the library enforces the 32 octets the MUST asks (9.5-1#1), and a PSK of Nh octets is the caller's to choose
+RFC9180-7.2.1-4			app	the library takes psk, psk_id, info, exporter_context and ikm at any length up to HKDF's bounds (ECH's info alone passes 64 octets), so keeping to 64 octets for implementations that allocate statically is the caller's choice
+RFC9180-9.1.1-3			app	resistance to key-compromise impersonation is the application's to add
+RFC9180-9.2.3-1			app	an ikm handed to DeriveKeyPair or a setup is the caller's to keep single-use; the library's own (the ECH client's ephemeral keys) are drawn afresh for each setup (9.2.3-2, HpkeTests.DrawsItsEphemeralKeyFromItsRandomSource)
+RFC9180-9.3-1#*			app	the suite is the caller's choice (for ECH, the configuration's owner lists its suites); the library takes every KDF with every KEM
+RFC9180-9.7.1-1#2			app	a context's sequence number orders its Seals and Opens for the caller (each Open takes the next message in sealing order: HpkeTests.SealsAndOpensByTheirRules); how messages travel is the application's
+RFC9180-9.7.1-2			app	the associated data is the caller's to choose
+RFC9180-9.7.1-3#*			app	detecting lost messages and discarding the context are the application's (a lost message leaves every later Open failing its tag)
+# ---- RFC 9849 (Encrypted Client Hello, M2 step 4f5): a shared-mode server and a client; configurations are their operator's
+RFC9849-4.1-2#*			app	config_ids are the operator's (httpasm_tls_ech_config_make takes one); a server holding keys that share one tries each (TlsEchServerTests)
+RFC9849-4.2-3			spec	addressed to specifications of future ECHConfig information
+RFC9849-6.1-3.2.1			M3	TLS 1.2 and its sessions come with M3: M2's client offers TLS 1.3 alone, so no TLS 1.2 session exists to offer
+RFC9849-6.1.1-4#1			option	configuration identifiers are never ignored (10.4-2, TlsEchClientTests.IsAcceptedUnderEverySuite): config_id is the chosen config's, never random
+RFC9849-6.1.3-2			app	application profiles are the caller's (its ALPN list is the one the inner hello carries); the library pads EncodedClientHelloInner as 6.1.3 recommends (6.1.3-3, 6.1.3-5: the name to maximum_name_length, the whole to a multiple of 32)
+RFC9849-6.1.6-2#3			M3	TLS 1.2 comes with M3 (and False Start, RFC 7918, is not implemented): M2 negotiates TLS 1.3 alone
+RFC9849-6.1.6-7			app	whether a connection was made from retry configs is the caller's to know: the library hands the retry configs over (httpasm_tls13_ech) and the caller decides what a second round means
+RFC9849-6.1.7-2.1.1#*			M3	checking the certificate for the public_name is M3's validation (RFC 9525); until then the chain is the caller's to check (httpasm_tls13_peer_certificates, TlsEchClientTests.FailsWithEchRequiredWhenRejected)
+RFC9849-6.1.7-3#1			M3	the public name as a DNS reference identity (RFC 9525) comes with M3's validation
+RFC9849-6.1.7-4#2			design	the client fails the connection with ech_required once the server's Finished verifies (6.1.6), so no NewSessionTicket - which only follows the client's Finished (RFC 9846 4.6.1) - is ever read; session IDs are TLS 1.2's (M3)
+RFC9849-6.1.8-*			app	what a client persists from a rejection, and for which connections, is the caller's: the library keeps nothing across connections but what the caller hands it
+RFC9849-6.2.1-2.2.1#2			option	each GREASE hello draws its AEAD afresh (TlsEchClientTests.GreasesEveryAead): the selection is held only within its connection (a second hello repeats the first's), never across connections
+RFC9849-6.2.2-2#*			app	the ECHConfigs a server publishes are its operator's (httpasm_tls_ech_config_make takes any extensions); extraneous GREASE configs are the operator's to publish
+RFC9849-7-4#*			option	split mode is not implemented: the server is shared mode, client-facing and backend in one engine (an inner hello off the network is illegal_parameter: 7-5, TlsEchServerTests)
+RFC9849-7.1-4#1			option	trial decryption (7.1's second method) is not implemented: config_ids are matched, the first method, which implementations MUST use unless configured otherwise
+RFC9849-7.1-14.2.1#2			app	the retry ECHConfigList is the operator's (ech_retry): the server sends it as given, configs of several versions included
+RFC9849-7.2-5			M3	TLS 1.2 comes with M3: an inner hello offering TLS 1.2 or older is refused (7.1's rules, TlsEchServerTests), so the server confirms in TLS 1.3 alone
+RFC9849-8.1-1#2			app	which keys a server holds (up to 16, each config with its private key) and for how long is its operator's
+RFC9849-8.1.1-3#*			app	retrying is the caller's: the library never falls back to a cleartext hello by itself (a rejection or a failure is reported, and the caller's configuration decides the next connection)
+RFC9849-8.1.1-4			app	certificates for the public name are the operator's to provision
+RFC9849-8.1.2-2			M6	a TLS-terminating proxy is a role M6 decides (deferred.tsv's milestones)
+RFC9849-10.1-7			app	the deployment and its anonymity set are the operator's
+RFC9849-10.5-5			option	the outer hello carries no extensions beyond the inner's (and 6.1.2's GREASE pre_shared_key: TlsEchClientTests)
+RFC9849-10.7-2#*			M3	certificate validation's fetches (OCSP, CRLs, AIA) and stapling come with M3's revocation checking
+RFC9849-10.8-2			design	the server sends no cookie in a HelloRetryRequest (it keeps its state: tls/server.asm), so none can reveal the backend
+RFC9849-10.10.5-1			app	key rotation is the operator's (keys and the retry configs are its configuration)
+# ---- RFC 7919 (FFDHE groups): TLS 1.3 takes the five groups through supported_groups and key_share (RFC 9846 4.2.7, 4.2.8.1: proven there and in FfdheTests); its TLS 1.2 DHE cipher suites are not implemented (M3's TLS 1.2 is ECDHE alone)
+RFC7919-3-p3			option	FFDHE cipher suites are TLS 1.2's DHE suites, not implemented (M3's TLS 1.2 is ECDHE alone); TLS 1.3's suites name no key exchange
+RFC7919-3-p5			option	a TLS 1.2 ServerKeyExchange of a DHE suite: DHE suites are not implemented (M3's TLS 1.2 is ECDHE alone)
+RFC7919-3-p7#*			option	a TLS 1.2 ServerKeyExchange's custom group: DHE suites are not implemented
+RFC7919-3-p8#*			option	a TLS 1.2 ServerKeyExchange's dh_Ys: DHE suites are not implemented (TLS 1.3's key_share Y is checked under RFC 9846 4.2.8.1 and RFC 7919 5.1: FfdheTests.ChecksThePeersKeyRange, the engines' share refusals)
+RFC7919-3-p9			option	a TLS 1.2 ServerKeyExchange's dh_Ys: DHE suites are not implemented
+RFC7919-3.1-*			option	custom groups in a TLS 1.2 ServerKeyExchange: DHE suites are not implemented, and TLS 1.3 has only the named groups
+RFC7919-4-*			option	a TLS 1.2 server's DHE suite and group selection: DHE suites are not implemented; a TLS 1.3 server chooses among the client's groups by RFC 9846 4.2.8's rules (proven there)
+RFC7919-6.1-p2#*			option	a contradiction between TLS 1.2 suites and groups: DHE suites are not implemented, and TLS 1.3's suites name no key exchange
+RFC7919-6.1-p3#*			option	interleaved ECDHE and FFDHE preferences against TLS 1.2 suites: DHE suites are not implemented; a TLS 1.3 server takes the client's groups by RFC 9846 4.2.8
+RFC7919-8.9-p2			app	which groups a client offers is its caller's configuration; all five of the library's are 2048 bits or more
+RFC7919-8.9-p3			option	False Start (RFC 7918) is not implemented, and TLS 1.3 has none
+RFC7919-9.1-p1#1			design	the library implements every named group of RFC 7919, RFC 9846's ECDHE groups and RFC 10024's hybrids, all offered by a client configuration that names none (TlsClientTests.SendsItsClientHello)
+RFC7919-9.1-p1#2			spec	addressed to the Supported Groups registry
+RFC7919-A-p6			spec	addressed to specifications of new FFDHE groups
+# ---- RFC 9846 (TLS 1.3): TLS 1.2 and everything about prior versions is M3's (section 7, M3 step 4); certificate validation and selection are M3's (step 3)
+RFC9846-1-6			spec	addressed to application protocols' specifications (HTTP's are RFC 9110 and RFC 9113, M1's)
+RFC9846-1.2-2.5.1			spec	an entry of the changes since RFC 8446: the requirement itself is 5.5's, proven there
+RFC9846-2.2-6			option	externally established PSKs are not implemented: the engines take resumption PSKs alone (tickets, 4e)
+RFC9846-4.2.2-4#*			M3	TLS 1.2 comes with M3, which renegotiates nothing (renegotiation_info without renegotiation)
+RFC9846-4.2.2-7.6.1#1			M3	a pre-TLS 1.3 session ID comes with M3's TLS 1.2
+RFC9846-4.2.2-7.6.1#5			option	the client always uses middlebox compatibility mode (E.4): its legacy_session_id is 32 drawn octets (4.2.2-7.6.1#2, TlsClientTests.SendsItsClientHello), never empty
+RFC9846-4.2.2-7.10.1#3			M3	a TLS 1.2 ClientHello's compression methods come with M3
+RFC9846-4.2.2-8#*			M3	a hello negotiating a version before TLS 1.3 comes with M3
+RFC9846-4.2.2-9			option	the client goes on without what a server does not supply (ALPN, record_size_limit, ticket_request's answer): its caller reads what was negotiated
+RFC9846-4.2.3-4.4.1#1			M3	the downgrade sentinel is written when TLS 1.2 is negotiated, M3's
+RFC9846-4.2.3-8			M3	the downgrade sentinel is written when TLS 1.2 is negotiated, M3's
+RFC9846-4.2.3-9			M3	the downgrade sentinel is written when TLS 1.2 is negotiated, M3's
+RFC9846-4.2.3-11			M3	the downgrade sentinel is written when TLS 1.2 is negotiated, M3's
+RFC9846-4.2.3-13#*			M3	checking the downgrade sentinel comes with M3's TLS 1.2: M2's client refuses a ServerHello of TLS 1.2 or older outright (protocol_version: TlsClientRulesTests.RefusesWhatAServerMayNotSend), so no downgrade completes
+RFC9846-4.2.3-15			M3	renegotiation is TLS 1.2's (M3), which renegotiates nothing
+RFC9846-4.3-6#1			design	every extension_data the engines write is its structure exactly; the tests' own readers (TlsTestClient, TlsTestServer, EchReference) and OpenSSL, Go and .NET read each one whole
+RFC9846-4.3.1-3#1			M3	TLS 1.2 is negotiated by M3: without supported_versions M2's server answers protocol_version (TlsServerRulesTests.RefusesTheHellosItMust)
+RFC9846-4.3.1-4#5			M3	TLS 1.2 support is M3's
+RFC9846-4.3.1-5#1			M3	a ServerHello of TLS 1.2 is M3's
+RFC9846-4.3.1-5#2			M3	a ServerHello of TLS 1.2 is M3's
+RFC9846-4.3.2-4#1			option	the server sends no cookie: it keeps its state across a HelloRetryRequest
+RFC9846-4.3.2-4#3			design	a cookie lives in its connection's state alone (TlsClientRulesTests.RetriesWithACookie); a session (httpasm_tls13_session_save, what crosses connections) holds none
+RFC9846-4.3.2-5			option	the server keeps its state across a HelloRetryRequest (no stateless mode); the change_cipher_spec records there are dropped all the same (E.4: TlsServerTests.ReproducesRfc8448sCompatibilityMode)
+RFC9846-4.3.3-2#1			M3	signature_algorithms_cert in TLS 1.2 comes with M3
+RFC9846-4.3.3-7.2.1			option	the RSASSA-PKCS1-v1_5 schemes are not listed in signature_algorithms (the 11 schemes: TlsClientTests.SendsItsClientHello); certificate signatures' are M3's validation
+RFC9846-4.3.3-7.10.1#3			M3	PSS parameters in certificate signatures are checked by M3's validation
+RFC9846-4.3.3-7.10.1#4			M3	PSS parameters in certificate signatures are checked by M3's validation
+RFC9846-4.3.3-7.12.1#1			option	the SHA-1 schemes are never listed
+RFC9846-4.3.3-7.12.1#3			option	the SHA-1 schemes are never listed
+RFC9846-4.3.3-7.12.1#4			app	the chain a server sends is its operator's configuration; choosing among chains (and avoiding SHA-1 signed ones) comes with M3's certificate selection
+RFC9846-4.3.3-8			M3	the certification path's signatures are M3's validation
+RFC9846-4.3.3-9			M3	TLS 1.2 is M3's
+RFC9846-4.3.3-10.1.1			M3	TLS 1.2 ClientHellos are M3's
+RFC9846-4.3.3-10.2.1#*			design	the engines' schemes are TLS 1.3's 11 (and RFC 9963's legacy ones): no MD5, SHA-224 or DSA scheme exists to offer or negotiate (id-sha224 in PSS parameters is refused: KeyTests)
+RFC9846-4.3.3-10.3.1			M3	TLS 1.2 is M3's
+RFC9846-4.3.3-10.4.1			M3	TLS 1.2 is M3's
+RFC9846-4.3.4-*			M3	certificate_authorities guides certificate selection and comes with M3's trust store
+RFC9846-4.3.5-1			option	the server sends no oid_filters
+RFC9846-4.3.5-3.2.1#5			option	the server sends no oid_filters
+RFC9846-4.3.5-3.2.1#6			option	the server sends no oid_filters (a client's certificate selection by them is M3's)
+RFC9846-4.3.5-6.2.1			option	the server sends no oid_filters
+RFC9846-4.3.5-3.2.1#*			M3	certificate selection by oid_filters comes with M3; M2's client answers with its one certificate
+RFC9846-4.3.6-1#2			design	the server never sends post_handshake_auth: its EncryptedExtensions carry supported_groups, server_name's acknowledgment, ALPN, record_size_limit, early_data, ticket_request and encrypted_client_hello alone
+RFC9846-4.3.7-6#2			option	the server does not look for a group twice in supported_groups (one twice in key_share is refused: 4.3.8, TlsMessageTests.RefusesWhatTheRulesForbid)
+RFC9846-4.3.7-7#2			option	the client keeps no group information across connections: its configuration's groups and shares are its caller's
+RFC9846-4.3.8-2			option	the client always shares at least one group (share_count of the configuration's first groups)
+RFC9846-4.3.8-9			option	the server ranks groups by its own order (and with HTTPASM_TLS_SERVER_GROUP_ORDER asks for its first by a retry: TlsServerRulesTests.RetriesForTheHybridWhenItsOrderRules), not by the client's
+RFC9846-4.3.8-11#2			design	the engines keep no record of a peer's shares: a reused one is taken as any other
+RFC9846-4.3.11-4.4.1#*			option	externally established PSKs are not implemented
+RFC9846-4.3.11-5#1			option	externally established PSKs are not implemented
+RFC9846-4.3.11-7#3			option	externally established PSKs are not implemented
+RFC9846-4.4.2-6#3			option	externally established PSKs are not implemented
+RFC9846-4.5.1-6.6.1#3			design	the only CertificateEntry extension the engines send (delegated_credential, RFC 9345) belongs to the end-entity and goes in the first entry
+RFC9846-4.5.1-7#2			app	the chain is the operator's (or the client's caller's), sent in the order given
+RFC9846-4.5.1-7#3			app	the chain is the operator's (or the client's caller's), sent as given
+RFC9846-4.5.1-8#1			M3	path building over extraneous certificates and any order is M3's; M2 hands the peer's chain to the caller as it came
+RFC9846-4.5.1-9			option	raw public keys (RFC 7250) are not implemented
+RFC9846-4.5.1-10			design	OpenPGP certificates are not implemented (the engines know X.509 alone)
+RFC9846-4.5.1.1-1			M3	status_request (OCSP stapling) comes with M3's revocation checking
+RFC9846-4.5.1.1-2#1			design	status_request_v2 is unknown to the engines: ignored in a ClientHello, never sent
+RFC9846-4.5.1.1-2#2			design	status_request_v2 is unknown to the engines: never sent
+RFC9846-4.5.1.1-3#*			M3	OCSP responses in a client's Certificate come with M3's revocation checking
+RFC9846-4.5.1.2-2.1.1			M3	certificate contents (version, key usage) are M3's validation; M2 sends and hands over the chains it is given
+RFC9846-4.5.1.2-2.2.1#2			M3	keyUsage (digitalSignature) is checked by M3's validation (a delegated credential's leaf already is: RFC 9345 4.2, TlsDelegatedTests)
+RFC9846-4.5.1.2-2.3.1			M3	certificate_authorities comes with M3's certificate selection
+RFC9846-4.5.1.2-4.1.1			M3	oid_filters come with M3's certificate selection
+RFC9846-4.5.1.2-7#*			M3	chain selection by the peer's signature algorithms comes with M3's certificate selection
+RFC9846-4.5.1.2-8#1			design	the server sends its configured chain whatever the client's lists say of certificate signatures (8's fallback is its one behavior), choosing only its CertificateVerify's scheme
+RFC9846-4.5.1.2-8#2			app	the chain is the operator's configuration
+RFC9846-4.5.1.3-3#2			M3	judging the chain is M3's validation; until then the server hands the client's chain to its caller
+RFC9846-4.5.1.3-4#*			M3	certificate signatures are verified by M3's validation
+RFC9846-4.5.1.3-5			M3	certificate signatures are verified by M3's validation
+RFC9846-4.5.1.3-6			M3	certificate signatures are verified by M3's validation
+RFC9846-4.7.1-5#3			option	the client resumes under its session's own name alone (TlsNamesTests.ResumesUnderItsOwnNameAlone: -2 for another)
+RFC9846-4.7.1-9.2.1#3			app	which sessions a client keeps, and for how long within their lifetime, is its caller's
+RFC9846-4.7.2-3#2			option	the client answers each request at once, in the order they came
+RFC9846-4.7.3-7#2			design	the read key moves only with the peer's KeyUpdate, so a record under its next key before the KeyUpdate cannot open (bad_record_mac)
+RFC9846-4.7.3-8#2			design	the engines put no bound on the peer's KeyUpdates beyond the flood bound on updates in a row (TlsServerEdgeTests.RefusesInterleavingAndFloodsOnceConnected)
+RFC9846-5-4#1			design	the engines send handshake, alert, application data and change_cipher_spec records alone
+RFC9846-5.1-1			spec	addressed to specifications of future content types
+RFC9846-5.1-3.1.1#1			design	the engines put a handshake message's records one after another (a flight's messages may share records), never another type between them
+RFC9846-5.1-3.2.1#1			design	the engines end a record at each message that changes a key (ClientHello, ServerHello, EndOfEarlyData, Finished, KeyUpdate: 5.1-3.2.1#4)
+RFC9846-5.1-6#1			option	the engines send no zero-length application data (send takes octets); they take it (5.4, TlsServerEdgeTests.RefusesInterleavingAndFloodsOnceConnected)
+RFC9846-5.2-3.12.1#1			design	the engines' records carry at most 2^14 + 1 + 16 octets of ciphertext; longer ones are record_overflow (httpasm_tls_record_length: TlsRecordTests)
+RFC9846-5.3-3			design	every AEAD the engines use has a 12-octet nonce (AES-GCM, ChaCha20-Poly1305)
+RFC9846-5.4-2#1			option	the engines pad no record (they take padding: 5.4, TlsRecordTests)
+RFC9846-5.4-3#1			design	the engines never send an empty handshake or alert record
+RFC9846-5.5-1#2			design	0-RTT is bounded by the ticket's allowance (2^32 - 1 octets at most: 262,144 records), far below AES-GCM's 2^24.5; at the record limit the early data ends anyway (TlsResumptionTests.EndsEarlyDataAtTheRecordLimit)
+RFC9846-6.1-2.4.1#1			option	the engines never send user_canceled
+RFC9846-6.1-2.4.1#3			option	user_canceled is taken silently (no event: TlsServerRulesTests.TakesThePeersAlerts)
+RFC9846-6.1-5			app	whether to answer close_notify at once is the application's (HttpAsm's drivers send theirs when their side is done)
+RFC9846-6.2-4.46.1#*			option	unknown_psk_identity is never sent: a PSK the server cannot take is passed over (a full handshake, 4.3.11)
+RFC9846-6.2-4.50.1			design	the engines send the most specific alert each rule names (the tests check each by its alert)
+RFC9846-7.1-18			design	derived secrets overwrite their sources in the connection (the handshake secret becomes the master secret; each traffic secret its next), copies on the stack are wiped, and httpasm_tls13_wipe zeroes what remains
+RFC9846-7.2-4			design	the next traffic secret overwrites the current one and its keys replace the old (tls/engine.asm ha_tls_key_update_send and the KeyUpdate intake)
+RFC9846-7.4.2-1			design	ECDH shared secrets are the x-coordinate's field-length octets, leading zero octets kept (P256Tests, P384Tests, P521Tests hold them to .NET's and the vectors' fixed-length secrets)
+RFC9846-7.4.2-4#1			design	X25519 and X448 are RFC 7748's (X25519Tests, X448Tests)
+RFC9846-7.4.2-4#3			design	X25519 and X448 are RFC 7748's own approach, not an alternative implementation
+RFC9846-7.5-5#*			spec	addressed to specifications of exporter uses
+RFC9846-9.1-2.2.1#1			M3	rsa_pss_rsae_sha256 and ecdsa_secp256r1_sha256 sign and verify CertificateVerify (TlsClientTests.VerifiesEveryKindOfServerKey, AuthenticatesWithEveryKindOfKey); rsa_pkcs1_sha256 is for certificate signatures, which M3's validation verifies
+RFC9846-9.2-1			M3	signature_algorithms_cert's use (choosing a chain) comes with M3's certificate selection; the other mandatory extensions are implemented and proven under their sections
+RFC9846-9.3-1			spec	an introduction to 9.3's invariants, each proven or deferred as its own row
+RFC9846-9.3-2			M3	older parameters (TLS 1.2) are M3's
+RFC9846-9.3-3			spec	an introduction to 9.3's rules for extensible fields, each its own row
+RFC9846-9.3-4.3.1#*			M6	a terminating middlebox (a TLS proxy) is a role M6 decides
+RFC9846-9.3-4.4.1#*			M6	a forwarding middlebox is a role M6 decides
+RFC9846-9.3-4.4.2			M6	a forwarding middlebox is a role M6 decides
+RFC9846-A.1-2			option	the client writes an alert under the key the server reads when it can know it: after the ServerHello its handshake key, unless its 0-RTT still flows - then the early key (a server that took the 0-RTT reads it until EndOfEarlyData) until EncryptedExtensions settles the 0-RTT, the handshake key after a rejection
+RFC9846-B-1			design	the engines send no TLS 1.2 or older message
+RFC9846-B.3.1.4-2			design	the engines offer and negotiate only TLS 1.3's code points (the 11 schemes, the groups, the suites)
+RFC9846-C.1-1			app	the random source is the caller's (httpasm_tls_random is the library's: getrandom)
+RFC9846-C.2-1			app	key sizes are the caller's keys' (the library refuses RSA under 1024 bits and past 8192: RsaTests.RefusesKeysOutsideItsLimits)
+RFC9846-C.3-5.4.1			option	ECDSA signatures are hedged (RFC 6979's nonce mixed with drawn randomness), not deterministic: a fault cannot repeat a nonce, and a broken random source cannot reveal the key
+RFC9846-C.4-2			app	which tickets a client offers on which connection is its caller's (a session is offered only when handed over)
+RFC9846-C.4-3			option	externally established PSKs are not implemented
+RFC9846-C.5-3			app	an application using TLS without certificate authentication is its own choice (M2's clients hand the chain over; M3 validates it)
+RFC9846-E-3#1			design	the engines ignore a TLSPlaintext's legacy_record_version
+RFC9846-E-3#2			design	a TLSCiphertext's legacy_record_version is authenticated as the additional data (a changed one fails the tag: TlsRecordTests) and not checked otherwise
+RFC9846-E-3#3			option	a TLSCiphertext's legacy_record_version is not checked beyond the tag (E-3#1: record versions are ignored)
+RFC9846-E-3#4			M3	TLS 1.0 to 1.2 record versions are M3's
+RFC9846-E-4			M3	certification path validation is M3's
+RFC9846-E-5			M3	an implementation with TLS 1.2 beside 1.3 is M3's (whose TLS 1.2 requires extended master secret)
+RFC9846-E.1-1			M3	a ticket's version matters once TLS 1.2 exists (M3); M2's sessions are all TLS 1.3
+RFC9846-E.1-2			M3	knowing whether a server supports TLS 1.3 matters once the client speaks TLS 1.2 (M3); M2's client speaks TLS 1.3 alone
+RFC9846-E.1-3			design	the client offers TLS 1.3 alone and refuses any other version with protocol_version (TlsClientRulesTests.RefusesWhatAServerMayNotSend: "no supported_versions (TLS 1.2)")
+RFC9846-E.1-4			app	retrying with older versions would be the caller's; the library never falls back by itself
+RFC9846-E.2-*			M3	negotiating TLS 1.2 with a TLS 1.2 client is M3's; M2's server refuses a hello without TLS 1.3 (protocol_version)
+RFC9846-E.3-2#1			M3	a ServerHello of TLS 1.2 is refused outright by M2's client (protocol_version), 0-RTT or not; TLS 1.2 is M3's
+RFC9846-E.3-2#2			M3	TLS 1.2 is M3's
+RFC9846-E.3-3			app	a multi-server deployment's rollout is its operator's
+RFC9846-E.5-1			M3	M3's TLS 1.2 is ECDHE with AEADs alone
+RFC9846-E.5-2			design	no RC4 cipher suite exists in the engines
+RFC9846-E.5-3			design	the engines' ciphers are AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305 (128 bits and more)
+RFC9846-E.5-4			design	the engines negotiate TLS 1.3 alone (M3 adds TLS 1.2, never older)
+RFC9846-E.5-5#*			design	no SSL 2.0 CLIENT-HELLO is sent or taken (a record of type 0x80 is refused at its first octet: TlsServerRulesTests.RefusesTheRecordsItMust)
+RFC9846-E.5-6#*			design	the hellos carry 0x0303 (TlsClientTests.SendsItsClientHello, TlsServerTests.ReproducesRfc8448sSimpleHandshake) and others are refused (4.2.2, 4.2.3: TlsServerRulesTests.RefusesTheHellosItMust, TlsClientRulesTests.RefusesWhatAServerMayNotSend)
+RFC9846-E.5-7#1			design	the engines' records carry 0x0301 (the initial ClientHello) or 0x0303
+RFC9846-E.5-7#2			option	record versions are not checked (E-3#1: they MUST be ignored)
+RFC9846-E.5-8			design	truncated_hmac is not implemented: TLS 1.3 protects records with AEADs alone
+RFC9846-F.1-9			option	externally established PSKs are not implemented
+RFC9846-F.1-10			app	the exported value's length is the application's choice
+RFC9846-F.1.1-1			design	the key schedule is RFC 9846 7.1's: every Extract is followed by Derive-Secret's Expand (TlsScheduleTests against RFC 8448's traces)
+RFC9846-F.1.4-1#*			design	the exporter_master_secret lives with the connection, so exports may be asked at any time; httpasm_tls13_wipe (and a failure: 6-3) erases it
+RFC9846-F.5-5			app	what goes in 0-RTT is the caller's (HttpAsm's server flags early requests: HTTPASM_REQUEST_EARLY_DATA, answered 425 unless acting twice is harmless)
+RFC9846-F.5-6			app	addressed to application protocols' profiles (HTTP's is RFC 8470)
+RFC9846-F.5-7#1			design	0-RTT is only sent with HTTPASM_TLS_RESUME_EARLY_DATA in the client's options and only accepted with max_early_data and a replay filter or a store in the server's configuration
+RFC9846-F.5-7#2			design	rejected 0-RTT is never resent by the library: the client's caller is told (EARLY_REJECTED) and resends what it chooses
+RFC9846-F.5.1-2			option	no early exporter interface is offered
+RFC9846-7.5-4#2			option	no early exporter interface is offered: httpasm_tls13_exporter exports from the exporter_master_secret alone, once connected (F.5.1: an early exporter's output would be replayable)
+RFC9846-6-3#4			design	a client's tickets live from the call whose record brought them to its next call (TlsClientPskTests.TakesTicketsOfEveryShape), and a failure forgets them at once with its secrets (tls/engine.asm ha_tls_forget: TlsServerEdgeTests.ForgetsTheSecretsOfAFailedConnection)

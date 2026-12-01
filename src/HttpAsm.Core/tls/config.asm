@@ -913,11 +913,11 @@ ha_tls_config_names:
 
 ; -----------------------------------------------------------------------------
 ; ha_tls_config_lists: rbx = a configuration (a server's or a client's: the fields both share):
-;   the groups given each checked against the engine's (cf_groups), or the library's order put
-;   in when none are; the suites likewise (RFC 9846 9.1's three AEAD suites); max_message 0
-;   made HTTPASM_TLS_MESSAGE_DEFAULT, or a given one held to 512 at least -> eax = 0, or -1 (the
-;   configuration then partly filled: init failed, and the caller says so). A leaf: clobbers
-;   rax, rcx, rdx, rsi, rdi.
+;   the groups given each checked against the engine's (cf_groups) and none given twice, or the
+;   library's order put in when none are; the suites likewise (RFC 9846 9.1's three AEAD
+;   suites); max_message 0 made HTTPASM_TLS_MESSAGE_DEFAULT, or a given one held to 512 at least
+;   -> eax = 0, or -1 (the configuration then partly filled: init failed, and the caller says
+;   so). A leaf: clobbers rax, rcx, rdx, rsi, rdi.
 ; -----------------------------------------------------------------------------
 global ha_tls_config_lists:function hidden (ha_tls_config_lists.end - ha_tls_config_lists)
 align 16
@@ -936,11 +936,18 @@ ha_tls_config_lists:
     cmp     ecx, HTTPASM_TLS_GROUPS_MAX
     ja      .refused
     xor     edx, edx
+    xor     edi, edi                        ; the groups seen, a bit per cf_groups index
 .group_check:
     movzx   eax, word [rbx + httpasm_tls13_server_config.groups + rdx * 2]
     call    .group_index                    ; -> rax = its index in cf_groups, or -1
     test    rax, rax
     js      .refused
+    ; a group given twice is refused: the list is what supported_groups (the client's hello, the
+    ; server's EncryptedExtensions) carries, whose named_group_list MUST NOT hold one twice
+    ; (RFC 9846 4.3.7), and a client sharing it twice would send key_share entries a server
+    ; must refuse (4.3.8)
+    bts     edi, eax
+    jc      .refused
     inc     edx
     cmp     edx, [rbx + httpasm_tls13_server_config.group_count]
     jb      .group_check
@@ -983,8 +990,8 @@ ha_tls_config_lists:
     mov     eax, -1
     ret
 
-; .group_index: eax = a NamedGroup -> rax = its index in cf_groups, or -1. A leaf: clobbers rcx,
-; rsi, rdi.
+; .group_index: eax = a NamedGroup -> rax = its index in cf_groups, or -1. A leaf: clobbers rcx
+; and rsi (rdi is the caller's: .group_check keeps the groups seen there).
 .group_index:
     lea     rsi, [rel cf_groups]
     xor     ecx, ecx

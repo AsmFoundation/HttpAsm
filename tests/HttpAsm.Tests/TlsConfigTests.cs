@@ -80,12 +80,14 @@ public sealed unsafe class TlsConfigTests
 
     /// <summary>
     /// The refusals, each by its answer: no key, no random source, no chain, a list over its
-    /// bound (17 groups, 5 suites), a group or suite the engine lacks, a max_message under 512
-    /// (-1); a certificate that does not parse, a leaf whose key is not the configuration's
+    /// bound (17 groups, 5 suites), a group or suite the engine lacks, a group given twice (RFC
+    /// 9846 4.3.7: the EncryptedExtensions' supported_groups never holds one twice), a
+    /// max_message under 512 (-1); a certificate that does not parse, a leaf whose key is not the configuration's
     /// (-2); a buffer too small (-3, certificate_length then the octets it needs). A max_message
     /// of 512 is taken.
     /// </summary>
     [Fact]
+    [Requirement("RFC9846-4.5.1-11", "RFC9846-4.3.7-6#1")]
     public void RefusesWhatItMust()
     {
         Platform.RequireLinuxX64();
@@ -99,6 +101,9 @@ public sealed unsafe class TlsConfigTests
         Assert.Equal(-1, Init(key.Key, [], null, room, out _, out _));
         Assert.Equal(-1, Init(key.Key, chain, c => c->GroupCount = 17, room, out _, out _));
         Assert.Equal(-1, Init(key.Key, chain, c => { c->Groups[0] = 0x0200; c->GroupCount = 1; }, room, out _, out _));
+        Assert.Equal(-1, Init(key.Key, chain, c => { c->Groups[0] = 0x0017; c->Groups[1] = 0x001D; c->Groups[2] = 0x0017; c->GroupCount = 3; },
+            room, out _, out _));                                                                     // a group twice
+        Assert.Equal(0, Init(key.Key, chain, c => { c->Groups[0] = 0x0017; c->Groups[1] = 0x001D; c->GroupCount = 2; }, room, out _, out _));
         Assert.Equal(-1, Init(key.Key, chain, c => c->SuiteCount = 5, room, out _, out _));
         Assert.Equal(-1, Init(key.Key, chain, c => { c->Suites[0] = 0x1304; c->SuiteCount = 1; }, room, out _, out _));
         Assert.Equal(-1, Init(key.Key, chain, c => c->MaxMessage = 511, room, out _, out _));
@@ -163,6 +168,7 @@ public sealed unsafe class TlsConfigTests
     /// groups, the retry, the ServerHello, the reserve), memory its sum with max_message.
     /// </summary>
     [Fact]
+    [Requirement("RFC9846-4.5.1-7#1")]
     public void FillsWhatAConnectionNeeds()
     {
         Platform.RequireLinuxX64();
@@ -223,6 +229,7 @@ public sealed unsafe class TlsConfigTests
     /// each curve its ECDSA scheme; Ed25519 and Ed448 theirs.
     /// </summary>
     [Fact]
+    [Requirement("RFC9846-4.3.3-1#1")]
     public void MapsEachKeyToTheSchemesItMakes()
     {
         Platform.RequireLinuxX64();

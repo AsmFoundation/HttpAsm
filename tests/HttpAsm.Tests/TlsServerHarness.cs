@@ -133,6 +133,9 @@ internal sealed unsafe class TlsServerHarness : IDisposable
     /// <summary>The connection's spans.</summary>
     private readonly byte* memory;
 
+    /// <summary>The spans' octets (what server_init was given).</summary>
+    private readonly nuint memorySize;
+
     /// <summary>Where records are copied for the engine.</summary>
     private readonly byte* input;
 
@@ -256,6 +259,7 @@ internal sealed unsafe class TlsServerHarness : IDisposable
         nuint size = memoryLength != 0 ? memoryLength : config->Memory;
         beforeStart?.Invoke(config);
         memory = (byte*)NativeMemory.AllocZeroed(size);
+        memorySize = size;
         started = Native.Tls13ServerInit(connection, config, memory, size) == 0;
         if (!started)
         {
@@ -497,6 +501,70 @@ internal sealed unsafe class TlsServerHarness : IDisposable
     {
         get => *(ulong*)((byte*)connection + WriteSequenceOffset);
         set => *(ulong*)((byte*)connection + WriteSequenceOffset) = value;
+    }
+
+    /// <summary>
+    /// Where the connection counts the KeyUpdates it sent (M2 step 6, RFC 9846 4.7.3's epoch):
+    /// httpasm_tls13_connection's .write_epoch, the struc's last field (3,856: the fields before
+    /// it, httpasm_abi.inc's struc, summed).
+    /// </summary>
+    internal const int WriteEpochOffset = 3856;
+
+    /// <summary>
+    /// Our KeyUpdates so far, read and written in the connection itself
+    /// (<see cref="WriteEpochOffset"/>): white-box, for the test of the epoch's 2^48 - 1 bound,
+    /// which sets it instead of sending 2^48 KeyUpdates.
+    /// </summary>
+    /// <remarks>Footgun: a moved field would make this read and write another one - the test
+    /// checks it holds the updates sent so far before it writes it.</remarks>
+    public ulong WriteEpoch
+    {
+        get => *(ulong*)((byte*)connection + WriteEpochOffset);
+        set => *(ulong*)((byte*)connection + WriteEpochOffset) = value;
+    }
+
+    /// <summary>
+    /// httpasm_tls13_exporter over the connection: TLS-Exporter(label, context, length) (RFC 9846
+    /// 7.5) of its exporter_master_secret (M2 step 6).
+    /// </summary>
+    /// <param name="label">The label.</param>
+    /// <param name="context">The context, or null for none.</param>
+    /// <param name="length">The octets wanted.</param>
+    /// <returns>The answer and the output (filled with 0xA5 first, so what was written shows).</returns>
+    public (int Answer, byte[] Output) Export(byte[] label, byte[]? context, int length)
+    {
+        byte[] output = new byte[length];
+        Array.Fill(output, (byte)0xA5);
+        fixed (byte* l = label)
+        fixed (byte* c = context)
+        fixed (byte* o = output)
+        {
+            int answer = Native.Tls13Exporter(connection, l, (nuint)label.Length, c, (nuint)(context?.Length ?? 0), o, (nuint)length);
+            return (answer, output);
+        }
+    }
+
+    /// <summary>
+    /// The connection's octets as they are (white-box: the C header keeps it opaque), for the
+    /// tests of what a failed connection forgets (RFC 9846 6) and of what the wipe leaves.
+    /// </summary>
+    /// <returns>A copy of httpasm_tls13_connection's 3,864 octets.</returns>
+    public byte[] ConnectionOctets() => new ReadOnlySpan<byte>(connection, sizeof(TlsConnection)).ToArray();
+
+    /// <summary>The connection's memory as it is: every span server_init laid out in it.</summary>
+    /// <returns>A copy of the memory's octets.</returns>
+    public byte[] MemoryOctets() => new ReadOnlySpan<byte>(memory, checked((int)memorySize)).ToArray();
+
+    /// <summary>
+    /// httpasm_tls13_wipe now, then the connection's and the memory's octets as the wipe left
+    /// them (every one should be zero). Dispose wipes again, harmlessly: a wiped connection has
+    /// no spans left to wipe.
+    /// </summary>
+    /// <returns>The connection's octets and the memory's.</returns>
+    public (byte[] Connection, byte[] Memory) WipeAndRead()
+    {
+        Native.Tls13Wipe(connection);
+        return (ConnectionOctets(), MemoryOctets());
     }
 
     /// <summary>httpasm_tls13_negotiated with every out pointer NULL (the C header allows each):

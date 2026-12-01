@@ -9,7 +9,8 @@ family, next to [KvAsm](https://github.com/AsmFoundation/KvAsm) and
 
 > **Status: in development; nothing is released.** Milestone 1 (the shared semantics, HTTP/1.1
 > and HTTP/2) is complete, and so is its hardening and CPU acceleration (phase H). M2 - our own
-> crypto with TLS 1.3 - has its engine and HTTPS built; its proof (the registry gate, BoGo,
+> crypto with TLS 1.3 - has its engine and HTTPS built and its registry gate passed (every row of
+> its 26 documents proven or deferred); the rest of its proof (RFC 8448's traces, BoGo,
 > tlsfuzzer, interop, benchmarks) is next, then TLS 1.2 and certificates (M3)
 > ([docs/DESIGN.md](docs/DESIGN.md) section 7). What works today, on Linux x64:
 > - **a server** (`httpasm_server_*`): HTTP/1.1 and HTTP/2 (h2c with prior knowledge) on one
@@ -120,9 +121,11 @@ family, next to [KvAsm](https://github.com/AsmFoundation/KvAsm) and
   (7468, 5958, 5915, 5480, 8410, 4055, 5280) and ITU-T X.690, whose rows are transcribed by
   hand ([specs/x690.tsv](specs/x690.tsv)): the ITU publishes it free of charge but not for
   redistribution. Each test names the rows it proves: `[Requirement("RFC9110-5.5-5#1")]`. Every row
-  of milestone 1's documents is accounted for: proven by a test that names it, or deferred in
-  [specs/deferred.tsv](specs/deferred.tsv) with the milestone it belongs to and a reason (a test
-  fails on any row that is neither, and on a deferral that has gone stale). Tables
+  of milestone 1's documents, and of milestone 2's (TLS 1.3, its extensions, its cryptography and
+  the key formats: 1,289 rows, 745 proven by tests), is accounted for: proven by a test that names
+  it, or deferred in [specs/deferred.tsv](specs/deferred.tsv) and
+  [specs/deferred-m2.tsv](specs/deferred-m2.tsv) with the milestone it belongs to and a reason (a
+  test fails on any row that is neither, and on a deferral that has gone stale or idle). Tables
   (HPACK's and QPACK's static tables, the Huffman code, the known fields' perfect hash, the
   status lines) are generated from the same files, and the HPACK tests read RFC 7541's examples
   from the pinned file itself.

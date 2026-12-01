@@ -1554,6 +1554,21 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_tls13_wipe")]
     internal static partial void Tls13Wipe(TlsConnection* connection);
 
+    /// <summary>int httpasm_tls13_exporter(connection, label, label_length, context, context_length, out, length)
+    /// (M2 step 6): TLS-Exporter (RFC 9846 7.5) of the connection's exporter_master_secret.</summary>
+    /// <param name="connection">The connection.</param>
+    /// <param name="label">The exporter's label.</param>
+    /// <param name="labelLength">Its length (1 to 249 octets).</param>
+    /// <param name="context">The context value, or null for none.</param>
+    /// <param name="contextLength">Its length.</param>
+    /// <param name="output">Receives length octets.</param>
+    /// <param name="length">How many (255 Hash.length at most).</param>
+    /// <returns>0, or -1 before the handshake completed, after a failure, or for a label or
+    /// length refused (nothing written then).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_tls13_exporter")]
+    internal static partial int Tls13Exporter(TlsConnection* connection, byte* label, nuint labelLength, byte* context, nuint contextLength,
+        byte* output, nuint length);
+
     /// <summary>size_t httpasm_token_length(const uint8_t *p, size_t n).</summary>
     /// <param name="p">The octets.</param>
     /// <param name="n">How many there are.</param>

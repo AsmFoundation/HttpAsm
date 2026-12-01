@@ -570,7 +570,7 @@ public sealed unsafe class TlsDelegatedTests
     /// </summary>
     [Fact]
     [Requirement("RFC9345-4.1.1-3", "RFC9345-4.1.1-5#2", "RFC9345-4.1.1-5#3", "RFC9345-4.1.1-5#5", "RFC9345-4.1.1-6#2",
-        "RFC9345-4.1.1-6#3", "RFC9345-4.1.3-3", "RFC9345-4.2-3#2", "RFC9345-4-3.4.1")]
+        "RFC9345-4.1.1-6#3", "RFC9345-4.1.3-3", "RFC9345-4.2-3#2", "RFC9345-4-3.4.1", "RFC9345-4.2-3#1")]
     public void RefusesServerCredentialsItMustNot()
     {
         Platform.RequireLinuxX64();
@@ -654,7 +654,8 @@ public sealed unsafe class TlsDelegatedTests
     /// without the flag asks without the extension and the client answers with its key (4.1.2-2#2).
     /// </summary>
     [Fact]
-    [Requirement("RFC9345-4.1.2-1#1", "RFC9345-4.1.2-2#1", "RFC9345-4.1.2-2#2", "RFC9345-4.1.2-3#1", "RFC9345-4.1.2-4#1")]
+    [Requirement("RFC9345-4.1.2-1#1", "RFC9345-4.1.2-2#1", "RFC9345-4.1.2-2#2", "RFC9345-4.1.2-3#1", "RFC9345-4.1.2-4#1",
+        "RFC9846-4.3-8#1")]
     public void AuthenticatesClientsByTheirCredentials()
     {
         Platform.RequireLinuxX64();
@@ -694,6 +695,104 @@ public sealed unsafe class TlsDelegatedTests
             TlsPump.Seen seen = TlsPump.Run(client, server);
             Assert.True(seen.ServerConnected is not null, $"alerts {seen.ClientAlert}/{seen.ServerAlert}");
             Assert.Null(server.PeerDelegated());
+        }
+    }
+
+    /// <summary>
+    /// What a server refuses of a client's credential (RFC 9345 4.1.2, 4.1.3): our server asks
+    /// with delegated_credential (HTTPASM_TLS_DELEGATED_CREDENTIALS, its clock within the
+    /// credential's life) and requires a certificate; each client is scripted with an otherwise
+    /// right answer (the control - the leaf's entry carrying the credential, the CertificateVerify
+    /// the credential key's - connects, the credential reported). Refused: two credentials in the
+    /// leaf's entry (illegal_parameter, 4.1.2-3#5); a delegation under a scheme the
+    /// CertificateRequest's signature_algorithms did not list, a credential scheme its
+    /// delegated_credential did not list (illegal_parameter, 4.1.2-4#2); credentials that are not
+    /// valid (illegal_parameter, 4.1.2-4#3): signed with the server's context, signed by another
+    /// key, an rsaEncryption key, expired by the server's clock, more than seven days ahead of it;
+    /// a CertificateVerify under another scheme than the credential's (illegal_parameter), and
+    /// one by the leaf's key under the credential's scheme (decrypt_error: the credential's key
+    /// is the one that verifies). A credential on an entry past the leaf's is not used
+    /// (4.1.2-3#2) but ignored (4.1.2-3#3, not 3#4's abort): the handshake completes by the
+    /// leaf's key, no credential reported.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9345-4.1.2-3#2", "RFC9345-4.1.2-3#3", "RFC9345-4.1.2-3#5", "RFC9345-4.1.2-4#2", "RFC9345-4.1.2-4#3",
+        "RFC9846-4.5.1-8#2")]
+    public void RefusesClientCredentialsItMustNot()
+    {
+        Platform.RequireLinuxX64();
+        TlsInteropTests.Credential serverLeaf = Delegation.Leaf("p256");
+        TlsInteropTests.Credential clientLeaf = Delegation.Leaf("p256");
+        (byte[] dcKey, byte[] spki) = Delegation.Key("p384");
+        (_, byte[] rsaSpki) = Delegation.Key("rsa");
+        (_, Func<byte[], byte[]> dcSign) = TlsTestClient.ClientSigner("p384", dcKey);
+        (_, Func<byte[], byte[]> leafSign) = TlsTestClient.ClientSigner("p256", clientLeaf.Key);
+        (long notBefore, _) = Delegation.Validity(clientLeaf.Certificate);
+        ulong within = (ulong)(notBefore + 3600) * 1000;
+        (long n, byte[] good) = Delegation.Make(clientLeaf, spki, 0x0403, 0x0503, 86400, TlsEngine.DelegationClient);
+        Assert.True(n > 0);
+
+        // a credential made by hand: cred || algorithm signed by a leaf's key (OpenSSL); a
+        // delegation scheme the leaf's key cannot make (rsa_pkcs1_sha256) is signed as ECDSA,
+        // refused before any check of the signature
+        byte[] Made(TlsInteropTests.Credential by, byte[] key, ushort scheme, ushort algorithm, uint valid, uint role = TlsEngine.DelegationClient)
+        {
+            byte[] signed = Delegation.Signed(valid, scheme, key, algorithm);
+            return Delegation.Encode(signed, Delegation.OpenSslSigns(by.Key, algorithm == 0x0401 ? (ushort)0x0403 : algorithm,
+                Delegation.Content(by.Certificate, signed, role)));
+        }
+
+        // a server judging the client's credential by the clock given (the clock outlives it:
+        // the configuration points at its cell)
+        TlsServerHarness Server(TlsClock clock) => new(serverLeaf.Key, [serverLeaf.Certificate], groups: X25519,
+            flags: TlsEngine.ClientAuthRequire, configure: Delegation.Server(null, null, clock, TlsEngine.DelegatedCredentials));
+
+        // the control: connected, the credential reported
+        using (var clock = new TlsClock(within))
+        using (TlsServerHarness server = Server(clock))
+        using (var client = new TlsTestClient { ClientChain = [clientLeaf.Certificate], ClientKey = (0x0503, dcSign), LeafExtensions = Delegation.Entry(good) })
+        {
+            TlsServerRulesTests.Complete(server, client);
+            Assert.Equal(good, server.PeerDelegated());
+        }
+
+        var cases = new (string What, byte[] LeafExtensions, (ushort, Func<byte[], byte[]>) Verify, ulong ClockMs, uint Alert)[]
+        {
+            ("two in the leaf's entry", [.. Delegation.Entry(good), .. Delegation.Entry(good)], (0x0503, dcSign), within, 47),
+            ("a delegation scheme the request did not list", Delegation.Entry(Made(clientLeaf, spki, 0x0503, 0x0401, 86400)), (0x0503, dcSign), within, 47),
+            ("a credential scheme the request did not list", Delegation.Entry(Made(clientLeaf, spki, 0x0201, 0x0403, 86400)), (0x0503, dcSign), within, 47),
+            ("the server's context", Delegation.Entry(Made(clientLeaf, spki, 0x0503, 0x0403, 86400, TlsEngine.DelegationServer)), (0x0503, dcSign), within, 47),
+            ("signed by another key", Delegation.Entry(Made(Delegation.Leaf("p384"), spki, 0x0503, 0x0503, 86400)), (0x0503, dcSign), within, 47),
+            ("an rsaEncryption key", Delegation.Entry(Made(clientLeaf, rsaSpki, 0x0809, 0x0403, 86400)), (0x0503, dcSign), within, 47),
+            ("expired by the server's clock", Delegation.Entry(good), (0x0503, dcSign), (ulong)(notBefore + 86400 + 1) * 1000, 47),
+            ("more than seven days ahead", Delegation.Entry(Made(clientLeaf, spki, 0x0503, 0x0403, 9 * 86400)), (0x0503, dcSign), within, 47),
+            ("a CertificateVerify under another scheme", Delegation.Entry(good), (0x0403, leafSign), within, 47),
+            ("the leaf's key under the credential's scheme", Delegation.Entry(good), (0x0503, leafSign), within, 51),
+        };
+        foreach ((string what, byte[] extensions, (ushort, Func<byte[], byte[]>) verify, ulong clockMs, uint alert) in cases)
+        {
+            using var clock = new TlsClock(clockMs);
+            using TlsServerHarness server = Server(clock);
+            using var client = new TlsTestClient { ClientChain = [clientLeaf.Certificate], ClientKey = verify, LeafExtensions = extensions };
+            Assert.True(server.Receive(client.Hello()).Answer > 0, what);
+            client.Take(server.TakeOutput());
+            TlsServerRulesTests.Refused(server, client, server.ReceiveAll(client.Finished()).Last(), alert, what);
+        }
+
+        // a credential on the second entry only: ignored, the leaf's key verifies
+        TlsInteropTests.Credential issuer = Delegation.Leaf("p384");
+        using (var clock = new TlsClock(within))
+        using (TlsServerHarness server = Server(clock))
+        using (var client = new TlsTestClient
+        {
+            ClientChain = [clientLeaf.Certificate, issuer.Certificate],
+            ClientKey = (0x0403, leafSign),
+            EntryExtensions = [Delegation.Entry(good)],
+        })
+        {
+            TlsServerRulesTests.Complete(server, client);
+            Assert.Null(server.PeerDelegated());
+            Assert.Equal(clientLeaf.Certificate, server.PeerChain()[0]);
         }
     }
 

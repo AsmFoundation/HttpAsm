@@ -249,9 +249,11 @@ public sealed class TlsEchInteropTests
 
     /// <summary>
     /// The engine's client offering a config Go's server does not hold: Go answers the outer
-    /// hello and sends its retry configs; the client completes the outer handshake, ends it with
-    /// ech_required (which Go reports as the client's alert), and hands over Go's retry configs -
-    /// the server's ECHConfigList, octet for octet.
+    /// hello and sends its retry configs; the client completes the outer handshake - its own
+    /// Finished included, so Go's handshake completes too, answering the public name (RFC 9849
+    /// 6.1.6, 6.1.7) - ends it with ech_required (which Go reads as the client's alert where it
+    /// waits for data), and hands over Go's retry configs - the server's ECHConfigList, octet for
+    /// octet.
     /// </summary>
     [Fact]
     [Requirement("RFC9849-5-14", "RFC9849-6.1.6-2#4")]
@@ -264,7 +266,8 @@ public sealed class TlsEchInteropTests
         (string[] lines, TlsClientInteropTests.SocketClient run, (int State, byte[]? Retry) ech) = AgainstGo(peer, key, EchReference.List(stale.Config));
         Assert.False(run.Connected);
         Assert.Equal(121u, run.Failed);
-        Assert.Contains(lines, l => l.StartsWith("handshake", StringComparison.Ordinal));
+        Assert.Contains("ech rejected public.example", lines);
+        Assert.Contains(lines, l => l.StartsWith("read ", StringComparison.Ordinal) && l.Contains("encrypted client hello required", StringComparison.Ordinal));
         Assert.Equal(TlsEngine.EchRejected, ech.State);
         Assert.Equal(EchReference.List(key.Config), ech.Retry);
     }

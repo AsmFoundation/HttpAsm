@@ -1,9 +1,11 @@
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Numerics;
 using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using System.Text;
 
 namespace HttpAsm.Tests;
 
@@ -148,6 +150,45 @@ public sealed unsafe class TlsClientAuthTests
         }
     }
 
+    /// <summary>
+    /// A client of an rsaEncryption key (2048 bits) whose CertificateVerify is RSASSA-PSS over
+    /// SHA-256 (rsa_pss_rsae_sha256) with a salt of the given length - TLS 1.3's is the hash's,
+    /// 32 octets (RFC 9846 4.3.3) - signed here with the key's private exponent over RFC 8017's
+    /// encoding (RsaTests.EncodePss), so nothing but the salt's length differs from a right
+    /// signature.
+    /// </summary>
+    /// <param name="saltLength">The salt's octets.</param>
+    /// <returns>The client, its chain and signer set.</returns>
+    private static TlsTestClient PssWithSalt(int saltLength)
+    {
+        TlsInteropTests.Credential c = Client("rsa2048");
+        using RSA rsa = RSA.Create();
+        if (c.Key.Length > 0 && c.Key[0] == (byte)'-')
+        {
+            rsa.ImportFromPem(Encoding.ASCII.GetString(c.Key));             // (openssl's PEM)
+        }
+        else
+        {
+            rsa.ImportPkcs8PrivateKey(c.Key, out _);                        // (.NET's PKCS#8 DER)
+        }
+
+        RSAParameters p = rsa.ExportParameters(true);
+        var n = new BigInteger(p.Modulus, isUnsigned: true, isBigEndian: true);
+        var d = new BigInteger(p.D, isUnsigned: true, isBigEndian: true);
+        int k = p.Modulus!.Length;
+        int emBits = (int)n.GetBitLength() - 1;
+        return new TlsTestClient
+        {
+            ClientChain = [c.Certificate],
+            ClientKey = (0x0804, content =>
+            {
+                byte[] em = RsaTests.EncodePss("SHA-256", SHA256.HashData(content), RandomNumberGenerator.GetBytes(saltLength), emBits);
+                byte[] s = BigInteger.ModPow(new BigInteger(em, isUnsigned: true, isBigEndian: true), d, n).ToByteArray(isUnsigned: true, isBigEndian: true);
+                return [.. new byte[k - s.Length], .. s];                  // the signature at the modulus' length
+            }),
+        };
+    }
+
     /// <summary>A DER ECDSA-Sig-Value { r, s } of the given INTEGER encodings (each its tag,
     /// length and contents as given), in a SEQUENCE of the given length form.</summary>
     /// <param name="integers">The INTEGERs' encodings.</param>
@@ -170,12 +211,17 @@ public sealed unsafe class TlsClientAuthTests
     /// (a 00 the sign does not need, a negative INTEGER, an empty one, r longer than the curve's,
     /// a long-form length for a short content, a SEQUENCE shorter or longer than the signature,
     /// a third INTEGER, the wrong tag) and EdDSA signatures of the wrong length (decrypt_error);
+    /// a CertificateVerify under SHA-1's schemes, whatever the key (illegal_parameter: 4.5.2's
+    /// MUST NOT); an RSA-PSS signature whose salt is not the hash's length, 20 octets or none
+    /// (decrypt_error: 4.3.3, the verifier holding the salt to it; 32 authenticate, the control);
     /// a CertificateVerify left out (the Finished then unexpected_message); a Certificate or
     /// CertificateVerify that does not parse (decode_error); a Finished in place of the
     /// Certificate (unexpected_message). Each alert sealed under the handshake key.
     /// </summary>
     [Fact]
-    [Requirement("RFC9846-4.5.1-6.6.1#2", "RFC9846-4.5.2-1#2", "RFC9846-4.5.2-15", "RFC9846-4.5.2-16#1", "RFC9846-4.5.2-19")]
+    [Requirement("RFC9846-4.5.1-6.6.1#2", "RFC9846-4.5.2-1#2", "RFC9846-4.5.2-15", "RFC9846-4.5.2-16#1", "RFC9846-4.5.2-19",
+        "RFC9846-4.3-9#2", "RFC9846-4.3.3-1#1", "RFC9846-4.3.3-7.6.1#2", "RFC9846-4.3.3-7.10.1#2", "RFC9846-4.5.2-16#2",
+        "RFC9846-4.3.3-7.12.1#2", "RFC9846-4.3.3-7.6.1#1")]
     public void RefusesWhatAClientsAuthenticationMayNotBe()
     {
         Platform.RequireLinuxX64();
@@ -233,6 +279,11 @@ public sealed unsafe class TlsClientAuthTests
             ("DER: one octet", () => Signed("p256", 0x0403, _ => [0x30]), 51),
             ("DER: a long form of two octets", () => Signed("p256", 0x0403, _ => [0x30, 0x82, 0x00, 0x44, .. r32, .. r32]), 51),
             ("no CertificateVerify", () => { TlsTestClient c = ClientWith("p256"); c.OmitCertificateVerify = true; return c; }, 10),
+            // (M2 step 6) never SHA-1 (4.5.2), whatever the key; PSS's salt the hash's length (4.3.3)
+            ("SHA-1's rsa_pkcs1_sha1", () => { TlsTestClient c = ClientWith("rsa2048"); c.AnswerScheme = 0x0201; return c; }, 47),
+            ("SHA-1's ecdsa_sha1", () => { TlsTestClient c = ClientWith("p256"); c.AnswerScheme = 0x0203; return c; }, 47),
+            ("RSA-PSS rsae: a salt of 20 octets, not the hash's 32", () => PssWithSalt(20), 51),
+            ("RSA-PSS rsae: no salt", () => PssWithSalt(0), 51),
         };
         foreach ((string what, Func<TlsTestClient> make, uint alert) in cases)
         {
@@ -242,6 +293,13 @@ public sealed unsafe class TlsClientAuthTests
             client.Take(server.TakeOutput());
             TlsServerHarness.Received r = server.ReceiveAll(client.Finished()).Last();
             TlsServerRulesTests.Refused(server, client, r, alert, what);
+        }
+
+        // the salt cases' control: the hash's 32 octets, signed the same way, authenticate
+        using (var server = new TlsServerHarness(Server.Key, [Server.Certificate], flags: TlsEngine.ClientAuthRequire))
+        using (TlsTestClient client = PssWithSalt(32))
+        {
+            TlsServerRulesTests.Complete(server, client);
         }
 
         // messages out of place or not parsing, sent by hand into the waiting states

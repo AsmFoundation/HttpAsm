@@ -161,7 +161,8 @@ public sealed unsafe class CertificateTests
     [InlineData("p256")]
     [InlineData("p384")]
     [InlineData("p521")]
-    [Requirement("RFC5280-4.1.2.1-p2#2", "RFC5280-4.1.2.5-p2#3", "RFC5280-4.1.2.5.1-p3", "RFC5280-4.1.2.5.1-p4", "RFC7468-5.1-p1")]
+    [Requirement("RFC5280-4.1.2.1-p2#2", "RFC5280-4.1.2.5-p2#3", "RFC5280-4.1.2.5.1-p3", "RFC5280-4.1.2.5.1-p4", "RFC7468-5.1-p1",
+        "X690-8.13", "X690-8.14.3")]
     public void ReadsCertificatesAsDotNetDoes(string algorithm)
     {
         Platform.RequireLinuxX64();
@@ -320,7 +321,8 @@ public sealed unsafe class CertificateTests
     /// same octets (nothing of a former read remains).
     /// </summary>
     [Fact]
-    [Requirement("RFC4055-1.2-p3#1", "RFC4055-1.2-p6#1", "RFC4055-1.2-p9", "RFC5480-2.1.1-p7", "RFC5480-2.2-p3#1", "RFC8410-3-p7")]
+    [Requirement("RFC4055-1.2-p3#1", "RFC4055-1.2-p6#1", "RFC4055-1.2-p9", "RFC5480-2.1.1-p7", "RFC5480-2.2-p3#1", "RFC8410-3-p7",
+        "RFC5480-2-p7", "RFC8410-3-p3")]
     public void ReadsPublicKeyInfos()
     {
         Platform.RequireLinuxX64();
@@ -411,15 +413,17 @@ public sealed unsafe class CertificateTests
     /// missing, unreadable, or of another type, the key's BIT STRING with unused bits), the
     /// algorithm's (not a SEQUENCE, its identifier not an OBJECT IDENTIFIER, three elements,
     /// unknown, X25519), RSA's (rsaEncryption's parameters absent or not NULL, RSAPublicKey of
-    /// the wrong shape, a number negative, unreadable or of another type, numbers the preparation
-    /// refuses: an even modulus or exponent, an exponent of 1 or over 2^64 - 1, a modulus of 1023
-    /// or 8200 bits), the curves' (no curve, implicitCurve, specifiedCurve, another curve, a point
+    /// the wrong shape, a number negative (its first octet's bit 8 set: X.690 8.3.3's two's
+    /// complement, which DER's fewest octets still allow), unreadable or of another type, numbers
+    /// the preparation refuses: an even modulus or exponent, an exponent of 1 or over 2^64 - 1, a
+    /// modulus of 1023 or 8200 bits), the curves' (no curve, implicitCurve, specifiedCurve, another curve, a point
     /// compressed, hybrid, of another first octet, of the wrong length, another curve's point)
     /// and the Edwards keys' (parameters, a key a octet short or long, one curve's key under the
     /// other's identifier).
     /// </summary>
     [Fact]
-    [Requirement("RFC4055-1.2-p3#2", "RFC5480-2.1.1-p4", "RFC5480-2.1.1-p5", "RFC5480-2.1.1-p8", "RFC5480-2.1.1-p9", "RFC5480-2.1.1-p11", "RFC5480-2.2-p3#3", "RFC5480-2.2-p5", "RFC8410-3-p7")]
+    [Requirement("RFC4055-1.2-p3#2", "RFC5480-2.1.1-p4", "RFC5480-2.1.1-p5", "RFC5480-2.1.1-p8", "RFC5480-2.1.1-p9",
+        "RFC5480-2.1.1-p11", "RFC5480-2.2-p3#3", "RFC5480-2.2-p5", "RFC8410-3-p7", "X690-8.3.3")]
     public void RefusesPublicKeyInfosThatBreakARule()
     {
         Platform.RequireLinuxX64();
@@ -725,7 +729,8 @@ public sealed unsafe class CertificateTests
     [InlineData("unique id constructed")]
     [InlineData("unique id with unused bits set")]
     [InlineData("unique id empty")]
-    [Requirement("RFC5280-4.1.1.2-p5", "RFC5280-4.1.2.1-p1#1", "RFC5280-4.1.2.5.2-p2#3", "RFC5280-4.1.2.8-p1#2", "RFC5280-4.1.2.9-p1", "X690-11.5", "X690-11.6")]
+    [Requirement("RFC5280-4.1.1.2-p5", "RFC5280-4.1.2.1-p1#1", "RFC5280-4.1.2.5.2-p2#3", "RFC5280-4.1.2.8-p1#2",
+        "RFC5280-4.1.2.9-p1", "X690-11.5", "X690-11.6", "X690-8.9.2", "X690-8.9.3")]
     public void RefusesCertificatesThatBreakARule(string change)
     {
         Platform.RequireLinuxX64();

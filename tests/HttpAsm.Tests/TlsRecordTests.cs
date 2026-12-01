@@ -212,7 +212,7 @@ public sealed unsafe class TlsRecordTests
     [InlineData(0x1301)]
     [InlineData(0x1302)]
     [InlineData(0x1303)]
-    [Requirement("RFC9846-5.2-13#1", "RFC9846-5.4-5#1")]
+    [Requirement("RFC9846-5.2-13#1", "RFC9846-5.4-5#1", "RFC8439-2.3-p13", "RFC8439-2.6-p6#1", "RFC8439-2.6-p6#2")]
     public void MatchesDotNetsAeads(int suite)
     {
         Platform.RequireLinuxX64();

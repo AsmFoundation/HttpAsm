@@ -1333,7 +1333,7 @@ struc httpasm_tls13_pending
     .reserved:          resd 1
 endstruc
 
-; httpasm_tls13_connection: one connection's state (3856 octets, struct size id 33), in the
+; httpasm_tls13_connection: one connection's state (3864 octets, struct size id 33), in the
 ; caller's memory; opaque to callers (the C header gives its size only). Its secrets and keys
 ; are secret: wipe it when done (httpasm_tls13_wipe). The same fields serve both roles; where a
 ; client uses one differently, its comment says so (the client's: 4d).
@@ -1444,6 +1444,10 @@ struc httpasm_tls13_connection
     .compress_sent:     resb 1      ; the CertificateCompressionAlgorithm of our last Certificate
                                     ; (0: none sent, or sent uncompressed)
     .compress_received: resb 1      ; the peer's last one's (0: none came, or it came uncompressed)
+    ; (M2 step 6) KeyUpdate's epoch (RFC 9846 4.7.3): how many KeyUpdates we sent, our write
+    ; key's application_traffic_secret_N. ha_tls_key_update_send refuses the one that would pass
+    ; TE_EPOCH_MAX (2^48 - 1), and a peer's update_requested is ignored there (4.7.3-8)
+    .write_epoch:       resq 1
 endstruc
 
 ; -----------------------------------------------------------------------------

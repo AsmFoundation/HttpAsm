@@ -300,7 +300,7 @@ public sealed unsafe class KeyTests
     [InlineData(2048)]
     [InlineData(3072)]
     [InlineData(4096)]
-    [Requirement("RFC7468-10-p2")]
+    [Requirement("RFC7468-10-p2", "RFC8017-A.1.2-p2", "RFC8017-C-p45#1")]
     public void LoadsRsaKeysThatSign(int bits)
     {
         Platform.RequireLinuxX64();
@@ -353,7 +353,8 @@ public sealed unsafe class KeyTests
     [InlineData("P-256")]
     [InlineData("P-384")]
     [InlineData("P-521")]
-    [Requirement("RFC5915-3-p1", "RFC5915-3-p3", "RFC5480-2.1-p2", "RFC5480-2.1.1-p7", "RFC5480-2.2-p3#1")]
+    [Requirement("RFC5915-3-p1", "RFC5915-3-p3", "RFC5480-2.1-p2", "RFC5480-2.1.1-p7", "RFC5480-2.2-p3#1", "RFC5915-3-p2#1",
+        "RFC5915-3-p2#2", "RFC5915-A-p10#1", "RFC5915-A-p10#2", "RFC5915-3-p5#1")]
     public void LoadsEcKeysThatSign(string curve)
     {
         Platform.RequireLinuxX64();
@@ -412,7 +413,8 @@ public sealed unsafe class KeyTests
     /// loads with the public key its RFC gives.
     /// </summary>
     [Fact]
-    [Requirement("RFC8410-7-p2#1", "RFC5958-2-p6#2", "RFC5958-2-p18#1")]
+    [Requirement("RFC8410-7-p2#1", "RFC5958-2-p6#2", "RFC5958-2-p18#1", "RFC5958-2-p6#1", "RFC5958-2-p19", "RFC5958-A-p16#1",
+        "RFC5958-A-p16#2", "RFC8410-7-p2#2")]
     public void LoadsEdwardsKeys()
     {
         Platform.RequireLinuxX64();
@@ -443,7 +445,7 @@ public sealed unsafe class KeyTests
     /// segmented too); a segmented value longer than the loader's 16 KiB of room is refused.
     /// </summary>
     [Fact]
-    [Requirement("RFC5958-2-p1#3", "RFC5915-4-p1#2", "X690-7.3")]
+    [Requirement("RFC5958-2-p1#3", "RFC5915-4-p1#2", "X690-7.3", "RFC5958-3-p9#2")]
     public void LoadsBerEncodedKeys()
     {
         Platform.RequireLinuxX64();
@@ -505,7 +507,10 @@ public sealed unsafe class KeyTests
     /// (CertificateTests), each bound as the case says or refused.
     /// </summary>
     [Fact]
-    [Requirement("RFC4055-3.1-p1#1", "RFC4055-3.1-p7#5", "RFC4055-3.1-p10", "RFC4055-3.1-p14#1", "RFC4055-3.1-p14#3")]
+    [Requirement("RFC4055-3.1-p1#1", "RFC4055-3.1-p7#5", "RFC4055-3.1-p10", "RFC4055-3.1-p14#1", "RFC4055-3.1-p14#3",
+        "RFC8017-A.2.3-p3", "RFC8017-A.2.3-p6", "RFC8017-A.2.3-p7#1", "RFC8017-A.2.3-p8", "RFC8017-A.2.3-p9", "RFC8017-B.1-p15",
+        "RFC8017-C-p29#3", "RFC8017-C-p19#1", "RFC8017-C-p19#2", "RFC8017-C-p23", "RFC4055-2.1-p5", "RFC4055-5-p14#2",
+        "RFC4055-2.2-p4#1", "RFC4055-3.1-p9#1", "RFC4055-3.1-p9#2", "RFC4055-6-p14", "RFC4055-6-p16#1", "RFC4055-6-p16#2")]
     public void LoadsPssKeysAndTheirParameters()
     {
         Platform.RequireLinuxX64();
@@ -616,7 +621,9 @@ public sealed unsafe class KeyTests
     /// block holds.
     /// </summary>
     [Fact]
-    [Requirement("RFC8410-3-p7", "RFC5480-2.1.1-p4", "RFC5480-2.1.1-p5", "RFC5480-2.1.1-p8", "RFC5480-2.1.1-p9", "RFC5480-2.2-p5", "RFC5480-2.2-p3#3")]
+    [Requirement("RFC8410-3-p7", "RFC5480-2.1.1-p4", "RFC5480-2.1.1-p5", "RFC5480-2.1.1-p8", "RFC5480-2.1.1-p9", "RFC5480-2.2-p5",
+        "RFC5480-2.2-p3#3", "RFC8017-A.1-p2", "RFC8017-A.1.2-p4#1", "RFC8017-C-p11#2", "RFC4055-6-p8#2", "RFC5480-2.2-p3#2",
+        "RFC5480-A-p41", "RFC5915-3-p6#1")]
     public void RefusesWhatItCannotUse()
     {
         Platform.RequireLinuxX64();
@@ -715,6 +722,7 @@ public sealed unsafe class KeyTests
     /// is allowed to load a different kind of key, or a key half made.
     /// </summary>
     [Fact]
+    [Requirement("RFC5958-2-p18#2")]
     public void SurvivesEveryMutationOfItsElements()
     {
         Platform.RequireLinuxX64();

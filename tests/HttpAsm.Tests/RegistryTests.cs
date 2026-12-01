@@ -73,13 +73,54 @@ public sealed class RegistryTests(ITestOutputHelper output)
     /// per document, the rows proven and the rows deferred, by milestone.
     /// </summary>
     [Fact]
-    public void AccountsForEveryM1Row()
+    public void AccountsForEveryM1Row() => AccountFor(M1Documents, "deferred.tsv");
+
+    /// <summary>
+    /// The documents milestone 2 must account for, row by row (docs/DESIGN.md, M2 step 6): TLS
+    /// 1.3 (RFC 9846) and the extensions M2 built (RFC 10024's hybrids, 9963's legacy PKCS#1,
+    /// 8449's record size limit, 7301's ALPN, 6066's extensions, 7919's FFDHE groups, 9849's ECH,
+    /// 9180's HPKE, 9149's ticket requests, 9850's key log, 9345's delegated credentials, 8879's
+    /// certificate compression), the cryptographic RFCs the engine's primitives implement (7748,
+    /// 8032, 8439, 5869, 8017, 6979), and the formats step 3 reads (X.690, RFC 7468, 5958, 5915,
+    /// 5480, 8410, 4055). <see cref="AccountsForEveryM2Row"/> checks too that no M2 row lies
+    /// outside them, so a document pinned for M2 later cannot slip past the gate.
+    /// </summary>
+    private static readonly string[] M2Documents =
+        ["RFC9846", "RFC10024", "RFC9963", "RFC8449", "RFC7301", "RFC6066", "RFC7919", "RFC9849", "RFC9180", "RFC9149", "RFC9850",
+         "RFC9345", "RFC8879", "RFC7748", "RFC8032", "RFC8439", "RFC5869", "RFC8017", "RFC6979", "X690", "RFC7468", "RFC5958", "RFC5915",
+         "RFC5480", "RFC8410", "RFC4055"];
+
+    /// <summary>
+    /// M2's gate, as M1's: every row of M2's documents is proven by a test that names it, or
+    /// deferred in specs/deferred-m2.tsv with a milestone (M3 for TLS 1.2, certificates'
+    /// validation and revocation) or a kind (option, design, spec, app) and a reason, the same
+    /// staleness rules holding; and every row the registry assigns to M2 belongs to one of the
+    /// documents named here.
+    /// </summary>
+    [Fact]
+    public void AccountsForEveryM2Row()
+    {
+        string[] outside = Registry.Rows.Values.Where(r => r.Milestone == "M2" && !M2Documents.Contains(r.Document))
+            .Select(r => r.Document).Distinct().ToArray();
+        Assert.True(outside.Length == 0, "M2 rows of documents the gate does not name: " + string.Join(", ", outside));
+        AccountFor(M2Documents, "deferred-m2.tsv");
+    }
+
+    /// <summary>
+    /// A milestone's accounting: each row of the documents proven by a test or matched by a rule
+    /// of the deferral file (the first that matches speaks for it); the per-document report to
+    /// the test output; and the gate's three failures - rules naming an exact id a test proves,
+    /// rules that defer no row, and rows neither proven nor deferred.
+    /// </summary>
+    /// <param name="documents">The milestone's documents.</param>
+    /// <param name="file">The deferral file, under specs/ next to the tests.</param>
+    private void AccountFor(IReadOnlyList<string> documents, string file)
     {
         HashSet<string> proven = Registry.NamedByTests().Select(n => n.Id).ToHashSet(StringComparer.Ordinal);
-        IReadOnlyList<Deferral> deferrals = Deferral.Load();
+        IReadOnlyList<Deferral> deferrals = Deferral.Load(file);
         var used = new HashSet<Deferral>();
         var unaccounted = new List<string>();
-        foreach (string document in M1Documents)
+        foreach (string document in documents)
         {
             var rows = Registry.Rows.Values.Where(r => r.Document == document).ToList();
             int byTest = rows.Count(r => proven.Contains(r.Id));
@@ -110,15 +151,16 @@ public sealed class RegistryTests(ITestOutputHelper output)
 }
 
 /// <summary>
-/// One rule of specs/deferred.tsv: rows it matches are not proven in milestone 1, for the reason
-/// it gives. Columns: match (an id, or a glob with * over ids), actor (empty: any), keyword
-/// (empty: any), milestone (where the work belongs), reason.
+/// One rule of specs/deferred.tsv (M1) or specs/deferred-m2.tsv (M2): rows it matches are not
+/// proven in that milestone, for the reason it gives. Columns: match (an id, or a glob with *
+/// over ids), actor (empty: any), keyword (empty: any), milestone (where the work belongs, or
+/// the kind of reason: option, design, spec, app), reason.
 /// </summary>
 /// <param name="Match">The id or glob.</param>
 /// <param name="Actor">The actor the rows must have, or empty.</param>
 /// <param name="Keyword">The keyword the rows must have, or empty.</param>
 /// <param name="Milestone">Where the work belongs.</param>
-/// <param name="Reason">Why it is not M1's, or why no test proves it.</param>
+/// <param name="Reason">Why it is not the milestone's, or why no test proves it.</param>
 internal sealed record Deferral(string Match, string Actor, string Keyword, string Milestone, string Reason)
 {
     /// <summary>Whether the rule covers a row.</summary>
@@ -129,12 +171,15 @@ internal sealed record Deferral(string Match, string Actor, string Keyword, stri
         && (Actor.Length == 0 || Actor == row.Actor)
         && (Keyword.Length == 0 || Keyword == row.Keyword);
 
-    /// <summary>Reads specs/deferred.tsv (copied next to the tests); lines starting with # are comments.</summary>
+    /// <summary>Reads a deferral file of specs/ (copied next to the tests: deferred.tsv for M1,
+    /// deferred-m2.tsv for M2); lines starting with # are comments.</summary>
+    /// <param name="file">The file's name.</param>
     /// <returns>The rules.</returns>
     /// <exception cref="InvalidDataException">A rule does not have five columns, or has an empty reason.</exception>
-    public static IReadOnlyList<Deferral> Load()
+    /// <exception cref="FileNotFoundException">The file was not copied next to the tests.</exception>
+    public static IReadOnlyList<Deferral> Load(string file = "deferred.tsv")
     {
-        string path = Path.Combine(AppContext.BaseDirectory, "specs", "deferred.tsv");
+        string path = Path.Combine(AppContext.BaseDirectory, "specs", file);
         var rules = new List<Deferral>();
         foreach (string line in File.ReadLines(path))
         {

@@ -320,7 +320,7 @@ public sealed class TlsInteropTests
     [InlineData(TlsEngine.Secp521r1, false)]
     [InlineData(TlsEngine.X448, false)]
     [InlineData(TlsEngine.Secp256r1, true)]
-    [Requirement("RFC9846-4.2.1-5", "RFC9846-4.2.4-2#1", "RFC9846-4.2.4-6#2")]
+    [Requirement("RFC9846-4.2.1-5", "RFC9846-4.2.4-2#1", "RFC9846-4.2.4-6#2", "RFC9846-4.2.4-8#1")]
     public void RetriesForTheGroupItTakes(ushort group, bool ordered)
     {
         Platform.RequireLinuxX64();

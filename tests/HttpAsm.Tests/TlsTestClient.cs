@@ -512,6 +512,12 @@ internal sealed class TlsTestClient : IDisposable
     /// (null: none, as an answer to a request that asked for none must).</summary>
     public byte[]? LeafExtensions { get; set; }
 
+    /// <summary>The extensions blocks (contents, no length) of the entries after the leaf's, in
+    /// order (index 0: the second entry's); entries past the list's end, and every one when it is
+    /// null, carry none. What RFC 9345 4.1.2-3 has a server ignore: a credential on an entry that
+    /// is not the end-entity's.</summary>
+    public IReadOnlyList<byte[]>? EntryExtensions { get; set; }
+
     /// <summary>The scheme the CertificateVerify names instead of the key's (null: the key's).</summary>
     public ushort? AnswerScheme { get; set; }
 
@@ -1295,6 +1301,16 @@ internal sealed class TlsTestClient : IDisposable
         reading = true;
     }
 
+    /// <summary>A Certificate message's certificate_list content: each certificate (a uint24
+    /// length, its DER) followed by its extensions block, the leaf's <see cref="LeafExtensions"/>
+    /// and the others' <see cref="EntryExtensions"/>.</summary>
+    /// <param name="chain">The certificates, the leaf first.</param>
+    /// <returns>The entries, without the list's own length.</returns>
+    private byte[] Entries(IReadOnlyList<byte[]> chain) =>
+        [.. chain.SelectMany((c, i) => (byte[])[.. U24(c.Length), .. c, .. V16(i == 0
+            ? LeafExtensions ?? []
+            : EntryExtensions is { } x && i - 1 < x.Count ? x[i - 1] : [])])];
+
     /// <summary>
     /// Our second flight, protected under the client's handshake key (a change_cipher_spec before
     /// it in middlebox compatibility mode), each message in a record of its own: when the server
@@ -1302,7 +1318,7 @@ internal sealed class TlsTestClient : IDisposable
     /// there is none) and, for one with certificates, our CertificateVerify over the transcript so
     /// far (<see cref="ClientKey"/>); then our Finished; then the application keys. The refusal
     /// tests' knobs shape the answer (<see cref="AnswerContext"/>, <see cref="LeafExtensions"/>,
-    /// <see cref="AnswerScheme"/>, <see cref="CorruptSignature"/>, <see cref="OmitCertificateVerify"/>,
+    /// <see cref="EntryExtensions"/>, <see cref="AnswerScheme"/>, <see cref="CorruptSignature"/>, <see cref="OmitCertificateVerify"/>,
     /// <see cref="VerifyEmpty"/>).
     /// </summary>
     /// <returns>The records.</returns>
@@ -1334,7 +1350,7 @@ internal sealed class TlsTestClient : IDisposable
         {
             byte[] context = AnswerContext ?? asked;
             IReadOnlyList<byte[]> chain = ClientChain ?? [];
-            byte[] entries = [.. chain.SelectMany((c, i) => (byte[])[.. U24(c.Length), .. c, .. V16(i == 0 && LeafExtensions is { } e ? e : [])])];
+            byte[] entries = Entries(chain);
             byte[] certificate = Message(11, [.. V8(context), .. U24(entries.Length), .. entries]);
             certificate = CompressAnswer?.Invoke(certificate) ?? certificate;     // (4g: what goes)
             messages.Add(certificate);
@@ -1407,7 +1423,7 @@ internal sealed class TlsTestClient : IDisposable
         byte[] ExchangeHash() => Digest([.. exchange.SelectMany(m => m)]);
         var records = new List<byte>();
         IReadOnlyList<byte[]> chain = ClientChain ?? [];
-        byte[] entries = [.. chain.SelectMany((c, i) => (byte[])[.. U24(c.Length), .. c, .. V16(i == 0 && LeafExtensions is { } e ? e : [])])];
+        byte[] entries = Entries(chain);
         byte[] certificate = Message(11, [.. V8(AnswerContext ?? PostRequestContext!), .. U24(entries.Length), .. entries]);
         certificate = CompressAnswer?.Invoke(certificate) ?? certificate;         // (4g: what goes)
         exchange.Add(certificate);

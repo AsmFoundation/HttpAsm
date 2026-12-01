@@ -68,6 +68,9 @@ TF_EARLY_ACCEPTED   equ 0x40000     ; 0-RTT accepted: ours (a server), the serve
                                     ; EncryptedExtensions said so (a client)
 TF_EARLY_WRITE      equ 0x80000     ; a client's: httpasm_tls13_send seals early data now (its
                                     ; early traffic key in .write)
+TF_UPDATE_ASKED     equ 0x100000    ; (M2 step 6) our KeyUpdate asked the peer for one
+                                    ; (update_requested) and the peer's has not come: until it
+                                    ; does, ours go as update_not_requested (RFC 9846 4.7.3)
 TF_OFFER_PSK        equ 0x200000    ; a client's: our hellos offer the session's PSK
 TF_TICKET_REQUEST   equ 0x400000    ; a server's: the client sent ticket_request (.ticket_request)
 ; delegated credentials (4f3, RFC 9345)
@@ -88,7 +91,8 @@ TF_ECH_OFFERED      equ 0x4000000   ; a server's: an outer encrypted_client_hell
 TF_ECH_ACCEPTED     equ 0x8000000   ; the inner hello is the handshake's: opened and confirmed (a
                                     ; server), or the confirmation matched (a client)
 TF_ECH_REJECTED     equ 0x10000000  ; a client's: the outer hello is the handshake's (no confirmation:
-                                    ; ech_required at the server's Finished)
+                                    ; our flight declines a certificate, then ech_required after
+                                    ; our Finished: RFC 9849 6.1.6, 6.1.7)
 TF_ECH_GREASE       equ 0x20000000  ; a client's: our encrypted_client_hello is GREASE (6.2): a
                                     ; second hello repeats it, the server's answers are only syntax
 TF_ECH_HRR          equ 0x40000000  ; a client's: the HelloRetryRequest confirmed ECH (7.2.1): the
@@ -242,6 +246,9 @@ TE_EARLY_MAX        equ 16384   ; content octets of rejected early data dropped 
                                 ; configuration's max_early_data when larger (4e)
 TE_ALERT_RESERVE    equ 64      ; output octets every write but an alert's leaves free, so a
                                 ; failure's alert always fits
+TE_EPOCH_MAX        equ (1 << 48) - 1   ; (M2 step 6) KeyUpdates a connection sends at most (RFC
+                                ; 9846 4.7.3: a sender MUST NOT let the epoch pass 2^48 - 1;
+                                ; a receiver MUST NOT hold its peer to it): .write_epoch
 TE_FRAGMENT         equ 16384   ; the content we put in one record at most (2^14, 5.1)
 TE_REQUEST_LENGTH   equ 35      ; our CertificateRequest's octets, header included (tls/sign.asm's
                                 ; ha_tls_request: an empty context, 11 signature schemes)

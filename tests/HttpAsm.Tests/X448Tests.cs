@@ -234,6 +234,7 @@ public sealed unsafe class X448Tests
     [InlineData(-1, false)]
     [InlineData(0, false)]
     [InlineData(1, false)]
+    [Requirement("RFC7748-6.2-p3")]
     public void ReportsSmallOrderPoints(int offset, bool canonical)
     {
         Platform.RequireLinuxX64();

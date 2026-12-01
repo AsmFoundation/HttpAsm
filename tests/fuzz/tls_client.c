@@ -184,16 +184,32 @@ static void take(size_t t)
     httpasm_tls13_output_done(&connection, n);
 }
 
-/* check_records: the output a sequence of whole records a client may send.
+/* check_records: the output a sequence of whole records a client may send: the initial
+ * ClientHello first, in records of legacy_record_version 0x0301 (RFC 9846 5.1's SHOULD), and
+ * every record after it 0x0303 (a second hello's too: 5.1's MUST).
  *   o, n  the output. */
 static void check_records(const uint8_t *o, size_t n)
 {
     size_t at = 0;
+    size_t hello_left = 0;                      /* the initial hello's octets its next records carry */
+    int first = 1;
     while (at < n) {
         FUZZ_CHECK(n - at >= 5, "a record header cut at %zu", at);
         unsigned type = o[at], length = (unsigned)o[at + 3] << 8 | o[at + 4];
+        unsigned version = (unsigned)o[at + 1] << 8 | o[at + 2];
         FUZZ_CHECK(type >= 20 && type <= 23, "a record of type %u", type);
-        FUZZ_CHECK(o[at + 1] == 3 && o[at + 2] == 3, "legacy_record_version %02x%02x", o[at + 1], o[at + 2]);
+        if (first) {
+            /* the message's header, in the first record, says how long the hello is */
+            FUZZ_CHECK(type == 22 && length >= 4 && n - at >= 9 && o[at + 5] == 1, "the first record is no ClientHello's");
+            hello_left = 4 + ((size_t)o[at + 6] << 16 | (size_t)o[at + 7] << 8 | o[at + 8]);
+            first = 0;
+        }
+        if (hello_left > 0) {
+            FUZZ_CHECK(type == 22 && version == 0x0301, "an initial ClientHello record of type %u, version %04x", type, version);
+            hello_left -= length < hello_left ? length : hello_left;
+        } else {
+            FUZZ_CHECK(version == 0x0303, "legacy_record_version %04x", version);
+        }
         FUZZ_CHECK(length <= (type == 23 ? 16384u + 256 : 16384u) && length > 0, "a record of %u octets", length);
         FUZZ_CHECK(n - at - 5 >= length, "a record cut");
         if (type == 21)

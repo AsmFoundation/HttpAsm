@@ -2127,11 +2127,12 @@ internal unsafe struct TlsEvent
     public uint Reserved;
 }
 
-/// <summary>httpasm_tls13_connection (httpasm.h): one connection's state, 3,824 octets, opaque.</summary>
+/// <summary>httpasm_tls13_connection (httpasm.h): one connection's state, 3,864 octets, opaque (M2 step 6: the
+/// KeyUpdate epoch at its end, octet 3,856).</summary>
 internal unsafe struct TlsConnection
 {
     /// <summary>The state (its secrets included: httpasm_tls13_wipe it).</summary>
-    public fixed ulong Opaque[482];
+    public fixed ulong Opaque[483];
 }
 
 /// <summary>The engine's constants (httpasm.h): NamedGroups, SignatureSchemes, their bits, the

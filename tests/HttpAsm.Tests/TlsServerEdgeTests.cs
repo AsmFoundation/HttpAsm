@@ -364,11 +364,117 @@ public sealed unsafe class TlsServerEdgeTests
     }
 
     /// <summary>
+    /// KeyUpdate's sender rules (RFC 9846 4.7.3). One update_requested outstanding at most: a
+    /// second request before the client's KeyUpdate goes as update_not_requested, our key moving
+    /// all the same (the client opens the data after it under our third key); once the client's
+    /// KeyUpdate came, the next request goes as asked. The epoch: our updates, counted in the
+    /// connection (white-box, checked first to hold the updates sent), stop at 2^48 - 1 - one
+    /// short of it a KeyUpdate goes, the next is refused (-1, nothing queued), and the client's
+    /// update_requested is ignored then (4.7.3-8: no KeyUpdate of ours goes before our data, which
+    /// still opens under the last key). The client's own KeyUpdates are taken whatever their
+    /// count (a receiver does not hold the peer to the bound).
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9846-4.7.3-4#2", "RFC9846-4.7.3-8#1", "RFC9846-4.7.3-8#3", "RFC9846-4.7.3-8#4")]
+    public void KeepsItsKeyUpdatesWithinTheirRules()
+    {
+        Platform.RequireLinuxX64();
+        (TlsServerHarness server, TlsTestClient client) = Connected();
+        using (server)
+        using (client)
+        {
+            Assert.Equal(0ul, server.WriteEpoch);
+            Assert.Equal(0, server.KeyUpdate(true));
+            Assert.Equal(0, server.KeyUpdate(true));                        // our first still unanswered
+            client.Take(server.TakeOutput());
+            Assert.Equal([1, 0], client.KeyUpdates);
+            Assert.Equal(2ul, server.WriteEpoch);
+            byte[] a = RandomNumberGenerator.GetBytes(100);
+            TlsServerRulesTests.SendAll(server, client, a);
+            Assert.Equal(a, client.Data[^1]);
+
+            // the client's KeyUpdate answers our request: the next request goes as asked
+            Assert.True(server.Receive(client.KeyUpdate(false)).Answer > 0);
+            Assert.Equal(0, server.KeyUpdate(true));
+            client.Take(server.TakeOutput());
+            Assert.Equal([1, 0, 1], client.KeyUpdates);
+            Assert.Equal(3ul, server.WriteEpoch);
+
+            // the epoch's end: one KeyUpdate left, then none
+            server.WriteEpoch = (1UL << 48) - 2;
+            Assert.True(server.Receive(client.KeyUpdate(false)).Answer > 0);    // (our request answered)
+            Assert.Equal(0, server.KeyUpdate(false));
+            client.Take(server.TakeOutput());
+            Assert.Equal([1, 0, 1, 0], client.KeyUpdates);
+            Assert.Equal((1UL << 48) - 1, server.WriteEpoch);
+            Assert.Equal(-1, server.KeyUpdate(false));
+            Assert.Equal(-1, server.KeyUpdate(true));
+            Assert.Empty(server.TakeOutput());
+
+            // the client asks for ours: ignored, the data goes under the same key, no KeyUpdate first
+            Assert.True(server.Receive(client.KeyUpdate(true)).Answer > 0);
+            byte[] b = RandomNumberGenerator.GetBytes(100);
+            TlsServerRulesTests.SendAll(server, client, b);
+            Assert.Equal(b, client.Data[^1]);
+            Assert.Equal(4, client.KeyUpdates.Count);
+            Assert.Equal((1UL << 48) - 1, server.WriteEpoch);
+        }
+    }
+
+    /// <summary>
+    /// A failed connection forgets its secrets at once (RFC 9846 6: "MUST forget the secret values
+    /// and keys established in failed connections"), not when its caller wipes it - white-box,
+    /// the connection's octets read through the harness: the key schedule's secrets
+    /// (httpasm_tls13_connection's .secret through .resumption, octets 344 to 632) and both record
+    /// keys (.read and .write, 640 to 2,752), in use the moment before, are zeros after a failure
+    /// of ours (a client Finished that does not verify: our decrypt_error, sealed under our
+    /// handshake key before the keys went, which the client reads) and after the peer's (a
+    /// fatal alert from the client once connected, reported as the peer's). The failure itself
+    /// stays reported.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9846-6-3#3")]
+    public void ForgetsTheSecretsOfAFailedConnection()
+    {
+        Platform.RequireLinuxX64();
+        (TlsServerHarness server, TlsTestClient client) = Flight();
+        using (server)
+        using (client)
+        {
+            Assert.Contains(Secrets(server), o => o != 0);                   // in use
+            TlsServerRulesTests.Refused(server, client, server.Receive(client.Seal(22, TlsTestClient.Message(20, new byte[32]))), 51,
+                "a Finished that does not verify");
+            int left = Array.FindIndex(Secrets(server), o => o != 0);
+            Assert.True(left < 0, $"our failure: secret octet {left} kept");
+        }
+
+        (server, client) = Connected();
+        using (server)
+        using (client)
+        {
+            Assert.Contains(Secrets(server), o => o != 0);
+            TlsServerHarness.Received r = server.Receive(client.Seal(21, [2, 40]));
+            Assert.True(r.Answer == -1 && r.Event.Alert == 40 && r.Event.Flags == TlsEngine.EventPeer,
+                $"the client's alert: answer {r.Answer}, alert {r.Event.Alert}, flags {r.Event.Flags}");
+            int left = Array.FindIndex(Secrets(server), o => o != 0);
+            Assert.True(left < 0, $"the peer's failure: secret octet {left} kept");
+        }
+
+        // the connection's secret octets: .secret .. .resumption, then .read and .write
+        static byte[] Secrets(TlsServerHarness s)
+        {
+            byte[] c = s.ConnectionOctets();
+            return [.. c[344..632], .. c[640..2752]];
+        }
+    }
+
+    /// <summary>
     /// A failed connection answers every call as failed: send, close and KeyUpdate -1, the
     /// progress -1 (asked with every out pointer NULL, which the C header allows). Before the
     /// failure the progress was 0.
     /// </summary>
     [Fact]
+    [Requirement("RFC9846-6.2-2#1", "RFC9846-6.2-2#2")]
     public void AnswersEveryCallAfterAFailure()
     {
         Platform.RequireLinuxX64();
@@ -512,10 +618,12 @@ public sealed unsafe class TlsServerEdgeTests
     /// least a peer may ask, the flight goes in records of 63 content octets (and the type); at
     /// exactly the flight's size and one, the whole flight fills one record to the octet, the
     /// last message sealing it, and nothing is left open for the flight's end. Both handshakes
-    /// complete (an Ed25519 key: the flight's size the same in both).
+    /// complete (an Ed25519 key: the flight's size the same in both). A limit past TLS 1.3's own
+    /// is taken without being enforced, and max_fragment_length beside it is ignored (RFC 8449
+    /// 4, 5).
     /// </summary>
     [Fact]
-    [Requirement("RFC8449-4-p4")]
+    [Requirement("RFC8449-4-p4", "RFC8449-4-p6#2", "RFC8449-5-p1#1")]
     public void CutsTheFlightToThePeersRecordSizeLimit()
     {
         Platform.RequireLinuxX64();
@@ -543,6 +651,24 @@ public sealed unsafe class TlsServerEdgeTests
 
         int flight = Handshake(64);
         Assert.Equal(flight, Handshake(flight + 1));
+
+        // a limit past TLS 1.3's own (65,535: an extension the server does not know might allow
+        // it) is taken, not enforced (RFC 8449 4), records staying within 2^14 + 1 of content;
+        // and max_fragment_length beside it is ignored (RFC 8449 5): no answer to it, the
+        // handshake as without it
+        using (var server = new TlsServerHarness(ed.Key, [ed.Certificate]))
+        using (var client = new TlsTestClient())
+        {
+            client.Extra.Add((28, TlsTestClient.U16(65535)));
+            client.Extra.Add((1, [4]));                                     // max_fragment_length 2^12
+            Assert.True(server.Receive(client.Hello()).Answer > 0);
+            byte[] output = server.TakeOutput();
+            Assert.All(Records(output).Where(r => r.Type == 23).Select(r => r.Length), n => Assert.True(n <= 16384 + 1 + 16, $"a record of {n}"));
+            client.Take(output);
+            Assert.True(client.ServerFinished);
+            Assert.True(server.ReceiveAll(client.Finished()).All(f => f.Answer > 0));
+            Assert.Equal(2, server.Progress());
+        }
     }
 
     /// <summary>
@@ -588,12 +714,13 @@ public sealed unsafe class TlsServerEdgeTests
     /// Protected records that open to something the record layer refuses, waiting for the
     /// client's Finished: a TLSInnerPlaintext of 2^14 + 2 octets (record_overflow: 5.4's 2^14 + 1
     /// at most), one of zeros only (no content type: unexpected_message, 5.4), an empty handshake
-    /// record (unexpected_message, 5.1); and a handshake message gathered across protected
+    /// record and an empty alert record (unexpected_message, 5.4: a handshake or alert
+    /// TLSInnerPlaintext of no content); and a handshake message gathered across protected
     /// records with a change_cipher_spec between its parts (unexpected_message, 5.1: no
     /// interleaving). Each is our alert under the handshake key.
     /// </summary>
     [Fact]
-    [Requirement("RFC9846-5.4-6", "RFC9846-5.4-5#2", "RFC9846-5.1-3.1.1#2")]
+    [Requirement("RFC9846-5.4-6", "RFC9846-5.4-5#2", "RFC9846-5.1-3.1.1#2", "RFC9846-5.4-3#2")]
     public void RefusesWhatProtectedRecordsOpenTo()
     {
         Platform.RequireLinuxX64();
@@ -602,6 +729,7 @@ public sealed unsafe class TlsServerEdgeTests
             ("2^14 + 2 octets of TLSInnerPlaintext", c => c.Seal(23, new byte[16385]), 22),
             ("zeros only", c => c.Seal(0, [], padding: 5), 10),
             ("an empty handshake record", c => c.Seal(22, []), 10),
+            ("an empty alert record", c => c.Seal(21, []), 10),
         };
         foreach ((string what, Func<TlsTestClient, byte[]> make, uint alert) in cases)
         {
@@ -734,10 +862,17 @@ public sealed unsafe class TlsServerEdgeTests
     /// order (the better ranked of the server's order taken, no retry), the server's own
     /// suites' order (ChaCha20-Poly1305 first: taken though the client lists it last); with
     /// HTTPASM_TLS_SERVER_GROUP_ORDER, the server's first group shared (taken at once, no retry)
-    /// and no group in common (handshake_failure).
+    /// and no group in common (handshake_failure). What a server must ignore (RFC 9846 4.2.2,
+    /// 4.3.1, 9.3; GREASE's values, RFC 8701, and TLS 1.2's): cipher suites, groups, schemes and
+    /// versions it does not know or speak around its own, an unknown extension with data, and
+    /// status_request_v2 (4.5.1.1: taken, never acted on) - TLS 1.3 completes with its own. An
+    /// empty client_shares (4.3.8: the client asks the server to choose): a HelloRetryRequest of
+    /// key_share and supported_versions alone (4.2.4: the minimal set, nothing the client did not
+    /// offer, no cookie), the second hello's share then taken.
     /// </summary>
     [Fact]
-    [Requirement("RFC9846-4.2.1-8")]
+    [Requirement("RFC9846-4.2.1-8", "RFC9846-4.3-9#1", "RFC9846-4.2.2-7.8.1#1", "RFC9846-4.3.1-4#3", "RFC9846-4.3.1-4#4",
+        "RFC9846-9.3-4.2.1#1", "RFC9846-4.5.1.1-2#3", "RFC9846-4.5.1.1-2#4", "RFC9846-4.3.8-8#1", "RFC9846-4.2.4-2#2", "RFC9846-4.2.4-2#3")]
     public void TakesTheHelloShapesItShould()
     {
         Platform.RequireLinuxX64();
@@ -786,5 +921,62 @@ public sealed unsafe class TlsServerEdgeTests
         {
             TlsServerRulesTests.Refused(server, client, server.Receive(client.Hello()), 40, "no group in common, the server's order ruling");
         }
+
+        // what the server ignores: unknown suites (GREASE's 0x0A0A, TLS 1.2's 0xC02B) before
+        // its own, groups (GREASE's, an FFDHE code point no one defined) and schemes (GREASE's,
+        // rsa_pkcs1_sha256) it does not take, versions it does not know or speak (GREASE's, a
+        // draft's, TLS 1.2's and 1.1's) around TLS 1.3, an unknown extension carrying data, and
+        // status_request_v2 (ocsp_multi with empty lists: CertificateStatusRequestListV2)
+        using (var server = new TlsServerHarness(P256.Key, [P256.Certificate]))
+        using (var client = new TlsTestClient
+        {
+            Suites = [0x0A0A, 0xC02B, 0x1301],
+            Groups = [0x2A2A, 0x01FF, TlsEngine.X25519],
+            ShareGroups = [TlsEngine.X25519],
+            SignatureAlgorithms = [0x0A0A, 0x0401, 0x0403],
+            Versions = [0x3A3A, 0x7F1C, 0x0304, 0x0303, 0x0302],
+        })
+        {
+            client.Extra.Add((0x4A4A, [1, 2, 3]));
+            client.Extra.Add((17, [0, 7, 2, 0, 4, 0, 0, 0, 0]));
+            TlsServerRulesTests.Complete(server, client);
+            Assert.Equal((2, 0x1301u, (uint)TlsEngine.X25519, 0x0403u), server.Negotiated());
+        }
+
+        // an empty client_shares: the server chooses (its order: x25519 before P-256) by a
+        // HelloRetryRequest of key_share and supported_versions alone, then takes the second
+        // hello's share
+        using (var server = new TlsServerHarness(P256.Key, [P256.Certificate]))
+        using (var client = new TlsTestClient { Groups = [TlsEngine.Secp256r1, TlsEngine.X25519], ShareGroups = [] })
+        {
+            Assert.True(server.Receive(client.Hello()).Answer > 0);
+            byte[] retry = server.TakeOutput();
+            Assert.Equal([51, 43], RetryExtensions(retry));
+            client.Take(retry);
+            Assert.True(client.Retried);
+            Assert.True(server.Receive(client.Hello()).Answer > 0, "the second hello");
+            client.Take(server.TakeOutput());
+            Assert.True(client.ServerFinished);
+            Assert.All(server.ReceiveAll(client.Finished()), f => Assert.True(f.Answer > 0, $"the Finished: alert {f.Event.Alert}"));
+            Assert.Equal((2, 0x1301u, (uint)TlsEngine.X25519, 0x0403u), server.Negotiated());
+        }
+    }
+
+    /// <summary>A HelloRetryRequest record's extension types, in their order.</summary>
+    /// <param name="record">The record, its header included, the HelloRetryRequest alone in it.</param>
+    /// <returns>The types.</returns>
+    private static ushort[] RetryExtensions(byte[] record)
+    {
+        byte[] body = record[9..];                                          // past the record's and the message's headers
+        int at = 2 + 32;                                                    // legacy_version, random
+        at += 1 + body[at] + 2 + 1;                                         // the session id, the suite, the compression
+        int end = at + 2 + ((body[at] << 8) | body[at + 1]);
+        var types = new List<ushort>();
+        for (at += 2; at < end; at += 4 + ((body[at + 2] << 8) | body[at + 3]))
+        {
+            types.Add((ushort)((body[at] << 8) | body[at + 1]));
+        }
+
+        return [.. types];
     }
 }

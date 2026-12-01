@@ -101,6 +101,7 @@ public sealed unsafe class RsaTests
     /// key fails every verification, a signature of length 0 (its own octets' count) included.
     /// </summary>
     [Fact]
+    [Requirement("RFC4055-8-p10#1", "RFC4055-8-p10#2", "RFC4055-8-p10#3")]
     public void RefusesKeysOutsideItsLimits()
     {
         Platform.RequireLinuxX64();
@@ -1347,7 +1348,8 @@ public sealed unsafe class RsaTests
     /// <summary>
     /// RFC 8017 9.1.1's EMSA-PSS encoding with MGF1 on the same hash: H = Hash(00^8 || mHash ||
     /// salt), DB = PS || 01 || salt masked by MGF1(H), its top 8 emLen - emBits bits cleared,
-    /// then H and BC.
+    /// then H and BC. Internal: TlsClientAuthTests signs CertificateVerify messages of chosen
+    /// salt lengths with it (M2 step 6).
     /// </summary>
     /// <param name="hash">The hash's name.</param>
     /// <param name="digest">mHash.</param>
@@ -1355,7 +1357,7 @@ public sealed unsafe class RsaTests
     /// <param name="emBits">The modulus' bits less one.</param>
     /// <returns>EM, ceil(emBits / 8) octets.</returns>
     /// <exception cref="ArgumentException">The salt does not fit (emLen below hLen + sLen + 2).</exception>
-    private static byte[] EncodePss(string hash, byte[] digest, byte[] salt, int emBits)
+    internal static byte[] EncodePss(string hash, byte[] digest, byte[] salt, int emBits)
     {
         int emLength = (emBits + 7) / 8;
         if (emLength < digest.Length + salt.Length + 2)

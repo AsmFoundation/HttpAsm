@@ -1168,11 +1168,14 @@ ha_tls_ech_choose:
 ;   1 for a second, rdx = a first's payload octets (ha_tls_client_hello's: the length a real
 ;   payload would have for a hello of its size) -> rax = past the extension, or
 ;   -HTTPASM_TLS_ALERT_INTERNAL_ERROR when the random source fails. A first hello's (RFC 9849
-;   6.2.1): encrypted_client_hello of type outer, HKDF-SHA256 with AES-128-GCM (values in common
-;   use), a random config_id, enc the X25519 public key of a random scalar (a valid encapsulated
-;   key, as 6.2.1 asks; the scalar wiped), a random payload; its data kept in area O (ES_FIRST its
-;   octets). A second's: the first's, whole (6.2.1: copied). Draws (a first's): config_id (1), the
-;   scalar (32), the payload. Called from an aligned body; clobbers the caller-saved registers.
+;   6.2.1): encrypted_client_hello of type outer, HKDF-SHA256 with an AEAD drawn among RFC 9180's
+;   three, AES-128-GCM, AES-256-GCM and ChaCha20Poly1305 (M2 step 6: 6.2.1's "The selection
+;   SHOULD vary, so that all plausible configurations are exercised"; it was AES-128-GCM always),
+;   a random config_id, enc the X25519 public key of a random scalar (a valid encapsulated key,
+;   as 6.2.1 asks; the scalar wiped), a random payload; its data kept in area O (ES_FIRST its
+;   octets). A second's: the first's, whole (6.2.1: copied). Draws (a first's): config_id and
+;   the AEAD's selector (2), the scalar (32), the payload. Called from an aligned body; clobbers
+;   the caller-saved registers.
 ; -----------------------------------------------------------------------------
 EG_SCALAR       equ 0                       ; the throwaway scalar (32)
 EG_CURSOR       equ 32                      ; the extension's start
@@ -1194,14 +1197,22 @@ ha_tls_ech_grease:
     xchg    al, ah
     mov     [rdi + 2], ax                   ; the data's octets
     mov     byte [rdi + 4], 0               ; type outer
-    mov     dword [rdi + 5], 0x01000100     ; kdf_id 00 01, aead_id 00 01
+    mov     dword [rdi + 5], 0x01000100     ; kdf_id 00 01, aead_id 00 01 (its octet set below)
     add     rdi, 9
-    mov     esi, 1
-    call    ha_tls_draw                     ; config_id
-    test    rax, rax
+    mov     esi, 2
+    call    ha_tls_draw                     ; config_id, then the AEAD's selector where enc's
+    test    rax, rax                        ; length goes next
     jnz     .done
     mov     rdi, [rsp + EG_CURSOR]
-    mov     word [rdi + 10], 0x2000         ; enc<0..2^16-1>: 32 octets
+    ; the AEAD: (selector * 3) >> 8 is 0, 1 or 2 near-evenly (86, 85, 85 of the 256), aead_id
+    ; 1 + that (AES-128-GCM, AES-256-GCM, ChaCha20Poly1305); the payload's length is the same
+    ; under each (a 16-octet tag)
+    movzx   eax, byte [rdi + 10]
+    lea     eax, [rax + rax * 2]
+    shr     eax, 8
+    inc     eax
+    mov     [rdi + 8], al                   ; aead_id's low octet
+    mov     word [rdi + 10], 0x2000         ; enc<0..2^16-1>: 32 octets (over the selector)
     lea     rdi, [rsp + EG_SCALAR]
     mov     esi, 32
     call    ha_tls_draw

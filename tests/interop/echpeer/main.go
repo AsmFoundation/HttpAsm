@@ -128,9 +128,12 @@ func server(args []string) error {
 		fmt.Println("ech rejected", state.ServerName)
 	}
 	line, err := bufio.NewReader(tlsConn).ReadString('\n')
-	if err == nil {
-		tlsConn.Write([]byte(line))
+	if err != nil {
+		// the client's alert after a completed handshake (ech_required ends a rejected one)
+		fmt.Println("read", err)
+		return nil
 	}
+	tlsConn.Write([]byte(line))
 	return nil
 }
 

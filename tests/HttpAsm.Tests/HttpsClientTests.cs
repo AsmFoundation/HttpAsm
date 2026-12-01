@@ -394,7 +394,7 @@ public sealed class HttpsClientTests
     /// close_notify is whole all the same.
     /// </summary>
     [Fact]
-    [Requirement("RFC9846-6.1-4", "RFC9112-9.8-4")]
+    [Requirement("RFC9846-6.1-4", "RFC9112-9.8-4", "RFC9846-6.1-6")]
     public void TakesTheCloseOnlyWithCloseNotify()
     {
         Platform.RequireLinuxX64();

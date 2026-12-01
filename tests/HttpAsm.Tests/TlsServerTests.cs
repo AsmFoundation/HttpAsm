@@ -16,7 +16,7 @@ public sealed unsafe class TlsServerTests
     /// The .NET copies of httpasm_tls13_server_config, httpasm_tls13_event,
     /// httpasm_tls13_connection, httpasm_tls13_client_config, 4e's ticket keys, ticket state and
     /// replay filter header, 4f's client options, 4f3's delegation and 4f5's ECH key and config
-    /// parameters have the library's sizes - 352 (4g's compression fields included), 32, 3,856,
+    /// parameters have the library's sizes - 352 (4g's compression fields included), 32, 3,864,
     /// 352, 112, 192, 64, 64, 96, 32 and 80 octets - under struct ids 31 to 39, 42 and 43 (40 and
     /// 41 are HpkeTests'), the registry's last: id 44 answers 0. A copy of the wrong size would make
     /// the library write past the tests' memory (the connection's zeroing runs to the size it
@@ -28,7 +28,7 @@ public sealed unsafe class TlsServerTests
         Platform.RequireLinuxX64();
         Assert.Equal(352, sizeof(TlsServerConfig));
         Assert.Equal(32, sizeof(TlsEvent));
-        Assert.Equal(3856, sizeof(TlsConnection));
+        Assert.Equal(3864, sizeof(TlsConnection));
         Assert.Equal(352, sizeof(TlsClientConfig));
         Assert.Equal(112, sizeof(TicketKeys));
         Assert.Equal(192, sizeof(TicketState));
@@ -210,7 +210,11 @@ public sealed unsafe class TlsServerTests
     /// (the trace's server sent a NewSessionTicket first, 4e's).
     /// </summary>
     [Fact]
-    [Requirement("RFC9846-4.4.1-1", "RFC9846-4.5.2-1#1", "RFC9846-4.5.2-14", "RFC9846-4.2.3-4.12.1#2", "RFC9846-4.2.3-4.2.1#1", "RFC9846-4.5.3-15")]
+    [Requirement("RFC9846-4.4.1-1", "RFC9846-4.5.2-1#1", "RFC9846-4.5.2-14", "RFC9846-4.2.3-4.12.1#2", "RFC9846-4.2.3-4.2.1#1",
+        "RFC9846-4.5.3-15", "RFC9846-4-3#1", "RFC9846-4.2.3-4.4.1#2", "RFC9846-4.2.3-4.4.1#3", "RFC9846-4.2.3-4.10.1#1",
+        "RFC9846-4.2.3-4.12.1#1", "RFC9846-4.3.1-5#3", "RFC9846-4.3.1-5#4", "RFC9846-4.3.7-7#3", "RFC9846-4.3.7-7#4",
+        "RFC9846-4.5.1-2", "RFC9846-4.5.2-1#3", "RFC9846-5.1-3.2.1#4", "RFC9846-5.1-9#2", "RFC9846-9.2-4.1.1",
+        "RFC9846-4.3.3-7.6.1#1", "RFC6066-1.1-p12")]
     public void ReproducesRfc8448sSimpleHandshake()
     {
         Platform.RequireLinuxX64();
@@ -273,7 +277,7 @@ public sealed unsafe class TlsServerTests
     /// close_notify closes.
     /// </summary>
     [Fact]
-    [Requirement("RFC9846-E.4-3")]
+    [Requirement("RFC9846-E.4-3", "RFC9846-5-3#1")]
     public void ReproducesRfc8448sCompatibilityMode()
     {
         Platform.RequireLinuxX64();

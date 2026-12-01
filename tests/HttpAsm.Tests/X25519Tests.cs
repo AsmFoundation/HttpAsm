@@ -128,6 +128,7 @@ public sealed unsafe partial class X25519Tests
     /// And the public key function against the ladder at u = 9.
     /// </summary>
     [Fact]
+    [Requirement("RFC7748-5-p2", "RFC7748-5-p3", "RFC7748-5-p16")]
     public void MatchesABigIntegerLadder()
     {
         Platform.RequireLinuxX64();
@@ -250,6 +251,7 @@ public sealed unsafe partial class X25519Tests
     [InlineData("e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800")]
     [InlineData("5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157")]
     [InlineData("ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f")]
+    [Requirement("RFC7748-6.1-p5", "RFC7748-7-p3")]
     public void ReportsSmallOrderPoints(string point)
     {
         Platform.RequireLinuxX64();

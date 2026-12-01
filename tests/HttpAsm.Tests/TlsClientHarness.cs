@@ -43,6 +43,9 @@ internal sealed unsafe class TlsClientHarness : IDisposable
     /// <summary>The connection's spans (null until the configuration was accepted).</summary>
     private readonly byte* memory;
 
+    /// <summary>The spans' octets (what client_init was given).</summary>
+    private readonly nuint memorySize;
+
     /// <summary>Where records are copied for the engine.</summary>
     private readonly byte* input;
 
@@ -218,6 +221,7 @@ internal sealed unsafe class TlsClientHarness : IDisposable
         nuint size = memoryLength != 0 ? memoryLength : config->Memory;
         beforeStart?.Invoke(config);
         memory = (byte*)NativeMemory.AllocZeroed(size);
+        memorySize = size;
         // the options (4f), when the test gave any of them: native, the harness's (client_init
         // reads them during the call; the session they point at stays for the handshake)
         NativeOctets? ech = null;
@@ -594,6 +598,50 @@ internal sealed unsafe class TlsClientHarness : IDisposable
     /// makes a request, so the library must refuse it.</summary>
     /// <returns>The library's answer (-1 expected).</returns>
     public int RequestCertificate() => Native.Tls13RequestCertificate(connection);
+
+    /// <summary>
+    /// httpasm_tls13_exporter over the connection: TLS-Exporter(label, context, length) (RFC 9846
+    /// 7.5) of its exporter_master_secret (M2 step 6).
+    /// </summary>
+    /// <param name="label">The label.</param>
+    /// <param name="context">The context, or null for none.</param>
+    /// <param name="length">The octets wanted.</param>
+    /// <returns>The answer and the output (filled with 0xA5 first, so what was written shows).</returns>
+    public (int Answer, byte[] Output) Export(byte[] label, byte[]? context, int length)
+    {
+        byte[] output = new byte[length];
+        Array.Fill(output, (byte)0xA5);
+        fixed (byte* l = label)
+        fixed (byte* c = context)
+        fixed (byte* o = output)
+        {
+            int answer = Native.Tls13Exporter(connection, l, (nuint)label.Length, c, (nuint)(context?.Length ?? 0), o, (nuint)length);
+            return (answer, output);
+        }
+    }
+
+    /// <summary>
+    /// The connection's octets as they are (white-box: the C header keeps it opaque), for the
+    /// tests of what a failed connection forgets (RFC 9846 6) and of what the wipe leaves.
+    /// </summary>
+    /// <returns>A copy of httpasm_tls13_connection's 3,864 octets.</returns>
+    public byte[] ConnectionOctets() => new ReadOnlySpan<byte>(connection, sizeof(TlsConnection)).ToArray();
+
+    /// <summary>The connection's memory as it is: every span client_init laid out in it.</summary>
+    /// <returns>A copy of the memory's octets.</returns>
+    public byte[] MemoryOctets() => new ReadOnlySpan<byte>(memory, checked((int)memorySize)).ToArray();
+
+    /// <summary>
+    /// httpasm_tls13_wipe now, then the connection's and the memory's octets as the wipe left
+    /// them (every one should be zero). Dispose wipes again, harmlessly: a wiped connection has
+    /// no spans left to wipe.
+    /// </summary>
+    /// <returns>The connection's octets and the memory's.</returns>
+    public (byte[] Connection, byte[] Memory) WipeAndRead()
+    {
+        Native.Tls13Wipe(connection);
+        return (ConnectionOctets(), MemoryOctets());
+    }
 
     /// <summary>Wipes the connection and frees everything the harness holds.</summary>
     public void Dispose()

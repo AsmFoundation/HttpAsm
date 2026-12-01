@@ -701,6 +701,7 @@ public sealed unsafe class TlsMessageTests
     /// order, sometimes twice): the library and the model agree on each.
     /// </summary>
     [Fact]
+    [Requirement("RFC9846-4.3-13#1")]
     public void AgreesWithTheModelOnRandomHellos()
     {
         Platform.RequireLinuxX64();
@@ -809,8 +810,9 @@ public sealed unsafe class TlsMessageTests
     /// than 0 or 1 (illegal_parameter); and unknown types, GREASE among them, passed over.
     /// </summary>
     [Fact]
-    [Requirement("RFC9846-4.3-6#2", "RFC9846-4.3-10", "RFC9846-4.3-13#3", "RFC9846-4.3.11-11#2", "RFC9846-4.2.2-7.10.1#2", "RFC9846-4.2.3-4.10.1#2",
-        "RFC9846-4.3.8-10#4", "RFC9846-4.4.2-4.4.1#1", "RFC9846-4.7.3-3.2.1", "RFC9846-4.2.2-7.12.1")]
+    [Requirement("RFC9846-4.3-6#2", "RFC9846-4.3-10", "RFC9846-4.3-13#3", "RFC9846-4.3.11-11#2", "RFC9846-4.2.2-7.10.1#2",
+        "RFC9846-4.2.3-4.10.1#2", "RFC9846-4.3.8-10#4", "RFC9846-4.4.2-4.4.1#1", "RFC9846-4.7.3-3.2.1", "RFC9846-4.2.2-7.12.1",
+        "RFC8449-4-p10#2", "RFC9846-6-5#1")]
     public void RefusesWhatTheRulesForbid()
     {
         Platform.RequireLinuxX64();

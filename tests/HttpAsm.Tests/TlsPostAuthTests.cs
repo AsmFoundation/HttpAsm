@@ -75,14 +75,16 @@ public sealed class TlsPostAuthTests
     /// Finished reports AUTHENTICATED, and the chain is the one sent. A second request then has
     /// another context and is answered as well (each exchange's transcript starts from the
     /// handshake's again, 4.4); a third after the client's KeyUpdate (the Finished's key is the
-    /// client's current application secret). Data flows between them.
+    /// client's current application secret). Data flows between them, and between a request and
+    /// its answer the client's data and a KeyUpdate are taken (4.7.2: a server is prepared for
+    /// any number of other messages before the answer).
     /// </summary>
     /// <param name="kind">The client key's kind.</param>
     [Theory]
     [InlineData("p256")]
     [InlineData("rsa2048")]
     [InlineData("ed25519")]
-    [Requirement("RFC9846-4.7.2-1#1", "RFC9846-4.7.2-1#3", "RFC9846-4.4.2-4.2.1#1", "RFC9846-4.4.2-4.2.1#3")]
+    [Requirement("RFC9846-4.7.2-1#1", "RFC9846-4.7.2-1#3", "RFC9846-4.4.2-4.2.1#1", "RFC9846-4.4.2-4.2.1#3", "RFC9846-4.7.2-3#1")]
     public void AuthenticatesAfterTheHandshake(string kind)
     {
         Platform.RequireLinuxX64();
@@ -136,7 +138,9 @@ public sealed class TlsPostAuthTests
     /// handshake completed, for a client that did not offer post_handshake_auth (4.3.6-1#1), on a
     /// connection without the peer-chain span (no client authentication configured), while one is
     /// outstanding, after our close_notify, after a failure, when the random source fails at the
-    /// context's draw, and when the output cannot hold it (a request then goes once drained).
+    /// context's draw, when the output cannot hold it (a request then goes once drained), and
+    /// when its records would pass AES-GCM's record limit with no KeyUpdate left to go first
+    /// (the epoch spent: 2^48 - 1 updates, RFC 9846 4.7.3).
     /// </summary>
     [Fact]
     [Requirement("RFC9846-4.3.6-1#1")]
@@ -218,6 +222,24 @@ public sealed class TlsPostAuthTests
             c5.Take(s5.TakeOutput());
             TlsServerHarness.Received r = Exchange(s5, c5);
             Assert.Equal(TlsEngine.EventAuthenticated, r.Event.Kind);
+        }
+
+        // (M2 step 6) a request whose records would pass AES-GCM's limit needs a KeyUpdate of ours
+        // first (5.5); with the epoch spent (2^48 - 1 updates: 4.7.3) none can go, so the request
+        // is refused, nothing queued (white-box: the sequence and the epoch set in the connection,
+        // each checked first to hold what was sent)
+        (TlsServerHarness s6, TlsTestClient c6) = Connected();
+        using (s6)
+        using (c6)
+        {
+            Assert.Equal(0ul, s6.WriteEpoch);
+            s6.WriteEpoch = (1UL << 48) - 1;
+            s6.WriteSequence = 23726566 - 2;                                // floor(2^24.5) - 2: AES-GCM's limit near
+            Assert.Equal(-1, s6.RequestCertificate());
+            Assert.Empty(s6.TakeOutput());
+            s6.WriteEpoch = 0;                                              // an epoch left: the KeyUpdate goes first
+            Assert.Equal(0, s6.RequestCertificate());
+            Assert.NotEmpty(s6.TakeOutput());
         }
     }
 

@@ -104,6 +104,7 @@ extern ha_tls_flight_end
 extern ha_tls_set_read
 extern ha_tls_set_write
 extern ha_tls_key_update_send
+extern ha_tls_forget                        ; (M2 step 6: a failed client_init forgets its secrets)
 extern ha_tls_out_record                    ; (4e: EndOfEarlyData, change_cipher_spec before early data)
 extern ha_tls_now
 extern httpasm_tls13_binder
@@ -607,6 +608,8 @@ httpasm_tls13_client_init:
     mov     [rbx + httpasm_tls13_connection.output_end], rax
     mov     dword [rbx + httpasm_tls13_connection.state], TS_FAILED
     mov     dword [rbx + httpasm_tls13_connection.alert], HTTPASM_TLS_ALERT_INTERNAL_ERROR
+    call    ha_tls_forget                   ; (M2 step 6, RFC 9846 6: the session's PSK, an early
+                                            ; key, the shares' private parts drawn so far)
     mov     eax, -1
 .done:
     add     rsp, CI_FRAME
@@ -2085,11 +2088,20 @@ ha_tls_client_message:
     HA_DECLASSIFY rax
     test    eax, eax
     jnz     .decrypt_error
-    ; (4f5) our ECH rejected: the outer handshake is whole, the server proved its leaf's key - and
-    ; now ech_required (RFC 9849 6.1.6), before anything of ours goes; the caller has the chain to
-    ; check for the public_name and the retry configs (httpasm_tls13_ech)
+    ; (4f5, M2 step 6) our ECH rejected: the outer handshake completes as any does - the server
+    ; proved its leaf's key - with our flight as RFC 9849 6.1.7 has it: an empty Certificate when
+    ; the server asked (no client certificate goes to a server authenticated for the public name
+    ; alone; a credential neither), no CertificateVerify, our Finished; then ech_required under
+    ; our application key (6.1.6: "when the handshake completes successfully with the public name
+    ; authenticated, the client MUST abort the connection with an ech_required alert"). Until M2
+    ; step 6 the alert went at once, our flight unsent (BoGo's ECH-Client-Reject-
+    ; NoClientCertificate-TLS13 wants the empty Certificate). The caller has the chain to check
+    ; for the public_name and the retry configs (httpasm_tls13_ech).
     test    dword [rbx + httpasm_tls13_connection.flags], TF_ECH_REJECTED
-    jnz     .ech_required
+    jz      .ech_settled
+    mov     word [rbx + httpasm_tls13_connection.own_scheme], 0  ; .authenticate declines
+    and     dword [rbx + httpasm_tls13_connection.flags], ~TF_OWN_DC
+.ech_settled:
     call    .add
     or      dword [rbx + httpasm_tls13_connection.flags], TF_PEER_FINISHED
     ; ---- the master secret: Extract(Derive-Secret(handshake secret, "derived", ""), 0); the
@@ -2176,6 +2188,11 @@ ha_tls_client_message:
     lea     rsi, [rbx + httpasm_tls13_connection.client_secret]
     call    ha_tls_set_write
     or      dword [rbx + httpasm_tls13_connection.flags], TF_SENT_FINISHED
+    ; (M2 step 6) ECH rejected: our flight is queued, and the alert goes after it under the key
+    ; just set (the server reads our application key once our Finished verified) - no session is
+    ; kept from a connection that only triggers a retry (6.1.7)
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_ECH_REJECTED
+    jnz     .ech_required
     lea     rdi, [rbp + CL_HASH]
     call    ha_tls_transcript_hash
     lea     rdx, [rel cl_res]
@@ -2477,6 +2494,17 @@ ha_tls_client_message:
 .ech_rejected:
     or      dword [rbx + httpasm_tls13_connection.flags], TF_ECH_REJECTED
     mov     byte [rbx + httpasm_tls13_connection.ech_state], HTTPASM_TLS_ECH_REJECTED + 1
+    ; (M2 step 6, RFC 9850 2.1) the outer hello is the handshake's now: its random is the one the
+    ; key log names the handshake by ("Otherwise, the Random field from the Outer ClientHello
+    ; MUST be used") - .client_random kept the inner hello's, right only when ECH is accepted;
+    ; nothing else reads it past here (a second outer hello takes its random from ES_RANDOM)
+    mov     rsi, [rbx + httpasm_tls13_connection.ech]
+%assign k 0
+%rep 4
+    mov     rax, [rsi + ES_RANDOM + k]
+    mov     [rbx + httpasm_tls13_connection.client_random + k], rax
+%assign k k + 8
+%endrep
     mov     rsi, [rbx + httpasm_tls13_connection.ech]   ; the outer hello's transcript: the suite's hash's
     add     rsi, ES_OUTER256
     cmp     byte [rbx + httpasm_tls13_connection.hash], HTTPASM_HASH_SHA384

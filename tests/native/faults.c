@@ -990,6 +990,101 @@ static int judge(int status, const struct rusage *usage, char *how, size_t how_s
     return 0;
 }
 
+/* ---- A hung child's report. */
+
+/* dump_put: appends a NUL-terminated string to a line being built, within its room.
+ *   line, used, room  the line, its octets so far (advanced), its size; text  what to append. */
+static void dump_put(char *line, size_t *used, size_t room, const char *text)
+{
+    while (*text != '\0' && *used + 1 < room)
+        line[(*used)++] = *text++;
+}
+
+/* dump_file: appends a /proc file's first line (its newline dropped) to a line being built.
+ *   line, used, room  as dump_put's; path  the file. Async-signal-safe: open, read, close. */
+static void dump_file(char *line, size_t *used, size_t room, const char *path)
+{
+    char buffer[256];
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        dump_put(line, used, room, "?");
+        return;
+    }
+    ssize_t got = read(fd, buffer, sizeof buffer - 1);
+    close(fd);
+    if (got <= 0) {
+        dump_put(line, used, room, "?");
+        return;
+    }
+    buffer[got] = '\0';
+    for (ssize_t i = 0; i < got; i++)
+        if (buffer[i] == '\n')
+            buffer[i] = '\0';
+    dump_put(line, used, room, buffer);
+}
+
+/* hung_dump: a child's SIGALRM handler (spawn): its 20 s are up, and before the alarm's default
+ * action ends it - judge's "hung (20 s)" - it writes where it was to stderr: the scenario's step,
+ * then for each of its threads (/proc/self/task) the thread's name (comm), the system call it
+ * waits in (syscall: the number and the arguments, "running" when none) and the kernel function
+ * it sleeps in (wchan). So a hang a CI runner meets and a desktop does not still names its place
+ * (M2 step 6: two sweep runs hung on the CI alone). Async-signal-safe: open, read, write, close,
+ * getdents64, signal and raise alone - no stdio, no allocation.
+ *   sig  SIGALRM. */
+static void hung_dump(int sig)
+{
+    char line[1024];
+    size_t used = 0;
+    int at = atomic_load(&step);
+    dump_put(line, &used, sizeof line, "faults: hung in step: ");
+    dump_put(line, &used, sizeof line, at >= 0 && at < STEPS && step_names[at] != NULL ? step_names[at] : "?");
+    dump_put(line, &used, sizeof line, "\n");
+    (void)!write(STDERR_FILENO, line, used);
+    int dir = open("/proc/self/task", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir >= 0) {
+        _Alignas(8) char entries[4096];
+        long got;
+        while ((got = syscall(SYS_getdents64, dir, entries, sizeof entries)) > 0) {
+            for (long off = 0; off < got;) {
+                /* struct linux_dirent64: d_ino (8), d_off (8), d_reclen (2), d_type (1), d_name */
+                unsigned short reclen;
+                memcpy(&reclen, entries + off + 16, sizeof reclen);
+                const char *tid = entries + off + 19;
+                off += reclen;
+                if (tid[0] == '.')
+                    continue;
+                char path[64];
+                size_t p = 0;
+                used = 0;
+                dump_put(line, &used, sizeof line, "faults:   thread ");
+                dump_put(line, &used, sizeof line, tid);
+                dump_put(line, &used, sizeof line, " (");
+                dump_put(path, &p, sizeof path, "/proc/self/task/");
+                dump_put(path, &p, sizeof path, tid);
+                size_t base = p;
+                dump_put(path, &p, sizeof path, "/comm");
+                path[p] = '\0';
+                dump_file(line, &used, sizeof line, path);
+                dump_put(line, &used, sizeof line, "): syscall ");
+                p = base;
+                dump_put(path, &p, sizeof path, "/syscall");
+                path[p] = '\0';
+                dump_file(line, &used, sizeof line, path);
+                dump_put(line, &used, sizeof line, "; wchan ");
+                p = base;
+                dump_put(path, &p, sizeof path, "/wchan");
+                path[p] = '\0';
+                dump_file(line, &used, sizeof line, path);
+                dump_put(line, &used, sizeof line, "\n");
+                (void)!write(STDERR_FILENO, line, used);
+            }
+        }
+        close(dir);
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
 /* spawn: forks a child that runs the scenario after setup(arg), with a 20 s alarm. Returns its
  * pid, or -1. The parent's stdio is flushed first, so a child's exit() cannot print it again.
  * The child ends with exit(), not _exit(): the coverage build's library writes the markers it
@@ -1000,6 +1095,7 @@ static pid_t spawn(void (*setup)(long), long arg)
     fflush(NULL);
     pid_t pid = fork();
     if (pid == 0) {
+        signal(SIGALRM, hung_dump);             /* (where it hung, before the alarm ends it) */
         alarm(20);
         setup(arg);
         exit(scenario());
@@ -1450,7 +1546,8 @@ static void configure_call(long i)
 /* report_call: prints failing run i of the current entry, which did not end by itself. */
 static void report_call(long i, const char *how)
 {
-    fprintf(stderr, "faults: %s, call %ld of %ld failing: %s\n", sweep_entry_now->name, i + 1, sweep_count_now, how);
+    fprintf(stderr, "faults: %s, call %ld of %ld failing: %s; again: faults call '%s' %ld\n", sweep_entry_now->name, i + 1,
+            sweep_count_now, how, sweep_entry_now->name, i + 1);
 }
 
 /* sweep: counts entry's calls in one supervised run, then fails each of the first
@@ -1658,6 +1755,59 @@ static void print_sites(int runs)
  *   "faults alloc-other STEP SITE N"   call N from SITE (OBJECT+OFFSET) in step STEP fails,
  *                                      as a failing child's report names it;
  *   "faults sites"                     the count runs' step sites, with their calls. */
+/* sweep_entries: section 4 of main's run, the k-th call of each system call the server, the
+ * client and the scenario make, with the errnos those calls can see: the transient ones (EINTR,
+ * EAGAIN, a peer gone) as well as the lasting ones section 2 tries. At file scope so that
+ * `faults call NAME K` (main) can repeat one of their runs by its name. */
+static const struct sweep_entry sweep_entries[] = {
+    { SYS_socket, EMFILE, 1, 0, "socket EMFILE", 0 },
+    { SYS_setsockopt, ENOMEM, 1, 0, "setsockopt ENOMEM", 0 },
+    { SYS_bind, EADDRINUSE, 1, 0, "bind EADDRINUSE", 0 },
+    { SYS_listen, ENOBUFS, 1, 0, "listen ENOBUFS", 0 },
+    { SYS_getsockname, ENOBUFS, 1, 0, "getsockname ENOBUFS", 0 },
+    { SYS_epoll_create1, EMFILE, 1, 0, "epoll_create1 EMFILE", 0 },
+    { SYS_epoll_ctl, ENOMEM, 1, 0, "epoll_ctl ENOMEM", 0 },
+    { SYS_epoll_wait, EINTR, 1, 0, "epoll_wait EINTR", 0 },
+    { SYS_eventfd2, EMFILE, 1, 0, "eventfd2 EMFILE", 0 },
+    { SYS_accept4, ECONNABORTED, 1, 0, "accept4 ECONNABORTED", 0 },
+    { SYS_accept4, EINTR, 1, 0, "accept4 EINTR", 0 },
+    { SYS_accept4, ENFILE, 1, 0, "accept4 ENFILE", 0 },
+    { SYS_accept4, ENOBUFS, 1, 0, "accept4 ENOBUFS", 0 },
+    { SYS_accept4, ENOMEM, 1, 0, "accept4 ENOMEM", 0 },
+    { SYS_recvfrom, EINTR, 1, 0, "recvfrom EINTR", 0 },
+    { SYS_recvfrom, EAGAIN, 1, 0, "recvfrom EAGAIN", 0 },
+    { SYS_recvfrom, ECONNRESET, 1, 0, "recvfrom ECONNRESET", 0 },
+    { SYS_sendto, EINTR, 1, 0, "sendto EINTR", 0 },
+    { SYS_sendto, EAGAIN, 1, 0, "sendto EAGAIN", 0 },
+    { SYS_sendto, EPIPE, 1, 0, "sendto EPIPE", 0 },
+    { SYS_sendmsg, EINTR, 1, 0, "sendmsg EINTR", 0 },
+    { SYS_sendmsg, EAGAIN, 1, 0, "sendmsg EAGAIN", 0 },
+    { SYS_sendmsg, EPIPE, 1, 0, "sendmsg EPIPE", 0 },
+    { SYS_connect, ECONNREFUSED, 1, 0, "connect ECONNREFUSED", 0 },
+    { SYS_poll, EINTR, 1, 0, "poll EINTR", 0 },
+    { SYS_getsockopt, ENOBUFS, 1, 0, "getsockopt ENOBUFS", 0 },
+    { SYS_shutdown, ENOTCONN, 1, 0, "shutdown ENOTCONN", 0 },
+    { SYS_read, EAGAIN, 1, 0, "read EAGAIN", 0 },
+    { SYS_clone3, EAGAIN, 2, 0, "clone3 EAGAIN (two workers)", 0 },
+    { SYS_sched_getaffinity, EINVAL, 0, 0, "sched_getaffinity EINVAL (one worker per CPU)", 0 },
+    { SYS_io_uring_setup, ENOMEM, 1, HTTPASM_SERVER_URING, "io_uring_setup ENOMEM", 0 },
+    { SYS_io_uring_setup, ENOMEM, 2, HTTPASM_SERVER_URING, "io_uring_setup ENOMEM (two workers: one on epoll)", 0 },
+    { SYS_mmap, ENOMEM, 1, HTTPASM_SERVER_URING, "mmap ENOMEM (io_uring)", 0 },
+    /* HTTPS first: the TLS layers' own calls among each one's first SWEEP_LIMIT (records read
+     * into tlsc.tin and the client's, sent from tout and the engine's output, close_notify's
+     * shutdown, the handshakes' draws) */
+    { SYS_recvfrom, EINTR, 1, 0, "recvfrom EINTR (HTTPS first)", 1 },
+    { SYS_recvfrom, EAGAIN, 1, 0, "recvfrom EAGAIN (HTTPS first)", 1 },
+    { SYS_recvfrom, ECONNRESET, 1, 0, "recvfrom ECONNRESET (HTTPS first)", 1 },
+    { SYS_sendto, EINTR, 1, 0, "sendto EINTR (HTTPS first)", 1 },
+    { SYS_sendto, EAGAIN, 1, 0, "sendto EAGAIN (HTTPS first)", 1 },
+    { SYS_sendto, EPIPE, 1, 0, "sendto EPIPE (HTTPS first)", 1 },
+    { SYS_shutdown, ENOTCONN, 1, 0, "shutdown ENOTCONN (HTTPS first)", 1 },
+    { SYS_getrandom, EINTR, 1, 0, "getrandom EINTR", 1 },
+    { SYS_getrandom, EIO, 1, 0, "getrandom EIO", 1 },
+    { SYS_recvfrom, EINTR, 1, HTTPASM_SERVER_URING, "recvfrom EINTR (HTTPS first, io_uring)", 1 },
+};
+
 int main(int argc, char **argv)
 {
     int failures = 0;
@@ -1687,6 +1837,33 @@ int main(int argc, char **argv)
         int r = scenario();
         printf("faults: the scenario with call %s from %s in step %s failing returned %d\n", argv[4], argv[3], argv[2], r);
         return 0;
+    }
+    if (argc == 4 && strcmp(argv[1], "call") == 0) {
+        /* faults call NAME K: one run of the sweep (section 4) by its entry's name, the K-th call
+         * failing, in a supervised child as the sweep runs it (its 20 s alarm too), the verdict
+         * printed: what a sweep report names, repeated alone (a CI log's "again:" line). */
+        const struct sweep_entry *entry = NULL;
+        for (size_t i = 0; i < sizeof sweep_entries / sizeof sweep_entries[0]; i++)
+            if (strcmp(sweep_entries[i].name, argv[2]) == 0)
+                entry = &sweep_entries[i];
+        if (entry == NULL) {
+            fprintf(stderr, "faults: no sweep entry is named '%s'\n", argv[2]);
+            return 1;
+        }
+        notify_seen = mmap(NULL, sizeof *notify_seen, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+        if (notify_seen == MAP_FAILED) {
+            perror("faults: mmap");
+            return 1;
+        }
+        scenario_workers = entry->workers;
+        scenario_flags = entry->flags;
+        scenario_https_first = entry->https;
+        notify_nr = entry->nr;
+        notify_err = entry->err;
+        notify_fail_at = atol(argv[3]);
+        int r = in_child(start_supervised, 0, how, sizeof how);
+        printf("faults: %s, call %s failing: %s\n", entry->name, argv[3], r == 0 ? "the child ended by itself" : how);
+        return r == 0 ? 0 : 1;
     }
     if (argc == 2 && strcmp(argv[1], "sites") == 0) {
         long main_count = 0;
@@ -1737,57 +1914,7 @@ int main(int argc, char **argv)
     }
     printf("faults: %zu system calls failed in turn: %d children did not end by themselves\n", sizeof calls / sizeof calls[0],
            syscall_failures);
-    /* 4. The k-th call of each system call the server, the client and the scenario make, with
-     * the errnos those calls can see: the transient ones (EINTR, EAGAIN, a peer gone) as well
-     * as the lasting ones section 2 tries. */
-    static const struct sweep_entry entries[] = {
-        { SYS_socket, EMFILE, 1, 0, "socket EMFILE", 0 },
-        { SYS_setsockopt, ENOMEM, 1, 0, "setsockopt ENOMEM", 0 },
-        { SYS_bind, EADDRINUSE, 1, 0, "bind EADDRINUSE", 0 },
-        { SYS_listen, ENOBUFS, 1, 0, "listen ENOBUFS", 0 },
-        { SYS_getsockname, ENOBUFS, 1, 0, "getsockname ENOBUFS", 0 },
-        { SYS_epoll_create1, EMFILE, 1, 0, "epoll_create1 EMFILE", 0 },
-        { SYS_epoll_ctl, ENOMEM, 1, 0, "epoll_ctl ENOMEM", 0 },
-        { SYS_epoll_wait, EINTR, 1, 0, "epoll_wait EINTR", 0 },
-        { SYS_eventfd2, EMFILE, 1, 0, "eventfd2 EMFILE", 0 },
-        { SYS_accept4, ECONNABORTED, 1, 0, "accept4 ECONNABORTED", 0 },
-        { SYS_accept4, EINTR, 1, 0, "accept4 EINTR", 0 },
-        { SYS_accept4, ENFILE, 1, 0, "accept4 ENFILE", 0 },
-        { SYS_accept4, ENOBUFS, 1, 0, "accept4 ENOBUFS", 0 },
-        { SYS_accept4, ENOMEM, 1, 0, "accept4 ENOMEM", 0 },
-        { SYS_recvfrom, EINTR, 1, 0, "recvfrom EINTR", 0 },
-        { SYS_recvfrom, EAGAIN, 1, 0, "recvfrom EAGAIN", 0 },
-        { SYS_recvfrom, ECONNRESET, 1, 0, "recvfrom ECONNRESET", 0 },
-        { SYS_sendto, EINTR, 1, 0, "sendto EINTR", 0 },
-        { SYS_sendto, EAGAIN, 1, 0, "sendto EAGAIN", 0 },
-        { SYS_sendto, EPIPE, 1, 0, "sendto EPIPE", 0 },
-        { SYS_sendmsg, EINTR, 1, 0, "sendmsg EINTR", 0 },
-        { SYS_sendmsg, EAGAIN, 1, 0, "sendmsg EAGAIN", 0 },
-        { SYS_sendmsg, EPIPE, 1, 0, "sendmsg EPIPE", 0 },
-        { SYS_connect, ECONNREFUSED, 1, 0, "connect ECONNREFUSED", 0 },
-        { SYS_poll, EINTR, 1, 0, "poll EINTR", 0 },
-        { SYS_getsockopt, ENOBUFS, 1, 0, "getsockopt ENOBUFS", 0 },
-        { SYS_shutdown, ENOTCONN, 1, 0, "shutdown ENOTCONN", 0 },
-        { SYS_read, EAGAIN, 1, 0, "read EAGAIN", 0 },
-        { SYS_clone3, EAGAIN, 2, 0, "clone3 EAGAIN (two workers)", 0 },
-        { SYS_sched_getaffinity, EINVAL, 0, 0, "sched_getaffinity EINVAL (one worker per CPU)", 0 },
-        { SYS_io_uring_setup, ENOMEM, 1, HTTPASM_SERVER_URING, "io_uring_setup ENOMEM", 0 },
-        { SYS_io_uring_setup, ENOMEM, 2, HTTPASM_SERVER_URING, "io_uring_setup ENOMEM (two workers: one on epoll)", 0 },
-        { SYS_mmap, ENOMEM, 1, HTTPASM_SERVER_URING, "mmap ENOMEM (io_uring)", 0 },
-        /* HTTPS first: the TLS layers' own calls among each one's first SWEEP_LIMIT (records read
-         * into tlsc.tin and the client's, sent from tout and the engine's output, close_notify's
-         * shutdown, the handshakes' draws) */
-        { SYS_recvfrom, EINTR, 1, 0, "recvfrom EINTR (HTTPS first)", 1 },
-        { SYS_recvfrom, EAGAIN, 1, 0, "recvfrom EAGAIN (HTTPS first)", 1 },
-        { SYS_recvfrom, ECONNRESET, 1, 0, "recvfrom ECONNRESET (HTTPS first)", 1 },
-        { SYS_sendto, EINTR, 1, 0, "sendto EINTR (HTTPS first)", 1 },
-        { SYS_sendto, EAGAIN, 1, 0, "sendto EAGAIN (HTTPS first)", 1 },
-        { SYS_sendto, EPIPE, 1, 0, "sendto EPIPE (HTTPS first)", 1 },
-        { SYS_shutdown, ENOTCONN, 1, 0, "shutdown ENOTCONN (HTTPS first)", 1 },
-        { SYS_getrandom, EINTR, 1, 0, "getrandom EINTR", 1 },
-        { SYS_getrandom, EIO, 1, 0, "getrandom EIO", 1 },
-        { SYS_recvfrom, EINTR, 1, HTTPASM_SERVER_URING, "recvfrom EINTR (HTTPS first, io_uring)", 1 },
-    };
+    /* 4. The k-th call of each system call (sweep_entries). */
     /* Not swept, measured 2026-11-26: io_uring_enter, whose completions run as the caller's
      * task work, which the notification's wait holds back - even a counting run, failing
      * nothing, hung; and the eventfd's write, which no kernel fails with EAGAIN below its
@@ -1801,10 +1928,10 @@ int main(int argc, char **argv)
     long sweep_runs = 0;
     long before_sweep = outcomes[100];
     int sweep_failures = 0;
-    for (size_t i = 0; i < sizeof entries / sizeof entries[0]; i++)
-        sweep_failures += sweep(&entries[i], &sweep_runs);
+    for (size_t i = 0; i < sizeof sweep_entries / sizeof sweep_entries[0]; i++)
+        sweep_failures += sweep(&sweep_entries[i], &sweep_runs);
     printf("faults: %zu system calls failed one call at a time (%ld runs): %d children did not end by themselves\n",
-           sizeof entries / sizeof entries[0], sweep_runs, sweep_failures);
+           sizeof sweep_entries / sizeof sweep_entries[0], sweep_runs, sweep_failures);
     if (outcomes[100] != before_sweep) {
         fprintf(stderr, "faults: %ld supervised children could not install the filter\n", outcomes[100] - before_sweep);
         sweep_failures++;

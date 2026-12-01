@@ -116,16 +116,17 @@ public sealed unsafe class TlsEchClientTests
     /// <summary>
     /// ECH accepted under each DHKEM and suite: the client seals its inner hello to the config's
     /// key (SetupBaseS, "tls ech" || 0 || ECHConfig as info, the outer hello with the payload
-    /// zeroed as AAD), the tests' server opens and decodes it, answers the inner hello (its name)
-    /// and confirms; the client checks the confirmation, connects, reports accepted with no retry
-    /// configs, and reports the inner name.
+    /// zeroed as AAD), the tests' server opens and decodes it - only under the config's own
+    /// config_id (7.1's first method: the client never ignores configuration identifiers, 10.4) -
+    /// answers the inner hello (its name) and confirms; the client checks the confirmation,
+    /// connects, reports accepted with no retry configs, and reports the inner name.
     /// </summary>
     /// <param name="kem">kem_id.</param>
     /// <param name="kdf">kdf_id.</param>
     /// <param name="aead">aead_id.</param>
     [Theory]
     [MemberData(nameof(KemsAndSuites))]
-    [Requirement("RFC9849-6.1-1#1", "RFC9849-6.1-3.4.1", "RFC9849-5-1", "RFC9849-9-1")]
+    [Requirement("RFC9849-6.1-1#1", "RFC9849-6.1-3.4.1", "RFC9849-5-1", "RFC9849-9-1", "RFC9849-10.4-2")]
     public void IsAcceptedUnderEverySuite(ushort kem, ushort kdf, ushort aead)
     {
         Platform.RequireLinuxX64();
@@ -141,11 +142,15 @@ public sealed unsafe class TlsEchClientTests
 
     /// <summary>
     /// The hellos as RFC 9849 builds them (6.1, 5.1, 6.1.3), checked against the reference:
-    /// ClientHelloOuter names the public_name, carries no ALPN (10.5) and no inner name, keeps
-    /// the inner's legacy_session_id and cipher_suites, has a random of its own (6.1's MUST),
-    /// and carries supported_versions, supported_groups, key_share and signature_algorithms in
-    /// the inner's order; ClientHelloInner (as the server rebuilt it) names the real server,
-    /// offers ALPN, and carries encrypted_client_hello of type inner; EncodedClientHelloInner is
+    /// ClientHelloOuter names the public_name (10.5's values of the public name), carries no ALPN
+    /// (10.5: the protocols treated as sensitive) and no inner name, keeps the inner's
+    /// legacy_session_id and cipher_suites (6.1's MAY: any field but the random), has a random of
+    /// its own (6.1's MUST), and carries supported_versions, supported_groups, key_share and
+    /// signature_algorithms in the inner's order (values independent of the true name, 10.5),
+    /// copied from the inner hello so that they always match the ones they stand in for when
+    /// compressed (10.5's SHOULD NOT compress what only sometimes matches); ClientHelloInner (as
+    /// the server rebuilt it) names the real server, offers ALPN (10.5: the name's values go
+    /// inside), and carries encrypted_client_hello of type inner; EncodedClientHelloInner is
     /// octet for octet what the reference encodes - an empty legacy_session_id, those four
     /// replaced by ech_outer_extensions, the name's padding to maximum_name_length (none when the
     /// name is longer: max(0, M - D)) and the total to a multiple of 32.
@@ -157,7 +162,8 @@ public sealed unsafe class TlsEchClientTests
     [InlineData((byte)5)]
     [Requirement("RFC9849-6.1-7.1.1", "RFC9849-6.1-7.2.1#1", "RFC9849-6.1-7.2.1#2", "RFC9849-6.1-7.3.1", "RFC9849-6.1-7.4.1#2",
         "RFC9849-6.1-7.5.1", "RFC9849-6.1-3.3.1", "RFC9849-5.1-4", "RFC9849-5.1-6#1", "RFC9849-5.1-6#2", "RFC9849-5.1-6#3", "RFC9849-5.1-7",
-        "RFC9849-6.1.3-3", "RFC9849-6.1.3-5", "RFC9849-10.5-1#1", "RFC9849-10.5-2#1", "RFC9849-10.11-1")]
+        "RFC9849-6.1.3-3", "RFC9849-6.1.3-5", "RFC9849-10.5-1#1", "RFC9849-10.5-2#1", "RFC9849-10.11-1", "RFC9849-6.1-7.4.1#1",
+        "RFC9849-10.5-1#2", "RFC9849-10.5-2#2", "RFC9849-10.5-3", "RFC9849-10.5-4#1", "RFC9849-10.5-4#2", "RFC9849-10.5-4#3")]
     public void BuildsTheOuterHelloAndTheEncodingTheRfcDescribes(byte maximumNameLength)
     {
         Platform.RequireLinuxX64();
@@ -189,8 +195,10 @@ public sealed unsafe class TlsEchClientTests
 
     /// <summary>
     /// ECH rejected - by a server whose key rotated, or one holding another config - the client
-    /// completes the outer handshake (the server's Finished verified: its key proven), then fails
-    /// with ech_required (121), which reaches the server under the handshake key; it reports
+    /// completes the outer handshake (the server's Finished verified: its key proven; its own
+    /// Finished sent, which the server verifies), then fails with ech_required (121), which
+    /// reaches the server under the client's application key (M2 step 6: 6.1.6's "when the
+    /// handshake completes"); it reports
     /// rejected with the server's retry configs (none sent: NULL, ECH disabled), and the server's
     /// chain stays for the caller to check against the public_name (6.1.7).
     /// </summary>
@@ -200,7 +208,7 @@ public sealed unsafe class TlsEchClientTests
     [InlineData(true, true)]
     [InlineData(false, true)]
     [InlineData(false, false)]
-    [Requirement("RFC9849-5-14", "RFC9849-6.1.6-2#4", "RFC9849-6.1.6-1#1", "RFC9849-6.1.6-8", "RFC9849-6.1.7-4#1", "RFC9849-6.1.7-2.1.1#1",
+    [Requirement("RFC9849-5-14", "RFC9849-6.1.6-2#4", "RFC9849-6.1.6-1#1", "RFC9849-6.1.6-8", "RFC9849-6.1.7-4#1",
         "RFC9849-6.1.6-3", "RFC9849-6.1.6-6")]
     public void FailsWithEchRequiredWhenRejected(bool rotated, bool retry)
     {
@@ -216,6 +224,7 @@ public sealed unsafe class TlsEchClientTests
         }, EchReference.List(key.Config));
         Assert.False(run.Connected);
         Assert.Equal(121u, run.Alert);
+        Assert.True(run.Server.ClientFinished);
         Assert.Contains((byte)121, run.Server.Alerts);
         Assert.False(run.Server.EchAccepted);
         (int state, byte[]? got) = run.Client.Ech();
@@ -228,10 +237,12 @@ public sealed unsafe class TlsEchClientTests
     /// A rejected handshake that fails before the server's Finished verifies (a forged Finished:
     /// decrypt_error) hands over no retry configs, though EncryptedExtensions brought some: 6.1.6
     /// forbids using a failed handshake's (whoever forged the Finished could have sent them too).
-    /// The state still says rejected.
+    /// The state still says rejected, and the failure is the failure's own alert, never
+    /// ech_required - the one answer that tells the caller the server's rejection was
+    /// authenticated, so a failed handshake is no signal to disable ECH (6.1.6).
     /// </summary>
     [Fact]
-    [Requirement("RFC9849-6.1.6-1#1", "RFC9849-6.1.6-1#2")]
+    [Requirement("RFC9849-6.1.6-1#1", "RFC9849-6.1.6-1#2", "RFC9849-6.1.6-1#3")]
     public void HandsOverNoRetryConfigsFromAFailedHandshake()
     {
         Platform.RequireLinuxX64();
@@ -250,11 +261,13 @@ public sealed unsafe class TlsEchClientTests
     /// <summary>
     /// Through a HelloRetryRequest (the server takes P-256 alone; the client shared X25519):
     /// accepted, the retry's confirmation checked, the second outer hello sealed under the same
-    /// context with enc empty (6.1.5), the ServerHello confirming over the whole inner
-    /// transcript; rejected at the first hello, the retry has no extension - or 8 random octets
-    /// in it (RFC 9849 7.1's MAY for a rejecting server), which are no confirmation (6.1.4:
-    /// rejected) - and the second hello carries the first's encrypted_client_hello unchanged (RFC
-    /// 8446 4.1.2's same hello), the outer handshake ending in ech_required.
+    /// context with enc empty (6.1.5) and carrying the second inner hello's updated key_share
+    /// (P-256's), which its EncodedClientHelloInner compresses as the reference does (6.1.5's
+    /// MAY), the ServerHello confirming over the whole inner transcript; rejected at the first
+    /// hello, the retry has no extension - or 8 random octets in it (RFC 9849 7.1's MAY for a
+    /// rejecting server), which are no confirmation (6.1.4: rejected) - and the second hello
+    /// carries the first's encrypted_client_hello unchanged (RFC 8446 4.1.2's same hello), the
+    /// outer handshake ending in ech_required.
     /// </summary>
     /// <param name="accepted">Whether the server opens the first hello.</param>
     /// <param name="noise">Whether a rejecting server's retry carries 8 random octets.</param>
@@ -262,7 +275,7 @@ public sealed unsafe class TlsEchClientTests
     [InlineData(true, false)]
     [InlineData(false, false)]
     [InlineData(false, true)]
-    [Requirement("RFC9849-6.1.5-4.3.1#1", "RFC9849-6.1.5-4.3.1#2", "RFC9849-6.1.1-4#2", "RFC9849-6.1-7.2.1#1")]
+    [Requirement("RFC9849-6.1.5-4.3.1#1", "RFC9849-6.1.5-4.3.1#2", "RFC9849-6.1.1-4#2", "RFC9849-6.1-7.2.1#1", "RFC9849-6.1.5-4.3.1#3")]
     public void GoesThroughAHelloRetryRequest(bool accepted, bool noise)
     {
         Platform.RequireLinuxX64();
@@ -287,6 +300,17 @@ public sealed unsafe class TlsEchClientTests
             Assert.Equal(first[..6], second[..6]);          // the same suite and config_id
             Assert.Equal([0, 0], second[6..8]);             // enc empty
             Assert.Equal(2, run.Server.EchInners.Count);
+
+            // the second outer hello copies the second inner's updated key_share (P-256's now,
+            // not the first hello's X25519 one), and the second encoding compresses it with the
+            // other three, as the reference encodes that inner hello
+            EchReference.Hello outer2 = EchReference.ReadHello(run.Server.Hellos[1][4..], out _);
+            EchReference.Hello inner2 = EchReference.ReadHello(run.Server.EchInners[1][4..], out _);
+            byte[] share2 = outer2.Extensions.Single(e => e.Type == 51).Data;
+            Assert.Equal(inner2.Extensions.Single(e => e.Type == 51).Data, share2);
+            Assert.NotEqual(run.Outer.Extensions.Single(e => e.Type == 51).Data, share2);
+            Assert.Equal(TlsEngine.Secp256r1, (ushort)((share2[2] << 8) | share2[3]));
+            Assert.Equal(EchReference.EncodeInner(inner2, [43, 10, 51, 13], 32), run.Server.EchEncoded[1]);
             return;
         }
 
@@ -393,9 +417,10 @@ public sealed unsafe class TlsEchClientTests
 
     /// <summary>
     /// GREASE (6.2): asked for, or a list with no config the client can use (6.1), the hello
-    /// carries an outer encrypted_client_hello no server can open - HKDF-SHA256 with
-    /// AES-128-GCM, a random config_id, enc a valid X25519 key, a payload a multiple of 32 and
-    /// the tag long - and is otherwise the real hello (the real name). A server with keys rejects
+    /// carries an outer encrypted_client_hello no server can open - HKDF-SHA256 with one of
+    /// RFC 9180's AEADs (drawn: GreasesEveryAead), a random config_id, enc a valid X25519 key, a
+    /// payload a multiple of 32 and the tag long - and is otherwise the real hello (the real
+    /// name). A server with keys rejects
     /// it and sends retry configs, which GREASE ignores (6.2.1: not kept); a retry's extension is
     /// read and ignored, and the second hello repeats the first's extension whole (6.2.1). The
     /// state is "none".
@@ -432,7 +457,8 @@ public sealed unsafe class TlsEchClientTests
         EchReference.Hello hello = run.Outer;
         Assert.Equal(Encoding.ASCII.GetBytes(Secret), hello.Extensions.Single(e => e.Type == 0).Data[5..]);
         byte[] ech = hello.Extensions.Single(e => e.Type == TlsEngine.EchVersion).Data;
-        Assert.Equal([0, 0, 1, 0, 1], ech[..5]);
+        Assert.Equal([0, 0, 1, 0], ech[..4]);                              // outer, HKDF-SHA256
+        Assert.InRange(ech[4], 1, 3);                                       // an AEAD of RFC 9180's
         Assert.Equal([0, 32], ech[6..8]);
         int payload = (ech[40] << 8) | ech[41];
         Assert.Equal(payload, ech.Length - 42);
@@ -442,6 +468,43 @@ public sealed unsafe class TlsEchClientTests
         {
             Assert.Equal(ech, EchReference.ReadHello(run.Server.Hellos[1][4..], out _).Extensions.Single(e => e.Type == TlsEngine.EchVersion).Data);
         }
+    }
+
+    /// <summary>
+    /// GREASE's suite varies (RFC 9849 6.2.1: "The selection SHOULD vary, so that all plausible
+    /// configurations are exercised"; until M2 step 6 it was HKDF-SHA256 with AES-128-GCM
+    /// always): HKDF-SHA256 with the AEAD its selector octet - drawn beside the config_id - picks,
+    /// (selector * 3) >> 8 among AES-128-GCM, AES-256-GCM and ChaCha20Poly1305. The selectors at
+    /// each end of the three ranges (0 and 85, 86 and 170, 171 and 255, scripted) give 1, 2 and
+    /// 3; the config_id is the pair's first octet as drawn; the payload's length does not depend
+    /// on the AEAD. Each hello is held constant only within its connection (a second hello repeats
+    /// the first's whole: SendsGrease), never across them (6.2.1's MAY not taken).
+    /// </summary>
+    /// <param name="selector">The selector octet drawn.</param>
+    /// <param name="aead">The aead_id it must pick.</param>
+    [Theory]
+    [InlineData(0, 1)]
+    [InlineData(85, 1)]
+    [InlineData(86, 2)]
+    [InlineData(170, 2)]
+    [InlineData(171, 3)]
+    [InlineData(255, 3)]
+    [Requirement("RFC9849-6.2.1-2.2.1#1")]
+    public void GreasesEveryAead(byte selector, byte aead)
+    {
+        Platform.RequireLinuxX64();
+        var script = new RandomScript().Then(RandomNumberGenerator.GetBytes(32), RandomNumberGenerator.GetBytes(32), RandomNumberGenerator.GetBytes(32),
+            [0x5A, selector]);
+        using var client = new TlsClientHarness(groups: [TlsEngine.X25519], shareCount: 1, flags: TlsEngine.ClientEch, serverName: Secret,
+            resumeFlags: TlsEngine.GreaseEch, random: script);
+        Assert.Equal(0, client.InitAnswer);
+        Assert.Empty(script.Failures);
+        Assert.Equal(0, script.Left);
+        byte[] first = client.TakeOutput();
+        EchReference.Hello hello = EchReference.ReadHello(first[(5 + 4)..], out _);
+        byte[] ech = hello.Extensions.Single(e => e.Type == TlsEngine.EchVersion).Data;
+        Assert.Equal([0, 0, 1, 0, aead, 0x5A, 0, 32], ech[..8]);
+        Assert.Equal(16, ((ech[40] << 8) | ech[41]) % 32);
     }
 
     /// <summary>
@@ -542,9 +605,9 @@ public sealed unsafe class TlsEchClientTests
     /// <summary>
     /// The random source's draws for an ECH client's first hello, in order (the C header's
     /// order): the client random, the legacy_session_id, the share's private parts, then the
-    /// outer random and the HPKE ikm (Nsk); a GREASE client's: the share's, then the config_id,
-    /// the scalar and the payload. Each refused in turn fails client_init (internal_error,
-    /// nothing queued).
+    /// outer random and the HPKE ikm (Nsk); a GREASE client's: the share's, then the config_id
+    /// with the AEAD's selector (2: M2 step 6), the scalar and the payload. Each refused in turn
+    /// fails client_init (internal_error, nothing queued).
     /// </summary>
     /// <param name="grease">Whether the client sends GREASE instead.</param>
     [Theory]
@@ -567,7 +630,7 @@ public sealed unsafe class TlsEchClientTests
         Assert.Equal([32, 32, 32], lengths[..3]);
         if (grease)
         {
-            Assert.Equal([1, 32], lengths[3..5]);
+            Assert.Equal([2, 32], lengths[3..5]);
             Assert.Equal(6, lengths.Length);
             Assert.Equal(16, lengths[5] % 32);
         }
@@ -645,6 +708,145 @@ public sealed unsafe class TlsEchClientTests
         (int state, byte[]? configs) = client.Ech();
         Assert.Equal(TlsEngine.EchRejected, state);
         Assert.Equal(EchReference.List(held.Config), configs);
+    }
+
+    /// <summary>
+    /// ECH rejected (RFC 9849 6.1.6, 6.1.7): the client completes the outer handshake before it
+    /// aborts - asked for a certificate, it sends an empty Certificate though it holds a key and
+    /// chain (no client certificate goes to a server authenticated for the public name alone), no
+    /// CertificateVerify, and its Finished, which the scripted server verifies - and then
+    /// ech_required, which the server reads under the client's application key. The same client
+    /// with ECH accepted answers the request with its certificate and CertificateVerify.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9849-6.1.7-2.2.1")]
+    public void DeclinesACertificateWhenEchIsRejected()
+    {
+        Platform.RequireLinuxX64();
+        TlsInteropTests.Credential own = TlsClientTests.Credential("p384");
+        foreach (bool accepted in new[] { false, true })
+        {
+            EchKey key = EchKey.Make();
+            using var server = new TlsTestServer { EchKey = key, EchReject = !accepted, Request = true };
+            using var client = new TlsClientHarness(own.Key, [own.Certificate], groups: [TlsEngine.X25519, TlsEngine.Secp256r1], shareCount: 1,
+                suites: [0x1301, 0x1302], flags: TlsEngine.ClientEch, serverName: Secret, echConfigs: EchReference.List(key.Config));
+            Assert.True(client.ConfigAnswer == 0 && client.InitAnswer == 0, $"config init {client.ConfigAnswer}, client_init {client.InitAnswer}");
+            var answers = new List<TlsServerHarness.Received>();
+            byte[] flight = server.Answer(client.TakeOutput());
+            for (int round = 0; round < 6 && flight.Length > 0; round++)
+            {
+                answers.AddRange(client.ReceiveAll(flight));
+                byte[] back = client.TakeOutput();
+                if (back.Length == 0)
+                {
+                    break;
+                }
+
+                server.Take(back);
+                flight = server.TakeOutput();
+            }
+
+            Assert.True(server.ClientFinished, $"accepted {accepted}: the client's Finished");
+            if (accepted)
+            {
+                Assert.Contains(answers, a => a.Event.Kind == TlsEngine.EventConnected);
+                Assert.NotNull(server.ClientVerify);
+                Assert.Equal(own.Certificate, server.ClientCertificate![(4 + 1 + 3 + 3)..(4 + 1 + 3 + 3 + own.Certificate.Length)]);
+                continue;
+            }
+
+            Assert.Equal(121u, answers.Where(r => r.Answer < 0).Select(r => r.Event.Alert).First());
+            Assert.DoesNotContain(answers, a => a.Event.Kind == TlsEngine.EventConnected);
+            Assert.Equal([11, 0, 0, 4, 0, 0, 0, 0], server.ClientCertificate);    // an empty context and certificate_list
+            Assert.Null(server.ClientVerify);
+            Assert.Equal([121], server.Alerts);
+            Assert.Equal(TlsEngine.EchRejected, client.Ech().State);
+        }
+    }
+
+    /// <summary>
+    /// The key log names the handshake by the hello it used (RFC 9850 2.1): with ECH accepted,
+    /// by the inner hello's random - which the network never saw: both sides log the same
+    /// random, and it is not the outer hello's on the wire - and with ECH rejected, by the outer
+    /// hello's ("Otherwise, the Random field from the Outer ClientHello MUST be used"; M2 step 6
+    /// found the client logging its inner random then), on both sides. Every line each side
+    /// logged carries it.
+    /// </summary>
+    /// <param name="accepted">Whether the server holds the client's config's key.</param>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    [Requirement("RFC9850-2.1-1#1")]
+    public void LogsTheRandomOfTheHelloItsHandshakeUsed(bool accepted)
+    {
+        Platform.RequireLinuxX64();
+        EchKey key = EchKey.Make();
+        EchKey held = accepted ? key : EchKey.Make(configId: 9);
+        using EchKeyRing ring = EchKeyRing.Of(held);
+        using var serverLog = new KeyLogBook();
+        using var clientLog = new KeyLogBook();
+        using TlsServerHarness server = EngineServer(ring, c => serverLog.Install(c));
+        using var client = new TlsClientHarness(groups: [TlsEngine.X25519], shareCount: 1, flags: TlsEngine.ClientEch, serverName: Secret,
+            echConfigs: EchReference.List(key.Config), configure: c => clientLog.Install(c));
+        Assert.Equal(0, client.InitAnswer);
+        byte[] first = client.TakeOutput();
+        byte[] outer = first[(5 + 4 + 2)..(5 + 4 + 2 + 32)];               // the outer hello's random, as sent
+        var answers = server.ReceiveAll(first);
+        Assert.All(answers, r => Assert.True(r.Answer > 0, $"the server took the hello: alert {r.Event.Alert}"));
+        TlsPump.Run(client, server);
+        Assert.Equal(accepted ? TlsEngine.EchAccepted : TlsEngine.EchRejected, server.Ech().State);
+        Assert.NotEmpty(clientLog.Lines);
+        Assert.NotEmpty(serverLog.Lines);
+        byte[] named = clientLog.Lines[0].Random;
+        Assert.All(clientLog.Lines, l => Assert.Equal(named, l.Random));
+        Assert.All(serverLog.Lines, l => Assert.Equal(named, l.Random));
+        if (accepted)
+        {
+            Assert.NotEqual(outer, named);                                  // the inner hello's: never on the wire
+        }
+        else
+        {
+            Assert.Equal(outer, named);
+        }
+    }
+
+    /// <summary>
+    /// httpasm_tls13_wipe reaches every octet a connection holds, its ECH span among them (M2
+    /// step 6 found the wipe passing that span over: it holds the HPKE context's secrets and the
+    /// inner hello, the true server name in it). After an ECH handshake between the engines -
+    /// accepted, and rejected - the client's memory held the secret name before the wipe (the
+    /// inner hello in its span), and after it both connections and every octet of their memory -
+    /// the reassembly, peer-chain, ECH and output spans - are zeros.
+    /// </summary>
+    /// <param name="accepted">Whether the server holds the client's config's key.</param>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void WipesTheEchSpanWithTheRest(bool accepted)
+    {
+        Platform.RequireLinuxX64();
+        EchKey key = EchKey.Make();
+        EchKey held = accepted ? key : EchKey.Make(configId: 9);
+        using EchKeyRing ring = EchKeyRing.Of(held);
+        using TlsServerHarness server = EngineServer(ring, null);
+        using var client = new TlsClientHarness(groups: [TlsEngine.X25519], shareCount: 1, flags: TlsEngine.ClientEch, serverName: Secret,
+            echConfigs: EchReference.List(key.Config));
+        Assert.Equal(0, client.InitAnswer);
+        TlsPump.Run(client, server);
+        Assert.Equal(accepted ? TlsEngine.EchAccepted : TlsEngine.EchRejected, server.Ech().State);
+        byte[] name = Encoding.ASCII.GetBytes(Secret);
+        Assert.True(client.MemoryOctets().AsSpan().IndexOf(name) >= 0, "the client's memory never held its inner hello");
+        if (accepted)
+        {
+            Assert.True(server.MemoryOctets().AsSpan().IndexOf(name) >= 0, "the server's memory never held the inner hello");
+        }
+
+        foreach ((string who, (byte[] connection, byte[] memory)) in new[] { ("the server", server.WipeAndRead()), ("the client", client.WipeAndRead()) })
+        {
+            Assert.True(Array.FindIndex(connection, o => o != 0) < 0, $"{who}: a connection octet survived the wipe");
+            int left = Array.FindIndex(memory, o => o != 0);
+            Assert.True(left < 0, $"{who}: memory octet {left} of {memory.Length} survived the wipe");
+        }
     }
 
     /// <summary>

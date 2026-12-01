@@ -63,7 +63,8 @@ public sealed unsafe class HpkeTests
     /// sequence number and opens back; each export gives its value from either side.
     /// </summary>
     [Fact]
-    [Requirement("RFC9180-4-11#1", "RFC9180-4-11#2", "RFC9180-4.1-7", "RFC9180-5.1-4#1", "RFC9180-5.2-6#1", "RFC9180-7.1.2-2")]
+    [Requirement("RFC9180-4-11#1", "RFC9180-4-11#2", "RFC9180-4.1-7", "RFC9180-5.1-4#1", "RFC9180-5.2-6#1", "RFC9180-7.1.2-2",
+        "RFC9180-7.1.2-3#2")]
     public void MatchesTheCfrgVectors()
     {
         Platform.RequireLinuxX64();
@@ -320,14 +321,15 @@ public sealed unsafe class HpkeTests
     /// aead (0 among them), a mode past 3, each reserved field; a length without its pointer
     /// (info, psk, psk_id, peer, key, ikm); 5.1.2's VerifyPSKInputs - a psk without its psk_id and
     /// the other way, PSK inputs in a mode without them, none in a mode that needs them - and a
-    /// PSK of 31 octets (32 is taken); the sender: a pkR of another length, an auth mode without
+    /// PSK of 31 octets in psk and auth_psk modes (5.1.2-3, 5.1.4-3: 32 is taken in both); the sender: a pkR of another length, an auth mode without
     /// skS or with one of another length, a key in a mode that takes none, an ikm under Nsk
     /// octets (Nsk is taken), neither an ikm nor a random source, enc NULL with its room claimed;
     /// the recipient: an skR of another length, an ikm, an auth mode without pkS, a pkS in a mode
     /// that takes none. enc's room under Npk is -2 and leaves the context as it was.
     /// </summary>
     [Fact]
-    [Requirement("RFC9180-5.1-4#1", "RFC9180-5.1-4#2", "RFC9180-5.1.2-3#1", "RFC9180-9.5-1#1", "RFC9180-7.1.3-1#1")]
+    [Requirement("RFC9180-5.1-4#1", "RFC9180-5.1-4#2", "RFC9180-5.1.2-3#1", "RFC9180-9.5-1#1", "RFC9180-7.1.3-1#1",
+        "RFC9180-5.1.4-3#1")]
     public void RefusesParametersRfc9180Refuses()
     {
         Platform.RequireLinuxX64();
@@ -363,6 +365,7 @@ public sealed unsafe class HpkeTests
             ("no PSK in psk mode", s => s.Sender(pskMode, pkR, ikm: ikm).Answer),
             ("no PSK in auth_psk mode", s => s.Sender(basic with { Mode = 3 }, pkR, skS: skS, ikm: ikm).Answer),
             ("a PSK of 31 octets", s => s.Sender(pskMode, pkR, psk: psk[..31], pskId: pskId, ikm: ikm).Answer),
+            ("a PSK of 31 octets in auth_psk mode", s => s.Sender(basic with { Mode = 3 }, pkR, psk: psk[..31], pskId: pskId, skS: skS, ikm: ikm).Answer),
             ("a pkR of 31 octets", s => s.Sender(basic, pkR[..31], ikm: ikm).Answer),
             ("a pkR of 33 octets", s => s.Sender(basic, [.. pkR, 0], ikm: ikm).Answer),
             ("auth without skS", s => s.Sender(auth, pkR, ikm: ikm).Answer),
@@ -376,6 +379,7 @@ public sealed unsafe class HpkeTests
             ("a recipient in auth mode without pkS", s => s.Receiver(auth, pkS, skR)),
             ("a recipient in base mode given pkS", s => s.Receiver(basic, pkS, skR, pkS: pkS)),
             ("a recipient's PSK of 31 octets", s => s.Receiver(pskMode, pkS, skR, psk: psk[..31], pskId: pskId)),
+            ("a recipient's PSK of 31 octets in auth_psk mode", s => s.Receiver(basic with { Mode = 3 }, pkS, skR, psk: psk[..31], pskId: pskId, pkS: pkS)),
         })
         {
             using var session = new HpkeSession();
@@ -384,10 +388,15 @@ public sealed unsafe class HpkeTests
             Assert.True(session.Octets.All(o => o == 0), $"{what}: the context after -1");
         }
 
-        // the edges taken: a PSK of 32 octets, an ikm of Nsk
+        // the edges taken: a PSK of 32 octets in either mode that has one, an ikm of Nsk
         using (var session = new HpkeSession())
         {
             Assert.Equal(32, session.Sender(pskMode, pkR, psk: psk, pskId: pskId, ikm: ikm).Answer);
+        }
+
+        using (var session = new HpkeSession())
+        {
+            Assert.Equal(32, session.Sender(basic with { Mode = 3 }, pkR, psk: psk, pskId: pskId, skS: skS, ikm: ikm).Answer);
         }
 
         // enc's room one short: -2, the context as it was
@@ -408,7 +417,8 @@ public sealed unsafe class HpkeTests
     /// or NULL; an skR or skS out of range (0, and all ones: n and over).
     /// </summary>
     [Fact]
-    [Requirement("RFC9180-7.1.4-1#1", "RFC9180-7.1.4-1#2", "RFC9180-7.1.4-1#3", "RFC9180-7.1.4-2#1", "RFC9180-7.1.4-3#1", "RFC9180-7.1.4-3#2", "RFC9180-7.1.2-4")]
+    [Requirement("RFC9180-7.1.4-1#1", "RFC9180-7.1.4-1#2", "RFC9180-7.1.4-1#3", "RFC9180-7.1.4-2#1", "RFC9180-7.1.4-3#1",
+        "RFC9180-7.1.4-3#2", "RFC9180-7.1.2-4", "RFC9180-4.1-10", "RFC9180-5.1-3", "RFC9180-7.1.1-3", "RFC9180-7.1.4-2#2")]
     public void RefusesKeysThatDoNotValidate()
     {
         Platform.RequireLinuxX64();

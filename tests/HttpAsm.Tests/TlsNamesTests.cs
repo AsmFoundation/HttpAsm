@@ -262,7 +262,7 @@ public sealed unsafe class TlsNamesTests
     /// type), illegal_parameter too.
     /// </summary>
     [Fact]
-    [Requirement("RFC6066-3-p7#1")]
+    [Requirement("RFC6066-3-p7#1", "RFC6066-11.1-p3")]
     public void TakesTheHostNamesItCanKeep()
     {
         Platform.RequireLinuxX64();
@@ -460,7 +460,7 @@ public sealed unsafe class TlsNamesTests
     /// large as the output span lets a send seal).
     /// </summary>
     [Fact]
-    [Requirement("RFC8449-4-p4", "RFC8449-4-p7")]
+    [Requirement("RFC8449-4-p4", "RFC8449-4-p7", "RFC9846-5.1-6#2")]
     public void KeepsItsRecordsWithinTheServersLimit()
     {
         Platform.RequireLinuxX64();
@@ -888,6 +888,88 @@ public sealed unsafe class TlsNamesTests
             Assert.True(seen.ClientConnected == TlsEngine.EventResumed, $"no protocols: client {seen.ClientConnected}, alerts {seen.ClientAlert}/{seen.ServerAlert}");
             Assert.Null(client.Alpn());
             Assert.Null(server.Alpn());
+        }
+    }
+
+    /// <summary>
+    /// httpasm_tls13_exporter (M2 step 6, RFC 9846 7.5): once connected, both sides export the
+    /// same octets for a label and context, and those are TLS-Exporter over the connection's own
+    /// exporter_master_secret - the EXPORTER_SECRET each side logged (RFC 9850), computed here by
+    /// .NET's HKDF (HKDF-Expand-Label(Derive-Secret(secret, label, ""), "exporter",
+    /// Hash(context), length)): under both hashes, for 1, Hash.length and 255 Hash.length
+    /// octets; no context and an empty one give one value (7.5); another label or context gives
+    /// another. -1 with nothing written: before the handshake completed, for a label of no
+    /// octets or of 250, past 255 Hash.length octets, and after a failure (which forgot the
+    /// secret).
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9846-7.5-4#1")]
+    public void ExportsWhatBothSidesAgreeOn()
+    {
+        Platform.RequireLinuxX64();
+        byte[] label = "EXPORTER-Channel-Binding"u8.ToArray();
+        byte[] context = [1, 2, 3];
+        foreach (ushort suite in new ushort[] { 0x1301, 0x1302 })
+        {
+            using var serverLog = new KeyLogBook();
+            using var clientLog = new KeyLogBook();
+            using var server = new TlsServerHarness(P256.Key, [P256.Certificate], groups: X25519, suites: [suite], configure: c => serverLog.Install(c));
+            using var client = new TlsClientHarness(groups: X25519, suites: [suite], configure: c => clientLog.Install(c));
+            (int early, byte[] untouched) = client.Export(label, context, 32);
+            Assert.True(early == -1 && untouched.All(o => o == 0xA5), "before the handshake completed");
+            TlsPump.Seen seen = TlsPump.Run(client, server);
+            Assert.True(seen.ClientConnected is not null && seen.ServerConnected is not null, $"alerts {seen.ClientAlert}/{seen.ServerAlert}");
+            HashAlgorithmName hash = suite == 0x1302 ? HashAlgorithmName.SHA384 : HashAlgorithmName.SHA256;
+            int hashLength = suite == 0x1302 ? 48 : 32;
+            byte[] secret = serverLog.Secret("EXPORTER_SECRET")!;
+            Assert.Equal(secret, clientLog.Secret("EXPORTER_SECRET"));
+            foreach (int length in new[] { 1, hashLength, 255 * hashLength })
+            {
+                (int a, byte[] ours) = server.Export(label, context, length);
+                (int b, byte[] theirs) = client.Export(label, context, length);
+                Assert.Equal((0, 0), (a, b));
+                Assert.Equal(Exporter(hash, secret, label, context, length), ours);
+                Assert.Equal(ours, theirs);
+            }
+
+            Assert.Equal(server.Export(label, null, 32).Output, server.Export(label, [], 32).Output);
+            Assert.Equal(Exporter(hash, secret, label, [], 32), client.Export(label, null, 32).Output);
+            Assert.NotEqual(server.Export(label, context, 32).Output, server.Export("EXPORTER-other"u8.ToArray(), context, 32).Output);
+            Assert.NotEqual(server.Export(label, context, 32).Output, server.Export(label, [1, 2, 4], 32).Output);
+            foreach ((string what, byte[] l, int n) in new (string, byte[], int)[]
+            {
+                ("a label of no octets", [], 32),
+                ("a label of 250 octets", new byte[250], 32),
+                ("255 Hash.length + 1 octets", label, 255 * hashLength + 1),
+            })
+            {
+                (int answer, byte[] output) = server.Export(l, context, n);
+                Assert.True(answer == -1 && output.All(o => o == 0xA5), $"{what}: {answer}");
+            }
+
+            // failed: the secret is gone, and the call says so
+            TlsServerHarness.Received r = server.Receive(TlsTestClient.Plain(21, [2, 40]));
+            Assert.Equal(-1, r.Answer);
+            (int failed, byte[] none) = server.Export(label, context, 32);
+            Assert.True(failed == -1 && none.All(o => o == 0xA5), "after a failure");
+        }
+
+        // TLS-Exporter (7.5) by .NET's HKDF: Derive-Secret(secret, label, "") then
+        // HKDF-Expand-Label(that, "exporter", Hash(context), length)
+        static byte[] Exporter(HashAlgorithmName hash, byte[] secret, byte[] label, byte[] context, int length)
+        {
+            byte[] empty = hash == HashAlgorithmName.SHA384 ? SHA384.HashData([]) : SHA256.HashData([]);
+            byte[] derived = ExpandLabel(hash, secret, label, empty, secret.Length);
+            byte[] hashed = hash == HashAlgorithmName.SHA384 ? SHA384.HashData(context) : SHA256.HashData(context);
+            return ExpandLabel(hash, derived, "exporter"u8.ToArray(), hashed, length);
+        }
+
+        // HKDF-Expand-Label (7.1): HkdfLabel = length, "tls13 " + label, context
+        static byte[] ExpandLabel(HashAlgorithmName hash, byte[] secret, byte[] label, byte[] context, int length)
+        {
+            byte[] full = [.. "tls13 "u8, .. label];
+            byte[] info = [(byte)(length >> 8), (byte)length, (byte)full.Length, .. full, (byte)context.Length, .. context];
+            return HKDF.Expand(hash, secret, length, info);
         }
     }
 

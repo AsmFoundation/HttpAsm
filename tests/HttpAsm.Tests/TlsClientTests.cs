@@ -81,14 +81,16 @@ public sealed class TlsClientTests
 
     /// <summary>
     /// Every refusal of httpasm_tls13_client_config_init: no random source, a key without a chain
-    /// and a chain without a key (-1), groups and suites over their bounds or unknown, a
-    /// share_count over 4 or over the groups, an unknown flag (the server's among them: a flag of
+    /// and a chain without a key (-1), groups and suites over their bounds or unknown, a group
+    /// given twice (RFC 9846 4.3.7: supported_groups never holds one twice), a share_count over 4
+    /// or over the groups, an unknown flag (the server's among them: a flag of
     /// one role given to the other is refused, not misread), a max_message under 512 or too small
     /// for the shares' private parts (SecP384r1MLKEM1024's 3,216 octets, whether it is shared or
     /// only a retry could name it), a chain that does not parse or whose leaf is not the key's
     /// (-2), and a buffer too small for the Certificate message (-3, the length needed reported).
     /// </summary>
     [Fact]
+    [Requirement("RFC9846-4.3.7-6#1")]
     public unsafe void RefusesWhatItMust()
     {
         Platform.RequireLinuxX64();
@@ -103,6 +105,9 @@ public sealed class TlsClientTests
         }
 
         Assert.Equal(-1, Answer(new TlsClientHarness(beforeStart: null, groups: [0x1234])));
+        Assert.Equal(-1, Answer(new TlsClientHarness(groups: [0x001D, 0x0017, 0x001D])));               // a group twice
+        Assert.Equal(-1, Answer(new TlsClientHarness(groups: [0x0104, 0x0104])));
+        Assert.Equal(0, Answer(new TlsClientHarness(groups: [0x001D, 0x0017, 0x0104])));
         Assert.Equal(-1, Answer(new TlsClientHarness(suites: [0x1304])));
         Assert.Equal(-1, Answer(new TlsClientHarness(suites: [0x1301, 0x1302, 0x1303, 0x1301, 0x1302])));
         Assert.Equal(-1, Answer(new TlsClientHarness(groups: [.. Enumerable.Repeat((ushort)0x001D, 17)])));
@@ -145,9 +150,12 @@ public sealed class TlsClientTests
 
     /// <summary>
     /// The ClientHello, read by the library's own reader and walked field by field: one plaintext
-    /// handshake record; legacy_version 0x0303; the random and the 32-octet legacy_session_id
+    /// handshake record of legacy_record_version 0x0301 (RFC 9846 5.1's SHOULD for an initial
+    /// hello: old servers read it as the client's highest version); legacy_version 0x0303; the random and the 32-octet legacy_session_id
     /// the first two draws (32 and 32 octets: the documented order); our suites in order;
-    /// compression null alone; supported_versions TLS 1.3 alone; supported_groups our list;
+    /// compression null alone; supported_versions TLS 1.3 alone; supported_groups our list (the
+    /// ECDHE, hybrid and FFDHE groups in one extension, in the library's order of preference: RFC
+    /// 7919 3, 6.1);
     /// key_share one entry per configured share in the list's order, each its group's length,
     /// its private parts drawn after the session id (ML-KEM's 64-octet seed then X25519's 32 for
     /// X25519MLKEM768; 32 for x25519); signature_algorithms the 11 schemes; post_handshake_auth
@@ -160,8 +168,11 @@ public sealed class TlsClientTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    [Requirement("RFC9846-4.2.2-7.2.1#1", "RFC9846-4.2.2-7.6.1#3", "RFC9846-4.2.2-7.10.1#1", "RFC9846-4.3.1-2#1", "RFC9846-4.3.8-8#2", "RFC9846-4.3.8-10#2",
-        "RFC9846-4.3.8-10#3", "RFC9846-4.3.9-1")]
+    [Requirement("RFC9846-4.2.2-7.2.1#1", "RFC9846-4.2.2-7.6.1#3", "RFC9846-4.2.2-7.10.1#1", "RFC9846-4.3.1-2#1",
+        "RFC9846-4.3.8-8#2", "RFC9846-4.3.8-10#2", "RFC9846-4.3.8-10#3", "RFC9846-4.3.9-1", "RFC7919-2-p2", "RFC7919-3-p2#1",
+        "RFC7919-3-p2#2", "RFC7919-6.1-p1", "RFC9846-4.2.2-7.6.1#2", "RFC9846-4.2.2-7.6.1#4", "RFC9846-4.3.1-2#2",
+        "RFC9846-4.3.3-1#2", "RFC9846-4.3.3-2#2", "RFC9846-4.3.8-8#3", "RFC9846-4.3.8-10#1", "RFC9846-9.2-3", "RFC9846-9.2-4.1.1",
+        "RFC9846-9.2-4.2.1", "RFC9846-9.2-4.3.1", "RFC9846-9.2-4.4.1", "RFC9846-5.1-9#1", "RFC9846-5.1-8.4.1#2")]
     public unsafe void SendsItsClientHello(bool postAuth)
     {
         Platform.RequireLinuxX64();
@@ -171,7 +182,7 @@ public sealed class TlsClientTests
         Assert.Equal([32, 32, 64, 32, 32], client.Random.Lengths);
         byte[] record = client.TakeOutput();
         Assert.Equal(22, record[0]);
-        Assert.Equal(0x0303, BinaryPrimitives.ReadUInt16BigEndian(record.AsSpan(1)));
+        Assert.Equal(0x0301, BinaryPrimitives.ReadUInt16BigEndian(record.AsSpan(1)));    // the initial hello's (5.1)
         Assert.Equal(record.Length - 5, BinaryPrimitives.ReadUInt16BigEndian(record.AsSpan(3)));
         byte[] message = record[5..];
         Assert.Equal(1, message[0]);
@@ -248,7 +259,8 @@ public sealed class TlsClientTests
     /// <param name="group">The group.</param>
     [Theory]
     [MemberData(nameof(AllGroups))]
-    [Requirement("RFC9846-4.3.8.1-3", "RFC9846-4.3.8.2-5", "RFC9846-4.5.2-17", "RFC9846-4.5.3-2#1")]
+    [Requirement("RFC9846-4.3.8.1-3", "RFC9846-4.3.8.2-5", "RFC9846-4.5.2-17", "RFC9846-4.5.3-2#1", "RFC7919-3-p4",
+        "RFC9846-4.7.3-1#2", "RFC9846-9.3-4.1.1")]
     public void ConnectsInEveryGroup(ushort group)
     {
         Platform.RequireLinuxX64();
@@ -284,7 +296,7 @@ public sealed class TlsClientTests
     /// <param name="scheme">The scheme the server must sign with.</param>
     [Theory]
     [MemberData(nameof(ServerKeys))]
-    [Requirement("RFC9846-4.5.2-14", "RFC9846-4.5.2-16#1", "RFC9846-4.5.2-17")]
+    [Requirement("RFC9846-4.5.2-14", "RFC9846-4.5.2-16#1", "RFC9846-4.5.2-17", "RFC9846-9.1-2.1.1#1", "RFC9846-9.1-2.1.1#2")]
     public void VerifiesEveryKindOfServerKey(string kind, ushort suite, ushort scheme)
     {
         Platform.RequireLinuxX64();
@@ -298,11 +310,13 @@ public sealed class TlsClientTests
     /// The server's group order names a group we sent no share for (HTTPASM_TLS_SERVER_GROUP_ORDER,
     /// its first group secp384r1; our shares X25519MLKEM768 and x25519): a HelloRetryRequest, our
     /// change_cipher_spec then a second hello with one share, of secp384r1 (drawn after the first
-    /// hello's: 48 octets), the same random and session id; then connected in secp384r1, and the
-    /// whole conversation. Our progress stays 0 until the real ServerHello.
+    /// hello's: 48 octets), the same random and session id, in a record of version 0x0303 where
+    /// the first hello's said 0x0301 (RFC 9846 5.1); then connected in secp384r1, and the whole
+    /// conversation. Our progress stays 0 until the real ServerHello.
     /// </summary>
     [Fact]
-    [Requirement("RFC9846-4.2.4-4", "RFC9846-4.3.8-15#3", "RFC9846-4.3.8-19#4", "RFC9846-4.2.4-6#3")]
+    [Requirement("RFC9846-4.2.4-4", "RFC9846-4.3.8-15#3", "RFC9846-4.3.8-19#4", "RFC9846-4.2.4-6#3", "RFC9846-5.1-9#2",
+        "RFC9846-5.1-9#1")]
     public void RetriesForTheServersGroup()
     {
         Platform.RequireLinuxX64();
@@ -320,6 +334,8 @@ public sealed class TlsClientTests
         byte[] second = c.TakeOutput();
         Assert.Equal(20, second[0]);                                    // our change_cipher_spec first
         Assert.Equal([20, 3, 3, 0, 1, 1], second[..6]);
+        Assert.Equal([22, 3, 3], second[6..9]);                         // the second hello's record: 0x0303 (5.1's MUST)
+        Assert.Equal([22, 3, 1], first[..3]);                           // the first's 0x0301 (5.1's SHOULD)
         byte[] hello = second[(6 + 5)..];
         var extensions = Extensions(hello);
         byte[] shares = extensions.Single(e => e.Type == 51).Data;
@@ -348,7 +364,8 @@ public sealed class TlsClientTests
     /// <param name="kind">Our key's kind.</param>
     [Theory]
     [MemberData(nameof(TlsClientAuthTests.Kinds), MemberType = typeof(TlsClientAuthTests))]
-    [Requirement("RFC9846-4.5.1-3#1", "RFC9846-4.5.2-1#2", "RFC9846-4.5.2-15", "RFC9846-4.5.2-16#1")]
+    [Requirement("RFC9846-4.5.1-3#1", "RFC9846-4.5.2-1#2", "RFC9846-4.5.2-15", "RFC9846-4.5.2-16#1", "RFC9846-4.4.2-1#1",
+        "RFC9846-4.3.3-7.10.1#1")]
     public void AuthenticatesWithEveryKindOfKey(string kind)
     {
         Platform.RequireLinuxX64();
@@ -409,7 +426,7 @@ public sealed class TlsClientTests
     /// may not ask (its call answers -1), and a client never asks (our call answers -1).
     /// </summary>
     [Fact]
-    [Requirement("RFC9846-4.3.6-1#1")]
+    [Requirement("RFC9846-4.3.6-1#1", "RFC9846-4.7.2-1#2")]
     public void AnswersPostHandshakeRequests()
     {
         Platform.RequireLinuxX64();

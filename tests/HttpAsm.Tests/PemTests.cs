@@ -106,10 +106,12 @@ public sealed unsafe class PemTests(ITestOutputHelper output)
     /// RFC 7468's examples: figure 6's certificate; figure 7's, after explanatory text (5.2: tools
     /// print the certificate's fields before it); figure 15's public key; and RFC 8410's Ed25519
     /// private key (10.3). Each decodes to the base64 of its body, under its label, and the DER of
-    /// the certificate reads as one SEQUENCE spanning it.
+    /// the certificate reads as one SEQUENCE spanning it; the "PUBLIC KEY" block's DER is a
+    /// SubjectPublicKeyInfo (13), which httpasm_public_key_read takes as the P-384 key .NET reads
+    /// from it.
     /// </summary>
     [Fact]
-    [Requirement("RFC7468-2-p1#1", "RFC7468-5.1-p1")]
+    [Requirement("RFC7468-2-p1#1", "RFC7468-5.1-p1", "RFC7468-13-p1")]
     public void DecodesTheRfcsExamples()
     {
         Platform.RequireLinuxX64();
@@ -151,6 +153,23 @@ public sealed unsafe class PemTests(ITestOutputHelper output)
         d = Read(figure15);
         Assert.Equal((0, "PUBLIC KEY"), (d.Status, d.Label));
         Assert.Equal(Body(figure15), d.Der);
+
+        // section 13: the block's DER is a SubjectPublicKeyInfo; the library and .NET (an
+        // independent reader) must find the same curve and point in it
+        using (ECDsa dotnet = ECDsa.Create())
+        {
+            dotnet.ImportSubjectPublicKeyInfo(d.Der, out int taken);
+            Assert.Equal(d.Der.Length, taken);
+            ECParameters q = dotnet.ExportParameters(false);
+            PublicKey key;
+            fixed (byte* p = d.Der)
+            {
+                Assert.Equal(Abi.KeyP384, Native.PublicKeyRead(&key, p, (nuint)d.Der.Length));
+            }
+
+            Assert.Equal((384u, 97u), (key.Bits, key.PointLength));
+            Assert.Equal([4, .. q.Q.X!, .. q.Q.Y!], new ReadOnlySpan<byte>(key.Point, 97).ToArray());
+        }
 
         string ed25519 = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC\n-----END PRIVATE KEY-----\n";
         d = Read(ed25519);
@@ -561,6 +580,7 @@ public sealed unsafe class PemTests(ITestOutputHelper output)
     /// three or their last) - answers 0 with none and no room.
     /// </summary>
     [Fact]
+    [Requirement("RFC7468-5.1-p4#3")]
     public void RefusesDamagedTextsAndCountsOnlyCertificates()
     {
         Platform.RequireLinuxX64();

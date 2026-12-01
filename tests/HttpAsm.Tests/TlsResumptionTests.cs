@@ -367,7 +367,7 @@ public sealed unsafe class TlsResumptionTests
     /// (-2, nothing written).
     /// </summary>
     [Fact]
-    [Requirement("RFC9846-4.7.1-4", "RFC9846-4.3.11-5#2", "RFC9846-4.3.11-7#2")]
+    [Requirement("RFC9846-4.7.1-4", "RFC9846-4.3.11-5#2", "RFC9846-4.3.11-7#2", "RFC9846-4.2.2-7.8.1#2")]
     public void ResumesOnlyUnderASuiteOfTheTicketsHash()
     {
         Platform.RequireLinuxX64();
@@ -407,7 +407,7 @@ public sealed unsafe class TlsResumptionTests
     /// clock set back: an age of 0), it is offered.
     /// </summary>
     [Fact]
-    [Requirement("RFC9846-4.7.1-9.2.1#2", "RFC9149-6-1#2")]
+    [Requirement("RFC9846-4.7.1-9.2.1#2", "RFC9149-6-1#2", "RFC9846-4.3.11.1-1")]
     public void RefusesASessionItCannotOffer()
     {
         Platform.RequireLinuxX64();
@@ -648,7 +648,7 @@ public sealed unsafe class TlsResumptionTests
     /// the client's certificate taken.
     /// </summary>
     [Fact]
-    [Requirement("RFC9846-4.3.11-7#2")]
+    [Requirement("RFC9846-4.3.11-7#2", "RFC9846-4.4.2-6#1")]
     public void CarriesTheClientsCertificateIntoResumption()
     {
         Platform.RequireLinuxX64();
@@ -680,6 +680,32 @@ public sealed unsafe class TlsResumptionTests
             Assert.Equal(0u, seen.ServerConnected);
             Assert.Equal([ClientKey.Certificate], server.PeerChain());
         }
+    }
+
+    /// <summary>
+    /// A resumed connection may still ask for the client's certificate after its handshake (RFC
+    /// 9846 4.4.2: a server authenticating with a resumption PSK sends no CertificateRequest in
+    /// the main handshake, but MAY in post-handshake authentication when the client offered it):
+    /// a server that requests certificates resumes an anonymous ticket with no request in its
+    /// flight (no chain kept), then its post-handshake request is answered with the client's
+    /// certificate - AUTHENTICATED, the chain the client's - and data flows after it.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9846-4.4.2-6#2", "RFC9846-4.4.2-6#1")]
+    public void AsksForACertificateAfterAResumption()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new TlsTickets();
+        byte[] session = Tickets(world)[0];
+        using TlsServerHarness server = Server(world.ServerSettings(), flags: TlsEngine.ClientAuthRequest);
+        using TlsClientHarness client = Client(world.ClientSettings(), session, flags: TlsEngine.ClientPostAuth, authenticate: true);
+        TlsPump.Seen seen = TlsPump.Run(client, server);
+        Assert.Equal(TlsEngine.EventResumed, seen.ServerConnected);
+        Assert.Empty(server.PeerChain());
+        Assert.Equal(0, server.RequestCertificate());
+        TlsPump.Seen after = TlsPump.Run(client, server);
+        Assert.True(after.ServerSaw(TlsEngine.EventAuthenticated), $"alerts {after.ClientAlert}/{after.ServerAlert}");
+        Assert.Equal([ClientKey.Certificate], server.PeerChain());
     }
 
     /// <summary>
@@ -1140,7 +1166,8 @@ public sealed unsafe class TlsResumptionTests
     /// is the trace's record (the store declines new tickets: none came first).
     /// </summary>
     [Fact]
-    [Requirement("RFC9846-4.3.11-8#1", "RFC9846-4.3.11-8#3", "RFC9846-4.3.11-8#4", "RFC9846-4.3.10-10#2", "RFC9846-4.6-2#1")]
+    [Requirement("RFC9846-4.3.11-8#1", "RFC9846-4.3.11-8#3", "RFC9846-4.3.11-8#4", "RFC9846-4.3.10-10#2", "RFC9846-4.6-2#1",
+        "RFC6066-3-p14#4")]
     public void ReproducesRfc8448sResumedHandshake()
     {
         Platform.RequireLinuxX64();
@@ -1351,7 +1378,7 @@ public sealed unsafe class TlsResumptionTests
     /// pre_shared_key in it, a full handshake.
     /// </summary>
     [Fact]
-    [Requirement("RFC9846-4.7.1-4")]
+    [Requirement("RFC9846-4.7.1-4", "RFC9846-4.2.4-7")]
     public void DropsItsPskWhenARetryNamesAnotherHash()
     {
         Platform.RequireLinuxX64();
@@ -1576,6 +1603,7 @@ public sealed unsafe class TlsResumptionTests
     /// connected as with them.
     /// </summary>
     [Fact]
+    [Requirement("RFC9846-4.5.3-4.2.1")]
     public void SendsNoTicketWithoutRoom()
     {
         Platform.RequireLinuxX64();

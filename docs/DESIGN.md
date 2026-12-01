@@ -2938,6 +2938,76 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
    - h2spec over TLS; fuzzing of every TLS parser;
    - handshakes per second and bulk throughput, single-threaded, against OpenSSL (alone and
      in nginx and h2o).
+   - **6a, the registry gate for M2's documents** (done 2026-12-01).
+     `RegistryTests.AccountsForEveryM2Row` holds every row of M2's 26 documents in
+     `specs/requirements.tsv` - 1,289 - to a test that names it (`[Requirement]`: 745 rows) or to
+     a rule of `specs/deferred-m2.tsv` (343 rules for 544 rows: M3 - TLS 1.2, certificate
+     validation and selection, revocation, the DER and PEM writers -, option - what the library
+     does not take, each rule saying what it does instead -, design - what holds by
+     construction -, spec - addressed to specification authors -, app - the caller's -, and M6 for
+     proxy and middlebox roles), under the M1 gate's rules: the first matching rule speaks, a rule
+     naming an exact id a test proves fails the gate, and so does one that defers no row. The
+     review of each row against the code found what it did not do, each fixed with its tests:
+     - **The wipe passed the ECH span over.** `httpasm_tls13_wipe` zeroed the reassembly,
+       peer-chain and output spans, not the ECH span between them: its HPKE context's secrets and
+       the inner hello (the true server name) stayed in the caller's memory. It is wiped with the
+       others (`TlsEchClientTests.WipesTheEchSpanWithTheRest`: every octet of both engines'
+       connections and memory zero after an ECH handshake, accepted and rejected).
+     - **A failed connection kept its secrets** until its caller wiped it (RFC 9846 6: "MUST
+       forget the secret values and keys established in failed connections"). `ha_tls_forget`
+       zeroes, at the failure itself - our alert (sealed first), the peer's alert, client_init's
+       refusal - the key schedule's secrets, both record keys, a client's session PSK and pending
+       tickets, the ECH span's HPKE context and a client's shares' private parts; what the caller
+       may still read (the alert, the output, the peer's chain, a rejected ECH's retry configs)
+       stays.
+     - **ECH rejected: the client's flight.** It sent ech_required as soon as the server's
+       Finished verified, its own flight unsent. It now completes the outer handshake - an empty
+       Certificate when the server asked, though it holds a key (RFC 9849 6.1.7), no
+       CertificateVerify, its Finished - and sends ech_required after it, under its application
+       key (6.1.6: "when the handshake completes successfully"); BoGo's
+       ECH-Client-Reject-NoClientCertificate-TLS13 expects as much. Go's server now completes the
+       outer handshake and reads the alert where it waits for data (the echpeer prints that read's
+       error).
+     - **ECH rejected: the key log** named the handshake by the inner hello's random; RFC 9850 2.1
+       wants the outer's then (the client takes ES_RANDOM into .client_random at the rejection).
+     - **GREASE ECH's suite** was HKDF-SHA256 with AES-128-GCM always; its AEAD is drawn among RFC
+       9180's three (RFC 9849 6.2.1: "The selection SHOULD vary"): the config_id's draw is two
+       octets, the second the AEAD's selector.
+     - **A group twice.** A configuration could list one (supported_groups then names it twice:
+       RFC 9846 4.3.7's MUST NOT, and a client sharing it twice sends key_share entries a server
+       must refuse); config init refuses it in both roles.
+     - **KeyUpdate's sender rules** (4.7.3). A second update_requested could go while the first
+       was unanswered: it goes as update_not_requested until the peer's KeyUpdate
+       (TF_UPDATE_ASKED). The epoch had no bound: a connection sends 2^48 - 1 KeyUpdates at most
+       (`.write_epoch`, the connection's new last field - httpasm_tls13_connection grows from
+       3,856 to 3,864 octets), the peer's update_requested ignored past it.
+     - **The initial ClientHello's records** said 0x0303; they say 0x0301 (5.1's SHOULD: old
+       servers read it as the client's highest version), a second hello's 0x0303 (its MUST).
+     - **An alert record of no octets** was decode_error; it is unexpected_message (5.4, as an
+       empty handshake record).
+     - **The exporter** had no connection-level call: `httpasm_tls13_exporter` (TLS-Exporter,
+       7.5, from the connection's exporter_master_secret once connected, until it fails; no early
+       exporter), tested against .NET's HKDF over the EXPORTER_SECRET both sides log.
+     Tests written for rows no test proved: the server ignoring suites, groups, schemes, versions
+     and an extension it does not know, and status_request_v2 (4.2.2, 4.3.1, 9.3, 4.5.1.1); an
+     empty key_share's HelloRetryRequest of key_share and supported_versions alone (4.2.4,
+     4.3.8); a client holding a retry's selected_version (4.2.4); SHA-1's schemes refused both
+     ways (4.5.2) and PSS salts not of the hash's length (4.3.3, signed by hand over RFC 8017's
+     encoding); error alerts at warning level and unknown alerts (6); post-handshake
+     authentication after a resumption (4.4.2); the server's checks of a client's delegated
+     credential (RFC 9345 4.1.2: two in an entry, schemes not offered, credentials not valid, one
+     on a non-leaf entry ignored); auth_psk's PSK length (RFC 9180 5.1.4); a PEM public key read as
+     the SubjectPublicKeyInfo .NET reads (RFC 7468 13). Some tags were corrected on the way: one
+     claimed the client checks the certificate for ECH's public_name (M3's), one the integer value
+     rule of X.690 for a test that only judges encodings.
+     The faults program meets what the step 5 CI run showed: two sweep runs hung there ("recvfrom
+     EINTR (HTTPS first, io_uring)", calls 11 and 16) that this desktop runs whole, again and
+     again. `faults call NAME K` repeats one sweep run alone (the reports print it), and a hung
+     child now writes its step and each thread's system call and wait channel before its alarm
+     ends it, so the CI names the place.
+     The gates of the change: the whole suite on both backends at v3 (2,633 tests; the 8 that
+     need OpenSSL 3.5 run with its build too), the faults program whole (1,130 one-call runs
+     among its runs, every child ending by itself), and the TLS fuzzers.
 
 **M3: TLS 1.2 + certificates**:
 1. *Documents:*

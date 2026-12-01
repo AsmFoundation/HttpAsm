@@ -2315,10 +2315,10 @@ typedef struct httpasm_tls13_event {
     uint32_t reserved;
 } httpasm_tls13_event;
 
-/* One connection's state (3856 octets), opaque; its secrets are secret: httpasm_tls13_wipe it.
+/* One connection's state (3864 octets), opaque; its secrets are secret: httpasm_tls13_wipe it.
  * Best 16-aligned (its record keys are then 16-aligned inside it). */
 typedef struct httpasm_tls13_connection {
-    uint64_t opaque[482];
+    uint64_t opaque[483];
 } httpasm_tls13_connection;
 
 /* Checks a server's configuration and fills its "out" fields: the Certificate message built from
@@ -2380,7 +2380,8 @@ int httpasm_tls13_client_config_init(httpasm_tls13_client_config *config,
  * ECDH scalar, again while out of range, then the seed); after a HelloRetryRequest, its group's
  * share's; (4f5) offering ECH, then the outer hello's random (32) and the HPKE ikm (Nsk octets of
  * the config's KEM), and with a session the outer hello's GREASE pre_shared_key (its identity with
- * its age, its binder); sending GREASE, its config_id (1), an X25519 scalar (32) and its payload;
+ * its age, its binder); sending GREASE, its config_id and AEAD selector (2: the AEAD varies, RFC
+ * 9849 6.2.1), an X25519 scalar (32) and its payload;
  * then a CertificateVerify's salt or hedging when the server asks for our certificate.
  * options (4f; NULL: none): a server_name for the hello (kept by the connection:
  * httpasm_tls13_server_name), and a session httpasm_tls13_session_save wrote, whose PSK the
@@ -2400,8 +2401,9 @@ int httpasm_tls13_client_config_init(httpasm_tls13_client_config *config,
  * protocols, the inner hello sealed to the config's key: 6.1); none usable, GREASE (6.1). The list
  * is read during the call alone. HTTPASM_TLS_GREASE_ECH without a list: GREASE (6.2: an
  * encrypted_client_hello no server opens, so connections without ECH look like those with it).
- * httpasm_tls13_ech reports how ECH went; a rejected connection fails with ech_required once the
- * server's Finished verified, its retry configs held for the caller.
+ * httpasm_tls13_ech reports how ECH went; a rejected connection completes the outer handshake
+ * (RFC 9849 6.1.7: an empty Certificate when the server asks, then the client's Finished) and
+ * fails with ech_required right after it, its retry configs held for the caller.
  * Returns 0; -1 when length is too small or the configuration was edited since init past the
  * bounds that keep a connection inside its memory (nothing written); -3 for options init cannot
  * take: a flag or a reserved field it does not know, a length without its pointer, a server_name
@@ -2468,8 +2470,11 @@ int64_t httpasm_tls13_send(httpasm_tls13_connection *c, const uint8_t *data, siz
 int httpasm_tls13_close(httpasm_tls13_connection *c);
 
 /* Queues a KeyUpdate (request: 1 asks the peer to update its keys too) and moves to the next
- * write key (RFC 9846 4.7.3). Returns 0, or -1 before the handshake completed, after a failure
- * or close_notify, or when the output is full. */
+ * write key (RFC 9846 4.7.3). One request is outstanding at most: while the peer has not answered
+ * our last update_requested with a KeyUpdate of its own, a request goes as update_not_requested
+ * (our keys still move). A connection sends 2^48 - 1 KeyUpdates at most (4.7.3's epoch limit; the
+ * peer's update_requested is ignored past it). Returns 0, or -1 before the handshake completed,
+ * after a failure or close_notify, when the output is full, or once the epoch is spent. */
 int httpasm_tls13_key_update(httpasm_tls13_connection *c, int request);
 
 /* Post-handshake authentication (RFC 9846 4.7.2), a server's: queues a CertificateRequest (16
@@ -2559,7 +2564,8 @@ size_t httpasm_tls13_alpn(const httpasm_tls13_connection *c, const uint8_t **nam
  * server's first answer; after a failure that came first), HTTPASM_TLS_ECH_NONE (not offered, or
  * GREASE), _ACCEPTED (the inner hello answered: its server name and protocols hold), _REJECTED
  * (the outer answered). A rejected client's connection fails with ech_required
- * (HTTPASM_TLS_ALERT_ECH_REQUIRED, ours) once the server's Finished verified; *retry = the
+ * (HTTPASM_TLS_ALERT_ECH_REQUIRED, ours) once the server's Finished verified and the client's
+ * own flight went (an empty Certificate when asked, its Finished: 6.1.7); *retry = the
  * server's ECHConfigList (retry configs; NULL and 0 when it sent none: ECH securely disabled,
  * 6.1.6 - and when the handshake failed before the server's Finished verified: 6.1.6-1 forbids
  * using a failed handshake's), valid until the connection is wiped. Footgun: retry configs are the client-facing
@@ -2569,6 +2575,17 @@ size_t httpasm_tls13_alpn(const httpasm_tls13_connection *c, const uint8_t **nam
  * A server reports _ACCEPTED, _REJECTED (an outer hello it could not open: retry configs sent) or
  * _NONE. retry and length may be NULL. */
 int httpasm_tls13_ech(const httpasm_tls13_connection *c, const uint8_t **retry, size_t *length);
+
+/* TLS-Exporter(label, context, length) (RFC 9846 7.5) of a connection, from its own
+ * exporter_master_secret, into out[0..length): both sides of a connection export the same octets
+ * for a label and context (channel bindings, RFC 9266's "tls-exporter"; keys for a protocol
+ * over the connection). Once the handshake completed and until the connection fails (a failed
+ * connection forgets the secret, RFC 9846 6); no context (NULL, 0) and an empty one give the
+ * same value; no early exporter is offered (0-RTT's would be replayable: F.5.1). Returns 0, or
+ * -1 before the handshake completed, after a failure, for a label of 0 or more than 249
+ * octets, or a length past 255 Hash.length octets - nothing written then. */
+int httpasm_tls13_exporter(const httpasm_tls13_connection *c, const uint8_t *label, size_t label_length,
+                           const uint8_t *context, size_t context_length, uint8_t *out, size_t length);
 
 /* Zeroes the connection (its secrets and keys) and its spans' octets. */
 void httpasm_tls13_wipe(httpasm_tls13_connection *c);

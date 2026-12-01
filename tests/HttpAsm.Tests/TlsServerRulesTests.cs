@@ -66,7 +66,8 @@ public sealed class TlsServerRulesTests
     /// <param name="scalar">The ECDH or finite-field draw's octets (0 for the hybrids: listed in the test).</param>
     [Theory]
     [MemberData(nameof(AllGroups))]
-    [Requirement("RFC9846-4.3.8-19#1", "RFC9846-4.3.8-19#2", "RFC9846-4.3.8-11#1")]
+    [Requirement("RFC9846-4.3.8-19#1", "RFC9846-4.3.8-19#2", "RFC9846-4.3.8-11#1", "RFC9846-2-11", "RFC9846-9.1-2.2.1#2",
+        "RFC9846-9.1-2.2.1#3", "RFC9846-F.5-7#3")]
     public void ShakesHandsInEveryGroup(ushort group, int scalar)
     {
         Platform.RequireLinuxX64();
@@ -117,7 +118,7 @@ public sealed class TlsServerRulesTests
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    [Requirement("RFC9846-4.2.4-2#1")]
+    [Requirement("RFC9846-4.2.4-2#1", "RFC9846-4.3.8-8#4", "RFC9846-4.3.8-8#5")]
     public void RetriesForTheHybridWhenItsOrderRules(bool ordered)
     {
         Platform.RequireLinuxX64();
@@ -179,7 +180,11 @@ public sealed class TlsServerRulesTests
     /// stays failed.
     /// </summary>
     [Fact]
-    [Requirement("RFC9846-4.2.1-3", "RFC9846-4.2.1-8", "RFC9846-4.3.8-10#4", "RFC9846-4.3.8.1-3", "RFC9846-4.3.8.2-5", "RFC9846-9.2-6.1.1", "RFC9846-9.2-6.2.1", "RFC9846-4.2.2-7.2.1#2")]
+    [Requirement("RFC9846-4.2.1-3", "RFC9846-4.2.1-8", "RFC9846-4.3.8-10#4", "RFC9846-4.3.8.1-3", "RFC9846-4.3.8.2-5",
+        "RFC9846-9.2-6.1.1", "RFC9846-9.2-6.2.1", "RFC9846-4.2.2-7.2.1#2", "RFC10024-4.2-4", "RFC10024-4.2-6", "RFC10024-4.3-4",
+        "RFC9846-2.1-1", "RFC9846-4.3.1-3#2", "RFC9846-4.3.1-4#1", "RFC9846-4.3.1-4#2", "RFC9846-4.3.1-4#6", "RFC9846-4.3.3-1#3",
+        "RFC9846-4.5.1.2-2.2.1#1", "RFC9846-4.5.1.2-2.2.1#3", "RFC9846-6-5#2", "RFC9846-6.2-2#3", "RFC9846-6.2-2#4",
+        "RFC9846-7.4.2-4#2", "RFC9846-9.2-5", "RFC9846-9.2-7")]
     public void RefusesTheHellosItMust()
     {
         Platform.RequireLinuxX64();
@@ -349,7 +354,9 @@ public sealed class TlsServerRulesTests
     /// plaintext alert or change_cipher_spec. Each is our alert, sealed under our current key.
     /// </summary>
     [Fact]
-    [Requirement("RFC9846-4.5.3-2#1", "RFC9846-4.7.3-1#1", "RFC9846-4.2.2-3", "RFC9846-4.7.3-3.2.1", "RFC9846-5.1-3.2.1#2")]
+    [Requirement("RFC9846-4.5.3-2#1", "RFC9846-4.7.3-1#1", "RFC9846-4.2.2-3", "RFC9846-4.7.3-3.2.1", "RFC9846-5.1-3.2.1#2",
+        "RFC9846-4-3#2", "RFC9846-5-3#2", "RFC9846-5-3#3", "RFC9846-5.1-3.2.1#3", "RFC9846-5.1-5#1", "RFC9846-5.1-5#2",
+        "RFC9846-6-4#1")]
     public void RefusesWhatTheStateMachineMayNotTake()
     {
         Platform.RequireLinuxX64();
@@ -402,15 +409,16 @@ public sealed class TlsServerRulesTests
     /// ClientHello, application data in the clear, a type no document defines - refused at its
     /// first octet, before the length its header announces (an HTTP request sent in the clear to
     /// an HTTPS port, whose "GET /" reads as 8,239 octets, learns it at once) - an empty
-    /// handshake record (unexpected_message, 5.1); a plaintext record over 2^14 octets
-    /// (record_overflow); an alert record of other than two octets (decode_error: one alert to a
-    /// record); two ClientHellos in one record (the first changes the read key: 5.1); and, once
+    /// handshake record, an empty alert record (unexpected_message, 5.1 and 5.4: a record of
+    /// those types without a message); a plaintext record over 2^14 octets (record_overflow); an
+    /// alert record of three octets (decode_error: one alert to a record); two ClientHellos in one record (the first changes the read key: 5.1); and, once
     /// the first hello is in, change_cipher_spec of another value or length, or more than 32
     /// dropped in a row (unexpected_message; Appendix E.4 and the engine's flood bound). The
     /// alerts before keys go out in the clear.
     /// </summary>
     [Fact]
-    [Requirement("RFC9846-5.1-4", "RFC9846-5.1-5#3", "RFC9846-5.1-8.6.1#2", "RFC9846-5.1-10", "RFC9846-E.4-3")]
+    [Requirement("RFC9846-5.1-4", "RFC9846-5.1-5#3", "RFC9846-5.1-8.6.1#2", "RFC9846-5.1-10", "RFC9846-E.4-3", "RFC8449-4-p8#1",
+        "RFC9846-5-3#2", "RFC9846-5-3#3", "RFC9846-5-4#2", "RFC9846-5.1-3.2.1#3")]
     public void RefusesTheRecordsItMust()
     {
         Platform.RequireLinuxX64();
@@ -424,6 +432,7 @@ public sealed class TlsServerRulesTests
             ("an empty handshake record", _ => TlsTestClient.Plain(22, []), 10),
             ("2^14 + 1 octets in the clear", _ => TlsTestClient.Plain(22, new byte[16385]), 22),
             ("an alert of three octets", _ => TlsTestClient.Plain(21, [2, 40, 0]), 50),
+            ("an empty alert record", _ => TlsTestClient.Plain(21, []), 10),
             ("two hellos in one record", c => { byte[] h = c.Hello(); return TlsTestClient.Plain(22, [.. h[5..], .. h[5..]]); }, 10),
         };
         foreach ((string what, Func<TlsTestClient, byte[]> make, uint alert) in start)
@@ -468,10 +477,13 @@ public sealed class TlsServerRulesTests
     /// nothing sent; close_notify before the handshake completes is a failure too (alert 0,
     /// the peer's); after it, close_notify closes the peer's side (EVENT_CLOSED), what follows
     /// is ignored (6.1), and we may still send until our own close_notify; user_canceled is a
-    /// warning (taken, nothing reported). After a failure every call answers it again.
+    /// warning (taken, nothing reported). An error alert at warning level (6.2's alerts are
+    /// errors whatever the level) and an alert no document defines, fatal or warning, fail the
+    /// connection as the peer's. After a failure every call answers it again.
     /// </summary>
     [Fact]
-    [Requirement("RFC9846-6.1-2.2.1#1", "RFC9846-6.1-2.4.1#2", "RFC9846-6.1-3")]
+    [Requirement("RFC9846-6.1-2.2.1#1", "RFC9846-6.1-2.4.1#2", "RFC9846-6.1-3", "RFC9846-6-2", "RFC9846-6-3#1", "RFC9846-6-3#2",
+        "RFC9846-6.2-1", "RFC9846-6.2-2#5", "RFC9846-6-4#2", "RFC9846-6-4#3")]
     public void TakesThePeersAlerts()
     {
         Platform.RequireLinuxX64();
@@ -519,6 +531,28 @@ public sealed class TlsServerRulesTests
             c3.Take(s3.TakeOutput());
             Assert.Equal([7, 8, 9], c3.Data.Single());
             Assert.Equal(((byte)1, (byte)0), c3.Alerts.Single());                  // close_notify, warning
+        }
+
+        // (M2 step 6) error alerts whatever their level (6: 6.2's alerts are errors when received
+        // at warning level too) and alerts no document defines (6: unknown types are errors)
+        foreach ((string what, byte level, byte alert) in new (string, byte, byte)[]
+        {
+            ("handshake_failure at warning level", 1, 40),
+            ("decrypt_error at warning level", 1, 51),
+            ("an unknown alert, fatal", 2, 200),
+            ("an unknown alert at warning level", 1, 201),
+        })
+        {
+            (TlsServerHarness s4, TlsTestClient c4) = Connected();
+            using (s4)
+            using (c4)
+            {
+                TlsServerHarness.Received r = s4.Receive(c4.Seal(21, [level, alert]));
+                Assert.True(r.Answer == -1 && r.Event.Kind == TlsEngine.EventFailed && r.Event.Alert == alert && r.Event.Flags == TlsEngine.EventPeer,
+                    $"{what}: answer {r.Answer}, event {r.Event.Kind}, alert {r.Event.Alert}, flags {r.Event.Flags}");
+                Assert.Empty(s4.TakeOutput());                                     // the peer's failure: nothing of ours
+                Assert.Equal(-1, s4.Send([1]));
+            }
         }
     }
 
@@ -646,6 +680,7 @@ public sealed class TlsServerRulesTests
     /// close twice; memory under the configuration's (server_init refuses).
     /// </summary>
     [Fact]
+    [Requirement("RFC9846-2-17")]
     public unsafe void RefusesTheCallsItMust()
     {
         Platform.RequireLinuxX64();
