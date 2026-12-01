@@ -228,6 +228,27 @@ LIB_B=/path/to/before ROUNDS=5 benchmarks/tls.sh 10   # the A/B: the tree agains
 
 ## Results
 
+**2026-12-02: the PEM reader vectorized (6b's lever).** `rivals/pem_read/*` (new): a block
+decoded from its text - the bundle's first certificate as the bundle holds it, and the tls
+suite's RSA-2048 key (`BENCH_TLS_DIR`'s rsa2048.key: PKCS #8 in 64-character lines). Ours
+`httpasm_pem_read` into a 16 KiB room (the label found, every character checked, then decoded,
+in constant time); OpenSSL `PEM_read_bio` over a memory BIO, its name, header and data freed.
+41 rounds; the A/B against the commit before (ebe7a351) over three processes, unanimous.
+
+| Case | ours (best) | v1 | OpenSSL 3.5.9 | OpenSSL 3.0.13 | | the commit before |
+|---|---:|---:|---:|---:|---|---|
+| a certificate (the bundle's first) | 3.78 us | 41.2 us | 17.9 us | 22.2 us | 5.0x 3.5.9, 5.2x 3.0.13 | 11.1-13.9x |
+| an RSA-2048 private key (PKCS #8) | 2.07 us | 24.3 us | 10.4 us | 13.6 us | 5.1x, 5.6x | 12.3-13.0x |
+| the system bundle into a trust store (120 certificates) | 1.48 ms | 5.36 ms | 7.45 ms | 32.9 ms | 5.4x, 21.7x | 3.56-3.74x |
+
+v2 takes sixteen characters a step while they are all base64 or whitespace - their classes by
+signed range compares, every character's six bits at once by the high nibble's offsets, the
+base64 ones compacted by pshufb with indexes read at the step's (public) mask, sixteen values to
+twelve octets by pmaddubsw and pmaddwd - and leaves a step holding anything else, and the last
+fifteen characters, to v1. v1 and the writer are unchanged (the A/B: no difference). The trust
+store's load (5.67 ms on 2026-12-01) was three-quarters PEM; now its largest part is the anchors'
+RSA keys' preparation (about 0.8 ms), and a search is unchanged (5.4x 3.5.9 in this run).
+
 **2026-12-01: trust stores (M3 step 6b).** `rivals/trust_store_load` and `rivals/trust_store_find`
 (new), 41 rounds, over the machine's bundle (`BENCH_TRUST_BUNDLE`, bench.sh's default
 /etc/ssl/certs/ca-certificates.crt: 120 certificates here). The load: ours

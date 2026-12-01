@@ -5117,6 +5117,109 @@ static void ts_add(void)
     add("trust_store_find", find_label, ts_name, ts_name_length, bench_trust_store_find, openssl ? ts_find_rivals : NULL, openssl ? 1 : 0);
 }
 
+/* ---- PEM reading (M3 step 6b's lever: the reader at v2): a block decoded from its text - a
+ * certificate's (the system bundle's first: its PEM as the bundle holds it, the shape every
+ * anchor of a trust store load has) and a 2048-bit RSA key's (BENCH_TLS_DIR's rsa2048.key, the
+ * key the tls suite's server loads: PKCS #8 from openssl genpkey, about 1,700 characters in
+ * 64-character lines). Ours: httpasm_pem_read into a 16 KiB room (the label found, every character
+ * checked, then decoded, in constant time); OpenSSL: PEM_read_bio over a memory BIO (its name,
+ * header and data allocated, then freed: the same octets out). */
+
+static uint8_t *pr_cert, *pr_key;                       /* the two texts */
+static size_t pr_cert_length, pr_key_length;
+
+typedef int (*openssl_pem_read_bio_fn)(void *bio, char **name, char **header, unsigned char **data, long *length);
+typedef void (*openssl_crypto_free_fn)(void *p, const char *file, int line);
+static openssl_pem_read_bio_fn openssl_pr_read;
+static openssl_crypto_free_fn openssl_pr_free;
+static openssl_bio_mem_fn openssl_pr_bio_mem;
+static openssl_bio_free_fn openssl_pr_bio_free;
+
+/* bench_pem_read: see bench.h. A block that does not read aborts the run. */
+void bench_pem_read(const bench_build *b, const bench_case *c, long calls)
+{
+    static uint8_t der[16384];
+    httpasm_pem block;
+    int r = 0;
+    for (long i = 0; i < calls; i++)
+        r |= b->api.httpasm_pem_read(&block, c->data, c->length, der, sizeof der);
+    if (r != 0) {
+        fprintf(stderr, "bench: rivals: the PEM case \"%s\" does not read in this build\n", c->input);
+        abort();
+    }
+    bench_sink = block.der_length;
+}
+
+/* openssl_pem_read: PEM_read_bio over a memory BIO of the case's text `calls` times, the three
+ * buffers it allocates freed (OPENSSL_free: CRYPTO_free). */
+static void openssl_pem_read(const bench_build *b, const bench_case *c, long calls)
+{
+    (void)b;
+    long length = 0;
+    for (long i = 0; i < calls; i++) {
+        void *bio = openssl_pr_bio_mem(c->data, (int)c->length);
+        char *name = NULL, *header = NULL;
+        unsigned char *data = NULL;
+        if (openssl_pr_read(bio, &name, &header, &data, &length) != 1) {
+            fprintf(stderr, "bench: rivals: OpenSSL does not read the PEM case \"%s\"\n", c->input);
+            abort();
+        }
+        openssl_pr_free(name, "", 0);
+        openssl_pr_free(header, "", 0);
+        openssl_pr_free(data, "", 0);
+        openssl_pr_bio_free(bio);
+    }
+    bench_sink = (size_t)length;
+}
+
+static bench_rival pr_rivals[] = { { openssl_name, openssl_pem_read } };
+
+/* pr_text: the first PEM block of a file (its BEGIN line to its END line's end), in a fresh
+ * buffer. Returns its length, or 0 when the file or a block is not there. */
+static size_t pr_text(const char *path, uint8_t **out)
+{
+    FILE *f = path != NULL ? fopen(path, "rb") : NULL;
+    if (f == NULL)
+        return 0;
+    static char text[1 << 16];
+    size_t n = fread(text, 1, sizeof text - 1, f);
+    fclose(f);
+    text[n] = 0;
+    char *begin = strstr(text, "-----BEGIN "), *end = begin != NULL ? strstr(begin, "-----END ") : NULL;
+    char *stop = end != NULL ? strchr(end + 9, '\n') : NULL;
+    if (stop == NULL)
+        return 0;
+    size_t length = (size_t)(stop + 1 - begin);
+    *out = malloc(length);
+    if (*out == NULL)
+        return 0;
+    memcpy(*out, begin, length);
+    return length;
+}
+
+/* pr_add: the PEM reading cases (the bundle's first certificate, the tls suite's RSA key), OpenSSL
+ * beside each when it loads. */
+static void pr_add(void)
+{
+    void *crypto = openssl_load_sha1() == 0 ? dlopen("libcrypto.so.3", RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD) : NULL;
+    if (crypto != NULL) {
+        openssl_pr_read = (openssl_pem_read_bio_fn)dlsym(crypto, "PEM_read_bio");
+        openssl_pr_free = (openssl_crypto_free_fn)dlsym(crypto, "CRYPTO_free");
+        openssl_pr_bio_mem = (openssl_bio_mem_fn)dlsym(crypto, "BIO_new_mem_buf");
+        openssl_pr_bio_free = (openssl_bio_free_fn)dlsym(crypto, "BIO_free");
+    }
+    int openssl = openssl_pr_read != NULL && openssl_pr_free != NULL && openssl_pr_bio_mem != NULL && openssl_pr_bio_free != NULL;
+    pr_cert_length = pr_text(getenv("BENCH_TRUST_BUNDLE"), &pr_cert);
+    char key[1024];
+    const char *tls = getenv("BENCH_TLS_DIR");
+    snprintf(key, sizeof key, "%s/rsa2048.key", tls != NULL ? tls : ".");
+    pr_key_length = pr_text(tls != NULL ? key : NULL, &pr_key);
+    if (pr_cert_length != 0)
+        add("pem_read", "a certificate (the bundle's first)", pr_cert, pr_cert_length, bench_pem_read, openssl ? pr_rivals : NULL, openssl ? 1 : 0);
+    if (pr_key_length != 0)
+        add("pem_read", "an RSA-2048 private key (PKCS #8)", pr_key, pr_key_length, bench_pem_read, openssl ? pr_rivals : NULL, openssl ? 1 : 0);
+}
+
 /* add: registers one rivals case. name, input, data, length: as bench_case's (the octets are the
  * length); run: HttpAsm's batch; rivals, count: the rivals beside it. */
 static void add(const char *name, const char *input, const void *data, size_t length, bench_batch run, const bench_rival *rivals,
@@ -5215,6 +5318,7 @@ void bench_suite_rivals(void)
     p12_add();                              /* M3 step 5: .pfx files, the KDF, an encrypted key */
     cs_add();                               /* M3 step 6a: a certificate's signature under each algorithm */
     ts_add();                               /* M3 step 6b: the system bundle into a store, and a search of it */
+    pr_add();                               /* the PEM reader (v2: sixteen characters a step) */
     int pbkdf2 = openssl_load_pbkdf2() == 0;
     add("pbkdf2_hmac_sha256", "2048 iterations, 32 octets", sha, 32, bench_pbkdf2_sha256, pbkdf2 ? pbkdf2_sha256_rivals : NULL, pbkdf2 ? 1 : 0);
     add("pbkdf2_hmac_sha1", "2048 iterations, 32 octets", sha, 32, bench_pbkdf2_sha1, pbkdf2 ? pbkdf2_sha1_rivals : NULL, pbkdf2 ? 1 : 0);

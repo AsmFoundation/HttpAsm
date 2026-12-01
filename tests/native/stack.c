@@ -43,6 +43,10 @@
  * over the guard (the sentinel changed, no fault): the check can tell a clash from a fault.
  * The children that fault leave with _exit from the handler (their marks of the coverage build are
  * not needed: the same code runs in the parent's measured calls).
+ * And what a call leaves on its stack: the PEM reader's v2 (asn1/pem.asm) stages a key's six-bit
+ * values in its frame and wipes them before it returns; run on a painted stack at v1 and the best
+ * tier, httpasm_pem_read of the RSA key's PEM must leave no eight of the key's values in a row
+ * (a control that leaves 32 of them in its frame must be seen).
  * Usage: stack
  * Exit status: 0 when every check holds; 1 when one fails (printed); 2 on a setup error.
  * Build: tests/native/build.sh.
@@ -2334,6 +2338,126 @@ static int prepare(void)
     return prepare_tls_resume();
 }
 
+/* ---- what a call leaves on its stack ----
+ * asn1/pem.asm's v2 stages a block's six-bit values in its frame (PF_STAGE: up to 31 of them,
+ * each sixteen turned into twelve octets) and wipes the stage before it returns, on every way
+ * out: a private key's base64 text is the key. Run on a painted stack, httpasm_pem_read of the
+ * RSA key's PEM must leave no eight consecutive values of the key's text anywhere in the stack it
+ * used, at v1 (whose values stay in registers) and at the best tier. A control that copies 32
+ * of the values into a frame of its own and returns must be seen, or a clean run proves nothing. */
+static uint8_t residue_values[4096];        /* the six-bit values of key_rsa_pem's base64 characters, in order */
+static size_t residue_count;
+static uint8_t residue_der[2048];
+
+/* run_pem_read_key: the call under test - httpasm_pem_read of the RSA key's PEM text into a static
+ * buffer (the octets the caller wipes are not the stack's business). */
+static void run_pem_read_key(void)
+{
+    httpasm_pem block;
+    result = httpasm_pem_read(&block, (const uint8_t *)key_rsa_pem, key_rsa_pem_n, residue_der, sizeof residue_der);
+    out_n = 0;
+}
+
+/* residue_control: what a reader that kept its stage would leave - 32 of the key's values copied
+ * into a frame of its own (volatile, so the copy is made), then a return. */
+static void residue_control(void)
+{
+    volatile uint8_t staged[32];
+    for (size_t i = 0; i < sizeof staged; i++)
+        staged[i] = residue_values[100 + i];
+    result = staged[0];
+    out_n = 0;
+}
+
+/* residue_values_of: residue_values from key_rsa_pem: its base64 characters' values between the
+ * BEGIN line and the END line (line breaks and pads left out). Returns their count. */
+static size_t residue_values_of(void)
+{
+    static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const char *p = memchr(key_rsa_pem, '\n', key_rsa_pem_n), *end = key_rsa_pem + key_rsa_pem_n;
+    size_t count = 0;
+    for (p = p != NULL ? p + 1 : end; p < end && *p != '-' && count < sizeof residue_values; p++) {
+        const char *v = *p != 0 ? strchr(alphabet, *p) : NULL;
+        if (v != NULL)
+            residue_values[count++] = (uint8_t)(v - alphabet);
+    }
+    return count;
+}
+
+/* residue_found: runs the current call on a painted DEEP-octet stack and looks through the octets
+ * from the lowest it changed to the top for eight consecutive values of residue_values (any
+ * eight in a row: 2^-48 a place by chance, and frames hold addresses and small integers, not
+ * runs of six-bit values). *at: the offset below the top where they were. Returns 1 when found,
+ * 0 when not, -1 on a setup error (printed). */
+static int residue_found(size_t *at)
+{
+    uint8_t *stack = mmap(NULL, DEEP, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (stack == MAP_FAILED) {
+        perror("stack: mmap");
+        return -1;
+    }
+    memset(stack, PAINT, DEEP);
+    int found = -1;
+    if (run_on(stack, DEEP) == 0) {
+        size_t low = 0;
+        while (low < DEEP && stack[low] == PAINT)
+            low++;
+        found = 0;
+        for (size_t i = low; i + 8 <= DEEP && !found; i++) {
+            if (stack[i] >= 64)
+                continue;                   /* (no value starts there) */
+            for (size_t k = 0; k + 8 <= residue_count; k++) {
+                if (memcmp(stack + i, residue_values + k, 8) == 0) {
+                    found = 1;
+                    *at = DEEP - i;
+                    break;
+                }
+            }
+        }
+    }
+    munmap(stack, DEEP);
+    return found;
+}
+
+/* residue_check: the control, then httpasm_pem_read at each tier (see above). Returns 0 when the
+ * control was seen and no tier left a value; 1 otherwise (printed); 2 on a setup error. */
+static int residue_check(const uint64_t *caps, const char *const *names, int count)
+{
+    residue_count = residue_values_of();
+    if (residue_count < 200) {
+        fprintf(stderr, "stack: the RSA key's PEM text holds %zu base64 characters\n", residue_count);
+        return 2;
+    }
+    size_t at = 0;
+    current = residue_control;
+    int found = residue_found(&at);
+    if (found < 0)
+        return 2;
+    if (!found) {
+        fprintf(stderr, "stack: the residue control's 32 values were not seen: the check sees nothing\n");
+        return 1;
+    }
+    printf("stack: the residue control (32 of the key's values left in a frame) was seen %zu octets below the top\n", at);
+    for (int t = 0; t < count; t++) {
+        httpasm_cpu_limit(caps[t]);
+        current = run_pem_read_key;
+        found = residue_found(&at);
+        if (found < 0)
+            return 2;
+        if (result != 0 || found) {
+            fprintf(stderr, "stack: httpasm_pem_read of the RSA key at %s: %ld, %s\n", names[t], result,
+                    found ? "the key's values left on its stack" : "the key did not read");
+            if (found)
+                fprintf(stderr, "stack: (eight of them in a row %zu octets below the top)\n", at);
+            return 1;
+        }
+        printf("stack: httpasm_pem_read of an RSA key's PEM at %-4s: none of its %zu values left on the stack\n", names[t],
+               residue_count);
+    }
+    httpasm_cpu_limit(HTTPASM_CPU_ALL);
+    return 0;
+}
+
 int main(void)
 {
     static const struct {
@@ -2377,5 +2501,9 @@ int main(void)
     }
     httpasm_cpu_limit(HTTPASM_CPU_ALL);
     printf("stack: %d sized runs, every one as required\n", checks);
-    return 0;
+
+    /* What the PEM reader leaves (prepare made key_rsa_pem; the tiers' caps and names in order). */
+    const uint64_t residue_caps[2] = { tiers[0].cap, tiers[1].cap };
+    const char *const residue_names[2] = { tiers[0].name, tiers[1].name };
+    return residue_check(residue_caps, residue_names, 2);
 }

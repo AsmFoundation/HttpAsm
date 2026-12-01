@@ -1858,7 +1858,9 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
      differential against .NET's PemEncoding over 12,000 texts (6,655 blocks read alike; the
      differences all triaged: unpadded quanta and VT/FF whitespace, which RFC 7468 allows and
      .NET does not, and a sixth hyphen-minus after an END line, which .NET does not look at),
-     and `tests/fuzz/pem.c` (against a C model with a table-driven base64).
+     and `tests/fuzz/pem.c` (against a C model with a table-driven base64). Since 2026-12-02
+     the reader has a vector version too (v2, SSSE3: sixteen characters a step, 11-14x v1; see
+     M3 step 6b's lever).
    - **Private keys** (2026-11-28), `asn1/keys.asm`: `httpasm_private_key_load` takes PEM or
      DER, PKCS#8 (v1 and v2), PKCS#1 and SEC1, BER throughout (RFC 5958 2's MUST): RSA of two
      primes (rsaEncryption, and id-RSASSA-PSS unbound or bound to SHA-256/384/512 with MGF1 over
@@ -3979,6 +3981,43 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
         then decoded, by the constant-time base64 decoder at about 80-150 MB/s): the next lever is
         that decoder vectorized; a search is mostly the issuer name's canonical form (1.2 us of
         it, where OpenSSL's decode makes its canonical encoding).
+      - **6b's lever: the PEM reader vectorized** (done 2026-12-02). `asn1/pem.asm`'s two passes
+        over the base64 text have a second version, v2 (SSSE3, POPCNT), picked once per call:
+        sixteen characters a step while every one is base64 or whitespace, their classes by
+        signed compares of the ranges (two 16-bit masks: the layout, public by design). Pass 1
+        counts the base64 ones (popcnt) and keeps the last one's offset, whose six bits the pad
+        bits' check needs (taken once, by v1's PEM_CLASS). Pass 2 takes every character's six
+        bits at once (Mula and Lemire's offsets by the high nibble, '/' moved to an index of its
+        own), moves each half's base64 values to its start by pshufb with indexes from a table
+        read at the half's mask (256 rows of 8: an address from the public layout, never from a
+        value), stages them in order in the frame, and turns every sixteen staged values into
+        twelve octets (pmaddubsw, pmaddwd, pshufb). A step holding a pad, the END line's "-" or
+        any other octet, and the last fifteen characters, are v1's from the step's start: the
+        counts, the pads' rules and the final quantum stay in one place. The stage (a key's
+        six-bit values) and xmm0-4 are wiped on every way out. *Proven by*
+        `PemTests.JudgesEveryOffsetOfALongBody` (a 200-octet block with damage at every offset -
+        octets outside every class, the octet just past each bound of v2's ranges, a lone "-", a
+        pad before more base64 - refused, and whitespace of each kind there decoded) with the
+        reader's other tests at v1, v2 and v3; `tests/native/tiers`'s new pem_read (2,000 texts
+        of 0 to 3,000 octets in every layout - lines of 1 to 80 characters, LF or CRLF, runs of
+        whitespace anywhere, pads or none, no break before the END line - a quarter of them
+        damaged at the classes' edges, each against the guard page and read with four rooms:
+        every tier's answer, block and octets v1's, the undamaged ones' octets their DER);
+        `tests/native/stack.c`'s new residue check (the RSA key's PEM read on a painted stack at
+        v1 and the best tier: none of its 1,454 six-bit values left in eight in a row; a control
+        that leaves 32 is seen); the constant-time check (v1, v2, v3: no secret reached a branch,
+        an address or a system call); `tests/fuzz/pem.c` (38.4 million inputs in 30 minutes, its
+        model at every tier: no finding; 168 kept as the corpus); mutation testing (16 mutations
+        of the v2 code, all caught - two only once `JudgesPadBitsInAStepTakenWhole` and the
+        in-place damage existed: the last character's value never taken from v2's steps, and the
+        'Z' bound taking '[' to '_' in, which an inserted octet's count refused anyway); and the
+        coverage gate (v2's every block and branch side, the step of whitespace alone once the
+        long-body test inserted a 20-character run). Against OpenSSL's
+        PEM_read_bio (41 rounds): a certificate (the bundle's first) 3.78 us, 5.0x 3.5.9 and 5.2x
+        3.0.13; an RSA-2048 key 2.07 us, 5.1x and 5.6x - 11-14x v1, which is unchanged (the A/B
+        against the commit before, three processes unanimous). The trust store's load of the
+        system bundle follows: 1.48 ms, 5.4x 3.5.9 (it was 1.41x) and 21.7x 3.0.13, 3.6-3.7x the
+        commit before; its largest part is now the anchors' RSA keys' preparation (0.8 ms).
    7. **Revocation.** OCSP (RFC 6960: the response read and verified - the responder's
       authority, CA or delegated, its freshness, a nonce: RFC 9654; RFC 9919's profile), stapled
       or fetched; CRLs, supplied or fetched (their scope, freshness, delta CRLs; RFC 10007's

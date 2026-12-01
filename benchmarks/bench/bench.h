@@ -153,7 +153,8 @@
     X(httpasm_trust_store_init)     \
     X(httpasm_trust_store_add_pem)  \
     X(httpasm_trust_store_query)    \
-    X(httpasm_trust_store_next)
+    X(httpasm_trust_store_next)     \
+    X(httpasm_pem_read)
 
 #define BENCH_API_FIELD(name) __typeof__(&name) name;
 
@@ -384,6 +385,10 @@ void bench_trust_store_load(const bench_build *b, const bench_case *c, long call
 /* bench_trust_store_find (M3 step 6b): a search of a store holding the bundle for one root's
  * subject - httpasm_trust_store_query and _next to the end - `calls` times (suite_rivals.c). */
 void bench_trust_store_find(const bench_build *b, const bench_case *c, long calls);
+
+/* bench_pem_read: httpasm_pem_read of the case's text into a room of 16 KiB (the label found, every
+ * character checked, then decoded), `calls` times (suite_rivals.c). */
+void bench_pem_read(const bench_build *b, const bench_case *c, long calls);
 
 /* bench_hkdf_expand: httpasm_hkdf_sha256_expand of the case's length (its data is the info),
  * from a fixed 32-octet PRK, `calls` times: TLS 1.3's key schedule is made of such calls

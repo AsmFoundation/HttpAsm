@@ -22,6 +22,15 @@ public sealed unsafe class PemTests(ITestOutputHelper output)
     /// <param name="End">The block's end (on 0).</param>
     private readonly record struct Decoded(int Status, string Label, byte[] Der, long DerLength, long End);
 
+    /// <summary>
+    /// Twenty whitespace characters of the kinds RFC 7468's lax base64 allows (SP, HT, CR, LF, VT,
+    /// FF). Inserted at each offset of a long body, about five offsets in sixteen place a whole
+    /// sixteen-character step inside it - a step of whitespace alone, which v2 takes whole while
+    /// counting no character and keeping the last base64 character's offset it had (the coverage
+    /// report showed that branch never taken without it).
+    /// </summary>
+    private const string WhitespaceRun = " \t\r\n\v\f \t\r\n\v\f \t\r\n\v\f  ";
+
     /// <summary>Reads the first block of a text placed at the end of a page before a guard page
     /// (larger texts: native memory), into a buffer of the given room (default: plenty).</summary>
     /// <param name="text">The PEM text.</param>
@@ -271,6 +280,116 @@ public sealed unsafe class PemTests(ITestOutputHelper output)
 
             return o.Append('\n').ToString();
         }
+    }
+
+    /// <summary>
+    /// Every offset of a long body, for the reader's sixteen-character steps (v2 checks and decodes
+    /// sixteen characters a step while they are base64 and whitespace, the rest scalar): a 200-octet
+    /// block in the strict form (lines of 64) with damage inserted at each offset of its base64 -
+    /// a character neither base64 nor whitespace ('*', NUL, 0x80, 0xFF), a lone '-', a pad before
+    /// more base64 - is refused (-1) wherever the damage falls in a step; with whitespace inserted
+    /// there instead (SP, HT, CR LF, VT FF, and <see cref="WhitespaceRun"/>, which at some offsets
+    /// fills a whole step: v2 counts no character there) it decodes to the octets. The damage includes the
+    /// octet just outside each range v2's classes compare against (':' past '9', '@' before 'A',
+    /// '[' past 'Z', '`' before 'a', '{' past 'z', ',' past '+', '.' before '/', 0x08 before HT,
+    /// 0x0E past CR, 0x1F and '!' around SP, DEL): a bound off by one takes its neighbour into a
+    /// class, and only such an octet inside a step can show it - v1 judges the rest. Each damage
+    /// octet is also put in place of each base64 character, which keeps the count of base64
+    /// characters: inserted, an octet a class took in by mistake would still be refused by the
+    /// count's rules (a mutation of the 'Z' bound, which took '[' to '_' for base64, survived the
+    /// inserted damage alone).
+    /// </summary>
+    [Fact]
+    [Requirement("RFC7468-2-p4#1", "RFC7468-2-p1#3")]
+    public void JudgesEveryOffsetOfALongBody()
+    {
+        Platform.RequireLinuxX64();
+        var random = new Random(4648);
+        byte[] data = new byte[200];
+        random.NextBytes(data);
+        string strict = new(PemEncoding.Write("TEST", data));
+        int first = strict.IndexOf('\n') + 1, last = strict.IndexOf("-----END", StringComparison.Ordinal);
+        var failures = new List<string>();
+        string[] damages = ["*", "\0", "\u0080", "ÿ", "-", "=A", ":", "@", "[", "`", "{", ",", ".", "\b", "\u000e", "\u001f", "!", "\u007f"];
+        for (int at = first; at <= last; at++)
+        {
+            foreach (string damage in damages)
+            {
+                Decoded d = Read(strict[..at] + damage + strict[at..]);
+                if (d.Status != -1)
+                {
+                    failures.Add($"damage {(int)damage[0]:X2} at {at}: {d.Status}");
+                }
+
+                // In place of a base64 character too: the count of base64 characters then stays
+                // what it was, so only the octet's class can refuse the block - an inserted octet
+                // that a class took in by mistake would still be refused, by the count's rules.
+                if (at < last && strict[at] is not '\n' and not '=' && damage.Length == 1)
+                {
+                    d = Read(strict[..at] + damage + strict[(at + 1)..]);
+                    if (d.Status != -1)
+                    {
+                        failures.Add($"damage {(int)damage[0]:X2} in place of {strict[at]} at {at}: {d.Status}");
+                    }
+                }
+            }
+
+            foreach (string space in new[] { " ", "\t", "\r\n", "\v\f", WhitespaceRun })
+            {
+                Decoded d = Read(strict[..at] + space + strict[at..]);
+                if (d.Status != 0 || !d.Der.AsSpan().SequenceEqual(data))
+                {
+                    failures.Add($"whitespace {(int)space[0]:X2} at {at}: {d.Status}");
+                }
+            }
+        }
+
+        Assert.True(failures.Count == 0, $"{failures.Count}: " + string.Join("; ", failures.Take(20)));
+    }
+
+    /// <summary>
+    /// A final quantum's pad bits inside a step the reader takes whole: a block whose base64 text
+    /// ends with two or three characters and no pads, the quantum at every offset of a sixteen-
+    /// character step that holds only base64 and whitespace (sixteen whole-quantum characters
+    /// first, the END line from the next step on), is refused when its last character's pad bits
+    /// are not zero (RFC 4648 3.5 lets a decoder require them zero: otherwise the encoding is
+    /// malleable) and decodes when they are. v2 counts such a step whole and takes the last base64
+    /// character's value from its offset in the step, so the check must still see that value: a
+    /// mutation that left it out (the value never taken from v2's steps) passed every other test.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC7468-2-p4#1")]
+    public void JudgesPadBitsInAStepTakenWhole()
+    {
+        Platform.RequireLinuxX64();
+        const string alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        const string whole = "QUJDREVGR0hJSktM";                  // "ABCDEFGHIJKL": four whole quanta
+        var failures = new List<string>();
+        foreach (int rest in new[] { 2, 3 })
+        {
+            // "QQ" is "A" (a 2-bit tail, then 4 pad bits); "QUI" is "AB" (4 bits, then 2 pad bits):
+            // the last character's value is its data bits, shifted, or'ed with the pad bits
+            int padBits = rest == 2 ? 4 : 2;
+            string head = rest == 2 ? "Q" : "QU";
+            int lastData = rest == 2 ? 16 : 8;
+            byte[] expected = rest == 2 ? "ABCDEFGHIJKLA"u8.ToArray() : "ABCDEFGHIJKLAB"u8.ToArray();
+            for (int at = 0; at <= 16 - rest; at++)
+            {
+                for (int bits = 0; bits < 1 << padBits; bits++)
+                {
+                    string quantum = head + alphabet[lastData | bits];
+                    string body = whole + new string(' ', at) + quantum + new string(' ', 16 - at - rest);
+                    Decoded d = Read("-----BEGIN TEST-----\n" + body + "-----END TEST-----\n");
+                    bool ok = bits == 0 ? d.Status == 0 && d.Der.AsSpan().SequenceEqual(expected) : d.Status == -1;
+                    if (!ok)
+                    {
+                        failures.Add($"{rest} characters at {at}, pad bits {bits}: {d.Status}");
+                    }
+                }
+            }
+        }
+
+        Assert.True(failures.Count == 0, $"{failures.Count}: " + string.Join("; ", failures.Take(20)));
     }
 
     /// <summary>

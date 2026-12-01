@@ -30,6 +30,22 @@
 ; where the base64 text ends is its length. The character's value, its six bits, never steers
 ; anything: it is computed with masks and shifted into the output. The ConstantTime build marks
 ; each class public at its computation (HA_DECLASSIFY), so tests/ct/run.sh checks the rest.
+;
+; Two versions of the base64 text's two passes, picked once per call (HA_CPU_PICK1
+; HTTPASM_CPU_V2):
+;   v1  a character at a time: PEM_CLASS's masks, its six bits shifted into the octets;
+;   v2  (SSSE3, POPCNT) sixteen characters a step while they are all base64 or whitespace:
+;       their classes by signed compares of the ranges (PEM_V2_CLASSES: two masks of sixteen
+;       bits, public by design); pass 1 counts the base64 ones (popcnt) and keeps the last one's
+;       offset (its six bits, the pad bits' check's, are taken once, by PEM_CLASS); pass 2 takes
+;       every character's six bits at once (Wojciech Mula and Daniel Lemire's offsets by the
+;       high nibble, '/' moved to its own index), moves each half's base64 values to its start
+;       by pshufb with pem_r_keep's indexes for the half's mask (a table read at the public
+;       mask, never at a value), stages them in order in the frame, and makes every sixteen
+;       staged values twelve octets (pmaddubsw, pmaddwd, pshufb). A step holding a pad, the END
+;       line's "-" or another character, and the last fifteen characters, are v1's code from the
+;       step's start: the counts, the pads' rules and the final quantum stay in one place. The
+;       stage and the vector registers are wiped before the function returns.
 ; =============================================================================
 default rel
 %include "httpasm_core.inc"
@@ -113,7 +129,90 @@ section .rodata
 pem_begin:      db "-----BEGIN "                ; 11 octets
 pem_end:        db "-----END "                  ; 9 octets
 
+; v2's constants: the ranges' bounds for signed compares, the high nibble's offsets, the
+; multipliers and the octets' order, and the compaction's indexes
+align 16
+pem_r_40:       times 16 db 0x40                ; 'A' - 1
+pem_r_5b:       times 16 db 0x5B                ; 'Z' + 1
+pem_r_60:       times 16 db 0x60                ; 'a' - 1
+pem_r_7b:       times 16 db 0x7B                ; 'z' + 1
+pem_r_2f:       times 16 db 0x2F                ; '0' - 1, and '/'
+pem_r_3a:       times 16 db 0x3A                ; '9' + 1
+pem_r_2b:       times 16 db 0x2B                ; '+'
+pem_r_20:       times 16 db 0x20                ; SP
+pem_r_08:       times 16 db 0x08                ; HT - 1
+pem_r_0e:       times 16 db 0x0E                ; CR + 1
+pem_r_0f:       times 16 db 0x0F                ; a nibble
+pem_r_8s:       times 16 db 8                   ; the high half's first index
+; a character plus pem_r_roll[its high nibble] is its six bits ('/', high nibble 2, moved to 1):
+; 1: '/' 0x2F + 16 = 63; 2: '+' 0x2B + 19 = 62; 3: '0'-'9' + 4 = 52-61; 4-5: 'A'-'Z' - 65 = 0-25;
+; 6-7: 'a'-'z' - 71 = 26-51
+pem_r_roll:     db 0, 16, 19, 4, -65, -65, -71, -71, 0, 0, 0, 0, 0, 0, 0, 0
+pem_r_madd1:    times 8 dw 0x0140               ; pmaddubsw: (a << 6) + b of each pair
+pem_r_madd2:    times 4 dd 0x00011000           ; pmaddwd: (A << 12) + B of each pair
+pem_r_pack:     db 2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -1, -1, -1, -1   ; each dword's octets, big-endian
+; pem_r_keep[m] (8 octets): the indexes 0-7 of m's set bits, in order, then zeros - the
+; characters of an 8-character half that are base64, moved to its start by pshufb
+pem_r_keep:
+%assign pem_m 0
+%rep 256
+    %assign pem_i 0
+    %assign pem_n 0
+    %rep 8
+        %if (pem_m >> pem_i) & 1
+            db pem_i
+            %assign pem_n pem_n + 1
+        %endif
+        %assign pem_i pem_i + 1
+    %endrep
+    %rep 8 - pem_n
+        db 0
+    %endrep
+    %assign pem_m pem_m + 1
+%endrep
+
 section .text
+
+; PEM_V2_CLASSES x (an xmm holding sixteen characters, kept): eax = the mask of its base64
+; characters (bit i for character i), ecx = the mask of its whitespace (SP, HT LF VT FF CR) - by
+; signed compares of the ranges, a character from 0x80 negative and so in none. No branch, no
+; address: the masks are the classes, public by design (the caller declassifies them).
+; Clobbers xmm1-xmm4.
+%macro PEM_V2_CLASSES 1
+    movdqa  xmm1, %1
+    pcmpgtb xmm1, [rel pem_r_40]            ; above 'A' - 1
+    movdqa  xmm2, [rel pem_r_5b]
+    pcmpgtb xmm2, %1                        ; below 'Z' + 1
+    pand    xmm1, xmm2                      ; A-Z
+    movdqa  xmm2, %1
+    pcmpgtb xmm2, [rel pem_r_60]
+    movdqa  xmm3, [rel pem_r_7b]
+    pcmpgtb xmm3, %1
+    pand    xmm2, xmm3                      ; a-z
+    por     xmm1, xmm2
+    movdqa  xmm2, %1
+    pcmpgtb xmm2, [rel pem_r_2f]
+    movdqa  xmm3, [rel pem_r_3a]
+    pcmpgtb xmm3, %1
+    pand    xmm2, xmm3                      ; 0-9
+    por     xmm1, xmm2
+    movdqa  xmm2, %1
+    pcmpeqb xmm2, [rel pem_r_2b]            ; +
+    por     xmm1, xmm2
+    movdqa  xmm2, %1
+    pcmpeqb xmm2, [rel pem_r_2f]            ; /
+    por     xmm1, xmm2
+    pmovmskb eax, xmm1
+    movdqa  xmm2, %1
+    pcmpeqb xmm2, [rel pem_r_20]            ; SP
+    movdqa  xmm3, %1
+    pcmpgtb xmm3, [rel pem_r_08]
+    movdqa  xmm4, [rel pem_r_0e]
+    pcmpgtb xmm4, %1
+    pand    xmm3, xmm4                      ; HT LF VT FF CR
+    por     xmm2, xmm3
+    pmovmskb ecx, xmm2
+%endmacro
 
 ; -----------------------------------------------------------------------------
 ; int httpasm_pem_read(httpasm_pem *block, const uint8_t *text, size_t length, uint8_t *der,
@@ -133,7 +232,8 @@ PF_CAPACITY     equ 0
 PF_LABEL        equ 8                       ; the label's offset in the text
 PF_LABEL_LENGTH equ 16
 PF_BODY         equ 24                      ; the base64 text's offset
-PF_SIZE         equ 40                      ; (6 pushes + 40: rsp 16-aligned)
+PF_STAGE        equ 40                      ; v2's pass 2: the base64 values staged (48 octets)
+PF_SIZE         equ 88                      ; (6 pushes + 88: rsp 16-aligned)
 
 global httpasm_pem_read:function (httpasm_pem_read.end - httpasm_pem_read)
 align 16
@@ -249,6 +349,7 @@ httpasm_pem_read:
     xor     r8d, r8d                        ; base64 characters
     xor     r9d, r9d                        ; pads
     xor     r10d, r10d                      ; the last base64 character's value
+    HA_CPU_PICK1 HTTPASM_CPU_V2, .scan_v2
 .scan:
     cmp     rbp, r14
     jae     .bad                            ; no END line
@@ -376,6 +477,7 @@ httpasm_pem_read:
     xor     r8d, r8d                        ; the bits so far
     xor     r9d, r9d                        ; characters so far in the quantum
     mov     rdi, r15                        ; out
+    HA_CPU_PICK1 HTTPASM_CPU_V2, .decode_v2
 .decode:
     cmp     rsi, rbp
     jae     .decoded
@@ -420,6 +522,16 @@ httpasm_pem_read:
     xor     r10d, r10d
     xor     eax, eax
 .done:
+    ; no secret left behind on any way out: v2's stage (a key's six-bit values) and the vector
+    ; registers (its characters, and their values); v1 leaves them as they were, wiped all the same
+    pxor    xmm0, xmm0
+    pxor    xmm1, xmm1
+    pxor    xmm2, xmm2
+    pxor    xmm3, xmm3
+    pxor    xmm4, xmm4
+    movdqu  [rsp + PF_STAGE], xmm0
+    movdqu  [rsp + PF_STAGE + 16], xmm0
+    movdqu  [rsp + PF_STAGE + 32], xmm0
     add     rsp, PF_SIZE
     pop     r15
     pop     r14
@@ -438,6 +550,118 @@ httpasm_pem_read:
     xor     r10d, r10d
     mov     eax, -1
     jmp     .done
+
+    ; ---- v2's pass 1: sixteen characters a step while every one is base64 or whitespace - the
+    ; base64 ones counted, the last one's offset kept; a step holding anything else (a pad, the
+    ; END line's "-", another character) and the last fifteen characters are v1's scan's, from the
+    ; step's start (rbp), with r10 the last base64 character's six bits so far
+.scan_v2:
+    mov     rbx, -1                         ; the last base64 character's offset (none yet)
+.scan_v2_step:
+    lea     rax, [rbp + 16]
+    cmp     rax, r14
+    ja      .scan_v2_done
+    movdqu  xmm0, [r13 + rbp]
+    PEM_V2_CLASSES xmm0
+    HA_DECLASSIFY rax                       ; (public by design: the text's layout)
+    HA_DECLASSIFY rcx
+    mov     edx, eax
+    or      edx, ecx
+    cmp     edx, 0xFFFF
+    jne     .scan_v2_done                   ; something but base64 and whitespace: v1 judges it
+    popcnt  edx, eax
+    add     r8, rdx
+    test    eax, eax
+    jz      .scan_v2_next                   ; whitespace alone
+    bsr     edx, eax
+    lea     rbx, [rbp + rdx]
+.scan_v2_next:
+    add     rbp, 16
+    jmp     .scan_v2_step
+.scan_v2_done:
+    test    rbx, rbx
+    js      .scan                           ; no base64 character yet: r10 stays 0
+    movzx   esi, byte [r13 + rbx]
+    PEM_CLASS esi                           ; edx: the last one's six bits
+    mov     r10d, edx
+    jmp     .scan
+
+    ; ---- v2's pass 2: sixteen characters a step while the step ends before the END line - each
+    ; character's six bits at once, each half's base64 values moved to its start (pem_r_keep at
+    ; the half's mask: the layout, public) and staged in order; every sixteen staged values make
+    ; twelve octets. Then the staged rest feeds v1's state (whole quanta were written: it starts a
+    ; quantum, r8 and r9 empty) and v1's decode goes on from rsi: the last characters, the pads.
+.decode_v2:
+    xor     ebx, ebx                        ; the values staged
+    lea     r11, [rel pem_r_keep]
+.dv2_step:
+    lea     rax, [rsi + 16]
+    cmp     rax, rbp
+    ja      .dv2_tail
+    movdqu  xmm0, [r13 + rsi]
+    add     rsi, 16
+    PEM_V2_CLASSES xmm0
+    HA_DECLASSIFY rax                       ; (public by design: the text's layout)
+    movdqa  xmm1, xmm0
+    psrld   xmm1, 4
+    pand    xmm1, [rel pem_r_0f]            ; each character's high nibble
+    movdqa  xmm2, xmm0
+    pcmpeqb xmm2, [rel pem_r_2f]
+    paddb   xmm1, xmm2                      ; '/' to index 1
+    movdqa  xmm2, [rel pem_r_roll]
+    pshufb  xmm2, xmm1
+    paddb   xmm0, xmm2                      ; the six bits (whitespace and pads: garbage, left out)
+    movzx   ecx, al
+    movzx   edx, ah
+    movq    xmm1, [r11 + rcx * 8]           ; the low half's base64 indexes
+    movq    xmm2, [r11 + rdx * 8]
+    paddb   xmm2, [rel pem_r_8s]            ; the high half's, past the low half's eight
+    punpcklqdq xmm1, xmm2
+    pshufb  xmm0, xmm1
+    movq    [rsp + PF_STAGE + rbx], xmm0    ; the low half's values, then the high half's after them
+    popcnt  ecx, ecx
+    add     ebx, ecx
+    psrldq  xmm0, 8
+    movq    [rsp + PF_STAGE + rbx], xmm0
+    popcnt  edx, edx
+    add     ebx, edx
+    cmp     ebx, 16
+    jb      .dv2_step
+    movdqu  xmm0, [rsp + PF_STAGE]          ; sixteen values: twelve octets
+    pmaddubsw xmm0, [rel pem_r_madd1]
+    pmaddwd xmm0, [rel pem_r_madd2]
+    pshufb  xmm0, [rel pem_r_pack]
+    movq    [rdi], xmm0
+    psrldq  xmm0, 8
+    movd    [rdi + 8], xmm0
+    add     rdi, 12
+    movdqu  xmm0, [rsp + PF_STAGE + 16]     ; the rest (fewer than sixteen) to the stage's start
+    movdqu  [rsp + PF_STAGE], xmm0
+    sub     ebx, 16
+    jmp     .dv2_step
+.dv2_tail:
+    xor     ecx, ecx
+.dv2_feed:
+    cmp     ecx, ebx
+    jae     .decode
+    movzx   edx, byte [rsp + PF_STAGE + rcx]
+    inc     ecx
+    shl     r8d, 6
+    or      r8d, edx
+    inc     r9d
+    cmp     r9d, 4
+    jne     .dv2_feed
+    mov     eax, r8d
+    shr     eax, 16
+    mov     [rdi], al
+    mov     eax, r8d
+    shr     eax, 8
+    mov     [rdi + 1], al
+    mov     [rdi + 2], r8b
+    add     rdi, 3
+    xor     r8d, r8d
+    xor     r9d, r9d
+    jmp     .dv2_feed
 .end:
 
 ; -----------------------------------------------------------------------------

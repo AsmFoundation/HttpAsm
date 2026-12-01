@@ -1803,6 +1803,157 @@ static int pem_write_tiers(long randoms)
     return 0;
 }
 
+/* pem_layout: der[0..n) (n at most 3,000) as a CERTIFICATE block laid out as PEM files are, in
+ * text. The longest text it makes is about 18,060 octets (4,000 characters, a CRLF after every
+ * four, 12,000 octets of whitespace runs at the most), so a text with one octet inserted still
+ * fits the guarded pages' 20 KiB; the 4-character floor on the width past 200 octets is what
+ * keeps it there.
+ *   text    the output (20 KiB).
+ *   der, n  the octets to encode.
+ *   shape   random bits picking the layout: the base64 lines' width (1 to 80 characters; 4 or
+ *           more past 200 octets, which keeps the text inside the guarded pages), LF or CRLF,
+ *           runs of 1-3 of SP, HT, VT, FF, CR and LF after an eighth of the characters (a
+ *           quarter of the texts: the steps v2 takes whole hold whitespace anywhere), the pads
+ *           written or left out (RFC 7468's figures allow both), the last line's break left
+ *           out a quarter of the time (Figure 2 needs none before the END line), a line break
+ *           after the END line or none (the text then ends at the guard page with "-----").
+ *   body    set to the base64 text's offset (where most damage is aimed).
+ *   end     set to the offset just past the END boundary (httpasm_pem's end).
+ * Returns the text's length. Draws on rng() for the whitespace runs. */
+static size_t pem_layout(uint8_t *text, const uint8_t *der, size_t n, uint64_t shape, size_t *body, size_t *end)
+{
+    static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    static const uint8_t spaces[] = { ' ', '\t', '\v', '\f', '\r', '\n' };
+    static char chars[4000];
+    size_t width = n > 200 ? 4 + shape % 77 : 1 + shape % 80;
+    int crlf = (shape >> 8) & 1, messy = ((shape >> 9) & 3) == 0, pads = (shape >> 11) & 1;
+    int last_break = ((shape >> 12) & 3) != 0, trail = (shape >> 14) & 1;
+    /* the characters first, by RFC 4648 4's table (an oracle apart from the assembly's masks):
+     * each three octets four characters; a last one or two octets two or three, the pad bits zero */
+    size_t count = 0;
+    for (size_t k = 0; k < n; k += 3) {
+        uint32_t v = (uint32_t)der[k] << 16 | (k + 1 < n ? (uint32_t)der[k + 1] << 8 : 0) | (k + 2 < n ? der[k + 2] : 0);
+        size_t m = n - k >= 3 ? 4 : n - k + 1;
+        for (size_t c = 0; c < m; c++)
+            chars[count++] = b64[(v >> (18 - 6 * c)) & 63];
+        for (size_t c = m; pads && c < 4; c++)
+            chars[count++] = '=';
+    }
+    size_t t = (size_t)sprintf((char *)text, "-----BEGIN CERTIFICATE-----%s", crlf ? "\r\n" : "\n");
+    *body = t;
+    size_t column = 0;
+    for (size_t c = 0; c < count; c++) {
+        text[t++] = (uint8_t)chars[c];
+        if (messy && rng() % 8 == 0)
+            for (uint64_t r = 1 + rng() % 3; r > 0; r--)
+                text[t++] = spaces[rng() % sizeof spaces];
+        if (++column == width && c + 1 < count) {
+            if (crlf)
+                text[t++] = '\r';
+            text[t++] = '\n';
+            column = 0;
+        }
+    }
+    if (count > 0 && last_break) {
+        if (crlf)
+            text[t++] = '\r';
+        text[t++] = '\n';
+    }
+    t += (size_t)sprintf((char *)text + t, "-----END CERTIFICATE-----");
+    *end = t;
+    if (trail) {
+        if (crlf)
+            text[t++] = '\r';
+        text[t++] = '\n';
+    }
+    return t;
+}
+
+/* pem_read_tiers (M3 step 6b's lever): PEM's base64 text read by versions (asn1/pem.asm) - v1 a
+ * character at a time, v2 sixteen a step by SSSE3 classes, a pshufb compaction and multiplies,
+ * handing v1 any step holding something else (a pad, the END line's "-", a damaged octet) and
+ * the last fifteen characters - for random DER of 0 to 3,000 octets in every layout pem_layout
+ * makes, a quarter of the texts damaged (an octet replaced or inserted: three times in four
+ * from the base64 text on, else anywhere; half of them octets at the edges of the classes'
+ * signed compares - ':' '@' '[' '`' '{' 0x08 0x0E - or past 0x7F, half any octet), each text
+ * ending against the guard page (v2's 16-octet loads must stay inside the text) and read with
+ * room enough, exactly enough, one octet short and none. Every tier's answer, block (all of its
+ * fields, whatever the answer) and octets must be v1's, nothing written past der_length, der
+ * untouched unless the answer is 0; and an undamaged text must read at v1 to its DER, the label
+ * and the END line's end (or -2 naming n). Returns 0, or 1 at the first difference. */
+static int pem_read_tiers(long randoms)
+{
+    static const uint8_t odd[] = { '=', '-', 0x00, 0x7F, 0x80, 0xFF, '*', '.', ',', '!', ':', '@', '[', '`', '{',
+                                   0x08, 0x0E, 0x1F, 'A', '/', '+', ' ', '\n' };
+    static uint8_t der[3000], text[5 * PAGE], expected[3000 + 16], out[3000 + 16];
+    long checked = 0, texts = 0, damaged = 0;
+    for (long i = 0; i < randoms; i++) {
+        size_t n = (size_t)(rng() % (i % 4 == 0 ? 3001 : 200));
+        for (size_t k = 0; k < n; k++)
+            der[k] = (uint8_t)rng();
+        size_t body, end;
+        size_t t = pem_layout(text, der, n, rng(), &body, &end);
+        int damage = rng() % 4 == 0;
+        if (damage) {
+            size_t at = rng() % 4 ? body + rng() % (t - body) : rng() % t;
+            uint8_t v = rng() % 2 ? odd[rng() % sizeof odd] : (uint8_t)rng();
+            if (rng() % 2) {        /* inserted: the rest moves up one */
+                memmove(text + at + 1, text + at, t - at);
+                t++;
+            }
+            text[at] = v;
+            damaged++;
+        }
+        uint8_t *p = page_end - t;  /* the text's last octet is the page's last */
+        memcpy(p, text, t);
+        texts++;
+        const size_t rooms[] = { n + 16, n, n ? n - 1 : 0, 0 };
+        for (size_t r = 0; r < sizeof rooms / sizeof rooms[0]; r++) {
+            size_t capacity = rooms[r];
+            httpasm_cpu_limit(caps[0]);
+            httpasm_pem a, b;
+            memset(&a, 0x5A, sizeof a);
+            memset(expected, 0xC3, sizeof expected);
+            int ra = httpasm_pem_read(&a, p, t, expected, capacity);
+            if (!damage) {
+                int want = capacity >= n ? 0 : -2;
+                if (ra != want || a.label != p + 11 || a.label_length != 11 || a.der_length != n || a.end != end ||
+                    (ra == 0 && memcmp(expected, der, n) != 0)) {
+                    fprintf(stderr, "httpasm_pem_read at v1 read a %zu-octet text of %zu octets (room %zu) as %d, %zu octets%s\n", t, n,
+                            capacity, ra, a.der_length, ra == 0 && memcmp(expected, der, n) != 0 ? ", not the DER" : "");
+                    dump("text", p, t);
+                    return 1;
+                }
+            }
+            for (size_t k = 1; k < TIERS; k++) {
+                uint64_t features = httpasm_cpu_limit(caps[k]);
+                memset(&b, 0x5A, sizeof b);
+                memset(out, 0xC3, sizeof out);
+                int rb = httpasm_pem_read(&b, p, t, out, capacity);
+                /* der: the octets on 0 and nothing past them; untouched on any other answer */
+                size_t written = ra == 0 ? a.der_length : 0;
+                int c = 0;
+                for (size_t q = written; q < sizeof out; q++)
+                    c |= out[q] != 0xC3;
+                if (rb != ra || memcmp(&a, &b, sizeof a) != 0 || c || memcmp(out, expected, written) != 0) {
+                    fprintf(stderr,
+                            "httpasm_pem_read at %s (features %#llx) differs from v1 on a %zu-octet text (room %zu): answer %d/%d, "
+                            "octets %zu/%zu, end %zu/%zu (%s)\n",
+                            cap_names[k], (unsigned long long)features, t, capacity, rb, ra, b.der_length, a.der_length, b.end, a.end,
+                            c ? "der written where it must not be" : "the answer, the block or the octets");
+                    dump("text", p, t);
+                    return 1;
+                }
+                checked++;
+            }
+        }
+    }
+    printf("httpasm_pem_read: %ld reads of %ld texts (0 to 3,000 octets in every layout, %ld damaged) at tiers above v1, "
+           "every one equal to v1's\n",
+           checked, texts, damaged);
+    return 0;
+}
+
 /* rc2_tiers (M3 step 2): RC2-CBC's decryption by versions (crypto/rc2.asm) - v1's r-mash, which
  * compares every key word with the eight lanes' indices, and v2's, which picks them with pshufb -
  * for random keys of 1 to 128 octets at 1 to 1,024 effective bits and messages of 0 to 40 blocks
@@ -3559,6 +3710,8 @@ int main(int argc, char **argv)
         failed = rc2_tiers(randoms / 100);
     if (!failed)
         failed = pem_write_tiers(randoms / 100);
+    if (!failed)
+        failed = pem_read_tiers(randoms / 100);
     if (!failed)
         failed = gcm_tiers(randoms / 100);
     if (!failed)
