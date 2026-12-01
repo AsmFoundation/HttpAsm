@@ -3519,17 +3519,22 @@ loops:
   - a failed dial rests the member 30 s (`fail_duration`);
   - members are tried for up to 5 s (`try_duration`: a fastrund restart).
   
-  A request is retried only when it provably never left: the connect failed, or a kept-alive
-  connection was found closed before the request went out (the blocking client's documented
-  rule). Never once any of its octets were written.
+  A request is retried on another connection only when it provably never left (the connect
+  failed, or a kept-alive connection was found closed before the request went out: the
+  blocking client's documented rule), or when it is idempotent (RFC 9110 9.2.2) and lost a
+  reused connection before any octet of the answer came (RFC 9112 9.3.1 allows a user agent
+  to retry those: the race of a request and an upstream's idle close). A retry starts no new
+  dial once `try_duration` passed since the first try, as Caddy stops at `lb_try_duration`.
 - **Kept-alive connections close after 5 s idle** (`keepalive_ms`). fastrun's activators count
   open connections to stop an idle application, which is why Caddy's configuration says
   `keepalive 5s`.
 - **Answers are whole in G1.** `max_response` is configurable, with the owner's note: "if we can
-  performantly expand buffer if >8mb surpassed". The input grows by doubling, and past glibc's
-  mmap threshold `realloc` moves pages with `mremap` instead of copying. Its default is 64 MiB,
-  not the 8 MiB first proposed. Streamed answers come with incremental answers in the server
-  API (head now, body later), in a later step.
+  performantly expand buffer if >8mb surpassed". The input grows by doubling; past 1 MiB it
+  moves once into a mapping of its own, which then grows with `mremap` (the kernel moves page
+  tables, not octets) and is given back when the connection idles. glibc's `realloc` does so
+  only above its dynamic mmap threshold, which rises as large blocks are freed, so it could not
+  be counted on. Its default is 64 MiB, not the 8 MiB first proposed. Streamed answers come with
+  incremental answers in the server API (head now, body later), in a later step.
 - **Ends.** A client that closes while its request is upstream leaves a zombie (the server's
   rule): the upstream answer is read and dropped, and the upstream connection stays reusable.
   A stop closes idle upstream connections at once, and the rest with their exchanges.
@@ -3550,23 +3555,73 @@ loops:
   - `-HTTPASM_ERROR_*`: an invalid response;
   - `-ENOMEM`.
 
-*Step G2: the proxy module.*
-- **The API.** `httpasm_proxy_create` takes routes, each an exact host compared without case,
-  bound to an upstream. `httpasm_proxy_handler` is an `httpasm_handler`: it routes by the
-  request's authority and forwards with `httpasm_exchange_send`. A host with no route gets 421.
-- **Forwarding.** The hop-by-hop fields are dropped both ways (RFC 9110 7.6.1). HTTP/2's
-  :authority becomes Host, and its split cookie fields are joined (RFC 9113 8.2.3).
-  X-Forwarded-For, -Proto and -Host replace any the client sent.
-- **New for it:**
-  - `httpasm_exchange_peer` gives the client's address;
-  - a TLS configuration chosen by the peer's address before the handshake, so the gateway
-    can keep Caddy's sysd gate: the VPN's address must show an allowed client certificate,
-    and the LAN never is asked;
-  - a live swap of the handler's context, and of the TLS configuration through the SNI
-    callback, for reloads without dropping a connection (the owner's pick).
-- **More of the gate in this library.** The owner's note asks to "See if any additional
-  developments are befitting HttpAsm library": candidates are allowlists by network, and a
-  client certificate's fingerprint checked against a list.
+*Step G2: the proxy module* (built 2026-12-01, `src/HttpAsm/proxy.asm`; httpasm.h "The proxy"):
+- **The API.** `httpasm_proxy_create(options)` takes routes - an exact host compared without
+  case and without the request's port, or the default route - each bound to an upstream, the
+  access rules, the fingerprints and `certificate_tls`. `httpasm_proxy_handler` is an
+  `httpasm_handler` (its context: the proxy): it routes by the request's authority and forwards
+  with `httpasm_exchange_send`. `httpasm_proxy_update` swaps the whole set live;
+  `httpasm_proxy_destroy` once no server runs it. A host with no route and no default gets 421
+  (Misdirected Request), as does an HTTP/1.0 request that names none; CONNECT gets 501.
+- **Forwarding.** The hop-by-hop fields stay behind both ways (RFC 9110 7.6.1: Connection and
+  the fields it lists, Keep-Alive, Proxy-Connection, TE, Transfer-Encoding, Upgrade, Trailer,
+  Proxy-Authenticate and -Authorization, as Go's httputil); so do the request's own framing
+  (Content-Length, Host, Expect) and its trailers, and the answer's Content-Length and Date,
+  which the server writes itself. HTTP/2's :authority becomes Host, and its split cookie fields
+  are joined, "; " between them (RFC 9113 8.2.3). An absolute-form target goes on as
+  origin-form. X-Forwarded-For, -Proto and -Host replace any the client sent; Early-Data: 1 is
+  added for a request that came in 0-RTT data (RFC 8470 5.1). A HEAD's answer keeps the
+  upstream's Content-Length: the response parser frames it as bodiless without reading the
+  field, so the proxy reads it. Failures: 504 when the upstream timed out, 503 when the server
+  stops or memory ran out, 502 for everything else (refused, reset, too large, invalid, or an
+  answer the client's protocol cannot carry).
+- **Access: more of the gate in this library** (the owner's note: "See if any additional
+  developments are befitting HttpAsm library"). Rules by the client's network, the first that
+  holds it deciding: ALLOW, DENY (403) and CERTIFICATE - served only over TLS with a client
+  certificate whose leaf's SHA-256 is listed (a resumed session's leaf hash counts), 403
+  otherwise. No rule holds the client: served. `httpasm_proxy_tls_select` gives `certificate_tls`
+  (a configuration that asks for a certificate) to the clients a CERTIFICATE rule covers and the
+  server's own to everyone else, so the LAN is never asked. Caddy's sysd gate is two rules: the
+  VPN's address CERTIFICATE, everyone else ALLOW; over :80 the same rules answer the VPN 403.
+- **New in the driver for it:**
+  - `httpasm_exchange_peer`: the client's address, kept from accept4 (which writes it as part
+    of the call: no getpeername);
+  - the server options' `tls_select` (now 88 octets): a connection's TLS configuration chosen
+    by its client's address before its handshake, its memory sized by the chosen one;
+  - `httpasm_exchange_respond` never reads the body of an answer that sends none (HEAD, 1xx,
+    204, 304), and makes no room for it in a deferred one: HEAD's length is its Content-Length.
+- **The live swap.** A table is one block, read-only once published. The proxy keeps the
+  current table, a version, and two reader counts on cache lines of their own. A reader (the
+  handler, tls_select) counts itself under the version's parity and rechecks the version; an
+  update publishes the new table, moves the version with `xchg` (a full barrier), and waits for
+  the old parity's readers only - a handler's time - before releasing the old table. Readers
+  that came later count under the other parity, so load never starves an update. The handler
+  pays two locked instructions; proxy_done reads no table, so a swap never waits for upstreams.
+  The TLS configurations swap through `certificate_tls` and the program's own SNI callback; a
+  replaced configuration must outlive the connections that started under it.
+- **References.** The swap needed one piece the design did not show: an upstream is referenced
+  by its creator, by each table that routes to it, and by each worker's pool, which may still
+  hold its connections. `upstream.refs` keeps the owners in its high half and the pools in its
+  low half, and whoever takes it to zero frees it. A pool of an upstream no owner holds closes
+  its idle connections at the end of its worker's turn and goes once empty.
+  `httpasm_upstream_destroy` now releases the caller's reference: a program may release an
+  upstream as soon as a proxy holds it.
+- **Proven:** `PeerTests` (6) and `ProxyTests` (21) on both backends - routing, 421 and 501,
+  every forwarding rule against a scripted upstream's raw head, the answer's fields, bodies by
+  length and chunked, origin-form targets, HTTP/2 cookies, HEAD over HTTP/1.1 and HTTP/2, the
+  failure statuses, the access rules, the certificate gate over TLS with listed, unlisted and
+  no certificates, an update under load (every answer 200 from the old or the new upstream),
+  refused updates, and a replaced upstream's idle connection closed at once rather than after
+  its 30-second keep-alive; a request past the handler's own room (built on the heap), the
+  Connection field's limit of sixteen options, clients bound to other loopback addresses
+  (X-Forwarded-For's octets of every width, the rules' masks); h2spec's 146 cases with the proxy
+  as the server's handler.
+- **Measured** (`benchmarks/results/2026-12-01-1506-proxy.md`): in CT 104, paired with G1's
+  probe handler over eight rounds, a proxied request on a reused HTTP/2 connection took 107 µs
+  through the proxy module and 108 through the handler (the bar: 106-108); against Caddy, a new
+  connection's first byte 2.27 ms against 2.95-2.99. On requests that never use an upstream, G1
+  and G2 together cost nothing measurable on either backend (`ab.sh`: h1, h1-pipelined,
+  h1-close, h2; io_uring's h1-close checked with the trees swapped).
 
 *Step G3, outside this repository:* the gateway program, an asmproj on the HttpAsm package,
 with these pieces:
@@ -3577,14 +3632,17 @@ with these pieces:
 
 Measured against Caddy per moved name; a name's rollback is its DNS record.
 
-*Gates.* HttpAsm's own gates apply:
-- every tier on both backends;
-- fault sweeps (refused, reset, slow, half-closed, oversized answers);
-- a differential against the blocking client;
-- the proxy's header rules and smuggling cases;
-- h2spec through it;
+*Gates.* HttpAsm's own gates apply (where each stands after G2):
+- every tier on both backends (G2: the suite at v3 on both; the other tiers before the merge);
+- fault sweeps (refused, reset, slow, half-closed, oversized answers: G1's and G2's tests cover
+  refused, reset, slow and oversized; half-closed is open);
+- a differential against the blocking client (open);
+- the proxy's header rules and smuggling cases (the rules: `ProxyTests`; smuggling rests on the
+  server's parser, which refuses conflicting framing before any handler runs, and on the proxy
+  re-framing every body by length; dedicated cases are open);
+- h2spec through it (done: `ProxyTests.PassesH2specThroughTheProxy`);
 - the probe's numbers as the bar on the homelab: a proxied request on a reused connection at or
-  below 106-108 µs on CT 104 (est. target).
+  below 106-108 µs on CT 104 (met: 107 µs through the proxy module, paired with G1's 108).
 
 **After M3, in order:**
 - **M4:** QUIC + HTTP/3 + QPACK (RFC 9000, 9001, 9002, 9114, 9204), and server push, built

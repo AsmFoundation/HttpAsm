@@ -276,7 +276,8 @@ uint32_t httpasm_abi_version(void);
  * 35 httpasm_tls13_ticket_keys, 36 httpasm_tls13_ticket_state, 37 httpasm_tls13_replay (its
  * header), 38 httpasm_tls13_client_options, 39 httpasm_tls_delegation, 40 httpasm_hpke_params,
  * 41 httpasm_hpke_context, 42 httpasm_tls_ech_key, 43 httpasm_tls_ech_config_params,
- * 44 httpasm_upstream_member, 45 httpasm_upstream_options (phase G); 0 for any other value. */
+ * 44 httpasm_upstream_member, 45 httpasm_upstream_options (phase G), 46 httpasm_proxy_route,
+ * 47 httpasm_access_rule, 48 httpasm_proxy_options (phase G2); 0 for any other value. */
 uint32_t httpasm_struct_size(uint32_t which);
 
 /* ------------------------------------------------------------------------------------------
@@ -3089,7 +3090,24 @@ typedef struct httpasm_exchange httpasm_exchange;   /* one request and its respo
  * connection. */
 typedef void (*httpasm_handler)(void *context, httpasm_exchange *exchange);
 
-/* The server's settings (72 octets). A zero field takes its default. */
+/* (Phase G) Chooses the TLS configuration a new connection's handshake starts under, by its
+ * client's address: address is IPv4 in network byte order and port in host byte order, as
+ * httpasm_exchange_peer reports them later. Return a configuration httpasm_tls13_server_config_init
+ * filled, or NULL for the options' tls. Called once per accepted connection, on its worker,
+ * before any octet of it is read, so it must be quick (that worker's other connections wait)
+ * and thread-safe (every worker calls it). The chosen configuration serves the connection as
+ * the options' tls would: its memory sizes the connection's (no fit with the options' tls is
+ * needed), and its own SNI callback may still switch, under that callback's rules. What it is
+ * for: asking only some networks for a client certificate - a configuration with
+ * HTTPASM_TLS_CLIENT_AUTH_REQUEST for the VPN's address, none for the LAN (httpasm_proxy_tls_select
+ * decides it from a proxy's access rules).
+ * Footgun: every configuration returned must outlive the connections that started under it (the
+ * engine reads it live); a program that swaps configurations keeps each replaced one until those
+ * connections closed - simplest, until the server stopped. */
+typedef const httpasm_tls13_server_config *(*httpasm_tls_select_fn)(void *context, uint32_t address,
+                                                                    uint16_t port);
+
+/* The server's settings (88 octets). A zero field takes its default. */
 typedef struct httpasm_server_options {
     httpasm_handler handler;    /* required */
     void *context;              /* passed to the handler */
@@ -3118,6 +3136,11 @@ typedef struct httpasm_server_options {
      * A handshake counts as a request head against idle_timeout_ms (slowloris), and a TLS
      * failure closes the connection after its alert. */
     const httpasm_tls13_server_config *tls;
+    /* (Phase G) A connection's configuration by its client's address (httpasm_tls_select_fn),
+     * asked as each connection is accepted; NULL: tls serves every connection. Only with tls:
+     * create refuses it on a cleartext server (-EINVAL). */
+    httpasm_tls_select_fn tls_select;
+    void *tls_select_context;   /* its first argument */
 } httpasm_server_options;
 
 /* Timeouts. idle_timeout_ms is a window, judged when it ends:
@@ -3155,8 +3178,9 @@ typedef struct httpasm_server_options {
 #define HTTPASM_SERVER_IO_URING     2   /* every worker on its own io_uring */
 #define HTTPASM_SERVER_IO_MIXED     3   /* some workers on io_uring, the others on epoll */
 
-/* A server with these options, not started. NULL on failure, with *error = -EINVAL (no handler),
- * -ENOMEM, or -EMFILE/-ENFILE (no descriptor left for a worker's eventfd); error may be NULL. */
+/* A server with these options, not started. NULL on failure, with *error = -EINVAL (no handler, a
+ * TLS configuration init has not filled, or a tls_select without tls), -ENOMEM, or -EMFILE/-ENFILE
+ * (no descriptor left for a worker's eventfd); error may be NULL. */
 httpasm_server *httpasm_server_create(const httpasm_server_options *options, int *error);
 
 /* Opens every worker's socket and starts its thread. 0, or -errno (EADDRINUSE, ...): on failure
@@ -3197,7 +3221,9 @@ const httpasm_field *httpasm_exchange_trailers(const httpasm_exchange *exchange,
 int httpasm_exchange_defer(httpasm_exchange *exchange);
 
 /* Answers the exchange: status, the caller's fields (the library adds Date, Content-Length or
- * chunked, Connection), and the body (left out for HEAD, 1xx, 204, 304). In the handler, or
+ * chunked, Connection), and the body (left out for HEAD, 1xx, 204, 304 - and then never read, so
+ * body may be NULL; for HEAD, length is still the Content-Length sent: what GET would send, as a
+ * proxy relays an upstream's HEAD answer). In the handler, or
  * after httpasm_exchange_defer from any thread; once. The fields and body are copied before it
  * returns. 0; -HTTPASM_ERROR_* when the status or a field is refused (nothing sent: answer
  * again); -EINVAL when already answered; -ENOMEM. Footgun: a 2xx to CONNECT is refused
@@ -3216,6 +3242,15 @@ int httpasm_exchange_respond(httpasm_exchange *exchange, uint16_t status,
  * too). Footgun: read only - a handler that sends, receives, updates keys or wipes through it
  * breaks the connection's records under the server. */
 const httpasm_tls13_connection *httpasm_exchange_tls(const httpasm_exchange *exchange);
+
+/* (Phase G) The client the exchange's connection came from, as accept saw it: *address its IPv4
+ * address (network byte order), *port its port (host byte order); either pointer may be NULL.
+ * Every request of a connection (each HTTP/2 stream's too) gives the same. Valid for the
+ * exchange's whole life, a deferred one's too. Returns 0, or -EINVAL for a NULL exchange.
+ * Footgun: behind a NAT or another proxy this is that hop's address, not the browser's (the VPN's
+ * gateway, for every VPN client): a decision by address trusts the network that address stands
+ * for. */
+int httpasm_exchange_peer(const httpasm_exchange *exchange, uint32_t *address, uint16_t *port);
 
 /* ------------------------------------------------------------------------------------------
  * The client (Linux): one blocking HTTP/1.1 connection, requests answered in order, in the
@@ -3392,9 +3427,14 @@ typedef struct httpasm_upstream_options {
  * reserved field not known) or -ENOMEM; error may be NULL. */
 httpasm_upstream *httpasm_upstream_create(const httpasm_upstream_options *options, int *error);
 
-/* Frees an upstream. Footgun: only after every server that used it stopped (httpasm_server_stop
- * closes its upstream connections and ends every request still on its way); an upstream freed
- * under a running server is used after it is freed. NULL does nothing. */
+/* Releases the caller's reference to an upstream (create gave one). It is freed once nothing
+ * holds it: no proxy routes to it (a proxy holds its own reference: httpasm_proxy_create and
+ * _update), and no worker of a running server still has requests or connections on it - those
+ * finish as usual, idle connections close at the end of their worker's turn, and the last
+ * worker's release frees it (at the latest when the server stops). So a program may release an
+ * upstream it handed to a proxy at once, or one a live swap replaced. Footgun: do not send to it
+ * after this call (httpasm_exchange_send on a released upstream may use freed memory). NULL does
+ * nothing. */
 void httpasm_upstream_destroy(httpasm_upstream *upstream);
 
 /* The answer to httpasm_exchange_send, on the exchange's own worker. response: the whole
@@ -3432,6 +3472,126 @@ typedef void (*httpasm_upstream_done)(void *context, httpasm_exchange *exchange,
 int httpasm_exchange_send(httpasm_exchange *exchange, httpasm_upstream *upstream,
                           const httpasm_request *request, const uint8_t *body, size_t length,
                           httpasm_upstream_done done, void *context);
+
+/* ------------------------------------------------------------------------------------------
+ * The proxy (phase G2): an httpasm_handler that routes each request by its host to an upstream
+ * and relays the answer, behind a gateway's access rules - by the client's network, and by a
+ * client certificate's fingerprint. Run it as a server's handler (handler httpasm_proxy_handler,
+ * context the proxy); its routes, rules and fingerprints swap live (httpasm_proxy_update), so a
+ * gateway reloads its configuration without dropping a connection. Linux, like the server.
+ *
+ * What a request goes through, in order:
+ *   1. Access: the first rule whose network holds the client's address (httpasm_exchange_peer)
+ *      decides - ALLOW serves it, DENY answers 403, CERTIFICATE serves it only over TLS with a
+ *      client certificate whose leaf's SHA-256 is one of the fingerprints (a resumed session's
+ *      leaf counts), 403 otherwise. No rule holds the address: served.
+ *   2. CONNECT is answered 501 (no tunnels yet).
+ *   3. Routing: the request's authority (Host, or HTTP/2's :authority) without its port, compared
+ *      without case to each route's host; none matches - the default route, or 421 (Misdirected
+ *      Request: RFC 9110 15.5.20) without one. No authority at all (HTTP/1.0): 421.
+ *   4. Forwarding (RFC 9110 7.6): the request goes on as HTTP/1.1 with its method, its target
+ *      (an absolute-form target as origin-form), Host from the authority, its body (decoded) with
+ *      Content-Length, and its end-to-end fields. Left behind: the hop-by-hop fields (Connection
+ *      and every field it lists, Keep-Alive, Proxy-Connection, TE, Transfer-Encoding, Upgrade,
+ *      Trailer, Proxy-Authenticate, Proxy-Authorization), Expect, Content-Length and Host (the
+ *      request's own framing), the request's trailer fields, and any X-Forwarded-For, -Proto or
+ *      -Host the client sent. Added: X-Forwarded-For (the client's address), X-Forwarded-Proto
+ *      ("https" over TLS, else "http"), X-Forwarded-Host (the authority as received), and
+ *      Early-Data: 1 for a request that came in TLS 0-RTT data (RFC 8470 5.1). HTTP/2's cookie
+ *      fields are joined into one, "; " between them (RFC 9113 8.2.3).
+ *   5. The answer: its status, its end-to-end fields (the same hop-by-hop ones left behind, and
+ *      Content-Length and Date, which the server writes itself), its body; a HEAD's answer keeps
+ *      the upstream's Content-Length. An upstream that fails: 504 when it timed out, 503 when the
+ *      server is stopping or out of memory, 502 for everything else (refused, reset, too large,
+ *      invalid) - and 502 too for an answer the client's protocol cannot carry.
+ * ------------------------------------------------------------------------------------------ */
+
+typedef struct httpasm_proxy httpasm_proxy;         /* opaque */
+
+/* What an access rule asks of the clients of its network. */
+typedef enum httpasm_access {
+    HTTPASM_ACCESS_ALLOW = 0,           /* served */
+    HTTPASM_ACCESS_DENY = 1,            /* answered 403 */
+    HTTPASM_ACCESS_CERTIFICATE = 2      /* served only over TLS, with a client certificate whose
+                                           leaf's SHA-256 is one of the options' fingerprints;
+                                           403 otherwise (cleartext included). The certificate is
+                                           only asked for by a TLS configuration with
+                                           HTTPASM_TLS_CLIENT_AUTH_REQUEST: give it to these
+                                           clients with httpasm_proxy_tls_select */
+} httpasm_access;
+
+/* One route (32 octets): requests for a host go to an upstream. */
+typedef struct httpasm_proxy_route {
+    const uint8_t *host;                /* the host (a name - letters, digits, '-', '.', '_' - or an
+                                           IP literal in brackets), compared without case and
+                                           without the request's port; NULL: the default route,
+                                           for every host no other route names (at most one) */
+    uint32_t host_length;               /* 1 to 255; 0 with NULL */
+    uint32_t flags;                     /* zero: none defined yet */
+    httpasm_upstream *upstream;         /* the proxy takes a reference of its own: the caller may
+                                           release its own at once (httpasm_upstream_destroy) */
+    uint64_t reserved;                  /* zero */
+} httpasm_proxy_route;
+
+/* One access rule (16 octets): a network and what its clients must show. */
+typedef struct httpasm_access_rule {
+    uint32_t network;                   /* IPv4, network byte order, with no bit set past the
+                                           prefix (192.168.50.0, not 192.168.50.7, for a /24) */
+    uint32_t prefix;                    /* its prefix length, 0 to 32 (32: one address; 0: all) */
+    httpasm_access access;
+    uint32_t reserved;                  /* zero */
+} httpasm_access_rule;
+
+/* A proxy's settings (56 octets), copied by create and update: the caller's arrays may go when
+ * they return. */
+typedef struct httpasm_proxy_options {
+    const httpasm_proxy_route *routes;  /* the routes: no two name the same host */
+    uint32_t route_count;               /* 1 to 1024 */
+    uint32_t rule_count;                /* 0 to 256 */
+    const httpasm_access_rule *rules;   /* in order: the first whose network holds the client
+                                           decides; NULL with 0 (everyone is served) */
+    const uint8_t *fingerprints;        /* the SHA-256 of each client leaf certificate a
+                                           CERTIFICATE rule accepts, 32 octets each, one after
+                                           the other (sha256 over the certificate's DER) */
+    uint32_t fingerprint_count;         /* 0 to 65536 */
+    uint32_t flags;                     /* zero: none defined yet */
+    const httpasm_tls13_server_config *certificate_tls;  /* what httpasm_proxy_tls_select gives
+                                           the clients a CERTIFICATE rule covers: a configuration
+                                           with HTTPASM_TLS_CLIENT_AUTH_REQUEST (or _REQUIRE),
+                                           kept by pointer - it must outlive every connection that
+                                           started under it, across updates; NULL: none */
+    uint64_t reserved;                  /* zero */
+} httpasm_proxy_options;
+
+/* A proxy with these options. NULL on failure with *error (error may be NULL): -EINVAL for options
+ * it cannot use (no routes or more than 1024, a host empty, longer than 255 octets, holding a port
+ * or an octet a host cannot, two routes for one host, two default routes, a route without an
+ * upstream, a rule with a prefix past 32, an unknown access or network bits past its prefix, more
+ * than 256 rules or 65536 fingerprints, an array missing for its count, a flag or reserved field
+ * set), or -ENOMEM. */
+httpasm_proxy *httpasm_proxy_create(const httpasm_proxy_options *options, int *error);
+
+/* Replaces the proxy's routes, rules, fingerprints and certificate_tls while servers run it: each
+ * request is routed under the old set or the new one, never a mixture; requests already sent go
+ * on to their old upstreams, which the proxy then releases (upstream connections of one nothing
+ * holds any more close as they go idle). Returns once no request reads the old set any more (a
+ * handler's time at most), then 0; -EINVAL as create (the proxy unchanged), or -ENOMEM.
+ * Thread-safe: concurrent updates take turns. */
+int httpasm_proxy_update(httpasm_proxy *proxy, const httpasm_proxy_options *options);
+
+/* Frees the proxy and releases its upstreams. Footgun: only after every server that runs it
+ * stopped (a handler running meanwhile reads freed memory); its answers still on their way end
+ * with the stop. NULL does nothing. */
+void httpasm_proxy_destroy(httpasm_proxy *proxy);
+
+/* The handler: give it to a server with the proxy as its context. */
+void httpasm_proxy_handler(void *context, httpasm_exchange *exchange);
+
+/* An httpasm_tls_select_fn (the server options' tls_select, context the proxy): the options'
+ * certificate_tls for a client a CERTIFICATE rule covers - the first rule whose network holds its
+ * address - and NULL (the server's own configuration) for every other client. So only those
+ * clients are asked for a certificate: a LAN browser never sees the request. */
+const httpasm_tls13_server_config *httpasm_proxy_tls_select(void *context, uint32_t address, uint16_t port);
 
 #ifdef __cplusplus
 }

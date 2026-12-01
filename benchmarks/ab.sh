@@ -19,6 +19,9 @@
 #   h1-pipelined  h2load --h1 -c256 -m16: 16 requests in flight per connection
 #   h1-close      wrk -t8 -c256 with "Connection: close": a connection per request, so each
 #                 request pays an accept, a registration and a close (not run by default)
+#   h2            h2load -c64 -m32: HTTP/2 over cleartext (h2c, prior knowledge), 32 streams per
+#                 connection, run.sh's h2 shape (not run by default; add it for a change to a
+#                 path HTTP/2 requests share, such as the handler's return or the worker loop)
 # Per run: requests per second, and the server's CPU time per request (utime + stime from
 # /proc, which stays meaningful when the load generator or the machine is the limit).
 #
@@ -44,7 +47,7 @@ client_cpus="${CLIENT_CPUS:-8-15}"
 workers="${WORKERS:-4}"
 scenarios="${SCENARIOS:-h1 h1-pipelined}"
 for scenario in $scenarios; do
-  case "$scenario" in h1|h1-pipelined|h1-close) ;; *) echo "ab.sh: no scenario $scenario (h1, h1-pipelined, h1-close)" >&2; exit 2;; esac
+  case "$scenario" in h1|h1-pipelined|h1-close|h2) ;; *) echo "ab.sh: no scenario $scenario (h1, h1-pipelined, h1-close, h2)" >&2; exit 2;; esac
 done
 
 for tree in "$tree_a" "$tree_b"; do
@@ -103,6 +106,11 @@ run() {
     text="$(taskset -c "$client_cpus" wrk -t8 -c256 -d"${seconds}s" -H "Connection: close" "http://127.0.0.1:$2/")"
     rps="$(echo "$text" | awk '/Requests\/sec/ {print $2}')"
     n="$(echo "$text" | awk '/requests in/ {print $1}')"
+  elif [ "$1" = h2 ]; then
+    # (h2load speaks HTTP/2 with prior knowledge to an http:// URI: h2c, no upgrade round trip)
+    text="$(taskset -c "$client_cpus" h2load -t8 -c64 -m32 -D "$seconds" "http://127.0.0.1:$2/")"
+    rps="$(echo "$text" | awk '/^finished in/ {print $4}')"
+    n="$(echo "$text" | awk '/^requests:/ {print $8}')"
   else
     text="$(taskset -c "$client_cpus" h2load --h1 -t8 -c256 -m16 -D "$seconds" "http://127.0.0.1:$2/")"
     rps="$(echo "$text" | awk '/^finished in/ {print $4}')"

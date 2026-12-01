@@ -98,9 +98,9 @@ cpu_count:
 ; -----------------------------------------------------------------------------
 ; httpasm_server *httpasm_server_create(const httpasm_server_options *options, int *error)
 ;   A server with these options, not started. NULL on failure with *error = -errno (EINVAL: no
-;   handler, or a TLS configuration init has not filled - its memory 0; ENOMEM; EMFILE/ENFILE:
-;   no descriptor for a worker's eventfd). error may be NULL. See httpasm.h for the options'
-;   defaults.
+;   handler, a TLS configuration init has not filled - its memory 0 -, or a tls_select on a
+;   cleartext server; ENOMEM; EMFILE/ENFILE: no descriptor for a worker's eventfd). error may be
+;   NULL. See httpasm.h for the options' defaults.
 ; -----------------------------------------------------------------------------
 global httpasm_server_create:function (httpasm_server_create.end - httpasm_server_create)
 align 16
@@ -119,9 +119,16 @@ httpasm_server_create:
     ; memory; each connection's httpasm_tls13_server_init checks the rest against it again)
     mov     rcx, [r12 + httpasm_server_options.tls]
     test    rcx, rcx
-    jz      .options_checked
+    jz      .cleartext_options
     cmp     qword [rcx + httpasm_tls13_server_config.memory], 0
     je      .fail
+    jmp     .options_checked
+.cleartext_options:
+    ; (Phase G) A choice of TLS configurations by address without TLS would never be asked: a
+    ; program that meant to gate its clients by certificate would serve them all in the clear.
+    ; Refused rather than ignored.
+    cmp     qword [r12 + httpasm_server_options.tls_select], 0
+    jne     .fail
 .options_checked:
     mov     edi, 1
     mov     esi, server_size
@@ -160,6 +167,10 @@ httpasm_server_create:
     mov     [rbx + server.limits + 8], rax
     mov     rax, [r12 + httpasm_server_options.tls]
     mov     [rbx + server.tls], rax         ; kept by pointer: it outlives the server (httpasm.h)
+    mov     rax, [r12 + httpasm_server_options.tls_select]
+    mov     [rbx + server.tls_select], rax  ; (phase G) asked per accepted connection (ha_tls_open)
+    mov     rax, [r12 + httpasm_server_options.tls_select_context]
+    mov     [rbx + server.tls_select_context], rax
     mov     eax, [r12 + httpasm_server_options.workers]
     test    eax, eax
     jnz     .count_set
@@ -801,19 +812,28 @@ resume_accept:
 
 ; -----------------------------------------------------------------------------
 ; accept_all: accepts every pending connection (a new connection per accept4 until EAGAIN).
-; When accept4 runs out of descriptors or memory, the listener rests (pause_accept).
+; When accept4 runs out of descriptors or memory, the listener rests (pause_accept). Each
+; connection keeps its client's address (phase G: httpasm_exchange_peer, and the options'
+; tls_select before its handshake): accept4 writes it as part of the call, the kernel copying 16
+; octets it holds anyway, so there is no getpeername later.
 ;   In: rbx = worker, r12 = server. Keeps rbx, rbp, r12-r15 (r13, r14 saved here). Clobbers
 ;   the caller-saved registers.
 ; -----------------------------------------------------------------------------
+AA_EVENT    equ 0       ; an epoll_event (12 octets)
+AA_ADDRESS  equ 16      ; sockaddr_in (16): family, port (network order), address (network order)
+AA_LENGTH   equ 32      ; its socklen_t, in and out
+AA_OPTION   equ 36      ; an option value (TCP_NODELAY's)
+AA_FRAME    equ 40      ; two pushes + 40: rsp aligned for the calls
 align 16
 accept_all:
     push    r13
     push    r14
-    sub     rsp, 24                         ; an epoll_event / an option value; rsp aligned
+    sub     rsp, AA_FRAME
 .next:
+    mov     dword [rsp + AA_LENGTH], 16     ; the room, again for every call (accept4 writes it)
     mov     edi, [rbx + worker.listen_fd]
-    xor     esi, esi
-    xor     edx, edx
+    lea     rsi, [rsp + AA_ADDRESS]
+    lea     rdx, [rsp + AA_LENGTH]
     mov     r10d, SOCK_NONBLOCK | SOCK_CLOEXEC
     mov     eax, SYS_accept4
     syscall
@@ -832,6 +852,13 @@ accept_all:
     mov     r14, rax
     mov     [r14 + conn.fd], r13d
     mov     [r14 + conn.worker], rbx
+    ; The client's address before anything can ask for it (ha_tls_open's tls_select, below). The
+    ; listener is IPv4 (bind_address), so accept4 gave a sockaddr_in.
+    mov     eax, [rsp + AA_ADDRESS + 4]
+    mov     [r14 + conn.peer_address], eax
+    movzx   eax, word [rsp + AA_ADDRESS + 2]
+    xchg    al, ah                          ; network to host byte order
+    mov     [r14 + conn.peer_port], eax
     mov     edi, HA_BUFFER_INITIAL
     call    malloc wrt ..plt
     mov     [r14 + conn.rbuf], rax
@@ -864,11 +891,11 @@ accept_all:
     jnz     .free_conn
 .cleartext:
     ; TCP_NODELAY: responses leave as soon as they are written (each flush is one whole batch).
-    mov     dword [rsp + 16], 1
+    mov     dword [rsp + AA_OPTION], 1
     mov     edi, r13d
     mov     esi, IPPROTO_TCP
     mov     edx, TCP_NODELAY
-    lea     r10, [rsp + 16]
+    lea     r10, [rsp + AA_OPTION]
     mov     r8d, 4
     mov     eax, SYS_setsockopt
     syscall
@@ -876,12 +903,12 @@ accept_all:
     ; submission (it is pending; its counts belong to this ring).
     cmp     dword [rbx + worker.uring], 0
     jne     .ring
-    mov     dword [rsp], EPOLLIN | EPOLLRDHUP
-    mov     [rsp + 4], r14
+    mov     dword [rsp + AA_EVENT], EPOLLIN | EPOLLRDHUP
+    mov     [rsp + AA_EVENT + 4], r14
     mov     edi, [rbx + worker.epfd]
     mov     esi, EPOLL_CTL_ADD
     mov     edx, r13d
-    mov     r10, rsp
+    lea     r10, [rsp + AA_EVENT]
     mov     eax, SYS_epoll_ctl
     syscall
     test    eax, eax
@@ -922,7 +949,7 @@ accept_all:
 .pause:
     call    pause_accept
 .done:
-    add     rsp, 24
+    add     rsp, AA_FRAME
     pop     r14
     pop     r13
     ret

@@ -49,6 +49,10 @@ internal sealed class RawConnection : IDisposable
     /// <summary>One past the last received octet.</summary>
     private int end;
 
+    /// <summary>The connection's own port (the kernel's choice): what the server sees as the client's
+    /// (httpasm_exchange_peer).</summary>
+    public int LocalPort { get; }
+
     /// <summary>Connects to the server on 127.0.0.1.</summary>
     /// <param name="port">The server's port.</param>
     /// <param name="timeoutMs">How long a read may wait before it fails.</param>
@@ -57,8 +61,11 @@ internal sealed class RawConnection : IDisposable
     /// autotunes up to megabytes). A small one keeps a server's answer on the server's side
     /// while a test reads slowly: the kernel cannot take the whole answer at once.
     /// </param>
-    /// <exception cref="SocketException">The connection was refused.</exception>
-    public RawConnection(int port, int timeoutMs = 10000, int receiveBuffer = 0)
+    /// <param name="local">The client's own address, bound before connecting (null: the kernel's choice, 127.0.0.1).
+    /// Linux answers on every 127.0.0.0/8 address, so a test can be a client of any address with octets of every
+    /// width (127.100.200.255), as httpasm_exchange_peer and a proxy's access rules and X-Forwarded-For see it.</param>
+    /// <exception cref="SocketException">The connection was refused, or the address cannot be bound.</exception>
+    public RawConnection(int port, int timeoutMs = 10000, int receiveBuffer = 0, IPAddress? local = null)
     {
         socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)
         {
@@ -72,7 +79,13 @@ internal sealed class RawConnection : IDisposable
             socket.ReceiveBufferSize = receiveBuffer;   // before the connect: the window it offers
         }
 
+        if (local is not null)
+        {
+            socket.Bind(new IPEndPoint(local, 0));
+        }
+
         socket.Connect(IPAddress.Loopback, port);
+        LocalPort = ((IPEndPoint)socket.LocalEndPoint!).Port;
     }
 
     /// <summary>

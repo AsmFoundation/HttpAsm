@@ -187,7 +187,9 @@ meanwhile: not even a build, which here once replaced `libhttpasm.so` under the 
 
 `ab.sh` answers a narrower question, whether a change made HttpAsm cheaper or dearer: two
 builds of the Hello sample, interleaved, and the second one twice (its A/A control), in `h1`
-and `h1-pipelined`:
+and `h1-pipelined` - and, named in `SCENARIOS`, `h1-close` (a connection per request: accept,
+registration, close) and `h2` (h2c, 32 streams on each of 64 connections, `run.sh`'s shape), for a
+change to the paths those take:
 
 ```bash
 git worktree add --detach ../before <commit>                    # the build to compare against
@@ -197,6 +199,15 @@ benchmarks/ab.sh ../before . 5 10                               # 5 rounds of 10
 ```
 
 `HELLO_IO_A` and `HELLO_IO_B` choose each build's backend (`epoll`, the default, or `uring`).
+
+Footgun, measured 2026-12-01 (phase G's A/B, `results/2026-12-01-1437-ab-epoll.md` and the two after
+it): each round runs a, b and b2 in that order, and in `h1-close` a later position can cost more
+whatever its build. On io_uring, b2 (b's own build) cost more than b in every round, and b more than
+a in four of five, which read as the change's cost; with the trees swapped (`ab.sh <change>
+<before>`) the change was dearer in two rounds and cheaper in two. (Why a position costs more was not
+measured: each `h1-close` run leaves hundreds of thousands of closed connections in the kernel's
+tables, one suspect.) Read `h1-close` from both orders: a difference that follows the position, not
+the build, is the position's.
 
 ### HTTPS: `tls.sh`
 

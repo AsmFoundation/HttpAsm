@@ -173,14 +173,16 @@ httpasm_upstream_create:
     test    rax, rax
     cmovz   rax, rcx
     mov     [r13 + upstream.max_response], rax
+    mov     rax, UP_OWNER                   ; the caller's reference: one owner, no pool yet
+    mov     [r13 + upstream.refs], rax
     mov     rax, r13
     jmp     .out
 
 .fail:
     test    r13, r13
     jz      .report
-    mov     rdi, r13                        ; what was allocated goes
-    call    httpasm_upstream_destroy
+    mov     rdi, r13                        ; what was allocated goes (no reference was given out)
+    call    upstream_free
 .report:
     test    r12, r12
     jz      .null
@@ -198,15 +200,50 @@ httpasm_upstream_create:
 
 ; -----------------------------------------------------------------------------
 ; void httpasm_upstream_destroy(httpasm_upstream *upstream)
-;   Frees an upstream and its two arrays (either may be 0, as create's failures leave them).
-;   Footgun (httpasm.h): only after every server that used it stopped. NULL does nothing.
-;   In: rdi = upstream. Keeps rbx, rbp, r12-r15.
+;   Releases the caller's reference (phase G2: an owner's, upstream.refs). The upstream is freed
+;   when that was the last reference: no other owner (a proxy table routing to it) and no
+;   worker's pool. Otherwise the pools let their requests finish, and each worker frees its pool
+;   once it is empty, at the end of a turn (ha_up_expire: idle connections close first); the last
+;   pool's release frees the upstream. So a program may destroy an upstream it handed to a proxy,
+;   or one a running server still has requests on, and must only not send to it again.
+;   NULL does nothing.
+;   In: rdi = upstream. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 global httpasm_upstream_destroy:function (httpasm_upstream_destroy.end - httpasm_upstream_destroy)
 align 16
 httpasm_upstream_destroy:
     test    rdi, rdi
     jz      .out
+    mov     rax, -UP_OWNER
+    lock xadd [rdi + upstream.refs], rax    ; rax = the counts before
+    mov     rcx, UP_OWNER
+    cmp     rax, rcx
+    je      upstream_free                   ; the last owner and no pool: gone now (a tail call)
+.out:
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_up_retain: one more owner of the upstream (phase G2: a proxy table that routes to it; the
+;   table's release is httpasm_upstream_destroy). Only while some reference holds it.
+;   In: rdi = upstream. Clobbers rax.
+; -----------------------------------------------------------------------------
+global ha_up_retain:function hidden (ha_up_retain.end - ha_up_retain)
+align 16
+ha_up_retain:
+    mov     rax, UP_OWNER
+    lock add [rdi + upstream.refs], rax
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; upstream_free: frees an upstream and its two arrays (either may be 0, as create's failures
+;   leave them). Only once no reference holds it (upstream.refs reached 0), or before any was
+;   given out.
+;   In: rdi = upstream. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+align 16
+upstream_free:
     push    rbx
     mov     rbx, rdi
     mov     rdi, [rbx + upstream.members]
@@ -216,9 +253,38 @@ httpasm_upstream_destroy:
     mov     rdi, rbx
     call    free wrt ..plt
     pop     rbx
-.out:
     ret
-.end:
+
+; -----------------------------------------------------------------------------
+; pool_free: a worker's pool goes - its two arrays and itself - and with it the pool's reference
+;   to its upstream, which frees the upstream when it was the last (no owner left, no other
+;   worker's pool). Its lists must be empty and it must be off worker.pools already.
+;   In: rdi = pool. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+align 16
+pool_free:
+    push    rbx
+    push    r12
+    sub     rsp, 8                          ; two pushes + 8: aligned for the calls
+    mov     rbx, rdi
+    mov     r12, [rbx + upool.upstream]
+    mov     rdi, [rbx + upool.open]
+    call    free wrt ..plt
+    mov     rdi, [rbx + upool.idle]
+    call    free wrt ..plt
+    mov     rdi, rbx
+    call    free wrt ..plt
+    mov     rax, -1
+    lock xadd [r12 + upstream.refs], rax    ; the pool's reference
+    cmp     rax, 1
+    jne     .out
+    mov     rdi, r12                        ; it was the last: no owner, no other pool
+    call    upstream_free
+.out:
+    add     rsp, 8
+    pop     r12
+    pop     rbx
+    ret
 
 ; -----------------------------------------------------------------------------
 ; int httpasm_exchange_send(httpasm_exchange *exchange, httpasm_upstream *upstream,
@@ -416,7 +482,9 @@ httpasm_exchange_send:
 
 ; -----------------------------------------------------------------------------
 ; pool_find: the worker's pool for an upstream, made on its first use, with its two per-member
-; arrays zeroed: the open connections' counts and the idle lists' heads.
+; arrays zeroed: the open connections' counts and the idle lists' heads. A new pool takes a
+; reference to the upstream (phase G2: upstream.refs' low half), so the upstream outlives every
+; worker that may still touch it, whatever its owners do meanwhile.
 ;   In: rdi = worker, rsi = upstream. Out: rax = the pool, or 0 (no memory).
 ;   Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
@@ -458,6 +526,7 @@ pool_find:
     test    rax, rax
     jz      .free_pool
     mov     [r13 + upool.idle], rax
+    lock inc qword [r12 + upstream.refs]    ; the pool's reference (freed by pool_free)
     mov     rax, [rbx + worker.pools]
     mov     [r13 + upool.next], rax
     mov     [rbx + worker.pools], r13
@@ -2034,7 +2103,9 @@ ha_up_deadline:
 ; ha_up_expire: the worker's upstream work at the end of each turn: the failures queued inside
 ; httpasm_exchange_send are delivered; every timer that is due runs (a slow dial fails as the
 ; member's fault, an idle connection's keep-alive ends it, anything else times out); each pool
-; whose tick came places its waiting requests again.
+; whose tick came places its waiting requests again. Then (phase G2) each pool whose upstream
+; no owner holds any more closes its idle connections - nothing can send to it again - and goes
+; once empty (pool_free: its reference with it).
 ;   In: rdi = worker. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 global ha_up_expire:function hidden (ha_up_expire.end - ha_up_expire)
@@ -2043,6 +2114,8 @@ ha_up_expire:
     push    rbx
     push    r12
     push    r13
+    push    r14
+    push    r15                             ; five pushes: aligned for the calls
     mov     rbx, rdi
 .later:
     mov     r12, [rbx + worker.up_later]
@@ -2085,18 +2158,71 @@ ha_up_expire:
 .pool:
     test    r12, r12
     jz      .out
+    ; The next pool, taken first: a done() run by the kick may add pools (at the list's head:
+    ; pool_find), and this pool may go below; neither touches the next one.
     mov     r13, [r12 + upool.next]
     mov     rax, [r12 + upool.retry_at]
     test    rax, rax
-    jz      .next_pool
+    jz      .owned
     cmp     rax, [rbx + worker.now_ms]
-    ja      .next_pool
+    ja      .owned
     mov     rdi, r12
     call    pool_kick
+.owned:
+    mov     rax, [r12 + upool.upstream]
+    mov     rax, [rax + upstream.refs]
+    shr     rax, 32
+    jnz     .next_pool                      ; an owner holds it: the pool stays
+    ; No owner: its idle connections close now, as ha_up_stop closes them.
+    xor     r14d, r14d                      ; the member
+.orphan_member:
+    mov     rax, [r12 + upool.upstream]
+    cmp     r14d, [rax + upstream.member_count]
+    jae     .orphan_empty
+.orphan_idle:
+    mov     rax, [r12 + upool.idle]
+    mov     rdi, [rax + r14 * 8]
+    test    rdi, rdi
+    jz      .orphan_next
+    call    up_close                        ; (unlinks it: the head moves on)
+    jmp     .orphan_idle
+.orphan_next:
+    inc     r14d
+    jmp     .orphan_member
+.orphan_empty:
+    ; Empty - no connection open (requests in flight keep theirs), none waiting - it goes.
+    cmp     qword [r12 + upool.waiting], 0
+    jne     .next_pool
+    mov     rax, [r12 + upool.upstream]
+    mov     ecx, [rax + upstream.member_count]
+    mov     rdx, [r12 + upool.open]
+.orphan_open:
+    dec     ecx
+    js      .orphan_free
+    cmp     dword [rdx + rcx * 4], 0
+    jne     .next_pool
+    jmp     .orphan_open
+.orphan_free:
+    ; Off the worker's list (found by its link: a done() above may have put new pools in front
+    ; of it), then freed with its reference.
+    lea     rcx, [rbx + worker.pools]
+.unlink:
+    cmp     [rcx], r12
+    je      .unlinked
+    mov     rcx, [rcx]
+    lea     rcx, [rcx + upool.next]
+    jmp     .unlink
+.unlinked:
+    mov     rax, [r12 + upool.next]
+    mov     [rcx], rax
+    mov     rdi, r12
+    call    pool_free
 .next_pool:
     mov     r12, r13
     jmp     .pool
 .out:
+    pop     r15
+    pop     r14
     pop     r13
     pop     r12
     pop     rbx
@@ -2153,7 +2279,8 @@ ha_up_stop:
 ; ha_up_free: the worker ends. No request may start any more (worker.up_closed: send answers
 ; -ECANCELED, also to a done() below). Failures still queued are delivered; every upstream
 ; connection still open (each has a timer: the heap holds them all) closes, and its request ends
-; with -ECANCELED, as do the requests still waiting; the pools and the heap are freed. A done()
+; with -ECANCELED, as do the requests still waiting; the pools and the heap are freed, each pool
+; releasing its upstream (pool_free: an upstream no owner holds goes with its last pool). A done()
 ; that answers an exchange whose client is gone releases it, as any late answer does.
 ;   In: rdi = worker. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
@@ -2207,12 +2334,8 @@ ha_up_free:
 .pool_free:
     mov     rax, [r12 + upool.next]
     mov     [rbx + worker.pools], rax
-    mov     rdi, [r12 + upool.open]
-    call    free wrt ..plt
-    mov     rdi, [r12 + upool.idle]         ; (its lists are empty: their connections closed above)
-    call    free wrt ..plt
-    mov     rdi, r12
-    call    free wrt ..plt
+    mov     rdi, r12                        ; (its lists are empty: their connections closed above)
+    call    pool_free                       ; with its reference: the upstream may go with it
     jmp     .pools
 .heap:
     mov     rdi, [rbx + worker.uheap]

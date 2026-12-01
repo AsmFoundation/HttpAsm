@@ -783,7 +783,7 @@ internal static class ServerIo
     public const uint Mixed = 3;
 }
 
-/// <summary>httpasm_server_options (httpasm.h): 72 octets; zero fields take their defaults.</summary>
+/// <summary>httpasm_server_options (httpasm.h): 88 octets; zero fields take their defaults.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal struct ServerOptions
 {
@@ -823,6 +823,13 @@ internal struct ServerOptions
     /// <summary>HTTPS (M2 step 5): const httpasm_tls13_server_config * - every connection TLS 1.3
     /// under it (initialized, outliving the server); 0 for cleartext.</summary>
     public nint Tls;
+
+    /// <summary>(Phase G) httpasm_tls_select_fn: a connection's TLS configuration by its client's address,
+    /// asked as each connection is accepted (its 0: <see cref="Tls"/>); 0 for none. Only with <see cref="Tls"/>.</summary>
+    public nint TlsSelect;
+
+    /// <summary>(Phase G) <see cref="TlsSelect"/>'s first argument.</summary>
+    public nint TlsSelectContext;
 }
 
 /// <summary>The constants of httpasm.h that the tests use.</summary>
@@ -2479,4 +2486,95 @@ internal static class UpstreamAbi
 
     /// <summary>httpasm_struct_size's index of httpasm_upstream_options.</summary>
     public const uint OptionsStruct = 45;
+}
+
+/// <summary>httpasm_proxy_route (httpasm.h, phase G2): one route, 32 octets.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct ProxyRoute
+{
+    /// <summary>The host (compared without case and without the request's port), or null for the default route.</summary>
+    public byte* Host;
+
+    /// <summary>Its octets: 1 to 255, 0 with no host.</summary>
+    public uint HostLength;
+
+    /// <summary>Zero.</summary>
+    public uint Flags;
+
+    /// <summary>The upstream (the proxy takes a reference of its own).</summary>
+    public nint Upstream;
+
+    /// <summary>Zero.</summary>
+    public ulong Reserved;
+}
+
+/// <summary>httpasm_access_rule (httpasm.h, phase G2): one access rule, 16 octets.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct AccessRule
+{
+    /// <summary>IPv4, network byte order, no bit set past the prefix.</summary>
+    public uint Network;
+
+    /// <summary>The prefix length, 0 to 32.</summary>
+    public uint Prefix;
+
+    /// <summary>httpasm_access: <see cref="ProxyAbi.Allow"/>, <see cref="ProxyAbi.Deny"/> or <see cref="ProxyAbi.Certificate"/>.</summary>
+    public uint Access;
+
+    /// <summary>Zero.</summary>
+    public uint Reserved;
+}
+
+/// <summary>httpasm_proxy_options (httpasm.h, phase G2): a proxy's settings, 56 octets, copied by create and update.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct ProxyOptions
+{
+    /// <summary>The routes.</summary>
+    public ProxyRoute* Routes;
+
+    /// <summary>1 to 1024.</summary>
+    public uint RouteCount;
+
+    /// <summary>0 to 256.</summary>
+    public uint RuleCount;
+
+    /// <summary>The access rules, in order (the first that holds the client decides).</summary>
+    public AccessRule* Rules;
+
+    /// <summary>The SHA-256 of each listed client leaf certificate, 32 octets each.</summary>
+    public byte* Fingerprints;
+
+    /// <summary>0 to 65536.</summary>
+    public uint FingerprintCount;
+
+    /// <summary>Zero.</summary>
+    public uint Flags;
+
+    /// <summary>httpasm_proxy_tls_select's configuration for clients a CERTIFICATE rule covers, or 0.</summary>
+    public nint CertificateTls;
+
+    /// <summary>Zero.</summary>
+    public ulong Reserved;
+}
+
+/// <summary>Phase G2's constants (httpasm.h, "The proxy").</summary>
+internal static class ProxyAbi
+{
+    /// <summary>HTTPASM_ACCESS_ALLOW: served.</summary>
+    public const uint Allow = 0;
+
+    /// <summary>HTTPASM_ACCESS_DENY: answered 403.</summary>
+    public const uint Deny = 1;
+
+    /// <summary>HTTPASM_ACCESS_CERTIFICATE: served over TLS with a listed client certificate, 403 otherwise.</summary>
+    public const uint Certificate = 2;
+
+    /// <summary>httpasm_struct_size's index of httpasm_proxy_route.</summary>
+    public const uint RouteStruct = 46;
+
+    /// <summary>httpasm_struct_size's index of httpasm_access_rule.</summary>
+    public const uint RuleStruct = 47;
+
+    /// <summary>httpasm_struct_size's index of httpasm_proxy_options.</summary>
+    public const uint OptionsStruct = 48;
 }

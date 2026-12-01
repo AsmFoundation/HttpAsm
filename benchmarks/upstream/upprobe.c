@@ -8,9 +8,14 @@
  * What it answers, on every name:
  *   /local          200 "hello\n" from the handler itself
  *   anything else   sent to the upstream (its members in order, policy first), the answer relayed
+ * With UPPROBE_PROXY=1 (phase G2) the server runs the library's proxy module instead of this file's handler:
+ * httpasm_proxy_handler with one default route to the upstream, so every request (/local too) goes through the
+ * proxy's own access check, forwarding rules and table read - what the gateway program will run, measured on the
+ * same path as the handler above.
  *
  * Usage: upprobe <port> <chain.pem|-> <key.pem|-> <upstream ipv4:port>[,<ipv4:port>...]
  *   "-" for the chain and key serves cleartext HTTP (HTTP/1.1, and HTTP/2 with prior knowledge).
+ * Environment: UPPROBE_URING=1 (every worker on io_uring), UPPROBE_PROXY=1 (the proxy module).
  * Exit status: 0 after SIGINT or SIGTERM; 1 when a set-up step fails (printed on stderr); 2 on bad usage.
  */
 #define _GNU_SOURCE     /* strdup, sigwait and pthread_sigmask under -std=c11 */
@@ -264,19 +269,37 @@ int main(int argc, char **argv)
     const char *uring = getenv("UPPROBE_URING");
     if (uring != NULL && strcmp(uring, "1") == 0)
         options.flags = HTTPASM_SERVER_URING;
+    /* UPPROBE_PROXY=1: the proxy module as the handler, one default route to the upstream (the proxy takes its own
+     * reference to it; ours is released at the end, after the proxy's). */
+    httpasm_proxy *proxy = NULL;
+    const char *proxy_mode = getenv("UPPROBE_PROXY");
+    if (proxy_mode != NULL && strcmp(proxy_mode, "1") == 0) {
+        httpasm_proxy_route route = { NULL, 0, 0, g_upstream, 0 };
+        httpasm_proxy_options proxy_options;
+        memset(&proxy_options, 0, sizeof proxy_options);
+        proxy_options.routes = &route;
+        proxy_options.route_count = 1;
+        proxy = httpasm_proxy_create(&proxy_options, &error);
+        if (proxy == NULL)
+            fail("httpasm_proxy_create", error);
+        options.handler = httpasm_proxy_handler;
+        options.context = proxy;
+    }
     httpasm_server *server = httpasm_server_create(&options, &error);
     if (server == NULL)
         fail("httpasm_server_create", error);
     int r = httpasm_server_start(server);
     if (r != 0)
         fail("httpasm_server_start", r);
-    fprintf(stderr, "upprobe: port %u, %s, io %u, %u member(s)\n", httpasm_server_port(server),
-            with_tls ? "TLS 1.3" : "cleartext", httpasm_server_io(server), member_count);
+    fprintf(stderr, "upprobe: port %u, %s, io %u, %u member(s), %s\n", httpasm_server_port(server),
+            with_tls ? "TLS 1.3" : "cleartext", httpasm_server_io(server), member_count,
+            proxy != NULL ? "the proxy module" : "the probe's handler");
 
     int signal_number = 0;
     sigwait(&stop_signals, &signal_number);
     httpasm_server_stop(server);            /* closes upstream connections; requests on their way end */
     httpasm_server_destroy(server);
+    httpasm_proxy_destroy(proxy);           /* (NULL: nothing) its reference to the upstream goes */
     httpasm_upstream_destroy(g_upstream);
     free(list);
     memset(&key, 0, sizeof key);

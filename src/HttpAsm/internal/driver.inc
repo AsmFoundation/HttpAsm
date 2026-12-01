@@ -130,6 +130,10 @@ struc server
     .pad:               resd 1  ; keeps .limits 8-octet aligned (copied as two qwords)
     .limits:            resb httpasm_h1_limits_size
     .tls:               resq 1  ; HTTPS: the options' TLS server configuration, or 0 (tls.asm)
+    ; Phase G: the options' choice of a TLS configuration by the client's address
+    ; (httpasm_tls_select_fn), asked by ha_tls_open as each connection is accepted; 0: .tls for all
+    .tls_select:        resq 1
+    .tls_select_context: resq 1
 endstruc
 
 ; -----------------------------------------------------------------------------
@@ -207,6 +211,10 @@ struc conn
                                 ; With it the socket's octets are records: reads land in tlsc.tin
                                 ; and sends leave from tlsc.tout, while rbuf and wbuf keep the
                                 ; plaintext the HTTP layers parse and write, as on cleartext
+    ; Phase G: the client's address as accept4 gave it (httpasm_exchange_peer; the server's
+    ; tls_select, before the handshake). 0 and 0 on an upstream connection (it has a member).
+    .peer_address:      resd 1  ; IPv4, network byte order
+    .peer_port:         resd 1  ; host byte order
     .chunked:           resb httpasm_h1_chunked_size
     .request:           resb httpasm_request_size
     .exchange:          resb exchange_size
@@ -609,14 +617,24 @@ HA_CHECK_H2_RESPONSE    equ 3
 ; it opened to upstreams in its own loop, beside the ones it accepted (DESIGN.md, phase G).
 ; -----------------------------------------------------------------------------
 ; An upstream (httpasm_upstream *): its members and limits, copied from the options at create and
-; read-only after, shared by every worker of every server that uses it. The one mutable part is
+; read-only after, shared by every worker of every server that uses it. The mutable parts are
 ; each member's rest (.down_until): written by whichever worker saw the dial fail, read by all; a
 ; stale read costs one more dial to a resting member, never a wrong answer, so plain 8-octet
-; stores and loads suffice (they are atomic on x86-64).
+; stores and loads suffice (they are atomic on x86-64) - and its references (.refs).
+;
+; References (phase G2, for live swaps): .refs holds two counts in one atomic qword, its owners
+; in the high half (the creator until httpasm_upstream_destroy, and each proxy table that routes
+; to it) and its pools in the low half (one per worker that has one: a pool exists while that
+; worker may still touch the upstream). The upstream is freed by whoever takes the qword to 0, so
+; neither count can reach 0 alone while the other holds it. A worker frees its pool of an upstream
+; with no owner left once the pool is empty, at the end of a turn (ha_up_expire), closing its idle
+; connections first: nothing can send to such an upstream any more, by the API's contract.
+UP_OWNER            equ 1 << 32 ; one owner's share of upstream.refs (a pool's is 1)
 struc upstream
     .members:           resq 1  ; httpasm_upstream_member[member_count], a copy
     .down_until:        resq 1  ; uint64_t[member_count]: monotonic ms its rest ends (0: none)
     .max_response:      resq 1  ; the largest response read whole, octets
+    .refs:              resq 1  ; owners << 32 | pools (lock add / lock xadd only)
     .member_count:      resd 1
     .policy:            resd 1  ; HTTPASM_UPSTREAM_FIRST or _ROUND_ROBIN
     .connect_ms:        resd 1
@@ -628,8 +646,9 @@ struc upstream
     .rr:                resd 1  ; round-robin's next member (lock xadd: shared by the workers)
     .pad:               resd 1
 endstruc
-; One worker's dealings with one upstream (found by worker.pools on first use, freed with the
-; worker): its idle connections, the requests waiting for one, the connections open per member.
+; One worker's dealings with one upstream (found by worker.pools on first use; freed with the
+; worker, or once its upstream has no owner and it is empty): its idle connections, the requests
+; waiting for one, the connections open per member. It holds one of the upstream's references.
 struc upool
     .next:              resq 1  ; the worker's list
     .upstream:          resq 1
@@ -714,6 +733,8 @@ extern ha_up_expire         ; (rdi = worker): runs every upstream timer that is 
 extern ha_up_stop           ; (rdi = worker): a stop begins: idle upstream connections close
 extern ha_up_free           ; (rdi = worker): the worker ends: every upstream connection and pool goes
 extern ha_completion_apply  ; (rdi = completion, esi = 1 drive now / 0 the caller drives): an answer applied on the worker
+extern ha_up_retain         ; (rdi = upstream): one more owner (a proxy table routes to it; G2)
+; (and httpasm_upstream_destroy releases an owner: the creator's, or a proxy table's)
 
 ; ---- the C library ----
 extern malloc

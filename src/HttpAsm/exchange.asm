@@ -45,6 +45,37 @@ httpasm_exchange_tls:
 .end:
 
 ; -----------------------------------------------------------------------------
+; int httpasm_exchange_peer(const httpasm_exchange *exchange, uint32_t *address, uint16_t *port)
+;   (Phase G) The client the exchange's connection came from, as accept4 reported it when the
+;   connection was accepted (accept_all keeps it in conn.peer_*): the same for every request of
+;   the connection, HTTP/2's streams included, and valid while the exchange is (a zombie
+;   connection's memory stays until its answer).
+;   In: rdi = exchange, rsi = address out (or NULL), rdx = port out (or NULL).
+;   Out: eax = 0, or -EINVAL for a NULL exchange (nothing written).
+; -----------------------------------------------------------------------------
+global httpasm_exchange_peer:function (httpasm_exchange_peer.end - httpasm_exchange_peer)
+align 16
+httpasm_exchange_peer:
+    mov     eax, -EINVAL
+    test    rdi, rdi
+    jz      .out
+    mov     rcx, [rdi + exchange.conn]
+    test    rsi, rsi
+    jz      .port
+    mov     eax, [rcx + conn.peer_address]
+    mov     [rsi], eax
+.port:
+    test    rdx, rdx
+    jz      .done
+    mov     eax, [rcx + conn.peer_port]
+    mov     [rdx], ax
+.done:
+    xor     eax, eax
+.out:
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
 ; const uint8_t *httpasm_exchange_body(const httpasm_exchange *exchange, size_t *length)
 ;   The request's body, decoded (chunked framing removed), and its length in *length; valid
 ;   until the exchange is answered. An empty body is a valid pointer with length 0.
@@ -102,7 +133,9 @@ httpasm_exchange_defer:
 ;                              const httpasm_field *fields, uint32_t count,
 ;                              const uint8_t *body, size_t length)
 ;   Answers the exchange: the status, the caller's fields (the library adds Date, the framing
-;   and Connection), and the body (none for HEAD, 1xx, 204, 304). Inside the handler, or after
+;   and Connection), and the body (none for HEAD, 1xx, 204, 304: such a body is never read, and
+;   may be NULL; HEAD's length is its Content-Length, what GET would send - phase G, so a proxy
+;   relays an upstream's HEAD answer without octets it never had). Inside the handler, or after
 ;   httpasm_exchange_defer from any thread; once. Inside an upstream done() (phase G: the
 ;   exchange is X_CALLBACK, on its own worker) the answer is built as a deferred one is and
 ;   applied at once (ha_completion_apply), not posted; the caller of done() drives it out.
@@ -113,8 +146,11 @@ httpasm_exchange_defer:
 ;   The fields and body are copied before this returns: the caller may free them.
 ; -----------------------------------------------------------------------------
 ; The frame's last 8 octets (after the response record and the Date): 1 when the answer is applied
-; on the worker inside an upstream done() rather than posted (phase G, upstream.asm).
+; on the worker inside an upstream done() rather than posted (phase G, upstream.asm); then 1 when
+; the answer sends its body, 0 when it sends none (HEAD, 1xx, 204, 304): the deferred paths then
+; neither copy the body nor make room for it.
 RESPOND_APPLY       equ httpasm_response_size + 32
+RESPOND_BODY        equ httpasm_response_size + 36
 global httpasm_exchange_respond:function (httpasm_exchange_respond.end - httpasm_exchange_respond)
 align 16
 httpasm_exchange_respond:
@@ -212,6 +248,23 @@ httpasm_exchange_respond:
     mov     eax, -EINVAL
     jmp     .out
 .claimed:
+    ; (Phase G) Whether the answer sends its body: not for HEAD (its length is the Content-Length,
+    ; what GET would send), 1xx, 204 or 304 (RFC 9110 6.4.1, 9.3.2). Such a body is neither copied
+    ; nor given room below, so it may be NULL, or shorter than length: a proxy answers an
+    ; upstream's HEAD with its declared length and no octets. (The writers leave the body out in
+    ; these cases and more - a 2xx to CONNECT, refused above - so nothing they send is missing.)
+    mov     dword [rsp + RESPOND_BODY], 0
+    mov     rax, [rbx + exchange.request]
+    cmp     word [rax + httpasm_request.method_id], HTTPASM_METHOD_HEAD
+    je      .body_decided
+    cmp     r12d, 200
+    jb      .body_decided
+    cmp     r12d, 204
+    je      .body_decided
+    cmp     r12d, 304
+    je      .body_decided
+    mov     dword [rsp + RESPOND_BODY], 1
+.body_decided:
     cmp     qword [rbx + exchange.stream], 0
     jne     .later_h2
     ; The response record. The Date is formatted on this thread: the worker's cached value
@@ -243,7 +296,10 @@ httpasm_exchange_respond:
     ; not known before writing it: start with 1 KiB and double until it fits.
     mov     r12d, 1024                      ; the room for the head (the status is in the record now)
 .allocate:
-    lea     rdi, [r12 + rbp + completion_size]
+    xor     eax, eax
+    cmp     dword [rsp + RESPOND_BODY], 0
+    cmovne  rax, rbp                        ; the body's room: none when it is not sent
+    lea     rdi, [r12 + rax + completion_size]
     call    malloc wrt ..plt
     test    rax, rax
     jz      .no_memory
@@ -328,10 +384,13 @@ httpasm_exchange_respond:
     neg     eax
     jmp     .h2_refused
 .h2_checked:
-    ; One block: the completion, the records, their strings, the body.
+    ; One block: the completion, the records, their strings, the body (when it is sent).
+    xor     ecx, ecx
+    cmp     dword [rsp + RESPOND_BODY], 0
+    cmovne  rcx, rbp
     mov     eax, r14d
     shl     rax, 5
-    lea     rdi, [rax + rbp + completion_size]
+    lea     rdi, [rax + rcx + completion_size]
     mov     ecx, r14d
     mov     rdx, r13
 .h2_strings:
@@ -395,11 +454,13 @@ httpasm_exchange_respond:
 .h2_body:
     mov     rdx, [rsp + httpasm_response_size]
     mov     [rdx + completion.body], r8
-    mov     [rdx + completion.body_length], rbp
-    mov     rdi, r8
+    mov     [rdx + completion.body_length], rbp     ; declared: HEAD's content-length too
+    xor     ecx, ecx
+    cmp     dword [rsp + RESPOND_BODY], 0
+    cmovne  rcx, rbp                        ; copied: nothing when it is not sent (the worker's
+    mov     rdi, r8                         ; ha_h2_respond never reads it then)
     mov     rsi, r15
-    mov     rcx, rbp
-    rep     movsb
+    COPY_OCTETS
     mov     r13, rdx                        ; post it, as HTTP/1.1's completions are
     cmp     dword [rsp + RESPOND_APPLY], 0
     jne     .apply                          ; (or apply it: inside an upstream done())

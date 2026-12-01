@@ -6,7 +6,10 @@ outside the suite:
 
 - **`upprobe.c`**: a C program on the public API. HttpAsm's server forwards every request to an upstream with
   `httpasm_exchange_send` and relays the answer in `done()`; `/local` is answered by the handler itself. Optional
-  TLS 1.3 from a PEM chain and key. `UPPROBE_URING=1` asks every worker for io_uring.
+  TLS 1.3 from a PEM chain and key. `UPPROBE_URING=1` asks every worker for io_uring. `UPPROBE_PROXY=1` (phase
+  G2) runs the library's proxy module instead of the probe's handler: `httpasm_proxy_handler` with one default
+  route to the upstream, so every request (`/local` too) takes the proxy's access check, forwarding rules and
+  table read - what the gateway program will run.
 - **`smoke.sh`** with **`upstream_server.py`**: the probe end to end against a Python HTTP/1.1 keep-alive upstream
   and curl, in one Debian 13 container. Its 12 cases:
   - a plain answer, five requests on one upstream connection, `/local`;
@@ -25,7 +28,8 @@ MSYS_NO_PATHCONV=1 docker run --rm -v "$(cygpath -wa benchmarks/upstream):/w" \
 # io_uring: add --security-opt seccomp=unconfined -e UPPROBE_URING=1 (Docker's profile refuses io_uring)
 ```
 
-The homelab measurement against Caddy (`benchmarks/results/2026-12-01-1044-upstream.md`) ran this probe with TLS
-in Caddy's own container. The comparison script and the earlier probes it is compared with
+The homelab measurements against Caddy ran this probe with TLS in Caddy's own container: G1's handler
+(`benchmarks/results/2026-12-01-1044-upstream.md`), then the proxy module (`UPPROBE_PROXY=1`, phase G2's record of
+2026-12-01 in the same folder). The comparison script and the earlier probes it is compared with
 (`gwprobe.c`: inline and deferred forwarding on today's blocking client) are in ContainersAsm's
 `benchmarks/results/2026-12-01-request-costs/`.

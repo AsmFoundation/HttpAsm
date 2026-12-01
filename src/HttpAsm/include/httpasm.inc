@@ -13,7 +13,7 @@
 HTTPASM_ABI_VERSION equ 0
 
 ; -----------------------------------------------------------------------------
-; httpasm_server_options (httpasm.h): 72 octets. Zero fields take their defaults.
+; httpasm_server_options (httpasm.h): 88 octets. Zero fields take their defaults.
 ; -----------------------------------------------------------------------------
 struc httpasm_server_options
     .handler:           resq 1  ; void (*)(void *context, httpasm_exchange *exchange)
@@ -28,6 +28,10 @@ struc httpasm_server_options
     .min_data_rate:     resd 1  ; octets a second a transfer keeps to outlive idle_timeout_ms; default 240
     .reserved:          resd 1
     .tls:               resq 1  ; HTTPS (M2 step 5): const httpasm_tls13_server_config *, or 0 for cleartext
+    .tls_select:        resq 1  ; phase G: const httpasm_tls13_server_config *(*)(void *context, uint32_t address,
+                                ; uint16_t port) - a connection's configuration by its client's
+                                ; address (0 from it: .tls); 0: .tls for every connection. Needs .tls
+    .tls_select_context: resq 1 ; its first argument
 endstruc
 
 ; httpasm_server_options.flags
@@ -245,6 +249,7 @@ extern httpasm_exchange_trailers    ; const httpasm_field * (exchange, uint32_t 
 extern httpasm_exchange_defer       ; int (exchange)
 extern httpasm_exchange_respond     ; int (exchange, status, fields, count, body, length)
 extern httpasm_exchange_tls         ; const httpasm_tls13_connection * (exchange): HTTPS's state, or 0
+extern httpasm_exchange_peer        ; int (exchange, uint32_t *address, uint16_t *port): the client's (phase G)
 extern httpasm_client_connect       ; httpasm_client * (address, port, timeout_ms, int *error)
 extern httpasm_client_send          ; int (client, request, body, length, response)
 extern httpasm_client_close         ; void (client)
@@ -285,7 +290,54 @@ struc httpasm_upstream_options
 endstruc
 
 extern httpasm_upstream_create      ; httpasm_upstream * (const httpasm_upstream_options *, int *error)
-extern httpasm_upstream_destroy     ; void (upstream): after every server that used it stopped
+extern httpasm_upstream_destroy     ; void (upstream): releases the caller's reference (freed once no proxy or worker holds it)
 extern httpasm_exchange_send        ; int (exchange, upstream, request, body, length, done, context)
+
+; -----------------------------------------------------------------------------
+; The proxy (phase G2, httpasm.h "The proxy"): an httpasm_handler that routes each request by its
+; host to an upstream and relays the answer, behind access rules by the client's network and by
+; a client certificate's fingerprint; its routes, rules and fingerprints swap live.
+; -----------------------------------------------------------------------------
+; httpasm_access (an enum: 4 octets): what a rule asks of the clients of its network
+HTTPASM_ACCESS_ALLOW            equ 0   ; served
+HTTPASM_ACCESS_DENY             equ 1   ; answered 403
+HTTPASM_ACCESS_CERTIFICATE      equ 2   ; served over TLS with a listed client certificate; 403 otherwise
+
+; httpasm_proxy_route (httpasm.h): 32 octets.
+struc httpasm_proxy_route
+    .host:              resq 1  ; const uint8_t *: compared without case and the request's port; 0: the default route
+    .host_length:       resd 1  ; 1 to 255 (0 with no host)
+    .flags:             resd 1  ; zero
+    .upstream:          resq 1  ; httpasm_upstream *: the proxy holds its own reference
+    .reserved:          resq 1  ; zero
+endstruc
+
+; httpasm_access_rule (httpasm.h): 16 octets.
+struc httpasm_access_rule
+    .network:           resd 1  ; IPv4, network byte order, no bits set past the prefix
+    .prefix:            resd 1  ; 0 to 32
+    .access:            resd 1  ; httpasm_access
+    .reserved:          resd 1  ; zero
+endstruc
+
+; httpasm_proxy_options (httpasm.h): 56 octets.
+struc httpasm_proxy_options
+    .routes:            resq 1  ; const httpasm_proxy_route *: copied
+    .route_count:       resd 1  ; 1 to 1024
+    .rule_count:        resd 1  ; 0 to 256
+    .rules:             resq 1  ; const httpasm_access_rule *: copied; the first that holds the client decides
+    .fingerprints:      resq 1  ; const uint8_t *: SHA-256 of each listed client leaf certificate, 32 octets each
+    .fingerprint_count: resd 1  ; 0 to 65536
+    .flags:             resd 1  ; zero
+    .certificate_tls:   resq 1  ; const httpasm_tls13_server_config *: httpasm_proxy_tls_select's choice for
+                                ; clients a CERTIFICATE rule covers (it asks for a certificate); 0: none
+    .reserved:          resq 1  ; zero
+endstruc
+
+extern httpasm_proxy_create         ; httpasm_proxy * (const httpasm_proxy_options *, int *error)
+extern httpasm_proxy_update         ; int (proxy, options): a live swap of routes, rules and fingerprints
+extern httpasm_proxy_destroy        ; void (proxy): after every server that runs it stopped
+extern httpasm_proxy_handler        ; void (context = proxy, exchange): an httpasm_handler
+extern httpasm_proxy_tls_select     ; const httpasm_tls13_server_config * (context = proxy, address, port): a tls_select
 
 %endif

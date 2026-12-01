@@ -573,9 +573,18 @@ public sealed unsafe class UpstreamTests
 /// <param name="Target">The request-target.</param>
 /// <param name="Headers">Its header fields (later ones of a name win).</param>
 /// <param name="Body">Its body (Content-Length framed).</param>
+/// <param name="Head">Its head as it came, the request-line and every field line (CRLF between them): what a test
+/// counts repeated fields in, since <paramref name="Headers"/> keeps one value a name.</param>
 internal sealed record UpstreamRequest(int Connection, int Index, string Method, string Target,
-    IReadOnlyDictionary<string, string> Headers, byte[] Body)
+    IReadOnlyDictionary<string, string> Headers, byte[] Body, string Head)
 {
+    /// <summary>The field lines of a name, in order, as they came (case of the name does not matter).</summary>
+    /// <param name="name">The field name.</param>
+    /// <returns>Their values, trimmed.</returns>
+    public IReadOnlyList<string> All(string name) => Head.Split("\r\n").Skip(1)
+        .Where(l => l.IndexOf(':', StringComparison.Ordinal) is int c and > 0 && string.Equals(l[..c].Trim(), name, StringComparison.OrdinalIgnoreCase))
+        .Select(l => l[(l.IndexOf(':', StringComparison.Ordinal) + 1)..].Trim()).ToList();
+
     /// <summary>A header field's value, or null when it was not sent.</summary>
     /// <param name="name">The field name (case does not matter).</param>
     /// <returns>Its value, or null.</returns>
@@ -634,6 +643,9 @@ internal sealed class ScriptedUpstream : IDisposable
     /// <summary>Connections accepted so far.</summary>
     private int connections;
 
+    /// <summary>Connections the other side closed (a read met the end of its stream).</summary>
+    private int peerCloses;
+
     /// <summary>Starts listening and accepting.</summary>
     /// <param name="script">Decides each request's reply (called on the connection's thread).</param>
     public ScriptedUpstream(Func<UpstreamRequest, UpstreamReply> script)
@@ -649,6 +661,9 @@ internal sealed class ScriptedUpstream : IDisposable
 
     /// <summary>How many connections it accepted.</summary>
     public int Connections => Volatile.Read(ref connections);
+
+    /// <summary>How many connections the forwarder closed (each seen as the end of its stream).</summary>
+    public int PeerCloses => Volatile.Read(ref peerCloses);
 
     /// <summary>Every request read, in the order they came (across connections).</summary>
     public ConcurrentQueue<UpstreamRequest> Requests { get; } = new();
@@ -717,6 +732,7 @@ internal sealed class ScriptedUpstream : IDisposable
                     int n = socket.Receive(buffer);
                     if (n == 0)
                     {
+                        Interlocked.Increment(ref peerCloses);
                         return;
                     }
 
@@ -741,6 +757,7 @@ internal sealed class ScriptedUpstream : IDisposable
                     int n = socket.Receive(buffer);
                     if (n == 0)
                     {
+                        Interlocked.Increment(ref peerCloses);
                         return;
                     }
 
@@ -749,7 +766,7 @@ internal sealed class ScriptedUpstream : IDisposable
 
                 byte[] body = input.GetRange(0, length).ToArray();
                 input.RemoveRange(0, length);
-                var request = new UpstreamRequest(connection, ++index, start[0], start[1], headers, body);
+                var request = new UpstreamRequest(connection, ++index, start[0], start[1], headers, body, head);
                 Requests.Enqueue(request);
                 UpstreamReply reply = script(request);
                 if (reply.DelayMs > 0)

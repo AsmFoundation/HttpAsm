@@ -176,7 +176,7 @@ public sealed partial class Http2Tests
     /// <param name="tls">Whether h2spec connects over TLS (-t -k).</param>
     /// <returns>The run.</returns>
     /// <exception cref="InvalidOperationException">The h2spec process could not be started.</exception>
-    private static async Task RunH2spec(int port, bool tls)
+    internal static async Task RunH2spec(int port, bool tls)
     {
         var ct = TestContext.Current.CancellationToken;
         string? h2spec = Environment.GetEnvironmentVariable("HTTPASM_H2SPEC");

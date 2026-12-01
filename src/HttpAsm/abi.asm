@@ -38,7 +38,8 @@ httpasm_abi_version:
 ;   header: the slots follow), 38 httpasm_tls13_client_options, 39 httpasm_tls_delegation (4f3),
 ;   40 httpasm_hpke_params, 41 httpasm_hpke_context (4f4), 42 httpasm_tls_ech_key,
 ;   43 httpasm_tls_ech_config_params (4f5); 44 httpasm_upstream_member,
-;   45 httpasm_upstream_options (phase G);
+;   45 httpasm_upstream_options (phase G); 46 httpasm_proxy_route, 47 httpasm_access_rule,
+;   48 httpasm_proxy_options (phase G2);
 ;   0 for anything else.
 ;   In: edi. Out: eax. Clobbers rcx and the flags.
 ; -----------------------------------------------------------------------------
@@ -91,6 +92,9 @@ struct_sizes:
     dd httpasm_tls_ech_config_params_size
     dd httpasm_upstream_member_size
     dd httpasm_upstream_options_size
+    dd httpasm_proxy_route_size         ; 46 (phase G2: the proxy module, proxy.asm)
+    dd httpasm_access_rule_size         ; 47
+    dd httpasm_proxy_options_size       ; 48
 STRUCT_SIZES equ ($ - struct_sizes) / 4
 
 section .text

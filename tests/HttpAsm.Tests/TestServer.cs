@@ -155,18 +155,59 @@ internal sealed unsafe class TestServer : IDisposable
     /// (0: the library's default, 240).</param>
     /// <param name="tls">HTTPS (M2 step 5): a TLS server configuration (<see cref="HttpsConfig"/>:
     /// it must outlive the server) for every connection; null: cleartext.</param>
+    /// <param name="tlsSelect">(Phase G) An httpasm_tls_select_fn choosing each connection's configuration by its
+    /// client's address (0: none; needs <paramref name="tls"/>).</param>
+    /// <param name="tlsSelectContext">Its first argument.</param>
     /// <exception cref="InvalidOperationException">The server could not be created or started, or an io_uring run
     /// (<see cref="UringRun"/>) that requires io_uring (<see cref="RequireUring"/>) did not get it for every worker.</exception>
     public TestServer(Action<Exchange> handler, uint workers = 2, uint idleMs = 0, ulong maxBody = 0, H1Limits limits = default, ushort flags = 0,
-        uint minDataRate = 0, HttpsConfig? tls = null)
+        uint minDataRate = 0, HttpsConfig? tls = null, nint tlsSelect = 0, nint tlsSelectContext = 0)
+        : this(handler, 0, 0, workers, idleMs, maxBody, limits, flags, minDataRate, tls, tlsSelect, tlsSelectContext)
+    {
+    }
+
+    /// <summary>
+    /// Creates and starts a server whose handler is native code itself (an httpasm_handler such as
+    /// httpasm_proxy_handler), called by the workers with no managed step between: what a program does.
+    /// </summary>
+    /// <param name="nativeHandler">The httpasm_handler.</param>
+    /// <param name="nativeContext">Its first argument.</param>
+    /// <param name="workers">Worker threads.</param>
+    /// <param name="tls">HTTPS: a TLS server configuration for every connection; null: cleartext.</param>
+    /// <param name="tlsSelect">(Phase G) An httpasm_tls_select_fn (0: none; needs <paramref name="tls"/>).</param>
+    /// <param name="tlsSelectContext">Its first argument.</param>
+    /// <exception cref="InvalidOperationException">As the managed handler's constructor.</exception>
+    public TestServer(nint nativeHandler, nint nativeContext, uint workers = 2, HttpsConfig? tls = null, nint tlsSelect = 0,
+        nint tlsSelectContext = 0)
+        : this(null, nativeHandler, nativeContext, workers, 0, 0, default, 0, 0, tls, tlsSelect, tlsSelectContext)
+    {
+    }
+
+    /// <summary>Creates and starts the server either constructor describes.</summary>
+    /// <param name="handler">The managed handler, or null when <paramref name="nativeHandler"/> is given.</param>
+    /// <param name="nativeHandler">A native httpasm_handler (0: the managed one through <see cref="OnRequest"/>).</param>
+    /// <param name="nativeContext">The native handler's first argument.</param>
+    /// <param name="workers">Worker threads.</param>
+    /// <param name="idleMs">The idle timeout (0: the default).</param>
+    /// <param name="maxBody">The body limit (0: the default).</param>
+    /// <param name="limits">The heads' limits.</param>
+    /// <param name="flags">HTTPASM_SERVER_* (io_uring added in an io_uring run).</param>
+    /// <param name="minDataRate">The transfers' minimum rate (0: the default).</param>
+    /// <param name="tls">The TLS configuration, or null.</param>
+    /// <param name="tlsSelect">The httpasm_tls_select_fn, or 0.</param>
+    /// <param name="tlsSelectContext">Its first argument.</param>
+    /// <exception cref="InvalidOperationException">The server could not be created or started, or an io_uring run
+    /// that requires io_uring did not get it for every worker.</exception>
+    private TestServer(Action<Exchange>? handler, nint nativeHandler, nint nativeContext, uint workers, uint idleMs, ulong maxBody,
+        H1Limits limits, ushort flags, uint minDataRate, HttpsConfig? tls, nint tlsSelect, nint tlsSelectContext)
     {
         Https = tls is not null;
-        this.handler = handler;
+        this.handler = handler ?? (_ => throw new InvalidOperationException("a native handler's server has no managed one"));
         self = GCHandle.Alloc(this);
         var options = new ServerOptions
         {
-            Handler = (nint)(delegate* unmanaged[Cdecl]<nint, nint, void>)&OnRequest,
-            Context = GCHandle.ToIntPtr(self),
+            Handler = nativeHandler != 0 ? nativeHandler : (nint)(delegate* unmanaged[Cdecl]<nint, nint, void>)&OnRequest,
+            Context = nativeHandler != 0 ? nativeContext : GCHandle.ToIntPtr(self),
             Workers = workers,
             IdleTimeoutMs = idleMs,
             MaxBody = maxBody,
@@ -175,6 +216,8 @@ internal sealed unsafe class TestServer : IDisposable
             Flags = (ushort)(flags | (UringRun ? ServerIo.AskUring : 0)),
             MinDataRate = minDataRate,
             Tls = tls?.Pointer ?? 0,
+            TlsSelect = tlsSelect,
+            TlsSelectContext = tlsSelectContext,
         };
         int error = 0;
         server = Native.ServerCreate(&options, &error);
