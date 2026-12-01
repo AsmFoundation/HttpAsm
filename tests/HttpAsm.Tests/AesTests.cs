@@ -151,6 +151,43 @@ public sealed unsafe class AesTests
         Assert.True(new ReadOnlySpan<byte>(&k, sizeof(AesKey)).IndexOfAnyExcept((byte)0xA5) < 0, "a refused init wrote into the key");
     }
 
+    /// <summary>
+    /// Every octet of an expanded key is the key's alone: an AES-128 key made over a struct full
+    /// of 0xEE, and over one that held an AES-256 key, equals the same key made over zeros, all 496
+    /// octets - the four round-key slots AES-128 does not use are zeroed in both schedules, so no
+    /// stale key's last round keys (secret octets) stay behind. The suite runs at every tier: the
+    /// AES-NI schedule and v1's both. (tests/native/tiers compares keys made at every tier octet
+    /// for octet, and met stale stack octets in those slots once another check ran before it.)
+    /// </summary>
+    [Fact]
+    public void WritesEveryOctetOfTheKey()
+    {
+        Platform.RequireLinuxX64();
+        var random = new Random(197_0);
+        for (int i = 0; i < 50; i++)
+        {
+            byte[] key128 = new byte[16], key256 = new byte[32];
+            random.NextBytes(key128);
+            random.NextBytes(key256);
+            AesKey clean, filled, reused;
+            new Span<byte>(&clean, sizeof(AesKey)).Clear();
+            new Span<byte>(&filled, sizeof(AesKey)).Fill(0xEE);
+            fixed (byte* p = key128, q = key256)
+            {
+                Assert.Equal(0, Native.AesInit(&clean, p, 16));
+                Assert.Equal(0, Native.AesInit(&filled, p, 16));
+                Assert.Equal(0, Native.AesInit(&reused, q, 32));
+                Assert.Equal(0, Native.AesInit(&reused, p, 16));
+            }
+
+            ReadOnlySpan<byte> expected = new(&clean, sizeof(AesKey));
+            Assert.True(expected.SequenceEqual(new ReadOnlySpan<byte>(&filled, sizeof(AesKey))), "a slot kept the struct's old octets (0xEE)");
+            Assert.True(expected.SequenceEqual(new ReadOnlySpan<byte>(&reused, sizeof(AesKey))), "a slot kept the AES-256 key's round keys");
+            Assert.True(expected.Slice(176, 64).IndexOfAnyExcept((byte)0) < 0, "AES-128's unused round-key slots are not zero");
+            Assert.True(expected.Slice(240 + 176, 64).IndexOfAnyExcept((byte)0) < 0, "AES-128's unused compressed slots are not zero");
+        }
+    }
+
     /// <summary>One block under a key, through httpasm_aes_init and httpasm_aes_encrypt_block.</summary>
     /// <param name="key">16 or 32 octets.</param>
     /// <param name="block">16 octets.</param>

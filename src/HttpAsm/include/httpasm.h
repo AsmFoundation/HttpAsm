@@ -453,7 +453,9 @@ typedef struct httpasm_aes_key {
 } httpasm_aes_key;
 
 /* Expands a 16-octet (AES-128) or 32-octet (AES-256) key. Returns 0, or -1 for any other
- * length (k is then untouched). */
+ * length (k is then untouched). Every octet of k is written - the round-key slots a shorter key
+ * does not use are zeroed - so a k that held another key keeps nothing of it, and the same key
+ * makes the same 496 octets at every CPU tier. */
 int httpasm_aes_init(httpasm_aes_key *k, const uint8_t *key, size_t length);
 
 /* Encrypts one block (in and out may be the same octets). */

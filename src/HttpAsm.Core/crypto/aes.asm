@@ -567,7 +567,11 @@ aes_schedule_ni:
 ; -----------------------------------------------------------------------------
 ; int httpasm_aes_init(httpasm_aes_key *k, const uint8_t *key, size_t length)
 ;   Expands a 16-octet (AES-128) or 32-octet (AES-256) key into both schedules. Returns 0, or
-;   -1 for any other length (k untouched).
+;   -1 for any other length (k untouched). Every one of k's 496 octets is written: the slots
+;   past the last round key (AES-128 uses 11 of the 15) are zeroed in both schedules (M3 step 2:
+;   a struct that held an AES-256 key keeps none of its last round keys - secret octets - and a
+;   key is a function of the key octets alone, the same at every tier: tests/native/tiers
+;   compares all 496, which met stale stack octets there once another check ran before it).
 ; -----------------------------------------------------------------------------
 global httpasm_aes_init:function (httpasm_aes_init.end - httpasm_aes_init)
 align 16
@@ -594,6 +598,22 @@ httpasm_aes_init:
 .ni:
     call    aes_schedule_ni
 .compress:
+    ; Both schedules' slots past the last round key zeroed (see the header): 16 octets a slot
+    ; in each from (rounds + 1) * 16 to 240 - none for AES-256. Before the compression, which
+    ; reads the slot after an odd count's last key (and keeps nothing of it): zeros, not a stale
+    ; key's octets, pass through its registers.
+    mov     ecx, [rbx + httpasm_aes_key.rounds]
+    inc     ecx
+    shl     ecx, 4                          ; the octets the round keys take
+    pxor    xmm0, xmm0
+.tail:
+    cmp     ecx, 240
+    jae     .tail_done
+    movdqu  [rbx + httpasm_aes_key.round_keys + rcx], xmm0
+    movdqu  [rbx + httpasm_aes_key.ct + rcx], xmm0
+    add     ecx, 16
+    jmp     .tail
+.tail_done:
     mov     rdi, rbx
     call    aes_ct_compress
     pop     rbx
