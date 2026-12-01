@@ -1285,6 +1285,10 @@ static int start_client(struct link *l, const struct config *c, const struct cre
     config->key = cred->key;
     config->random = httpasm_tls_random;
     config->time = shim_time;
+    /* shim_time is held between readings and moved only by -resumption-delay: exact milliseconds,
+     * so a ticket's age goes as the readings' difference (the runner checks it to the
+     * millisecond: TLS13-TestValidTicketAge-Client); a floored real clock would take 1 ms off */
+    config->flags = HTTPASM_TLS_CLIENT_EXACT_CLOCK;
     config->max_message = c->max_cert_list > 0 ? (uint32_t)c->max_cert_list : MESSAGE_DEFAULT;
     fill_lists(c, config->groups, &config->group_count, config->suites, &config->suite_count);
     if (c->key_shares.set) {

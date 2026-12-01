@@ -1272,18 +1272,25 @@ ha_tls_client_hello:
     call    ha_tls_now                      ; (the session's check saw a clock that reads)
     mov     rdi, [rsp + CH_CURSOR]
     mov     rsi, [rbx + httpasm_tls13_connection.session]
-    ; Our age is D - 1, never D: both readings are the clock's milliseconds floored, so their
-    ; difference D can run over the true age by up to 1 ms (received at x.9 ms, now at y.1),
-    ; while a server's view is a precise span truncated - and GnuTLS refuses the early data of a
-    ; client whose age exceeds its own (anti_replay.c: "the server's view of ticket age" never
-    ; smaller), which made 0-RTT against gnutls-serv fail at random. D - 1 is under the true age,
-    ; so under every server's view; a millisecond short is nothing to a freshness window (8.3:
-    ; seconds). A clock gone back, or D 0, gives 0.
+    ; Our age is D - 1 on a floored clock, D on an exact one: a real clock's readings are its
+    ; milliseconds floored (httpasm_tls_time's), so their difference D can run over the true age
+    ; by up to 1 ms (received at x.9 ms, now at y.1), while a server's view is a precise span
+    ; truncated - and GnuTLS refuses the early data of a client whose age exceeds its own
+    ; (anti_replay.c: "the server's view of ticket age" never smaller), which made 0-RTT against
+    ; gnutls-serv fail at random. D - 1 is under the true age, so under every server's view; a
+    ; millisecond short is nothing to a freshness window (8.3: seconds). A configuration whose
+    ; clock reads exact milliseconds (HTTPASM_TLS_CLIENT_EXACT_CLOCK: a simulated clock, as
+    ; BoGo's shim keeps one and checks the age to the millisecond) gets D itself. A clock gone
+    ; back, or D 0, gives 0.
+    mov     rcx, [rbx + httpasm_tls13_connection.config]
+    xor     r8d, r8d
+    test    dword [rcx + httpasm_tls13_client_config.flags], HTTPASM_TLS_CLIENT_EXACT_CLOCK
+    setz    r8b                             ; 1 to take off: the clock is floored
     xor     ecx, ecx
     sub     rax, [rsi + CS_RECEIVED]
     cmovb   rax, rcx                        ; received "later" than now: the clock went back
-    sub     rax, 1
-    cmovb   rax, rcx                        ; D was 0: no age yet
+    sub     rax, r8
+    cmovb   rax, rcx                        ; D was 0 (floored): no age yet
     add     eax, [rsi + CS_AGE_ADD]         ; obfuscated_ticket_age: + ticket_age_add, mod 2^32
     mov     r8d, eax
     movzx   ecx, word [rsi + CS_TICKET_LENGTH]

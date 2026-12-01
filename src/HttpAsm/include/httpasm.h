@@ -2609,6 +2609,17 @@ int httpasm_tls13_key_update_read(const uint8_t *body, size_t length);
                                              * records of 2^14: an outer hello may take two);
                                              * init refuses a max_message under the largest
                                              * inner hello and 1,024 */
+#define HTTPASM_TLS_CLIENT_EXACT_CLOCK 1024 /* client config flags: the clock reads exact
+                                             * milliseconds (a simulated clock, held between
+                                             * readings: a test's, BoGo's shim's), so a resumed
+                                             * ticket's age is offered as the readings' difference
+                                             * D itself. Without it the client offers D - 1 (0 at
+                                             * least): readings floored from a finer clock -
+                                             * httpasm_tls_time's - put D up to 1 ms over the true
+                                             * age, and a server whose own view is the smaller
+                                             * refuses the early data (GnuTLS does). Footgun: set
+                                             * on a floored clock, 0-RTT to such servers fails at
+                                             * random (15% of loopback resumptions measured) */
 
 /* Delegated credentials (RFC 9345; 4f3): a short-lived key a certificate's owner delegates TLS
  * authentication to - a front end serving with a key that expires within days, the certificate's

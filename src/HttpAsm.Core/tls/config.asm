@@ -470,7 +470,7 @@ httpasm_tls13_client_config_init:
     call    ha_tls_config_lists
     test    eax, eax
     jnz     .done
-    test    dword [rbx + httpasm_tls13_client_config.flags], ~(HTTPASM_TLS_CLIENT_POST_AUTH | HTTPASM_TLS_CLIENT_TICKET_REQUEST | HTTPASM_TLS_CLIENT_DELEGATED_CREDENTIALS | HTTPASM_TLS_CLIENT_ECH)
+    test    dword [rbx + httpasm_tls13_client_config.flags], ~(HTTPASM_TLS_CLIENT_POST_AUTH | HTTPASM_TLS_CLIENT_TICKET_REQUEST | HTTPASM_TLS_CLIENT_DELEGATED_CREDENTIALS | HTTPASM_TLS_CLIENT_ECH | HTTPASM_TLS_CLIENT_EXACT_CLOCK)
     jnz     .refused
     ; (4f3) taking a server's credential needs a clock to judge its expiry by
     test    dword [rbx + httpasm_tls13_client_config.flags], HTTPASM_TLS_CLIENT_DELEGATED_CREDENTIALS

@@ -119,6 +119,12 @@ internal sealed unsafe class TlsTickets : IDisposable
     {
         c->Time = RealTime ? LibraryClock() : &TlsClock.Read;
         c->TimeContext = RealTime ? null : clock.Cell;
+        if (!RealTime)
+        {
+            // the test clock reads exact milliseconds (held, moved by the tests alone): a ticket's
+            // age goes as the readings' difference; the library's floored clock would take 1 ms off
+            c->Flags |= TlsEngine.ClientExactClock;
+        }
     }
 
     /// <summary>Allocates the keys (one added) and the filter (initialized a generation

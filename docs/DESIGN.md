@@ -3211,9 +3211,19 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
        exceeds its own view (a precise span, truncated). `tls/client.asm` offers D - 1 (0 for
        D 0, or a clock gone back): under the true age, so under every server's view, and a
        millisecond is nothing to a freshness window. Measured against gnutls-serv 3.8.3: 3
-       runs in 20 failed before, 0 in 60 after; `TlsResumptionTests.OffersATicketAgeNeverOverTheTrueAge`
-       holds the edges (moved 0, 1, 2, 5,000 ms, and back), the boundary tests moved a
-       millisecond with the rule, and `tests/fuzz/tls_session.c`'s model learned it.
+       runs in 20 failed before, 0 in 60 after. CI's next run showed the rule's other side:
+       BoGo's TLS13-TestValidTicketAge-Client holds the client's age to the runner's exactly
+       (10,000 ms on the shim's clock, which the runner sets and holds: readings of a simulated
+       clock are exact, D is the true age, and D - 1 a millisecond under it). So the rule
+       follows the clock: `HTTPASM_TLS_CLIENT_EXACT_CLOCK`, a client configuration flag,
+       declares the clock exact and the age offered is then D itself; without it, D - 1. The
+       BoGo shim sets it, as the .NET tests' simulated clocks do (`TlsResumptionHarness`);
+       httpasm_tls_time's real clock, floored, leaves it clear (the header names the footgun:
+       the flag on a floored clock fails 0-RTT to GnuTLS at random).
+       `TlsResumptionTests.OffersATicketAgeNeverOverTheTrueAge` holds both clocks' edges -
+       moved 0, 1, 2 and 5,000 ms and back, floored 0, 0, 1, 4,999 and 0, exact 0, 1, 2, 5,000
+       and 0 - the boundary tests keep their exact values, and `tests/fuzz/tls_session.c`'s
+       model (no flag) offers D - 1.
    - **6f, fuzzing of every TLS parser** (done 2026-12-01). A campaign first: the 17 fuzzers
      that reach TLS's parsers - `tls_server`, `tls_client`, `tls_messages`, `tls_record`,
      `certcomp`, `ech`, `hpke`, `delegated`, `x509`, `asn1`, `pem`, `key`, the HTTPS drivers'

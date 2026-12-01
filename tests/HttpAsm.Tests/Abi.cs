@@ -2281,6 +2281,10 @@ internal static class TlsEngine
     /// <summary>HTTPASM_TLS_CLIENT_ECH (4f5): a client configuration whose connections may offer ECH.</summary>
     public const uint ClientEch = 256;
 
+    /// <summary>HTTPASM_TLS_CLIENT_EXACT_CLOCK: the client's clock reads exact milliseconds (a test's simulated
+    /// clock), so a ticket's age goes as the readings' difference; without it, 1 ms less (a floored clock's).</summary>
+    public const uint ClientExactClock = 1024;
+
     /// <summary>HTTPASM_TLS_GREASE_ECH: an options flag - GREASE ECH without configurations.</summary>
     public const uint GreaseEch = 2;
 

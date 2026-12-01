@@ -1337,6 +1337,10 @@ HTTPASM_TLS_CLIENT_DELEGATED_CREDENTIALS equ 128   ; (4f3, RFC 9345 4.1.1) the C
 HTTPASM_TLS_CLIENT_ECH          equ 256     ; (4f5, RFC 9849) connections may offer ECH (their options'
                                             ; .ech_configs): .memory and .output_min count the ECH
                                             ; span and the outer ClientHello's room
+HTTPASM_TLS_CLIENT_EXACT_CLOCK  equ 1024    ; the clock reads exact milliseconds (a simulated one):
+                                            ; a ticket's age offered as the readings' difference D;
+                                            ; without it D - 1 (floored readings: never over the
+                                            ; true age, which GnuTLS requires)
 
 ; Delegated credentials (4f3, RFC 9345)
 HTTPASM_TLS_DC_MAX              equ 65531   ; a credential's octets at most: its extension (4 octets

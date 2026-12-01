@@ -637,7 +637,9 @@ public sealed class TlsClientInteropTests
         using var server = new SServer(TlsOpenSslCliTests.Make("p256"), "-Verify 1 -verify_return_error", ours.Certificate);
         using var client = new TlsClientHarness(keyFile: ours.Key, chain: [ours.Certificate]);
         Connect(server, client, c => Lines(server, c));
-        Assert.Contains("verify return:1", server.Printed);
+        // (waited for: s_server prints its verification after the handshake, and under load the
+        // line can arrive after our side is connected - a snapshot read failed once in a full run)
+        Assert.True(server.WaitFor("verify return:1"), $"s_server did not verify: {server.Printed}");
     }
 
     /// <summary>
@@ -666,6 +668,8 @@ public sealed class TlsClientInteropTests
                 Assert.True(server.WaitFor($"after {command.Trim()}"), $"{command.Trim()}: s_server did not get our line:\n{server.Printed}");
             }
         });
-        Assert.Contains("verify return:1", server.Printed);
+        // (waited for: s_server prints its verification after the handshake, and under load the
+        // line can arrive after our side is connected - a snapshot read failed once in a full run)
+        Assert.True(server.WaitFor("verify return:1"), $"s_server did not verify: {server.Printed}");
     }
 }
