@@ -29,7 +29,8 @@
  *     init must answer 0 exactly then and -2 otherwise, writing nothing at all when it refuses
  *     (the connection and its memory keep the pattern they held). A taken session's hello is
  *     read back: one pre_shared_key, last, its one identity the session's ticket exactly, its
- *     obfuscated_ticket_age the session's age by the clock plus its ticket_age_add (mod 2^32),
+ *     obfuscated_ticket_age the session's age by the clock less 1 ms (0 at least: the client
+ *     never offers more than the true age) plus its ticket_age_add (mod 2^32),
  *     its binder the one RFC 9846 4.3.11.2 makes from the session's PSK under its suite's hash
  *     over the hello cut after the identities (httpasm_tls13_binder, computed here); early_data
  *     offered, and change_cipher_spec after the hello, exactly when the flag was given and the
@@ -707,8 +708,12 @@ static void run_session(size_t t, const uint8_t *blob, size_t n, int named, int 
                "the identities of a %zu-octet ticket", ticket);
     FUZZ_CHECK(((size_t)psk[2] << 8 | psk[3]) == ticket && memcmp(psk + 4, blob + CS_TICKET, ticket) == 0,
                "the identity is not the session's ticket");
+    /* the client offers D - 1, never D: its two clock readings are floored milliseconds, so D
+     * may run up to 1 ms over the true age, and a server whose view is the smaller (GnuTLS)
+     * refuses the early data; 0 when D is 0 or the clock went back */
     uint64_t now = fuzz_clock(NULL), received = le64(blob + CS_RECEIVED);
-    uint32_t age = (uint32_t)((now >= received ? now - received : 0) + le32(blob + CS_AGE_ADD));
+    uint64_t d = now > received ? now - received : 0;
+    uint32_t age = (uint32_t)((d > 0 ? d - 1 : 0) + le32(blob + CS_AGE_ADD));
     const uint8_t *a = psk + 4 + ticket;
     FUZZ_CHECK(((uint32_t)a[0] << 24 | (uint32_t)a[1] << 16 | (uint32_t)a[2] << 8 | a[3]) == age, "obfuscated_ticket_age");
     const uint8_t *binders = a + 4;

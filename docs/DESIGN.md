@@ -3203,6 +3203,17 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
      harness matter: rustls's tlsclient-mio connects to the first address a name resolves to,
      and the runner's "localhost" is ::1 first (WSL's is 127.0.0.1); it is given 127.0.0.1, as
      httpasm-serve listens on IPv4 (the library has no IPv6 yet).
+     - **The client's ticket age** (found by CI during M3, 2026-12-01): "gnutls: httpasm-peer
+       resumes with it, 0-RTT accepted" failed twice in a row as early=rejected - a bug in the
+       library, not the harness. The client offered D = now - received, two readings of a
+       clock in floored milliseconds, which runs up to 1 ms over the true age; GnuTLS's
+       anti-replay check (lib/tls13/anti_replay.c) refuses early data whenever the client's age
+       exceeds its own view (a precise span, truncated). `tls/client.asm` offers D - 1 (0 for
+       D 0, or a clock gone back): under the true age, so under every server's view, and a
+       millisecond is nothing to a freshness window. Measured against gnutls-serv 3.8.3: 3
+       runs in 20 failed before, 0 in 60 after; `TlsResumptionTests.OffersATicketAgeNeverOverTheTrueAge`
+       holds the edges (moved 0, 1, 2, 5,000 ms, and back), the boundary tests moved a
+       millisecond with the rule, and `tests/fuzz/tls_session.c`'s model learned it.
    - **6f, fuzzing of every TLS parser** (done 2026-12-01). A campaign first: the 17 fuzzers
      that reach TLS's parsers - `tls_server`, `tls_client`, `tls_messages`, `tls_record`,
      `certcomp`, `ech`, `hpke`, `delegated`, `x509`, `asn1`, `pem`, `key`, the HTTPS drivers'
@@ -3245,7 +3256,8 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
        stated rules, held both ways: a session is taken (0) exactly when the model takes it,
        else -2 with nothing written at all (the connection and its memory keep the pattern
        they held), and a taken session's hello carries its ticket as the one identity, its
-       obfuscated age (the session's age by the clock plus ticket_age_add) and the binder RFC
+       obfuscated age (the session's age by the clock less 1 ms - see below - plus
+       ticket_age_add) and the binder RFC
        9846 4.3.11.2 makes from its PSK (computed by the harness with
        `httpasm_tls13_binder`), with early_data and change_cipher_spec exactly when 0-RTT is
        allowed; a list is refused (-3, nothing written) exactly when it does not read, else its

@@ -174,7 +174,8 @@ public sealed unsafe class TlsResumptionTests
     /// only (4.7.1-7's MAY, sending them with the server's Finished, not taken: the client could
     /// not have read them in the flight, which it would refuse). Resumed with the first: the hello
     /// offers psk_dhe_ke and the ticket last, its age
-    /// obfuscated (the 5 s the clocks moved plus age_add); the server takes it with a key
+    /// obfuscated (the 5 s the clocks moved, less the millisecond the client keeps under its
+    /// floored readings' difference, plus age_add); the server takes it with a key
     /// exchange still (the client's share, its own drawn) and no certificate: no CertificateVerify
     /// draw, no chain either side keeps; both report RESUMED, the client the leaf's hash the
     /// session carried, the server 1 (no client certificate behind it); one new ticket; data both
@@ -241,7 +242,10 @@ public sealed unsafe class TlsResumptionTests
             Assert.DoesNotContain(extensions, e => e.Type == 42);                     // no 0-RTT asked
             (var identities, var binders) = Offer(extensions[^1].Data);
             Assert.Equal(TlsSession.TicketOf(sessions[0]), Assert.Single(identities).Identity);
-            Assert.Equal(unchecked(5000u + BitConverter.ToUInt32(sessions[0], TlsSession.AgeAdd)), identities[0].Age);
+            // 4,999 ms: the clocks moved 5,000, and the client reports D - 1 (its two readings are
+            // floored milliseconds, so D may run up to 1 ms over the true age; a server's view is
+            // never the smaller - GnuTLS refuses 0-RTT when it is)
+            Assert.Equal(unchecked(4999u + BitConverter.ToUInt32(sessions[0], TlsSession.AgeAdd)), identities[0].Age);
             Assert.Equal(hashLength, Assert.Single(binders).Length);
 
             TlsPump.Seen seen = TlsPump.Run(client, server);
@@ -291,6 +295,38 @@ public sealed unsafe class TlsResumptionTests
         }
 
         Assert.Equal(data, atClient.ToArray());
+    }
+
+    /// <summary>
+    /// The age a client offers (4.3.11.1: the time since it received the ticket, in milliseconds)
+    /// is never over the true age, since servers judge it against their own view and GnuTLS
+    /// refuses the 0-RTT of a client whose age is the larger: the client's two readings are its
+    /// clock's milliseconds floored, so their difference D can run up to 1 ms over the true age,
+    /// and it offers D - 1. The edges: a clock that has not moved (D 0), or moved 1 ms, offers 0 -
+    /// never a wrapped -1 - and a clock gone back offers 0 (the ticket stays usable: no age yet).
+    /// Each age read from the hello's pre_shared_key, its ticket_age_add taken off.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9846-4.3.11.1-1")]
+    public void OffersATicketAgeNeverOverTheTrueAge()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new TlsTickets();
+        List<byte[]> sessions = Tickets(world, world.ServerSettings());
+        uint ageAdd = BitConverter.ToUInt32(sessions[0], TlsSession.AgeAdd);
+        ulong received = world.Client.Now;
+        foreach ((long move, uint age) in new[] { (0L, 0u), (1L, 0u), (2L, 1u), (5_000L, 4_999u), (-1_000L, 0u) })
+        {
+            world.Client.Now = (ulong)((long)received + move);
+            using TlsClientHarness client = Client(world.ClientSettings(), sessions[0]);
+            Assert.Equal(0, client.InitAnswer);
+            var extensions = TlsClientTests.Extensions(FirstHello(client.Peek()));
+            Assert.Equal(41, extensions[^1].Type);
+            (var identities, _) = Offer(extensions[^1].Data);
+            Assert.True(unchecked(Assert.Single(identities).Age - ageAdd) == age, $"the clock moved {move} ms: age {unchecked(identities[0].Age - ageAdd)}, expected {age}");
+        }
+
+        world.Client.Now = received;
     }
 
     /// <summary>
@@ -914,9 +950,11 @@ public sealed unsafe class TlsResumptionTests
         Rejected("a retry", sessions[1], world.ServerSettings(maxEarlyData: 4096), TlsEngine.EventResumed, serverGroups: [TlsEngine.Secp256r1],
             clientGroups: [TlsEngine.X25519, TlsEngine.Secp256r1]);
         Rejected("another suite of its hash", sessions[2], world.ServerSettings(maxEarlyData: 4096), TlsEngine.EventResumed, [0x1303], clientSuites: [0x1303, 0x1301]);
-        world.Client.Now += TlsTickets.Tolerance + 1;
+        // (+ 2: the client reports its clock's move less 1 ms - D - 1 - so the age is off by
+        // tolerance + 1)
+        world.Client.Now += TlsTickets.Tolerance + 2;
         Rejected("an age off by more than the tolerance", sessions[3], world.ServerSettings(maxEarlyData: 4096), TlsEngine.EventResumed);
-        world.Client.Now -= TlsTickets.Tolerance + 1;
+        world.Client.Now -= TlsTickets.Tolerance + 2;
         using (var fresh = new TlsTickets())
         {
             // a filter started at the server's now: its first generation
@@ -1011,7 +1049,7 @@ public sealed unsafe class TlsResumptionTests
         Platform.RequireLinuxX64();
         using var world = new TlsTickets();
         List<byte[]> sessions = Tickets(world, world.ServerSettings(maxEarlyData: 65536));
-        world.Client.Now += TlsTickets.Tolerance + 1;                         // the age off: 0-RTT rejected
+        world.Client.Now += TlsTickets.Tolerance + 2;                         // the age off by tolerance + 1 (D - 1): 0-RTT rejected
         foreach ((int octets, bool fails) in new[] { (60_000, false), (65_536 + 1, true) })
         {
             byte[] session = (byte[])sessions[octets > 65536 ? 1 : 0].Clone();
@@ -1121,18 +1159,19 @@ public sealed unsafe class TlsResumptionTests
 
         // (M2 step 6c) single use is no freshness check: a hello whose expected arrival lies more
         // than 10 s (TE_FRESHNESS, 8.3's figure) from the server's now resumes, its 0-RTT refused;
-        // 10 s exactly, either way, is taken (the client's clock moved: its age of the ticket)
+        // 10 s exactly, either way, is taken (the client's clock moved: its age of the ticket, which
+        // it reports as the move less 1 ms - D - 1 - so 10,002 ms of move is an age of 10,001)
         List<byte[]> skewed = Tickets(world, settings);
-        world.Client.Now += 10_001;
+        world.Client.Now += 10_002;
         Assert.False(Resumed(skewed[0], TlsEngine.EventResumed | TlsEngine.EventEarlyRejected, settings));
-        world.Client.Now -= 10_001;
+        world.Client.Now -= 10_002;
         world.Server.Now += 10_001;
         Assert.False(Resumed(skewed[1], TlsEngine.EventResumed | TlsEngine.EventEarlyRejected, settings));
         world.Server.Now -= 10_001;
         List<byte[]> edge = Tickets(world, settings);
-        world.Client.Now += 10_000;
+        world.Client.Now += 10_001;
         Assert.True(Resumed(edge[0], TlsEngine.EventResumed | TlsEngine.EventEarlyAccepted, settings));
-        world.Client.Now -= 10_000;
+        world.Client.Now -= 10_001;
         world.Server.Now += 10_000;
         Assert.True(Resumed(edge[1], TlsEngine.EventResumed | TlsEngine.EventEarlyAccepted, settings));
         world.Server.Now -= 10_000;
