@@ -277,6 +277,45 @@ public sealed unsafe class TlsServerEdgeTests
     }
 
     /// <summary>
+    /// After its own close_notify the server sends nothing more - no KeyUpdate answer, and no
+    /// error alert when the client's records then fail the connection (RFC 9846 6.1: close_notify
+    /// closes the sender's write side; it tells the peer "the sender will not send any more
+    /// messages on this connection") - while it still reads what the client sends (6.1 closes
+    /// one direction): data arrives after the close, a KeyUpdate asking for ours is read and
+    /// left unanswered (the client's next record still opens under the client's next key), and
+    /// a record of no TLS 1.3 content type is reported as the failure it is (FAILED,
+    /// unexpected_message) with nothing queued. M2 step 6f's tls_post fuzzer found the alert
+    /// sealed after the close_notify; without ha_tls_fail's TF_CLOSED check the last assertion
+    /// fails.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9846-6.1-3")]
+    public void SendsNothingAfterItsCloseNotify()
+    {
+        Platform.RequireLinuxX64();
+        (TlsServerHarness server, TlsTestClient client) = Connected();
+        using (server)
+        using (client)
+        {
+            Assert.Equal(0, server.Close());
+            client.Take(server.TakeOutput());
+            Assert.Equal([((byte)1, (byte)0)], client.Alerts);              // close_notify, warning
+            TlsServerHarness.Received data = server.Receive(client.SealData([1, 2, 3]));
+            Assert.True(data.Answer > 0 && data.Event.Kind == TlsEngine.EventData, $"data after our close: {data.Answer}, event {data.Event.Kind}");
+            Assert.Equal([1, 2, 3], data.Data);
+            TlsServerHarness.Received update = server.Receive(client.KeyUpdate(true));
+            Assert.True(update.Answer > 0 && update.Event.Kind == TlsEngine.EventNone, $"the KeyUpdate: {update.Answer}, alert {update.Event.Alert}");
+            Assert.Empty(server.TakeOutput());                              // (no answer after the close)
+            TlsServerHarness.Received more = server.Receive(client.SealData([4]));
+            Assert.True(more.Answer > 0 && more.Event.Kind == TlsEngine.EventData, $"data under the client's next key: {more.Answer}, alert {more.Event.Alert}");
+            TlsServerHarness.Received r = server.Receive(client.Seal(99, [1]));    // no TLS 1.3 type (5)
+            Assert.True(r.Answer == -1 && r.Event.Kind == TlsEngine.EventFailed && r.Event.Alert == 10 && r.Event.Flags == 0,
+                        $"the unknown type: {r.Answer}, alert {r.Event.Alert}");
+            Assert.Empty(server.TakeOutput());                              // no alert after our close_notify
+        }
+    }
+
+    /// <summary>
     /// A caller that took only part of the output (its socket took that much): the rest stays
     /// queued, and what is sent next goes after it, the queued octets moved to the span's front
     /// first - so a record that would not fit behind them does (send takes it whole). The client

@@ -513,7 +513,9 @@ public sealed unsafe class TlsEchClientTests
     /// unknown KDF), a public_name 6.1.7 rejects (an IPv4 literal), a mandatory extension it does
     /// not know, one whose HPKE info ("tls ech" || 0 || ECHConfig) would not fit the client's area
     /// for it (max_message octets: a 16 KiB optional extension) - and the one after them sealed to
-    /// (its config_id on the wire, its server accepting).
+    /// (its config_id on the wire, its server accepting), though another usable one follows it
+    /// (read all the same, M2 step 6f: the list is taken whole, the chosen config's fields read
+    /// again after the rest).
     /// </summary>
     [Fact]
     [Requirement("RFC9849-4-4.2.1", "RFC9849-4-8.4.1", "RFC9849-4.2-2#1", "RFC9849-4.2-2#2", "RFC9849-6.1.7-5#1", "RFC9849-6.1.7-5#2",
@@ -530,7 +532,8 @@ public sealed unsafe class TlsEchClientTests
             EchReference.Encode(f with { PublicName = "192.168.0.1" }),
             EchReference.Encode(f with { Extensions = [(0x8A8A, [])] }),
             EchReference.Encode(f with { Extensions = [(0x0A0A, new byte[16_400])] }),
-            good.Config);
+            good.Config,
+            EchKey.Make(configId: 11).Config);
         using Outcome run = Run(s => s.EchKey = good, list);
         Assert.True(run.Connected, $"alert {run.Alert}");
         Assert.Equal(9, run.Outer.Extensions.Single(e => e.Type == TlsEngine.EchVersion).Data[5]);
@@ -543,7 +546,8 @@ public sealed unsafe class TlsEchClientTests
     /// without its list, and a list that does not read (its length not the rest, under 6 octets,
     /// a config past it, the list ending inside a config's header, a 0xfe0d config whose
     /// contents do not read - cut short, and each way <see cref="EchReference.Malformed"/>
-    /// lists). And what config init refuses (-1): HTTPASM_TLS_CLIENT_ECH with a max_message under
+    /// lists - alone, or after a config the client could use: a list is refused whole, whatever
+    /// comes first). And what config init refuses (-1): HTTPASM_TLS_CLIENT_ECH with a max_message under
     /// the inner hello and its spare 1,024 octets (512; and 8,192, which a configuration without
     /// ECH takes).
     /// </summary>
@@ -566,8 +570,13 @@ public sealed unsafe class TlsEchClientTests
             ("a list ending inside a config's header", TlsEngine.ClientEch, EchReference.List([0xFE, 0x0C, 0, 0], [0xFE, 0x0D]), 0, null),
         };
         // every way a 0xfe0d config's contents fail to read (the reader's every refusal), alone
-        // in the list
+        // in the list, and after a config the client could use (M2 step 6f: the list is read
+        // whole before one is chosen - the tls_session fuzzer found a usable first config taken
+        // with a broken one after it)
         cases.AddRange(EchReference.Malformed().Select(m => ($"a config with {m.What}", TlsEngine.ClientEch, (byte[]?)EchReference.List(m.Config), 0u, (ClientOptionsSetter?)null)));
+        cases.AddRange(EchReference.Malformed().Select(m => ($"a usable config, then one with {m.What}", TlsEngine.ClientEch,
+            (byte[]?)EchReference.List(key.Config, m.Config), 0u, (ClientOptionsSetter?)null)));
+        cases.Add(("a usable config, then one past the list", TlsEngine.ClientEch, EchReference.List(key.Config, [0xFE, 0x0D, 0, 9, 1, 2]), 0, null));
         foreach ((string what, uint flags, byte[]? l, uint optionFlags, ClientOptionsSetter? edit) in cases)
         {
             using var client = new TlsClientHarness(flags: flags, serverName: Secret, echConfigs: l, resumeFlags: optionFlags, optionsSetter: edit);

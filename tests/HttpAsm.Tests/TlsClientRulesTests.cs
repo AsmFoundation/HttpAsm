@@ -370,4 +370,38 @@ public sealed class TlsClientRulesTests
             Assert.Equal(0, run.Client.Queued);
         }
     }
+
+    /// <summary>
+    /// After its own close_notify the client sends nothing more (RFC 9846 6.1: close_notify
+    /// closes the sender's write side - "the sender will not send any more messages on this
+    /// connection"), an error alert neither, while it still reads (6.1 closes one direction):
+    /// data after our close is delivered, a KeyUpdate asking for ours is read and left
+    /// unanswered (the server's next record opens under its next key), and a record the client
+    /// must refuse - a protected change_cipher_spec (5: unexpected_message) - is reported as
+    /// FAILED with nothing queued. M2 step 6f's tls_post fuzzer found the alert sealed after the
+    /// close_notify (both roles share tls/engine.asm's ha_tls_fail);
+    /// <see cref="TlsServerEdgeTests.SendsNothingAfterItsCloseNotify"/> is the server's side.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9846-6.1-3")]
+    public void SendsNothingAfterItsCloseNotify()
+    {
+        Platform.RequireLinuxX64();
+        using (Outcome run = Run(_ => { }))
+        {
+            Assert.True(run.Connected);
+            Assert.Equal(0, run.Client.Close());
+            Assert.NotEmpty(run.Client.TakeOutput());                       // the close_notify
+            var data = run.Client.Receive(run.Server.Seal(23, [1, 2, 3]));
+            Assert.True(data.Answer > 0 && data.Event.Kind == TlsEngine.EventData, $"data after our close: {data.Answer}, alert {data.Event.Alert}");
+            Assert.True(run.Client.Receive(run.Server.KeyUpdate(true)).Answer > 0);
+            Assert.Equal(0, run.Client.Queued);                             // (no answer after the close)
+            var more = run.Client.Receive(run.Server.Seal(23, [4]));
+            Assert.True(more.Answer > 0 && more.Data.SequenceEqual(new byte[] { 4 }), $"data under the server's next key: {more.Answer}, alert {more.Event.Alert}");
+            var r = run.Client.Receive(run.Server.Seal(20, [1]));          // change_cipher_spec, protected
+            Assert.True(r.Answer == -1 && r.Event.Kind == TlsEngine.EventFailed && r.Event.Alert == 10 && r.Event.Flags == 0,
+                        $"the protected change_cipher_spec: {r.Answer}, alert {r.Event.Alert}");
+            Assert.Equal(0, run.Client.Queued);                             // no alert after our close_notify
+        }
+    }
 }

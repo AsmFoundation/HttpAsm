@@ -1108,8 +1108,12 @@ ha_tls_ech_confirm:
 ;   the server's order of preference, 6.1); 0 when the list reads but holds none (6.1: the client
 ;   then sends GREASE); -1 when it does not read: under 6 octets (ECHConfigList<4..>), its length
 ;   not the rest, a config past it, or a 0xfe0d config whose contents do not read
-;   (ha_tls_ech_config_read: a client cannot tell what such a list's server meant). Calls leaves:
-;   clobbers rax, rcx, rdx, rsi, rdi, r8-r11.
+;   (ha_tls_ech_config_read: a client cannot tell what such a list's server meant). The whole
+;   list is read, the configs after the one taken too, so a list is refused or taken as a whole
+;   whatever its order (BoringSSL and rustls refuse a malformed list so; M2 step 6f's tls_session
+;   fuzzer found the choice made before the rest was read, a list with a broken last config
+;   taken); the chosen config's fields are read again at the end, the later reads having written
+;   theirs over them. Calls leaves: clobbers rax, rcx, rdx, rsi, rdi, r8-r11.
 ; -----------------------------------------------------------------------------
 global ha_tls_ech_choose:function hidden (ha_tls_ech_choose.end - ha_tls_ech_choose)
 align 16
@@ -1130,9 +1134,10 @@ ha_tls_ech_choose:
     cmp     rax, rdx
     jne     .bad                            ; the length not the rest
     lea     r13, [rsi + 2]                  ; the next config
+    xor     ebx, ebx                        ; the config chosen (0: none yet)
 .next:
     cmp     r13, r14
-    je      .none
+    je      .read_whole
     mov     rdi, r12
     mov     rsi, r13
     mov     rdx, r14
@@ -1140,12 +1145,25 @@ ha_tls_ech_choose:
     call    ha_tls_ech_config_read          ; (another version: framed only, EC_USABLE says so)
     test    eax, eax
     jnz     .bad
-    mov     rbx, r13                        ; this config
+    mov     rax, r13                        ; this config
     add     r13, [r12 + EC_LENGTH]
+    test    rbx, rbx
+    jnz     .next                           ; one chosen already: the rest is only read
     cmp     dword [r12 + EC_USABLE], 0
     jne     .next                           ; one the client ignores (4, 4.2, 6.1, 6.1.7)
     cmp     [r12 + EC_LENGTH], rbp
     ja      .next                           ; past what area E holds: one we cannot use
+    mov     rbx, rax                        ; the first we can use
+    jmp     .next
+.read_whole:
+    test    rbx, rbx
+    jz      .none
+    ; the chosen config's fields again (it read before: 0 again, the same fields)
+    mov     rdi, r12
+    mov     rsi, rbx
+    mov     rdx, r14
+    sub     rdx, rbx
+    call    ha_tls_ech_config_read
     mov     rax, rbx
     jmp     .done
 .none:

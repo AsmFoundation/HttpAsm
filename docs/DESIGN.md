@@ -3192,7 +3192,88 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
      refused send), Playwright's downloader stalls in WSL without IPv4 first. The browsers on
      claude-desktops (the plan's route) were unreachable; Playwright's builds are the same
      engines, headless. SslStream's cases stay in the .NET suite (`TlsInteropTests`,
-     `TlsClientInteropTests`), Go's in `TlsEchInteropTests`.
+     `TlsClientInteropTests`), Go's in `TlsEchInteropTests`. CI's first run found one more
+     harness matter: rustls's tlsclient-mio connects to the first address a name resolves to,
+     and the runner's "localhost" is ::1 first (WSL's is 127.0.0.1); it is given 127.0.0.1, as
+     httpasm-serve listens on IPv4 (the library has no IPv6 yet).
+   - **6f, fuzzing of every TLS parser** (done 2026-12-01). A campaign first: the 17 fuzzers
+     that reach TLS's parsers - `tls_server`, `tls_client`, `tls_messages`, `tls_record`,
+     `certcomp`, `ech`, `hpke`, `delegated`, `x509`, `asn1`, `pem`, `key`, the HTTPS drivers'
+     `server_tls` and `client_tls`, and certificate compression's decoders `brotli`, `zlib`
+     and `zstd` - each 10 minutes on one thread, every input at the four CPU tiers (four
+     fuzzers at a time, `tests/fuzz/one.sh` under one stamp): 104.7 million inputs, from 15,823
+     (Brotli's differential decoding, a megabyte of output an input) to 51.3 million
+     (`tls_messages`), and no finding. Then a review of what those fuzzers reach found three
+     surfaces none did, now each a fuzzer's:
+     - **What comes after the handshake** (`tests/fuzz/tls_post.c`). Random octets never open
+       under a connection's keys, so `tls_server` and `tls_client` stop at the encryption, and
+       the HTTPS fuzzers' peer only sends well-formed records; yet any client may complete a
+       handshake with a server, and a client meets whatever server it is pointed at. The
+       harness handshakes a server and a client of the library's own once per tier and suite
+       (one suite each, so all three are fuzzed), saves both connections and their memories,
+       and restores one for each input; the key log hands it the peer's application traffic
+       secret, and the input's records - any inner type, content and padding - are sealed under
+       it (following the harness's own KeyUpdates as a peer does) and fed to the receiver cut
+       where the hash says. A model of the receiving rules, written apart from the assembly,
+       says per record what must happen: application data with its exact content in place
+       (outside a handshake message; 5.1 forbids interleaving), close_notify CLOSED,
+       user_canceled nothing, any other alert the peer's failure, and the failure at that very
+       record for an empty handshake record, a protected change_cipher_spec, an unknown type, an
+       alert not two octets long, application data inside a handshake message, or a KeyUpdate
+       that is malformed or does not end its record; never bad_record_mac of the receiver's own
+       (a receiver moving its read key anywhere but after a KeyUpdate at a record's end would
+       fail this) nor internal_error. A client receiving NewSessionTickets saves each session
+       and offers it to a new client_init, which takes it - its ticket then the hello's PSK
+       identity - or refuses it with -2. The receiver's own output is opened under its write
+       key and held to what its role may send after the handshake. The templates of valid
+       traffic the input may be written over (two tickets, a KeyUpdate request and data for a
+       client; the library client's answer to a post-handshake CertificateRequest for a server)
+       must come through whole.
+     - **What callers and DNS hand the engines** (`tests/fuzz/tls_session.c`): a client's
+       saved session (`options.session`: wherever the caller keeps sessions), an
+       ECHConfigList (`options.ech_configs`: from DNS, which anyone on an unauthenticated path
+       may write), and the server's ticket state - what its own sealed ticket opens to (the
+       harness seals any state under the server's ticket key as tls/ticket.asm does) or what
+       the caller's store hands back. Each has an exact model written from the assembly's
+       stated rules, held both ways: a session is taken (0) exactly when the model takes it,
+       else -2 with nothing written at all (the connection and its memory keep the pattern
+       they held), and a taken session's hello carries its ticket as the one identity, its
+       obfuscated age (the session's age by the clock plus ticket_age_add) and the binder RFC
+       9846 4.3.11.2 makes from its PSK (computed by the harness with
+       `httpasm_tls13_binder`), with early_data and change_cipher_spec exactly when 0-RTT is
+       allowed; a list is refused (-3, nothing written) exactly when it does not read, else its
+       first config a client may use is the one on the wire (its config_id, first usable
+       suite, an enc of its KEM's length, its public_name as the outer server_name), GREASE
+       when none is; a ticket's state is resumed exactly when the model takes it and its PSK is
+       the session's (resumed 2 with a client certificate behind it, 1 without), decrypt_error
+       when the model takes it with another PSK, a full handshake when the model passes it
+       over.
+     What they found, fixed, each with its tests:
+     - **An error alert after our own close_notify.** RFC 9846 6.1's close_notify tells the
+       peer "the sender will not send any more messages on this connection", and the engine
+       kept that for data, KeyUpdate answers and post-handshake answers - but a failure after it
+       (the peer's records still read: 6.1 closes one direction) sealed and queued its error
+       alert. `ha_tls_fail` now sends nothing after our close_notify; the failure is reported
+       by the receive as before. `TlsServerEdgeTests.SendsNothingAfterItsCloseNotify` and
+       `TlsClientRulesTests.SendsNothingAfterItsCloseNotify` (data and a KeyUpdate request
+       still read after the close, the request unanswered, an unknown type or a protected
+       change_cipher_spec failing with nothing queued); without the check both fail - the
+       client's with exactly one sealed alert record (24 octets) queued. `tls_post` found it in
+       its first seven inputs.
+     - **An ECHConfigList taken before it was read whole.** `ha_tls_ech_choose` returned at
+       the first config a client may use, so a list whose later config does not read was taken
+       - against the C header's promise (-3 for a list that does not read) and against
+       BoringSSL and rustls, which refuse a malformed list whole. It now reads every config,
+       chooses the first usable one, and reads that one's fields again at the end (the later
+       reads wrote theirs over them). `RefusesEchOptionsItCannotHonor` gains a usable config
+       before each malformed one (and before one past the list), and
+       `ChoosesTheFirstConfigItCanUse` a usable config after the chosen one; stopping at the
+       choice fails the first.
+     The new fuzzers' own campaign: `tls_post` 4.34 million and `tls_session`
+     303,551 inputs in 10 minutes each, at the four tiers, no finding. Their seeds
+     (`tests/fuzz/seeds/tls_post/`: each record kind, KeyUpdates whole, split and not last,
+     tickets, interleaving) and the campaign's corpora, merged (`tests/fuzz/run.sh merge`),
+     are replayed by every test run (`tests/fuzz/replay.sh`).
 
 **M3: TLS 1.2 + certificates**:
 1. *Documents:*

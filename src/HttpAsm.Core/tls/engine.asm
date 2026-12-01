@@ -627,9 +627,12 @@ ha_tls_set_write:
 ;   change_cipher_spec not out yet - sends the change_cipher_spec first (M2 step 6c): Appendix
 ;   E.4 puts it before the client's first protected record, and a compatibility-mode peer may
 ;   read none before it (BoGo's runner does not: it took our protected alert for a bad
-;   change_cipher_spec). Both fit the reserve (6 + 24 of TE_ALERT_RESERVE's 64 octets). A
-;   connection already failed stays as it was (its first alert is the one reported). Clobbers the
-;   caller-saved registers.
+;   change_cipher_spec). Both fit the reserve (6 + 24 of TE_ALERT_RESERVE's 64 octets). After
+;   our close_notify (TF_CLOSED) nothing goes, the alert neither: 6.1's close_notify tells the
+;   peer "the sender will not send any more messages on this connection", and an error alert is
+;   one (M2 step 6f: the tls_post fuzzer found the alert sealed after it); the failure is the
+;   caller's to see (the event, the state) all the same. A connection already failed stays as it
+;   was (its first alert is the one reported). Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 align 16
 ha_tls_fail:
@@ -639,6 +642,8 @@ ha_tls_fail:
     mov     dword [rbx + httpasm_tls13_connection.state], TS_FAILED
     mov     [rbx + httpasm_tls13_connection.alert], esi
     mov     qword [rbx + httpasm_tls13_connection.flight], 0
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_CLOSED
+    jnz     .forget                         ; our close_notify went: no message after it (6.1)
     mov     byte [rsp], 2                   ; AlertLevel fatal
     mov     [rsp + 1], sil
     mov     eax, [rbx + httpasm_tls13_connection.flags]
@@ -660,6 +665,7 @@ ha_tls_fail:
     mov     r8d, 1                          ; the reserve is the alert's
     call    ha_tls_out_record               ; (no room or no key that can seal: nothing goes;
                                             ; the connection ends all the same)
+.forget:
     call    ha_tls_forget                   ; (the alert sealed: no key is needed again)
     add     rsp, 24
 .already:

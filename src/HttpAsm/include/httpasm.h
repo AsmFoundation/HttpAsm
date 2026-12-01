@@ -2420,7 +2420,8 @@ int httpasm_tls13_client_config_init(httpasm_tls13_client_config *config,
  * take: a flag or a reserved field it does not know, a length without its pointer, a server_name
  * that is not a DNS host name, ech_configs or HTTPASM_TLS_GREASE_ECH on a configuration without
  * HTTPASM_TLS_CLIENT_ECH, ech_configs that are not an ECHConfigList (a length not the rest, a
- * config past it, a 0xfe0d config whose contents do not read) (nothing written); -2 for a session that cannot be offered (not
+ * config past it, a 0xfe0d config whose contents do not read - anywhere in the list, after a
+ * usable config too: the list is read whole) (nothing written); -2 for a session that cannot be offered (not
  * one session_save wrote, past its lifetime or seven days by the configuration's clock, seven
  * days past the full handshake that authenticated the server - a chain of resumptions does not
  * stretch it - no clock to judge it by, no configured suite of its hash, or got under another
@@ -2444,8 +2445,9 @@ int httpasm_tls13_client_init(httpasm_tls13_connection *c, const httpasm_tls13_c
  * written: decrypted records become their plaintext). Returns the record's octets, consumed,
  * with *event saying what it brought; 0 when no whole record is there yet (nothing consumed);
  * or -1 when the connection failed (event->kind FAILED, event->alert the alert, event->flags
- * HTTPASM_TLS_EVENT_PEER when the peer sent it; ours is queued in the output). After a failure
- * every call answers the same. Whatever the call answers, output may wait: check
+ * HTTPASM_TLS_EVENT_PEER when the peer sent it; ours is queued in the output - unless our
+ * close_notify went before: nothing follows it, RFC 9846 6.1). After a failure every call
+ * answers the same. Whatever the call answers, output may wait: check
  * httpasm_tls13_output. The engine's randomness is drawn in a fixed order (for replaying a
  * trace): a HelloRetryRequest answering an outer hello whose ECH was rejected (no key opened it,
  * GREASE among those) first draws its encrypted_client_hello's 8 octets (RFC 9849 7.1); then,
@@ -2479,8 +2481,11 @@ void httpasm_tls13_output_done(httpasm_tls13_connection *c, size_t n);
  * or its Finished closes it (-1 then until our Finished). */
 int64_t httpasm_tls13_send(httpasm_tls13_connection *c, const uint8_t *data, size_t length);
 
-/* Queues close_notify: nothing more will be sent (the peer may go on sending). Returns 0, or -1
- * when the connection cannot (failed, already closed, or the output is full). */
+/* Queues close_notify: nothing more will be sent (the peer may go on sending, and what it sends
+ * is still read: RFC 9846 6.1 closes one direction) - no KeyUpdate answer, no post-handshake
+ * answer, and no error alert either when the peer's records then fail the connection (the
+ * failure is reported by httpasm_tls13_receive alone). Returns 0, or -1 when the connection
+ * cannot (failed, already closed, or the output is full). */
 int httpasm_tls13_close(httpasm_tls13_connection *c);
 
 /* Queues a KeyUpdate (request: 1 asks the peer to update its keys too) and moves to the next
