@@ -3547,6 +3547,60 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
       SCT list, noRevAvail: RFC 9608), RFC 9925's unsigned certificates, names and their
       comparison (7.1), and CRLs (5: the list, its entries, its and their extensions). A fuzzer
       per parser.
+      - **4a, names** (done 2026-12-01): `asn1/x500.asm`. RFC 5280 7.1 has DirectoryString
+        values compared by RFC 4518's LDAP StringPrep - a MUST, done in full rather than the
+        ASCII-only folding OpenSSL and Chromium settle for: `httpasm_x500_prepare` runs its six
+        steps (transcode: PrintableString, IA5String, UTF8String, BMPString, UniversalString,
+        and TeletexString as ISO 8859-1, the RFC leaving it local; Map with RFC 3454 B.2's case
+        folding; NFKC over Unicode 3.2; Prohibit: A.1, C.3, C.4, C.5, C.8, U+FFFD; bidi
+        ignored; 2.6.1's insignificant spaces). NFKC by segments - each ends before a starter
+        that is no pair's second, then canonical order by insertion and UAX #15's composition,
+        Hangul by arithmetic - and an all-ASCII value (SSE2 finds one) mapped octet by octet,
+        the generator having proven that shortcut exact. `httpasm_name_equal` compares Names RDN
+        by RDN, an RDN's attributes as a set, values by their preparations (different string
+        types alike), domainComponent by 7.3's ASCII-case-insensitive match (IA5String only:
+        another encoding matches its own octets), identical octets at once;
+        `httpasm_name_canonical` writes a DER Name whose octets are equal exactly for matching
+        names (the trust store's index of step 6). Bounds, documented: 4,096 octets of a
+        value's preparation (past it, or Undefined, a value matches its own octets - in both
+        functions alike), 255 combining marks after a base, 64 RDNs and 64 attributes to an
+        RDN in the canonical form.
+        - The tables (`include/generated/ldapprep.inc`, 119 KB: two two-stage tries, the mapped
+          sequences, the composition pairs, the ASCII map) are written by `specs/ldapprep.cs`
+          from the pinned UnicodeData-3.2.0 and CompositionExclusions-3.2.0 (registry
+          documents of a new kind, "data": pinned, no rows) and RFC 3454's own listings, which
+          the registry now holds with RFC 4518 (50 rows; specs.cs's text extractor learned to
+          start at section 1.1 when section 1 holds no paragraph). Proven before writing: RFC
+          3454 A.1 is exactly Unicode 3.2's unassigned code points less the non-characters; RFC
+          4518 2.2's lists are exactly 3.2's Cc and Cf, and Zs, Zl and Zp (ZERO WIDTH SPACE is
+          Zs in 3.2: named apart), errata 860's FE00-FE0F applied; every code point reads back
+          from the tables; NFKC by the tables equals .NET's on 200,000 strings over 3.2's
+          repertoire (the five ideographs Unicode 4.0's Corrigendum #4 changed left out). CI
+          runs `--check`.
+        - Held to `tests/oracles/ldapprep.py`, RFC 4518 written again in Python over Python's
+          own Unicode 3.2 (`unicodedata.ucd_3_2_0`) and stringprep tables: every code point
+          below U+30000 and every 97th above (206,165 values), 44,000 random values in all six
+          types, random octets, byte for byte. Two findings on the way: Python's
+          `stringprep.map_table_b2` is not RFC 3454's B.2 - it derives B.3 from `str.lower()`
+          of Python's current Unicode, case-mapping code points 3.2 left unassigned (U+023D)
+          and to partners added later (U+10A0 to U+2D00) - so the oracle reads B.2 from the RFC;
+          and a defect of ours, a SPACE before a combining mark (U+00B8's NFKC) parked its mark
+          in the frame slot that held the next code point across a flush (its own slot now).
+          `NameTests`: RFC 4518's examples, every refusal, every capacity, the segment bound;
+          names against a model of 7.1 built on the oracle's answers (3,000 random near pairs:
+          re-typed, re-cased, re-spaced, composed or decomposed, re-sorted, an RDN dropped),
+          canonical forms equal exactly when the model matches, certificates .NET makes chained
+          by issuer and subject (re-encoded too), every attribute type 4.1.2.4 names. 12
+          mutations caught. `tests/fuzz/x500.c` (preparation in six types, two pairs of names
+          per input) found in its first minute that RFC 4518's steps are not idempotent: U+0301
+          "u" prepares to " " U+0301 "u ", and that SPACE, followed by a mark, is a character
+          the second time - so the canonical form stores each preparation less its first and
+          last SPACE, which prepares back to it exactly (the fuzzer checks that, and that every
+          form is a name equal to its original); then 11.1 million inputs clean.
+        - Against OpenSSL 3.0.13 from the octets to the verdict (`d2i_X509_NAME` twice, which
+          canonicalizes, `X509_NAME_cmp`, two frees), 41 rounds: identical names 178 ns (44x),
+          case and spaces 983 ns (8.1x), different names 856 ns (9.3x), non-ASCII 1.60 us (4.8x;
+          ours matches them, OpenSSL's ASCII folding does not).
    5. **PKCS#12.** RFC 7292's PFX: the authenticated safe, safe contents and bags; integrity by
       the legacy HMAC (App. B's KDF) or PBMAC1 (RFC 9879); PBES2 (PBKDF2 with AES-CBC) and the
       legacy 3DES and RC2 encryptions, decrypted; the key and chain handed to the configurations

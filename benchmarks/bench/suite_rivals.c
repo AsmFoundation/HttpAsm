@@ -1042,6 +1042,121 @@ static void openssl_pem(const bench_build *b, const bench_case *c, long calls)
 
 static bench_rival pem_rivals[] = { { openssl_name, openssl_pem } };
 
+/* ---- Name comparison (M3 step 4a): two Names' DER compared as RFC 5280 7.1 has, from the octets
+ * to the verdict - what path building does for every candidate issuer. Ours: httpasm_name_equal
+ * on the DER. OpenSSL's X509_NAME_cmp takes X509_NAME objects: d2i_X509_NAME decodes each and
+ * canonicalizes it there (x509_name_canon: ASCII lower-cased, spaces collapsed - no Unicode
+ * folding or NFKC), X509_NAME_cmp compares the canonical encodings, X509_NAME_free frees them:
+ * the same work, octets to verdict. A case's data is its two names one after the other. Its four:
+ * identical octets (a CA's subject as its children's issuer), case and spaces (another encoder),
+ * different names (a candidate that is not the issuer), non-ASCII (ours matches them through NFKC
+ * and Unicode case folding; OpenSSL, folding ASCII alone, does not - the times are of the same
+ * decode-and-compare work). */
+
+static uint8_t name_cases[4][512];
+static size_t name_case_lengths[4];
+static const char *const name_labels[4] = { "identical names", "case and spaces", "different names", "non-ASCII" };
+
+/* name_put: tag, DER's length (below 256 here) and n octets of content at out; returns the length. */
+static size_t name_put(uint8_t *out, uint8_t tag, const void *content, size_t n)
+{
+    size_t h = 0;
+    out[h++] = tag;
+    if (n >= 128)
+        out[h++] = 0x81;
+    out[h++] = (uint8_t)n;
+    memmove(out + h, content, n);
+    return h + n;
+}
+
+/* name_build: a Name of countryName, organizationName and commonName, each value in the string
+ * type given (0x13 PrintableString, 0x0C UTF8String) with the UTF-8 text given, into out; returns
+ * its length. */
+static size_t name_build(uint8_t *out, uint8_t ct, const char *c, uint8_t ot, const char *o, uint8_t nt, const char *n)
+{
+    static const uint8_t types[3][5] = { { 0x06, 0x03, 0x55, 0x04, 0x06 }, { 0x06, 0x03, 0x55, 0x04, 0x0A }, { 0x06, 0x03, 0x55, 0x04, 0x03 } };
+    const uint8_t tags[3] = { ct, ot, nt };
+    const char *texts[3] = { c, o, n };
+    uint8_t rdns[480], attribute[160], sequence[170];
+    size_t r = 0;
+    for (int i = 0; i < 3; i++) {
+        memcpy(attribute, types[i], 5);
+        size_t a = 5 + name_put(attribute + 5, tags[i], texts[i], strlen(texts[i]));
+        size_t s = name_put(sequence, 0x30, attribute, a);
+        r += name_put(rdns + r, 0x31, sequence, s);
+    }
+    return name_put(out, 0x30, rdns, r);
+}
+
+/* names_make: the four cases' data. */
+static void names_make(void)
+{
+    static const struct { uint8_t ct; const char *c; uint8_t ot; const char *o; uint8_t nt; const char *n; } pairs[4][2] = {
+        { { 0x13, "US", 0x0C, "Example Inc.", 0x0C, "Example Root CA" }, { 0x13, "US", 0x0C, "Example Inc.", 0x0C, "Example Root CA" } },
+        { { 0x13, "US", 0x0C, "Example Inc.", 0x0C, "Example Root CA" }, { 0x0C, "us", 0x0C, "EXAMPLE  INC.", 0x13, "example root ca" } },
+        { { 0x13, "US", 0x0C, "Example Inc.", 0x0C, "Example Root CA" }, { 0x13, "US", 0x0C, "Example Inc.", 0x0C, "Example Issuing CA 2" } },
+        { { 0x13, "DE", 0x0C, "Gr\xc3\xbc\xc3\x9f" "e GmbH", 0x0C, "Caf\xc3\xa9 Z\xc3\xbcrich" },
+          { 0x0C, "de", 0x0C, "GR\xc3\x9c" "SSE gmbh", 0x0C, "cafe\xcc\x81 zu\xcc\x88rich" } },
+    };
+    for (int i = 0; i < 4; i++) {
+        size_t a = name_build(name_cases[i], pairs[i][0].ct, pairs[i][0].c, pairs[i][0].ot, pairs[i][0].o, pairs[i][0].nt, pairs[i][0].n);
+        size_t b = name_build(name_cases[i] + a, pairs[i][1].ct, pairs[i][1].c, pairs[i][1].ot, pairs[i][1].o, pairs[i][1].nt, pairs[i][1].n);
+        name_case_lengths[i] = a + b;
+    }
+}
+
+/* name_first: the first name's length in a case's data (its SEQUENCE's header and contents). */
+static size_t name_first(const uint8_t *data) { return data[1] & 0x80 ? 3 + (size_t)data[2] : 2 + (size_t)data[1]; }
+
+/* bench_name_equal: see bench.h. */
+void bench_name_equal(const bench_build *b, const bench_case *c, long calls)
+{
+    size_t a = name_first(c->data), total = 0;
+    for (long i = 0; i < calls; i++)
+        total += (size_t)b->api.httpasm_name_equal(c->data, a, c->data + a, c->length - a);
+    bench_sink = total;
+}
+
+typedef void *(*openssl_d2i_name_fn)(void **out, const unsigned char **in, long length);
+typedef int (*openssl_name_cmp_fn)(const void *a, const void *b);
+typedef void (*openssl_name_free_fn)(void *name);
+static openssl_d2i_name_fn openssl_d2i_name;
+static openssl_name_cmp_fn openssl_name_cmp;
+static openssl_name_free_fn openssl_name_free;
+
+/* openssl_load_names: d2i_X509_NAME, X509_NAME_cmp and X509_NAME_free. Returns 0, or -1. */
+static int openssl_load_names(void)
+{
+    if (openssl_load_sha1() != 0)           /* (loads libcrypto) */
+        return -1;
+    void *crypto = dlopen("libcrypto.so.3", RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD);
+    openssl_d2i_name = crypto ? (openssl_d2i_name_fn)dlsym(crypto, "d2i_X509_NAME") : NULL;
+    openssl_name_cmp = crypto ? (openssl_name_cmp_fn)dlsym(crypto, "X509_NAME_cmp") : NULL;
+    openssl_name_free = crypto ? (openssl_name_free_fn)dlsym(crypto, "X509_NAME_free") : NULL;
+    if (openssl_d2i_name == NULL || openssl_name_cmp == NULL || openssl_name_free == NULL) {
+        fprintf(stderr, "bench: rivals: libcrypto.so.3 lacks d2i_X509_NAME, X509_NAME_cmp or X509_NAME_free\n");
+        return -1;
+    }
+    return 0;
+}
+
+/* openssl_names: OpenSSL's verdict on the case's two names, octets to verdict, `calls` times. */
+static void openssl_names(const bench_build *b, const bench_case *c, long calls)
+{
+    (void)b;
+    size_t a = name_first(c->data), total = 0;
+    for (long i = 0; i < calls; i++) {
+        const unsigned char *pa = c->data, *pb = c->data + a;
+        void *x = openssl_d2i_name(NULL, &pa, (long)a), *y = openssl_d2i_name(NULL, &pb, (long)(c->length - a));
+        total += (size_t)(x != NULL && y != NULL && openssl_name_cmp(x, y) == 0);
+        openssl_name_free(x);
+        openssl_name_free(y);
+    }
+    bench_sink = total;
+}
+
+static bench_rival name_rivals[] = { { openssl_name, openssl_names } };
+
 /* ---- PBKDF2 (M3 step 2): a .pfx's key derivation as OpenSSL 3 writes it - HMAC-SHA256, 2,048
  * iterations, 32 octets for AES-256-CBC - and the older files' HMAC-SHA1 (two 20-octet blocks for
  * the same 32). The case's first 16 octets are the password, the next 16 the salt. */
@@ -3837,6 +3952,10 @@ void bench_suite_rivals(void)
     int pem = openssl_load_pem() == 0;      /* M3 step 3: a key's DER (1 KiB), a chain's (16 KiB) */
     for (size_t i = 1; i < 3; i++)
         add("pem_write", sha_labels[i], sha, sha_lengths[i], bench_pem_write, pem ? pem_rivals : NULL, pem ? 1 : 0);
+    int names = openssl_load_names() == 0;  /* M3 step 4a: two names, octets to verdict */
+    names_make();
+    for (size_t i = 0; i < 4; i++)
+        add("name_equal", name_labels[i], name_cases[i], name_case_lengths[i], bench_name_equal, names ? name_rivals : NULL, names ? 1 : 0);
     int pbkdf2 = openssl_load_pbkdf2() == 0;
     add("pbkdf2_hmac_sha256", "2048 iterations, 32 octets", sha, 32, bench_pbkdf2_sha256, pbkdf2 ? pbkdf2_sha256_rivals : NULL, pbkdf2 ? 1 : 0);
     add("pbkdf2_hmac_sha1", "2048 iterations, 32 octets", sha, 32, bench_pbkdf2_sha1, pbkdf2 ? pbkdf2_sha1_rivals : NULL, pbkdf2 ? 1 : 0);

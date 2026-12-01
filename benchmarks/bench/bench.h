@@ -136,7 +136,8 @@
     X(httpasm_tls12_prf_sha384)     \
     X(httpasm_rc2_cbc_decrypt)      \
     X(httpasm_des_ede3_cbc_decrypt) \
-    X(httpasm_pem_write)
+    X(httpasm_pem_write)            \
+    X(httpasm_name_equal)
 
 #define BENCH_API_FIELD(name) __typeof__(&name) name;
 
@@ -325,6 +326,10 @@ void bench_des_ede3_cbc_decrypt(const bench_build *b, const bench_case *c, long 
 /* bench_pem_write (M3 step 3): httpasm_pem_write of the case's message as a "PRIVATE KEY" block
  * (RFC 7468's strict form), `calls` times (suite_rivals.c). */
 void bench_pem_write(const bench_build *b, const bench_case *c, long calls);
+
+/* bench_name_equal (M3 step 4a): httpasm_name_equal of the case's two Names (its data: one after
+ * the other, RFC 5280 7.1's comparison from the DER), `calls` times (suite_rivals.c). */
+void bench_name_equal(const bench_build *b, const bench_case *c, long calls);
 
 /* bench_hkdf_expand: httpasm_hkdf_sha256_expand of the case's length (its data is the info),
  * from a fixed 32-octet PRK, `calls` times: TLS 1.3's key schedule is made of such calls

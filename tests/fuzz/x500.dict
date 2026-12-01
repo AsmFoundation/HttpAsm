@@ -1,0 +1,32 @@
+# x500.dict - the words asn1/x500.asm and the reader under it compare against (libFuzzer cannot
+# see them in NASM code): Name's tags, attribute types (domainComponent's own rule among them),
+# and code points whose preparation takes a path of its own.
+"\x30"
+"\x31"
+"\x06\x03\x55\x04\x03"
+"\x06\x03\x55\x04\x06"
+"\x06\x0a\x09\x92\x26\x89\x93\xf2\x2c\x64\x01\x19"
+"\x0c"
+"\x13"
+"\x14"
+"\x16"
+"\x1c"
+"\x1e"
+"\x02\x01\x05"
+# combining marks (U+0301, U+0327), SPACE before one (U+00B4's NFKC), Hangul L, V, T and a
+# syllable, U+FDFA's eighteen, the tagging characters, private use, U+FFFD, a tone mark (C.8)
+"\xcc\x81"
+"\xcc\xa7"
+"\xc2\xb4"
+"\xe1\x84\x80"
+"\xe1\x85\xa1"
+"\xe1\x86\xa8"
+"\xea\xb0\x80"
+"\xef\xb7\xba"
+"\xf3\xa0\x80\x81"
+"\xee\x80\x80"
+"\xef\xbf\xbd"
+"\xcd\x80"
+"\xe3\x80\x80"
+"\xef\xac\x81"
+"\x00\x00\x03\x01"

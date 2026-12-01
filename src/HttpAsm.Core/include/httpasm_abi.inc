@@ -729,6 +729,11 @@ struc httpasm_der
     .reserved:          resd 1      ; 0
 endstruc
 
+; The octets httpasm_name_equal and httpasm_name_canonical let a value's RFC 4518 preparation take
+; (M3 step 4a, asn1/x500.asm): a value whose prepared form is longer - or that does not prepare -
+; compares octet for octet, its encoding as it is, in both functions alike.
+HTTPASM_NAME_VALUE_MAX          equ 4096
+
 ; -----------------------------------------------------------------------------
 ; httpasm_private_key: a private key of any kind the library signs with, as
 ; httpasm_private_key_load prepared it from its file (asn1/keys.asm), 6888 octets (struct size

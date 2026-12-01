@@ -228,6 +228,26 @@ LIB_B=/path/to/before ROUNDS=5 benchmarks/tls.sh 10   # the A/B: the tree agains
 
 ## Results
 
+**2026-12-01: name comparison (M3 step 4a).** `rivals/name_equal/*` (new), 41 rounds: two
+Names' DER compared as RFC 5280 7.1 has (RFC 4518's preparation), from the octets to the
+verdict, against OpenSSL 3.0.13's `d2i_X509_NAME` of each (which canonicalizes the name:
+ASCII lower-cased, spaces collapsed), `X509_NAME_cmp` and the two frees. The names: country,
+organization and common name.
+
+| Case | ours | OpenSSL 3.0.13 | |
+|---|---:|---:|---|
+| identical octets (a CA's subject as its children's issuer) | 178 ns | 7.89 us | 44x OpenSSL |
+| case and spaces (another encoder's string types) | 983 ns | 7.96 us | 8.1x |
+| different names (a candidate that is not the issuer) | 856 ns | 7.98 us | 9.3x |
+| non-ASCII (composed against decomposed, Unicode case) | 1.60 us | 7.63 us | 4.8x |
+
+Ours checks both names under DER (one, when the octets are identical), then compares RDN by
+RDN, preparing only values whose octets differ (an all-ASCII value octet by octet; others
+through the Unicode 3.2 tables). The non-ASCII names match by ours - NFKC and Unicode case
+folding, as RFC 4518 has - and not by OpenSSL, which folds ASCII alone; the times are of the
+same decode-and-compare work. A single tier (SSE2 is the baseline; nothing here gains from
+wider vectors at these lengths).
+
 **2026-12-01: PEM writing (M3 step 3).** `rivals/pem_write/*` (new), 41 rounds: the case's
 octets as one "PRIVATE KEY" block in RFC 7468's strict form, against OpenSSL 3.0.13's
 PEM_write_bio into a memory BIO reset every call (the same octets: checked once by a scratch

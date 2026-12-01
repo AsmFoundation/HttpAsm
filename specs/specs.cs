@@ -28,6 +28,8 @@
 //   ITU-T (X.690, format "itu"): X690-<clause>[letter], from the hand transcription
 //     specs/x690.tsv, since the ITU's PDF may not be redistributed (it is fetched only to check
 //     its hash) and has no paragraph structure to extract.
+//   Data files (format "data": Unicode 3.2's UnicodeData and CompositionExclusions, which
+//     specs/ldapprep.cs builds RFC 4518's tables from): no rows; fetched and pinned like the rest.
 // Rows whose keyword is "ABNF" are the XML documents' grammar blocks (sourcecode type abnf*),
 // so a syntax test can name the rule it proves. The collected-ABNF appendix repeats those
 // blocks and is skipped. Keywords in quotes (the BCP 14 boilerplate that defines them) are not
@@ -92,8 +94,9 @@ internal static class Cli
 /// <param name="Id">The registry's prefix for its rows, such as "RFC9112".</param>
 /// <param name="Title">The document's title.</param>
 /// <param name="Format">"xml" (prepped RFCXML v3, where every paragraph has a pn), "txt" (an
-/// older RFC's text file), or "itu" (an ITU-T Recommendation's PDF, whose rows are transcribed by
-/// hand in specs/&lt;id&gt;.tsv: see <see cref="ItuRows"/>).</param>
+/// older RFC's text file), "itu" (an ITU-T Recommendation's PDF, whose rows are transcribed by
+/// hand in specs/&lt;id&gt;.tsv: see <see cref="ItuRows"/>), or "data" (a data file a generator
+/// reads, such as Unicode 3.2's character database: pinned and checked, no rows).</param>
 /// <param name="Milestone">The docs/DESIGN.md milestone that implements it, or "open".</param>
 /// <param name="Url">Where the RFC Editor publishes the file.</param>
 /// <param name="Html">The RFC Editor's HTML rendering, whose anchors the rows link to.</param>
@@ -260,6 +263,9 @@ internal static class Commands
             {
                 "xml" => new XmlExtractor(d, path).Extract(),
                 "txt" => TextExtractor.Extract(d, path),
+                // A data file (Unicode 3.2's character database) states no requirements: it is pinned
+                // so the generators that read it (specs/ldapprep.cs) read the pinned bytes.
+                "data" => [],
                 _ => throw new SpecsException($"{d.Id}: unknown format \"{d.Format}\""),
             });
         }
@@ -781,7 +787,10 @@ internal static partial class TextExtractor
                 section = p.Section;
                 title = p.Title;
                 paragraph = 0;
-                started |= section == "1"; // front matter (abstract, status, contents) ends here
+                // Front matter (abstract, status, contents) ends at section 1 - or at 1.1 when
+                // section 1 holds no paragraph of its own (RFC 4518's "1.  Introduction" is
+                // followed at once by "1.1.  Background").
+                started |= section == "1" || section.StartsWith("1.", StringComparison.Ordinal);
             }
 
             paragraph++;

@@ -1377,6 +1377,39 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_certificate_extension")]
     internal static partial int CertificateExtension(Certificate* certificate, byte* oid, nuint oidLength, byte** value, nuint* valueLength);
 
+    /// <summary>int64_t httpasm_x500_prepare(uint8_t *out, size_t capacity, uint32_t type, const uint8_t *value,
+    /// size_t length) (M3 step 4a): RFC 4518's preparation of one value.</summary>
+    /// <param name="output">The prepared UTF-8's buffer.</param>
+    /// <param name="capacity">Its octets.</param>
+    /// <param name="type">The value's universal string type (12, 19, 20, 22, 28, 30).</param>
+    /// <param name="value">The value's contents octets.</param>
+    /// <param name="length">Their count.</param>
+    /// <returns>The prepared string's octets; -1 Undefined (a type it does not take, octets no value of
+    /// it, a prohibited code point); -2 when output is too small or a segment overflows.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_x500_prepare")]
+    internal static partial long X500Prepare(byte* output, nuint capacity, uint type, byte* value, nuint length);
+
+    /// <summary>int httpasm_name_equal(const uint8_t *a, size_t a_length, const uint8_t *b, size_t b_length)
+    /// (M3 step 4a): RFC 5280 7.1's comparison.</summary>
+    /// <param name="a">One Name's DER.</param>
+    /// <param name="aLength">Its octets.</param>
+    /// <param name="b">The other's.</param>
+    /// <param name="bLength">Its octets.</param>
+    /// <returns>1 when they match, 0 when not, -1 when either is not a Name.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_name_equal")]
+    internal static partial int NameEqual(byte* a, nuint aLength, byte* b, nuint bLength);
+
+    /// <summary>int64_t httpasm_name_canonical(uint8_t *out, size_t capacity, const uint8_t *name, size_t length)
+    /// (M3 step 4a): the Name's canonical form.</summary>
+    /// <param name="output">Its buffer.</param>
+    /// <param name="capacity">Its octets.</param>
+    /// <param name="name">The Name's DER.</param>
+    /// <param name="length">Its octets.</param>
+    /// <returns>The canonical form's octets; -1 when name is not a Name; -2 when output is too small or the
+    /// name has more than 64 RDNs or an RDN more than 64 attributes.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_name_canonical")]
+    internal static partial long NameCanonical(byte* output, nuint capacity, byte* name, nuint length);
+
     /// <summary>int httpasm_private_key_matches(const httpasm_private_key *key, const httpasm_public_key *pub).</summary>
     /// <param name="key">A loaded private key.</param>
     /// <param name="publicKey">A read public key.</param>

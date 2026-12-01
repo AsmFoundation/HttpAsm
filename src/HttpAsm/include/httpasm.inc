@@ -222,6 +222,10 @@ extern httpasm_private_key_load     ; int (httpasm_private_key *key, data, lengt
 extern httpasm_certificate_read     ; int (httpasm_certificate *c, der, length): 0, -1
 extern httpasm_public_key_read      ; int (httpasm_public_key *key, spki, length): the kind, -1
 extern httpasm_private_key_matches  ; int (const httpasm_private_key *key, const httpasm_public_key *pub): 0 a pair, -1
+extern httpasm_certificate_extension ; int (certificate, oid, oid_length, const uint8_t **value, size_t *value_length): 0 none, 1, 2 critical, -1 twice
+extern httpasm_x500_prepare         ; int64_t (out, capacity, uint32_t type, value, length): RFC 4518's prepared UTF-8, -1 Undefined, -2 short (M3 step 4a)
+extern httpasm_name_equal           ; int (a, a_length, b, b_length): 1 the Names match (RFC 5280 7.1), 0 not, -1 not a Name
+extern httpasm_name_canonical       ; int64_t (out, capacity, name, length): the canonical Name's octets, -1 not a Name, -2 short (HTTPASM_NAME_VALUE_MAX per value)
 extern httpasm_tls13_extract        ; int (hash, salt, salt_length, ikm, ikm_length, secret): 0, -1
 extern httpasm_tls13_expand_label   ; int (hash, secret, label, label_length, context, context_length, out, length): 0, -1
 extern httpasm_tls13_derive_secret  ; int (hash, secret, label, label_length, transcript_hash or NULL, out): 0, -1

@@ -66,6 +66,12 @@
     <!-- RFC 2268 itself: the RC2 tests read section 2's PITABLE (their model's) and section 5's
          eight test vectors from it (M3 step 2). -->
     <None Include="../../specs/rfc/rfc2268.txt" Link="specs/rfc/rfc2268.txt" CopyToOutputDirectory="PreserveNewest" />
+    <!-- RFC 4518 written again in Python over Python's own Unicode 3.2 data: the oracle NameTests
+         holds httpasm_x500_prepare to (M3 step 4a); run with python3 -I. -->
+    <None Include="../oracles/ldapprep.py" Link="oracles/ldapprep.py" CopyToOutputDirectory="PreserveNewest" />
+    <!-- RFC 3454 itself: the oracle reads table B.2 from its listing (Python's stringprep derives it
+         from its current Unicode's casing, which differs from 3.2's). -->
+    <None Include="../../specs/rfc/rfc3454.txt" Link="specs/rfc/rfc3454.txt" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

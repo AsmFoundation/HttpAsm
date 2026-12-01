@@ -24,7 +24,10 @@
 #      it, must match the committed include. And specs/des.cs --check (M3 step 2): FIPS 46-3's
 #      tables proven against .NET's DES, the eight S-box circuits on all 64 inputs, and the
 #      bitsliced round's allocated program as whole DES and 3DES operations; the generated
-#      include must match the committed one.
+#      include must match the committed one. And specs/ldapprep.cs --check (M3 step 4a): RFC
+#      4518's tables from the pinned Unicode 3.2 data and RFC 3454's tables - the inputs proven
+#      consistent, every code point read back, NFKC held to .NET's on 200,000 strings - must
+#      match the committed include.
 #   2. dotnet build HttpAsm.slnx -c Release: the core, libhttpasm.so and the tests.
 #      AsmFoundation.Sdk's bundled toolchain (NASM, lld, from nuget.org) assembles and links on
 #      this runner, as it does on Windows and macOS.
@@ -146,6 +149,9 @@ jobs:
 
       - name: DES's bitsliced round, permutations and key schedule are proven and current
         run: dotnet run specs/des.cs -- --check
+
+      - name: RFC 4518's string preparation tables are proven and current
+        run: dotnet run specs/ldapprep.cs -- --check
 
       - name: P-256's constants and fixed-base table are proven and current
         run: dotnet run specs/p256.cs -- --check
