@@ -148,7 +148,12 @@
     X(httpasm_pkcs12_load)          \
     X(httpasm_pkcs12_kdf)           \
     X(httpasm_private_key_load_encrypted) \
-    X(httpasm_certificate_verify)
+    X(httpasm_certificate_verify)   \
+    X(httpasm_trust_store_room)     \
+    X(httpasm_trust_store_init)     \
+    X(httpasm_trust_store_add_pem)  \
+    X(httpasm_trust_store_query)    \
+    X(httpasm_trust_store_next)
 
 #define BENCH_API_FIELD(name) __typeof__(&name) name;
 
@@ -371,6 +376,14 @@ void bench_private_key_load_encrypted(const bench_build *b, const bench_case *c,
 /* bench_certificate_verify (M3 step 6a): the case's self-signed certificate (DER) read and its key
  * read once, then httpasm_certificate_verify under that key `calls` times (suite_rivals.c). */
 void bench_certificate_verify(const bench_build *b, const bench_case *c, long calls);
+
+/* bench_trust_store_load (M3 step 6b): the case's PEM bundle into a store - init over a room sized
+ * once, then httpasm_trust_store_add_pem over the text - `calls` times (suite_rivals.c). */
+void bench_trust_store_load(const bench_build *b, const bench_case *c, long calls);
+
+/* bench_trust_store_find (M3 step 6b): a search of a store holding the bundle for one root's
+ * subject - httpasm_trust_store_query and _next to the end - `calls` times (suite_rivals.c). */
+void bench_trust_store_find(const bench_build *b, const bench_case *c, long calls);
 
 /* bench_hkdf_expand: httpasm_hkdf_sha256_expand of the case's length (its data is the info),
  * from a fixed 32-octet PRK, `calls` times: TLS 1.3's key schedule is made of such calls

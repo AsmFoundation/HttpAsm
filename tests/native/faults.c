@@ -18,6 +18,11 @@
  * engine as a client of its own (ALPN h2), an HTTP/1.1 request in the clear on the HTTPS port
  * (answered with an alert), and that server's stop and destroy. A sweep entry may run the HTTPS
  * steps first (scenario_https_first), so a system call's first calls are TLS paths' too.
+ * Then the trust stores (M3 step 6b): a PEM file and a directory loaded (httpasm_trust_store_load)
+ * and the system's (httpasm_trust_store_load_system, SSL_CERT_FILE and SSL_CERT_DIR pointed at the
+ * same files by main), each store freed - the loaders' allocations (the text's growth, the
+ * directory listing's buffer, the store) and their system calls (openat, read, getdents64) - first
+ * when a sweep entry asks (scenario_trust_first), so their calls are among a call's first.
  *
  *   1. Allocation failures. This program defines malloc, calloc and realloc (they interpose on
  *      the C library's for the whole process, libhttpasm.so included) and counts the calls; the
@@ -78,6 +83,7 @@
 #include <string.h>
 #include <fcntl.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
@@ -929,15 +935,120 @@ static int https_steps(void)
     return result;
 }
 
+/* ---- Trust stores (M3 step 6b): the loaders' files and their step. */
+
+/* The files main makes once (children inherit the names): a PEM file holding the HTTPS
+ * certificate, and a directory holding it again (the loads read both; the store holds it once). */
+static char trust_root[64], trust_file[96], trust_dir[96], trust_entry[128];
+
+/* trust_owner: the process that made them, the one that removes them (remove_trust is an atexit
+ * handler, and the children, which end with exit(), inherit it). */
+static pid_t trust_owner;
+
+/* scenario_trust_first: 1 runs the trust stores' step before the others (a sweep entry's choice:
+ * openat, read and getdents64's first SWEEP_LIMIT calls are then the loaders'). */
+static int scenario_trust_first;
+
+/* trust_pem: tls_cert_der as one PEM block (RFC 7468: base64, 64 characters a line) into out.
+ * Returns its length. */
+static size_t trust_pem(char *out)
+{
+    static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t o = (size_t)sprintf(out, "-----BEGIN CERTIFICATE-----\n"), line = 0;
+    for (size_t i = 0; i < sizeof tls_cert_der; i += 3) {
+        uint32_t v = (uint32_t)tls_cert_der[i] << 16;
+        size_t n = sizeof tls_cert_der - i < 3 ? sizeof tls_cert_der - i : 3;
+        if (n > 1)
+            v |= (uint32_t)tls_cert_der[i + 1] << 8;
+        if (n > 2)
+            v |= tls_cert_der[i + 2];
+        out[o++] = alphabet[v >> 18 & 63];
+        out[o++] = alphabet[v >> 12 & 63];
+        out[o++] = n > 1 ? alphabet[v >> 6 & 63] : '=';
+        out[o++] = n > 2 ? alphabet[v & 63] : '=';
+        if ((line += 4) == 64) {
+            out[o++] = '\n';
+            line = 0;
+        }
+    }
+    if (line != 0)
+        out[o++] = '\n';
+    return o + (size_t)sprintf(out + o, "-----END CERTIFICATE-----\n");
+}
+
+/* build_trust: the trust stores' files under a fresh /tmp directory, and SSL_CERT_FILE and
+ * SSL_CERT_DIR naming them (for load_system). Returns 0, or -1 (printed) when a file cannot be made. */
+static int build_trust(void)
+{
+    char pem[1024];
+    size_t length = trust_pem(pem);
+    strcpy(trust_root, "/tmp/httpasm-faults-XXXXXX");
+    trust_owner = getpid();
+    if (mkdtemp(trust_root) == NULL) {
+        perror("faults: mkdtemp");
+        return -1;
+    }
+    snprintf(trust_file, sizeof trust_file, "%s/bundle.pem", trust_root);
+    snprintf(trust_dir, sizeof trust_dir, "%s/certs", trust_root);
+    snprintf(trust_entry, sizeof trust_entry, "%s/certs/fuzz.pem", trust_root);
+    FILE *f = NULL;
+    if (mkdir(trust_dir, 0700) != 0 || (f = fopen(trust_file, "w")) == NULL || fwrite(pem, 1, length, f) != length
+        || fclose(f) != 0 || (f = fopen(trust_entry, "w")) == NULL || fwrite(pem, 1, length, f) != length || fclose(f) != 0) {
+        perror("faults: the trust stores' files");
+        return -1;
+    }
+    if (setenv("SSL_CERT_FILE", trust_file, 1) != 0 || setenv("SSL_CERT_DIR", trust_dir, 1) != 0) {
+        perror("faults: setenv");
+        return -1;
+    }
+    return 0;
+}
+
+/* remove_trust: build_trust's files removed (best effort: a leftover only costs /tmp a few octets),
+ * by the process that made them alone - a child ending with exit() runs this handler too, and
+ * would take the files from every later child. */
+static void remove_trust(void)
+{
+    if (trust_root[0] == 0 || getpid() != trust_owner)
+        return;
+    (void)unlink(trust_entry);
+    (void)unlink(trust_file);
+    (void)rmdir(trust_dir);
+    (void)rmdir(trust_root);
+}
+
+/* trust_steps: the trust stores' loads - the file and the directory named, then the system's -
+ * each store freed. Returns 0; 9 when httpasm_trust_store_load reported a failure, 10 when
+ * httpasm_trust_store_load_system did (the reasons an injected failure gives: -3, -5). */
+static int trust_steps(void)
+{
+    step_enter("the trust stores' loads");
+    const char *paths[2] = { trust_file, trust_dir };
+    int error = 0;
+    httpasm_trust_store *store = httpasm_trust_store_load(paths, 2, &error);
+    if (store == NULL)
+        return 9;
+    httpasm_trust_store_free(store);
+    store = httpasm_trust_store_load_system(&error);
+    if (store == NULL)
+        return 10;
+    httpasm_trust_store_free(store);
+    return 0;
+}
+
 /* scenario: both halves, cleartext then HTTPS (HTTPS first when scenario_https_first is set),
- * from step 0. Returns 0 when both went whole, else the first half's failure code (1-4 the
- * cleartext steps', 5-8 the HTTPS steps'), as cleartext_steps and https_steps report them. */
+ * then the trust stores' step (first when scenario_trust_first is set), from step 0. Returns 0
+ * when all went whole, else the first failure code (1-4 the cleartext steps', 5-8 the HTTPS
+ * steps', 9-10 the trust stores'), as cleartext_steps, https_steps and trust_steps report them. */
 static int scenario(void)
 {
     step_reset();
+    int trusted = scenario_trust_first ? trust_steps() : 0;
     int first = scenario_https_first ? https_steps() : cleartext_steps();
     int second = scenario_https_first ? cleartext_steps() : https_steps();
-    return first != 0 ? first : second;
+    if (!scenario_trust_first)
+        trusted = trust_steps();
+    return first != 0 ? first : second != 0 ? second : trusted;
 }
 
 /* ---- 2. System calls: a seccomp filter failing one, with an errno. */
@@ -962,7 +1073,8 @@ static int fail_syscall(int nr, int err)
 }
 
 /* outcomes[k]: how many children ended with scenario() returning k (0: the whole scenario,
- * 1-4: the cleartext step whose API reported the failure, 5-8: the HTTPS step's, 100: the
+ * 1-4: the cleartext step whose API reported the failure, 5-8: the HTTPS step's, 9-10: the trust
+ * stores' load and load_system, 100: the
  * filter could not be installed) - the evidence that the injected failures reach the library
  * rather than passing unnoticed. */
 static long outcomes[101];
@@ -1554,8 +1666,9 @@ static void start_supervised(long unused)
 /* sweep_entry: one system call, the errno its failing call returns, and the scenario's server
  * options for it (thread creation is swept with two workers, so the second one's failure
  * leaves a server partly started; the CPU count with workers 0; io_uring's calls on a server
- * asking for io_uring), and whether the HTTPS steps run first (https: a call the cleartext
- * steps make more than SWEEP_LIMIT times would otherwise never fail inside the TLS layers). */
+ * asking for io_uring), whether the HTTPS steps run first (https: a call the cleartext
+ * steps make more than SWEEP_LIMIT times would otherwise never fail inside the TLS layers), and
+ * whether the trust stores' step does (trust: their file reads are read's calls too). */
 struct sweep_entry {
     int nr;
     int err;
@@ -1563,6 +1676,7 @@ struct sweep_entry {
     uint16_t flags;
     const char *name;
     int https;
+    int trust;
 };
 
 /* The entry sweep() is running, and its count: for configure_call and report_call. */
@@ -1591,6 +1705,7 @@ static int sweep(const struct sweep_entry *entry, long *runs)
     scenario_workers = entry->workers;
     scenario_flags = entry->flags;
     scenario_https_first = entry->https;
+    scenario_trust_first = entry->trust;
     notify_nr = entry->nr;
     notify_err = entry->err;
     notify_fail_at = 0;
@@ -1609,6 +1724,7 @@ static int sweep(const struct sweep_entry *entry, long *runs)
     scenario_workers = 1;
     scenario_flags = 0;
     scenario_https_first = 0;
+    scenario_trust_first = 0;
     return failed;
 }
 
@@ -1792,52 +1908,59 @@ static void print_sites(int runs)
  * EAGAIN, a peer gone) as well as the lasting ones section 2 tries. At file scope so that
  * `faults call NAME K` (main) can repeat one of their runs by its name. */
 static const struct sweep_entry sweep_entries[] = {
-    { SYS_socket, EMFILE, 1, 0, "socket EMFILE", 0 },
-    { SYS_setsockopt, ENOMEM, 1, 0, "setsockopt ENOMEM", 0 },
-    { SYS_bind, EADDRINUSE, 1, 0, "bind EADDRINUSE", 0 },
-    { SYS_listen, ENOBUFS, 1, 0, "listen ENOBUFS", 0 },
-    { SYS_getsockname, ENOBUFS, 1, 0, "getsockname ENOBUFS", 0 },
-    { SYS_epoll_create1, EMFILE, 1, 0, "epoll_create1 EMFILE", 0 },
-    { SYS_epoll_ctl, ENOMEM, 1, 0, "epoll_ctl ENOMEM", 0 },
-    { SYS_epoll_wait, EINTR, 1, 0, "epoll_wait EINTR", 0 },
-    { SYS_eventfd2, EMFILE, 1, 0, "eventfd2 EMFILE", 0 },
-    { SYS_accept4, ECONNABORTED, 1, 0, "accept4 ECONNABORTED", 0 },
-    { SYS_accept4, EINTR, 1, 0, "accept4 EINTR", 0 },
-    { SYS_accept4, ENFILE, 1, 0, "accept4 ENFILE", 0 },
-    { SYS_accept4, ENOBUFS, 1, 0, "accept4 ENOBUFS", 0 },
-    { SYS_accept4, ENOMEM, 1, 0, "accept4 ENOMEM", 0 },
-    { SYS_recvfrom, EINTR, 1, 0, "recvfrom EINTR", 0 },
-    { SYS_recvfrom, EAGAIN, 1, 0, "recvfrom EAGAIN", 0 },
-    { SYS_recvfrom, ECONNRESET, 1, 0, "recvfrom ECONNRESET", 0 },
-    { SYS_sendto, EINTR, 1, 0, "sendto EINTR", 0 },
-    { SYS_sendto, EAGAIN, 1, 0, "sendto EAGAIN", 0 },
-    { SYS_sendto, EPIPE, 1, 0, "sendto EPIPE", 0 },
-    { SYS_sendmsg, EINTR, 1, 0, "sendmsg EINTR", 0 },
-    { SYS_sendmsg, EAGAIN, 1, 0, "sendmsg EAGAIN", 0 },
-    { SYS_sendmsg, EPIPE, 1, 0, "sendmsg EPIPE", 0 },
-    { SYS_connect, ECONNREFUSED, 1, 0, "connect ECONNREFUSED", 0 },
-    { SYS_poll, EINTR, 1, 0, "poll EINTR", 0 },
-    { SYS_getsockopt, ENOBUFS, 1, 0, "getsockopt ENOBUFS", 0 },
-    { SYS_shutdown, ENOTCONN, 1, 0, "shutdown ENOTCONN", 0 },
-    { SYS_read, EAGAIN, 1, 0, "read EAGAIN", 0 },
-    { SYS_clone3, EAGAIN, 2, 0, "clone3 EAGAIN (two workers)", 0 },
-    { SYS_sched_getaffinity, EINVAL, 0, 0, "sched_getaffinity EINVAL (one worker per CPU)", 0 },
-    { SYS_io_uring_setup, ENOMEM, 1, HTTPASM_SERVER_URING, "io_uring_setup ENOMEM", 0 },
-    { SYS_io_uring_setup, ENOMEM, 2, HTTPASM_SERVER_URING, "io_uring_setup ENOMEM (two workers: one on epoll)", 0 },
-    { SYS_mmap, ENOMEM, 1, HTTPASM_SERVER_URING, "mmap ENOMEM (io_uring)", 0 },
+    { SYS_socket, EMFILE, 1, 0, "socket EMFILE", 0, 0 },
+    { SYS_setsockopt, ENOMEM, 1, 0, "setsockopt ENOMEM", 0, 0 },
+    { SYS_bind, EADDRINUSE, 1, 0, "bind EADDRINUSE", 0, 0 },
+    { SYS_listen, ENOBUFS, 1, 0, "listen ENOBUFS", 0, 0 },
+    { SYS_getsockname, ENOBUFS, 1, 0, "getsockname ENOBUFS", 0, 0 },
+    { SYS_epoll_create1, EMFILE, 1, 0, "epoll_create1 EMFILE", 0, 0 },
+    { SYS_epoll_ctl, ENOMEM, 1, 0, "epoll_ctl ENOMEM", 0, 0 },
+    { SYS_epoll_wait, EINTR, 1, 0, "epoll_wait EINTR", 0, 0 },
+    { SYS_eventfd2, EMFILE, 1, 0, "eventfd2 EMFILE", 0, 0 },
+    { SYS_accept4, ECONNABORTED, 1, 0, "accept4 ECONNABORTED", 0, 0 },
+    { SYS_accept4, EINTR, 1, 0, "accept4 EINTR", 0, 0 },
+    { SYS_accept4, ENFILE, 1, 0, "accept4 ENFILE", 0, 0 },
+    { SYS_accept4, ENOBUFS, 1, 0, "accept4 ENOBUFS", 0, 0 },
+    { SYS_accept4, ENOMEM, 1, 0, "accept4 ENOMEM", 0, 0 },
+    { SYS_recvfrom, EINTR, 1, 0, "recvfrom EINTR", 0, 0 },
+    { SYS_recvfrom, EAGAIN, 1, 0, "recvfrom EAGAIN", 0, 0 },
+    { SYS_recvfrom, ECONNRESET, 1, 0, "recvfrom ECONNRESET", 0, 0 },
+    { SYS_sendto, EINTR, 1, 0, "sendto EINTR", 0, 0 },
+    { SYS_sendto, EAGAIN, 1, 0, "sendto EAGAIN", 0, 0 },
+    { SYS_sendto, EPIPE, 1, 0, "sendto EPIPE", 0, 0 },
+    { SYS_sendmsg, EINTR, 1, 0, "sendmsg EINTR", 0, 0 },
+    { SYS_sendmsg, EAGAIN, 1, 0, "sendmsg EAGAIN", 0, 0 },
+    { SYS_sendmsg, EPIPE, 1, 0, "sendmsg EPIPE", 0, 0 },
+    { SYS_connect, ECONNREFUSED, 1, 0, "connect ECONNREFUSED", 0, 0 },
+    { SYS_poll, EINTR, 1, 0, "poll EINTR", 0, 0 },
+    { SYS_getsockopt, ENOBUFS, 1, 0, "getsockopt ENOBUFS", 0, 0 },
+    { SYS_shutdown, ENOTCONN, 1, 0, "shutdown ENOTCONN", 0, 0 },
+    { SYS_read, EAGAIN, 1, 0, "read EAGAIN", 0, 0 },
+    { SYS_clone3, EAGAIN, 2, 0, "clone3 EAGAIN (two workers)", 0, 0 },
+    { SYS_sched_getaffinity, EINVAL, 0, 0, "sched_getaffinity EINVAL (one worker per CPU)", 0, 0 },
+    { SYS_io_uring_setup, ENOMEM, 1, HTTPASM_SERVER_URING, "io_uring_setup ENOMEM", 0, 0 },
+    { SYS_io_uring_setup, ENOMEM, 2, HTTPASM_SERVER_URING, "io_uring_setup ENOMEM (two workers: one on epoll)", 0, 0 },
+    { SYS_mmap, ENOMEM, 1, HTTPASM_SERVER_URING, "mmap ENOMEM (io_uring)", 0, 0 },
     /* HTTPS first: the TLS layers' own calls among each one's first SWEEP_LIMIT (records read
      * into tlsc.tin and the client's, sent from tout and the engine's output, close_notify's
      * shutdown, the handshakes' draws) */
-    { SYS_recvfrom, EINTR, 1, 0, "recvfrom EINTR (HTTPS first)", 1 },
-    { SYS_recvfrom, EAGAIN, 1, 0, "recvfrom EAGAIN (HTTPS first)", 1 },
-    { SYS_recvfrom, ECONNRESET, 1, 0, "recvfrom ECONNRESET (HTTPS first)", 1 },
-    { SYS_sendto, EINTR, 1, 0, "sendto EINTR (HTTPS first)", 1 },
-    { SYS_sendto, EAGAIN, 1, 0, "sendto EAGAIN (HTTPS first)", 1 },
-    { SYS_sendto, EPIPE, 1, 0, "sendto EPIPE (HTTPS first)", 1 },
-    { SYS_shutdown, ENOTCONN, 1, 0, "shutdown ENOTCONN (HTTPS first)", 1 },
-    { SYS_getrandom, EINTR, 1, 0, "getrandom EINTR", 1 },
-    { SYS_getrandom, EIO, 1, 0, "getrandom EIO", 1 },
-    { SYS_recvfrom, EINTR, 1, HTTPASM_SERVER_URING, "recvfrom EINTR (HTTPS first, io_uring)", 1 },
+    { SYS_recvfrom, EINTR, 1, 0, "recvfrom EINTR (HTTPS first)", 1, 0 },
+    { SYS_recvfrom, EAGAIN, 1, 0, "recvfrom EAGAIN (HTTPS first)", 1, 0 },
+    { SYS_recvfrom, ECONNRESET, 1, 0, "recvfrom ECONNRESET (HTTPS first)", 1, 0 },
+    { SYS_sendto, EINTR, 1, 0, "sendto EINTR (HTTPS first)", 1, 0 },
+    { SYS_sendto, EAGAIN, 1, 0, "sendto EAGAIN (HTTPS first)", 1, 0 },
+    { SYS_sendto, EPIPE, 1, 0, "sendto EPIPE (HTTPS first)", 1, 0 },
+    { SYS_shutdown, ENOTCONN, 1, 0, "shutdown ENOTCONN (HTTPS first)", 1, 0 },
+    { SYS_getrandom, EINTR, 1, 0, "getrandom EINTR", 1, 0 },
+    { SYS_getrandom, EIO, 1, 0, "getrandom EIO", 1, 0 },
+    { SYS_recvfrom, EINTR, 1, HTTPASM_SERVER_URING, "recvfrom EINTR (HTTPS first, io_uring)", 1, 0 },
+    /* the trust stores' loaders (M3 step 6b), their step first */
+    { SYS_openat, EMFILE, 1, 0, "openat EMFILE (trust stores first)", 0, 1 },
+    { SYS_openat, ENOENT, 1, 0, "openat ENOENT (trust stores first)", 0, 1 },
+    { SYS_read, EINTR, 1, 0, "read EINTR (trust stores first)", 0, 1 },
+    { SYS_read, EIO, 1, 0, "read EIO (trust stores first)", 0, 1 },
+    { SYS_getdents64, EINTR, 1, 0, "getdents64 EINTR (trust stores first)", 0, 1 },
+    { SYS_getdents64, EIO, 1, 0, "getdents64 EIO (trust stores first)", 0, 1 },
 };
 
 int main(int argc, char **argv)
@@ -1850,6 +1973,9 @@ int main(int argc, char **argv)
         fprintf(stderr, "faults: the library refused the HTTPS configurations\n");
         return 1;
     }
+    if (build_trust() != 0)
+        return 1;
+    atexit(remove_trust);
     if (argc == 3 && strcmp(argv[1], "alloc-main") == 0) {
         main_fail_at = main_allocations + atol(argv[2]);    /* from the scenario's start, as a child's */
         debug_alloc = 1;
@@ -1890,6 +2016,7 @@ int main(int argc, char **argv)
         scenario_workers = entry->workers;
         scenario_flags = entry->flags;
         scenario_https_first = entry->https;
+        scenario_trust_first = entry->trust;
         notify_nr = entry->nr;
         notify_err = entry->err;
         notify_fail_at = atol(argv[3]);
@@ -1936,6 +2063,8 @@ int main(int argc, char **argv)
         { SYS_clone3, EAGAIN, "clone3 EAGAIN" },         { SYS_clone, EAGAIN, "clone EAGAIN" },
         { SYS_shutdown, ENOTCONN, "shutdown ENOTCONN" }, { SYS_timerfd_create, EMFILE, "timerfd_create EMFILE" },
         { SYS_getrandom, ENOSYS, "getrandom ENOSYS (no TLS handshake can draw)" },
+        { SYS_openat, EACCES, "openat EACCES (no trust store reads)" },
+        { SYS_getdents64, EIO, "getdents64 EIO (no directory lists)" },
     };
     int syscall_failures = 0;
     for (size_t i = 0; i < sizeof calls / sizeof calls[0]; i++) {
@@ -1970,10 +2099,11 @@ int main(int argc, char **argv)
     }
 
     printf("faults: the children's scenarios: %ld whole, %ld refused at create, %ld at start, %ld at the client's connect, "
-           "%ld at its send; HTTPS: %ld at create, %ld at start, %ld at the client's TLS connect, %ld at its send; %ld without "
-           "a filter; the most CPU a child used: %.2f s (the limit is %.1f s)\n",
+           "%ld at its send; HTTPS: %ld at create, %ld at start, %ld at the client's TLS connect, %ld at its send; trust "
+           "stores: %ld at load, %ld at load_system; %ld without a filter; the most CPU a child used: %.2f s (the limit is "
+           "%.1f s)\n",
            outcomes[0], outcomes[1], outcomes[2], outcomes[3], outcomes[4], outcomes[5], outcomes[6], outcomes[7], outcomes[8],
-           outcomes[100], child_cpu_most, CHILD_CPU_LIMIT);
+           outcomes[9], outcomes[10], outcomes[100], child_cpu_most, CHILD_CPU_LIMIT);
 
     int exhausted = exhaustion(0, "epoll", 0) + exhaustion(HTTPASM_SERVER_URING, "io_uring", 0)
                     + exhaustion(0, "epoll, 50 ms idle", 50) + exhaustion(HTTPASM_SERVER_URING, "io_uring, 50 ms idle", 50)

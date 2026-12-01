@@ -1153,6 +1153,46 @@ HTTPASM_KEY_P521                equ 5
 HTTPASM_KEY_ED25519             equ 6
 HTTPASM_KEY_ED448               equ 7
 
+; ---- trust stores (M3 step 6b: asn1/store.asm; the outer library's trust.asm loads files) ----
+
+; One trust anchor (2816 octets): its hash and bucket link first (a search touches one line an
+; anchor), then its DER, parts, extensions and prepared key.
+struc httpasm_trust_anchor
+    .name_hash:         resq 1      ; XXH64 of its subject's canonical form
+    .next:              resd 1      ; the next anchor of its bucket, as its index + 1 (0: none)
+    .flags:             resd 1      ; reserved (0)
+    .der:               resq 1      ; const uint8_t *: its DER, the store's copy
+    .der_length:        resq 1
+    .reserved:          resq 4
+    .certificate:       resb httpasm_certificate_size       ; its parts: pointers into der
+    .extensions:        resb httpasm_x509_extensions_size   ; its extensions, read
+    .key:               resb httpasm_public_key_size        ; its key, prepared
+    .reserved2:         resq 4
+endstruc
+
+; A store (64 octets): the room's layout and counts.
+struc httpasm_trust_store
+    .room:              resq 1      ; the memory init was given
+    .capacity:          resq 1
+    .index:             resq 1      ; uint32_t *: the buckets, at the room's start
+    .der:               resq 1      ; the DER copies' start, after the index
+    .der_used:          resq 1
+    .top:               resq 1      ; the anchors' top: anchor i at top - (i + 1) x 2816
+    .count:             resd 1
+    .buckets:           resd 1      ; a power of two
+    .skipped:           resd 1      ; certificates add_pem left out
+    .reserved:          resd 1
+endstruc
+
+; A search for one subject's anchors (32 octets).
+struc httpasm_trust_query
+    .name:              resq 1      ; the Name sought, kept by pointer
+    .name_length:       resq 1
+    .hash:              resq 1      ; its canonical form's XXH64
+    .next:              resd 1      ; the next anchor to look at, as index + 1 (0: no more)
+    .reserved:          resd 1
+endstruc
+
 ; -----------------------------------------------------------------------------
 ; TLS 1.3 (RFC 9846): the cipher suites, the alerts, the record layer's sizes, and
 ; httpasm_tls13_record_key, one direction's protection under one traffic secret

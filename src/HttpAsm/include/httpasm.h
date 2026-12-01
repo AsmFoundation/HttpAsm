@@ -279,7 +279,8 @@ uint32_t httpasm_abi_version(void);
  * 44 httpasm_sha1_ctx, 45 httpasm_hmac_sha1_ctx, 46 httpasm_der, 47 httpasm_x509_extensions,
  * 48 httpasm_general_name, 49 httpasm_policy_information, 50 httpasm_policy_mapping,
  * 51 httpasm_distribution_point, 52 httpasm_access_description, 53 httpasm_crl,
- * 54 httpasm_crl_entry, 55 httpasm_crl_cursor, 56 httpasm_x509_crl_extensions, 57 httpasm_pkcs12;
+ * 54 httpasm_crl_entry, 55 httpasm_crl_cursor, 56 httpasm_x509_crl_extensions, 57 httpasm_pkcs12,
+ * 58 httpasm_trust_anchor, 59 httpasm_trust_store, 60 httpasm_trust_query;
  * 0 for any other value. */
 uint32_t httpasm_struct_size(uint32_t which);
 
@@ -2230,6 +2231,142 @@ int httpasm_signature_verify(const httpasm_public_key *key, const uint8_t *algor
  * validator never take it in a certification path. The signature alone: whether the issuer is
  * the certificate's issuer (names, key identifiers, its authority to sign) is path validation's. */
 int httpasm_certificate_verify(const httpasm_certificate *c, const httpasm_public_key *issuer);
+
+/* ------------------------------------------------------------------------------------------
+ * Trust stores (M3 step 6b): the certificates a caller trusts as trust anchors - RFC 5280 6.1.1
+ * (d) needs an anchor's name and key; the whole certificate is kept, its extensions at hand for
+ * path validation - each read and prepared once when added (the certificate read, its
+ * extensions read, its key prepared) and indexed by its subject's canonical form
+ * (httpasm_name_canonical), so path building asks "which anchors may have issued a certificate
+ * of this issuer name" with one hash and one comparison an anchor of that name. The core's
+ * functions hold a store in the caller's room; httpasm_trust_store_load and _load_system read
+ * files into a store they allocate. A store is only added to: adds must not overlap anything,
+ * while searches alone may run on any threads at once (each writes only its own query).
+ * Certificates and names are public: none of it is constant time.
+ * ------------------------------------------------------------------------------------------ */
+
+/* One trust anchor (2816 octets), as a store holds it: read-only for callers. */
+typedef struct httpasm_trust_anchor {
+    uint64_t name_hash;                 /* XXH64 of its subject's canonical form */
+    uint32_t next;                      /* the next anchor of its bucket, as its index + 1 (0: none) */
+    uint32_t flags;                     /* reserved (0) */
+    const uint8_t *der;                 /* its DER: the store's copy */
+    size_t der_length;
+    uint64_t reserved[4];
+    httpasm_certificate certificate;    /* its parts: pointers into der */
+    httpasm_x509_extensions extensions; /* its extensions, read (pointers into der) */
+    httpasm_public_key key;             /* its subjectPublicKeyInfo, prepared */
+    uint64_t reserved2[4];
+} httpasm_trust_anchor;
+
+/* A store (64 octets): the room's layout and counts. Its fields are the functions' to keep. */
+typedef struct httpasm_trust_store {
+    uint8_t *room;                      /* the memory init was given */
+    size_t capacity;
+    uint32_t *index;                    /* the buckets, at the room's start */
+    uint8_t *der;                       /* the DER copies' start, after the index */
+    size_t der_used;                    /* the octets they take */
+    uint8_t *top;                       /* the anchors' top: they grow down from it */
+    uint32_t count;                     /* the anchors held */
+    uint32_t buckets;                   /* the index's buckets: a power of two */
+    uint32_t skipped;                   /* certificates add_pem has left out (no anchor, TRUSTED CERTIFICATE) */
+    uint32_t reserved;
+} httpasm_trust_store;
+
+/* A search for the anchors of one subject name (32 octets): httpasm_trust_store_query starts it,
+ * httpasm_trust_store_next walks it. */
+typedef struct httpasm_trust_query {
+    const uint8_t *name;                /* the Name sought, kept by pointer */
+    size_t name_length;
+    uint64_t hash;                      /* its canonical form's XXH64 */
+    uint32_t next;                      /* the next anchor to look at, as index + 1 (0: no more) */
+    uint32_t reserved;
+} httpasm_trust_query;
+
+/* The capacity a store needs for `anchors` certificates whose DER takes der_octets in all
+ * (2,816 octets an anchor, the DER, the index and alignment); SIZE_MAX when it passes 64 bits.
+ * A room of that size holds them, whatever its alignment. */
+size_t httpasm_trust_store_room(size_t anchors, size_t der_octets);
+
+/* An empty store over room[0..capacity) (any alignment: init aligns inside it). The buckets are
+ * one per 4 KiB of room (16 to 2^20). Returns 0; -1 when room is NULL, room + capacity wraps, or
+ * the capacity does not hold the index (store then all zeros: it holds and finds nothing). The
+ * room must outlive the store; nothing is allocated. */
+int httpasm_trust_store_init(httpasm_trust_store *store, void *room, size_t capacity);
+
+/* Adds one certificate's DER as an anchor, copied into the room (der may be anywhere but the
+ * room's free part). Returns 1 (added); 0 when a certificate of the same DER is held (nothing
+ * changes); -1 when it is no anchor - it does not read as a certificate (httpasm_certificate_read),
+ * an extension breaks its syntax (httpasm_certificate_extensions), its key is of no kind this
+ * library verifies with (httpasm_public_key_read), or its subject's canonical form passes 8 KiB
+ * (64 RDNs, 64 attributes an RDN): nothing kept; -2 when the room does not hold it (2,816 octets
+ * and its DER beyond what it holds). An RFC 9925 unsigned certificate is an anchor like any:
+ * an anchor's own signature is never checked. */
+int httpasm_trust_store_add(httpasm_trust_store *store, const uint8_t *der, size_t length);
+
+/* Adds every "CERTIFICATE" block of a PEM text (a bundle: /etc/ssl/certs/ca-certificates.crt
+ * and its kin). Each block is measured first and only a certificate's decoded, straight into the
+ * room, so a private key in the same text never lands there. Certificates that are no anchor
+ * (add's -1) and "TRUSTED CERTIFICATE" blocks add to store->skipped (OpenSSL's trust settings
+ * follow the certificate in those: taking it without them could trust what they forbid);
+ * certificates held already are passed over; blocks of other labels are ignored. Returns the
+ * anchors added; -1 when a block is malformed, -2 when the room runs out - either way the store
+ * is exactly as it was before the call (all or nothing). */
+int64_t httpasm_trust_store_add_pem(httpasm_trust_store *store, const uint8_t *text, size_t length);
+
+/* The i-th anchor in the order added, or NULL past the last. */
+const httpasm_trust_anchor *httpasm_trust_store_anchor(const httpasm_trust_store *store, size_t i);
+
+/* Starts a search for the anchors whose subject matches name[0..length) - a Name's DER, a
+ * certificate's issuer - by RFC 5280 7.1 (httpasm_name_equal): a name in another string type,
+ * case or spacing finds them too. The name is kept by pointer and must outlive the search. A
+ * name whose canonical form passes 8 KiB matches no anchor (none is that long) and finds
+ * nothing. Returns 0; -1 when name is not a Name (the search then finds nothing). Needs about
+ * 20 KiB of stack (the canonical form, httpasm_name_canonical's own; a page at a time). */
+int httpasm_trust_store_query(const httpasm_trust_store *store, httpasm_trust_query *query,
+                              const uint8_t *name, size_t length);
+
+/* The search's next anchor whose subject matches its name, or NULL when there is no more (a
+ * hash collision never answers: every candidate of the hash is compared - by its octets, the
+ * same octets being the same Name, else by httpasm_name_equal). */
+const httpasm_trust_anchor *httpasm_trust_store_next(const httpasm_trust_store *store,
+                                                     httpasm_trust_query *query);
+
+/* A store of every certificate in the PEM files and directories named (a directory: each entry
+ * not starting with '.' read as a file; an entry that does not read, or whose PEM is malformed,
+ * is left out), allocated to fit them exactly (one malloc: httpasm_trust_store_free it). A
+ * named file that does not read (-3) or whose PEM is malformed (-1), or a named directory that
+ * does not open (-3), fails the load. Returns the store, or NULL with *error (when error is not
+ * NULL) the reason: -1, -3, or -5 (memory, or more than 64 MiB of text). *error is 0 on success;
+ * store->count and store->skipped say what it took and left out. */
+httpasm_trust_store *httpasm_trust_store_load(const char *const *paths, size_t count, int *error);
+
+/* A system's way of finding its trust, over the lists given: the file SSL_CERT_FILE names, else
+ * the first of files that reads; then every directory SSL_CERT_DIR names (':'-separated; those
+ * that do not open passed over; set but empty: as if unset), else - only when no file was read -
+ * the first of dirs that opens (a bundle's directory would repeat it). A file found whose PEM is
+ * malformed fails the load (-1: a damaged bundle trusts nothing); one SSL_CERT_FILE names that
+ * does not read gives way to the directories; nothing read at all is -3. The variables are read
+ * with secure_getenv (a setuid or setgid program ignores them). Returns as
+ * httpasm_trust_store_load does. For a platform whose places differ from the distributions'
+ * (httpasm_trust_store_load_system's lists), or an application's own first. */
+httpasm_trust_store *httpasm_trust_store_load_first(const char *const *files, size_t file_count,
+                                                    const char *const *dirs, size_t dir_count,
+                                                    int *error);
+
+/* The system's trust anchors: httpasm_trust_store_load_first over the distributions' bundles, in
+ * Go's order - /etc/ssl/certs/ca-certificates.crt (Debian, Ubuntu, Arch, Gentoo),
+ * /etc/pki/tls/certs/ca-bundle.crt (Fedora, RHEL 6), /etc/ssl/ca-bundle.pem (openSUSE),
+ * /etc/pki/tls/cacert.pem (OpenELEC), /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem (CentOS,
+ * RHEL 7), /etc/ssl/cert.pem (Alpine) - and their directories, /etc/ssl/certs and
+ * /etc/pki/tls/certs: so SSL_CERT_FILE and SSL_CERT_DIR choose instead when set. Footgun: it
+ * reads the files on every call - load once, keep the store (searches are safe on any threads at
+ * once). */
+httpasm_trust_store *httpasm_trust_store_load_system(int *error);
+
+/* Frees a store httpasm_trust_store_load, _load_first or _load_system made; NULL does nothing.
+ * Footgun: never a store the caller init'ed over its own room. */
+void httpasm_trust_store_free(httpasm_trust_store *store);
 
 /* ------------------------------------------------------------------------------------------
  * PKCS #12 (RFC 7292) and encrypted private keys (RFC 5958 3), M3 step 5: a .pfx / .p12's key

@@ -239,6 +239,17 @@ extern httpasm_crl_next             ; int (cursor, httpasm_crl_entry *entry): 1 
 extern httpasm_crl_extensions       ; int (httpasm_x509_crl_extensions *x, const httpasm_crl *crl): 0, -1 a rule broken
 extern httpasm_signature_verify     ; int (key, algorithm, algorithm_length, data, length, signature, signature_length): 0, -1, -4 unsupported (M3 step 6a)
 extern httpasm_certificate_verify   ; int (const httpasm_certificate *c, const httpasm_public_key *issuer): 0, -1, -4 unsupported
+extern httpasm_trust_store_room     ; size_t (size_t anchors, size_t der_octets): a store's capacity (M3 step 6b)
+extern httpasm_trust_store_init     ; int (httpasm_trust_store *store, void *room, size_t capacity): 0, -1
+extern httpasm_trust_store_add      ; int (store, const uint8_t *der, size_t length): 1 added, 0 held, -1 no anchor, -2 full
+extern httpasm_trust_store_add_pem  ; int64_t (store, const uint8_t *text, size_t length): the anchors added, -1, -2 (all or nothing)
+extern httpasm_trust_store_anchor   ; const httpasm_trust_anchor * (store, size_t i), NULL past the last
+extern httpasm_trust_store_query    ; int (store, httpasm_trust_query *query, const uint8_t *name, size_t length): 0, -1 no Name
+extern httpasm_trust_store_next     ; const httpasm_trust_anchor * (store, query): the next match, NULL
+extern httpasm_trust_store_load     ; httpasm_trust_store * (const char *const *paths, size_t count, int *error) (trust.asm)
+extern httpasm_trust_store_load_first   ; httpasm_trust_store * (files, file_count, dirs, dir_count, int *error): the first that reads
+extern httpasm_trust_store_load_system  ; httpasm_trust_store * (int *error): load_first over the distributions' places
+extern httpasm_trust_store_free     ; void (httpasm_trust_store *store): a loaded store freed
 extern httpasm_pkcs12_kdf           ; int (hash, id, password, password_length, salt, salt_length, iterations, out, length): 0, -1 (M3 step 5, RFC 7292 App. B)
 extern httpasm_pbkdf1_sha1          ; int (password, password_length, salt[8], iterations, out[16]): 0, -1 (RFC 8018 5.1, PBES1)
 extern httpasm_pkcs12_password      ; int64_t (out, capacity, utf8, length): the BMPString password's octets, -1 (RFC 7292 B.1)

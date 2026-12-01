@@ -228,6 +228,29 @@ LIB_B=/path/to/before ROUNDS=5 benchmarks/tls.sh 10   # the A/B: the tree agains
 
 ## Results
 
+**2026-12-01: trust stores (M3 step 6b).** `rivals/trust_store_load` and `rivals/trust_store_find`
+(new), 41 rounds, over the machine's bundle (`BENCH_TRUST_BUNDLE`, bench.sh's default
+/etc/ssl/certs/ca-certificates.crt: 120 certificates here). The load: ours
+`httpasm_trust_store_init` over a room sized once and `httpasm_trust_store_add_pem` over the
+text (each certificate read, its extensions read, its key prepared, its subject's canonical form
+hashed and indexed); OpenSSL `X509_STORE_new`, `PEM_read_bio_X509` over a memory BIO and
+`X509_STORE_add_cert` for each, `X509_STORE_free`. The search, from a Name's DER on both sides
+(the bundle's last root's subject): ours `httpasm_trust_store_query` and `_next` to the end;
+OpenSSL `d2i_X509_NAME` (which makes its canonical encoding), `X509_STORE_CTX_get_obj_by_subject`
+over a context set up once, and the frees.
+
+| Case | ours (best) | v1 | OpenSSL 3.5.9 | OpenSSL 3.0.13 | |
+|---|---:|---:|---:|---:|---|
+| the bundle loaded (120 certificates) | 5.67 ms | 5.44 ms | 8.04 ms | 29.1 ms | 1.41x 3.5.9, 5.49x 3.0.13 |
+| a search for one root's subject | 922 ns | 966 ns | 5.78 us | 7.00 us | 5.8x, 6.5x |
+
+Of the load's 5.35 ms, 3.9 ms are the PEM reader's (each block measured, then decoded, by the
+constant-time scalar base64 decoder at about 80-150 MB/s: 11 us and 22 us a certificate), 0.8 ms
+the keys' preparation (RSA's Montgomery constants), 0.32 ms the subjects' canonical forms, 0.24
+ms the certificates' reading: the next lever is that decoder vectorized. A search is mostly the
+issuer name's canonical form (1.2 us of it); its bucket's anchor of the same octets is taken
+without httpasm_name_equal's walk (about 290 ns saved).
+
 **2026-12-01: certificate signatures (M3 step 6a).** `rivals/certificate_verify/*` (new), 41
 rounds: a certificate's signature verified under its issuer's key - the committed self-signed
 fixtures OpenSSL wrote (tests/HttpAsm.Tests/data/certsig, `BENCH_CERTSIG_DIR`), each under its own

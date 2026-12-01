@@ -176,6 +176,8 @@ on_linux "b=$build; r='$repo'; t=\$r/tests/.tools; lib=\$r/src/HttpAsm/bin/$conf
   export BENCH_PKCS12_DIR=\$r/tests/HttpAsm.Tests/data/pkcs12
   # and the certificate signature cases OpenSSL's self-signed certificates (M3 step 6a)
   export BENCH_CERTSIG_DIR=\$r/tests/HttpAsm.Tests/data/certsig
+  # and the trust store cases the machine's bundle (M3 step 6b; BENCH_TRUST_BUNDLE chooses another)
+  export BENCH_TRUST_BUNDLE=\${BENCH_TRUST_BUNDLE:-/etc/ssl/certs/ca-certificates.crt}
   # HTTPASM_BENCH_OPENSSL=3.5.9: the rivals' libssl and libcrypto from benchmarks/openssl.sh's build
   if [ '$bench_openssl' = 3.5.9 ]; then o=\$(bash \$r/benchmarks/openssl.sh) || exit 1; export LD_LIBRARY_PATH=\$o; fi
   $sde_setup

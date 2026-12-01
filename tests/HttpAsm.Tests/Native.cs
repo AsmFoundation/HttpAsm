@@ -1528,6 +1528,96 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_certificate_verify")]
     internal static partial int CertificateVerify(Certificate* certificate, PublicKey* issuer);
 
+    /// <summary>size_t httpasm_trust_store_room(size_t anchors, size_t der_octets) (M3 step 6b): the capacity a
+    /// store needs for that many anchors of that much DER.</summary>
+    /// <param name="anchors">The certificates.</param>
+    /// <param name="derOctets">Their DER's octets in all.</param>
+    /// <returns>The capacity; SIZE_MAX when it passes 64 bits.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_trust_store_room")]
+    internal static partial nuint TrustStoreRoom(nuint anchors, nuint derOctets);
+
+    /// <summary>int httpasm_trust_store_init(store, room, capacity) (M3 step 6b): an empty store over the room.</summary>
+    /// <param name="store">The store.</param>
+    /// <param name="room">The room (any alignment).</param>
+    /// <param name="capacity">Its octets.</param>
+    /// <returns>0; -1 when room is NULL, wraps, or does not hold the index (store then all zeros).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_trust_store_init")]
+    internal static partial int TrustStoreInit(TrustStore* store, void* room, nuint capacity);
+
+    /// <summary>int httpasm_trust_store_add(store, der, length) (M3 step 6b): one certificate as an anchor.</summary>
+    /// <param name="store">The store.</param>
+    /// <param name="der">The certificate's DER.</param>
+    /// <param name="length">Its octets.</param>
+    /// <returns>1 added; 0 held already; -1 no anchor; -2 the room is full.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_trust_store_add")]
+    internal static partial int TrustStoreAdd(TrustStore* store, byte* der, nuint length);
+
+    /// <summary>int64_t httpasm_trust_store_add_pem(store, text, length) (M3 step 6b): every CERTIFICATE block,
+    /// all or nothing.</summary>
+    /// <param name="store">The store.</param>
+    /// <param name="text">The PEM text.</param>
+    /// <param name="length">Its octets.</param>
+    /// <returns>The anchors added; -1 a malformed block; -2 the room ran out (the store as it was either way).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_trust_store_add_pem")]
+    internal static partial long TrustStoreAddPem(TrustStore* store, byte* text, nuint length);
+
+    /// <summary>const httpasm_trust_anchor *httpasm_trust_store_anchor(store, i) (M3 step 6b).</summary>
+    /// <param name="store">The store.</param>
+    /// <param name="index">Which anchor, in the order added.</param>
+    /// <returns>The anchor, or null past the last.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_trust_store_anchor")]
+    internal static partial TrustAnchor* TrustStoreAnchor(TrustStore* store, nuint index);
+
+    /// <summary>int httpasm_trust_store_query(store, query, name, length) (M3 step 6b): starts a search for a
+    /// subject's anchors.</summary>
+    /// <param name="store">The store.</param>
+    /// <param name="query">The search.</param>
+    /// <param name="name">A Name's DER (kept by pointer).</param>
+    /// <param name="length">Its octets.</param>
+    /// <returns>0; -1 when name is not a Name.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_trust_store_query")]
+    internal static partial int TrustStoreQuery(TrustStore* store, TrustQuery* query, byte* name, nuint length);
+
+    /// <summary>const httpasm_trust_anchor *httpasm_trust_store_next(store, query) (M3 step 6b).</summary>
+    /// <param name="store">The store.</param>
+    /// <param name="query">The search.</param>
+    /// <returns>The next matching anchor, or null.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_trust_store_next")]
+    internal static partial TrustAnchor* TrustStoreNext(TrustStore* store, TrustQuery* query);
+
+    /// <summary>httpasm_trust_store *httpasm_trust_store_load(paths, count, error) (M3 step 6b): PEM files and
+    /// directories into a store the library allocates.</summary>
+    /// <param name="paths">The NUL-terminated paths.</param>
+    /// <param name="count">Their count.</param>
+    /// <param name="error">Receives 0, or -1 (malformed), -3 (unreadable), -5 (memory).</param>
+    /// <returns>The store (TrustStoreFree it), or null.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_trust_store_load")]
+    internal static partial TrustStore* TrustStoreLoad(byte** paths, nuint count, int* error);
+
+    /// <summary>httpasm_trust_store *httpasm_trust_store_load_first(files, file_count, dirs, dir_count, error) (M3
+    /// step 6b): SSL_CERT_FILE or the first file that reads, then SSL_CERT_DIR's directories or (no file read)
+    /// the first directory that opens.</summary>
+    /// <param name="files">The bundles, in order (NUL-terminated paths).</param>
+    /// <param name="fileCount">Their count.</param>
+    /// <param name="dirs">The directories, in order.</param>
+    /// <param name="dirCount">Their count.</param>
+    /// <param name="error">Receives 0, or -1, -3, -5 (may be null).</param>
+    /// <returns>The store (TrustStoreFree it), or null.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_trust_store_load_first")]
+    internal static partial TrustStore* TrustStoreLoadFirst(byte** files, nuint fileCount, byte** dirs, nuint dirCount, int* error);
+
+    /// <summary>httpasm_trust_store *httpasm_trust_store_load_system(error) (M3 step 6b): load_first over the
+    /// distributions' bundles and directories.</summary>
+    /// <param name="error">Receives 0, or -1, -3, -5.</param>
+    /// <returns>The store (TrustStoreFree it), or null.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_trust_store_load_system")]
+    internal static partial TrustStore* TrustStoreLoadSystem(int* error);
+
+    /// <summary>void httpasm_trust_store_free(store) (M3 step 6b): a loaded store freed.</summary>
+    /// <param name="store">The store, or null.</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_trust_store_free")]
+    internal static partial void TrustStoreFree(TrustStore* store);
+
     /// <summary>int httpasm_pkcs12_load(p12, key, pfx, length, password, password_length) (M3 step 5): a PKCS #12
     /// file opened - its MAC verified, its contents decrypted, the first key prepared, the certificates listed with
     /// the key's chain first.</summary>

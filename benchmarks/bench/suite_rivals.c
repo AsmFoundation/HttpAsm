@@ -4766,6 +4766,357 @@ static void cs_add(void)
     }
 }
 
+/* ---- trust stores (M3 step 6b): the machine's bundle (BENCH_TRUST_BUNDLE: bench.sh points it at
+ * /etc/ssl/certs/ca-certificates.crt) loaded into a store, and a search of a loaded store for one
+ * root's subject (the bundle's last certificate's). Ours: httpasm_trust_store_init over a room
+ * httpasm_trust_store_room sized once, then httpasm_trust_store_add_pem over the text (each
+ * certificate read, its extensions read, its key prepared, its subject's canonical form hashed and
+ * indexed); the search httpasm_trust_store_query (the name's canonical form made and hashed) and
+ * _next to the end. OpenSSL: X509_STORE_new, PEM_read_bio_X509 over a memory BIO and
+ * X509_STORE_add_cert for each certificate (each X509 parsed and its key decoded; the store keeps
+ * them sorted by name), X509_STORE_free; the search from the Name's DER, as ours: d2i_X509_NAME
+ * (which makes the name's canonical encoding, OpenSSL's counterpart of our canonical form),
+ * X509_STORE_CTX_get_obj_by_subject over a context set up once, X509_OBJECT_free, X509_NAME_free. */
+
+enum { TS_BUILDS = 4 };                                 /* the builds whose loaded stores are kept */
+
+static uint8_t *ts_text;                                /* the bundle's text */
+static size_t ts_text_length;
+static size_t ts_certificates;                          /* its CERTIFICATE blocks */
+static uint8_t ts_name[2048];                           /* the subject searched (a Name's DER) */
+static size_t ts_name_length;
+
+/* ts_der_next: the DER element at *p (before end): its tag in *tag, its contents in *content and
+ * *length; *p moves past it. Returns 0, or -1 when no element (definite length, at most four
+ * length octets) is there. For the subject's walk alone: the bundle is the machine's own. */
+static int ts_der_next(const uint8_t **p, const uint8_t *end, int *tag, const uint8_t **content, size_t *length)
+{
+    const uint8_t *q = *p;
+    if (end - q < 2)
+        return -1;
+    *tag = *q++;
+    size_t n = *q++;
+    if (n & 0x80) {
+        int octets = (int)(n & 0x7F);
+        if (octets == 0 || octets > 4 || end - q < octets)
+            return -1;
+        n = 0;
+        while (octets-- > 0)
+            n = n << 8 | *q++;
+    }
+    if ((size_t)(end - q) < n)
+        return -1;
+    *content = q;
+    *length = n;
+    *p = q + n;
+    return 0;
+}
+
+/* ts_subject: the subject (whole, tag and length included) of a certificate's DER into ts_name.
+ * Returns 0, or -1 when the DER is no certificate's shape. */
+static int ts_subject(const uint8_t *der, size_t length)
+{
+    const uint8_t *p = der, *end = der + length, *content, *tbs;
+    size_t n, tbs_length;
+    int tag;
+    if (ts_der_next(&p, end, &tag, &content, &n) != 0 || tag != 0x30)
+        return -1;
+    p = content;
+    end = content + n;
+    if (ts_der_next(&p, end, &tag, &tbs, &tbs_length) != 0 || tag != 0x30)   /* tbsCertificate */
+        return -1;
+    p = tbs;
+    end = tbs + tbs_length;
+    const uint8_t *element = p;
+    if (ts_der_next(&p, end, &tag, &content, &n) != 0)
+        return -1;
+    if (tag == 0xA0) {                                  /* version: then the serial */
+        element = p;
+        if (ts_der_next(&p, end, &tag, &content, &n) != 0)
+            return -1;
+    }
+    for (int field = 0; field < 4; field++) {           /* signature, issuer, validity, subject */
+        element = p;
+        if (ts_der_next(&p, end, &tag, &content, &n) != 0)
+            return -1;
+    }
+    if (tag != 0x30 || (size_t)(p - element) > sizeof ts_name)
+        return -1;
+    ts_name_length = (size_t)(p - element);
+    memcpy(ts_name, element, ts_name_length);
+    return 0;
+}
+
+/* ts_read: the bundle's text into ts_text, its CERTIFICATE blocks counted, and the last one's
+ * subject into ts_name (its base64 decoded here: RFC 7468's lax text, whitespace skipped). Returns
+ * 0, or -1 (printed: the cases are then skipped). */
+static int ts_read(void)
+{
+    const char *path = getenv("BENCH_TRUST_BUNDLE");
+    FILE *f = path != NULL ? fopen(path, "rb") : NULL;
+    if (f == NULL) {
+        fprintf(stderr, "bench: rivals: trust stores: no bundle (BENCH_TRUST_BUNDLE): their cases are skipped\n");
+        return -1;
+    }
+    size_t capacity = 1 << 20;
+    ts_text = malloc(capacity + 1);
+    ts_text_length = ts_text != NULL ? fread(ts_text, 1, capacity, f) : 0;
+    fclose(f);
+    if (ts_text_length == 0 || ts_text_length == capacity) {
+        fprintf(stderr, "bench: rivals: trust stores: %s is empty or past 1 MiB: their cases are skipped\n", path);
+        return -1;
+    }
+    ts_text[ts_text_length] = 0;
+    const char *begin = "-----BEGIN CERTIFICATE-----", *last = NULL;
+    for (const char *s = strstr((const char *)ts_text, begin); s != NULL; s = strstr(s + 1, begin)) {
+        ts_certificates++;
+        last = s;
+    }
+    const char *stop = last != NULL ? strstr(last, "-----END CERTIFICATE-----") : NULL;
+    if (stop == NULL)
+        return -1;
+    static uint8_t der[16384];
+    size_t o = 0;
+    uint32_t bits = 0;
+    int count = 0;
+    for (const char *p = last + strlen(begin); p < stop && o + 3 <= sizeof der; p++) {
+        int v = *p >= 'A' && *p <= 'Z' ? *p - 'A' : *p >= 'a' && *p <= 'z' ? *p - 'a' + 26
+              : *p >= '0' && *p <= '9' ? *p - '0' + 52 : *p == '+' ? 62 : *p == '/' ? 63 : -1;
+        if (v < 0)
+            continue;
+        bits = bits << 6 | (uint32_t)v;
+        if (++count == 4) {
+            der[o++] = (uint8_t)(bits >> 16);
+            der[o++] = (uint8_t)(bits >> 8);
+            der[o++] = (uint8_t)bits;
+            bits = 0;
+            count = 0;
+        }
+    }
+    if (count == 3 && o + 2 <= sizeof der) {            /* one '=': the last quantum's two octets */
+        der[o++] = (uint8_t)(bits >> 10);
+        der[o++] = (uint8_t)(bits >> 2);
+    } else if (count == 2 && o + 1 <= sizeof der) {     /* two: its one octet */
+        der[o++] = (uint8_t)(bits >> 4);
+    }
+    if (ts_subject(der, o) != 0) {
+        fprintf(stderr, "bench: rivals: trust stores: the bundle's last certificate does not read: their cases are skipped\n");
+        return -1;
+    }
+    return 0;
+}
+
+/* ts_room: the room for the bundle, sized by the build's httpasm_trust_store_room (the DER at most
+ * three quarters of the text), allocated once per build's size. */
+static uint8_t *ts_room(const bench_build *b, size_t *size)
+{
+    static uint8_t *room;
+    static size_t room_size;
+    size_t need = b->api.httpasm_trust_store_room(ts_certificates, ts_text_length / 4 * 3 + 3);
+    if (room == NULL || room_size < need) {
+        free(room);
+        room = malloc(need);
+        room_size = need;
+        if (room == NULL) {
+            fprintf(stderr, "bench: rivals: trust stores: no memory for the room\n");
+            abort();
+        }
+    }
+    *size = room_size;
+    return room;
+}
+
+/* bench_trust_store_load: see bench.h. A load that refuses, or adds no anchor, aborts the run. */
+void bench_trust_store_load(const bench_build *b, const bench_case *c, long calls)
+{
+    size_t size;
+    uint8_t *room = ts_room(b, &size);
+    httpasm_trust_store store;
+    int64_t added = 0;
+    for (long i = 0; i < calls; i++) {
+        if (b->api.httpasm_trust_store_init(&store, room, size) != 0) {
+            fprintf(stderr, "bench: rivals: trust store init refused its room\n");
+            abort();
+        }
+        added = b->api.httpasm_trust_store_add_pem(&store, c->data, c->length);
+    }
+    if (added <= 0) {
+        fprintf(stderr, "bench: rivals: the bundle loads %lld anchors in this build\n", (long long)added);
+        abort();
+    }
+    bench_sink = (size_t)added;
+}
+
+/* bench_trust_store_find: see bench.h. Each build's store is loaded once, in a room of its own,
+ * on its first batch (TS_BUILDS kept; a fifth build reloads the last slot); a search that finds
+ * nothing aborts the run. */
+void bench_trust_store_find(const bench_build *b, const bench_case *c, long calls)
+{
+    (void)c;
+    static const bench_build *builds[TS_BUILDS];
+    static httpasm_trust_store stores[TS_BUILDS];
+    static uint8_t *rooms[TS_BUILDS];
+    int slot = 0;
+    while (slot < TS_BUILDS - 1 && builds[slot] != NULL && builds[slot] != b)
+        slot++;
+    if (builds[slot] != b) {
+        size_t size = b->api.httpasm_trust_store_room(ts_certificates, ts_text_length / 4 * 3 + 3);
+        free(rooms[slot]);
+        rooms[slot] = malloc(size);
+        if (rooms[slot] == NULL || b->api.httpasm_trust_store_init(&stores[slot], rooms[slot], size) != 0
+            || b->api.httpasm_trust_store_add_pem(&stores[slot], ts_text, ts_text_length) <= 0) {
+            fprintf(stderr, "bench: rivals: the bundle does not load for the search\n");
+            abort();
+        }
+        builds[slot] = b;
+    }
+    size_t found = 0;
+    for (long i = 0; i < calls; i++) {
+        httpasm_trust_query query;
+        b->api.httpasm_trust_store_query(&stores[slot], &query, ts_name, ts_name_length);
+        while (b->api.httpasm_trust_store_next(&stores[slot], &query) != NULL)
+            found++;
+    }
+    if (found < (size_t)calls) {
+        fprintf(stderr, "bench: rivals: the search finds nothing in this build\n");
+        abort();
+    }
+    bench_sink = found;
+}
+
+typedef void *(*openssl_store_new_fn)(void);
+typedef int (*openssl_store_add_cert_fn)(void *store, void *x);
+typedef void *(*openssl_pem_x509_fn)(void *bio, void **x, void *cb, void *u);
+typedef int (*openssl_store_ctx_init_fn)(void *ctx, void *store, void *x, void *chain);
+typedef void *(*openssl_get_obj_by_subject_fn)(void *ctx, int type, const void *name);
+typedef void *(*openssl_d2i_name_fn)(void **a, const unsigned char **pp, long length);
+static openssl_store_new_fn openssl_ts_store_new;
+static openssl_free_fn openssl_ts_store_free;
+static openssl_store_add_cert_fn openssl_ts_add_cert;
+static openssl_pem_x509_fn openssl_ts_pem_x509;
+static openssl_bio_mem_fn openssl_ts_bio_mem;
+static openssl_bio_free_fn openssl_ts_bio_free;
+static openssl_free_fn openssl_ts_x509_free;
+static openssl_store_new_fn openssl_ts_ctx_new;
+static openssl_store_ctx_init_fn openssl_ts_ctx_init;
+static openssl_get_obj_by_subject_fn openssl_ts_get_by_subject;
+static openssl_free_fn openssl_ts_object_free;
+static openssl_d2i_name_fn openssl_ts_d2i_name;
+static openssl_free_fn openssl_ts_name_free;
+static void (*openssl_ts_err_clear)(void);
+
+/* openssl_load_trust: OpenSSL's store functions. Returns 0, or -1 (the cases then run without it). */
+static int openssl_load_trust(void)
+{
+    if (openssl_load_sha1() != 0)           /* (loads libcrypto) */
+        return -1;
+    void *crypto = dlopen("libcrypto.so.3", RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD);
+    if (crypto == NULL)
+        return -1;
+    openssl_ts_store_new = (openssl_store_new_fn)dlsym(crypto, "X509_STORE_new");
+    openssl_ts_store_free = (openssl_free_fn)dlsym(crypto, "X509_STORE_free");
+    openssl_ts_add_cert = (openssl_store_add_cert_fn)dlsym(crypto, "X509_STORE_add_cert");
+    openssl_ts_pem_x509 = (openssl_pem_x509_fn)dlsym(crypto, "PEM_read_bio_X509");
+    openssl_ts_bio_mem = (openssl_bio_mem_fn)dlsym(crypto, "BIO_new_mem_buf");
+    openssl_ts_bio_free = (openssl_bio_free_fn)dlsym(crypto, "BIO_free");
+    openssl_ts_x509_free = (openssl_free_fn)dlsym(crypto, "X509_free");
+    openssl_ts_ctx_new = (openssl_store_new_fn)dlsym(crypto, "X509_STORE_CTX_new");
+    openssl_ts_ctx_init = (openssl_store_ctx_init_fn)dlsym(crypto, "X509_STORE_CTX_init");
+    openssl_ts_get_by_subject = (openssl_get_obj_by_subject_fn)dlsym(crypto, "X509_STORE_CTX_get_obj_by_subject");
+    openssl_ts_object_free = (openssl_free_fn)dlsym(crypto, "X509_OBJECT_free");
+    openssl_ts_d2i_name = (openssl_d2i_name_fn)dlsym(crypto, "d2i_X509_NAME");
+    openssl_ts_name_free = (openssl_free_fn)dlsym(crypto, "X509_NAME_free");
+    openssl_ts_err_clear = (void (*)(void))dlsym(crypto, "ERR_clear_error");
+    if (openssl_ts_store_new == NULL || openssl_ts_store_free == NULL || openssl_ts_add_cert == NULL || openssl_ts_pem_x509 == NULL
+        || openssl_ts_bio_mem == NULL || openssl_ts_bio_free == NULL || openssl_ts_x509_free == NULL || openssl_ts_ctx_new == NULL
+        || openssl_ts_ctx_init == NULL || openssl_ts_get_by_subject == NULL || openssl_ts_object_free == NULL
+        || openssl_ts_d2i_name == NULL || openssl_ts_name_free == NULL || openssl_ts_err_clear == NULL) {
+        fprintf(stderr, "bench: rivals: libcrypto.so.3 lacks the X509_STORE functions\n");
+        return -1;
+    }
+    return 0;
+}
+
+/* openssl_trust_load: the bundle into a new X509_STORE `calls` times, each freed (the text's end:
+ * PEM_read_bio_X509's "no start line", cleared). Fewer certificates than blocks aborts. */
+static void openssl_trust_load(const bench_build *b, const bench_case *c, long calls)
+{
+    (void)b;
+    size_t added = 0;
+    for (long i = 0; i < calls; i++) {
+        void *store = openssl_ts_store_new();
+        void *bio = openssl_ts_bio_mem(c->data, (int)c->length);
+        added = 0;
+        for (void *x; (x = openssl_ts_pem_x509(bio, NULL, NULL, NULL)) != NULL; added++) {
+            openssl_ts_add_cert(store, x);
+            openssl_ts_x509_free(x);
+        }
+        openssl_ts_err_clear();
+        openssl_ts_bio_free(bio);
+        openssl_ts_store_free(store);
+    }
+    if (added < ts_certificates) {
+        fprintf(stderr, "bench: rivals: OpenSSL reads %zu of the bundle's %zu certificates\n", added, ts_certificates);
+        abort();
+    }
+    bench_sink = added;
+}
+
+/* openssl_trust_find: the subject's DER decoded (d2i_X509_NAME) and searched
+ * (X509_STORE_CTX_get_obj_by_subject) `calls` times, over a store and context made once (and
+ * kept: the process ends with the run). */
+static void openssl_trust_find(const bench_build *b, const bench_case *c, long calls)
+{
+    (void)b;
+    (void)c;
+    static void *store, *ctx;
+    if (store == NULL) {
+        store = openssl_ts_store_new();
+        void *bio = openssl_ts_bio_mem(ts_text, (int)ts_text_length);
+        for (void *x; (x = openssl_ts_pem_x509(bio, NULL, NULL, NULL)) != NULL;) {
+            openssl_ts_add_cert(store, x);
+            openssl_ts_x509_free(x);
+        }
+        openssl_ts_err_clear();
+        openssl_ts_bio_free(bio);
+        ctx = openssl_ts_ctx_new();
+        if (ctx == NULL || openssl_ts_ctx_init(ctx, store, NULL, NULL) != 1) {
+            fprintf(stderr, "bench: rivals: OpenSSL's store search could not be set up\n");
+            abort();
+        }
+    }
+    size_t found = 0;
+    for (long i = 0; i < calls; i++) {
+        const unsigned char *p = ts_name;
+        void *name = openssl_ts_d2i_name(NULL, &p, (long)ts_name_length);
+        void *object = openssl_ts_get_by_subject(ctx, 1 /* X509_LU_X509 */, name);
+        found += object != NULL;
+        openssl_ts_object_free(object);
+        openssl_ts_name_free(name);
+    }
+    if (found != (size_t)calls) {
+        fprintf(stderr, "bench: rivals: OpenSSL's search finds nothing\n");
+        abort();
+    }
+    bench_sink = found;
+}
+
+static bench_rival ts_load_rivals[] = { { openssl_name, openssl_trust_load } };
+static bench_rival ts_find_rivals[] = { { openssl_name, openssl_trust_find } };
+
+/* ts_add: the trust store cases, OpenSSL beside each. */
+static void ts_add(void)
+{
+    if (ts_read() != 0)
+        return;
+    int openssl = openssl_load_trust() == 0;
+    static char load_label[96], find_label[96];
+    snprintf(load_label, sizeof load_label, "the system bundle, %zu certificates", ts_certificates);
+    snprintf(find_label, sizeof find_label, "one root's subject among %zu", ts_certificates);
+    add("trust_store_load", load_label, ts_text, ts_text_length, bench_trust_store_load, openssl ? ts_load_rivals : NULL, openssl ? 1 : 0);
+    add("trust_store_find", find_label, ts_name, ts_name_length, bench_trust_store_find, openssl ? ts_find_rivals : NULL, openssl ? 1 : 0);
+}
+
 /* add: registers one rivals case. name, input, data, length: as bench_case's (the octets are the
  * length); run: HttpAsm's batch; rivals, count: the rivals beside it. */
 static void add(const char *name, const char *input, const void *data, size_t length, bench_batch run, const bench_rival *rivals,
@@ -4863,6 +5214,7 @@ void bench_suite_rivals(void)
     }
     p12_add();                              /* M3 step 5: .pfx files, the KDF, an encrypted key */
     cs_add();                               /* M3 step 6a: a certificate's signature under each algorithm */
+    ts_add();                               /* M3 step 6b: the system bundle into a store, and a search of it */
     int pbkdf2 = openssl_load_pbkdf2() == 0;
     add("pbkdf2_hmac_sha256", "2048 iterations, 32 octets", sha, 32, bench_pbkdf2_sha256, pbkdf2 ? pbkdf2_sha256_rivals : NULL, pbkdf2 ? 1 : 0);
     add("pbkdf2_hmac_sha1", "2048 iterations, 32 octets", sha, 32, bench_pbkdf2_sha1, pbkdf2 ? pbkdf2_sha1_rivals : NULL, pbkdf2 ? 1 : 0);

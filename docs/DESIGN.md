@@ -3914,6 +3914,71 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
         Ed25519 44.9 us (2.67x, 2.99x), Ed448 188 us (1.27x, 1.37x). The best tier's lead over v1
         (paired): RSA's 2.3-2.4x (v3's Montgomery loops, mulx on two carry chains), P-521's 1.8x,
         P-384's 1.3x, Ed25519's 1.1x; P-256 and Ed448 within the noise of v1.
+      - **6b: the trust store** (done 2026-12-01). `asn1/store.asm`: a store in the caller's room
+        (`httpasm_trust_store_room` sizes it exactly for n anchors of d octets of DER: 2,816 octets
+        an anchor, the DER, an index of one bucket per 4 KiB of room, the alignments), each anchor
+        read and prepared once when added - the certificate read, its extensions read, its key
+        prepared, so path validation never parses an anchor again - and indexed by the XXH64 of
+        its subject's canonical form (`httpasm_name_canonical`, step 4a). A search
+        (`httpasm_trust_store_query`, `_next`) hashes the issuer name's form once and compares
+        the bucket's anchors of the same hash by their octets (identical ones are the same Name),
+        else by `httpasm_name_equal`: another string type, case or spacing finds the same
+        anchors, and a hash collision never answers. `_add` copies one certificate (1 added; 0
+        held already; -1 no anchor - it does not read, an extension breaks its syntax, its key is
+        of no kind the library verifies with, its subject's canonical form passes 8 KiB; -2 the
+        room is full). `_add_pem` takes a bundle all or nothing: each block is measured first and
+        only a certificate's decoded, straight into the room, so a private key in the same text
+        never lands there; "TRUSTED CERTIFICATE" blocks (OpenSSL's trust settings ride after the
+        certificate: taking it without them could trust what they forbid) and certificates that
+        are no anchor are counted in `skipped`; a malformed block or a room that runs out unlinks
+        what the call added, last first, and restores the counts. An RFC 9925 unsigned
+        certificate is an anchor: an anchor's own signature is never checked (9925 5). Searches
+        run on any threads at once, adds alone. `trust.asm` (the outer library): stores read from
+        files, allocated to fit them in one malloc - `httpasm_trust_store_load` (PEM files and
+        directories: a directory's entries read as files, its hidden files, links to directories,
+        unreadable or malformed files and paths past 4,095 octets left out, a named file that
+        does not read or is malformed failing the load), `_load_first` (SSL_CERT_FILE, else the
+        first of a list of bundles that reads; then SSL_CERT_DIR's directories, else - only
+        without a bundle - the first of a list of directories that opens; secure_getenv, so a
+        setuid program ignores them; a malformed bundle trusts nothing) and `_load_system`
+        (`_load_first` over Go's list: Debian's, Fedora's, openSUSE's, OpenELEC's, CentOS's and
+        Alpine's bundles, then /etc/ssl/certs and /etc/pki/tls/certs). Each file is measured as it
+        lands, so the store's room is exact and the text is bounded (64 MiB: past it -5).
+      - `TrustStoreTests` (11): the structures' sizes (struct ids 58-60); the room at every
+        alignment (n of 0, 1, 3, 40 anchors exactly, then -2; a slot without room for the DER and
+        no slot at all; each of the size's five additions overflowing to SIZE_MAX); init's
+        refusals; every key kind an anchor (.NET's RSA and curves, OpenSSL's PSS and Edwards
+        fixtures, an unsigned certificate, a broken self-signature), the DER the store's own copy,
+        the anchor's key verifying a child; every refusal leaving nothing (no certificate, a cut
+        one, basicConstraints twice, brainpoolP256r1, a 9,000-character subject, 65 RDNs);
+        add_pem's all or nothing (a malformed block, a room run out: the store's fields and the
+        octets of its index, DER and anchors compared before and after), its labels (a private
+        key's octets nowhere in the room, CRLs, certificate requests, TRUSTED CERTIFICATE); the
+        search (the same octets, another string type, case and spacing, the same length with other
+        octets, two anchors of one subject, none, not a Name, a name past 8 KiB); 300 anchors in
+        256 buckets, each found by its own subject, and two certificates differing only in their
+        serial; the loaders over files, directories, links, odd paths and a 64 MiB file; load_first
+        over its lists and both variables; and the machine's bundle (every certificate an anchor,
+        none skipped, each found by its subject). tests/native/faults.c gained the trust stores'
+        loads as a step of its scenario: every allocation failed in turn, and openat, read and
+        getdents64 failed for good and one call at a time (EINTR's retries among them).
+        Mutation testing: 14 mutations of store.asm and trust.asm, 13 caught - one, add_pem's
+        refusal restoring the skipped count, only after the test held a TRUSTED CERTIFICATE
+        before the damage - and one equivalent (a query past 8 KiB hashed anyway finds
+        nothing, as it must). The coverage gate: store.asm and trust.asm whole but four
+        listed markers - the decode of a block the same pass measured, add_pem's refusal over a
+        text whose every file was measured, and a 64-bit hash collision (rare).
+      - `tests/fuzz/store.c`: the input a PEM text in a room of its first octet's pages (so small
+        rooms run out mid-text), added twice (the second adds nothing), then as one DER; on every
+        refusal the store's fields and room exactly as before; every anchor found by its subject
+        and every answer matching; every tier's anchors the same. 12 seeds; 7.7 million inputs
+        in 30 minutes, no finding, 356 kept as the corpus.
+      - Against OpenSSL (`rivals/trust_store_load`, `_find`, 41 rounds, the system bundle of 120
+        certificates): the load 5.67 ms (1.41x OpenSSL 3.5.9, 5.49x 3.0.13), a search 922 ns
+        (5.8x 3.5.9's decode and search from the same DER, 6.5x 3.0.13's). The load's time is the PEM reader's (73%: each block measured,
+        then decoded, by the constant-time base64 decoder at about 80-150 MB/s): the next lever is
+        that decoder vectorized; a search is mostly the issuer name's canonical form (1.2 us of
+        it, where OpenSSL's decode makes its canonical encoding).
    7. **Revocation.** OCSP (RFC 6960: the response read and verified - the responder's
       authority, CA or delegated, its freshness, a nonce: RFC 9654; RFC 9919's profile), stapled
       or fetched; CRLs, supplied or fetched (their scope, freshness, delta CRLs; RFC 10007's

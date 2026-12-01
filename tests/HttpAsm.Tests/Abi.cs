@@ -1358,6 +1358,97 @@ internal unsafe struct PublicKey
     public fixed ulong Rsa[260];
 }
 
+/// <summary>httpasm_trust_anchor (httpasm.h, M3 step 6b): one anchor as a store holds it, 2816 octets.
+/// Read-only for callers.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct TrustAnchor
+{
+    /// <summary>XXH64 of its subject's canonical form.</summary>
+    public ulong NameHash;
+
+    /// <summary>The next anchor of its bucket, as its index + 1 (0: none).</summary>
+    public uint Next;
+
+    /// <summary>Reserved (0).</summary>
+    public uint Flags;
+
+    /// <summary>Its DER: the store's copy.</summary>
+    public byte* Der;
+
+    /// <summary>Its octets.</summary>
+    public nuint DerLength;
+
+    /// <summary>Reserved.</summary>
+    public fixed ulong Reserved[4];
+
+    /// <summary>Its parts: pointers into <see cref="Der"/>.</summary>
+    public Certificate Certificate;
+
+    /// <summary>Its extensions, read.</summary>
+    public X509Extensions Extensions;
+
+    /// <summary>Its key, prepared.</summary>
+    public PublicKey Key;
+
+    /// <summary>Reserved.</summary>
+    public fixed ulong Reserved2[4];
+}
+
+/// <summary>httpasm_trust_store (httpasm.h, M3 step 6b): a store's layout and counts, 64 octets.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct TrustStore
+{
+    /// <summary>The room init was given.</summary>
+    public byte* Room;
+
+    /// <summary>Its octets.</summary>
+    public nuint Capacity;
+
+    /// <summary>The buckets, at the room's start.</summary>
+    public uint* Index;
+
+    /// <summary>The DER copies' start.</summary>
+    public byte* Der;
+
+    /// <summary>The octets they take.</summary>
+    public nuint DerUsed;
+
+    /// <summary>The anchors' top: they grow down from it.</summary>
+    public byte* Top;
+
+    /// <summary>The anchors held.</summary>
+    public uint Count;
+
+    /// <summary>The index's buckets: a power of two.</summary>
+    public uint Buckets;
+
+    /// <summary>Certificates add_pem left out (no anchor, TRUSTED CERTIFICATE).</summary>
+    public uint Skipped;
+
+    /// <summary>Reserved.</summary>
+    public uint Reserved;
+}
+
+/// <summary>httpasm_trust_query (httpasm.h, M3 step 6b): a search for one subject's anchors, 32 octets.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct TrustQuery
+{
+    /// <summary>The Name sought, kept by pointer.</summary>
+    public byte* Name;
+
+    /// <summary>Its octets.</summary>
+    public nuint NameLength;
+
+    /// <summary>Its canonical form's XXH64.</summary>
+    public ulong Hash;
+
+    /// <summary>The next anchor to look at, as index + 1 (0: no more).</summary>
+    public uint Next;
+
+    /// <summary>Reserved.</summary>
+    public uint Reserved;
+}
+
 /// <summary>
 /// httpasm_tls13_record_key (httpasm.h): one direction's record protection under one traffic
 /// secret, 1056 octets. Its octets are the secret; the tests make it with
