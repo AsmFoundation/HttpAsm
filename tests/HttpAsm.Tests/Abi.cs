@@ -1312,8 +1312,9 @@ internal unsafe struct Certificate
     /// <summary>1, 2 or 3.</summary>
     public uint Version;
 
-    /// <summary>Unused.</summary>
-    public uint Reserved;
+    /// <summary>HTTPASM_CERTIFICATE_* (M3 step 4b): 1 (UNSIGNED) for an RFC 9925 unsigned
+    /// certificate, which a validator must never take in a path.</summary>
+    public uint Flags;
 }
 
 /// <summary>httpasm_public_key (httpasm.h): a SubjectPublicKeyInfo's key, 2248 octets.</summary>
@@ -2462,4 +2463,258 @@ internal static class Asn1
 
     /// <summary>HTTPASM_ASN1_INDEFINITE: BER's indefinite length.</summary>
     public const uint Indefinite = 1;
+}
+
+/// <summary>
+/// httpasm_x509_extensions (httpasm.h, M3 step 4b): what httpasm_certificate_extensions read of a
+/// certificate's extensions, 320 octets. Pointers into the certificate's DER, valid while it is;
+/// an absent structure null with length 0; the counts -1 when absent.
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct X509Extensions
+{
+    /// <summary>HTTPASM_EXT_* bits: the extensions present.</summary>
+    public uint Present;
+
+    /// <summary>Of them, those marked critical.</summary>
+    public uint Critical;
+
+    /// <summary>Extensions of other identifiers, counted (64 at most: a 65th refuses the certificate).</summary>
+    public uint Unknown;
+
+    /// <summary>Of them, those marked critical (RFC 5280 4.2's reject: the caller's decision).</summary>
+    public uint UnknownCritical;
+
+    /// <summary>basicConstraints' cA: 1, or 0 (also without the extension).</summary>
+    public uint Ca;
+
+    /// <summary>pathLenConstraint (2^31 - 1 for any larger), -1 absent.</summary>
+    public int PathLength;
+
+    /// <summary>keyUsage's bits 0 to 8, bit n as 1 &lt;&lt; n; 0 absent.</summary>
+    public uint KeyUsage;
+
+    /// <summary>extKeyUsage's purposes: HTTPASM_EKU_*; 0 absent.</summary>
+    public uint ExtKeyUsage;
+
+    /// <summary>policyConstraints' requireExplicitPolicy, -1 absent.</summary>
+    public int RequireExplicitPolicy;
+
+    /// <summary>Its inhibitPolicyMapping, -1 absent.</summary>
+    public int InhibitPolicyMapping;
+
+    /// <summary>inhibitAnyPolicy's SkipCerts, -1 absent.</summary>
+    public int InhibitAnyPolicy;
+
+    /// <summary>Unused (0).</summary>
+    public uint Reserved;
+
+    /// <summary>subjectKeyIdentifier's octets.</summary>
+    public byte* SubjectKeyId;
+
+    /// <summary>Their count.</summary>
+    public nuint SubjectKeyIdLength;
+
+    /// <summary>authorityKeyIdentifier's keyIdentifier.</summary>
+    public byte* AuthorityKeyId;
+
+    /// <summary>Its count.</summary>
+    public nuint AuthorityKeyIdLength;
+
+    /// <summary>authorityCertIssuer: GeneralNames' contents.</summary>
+    public byte* AuthorityCertIssuer;
+
+    /// <summary>Their count.</summary>
+    public nuint AuthorityCertIssuerLength;
+
+    /// <summary>authorityCertSerialNumber's contents.</summary>
+    public byte* AuthorityCertSerial;
+
+    /// <summary>Their count.</summary>
+    public nuint AuthorityCertSerialLength;
+
+    /// <summary>subjectAltName: GeneralNames' contents.</summary>
+    public byte* SubjectAltNames;
+
+    /// <summary>Their count.</summary>
+    public nuint SubjectAltNamesLength;
+
+    /// <summary>issuerAltName: GeneralNames' contents.</summary>
+    public byte* IssuerAltNames;
+
+    /// <summary>Their count.</summary>
+    public nuint IssuerAltNamesLength;
+
+    /// <summary>nameConstraints' permittedSubtrees contents.</summary>
+    public byte* PermittedSubtrees;
+
+    /// <summary>Their count.</summary>
+    public nuint PermittedSubtreesLength;
+
+    /// <summary>Its excludedSubtrees contents.</summary>
+    public byte* ExcludedSubtrees;
+
+    /// <summary>Their count.</summary>
+    public nuint ExcludedSubtreesLength;
+
+    /// <summary>certificatePolicies' contents (64 policies at most).</summary>
+    public byte* Policies;
+
+    /// <summary>Their count.</summary>
+    public nuint PoliciesLength;
+
+    /// <summary>policyMappings' contents.</summary>
+    public byte* PolicyMappings;
+
+    /// <summary>Their count.</summary>
+    public nuint PolicyMappingsLength;
+
+    /// <summary>extKeyUsage's contents (every KeyPurposeId).</summary>
+    public byte* ExtKeyUsages;
+
+    /// <summary>Their count.</summary>
+    public nuint ExtKeyUsagesLength;
+
+    /// <summary>cRLDistributionPoints' contents.</summary>
+    public byte* CrlDistributionPoints;
+
+    /// <summary>Their count.</summary>
+    public nuint CrlDistributionPointsLength;
+
+    /// <summary>freshestCRL's contents.</summary>
+    public byte* FreshestCrl;
+
+    /// <summary>Their count.</summary>
+    public nuint FreshestCrlLength;
+
+    /// <summary>authorityInfoAccess' contents.</summary>
+    public byte* AuthorityInfoAccess;
+
+    /// <summary>Their count.</summary>
+    public nuint AuthorityInfoAccessLength;
+
+    /// <summary>subjectInfoAccess' contents.</summary>
+    public byte* SubjectInfoAccess;
+
+    /// <summary>Their count.</summary>
+    public nuint SubjectInfoAccessLength;
+
+    /// <summary>The SCT list's TLS encoding, whole (its 2-octet length first).</summary>
+    public byte* SctList;
+
+    /// <summary>Its count.</summary>
+    public nuint SctListLength;
+
+    /// <summary>subjectDirectoryAttributes' contents.</summary>
+    public byte* SubjectDirectoryAttributes;
+
+    /// <summary>Their count.</summary>
+    public nuint SubjectDirectoryAttributesLength;
+}
+
+/// <summary>httpasm_general_name (httpasm.h, M3 step 4b): one GeneralName, 40 octets.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct GeneralName
+{
+    /// <summary>HTTPASM_GN_*: the CHOICE's tag number.</summary>
+    public uint Kind;
+
+    /// <summary>Unused (0).</summary>
+    public uint Reserved;
+
+    /// <summary>The name's octets (httpasm.h has each form's: an IA5 form's characters, a Name's DER,
+    /// an otherName's [0] contents, an address's octets).</summary>
+    public byte* Value;
+
+    /// <summary>Their count.</summary>
+    public nuint ValueLength;
+
+    /// <summary>otherName's type-id contents, or null.</summary>
+    public byte* OtherType;
+
+    /// <summary>Their count.</summary>
+    public nuint OtherTypeLength;
+}
+
+/// <summary>httpasm_policy_information (httpasm.h, M3 step 4b), 40 octets.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct PolicyInformation
+{
+    /// <summary>policyIdentifier's contents.</summary>
+    public byte* Id;
+
+    /// <summary>Their count.</summary>
+    public nuint IdLength;
+
+    /// <summary>policyQualifiers' contents, or null.</summary>
+    public byte* Qualifiers;
+
+    /// <summary>Their count.</summary>
+    public nuint QualifiersLength;
+
+    /// <summary>Qualifiers other than CPS and user notice.</summary>
+    public uint UnknownQualifiers;
+
+    /// <summary>1 for anyPolicy.</summary>
+    public uint AnyPolicy;
+}
+
+/// <summary>httpasm_policy_mapping (httpasm.h, M3 step 4b), 32 octets.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct PolicyMapping
+{
+    /// <summary>issuerDomainPolicy's contents.</summary>
+    public byte* IssuerDomain;
+
+    /// <summary>Their count.</summary>
+    public nuint IssuerDomainLength;
+
+    /// <summary>subjectDomainPolicy's contents.</summary>
+    public byte* SubjectDomain;
+
+    /// <summary>Their count.</summary>
+    public nuint SubjectDomainLength;
+}
+
+/// <summary>httpasm_distribution_point (httpasm.h, M3 step 4b), 48 octets.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct DistributionPoint
+{
+    /// <summary>HTTPASM_DP_*: 0 none, 1 fullName, 2 nameRelativeToCRLIssuer.</summary>
+    public uint NameKind;
+
+    /// <summary>ReasonFlags' bits (0x1FF when absent: every reason).</summary>
+    public uint Reasons;
+
+    /// <summary>1 when reasons is there.</summary>
+    public uint ReasonsPresent;
+
+    /// <summary>cRLIssuer's directoryNames.</summary>
+    public uint CrlIssuerNames;
+
+    /// <summary>The name's contents (fullName's GeneralNames, or the RDN's).</summary>
+    public byte* Name;
+
+    /// <summary>Their count.</summary>
+    public nuint NameLength;
+
+    /// <summary>cRLIssuer's contents, or null.</summary>
+    public byte* CrlIssuer;
+
+    /// <summary>Their count.</summary>
+    public nuint CrlIssuerLength;
+}
+
+/// <summary>httpasm_access_description (httpasm.h, M3 step 4b), 56 octets.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct AccessDescription
+{
+    /// <summary>accessMethod's contents.</summary>
+    public byte* Method;
+
+    /// <summary>Their count.</summary>
+    public nuint MethodLength;
+
+    /// <summary>accessLocation.</summary>
+    public GeneralName Location;
 }

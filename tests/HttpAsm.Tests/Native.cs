@@ -1410,6 +1410,73 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_name_canonical")]
     internal static partial long NameCanonical(byte* output, nuint capacity, byte* name, nuint length);
 
+    /// <summary>int httpasm_certificate_extensions(httpasm_x509_extensions *x, const httpasm_certificate *c)
+    /// (M3 step 4b): every extension of a certificate httpasm_certificate_read read. The certificate struct
+    /// is taken as untrusted too (a hand-made one is checked like a read one).</summary>
+    /// <param name="extensions">Receives what was read (written whole first; its pointers are into the
+    /// certificate's DER, valid while that is).</param>
+    /// <param name="certificate">The certificate.</param>
+    /// <returns>0, or -1 when an extension breaks the profile's rules for its content, the same extension
+    /// appears twice, or a bound (64 unknown extensions, 64 policies) is passed.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_certificate_extensions")]
+    internal static partial int CertificateExtensions(X509Extensions* extensions, Certificate* certificate);
+
+    /// <summary>int64_t httpasm_general_name_read(httpasm_general_name *name, const uint8_t *in, size_t length,
+    /// uint32_t flags) (M3 step 4b).</summary>
+    /// <param name="name">Receives the name (all zeros but its kind's attempt on -1).</param>
+    /// <param name="input">The GeneralName's DER (what follows it is the caller's).</param>
+    /// <param name="length">The octets readable.</param>
+    /// <param name="flags">HTTPASM_GENERAL_NAME_SUBTREE (1) for a name constraint's base, or 0; any other bit
+    /// is refused.</param>
+    /// <returns>The element's length, or -1.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_general_name_read")]
+    internal static partial long GeneralNameRead(GeneralName* name, byte* input, nuint length, uint flags);
+
+    /// <summary>int64_t httpasm_general_subtree_read(httpasm_general_name *base, const uint8_t *in, size_t length)
+    /// (M3 step 4b): a GeneralSubtree's base; minimum and maximum refused.</summary>
+    /// <param name="baseName">Receives the subtree's base.</param>
+    /// <param name="input">The GeneralSubtree's DER.</param>
+    /// <param name="length">The octets readable.</param>
+    /// <returns>The element's length, or -1.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_general_subtree_read")]
+    internal static partial long GeneralSubtreeRead(GeneralName* baseName, byte* input, nuint length);
+
+    /// <summary>int64_t httpasm_policy_read(httpasm_policy_information *policy, const uint8_t *in, size_t length)
+    /// (M3 step 4b).</summary>
+    /// <param name="policy">Receives the policy.</param>
+    /// <param name="input">The PolicyInformation's DER.</param>
+    /// <param name="length">The octets readable.</param>
+    /// <returns>The element's length, or -1.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_policy_read")]
+    internal static partial long PolicyRead(PolicyInformation* policy, byte* input, nuint length);
+
+    /// <summary>int64_t httpasm_policy_mapping_read(httpasm_policy_mapping *mapping, const uint8_t *in,
+    /// size_t length) (M3 step 4b): neither side anyPolicy.</summary>
+    /// <param name="mapping">Receives the mapping.</param>
+    /// <param name="input">The PolicyMapping's DER.</param>
+    /// <param name="length">The octets readable.</param>
+    /// <returns>The element's length, or -1.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_policy_mapping_read")]
+    internal static partial long PolicyMappingRead(PolicyMapping* mapping, byte* input, nuint length);
+
+    /// <summary>int64_t httpasm_distribution_point_read(httpasm_distribution_point *point, const uint8_t *in,
+    /// size_t length) (M3 step 4b).</summary>
+    /// <param name="point">Receives the point.</param>
+    /// <param name="input">The DistributionPoint's DER.</param>
+    /// <param name="length">The octets readable.</param>
+    /// <returns>The element's length, or -1.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_distribution_point_read")]
+    internal static partial long DistributionPointRead(DistributionPoint* point, byte* input, nuint length);
+
+    /// <summary>int64_t httpasm_access_description_read(httpasm_access_description *description,
+    /// const uint8_t *in, size_t length) (M3 step 4b).</summary>
+    /// <param name="description">Receives the description.</param>
+    /// <param name="input">The AccessDescription's DER.</param>
+    /// <param name="length">The octets readable.</param>
+    /// <returns>The element's length, or -1.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_access_description_read")]
+    internal static partial long AccessDescriptionRead(AccessDescription* description, byte* input, nuint length);
+
     /// <summary>int httpasm_private_key_matches(const httpasm_private_key *key, const httpasm_public_key *pub).</summary>
     /// <param name="key">A loaded private key.</param>
     /// <param name="publicKey">A read public key.</param>

@@ -16,12 +16,17 @@
 ;     issuerUniqueID [1] and subjectUniqueID [2] (v2 and v3 only), extensions [3] (v3 only, one
 ;     extension at least), nothing after.
 ;   - Names: SEQUENCE OF RelativeDistinguishedName, each a non-empty SET OF (DER's order)
-;     AttributeTypeAndValue: an OBJECT IDENTIFIER and one value of any type.
+;     AttributeTypeAndValue: an OBJECT IDENTIFIER and one value of any type; the issuer not
+;     empty (RFC 5280 4.1.2.4's MUST; an RFC 9925 placeholder issuer is one RDN).
+;   - RFC 9925's unsigned certificates (M3 step 4b): id-alg-unsigned in the algorithm fields,
+;     parameters omitted and the signature of no bits (9925 3.1's MUSTs, else refused), read
+;     with HTTPASM_CERTIFICATE_UNSIGNED in .flags: no validator may take one in a path (9925 4).
 ;   - Validity: two times, UTCTime or GeneralizedTime, the latter without fractions (RFC 5280
 ;     4.1.2.5.2: MUST NOT); kept as seconds since 1970-01-01T00:00:00Z (UTCTime's YY as
 ;     1950-2049, RFC 5280 4.1.2.5.1).
 ;   - Extensions: each SEQUENCE { extnID, critical BOOLEAN (DER: absent when FALSE), extnValue
-;     OCTET STRING }; their values are not read (M3).
+;     OCTET STRING }; their values are read by httpasm_certificate_extensions (asn1/x509ext.asm,
+;     M3 step 4b).
 ;   - subjectPublicKeyInfo, by httpasm_public_key_read: rsaEncryption (parameters NULL: RFC 4055
 ;     1.2's MUST) with RSAPublicKey { n, e } prepared by httpasm_rsa_public_key_init;
 ;     id-RSASSA-PSS with its parameters (the private keys' rules); id-ecPublicKey on a named
@@ -66,6 +71,7 @@ xo_ed448:       db 0x2B, 0x65, 0x71
 xo_sha256:      db 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01
 xo_sha384:      db 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02
 xo_sha512:      db 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03
+xo_unsigned:    db 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x06, 0x24    ; id-alg-unsigned (RFC 9925 3.1)
 ; days before each month in a common year
 xo_days:        dw 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334
 
@@ -85,8 +91,9 @@ XF_FRAME        equ 200                     ; (6 pushes + 200: rsp 16-aligned at
 ;   A certificate's DER: see the header above. Fills c with pointers into der (the whole TBS,
 ;   the serial number's contents, the issuer's, subject's and public key info's encodings, the
 ;   extensions' SEQUENCE or NULL, the outer signature algorithm's encoding, the signature's
-;   octets), the validity's two times and the version. Returns 0, or -1 (c's fields then
-;   unspecified). Clobbers the caller-saved registers.
+;   octets), the validity's two times, the version and the flags (HTTPASM_CERTIFICATE_UNSIGNED
+;   for RFC 9925's unsigned certificates). Returns 0, or -1 (c's fields then unspecified).
+;   Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 global httpasm_certificate_read:function (httpasm_certificate_read.end - httpasm_certificate_read)
 align 16
@@ -151,6 +158,35 @@ httpasm_certificate_read:
     mov     [r12 + httpasm_certificate.signature_length], rax
     cmp     r13, r14
     jne     .bad                            ; nothing after the signature
+    ; RFC 9925: id-alg-unsigned marks an unsigned certificate - parameters omitted and the
+    ; signature a BIT STRING of no bits (9925 3.1's two MUSTs, else refused) - read, and flagged
+    ; so no validator takes it in a path (9925 4). Any other algorithm is the validator's to
+    ; know; the inner signature field must match this one octet for octet (below). Two pushes
+    ; keep rsp 16-aligned.
+    push    r13
+    push    r14
+    lea     rdi, [rbp + XF_E3]
+    call    .enter
+    lea     rdi, [rbp + XF_E5]
+    call    .next                           ; the algorithm's OBJECT IDENTIFIER
+    jnz     .signed
+    cmp     dword [rbp + XF_E5 + httpasm_asn1.tag], HTTPASM_ASN1_OID
+    jne     .signed
+    cmp     qword [rbp + XF_E5 + httpasm_asn1.content_length], 8
+    jne     .signed
+    mov     rsi, [rbp + XF_E5 + httpasm_asn1.content]
+    lea     rdi, [rel xo_unsigned]
+    mov     ecx, 8
+    repe    cmpsb
+    jne     .signed
+    cmp     r13, r14
+    jne     .unsigned_bad                   ; parameters: 9925 3.1 has them omitted
+    cmp     qword [r12 + httpasm_certificate.signature_length], 0
+    jne     .unsigned_bad                   ; a signature: 9925 3.1's BIT STRING of length zero
+    mov     dword [r12 + httpasm_certificate.flags], HTTPASM_CERTIFICATE_UNSIGNED
+.signed:
+    pop     r14
+    pop     r13
 
     ; ---- TBSCertificate (RFC 5280 4.1)
     lea     rdi, [rbp + XF_E2]
@@ -216,6 +252,8 @@ httpasm_certificate_read:
     lea     rdi, [rbp + XF_E4]
     call    .name
     jnz     .bad
+    cmp     qword [rbp + XF_E4 + httpasm_asn1.content_length], 0
+    je      .bad                            ; RFC 5280 4.1.2.4: a non-empty distinguished name
     lea     rdi, [rbp + XF_E4]
     call    .whole
     mov     [r12 + httpasm_certificate.issuer], rax
@@ -317,6 +355,10 @@ httpasm_certificate_read:
     pop     rbp
     pop     rbx
     ret
+.unsigned_bad:
+    pop     r14
+    pop     r13
+    jmp     .bad
 .validity_bad:
     pop     r14
     pop     r13

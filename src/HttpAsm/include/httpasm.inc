@@ -226,6 +226,13 @@ extern httpasm_certificate_extension ; int (certificate, oid, oid_length, const 
 extern httpasm_x500_prepare         ; int64_t (out, capacity, uint32_t type, value, length): RFC 4518's prepared UTF-8, -1 Undefined, -2 short (M3 step 4a)
 extern httpasm_name_equal           ; int (a, a_length, b, b_length): 1 the Names match (RFC 5280 7.1), 0 not, -1 not a Name
 extern httpasm_name_canonical       ; int64_t (out, capacity, name, length): the canonical Name's octets, -1 not a Name, -2 short (HTTPASM_NAME_VALUE_MAX per value)
+extern httpasm_certificate_extensions ; int (httpasm_x509_extensions *x, const httpasm_certificate *c): 0, -1 a rule broken (M3 step 4b)
+extern httpasm_general_name_read    ; int64_t (name, in, length, uint32_t flags): the GeneralName's length, -1
+extern httpasm_general_subtree_read ; int64_t (base, in, length): the GeneralSubtree's length, -1 (minimum, maximum refused)
+extern httpasm_policy_read          ; int64_t (policy, in, length): the PolicyInformation's length, -1
+extern httpasm_policy_mapping_read  ; int64_t (mapping, in, length): the PolicyMapping's length, -1 (anyPolicy refused)
+extern httpasm_distribution_point_read ; int64_t (point, in, length): the DistributionPoint's length, -1
+extern httpasm_access_description_read ; int64_t (description, in, length): the AccessDescription's length, -1
 extern httpasm_tls13_extract        ; int (hash, salt, salt_length, ikm, ikm_length, secret): 0, -1
 extern httpasm_tls13_expand_label   ; int (hash, secret, label, label_length, context, context_length, out, length): 0, -1
 extern httpasm_tls13_derive_secret  ; int (hash, secret, label, label_length, transcript_hash or NULL, out): 0, -1

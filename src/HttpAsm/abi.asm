@@ -38,7 +38,9 @@ httpasm_abi_version:
 ;   header: the slots follow), 38 httpasm_tls13_client_options, 39 httpasm_tls_delegation (4f3),
 ;   40 httpasm_hpke_params, 41 httpasm_hpke_context (4f4), 42 httpasm_tls_ech_key,
 ;   43 httpasm_tls_ech_config_params (4f5), 44 httpasm_sha1_ctx, 45 httpasm_hmac_sha1_ctx
-;   (M3 step 2), 46 httpasm_der (M3 step 3);
+;   (M3 step 2), 46 httpasm_der (M3 step 3), 47 httpasm_x509_extensions, 48 httpasm_general_name,
+;   49 httpasm_policy_information, 50 httpasm_policy_mapping, 51 httpasm_distribution_point,
+;   52 httpasm_access_description (M3 step 4b);
 ;   0 for anything else.
 ;   In: edi. Out: eax. Clobbers rcx and the flags.
 ; -----------------------------------------------------------------------------
@@ -92,6 +94,12 @@ struct_sizes:
     dd httpasm_sha1_ctx_size
     dd httpasm_hmac_sha1_ctx_size
     dd httpasm_der_size
+    dd httpasm_x509_extensions_size
+    dd httpasm_general_name_size
+    dd httpasm_policy_information_size
+    dd httpasm_policy_mapping_size
+    dd httpasm_distribution_point_size
+    dd httpasm_access_description_size
 STRUCT_SIZES equ ($ - struct_sizes) / 4
 
 section .text

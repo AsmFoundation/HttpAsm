@@ -23,14 +23,16 @@ public sealed unsafe class DerWriterTests
     /// <param name="w">The writer.</param>
     private delegate void Build(DerWriter* w);
 
-    /// <summary>The struct's size (id 46, 32 octets) and the size table's end (47 answers 0).</summary>
+    /// <summary>The struct's size (id 46, 32 octets). The size table's end moved on with step 4b's
+    /// structs (ids 47 to 52): <see cref="CertificateExtensionsTests.StructuresMatchTheLibrary"/>
+    /// checks it now.</summary>
     [Fact]
     public void StructureMatchesTheLibrary()
     {
         Platform.RequireLinuxX64();
         Assert.Equal((uint)Unsafe.SizeOf<DerWriter>(), Native.StructSize(46));
         Assert.Equal(32u, Native.StructSize(46));
-        Assert.Equal(0u, Native.StructSize(47));                    // past the table
+        Assert.Equal(320u, Native.StructSize(47));                  // the next id: step 4b's first struct
     }
 
     /// <summary>

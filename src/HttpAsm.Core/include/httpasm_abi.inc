@@ -777,7 +777,188 @@ struc httpasm_certificate
     .not_before:        resq 1      ; int64: seconds since 1970-01-01T00:00:00Z
     .not_after:         resq 1
     .version:           resd 1      ; 1, 2 or 3
-    .reserved:          resd 1
+    .flags:             resd 1      ; HTTPASM_CERTIFICATE_* (M3 step 4b)
+endstruc
+
+; httpasm_certificate.flags: an RFC 9925 unsigned certificate - id-alg-unsigned in both algorithm
+; fields, parameters omitted, a signature of no octets. It reads (9925 4: a receiver not
+; verifying signatures MAY accept it), and a validator must not take it in a path (9925 4).
+HTTPASM_CERTIFICATE_UNSIGNED    equ 1
+
+; -----------------------------------------------------------------------------
+; Certificate extensions (M3 step 4b, asn1/x509ext.asm; httpasm.h has each field's meaning):
+; the extensions the library knows, by index (bit n of httpasm_x509_extensions.present and
+; .critical), and their bits.
+; -----------------------------------------------------------------------------
+HTTPASM_EXT_INDEX_AUTHORITY_KEY_ID              equ 0
+HTTPASM_EXT_INDEX_SUBJECT_KEY_ID                equ 1
+HTTPASM_EXT_INDEX_KEY_USAGE                     equ 2
+HTTPASM_EXT_INDEX_CERTIFICATE_POLICIES          equ 3
+HTTPASM_EXT_INDEX_POLICY_MAPPINGS               equ 4
+HTTPASM_EXT_INDEX_SUBJECT_ALT_NAME              equ 5
+HTTPASM_EXT_INDEX_ISSUER_ALT_NAME               equ 6
+HTTPASM_EXT_INDEX_SUBJECT_DIRECTORY_ATTRIBUTES  equ 7
+HTTPASM_EXT_INDEX_BASIC_CONSTRAINTS             equ 8
+HTTPASM_EXT_INDEX_NAME_CONSTRAINTS              equ 9
+HTTPASM_EXT_INDEX_POLICY_CONSTRAINTS            equ 10
+HTTPASM_EXT_INDEX_EXT_KEY_USAGE                 equ 11
+HTTPASM_EXT_INDEX_CRL_DISTRIBUTION_POINTS       equ 12
+HTTPASM_EXT_INDEX_INHIBIT_ANY_POLICY            equ 13
+HTTPASM_EXT_INDEX_FRESHEST_CRL                  equ 14
+HTTPASM_EXT_INDEX_AUTHORITY_INFO_ACCESS         equ 15
+HTTPASM_EXT_INDEX_SUBJECT_INFO_ACCESS           equ 16
+HTTPASM_EXT_INDEX_SCT_LIST                      equ 17
+HTTPASM_EXT_INDEX_NO_REV_AVAIL                  equ 18
+HTTPASM_EXT_INDEX_DELEGATION_USAGE              equ 19
+HTTPASM_EXT_INDEX_OCSP_NO_CHECK                 equ 20
+
+HTTPASM_EXT_AUTHORITY_KEY_ID                    equ 1 << HTTPASM_EXT_INDEX_AUTHORITY_KEY_ID
+HTTPASM_EXT_SUBJECT_KEY_ID                      equ 1 << HTTPASM_EXT_INDEX_SUBJECT_KEY_ID
+HTTPASM_EXT_KEY_USAGE                           equ 1 << HTTPASM_EXT_INDEX_KEY_USAGE
+HTTPASM_EXT_CERTIFICATE_POLICIES                equ 1 << HTTPASM_EXT_INDEX_CERTIFICATE_POLICIES
+HTTPASM_EXT_POLICY_MAPPINGS                     equ 1 << HTTPASM_EXT_INDEX_POLICY_MAPPINGS
+HTTPASM_EXT_SUBJECT_ALT_NAME                    equ 1 << HTTPASM_EXT_INDEX_SUBJECT_ALT_NAME
+HTTPASM_EXT_ISSUER_ALT_NAME                     equ 1 << HTTPASM_EXT_INDEX_ISSUER_ALT_NAME
+HTTPASM_EXT_SUBJECT_DIRECTORY_ATTRIBUTES        equ 1 << HTTPASM_EXT_INDEX_SUBJECT_DIRECTORY_ATTRIBUTES
+HTTPASM_EXT_BASIC_CONSTRAINTS                   equ 1 << HTTPASM_EXT_INDEX_BASIC_CONSTRAINTS
+HTTPASM_EXT_NAME_CONSTRAINTS                    equ 1 << HTTPASM_EXT_INDEX_NAME_CONSTRAINTS
+HTTPASM_EXT_POLICY_CONSTRAINTS                  equ 1 << HTTPASM_EXT_INDEX_POLICY_CONSTRAINTS
+HTTPASM_EXT_EXT_KEY_USAGE                       equ 1 << HTTPASM_EXT_INDEX_EXT_KEY_USAGE
+HTTPASM_EXT_CRL_DISTRIBUTION_POINTS             equ 1 << HTTPASM_EXT_INDEX_CRL_DISTRIBUTION_POINTS
+HTTPASM_EXT_INHIBIT_ANY_POLICY                  equ 1 << HTTPASM_EXT_INDEX_INHIBIT_ANY_POLICY
+HTTPASM_EXT_FRESHEST_CRL                        equ 1 << HTTPASM_EXT_INDEX_FRESHEST_CRL
+HTTPASM_EXT_AUTHORITY_INFO_ACCESS               equ 1 << HTTPASM_EXT_INDEX_AUTHORITY_INFO_ACCESS
+HTTPASM_EXT_SUBJECT_INFO_ACCESS                 equ 1 << HTTPASM_EXT_INDEX_SUBJECT_INFO_ACCESS
+HTTPASM_EXT_SCT_LIST                            equ 1 << HTTPASM_EXT_INDEX_SCT_LIST
+HTTPASM_EXT_NO_REV_AVAIL                        equ 1 << HTTPASM_EXT_INDEX_NO_REV_AVAIL
+HTTPASM_EXT_DELEGATION_USAGE                    equ 1 << HTTPASM_EXT_INDEX_DELEGATION_USAGE
+HTTPASM_EXT_OCSP_NO_CHECK                       equ 1 << HTTPASM_EXT_INDEX_OCSP_NO_CHECK
+
+; The bounds httpasm_certificate_extensions keeps (a resource limit on untrusted input: each
+; identifier seen is held in its frame, so finding a twin costs no second read): more extensions
+; the library does not know, or more policies in certificatePolicies, refuse the certificate.
+HTTPASM_EXT_UNKNOWN_MAX                         equ 64
+HTTPASM_POLICIES_MAX                            equ 64
+
+HTTPASM_EKU_ANY                                 equ 1 << 0
+HTTPASM_EKU_SERVER_AUTH                         equ 1 << 1
+HTTPASM_EKU_CLIENT_AUTH                         equ 1 << 2
+HTTPASM_EKU_CODE_SIGNING                        equ 1 << 3
+HTTPASM_EKU_EMAIL_PROTECTION                    equ 1 << 4
+HTTPASM_EKU_TIME_STAMPING                       equ 1 << 5
+HTTPASM_EKU_OCSP_SIGNING                        equ 1 << 6
+HTTPASM_EKU_OTHER                               equ 1 << 31
+
+HTTPASM_GN_OTHER                                equ 0
+HTTPASM_GN_RFC822                               equ 1
+HTTPASM_GN_DNS                                  equ 2
+HTTPASM_GN_X400                                 equ 3
+HTTPASM_GN_DIRECTORY                            equ 4
+HTTPASM_GN_EDI_PARTY                            equ 5
+HTTPASM_GN_URI                                  equ 6
+HTTPASM_GN_IP                                   equ 7
+HTTPASM_GN_REGISTERED_ID                        equ 8
+HTTPASM_GENERAL_NAME_SUBTREE                    equ 1
+
+HTTPASM_DP_NONE                                 equ 0
+HTTPASM_DP_FULL_NAME                            equ 1
+HTTPASM_DP_RELATIVE                             equ 2
+
+; httpasm_x509_extensions: what httpasm_certificate_extensions read (320 octets, struct id 47).
+struc httpasm_x509_extensions
+    .present:                       resd 1
+    .critical:                      resd 1
+    .unknown:                       resd 1
+    .unknown_critical:              resd 1
+    .ca:                            resd 1
+    .path_length:                   resd 1  ; -1: absent
+    .key_usage:                     resd 1
+    .ext_key_usage:                 resd 1
+    .require_explicit_policy:       resd 1  ; (and the next: adjacent, indexed by the field's tag)
+    .inhibit_policy_mapping:        resd 1
+    .inhibit_any_policy:            resd 1
+    .reserved:                      resd 1
+    .subject_key_id:                resq 1
+    .subject_key_id_length:         resq 1
+    .authority_key_id:              resq 1
+    .authority_key_id_length:       resq 1
+    .authority_cert_issuer:         resq 1
+    .authority_cert_issuer_length:  resq 1
+    .authority_cert_serial:         resq 1
+    .authority_cert_serial_length:  resq 1
+    .subject_alt_names:             resq 1
+    .subject_alt_names_length:      resq 1
+    .issuer_alt_names:              resq 1
+    .issuer_alt_names_length:       resq 1
+    .permitted_subtrees:            resq 1  ; (and excluded 16 octets on: indexed by the tag)
+    .permitted_subtrees_length:     resq 1
+    .excluded_subtrees:             resq 1
+    .excluded_subtrees_length:      resq 1
+    .policies:                      resq 1
+    .policies_length:               resq 1
+    .policy_mappings:               resq 1
+    .policy_mappings_length:        resq 1
+    .ext_key_usages:                resq 1
+    .ext_key_usages_length:         resq 1
+    .crl_distribution_points:       resq 1
+    .crl_distribution_points_length: resq 1
+    .freshest_crl:                  resq 1
+    .freshest_crl_length:           resq 1
+    .authority_info_access:         resq 1
+    .authority_info_access_length:  resq 1
+    .subject_info_access:           resq 1
+    .subject_info_access_length:    resq 1
+    .sct_list:                      resq 1
+    .sct_list_length:               resq 1
+    .subject_directory_attributes:  resq 1
+    .subject_directory_attributes_length: resq 1
+endstruc
+
+; httpasm_general_name (40 octets, struct id 48).
+struc httpasm_general_name
+    .kind:                          resd 1
+    .reserved:                      resd 1
+    .value:                         resq 1
+    .value_length:                  resq 1
+    .other_type:                    resq 1
+    .other_type_length:             resq 1
+endstruc
+
+; httpasm_policy_information (40 octets, struct id 49).
+struc httpasm_policy_information
+    .id:                            resq 1
+    .id_length:                     resq 1
+    .qualifiers:                    resq 1
+    .qualifiers_length:             resq 1
+    .unknown_qualifiers:            resd 1
+    .any_policy:                    resd 1
+endstruc
+
+; httpasm_policy_mapping (32 octets, struct id 50).
+struc httpasm_policy_mapping
+    .issuer_domain:                 resq 1
+    .issuer_domain_length:          resq 1
+    .subject_domain:                resq 1
+    .subject_domain_length:         resq 1
+endstruc
+
+; httpasm_distribution_point (48 octets, struct id 51).
+struc httpasm_distribution_point
+    .name_kind:                     resd 1
+    .reasons:                       resd 1
+    .reasons_present:               resd 1
+    .crl_issuer_names:              resd 1
+    .name:                          resq 1
+    .name_length:                   resq 1
+    .crl_issuer:                    resq 1
+    .crl_issuer_length:             resq 1
+endstruc
+
+; httpasm_access_description (56 octets, struct id 52).
+struc httpasm_access_description
+    .method:                        resq 1
+    .method_length:                 resq 1
+    .location:                      resb httpasm_general_name_size
 endstruc
 
 ; -----------------------------------------------------------------------------

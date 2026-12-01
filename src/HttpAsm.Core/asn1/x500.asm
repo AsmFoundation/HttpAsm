@@ -877,6 +877,9 @@ nm_memeq:
 ; (httpasm_asn1_check_set_of) of AttributeTypeAndValue SEQUENCE { OBJECT IDENTIFIER, one value
 ; of any type }, nothing after - httpasm_certificate_read's rules for a name. Else -1.
 ; Frame: three elements (96) + the attribute's end (8) + 8; five pushes: rsp 16-aligned.
+; ha_name_check is the same function for the library's other files (asn1/x509ext.asm: a
+; GeneralName's directoryName, M3 step 4b): hidden, so no caller outside the library binds to
+; it; the System V ABI's registers (rbx, r12-r15 kept), called with rsp 16-aligned.
 ; -----------------------------------------------------------------------------
 NC_E1       equ 0
 NC_E2       equ 32
@@ -884,7 +887,9 @@ NC_E3       equ 64
 NC_END      equ 96
 NC_FRAME    equ 112
 
+global ha_name_check:function hidden
 align 16
+ha_name_check:
 nm_check:
     push    rbx
     push    r12

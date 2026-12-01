@@ -228,6 +228,32 @@ LIB_B=/path/to/before ROUNDS=5 benchmarks/tls.sh 10   # the A/B: the tree agains
 
 ## Results
 
+**2026-12-01: certificate extensions (M3 step 4b).** `rivals/certificate_extensions/*` (new), 41
+rounds: a certificate from its octets to its extensions known - what a TLS stack does with each
+certificate of a chain before it validates. OpenSSL: `d2i_X509` (which decodes the subject's
+public key as it reads the certificate; in 3.0 through the provider decoders, most of its time),
+`X509_get_extension_flags` (its extension cache: the SHA-1 fingerprint; basicConstraints,
+keyUsage, extKeyUsage, the key identifiers, subjectAltName, nameConstraints and the CRL points
+decoded; subject and issuer compared) and `X509_free`. Ours, the same work:
+`httpasm_certificate_read`, `httpasm_public_key_read`, `httpasm_certificate_extensions` (every
+extension - the policies, access descriptions and SCT list too, which OpenSSL leaves for later),
+`httpasm_sha1` of the DER and `httpasm_name_equal` of subject and issuer. P-256 keys; the
+certificates are built by the suite (signatures of fixed octets: neither side verifies one).
+
+| Case | ours (best) | v1 | OpenSSL 3.5.9 | OpenSSL 3.0.13 | |
+|---|---:|---:|---:|---:|---|
+| TLS leaf (2 DNS names, key usage, EKU, AIA, a policy, 2 SCTs) | 3.36 us | 4.84 us | 32.0 us | 145 us | 9.5x 3.5.9, 43x 3.0.13 |
+| intermediate CA (CRL point, AIA, EKU, policy) | 2.34 us | 3.44 us | 32.2 us | 147 us | 13.8x, 63x |
+| leaf of 100 DNS names | 8.11 us | 13.0 us | 58.9 us | 177 us | 7.3x, 22x |
+| root (basicConstraints, keyUsage, its key identifier) | 1.57 us | 2.33 us | 28.3 us | 142 us | 18x, 90x |
+
+The best tier's lead over v1 is SHA-1's (SHA-NI) and the name comparison's vectors. A first
+run left `httpasm_public_key_read` out of ours, and OpenSSL 3.0.13's 140 us showed why it may
+not: 3.0's `d2i_X509` decodes the key through its provider decoders, so the work compared must
+include ours; with it, ours moved by about 0.1 us. Measured on the way (a scratch program over
+`httpasm_general_name_read`, its TLV read and its check): a SAN dNSName of 20 characters took 30
+ns, 24 of them the ASN.1 reader's IA5 check, octet by octet.
+
 **2026-12-01: name comparison (M3 step 4a).** `rivals/name_equal/*` (new), 41 rounds: two
 Names' DER compared as RFC 5280 7.1 has (RFC 4518's preparation), from the octets to the
 verdict, against OpenSSL 3.0.13's `d2i_X509_NAME` of each (which canonicalizes the name:

@@ -1157,6 +1157,291 @@ static void openssl_names(const bench_build *b, const bench_case *c, long calls)
 
 static bench_rival name_rivals[] = { { openssl_name, openssl_names } };
 
+/* ---- Certificate extensions (M3 step 4b): a peer's certificate from its octets to its extensions
+ * known - what a TLS stack does with each certificate of a chain before it validates. OpenSSL:
+ * d2i_X509 (which decodes the subject's public key as it reads it: in 3.0 through the provider
+ * decoders, most of its time), then X509_get_extension_flags, whose first call fills the
+ * certificate's extension cache (ossl_x509v3_cache_extensions: the certificate's SHA-1
+ * fingerprint; basicConstraints, keyUsage, extKeyUsage, both key identifiers, subjectAltName,
+ * nameConstraints and the CRL distribution points decoded; subject and issuer compared for a
+ * self-issued certificate; the critical extensions it does not support found), then X509_free.
+ * Ours does the same work: httpasm_certificate_read, httpasm_public_key_read of its key,
+ * httpasm_certificate_extensions - every extension read, the policies, access descriptions and
+ * SCT list too, which OpenSSL leaves for later - httpasm_sha1 of the DER and httpasm_name_equal of
+ * subject and issuer. The four cases: a TLS server's leaf as a public
+ * CA issues one (two DNS names, key usage, EKU, AIA, a policy, two SCTs), an intermediate CA, a
+ * leaf of 100 DNS names, a root of three extensions. They are built here, P-256's generator their
+ * key (a valid point) and a signature of fixed octets (neither side verifies one). */
+
+static uint8_t cx_cases[4][8192];
+static size_t cx_lengths[4];
+static const char *const cx_labels[4] = { "TLS leaf", "intermediate CA", "leaf, 100 DNS names", "root" };
+
+/* cx_tlv: tag, DER's length (below 65,536) and n octets of content at out (content may overlap
+ * out: it is moved); returns the element's length. */
+static size_t cx_tlv(uint8_t *out, uint8_t tag, const uint8_t *content, size_t n)
+{
+    uint8_t head[4];
+    size_t h = 0;
+    head[h++] = tag;
+    if (n < 128) {
+        head[h++] = (uint8_t)n;
+    } else if (n < 256) {
+        head[h++] = 0x81;
+        head[h++] = (uint8_t)n;
+    } else {
+        head[h++] = 0x82;
+        head[h++] = (uint8_t)(n >> 8);
+        head[h++] = (uint8_t)n;
+    }
+    memmove(out + h, content, n);
+    memcpy(out, head, h);
+    return h + n;
+}
+
+/* cx_put: n octets at out + *at, *at moved past them. */
+static void cx_put(uint8_t *out, size_t *at, const void *octets, size_t n)
+{
+    memcpy(out + *at, octets, n);
+    *at += n;
+}
+
+/* cx_text: an element of tag around a C string's characters at out + *at, *at moved past it. */
+static void cx_text(uint8_t *out, size_t *at, uint8_t tag, const char *text)
+{
+    *at += cx_tlv(out + *at, tag, (const uint8_t *)text, strlen(text));
+}
+
+/* cx_extension: an Extension { the extnID element given, critical TRUE when asked, extnValue an
+ * OCTET STRING of value[0..n) } at out + *at, *at moved past it. */
+static void cx_extension(uint8_t *out, size_t *at, const uint8_t *oid, size_t oid_n, int critical, const uint8_t *value, size_t n)
+{
+    static const uint8_t yes[3] = { 0x01, 0x01, 0xFF };
+    uint8_t body[4096];
+    size_t b = 0;
+    cx_put(body, &b, oid, oid_n);
+    if (critical)
+        cx_put(body, &b, yes, 3);
+    b += cx_tlv(body + b, 0x04, value, n);
+    *at += cx_tlv(out + *at, 0x30, body, b);
+}
+
+/* cx_make: case `which`'s certificate into cx_cases[which]: 0 a TLS leaf, 1 an intermediate CA, 2 a
+ * leaf of 100 DNS names, 3 a root. */
+static void cx_make(int which)
+{
+    static const uint8_t ku[5] = { 0x06, 0x03, 0x55, 0x1D, 0x0F }, eku[5] = { 0x06, 0x03, 0x55, 0x1D, 0x25 };
+    static const uint8_t bc[5] = { 0x06, 0x03, 0x55, 0x1D, 0x13 }, ski[5] = { 0x06, 0x03, 0x55, 0x1D, 0x0E };
+    static const uint8_t aki[5] = { 0x06, 0x03, 0x55, 0x1D, 0x23 }, san[5] = { 0x06, 0x03, 0x55, 0x1D, 0x11 };
+    static const uint8_t cp[5] = { 0x06, 0x03, 0x55, 0x1D, 0x20 }, crldp[5] = { 0x06, 0x03, 0x55, 0x1D, 0x1F };
+    static const uint8_t aia[10] = { 0x06, 0x08, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x01 };
+    static const uint8_t sct[12] = { 0x06, 0x0A, 0x2B, 0x06, 0x01, 0x04, 0x01, 0xD6, 0x79, 0x02, 0x04, 0x02 };
+    static const uint8_t ocsp[10] = { 0x06, 0x08, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01 };
+    static const uint8_t ca_issuers[10] = { 0x06, 0x08, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x02 };
+    static const uint8_t purposes[22] = { 0x30, 0x14, 0x06, 0x08, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01,
+                                          0x06, 0x08, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02 };
+    static const uint8_t policy[12] = { 0x30, 0x0A, 0x30, 0x08, 0x06, 0x06, 0x67, 0x81, 0x0C, 0x01, 0x02, 0x01 };  /* 2.23.140.1.2.1 */
+    static const uint8_t usage_leaf[4] = { 0x03, 0x02, 0x07, 0x80 }, usage_ca[4] = { 0x03, 0x02, 0x01, 0x06 };
+    static const uint8_t leaf_bc[2] = { 0x30, 0x00 }, ca_bc[8] = { 0x30, 0x06, 0x01, 0x01, 0xFF, 0x02, 0x01, 0x00 };
+    static const uint8_t root_bc[5] = { 0x30, 0x03, 0x01, 0x01, 0xFF };
+    static const uint8_t version[5] = { 0xA0, 0x03, 0x02, 0x01, 0x02 };
+    static const uint8_t algorithm[12] = { 0x30, 0x0A, 0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02 };
+    static const uint8_t validity[32] = { 0x30, 0x1E, 0x17, 0x0D, '2', '6', '0', '1', '0', '1', '0', '0', '0', '0', '0', '0', 'Z',
+                                          0x17, 0x0D, '2', '7', '0', '1', '0', '1', '0', '0', '0', '0', '0', '0', 'Z' };
+    static const uint8_t spki[91] = {
+        0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01, 0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03,
+        0x01, 0x07, 0x03, 0x42, 0x00, 0x04,
+        0x6B, 0x17, 0xD1, 0xF2, 0xE1, 0x2C, 0x42, 0x47, 0xF8, 0xBC, 0xE6, 0xE5, 0x63, 0xA4, 0x40, 0xF2, 0x77, 0x03, 0x7D, 0x81,
+        0x2D, 0xEB, 0x33, 0xA0, 0xF4, 0xA1, 0x39, 0x45, 0xD8, 0x98, 0xC2, 0x96,
+        0x4F, 0xE3, 0x42, 0xE2, 0xFE, 0x1A, 0x7F, 0x9B, 0x8E, 0xE7, 0xEB, 0x4A, 0x7C, 0x0F, 0x9E, 0x16, 0x2B, 0xCE, 0x33, 0x57,
+        0x6B, 0x31, 0x5E, 0xCE, 0xCB, 0xB6, 0x40, 0x68, 0x37, 0xBF, 0x51, 0xF5 };
+    uint8_t exts[6144], value[4096], tbs[8192], issuer[256], subject[256];
+    size_t e = 0, v, t = 0;
+    uint8_t id[22] = { 0x04, 0x14 };
+    for (int i = 0; i < 20; i++)
+        id[2 + i] = (uint8_t)(0xA1 + i);
+    int ca = which == 1 || which == 3;
+    size_t issuer_n = name_build(issuer, 0x13, "US", 0x0C, "Example Inc.", 0x0C, which == 3 ? "Example Root CA" : "Example Issuing CA");
+    size_t subject_n = which == 3 ? name_build(subject, 0x13, "US", 0x0C, "Example Inc.", 0x0C, "Example Root CA")
+                     : which == 1 ? name_build(subject, 0x13, "US", 0x0C, "Example Inc.", 0x0C, "Example Issuing CA")
+                                  : name_build(subject, 0x13, "US", 0x0C, "Example Inc.", 0x0C, "www.example.com");
+    cx_extension(exts, &e, ku, 5, 1, ca ? usage_ca : usage_leaf, 4);
+    cx_extension(exts, &e, bc, 5, 1, which == 3 ? root_bc : which == 1 ? ca_bc : leaf_bc, which == 3 ? 5 : which == 1 ? 8 : 2);
+    cx_extension(exts, &e, ski, 5, 0, id, 22);
+    if (which != 3) {
+        uint8_t key_id[24] = { 0x30, 0x16, 0x80, 0x14 };
+        for (int i = 0; i < 20; i++)
+            key_id[4 + i] = (uint8_t)(0xB2 + i);
+        cx_extension(exts, &e, aki, 5, 0, key_id, 24);
+        cx_extension(exts, &e, eku, 5, 0, purposes, 22);
+        /* authorityInfoAccess: an OCSP responder on a leaf, the issuer's certificate on both */
+        uint8_t descriptions[512];
+        size_t d = 0;
+        if (which != 1) {
+            uint8_t one[128];
+            size_t o = 0;
+            cx_put(one, &o, ocsp, 10);
+            cx_text(one, &o, 0x86, "http://ocsp.example.com");
+            d += cx_tlv(descriptions + d, 0x30, one, o);
+        }
+        uint8_t two[128];
+        size_t w = 0;
+        cx_put(two, &w, ca_issuers, 10);
+        cx_text(two, &w, 0x86, "http://ca.example.com/issuer.der");
+        d += cx_tlv(descriptions + d, 0x30, two, w);
+        v = cx_tlv(value, 0x30, descriptions, d);
+        cx_extension(exts, &e, aia, 10, 0, value, v);
+        cx_extension(exts, &e, cp, 5, 0, policy, 12);
+    }
+    if (which == 1) {
+        /* cRLDistributionPoints: one point, a full name of one URI */
+        uint8_t uri[64], full[72], point[80], points[88];
+        size_t u = 0;
+        cx_text(uri, &u, 0x86, "http://crl.example.com/ca.crl");
+        size_t f = cx_tlv(full, 0xA0, uri, u);
+        size_t p = cx_tlv(point, 0xA0, full, f);
+        p = cx_tlv(points, 0x30, point, p);
+        v = cx_tlv(value, 0x30, points, p);
+        cx_extension(exts, &e, crldp, 5, 0, value, v);
+    }
+    if (which == 0 || which == 2) {
+        uint8_t names[3072];
+        size_t n = 0;
+        if (which == 0) {
+            cx_text(names, &n, 0x82, "www.example.com");
+            cx_text(names, &n, 0x82, "example.com");
+        } else {
+            for (int i = 0; i < 100; i++) {
+                char host[40];
+                snprintf(host, sizeof host, "host-%03d.example.com", i);
+                cx_text(names, &n, 0x82, host);
+            }
+        }
+        v = cx_tlv(value, 0x30, names, n);
+        cx_extension(exts, &e, san, 5, 0, value, v);
+        /* two SCTs of 118 octets in their TLS list: what a public CA's leaf carries */
+        uint8_t list[256];
+        size_t l = 0;
+        list[l++] = 0x00;
+        list[l++] = 0xF0;                   /* 240: the two SCTs with their lengths */
+        for (int s = 0; s < 2; s++) {
+            list[l++] = 0x00;
+            list[l++] = 0x76;
+            memset(list + l, 0x5A + s, 118);
+            l += 118;
+        }
+        v = cx_tlv(value, 0x04, list, l);
+        cx_extension(exts, &e, sct, 12, 0, value, v);
+    }
+    /* the TBSCertificate, then the certificate around it */
+    uint8_t serial[18] = { 0x02, 0x10, 0x04 };
+    for (int i = 3; i < 18; i++)
+        serial[i] = (uint8_t)(0x30 + i);
+    cx_put(tbs, &t, version, 5);
+    cx_put(tbs, &t, serial, 18);
+    cx_put(tbs, &t, algorithm, 12);
+    cx_put(tbs, &t, issuer, issuer_n);
+    cx_put(tbs, &t, validity, 32);
+    cx_put(tbs, &t, subject, subject_n);
+    cx_put(tbs, &t, spki, 91);
+    uint8_t wrapped[6200];
+    size_t x = cx_tlv(wrapped, 0x30, exts, e);
+    t += cx_tlv(tbs + t, 0xA3, wrapped, x);
+    size_t whole = cx_tlv(tbs, 0x30, tbs, t);
+    uint8_t *out = cx_cases[which];
+    memcpy(out, tbs, whole);
+    size_t c = whole;
+    cx_put(out, &c, algorithm, 12);
+    uint8_t signature[71] = { 0x00, 0x30, 0x44, 0x02, 0x20 };
+    memset(signature + 5, 0x11, 32);
+    signature[37] = 0x02;
+    signature[38] = 0x20;
+    memset(signature + 39, 0x22, 32);
+    c += cx_tlv(out + c, 0x03, signature, 71);
+    cx_lengths[which] = cx_tlv(out, 0x30, out, c);
+}
+
+/* bench_certificate_extensions: see bench.h. A call that fails (a build that refuses the case)
+ * aborts the run: the row would otherwise time a refusal. */
+void bench_certificate_extensions(const bench_build *b, const bench_case *c, long calls)
+{
+    httpasm_certificate certificate;
+    httpasm_x509_extensions x;
+    httpasm_public_key key;
+    uint8_t digest[20];
+    size_t total = 0;
+    int failed = 0;
+    for (long i = 0; i < calls; i++) {
+        int r = b->api.httpasm_certificate_read(&certificate, c->data, c->length);
+        failed |= b->api.httpasm_public_key_read(&key, certificate.spki, certificate.spki_length) < 0;
+        r |= b->api.httpasm_certificate_extensions(&x, &certificate);
+        b->api.httpasm_sha1(c->data, c->length, digest);
+        int self = b->api.httpasm_name_equal(certificate.subject, certificate.subject_length, certificate.issuer, certificate.issuer_length);
+        failed |= r | (self < 0);
+        total += x.present + digest[0] + (size_t)(uint32_t)self;
+    }
+    if (failed) {
+        fprintf(stderr, "bench: rivals: certificate case \"%s\" does not read in this build\n", c->input);
+        abort();
+    }
+    bench_sink = total;
+}
+
+typedef void *(*openssl_d2i_x509_fn)(void **out, const unsigned char **in, long length);
+typedef uint32_t (*openssl_extension_flags_fn)(void *x);
+typedef void (*openssl_x509_free_fn)(void *x);
+static openssl_d2i_x509_fn openssl_d2i_x509;
+static openssl_extension_flags_fn openssl_extension_flags;
+static openssl_x509_free_fn openssl_x509_free;
+
+/* openssl_load_certificates: d2i_X509, X509_get_extension_flags and X509_free. Returns 0, or -1. */
+static int openssl_load_certificates(void)
+{
+    if (openssl_load_sha1() != 0)           /* (loads libcrypto) */
+        return -1;
+    void *crypto = dlopen("libcrypto.so.3", RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD);
+    openssl_d2i_x509 = crypto ? (openssl_d2i_x509_fn)dlsym(crypto, "d2i_X509") : NULL;
+    openssl_extension_flags = crypto ? (openssl_extension_flags_fn)dlsym(crypto, "X509_get_extension_flags") : NULL;
+    openssl_x509_free = crypto ? (openssl_x509_free_fn)dlsym(crypto, "X509_free") : NULL;
+    if (openssl_d2i_x509 == NULL || openssl_extension_flags == NULL || openssl_x509_free == NULL) {
+        fprintf(stderr, "bench: rivals: libcrypto.so.3 lacks d2i_X509, X509_get_extension_flags or X509_free\n");
+        return -1;
+    }
+    return 0;
+}
+
+/* openssl_certificate_extensions: OpenSSL's certificate, octets to extension flags, `calls` times. */
+static void openssl_certificate_extensions(const bench_build *b, const bench_case *c, long calls)
+{
+    (void)b;
+    size_t total = 0;
+    for (long i = 0; i < calls; i++) {
+        const unsigned char *p = c->data;
+        void *x = openssl_d2i_x509(NULL, &p, (long)c->length);
+        total += x != NULL ? openssl_extension_flags(x) : 0;
+        openssl_x509_free(x);
+    }
+    bench_sink = total;
+}
+
+/* cx_check_openssl: that OpenSSL reads case `which` without EXFLAG_INVALID (0x80), so its row
+ * times the work, not a refusal (ours is checked by every timed call). Returns 0, or -1 (printed:
+ * the case then runs without its rival). */
+static int cx_check_openssl(int which)
+{
+    const unsigned char *p = cx_cases[which];
+    void *o = openssl_d2i_x509(NULL, &p, (long)cx_lengths[which]);
+    uint32_t flags = o != NULL ? openssl_extension_flags(o) : 0x80;
+    openssl_x509_free(o);
+    if (flags & 0x80) {
+        fprintf(stderr, "bench: rivals: certificate case \"%s\" does not read in OpenSSL\n", cx_labels[which]);
+        return -1;
+    }
+    return 0;
+}
+
+static bench_rival cx_rivals[] = { { openssl_name, openssl_certificate_extensions } };
+
 /* ---- PBKDF2 (M3 step 2): a .pfx's key derivation as OpenSSL 3 writes it - HMAC-SHA256, 2,048
  * iterations, 32 octets for AES-256-CBC - and the older files' HMAC-SHA1 (two 20-octet blocks for
  * the same 32). The case's first 16 octets are the password, the next 16 the salt. */
@@ -3956,6 +4241,12 @@ void bench_suite_rivals(void)
     names_make();
     for (size_t i = 0; i < 4; i++)
         add("name_equal", name_labels[i], name_cases[i], name_case_lengths[i], bench_name_equal, names ? name_rivals : NULL, names ? 1 : 0);
+    int certificates = openssl_load_certificates() == 0;    /* M3 step 4b: a certificate's octets to its extensions */
+    for (int i = 0; i < 4; i++) {
+        cx_make(i);
+        int both = certificates && cx_check_openssl(i) == 0;
+        add("certificate_extensions", cx_labels[i], cx_cases[i], cx_lengths[i], bench_certificate_extensions, both ? cx_rivals : NULL, both ? 1 : 0);
+    }
     int pbkdf2 = openssl_load_pbkdf2() == 0;
     add("pbkdf2_hmac_sha256", "2048 iterations, 32 octets", sha, 32, bench_pbkdf2_sha256, pbkdf2 ? pbkdf2_sha256_rivals : NULL, pbkdf2 ? 1 : 0);
     add("pbkdf2_hmac_sha1", "2048 iterations, 32 octets", sha, 32, bench_pbkdf2_sha1, pbkdf2 ? pbkdf2_sha1_rivals : NULL, pbkdf2 ? 1 : 0);

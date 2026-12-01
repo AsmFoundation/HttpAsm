@@ -137,7 +137,10 @@
     X(httpasm_rc2_cbc_decrypt)      \
     X(httpasm_des_ede3_cbc_decrypt) \
     X(httpasm_pem_write)            \
-    X(httpasm_name_equal)
+    X(httpasm_name_equal)           \
+    X(httpasm_certificate_read)     \
+    X(httpasm_certificate_extensions) \
+    X(httpasm_public_key_read)
 
 #define BENCH_API_FIELD(name) __typeof__(&name) name;
 
@@ -330,6 +333,13 @@ void bench_pem_write(const bench_build *b, const bench_case *c, long calls);
 /* bench_name_equal (M3 step 4a): httpasm_name_equal of the case's two Names (its data: one after
  * the other, RFC 5280 7.1's comparison from the DER), `calls` times (suite_rivals.c). */
 void bench_name_equal(const bench_build *b, const bench_case *c, long calls);
+
+/* bench_certificate_extensions (M3 step 4b): the case's certificate from its octets to its
+ * extensions known - httpasm_certificate_read, httpasm_public_key_read of its key,
+ * httpasm_certificate_extensions, httpasm_sha1 of the DER and httpasm_name_equal of subject and
+ * issuer: the work OpenSSL's d2i_X509 (which decodes the key) and extension cache do - `calls`
+ * times (suite_rivals.c). */
+void bench_certificate_extensions(const bench_build *b, const bench_case *c, long calls);
 
 /* bench_hkdf_expand: httpasm_hkdf_sha256_expand of the case's length (its data is the info),
  * from a fixed 32-octet PRK, `calls` times: TLS 1.3's key schedule is made of such calls

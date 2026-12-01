@@ -3601,6 +3601,63 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
           canonicalizes, `X509_NAME_cmp`, two frees), 41 rounds: identical names 178 ns (44x),
           case and spaces 983 ns (8.1x), different names 856 ns (9.3x), non-ASCII 1.60 us (4.8x;
           ours matches them, OpenSSL's ASCII folding does not).
+      - **4b, extensions** (done 2026-12-01): `asn1/x509ext.asm` (named apart from
+        `tls/extensions.asm`: two `extensions.o` in one link). `httpasm_certificate_extensions`
+        reads every extension RFC 5280 4.2 defines - the key identifiers, keyUsage,
+        certificatePolicies, policyMappings, subjectAltName and issuerAltName,
+        subjectDirectoryAttributes, basicConstraints, nameConstraints, policyConstraints,
+        extKeyUsage, cRLDistributionPoints, inhibitAnyPolicy, freshestCRL, authorityInfoAccess,
+        subjectInfoAccess - and the SCT list (RFC 6962 3.3), noRevAvail (RFC 9608), DelegationUsage
+        (RFC 9345) and ocsp-nocheck (RFC 6960) into `httpasm_x509_extensions` (320 octets, struct
+        id 47): which are present and which critical, the unknown ones counted and their critical
+        ones apart (RFC 5280 4.2's reject is validation's, step 6), the values of basicConstraints,
+        keyUsage, extKeyUsage's known purposes, policyConstraints and inhibitAnyPolicy, and where
+        every other structure lies. Six readers walk those structures for steps 6 and 7 (ids 48-52):
+        GeneralName in every form (RFC 9598's SmtpUTF8Mailbox a non-empty UTF8String; x400Address
+        an ORAddress's shape; a name constraint's base may be an empty IA5 form, which admits every
+        name of its form, as OpenSSL and Go read 4.2.1.10), GeneralSubtree (minimum and maximum
+        refused), PolicyInformation (CPS and user notices checked to the last DisplayText, other
+        qualifiers counted), PolicyMapping (anyPolicy refused), DistributionPoint (fields in order;
+        not reasons alone; a relative name only without a cRLIssuer or with one of exactly one
+        DN), AccessDescription. Refused besides what is not its syntax: every SEQUENCE OF the
+        profile sizes 1..MAX left empty, an extension or a policy twice, keyUsage of no named bit,
+        negative counts, anyPolicy with another qualifier, a critical certificatePolicies with a
+        qualifier the library cannot interpret, RFC 9608's noRevAvail beside cA, CRL points, the
+        freshest CRL or an OCSP responder (9608 3: the relying party MUST consider the
+        certificate invalid). A named bit list keeping trailing zero bits (X.690 11.2.2 has DER
+        drop them) is taken: CAs long wrote them, and trust stores carry such roots. Bounds,
+        documented: twins are found by holding each identifier seen in the frame, so the work stays
+        linear - 64 unknown extensions and 64 policies at most (a pairwise search over re-read
+        elements, the draft's, would let a 16 MiB certificate of tiny extensions take hours).
+        `asn1/x509.asm`: RFC 9925's unsigned certificates read with `HTTPASM_CERTIFICATE_UNSIGNED`
+        in the certificate's new `flags` (its reserved field), id-alg-unsigned with parameters or
+        a signature refused (9925 3.1's MUSTs); an empty issuer refused (RFC 5280 4.1.2.4).
+        - `CertificateExtensionsTests` (13): what .NET's CertificateRequest writes (a CA and a leaf
+          with every SAN form its builder makes) read to .NET's own decoding; each extension's
+          content into its fields; every rule the profile refuses; every malformed part of every
+          reader and every extension's parser, each one part away from a structure that reads;
+          hand-made certificate structs (the function takes its certificate as untrusted too);
+          twins, known and unknown; the bounds, with 2,000 extensions refused at the 65th; RFC
+          9608's rules; RFC 9925's certificates; and the machine's trust store (Ubuntu's 140-odd
+          roots) read and held to .NET's decoding of basicConstraints, keyUsage, the key
+          identifier and extKeyUsage. 32 mutations caught. Found in review before the first run:
+          the policy reader answered with the last notice number's length when a user notice
+          carried a reference (its slot was reused: the length is kept apart now), and the twin
+          searches.
+        - `tests/fuzz/x509ext.c`: the extensions of every certificate the reader takes (every
+          pointer inside the input, the counts and bits coherent, every recorded structure walked
+          whole by its reader, RFC 9608's rules held) and every reader on the raw input, at every
+          tier alike; seeded with every extension's shapes, RFC 9925's certificate and trust-store
+          roots; 159 million inputs clean (a 30-minute campaign), 355 kept.
+        - Against OpenSSL from the octets to the extensions known, 41 rounds: OpenSSL's
+          `d2i_X509` (which decodes the key: in 3.0 through the provider decoders),
+          `X509_get_extension_flags` (its cache: SHA-1 fingerprint, the main extensions decoded,
+          subject against issuer) and `X509_free`; ours the same work (the certificate, its key,
+          every extension, SHA-1 of the DER, the names compared). A TLS leaf 3.36 us (9.5x OpenSSL
+          3.5.9, 43x 3.0.13), an intermediate CA 2.34 us (13.8x, 63x), a leaf of 100 DNS names
+          8.11 us (7.3x, 22x), a root 1.57 us (18x, 90x). Measured on the way: a SAN dNSName's
+          30 ns were 24 ns of the ASN.1 reader's IA5 check, octet by octet - the next commit's
+          work.
    5. **PKCS#12.** RFC 7292's PFX: the authenticated safe, safe contents and bags; integrity by
       the legacy HMAC (App. B's KDF) or PBMAC1 (RFC 9879); PBES2 (PBKDF2 with AES-CBC) and the
       legacy 3DES and RC2 encryptions, decrypted; the key and chain handed to the configurations
