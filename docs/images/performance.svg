@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 404" width="800" height="404" role="img" aria-labelledby="title desc">
+  <title id="title">Server CPU per request, relative to HttpAsm's</title>
+  <desc id="desc">HttpAsm is 1x in every row. HTTP/1.1 keep-alive: nginx 1.87x, h2o 3.13x; HTTP/1.1, 16 pipelined: nginx 10.6x, h2o 17.3x; HTTP/2, 32 streams: nginx 8.53x, h2o 5.41x; HTTPS, a handshake each: nginx 3.56x, h2o 4.01x; HTTPS, HTTP/1.1: nginx 1.62x, h2o 1.58x; HTTPS, HTTP/2: nginx 3.80x, h2o 1.17x; HTTPS, 1 MiB answers: nginx 1.91x, h2o 1.44x.</desc>
+  <g font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif">
+    <text x="0" y="18" font-size="14" font-weight="600" fill="#1f2328">Server CPU per request, relative to HttpAsm's (lower is better)</text>
+    <text x="0" y="40" font-size="12" fill="#59636e">Each bar: the multiple of HttpAsm's CPU · the server's CPU per request · its requests a second</text>
+    <rect x="520" y="8" width="12" height="12" rx="2" fill="#06706d"/><text x="537" y="18" font-size="12" fill="#1f2328" font-weight="600">HttpAsm</text>
+    <rect x="604" y="8" width="12" height="12" rx="2" fill="#2f81f7"/><text x="621" y="18" font-size="12" fill="#1f2328">nginx 1.24</text>
+    <rect x="697" y="8" width="12" height="12" rx="2" fill="#d99a3c"/><text x="714" y="18" font-size="12" fill="#1f2328">h2o 2.2.5</text>
+    <line x1="210" y1="52" x2="210" y2="398" stroke="#d1d9e0"/>
+    <line x1="0" y1="200" x2="800" y2="200" stroke="#d1d9e0" stroke-dasharray="3 4"/>
+    <text x="0" y="81" font-size="13" fill="#1f2328">HTTP/1.1 keep-alive</text>
+    <rect x="210" y="58" width="19" height="11" fill="#06706d"/>
+    <text x="235" y="68" font-size="11" fill="#1f2328"><tspan font-weight="700">1x</tspan> · 3.86 µs · 1.02M/s</text>
+    <rect x="210" y="71" width="35" height="11" fill="#2f81f7"/>
+    <text x="251" y="81" font-size="11" fill="#1f2328">1.87x · 7.21 µs · 573k/s</text>
+    <rect x="210" y="84" width="59" height="11" fill="#d99a3c"/>
+    <text x="275" y="94" font-size="11" fill="#1f2328">3.13x · 12.07 µs · 346k/s</text>
+    <text x="0" y="131" font-size="13" fill="#1f2328">HTTP/1.1, 16 pipelined</text>
+    <rect x="210" y="108" width="19" height="11" fill="#06706d"/>
+    <text x="235" y="118" font-size="11" fill="#1f2328"><tspan font-weight="700">1x</tspan> · 0.49 µs · 8.26M/s</text>
+    <rect x="210" y="121" width="201" height="11" fill="#2f81f7"/>
+    <text x="417" y="131" font-size="11" fill="#1f2328">10.6x · 5.19 µs · 806k/s</text>
+    <rect x="210" y="134" width="329" height="11" fill="#d99a3c"/>
+    <text x="545" y="144" font-size="11" fill="#1f2328">17.3x · 8.49 µs · 510k/s</text>
+    <text x="0" y="181" font-size="13" fill="#1f2328">HTTP/2, 32 streams</text>
+    <rect x="210" y="158" width="19" height="11" fill="#06706d"/>
+    <text x="235" y="168" font-size="11" fill="#1f2328"><tspan font-weight="700">1x</tspan> · 0.81 µs · 4.89M/s</text>
+    <rect x="210" y="171" width="162" height="11" fill="#2f81f7"/>
+    <text x="378" y="181" font-size="11" fill="#1f2328">8.53x · 6.91 µs · 607k/s</text>
+    <rect x="210" y="184" width="103" height="11" fill="#d99a3c"/>
+    <text x="319" y="194" font-size="11" fill="#1f2328">5.41x · 4.38 µs · 944k/s</text>
+    <text x="0" y="231" font-size="13" fill="#1f2328">HTTPS, a handshake each</text>
+    <rect x="210" y="208" width="19" height="11" fill="#06706d"/>
+    <text x="235" y="218" font-size="11" fill="#1f2328"><tspan font-weight="700">1x</tspan> · 82.7 µs · 12.8k/s</text>
+    <rect x="210" y="221" width="68" height="11" fill="#2f81f7"/>
+    <text x="284" y="231" font-size="11" fill="#1f2328">3.56x · 293.9 µs · 3.77k/s</text>
+    <rect x="210" y="234" width="76" height="11" fill="#d99a3c"/>
+    <text x="292" y="244" font-size="11" fill="#1f2328">4.01x · 331.3 µs · 2.59k/s</text>
+    <text x="0" y="281" font-size="13" fill="#1f2328">HTTPS, HTTP/1.1</text>
+    <rect x="210" y="258" width="19" height="11" fill="#06706d"/>
+    <text x="235" y="268" font-size="11" fill="#1f2328"><tspan font-weight="700">1x</tspan> · 12.6 µs · 87.9k/s</text>
+    <rect x="210" y="271" width="31" height="11" fill="#2f81f7"/>
+    <text x="247" y="281" font-size="11" fill="#1f2328">1.62x · 20.5 µs · 54.1k/s</text>
+    <rect x="210" y="284" width="30" height="11" fill="#d99a3c"/>
+    <text x="246" y="294" font-size="11" fill="#1f2328">1.58x · 19.9 µs · 54.1k/s</text>
+    <text x="0" y="331" font-size="13" fill="#1f2328">HTTPS, HTTP/2</text>
+    <rect x="210" y="308" width="19" height="11" fill="#06706d"/>
+    <text x="235" y="318" font-size="11" fill="#1f2328"><tspan font-weight="700">1x</tspan> · 1.81 µs · 615k/s</text>
+    <rect x="210" y="321" width="72" height="11" fill="#2f81f7"/>
+    <text x="288" y="331" font-size="11" fill="#1f2328">3.80x · 6.88 µs · 161k/s</text>
+    <rect x="210" y="334" width="22" height="11" fill="#d99a3c"/>
+    <text x="238" y="344" font-size="11" fill="#1f2328">1.17x · 2.12 µs · 523k/s</text>
+    <text x="0" y="381" font-size="13" fill="#1f2328">HTTPS, 1 MiB answers</text>
+    <rect x="210" y="358" width="19" height="11" fill="#06706d"/>
+    <text x="235" y="368" font-size="11" fill="#1f2328"><tspan font-weight="700">1x</tspan> · 406.9 µs · 2.73k/s</text>
+    <rect x="210" y="371" width="36" height="11" fill="#2f81f7"/>
+    <text x="252" y="381" font-size="11" fill="#1f2328">1.91x · 776.1 µs · 1.43k/s</text>
+    <rect x="210" y="384" width="27" height="11" fill="#d99a3c"/>
+    <text x="243" y="394" font-size="11" fill="#1f2328">1.44x · 586.3 µs · 1.90k/s</text>
+  </g>
+</svg>
