@@ -773,6 +773,137 @@ public sealed unsafe class Asn1Tests(ITestOutputHelper output)
     }
 
     /// <summary>
+    /// The single-octet sets at every length and position. The reader takes 16 octets at a time:
+    /// whole vectors, then the string's last 16 overlapping the ones before; a string under 16 as
+    /// two overlapping halves of 8 or of 4, or its first, middle and last octet under 4. So for
+    /// each set, strings of 1 to 48 octets of the set's own characters read; each position holds,
+    /// in turn, every octet at the edges of the set's ranges (and at the first, middle and last
+    /// position every octet value), and the string reads exactly when the set has that octet.
+    /// </summary>
+    [Fact]
+    [Requirement("X690-8.23.3")]
+    public void ReadsEachStringTypesCharactersAtEveryLengthAndPosition()
+    {
+        Platform.RequireLinuxX64();
+        const string printable = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 '()+,-./:=?";
+        (int Tag, Func<int, bool> Ok, string Fill, byte[] Edges)[] sets =
+        [
+            (19, c => c < 128 && printable.Contains((char)c), printable,
+                [0x00, 0x1F, 0x20, 0x21, 0x26, 0x27, 0x29, 0x2A, 0x2B, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F, 0x40, 0x41, 0x5A, 0x5B, 0x5F, 0x60, 0x61, 0x7A, 0x7B, 0x7F, 0x80, 0xC1, 0xE1, 0xFF]),
+            (18, c => c == ' ' || (c >= '0' && c <= '9'), "0123456789 ", [0x00, 0x1F, 0x20, 0x21, 0x2F, 0x30, 0x39, 0x3A, 0x7F, 0x80, 0xA0, 0xB0, 0xFF]),
+            (22, c => c < 128, "ABC xyz 019 @!~\u007F\u0000", [0x00, 0x7F, 0x80, 0xFF]),
+            (26, c => c >= 0x20 && c <= 0x7E, "ABC xyz 019 @!~", [0x00, 0x1F, 0x20, 0x7E, 0x7F, 0x80, 0xA0, 0xFF]),
+        ];
+        foreach ((int tag, Func<int, bool> ok, string fill, byte[] edges) in sets)
+        {
+            for (int n = 1; n <= 48; n++)
+            {
+                byte[] value = new byte[n];
+                for (int i = 0; i < n; i++)
+                {
+                    value[i] = (byte)fill[(i * 7 + n) % fill.Length];
+                }
+
+                Assert.True(Reads(Tlv((byte)tag, value), Asn1.Der), $"tag {tag}: {n} octets of its own");
+                for (int p = 0; p < n; p++)
+                {
+                    byte kept = value[p];
+                    IEnumerable<int> octets = p == 0 || p == n / 2 || p == n - 1 ? Enumerable.Range(0, 256) : edges.Select(e => (int)e);
+                    foreach (int c in octets)
+                    {
+                        value[p] = (byte)c;
+                        Assert.True(ok(c) == Reads(Tlv((byte)tag, value), Asn1.Der), $"tag {tag}: {n} octets, 0x{c:X2} at {p}");
+                    }
+
+                    value[p] = kept;
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// UTF-8 at every length and position. The reader passes an ASCII run 16 or 8 octets at a time
+    /// from a character's start, the rest octet by octet: 6,000 random strings of ASCII runs and
+    /// characters of two, three and four octets, half of them with one octet changed (to a
+    /// continuation octet, a lead, an overlong form's first octet, F5, FF, NUL or a letter), each
+    /// read exactly when .NET's strict UTF-8 decoder takes it - under DER, and under BER as segments
+    /// of random lengths (characters split across segments, which the state carries).
+    /// </summary>
+    [Fact]
+    [Requirement("X690-8.23.10")]
+    public void ReadsUtf8AtEveryLengthAndPosition()
+    {
+        Platform.RequireLinuxX64();
+        var strict = new UTF8Encoding(false, true);
+        var random = new Random(4242);
+        string[] characters = ["a", "Z", " ", "~", "\u00E9", "\u20AC", "\U0001F600", "\u07FF", "\uFFFD"];
+        byte[] changes = [0x80, 0xBF, 0xC0, 0xC1, 0xC2, 0xE0, 0xED, 0xF0, 0xF4, 0xF5, 0xFF, 0x00, 0x41];
+        for (int round = 0; round < 6000; round++)
+        {
+            var text = new StringBuilder();
+            int target = random.Next(0, 70);
+            while (Encoding.UTF8.GetByteCount(text.ToString()) < target)
+            {
+                text.Append(random.Next(4) == 0 ? characters[random.Next(characters.Length)] : new string((char)random.Next(0x20, 0x7F), random.Next(1, 20)));
+            }
+
+            byte[] value = Encoding.UTF8.GetBytes(text.ToString());
+            if (value.Length > 0 && random.Next(2) == 0)
+            {
+                value[random.Next(value.Length)] = changes[random.Next(changes.Length)];
+            }
+
+            bool valid;
+            try
+            {
+                strict.GetString(value);
+                valid = true;
+            }
+            catch (DecoderFallbackException)
+            {
+                valid = false;
+            }
+
+            Assert.True(valid == Reads(Tlv(0x0C, value), Asn1.Der), Convert.ToHexString(value));
+            var segments = new StringBuilder("2C80");
+            for (int at = 0; at < value.Length;)
+            {
+                int n = Math.Min(value.Length - at, random.Next(1, 24));
+                segments.Append(Tlv(0x04, value[at..(at + n)]));
+                at += n;
+            }
+
+            segments.Append("0000");
+            Assert.True(valid == Reads(segments.ToString(), Asn1.Ber), $"segments {segments}");
+        }
+
+        // the runs' edges, at every length: a character cut short by an ASCII run and finished after
+        // it (the run must not pass while a continuation is due), a stray continuation at each
+        // position of a run, a whole character after a run
+        byte[][] leads = [[0xC3], [0xE2, 0x82], [0xF0, 0x9F, 0x98]];
+        for (int k = 0; k <= 40; k++)
+        {
+            byte[] run = Enumerable.Repeat((byte)'A', k).ToArray();
+            foreach (byte[] lead in leads)
+            {
+                if (k > 0)
+                {
+                    Assert.False(Reads(Tlv(0x0C, [.. lead, .. run, 0xA9]), Asn1.Der), $"{Convert.ToHexString(lead)}, {k} ASCII, A9");
+                }
+
+                Assert.True(Reads(Tlv(0x0C, [.. run, .. lead, 0xA9]), Asn1.Der), $"{k} ASCII, then {Convert.ToHexString(lead)}A9");
+            }
+
+            for (int p = 0; p < k; p++)
+            {
+                byte[] stray = [.. run];
+                stray[p] = 0x80;
+                Assert.False(Reads(Tlv(0x0C, stray), Asn1.Der), $"{k} ASCII, a continuation at {p}");
+            }
+        }
+    }
+
+    /// <summary>
     /// UTF8String (8.23.10): ISO 10646 Annex D's octets, each character in the fewest octets (no
     /// overlong form), no surrogate, nothing past U+10FFFF, no character cut short.
     /// </summary>

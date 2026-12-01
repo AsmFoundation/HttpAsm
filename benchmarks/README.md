@@ -228,6 +228,22 @@ LIB_B=/path/to/before ROUNDS=5 benchmarks/tls.sh 10   # the A/B: the tree agains
 
 ## Results
 
+**2026-12-01: the ASN.1 reader's strings, 16 octets at a time.** `bench.sh ab 73ec1f89` (step
+4b, the reader checking a string octet by octet) over 3 processes, 41 rounds each; every verdict
+below given by all three:
+
+| Case | before (4b) | after | speedup, best tier | v1 |
+|---|---:|---:|---:|---:|
+| certificate_extensions/leaf, 100 DNS names | 8.21 us | 6.14 us | 1.33x | 1.19x |
+| certificate_extensions/TLS leaf | | | 1.05x | 1.04x |
+| certificate_extensions/intermediate CA | | | 1.06x | 1.04x |
+| name_equal/case and spaces | | | 1.13x | 1.13x |
+| name_equal/different names | | | 1.10x | 1.11x |
+
+Not proven (the processes disagree): the root (1.03x) and identical names (1.05x); no
+difference: non-ASCII names (0.99x: short UTF-8 values gain nothing from the runs). Against
+OpenSSL 3.5.9 the leaf of 100 DNS names is now 9.6x (6.14 against 58.9 us).
+
 **2026-12-01: certificate extensions (M3 step 4b).** `rivals/certificate_extensions/*` (new), 41
 rounds: a certificate from its octets to its extensions known - what a TLS stack does with each
 certificate of a chain before it validates. OpenSSL: `d2i_X509` (which decodes the subject's

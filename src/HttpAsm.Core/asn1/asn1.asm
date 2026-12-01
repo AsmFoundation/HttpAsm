@@ -118,13 +118,21 @@ asn1_charsets:
     db 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, CK_UTF8, 0, 0, 0                      ; 0-15
     db 0, 0, CK_NUMERIC, CK_PRINTABLE, CK_ANY, CK_ANY, CK_IA5, CK_VISIBLE        ; 16-23
     db CK_VISIBLE, CK_ANY, CK_VISIBLE, CK_ANY, CK_UNIVERSAL, 0, CK_BMP           ; 24-30
-align 8
-; The single-octet sets, 128 bits each (octets 0-63, then 64-127), for CK_PRINTABLE .. CK_VISIBLE.
-asn1_sets:
-    dq 0xA7FFFB8100000000, 0x07FFFFFE07FFFFFE   ; Printable: SP ' ( ) + , - . / 0-9 : = ? A-Z a-z
-    dq 0x03FF000100000000, 0                    ; Numeric: SP 0-9
-    dq -1, -1                                   ; IA5: 0x00-0x7F
-    dq 0xFFFFFFFF00000000, 0x7FFFFFFFFFFFFFFF   ; Visible: 0x20-0x7E
+align 16
+; The single-octet sets' range bounds (SET_TEST), each octet in all 16 lanes: SSE2's compares
+; take their memory operand 16-aligned.
+asn1_v1f:   times 16 db 0x1F                ; Visible: above 0x1F ...
+asn1_v7f:   times 16 db 0x7F                ; ... and below 0x7F
+asn1_v2f:   times 16 db 0x2F                ; digits: above '/' ...
+asn1_v3a:   times 16 db 0x3A                ; ... and below ':'
+asn1_v20:   times 16 db 0x20                ; SP (and Printable's case fold)
+asn1_v60:   times 16 db 0x60                ; folded letters: above '`' ...
+asn1_v7b:   times 16 db 0x7B                ; ... and below '{'
+asn1_v2a:   times 16 db 0x2A                ; Printable's + to : above '*', and ' to ) below it
+asn1_v3b:   times 16 db 0x3B                ; ... and below ';'
+asn1_v26:   times 16 db 0x26                ; ' ( ): above '&'
+asn1_v3d:   times 16 db 0x3D                ; =
+asn1_v3f:   times 16 db 0x3F                ; ?
 ; Days in each month, January first (February's leap day added by the time check).
 asn1_days:
     db 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31
@@ -962,11 +970,130 @@ ha_asn1_gather:
     jmp     .done
 .end:
 
+; SET_TEST set: xmm1 <- 0xFF in each lane of xmm0 whose octet is in the single-octet set (the
+; names CK_IA5, CK_VISIBLE, CK_NUMERIC, by their text; CK_PRINTABLE otherwise), 0 elsewhere - by SSE2's signed compares, so an
+; octet past 0x7F, negative, falls outside every range. Clobbers xmm2, xmm3.
+%macro SET_TEST 1
+  %ifidn %1, CK_IA5                         ; 0x00-0x7F: not negative
+    pcmpeqb xmm2, xmm2                      ; (-1 in every lane)
+    movdqa  xmm1, xmm0
+    pcmpgtb xmm1, xmm2
+  %elifidn %1, CK_VISIBLE                   ; 0x20-0x7E
+    movdqa  xmm1, xmm0
+    pcmpgtb xmm1, [rel asn1_v1f]
+    movdqa  xmm2, [rel asn1_v7f]
+    pcmpgtb xmm2, xmm0
+    pand    xmm1, xmm2
+  %elifidn %1, CK_NUMERIC                   ; 0-9 and SP
+    movdqa  xmm1, xmm0
+    pcmpgtb xmm1, [rel asn1_v2f]
+    movdqa  xmm2, [rel asn1_v3a]
+    pcmpgtb xmm2, xmm0
+    pand    xmm1, xmm2
+    movdqa  xmm2, xmm0
+    pcmpeqb xmm2, [rel asn1_v20]
+    por     xmm1, xmm2
+  %else                                     ; X.680 41.4: A-Z a-z, + , - . / 0-9 :, ' ( ), SP, =, ?
+    movdqa  xmm1, xmm0
+    por     xmm1, [rel asn1_v20]            ; the letters folded onto a-z (no other octet lands there)
+    movdqa  xmm2, xmm1
+    pcmpgtb xmm1, [rel asn1_v60]
+    movdqa  xmm3, [rel asn1_v7b]
+    pcmpgtb xmm3, xmm2
+    pand    xmm1, xmm3
+    movdqa  xmm2, xmm0                      ; 0x2B-0x3A: + , - . / 0-9 :
+    pcmpgtb xmm2, [rel asn1_v2a]
+    movdqa  xmm3, [rel asn1_v3b]
+    pcmpgtb xmm3, xmm0
+    pand    xmm2, xmm3
+    por     xmm1, xmm2
+    movdqa  xmm2, xmm0                      ; 0x27-0x29: ' ( )
+    pcmpgtb xmm2, [rel asn1_v26]
+    movdqa  xmm3, [rel asn1_v2a]
+    pcmpgtb xmm3, xmm0
+    pand    xmm2, xmm3
+    por     xmm1, xmm2
+    movdqa  xmm2, xmm0
+    pcmpeqb xmm2, [rel asn1_v20]            ; SP
+    por     xmm1, xmm2
+    movdqa  xmm2, xmm0
+    pcmpeqb xmm2, [rel asn1_v3d]            ; =
+    por     xmm1, xmm2
+    movdqa  xmm2, xmm0
+    pcmpeqb xmm2, [rel asn1_v3f]            ; ?
+    por     xmm1, xmm2
+  %endif
+%endmacro
+
+; SET_SCAN set: the octets rsi[0 .. rdx), rdx >= 1, held to the single-octet set sixteen at a
+; time; a jump to .good or .bad. Whole vectors while 16 or more remain, then the string's last 16
+; (overlapping octets already taken); a string under 16 in all as two overlapping halves of 8 or
+; 4, or for 1 to 3 its first, middle and last octet: every lane holds an octet of the string, and
+; none past it is read. Clobbers rcx, rdx, rsi, r8, xmm0-xmm3.
+%macro SET_SCAN 1
+    cmp     rdx, 16
+    jb      %%short
+%%vector:
+    movdqu  xmm0, [rsi]
+    add     rsi, 16
+    sub     rdx, 16
+    SET_TEST %1
+    pmovmskb ecx, xmm1
+    cmp     ecx, 0xFFFF
+    jne     .bad
+    test    rdx, rdx
+    jz      .good
+    cmp     rdx, 16
+    jae     %%vector
+    movdqu  xmm0, [rsi + rdx - 16]          ; the last 16 octets, some taken already
+    jmp     %%last
+%%short:
+    cmp     rdx, 8
+    jb      %%under8
+    movq    xmm0, [rsi]                     ; the first 8 and the last 8
+    movq    xmm2, [rsi + rdx - 8]
+    punpcklqdq xmm0, xmm2
+    jmp     %%last
+%%under8:
+    cmp     rdx, 4
+    jb      %%under4
+    movd    xmm0, [rsi]                     ; the first 4 and the last 4, twice over
+    movd    xmm2, [rsi + rdx - 4]
+    punpckldq xmm0, xmm2
+    punpcklqdq xmm0, xmm0
+    jmp     %%last
+%%under4:
+    movzx   ecx, byte [rsi]                 ; the first, the middle and the last, then the first
+    mov     r8, rdx                         ; again: four octets of the string in every quarter
+    shr     r8, 1
+    movzx   r8d, byte [rsi + r8]
+    shl     r8d, 8
+    or      ecx, r8d
+    movzx   r8d, byte [rsi + rdx - 1]
+    shl     r8d, 16
+    or      ecx, r8d
+    movzx   r8d, byte [rsi]
+    shl     r8d, 24
+    or      ecx, r8d
+    movd    xmm0, ecx
+    pshufd  xmm0, xmm0, 0
+%%last:
+    SET_TEST %1
+    pmovmskb ecx, xmm1
+    cmp     ecx, 0xFFFF
+    jne     .bad
+    jmp     .good
+%endmacro
+
 ; -----------------------------------------------------------------------------
 ; ha_asn1_chars: rdi = the state (CS_*), rsi = octets, rdx = their count -> eax = 0 when every
 ;   octet continues the state's character set validly (a character may stay unfinished at the
 ;   end: the next segment may finish it, and the caller checks CS_NEED once all are seen), else
-;   -1. The state is updated. A leaf. Clobbers rax, rcx, rdx, rsi, r8-r11.
+;   -1. The state is updated. A leaf. Clobbers rax, rcx, rdx, rsi, r8-r11, xmm0-xmm3.
+;   The single-octet sets are decided sixteen octets at a time (SET_SCAN: SSE2, every tier's
+;   baseline, so one version serves all), never an octet outside the string read; UTF-8 passes
+;   its ASCII runs sixteen or eight octets at a time at a character's start, the rest octet by
+;   octet as before (strings are public: none of this is constant time, nor needs to be).
 ; -----------------------------------------------------------------------------
 align 16
 ha_asn1_chars:
@@ -981,25 +1108,20 @@ ha_asn1_chars:
     je      .bmp
     cmp     eax, CK_UNIVERSAL
     je      .universal
-    ; the single-octet sets: 128 bits of allowed octets
-    lea     r8, [rel asn1_sets]
-    shl     eax, 4                          ; 16 octets a set, CK_PRINTABLE's first
-    mov     r9, [r8 + rax - 16]             ; octets 0-63
-    mov     r10, [r8 + rax - 8]             ; octets 64-127
-.set_octet:
-    movzx   ecx, byte [rsi]
-    inc     rsi
-    cmp     ecx, 128
-    jae     .bad
-    mov     r11, r9
-    cmp     ecx, 64
-    jb      .set_low
-    mov     r11, r10
-.set_low:
-    bt      r11, rcx                        ; (the bit index taken mod 64)
-    jnc     .bad
-    dec     rdx
-    jnz     .set_octet
+    ; the single-octet sets (X.680's tables), each by its own scan
+    cmp     eax, CK_IA5
+    je      .ia5
+    cmp     eax, CK_VISIBLE
+    je      .visible
+    cmp     eax, CK_NUMERIC
+    je      .numeric
+    SET_SCAN CK_PRINTABLE
+.ia5:
+    SET_SCAN CK_IA5
+.visible:
+    SET_SCAN CK_VISIBLE
+.numeric:
+    SET_SCAN CK_NUMERIC
 .good:
     xor     eax, eax
     ret
@@ -1012,6 +1134,34 @@ ha_asn1_chars:
     mov     r9d, [rdi + CS_LO]              ; the next one's range
     mov     r10d, [rdi + CS_HI]
 .utf8_octet:
+    ; at a character's start, an ASCII octet with 8 or more to go: the run passed 16 or 8 at a
+    ; time (one octet each, nothing pending, so the state is what the octet loop would leave)
+    test    r8d, r8d
+    jnz     .utf8_byte
+    cmp     rdx, 8
+    jb      .utf8_byte
+    cmp     byte [rsi], 0x80
+    jae     .utf8_byte
+    cmp     rdx, 16
+    jb      .utf8_eight
+    movdqu  xmm0, [rsi]
+    pmovmskb ecx, xmm0
+    test    ecx, ecx
+    jnz     .utf8_eight                     ; not all 16 ASCII: perhaps the first 8 are
+    add     rsi, 16
+    sub     rdx, 16
+    jnz     .utf8_octet
+    jmp     .utf8_done
+.utf8_eight:
+    mov     rcx, [rsi]
+    mov     r11, 0x8080808080808080
+    test    rcx, r11
+    jnz     .utf8_byte
+    add     rsi, 8
+    sub     rdx, 8
+    jnz     .utf8_octet
+    jmp     .utf8_done
+.utf8_byte:
     movzx   ecx, byte [rsi]
     inc     rsi
     test    r8d, r8d
@@ -1059,6 +1209,7 @@ ha_asn1_chars:
 .utf8_next:
     dec     rdx
     jnz     .utf8_octet
+.utf8_done:
     mov     [rdi + CS_NEED], r8d
     mov     [rdi + CS_LO], r9d
     mov     [rdi + CS_HI], r10d

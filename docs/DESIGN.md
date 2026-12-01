@@ -3658,6 +3658,22 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
           8.11 us (7.3x, 22x), a root 1.57 us (18x, 90x). Measured on the way: a SAN dNSName's
           30 ns were 24 ns of the ASN.1 reader's IA5 check, octet by octet - the next commit's
           work.
+        - **The reader's strings, 16 octets at a time** (the commit after 4b, `asn1/asn1.asm`'s
+          `ha_asn1_chars`): the single-octet sets - IA5String, VisibleString, NumericString,
+          PrintableString - decided by SSE2's signed compares per lane (an octet past 0x7F is
+          negative, outside every range; PrintableString's letters folded onto a-z by OR 0x20,
+          which lands nothing else there), whole vectors and then the string's last 16
+          overlapping, a string under 16 as two overlapping halves of 8 or 4, or its first,
+          middle and last octet under 4: no octet outside the string is read, so the guard-page
+          promise holds. SSE2 is every tier's baseline, so one version serves all. UTF-8 passes
+          its ASCII runs 16 or 8 octets at a time from a character's start (never while a
+          continuation is due). Tests: every set at every length 1-48 with every edge octet of
+          its ranges at every position (every value at the first, middle and last), 6,000
+          random UTF-8 strings against .NET's strict decoder under DER and as BER segments, a
+          character cut short by an ASCII run of every length; 12 mutations caught. A/B against
+          4b over 3 processes, 41 rounds: the leaf of 100 DNS names 1.33x (6.14 us), the TLS
+          leaf 1.05x, the intermediate CA 1.06x; name comparison 1.10-1.13x where values differ;
+          non-ASCII names unchanged.
    5. **PKCS#12.** RFC 7292's PFX: the authenticated safe, safe contents and bags; integrity by
       the legacy HMAC (App. B's KDF) or PBMAC1 (RFC 9879); PBES2 (PBKDF2 with AES-CBC) and the
       legacy 3DES and RC2 encryptions, decrypted; the key and chain handed to the configurations
