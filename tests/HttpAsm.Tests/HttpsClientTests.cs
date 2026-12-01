@@ -248,14 +248,16 @@ public sealed class HttpsClientTests
             Assert.Equal(-71, AsmClient.ConnectTls(spdy.Port, offersSpdy).Error);
         }
 
-        int closedPort;
-        using (var gone = new TcpListener(IPAddress.Loopback, 0))
+        // a port held bound but never listening: the kernel answers its SYN with a reset, and no other
+        // test's server can take it meanwhile - a port freed instead (a listener stopped) was taken
+        // once by a parallel test's server, which then reset the TLS client (-104: CI run
+        // 46742541095's coverage pass, 2026-12-01)
+        using (var held = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp))
         {
-            gone.Start();
-            closedPort = ((IPEndPoint)gone.LocalEndpoint).Port;
+            held.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+            int closedPort = ((IPEndPoint)held.LocalEndPoint!).Port;
+            Assert.Equal(-111, AsmClient.ConnectTls(closedPort, config).Error);   // -ECONNREFUSED
         }
-
-        Assert.Equal(-111, AsmClient.ConnectTls(closedPort, config).Error);   // -ECONNREFUSED
 
         Assert.True(Native.ClientTls(0) == null);
         Assert.Equal(0, Native.ClientSession(0, null, 0));
