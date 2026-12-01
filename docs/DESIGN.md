@@ -3345,6 +3345,26 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
      8410, 9525, 5958, 7468; RFC 7292 with 9579 and 9879; RFC 8018;
    - revocation and transparency: RFC 6960 with 8954 and 9654; RFC 6962 and 9162;
    - TLS 1.2: RFC 5246, 7627, 8422, 5288, 5289, 7905, 5746, 9325, 10015, 9155, 9851, 9852.
+
+   Pinned at M3 step 1 (2026-12-01; `specs/documents.json`, milestone M3), after the RFC
+   Editor's index (`rfc<n>.json`: updated_by, obsoleted_by) was read for each: of a document and
+   the one that obsoletes it, the newer is pinned - M2's rule, which pinned RFC 9846 and not
+   8446 - unless the older defines what is deployed. So RFC 9879 stands for 9579 (it obsoletes
+   it), RFC 9654 for 8954, and RFC 9919 (July 2026) for 5019, the OCSP profile CAs serve; RFC
+   9162 obsoletes 6962, but 6962's version-1 SCTs are what certificates carry and 9162 is
+   experimental, so both are pinned. "RFC 5280 with its updates" is RFC 6818, 9549 (for 8399),
+   9598 (for 8398), 9608 (noRevAvail), 9618 (the policy graph that replaces section 6.1's
+   tree), 9925 (unsigned certificates, February 2026) and 10007 (keyUsage in CRL validation,
+   June 2026). TLS 1.2 adds BCP 195's RFC 8996 (TLS 1.0 and 1.1 deprecated; it obsoletes the
+   fallback SCSV of RFC 7507 and updates 8422) and RFC 7685 (the padding extension, TLS 1.3's
+   too); RFC 2268 (RC2) joins for older .pfx files' cipher. Not pinned: RFC 6176, 7465 and 7568
+   (SSL 2.0, RC4 and SSL 3.0 prohibited: BCP 195's RFC 9325 restates each, and its rows prove
+   them), 8447 and 9847 (IANA registries), 5878 (experimental), 6961 (obsoleted by 8446). 31
+   documents, 1,113 rows; RFC 2268, 7905 and 9851 have no BCP 14 keyword (their content is
+   cited by the code that follows it). Open for steps 4 and 6: RFC 5280 7.1 compares
+   DirectoryStrings after RFC 4518's string preparation (Unicode 3.2's NFKC and RFC 3454's
+   case folding) - whether RFC 4518 and 3454, with Unicode 3.2's data, and X.680 (the string
+   types' alphabets) join is decided there.
 2. *Encodings* (the reader, BER's and DER's, the certificates' structure, PEM and PKCS#8 were
    brought forward to M2 step 3, done 2026-11-28):
    - ASN.1 DER: a strict reader and a writer;
@@ -3371,6 +3391,67 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
    - interop with Windows' SChannel (claude-desktops) and the rest;
    - fuzzing of the DER, X.509, PKCS#12, OCSP and CRL parsers;
    - differential verification against OpenSSL.
+6. *Steps* (2026-12-01; in this order, each with its tests, fuzzers where it parses, and the
+   coverage gate before its commit; the owner's standing order holds: every requirement tested
+   from every angle, security included, the CPU tiers with a complete constant-time fallback,
+   single-thread performance measured against the rivals):
+   1. **The registry** (done 2026-12-01): the 31 documents of item 1 pinned, fetched and
+      extracted (`specs/requirements.tsv`, 5,008 rows), so every test of M3 names its rows from
+      the start. The rows `specs/deferred-m2.tsv` defers to M3 (94 rules: TLS 1.2, validation,
+      selection, revocation, the writers) leave it as the steps prove them: a rule that no longer
+      defers a row fails M2's gate, so the file says what is still owed.
+   2. **The primitives M3 adds.** SHA-1 (PKCS#12's legacy KDF and MAC, OCSP's CertID, TLS 1.2's
+      ECDSA-SHA1 recognized and refused: RFC 9155) with the SHA extensions and a v1; HMAC-SHA-1;
+      AES-192 (PBES2's aes192-CBC-Pad, RFC 8018 B.2.5) and AES decryption at every key size
+      (AES-NI's AESDEC with the equivalent inverse cipher's keys; the bitsliced v1 through the
+      forward S-box between the inverse affine maps), CBC both ways with PKCS #7 padding; DES
+      and 3DES and RC2 (RFC 2268), decryption only, for older .pfx files; PBKDF2 (RFC 8018,
+      HMAC-SHA-1/256/384/512); TLS 1.2's PRF (RFC 5246 5, SHA-256 and SHA-384). Each against
+      NIST's and Wycheproof's vectors, with the CPU tiers and constant-time checks of M2's
+      primitives, and against OpenSSL in the benchmarks.
+   3. **The DER and PEM writers.** A builder that writes TLV with definite lengths into the
+      caller's buffer, DER's rules held (minimal INTEGERs, SET OF sorted: X.690 11.6, the times'
+      forms); PEM from DER (RFC 7468). Used by the OCSP requests of step 7 and by the tests'
+      certificate factory.
+   4. **X.509 whole.** Every extension of RFC 5280 4.2 read and checked for its syntax and
+      criticality (basicConstraints, keyUsage, extKeyUsage, subjectAltName and issuerAltName in
+      every GeneralName form - RFC 9549's and 9598's internationalized names included -
+      nameConstraints, certificatePolicies, policyMappings, policyConstraints,
+      inhibitAnyPolicy, the key identifiers, cRLDistributionPoints, authorityInfoAccess, the
+      SCT list, noRevAvail: RFC 9608), RFC 9925's unsigned certificates, names and their
+      comparison (7.1), and CRLs (5: the list, its entries, its and their extensions). A fuzzer
+      per parser.
+   5. **PKCS#12.** RFC 7292's PFX: the authenticated safe, safe contents and bags; integrity by
+      the legacy HMAC (App. B's KDF) or PBMAC1 (RFC 9879); PBES2 (PBKDF2 with AES-CBC) and the
+      legacy 3DES and RC2 encryptions, decrypted; the key and chain handed to the configurations
+      as PEM's are. Against .pfx files of OpenSSL, .NET and Windows (each era's defaults).
+   6. **Validation.** RFC 5280 6's path validation (signatures under every scheme the engine
+      verifies, validity, basicConstraints and pathLen, keyUsage, name constraints in every
+      form, policies by RFC 9618's graph with mappings and inhibits, extKeyUsage), path building
+      from what the peer sent and the trust anchors (AKI/SKI and names, several candidates,
+      loops refused), RFC 9525's service identity (DNS-IDs with its wildcard rule, IP-IDs; no
+      CN), and the trust store (PEM bundles, the system's: /etc/ssl/certs and its kin). The
+      engines validate when the caller asks (a configuration's trust store): the caller's
+      decision of M2 becomes the library's.
+   7. **Revocation.** OCSP (RFC 6960: the response read and verified - the responder's
+      authority, CA or delegated, its freshness, a nonce: RFC 9654; RFC 9919's profile), stapled
+      or fetched; CRLs, supplied or fetched (their scope, freshness, delta CRLs; RFC 10007's
+      keyUsage); the fetching through our own client (CRL distribution points, OCSP, AIA's
+      caIssuers for a missing intermediate) behind a cache and a policy (soft or hard failure).
+   8. **Certificate Transparency.** SCTs from the certificate, the TLS extension and OCSP
+      (RFC 6962; RFC 9162's version 2 read), their signatures checked against a supplied log
+      list, and a policy (how many, from which logs, by the certificate's lifetime).
+   9. **TLS 1.2.** Server and client on the same engine (RFC 5246 with 7627's extended master
+      secret required, 8422's ECDHE - X25519, X448, P-256, P-384, P-521 - and AEAD suites alone:
+      5288, 5289, 7905; 5746's renegotiation_info and no renegotiation; 9325's recommendations,
+      8996's floor, 9155's hashes, 10015's deprecations, 7685's padding); TLS 1.3 preferred,
+      downgrade protection (RFC 9846's sentinel in the random); resumption by tickets and by
+      session id; OCSP stapling and SCTs; RFC 9113 9.2's rules for HTTP/2 over it.
+   10. **Proof.** The registry gate for M3's documents; x509-limbo (validation) and Wycheproof
+      (the new primitives); BoGo's and tlsfuzzer's TLS 1.2 tests; interop - Windows' SChannel on
+      claude-desktops, and the M2 peers over TLS 1.2; a fuzzing campaign over the DER, X.509,
+      PKCS#12, OCSP and CRL parsers; validation differential against OpenSSL (`openssl verify`
+      on the same chains, every verdict difference triaged).
 
 **After M3, in order:**
 - **M4:** QUIC + HTTP/3 + QPACK (RFC 9000, 9001, 9002, 9114, 9204), and server push, built
