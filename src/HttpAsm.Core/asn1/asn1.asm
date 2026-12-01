@@ -1407,21 +1407,16 @@ ha_asn1_time:
     setz    cl
     jmp     .month
 .gregorian:
-    TWO_DIGITS eax, rsi
-    TWO_DIGITS r10d, rsi + 2
-    imul    eax, eax, 100
-    add     eax, r10d                       ; YYYY
-    test    eax, 3                          ; divisible by 4, and not by 100 unless by 400
-    jnz     .month
-    xor     edx, edx
-    mov     r10d, 100
-    div     r10d
-    test    edx, edx
-    jnz     .leap
-    test    eax, 3
-    jnz     .month
-.leap:
-    mov     ecx, 1
+    ; leap: divisible by 4, and not by 100 unless by 400 - decided from the year's two digit
+    ; pairs, with no division: YYYY = 100 CC + YY, and 4 divides 100, so a year whose YY is not 00
+    ; is leap when 4 divides YY; a century (YY 00, 100 CC) is leap when 400 divides it, when 4
+    ; divides CC. The pair that decides is tested for its two low bits.
+    TWO_DIGITS eax, rsi                     ; CC
+    TWO_DIGITS r10d, rsi + 2                ; YY
+    test    r10d, r10d
+    cmovz   r10d, eax                       ; a century: CC decides
+    test    r10d, 3
+    setz    cl
 .month:
     mov     r10d, ecx
     TWO_DIGITS eax, r9

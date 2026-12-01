@@ -1073,6 +1073,33 @@ public sealed unsafe class Asn1Tests(ITestOutputHelper output)
     }
 
     /// <summary>
+    /// February's 29th is a day exactly in the leap years, for every year either time type can
+    /// write: a GeneralizedTime's 0000 to 9999 by the Gregorian rule (divisible by 4, not by 100
+    /// unless by 400 - the reader decides it from the year's two digit pairs, CC deciding a century
+    /// and YY any other year, with no division), and a UTCTime's YY 00-99 as RFC 5280 reads them,
+    /// 1950-2049 (leap when 4 divides YY: 2000 is the one century). February's 28th and March's 1st
+    /// read in every year, so a refusal is the 29th's alone. Year 0 is leap (divisible by 400).
+    /// </summary>
+    [Fact]
+    [Requirement("X690-11.7.1", "X690-11.8.1")]
+    public void TakesFebruaryTheTwentyNinthInLeapYearsOnly()
+    {
+        Platform.RequireLinuxX64();
+        for (int year = 0; year <= 9999; year++)
+        {
+            bool leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+            Assert.True(Reads(Tlv(0x18, Encoding.ASCII.GetBytes($"{year:D4}0229000000Z")), Asn1.Der) == leap, $"{year:D4}-02-29");
+            Assert.True(Reads(Tlv(0x18, Encoding.ASCII.GetBytes($"{year:D4}0228235959Z")), Asn1.Der), $"{year:D4}-02-28");
+            Assert.True(Reads(Tlv(0x18, Encoding.ASCII.GetBytes($"{year:D4}0301000000Z")), Asn1.Der), $"{year:D4}-03-01");
+        }
+
+        for (int yy = 0; yy <= 99; yy++)
+        {
+            Assert.True(Reads(Tlv(0x17, Encoding.ASCII.GetBytes($"{yy:D2}0229000000Z")), Asn1.Der) == (yy % 4 == 0), $"UTCTime {yy:D2}-02-29");
+        }
+    }
+
+    /// <summary>
     /// The times under BER (8.25 with X.680's forms): UTCTime without its seconds or with a
     /// differential; GeneralizedTime with the minute and second optional, a fraction of any unit
     /// written with "." or ",", local time (no suffix), Z, or a differential of hours with or

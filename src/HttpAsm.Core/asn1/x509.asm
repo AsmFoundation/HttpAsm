@@ -603,25 +603,26 @@ ha_x509_time:
     imul    rcx, rax, 365                   ; (signed: years before 1970 give negative days)
     movsxd  rcx, ecx
     ; leap days in [1970, year): floor((y-1)/4) - floor((y-1)/100) + floor((y-1)/400) - 477
-    ; (477 = those before 1970); the floors of a positive y - 1 (y >= 1, y = 0 gives -1)
+    ; (477 = those before 1970). No division (two idiv and a div cost ~80 cycles a time, and a
+    ; CRL reads two times an entry): for x = y - 1 in [-1, 9998] (a year 0000-9999),
+    ; (x * 5243) >> 19 is floor(x / 100) and (x * 5243) >> 21 floor(x / 400). 5243 / 2^19 is
+    ; 1/100 + 12 / (100 * 2^19) and 5243 / 2^21 is 1/400 + 48 / (400 * 2^21), so for x >= 0 the
+    ; products overshoot x / 100 by 0.0023 and x / 400 by 0.0006 at most, less than the 0.01 and
+    ; 0.0025 a quotient's fraction leaves below the next integer: the floors are exact (and
+    ; CrlTests.ReadsTheDatesOfEveryYear holds all 10,000 years to .NET's calendar). Arithmetic shifts floor
+    ; x = -1 (year 0) to -1 thrice; the division this replaced truncated /100 and /400 to 0
+    ; there, and -(-1) + (-1) equals -(0) + 0: year 0 keeps its days.
     lea     eax, [r8 - 1]
     movsxd  rax, eax
     mov     r11, rax
-    sar     r11, 2                          ; floor((y-1)/4) for y - 1 >= -1
-    add     rcx, r11
-    mov     rax, r11                        ; (y-1) / 100 and / 400 by division (y - 1 >= -1)
-    lea     eax, [r8 - 1]
-    movsxd  rax, eax
-    cqo
-    mov     r11, 100
-    idiv    r11
-    sub     rcx, rax
-    lea     eax, [r8 - 1]
-    movsxd  rax, eax
-    cqo
-    mov     r11, 400
-    idiv    r11
-    add     rcx, rax
+    sar     r11, 2
+    add     rcx, r11                        ; + floor((y-1)/4)
+    imul    rax, rax, 5243
+    mov     r11, rax
+    sar     r11, 19
+    sub     rcx, r11                        ; - floor((y-1)/100)
+    sar     rax, 21
+    add     rcx, rax                        ; + floor((y-1)/400)
     sub     rcx, 477
     ; the months before this one, and February's 29th of this year once past it
     lea     rax, [rel xo_days]
@@ -632,13 +633,13 @@ ha_x509_time:
     mov     eax, r8d                        ; this year leap: divisible by 4, not 100 unless 400
     test    eax, 3
     jnz     .day
-    xor     edx, edx
-    mov     r11d, 100
-    div     r11d
-    test    edx, edx
-    jnz     .leap
-    test    eax, 3
-    jnz     .day
+    imul    edx, eax, 5243
+    shr     edx, 19                         ; y / 100 (the same reciprocal: y <= 9999)
+    imul    r11d, edx, 100
+    cmp     r11d, eax
+    jne     .leap                           ; not a century: a multiple of 4 is leap
+    test    edx, 3
+    jnz     .day                            ; a century leap only as a multiple of 400
 .leap:
     inc     rcx
 .day:

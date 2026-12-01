@@ -114,10 +114,16 @@ cr_entry:
     mov     rbx, rdi                        ; the entry
     mov     r12, rsi
     mov     r13, rdx
-    mov     rdi, rbx                        ; written whole first
-    mov     ecx, httpasm_crl_entry_size / 8
-    xor     eax, eax
-    rep     stosq
+    ; written whole first, so a refused entry leaves no field of an earlier one behind: five
+    ; stores, not rep stosq (whose microcoded start costs ~30 cycles, paid twice an entry when a
+    ; CRL is read and then walked); the assertion keeps the stores covering the struct exactly
+    times -(httpasm_crl_entry_size != 72) db 0
+    pxor    xmm0, xmm0
+    movdqu  [rbx], xmm0
+    movdqu  [rbx + 16], xmm0
+    movdqu  [rbx + 32], xmm0
+    movdqu  [rbx + 48], xmm0
+    mov     qword [rbx + 64], 0
     mov     qword [rbp + CE_HAS], 0
     CR_READ [rbp + CE_E1], r12, r13
     cmp     dword [rbp + CE_E1 + httpasm_asn1.tag], HTTPASM_ASN1_SEQUENCE

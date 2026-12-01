@@ -228,6 +228,23 @@ LIB_B=/path/to/before ROUNDS=5 benchmarks/tls.sh 10   # the A/B: the tree agains
 
 ## Results
 
+**2026-12-01: a CRL entry's cost, no division left.** `bench.sh ab 123f5df8` (step 4c) over 3
+processes, 41 rounds each, every verdict given by all three: the time code's three hardware
+divisions (two idiv for the leap days before a year, a div for this year's) became reciprocal
+multiplications, exact over years 0000-9999; the reader's February-29th check decides a
+GeneralizedTime's leap year from its digit pairs with no division; the entry struct is zeroed by
+five stores instead of `rep stosq` (its microcoded start ~30 cycles, twice an entry).
+
+| Case | before (4c) | after | speedup, best tier | v1 | OpenSSL 3.5.9 |
+|---|---:|---:|---:|---:|---:|
+| crl_lookup/1,000 entries | 213 us | 190.5 us | 1.110x, 1.131x, 1.119x | 1.111x-1.129x | 1.04 ms (5.4x) |
+| crl_lookup/100,000 entries | 21.6 ms | 19.5 ms | 1.111x, 1.112x, 1.107x | 1.109x-1.113x | 191 ms (9.8x) |
+
+certificate_extensions/* (two times a certificate): no difference (0.98x-1.03x, noise in every
+process). About 865 cycles an entry now (195 ns), still each entry read twice and every element
+through the general reader: an entry-shaped fast path, and the lookup by serial, are step 7's
+(revocation), where the lookup is the hot path.
+
 **2026-12-01: CRLs (M3 step 4c).** `rivals/crl_lookup/*` (new), 41 rounds: a CRL from its octets
 to the answer for one serial - the last entry's, so ours walks the whole list (its worst case).
 OpenSSL: `d2i_X509_CRL` (every entry decoded into a stack), `X509_CRL_get0_by_serial` (the first

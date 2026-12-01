@@ -3,6 +3,7 @@ using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using System.Text;
 using Ext = HttpAsm.Tests.CertificateFactory.Extension;
 
 namespace HttpAsm.Tests;
@@ -410,6 +411,83 @@ public sealed unsafe class CrlTests
     }
 
     /// <summary>
+    /// httpasm_crl_next writes every field of the entry it is given, whatever the struct held: a
+    /// struct filled with 0xA5 before each call (a caller reusing one struct across CRLs, or never
+    /// clearing it) comes back with exactly the entry's own fields - absent dates, reason and
+    /// counts zero, the certificate issuer the entry's own, the carried one, or NULL. A field the
+    /// entry does not set and the library left alone would keep the junk (and a stale issuer
+    /// pointer would read as the entry's own: carried into every entry after it). Walks a direct
+    /// CRL whose entries alternate between none and all of the extensions, and an indirect CRL
+    /// whose first entry has no issuer (NULL: the CRL's own) before one names one.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC5280-5.3.3-p4#1", "RFC5280-5.3.3-p5")]
+    public void FillsEveryFieldOfTheEntryWhateverTheStructHeld()
+    {
+        Platform.RequireLinuxX64();
+        DateTimeOffset when = new(2026, 8, 1, 0, 0, 0, TimeSpan.Zero);
+        DateTimeOffset invalid = new(2026, 7, 1, 0, 0, 0, TimeSpan.Zero);
+        byte[] issuerA = Der(w => { w.PushSequence(); DirectoryName(w, CertificateFactory.Name("CN=Issuer A")); w.PopSequence(); });
+        Ext[] all = [new(Reason, false, [0x0A, 0x01, 0x01]), new(Invalidity, false, Der(w => w.WriteGeneralizedTime(invalid))), new("1.2.3.4", true, [0x05, 0x00])];
+        CrlEntrySpec[] direct = [new([0x01], when), new([0x02], when, all), new([0x03], when), new([0x04], when, all), new([0x05], when)];
+        CrlEntrySpec[] indirect = [new([0x01], when), new([0x02], when, [new(CertificateIssuer, true, issuerA)]), new([0x03], when)];
+        Ext indirectScope = new(Idp, true, [0x30, 0x03, 0x84, 0x01, 0xFF]);
+
+        // every entry walked into a struct of 0xA5 octets
+        List<CrlEntry> WalkFromJunk(byte[] der)
+        {
+            byte[] kept = Keep(der);
+            var walked = new List<CrlEntry>();
+            fixed (byte* p = kept)
+            {
+                Crl crl;
+                Assert.Equal(0, Native.CrlRead(&crl, p, (nuint)kept.Length));
+                CrlCursor cursor;
+                Native.CrlCursorInit(&cursor, &crl);
+                while (true)
+                {
+                    CrlEntry entry;
+                    new Span<byte>(&entry, sizeof(CrlEntry)).Fill(0xA5);
+                    int n = Native.CrlNext(&cursor, &entry);
+                    Assert.True(n is 0 or 1, $"crl_next answered {n}");
+                    if (n == 0)
+                    {
+                        return walked;
+                    }
+
+                    walked.Add(entry);
+                }
+            }
+        }
+
+        List<CrlEntry> read = WalkFromJunk(CrlFactory.Make(new CrlShape { Entries = direct }));
+        Assert.Equal(5, read.Count);
+        for (int i = 0; i < read.Count; i++)
+        {
+            CrlEntry e = read[i];
+            bool full = i % 2 == 1;
+            Assert.Equal(direct[i].Serial, Bytes(e.Serial, e.SerialLength));
+            Assert.True(e.CertificateIssuer == null && e.CertificateIssuerLength == 0, $"entry {i}: an issuer in a direct CRL");
+            Assert.Equal(when.ToUnixTimeSeconds(), e.RevocationDate);
+            Assert.Equal(full ? invalid.ToUnixTimeSeconds() : 0, e.InvalidityDate);
+            Assert.Equal(full ? 1u : 0u, e.Reason);
+            Assert.Equal(full ? EntryReason | EntryInvalidity : 0u, e.Present);
+            Assert.Equal(0u, e.Critical);
+            Assert.Equal(full ? 1u : 0u, e.Unknown);
+            Assert.Equal(full ? 1u : 0u, e.UnknownCritical);
+            Assert.Equal(0u, e.Reserved);
+        }
+
+        read = WalkFromJunk(CrlFactory.Make(new CrlShape { Entries = indirect, Extensions = [indirectScope] }));
+        Assert.Equal(3, read.Count);
+        Assert.True(read[0].CertificateIssuer == null && read[0].CertificateIssuerLength == 0, "the first entry: the CRL's issuer (NULL)");
+        Assert.Equal(issuerA[2..], Bytes(read[1].CertificateIssuer, read[1].CertificateIssuerLength));
+        Assert.Equal(issuerA[2..], Bytes(read[2].CertificateIssuer, read[2].CertificateIssuerLength));
+        Assert.Equal([0u, EntryIssuer, 0u], read.Select(e => e.Present));
+        Assert.Equal([0L, 0L, 0L], read.Select(e => e.InvalidityDate));
+    }
+
+    /// <summary>
     /// A large CRL - 20,000 entries, every tenth with a reason - reads whole and walks to every
     /// entry in order, each serial the one written; httpasm_crl_extensions takes a CRL struct no
     /// reader filled as untrusted (its extensions field malformed: refused).
@@ -454,6 +532,66 @@ public sealed unsafe class CrlTests
                 X509CrlExtensions x;
                 Assert.True(Native.CrlExtensions(&x, &c) == -1, Convert.ToHexString(field));
             }
+        }
+    }
+
+    /// <summary>
+    /// Every year the profile's times can name, 0000 to 9999, read to the second as .NET's
+    /// proleptic Gregorian calendar counts it - the proof of the time code's reciprocal
+    /// multiplications (asn1/x509.asm: floor((y-1)/100) as (x * 5243) &gt;&gt; 19, floor((y-1)/400) as
+    /// &gt;&gt; 21, this year's century by the same reciprocal), exact over the whole domain or wrong here.
+    /// Each year gives January's 1st (the leap days of the years before), March's 1st (this year's
+    /// February 29th counted or not), December's 31st at 23:59:59, and February's 29th at noon in
+    /// leap years; every date is an entry's invalidityDate (a GeneralizedTime in any year), and from
+    /// 1950 its revocationDate too (UTCTime through 2049, GeneralizedTime after: both of
+    /// ha_x509_time's paths). Year 0, which .NET cannot hold, is year 400's date less one 400-year
+    /// cycle (146,097 days: both years leap, the cycle repeats the calendar exactly).
+    /// </summary>
+    [Fact]
+    [Requirement("RFC5280-5.1.2.6-p1#2", "RFC5280-5.3.2-p2#1", "RFC5280-4.1.2.5.1-p3", "RFC5280-4.1.2.5.1-p4")]
+    public void ReadsTheDatesOfEveryYear()
+    {
+        Platform.RequireLinuxX64();
+        DateTimeOffset fixedDate = new(2025, 12, 1, 0, 0, 0, TimeSpan.Zero);
+        var entries = new List<CrlEntrySpec>(32500);
+        var expected = new List<(long Invalidity, long Revoked, string Date)>(32500);
+        for (int year = 0; year <= 9999; year++)
+        {
+            bool leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+            (int Month, int Day, int Hour, int Minute, int Second)[] dates = leap
+                ? [(1, 1, 0, 0, 0), (2, 29, 12, 0, 0), (3, 1, 0, 0, 0), (12, 31, 23, 59, 59)]
+                : [(1, 1, 0, 0, 0), (3, 1, 0, 0, 0), (12, 31, 23, 59, 59)];
+            foreach ((int month, int day, int hour, int minute, int second) in dates)
+            {
+                // .NET's DateTimeOffset starts at year 1: year 0 is year 400 a cycle earlier
+                DateTimeOffset date = new(year == 0 ? 400 : year, month, day, hour, minute, second, TimeSpan.Zero);
+                long seconds = date.ToUnixTimeSeconds() - (year == 0 ? 146097L * 86400 : 0);
+                string text = $"{year:D4}{month:D2}{day:D2}{hour:D2}{minute:D2}{second:D2}Z";
+
+                // the serial numbers the entries in order (DER's fewest octets, positive)
+                byte[] serial = BitConverter.GetBytes(entries.Count + 1).Reverse().SkipWhile(b => b == 0).ToArray();
+                if ((serial[0] & 0x80) != 0)
+                {
+                    serial = [0x00, .. serial];
+                }
+
+                byte[] generalized = [0x18, 0x0F, .. Encoding.ASCII.GetBytes(text)];
+                DateTimeOffset revoked = year >= 1950 ? date : fixedDate;
+                entries.Add(new(serial, revoked, [new(Invalidity, false, generalized)]));
+                expected.Add((seconds, revoked.ToUnixTimeSeconds(), text));
+            }
+        }
+
+        (int r, Crl crl, _, List<CrlEntry> read) = ReadAll(CrlFactory.Make(new CrlShape { Entries = entries }));
+        Assert.Equal(0, r);
+        Assert.Equal((ulong)entries.Count, crl.Entries);
+        Assert.Equal(entries.Count, read.Count);
+        for (int i = 0; i < read.Count; i++)
+        {
+            // one message names the date, so a failure says which year the code got wrong
+            Assert.True(
+                read[i].Present == EntryInvalidity && read[i].InvalidityDate == expected[i].Invalidity && read[i].RevocationDate == expected[i].Revoked,
+                $"{expected[i].Date}: invalidity {read[i].InvalidityDate} (expected {expected[i].Invalidity}), revocation {read[i].RevocationDate} (expected {expected[i].Revoked})");
         }
     }
 

@@ -3715,6 +3715,26 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
           `X509_CRL_get0_by_serial`, which sorts on its first lookup; ours reads the whole CRL and
           walks to the last entry, its worst case), 41 rounds: 1,000 entries 212 us (4.8x OpenSSL
           3.5.9, 5.0x 3.0.13), 100,000 entries 21.4 ms (8.4x, 8.5x).
+        - **No division left** (the commit after 4c): `ha_x509_time`'s leap days before a year,
+          floor((y-1)/4) - floor((y-1)/100) + floor((y-1)/400), and this year's century test take
+          reciprocal multiplications - (x * 5243) >> 19 and >> 21, exact for x = y - 1 in [-1,
+          9998] (5243 / 2^19 overshoots 1/100 by 12 / (100 * 2^19): at most 0.0023 on x / 100,
+          under the 0.01 a quotient's fraction leaves; year 0's floors of -1 give the days the
+          truncating division gave) - where two idiv and a div stood, two times an entry; the
+          reader's February-29th check decides a GeneralizedTime's leap year from its digit pairs
+          (YY when not 00, else CC: 4 divides 100), no division, no branch; `cr_entry` zeroes its
+          struct with five stores (an assembly-time assertion holds them to its 72 octets) rather
+          than `rep stosq`'s microcoded start. `CrlTests.ReadsTheDatesOfEveryYear` reads every
+          year 0000-9999 to the second against .NET's calendar (January's 1st, March's 1st,
+          December's 31st, February's 29th in leap years: 32,425 entries, both Time types), and
+          `Asn1Tests.TakesFebruaryTheTwentyNinthInLeapYearsOnly` the reader's leap rule for every
+          year; 12 mutations caught - two only once `CrlTests.FillsEveryFieldOfTheEntryWhateverTheStructHeld`
+          existed (the entry's dates, and its certificate issuer, left unzeroed: no test had
+          handed `httpasm_crl_next` a struct of junk, which a stale issuer pointer then reads as
+          the entry's own). `bench.sh ab 123f5df8`, 3 processes: 1.11x at 1,000 and at
+          100,000 entries (190.5 us and 19.5 ms: 5.4x and 9.8x OpenSSL 3.5.9); certificates
+          unchanged. Still each entry read twice through the general reader (about 865 cycles an
+          entry): an entry-shaped fast path and the lookup by serial are step 7's.
    5. **PKCS#12.** RFC 7292's PFX: the authenticated safe, safe contents and bags; integrity by
       the legacy HMAC (App. B's KDF) or PBMAC1 (RFC 9879); PBES2 (PBKDF2 with AES-CBC) and the
       legacy 3DES and RC2 encryptions, decrypted; the key and chain handed to the configurations
