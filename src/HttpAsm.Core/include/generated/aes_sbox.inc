@@ -204,3 +204,79 @@ HA_AES_SBOX_SPILLS equ 13
     movdqa  xmm6, xmm12                     ; output bit 6 = s1
     movdqa  xmm7, xmm14                     ; output bit 7 = s0
 %endmacro
+
+; HA_AES_INV_SBOX_SSE2 spill: the inverse S-box (FIPS 197 5.3.2) in place on xmm0-xmm7, for the
+; decryption: L, the S-box above, L again, L(v) = M^-1 v + 0x05 the inverse affine map
+; (specs/circuits.cs InverseSbox has the algebra). Proven on all 256 inputs, the S-box's
+; instructions included. Uses what HA_AES_SBOX_SSE2 uses. Constant time, as it is.
+%macro HA_AES_INV_SBOX_SSE2 1
+    movdqa  xmm8, xmm2                      ; L before: bit 0 = b2 ^ b5 ^ b7
+    pxor    xmm8, xmm5                      ; L before: bit 0 = b2 ^ b5 ^ b7
+    pxor    xmm8, xmm7                      ; L before: bit 0 = b2 ^ b5 ^ b7
+    pxor    xmm8, [rel ha_aes_ones]         ; L before: bit 0 ^ 1 (the constant 0x05)
+    movdqa  xmm9, xmm3                      ; L before: bit 1 = b3 ^ b6 ^ b0
+    pxor    xmm9, xmm6                      ; L before: bit 1 = b3 ^ b6 ^ b0
+    pxor    xmm9, xmm0                      ; L before: bit 1 = b3 ^ b6 ^ b0
+    movdqa  xmm10, xmm4                     ; L before: bit 2 = b4 ^ b7 ^ b1
+    pxor    xmm10, xmm7                     ; L before: bit 2 = b4 ^ b7 ^ b1
+    pxor    xmm10, xmm1                     ; L before: bit 2 = b4 ^ b7 ^ b1
+    pxor    xmm10, [rel ha_aes_ones]        ; L before: bit 2 ^ 1 (the constant 0x05)
+    movdqa  xmm11, xmm5                     ; L before: bit 3 = b5 ^ b0 ^ b2
+    pxor    xmm11, xmm0                     ; L before: bit 3 = b5 ^ b0 ^ b2
+    pxor    xmm11, xmm2                     ; L before: bit 3 = b5 ^ b0 ^ b2
+    movdqa  xmm12, xmm6                     ; L before: bit 4 = b6 ^ b1 ^ b3
+    pxor    xmm12, xmm1                     ; L before: bit 4 = b6 ^ b1 ^ b3
+    pxor    xmm12, xmm3                     ; L before: bit 4 = b6 ^ b1 ^ b3
+    movdqa  xmm13, xmm7                     ; L before: bit 5 = b7 ^ b2 ^ b4
+    pxor    xmm13, xmm2                     ; L before: bit 5 = b7 ^ b2 ^ b4
+    pxor    xmm13, xmm4                     ; L before: bit 5 = b7 ^ b2 ^ b4
+    movdqa  xmm14, xmm0                     ; L before: bit 6 = b0 ^ b3 ^ b5
+    pxor    xmm14, xmm3                     ; L before: bit 6 = b0 ^ b3 ^ b5
+    pxor    xmm14, xmm5                     ; L before: bit 6 = b0 ^ b3 ^ b5
+    movdqa  xmm15, xmm1                     ; L before: bit 7 = b1 ^ b4 ^ b6
+    pxor    xmm15, xmm4                     ; L before: bit 7 = b1 ^ b4 ^ b6
+    pxor    xmm15, xmm6                     ; L before: bit 7 = b1 ^ b4 ^ b6
+    movdqa  xmm0, xmm8                      ; L before: bit 0 back
+    movdqa  xmm1, xmm9                      ; L before: bit 1 back
+    movdqa  xmm2, xmm10                     ; L before: bit 2 back
+    movdqa  xmm3, xmm11                     ; L before: bit 3 back
+    movdqa  xmm4, xmm12                     ; L before: bit 4 back
+    movdqa  xmm5, xmm13                     ; L before: bit 5 back
+    movdqa  xmm6, xmm14                     ; L before: bit 6 back
+    movdqa  xmm7, xmm15                     ; L before: bit 7 back
+    HA_AES_SBOX_SSE2 %1
+    movdqa  xmm8, xmm2                      ; L after: bit 0 = b2 ^ b5 ^ b7
+    pxor    xmm8, xmm5                      ; L after: bit 0 = b2 ^ b5 ^ b7
+    pxor    xmm8, xmm7                      ; L after: bit 0 = b2 ^ b5 ^ b7
+    pxor    xmm8, [rel ha_aes_ones]         ; L after: bit 0 ^ 1 (the constant 0x05)
+    movdqa  xmm9, xmm3                      ; L after: bit 1 = b3 ^ b6 ^ b0
+    pxor    xmm9, xmm6                      ; L after: bit 1 = b3 ^ b6 ^ b0
+    pxor    xmm9, xmm0                      ; L after: bit 1 = b3 ^ b6 ^ b0
+    movdqa  xmm10, xmm4                     ; L after: bit 2 = b4 ^ b7 ^ b1
+    pxor    xmm10, xmm7                     ; L after: bit 2 = b4 ^ b7 ^ b1
+    pxor    xmm10, xmm1                     ; L after: bit 2 = b4 ^ b7 ^ b1
+    pxor    xmm10, [rel ha_aes_ones]        ; L after: bit 2 ^ 1 (the constant 0x05)
+    movdqa  xmm11, xmm5                     ; L after: bit 3 = b5 ^ b0 ^ b2
+    pxor    xmm11, xmm0                     ; L after: bit 3 = b5 ^ b0 ^ b2
+    pxor    xmm11, xmm2                     ; L after: bit 3 = b5 ^ b0 ^ b2
+    movdqa  xmm12, xmm6                     ; L after: bit 4 = b6 ^ b1 ^ b3
+    pxor    xmm12, xmm1                     ; L after: bit 4 = b6 ^ b1 ^ b3
+    pxor    xmm12, xmm3                     ; L after: bit 4 = b6 ^ b1 ^ b3
+    movdqa  xmm13, xmm7                     ; L after: bit 5 = b7 ^ b2 ^ b4
+    pxor    xmm13, xmm2                     ; L after: bit 5 = b7 ^ b2 ^ b4
+    pxor    xmm13, xmm4                     ; L after: bit 5 = b7 ^ b2 ^ b4
+    movdqa  xmm14, xmm0                     ; L after: bit 6 = b0 ^ b3 ^ b5
+    pxor    xmm14, xmm3                     ; L after: bit 6 = b0 ^ b3 ^ b5
+    pxor    xmm14, xmm5                     ; L after: bit 6 = b0 ^ b3 ^ b5
+    movdqa  xmm15, xmm1                     ; L after: bit 7 = b1 ^ b4 ^ b6
+    pxor    xmm15, xmm4                     ; L after: bit 7 = b1 ^ b4 ^ b6
+    pxor    xmm15, xmm6                     ; L after: bit 7 = b1 ^ b4 ^ b6
+    movdqa  xmm0, xmm8                      ; L after: bit 0 back
+    movdqa  xmm1, xmm9                      ; L after: bit 1 back
+    movdqa  xmm2, xmm10                     ; L after: bit 2 back
+    movdqa  xmm3, xmm11                     ; L after: bit 3 back
+    movdqa  xmm4, xmm12                     ; L after: bit 4 back
+    movdqa  xmm5, xmm13                     ; L after: bit 5 back
+    movdqa  xmm6, xmm14                     ; L after: bit 6 back
+    movdqa  xmm7, xmm15                     ; L after: bit 7 back
+%endmacro

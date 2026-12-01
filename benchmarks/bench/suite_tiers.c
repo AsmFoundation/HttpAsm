@@ -91,6 +91,29 @@ static void add_sha256(void)
     }
 }
 
+/* add_sha1: the tiers cases of httpasm_sha1 (M3 step 2) on 64 octets, 1 KiB and 16 KiB of
+ * bench_sha_input: the scalar compression (v1) against the SHA extensions' (v2 and up, where the
+ * CPU has them), as SHA-256's - the SHA version kept only when it is the faster (cpu.inc's
+ * rule). */
+static void add_sha1(void)
+{
+    static const size_t lengths[] = { 64, 1024, 16384 };
+    static const char *const labels[] = { "64 octets", "1 KiB", "16 KiB" };
+    for (size_t i = 0; i < sizeof lengths / sizeof lengths[0]; i++) {
+        bench_case c;
+        memset(&c, 0, sizeof c);
+        c.suite = "tiers";
+        c.name = "sha1";
+        c.input = labels[i];
+        c.data = bench_sha_input();
+        c.length = lengths[i];
+        c.octets = lengths[i];
+        c.ours = bench_sha1;
+        c.tiers = BENCH_TIERS_ALL;
+        bench_add(&c);
+    }
+}
+
 /* add_sha512: the tiers cases of httpasm_sha512 on 64 octets (one compression: the message and
  * its padding fit one 128-octet block), 1 KiB and 16 KiB of bench_sha_input: the scalar
  * compression (v1) against the vector-scheduled one, where the CPU has the instructions. */
@@ -419,6 +442,7 @@ void bench_suite_tiers(void)
     add_h1_response();
     add_hpack_decode();
     add_sha256();
+    add_sha1();
     add_sha512();
     add_sha3();
     add_hkdf_expand();

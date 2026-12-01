@@ -83,6 +83,21 @@ extern httpasm_sha256_final
 extern httpasm_sha256
 extern ha_sha512_blocks     ; SHA-512's (and SHA-384's) compression: state rdi (8 qwords), rdx
                             ; 128-octet blocks at rsi; keeps rdi, rbx, rbp, r12-r15 (crypto/sha512.asm)
+extern ha_sha1_blocks       ; SHA-1's compression (M3): state rdi (5 dwords), rdx 64-octet blocks
+                            ; at rsi; keeps rdi, rbx, rbp, r12-r15 (crypto/sha1.asm)
+extern httpasm_sha1_init    ; the C ABI's SHA-1 (crypto/sha1.asm), for HMAC-SHA-1 and HKDF over
+extern httpasm_sha1_update  ; it (crypto/hmac.asm), PBKDF2 and PKCS #12's key derivation: never a
+extern httpasm_sha1_final   ; signature's hash the library trusts (RFC 9155)
+extern httpasm_sha1
+extern httpasm_sha224_init  ; the truncated SHA-2s (crypto/sha256.asm, crypto/sha512.asm; M3), for
+extern httpasm_sha224_final ; their HMACs (crypto/hmac.asm): PBKDF2's other PRFs
+extern httpasm_sha224
+extern httpasm_sha512_224_init
+extern httpasm_sha512_224_final
+extern httpasm_sha512_224
+extern httpasm_sha512_256_init
+extern httpasm_sha512_256_final
+extern httpasm_sha512_256
 extern ha_aes_ct_encrypt8   ; v1 AES of eight blocks: keys rdi (expanded), esi rounds, rdx in, rcx
                             ; out (crypto/aes.asm); keeps rdi, rsi, rdx, rcx, rbx, rbp, r12-r15
 extern ha_aes_ct_expand     ; v1's round keys from key rdi to rsi ((rounds + 1) * 128 octets)

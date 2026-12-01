@@ -1,8 +1,11 @@
 ; =============================================================================
-; crypto/aes.asm - AES-128 and AES-256 encryption (FIPS 197): the key schedule (5.2), the
-; cipher (5.1) one block at a time for the C ABI (httpasm_aes_init, httpasm_aes_encrypt_block)
-; and eight blocks at a time for the modes built on it (crypto/gcm.asm's counter mode). Only
-; encryption: GCM, CTR and QUIC's header protection never decrypt with the block cipher.
+; crypto/aes.asm - AES-128, AES-192 and AES-256 (FIPS 197): the key schedule (5.2), the cipher
+; (5.1) one block at a time for the C ABI (httpasm_aes_init, httpasm_aes_encrypt_block) and eight
+; blocks at a time for the modes built on it (crypto/gcm.asm's counter mode); and since M3 step 2
+; the inverse cipher (5.3: httpasm_aes_decrypt_block, ha_aes_ct_decrypt8) for CBC's decryption
+; (crypto/cbc.asm: PBES2, PKCS #12's encryption). AES-192 and the decryption serve CBC alone: GCM,
+; CTR and QUIC's header protection never decrypt with the block cipher, and GCM keeps to TLS's
+; AES-128 and AES-256 (httpasm_aes_gcm_init refuses 24 octets).
 ;
 ; Two versions, chosen per call (HA_CPU_PICK1 on HTTPASM_CPU_AESNI):
 ;   AES-NI   aesenc/aesenclast with the round keys of FIPS 197's schedule, as AES-NI takes
@@ -224,6 +227,33 @@ section .text
 %endmacro
 
 ; -----------------------------------------------------------------------------
+; AES_INV_SHIFT_ROWS: InvShiftRows (FIPS 197 5.3.1) on xmm0-xmm7 (M3 step 2, the decryption):
+; ShiftRows three times. ShiftRows rotates row r by r places, so four of it are the identity and
+; three its inverse - in this bitsliced arrangement as in the plain state, a permutation keeping
+; its order. Clobbers xmm8, xmm9.
+; -----------------------------------------------------------------------------
+%macro AES_INV_SHIFT_ROWS 0
+    AES_SHIFT_ROWS
+    AES_SHIFT_ROWS
+    AES_SHIFT_ROWS
+%endmacro
+
+; -----------------------------------------------------------------------------
+; AES_INV_MIX_COLUMNS: InvMixColumns (FIPS 197 5.3.3) on xmm0-xmm7: MixColumns three times.
+; MixColumns multiplies each column by a(x) = {03}x^3 + {01}x^2 + {01}x + {02} modulo x^4 + 1;
+; in characteristic 2 squaring is linear, so a^2 = {05} + {04}x^2 and a^4 = {05}^2 + {04}^2 x^4
+; = {11} + {10} = {01}: a^3 = a^-1, FIPS 197's {0b}x^3 + {0d}x^2 + {09}x + {0e}. Three times the
+; forward work, where BearSSL writes the inverse out: v1 serves CPUs without AES-NI alone (the
+; AES-NI version decrypts with aesdec), and three applications of a proven macro need no new
+; algebra to trust. Clobbers xmm8-xmm15.
+; -----------------------------------------------------------------------------
+%macro AES_INV_MIX_COLUMNS 0
+    AES_MIX_COLUMNS
+    AES_MIX_COLUMNS
+    AES_MIX_COLUMNS
+%endmacro
+
+; -----------------------------------------------------------------------------
 ; ha_aes_ct_encrypt8: eight blocks through AES, v1 (constant time).
 ;   In: rdi = the expanded round keys (ha_aes_ct_expand's: (rounds + 1) * 128 octets, 16-byte
 ;   aligned), esi = the rounds (10 or 14), rdx = the 128 input octets, rcx = the 128 output
@@ -301,6 +331,99 @@ ha_aes_ct_encrypt8:
 .end:
 
 ; -----------------------------------------------------------------------------
+; AES_CT_LOAD8 / AES_CT_STORE8: ha_aes_ct_encrypt8's way into and out of the bitsliced form,
+; shared by its decryption twin: eight blocks at rdx interleaved (block j with block j + 4) and
+; transposed into xmm0-xmm7; and back, transposed and gathered into the eight blocks at rcx.
+; Clobber xmm8-xmm15.
+; -----------------------------------------------------------------------------
+%macro AES_CT_LOAD8 0
+    pxor    xmm15, xmm15
+%assign j 0
+%rep 4
+    movdqu  xmm12, [rdx + 16 * j]
+    movdqu  xmm13, [rdx + 16 * (j + 4)]
+    AES_INTERLEAVE xmm12, xmm13, xmm9, xmm10, xmm11, xmm15
+  %assign j4 j + 4
+    movdqa  xmm%[j], xmm9
+    movdqa  xmm%[j4], xmm12
+  %assign j j + 1
+%endrep
+    AES_ORTHO
+%endmacro
+
+%macro AES_CT_STORE8 0
+    AES_ORTHO
+%assign j 0
+%rep 4
+  %assign j4 j + 4
+    movdqa  xmm8, xmm%[j]
+    pand    xmm8, [rel aes_m00ff00ff]       ; x0
+    movdqa  xmm9, xmm%[j4]
+    pand    xmm9, [rel aes_m00ff00ff]       ; x1
+    movdqa  xmm10, xmm%[j]
+    psrlq   xmm10, 8
+    pand    xmm10, [rel aes_m00ff00ff]      ; x2
+    movdqa  xmm11, xmm%[j4]
+    psrlq   xmm11, 8
+    pand    xmm11, [rel aes_m00ff00ff]      ; x3
+    AES_GATHER xmm8, xmm12
+    AES_GATHER xmm9, xmm12
+    AES_GATHER xmm10, xmm12
+    AES_GATHER xmm11, xmm12
+    movdqa  xmm12, xmm8
+    punpckldq xmm12, xmm9                   ; x0 x1 of lane 0 (and garbage)
+    movdqa  xmm13, xmm10
+    punpckldq xmm13, xmm11                  ; x2 x3 of lane 0
+    punpcklqdq xmm12, xmm13                 ; block j
+    punpckhdq xmm8, xmm9                    ; x0 x1 of lane 1
+    punpckhdq xmm10, xmm11                  ; x2 x3 of lane 1
+    punpcklqdq xmm8, xmm10                  ; block j + 4
+    movdqu  [rcx + 16 * j], xmm12
+    movdqu  [rcx + 16 * (j + 4)], xmm8
+  %assign j j + 1
+%endrep
+%endmacro
+
+; -----------------------------------------------------------------------------
+; ha_aes_ct_decrypt8: eight blocks through AES's inverse cipher (FIPS 197 5.3), v1 (constant
+;   time; M3 step 2: PBES2's AES-CBC decryption on a CPU without AES-NI). The round keys are the
+;   encryption's (ha_aes_ct_expand's), taken from the last to the first: AddRoundKey(Nr), then
+;   per round InvShiftRows, InvSubBytes (HA_AES_INV_SBOX_SSE2, specs/circuits.cs: the forward
+;   circuit between two inverse affine maps, proven on all 256 inputs), AddRoundKey, and
+;   InvMixColumns; the last round without InvMixColumns.
+;   In: rdi = the expanded round keys ((rounds + 1) * 128 octets, 16-byte aligned), esi = the
+;   rounds (10, 12 or 14), rdx = the 128 input octets, rcx = the 128 output octets (may equal
+;   rdx: every input is read before an output is written).
+;   Keeps rdi, rsi, rdx, rcx and every callee-saved register. Clobbers rax, r8, xmm0-xmm15 and
+;   the flags. Branches and addresses depend on the rounds alone.
+; -----------------------------------------------------------------------------
+global ha_aes_ct_decrypt8:function hidden (ha_aes_ct_decrypt8.end - ha_aes_ct_decrypt8)
+align 16
+ha_aes_ct_decrypt8:
+    sub     rsp, CT_FRAME                   ; the S-box's spill slots, as the encryption's
+    AES_CT_LOAD8
+    mov     eax, esi
+    shl     eax, 7                          ; rounds * 128: the last round key's offset
+    add     rax, rdi
+    AES_ADD_ROUND_KEY rax
+    lea     r8d, [rsi - 1]                  ; the full rounds: 9, 11 or 13
+.round:
+    sub     rax, 128                        ; round keys Nr - 1 down to 1
+    AES_INV_SHIFT_ROWS
+    HA_AES_INV_SBOX_SSE2 CT_SPILL
+    AES_ADD_ROUND_KEY rax
+    AES_INV_MIX_COLUMNS
+    dec     r8d
+    jnz     .round
+    AES_INV_SHIFT_ROWS                      ; the last round: no InvMixColumns, round key 0
+    HA_AES_INV_SBOX_SSE2 CT_SPILL
+    AES_ADD_ROUND_KEY rdi
+    AES_CT_STORE8
+    add     rsp, CT_FRAME
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
 ; ha_aes_ct_expand: v1's round keys from a key's compressed schedule, as ha_aes_ct_encrypt8
 ; takes them: for each round, 8 words of 16 octets (each 64-bit word twice, once per lane).
 ;   In: rdi = the key (httpasm_aes_key), rsi = the destination ((rounds + 1) * 128 octets,
@@ -310,7 +433,7 @@ global ha_aes_ct_expand:function hidden (ha_aes_ct_expand.end - ha_aes_ct_expand
 align 16
 ha_aes_ct_expand:
     mov     ecx, [rdi + httpasm_aes_key.rounds]
-    inc     ecx                             ; round keys: 11 or 15
+    inc     ecx                             ; round keys: 11, 13 or 15
     xor     eax, eax                        ; the round key, times 16
 .round_key:
     movdqu  xmm0, [rdi + httpasm_aes_key.ct + rax]
@@ -360,7 +483,7 @@ ha_aes_ct_expand:
 ; words repeated four times, then a bit plane of each copy kept (the ct64 form).
 ;   In: rdi = the key, its .round_keys and .rounds written. Out: .ct written.
 ;   Keeps rdi. Clobbers rax, rcx, rdx, xmm0-xmm15 and the flags.
-;   The schedules have 11 and 15 round keys, odd counts: the loop always ends on a pair whose
+;   The schedules have 11, 13 and 15 round keys, odd counts: the loop always ends on a pair whose
 ;   second key does not exist (read from the octets after it, never written).
 ; -----------------------------------------------------------------------------
 align 16
@@ -436,8 +559,10 @@ aes_sub_word:
 
 ; -----------------------------------------------------------------------------
 ; aes_schedule_v1: FIPS 197 5.2's key expansion with aes_sub_word, the words written to
-; .round_keys as they come (little-endian words: the octets in order).
-;   In: rdi = the key, rsi = the key octets, edx = Nk (4 or 8). Keeps rdi.
+; .round_keys as they come (little-endian words: the octets in order). Generic in Nk: 5.2's
+; extra SubWord at i mod Nk = 4 applies when Nk > 6 only, so AES-192 (Nk 6, M3 step 2) takes the
+; plain rule, as the standard's loop does.
+;   In: rdi = the key, rsi = the key octets, edx = Nk (4, 6 or 8). Keeps rdi.
 ;   Clobbers rax, rcx, rdx, rsi, r8-r11, xmm0-xmm15 and the flags.
 ; -----------------------------------------------------------------------------
 align 16
@@ -455,7 +580,7 @@ aes_schedule_v1:
     inc     ecx
     cmp     ecx, r12d
     jb      .copy
-    ; i from Nk to 4 * (rounds + 1): 44 or 60 words.
+    ; i from Nk to 4 * (rounds + 1): 44, 52 or 60 words.
     lea     r13d, [r12 + 6]                 ; rounds = Nk + 6
     lea     r13d, [4 * r13 + 4]             ; words
     mov     r8d, [rbx + httpasm_aes_key.round_keys + 4 * rcx - 4]   ; tmp = w[Nk - 1]
@@ -579,6 +704,9 @@ httpasm_aes_init:
     mov     eax, 10
     cmp     rdx, 16
     je      .length
+    mov     eax, 12                         ; AES-192 (M3 step 2: PBES2's aes192-CBC-Pad)
+    cmp     rdx, 24
+    je      .length
     mov     eax, 14
     cmp     rdx, 32
     je      .length
@@ -592,7 +720,13 @@ httpasm_aes_init:
     mov     [rdi + httpasm_aes_key.reserved], rcx
     mov     [rdi + httpasm_aes_key.reserved + 8], ecx
     shr     edx, 2                          ; Nk
+    ; AES-192's schedule (Nk 6) is v1's at every tier: aes_schedule_ni has AES-128's and
+    ; AES-256's steps alone, and the round keys are the same octets whichever expansion makes
+    ; them (FIPS 197 5.2); a key is set up once per use (a .pfx), where its speed does not count
+    cmp     edx, 6
+    je      .generic
     HA_CPU_PICK1 HTTPASM_CPU_AESNI, .ni
+.generic:
     call    aes_schedule_v1
     jmp     .compress
 .ni:
@@ -683,7 +817,14 @@ httpasm_aes_encrypt_block:
 %endrep
     cmp     dword [rdi + httpasm_aes_key.rounds], 10
     je      .ni_last
-%rep 4
+%rep 2
+    movdqu  xmm1, [rdi + httpasm_aes_key.round_keys + 16 * r]
+    aesenc  xmm0, xmm1
+  %assign r r + 1
+%endrep
+    cmp     dword [rdi + httpasm_aes_key.rounds], 12
+    je      .ni_last                        ; AES-192 (M3 step 2): rounds 10 and 11 were its last full ones
+%rep 2
     movdqu  xmm1, [rdi + httpasm_aes_key.round_keys + 16 * r]
     aesenc  xmm0, xmm1
   %assign r r + 1
@@ -695,5 +836,75 @@ httpasm_aes_encrypt_block:
     aesenclast xmm0, xmm1
     movdqu  [rdx], xmm0
     pxor    xmm1, xmm1                      ; the last round key
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; void httpasm_aes_decrypt_block(const httpasm_aes_key *k, const uint8_t in[16], uint8_t out[16])
+;   One block through the inverse cipher (M3 step 2), any key size (in and out may be the same
+;   octets). AES-NI: FIPS 197 5.3.5's equivalent inverse cipher - aesdec takes InvMixColumns of
+;   the middle round keys, which aesimc makes from the encryption's as they are needed (one
+;   block: no schedule of its own is kept, the key's 496 octets serve both directions). v1:
+;   ha_aes_ct_decrypt8 on the block in slot 0, the expanded keys and the block wiped after, as
+;   httpasm_aes_encrypt_block's v1. Branches and addresses depend on the key's size alone.
+; -----------------------------------------------------------------------------
+global httpasm_aes_decrypt_block:function (httpasm_aes_decrypt_block.end - httpasm_aes_decrypt_block)
+align 16
+httpasm_aes_decrypt_block:
+    HA_CPU_PICK1 HTTPASM_CPU_AESNI, .ni
+    push    rbx
+    push    r12
+    push    r13
+    sub     rsp, EB_FRAME
+    mov     rbx, rdi
+    mov     r12, rdx                        ; out
+    movdqu  xmm0, [rsi]
+    pxor    xmm1, xmm1
+    movdqa  [rsp + EB_BLOCKS], xmm0         ; the block in slot 0, zeros in the other seven
+%assign i 1
+%rep 7
+    movdqa  [rsp + EB_BLOCKS + 16 * i], xmm1
+  %assign i i + 1
+%endrep
+    lea     rsi, [rsp + EB_KEYS]
+    call    ha_aes_ct_expand
+    lea     rdi, [rsp + EB_KEYS]
+    mov     esi, [rbx + httpasm_aes_key.rounds]
+    lea     rdx, [rsp + EB_BLOCKS]
+    mov     rcx, rdx
+    call    ha_aes_ct_decrypt8
+    movdqa  xmm0, [rsp + EB_BLOCKS]
+    movdqu  [r12], xmm0
+    ; The expanded keys and the block are secrets on the stack: wiped, as the encryption's.
+    pxor    xmm0, xmm0
+    xor     eax, eax
+.wipe:
+    movdqa  [rsp + rax], xmm0
+    add     eax, 16
+    cmp     eax, EB_BLOCKS + 128
+    jb      .wipe
+    add     rsp, EB_FRAME
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+.ni:
+    mov     eax, [rdi + httpasm_aes_key.rounds]
+    shl     eax, 4                          ; the last round key's offset
+    movdqu  xmm0, [rsi]
+    movdqu  xmm1, [rdi + httpasm_aes_key.round_keys + rax]
+    pxor    xmm0, xmm1                      ; AddRoundKey(Nr)
+.ni_round:
+    sub     eax, 16
+    jz      .ni_last                        ; round key 0: the last step
+    movdqu  xmm1, [rdi + httpasm_aes_key.round_keys + rax]
+    aesimc  xmm1, xmm1                      ; the equivalent inverse cipher's key for this round
+    aesdec  xmm0, xmm1
+    jmp     .ni_round
+.ni_last:
+    movdqu  xmm1, [rdi + httpasm_aes_key.round_keys]
+    aesdeclast xmm0, xmm1
+    movdqu  [rdx], xmm0
+    pxor    xmm1, xmm1                      ; the first round key: a copy of the key's octets
     ret
 .end:

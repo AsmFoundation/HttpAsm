@@ -62,6 +62,19 @@ extern httpasm_sha256_init          ; void (httpasm_sha256_ctx *h)
 extern httpasm_sha256_update        ; void (httpasm_sha256_ctx *h, const uint8_t *data, size_t n)
 extern httpasm_sha256_final         ; void (httpasm_sha256_ctx *h, uint8_t digest[32]): wipes h
 extern httpasm_sha256               ; void (const uint8_t *data, size_t n, uint8_t digest[32])
+extern httpasm_sha1_init            ; void (httpasm_sha1_ctx *h): SHA-1, for the protocols that fix it
+extern httpasm_sha1_update          ; void (httpasm_sha1_ctx *h, const uint8_t *data, size_t n)
+extern httpasm_sha1_final           ; void (httpasm_sha1_ctx *h, uint8_t digest[20]): wipes h
+extern httpasm_sha1                 ; void (const uint8_t *data, size_t n, uint8_t digest[20])
+extern httpasm_sha224_init          ; void (httpasm_sha256_ctx *h): SHA-224 in SHA-256's context (fed by _sha256_update)
+extern httpasm_sha224_final         ; void (httpasm_sha256_ctx *h, uint8_t digest[28]): wipes h
+extern httpasm_sha224               ; void (const uint8_t *data, size_t n, uint8_t digest[28])
+extern httpasm_sha512_224_init      ; void (httpasm_sha512_ctx *h): SHA-512/224 (fed by _sha512_update)
+extern httpasm_sha512_224_final     ; void (httpasm_sha512_ctx *h, uint8_t digest[28]): wipes h
+extern httpasm_sha512_224           ; void (const uint8_t *data, size_t n, uint8_t digest[28])
+extern httpasm_sha512_256_init      ; void (httpasm_sha512_ctx *h): SHA-512/256 (fed by _sha512_update)
+extern httpasm_sha512_256_final     ; void (httpasm_sha512_ctx *h, uint8_t digest[32]): wipes h
+extern httpasm_sha512_256           ; void (const uint8_t *data, size_t n, uint8_t digest[32])
 extern httpasm_sha512_init          ; void (httpasm_sha512_ctx *h)
 extern httpasm_sha384_init          ; void (httpasm_sha512_ctx *h): the same context, SHA-384's H(0)
 extern httpasm_sha512_update        ; void (httpasm_sha512_ctx *h, const uint8_t *data, size_t n): both
@@ -90,11 +103,15 @@ extern httpasm_hmac_sha256_final    ; void (httpasm_hmac_sha256_ctx *h, uint8_t 
 extern httpasm_hmac_sha256          ; void (key, key_length, data, n, mac[32])
 extern httpasm_hkdf_sha256_extract  ; void (salt, salt_length, ikm, ikm_length, prk[32])
 extern httpasm_hkdf_sha256_expand   ; int (prk, prk_length, info, info_length, okm, length): 0, -1 past 8160
-extern httpasm_aes_init             ; int (httpasm_aes_key *k, const uint8_t *key, size_t length): 0, -1 (not 16 or 32)
+extern httpasm_aes_init             ; int (httpasm_aes_key *k, const uint8_t *key, size_t length): 0, -1 (not 16, 24 or 32)
 extern httpasm_aes_gcm_init         ; int (httpasm_aes_gcm_key *k, const uint8_t *key, size_t length): 0, -1
 extern httpasm_aes_gcm_seal         ; int (k, nonce[12], aad, aad_length, in, length, out, tag[16]): 0, -1 past the limits
 extern httpasm_aes_gcm_open         ; int (k, nonce[12], aad, aad_length, in, length, tag[16], out): 0, -1 (out zeroed)
 extern httpasm_aes_encrypt_block    ; void (const httpasm_aes_key *k, const uint8_t in[16], uint8_t out[16])
+extern httpasm_aes_decrypt_block    ; void (const httpasm_aes_key *k, const uint8_t in[16], uint8_t out[16]): M3, the inverse cipher
+extern httpasm_aes_cbc_encrypt      ; int (k, iv[16], in, length, out): raw CBC, 0, -1 (a partial block)
+extern httpasm_aes_cbc_decrypt      ; int (k, iv[16], in, length, out): raw CBC, 0, -1 (a partial block)
+extern httpasm_pkcs7_unpad          ; int64_t (data, length, block): the content's length, -1 (constant time)
 extern httpasm_chacha20             ; void (key[32], uint32_t counter, nonce[12], in, length, out): counter wraps at 2^32
 extern httpasm_poly1305             ; void (key[32], message, length, tag[16]): a one-time key per message
 extern httpasm_chacha20_poly1305_seal ; int (key[32], nonce[12], aad, aad_length, in, length, out, tag[16]): 0, -1 past 2^38 - 64
@@ -154,6 +171,25 @@ extern httpasm_hmac_sha512_final    ; void (httpasm_hmac_sha512_ctx *h, uint8_t 
 extern httpasm_hmac_sha512          ; void (key, key_length, data, n, mac[64])
 extern httpasm_hkdf_sha512_extract  ; void (salt, salt_length, ikm, ikm_length, prk[64])
 extern httpasm_hkdf_sha512_expand   ; int (prk, prk_length, info, info_length, okm, length): 0, -1 past 16320
+extern httpasm_hmac_sha1_init       ; void (httpasm_hmac_sha1_ctx *h, const uint8_t *key, size_t n)
+extern httpasm_hmac_sha1_update     ; void (httpasm_hmac_sha1_ctx *h, const uint8_t *data, size_t n)
+extern httpasm_hmac_sha1_final      ; void (httpasm_hmac_sha1_ctx *h, uint8_t mac[20]): wipes h
+extern httpasm_hmac_sha1            ; void (key, key_length, data, n, mac[20])
+extern httpasm_hkdf_sha1_extract    ; void (salt, salt_length, ikm, ikm_length, prk[20])
+extern httpasm_hkdf_sha1_expand     ; int (prk, prk_length, info, info_length, okm, length): 0, -1 past 5100
+extern httpasm_hmac_sha224_init     ; void (httpasm_hmac_sha256_ctx *h, key, n): HMAC-SHA224 (PBKDF2's PRF)
+extern httpasm_hmac_sha224_update   ; void (h, data, n)
+extern httpasm_hmac_sha224_final    ; void (h, uint8_t mac[28]): wipes h
+extern httpasm_hmac_sha224          ; void (key, key_length, data, n, mac[28])
+extern httpasm_hmac_sha512_224_init ; void (httpasm_hmac_sha512_ctx *h, key, n): HMAC-SHA512/224
+extern httpasm_hmac_sha512_224_update ; void (h, data, n)
+extern httpasm_hmac_sha512_224_final ; void (h, uint8_t mac[28]): wipes h
+extern httpasm_hmac_sha512_224      ; void (key, key_length, data, n, mac[28])
+extern httpasm_hmac_sha512_256_init ; void (httpasm_hmac_sha512_ctx *h, key, n): HMAC-SHA512/256
+extern httpasm_hmac_sha512_256_update ; void (h, data, n)
+extern httpasm_hmac_sha512_256_final ; void (h, uint8_t mac[32]): wipes h
+extern httpasm_hmac_sha512_256      ; void (key, key_length, data, n, mac[32])
+extern httpasm_pbkdf2               ; int (prf, password, password_length, salt, salt_length, iterations, out, length): 0, -1 (M3, RFC 8018 5.2)
 extern httpasm_asn1_read            ; int (httpasm_asn1 *element, const uint8_t *in, size_t length, int rules): 0, -1
 extern httpasm_asn1_check           ; int (const httpasm_asn1 *element, uint32_t type, int rules): 0, -1
 extern httpasm_asn1_check_set_of    ; int (const httpasm_asn1 *set, int rules): 0, -1

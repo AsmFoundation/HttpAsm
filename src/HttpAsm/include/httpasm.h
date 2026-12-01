@@ -275,8 +275,8 @@ uint32_t httpasm_abi_version(void);
  * 32 httpasm_tls13_event, 33 httpasm_tls13_connection, 34 httpasm_tls13_client_config,
  * 35 httpasm_tls13_ticket_keys, 36 httpasm_tls13_ticket_state, 37 httpasm_tls13_replay (its
  * header), 38 httpasm_tls13_client_options, 39 httpasm_tls_delegation, 40 httpasm_hpke_params,
- * 41 httpasm_hpke_context, 42 httpasm_tls_ech_key, 43 httpasm_tls_ech_config_params; 0 for any
- * other value. */
+ * 41 httpasm_hpke_context, 42 httpasm_tls_ech_key, 43 httpasm_tls_ech_config_params,
+ * 44 httpasm_sha1_ctx, 45 httpasm_hmac_sha1_ctx; 0 for any other value. */
 uint32_t httpasm_struct_size(uint32_t which);
 
 /* ------------------------------------------------------------------------------------------
@@ -355,6 +355,53 @@ void httpasm_sha256_final(httpasm_sha256_ctx *h, uint8_t digest[HTTPASM_SHA256_D
 /* The digest of n octets at once. */
 void httpasm_sha256(const uint8_t *data, size_t n, uint8_t digest[HTTPASM_SHA256_DIGEST]);
 
+#define HTTPASM_SHA1_DIGEST 20      /* octets of a SHA-1 digest */
+#define HTTPASM_SHA1_BLOCK  64      /* octets of a SHA-1 block (HMAC pads its key to one) */
+
+/* A running SHA-1 hash (112 octets: httpasm_sha256_ctx's layout, the state's last three words
+ * zero). SHA-1 is broken for collisions (chosen-prefix collisions are practical): the library uses
+ * it only where a protocol fixes it and no collision helps an attacker - PKCS #12's MAC and key
+ * derivation (RFC 7292 App. B), PBKDF2's default PRF (RFC 8018), OCSP's CertID (RFC 6960 4.1.1),
+ * key identifiers (RFC 5280 4.2.1.2) - and never as the hash of a signature it trusts (RFC
+ * 9155). Use SHA-256 for anything new. A copy forks the hash, as SHA-256's. */
+typedef struct httpasm_sha1_ctx {
+    uint32_t state[8];              /* H0-H4, then three zeros */
+    uint64_t length;                /* octets fed so far */
+    uint8_t buffer[64];             /* the next block's first octets */
+    uint32_t buffered;              /* how many of them */
+    uint32_t reserved;
+} httpasm_sha1_ctx;
+
+/* Starts a SHA-1 hash (or starts it over). */
+void httpasm_sha1_init(httpasm_sha1_ctx *h);
+
+/* Feeds n octets (n may be 0). The whole message must stay below 2^61 octets. */
+void httpasm_sha1_update(httpasm_sha1_ctx *h, const uint8_t *data, size_t n);
+
+/* Writes the digest of everything fed, then wipes h to zeros (it held the message's last
+ * octets): call httpasm_sha1_init before feeding it again. */
+void httpasm_sha1_final(httpasm_sha1_ctx *h, uint8_t digest[HTTPASM_SHA1_DIGEST]);
+
+/* The SHA-1 digest of n octets at once. */
+void httpasm_sha1(const uint8_t *data, size_t n, uint8_t digest[HTTPASM_SHA1_DIGEST]);
+
+#define HTTPASM_SHA224_DIGEST 28    /* octets of a SHA-224 digest */
+
+/* SHA-224 (FIPS 180-4 6.3; M3 step 2: one of the PRFs RFC 8018 B.1.2 lets PBES2 carry, and the
+ * hash of the rare sha224WithRSAEncryption and ecdsa-with-SHA224 signatures): SHA-256's
+ * computation from its own H(0), the digest its first 28 octets. It runs in an
+ * httpasm_sha256_ctx: start it with httpasm_sha224_init, feed it with httpasm_sha256_update, and
+ * finish it with httpasm_sha224_final - footgun: httpasm_sha256_final on a SHA-224 hash gives 32
+ * octets of neither digest, with nothing to tell. The final wipes the context. */
+void httpasm_sha224_init(httpasm_sha256_ctx *h);
+
+/* Writes the 28-octet SHA-224 digest of everything fed (exactly 28 octets: nothing past them),
+ * then wipes h to zeros. */
+void httpasm_sha224_final(httpasm_sha256_ctx *h, uint8_t digest[HTTPASM_SHA224_DIGEST]);
+
+/* The SHA-224 digest of n octets at once. */
+void httpasm_sha224(const uint8_t *data, size_t n, uint8_t digest[HTTPASM_SHA224_DIGEST]);
+
 #define HTTPASM_SHA512_DIGEST 64    /* octets of a SHA-512 digest */
 #define HTTPASM_SHA384_DIGEST 48    /* octets of a SHA-384 digest */
 #define HTTPASM_SHA512_BLOCK  128   /* octets of a SHA-512 (and SHA-384) block */
@@ -387,6 +434,27 @@ void httpasm_sha384_final(httpasm_sha512_ctx *h, uint8_t digest[HTTPASM_SHA384_D
 /* The digests of n octets at once. */
 void httpasm_sha512(const uint8_t *data, size_t n, uint8_t digest[HTTPASM_SHA512_DIGEST]);
 void httpasm_sha384(const uint8_t *data, size_t n, uint8_t digest[HTTPASM_SHA384_DIGEST]);
+
+#define HTTPASM_SHA512_224_DIGEST 28    /* octets of a SHA-512/224 digest */
+#define HTTPASM_SHA512_256_DIGEST 32    /* octets of a SHA-512/256 digest */
+
+/* SHA-512/224 and SHA-512/256 (FIPS 180-4 6.7; M3 step 2: PRFs RFC 8018 B.1.2 lets PBES2 carry):
+ * SHA-512's computation from the H(0)s 5.3.6's IV generation function makes, the digest its first
+ * 28 or 32 octets - not SHA-512's digest cut short, which is another value. They run in an
+ * httpasm_sha512_ctx as SHA-384 does: start with their init, feed with httpasm_sha512_update,
+ * finish with their own final (footgun: another final gives a wrong digest of the wrong length,
+ * with nothing to tell); the final wipes the context. */
+void httpasm_sha512_224_init(httpasm_sha512_ctx *h);
+void httpasm_sha512_256_init(httpasm_sha512_ctx *h);
+
+/* Write the digest of everything fed - exactly 28 (SHA-512/224: three qwords and the high half
+ * of the fourth) or 32 octets, nothing past them - then wipe h to zeros. */
+void httpasm_sha512_224_final(httpasm_sha512_ctx *h, uint8_t digest[HTTPASM_SHA512_224_DIGEST]);
+void httpasm_sha512_256_final(httpasm_sha512_ctx *h, uint8_t digest[HTTPASM_SHA512_256_DIGEST]);
+
+/* The SHA-512/224 or SHA-512/256 digest of n octets at once. */
+void httpasm_sha512_224(const uint8_t *data, size_t n, uint8_t digest[HTTPASM_SHA512_224_DIGEST]);
+void httpasm_sha512_256(const uint8_t *data, size_t n, uint8_t digest[HTTPASM_SHA512_256_DIGEST]);
 
 /* SHA-3 and SHAKE (FIPS 202): ML-KEM's hashes (SHA3-256, SHA3-512) and XOFs (SHAKE128,
  * SHAKE256), for TLS 1.3's post-quantum hybrids. Keccak-f[1600] with rorx and andn (v3) or
@@ -436,9 +504,10 @@ void httpasm_shake128(const uint8_t *data, size_t n, uint8_t *out, size_t out_n)
 void httpasm_shake256(const uint8_t *data, size_t n, uint8_t *out, size_t out_n);
 
 /* ------------------------------------------------------------------------------------------
- * The block cipher: AES-128 and AES-256 encryption (FIPS 197), the base of AES-GCM and of
- * QUIC's header protection. With AES-NI where the CPU has it; otherwise a constant-time
- * bitsliced version that looks nothing up by key or data.
+ * The block cipher: AES-128, AES-192 and AES-256 (FIPS 197), the base of AES-GCM and of QUIC's
+ * header protection; and (M3 step 2) its decryption and the CBC mode, for PBES2 - PKCS #12's
+ * encryption. With AES-NI where the CPU has it; otherwise a constant-time bitsliced version that
+ * looks nothing up by key or data.
  * ------------------------------------------------------------------------------------------ */
 
 #define HTTPASM_AES_BLOCK 16        /* octets of an AES block */
@@ -448,22 +517,52 @@ void httpasm_shake256(const uint8_t *data, size_t n, uint8_t *out, size_t out_n)
 typedef struct httpasm_aes_key {
     uint8_t round_keys[240];        /* FIPS 197's schedule, 16 octets a round */
     uint8_t ct[240];                /* the constant-time version's, compressed */
-    uint32_t rounds;                /* 10 (AES-128) or 14 (AES-256) */
+    uint32_t rounds;                /* 10 (AES-128), 12 (AES-192) or 14 (AES-256) */
     uint32_t reserved[3];
 } httpasm_aes_key;
 
-/* Expands a 16-octet (AES-128) or 32-octet (AES-256) key. Returns 0, or -1 for any other
- * length (k is then untouched). Every octet of k is written - the round-key slots a shorter key
- * does not use are zeroed - so a k that held another key keeps nothing of it, and the same key
- * makes the same 496 octets at every CPU tier. */
+/* Expands a 16-octet (AES-128), 24-octet (AES-192: M3 step 2, PBES2's aes192-CBC-Pad) or
+ * 32-octet (AES-256) key. Returns 0, or -1 for any other length (k is then untouched). Every
+ * octet of k is written - the round-key slots a shorter key does not use are zeroed - so a k that
+ * held another key keeps nothing of it, and the same key makes the same 496 octets at every CPU
+ * tier. A key serves both directions. */
 int httpasm_aes_init(httpasm_aes_key *k, const uint8_t *key, size_t length);
 
 /* Encrypts one block (in and out may be the same octets). */
 void httpasm_aes_encrypt_block(const httpasm_aes_key *k, const uint8_t in[HTTPASM_AES_BLOCK],
                                uint8_t out[HTTPASM_AES_BLOCK]);
 
+/* Decrypts one block (M3 step 2; in and out may be the same octets): FIPS 197 5.3's inverse
+ * cipher - AES-NI's equivalent inverse cipher, its keys made from k's as they are needed, or the
+ * bitsliced version's inverse S-box. */
+void httpasm_aes_decrypt_block(const httpasm_aes_key *k, const uint8_t in[HTTPASM_AES_BLOCK],
+                               uint8_t out[HTTPASM_AES_BLOCK]);
+
+/* CBC (NIST SP 800-38A 6.2; M3 step 2), raw: whole blocks, no padding added or removed. Encrypt:
+ * C_i = E(P_i ^ C_(i-1)), the IV before C_1; decrypt: P_i = D(C_i) ^ C_(i-1). length must be a
+ * multiple of 16 (0: nothing written). out may be in itself (in place), no other overlap.
+ * Return 0, or -1 for a partial block, with nothing written. Padding: add PKCS #7's before
+ * encrypting; after decrypting, check it with httpasm_pkcs7_unpad - and treat a refusal like any
+ * other decryption failure, without saying which (padding oracles). Footgun: CBC has no
+ * integrity of its own; PBES2's content is protected by the PFX's MAC, which must be checked
+ * first (RFC 7292 4). Decryption takes eight blocks side by side; encryption is a chain, one
+ * block after another. */
+int httpasm_aes_cbc_encrypt(const httpasm_aes_key *k, const uint8_t iv[HTTPASM_AES_BLOCK],
+                            const uint8_t *in, size_t length, uint8_t *out);
+int httpasm_aes_cbc_decrypt(const httpasm_aes_key *k, const uint8_t iv[HTTPASM_AES_BLOCK],
+                            const uint8_t *in, size_t length, uint8_t *out);
+
+/* The length of decrypted data[0..length) without its PKCS #7 padding (RFC 5652 6.3; RFC 8018
+ * 6.1.1 and B.2.5's CBC-Pad): its last octet n is 1 to block and its last n octets are all n.
+ * Returns that length (0 when everything was padding), or -1 when the padding is not that, when
+ * length is 0 or no multiple of block, or when block is not 8 (DES, RC2) or 16 (AES). Constant
+ * time in data's octets (the last block's octets are all read and compared under masks; no
+ * branch shows how a forged padding differs). M3 step 2. */
+int64_t httpasm_pkcs7_unpad(const uint8_t *data, size_t length, size_t block);
+
 /* ------------------------------------------------------------------------------------------
- * AES-GCM (NIST SP 800-38D) as TLS 1.3 and QUIC use it: AES-128 or AES-256, 12-octet nonces,
+ * AES-GCM (NIST SP 800-38D) as TLS 1.3 and QUIC use it: AES-128 or AES-256 (not AES-192: no TLS
+ * or QUIC suite has it, and httpasm_aes_gcm_init refuses 24 octets), 12-octet nonces,
  * 16-octet tags. Versions: VAES with VPCLMULQDQ (two blocks an instruction), AES-NI with
  * PCLMULQDQ, and a constant-time v1 (the bitsliced cipher, a GHASH by integer multiplications).
  * ------------------------------------------------------------------------------------------ */
@@ -1016,8 +1115,10 @@ int httpasm_random(void *buffer, size_t length);
 
 /* ------------------------------------------------------------------------------------------
  * MACs and key derivation: HMAC (FIPS 198-1, RFC 2104) and HKDF (RFC 5869) over SHA-256 and
- * SHA-384, TLS 1.3's two hashes. Every buffer that held key octets is wiped before a function
- * returns, and finals wipe their context.
+ * SHA-384, TLS 1.3's two hashes, over SHA-512 (RFC 6979's nonces at P-521), and over SHA-1
+ * (M3: PKCS #12 and PBKDF2); HMAC alone over SHA-224, SHA-512/224 and SHA-512/256 (M3: PBKDF2's
+ * other PRFs). Every buffer that held key octets is wiped before a function returns, and finals
+ * wipe their context.
  * ------------------------------------------------------------------------------------------ */
 
 /* A running HMAC-SHA256 (224 octets): the inner and outer hashes, each past its key block. The
@@ -1111,6 +1212,98 @@ void httpasm_hkdf_sha512_extract(const uint8_t *salt, size_t salt_length, const 
  * 255 * 64 = 16320 octets (nothing is written then). */
 int httpasm_hkdf_sha512_expand(const uint8_t *prk, size_t prk_length, const uint8_t *info,
                                size_t info_length, uint8_t *okm, size_t length);
+
+/* A running HMAC-SHA-1 (224 octets): httpasm_hmac_sha256_ctx's shape over two httpasm_sha1_ctx.
+ * For the protocols that fix it: PKCS #12's MAC (RFC 7292 App. B) and PBKDF2's default PRF
+ * (RFC 8018) - HMAC's security rests on the hash's pseudorandomness, not its collision
+ * resistance, so SHA-1's collisions do not break it; still, use HMAC-SHA256 for anything new.
+ * A copy of a freshly started context MACs another message under the same key, as
+ * httpasm_hmac_sha256_ctx's does. */
+typedef struct httpasm_hmac_sha1_ctx {
+    httpasm_sha1_ctx inner;
+    httpasm_sha1_ctx outer;
+} httpasm_hmac_sha1_ctx;
+
+/* Starts an HMAC-SHA-1 under key[0..n) (any length: a key longer than 64 octets is hashed
+ * first). */
+void httpasm_hmac_sha1_init(httpasm_hmac_sha1_ctx *h, const uint8_t *key, size_t n);
+
+/* Feeds n octets of the message. */
+void httpasm_hmac_sha1_update(httpasm_hmac_sha1_ctx *h, const uint8_t *data, size_t n);
+
+/* Writes the 20-octet MAC and wipes h. Compare MACs with a constant-time comparison. */
+void httpasm_hmac_sha1_final(httpasm_hmac_sha1_ctx *h, uint8_t mac[HTTPASM_SHA1_DIGEST]);
+
+/* The MAC of data[0..n) under the key, at once. */
+void httpasm_hmac_sha1(const uint8_t *key, size_t key_length, const uint8_t *data, size_t n,
+                       uint8_t mac[HTTPASM_SHA1_DIGEST]);
+
+/* HKDF-Extract over SHA-1: prk = HMAC-SHA-1(salt, ikm); an empty salt is 20 zeros (RFC 5869
+ * 2.2). It comes with HMAC-SHA-1's shared source (RFC 5869's test cases 4 to 7 are SHA-1's);
+ * no protocol of the library's derives keys with it. */
+void httpasm_hkdf_sha1_extract(const uint8_t *salt, size_t salt_length, const uint8_t *ikm,
+                               size_t ikm_length, uint8_t prk[HTTPASM_SHA1_DIGEST]);
+
+/* HKDF-Expand over SHA-1 (RFC 5869 2.3). Returns 0, or -1 when length exceeds
+ * 255 * 20 = 5100 octets (nothing is written then). */
+int httpasm_hkdf_sha1_expand(const uint8_t *prk, size_t prk_length, const uint8_t *info,
+                             size_t info_length, uint8_t *okm, size_t length);
+
+/* HMAC over SHA-224, SHA-512/224 and SHA-512/256 (M3 step 2): the remaining PRFs RFC 8018 B.1.2
+ * lets PBES2 carry (hmacWithSHA224, hmacWithSHA512-224, hmacWithSHA512-256), so the library's
+ * PBKDF2 takes every one. Their contexts are the same structures as HMAC-SHA256's and
+ * HMAC-SHA512's (the same hashes underneath, other starts): the typedefs name the pairing, and a
+ * context must be finished by the final of the HMAC that started it. No HKDF comes with them: no
+ * protocol of the library's derives keys so. */
+typedef httpasm_hmac_sha256_ctx httpasm_hmac_sha224_ctx;
+typedef httpasm_hmac_sha512_ctx httpasm_hmac_sha512_224_ctx;
+typedef httpasm_hmac_sha512_ctx httpasm_hmac_sha512_256_ctx;
+
+/* Start an HMAC under key[0..n) (any length: a key longer than the block - 64 octets for SHA-224,
+ * 128 for the SHA-512/t - is hashed first). */
+void httpasm_hmac_sha224_init(httpasm_hmac_sha224_ctx *h, const uint8_t *key, size_t n);
+void httpasm_hmac_sha512_224_init(httpasm_hmac_sha512_224_ctx *h, const uint8_t *key, size_t n);
+void httpasm_hmac_sha512_256_init(httpasm_hmac_sha512_256_ctx *h, const uint8_t *key, size_t n);
+
+/* Feed n octets of the message. */
+void httpasm_hmac_sha224_update(httpasm_hmac_sha224_ctx *h, const uint8_t *data, size_t n);
+void httpasm_hmac_sha512_224_update(httpasm_hmac_sha512_224_ctx *h, const uint8_t *data, size_t n);
+void httpasm_hmac_sha512_256_update(httpasm_hmac_sha512_256_ctx *h, const uint8_t *data, size_t n);
+
+/* Write the MAC (28, 28 and 32 octets) and wipe h. Compare MACs with a constant-time comparison. */
+void httpasm_hmac_sha224_final(httpasm_hmac_sha224_ctx *h, uint8_t mac[HTTPASM_SHA224_DIGEST]);
+void httpasm_hmac_sha512_224_final(httpasm_hmac_sha512_224_ctx *h, uint8_t mac[HTTPASM_SHA512_224_DIGEST]);
+void httpasm_hmac_sha512_256_final(httpasm_hmac_sha512_256_ctx *h, uint8_t mac[HTTPASM_SHA512_256_DIGEST]);
+
+/* The MAC of data[0..n) under the key, at once. */
+void httpasm_hmac_sha224(const uint8_t *key, size_t key_length, const uint8_t *data, size_t n,
+                         uint8_t mac[HTTPASM_SHA224_DIGEST]);
+void httpasm_hmac_sha512_224(const uint8_t *key, size_t key_length, const uint8_t *data, size_t n,
+                             uint8_t mac[HTTPASM_SHA512_224_DIGEST]);
+void httpasm_hmac_sha512_256(const uint8_t *key, size_t key_length, const uint8_t *data, size_t n,
+                             uint8_t mac[HTTPASM_SHA512_256_DIGEST]);
+
+/* PBKDF2's pseudorandom functions (RFC 8018 B.1): HMAC over each hash, as PBES2's
+ * AlgorithmIdentifiers name them (hmacWithSHA1 ... hmacWithSHA512-256). */
+#define HTTPASM_PRF_HMAC_SHA1        1
+#define HTTPASM_PRF_HMAC_SHA224      2
+#define HTTPASM_PRF_HMAC_SHA256      3
+#define HTTPASM_PRF_HMAC_SHA384      4
+#define HTTPASM_PRF_HMAC_SHA512      5
+#define HTTPASM_PRF_HMAC_SHA512_224  6
+#define HTTPASM_PRF_HMAC_SHA512_256  7
+
+/* PBKDF2 (RFC 8018 5.2; M3 step 2: PBES2's key derivation, PKCS #12's PBMAC1): out[0..length)
+ * derived from the password and salt by `iterations` rounds of the PRF (HTTPASM_PRF_HMAC_*). The
+ * password keys the HMAC once; each iteration is then the PRF's two compressions on blocks built
+ * in place, and the output's blocks, which do not depend on each other, are computed side by
+ * side. Constant time in the password and salt octets (their lengths and the iteration count are
+ * public). Returns 0, or -1 for an unknown PRF, 0 iterations, or a length of 0 or past RFC
+ * 8018's (2^32 - 1) * hLen (the block index is four octets) - nothing written then. Slow on purpose: the
+ * caller's iteration count is the cost an attacker pays per guess (RFC 8018 4.2 asks for 1,000 at
+ * least, and current password-storage guidance for far more). */
+int httpasm_pbkdf2(int prf, const uint8_t *password, size_t password_length, const uint8_t *salt,
+                   size_t salt_length, uint64_t iterations, uint8_t *out, size_t length);
 
 /* ------------------------------------------------------------------------------------------
  * ASN.1's encodings (ITU-T X.690): a reader of the Basic Encoding Rules and of their strict

@@ -3408,7 +3408,69 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
       and 3DES and RC2 (RFC 2268), decryption only, for older .pfx files; PBKDF2 (RFC 8018,
       HMAC-SHA-1/256/384/512); TLS 1.2's PRF (RFC 5246 5, SHA-256 and SHA-384). Each against
       NIST's and Wycheproof's vectors, with the CPU tiers and constant-time checks of M2's
-      primitives, and against OpenSSL in the benchmarks.
+      primitives, and against OpenSSL in the benchmarks. RFC 8018 B.1.2 names three more PRFs
+      PBES2 may carry - HMAC over SHA-224, SHA-512/224 and SHA-512/256 - and Wycheproof tests
+      PBES2 under them: they join (SHA-256's and SHA-512's compressions with their own H(0) and
+      a shorter digest), so a .pfx under any of RFC 8018's PRFs opens.
+      - **SHA-1** (done 2026-12-01): `crypto/sha1.asm`, v1's 80 rounds unrolled with the five
+        working variables renamed by the assembler, and the SHA extensions' version (sha1rnds4,
+        sha1nexte, sha1msg1/2: 2.8x v1 on 64 octets, 3.4x on 16 KiB - kept); the running hash in
+        SHA-256's context layout (112 octets, struct id 44), HMAC-SHA-1 and HKDF-SHA-1 by
+        `crypto/hmac.asm`'s macro (224 octets, id 45). NIST's ShortMsg, LongMsg and Monte Carlo
+        files, HMAC.rsp's 300 SHA-1 MACs, RFC 2202, Wycheproof's HMAC and HKDF files (RFC 5869's
+        SHA-1 cases among them), .NET on random messages, `tests/native/tiers` (every tier equal
+        to v1 against the guard page) and `ct.c` (passwords and keys under memcheck). Against
+        OpenSSL 3.0.13: 4.4x on 64 octets, 1.45x on 1 KiB, parity on 16 KiB (both at
+        sha1rnds4's latency); HMAC-SHA-1 5.8x and 2.7x. On the way, `httpasm_aes_init` writes
+        every octet of the key now: AES-128's four unused round-key slots are zeroed in both
+        schedules (a struct that held an AES-256 key kept its last round keys; tests/native/tiers
+        compares keys made at every tier octet for octet and met stale stack octets there once
+        the SHA-1 check ran before it) - `AesTests.WritesEveryOctetOfTheKey`, mutation-checked.
+      - **SHA-224 and the SHA-512/t** (done 2026-12-01): SHA-256's and SHA-512's compressions
+        (every tier of each) under their own H(0), FIPS 180-4 5.3.2 and 5.3.6; the finals share
+        `sha256_finish` and `sha512_finish` with the digest's length as a parameter (SHA-512/224's
+        28 octets end in half a word), and HMAC over each by `crypto/hmac.asm`'s macro without
+        HKDF (no protocol of the library derives keys with them). `Sha2Model` writes FIPS 180-4
+        out in C# - .NET has none of the three - and is held to .NET's SHA-256 and SHA-512, the
+        standard's examples, and the SHA-512/t IV generation function, which prints the IVs the
+        assembly carries. NIST's ShortMsg, LongMsg and Monte Carlo files for each, HMAC.rsp's
+        SHA-224 MACs, Wycheproof's three HMAC files (66 valid tags each, 106 to 109 invalid),
+        random messages against the model; `ct.c` covers the six functions, and
+        `tests/native/tiers` reaches their compressions at every tier through PBKDF2's PRFs.
+      - **AES-192, the decryption, CBC** (done 2026-12-01): `httpasm_aes_init` takes 24 octets
+        (twelve rounds; its schedule is v1's at every tier, a key being set up once per bag),
+        while `httpasm_aes_gcm_init` still refuses them before it calls it (no TLS or QUIC suite
+        has AES-192). `httpasm_aes_decrypt_block`: AES-NI's AESDEC over the equivalent inverse
+        cipher's keys (AESIMC of the middle ones, FIPS 197 5.3.5), and v1's
+        `ha_aes_ct_decrypt8`, eight blocks bitsliced: InvShiftRows as ShiftRows three times and
+        InvMixColumns as MixColumns three times (both have order 4), and the inverse S-box as
+        L(S(L(y))) with L the inverse affine map's linear part - the forward S-box's 115 gates
+        between two linear layers, proven by `specs/circuits.cs` on all 256 values and as the
+        whole emitted program (the S-box's 192 instructions and 13 spill slots, a linear layer on
+        each side). `crypto/cbc.asm`: CBC both
+        ways (NIST SP 800-38A 6.2; whole blocks, -1 otherwise, in place allowed), decryption
+        eight independent blocks at a time with the chain XORed in after, and
+        `httpasm_pkcs7_unpad` (RFC 5652 6.3, RFC 8018 6.1.1 step 4; blocks of 16, and of 8 for
+        DES and RC2) checking the pad in constant time - every octet of the last block read and
+        compared under a mask, the verdict made without a branch, so a forged pad's nearness to a
+        valid one does not show (a padding oracle's signal). FIPS 197 C.1-C.3 both ways and A.2's expansion; AESAVS's ECB
+        known answers both ways and CBC's (GFSbox, KeySbox, VarKey, VarTxt) at all three sizes;
+        Wycheproof's aes_cbc_pkcs5 (72 valid, 144 invalid: each refused by the length check or
+        the unpad); .NET's AES on random keys, IVs and messages, in place too. Against OpenSSL
+        3.0.13: 1.93x on AES-128-CBC decryption of 1 KiB, 1.66x AES-256; parity at 16 KiB (both
+        at AESDEC's throughput: VAES would double it, not taken - CBC serves 1-3 KiB bags);
+        encryption 1.20x (`benchmarks/README.md`).
+      - **PBKDF2** (done 2026-12-01): `crypto/pbkdf2.asm`, `httpasm_pbkdf2` under RFC 8018 B.1's
+        seven PRFs (HTTPASM_PRF_HMAC_SHA1 to _SHA512_256), one macro instance each: the
+        password's inner and outer states keyed once, and each iteration two compressions on
+        blocks padded once (only U itself is rewritten). It refuses an unknown PRF, no
+        iterations, no length, and a length past (2^32 - 1) hLen, writing nothing. RFC 6070's and
+        RFC 7914's derivations, Wycheproof's five PBKDF2 files (16,777,216 iterations among them)
+        and its fifteen PBES2 files - 1,260 tests of the derivation composed with AES-CBC and the
+        unpad, both ways, as step 5's PKCS#12 composes them - .NET's Rfc2898DeriveBytes on
+        random inputs, the model for the three PRFs .NET lacks. 2.69x OpenSSL on 2,048
+        iterations of HMAC-SHA256, 2.55x HMAC-SHA1 (whose two 20-octet blocks are independent
+        chains: interleaving them is the lever left).
    3. **The DER and PEM writers.** A builder that writes TLV with definite lengths into the
       caller's buffer, DER's rules held (minimal INTEGERs, SET OF sorted: X.690 11.6, the times'
       forms); PEM from DER (RFC 7468). Used by the OCSP requests of step 7 and by the tests'

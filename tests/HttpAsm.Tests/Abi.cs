@@ -253,6 +253,44 @@ internal struct HmacSha256Context
 }
 
 /// <summary>
+/// httpasm_sha1_ctx (httpasm.h, M3 step 2): a running SHA-1 hash, 112 octets in
+/// <see cref="Sha256Context"/>'s layout (the state's last three words zero). Copying the struct
+/// forks the hash.
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct Sha1Context
+{
+    /// <summary>H0-H4 of FIPS 180-4 6.1, then three zeros.</summary>
+    public fixed uint State[8];
+
+    /// <summary>Octets fed so far.</summary>
+    public ulong Length;
+
+    /// <summary>The next block's first <see cref="Buffered"/> octets.</summary>
+    public fixed byte Buffer[64];
+
+    /// <summary>How many octets wait in <see cref="Buffer"/> (0-63).</summary>
+    public uint Buffered;
+
+    /// <summary>Unused.</summary>
+    public uint Reserved;
+}
+
+/// <summary>
+/// httpasm_hmac_sha1_ctx (httpasm.h, M3 step 2): a running HMAC-SHA-1, 224 octets: the inner and
+/// outer hashes, each already past its key block.
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct HmacSha1Context
+{
+    /// <summary>The inner hash, fed the message.</summary>
+    public Sha1Context Inner;
+
+    /// <summary>The outer hash, fed the inner digest at the end.</summary>
+    public Sha1Context Outer;
+}
+
+/// <summary>
 /// httpasm_aes_key (httpasm.h): an expanded AES-128 or AES-256 key, 496 octets, both versions'
 /// round keys (FIPS 197's and the constant-time version's compressed ones). No alignment needed.
 /// </summary>

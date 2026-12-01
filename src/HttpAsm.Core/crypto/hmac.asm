@@ -13,7 +13,8 @@
 ; Everything here runs on the C ABI's hashes (crypto/sha256.asm, crypto/sha512.asm), whose
 ; compressions pick their versions per call; this file adds no version of its own.
 ;
-; One source for the three hashes: HMAC_FUNCTIONS (below) writes the six functions of one hash from
+; One source for the four hashes (SHA-1 joined in M3 step 2, for PKCS #12 and PBKDF2):
+; HMAC_FUNCTIONS (below) writes the six functions of one hash from
 ; its parameters (names, block and digest sizes, the context's size). Every count it repeats by
 ; is a literal of its invocation, never an equ: the coverage build preprocesses with nasm -E,
 ; which cannot evaluate an equ in %rep (tests/coverage/instrument.cs).
@@ -37,8 +38,8 @@ hmac_opad:  times 16 db 0x5c        ; and opad
 section .text
 
 ; -----------------------------------------------------------------------------
-; HMAC_FUNCTIONS name, hinit, hupdate, hfinal, hash, block, digest, ctx, block16, ctx16, digest16
-;   The six functions of HMAC and HKDF over one hash:
+; HMAC_FUNCTIONS name, hinit, hupdate, hfinal, hash, block, digest, ctx, block16, ctx16, digest16, hkdf
+;   The six functions of HMAC and HKDF over one hash (or HMAC's four alone, hkdf 0):
 ;     name     the suffix of the C ABI's names (sha256: httpasm_hmac_sha256_init, ...)
 ;     hinit, hupdate, hfinal, hash
 ;              the hash's init, update, final and one-shot functions (C ABI)
@@ -47,9 +48,12 @@ section .text
 ;     block16, ctx16, digest16
 ;              block / 16, the HMAC context's size / 16, and the digest's size / 16 rounded up,
 ;              as literals: the counts of the moves that fill, copy and wipe them
+;     hkdf     1: HKDF-Extract and HKDF-Expand too; 0: HMAC alone (M3 step 2: SHA-224 and the
+;              SHA-512/t, PBKDF2's PRFs, which no protocol of the library derives keys with -
+;              no untested functions in the ABI)
 ;   Each function is documented where httpasm.h declares it; the comments here say how.
 ; -----------------------------------------------------------------------------
-%macro HMAC_FUNCTIONS 11
+%macro HMAC_FUNCTIONS 12
 ; -----------------------------------------------------------------------------
 ; void httpasm_hmac_%1_init(httpasm_hmac_%1_ctx *h, const uint8_t *key, size_t n)
 ;   Starts an HMAC with the key key[0..n) (any length; 0 is the all-zero key). The inner hash is
@@ -211,6 +215,7 @@ httpasm_hmac_%1:
     ret
 .end:
 
+%if %12
 ; -----------------------------------------------------------------------------
 ; void httpasm_hkdf_%1_extract(const uint8_t *salt, size_t salt_length, const uint8_t *ikm,
 ;                              size_t ikm_length, uint8_t prk[%7])
@@ -322,14 +327,30 @@ httpasm_hkdf_%1_expand:
     ret
 .end:
   %pop
+%endif
 %endmacro
 
 ; SHA-256: 64-octet blocks, 32-octet digests, a 224-octet context (14 x 16).
-HMAC_FUNCTIONS sha256, httpasm_sha256_init, httpasm_sha256_update, httpasm_sha256_final, httpasm_sha256, 64, 32, httpasm_hmac_sha256_ctx, 4, 14, 2
+HMAC_FUNCTIONS sha256, httpasm_sha256_init, httpasm_sha256_update, httpasm_sha256_final, httpasm_sha256, 64, 32, httpasm_hmac_sha256_ctx, 4, 14, 2, 1
 
 ; SHA-384: 128-octet blocks, 48-octet digests, a 416-octet context (26 x 16).
-HMAC_FUNCTIONS sha384, httpasm_sha384_init, httpasm_sha512_update, httpasm_sha384_final, httpasm_sha384, 128, 48, httpasm_hmac_sha384_ctx, 8, 26, 3
+HMAC_FUNCTIONS sha384, httpasm_sha384_init, httpasm_sha512_update, httpasm_sha384_final, httpasm_sha384, 128, 48, httpasm_hmac_sha384_ctx, 8, 26, 3, 1
 
 ; SHA-512: SHA-384's blocks and context (the same httpasm_sha512_ctx, started by its own init),
 ; 64-octet digests: HKDF-Expand's limit is 255 * 64 = 16320 octets.
-HMAC_FUNCTIONS sha512, httpasm_sha512_init, httpasm_sha512_update, httpasm_sha512_final, httpasm_sha512, 128, 64, httpasm_hmac_sha512_ctx, 8, 26, 4
+HMAC_FUNCTIONS sha512, httpasm_sha512_init, httpasm_sha512_update, httpasm_sha512_final, httpasm_sha512, 128, 64, httpasm_hmac_sha512_ctx, 8, 26, 4, 1
+
+; SHA-1 (M3 step 2: PKCS #12's MAC and key derivation, PBKDF2's default PRF): SHA-256's blocks
+; and context layout (httpasm_sha1_ctx keeps its offsets, so the context is 224 octets, 14 x 16),
+; 20-octet digests - the stack copies of a digest take two 16-octet moves (the 32 octets the
+; frames reserve), while the hash's final and ha_copy_short write exactly 20 into the caller's
+; buffers. HKDF over SHA-1 comes with it: RFC 5869's test cases 4 to 7 are SHA-1's.
+HMAC_FUNCTIONS sha1, httpasm_sha1_init, httpasm_sha1_update, httpasm_sha1_final, httpasm_sha1, 64, 20, httpasm_hmac_sha1_ctx, 4, 14, 2, 1
+
+; HMAC alone over the truncated SHA-2s (M3 step 2: RFC 8018 B.1.2's remaining PRFs, for PBKDF2):
+; each in the context of the hash underneath - SHA-224 in HMAC-SHA256's (64-octet blocks), the
+; SHA-512/t in HMAC-SHA512's (128-octet blocks) - with its own init, final and one-shot hash, and
+; its digest: 28 octets (two 16-octet moves cover the stack copies, as SHA-1's 20 do) or 32.
+HMAC_FUNCTIONS sha224, httpasm_sha224_init, httpasm_sha256_update, httpasm_sha224_final, httpasm_sha224, 64, 28, httpasm_hmac_sha256_ctx, 4, 14, 2, 0
+HMAC_FUNCTIONS sha512_224, httpasm_sha512_224_init, httpasm_sha512_update, httpasm_sha512_224_final, httpasm_sha512_224, 128, 28, httpasm_hmac_sha512_ctx, 8, 26, 2, 0
+HMAC_FUNCTIONS sha512_256, httpasm_sha512_256_init, httpasm_sha512_update, httpasm_sha512_256_final, httpasm_sha512_256, 128, 32, httpasm_hmac_sha512_ctx, 8, 26, 2, 0

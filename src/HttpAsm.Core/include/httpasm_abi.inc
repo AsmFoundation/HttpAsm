@@ -246,6 +246,40 @@ HTTPASM_SHA256_DIGEST           equ 32      ; octets of a digest
 HTTPASM_SHA256_BLOCK            equ 64      ; octets of a block (HMAC's key padding)
 
 ; -----------------------------------------------------------------------------
+; httpasm_sha1_ctx: a running SHA-1 hash (FIPS 180-4; M3: PKCS #12, PBKDF2, OCSP's CertID - never
+; a signature's hash the library trusts, RFC 9155), 112 octets: SHA-256's layout field for field
+; (the state's last three dwords zero), so the two hashes' running code and HMAC's contexts share
+; their offsets and sizes. httpasm_sha1_init sets it, _update feeds it, _final writes the digest
+; and wipes it; copying it forks the hash.
+; -----------------------------------------------------------------------------
+struc httpasm_sha1_ctx
+    .state:             resd 8      ; H0-H4 of FIPS 180-4 6.1, as native dwords, then three zeros
+    .length:            resq 1      ; octets fed so far, the buffered ones included
+    .buffer:            resb 64     ; the next block's first .buffered octets
+    .buffered:          resd 1      ; 0-63
+    .reserved:          resd 1
+endstruc
+
+HTTPASM_SHA1_DIGEST             equ 20      ; octets of a digest
+HTTPASM_SHA1_BLOCK              equ 64      ; octets of a block (HMAC's key padding)
+
+; The truncated SHA-2s (M3 step 2, RFC 8018 B.1.2's PRFs): SHA-224 in an httpasm_sha256_ctx,
+; SHA-512/224 and SHA-512/256 in an httpasm_sha512_ctx, each its own H(0) and digest length.
+HTTPASM_SHA224_DIGEST           equ 28
+HTTPASM_SHA512_224_DIGEST       equ 28
+HTTPASM_SHA512_256_DIGEST       equ 32
+
+; PBKDF2's pseudorandom functions (RFC 8018 B.1; httpasm_pbkdf2's first argument): HMAC over each
+; hash, as PBES2's AlgorithmIdentifiers name them (hmacWithSHA1 ... hmacWithSHA512-256).
+HTTPASM_PRF_HMAC_SHA1           equ 1
+HTTPASM_PRF_HMAC_SHA224         equ 2
+HTTPASM_PRF_HMAC_SHA256         equ 3
+HTTPASM_PRF_HMAC_SHA384         equ 4
+HTTPASM_PRF_HMAC_SHA512         equ 5
+HTTPASM_PRF_HMAC_SHA512_224     equ 6
+HTTPASM_PRF_HMAC_SHA512_256     equ 7
+
+; -----------------------------------------------------------------------------
 ; httpasm_aes_key: an expanded AES-128 or AES-256 key (FIPS 197 5.2), 496 octets, both
 ; versions' schedules (crypto/aes.asm): any tier can use a key any tier made. No alignment is
 ; required: the code loads round keys with unaligned moves or copies them to its stack.
@@ -480,6 +514,16 @@ HTTPASM_SHA512_BLOCK            equ 128     ; octets of a block (both; HMAC's ke
 struc httpasm_hmac_sha256_ctx
     .inner:             resb httpasm_sha256_ctx_size    ; fed the message (update)
     .outer:             resb httpasm_sha256_ctx_size    ; fed the inner digest (final)
+endstruc
+
+; -----------------------------------------------------------------------------
+; httpasm_hmac_sha1_ctx: a running HMAC-SHA-1 (FIPS 198-1; M3: PKCS #12's MAC and PBKDF2's
+; default PRF), 224 octets: httpasm_hmac_sha256_ctx's shape over two httpasm_sha1_ctx, with the
+; same reuse by copy (PBKDF2 copies a keyed context for each of its iterations).
+; -----------------------------------------------------------------------------
+struc httpasm_hmac_sha1_ctx
+    .inner:             resb httpasm_sha1_ctx_size      ; fed the message (update)
+    .outer:             resb httpasm_sha1_ctx_size      ; fed the inner digest (final)
 endstruc
 
 ; -----------------------------------------------------------------------------

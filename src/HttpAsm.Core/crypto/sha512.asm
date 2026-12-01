@@ -6,7 +6,8 @@
 ; TLS_AES_256_GCM_SHA384, ECDSA over P-384 and Ed25519 (RFC 8032: SHA-512) are built on them.
 ;
 ; SHA-384 is SHA-512 started from another H(0) and cut to its first 48 octets, so both share
-; one context layout (httpasm_sha512_ctx), one update and one compression.
+; one context layout (httpasm_sha512_ctx), one update and one compression. So do SHA-512/224 and
+; SHA-512/256 (5.3.6, 6.7; M3 step 2: PRFs PBES2 may carry): their own H(0)s, 28 and 32 octets.
 ;
 ; ha_sha512_blocks has two versions, chosen once per call (HA_CPU_PICK1), never per block:
 ;   v1 (any x86-64): FIPS 180-4 6.4.2's 80 rounds unrolled on 64-bit words, the working
@@ -99,6 +100,17 @@ align 16
 sha384_iv:
     dq 0xcbbb9d5dc1059ed8, 0x629a292a367cd507, 0x9159015a3070dd17, 0x152fecd8f70e5939
     dq 0x67332667ffc00b31, 0x8eb44a8768581511, 0xdb0c2e0d64f98fa7, 0x47b5481dbefa4fa4
+; H(0) of SHA-512/224 (5.3.6.1) and SHA-512/256 (5.3.6.2), M3 step 2: what 5.3.6's IV
+; generation function makes - SHA-512 from H(0) ^ a5a5a5a5a5a5a5a5 of "SHA-512/224" and
+; "SHA-512/256" - as the standard prints them (Sha2ModelTests derives them again).
+align 16
+sha512_224_iv:
+    dq 0x8c3d37c819544da2, 0x73e1996689dcd4d6, 0x1dfab7ae32ff9c82, 0x679dd514582f9fcf
+    dq 0x0f6d2b697bd44da8, 0x77e36f7304c48942, 0x3f9d85a86a1d36c8, 0x1112e6ad91d692a1
+align 16
+sha512_256_iv:
+    dq 0x22312194fc2bf72c, 0x9f555fa3c84c64c2, 0x2393b86b6f53b151, 0x963877195940eabd
+    dq 0x96283ee2a88effe3, 0xbe5e1e2553863992, 0x2b0199fc2c85b8aa, 0x0eb72ddc81c52ca2
 
 section .text
 
@@ -572,6 +584,22 @@ httpasm_sha384_init:
     jmp     sha512_start
 .end:
 
+; void httpasm_sha512_224_init(httpasm_sha512_ctx *h), httpasm_sha512_256_init (M3 step 2): a new
+; SHA-512/224 or SHA-512/256 hash, SHA-384's way - the same context from another H(0).
+global httpasm_sha512_224_init:function (httpasm_sha512_224_init.end - httpasm_sha512_224_init)
+align 16
+httpasm_sha512_224_init:
+    lea     rsi, [rel sha512_224_iv]
+    jmp     sha512_start
+.end:
+
+global httpasm_sha512_256_init:function (httpasm_sha512_256_init.end - httpasm_sha512_256_init)
+align 16
+httpasm_sha512_256_init:
+    lea     rsi, [rel sha512_256_iv]
+    jmp     sha512_start
+.end:
+
 ; -----------------------------------------------------------------------------
 ; void httpasm_sha512_update(httpasm_sha512_ctx *h, const uint8_t *data, size_t n)
 ;   Feeds n octets to a SHA-512 or a SHA-384 hash (0 is allowed). Whole blocks are compressed
@@ -634,9 +662,10 @@ httpasm_sha512_update:
 ; -----------------------------------------------------------------------------
 ; sha512_finish: the padding of FIPS 180-4 5.1.2 (0x80, zeros, the length in bits as 128 bits
 ; big-endian) in a zeroed stack pad, its last one or two blocks, then the first rdx octets of
-; the state, big-endian (64 for SHA-512, 48 for SHA-384); h and the pad wiped after: they held
-; the message's last octets (an HMAC key's padding, a TLS secret's).
-;   In: rdi = h, rsi = the digest's destination, edx = its length (64 or 48).
+; the state, big-endian (64 for SHA-512, 48 for SHA-384; M3 step 2: 32 for SHA-512/256, 28 for
+; SHA-512/224 - exactly that many written); h and the pad wiped after: they held the message's
+; last octets (an HMAC key's padding, a TLS secret's).
+;   In: rdi = h, rsi = the digest's destination, edx = its length (64, 48, 32 or 28).
 ;   Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 F5_PAD      equ 0           ; two blocks: the padding needs the second past 111 octets
@@ -681,15 +710,24 @@ sha512_finish:
     lea     rdi, [rbx + httpasm_sha512_ctx.state]
     lea     rsi, [rsp + F5_PAD]
     call    ha_sha512_blocks
-    ; The digest: the state's qwords big-endian, the first 6 or all 8.
+    ; The digest: the state's qwords big-endian, the first 6 or all 8 - or, for SHA-512/224's 28
+    ; octets (M3 step 2), three and the high half of the fourth: after bswap a qword's first four
+    ; big-endian octets are its low dword, written alone, so nothing lands past the 28th.
     xor     ecx, ecx
 .digest:
     mov     rax, [rbx + httpasm_sha512_ctx.state + rcx]
     bswap   rax
+    lea     edx, [rcx + 8]
+    cmp     edx, r13d
+    ja      .half                           ; four octets left (28: SHA-512/224)
     mov     [r12 + rcx], rax
-    add     ecx, 8
+    mov     ecx, edx
     cmp     ecx, r13d
     jb      .digest
+    jmp     .written
+.half:
+    mov     [r12 + rcx], eax
+.written:
     pxor    xmm0, xmm0                      ; the wipes: h's 208 octets, the pad's 256
 %assign i 0
 %rep 13
@@ -728,6 +766,22 @@ httpasm_sha384_final:
     jmp     sha512_finish
 .end:
 
+; void httpasm_sha512_224_final(httpasm_sha512_ctx *h, uint8_t digest[28]), and
+; httpasm_sha512_256_final (digest[32]) (M3 step 2): as SHA-384's, their own lengths.
+global httpasm_sha512_224_final:function (httpasm_sha512_224_final.end - httpasm_sha512_224_final)
+align 16
+httpasm_sha512_224_final:
+    mov     edx, HTTPASM_SHA512_224_DIGEST
+    jmp     sha512_finish
+.end:
+
+global httpasm_sha512_256_final:function (httpasm_sha512_256_final.end - httpasm_sha512_256_final)
+align 16
+httpasm_sha512_256_final:
+    mov     edx, HTTPASM_SHA512_256_DIGEST
+    jmp     sha512_finish
+.end:
+
 ; -----------------------------------------------------------------------------
 ; void httpasm_sha512(const uint8_t *data, size_t n, uint8_t digest[64])
 ; void httpasm_sha384(const uint8_t *data, size_t n, uint8_t digest[48])
@@ -748,6 +802,24 @@ align 16
 httpasm_sha384:
     lea     rcx, [rel sha384_iv]
     mov     r8d, HTTPASM_SHA384_DIGEST
+    jmp     sha512_oneshot
+.end:
+
+; void httpasm_sha512_224(data, n, digest[28]), httpasm_sha512_256(data, n, digest[32]) (M3 step
+; 2): the one-shots, through sha512_oneshot with their H(0) and length.
+global httpasm_sha512_224:function (httpasm_sha512_224.end - httpasm_sha512_224)
+align 16
+httpasm_sha512_224:
+    lea     rcx, [rel sha512_224_iv]
+    mov     r8d, HTTPASM_SHA512_224_DIGEST
+    jmp     sha512_oneshot
+.end:
+
+global httpasm_sha512_256:function (httpasm_sha512_256.end - httpasm_sha512_256)
+align 16
+httpasm_sha512_256:
+    lea     rcx, [rel sha512_256_iv]
+    mov     r8d, HTTPASM_SHA512_256_DIGEST
     jmp     sha512_oneshot
 .end:
 

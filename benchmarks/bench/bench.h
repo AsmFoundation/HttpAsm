@@ -126,7 +126,12 @@
     X(httpasm_tls13_session_save)   \
     X(httpasm_tls13_negotiated)     \
     X(httpasm_tls13_resumed)        \
-    X(httpasm_tls13_wipe)
+    X(httpasm_tls13_wipe)           \
+    X(httpasm_sha1)                 \
+    X(httpasm_hmac_sha1)            \
+    X(httpasm_aes_cbc_encrypt)      \
+    X(httpasm_aes_cbc_decrypt)      \
+    X(httpasm_pbkdf2)
 
 #define BENCH_API_FIELD(name) __typeof__(&name) name;
 
@@ -273,6 +278,26 @@ void bench_sha384(const bench_build *b, const bench_case *c, long calls);
 /* bench_hmac_sha256: httpasm_hmac_sha256 of the case's message under a fixed 32-octet key (a TLS
  * traffic secret's size), `calls` times (suite_rivals.c). */
 void bench_hmac_sha256(const bench_build *b, const bench_case *c, long calls);
+
+/* bench_sha1, bench_hmac_sha1 (M3 step 2): httpasm_sha1 of the case's message, and
+ * httpasm_hmac_sha1 of it under bench_hmac_sha256's key, `calls` times (suite_rivals.c): PKCS
+ * #12's and PBKDF2's hash and MAC. Batches for any suite, as bench_sha256. */
+void bench_sha1(const bench_build *b, const bench_case *c, long calls);
+void bench_hmac_sha1(const bench_build *b, const bench_case *c, long calls);
+
+/* bench_aes128_cbc_decrypt, bench_aes256_cbc_decrypt, bench_aes128_cbc_encrypt (M3 step 2): raw
+ * CBC of the case's message under a key of the case's first 16 or 32 octets (made once per
+ * batch) and a fixed IV, `calls` times (suite_rivals.c): PBES2's decryption, and the chained
+ * encryption. Batches for any suite, as bench_sha256. */
+void bench_aes128_cbc_decrypt(const bench_build *b, const bench_case *c, long calls);
+void bench_aes256_cbc_decrypt(const bench_build *b, const bench_case *c, long calls);
+void bench_aes128_cbc_encrypt(const bench_build *b, const bench_case *c, long calls);
+
+/* bench_pbkdf2_sha256, bench_pbkdf2_sha1 (M3 step 2): httpasm_pbkdf2 with 2,048 iterations (OpenSSL's
+ * PKCS12_DEFAULT_ITER) into 32 octets (an AES-256 key), the case's first 16 octets the password
+ * and the next 16 the salt, `calls` times (suite_rivals.c). */
+void bench_pbkdf2_sha256(const bench_build *b, const bench_case *c, long calls);
+void bench_pbkdf2_sha1(const bench_build *b, const bench_case *c, long calls);
 
 /* bench_hkdf_expand: httpasm_hkdf_sha256_expand of the case's length (its data is the info),
  * from a fixed 32-octet PRK, `calls` times: TLS 1.3's key schedule is made of such calls

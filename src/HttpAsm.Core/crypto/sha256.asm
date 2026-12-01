@@ -2,7 +2,9 @@
 ; crypto/sha256.asm - SHA-256 (FIPS 180-4 sections 5.1.1, 5.3.3, 6.2): the running hash of the
 ; C ABI (httpasm_sha256_init, _update, _final), its one-shot form (httpasm_sha256), and
 ; ha_sha256_blocks, the compression of whole 64-octet blocks that HMAC, HKDF and TLS's
-; transcript hash build on.
+; transcript hash build on. And SHA-224 (5.3.2, 6.3; M3 step 2: a PRF PBES2 may carry): the same
+; computation from its own H(0), the first 28 octets - httpasm_sha224_init, _final and
+; httpasm_sha224, fed by httpasm_sha256_update in the same context.
 ;
 ; ha_sha256_blocks has two versions, chosen once per call (HA_CPU_PICK), never per block:
 ;   v1   any x86-64: FIPS 180-4 6.2.2's 64 rounds unrolled, the working variables a-h in
@@ -38,6 +40,10 @@ sha256_bswap:
 ; H(0), the initial hash value (FIPS 180-4 5.3.3).
 sha256_iv:
     dd 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
+; SHA-224's H(0) (FIPS 180-4 5.3.2; M3 step 2): the second 32 bits of the fractional parts of the
+; square roots of the 9th to 16th primes. 16-octet aligned for movdqa, as sha256_iv (32 octets on).
+sha224_iv:
+    dd 0xc1059ed8, 0x367cd507, 0x3070dd17, 0xf70e5939, 0xffc00b31, 0x68581511, 0x64f98fa7, 0xbefa4fa4
 
 section .text
 
@@ -352,6 +358,25 @@ httpasm_sha256_init:
 .end:
 
 ; -----------------------------------------------------------------------------
+; void httpasm_sha224_init(httpasm_sha256_ctx *h)
+;   A new SHA-224 hash (M3 step 2): SHA-256's context from SHA-224's H(0), nothing fed; fed by
+;   httpasm_sha256_update, finished by httpasm_sha224_final. Writes the state, the length and the
+;   count, as SHA-256's init does.
+; -----------------------------------------------------------------------------
+global httpasm_sha224_init:function (httpasm_sha224_init.end - httpasm_sha224_init)
+align 16
+httpasm_sha224_init:
+    movdqa  xmm0, [rel sha224_iv]
+    movdqa  xmm1, [rel sha224_iv + 16]
+    movdqu  [rdi + httpasm_sha256_ctx.state], xmm0
+    movdqu  [rdi + httpasm_sha256_ctx.state + 16], xmm1
+    xor     eax, eax
+    mov     [rdi + httpasm_sha256_ctx.length], rax
+    mov     [rdi + httpasm_sha256_ctx.buffered], rax    ; .buffered and .reserved
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
 ; void httpasm_sha256_update(httpasm_sha256_ctx *h, const uint8_t *data, size_t n)
 ;   Feeds n octets (0 is allowed, data may then be anything). Whole blocks are compressed
 ;   straight from data; only a partial block's octets are copied into h.
@@ -412,24 +437,46 @@ httpasm_sha256_update:
 
 ; -----------------------------------------------------------------------------
 ; void httpasm_sha256_final(httpasm_sha256_ctx *h, uint8_t digest[32])
-;   The padding of FIPS 180-4 5.1.1 (0x80, zeros, the length in bits as 64 bits big-endian),
-;   its last one or two blocks, and the digest, big-endian. The padded blocks are built in a
-;   zeroed pad on the stack (the buffered octets, 0x80, the length: no octet-by-octet zeroing)
-;   and compressed from there. Then h and the pad are wiped to zeros: they held the message's
-;   last octets (an HMAC key's padding, a TLS secret's); another hash starts with
-;   httpasm_sha256_init.
+; void httpasm_sha224_final(httpasm_sha256_ctx *h, uint8_t digest[28])   (M3 step 2)
+;   The digest of everything fed (sha256_finish); which final decides the digest's length only.
 ; -----------------------------------------------------------------------------
-FIN_PAD     equ 0           ; two blocks: the padding needs the second past 55 octets
-FIN_FRAME   equ 128         ; the pad; the frame takes 8 more, so rsp stays 16-byte aligned
-
 global httpasm_sha256_final:function (httpasm_sha256_final.end - httpasm_sha256_final)
 align 16
 httpasm_sha256_final:
+    mov     edx, HTTPASM_SHA256_DIGEST
+    jmp     sha256_finish
+.end:
+
+global httpasm_sha224_final:function (httpasm_sha224_final.end - httpasm_sha224_final)
+align 16
+httpasm_sha224_final:
+    mov     edx, HTTPASM_SHA224_DIGEST
+    jmp     sha256_finish
+.end:
+
+; -----------------------------------------------------------------------------
+; sha256_finish: the padding of FIPS 180-4 5.1.1 (0x80, zeros, the length in bits as 64 bits
+;   big-endian), its last one or two blocks, and the first edx octets of the state, big-endian -
+;   32 for SHA-256, 28 for SHA-224 (seven words: nothing is written past them). The padded blocks
+;   are built in a zeroed pad on the stack (the buffered octets, 0x80, the length: no
+;   octet-by-octet zeroing) and compressed from there. Then h and the pad are wiped to zeros:
+;   they held the message's last octets (an HMAC key's padding, a TLS secret's); another hash
+;   starts with an init.
+;   In: rdi = h, rsi = the digest's destination, edx = its length (32 or 28).
+;   Keeps rbp, r14, r15 and the callee-saved registers it pushes.
+; -----------------------------------------------------------------------------
+FIN_PAD     equ 0           ; two blocks: the padding needs the second past 55 octets
+FIN_FRAME   equ 128         ; the pad; three pushes + 128 keep rsp 16-byte aligned for the calls
+
+align 16
+sha256_finish:
     push    rbx
     push    r12
-    sub     rsp, FIN_FRAME + 8              ; two pushes + 136: aligned for the calls
+    push    r13
+    sub     rsp, FIN_FRAME
     mov     rbx, rdi
     mov     r12, rsi
+    mov     r13d, edx                       ; the digest's octets
     pxor    xmm0, xmm0
 %assign i 0
 %rep 8
@@ -457,12 +504,18 @@ httpasm_sha256_final:
     lea     rsi, [rsp + FIN_PAD]
     call    ha_sha256_blocks
 %assign i 0
-%rep 8
+%rep 7
     mov     eax, [rbx + httpasm_sha256_ctx.state + 4 * i]
     bswap   eax
     mov     [r12 + 4 * i], eax
   %assign i i + 1
 %endrep
+    cmp     r13d, HTTPASM_SHA256_DIGEST
+    jb      .seven                          ; SHA-224: seven words, the caller's 28 octets alone
+    mov     eax, [rbx + httpasm_sha256_ctx.state + 28]
+    bswap   eax
+    mov     [r12 + 28], eax
+.seven:
     pxor    xmm0, xmm0                      ; the wipes: h's 112 octets, the pad's 128
 %assign i 0
 %rep 7
@@ -474,11 +527,11 @@ httpasm_sha256_final:
     movdqa  [rsp + FIN_PAD + 16 * i], xmm0
   %assign i i + 1
 %endrep
-    add     rsp, FIN_FRAME + 8
+    add     rsp, FIN_FRAME
+    pop     r13
     pop     r12
     pop     rbx
     ret
-.end:
 
 ; -----------------------------------------------------------------------------
 ; void httpasm_sha256(const uint8_t *data, size_t n, uint8_t digest[32])
@@ -504,6 +557,37 @@ httpasm_sha256:
     mov     rdi, rsp
     mov     rsi, r14
     call    httpasm_sha256_final
+    add     rsp, httpasm_sha256_ctx_size
+    pop     r14
+    pop     r13
+    pop     r12
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; void httpasm_sha224(const uint8_t *data, size_t n, uint8_t digest[28])   (M3 step 2)
+;   The SHA-224 digest of n octets at once: httpasm_sha256's frame with SHA-224's init and final
+;   (the final wipes the context on the stack).
+; -----------------------------------------------------------------------------
+global httpasm_sha224:function (httpasm_sha224.end - httpasm_sha224)
+align 16
+httpasm_sha224:
+    push    r12
+    push    r13
+    push    r14
+    sub     rsp, httpasm_sha256_ctx_size        ; 112: three pushes + 112 keep rsp aligned
+    mov     r12, rdi
+    mov     r13, rsi
+    mov     r14, rdx
+    mov     rdi, rsp
+    call    httpasm_sha224_init
+    mov     rdi, rsp
+    mov     rsi, r12
+    mov     rdx, r13
+    call    httpasm_sha256_update
+    mov     rdi, rsp
+    mov     rsi, r14
+    call    httpasm_sha224_final
     add     rsp, httpasm_sha256_ctx_size
     pop     r14
     pop     r13

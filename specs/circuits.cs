@@ -13,6 +13,11 @@
 //                            16-octet all-ones constant ha_aes_ones (for xnor). No flags, no
 //                            branch, no address depends on the state.
 //   HA_AES_SBOX_SPILLS       how many spill slots the macro uses.
+//   HA_AES_INV_SBOX_SSE2 spill   (M3 step 2) the inverse S-box for the decryption, in place on
+//                            the same registers: the inverse affine map's linear map L (three
+//                            XORs an output bit, two complements), the S-box macro, L again -
+//                            L(S(L(y))) is InvS(y) (the class InverseSbox has why), proven value
+//                            by value and then as the whole program the macro expands to.
 //
 // The register allocation. The program is straight-line and every value is assigned once, so
 // every value's next use is known in advance. Values stay in the 16 XMM registers; when a
@@ -59,7 +64,13 @@ try
     circuit.Prove(sbox);
     Allocation allocation = Allocator.Allocate(circuit);
     Model.Prove(allocation, sbox);
-    string text = Emitter.Write(circuit, allocation);
+    // M3 step 2: the inverse S-box for the decryption - the construction proven value by value,
+    // then the whole program the macro expands to (L, the S-box's instructions, L) on all inputs
+    byte[] inv = Fips197.InvSbox(sbox);
+    InverseSbox.Prove(sbox, inv);
+    List<Instruction> pre = InverseSbox.LinearProgram("before"), post = InverseSbox.LinearProgram("after");
+    Model.Prove([.. pre, .. allocation.Instructions, .. post], inv, "the inverse S-box's program");
+    string text = Emitter.Write(circuit, allocation) + Emitter.WriteInverse(pre, post);
     string target = Path.Combine(root, "src", "HttpAsm.Core", "include", "generated", "aes_sbox.inc");
     if (check)
     {
@@ -266,6 +277,48 @@ static class Fips197
         return s;
     }
 
+    /// <summary>
+    /// The inverse S-box (FIPS 197 5.3.2: InvSubBytes undoes SubBytes): the inverse permutation of
+    /// <paramref name="sbox"/>, checked against FIPS 197 figure 14 at three points.
+    /// </summary>
+    /// <param name="sbox">The S-box (a permutation of 0-255).</param>
+    /// <returns>The 256 values.</returns>
+    /// <exception cref="ProofException">A spot check fails, or the S-box is no permutation.</exception>
+    public static byte[] InvSbox(byte[] sbox)
+    {
+        var inv = new byte[256];
+        var seen = new bool[256];
+        for (int x = 0; x < 256; x++)
+        {
+            if (seen[sbox[x]])
+            {
+                throw new ProofException("the S-box is not a permutation");
+            }
+
+            seen[sbox[x]] = true;
+            inv[sbox[x]] = (byte)x;
+        }
+
+        if (inv[0x00] != 0x52 || inv[0x53] != 0x50 || inv[0xFF] != 0x7D)
+        {
+            throw new ProofException("the computed inverse S-box fails FIPS 197 figure 14's values at 00, 53, ff");
+        }
+
+        return inv;
+    }
+
+    /// <summary>
+    /// The inverse affine map's linear part (FIPS 197 5.3.2): bit i of the result is
+    /// b_(i+2) + b_(i+5) + b_(i+7), indices mod 8 - the three input bits each output bit takes.
+    /// Its constant is 0x05 (<see cref="InverseAffineConstant"/>).
+    /// </summary>
+    /// <returns>For each output bit i, its three input bits.</returns>
+    public static int[][] InverseAffineRows() =>
+        [.. Enumerable.Range(0, 8).Select(i => new[] { (i + 2) & 7, (i + 5) & 7, (i + 7) & 7 })];
+
+    /// <summary>The inverse affine map's constant (FIPS 197 5.3.2): 0x05.</summary>
+    public const int InverseAffineConstant = 0x05;
+
     /// <summary>The product of two field elements, reduced modulo x^8 + x^4 + x^3 + x + 1.</summary>
     /// <param name="a">An element (0-255).</param>
     /// <param name="b">An element (0-255).</param>
@@ -290,6 +343,82 @@ static class Fips197
         }
 
         return r;
+    }
+}
+
+/// <summary>
+/// The inverse S-box built on the forward one, for the constant-time AES decryption of
+/// crypto/aes.asm (M3 step 2). With A(x) = Mx + 0x63 the S-box's affine map and M^-1 its inverse's
+/// linear part (5.3.2), S(z) = A(z^-1), so z^-1 = M^-1 S(z) + M^-1 0x63 = L(S(z)) where L(v) =
+/// M^-1 v + 0x05; and InvS(y) = (A^-1(y))^-1 = L(S(A^-1(y))) = L(S(L(y))), A^-1 being L itself.
+/// So the inverse S-box is the forward circuit between two copies of one linear map - three
+/// XORs an output bit, and a complement of bits 0 and 2 - which <see cref="Prove"/> checks on
+/// all 256 inputs against the inverse table before anything is written.
+/// </summary>
+static class InverseSbox
+{
+    /// <summary>L on a value: <see cref="Fips197.InverseAffineRows"/> and the constant.</summary>
+    /// <param name="v">An octet.</param>
+    /// <returns>L(v).</returns>
+    public static int Linear(int v)
+    {
+        int[][] rows = Fips197.InverseAffineRows();
+        int r = 0;
+        for (int i = 0; i < 8; i++)
+        {
+            int bit = rows[i].Aggregate(0, (acc, j) => acc ^ ((v >> j) & 1));
+            r |= bit << i;
+        }
+
+        return r ^ Fips197.InverseAffineConstant;
+    }
+
+    /// <summary>The construction, value by value: L(S(L(y))) equals the inverse S-box for every y.</summary>
+    /// <param name="sbox">The S-box.</param>
+    /// <param name="inv">The inverse S-box.</param>
+    /// <exception cref="ProofException">A value differs.</exception>
+    public static void Prove(byte[] sbox, byte[] inv)
+    {
+        for (int y = 0; y < 256; y++)
+        {
+            if (Linear(sbox[Linear(y)]) != inv[y])
+            {
+                throw new ProofException($"L(S(L({y:x2}))) is not the inverse S-box's value there");
+            }
+        }
+    }
+
+    /// <summary>
+    /// L as SSE2 instructions on the bit planes in xmm0-xmm7: each output plane i into xmm(8 + i)
+    /// as the XOR of its three inputs (movdqa, pxor, pxor), the complement (pxor with ha_aes_ones)
+    /// of the planes the constant sets, then the eight back into xmm0-xmm7 - the S-box macro's
+    /// scratch registers, free on either side of it.
+    /// </summary>
+    /// <param name="where">"before" or "after" the S-box, for the comments.</param>
+    /// <returns>The instructions.</returns>
+    public static List<Instruction> LinearProgram(string where)
+    {
+        var program = new List<Instruction>();
+        int[][] rows = Fips197.InverseAffineRows();
+        for (int i = 0; i < 8; i++)
+        {
+            string dst = $"xmm{8 + i}";
+            string note = $"L {where}: bit {i} = b{rows[i][0]} ^ b{rows[i][1]} ^ b{rows[i][2]}";
+            program.Add(new Instruction("movdqa", dst, $"xmm{rows[i][0]}", note));
+            program.Add(new Instruction("pxor", dst, $"xmm{rows[i][1]}", note));
+            program.Add(new Instruction("pxor", dst, $"xmm{rows[i][2]}", note));
+            if (((Fips197.InverseAffineConstant >> i) & 1) != 0)
+            {
+                program.Add(new Instruction("pxor", dst, "ones", $"L {where}: bit {i} ^ 1 (the constant 0x05)"));
+            }
+        }
+
+        for (int i = 0; i < 8; i++)
+        {
+            program.Add(new Instruction("movdqa", $"xmm{i}", $"xmm{8 + i}", $"L {where}: bit {i} back"));
+        }
+
+        return program;
     }
 }
 
@@ -543,7 +672,16 @@ static class Model
     /// <param name="allocation">The generated program.</param>
     /// <param name="sbox">The S-box.</param>
     /// <exception cref="ProofException">An output plane differs.</exception>
-    public static void Prove(Allocation allocation, byte[] sbox)
+    public static void Prove(Allocation allocation, byte[] sbox) => Prove(allocation.Instructions, sbox, "the generated program");
+
+    /// <summary>Runs any program of the S-box's instruction set on all 256 inputs at once and
+    /// compares xmm0-xmm7 with a table's bit planes (the inverse S-box's program of M3 step 2:
+    /// the linear map, the S-box's own instructions, the linear map again).</summary>
+    /// <param name="program">The instructions.</param>
+    /// <param name="table">The function they must compute, octet to octet.</param>
+    /// <param name="what">The program's name, for the failure.</param>
+    /// <exception cref="ProofException">An output plane differs.</exception>
+    public static void Prove(List<Instruction> program, byte[] table, string what)
     {
         var state = new Dictionary<string, UInt128[]>(StringComparer.Ordinal);   // [low 128 inputs, high 128]
         for (int i = 0; i < 8; i++)
@@ -552,12 +690,14 @@ static class Model
         }
 
         UInt128[] ones = [UInt128.MaxValue, UInt128.MaxValue];
-        foreach (Instruction ins in allocation.Instructions)
+        foreach (Instruction ins in program)
         {
             UInt128[] src = ins.Src == "ones" ? ones : state[ins.Src];
             state[ins.Dst] = ins.Op switch
             {
                 "movdqa" => [src[0], src[1]],
+                // a pxor into a register no instruction wrote yet would read an undefined value:
+                // the dictionary throws there (KeyNotFoundException), which fails the run loudly
                 "pxor" => [state[ins.Dst][0] ^ src[0], state[ins.Dst][1] ^ src[1]],
                 _ => [state[ins.Dst][0] & src[0], state[ins.Dst][1] & src[1]],
             };
@@ -565,10 +705,10 @@ static class Model
 
         for (int i = 0; i < 8; i++)
         {
-            UInt128[] want = Plane(x => (sbox[x] >> i) & 1);
+            UInt128[] want = Plane(x => (table[x] >> i) & 1);
             if (state[$"xmm{i}"][0] != want[0] || state[$"xmm{i}"][1] != want[1])
             {
-                throw new ProofException($"the generated program leaves a wrong bit {i} in xmm{i}");
+                throw new ProofException($"{what} leaves a wrong bit {i} in xmm{i}");
             }
         }
     }
@@ -627,5 +767,46 @@ static class Emitter
 
         s.Append("%endmacro\n");
         return s.ToString();
+    }
+
+    /// <summary>
+    /// The inverse S-box's macro (M3 step 2, AES decryption), appended to the file: the linear map
+    /// L, the forward S-box's macro, L again (<see cref="InverseSbox"/>), proven as one program.
+    /// </summary>
+    /// <param name="pre">L before the S-box.</param>
+    /// <param name="post">L after it.</param>
+    /// <returns>The text, "\n" line ends.</returns>
+    public static string WriteInverse(List<Instruction> pre, List<Instruction> post)
+    {
+        var s = new StringBuilder();
+        s.Append('\n');
+        s.Append("; HA_AES_INV_SBOX_SSE2 spill: the inverse S-box (FIPS 197 5.3.2) in place on xmm0-xmm7, for the\n");
+        s.Append("; decryption: L, the S-box above, L again, L(v) = M^-1 v + 0x05 the inverse affine map\n");
+        s.Append("; (specs/circuits.cs InverseSbox has the algebra). Proven on all 256 inputs, the S-box's\n");
+        s.Append("; instructions included. Uses what HA_AES_SBOX_SSE2 uses. Constant time, as it is.\n");
+        s.Append("%macro HA_AES_INV_SBOX_SSE2 1\n");
+        foreach (Instruction ins in pre)
+        {
+            s.Append(Line(ins));
+        }
+
+        s.Append("    HA_AES_SBOX_SSE2 %1\n");
+        foreach (Instruction ins in post)
+        {
+            s.Append(Line(ins));
+        }
+
+        s.Append("%endmacro\n");
+        return s.ToString();
+    }
+
+    /// <summary>One instruction of a linear map as a line of the macro (registers and the
+    /// all-ones constant only: L has no spills).</summary>
+    /// <param name="ins">The instruction.</param>
+    /// <returns>The line, with its comment and "\n".</returns>
+    private static string Line(Instruction ins)
+    {
+        string src = ins.Src == "ones" ? "[rel ha_aes_ones]" : ins.Src;
+        return $"    {ins.Op,-8}{ins.Dst}, {src}".PadRight(44) + "; " + ins.Note + "\n";
     }
 }

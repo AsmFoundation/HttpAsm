@@ -228,6 +228,56 @@ LIB_B=/path/to/before ROUNDS=5 benchmarks/tls.sh 10   # the A/B: the tree agains
 
 ## Results
 
+**2026-12-01: AES-CBC and PBKDF2 (M3 step 2).** `rivals/aes128_cbc_decrypt/*`,
+`rivals/aes256_cbc_decrypt/*`, `rivals/aes128_cbc_encrypt/*`, `rivals/pbkdf2_hmac_sha256/*` and
+`rivals/pbkdf2_hmac_sha1/*` (new), 41 rounds, against the machine's OpenSSL 3.0.13 (an EVP
+cipher context set up once and re-initialized with the IV each call, as a caller decrypting
+many bags would; PKCS5_PBKDF2_HMAC):
+
+| Case | best (AES-NI, SHA extensions) | v1 | OpenSSL 3.0.13 | |
+|---|---:|---:|---:|---|
+| AES-128-CBC decrypt, 1 KiB | 118 ns (8.76 octets/ns) | 8.14 us | 228 ns | 1.93x OpenSSL |
+| AES-256-CBC decrypt, 1 KiB | 165 ns | 11.2 us | 275 ns | 1.66x |
+| AES-128-CBC decrypt, 16 KiB | 1.83 us (9.08 octets/ns) | 129 us | 1.94 us | 1.06x |
+| AES-256-CBC decrypt, 16 KiB | 2.57 us | 178 us | 2.66 us | 1.04x |
+| AES-128-CBC encrypt, 1 KiB | 684 ns | 30.4 us | 823 ns | 1.20x |
+| PBKDF2-HMAC-SHA256, 2,048 iterations, 32 octets | 248 us | 874 us | 668 us | 2.69x |
+| PBKDF2-HMAC-SHA1, 2,048 iterations, 32 octets | 475 us | 1,151 us | 1,211 us | 2.55x |
+
+CBC decryption runs eight blocks at once (each block's aesdec chain is independent; the chain
+is XORed in after); at 16 KiB both libraries are at AESDEC's throughput, one instruction a
+cycle, so they meet. VAES's 256-bit AESDEC would double that, but CBC serves PKCS #12's bags
+(1 to 3 KiB, where the decryption key's setup - nine or thirteen AESIMC - counts as much), so it
+was not taken. Encryption is serial (each block's input is the one before's output), latency
+bound in both. v1 is the constant-time bitsliced AES: 70 times slower than AES-NI, the price of
+no table. PBKDF2's lead is its iteration: two compressions on blocks padded once, against an
+HMAC re-started, updated and finished through OpenSSL's EVP layer for every iteration (the
+compressions are the same instructions: SHA-NI in both); SHA-1's case takes two 20-octet blocks for its
+32 octets, so twice the iterations. Those two blocks are independent chains: interleaving them
+would hide sha1rnds4's latency (the SHA-1 entry below) - a lever left for when a .pfx's
+2,048 to 10,000 iterations matter.
+
+**2026-12-01: SHA-1 and HMAC-SHA-1 (M3 step 2).** `tiers/sha1/*` and `rivals/sha1/*`,
+`rivals/hmac_sha1/*` (new), 41 rounds, against the machine's OpenSSL 3.0.13 (one-shot SHA1, and
+HMAC() with EVP_sha1(): what a caller of PKCS #12's MAC or PBKDF2 runs):
+
+| Case | best (SHA extensions) | v1 | OpenSSL 3.0.13 | |
+|---|---:|---:|---:|---|
+| SHA-1, 64 octets | 101 ns | 281 ns | 446 ns | 4.4x OpenSSL |
+| SHA-1, 1 KiB | 723 ns | 2,372 ns | 1,050 ns | 1.45x |
+| SHA-1, 16 KiB | 10.67 us (1.54 octets/ns) | 35.9 us | 10.74 us | parity |
+| HMAC-SHA-1, 64 octets | 262 ns | 702 ns | 1,523 ns | 5.8x |
+| HMAC-SHA-1, 1 KiB | 790 ns | 2,780 ns | 2,123 ns | 2.7x |
+
+The SHA extensions' version runs 2.8x (64 octets) to 3.4x (16 KiB) v1's - kept, cpu.inc's
+rule. At 16 KiB both libraries run the same instructions at the same wall: each sha1rnds4 takes
+the ABCD of the one before it (about 5.8 cycles a four-round step here), so one message cannot go
+faster; two messages interleaved could, which PBKDF2 offers when its output takes more than one
+20-octet block (two blocks for an AES-256 key) - a lever for its step. Short messages are where
+the difference is: OpenSSL 3.0's SHA1() and HMAC() are EVP_Q_digest and EVP_Q_mac underneath
+(their disassembly in the machine's libcrypto.so.3 calls them), which fetch the algorithm and
+make a context on every call.
+
 **2026-12-01: HTTPS whole servers, and the driver's bulk path (M2 step 6g).** `tls.sh`, one
 worker each on CPU 0, 5 rounds of 10 s, the median of each server's CPU time a request
 ([results/2026-12-01-0840-tls.md](results/2026-12-01-0840-tls.md); TLS 1.3, X25519, ECDSA P-256,

@@ -1385,6 +1385,104 @@ static int sha256_tiers(long randoms)
     return 0;
 }
 
+/* ---- httpasm_sha1: SHA-1's compression by versions (crypto/sha1.asm, M3 step 2) ---------------
+ * v1 is the scalar compression, v2 and up the SHA extensions' (sha1rnds4, sha1nexte, sha1msg1/2,
+ * when the CPU has them), as SHA-256's. The same proof: every message ends against the guard
+ * page and is hashed at once and in random pieces at every tier, its digest equal to v1's. */
+
+/* sha1_pieces: the SHA-1 digest of p[0..n) fed in random pieces (empty ones too).
+ *   p, n  the message; digest  out, 20 octets. */
+static void sha1_pieces(const uint8_t *p, size_t n, uint8_t digest[20])
+{
+    httpasm_sha1_ctx h;
+    httpasm_sha1_init(&h);
+    size_t at = 0;
+    while (at < n) {
+        size_t piece = (size_t)(rng() % (rng() % 4 == 0 ? 300 : 70));
+        if (piece > n - at)
+            piece = n - at;
+        httpasm_sha1_update(&h, p + at, piece);
+        at += piece;
+    }
+    httpasm_sha1_final(&h, digest);
+}
+
+/* sha1_tiers: every length 0-300 and `randoms` random ones to 20,000 octets, each message's last
+ * octet the page's last, at every tier, at once and in pieces. Returns 0 when every digest equals
+ * v1's, 1 at the first that does not. */
+static int sha1_tiers(long randoms)
+{
+    long checked = 0;
+    for (long i = -301; i < randoms; i++) {
+        size_t n = i < 0 ? (size_t)(i + 301) : (size_t)(rng() % (rng() % 8 == 0 ? 20000 : 600));
+        if (n > PAGE)
+            n = PAGE;                       /* the message stays in the readable page */
+        uint8_t *message = page_end - n;
+        for (size_t k = 0; k < n; k++)
+            message[k] = (uint8_t)rng();
+        uint8_t expected[20], once[20], pieces[20];
+        httpasm_cpu_limit(caps[0]);
+        httpasm_sha1(message, n, expected);
+        for (size_t t = 1; t < TIERS; t++) {
+            uint64_t features = httpasm_cpu_limit(caps[t]);
+            httpasm_sha1(message, n, once);
+            sha1_pieces(message, n, pieces);
+            if (memcmp(once, expected, 20) != 0 || memcmp(pieces, expected, 20) != 0) {
+                fprintf(stderr, "httpasm_sha1 at %s (features %#llx) differs from v1 on %zu octets (%s)\n", cap_names[t],
+                        (unsigned long long)features, n, memcmp(once, expected, 20) != 0 ? "at once" : "in pieces");
+                dump("message", message, n < 128 ? n : 128);
+                return 1;
+            }
+            checked++;
+        }
+    }
+    printf("httpasm_sha1: %ld digests at tiers above v1, every one equal to v1's\n", checked);
+    return 0;
+}
+
+/* pbkdf2_tiers (M3 step 2): httpasm_pbkdf2 under each of its seven PRFs - its iterations run the
+ * compressions straight on blocks it builds, so every tier's compression is driven by its own
+ * code - for random passwords, salts (ending against the guard page), counts and lengths: every
+ * tier's derived key must be v1's, with nothing written past it. Returns 0, or 1 at the first
+ * difference. */
+static int pbkdf2_tiers(long randoms)
+{
+    long checked = 0;
+    static uint8_t expected[200], out[216];
+    for (long i = 0; i < randoms; i++) {
+        uint8_t password[150];
+        size_t password_length = (size_t)(rng() % sizeof password), salt_length = (size_t)(rng() % 70);
+        for (size_t k = 0; k < password_length; k++)
+            password[k] = (uint8_t)rng();
+        uint8_t *salt = page_end - salt_length;
+        for (size_t k = 0; k < salt_length; k++)
+            salt[k] = (uint8_t)rng();
+        int prf = 1 + (int)(rng() % 7);
+        uint64_t iterations = 1 + rng() % 8;
+        size_t length = 1 + (size_t)(rng() % sizeof expected);
+        httpasm_cpu_limit(caps[0]);
+        if (httpasm_pbkdf2(prf, password, password_length, salt, salt_length, iterations, expected, length) != 0) {
+            fprintf(stderr, "httpasm_pbkdf2 at v1 refused PRF %d, length %zu\n", prf, length);
+            return 1;
+        }
+        for (size_t t = 1; t < TIERS; t++) {
+            uint64_t features = httpasm_cpu_limit(caps[t]);
+            memset(out, 0xC3, sizeof out);
+            int c = httpasm_pbkdf2(prf, password, password_length, salt, salt_length, iterations, out, length) != 0;
+            for (size_t k = length; k < sizeof out; k++)
+                c |= out[k] != 0xC3;
+            if (c || memcmp(out, expected, length) != 0) {
+                fprintf(stderr, "httpasm_pbkdf2 at %s (features %#llx) differs from v1 (PRF %d, %llu iterations, %zu octets)\n",
+                        cap_names[t], (unsigned long long)features, prf, (unsigned long long)iterations, length);
+                return 1;
+            }
+            checked++;
+        }
+    }
+    printf("httpasm_pbkdf2: %ld derivations under the seven PRFs at tiers above v1, every one equal to v1's\n", checked);
+    return 0;
+}
+
 /* ---- httpasm_sha512, httpasm_sha384: SHA-512's compression by versions (crypto/sha512.asm) -----
  * v1 is the scalar compression, v3 the AVX2 schedule of two blocks at once with BMI2 rounds (a
  * lone last block in both lanes). As for SHA-256: every message ends against the guard page, is
@@ -1556,16 +1654,16 @@ static int sha3_tiers(long randoms)
  * keys, so a key made at one tier must work at every other: each key here is made at every tier
  * and each of those used at every tier, on a block that ends against the guard page. */
 
-/* aes_tiers: `randoms` random keys of 16 and 32 octets. Returns 0 when every key made at any
- * tier is the same octet for octet and encrypts the block as v1's key does at v1; 1 at the
- * first difference. */
+/* aes_tiers: `randoms` random keys of 16, 24 and 32 octets (AES-192 since M3 step 2). Returns 0
+ * when every key made at any tier is the same octet for octet and encrypts - and decrypts (M3
+ * step 2) - the block as v1's key does at v1; 1 at the first difference. */
 static int aes_tiers(long randoms)
 {
     long checked = 0;
     uint8_t *block = page_end - 16;         /* the block's last octet is the page's last */
     for (long i = 0; i < randoms; i++) {
         uint8_t key[32];
-        size_t length = rng() % 2 ? 32 : 16;
+        size_t length = 16 + 8 * (size_t)(rng() % 3);
         for (size_t k = 0; k < length; k++)
             key[k] = (uint8_t)rng();
         for (size_t k = 0; k < 16; k++)
@@ -1586,14 +1684,18 @@ static int aes_tiers(long randoms)
         }
         httpasm_cpu_limit(caps[0]);
         httpasm_aes_encrypt_block(&made[0], block, expected);
+        uint8_t decrypted[16];
+        httpasm_aes_decrypt_block(&made[0], block, decrypted);
         for (size_t t = 0; t < TIERS; t++) {
             for (size_t u = 0; u < TIERS; u++) {
-                uint8_t out[16];
+                uint8_t out[16], back[16];
                 uint64_t features = httpasm_cpu_limit(caps[u]);
                 httpasm_aes_encrypt_block(&made[t], block, out);
-                if (memcmp(out, expected, 16) != 0) {
-                    fprintf(stderr, "httpasm_aes_encrypt_block at %s (features %#llx) with a key made at %s differs from v1\n",
-                            cap_names[u], (unsigned long long)features, cap_names[t]);
+                httpasm_aes_decrypt_block(&made[t], block, back);
+                if (memcmp(out, expected, 16) != 0 || memcmp(back, decrypted, 16) != 0) {
+                    fprintf(stderr, "httpasm_aes_%s_block at %s (features %#llx) with a key made at %s differs from v1\n",
+                            memcmp(out, expected, 16) != 0 ? "encrypt" : "decrypt", cap_names[u], (unsigned long long)features,
+                            cap_names[t]);
                     dump("key", key, length);
                     dump("block", block, 16);
                     return 1;
@@ -1602,7 +1704,62 @@ static int aes_tiers(long randoms)
             }
         }
     }
-    printf("httpasm_aes: %ld keys and blocks, made and used at every pair of tiers, every one equal to v1's\n", checked);
+    printf("httpasm_aes: %ld keys and blocks (16, 24 and 32 octets), made and used at every pair of tiers, encrypted and decrypted, every one equal to v1's\n",
+           checked);
+    return 0;
+}
+
+/* aes_cbc_tiers (M3 step 2): CBC by versions (crypto/cbc.asm) - AES-NI's chain and its
+ * eight-blocks-a-step decryption against v1's bitsliced passes. `randoms` random keys of all three
+ * sizes, IVs and messages of 0 to 40 blocks (around the eight-block steps), each message ending
+ * against the guard page: every tier's ciphertext must be v1's and decrypt back to the message,
+ * nothing written past the output, and the same in place. Returns 0, or 1 at the first
+ * difference. */
+static int aes_cbc_tiers(long randoms)
+{
+    long checked = 0;
+    static uint8_t expected[640], out[640 + 16], again[640];
+    for (long i = 0; i < randoms; i++) {
+        uint8_t key[32], iv[16];
+        size_t key_length = 16 + 8 * (size_t)(rng() % 3);
+        size_t n = 16 * (size_t)(rng() % 41);
+        for (size_t k = 0; k < key_length; k++)
+            key[k] = (uint8_t)rng();
+        for (size_t k = 0; k < 16; k++)
+            iv[k] = (uint8_t)rng();
+        uint8_t *text = page_end - n;       /* the message's last octet is the page's last */
+        for (size_t k = 0; k < n; k++)
+            text[k] = (uint8_t)rng();
+        httpasm_aes_key made;
+        httpasm_cpu_limit(caps[0]);
+        if (httpasm_aes_init(&made, key, key_length) != 0 || httpasm_aes_cbc_encrypt(&made, iv, text, n, expected) != 0) {
+            fprintf(stderr, "httpasm_aes_cbc_encrypt at v1 refused %zu octets\n", n);
+            return 1;
+        }
+        for (size_t t = 0; t < TIERS; t++) {
+            uint64_t features = httpasm_cpu_limit(caps[t]);
+            memset(out, 0xC3, sizeof out);
+            int a = httpasm_aes_cbc_encrypt(&made, iv, text, n, out);
+            int b = httpasm_aes_cbc_decrypt(&made, iv, expected, n, again);
+            int c = 0;
+            for (size_t k = n; k < sizeof out; k++)
+                c |= out[k] != 0xC3;
+            if (a != 0 || b != 0 || c || memcmp(out, expected, n) != 0 || memcmp(again, text, n) != 0) {
+                fprintf(stderr, "httpasm_aes_cbc_* at %s (features %#llx) differ from v1 on %zu octets (%s)\n", cap_names[t],
+                        (unsigned long long)features, n,
+                        c ? "wrote past the output" : memcmp(out, expected, n) != 0 ? "encryption" : "decryption");
+                dump("key", key, key_length);
+                return 1;
+            }
+            memcpy(again, expected, n);     /* in place: the ciphertext decrypted over itself */
+            if (httpasm_aes_cbc_decrypt(&made, iv, again, n, again) != 0 || memcmp(again, text, n) != 0) {
+                fprintf(stderr, "httpasm_aes_cbc_decrypt in place at %s differs on %zu octets\n", cap_names[t], n);
+                return 1;
+            }
+            checked++;
+        }
+    }
+    printf("httpasm_aes_cbc: %ld messages of 0 to 40 blocks, both ways and in place at every tier, every one equal to v1's\n", checked);
     return 0;
 }
 
@@ -3298,11 +3455,17 @@ int main(int argc, char **argv)
     if (!failed)
         failed = sha256_tiers(randoms / 40);
     if (!failed)
+        failed = sha1_tiers(randoms / 40);
+    if (!failed)
+        failed = pbkdf2_tiers(randoms / 200);
+    if (!failed)
         failed = sha512_tiers(randoms / 40);
     if (!failed)
         failed = sha3_tiers(randoms / 40);
     if (!failed)
         failed = aes_tiers(randoms / 40);
+    if (!failed)
+        failed = aes_cbc_tiers(randoms / 40);
     if (!failed)
         failed = gcm_tiers(randoms / 100);
     if (!failed)

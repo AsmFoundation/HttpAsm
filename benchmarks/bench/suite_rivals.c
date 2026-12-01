@@ -595,6 +595,91 @@ static bench_rival hmac_rivals[] = {
     { openssl_name, openssl_hmac_sha256 },
 };
 
+/* ---- SHA-1 and HMAC-SHA-1 (M3 step 2: PKCS #12's MAC and key derivation, PBKDF2's default PRF,
+ * OCSP's CertID). */
+
+/* bench_sha1: httpasm_sha1 of the case's message, `calls` times (bench.h). */
+void bench_sha1(const bench_build *b, const bench_case *c, long calls)
+{
+    uint8_t digest[20];
+    size_t total = 0;
+    for (long i = 0; i < calls; i++) {
+        b->api.httpasm_sha1(c->data, c->length, digest);
+        total += digest[0];
+    }
+    bench_sink = total;
+}
+
+/* bench_hmac_sha1: httpasm_hmac_sha1 of the case's message under mac_key (bench.h). */
+void bench_hmac_sha1(const bench_build *b, const bench_case *c, long calls)
+{
+    uint8_t mac[20];
+    size_t total = 0;
+    for (long i = 0; i < calls; i++) {
+        b->api.httpasm_hmac_sha1(mac_key, sizeof mac_key, c->data, c->length, mac);
+        total += mac[0];
+    }
+    bench_sink = total;
+}
+
+/* OpenSSL's one-shot SHA1 (SHA256's signature: its compression picks the SHA extensions, AVX2
+ * or SSSE3 by OPENSSL_ia32cap) and HMAC() with EVP_sha1(), found by openssl_load_sha1. */
+static openssl_sha256_fn openssl_sha1_call;
+static const void *openssl_sha1_md;
+
+/* openssl_load_sha1: SHA1, and HMAC with EVP_sha1, from the libcrypto openssl_load found.
+ * Returns 0, or -1 (with the reason on stderr) when one is missing: the cases then run without
+ * this rival. */
+static int openssl_load_sha1(void)
+{
+    if (openssl_load() != 0 || openssl_load_hmac() != 0)
+        return -1;
+    void *crypto = dlopen("libcrypto.so.3", RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD);
+    openssl_sha1_call = crypto ? (openssl_sha256_fn)dlsym(crypto, "SHA1") : NULL;
+    openssl_md_fn md = crypto ? (openssl_md_fn)dlsym(crypto, "EVP_sha1") : NULL;
+    if (openssl_sha1_call == NULL || md == NULL) {
+        fprintf(stderr, "bench: rivals: libcrypto.so.3 lacks SHA1 or EVP_sha1\n");
+        return -1;
+    }
+    openssl_sha1_md = md();
+    return 0;
+}
+
+/* openssl_sha1: OpenSSL's SHA1 of the case's message, `calls` times. */
+static void openssl_sha1(const bench_build *b, const bench_case *c, long calls)
+{
+    (void)b;
+    unsigned char digest[20];
+    size_t total = 0;
+    for (long i = 0; i < calls; i++) {
+        openssl_sha1_call(c->data, c->length, digest);
+        total += digest[0];
+    }
+    bench_sink = total;
+}
+
+/* openssl_hmac_sha1: OpenSSL's HMAC-SHA1 of the case's message under mac_key, `calls` times. */
+static void openssl_hmac_sha1(const bench_build *b, const bench_case *c, long calls)
+{
+    (void)b;
+    unsigned char mac[20];
+    unsigned int length = 0;
+    size_t total = 0;
+    for (long i = 0; i < calls; i++) {
+        openssl_hmac_call(openssl_sha1_md, mac_key, (int)sizeof mac_key, c->data, c->length, mac, &length);
+        total += mac[0];
+    }
+    bench_sink = total;
+}
+
+static bench_rival sha1_rivals[] = {
+    { openssl_name, openssl_sha1 },
+};
+
+static bench_rival hmac_sha1_rivals[] = {
+    { openssl_name, openssl_hmac_sha1 },
+};
+
 /* ---- The block cipher: one AES block, as QUIC's header protection asks for it. */
 
 /* bench_aes_block: httpasm_aes_encrypt_block, `calls` times, the key made first (bench.h). */
@@ -673,6 +758,159 @@ static void openssl_aes_block(const bench_build *b, const bench_case *c, long ca
 static bench_rival aes_rivals[] = {
     { openssl_name, openssl_aes_block },
 };
+
+/* ---- CBC (M3 step 2: PBES2, PKCS #12's encryption): raw CBC of the case's message, the key the
+ * case's first 16 or 32 octets, a fixed IV. Decryption runs eight blocks side by side (AES-NI) or
+ * a bitsliced pass of eight (v1); encryption is a chain, one block after another. */
+
+static uint8_t cbc_out[16384];              /* the output (contenders run one at a time) */
+static const uint8_t cbc_iv[16] = { 0xc0, 0xb1, 0xa2, 0x93, 0x84, 0x75, 0x66, 0x57, 0x48, 0x39, 0x2a, 0x1b, 0x0c, 0xfd, 0xee, 0xdf };
+
+/* cbc_run: httpasm_aes_cbc_decrypt (or _encrypt) of the case's message `calls` times under a key
+ * of key_length octets, made once per batch, as a .pfx's decryption makes it once. */
+static void cbc_run(const bench_build *b, const bench_case *c, long calls, size_t key_length, int decrypt)
+{
+    httpasm_aes_key key;
+    if (b->api.httpasm_aes_init(&key, c->data, key_length) != 0)
+        return;
+    size_t total = 0;
+    for (long i = 0; i < calls; i++) {
+        if (decrypt)
+            b->api.httpasm_aes_cbc_decrypt(&key, cbc_iv, c->data, c->length, cbc_out);
+        else
+            b->api.httpasm_aes_cbc_encrypt(&key, cbc_iv, c->data, c->length, cbc_out);
+        total += cbc_out[0];
+    }
+    bench_sink = total;
+}
+
+/* bench_aes128_cbc_decrypt, bench_aes256_cbc_decrypt, bench_aes128_cbc_encrypt: see bench.h. */
+void bench_aes128_cbc_decrypt(const bench_build *b, const bench_case *c, long calls) { cbc_run(b, c, calls, 16, 1); }
+void bench_aes256_cbc_decrypt(const bench_build *b, const bench_case *c, long calls) { cbc_run(b, c, calls, 32, 1); }
+void bench_aes128_cbc_encrypt(const bench_build *b, const bench_case *c, long calls) { cbc_run(b, c, calls, 16, 0); }
+
+/* OpenSSL's EVP for raw CBC: the context made and keyed once per batch, then per call the IV set
+ * (EVP_*Init_ex with the IV alone) and one EVP_*Update over the message - what a caller of
+ * libcrypto decrypting PBES2 content runs. */
+static openssl_init_fn openssl_decrypt_init;
+static openssl_update_fn openssl_decrypt_update;
+static const void *openssl_aes128_cbc, *openssl_aes256_cbc;
+
+/* openssl_load_cbc: the decryption's EVP functions and the two CBC ciphers, beside
+ * openssl_load_aes's. Returns 0, or -1 (the CBC cases then run without this rival). */
+static int openssl_load_cbc(void)
+{
+    if (openssl_load_aes() != 0)
+        return -1;
+    void *crypto = dlopen("libcrypto.so.3", RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD);
+    openssl_decrypt_init = crypto ? (openssl_init_fn)dlsym(crypto, "EVP_DecryptInit_ex") : NULL;
+    openssl_decrypt_update = crypto ? (openssl_update_fn)dlsym(crypto, "EVP_DecryptUpdate") : NULL;
+    openssl_md_fn cbc128 = crypto ? (openssl_md_fn)dlsym(crypto, "EVP_aes_128_cbc") : NULL;
+    openssl_md_fn cbc256 = crypto ? (openssl_md_fn)dlsym(crypto, "EVP_aes_256_cbc") : NULL;
+    if (openssl_decrypt_init == NULL || openssl_decrypt_update == NULL || cbc128 == NULL || cbc256 == NULL) {
+        fprintf(stderr, "bench: rivals: libcrypto.so.3 lacks EVP's CBC decryption\n");
+        return -1;
+    }
+    openssl_aes128_cbc = cbc128();
+    openssl_aes256_cbc = cbc256();
+    return 0;
+}
+
+/* openssl_cbc_run: OpenSSL's raw CBC of the case's message `calls` times, as cbc_run. */
+static void openssl_cbc_run(const bench_case *c, long calls, size_t key_length, int decrypt)
+{
+    void *ctx = openssl_ctx_new();
+    const void *cipher = key_length == 16 ? openssl_aes128_cbc : openssl_aes256_cbc;
+    openssl_init_fn init = decrypt ? openssl_decrypt_init : openssl_encrypt_init;
+    openssl_update_fn update = decrypt ? openssl_decrypt_update : openssl_encrypt_update;
+    if (ctx == NULL || init(ctx, cipher, NULL, c->data, cbc_iv) != 1) {
+        openssl_ctx_free(ctx);
+        return;
+    }
+    openssl_set_padding(ctx, 0);
+    size_t total = 0;
+    int length = 0;
+    for (long i = 0; i < calls; i++) {
+        init(ctx, NULL, NULL, NULL, cbc_iv);
+        update(ctx, cbc_out, &length, c->data, (int)c->length);
+        total += cbc_out[0];
+    }
+    openssl_ctx_free(ctx);
+    bench_sink = total;
+}
+
+/* The three rivals, one per case kind. */
+static void openssl_aes128_cbc_decrypt(const bench_build *b, const bench_case *c, long calls) { (void)b; openssl_cbc_run(c, calls, 16, 1); }
+static void openssl_aes256_cbc_decrypt(const bench_build *b, const bench_case *c, long calls) { (void)b; openssl_cbc_run(c, calls, 32, 1); }
+static void openssl_aes128_cbc_encrypt(const bench_build *b, const bench_case *c, long calls) { (void)b; openssl_cbc_run(c, calls, 16, 0); }
+
+static bench_rival aes128_cbc_decrypt_rivals[] = { { openssl_name, openssl_aes128_cbc_decrypt } };
+static bench_rival aes256_cbc_decrypt_rivals[] = { { openssl_name, openssl_aes256_cbc_decrypt } };
+static bench_rival aes128_cbc_encrypt_rivals[] = { { openssl_name, openssl_aes128_cbc_encrypt } };
+
+/* ---- PBKDF2 (M3 step 2): a .pfx's key derivation as OpenSSL 3 writes it - HMAC-SHA256, 2,048
+ * iterations, 32 octets for AES-256-CBC - and the older files' HMAC-SHA1 (two 20-octet blocks for
+ * the same 32). The case's first 16 octets are the password, the next 16 the salt. */
+
+#define PBKDF2_ITERATIONS 2048              /* OpenSSL's PKCS12_DEFAULT_ITER */
+
+/* pbkdf2_run: httpasm_pbkdf2 under one PRF, `calls` times. */
+static void pbkdf2_run(const bench_build *b, const bench_case *c, long calls, int prf)
+{
+    uint8_t key[32];
+    size_t total = 0;
+    for (long i = 0; i < calls; i++) {
+        b->api.httpasm_pbkdf2(prf, c->data, 16, c->data + 16, 16, PBKDF2_ITERATIONS, key, sizeof key);
+        total += key[0];
+    }
+    bench_sink = total;
+}
+
+/* bench_pbkdf2_sha256, bench_pbkdf2_sha1: see bench.h. */
+void bench_pbkdf2_sha256(const bench_build *b, const bench_case *c, long calls) { pbkdf2_run(b, c, calls, HTTPASM_PRF_HMAC_SHA256); }
+void bench_pbkdf2_sha1(const bench_build *b, const bench_case *c, long calls) { pbkdf2_run(b, c, calls, HTTPASM_PRF_HMAC_SHA1); }
+
+/* OpenSSL's PKCS5_PBKDF2_HMAC with EVP_sha256() or EVP_sha1(). */
+typedef int (*openssl_pbkdf2_fn)(const char *pass, int passlen, const unsigned char *salt, int saltlen, int iter, const void *digest,
+                                 int keylen, unsigned char *out);
+static openssl_pbkdf2_fn openssl_pbkdf2_call;
+static const void *openssl_sha256_digest;
+
+/* openssl_load_pbkdf2: PKCS5_PBKDF2_HMAC and EVP_sha256 (EVP_sha1 comes from openssl_load_sha1).
+ * Returns 0, or -1 (the cases then run without this rival). */
+static int openssl_load_pbkdf2(void)
+{
+    if (openssl_load_sha1() != 0)
+        return -1;
+    void *crypto = dlopen("libcrypto.so.3", RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD);
+    openssl_pbkdf2_call = crypto ? (openssl_pbkdf2_fn)dlsym(crypto, "PKCS5_PBKDF2_HMAC") : NULL;
+    openssl_md_fn md = crypto ? (openssl_md_fn)dlsym(crypto, "EVP_sha256") : NULL;
+    if (openssl_pbkdf2_call == NULL || md == NULL) {
+        fprintf(stderr, "bench: rivals: libcrypto.so.3 lacks PKCS5_PBKDF2_HMAC\n");
+        return -1;
+    }
+    openssl_sha256_digest = md();
+    return 0;
+}
+
+/* openssl_pbkdf2_run: OpenSSL's PBKDF2 as pbkdf2_run's. */
+static void openssl_pbkdf2_run(const bench_case *c, long calls, const void *digest)
+{
+    unsigned char key[32];
+    size_t total = 0;
+    for (long i = 0; i < calls; i++) {
+        openssl_pbkdf2_call((const char *)c->data, 16, c->data + 16, 16, PBKDF2_ITERATIONS, digest, (int)sizeof key, key);
+        total += key[0];
+    }
+    bench_sink = total;
+}
+
+/* The two rivals. */
+static void openssl_pbkdf2_sha256(const bench_build *b, const bench_case *c, long calls) { (void)b; openssl_pbkdf2_run(c, calls, openssl_sha256_digest); }
+static void openssl_pbkdf2_sha1(const bench_build *b, const bench_case *c, long calls) { (void)b; openssl_pbkdf2_run(c, calls, openssl_sha1_md); }
+
+static bench_rival pbkdf2_sha256_rivals[] = { { openssl_name, openssl_pbkdf2_sha256 } };
+static bench_rival pbkdf2_sha1_rivals[] = { { openssl_name, openssl_pbkdf2_sha1 } };
 
 /* ---- AES-GCM: seals the size of TLS records, the AAD a TLS 1.3 record header. */
 
@@ -3270,6 +3508,23 @@ void bench_suite_rivals(void)
     for (size_t i = 0; i < 2; i++)          /* 64 octets and 1 KiB: a record's MAC-sized inputs */
         add("hmac_sha256", sha_labels[i], sha, sha_lengths[i], bench_hmac_sha256, hmac ? hmac_rivals : NULL,
             hmac ? sizeof hmac_rivals / sizeof hmac_rivals[0] : 0);
+    int sha1 = openssl_load_sha1() == 0;    /* M3 step 2 */
+    for (size_t i = 0; i < sizeof sha_lengths / sizeof sha_lengths[0]; i++)
+        add("sha1", sha_labels[i], sha, sha_lengths[i], bench_sha1, sha1 ? sha1_rivals : NULL, sha1 ? 1 : 0);
+    for (size_t i = 0; i < 2; i++)          /* 64 octets and 1 KiB: PBKDF2's blocks are 20-octet MACs */
+        add("hmac_sha1", sha_labels[i], sha, sha_lengths[i], bench_hmac_sha1, sha1 ? hmac_sha1_rivals : NULL, sha1 ? 1 : 0);
+    int cbc = openssl_load_cbc() == 0;      /* M3 step 2: 1 KiB (a key bag's size) and 16 KiB */
+    for (size_t i = 1; i < 3; i++) {
+        add("aes128_cbc_decrypt", sha_labels[i], sha, sha_lengths[i], bench_aes128_cbc_decrypt, cbc ? aes128_cbc_decrypt_rivals : NULL,
+            cbc ? 1 : 0);
+        add("aes256_cbc_decrypt", sha_labels[i], sha, sha_lengths[i], bench_aes256_cbc_decrypt, cbc ? aes256_cbc_decrypt_rivals : NULL,
+            cbc ? 1 : 0);
+    }
+    add("aes128_cbc_encrypt", sha_labels[1], sha, sha_lengths[1], bench_aes128_cbc_encrypt, cbc ? aes128_cbc_encrypt_rivals : NULL,
+        cbc ? 1 : 0);
+    int pbkdf2 = openssl_load_pbkdf2() == 0;
+    add("pbkdf2_hmac_sha256", "2048 iterations, 32 octets", sha, 32, bench_pbkdf2_sha256, pbkdf2 ? pbkdf2_sha256_rivals : NULL, pbkdf2 ? 1 : 0);
+    add("pbkdf2_hmac_sha1", "2048 iterations, 32 octets", sha, 32, bench_pbkdf2_sha1, pbkdf2 ? pbkdf2_sha1_rivals : NULL, pbkdf2 ? 1 : 0);
     int aes = openssl_load_aes() == 0;
     for (size_t key = 16; key <= 32; key += 16) {
         bench_case c;                       /* by hand: the key's length is c.length, a call's octets 16 */

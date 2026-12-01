@@ -125,15 +125,17 @@ public sealed unsafe class AesTests
     }
 
     /// <summary>
-    /// Any key length but 16 and 32 octets is refused with -1, and the key structure is left as
-    /// it was (AES-192 is not offered: no TLS 1.3 or QUIC suite uses it).
+    /// Any key length but 16, 24 and 32 octets is refused with -1, and the key structure is left
+    /// as it was. (24 is taken since M3 step 2 - AES-192, for PBES2's CBC; AesCbcTests proves it,
+    /// and AES-GCM still refuses it: AesGcmTests.RefusesOtherKeyLengths.)
     /// </summary>
     /// <param name="length">The refused length.</param>
     [Theory]
     [InlineData(0)]
     [InlineData(15)]
     [InlineData(17)]
-    [InlineData(24)]
+    [InlineData(23)]
+    [InlineData(25)]
     [InlineData(31)]
     [InlineData(33)]
     [InlineData(64)]

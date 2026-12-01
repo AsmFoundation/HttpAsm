@@ -254,6 +254,227 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_hkdf_sha256_expand")]
     internal static partial int HkdfSha256Expand(byte* prk, nuint prkLength, byte* info, nuint infoLength, byte* okm, nuint length);
 
+    /// <summary>void httpasm_sha1_init(httpasm_sha1_ctx *h) (M3 step 2).</summary>
+    /// <param name="h">The running hash to start (or start over).</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_sha1_init")]
+    internal static partial void Sha1Init(Sha1Context* h);
+
+    /// <summary>void httpasm_sha1_update(httpasm_sha1_ctx *h, const uint8_t *data, size_t n).</summary>
+    /// <param name="h">The running hash.</param>
+    /// <param name="data">The octets to feed (anything when n is 0).</param>
+    /// <param name="n">How many.</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_sha1_update")]
+    internal static partial void Sha1Update(Sha1Context* h, byte* data, nuint n);
+
+    /// <summary>void httpasm_sha1_final(httpasm_sha1_ctx *h, uint8_t digest[20]): wipes h.</summary>
+    /// <param name="h">The running hash; all zeros afterwards.</param>
+    /// <param name="digest">Receives the 20-octet digest.</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_sha1_final")]
+    internal static partial void Sha1Final(Sha1Context* h, byte* digest);
+
+    /// <summary>void httpasm_sha1(const uint8_t *data, size_t n, uint8_t digest[20]).</summary>
+    /// <param name="data">The message.</param>
+    /// <param name="n">Its length.</param>
+    /// <param name="digest">Receives the 20-octet digest.</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_sha1")]
+    internal static partial void Sha1(byte* data, nuint n, byte* digest);
+
+    /// <summary>void httpasm_hmac_sha1_init(httpasm_hmac_sha1_ctx *h, const uint8_t *key, size_t n).</summary>
+    /// <param name="h">The running MAC to start.</param>
+    /// <param name="key">The key (anything when n is 0).</param>
+    /// <param name="n">Its length.</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_hmac_sha1_init")]
+    internal static partial void HmacSha1Init(HmacSha1Context* h, byte* key, nuint n);
+
+    /// <summary>void httpasm_hmac_sha1_update(httpasm_hmac_sha1_ctx *h, const uint8_t *data, size_t n).</summary>
+    /// <param name="h">The running MAC.</param>
+    /// <param name="data">The message's next octets.</param>
+    /// <param name="n">How many.</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_hmac_sha1_update")]
+    internal static partial void HmacSha1Update(HmacSha1Context* h, byte* data, nuint n);
+
+    /// <summary>void httpasm_hmac_sha1_final(httpasm_hmac_sha1_ctx *h, uint8_t mac[20]): wipes h.</summary>
+    /// <param name="h">The running MAC; all zeros afterwards.</param>
+    /// <param name="mac">Receives the 20-octet MAC.</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_hmac_sha1_final")]
+    internal static partial void HmacSha1Final(HmacSha1Context* h, byte* mac);
+
+    /// <summary>void httpasm_hmac_sha1(key, key_length, data, n, mac[20]).</summary>
+    /// <param name="key">The key.</param>
+    /// <param name="keyLength">Its length.</param>
+    /// <param name="data">The message.</param>
+    /// <param name="n">Its length.</param>
+    /// <param name="mac">Receives the 20-octet MAC.</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_hmac_sha1")]
+    internal static partial void HmacSha1(byte* key, nuint keyLength, byte* data, nuint n, byte* mac);
+
+    /// <summary>void httpasm_hkdf_sha1_extract(salt, salt_length, ikm, ikm_length, prk[20]).</summary>
+    /// <param name="salt">The salt (anything when its length is 0).</param>
+    /// <param name="saltLength">Its length.</param>
+    /// <param name="ikm">The input keying material.</param>
+    /// <param name="ikmLength">Its length.</param>
+    /// <param name="prk">Receives the 20-octet pseudorandom key.</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_hkdf_sha1_extract")]
+    internal static partial void HkdfSha1Extract(byte* salt, nuint saltLength, byte* ikm, nuint ikmLength, byte* prk);
+
+    /// <summary>int httpasm_hkdf_sha1_expand(prk, prk_length, info, info_length, okm, length).</summary>
+    /// <param name="prk">The pseudorandom key.</param>
+    /// <param name="prkLength">Its length.</param>
+    /// <param name="info">The context (anything when its length is 0).</param>
+    /// <param name="infoLength">Its length.</param>
+    /// <param name="okm">Receives the output keying material.</param>
+    /// <param name="length">How many octets of it.</param>
+    /// <returns>0, or -1 when length exceeds 5100 (nothing written).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_hkdf_sha1_expand")]
+    internal static partial int HkdfSha1Expand(byte* prk, nuint prkLength, byte* info, nuint infoLength, byte* okm, nuint length);
+
+    /// <summary>void httpasm_sha224_init(httpasm_sha256_ctx *h): a SHA-224 hash in SHA-256's
+    /// context (M3 step 2; fed by httpasm_sha256_update).</summary>
+    /// <param name="h">The running hash to start (or start over).</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_sha224_init")]
+    internal static partial void Sha224Init(Sha256Context* h);
+
+    /// <summary>void httpasm_sha224_final(httpasm_sha256_ctx *h, uint8_t digest[28]): wipes h.</summary>
+    /// <param name="h">The running hash; all zeros afterwards.</param>
+    /// <param name="digest">Receives the 28-octet digest.</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_sha224_final")]
+    internal static partial void Sha224Final(Sha256Context* h, byte* digest);
+
+    /// <summary>void httpasm_sha224(const uint8_t *data, size_t n, uint8_t digest[28]).</summary>
+    /// <param name="data">The message.</param>
+    /// <param name="n">Its length.</param>
+    /// <param name="digest">Receives the 28-octet digest.</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_sha224")]
+    internal static partial void Sha224(byte* data, nuint n, byte* digest);
+
+    /// <summary>void httpasm_sha512_224_init(httpasm_sha512_ctx *h): a SHA-512/224 hash in
+    /// SHA-512's context (fed by httpasm_sha512_update).</summary>
+    /// <param name="h">The running hash to start (or start over).</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_sha512_224_init")]
+    internal static partial void Sha512_224Init(Sha512Context* h);
+
+    /// <summary>void httpasm_sha512_224_final(httpasm_sha512_ctx *h, uint8_t digest[28]): wipes h.</summary>
+    /// <param name="h">The running hash; all zeros afterwards.</param>
+    /// <param name="digest">Receives the 28-octet digest.</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_sha512_224_final")]
+    internal static partial void Sha512_224Final(Sha512Context* h, byte* digest);
+
+    /// <summary>void httpasm_sha512_224(const uint8_t *data, size_t n, uint8_t digest[28]).</summary>
+    /// <param name="data">The message.</param>
+    /// <param name="n">Its length.</param>
+    /// <param name="digest">Receives the 28-octet digest.</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_sha512_224")]
+    internal static partial void Sha512_224(byte* data, nuint n, byte* digest);
+
+    /// <summary>void httpasm_sha512_256_init(httpasm_sha512_ctx *h): a SHA-512/256 hash in
+    /// SHA-512's context (fed by httpasm_sha512_update).</summary>
+    /// <param name="h">The running hash to start (or start over).</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_sha512_256_init")]
+    internal static partial void Sha512_256Init(Sha512Context* h);
+
+    /// <summary>void httpasm_sha512_256_final(httpasm_sha512_ctx *h, uint8_t digest[32]): wipes h.</summary>
+    /// <param name="h">The running hash; all zeros afterwards.</param>
+    /// <param name="digest">Receives the 32-octet digest.</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_sha512_256_final")]
+    internal static partial void Sha512_256Final(Sha512Context* h, byte* digest);
+
+    /// <summary>void httpasm_sha512_256(const uint8_t *data, size_t n, uint8_t digest[32]).</summary>
+    /// <param name="data">The message.</param>
+    /// <param name="n">Its length.</param>
+    /// <param name="digest">Receives the 32-octet digest.</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_sha512_256")]
+    internal static partial void Sha512_256(byte* data, nuint n, byte* digest);
+
+    /// <summary>void httpasm_hmac_sha224(key, key_length, data, n, mac[28]).</summary>
+    /// <param name="key">The key.</param>
+    /// <param name="keyLength">Its length.</param>
+    /// <param name="data">The message.</param>
+    /// <param name="n">Its length.</param>
+    /// <param name="mac">Receives the 28-octet MAC.</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_hmac_sha224")]
+    internal static partial void HmacSha224(byte* key, nuint keyLength, byte* data, nuint n, byte* mac);
+
+    /// <summary>void httpasm_hmac_sha224_init(httpasm_hmac_sha224_ctx *h, key, n): the context is
+    /// httpasm_hmac_sha256_ctx's.</summary>
+    /// <param name="h">The running MAC to start.</param>
+    /// <param name="key">The key (anything when n is 0).</param>
+    /// <param name="n">Its length.</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_hmac_sha224_init")]
+    internal static partial void HmacSha224Init(HmacSha256Context* h, byte* key, nuint n);
+
+    /// <summary>void httpasm_hmac_sha224_update(h, data, n).</summary>
+    /// <param name="h">The running MAC.</param>
+    /// <param name="data">The message's next octets.</param>
+    /// <param name="n">How many.</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_hmac_sha224_update")]
+    internal static partial void HmacSha224Update(HmacSha256Context* h, byte* data, nuint n);
+
+    /// <summary>void httpasm_hmac_sha224_final(h, mac[28]): wipes h.</summary>
+    /// <param name="h">The running MAC; all zeros afterwards.</param>
+    /// <param name="mac">Receives the 28-octet MAC.</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_hmac_sha224_final")]
+    internal static partial void HmacSha224Final(HmacSha256Context* h, byte* mac);
+
+    /// <summary>void httpasm_hmac_sha512_224(key, key_length, data, n, mac[28]).</summary>
+    /// <param name="key">The key.</param>
+    /// <param name="keyLength">Its length.</param>
+    /// <param name="data">The message.</param>
+    /// <param name="n">Its length.</param>
+    /// <param name="mac">Receives the 28-octet MAC.</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_hmac_sha512_224")]
+    internal static partial void HmacSha512_224(byte* key, nuint keyLength, byte* data, nuint n, byte* mac);
+
+    /// <summary>void httpasm_hmac_sha512_224_init(httpasm_hmac_sha512_224_ctx *h, key, n): the
+    /// context is httpasm_hmac_sha512_ctx's.</summary>
+    /// <param name="h">The running MAC to start.</param>
+    /// <param name="key">The key (anything when n is 0).</param>
+    /// <param name="n">Its length.</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_hmac_sha512_224_init")]
+    internal static partial void HmacSha512_224Init(HmacSha512Context* h, byte* key, nuint n);
+
+    /// <summary>void httpasm_hmac_sha512_224_update(h, data, n).</summary>
+    /// <param name="h">The running MAC.</param>
+    /// <param name="data">The message's next octets.</param>
+    /// <param name="n">How many.</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_hmac_sha512_224_update")]
+    internal static partial void HmacSha512_224Update(HmacSha512Context* h, byte* data, nuint n);
+
+    /// <summary>void httpasm_hmac_sha512_224_final(h, mac[28]): wipes h.</summary>
+    /// <param name="h">The running MAC; all zeros afterwards.</param>
+    /// <param name="mac">Receives the 28-octet MAC.</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_hmac_sha512_224_final")]
+    internal static partial void HmacSha512_224Final(HmacSha512Context* h, byte* mac);
+
+    /// <summary>void httpasm_hmac_sha512_256(key, key_length, data, n, mac[32]).</summary>
+    /// <param name="key">The key.</param>
+    /// <param name="keyLength">Its length.</param>
+    /// <param name="data">The message.</param>
+    /// <param name="n">Its length.</param>
+    /// <param name="mac">Receives the 32-octet MAC.</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_hmac_sha512_256")]
+    internal static partial void HmacSha512_256(byte* key, nuint keyLength, byte* data, nuint n, byte* mac);
+
+    /// <summary>void httpasm_hmac_sha512_256_init(httpasm_hmac_sha512_256_ctx *h, key, n): the
+    /// context is httpasm_hmac_sha512_ctx's.</summary>
+    /// <param name="h">The running MAC to start.</param>
+    /// <param name="key">The key (anything when n is 0).</param>
+    /// <param name="n">Its length.</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_hmac_sha512_256_init")]
+    internal static partial void HmacSha512_256Init(HmacSha512Context* h, byte* key, nuint n);
+
+    /// <summary>void httpasm_hmac_sha512_256_update(h, data, n).</summary>
+    /// <param name="h">The running MAC.</param>
+    /// <param name="data">The message's next octets.</param>
+    /// <param name="n">How many.</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_hmac_sha512_256_update")]
+    internal static partial void HmacSha512_256Update(HmacSha512Context* h, byte* data, nuint n);
+
+    /// <summary>void httpasm_hmac_sha512_256_final(h, mac[32]): wipes h.</summary>
+    /// <param name="h">The running MAC; all zeros afterwards.</param>
+    /// <param name="mac">Receives the 32-octet MAC.</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_hmac_sha512_256_final")]
+    internal static partial void HmacSha512_256Final(HmacSha512Context* h, byte* mac);
+
     /// <summary>int httpasm_aes_init(httpasm_aes_key *k, const uint8_t *key, size_t length).</summary>
     /// <param name="k">The key to expand into (untouched on a refusal).</param>
     /// <param name="key">The key octets.</param>
@@ -268,6 +489,60 @@ internal static unsafe partial class Native
     /// <param name="output">Receives its encryption (may be input).</param>
     [LibraryImport(Library, EntryPoint = "httpasm_aes_encrypt_block")]
     internal static partial void AesEncryptBlock(AesKey* k, byte* input, byte* output);
+
+    /// <summary>void httpasm_aes_decrypt_block(const httpasm_aes_key *k, const uint8_t in[16],
+    /// uint8_t out[16]) (M3 step 2).</summary>
+    /// <param name="k">The key (any size httpasm_aes_init takes).</param>
+    /// <param name="input">The ciphertext block.</param>
+    /// <param name="output">Receives the plaintext block (may be the input).</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_aes_decrypt_block")]
+    internal static partial void AesDecryptBlock(AesKey* k, byte* input, byte* output);
+
+    /// <summary>int httpasm_aes_cbc_encrypt(k, iv, in, length, out) (M3 step 2): raw CBC, no
+    /// padding.</summary>
+    /// <param name="k">The key.</param>
+    /// <param name="iv">The 16-octet IV.</param>
+    /// <param name="input">The plaintext.</param>
+    /// <param name="length">Its octets: a multiple of 16.</param>
+    /// <param name="output">Receives as many octets (may be the input).</param>
+    /// <returns>0, or -1 for a length that is no multiple of 16 (nothing written).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_aes_cbc_encrypt")]
+    internal static partial int AesCbcEncrypt(AesKey* k, byte* iv, byte* input, nuint length, byte* output);
+
+    /// <summary>int httpasm_aes_cbc_decrypt(k, iv, in, length, out) (M3 step 2): raw CBC, no
+    /// padding.</summary>
+    /// <param name="k">The key.</param>
+    /// <param name="iv">The 16-octet IV.</param>
+    /// <param name="input">The ciphertext.</param>
+    /// <param name="length">Its octets: a multiple of 16.</param>
+    /// <param name="output">Receives as many octets (may be the input).</param>
+    /// <returns>0, or -1 for a length that is no multiple of 16 (nothing written).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_aes_cbc_decrypt")]
+    internal static partial int AesCbcDecrypt(AesKey* k, byte* iv, byte* input, nuint length, byte* output);
+
+    /// <summary>int64_t httpasm_pkcs7_unpad(const uint8_t *data, size_t length, size_t block)
+    /// (M3 step 2): the length of data without its PKCS #7 padding, checked in constant time.</summary>
+    /// <param name="data">The decrypted octets.</param>
+    /// <param name="length">Their count: a positive multiple of block.</param>
+    /// <param name="block">The cipher's block: 8 (DES, RC2) or 16 (AES).</param>
+    /// <returns>The content's octets, or -1 (no valid padding, or a length or block refused).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_pkcs7_unpad")]
+    internal static partial long Pkcs7Unpad(byte* data, nuint length, nuint block);
+
+    /// <summary>int httpasm_pbkdf2(prf, password, password_length, salt, salt_length, iterations,
+    /// out, length) (M3 step 2: RFC 8018 5.2).</summary>
+    /// <param name="prf">HTTPASM_PRF_HMAC_* (1 SHA-1 ... 7 SHA-512/256).</param>
+    /// <param name="password">The password (anything when its length is 0).</param>
+    /// <param name="passwordLength">Its octets.</param>
+    /// <param name="salt">The salt (anything when its length is 0).</param>
+    /// <param name="saltLength">Its octets.</param>
+    /// <param name="iterations">The count, 1 or more.</param>
+    /// <param name="output">Receives the derived octets.</param>
+    /// <param name="length">How many: 1 to (2^32 - 1) * hLen.</param>
+    /// <returns>0, or -1 for an unknown PRF, 0 iterations, or a length refused (nothing written).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_pbkdf2")]
+    internal static partial int Pbkdf2(int prf, byte* password, nuint passwordLength, byte* salt, nuint saltLength, ulong iterations,
+        byte* output, nuint length);
 
     /// <summary>int httpasm_aes_gcm_init(httpasm_aes_gcm_key *k, const uint8_t *key, size_t length).</summary>
     /// <param name="k">The key to make (untouched on a refusal).</param>

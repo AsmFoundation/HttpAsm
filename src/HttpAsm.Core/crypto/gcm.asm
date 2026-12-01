@@ -1607,12 +1607,21 @@ gcm_crypt_vaes:
 
 ; -----------------------------------------------------------------------------
 ; int httpasm_aes_gcm_init(httpasm_aes_gcm_key *k, const uint8_t *key, size_t length)
-;   The AES key (httpasm_aes_init: 16 or 32 octets, else -1 and k untouched), H = E_K(0), and
-;   the powers H^16 .. H^1 for the carry-less versions, by PCLMULQDQ where the CPU has it.
+;   The AES key (16 or 32 octets, else -1 and k untouched), H = E_K(0), and the powers H^16 ..
+;   H^1 for the carry-less versions, by PCLMULQDQ where the CPU has it. The length is checked
+;   here, before httpasm_aes_init: that takes AES-192 too since M3 step 2 (for CBC), which GCM's
+;   versions do not carry - TLS and QUIC have no AES-192 suite - so 24 octets stay refused.
 ; -----------------------------------------------------------------------------
 global httpasm_aes_gcm_init:function (httpasm_aes_gcm_init.end - httpasm_aes_gcm_init)
 align 16
 httpasm_aes_gcm_init:
+    cmp     rdx, 16
+    je      .size
+    cmp     rdx, 32
+    je      .size
+    mov     eax, -1                         ; nothing written
+    ret
+.size:
     push    rbx
     sub     rsp, 16                         ; a zero block; one push + 16 keep rsp aligned
     mov     rbx, rdi

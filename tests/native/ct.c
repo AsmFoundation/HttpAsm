@@ -144,6 +144,10 @@ static void hashes(void)
         fill(data, n, (unsigned)i);
         secret(data, n);
         httpasm_sha256(data, n, out);
+        httpasm_sha1(data, n, out);         /* M3 step 2: PBKDF2's passwords pass through it */
+        httpasm_sha224(data, n, out);       /* and through the truncated SHA-2s (PBKDF2's PRFs) */
+        httpasm_sha512_224(data, n, out);
+        httpasm_sha512_256(data, n, out);
         httpasm_sha384(data, n, out);
         httpasm_sha512(data, n, out);
         httpasm_sha3_256(data, n, out);
@@ -175,6 +179,14 @@ static void macs(void)
         expect(httpasm_hkdf_sha384_expand(prk, 48, data, 20, okm, 100) == 0, "hkdf_sha384_expand", "-");
         httpasm_hkdf_sha512_extract(salt, sizeof salt, key, k, prk);
         expect(httpasm_hkdf_sha512_expand(prk, 64, data, 20, okm, 200) == 0, "hkdf_sha512_expand", "-");
+        httpasm_hmac_sha1(key, k, data, sizeof data, mac);      /* M3 step 2: PKCS #12's MAC */
+        httpasm_hmac_sha224(key, k, data, sizeof data, mac);    /* and PBKDF2's other PRFs */
+        httpasm_hmac_sha512_224(key, k, data, sizeof data, mac);
+        httpasm_hmac_sha512_256(key, k, data, sizeof data, mac);
+        for (int prf = 1; prf <= 7; prf++)                      /* PBKDF2 under each PRF: the key */
+            expect(httpasm_pbkdf2(prf, key, k, data, 16, 3, okm, 70) == 0, "pbkdf2", "-");   /* a password */
+        httpasm_hkdf_sha1_extract(salt, sizeof salt, key, k, prk);
+        expect(httpasm_hkdf_sha1_expand(prk, 20, data, 20, okm, 100) == 0, "hkdf_sha1_expand", "-");
         public(mac, sizeof mac);
         public(prk, sizeof prk);
         public(okm, sizeof okm);
@@ -209,6 +221,37 @@ static void ciphers(const char *tier)
         }
         public(&aes, sizeof aes);
         public(&gcm, sizeof gcm);
+    }
+    /* M3 step 2: AES-192 and the decryption, CBC both ways (whole blocks: 0 to 288 octets, the
+     * v1 decryption's eight-block passes and a partial last one), and PKCS #7's check of secret
+     * padding - a valid one, and forged ones whose verdict alone is public. */
+    static uint8_t iv[16], cbc[288], back[288];
+    for (size_t bits = 128; bits <= 256; bits += 64) {
+        fill(key, sizeof key, 400 + (unsigned)bits);
+        fill(plain, sizeof plain, 401 + (unsigned)bits);
+        fill(iv, sizeof iv, 402 + (unsigned)bits);
+        secret(key, sizeof key);
+        secret(plain, sizeof plain);
+        expect(httpasm_aes_init(&aes, key, bits / 8) == 0, "aes_init (cbc)", tier);
+        httpasm_aes_decrypt_block(&aes, plain, block);
+        public(block, sizeof block);
+        for (size_t n = 0; n <= 288; n += 144) {
+            expect(httpasm_aes_cbc_encrypt(&aes, iv, plain, n, cbc) == 0, "aes_cbc_encrypt", tier);
+            public(cbc, n);                             /* the ciphertext is stored or sent */
+            expect(httpasm_aes_cbc_decrypt(&aes, iv, cbc, n, back) == 0, "aes_cbc_decrypt", tier);
+            public(back, n);
+        }
+        public(&aes, sizeof aes);
+    }
+    for (int pad = 0; pad <= 17; pad++) {
+        uint8_t padded[32];
+        fill(padded, sizeof padded, 500 + (unsigned)pad);
+        for (int k = 0; k < pad && k < 32; k++)
+            padded[31 - k] = (uint8_t)pad;              /* valid for 1-16; 0 and 17 are not */
+        secret(padded, sizeof padded);
+        int64_t content = httpasm_pkcs7_unpad(padded, sizeof padded, 16);
+        public(&content, sizeof content);               /* the verdict is the caller's to act on */
+        expect((pad >= 1 && pad <= 16) ? content == 32 - pad : content == -1, "pkcs7_unpad", tier);
     }
     for (size_t n = 0; n <= 300; n += 60) {
         fill(key, sizeof key, 300 + (unsigned)n);

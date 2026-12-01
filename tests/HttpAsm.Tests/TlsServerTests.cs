@@ -48,7 +48,7 @@ public sealed unsafe class TlsServerTests
         Assert.Equal((uint)sizeof(TlsEchKey), Native.StructSize(42));
         Assert.Equal(80, sizeof(TlsEchConfigParams));
         Assert.Equal((uint)sizeof(TlsEchConfigParams), Native.StructSize(43));
-        Assert.Equal(0u, Native.StructSize(44));                    // past the table (40, 41: HpkeTests')
+        // (40, 41: HpkeTests'; 44, 45 and the table's end: Sha1Tests' and HmacSha1Tests', M3 step 2)
     }
 
     /// <summary>One section of RFC 8448 as a server sees it.</summary>
