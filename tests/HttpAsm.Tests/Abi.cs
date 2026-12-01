@@ -291,6 +291,30 @@ internal struct HmacSha1Context
 }
 
 /// <summary>
+/// httpasm_der (httpasm.h, M3 step 3): DER's writer, 32 octets - the caller's buffer, its
+/// capacity, where the encoding starts (it is buffer[start .. capacity), built back to front), and
+/// the sticky failure that refuses every write after the first that failed.
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct DerWriter
+{
+    /// <summary>The caller's octets.</summary>
+    public byte* Buffer;
+
+    /// <summary>Their count; the encoding ends there.</summary>
+    public nuint Capacity;
+
+    /// <summary>Where the encoding starts.</summary>
+    public nuint Start;
+
+    /// <summary>1 once a write did not fit or was refused.</summary>
+    public uint Failed;
+
+    /// <summary>0.</summary>
+    public uint Reserved;
+}
+
+/// <summary>
 /// httpasm_aes_key (httpasm.h): an expanded AES-128 or AES-256 key, 496 octets, both versions'
 /// round keys (FIPS 197's and the constant-time version's compressed ones). No alignment needed.
 /// </summary>

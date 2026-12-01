@@ -578,3 +578,408 @@ httpasm_pem_certificates:
     pop     rbx
     ret
 .end:
+
+; =============================================================================
+; The writer (M3 step 3): RFC 7468's strict form (its stricttextualmsg, section 3) - what
+; generators MUST write (2): "-----BEGIN <label>-----", the base64 (RFC 4648 4) in lines of
+; exactly 64 characters but the last, "-----END <label>-----" with the same label, each line
+; ended by a line feed (one eol form throughout), no whitespace in the base64, no explanatory
+; text. The label is held to section 3's ABNF (printable characters but "-", single "-" or SP
+; between them), as the reader holds it.
+;
+; Constant time in the DER octets (a private key's PEM is its secret): each 6-bit value becomes
+; its character by masks (PEM_B64_SWAR and PEM_B64_CHAR, v1) or by pshufb on registers (v2), never by a table in
+; memory. Two versions, picked once per call (HA_CPU_PICK1 HTTPASM_CPU_V2):
+;   v1  three octets to four characters at a time, the four mapped together in one register's
+;       octets (PEM_B64_SWAR); a padded last group by PEM_B64_CHAR;
+;   v2  (SSSE3) twelve octets to sixteen characters a step (Wojciech Mula and Daniel Lemire's
+;       method: pshufb puts each three octets into a dword's four positions, two multiplies
+;       move the four 6-bit fields into octets, a 16-entry pshufb table adds each range's
+;       offset), four steps a 64-character line; the last line (and any input under 52 octets,
+;       whose loads would pass its end) is v1's.
+; =============================================================================
+
+section .rodata
+align 16
+pem_w_shuffle:  db 1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10   ; (b1 b0 b2 b1) a dword
+pem_w_mask_hi:  times 4 dd 0x0FC0FC00                                   ; the fields for mulhi
+pem_w_mul_hi:   times 4 dd 0x04000040
+pem_w_mask_lo:  times 4 dd 0x003F03F0                                   ; the fields for mullo
+pem_w_mul_lo:   times 4 dd 0x01000010
+pem_w_51:       times 16 db 51
+pem_w_26:       times 16 db 26
+pem_w_13:       times 16 db 13
+pem_w_offsets:  db 'a' - 26, '0' - 52, '0' - 52, '0' - 52, '0' - 52, '0' - 52, '0' - 52, '0' - 52
+                db '0' - 52, '0' - 52, '0' - 52, '+' - 62, '/' - 63, 'A', 0, 0
+pem_w_begin:    db "-----BEGIN "                ; 11
+pem_w_end:      db "-----END "                  ; 9
+pem_w_dashes:   db "-----", 10                  ; 6
+pem_w_x509:     db "X509 CERTIFICATE"           ; 16: labels RFC 7468 5.1 forbids generators
+pem_w_x_509:    db "X.509 CERTIFICATE"          ; 17
+
+section .text
+
+; PEM_B64_CHAR v: v (a 32-bit register holding a 6-bit value) becomes its base64 character (RFC
+; 4648's Table 1) with masks only: 'A' + v, plus 6 from 26 on ('a'), minus 75 from 52 on ('0'),
+; minus 15 at 62 ('+'), plus 3 at 63 ('/'). Clobbers ecx, edx.
+%macro PEM_B64_CHAR 1
+    lea     edx, [%1 + 'A']
+    mov     ecx, 25
+    sub     ecx, %1
+    sar     ecx, 31                         ; all ones from 26 on
+    and     ecx, 'a' - 'A' - 26
+    add     edx, ecx
+    mov     ecx, 51
+    sub     ecx, %1
+    sar     ecx, 31
+    and     ecx, '0' - 'a' - 26
+    add     edx, ecx
+    mov     ecx, 61
+    sub     ecx, %1
+    sar     ecx, 31
+    and     ecx, '+' - '0' - 10
+    add     edx, ecx
+    mov     ecx, 62
+    sub     ecx, %1
+    sar     ecx, 31
+    and     ecx, '/' - '+' - 1
+    add     edx, ecx
+    mov     %1, edx
+%endmacro
+
+; PEM_W_V2_STEP: xmm0 = 16 octets loaded (the first 12 used) -> xmm0 = their 16 base64
+; characters (SSSE3). pshufb puts each 3 octets b0 b1 b2 into a dword as b1 b0 b2 b1; the
+; masks keep the four 6-bit fields where pmulhuw (the two high ones, shifted down) and pmullw
+; (the two low ones, shifted up) leave each in its own octet; then each value's range picks its
+; offset from a 16-entry table by pshufb: 52-63 by saturating subtraction of 51 (1-12), 0-25
+; marked 13, 26-51 left at 0. Clobbers xmm1, xmm2.
+%macro PEM_W_V2_STEP 0
+    pshufb  xmm0, [rel pem_w_shuffle]
+    movdqa  xmm1, xmm0
+    pand    xmm1, [rel pem_w_mask_hi]
+    pmulhuw xmm1, [rel pem_w_mul_hi]
+    pand    xmm0, [rel pem_w_mask_lo]
+    pmullw  xmm0, [rel pem_w_mul_lo]
+    por     xmm0, xmm1                      ; the 16 six-bit values, in order
+    movdqa  xmm1, xmm0
+    psubusb xmm1, [rel pem_w_51]
+    movdqa  xmm2, [rel pem_w_26]
+    pcmpgtb xmm2, xmm0                      ; 0-25: all ones
+    pand    xmm2, [rel pem_w_13]
+    por     xmm1, xmm2
+    movdqa  xmm2, [rel pem_w_offsets]
+    pshufb  xmm2, xmm1
+    paddb   xmm0, xmm2
+%endmacro
+
+; PEM_B64_SWAR r: the four octets of r (a 32-bit register, each a 6-bit value) become their four
+; base64 characters at once, PEM_B64_CHAR's arithmetic on every octet together: each "from 26 on"
+; is bit 8 of v + 102 (no octet's sum passes 255, so no carry crosses into the next), shifted
+; down to a 1 and multiplied by the octet's correction; 'A' added first, then +6, -75, -15, +3 -
+; every partial octet stays within 0-255 on the way (v >= 52 is 123 at least before its -75).
+; No branch, no table. Clobbers ecx, edx.
+%macro PEM_B64_SWAR 1
+    lea     edx, [%1 + 0x41414141]          ; v + 'A'
+    lea     ecx, [%1 + 0x66666666]          ; v + 102: the top bit from 26 on
+    and     ecx, 0x80808080
+    shr     ecx, 7
+    imul    ecx, ecx, 'a' - 'A' - 26
+    add     edx, ecx
+    lea     ecx, [%1 + 0x4C4C4C4C]          ; v + 76: from 52 on
+    and     ecx, 0x80808080
+    shr     ecx, 7
+    imul    ecx, ecx, 'a' + 26 - '0'
+    sub     edx, ecx
+    lea     ecx, [%1 + 0x42424242]          ; v + 66: from 62 on
+    and     ecx, 0x80808080
+    shr     ecx, 7
+    imul    ecx, ecx, '0' + 10 - '+'
+    sub     edx, ecx
+    lea     ecx, [%1 + 0x41414141]          ; v + 65: 63
+    and     ecx, 0x80808080
+    shr     ecx, 7
+    lea     ecx, [rcx + rcx * 2]            ; '/' - '+' - 1 = 3
+    add     edx, ecx
+    mov     %1, edx
+%endmacro
+
+; -----------------------------------------------------------------------------
+; size_t httpasm_pem_text_length(size_t label_length, size_t der_length)
+;   The octets httpasm_pem_write writes: the boundaries ("-----BEGIN " label "-----" LF and
+;   "-----END " label "-----" LF: 32 + 2 label_length), the base64 characters (4 for every 3
+;   octets, the last group padded), and a line feed after each line of 64 characters and after
+;   a shorter last one. SIZE_MAX when der_length passes 2^62 (no buffer is that large: the count
+;   would overflow).
+; -----------------------------------------------------------------------------
+global httpasm_pem_text_length:function (httpasm_pem_text_length.end - httpasm_pem_text_length)
+align 16
+httpasm_pem_text_length:
+    mov     rax, -1
+    mov     rcx, rsi
+    shr     rcx, 62
+    jnz     .out
+    lea     rax, [rsi + 2]
+    xor     edx, edx
+    mov     ecx, 3
+    div     rcx
+    shl     rax, 2                          ; the characters: 4 ceil(n / 3)
+    lea     rcx, [rax + 63]
+    shr     rcx, 6                          ; their lines
+    add     rax, rcx
+    lea     rax, [rax + 2 * rdi + 32]
+.out:
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; pem_w_label: rsi = a label, rdx = its length -> CF clear when RFC 7468 3's ABNF takes it:
+; labelchar = %x21-2C / %x2E-7E, and between two labelchars one "-" or one SP at most (none at
+; either end; the empty label is the ABNF's too) - and it is not one of the two certificate
+; labels RFC 7468 5.1 forbids generators to write ("X509 CERTIFICATE", "X.509 CERTIFICATE":
+; "CERTIFICATE" is the one). Clobbers rax, rcx, r8.
+; -----------------------------------------------------------------------------
+align 16
+pem_w_label:
+    cmp     rdx, 16
+    jne     .not_x509
+    mov     rax, [rsi]
+    cmp     rax, [rel pem_w_x509]
+    jne     .not_x509
+    mov     rax, [rsi + 8]
+    cmp     rax, [rel pem_w_x509 + 8]
+    je      .bad                            ; "X509 CERTIFICATE"
+.not_x509:
+    cmp     rdx, 17
+    jne     .syntax
+    mov     rax, [rsi]
+    cmp     rax, [rel pem_w_x_509]
+    jne     .syntax
+    mov     rax, [rsi + 8]
+    cmp     rax, [rel pem_w_x_509 + 8]
+    jne     .syntax
+    cmp     byte [rsi + 16], 'E'
+    je      .bad                            ; "X.509 CERTIFICATE"
+.syntax:
+    xor     ecx, ecx                        ; the position
+    mov     r8d, 1                          ; the last character was a separator (or the start)
+.char:
+    cmp     rcx, rdx
+    jae     .end_of_label
+    movzx   eax, byte [rsi + rcx]
+    inc     rcx
+    cmp     eax, '-'
+    je      .separator
+    cmp     eax, ' '
+    je      .separator
+    sub     eax, 0x21
+    cmp     eax, 0x7E - 0x21
+    ja      .bad                            ; not printable
+    xor     r8d, r8d
+    jmp     .char
+.separator:
+    test    r8d, r8d
+    jnz     .bad                            ; at the start, or after another
+    mov     r8d, 1
+    jmp     .char
+.end_of_label:
+    test    rdx, rdx
+    jz      .good                           ; empty: allowed
+    test    r8d, r8d
+    jnz     .bad                            ; a separator last
+.good:
+    clc
+    ret
+.bad:
+    stc
+    ret
+
+; -----------------------------------------------------------------------------
+; int64_t httpasm_pem_write(uint8_t *text, size_t capacity, const uint8_t *label,
+;                           size_t label_length, const uint8_t *der, size_t der_length)
+;   der[0 .. der_length) as one PEM block (RFC 7468's strict form, above) in text[0 ..
+;   capacity). Returns the octets written (httpasm_pem_text_length's count); -1 for a label the ABNF
+;   refuses; -2 when capacity is short of httpasm_pem_text_length's count (nothing written). text must
+;   not overlap the label or der. A private key's base64 in text is the caller's to wipe.
+;   Frame: none; six pushes + 8: rsp aligned for the call to httpasm_pem_text_length.
+; -----------------------------------------------------------------------------
+global httpasm_pem_write:function (httpasm_pem_write.end - httpasm_pem_write)
+align 16
+httpasm_pem_write:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 8
+    mov     rbx, rdi                        ; text: the next octet
+    mov     rbp, rsi                        ; capacity
+    mov     r12, rdx                        ; label
+    mov     r13, rcx                        ; its length
+    mov     r14, r8                         ; der: the next octet
+    mov     r15, r9                         ; octets left
+    mov     rsi, r12
+    mov     rdx, r13
+    call    pem_w_label
+    mov     rax, -1
+    jc      .out
+    mov     rdi, r13
+    mov     rsi, r15
+    call    httpasm_pem_text_length
+    cmp     rax, rbp
+    ja      .short
+    mov     [rsp], rax                      ; the count, the answer
+    ; "-----BEGIN " label "-----" LF
+    mov     rdi, rbx
+    lea     rsi, [rel pem_w_begin]
+    mov     ecx, 11
+    rep     movsb
+    mov     rsi, r12
+    mov     rcx, r13
+    rep     movsb
+    lea     rsi, [rel pem_w_dashes]
+    mov     ecx, 6
+    rep     movsb
+    mov     rbx, rdi
+    ; the base64, 48 octets a line
+    HA_CPU_PICK1 HTTPASM_CPU_V2, .v2
+.v1_lines:
+    cmp     r15, 48
+    jb      .last_line
+    mov     ecx, 16
+    call    pem_w_v1                        ; 16 groups: 48 octets, 64 characters
+    mov     byte [rbx], 10
+    inc     rbx
+    sub     r15, 48
+    jmp     .v1_lines
+.v2:
+.v2_lines:
+    cmp     r15, 52
+    jb      .v1_lines                       ; (the fourth load of a line reads 4 octets past it)
+%assign s 0
+%rep 4
+    movdqu  xmm0, [r14 + 12 * s]
+    PEM_W_V2_STEP
+    movdqu  [rbx + 16 * s], xmm0
+  %assign s s + 1
+%endrep
+    add     r14, 48
+    add     rbx, 64
+    mov     byte [rbx], 10
+    inc     rbx
+    sub     r15, 48
+    jmp     .v2_lines
+.last_line:
+    ; 0 to 47 octets left: whole groups, then one padded group, then the line's end
+    test    r15, r15
+    jz      .end_line                       ; (nothing: no line at all)
+    mov     rcx, r15
+    mov     eax, 0xAAAB                     ; rcx / 3 for rcx < 48: (rcx * 0xAAAB) >> 17
+    imul    ecx, eax
+    shr     ecx, 17
+    lea     eax, [rcx + rcx * 2]
+    sub     r15, rax                        ; 0, 1 or 2 octets after the whole groups
+    call    pem_w_v1                        ; ecx groups (may be 0)
+    test    r15, r15
+    jz      .line_feed
+    ; the final group: 1 octet -> 2 characters and "==", 2 octets -> 3 characters and "="
+    movzx   r8d, byte [r14]
+    shl     r8d, 16
+    cmp     r15, 2
+    jb      .one
+    movzx   eax, byte [r14 + 1]
+    shl     eax, 8
+    or      r8d, eax
+.one:
+    mov     r9d, r8d
+    shr     r9d, 18
+    PEM_B64_CHAR r9d
+    mov     [rbx], r9b
+    mov     r9d, r8d
+    shr     r9d, 12
+    and     r9d, 63
+    PEM_B64_CHAR r9d
+    mov     [rbx + 1], r9b
+    mov     r9d, r8d
+    shr     r9d, 6
+    and     r9d, 63
+    PEM_B64_CHAR r9d
+    mov     byte [rbx + 2], '='
+    cmp     r15, 2
+    jb      .padded
+    mov     [rbx + 2], r9b                  ; two octets: a third character
+.padded:
+    mov     byte [rbx + 3], '='
+    add     rbx, 4
+.line_feed:
+    mov     byte [rbx], 10
+    inc     rbx
+.end_line:
+    ; "-----END " label "-----" LF
+    mov     rdi, rbx
+    lea     rsi, [rel pem_w_end]
+    mov     ecx, 9
+    rep     movsb
+    mov     rsi, r12
+    mov     rcx, r13
+    rep     movsb
+    lea     rsi, [rel pem_w_dashes]
+    mov     ecx, 6
+    rep     movsb
+    mov     rax, [rsp]
+    jmp     .out
+.short:
+    mov     rax, -2
+.out:
+    add     rsp, 8
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; pem_w_v1: ecx = groups -> that many 3-octet groups of [r14] as 4 characters each at [rbx]; r14
+; and rbx advanced. A group's four 6-bit values go into the four octets of one register, and
+; PEM_B64_SWAR maps all four at once: measured 2.1x mapping each by PEM_B64_CHAR (20.1 us for
+; 16 KiB, was 41.7; benchmarks/README.md).
+; Constant time in the octets. Clobbers rax, rcx, rdx, r8-r11.
+; -----------------------------------------------------------------------------
+align 16
+pem_w_v1:
+    mov     r11d, ecx
+.group:
+    test    r11d, r11d
+    jz      .done
+    movzx   r8d, byte [r14]
+    shl     r8d, 16
+    movzx   eax, byte [r14 + 1]
+    shl     eax, 8
+    or      r8d, eax
+    movzx   eax, byte [r14 + 2]
+    or      r8d, eax                        ; the group's 24 bits, x
+    mov     r9d, r8d
+    shr     r9d, 18                         ; octet 0: x >> 18
+    mov     eax, r8d
+    shr     eax, 4
+    and     eax, 0x3F00                     ; octet 1: (x >> 12) & 63
+    or      r9d, eax
+    mov     eax, r8d
+    shl     eax, 10
+    and     eax, 0x3F0000                   ; octet 2: (x >> 6) & 63
+    or      r9d, eax
+    mov     eax, r8d
+    shl     eax, 24
+    and     eax, 0x3F000000                 ; octet 3: x & 63
+    or      r9d, eax
+    PEM_B64_SWAR r9d
+    mov     [rbx], r9d                      ; the four characters, in order
+    add     r14, 3
+    add     rbx, 4
+    dec     r11d
+    jmp     .group
+.done:
+    ret

@@ -17,14 +17,14 @@ namespace HttpAsm.Tests;
 public sealed unsafe class HmacSha1Tests
 {
     /// <summary>The .NET copy of httpasm_hmac_sha1_ctx has the library's size, 224 octets (struct
-    /// id 45), and 45 is the table's last id: 46 answers 0.</summary>
+    /// id 45). (The table's end - the first id answering 0 - is asserted by the test of its last
+    /// struct: DerWriterTests since M3 step 3.)</summary>
     [Fact]
     public void StructureMatchesTheLibrary()
     {
         Platform.RequireLinuxX64();
         Assert.Equal(224, Unsafe.SizeOf<HmacSha1Context>());
         Assert.Equal((uint)Unsafe.SizeOf<HmacSha1Context>(), Native.StructSize(45));
-        Assert.Equal(0u, Native.StructSize(46));                    // past the table
     }
 
     /// <summary>

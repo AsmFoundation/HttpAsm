@@ -38,7 +38,7 @@ httpasm_abi_version:
 ;   header: the slots follow), 38 httpasm_tls13_client_options, 39 httpasm_tls_delegation (4f3),
 ;   40 httpasm_hpke_params, 41 httpasm_hpke_context (4f4), 42 httpasm_tls_ech_key,
 ;   43 httpasm_tls_ech_config_params (4f5), 44 httpasm_sha1_ctx, 45 httpasm_hmac_sha1_ctx
-;   (M3 step 2);
+;   (M3 step 2), 46 httpasm_der (M3 step 3);
 ;   0 for anything else.
 ;   In: edi. Out: eax. Clobbers rcx and the flags.
 ; -----------------------------------------------------------------------------
@@ -91,6 +91,7 @@ struct_sizes:
     dd httpasm_tls_ech_config_params_size
     dd httpasm_sha1_ctx_size
     dd httpasm_hmac_sha1_ctx_size
+    dd httpasm_der_size
 STRUCT_SIZES equ ($ - struct_sizes) / 4
 
 section .text

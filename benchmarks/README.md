@@ -228,6 +228,23 @@ LIB_B=/path/to/before ROUNDS=5 benchmarks/tls.sh 10   # the A/B: the tree agains
 
 ## Results
 
+**2026-12-01: PEM writing (M3 step 3).** `rivals/pem_write/*` (new), 41 rounds: the case's
+octets as one "PRIVATE KEY" block in RFC 7468's strict form, against OpenSSL 3.0.13's
+PEM_write_bio into a memory BIO reset every call (the same octets: checked once by a scratch
+program before timing):
+
+| Case | best (SSSE3) | v1 | OpenSSL 3.0.13 | |
+|---|---:|---:|---:|---|
+| PEM of 1 KiB of DER | 185 ns | 1,294 ns | 1,235 ns | 6.7x OpenSSL |
+| PEM of 16 KiB | 2.12 us (7.97 octets/ns) | 20.1 us | 11.4 us | 5.4x |
+
+v2 makes 16 characters from 12 octets in 16 instructions (Mula and Lemire's shuffle and
+multiplies, then a 16-entry pshufb table for each value's range); v1 maps a group's four
+values in one register's four octets at once (PEM_B64_SWAR: 2.1x its first form, which mapped
+each character by itself - 41.7 us on 16 KiB, measured before the change). Both are constant
+time in the DER (a private key's), which OpenSSL's table lookups are not; v1 is level with
+OpenSSL on 1 KiB and 1.8x slower on 16 KiB, the price of no table.
+
 **2026-12-01: TLS 1.2's PRF, RC2 and 3DES (M3 step 2).** `rivals/tls12_prf_sha256/*`,
 `rivals/tls12_prf_sha384/*`, `rivals/rc2_40_cbc_decrypt/*`, `rivals/rc2_128_cbc_decrypt/*` and
 `rivals/des_ede3_cbc_decrypt/*` (new), 41 rounds, against the machine's OpenSSL 3.0.13: its

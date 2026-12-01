@@ -609,6 +609,20 @@ static void encodings(const char *tier)
         public(text, n);
     }
 
+    /* M3 step 3: PEM's writer on a secret key's DER - 1 to 300 octets (v2's twelve-octet steps,
+     * v1's groups and the padded last one) - its base64 characters must come out by masks and
+     * register shuffles alone */
+    static uint8_t secret_der[300], pem_text[600];
+    static const uint8_t pem_label[] = "PRIVATE KEY";
+    for (size_t n = 1; n <= sizeof secret_der; n += 59) {
+        fill(secret_der, n, 800 + (unsigned)n);
+        secret(secret_der, n);
+        int64_t written = httpasm_pem_write(pem_text, sizeof pem_text, pem_label, sizeof pem_label - 1, secret_der, n);
+        public(&written, sizeof written);
+        expect(written == (int64_t)httpasm_pem_text_length(sizeof pem_label - 1, n), "pem_write", tier);
+        public(pem_text, sizeof pem_text);
+    }
+
     /* RSAPrivateKey ::= SEQUENCE { version, n, e, d, p, q, dp, dq, qinv }: the key's numbers in
      * that order (d is not among them: q's octets stand in for it) */
     static const int order[8] = { 0, 1, 3, 2, 3, 4, 5, 6 };

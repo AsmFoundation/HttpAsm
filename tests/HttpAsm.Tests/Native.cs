@@ -598,6 +598,146 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_des_ede3_cbc_decrypt")]
     internal static partial int DesEde3CbcDecrypt(byte* key, byte* iv, byte* input, nuint length, byte* output);
 
+    /// <summary>void httpasm_der_init(httpasm_der *w, uint8_t *buffer, size_t capacity): an empty encoding at the
+    /// buffer's end.</summary>
+    /// <param name="w">The writer.</param>
+    /// <param name="buffer">The octets the encoding is built in, back to front.</param>
+    /// <param name="capacity">Their count.</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_der_init")]
+    internal static partial void DerInit(DerWriter* w, byte* buffer, nuint capacity);
+
+    /// <summary>size_t httpasm_der_mark(const httpasm_der *w): where the encoding starts now.</summary>
+    /// <param name="w">The writer.</param>
+    /// <returns>The mark a later wrap or sort takes.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_der_mark")]
+    internal static partial nuint DerMark(DerWriter* w);
+
+    /// <summary>int64_t httpasm_der_result(const httpasm_der *w, const uint8_t **encoding).</summary>
+    /// <param name="w">The writer.</param>
+    /// <param name="encoding">Receives the encoding's first octet (may be null).</param>
+    /// <returns>Its length, or -1 once a write failed.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_der_result")]
+    internal static partial long DerResult(DerWriter* w, byte** encoding);
+
+    /// <summary>int httpasm_der_wrap(httpasm_der *w, uint32_t tag, size_t mark).</summary>
+    /// <param name="w">The writer.</param>
+    /// <param name="tag">The tag in httpasm_asn1's form.</param>
+    /// <param name="mark">The mark taken before the contents were written.</param>
+    /// <returns>0, or -1 (the writer failed).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_der_wrap")]
+    internal static partial int DerWrap(DerWriter* w, uint tag, nuint mark);
+
+    /// <summary>int httpasm_der_raw(httpasm_der *w, const uint8_t *octets, size_t length).</summary>
+    /// <param name="w">The writer.</param>
+    /// <param name="octets">Octets outside the writer's buffer.</param>
+    /// <param name="length">Their count.</param>
+    /// <returns>0, or -1.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_der_raw")]
+    internal static partial int DerRaw(DerWriter* w, byte* octets, nuint length);
+
+    /// <summary>int httpasm_der_boolean(httpasm_der *w, int value).</summary>
+    /// <param name="w">The writer.</param>
+    /// <param name="value">Nonzero: TRUE.</param>
+    /// <returns>0, or -1.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_der_boolean")]
+    internal static partial int DerBoolean(DerWriter* w, int value);
+
+    /// <summary>int httpasm_der_null(httpasm_der *w).</summary>
+    /// <param name="w">The writer.</param>
+    /// <returns>0, or -1.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_der_null")]
+    internal static partial int DerNull(DerWriter* w);
+
+    /// <summary>int httpasm_der_integer(httpasm_der *w, const uint8_t *magnitude, size_t length).</summary>
+    /// <param name="w">The writer.</param>
+    /// <param name="magnitude">A big-endian non-negative magnitude (null with length 0).</param>
+    /// <param name="length">Its octets.</param>
+    /// <returns>0, or -1.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_der_integer")]
+    internal static partial int DerInteger(DerWriter* w, byte* magnitude, nuint length);
+
+    /// <summary>int httpasm_der_int64(httpasm_der *w, int64_t value).</summary>
+    /// <param name="w">The writer.</param>
+    /// <param name="value">Any signed value.</param>
+    /// <returns>0, or -1.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_der_int64")]
+    internal static partial int DerInt64(DerWriter* w, long value);
+
+    /// <summary>int httpasm_der_octet_string(httpasm_der *w, const uint8_t *octets, size_t length).</summary>
+    /// <param name="w">The writer.</param>
+    /// <param name="octets">The octets.</param>
+    /// <param name="length">Their count.</param>
+    /// <returns>0, or -1.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_der_octet_string")]
+    internal static partial int DerOctetString(DerWriter* w, byte* octets, nuint length);
+
+    /// <summary>int httpasm_der_bit_string(httpasm_der *w, const uint8_t *bits, size_t length, uint32_t unused).</summary>
+    /// <param name="w">The writer.</param>
+    /// <param name="bits">The octets.</param>
+    /// <param name="length">Their count.</param>
+    /// <param name="unused">The last octet's unused low bits, 0-7 (zero bits).</param>
+    /// <returns>0, or -1.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_der_bit_string")]
+    internal static partial int DerBitString(DerWriter* w, byte* bits, nuint length, uint unused);
+
+    /// <summary>int httpasm_der_oid(httpasm_der *w, const uint32_t *arcs, size_t count).</summary>
+    /// <param name="w">The writer.</param>
+    /// <param name="arcs">The arcs.</param>
+    /// <param name="count">Their count, 2 at least.</param>
+    /// <returns>0, or -1.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_der_oid")]
+    internal static partial int DerOid(DerWriter* w, uint* arcs, nuint count);
+
+    /// <summary>int httpasm_der_string(httpasm_der *w, uint32_t type, const uint8_t *text, size_t length).</summary>
+    /// <param name="w">The writer.</param>
+    /// <param name="type">A restricted character string's universal type.</param>
+    /// <param name="text">Its octets as the type encodes them.</param>
+    /// <param name="length">Their count.</param>
+    /// <returns>0, or -1.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_der_string")]
+    internal static partial int DerString(DerWriter* w, uint type, byte* text, nuint length);
+
+    /// <summary>int httpasm_der_time(httpasm_der *w, int64_t seconds): RFC 5280's choice of UTCTime or
+    /// GeneralizedTime.</summary>
+    /// <param name="w">The writer.</param>
+    /// <param name="seconds">Since 1970-01-01T00:00:00Z, years 0000-9999.</param>
+    /// <returns>0, or -1.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_der_time")]
+    internal static partial int DerTime(DerWriter* w, long seconds);
+
+    /// <summary>int httpasm_der_generalized_time(httpasm_der *w, int64_t seconds).</summary>
+    /// <param name="w">The writer.</param>
+    /// <param name="seconds">Since 1970-01-01T00:00:00Z, years 0000-9999.</param>
+    /// <returns>0, or -1.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_der_generalized_time")]
+    internal static partial int DerGeneralizedTime(DerWriter* w, long seconds);
+
+    /// <summary>int httpasm_der_sort(httpasm_der *w, size_t mark): the elements since mark in SET OF order.</summary>
+    /// <param name="w">The writer.</param>
+    /// <param name="mark">The mark taken before the elements were written.</param>
+    /// <returns>0, or -1.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_der_sort")]
+    internal static partial int DerSort(DerWriter* w, nuint mark);
+
+    /// <summary>size_t httpasm_pem_text_length(size_t label_length, size_t der_length).</summary>
+    /// <param name="labelLength">The label's octets.</param>
+    /// <param name="derLength">The DER's octets.</param>
+    /// <returns>The octets httpasm_pem_write writes for them.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_pem_text_length")]
+    internal static partial nuint PemTextLength(nuint labelLength, nuint derLength);
+
+    /// <summary>int64_t httpasm_pem_write(uint8_t *text, size_t capacity, const uint8_t *label, size_t label_length,
+    /// const uint8_t *der, size_t der_length).</summary>
+    /// <param name="text">The output.</param>
+    /// <param name="capacity">Its octets.</param>
+    /// <param name="label">The label.</param>
+    /// <param name="labelLength">Its octets.</param>
+    /// <param name="der">The octets to encode.</param>
+    /// <param name="derLength">Their count.</param>
+    /// <returns>The octets written; -1 for a label refused; -2 when capacity is short (nothing written).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_pem_write")]
+    internal static partial long PemWrite(byte* text, nuint capacity, byte* label, nuint labelLength, byte* der, nuint derLength);
+
     /// <summary>int httpasm_aes_gcm_init(httpasm_aes_gcm_key *k, const uint8_t *key, size_t length).</summary>
     /// <param name="k">The key to make (untouched on a refusal).</param>
     /// <param name="key">The key octets.</param>

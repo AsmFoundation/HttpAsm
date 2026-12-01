@@ -1763,6 +1763,46 @@ static int aes_cbc_tiers(long randoms)
     return 0;
 }
 
+/* pem_write_tiers (M3 step 3): PEM's base64 by versions (asn1/pem.asm) - v1's three octets at a
+ * time by masks, v2's twelve at a time by SSSE3 shuffles and multiplies - for random DER of 0 to
+ * 3,000 octets ending against the guard page (v2's 16-octet loads must stay inside it: they run
+ * only while 52 octets remain): every tier's text must be v1's, with nothing written past it.
+ * Returns 0, or 1 at the first difference. */
+static int pem_write_tiers(long randoms)
+{
+    long checked = 0;
+    static uint8_t expected[4200], out[4200 + 16];
+    static const uint8_t label[] = "CERTIFICATE";
+    for (long i = 0; i < randoms; i++) {
+        size_t n = (size_t)(rng() % (i % 4 == 0 ? 3001 : 200));
+        uint8_t *der = page_end - n;        /* the DER's last octet is the page's last */
+        for (size_t k = 0; k < n; k++)
+            der[k] = (uint8_t)rng();
+        size_t length = httpasm_pem_text_length(sizeof label - 1, n);
+        httpasm_cpu_limit(caps[0]);
+        if (httpasm_pem_write(expected, sizeof expected, label, sizeof label - 1, der, n) != (int64_t)length) {
+            fprintf(stderr, "httpasm_pem_write at v1 refused %zu octets\n", n);
+            return 1;
+        }
+        for (size_t t = 1; t < TIERS; t++) {
+            uint64_t features = httpasm_cpu_limit(caps[t]);
+            memset(out, 0xC3, sizeof out);
+            int64_t a = httpasm_pem_write(out, length, label, sizeof label - 1, der, n);
+            int c = 0;
+            for (size_t k = length; k < sizeof out; k++)
+                c |= out[k] != 0xC3;
+            if (a != (int64_t)length || c || memcmp(out, expected, length) != 0) {
+                fprintf(stderr, "httpasm_pem_write at %s (features %#llx) differs from v1 on %zu octets (%s)\n", cap_names[t],
+                        (unsigned long long)features, n, c ? "wrote past the text" : "the text");
+                return 1;
+            }
+            checked++;
+        }
+    }
+    printf("httpasm_pem_write: %ld texts of 0 to 3,000 octets at tiers above v1, every one equal to v1's\n", checked);
+    return 0;
+}
+
 /* rc2_tiers (M3 step 2): RC2-CBC's decryption by versions (crypto/rc2.asm) - v1's r-mash, which
  * compares every key word with the eight lanes' indices, and v2's, which picks them with pshufb -
  * for random keys of 1 to 128 octets at 1 to 1,024 effective bits and messages of 0 to 40 blocks
@@ -3517,6 +3557,8 @@ int main(int argc, char **argv)
         failed = aes_cbc_tiers(randoms / 40);
     if (!failed)
         failed = rc2_tiers(randoms / 100);
+    if (!failed)
+        failed = pem_write_tiers(randoms / 100);
     if (!failed)
         failed = gcm_tiers(randoms / 100);
     if (!failed)

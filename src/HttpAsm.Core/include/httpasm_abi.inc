@@ -716,6 +716,20 @@ struc httpasm_pem
 endstruc
 
 ; -----------------------------------------------------------------------------
+; httpasm_der: DER's writer (M3 step 3, asn1/der.asm), 32 octets: the caller's buffer and its
+; capacity, where the encoding starts - it is buffer[start .. capacity), built back to front -
+; and the sticky failure (1 once a write did not fit or broke DER's rules: every later write is
+; refused too, and the result is -1).
+; -----------------------------------------------------------------------------
+struc httpasm_der
+    .buffer:            resq 1      ; uint8_t *
+    .capacity:          resq 1
+    .start:             resq 1
+    .failed:            resd 1
+    .reserved:          resd 1      ; 0
+endstruc
+
+; -----------------------------------------------------------------------------
 ; httpasm_private_key: a private key of any kind the library signs with, as
 ; httpasm_private_key_load prepared it from its file (asn1/keys.asm), 6888 octets (struct size
 ; id 25); opaque in httpasm.h but for its kind and size. .secret holds the prepared key of the

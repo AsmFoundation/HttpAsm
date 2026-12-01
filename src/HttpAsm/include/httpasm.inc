@@ -200,6 +200,24 @@ extern httpasm_asn1_check_set_of    ; int (const httpasm_asn1 *set, int rules): 
 extern httpasm_asn1_octets          ; int64_t (element, out, capacity, rules): the octets, -1
 extern httpasm_asn1_bits            ; int64_t (element, out, capacity, uint32_t *unused, rules): the octets, -1
 extern httpasm_pem_read             ; int (httpasm_pem *block, text, length, der, capacity): 0, 1 none, -1 malformed, -2 too small
+extern httpasm_pem_text_length      ; size_t (label_length, der_length): the octets httpasm_pem_write writes (M3 step 3)
+extern httpasm_pem_write            ; int64_t (text, capacity, label, label_length, der, der_length): the octets, -1 label refused, -2 short
+extern httpasm_der_init             ; void (httpasm_der *w, buffer, capacity): DER's writer, back to front (M3 step 3)
+extern httpasm_der_mark             ; size_t (w): where the encoding starts now
+extern httpasm_der_result           ; int64_t (w, const uint8_t **encoding): its length, -1 once a write failed
+extern httpasm_der_wrap             ; int (w, tag, mark): the octets since mark become one element's contents (read back under DER)
+extern httpasm_der_raw              ; int (w, octets, length): octets in front as they are
+extern httpasm_der_boolean          ; int (w, value)
+extern httpasm_der_null             ; int (w)
+extern httpasm_der_integer          ; int (w, magnitude, length): a non-negative INTEGER from its big-endian magnitude
+extern httpasm_der_int64            ; int (w, int64_t value)
+extern httpasm_der_octet_string     ; int (w, octets, length)
+extern httpasm_der_bit_string       ; int (w, bits, length, unused)
+extern httpasm_der_oid              ; int (w, const uint32_t *arcs, count)
+extern httpasm_der_string           ; int (w, type, text, length): a restricted character string
+extern httpasm_der_time             ; int (w, int64_t seconds): RFC 5280's UTCTime or GeneralizedTime
+extern httpasm_der_generalized_time ; int (w, int64_t seconds)
+extern httpasm_der_sort             ; int (w, mark): the elements since mark in SET OF order (X.690 11.6)
 extern httpasm_private_key_load     ; int (httpasm_private_key *key, data, length): the kind, -1 refused, -2 encrypted
 extern httpasm_certificate_read     ; int (httpasm_certificate *c, der, length): 0, -1
 extern httpasm_public_key_read      ; int (httpasm_public_key *key, spki, length): the kind, -1

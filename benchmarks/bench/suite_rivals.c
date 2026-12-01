@@ -973,6 +973,75 @@ static void openssl_des(const bench_build *b, const bench_case *c, long calls) {
 
 static bench_rival des_rivals[] = { { openssl_name, openssl_des } };
 
+/* ---- PEM writing (M3 step 3): the case's message (a key's or a certificate's DER) as one
+ * "PRIVATE KEY" block, RFC 7468's strict form. */
+
+static uint8_t pem_out[24 * 1024];          /* the text (contenders run one at a time) */
+static const uint8_t pem_label[] = "PRIVATE KEY";
+
+/* pem_run: httpasm_pem_write of the case's message `calls` times. */
+static void pem_run(const bench_build *b, const bench_case *c, long calls)
+{
+    size_t total = 0;
+    for (long i = 0; i < calls; i++) {
+        int64_t n = b->api.httpasm_pem_write(pem_out, sizeof pem_out, pem_label, sizeof pem_label - 1, c->data, c->length);
+        total += (size_t)n + pem_out[100];
+    }
+    bench_sink = total;
+}
+
+/* bench_pem_write: see bench.h. */
+void bench_pem_write(const bench_build *b, const bench_case *c, long calls) { pem_run(b, c, calls); }
+
+/* OpenSSL's PEM_write_bio into a memory BIO made once per batch and reset every call (its buffer
+ * kept: BIO_CTRL_RESET on a memory BIO empties it without freeing). */
+typedef void *(*openssl_bio_method_fn)(void);
+typedef void *(*openssl_bio_new_fn)(const void *method);
+typedef long (*openssl_bio_ctrl_fn)(void *bio, int command, long larg, void *parg);
+typedef int (*openssl_bio_free_fn)(void *bio);
+typedef int (*openssl_pem_write_fn)(void *bio, const char *name, const char *header, const unsigned char *data, long length);
+static openssl_bio_method_fn openssl_bio_s_mem;
+static openssl_bio_new_fn openssl_bio_new;
+static openssl_bio_ctrl_fn openssl_bio_ctrl;
+static openssl_bio_free_fn openssl_bio_free;
+static openssl_pem_write_fn openssl_pem_write;
+
+/* openssl_load_pem: BIO_s_mem, BIO_new, BIO_ctrl, BIO_free and PEM_write_bio. Returns 0, or -1. */
+static int openssl_load_pem(void)
+{
+    if (openssl_load_sha1() != 0)           /* (loads libcrypto) */
+        return -1;
+    void *crypto = dlopen("libcrypto.so.3", RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD);
+    openssl_bio_s_mem = crypto ? (openssl_bio_method_fn)dlsym(crypto, "BIO_s_mem") : NULL;
+    openssl_bio_new = crypto ? (openssl_bio_new_fn)dlsym(crypto, "BIO_new") : NULL;
+    openssl_bio_ctrl = crypto ? (openssl_bio_ctrl_fn)dlsym(crypto, "BIO_ctrl") : NULL;
+    openssl_bio_free = crypto ? (openssl_bio_free_fn)dlsym(crypto, "BIO_free") : NULL;
+    openssl_pem_write = crypto ? (openssl_pem_write_fn)dlsym(crypto, "PEM_write_bio") : NULL;
+    if (openssl_bio_s_mem == NULL || openssl_bio_new == NULL || openssl_bio_ctrl == NULL || openssl_bio_free == NULL || openssl_pem_write == NULL) {
+        fprintf(stderr, "bench: rivals: libcrypto.so.3 lacks PEM_write_bio or the memory BIO\n");
+        return -1;
+    }
+    return 0;
+}
+
+/* openssl_pem: OpenSSL's PEM block of the case's message, `calls` times. */
+static void openssl_pem(const bench_build *b, const bench_case *c, long calls)
+{
+    (void)b;
+    void *bio = openssl_bio_new(openssl_bio_s_mem());
+    if (bio == NULL)
+        return;
+    size_t total = 0;
+    for (long i = 0; i < calls; i++) {
+        openssl_bio_ctrl(bio, 1 /* BIO_CTRL_RESET */, 0, NULL);
+        total += (size_t)openssl_pem_write(bio, "PRIVATE KEY", "", c->data, (long)c->length);
+    }
+    openssl_bio_free(bio);
+    bench_sink = total;
+}
+
+static bench_rival pem_rivals[] = { { openssl_name, openssl_pem } };
+
 /* ---- PBKDF2 (M3 step 2): a .pfx's key derivation as OpenSSL 3 writes it - HMAC-SHA256, 2,048
  * iterations, 32 octets for AES-256-CBC - and the older files' HMAC-SHA1 (two 20-octet blocks for
  * the same 32). The case's first 16 octets are the password, the next 16 the salt. */
@@ -3765,6 +3834,9 @@ void bench_suite_rivals(void)
     int des = openssl_load_des() == 0;      /* M3 step 2: a key bag (1 KiB: one 128-block pass), 16 KiB */
     for (size_t i = 1; i < 3; i++)
         add("des_ede3_cbc_decrypt", sha_labels[i], sha, sha_lengths[i], bench_des_ede3_cbc_decrypt, des ? des_rivals : NULL, des ? 1 : 0);
+    int pem = openssl_load_pem() == 0;      /* M3 step 3: a key's DER (1 KiB), a chain's (16 KiB) */
+    for (size_t i = 1; i < 3; i++)
+        add("pem_write", sha_labels[i], sha, sha_lengths[i], bench_pem_write, pem ? pem_rivals : NULL, pem ? 1 : 0);
     int pbkdf2 = openssl_load_pbkdf2() == 0;
     add("pbkdf2_hmac_sha256", "2048 iterations, 32 octets", sha, 32, bench_pbkdf2_sha256, pbkdf2 ? pbkdf2_sha256_rivals : NULL, pbkdf2 ? 1 : 0);
     add("pbkdf2_hmac_sha1", "2048 iterations, 32 octets", sha, 32, bench_pbkdf2_sha1, pbkdf2 ? pbkdf2_sha1_rivals : NULL, pbkdf2 ? 1 : 0);

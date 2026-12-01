@@ -3505,10 +3505,40 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
         the Monte Carlo test's first records (10,000 chained decryptions each); .NET's TripleDES
         and DES, in place, every block count across the passes; `ct.c`. 8.2x OpenSSL 3.0.13 on a
         1 KiB bag (4.77 us, the key planes included), 11.5x on 16 KiB (3.3 ns an octet).
-   3. **The DER and PEM writers.** A builder that writes TLV with definite lengths into the
+   3. **The DER and PEM writers** (done 2026-12-01). A builder that writes TLV with definite lengths into the
       caller's buffer, DER's rules held (minimal INTEGERs, SET OF sorted: X.690 11.6, the times'
       forms); PEM from DER (RFC 7468). Used by the OCSP requests of step 7 and by the tests'
       certificate factory.
+      - **The DER writer:** `asn1/der.asm`, `httpasm_der` (32 octets, struct id 46). Back to
+        front in the caller's buffer - contents first, then the length and identifier in front -
+        so every length is known when written and nothing moves (a structure's last element is
+        written first); a sticky failure, so a whole structure is written and checked once
+        (`httpasm_der_result`). DER is held, not trusted: every `httpasm_der_wrap` reads its
+        element back with `httpasm_asn1_read` under DER, so a universal type's rules (an
+        INTEGER's fewest octets, BOOLEAN's 0xFF, a BIT STRING's zero unused bits, a string's
+        characters, the times' forms) refuse a bad element; the typed writers make those forms
+        themselves (`_integer` from a magnitude, `_int64`, `_boolean`, `_null`, `_octet_string`,
+        `_bit_string`, `_oid` from arcs, `_string`, `_time` with RFC 5280 4.1.2.5's choice of
+        UTCTime or GeneralizedTime by Howard Hinnant's civil-from-days, `_generalized_time`).
+        `httpasm_der_sort` puts a SET OF's components in 11.6's order in place (a bubble sort by
+        three-reversal rotations: no copy, for the handful a SET OF holds). Held to .NET's
+        AsnWriter octet for octet (every type, random values, lengths across every form, tags to
+        2^28 - 1, 500 random trees of SEQUENCEs, SET OFs and explicit and implicit tags), the sort
+        to X.690 11.6 in C#, every refusal and every short capacity (nothing written outside the
+        buffer; the failure sticks).
+      - **The PEM writer:** `httpasm_pem_write` and `httpasm_pem_text_length` in `asn1/pem.asm`:
+        RFC 7468's strict form (64-character lines, LF, the same label on both lines), the label
+        held to section 3's ABNF and RFC 7468 5.1's forbidden "X509 CERTIFICATE" and "X.509
+        CERTIFICATE" refused; constant time in the DER (a private key's): v1's base64 by masks,
+        v2 (SSSE3) twelve octets a step by Mula and Lemire's shuffle-and-multiply. Held to .NET's
+        PemEncoding.Write octet for octet (every length 0-300 and large ones), to the strict ABNF
+        as an expression, to the reader (round trips), to its length function at every capacity;
+        OpenSSL's PEM_write_bio writes the same octets; `tests/native/tiers` (v2 against v1),
+        `ct.c`. 6.7x OpenSSL 3.0.13 on 1 KiB of DER, 5.4x on 16 KiB; v1 (a group's four values
+        mapped in one register, 2.1x its first form) level with OpenSSL on 1 KiB. The registry's RFC 7468 generator rows and X.690 8.10.3 are proven by these
+        tests now; RFC 7468 5.2's explanatory text is "design" (none is written).
+      - Its users come with their steps: step 4's tests build certificates carrying every
+        extension (the extensions' DER by this writer, signed by .NET), step 7 its OCSP requests.
    4. **X.509 whole.** Every extension of RFC 5280 4.2 read and checked for its syntax and
       criticality (basicConstraints, keyUsage, extKeyUsage, subjectAltName and issuerAltName in
       every GeneralName form - RFC 9549's and 9598's internationalized names included -
