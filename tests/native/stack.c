@@ -1,8 +1,8 @@
 /*
  * stack.c - proves that HttpAsm's functions whose frames pass a page touch their stack at most
  * 4032 octets apart on the way down (crypto/mlkem.asm's MK_ENTER, httpasm_core.inc's
- * HA_STACK_DOWN in crypto/p384.asm, crypto/p521.asm, crypto/rsa.asm, asn1/keys.asm and
- * tls/extensions.asm), so that a thread whose stack is nearly
+ * HA_STACK_DOWN in crypto/p384.asm, crypto/p521.asm, crypto/rsa.asm, crypto/des.asm, asn1/keys.asm
+ * and tls/extensions.asm), so that a thread whose stack is nearly
  * spent faults on its guard page instead of the frame stepping over the guard into whatever is
  * mapped below it (a stack clash: the class of CVE-2017-1000364). Every function with a frame
  * near or above a page - ML-KEM's (up to about 27 KiB at v3), RSA's (signing: about 45 KiB, and
@@ -27,7 +27,8 @@
  * step), and 4g's certificate compression (each codec's encoder and decoder - zstd's 85 KiB
  * encoder frame, Brotli's 60 KiB decoder with its arena; a configuration's init running the
  * three encoders; the client and the server each decoding a Brotli CompressedCertificate under
- * its message frame) - at v1 and at the best tier:
+ * its message frame), and M3 step 2's 3DES decryption (a 40 KiB frame: three keys' round
+ * planes) - at v1 and at the best tier:
  *   - its depth is measured: run on a painted 128 KiB stack, the lowest octet it changed;
  *   - it runs again, in a forked child, on stacks too small for that depth (from 64 octets short
  *     down to 1 KiB, every 1000 octets: the guard page sits at every kind of place in the frame),
@@ -1686,6 +1687,13 @@ static void run_cc_zlib_decompress(void) { result = httpasm_zlib_decompress(out,
 static void run_cc_brotli_decompress(void) { result = httpasm_brotli_decompress(out, cc_input_n, cc_stream[1], cc_stream_n[1]); out_n = result > 0 ? (size_t)result : 0; }
 static void run_cc_zstd_decompress(void) { result = httpasm_zstd_decompress(out, cc_input_n, cc_stream[2], cc_stream_n[2]); out_n = result > 0 ? (size_t)result : 0; }
 
+/* M3 step 2: 3DES-CBC's decryption (crypto/des.asm: a 40 KiB frame - the three keys' 2,304 round
+ * planes, the bitsliced state and the pass's copies - taken a page at a time), over 1,032 octets: a
+ * whole 128-block pass and a short one. Zero key, IV and ciphertext: any are as good here (the
+ * frame's size and its probes do not depend on them), and the outputs must match across stacks. */
+static uint8_t des_key[24], des_iv[8], des_in[1032];
+static void run_des_ede3_cbc_decrypt(void) { result = httpasm_des_ede3_cbc_decrypt(des_key, des_iv, des_in, sizeof des_in, out); out_n = sizeof des_in; }
+
 static httpasm_tls13_client_config cc_client_config;
 static httpasm_tls13_server_config cc_server_config, cc_all_config;
 static uint8_t cc_client_certificate[4096], cc_server_certificate[4096], cc_all_certificate[4096];
@@ -1921,6 +1929,7 @@ static const stack_call calls[] = {
     { "tls13 config: init with every compression algorithm (the three encoders)", run_cc_config },
     { "tls13 client: a flight whose Certificate came Brotli-compressed, through its own compressed one", run_cc_client_flight },
     { "tls13 server: the client's Brotli-compressed Certificate (its decoder under the server's frame)", run_cc_server_answer },
+    { "des_ede3_cbc_decrypt (40 KiB: the round planes of three keys)", run_des_ede3_cbc_decrypt },
 };
 
 /* ---- running a call on a stack of our own ---- */

@@ -157,8 +157,9 @@ static void hashes(void)
     }
 }
 
-/* macs: HMAC under secret keys of 0 to 200 octets (both sides of the blocks) over secret data, and
- * HKDF from secret keying material and a secret PRK. */
+/* macs: HMAC under secret keys of 0 to 200 octets (both sides of the blocks) over secret data,
+ * HKDF from secret keying material and a secret PRK, PBKDF2 from secret passwords, and TLS 1.2's
+ * PRF from secret secrets, labels and seeds. */
 static void macs(void)
 {
     static uint8_t key[200], data[300], okm[200];
@@ -187,6 +188,13 @@ static void macs(void)
             expect(httpasm_pbkdf2(prf, key, k, data, 16, 3, okm, 70) == 0, "pbkdf2", "-");   /* a password */
         httpasm_hkdf_sha1_extract(salt, sizeof salt, key, k, prk);
         expect(httpasm_hkdf_sha1_expand(prk, 20, data, 20, okm, 100) == 0, "hkdf_sha1_expand", "-");
+        /* TLS 1.2's PRF (M3 step 2): a secret pre-master secret and secret label and seed (the
+         * randoms and session hash are public in TLS, but nothing here may depend on any of the
+         * three), 13 to 200 output octets - a partial last block and several whole ones */
+        httpasm_tls12_prf_sha256(key, k, data, 13, data + 13, 64, okm, 48);
+        httpasm_tls12_prf_sha256(key, k, data, 13, data + 13, 64, okm, 200);
+        httpasm_tls12_prf_sha384(key, k, data, 22, data + 22, 32, okm, 13);
+        httpasm_tls12_prf_sha384(key, k, data, 22, data + 22, 32, okm, 200);
         public(mac, sizeof mac);
         public(prk, sizeof prk);
         public(okm, sizeof okm);
@@ -252,6 +260,36 @@ static void ciphers(const char *tier)
         int64_t content = httpasm_pkcs7_unpad(padded, sizeof padded, 16);
         public(&content, sizeof content);               /* the verdict is the caller's to act on */
         expect((pad >= 1 && pad <= 16) ? content == 32 - pad : content == -1, "pkcs7_unpad", tier);
+    }
+    /* M3 step 2: RC2-CBC's decryption of secret ciphertext under secret keys - PKCS #12's RC2-40
+     * and RC2-128, a 128-octet key at 1,024 bits (no forward expansion), a 1-octet key at 1 bit
+     * - over 8 to 136 octets (a pass of eight blocks, a short one, both): the key expansion's
+     * PITABLE lookups and the data's r-mash lookups must leave no secret in an address. */
+    static uint8_t rc2_key[128], rc2_in[136], rc2_out[136];
+    static const size_t rc2_sizes[][2] = { { 5, 40 }, { 16, 128 }, { 128, 1024 }, { 1, 1 } };
+    for (size_t s = 0; s < sizeof rc2_sizes / sizeof rc2_sizes[0]; s++) {
+        fill(rc2_key, sizeof rc2_key, 600 + (unsigned)s);
+        fill(rc2_in, sizeof rc2_in, 610 + (unsigned)s);
+        fill(iv, 8, 620 + (unsigned)s);
+        secret(rc2_key, rc2_sizes[s][0]);
+        secret(rc2_in, sizeof rc2_in);
+        for (size_t n = 8; n <= 136; n += 64) {
+            expect(httpasm_rc2_cbc_decrypt(rc2_key, rc2_sizes[s][0], rc2_sizes[s][1], iv, rc2_in, n, rc2_out) == 0, "rc2_cbc_decrypt", tier);
+            public(rc2_out, n);
+        }
+    }
+    /* M3 step 2: 3DES-CBC's decryption, bitsliced: a secret 24-octet key and secret ciphertext of
+     * 8 and 1,032 octets (a pass's single lane, a whole pass of 128 blocks and a short one) - the
+     * key's broadcast into planes and the S-box circuits must leave no secret in an address. */
+    static uint8_t des_key[24], des_in[1032], des_out[1032];
+    fill(des_key, sizeof des_key, 700);
+    fill(des_in, sizeof des_in, 701);
+    fill(iv, 8, 702);
+    secret(des_key, sizeof des_key);
+    secret(des_in, sizeof des_in);
+    for (size_t n = 8; n <= sizeof des_in; n += 1024) {
+        expect(httpasm_des_ede3_cbc_decrypt(des_key, iv, des_in, n, des_out) == 0, "des_ede3_cbc_decrypt", tier);
+        public(des_out, n);
     }
     for (size_t n = 0; n <= 300; n += 60) {
         fill(key, sizeof key, 300 + (unsigned)n);

@@ -195,6 +195,38 @@ if [ ! -f "$tools/cavp/rsa/SigVerPSS_186-3.rsp" ] || [ "$tools/cavp/186-3rsatest
   unzip -q -o -j "$tools/cavp/186-3rsatestvectors.zip" -d "$tools/cavp/rsa"
   touch "$tools/cavp/rsa/SigVerPSS_186-3.rsp"
 fi
+#   M3 step 2: tls.zip, SP 800-135's TLS key derivation (CAVS 12.0): tls.rsp's TLS 1.2 master
+#   secrets and key blocks under SHA-256, SHA-384 and SHA-512 (TLS 1.0/1.1's too, which the
+#   library does not have); Tls12PrfTests reads the SHA-256 and SHA-384 sections.
+fetch cavp/tls.zip \
+  https://csrc.nist.gov/CSRC/media/Projects/Cryptographic-Algorithm-Validation-Program/documents/components/800-135testvectors/tls.zip \
+  5944b3affa6bfccd1fc4b2876ab273526910447aa754effae0db9fe7c8412793
+if [ ! -f "$tools/cavp/tls/tls.rsp" ] || [ "$tools/cavp/tls.zip" -nt "$tools/cavp/tls/tls.rsp" ]; then
+  unzip -q -o "$tools/cavp/tls.zip" -d "$tools/cavp/tls"
+  touch "$tools/cavp/tls/tls.rsp"
+fi
+#   TDESAVS's response files (M3 step 2: 3DES decryption for older PKCS #12 files): KAT_TDES.zip's
+#   known answers (the CBC ones: inverse and permutation operations, substitution tables, varying
+#   key and text), tdesmmt.zip's multi-block messages and tdesmct.zip's Monte Carlo files, under
+#   two and three keys; DesTests reads the CBC files.
+fetch cavp/KAT_TDES.zip \
+  https://csrc.nist.gov/CSRC/media/Projects/Cryptographic-Algorithm-Validation-Program/documents/des/KAT_TDES.zip \
+  19d8841f84ae3415350b069a4768bd416c05a0533ee43e905ab099adb8ccb374
+fetch cavp/tdesmmt.zip \
+  https://csrc.nist.gov/CSRC/media/Projects/Cryptographic-Algorithm-Validation-Program/documents/des/tdesmmt.zip \
+  04db93728ebf994330b0ba4555d397f8f03c29fd8547d9d586219fabe00e8c78
+fetch cavp/tdesmct.zip \
+  https://csrc.nist.gov/CSRC/media/Projects/Cryptographic-Algorithm-Validation-Program/documents/des/tdesmct.zip \
+  c7d13bd6a2fefed4dbfff802eb178807c4f4d2a71ebdffffc805280c97cc4534
+if [ ! -f "$tools/cavp/tdes/TCBCMonte3.rsp" ] || [ "$tools/cavp/tdesmct.zip" -nt "$tools/cavp/tdes/TCBCMonte3.rsp" ] \
+   || [ "$tools/cavp/KAT_TDES.zip" -nt "$tools/cavp/tdes/TCBCMonte3.rsp" ] || [ "$tools/cavp/tdesmmt.zip" -nt "$tools/cavp/tdes/TCBCMonte3.rsp" ]; then
+  # -j: the three archives keep their files at different depths (KAT_TDES/, tdesmct/, the top);
+  # their names do not collide, so one flat folder holds them all
+  unzip -q -o -j "$tools/cavp/KAT_TDES.zip" -d "$tools/cavp/tdes"
+  unzip -q -o -j "$tools/cavp/tdesmmt.zip" -d "$tools/cavp/tdes"
+  unzip -q -o -j "$tools/cavp/tdesmct.zip" -d "$tools/cavp/tdes"
+  touch "$tools/cavp/tdes/TCBCMonte3.rsp"
+fi
 #   Project Wycheproof (C2SP/wycheproof) at commit 65ca494 (2026-11-11), its testvectors_v1 files
 #   one by one into wycheproof/: edge cases the official vectors leave out (tags cut short or
 #   flipped, empty and long keys, HKDF's length limit), each test marked valid or invalid.

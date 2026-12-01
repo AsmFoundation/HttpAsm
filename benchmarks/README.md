@@ -228,6 +228,34 @@ LIB_B=/path/to/before ROUNDS=5 benchmarks/tls.sh 10   # the A/B: the tree agains
 
 ## Results
 
+**2026-12-01: TLS 1.2's PRF, RC2 and 3DES (M3 step 2).** `rivals/tls12_prf_sha256/*`,
+`rivals/tls12_prf_sha384/*`, `rivals/rc2_40_cbc_decrypt/*`, `rivals/rc2_128_cbc_decrypt/*` and
+`rivals/des_ede3_cbc_decrypt/*` (new), 41 rounds, against the machine's OpenSSL 3.0.13: its
+TLS1-PRF KDF (EVP_KDF, the context and parameters set once a batch, one derive a call - its
+most favorable use; libssl's own tls1_PRF fetches and builds a context every call), and its RC2
+(the legacy provider) and DES-EDE3 ciphers keyed every call as the library is (a .pfx's every
+bag has a key of its own):
+
+| Case | best | v1 | OpenSSL 3.0.13 | |
+|---|---:|---:|---:|---|
+| TLS 1.2 PRF, SHA-256: a master secret (48 octets) | 841 ns | 2,871 ns | 3,020 ns | 3.59x OpenSSL |
+| TLS 1.2 PRF, SHA-384: a master secret | 1,696 ns | 2,013 ns | 3,094 ns | 1.82x |
+| RC2-40-CBC decrypt, 1 KiB | 5.28 us | 7.68 us | 11.42 us | 2.16x |
+| RC2-128-CBC decrypt, 1 KiB | 4.99 us | 7.35 us | 11.36 us | 2.28x |
+| RC2-40-CBC decrypt, 16 KiB | 33.3 us (0.50 octets/ns) | 71.7 us | 169.1 us | 5.1x |
+| 3DES-CBC decrypt, 1 KiB | 4.77 us | 4.82 us | 39.3 us | 8.2x |
+| 3DES-CBC decrypt, 16 KiB | 54.0 us (0.31 octets/ns) | 53.7 us | 622.4 us | 11.5x |
+
+The PRF's master secret is 13 SHA-256 compressions (the secret keyed once, then A(1), T(1),
+A(2), T(2)); SHA-384's is 7 of SHA-512, whose single-block messages the v3 two-block schedule
+cannot pair, so its best is near v1. RC2 at 1 KiB is mostly its key expansion: 255 PITABLE
+lookups at most, each reading the whole table (the constant-time price, about 3 us); the
+decryption itself is 2 ns an octet at v2 (pshufb's r-mash) and 4.4 at v1. 3DES is bitsliced:
+128 blocks a pass whatever the length, so its 1 KiB is exactly one pass plus the three keys'
+2,304 round planes, and one version serves every tier (v1 equals best: SSE2 throughout).
+OpenSSL's 3DES runs about 38 ns an octet here - a table per S-box lookup, three DES a block -
+while the bitsliced passes do 128 blocks' S-boxes in each instruction.
+
 **2026-12-01: AES-CBC and PBKDF2 (M3 step 2).** `rivals/aes128_cbc_decrypt/*`,
 `rivals/aes256_cbc_decrypt/*`, `rivals/aes128_cbc_encrypt/*`, `rivals/pbkdf2_hmac_sha256/*` and
 `rivals/pbkdf2_hmac_sha1/*` (new), 41 rounds, against the machine's OpenSSL 3.0.13 (an EVP

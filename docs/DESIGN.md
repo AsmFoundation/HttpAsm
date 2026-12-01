@@ -3400,7 +3400,7 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
       the start. The rows `specs/deferred-m2.tsv` defers to M3 (94 rules: TLS 1.2, validation,
       selection, revocation, the writers) leave it as the steps prove them: a rule that no longer
       defers a row fails M2's gate, so the file says what is still owed.
-   2. **The primitives M3 adds.** SHA-1 (PKCS#12's legacy KDF and MAC, OCSP's CertID, TLS 1.2's
+   2. **The primitives M3 adds** (done 2026-12-01). SHA-1 (PKCS#12's legacy KDF and MAC, OCSP's CertID, TLS 1.2's
       ECDSA-SHA1 recognized and refused: RFC 9155) with the SHA extensions and a v1; HMAC-SHA-1;
       AES-192 (PBES2's aes192-CBC-Pad, RFC 8018 B.2.5) and AES decryption at every key size
       (AES-NI's AESDEC with the equivalent inverse cipher's keys; the bitsliced v1 through the
@@ -3471,6 +3471,40 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
         random inputs, the model for the three PRFs .NET lacks. 2.69x OpenSSL on 2,048
         iterations of HMAC-SHA256, 2.55x HMAC-SHA1 (whose two 20-octet blocks are independent
         chains: interleaving them is the lever left).
+      - **TLS 1.2's PRF** (done 2026-12-01): `httpasm_tls12_prf_sha256` and `_sha384`, a 13th
+        parameter of `crypto/hmac.asm`'s macro (the two hashes TLS 1.2's AEAD suites name):
+        P_hash with the secret's HMAC keyed once and copied for each of the 2n HMACs, label and
+        seed passed apart and fed in turn (the RFC's label || seed never built), no A(n + 1)
+        after the last block. NIST's SP 800-135 TLS vectors (tls.rsp's TLS 1.2 sections for
+        SHA-256 and SHA-384: master secrets from pre-master secrets, key blocks from them), RFC
+        5246 5 in C# over .NET's HMAC on random secrets (empty, past the block), labels, seeds
+        and lengths, one output however the string is split between label and seed, nothing
+        written past the length, an output written over its own secret, `ct.c`. 3.59x OpenSSL
+        3.0.13's TLS1-PRF KDF on a master secret (841 ns), 1.82x over SHA-384.
+      - **RC2** (done 2026-12-01): `crypto/rc2.asm`, `httpasm_rc2_cbc_decrypt` (RFC 2268; key of
+        1 to 128 octets, 1 to 1,024 effective bits), constant time: every PITABLE lookup of the
+        key expansion reads the whole table under masks, and the blocks run eight at a time in
+        16-bit lanes, the data-chosen key words of the r-mash found among all 64 - v1 (SSE2)
+        compares each with the eight indices, v2 (SSSE3) picks them with pshufb (2.15x v1 on 16
+        KiB). RFC 2268's eight vectors read from the pinned RFC, RFC 2268 in C# (`Rc2Model`, its
+        PITABLE read from the RFC too) at every key length and effective size, .NET's RC2
+        (OpenSSL's legacy cipher) at 40 to 128 bits, every block count across the passes, in
+        place, the refusals; `tests/native/tiers` (v2 against v1), `ct.c`. 2.16x OpenSSL 3.0.13's
+        legacy RC2-40 on a 1 KiB bag (5.28 us, the key expansion included), 5.1x on 16 KiB.
+      - **3DES** (done 2026-12-01): `crypto/des.asm`, `httpasm_des_ede3_cbc_decrypt` (K1 K2 K3;
+        two-key and single DES by repeating keys), bitsliced: 128 blocks a pass as 64 planes,
+        the S-boxes as gates - Roman Rusakov's circuits from John the Ripper (353 gates, free for
+        reuse; `specs/circuits/des_sboxes.txt`, the SSE2 variants its preprocessor selects) - so
+        no table is indexed by key or data. `specs/des.cs` proves FIPS 46-3's tables against
+        .NET's DES, each circuit on all 64 inputs, and its allocated round (623 instructions, 2
+        spill slots) as whole DES and 3DES operations run by a model of the registers and
+        planes; it also emits the permutations folded into the transpositions (pmovmskb takes a
+        bit of 16 octets at once) and the key schedule as a choice of bit planes. The frame (40
+        KiB: three keys' round planes) is taken a page at a time (`tests/native/stack`). NIST's
+        TDESAVS files: every CBC known answer, the multi-block messages under two and three keys,
+        the Monte Carlo test's first records (10,000 chained decryptions each); .NET's TripleDES
+        and DES, in place, every block count across the passes; `ct.c`. 8.2x OpenSSL 3.0.13 on a
+        1 KiB bag (4.77 us, the key planes included), 11.5x on 16 KiB (3.3 ns an octet).
    3. **The DER and PEM writers.** A builder that writes TLV with definite lengths into the
       caller's buffer, DER's rules held (minimal INTEGERs, SET OF sorted: X.690 11.6, the times'
       forms); PEM from DER (RFC 7468). Used by the OCSP requests of step 7 and by the tests'

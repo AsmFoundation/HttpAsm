@@ -1763,6 +1763,55 @@ static int aes_cbc_tiers(long randoms)
     return 0;
 }
 
+/* rc2_tiers (M3 step 2): RC2-CBC's decryption by versions (crypto/rc2.asm) - v1's r-mash, which
+ * compares every key word with the eight lanes' indices, and v2's, which picks them with pshufb -
+ * for random keys of 1 to 128 octets at 1 to 1,024 effective bits and messages of 0 to 40 blocks
+ * ending against the guard page: every tier's plaintext must be v1's, with nothing written past
+ * it, and in place too. Returns 0, or 1 at the first difference. */
+static int rc2_tiers(long randoms)
+{
+    long checked = 0;
+    static uint8_t expected[320], out[320 + 16], again[320];
+    for (long i = 0; i < randoms; i++) {
+        uint8_t key[128], iv[8];
+        size_t key_length = 1 + (size_t)(rng() % 128), bits = 1 + (size_t)(rng() % 1024);
+        size_t n = 8 * (size_t)(rng() % 41);
+        for (size_t k = 0; k < key_length; k++)
+            key[k] = (uint8_t)rng();
+        for (size_t k = 0; k < 8; k++)
+            iv[k] = (uint8_t)rng();
+        uint8_t *text = page_end - n;       /* the ciphertext's last octet is the page's last */
+        for (size_t k = 0; k < n; k++)
+            text[k] = (uint8_t)rng();
+        httpasm_cpu_limit(caps[0]);
+        if (httpasm_rc2_cbc_decrypt(key, key_length, bits, iv, text, n, expected) != 0) {
+            fprintf(stderr, "httpasm_rc2_cbc_decrypt at v1 refused %zu octets\n", n);
+            return 1;
+        }
+        for (size_t t = 1; t < TIERS; t++) {
+            uint64_t features = httpasm_cpu_limit(caps[t]);
+            memset(out, 0xC3, sizeof out);
+            int a = httpasm_rc2_cbc_decrypt(key, key_length, bits, iv, text, n, out);
+            int c = 0;
+            for (size_t k = n; k < sizeof out; k++)
+                c |= out[k] != 0xC3;
+            memcpy(again, text, n);         /* in place: the ciphertext decrypted over itself */
+            int b = httpasm_rc2_cbc_decrypt(key, key_length, bits, iv, again, n, again);
+            if (a != 0 || b != 0 || c || memcmp(out, expected, n) != 0 || memcmp(again, expected, n) != 0) {
+                fprintf(stderr, "httpasm_rc2_cbc_decrypt at %s (features %#llx) differs from v1 on %zu octets (%zu-octet key, %zu bits; %s)\n",
+                        cap_names[t], (unsigned long long)features, n, key_length, bits,
+                        c ? "wrote past the output" : memcmp(out, expected, n) != 0 ? "decryption" : "in place");
+                dump("key", key, key_length);
+                return 1;
+            }
+            checked++;
+        }
+    }
+    printf("httpasm_rc2_cbc_decrypt: %ld messages of 0 to 40 blocks under keys of 1 to 128 octets at tiers above v1, every one equal to v1's\n",
+           checked);
+    return 0;
+}
+
 /* ---- httpasm_aes_gcm_*: AES-GCM by versions (crypto/gcm.asm) ----------------------------------
  * v1 (the bitsliced cipher, eight counters a call; GHASH by integer multiplications) against
  * AES-NI with PCLMULQDQ (eight blocks a step, GHASH aggregated over eight powers of H). Keys made
@@ -3466,6 +3515,8 @@ int main(int argc, char **argv)
         failed = aes_tiers(randoms / 40);
     if (!failed)
         failed = aes_cbc_tiers(randoms / 40);
+    if (!failed)
+        failed = rc2_tiers(randoms / 100);
     if (!failed)
         failed = gcm_tiers(randoms / 100);
     if (!failed)

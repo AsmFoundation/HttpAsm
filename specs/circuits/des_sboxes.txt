@@ -1,0 +1,434 @@
+# des_sboxes.txt - DES's eight S-boxes (FIPS 46-3, the S-box tables S1 to S8) as straight-line
+# programs over GF(2), 353 gates in all (and, or, xor, andn, not): the bitsliced cipher of
+# crypto/des.asm computes every S-box with them, so no table is indexed by key or data.
+#
+# The expressions are Roman Rusakov's, generated for Openwall's John the Ripper password
+# cracker - "Being mathematical formulas, they are not copyrighted and are free for reuse by
+# anyone" - as written in its src/nonstd.c (openwall/john at commit c1ce5775c302, 2019-05-19;
+# the file's SHA-256 fca24052718fab27b3a741d5652518a83a4b673f2d58cff0aa15cf8682de6aa5; that
+# representation is Copyright (c) 2011 Solar Designer, "Redistribution and use in source and
+# binary forms, with or without modification, are permitted"). nonstd.c keeps several
+# same-gate-count expressions per S-box for different CPUs; these are the ones its preprocessor
+# selects for x86-64 with SSE2 and no AVX (gcc -E -m64 -mno-avx: and-not gates, two-operand
+# instructions, 16 registers), each headed by the variant's own line from nonstd.c (its number,
+# gates, registers, and-nots, stall estimates). Transcribed by a script, not by hand: every
+# vandn/vand/vor/vxor/vnot statement in order, the final "vxor(*outK, *outK, x)" as "out K = x".
+# specs/des.cs proves each program on all 64 inputs against the S-box tables before it writes
+# any code from it, and then the whole emitted DES against .NET's.
+#
+# Format: "sbox N" starts S-box N; then one gate a line - "v = a and b", "v = a or b",
+# "v = a xor b", "v = a andn b" (a and not b: SSE2's pandn with its operands the other way
+# round), "v = not a" - and "out K = v" naming the value of output bit K. Every name is assigned
+# once within its S-box. The inputs are a1 .. a6, the S-box's six input bits in FIPS 46-3's
+# order (a1 and a6 choose the row, a2 .. a5 the column); out 1 .. out 4 its four output bits,
+# out 1 the most significant. (The gates' names spell the low 32 entries of their truth tables
+# over a1 .. a5 in hexadecimal; nothing here depends on that.)
+
+# s1-00484, 49 gates, 17 regs, 11 andn, 4/9/39/79/120 stalls, 74 biop
+sbox 1
+x55005500 = a1 andn a5
+x5A0F5A0F = a4 xor x55005500
+x3333FFFF = a3 or a6
+x66666666 = a1 xor a3
+x22226666 = x3333FFFF and x66666666
+x2D2D6969 = a4 xor x22226666
+x25202160 = x2D2D6969 andn x5A0F5A0F
+x00FFFF00 = a5 xor a6
+x33CCCC33 = a3 xor x00FFFF00
+x4803120C = x5A0F5A0F andn x33CCCC33
+x2222FFFF = a6 or x22226666
+x6A21EDF3 = x4803120C xor x2222FFFF
+x4A01CC93 = x6A21EDF3 andn x25202160
+x5555FFFF = a1 or a6
+x7F75FFFF = x6A21EDF3 or x5555FFFF
+x00D20096 = a5 andn x2D2D6969
+x7FA7FF69 = x7F75FFFF xor x00D20096
+x0A0A0000 = a4 andn x5555FFFF
+x0AD80096 = x00D20096 xor x0A0A0000
+x00999900 = x00FFFF00 andn x66666666
+x0AD99996 = x0AD80096 or x00999900
+x22332233 = a3 andn x55005500
+x257AA5F0 = x5A0F5A0F xor x7F75FFFF
+x054885C0 = x257AA5F0 andn x22332233
+xFAB77A3F = not x054885C0
+x2221EDF3 = x3333FFFF and x6A21EDF3
+xD89697CC = xFAB77A3F xor x2221EDF3
+x20 = x7FA7FF69 andn a2
+x21 = x20 xor xD89697CC
+out 3 = x21
+x05B77AC0 = x00FFFF00 xor x054885C0
+x05F77AD6 = x00D20096 or x05B77AC0
+x36C48529 = x3333FFFF xor x05F77AD6
+x6391D07C = a1 xor x36C48529
+xBB0747B0 = xD89697CC xor x6391D07C
+x00 = x25202160 or a2
+x01 = x00 xor xBB0747B0
+out 1 = x01
+x4C460000 = x3333FFFF xor x7F75FFFF
+x4EDF9996 = x0AD99996 or x4C460000
+x2D4E49EA = x6391D07C xor x4EDF9996
+xBBFFFFB0 = x00FFFF00 or xBB0747B0
+x96B1B65A = x2D4E49EA xor xBBFFFFB0
+x10 = x4A01CC93 or a2
+x11 = x10 xor x96B1B65A
+out 2 = x11
+x5AFF5AFF = a5 or x5A0F5A0F
+x52B11215 = x5AFF5AFF andn x2D4E49EA
+x4201C010 = x4A01CC93 and x6391D07C
+x10B0D205 = x52B11215 xor x4201C010
+x30 = x10B0D205 or a2
+x31 = x30 xor x0AD99996
+out 4 = x31
+
+# s2-016277, 44 gates, 15 regs, 12 andn, 4/15/35/74/121 stalls, 65 biop
+sbox 2
+x33CC33CC = a2 xor a5
+x55550000 = a1 andn a6
+x00AA00FF = a5 andn x55550000
+x33BB33FF = a2 or x00AA00FF
+x33CC0000 = x33CC33CC andn a6
+x11441144 = a1 and x33CC33CC
+x11BB11BB = a5 xor x11441144
+x003311BB = x11BB11BB andn x33CC0000
+x00000F0F = a3 and a6
+x336600FF = x00AA00FF xor x33CC0000
+x332200FF = x33BB33FF and x336600FF
+x332200F0 = x332200FF andn x00000F0F
+x0302000F = a3 and x332200FF
+xAAAAAAAA = not a1
+xA9A8AAA5 = x0302000F xor xAAAAAAAA
+x33CCCC33 = a6 xor x33CC33CC
+x33CCC030 = x33CCCC33 andn x00000F0F
+x9A646A95 = xA9A8AAA5 xor x33CCC030
+x10 = a4 andn x332200F0
+x11 = x10 xor x9A646A95
+out 2 = x11
+x00333303 = a2 andn x33CCC030
+x118822B8 = x11BB11BB xor x00333303
+xA8208805 = xA9A8AAA5 andn x118822B8
+x3CC3C33C = a3 xor x33CCCC33
+x94E34B39 = xA8208805 xor x3CC3C33C
+x00 = x33BB33FF andn a4
+x01 = x00 xor x94E34B39
+out 1 = x01
+x0331330C = x0302000F xor x00333303
+x3FF3F33C = x3CC3C33C or x0331330C
+xA9DF596A = x33BB33FF xor x9A646A95
+xA9DF5F6F = x00000F0F or xA9DF596A
+x962CAC53 = x3FF3F33C xor xA9DF5F6F
+x97D27835 = x94E34B39 xor x0331330C
+x81D25825 = xA9DF5F6F and x97D27835
+x812D58DA = a5 xor x81D25825
+x802158DA = x812D58DA andn x33CC0000
+x1A45324F = x9A646A95 xor x802158DA
+x20 = x1A45324F or a4
+x21 = x20 xor x962CAC53
+out 3 = x21
+x0A451047 = x1A45324F andn x118822B8
+xBBDFDD7B = x33CCCC33 or xA9DF596A
+xB19ACD3C = x0A451047 xor xBBDFDD7B
+x30 = x003311BB or a4
+x31 = x30 xor xB19ACD3C
+out 4 = x31
+
+# s3-000426, 46 gates, 16 regs, 14 andn, 2/5/12/35/75 stalls, 68 biop
+sbox 3
+x44444444 = a1 andn a2
+x0F0FF0F0 = a3 xor a6
+x4F4FF4F4 = x44444444 or x0F0FF0F0
+x00FFFF00 = a4 xor a6
+x00AAAA00 = x00FFFF00 andn a1
+x4FE55EF4 = x4F4FF4F4 xor x00AAAA00
+x3C3CC3C3 = a2 xor x0F0FF0F0
+x3C3C0000 = x3C3CC3C3 andn a6
+x7373F4F4 = x4F4FF4F4 xor x3C3C0000
+x0C840A00 = x4FE55EF4 andn x7373F4F4
+x00005EF4 = a6 and x4FE55EF4
+x00FF5EFF = a4 or x00005EF4
+x00555455 = a1 and x00FF5EFF
+x3C699796 = x3C3CC3C3 xor x00555455
+x30 = x4FE55EF4 andn a5
+x31 = x30 xor x3C699796
+out 4 = x31
+x000FF000 = x0F0FF0F0 and x00FFFF00
+x55AA55AA = a1 xor a4
+x26D9A15E = x7373F4F4 xor x55AA55AA
+x2FDFAF5F = a3 or x26D9A15E
+x2FD00F5F = x2FDFAF5F andn x000FF000
+x55AAFFAA = x00AAAA00 or x55AA55AA
+x28410014 = x3C699796 andn x55AAFFAA
+x000000FF = a4 and a6
+x000000CC = x000000FF andn a2
+x284100D8 = x28410014 xor x000000CC
+x204000D0 = x284100D8 andn a3
+x3C3CC3FF = x3C3CC3C3 or x000000FF
+x1C3CC32F = x3C3CC3FF andn x204000D0
+x4969967A = a1 xor x1C3CC32F
+x10 = x2FD00F5F and a5
+x11 = x10 xor x4969967A
+out 2 = x11
+x4CC44CC4 = x4FE55EF4 andn a2
+x40C040C0 = x4CC44CC4 andn a3
+x69963C69 = x3C3CC3C3 xor x55AAFFAA
+x9669C396 = not x69963C69
+xD6A98356 = x40C040C0 xor x9669C396
+x00 = a5 andn x0C840A00
+x01 = x00 xor xD6A98356
+out 1 = x01
+x000F00F0 = a4 and x0F0FF0F0
+xFEBDC3D7 = x3C3CC3C3 or xD6A98356
+xFEB0C307 = xFEBDC3D7 andn x000F00F0
+x4CEEEEC4 = x00AAAA00 or x4CC44CC4
+xB25E2DC3 = xFEB0C307 xor x4CEEEEC4
+x20 = x284100D8 or a5
+x21 = x20 xor xB25E2DC3
+out 3 = x21
+
+# s4, 33 gates, 11/12 regs, 9 andn, 2/21/53/86/119 stalls, 52 biop
+sbox 4
+x5A5A5A5A = a1 xor a3
+x0F0FF0F0 = a3 xor a5
+x33FF33FF = a2 or a4
+x33FFCC00 = a5 xor x33FF33FF
+x0C0030F0 = x0F0FF0F0 andn x33FFCC00
+x0C0CC0C0 = x0F0FF0F0 andn a2
+x0CF3C03F = a4 xor x0C0CC0C0
+x5EFBDA7F = x5A5A5A5A or x0CF3C03F
+x52FBCA0F = x5EFBDA7F andn x0C0030F0
+x61C8F93C = a2 xor x52FBCA0F
+x00C0C03C = x0CF3C03F and x61C8F93C
+x0F0F30C0 = x0F0FF0F0 andn x00C0C03C
+x3B92A366 = x5A5A5A5A xor x61C8F93C
+x30908326 = x3B92A366 andn x0F0F30C0
+x3C90B3D6 = x0C0030F0 xor x30908326
+x33CC33CC = a2 xor a4
+x0C0CFFFF = a5 or x0C0CC0C0
+x379E5C99 = x3B92A366 xor x0C0CFFFF
+x04124C11 = x379E5C99 andn x33CC33CC
+x56E9861E = x52FBCA0F xor x04124C11
+x00 = a6 andn x3C90B3D6
+x01 = x00 xor x56E9861E
+out 1 = x01
+xA91679E1 = not x56E9861E
+x10 = x3C90B3D6 andn a6
+x11 = x10 xor xA91679E1
+out 2 = x11
+x9586CA37 = x3C90B3D6 xor xA91679E1
+x8402C833 = x9586CA37 andn x33CC33CC
+x84C2C83F = x00C0C03C or x8402C833
+xB35C94A6 = x379E5C99 xor x84C2C83F
+x20 = x61C8F93C or a6
+x21 = x20 xor xB35C94A6
+out 3 = x21
+x30 = a6 and x61C8F93C
+x31 = x30 xor xB35C94A6
+out 4 = x31
+
+# s5-04829, 48 gates, 15/16 regs, 9 andn, 4/24/65/113/163 stalls, 72 biop
+sbox 5
+x77777777 = a1 or a3
+x77770000 = x77777777 andn a6
+x22225555 = a1 xor x77770000
+x11116666 = a3 xor x22225555
+x1F1F6F6F = a4 or x11116666
+x70700000 = x77770000 andn a4
+x43433333 = a3 xor x70700000
+x00430033 = a5 and x43433333
+x55557777 = a1 or x11116666
+x55167744 = x00430033 xor x55557777
+x5A19784B = a4 xor x55167744
+x5A1987B4 = a6 xor x5A19784B
+x7A3BD7F5 = x22225555 or x5A1987B4
+x003B00F5 = a5 and x7A3BD7F5
+x221955A0 = x22225555 xor x003B00F5
+x05050707 = a4 and x55557777
+x271C52A7 = x221955A0 xor x05050707
+x2A2A82A0 = x7A3BD7F5 andn a1
+x6969B193 = x43433333 xor x2A2A82A0
+x1FE06F90 = a5 xor x1F1F6F6F
+x16804E00 = x1FE06F90 andn x6969B193
+xE97FB1FF = not x16804E00
+x20 = xE97FB1FF andn a2
+x21 = x20 xor x5A19784B
+out 3 = x21
+x43403302 = x43433333 andn x003B00F5
+x35CAED30 = x2A2A82A0 xor x1FE06F90
+x37DEFFB7 = x271C52A7 or x35CAED30
+x349ECCB5 = x37DEFFB7 andn x43403302
+x0B01234A = x1F1F6F6F andn x349ECCB5
+x101884B4 = x5A1987B4 and x349ECCB5
+x0FF8EB24 = x1FE06F90 xor x101884B4
+x41413333 = x43433333 and x55557777
+x4FF9FB37 = x0FF8EB24 or x41413333
+x4FC2FBC2 = x003B00F5 xor x4FF9FB37
+x30 = x4FC2FBC2 and a2
+x31 = x30 xor x271C52A7
+out 4 = x31
+x22222222 = a1 xor x77777777
+x16BCEE97 = x349ECCB5 xor x22222222
+x0F080B04 = a4 and x0FF8EB24
+x19B4E593 = x16BCEE97 xor x0F080B04
+x00 = x0B01234A or a2
+x01 = x00 xor x19B4E593
+out 1 = x01
+x5C5C5C5C = x1F1F6F6F xor x43433333
+x4448184C = x5C5C5C5C andn x19B4E593
+x2DDABE71 = x22225555 xor x0FF8EB24
+x6992A63D = x4448184C xor x2DDABE71
+x10 = x1F1F6F6F and a2
+x11 = x10 xor x6992A63D
+out 2 = x11
+
+# s6-000007, 46 gates, 19 regs, 8 andn, 3/19/39/66/101 stalls, 69 biop
+sbox 6
+x33CC33CC = a2 xor a5
+x3333FFFF = a2 or a6
+x11115555 = a1 and x3333FFFF
+x22DD6699 = x33CC33CC xor x11115555
+x22DD9966 = a6 xor x22DD6699
+x00220099 = a5 andn x22DD9966
+x00551144 = a1 and x22DD9966
+x33662277 = a2 xor x00551144
+x5A5A5A5A = a1 xor a3
+x7B7E7A7F = x33662277 or x5A5A5A5A
+x59A31CE6 = x22DD6699 xor x7B7E7A7F
+x09030C06 = a3 and x59A31CE6
+x09030000 = x09030C06 andn a6
+x336622FF = x00220099 or x33662277
+x3A6522FF = x09030000 xor x336622FF
+x30 = x3A6522FF and a4
+x31 = x30 xor x59A31CE6
+out 4 = x31
+x484D494C = a2 xor x7B7E7A7F
+x0000B6B3 = a6 andn x484D494C
+x0F0FB9BC = a3 xor x0000B6B3
+x00FC00F9 = a5 andn x09030C06
+x0FFFB9FD = x0F0FB9BC or x00FC00F9
+x5DF75DF7 = a1 or x59A31CE6
+x116600F7 = x336622FF and x5DF75DF7
+x1E69B94B = x0F0FB9BC xor x116600F7
+x1668B94B = x1E69B94B andn x09030000
+x20 = x00220099 or a4
+x21 = x20 xor x1668B94B
+out 3 = x21
+x7B7B7B7B = a2 or x5A5A5A5A
+x411E5984 = x3A6522FF xor x7B7B7B7B
+x1FFFFDFD = x11115555 or x0FFFB9FD
+x5EE1A479 = x411E5984 xor x1FFFFDFD
+x3CB4DFD2 = x22DD6699 xor x1E69B94B
+x004B002D = a5 andn x3CB4DFD2
+xB7B2B6B3 = not x484D494C
+xCCC9CDC8 = x7B7B7B7B xor xB7B2B6B3
+xCC82CDE5 = x004B002D xor xCCC9CDC8
+x10 = xCC82CDE5 andn a4
+x11 = x10 xor x5EE1A479
+out 2 = x11
+x0055EEBB = a6 xor x00551144
+x5A5AECE9 = a1 xor x0F0FB9BC
+x0050ECA9 = x0055EEBB and x5A5AECE9
+xC5CAC1CE = x09030C06 xor xCCC9CDC8
+xC59A2D67 = x0050ECA9 xor xC5CAC1CE
+x00 = x0FFFB9FD andn a4
+x01 = x00 xor xC59A2D67
+out 1 = x01
+
+# s7-056931, 46 gates, 16 regs, 7 andn, 7/24/55/100/149 stalls, 67 biop
+sbox 7
+x0FF00FF0 = a4 xor a5
+x3CC33CC3 = a3 xor x0FF00FF0
+x00003CC3 = a6 and x3CC33CC3
+x0F000F00 = a4 and x0FF00FF0
+x5A555A55 = a2 xor x0F000F00
+x00001841 = x00003CC3 and x5A555A55
+x00000F00 = a6 and x0F000F00
+x33333C33 = a3 xor x00000F00
+x7B777E77 = x5A555A55 or x33333C33
+x0FF0F00F = a6 xor x0FF00FF0
+x74878E78 = x7B777E77 xor x0FF0F00F
+x30 = a1 andn x00001841
+x31 = x30 xor x74878E78
+out 4 = x31
+x003C003C = a5 andn x3CC33CC3
+x5A7D5A7D = x5A555A55 or x003C003C
+x333300F0 = x00003CC3 xor x33333C33
+x694E5A8D = x5A7D5A7D xor x333300F0
+x0FF0CCCC = x00003CC3 xor x0FF0F00F
+x000F0303 = a4 andn x0FF0CCCC
+x5A505854 = x5A555A55 andn x000F0303
+x33CC000F = a5 xor x333300F0
+x699C585B = x5A505854 xor x33CC000F
+x7F878F78 = x0F000F00 or x74878E78
+x21101013 = a3 and x699C585B
+x7F979F7B = x7F878F78 or x21101013
+x30030CC0 = x3CC33CC3 andn x0FF0F00F
+x4F9493BB = x7F979F7B xor x30030CC0
+x00 = x4F9493BB andn a1
+x01 = x00 xor x694E5A8D
+out 1 = x01
+x6F9CDBFB = x699C585B or x4F9493BB
+x0000DBFB = a6 and x6F9CDBFB
+x00005151 = a2 and x0000DBFB
+x26DAC936 = x694E5A8D xor x4F9493BB
+x26DA9867 = x00005151 xor x26DAC936
+x21FF10FF = a5 or x21101013
+x21FFCB04 = x0000DBFB xor x21FF10FF
+x2625C9C9 = a5 xor x26DAC936
+x27FFCBCD = x21FFCB04 or x2625C9C9
+x20 = x27FFCBCD and a1
+x21 = x20 xor x699C585B
+out 3 = x21
+x27FF1036 = x0000DBFB xor x27FFCBCD
+x27FF103E = x003C003C or x27FF1036
+xB06B6C44 = not x4F9493BB
+x97947C7A = x27FF103E xor xB06B6C44
+x10 = x97947C7A andn a1
+x11 = x10 xor x26DA9867
+out 2 = x11
+
+# s8-019374, 41 gates, 14 regs, 7 andn, 4/25/61/103/145 stalls, 59 biop
+sbox 8
+x0C0C0C0C = a3 andn a2
+x0000F0F0 = a5 andn a3
+x00FFF00F = a4 xor x0000F0F0
+x00555005 = a1 and x00FFF00F
+x00515001 = x00555005 andn x0C0C0C0C
+x33000330 = a2 andn x00FFF00F
+x77555775 = a1 or x33000330
+x30303030 = a2 andn a3
+x3030CFCF = a5 xor x30303030
+x30104745 = x77555775 and x3030CFCF
+x30555745 = x00555005 or x30104745
+xFF000FF0 = not x00FFF00F
+xCF1048B5 = x30104745 xor xFF000FF0
+x080A080A = a3 andn x77555775
+xC71A40BF = xCF1048B5 xor x080A080A
+xCB164CB3 = x0C0C0C0C xor xC71A40BF
+x10 = x00515001 or a6
+x11 = x10 xor xCB164CB3
+out 2 = x11
+x9E4319E6 = a1 xor xCB164CB3
+x000019E6 = a5 and x9E4319E6
+xF429738C = a2 xor xC71A40BF
+xF4296A6A = x000019E6 xor xF429738C
+xC729695A = x33000330 xor xF4296A6A
+xC47C3D2F = x30555745 xor xF4296A6A
+xF77F3F3F = a2 or xC47C3D2F
+x9E43E619 = a5 xor x9E4319E6
+x693CD926 = xF77F3F3F xor x9E43E619
+x20 = x30555745 and a6
+x21 = x20 xor x693CD926
+out 3 = x21
+xF719A695 = x3030CFCF xor xC729695A
+xF4FF73FF = a4 or xF429738C
+x03E6D56A = xF719A695 xor xF4FF73FF
+x56B3803F = a1 xor x03E6D56A
+x30 = x56B3803F and a6
+x31 = x30 xor xC729695A
+out 4 = x31
+xF700A600 = xF719A695 andn a4
+x61008000 = x693CD926 and xF700A600
+x03B7856B = x00515001 xor x03E6D56A
+x62B7056B = x61008000 xor x03B7856B
+x00 = x62B7056B or a6
+x01 = x00 xor xC729695A
+out 1 = x01

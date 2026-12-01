@@ -544,6 +544,60 @@ internal static unsafe partial class Native
     internal static partial int Pbkdf2(int prf, byte* password, nuint passwordLength, byte* salt, nuint saltLength, ulong iterations,
         byte* output, nuint length);
 
+    /// <summary>void httpasm_tls12_prf_sha256(secret, secret_length, label, label_length, seed, seed_length, out, length):
+    /// TLS 1.2's PRF over HMAC-SHA256 (RFC 5246 5). Eight arguments: the last two reach the library on the stack, so this
+    /// import is what proves the stack-argument reads.</summary>
+    /// <param name="secret">The secret (may be null with length 0).</param>
+    /// <param name="secretLength">Its octets: any count, longer than a block too.</param>
+    /// <param name="label">The label, read before the seed in every HMAC.</param>
+    /// <param name="labelLength">Its octets.</param>
+    /// <param name="seed">The seed.</param>
+    /// <param name="seedLength">Its octets.</param>
+    /// <param name="output">Receives the output; must not overlap label or seed.</param>
+    /// <param name="length">How many octets (0 writes nothing).</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_tls12_prf_sha256")]
+    internal static partial void Tls12PrfSha256(byte* secret, nuint secretLength, byte* label, nuint labelLength, byte* seed,
+        nuint seedLength, byte* output, nuint length);
+
+    /// <summary>void httpasm_tls12_prf_sha384(...): TLS 1.2's PRF over HMAC-SHA384 (RFC 5289's *_SHA384 suites), the
+    /// same contract as <see cref="Tls12PrfSha256"/>.</summary>
+    /// <param name="secret">The secret.</param>
+    /// <param name="secretLength">Its octets.</param>
+    /// <param name="label">The label.</param>
+    /// <param name="labelLength">Its octets.</param>
+    /// <param name="seed">The seed.</param>
+    /// <param name="seedLength">Its octets.</param>
+    /// <param name="output">Receives the output; must not overlap label or seed.</param>
+    /// <param name="length">How many octets (0 writes nothing).</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_tls12_prf_sha384")]
+    internal static partial void Tls12PrfSha384(byte* secret, nuint secretLength, byte* label, nuint labelLength, byte* seed,
+        nuint seedLength, byte* output, nuint length);
+
+    /// <summary>int httpasm_rc2_cbc_decrypt(key, key_length, effective_bits, iv[8], in, length, out): RC2-CBC decryption
+    /// (RFC 2268), raw. Seven arguments: out reaches the library on the stack.</summary>
+    /// <param name="key">The key.</param>
+    /// <param name="keyLength">Its octets, 1 to 128 (T).</param>
+    /// <param name="effectiveBits">The effective key bits, 1 to 1,024 (T1).</param>
+    /// <param name="iv">8 octets.</param>
+    /// <param name="input">The ciphertext.</param>
+    /// <param name="length">Its octets: a multiple of 8.</param>
+    /// <param name="output">Receives the plaintext; may be <paramref name="input"/> itself.</param>
+    /// <returns>0, or -1 for a key length, effective bits or length out of range (nothing written).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_rc2_cbc_decrypt")]
+    internal static partial int Rc2CbcDecrypt(byte* key, nuint keyLength, nuint effectiveBits, byte* iv, byte* input, nuint length,
+        byte* output);
+
+    /// <summary>int httpasm_des_ede3_cbc_decrypt(key[24], iv[8], in, length, out): 3DES-CBC decryption (D_K1 E_K2 D_K3),
+    /// raw, bitsliced 128 blocks a pass.</summary>
+    /// <param name="key">K1 || K2 || K3, 24 octets.</param>
+    /// <param name="iv">8 octets.</param>
+    /// <param name="input">The ciphertext.</param>
+    /// <param name="length">Its octets: a multiple of 8.</param>
+    /// <param name="output">Receives the plaintext; may be <paramref name="input"/> itself.</param>
+    /// <returns>0, or -1 for a partial block (nothing written).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_des_ede3_cbc_decrypt")]
+    internal static partial int DesEde3CbcDecrypt(byte* key, byte* iv, byte* input, nuint length, byte* output);
+
     /// <summary>int httpasm_aes_gcm_init(httpasm_aes_gcm_key *k, const uint8_t *key, size_t length).</summary>
     /// <param name="k">The key to make (untouched on a refusal).</param>
     /// <param name="key">The key octets.</param>

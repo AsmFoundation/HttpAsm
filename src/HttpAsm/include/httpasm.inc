@@ -190,6 +190,10 @@ extern httpasm_hmac_sha512_256_update ; void (h, data, n)
 extern httpasm_hmac_sha512_256_final ; void (h, uint8_t mac[32]): wipes h
 extern httpasm_hmac_sha512_256      ; void (key, key_length, data, n, mac[32])
 extern httpasm_pbkdf2               ; int (prf, password, password_length, salt, salt_length, iterations, out, length): 0, -1 (M3, RFC 8018 5.2)
+extern httpasm_tls12_prf_sha256     ; void (secret, secret_length, label, label_length, seed, seed_length, out, length): TLS 1.2's PRF (RFC 5246 5)
+extern httpasm_tls12_prf_sha384     ; void (the same): over HMAC-SHA384 (RFC 5289's *_SHA384 suites)
+extern httpasm_rc2_cbc_decrypt      ; int (key, key_length, effective_bits, iv[8], in, length, out): 0, -1 (RFC 2268, decryption only)
+extern httpasm_des_ede3_cbc_decrypt ; int (key[24], iv[8], in, length, out): 0, -1 (3DES-CBC, decryption only; ~40 KiB of stack)
 extern httpasm_asn1_read            ; int (httpasm_asn1 *element, const uint8_t *in, size_t length, int rules): 0, -1
 extern httpasm_asn1_check           ; int (const httpasm_asn1 *element, uint32_t type, int rules): 0, -1
 extern httpasm_asn1_check_set_of    ; int (const httpasm_asn1 *set, int rules): 0, -1

@@ -1296,14 +1296,65 @@ void httpasm_hmac_sha512_256(const uint8_t *key, size_t key_length, const uint8_
 /* PBKDF2 (RFC 8018 5.2; M3 step 2: PBES2's key derivation, PKCS #12's PBMAC1): out[0..length)
  * derived from the password and salt by `iterations` rounds of the PRF (HTTPASM_PRF_HMAC_*). The
  * password keys the HMAC once; each iteration is then the PRF's two compressions on blocks built
- * in place, and the output's blocks, which do not depend on each other, are computed side by
- * side. Constant time in the password and salt octets (their lengths and the iteration count are
- * public). Returns 0, or -1 for an unknown PRF, 0 iterations, or a length of 0 or past RFC
- * 8018's (2^32 - 1) * hLen (the block index is four octets) - nothing written then. Slow on purpose: the
- * caller's iteration count is the cost an attacker pays per guess (RFC 8018 4.2 asks for 1,000 at
- * least, and current password-storage guidance for far more). */
+ * in place. The output's blocks are derived one after another (they do not depend on each other,
+ * so two could run side by side to hide the compressions' latency; not done: the PRFs' single
+ * block covers the key of every modern PBES2 file). Constant time in the password and salt
+ * octets (their lengths and the iteration count are public). Returns 0, or -1 for an unknown
+ * PRF, 0 iterations, or a length of 0 or past RFC 8018's (2^32 - 1) * hLen (the block index is
+ * four octets) - nothing written then. Slow on purpose: the caller's iteration count is the cost
+ * an attacker pays per guess (RFC 8018 4.2 asks for 1,000 at least, and current
+ * password-storage guidance for far more). */
 int httpasm_pbkdf2(int prf, const uint8_t *password, size_t password_length, const uint8_t *salt,
                    size_t salt_length, uint64_t iterations, uint8_t *out, size_t length);
+
+/* TLS 1.2's PRF (RFC 5246 5; M3 step 2, for the TLS 1.2 engine of M3 step 9): out[0..length) =
+ * the first `length` octets of P_hash(secret, label || seed), P_hash over HMAC-SHA256 - the PRF
+ * of every TLS 1.2 suite but the *_SHA384 ones - or HMAC-SHA384 (RFC 5289's). The RFC's PRF
+ * takes label and seed joined; here they come apart, and each HMAC reads the label, then the
+ * seed - so a caller passes "master secret" (or RFC 7627's "extended master secret", or "key
+ * expansion", "client finished", "server finished") and the randoms or the session hash as they
+ * are, nothing copied together. Any lengths: secret may be empty or longer than a block (HMAC
+ * hashes it first), label and seed empty; length 0 writes nothing. out must not overlap label or
+ * seed (each block reads them again); it may overlap secret, which is keyed before anything is
+ * written. Constant time in the secret, label and seed octets (their lengths and the output
+ * length are public). Every working state is wiped before the function returns. */
+void httpasm_tls12_prf_sha256(const uint8_t *secret, size_t secret_length, const uint8_t *label,
+                              size_t label_length, const uint8_t *seed, size_t seed_length,
+                              uint8_t *out, size_t length);
+void httpasm_tls12_prf_sha384(const uint8_t *secret, size_t secret_length, const uint8_t *label,
+                              size_t label_length, const uint8_t *seed, size_t seed_length,
+                              uint8_t *out, size_t length);
+
+/* RC2 decryption in CBC mode (RFC 2268; M3 step 2, for older PKCS #12 files): P_i = D(C_i) ^
+ * C_(i-1), C_0's predecessor the IV. The key is key[0..key_length), 1 to 128 octets (RFC 2268's
+ * T), with effective_bits of it in force (T1, 1 to 1,024: the expansion masks the rest away) -
+ * PKCS #12's pbeWithSHAAnd40BitRC2-CBC is 5 octets and 40 bits, its 128-bit cipher 16 and 128;
+ * RFC 8018 B.2.3's RC2-CBC-Pad names its bits by an RC2ParameterVersion (160: 40, 120: 64, 58:
+ * 128, 256 and up: the number itself), which the caller maps. Raw: any padding stays in the
+ * output (httpasm_pkcs7_unpad checks it, block 8). length a multiple of 8: 0 writes nothing.
+ * out may be in itself, no other overlap. Constant time in the key and ciphertext octets
+ * (their lengths and the effective bits are public): the key expansion reads the whole PITABLE
+ * for every lookup, and the decryption's key words chosen by the data (r-mash) are found among
+ * all 64. Decryption only - RC2 is broken as a cipher (a 40-bit key falls to exhaustive search),
+ * kept to open old files. Returns 0, or -1 for a key length, effective bits or length out of
+ * range (nothing written). */
+int httpasm_rc2_cbc_decrypt(const uint8_t *key, size_t key_length, size_t effective_bits,
+                            const uint8_t iv[8], const uint8_t *in, size_t length, uint8_t *out);
+
+/* 3DES decryption in CBC mode (TDEA, NIST SP 800-67 - FIPS 46-3's DES three times; M3 step 2,
+ * for older PKCS #12 files): P_i = D_K1(E_K2(D_K3(C_i))) ^ C_(i-1), C_0's predecessor the IV,
+ * key = K1 || K2 || K3, 8 octets each (their parity bits ignored, as DES ignores them). Two-key
+ * 3DES - PKCS #12's pbeWithSHAAnd2-KeyTripleDES-CBC - is K1 || K2 || K1, and single DES (RFC
+ * 8018 B.2.1's DES-CBC-Pad) K || K || K. Raw: any padding stays in the output
+ * (httpasm_pkcs7_unpad checks it, block 8). length a multiple of 8: 0 writes nothing. out may be
+ * in itself, no other overlap. Bitsliced - 128 blocks a pass, the S-boxes as gates, the key
+ * schedule a choice of bits - so constant time in the key and ciphertext octets (their lengths
+ * are public); a pass of fewer blocks costs a whole pass. Decryption only - DES's 56-bit keys
+ * fall to exhaustive search, and NIST disallowed 3DES for encryption after 2023 - kept to open
+ * old files. Returns 0, or -1 for a partial block (nothing written). Takes about 40 KiB of
+ * stack (the three keys' round planes), touched a page at a time. */
+int httpasm_des_ede3_cbc_decrypt(const uint8_t key[24], const uint8_t iv[8], const uint8_t *in,
+                                 size_t length, uint8_t *out);
 
 /* ------------------------------------------------------------------------------------------
  * ASN.1's encodings (ITU-T X.690): a reader of the Basic Encoding Rules and of their strict

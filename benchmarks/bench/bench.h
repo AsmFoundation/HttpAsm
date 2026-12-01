@@ -131,7 +131,11 @@
     X(httpasm_hmac_sha1)            \
     X(httpasm_aes_cbc_encrypt)      \
     X(httpasm_aes_cbc_decrypt)      \
-    X(httpasm_pbkdf2)
+    X(httpasm_pbkdf2)               \
+    X(httpasm_tls12_prf_sha256)     \
+    X(httpasm_tls12_prf_sha384)     \
+    X(httpasm_rc2_cbc_decrypt)      \
+    X(httpasm_des_ede3_cbc_decrypt)
 
 #define BENCH_API_FIELD(name) __typeof__(&name) name;
 
@@ -298,6 +302,24 @@ void bench_aes128_cbc_encrypt(const bench_build *b, const bench_case *c, long ca
  * and the next 16 the salt, `calls` times (suite_rivals.c). */
 void bench_pbkdf2_sha256(const bench_build *b, const bench_case *c, long calls);
 void bench_pbkdf2_sha1(const bench_build *b, const bench_case *c, long calls);
+
+/* bench_tls12_prf_sha256, bench_tls12_prf_sha384 (M3 step 2): TLS 1.2's master secret (RFC 5246
+ * 8.1) by httpasm_tls12_prf_*: 48 octets from the case's first 48 octets (the pre-master secret),
+ * the label "master secret" and the next 64 (the randoms), `calls` times (suite_rivals.c). */
+void bench_tls12_prf_sha256(const bench_build *b, const bench_case *c, long calls);
+void bench_tls12_prf_sha384(const bench_build *b, const bench_case *c, long calls);
+
+/* bench_rc2_40_cbc_decrypt, bench_rc2_128_cbc_decrypt (M3 step 2): httpasm_rc2_cbc_decrypt of the
+ * case's message under its first 5 octets at 40 bits (PKCS #12's RC2-40) or its first 16 at 128,
+ * a fixed IV, the key expanded every call as the function takes it, `calls` times
+ * (suite_rivals.c). */
+void bench_rc2_40_cbc_decrypt(const bench_build *b, const bench_case *c, long calls);
+void bench_rc2_128_cbc_decrypt(const bench_build *b, const bench_case *c, long calls);
+
+/* bench_des_ede3_cbc_decrypt (M3 step 2): httpasm_des_ede3_cbc_decrypt of the case's message under
+ * its first 24 octets (K1 K2 K3), a fixed IV, the round planes made every call as the function
+ * takes the key, `calls` times (suite_rivals.c). */
+void bench_des_ede3_cbc_decrypt(const bench_build *b, const bench_case *c, long calls);
 
 /* bench_hkdf_expand: httpasm_hkdf_sha256_expand of the case's length (its data is the info),
  * from a fixed 32-octet PRK, `calls` times: TLS 1.3's key schedule is made of such calls

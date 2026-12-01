@@ -848,6 +848,131 @@ static bench_rival aes128_cbc_decrypt_rivals[] = { { openssl_name, openssl_aes12
 static bench_rival aes256_cbc_decrypt_rivals[] = { { openssl_name, openssl_aes256_cbc_decrypt } };
 static bench_rival aes128_cbc_encrypt_rivals[] = { { openssl_name, openssl_aes128_cbc_encrypt } };
 
+/* ---- RC2-CBC decryption (M3 step 2): an old .pfx's certificate bag under RC2-40 (PKCS #12's
+ * pbeWithSHAAnd40BitRC2-CBC: 5 octets, 40 effective bits) and under a 128-bit RC2 key, the key
+ * the case's first octets, a fixed IV. httpasm_rc2_cbc_decrypt takes the key, so every call
+ * expands it - as a .pfx's every bag has a key of its own (its own salt) - and the rival keys its
+ * context every call too. */
+
+/* rc2_run: httpasm_rc2_cbc_decrypt of the case's message `calls` times under a key of key_length
+ * octets at key_length * 8 effective bits. */
+static void rc2_run(const bench_build *b, const bench_case *c, long calls, size_t key_length)
+{
+    size_t total = 0;
+    for (long i = 0; i < calls; i++) {
+        b->api.httpasm_rc2_cbc_decrypt(c->data, key_length, key_length * 8, cbc_iv, c->data, c->length, cbc_out);
+        total += cbc_out[0];
+    }
+    bench_sink = total;
+}
+
+/* bench_rc2_40_cbc_decrypt, bench_rc2_128_cbc_decrypt: see bench.h. */
+void bench_rc2_40_cbc_decrypt(const bench_build *b, const bench_case *c, long calls) { rc2_run(b, c, calls, 5); }
+void bench_rc2_128_cbc_decrypt(const bench_build *b, const bench_case *c, long calls) { rc2_run(b, c, calls, 16); }
+
+/* OpenSSL's RC2 lives in its legacy provider since 3.0: loaded here (with the default provider
+ * named too, so that loading one explicitly never leaves the other out of the process's default
+ * library context, whatever ran first). EVP_rc2_40_cbc and EVP_rc2_cbc (128-bit keys). */
+typedef void *(*openssl_provider_load_fn)(void *libctx, const char *name);
+static const void *openssl_rc2_40_cbc, *openssl_rc2_128_cbc;
+
+/* openssl_load_rc2: the two RC2 ciphers, beside openssl_load_cbc's functions. Returns 0, or -1
+ * (the RC2 cases then run without this rival: no legacy provider installed, say). */
+static int openssl_load_rc2(void)
+{
+    if (openssl_load_cbc() != 0)
+        return -1;
+    void *crypto = dlopen("libcrypto.so.3", RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD);
+    openssl_provider_load_fn load = crypto ? (openssl_provider_load_fn)dlsym(crypto, "OSSL_PROVIDER_load") : NULL;
+    openssl_md_fn rc2_40 = crypto ? (openssl_md_fn)dlsym(crypto, "EVP_rc2_40_cbc") : NULL;
+    openssl_md_fn rc2_128 = crypto ? (openssl_md_fn)dlsym(crypto, "EVP_rc2_cbc") : NULL;
+    if (load == NULL || rc2_40 == NULL || rc2_128 == NULL || load(NULL, "default") == NULL || load(NULL, "legacy") == NULL) {
+        fprintf(stderr, "bench: rivals: libcrypto.so.3 lacks RC2 or its legacy provider\n");
+        return -1;
+    }
+    openssl_rc2_40_cbc = rc2_40();
+    openssl_rc2_128_cbc = rc2_128();
+    /* a probe: a cipher the provider cannot fetch fails its first init, and the cases then
+     * run without the rival rather than time a failure */
+    void *ctx = openssl_ctx_new();
+    int ok = ctx != NULL && openssl_decrypt_init(ctx, openssl_rc2_40_cbc, NULL, cbc_iv, cbc_iv) == 1;
+    openssl_ctx_free(ctx);
+    if (!ok) {
+        fprintf(stderr, "bench: rivals: OpenSSL's RC2 does not initialize (legacy provider)\n");
+        return -1;
+    }
+    return 0;
+}
+
+/* openssl_rc2_run: OpenSSL's RC2-CBC decryption of the case's message `calls` times, as rc2_run:
+ * a context made once per batch, keyed (key and IV) every call, padding off (raw blocks). */
+static void openssl_rc2_run(const bench_case *c, long calls, const void *cipher)
+{
+    void *ctx = openssl_ctx_new();
+    if (ctx == NULL || openssl_decrypt_init(ctx, cipher, NULL, c->data, cbc_iv) != 1) {
+        openssl_ctx_free(ctx);
+        return;
+    }
+    openssl_set_padding(ctx, 0);
+    size_t total = 0;
+    int length = 0;
+    for (long i = 0; i < calls; i++) {
+        openssl_decrypt_init(ctx, NULL, NULL, c->data, cbc_iv);
+        openssl_decrypt_update(ctx, cbc_out, &length, c->data, (int)c->length);
+        total += cbc_out[0];
+    }
+    openssl_ctx_free(ctx);
+    bench_sink = total;
+}
+
+/* The two rivals. */
+static void openssl_rc2_40_cbc_decrypt(const bench_build *b, const bench_case *c, long calls) { (void)b; openssl_rc2_run(c, calls, openssl_rc2_40_cbc); }
+static void openssl_rc2_128_cbc_decrypt(const bench_build *b, const bench_case *c, long calls) { (void)b; openssl_rc2_run(c, calls, openssl_rc2_128_cbc); }
+
+static bench_rival rc2_40_cbc_decrypt_rivals[] = { { openssl_name, openssl_rc2_40_cbc_decrypt } };
+static bench_rival rc2_128_cbc_decrypt_rivals[] = { { openssl_name, openssl_rc2_128_cbc_decrypt } };
+
+/* ---- 3DES-CBC decryption (M3 step 2): an old .pfx's key bag under three-key 3DES (PKCS #12's
+ * pbeWithSHAAnd3-KeyTripleDES-CBC), the key the case's first 24 octets, a fixed IV; as RC2's, the
+ * library takes the key every call (its round planes made each time) and the rival keys its
+ * context every call. */
+
+/* des_run: httpasm_des_ede3_cbc_decrypt of the case's message `calls` times. */
+static void des_run(const bench_build *b, const bench_case *c, long calls)
+{
+    size_t total = 0;
+    for (long i = 0; i < calls; i++) {
+        b->api.httpasm_des_ede3_cbc_decrypt(c->data, cbc_iv, c->data, c->length, cbc_out);
+        total += cbc_out[0];
+    }
+    bench_sink = total;
+}
+
+/* bench_des_ede3_cbc_decrypt: see bench.h. */
+void bench_des_ede3_cbc_decrypt(const bench_build *b, const bench_case *c, long calls) { des_run(b, c, calls); }
+
+static const void *openssl_des_ede3_cbc;
+
+/* openssl_load_des: EVP_des_ede3_cbc (the default provider has it). Returns 0, or -1. */
+static int openssl_load_des(void)
+{
+    if (openssl_load_cbc() != 0)
+        return -1;
+    void *crypto = dlopen("libcrypto.so.3", RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD);
+    openssl_md_fn des = crypto ? (openssl_md_fn)dlsym(crypto, "EVP_des_ede3_cbc") : NULL;
+    if (des == NULL) {
+        fprintf(stderr, "bench: rivals: libcrypto.so.3 lacks EVP_des_ede3_cbc\n");
+        return -1;
+    }
+    openssl_des_ede3_cbc = des();
+    return 0;
+}
+
+/* openssl_des: OpenSSL's 3DES-CBC decryption as des_run's (openssl_rc2_run's way: keyed every call). */
+static void openssl_des(const bench_build *b, const bench_case *c, long calls) { (void)b; openssl_rc2_run(c, calls, openssl_des_ede3_cbc); }
+
+static bench_rival des_rivals[] = { { openssl_name, openssl_des } };
+
 /* ---- PBKDF2 (M3 step 2): a .pfx's key derivation as OpenSSL 3 writes it - HMAC-SHA256, 2,048
  * iterations, 32 octets for AES-256-CBC - and the older files' HMAC-SHA1 (two 20-octet blocks for
  * the same 32). The case's first 16 octets are the password, the next 16 the salt. */
@@ -911,6 +1036,114 @@ static void openssl_pbkdf2_sha1(const bench_build *b, const bench_case *c, long 
 
 static bench_rival pbkdf2_sha256_rivals[] = { { openssl_name, openssl_pbkdf2_sha256 } };
 static bench_rival pbkdf2_sha1_rivals[] = { { openssl_name, openssl_pbkdf2_sha1 } };
+
+/* ---- TLS 1.2's PRF (M3 step 2): the master secret's derivation, RFC 5246 8.1 - 48 octets from a
+ * 48-octet pre-master secret (the case's first 48 octets), the label "master secret" and the two
+ * 32-octet randoms (the next 64), every TLS 1.2 handshake's; the key block and the Finished
+ * messages' verify_data are the same function over other lengths. */
+
+static const uint8_t prf_label[13] = { 'm', 'a', 's', 't', 'e', 'r', ' ', 's', 'e', 'c', 'r', 'e', 't' };
+
+/* prf_run: httpasm_tls12_prf_sha256 (or _sha384) of the master secret, `calls` times. */
+static void prf_run(const bench_build *b, const bench_case *c, long calls, int sha384)
+{
+    uint8_t out[48];
+    size_t total = 0;
+    for (long i = 0; i < calls; i++) {
+        if (sha384)
+            b->api.httpasm_tls12_prf_sha384(c->data, 48, prf_label, sizeof prf_label, c->data + 48, 64, out, sizeof out);
+        else
+            b->api.httpasm_tls12_prf_sha256(c->data, 48, prf_label, sizeof prf_label, c->data + 48, 64, out, sizeof out);
+        total += out[0];
+    }
+    bench_sink = total;
+}
+
+/* bench_tls12_prf_sha256, bench_tls12_prf_sha384: see bench.h. */
+void bench_tls12_prf_sha256(const bench_build *b, const bench_case *c, long calls) { prf_run(b, c, calls, 0); }
+void bench_tls12_prf_sha384(const bench_build *b, const bench_case *c, long calls) { prf_run(b, c, calls, 1); }
+
+/* OpenSSL's TLS1-PRF KDF (EVP_KDF, OpenSSL 3), the most favorable way a caller can drive it: the
+ * context made and its parameters set (digest, secret, the label and the randoms as two seeds,
+ * which it joins) once per batch, then one EVP_KDF_derive with no parameters a call - each derive
+ * keys its HMAC from the secret again, as httpasm_tls12_prf_* does a call. (libssl's own tls1_PRF
+ * fetches the KDF and makes a context every call, which costs more.) OSSL_PARAM's layout and type
+ * codes are written out here from openssl/core.h and core_names.h (the benchmark has no OpenSSL
+ * headers: it loads libcrypto at run time). */
+typedef struct openssl_param {
+    const char *key;
+    unsigned int data_type;
+    void *data;
+    size_t data_size;
+    size_t return_size;
+} openssl_param;
+#define OPENSSL_PARAM_UTF8_STRING  4
+#define OPENSSL_PARAM_OCTET_STRING 5
+#define OPENSSL_PARAM_UNMODIFIED   ((size_t)-1)
+typedef void *(*openssl_kdf_fetch_fn)(void *libctx, const char *algorithm, const char *properties);
+typedef void *(*openssl_kdf_ctx_new_fn)(void *kdf);
+typedef int (*openssl_kdf_set_fn)(void *ctx, const openssl_param params[]);
+typedef int (*openssl_kdf_derive_fn)(void *ctx, unsigned char *key, size_t keylen, const openssl_param params[]);
+typedef void (*openssl_kdf_free_fn)(void *p);
+static openssl_kdf_ctx_new_fn openssl_kdf_ctx_new;
+static openssl_kdf_set_fn openssl_kdf_set;
+static openssl_kdf_derive_fn openssl_kdf_derive;
+static openssl_kdf_free_fn openssl_kdf_ctx_free;
+static void *openssl_tls1_prf;              /* the fetched EVP_KDF, kept for the process */
+
+/* openssl_load_prf: the TLS1-PRF KDF and the EVP_KDF functions. Returns 0, or -1 (the cases then
+ * run without this rival). */
+static int openssl_load_prf(void)
+{
+    if (openssl_load_sha1() != 0)           /* (loads libcrypto, which RTLD_NOLOAD then finds) */
+        return -1;
+    void *crypto = dlopen("libcrypto.so.3", RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD);
+    openssl_kdf_fetch_fn fetch = crypto ? (openssl_kdf_fetch_fn)dlsym(crypto, "EVP_KDF_fetch") : NULL;
+    openssl_kdf_ctx_new = crypto ? (openssl_kdf_ctx_new_fn)dlsym(crypto, "EVP_KDF_CTX_new") : NULL;
+    openssl_kdf_set = crypto ? (openssl_kdf_set_fn)dlsym(crypto, "EVP_KDF_CTX_set_params") : NULL;
+    openssl_kdf_derive = crypto ? (openssl_kdf_derive_fn)dlsym(crypto, "EVP_KDF_derive") : NULL;
+    openssl_kdf_ctx_free = crypto ? (openssl_kdf_free_fn)dlsym(crypto, "EVP_KDF_CTX_free") : NULL;
+    if (fetch == NULL || openssl_kdf_ctx_new == NULL || openssl_kdf_set == NULL || openssl_kdf_derive == NULL
+        || openssl_kdf_ctx_free == NULL || (openssl_tls1_prf = fetch(NULL, "TLS1-PRF", NULL)) == NULL) {
+        fprintf(stderr, "bench: rivals: libcrypto.so.3 lacks EVP_KDF or its TLS1-PRF\n");
+        return -1;
+    }
+    return 0;
+}
+
+/* openssl_prf_run: OpenSSL's PRF of the same master secret as prf_run's, `calls` times. A failed
+ * setup or derive leaves the batch empty-handed (bench_sink unchanged), never a wrong timing:
+ * openssl_load_prf proved the KDF there first. */
+static void openssl_prf_run(const bench_case *c, long calls, const char *digest)
+{
+    void *ctx = openssl_kdf_ctx_new(openssl_tls1_prf);
+    if (ctx == NULL)
+        return;
+    openssl_param params[] = {
+        { "digest", OPENSSL_PARAM_UTF8_STRING, (void *)digest, strlen(digest), OPENSSL_PARAM_UNMODIFIED },
+        { "secret", OPENSSL_PARAM_OCTET_STRING, (void *)c->data, 48, OPENSSL_PARAM_UNMODIFIED },
+        { "seed", OPENSSL_PARAM_OCTET_STRING, (void *)prf_label, sizeof prf_label, OPENSSL_PARAM_UNMODIFIED },
+        { "seed", OPENSSL_PARAM_OCTET_STRING, (void *)(c->data + 48), 64, OPENSSL_PARAM_UNMODIFIED },
+        { NULL, 0, NULL, 0, 0 },
+    };
+    if (openssl_kdf_set(ctx, params) == 1) {
+        unsigned char out[48];
+        size_t total = 0;
+        for (long i = 0; i < calls; i++) {
+            openssl_kdf_derive(ctx, out, sizeof out, NULL);
+            total += out[0];
+        }
+        bench_sink = total;
+    }
+    openssl_kdf_ctx_free(ctx);
+}
+
+/* The two rivals. */
+static void openssl_prf_sha256(const bench_build *b, const bench_case *c, long calls) { (void)b; openssl_prf_run(c, calls, "SHA256"); }
+static void openssl_prf_sha384(const bench_build *b, const bench_case *c, long calls) { (void)b; openssl_prf_run(c, calls, "SHA384"); }
+
+static bench_rival prf_sha256_rivals[] = { { openssl_name, openssl_prf_sha256 } };
+static bench_rival prf_sha384_rivals[] = { { openssl_name, openssl_prf_sha384 } };
 
 /* ---- AES-GCM: seals the size of TLS records, the AAD a TLS 1.3 record header. */
 
@@ -3522,9 +3755,22 @@ void bench_suite_rivals(void)
     }
     add("aes128_cbc_encrypt", sha_labels[1], sha, sha_lengths[1], bench_aes128_cbc_encrypt, cbc ? aes128_cbc_encrypt_rivals : NULL,
         cbc ? 1 : 0);
+    int rc2 = openssl_load_rc2() == 0;      /* M3 step 2: an old .pfx's bag (1 KiB), and 16 KiB */
+    for (size_t i = 1; i < 3; i++) {
+        add("rc2_40_cbc_decrypt", sha_labels[i], sha, sha_lengths[i], bench_rc2_40_cbc_decrypt, rc2 ? rc2_40_cbc_decrypt_rivals : NULL,
+            rc2 ? 1 : 0);
+        add("rc2_128_cbc_decrypt", sha_labels[i], sha, sha_lengths[i], bench_rc2_128_cbc_decrypt, rc2 ? rc2_128_cbc_decrypt_rivals : NULL,
+            rc2 ? 1 : 0);
+    }
+    int des = openssl_load_des() == 0;      /* M3 step 2: a key bag (1 KiB: one 128-block pass), 16 KiB */
+    for (size_t i = 1; i < 3; i++)
+        add("des_ede3_cbc_decrypt", sha_labels[i], sha, sha_lengths[i], bench_des_ede3_cbc_decrypt, des ? des_rivals : NULL, des ? 1 : 0);
     int pbkdf2 = openssl_load_pbkdf2() == 0;
     add("pbkdf2_hmac_sha256", "2048 iterations, 32 octets", sha, 32, bench_pbkdf2_sha256, pbkdf2 ? pbkdf2_sha256_rivals : NULL, pbkdf2 ? 1 : 0);
     add("pbkdf2_hmac_sha1", "2048 iterations, 32 octets", sha, 32, bench_pbkdf2_sha1, pbkdf2 ? pbkdf2_sha1_rivals : NULL, pbkdf2 ? 1 : 0);
+    int prf = openssl_load_prf() == 0;      /* M3 step 2: TLS 1.2's master secret, 48 octets */
+    add("tls12_prf_sha256", "master secret, 48 octets", sha, 48, bench_tls12_prf_sha256, prf ? prf_sha256_rivals : NULL, prf ? 1 : 0);
+    add("tls12_prf_sha384", "master secret, 48 octets", sha, 48, bench_tls12_prf_sha384, prf ? prf_sha384_rivals : NULL, prf ? 1 : 0);
     int aes = openssl_load_aes() == 0;
     for (size_t key = 16; key <= 32; key += 16) {
         bench_case c;                       /* by hand: the key's length is c.length, a call's octets 16 */

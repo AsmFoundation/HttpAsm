@@ -21,7 +21,10 @@
 #      and its fixed-base table (2,784 points, each by another route) must match the committed
 #      include. And specs/brotli.cs --check (4g): Brotli's static dictionary, context tables and
 #      121 transforms read from the pinned RFC 7932, each proven by the CRC-32 the RFC gives for
-#      it, must match the committed include.
+#      it, must match the committed include. And specs/des.cs --check (M3 step 2): FIPS 46-3's
+#      tables proven against .NET's DES, the eight S-box circuits on all 64 inputs, and the
+#      bitsliced round's allocated program as whole DES and 3DES operations; the generated
+#      include must match the committed one.
 #   2. dotnet build HttpAsm.slnx -c Release: the core, libhttpasm.so and the tests.
 #      AsmFoundation.Sdk's bundled toolchain (NASM, lld, from nuget.org) assembles and links on
 #      this runner, as it does on Windows and macOS.
@@ -140,6 +143,9 @@ jobs:
 
       - name: Generated crypto circuits are proven and current
         run: dotnet run specs/circuits.cs -- --check
+
+      - name: DES's bitsliced round, permutations and key schedule are proven and current
+        run: dotnet run specs/des.cs -- --check
 
       - name: P-256's constants and fixed-base table are proven and current
         run: dotnet run specs/p256.cs -- --check
