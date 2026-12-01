@@ -13,8 +13,12 @@ family, next to [KvAsm](https://github.com/AsmFoundation/KvAsm) and
 > its 26 documents proven or deferred), RFC 8448's five traces reproduced where they still hold,
 > and BoringSSL's TLS test runner (BoGo) and tlsfuzzer (about 20,000 probes) passing every
 > TLS 1.3 case they run; interop passes with curl, OpenSSL, GnuTLS, BoringSSL (ECH included),
-> rustls, nginx, h2o, Chromium and Firefox (117 cases); the rest of its proof (a fuzzing
-> campaign, benchmarks) is next, then TLS 1.2 and certificates (M3)
+> rustls, nginx, h2o, Chromium and Firefox (117 cases); a fuzzing campaign over every TLS
+> parser (19 fuzzers, about 110 million inputs, each at every CPU tier) passed; and against
+> OpenSSL it does 3x OpenSSL 3.5.9's handshakes and 1.7x its record throughput in one process,
+> and over HTTPS needs 3.6x less CPU than nginx a handshake and 1.9x less a megabyte
+> ([benchmarks/README.md](benchmarks/README.md)). M2 is complete; TLS 1.2 and certificates
+> (M3) are next
 > ([docs/DESIGN.md](docs/DESIGN.md) section 7). What works today, on Linux x64:
 > - **a server** (`httpasm_server_*`): HTTP/1.1 and HTTP/2 (h2c with prior knowledge) on one
 >   port, one worker per core on epoll, or on its own io_uring when asked
@@ -55,7 +59,8 @@ family, next to [KvAsm](https://github.com/AsmFoundation/KvAsm) and
 >   traces), its handshake messages and extensions, each read strictly and in place
 >   (`httpasm_tls13_*_read`, `httpasm_tls_extensions_read`; every message of the traces, a
 >   model written apart, a fuzzer), and the server's handshake (`httpasm_tls13_server_*`,
->   `httpasm_tls13_receive`, `_send`, `_close`, `_key_update`; sans-I/O, the caller's memory and
+>   `httpasm_tls13_receive`, `_send` - or `_send_to`, straight into the caller's buffer -,
+>   `_close`, `_key_update`; sans-I/O, the caller's memory and
 >   random source): every group (the post-quantum hybrids X25519MLKEM768, SecP256r1MLKEM768 and
 >   SecP384r1MLKEM1024 among them) and every signature scheme a server key makes, RFC 8448's
 >   flights octet for octet, against OpenSSL (SslStream, `openssl s_client`) and a client of the

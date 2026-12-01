@@ -69,7 +69,9 @@
     X(httpasm_aes_encrypt_block)    \
     X(httpasm_aes_gcm_init)         \
     X(httpasm_aes_gcm_seal)         \
+    X(httpasm_aes_gcm_open)         \
     X(httpasm_chacha20_poly1305_seal) \
+    X(httpasm_chacha20_poly1305_open) \
     X(httpasm_x25519)               \
     X(httpasm_x25519_public_key)    \
     X(httpasm_x448)                 \
@@ -107,7 +109,24 @@
     X(httpasm_rsa_sign_pkcs1)       \
     X(httpasm_rsa_sign_pss)         \
     X(httpasm_ffdhe_public_key)     \
-    X(httpasm_ffdhe_shared)
+    X(httpasm_ffdhe_shared)         \
+    X(httpasm_tls_random)           \
+    X(httpasm_tls_time)             \
+    X(httpasm_private_key_load)     \
+    X(httpasm_pem_certificates)     \
+    X(httpasm_tls13_ticket_keys_add) \
+    X(httpasm_tls13_server_config_init) \
+    X(httpasm_tls13_client_config_init) \
+    X(httpasm_tls13_server_init)    \
+    X(httpasm_tls13_client_init)    \
+    X(httpasm_tls13_receive)        \
+    X(httpasm_tls13_output)         \
+    X(httpasm_tls13_output_done)    \
+    X(httpasm_tls13_send)           \
+    X(httpasm_tls13_session_save)   \
+    X(httpasm_tls13_negotiated)     \
+    X(httpasm_tls13_resumed)        \
+    X(httpasm_tls13_wipe)
 
 #define BENCH_API_FIELD(name) __typeof__(&name) name;
 
@@ -277,6 +296,16 @@ void bench_gcm256_seal(const bench_build *b, const bench_case *c, long calls);
  * header) and the nonce's last octets changed every call, as a TLS sequence number changes them
  * (suite_rivals.c). */
 void bench_chacha_seal(const bench_build *b, const bench_case *c, long calls);
+
+/* bench_gcm128_open, bench_gcm256_open, bench_chacha_open (M2 step 6g): the receiver's side of
+ * the three cases above - the case's message sealed once before the loop (one nonce, one tag),
+ * then httpasm_aes_gcm_open / httpasm_chacha20_poly1305_open of it, `calls` times: the tag
+ * verified and the text decrypted, as each record a TLS receiver takes (the nonce's value does
+ * not change the work, so one serves every call) (suite_rivals.c). A call that fails to verify
+ * would be a broken build: the failures are folded into bench_sink, never silently timed. */
+void bench_gcm128_open(const bench_build *b, const bench_case *c, long calls);
+void bench_gcm256_open(const bench_build *b, const bench_case *c, long calls);
+void bench_chacha_open(const bench_build *b, const bench_case *c, long calls);
 
 /* bench_x25519: httpasm_x25519 of the case's first 32 octets (the scalar) and the next 32 (the
  * peer's u-coordinate), `calls` times: the ladder alone (suite_rivals.c). */
@@ -522,9 +551,13 @@ int bench_hpack_block(const uint8_t **data, size_t *length);
 void bench_hpack_decode(const bench_build *b, const bench_case *c, long calls);
 
 /* The suites' registration functions, called by bench.c's main in this order. A suite whose
- * setup fails registers nothing and says why on stderr. */
+ * setup fails registers nothing and says why on stderr - the tls suite (suite_tls.c: whole TLS
+ * 1.3 handshakes and record throughput against OpenSSL's libssl) when BENCH_TLS_DIR names no
+ * directory of keys (benchmarks/bench.sh makes them and sets it), and without libssl.so.3 it
+ * registers HttpAsm's rows alone. */
 void bench_suite_tiers(void);
 void bench_suite_parsers(void);
 void bench_suite_rivals(void);
+void bench_suite_tls(void);
 
 #endif

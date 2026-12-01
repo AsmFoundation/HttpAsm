@@ -585,6 +585,25 @@ internal sealed unsafe class TlsClientHarness : IDisposable
         }
     }
 
+    /// <summary>httpasm_tls13_send_to into a buffer of <paramref name="capacity"/> octets (as
+    /// <see cref="TlsServerHarness.SendTo"/>: the client's 0-RTT may go so too).</summary>
+    /// <param name="data">Application data.</param>
+    /// <param name="capacity">The buffer's octets.</param>
+    /// <returns>The answer and the records written.</returns>
+    public (long Answer, byte[] Records) SendTo(ReadOnlySpan<byte> data, int capacity)
+    {
+        byte[] buffer = new byte[capacity];
+        nuint written = 12345;                                              // (send_to zeroes it first)
+        long answer;
+        fixed (byte* d = data)
+        fixed (byte* o = buffer)
+        {
+            answer = Native.Tls13SendTo(connection, d, (nuint)data.Length, o, (nuint)capacity, &written);
+        }
+
+        return (answer, buffer[..(int)written]);
+    }
+
     /// <summary>httpasm_tls13_close.</summary>
     /// <returns>0, or -1.</returns>
     public int Close() => Native.Tls13Close(connection);

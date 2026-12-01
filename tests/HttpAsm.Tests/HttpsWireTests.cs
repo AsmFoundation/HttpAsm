@@ -449,6 +449,39 @@ public sealed class HttpsWireTests
     }
 
     /// <summary>
+    /// A large answer goes in whole records (M2 step 6g): the server seals its plaintext straight
+    /// into its send buffer (httpasm_tls13_send_to), which grows to four records while the answer
+    /// waits (tls_bulk). A 1 MiB answer comes in at most 70 records, most of them 2^14 octets of
+    /// plaintext (16,406 on the wire), where the engine's output span cut every one to a few KiB
+    /// before step 6g (about 390 records); its body arrives whole. The answer after it, small,
+    /// is one record (the bulk buffer freed between them: the connection is back to its own).
+    /// </summary>
+    [Fact]
+    public void SealsLargeAnswersInWholeRecords()
+    {
+        Platform.RequireLinuxX64();
+        using HttpsConfig config = HttpsServerTests.Config();
+        using var server = new TestServer(Early, tls: config);
+        using var wire = new HttpsWire(server.Port, Http11);
+        Assert.True(wire.Handshake());
+        int before = wire.Events.Count;
+        string large = Get(1 << 20);
+        Assert.Equal(large.Length, wire.Write(large));
+        Assert.True(wire.Pump(w => HttpsPlain.Responses(w.Plain).Count >= 1, 30_000));
+        var records = wire.Events.Skip(before).Where(e => e.Event.Kind == TlsEngine.EventData).Select(e => e.Answer).ToList();
+        int whole = records.Count(n => n == 5 + 16384 + 1 + 16);
+        Assert.True(records.Count <= 70 && whole >= 60, $"{records.Count} records, {whole} whole: {string.Join(",", records.Take(8))}");
+        Assert.True(HttpsPlain.Responses(wire.Plain)[0].Body.AsSpan().SequenceEqual(HttpsServerTests.Pattern(1 << 20)), "the body");
+
+        before = wire.Events.Count;
+        string small = Get(100);
+        Assert.Equal(small.Length, wire.Write(small));
+        Assert.True(wire.Pump(w => HttpsPlain.Responses(w.Plain).Count >= 2, 10_000));
+        Assert.Single(wire.Events.Skip(before), e => e.Event.Kind == TlsEngine.EventData);
+        Assert.True(HttpsPlain.Responses(wire.Plain)[1].Body.AsSpan().SequenceEqual(HttpsServerTests.Pattern(100)), "the small body");
+    }
+
+    /// <summary>
     /// What TLS refuses ends the connection with the alert the engine chose, sent before the
     /// close, and nothing of it reaches the handler: no protocol in common over ALPN
     /// (no_application_protocol, RFC 7301 3.2); a record whose ciphertext was changed after the

@@ -203,6 +203,8 @@ extern httpasm_tls13_receive         ; int64_t (connection, in, length, event): 
 extern httpasm_tls13_output          ; size_t (connection, const uint8_t **out): octets queued
 extern httpasm_tls13_output_done     ; void (connection, n)
 extern httpasm_tls13_send            ; int64_t (connection, data, length): octets taken, -1
+extern httpasm_tls13_send_to         ; int64_t (connection, data, length, out, capacity, size_t *written):
+                                     ;   send's records into the caller's buffer, behind an empty output
 extern httpasm_tls13_close           ; int (connection): 0, -1
 extern httpasm_tls13_key_update      ; int (connection, request): 0, -1
 extern httpasm_tls13_request_certificate ; int (connection): 0, -1 (post-handshake authentication)

@@ -14,7 +14,7 @@
 #   bench.sh mca ROUTINE [MODEL...]      llvm-mca's prediction for each version's loops of
 #                                        httpasm_ROUTINE (benchmarks/bench/mca.sh)
 #
-# The bench options (bench.c's header lists them all): --suite tiers|parsers|rivals|all,
+# The bench options (bench.c's header lists them all): --suite tiers|parsers|rivals|tls|all,
 # --filter GLOB over "suite/name/input", --quick, --rounds N, --sample-us N, --json PATH,
 # --meta KEY=VALUE, --list. Examples:
 #   bench.sh --quick --filter 'tiers/field_value_scan/*'
@@ -26,6 +26,10 @@
 # tests/run-linux.sh): tests/tools.sh fetches the rivals' pinned sources; they are compiled once
 # with -O3 -march=native (their best: picohttpparser's and llhttp's SSE4.2 paths need it) into a
 # cache outside the repository; bench.c and the suites with -O2, warnings as errors, against
+# The rivals' OpenSSL is the machine's libssl.so.3 and libcrypto.so.3 (3.0.13 here and on CI);
+# HTTPASM_BENCH_OPENSSL=3.5.9 makes it benchmarks/openssl.sh's shared build of the pinned 3.5.9
+# (built on first use), put first on the runner's LD_LIBRARY_PATH - every OpenSSL row is then
+# 3.5.9's, X25519MLKEM768's handshake among them (3.0 has no ML-KEM).
 # libhttpasm.so of CONFIG (Release; HTTPASM_BENCH_CONFIG to change it), which must be built
 # first (dotnet build HttpAsm.slnx -c Release). The runner finds that library through its
 # RUNPATH; an ab build is a git worktree of COMMIT under benchmarks/.ab/, built with dotnet.
@@ -34,6 +38,11 @@ set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 config="${HTTPASM_BENCH_CONFIG:-Release}"
+bench_openssl="${HTTPASM_BENCH_OPENSSL:-}"
+case "$bench_openssl" in
+  ""|3.5.9) ;;
+  *) echo "bench.sh: HTTPASM_BENCH_OPENSSL=$bench_openssl: only 3.5.9 (benchmarks/openssl.sh) can be asked for" >&2; exit 2 ;;
+esac
 case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*) runner="${HTTPASM_RUNNER:-wsl}" ;;
   *) runner="${HTTPASM_RUNNER:-native}" ;;
@@ -152,6 +161,19 @@ on_linux "b=$build; r='$repo'; t=\$r/tests/.tools; lib=\$r/src/HttpAsm/bin/$conf
   cc -O2 -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I \$r/src/HttpAsm/include -I \$t/llhttp-9.4.4 \
     -I \$t/picohttpparser-dd573d8 -I \$ng/includes \$r/benchmarks/bench/bench.c \$r/benchmarks/bench/suite_*.c \
     \$b/rivals/*.o -ldl -Wl,-rpath,\$lib -o \$b/bench || exit 1
+  # the tls suite's keys and self-signed certificates for localhost (made once with openssl)
+  k=\$b/tls
+  if [ ! -f \$k/done ]; then
+    mkdir -p \$k &&
+    openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out \$k/p256.key 2>/dev/null &&
+    openssl req -new -x509 -key \$k/p256.key -out \$k/p256.crt -days 3650 -subj /CN=localhost 2>/dev/null &&
+    openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out \$k/rsa2048.key 2>/dev/null &&
+    openssl req -new -x509 -key \$k/rsa2048.key -out \$k/rsa2048.crt -days 3650 -subj /CN=localhost 2>/dev/null &&
+    touch \$k/done || exit 1
+  fi
+  export BENCH_TLS_DIR=\$k
+  # HTTPASM_BENCH_OPENSSL=3.5.9: the rivals' libssl and libcrypto from benchmarks/openssl.sh's build
+  if [ '$bench_openssl' = 3.5.9 ]; then o=\$(bash \$r/benchmarks/openssl.sh) || exit 1; export LD_LIBRARY_PATH=\$o; fi
   $sde_setup
   for i in \$(seq 1 $repeat); do
     [ $repeat -gt 1 ] && echo && echo == process \$i of $repeat

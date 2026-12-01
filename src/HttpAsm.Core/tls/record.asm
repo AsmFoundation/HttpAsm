@@ -387,20 +387,101 @@ httpasm_tls13_open:
     jnz     .done
     inc     qword [rbx + httpasm_tls13_record_key.sequence]
     ; The content type: the last non-zero octet of TLSInnerPlaintext (5.4), found in one pass
-    ; over all of it, the index taken with cmov whatever the octets (constant time).
+    ; over all of it, the index taken with cmov whatever the octets (constant time: only the
+    ; record's length, which is public, steers the loops). 64 octets a step with SSE2 (every
+    ; tier has it: no dispatch), then 16, then the last octets one by one: each step's zero
+    ; octets as a mask (pcmpeqb against zeros, pmovmskb), inverted to the non-zero ones, its
+    ; highest bit (bsr: ZF set when the step has none, and then its undefined result is never
+    ; taken) the step's last non-zero octet, taken with cmovnz. The steps go up the record, so
+    ; the last one taken is the record's last non-zero octet. Never past r14: the tag follows
+    ; the plaintext, and its octets are not padding. M2 step 6g: the octet-by-octet scan this
+    ; replaces took 10.2 us of a 16 KiB record's 11.7 us to open (the AEAD 1.5), where OpenSSL
+    ; opens the record in 2.8. v3 takes its 64 octets in two YMM compares (.scan_wide), the same
+    ; masks from half the instructions; both end in the same 16- and 1-octet steps.
     lea     rsi, [r12 + HTTPASM_TLS_RECORD_HEADER]
     mov     rdx, -1                         ; the last non-zero octet's index (-1: none yet)
     xor     ecx, ecx
-    test    r14, r14
-    jz      .scanned
-.scan:
+    HA_CPU_PICK1 HTTPASM_CPU_V3, .scan_wide
+    pxor    xmm7, xmm7                      ; zeros, to compare with
+.scan64:
+    lea     rax, [rcx + 64]
+    cmp     rax, r14
+    ja      .scan16                         ; fewer than 64 octets left
+    movdqu  xmm0, [rsi + rcx]
+    movdqu  xmm1, [rsi + rcx + 16]
+    movdqu  xmm2, [rsi + rcx + 32]
+    movdqu  xmm3, [rsi + rcx + 48]
+    pcmpeqb xmm0, xmm7
+    pcmpeqb xmm1, xmm7
+    pcmpeqb xmm2, xmm7
+    pcmpeqb xmm3, xmm7
+    pmovmskb eax, xmm0                      ; the zero octets, 16 bits a register
+    pmovmskb r8d, xmm1
+    pmovmskb r9d, xmm2
+    pmovmskb r10d, xmm3
+    shl     r8d, 16
+    or      eax, r8d                        ; octets 0-31 (rax's upper half zero)
+    shl     r10d, 16
+    or      r9d, r10d                       ; octets 32-63
+    shl     r9, 32
+    or      rax, r9
+    not     rax                             ; the non-zero octets
+    bsr     r8, rax                         ; the last of them (ZF: none in this step)
+    lea     r8, [rcx + r8]
+    cmovnz  rdx, r8
+    add     rcx, 64
+    jmp     .scan64
+.scan_wide:
+    ; v3: each 64-octet step's zero octets from two 32-octet compares, the rest as .scan64's
+    vpxor   xmm7, xmm7, xmm7                ; zeros (VEX: ymm7's upper half cleared too)
+.scan_wide64:
+    lea     rax, [rcx + 64]
+    cmp     rax, r14
+    ja      .scan_wide_end                  ; fewer than 64 octets left
+    vpcmpeqb ymm0, ymm7, [rsi + rcx]
+    vpcmpeqb ymm1, ymm7, [rsi + rcx + 32]
+    vpmovmskb eax, ymm0                     ; octets 0-31 (rax's upper half zero)
+    vpmovmskb r8d, ymm1                     ; octets 32-63
+    shl     r8, 32
+    or      rax, r8
+    not     rax                             ; the non-zero octets
+    bsr     r8, rax                         ; the last of them (ZF: none in this step)
+    lea     r8, [rcx + r8]
+    cmovnz  rdx, r8
+    add     rcx, 64
+    jmp     .scan_wide64
+.scan_wide_end:
+    vpxor   xmm0, xmm0, xmm0                ; (the masks go, the whole YMM registers)
+    vpxor   xmm1, xmm1, xmm1
+    vzeroupper                              ; (cpu.inc: the SSE steps below, then the caller's)
+.scan16:
+    lea     rax, [rcx + 16]
+    cmp     rax, r14
+    ja      .scan1                          ; fewer than 16 octets left
+    movdqu  xmm0, [rsi + rcx]
+    pcmpeqb xmm0, xmm7
+    pmovmskb eax, xmm0
+    xor     eax, 0xFFFF                     ; the non-zero octets
+    bsr     r8d, eax
+    lea     r8, [rcx + r8]
+    cmovnz  rdx, r8
+    add     rcx, 16
+    jmp     .scan16
+.scan1:
+    cmp     rcx, r14
+    jae     .scanned
     movzx   eax, byte [rsi + rcx]
     test    eax, eax
     cmovnz  rdx, rcx
     inc     rcx
-    cmp     rcx, r14
-    jb      .scan
+    jmp     .scan1
 .scanned:
+    ; (the masks of the plaintext's zero octets go with the scan: nothing derived from it is
+    ; left in a register)
+    pxor    xmm0, xmm0
+    pxor    xmm1, xmm1
+    pxor    xmm2, xmm2
+    pxor    xmm3, xmm3
     ; Where the content ends is what the record delivers (its length is returned, and the type
     ; read from there): public by design from here, as the scan to find it was constant time.
     HA_DECLASSIFY rdx

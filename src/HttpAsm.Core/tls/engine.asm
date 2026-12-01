@@ -1373,20 +1373,71 @@ httpasm_tls13_output_done:
 ;   and the output could not take when the request was read goes first (4.7.3; it goes at once
 ;   otherwise: ha_tls_message's .key_update); data sealed ends the requests' shared answer
 ;   (TFB_UPDATE_ANSWERED). Under AES-GCM a KeyUpdate of ours goes before the write key's 2^24.5
-;   records run out (5.5), so the key never refuses. Clobbers the caller-saved registers.
+;   records run out (5.5), so the key never refuses. ha_tls_send_data's work with no caller
+;   buffer. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 global httpasm_tls13_send:function (httpasm_tls13_send.end - httpasm_tls13_send)
 align 16
 httpasm_tls13_send:
+    xor     ecx, ecx                        ; the output, not a caller's buffer
+    xor     r8d, r8d
+    xor     r9d, r9d
+    jmp     ha_tls_send_data
+.end:
+
+; -----------------------------------------------------------------------------
+; int64_t httpasm_tls13_send_to(httpasm_tls13_connection *c, const uint8_t *data, size_t length,
+;                               uint8_t *out, size_t capacity, size_t *written)
+;   httpasm_tls13_send's work (M2 step 6g), the records sealed straight into the caller's
+;   out[0..capacity) instead of the output - its socket buffer, say: no copy out of the output,
+;   and records as large as the buffer holds (up to a record's content each, as many as fit),
+;   where the output's span, sized for the handshake, would cut them small. Only while the
+;   output is empty: what it holds (a KeyUpdate, an alert, tickets, a post-handshake answer)
+;   goes on the wire first, so with octets queued nothing is sealed and 0 is returned; so too
+;   when a KeyUpdate owed (4.7.3) or due (5.5's AES-GCM limit) is queued by the call itself -
+;   the caller drains the output, then calls again, and the order on the wire holds. Returns the
+;   plaintext octets taken (0 also when not one octet of content fits capacity), *written the
+;   records' octets written into out; or -1 as httpasm_tls13_send. written must not be NULL.
+;   Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+global httpasm_tls13_send_to:function (httpasm_tls13_send_to.end - httpasm_tls13_send_to)
+align 16
+httpasm_tls13_send_to:
+    mov     qword [r9], 0                   ; nothing written yet, whatever the answer
+    jmp     ha_tls_send_data
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_tls_send_data: application data sealed, the work of httpasm_tls13_send (rcx = 0: into the
+;   output) and httpasm_tls13_send_to (rcx = the caller's buffer, r8 = its capacity, r9 = the
+;   octets written so far, *r9, which it advances). rdi = the connection, rsi = the data, rdx =
+;   its octets -> rax = the octets taken, or -1 (the two functions' headers: what each refuses,
+;   what goes first). In the caller's buffer the records go only while the output is empty, and
+;   a KeyUpdate this call queues into the output ends the call there (it must go before them).
+;   Frame: seal's 7th argument at SD_ARG (it must sit at [rsp] at the call), the caller's
+;   buffer, capacity and written at SD_OUT, SD_CAPACITY, SD_WRITTEN; five pushes + SD_FRAME keep
+;   rsp 16-aligned. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+SD_ARG          equ 0
+SD_OUT          equ 8
+SD_CAPACITY     equ 16
+SD_WRITTEN      equ 24
+SD_FRAME        equ 32
+
+align 16
+ha_tls_send_data:
     push    rbx
     push    r12
     push    r13
     push    r14
     push    r15
-    sub     rsp, 16                         ; [rsp]: seal's 7th argument (five pushes + 16: aligned)
+    sub     rsp, SD_FRAME
     mov     rbx, rdi
     mov     r12, rsi
     mov     r13, rdx
+    mov     [rsp + SD_OUT], rcx
+    mov     [rsp + SD_CAPACITY], r8
+    mov     [rsp + SD_WRITTEN], r9
     xor     r14d, r14d                      ; taken
     mov     rax, -1
     cmp     dword [rbx + httpasm_tls13_connection.state], TS_FAILED
@@ -1398,12 +1449,21 @@ httpasm_tls13_send:
     test    dword [rbx + httpasm_tls13_connection.flags], TF_EARLY_WRITE
     jz      .done                           ; before our Finished, and no 0-RTT to write (4e)
 .sending:
+    ; the caller's buffer: only behind an empty output (what it holds goes on the wire first)
+    cmp     qword [rsp + SD_OUT], 0
+    je      .owed
+    mov     rax, [rbx + httpasm_tls13_connection.output_end]
+    cmp     rax, [rbx + httpasm_tls13_connection.output_start]
+    jne     .taken                          ; (taken 0)
+.owed:
     test    dword [rbx + httpasm_tls13_connection.flags], TF_UPDATE_OWED
     jz      .next
     xor     esi, esi                        ; update_not_requested
     call    ha_tls_key_update_send
     test    eax, eax
     jnz     .taken                          ; no room for it: nothing sent (call again)
+    cmp     qword [rsp + SD_OUT], 0
+    jne     .taken                          ; the caller's buffer: the KeyUpdate goes first
 .next:
     cmp     r14, r13
     jae     .taken
@@ -1420,9 +1480,19 @@ httpasm_tls13_send:
     call    ha_tls_key_update_send
     test    eax, eax
     jnz     .taken
+    cmp     qword [rsp + SD_OUT], 0
+    jne     .taken                          ; the caller's buffer: the KeyUpdate goes first
 .room:
+    cmp     qword [rsp + SD_OUT], 0
+    jne     .room_caller
     xor     edx, edx
-    call    ha_tls_out_free
+    call    ha_tls_out_free                 ; the output's free octets (its reserve kept)
+    jmp     .room_known
+.room_caller:
+    mov     rax, [rsp + SD_CAPACITY]
+    mov     rcx, [rsp + SD_WRITTEN]
+    sub     rax, [rcx]                      ; the caller's buffer's octets left
+.room_known:
     sub     rax, HTTPASM_TLS_RECORD_HEADER + 1 + HTTPASM_TLS_TAG
     jbe     .taken                          ; not even a one-octet record fits
     mov     r15, r13
@@ -1445,18 +1515,33 @@ httpasm_tls13_send:
     add     [rbx + httpasm_tls13_connection.early_count], r15d
 .sized:
     lea     rax, [r15 + HTTPASM_TLS_RECORD_HEADER + 1 + HTTPASM_TLS_TAG]
-    mov     [rsp], rax
+    mov     [rsp + SD_ARG], rax
     lea     rdi, [rbx + httpasm_tls13_connection.write]
     mov     esi, HTTPASM_TLS_CONTENT_APPLICATION_DATA
     lea     rdx, [r12 + r14]
     mov     rcx, r15
     xor     r8d, r8d
+    mov     r9, [rsp + SD_OUT]
+    test    r9, r9
+    jz      .into_output
+    mov     rax, [rsp + SD_WRITTEN]
+    add     r9, [rax]                       ; past the records written so far
+    jmp     .seal
+.into_output:
     mov     r9, [rbx + httpasm_tls13_connection.output]
     add     r9, [rbx + httpasm_tls13_connection.output_end]
+.seal:
     call    httpasm_tls13_seal
     test    rax, rax
     js      .taken                          ; (unreachable: sizes measured, the limit kept)
+    cmp     qword [rsp + SD_OUT], 0
+    je      .queued
+    mov     rcx, [rsp + SD_WRITTEN]
+    add     [rcx], rax                      ; the caller's buffer: its count grows
+    jmp     .sealed
+.queued:
     add     [rbx + httpasm_tls13_connection.output_end], rax
+.sealed:
     add     r14, r15
     ; our data went: the next request of the peer's gets an answer of its own (the shared one,
     ; TFB_UPDATE_ANSWERED, covers only the requests read while we sent none)
@@ -1465,7 +1550,7 @@ httpasm_tls13_send:
 .taken:
     mov     rax, r14
 .done:
-    add     rsp, 16
+    add     rsp, SD_FRAME
     pop     r15
     pop     r14
     pop     r13

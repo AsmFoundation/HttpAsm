@@ -403,6 +403,86 @@ public sealed unsafe class TlsServerEdgeTests
     }
 
     /// <summary>
+    /// httpasm_tls13_send_to (M2 step 6g): send's records sealed straight into the caller's
+    /// buffer. Records as large as the buffer holds - one of 2^14 octets and one of what is left
+    /// for the rest - with nothing written past them, the output untouched, and the client reading
+    /// the data in order; a buffer that holds no octet of content (22 octets: header, type, tag)
+    /// takes nothing and is not written. Behind a non-empty output nothing is sealed: our own
+    /// KeyUpdate queued there makes it answer 0 until it went, and the data after it opens under
+    /// the next key. A KeyUpdate the peer asked for, owed because the output was full when the
+    /// request was read, goes into the output by the call itself (0 taken), the data after it;
+    /// so does ours at AES-GCM's record limit (5.5). After our close_notify: -1.
+    /// </summary>
+    [Fact]
+    public void SealsIntoTheCallersBuffer()
+    {
+        Platform.RequireLinuxX64();
+        (TlsServerHarness server, TlsTestClient client) = Connected();
+        using (server)
+        using (client)
+        {
+            byte[] data = RandomNumberGenerator.GetBytes(40000);
+            (long taken, byte[] records, byte[] buffer) = server.SendTo(data, 16406 + 1000);
+            Assert.Equal(16384 + 1000 - 22, taken);                         // a whole record, then the rest's
+            Assert.Equal(16406 + 1000, records.Length);
+            Assert.Equal(2, Records(records).Count);
+            Assert.Equal(0, server.Queued);                                 // the output untouched
+            client.Take(records);
+            Assert.True(data.AsSpan(0, (int)taken).SequenceEqual(client.Data.SelectMany(d => d).ToArray()), "the data in order");
+
+            (taken, records, buffer) = server.SendTo(data.AsSpan((int)taken), 22);
+            Assert.True(taken == 0 && records.Length == 0 && buffer.All(b => b == 0xEE), $"22 octets: {taken} taken, {records.Length} written");
+
+            // behind our queued KeyUpdate: nothing, then the data under the next key
+            Assert.Equal(0, server.KeyUpdate(false));
+            (taken, records, _) = server.SendTo([1, 2, 3], 1000);
+            Assert.True(taken == 0 && records.Length == 0, $"behind a KeyUpdate: {taken} taken");
+            client.Take(server.TakeOutput());
+            Assert.Equal([0], client.KeyUpdates);
+            (taken, records, _) = server.SendTo([1, 2, 3], 1000);
+            Assert.Equal(3, taken);
+            client.Take(records);
+            Assert.Equal([1, 2, 3], client.Data[^1]);
+
+            // a KeyUpdate owed to the peer: queued by the call, the data after it
+            byte[] fill = new byte[1 << 16];
+            while (server.Send(fill) > 0)
+            {
+            }
+
+            TlsServerHarness.Received r = server.Receive(client.KeyUpdate(true));
+            Assert.True(r.Answer > 0 && r.Event.Kind == TlsEngine.EventNone, $"the peer's KeyUpdate: {r.Answer}, alert {r.Event.Alert}");
+            client.Take(server.TakeOutput());                               // the fill (the answer could not fit)
+            Assert.Equal([0], client.KeyUpdates);
+            (taken, records, _) = server.SendTo([4, 5], 1000);
+            Assert.True(taken == 0 && records.Length == 0 && server.Queued > 0, $"the owed KeyUpdate: {taken} taken, {server.Queued} queued");
+            client.Take(server.TakeOutput());
+            Assert.Equal([0, 0], client.KeyUpdates);
+            (taken, records, _) = server.SendTo([4, 5], 1000);
+            Assert.Equal(2, taken);
+            client.Take(records);
+            Assert.Equal([4, 5], client.Data[^1]);
+
+            // AES-GCM's record limit: our KeyUpdate into the output first, then the data
+            server.WriteSequence = GcmRecords - 2;
+            client.SetReadSequence(GcmRecords - 2);
+            (taken, records, _) = server.SendTo([6], 1000);
+            Assert.True(taken == 0 && records.Length == 0 && server.Queued > 0, $"at the limit: {taken} taken, {server.Queued} queued");
+            client.Take(server.TakeOutput());
+            Assert.Equal([0, 0, 0], client.KeyUpdates);
+            (taken, records, _) = server.SendTo([6], 1000);
+            Assert.Equal(1, taken);
+            client.Take(records);
+            Assert.Equal([6], client.Data[^1]);
+            Assert.Equal(1ul, server.WriteSequence);                        // the new key's first record
+
+            Assert.Equal(0, server.Close());
+            client.Take(server.TakeOutput());
+            Assert.Equal(-1, server.SendTo([7], 1000).Answer);
+        }
+    }
+
+    /// <summary>
     /// The peer's update_requested is answered as it is read (M2 step 6d: tlsfuzzer's request
     /// split around its KeyUpdate, the rest sent only once ours came, waited forever on a server
     /// that answered with its next data): the receive queues our update_not_requested, no data of

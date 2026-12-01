@@ -331,14 +331,27 @@ endstruc
 ; .memory), then the ciphertext buffers. The layer reads like a socket for the HTTP layers:
 ; tls_read copies plaintext into rbuf's room and keeps the rest of a record's (.pt, .pt_len)
 ; for the next call, so a full input stops it as a full socket buffer would - the HTTP layers'
-; limits (431, 413) and back-pressure work unchanged. Its writes seal wbuf's plaintext through
-; the engine and copy the records into .tout, which never moves while io_uring's SEND reads it
-; (the engine's output span is compacted by output_done).
+; limits (431, 413) and back-pressure work unchanged. Its writes seal wbuf's plaintext straight
+; into .tout (httpasm_tls13_send_to: whole records, no copy; M2 step 6g) behind what the
+; engine's output queued (copied into .tout first), and .tout never moves while io_uring's SEND
+; reads it (the engine's output span is compacted by output_done). While a large answer waits,
+; .tout is a separate buffer of four whole records (.tout_bulk), back to the block's own once
+; everything went.
 ; -----------------------------------------------------------------------------
 TLS_IN_SIZE         equ 17408   ; ciphertext read: one whole record at the most (2^14 + 256 + 5)
                                 ; and part of the next
 TLS_OUT_SIZE        equ 17408   ; ciphertext to send: a whole record at a time at least
 TLS_ALIGN           equ 64
+; TLS_RECORD_MAX: the largest record the driver seals, one of 2^14 octets of data (header, data,
+; type, tag); TLS_OUT_BULK: .tout while a large answer waits - four of them, so a send takes
+; 64 KiB at a time (M2 step 6g, measured: a 64 KiB .tout with whole records cost 21% less CPU a
+; MiB than 17 KiB with records cut to the engine's span, every round of five - a MiB in 16
+; sends instead of 60 gave about half of that, alone 1.117, and whole records the rest; the
+; engine's span one record larger instead gave nothing measurable). Allocated only for that
+; answer and freed after it, so idle connections and small answers keep the 17 KiB of the
+; block alone.
+TLS_RECORD_MAX      equ HTTPASM_TLS_RECORD_HEADER + 16384 + 1 + HTTPASM_TLS_TAG
+TLS_OUT_BULK        equ 4 * TLS_RECORD_MAX
 
 struc tlsc
     .engine:            resb httpasm_tls13_connection_size  ; first: TLS_ALIGN-aligned
@@ -347,9 +360,11 @@ struc tlsc
     .tin_len:           resq 1  ;  into, kept until .pt_len is 0)
     .pt:                resq 1  ; the last DATA record's plaintext not copied into rbuf yet
     .pt_len:            resq 1
-    .tout:              resq 1  ; ciphertext for the socket: [tout_sent, tout_len) waiting
-    .tout_len:          resq 1
-    .tout_sent:         resq 1
+    .tout:              resq 1  ; ciphertext for the socket: [tout_sent, tout_len) waiting - the
+    .tout_len:          resq 1  ;  block's own TLS_OUT_SIZE octets, or .tout_bulk's while a large
+    .tout_sent:         resq 1  ;  answer waits (switched only while empty: no SEND reads it then)
+    .tout_capacity:     resq 1  ; .tout's octets (TLS_OUT_SIZE, or TLS_OUT_BULK)
+    .tout_bulk:         resq 1  ; the bulk buffer (malloc'd; freed when everything went), or 0
     .early_end:         resq 1  ; the plaintext input's octets [0, early_end) came in 0-RTT data
                                 ; (moved down as messages leave the input: ha_tls_consumed)
     .flags:             resd 1  ; TC_*

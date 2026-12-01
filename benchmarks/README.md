@@ -8,14 +8,15 @@ kept.
   multi-version routine, the parsers' whole routines, and the parsers beside picohttpparser,
   llhttp and nghttp2. This is where a change to the code is proven faster, or not.
 - **Whole servers, `run.sh` and `ab.sh`:** HttpAsm against nginx and h2o, its HTTP/1.1-only
-  build and its two backends; and what a change costs per request.
+  build and its two backends; and what a change costs per request. `tls.sh` does the same over
+  HTTPS.
 
 ## The framework: `bench.sh`
 
 ### What it measures
 
 A case is one routine on one input. Every contender of a case runs once per round, round after
-round, in one process pinned to one CPU, in a new random order each round. Three suites:
+round, in one process pinned to one CPU, in a new random order each round. Four suites:
 
 - **`tiers`:** each multi-version routine at v1, v2, v3 and v4, on inputs around the vector
   widths. A routine joins when it gets a version above v1; today that is
@@ -32,7 +33,15 @@ round, in one process pinned to one CPU, in a new random order each round. Three
   llhttp's SSE4.2 paths need it). Mind what each one does: picohttpparser splits a head into
   lines and checks almost nothing else; llhttp checks the grammar; HttpAsm also applies RFC
   9112's semantics (target and Host grammar, field names and values, every framing rule,
-  known-field ids).
+  known-field ids). The cryptography's cases race OpenSSL's libcrypto the same way - each AEAD
+  sealed and, since M2 step 6g, opened.
+- **`tls`** (M2 step 6g): whole TLS 1.3 handshakes (X25519 or X25519MLKEM768 with an ECDSA
+  P-256 key, X25519 with RSA-2048, a resumption) and 64 KiB of records each way under each
+  suite, the library's client and server talking through memory, beside OpenSSL's libssl
+  doing the same through memory BIOs - the protocol's work alone, no socket. It needs
+  `BENCH_TLS_DIR`'s keys, which `bench.sh` makes. `HTTPASM_BENCH_OPENSSL=3.5.9` races
+  `openssl.sh`'s shared build of the pinned OpenSSL 3.5.9 instead of the machine's 3.0.13 (3.0
+  has no ML-KEM: that row then has no rival).
 
 A contender is a build of the library at a tier, or a rival. The first contender runs a second
 time as the A/A control: whatever separates the two is the run's noise. The library is loaded,
@@ -189,7 +198,120 @@ benchmarks/ab.sh ../before . 5 10                               # 5 rounds of 10
 
 `HELLO_IO_A` and `HELLO_IO_B` choose each build's backend (`epoll`, the default, or `uring`).
 
+### HTTPS: `tls.sh`
+
+`tls.sh` (M2 step 6g) is the same measurement over TLS 1.3, one worker a server, against nginx
+1.24 and h2o 2.2.5 on the machine's OpenSSL 3.0.13: `tests/interop/serve.c` built against the
+tree's Release library (`GET /` a small page, `GET /bytes/N` N octets from memory), nginx's
+`return 200` and a 1 MiB file, h2o's file handler. All three serve the same ECDSA P-256
+certificate, TLS 1.3 only, tickets on, each pinned to `SERVER_CPU` (0); the clients (wrk,
+h2load: OpenSSL 3.0.13) run on `CLIENT_CPUS` (8-15) and choose X25519 and AES-128-GCM.
+
+| Scenario | Load generator | What it shows |
+|---|---|---|
+| `handshakes` | `wrk -t8 -c64`, `Connection: close` | a full handshake a request (wrk keeps no session): what a handshake costs the server |
+| `h1` | `wrk -t8 -c64` | HTTP/1.1 keep-alive over TLS, the small page |
+| `h2` | `h2load -t8 -c32 -m16` | HTTP/2 over TLS (ALPN h2) |
+| `bulk` | `h2load --h1 -t4 -c8 -m1` | 1 MiB responses: the record layer's throughput (CPU us per MiB) |
+
+The same two numbers a run (requests per second; the server's CPU time per request), rounds
+interleaved, medians and ranges. `LIB_B=dir` adds a fourth server, `httpasm-b`, the same program
+linked against `dir/libhttpasm.so` (a copy of the library before a change): the report then
+gives each round's CPU-per-request ratio of the two, measured in the same round - the paired
+verdict on a change to the HTTPS layer.
+
+```bash
+dotnet build src/HttpAsm/HttpAsm.asmproj -c Release
+ROUNDS=5 benchmarks/tls.sh 10                         # 5 rounds of 10 s
+LIB_B=/path/to/before ROUNDS=5 benchmarks/tls.sh 10   # the A/B: the tree against another build
+```
+
 ## Results
+
+**2026-12-01: HTTPS whole servers, and the driver's bulk path (M2 step 6g).** `tls.sh`, one
+worker each on CPU 0, 5 rounds of 10 s, the median of each server's CPU time a request
+([results/2026-12-01-0840-tls.md](results/2026-12-01-0840-tls.md); TLS 1.3, X25519, ECDSA P-256,
+AES-128-GCM - what wrk's and h2load's OpenSSL 3.0 chooses):
+
+| Scenario | HttpAsm | nginx 1.24 | h2o 2.2.5 | |
+|---|---:|---:|---:|---|
+| handshakes (a full handshake a request) | 82.7 us (12,832/s) | 293.9 us (3,773/s) | 331.3 us (2,594/s) | 3.56x less than nginx |
+| h1 (keep-alive, a small page) | 12.6 us (87,897/s) | 20.5 us (54,066/s) | 19.9 us (54,105/s) | 1.62x |
+| h2 (h2load -m16) | 1.81 us (614,755/s) | 6.88 us (161,442/s) | 2.12 us (523,395/s) | 3.80x (1.17x h2o) |
+| bulk (1 MiB answers: us per MiB) | 406.9 us (2,731/s) | 776.1 us (1,433/s) | 586.3 us (1,895/s) | 1.91x (1.44x h2o) |
+
+The bulk row is the HTTPS driver after its change of this step, measured against the tree
+before it with `LIB_B` (the same program on the old library, `httpasm-b`, in the same rounds:
+the CPU a MiB of httpasm-b over httpasm's). The driver had given each connection's engine the
+configuration's memory alone, whose output span is sized for the handshake's flight (about
+2.7 KiB): every response went in records of that size, each copied into the 17 KiB send buffer
+and sent 17 KiB at a time. Three candidates, each A/B'd alone (the bulk scenario):
+
+| Candidate | every round | median | |
+|---|---|---:|---|
+| the engine one record's room more (16 KiB a connection) | 1.024 1.037 0.991 0.999 1.030 | 1.024 | not proven: rejected |
+| a 64 KiB send buffer, the small records ([0827](results/2026-12-01-0827-tls.md)) | 1.120 1.116 1.117 1.105 1.151 | 1.117 | faster |
+| both ([0822](results/2026-12-01-0822-tls.md)) | 1.195 1.207 1.205 1.255 1.236 | 1.207 | faster |
+| what shipped: `httpasm_tls13_send_to` + the bulk buffer ([0840](results/2026-12-01-0840-tls.md)) | 1.271 1.283 1.267 1.151 1.262 | 1.267 | faster |
+
+The record's room alone did not pay ([0805](results/2026-12-01-0805-tls.md)): a 16 KiB copy is
+cheap (about 83 ns), and fewer records save their receiver more than their sender; sixteen
+sends a MiB instead of about sixty did, and whole records then added the rest. What shipped gets both
+without making every connection pay 64 KiB: the engine seals straight into the driver's send
+buffer (whole records, no copy out of its output), and that buffer grows to four records only
+while a large answer waits, freed once it went. The other scenarios of the same rounds: h2
+1.012 (0.934 to 1.114) and h1 0.959 (0.912 to 1.033), rounds on both sides of 1; handshakes
+1.043 (1.002 to 1.108), none below. Nine rounds of h1 alone
+([0922](results/2026-12-01-0922-tls.md)) then gave 1.056 (0.926 to 1.111), six of the nine
+above 1: no slowdown for small answers - the five rounds' median was the scenario's noise (its
+requests a second swing between 64,000 and 97,000 from round to round, for every server).
+
+**2026-12-01: TLS 1.3 against OpenSSL, in process (M2 step 6g).** `tls/*` (the new suite: the
+library's server and client through memory, OpenSSL's through memory BIOs; one thread, 41
+rounds, every A/A control within 0.5%), against the pinned OpenSSL 3.5.9 (`openssl.sh`,
+`HTTPASM_BENCH_OPENSSL=3.5.9`) and the machine's 3.0.13. A handshake is both sides' whole work
+and the client's taking of the server's two tickets; a records case moves 64 KiB, sealed by the
+server in 16 KiB records and opened by the client:
+
+| Case | v3 | v1 | OpenSSL 3.5.9 | OpenSSL 3.0.13 | |
+|---|---:|---:|---:|---:|---|
+| handshake, X25519, ECDSA P-256 | 191 us | 296 us | 577 us | 756 us | 3.0x 3.5.9 |
+| handshake, X25519MLKEM768, ECDSA P-256 | 227 us | 465 us | 732 us | - | 3.2x 3.5.9 |
+| handshake, X25519, RSA-2048 | 707 us | 1,583 us | 1,213 us | 1,457 us | 1.71x 3.5.9 |
+| resumption, X25519 | 114 us | 200 us | 569 us | 740 us | 5.0x 3.5.9 |
+| records, AES-128-GCM | 19.1 us (3.50 octets/ns) | 984 us | 32.8 us | 34.0 us | 1.72x 3.5.9 |
+| records, AES-256-GCM | 21.7 us (3.09) | 1,160 us | 37.3 us | 39.6 us | 1.72x 3.5.9 |
+| records, ChaCha20-Poly1305 | 76.5 us (0.88) | 137 us | 89.6 us | 90.4 us | 1.17x 3.5.9 |
+| records, AES-128-GCM, the configuration's memory alone | 25.4 us (2.64) | 1,026 us | 32.9 us | 34.0 us | 1.29x 3.5.9 |
+
+The suite's first run had OpenSSL 1.84x faster at records (62.7 us against 34.0), though the
+AEADs alone race ahead of OpenSSL's (`rivals/aes_128_gcm_seal`, and the open cases below).
+Timing each layer of one 16 KiB record on its own (the AEAD, `httpasm_tls13_seal`,
+`httpasm_tls13_open`, OpenSSL's EVP for each) found the time in `httpasm_tls13_open`: 11.7 us
+a record, of which the AEAD took 1.5 and the copy 0.1 -
+the content-type scan, octet by octet with a cmov for each (constant time: 5.4's padding is not
+to show in the timing), took the other 10.2 at about 3 cycles an octet. It is now SSE2 at 64
+octets a step (masks of the zero octets, bsr, cmov) and, at v3, two YMM compares a step: the
+scan 0.5 us, then 0.3 at v3 (kept: cpu.inc's rule, faster than the tier below); a record opens
+in 1.91 us (OpenSSL 2.84). The last row is the record size the HTTPS driver sealed with until
+step 6g: records cut to the output span the configuration's memory leaves (about 2.7 KiB),
+each its own AEAD pass and header - 33% more time than whole records, both ends together (the
+whole-server entry above has what it cost the server alone, and what the driver does now).
+
+**2026-12-01: AEAD opens against OpenSSL (M2 step 6g).** `rivals/*_open/*` (new: the receiver's
+side had no cases - every record a connection takes is an open), 41 rounds, against the
+machine's OpenSSL 3.0.13 (EVP per record, as a TLS library drives it):
+
+| Case | best | v1 | OpenSSL 3.0.13 | |
+|---|---:|---:|---:|---|
+| AES-128-GCM open, 64 octets | 67.9 ns | 947 ns | 227 ns | 3.34x OpenSSL |
+| AES-128-GCM open, 1 KiB | 143 ns (7.40 octets/ns) | 8,313 ns | 400 ns | 2.80x OpenSSL |
+| AES-128-GCM open, 16 KiB | 1,732 ns (9.71) | 123.1 us | 3,227 ns (5.17) | 1.86x OpenSSL |
+| AES-256-GCM open, 1 KiB | 160 ns (6.58) | 9,924 ns | 434 ns | 2.71x OpenSSL |
+| AES-256-GCM open, 16 KiB | 2,034 ns (8.27) | 147.1 us | 3,767 ns (4.45) | 1.85x OpenSSL |
+| ChaCha20-Poly1305 open, 64 octets | 217 ns | 240 ns | 467 ns | 2.15x OpenSSL |
+| ChaCha20-Poly1305 open, 1 KiB | 775 ns (1.36) | 1,243 ns | 992 ns | 1.28x OpenSSL |
+| ChaCha20-Poly1305 open, 16 KiB | 8,951 ns (1.88) | 16,490 ns | 10,339 ns (1.63) | 1.16x OpenSSL |
 
 **2026-11-27: P-521 (secp521r1).** P-384's five cases at P-521 (bench_p521_*: a shared secret,
 a public key, a key share, a signature of a SHA-512 digest hedged with entropy, a verification),

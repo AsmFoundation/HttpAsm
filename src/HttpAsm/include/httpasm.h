@@ -2481,6 +2481,21 @@ void httpasm_tls13_output_done(httpasm_tls13_connection *c, size_t n);
  * or its Finished closes it (-1 then until our Finished). */
 int64_t httpasm_tls13_send(httpasm_tls13_connection *c, const uint8_t *data, size_t length);
 
+/* httpasm_tls13_send's work with the records sealed straight into the caller's
+ * out[0..capacity) - its socket's send buffer, say - instead of the connection's output: no copy
+ * out of the output afterwards, and records as large as the buffer holds (each up to a record's
+ * content, as many as fit), where the output's span, sized for the handshake's flight, cuts them
+ * small (M2 step 6g: the HTTPS server seals its responses so). Only behind an empty output:
+ * while it holds octets (a KeyUpdate, an alert, tickets, a post-handshake answer) nothing is
+ * sealed and 0 is returned - send those first, then call again, and the order on the wire holds;
+ * likewise when the call itself queues a KeyUpdate owed to the peer (RFC 9846 4.7.3) or due
+ * before AES-GCM's record limit (5.5). Returns the plaintext octets taken (0 also when not one
+ * octet of content fits), *written the records' octets written into out (0 when nothing was);
+ * or -1 as httpasm_tls13_send: before our Finished is out (0-RTT aside), after our close_notify,
+ * after a failure. written must not be NULL. */
+int64_t httpasm_tls13_send_to(httpasm_tls13_connection *c, const uint8_t *data, size_t length, uint8_t *out,
+                              size_t capacity, size_t *written);
+
 /* Queues close_notify: nothing more will be sent (the peer may go on sending, and what it sends
  * is still read: RFC 9846 6.1 closes one direction) - no KeyUpdate answer, no post-handshake
  * answer, and no error alert either when the peer's records then fail the connection (the

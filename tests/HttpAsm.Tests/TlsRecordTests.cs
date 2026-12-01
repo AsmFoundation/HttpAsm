@@ -248,6 +248,71 @@ public sealed unsafe class TlsRecordTests
     }
 
     /// <summary>
+    /// The opener's content type at every edge of its scan's steps (M2 step 6g: 64 octets a step,
+    /// with SSE2 or, at v3, AVX2, then 16, then single octets): contents of 0 to 16,384 octets
+    /// ending at, before and after each 16- and 64-octet edge, each with paddings that cross the
+    /// edges, the content's own last octets zero (so only the type byte can end the scan), every
+    /// record opened by the library to its content and type, sealed by the model's AEAD (.NET's),
+    /// in each suite; and TLSInnerPlaintexts of zeros only, of lengths at and around every edge
+    /// up to the limit, each unexpected_message (5.4) - the tag's octets after the plaintext,
+    /// mostly non-zero, never taken for the type. The whole test runs at each CPU tier the suite
+    /// runs at, so every version of the scan meets every edge.
+    /// </summary>
+    /// <param name="suite">The suite's code.</param>
+    [Theory]
+    [InlineData(0x1301)]
+    [InlineData(0x1302)]
+    [InlineData(0x1303)]
+    [Requirement("RFC9846-5.4-5#1", "RFC9846-5.4-5#2")]
+    public void FindsTheContentTypeAtEveryStepEdge(int suite)
+    {
+        Platform.RequireLinuxX64();
+        var random = new Random(suite * 7);
+        byte[] secret = RandomNumberGenerator.GetBytes(suite == Abi.TlsAes256GcmSha384 ? 48 : 32);
+        (byte[] Key, byte[] Iv) model = ModelKeys(suite, secret);
+        int[] lengths = [0, 1, 14, 15, 16, 17, 31, 32, 33, 47, 48, 49, 62, 63, 64, 65, 79, 80, 127, 128, 129, 191, 192, 193, 255, 256, 257,
+            1000, 4095, 4096, 16319, 16320, 16321, 16383, 16384];
+        int[] paddings = [0, 1, 14, 15, 16, 17, 47, 62, 63, 64, 65, 128, 200];
+        ulong sequence = 0;
+        foreach (int length in lengths)
+        {
+            foreach (int padding in paddings)
+            {
+                if (length + 1 + padding > 16385)
+                {
+                    continue;
+                }
+
+                byte[] content = RandomNumberGenerator.GetBytes(length);
+                for (int z = Math.Max(0, length - 3); z < length; z++)
+                {
+                    content[z] = 0;                                                 // trailing zeros of the content's own
+                }
+
+                int type = random.Next(1, 256);
+                byte[] record = ModelRecord(suite, model, sequence, [.. content, (byte)type, .. new byte[padding]]);
+                Tls13RecordKey reader = Key(suite, secret);
+                reader.Sequence = sequence;
+                (long answer, byte[] opened, int openedType) = Open(ref reader, record);
+                Assert.True(answer == length && openedType == type && content.AsSpan().SequenceEqual(opened),
+                            $"content {length}, padding {padding}: answer {answer}, type {openedType} (sealed {type})");
+                sequence++;
+            }
+        }
+
+        // zeros only: no content type, whatever the length (the scan reaches the plaintext's last
+        // octet and never the tag's after it)
+        foreach (int inner in (int[])[1, 2, 15, 16, 17, 31, 32, 33, 63, 64, 65, 66, 127, 128, 129, 1000, 16384, 16385])
+        {
+            byte[] record = ModelRecord(suite, model, sequence, new byte[inner]);
+            Tls13RecordKey reader = Key(suite, secret);
+            reader.Sequence = sequence;
+            Assert.Equal(-Abi.AlertUnexpectedMessage, Open(ref reader, record).Answer);
+            sequence++;
+        }
+    }
+
+    /// <summary>
     /// The sealer's limits: a content type of 0 (the opener would read it as padding) or above
     /// 255, a content over 2^14 octets (5.1), TLSInnerPlaintext over the key's limit (5.4; a
     /// limit lowered as record_size_limit lowers it), a record over the room given: each -1 with

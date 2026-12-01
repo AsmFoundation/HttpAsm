@@ -1,0 +1,648 @@
+/*
+ * suite_tls.c - the tls suite (docs/DESIGN.md M2 step 6g): whole TLS 1.3 handshakes and record
+ * throughput, HttpAsm's engine against OpenSSL's libssl on the same machine, one thread, in one
+ * process - each side's client and server talking through memory, so the times are the
+ * protocol's work alone (no socket, no scheduler).
+ *
+ * The cases:
+ *   tls/handshake/<config>  one full handshake, client and server, then the client taking the
+ *                           server's NewSessionTickets (both libraries send two by default):
+ *                           X25519 with an ECDSA P-256 key, X25519MLKEM768 with the same key,
+ *                           X25519 with an RSA-2048 key (rsa_pss_rsae_sha256), and a resumption
+ *                           (a ticket's PSK with X25519, psk_dhe_ke);
+ *   tls/records/<suite>     64 KiB of application data sealed by the server in records of 16
+ *                           KiB and opened by the client, on a connection made once:
+ *                           TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384,
+ *                           TLS_CHACHA20_POLY1305_SHA256 (octets per ns: the throughput).
+ * Neither client judges the server's certificate (HttpAsm's engine leaves validation to M3 and
+ * its caller; OpenSSL's runs with SSL_VERIFY_NONE), so both do the same work.
+ *
+ * The rival: OpenSSL's libssl.so.3, loaded at run time with the libcrypto.so.3 it needs (the
+ * machine's own, as the other suites' rivals: no headers, no build), each function found by
+ * name; its macros (the protocol versions, the groups) through SSL_CTX_ctrl with their constants
+ * from OpenSSL's headers. Point LD_LIBRARY_PATH at another OpenSSL 3 (the pinned 3.5.9:
+ * ~/.cache/httpasm/openssl-3.5.9/prefix/lib64) to race that one: the hash rivals then use its
+ * libcrypto too. A libssl without X25519MLKEM768 (3.0) leaves that case without its row.
+ *
+ * The keys and certificates: BENCH_TLS_DIR holds p256.key, p256.crt, rsa2048.key and
+ * rsa2048.crt (PEM; benchmarks/bench.sh makes them with openssl once); without it the suite
+ * registers nothing and says why.
+ */
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "bench.h"
+
+/* ---- The inputs: the configurations and the record sizes. */
+
+/* The octets one records case moves a call: four records of 16 KiB. */
+#define TLS_RECORD_OCTETS (64 * 1024)
+
+/* What the engines get beyond their configuration's memory: two whole records of output room.
+ * The output span is the memory's rest, and send seals no more than fits it - with the
+ * configuration's minimum alone (sized for the handshake's flight, a few KiB) a 16 KiB write
+ * goes out in records of that size, each its own AEAD pass and header; OpenSSL's records are
+ * 16 KiB. httpasm-serve's echo mode gives the same room. */
+#define TLS_OUTPUT_ROOM (2 * (5 + 16384 + 256))
+
+/* tls_config: one handshake case's choices, for both libraries.
+ *   label    the case's input label;
+ *   group    the NamedGroup our client offers (and the server takes);
+ *   ossl_group  OpenSSL's name for it (SSL_CTX_set1_groups_list);
+ *   key      the server key's file stem in BENCH_TLS_DIR ("p256" or "rsa2048");
+ *   resume   1: a resumption with a session the state holds;
+ *   suite    the cipher suite (ours: its code; OpenSSL: ossl_suite);
+ *   minimum  1: our engines get their configuration's memory alone (records no larger than the
+ *            flight's output span), 0: TLS_OUTPUT_ROOM more (whole 16 KiB records). */
+typedef struct tls_config {
+    const char *label;
+    uint16_t group;
+    const char *ossl_group;
+    const char *key;
+    int resume;
+    uint16_t suite;
+    const char *ossl_suite;
+    int minimum;
+} tls_config;
+
+static const tls_config handshake_configs[] = {
+    { "X25519, ECDSA P-256", HTTPASM_TLS_GROUP_X25519, "X25519", "p256", 0, 0x1301, "TLS_AES_128_GCM_SHA256", 0 },
+    { "X25519MLKEM768, ECDSA P-256", HTTPASM_TLS_GROUP_X25519MLKEM768, "X25519MLKEM768", "p256", 0, 0x1301,
+      "TLS_AES_128_GCM_SHA256", 0 },
+    { "X25519, RSA-2048", HTTPASM_TLS_GROUP_X25519, "X25519", "rsa2048", 0, 0x1301, "TLS_AES_128_GCM_SHA256", 0 },
+    { "resumption, X25519", HTTPASM_TLS_GROUP_X25519, "X25519", "p256", 1, 0x1301, "TLS_AES_128_GCM_SHA256", 0 },
+};
+
+static const tls_config record_configs[] = {
+    { "TLS_AES_128_GCM_SHA256", HTTPASM_TLS_GROUP_X25519, "X25519", "p256", 0, 0x1301, "TLS_AES_128_GCM_SHA256", 0 },
+    { "TLS_AES_256_GCM_SHA384", HTTPASM_TLS_GROUP_X25519, "X25519", "p256", 0, 0x1302, "TLS_AES_256_GCM_SHA384", 0 },
+    { "TLS_CHACHA20_POLY1305_SHA256", HTTPASM_TLS_GROUP_X25519, "X25519", "p256", 0, 0x1303,
+      "TLS_CHACHA20_POLY1305_SHA256", 0 },
+    /* the configuration's memory alone, as src/HttpAsm/tls.asm gives a connection's engine: the
+     * record size the HTTPS driver sends with (the cost of records cut to the flight's span) */
+    { "TLS_AES_128_GCM_SHA256, minimum memory", HTTPASM_TLS_GROUP_X25519, "X25519", "p256", 0, 0x1301,
+      "TLS_AES_128_GCM_SHA256", 1 },
+};
+
+/* tls_dir: BENCH_TLS_DIR, or NULL. */
+static const char *tls_dir;
+
+/* read_file: a whole file into a malloc'd buffer (NUL-terminated past its length). Returns it and
+ * its length in *length; NULL when it does not read. */
+static uint8_t *read_file(const char *path, size_t *length)
+{
+    FILE *f = fopen(path, "rb");
+    if (f == NULL)
+        return NULL;
+    uint8_t *data = NULL;
+    size_t n = 0, capacity = 0;
+    for (;;) {
+        if (n + 1 >= capacity) {
+            capacity = capacity == 0 ? 8192 : capacity * 2;
+            uint8_t *grown = realloc(data, capacity);
+            if (grown == NULL) {
+                free(data);
+                fclose(f);
+                return NULL;
+            }
+            data = grown;
+        }
+        size_t got = fread(data + n, 1, capacity - n - 1, f);
+        if (got == 0)
+            break;
+        n += got;
+    }
+    fclose(f);
+    data[n] = 0;
+    *length = n;
+    return data;
+}
+
+/* ---- HttpAsm: a client and a server of one build, through memory. */
+
+/* ours_state: one build's two engines for one case, made by its own functions (bench_state:
+ * the layouts are that build's), kept across batches. The connections and the key want 64-octet
+ * alignment (their record keys): they are allocated apart. */
+typedef struct ours_state {
+    const tls_config *config;
+    httpasm_private_key *key;
+    httpasm_tls13_server_config server;
+    httpasm_tls13_client_config client;
+    httpasm_tls13_ticket_keys tickets;
+    uint8_t *certificate_buffer;
+    httpasm_tls13_connection *s, *c;
+    uint8_t *s_memory, *c_memory;
+    uint8_t session[4096];
+    size_t session_length;
+    uint8_t *wire;                          /* a flight's records, opened in place */
+    size_t wire_capacity;
+    int connected;                          /* records cases: the connection made */
+} ours_state;
+
+/* The case being prepared (ours_init's input: bench_state's init takes no case). */
+static const tls_config *ours_pending;
+
+/* pump: everything `from` queued, received by `to` record by record. Returns 0, or -1 when a
+ * record failed or did not come whole.
+ *   b  the build; s  the state (its wire buffer); from, to  the two connections;
+ *   connected  set to 1 when `to` reports CONNECTED; tickets  += the TICKET events' tickets
+ *   (a client's), may be NULL. */
+static int pump(const bench_build *b, ours_state *s, httpasm_tls13_connection *from, httpasm_tls13_connection *to,
+                int *connected, int *tickets)
+{
+    const uint8_t *out;
+    size_t n, have = 0;
+    while ((n = b->api.httpasm_tls13_output(from, &out)) > 0) {
+        if (have + n > s->wire_capacity)
+            return -1;
+        memcpy(s->wire + have, out, n);
+        have += n;
+        b->api.httpasm_tls13_output_done(from, n);
+    }
+    size_t at = 0;
+    while (at < have) {
+        httpasm_tls13_event e;
+        int64_t k = b->api.httpasm_tls13_receive(to, s->wire + at, have - at, &e);
+        if (k <= 0)
+            return -1;                      /* (0: a record cut short - never, the flight is whole) */
+        at += (size_t)k;
+        if (e.kind == HTTPASM_TLS_EVENT_CONNECTED && connected != NULL)
+            *connected = 1;
+        if (e.kind == HTTPASM_TLS_EVENT_TICKET && tickets != NULL)
+            *tickets += (int)e.length;
+        if (e.kind == HTTPASM_TLS_EVENT_TICKET && s->config->resume && s->session_length == 0) {
+            int64_t m = b->api.httpasm_tls13_session_save(to, 0, s->session, sizeof s->session);
+            if (m > 0)
+                s->session_length = (size_t)m;
+        }
+    }
+    return 0;
+}
+
+/* ours_handshake: one whole handshake of the state's two engines (both started, the flights
+ * pumped until both report CONNECTED, the tickets taken by the client); the connections kept
+ * when `keep` (a records case's), else wiped. Returns 0, or -1 when it failed.
+ *   resume  offer the state's session (it must hold one). */
+static int ours_handshake(const bench_build *b, ours_state *s, int resume, int keep)
+{
+    if (b->api.httpasm_tls13_server_init(s->s, &s->server, s->s_memory, s->server.memory + (s->config->minimum ? 0 : TLS_OUTPUT_ROOM)) != 0)
+        return -1;
+    httpasm_tls13_client_options options;
+    memset(&options, 0, sizeof options);
+    options.server_name = "localhost";
+    options.server_name_length = 9;
+    if (resume) {
+        options.session = s->session;
+        options.session_length = s->session_length;
+    }
+    if (b->api.httpasm_tls13_client_init(s->c, &s->client, s->c_memory, s->client.memory + (s->config->minimum ? 0 : TLS_OUTPUT_ROOM), &options) != 0) {
+        b->api.httpasm_tls13_wipe(s->s);
+        return -1;
+    }
+    int s_done = 0, c_done = 0, tickets = 0, failed = 0;
+    for (int round = 0; round < 6 && !(s_done && c_done && tickets > 0) && !failed; round++) {
+        failed = pump(b, s, s->c, s->s, &s_done, NULL) != 0 || pump(b, s, s->s, s->c, &c_done, &tickets) != 0;
+    }
+    if (!keep || failed) {
+        b->api.httpasm_tls13_wipe(s->s);
+        b->api.httpasm_tls13_wipe(s->c);
+    }
+    return failed || !s_done || !c_done ? -1 : 0;
+}
+
+/* ours_init: a bench_state_init - the build's key, chain, configurations and ticket key for
+ * ours_pending's case, the connections' memory, and for a resumption the session one full
+ * handshake leaves. Returns 0, or -1 when the build refuses any of it (the case then has no
+ * row for this build). */
+static int ours_init(const bench_build *b, void *memory, size_t size)
+{
+    (void)size;
+    ours_state *s = memory;
+    s->config = ours_pending;
+    char path[512];
+    size_t key_length, chain_length;
+    snprintf(path, sizeof path, "%s/%s.key", tls_dir, s->config->key);
+    uint8_t *key_text = read_file(path, &key_length);
+    snprintf(path, sizeof path, "%s/%s.crt", tls_dir, s->config->key);
+    uint8_t *chain_text = read_file(path, &chain_length);
+    s->key = aligned_alloc(64, (sizeof *s->key + 63) / 64 * 64);
+    if (key_text == NULL || chain_text == NULL || s->key == NULL || b->api.httpasm_private_key_load(s->key, key_text, key_length) <= 0)
+        return -1;
+    const uint8_t *certificates[4];
+    size_t lengths[4], count = 0, capacity = 0;
+    b->api.httpasm_pem_certificates(chain_text, chain_length, NULL, &capacity, NULL, NULL, &count);
+    uint8_t *der = malloc(capacity == 0 ? 1 : capacity);
+    count = 4;
+    if (der == NULL || b->api.httpasm_pem_certificates(chain_text, chain_length, der, &capacity, certificates, lengths, &count) != 0)
+        return -1;
+    /* the server: the case's group and suite alone (so both libraries negotiate the same),
+     * two tickets after a full handshake as OpenSSL sends */
+    uint8_t name[16], secret[32];
+    if (b->api.httpasm_tls_random(NULL, name, sizeof name) != 0 || b->api.httpasm_tls_random(NULL, secret, sizeof secret) != 0
+        || b->api.httpasm_tls13_ticket_keys_add(&s->tickets, name, secret) != 0)
+        return -1;
+    s->server.key = s->key;
+    s->server.random = b->api.httpasm_tls_random;
+    s->server.time = b->api.httpasm_tls_time;
+    s->server.groups[0] = s->config->group;
+    s->server.group_count = 1;
+    s->server.suites[0] = s->config->suite;
+    s->server.suite_count = 1;
+    s->server.tickets = 2;
+    s->server.ticket_keys = &s->tickets;
+    int r = b->api.httpasm_tls13_server_config_init(&s->server, certificates, lengths, count, NULL, 0);
+    if (r == -3) {
+        s->certificate_buffer = malloc(s->server.certificate_length);
+        r = s->certificate_buffer == NULL ? -1
+                                          : b->api.httpasm_tls13_server_config_init(&s->server, certificates, lengths, count,
+                                                                                     s->certificate_buffer,
+                                                                                     s->server.certificate_length);
+    }
+    if (r != 0)
+        return -1;
+    /* the client: the same group (its one share) and suite, a clock for its sessions */
+    s->client.random = b->api.httpasm_tls_random;
+    s->client.time = b->api.httpasm_tls_time;
+    s->client.groups[0] = s->config->group;
+    s->client.group_count = 1;
+    s->client.share_count = 1;
+    s->client.suites[0] = s->config->suite;
+    s->client.suite_count = 1;
+    if (b->api.httpasm_tls13_client_config_init(&s->client, NULL, NULL, 0, NULL, 0) != 0)
+        return -1;
+    s->s = aligned_alloc(64, (sizeof *s->s + 63) / 64 * 64);
+    s->c = aligned_alloc(64, (sizeof *s->c + 63) / 64 * 64);
+    s->s_memory = malloc(s->server.memory + TLS_OUTPUT_ROOM);
+    s->c_memory = malloc(s->client.memory + TLS_OUTPUT_ROOM);
+    s->wire_capacity = 256 * 1024;
+    s->wire = malloc(s->wire_capacity);
+    if (s->s == NULL || s->c == NULL || s->s_memory == NULL || s->c_memory == NULL || s->wire == NULL)
+        return -1;
+    memset(s->s, 0, sizeof *s->s);
+    memset(s->c, 0, sizeof *s->c);
+    /* a resumption's session: one full handshake's first ticket (pump saves it); then one
+     * resumption, kept to see that the session was taken (a full handshake would cost more and
+     * pass for one) */
+    if (s->config->resume) {
+        if (ours_handshake(b, s, 0, 0) != 0 || s->session_length == 0 || ours_handshake(b, s, 1, 1) != 0)
+            return -1;
+        int resumed = b->api.httpasm_tls13_resumed(s->c, NULL);
+        b->api.httpasm_tls13_wipe(s->s);
+        b->api.httpasm_tls13_wipe(s->c);
+        if (resumed <= 0) {
+            fprintf(stderr, "bench: tls: the build's client did not resume: the resumption case has no row for it\n");
+            return -1;
+        }
+    }
+    free(key_text);
+    free(chain_text);
+    return 0;
+}
+
+/* ours_state_of: the build's state for a case (made on the first call). Returns it, or NULL. */
+static ours_state *ours_state_of(const bench_build *b, const bench_case *c)
+{
+    ours_pending = c->state;
+    return bench_state(b, c, sizeof(ours_state), ours_init);
+}
+
+/* bench_tls_handshake: `calls` whole handshakes (bench_batch). */
+static void bench_tls_handshake(const bench_build *b, const bench_case *c, long calls)
+{
+    ours_state *s = ours_state_of(b, c);
+    if (s == NULL)
+        return;
+    size_t total = 0;
+    for (long i = 0; i < calls; i++)
+        total += (size_t)(ours_handshake(b, s, s->config->resume, 0) == 0);
+    bench_sink = total;
+}
+
+/* bench_tls_records: `calls` times, 64 KiB sealed by the server into 16 KiB records and opened by
+ * the client, on the state's connection (made by the first batch) (bench_batch). */
+static void bench_tls_records(const bench_build *b, const bench_case *c, long calls)
+{
+    ours_state *s = ours_state_of(b, c);
+    if (s == NULL)
+        return;
+    if (!s->connected) {
+        if (ours_handshake(b, s, 0, 1) != 0)
+            return;
+        s->connected = 1;
+    }
+    static uint8_t data[TLS_RECORD_OCTETS];
+    size_t total = 0;
+    for (long i = 0; i < calls; i++) {
+        size_t sent = 0;
+        while (sent < sizeof data) {
+            int64_t k = b->api.httpasm_tls13_send(s->s, data + sent, sizeof data - sent);
+            if (k < 0)
+                return;
+            sent += (size_t)k;
+            /* the output drained into the wire as it fills, then every record opened */
+            if (pump(b, s, s->s, s->c, NULL, NULL) != 0)
+                return;
+        }
+        total += sent;
+    }
+    bench_sink = total;
+}
+
+/* ---- OpenSSL's libssl, through dlopen. */
+
+/* The opaque types, as pointers; the functions this suite calls, found by name. */
+typedef struct ossl_ssl_ctx SSL_CTX;
+typedef struct ossl_ssl SSL;
+typedef struct ossl_bio BIO;
+typedef struct ossl_bio_method BIO_METHOD;
+typedef struct ossl_ssl_method SSL_METHOD;
+typedef struct ossl_ssl_session SSL_SESSION;
+
+static struct {
+    const SSL_METHOD *(*TLS_method)(void);
+    SSL_CTX *(*SSL_CTX_new)(const SSL_METHOD *);
+    long (*SSL_CTX_ctrl)(SSL_CTX *, int, long, void *);
+    int (*SSL_CTX_set_ciphersuites)(SSL_CTX *, const char *);
+    int (*SSL_CTX_use_certificate_chain_file)(SSL_CTX *, const char *);
+    int (*SSL_CTX_use_PrivateKey_file)(SSL_CTX *, const char *, int);
+    void (*SSL_CTX_set_verify)(SSL_CTX *, int, void *);
+    SSL *(*SSL_new)(SSL_CTX *);
+    void (*SSL_free)(SSL *);
+    void (*SSL_set_connect_state)(SSL *);
+    void (*SSL_set_accept_state)(SSL *);
+    void (*SSL_set_bio)(SSL *, BIO *, BIO *);
+    int (*SSL_do_handshake)(SSL *);
+    int (*SSL_read)(SSL *, void *, int);
+    int (*SSL_write)(SSL *, const void *, int);
+    int (*SSL_set_session)(SSL *, SSL_SESSION *);
+    SSL_SESSION *(*SSL_get1_session)(SSL *);
+    int (*SSL_session_reused)(const SSL *);
+    const BIO_METHOD *(*BIO_s_mem)(void);
+    BIO *(*BIO_new)(const BIO_METHOD *);
+    int (*BIO_up_ref)(BIO *);
+    const char *(*OpenSSL_version)(int);
+} ossl;
+
+/* OpenSSL's constants (ssl.h, tls1.h): SSL_CTX_ctrl's commands and their values. */
+#define OSSL_CTRL_SET_GROUPS_LIST 92
+#define OSSL_CTRL_SET_MIN_PROTO_VERSION 123
+#define OSSL_CTRL_SET_MAX_PROTO_VERSION 124
+#define OSSL_TLS1_3_VERSION 0x0304
+#define OSSL_FILETYPE_PEM 1
+#define OSSL_VERIFY_NONE 0
+
+/* The rival's row name ("OpenSSL 3.0.13"). */
+static char ossl_name[64];
+
+/* ossl_load: libssl.so.3 and every function above, once. Returns 0, or -1 (the reason on stderr)
+ * when the machine has no OpenSSL 3: the cases then run without this rival. */
+static int ossl_load(void)
+{
+    static int state;                       /* 0 not tried, 1 loaded, -1 absent */
+    if (state != 0)
+        return state > 0 ? 0 : -1;
+    state = -1;
+    void *ssl = dlopen("libssl.so.3", RTLD_NOW | RTLD_LOCAL);
+    void *crypto = dlopen("libcrypto.so.3", RTLD_NOW | RTLD_LOCAL);
+    if (ssl == NULL || crypto == NULL) {
+        fprintf(stderr, "bench: tls: no libssl.so.3 (%s): the cases run without OpenSSL\n", dlerror());
+        return -1;
+    }
+#define OSSL_FIND(lib, name)                                                                 \
+    if ((*(void **)&ossl.name = dlsym(lib, #name)) == NULL) {                                \
+        fprintf(stderr, "bench: tls: libssl.so.3 lacks %s: the cases run without OpenSSL\n", #name); \
+        return -1;                                                                           \
+    }
+    OSSL_FIND(ssl, TLS_method)
+    OSSL_FIND(ssl, SSL_CTX_new)
+    OSSL_FIND(ssl, SSL_CTX_ctrl)
+    OSSL_FIND(ssl, SSL_CTX_set_ciphersuites)
+    OSSL_FIND(ssl, SSL_CTX_use_certificate_chain_file)
+    OSSL_FIND(ssl, SSL_CTX_use_PrivateKey_file)
+    OSSL_FIND(ssl, SSL_CTX_set_verify)
+    OSSL_FIND(ssl, SSL_new)
+    OSSL_FIND(ssl, SSL_free)
+    OSSL_FIND(ssl, SSL_set_connect_state)
+    OSSL_FIND(ssl, SSL_set_accept_state)
+    OSSL_FIND(ssl, SSL_set_bio)
+    OSSL_FIND(ssl, SSL_do_handshake)
+    OSSL_FIND(ssl, SSL_read)
+    OSSL_FIND(ssl, SSL_write)
+    OSSL_FIND(ssl, SSL_set_session)
+    OSSL_FIND(ssl, SSL_get1_session)
+    OSSL_FIND(ssl, SSL_session_reused)
+    OSSL_FIND(crypto, BIO_s_mem)
+    OSSL_FIND(crypto, BIO_new)
+    OSSL_FIND(crypto, BIO_up_ref)
+    OSSL_FIND(crypto, OpenSSL_version)
+#undef OSSL_FIND
+    /* "OpenSSL 3.0.13 30 Jan 2024": the name and version, the date left out */
+    snprintf(ossl_name, sizeof ossl_name, "%s", ossl.OpenSSL_version(0));
+    char *space = strchr(ossl_name, ' ');
+    if (space != NULL && (space = strchr(space + 1, ' ')) != NULL)
+        *space = '\0';
+    state = 1;
+    return 0;
+}
+
+/* ossl_state: one case's two contexts (made once, its session for a resumption), and for a
+ * records case the connected pair and the BIOs between them. */
+typedef struct ossl_state {
+    SSL_CTX *server, *client;
+    SSL_SESSION *session;
+    SSL *s, *c;
+    int connected;
+    int refused;                        /* 1: OpenSSL could not run the case (said once) */
+} ossl_state;
+
+/* ossl_states: the rival's state per case (indexed by the case's config), made on first use. */
+static ossl_state ossl_states[8];
+
+/* ossl_pair: a server and a client SSL joined by two memory BIOs (each SSL owns a reference to
+ * both: SSL_free frees them), the client given `session` when not NULL. Returns 0, or -1. */
+static int ossl_pair(ossl_state *o, SSL **s, SSL **c, SSL_SESSION *session)
+{
+    *s = ossl.SSL_new(o->server);
+    *c = ossl.SSL_new(o->client);
+    BIO *to_server = ossl.BIO_new(ossl.BIO_s_mem());
+    BIO *to_client = ossl.BIO_new(ossl.BIO_s_mem());
+    if (*s == NULL || *c == NULL || to_server == NULL || to_client == NULL)
+        return -1;
+    ossl.BIO_up_ref(to_server);
+    ossl.BIO_up_ref(to_client);
+    ossl.SSL_set_bio(*s, to_server, to_client);    /* the server reads what the client wrote */
+    ossl.SSL_set_bio(*c, to_client, to_server);
+    ossl.SSL_set_accept_state(*s);
+    ossl.SSL_set_connect_state(*c);
+    if (session != NULL)
+        ossl.SSL_set_session(*c, session);
+    return 0;
+}
+
+/* ossl_handshake: a whole handshake of a joined pair, then the client's read that takes the
+ * server's tickets. Returns 0, or -1 when it did not complete. */
+static int ossl_handshake(SSL *s, SSL *c)
+{
+    int s_done = 0, c_done = 0;
+    for (int round = 0; round < 8 && !(s_done && c_done); round++) {
+        if (!c_done)
+            c_done = ossl.SSL_do_handshake(c) == 1;
+        if (!s_done)
+            s_done = ossl.SSL_do_handshake(s) == 1;
+    }
+    if (!(s_done && c_done))
+        return -1;
+    /* the tickets the server queued: a read takes them (and wants more: -1, nothing read) */
+    char byte;
+    (void)ossl.SSL_read(c, &byte, 1);
+    return 0;
+}
+
+/* ossl_state_of: the rival's state for a case (both contexts under its config; a resumption's
+ * session from one full handshake). Returns it, or NULL when OpenSSL cannot run the config (a
+ * group it lacks: the row is left out with a note). */
+static ossl_state *ossl_state_of(const bench_case *c)
+{
+    const tls_config *config = c->state;
+    /* the state's slot: the handshake configs first, then the records' */
+    size_t handshakes = sizeof handshake_configs / sizeof handshake_configs[0];
+    size_t index = config >= handshake_configs && config < handshake_configs + handshakes
+                       ? (size_t)(config - handshake_configs)
+                       : handshakes + (size_t)(config - record_configs);
+    ossl_state *o = &ossl_states[index];
+    if (o->server != NULL)
+        return o;
+    if (o->refused)
+        return NULL;                        /* (said once, at the first batch) */
+    o->refused = 1;                         /* until the state is whole below */
+    char cert[512], key[512];
+    snprintf(cert, sizeof cert, "%s/%s.crt", tls_dir, config->key);
+    snprintf(key, sizeof key, "%s/%s.key", tls_dir, config->key);
+    SSL_CTX *server = ossl.SSL_CTX_new(ossl.TLS_method());
+    SSL_CTX *client = ossl.SSL_CTX_new(ossl.TLS_method());
+    if (server == NULL || client == NULL)
+        return NULL;
+    SSL_CTX *both[2] = { server, client };
+    for (int i = 0; i < 2; i++) {
+        if (ossl.SSL_CTX_ctrl(both[i], OSSL_CTRL_SET_MIN_PROTO_VERSION, OSSL_TLS1_3_VERSION, NULL) != 1
+            || ossl.SSL_CTX_ctrl(both[i], OSSL_CTRL_SET_MAX_PROTO_VERSION, OSSL_TLS1_3_VERSION, NULL) != 1
+            || ossl.SSL_CTX_ctrl(both[i], OSSL_CTRL_SET_GROUPS_LIST, 0, (void *)config->ossl_group) != 1
+            || ossl.SSL_CTX_set_ciphersuites(both[i], config->ossl_suite) != 1) {
+            fprintf(stderr, "bench: tls: %s refuses %s or %s: its row is left out\n", ossl_name, config->ossl_group, config->ossl_suite);
+            return NULL;
+        }
+    }
+    if (ossl.SSL_CTX_use_certificate_chain_file(server, cert) != 1 || ossl.SSL_CTX_use_PrivateKey_file(server, key, OSSL_FILETYPE_PEM) != 1)
+        return NULL;
+    ossl.SSL_CTX_set_verify(client, OSSL_VERIFY_NONE, NULL);
+    o->server = server;
+    o->client = client;
+    if (config->resume) {
+        SSL *s, *c;
+        if (ossl_pair(o, &s, &c, NULL) != 0 || ossl_handshake(s, c) != 0)
+            return NULL;
+        o->session = ossl.SSL_get1_session(c);
+        ossl.SSL_free(s);
+        ossl.SSL_free(c);
+        if (o->session == NULL)
+            return NULL;
+    }
+    o->refused = 0;
+    return o;
+}
+
+/* ossl_handshakes: `calls` whole handshakes by OpenSSL (a bench_rival's batch). */
+static void ossl_handshakes(const bench_build *b, const bench_case *c, long calls)
+{
+    (void)b;
+    ossl_state *o = ossl_state_of(c);
+    if (o == NULL)
+        return;
+    size_t total = 0;
+    const tls_config *config = c->state;
+    for (long i = 0; i < calls; i++) {
+        SSL *s, *cl;
+        if (ossl_pair(o, &s, &cl, o->session) != 0)
+            return;
+        /* a resumption counts only when the session was taken (a full handshake would cost more
+         * and pass for one) */
+        total += (size_t)(ossl_handshake(s, cl) == 0 && (!config->resume || ossl.SSL_session_reused(cl) == 1));
+        ossl.SSL_free(s);
+        ossl.SSL_free(cl);
+    }
+    bench_sink = total;
+}
+
+/* ossl_records: `calls` times, 64 KiB written by OpenSSL's server (records of 16 KiB) and read by
+ * its client, on a pair joined once (a bench_rival's batch). */
+static void ossl_records(const bench_build *b, const bench_case *c, long calls)
+{
+    (void)b;
+    ossl_state *o = ossl_state_of(c);
+    if (o == NULL)
+        return;
+    if (!o->connected) {
+        if (ossl_pair(o, &o->s, &o->c, NULL) != 0 || ossl_handshake(o->s, o->c) != 0)
+            return;
+        o->connected = 1;
+    }
+    static uint8_t data[TLS_RECORD_OCTETS], back[TLS_RECORD_OCTETS];
+    size_t total = 0;
+    for (long i = 0; i < calls; i++) {
+        if (ossl.SSL_write(o->s, data, (int)sizeof data) != (int)sizeof data)
+            return;
+        size_t got = 0;
+        while (got < sizeof back) {
+            int k = ossl.SSL_read(o->c, back + got, (int)(sizeof back - got));
+            if (k <= 0)
+                return;
+            got += (size_t)k;
+        }
+        total += got;
+    }
+    bench_sink = total;
+}
+
+static bench_rival handshake_rivals[] = {
+    { ossl_name, ossl_handshakes },
+};
+
+static bench_rival record_rivals[] = {
+    { ossl_name, ossl_records },
+};
+
+/* bench_suite_tls: registers the suite's cases (bench.h): nothing, with the reason on stderr,
+ * without BENCH_TLS_DIR's keys; without OpenSSL, HttpAsm's rows alone. */
+void bench_suite_tls(void)
+{
+    tls_dir = getenv("BENCH_TLS_DIR");
+    if (tls_dir == NULL || tls_dir[0] == '\0') {
+        fprintf(stderr, "bench: tls: no BENCH_TLS_DIR (its p256 and rsa2048 keys and certificates): the suite is skipped\n");
+        return;
+    }
+    int rival = ossl_load() == 0;
+    /* each case's rival probed now (its contexts made: ossl_state_of): an OpenSSL that cannot run
+       the case - 3.0 has no X25519MLKEM768 - leaves the row out, instead of timing a batch that
+       returns at once (which read as a rival millions of times faster) */
+    for (size_t i = 0; i < sizeof handshake_configs / sizeof handshake_configs[0]; i++) {
+        bench_case c = { "tls", "handshake", handshake_configs[i].label, NULL, 0, 0, (void *)&handshake_configs[i],
+                         bench_tls_handshake, BENCH_TIERS_BEST_V1, NULL, 0 };
+        if (rival && ossl_state_of(&c) != NULL) {
+            c.rivals = handshake_rivals;
+            c.rival_count = 1;
+        }
+        bench_add(&c);
+    }
+    for (size_t i = 0; i < sizeof record_configs / sizeof record_configs[0]; i++) {
+        bench_case c = { "tls", "records", record_configs[i].label, NULL, 0, TLS_RECORD_OCTETS, (void *)&record_configs[i],
+                         bench_tls_records, BENCH_TIERS_BEST_V1, NULL, 0 };
+        if (rival && ossl_state_of(&c) != NULL) {
+            c.rivals = record_rivals;
+            c.rival_count = 1;
+        }
+        bench_add(&c);
+    }
+}

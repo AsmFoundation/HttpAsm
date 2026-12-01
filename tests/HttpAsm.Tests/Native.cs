@@ -1287,6 +1287,20 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_tls13_send")]
     internal static partial long Tls13Send(TlsConnection* connection, byte* data, nuint length);
 
+    /// <summary>int64_t httpasm_tls13_send_to(connection, data, length, out, capacity, written)
+    /// (M2 step 6g): send's records sealed into the caller's buffer, behind an empty output.</summary>
+    /// <param name="connection">The connection.</param>
+    /// <param name="data">Application data.</param>
+    /// <param name="length">Its octets.</param>
+    /// <param name="output">The caller's buffer.</param>
+    /// <param name="capacity">Its octets.</param>
+    /// <param name="written">Out: the records' octets written into it.</param>
+    /// <returns>The plaintext octets taken (0 when the output holds octets, a KeyUpdate went into
+    /// it, or nothing fits), or -1.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_tls13_send_to")]
+    internal static partial long Tls13SendTo(TlsConnection* connection, byte* data, nuint length, byte* output, nuint capacity,
+                                             nuint* written);
+
     /// <summary>int httpasm_tls13_close(connection).</summary>
     /// <param name="connection">The connection.</param>
     /// <returns>0, or -1.</returns>

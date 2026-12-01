@@ -9,13 +9,20 @@ This file is the single plan: the decisions, the architecture and the milestones
 decisions are made. Evidence (measurements, test reports) lives next to the code that produced
 it.
 
-**Status (2026-11-26):** in development. M1 is complete. Next, to full completion (section 7):
-phase H, which hardens and accelerates M1's code, then M2 (crypto and TLS 1.3) and M3 (TLS 1.2
-and certificates). Working on Linux x64:
+**Status (2026-12-01):** in development. M1 is complete, and so are phase H (M1's code hardened
+and accelerated) and M2 (crypto and TLS 1.3: the engine both ways, HTTPS on both backends, and
+its proof - the registry gate, RFC 8448's traces, BoGo, tlsfuzzer, interop, the fuzzing
+campaign, the benchmarks against OpenSSL, nginx and h2o; section 7). Next, to full completion:
+M3 (TLS 1.2 and certificates). Working on Linux x64:
 - the server: HTTP/1.1 and HTTP/2 (h2c with prior knowledge, h2spec 146/146) on one port,
   per-core workers on epoll (io_uring on request; epoll measured as cheap or cheaper),
   handlers that answer at once or later from any thread;
 - the client: one blocking HTTP/1.1 connection;
+- TLS 1.3 (M2) on our own cryptography: the engine as server and client (sans-I/O: the
+  caller's memory, random source and clock), HTTPS in the server on both backends and in the
+  client, resumption and 0-RTT, post-handshake authentication, ECH, certificate compression,
+  delegated credentials, the post-quantum hybrid groups; whether a certificate is to be trusted
+  is the caller's until M3;
 - the codecs: HTTP/1.1 both ways, chunked bodies, HPACK, HTTP/2's request rules;
 - `specs/` with the requirement registry and the tables generated from the RFC files;
 - the C ABI and the .NET tests that trace requirements, with M1's registry gate passing (every
@@ -3274,6 +3281,63 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
      (`tests/fuzz/seeds/tls_post/`: each record kind, KeyUpdates whole, split and not last,
      tickets, interleaving) and the campaign's corpora, merged (`tests/fuzz/run.sh merge`),
      are replayed by every test run (`tests/fuzz/replay.sh`).
+   - **6g, handshakes and throughput against OpenSSL** (done 2026-12-01). Single-threaded, on
+     this desktop (benchmarks/README.md has every row, its method and its controls). In
+     process (`benchmarks/bench.sh --suite tls`, new: the library's server and client through
+     memory beside OpenSSL's libssl through memory BIOs - the protocol's work alone; 41 paired
+     rounds, A/A controls within 0.5%), against the pinned OpenSSL 3.5.9 (built shared by the
+     new `benchmarks/openssl.sh`) and the machine's 3.0.13: a full handshake with X25519 and an
+     ECDSA P-256 key takes 191 us against 3.5.9's 577 (3.0x; 3.0.13's 756), with
+     X25519MLKEM768 227 against 732 (3.2x; 3.0 has no ML-KEM), with RSA-2048 707 against 1,213
+     (1.71x), a resumption 114 against 569 (5.0x); even v1, the constant-time baseline, beats
+     3.5.9 at every handshake but RSA's. 64 KiB of records each way take 19.1 us under
+     AES-128-GCM against 32.8 (1.72x), 21.7 under AES-256-GCM against 37.3 (1.72x), 76.5 under
+     ChaCha20-Poly1305 against 89.6 (1.17x). The AEAD opens got cases of their own beside the
+     seals (`rivals/*_open/*`): 1.86x OpenSSL at 16 KiB under AES-128-GCM, 1.16x under
+     ChaCha20-Poly1305. Whole servers over HTTPS (`benchmarks/tls.sh`, new: one worker each,
+     against nginx 1.24 and h2o 2.2.5 on OpenSSL 3.0.13, the server's CPU time per request, 5
+     rounds of 10 s): a full handshake costs the server 83 us of CPU against nginx's 294 and
+     h2o's 331 (3.6x nginx: 12,800 handshakes a second from one worker); a keep-alive HTTP/1.1
+     request 12.6 us against 20.5 (1.6x); an HTTP/2 request 1.81 against 6.88 and h2o's 2.12
+     (3.8x nginx, 1.17x h2o); a MiB of a 1 MiB answer 407 us against 776 and h2o's 586 (1.91x
+     nginx, 1.44x h2o: 2.58 GB for each second of the worker's CPU). What the measurement
+     found, each fixed and proven by its numbers:
+     - **The record opener's content-type scan.** The suite's first run had OpenSSL 1.84x
+       faster at records though the library's AEADs outrun OpenSSL's; timing one 16 KiB
+       record's layers apart put 10.2 of `httpasm_tls13_open`'s 11.7 us in the content-type
+       scan (5.4: the last non-zero octet), octet by octet with a cmov each to keep the
+       padding out of the timing. It is now 64 octets a step - SSE2's zero masks gathered,
+       bsr, cmov - and two YMM compares a step at v3, still steered by the record's length
+       alone (valgrind's constant-time check holds it to that): 0.3 us, the record opened in
+       1.91 (OpenSSL 2.84). `TlsRecordTests.FindsTheContentTypeAtEveryStepEdge` puts the type
+       at each 16- and 64-octet edge with paddings across them in all three suites, and
+       zeros-only plaintexts of every edge length (never the tag's octets taken for a type).
+     - **The HTTPS driver's bulk path: small records and 17 KiB sends.** A connection's engine
+       got the configuration's memory alone, whose output span is sized for the handshake's
+       flight (about 2.7 KiB), so every response went in records of that size, each copied into
+       tout and sent 17 KiB at a time. Measured apart (`tls.sh`'s new `LIB_B`, a baseline served
+       beside the tree in the same rounds; 5 rounds of 10 s, the server's CPU per MiB of a 1 MiB
+       answer): one record's room more for the engine alone (16 KiB a connection) was not
+       proven (ratios 0.991 to 1.037: the copy is cheap, the receiver's per-record work is not
+       the server's); a 64 KiB tout alone, 1.117 (every round, 1.105 to 1.151: a MiB in sixteen
+       sends instead of about sixty); both, 1.207 (1.195 to 1.255). Both, then, without making
+       every connection pay
+       64 KiB: the engine seals straight into the driver's buffer -
+       `httpasm_tls13_send_to`, new in the C ABI: send's records into the caller's buffer, only
+       behind an empty output (what it queued goes first; a KeyUpdate the call queues ends it),
+       whole records and no copy - and tout becomes a bulk buffer of four records
+       (`TLS_OUT_BULK`, `tls_bulk`) while an answer larger than 17 KiB waits, freed when it went
+       (`tls_unbulk`). Against the tree before it, in the same rounds: a MiB costs 407 us
+       against 505 - 1.267, every round between 1.151 and 1.283 - and nothing else moved
+       (h2 1.012 and h1 0.959 with rounds on both sides of 1, handshakes 1.043 with none
+       below; nine rounds of h1 alone then gave 1.056, 0.926 to 1.111: the five rounds' median
+       was that scenario's noise).
+       `TlsServerEdgeTests.SealsIntoTheCallersBuffer` (records as
+       large as the buffer, nothing written past them, nothing behind a queued KeyUpdate, an
+       owed KeyUpdate and AES-GCM's limit queued first), and
+       `HttpsWireTests.SealsLargeAnswersInWholeRecords` (a 1 MiB answer in at most 70 records,
+       most of them whole, then a small answer in one record: the bulk buffer freed between), on
+       both backends.
 
 **M3: TLS 1.2 + certificates**:
 1. *Documents:*

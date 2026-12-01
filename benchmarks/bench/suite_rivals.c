@@ -700,17 +700,45 @@ static void gcm_seal(const bench_build *b, const bench_case *c, long calls, size
 void bench_gcm128_seal(const bench_build *b, const bench_case *c, long calls) { gcm_seal(b, c, calls, 16); }
 void bench_gcm256_seal(const bench_build *b, const bench_case *c, long calls) { gcm_seal(b, c, calls, 32); }
 
+static uint8_t gcm_sealed[16384 + 64];      /* an open case's ciphertext, sealed before its loop */
+
+/* gcm_open: httpasm_aes_gcm_open of the case's message `calls` times under a key of key_length
+ * octets (the case's first octets): sealed once under one nonce, then verified and decrypted each
+ * call (bench.h's bench_gcm128_open). */
+static void gcm_open(const bench_build *b, const bench_case *c, long calls, size_t key_length)
+{
+    static httpasm_aes_gcm_key key;
+    uint8_t nonce[12] = { 0 }, tag[16];
+    static const uint8_t aad[5] = { 0x17, 0x03, 0x03, 0x40, 0x11 };
+    if (b->api.httpasm_aes_gcm_init(&key, c->data, key_length) != 0)
+        return;
+    b->api.httpasm_aes_gcm_seal(&key, nonce, aad, sizeof aad, c->data, c->length, gcm_sealed, tag);
+    int failed = 0;
+    for (long i = 0; i < calls; i++)
+        failed |= b->api.httpasm_aes_gcm_open(&key, nonce, aad, sizeof aad, gcm_sealed, c->length, tag, gcm_out);
+    bench_sink = (uint64_t)(failed != 0) + gcm_out[0];
+}
+
+/* bench_gcm128_open, bench_gcm256_open: gcm_open under AES-128 and AES-256 keys (bench.h). */
+void bench_gcm128_open(const bench_build *b, const bench_case *c, long calls) { gcm_open(b, c, calls, 16); }
+void bench_gcm256_open(const bench_build *b, const bench_case *c, long calls) { gcm_open(b, c, calls, 32); }
+
 /* OpenSSL's EVP AES-GCM as a TLS library drives it per record: the key set once per batch, then
  * per call a new IV (EVP_EncryptInit_ex with only the IV), the AAD, the text, the final, the tag. */
 typedef int (*openssl_final_fn)(void *ctx, unsigned char *out, int *out_length);
 typedef int (*openssl_ctrl_fn)(void *ctx, int type, int arg, void *ptr);
 static openssl_final_fn openssl_encrypt_final;
 static openssl_ctrl_fn openssl_cipher_ctrl;
+/* (M2 step 6g) the receiver's side: EVP_DecryptInit_ex, EVP_DecryptUpdate, EVP_DecryptFinal_ex,
+ * whose final verifies the tag set by EVP_CTRL_AEAD_SET_TAG */
+static openssl_init_fn openssl_decrypt_init;
+static openssl_update_fn openssl_decrypt_update;
+static openssl_final_fn openssl_decrypt_final;
 static const void *openssl_aes128_gcm;
 static const void *openssl_aes256_gcm;
 
-/* openssl_load_gcm: the GCM ciphers and functions beside openssl_load_aes's. Returns 0, or -1
- * (the GCM cases then run without this rival). */
+/* openssl_load_gcm: the GCM ciphers and functions beside openssl_load_aes's, the decryption's
+ * three among them. Returns 0, or -1 (the GCM cases then run without this rival). */
 static int openssl_load_gcm(void)
 {
     if (openssl_load_aes() != 0)
@@ -718,9 +746,13 @@ static int openssl_load_gcm(void)
     void *crypto = dlopen("libcrypto.so.3", RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD);
     openssl_encrypt_final = crypto ? (openssl_final_fn)dlsym(crypto, "EVP_EncryptFinal_ex") : NULL;
     openssl_cipher_ctrl = crypto ? (openssl_ctrl_fn)dlsym(crypto, "EVP_CIPHER_CTX_ctrl") : NULL;
+    openssl_decrypt_init = crypto ? (openssl_init_fn)dlsym(crypto, "EVP_DecryptInit_ex") : NULL;
+    openssl_decrypt_update = crypto ? (openssl_update_fn)dlsym(crypto, "EVP_DecryptUpdate") : NULL;
+    openssl_decrypt_final = crypto ? (openssl_final_fn)dlsym(crypto, "EVP_DecryptFinal_ex") : NULL;
     openssl_md_fn gcm128 = crypto ? (openssl_md_fn)dlsym(crypto, "EVP_aes_128_gcm") : NULL;
     openssl_md_fn gcm256 = crypto ? (openssl_md_fn)dlsym(crypto, "EVP_aes_256_gcm") : NULL;
-    if (openssl_encrypt_final == NULL || openssl_cipher_ctrl == NULL || gcm128 == NULL || gcm256 == NULL) {
+    if (openssl_encrypt_final == NULL || openssl_cipher_ctrl == NULL || openssl_decrypt_init == NULL || openssl_decrypt_update == NULL
+        || openssl_decrypt_final == NULL || gcm128 == NULL || gcm256 == NULL) {
         fprintf(stderr, "bench: rivals: libcrypto.so.3 lacks the EVP GCM functions\n");
         return -1;
     }
@@ -766,6 +798,50 @@ static bench_rival gcm256_rivals[] = {
     { openssl_name, openssl_gcm256_seal },
 };
 
+/* openssl_open: OpenSSL's open of the case's message under cipher, `calls` times, as a TLS
+ * library drives EVP per record it receives: the message sealed once by OpenSSL itself (one
+ * nonce, its tag), then per call the nonce (EVP_DecryptInit_ex with only the IV), the AAD, the
+ * text, the expected tag (EVP_CTRL_AEAD_SET_TAG) and the final that verifies it - the work of
+ * gcm_open and bench_chacha_open. Key: the case's first octets (16 or 32 by the cipher). */
+static void openssl_open(const bench_case *c, long calls, const void *cipher)
+{
+    void *e = openssl_ctx_new(), *d = openssl_ctx_new();
+    unsigned char nonce[12] = { 0 }, tag[16];
+    static const unsigned char aad[5] = { 0x17, 0x03, 0x03, 0x40, 0x11 };
+    int length = 0, failed = 0;
+    if (e == NULL || d == NULL || openssl_encrypt_init(e, cipher, NULL, c->data, nonce) != 1
+        || openssl_decrypt_init(d, cipher, NULL, c->data, NULL) != 1) {
+        openssl_ctx_free(e);
+        openssl_ctx_free(d);
+        return;
+    }
+    openssl_encrypt_update(e, NULL, &length, aad, (int)sizeof aad);
+    openssl_encrypt_update(e, gcm_sealed, &length, c->data, (int)c->length);
+    openssl_encrypt_final(e, gcm_sealed + length, &length);
+    openssl_cipher_ctrl(e, 0x10, 16, tag);                  /* EVP_CTRL_AEAD_GET_TAG */
+    for (long i = 0; i < calls; i++) {
+        openssl_decrypt_init(d, NULL, NULL, NULL, nonce);
+        openssl_decrypt_update(d, NULL, &length, aad, (int)sizeof aad);
+        openssl_decrypt_update(d, gcm_out, &length, gcm_sealed, (int)c->length);
+        openssl_cipher_ctrl(d, 0x11, 16, tag);              /* EVP_CTRL_AEAD_SET_TAG */
+        failed |= openssl_decrypt_final(d, gcm_out + length, &length) != 1;
+    }
+    openssl_ctx_free(e);
+    openssl_ctx_free(d);
+    bench_sink = (uint64_t)failed + gcm_out[0];
+}
+
+static void openssl_gcm128_open(const bench_build *b, const bench_case *c, long calls) { (void)b; openssl_open(c, calls, openssl_aes128_gcm); }
+static void openssl_gcm256_open(const bench_build *b, const bench_case *c, long calls) { (void)b; openssl_open(c, calls, openssl_aes256_gcm); }
+
+static bench_rival gcm128_open_rivals[] = {
+    { openssl_name, openssl_gcm128_open },
+};
+
+static bench_rival gcm256_open_rivals[] = {
+    { openssl_name, openssl_gcm256_open },
+};
+
 /* ---- ChaCha20-Poly1305: seals the size of TLS records, as AES-GCM's above. */
 
 /* bench_chacha_seal: httpasm_chacha20_poly1305_seal of the case's message `calls` times under
@@ -782,6 +858,20 @@ void bench_chacha_seal(const bench_build *b, const bench_case *c, long calls)
         b->api.httpasm_chacha20_poly1305_seal(c->data, nonce, aad, sizeof aad, c->data, c->length, gcm_out, tag);
     }
     bench_sink = tag[0] + gcm_out[0];
+}
+
+/* bench_chacha_open: httpasm_chacha20_poly1305_open of the case's message `calls` times under the
+ * case's first 32 octets as the key: sealed once under one nonce, then verified and decrypted each
+ * call (bench.h). */
+void bench_chacha_open(const bench_build *b, const bench_case *c, long calls)
+{
+    uint8_t nonce[12] = { 0 }, tag[16];
+    static const uint8_t aad[5] = { 0x17, 0x03, 0x03, 0x40, 0x11 };
+    b->api.httpasm_chacha20_poly1305_seal(c->data, nonce, aad, sizeof aad, c->data, c->length, gcm_sealed, tag);
+    int failed = 0;
+    for (long i = 0; i < calls; i++)
+        failed |= b->api.httpasm_chacha20_poly1305_open(c->data, nonce, aad, sizeof aad, gcm_sealed, c->length, tag, gcm_out);
+    bench_sink = (uint64_t)(failed != 0) + gcm_out[0];
 }
 
 static const void *openssl_chacha_poly;
@@ -833,6 +923,18 @@ static void openssl_chacha_seal(const bench_build *b, const bench_case *c, long 
 
 static bench_rival chacha_rivals[] = {
     { openssl_name, openssl_chacha_seal },
+};
+
+/* openssl_chacha_open: OpenSSL's open of the case's message, as openssl_open under
+ * EVP_chacha20_poly1305 (its 32-octet key the case's first octets, as bench_chacha_open's). */
+static void openssl_chacha_open(const bench_build *b, const bench_case *c, long calls)
+{
+    (void)b;
+    openssl_open(c, calls, openssl_chacha_poly);
+}
+
+static bench_rival chacha_open_rivals[] = {
+    { openssl_name, openssl_chacha_open },
 };
 
 /* ---- X25519: the ladder alone, and a key share's whole X25519 work. */
@@ -3191,10 +3293,20 @@ void bench_suite_rivals(void)
     for (size_t i = 1; i < sizeof sha_lengths / sizeof sha_lengths[0]; i++)
         add("aes_256_gcm_seal", sha_labels[i], sha, sha_lengths[i], bench_gcm256_seal, gcm ? gcm256_rivals : NULL,
             gcm ? sizeof gcm256_rivals / sizeof gcm256_rivals[0] : 0);
+    /* (M2 step 6g) the receiver's side: what every record a TLS connection takes costs */
+    for (size_t i = 0; i < sizeof sha_lengths / sizeof sha_lengths[0]; i++)
+        add("aes_128_gcm_open", sha_labels[i], sha, sha_lengths[i], bench_gcm128_open, gcm ? gcm128_open_rivals : NULL,
+            gcm ? sizeof gcm128_open_rivals / sizeof gcm128_open_rivals[0] : 0);
+    for (size_t i = 1; i < sizeof sha_lengths / sizeof sha_lengths[0]; i++)
+        add("aes_256_gcm_open", sha_labels[i], sha, sha_lengths[i], bench_gcm256_open, gcm ? gcm256_open_rivals : NULL,
+            gcm ? sizeof gcm256_open_rivals / sizeof gcm256_open_rivals[0] : 0);
     int chacha = openssl_load_chacha() == 0;
     for (size_t i = 0; i < sizeof sha_lengths / sizeof sha_lengths[0]; i++)
         add("chacha20_poly1305_seal", sha_labels[i], sha, sha_lengths[i], bench_chacha_seal, chacha ? chacha_rivals : NULL,
             chacha ? sizeof chacha_rivals / sizeof chacha_rivals[0] : 0);
+    for (size_t i = 0; i < sizeof sha_lengths / sizeof sha_lengths[0]; i++)
+        add("chacha20_poly1305_open", sha_labels[i], sha, sha_lengths[i], bench_chacha_open, chacha ? chacha_open_rivals : NULL,
+            chacha ? sizeof chacha_open_rivals / sizeof chacha_open_rivals[0] : 0);
     int x25519 = openssl_load_x25519() == 0;
     static const struct {
         const char *name, *input;
