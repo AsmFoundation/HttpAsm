@@ -458,27 +458,33 @@ peer_rustls() {
   local bin
   bin="$(rustls_build)" || { skip rustls "rustls's examples could not be built (cargo)"; return; }
   local log
+  # tlsclient-mio connects to the first address its host name resolves to, and "localhost" is
+  # ::1 first on GitHub's runners (WSL's is 127.0.0.1): httpasm-serve listens on IPv4 (the
+  # library has no IPv6 yet), so the address is given, not the name (curl, gnutls-cli and the
+  # browsers fall back to 127.0.0.1 by themselves). No SNI goes for an address (RFC 6066 3);
+  # --insecure: the certificate is not judged against it.
+  local host=127.0.0.1
   start_serve --cert "$pki/rsa.crt" --key "$pki/rsa.key" --alpn http/1.1
   log="$(logname rustls-client)"
-  timeout 20 "$bin/tlsclient-mio" --http --port "$serve_port" --protover 1.3 --insecure localhost > "$log" 2>&1
+  timeout 20 "$bin/tlsclient-mio" --http --port "$serve_port" --protover 1.3 --insecure "$host" > "$log" 2>&1
   page_has "rustls: tlsclient-mio to httpasm-serve" "over TLS 1.3" "$log"
   local s
   for s in TLS13_AES_128_GCM_SHA256:0x1301 TLS13_AES_256_GCM_SHA384:0x1302 TLS13_CHACHA20_POLY1305_SHA256:0x1303; do
     log="$(logname "rustls-client-${s%%:*}")"
-    timeout 20 "$bin/tlsclient-mio" --http --port "$serve_port" --protover 1.3 --suite "${s%%:*}" --insecure localhost > "$log" 2>&1
+    timeout 20 "$bin/tlsclient-mio" --http --port "$serve_port" --protover 1.3 --suite "${s%%:*}" --insecure "$host" > "$log" 2>&1
     page_has "rustls: tlsclient-mio suite ${s%%:*}" "suite ${s#*:}" "$log"
   done
   local k
   for k in X25519:0x001d secp256r1:0x0017 secp384r1:0x0018 X25519MLKEM768:0x11ec; do
     log="$(logname "rustls-client-${k%%:*}")"
-    timeout 20 "$bin/tlsclient-mio" --http --port "$serve_port" --protover 1.3 --key-exchange "${k%%:*}" --insecure localhost > "$log" 2>&1
+    timeout 20 "$bin/tlsclient-mio" --http --port "$serve_port" --protover 1.3 --key-exchange "${k%%:*}" --insecure "$host" > "$log" 2>&1
     page_has "rustls: tlsclient-mio key exchange ${k%%:*}" "group ${k#*:}" "$log"
   done
   stop_serve
   start_serve --cert "$pki/rsa.crt" --key "$pki/rsa.key" --alpn http/1.1 --client-auth require
   log="$(logname rustls-client-auth)"
   timeout 20 "$bin/tlsclient-mio" --http --port "$serve_port" --protover 1.3 --insecure --auth-key "$pki/client-ecdsa.key" \
-    --auth-certs "$pki/client-ecdsa.crt" localhost > "$log" 2>&1
+    --auth-certs "$pki/client-ecdsa.crt" "$host" > "$log" 2>&1
   page_has "rustls: tlsclient-mio authenticates (ECDSA client certificate)" "over TLS 1.3" "$log"
   stop_serve
   local port kind
