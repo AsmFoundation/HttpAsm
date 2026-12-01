@@ -859,6 +859,53 @@ public sealed unsafe class ZstdTests
     }
 
     /// <summary>
+    /// A chain link exactly 65,536 positions back ends the match search (zstd_encode.asm's
+    /// <c>and eax, 0xFFFF</c> / <c>jz .find_end</c> in <c>.find_link</c>) instead of standing for
+    /// a candidate. The chains keep a position as its low 16 bits + 1 (<c>.insert</c>), so a link
+    /// that old reads as offset 0 - the position itself, an offset the format has no value for,
+    /// while the position it was written for lies 48 KiB past the encoder's 16 KiB window. The
+    /// input puts "abc" at position 0 and again at 65,536 with zeros between: the zeros after the
+    /// first block go as one RLE block, whose positions are not linked, and the zeros the first
+    /// block does link fall in other buckets ("abc", "bc\0", "c\0\0" and "\0\0\0" hash to 1,008,
+    /// 84, 759 and 0: checked first, so a changed hash fails here rather than letting the test
+    /// pass with the buckets no longer apart), so at 65,536 the newest link in "abc"'s bucket is
+    /// position 0's. The random inputs (<see cref="Input"/>'s "mixed") reach such a link in some
+    /// processes only - a bucket no position hits for 49,152 octets, then hit again exactly 65,536
+    /// after its last - so without this input the coverage gate sees the edge in some runs and
+    /// not in others. The frame decompresses in zstd and in the library to the input, as three
+    /// blocks: the first compressed ("abc", a zero, then a match of offset 1 to its end), one RLE
+    /// block of the 49,152 zeros up to 65,536, and the 26 octets from 65,536 raw - no match taken
+    /// there, as none lies within the window.
+    /// </summary>
+    [Fact]
+    public void EndsTheSearchAtALinkWrappedToOffsetZero()
+    {
+        byte[] data = new byte[65_536 + 26];
+        "abc"u8.CopyTo(data);
+        "abcdefghijklmnopqrstuvwxyz"u8.CopyTo(data.AsSpan(65_536));
+        Assert.Equal(new[] { 1_008, 84, 759, 0 }, new byte[][] { [(byte)'a', (byte)'b', (byte)'c'], [(byte)'b', (byte)'c', 0], [(byte)'c', 0, 0], [0, 0, 0] }.Select(ChainHash));
+
+        byte[] frame = Compress(data);
+        Assert.Equal(data, SystemZstd.Decompress(frame));
+        Assert.Equal(data.Length, Decompress(frame, data.Length, out byte[] output));
+        Assert.Equal(data, output);
+        List<(int Type, int Size, int At)> blocks = Blocks(frame);
+        Assert.Equal(3, blocks.Count);
+        Assert.Equal(2, blocks[0].Type);
+        Assert.Equal((1, 49_152), (blocks[1].Type, blocks[1].Size));
+        Assert.Equal((0, 26), (blocks[2].Type, blocks[2].Size));
+    }
+
+    /// <summary>The encoder's chain hash (zstd_encode.asm's <c>.hash</c>): the 3 octets at a
+    /// position as a little-endian 24-bit value, times 0x9E3779B1 modulo 2^32, its top 12 bits.
+    /// Kept in step with the assembly by hand: a test that places its input's trigrams in chosen
+    /// buckets asserts them with this first, so a changed hash fails that assertion instead of
+    /// quietly moving the input off the path it was built for.</summary>
+    /// <param name="three">The 3 octets, in input order.</param>
+    /// <returns>Their bucket, 0-4,095.</returns>
+    private static int ChainHash(byte[] three) => (int)(((uint)(three[0] | three[1] << 8 | three[2] << 16) * 0x9E3779B1u) >> 20);
+
+    /// <summary>
     /// Literals whose minimum-redundancy code is deeper than the 11 bits RFC 8878 4.2.1 allows
     /// (Max_Number_of_Bits) are coded within them: 14 octet values counted as the Fibonacci
     /// numbers 1, 1, 2, ... 377 (986 literals, a code 13 deep before the limit), each one the
