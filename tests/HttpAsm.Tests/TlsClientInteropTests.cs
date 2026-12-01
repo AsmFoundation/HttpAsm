@@ -376,7 +376,9 @@ public sealed class TlsClientInteropTests
         /// or null.</param>
         /// <param name="openssl">The openssl binary: the PATH's (3.0 in the WSL image), or (4g)
         /// tests/interop/openssl/build.sh's 3.5.9 with certificate compression.</param>
-        /// <exception cref="TimeoutException">It did not start listening.</exception>
+        /// <exception cref="TimeoutException">It did not start listening: no ACCEPT within 20
+        /// seconds, an exit for another reason than a port taken, or five ports taken in a
+        /// row.</exception>
         public SServer(TlsInteropTests.Credential credential, string arguments, byte[]? trust = null, string openssl = "openssl")
         {
             directory = Directory.CreateTempSubdirectory("httpasm-sserver-").FullName;
@@ -390,30 +392,66 @@ public sealed class TlsClientInteropTests
                 anchor = "-CAfile ca.pem";
             }
 
-            using (var probe = new TcpListener(IPAddress.Loopback, 0))
+            // The port is probed free and then handed to s_server, and another process - the
+            // suite's parallel servers, a client's ephemeral port - can take it in between: s_server
+            // then fails its bind ("Address already in use") and exits at once (the coverage gate's
+            // run of 2026-12-01 met it). So the wait for each start ends when s_server accepts or
+            // exits, and a port found taken is replaced by a new one, five times at most; any other
+            // failure is reported with everything s_server printed.
+            for (int attempt = 1; ; attempt++)
             {
-                probe.Start();
-                Port = ((IPEndPoint)probe.LocalEndpoint).Port;
-                probe.Stop();
-            }
+                using (var probe = new TcpListener(IPAddress.Loopback, 0))
+                {
+                    probe.Start();
+                    Port = ((IPEndPoint)probe.LocalEndpoint).Port;
+                    probe.Stop();
+                }
 
-            var start = new ProcessStartInfo(openssl,
-                $"s_server -accept 127.0.0.1:{Port} -naccept 1 -tls1_3 -cert cert.der -certform DER -key key.pem {anchor} {arguments}")
-            {
-                WorkingDirectory = directory,
-                RedirectStandardInput = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-            };
-            process = Process.Start(start)!;
-            process.OutputDataReceived += (_, e) => Print(e.Data);
-            process.ErrorDataReceived += (_, e) => Print(e.Data);
-            process.BeginOutputReadLine();
-            process.BeginErrorReadLine();
-            if (!WaitFor("ACCEPT", 20))
-            {
-                throw new TimeoutException($"s_server did not accept: {Printed}");
+                var start = new ProcessStartInfo(openssl,
+                    $"s_server -accept 127.0.0.1:{Port} -naccept 1 -tls1_3 -cert cert.der -certform DER -key key.pem {anchor} {arguments}")
+                {
+                    WorkingDirectory = directory,
+                    RedirectStandardInput = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false,
+                };
+                process = Process.Start(start)!;
+                process.OutputDataReceived += (_, e) => Print(e.Data);
+                process.ErrorDataReceived += (_, e) => Print(e.Data);
+                process.BeginOutputReadLine();
+                process.BeginErrorReadLine();
+                SpinWait.SpinUntil(() => Printed.Contains("ACCEPT") || process.HasExited, TimeSpan.FromSeconds(20));
+                if (Printed.Contains("ACCEPT"))
+                {
+                    return;
+                }
+
+                if (process.HasExited)
+                {
+                    process.WaitForExit();          // (without a timeout: every printed line is in)
+                }
+
+                if (attempt == 5 || !process.HasExited || !Printed.Contains("Address already in use"))
+                {
+                    // A constructor that throws gets no Dispose: the process (it may still run, and
+                    // hold its port) and the credential's files go here.
+                    string log = Printed;
+                    if (!process.HasExited)
+                    {
+                        process.Kill();
+                    }
+
+                    process.Dispose();
+                    Directory.Delete(directory, recursive: true);
+                    throw new TimeoutException($"s_server did not accept: {log}");
+                }
+
+                process.Dispose();                  // the port was taken: a new one, a clean log
+                lock (printed)
+                {
+                    printed.Clear();
+                }
             }
         }
 

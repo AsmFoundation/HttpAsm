@@ -215,12 +215,17 @@ internal sealed class EngineTlsServer : IDisposable
     /// <summary>Starts listening and serving.</summary>
     /// <param name="make">Makes each connection's engine (a fresh server harness).</param>
     /// <param name="script">What the server does on each connection.</param>
+    /// <remarks>The accept loop gets a thread of its own (LongRunning), not one of the pool's: it
+    /// blocks in AcceptSocket and in the script's reads, and under the suite's parallel load a
+    /// starved pool once started it after a client's 300 ms timeout had passed
+    /// (TimesOutAnAnswerThatStops failed its connect in two of the coverage gate's six suite runs,
+    /// 2026-12-01). A dedicated thread starts at once, whatever the pool is doing.</remarks>
     public EngineTlsServer(Func<TlsServerHarness> make, Action<EngineTlsPeer> script)
     {
         listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         Port = ((IPEndPoint)listener.LocalEndpoint).Port;
-        loop = Task.Run(() =>
+        loop = Task.Factory.StartNew(() =>
         {
             while (true)
             {
@@ -244,7 +249,7 @@ internal sealed class EngineTlsServer : IDisposable
                     Errors.Enqueue(e);
                 }
             }
-        });
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
     }
 
     /// <summary>The port.</summary>
