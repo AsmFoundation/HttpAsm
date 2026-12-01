@@ -128,6 +128,12 @@ static _Atomic long other_allocations;
 static _Atomic int step;
 static const char *step_names[STEPS];
 
+/* notify_gone: the errno that ended a sweep child's supervisor loop (section 4; 0 while it
+ * runs, and in children without one). A supervisor gone leaves every later call of its system
+ * call waiting for an answer that never comes - the hung dump (hung_dump) names it, since the
+ * thread it would show is gone. */
+static _Atomic int notify_gone;
+
 /* SITES: the call sites one step's table holds. A step's other threads allocate from about a
  * dozen; a call no slot can take is not counted and the count run fails (sites_full). */
 #define SITES 48
@@ -1025,11 +1031,15 @@ static void dump_file(char *line, size_t *used, size_t room, const char *path)
 
 /* hung_dump: a child's SIGALRM handler (spawn): its 20 s are up, and before the alarm's default
  * action ends it - judge's "hung (20 s)" - it writes where it was to stderr: the scenario's step,
- * then for each of its threads (/proc/self/task) the thread's name (comm), the system call it
- * waits in (syscall: the number and the arguments, "running" when none) and the kernel function
- * it sleeps in (wchan). So a hang a CI runner meets and a desktop does not still names its place
- * (M2 step 6: two sweep runs hung on the CI alone). Async-signal-safe: open, read, write, close,
- * getdents64, signal and raise alone - no stdio, no allocation.
+ * the errno a sweep's supervisor ended on when it did (notify_gone), then for each of its
+ * threads (/proc/self/task) the thread's name (comm), the system call it waits in (syscall: the
+ * number and the arguments, "running" when none) and the kernel function it sleeps in (wchan).
+ * So a hang a CI runner meets and a desktop does not still names its place (M2 step 6: two
+ * sweep runs hung on the CI alone - their dumps showed the supervisor missing). Footgun: the
+ * thread the handler runs on (the alarm's, usually the scenario's) shows the handler's own
+ * read of a /proc file (syscall 0, 255 octets, wchan 0), not the call it was interrupted in.
+ * Async-signal-safe: open, read, write, close, getdents64, signal and raise alone - no stdio,
+ * no allocation.
  *   sig  SIGALRM. */
 static void hung_dump(int sig)
 {
@@ -1040,6 +1050,20 @@ static void hung_dump(int sig)
     dump_put(line, &used, sizeof line, at >= 0 && at < STEPS && step_names[at] != NULL ? step_names[at] : "?");
     dump_put(line, &used, sizeof line, "\n");
     (void)!write(STDERR_FILENO, line, used);
+    int gone = atomic_load(&notify_gone);
+    if (gone != 0) {
+        /* the sweep's supervisor ended: its system call's callers wait for it forever */
+        char digits[16];
+        size_t n = 0;
+        for (unsigned v = (unsigned)gone; n == 0 || v != 0; v /= 10)
+            digits[n++] = (char)('0' + v % 10);
+        used = 0;
+        dump_put(line, &used, sizeof line, "faults:   the supervisor ended on errno ");
+        while (n > 0 && used + 1 < sizeof line)
+            line[used++] = digits[--n];
+        dump_put(line, &used, sizeof line, "\n");
+        (void)!write(STDERR_FILENO, line, used);
+    }
     int dir = open("/proc/self/task", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dir >= 0) {
         _Alignas(8) char entries[4096];
@@ -1468,8 +1492,16 @@ static void *supervise(void *unused)
     for (;;) {
         memset(request, 0, sizes.seccomp_notif);    /* RECV requires a zeroed record */
         if (ioctl(fd, SECCOMP_IOCTL_NOTIF_RECV, request) != 0) {
-            if (errno == EINTR)
+            /* ENOENT: the notification that woke us was withdrawn before we took it - its
+             * caller's wait was interrupted (a signal, or io_uring's task work, which wakes a
+             * thread's interruptible sleeps as a signal does) and its call restarts as a new
+             * notification (seccomp_unotify(2)). Ending here on it left that new one, and every
+             * later call, unanswered for good: the hangs the step 5 and 6a CI runs met in
+             * "recvfrom EINTR (HTTPS first, io_uring)", even in its counting run, each dump
+             * listing no supervisor thread (2026-12-01). */
+            if (errno == EINTR || errno == ENOENT)
                 continue;
+            atomic_store(&notify_gone, errno);
             return NULL;                            /* the listener is gone: the process ends */
         }
         long k = atomic_fetch_add(&notify_calls, 1) + 1;
