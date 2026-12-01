@@ -2,7 +2,7 @@
 ; generated/ldapprep.inc - written by specs/ldapprep.cs from Unicode 3.2's UnicodeData and
 ; CompositionExclusions, RFC 3454's tables A.1, B.2, C.3, C.4, C.5, C.8 and RFC 4518 2.2's
 ; lists (all pinned in specs/documents.json). Do not edit: run the generator. Its header
-; describes each table; asn1/names.asm reads them.
+; describes each table; asn1/x500.asm reads them.
 ; =============================================================================
 LDP_SHIFT       equ 5
 LDP_MAP_SHIFT   equ 5
