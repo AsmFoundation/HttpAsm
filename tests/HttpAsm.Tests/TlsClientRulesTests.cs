@@ -90,6 +90,12 @@ public sealed class TlsClientRulesTests
         // the ServerHello (4.2.3, 4.3.1, 4.3.8)
         ("legacy_version 0x0302", s => s.LegacyVersion = 0x0302, 70),
         ("no supported_versions (TLS 1.2)", s => s.SupportedVersion = null, 70),
+        // (M2 step 6c, RFC 9846 E.1) an older version's hello as such a server sends it: the
+        // version is judged before the TLS 1.3 rules, which refuse its extensions or its missing
+        // block with other alerts (BoGo's MinimumVersion-Client tests met decode_error)
+        ("a TLS 1.2 ServerHello: renegotiation_info and ec_point_formats, no supported_versions", s =>
+            { s.SupportedVersion = null; s.HelloExtra.Add((0xFF01, [0])); s.HelloExtra.Add((11, [1, 0])); }, 70),
+        ("a TLS 1.0 ServerHello without an extensions block", s => { s.LegacyVersion = 0x0301; s.OmitHelloExtensions = true; }, 70),
         ("supported_versions 0x0303", s => s.SupportedVersion = 0x0303, 47),
         ("supported_versions a draft's 0x7F1C", s => s.SupportedVersion = 0x7F1C, 47),
         ("the session id cut", s => s.SessionIdEcho = id => id[..31], 47),
@@ -165,11 +171,15 @@ public sealed class TlsClientRulesTests
 
     /// <summary>
     /// Each rule broken gets its alert: the client fails with it, and sends it (the server's
-    /// script sees it, plaintext before the ServerHello's keys, sealed after).
+    /// script sees it, plaintext before the ServerHello's keys, sealed under our handshake key
+    /// after: A.1's SHOULD). The client's one change_cipher_spec goes before its first protected
+    /// record, an alert's too (M2 step 6c, Appendix E.4: BoGo's runner, a compatibility-mode
+    /// server, took a protected alert without one for a bad change_cipher_spec), and never twice.
     /// </summary>
     /// <param name="name">The rule (its knob and alert in <see cref="Rules"/>).</param>
     [Theory]
     [MemberData(nameof(Refusals))]
+    [Requirement("RFC9846-E.1-3", "RFC9846-A.1-2")]
     [Requirement("RFC9846-4.2.3-4.2.1#2", "RFC9846-4.2.3-4.6.1", "RFC9846-4.2.3-4.8.1", "RFC9846-4.2.3-4.10.1#2",
         "RFC9846-4.2.4-3#1", "RFC9846-4.2.4-3#2", "RFC9846-4.2.4-3#3", "RFC9846-4.2.4-6#1", "RFC9846-4.2.4-6#3",
         "RFC9846-4.3.1-6#1", "RFC9846-4.3.1-6#4", "RFC9846-4.3.8-15#1", "RFC9846-4.3.8-15#2", "RFC9846-4.3.8-19#3",
@@ -187,6 +197,13 @@ public sealed class TlsClientRulesTests
         Assert.Equal(alert, run.Alert);
         Assert.Contains((byte)alert, run.Server.Alerts);
         Assert.Equal(-1, run.Client.Progress());
+        List<byte> taken = run.Server.Taken;
+        Assert.True(taken.Count(t => t == 20) <= 1, $"{name}: change_cipher_spec twice ({string.Join(", ", taken)})");
+        if (taken.Contains(23))
+        {
+            int ccs = taken.IndexOf(20);
+            Assert.True(ccs >= 0 && ccs < taken.IndexOf(23), $"{name}: a protected record before our change_cipher_spec ({string.Join(", ", taken)})");
+        }
     }
 
     /// <summary>

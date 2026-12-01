@@ -29,7 +29,9 @@
 ;
 ; What we hold the server to:
 ;   - the ServerHello (4.2.3, 4.3.1, 4.3.8): supported_versions present (else protocol_version:
-;     TLS 1.2 and older are M3's) and 0x0304 (illegal_parameter), checked first (4.3.1-6#1);
+;     TLS 1.2 and older are M3's - found by a loose walk before any other rule, so an older
+;     version's hello meets E.1's protocol_version whatever else it holds) and 0x0304
+;     (illegal_parameter), checked first (4.3.1-6#1);
 ;     legacy_version 0x0303 (protocol_version, 4.2.3-4.2.1#2); our legacy_session_id echoed, a
 ;     suite we offered (illegal_parameter); supported_versions and key_share and nothing else
 ;     (unsupported_extension: nothing we did not offer; key_share missing: missing_extension);
@@ -1459,6 +1461,45 @@ ha_tls_client_message:
     cmp     eax, HTTPASM_TLS_SERVER_HELLO
     jne     .unexpected
 
+    ; ---- the version the server chose, before the hello's TLS 1.3 rules (M2 step 6c): Appendix
+    ; E.1, "If the version chosen by the server is not supported by the client ... the client
+    ; MUST abort the handshake with a "protocol_version" alert" - and a TLS 1.2 or older
+    ; ServerHello carries what those rules refuse with other alerts first (no extensions block,
+    ; renegotiation_info, ec_point_formats: BoGo's MinimumVersion-Client tests met decode_error).
+    ; Its extensions walked loosely: none, or no supported_versions among them, is an older
+    ; version's hello; a body that does not walk is left to the rules (their decode_error)
+    lea     rsi, [r12 + 4]                  ; the body
+    lea     rcx, [r13 - 4]                  ; its octets
+    cmp     rcx, 35                         ; legacy_version, random, the session id's length
+    jb      .sh_rules
+    movzx   edx, byte [rsi + 34]
+    add     edx, 35 + 3                     ; past the session id, the suite, the compression
+    cmp     rdx, rcx
+    ja      .sh_rules                       ; cut short
+    je      .protocol_version               ; no extensions at all: TLS 1.2 or older chose
+    lea     rax, [rdx + 2]
+    cmp     rax, rcx
+    ja      .sh_rules
+    movzx   eax, word [rsi + rdx]
+    rol     ax, 8                           ; the extensions' octets
+    add     rdx, 2
+    lea     rdi, [rdx + rax]
+    cmp     rdi, rcx
+    jne     .sh_rules                       ; not the rest of the body
+.sh_walk:
+    cmp     rdx, rcx
+    je      .protocol_version               ; walked them all: no supported_versions
+    lea     rax, [rdx + 4]
+    cmp     rax, rcx
+    ja      .sh_rules
+    cmp     word [rsi + rdx], 0x2B00        ; supported_versions (00 2b): the rules judge it
+    je      .sh_rules
+    movzx   eax, word [rsi + rdx + 2]
+    rol     ax, 8                           ; this extension's octets
+    lea     rdx, [rdx + rax + 4]
+    cmp     rdx, rcx
+    jbe     .sh_walk                        ; (past the end: the rules' decode_error)
+.sh_rules:
     ; ---- the ServerHello or the HelloRetryRequest: its own rules (tls/messages.asm), then
     ; supported_versions first (4.3.1-6#1)
     lea     rdi, [rbp + CL_HELLO]

@@ -143,7 +143,7 @@ public sealed unsafe class TlsServerTests
     /// <param name="iv">The write IV.</param>
     /// <param name="sequence">The record's sequence number.</param>
     /// <returns>TLSInnerPlaintext.</returns>
-    private static byte[] OpenGcm(byte[] record, byte[] key, byte[] iv, ulong sequence)
+    internal static byte[] OpenGcm(byte[] record, byte[] key, byte[] iv, ulong sequence)
     {
         byte[] nonce = (byte[])iv.Clone();
         for (int i = 0; i < 8; i++)
@@ -167,7 +167,7 @@ public sealed unsafe class TlsServerTests
     /// <param name="iv">The write IV.</param>
     /// <param name="sequence">The record's sequence number.</param>
     /// <returns>The record: application_data, 0x0303, its length, the ciphertext and its tag.</returns>
-    private static byte[] SealGcm(byte[] inner, byte[] key, byte[] iv, ulong sequence)
+    internal static byte[] SealGcm(byte[] inner, byte[] key, byte[] iv, ulong sequence)
     {
         byte[] nonce = (byte[])iv.Clone();
         for (int i = 0; i < 8; i++)
@@ -195,7 +195,7 @@ public sealed unsafe class TlsServerTests
     /// <param name="context">The context (a transcript hash, or empty).</param>
     /// <param name="length">The octets wanted.</param>
     /// <returns>The expansion.</returns>
-    private static byte[] ExpandLabel(byte[] secret, string label, byte[] context, int length)
+    internal static byte[] ExpandLabel(byte[] secret, string label, byte[] context, int length)
     {
         byte[] full = System.Text.Encoding.ASCII.GetBytes("tls13 " + label);
         byte[] info = [(byte)(length >> 8), (byte)length, (byte)full.Length, .. full, (byte)context.Length, .. context];

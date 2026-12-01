@@ -364,6 +364,53 @@ public sealed unsafe class TlsServerEdgeTests
     }
 
     /// <summary>
+    /// The peer's update_requested is answered as it is read (M2 step 6d: tlsfuzzer's request
+    /// split around its KeyUpdate, the rest sent only once ours came, waited forever on a server
+    /// that answered with its next data): the receive queues our update_not_requested, no data of
+    /// ours needed. Requests read while we send no data share that one answer (4.7.3's single
+    /// update; BoGo's KeyUpdate-Requested refuses a second): three more queue nothing, our epoch
+    /// stays 1, and our next data opens under the answer's key. Once that data went, the next
+    /// request is answered again at once. After our close_notify a request queues nothing (6.1).
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9846-4.7.3-4#1")]
+    public void AnswersAKeyUpdateRequestAtOnce()
+    {
+        Platform.RequireLinuxX64();
+        (TlsServerHarness server, TlsTestClient client) = Connected();
+        using (server)
+        using (client)
+        {
+            Assert.True(server.Receive(client.KeyUpdate(true)).Answer > 0);
+            client.Take(server.TakeOutput());
+            Assert.Equal([0], client.KeyUpdates);                           // ours, before any data
+            Assert.Equal(1ul, server.WriteEpoch);
+
+            List<TlsServerHarness.Received> answers = server.ReceiveAll([.. client.KeyUpdate(true), .. client.KeyUpdate(true), .. client.KeyUpdate(true)]);
+            Assert.All(answers, r => Assert.True(r.Answer > 0));
+            Assert.Empty(server.TakeOutput());                              // the first answer stands for them
+            Assert.Equal(1ul, server.WriteEpoch);
+            byte[] data = RandomNumberGenerator.GetBytes(100);
+            TlsServerRulesTests.SendAll(server, client, data);
+            Assert.Equal(data, client.Data[^1]);                            // under the answer's key
+            Assert.Equal([0], client.KeyUpdates);
+
+            Assert.True(server.Receive(client.KeyUpdate(true)).Answer > 0);  // our data went: answered again
+            client.Take(server.TakeOutput());
+            Assert.Equal([0, 0], client.KeyUpdates);
+            Assert.Equal(2ul, server.WriteEpoch);
+
+            // data again (a request now would be answered), then our close_notify: nothing more
+            TlsServerRulesTests.SendAll(server, client, data);
+            Assert.Equal(0, server.Close());
+            client.Take(server.TakeOutput());
+            Assert.True(server.Receive(client.KeyUpdate(true)).Answer > 0);
+            Assert.Empty(server.TakeOutput());                              // nothing after close_notify
+            Assert.Equal(2ul, server.WriteEpoch);
+        }
+    }
+
+    /// <summary>
     /// KeyUpdate's sender rules (RFC 9846 4.7.3). One update_requested outstanding at most: a
     /// second request before the client's KeyUpdate goes as update_not_requested, our key moving
     /// all the same (the client opens the data after it under our third key); once the client's
@@ -831,6 +878,43 @@ public sealed unsafe class TlsServerEdgeTests
 
         Assert.True(r.Answer == -1 && r.Event.Alert == 10, $"past the bound: {r.Answer}, alert {r.Event.Alert}");
         Assert.True(skipped > 16384 - 4005 && skipped <= 16384, $"{skipped} octets skipped first");
+    }
+
+    /// <summary>
+    /// (M2 step 6d, tlsfuzzer's 0-RTT garbage script) The skipping ends at the second hello:
+    /// early data skipped by its outer type before it (here 16,000 octets, near the bound), then
+    /// the second hello taken and the server's flight out, a record that does not open under the
+    /// client's handshake key is bad_record_mac (RFC 9846 4.3.10: the client sends no early data
+    /// after the retry), where the skipping went on and spent the first hello's budget
+    /// (unexpected_message). Before the bound is near, the same record (4 octets of garbage
+    /// skipped first) is bad_record_mac too.
+    /// </summary>
+    /// <param name="before">The garbage's octets before the second hello.</param>
+    [Theory]
+    [InlineData(4)]
+    [InlineData(16000)]
+    [Requirement("RFC9846-4.3.10-14")]
+    public void EndsTheSkippingAtTheSecondHello(int before)
+    {
+        Platform.RequireLinuxX64();
+        using var server = new TlsServerHarness(P256.Key, [P256.Certificate], groups: [TlsEngine.Secp256r1]);
+        using var client = new TlsTestClient { Groups = [TlsEngine.X25519, TlsEngine.Secp256r1] };
+        client.Extra.Add((42, []));
+        Assert.True(server.Receive(client.Hello()).Answer > 0);
+        client.Take(server.TakeOutput());
+        Assert.True(client.Retried);
+        for (int left = before; left > 0; left -= 4000)
+        {
+            TlsServerHarness.Received skipped = server.Receive(Garbage(Math.Min(left, 4000)));
+            Assert.True(skipped.Answer > 0 && skipped.Event.Kind == TlsEngine.EventNone, $"skipped: {skipped.Answer}, alert {skipped.Event.Alert}");
+        }
+
+        client.Extra.Clear();                               // (the second hello: no early_data)
+        Assert.True(server.Receive(client.Hello()).Answer > 0);
+        client.Take(server.TakeOutput());
+        Assert.True(client.ServerFinished);
+        TlsServerHarness.Received r = server.Receive(Garbage(64));
+        Assert.True(r.Answer == -1 && r.Event.Alert == 20, $"a record after the second hello: {r.Answer}, alert {r.Event.Alert}");
     }
 
     /// <summary>

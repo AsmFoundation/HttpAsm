@@ -578,8 +578,10 @@ public sealed unsafe class TlsCompressionTests
     /// did not list, none we know, or one past 255 (illegal_parameter: 4-4.2); a body cut short, no
     /// data, a data length past the message or short of it (decode_error); an uncompressed_length
     /// past what a Certificate message may be here - max_message less its header - while its data
-    /// is the right stream (illegal_parameter: 5-5's same limit, checked before decoding), and one
-    /// at that limit with data that does not decode (bad_certificate: the limit passed); a stream
+    /// is the right stream (bad_certificate: 5-5's same limit, checked before decoding - a message
+    /// that cannot be decompressed within it, 4-7's alert, as OpenSSL 3.5 answers tlsfuzzer's "max
+    /// uncompressed_size"), and one at that limit with data that does not decode (bad_certificate:
+    /// the limit passed, the decoder refusing); a stream
     /// that does not decode, one decoding past the length announced or short of it, one with
     /// octets after its end, and a Brotli stream whose codes pass the decoder's working memory
     /// (bad_certificate: 4-4.4, 4-7, 5-4, 5-5); a stream that decodes to a body no Certificate
@@ -611,7 +613,7 @@ public sealed unsafe class TlsCompressionTests
             ("no data", m => Head(3, Body(m).Length, 0, []), TlsEngine.CompressAll, 50),
             ("a data length past the message", m => { byte[] d = CertificateCompression.Compress(3, Body(m)); return Head(3, Body(m).Length, d.Length + 1, d); }, TlsEngine.CompressAll, 50),
             ("octets after the data", m => { byte[] d = CertificateCompression.Compress(3, Body(m)); return Head(3, Body(m).Length, d.Length - 1, d); }, TlsEngine.CompressAll, 50),
-            ("past max_message, a right stream", m => CertificateCompression.Message(3, m, uncompressedLength: 16384 - 4 + 1), TlsEngine.CompressAll, 47),
+            ("past max_message, a right stream", m => CertificateCompression.Message(3, m, uncompressedLength: 16384 - 4 + 1), TlsEngine.CompressAll, 42),
             ("at max_message, data that does not decode", m => CertificateCompression.Message(3, m, uncompressedLength: 16384 - 4, data: garbage), TlsEngine.CompressAll, 42),
             ("zstd not decoding", m => CertificateCompression.Message(3, m, data: Cut(CertificateCompression.Compress(3, Body(m)))), TlsEngine.CompressAll, 42),
             ("brotli not decoding", m => CertificateCompression.Message(2, m, data: Cut(CertificateCompression.Compress(2, Body(m)))), TlsEngine.CompressAll, 42),

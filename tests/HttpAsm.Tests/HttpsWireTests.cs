@@ -190,6 +190,39 @@ public sealed class HttpsWireTests
         Assert.Null(wire.Alert);
     }
 
+    /// <summary>
+    /// A KeyUpdate asking for the server's, sent with half a request (tlsfuzzer's "app data
+    /// split, conversation with KeyUpdate msg", M2 step 6d): the server's KeyUpdate comes back
+    /// without waiting for the rest - the client's read sequence, past 0 after an exchange,
+    /// starts over before it sends another octet - and the rest then gets its answer, the first
+    /// record under the server's next key. (Before the fix the server owed its KeyUpdate to its
+    /// next data, which waited for the rest the client would not send: both waited.)
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9846-4.7.3-4#1")]
+    public void AnswersAKeyUpdateRequestBeforeTheRequestIsWhole()
+    {
+        Platform.RequireLinuxX64();
+        using HttpsConfig config = HttpsServerTests.Config();
+        using var server = new TestServer(Early, tls: config);
+        using var wire = new HttpsWire(server.Port, Http11);
+        Assert.True(wire.Handshake());
+        Assert.True(wire.Write(Get(3)) > 0);
+        Assert.True(wire.Pump(w => HttpsPlain.Responses(w.Plain).Count >= 1));
+        Assert.True(wire.Tls.ReadSequence >= 1, $"records under the server's first key: {wire.Tls.ReadSequence}");
+
+        string request = Get(7);
+        Assert.Equal(3, wire.Write(request[..3]));                         // "GET"
+        Assert.Equal(0, wire.Tls.KeyUpdate(request: true));
+        wire.Flush();
+        Assert.True(wire.Pump(w => w.Tls.ReadSequence == 0, 5_000), "the server's KeyUpdate did not come before the rest");
+        Assert.True(wire.Write(request[3..]) > 0);
+        Assert.True(wire.Pump(w => HttpsPlain.Responses(w.Plain).Count >= 2));
+        Assert.Equal(HttpsServerTests.Pattern(7), HttpsPlain.Responses(wire.Plain)[1].Body);
+        Assert.Equal(1ul, wire.Tls.ReadSequence);                          // the answer, under the next key
+        Assert.Null(wire.Alert);
+    }
+
     /// <summary>A world of tickets on the real clock (the server's worker threads read it at once)
     /// and a configuration that takes 0-RTT under it.</summary>
     /// <param name="protocols">The protocols the server offers.</param>
@@ -471,6 +504,67 @@ public sealed class HttpsWireTests
     }
 
     /// <summary>
+    /// An answer that comes after the TLS layer failed is dropped, never sealed (RFC 9846 6.2: a
+    /// fatal error closes the connection "without sending ... any additional data"): HTTP/2's
+    /// stream 1 is deferred by its handler, then a record whose tag was changed fails the
+    /// connection - bad_record_mac goes out, the server lingers - and the handler answers only
+    /// after the client read that alert. The answer reaches the worker while the connection
+    /// lingers (an HTTP/2 stream's answer is framed into the output then: ha_h2_completion), so
+    /// tls_fill finds plaintext with the layer failed and seals none of it, and ha_tls_flush drops
+    /// it (the path coverage marks in src/HttpAsm/tls.asm, once taken only when such an answer
+    /// raced a failure): the alert is the last record the client reads, no HEADERS of stream 1
+    /// before it, and the server ends the connection when its linger does.
+    /// </summary>
+    /// <remarks>HTTP/1.1 cannot show it: its connection reads nothing while an exchange is deferred
+    /// (read_ready's C_DEFERRED), so the corrupted record would wait behind the answer.</remarks>
+    [Fact]
+    [Requirement("RFC9846-6.2-2#2")]
+    public void DropsAnAnswerThatComesAfterTheFailure()
+    {
+        Platform.RequireLinuxX64();
+        using HttpsConfig config = HttpsServerTests.Config(protocols: Http2);
+        using var deferred = new ManualResetEventSlim();
+        Exchange? held = null;
+        using var server = new TestServer(x =>
+        {
+            // the exchange kept for the answer after the failure (valid until it is answered)
+            Assert.Equal(0, x.Defer());
+            Volatile.Write(ref held, x);
+            deferred.Set();
+        }, tls: config);
+
+        using var wire = new HttpsWire(server.Port, Http2);
+        Assert.True(wire.Handshake());
+        using var encoder = new HpackTable(4096);
+        Assert.True(wire.Write(HttpsPlain.Get(encoder, 1, "/?n=9")) > 0);
+        Assert.True(deferred.Wait(10_000, TestContext.Current.CancellationToken), "the handler never ran");
+
+        // a record of ours with a bit of its tag changed: the server's engine fails on it
+        Assert.True(wire.Tls.Send(HttpsPlain.Frame9(H2Connection.Ping, 0, 0, new byte[8])) > 0);
+        byte[] record = wire.Tls.TakeOutput();
+        record[^3] ^= 0x40;
+        wire.SendRaw(record);
+        Assert.True(wire.Pump(w => w.Alert is not null), "no alert came");
+        Assert.Equal(20u, wire.Alert);                               // bad_record_mac
+        Assert.True(wire.AlertFromPeer);
+        long alertAt = wire.ReceivedOctets;
+
+        // the answer, now: the connection lingers (the client keeps its end open), so the worker
+        // frames it into the output, and the failed layer drops it
+        Assert.Equal(0, Volatile.Read(ref held)!.Respond(200, "late"));
+        // our end held open a while: the worker takes the answer (woken at once) well inside the
+        // server's 2 s linger, before our close would end it - a close first would detach the
+        // stream and drop the answer before it was framed, a path other tests take
+        Thread.Sleep(300);
+        Assert.True(wire.PumpToEnd(), "the server did not end its side");
+        Assert.False(wire.Reset, "a reset, not a FIN");
+        // not an octet after the alert (counted raw: our failed engine opens nothing more), and
+        // stream 1 never answered before it
+        Assert.Equal(alertAt, wire.ReceivedOctets);
+        Assert.DoesNotContain(HttpsPlain.Frames(wire.Plain), f => f.Stream == 1);
+    }
+
+    /// <summary>
     /// A handshake is held to the idle timeout as a request head is (slowloris): a client that
     /// connects and says nothing, one that sends part of a record header, and one whose
     /// ClientHello is answered but who never sends its Finished are each closed within two
@@ -501,6 +595,41 @@ public sealed class HttpsWireTests
         Assert.True(served.Handshake());
         Assert.True(served.Write(Get(5)) > 0);
         Assert.True(served.Pump(w => HttpsPlain.Responses(w.Plain).Count >= 1));
+    }
+
+    /// <summary>
+    /// A handshake kept busy with records that do not move it (M2 step 6d, from tlsfuzzer's
+    /// change_cipher_spec scripts): after its ClientHello the client sends a change_cipher_spec
+    /// record every 100 ms - each dropped, as RFC 9846 5 asks of one between the first ClientHello
+    /// and the peer's Finished - and never its Finished. The server still ends it within two
+    /// windows of 400 ms, as a stalled handshake: what the handshake drops does not hold the
+    /// connection open (a trickle of them is slowloris by other means).
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9846-5-3#1")]
+    public void ClosesAHandshakeKeptBusyByDroppedRecords()
+    {
+        Platform.RequireLinuxX64();
+        using HttpsConfig config = HttpsServerTests.Config();
+        using var server = new TestServer(Early, idleMs: 400, tls: config);
+        using var wire = new HttpsWire(server.Port, Http11);
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        wire.Flush();                                               // the ClientHello
+        wire.AutoFlush = false;                                     // our Finished never goes
+        byte[] ccs = [20, 3, 3, 0, 1, 1];
+        bool ended = false;
+        while (!ended && clock.ElapsedMilliseconds < 5_000)
+        {
+            ended = wire.Pump(w => w.Ended, 100);
+            if (!ended)
+            {
+                wire.SendRaw(ccs);
+            }
+        }
+
+        Assert.True(ended, $"still open after {clock.ElapsedMilliseconds} ms of change_cipher_spec records");
+        Assert.True(clock.ElapsedMilliseconds < 3_000, $"closed after {clock.ElapsedMilliseconds} ms");
+        Assert.Null(wire.Alert);                                    // dropped, never refused
     }
 
     /// <summary>Waits for the server to end a stalled connection, sending nothing more.</summary>

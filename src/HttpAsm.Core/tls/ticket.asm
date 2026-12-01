@@ -63,6 +63,11 @@ TT_FRAME        equ (TT_IDENTITY + HTTPASM_TLS_IDENTITY_MAX + 2 + 8 + 15) / 16 *
     ; (4f: the state's two hashes and the connection's sit side by side, copied as one)
     times -(httpasm_tls13_ticket_state.alpn != httpasm_tls13_ticket_state.server_name + 32) db 0
     times -(httpasm_tls13_connection.alpn_hash != httpasm_tls13_connection.name_hash + 32) db 0
+    ; TT_PENDING_POW2 (M2 step 6c): ha_tls_tickets_send seals a record every
+    ; HTTPASM_TLS_TICKETS_PENDING tickets by masking the nonce, which asks a power of two (a
+    ; "times" check, not an %if: the coverage instrumenter cannot preprocess an %if over equ
+    ; symbols alone, and leaves such a source unmarked)
+    times -((HTTPASM_TLS_TICKETS_PENDING & (HTTPASM_TLS_TICKETS_PENDING - 1)) != 0) db 0
 
 section .rodata
 tk_label:       db "httpasm ticket"
@@ -373,8 +378,10 @@ tk_derive:
 
 ; -----------------------------------------------------------------------------
 ; ha_tls_tickets_send: rbx = a server connection that has just completed its handshake (its
-;   resumption secret made, our application key writing): the tickets it owes (.tickets_owed,
-;   tls/server.asm's count), each a NewSessionTicket (4.7.1) sealed into the output - its
+;   resumption secret made, our application key writing, no flight open): the tickets it owes
+;   (.tickets_owed, tls/server.asm's count), NewSessionTickets (4.7.1) packed into one flight of
+;   records (as few as they fill, HTTPASM_TLS_TICKETS_PENDING to a record at most - what a client
+;   of ours keeps from one: M2 step 6c; a ticket per record before) - each its
 ;   ticket_age_add drawn fresh (4 octets), its ticket_nonce the connection's counter (one octet:
 ;   unique per connection, 4.7.1), its PSK HKDF-Expand-Label(resumption_secret, "resumption",
 ;   nonce, Hash.length), the state (the suite, the PSK, the times - the chain's authentication,
@@ -397,6 +404,11 @@ ha_tls_tickets_send:
     push    r15
     sub     rsp, TT_FRAME
     xor     r15d, r15d                      ; the answer
+    ; one flight for every ticket (M2 step 6c): the messages packed in as few records as they fill
+    ; - one record for the usual two, where a record each cost the peer a record's overhead and
+    ; an AEAD open more, and broke BoGo's packing check (a handshake record not full, then
+    ; another handshake record)
+    call    ha_tls_flight_begin
 .next:
     cmp     byte [rbx + httpasm_tls13_connection.tickets_owed], 0
     je      .done
@@ -564,7 +576,9 @@ ha_tls_tickets_send:
     HA_DECLASSIFY_MEM r14, r13              ; (public by design: a message we send - its sealed
                                             ; ticket and its age_add go to the client)
     ; ---- the room: the message in records of the write key's content size, each record's
-    ; header, type and tag, beside the reserve: not there, the sending stops (nothing half-sent)
+    ; header, type and tag, after what the open record holds already (its content and its own
+    ; header, type and tag: past .output_end, which ha_tls_out_free does not count), beside the
+    ; reserve: not there, the sending stops (nothing half-sent)
     mov     ecx, [rbx + httpasm_tls13_connection.write + httpasm_tls13_record_key.limit]
     dec     ecx                             ; a record's content (the type octet off)
     lea     rax, [r13 + rcx - 1]
@@ -572,21 +586,29 @@ ha_tls_tickets_send:
     div     rcx                             ; the records, rounded up
     imul    rax, rax, HTTPASM_TLS_RECORD_HEADER + 1 + HTTPASM_TLS_TAG
     add     rax, r13
+    add     rax, [rbx + httpasm_tls13_connection.flight]
+    add     rax, HTTPASM_TLS_RECORD_HEADER + 1 + HTTPASM_TLS_TAG
     mov     r12, rax
     xor     edx, edx
     call    ha_tls_out_free
     cmp     rax, r12
     jb      .stop
-    call    ha_tls_flight_begin
     mov     rsi, r14
     mov     rdx, r13
     call    ha_tls_flight_put
     test    eax, eax
     jnz     .failed                         ; (never: measured above)
+    inc     byte [rbx + httpasm_tls13_connection.ticket_nonce]
+    ; every HTTPASM_TLS_TICKETS_PENDING tickets end their record: a client of ours keeps that
+    ; many from one record (more are dropped, as 4.7.1 lets), so none of ours is lost to it (the
+    ; mask asks a power of two: TT_PENDING_POW2 above holds the assembly to it)
+    test    byte [rbx + httpasm_tls13_connection.ticket_nonce], HTTPASM_TLS_TICKETS_PENDING - 1
+    jnz     .owed
     call    ha_tls_flight_end
     test    eax, eax
     jnz     .failed
-    inc     byte [rbx + httpasm_tls13_connection.ticket_nonce]
+    call    ha_tls_flight_begin
+.owed:
     dec     byte [rbx + httpasm_tls13_connection.tickets_owed]
     jmp     .next
 .failed:
@@ -594,6 +616,13 @@ ha_tls_tickets_send:
 .stop:
     mov     byte [rbx + httpasm_tls13_connection.tickets_owed], 0
 .done:
+    ; the open record sealed - unless the random source failed: the caller fails the connection,
+    ; which drops an open record unsent (ha_tls_fail)
+    test    r15d, r15d
+    jnz     .wipe
+    call    ha_tls_flight_end
+    mov     r15d, eax                       ; (0, or -INTERNAL_ERROR: the key refused its record)
+.wipe:
     mov     rdi, rsp                        ; the frame wiped: the state's PSK
     xor     eax, eax
     mov     ecx, TT_FRAME

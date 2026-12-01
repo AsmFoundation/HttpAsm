@@ -194,7 +194,7 @@ httpasm_tls13_server_config_init:
     jnz     .done
     ; ---- the flags: only the ones the engine knows (a caller asking for a behavior this
     ; library lacks is told so, not served without it)
-    test    dword [rbx + httpasm_tls13_server_config.flags], ~(HTTPASM_TLS_CLIENT_AUTH_REQUEST | HTTPASM_TLS_CLIENT_AUTH_REQUIRE | HTTPASM_TLS_SERVER_GROUP_ORDER | HTTPASM_TLS_LEGACY_PKCS1 | HTTPASM_TLS_DELEGATED_CREDENTIALS)
+    test    dword [rbx + httpasm_tls13_server_config.flags], ~(HTTPASM_TLS_CLIENT_AUTH_REQUEST | HTTPASM_TLS_CLIENT_AUTH_REQUIRE | HTTPASM_TLS_SERVER_GROUP_ORDER | HTTPASM_TLS_LEGACY_PKCS1 | HTTPASM_TLS_DELEGATED_CREDENTIALS | HTTPASM_TLS_CLIENT_AUTH_POST)
     jnz     .refused
     ; (4f3) taking a client's credential needs a clock to judge its expiry by
     test    dword [rbx + httpasm_tls13_server_config.flags], HTTPASM_TLS_DELEGATED_CREDENTIALS
@@ -387,12 +387,13 @@ httpasm_tls13_server_config_init:
     add     rax, 63
     and     rax, -64
     mov     [rbx + httpasm_tls13_server_config.output_min], rax
-    ; memory: the reassembly span (max_message), with client authentication - or an SNI callback
-    ; (4f), whose configurations may ask for it - the peer-chain span (max_message again:
-    ; server_init's split), and output_min, rounded to 16
+    ; memory: the reassembly span (max_message), with client authentication - in the handshake or
+    ; only after it (_POST: the post-handshake answer's chain needs the span as much) - or an SNI
+    ; callback (4f), whose configurations may ask for it - the peer-chain span (max_message
+    ; again: server_init's split), and output_min, rounded to 16
     mov     ecx, [rbx + httpasm_tls13_server_config.max_message]
     add     rax, rcx
-    test    dword [rbx + httpasm_tls13_server_config.flags], HTTPASM_TLS_CLIENT_AUTH_REQUEST | HTTPASM_TLS_CLIENT_AUTH_REQUIRE
+    test    dword [rbx + httpasm_tls13_server_config.flags], HTTPASM_TLS_CLIENT_AUTH_REQUEST | HTTPASM_TLS_CLIENT_AUTH_REQUIRE | HTTPASM_TLS_CLIENT_AUTH_POST
     jnz     .peer_span
     cmp     qword [rbx + httpasm_tls13_server_config.sni], 0
     je      .rounded

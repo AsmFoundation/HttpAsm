@@ -959,6 +959,10 @@ HTTPASM_TLS_LEGACY_PKCS1        equ 32      ; (4f2, RFC 9963) a CertificateReque
 HTTPASM_TLS_DELEGATED_CREDENTIALS equ 64    ; (4f3, RFC 9345 4.1.2) every CertificateRequest carries
                                             ; delegated_credential, and a client's credential is
                                             ; taken (validated against the clock: .time required)
+HTTPASM_TLS_CLIENT_AUTH_POST    equ 512     ; (M2 step 6d) the peer-chain span kept, nothing asked
+                                            ; in the handshake: httpasm_tls13_request_certificate
+                                            ; asks after it (RFC 9846 4.7.2 alone); a bit no client
+                                            ; flag has, as the others
 
 ; httpasm_tls13_client_config.flags (a bit of its own: a server's flags given to a client are
 ; refused, not read as something else)

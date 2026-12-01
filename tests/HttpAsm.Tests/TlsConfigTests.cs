@@ -210,9 +210,14 @@ public sealed unsafe class TlsConfigTests
         Assert.Equal((nuint)outputMin, config.OutputMin);
         Assert.Equal((nuint)((outputMin + 16384 + 15) & ~15L), config.Memory);
 
-        // with client authentication (either flag), the peer-chain span beside them: max_message
-        // more; output_min the same (its CertificateRequest was counted already)
-        foreach (uint flags in new[] { TlsEngine.ClientAuthRequest, TlsEngine.ClientAuthRequire, TlsEngine.ClientAuthRequest | TlsEngine.ClientAuthRequire })
+        // with client authentication (any of the flags: in the handshake, or only after it with
+        // _POST, whose post-handshake answer needs the span as much), the peer-chain span beside
+        // them: max_message more; output_min the same (its CertificateRequest was counted already)
+        foreach (uint flags in new[]
+        {
+            TlsEngine.ClientAuthRequest, TlsEngine.ClientAuthRequire, TlsEngine.ClientAuthRequest | TlsEngine.ClientAuthRequire,
+            TlsEngine.ClientAuthPost, TlsEngine.ClientAuthPost | TlsEngine.ClientAuthRequest,
+        })
         {
             Assert.Equal(0, Init(key.Key, chain, c => c->Flags = flags, 8000, out TlsServerConfig asking, out _));
             Assert.Equal((nuint)outputMin, asking.OutputMin);

@@ -58,6 +58,9 @@ extern httpasm_tls13_key_update_read
 extern ha_tls_server_message
 extern ha_tls_client_message
 
+section .rodata
+te_ccs:         db 1                ; change_cipher_spec's one octet (ha_tls_fail's, a client's)
+
 section .text
 
 ; -----------------------------------------------------------------------------
@@ -619,8 +622,14 @@ ha_tls_set_write:
 ; ha_tls_fail: rbx = the connection, esi = an alert: the connection fails with it. The alert goes
 ;   out fatal (6: every error alert), sealed under .write when there is one and plaintext before,
 ;   into the output's reserve; an open flight record is dropped unsent; then the connection
-;   forgets its secrets (ha_tls_forget). A connection already failed stays as it was (its first
-;   alert is the one reported). Clobbers the caller-saved registers.
+;   forgets its secrets (ha_tls_forget). A client failing between the ServerHello and its second
+;   flight - its handshake key on (A.1's note: it SHOULD rekey before such an alert), its one
+;   change_cipher_spec not out yet - sends the change_cipher_spec first (M2 step 6c): Appendix
+;   E.4 puts it before the client's first protected record, and a compatibility-mode peer may
+;   read none before it (BoGo's runner does not: it took our protected alert for a bad
+;   change_cipher_spec). Both fit the reserve (6 + 24 of TE_ALERT_RESERVE's 64 octets). A
+;   connection already failed stays as it was (its first alert is the one reported). Clobbers the
+;   caller-saved registers.
 ; -----------------------------------------------------------------------------
 align 16
 ha_tls_fail:
@@ -632,6 +641,19 @@ ha_tls_fail:
     mov     qword [rbx + httpasm_tls13_connection.flight], 0
     mov     byte [rsp], 2                   ; AlertLevel fatal
     mov     [rsp + 1], sil
+    mov     eax, [rbx + httpasm_tls13_connection.flags]
+    and     eax, TF_CLIENT | TF_WRITE_KEY | TF_CCS_SENT
+    cmp     eax, TF_CLIENT | TF_WRITE_KEY
+    jne     .alert                          ; a server, a client in the clear, or its CCS out
+    mov     esi, HTTPASM_TLS_CONTENT_CHANGE_CIPHER_SPEC
+    lea     rdx, [rel te_ccs]
+    mov     ecx, 1
+    mov     r8d, 1                          ; (the reserve: the alert's room is left after it)
+    call    ha_tls_out_plain
+    test    eax, eax
+    jnz     .alert                          ; no room even in the reserve: the alert alone
+    or      dword [rbx + httpasm_tls13_connection.flags], TF_CCS_SENT
+.alert:
     mov     esi, HTTPASM_TLS_CONTENT_ALERT
     mov     rdx, rsp
     mov     ecx, 2
@@ -835,13 +857,33 @@ ha_tls_message:
     and     dword [rbx + httpasm_tls13_connection.flags], ~TF_UPDATE_ASKED
     test    r12d, r12d
     jz      .key_changed
-    ; update_requested: ours goes before our next application data (4.7.3), one for any number -
+    ; update_requested: ours is owed (4.7.3: before our next application data at the latest) -
     ; unless our epoch is spent, when the request is ignored (4.7.3-8: no KeyUpdate past 2^48 - 1,
     ; and a debt that could never be paid would hold every send back)
     mov     rax, TE_EPOCH_MAX
     cmp     [rbx + httpasm_tls13_connection.write_epoch], rax
     jae     .key_changed
+    ; one answer for the requests that come while we send no data (4.7.3: an implementation
+    ; "which receives multiple KeyUpdates while it is silent [responds] with a single update";
+    ; BoGo's KeyUpdate-Requested sends five, then data, and refuses a second answer): answered
+    ; already since our last data, this request shares that answer - our next data still goes
+    ; under a key newer than all of them, which is what a request asks for (4.7.3: ours "prior
+    ; to sending its next Application Data record")
+    bt      dword [rbx + httpasm_tls13_connection.flags], TFB_UPDATE_ANSWERED
+    jc      .key_changed
     or      dword [rbx + httpasm_tls13_connection.flags], TF_UPDATE_OWED
+    ; and it goes now, not with our next data (M2 step 6d): a peer that waits for our KeyUpdate
+    ; before it goes on - tlsfuzzer's request split around its KeyUpdate, the rest sent only once
+    ; ours came - was never answered by a server waiting for that rest. Kept owed, for the next
+    ; send to pay first: an output without room for the record (ha_tls_key_update_send's -1,
+    ; nothing changed), or our close_notify sent (nothing goes after it, 6.1)
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_CLOSED
+    jnz     .key_changed
+    xor     esi, esi                        ; update_not_requested
+    call    ha_tls_key_update_send          ; (clears TF_UPDATE_OWED when it went)
+    test    eax, eax
+    jnz     .key_changed
+    bts     dword [rbx + httpasm_tls13_connection.flags], TFB_UPDATE_ANSWERED
 .key_changed:
     mov     eax, TM_BOUNDARY                ; the key changed: the KeyUpdate ends its record (5.1)
 .key_done:
@@ -1322,7 +1364,9 @@ httpasm_tls13_output_done:
 ;   Seals application data into the output, records of up to a record's content each, as many
 ;   octets as fit: returns how many it took (0 when the output is full); or -1 before our
 ;   Finished is out, after our close_notify, or after a failure. A KeyUpdate the peer asked for
-;   goes first (4.7.3); under AES-GCM a KeyUpdate of ours goes before the write key's 2^24.5
+;   and the output could not take when the request was read goes first (4.7.3; it goes at once
+;   otherwise: ha_tls_message's .key_update); data sealed ends the requests' shared answer
+;   (TFB_UPDATE_ANSWERED). Under AES-GCM a KeyUpdate of ours goes before the write key's 2^24.5
 ;   records run out (5.5), so the key never refuses. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 global httpasm_tls13_send:function (httpasm_tls13_send.end - httpasm_tls13_send)
@@ -1408,6 +1452,9 @@ httpasm_tls13_send:
     js      .taken                          ; (unreachable: sizes measured, the limit kept)
     add     [rbx + httpasm_tls13_connection.output_end], rax
     add     r14, r15
+    ; our data went: the next request of the peer's gets an answer of its own (the shared one,
+    ; TFB_UPDATE_ANSWERED, covers only the requests read while we sent none)
+    btr     dword [rbx + httpasm_tls13_connection.flags], TFB_UPDATE_ANSWERED
     jmp     .next
 .taken:
     mov     rax, r14

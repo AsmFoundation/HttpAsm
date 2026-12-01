@@ -2179,6 +2179,11 @@ internal static class TlsEngine
     /// <summary>HTTPASM_TLS_CLIENT_AUTH_REQUIRE.</summary>
     public const uint ClientAuthRequire = 2;
 
+    /// <summary>HTTPASM_TLS_CLIENT_AUTH_POST (M2 step 6d): the peer-chain span kept and nothing
+    /// asked in the handshake - a certificate asked for only after it, by
+    /// httpasm_tls13_request_certificate (RFC 9846 4.7.2 alone).</summary>
+    public const uint ClientAuthPost = 512;
+
     /// <summary>HTTPASM_TLS_SERVER_GROUP_ORDER: the server's first group the client supports,
     /// even at the cost of a HelloRetryRequest.</summary>
     public const uint ServerGroupOrder = 4;

@@ -114,6 +114,53 @@ public sealed class TlsPostAuthTests
     }
 
     /// <summary>
+    /// HTTPASM_TLS_CLIENT_AUTH_POST alone (M2 step 6d: tlsfuzzer's post-handshake script expects
+    /// no request in the handshake): the handshake carries no CertificateRequest - the client
+    /// sends no Certificate, and the server's flight goes straight from EncryptedExtensions to its
+    /// Certificate - yet the peer-chain span is kept, so a request after the handshake is
+    /// answered and authenticated as under _REQUEST, twice. A client that did not offer
+    /// post_handshake_auth is still never asked (-1, nothing queued), and _POST beside _REQUEST
+    /// asks in the handshake as _REQUEST does.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9846-4.7.2-1#1", "RFC9846-4.3.6-1#1")]
+    public void AsksOnlyAfterTheHandshakeUnderThePostFlag()
+    {
+        Platform.RequireLinuxX64();
+        using (var server = new TlsServerHarness(Server.Key, [Server.Certificate], flags: TlsEngine.ClientAuthPost))
+        using (var client = new TlsTestClient())
+        {
+            client.Extra.Add((49, []));                                         // post_handshake_auth
+            TlsServerRulesTests.Complete(server, client);
+            Assert.Null(client.RequestContext);                                 // no request in the handshake
+            client.ClientChain = [Client("p256").Certificate];
+            client.ClientKey = TlsTestClient.ClientSigner("p256", Client("p256").Key);
+            TlsServerHarness.Received r = Exchange(server, client);
+            Assert.Equal(TlsEngine.EventAuthenticated, r.Event.Kind);
+            Assert.Equal([Client("p256").Certificate], server.PeerChain());
+            r = Exchange(server, client);
+            Assert.Equal(TlsEngine.EventAuthenticated, r.Event.Kind);
+        }
+
+        using (var server = new TlsServerHarness(Server.Key, [Server.Certificate], flags: TlsEngine.ClientAuthPost))
+        using (var client = new TlsTestClient())
+        {
+            TlsServerRulesTests.Complete(server, client);                       // no post_handshake_auth
+            Assert.Null(client.RequestContext);
+            Assert.Equal(-1, server.RequestCertificate());
+            Assert.Empty(server.TakeOutput());
+        }
+
+        using (var server = new TlsServerHarness(Server.Key, [Server.Certificate], flags: TlsEngine.ClientAuthPost | TlsEngine.ClientAuthRequest))
+        using (var client = new TlsTestClient())
+        {
+            client.Extra.Add((49, []));
+            TlsServerRulesTests.Complete(server, client);
+            Assert.NotNull(client.RequestContext);                              // asked in the handshake as well
+        }
+    }
+
+    /// <summary>
     /// A client that declines (an empty Certificate, then its Finished: 4.7.2-1#4): AUTHENTICATED
     /// all the same, the chain empty (0 entries); whether to go on is the caller's.
     /// </summary>

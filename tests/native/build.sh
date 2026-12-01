@@ -21,6 +21,9 @@
 #             keylog-off, the same program against the NoKeyLog configuration's library (built
 #             when that library is there: run-linux.sh builds it), whose inits refuse a key log
 #             ("keylog-off off": RFC 9850 1.1's conditional compilation)
+#   serve     tests/interop/serve.c (M2 step 6): httpasm-serve, the server as a program for
+#             tlsfuzzer, interop with curl and browsers, and the benchmarks (built here so the
+#             C ABI it uses is compiled with every build of these programs)
 # (The benchmarks build apart, with their rivals: benchmarks/bench.sh.)
 #
 # Usage: tests/native/build.sh [Debug|Release] [output dir]   (default Release, tests/native/bin)
@@ -38,7 +41,7 @@ lib="$here/src/HttpAsm/bin/$config/libc/linux-x64"
 [ -f "$lib/libhttpasm.so" ] || { echo "build.sh: $lib/libhttpasm.so is missing: build $config first" >&2; exit 2; }
 mkdir -p "$out"
 
-for source in tests/native/tiers.c tests/native/fallback.c tests/native/signals.c tests/native/cpu.c tests/native/faults.c tests/native/floods.c tests/native/dates.c tests/native/random.c tests/native/stack.c tests/native/forks.c tests/native/keylog.c; do
+for source in tests/native/tiers.c tests/native/fallback.c tests/native/signals.c tests/native/cpu.c tests/native/faults.c tests/native/floods.c tests/native/dates.c tests/native/random.c tests/native/stack.c tests/native/forks.c tests/native/keylog.c tests/interop/serve.c; do
   program="$(basename "$source" .c)"
   cc -O2 -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror \
     -I "$here/src/HttpAsm/include" \

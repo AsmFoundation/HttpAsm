@@ -55,6 +55,11 @@ internal sealed class TlsTestServer : IDisposable
     /// <summary>More extensions in the ServerHello, after its own.</summary>
     public List<(ushort Type, byte[] Data)> HelloExtra { get; } = [];
 
+    /// <summary>A ServerHello with no extensions block at all, ending at its compression method:
+    /// how a TLS 1.0 or 1.1 server without extensions answers (M2 step 6c: a TLS 1.3 client
+    /// answers protocol_version, RFC 9846 E.1, before any rule a TLS 1.3 hello is held to).</summary>
+    public bool OmitHelloExtensions { get; set; }
+
     // ---- Encrypted Client Hello (4f5, RFC 9849): a shared-mode server of the tests' own
 
     /// <summary>The ECH key this server holds, or null for none: an outer hello naming its
@@ -184,6 +189,11 @@ internal sealed class TlsTestServer : IDisposable
 
     /// <summary>The alerts the client sent (description), in order.</summary>
     public List<byte> Alerts { get; } = [];
+
+    /// <summary>The outer content type of every record <see cref="Take"/> was given, in order:
+    /// where the client's change_cipher_spec (20) went among its plaintext (21, 22) and protected
+    /// (23) records (M2 step 6c: before the first protected one, an alert's too).</summary>
+    public List<byte> Taken { get; } = [];
 
     /// <summary>The client's Certificate (whole message) when it sent one, and its CertificateVerify
     /// (4g: a CompressedCertificate's decoded Certificate, type 11).</summary>
@@ -437,7 +447,7 @@ internal sealed class TlsTestServer : IDisposable
         byte[] echo = SessionId(hello);
         echo = SessionIdEcho?.Invoke(echo) ?? echo;
         byte[] serverHello = TlsTestClient.Message(2, [.. TlsTestClient.U16(LegacyVersion), .. RandomNumberGenerator.GetBytes(32),
-            .. TlsTestClient.V8(echo), .. TlsTestClient.U16(Suite), Compression, .. Block(extensions)]);
+            .. TlsTestClient.V8(echo), .. TlsTestClient.U16(Suite), Compression, .. (OmitHelloExtensions ? [] : Block(extensions))]);
         if (EchAccepted == true)
         {
             // (4f5) the random's last 8 octets: the confirmation over the inner transcript and
@@ -572,6 +582,7 @@ internal sealed class TlsTestServer : IDisposable
     {
         foreach ((byte type, byte[] content) in Records(records))
         {
+            Taken.Add(type);
             if (type == 20)
             {
                 continue;

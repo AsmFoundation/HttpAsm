@@ -199,7 +199,8 @@ public sealed unsafe class TlsResumptionTests
             TlsPump.Seen seen = TlsPump.Run(client, server);
             Assert.Equal(0u, seen.ClientConnected);
             Assert.Equal(0u, seen.ServerConnected);
-            Assert.Equal([1u, 1u], seen.Client.Where(r => r.Event.Kind == TlsEngine.EventTicket).Select(r => (uint)r.Event.Length).ToArray());
+            // (M2 step 6c) the two tickets packed in one record: one TICKET event of two
+            Assert.Equal([2u], seen.Client.Where(r => r.Event.Kind == TlsEngine.EventTicket).Select(r => (uint)r.Event.Length).ToArray());
             Assert.Equal([32, 32, 32, 4, 16, 4, 16], server.Random.Lengths);
             Assert.Equal(0, client.Resumed().Answer);
             Assert.Equal(0, server.Resumed().Answer);
@@ -709,6 +710,32 @@ public sealed unsafe class TlsResumptionTests
     }
 
     /// <summary>
+    /// (M2 step 6c) A server's tickets go packed, HTTPASM_TLS_TICKETS_PENDING (4) to a record at
+    /// most - what a client of ours keeps from one record: 2 tickets in one record, 5 in two (4 and
+    /// 1), 8 in two (4 and 4), each record one TICKET event of that many on the client, every
+    /// ticket saved as a session. (A record each before: BoGo's packing check refused a handshake
+    /// record not full followed by another.)
+    /// </summary>
+    /// <param name="tickets">The configuration's tickets after a full handshake.</param>
+    /// <param name="events">The TICKET events' counts the client sees, in order.</param>
+    [Theory]
+    [InlineData(2, new uint[] { 2 })]
+    [InlineData(5, new uint[] { 4, 1 })]
+    [InlineData(8, new uint[] { 4, 4 })]
+    public void PacksItsTicketsFourToARecord(int tickets, uint[] events)
+    {
+        Platform.RequireLinuxX64();
+        using var world = new TlsTickets();
+        using TlsServerHarness server = Server(world.ServerSettings(tickets: (byte)tickets));
+        using TlsClientHarness client = Client(world.ClientSettings());
+        TlsPump.Seen seen = TlsPump.Run(client, server);
+        Assert.True(seen.ClientConnected is not null && seen.ServerConnected is not null, $"client alert {seen.ClientAlert}, server alert {seen.ServerAlert}");
+        Assert.Equal(events, seen.Client.Where(r => r.Event.Kind == TlsEngine.EventTicket).Select(r => (uint)r.Event.Length));
+        Assert.Equal(tickets, client.Sessions.Count);
+        Assert.Equal(tickets, client.Sessions.Select(TlsSession.TicketOf).Select(Convert.ToHexString).Distinct().Count());
+    }
+
+    /// <summary>
     /// The ticket counts: the configuration's tickets after a full handshake (here 5, then 8, the
     /// most) and tickets_resumed after a resumed one (3); a count over 8 is refused by config init.
     /// A client's ticket_request (RFC 9149) lowers them: new_session_count 1 makes one ticket after
@@ -1050,7 +1077,10 @@ public sealed unsafe class TlsResumptionTests
     /// The caller's own store instead of sealed tickets: store gets each state (the suite, the
     /// lifetime, the server's clock, the age_add the client got, its flags) and names it; the
     /// client offers that identity; take finds it and, single use, deletes it - so 0-RTT is taken
-    /// without a replay filter (8.1), and a second use of the ticket gets a full handshake. A store
+    /// without a replay filter (8.1), and a second use of the ticket gets a full handshake. The
+    /// freshness check still holds (8.3, M2 step 6c): an expected arrival more than 10 s from
+    /// the server's now - the client's clock ahead, or the server's - resumes without its 0-RTT;
+    /// 10 s exactly takes it. A store
     /// that declines (0) sends no ticket; one that answers past its room, none; a take that
     /// answers a state of another version or another hash, passed over; identities of 1 and 1,024
     /// octets work.
@@ -1088,6 +1118,24 @@ public sealed unsafe class TlsResumptionTests
             Assert.True(seen.ServerConnected == expected, $"server {seen.ServerConnected}, alerts {seen.ClientAlert}/{seen.ServerAlert}");
             return seen.ServerEarlyData.AsSpan().SequenceEqual("ping"u8);
         }
+
+        // (M2 step 6c) single use is no freshness check: a hello whose expected arrival lies more
+        // than 10 s (TE_FRESHNESS, 8.3's figure) from the server's now resumes, its 0-RTT refused;
+        // 10 s exactly, either way, is taken (the client's clock moved: its age of the ticket)
+        List<byte[]> skewed = Tickets(world, settings);
+        world.Client.Now += 10_001;
+        Assert.False(Resumed(skewed[0], TlsEngine.EventResumed | TlsEngine.EventEarlyRejected, settings));
+        world.Client.Now -= 10_001;
+        world.Server.Now += 10_001;
+        Assert.False(Resumed(skewed[1], TlsEngine.EventResumed | TlsEngine.EventEarlyRejected, settings));
+        world.Server.Now -= 10_001;
+        List<byte[]> edge = Tickets(world, settings);
+        world.Client.Now += 10_000;
+        Assert.True(Resumed(edge[0], TlsEngine.EventResumed | TlsEngine.EventEarlyAccepted, settings));
+        world.Client.Now -= 10_000;
+        world.Server.Now += 10_000;
+        Assert.True(Resumed(edge[1], TlsEngine.EventResumed | TlsEngine.EventEarlyAccepted, settings));
+        world.Server.Now -= 10_000;
 
         Assert.True(Resumed(sessions[0], TlsEngine.EventResumed | TlsEngine.EventEarlyAccepted, settings));
         Assert.False(store.Holds(TlsSession.TicketOf(sessions[0])));
@@ -1154,16 +1202,23 @@ public sealed unsafe class TlsResumptionTests
     }
 
     /// <summary>
-    /// RFC 8448 section 4, the resumed 0-RTT handshake, from the server's side: the ticket of
-    /// section 3 given to the configuration's store (its PSK the trace's, its age_add and
-    /// lifetime section 3's NewSessionTicket's, created so the trace's ticket age - 6 ms - is
-    /// fresh), the trace's ClientHello taken - its binder validated, its 0-RTT accepted through the
-    /// replay filter - with the trace's server random and x25519 key replayed: the ServerHello
-    /// (pre_shared_key first, selected_identity 0) and the flight (EncryptedExtensions with
-    /// early_data, Finished) are the trace's octet for octet; the client's early application data
-    /// comes as an EARLY_DATA event; its EndOfEarlyData and Finished connect (RESUMED,
-    /// EARLY_ACCEPTED); its application data and close_notify follow; our own application data
-    /// is the trace's record (the store declines new tickets: none came first).
+    /// RFC 8448 section 4, the resumed 0-RTT handshake, from the server's side, where it still
+    /// holds: the ticket of section 3 given to the configuration's store (its PSK the trace's, its
+    /// age_add and lifetime section 3's NewSessionTicket's, created so the trace's ticket age - 6
+    /// ms - is fresh), the trace's ClientHello taken - its binder validated, its 0-RTT accepted
+    /// through the replay filter - with the trace's server random and x25519 key replayed: the
+    /// ServerHello (pre_shared_key first, selected_identity 0) is the trace's octet for octet. The
+    /// trace's server acknowledges server_name on this resumption; ours does not (RFC 6066 3: "When
+    /// resuming a session, the server MUST NOT include a server_name extension", read for TLS
+    /// 1.3's EncryptedExtensions as BoringSSL and rustls read it - M2 step 6c), so the flight
+    /// opens under the trace's server handshake key (CH..SH: the trace's transcript) as the
+    /// trace's EncryptedExtensions without that extension (early_data kept) and a Finished made by
+    /// the trace's server finished key over our transcript. The client's early application data
+    /// comes as an EARLY_DATA event and its EndOfEarlyData is taken (both under the early key, CH's
+    /// alone: the trace's records); its Finished, made by the trace's client finished key over our
+    /// transcript (this test's .NET HMAC), connects (RESUMED, EARLY_ACCEPTED); application data and
+    /// close_notify go both ways under the trace's master secret's traffic keys over our transcript
+    /// (the store declines new tickets: none come first).
     /// </summary>
     [Fact]
     [Requirement("RFC9846-4.3.11-8#1", "RFC9846-4.3.11-8#3", "RFC9846-4.3.11-8#4", "RFC9846-4.3.10-10#2", "RFC9846-4.6-2#1",
@@ -1218,30 +1273,94 @@ public sealed unsafe class TlsResumptionTests
         Assert.Equal(clientHello[11..43], book.Lines[0].Random);
         Assert.True(r.Answer == clientHello.Length, $"answer {r.Answer}, alert {r.Event.Alert}");
         Assert.Equal([32, 32], script.Lengths);
-        Assert.Equal(Convert.ToHexString([.. serverHello, .. flight]), Convert.ToHexString(server.TakeOutput()));
+        byte[] output = server.TakeOutput();
+        Assert.Equal(Convert.ToHexString(serverHello), Convert.ToHexString(output[..serverHello.Length]));
+        Assert.Equal(flight.Length - 4, output.Length - serverHello.Length);     // the acknowledgment's 4 octets
         Assert.Equal([ticket], store.Asked);
 
+        // the flight: the trace's EncryptedExtensions but its server_name, and our Finished
+        byte[] inner = TlsServerTests.OpenGcm(output[serverHello.Length..],
+            Field("server", "derive write traffic keys for handshake data", "key expanded"),
+            Field("server", "derive write traffic keys for handshake data", "iv expanded"), 0);
+        Assert.Equal(22, inner[^1]);
+        byte[] encryptedExtensions = WithoutExtension(Field("server", "construct an EncryptedExtensions handshake message", "EncryptedExtensions"), 0);
+        Assert.Equal(Convert.ToHexString(encryptedExtensions), Convert.ToHexString(inner[..encryptedExtensions.Length]));
+        var transcript = new List<byte>([.. clientHello[5..], .. serverHello[5..], .. encryptedExtensions]);
+        byte[] serverFinished = [0x14, 0, 0, 32, .. HMACSHA256.HashData(Field("server", "calculate finished \"tls13 finished\"", "expanded"),
+            SHA256.HashData([.. transcript]))];
+        Assert.Equal(Convert.ToHexString(serverFinished), Convert.ToHexString(inner[encryptedExtensions.Length..^1]));
+        transcript.AddRange(serverFinished);
+        byte[] toServerFinished = SHA256.HashData([.. transcript]);
+
+        // the early data and EndOfEarlyData: under the early key (the trace's: the hello's alone)
         byte[] earlyRecord = Field("client", "send application_data record", "complete record", 0);
         r = server.Receive(earlyRecord);
         Assert.Equal(TlsEngine.EventEarlyData, r.Event.Kind);
         Assert.Equal(Field("client", "send application_data record", "payload", 0), r.Data);
         r = server.Receive(Field("client", "send handshake record", "complete record", 1));     // EndOfEarlyData
         Assert.Equal(TlsEngine.EventNone, r.Event.Kind);
-        r = server.Receive(Field("client", "send handshake record", "complete record", 2));     // Finished
+        transcript.AddRange(Field("client", "construct an EndOfEarlyData handshake message", "EndOfEarlyData"));
+
+        // a Finished over our transcript, under the trace's client handshake key: connected
+        byte[] clientFinished = [0x14, 0, 0, 32, .. HMACSHA256.HashData(Field("client", "calculate finished \"tls13 finished\"", "expanded"),
+            SHA256.HashData([.. transcript]))];
+        r = server.Receive(TlsServerTests.SealGcm([.. clientFinished, 22],
+            Field("client", "derive write traffic keys for handshake data", "key expanded"),
+            Field("client", "derive write traffic keys for handshake data", "iv expanded"), 0));
         Assert.Equal(TlsEngine.EventConnected, r.Event.Kind);
         Assert.Equal(TlsEngine.EventResumed | TlsEngine.EventEarlyAccepted, r.Event.Flags);
         Assert.Empty(server.TakeOutput());
 
-        r = server.Receive(Field("client", "send application_data record", "complete record", 1));
+        // application data and close_notify both ways: the trace's master secret (no transcript in
+        // it), our transcript's traffic secrets
+        byte[] master = Field("server", "extract secret \"master\"", "secret");
+        byte[] clientApplication = TlsServerTests.ExpandLabel(master, "c ap traffic", toServerFinished, 32);
+        byte[] serverApplication = TlsServerTests.ExpandLabel(master, "s ap traffic", toServerFinished, 32);
+        byte[] clientKey = TlsServerTests.ExpandLabel(clientApplication, "key", [], 16), clientIv = TlsServerTests.ExpandLabel(clientApplication, "iv", [], 12);
+        byte[] serverKey = TlsServerTests.ExpandLabel(serverApplication, "key", [], 16), serverIv = TlsServerTests.ExpandLabel(serverApplication, "iv", [], 12);
+        byte[] theirs = Field("client", "send application_data record", "payload", 1);
+        r = server.Receive(TlsServerTests.SealGcm([.. theirs, 23], clientKey, clientIv, 0));
         Assert.Equal(TlsEngine.EventData, r.Event.Kind);
-        Assert.Equal(Field("client", "send application_data record", "payload", 1), r.Data);
-        byte[] ours = Field("server", "send application_data record", "complete record");
+        Assert.Equal(theirs, r.Data);
         byte[] payload = Field("server", "send application_data record", "payload");
         Assert.Equal(payload.Length, server.Send(payload));
-        Assert.Equal(Convert.ToHexString(ours), Convert.ToHexString(server.TakeOutput()));
-        r = server.Receive(Field("client", "send alert record", "complete record"));
+        Assert.Equal([.. payload, 23], TlsServerTests.OpenGcm(server.TakeOutput(), serverKey, serverIv, 0));
+        r = server.Receive(TlsServerTests.SealGcm([1, 0, 21], clientKey, clientIv, 1));
         Assert.Equal(TlsEngine.EventClosed, r.Event.Kind);
         Assert.Empty(store.Failures);
+    }
+
+    /// <summary>A handshake message whose body is an extension block alone (EncryptedExtensions,
+    /// RFC 9846 4.3.1) with one extension taken out and its two lengths - the message's and the
+    /// block's - made to match: the trace's EncryptedExtensions as a server that leaves that
+    /// extension out sends it.</summary>
+    /// <param name="message">The message: its 4-octet header, then the block.</param>
+    /// <param name="type">The extension to take out (it must be there, once).</param>
+    /// <returns>The message without it.</returns>
+    private static byte[] WithoutExtension(byte[] message, ushort type)
+    {
+        int end = 6 + ((message[4] << 8) | message[5]);
+        Assert.Equal(message.Length, end);
+        var kept = new List<byte>();
+        int found = 0;
+        for (int at = 6; at < end;)
+        {
+            int length = (message[at + 2] << 8) | message[at + 3];
+            if (((message[at] << 8) | message[at + 1]) == type)
+            {
+                found++;
+            }
+            else
+            {
+                kept.AddRange(message.AsSpan(at, 4 + length).ToArray());
+            }
+
+            at += 4 + length;
+        }
+
+        Assert.Equal(1, found);
+        int body = 2 + kept.Count;
+        return [message[0], (byte)(body >> 16), (byte)(body >> 8), (byte)body, (byte)(kept.Count >> 8), (byte)kept.Count, .. kept];
     }
     /// <summary>
     /// The client offers 0-RTT only when its session allows it: a session from a ticket without
@@ -1576,7 +1695,7 @@ public sealed unsafe class TlsResumptionTests
         world.Keys->Sequence = sequence;
         Assert.True(reader.Join(TimeSpan.FromSeconds(10)), "the reader did not resume");
         Assert.Equal(TlsEngine.EventConnected, answers![^1].Event.Kind);
-        Assert.Equal(2, client.ReceiveAll(server.TakeOutput()).Count(r => r.Event.Kind == TlsEngine.EventTicket));
+        Assert.Equal([2u], client.ReceiveAll(server.TakeOutput()).Where(r => r.Event.Kind == TlsEngine.EventTicket).Select(r => (uint)r.Event.Length));
     }
 
     /// <summary>

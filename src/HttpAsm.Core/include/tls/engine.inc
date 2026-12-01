@@ -52,7 +52,9 @@ TF_PEER_FINISHED    equ 0x0100  ; the peer's Finished arrived: no change_cipher_
 TF_SENT_FINISHED    equ 0x0200  ; our Finished is out: application data may be sent (0.5-RTT)
 TF_POST_AUTH        equ 0x0400  ; the client offered post_handshake_auth (4c5)
 TF_PEER_ALERT       equ 0x0800  ; FAILED by the peer's alert, not ours
-TF_UPDATE_OWED      equ 0x1000  ; the peer asked for a KeyUpdate: ours goes before our next data
+TF_UPDATE_OWED      equ 0x1000  ; the peer asked for a KeyUpdate that the output could not take
+                                ; when the request was read (it goes at once otherwise: M2 step
+                                ; 6d): ours goes before our next data
 TF_PEER_CHAIN       equ 0x2000  ; the peer's Certificate came: .peer_length and .peer_count
                                 ; say what it held (httpasm_tls13_peer_certificates)
 TF_ASKED            equ 0x4000  ; a CertificateRequest went in our flight (the server) or came in
@@ -97,6 +99,13 @@ TF_ECH_GREASE       equ 0x20000000  ; a client's: our encrypted_client_hello is 
                                     ; second hello repeats it, the server's answers are only syntax
 TF_ECH_HRR          equ 0x40000000  ; a client's: the HelloRetryRequest confirmed ECH (7.2.1): the
                                     ; ServerHello must confirm it too
+TFB_UPDATE_ANSWERED equ 31          ; (M2 step 6d) the bit, for bt/bts/btr (a 32-bit mask's
+                                    ; complement does not fit an and's signed immediate): a
+                                    ; KeyUpdate of ours answered the peer's request since our last
+                                    ; application data - further requests share that answer
+                                    ; (4.7.3: requests met while silent get a single update), until
+                                    ; httpasm_tls13_send seals data again
+TF_UPDATE_ANSWERED  equ 1 << TFB_UPDATE_ANSWERED
 
 ; -----------------------------------------------------------------------------
 ; The ECH span (a connection's .ech: a server's when its configuration holds ECH keys, a client's
@@ -244,6 +253,12 @@ TE_IGNORED_MAX      equ 32      ; records that bring nothing (change_cipher_spec
 TE_EARLY_MAX        equ 16384   ; content octets of rejected early data dropped at least (4.3.10's
                                 ; "configured max_early_data_size"; BoringSSL's bound), or the
                                 ; configuration's max_early_data when larger (4e)
+TE_FRESHNESS        equ 10000   ; (M2 step 6c) ms a 0-RTT hello's expected arrival (its ticket's
+                                ; creation plus the client's age of it) may lie from now when a
+                                ; single-use store stands for the replay filter: 8.3's freshness
+                                ; check, which single use does not give (an attacker holding a
+                                ; client's 0-RTT for later delivery: BoGo's ECH-Server-EarlyData-
+                                ; Rejected sent an hour's skew and saw it taken); 8.3's "10 seconds"
 TE_ALERT_RESERVE    equ 64      ; output octets every write but an alert's leaves free, so a
                                 ; failure's alert always fits
 TE_EPOCH_MAX        equ (1 << 48) - 1   ; (M2 step 6) KeyUpdates a connection sends at most (RFC

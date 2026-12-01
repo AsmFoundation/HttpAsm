@@ -38,7 +38,8 @@
 ; so the retry does not tell the two apart); EncryptedExtensions, supported_groups (the configuration's list:
 ; 4.3.7's SHOULD, sent always, as RFC 8448's server does), record_size_limit when the client sent
 ; one (2^14 + 1: we take whole records, and the client's own limit then bounds every record we
-; protect, RFC 8449), server_name empty when the client named one (RFC 6066's acknowledgment),
+; protect, RFC 8449), server_name empty when the client named one and the handshake is not a
+; resumption (RFC 6066's acknowledgment; .encrypted_extensions says why not when resuming),
 ; the protocol chosen (4f). Certificate compression (4g, RFC 8879; tls/compression.asm): every
 ; CertificateRequest - the handshake's and a post-handshake one - carries compress_certificate
 ; with the configuration's algorithms, and the client's Certificate may then come compressed
@@ -208,8 +209,8 @@ httpasm_tls13_server_init:
     ja      .done
     mov     r8d, [rsi + httpasm_tls13_server_config.max_message]
     xor     r9d, r9d                        ; the peer-chain span: none without client authentication
-    test    dword [rsi + httpasm_tls13_server_config.flags], HTTPASM_TLS_CLIENT_AUTH_REQUEST | HTTPASM_TLS_CLIENT_AUTH_REQUIRE
-    jnz     .peer_span
+    test    dword [rsi + httpasm_tls13_server_config.flags], HTTPASM_TLS_CLIENT_AUTH_REQUEST | HTTPASM_TLS_CLIENT_AUTH_REQUIRE | HTTPASM_TLS_CLIENT_AUTH_POST
+    jnz     .peer_span                      ; (_POST: kept for the post-handshake answer alone)
     cmp     qword [rsi + httpasm_tls13_server_config.sni], 0
     je      .spans                          ; (4f: a configuration the SNI callback switches to
                                             ; may ask for a certificate: the span is kept for it)
@@ -599,6 +600,13 @@ ha_tls_server_message:
     ; no early data after a HelloRetryRequest (4.3.10)
     bt      qword [rbp + SV_PRESENT], HTTPASM_TLS_EXT_EARLY_DATA
     jc      .illegal
+    ; and none to skip from here (M2 step 6d): the first hello's early data came before this
+    ; hello (the client sends this one only after our retry, and early data never after it),
+    ; so a record from now on opens under the handshake key or is bad_record_mac (4.3.10's
+    ; skipping "by external content type" is the retry's window alone). Kept, the skipping went
+    ; on past this hello and the first hello's budget turned a bad record into
+    ; unexpected_message (tlsfuzzer's 0-RTT garbage script)
+    and     dword [rbx + httpasm_tls13_connection.flags], ~TF_SKIP_EARLY
 
 .negotiate:
     ; ---- the protocol (RFC 7301 3.2; 4f), chosen from each hello (a second's choice is the one
@@ -1837,7 +1845,7 @@ ha_tls_server_message:
     mov     ecx, [rsi + httpasm_tls13_server_config.max_message]
     cmp     rcx, [rbx + httpasm_tls13_connection.message_capacity]
     ja      .switch_done
-    test    dword [rsi + httpasm_tls13_server_config.flags], HTTPASM_TLS_CLIENT_AUTH_REQUEST | HTTPASM_TLS_CLIENT_AUTH_REQUIRE
+    test    dword [rsi + httpasm_tls13_server_config.flags], HTTPASM_TLS_CLIENT_AUTH_REQUEST | HTTPASM_TLS_CLIENT_AUTH_REQUIRE | HTTPASM_TLS_CLIENT_AUTH_POST
     jz      .switch_output
     cmp     qword [rbx + httpasm_tls13_connection.peer], 0
     je      .switch_done                    ; (a span the first configuration did not have)
@@ -2204,14 +2212,25 @@ ha_tls_server_message:
     cmp     ecx, edx
     cmova   ecx, edx
     mov     [rbx + httpasm_tls13_connection.early_limit], ecx
-    mov     rdi, [rax + httpasm_tls13_server_config.replay]
-    test    rdi, rdi
-    jz      .early_yes                      ; (a store's single use stands for the filter)
     ; the expected arrival: the ticket's creation plus the client's age of it, the obfuscation
     ; undone mod 2^32 (8.3)
     mov     ecx, [rbp + SV_AGE]
     sub     ecx, [rbp + SV_TICKET + httpasm_tls13_ticket_state.age_add]
     add     rcx, [rbp + SV_TICKET + httpasm_tls13_ticket_state.created]
+    mov     rdi, [rax + httpasm_tls13_server_config.replay]
+    test    rdi, rdi
+    jnz     .replay_filter
+    ; a store's single use stands for the filter's memory, not for its freshness check (8.3,
+    ; M2 step 6c): the expected arrival within TE_FRESHNESS of now, either side, or 1-RTT
+    mov     rdx, [rbp + SV_NOW]
+    sub     rdx, rcx                        ; now - expected, signed
+    mov     rsi, rdx
+    neg     rsi
+    cmovs   rsi, rdx                        ; |now - expected| (INT64_MIN stays huge: refused)
+    cmp     rsi, TE_FRESHNESS
+    ja      .early_no
+    jmp     .early_yes
+.replay_filter:
     mov     rsi, [rbp + SV_WALK]            ; check(filter, binder, Hash.length, expected, now)
     movzx   edx, byte [rbx + httpasm_tls13_connection.hash_length]
     mov     r8, [rbp + SV_NOW]
@@ -2231,13 +2250,16 @@ ha_tls_server_message:
 
 ; .encrypted_extensions: EncryptedExtensions (4.4.1) built at SV_MESSAGE -> rax = its octets:
 ; supported_groups (the configuration's list, 4.3.7), record_size_limit (2^14 + 1) when the
-; client sent one, server_name empty when the client named one (RFC 6066 3's acknowledgment: the
-; name served its configuration; on a resumption too, as RFC 8448's resumed trace and OpenSSL
-; send it - 6066's "MUST NOT include a server_name extension in the server hello" when resuming
-; was TLS 1.2's ServerHello, and no TLS 1.3 ServerHello carries server_name at all), the protocol
-; chosen (RFC 7301 3.1: one name; 4f), early_data when we take its 0-RTT and ticket_request's
-; count when it asked (4e). 325 octets at most (SV_MESSAGE's room: 16 groups, a name of 255). A
-; leaf: clobbers rax, rcx, rdx, rsi, rdi.
+; client sent one, server_name empty when the client named one and no ticket's PSK was taken (RFC
+; 6066 3's acknowledgment: the name served its configuration; "When resuming a session, the
+; server MUST NOT include a server_name extension in the server hello" - TLS 1.3 moved the
+; acknowledgment from the ServerHello to EncryptedExtensions, so a resumption sends none, as
+; BoringSSL and rustls do and BoGo's runner requires: the name was judged when the session was
+; made, and the ticket is bound to it. RFC 8448's resumed trace and OpenSSL acknowledge on a
+; resumption too: M2 step 6c chose the reading no client can refuse), the protocol chosen (RFC
+; 7301 3.1: one name; 4f), early_data when we take its 0-RTT and ticket_request's count when it
+; asked (4e). 325 octets at most (SV_MESSAGE's room: 16 groups, a name of 255). A leaf: clobbers
+; rax, rcx, rdx, rsi, rdi.
 .encrypted_extensions:
     lea     rdi, [rbp + SV_MESSAGE + 6]     ; past the header and the extensions' length
     mov     word [rdi], 0x0A00              ; supported_groups: 00 0a
@@ -2267,6 +2289,8 @@ ha_tls_server_message:
 .ee_name:
     bt      qword [rbp + SV_PRESENT], HTTPASM_TLS_EXT_SERVER_NAME
     jnc     .ee_alpn
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_RESUMED
+    jnz     .ee_alpn                        ; resuming: no acknowledgment (RFC 6066 3)
     mov     dword [rdi], 0                  ; server_name: 00 00 00 00
     add     rdi, 4
 .ee_alpn:

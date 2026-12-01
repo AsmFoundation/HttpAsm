@@ -385,9 +385,11 @@ ha_tls_compress_choose:
 ;   message (header and body), rdx = its octets -> rax = the Certificate body's octets, decoded
 ;   at .peer (the peer-chain span), or minus an alert: decode_error for a body that does not read
 ;   (algorithm, uncompressed_length, compressed_certificate_message<1..2^24-1> and nothing after);
-;   illegal_parameter for an algorithm we did not list (RFC 8879 4's MUST: the sender's), or an
-;   uncompressed_length a Certificate message could not have here (its 4-octet header and body
-;   past the reassembly span: 5's same limit as without compression); bad_certificate for a
+;   illegal_parameter for an algorithm we did not list (RFC 8879 4's MUST: the sender's);
+;   bad_certificate for an uncompressed_length a Certificate message could not have here (its
+;   4-octet header and body past the reassembly span: 5's same limit as without compression,
+;   checked before any decoding - a message that cannot be decompressed within it, 4-7's alert,
+;   as OpenSSL answers and tlsfuzzer expects: M2 step 6d; illegal_parameter before), and for a
 ;   stream that does not decode in its algorithm, would write past uncompressed_length octets
 ;   (the decoder's -2: nothing is written past them), or ends short of them (4's MUSTs);
 ;   internal_error without the span (never: a Certificate comes only where one was asked for,
@@ -426,11 +428,13 @@ ha_tls_compress_take:
     bt      dword [r9 + httpasm_tls13_server_config.compression], eax
     jnc     .illegal
     mov     r12d, eax                       ; the algorithm
-    ; uncompressed_length: within the limit a Certificate message has here
+    ; uncompressed_length: within the limit a Certificate message has here - past it, a message
+    ; that cannot be decompressed (RFC 8879 4-7: bad_certificate, OpenSSL's answer too; the
+    ; limit itself is 5-5's, the one an uncompressed Certificate meets)
     CM_LOAD24 ecx, rsi + 4 + 2, r8
     lea     rax, [rcx + 4]
     cmp     rax, [rbx + httpasm_tls13_connection.message_capacity]
-    ja      .illegal                        ; (the engine's answer to a message past its span)
+    ja      .bad
     mov     rdi, [rbx + httpasm_tls13_connection.peer]
     test    rdi, rdi
     jz      .internal

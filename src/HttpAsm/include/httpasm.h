@@ -1741,12 +1741,21 @@ int httpasm_tls13_key_update_read(const uint8_t *body, size_t length);
  * ecdsa_secp521r1_sha512, rsa_pss_rsae_*, rsa_pss_pss_*), and the client's CertificateVerify is
  * verified against its leaf's key; httpasm_tls13_peer_certificates hands the chain over. Proving
  * the client holds the leaf's key is all the engine does: whether the chain is to be trusted
- * (issuers, names, dates, revocation) is the caller's to judge until M3's validation. Either
- * flag makes config->memory larger by max_message (the chain's span). */
+ * (issuers, names, dates, revocation) is the caller's to judge until M3's validation. Any of
+ * the three flags (_REQUEST, _REQUIRE, _POST) makes config->memory larger by max_message (the
+ * chain's span), which httpasm_tls13_request_certificate needs too. */
 #define HTTPASM_TLS_CLIENT_AUTH_REQUEST 1   /* config flags: ask for a client certificate (an
                                              * empty answer is taken: no client authentication) */
 #define HTTPASM_TLS_CLIENT_AUTH_REQUIRE 2   /* and end the handshake without one
                                              * (certificate_required); implies REQUEST */
+#define HTTPASM_TLS_CLIENT_AUTH_POST    512 /* config flags: the chain's span kept and nothing
+                                             * asked in the handshake - a certificate is asked
+                                             * for only after it, by
+                                             * httpasm_tls13_request_certificate, of a client that
+                                             * offered post_handshake_auth (RFC 9846 4.7.2 alone:
+                                             * what a server that authenticates some resources
+                                             * only wants; M2 step 6d). With _REQUEST or _REQUIRE
+                                             * the handshake asks as they say */
 #define HTTPASM_TLS_SERVER_GROUP_ORDER  4   /* the server's first group the client supports, even
                                              * at the cost of a HelloRetryRequest (default: its
                                              * first group the client sent a share for) */
@@ -1999,8 +2008,10 @@ typedef struct httpasm_tls13_ticket_state {
  * octets (1 to capacity), or 0 to send no ticket. take: the state an identity stands for, into
  * *state; return 0, or -1 for none. A store whose take deletes what it returns makes tickets
  * single-use (RFC 9846 8.1: the strongest defense against 0-RTT replays, which the engine then
- * relies on instead of a replay filter); one shared by machines resumes across them. Both are
- * called on the connection's own thread, any thread, possibly at once. */
+ * relies on instead of a replay filter - still holding a 0-RTT hello to the filter's freshness
+ * check, its expected arrival within 10 s of the clock's now: 8.3, against 0-RTT held back and
+ * delivered later); one shared by machines resumes across them. Both are called on the
+ * connection's own thread, any thread, possibly at once. */
 typedef int64_t (*httpasm_tls_ticket_store_fn)(void *context, const httpasm_tls13_ticket_state *state,
                                                uint8_t *identity, size_t capacity);
 typedef int (*httpasm_tls_ticket_take_fn)(void *context, const uint8_t *identity, size_t length,
@@ -2458,8 +2469,11 @@ void httpasm_tls13_output_done(httpasm_tls13_connection *c, size_t n);
 /* Seals application data into the output, records of up to 2^14 octets each (fewer under the
  * peer's record_size_limit): returns how many octets of data it took (as many as fit: fewer,
  * even 0, when the output is full: drain it and call again); or -1 before our Finished is out,
- * after our close_notify, or after a failure. A KeyUpdate the peer asked for goes first, and
- * under AES-GCM one of ours goes before the key's 2^24.5 records run out (RFC 9846 5.5). A
+ * after our close_notify, or after a failure. A KeyUpdate the peer asked for is queued by the
+ * receive that read the request - one for all the requests read while we send no data (RFC
+ * 9846 4.7.3's single update), the data we send then letting the next request have its own;
+ * when the output had no room for it then, it goes first here. Under AES-GCM one of ours goes
+ * before the key's 2^24.5 records run out (RFC 9846 5.5). A
  * client offering 0-RTT (4e) may send before the handshake completes: early data, up to its
  * session's allowance (0 once it is spent), until the server's EncryptedExtensions rejects it
  * or its Finished closes it (-1 then until our Finished). */
@@ -2485,7 +2499,8 @@ int httpasm_tls13_key_update(httpasm_tls13_connection *c, int request);
  * caller's). Application data and KeyUpdates may come before the answer begins, not between its
  * messages (unexpected_message). Returns 0; or -1 with nothing sent: the handshake not
  * completed, a failure or our close_notify, a client that did not offer post_handshake_auth, a
- * connection started without client authentication configured (its chain would have no span),
+ * connection started without client authentication configured (HTTPASM_TLS_CLIENT_AUTH_REQUEST,
+ * _REQUIRE, or _POST to ask only after the handshake: its chain would have no span),
  * a request already outstanding, the random source failing, the output full, or a client
  * connection (a client answers requests; it does not make them). */
 int httpasm_tls13_request_certificate(httpasm_tls13_connection *c);

@@ -338,7 +338,6 @@ RFC9846-9.3-3			spec	an introduction to 9.3's rules for extensible fields, each 
 RFC9846-9.3-4.3.1#*			M6	a terminating middlebox (a TLS proxy) is a role M6 decides
 RFC9846-9.3-4.4.1#*			M6	a forwarding middlebox is a role M6 decides
 RFC9846-9.3-4.4.2			M6	a forwarding middlebox is a role M6 decides
-RFC9846-A.1-2			option	the client writes an alert under the key the server reads when it can know it: after the ServerHello its handshake key, unless its 0-RTT still flows - then the early key (a server that took the 0-RTT reads it until EndOfEarlyData) until EncryptedExtensions settles the 0-RTT, the handshake key after a rejection
 RFC9846-B-1			design	the engines send no TLS 1.2 or older message
 RFC9846-B.3.1.4-2			design	the engines offer and negotiate only TLS 1.3's code points (the 11 schemes, the groups, the suites)
 RFC9846-C.1-1			app	the random source is the caller's (httpasm_tls_random is the library's: getrandom)
@@ -355,7 +354,6 @@ RFC9846-E-4			M3	certification path validation is M3's
 RFC9846-E-5			M3	an implementation with TLS 1.2 beside 1.3 is M3's (whose TLS 1.2 requires extended master secret)
 RFC9846-E.1-1			M3	a ticket's version matters once TLS 1.2 exists (M3); M2's sessions are all TLS 1.3
 RFC9846-E.1-2			M3	knowing whether a server supports TLS 1.3 matters once the client speaks TLS 1.2 (M3); M2's client speaks TLS 1.3 alone
-RFC9846-E.1-3			design	the client offers TLS 1.3 alone and refuses any other version with protocol_version (TlsClientRulesTests.RefusesWhatAServerMayNotSend: "no supported_versions (TLS 1.2)")
 RFC9846-E.1-4			app	retrying with older versions would be the caller's; the library never falls back by itself
 RFC9846-E.2-*			M3	negotiating TLS 1.2 with a TLS 1.2 client is M3's; M2's server refuses a hello without TLS 1.3 (protocol_version)
 RFC9846-E.3-2#1			M3	a ServerHello of TLS 1.2 is refused outright by M2's client (protocol_version), 0-RTT or not; TLS 1.2 is M3's

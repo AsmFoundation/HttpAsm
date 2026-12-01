@@ -2402,9 +2402,12 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
          a name, RFC 9846 9.2); anything else, and a configuration that does not fit, is
          internal_error. A second hello must name the same server (illegal_parameter: the
          configuration was chosen by the first). EncryptedExtensions acknowledges the name with
-         an empty server_name on every handshake, resumptions too: RFC 8448's resumed trace and
-         OpenSSL do, and RFC 6066's "MUST NOT include a server_name extension in the server
-         hello" when resuming was TLS 1.2's ServerHello, where TLS 1.3 never puts one.
+         an empty server_name on every full handshake, and not on a resumption (RFC 6066 3:
+         "When resuming a session, the server MUST NOT include a server_name extension in the
+         server hello" - TLS 1.3 moved the acknowledgment to EncryptedExtensions; BoringSSL and
+         rustls send none when resuming and BoGo's runner refuses one). Until M2 step 6c it went
+         on resumptions too, as RFC 8448's resumed trace and OpenSSL do (the rule read as TLS
+         1.2's ServerHello alone); BoGo's resumption tests all failed on it.
        - **The protocol** (RFC 7301): both configurations list protocols (a ProtocolNameList's
          contents, kept by pointer, checked at init: names of 1 to 255 octets, 2 to 65,535
          octets in all; a client's list must leave its largest ClientHello within one record).
@@ -2786,7 +2789,9 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
        compressed. A receiver takes a CompressedCertificate only where it offered one
        (unexpected_message otherwise): its fields whole (decode_error), its algorithm one it
        listed (illegal_parameter), its uncompressed_length within max_message less the header
-       (illegal_parameter: 5's same limit as without compression, before any decoding), its
+       (bad_certificate: 5's same limit as without compression, before any decoding - a message
+       that cannot be decompressed within it, 4's alert, as OpenSSL answers; illegal_parameter
+       until M2 step 6d's tlsfuzzer run), its
        data decoded into the peer-chain span with exactly that room - a stream that does not
        decode, would pass it or ends short of it is bad_certificate (4's MUSTs) - and the body
        then read as the Certificate (5: its rules, its alerts), while the transcript hashes the
@@ -3045,6 +3050,119 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
      Found on the way: the C header's `httpasm_tls13_negotiated` said 0 "before a ServerHello"
      without the server's retry; the engine answers 1 once a server sent its retry, with the
      scheme it chose from the first hello (tls/engine.asm said so; the header says so now).
+   - **6c, BoGo** (done 2026-12-01). BoringSSL's TLS test runner - ssl/test/runner, a TLS stack
+     in Go with fault injection, pinned at e9c7cc6 (2026-11-30): 8,118 cases - drives
+     `tests/bogo/shim.c`, the engine behind the runner's shim protocol (ssl/test/PORTING.md:
+     connect, the shim ID, a handshake as client or server under the test's flags, checks of
+     what the flags expect, the echo of every read inverted, resumptions, exit 89 for
+     "unimplemented"); `tests/bogo/run.sh` builds and runs it, and CI runs it after the tests.
+     The result: **658 pass, none fails**; 7,381 are unimplemented here (TLS 1.2 and older -
+     a runner offering no TLS 1.3, or refusing our hello with protocol_version, is one of those -
+     DTLS, QUIC, OCSP and SCTs, RFC 8701 GREASE, Channel ID, ALPS, raw public keys, PAKEs,
+     certificate selection among credentials, BoringSSL's callbacks and split handshakes); 79
+     are disabled in `tests/bogo/config.json`, each with its reason: RFC 9846's own rule where
+     BoringSSL's differs (a ClientHello legacy_version other than 0x0303 refused, 4.2.2's new
+     MUST; legacy_record_version ignored, 5.1; warning-level and unknown alerts taken as the
+     peer's failure, 6; illegal_parameter for duplicate extensions and an extension in the wrong
+     message, 4.2; early_data in a second hello refused at once), our defaults (the 11 schemes we
+     verify, our suite order, a session resumed under another suite of its hash, GREASE ECH with
+     no usable config as RFC 9849 6.1 advises, a CertificateRequest we cannot sign for declined
+     with an empty Certificate, change_cipher_spec only after a non-empty session id as RFC
+     8448's server), extensions not implemented (trust anchor IDs, tlsflags, PAKE: ignored as
+     unknown), and M3's (TLS 1.2 downgrades, the leaf's keyUsage). The shim configures the
+     engine as BoringSSL's shim configures BoringSSL - the server's own group order
+     (HTTPASM_TLS_SERVER_GROUP_ORDER), 100 KiB messages (BoringSSL's certificate-list bound),
+     0-RTT on a single-use ticket store - and reads off the wire what the engine does not report
+     (a HelloRetryRequest; a hello's versions, gathered across split records). What the runner
+     found, fixed, each with its tests:
+     - **The client's change_cipher_spec before its first protected record, alerts included**
+       (Appendix E.4). A client failing between the ServerHello and its second flight sealed its
+       alert under the handshake key (A.1's SHOULD) with its change_cipher_spec still unsent; a
+       compatibility-mode server that reads none before it (the runner's) took the alert for a
+       bad change_cipher_spec. `ha_tls_fail` sends the change_cipher_spec first.
+       `TlsClientRulesTests.RefusesWhatAServerMayNotSend` checks the order on all its cases (the
+       scripted server's `Taken`); removing the fix fails 28 of them.
+     - **An older version's ServerHello gets protocol_version** (Appendix E.1's MUST). The
+       TLS 1.3 rules judged the hello first and refused a TLS 1.2 hello's renegotiation_info or a
+       TLS 1.0 hello's missing extensions block with other alerts (the runner's
+       MinimumVersion-Client tests met decode_error); a loose walk of its extensions now finds
+       supported_versions first. Two new rules cases; removing the walk fails both.
+     - **No server_name acknowledgment on a resumption** (RFC 6066 3: "When resuming a session,
+       the server MUST NOT include a server_name extension"). Our server acknowledged it on every
+       handshake, reading the rule as TLS 1.2's ServerHello's, as RFC 8448's resumed trace and
+       OpenSSL do; BoringSSL and rustls send none, and the runner refused every resumption of
+       ours. `ReproducesRfc8448sResumedHandshake` now replays section 4 where it holds: the
+       trace's EncryptedExtensions without the acknowledgment, our Finished, the client's
+       Finished and the application keys derived by the test over our transcript.
+     - **Tickets packed** four to a record (HTTPASM_TLS_TICKETS_PENDING, what a client of ours
+       keeps from one record), not one record each: fewer records and AEAD operations, and the
+       runner's packing check passes. `PacksItsTicketsFourToARecord` (2, 5 and 8 tickets).
+     - **Freshness with a single-use store** (8.3). A server whose single-use store stands for
+       the replay filter took 0-RTT whatever the ticket's age said (the runner sent an hour's
+       skew); the expected arrival must now lie within 10 s of now either way (TE_FRESHNESS,
+       8.3's figure), or the handshake goes on at 1-RTT. `UsesTheCallersStore`'s new cases
+       (10,001 ms either way refused, 10,000 taken); removing the check fails it.
+   - **6d, tlsfuzzer** (done 2026-12-01). tlsfuzzer - Red Hat's TLS suite of scripted probes,
+     each probe one connection whose every message the script writes and whose every answer it
+     checks, over tlslite-ng - pinned at 51aad6e (2026-11-18) with tlslite-ng 7e95ea1
+     (2026-08-03): `tests/tlsfuzzer/run.sh` builds httpasm-serve (`tests/interop/serve.c`:
+     HttpAsm's server as a program - HTTP over TLS, or an echo server on the engine itself for
+     the record-length, post-handshake-authentication and KeyUpdate scripts), makes a venv of
+     pinned packages (ecdsa; brotli, zstandard and zstd for certificate compression; kyber-py for
+     ML-KEM) and runs tlsfuzzer's scripts_retention.py over `tests/tlsfuzzer/httpasm.json`:
+     twelve server configurations (the RSA certificate with the defaults and with max_message
+     131,396 for the hellos of 64 KiB and more; certificate compression, without and with client
+     authentication; client authentication with every key kind as the client's; RSASSA-PSS,
+     ECDSA on three curves, Ed25519 and Ed448 certificates; the echo server), 59 script runs,
+     18,400 to 20,500 probes a run (the length and fuzzing scripts draw cases afresh) in 6
+     minutes. CI runs it after BoGo. The result: **every script
+     passes**; 60 probes are expected failures and 390 are excluded, each kind explained in the
+     configuration: TLS 1.2 and the CCM suites are not served; an empty key_exchange is
+     decode_error (its syntax, key_exchange<1..2^16-1>), where tlsfuzzer expects
+     illegal_parameter; every change_cipher_spec before the peer's Finished is dropped (RFC 9846
+     5's MUST), where tlsfuzzer refuses a second; a Finished past max_message is refused at its
+     header (illegal_parameter, as OpenSSL and BoringSSL answer a message past their bounds); a
+     second ClientHello with its extensions reordered is taken, as OpenSSL 3.5 takes it (4.1.2
+     binds the client; the server checks what the negotiation rests on); one certificate per
+     configuration (choosing among several by the client's schemes is M3's); no ticket for a
+     hello without psk_key_exchange_modes (4.2.9's SHOULD NOT). Not run: the brainpool and ML-DSA
+     scripts (not built), the external-PSK ones (not in the API), non-support (for servers
+     without TLS 1.3) and minerva (a timing campaign of its own; tests/ct covers the signing).
+     What the scripts found, fixed, each with its tests:
+     - **The second ClientHello ended the skipping of early data.** After a HelloRetryRequest
+       the server went on skipping records that failed to open (TF_SKIP_EARLY) past the second
+       hello, so a bad record after it - which the client never sends as early data - spent the
+       first hello's 16 KiB budget and became unexpected_message instead of bad_record_mac.
+       `.second` clears it. `TlsServerEdgeTests.EndsTheSkippingAtTheSecondHello` (4 octets and
+       16,000 skipped before); removing the fix fails both.
+     - **A KeyUpdate request answered as it is read** (the design above said "sealed at once";
+       the engine had owed it to our next application data). A client that sends half a
+       request, then a KeyUpdate asking for ours, and waits for it, waited forever on a server
+       waiting for the rest. The receive queues our answer now; the requests read while we send
+       no data share it (4.7.3: several received while silent get a single update - BoGo's
+       KeyUpdate-Requested refuses a second); an output without room keeps it owed for the next
+       send. `AnswersAKeyUpdateRequestAtOnce` (engine) and
+       `AnswersAKeyUpdateRequestBeforeTheRequestIsWhole` (the HTTPS server); removing the
+       answer fails both.
+     - **A CompressedCertificate whose uncompressed_length passes the limit is
+       bad_certificate** (RFC 8879 4's alert for a certificate that cannot be decompressed, and
+       OpenSSL 3.5's answer to tlsfuzzer's probe), not illegal_parameter; the limit is still 5's,
+       the one an uncompressed Certificate meets.
+     - **Post-handshake authentication alone**: HTTPASM_TLS_CLIENT_AUTH_POST keeps the chain's
+       span without asking in the handshake, so `httpasm_tls13_request_certificate` can ask a
+       client that offered post_handshake_auth later - what a server that authenticates some
+       resources only wants, and what tlsfuzzer's script expects (no request in the handshake).
+       `AsksOnlyAfterTheHandshakeUnderThePostFlag`; the script passes with RSA, P-256, Ed25519
+       and RSA-PSS clients, its KeyUpdate and declining variants included.
+     - **Tested since**: a deferred HTTP/2 answer that arrives after the TLS layer failed is
+       dropped, never sealed (`DropsAnAnswerThatComesAfterTheFailure`: the tls.asm markers only
+       a race had taken); a handshake kept busy by change_cipher_spec records every 100 ms still
+       ends within its idle windows (`ClosesAHandshakeKeptBusyByDroppedRecords`: dropped records
+       hold no connection open).
+     - **BoGo's shim keeps a held clock** (the wall clock's first reading, moved by
+       -resumption-delay alone, as BoringSSL's shim): TLS13-TestValidTicketAge checks the age
+       exactly, and the running clock added the milliseconds between the ticket and the next
+       hello under load.
 
 **M3: TLS 1.2 + certificates**:
 1. *Documents:*

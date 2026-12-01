@@ -567,6 +567,11 @@ internal sealed unsafe class HttpsWire : IDisposable
     /// <summary>Every octet sent to the socket, in order: a replay's source.</summary>
     public List<byte> Sent { get; } = [];
 
+    /// <summary>The octets the socket brought, opened or not: after a failure the engine opens
+    /// nothing more (<see cref="Feed"/> drops it), so this count is how a test tells that nothing
+    /// came after an alert.</summary>
+    public long ReceivedOctets { get; private set; }
+
     /// <summary>The octets of each socket send at most (0: whatever the engine queued, at once).
     /// With <see cref="SegmentPauseMs"/>, the server reads records a few octets at a time.</summary>
     public int Segment { get; set; }
@@ -729,6 +734,7 @@ internal sealed unsafe class HttpsWire : IDisposable
                 continue;                       // once more: the condition may hold at the end
             }
 
+            ReceivedOctets += n;
             Feed(buffer.AsSpan(0, n));
         }
     }
