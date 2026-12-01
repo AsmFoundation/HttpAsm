@@ -2532,6 +2532,8 @@ h2_dispatch:
     je      .deferred
     cmp     eax, X_POSTED                   ; answered from another thread before returning
     je      .deferred
+    cmp     eax, X_UPSTREAM                 ; sent to an upstream: answered in its done()
+    je      .deferred
     cmp     eax, X_RESPONDED
     je      .answered
     ; No answer: 500, for this stream only. HSF_IN_HANDLER is still set, so a stream this

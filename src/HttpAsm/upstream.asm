@@ -1,0 +1,2083 @@
+; =============================================================================
+; upstream.asm - phase G's asynchronous upstream client (docs/DESIGN.md, section 7, phase G):
+; HTTP/1.1 requests to upstream servers, sent and answered inside the server's own workers.
+;
+; A handler calls httpasm_exchange_send and returns. The worker that read the request then drives
+; a connection to one of the upstream's members in its own loop, beside the connections it
+; accepted, and when the answer is whole it calls the caller's done() on that same worker, where
+; httpasm_exchange_respond applies the answer at once (ha_completion_apply): no other thread, no
+; post, no eventfd. A probe that did the same from threads of its own spent 17-35 us of each
+; request on the hand-off between them (ContainersAsm benchmarks/results/2026-12-01-request-costs).
+;
+; How the parts fit the driver (driver.inc, "Phase G"):
+;   - An upstream connection is a conn with C_UPSTREAM, followed by a upx in the same block. It
+;     is registered like an accepted one (its pointer as epoll data or io_uring user_data);
+;     ha_interest_mask gives its events from its state, and the dispatchers hand them to
+;     ha_up_event. Under io_uring it only ever has polls (no RECV or SEND): the same
+;     non-blocking system calls serve both backends here. The generic close, reap and free
+;     apply to it unchanged; up_close keeps this file's books first.
+;   - Each worker has a pool per upstream it used (worker.pools): idle connections, newest first;
+;     requests waiting for a connection; the connections open to each member. Nothing in a
+;     pool is shared, so nothing takes a lock. The one shared part is each member's rest
+;     (upstream.down_until), plain 8-octet stores and loads.
+;   - Every open upstream connection has exactly one timer, on the worker's min-heap
+;     (worker.uheap, keyed by conn.deadline): the dial, the response's head, a body's next
+;     octets, or the kept-alive idle close. The deadline list cannot hold them: it stays ordered
+;     only because all of its entries use the server's one idle timeout.
+;   - The codecs are the core's, as the blocking client uses them (client.asm): the request
+;     writer, the response parser, the chunked decoder, the trailer parser. The response is read
+;     with the same rules, made resumable: a state per step (US_*), advanced as octets arrive.
+;
+; Retries: a request goes to another connection only when it provably never left (the dial
+; failed; a kept-alive connection was found closed before it was written), or when it is
+; idempotent (RFC 9110 9.2.2) and was sent on a reused connection that closed before any octet
+; of the answer came (RFC 9112 9.3.1 allows a user agent to retry those). A failed dial rests its
+; member for fail_ms, on every worker. While no member can take a request it waits, tried again
+; every HA_UP_TICK_MS (Caddy's lb_try_interval) until try_ms passed since its first attempt.
+;
+; done() never runs inside httpasm_exchange_send: a failure found there (a write to a reused
+; connection that fails at once) waits on worker.up_later and is delivered at the end of the
+; worker's turn (ha_up_expire). Inside done(), the exchange is X_CALLBACK; the answer it gives
+; is applied without driving the client's connection, which up_deliver's caller drives once
+; done() returned, so no handler ever runs nested inside another's callback.
+; =============================================================================
+default rel
+%include "httpasm.inc"
+%include "internal/driver.inc"
+extern ha_method_lookup
+
+SYS_connect         equ 42
+SYS_getsockopt      equ 55
+SO_ERROR            equ 4
+MSG_PEEK            equ 0x02
+EINPROGRESS         equ 115
+ETIMEDOUT           equ 110
+ECONNREFUSED        equ 111
+ECONNRESET          equ 104
+EMSGSIZE            equ 90
+ECANCELED           equ 125
+HA_UP_MAX_MEMBERS   equ 64
+HA_UP_TICK_MS       equ 250     ; how often waiting requests are tried again (Caddy's lb_try_interval)
+HA_UP_HEAD_ROOM     equ 1024    ; the serialized request's first guess for its head
+HA_UP_SLACK         equ 65536   ; input beyond head + max_response: a head, chunk lines, trailers
+; up_fail's kinds
+UF_NONE             equ 0       ; the request fails with the error
+UF_DIAL             equ 1       ; the dial failed: the member rests, the request goes elsewhere
+UF_UNSENT           equ 2       ; never left, or safe to repeat: elsewhere, no member rests
+
+section .text
+
+; -----------------------------------------------------------------------------
+; httpasm_upstream *httpasm_upstream_create(const httpasm_upstream_options *options, int *error)
+;   An upstream with these settings (httpasm.h). Every member is checked: a port, its flags
+;   known (HTTPASM_UPSTREAM_MEMBER_PLAIN), its reserved fields zero; so are the policy and the
+;   options' reserved field. The members are copied; a zero setting takes its default
+;   (driver.inc's HA_UP_*). Each member's rest starts at 0 (not resting).
+;   In: rdi = options, rsi = error (may be NULL).
+;   Out: rax = the upstream, or 0 with *error = -EINVAL (a check failed) or -ENOMEM.
+; -----------------------------------------------------------------------------
+global httpasm_upstream_create:function (httpasm_upstream_create.end - httpasm_upstream_create)
+align 16
+httpasm_upstream_create:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     rbx, rdi                        ; options
+    mov     r12, rsi                        ; error
+    xor     r13d, r13d                      ; the upstream, once allocated
+    mov     r15d, -EINVAL
+    test    rbx, rbx
+    jz      .fail
+    mov     r14d, [rbx + httpasm_upstream_options.member_count]
+    test    r14d, r14d
+    jz      .fail
+    cmp     r14d, HA_UP_MAX_MEMBERS
+    ja      .fail
+    cmp     qword [rbx + httpasm_upstream_options.members], 0
+    je      .fail
+    cmp     dword [rbx + httpasm_upstream_options.policy], HTTPASM_UPSTREAM_ROUND_ROBIN
+    ja      .fail                           ; (unsigned: every other value is unknown)
+    cmp     qword [rbx + httpasm_upstream_options.reserved], 0
+    jne     .fail
+    mov     rdx, [rbx + httpasm_upstream_options.members]
+    mov     ecx, r14d
+.check:
+    cmp     word [rdx + httpasm_upstream_member.port], 0
+    je      .fail
+    cmp     word [rdx + httpasm_upstream_member.reserved0], 0
+    jne     .fail
+    cmp     dword [rdx + httpasm_upstream_member.flags], HTTPASM_UPSTREAM_MEMBER_PLAIN
+    jne     .fail
+    cmp     dword [rdx + httpasm_upstream_member.reserved1], 0
+    jne     .fail
+    add     rdx, httpasm_upstream_member_size
+    dec     ecx
+    jnz     .check
+
+    mov     r15d, -ENOMEM
+    mov     edi, 1
+    mov     esi, upstream_size
+    call    calloc wrt ..plt
+    test    rax, rax
+    jz      .fail
+    mov     r13, rax
+    mov     edi, r14d
+    shl     edi, 4                          ; 16 octets a member
+    call    malloc wrt ..plt
+    mov     [r13 + upstream.members], rax
+    test    rax, rax
+    jz      .fail
+    mov     rdi, rax
+    mov     rsi, [rbx + httpasm_upstream_options.members]
+    mov     ecx, r14d
+    shl     ecx, 4
+    rep     movsb
+    mov     edi, r14d
+    mov     esi, 8
+    call    calloc wrt ..plt
+    mov     [r13 + upstream.down_until], rax
+    test    rax, rax
+    jz      .fail
+
+    ; The settings: each zero one takes its default.
+    mov     [r13 + upstream.member_count], r14d
+    mov     eax, [rbx + httpasm_upstream_options.policy]
+    mov     [r13 + upstream.policy], eax
+%macro UP_SETTING 3                         ; destination field, source field, default
+    mov     eax, [rbx + httpasm_upstream_options.%2]
+    mov     ecx, %3
+    test    eax, eax
+    cmovz   eax, ecx
+    mov     [r13 + upstream.%1], eax
+%endmacro
+    UP_SETTING connect_ms, connect_timeout_ms, HA_UP_CONNECT_MS
+    UP_SETTING response_ms, response_timeout_ms, HA_UP_RESPONSE_MS
+    UP_SETTING keepalive_ms, keepalive_ms, HA_UP_KEEPALIVE_MS
+    UP_SETTING fail_ms, fail_duration_ms, HA_UP_FAIL_MS
+    UP_SETTING try_ms, try_duration_ms, HA_UP_TRY_MS
+    UP_SETTING max_conns, max_connections, HA_UP_MAX_CONNS
+    mov     rax, [rbx + httpasm_upstream_options.max_response]
+    mov     ecx, HA_UP_MAX_RESPONSE
+    test    rax, rax
+    cmovz   rax, rcx
+    mov     [r13 + upstream.max_response], rax
+    mov     rax, r13
+    jmp     .out
+
+.fail:
+    test    r13, r13
+    jz      .report
+    mov     rdi, r13                        ; what was allocated goes
+    call    httpasm_upstream_destroy
+.report:
+    test    r12, r12
+    jz      .null
+    mov     [r12], r15d
+.null:
+    xor     eax, eax
+.out:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; void httpasm_upstream_destroy(httpasm_upstream *upstream)
+;   Frees an upstream and its two arrays (either may be 0, as create's failures leave them).
+;   Footgun (httpasm.h): only after every server that used it stopped. NULL does nothing.
+;   In: rdi = upstream. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+global httpasm_upstream_destroy:function (httpasm_upstream_destroy.end - httpasm_upstream_destroy)
+align 16
+httpasm_upstream_destroy:
+    test    rdi, rdi
+    jz      .out
+    push    rbx
+    mov     rbx, rdi
+    mov     rdi, [rbx + upstream.members]
+    call    free wrt ..plt
+    mov     rdi, [rbx + upstream.down_until]
+    call    free wrt ..plt
+    mov     rdi, rbx
+    call    free wrt ..plt
+    pop     rbx
+.out:
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; int httpasm_exchange_send(httpasm_exchange *exchange, httpasm_upstream *upstream,
+;                           const httpasm_request *request, const uint8_t *body, size_t length,
+;                           httpasm_upstream_done done, void *context)
+;   Sends the request for this exchange and returns at once (httpasm.h). Only in the exchange's
+;   handler (X_IN_HANDLER) or in a done() of its own (X_CALLBACK): both run on the exchange's
+;   worker, the only thread that may touch its pools. The request is framed as
+;   httpasm_client_send frames it (Content-Length from length, or 0 for POST, PUT and PATCH;
+;   only HTTPASM_REQUEST_CLOSE kept of the caller's flags) and serialized once with its body, so
+;   the caller's request and body may go when this returns, and a retry sends the same octets.
+;   Then the exchange is X_UPSTREAM: deferred for its connection, answerable only in done().
+;   In: rdi = exchange, rsi = upstream, rdx = request, rcx = body, r8 = length, r9 = done,
+;       [rsp + 8] = context.
+;   Out: eax = 0; -EINVAL (a NULL argument, a body pointer missing for a length, or not in the
+;   handler or done()); -ECANCELED (the worker ended); -HTTPASM_ERROR_* (the writer refused the
+;   request: nothing sent, the exchange unchanged); -ENOMEM.
+; -----------------------------------------------------------------------------
+SND_REQUEST equ 0       ; httpasm_request: the caller's, with this client's framing
+SND_CAP     equ 96      ; the serialized block's capacity
+SND_BYTES   equ 104     ; the block
+SND_TOTAL   equ 112     ; its octets: head and body
+SND_FRAME   equ 120     ; six pushes + 120: aligned for the calls
+SND_CONTEXT equ SND_FRAME + 56      ; the 7th argument, past the pushes and the return address
+global httpasm_exchange_send:function (httpasm_exchange_send.end - httpasm_exchange_send)
+align 16
+httpasm_exchange_send:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, SND_FRAME
+    mov     rbx, rdi                        ; exchange
+    mov     rbp, rsi                        ; upstream
+    mov     r12, rdx                        ; request
+    mov     r13, rcx                        ; body
+    mov     r14, r8                         ; length
+    mov     r15, r9                         ; done
+    mov     eax, -EINVAL
+    test    rbx, rbx
+    jz      .out
+    test    rbp, rbp
+    jz      .out
+    test    r12, r12
+    jz      .out
+    test    r15, r15
+    jz      .out
+    test    r14, r14
+    jz      .body_known
+    test    r13, r13
+    jz      .out
+.body_known:
+    mov     ecx, [rbx + exchange.state]
+    cmp     ecx, X_IN_HANDLER
+    je      .answerable
+    cmp     ecx, X_CALLBACK
+    jne     .out
+.answerable:
+    mov     rcx, [rbx + exchange.conn]
+    mov     rcx, [rcx + conn.worker]
+    mov     eax, -ECANCELED
+    cmp     dword [rcx + worker.up_closed], 0
+    jne     .out
+
+    ; The request with this client's framing (as httpasm_client_send frames it).
+    lea     rdi, [rsp + SND_REQUEST]
+    mov     rsi, r12
+    mov     ecx, httpasm_request_size
+    rep     movsb
+    mov     rdi, [rsp + SND_REQUEST + httpasm_request.method]
+    mov     esi, [rsp + SND_REQUEST + httpasm_request.method_length]
+    call    ha_method_lookup
+    mov     [rsp + SND_REQUEST + httpasm_request.method_id], ax
+    and     dword [rsp + SND_REQUEST + httpasm_request.flags], HTTPASM_REQUEST_CLOSE
+    test    r14, r14
+    jnz     .with_length
+    cmp     eax, HTTPASM_METHOD_POST        ; methods that define content get Content-Length: 0
+    je      .with_length                    ; (RFC9110-8.6-5#1); others send none (8.6-5#2)
+    cmp     eax, HTTPASM_METHOD_PUT
+    je      .with_length
+    cmp     eax, HTTPASM_METHOD_PATCH
+    jne     .framed
+.with_length:
+    or      dword [rsp + SND_REQUEST + httpasm_request.flags], HTTPASM_REQUEST_CONTENT_LENGTH
+    mov     [rsp + SND_REQUEST + httpasm_request.content_length], r14
+.framed:
+
+    ; Serialized once, head then body in one block. The head's size is not known before writing
+    ; it: its room starts at HA_UP_HEAD_ROOM and doubles until it fits.
+    lea     rax, [r14 + HA_UP_HEAD_ROOM]
+    mov     [rsp + SND_CAP], rax
+.allocate:
+    mov     rdi, [rsp + SND_CAP]
+    call    malloc wrt ..plt
+    test    rax, rax
+    jz      .no_memory
+    mov     [rsp + SND_BYTES], rax
+    mov     rdi, rax
+    mov     rsi, [rsp + SND_CAP]
+    sub     rsi, r14                        ; the head's room: the rest is the body's
+    lea     rdx, [rsp + SND_REQUEST]
+    call    httpasm_h1_write_request
+    test    rax, rax
+    jnz     .written
+    mov     rdi, [rsp + SND_BYTES]          ; too small: twice the head's room
+    call    free wrt ..plt
+    mov     rax, [rsp + SND_CAP]
+    sub     rax, r14
+    shl     rax, 1
+    add     rax, r14
+    mov     [rsp + SND_CAP], rax
+    jmp     .allocate
+.written:
+    js      .refused
+    mov     rdi, [rsp + SND_BYTES]
+    add     rdi, rax
+    mov     rsi, r13
+    mov     rcx, r14
+    rep     movsb                           ; the body after the head (nothing for no body)
+    add     rax, r14
+    mov     [rsp + SND_TOTAL], rax
+
+    ; Its record.
+    mov     edi, usend_size
+    call    malloc wrt ..plt
+    test    rax, rax
+    jz      .no_memory_bytes
+    mov     r12, rax                        ; the record (the caller's request is not used again)
+    mov     [r12 + usend.exchange], rbx
+    mov     [r12 + usend.done], r15
+    mov     rax, [rsp + SND_CONTEXT]
+    mov     [r12 + usend.context], rax
+    mov     rax, [rsp + SND_BYTES]
+    mov     [r12 + usend.bytes], rax
+    mov     rax, [rsp + SND_TOTAL]
+    mov     [r12 + usend.length], rax
+    movzx   eax, word [rsp + SND_REQUEST + httpasm_request.method_id]
+    mov     [r12 + usend.method], eax
+    xor     eax, eax
+    test    dword [rsp + SND_REQUEST + httpasm_request.flags], HTTPASM_REQUEST_CLOSE
+    setnz   al
+    mov     [r12 + usend.close], eax
+    mov     qword [r12 + usend.next], 0
+    mov     qword [r12 + usend.error], 0    ; (and .pad)
+    mov     rcx, [rbx + exchange.conn]
+    mov     r13, [rcx + conn.worker]
+    mov     rax, [r13 + worker.now_ms]
+    mov     [r12 + usend.started], rax
+
+    ; The worker's pool for this upstream.
+    mov     rdi, r13
+    mov     rsi, rbp
+    call    pool_find
+    test    rax, rax
+    jz      .no_memory_send
+    mov     rbp, rax
+
+    ; From here the exchange is the worker's to answer, in done(). up_dispatch may already find
+    ; a failure; under in_send it waits for the turn's end (up_deliver).
+    mov     dword [rbx + exchange.state], X_UPSTREAM
+    inc     dword [r13 + worker.in_send]
+    mov     rdi, rbp
+    mov     rsi, r12
+    call    up_dispatch
+    dec     dword [r13 + worker.in_send]
+    xor     eax, eax
+    jmp     .out
+
+.refused:
+    mov     rbx, rax                        ; -HTTPASM_ERROR_*: nothing sent
+    mov     rdi, [rsp + SND_BYTES]
+    call    free wrt ..plt
+    mov     rax, rbx
+    jmp     .out
+.no_memory_send:
+    mov     rdi, r12
+    call    free wrt ..plt
+.no_memory_bytes:
+    mov     rdi, [rsp + SND_BYTES]
+    call    free wrt ..plt
+.no_memory:
+    mov     eax, -ENOMEM
+.out:
+    add     rsp, SND_FRAME
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; pool_find: the worker's pool for an upstream, made on its first use (with a zeroed count of
+; open connections per member). In: rdi = worker, rsi = upstream. Out: rax = the pool, or 0
+; (no memory). Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+pool_find:
+    mov     rax, [rdi + worker.pools]
+.scan:
+    test    rax, rax
+    jz      .new
+    cmp     [rax + upool.upstream], rsi
+    je      .found
+    mov     rax, [rax + upool.next]
+    jmp     .scan
+.found:
+    ret
+.new:
+    push    rbx
+    push    r12
+    push    r13
+    mov     rbx, rdi
+    mov     r12, rsi
+    mov     edi, 1
+    mov     esi, upool_size
+    call    calloc wrt ..plt
+    test    rax, rax
+    jz      .none
+    mov     r13, rax
+    mov     [r13 + upool.upstream], r12
+    mov     [r13 + upool.worker], rbx
+    mov     edi, [r12 + upstream.member_count]
+    mov     esi, 4
+    call    calloc wrt ..plt
+    test    rax, rax
+    jz      .free_pool
+    mov     [r13 + upool.open], rax
+    mov     rax, [rbx + worker.pools]
+    mov     [r13 + upool.next], rax
+    mov     [rbx + worker.pools], r13
+    mov     rax, r13
+    jmp     .done
+.free_pool:
+    mov     rdi, r13
+    call    free wrt ..plt
+.none:
+    xor     eax, eax
+.done:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; -----------------------------------------------------------------------------
+; up_dispatch: places a request: on an idle connection (newest first, after the blocking client's
+; idle check), else on a new one to the member the policy picks, else it waits - for a
+; connection to free, or the next tick - until its window closes (try_ms while no member can
+; take it, response_ms while every member is at max_conns), then fails.
+;   In: rdi = pool, rsi = usend (not on any list). Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+up_dispatch:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 16                         ; a peek's octet
+    mov     rbx, rdi                        ; pool
+    mov     r12, rsi                        ; usend
+    mov     r14, [rbx + upool.worker]
+.idle:
+    mov     r13, [rbx + upool.idle]
+    test    r13, r13
+    jz      .new
+    mov     rdi, r13
+    call    idle_unlink
+    mov     dword [r13 + conn.state], US_SENDING    ; off the idle list: up_close must not unlink it
+    ; Still open? One non-blocking peek, as httpasm_client_send looks before it sends: EAGAIN is
+    ; the usual answer. The end of the stream (the upstream closed it), octets no request asked
+    ; for (RFC9112-9.2-3), or an error: the connection is done, and the next one is tried.
+    mov     edi, [r13 + conn.fd]
+    mov     rsi, rsp
+    mov     edx, 1
+    mov     r10d, MSG_PEEK | MSG_DONTWAIT
+    xor     r8d, r8d
+    xor     r9d, r9d
+    mov     eax, SYS_recvfrom
+    syscall
+    cmp     rax, -EAGAIN
+    je      .take
+    cmp     rax, -EINTR
+    je      .take                           ; a signal, not the socket: nothing learned
+    mov     rdi, r13
+    call    up_close
+    jmp     .idle
+.take:
+    mov     rdi, r13
+    mov     rsi, r12
+    call    up_assign
+    jmp     .out
+
+.new:
+    mov     rdi, rbx
+    call    member_pick                     ; eax = the member, or -1 with edx = the reason
+    test    eax, eax
+    js      .none
+    mov     r13d, eax
+    mov     rdi, rbx
+    mov     esi, r13d
+    mov     rdx, r12
+    call    up_open                         ; eax = 0, or -errno with edx = 1: the member's fault
+    test    eax, eax
+    jz      .out
+    test    edx, edx
+    jnz     .new                            ; the member rests now: another one
+    mov     r15d, 1                         ; a local failure (no descriptor, no memory): it waits
+    jmp     .wait                           ; for a tick, as when no member can take it
+.none:
+    mov     r15d, edx                       ; 1: every member resting; 2: every one at max_conns
+.wait:
+    mov     rcx, [rbx + upool.upstream]
+    mov     edx, [rcx + upstream.try_ms]
+    cmp     r15d, 2
+    jne     .window
+    mov     edx, [rcx + upstream.response_ms]
+.window:
+    mov     rax, [r14 + worker.now_ms]
+    sub     rax, [r12 + usend.started]
+    cmp     rax, rdx
+    jae     .give_up
+    mov     qword [r12 + usend.next], 0     ; the waiting list's tail
+    mov     rax, [rbx + upool.waiting_tail]
+    test    rax, rax
+    jz      .first
+    mov     [rax + usend.next], r12
+    jmp     .tail
+.first:
+    mov     [rbx + upool.waiting], r12
+.tail:
+    mov     [rbx + upool.waiting_tail], r12
+    cmp     qword [rbx + upool.retry_at], 0
+    jne     .out                            ; a tick is coming already
+    mov     rax, [r14 + worker.now_ms]
+    add     rax, HA_UP_TICK_MS
+    mov     [rbx + upool.retry_at], rax
+    jmp     .out
+.give_up:
+    mov     esi, -ECONNREFUSED
+    mov     eax, -ETIMEDOUT
+    cmp     r15d, 2
+    cmove   esi, eax
+    mov     rdi, r12
+    call    up_fail_request
+.out:
+    add     rsp, 16
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; -----------------------------------------------------------------------------
+; member_pick: the member a new connection goes to: one not resting (its down_until passed) with
+; fewer than max_conns open on this worker, in the policy's order - FIRST from member 0, ROUND_ROBIN
+; from the upstream's shared counter (lock xadd: every worker advances it).
+;   In: rdi = pool. Out: eax = the member, or -1 with edx = 1 (every member resting) or 2 (none
+;   resting at max_conns: a connection must free). Clobbers rcx, rdx, rsi, r8-r11.
+; -----------------------------------------------------------------------------
+align 16
+member_pick:
+    mov     r8, [rdi + upool.upstream]
+    mov     r9, [rdi + upool.worker]
+    mov     r9, [r9 + worker.now_ms]
+    mov     r10d, [r8 + upstream.member_count]
+    xor     r11d, r11d                      ; the first member to try
+    cmp     dword [r8 + upstream.policy], HTTPASM_UPSTREAM_ROUND_ROBIN
+    jne     .start
+    mov     eax, 1
+    lock xadd [r8 + upstream.rr], eax
+    xor     edx, edx
+    div     r10d
+    mov     r11d, edx
+.start:
+    xor     ecx, ecx                        ; members tried
+    xor     esi, esi                        ; 1 once a member was skipped for max_conns
+.next:
+    cmp     ecx, r10d
+    jae     .none
+    lea     eax, [r11 + rcx]
+    cmp     eax, r10d
+    jb      .in_range
+    sub     eax, r10d
+.in_range:
+    inc     ecx
+    mov     rdx, [r8 + upstream.down_until]
+    cmp     [rdx + rax * 8], r9
+    ja      .next                           ; resting
+    mov     rdx, [rdi + upool.open]
+    mov     edx, [rdx + rax * 4]
+    cmp     edx, [r8 + upstream.max_conns]
+    jb      .found
+    mov     esi, 1
+    jmp     .next
+.found:
+    ret
+.none:
+    mov     eax, -1
+    lea     edx, [rsi + 1]                  ; 1: resting; 2: at max_conns
+    ret
+
+; -----------------------------------------------------------------------------
+; member_rest: a dial to the member failed; it rests fail_ms from now, on every worker.
+;   In: rdi = pool, esi = member. Clobbers rax, rcx, rdx.
+; -----------------------------------------------------------------------------
+align 16
+member_rest:
+    mov     rdx, [rdi + upool.upstream]
+    mov     ecx, [rdx + upstream.fail_ms]
+    mov     rax, [rdi + upool.worker]
+    add     rcx, [rax + worker.now_ms]
+    mov     rax, [rdx + upstream.down_until]
+    mov     esi, esi
+    mov     [rax + rsi * 8], rcx
+    ret
+
+; -----------------------------------------------------------------------------
+; up_open: a new connection to a member for a request: the block (conn and upx), its input and
+; the response's records, a non-blocking socket, the connect, the registration with the worker's
+; wait (epoll now; io_uring at the next submission), and the dial's timer. Room on the timer heap
+; is reserved first, so no later timer of this connection can fail for memory.
+;   In: rdi = pool, esi = member, rdx = usend.
+;   Out: eax = 0 (dialling; the request is the connection's), or -errno with edx = 1 when the
+;   member is at fault (the connect was refused at once: it rests now) or 0 when this side is
+;   (no memory, no descriptor). On failure nothing is left: the request is the caller's again.
+;   Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+UO_ADDRESS  equ 0       ; sockaddr_in
+UO_EVENT    equ 16      ; epoll_event (12, packed) / an option value
+UO_FRAME    equ 32      ; five pushes + 32: aligned
+align 16
+up_open:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, UO_FRAME
+    mov     rbx, rdi                        ; pool
+    mov     r14d, esi                       ; member
+    mov     r12, rdx                        ; usend
+    xor     r13d, r13d                      ; the connection, once allocated
+    mov     rdi, [rbx + upool.worker]
+    call    heap_reserve
+    test    eax, eax
+    jnz     .local_failure
+    mov     edi, 1
+    mov     esi, UPX + upx_size
+    call    calloc wrt ..plt
+    test    rax, rax
+    jz      .no_memory
+    mov     r13, rax
+    mov     rax, [rbx + upool.worker]
+    mov     [r13 + conn.worker], rax
+    mov     dword [r13 + conn.fd], -1
+    mov     dword [r13 + conn.flags], C_UPSTREAM
+    mov     dword [r13 + conn.state], US_CONNECTING
+    mov     [r13 + UPX + upx.pool], rbx
+    mov     [r13 + UPX + upx.send], r12
+    mov     [r13 + UPX + upx.member], r14d
+    mov     qword [r13 + UPX + upx.heap_index], -1
+    mov     edi, HA_BUFFER_INITIAL
+    call    malloc wrt ..plt
+    mov     [r13 + conn.rbuf], rax
+    test    rax, rax
+    jz      .no_memory
+    mov     qword [r13 + conn.rcap], HA_BUFFER_INITIAL
+    mov     edi, HTTPASM_CLIENT_FIELDS * httpasm_field_size
+    call    malloc wrt ..plt
+    mov     [r13 + conn.fields], rax
+    test    rax, rax
+    jz      .no_memory
+
+    mov     edi, AF_INET
+    mov     esi, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC
+    xor     edx, edx
+    mov     eax, SYS_socket
+    syscall
+    test    eax, eax
+    js      .local_failure                  ; EMFILE, ENFILE, ENOBUFS: this side's
+    mov     [r13 + conn.fd], eax
+    ; TCP_NODELAY: a request leaves as soon as it is written (one write, whole).
+    mov     dword [rsp + UO_EVENT], 1
+    mov     edi, eax
+    mov     esi, IPPROTO_TCP
+    mov     edx, TCP_NODELAY
+    lea     r10, [rsp + UO_EVENT]
+    mov     r8d, 4
+    mov     eax, SYS_setsockopt
+    syscall
+    ; The member's address.
+    mov     rcx, [rbx + upool.upstream]
+    mov     rcx, [rcx + upstream.members]
+    mov     eax, r14d
+    shl     eax, 4
+    add     rcx, rax
+    mov     word [rsp + UO_ADDRESS], AF_INET
+    movzx   eax, word [rcx + httpasm_upstream_member.port]
+    xchg    al, ah                          ; network byte order
+    mov     [rsp + UO_ADDRESS + 2], ax
+    mov     eax, [rcx + httpasm_upstream_member.address]
+    mov     [rsp + UO_ADDRESS + 4], eax
+    mov     qword [rsp + UO_ADDRESS + 8], 0
+    mov     edi, [r13 + conn.fd]
+    mov     rsi, rsp
+    mov     edx, 16
+    mov     eax, SYS_connect
+    syscall
+    test    rax, rax
+    jz      .dialling                       ; connected at once (loopback): OUT comes at once
+    cmp     rax, -EINPROGRESS
+    je      .dialling
+    cmp     rax, -EINTR
+    je      .dialling                       ; it goes on in the background (connect(2))
+    ; Refused at once: the member is at fault (an unreachable network, a refusing local port).
+    mov     r15, rax
+    mov     rdi, r13
+    call    free_unregistered
+    mov     rdi, rbx
+    mov     esi, r14d
+    call    member_rest
+    mov     eax, r15d
+    mov     edx, 1
+    jmp     .out
+
+.dialling:
+    mov     rax, [rbx + upool.worker]
+    cmp     dword [rax + worker.uring], 0
+    jne     .ring
+    mov     dword [rsp + UO_EVENT], EPOLLOUT
+    mov     [rsp + UO_EVENT + 4], r13
+    mov     edi, [rax + worker.epfd]
+    mov     esi, EPOLL_CTL_ADD
+    mov     edx, [r13 + conn.fd]
+    lea     r10, [rsp + UO_EVENT]
+    mov     eax, SYS_epoll_ctl
+    syscall
+    test    eax, eax
+    js      .local_failure
+    mov     dword [r13 + conn.pad], EPOLLOUT ; the events epoll has (ha_set_interest compares)
+    jmp     .registered
+.ring:
+    mov     ecx, [rax + worker.ring_gen]
+    mov     [r13 + conn.ring_gen], ecx
+    mov     rdi, r13
+    call    ha_uring_pending                ; the walk arms its poll (OUT: ha_interest_mask)
+.registered:
+    mov     rax, [rbx + upool.worker]
+    inc     qword [rax + worker.conn_count] ; (the generic close counts it down)
+    mov     rcx, [rbx + upool.open]
+    mov     eax, r14d
+    inc     dword [rcx + rax * 4]
+    mov     rcx, [rbx + upool.upstream]
+    mov     esi, [rcx + upstream.connect_ms]
+    mov     rcx, [rbx + upool.worker]
+    add     rsi, [rcx + worker.now_ms]
+    mov     rdi, r13
+    call    heap_set
+    xor     eax, eax
+    xor     edx, edx
+    jmp     .out
+
+.no_memory:
+    mov     eax, -ENOMEM
+.local_failure:
+    mov     r15, rax
+    test    r13, r13
+    jz      .local_out
+    mov     rdi, r13
+    call    free_unregistered
+.local_out:
+    mov     eax, r15d
+    xor     edx, edx
+.out:
+    add     rsp, UO_FRAME
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; free_unregistered: frees an upstream connection that never joined the worker's wait: its
+; descriptor (if any), input, records and block. In: rdi = conn. Keeps rbx, rbp, r12-r15.
+align 16
+free_unregistered:
+    push    rbx
+    mov     rbx, rdi
+    mov     edi, [rbx + conn.fd]
+    test    edi, edi
+    js      .no_fd
+    mov     eax, SYS_close
+    syscall
+.no_fd:
+    mov     rdi, [rbx + conn.rbuf]
+    call    free wrt ..plt
+    mov     rdi, [rbx + conn.fields]
+    call    free wrt ..plt
+    mov     rdi, rbx
+    call    free wrt ..plt
+    pop     rbx
+    ret
+
+; -----------------------------------------------------------------------------
+; up_assign: an idle connection (taken off its list, found open) carries a request: it is
+; reused, nothing written yet, and the request goes at once (up_write: the socket is writable).
+;   In: rdi = conn, rsi = usend. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+up_assign:
+    mov     [rdi + UPX + upx.send], rsi
+    mov     dword [rdi + UPX + upx.reused], 1
+    mov     qword [rdi + UPX + upx.written], 0
+    mov     dword [rdi + conn.state], US_SENDING
+    jmp     up_write                        ; a tail call: its contract is this one's
+
+; -----------------------------------------------------------------------------
+; up_write: writes the rest of the connection's request, until done or the socket is full. Done:
+; the response's turn (US_HEAD), with its timer. Full: OUT is waited for. A failure goes to
+; up_fail: again elsewhere when nothing was written, or when the request may be repeated
+; (may_repeat); otherwise the request fails with the error.
+;   In: rdi = conn (US_SENDING, with a request). Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+up_write:
+    push    rbx
+    push    r12
+    push    r13
+    mov     rbx, rdi
+    mov     r12, [rbx + UPX + upx.send]
+.send:
+    mov     edi, [rbx + conn.fd]
+    mov     rsi, [r12 + usend.bytes]
+    add     rsi, [rbx + UPX + upx.written]
+    mov     rdx, [r12 + usend.length]
+    sub     rdx, [rbx + UPX + upx.written]
+    mov     r10d, MSG_NOSIGNAL | MSG_DONTWAIT
+    xor     r8d, r8d
+    xor     r9d, r9d
+    mov     eax, SYS_sendto
+    syscall
+    cmp     rax, -EINTR
+    je      .send
+    cmp     rax, -EAGAIN
+    je      .full
+    test    rax, rax
+    js      .failed
+    add     [rbx + UPX + upx.written], rax
+    mov     rax, [rbx + UPX + upx.written]
+    cmp     rax, [r12 + usend.length]
+    jb      .send
+    ; All of it left: the response's turn.
+    mov     dword [rbx + conn.state], US_HEAD
+    mov     qword [rbx + UPX + upx.scan_from], 0
+    mov     rdi, rbx
+    call    response_timer
+    mov     rdi, rbx
+    call    ha_set_interest                 ; IN and RDHUP
+    jmp     .out
+.full:
+    mov     rdi, rbx
+    call    ha_set_interest                 ; OUT (US_SENDING)
+    jmp     .out
+.failed:
+    mov     r13, rax
+    mov     edx, UF_UNSENT
+    cmp     qword [rbx + UPX + upx.written], 0
+    je      .fail                           ; nothing left: provably never sent
+    mov     rdi, rbx
+    call    may_repeat
+    mov     edx, UF_UNSENT
+    test    eax, eax
+    jnz     .fail
+    mov     edx, UF_NONE
+.fail:
+    mov     rdi, rbx
+    mov     esi, r13d
+    call    up_fail
+.out:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; -----------------------------------------------------------------------------
+; may_repeat: whether a request that may have left can go again on another connection: its
+; connection was reused (a kept-alive one closing under it is the usual cause) and its method is
+; idempotent (RFC 9110 9.2.2: GET, HEAD, PUT, DELETE, OPTIONS, TRACE), as RFC 9112 9.3.1 allows.
+;   In: rdi = conn (with a request). Out: eax = 1 or 0. Clobbers rcx.
+; -----------------------------------------------------------------------------
+align 16
+may_repeat:
+    xor     eax, eax
+    cmp     dword [rdi + UPX + upx.reused], 0
+    je      .out
+    mov     rcx, [rdi + UPX + upx.send]
+    mov     ecx, [rcx + usend.method]
+    cmp     ecx, 31
+    ja      .out
+    ; the idempotent methods' ids as bits: GET 1, HEAD 2, PUT 4, DELETE 5, OPTIONS 7, TRACE 8
+    mov     eax, (1 << HTTPASM_METHOD_GET) | (1 << HTTPASM_METHOD_HEAD) | (1 << HTTPASM_METHOD_PUT) | (1 << HTTPASM_METHOD_DELETE) | (1 << HTTPASM_METHOD_OPTIONS) | (1 << HTTPASM_METHOD_TRACE)
+    shr     eax, cl
+    and     eax, 1
+.out:
+    ret
+
+; -----------------------------------------------------------------------------
+; ha_up_event: an upstream connection's readiness (epoll's events, or an io_uring poll's result),
+; acted on by its state: the dial's end (SO_ERROR says how; ERR and HUP included), more of the
+; request, more of the response, or an idle connection that woke (the upstream closed it, or sent
+; octets no request asked for: it is done).
+;   In: rdi = conn (C_UPSTREAM, open), esi = the events. Clobbers the caller-saved registers.
+;   Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+global ha_up_event:function hidden (ha_up_event.end - ha_up_event)
+align 16
+ha_up_event:
+    push    rbx
+    push    r12
+    push    r13
+    sub     rsp, 16                         ; SO_ERROR's value and length
+    mov     rbx, rdi
+    mov     eax, [rbx + conn.state]
+    cmp     eax, US_CONNECTING
+    je      .connecting
+    cmp     eax, US_SENDING
+    je      .sending
+    cmp     eax, US_IDLE
+    je      .idle
+    mov     rdi, rbx                        ; a response is on its way
+    call    up_read
+    jmp     .out
+.connecting:
+    mov     dword [rsp], 0
+    mov     dword [rsp + 8], 4
+    mov     edi, [rbx + conn.fd]
+    mov     esi, SOL_SOCKET
+    mov     edx, SO_ERROR
+    mov     r10, rsp
+    lea     r8, [rsp + 8]
+    mov     eax, SYS_getsockopt
+    syscall
+    test    eax, eax
+    js      .dial_failed
+    mov     eax, [rsp]
+    neg     eax                             ; -errno, or 0
+    jnz     .dial_failed
+    mov     dword [rbx + conn.state], US_SENDING
+    mov     qword [rbx + UPX + upx.written], 0
+.sending:
+    mov     rdi, rbx
+    call    up_write
+    jmp     .out
+.dial_failed:
+    mov     rdi, rbx
+    mov     esi, eax
+    mov     edx, UF_DIAL
+    call    up_fail
+    jmp     .out
+.idle:
+    mov     rdi, rbx
+    call    up_retire
+.out:
+    add     rsp, 16
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; up_read: reads the response until the socket is empty, parsing as octets come (up_parse).
+; Whole: up_complete. The end of the stream ends a body delimited by the close; anywhere else it
+; is the upstream's reset, retried elsewhere when nothing of the answer came and the request may
+; be repeated (may_repeat). A body's octets keep its window open (response_timer).
+;   In: rdi = conn (US_HEAD .. US_UNTIL_CLOSE). Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+up_read:
+    push    rbx
+    push    r12
+    push    r13
+    mov     rbx, rdi
+.room:
+    mov     rax, [rbx + conn.rlen]
+    cmp     rax, [rbx + conn.rcap]
+    jb      .recv
+    mov     rdi, rbx
+    call    input_grow                      ; eax = 0, -EMSGSIZE or -ENOMEM
+    test    eax, eax
+    jnz     .invalid
+.recv:
+    mov     edi, [rbx + conn.fd]
+    mov     rsi, [rbx + conn.rbuf]
+    add     rsi, [rbx + conn.rlen]
+    mov     rdx, [rbx + conn.rcap]
+    sub     rdx, [rbx + conn.rlen]
+    mov     r10d, MSG_DONTWAIT
+    xor     r8d, r8d
+    xor     r9d, r9d
+    mov     eax, SYS_recvfrom
+    syscall
+    cmp     rax, -EINTR
+    je      .recv
+    cmp     rax, -EAGAIN
+    je      .out
+    test    rax, rax
+    jz      .end_of_stream
+    js      .error
+    add     [rbx + conn.rlen], rax
+    cmp     dword [rbx + conn.state], US_HEAD
+    je      .parse
+    mov     rdi, rbx                        ; a body that moves keeps its window
+    call    response_timer
+.parse:
+    mov     rdi, rbx
+    call    up_parse                        ; rax = 0 more, 1 whole, < 0 an invalid answer
+    test    rax, rax
+    jz      .room
+    js      .invalid
+    mov     rdi, rbx
+    call    up_complete
+    jmp     .out
+.end_of_stream:
+    cmp     dword [rbx + conn.state], US_UNTIL_CLOSE
+    jne     .cut
+    mov     rax, [rbx + conn.rlen]          ; the end of the stream ends this body
+    mov     [rbx + UPX + upx.consumed], rax
+    mov     rdi, rbx
+    call    up_complete
+    jmp     .out
+.cut:
+    mov     rax, -ECONNRESET
+.error:
+    mov     r13, rax
+    mov     edx, UF_NONE
+    cmp     dword [rbx + conn.state], US_HEAD
+    jne     .fail
+    cmp     qword [rbx + conn.rlen], 0
+    jne     .fail                           ; part of the answer came: it may have been acted on
+    mov     rdi, rbx
+    call    may_repeat
+    mov     edx, UF_NONE
+    test    eax, eax
+    jz      .fail
+    mov     edx, UF_UNSENT
+.fail:
+    mov     rdi, rbx
+    mov     esi, r13d
+    call    up_fail
+    jmp     .out
+.invalid:
+    mov     rdi, rbx
+    mov     esi, eax
+    mov     edx, UF_NONE
+    call    up_fail
+.out:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; -----------------------------------------------------------------------------
+; input_grow: the input is full and the answer not whole: twice the room, no more than the
+; answer can need - a Content-Length body's message end, else the head, max_response and
+; HA_UP_SLACK (chunk lines, trailers, a head). realloc moves large blocks with mremap, so a
+; growing body is not copied each time (the owner's note on answers past 8 MiB).
+;   In: rdi = conn. Out: eax = 0, -EMSGSIZE (already at the most an answer may take) or
+;   -ENOMEM. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+input_grow:
+    push    rbx
+    push    r12
+    push    r13
+    mov     rbx, rdi
+    mov     rax, [rbx + UPX + upx.pool]
+    mov     rax, [rax + upool.upstream]
+    mov     r12, [rax + upstream.max_response]
+    add     r12, [rbx + UPX + upx.head_length]
+    add     r12, HA_UP_SLACK                ; the most this answer may take
+    mov     eax, -EMSGSIZE
+    cmp     [rbx + conn.rcap], r12
+    jae     .out
+    mov     r13, [rbx + conn.rcap]
+    shl     r13, 1
+    cmp     dword [rbx + conn.state], US_LENGTH
+    jne     .capped
+    cmp     r13, [rbx + UPX + upx.body_end]
+    jbe     .capped
+    mov     r13, [rbx + UPX + upx.body_end] ; no more than the message needs
+.capped:
+    cmp     r13, r12
+    cmova   r13, r12
+    mov     rdi, [rbx + conn.rbuf]
+    mov     rsi, r13
+    call    realloc wrt ..plt
+    test    rax, rax
+    jz      .no_memory
+    mov     [rbx + conn.rbuf], rax
+    mov     [rbx + conn.rcap], r13
+    xor     eax, eax
+    jmp     .out
+.no_memory:
+    mov     eax, -ENOMEM
+.out:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; -----------------------------------------------------------------------------
+; up_parse: advances the response as far as the input allows, with httpasm_client_send's rules
+; (client.asm), resumable: interim 1xx heads are dropped (101: refused, never asked for); the
+; final head decides the framing (no body; Content-Length, refused past max_response; chunked,
+; decoded in place behind the head; or until the close); then the body and a chunked body's
+; trailers, into the records after the head's.
+;   In: rdi = conn. Out: rax = 0 (more octets needed), 1 (whole: upx.consumed is the message's
+;   end), or < 0: -HTTPASM_ERROR_* (an invalid answer) or -EMSGSIZE. Clobbers the caller-saved
+;   registers.
+; -----------------------------------------------------------------------------
+UP_PRODUCED equ 0
+UP_COUNT    equ 8
+UP_LIMITS   equ 16      ; httpasm_h1_limits (16)
+UP_FRAME    equ 32      ; three pushes + 32: aligned
+align 16
+up_parse:
+    push    rbx
+    push    r12
+    push    r13
+    sub     rsp, UP_FRAME
+    mov     rbx, rdi
+    mov     r12, [rbx + UPX + upx.send]
+    mov     eax, [rbx + conn.state]
+    cmp     eax, US_LENGTH
+    je      .length
+    cmp     eax, US_CHUNKED
+    je      .chunk
+    cmp     eax, US_TRAILERS
+    je      .trailers
+    cmp     eax, US_UNTIL_CLOSE
+    je      .until_close
+.head:
+    mov     rdi, [rbx + conn.rbuf]
+    mov     rsi, [rbx + conn.rlen]
+    lea     rdx, [rbx + UPX + upx.scan_from]
+    xor     ecx, ecx                        ; the default limits
+    mov     r8d, [r12 + usend.method]
+    lea     r9, [rbx + UPX + upx.response + httpasm_client_response.head]
+    mov     rax, [rbx + conn.fields]
+    sub     rsp, 16
+    mov     [rsp], rax                      ; the 7th argument: the records
+    call    httpasm_h1_parse_response
+    add     rsp, 16
+    test    rax, rax
+    js      .bad_head
+    jz      .more
+    movzx   ecx, word [rbx + UPX + upx.response + httpasm_client_response.head + httpasm_response_head.status]
+    cmp     ecx, 200
+    jae     .final
+    cmp     ecx, 100
+    jb      .final                          ; 000-099: invalid, a final answer like a 5xx (RFC9110-15-6)
+    cmp     ecx, 101
+    je      .bad_status                     ; a protocol switch this client never asked for
+    mov     rcx, [rbx + conn.rlen]          ; an interim response: out of the input, then the next
+    sub     rcx, rax
+    mov     [rbx + conn.rlen], rcx
+    mov     rdi, [rbx + conn.rbuf]
+    lea     rsi, [rdi + rax]
+    rep     movsb
+    mov     qword [rbx + UPX + upx.scan_from], 0
+    jmp     .head
+.final:
+    mov     [rbx + UPX + upx.head_length], rax
+    mov     rcx, [rbx + conn.rbuf]
+    mov     [rbx + UPX + upx.base], rcx
+    mov     qword [rbx + UPX + upx.response + httpasm_client_response.trailers], 0
+    mov     qword [rbx + UPX + upx.response + httpasm_client_response.trailer_count], 0 ; (and .reserved)
+    mov     edx, [rbx + UPX + upx.response + httpasm_client_response.head + httpasm_response_head.flags]
+    ; TUNNEL first: the parser gives a 2xx to CONNECT NO_BODY as well (client.asm says why).
+    test    edx, HTTPASM_RESPONSE_HEAD_TUNNEL
+    jnz     .bad_status                     ; a tunnel: never carried here
+    test    edx, HTTPASM_RESPONSE_HEAD_NO_BODY
+    jnz     .no_body
+    test    edx, HTTPASM_RESPONSE_HEAD_CONTENT_LENGTH
+    jnz     .with_length
+    test    edx, HTTPASM_RESPONSE_HEAD_CHUNKED
+    jnz     .chunked
+    mov     dword [rbx + conn.state], US_UNTIL_CLOSE
+    jmp     .until_close
+.no_body:
+    mov     [rbx + UPX + upx.body_end], rax
+    mov     [rbx + UPX + upx.consumed], rax
+    mov     eax, 1
+    jmp     .out
+.with_length:
+    mov     rcx, [rbx + UPX + upx.response + httpasm_client_response.head + httpasm_response_head.content_length]
+    mov     rdx, [rbx + UPX + upx.pool]
+    mov     rdx, [rdx + upool.upstream]
+    cmp     rcx, [rdx + upstream.max_response]
+    ja      .too_large
+    add     rax, rcx
+    jc      .bad_length
+    mov     [rbx + UPX + upx.body_end], rax ; the message's end
+    mov     dword [rbx + conn.state], US_LENGTH
+.length:
+    mov     rax, [rbx + UPX + upx.body_end]
+    cmp     [rbx + conn.rlen], rax
+    jb      .more
+    mov     [rbx + UPX + upx.consumed], rax
+    mov     eax, 1
+    jmp     .out
+.chunked:
+    pxor    xmm0, xmm0
+    movdqu  [rbx + conn.chunked], xmm0
+    movdqu  [rbx + conn.chunked + 16], xmm0
+    mov     [rbx + UPX + upx.body_end], rax ; the decoded body's end: right after the head
+    mov     dword [rbx + conn.state], US_CHUNKED
+.chunk:
+    mov     rdx, [rbx + conn.rlen]
+    sub     rdx, [rbx + UPX + upx.body_end]
+    jz      .more
+    lea     rdi, [rbx + conn.chunked]
+    mov     rsi, [rbx + conn.rbuf]
+    add     rsi, [rbx + UPX + upx.body_end]
+    lea     rcx, [rsp + UP_PRODUCED]
+    call    httpasm_h1_chunked_decode
+    test    rax, rax
+    js      .bad_chunk
+    mov     rdx, [rsp + UP_PRODUCED]        ; data now at [body_end, body_end + produced); the
+    mov     rcx, [rbx + conn.rlen]          ; octets not consumed at [body_end + consumed, rlen)
+    sub     rcx, [rbx + UPX + upx.body_end]
+    sub     rcx, rax
+    cmp     rax, rdx
+    je      .chunk_moved
+    test    rcx, rcx
+    jz      .chunk_moved
+    mov     rdi, [rbx + conn.rbuf]
+    add     rdi, [rbx + UPX + upx.body_end]
+    lea     rsi, [rdi + rax]
+    add     rdi, rdx
+    mov     r13, rax
+    rep     movsb
+    mov     rax, r13
+    mov     rdx, [rsp + UP_PRODUCED]
+.chunk_moved:
+    sub     rax, rdx                        ; framing octets removed
+    sub     [rbx + conn.rlen], rax
+    add     [rbx + UPX + upx.body_end], rdx
+    mov     rax, [rbx + UPX + upx.body_end]
+    sub     rax, [rbx + UPX + upx.head_length]
+    mov     rcx, [rbx + UPX + upx.pool]
+    mov     rcx, [rcx + upool.upstream]
+    cmp     rax, [rcx + upstream.max_response]
+    ja      .too_large
+    cmp     dword [rbx + conn.chunked + httpasm_h1_chunked.state], HTTPASM_CHUNKED_TRAILERS
+    jne     .more
+    mov     dword [rbx + conn.state], US_TRAILERS
+    mov     qword [rbx + UPX + upx.scan_from], 0
+.trailers:
+    ; Into the records after the head's: HTTPASM_CLIENT_FIELDS exceeds a head's limit (client.asm
+    ; checks the rule when it is assembled), so room is always left.
+    mov     dword [rsp + UP_LIMITS + httpasm_h1_limits.max_head], 0
+    mov     dword [rsp + UP_LIMITS + httpasm_h1_limits.max_target], 0
+    mov     dword [rsp + UP_LIMITS + httpasm_h1_limits.reserved], 0
+    mov     eax, HTTPASM_CLIENT_FIELDS
+    sub     eax, [rbx + UPX + upx.response + httpasm_client_response.head + httpasm_response_head.field_count]
+    mov     [rsp + UP_LIMITS + httpasm_h1_limits.max_fields], eax
+    mov     rdi, [rbx + conn.rbuf]
+    add     rdi, [rbx + UPX + upx.body_end]
+    mov     rsi, [rbx + conn.rlen]
+    sub     rsi, [rbx + UPX + upx.body_end]
+    lea     rdx, [rbx + UPX + upx.scan_from]
+    lea     rcx, [rsp + UP_LIMITS]
+    mov     r8d, [rbx + UPX + upx.response + httpasm_client_response.head + httpasm_response_head.field_count]
+    shl     r8, 5
+    add     r8, [rbx + conn.fields]
+    lea     r9, [rsp + UP_COUNT]
+    call    httpasm_h1_parse_trailers
+    test    rax, rax
+    js      .bad_trailers                   ; edx: the rule
+    jz      .more
+    add     rax, [rbx + UPX + upx.body_end]
+    mov     [rbx + UPX + upx.consumed], rax
+    mov     eax, [rsp + UP_COUNT]
+    mov     [rbx + UPX + upx.response + httpasm_client_response.trailer_count], eax
+    mov     eax, 1
+    jmp     .out
+.until_close:
+    mov     rax, [rbx + conn.rlen]
+    sub     rax, [rbx + UPX + upx.head_length]
+    mov     rcx, [rbx + UPX + upx.pool]
+    mov     rcx, [rcx + upool.upstream]
+    cmp     rax, [rcx + upstream.max_response]
+    ja      .too_large
+.more:
+    xor     eax, eax
+    jmp     .out
+.bad_head:
+    ; -400 or -431: the head names its rule (as httpasm_client_send reports it)
+    movzx   ecx, word [rbx + UPX + upx.response + httpasm_client_response.head + httpasm_response_head.error]
+    mov     rax, -HTTPASM_ERROR_STATUS
+    test    ecx, ecx
+    jz      .out
+    mov     eax, ecx
+    neg     rax
+    jmp     .out
+.bad_status:
+    mov     rax, -HTTPASM_ERROR_STATUS
+    jmp     .out
+.bad_length:
+    mov     rax, -HTTPASM_ERROR_CONTENT_LENGTH
+    jmp     .out
+.bad_chunk:
+    mov     rax, -HTTPASM_ERROR_CHUNK
+    jmp     .out
+.bad_trailers:
+    mov     eax, edx
+    neg     rax
+    jmp     .out
+.too_large:
+    mov     rax, -EMSGSIZE
+.out:
+    add     rsp, UP_FRAME
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; -----------------------------------------------------------------------------
+; up_complete: the answer is whole. Its record is finished (the body's place and length, the
+; trailers; the head parsed again in place if the input moved while the body came), done() gets
+; it (up_deliver), and only then is the connection reused or closed: done() reads the answer from
+; this connection's buffers. It is kept alive when the answer keeps it (RFC 9112 9.3), the
+; request did not ask to close, no stray octet followed the message (RFC9112-9.2-3), the body
+; was not delimited by the close, and the worker is not stopping. Then the client's connection is
+; driven (the answer applied in done() goes out), and a waiting request may take this one.
+;   In: rdi = conn. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+up_complete:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 16                         ; a re-parse's resume point
+    mov     rbx, rdi
+    mov     r12, [rbx + UPX + upx.send]
+    mov     r13, [rbx + UPX + upx.pool]
+    mov     rcx, [rbx + UPX + upx.body_end] ; the body's end: chunked (decoded), Content-Length,
+    cmp     dword [rbx + conn.state], US_UNTIL_CLOSE    ; no body (the head's end)
+    jne     .bounded
+    mov     rcx, [rbx + conn.rlen]          ; until the close: everything after the head
+.bounded:
+    sub     rcx, [rbx + UPX + upx.head_length]
+    mov     [rbx + UPX + upx.response + httpasm_client_response.body_length], rcx
+    mov     rax, [rbx + conn.rbuf]
+    cmp     rax, [rbx + UPX + upx.base]
+    je      .pointers
+    ; The input moved while the body came: the head's pointers follow it, parsed again in place
+    ; (its octets stay at the input's start). The trailers were parsed last, already in place.
+    mov     qword [rsp], 0
+    mov     rdi, rax
+    mov     rsi, [rbx + UPX + upx.head_length]
+    mov     rdx, rsp
+    xor     ecx, ecx
+    mov     r8d, [r12 + usend.method]
+    lea     r9, [rbx + UPX + upx.response + httpasm_client_response.head]
+    mov     rax, [rbx + conn.fields]
+    sub     rsp, 16
+    mov     [rsp], rax
+    call    httpasm_h1_parse_response
+    add     rsp, 16
+.pointers:
+    mov     rax, [rbx + conn.rbuf]
+    add     rax, [rbx + UPX + upx.head_length]
+    mov     [rbx + UPX + upx.response + httpasm_client_response.body], rax
+    cmp     dword [rbx + UPX + upx.response + httpasm_client_response.trailer_count], 0
+    je      .persistence
+    mov     eax, [rbx + UPX + upx.response + httpasm_client_response.head + httpasm_response_head.field_count]
+    shl     rax, 5
+    add     rax, [rbx + conn.fields]
+    mov     [rbx + UPX + upx.response + httpasm_client_response.trailers], rax
+.persistence:
+    xor     r14d, r14d                      ; 1: kept alive
+    mov     rax, [rbx + conn.rlen]
+    cmp     rax, [rbx + UPX + upx.consumed]
+    ja      .decided                        ; stray octets: the connection cannot be trusted
+    cmp     dword [rbx + conn.state], US_UNTIL_CLOSE
+    je      .decided
+    test    dword [rbx + UPX + upx.response + httpasm_client_response.head + httpasm_response_head.flags], HTTPASM_RESPONSE_HEAD_KEEP_ALIVE
+    jz      .decided
+    cmp     dword [r12 + usend.close], 0
+    jne     .decided
+    mov     rax, [rbx + conn.worker]
+    cmp     dword [rax + worker.stopping], 0
+    jne     .decided
+    mov     r14d, 1
+.decided:
+    mov     rdi, rbx
+    call    heap_remove                     ; its timer ends with the answer
+    mov     qword [rbx + UPX + upx.send], 0
+    mov     rdi, r12
+    lea     rsi, [rbx + UPX + upx.response]
+    xor     edx, edx
+    call    up_deliver                      ; done(); rax = the client's connection to drive
+    mov     r15, rax
+    test    r14d, r14d
+    jz      .close
+    mov     qword [rbx + conn.rlen], 0      ; idle: empty, its timer the keep-alive
+    mov     qword [rbx + UPX + upx.scan_from], 0
+    mov     dword [rbx + UPX + upx.reused], 0
+    mov     dword [rbx + conn.state], US_IDLE
+    mov     rdi, rbx
+    call    idle_push
+    mov     rax, [r13 + upool.upstream]
+    mov     esi, [rax + upstream.keepalive_ms]
+    mov     rax, [rbx + conn.worker]
+    add     rsi, [rax + worker.now_ms]
+    mov     rdi, rbx
+    call    heap_set
+    mov     rdi, rbx
+    call    ha_set_interest                 ; IN and RDHUP: a close or stray octets end it
+    jmp     .reused
+.close:
+    mov     rdi, rbx
+    call    up_close
+.reused:
+    mov     rdi, r15
+    call    drive_client
+    mov     rdi, r13
+    call    pool_kick
+    add     rsp, 16
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; -----------------------------------------------------------------------------
+; up_deliver: gives a request's outcome to its done(), on the exchange's worker - or, inside
+; httpasm_exchange_send (worker.in_send), queues it on worker.up_later for the turn's end: done()
+; never runs before send returns. Before done() the exchange becomes X_CALLBACK, so its answer is
+; applied at once (httpasm_exchange_respond, ha_completion_apply without the drive); done() may
+; also send it on again (X_UPSTREAM). One that does neither leaves it deferred (X_DEFERRED),
+; answerable later from any thread. An answered exchange is not read again: an HTTP/2 stream's
+; memory may be freed by its answer (worker.cb_answered says it was answered).
+;   In: rdi = usend, rsi = the answer (or 0), edx = 0 or the error.
+;   Out: rax = the client's connection to drive (its answer was applied), or 0. The usend and its
+;   octets are freed (unless queued). Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+up_deliver:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     rbx, rdi
+    mov     r12, rsi
+    mov     r13d, edx
+    mov     r14, [rbx + usend.exchange]
+    mov     r15, [r14 + exchange.conn]      ; the client's connection (an HTTP/2 stream's too)
+    mov     rax, [r15 + conn.worker]
+    cmp     dword [rax + worker.in_send], 0
+    jne     .later
+    mov     dword [rax + worker.cb_answered], 0
+    mov     dword [r14 + exchange.state], X_CALLBACK
+    mov     rdi, [rbx + usend.context]
+    mov     rsi, r14
+    mov     rdx, r12
+    mov     ecx, r13d
+    call    [rbx + usend.done]
+    mov     rax, [r15 + conn.worker]
+    cmp     dword [rax + worker.cb_answered], 0
+    jne     .answered
+    cmp     dword [r14 + exchange.state], X_CALLBACK
+    jne     .unanswered                     ; sent on again (X_UPSTREAM): the worker's still
+    mov     dword [r14 + exchange.state], X_DEFERRED
+.unanswered:
+    xor     r15d, r15d                      ; nothing was applied: nothing to drive
+.answered:
+    mov     rdi, [rbx + usend.bytes]
+    call    free wrt ..plt
+    mov     rdi, rbx
+    call    free wrt ..plt
+    mov     rax, r15
+    jmp     .out
+.later:
+    mov     [rbx + usend.error], r13d
+    mov     rcx, [rax + worker.up_later]
+    mov     [rbx + usend.next], rcx
+    mov     [rax + worker.up_later], rbx
+    xor     eax, eax
+.out:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; up_fail_request: a request fails with an error: done() gets it (or the turn's end does, inside
+; send), and the client's connection is driven when done() answered.
+;   In: rdi = usend, esi = the error. Clobbers the caller-saved registers.
+align 16
+up_fail_request:
+    sub     rsp, 8
+    xor     edx, edx
+    xchg    esi, edx                        ; (rsi = 0: no answer; edx = the error)
+    call    up_deliver
+    mov     rdi, rax
+    add     rsp, 8
+    jmp     drive_client
+
+; drive_client: drives a client's connection whose answer was applied in done(), unless it closed
+; meanwhile (its memory stays until the batch ends). In: rdi = conn or 0. Clobbers the
+; caller-saved registers.
+align 16
+drive_client:
+    test    rdi, rdi
+    jz      .out
+    test    dword [rdi + conn.flags], C_CLOSED | C_ZOMBIE
+    jnz     .out
+    jmp     ha_conn_drive
+.out:
+    ret
+
+; -----------------------------------------------------------------------------
+; up_fail: a connection failed (kind UF_*): the connection closes; its request, if any, goes
+; again (UF_DIAL rests the member first; up_dispatch judges whether the window still lasts) or
+; fails with the error (UF_NONE).
+;   In: rdi = conn, esi = the error (-errno or -HTTPASM_ERROR_*), edx = the kind.
+;   Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+up_fail:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     rbx, rdi
+    mov     r12d, esi
+    mov     r13d, edx
+    mov     r14, [rbx + UPX + upx.send]
+    mov     r15, [rbx + UPX + upx.pool]
+    mov     qword [rbx + UPX + upx.send], 0
+    cmp     r13d, UF_DIAL
+    jne     .closing
+    mov     rdi, r15
+    mov     esi, [rbx + UPX + upx.member]
+    call    member_rest
+.closing:
+    mov     rdi, rbx
+    call    up_close
+    test    r14, r14
+    jz      .out
+    test    r13d, r13d
+    jz      .give_up
+    mov     rdi, r15
+    mov     rsi, r14
+    call    up_dispatch
+    jmp     .out
+.give_up:
+    mov     rdi, r14
+    mov     esi, r12d
+    call    up_fail_request
+.out:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; -----------------------------------------------------------------------------
+; up_close: closes an upstream connection after this file's books: off the timer heap and the
+; idle list, one fewer open to its member; then the generic close (the registration by hand, the
+; descriptor, the closed list: freed after the batch). Its request, if any, is the caller's.
+;   In: rdi = conn. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+up_close:
+    push    rbx
+    mov     rbx, rdi
+    test    dword [rbx + conn.flags], C_CLOSED | C_ZOMBIE
+    jnz     .out
+    mov     rdi, rbx
+    call    heap_remove
+    cmp     dword [rbx + conn.state], US_IDLE
+    jne     .not_idle
+    mov     rdi, rbx
+    call    idle_unlink
+.not_idle:
+    mov     rcx, [rbx + UPX + upx.pool]
+    mov     rcx, [rcx + upool.open]
+    mov     eax, [rbx + UPX + upx.member]
+    dec     dword [rcx + rax * 4]
+    mov     rdi, rbx
+    call    ha_conn_close
+.out:
+    pop     rbx
+    ret
+
+; up_retire: an idle connection is done (it woke, or its keep-alive ended): it closes, and a request
+; waiting for room may take its place. In: rdi = conn. Clobbers the caller-saved registers.
+align 16
+up_retire:
+    push    rbx
+    mov     rbx, [rdi + UPX + upx.pool]
+    call    up_close
+    mov     rdi, rbx
+    pop     rbx
+    jmp     pool_kick
+
+; idle_push: onto its pool's idle list, newest first. In: rdi = conn. Clobbers rax, rcx.
+align 16
+idle_push:
+    mov     rcx, [rdi + UPX + upx.pool]
+    mov     rax, [rcx + upool.idle]
+    mov     [rdi + UPX + upx.next_idle], rax
+    mov     qword [rdi + UPX + upx.prev_idle], 0
+    test    rax, rax
+    jz      .first
+    mov     [rax + UPX + upx.prev_idle], rdi
+.first:
+    mov     [rcx + upool.idle], rdi
+    ret
+
+; idle_unlink: off its pool's idle list. In: rdi = conn (on the list). Clobbers rax, rcx, rdx.
+align 16
+idle_unlink:
+    mov     rax, [rdi + UPX + upx.prev_idle]
+    mov     rcx, [rdi + UPX + upx.next_idle]
+    test    rax, rax
+    jz      .head
+    mov     [rax + UPX + upx.next_idle], rcx
+    jmp     .prev_done
+.head:
+    mov     rdx, [rdi + UPX + upx.pool]
+    mov     [rdx + upool.idle], rcx
+.prev_done:
+    test    rcx, rcx
+    jz      .done
+    mov     [rcx + UPX + upx.prev_idle], rax
+.done:
+    mov     qword [rdi + UPX + upx.next_idle], 0
+    mov     qword [rdi + UPX + upx.prev_idle], 0
+    ret
+
+; -----------------------------------------------------------------------------
+; pool_kick: every request waiting on the pool is placed again, in order (a connection freed,
+; the pool's tick came). One that still finds no place waits again, with a new tick.
+;   In: rdi = pool. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+pool_kick:
+    push    rbx
+    push    r12
+    push    r13
+    mov     rbx, rdi
+    mov     r12, [rbx + upool.waiting]
+    test    r12, r12
+    jz      .out
+    mov     qword [rbx + upool.waiting], 0
+    mov     qword [rbx + upool.waiting_tail], 0
+    mov     qword [rbx + upool.retry_at], 0
+.next:
+    mov     r13, [r12 + usend.next]
+    mov     rdi, rbx
+    mov     rsi, r12
+    call    up_dispatch
+    mov     r12, r13
+    test    r12, r12
+    jnz     .next
+.out:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; response_timer: the response's window starts now (its head must come, or a body move, within
+; response_ms). In: rdi = conn. Clobbers the caller-saved registers.
+align 16
+response_timer:
+    mov     rax, [rdi + UPX + upx.pool]
+    mov     rax, [rax + upool.upstream]
+    mov     esi, [rax + upstream.response_ms]
+    mov     rax, [rdi + conn.worker]
+    add     rsi, [rax + worker.now_ms]
+    jmp     heap_set
+
+; -----------------------------------------------------------------------------
+; The timer heap: worker.uheap[0 .. uheap_count) is a binary min-heap of upstream connections by
+; conn.deadline; each knows its slot (upx.heap_index, -1 when off). Every open upstream
+; connection has exactly one timer, so the heap's room is reserved when a connection opens
+; (heap_reserve) and heap_set never needs memory.
+; -----------------------------------------------------------------------------
+
+; heap_reserve: room for one more timer. In: rdi = worker. Out: eax = 0 or -ENOMEM.
+; Clobbers the caller-saved registers.
+align 16
+heap_reserve:
+    mov     rax, [rdi + worker.uheap_count]
+    cmp     rax, [rdi + worker.uheap_cap]
+    jb      .room
+    push    rbx
+    push    r12
+    push    r13
+    mov     rbx, rdi
+    mov     r12, [rbx + worker.uheap_cap]
+    shl     r12, 1
+    mov     eax, HA_UP_HEAP_INITIAL
+    test    r12, r12
+    cmovz   r12, rax
+    mov     rdi, [rbx + worker.uheap]
+    lea     rsi, [r12 * 8]
+    call    realloc wrt ..plt
+    test    rax, rax
+    jz      .no_memory
+    mov     [rbx + worker.uheap], rax
+    mov     [rbx + worker.uheap_cap], r12
+    xor     eax, eax
+    jmp     .done
+.no_memory:
+    mov     eax, -ENOMEM
+.done:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+.room:
+    xor     eax, eax
+    ret
+
+; heap_set: the connection's timer becomes the deadline (off the heap first if it was on, then
+; back in its place). In: rdi = conn, rsi = monotonic ms. Clobbers the caller-saved registers.
+align 16
+heap_set:
+    push    rbx
+    push    r12
+    push    r13
+    mov     rbx, rdi
+    mov     r12, rsi
+    call    heap_remove
+    mov     [rbx + conn.deadline], r12
+    mov     r13, [rbx + conn.worker]
+    mov     rcx, [r13 + worker.uheap_count]
+    mov     rax, [r13 + worker.uheap]
+    mov     [rax + rcx * 8], rbx
+    mov     [rbx + UPX + upx.heap_index], rcx
+    inc     qword [r13 + worker.uheap_count]
+    mov     rdi, r13
+    mov     rsi, rcx
+    call    sift_up
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; heap_remove: off the heap, if on it: the last entry fills its slot, then moves down or up to
+; its place (only one of the two moves it). In: rdi = conn. Clobbers the caller-saved registers.
+align 16
+heap_remove:
+    mov     rax, [rdi + UPX + upx.heap_index]
+    test    rax, rax
+    js      .out
+    mov     qword [rdi + UPX + upx.heap_index], -1
+    mov     rdx, [rdi + conn.worker]
+    mov     r8, [rdx + worker.uheap]
+    mov     rcx, [rdx + worker.uheap_count]
+    dec     rcx
+    mov     [rdx + worker.uheap_count], rcx
+    cmp     rax, rcx
+    je      .out                            ; it was the last entry
+    mov     r9, [r8 + rcx * 8]
+    mov     [r8 + rax * 8], r9
+    mov     [r9 + UPX + upx.heap_index], rax
+    push    rdx
+    push    rax
+    mov     rdi, rdx
+    mov     rsi, rax
+    call    sift_down
+    pop     rsi
+    pop     rdi
+    call    sift_up
+.out:
+    ret
+
+; sift_up: moves heap[i] toward the root while its deadline is earlier than its parent's.
+; In: rdi = worker, rsi = i. Clobbers rax, rcx, rsi, r8-r10.
+align 16
+sift_up:
+    mov     r8, [rdi + worker.uheap]
+.loop:
+    test    rsi, rsi
+    jz      .done
+    lea     rcx, [rsi - 1]
+    shr     rcx, 1                          ; the parent
+    mov     r9, [r8 + rsi * 8]
+    mov     r10, [r8 + rcx * 8]
+    mov     rax, [r9 + conn.deadline]
+    cmp     rax, [r10 + conn.deadline]
+    jae     .done
+    mov     [r8 + rsi * 8], r10
+    mov     [r8 + rcx * 8], r9
+    mov     [r10 + UPX + upx.heap_index], rsi
+    mov     [r9 + UPX + upx.heap_index], rcx
+    mov     rsi, rcx
+    jmp     .loop
+.done:
+    ret
+
+; sift_down: moves heap[i] toward the leaves while a child's deadline is earlier.
+; In: rdi = worker, rsi = i. Clobbers rax, rcx, rdx, rsi, r8-r11.
+align 16
+sift_down:
+    mov     r8, [rdi + worker.uheap]
+    mov     r11, [rdi + worker.uheap_count]
+.loop:
+    lea     rcx, [rsi * 2 + 1]              ; the left child
+    cmp     rcx, r11
+    jae     .done
+    mov     r9, [r8 + rcx * 8]
+    lea     rdx, [rcx + 1]                  ; the right child
+    cmp     rdx, r11
+    jae     .smaller
+    mov     r10, [r8 + rdx * 8]
+    mov     rax, [r10 + conn.deadline]
+    cmp     rax, [r9 + conn.deadline]
+    jae     .smaller
+    mov     rcx, rdx
+    mov     r9, r10
+.smaller:                                   ; rcx, r9: the earlier child
+    mov     r10, [r8 + rsi * 8]
+    mov     rax, [r10 + conn.deadline]
+    cmp     rax, [r9 + conn.deadline]
+    jbe     .done
+    mov     [r8 + rsi * 8], r9
+    mov     [r8 + rcx * 8], r10
+    mov     [r9 + UPX + upx.heap_index], rsi
+    mov     [r10 + UPX + upx.heap_index], rcx
+    mov     rsi, rcx
+    jmp     .loop
+.done:
+    ret
+
+; -----------------------------------------------------------------------------
+; ha_up_deadline: when the worker must wake for its upstreams next: now when failures wait on
+; up_later; else the earliest upstream timer or pool tick.
+;   In: rdi = worker. Out: rax = monotonic ms, or -1 for none. Clobbers rcx, rdx.
+; -----------------------------------------------------------------------------
+global ha_up_deadline:function hidden (ha_up_deadline.end - ha_up_deadline)
+align 16
+ha_up_deadline:
+    mov     rax, [rdi + worker.now_ms]
+    cmp     qword [rdi + worker.up_later], 0
+    jne     .out
+    mov     rax, -1
+    cmp     qword [rdi + worker.uheap_count], 0
+    je      .pools
+    mov     rcx, [rdi + worker.uheap]
+    mov     rcx, [rcx]
+    mov     rax, [rcx + conn.deadline]
+.pools:
+    mov     rcx, [rdi + worker.pools]
+.pool:
+    test    rcx, rcx
+    jz      .out
+    mov     rdx, [rcx + upool.retry_at]
+    test    rdx, rdx
+    jz      .next
+    cmp     rdx, rax
+    jae     .next                           ; (unsigned: -1 is later than any deadline)
+    mov     rax, rdx
+.next:
+    mov     rcx, [rcx + upool.next]
+    jmp     .pool
+.out:
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_up_expire: the worker's upstream work at the end of each turn: the failures queued inside
+; httpasm_exchange_send are delivered; every timer that is due runs (a slow dial fails as the
+; member's fault, an idle connection's keep-alive ends it, anything else times out); each pool
+; whose tick came places its waiting requests again.
+;   In: rdi = worker. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+global ha_up_expire:function hidden (ha_up_expire.end - ha_up_expire)
+align 16
+ha_up_expire:
+    push    rbx
+    push    r12
+    push    r13
+    mov     rbx, rdi
+.later:
+    mov     r12, [rbx + worker.up_later]
+    test    r12, r12
+    jz      .timers
+    mov     rax, [r12 + usend.next]
+    mov     [rbx + worker.up_later], rax
+    mov     rdi, r12
+    mov     esi, [r12 + usend.error]
+    call    up_fail_request
+    jmp     .later
+.timers:
+    cmp     qword [rbx + worker.uheap_count], 0
+    je      .ticks
+    mov     rax, [rbx + worker.uheap]
+    mov     r12, [rax]                      ; the earliest
+    mov     rax, [r12 + conn.deadline]
+    cmp     rax, [rbx + worker.now_ms]
+    ja      .ticks
+    mov     rdi, r12
+    call    heap_remove
+    mov     eax, [r12 + conn.state]
+    cmp     eax, US_IDLE
+    je      .idle_over
+    mov     edx, UF_NONE
+    cmp     eax, US_CONNECTING
+    jne     .timed_out
+    mov     edx, UF_DIAL                    ; a dial that takes too long is the member's
+.timed_out:
+    mov     rdi, r12
+    mov     esi, -ETIMEDOUT
+    call    up_fail
+    jmp     .timers
+.idle_over:
+    mov     rdi, r12
+    call    up_retire
+    jmp     .timers
+.ticks:
+    mov     r12, [rbx + worker.pools]
+.pool:
+    test    r12, r12
+    jz      .out
+    mov     r13, [r12 + upool.next]
+    mov     rax, [r12 + upool.retry_at]
+    test    rax, rax
+    jz      .next_pool
+    cmp     rax, [rbx + worker.now_ms]
+    ja      .next_pool
+    mov     rdi, r12
+    call    pool_kick
+.next_pool:
+    mov     r12, r13
+    jmp     .pool
+.out:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_up_stop: a stop begins: every idle upstream connection closes now (up_complete keeps none
+; alive from here on); requests on their way finish within the stop's grace.
+;   In: rdi = worker. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+global ha_up_stop:function hidden (ha_up_stop.end - ha_up_stop)
+align 16
+ha_up_stop:
+    push    rbx
+    push    r12
+    push    r13
+    mov     rbx, rdi
+    mov     r12, [rbx + worker.pools]
+.pool:
+    test    r12, r12
+    jz      .out
+.idle:
+    mov     r13, [r12 + upool.idle]
+    test    r13, r13
+    jz      .next
+    mov     rdi, r13
+    call    up_close
+    jmp     .idle
+.next:
+    mov     r12, [r12 + upool.next]
+    jmp     .pool
+.out:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_up_free: the worker ends. No request may start any more (worker.up_closed: send answers
+; -ECANCELED, also to a done() below). Failures still queued are delivered; every upstream
+; connection still open (each has a timer: the heap holds them all) closes, and its request ends
+; with -ECANCELED, as do the requests still waiting; the pools and the heap are freed. A done()
+; that answers an exchange whose client is gone releases it, as any late answer does.
+;   In: rdi = worker. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+global ha_up_free:function hidden (ha_up_free.end - ha_up_free)
+align 16
+ha_up_free:
+    push    rbx
+    push    r12
+    push    r13
+    mov     rbx, rdi
+    mov     dword [rbx + worker.up_closed], 1
+.later:
+    mov     r12, [rbx + worker.up_later]
+    test    r12, r12
+    jz      .conns
+    mov     rax, [r12 + usend.next]
+    mov     [rbx + worker.up_later], rax
+    mov     rdi, r12
+    mov     esi, [r12 + usend.error]
+    call    up_fail_request
+    jmp     .later
+.conns:
+    cmp     qword [rbx + worker.uheap_count], 0
+    je      .pools
+    mov     rax, [rbx + worker.uheap]
+    mov     r12, [rax]
+    mov     r13, [r12 + UPX + upx.send]
+    mov     qword [r12 + UPX + upx.send], 0
+    mov     rdi, r12
+    call    up_close
+    test    r13, r13
+    jz      .conns
+    mov     rdi, r13
+    mov     esi, -ECANCELED
+    call    up_fail_request
+    jmp     .conns
+.pools:
+    mov     r12, [rbx + worker.pools]
+    test    r12, r12
+    jz      .heap
+.waiting:
+    mov     r13, [r12 + upool.waiting]
+    test    r13, r13
+    jz      .pool_free
+    mov     rax, [r13 + usend.next]
+    mov     [r12 + upool.waiting], rax
+    mov     rdi, r13
+    mov     esi, -ECANCELED
+    call    up_fail_request
+    jmp     .waiting
+.pool_free:
+    mov     rax, [r12 + upool.next]
+    mov     [rbx + worker.pools], rax
+    mov     rdi, [r12 + upool.open]
+    call    free wrt ..plt
+    mov     rdi, r12
+    call    free wrt ..plt
+    jmp     .pools
+.heap:
+    mov     rdi, [rbx + worker.uheap]
+    call    free wrt ..plt
+    xor     eax, eax
+    mov     [rbx + worker.uheap], rax
+    mov     [rbx + worker.uheap_count], rax
+    mov     [rbx + worker.uheap_cap], rax
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+.end:

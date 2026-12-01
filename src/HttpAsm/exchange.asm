@@ -103,13 +103,18 @@ httpasm_exchange_defer:
 ;                              const uint8_t *body, size_t length)
 ;   Answers the exchange: the status, the caller's fields (the library adds Date, the framing
 ;   and Connection), and the body (none for HEAD, 1xx, 204, 304). Inside the handler, or after
-;   httpasm_exchange_defer from any thread; once.
+;   httpasm_exchange_defer from any thread; once. Inside an upstream done() (phase G: the
+;   exchange is X_CALLBACK, on its own worker) the answer is built as a deferred one is and
+;   applied at once (ha_completion_apply), not posted; the caller of done() drives it out.
 ;   Returns 0; -HTTPASM_ERROR_* when the writer refused the status or a field (nothing is sent,
 ;   and the exchange may be answered again), -HTTPASM_ERROR_STATUS also for a 2xx to CONNECT
-;   (a tunnel, not carried before M6); -EINVAL when it was already answered, or never
-;   deferred outside its handler; -ENOMEM.
+;   (a tunnel, not carried before M6); -EINVAL when it was already answered, never deferred
+;   outside its handler, or sent to an upstream and not in its done() (X_UPSTREAM); -ENOMEM.
 ;   The fields and body are copied before this returns: the caller may free them.
 ; -----------------------------------------------------------------------------
+; The frame's last 8 octets (after the response record and the Date): 1 when the answer is applied
+; on the worker inside an upstream done() rather than posted (phase G, upstream.asm).
+RESPOND_APPLY       equ httpasm_response_size + 32
 global httpasm_exchange_respond:function (httpasm_exchange_respond.end - httpasm_exchange_respond)
 align 16
 httpasm_exchange_respond:
@@ -131,7 +136,9 @@ httpasm_exchange_respond:
     je      .answerable
     cmp     eax, X_DEFERRED
     je      .answerable
-    mov     eax, -EINVAL
+    cmp     eax, X_CALLBACK                 ; inside an upstream done(), on its own worker
+    je      .answerable
+    mov     eax, -EINVAL                    ; (X_UPSTREAM too: only its done() may answer it)
     jmp     .out
 
 .answerable:
@@ -187,6 +194,16 @@ httpasm_exchange_respond:
     jmp     .out
 
 .later:
+    ; Inside an upstream done() (X_CALLBACK): the exchange's own worker, alone with it, claims it
+    ; without a race and applies the answer itself instead of posting it (RESPOND_APPLY: the
+    ; post sites below, and the refusals, which give the exchange back to done()).
+    mov     dword [rsp + RESPOND_APPLY], 0
+    cmp     dword [rbx + exchange.state], X_CALLBACK
+    jne     .claim
+    mov     dword [rbx + exchange.state], X_POSTED
+    mov     dword [rsp + RESPOND_APPLY], 1
+    jmp     .claimed
+.claim:
     ; Any thread. Claim the exchange first, so two calls cannot both post.
     mov     eax, X_DEFERRED
     mov     ecx, X_POSTED
@@ -260,6 +277,8 @@ httpasm_exchange_respond:
     test    dword [rsp + httpasm_response.flags], HTTPASM_RESPONSE_CLOSE
     setnz   cl
     mov     [r13 + completion.close], ecx
+    cmp     dword [rsp + RESPOND_APPLY], 0
+    jne     .apply
     ; Post it: push onto the worker's lock-free stack, then ring the worker.
     mov     rdi, [rax + conn.worker]
 .push:
@@ -270,11 +289,24 @@ httpasm_exchange_respond:
     call    ha_wake_worker
     xor     eax, eax
     jmp     .out
+.apply:
+    ; Inside an upstream done(), on the exchange's own worker: applied now, with no post and no
+    ; eventfd (ha_completion_apply), and not driven: the caller of done() drives the connection
+    ; once done() returned (upstream.asm). worker.cb_answered tells it so; the exchange is not
+    ; read again after this, since an HTTP/2 stream's answer may free its stream.
+    mov     rax, [rbx + exchange.conn]
+    mov     rax, [rax + conn.worker]
+    mov     dword [rax + worker.cb_answered], 1
+    mov     rdi, r13
+    xor     esi, esi
+    call    ha_completion_apply
+    xor     eax, eax
+    jmp     .out
 .refused:
     mov     r12, rax                        ; -HTTPASM_ERROR_*
     mov     rdi, r13
     call    free wrt ..plt
-    mov     dword [rbx + exchange.state], X_DEFERRED   ; the caller may answer again, correctly
+    call    .give_back                      ; the caller may answer again, correctly
     mov     rax, r12
     jmp     .out
 
@@ -369,6 +401,8 @@ httpasm_exchange_respond:
     mov     rcx, rbp
     rep     movsb
     mov     r13, rdx                        ; post it, as HTTP/1.1's completions are
+    cmp     dword [rsp + RESPOND_APPLY], 0
+    jne     .apply                          ; (or apply it: inside an upstream done())
     mov     rax, [rbx + exchange.conn]
     mov     rdi, [rax + conn.worker]
 .h2_push:
@@ -380,12 +414,26 @@ httpasm_exchange_respond:
     xor     eax, eax
     jmp     .out
 .h2_refused:
-    mov     dword [rbx + exchange.state], X_DEFERRED   ; the caller may answer again, correctly
+    mov     r12, rax
+    call    .give_back                      ; the caller may answer again, correctly
+    mov     rax, r12
     jmp     .out
 
 .no_memory:
-    mov     dword [rbx + exchange.state], X_DEFERRED
+    call    .give_back
     mov     eax, -ENOMEM
+    jmp     .out
+
+.give_back:
+    ; A refused or failed answer gives the exchange back as it was: deferred, or inside its
+    ; upstream done() (RESPOND_APPLY) - so the caller may answer again, correctly. A local call
+    ; (one return address): the frame's slots sit 8 octets higher here.
+    mov     ecx, X_DEFERRED
+    mov     edx, X_CALLBACK
+    cmp     dword [rsp + 8 + RESPOND_APPLY], 0
+    cmovne  ecx, edx
+    mov     [rbx + exchange.state], ecx
+    ret
 .out:
     add     rsp, httpasm_response_size + 40
     pop     r15

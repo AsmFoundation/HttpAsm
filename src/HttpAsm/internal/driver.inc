@@ -153,6 +153,16 @@ X_IN_HANDLER        equ 1       ; the handler runs: respond writes straight into
 X_DEFERRED          equ 2       ; the handler deferred: respond posts the response to the worker
 X_RESPONDED         equ 3       ; answered
 X_POSTED            equ 4       ; a deferred response was posted; the worker has not taken it yet
+; Phase G (upstream.asm): an exchange sent to an upstream by httpasm_exchange_send. The worker that
+; owns it calls the caller's done() when the upstream answers; meanwhile it is deferred for every
+; purpose of the connection (the handler's return treats it as X_DEFERRED), but no other thread may
+; answer it: httpasm_exchange_respond refuses X_UPSTREAM, so the worker's done() and a stray answer
+; can never race for it.
+X_UPSTREAM          equ 5
+; Inside done(), on the owning worker: httpasm_exchange_respond applies the answer at once
+; (ha_completion_apply), with no post and no eventfd; httpasm_exchange_send may chain another
+; upstream call. A done() that answers nothing leaves the exchange X_DEFERRED afterwards.
+X_CALLBACK          equ 6
 
 ; -----------------------------------------------------------------------------
 ; A connection.
@@ -242,6 +252,13 @@ C_SEND_QUEUED       equ 0x0400
 ; this as the end read closed the connection over those unread requests, a reset that could
 ; cost the client the answer already sent (RFC 9112 9.6), until 2026-11-26.
 C_FIN_SEEN          equ 0x0800
+; Phase G (upstream.asm): this connection is one the worker opened to an upstream, not one it
+; accepted. Its block is a conn followed by a upx (struc upx, below); conn.state holds its US_*
+; state, conn.deadline its timer (the worker's upstream heap, not the deadline list: its
+; timeouts are the upstream's, not the server's idle one), conn.fields the response's records.
+; The dispatchers send its events to ha_up_event, and ha_interest_mask gives its events from its
+; state; the generic close, reap and free apply to it unchanged.
+C_UPSTREAM          equ 0x1000
 
 ; conn.uflags (io_uring only)
 U_PENDING           equ 0x01    ; on the worker's pending list
@@ -319,6 +336,19 @@ struc worker
     .pending:           resq 1  ; connections with work for the next submission (conn.u_next)
     .accept_resume:     resq 1  ; monotonic ms when a resting listener is watched again (accept4
                                 ; ran out of descriptors or memory: pause_accept); 0: watched
+    ; Phase G (upstream.asm): the upstreams this worker has called, and its upstream timers.
+    .pools:             resq 1  ; upool list (upool.next), one per upstream this worker has used
+    .uheap:             resq 1  ; conn *[uheap_cap]: a min-heap by conn.deadline (upstream timers)
+    .uheap_count:       resq 1
+    .uheap_cap:         resq 1
+    .up_later:          resq 1  ; requests whose failure was found inside httpasm_exchange_send:
+                                ; done() never runs inside send, so they are delivered at the
+                                ; end of the worker's turn (ha_up_expire), chained by usend.next
+    .cb_answered:       resd 1  ; set by httpasm_exchange_respond inside a done(): the exchange
+                                ; was answered there (and may be freed: HTTP/2 streams are)
+    .in_send:           resd 1  ; > 0 while httpasm_exchange_send runs on this worker
+    .up_closed:         resd 1  ; 1 once ha_up_free ran: no request may start (send: -ECANCELED)
+    .up_pad:            resd 1
     .date:              resb 32 ; IMF-fixdate, 29 octets
     .events:            resb HA_EVENTS * EPOLL_EVENT_SIZE
     .pad:               resd 1
@@ -573,6 +603,103 @@ extern ha_tls_early         ; (rdi = conn, rsi = offset) -> eax 1 when that inpu
 ; ha_check_fields' modes (the core's h1/write.asm WR_*)
 HA_CHECK_RESPONSE       equ 0
 HA_CHECK_H2_RESPONSE    equ 3
+
+; -----------------------------------------------------------------------------
+; Phase G (upstream.asm): the asynchronous upstream client. Every worker drives the connections
+; it opened to upstreams in its own loop, beside the ones it accepted (DESIGN.md, phase G).
+; -----------------------------------------------------------------------------
+; An upstream (httpasm_upstream *): its members and limits, copied from the options at create and
+; read-only after, shared by every worker of every server that uses it. The one mutable part is
+; each member's rest (.down_until): written by whichever worker saw the dial fail, read by all; a
+; stale read costs one more dial to a resting member, never a wrong answer, so plain 8-octet
+; stores and loads suffice (they are atomic on x86-64).
+struc upstream
+    .members:           resq 1  ; httpasm_upstream_member[member_count], a copy
+    .down_until:        resq 1  ; uint64_t[member_count]: monotonic ms its rest ends (0: none)
+    .max_response:      resq 1  ; the largest response read whole, octets
+    .member_count:      resd 1
+    .policy:            resd 1  ; HTTPASM_UPSTREAM_FIRST or _ROUND_ROBIN
+    .connect_ms:        resd 1
+    .response_ms:       resd 1
+    .keepalive_ms:      resd 1
+    .fail_ms:           resd 1
+    .try_ms:            resd 1
+    .max_conns:         resd 1  ; per member and worker, idle ones included
+    .rr:                resd 1  ; round-robin's next member (lock xadd: shared by the workers)
+    .pad:               resd 1
+endstruc
+; One worker's dealings with one upstream (found by worker.pools on first use, freed with the
+; worker): its idle connections, the requests waiting for one, the connections open per member.
+struc upool
+    .next:              resq 1  ; the worker's list
+    .upstream:          resq 1
+    .worker:            resq 1  ; the worker it belongs to
+    .idle:              resq 1  ; idle connections, newest first (chained by upx.next_idle)
+    .waiting:           resq 1  ; requests waiting for a connection, oldest first (usend.next)
+    .waiting_tail:      resq 1
+    .open:              resq 1  ; uint32_t[member_count]: connections open to each member
+    .retry_at:          resq 1  ; monotonic ms the waiting requests are tried again (0: none waits)
+endstruc
+; One request on its way (httpasm_exchange_send): serialized once, so a retry on another
+; connection sends the very same octets, and the caller's request may live on its stack.
+struc usend
+    .next:              resq 1  ; upool.waiting's chain
+    .exchange:          resq 1
+    .done:              resq 1  ; void (*)(void *context, httpasm_exchange *, const httpasm_client_response *, int)
+    .context:           resq 1
+    .bytes:             resq 1  ; the request: its head, then its body (malloc'd)
+    .length:            resq 1
+    .started:           resq 1  ; monotonic ms of its first attempt: try_ms counts from here
+    .method:            resd 1  ; HTTPASM_METHOD_* (HEAD and CONNECT decide the response's framing)
+    .close:             resd 1  ; 1: the request asked to close, so the connection closes after
+    .error:             resd 1  ; a failure waiting on worker.up_later to be delivered (-errno)
+    .pad:               resd 1
+endstruc
+; What follows a C_UPSTREAM conn in its block (UPX: its offset).
+struc upx
+    .pool:              resq 1
+    .send:              resq 1  ; the request in flight, or 0 while idle
+    .next_idle:         resq 1  ; the pool's idle list (both ways: a timer may close any of them)
+    .prev_idle:         resq 1
+    .written:           resq 1  ; octets of send.bytes written; 0: provably never left
+    .scan_from:         resq 1  ; the head's (or the trailers') parser resume point
+    .head_length:       resq 1  ; the final response head's length, once parsed
+    .body_end:          resq 1  ; chunked: the decoded body's end; Content-Length: the message's
+    .consumed:          resq 1  ; the whole message's octets, once complete (more: stray octets)
+    .base:              resq 1  ; rbuf when the head was parsed: a moved input re-parses it
+    .heap_index:        resq 1  ; the conn's slot in worker.uheap, -1 when it has no timer
+    .member:            resd 1  ; the member it is connected to
+    .reused:            resd 1  ; 1: taken idle for this request (a failure before any octet
+                                ; written is then the upstream's close, and retried)
+    .response:          resb httpasm_client_response_size
+endstruc
+UPX                 equ (conn_size + 15) & ~15      ; the extension's offset in the block
+; conn.state for C_UPSTREAM connections
+US_CONNECTING       equ 1       ; the connect is in progress: waiting for OUT (SO_ERROR then)
+US_SENDING          equ 2       ; the request's octets are leaving: OUT
+US_HEAD             equ 3       ; waiting for the response head (1xx skipped): IN
+US_LENGTH           equ 4       ; a Content-Length body: IN
+US_CHUNKED          equ 5       ; a chunked body, decoded in place: IN
+US_TRAILERS         equ 6       ; the chunked body's trailer section: IN
+US_UNTIL_CLOSE      equ 7       ; a body delimited by the close: IN until the end of the stream
+US_IDLE             equ 8       ; kept alive between requests: IN (a close or stray octets end it)
+; Defaults of httpasm_upstream_options (DESIGN.md, phase G: Caddy's settings for the homelab's
+; applications, which fastrun's activators depend on)
+HA_UP_CONNECT_MS    equ 3000
+HA_UP_RESPONSE_MS   equ 30000
+HA_UP_KEEPALIVE_MS  equ 5000    ; fastrun stops an idle app only once its connections close
+HA_UP_FAIL_MS       equ 30000
+HA_UP_TRY_MS        equ 5000
+HA_UP_MAX_CONNS     equ 64
+HA_UP_MAX_RESPONSE  equ 64 * 1024 * 1024    ; the owner: past 8 MiB, grow rather than fail
+HA_UP_HEAP_INITIAL  equ 64      ; timer slots to start with; the heap doubles as it needs
+extern ha_up_event          ; (rdi = conn, esi = events): an upstream connection's readiness
+extern ha_up_mask           ; (rdi = conn) -> esi: the events its state waits for; keeps the rest
+extern ha_up_deadline       ; (rdi = worker) -> rax: the earliest upstream timer (-1: none)
+extern ha_up_expire         ; (rdi = worker): runs every upstream timer that is due
+extern ha_up_stop           ; (rdi = worker): a stop begins: idle upstream connections close
+extern ha_up_free           ; (rdi = worker): the worker ends: every upstream connection and pool goes
+extern ha_completion_apply  ; (rdi = completion, esi = 1 drive now / 0 the caller drives): an answer applied on the worker
 
 ; ---- the C library ----
 extern malloc

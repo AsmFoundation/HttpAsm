@@ -1053,7 +1053,7 @@ read_ready:
 
 ; -----------------------------------------------------------------------------
 ; handle_completions: takes every response other threads posted for deferred exchanges, in
-; posting order, and answers with each.
+; posting order, and answers with each (ha_completion_apply, driving each connection at once).
 ;   In: rbx = worker. Keeps rbx, rbp, r12-r15 (r13-r15 saved here). Clobbers the caller-saved
 ;   registers.
 ; -----------------------------------------------------------------------------
@@ -1079,7 +1079,46 @@ handle_completions:
     jz      .out
     mov     r15, r14
     mov     r14, [r15 + completion.next]
+    mov     rdi, r15
+    mov     esi, 1                          ; drive its connection now
+    call    ha_completion_apply
+    jmp     .reversed
+.out:
+    pop     r15
+    pop     r14
+    pop     r13
+    ret
+
+; -----------------------------------------------------------------------------
+; ha_completion_apply: one deferred exchange's answer reaches its connection, on the connection's
+; worker. Posted by another thread (handle_completions), or built on the worker itself by
+; httpasm_exchange_respond inside an upstream done() (upstream.asm), which needs no post: the
+; steps are the same.
+;   - Its client gone (a zombie): the answer is dropped, and the connection released once no
+;     answer is outstanding on it any more.
+;   - HTTP/2: the worker encodes and frames it on its stream (ha_h2_completion; a stream detached
+;     meanwhile is freed and the answer dropped).
+;   - HTTP/1.1: the serialized response goes after the output, the message leaves the input, and
+;     reading resumes. No memory for it: the connection closes outright (not a zombie: no answer
+;     is outstanding any more), since its client could never get the answer.
+;   Then the connection is driven (the answer goes out, and pipelined requests already read are
+;   handled), unless the caller drives it itself: an upstream done() is followed by its drive,
+;   so that no handler runs nested inside another's callback.
+;   In: rdi = the completion (freed here), esi = 1 to drive now, 0 when the caller drives.
+;   Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+global ha_completion_apply:function hidden (ha_completion_apply.end - ha_completion_apply)
+align 16
+ha_completion_apply:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15                             ; five pushes: aligned for the calls
+    mov     r15, rdi                        ; the completion
+    mov     r12d, esi                       ; drive now?
     mov     r13, [r15 + completion.conn]
+    mov     rbx, [r13 + conn.worker]
     dec     dword [r13 + conn.deferred]     ; one answer fewer outstanding on its connection
     cmp     qword [r15 + completion.stream], 0
     jne     .h2
@@ -1089,11 +1128,11 @@ handle_completions:
     call    free wrt ..plt                  ; connection after this batch
 .zombie_answered:
     cmp     dword [r13 + conn.deferred], 0
-    jne     .reversed                       ; HTTP/2: other streams' answers still to come
+    jne     .out                            ; HTTP/2: other streams' answers still to come
     dec     qword [rbx + worker.zombies]
     mov     rdi, r13
     call    ha_conn_release
-    jmp     .reversed
+    jmp     .out
 .h2:
     ; An HTTP/2 stream's answer: the worker encodes and frames it (a stream detached meanwhile
     ; is freed and the answer dropped), then the output goes.
@@ -1104,9 +1143,11 @@ handle_completions:
     call    free wrt ..plt
     test    dword [r13 + conn.flags], C_ZOMBIE
     jnz     .zombie_answered
+    test    r12d, r12d
+    jz      .out
     mov     rdi, r13
     call    ha_conn_drive
-    jmp     .reversed
+    jmp     .out
 .live:
     and     dword [r13 + conn.flags], ~C_DEFERRED
     mov     dword [r13 + conn.exchange + exchange.state], X_RESPONDED
@@ -1126,9 +1167,11 @@ handle_completions:
     call    ha_conn_finish
     mov     rdi, r13
     call    ha_set_interest                 ; reading resumes
+    test    r12d, r12d
+    jz      .out
     mov     rdi, r13
     call    ha_conn_drive                   ; the answer, and pipelined requests already here
-    jmp     .reversed
+    jmp     .out
 .append_failed:
     ; No memory for the response: the client can never get it, so the connection closes
     ; rather than leave it waiting (no longer deferred: closed outright, not a zombie).
@@ -1136,12 +1179,14 @@ handle_completions:
     call    free wrt ..plt
     mov     rdi, r13
     call    ha_conn_close
-    jmp     .reversed
 .out:
     pop     r15
     pop     r14
     pop     r13
+    pop     r12
+    pop     rbx
     ret
+.end:
 
 ; -----------------------------------------------------------------------------
 ; refresh_clock: the worker's monotonic now, and its Date value when the second changed.
@@ -1207,6 +1252,8 @@ begin_stop:
     syscall
     mov     dword [rbx + worker.listen_fd], -1
     call    close_idle
+    mov     rdi, rbx                        ; idle upstream connections close too (upstream.asm)
+    call    ha_up_stop
     add     rsp, 8
     ret
 
@@ -1279,6 +1326,7 @@ worker_main:
     sub     rsp, 8
     mov     rbx, rdi
     mov     r12, [rbx + worker.server]
+    mov     dword [rbx + worker.up_closed], 0   ; a start again after a stop: upstream calls may start
     call    refresh_clock
     cmp     dword [rbx + worker.uring], 0
     je      .wait
@@ -1294,16 +1342,31 @@ worker_main:
     call    ha_uring_poll
 
 .wait:
-    ; The timeout: the earliest deadline, or none at all; a resting listener's return
-    ; (pause_accept); while stopping, the grace's end too.
+    ; The timeout: the earliest deadline - of the list, or of the upstream timers and ticks
+    ; (upstream.asm: they keep their own heap, their timeouts not being the server's idle one) -
+    ; or none at all; a resting listener's return (pause_accept); while stopping, the grace's
+    ; end too.
+    mov     rdi, rbx
+    call    ha_up_deadline                  ; rax = monotonic ms, or -1 (keeps rbx, rbp, r12-r15)
     mov     rdx, -1
+    cmp     rax, -1
+    je      .list
+    mov     rdx, rax
+    sub     rdx, [rbx + worker.now_ms]
+    jns     .list
+    xor     edx, edx
+.list:
     mov     rax, [rbx + worker.lru_head]
     test    rax, rax
     jz      .no_deadline
-    mov     rdx, [rax + conn.deadline]
-    sub     rdx, [rbx + worker.now_ms]
-    jns     .no_deadline
-    xor     edx, edx
+    mov     rax, [rax + conn.deadline]
+    sub     rax, [rbx + worker.now_ms]
+    jns     .list_left
+    xor     eax, eax
+.list_left:
+    cmp     rax, rdx
+    jae     .no_deadline                    ; (unsigned: none, -1, is later than any)
+    mov     rdx, rax
 .no_deadline:
     mov     rax, [rbx + worker.accept_resume]
     test    rax, rax
@@ -1369,6 +1432,8 @@ worker_main:
     ; A connection closed earlier in this batch (its memory waits for the reap): skip it.
     test    dword [rdi + conn.flags], C_CLOSED | C_ZOMBIE
     jnz     .event
+    test    dword [rdi + conn.flags], C_UPSTREAM
+    jnz     .upstream                       ; one this worker opened (upstream.asm)
     test    eax, EPOLLERR | EPOLLHUP
     jnz     .error_event
     test    eax, EPOLLOUT
@@ -1388,6 +1453,10 @@ worker_main:
     jmp     .event
 .error_event:
     call    ha_conn_close
+    jmp     .event
+.upstream:
+    mov     esi, eax                        ; the events: its state decides (ERR and HUP included)
+    call    ha_up_event
     jmp     .event
 .listener:
     call    accept_all
@@ -1499,6 +1568,10 @@ worker_main:
     call    ha_conn_close
     jmp     .expire
 .expired:
+    ; The upstream side's turn (upstream.asm): failures found inside httpasm_exchange_send, the
+    ; timers that are due, and the pools whose tick came.
+    mov     rdi, rbx
+    call    ha_up_expire
     cmp     dword [rbx + worker.stopping], 0
     je      .reap
     call    close_idle
@@ -1528,6 +1601,8 @@ worker_main:
     ; the polls still armed, no completion can name a connection after that, and the reap
     ; frees every closed connection whatever its counts (worker.uring is 0 then).
     call    handle_completions
+    mov     rdi, rbx                        ; upstream connections close and their requests end
+    call    ha_up_free                      ; (-ECANCELED); its pools and timers go
     mov     rdi, rbx
     call    ha_uring_close                  ; nothing under epoll
     mov     rdi, rbx

@@ -875,6 +875,8 @@ ha_uring_conn:
     jnz     .out
     test    r13, r13
     js      .rearm                          ; cancelled by a removal (or failed): arm again
+    test    dword [rbx + conn.flags], C_UPSTREAM
+    jnz     .upstream                       ; one this worker opened: its state decides
     test    r13d, EPOLLERR | EPOLLHUP
     jnz     .error
     test    r13d, EPOLLOUT
@@ -933,6 +935,8 @@ ha_uring_conn:
     ; would answer and close before the requests still in the socket ahead of it were read.
     test    dword [rbx + conn.flags], C_CLOSED | C_ZOMBIE
     jnz     .out                            ; its removal is queued: that completion is its last
+    test    dword [rbx + conn.flags], C_UPSTREAM
+    jnz     .upstream_more
     test    r13d, EPOLLERR | EPOLLHUP
     jnz     .error
     test    r13d, EPOLLOUT
@@ -940,6 +944,23 @@ ha_uring_conn:
     and     dword [rbx + conn.flags], ~C_WANT_WRITE
     mov     rdi, rbx
     call    ha_conn_flush                   ; queues the SEND; its completion goes on
+    jmp     .out
+.upstream:
+    ; An upstream connection (upstream.asm) has only polls, never a RECV or SEND: it does its I/O
+    ; with the same non-blocking calls as under epoll. Its state decides what the events mean
+    ; (ERR and HUP included: a failed dial is read from SO_ERROR); then its poll is armed again
+    ; from its state, unless it closed.
+    mov     rdi, rbx
+    mov     esi, r13d
+    call    ha_up_event
+    jmp     .rearm
+.upstream_more:
+    ; Its multishot poll for room (a dial, a request still leaving) stays armed: the events go to
+    ; its state as from a one-shot poll; a state that now wants other events put it on the pending
+    ; list (ha_set_interest), and the walk removes this poll then (uring_conn_work's .armed).
+    mov     rdi, rbx
+    mov     esi, r13d
+    call    ha_up_event
     jmp     .out
 .rearm:
     mov     rdi, rbx

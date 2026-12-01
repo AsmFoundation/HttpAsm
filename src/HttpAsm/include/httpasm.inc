@@ -249,4 +249,43 @@ extern httpasm_client_connect       ; httpasm_client * (address, port, timeout_m
 extern httpasm_client_send          ; int (client, request, body, length, response)
 extern httpasm_client_close         ; void (client)
 
+; -----------------------------------------------------------------------------
+; Upstreams (phase G, httpasm.h "Upstreams"): an asynchronous HTTP/1.1 client inside the
+; server's own workers. A handler sends its exchange's request to an upstream and returns; the
+; same worker calls done() with the answer, and done() answers the exchange there.
+; -----------------------------------------------------------------------------
+; httpasm_upstream_policy (an enum: 4 octets)
+HTTPASM_UPSTREAM_FIRST          equ 0   ; the first member that is not resting (Caddy's lb_policy first)
+HTTPASM_UPSTREAM_ROUND_ROBIN    equ 1   ; each request starts one member further
+; httpasm_upstream_member_flags (an enum: 4 octets)
+HTTPASM_UPSTREAM_MEMBER_PLAIN   equ 0   ; HTTP/1.1 in the clear: the only kind so far
+
+; httpasm_upstream_member (httpasm.h): 16 octets.
+struc httpasm_upstream_member
+    .address:           resd 1  ; IPv4, network byte order
+    .port:              resw 1  ; host byte order, as httpasm_client_connect takes it
+    .reserved0:         resw 1  ; zero
+    .flags:             resd 1  ; httpasm_upstream_member_flags
+    .reserved1:         resd 1  ; zero
+endstruc
+
+; httpasm_upstream_options (httpasm.h): 56 octets. A zero field takes its default.
+struc httpasm_upstream_options
+    .members:               resq 1  ; const httpasm_upstream_member *
+    .member_count:          resd 1  ; 1 to 64
+    .policy:                resd 1  ; httpasm_upstream_policy
+    .connect_timeout_ms:    resd 1  ; default 3000
+    .response_timeout_ms:   resd 1  ; until the head, and between a body's octets; default 30000
+    .keepalive_ms:          resd 1  ; an idle connection closes after this; default 5000
+    .fail_duration_ms:      resd 1  ; a member whose dial failed rests this long; default 30000
+    .try_duration_ms:       resd 1  ; members are tried this long before a request fails; default 5000
+    .max_connections:       resd 1  ; per member and worker, idle ones included; default 64
+    .max_response:          resq 1  ; the largest answer read whole, octets; default 64 MiB
+    .reserved:              resq 1  ; zero
+endstruc
+
+extern httpasm_upstream_create      ; httpasm_upstream * (const httpasm_upstream_options *, int *error)
+extern httpasm_upstream_destroy     ; void (upstream): after every server that used it stopped
+extern httpasm_exchange_send        ; int (exchange, upstream, request, body, length, done, context)
+
 %endif
