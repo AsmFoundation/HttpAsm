@@ -204,7 +204,13 @@ public sealed unsafe class TlsCompressionTests
     }
 
     /// <summary>Checks a configuration's precompressed messages (see
-    /// <see cref="PrecompressesItsCertificateMessage"/>).</summary>
+    /// <see cref="PrecompressesItsCertificateMessage"/>): each enabled one kept exactly when the
+    /// library's own encoder makes it smaller than the message it stands for (its head,
+    /// HTTPASM_TLS_COMPRESSED_HEAD, and the encoded body under the plain message's octets), and
+    /// then of exactly that size, decoding to the message; dropped (its slot 0) otherwise. The
+    /// rule is ha_tls_compress_chain's: a message of random octets - a fresh delegated
+    /// credential's key and signature - may not shrink, Brotli's framing and all (CI run
+    /// 46584612769 met one: this check had asked every slot to be made).</summary>
     /// <param name="certificate">The Certificate message.</param>
     /// <param name="length">Its octets.</param>
     /// <param name="compressed">The first compressed message.</param>
@@ -228,7 +234,14 @@ public sealed unsafe class TlsCompressionTests
             byte[] plain = variant
                 ? new ReadOnlySpan<byte>(certificate + length, (int)length + 4 + dcLength!.Value).ToArray()
                 : new ReadOnlySpan<byte>(certificate, (int)length).ToArray();
-            Assert.True(lengths[slot] > 0 && lengths[slot] < plain.Length, $"slot {slot}: {lengths[slot]} against {plain.Length}");
+            long encoded = Encoded(algorithm, plain.AsSpan(4));
+            if (TlsEngine.CompressedHead + encoded >= plain.Length)
+            {
+                Assert.True(lengths[slot] == 0, $"slot {slot}: {TlsEngine.CompressedHead + encoded} octets would not be smaller than {plain.Length}, yet made");
+                continue;
+            }
+
+            Assert.True(lengths[slot] == TlsEngine.CompressedHead + encoded, $"slot {slot}: {lengths[slot]}, the encoder's {TlsEngine.CompressedHead + encoded}");
             byte[] message = new ReadOnlySpan<byte>(at, (int)lengths[slot]).ToArray();
             Assert.Equal(TlsEngine.CompressedCertificate, message[0]);
             Assert.Equal(message.Length - 4, (message[1] << 16) | (message[2] << 8) | message[3]);
@@ -237,6 +250,31 @@ public sealed unsafe class TlsCompressionTests
             Assert.Equal(plain, decoded);
             at += lengths[slot];
         }
+    }
+
+    /// <summary>The octets the library's own encoder makes of a body (what config init runs for
+    /// a slot), with room to spare.</summary>
+    /// <param name="algorithm">1 zlib, 2 Brotli, 3 Zstandard (RFC 8879's code points).</param>
+    /// <param name="body">The Certificate message's body.</param>
+    /// <returns>The encoded octets' count.</returns>
+    /// <exception cref="Xunit.Sdk.XunitException">The encoder refused the body.</exception>
+    private static long Encoded(int algorithm, ReadOnlySpan<byte> body)
+    {
+        byte[] output = new byte[body.Length * 2 + 1024];
+        long n;
+        fixed (byte* o = output)
+        fixed (byte* i = body)
+        {
+            n = algorithm switch
+            {
+                1 => Native.ZlibCompress(o, (nuint)output.Length, i, (nuint)body.Length),
+                2 => Native.BrotliCompress(o, (nuint)output.Length, i, (nuint)body.Length),
+                _ => Native.ZstdCompress(o, (nuint)output.Length, i, (nuint)body.Length),
+            };
+        }
+
+        Assert.True(n > 0, $"algorithm {algorithm}: the encoder answered {n}");
+        return n;
     }
 
     /// <summary>
