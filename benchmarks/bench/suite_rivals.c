@@ -4373,6 +4373,252 @@ int bench_hpack_block(const uint8_t **data, size_t *length)
     return 0;
 }
 
+/* ---- PKCS #12 (M3 step 5): a .pfx from its octets to its key and certificates, as each era's
+ * writer made it - OpenSSL 3's default (PBES2 AES-256-CBC under HMAC-SHA256's PBKDF2, a SHA-256
+ * MAC, 2,048 iterations, three certificates), OpenSSL 1.1's (3DES key, RC2-40 certificates, a
+ * SHA-1 MAC), Windows' own (3DES, SHA-1, 2,000 iterations), RFC 9879's PBMAC1 (OpenSSL 3.5's
+ * -pbmac1_pbkdf2) - read from the committed fixtures (BENCH_PKCS12_DIR: bench.sh points it at
+ * tests/HttpAsm.Tests/data/pkcs12), the password "P12 pass"; Appendix B's KDF alone (SHA-1, 2,048
+ * iterations, a 3DES key's 24 octets); and an encrypted PEM key (`pkcs8 -topk8 -v2 aes-256-cbc
+ * -v2prf hmacWithSHA512`, "K8 pass"). OpenSSL: d2i_PKCS12 and PKCS12_parse (its MAC, its
+ * decryptions, the key and certificates as objects), PKCS12_key_gen_uni, PEM_read_bio_PrivateKey
+ * with the password - the legacy file under OpenSSL 3's legacy provider (RC2), the PBMAC1 file
+ * only from OpenSSL 3.4 on. */
+
+enum { P12_CASES = 4, P12_CERTIFICATES = 8 };
+
+static void add(const char *name, const char *input, const void *data, size_t length, bench_batch run, const bench_rival *rivals,
+                size_t count);
+
+/* The files, their labels, the key kind each must open to (an abort otherwise: a row timing a
+ * refusal would be meaningless), and whether OpenSSL needs its legacy provider or 3.4. */
+static const char *const p12_files[P12_CASES] = { "ossl30-default.p12", "ossl30-legacy.p12", "windows-ecdsa.pfx", "ossl35-pbmac1-sha256.p12" };
+static const char *const p12_labels[P12_CASES] = {
+    "OpenSSL 3 default: AES-256, SHA-256 MAC, 2048 iterations", "OpenSSL 1.1 legacy: 3DES, RC2-40, SHA-1 MAC",
+    "Windows: 3DES, SHA-1 MAC, 2000 iterations", "PBMAC1: HMAC-SHA256, 2048 iterations",
+};
+static uint8_t *p12_data[P12_CASES];
+static size_t p12_lengths[P12_CASES];
+static uint8_t *p12_key_pem;
+static size_t p12_key_pem_length;
+static uint8_t p12_room[3 * 65536 + 1];
+static httpasm_private_key p12_key;
+
+/* p12_read: a fixture file from BENCH_PKCS12_DIR into a fresh buffer. Returns its octets (and
+ * the buffer in *out), or 0 when the directory is unset or the file cannot be read. */
+static size_t p12_read(const char *name, uint8_t **out)
+{
+    const char *dir = getenv("BENCH_PKCS12_DIR");
+    if (dir == NULL)
+        return 0;
+    char path[1024];
+    snprintf(path, sizeof path, "%s/%s", dir, name);
+    FILE *f = fopen(path, "rb");
+    if (f == NULL)
+        return 0;
+    uint8_t *buffer = malloc(65536);
+    size_t n = buffer ? fread(buffer, 1, 65536, f) : 0;
+    fclose(f);
+    if (n == 0 || n == 65536) {
+        free(buffer);
+        return 0;
+    }
+    *out = buffer;
+    return n;
+}
+
+/* bench_pkcs12_load: see bench.h. A call that does not open the file to its P-256 key aborts the
+ * run (the row would time a refusal). */
+void bench_pkcs12_load(const bench_build *b, const bench_case *c, long calls)
+{
+    const uint8_t *certificates[P12_CERTIFICATES];
+    size_t lengths[P12_CERTIFICATES], total = 0;
+    int failed = 0;
+    for (long i = 0; i < calls; i++) {
+        httpasm_pkcs12 p12;
+        memset(&p12, 0, sizeof p12);
+        p12.room = p12_room;
+        p12.capacity = sizeof p12_room;
+        p12.certificates = certificates;
+        p12.lengths = lengths;
+        p12.count = P12_CERTIFICATES;
+        int r = b->api.httpasm_pkcs12_load(&p12, &p12_key, c->data, c->length, (const uint8_t *)"P12 pass", 8);
+        failed |= r != HTTPASM_KEY_P256;
+        total += p12.count;
+    }
+    if (failed) {
+        fprintf(stderr, "bench: rivals: PKCS #12 case \"%s\" does not open in this build\n", c->input);
+        abort();
+    }
+    bench_sink = total;
+}
+
+/* bench_pkcs12_kdf: see bench.h: RFC 7292 Appendix B, SHA-1, ID 1, 2,048 iterations, 24 octets
+ * (a 3DES key) from the case's octets (a BMPString password, then an 8-octet salt). */
+void bench_pkcs12_kdf(const bench_build *b, const bench_case *c, long calls)
+{
+    uint8_t out[24];
+    size_t total = 0;
+    for (long i = 0; i < calls; i++) {
+        b->api.httpasm_pkcs12_kdf(HTTPASM_HASH_SHA1, 1, c->data, c->length - 8, (const uint8_t *)c->data + c->length - 8, 8, 2048, out, 24);
+        total += out[0];
+    }
+    bench_sink = total;
+}
+
+/* bench_private_key_load_encrypted: see bench.h; a call that does not load the P-256 key aborts. */
+void bench_private_key_load_encrypted(const bench_build *b, const bench_case *c, long calls)
+{
+    int failed = 0;
+    for (long i = 0; i < calls; i++)
+        failed |= b->api.httpasm_private_key_load_encrypted(&p12_key, c->data, c->length, (const uint8_t *)"K8 pass", 7) != HTTPASM_KEY_P256;
+    if (failed) {
+        fprintf(stderr, "bench: rivals: the encrypted key does not load in this build\n");
+        abort();
+    }
+    bench_sink = p12_key.kind;
+}
+
+typedef void *(*openssl_d2i_pkcs12_fn)(void **out, const unsigned char **in, long length);
+typedef int (*openssl_pkcs12_parse_fn)(void *p12, const char *pass, void **pkey, void **cert, void **ca);
+typedef void (*openssl_free_fn)(void *object);
+typedef void (*openssl_stack_pop_free_fn)(void *stack, void (*free)(void *));
+typedef int (*openssl_key_gen_uni_fn)(unsigned char *pass, int passlen, unsigned char *salt, int saltlen, int id, int iter, int n,
+                                      unsigned char *out, const void *md_type);
+typedef void *(*openssl_bio_mem_fn)(const void *buffer, int length);
+typedef void *(*openssl_pem_key_fn)(void *bio, void **x, void *callback, void *u);
+typedef void *(*openssl_provider_load_fn)(void *context, const char *name);
+typedef unsigned long (*openssl_version_num_fn)(void);
+static openssl_d2i_pkcs12_fn openssl_d2i_pkcs12;
+static openssl_pkcs12_parse_fn openssl_pkcs12_parse;
+static openssl_free_fn openssl_pkcs12_free, openssl_pkey_free, openssl_x509_free;
+static openssl_bio_free_fn openssl_p12_bio_free;   /* (BIO_free: its own name here, the PEM writer's loader has one too) */
+static openssl_stack_pop_free_fn openssl_stack_pop_free;
+static openssl_key_gen_uni_fn openssl_key_gen_uni;
+static openssl_bio_mem_fn openssl_bio_mem;
+static openssl_pem_key_fn openssl_pem_key;
+static int openssl_pkcs12_legacy, openssl_pkcs12_pbmac1;
+
+/* openssl_load_pkcs12: OpenSSL's PKCS #12 functions, its legacy provider (with the default one
+ * again: loading one provider explicitly unloads the implicit default), and whether it reads
+ * PBMAC1 (3.4 on). Returns 0, or -1 (the cases then run without OpenSSL). */
+static int openssl_load_pkcs12(void)
+{
+    if (openssl_load_sha1() != 0)           /* (loads libcrypto) */
+        return -1;
+    void *crypto = dlopen("libcrypto.so.3", RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD);
+    if (crypto == NULL)
+        return -1;
+    openssl_d2i_pkcs12 = (openssl_d2i_pkcs12_fn)dlsym(crypto, "d2i_PKCS12");
+    openssl_pkcs12_parse = (openssl_pkcs12_parse_fn)dlsym(crypto, "PKCS12_parse");
+    openssl_pkcs12_free = (openssl_free_fn)dlsym(crypto, "PKCS12_free");
+    openssl_pkey_free = (openssl_free_fn)dlsym(crypto, "EVP_PKEY_free");
+    openssl_x509_free = (openssl_free_fn)dlsym(crypto, "X509_free");
+    openssl_p12_bio_free = (openssl_bio_free_fn)dlsym(crypto, "BIO_free");
+    openssl_stack_pop_free = (openssl_stack_pop_free_fn)dlsym(crypto, "OPENSSL_sk_pop_free");
+    openssl_key_gen_uni = (openssl_key_gen_uni_fn)dlsym(crypto, "PKCS12_key_gen_uni");
+    openssl_bio_mem = (openssl_bio_mem_fn)dlsym(crypto, "BIO_new_mem_buf");
+    openssl_pem_key = (openssl_pem_key_fn)dlsym(crypto, "PEM_read_bio_PrivateKey");
+    openssl_provider_load_fn provider = (openssl_provider_load_fn)dlsym(crypto, "OSSL_PROVIDER_load");
+    openssl_version_num_fn version = (openssl_version_num_fn)dlsym(crypto, "OpenSSL_version_num");
+    if (openssl_d2i_pkcs12 == NULL || openssl_pkcs12_parse == NULL || openssl_pkcs12_free == NULL || openssl_pkey_free == NULL
+        || openssl_x509_free == NULL || openssl_p12_bio_free == NULL || openssl_stack_pop_free == NULL || openssl_key_gen_uni == NULL
+        || openssl_bio_mem == NULL || openssl_pem_key == NULL || provider == NULL || version == NULL) {
+        fprintf(stderr, "bench: rivals: libcrypto.so.3 lacks the PKCS #12 functions\n");
+        return -1;
+    }
+    openssl_pkcs12_legacy = provider(NULL, "legacy") != NULL && provider(NULL, "default") != NULL;
+    openssl_pkcs12_pbmac1 = version() >= 0x30400000UL;
+    return 0;
+}
+
+/* openssl_pkcs12_load: OpenSSL from the file's octets to its key and certificates, `calls` times;
+ * a parse that fails aborts. */
+static void openssl_pkcs12_load(const bench_build *b, const bench_case *c, long calls)
+{
+    (void)b;
+    int failed = 0;
+    for (long i = 0; i < calls; i++) {
+        const unsigned char *p = c->data;
+        void *p12 = openssl_d2i_pkcs12(NULL, &p, (long)c->length);
+        void *key = NULL, *cert = NULL, *ca = NULL;
+        failed |= p12 == NULL || openssl_pkcs12_parse(p12, "P12 pass", &key, &cert, &ca) != 1 || key == NULL;
+        openssl_pkey_free(key);
+        openssl_x509_free(cert);
+        openssl_stack_pop_free(ca, openssl_x509_free);
+        openssl_pkcs12_free(p12);
+    }
+    if (failed) {
+        fprintf(stderr, "bench: rivals: OpenSSL does not open the PKCS #12 case \"%s\"\n", c->input);
+        abort();
+    }
+    bench_sink = (size_t)calls;
+}
+
+/* openssl_pkcs12_kdf: PKCS12_key_gen_uni over the same password, salt and count. */
+static void openssl_pkcs12_kdf(const bench_build *b, const bench_case *c, long calls)
+{
+    (void)b;
+    unsigned char out[24];
+    size_t total = 0;
+    for (long i = 0; i < calls; i++) {
+        openssl_key_gen_uni((unsigned char *)c->data, (int)c->length - 8, (unsigned char *)c->data + c->length - 8, 8, 1, 2048, 24, out,
+                            openssl_sha1_md);
+        total += out[0];
+    }
+    bench_sink = total;
+}
+
+/* openssl_private_key_load_encrypted: PEM_read_bio_PrivateKey with the password, `calls` times. */
+static void openssl_private_key_load_encrypted(const bench_build *b, const bench_case *c, long calls)
+{
+    (void)b;
+    int failed = 0;
+    for (long i = 0; i < calls; i++) {
+        void *bio = openssl_bio_mem(c->data, (int)c->length);
+        void *key = bio != NULL ? openssl_pem_key(bio, NULL, NULL, (void *)"K8 pass") : NULL;
+        failed |= key == NULL;
+        openssl_pkey_free(key);
+        openssl_p12_bio_free(bio);
+    }
+    if (failed) {
+        fprintf(stderr, "bench: rivals: OpenSSL does not load the encrypted key\n");
+        abort();
+    }
+    bench_sink = (size_t)calls;
+}
+
+static bench_rival p12_rivals[] = { { openssl_name, openssl_pkcs12_load } };
+static bench_rival p12_kdf_rivals[] = { { openssl_name, openssl_pkcs12_kdf } };
+static bench_rival p12_key_rivals[] = { { openssl_name, openssl_private_key_load_encrypted } };
+
+/* The KDF case's octets: "P12 pass" as its BMPString with the terminator, then the salt. */
+static const uint8_t p12_kdf_case[] = {
+    0x00, 'P', 0x00, '1', 0x00, '2', 0x00, ' ', 0x00, 'p', 0x00, 'a', 0x00, 's', 0x00, 's', 0x00, 0x00,
+    0x0A, 0x58, 0xCF, 0x64, 0x53, 0x0D, 0x82, 0x3F,
+};
+
+/* p12_add: the PKCS #12 cases, each with OpenSSL beside it where it reads the file. */
+static void p12_add(void)
+{
+    int openssl = openssl_load_pkcs12() == 0;
+    for (int i = 0; i < P12_CASES; i++) {
+        p12_lengths[i] = p12_read(p12_files[i], &p12_data[i]);
+        if (p12_lengths[i] == 0) {
+            fprintf(stderr, "bench: rivals: PKCS #12: %s not found (BENCH_PKCS12_DIR): its case is skipped\n", p12_files[i]);
+            continue;
+        }
+        int rival = openssl && (i != 1 || openssl_pkcs12_legacy) && (i != 3 || openssl_pkcs12_pbmac1);
+        add("pkcs12_load", p12_labels[i], p12_data[i], p12_lengths[i], bench_pkcs12_load, rival ? p12_rivals : NULL, rival ? 1 : 0);
+    }
+    add("pkcs12_kdf", "SHA-1, 2048 iterations, 24 octets", p12_kdf_case, sizeof p12_kdf_case, bench_pkcs12_kdf, openssl ? p12_kdf_rivals : NULL,
+        openssl ? 1 : 0);
+    p12_key_pem_length = p12_read("k8-aes256-sha512.pem", &p12_key_pem);
+    if (p12_key_pem_length != 0)
+        add("private_key_load_encrypted", "PBES2 AES-256, HMAC-SHA512, 2048 iterations", p12_key_pem, p12_key_pem_length,
+            bench_private_key_load_encrypted, openssl ? p12_key_rivals : NULL, openssl ? 1 : 0);
+}
+
 /* add: registers one rivals case. name, input, data, length: as bench_case's (the octets are the
  * length); run: HttpAsm's batch; rivals, count: the rivals beside it. */
 static void add(const char *name, const char *input, const void *data, size_t length, bench_batch run, const bench_rival *rivals,
@@ -4468,6 +4714,7 @@ void bench_suite_rivals(void)
         if (cl_make(i) == 0)
             add("crl_lookup", cl_labels[i], cl_cases[i], cl_lengths[i], bench_crl_lookup, crls ? cl_rivals : NULL, crls ? 1 : 0);
     }
+    p12_add();                              /* M3 step 5: .pfx files, the KDF, an encrypted key */
     int pbkdf2 = openssl_load_pbkdf2() == 0;
     add("pbkdf2_hmac_sha256", "2048 iterations, 32 octets", sha, 32, bench_pbkdf2_sha256, pbkdf2 ? pbkdf2_sha256_rivals : NULL, pbkdf2 ? 1 : 0);
     add("pbkdf2_hmac_sha1", "2048 iterations, 32 octets", sha, 32, bench_pbkdf2_sha1, pbkdf2 ? pbkdf2_sha1_rivals : NULL, pbkdf2 ? 1 : 0);

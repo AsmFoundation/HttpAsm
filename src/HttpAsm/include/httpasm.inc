@@ -218,7 +218,7 @@ extern httpasm_der_string           ; int (w, type, text, length): a restricted 
 extern httpasm_der_time             ; int (w, int64_t seconds): RFC 5280's UTCTime or GeneralizedTime
 extern httpasm_der_generalized_time ; int (w, int64_t seconds)
 extern httpasm_der_sort             ; int (w, mark): the elements since mark in SET OF order (X.690 11.6)
-extern httpasm_private_key_load     ; int (httpasm_private_key *key, data, length): the kind, -1 refused, -2 encrypted
+extern httpasm_private_key_load     ; int (httpasm_private_key *key, data, length): the kind, -1 refused, -2 encrypted (httpasm_private_key_load_encrypted)
 extern httpasm_certificate_read     ; int (httpasm_certificate *c, der, length): 0, -1
 extern httpasm_public_key_read      ; int (httpasm_public_key *key, spki, length): the kind, -1
 extern httpasm_private_key_matches  ; int (const httpasm_private_key *key, const httpasm_public_key *pub): 0 a pair, -1
@@ -237,6 +237,11 @@ extern httpasm_crl_read             ; int (httpasm_crl *crl, der, length): 0, -1
 extern httpasm_crl_cursor_init      ; void (httpasm_crl_cursor *cursor, const httpasm_crl *crl)
 extern httpasm_crl_next             ; int (cursor, httpasm_crl_entry *entry): 1 an entry, 0 the end, -1 no entry
 extern httpasm_crl_extensions       ; int (httpasm_x509_crl_extensions *x, const httpasm_crl *crl): 0, -1 a rule broken
+extern httpasm_pkcs12_kdf           ; int (hash, id, password, password_length, salt, salt_length, iterations, out, length): 0, -1 (M3 step 5, RFC 7292 App. B)
+extern httpasm_pbkdf1_sha1          ; int (password, password_length, salt[8], iterations, out[16]): 0, -1 (RFC 8018 5.1, PBES1)
+extern httpasm_pkcs12_password      ; int64_t (out, capacity, utf8, length): the BMPString password's octets, -1 (RFC 7292 B.1)
+extern httpasm_pkcs12_load          ; int (httpasm_pkcs12 *p12, httpasm_private_key *key or NULL, pfx, length, password, password_length): the kind, 0 no key, -1..-5
+extern httpasm_private_key_load_encrypted ; int (key, data, length, password, password_length): the kind, -1 malformed, -2 wrong password, -4 unsupported, -5 work
 extern httpasm_tls13_extract        ; int (hash, salt, salt_length, ikm, ikm_length, secret): 0, -1
 extern httpasm_tls13_expand_label   ; int (hash, secret, label, label_length, context, context_length, out, length): 0, -1
 extern httpasm_tls13_derive_secret  ; int (hash, secret, label, label_length, transcript_hash or NULL, out): 0, -1

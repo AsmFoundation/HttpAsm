@@ -72,6 +72,16 @@
     <!-- RFC 3454 itself: the oracle reads table B.2 from its listing (Python's stringprep derives it
          from its current Unicode's casing, which differs from 3.2's). -->
     <None Include="../../specs/rfc/rfc3454.txt" Link="specs/rfc/rfc3454.txt" CopyToOutputDirectory="PreserveNewest" />
+    <!-- RFC 9879 itself: Pkcs12Tests read Appendix A's six PBMAC1 files from it (M3 step 5). -->
+    <None Include="../../specs/rfc/rfc9879.xml" Link="specs/rfc/rfc9879.xml" CopyToOutputDirectory="PreserveNewest" />
+    <!-- The PKCS #12 and PKCS #8 files OpenSSL, Windows and Java wrote (data/pkcs12/make-*: run
+         once, committed), which Pkcs12Tests open. -->
+    <None Include="data/pkcs12/*.p12;data/pkcs12/*.pfx;data/pkcs12/*.crt;data/pkcs12/*.pem;data/pkcs12/*.der" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- data/pkcs12/make-windows.cs is a file-based app run by hand on Windows, not a test source. -->
+    <Compile Remove="data/**" />
   </ItemGroup>
 
 </Project>

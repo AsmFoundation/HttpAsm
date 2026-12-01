@@ -279,8 +279,8 @@ uint32_t httpasm_abi_version(void);
  * 44 httpasm_sha1_ctx, 45 httpasm_hmac_sha1_ctx, 46 httpasm_der, 47 httpasm_x509_extensions,
  * 48 httpasm_general_name, 49 httpasm_policy_information, 50 httpasm_policy_mapping,
  * 51 httpasm_distribution_point, 52 httpasm_access_description, 53 httpasm_crl,
- * 54 httpasm_crl_entry, 55 httpasm_crl_cursor, 56 httpasm_x509_crl_extensions; 0 for any other
- * value. */
+ * 54 httpasm_crl_entry, 55 httpasm_crl_cursor, 56 httpasm_x509_crl_extensions, 57 httpasm_pkcs12;
+ * 0 for any other value. */
 uint32_t httpasm_struct_size(uint32_t which);
 
 /* ------------------------------------------------------------------------------------------
@@ -1024,6 +1024,8 @@ int httpasm_ffdhe_shared(int group, uint8_t *shared, const uint8_t *private_key,
 #define HTTPASM_HASH_SHA256 3
 #define HTTPASM_HASH_SHA384 4
 #define HTTPASM_HASH_SHA512 5
+#define HTTPASM_HASH_SHA512_224 6       /* PKCS #12's MACs and KDF only (RFC 7292 B.2's table) */
+#define HTTPASM_HASH_SHA512_256 7       /* (hash n is HTTPASM_PRF_HMAC_* n: the same order) */
 
 #define HTTPASM_RSA_MIN_BITS 1024
 #define HTTPASM_RSA_MAX_BITS 8192
@@ -1642,7 +1644,7 @@ typedef struct httpasm_private_key {
  * P-256/384/521 keys on a named curve (their scalar padded if a writer dropped its leading
  * zeros; a public key given must be d G's, uncompressed or compressed), Ed25519 and Ed448 keys.
  * Returns the kind (HTTPASM_KEY_*) with key filled; -2 when the text's only private key is an
- * "ENCRYPTED PRIVATE KEY" (password-based decryption is not supported yet); -1 otherwise (key
+ * "ENCRYPTED PRIVATE KEY" (httpasm_private_key_load_encrypted decrypts it, M3 step 5); -1 otherwise (key
  * then all zeros): any other format, algorithm (X25519 and X448 keys sign nothing) or
  * inconsistency (an RSA key's numbers that do not make one, a scalar outside 1..n-1). Needs
  * about 90 KiB of stack (touched a page at a time). */
@@ -2189,6 +2191,141 @@ typedef struct httpasm_x509_crl_extensions {
  * CRL's entry_unknown_critical) are only counted - a caller using the CRL without step 7 must
  * refuse it when either is not 0. crl is taken as untrusted too. */
 int httpasm_crl_extensions(httpasm_x509_crl_extensions *x, const httpasm_crl *crl);
+
+/* ------------------------------------------------------------------------------------------
+ * PKCS #12 (RFC 7292) and encrypted private keys (RFC 5958 3), M3 step 5: a .pfx / .p12's key
+ * and certificates, and an "ENCRYPTED PRIVATE KEY", opened with a password and handed over as
+ * PEM's are - the key as httpasm_private_key_load prepares one, the certificates as
+ * httpasm_pem_certificates lists a fullchain.pem's - for httpasm_tls13_server_config_init (or
+ * the client's).
+ *
+ * What opens: integrity by RFC 7292's HMAC (Appendix B's key under SHA-1, SHA-224, SHA-256,
+ * SHA-384, SHA-512, SHA-512/224 or SHA-512/256) or RFC 9879's PBMAC1 (PBKDF2's key, an HMAC of
+ * the seven), checked before anything is decrypted; privacy by PBES2 (PBKDF2 under any of RFC
+ * 8018's PRFs, with AES-128/192/256-CBC, 3DES, DES or RC2), RFC 7292 C's PBEs (3DES of three keys
+ * or two, RC2 of 128 or 40 bits) and PBES1 under SHA-1 (DES, RC2) - what OpenSSL, .NET, Windows,
+ * Java and macOS wrote in every era. What does not: RC4 (RFC 7292 C's first two), PBES1 over MD2
+ * or MD5, public-key integrity (signedData) and privacy (envelopedData): -4.
+ *
+ * Passwords are UTF-8 text, at most HTTPASM_PKCS12_PASSWORD_MAX (512) octets: PBES2, PBES1 and
+ * PBMAC1 take its octets as given (RFC 9879 6: UTF-8, no terminator), RFC 7292's own KDF its
+ * BMPString (B.1: UTF-16BE and 00 00, httpasm_pkcs12_password). An empty password is the
+ * terminator alone or no octets at all, writers differ (OpenSSL's NULL password): both are tried.
+ *
+ * Work: a file names its own iteration counts, and a hostile one could ask for billions (a
+ * denial of service): every derivation adds iterations x output blocks, and a file past
+ * work_max (HTTPASM_PKCS12_WORK_DEFAULT, 4,000,000, when 0) is refused (-5) before the excess is
+ * spent. Secrets - the password, derived keys, decrypted contents - are handled in constant time
+ * and wiped from every buffer of the library's before it returns.
+ * ------------------------------------------------------------------------------------------ */
+
+#define HTTPASM_PKCS12_PASSWORD_MAX     512u        /* a password's UTF-8 octets, at most */
+#define HTTPASM_PKCS12_KDF_PASSWORD_MAX 1026u       /* httpasm_pkcs12_kdf's (BMPString) password */
+#define HTTPASM_PKCS12_KDF_SALT_MAX     512u        /* a salt's octets, at most */
+#define HTTPASM_PKCS12_KEY_MAX          16384u      /* an encrypted key's octets, at most */
+#define HTTPASM_PKCS12_CHAIN_MAX        16u         /* certificates ordered into the key's chain */
+#define HTTPASM_PKCS12_WORK_DEFAULT     4000000u    /* the KDF work allowed when work_max is 0 */
+
+#define HTTPASM_PKCS12_ALLOW_NO_MAC 1u  /* flags: a file without MacData reads - footgun: nothing
+                                           then shows the file is the one its writer wrote */
+
+#define HTTPASM_PKCS12_MAC_NONE   0u    /* mac: none (HTTPASM_PKCS12_ALLOW_NO_MAC) */
+#define HTTPASM_PKCS12_MAC_HMAC   1u    /* RFC 7292's HMAC under Appendix B's key (mac_hash: its hash) */
+#define HTTPASM_PKCS12_MAC_PBMAC1 2u    /* RFC 9879's PBMAC1 (mac_hash: messageAuthScheme's hash) */
+
+/* encryptions: the schemes decrypted, as bits */
+#define HTTPASM_PKCS12_ENC_PBES2_AES   0x001u  /* PBES2 with AES-128/192/256-CBC-Pad */
+#define HTTPASM_PKCS12_ENC_PBES2_DES3  0x002u  /* PBES2 with des-EDE3-CBC */
+#define HTTPASM_PKCS12_ENC_PBES2_DES   0x004u  /* PBES2 with desCBC */
+#define HTTPASM_PKCS12_ENC_PBES2_RC2   0x008u  /* PBES2 with rc2CBC */
+#define HTTPASM_PKCS12_ENC_P12_3DES    0x010u  /* pbeWithSHAAnd3-KeyTripleDES-CBC */
+#define HTTPASM_PKCS12_ENC_P12_2DES    0x020u  /* pbeWithSHAAnd2-KeyTripleDES-CBC */
+#define HTTPASM_PKCS12_ENC_P12_RC2_128 0x040u  /* pbeWithSHAAnd128BitRC2-CBC */
+#define HTTPASM_PKCS12_ENC_P12_RC2_40  0x080u  /* pbewithSHAAnd40BitRC2-CBC (a 40-bit key: no secrecy) */
+#define HTTPASM_PKCS12_ENC_PBES1_DES   0x100u  /* pbeWithSHA1AndDES-CBC */
+#define HTTPASM_PKCS12_ENC_PBES1_RC2   0x200u  /* pbeWithSHA1AndRC2-CBC */
+
+/* httpasm_pkcs12_load's room, arrays, policy and report (88 octets, struct id 57). */
+typedef struct httpasm_pkcs12 {
+    uint8_t *room;                  /* in: the certificates' DER and the decryption's work space */
+    size_t capacity;                /* in: room's octets, 3 x the file's at least; out on -3: that */
+    const uint8_t **certificates;   /* in: room for count pointers; out: each certificate's DER */
+    size_t *lengths;                /* in: room for count lengths; out: theirs */
+    size_t count;                   /* in: the arrays' entries; out: the certificates found */
+    size_t chain;                   /* out: how many of them, from the first, are the key's chain */
+    uint64_t work_max;              /* in: the KDF work the file may ask for (0: the default) */
+    uint64_t work;                  /* out: the KDF work done */
+    uint32_t flags;                 /* in: HTTPASM_PKCS12_ALLOW_NO_MAC, or 0 */
+    uint32_t mac;                   /* out: HTTPASM_PKCS12_MAC_* */
+    uint32_t mac_hash;              /* out: its hash (HTTPASM_HASH_*) */
+    uint32_t encryptions;           /* out: HTTPASM_PKCS12_ENC_* decrypted */
+    uint32_t keys;                  /* out: key bags met (the first is the one loaded) */
+    uint32_t skipped;               /* out: bags passed over: CRLs, secrets, other certificate
+                                       types, bag types this library does not know */
+} httpasm_pkcs12;
+
+/* Opens a PKCS #12 file (pfx[0..length), DER or BER) with the password: the MAC verified first,
+ * then every SafeContents read (decrypted where it is encrypted), the first key bag's key
+ * prepared into key (NULL: keys counted, not decrypted), and every X.509 certificate's DER
+ * copied into p12->room and listed in p12->certificates and p12->lengths: the key's certificate
+ * first (the first whose public key is the key's, one whose localKeyId is also the key's
+ * preferred), then its issuer, that one's issuer and on (RFC 5280 7.1's name comparison; up to
+ * HTTPASM_PKCS12_CHAIN_MAX, ending at a self-issued one or one whose issuer is not in the file)
+ * - p12->chain says how many - then the file's other certificates in its order. Without a key,
+ * or without the key's certificate, the file's order and chain 0. The certificates are read
+ * only as far as the ordering needs; the configuration's init judges them.
+ * The room: at least 3 x length octets - the certificates first, then two work areas, each
+ * length long, both wiped before return (a decrypted SafeContents may hold a key in the clear).
+ * Returns the key's kind (HTTPASM_KEY_*); 0 when the file holds no key (a trust store's .p12)
+ * or key is NULL; -1 malformed (any structure, a password over 512 octets or not UTF-8, a key the
+ * loader refuses, a flag the library does not know, NULL room or arrays); -2 the wrong password
+ * (the MAC differs; or a decryption's padding, or a plaintext that is no key, without one);
+ * -3 the room under 3 x length (p12->capacity then says it) or the arrays shorter than the
+ * certificates (p12->count then says how many: call again - the work is done again); -4 an
+ * algorithm or mode this library lacks (above); -5 the work past p12->work_max, or a file
+ * without MacData and no HTTPASM_PKCS12_ALLOW_NO_MAC. On a negative answer key is all zeros and
+ * chain 0; p12->work, mac, mac_hash, encryptions, keys and skipped say how far it went. Needs
+ * about 125 KiB of stack (its 24 KiB and the key loader's under it), touched a page at a time. */
+int httpasm_pkcs12_load(httpasm_pkcs12 *p12, httpasm_private_key *key, const uint8_t *pfx,
+                        size_t length, const uint8_t *password, size_t password_length);
+
+/* Loads a private key file decrypting it with the password: an unencrypted one loads as
+ * httpasm_private_key_load loads it (the password unused); an EncryptedPrivateKeyInfo - DER, or
+ * PEM's "ENCRYPTED PRIVATE KEY" (other blocks before it passed over) - is decrypted by the
+ * schemes above (OpenSSL's `pkcs8 -topk8` of every era, .NET's ExportEncryptedPkcs8PrivateKey,
+ * Java's) under HTTPASM_PKCS12_WORK_DEFAULT, its plaintext (16 KiB at most) loaded and wiped.
+ * Returns the kind; -1 malformed (or the loader's refusal of an unencrypted file); -2 the wrong
+ * password (a padding refused, or a plaintext that is no key - a wrong key's padding passes by
+ * chance once in 256); -4 unsupported; -5 the work past the default. On any negative answer key
+ * is all zeros. Needs about 125 KiB of stack, touched a page at a time. */
+int httpasm_private_key_load_encrypted(httpasm_private_key *key, const uint8_t *data, size_t length,
+                                       const uint8_t *password, size_t password_length);
+
+/* RFC 7292 Appendix B's key derivation: out[0..length) from a password - its BMPString octets
+ * with the terminator, as httpasm_pkcs12_password makes them - the salt and iteration count,
+ * under hash (HTTPASM_HASH_SHA1 ... HTTPASM_HASH_SHA512_256) for purpose id (1 a key, 2 an IV, 3
+ * a MAC key: B.3). The iterations are one compression each (the digest in a block of constant
+ * padding), the first hash D || I's blocks. Constant time in the password and salt octets (their
+ * lengths and the count are public); every buffer that held them is wiped. Returns 0, or -1 for
+ * an unknown hash or id, 0 iterations, length 0, a password over 1,026 octets or a salt over 512
+ * (nothing written). Slow on purpose (the count is a guess's cost). */
+int httpasm_pkcs12_kdf(int hash, int id, const uint8_t *password, size_t password_length,
+                       const uint8_t *salt, size_t salt_length, uint64_t iterations,
+                       uint8_t *out, size_t length);
+
+/* PBKDF1 under SHA-1 (RFC 8018 5.1) with PBES1's sizes: out = T_c's first 16 octets (a DES key,
+ * then its IV), T_1 = SHA-1(password || salt), T_i = SHA-1(T_(i-1)). Constant time in the
+ * password and salt; its frame wiped. Returns 0, or -1 for 0 iterations (nothing written). */
+int httpasm_pbkdf1_sha1(const uint8_t *password, size_t password_length, const uint8_t salt[8],
+                        uint64_t iterations, uint8_t out[16]);
+
+/* RFC 7292 B.1's password from UTF-8 text: each character's UTF-16 code units big-endian (past
+ * U+FFFF its surrogate pair, as OpenSSL and .NET write it), then 00 00. Returns the octets
+ * written (2 for an empty password), or -1 for a capacity under 2 * length + 2, or text that is
+ * not UTF-8 (an octet no sequence starts with, a cut or broken sequence, an overlong form, a
+ * surrogate, past U+10FFFF) - out then wiped. No branch or address depends on a code point;
+ * the characters' UTF-8 and UTF-16 lengths (the password's shape) steer the position. */
+int64_t httpasm_pkcs12_password(uint8_t *out, size_t capacity, const uint8_t *utf8, size_t length);
 
 /* ------------------------------------------------------------------------------------------
  * TLS 1.3 (RFC 9846): the key schedule (7.1-7.5) and the record layer (5). The handshake that

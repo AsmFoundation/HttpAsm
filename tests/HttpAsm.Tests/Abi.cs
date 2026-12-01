@@ -899,6 +899,18 @@ internal static class Abi
     /// <summary>HTTPASM_HASH_SHA512: the largest hash a PSS key may bind.</summary>
     public const int HashSha512 = 5;
 
+    /// <summary>HTTPASM_HASH_SHA1: PKCS #12's legacy MAC and KDF hash (M3 step 5), PKCS#1 v1.5 verification.</summary>
+    public const int HashSha1 = 1;
+
+    /// <summary>HTTPASM_HASH_SHA224: one of RFC 7292 B.2's hashes.</summary>
+    public const int HashSha224 = 2;
+
+    /// <summary>HTTPASM_HASH_SHA512_224: PKCS #12's MACs and KDF only.</summary>
+    public const int HashSha512_224 = 6;
+
+    /// <summary>HTTPASM_HASH_SHA512_256: PKCS #12's MACs and KDF only.</summary>
+    public const int HashSha512_256 = 7;
+
     /// <summary>HTTPASM_TLS_AES_128_GCM_SHA256: RFC 9846 9.1's mandatory suite.</summary>
     public const int TlsAes128GcmSha256 = 0x1301;
 
@@ -2851,6 +2863,55 @@ internal unsafe struct CrlCursor
 
     /// <summary>Its count.</summary>
     public nuint IssuerLength;
+}
+
+/// <summary>httpasm_pkcs12 (httpasm.h, M3 step 5): httpasm_pkcs12_load's room, arrays, policy and report, 88
+/// octets. The room must be 3 x the file's length at least: the certificates' DER, then two work areas the
+/// library wipes before it returns.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct Pkcs12
+{
+    /// <summary>The certificates' DER and the decryption's work space (pinned by the caller).</summary>
+    public byte* Room;
+
+    /// <summary>Its octets; on -3 the octets needed.</summary>
+    public nuint Capacity;
+
+    /// <summary>Room for <see cref="Count"/> pointers: each certificate's DER, in the room.</summary>
+    public byte** Certificates;
+
+    /// <summary>Room for <see cref="Count"/> lengths.</summary>
+    public nuint* Lengths;
+
+    /// <summary>The arrays' entries in; the certificates found out.</summary>
+    public nuint Count;
+
+    /// <summary>How many of them, from the first, are the key's chain (the leaf, then its issuers).</summary>
+    public nuint Chain;
+
+    /// <summary>The KDF work the file may ask for (iterations x output blocks); 0: the library's default.</summary>
+    public ulong WorkMax;
+
+    /// <summary>The KDF work done.</summary>
+    public ulong Work;
+
+    /// <summary>HTTPASM_PKCS12_ALLOW_NO_MAC, or 0.</summary>
+    public uint Flags;
+
+    /// <summary>HTTPASM_PKCS12_MAC_*: none, RFC 7292's HMAC, PBMAC1.</summary>
+    public uint Mac;
+
+    /// <summary>The MAC's hash (HTTPASM_HASH_*).</summary>
+    public uint MacHash;
+
+    /// <summary>HTTPASM_PKCS12_ENC_* bits: the schemes decrypted.</summary>
+    public uint Encryptions;
+
+    /// <summary>Key bags met (the first is the one loaded).</summary>
+    public uint Keys;
+
+    /// <summary>Bags passed over: CRLs, secrets, other certificate types, unknown bag types.</summary>
+    public uint Skipped;
 }
 
 /// <summary>httpasm_x509_crl_extensions (httpasm.h, M3 step 4c): what httpasm_crl_extensions read,

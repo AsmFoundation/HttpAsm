@@ -22,3 +22,14 @@ tests/fuzz/seeds/** binary
 
 # The fuzzers' minimized corpora (tests/fuzz/run.sh merge) are octets too.
 tests/fuzz/corpus/** binary
+
+# The PKCS #12 fixtures (M3 step 5) are DER and BER octets, written once by OpenSSL, Windows and
+# Java (data/pkcs12/make-*): a 0D 0A among them is no line end, and git's guess (a NUL octet in
+# the first 8,000) is no promise for a short file. The PEM texts beside them stay byte for byte
+# as their writers made them too, so the tests, tests/native/ct.c and the benchmarks read the
+# same octets on every checkout.
+tests/HttpAsm.Tests/data/pkcs12/*.p12 binary
+tests/HttpAsm.Tests/data/pkcs12/*.pfx binary
+tests/HttpAsm.Tests/data/pkcs12/*.der binary
+tests/HttpAsm.Tests/data/pkcs12/*.crt binary
+tests/HttpAsm.Tests/data/pkcs12/*.pem binary

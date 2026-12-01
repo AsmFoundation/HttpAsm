@@ -41,8 +41,8 @@ httpasm_abi_version:
 ;   (M3 step 2), 46 httpasm_der (M3 step 3), 47 httpasm_x509_extensions, 48 httpasm_general_name,
 ;   49 httpasm_policy_information, 50 httpasm_policy_mapping, 51 httpasm_distribution_point,
 ;   52 httpasm_access_description (M3 step 4b), 53 httpasm_crl, 54 httpasm_crl_entry,
-;   55 httpasm_crl_cursor, 56 httpasm_x509_crl_extensions (M3 step 4c);
-;   0 for anything else.
+;   55 httpasm_crl_cursor, 56 httpasm_x509_crl_extensions (M3 step 4c), 57 httpasm_pkcs12
+;   (M3 step 5); 0 for anything else.
 ;   In: edi. Out: eax. Clobbers rcx and the flags.
 ; -----------------------------------------------------------------------------
 section .rodata
@@ -105,6 +105,7 @@ struct_sizes:
     dd httpasm_crl_entry_size
     dd httpasm_crl_cursor_size
     dd httpasm_x509_crl_extensions_size
+    dd httpasm_pkcs12_size
 STRUCT_SIZES equ ($ - struct_sizes) / 4
 
 section .text

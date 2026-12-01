@@ -33,7 +33,7 @@ public sealed unsafe class CrlTests
     /// <summary>The HTTPASM_IDP_* bits.</summary>
     private const uint IdpUser = 1, IdpCa = 2, IdpIndirect = 4, IdpAttribute = 8;
 
-    /// <summary>The structs' sizes are the library's (ids 53 to 56), and the table ends after them.</summary>
+    /// <summary>The structs' sizes are the library's (ids 53 to 56; the table's end is Pkcs12Tests', past id 57).</summary>
     [Fact]
     public void StructuresMatchTheLibrary()
     {
@@ -45,7 +45,6 @@ public sealed unsafe class CrlTests
         Assert.Equal((uint)Unsafe.SizeOf<CrlCursor>(), Native.StructSize(55));
         Assert.Equal((uint)Unsafe.SizeOf<X509CrlExtensions>(), Native.StructSize(56));
         Assert.Equal(176u, Native.StructSize(56));
-        Assert.Equal(0u, Native.StructSize(57));                    // past the table
     }
 
     /// <summary>
@@ -244,7 +243,9 @@ public sealed unsafe class CrlTests
     /// ones apart; and refused (-1): a negative number or base; an issuing distribution point empty,
     /// with FALSE written out, out of order, with two scopes; freshestCRL with reasons or a cRLIssuer,
     /// or in a delta CRL; authorityInfoAccess with an OCSP responder; an extension twice; entries
-    /// naming a certificate issuer in a CRL that is not indirect.
+    /// naming a certificate issuer in a CRL that is not indirect. Extensions the reader does not know
+    /// are bounded as a certificate's are: HTTPASM_EXT_UNKNOWN_MAX (64) read and counted, the 65th
+    /// refused (the twin search holds each identifier seen: a resource limit, documented).
     /// </summary>
     [Fact]
     [Requirement("RFC5280-5.2-p1", "RFC5280-5.2.5-p9#1", "RFC5280-5.2.5-p9#2", "RFC5280-5.2.5-p11#1", "RFC5280-5.2.5-p11#2",
@@ -361,6 +362,12 @@ public sealed unsafe class CrlTests
             (int r, Crl _, X509CrlExtensions _, List<CrlEntry> _) = ReadAll(CrlFactory.Make(new CrlShape { Extensions = extensions }));
             Assert.True(r == -2, $"{why}: {r}");
         }
+
+        // 64 unknown extensions (1.2.3.1 to 1.2.3.64) read and counted; a 65th refused
+        Ext[] unknown = [.. Enumerable.Range(1, 65).Select(n => new Ext($"1.2.3.{n}", false, [0x05, 0x00]))];
+        Assert.Equal(64u, ExtensionsOk(unknown[..64]).Unknown);
+        (int bounded, Crl _, X509CrlExtensions _, List<CrlEntry> _) = ReadAll(CrlFactory.Make(new CrlShape { Extensions = unknown }));
+        Assert.Equal(-2, bounded);
     }
 
     /// <summary>
@@ -535,6 +542,162 @@ public sealed unsafe class CrlTests
         }
     }
 
+    /// <summary>The object identifiers the sweep swaps in for each one a CRL holds: every extension the
+    /// reader knows (the entries' and the CRL's), the access methods, the signature algorithm, and two it
+    /// knows nothing of.</summary>
+    private static readonly string[] CrlOids =
+    [
+        Aki, Ian, CrlNumber, Delta, Idp, Freshest, Aia, Reason, Invalidity, CertificateIssuer, Ocsp, CaIssuers,
+        "1.2.840.10045.4.3.2", "2.5.4.3", "1.2.3.4", "2.999.1",
+    ];
+
+    /// <summary>
+    /// Every element of a CRL mutated (<see cref="DerMutations"/>: dropped, doubled, followed by a
+    /// NULL, retagged, its contents cut, grown or emptied, an INTEGER or ENUMERATED at its edges, a time
+    /// an impossible date, an identifier swapped for each other one the reader knows - inside the
+    /// extensions' values too) and read whole: the CRL, its extensions, its entries walked. Three
+    /// CRLs: a v2 CRL with every CRL extension of a base CRL (authority key identifier, issuer name,
+    /// CRL number, issuing distribution point, freshest CRL, authority information access, and two the
+    /// reader does not know) and an entry of three extensions (reasonCode, invalidityDate, and one the
+    /// reader does not know); an indirect CRL whose entry names its certificate issuer, and a delta
+    /// CRL; and a v1 CRL (a nextUpdate past 2049, so a GeneralizedTime; entries; no extensions). Each
+    /// mutant answers 0, or -1 from httpasm_crl_read, or -1 from
+    /// httpasm_crl_extensions - never a walk that fails after the read took the CRL (the read checks
+    /// every entry: 5.1's lookup must not answer from a list whose later entries are malformed) - and
+    /// nothing is read past the input (each mutant before a guard page when it fits one). Then every
+    /// element of the first CRL's extensions handed to httpasm_crl_extensions directly, through a
+    /// struct whose extensions field points at them (the function takes its struct as untrusted): 0
+    /// or -1.
+    /// </summary>
+    [Fact]
+    public void RefusesEveryMalformedElement()
+    {
+        Platform.RequireLinuxX64();
+        DateTimeOffset when = new(2026, 7, 1, 12, 0, 0, TimeSpan.Zero);
+        byte[] dn = CertificateFactory.Name("CN=Sweep Issuer");
+        byte[] aki = Der(w =>
+        {
+            w.PushSequence();
+            w.WriteOctetString([9, 8, 7], Context(0));
+            w.PushSequence(Context(1));
+            DirectoryName(w, dn);
+            w.PopSequence(Context(1));
+            w.WriteInteger(77, Context(2));
+            w.PopSequence();
+        });
+        byte[] point = Der(w =>
+        {
+            w.PushSequence();
+            w.PushSequence();
+            w.PushSequence(Context(0));
+            w.PushSequence(Context(0));
+            w.WriteCharacterString(UniversalTagNumber.IA5String, "http://crl.example/d.crl", Context(6));
+            w.PopSequence(Context(0));
+            w.PopSequence(Context(0));
+            w.PopSequence();
+            w.PopSequence();
+        });
+        byte[] idp = Der(w =>
+        {
+            w.PushSequence();
+            w.PushSequence(Context(0));
+            w.PushSequence(Context(0));
+            w.WriteCharacterString(UniversalTagNumber.IA5String, "http://crl.example/a.crl", Context(6));
+            w.PopSequence(Context(0));
+            w.PopSequence(Context(0));
+            w.WriteBoolean(true, Context(1));
+            w.WriteBitString([0x60], 5, Context(3));
+            w.PopSequence();
+        });
+        byte[] ian = Der(w => { w.PushSequence(); w.WriteCharacterString(UniversalTagNumber.IA5String, "crl.example", Context(2)); w.PopSequence(); });
+        byte[] invalidity = Der(w => w.WriteGeneralizedTime(when.AddDays(-3), omitFractionalSeconds: true));
+        byte[] issuer = Der(w => { w.PushSequence(); DirectoryName(w, CertificateFactory.Name("CN=Entry Issuer")); w.PopSequence(); });
+        CrlShape full = new()
+        {
+            Entries =
+            [
+                new([0x01], when, [new(Reason, false, [0x0A, 0x01, 0x01]), new(Invalidity, false, invalidity), new("1.2.3.4", false, [0x05, 0x00])]),
+                new([0x02], when),
+            ],
+            // (two extensions the reader does not know, of identifiers of different lengths: the twin
+            // search compares each new one with those before it)
+            Extensions = [new(Aki, false, aki), new(Ian, false, ian), new(CrlNumber, false, Der(w => w.WriteInteger(4096))), new(Idp, true, idp),
+                new(Freshest, false, point), new(Aia, false, Access(CaIssuers)), new("1.2.3.4", false, [0x05, 0x00]),
+                new("1.2.840.113549.1.9.21", false, [0x05, 0x00])],
+        };
+        CrlShape indirect = new()
+        {
+            Entries = [new([0x03], when, [new(CertificateIssuer, true, issuer), new(Reason, false, [0x0A, 0x01, 0x04])]), new([0x04], when)],
+            Extensions = [new(CrlNumber, false, Der(w => w.WriteInteger(5))), new(Delta, true, Der(w => w.WriteInteger(4))),
+                new(Idp, true, Der(w => { w.PushSequence(); w.WriteBoolean(true, Context(4)); w.PopSequence(); }))],
+        };
+        // (nextUpdate in 2051: a GeneralizedTime, whose sweep's fraction the reader takes and the profile's
+        // time code refuses, 4.1.2.5.2)
+        CrlShape v1 = new()
+        {
+            Version = null, NextUpdate = new DateTimeOffset(2051, 1, 1, 0, 0, 0, TimeSpan.Zero), Entries = [new([0x05], when), new([0x06], when.AddDays(1))],
+        };
+
+        var failures = new List<string>();
+        int mutants = 0;
+        foreach ((string name, CrlShape shape) in new[] { ("v2", full), ("indirect delta", indirect), ("v1", v1) })
+        {
+            byte[] good = CrlFactory.Make(shape);
+            Assert.True(ReadAllGuarded(good) == 0, $"{name}: the CRL itself does not read");
+            foreach ((string what, byte[] der) in DerMutations.Of(good, CrlOids))
+            {
+                mutants++;
+                int r = ReadAllGuarded(der);
+                if (r is not (0 or -1 or -2))
+                {
+                    failures.Add($"{name}, {what}: {r}");
+                }
+            }
+        }
+
+        // httpasm_crl_extensions over any octets in its struct's extensions field: the [0]'s Extensions SEQUENCE mutated
+        byte[] extensions = Der(w =>
+        {
+            w.PushSequence();
+            foreach (Ext e in full.Extensions!)
+            {
+                w.PushSequence();
+                w.WriteObjectIdentifier(e.Oid);
+                if (e.Critical)
+                {
+                    w.WriteBoolean(true);
+                }
+
+                w.WriteOctetString(e.Value);
+                w.PopSequence();
+            }
+
+            w.PopSequence();
+        });
+        foreach ((string what, byte[] der) in DerMutations.Of(extensions, CrlOids))
+        {
+            mutants++;
+            using var guard = new GuardedBuffer();
+            byte[] spill = GC.AllocateArray<byte>(Math.Max(der.Length, 1), pinned: true);
+            der.CopyTo(spill, 0);
+            fixed (byte* s = spill)
+            {
+                Crl c = default;
+                c.Extensions = der.Length <= GuardedBuffer.PageSize ? guard.AtPageEnd(der) : s;
+                c.ExtensionsLength = (nuint)der.Length;
+                X509CrlExtensions x;
+                int r = Native.CrlExtensions(&x, &c);
+                if (r is not (0 or -1))
+                {
+                    failures.Add($"the extensions field, {what}: {r}");
+                }
+            }
+        }
+
+        Assert.True(mutants > 5_000, $"{mutants} mutants");
+        Assert.True(failures.Count == 0, $"{failures.Count} of {mutants}: " + string.Join("; ", failures.Take(20)));
+    }
+
     /// <summary>
     /// Every year the profile's times can name, 0000 to 9999, read to the second as .NET's
     /// proleptic Gregorian calendar counts it - the proof of the time code's reciprocal
@@ -659,6 +822,56 @@ public sealed unsafe class CrlTests
             }
 
             return (0, crl, x, entries);
+        }
+    }
+
+    /// <summary>
+    /// A CRL read, its extensions read and its entries walked, from a copy whose last octet sits before
+    /// a guard page (any read past the input faults and ends the process; a copy over a page goes to a
+    /// pinned array instead): only the outcome, so a sweep of thousands keeps nothing alive.
+    /// </summary>
+    /// <param name="der">The CRL.</param>
+    /// <returns>0 when all three succeeded; -1 when the CRL does not read; -2 when its extensions do not;
+    /// -3 when the walk fails after the read took the CRL (which must never happen); -4 or -5 when the
+    /// read or the extensions answer anything but 0 and -1 (undocumented).</returns>
+    private static int ReadAllGuarded(byte[] der)
+    {
+        using var guard = new GuardedBuffer();
+        byte[] spill = GC.AllocateArray<byte>(Math.Max(der.Length, 1), pinned: true);
+        der.CopyTo(spill, 0);
+        fixed (byte* s = spill)
+        {
+            byte* p = der.Length <= GuardedBuffer.PageSize ? guard.AtPageEnd(der) : s;
+            Crl crl;
+            int read = Native.CrlRead(&crl, p, (nuint)der.Length);
+            if (read != 0)
+            {
+                return read == -1 ? -1 : -4;
+            }
+
+            X509CrlExtensions x;
+            int extensions = Native.CrlExtensions(&x, &crl);
+            if (extensions != 0)
+            {
+                return extensions == -1 ? -2 : -5;
+            }
+
+            CrlCursor cursor;
+            Native.CrlCursorInit(&cursor, &crl);
+            while (true)
+            {
+                CrlEntry entry;
+                int n = Native.CrlNext(&cursor, &entry);
+                if (n == 0)
+                {
+                    return 0;
+                }
+
+                if (n != 1)
+                {
+                    return -3;
+                }
+            }
         }
     }
 

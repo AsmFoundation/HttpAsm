@@ -1506,6 +1506,68 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_crl_extensions")]
     internal static partial int CrlExtensions(X509CrlExtensions* extensions, Crl* crl);
 
+    /// <summary>int httpasm_pkcs12_load(p12, key, pfx, length, password, password_length) (M3 step 5): a PKCS #12
+    /// file opened - its MAC verified, its contents decrypted, the first key prepared, the certificates listed with
+    /// the key's chain first.</summary>
+    /// <param name="p12">The room, arrays and policy in; the report out.</param>
+    /// <param name="key">Receives the key (all zeros on a negative answer), or null to leave keys alone.</param>
+    /// <param name="pfx">The file.</param>
+    /// <param name="length">Its octets: one element exactly.</param>
+    /// <param name="password">The password's UTF-8 octets.</param>
+    /// <param name="passwordLength">Their count (512 at most).</param>
+    /// <returns>The key's kind; 0 without a key; -1 malformed, -2 the wrong password, -3 room or arrays short,
+    /// -4 unsupported, -5 refused by policy.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_pkcs12_load")]
+    internal static partial int Pkcs12Load(Pkcs12* p12, PrivateKey* key, byte* pfx, nuint length, byte* password, nuint passwordLength);
+
+    /// <summary>int httpasm_private_key_load_encrypted(key, data, length, password, password_length) (M3 step 5):
+    /// a key file decrypted when it is an EncryptedPrivateKeyInfo (DER or PEM), loaded either way.</summary>
+    /// <param name="key">Receives the key (all zeros on a negative answer).</param>
+    /// <param name="data">The file: DER or PEM text.</param>
+    /// <param name="length">Its octets.</param>
+    /// <param name="password">The password's UTF-8 octets.</param>
+    /// <param name="passwordLength">Their count.</param>
+    /// <returns>The kind; -1 malformed, -2 the wrong password, -4 unsupported, -5 the work past the default.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_private_key_load_encrypted")]
+    internal static partial int PrivateKeyLoadEncrypted(PrivateKey* key, byte* data, nuint length, byte* password, nuint passwordLength);
+
+    /// <summary>int httpasm_pkcs12_kdf(hash, id, password, password_length, salt, salt_length, iterations, out,
+    /// length) (M3 step 5): RFC 7292 Appendix B's derivation.</summary>
+    /// <param name="hash">Abi.HashSha1 ... Abi.HashSha512_256.</param>
+    /// <param name="id">1 a key, 2 an IV, 3 a MAC key.</param>
+    /// <param name="password">The BMPString password with its terminator.</param>
+    /// <param name="passwordLength">Its octets (1,026 at most).</param>
+    /// <param name="salt">The salt.</param>
+    /// <param name="saltLength">Its octets (512 at most).</param>
+    /// <param name="iterations">r, 1 or more.</param>
+    /// <param name="output">Receives length octets.</param>
+    /// <param name="length">1 or more.</param>
+    /// <returns>0, or -1 for an argument refused (nothing written).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_pkcs12_kdf")]
+    internal static partial int Pkcs12Kdf(int hash, int id, byte* password, nuint passwordLength, byte* salt, nuint saltLength, ulong iterations,
+        byte* output, nuint length);
+
+    /// <summary>int httpasm_pbkdf1_sha1(password, password_length, salt[8], iterations, out[16]) (M3 step 5): RFC
+    /// 8018 5.1's PBKDF1 under SHA-1, PBES1's 16 octets.</summary>
+    /// <param name="password">The password's octets.</param>
+    /// <param name="passwordLength">Their count.</param>
+    /// <param name="salt">Eight octets.</param>
+    /// <param name="iterations">c, 1 or more.</param>
+    /// <param name="output">Receives 16 octets.</param>
+    /// <returns>0, or -1 for 0 iterations.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_pbkdf1_sha1")]
+    internal static partial int Pbkdf1Sha1(byte* password, nuint passwordLength, byte* salt, ulong iterations, byte* output);
+
+    /// <summary>int64_t httpasm_pkcs12_password(out, capacity, utf8, length) (M3 step 5): RFC 7292 B.1's BMPString
+    /// password.</summary>
+    /// <param name="output">Receives the UTF-16BE code units and 00 00.</param>
+    /// <param name="capacity">Its octets: 2 x length + 2 at least.</param>
+    /// <param name="utf8">The text.</param>
+    /// <param name="length">Its octets.</param>
+    /// <returns>The octets written, or -1 (room short, or not UTF-8: the output wiped).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_pkcs12_password")]
+    internal static partial long Pkcs12Password(byte* output, nuint capacity, byte* utf8, nuint length);
+
     /// <summary>int httpasm_private_key_matches(const httpasm_private_key *key, const httpasm_public_key *pub).</summary>
     /// <param name="key">A loaded private key.</param>
     /// <param name="publicKey">A read public key.</param>

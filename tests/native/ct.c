@@ -21,7 +21,9 @@
  * tampered ciphertext: implicit rejection must not branch); FFDHE's public key and shared secret
  * (ffdhe2048); RSA's prepared keys and PKCS#1 v1.5 and PSS signatures at 1024 bits (the generic
  * arithmetic) and 2048 (v3's own k = 16 square and product); the ASN.1 reader, PEM and the
- * private keys' loader over secret key files (encodings(), keys()); TLS 1.3's key schedule
+ * private keys' loader over secret key files (encodings(), keys()); PKCS #12's password, its
+ * KDF and PBKDF1 on secret inputs, and its two loaders over the real .p12, .pfx and encrypted key
+ * files of every writer with the password secret (pkcs12(), M3 step 5); TLS 1.3's key schedule
  * (every derivation from a secret IKM) and record layer (keys from a secret traffic secret,
  * secret contents sealed and opened, a forged record refused) for its three suites; and the
  * server engine (engine()): 13 whole handshakes against a client of this file's own, the
@@ -848,6 +850,196 @@ static void keys(const char *tier)
     expect(httpasm_private_key_load(&key, der, at) == HTTPASM_KEY_RSA, "private_key_load (BER)", tier);
     public(&key, sizeof key);
     public(der, at);
+}
+
+/* ---- PKCS #12 (M3 step 5) -------------------------------------------------------------------- */
+
+/* fixture: tests/HttpAsm.Tests/data/pkcs12/name read into out (tests/ct/run.sh runs this program
+ * from the repository's root, where the path starts). Returns its octets; 0 when it does not
+ * open, or does not fit whole - a file is never cut, since a cut file would only test a refusal
+ * (the caller's expect names the file then). */
+static size_t fixture(const char *name, uint8_t *out, size_t capacity)
+{
+    char path[256];
+    snprintf(path, sizeof path, "tests/HttpAsm.Tests/data/pkcs12/%s", name);
+    FILE *f = fopen(path, "rb");
+    if (f == NULL)
+        return 0;
+    size_t n = fread(out, 1, capacity, f);
+    int more = fgetc(f) != EOF;                 /* past capacity: refused rather than cut */
+    fclose(f);
+    return more ? 0 : n;
+}
+
+/* pkcs12: M3 step 5 with its secrets undefined. RFC 7292 B.1's password formed from secret UTF-8
+ * text of every shape (characters of one to four octets, the empty text; a broken sequence
+ * refused); Appendix B's KDF under its seven hashes for its three purposes (a secret password of
+ * 0 to 130 octets and a secret salt of 0 to 65, around both block sizes; outputs of a part
+ * block, a whole one and several); PBKDF1-SHA-1 (a secret password and salt); and both loaders
+ * over the fixtures' real files with the password alone secret, so that everything derived from
+ * it is too - the MAC's key and the MAC, every encryption's key and IV, every plaintext, the
+ * key loaded: each file OpenSSL 3.0 and 3.5, Windows and Java wrote (PBES2 with AES, 3DES, DES
+ * and RC2; RFC 7292 C's PBEs; PBMAC1; no MAC; one iteration; the empty password, tried as the
+ * terminator and then as no octets), each kind of MAC under a wrong password, -nomac's file
+ * under one (its decryption's padding judged), and the encrypted PKCS#8 keys of every scheme
+ * (scrypt's and PBES1-MD5's refused: the outcome public, the password untouched) and one under a
+ * wrong password. What they publish by design, each at its site: the password's shape (its
+ * characters' UTF-8 and UTF-16 lengths) and whether it is UTF-8, the MAC's verdict and each
+ * decryption's padding verdict (asn1/pbe.asm); a decrypted SafeContents' structure,
+ * identifiers and strings, as the reader publishes any encoding's (asn1/asn1.asm); a certificate
+ * bag's certificate and localKeyId (asn1/pkcs12.asm: the certificate goes to every peer, the
+ * identifier only pairs it with its key); and what the key loader publishes of a key
+ * (asn1/keys.asm: its public key, its format). */
+static void pkcs12(const char *tier)
+{
+    static uint8_t text[64], bmp[160], password[160], salt[80], out[200];
+    static const char *const texts[] = {
+        "",                                         /* the terminator alone */
+        "P12 pass",                                 /* ASCII: an octet, a unit each */
+        "p\xC3\xA4ss",                              /* a two-octet character */
+        "\xE2\x82\xAC\xE6\x97\xA5",                 /* three-octet characters */
+        "\xF0\x9F\x94\x91 key",                     /* a four-octet one: a surrogate pair */
+        "a\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80z",   /* every shape in turn */
+    };
+    for (size_t i = 0; i < sizeof texts / sizeof texts[0]; i++) {
+        size_t n = strlen(texts[i]);
+        memcpy(text, texts[i], n);
+        secret(text, n);
+        int64_t m = httpasm_pkcs12_password(bmp, sizeof bmp, text, n);
+        public(&m, sizeof m);
+        expect(m >= 2, "pkcs12_password", tier);
+        public(bmp, sizeof bmp);
+        public(text, sizeof text);
+    }
+    /* a lead octet followed by ASCII: refused (the verdict public), the partial form wiped */
+    memcpy(text, "a\xC3(", 3);
+    secret(text, 3);
+    int64_t refused = httpasm_pkcs12_password(bmp, sizeof bmp, text, 3);
+    public(&refused, sizeof refused);
+    expect(refused == -1, "pkcs12_password (not UTF-8)", tier);
+    public(bmp, sizeof bmp);
+    public(text, sizeof text);
+
+    /* Appendix B's KDF: v is 64 octets under SHA-1, SHA-224 and SHA-256 and 128 under the
+     * others, so the passwords and salts straddle both (D, S and P each fill whole blocks) */
+    static const size_t password_lengths[] = { 0, 2, 18, 64, 66, 130 };
+    static const size_t salt_lengths[] = { 8, 0, 20, 64, 65, 80 };
+    static const size_t out_lengths[] = { 8, 24, 64, 200 };
+    for (int hash = HTTPASM_HASH_SHA1; hash <= HTTPASM_HASH_SHA512_256; hash++) {
+        for (size_t p = 0; p < sizeof password_lengths / sizeof password_lengths[0]; p++) {
+            size_t pl = password_lengths[p], sl = salt_lengths[p];
+            fill(password, pl, 900 + (unsigned)p);
+            fill(salt, sl, 910 + (unsigned)p);
+            secret(password, pl);
+            secret(salt, sl);
+            for (int id = 1; id <= 3; id++)
+                for (size_t o = 0; o < sizeof out_lengths / sizeof out_lengths[0]; o++)
+                    expect(httpasm_pkcs12_kdf(hash, id, password, pl, salt, sl, 2, out, out_lengths[o]) == 0, "pkcs12_kdf", tier);
+            public(out, sizeof out);
+            public(password, sizeof password);
+            public(salt, sizeof salt);
+        }
+    }
+
+    /* PBKDF1-SHA-1: passwords around SHA-1's block (T_1 hashes password || salt), 1 and 3
+     * iterations */
+    static const size_t pbkdf1_lengths[] = { 0, 8, 55, 56, 100 };
+    for (size_t i = 0; i < sizeof pbkdf1_lengths / sizeof pbkdf1_lengths[0]; i++) {
+        size_t pl = pbkdf1_lengths[i];
+        fill(password, pl, 950 + (unsigned)i);
+        fill(salt, 8, 960 + (unsigned)i);
+        secret(password, pl);
+        secret(salt, 8);
+        expect(httpasm_pbkdf1_sha1(password, pl, salt, 1, out) == 0, "pbkdf1_sha1", tier);
+        expect(httpasm_pbkdf1_sha1(password, pl, salt, 3, out) == 0, "pbkdf1_sha1", tier);
+        public(out, sizeof out);
+        public(password, sizeof password);
+        public(salt, sizeof salt);
+    }
+
+    /* the loaders over real files (data/pkcs12/make-*.sh, make-windows.cs: "P12 pass" for every
+     * PKCS #12 file but the empty password's, "K8 pass" for the keys) */
+    static const struct { const char *file; const char *password; uint32_t flags; int answer; } files[] = {
+        { "ossl30-default.p12", "P12 pass", 0, HTTPASM_KEY_P256 },       /* PBES2 AES-256, HMAC-SHA-256 */
+        { "ossl30-legacy.p12", "P12 pass", 0, HTTPASM_KEY_P256 },        /* 3DES and RC2-40, HMAC-SHA-1 */
+        { "ossl30-2des-rc2-128.p12", "P12 pass", 0, HTTPASM_KEY_P256 },  /* two-key 3DES, RC2-128 */
+        { "ossl30-descert.p12", "P12 pass", 0, HTTPASM_KEY_P256 },       /* 3DES for both */
+        { "ossl30-aes128-aes192.p12", "P12 pass", 0, HTTPASM_KEY_P256 }, /* PBES2 AES-128 and AES-192 */
+        { "ossl30-pbes2-des3.p12", "P12 pass", 0, HTTPASM_KEY_P256 },    /* PBES2 3DES, HMAC-SHA-384 */
+        { "ossl30-pbes2-des-rc2.p12", "P12 pass", 0, HTTPASM_KEY_P256 }, /* PBES2 DES and RC2, HMAC-SHA-512 */
+        { "ossl30-unencrypted.p12", "P12 pass", 0, HTTPASM_KEY_P256 },   /* a plain key bag */
+        { "ossl30-nomac.p12", "P12 pass", HTTPASM_PKCS12_ALLOW_NO_MAC, HTTPASM_KEY_P256 },
+        { "ossl30-noiter.p12", "P12 pass", 0, HTTPASM_KEY_P256 },        /* one iteration each */
+        { "ossl30-empty-password.p12", "", 0, HTTPASM_KEY_P256 },
+        { "ossl30-certificates-only.p12", "P12 pass", 0, 0 },
+        { "ossl30-rsa.p12", "P12 pass", 0, HTTPASM_KEY_RSA },
+        { "ossl35-default.p12", "P12 pass", 0, HTTPASM_KEY_P256 },
+        { "ossl35-pbmac1-sha256.p12", "P12 pass", 0, HTTPASM_KEY_P256 },
+        { "ossl35-pbmac1-sha512.p12", "P12 pass", 0, HTTPASM_KEY_P256 },
+        { "windows-ecdsa.pfx", "P12 pass", 0, HTTPASM_KEY_P256 },
+        { "windows-rsa.pfx", "P12 pass", 0, HTTPASM_KEY_RSA },
+        { "windows-chain.pfx", "P12 pass", 0, HTTPASM_KEY_P256 },
+        { "java21.p12", "P12 pass", 0, HTTPASM_KEY_P256 },
+        { "java21-legacy.p12", "P12 pass", 0, HTTPASM_KEY_P256 },
+        { "java8.p12", "P12 pass", 0, HTTPASM_KEY_P256 },
+        /* wrong passwords: the MAC's verdict under Appendix B's key and under PBMAC1's; without
+         * a MAC the first decryption's padding (or, by chance, its plaintext) refuses it */
+        { "ossl30-default.p12", "not the password", 0, -2 },
+        { "ossl30-legacy.p12", "not the password", 0, -2 },
+        { "ossl35-pbmac1-sha256.p12", "not the password", 0, -2 },
+        { "ossl30-nomac.p12", "not the password", HTTPASM_PKCS12_ALLOW_NO_MAC, -2 },
+    };
+    static uint8_t file[16384], room[3 * 16384];
+    static const uint8_t *certificates[8];
+    static size_t certificate_lengths[8];
+    static httpasm_private_key key;
+    char what[96];
+    for (size_t i = 0; i < sizeof files / sizeof files[0]; i++) {
+        snprintf(what, sizeof what, "pkcs12_load (%s)", files[i].file);
+        size_t n = fixture(files[i].file, file, sizeof file);
+        expect(n > 0, what, tier);
+        if (n == 0)
+            continue;
+        size_t pl = strlen(files[i].password);
+        memcpy(password, files[i].password, pl);
+        secret(password, pl);
+        httpasm_pkcs12 p12 = { .room = room, .capacity = sizeof room, .certificates = certificates,
+                               .lengths = certificate_lengths, .count = 8, .flags = files[i].flags };
+        int r = httpasm_pkcs12_load(&p12, &key, file, n, password, pl);
+        public(&r, sizeof r);
+        /* (-nomac's wrong password: whichever refusal the garbage meets first) */
+        expect(files[i].answer == -2 && files[i].flags != 0 ? r < 0 : r == files[i].answer, what, tier);
+        public(&key, sizeof key);
+        public(&p12, sizeof p12);
+        public(room, sizeof room);
+        public(password, sizeof password);
+    }
+    static const struct { const char *file; const char *password; int answer; } keys8[] = {
+        { "k8-aes256-sha512.pem", "K8 pass", HTTPASM_KEY_P256 },     /* PBES2 AES-256, HMAC-SHA-512 */
+        { "k8-aes128.der", "K8 pass", HTTPASM_KEY_P256 },            /* DER, PBES2 AES-128 */
+        { "k8-des3.pem", "K8 pass", HTTPASM_KEY_P256 },              /* PBES2 3DES */
+        { "k8-p12-3des.pem", "K8 pass", HTTPASM_KEY_P256 },          /* RFC 7292 C's 3DES */
+        { "k8-pbes1-sha1-des.pem", "K8 pass", HTTPASM_KEY_P256 },    /* PBES1: PBKDF1-SHA-1 */
+        { "k8-pbes1-sha1-rc2.pem", "K8 pass", HTTPASM_KEY_P256 },
+        { "k8-pbes1-md5-des.pem", "K8 pass", -4 },                   /* refused before the password */
+        { "k8-scrypt.pem", "K8 pass", -4 },
+        { "k8-aes256-sha512.pem", "not the password", -2 },          /* the padding, or no key */
+    };
+    for (size_t i = 0; i < sizeof keys8 / sizeof keys8[0]; i++) {
+        snprintf(what, sizeof what, "private_key_load_encrypted (%s)", keys8[i].file);
+        size_t n = fixture(keys8[i].file, file, sizeof file);
+        expect(n > 0, what, tier);
+        if (n == 0)
+            continue;
+        size_t pl = strlen(keys8[i].password);
+        memcpy(password, keys8[i].password, pl);
+        secret(password, pl);
+        int r = httpasm_private_key_load_encrypted(&key, file, n, password, pl);
+        public(&r, sizeof r);
+        expect(r == keys8[i].answer, what, tier);
+        public(&key, sizeof key);
+        public(password, sizeof password);
+    }
 }
 
 /* tls13: the key schedule from a secret (EC)DHE output and PSK through every derivation
@@ -3064,6 +3256,7 @@ static void *checks(void *unused)
         rsa(rsa_2048, names[t]);
         encodings(names[t]);
         keys(names[t]);
+        pkcs12(names[t]);
         tls13(names[t]);
         engine(names[t]);
     }

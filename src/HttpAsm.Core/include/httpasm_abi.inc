@@ -393,12 +393,16 @@ HTTPASM_FFDHE6144               equ 0x0103
 HTTPASM_FFDHE8192               equ 0x0104
 
 ; Hash identifiers (the RSA signatures name their hash with these; SHA-1 and SHA-224 only where
-; the caller brings the digest: PKCS#1 v1.5 verification of legacy certificates).
+; the caller brings the digest: PKCS#1 v1.5 verification of legacy certificates). SHA-512/224 and
+; SHA-512/256 name PKCS #12's MAC and KDF hashes (M3 step 5: RFC 7292 B.2's table), and keep
+; HTTPASM_PRF_HMAC_*'s order: hash n is PRF n.
 HTTPASM_HASH_SHA1               equ 1
 HTTPASM_HASH_SHA224             equ 2
 HTTPASM_HASH_SHA256             equ 3
 HTTPASM_HASH_SHA384             equ 4
 HTTPASM_HASH_SHA512             equ 5
+HTTPASM_HASH_SHA512_224         equ 6
+HTTPASM_HASH_SHA512_256         equ 7
 
 ; RSA (RFC 8017; crypto/rsa.asm): moduli of 1024 to 8192 bits.
 HTTPASM_RSA_MIN_BITS            equ 1024
@@ -1075,6 +1079,54 @@ struc httpasm_x509_crl_extensions
     .freshest_crl_length:           resq 1
     .authority_info_access:         resq 1
     .authority_info_access_length:  resq 1
+endstruc
+
+; -----------------------------------------------------------------------------
+; PKCS #12 and password-based encryption (M3 step 5: crypto/pkcs12kdf.asm, asn1/pbe.asm,
+; asn1/pkcs12.asm)
+; -----------------------------------------------------------------------------
+HTTPASM_PKCS12_PASSWORD_MAX     equ 512     ; a password's UTF-8 octets, at most
+HTTPASM_PKCS12_KDF_PASSWORD_MAX equ 1026    ; httpasm_pkcs12_kdf's password (a BMPString of 512
+                                            ; code units and its terminator)
+HTTPASM_PKCS12_KDF_SALT_MAX     equ 512     ; a salt's octets, at most (every KDF here)
+HTTPASM_PKCS12_KEY_MAX          equ 16384   ; an encrypted key's octets, at most
+HTTPASM_PKCS12_CHAIN_MAX        equ 16      ; certificates ordered into the key's chain, at most
+HTTPASM_PKCS12_WORK_DEFAULT     equ 4000000 ; the KDF work a file may ask for when the caller
+                                            ; gives 0: iterations x output blocks, summed
+; httpasm_pkcs12.flags
+HTTPASM_PKCS12_ALLOW_NO_MAC     equ 1       ; a file without MacData reads (nothing proves it)
+; httpasm_pkcs12.mac
+HTTPASM_PKCS12_MAC_NONE         equ 0
+HTTPASM_PKCS12_MAC_HMAC         equ 1       ; RFC 7292's HMAC under Appendix B's key
+HTTPASM_PKCS12_MAC_PBMAC1       equ 2       ; RFC 9879's PBMAC1
+; httpasm_pkcs12.encryptions: the schemes decrypted
+HTTPASM_PKCS12_ENC_PBES2_AES    equ 0x001   ; PBES2 with AES-128/192/256-CBC
+HTTPASM_PKCS12_ENC_PBES2_DES3   equ 0x002   ; PBES2 with des-EDE3-CBC
+HTTPASM_PKCS12_ENC_PBES2_DES    equ 0x004   ; PBES2 with desCBC
+HTTPASM_PKCS12_ENC_PBES2_RC2    equ 0x008   ; PBES2 with rc2CBC
+HTTPASM_PKCS12_ENC_P12_3DES     equ 0x010   ; pbeWithSHAAnd3-KeyTripleDES-CBC
+HTTPASM_PKCS12_ENC_P12_2DES     equ 0x020   ; pbeWithSHAAnd2-KeyTripleDES-CBC
+HTTPASM_PKCS12_ENC_P12_RC2_128  equ 0x040   ; pbeWithSHAAnd128BitRC2-CBC
+HTTPASM_PKCS12_ENC_P12_RC2_40   equ 0x080   ; pbewithSHAAnd40BitRC2-CBC
+HTTPASM_PKCS12_ENC_PBES1_DES    equ 0x100   ; pbeWithSHA1AndDES-CBC
+HTTPASM_PKCS12_ENC_PBES1_RC2    equ 0x200   ; pbeWithSHA1AndRC2-CBC
+
+; httpasm_pkcs12: httpasm_pkcs12_load's room, arrays, policy and report (88 octets, struct id 57).
+struc httpasm_pkcs12
+    .room:                          resq 1  ; in: the certificates' room and the work space
+    .capacity:                      resq 1  ; in: its octets (3 x the file's); out on -3: needed
+    .certificates:                  resq 1  ; in: room for .count pointers; out: each DER (in room)
+    .lengths:                       resq 1  ; in: room for .count lengths
+    .count:                         resq 1  ; in: the arrays' entries; out: certificates found
+    .chain:                         resq 1  ; out: the first .chain are the key's chain
+    .work_max:                      resq 1  ; in: the KDF work allowed (0: the default)
+    .work:                          resq 1  ; out: the KDF work done
+    .flags:                         resd 1  ; in: HTTPASM_PKCS12_ALLOW_NO_MAC
+    .mac:                           resd 1  ; out: HTTPASM_PKCS12_MAC_*
+    .mac_hash:                      resd 1  ; out: its hash (HTTPASM_HASH_*)
+    .encryptions:                   resd 1  ; out: HTTPASM_PKCS12_ENC_* met
+    .keys:                          resd 1  ; out: key bags met (the first loaded)
+    .skipped:                       resd 1  ; out: bags passed over (CRLs, secrets, others)
 endstruc
 
 ; -----------------------------------------------------------------------------

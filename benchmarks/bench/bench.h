@@ -144,7 +144,10 @@
     X(httpasm_crl_read)             \
     X(httpasm_crl_extensions)       \
     X(httpasm_crl_cursor_init)      \
-    X(httpasm_crl_next)
+    X(httpasm_crl_next)             \
+    X(httpasm_pkcs12_load)          \
+    X(httpasm_pkcs12_kdf)           \
+    X(httpasm_private_key_load_encrypted)
 
 #define BENCH_API_FIELD(name) __typeof__(&name) name;
 
@@ -350,6 +353,19 @@ void bench_certificate_extensions(const bench_build *b, const bench_case *c, lon
  * the serial: the work OpenSSL's d2i_X509_CRL and X509_CRL_get0_by_serial do - `calls` times
  * (suite_rivals.c). */
 void bench_crl_lookup(const bench_build *b, const bench_case *c, long calls);
+
+/* bench_pkcs12_load (M3 step 5): the case's .pfx from its octets to its key and certificates -
+ * httpasm_pkcs12_load with the password "P12 pass", the MAC verified, every SafeContents decrypted,
+ * the key prepared, the certificates ordered - `calls` times (suite_rivals.c). */
+void bench_pkcs12_load(const bench_build *b, const bench_case *c, long calls);
+
+/* bench_pkcs12_kdf (M3 step 5): RFC 7292 Appendix B's derivation, SHA-1, 2,048 iterations, 24
+ * octets, from the case's BMPString password and 8-octet salt, `calls` times. */
+void bench_pkcs12_kdf(const bench_build *b, const bench_case *c, long calls);
+
+/* bench_private_key_load_encrypted (M3 step 5): the case's encrypted PEM key decrypted ("K8 pass")
+ * and loaded, `calls` times. */
+void bench_private_key_load_encrypted(const bench_build *b, const bench_case *c, long calls);
 
 /* bench_hkdf_expand: httpasm_hkdf_sha256_expand of the case's length (its data is the info),
  * from a fixed 32-octet PRK, `calls` times: TLS 1.3's key schedule is made of such calls

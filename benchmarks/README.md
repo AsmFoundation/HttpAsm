@@ -228,6 +228,30 @@ LIB_B=/path/to/before ROUNDS=5 benchmarks/tls.sh 10   # the A/B: the tree agains
 
 ## Results
 
+**2026-12-01: PKCS #12 files and encrypted keys (M3 step 5).** `rivals/pkcs12_load/*`,
+`rivals/pkcs12_kdf/*` and `rivals/private_key_load_encrypted/*` (new), 41 rounds: a .pfx from its
+octets to its key and certificates - the committed fixtures of each era's writer
+(tests/HttpAsm.Tests/data/pkcs12, `BENCH_PKCS12_DIR`), password "P12 pass". OpenSSL: `d2i_PKCS12`
+and `PKCS12_parse` (its MAC, its decryptions, the key and certificates as objects; the legacy file
+under OpenSSL 3's legacy provider, PBMAC1 from 3.4 on), `PKCS12_key_gen_uni`,
+`PEM_read_bio_PrivateKey` with the password. Ours: `httpasm_pkcs12_load` (the MAC verified, every
+SafeContents decrypted, the key loaded, the certificates copied and ordered key-first, every work
+area wiped), `httpasm_pkcs12_kdf`, `httpasm_private_key_load_encrypted`.
+
+| Case | ours (best) | v1 | OpenSSL 3.5.9 | OpenSSL 3.0.13 | |
+|---|---:|---:|---:|---:|---|
+| OpenSSL 3 default: AES-256, SHA-256 MAC, 2,048 iterations | 657 us | 2.28 ms | 1.04 ms | 2.40 ms | 1.58x 3.5.9, 3.66x 3.0.13 |
+| OpenSSL 1.1 legacy: 3DES, RC2-40, SHA-1 MAC | 771 us | 1.79 ms | 1.33 ms | 2.49 ms | 1.73x, 3.24x |
+| Windows: 3DES, SHA-1 MAC, 2,000 iterations | 866 us | 2.05 ms | 1.44 ms | 2.41 ms | 1.65x, 2.77x |
+| PBMAC1: HMAC-SHA256, 2,048 iterations | 782 us | 2.72 ms | 1.25 ms | - | 1.57x (3.0 has no PBMAC1) |
+| Appendix B's KDF: SHA-1, 2,048 iterations, 24 octets | 240 us | 577 us | 365 us | 481 us | 1.51x, 2.00x |
+| encrypted PEM key: PBES2 AES-256, HMAC-SHA512, 2,048 iterations | 1.01 ms | 1.20 ms | 1.25 ms | 2.06 ms | 1.25x, 2.01x |
+
+The work is serial chains of compressions (each iteration hashes the last digest): the best tier's
+lead over v1 is the SHA extensions' (3.5x on SHA-256's files, 2.3x on SHA-1's; this CPU has none for
+SHA-512: 1.16x). Ours took the same time in both runs (within 2%). The next lever: a file's
+independent derivations (its MAC's, each encryption's) interleaved, two or three chains in flight.
+
 **2026-12-01: a CRL entry's cost, no division left.** `bench.sh ab 123f5df8` (step 4c) over 3
 processes, 41 rounds each, every verdict given by all three: the time code's three hardware
 divisions (two idiv for the leap days before a year, a div for this year's) became reciprocal

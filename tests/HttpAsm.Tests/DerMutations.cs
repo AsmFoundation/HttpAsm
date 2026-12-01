@@ -1,3 +1,7 @@
+using System.Formats.Asn1;
+using System.Security.Cryptography;
+using System.Text;
+
 namespace HttpAsm.Tests;
 
 /// <summary>
@@ -11,9 +15,32 @@ namespace HttpAsm.Tests;
 /// to the root is re-encoded in DER's form. Mutations that leave the encoding as it was are
 /// skipped. The trees are small (a key file's 10 to 40 elements), so every mutation of every
 /// element is a few hundred encodings, deterministic, run in milliseconds.
+/// <para>
+/// <see cref="Of(byte[], IReadOnlyList{string})"/> (M3 step 5) adds what the parsers behind a reader
+/// need to meet - PKCS #12's bags and encryptions, a CRL's extensions: each element given each of the
+/// tags those parsers expect somewhere, its contents cut, grown or emptied, an INTEGER or ENUMERATED
+/// at the edges they judge, an OCTET STRING too long for every bound or in BER's constructed form, a
+/// time an impossible date, an identifier swapped for each one the caller names (a wrong-but-known
+/// identifier is what reaches "this algorithm here?" checks). Its files are larger (a PFX's 200
+/// elements make 10,000 mutants), so it remembers each mutant by its SHA-256 rather than its octets.
+/// </para>
 /// </summary>
 internal static class DerMutations
 {
+    /// <summary>The single-octet tags each element is given in turn by the extended sweep (those it already
+    /// has skipped): the universal types the parsers expect somewhere, both time types, and context-specific
+    /// [0] and [1] in both forms.</summary>
+    private static readonly byte[] Retags = [0x30, 0x31, 0x04, 0x24, 0x02, 0x06, 0x05, 0x01, 0x0A, 0x0C, 0x17, 0x18, 0xA0, 0x80, 0xA1];
+
+    /// <summary>INTEGER and ENUMERATED contents at the edges the parsers judge: zero, the small versions, the
+    /// largest one-octet value and the smallest two-octet one, an RC2 version past 1,024, 2^62 (whose product
+    /// with four blocks overflows 64 bits), 2^63 - 1 (the largest count a parser takes), 2^63 (nine octets:
+    /// past what any count may be) and -1.</summary>
+    private static readonly byte[][] IntegerEdges =
+    [
+        [0x00], [0x01], [0x02], [0x03], [0x7F], [0x00, 0x80], [0x04, 0x01], [0x40, 0, 0, 0, 0, 0, 0, 0],
+        [0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], [0x00, 0x80, 0, 0, 0, 0, 0, 0, 0], [0xFF],
+    ];
     /// <summary>One element of the parsed tree.</summary>
     private sealed class Node
     {
@@ -62,6 +89,177 @@ internal static class DerMutations
                     yield return ($"{path}: {change}", mutated);
                 }
             }
+        }
+    }
+
+    /// <summary>
+    /// Every mutation <see cref="Of(byte[])"/> makes, then the extended ones (the class's summary): each
+    /// element retagged to each of <see cref="Retags"/>, its contents cut, grown or emptied, an INTEGER or
+    /// ENUMERATED given each of <see cref="IntegerEdges"/>, an OCTET STRING 513 octets or in BER's
+    /// constructed form (its value in two segments, or 600 octets), a time an impossible date, and an
+    /// OBJECT IDENTIFIER each of <paramref name="oids"/> in turn - each named by its path and change,
+    /// each mutant once.
+    /// </summary>
+    /// <param name="der">A DER encoding, one element (a definite-length tree).</param>
+    /// <param name="oids">The identifiers (dotted) each OBJECT IDENTIFIER is replaced by in turn.</param>
+    /// <returns>The mutated encodings, each with its name (lazily: each re-encoded from the tree as asked).</returns>
+    /// <exception cref="ArgumentException">The input is not one DER element the parser takes (thrown when
+    /// the enumeration starts), or an identifier of <paramref name="oids"/> is not one.</exception>
+    public static IEnumerable<(string Name, byte[] Encoding)> Of(byte[] der, IReadOnlyList<string> oids)
+    {
+        int at = 0;
+        Node root = Parse(der, ref at, der.Length) ?? throw new ArgumentException("not a DER element", nameof(der));
+        if (at != der.Length)
+        {
+            throw new ArgumentException("octets after the element", nameof(der));
+        }
+
+        byte[][] identifiers = [.. oids.Select(IdentifierOf)];
+        // (by SHA-256: a PFX's 10,000 mutants of 2 KiB each would hold 40 MiB of hex in the set)
+        var seen = new HashSet<string> { Convert.ToHexString(SHA256.HashData(der)) };
+        foreach ((string path, Node node) in Walk(root, "root"))
+        {
+            foreach ((string change, byte[][] replacement) in Changes(node).Concat(MoreChanges(node, identifiers)))
+            {
+                byte[] mutated = Encode(root, node, replacement);
+                if (seen.Add(Convert.ToHexString(SHA256.HashData(mutated))))
+                {
+                    yield return ($"{path}: {change}", mutated);
+                }
+            }
+        }
+    }
+
+    /// <summary>The extended sweep's changes of one node (beyond <see cref="Changes"/>'s).</summary>
+    /// <param name="node">The node.</param>
+    /// <param name="identifiers">The OBJECT IDENTIFIER encodings to swap in.</param>
+    /// <returns>Each change's name and its replacement encodings.</returns>
+    private static IEnumerable<(string Change, byte[][] Replacement)> MoreChanges(Node node, byte[][] identifiers)
+    {
+        byte[] contents = ContentsOf(node);
+        foreach (byte tag in Retags)
+        {
+            if (node.Identifier.Length != 1 || node.Identifier[0] != tag)
+            {
+                yield return ($"tagged {tag:X2}", [Der(tag, contents)]);
+            }
+        }
+
+        if (node.Children is not null)
+        {
+            if (node.Children.Count > 0)
+            {
+                yield return ("emptied", [[.. node.Identifier, 0x00]]);
+            }
+
+            yield break;
+        }
+
+        // a primitive: its raw contents (an OCTET STRING's whole value, encapsulated or not)
+        byte[] c = node.Content!;
+        if (node.Identifier.Length != 1)
+        {
+            yield break;
+        }
+
+        byte id = node.Identifier[0];
+        if (c.Length > 0)
+        {
+            yield return ("its last octet dropped", [Der(id, c[..^1])]);
+            yield return ("emptied", [Der(id, [])]);
+        }
+
+        yield return ("a zero octet appended", [Der(id, [.. c, 0x00])]);
+        switch (id)
+        {
+            case 0x02:
+            case 0x0A:
+                foreach (byte[] value in IntegerEdges)
+                {
+                    yield return ($"the value {Convert.ToHexString(value)}", [Der(id, value)]);
+                }
+
+                break;
+            case 0x04:
+                int half = c.Length / 2;
+                yield return ("513 octets", [Der(id, [.. Enumerable.Repeat((byte)0x5A, 513)])]);
+                yield return ("BER's constructed form, two segments", [Der(0x24, [.. Der(0x04, c[..half]), .. Der(0x04, c[half..])])]);
+                yield return ("BER's constructed form, 600 octets", [Der(0x24, [.. Der(0x04, new byte[300]), .. Der(0x04, new byte[300])])]);
+                break;
+            case 0x06:
+                foreach (byte[] identifier in identifiers)
+                {
+                    yield return ($"the identifier {Dotted(identifier)}", [identifier]);
+                }
+
+                break;
+            case 0x17:
+                foreach (string time in new[] { "251301000000Z", "250230000000Z", "250101240000Z", "2501010000Z" })
+                {
+                    yield return ($"the time {time}", [Der(id, Encoding.ASCII.GetBytes(time))]);
+                }
+
+                break;
+            case 0x18:
+                foreach (string time in new[] { "20251301000000Z", "20250230000000Z", "20250101000000.5Z", "20250101000000", "20250101240000Z" })
+                {
+                    yield return ($"the time {time}", [Der(id, Encoding.ASCII.GetBytes(time))]);
+                }
+
+                break;
+        }
+    }
+
+    /// <summary>A node's contents as encoded now: its children's encodings, its encapsulated element's (after
+    /// a BIT STRING's unused-bits octet), or its octets.</summary>
+    /// <param name="node">The node.</param>
+    /// <returns>The contents.</returns>
+    private static byte[] ContentsOf(Node node)
+    {
+        if (node.Children is not null)
+        {
+            return [.. node.Children.SelectMany(child => Encode(child, null, []))];
+        }
+
+        if (node.Encapsulated is not null)
+        {
+            byte[] inner = Encode(node.Encapsulated, null, []);
+            return node.AfterUnusedBits ? [0x00, .. inner] : inner;
+        }
+
+        return node.Content!;
+    }
+
+    /// <summary>An OBJECT IDENTIFIER's whole encoding.</summary>
+    /// <param name="dotted">The identifier, dotted.</param>
+    /// <returns>Its DER.</returns>
+    /// <exception cref="ArgumentException">Not an identifier (AsnWriter's refusal, rethrown as the argument's).</exception>
+    private static byte[] IdentifierOf(string dotted)
+    {
+        try
+        {
+            var w = new AsnWriter(AsnEncodingRules.DER);
+            w.WriteObjectIdentifier(dotted);
+            return w.Encode();
+        }
+        catch (ArgumentException e)
+        {
+            throw new ArgumentException($"not an object identifier: {dotted}", nameof(dotted), e);
+        }
+    }
+
+    /// <summary>An OBJECT IDENTIFIER encoding's dotted form, for the mutants' names.</summary>
+    /// <param name="identifier">Its whole encoding.</param>
+    /// <returns>The dotted form (its hex when it does not read).</returns>
+    private static string Dotted(byte[] identifier)
+    {
+        try
+        {
+            return new AsnReader(identifier, AsnEncodingRules.DER).ReadObjectIdentifier();
+        }
+        catch (AsnContentException)
+        {
+            return Convert.ToHexString(identifier);
         }
     }
 

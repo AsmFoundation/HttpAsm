@@ -3757,10 +3757,90 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
           100,000 entries (190.5 us and 19.5 ms: 5.4x and 9.8x OpenSSL 3.5.9); certificates
           unchanged. Still each entry read twice through the general reader (about 865 cycles an
           entry): an entry-shaped fast path and the lookup by serial are step 7's.
-   5. **PKCS#12.** RFC 7292's PFX: the authenticated safe, safe contents and bags; integrity by
-      the legacy HMAC (App. B's KDF) or PBMAC1 (RFC 9879); PBES2 (PBKDF2 with AES-CBC) and the
-      legacy 3DES and RC2 encryptions, decrypted; the key and chain handed to the configurations
-      as PEM's are. Against .pfx files of OpenSSL, .NET and Windows (each era's defaults).
+   5. **PKCS#12** (done 2026-12-01). RFC 7292's PFX and RFC 5958 3's encrypted keys, opened with a
+      password and handed over as PEM's are (the key as `httpasm_private_key_load` prepares one, the
+      certificates' DER leaf first as `httpasm_pem_certificates` lists a fullchain.pem's), for any
+      configuration's init. Three files:
+      - `crypto/pkcs12kdf.asm`: Appendix B's KDF under its seven hashes (SHA-1, SHA-224, SHA-256,
+        SHA-384, SHA-512, SHA-512/224, SHA-512/256: `httpasm_pkcs12_kdf`), one instance a hash by
+        macro so every move unrolls; the first hash is D || I's whole blocks and one constant padding
+        block, every later one a single compression of the digest in its padded block (PBKDF2's
+        way, from the hash's own initial state), I's update one adc chain a block; and PBKDF1 under
+        SHA-1 for PBES1 (`httpasm_pbkdf1_sha1`). Constant time in the password and salt.
+      - `asn1/pbe.asm`: the password's two forms - its UTF-8 octets for PBES2, PBES1 and PBMAC1
+        (RFC 9879 6), RFC 7292 B.1's BMPString for Appendix B (`httpasm_pkcs12_password`: UTF-16BE
+        and 00 00, a surrogate pair past U+FFFF, every text that is not UTF-8 refused and the output
+        wiped; branches only on the characters' lengths) - and an empty password tried as the
+        terminator, then as no octets (OpenSSL's NULL password); MacData verified before anything is
+        decrypted: RFC 7292's HMAC under Appendix B's key, or PBMAC1 (keyLength required, 20 to 64
+        octets; macSalt and MacData's iterations ignored, 4-2.1.3/4); every scheme writers used:
+        PBES2 (PBKDF2 under RFC 8018's seven PRFs with AES-128/192/256-CBC, 3DES, DES or RC2 by its
+        RC2ParameterVersion), RFC 7292 C's PBEs (3DES of three keys or two, RC2-128 and -40), PBES1
+        under SHA-1 (DES, RC2-64); RC4, PBES1 over MD2 or MD5, scrypt, RC5, an otherSource salt and
+        the public-key modes answer -4. The work a file may ask for is bounded: each derivation adds
+        iterations x output blocks, refused (-5) before the excess is spent (default 4,000,000), and
+        a product or total past 2^64 is refused, never wrapped (a hostile file names its own counts).
+        `httpasm_private_key_load_encrypted` opens an EncryptedPrivateKeyInfo, DER or PEM (other
+        blocks before it passed over), and loads an unencrypted key as the loader does.
+      - `asn1/pkcs12.asm`: `httpasm_pkcs12_load` reads the PFX in BER (Windows, macOS and Java
+        write indefinite lengths and constructed strings), the AuthenticatedSafe's data and
+        encryptedData (RFC 5652 8's versions, unprotectedAttrs), every bag - keyBag and
+        pkcs8ShroudedKeyBag (the first key loaded, later ones counted), certBag's X.509 certificates
+        (copied into the caller's room), CRL, secret, SDSI and unknown bags skipped and counted,
+        safeContentsBag followed four levels deep - and orders the certificates key-first: the leaf
+        (its public key the key's, a localKeyId match preferred), its issuers by RFC 5280 7.1's name
+        comparison (16 at most), then the rest in the file's order. The room (3 x the file) holds the
+        certificates and two work areas; both areas, the context and the frame's key room are wiped
+        before it returns, whatever it answers.
+      - `Pkcs12Tests` (26): the KDF against OpenSSL's own outputs (11 vectors) and a model of the
+        RFC (700 random cases, and I of no blocks under every hash past its first round), PBKDF1,
+        the BMPString of all 1,112,064 scalars and every form of text that is not UTF-8; what .NET
+        exports; every scheme in DER and BER; every MAC (RFC 9879's rows proven, including a macSalt
+        other than the KDF's or empty, MacData counts of 0 and 2^31 - 1, and SHA-3, scrypt, MD5 and
+        RIPEMD-160 refused); RFC 9879 Appendix A's six files read from the pinned RFC; 22 files
+        OpenSSL 3.0 and 3.5, Windows and Java wrote; the chain's order; every bag; the work bound;
+        the MAC's requirement; both empty-password forms; the room and arrays; encrypted keys of
+        .NET, OpenSSL and every scheme; and three structure-aware sweeps (`DerMutations`, M2's
+        mutator, given an extended mode: each element also retagged, cut, grown or emptied, an
+        INTEGER at the edges the parsers judge, an OCTET STRING past every bound or in BER's
+        constructed form, an identifier swapped for each one the reader knows) - 10,348 mutants of
+        what the MAC covers (each MACed as it is, so the refusals are the structure's), 4,220 of the
+        MacData and the whole file, 4,254 of encrypted keys under every scheme: every answer one the
+        header documents, the key zeroed on every refusal, each mutant before a guard page. 29
+        mutations caught. Found on the way: an indefinite-length element's start was off by its two
+        end-of-contents octets (`P12_WHOLE`, `PB_WHOLE`); BER's constructed OCTET STRINGs were refused
+        at seven sites; a SafeContents' start was compared with a register the reader had clobbered;
+        and lld refused a table of function addresses in a shared library's read-only data (the KDF
+        dispatches by a compare chain, the HMACs by direct calls).
+      - Constant time (`tests/native/ct.c`'s `pkcs12()`): the password's forms over every shape of
+        text, the KDF under every hash and purpose, PBKDF1, and both loaders over every fixture with
+        the password alone secret (so the MAC's key, every decryption's key and IV, every plaintext
+        and the key loaded are too) - clean at every tier. Two declassifications in
+        `asn1/pkcs12.asm`, each shown needed (without them memcheck reports the certificate reader
+        and the localKeyId comparison): a certificate bag's DER (a certificate goes to every peer)
+        and a bag's localKeyId (a label pairing a certificate with its key).
+      - `tests/fuzz/pkcs12.c`: both loaders at every tier on the input's file, its first octet
+        choosing one of eight passwords and the no-MAC flag, and `httpasm_pkcs12_password` over the
+        input against a reference; 108 seeds (the fixtures, RFC 9879's vectors, the factory's every
+        scheme, MAC, bag and encoding at one iteration); 3.3 million inputs in 30 minutes, no
+        finding, 459 kept as the corpus.
+      - The coverage gate: closed by the sweeps (byte flips had left every refusal behind the MAC
+        unreached); 13 markers listed unreachable, each with its proof (the primitives' refusals
+        the callers' checks exclude, the PEM walk the key loader already made, the records' bound).
+        It also showed step 4c's CRL code short of its gate (17 markers): `CrlTests.RefusesEveryMalformedElement`
+        (5,638 mutants of three CRLs and of a struct's extensions field; a CRL that reads never
+        fails its walk) and the unknown-extension bound (64 read, the 65th refused) close it.
+      - Against OpenSSL from a file's octets to its key and certificates (`d2i_PKCS12`,
+        `PKCS12_parse`), 41 rounds: OpenSSL 3's default file (AES-256, a SHA-256 MAC, 2,048
+        iterations, three certificates) 657 us - 1.58x OpenSSL 3.5.9, 3.66x 3.0.13; 1.1's legacy
+        file (3DES, RC2-40, SHA-1) 771 us (1.73x, 3.24x); Windows' (3DES, SHA-1, 2,000) 866 us
+        (1.65x, 2.77x); PBMAC1's 782 us (1.57x; 3.0 has no PBMAC1); Appendix B's KDF alone (SHA-1,
+        2,048 iterations, 24 octets) 240 us (1.51x, 2.00x); an encrypted PEM key (PBES2, AES-256,
+        HMAC-SHA512) 1.01 ms (1.25x, 2.01x). The best tier's lead over v1 - 3.5x on SHA-256's
+        files, 2.3x on SHA-1's - is the SHA extensions'; SHA-512 has none on this CPU (1.16x). Each
+        derivation is one serial chain of compressions (about 64 ns a SHA-256 compression with
+        PBKDF2's bookkeeping): the next lever is a file's independent derivations - its MAC's and
+        each encryption's - run interleaved, two or three chains in flight on one core.
    6. **Validation.** RFC 5280 6's path validation (signatures under every scheme the engine
       verifies, validity, basicConstraints and pathLen, keyUsage, name constraints in every
       form, policies by RFC 9618's graph with mappings and inhibits, extKeyUsage), path building
