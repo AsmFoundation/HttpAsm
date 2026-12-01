@@ -3163,6 +3163,36 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
        -resumption-delay alone, as BoringSSL's shim): TLS13-TestValidTicketAge checks the age
        exactly, and the running clock added the milliseconds between the ticket and the next
        hello under load.
+   - **6e, interop** (done 2026-12-01). `tests/interop/run.sh` puts our two programs against
+     implementations written apart from ours, over loopback TCP: httpasm-serve (the server)
+     against curl, OpenSSL's s_client (the system's 3.0 and the pinned 3.5.9), GnuTLS's
+     gnutls-cli, BoringSSL's bssl client, rustls's tlsclient-mio and the browsers' engines -
+     Chromium (BoringSSL) and Firefox (NSS) through Playwright, headless; httpasm-peer
+     (`tests/interop/peer.c`: the engine as a client over a socket, its account as KEY=VALUE
+     lines) against OpenSSL's s_server, gnutls-serv, bssl server, tlsserver-mio, nginx and h2o.
+     Each case is one choice - a group, a suite, a key kind, client authentication,
+     resumption, 0-RTT, a KeyUpdate, post-handshake authentication, ALPN, ECH - checked from
+     both sides where both report (httpasm-serve's page names what its connection chose). The
+     peers are pinned: BoringSSL at the BoGo pin (bssl built with cmake and ninja), rustls
+     v/0.23.46's examples (cargo), Playwright 1.56.0 (Chromium 141, Firefox 142); the system's
+     curl 8.5, OpenSSL 3.0.13, GnuTLS 3.8.3, nginx 1.24 and h2o 2.2.5 as they are. The test PKI
+     is a CA and the leaves it issued (the CA is what makes every peer judge alike: rustls's
+     webpki refused a self-signed leaf with CA:TRUE as an end entity). The result: **117 cases,
+     all passing** - every group each peer has (the finite fields, X448, and the ML-KEM hybrids
+     with OpenSSL 3.5, BoringSSL, rustls and both browsers, which choose X25519MLKEM768 on their
+     own), every suite, RSA, ECDSA and Ed25519 certificates both ways, client authentication
+     both ways, resumption and 0-RTT both ways (gnutls-cli, OpenSSL 3.5, bssl, rustls and nginx
+     accept ours; gnutls-cli's 0-RTT reaches our handler flagged early), KeyUpdates both ways,
+     post-handshake authentication answered by gnutls-cli, Encrypted Client Hello both ways
+     with BoringSSL (on `bssl generate-ech`'s configs), and HTTP/2 to Chromium and Firefox. What
+     it found was in the harness alone: gnutls-cli ends its writing at its input's end (a
+     post-handshake request after it fails as "session invalidated": the input is held open),
+     OpenSSL 3.0's s_server refuses -early_data beside -www (its resumption goes without
+     0-RTT), bssl server answers a 0-RTT request and closes (httpasm-peer keeps reading after a
+     refused send), Playwright's downloader stalls in WSL without IPv4 first. The browsers on
+     claude-desktops (the plan's route) were unreachable; Playwright's builds are the same
+     engines, headless. SslStream's cases stay in the .NET suite (`TlsInteropTests`,
+     `TlsClientInteropTests`), Go's in `TlsEchInteropTests`.
 
 **M3: TLS 1.2 + certificates**:
 1. *Documents:*

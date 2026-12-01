@@ -59,6 +59,10 @@
 #      configurations of tests/tlsfuzzer/httpasm.json: 59 script runs, about 20,000 probes;
 #      every script must pass, its expected failures (-x) and exclusions (-e) each explained in
 #      the configuration.
+#   3d. tests/interop/run.sh (M2 step 6e): our server (httpasm-serve) and client (httpasm-peer)
+#      against curl, OpenSSL 3.0 and 3.5.9, GnuTLS, BoringSSL's bssl, rustls's examples, nginx,
+#      h2o, and Chromium and Firefox through Playwright: every case must pass, and with
+#      HTTPASM_REQUIRE_INTEROP=1 a peer that is missing fails the run too.
 #   4. tests/coverage/run.sh: the Coverage build (every block and branch edge marked by
 #      tests/coverage/instrument.cs), the same runs as step 3 against it, the report, and the
 #      gate: every marker of libhttpasm.so runs under the tests or is listed, with its reason,
@@ -110,8 +114,9 @@ jobs:
     # fuzzers (server_tls, client_tls): 65 keeps the margin. M2 step 6c adds BoGo (about 5
     # minutes on this desktop's cores, more on the runner's four): 75. M2 step 6d adds tlsfuzzer
     # (6 minutes here, its scripts one at a time: about as long on the runner, plus the venv's
-    # packages): 85.
-    timeout-minutes: 85
+    # packages): 85. M2 step 6e adds interop (2 minutes of cases; the first run builds bssl and
+    # rustls's examples and fetches Playwright's browsers, minutes more, cached after): 100.
+    timeout-minutes: 100
     env:
       HTTPASM_REQUIRE_LINUX: "1"
       DOTNET_NOLOGO: "1"
@@ -193,6 +198,29 @@ jobs:
         # (ecdsa; brotli, zstandard and zstd; kyber-py) and runs tlsfuzzer's scripts_retention.py
         # over the twelve server configurations: a script that fails fails the step
         run: bash tests/tlsfuzzer/run.sh Release
+
+      - name: Interop peers - the system's (GnuTLS, nginx, h2o; ninja for BoringSSL's bssl)
+        # (installing nginx and h2o starts their services on ports 80 and 443; the cases run their
+        # own instances on free ports)
+        run: sudo apt-get update -q && sudo apt-get install -y -q gnutls-bin nginx h2o ninja-build
+
+      - name: Interop peers' builds (BoringSSL's bssl, rustls's examples, Playwright's browsers), cached by their pins
+        # tests/interop/run.sh builds each only when its output is missing; the cache keeps them,
+        # keyed by the scripts that pin them (run.sh: rustls's tag, Playwright's version; BoGo's
+        # run.sh: BoringSSL's commit), so a new pin builds afresh
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/httpasm/bssl-*
+            ~/.cache/httpasm/rustls-*
+            ~/.cache/httpasm/playwright-venv
+            ~/.cache/ms-playwright
+          key: interop-${{ hashFiles('tests/interop/run.sh', 'tests/bogo/run.sh') }}
+
+      - name: Interop - our server and client against curl, OpenSSL, GnuTLS, BoringSSL, rustls, nginx, h2o, Chromium and Firefox (every case passes; a missing peer fails)
+        env:
+          HTTPASM_REQUIRE_INTEROP: "1"
+        run: bash tests/interop/run.sh Release
 
       - name: Coverage - every block and branch edge of libhttpasm.so under every test, or listed with its reason (the gate; the report to the job summary)
         env:

@@ -12,8 +12,9 @@ family, next to [KvAsm](https://github.com/AsmFoundation/KvAsm) and
 > crypto with TLS 1.3 - has its engine and HTTPS built, its registry gate passed (every row of
 > its 26 documents proven or deferred), RFC 8448's five traces reproduced where they still hold,
 > and BoringSSL's TLS test runner (BoGo) and tlsfuzzer (about 20,000 probes) passing every
-> TLS 1.3 case they run; the rest of its proof (interop, fuzzing, benchmarks) is next, then
-> TLS 1.2 and certificates (M3)
+> TLS 1.3 case they run; interop passes with curl, OpenSSL, GnuTLS, BoringSSL (ECH included),
+> rustls, nginx, h2o, Chromium and Firefox (117 cases); the rest of its proof (a fuzzing
+> campaign, benchmarks) is next, then TLS 1.2 and certificates (M3)
 > ([docs/DESIGN.md](docs/DESIGN.md) section 7). What works today, on Linux x64:
 > - **a server** (`httpasm_server_*`): HTTP/1.1 and HTTP/2 (h2c with prior knowledge) on one
 >   port, one worker per core on epoll, or on its own io_uring when asked
