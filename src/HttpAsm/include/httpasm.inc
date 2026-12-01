@@ -237,6 +237,8 @@ extern httpasm_crl_read             ; int (httpasm_crl *crl, der, length): 0, -1
 extern httpasm_crl_cursor_init      ; void (httpasm_crl_cursor *cursor, const httpasm_crl *crl)
 extern httpasm_crl_next             ; int (cursor, httpasm_crl_entry *entry): 1 an entry, 0 the end, -1 no entry
 extern httpasm_crl_extensions       ; int (httpasm_x509_crl_extensions *x, const httpasm_crl *crl): 0, -1 a rule broken
+extern httpasm_signature_verify     ; int (key, algorithm, algorithm_length, data, length, signature, signature_length): 0, -1, -4 unsupported (M3 step 6a)
+extern httpasm_certificate_verify   ; int (const httpasm_certificate *c, const httpasm_public_key *issuer): 0, -1, -4 unsupported
 extern httpasm_pkcs12_kdf           ; int (hash, id, password, password_length, salt, salt_length, iterations, out, length): 0, -1 (M3 step 5, RFC 7292 App. B)
 extern httpasm_pbkdf1_sha1          ; int (password, password_length, salt[8], iterations, out[16]): 0, -1 (RFC 8018 5.1, PBES1)
 extern httpasm_pkcs12_password      ; int64_t (out, capacity, utf8, length): the BMPString password's octets, -1 (RFC 7292 B.1)

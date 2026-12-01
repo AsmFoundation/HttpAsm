@@ -1506,6 +1506,28 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_crl_extensions")]
     internal static partial int CrlExtensions(X509CrlExtensions* extensions, Crl* crl);
 
+    /// <summary>int httpasm_signature_verify(key, algorithm, algorithm_length, data, length, signature,
+    /// signature_length) (M3 step 6a): a signature under an X.509 AlgorithmIdentifier.</summary>
+    /// <param name="key">The signer's public key (httpasm_public_key_read's).</param>
+    /// <param name="algorithm">The AlgorithmIdentifier's whole DER.</param>
+    /// <param name="algorithmLength">Its octets: one element exactly.</param>
+    /// <param name="data">The octets signed.</param>
+    /// <param name="length">Their count.</param>
+    /// <param name="signature">The BIT STRING's octets after its unused-bits octet.</param>
+    /// <param name="signatureLength">Their count.</param>
+    /// <returns>0 valid; -1 not (or malformed, or a key of another kind); -4 an algorithm not verified (SHA-1 ...).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_signature_verify")]
+    internal static partial int SignatureVerify(PublicKey* key, byte* algorithm, nuint algorithmLength, byte* data, nuint length,
+        byte* signature, nuint signatureLength);
+
+    /// <summary>int httpasm_certificate_verify(const httpasm_certificate *c, const httpasm_public_key *issuer) (M3
+    /// step 6a): a certificate's signature by its issuer's key.</summary>
+    /// <param name="certificate">The certificate read.</param>
+    /// <param name="issuer">The issuer's public key.</param>
+    /// <returns>0, -1 (an unsigned certificate among them), -4 an algorithm not verified.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_certificate_verify")]
+    internal static partial int CertificateVerify(Certificate* certificate, PublicKey* issuer);
+
     /// <summary>int httpasm_pkcs12_load(p12, key, pfx, length, password, password_length) (M3 step 5): a PKCS #12
     /// file opened - its MAC verified, its contents decrypted, the first key prepared, the certificates listed with
     /// the key's chain first.</summary>

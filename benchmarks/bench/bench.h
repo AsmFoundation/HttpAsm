@@ -147,7 +147,8 @@
     X(httpasm_crl_next)             \
     X(httpasm_pkcs12_load)          \
     X(httpasm_pkcs12_kdf)           \
-    X(httpasm_private_key_load_encrypted)
+    X(httpasm_private_key_load_encrypted) \
+    X(httpasm_certificate_verify)
 
 #define BENCH_API_FIELD(name) __typeof__(&name) name;
 
@@ -366,6 +367,10 @@ void bench_pkcs12_kdf(const bench_build *b, const bench_case *c, long calls);
 /* bench_private_key_load_encrypted (M3 step 5): the case's encrypted PEM key decrypted ("K8 pass")
  * and loaded, `calls` times. */
 void bench_private_key_load_encrypted(const bench_build *b, const bench_case *c, long calls);
+
+/* bench_certificate_verify (M3 step 6a): the case's self-signed certificate (DER) read and its key
+ * read once, then httpasm_certificate_verify under that key `calls` times (suite_rivals.c). */
+void bench_certificate_verify(const bench_build *b, const bench_case *c, long calls);
 
 /* bench_hkdf_expand: httpasm_hkdf_sha256_expand of the case's length (its data is the info),
  * from a fixed 32-octet PRK, `calls` times: TLS 1.3's key schedule is made of such calls

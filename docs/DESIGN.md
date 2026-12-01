@@ -3848,7 +3848,72 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
       loops refused), RFC 9525's service identity (DNS-IDs with its wildcard rule, IP-IDs; no
       CN), and the trust store (PEM bundles, the system's: /etc/ssl/certs and its kin). The
       engines validate when the caller asks (a configuration's trust store): the caller's
-      decision of M2 becomes the library's.
+      decision of M2 becomes the library's. In seven parts, each committed behind its gates:
+      6a the signatures, 6b the trust store, 6c path validation, 6d path building, 6e service
+      identity, 6f the engines validating (with their alerts), 6g x509-limbo and the differential
+      against OpenSSL's `verify`.
+      - **6a: signatures** (done 2026-12-01). `asn1/certsig.asm`: `httpasm_signature_verify` (any
+        structure signed under an X.509 AlgorithmIdentifier - a certificate, a CRL, step 7's OCSP
+        responses - by a key `httpasm_public_key_read` prepared) and `httpasm_certificate_verify`
+        (a certificate's signatureAlgorithm over its tbsCertificate; an RFC 9925 unsigned
+        certificate answers -1: never in a path). ECDSA under any curve with any SHA-2 hash (X.509
+        pairs them freely: a P-384 CA signing with SHA-256 verifies), parameters absent (RFC 5758
+        3.2), the ECDSA-Sig-Value read strictly in DER into r || s; PKCS #1 v1.5 under SHA-256,
+        -384 and -512 with NULL or absent parameters (RFC 4055 5: both accepted), its DigestInfo
+        compared whole, under an rsaEncryption key only (an id-RSASSA-PSS key signs PSS alone,
+        4055 1.2); RSASSA-PSS with its parameters required and read whole in DER - each field at
+        most once and in order, every default recognized written out or left out, SHA-256/384/512
+        with MGF1 over the same hash, any salt the modulus holds, trailerField 1 - and an
+        id-RSASSA-PSS key's parameters binding the signature's (RFC 9846 4.3.3: the identical hash
+        and salt length; a key without parameters takes any); Ed25519 and Ed448 (parameters
+        absent: RFC 8410 6). SHA-1 in any role (sha1WithRSAEncryption, ecdsa-with-SHA1, PSS's
+        defaults), MD2, MD5, SHA-224, the SHA-512 truncations, SHA-3's, DSA, MGF1 over another
+        hash and every unknown identifier answer -4, "not verified", apart from -1's "invalid":
+        RFC 9155 and RFC 9846 4.2.3 retire SHA-1 signatures, and a chosen-prefix collision forges
+        a certificate's (RFC 4055 3's MUST that a PSS validator take SHA-1 is the one row this
+        departs from: `specs/deferred-m2.tsv` records it as a design choice). Signatures and keys
+        are public: no constant-time requirement, and none of the code holds a secret.
+      - `CertificateVerifyTests` (8 tests, one a theory over 16 Wycheproof files): what .NET signs
+        (ECDSA on P-256, P-384 and P-521 under each SHA-2 hash, PKCS #1 and PSS under each)
+        verified under the issuer's key, refused under another and with one bit of the TBS or the
+        signature changed; 15 certificates OpenSSL 3 signed (`data/certsig/make-openssl.sh`: the
+        curves with their own hashes and crossed ones, RSA of 2,048 to 4,096 bits, PSS with salts
+        of 0, 32 and 64 octets and under an RSA-PSS key, Ed25519, Ed448, and a SHA-1 one that
+        answers -4); the library's own EdDSA signatures; Wycheproof's 5,038 ECDSA, PKCS #1 and PSS
+        tests read through AlgorithmIdentifiers (rsa_pss_misc's SHA-1, SHA-224 and mixed pairings
+        answer -4, valid ones included); every PSS parameter set (salts from 0 to the longest the
+        modulus holds, defaults written out, hashes without NULL, keys with and without
+        parameters); 22 algorithms refused as not verified and 49 rule breaks refused one by one
+        (parameters an algorithm forbids or lacks, BER, PSS fields out of order, twice, malformed
+        or followed by more, a negative or nine-octet salt, trailerFields 0, 2 and 256, keys of
+        another kind, ECDSA-Sig-Values that are not DER); two structure-aware sweeps
+        (`DerMutations`: 458 mutants of an ECDSA signature and of a PSS AlgorithmIdentifier - no
+        mutant verifies unless .NET's reader reads it as the same parameters); and the machine's
+        trust store, every self-signed root verifying under its own key (117) or naming SHA-1 (3).
+        40 rows of RFC 8017, 4055, 8410, 9155, 9846 and 9925 proven; the 11 rules of
+        `deferred-m2.tsv` they settle left it (75 rules still defer to M3), and RFC 4055 3's CA
+        issuance rules became the caller's (the library issues no certificates).
+      - Mutation testing (`certsig.asm`, each check removed or inverted): 17 mutations, all
+        caught - one, the PSS key's hash compare, only after a case was added in which a
+        signature's salt matches the key's and its hash does not (the salt compare had masked it).
+      - `tests/fuzz/certsig.c`: a SubjectPublicKeyInfo, an AlgorithmIdentifier, a signature and
+        the signed octets cut from the input, each before a guard page, at every tier (every
+        tier's answer the same, and only 0, -1 or -4), and `httpasm_certificate_verify` on the
+        signed octets when they read as a certificate; 79 seeds (`WritesTheFuzzersSeeds`: each
+        algorithm's valid signatures and their refusals); 7.4 million inputs in 30 minutes, no
+        finding, 321 kept as the corpus.
+      - The coverage gate: every block, and every branch edge but one - a PSS hash numbered past
+        SHA-512, which the hash recognizer never answers (listed unreachable: the compare keeps
+        the range closed for a recognizer that grows, since the digest routine would take an
+        unknown code for SHA-256's).
+      - Against OpenSSL (`rivals/certificate_verify/*`, 41 rounds; its `X509_verify` on the
+        `d2i_X509` object under `X509_get0_pubkey`'s key, ours on a read certificate and key,
+        both hashing the TBS each call): ECDSA P-256 57.5 us (1.54x OpenSSL 3.5.9, 1.72x 3.0.13),
+        P-384 231 us (3.50x, 3.32x), P-521 315 us (5.92x, 2.16x), RSA-2048 PKCS #1 17.1 us
+        (1.42x, 2.02x), RSA-4096 74.9 us (1.20x, 1.38x), RSA-2048 PSS 28.6 us (1.46x, 1.92x),
+        Ed25519 44.9 us (2.67x, 2.99x), Ed448 188 us (1.27x, 1.37x). The best tier's lead over v1
+        (paired): RSA's 2.3-2.4x (v3's Montgomery loops, mulx on two carry chains), P-521's 1.8x,
+        P-384's 1.3x, Ed25519's 1.1x; P-256 and Ed448 within the noise of v1.
    7. **Revocation.** OCSP (RFC 6960: the response read and verified - the responder's
       authority, CA or delegated, its freshness, a nonce: RFC 9654; RFC 9919's profile), stapled
       or fetched; CRLs, supplied or fetched (their scope, freshness, delta CRLs; RFC 10007's

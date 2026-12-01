@@ -228,6 +228,32 @@ LIB_B=/path/to/before ROUNDS=5 benchmarks/tls.sh 10   # the A/B: the tree agains
 
 ## Results
 
+**2026-12-01: certificate signatures (M3 step 6a).** `rivals/certificate_verify/*` (new), 41
+rounds: a certificate's signature verified under its issuer's key - the committed self-signed
+fixtures OpenSSL wrote (tests/HttpAsm.Tests/data/certsig, `BENCH_CERTSIG_DIR`), each under its own
+key. The certificate and key are read once a batch; each call reads the AlgorithmIdentifier,
+hashes the TBS and verifies. OpenSSL: `X509_verify` on the X509 `d2i_X509` made, under the key
+`X509_get0_pubkey` returns. Ours: `httpasm_certificate_verify`.
+
+| Case | ours (best) | v1 | OpenSSL 3.5.9 | OpenSSL 3.0.13 | |
+|---|---:|---:|---:|---:|---|
+| ECDSA P-256, SHA-256 | 57.5 us | 58.5 us | 89.6 us | 121 us | 1.54x 3.5.9, 1.72x 3.0.13 |
+| ECDSA P-384, SHA-384 | 231 us | 322 us | 831 us | 901 us | 3.50x, 3.32x |
+| ECDSA P-521, SHA-512 | 315 us | 575 us | 2.06 ms | 791 us | 5.92x, 2.16x |
+| RSA-2048 PKCS #1, SHA-256 | 17.1 us | 40.5 us | 24.3 us | 35.7 us | 1.42x, 2.02x |
+| RSA-4096 PKCS #1, SHA-512 | 74.9 us | 198 us | 98.1 us | 125 us | 1.20x, 1.38x |
+| RSA-2048 PSS, SHA-256 | 28.6 us | 64.0 us | 40.3 us | 47.7 us | 1.46x, 1.92x |
+| Ed25519 | 44.9 us | 48.4 us | 118 us | 135 us | 2.67x, 2.99x |
+| Ed448 | 188 us | 178 us | 274 us | 278 us | 1.27x, 1.37x |
+
+Ours and v1 are the 3.5.9 run's medians; each ratio is its own run's paired one (between the two
+runs ours moved by up to a quarter - RSA-4096 75 and 95 us, P-384 231 and 274 us - with the
+machine's load, which the paired rounds cancel). The best tier's lead over v1 (paired) is RSA's
+2.3-2.4x (v3's Montgomery loops: mulx on two carry chains), P-521's 1.8x and P-384's 1.3x; P-256
+and Ed448 are within the noise of v1. OpenSSL 3.5.9's P-521 took 2.6x the time of 3.0.13's here
+(two builds: Ubuntu's 3.0.13, bench.sh's own 3.5.9). PSS's samples spread wider than PKCS #1's on
+both sides (ours fastest 17.3 us, median 28.6 us; OpenSSL's 27.8 and 40.3 us).
+
 **2026-12-01: PKCS #12 files and encrypted keys (M3 step 5).** `rivals/pkcs12_load/*`,
 `rivals/pkcs12_kdf/*` and `rivals/private_key_load_encrypted/*` (new), 41 rounds: a .pfx from its
 octets to its key and certificates - the committed fixtures of each era's writer

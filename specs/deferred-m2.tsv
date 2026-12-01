@@ -83,8 +83,6 @@ RFC8017-A.1.2-p4#2			option	multi-prime RSA keys (version 1) are refused (KeyTes
 RFC8017-A.1.2-p14#*			option	multi-prime RSA keys are refused: a two-prime key has no otherPrimeInfos to read, and elements after its coefficient are refused as trailing
 RFC8017-C-p45#2			option	multi-prime RSA keys are refused (version 1)
 RFC8017-A.2.4-*			M3	RSASSA-PKCS1-v1_5 in signature AlgorithmIdentifiers is read by M3's certificate validation; a TLS 1.3 handshake names its schemes by code point, not OID
-RFC8017-C-p14#*			M3	id-RSASSA-PSS in signature AlgorithmIdentifiers comes with M3's certificate validation; a key's may omit its parameters (RFC 4055 3.1), which the loader takes (KeyTests.LoadsPssKeysAndTheirParameters)
-RFC8017-C-p15#*			M3	the hash OIDs' NULL parameters in signature AlgorithmIdentifiers come with M3's certificate validation
 RFC8017-C-p11#1			design	the loader takes rsaEncryption keys with NULL or absent parameters (writers that leave them out exist), and writes no AlgorithmIdentifier: the DER writer is M3's
 RFC8017-C-p21			spec	the ASN.1 information object class's definition
 RFC8017-C-p29#1			spec	addressed to writers of hash AlgorithmIdentifiers; the library writes none (M3's DER writer will omit them)
@@ -100,8 +98,8 @@ RFC4055-2.1-p6			spec	the identifiers' definitions with their NULL parameter, as
 RFC4055-2.2-p4#2			design	TLS 1.3 signs with PSS over SHA-256/384/512 only (RFC 9846 4.3.3), so the loader binds a PSS key to one of those, MGF1 over the same hash: SHA-1 and SHA-224 are refused (KeyTests.LoadsPssKeysAndTheirParameters)
 RFC4055-2.2-p4#3			design	SHA-1 is refused in PSS parameters: TLS 1.3 never signs with it (RFC 9846 4.3.3, 4.5.2)
 RFC4055-2.2-p4#4			design	of the other hashes SHA-256, SHA-384 and SHA-512 are taken (TLS 1.3's), SHA-224 is not
-RFC4055-3-p*			M3	CAs' issuance and the validation of PSS-signed certificates and CRLs come with M3
-RFC4055-3.1-p1#2			M3	signature values' AlgorithmIdentifiers are read by M3's certificate validation
+RFC4055-3-p4#1			design	SHA-1 is not verified in any role, a PSS signature's included (httpasm_signature_verify answers -4: CertificateVerifyTests.RefusesWhatItDoesNotVerify): RFC 9155 retires SHA-1 signatures and RFC 9846 4.2.3 leaves them to legacy certificates, and a chosen-prefix collision forges a certificate's
+RFC4055-3-p*			app	CAs' rules for issuing PSS-signed certificates and CRLs (the parameters they publish and sign under): the library issues neither; it validates them (a PSS signatureAlgorithm without parameters refused, 3.1-p1#2; a key's parameters bound, 3.3-p4; M3 step 6a)
 RFC4055-3.1-p2			app	the parameters a key signs under are the key's (and its caller's): the library signs with the hash its PSS parameters bind
 RFC4055-3.1-p7#1			design	the loader binds a PSS key to SHA-256/384/512 (an absent hashAlgorithm means SHA-1, which TLS 1.3 never signs with: refused)
 RFC4055-3.1-p7#2			design	SHA-1 is refused for PSS: TLS 1.3 never signs with it (RFC 9846 4.3.3)
@@ -111,16 +109,11 @@ RFC4055-3.1-p9#3			design	MGF1 over SHA-1 is refused with the rest of SHA-1 (TLS
 RFC4055-3.1-p9#4			design	MGF1 over SHA-256/384/512 is taken, the same hash as the signature's
 RFC4055-3.1-p9#5			M3	the library generates no PSS AlgorithmIdentifier until M3's DER writer
 RFC4055-3.1-p14#2			M3	the library generates no PSS AlgorithmIdentifier until M3's DER writer
-RFC4055-3.2-*			M3	signature values in certificates' BIT STRINGs come with M3's certificate validation
-RFC4055-3.3-*			M3	matching a signature's PSS parameters against its key's comes with M3's certificate validation
 RFC4055-4-*			option	RSAES-OAEP is not implemented: TLS 1.3 never encrypts with RSA
 RFC4055-4.1-*			option	RSAES-OAEP is not implemented
-RFC4055-5-p5			M3	signature AlgorithmIdentifiers of PKCS #1 v1.5 come with M3's certificate validation
-RFC4055-5-p14#1			M3	written by M3's DER writer; read, both forms are taken (5-p14#2)
 RFC4055-6-p8#1			design	the loader takes rsaEncryption keys with NULL or absent parameters (writers that leave them out exist); the library writes none until M3's DER writer
 RFC4055-6-p10			option	RSAES-OAEP is not implemented
 RFC4055-6-p12			option	RSAES-OAEP's label is not implemented
-RFC4055-6-p18#*			M3	the hash OIDs' parameters in signature AlgorithmIdentifiers come with M3's certificate validation
 RFC4055-6-p22#*			M3	PKCS #1 v1.5 signature OIDs in certificates come with M3's certificate validation
 # ---- X.690 (the BER and DER reader, proven by Asn1Tests; the writer, M3 step 3, by DerWriterTests)
 X690-10.3			design	no type the library reads is a SET (X.509, PKCS #8, SEC 1 and RFC 8410 use SEQUENCE and SET OF): SET OF's DER order (11.6) is checked and proven (Asn1Tests.ChecksSetOfOrder, CertificateTests' unsorted RDN)
@@ -143,7 +136,6 @@ RFC5480-4-p7			design	TLS 1.3's signature schemes pair each curve with the table
 RFC5480-A-p32#*			spec	the module's DomainParameters (Diffie-Hellman's, X9.42) belong to no key the library reads
 # ---- RFC 8410 (Edwards and Montgomery keys)
 RFC8410-5-*			M3	keyUsage of X25519, X448, Ed25519 and Ed448 certificates is checked by M3's path validation (RFC 5280 6, key usage)
-RFC8410-6-p3			M3	signature AlgorithmIdentifiers (a certificate's signatureAlgorithm) are checked with M3's certificate signature validation; TLS 1.3's CertificateVerify names schemes, not AlgorithmIdentifiers
 RFC8410-8-p1			design	the library names the algorithms as RFC 8410 does: Ed25519, Ed448, X25519, X448 (httpasm.h: HTTPASM_KEY_ED25519, HTTPASM_KEY_ED448, HTTPASM_TLS_GROUP_X25519, HTTPASM_TLS_GROUP_X448, the X25519 and X448 functions)
 # ---- RFC 7468 (PEM): M2 reads PEM (CERTIFICATE blocks, the private key labels, PUBLIC KEY); M3 step 3 writes it (PemWriterTests)
 RFC7468-2-p4#2			option	the readers take a block by its label alone and never reinterpret its contents as another label's: a key whose PEM label names another format than its block holds is refused (KeyTests.RefusesWhatItCannotUse)
@@ -250,8 +242,6 @@ RFC9846-4.3.2-4#3			design	a cookie lives in its connection's state alone (TlsCl
 RFC9846-4.3.2-5			option	the server keeps its state across a HelloRetryRequest (no stateless mode); the change_cipher_spec records there are dropped all the same (E.4: TlsServerTests.ReproducesRfc8448sCompatibilityMode)
 RFC9846-4.3.3-2#1			M3	signature_algorithms_cert in TLS 1.2 comes with M3
 RFC9846-4.3.3-7.2.1			option	the RSASSA-PKCS1-v1_5 schemes are not listed in signature_algorithms (the 11 schemes: TlsClientTests.SendsItsClientHello); certificate signatures' are M3's validation
-RFC9846-4.3.3-7.10.1#3			M3	PSS parameters in certificate signatures are checked by M3's validation
-RFC9846-4.3.3-7.10.1#4			M3	PSS parameters in certificate signatures are checked by M3's validation
 RFC9846-4.3.3-7.12.1#1			option	the SHA-1 schemes are never listed
 RFC9846-4.3.3-7.12.1#3			option	the SHA-1 schemes are never listed
 RFC9846-4.3.3-7.12.1#4			app	the chain a server sends is its operator's configuration; choosing among chains (and avoiding SHA-1 signed ones) comes with M3's certificate selection

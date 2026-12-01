@@ -294,6 +294,27 @@ fetch wycheproof/ecdsa_secp521r1_sha512_p1363_test.json "$wycheproof/ecdsa_secp5
 #   of R and A, truncated and padded signatures, Tink's overflow cases, and the small- and
 #   mixed-order public keys whose signatures either policy may take ("acceptable").
 fetch wycheproof/ed25519_test.json "$wycheproof/ed25519_test.json" ea80ffebac085e21cb9d3e903e7fa2b448d96702da5b31f061d0b83b430b74b3
+#   Signatures under X.509 AlgorithmIdentifiers (CertificateVerifyTests, M3 step 6a): ECDSA in DER's
+#   ECDSA-Sig-Value - BER's long lengths, extra zeros, wrong tags, r and s out of range and cut, a
+#   curve with a longer or shorter hash than its own (P-256 with SHA-512, P-384 with SHA-256) - and
+#   RSA's PKCS #1 v1.5 (2048, 3072, 4096; DigestInfo variants) and PSS (salt 0 and 32, every hash
+#   and MGF1 pairing at once in rsa_pss_misc: those not of one SHA-2 hash this library refuses, -4).
+fetch wycheproof/ecdsa_secp256r1_sha256_test.json "$wycheproof/ecdsa_secp256r1_sha256_test.json" 182db4f3e230f6f9fa9f800d2a614dede30284b8e8438bbfe1171905402e9332
+fetch wycheproof/ecdsa_secp256r1_sha512_test.json "$wycheproof/ecdsa_secp256r1_sha512_test.json" 8e940baad7c6172c58c8f354b10366d307be43a3cb82a5880cb46686c3e8f858
+fetch wycheproof/ecdsa_secp384r1_sha256_test.json "$wycheproof/ecdsa_secp384r1_sha256_test.json" 660c948e5433279ecdf966e8a1386b69ecec618efc1ff00269e85aa9dc84f0a6
+fetch wycheproof/ecdsa_secp384r1_sha384_test.json "$wycheproof/ecdsa_secp384r1_sha384_test.json" 8a5b3ae1760975143414811f13588c24d951d9d8c904195087ba327591dfe9cc
+fetch wycheproof/ecdsa_secp384r1_sha512_test.json "$wycheproof/ecdsa_secp384r1_sha512_test.json" f44bae32e419fc75c5b5af751cff4e35145cfbcc24944e378d5f30889d310513
+fetch wycheproof/ecdsa_secp521r1_sha512_test.json "$wycheproof/ecdsa_secp521r1_sha512_test.json" 0fa3bb09a2319242253028b53d555fb8ec2081d891271321205cdaeabb3eef3e
+fetch wycheproof/rsa_signature_2048_sha256_test.json "$wycheproof/rsa_signature_2048_sha256_test.json" 94a917b01ff50fb874cfc05bf29b4af44868d944a6558201cf18380da93fb393
+fetch wycheproof/rsa_signature_2048_sha384_test.json "$wycheproof/rsa_signature_2048_sha384_test.json" c571c105d261c0ff588a2888a529f152563fb3b77894b7620d4e4f8f934f2c1d
+fetch wycheproof/rsa_signature_2048_sha512_test.json "$wycheproof/rsa_signature_2048_sha512_test.json" 16ea24b039905d054bdb6004f5fd179374e150b7b6d73a7ba654b6d00eab12ef
+fetch wycheproof/rsa_signature_3072_sha256_test.json "$wycheproof/rsa_signature_3072_sha256_test.json" 0f5f18cabfaad3e2792e82f7e9882f8999049b456714de924b8a5e202f61ca43
+fetch wycheproof/rsa_signature_4096_sha512_test.json "$wycheproof/rsa_signature_4096_sha512_test.json" 9d6e67b1eb0d7040db411835238efd20e9302399a258bdff82de3f38e0f2855a
+fetch wycheproof/rsa_pss_2048_sha256_mgf1_0_test.json "$wycheproof/rsa_pss_2048_sha256_mgf1_0_test.json" b22a8d9a2e7e47f681d0ff1d1a55455daaf325d989c64ad005f848bd50b9b4c0
+fetch wycheproof/rsa_pss_2048_sha256_mgf1_32_test.json "$wycheproof/rsa_pss_2048_sha256_mgf1_32_test.json" 7f6efafc160f4816b96cbf1c12188a31051d7e3f001e27505d9edb5f2a0e325c
+fetch wycheproof/rsa_pss_3072_sha256_mgf1_32_test.json "$wycheproof/rsa_pss_3072_sha256_mgf1_32_test.json" cca48433e6d1accb57f65b3396c4f4dd93c776467101c3f0948e74c283fd4749
+fetch wycheproof/rsa_pss_4096_sha512_mgf1_32_test.json "$wycheproof/rsa_pss_4096_sha512_mgf1_32_test.json" af1e1c1c593edf91be3e9880927231d57f9df082f2d8caec2a61d9874ade101f
+fetch wycheproof/rsa_pss_misc_test.json "$wycheproof/rsa_pss_misc_test.json" 1fac515f67fea8ccbf44ea08fde2de00cd76169f774a54ce2994c9963c31e84f
 #   ML-KEM (MlKemTests), at 512, 768 and 1024: key generation from seeds (FIPS 203's), encapsulation
 #   (CCTV's modulus-overflow keys among them), decapsulation from seeds (CCTV's strcmp case, the
 #   implicit-rejection and malleable-ciphertext cases, wrong lengths) and from expanded keys

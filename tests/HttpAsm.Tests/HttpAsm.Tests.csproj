@@ -77,6 +77,9 @@
     <!-- The PKCS #12 and PKCS #8 files OpenSSL, Windows and Java wrote (data/pkcs12/make-*: run
          once, committed), which Pkcs12Tests open. -->
     <None Include="data/pkcs12/*.p12;data/pkcs12/*.pfx;data/pkcs12/*.crt;data/pkcs12/*.pem;data/pkcs12/*.der" CopyToOutputDirectory="PreserveNewest" />
+    <!-- The certificates OpenSSL signs under every algorithm the verifier takes (data/certsig/
+         make-openssl.sh: run once, committed), which CertificateVerifyTests verify (M3 step 6a). -->
+    <None Include="data/certsig/*.crt" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>

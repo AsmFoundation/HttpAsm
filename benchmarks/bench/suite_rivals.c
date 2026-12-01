@@ -4619,6 +4619,153 @@ static void p12_add(void)
             bench_private_key_load_encrypted, openssl ? p12_key_rivals : NULL, openssl ? 1 : 0);
 }
 
+/* ---- certificate signatures (M3 step 6a): a certificate's signature verified by its issuer's key -
+ * the committed fixtures (tests/HttpAsm.Tests/data/certsig, OpenSSL's self-signed certificates:
+ * BENCH_CERTSIG_DIR, which bench.sh points there), each under its own key. Read once per batch
+ * (the certificate and its key, a few microseconds over thousands of calls), then only the
+ * verification timed. Ours: httpasm_certificate_verify (the AlgorithmIdentifier read, the TBS
+ * hashed, the signature decoded and verified); OpenSSL: X509_verify on the X509 d2i_X509 made and
+ * the EVP_PKEY X509_get0_pubkey returns (its cached TBS encoding hashed: the same work). */
+
+enum { CS_CASES = 8 };
+
+static const char *const cs_files[CS_CASES] = {
+    "p256-sha256.crt", "p384-sha384.crt", "p521-sha512.crt", "rsa2048-sha256.crt",
+    "rsa4096-sha512.crt", "rsa2048-pss-sha256.crt", "ed25519.crt", "ed448.crt",
+};
+static const char *const cs_labels[CS_CASES] = {
+    "ECDSA P-256, SHA-256", "ECDSA P-384, SHA-384", "ECDSA P-521, SHA-512", "RSA-2048 PKCS #1, SHA-256",
+    "RSA-4096 PKCS #1, SHA-512", "RSA-2048 PSS, SHA-256", "Ed25519", "Ed448",
+};
+static uint8_t *cs_data[CS_CASES];
+static size_t cs_lengths[CS_CASES];
+
+/* cs_read: a fixture's PEM certificate from BENCH_CERTSIG_DIR as DER in a fresh buffer (*out).
+ * Returns its octets, or 0 when the directory is unset or the file cannot be read or decoded. */
+static size_t cs_read(const char *name, uint8_t **out)
+{
+    const char *dir = getenv("BENCH_CERTSIG_DIR");
+    if (dir == NULL)
+        return 0;
+    char path[1024];
+    snprintf(path, sizeof path, "%s/%s", dir, name);
+    FILE *f = fopen(path, "rb");
+    if (f == NULL)
+        return 0;
+    static char text[32768];
+    size_t n = fread(text, 1, sizeof text - 1, f);
+    fclose(f);
+    text[n] = 0;
+    const char *begin = strstr(text, "-----BEGIN CERTIFICATE-----"), *end = strstr(text, "-----END CERTIFICATE-----");
+    if (begin == NULL || end == NULL)
+        return 0;
+    /* base64 between the boundaries (RFC 7468: whitespace skipped, padding ends it) */
+    uint8_t *der = malloc(n);
+    size_t o = 0;
+    uint32_t bits = 0;
+    int count = 0;
+    for (const char *p = begin + 27; p < end && der != NULL; p++) {
+        int v = *p >= 'A' && *p <= 'Z' ? *p - 'A' : *p >= 'a' && *p <= 'z' ? *p - 'a' + 26
+              : *p >= '0' && *p <= '9' ? *p - '0' + 52 : *p == '+' ? 62 : *p == '/' ? 63 : -1;
+        if (v < 0)
+            continue;
+        bits = bits << 6 | (uint32_t)v;
+        if (++count == 4) {
+            der[o++] = (uint8_t)(bits >> 16);
+            der[o++] = (uint8_t)(bits >> 8);
+            der[o++] = (uint8_t)bits;
+            bits = 0;
+            count = 0;
+        }
+    }
+    if (der != NULL && count == 3) {                    /* one '=': two octets */
+        der[o++] = (uint8_t)(bits >> 10);
+        der[o++] = (uint8_t)(bits >> 2);
+    } else if (der != NULL && count == 2) {             /* two: one octet */
+        der[o++] = (uint8_t)(bits >> 4);
+    }
+    *out = der;
+    return der != NULL ? o : 0;
+}
+
+/* bench_certificate_verify: see bench.h. A certificate that does not read, or does not verify
+ * under its own key, aborts the run (the row would time a refusal). */
+void bench_certificate_verify(const bench_build *b, const bench_case *c, long calls)
+{
+    httpasm_certificate certificate;
+    static httpasm_public_key key;                      /* (2,248 octets: off the stack) */
+    if (b->api.httpasm_certificate_read(&certificate, c->data, c->length) != 0
+        || b->api.httpasm_public_key_read(&key, certificate.spki, certificate.spki_length) <= 0) {
+        fprintf(stderr, "bench: rivals: certificate signature case \"%s\" does not read in this build\n", c->input);
+        abort();
+    }
+    int failed = 0;
+    for (long i = 0; i < calls; i++)
+        failed |= b->api.httpasm_certificate_verify(&certificate, &key);
+    if (failed) {
+        fprintf(stderr, "bench: rivals: certificate signature case \"%s\" does not verify in this build\n", c->input);
+        abort();
+    }
+    bench_sink = (size_t)calls;
+}
+
+typedef void *(*openssl_get0_pubkey_fn)(const void *x);
+typedef int (*openssl_x509_verify_fn)(void *x, void *pkey);
+static openssl_get0_pubkey_fn openssl_x509_get0_pubkey;
+static openssl_x509_verify_fn openssl_x509_verify;
+
+/* openssl_load_certsig: d2i_X509 and X509_free (openssl_load_certificates'), X509_get0_pubkey and
+ * X509_verify. Returns 0, or -1 (the cases then run without OpenSSL). */
+static int openssl_load_certsig(void)
+{
+    if (openssl_load_certificates() != 0)
+        return -1;
+    void *crypto = dlopen("libcrypto.so.3", RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD);
+    openssl_x509_get0_pubkey = crypto ? (openssl_get0_pubkey_fn)dlsym(crypto, "X509_get0_pubkey") : NULL;
+    openssl_x509_verify = crypto ? (openssl_x509_verify_fn)dlsym(crypto, "X509_verify") : NULL;
+    if (openssl_x509_get0_pubkey == NULL || openssl_x509_verify == NULL) {
+        fprintf(stderr, "bench: rivals: libcrypto.so.3 lacks X509_get0_pubkey or X509_verify\n");
+        return -1;
+    }
+    return 0;
+}
+
+/* openssl_certificate_verify: OpenSSL's X509_verify of the case's certificate under its own key,
+ * `calls` times (the X509 and its key made once per batch, as ours are read once); a verification
+ * that fails aborts. */
+static void openssl_certificate_verify(const bench_build *b, const bench_case *c, long calls)
+{
+    (void)b;
+    const unsigned char *p = c->data;
+    void *x = openssl_d2i_x509(NULL, &p, (long)c->length);
+    void *pkey = x != NULL ? openssl_x509_get0_pubkey(x) : NULL;
+    int failed = pkey == NULL;
+    for (long i = 0; i < calls && !failed; i++)
+        failed |= openssl_x509_verify(x, pkey) != 1;
+    openssl_x509_free(x);
+    if (failed) {
+        fprintf(stderr, "bench: rivals: OpenSSL does not verify the certificate case \"%s\"\n", c->input);
+        abort();
+    }
+    bench_sink = (size_t)calls;
+}
+
+static bench_rival cs_rivals[] = { { openssl_name, openssl_certificate_verify } };
+
+/* cs_add: the certificate signature cases, OpenSSL beside each. */
+static void cs_add(void)
+{
+    int openssl = openssl_load_certsig() == 0;
+    for (int i = 0; i < CS_CASES; i++) {
+        cs_lengths[i] = cs_read(cs_files[i], &cs_data[i]);
+        if (cs_lengths[i] == 0) {
+            fprintf(stderr, "bench: rivals: certificate signatures: %s not found (BENCH_CERTSIG_DIR): its case is skipped\n", cs_files[i]);
+            continue;
+        }
+        add("certificate_verify", cs_labels[i], cs_data[i], cs_lengths[i], bench_certificate_verify, openssl ? cs_rivals : NULL, openssl ? 1 : 0);
+    }
+}
+
 /* add: registers one rivals case. name, input, data, length: as bench_case's (the octets are the
  * length); run: HttpAsm's batch; rivals, count: the rivals beside it. */
 static void add(const char *name, const char *input, const void *data, size_t length, bench_batch run, const bench_rival *rivals,
@@ -4715,6 +4862,7 @@ void bench_suite_rivals(void)
             add("crl_lookup", cl_labels[i], cl_cases[i], cl_lengths[i], bench_crl_lookup, crls ? cl_rivals : NULL, crls ? 1 : 0);
     }
     p12_add();                              /* M3 step 5: .pfx files, the KDF, an encrypted key */
+    cs_add();                               /* M3 step 6a: a certificate's signature under each algorithm */
     int pbkdf2 = openssl_load_pbkdf2() == 0;
     add("pbkdf2_hmac_sha256", "2048 iterations, 32 octets", sha, 32, bench_pbkdf2_sha256, pbkdf2 ? pbkdf2_sha256_rivals : NULL, pbkdf2 ? 1 : 0);
     add("pbkdf2_hmac_sha1", "2048 iterations, 32 octets", sha, 32, bench_pbkdf2_sha1, pbkdf2 ? pbkdf2_sha1_rivals : NULL, pbkdf2 ? 1 : 0);
