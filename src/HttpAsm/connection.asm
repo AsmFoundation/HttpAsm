@@ -439,8 +439,21 @@ ha_conn_free:
     push    rbx
     mov     rbx, rdi
     call    ha_tls_free                     ; (nothing without one)
+    ; An upstream connection's input past HA_UP_MAP_THRESHOLD is a mapping (upstream.asm's
+    ; input_grow), which munmap frees; every other input is a heap block.
+    test    dword [rbx + conn.flags], C_UPSTREAM
+    jz      .heap_input
+    cmp     dword [rbx + UPX + upx.mapped], 0
+    je      .heap_input
+    mov     rdi, [rbx + conn.rbuf]
+    mov     rsi, [rbx + conn.rcap]
+    mov     eax, 11                         ; SYS_munmap
+    syscall
+    jmp     .input_freed
+.heap_input:
     mov     rdi, [rbx + conn.rbuf]
     call    free wrt ..plt
+.input_freed:
     mov     rdi, [rbx + conn.wbuf]
     call    free wrt ..plt
     mov     rdi, [rbx + conn.fields]

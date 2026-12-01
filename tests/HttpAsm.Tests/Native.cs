@@ -1889,6 +1889,34 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_exchange_respond")]
     internal static partial int ExchangeRespond(nint exchange, ushort status, HttpField* fields, uint count, byte* body, nuint length);
 
+    /// <summary>httpasm_upstream *httpasm_upstream_create(options, int *error) (phase G): an upstream
+    /// shared by every worker of every server that uses it.</summary>
+    /// <param name="options">The members and settings (a zero setting takes its default).</param>
+    /// <param name="error">Receives -EINVAL or -ENOMEM on failure (may be null).</param>
+    /// <returns>The upstream, or 0.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_upstream_create")]
+    internal static partial nint UpstreamCreate(UpstreamOptions* options, int* error);
+
+    /// <summary>void httpasm_upstream_destroy(upstream) (phase G): only after every server that used
+    /// it stopped; 0 does nothing.</summary>
+    /// <param name="upstream">The upstream.</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_upstream_destroy")]
+    internal static partial void UpstreamDestroy(nint upstream);
+
+    /// <summary>int httpasm_exchange_send(exchange, upstream, request, body, length, done, context)
+    /// (phase G): sends the request for this exchange to the upstream and returns at once; done
+    /// runs later on the exchange's own worker.</summary>
+    /// <param name="exchange">The exchange (in its handler, or in a done of its own).</param>
+    /// <param name="upstream">The upstream.</param>
+    /// <param name="request">The request (copied: it may live on the caller's stack).</param>
+    /// <param name="body">The body (copied).</param>
+    /// <param name="length">Its length.</param>
+    /// <param name="done">void (*)(void *context, httpasm_exchange *, const httpasm_client_response *, int error).</param>
+    /// <param name="context">done's first argument.</param>
+    /// <returns>0, -EINVAL, -ECANCELED, -HTTPASM_ERROR_* or -ENOMEM.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_exchange_send")]
+    internal static partial int ExchangeSend(nint exchange, nint upstream, HttpRequest* request, byte* body, nuint length, nint done, nint context);
+
     /// <summary>const httpasm_tls13_connection *httpasm_exchange_tls(const httpasm_exchange
     /// *exchange): HTTPS's state of the exchange's connection, or NULL on cleartext.</summary>
     /// <param name="exchange">The exchange.</param>

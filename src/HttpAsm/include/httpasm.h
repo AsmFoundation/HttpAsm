@@ -3380,9 +3380,10 @@ typedef struct httpasm_upstream_options {
                                            requests wait for one (and fail with -ETIMEDOUT after
                                            response_timeout_ms); default 64 */
     uint64_t max_response;              /* the largest answer read whole, its body's octets: past
-                                           it, done() gets -EMSGSIZE. The input grows by doubling
-                                           (large blocks move with mremap, not copied); default
-                                           64 MiB */
+                                           it, done() gets -EMSGSIZE. The input grows by doubling;
+                                           past 1 MiB it moves once into a mapping of its own,
+                                           which then grows with mremap (no further copy), and is
+                                           given back when the connection idles; default 64 MiB */
     uint64_t reserved;                  /* zero */
 } httpasm_upstream_options;
 

@@ -2401,3 +2401,82 @@ internal static class Asn1
     /// <summary>HTTPASM_ASN1_INDEFINITE: BER's indefinite length.</summary>
     public const uint Indefinite = 1;
 }
+
+/// <summary>httpasm_upstream_member (httpasm.h, phase G): one server an upstream's requests may go
+/// to, 16 octets.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct UpstreamMember
+{
+    /// <summary>IPv4, network byte order.</summary>
+    public uint Address;
+
+    /// <summary>The port, host byte order.</summary>
+    public ushort Port;
+
+    /// <summary>Zero.</summary>
+    public ushort Reserved0;
+
+    /// <summary>httpasm_upstream_member_flags: <see cref="UpstreamAbi.MemberPlain"/> (0), the only kind.</summary>
+    public uint Flags;
+
+    /// <summary>Zero.</summary>
+    public uint Reserved1;
+}
+
+/// <summary>httpasm_upstream_options (httpasm.h, phase G): an upstream's settings, 56 octets; a zero
+/// setting takes its default.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct UpstreamOptions
+{
+    /// <summary>The members (copied by create).</summary>
+    public UpstreamMember* Members;
+
+    /// <summary>1 to 64.</summary>
+    public uint MemberCount;
+
+    /// <summary>httpasm_upstream_policy: <see cref="UpstreamAbi.First"/> or <see cref="UpstreamAbi.RoundRobin"/>.</summary>
+    public uint Policy;
+
+    /// <summary>A dial that takes longer fails, its member resting (default 3000).</summary>
+    public uint ConnectTimeoutMs;
+
+    /// <summary>The head must come, and a body move, within this (default 30000).</summary>
+    public uint ResponseTimeoutMs;
+
+    /// <summary>An idle connection closes after this (default 5000).</summary>
+    public uint KeepaliveMs;
+
+    /// <summary>A member whose dial failed rests this long (default 30000).</summary>
+    public uint FailDurationMs;
+
+    /// <summary>While no member can take a request it is tried again for this long (default 5000).</summary>
+    public uint TryDurationMs;
+
+    /// <summary>Per member and worker, idle ones included (default 64).</summary>
+    public uint MaxConnections;
+
+    /// <summary>The largest answer read whole (default 64 MiB).</summary>
+    public ulong MaxResponse;
+
+    /// <summary>Zero.</summary>
+    public ulong Reserved;
+}
+
+/// <summary>Phase G's constants (httpasm.h, "Upstreams").</summary>
+internal static class UpstreamAbi
+{
+    /// <summary>HTTPASM_UPSTREAM_FIRST: the first member that is not resting.</summary>
+    public const uint First = 0;
+
+    /// <summary>HTTPASM_UPSTREAM_ROUND_ROBIN: each request starts one member further.</summary>
+    public const uint RoundRobin = 1;
+
+    /// <summary>HTTPASM_UPSTREAM_MEMBER_PLAIN: HTTP/1.1 in the clear.</summary>
+    public const uint MemberPlain = 0;
+
+    /// <summary>httpasm_struct_size's index of httpasm_upstream_member.</summary>
+    public const uint MemberStruct = 44;
+
+    /// <summary>httpasm_struct_size's index of httpasm_upstream_options.</summary>
+    public const uint OptionsStruct = 45;
+}

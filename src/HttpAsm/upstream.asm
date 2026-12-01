@@ -16,10 +16,12 @@
 ;     ha_up_event. Under io_uring it only ever has polls (no RECV or SEND): the same
 ;     non-blocking system calls serve both backends here. The generic close, reap and free
 ;     apply to it unchanged; up_close keeps this file's books first.
-;   - Each worker has a pool per upstream it used (worker.pools): idle connections, newest first;
-;     requests waiting for a connection; the connections open to each member. Nothing in a
-;     pool is shared, so nothing takes a lock. The one shared part is each member's rest
-;     (upstream.down_until), plain 8-octet stores and loads.
+;   - Each worker has a pool per upstream it used (worker.pools): each member's idle connections,
+;     newest first; requests waiting for a connection; the connections open to each member. The
+;     policy picks the member first and a connection to it second, so FIRST never uses a
+;     standby's kept connection while the first member is up, and ROUND_ROBIN alternates per
+;     request. Nothing in a pool is shared, so nothing takes a lock. The one shared part is each
+;     member's rest (upstream.down_until), plain 8-octet stores and loads.
 ;   - Every open upstream connection has exactly one timer, on the worker's min-heap
 ;     (worker.uheap, keyed by conn.deadline): the dial, the response's head, a body's next
 ;     octets, or the kept-alive idle close. The deadline list cannot hold them: it stays ordered
@@ -48,6 +50,14 @@ extern ha_method_lookup
 
 SYS_connect         equ 42
 SYS_getsockopt      equ 55
+SYS_mmap            equ 9
+SYS_munmap          equ 11
+SYS_mremap          equ 25
+PROT_READ           equ 1
+PROT_WRITE          equ 2
+MAP_PRIVATE         equ 0x02
+MAP_ANONYMOUS       equ 0x20
+MREMAP_MAYMOVE      equ 1
 SO_ERROR            equ 4
 MSG_PEEK            equ 0x02
 EINPROGRESS         equ 115
@@ -354,7 +364,7 @@ httpasm_exchange_send:
     setnz   al
     mov     [r12 + usend.close], eax
     mov     qword [r12 + usend.next], 0
-    mov     qword [r12 + usend.error], 0    ; (and .pad)
+    mov     qword [r12 + usend.error], 0    ; (and .attempts: its first try)
     mov     rcx, [rbx + exchange.conn]
     mov     r13, [rcx + conn.worker]
     mov     rax, [r13 + worker.now_ms]
@@ -405,9 +415,10 @@ httpasm_exchange_send:
 .end:
 
 ; -----------------------------------------------------------------------------
-; pool_find: the worker's pool for an upstream, made on its first use (with a zeroed count of
-; open connections per member). In: rdi = worker, rsi = upstream. Out: rax = the pool, or 0
-; (no memory). Clobbers the caller-saved registers.
+; pool_find: the worker's pool for an upstream, made on its first use, with its two per-member
+; arrays zeroed: the open connections' counts and the idle lists' heads.
+;   In: rdi = worker, rsi = upstream. Out: rax = the pool, or 0 (no memory).
+;   Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 align 16
 pool_find:
@@ -441,12 +452,20 @@ pool_find:
     test    rax, rax
     jz      .free_pool
     mov     [r13 + upool.open], rax
+    mov     edi, [r12 + upstream.member_count]
+    mov     esi, 8
+    call    calloc wrt ..plt
+    test    rax, rax
+    jz      .free_pool
+    mov     [r13 + upool.idle], rax
     mov     rax, [rbx + worker.pools]
     mov     [r13 + upool.next], rax
     mov     [rbx + worker.pools], r13
     mov     rax, r13
     jmp     .done
 .free_pool:
+    mov     rdi, [r13 + upool.open]         ; (either array may be 0: free takes NULL)
+    call    free wrt ..plt
     mov     rdi, r13
     call    free wrt ..plt
 .none:
@@ -458,10 +477,11 @@ pool_find:
     ret
 
 ; -----------------------------------------------------------------------------
-; up_dispatch: places a request: on an idle connection (newest first, after the blocking client's
-; idle check), else on a new one to the member the policy picks, else it waits - for a
-; connection to free, or the next tick - until its window closes (try_ms while no member can
-; take it, response_ms while every member is at max_conns), then fails.
+; up_dispatch: places a request. The policy picks the member first (member_pick: not resting,
+; with an idle connection or room for one more); then that member's newest idle connection takes
+; it, after the blocking client's idle check, or a new connection is dialled. With no member able
+; to take it, it waits - for a connection to free, or the next tick - until its window closes
+; (try_ms while every member rests, response_ms while every live one is full), then fails.
 ;   In: rdi = pool, rsi = usend (not on any list). Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 align 16
@@ -475,8 +495,28 @@ up_dispatch:
     mov     rbx, rdi                        ; pool
     mov     r12, rsi                        ; usend
     mov     r14, [rbx + upool.worker]
-.idle:
-    mov     r13, [rbx + upool.idle]
+    ; A retry (it was tried and lost a connection) starts nothing new once its window closed: it
+    ; fails with the failure it met, as Caddy stops at lb_try_duration. Its first try always runs.
+    cmp     dword [r12 + usend.attempts], 0
+    je      .pick
+    mov     rax, [r14 + worker.now_ms]
+    sub     rax, [r12 + usend.started]
+    mov     rcx, [rbx + upool.upstream]
+    mov     ecx, [rcx + upstream.try_ms]
+    cmp     rax, rcx
+    jb      .pick
+    mov     rdi, r12
+    mov     esi, [r12 + usend.error]
+    call    up_fail_request
+    jmp     .out
+.pick:
+    mov     rdi, rbx
+    call    member_pick                     ; eax = the member, or -1 with edx = the reason
+    test    eax, eax
+    js      .none
+    mov     r15d, eax
+    mov     rcx, [rbx + upool.idle]
+    mov     r13, [rcx + rax * 8]            ; its newest idle connection
     test    r13, r13
     jz      .new
     mov     rdi, r13
@@ -499,7 +539,7 @@ up_dispatch:
     je      .take                           ; a signal, not the socket: nothing learned
     mov     rdi, r13
     call    up_close
-    jmp     .idle
+    jmp     .pick                           ; the member may have another, or room for a new one
 .take:
     mov     rdi, r13
     mov     rsi, r12
@@ -508,18 +548,13 @@ up_dispatch:
 
 .new:
     mov     rdi, rbx
-    call    member_pick                     ; eax = the member, or -1 with edx = the reason
-    test    eax, eax
-    js      .none
-    mov     r13d, eax
-    mov     rdi, rbx
-    mov     esi, r13d
+    mov     esi, r15d
     mov     rdx, r12
     call    up_open                         ; eax = 0, or -errno with edx = 1: the member's fault
     test    eax, eax
     jz      .out
     test    edx, edx
-    jnz     .new                            ; the member rests now: another one
+    jnz     .pick                           ; the member rests now: another one
     mov     r15d, 1                         ; a local failure (no descriptor, no memory): it waits
     jmp     .wait                           ; for a tick, as when no member can take it
 .none:
@@ -568,11 +603,12 @@ up_dispatch:
     ret
 
 ; -----------------------------------------------------------------------------
-; member_pick: the member a new connection goes to: one not resting (its down_until passed) with
-; fewer than max_conns open on this worker, in the policy's order - FIRST from member 0, ROUND_ROBIN
-; from the upstream's shared counter (lock xadd: every worker advances it).
-;   In: rdi = pool. Out: eax = the member, or -1 with edx = 1 (every member resting) or 2 (none
-;   resting at max_conns: a connection must free). Clobbers rcx, rdx, rsi, r8-r11.
+; member_pick: the member a request goes to: one not resting (its down_until passed) that has an
+; idle connection on this worker or fewer than max_conns open there, in the policy's order -
+; FIRST from member 0, ROUND_ROBIN from the upstream's shared counter (lock xadd: every worker
+; advances it, so requests alternate across the workers too).
+;   In: rdi = pool. Out: eax = the member, or -1 with edx = 1 (every member resting) or 2 (every
+;   one that is not resting is full: a connection must free). Clobbers rcx, rdx, rsi, r8-r11.
 ; -----------------------------------------------------------------------------
 align 16
 member_pick:
@@ -603,6 +639,9 @@ member_pick:
     mov     rdx, [r8 + upstream.down_until]
     cmp     [rdx + rax * 8], r9
     ja      .next                           ; resting
+    mov     rdx, [rdi + upool.idle]
+    cmp     qword [rdx + rax * 8], 0
+    jne     .found                          ; an idle connection waits for it
     mov     rdx, [rdi + upool.open]
     mov     edx, [rdx + rax * 4]
     cmp     edx, [r8 + upstream.max_conns]
@@ -1080,8 +1119,11 @@ up_read:
 ; -----------------------------------------------------------------------------
 ; input_grow: the input is full and the answer not whole: twice the room, no more than the
 ; answer can need - a Content-Length body's message end, else the head, max_response and
-; HA_UP_SLACK (chunk lines, trailers, a head). realloc moves large blocks with mremap, so a
-; growing body is not copied each time (the owner's note on answers past 8 MiB).
+; HA_UP_SLACK (chunk lines, trailers, a head). Up to HA_UP_MAP_THRESHOLD the input is a heap
+; block (realloc); past it, it moves once into a mapping of its own (mmap, the octets held so far
+; copied), which then grows with mremap(MREMAP_MAYMOVE): the kernel moves page tables, not octets,
+; so a large answer is copied at most once however far it grows (the owner's note on answers past
+; 8 MiB). up_complete gives a mapped input back when the connection idles.
 ;   In: rdi = conn. Out: eax = 0, -EMSGSIZE (already at the most an answer may take) or
 ;   -ENOMEM. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
@@ -1109,11 +1151,50 @@ input_grow:
 .capped:
     cmp     r13, r12
     cmova   r13, r12
-    mov     rdi, [rbx + conn.rbuf]
+    cmp     dword [rbx + UPX + upx.mapped], 0
+    jne     .remap
+    cmp     r13, HA_UP_MAP_THRESHOLD
+    jae     .map
+    mov     rdi, [rbx + conn.rbuf]          ; small: a heap block
     mov     rsi, r13
     call    realloc wrt ..plt
     test    rax, rax
     jz      .no_memory
+    jmp     .grown
+.map:
+    ; Into a mapping of its own: the one copy of the octets held so far.
+    xor     edi, edi
+    mov     rsi, r13
+    mov     edx, PROT_READ | PROT_WRITE
+    mov     r10d, MAP_PRIVATE | MAP_ANONYMOUS
+    mov     r8, -1
+    xor     r9d, r9d
+    mov     eax, SYS_mmap
+    syscall
+    cmp     rax, -4095
+    jae     .no_memory                      ; -errno
+    mov     rdi, rax
+    mov     rsi, [rbx + conn.rbuf]
+    mov     rcx, [rbx + conn.rlen]
+    mov     r12, rax                        ; (the limit is not needed any more)
+    rep     movsb
+    mov     rdi, [rbx + conn.rbuf]
+    call    free wrt ..plt
+    mov     rax, r12
+    mov     dword [rbx + UPX + upx.mapped], 1
+    jmp     .grown
+.remap:
+    ; A mapping already: the kernel grows it, moving it (page tables only) if it must.
+    mov     rdi, [rbx + conn.rbuf]
+    mov     rsi, [rbx + conn.rcap]
+    mov     rdx, r13
+    mov     r10d, MREMAP_MAYMOVE
+    xor     r8d, r8d
+    mov     eax, SYS_mremap
+    syscall
+    cmp     rax, -4095
+    jae     .no_memory
+.grown:
     mov     [rbx + conn.rbuf], rax
     mov     [rbx + conn.rcap], r13
     xor     eax, eax
@@ -1124,6 +1205,42 @@ input_grow:
     pop     r13
     pop     r12
     pop     rbx
+    ret
+
+; -----------------------------------------------------------------------------
+; input_shrink: a connection going idle gives a mapped input back (an idle connection must not hold
+; megabytes) for a fresh heap block of HA_BUFFER_INITIAL octets; a heap input stays as it is.
+;   In: rdi = conn (its input empty). Out: eax = 0, or -ENOMEM (the input is gone: the caller
+;   closes the connection, whose free then finds rbuf 0 and nothing mapped). Clobbers the
+;   caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+input_shrink:
+    xor     eax, eax
+    cmp     dword [rdi + UPX + upx.mapped], 0
+    je      .out
+    push    rbx
+    mov     rbx, rdi
+    mov     rdi, [rbx + conn.rbuf]
+    mov     rsi, [rbx + conn.rcap]
+    mov     eax, SYS_munmap
+    syscall
+    mov     dword [rbx + UPX + upx.mapped], 0
+    mov     qword [rbx + conn.rbuf], 0
+    mov     qword [rbx + conn.rcap], 0
+    mov     edi, HA_BUFFER_INITIAL
+    call    malloc wrt ..plt
+    test    rax, rax
+    jz      .no_memory
+    mov     [rbx + conn.rbuf], rax
+    mov     qword [rbx + conn.rcap], HA_BUFFER_INITIAL
+    xor     eax, eax
+    pop     rbx
+    ret
+.no_memory:
+    mov     eax, -ENOMEM
+    pop     rbx
+.out:
     ret
 
 ; -----------------------------------------------------------------------------
@@ -1425,6 +1542,10 @@ up_complete:
     mov     r15, rax
     test    r14d, r14d
     jz      .close
+    mov     rdi, rbx                        ; a mapped input goes back to a small one first
+    call    input_shrink
+    test    eax, eax
+    jnz     .close                          ; no memory for it: the connection is not kept
     mov     qword [rbx + conn.rlen], 0      ; idle: empty, its timer the keep-alive
     mov     qword [rbx + UPX + upx.scan_from], 0
     mov     dword [rbx + UPX + upx.reused], 0
@@ -1577,6 +1698,8 @@ up_fail:
     jz      .out
     test    r13d, r13d
     jz      .give_up
+    inc     dword [r14 + usend.attempts]    ; a retry: up_dispatch judges its window
+    mov     [r14 + usend.error], r12d       ; (the failure it reports if the window closed)
     mov     rdi, r15
     mov     rsi, r14
     call    up_dispatch
@@ -1633,21 +1756,24 @@ up_retire:
     pop     rbx
     jmp     pool_kick
 
-; idle_push: onto its pool's idle list, newest first. In: rdi = conn. Clobbers rax, rcx.
+; idle_push: onto its member's idle list, newest first. In: rdi = conn. Clobbers rax, rcx, rdx.
 align 16
 idle_push:
     mov     rcx, [rdi + UPX + upx.pool]
-    mov     rax, [rcx + upool.idle]
+    mov     rcx, [rcx + upool.idle]
+    mov     edx, [rdi + UPX + upx.member]
+    lea     rcx, [rcx + rdx * 8]            ; its member's head
+    mov     rax, [rcx]
     mov     [rdi + UPX + upx.next_idle], rax
     mov     qword [rdi + UPX + upx.prev_idle], 0
     test    rax, rax
     jz      .first
     mov     [rax + UPX + upx.prev_idle], rdi
 .first:
-    mov     [rcx + upool.idle], rdi
+    mov     [rcx], rdi
     ret
 
-; idle_unlink: off its pool's idle list. In: rdi = conn (on the list). Clobbers rax, rcx, rdx.
+; idle_unlink: off its member's idle list. In: rdi = conn (on the list). Clobbers rax, rcx, rdx.
 align 16
 idle_unlink:
     mov     rax, [rdi + UPX + upx.prev_idle]
@@ -1658,7 +1784,11 @@ idle_unlink:
     jmp     .prev_done
 .head:
     mov     rdx, [rdi + UPX + upx.pool]
-    mov     [rdx + upool.idle], rcx
+    mov     rdx, [rdx + upool.idle]
+    push    rsi
+    mov     esi, [rdi + UPX + upx.member]
+    mov     [rdx + rsi * 8], rcx            ; its member's head moves on
+    pop     rsi
 .prev_done:
     test    rcx, rcx
     jz      .done
@@ -1984,22 +2114,35 @@ ha_up_stop:
     push    rbx
     push    r12
     push    r13
+    push    r14
+    push    r15                             ; five pushes: aligned for the calls
     mov     rbx, rdi
     mov     r12, [rbx + worker.pools]
 .pool:
     test    r12, r12
     jz      .out
+    xor     r14d, r14d                      ; the member
+.member:
+    mov     rax, [r12 + upool.upstream]
+    cmp     r14d, [rax + upstream.member_count]
+    jae     .next
 .idle:
-    mov     r13, [r12 + upool.idle]
+    mov     rax, [r12 + upool.idle]
+    mov     r13, [rax + r14 * 8]
     test    r13, r13
-    jz      .next
+    jz      .next_member
     mov     rdi, r13
-    call    up_close
+    call    up_close                        ; (unlinks it: the head moves on)
     jmp     .idle
+.next_member:
+    inc     r14d
+    jmp     .member
 .next:
     mov     r12, [r12 + upool.next]
     jmp     .pool
 .out:
+    pop     r15
+    pop     r14
     pop     r13
     pop     r12
     pop     rbx
@@ -2065,6 +2208,8 @@ ha_up_free:
     mov     rax, [r12 + upool.next]
     mov     [rbx + worker.pools], rax
     mov     rdi, [r12 + upool.open]
+    call    free wrt ..plt
+    mov     rdi, [r12 + upool.idle]         ; (its lists are empty: their connections closed above)
     call    free wrt ..plt
     mov     rdi, r12
     call    free wrt ..plt

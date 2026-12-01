@@ -634,7 +634,11 @@ struc upool
     .next:              resq 1  ; the worker's list
     .upstream:          resq 1
     .worker:            resq 1  ; the worker it belongs to
-    .idle:              resq 1  ; idle connections, newest first (chained by upx.next_idle)
+    .idle:              resq 1  ; conn *[member_count]: each member's idle connections, newest
+                                ; first (chained by upx.next_idle). Per member, so the policy picks
+                                ; the member before a connection: a kept-alive connection to a
+                                ; standby is never used while the first member is up (FIRST), and
+                                ; ROUND_ROBIN alternates per request, not per new connection
     .waiting:           resq 1  ; requests waiting for a connection, oldest first (usend.next)
     .waiting_tail:      resq 1
     .open:              resq 1  ; uint32_t[member_count]: connections open to each member
@@ -652,8 +656,10 @@ struc usend
     .started:           resq 1  ; monotonic ms of its first attempt: try_ms counts from here
     .method:            resd 1  ; HTTPASM_METHOD_* (HEAD and CONNECT decide the response's framing)
     .close:             resd 1  ; 1: the request asked to close, so the connection closes after
-    .error:             resd 1  ; a failure waiting on worker.up_later to be delivered (-errno)
-    .pad:               resd 1
+    .error:             resd 1  ; its last failure (-errno): delivered from worker.up_later, or when
+                                ; a retry finds its window closed
+    .attempts:          resd 1  ; connections it was tried on and lost: a retry (> 0) starts no new
+                                ; dial once try_ms passed since .started (Caddy's lb_try_duration)
 endstruc
 ; What follows a C_UPSTREAM conn in its block (UPX: its offset).
 struc upx
@@ -671,8 +677,16 @@ struc upx
     .member:            resd 1  ; the member it is connected to
     .reused:            resd 1  ; 1: taken idle for this request (a failure before any octet
                                 ; written is then the upstream's close, and retried)
+    .mapped:            resd 1  ; 1: conn.rbuf is a mapping of its own (mmap), grown by mremap and
+                                ; freed by munmap (ha_conn_free), not a heap block (input_grow)
+    .upad:              resd 1
     .response:          resb httpasm_client_response_size
 endstruc
+; An answer whose input passes this moves once into a mapping of its own, which then grows with
+; mremap: the kernel moves page tables, not octets, so a 64 MiB answer is never copied as it grows
+; (the owner's note on answers past 8 MiB). glibc's realloc does so only above its dynamic mmap
+; threshold, which rises as large blocks are freed, so it cannot be counted on.
+HA_UP_MAP_THRESHOLD equ 1024 * 1024
 UPX                 equ (conn_size + 15) & ~15      ; the extension's offset in the block
 ; conn.state for C_UPSTREAM connections
 US_CONNECTING       equ 1       ; the connect is in progress: waiting for OUT (SO_ERROR then)
