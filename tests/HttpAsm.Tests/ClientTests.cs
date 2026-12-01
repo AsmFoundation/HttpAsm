@@ -658,16 +658,21 @@ public sealed class ClientTests
 
     /// <summary>
     /// A request larger than the socket takes at once is sent across several sendmsg calls:
-    /// an 8 MiB head (one field) to a server reading at most 64 KiB every 20 ms for its first 4
-    /// MiB, with a 500 ms timeout, so the first calls time out having sent part of the head and
-    /// the next one goes on from there; the server then reads the rest at full speed and answers. A server that reads nothing fails the
-    /// send with -ETIMEDOUT once the timeout passes with nothing sent.
+    /// an 8 MiB head (one field) to a server reading at most 64 KiB every 20 ms for its first 7
+    /// MiB (about 2.3 s), with a 2 s timeout, so the first call times out having sent part of the
+    /// head and the next one goes on from there; the server then reads the rest at full speed and
+    /// answers. A server that reads nothing fails the send with -ETIMEDOUT once the timeout passes
+    /// with nothing sent.
     /// </summary>
     /// <remarks>
     /// The listener's receive buffer is 64 KiB (accepted sockets inherit it): loopback
     /// otherwise autotunes both ends' buffers to megabytes, enough to take most of the head
     /// with the server reading nothing - no call would be cut short - and enough left in them
-    /// at the end that draining them outlasted the client's receive timeout.
+    /// at the end that draining them outlasted the client's receive timeout. The timeout was 500
+    /// ms over a 4 MiB slow phase until 2026-12-01: twice, under the coverage gate's six
+    /// instrumented processes, the slow reader's thread stalled a whole timeout with the socket's
+    /// buffers full, the call moved nothing, and the huge request failed with -ETIMEDOUT - the
+    /// client right, the test's margin too thin. A stall must now last 2 s to do that.
     /// </remarks>
     /// <returns>A task.</returns>
     [Fact]
@@ -708,17 +713,17 @@ public sealed class ClientTests
                     return;
                 }
 
-                // Slowly for the head's first 4 MiB (at most 64 KiB per 20 ms: the first send
-                // calls time out with part of it sent), then at full speed, so what the buffers
-                // hold at the end drains well within the client's receive timeout.
-                if (Interlocked.Read(ref headLength) < 4 << 20)
+                // Slowly for the head's first 7 MiB (at most 64 KiB per 20 ms, about 2.3 s: the
+                // first send call times out at 2 s with part of it sent), then at full speed, so
+                // what the buffers hold at the end drains well within the client's receive timeout.
+                if (Interlocked.Read(ref headLength) < 7 << 20)
                 {
                     Pause.AtLeast(20);
                 }
             }
         }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 
-        using (var client = new AsmClient(port, timeoutMs: 500))
+        using (var client = new AsmClient(port, timeoutMs: 2000))
         {
             ClientResult huge = client.Send("GET", "/", "", 0, ("X-Huge", new string('h', 8 << 20)));
             Assert.Equal((0, "sent"), (huge.Result, huge.Text));

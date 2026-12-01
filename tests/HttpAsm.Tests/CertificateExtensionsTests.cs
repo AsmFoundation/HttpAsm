@@ -522,6 +522,9 @@ public sealed unsafe class CertificateExtensionsTests
             [0x30, 0x07, 0x30, 0x05, 0x06, 0x03, 0x55, 0x1D, 0x0E],                       // nor its value
             [0x30, 0x00],                                                                  // no extension at all
             [.. good, 0x00],                                                               // an octet after the SEQUENCE
+            [0x30, 0x05],                                                                  // the SEQUENCE cut short
+            [0x30, 0x0A, 0x30, 0x08, 0x06, 0x03, 0x55, 0x1D, 0x0E, 0x01, 0x01, 0xFF],     // critical, then no value
+            [0x30, 0x09, 0x30, 0x07, 0x06, 0x03, 0x55, 0x1D, 0x0E, 0x05, 0x00],           // a value that is no OCTET STRING
         ];
         foreach (byte[] bad in refused)
         {
@@ -788,6 +791,7 @@ public sealed unsafe class CertificateExtensionsTests
             (Sct, false, [0x05, 0x00], "the SCT list: not an OCTET STRING"),
             (Sct, false, [0x04, 0x01, 0x00], "the SCT list: shorter than its length"),
             (Sct, false, [0x04, 0x03, 0x00, 0x01, 0x00], "the SCT list: no room for an SCT's length"),
+            (NoCheck, false, [0x05, 0x00, 0x05, 0x00], "ocsp-nocheck: octets after its NULL"),
         ];
         foreach ((string oid, bool critical, byte[] value, string why) in refused)
         {
