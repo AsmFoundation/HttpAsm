@@ -66,9 +66,26 @@ Documents that moved since the decisions above (RFC Editor, read 2026-11-25):
   SecP256r1MLKEM768 and SecP384r1MLKEM1024 over ML-KEM (FIPS 203). RFC 9963 (April 2026)
   defines the legacy RSASSA-PKCS1-v1_5 code points for TLS 1.3. Both are in M2.
 
+- **A reverse proxy is in, as library API** (the owner, 2026-12-01; phase G in section 7):
+  - **Upstream calls:** an asynchronous HTTP/1.1 upstream client that runs inside the
+    server's own workers ("Async client in the event loop", reviewed with the owner and
+    approved).
+  - **Proxying:** a proxy module, `httpasm_proxy_*`, that any HttpAsm user can embed ("Library
+    module + thin program").
+  - **The gateway program:** an asmproj that consumes HttpAsm's NuGet package, outside this
+    repository.
+
+  It started from the homelab's request-cost map, where the owner picked "Assembly gateway
+  (TLS + proxy)" with the comment "Use existing". A probe on this library's public API, beside
+  Caddy 2.11.4 on the same CPU and upstream, measured:
+  - a proxied request on a reused connection in 106-127 µs, against Caddy's 312-321;
+  - a new HTTPS connection 0.5-0.7 ms sooner;
+  - 20-25% more full handshakes (ContainersAsm's
+    `benchmarks/results/2026-12-01-request-costs`).
+
 Open, not decided yet:
 - **Where "complete" ends.** The same documents define proxies, gateways and caches (all of
-  RFC 9111). Standards-track extensions sit around them: WebSocket on all three versions,
+  RFC 9111). The reverse-proxy role is decided (above); caching is not. Standards-track extensions sit around them: WebSocket on all three versions,
   MASQUE (CONNECT-UDP, CONNECT-IP), datagrams, priorities, Alt-Svc, ORIGIN and 103 Early Hints.
 - **The flagship goal.** Proposed:
   - HTTP/3 without QUIC's CPU tax ("QUIC is not Quick Enough over Fast Internet", WWW '24, found
@@ -3452,6 +3469,122 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
       claude-desktops, and the M2 peers over TLS 1.2; a fuzzing campaign over the DER, X.509,
       PKCS#12, OCSP and CRL parsers; validation differential against OpenSSL (`openssl verify`
       on the same chains, every verdict difference triaged).
+
+**Phase G: the gateway's library parts** (approved by the owner 2026-12-01; built on branch
+`gateway` in a worktree, merged after M3 lands - the owner's "now, on a separate branch"):
+
+*Why.* On the homelab, a page proxied through Caddy costs 312-321 µs per request on a reused
+connection, and 2.96-2.98 ms for a new HTTPS connection. A probe on this library's public API
+(TLS 1.3 server, deferred answers, the blocking client) did the same in 106-127 µs and
+2.26-2.30 ms, beside Caddy in the same container on the same CPU
+(ContainersAsm `benchmarks/results/2026-12-01-request-costs`). The probe answered from threads
+of its own: 17-35 µs of each request was the hand-off between threads. Phase G puts the
+upstream calls inside the workers, where the hand-off disappears and a slow application never
+stalls other clients.
+
+*Scope, the owner's picks:*
+- "Fast routes beside Caddy": a gateway on its own address takes the request/response
+  applications first (weather, map, movietime); WebSocket and streaming applications stay
+  on Caddy until tunnels and streamed answers exist.
+- "Async client in the event loop": what follows.
+- "Library module + thin program": this library holds the upstream client and the proxy
+  module. The gateway is "a asmproj consuming HttpAsm nuget", outside this repository.
+
+*Step G1: the asynchronous upstream client.* A second kind of connection in the same worker
+loops:
+- **Its connection.** An upstream connection is a `conn` with `C_UPSTREAM`, plus an extension
+  after it (its pool, its member, the exchange it serves, the response's records). It is
+  registered like any connection: epoll data or io_uring user_data is its pointer and tag, and
+  `ha_interest_mask` gives its events from its state (connecting: OUT; sending: OUT; waiting
+  for a response or idle: IN and RDHUP). Under io_uring it uses one-shot polls and the same
+  non-blocking system calls as under epoll: one code path for both backends.
+- **Its pools.** Each worker keeps one pool per upstream it serves (no locks): idle
+  connections (newest first), a count of busy ones, and exchanges waiting for a connection
+  past `max_connections`. A member that failed a dial rests `fail_duration`, kept as one
+  shared atomic timestamp, so every worker skips it at once.
+- **Its timers.** The worker's deadline list only stays ordered because every entry uses the
+  server's idle timeout. Upstream connections carry several timeouts, each chosen per
+  upstream (connect, response head, kept-alive idle), so they sit in a small per-worker
+  min-heap. The worker waits until the earlier of the two.
+- **Its codecs.** The request is written by `httpasm_h1_write_request`, and the response is read
+  by `httpasm_h1_parse_response` and the chunked decoder: the codecs the blocking client
+  already proves.
+- **The answer stays on the worker.** When the response is complete, the worker calls the
+  caller's `done(context, exchange, response, error)` with the exchange in a callback state.
+  There, `httpasm_exchange_respond` applies the answer at once, by the same steps a posted
+  completion takes (`handle_completions`), with no post, no eventfd and no thread switch. A
+  `done` that does not answer leaves the exchange deferred, answerable later from any thread.
+- **Fail-over, as Caddy is configured for these applications:**
+  - policy first;
+  - a failed dial rests the member 30 s (`fail_duration`);
+  - members are tried for up to 5 s (`try_duration`: a fastrund restart).
+  
+  A request is retried only when it provably never left: the connect failed, or a kept-alive
+  connection was found closed before the request went out (the blocking client's documented
+  rule). Never once any of its octets were written.
+- **Kept-alive connections close after 5 s idle** (`keepalive_ms`). fastrun's activators count
+  open connections to stop an idle application, which is why Caddy's configuration says
+  `keepalive 5s`.
+- **Answers are whole in G1.** `max_response` is configurable, with the owner's note: "if we can
+  performantly expand buffer if >8mb surpassed". The input grows by doubling, and past glibc's
+  mmap threshold `realloc` moves pages with `mremap` instead of copying. Its default is 64 MiB,
+  not the 8 MiB first proposed. Streamed answers come with incremental answers in the server
+  API (head now, body later), in a later step.
+- **Ends.** A client that closes while its request is upstream leaves a zombie (the server's
+  rule): the upstream answer is read and dropped, and the upstream connection stays reusable.
+  A stop closes idle upstream connections at once, and the rest with their exchanges.
+
+*The API (C ABI and `httpasm.inc`):*
+- `httpasm_upstream_create(options)` and `httpasm_upstream_destroy`:
+  - the members (IPv4 and port);
+  - the policy, an enum (the owner's "Enum");
+  - the timeouts, `max_connections` and `max_response`.
+- `httpasm_exchange_send(exchange, upstream, request, body, length, done, context)`, in a
+  handler or in a `done`: it returns at once.
+- `done(context, exchange, response, error)`: on the exchange's worker, with an
+  `httpasm_client_response` (head, fields, decoded body, trailers) or an error:
+  - `-ECONNREFUSED`: every member resting;
+  - `-ETIMEDOUT`: connect or response head;
+  - `-ECONNRESET`;
+  - `-EMSGSIZE`: past `max_response`;
+  - `-HTTPASM_ERROR_*`: an invalid response;
+  - `-ENOMEM`.
+
+*Step G2: the proxy module.*
+- **The API.** `httpasm_proxy_create` takes routes, each an exact host compared without case,
+  bound to an upstream. `httpasm_proxy_handler` is an `httpasm_handler`: it routes by the
+  request's authority and forwards with `httpasm_exchange_send`. A host with no route gets 421.
+- **Forwarding.** The hop-by-hop fields are dropped both ways (RFC 9110 7.6.1). HTTP/2's
+  :authority becomes Host, and its split cookie fields are joined (RFC 9113 8.2.3).
+  X-Forwarded-For, -Proto and -Host replace any the client sent.
+- **New for it:**
+  - `httpasm_exchange_peer` gives the client's address;
+  - a TLS configuration chosen by the peer's address before the handshake, so the gateway
+    can keep Caddy's sysd gate: the VPN's address must show an allowed client certificate,
+    and the LAN never is asked;
+  - a live swap of the handler's context, and of the TLS configuration through the SNI
+    callback, for reloads without dropping a connection (the owner's pick).
+- **More of the gate in this library.** The owner's note asks to "See if any additional
+  developments are befitting HttpAsm library": candidates are allowlists by network, and a
+  client certificate's fingerprint checked against a list.
+
+*Step G3, outside this repository:* the gateway program, an asmproj on the HttpAsm package,
+with these pieces:
+- its configuration;
+- :443 with TLS and :80 in the clear (Caddy serves these names over plain HTTP too);
+- the gate;
+- deployment beside Caddy in CT 104, on a second address.
+
+Measured against Caddy per moved name; a name's rollback is its DNS record.
+
+*Gates.* HttpAsm's own gates apply:
+- every tier on both backends;
+- fault sweeps (refused, reset, slow, half-closed, oversized answers);
+- a differential against the blocking client;
+- the proxy's header rules and smuggling cases;
+- h2spec through it;
+- the probe's numbers as the bar on the homelab: a proxied request on a reused connection at or
+  below 106-108 µs on CT 104 (est. target).
 
 **After M3, in order:**
 - **M4:** QUIC + HTTP/3 + QPACK (RFC 9000, 9001, 9002, 9114, 9204), and server push, built
