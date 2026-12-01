@@ -14,14 +14,14 @@ namespace HttpAsm.Tests;
 /// </summary>
 public sealed unsafe class Pkcs12Tests
 {
-    /// <summary>The httpasm_pkcs12 struct is the library's (id 57), and the table ends after it.</summary>
+    /// <summary>The httpasm_pkcs12 struct is the library's (id 57; the table's end is checked past the
+    /// trust stores' ids, TrustStoreTests).</summary>
     [Fact]
     public void StructureMatchesTheLibrary()
     {
         Platform.RequireLinuxX64();
         Assert.Equal((uint)Unsafe.SizeOf<Pkcs12>(), Native.StructSize(57));
         Assert.Equal(88u, Native.StructSize(57));
-        Assert.Equal(0u, Native.StructSize(58));                    // past the table
     }
 
     // ---- RFC 7292 Appendix B's KDF ---------------------------------------------------------------
