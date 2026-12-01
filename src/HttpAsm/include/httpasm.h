@@ -2491,10 +2491,12 @@ int httpasm_tls13_key_update(httpasm_tls13_connection *c, int request);
 int httpasm_tls13_request_certificate(httpasm_tls13_connection *c);
 
 /* What the handshake chose: the suite, the group and the signature scheme (0 for those not
- * chosen yet; the scheme is the server's CertificateVerify's, on both sides). Returns the
- * connection's state's progress: 0 before a ServerHello (a client's until the server's
- * ServerHello came, even after a HelloRetryRequest, whose suite and group it reports), 1 while
- * the handshake goes on, 2 once connected, -1 after a failure. */
+ * chosen yet; the scheme is the server's CertificateVerify's, on both sides - a server chooses
+ * it with the suite, from the first ClientHello, so a HelloRetryRequest's connection reports it
+ * too). Returns the connection's state's progress: 0 before a ServerHello (a server's until it
+ * sent its ServerHello or a HelloRetryRequest; a client's until the server's ServerHello came,
+ * even after a HelloRetryRequest, whose suite and group it reports), 1 while the handshake goes
+ * on, 2 once connected, -1 after a failure. */
 int httpasm_tls13_negotiated(const httpasm_tls13_connection *c, uint32_t *suite, uint32_t *group,
                              uint32_t *scheme);
 

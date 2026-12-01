@@ -3008,6 +3008,43 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
      The gates of the change: the whole suite on both backends at v3 (2,633 tests; the 8 that
      need OpenSSL 3.5 run with its build too), the faults program whole (1,130 one-call runs
      among its runs, every child ending by itself), and the TLS fuzzers.
+   - **6b, RFC 8448's traces where they still hold** (done 2026-12-01). Sections 3, 4 and 7 were
+     reproduced by the server octet for octet in step 4 (`ReproducesRfc8448sSimpleHandshake`,
+     `ReproducesRfc8448sResumedHandshake`, `ReproducesRfc8448sCompatibilityMode`); every
+     secret, binder and protected record of all five sections by the schedule and the records
+     (`TlsScheduleTests`, `TlsRecordTests`), and every message by the reader (`TlsMessageTests`).
+     Sections 5 and 6 cannot be replayed whole by any server like ours, and the tests say where
+     they stop and why:
+     - **Section 5, the HelloRetryRequest.** The trace's server is stateless across its retry:
+       the retry carries a cookie of 114 octets (RFC 9846 4.2.2's MAY), and ours keeps its state
+       and sends none, so the retry - and every secret hashed over it - differs by the cookie
+       alone. `ReproducesRfc8448sHelloRetryRequestWhereItHolds`: with the server's order ruling
+       (P-256, P-384, X25519, as the trace's EncryptedExtensions lists them) our retry is the
+       trace's octet for octet with its cookie extension taken out; the trace's second hello (the
+       cookie echoed, passed over) gets the trace's ServerHello octet for octet and a flight that
+       opens under keys the test derives itself (.NET's HKDF) from the trace's handshake secret
+       over our transcript - the trace's EncryptedExtensions and Certificate octet for octet, a
+       CertificateVerify the trace's key verifies with the trace's salt, our transcript's
+       Finished; a client Finished over our transcript connects, data and close_notify go both
+       ways under the trace's master secret's keys over our transcript, and the trace's own
+       client Finished, sealed under a key hashed over the cookie, is bad_record_mac.
+     - **Section 6, client authentication.** The trace's server signs with an ECDSA key the RFC
+       does not give, and its CertificateRequest lists SHA-1's and DSA's schemes beside those it
+       verifies (4.3.3's TLS 1.2 compatibility), where ours lists what it verifies.
+       `ReproducesRfc8448sClientAuthenticationWhereItHolds` (section 3's RSA key in the trace's
+       ECDSA key's place): the trace's ServerHello octet for octet, the flight under the trace's
+       server handshake key starting with the trace's EncryptedExtensions, then our request (an
+       empty context, no SHA-1 or DSA scheme); the trace's client flight opens under the trace's
+       client handshake key, its Certificate is read and kept (the trace's RSA client
+       certificate), and its CertificateVerify, made over the trace's transcript, is decrypt_error.
+     - **No section replays from the client's side**: the traces' ClientHellos are NSS's
+       (renegotiation_info and session_ticket in a TLS 1.3-only hello, DSA's schemes, ecdsa_sha1
+       before the RSA-PSS schemes - against 4.3.3's lowest-priority MUST), so a client of ours
+       makes another hello and every key after it differs; the client's reading of each message
+       is proven by the C# server (`TlsTestServer`) and interop instead.
+     Found on the way: the C header's `httpasm_tls13_negotiated` said 0 "before a ServerHello"
+     without the server's retry; the engine answers 1 once a server sent its retry, with the
+     scheme it chose from the first hello (tls/engine.asm said so; the header says so now).
 
 **M3: TLS 1.2 + certificates**:
 1. *Documents:*
