@@ -140,7 +140,11 @@
     X(httpasm_name_equal)           \
     X(httpasm_certificate_read)     \
     X(httpasm_certificate_extensions) \
-    X(httpasm_public_key_read)
+    X(httpasm_public_key_read)      \
+    X(httpasm_crl_read)             \
+    X(httpasm_crl_extensions)       \
+    X(httpasm_crl_cursor_init)      \
+    X(httpasm_crl_next)
 
 #define BENCH_API_FIELD(name) __typeof__(&name) name;
 
@@ -340,6 +344,12 @@ void bench_name_equal(const bench_build *b, const bench_case *c, long calls);
  * issuer: the work OpenSSL's d2i_X509 (which decodes the key) and extension cache do - `calls`
  * times (suite_rivals.c). */
 void bench_certificate_extensions(const bench_build *b, const bench_case *c, long calls);
+
+/* bench_crl_lookup (M3 step 4c): the case's CRL from its octets to the answer for its last entry's
+ * serial - httpasm_crl_read (the whole CRL checked), httpasm_crl_extensions, and a cursor walk to
+ * the serial: the work OpenSSL's d2i_X509_CRL and X509_CRL_get0_by_serial do - `calls` times
+ * (suite_rivals.c). */
+void bench_crl_lookup(const bench_build *b, const bench_case *c, long calls);
 
 /* bench_hkdf_expand: httpasm_hkdf_sha256_expand of the case's length (its data is the info),
  * from a fixed 32-octet PRK, `calls` times: TLS 1.3's key schedule is made of such calls

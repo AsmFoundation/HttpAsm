@@ -962,6 +962,122 @@ struc httpasm_access_description
 endstruc
 
 ; -----------------------------------------------------------------------------
+; Certificate revocation lists (M3 step 4c, asn1/crl.asm and asn1/x509ext.asm; httpasm.h has
+; each field's meaning).
+; -----------------------------------------------------------------------------
+HTTPASM_CRL_NEXT_UPDATE                         equ 1       ; httpasm_crl.flags: nextUpdate present
+
+; the entry extensions the library knows (httpasm_crl_entry.present and .critical)
+HTTPASM_CRL_ENTRY_REASON                        equ 1       ; reasonCode (2.5.29.21)
+HTTPASM_CRL_ENTRY_INVALIDITY_DATE               equ 2       ; invalidityDate (2.5.29.24)
+HTTPASM_CRL_ENTRY_CERTIFICATE_ISSUER            equ 4       ; certificateIssuer (2.5.29.29)
+; one entry's extensions of other identifiers at most (a resource limit: twins are found by
+; holding each identifier)
+HTTPASM_CRL_ENTRY_UNKNOWN_MAX                   equ 16
+
+; the CRL extensions the library knows, by index (bit n of httpasm_x509_crl_extensions.present, .critical)
+HTTPASM_CRL_EXT_INDEX_AUTHORITY_KEY_ID          equ 0
+HTTPASM_CRL_EXT_INDEX_ISSUER_ALT_NAME           equ 1
+HTTPASM_CRL_EXT_INDEX_CRL_NUMBER                equ 2
+HTTPASM_CRL_EXT_INDEX_DELTA_CRL_INDICATOR       equ 3
+HTTPASM_CRL_EXT_INDEX_ISSUING_DISTRIBUTION_POINT equ 4
+HTTPASM_CRL_EXT_INDEX_FRESHEST_CRL              equ 5
+HTTPASM_CRL_EXT_INDEX_AUTHORITY_INFO_ACCESS     equ 6
+HTTPASM_CRL_EXT_AUTHORITY_KEY_ID                equ 1 << HTTPASM_CRL_EXT_INDEX_AUTHORITY_KEY_ID
+HTTPASM_CRL_EXT_ISSUER_ALT_NAME                 equ 1 << HTTPASM_CRL_EXT_INDEX_ISSUER_ALT_NAME
+HTTPASM_CRL_EXT_CRL_NUMBER                      equ 1 << HTTPASM_CRL_EXT_INDEX_CRL_NUMBER
+HTTPASM_CRL_EXT_DELTA_CRL_INDICATOR             equ 1 << HTTPASM_CRL_EXT_INDEX_DELTA_CRL_INDICATOR
+HTTPASM_CRL_EXT_ISSUING_DISTRIBUTION_POINT      equ 1 << HTTPASM_CRL_EXT_INDEX_ISSUING_DISTRIBUTION_POINT
+HTTPASM_CRL_EXT_FRESHEST_CRL                    equ 1 << HTTPASM_CRL_EXT_INDEX_FRESHEST_CRL
+HTTPASM_CRL_EXT_AUTHORITY_INFO_ACCESS           equ 1 << HTTPASM_CRL_EXT_INDEX_AUTHORITY_INFO_ACCESS
+
+; issuingDistributionPoint's BOOLEANs (httpasm_x509_crl_extensions.idp_flags)
+HTTPASM_IDP_USER_CERTS                          equ 1       ; onlyContainsUserCerts
+HTTPASM_IDP_CA_CERTS                            equ 2       ; onlyContainsCACerts
+HTTPASM_IDP_INDIRECT                            equ 4       ; indirectCRL
+HTTPASM_IDP_ATTRIBUTE_CERTS                     equ 8       ; onlyContainsAttributeCerts
+
+; httpasm_crl: a CRL as httpasm_crl_read found it (144 octets, struct id 53).
+struc httpasm_crl
+    .tbs:                           resq 1  ; tbsCertList's whole encoding: what the signature covers
+    .tbs_length:                    resq 1
+    .issuer:                        resq 1  ; the issuer's whole encoding (a Name)
+    .issuer_length:                 resq 1
+    .revoked:                       resq 1  ; revokedCertificates' contents, or 0 (none revoked)
+    .revoked_length:                resq 1
+    .extensions:                    resq 1  ; [0]'s Extensions SEQUENCE, whole, or 0
+    .extensions_length:             resq 1
+    .signature_algorithm:           resq 1  ; the outer signatureAlgorithm's whole encoding
+    .signature_algorithm_length:    resq 1
+    .signature:                     resq 1  ; signatureValue's octets
+    .signature_length:              resq 1
+    .this_update:                   resq 1  ; int64: seconds since 1970-01-01T00:00:00Z
+    .next_update:                   resq 1  ; 0 when absent (flags)
+    .entries:                       resq 1  ; revoked certificates listed
+    .version:                       resd 1  ; 1 or 2
+    .flags:                         resd 1  ; HTTPASM_CRL_*
+    .entry_issuers:                 resd 1  ; entries carrying a certificateIssuer
+    .entry_unknown:                 resd 1  ; entry extensions of other identifiers
+    .entry_unknown_critical:        resd 1  ; of them, critical
+    .reserved:                      resd 1
+endstruc
+
+; httpasm_crl_entry: one revoked certificate (72 octets, struct id 54).
+struc httpasm_crl_entry
+    .serial:                        resq 1  ; userCertificate's contents
+    .serial_length:                 resq 1
+    .certificate_issuer:            resq 1  ; GeneralNames' contents, or 0: the CRL's issuer
+    .certificate_issuer_length:     resq 1
+    .revocation_date:               resq 1
+    .invalidity_date:               resq 1  ; 0 when absent
+    .reason:                        resd 1  ; CRLReason, 0 (unspecified) when absent
+    .present:                       resd 1  ; HTTPASM_CRL_ENTRY_*: its own extensions
+    .critical:                      resd 1
+    .unknown:                       resd 1
+    .unknown_critical:              resd 1
+    .reserved:                      resd 1
+endstruc
+
+; httpasm_crl_cursor: a walk over a CRL's entries (32 octets, struct id 55).
+struc httpasm_crl_cursor
+    .next:                          resq 1  ; the next entry's first octet
+    .end:                           resq 1  ; the entries' end
+    .issuer:                        resq 1  ; the certificate issuer carried (GeneralNames' contents), or 0
+    .issuer_length:                 resq 1
+endstruc
+
+; httpasm_x509_crl_extensions: what httpasm_crl_extensions read (176 octets, struct id 56). The
+; authority key identifier's three fields keep httpasm_x509_extensions' spacing (ex_p_aki).
+struc httpasm_x509_crl_extensions
+    .present:                       resd 1
+    .critical:                      resd 1
+    .unknown:                       resd 1
+    .unknown_critical:              resd 1
+    .idp_flags:                     resd 1  ; HTTPASM_IDP_*
+    .idp_reasons:                   resd 1  ; onlySomeReasons' bits, 0x1FF when absent
+    .idp_name_kind:                 resd 1  ; HTTPASM_DP_*
+    .reserved:                      resd 1
+    .authority_key_id:              resq 1
+    .authority_key_id_length:       resq 1
+    .authority_cert_issuer:         resq 1
+    .authority_cert_issuer_length:  resq 1
+    .authority_cert_serial:         resq 1
+    .authority_cert_serial_length:  resq 1
+    .issuer_alt_names:              resq 1
+    .issuer_alt_names_length:       resq 1
+    .crl_number:                    resq 1
+    .crl_number_length:             resq 1
+    .base_crl_number:               resq 1  ; deltaCRLIndicator's BaseCRLNumber
+    .base_crl_number_length:        resq 1
+    .idp_name:                      resq 1  ; the issuing distribution point's name's contents
+    .idp_name_length:               resq 1
+    .freshest_crl:                  resq 1
+    .freshest_crl_length:           resq 1
+    .authority_info_access:         resq 1
+    .authority_info_access_length:  resq 1
+endstruc
+
+; -----------------------------------------------------------------------------
 ; httpasm_public_key: a SubjectPublicKeyInfo's key as httpasm_public_key_read prepared it
 ; (asn1/x509.asm), 2248 octets (struct size id 27).
 ; -----------------------------------------------------------------------------

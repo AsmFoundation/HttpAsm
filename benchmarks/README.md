@@ -228,6 +228,24 @@ LIB_B=/path/to/before ROUNDS=5 benchmarks/tls.sh 10   # the A/B: the tree agains
 
 ## Results
 
+**2026-12-01: CRLs (M3 step 4c).** `rivals/crl_lookup/*` (new), 41 rounds: a CRL from its octets
+to the answer for one serial - the last entry's, so ours walks the whole list (its worst case).
+OpenSSL: `d2i_X509_CRL` (every entry decoded into a stack), `X509_CRL_get0_by_serial` (the first
+lookup sorts the entries, then a binary search) and `X509_CRL_free`. Ours: `httpasm_crl_read` (the
+whole CRL checked, every entry and entry extension: a CRL that reads is well-formed throughout),
+`httpasm_crl_extensions`, and a cursor walk to the serial. Each entry a 16-octet serial, a UTCTime
+and a reasonCode; the CRL carries an authority key identifier and a CRL number. Built by the
+suite (a signature of fixed octets: neither side verifies one).
+
+| Case | ours | OpenSSL 3.5.9 | OpenSSL 3.0.13 | |
+|---|---:|---:|---:|---|
+| 1,000 entries (51 KB) | 212 us | 1.02 ms | 1.06 ms | 4.8x 3.5.9, 5.0x 3.0.13 |
+| 100,000 entries (4.9 MB) | 21.4 ms | 181 ms | 182 ms | 8.4x, 8.5x |
+
+One tier: nothing here is vectorized yet (v1 and the best tier are the same). About 950 cycles
+an entry, which reads each entry twice (the whole-CRL check, then the walk): the next commit
+takes on the cost per entry.
+
 **2026-12-01: the ASN.1 reader's strings, 16 octets at a time.** `bench.sh ab 73ec1f89` (step
 4b, the reader checking a string octet by octet) over 3 processes, 41 rounds each; every verdict
 below given by all three:

@@ -40,7 +40,8 @@ httpasm_abi_version:
 ;   43 httpasm_tls_ech_config_params (4f5), 44 httpasm_sha1_ctx, 45 httpasm_hmac_sha1_ctx
 ;   (M3 step 2), 46 httpasm_der (M3 step 3), 47 httpasm_x509_extensions, 48 httpasm_general_name,
 ;   49 httpasm_policy_information, 50 httpasm_policy_mapping, 51 httpasm_distribution_point,
-;   52 httpasm_access_description (M3 step 4b);
+;   52 httpasm_access_description (M3 step 4b), 53 httpasm_crl, 54 httpasm_crl_entry,
+;   55 httpasm_crl_cursor, 56 httpasm_x509_crl_extensions (M3 step 4c);
 ;   0 for anything else.
 ;   In: edi. Out: eax. Clobbers rcx and the flags.
 ; -----------------------------------------------------------------------------
@@ -100,6 +101,10 @@ struct_sizes:
     dd httpasm_policy_mapping_size
     dd httpasm_distribution_point_size
     dd httpasm_access_description_size
+    dd httpasm_crl_size
+    dd httpasm_crl_entry_size
+    dd httpasm_crl_cursor_size
+    dd httpasm_x509_crl_extensions_size
 STRUCT_SIZES equ ($ - struct_sizes) / 4
 
 section .text

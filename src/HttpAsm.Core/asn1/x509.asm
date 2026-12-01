@@ -551,34 +551,48 @@ httpasm_certificate_read:
     xor     eax, eax
     ret
 
-; .time: XF_E5 = a Time (UTCTime or GeneralizedTime, the reader checked its DER form) -> rax =
-; its seconds since 1970-01-01T00:00:00Z, CF clear; CF set for another type, or a
-; GeneralizedTime with a fraction (RFC 5280 4.1.2.5.2: MUST NOT). UTCTime's YY is 1950-2049
-; (RFC 5280 4.1.2.5.1). Days from the civil date by the proleptic Gregorian calendar.
+; .time: XF_E5 = a Time -> rax = its seconds since 1970-01-01T00:00:00Z, CF clear; CF set for
+; another type, or a GeneralizedTime with a fraction: ha_x509_time's rules, by a tail call (its
+; ret returns to .time's caller). Clobbers rcx, rdx, rsi, rdi, r8-r11.
 .time:
-    mov     rsi, [rbp + XF_E5 + httpasm_asn1.content]
-    mov     eax, [rbp + XF_E5 + httpasm_asn1.tag]
+    lea     rdi, [rbp + XF_E5]
+    jmp     ha_x509_time
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_x509_time: rdi = a Time element (UTCTime or GeneralizedTime, the reader checked its DER
+;   form) -> rax = its seconds since 1970-01-01T00:00:00Z, CF clear; CF set for another type, or
+;   a GeneralizedTime with a fraction (RFC 5280 4.1.2.5.2: MUST NOT). UTCTime's YY is 1950-2049
+;   (RFC 5280 4.1.2.5.1). Days from the civil date by the proleptic Gregorian calendar. A
+;   certificate's validity reads through it, and (asn1/crl.asm, M3 step 4c) a CRL's two times
+;   and its entries' dates. A leaf, hidden: the library's alone. Clobbers rcx, rdx, rsi, r8-r11.
+; -----------------------------------------------------------------------------
+global ha_x509_time:function hidden (ha_x509_time.end - ha_x509_time)
+align 16
+ha_x509_time:
+    mov     rsi, [rdi + httpasm_asn1.content]
+    mov     eax, [rdi + httpasm_asn1.tag]
     cmp     eax, HTTPASM_ASN1_UTC_TIME
-    je      .time_utc
+    je      .utc
     cmp     eax, HTTPASM_ASN1_GENERALIZED_TIME
-    jne     .time_no
-    cmp     qword [rbp + XF_E5 + httpasm_asn1.content_length], 15
-    jne     .time_no                        ; YYYYMMDDHHMMSSZ: no fraction
+    jne     .no
+    cmp     qword [rdi + httpasm_asn1.content_length], 15
+    jne     .no                        ; YYYYMMDDHHMMSSZ: no fraction
     call    .two
     imul    r8d, eax, 100
     add     rsi, 2
     call    .two
     add     r8d, eax                        ; the year
     add     rsi, 2
-    jmp     .time_date
-.time_utc:
+    jmp     .date
+.utc:
     call    .two                            ; YY: 1950-2049
     lea     r8d, [rax + 1900]
     lea     ecx, [rax + 2000]
     cmp     eax, 50
     cmovb   r8d, ecx
     add     rsi, 2
-.time_date:                                 ; r8d = the year, rsi = MMDDHHMMSS
+.date:                                 ; r8d = the year, rsi = MMDDHHMMSS
     call    .two
     mov     r9d, eax                        ; month 1-12
     call    .two_at2
@@ -614,20 +628,20 @@ httpasm_certificate_read:
     movzx   eax, word [rax + r9 * 2 - 2]
     add     rcx, rax
     cmp     r9d, 2
-    jbe     .time_day
+    jbe     .day
     mov     eax, r8d                        ; this year leap: divisible by 4, not 100 unless 400
     test    eax, 3
-    jnz     .time_day
+    jnz     .day
     xor     edx, edx
     mov     r11d, 100
     div     r11d
     test    edx, edx
-    jnz     .time_leap
+    jnz     .leap
     test    eax, 3
-    jnz     .time_day
-.time_leap:
+    jnz     .day
+.leap:
     inc     rcx
-.time_day:
+.day:
     lea     rcx, [rcx + r10 - 1]
     imul    rcx, rcx, 86400
     add     rsi, 4
@@ -643,7 +657,7 @@ httpasm_certificate_read:
     mov     rax, rcx
     clc
     ret
-.time_no:
+.no:
     stc
     ret
 ; .two: eax = the two digits at rsi (checked by the reader); .two_at2: the two at rsi + 2.

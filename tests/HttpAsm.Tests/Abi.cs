@@ -2718,3 +2718,217 @@ internal unsafe struct AccessDescription
     /// <summary>accessLocation.</summary>
     public GeneralName Location;
 }
+
+/// <summary>
+/// httpasm_crl (httpasm.h, M3 step 4c): a CRL as httpasm_crl_read found it, 144 octets. Pointers
+/// into the CRL's DER, valid while it is.
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct Crl
+{
+    /// <summary>tbsCertList's whole encoding.</summary>
+    public byte* Tbs;
+
+    /// <summary>Its count.</summary>
+    public nuint TbsLength;
+
+    /// <summary>The issuer's whole encoding (a Name).</summary>
+    public byte* Issuer;
+
+    /// <summary>Its count.</summary>
+    public nuint IssuerLength;
+
+    /// <summary>revokedCertificates' contents, or null (nothing revoked).</summary>
+    public byte* Revoked;
+
+    /// <summary>Their count.</summary>
+    public nuint RevokedLength;
+
+    /// <summary>[0]'s Extensions SEQUENCE, whole, or null.</summary>
+    public byte* Extensions;
+
+    /// <summary>Its count.</summary>
+    public nuint ExtensionsLength;
+
+    /// <summary>The outer signatureAlgorithm's whole encoding.</summary>
+    public byte* SignatureAlgorithm;
+
+    /// <summary>Its count.</summary>
+    public nuint SignatureAlgorithmLength;
+
+    /// <summary>signatureValue's octets.</summary>
+    public byte* Signature;
+
+    /// <summary>Their count.</summary>
+    public nuint SignatureLength;
+
+    /// <summary>thisUpdate, seconds since 1970-01-01T00:00:00Z.</summary>
+    public long ThisUpdate;
+
+    /// <summary>nextUpdate, 0 when absent (see <see cref="Flags"/>).</summary>
+    public long NextUpdate;
+
+    /// <summary>Revoked certificates listed.</summary>
+    public ulong Entries;
+
+    /// <summary>1 or 2.</summary>
+    public uint Version;
+
+    /// <summary>HTTPASM_CRL_*: 1 when nextUpdate is present.</summary>
+    public uint Flags;
+
+    /// <summary>Entries carrying a certificateIssuer.</summary>
+    public uint EntryIssuers;
+
+    /// <summary>Entry extensions of other identifiers, in all entries.</summary>
+    public uint EntryUnknown;
+
+    /// <summary>Of them, critical (RFC 5280 5.3: the CRL must then not be used).</summary>
+    public uint EntryUnknownCritical;
+
+    /// <summary>Unused (0).</summary>
+    public uint Reserved;
+}
+
+/// <summary>httpasm_crl_entry (httpasm.h, M3 step 4c): one revoked certificate, 72 octets.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct CrlEntry
+{
+    /// <summary>userCertificate's contents.</summary>
+    public byte* Serial;
+
+    /// <summary>Their count.</summary>
+    public nuint SerialLength;
+
+    /// <summary>The certificate issuer (GeneralNames' contents: this entry's or carried), or null: the
+    /// CRL's issuer.</summary>
+    public byte* CertificateIssuer;
+
+    /// <summary>Their count.</summary>
+    public nuint CertificateIssuerLength;
+
+    /// <summary>revocationDate, seconds since 1970-01-01T00:00:00Z.</summary>
+    public long RevocationDate;
+
+    /// <summary>invalidityDate, 0 when absent.</summary>
+    public long InvalidityDate;
+
+    /// <summary>CRLReason, 0 when absent.</summary>
+    public uint Reason;
+
+    /// <summary>HTTPASM_CRL_ENTRY_*: the entry's own extensions.</summary>
+    public uint Present;
+
+    /// <summary>Of them, critical.</summary>
+    public uint Critical;
+
+    /// <summary>Its extensions of other identifiers.</summary>
+    public uint Unknown;
+
+    /// <summary>Of them, critical.</summary>
+    public uint UnknownCritical;
+
+    /// <summary>Unused (0).</summary>
+    public uint Reserved;
+}
+
+/// <summary>httpasm_crl_cursor (httpasm.h, M3 step 4c): a walk over a CRL's entries, 32 octets.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct CrlCursor
+{
+    /// <summary>The next entry's first octet.</summary>
+    public byte* Next;
+
+    /// <summary>The entries' end.</summary>
+    public byte* End;
+
+    /// <summary>The certificate issuer carried, or null.</summary>
+    public byte* Issuer;
+
+    /// <summary>Its count.</summary>
+    public nuint IssuerLength;
+}
+
+/// <summary>httpasm_x509_crl_extensions (httpasm.h, M3 step 4c): what httpasm_crl_extensions read,
+/// 176 octets.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct X509CrlExtensions
+{
+    /// <summary>HTTPASM_CRL_EXT_* bits present.</summary>
+    public uint Present;
+
+    /// <summary>Of them, critical.</summary>
+    public uint Critical;
+
+    /// <summary>Extensions of other identifiers.</summary>
+    public uint Unknown;
+
+    /// <summary>Of them, critical.</summary>
+    public uint UnknownCritical;
+
+    /// <summary>HTTPASM_IDP_*.</summary>
+    public uint IdpFlags;
+
+    /// <summary>onlySomeReasons' bits, 0x1FF without it.</summary>
+    public uint IdpReasons;
+
+    /// <summary>HTTPASM_DP_*: the issuing distribution point's name.</summary>
+    public uint IdpNameKind;
+
+    /// <summary>Unused (0).</summary>
+    public uint Reserved;
+
+    /// <summary>authorityKeyIdentifier's keyIdentifier.</summary>
+    public byte* AuthorityKeyId;
+
+    /// <summary>Its count.</summary>
+    public nuint AuthorityKeyIdLength;
+
+    /// <summary>Its authorityCertIssuer's GeneralNames' contents.</summary>
+    public byte* AuthorityCertIssuer;
+
+    /// <summary>Their count.</summary>
+    public nuint AuthorityCertIssuerLength;
+
+    /// <summary>Its authorityCertSerialNumber's contents.</summary>
+    public byte* AuthorityCertSerial;
+
+    /// <summary>Their count.</summary>
+    public nuint AuthorityCertSerialLength;
+
+    /// <summary>issuerAltName's GeneralNames' contents.</summary>
+    public byte* IssuerAltNames;
+
+    /// <summary>Their count.</summary>
+    public nuint IssuerAltNamesLength;
+
+    /// <summary>cRLNumber's contents.</summary>
+    public byte* CrlNumber;
+
+    /// <summary>Their count.</summary>
+    public nuint CrlNumberLength;
+
+    /// <summary>deltaCRLIndicator's BaseCRLNumber contents.</summary>
+    public byte* BaseCrlNumber;
+
+    /// <summary>Their count.</summary>
+    public nuint BaseCrlNumberLength;
+
+    /// <summary>The issuing distribution point's name's contents.</summary>
+    public byte* IdpName;
+
+    /// <summary>Their count.</summary>
+    public nuint IdpNameLength;
+
+    /// <summary>freshestCRL's contents.</summary>
+    public byte* FreshestCrl;
+
+    /// <summary>Their count.</summary>
+    public nuint FreshestCrlLength;
+
+    /// <summary>authorityInfoAccess' contents.</summary>
+    public byte* AuthorityInfoAccess;
+
+    /// <summary>Their count.</summary>
+    public nuint AuthorityInfoAccessLength;
+}

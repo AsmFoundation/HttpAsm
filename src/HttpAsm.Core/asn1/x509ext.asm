@@ -165,6 +165,9 @@ ex_oid_ocsp:        db 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01           
 ex_oid_smtputf8:    db 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x08, 0x09                  ; RFC 9598 3
 ex_oid_any_eku:     db 0x55, 0x1D, 0x25, 0x00                                          ; anyExtendedKeyUsage
 ex_oid_kp:          db 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03                        ; id-kp (then 1 2 3 4 8 9)
+; issuingDistributionPoint's BOOLEAN fields by their number: [1] onlyContainsUserCerts,
+; [2] onlyContainsCACerts, [4] indirectCRL, [5] onlyContainsAttributeCerts (HTTPASM_IDP_*)
+ex_idp_bits:        db 0, HTTPASM_IDP_USER_CERTS, HTTPASM_IDP_CA_CERTS, 0, HTTPASM_IDP_INDIRECT, HTTPASM_IDP_ATTRIBUTE_CERTS
 
 ; id-ce's extensions (2.5.29.n: contents 55 1D n) by n below 64: the extension's index, its
 ; HTTPASM_EXT_ bit's number; 0xFF for those the library does not know.
@@ -454,13 +457,18 @@ httpasm_general_name_read:
 ; ex_general_names: rdi = a GeneralNames' contents, rsi = their length -> eax = how many names
 ; (1 at least: SIZE (1..MAX)) and edx = how many of them directoryNames, or eax = -1 when the
 ; contents are not one GeneralName after another exactly, or empty. Frame: a name.
+; ha_general_names is the same function for the library's other files (asn1/crl.asm: an entry's
+; certificateIssuer, M3 step 4c): hidden; the System V ABI's registers, called with rsp
+; 16-aligned.
 ; -----------------------------------------------------------------------------
 GS_NAME     equ 0
 GS_COUNT    equ 40
 GS_DIR      equ 48
 GS_FRAME    equ 56
 
+global ha_general_names:function hidden
 align 16
+ha_general_names:
 ex_general_names:
     EX_PROLOGUE GS_FRAME
     mov     r12, rdi
@@ -827,11 +835,10 @@ httpasm_general_subtree_read:
 ;   than one is its MUST NOT). point: the name's kind (HTTPASM_DP_NONE, _FULL_NAME, _RELATIVE)
 ;   and contents, the reasons' bits (bit n as 1 << n; all nine when absent: the point serves
 ;   every reason), the cRLIssuer's contents and its directoryNames. Returns the element's
-;   length, or -1. Frame: three elements, the fields' order.
+;   length, or -1. Frame: two elements (the name's own read is ex_dp_name's), the fields' order.
 ; -----------------------------------------------------------------------------
 DP_E1       equ 0
 DP_E2       equ 32
-DP_E3       equ 64
 DP_STATE    equ 96                          ; the last field read: 0 none, 1, 2, 3
 DP_FRAME    equ 104
 
@@ -901,50 +908,15 @@ httpasm_distribution_point_read:
     mov     dword [rbx + httpasm_distribution_point.reasons_present], 1
     jmp     .field
 .point:
-    ; distributionPoint [0] EXPLICIT DistributionPointName: one element, [0] or [1] (two pushes
-    ; keep rsp 16-aligned for the reader)
-    test    eax, HTTPASM_ASN1_CONSTRUCTED
-    jz      .bad
-    push    r12
-    push    r13
-    mov     r12, [rbp + DP_E2 + httpasm_asn1.content]
-    mov     r13, [rbp + DP_E2 + httpasm_asn1.content_length]
-    add     r13, r12
-    lea     rdi, [rbp + DP_E3]
-    mov     rsi, r12
-    mov     rdx, r13
-    sub     rdx, r12
-    mov     ecx, HTTPASM_ASN1_DER
-    call    httpasm_asn1_read
-    pop     r13
-    pop     r12
-    test    eax, eax
-    jnz     .bad
-    mov     rax, [rbp + DP_E3 + httpasm_asn1.length]
-    cmp     rax, [rbp + DP_E2 + httpasm_asn1.content_length]
-    jne     .bad                            ; one name exactly
-    mov     rdi, [rbp + DP_E3 + httpasm_asn1.content]
-    mov     rsi, [rbp + DP_E3 + httpasm_asn1.content_length]
-    mov     [rbx + httpasm_distribution_point.name], rdi
-    mov     [rbx + httpasm_distribution_point.name_length], rsi
-    mov     eax, [rbp + DP_E3 + httpasm_asn1.tag]
-    cmp     eax, HTTPASM_ASN1_CONTEXT | HTTPASM_ASN1_CONSTRUCTED | 0
-    je      .full_name
-    cmp     eax, HTTPASM_ASN1_CONTEXT | HTTPASM_ASN1_CONSTRUCTED | 1
-    jne     .bad
-    ; nameRelativeToCRLIssuer [1] IMPLICIT RelativeDistinguishedName: a non-empty SET OF in DER's
-    ; order of { type, value }
-    mov     dword [rbx + httpasm_distribution_point.name_kind], HTTPASM_DP_RELATIVE
-    lea     rdi, [rbp + DP_E3]
-    call    ex_rdn
-    test    eax, eax
-    jnz     .bad
-    jmp     .field
-.full_name:
-    mov     dword [rbx + httpasm_distribution_point.name_kind], HTTPASM_DP_FULL_NAME
-    call    ex_general_names                ; (rdi, rsi: the fullName's contents)
+    ; distributionPoint [0] EXPLICIT DistributionPointName (ex_dp_name: a CRL's issuing
+    ; distribution point reads the same field)
+    lea     rdi, [rbp + DP_E2]
+    call    ex_dp_name
     test    eax, eax
     js      .bad
+    mov     [rbx + httpasm_distribution_point.name_kind], eax
+    mov     [rbx + httpasm_distribution_point.name], rdx
+    mov     [rbx + httpasm_distribution_point.name_length], rcx
     jmp     .field
 .fields:
     ; 4.2.1.13: not reasons alone - distributionPoint or cRLIssuer; nameRelativeToCRLIssuer
@@ -968,6 +940,59 @@ httpasm_distribution_point_read:
     mov     rax, -1
     jmp     .out
 .end:
+
+; -----------------------------------------------------------------------------
+; ex_dp_name: rdi = a distributionPoint field's element ([0] EXPLICIT DistributionPointName, a
+; CHOICE: a certificate's DistributionPoint and a CRL's IssuingDistributionPoint both carry it)
+; -> eax = HTTPASM_DP_FULL_NAME or HTTPASM_DP_RELATIVE, rdx = the name's contents, rcx = their
+; length; eax = -1 when the field is not constructed or not one name exactly: fullName [0]
+; GeneralNames of one name at least, or nameRelativeToCRLIssuer [1] a RelativeDistinguishedName
+; (ex_rdn: a non-empty SET OF in DER's order of { type, value }). Frame: an element.
+; -----------------------------------------------------------------------------
+DN_E1       equ 0
+DN_FRAME    equ 40
+
+align 16
+ex_dp_name:
+    EX_PROLOGUE DN_FRAME
+    mov     rbx, rdi
+    test    dword [rbx + httpasm_asn1.tag], HTTPASM_ASN1_CONSTRUCTED
+    jz      .bad
+    mov     r12, [rbx + httpasm_asn1.content]
+    mov     r13, [rbx + httpasm_asn1.content_length]
+    add     r13, r12
+    EX_READ [rbp + DN_E1], r12, r13
+    mov     rax, [rbp + DN_E1 + httpasm_asn1.length]
+    cmp     rax, [rbx + httpasm_asn1.content_length]
+    jne     .bad                            ; one name exactly
+    mov     eax, [rbp + DN_E1 + httpasm_asn1.tag]
+    cmp     eax, HTTPASM_ASN1_CONTEXT | HTTPASM_ASN1_CONSTRUCTED | 0
+    je      .full_name
+    cmp     eax, HTTPASM_ASN1_CONTEXT | HTTPASM_ASN1_CONSTRUCTED | 1
+    jne     .bad
+    ; nameRelativeToCRLIssuer [1] IMPLICIT RelativeDistinguishedName
+    lea     rdi, [rbp + DN_E1]
+    call    ex_rdn
+    test    eax, eax
+    jnz     .bad
+    mov     eax, HTTPASM_DP_RELATIVE
+    jmp     .named
+.full_name:
+    ; fullName [0] IMPLICIT GeneralNames
+    mov     rdi, [rbp + DN_E1 + httpasm_asn1.content]
+    mov     rsi, [rbp + DN_E1 + httpasm_asn1.content_length]
+    call    ex_general_names
+    test    eax, eax
+    js      .bad
+    mov     eax, HTTPASM_DP_FULL_NAME
+.named:
+    mov     rdx, [rbp + DN_E1 + httpasm_asn1.content]
+    mov     rcx, [rbp + DN_E1 + httpasm_asn1.content_length]
+.out:
+    EX_EPILOGUE DN_FRAME
+.bad:
+    mov     eax, -1
+    jmp     .out
 
 ; -----------------------------------------------------------------------------
 ; ex_bits: rsi = a BIT STRING's contents (the initial octet, then the bits), rcx = their count
@@ -1188,7 +1213,12 @@ PF_FRAME    equ 248                         ; (six pushes + 248: rsp 16-aligned)
 
 ; authorityKeyIdentifier (4.2.1.1): SEQUENCE { keyIdentifier [0] OCTET STRING OPTIONAL,
 ; authorityCertIssuer [1] GeneralNames OPTIONAL, authorityCertSerialNumber [2] INTEGER OPTIONAL },
-; in order, the last two both or neither (the module's own rule).
+; in order, the last two both or neither (the module's own rule). r8 = the keyIdentifier field's
+; offset in the struct: the three fields follow it, 16 octets apart (AKI_*), in
+; httpasm_x509_extensions and httpasm_x509_crl_extensions alike (a CRL's 5.2.1 is the same extension).
+AKI_KEY     equ 0                           ; keyIdentifier, its length
+AKI_ISSUER  equ 16                          ; authorityCertIssuer, its length
+AKI_SERIAL  equ 32                          ; authorityCertSerialNumber, its length
 align 16
 ex_p_aki:
     PF_ENTER
@@ -1218,17 +1248,17 @@ ex_p_aki:
     jnz     .bad
     EX_CHECK [rbp + PF_E2], HTTPASM_ASN1_INTEGER
     mov     rax, [rbp + PF_E2 + httpasm_asn1.content]
-    mov     [rbx + httpasm_x509_extensions.authority_cert_serial], rax
+    mov     [rbx + r15 + AKI_SERIAL], rax
     mov     rax, [rbp + PF_E2 + httpasm_asn1.content_length]
-    mov     [rbx + httpasm_x509_extensions.authority_cert_serial_length], rax
+    mov     [rbx + r15 + AKI_SERIAL + 8], rax
     jmp     .field
 .issuer:
     test    eax, HTTPASM_ASN1_CONSTRUCTED   ; [1] IMPLICIT GeneralNames
     jz      .bad
     mov     rdi, [rbp + PF_E2 + httpasm_asn1.content]
     mov     rsi, [rbp + PF_E2 + httpasm_asn1.content_length]
-    mov     [rbx + httpasm_x509_extensions.authority_cert_issuer], rdi
-    mov     [rbx + httpasm_x509_extensions.authority_cert_issuer_length], rsi
+    mov     [rbx + r15 + AKI_ISSUER], rdi
+    mov     [rbx + r15 + AKI_ISSUER + 8], rsi
     call    ex_general_names
     test    eax, eax
     js      .bad
@@ -1237,17 +1267,17 @@ ex_p_aki:
     test    eax, HTTPASM_ASN1_CONSTRUCTED   ; [0] IMPLICIT KeyIdentifier (OCTET STRING)
     jnz     .bad
     mov     rax, [rbp + PF_E2 + httpasm_asn1.content]
-    mov     [rbx + httpasm_x509_extensions.authority_key_id], rax
+    mov     [rbx + r15 + AKI_KEY], rax
     mov     rax, [rbp + PF_E2 + httpasm_asn1.content_length]
-    mov     [rbx + httpasm_x509_extensions.authority_key_id_length], rax
+    mov     [rbx + r15 + AKI_KEY + 8], rax
     jmp     .field
 .fields:
     ; (both pointers non-NULL when present: a GeneralNames and an INTEGER have contents)
     xor     eax, eax
-    cmp     qword [rbx + httpasm_x509_extensions.authority_cert_issuer], 0
+    cmp     qword [rbx + r15 + AKI_ISSUER], 0
     setne   al
     xor     ecx, ecx
-    cmp     qword [rbx + httpasm_x509_extensions.authority_cert_serial], 0
+    cmp     qword [rbx + r15 + AKI_SERIAL], 0
     setne   cl
     cmp     eax, ecx
     jne     .bad                            ; one without the other
@@ -1579,8 +1609,9 @@ ex_p_eku:
     jmp     .purpose
     PF_LEAVE
 
-; cRLDistributionPoints, freshestCRL (4.2.1.13, 4.2.1.15): SEQUENCE SIZE (1..MAX) OF
-; DistributionPoint; r8 = the field's offset.
+; cRLDistributionPoints, freshestCRL (4.2.1.13, 4.2.1.15; a CRL's freshestCRL, 5.2.6): SEQUENCE
+; SIZE (1..MAX) OF DistributionPoint; r8 = the field's offset. edx = 1 when a point carries reasons
+; or a cRLIssuer (a CRL's freshestCRL must not: 5.2.6), else 0.
 align 16
 ex_p_points:
     PF_ENTER
@@ -1591,9 +1622,10 @@ ex_p_points:
     mov     rax, r13
     sub     rax, r12
     mov     [rbx + r15 + 8], rax
+    mov     qword [rbp + PF_A], 0
 .point:
     cmp     r12, r13
-    jae     .good
+    jae     .pointed
     lea     rdi, [rbp + PF_S]
     mov     rsi, r12
     mov     rdx, r13
@@ -1602,8 +1634,19 @@ ex_p_points:
     test    rax, rax
     js      .bad
     add     r12, rax
+    mov     eax, [rbp + PF_S + httpasm_distribution_point.reasons_present]
+    or      rax, [rbp + PF_S + httpasm_distribution_point.crl_issuer]
+    jz      .point
+    mov     qword [rbp + PF_A], 1
     jmp     .point
-    PF_LEAVE
+.pointed:
+    xor     eax, eax
+    mov     rdx, [rbp + PF_A]
+    EX_EPILOGUE PF_FRAME
+.bad:
+    mov     eax, -1
+    xor     edx, edx
+    EX_EPILOGUE PF_FRAME
 
 ; inhibitAnyPolicy (4.2.1.14): SkipCerts, an INTEGER (0..MAX).
 align 16
@@ -1620,8 +1663,9 @@ ex_p_iap:
     PF_LEAVE
 
 ; authorityInfoAccess, subjectInfoAccess (4.2.2.1, 4.2.2.2): SEQUENCE SIZE (1..MAX) OF
-; AccessDescription; r8 = the field's offset. edx = 1 when an accessMethod is id-ad-ocsp (RFC
-; 9608's rule on noRevAvail reads it), else 0.
+; AccessDescription; r8 = the field's offset. edx: bit 0 when an accessMethod is id-ad-ocsp (RFC
+; 9608's rule on noRevAvail reads it), bit 1 when one is other than id-ad-caIssuers (a CRL's
+; authorityInfoAccess may hold no other: 5.2.7); 0 when neither.
 align 16
 ex_p_access:
     PF_ENTER
@@ -1644,14 +1688,23 @@ ex_p_access:
     test    rax, rax
     js      .bad
     add     r12, rax
+    ; id-ad-ocsp and id-ad-caIssuers share their first seven octets (1.3.6.1.5.5.7.48), then 1, 2
     cmp     qword [rbp + PF_S + httpasm_access_description.method_length], 8
-    jne     .description
+    jne     .other
     mov     rsi, [rbp + PF_S + httpasm_access_description.method]
     lea     rdi, [rel ex_oid_ocsp]
-    mov     ecx, 8
+    mov     ecx, 7
     repe    cmpsb
-    jne     .description
-    mov     qword [rbp + PF_A], 1
+    jne     .other
+    movzx   eax, byte [rsi]                 ; (rsi: the eighth octet)
+    cmp     eax, 2
+    je      .description                    ; id-ad-caIssuers
+    cmp     eax, 1
+    jne     .other
+    or      qword [rbp + PF_A], 3           ; id-ad-ocsp: an OCSP responder, and no caIssuers
+    jmp     .description
+.other:
+    or      qword [rbp + PF_A], 2
     jmp     .description
 .described:
     xor     eax, eax
@@ -1908,6 +1961,7 @@ httpasm_certificate_extensions:
     call    ex_p_null                       ; noRevAvail, DelegationUsage, ocsp-nocheck: NULL
     jmp     .parsed
 .aki:
+    mov     r8d, httpasm_x509_extensions.authority_key_id
     call    ex_p_aki
     jmp     .parsed
 .ski:
@@ -1959,6 +2013,7 @@ httpasm_certificate_extensions:
 .aia:
     mov     r8d, httpasm_x509_extensions.authority_info_access
     call    ex_p_access
+    and     edx, 1                          ; (an OCSP responder: RFC 9608's rule below)
     mov     [rbp + CE_OCSP], rdx
     jmp     .parsed
 .sia:
@@ -1986,6 +2041,326 @@ httpasm_certificate_extensions:
     xor     eax, eax
 .out:
     EX_EPILOGUE CE_FRAME
+.bad:
+    mov     eax, -1
+    jmp     .out
+.end:
+
+; ---- CRLs (RFC 5280 5.2; M3 step 4c) --------------------------------------------------------------
+
+; cRLNumber (5.2.3), and deltaCRLIndicator's BaseCRLNumber (5.2.4): an INTEGER (0..MAX); r8 = the
+; field's offset (its contents and their length: comparing two numbers is revocation's, step 7).
+; One longer than 20 octets is taken: 5.2.3 bars CRL issuers from it and has verifiers handle 20
+; at least.
+align 16
+ex_p_number:
+    PF_ENTER
+    PF_WHOLE HTTPASM_ASN1_INTEGER
+    test    byte [r12], 0x80
+    jnz     .bad                            ; negative: not (0..MAX)
+    mov     [rbx + r15], r12
+    sub     r13, r12
+    mov     [rbx + r15 + 8], r13
+    jmp     .good
+    PF_LEAVE
+
+; issuingDistributionPoint (5.2.5): SEQUENCE { distributionPoint [0] DistributionPointName
+; OPTIONAL, onlyContainsUserCerts [1] BOOLEAN DEFAULT FALSE, onlyContainsCACerts [2] BOOLEAN
+; DEFAULT FALSE, onlySomeReasons [3] ReasonFlags OPTIONAL, indirectCRL [4] BOOLEAN DEFAULT FALSE,
+; onlyContainsAttributeCerts [5] BOOLEAN DEFAULT FALSE }: in order; a BOOLEAN present only as TRUE
+; (DER leaves the DEFAULT out); at most one of [1], [2] and [5]; not empty (5.2.5: with every
+; BOOLEAN FALSE the distribution point or the reasons must be there - under DER, a field at all).
+; The BOOLEANs into idp_flags (HTTPASM_IDP_*), the reasons into idp_reasons, the name into idp_*.
+align 16
+ex_p_idp:
+    PF_ENTER
+    PF_WHOLE HTTPASM_ASN1_SEQUENCE
+    cmp     r12, r13
+    je      .bad                            ; 5.2.5: not an empty sequence
+    xor     r14d, r14d                      ; the least field number allowed next
+.field:
+    cmp     r12, r13
+    jae     .fields
+    EX_READ [rbp + PF_E1], r12, r13
+    add     r12, [rbp + PF_E1 + httpasm_asn1.length]
+    mov     eax, [rbp + PF_E1 + httpasm_asn1.tag]
+    mov     ecx, eax
+    and     ecx, ~HTTPASM_ASN1_CONSTRUCTED
+    sub     ecx, HTTPASM_ASN1_CONTEXT       ; the field's number (another class wraps far past 5)
+    cmp     ecx, 5
+    ja      .bad
+    cmp     ecx, r14d
+    jb      .bad                            ; out of order, or twice
+    lea     r14d, [rcx + 1]
+    test    ecx, ecx
+    jz      .name
+    cmp     ecx, 3
+    je      .reasons
+    ; [1], [2], [4], [5]: IMPLICIT BOOLEAN, written only as TRUE
+    test    eax, HTTPASM_ASN1_CONSTRUCTED
+    jnz     .bad
+    mov     r15d, ecx
+    EX_CHECK [rbp + PF_E1], HTTPASM_ASN1_BOOLEAN
+    mov     rax, [rbp + PF_E1 + httpasm_asn1.content]
+    cmp     byte [rax], 0
+    je      .bad                            ; FALSE written out: DER leaves the DEFAULT out
+    lea     rax, [rel ex_idp_bits]
+    movzx   eax, byte [rax + r15]
+    or      [rbx + httpasm_x509_crl_extensions.idp_flags], eax
+    jmp     .field
+.reasons:
+    ; onlySomeReasons [3] IMPLICIT ReasonFlags: bit n of the string as 1 << n
+    test    eax, HTTPASM_ASN1_CONSTRUCTED
+    jnz     .bad
+    EX_CHECK [rbp + PF_E1], HTTPASM_ASN1_BIT_STRING
+    mov     rsi, [rbp + PF_E1 + httpasm_asn1.content]
+    mov     rcx, [rbp + PF_E1 + httpasm_asn1.content_length]
+    call    ex_bits
+    mov     [rbx + httpasm_x509_crl_extensions.idp_reasons], eax
+    jmp     .field
+.name:
+    ; distributionPoint [0] EXPLICIT DistributionPointName: the certificate's field's rules
+    lea     rdi, [rbp + PF_E1]
+    call    ex_dp_name
+    test    eax, eax
+    js      .bad
+    mov     [rbx + httpasm_x509_crl_extensions.idp_name_kind], eax
+    mov     [rbx + httpasm_x509_crl_extensions.idp_name], rdx
+    mov     [rbx + httpasm_x509_crl_extensions.idp_name_length], rcx
+    jmp     .field
+.fields:
+    ; at most one of onlyContainsUserCerts, onlyContainsCACerts and onlyContainsAttributeCerts
+    mov     eax, [rbx + httpasm_x509_crl_extensions.idp_flags]
+    and     eax, HTTPASM_IDP_USER_CERTS | HTTPASM_IDP_CA_CERTS | HTTPASM_IDP_ATTRIBUTE_CERTS
+    lea     ecx, [rax - 1]
+    test    eax, ecx
+    jnz     .bad                            ; two of them, or three
+    jmp     .good
+    PF_LEAVE
+
+; -----------------------------------------------------------------------------
+; int httpasm_crl_extensions(httpasm_x509_crl_extensions *x, const httpasm_crl *crl)
+;   Reads every extension of a CRL httpasm_crl_read read (5.2): authorityKeyIdentifier,
+;   issuerAltName, cRLNumber, deltaCRLIndicator, issuingDistributionPoint, freshestCRL and
+;   authorityInfoAccess - which are present and which critical (HTTPASM_CRL_EXT_*), the others
+;   counted and their critical ones apart (5.2: a CRL holding a critical extension the
+;   application cannot process MUST NOT be used to determine any certificate's status - the
+;   caller's decision, as the count says), each structure's place. x is written whole first
+;   (idp_reasons 0x1FF: every reason, what a CRL without onlySomeReasons covers). Refuses (-1): a
+;   value that is not its syntax; one extension twice; a negative CRL number or base; an issuing
+;   distribution point empty, of FALSE written out, out of order or of two scopes; a freshestCRL
+;   with reasons or a cRLIssuer, or in a delta CRL (5.2.6); an authorityInfoAccess with a method
+;   other than id-ad-caIssuers (5.2.7); entries naming their certificate issuer in a CRL that is
+;   not indirect (5.2.5, 5.3.3: only an indirect CRL's scope holds others' certificates); more than
+;   HTTPASM_EXT_UNKNOWN_MAX others. crl is taken as untrusted too: its extensions field must name
+;   one Extensions SEQUENCE exactly, of one extension at least. Frame: the walk's elements, its
+;   cursor, the current value, the unknown identifiers seen.
+; -----------------------------------------------------------------------------
+XC_E1       equ 0                           ; the Extensions SEQUENCE; an Extension
+XC_E2       equ 32                          ; the extnID
+XC_E3       equ 64                          ; critical, extnValue
+XC_CURSOR   equ 96                          ; the next Extension
+XC_END      equ 104                         ; the Extensions' end
+XC_VALUE    equ 112                         ; the extnValue's contents
+XC_VALUE_END equ 120
+XC_CRITICAL equ 128
+XC_SEEN     equ 136                         ; (contents, length) of each unknown extnID read
+XC_FRAME    equ XC_SEEN + 16 * HTTPASM_EXT_UNKNOWN_MAX      ; (8 mod 16: rsp 16-aligned)
+
+global httpasm_crl_extensions:function (httpasm_crl_extensions.end - httpasm_crl_extensions)
+align 16
+httpasm_crl_extensions:
+    EX_PROLOGUE XC_FRAME
+    mov     rbx, rdi                        ; x
+    mov     r15, rsi                        ; the CRL (its entries' certificate issuers, at the end)
+    xor     eax, eax
+    mov     ecx, httpasm_x509_crl_extensions_size / 8
+    rep     stosq
+    mov     dword [rbx + httpasm_x509_crl_extensions.idp_reasons], 0x1FF
+    mov     rsi, [r15 + httpasm_crl.extensions]
+    test    rsi, rsi
+    jz      .all                            ; none (a v1 CRL, or a v2 one without [0])
+    mov     rdx, [r15 + httpasm_crl.extensions_length]
+    add     rdx, rsi
+    EX_READ [rbp + XC_E1], rsi, rdx
+    cmp     dword [rbp + XC_E1 + httpasm_asn1.tag], HTTPASM_ASN1_SEQUENCE
+    jne     .bad
+    mov     rax, [rbp + XC_E1 + httpasm_asn1.length]
+    cmp     rax, [r15 + httpasm_crl.extensions_length]
+    jne     .bad                            ; the field names the one SEQUENCE exactly
+    cmp     qword [rbp + XC_E1 + httpasm_asn1.content_length], 0
+    je      .bad                            ; Extensions SIZE (1..MAX)
+    mov     rax, [rbp + XC_E1 + httpasm_asn1.content]
+    mov     [rbp + XC_CURSOR], rax
+    add     rax, [rbp + XC_E1 + httpasm_asn1.content_length]
+    mov     [rbp + XC_END], rax
+.extension:
+    mov     r12, [rbp + XC_CURSOR]
+    cmp     r12, [rbp + XC_END]
+    jae     .all
+    ; Extension ::= SEQUENCE { extnID, critical BOOLEAN DEFAULT FALSE, extnValue OCTET STRING }
+    EX_READ [rbp + XC_E1], r12, [rbp + XC_END]
+    cmp     dword [rbp + XC_E1 + httpasm_asn1.tag], HTTPASM_ASN1_SEQUENCE
+    jne     .bad
+    add     r12, [rbp + XC_E1 + httpasm_asn1.length]
+    mov     [rbp + XC_CURSOR], r12
+    mov     r12, [rbp + XC_E1 + httpasm_asn1.content]
+    mov     r13, [rbp + XC_E1 + httpasm_asn1.content_length]
+    add     r13, r12
+    EX_READ [rbp + XC_E2], r12, r13
+    cmp     dword [rbp + XC_E2 + httpasm_asn1.tag], HTTPASM_ASN1_OID
+    jne     .bad
+    add     r12, [rbp + XC_E2 + httpasm_asn1.length]
+    mov     qword [rbp + XC_CRITICAL], 0
+    EX_READ [rbp + XC_E3], r12, r13
+    cmp     dword [rbp + XC_E3 + httpasm_asn1.tag], HTTPASM_ASN1_BOOLEAN
+    jne     .value
+    mov     rax, [rbp + XC_E3 + httpasm_asn1.content]
+    cmp     byte [rax], 0
+    je      .bad                            ; FALSE written out: DER leaves the DEFAULT out
+    mov     qword [rbp + XC_CRITICAL], 1
+    add     r12, [rbp + XC_E3 + httpasm_asn1.length]
+    EX_READ [rbp + XC_E3], r12, r13
+.value:
+    cmp     dword [rbp + XC_E3 + httpasm_asn1.tag], HTTPASM_ASN1_OCTET_STRING
+    jne     .bad
+    add     r12, [rbp + XC_E3 + httpasm_asn1.length]
+    cmp     r12, r13
+    jne     .bad
+    mov     rax, [rbp + XC_E3 + httpasm_asn1.content]
+    mov     [rbp + XC_VALUE], rax
+    add     rax, [rbp + XC_E3 + httpasm_asn1.content_length]
+    mov     [rbp + XC_VALUE_END], rax
+    ; which: id-ce's 35, 18, 20, 27, 28, 46 by their last arc; authorityInfoAccess whole
+    mov     rsi, [rbp + XC_E2 + httpasm_asn1.content]
+    mov     rcx, [rbp + XC_E2 + httpasm_asn1.content_length]
+    mov     eax, -1
+    cmp     rcx, 3
+    jne     .long
+    cmp     word [rsi], 0x1D55              ; 55 1D
+    jne     .known
+    movzx   edx, byte [rsi + 2]
+    mov     eax, HTTPASM_CRL_EXT_INDEX_AUTHORITY_KEY_ID
+    cmp     edx, 35
+    je      .known
+    mov     eax, HTTPASM_CRL_EXT_INDEX_ISSUER_ALT_NAME
+    cmp     edx, 18
+    je      .known
+    mov     eax, HTTPASM_CRL_EXT_INDEX_CRL_NUMBER
+    cmp     edx, 20
+    je      .known
+    mov     eax, HTTPASM_CRL_EXT_INDEX_DELTA_CRL_INDICATOR
+    cmp     edx, 27
+    je      .known
+    mov     eax, HTTPASM_CRL_EXT_INDEX_ISSUING_DISTRIBUTION_POINT
+    cmp     edx, 28
+    je      .known
+    mov     eax, HTTPASM_CRL_EXT_INDEX_FRESHEST_CRL
+    cmp     edx, 46
+    je      .known
+    mov     eax, -1
+    jmp     .known
+.long:
+    mov     eax, HTTPASM_CRL_EXT_INDEX_AUTHORITY_INFO_ACCESS
+    EX_OID_IS rbp + XC_E2, ex_oid_aia, 8
+    je      .known
+    mov     eax, -1
+.known:
+    test    eax, eax
+    jns     .recognized
+    ; another identifier: no twin among the others before it (5.2's one instance), counted, its
+    ; criticality apart
+    mov     r14d, [rbx + httpasm_x509_crl_extensions.unknown]
+    cmp     r14d, HTTPASM_EXT_UNKNOWN_MAX
+    jae     .bad                            ; past the bound: refused (a resource limit)
+    mov     r8, [rbp + XC_E2 + httpasm_asn1.content]
+    mov     r9, [rbp + XC_E2 + httpasm_asn1.content_length]
+    EX_SEEN [rbp + XC_SEEN], r14d, r8, r9
+    je      .bad                            ; the same extension twice
+    mov     [rdi], r8                       ; (rdi: the next free pair)
+    mov     [rdi + 8], r9
+    inc     dword [rbx + httpasm_x509_crl_extensions.unknown]
+    mov     rax, [rbp + XC_CRITICAL]
+    add     [rbx + httpasm_x509_crl_extensions.unknown_critical], eax
+    jmp     .extension
+.recognized:
+    ; one the library knows: its bit, set once
+    mov     r14d, eax
+    mov     ecx, [rbx + httpasm_x509_crl_extensions.present]
+    bts     ecx, eax
+    jc      .bad                            ; the same extension twice
+    mov     [rbx + httpasm_x509_crl_extensions.present], ecx
+    cmp     qword [rbp + XC_CRITICAL], 0
+    je      .parse
+    mov     ecx, [rbx + httpasm_x509_crl_extensions.critical]
+    bts     ecx, eax
+    mov     [rbx + httpasm_x509_crl_extensions.critical], ecx
+.parse:
+    mov     rdi, rbx
+    mov     rsi, [rbp + XC_VALUE]
+    mov     rdx, [rbp + XC_VALUE_END]
+    mov     rcx, [rbp + XC_CRITICAL]
+    cmp     r14d, HTTPASM_CRL_EXT_INDEX_AUTHORITY_KEY_ID
+    je      .aki
+    cmp     r14d, HTTPASM_CRL_EXT_INDEX_ISSUER_ALT_NAME
+    je      .ian
+    cmp     r14d, HTTPASM_CRL_EXT_INDEX_CRL_NUMBER
+    je      .number
+    cmp     r14d, HTTPASM_CRL_EXT_INDEX_DELTA_CRL_INDICATOR
+    je      .delta
+    cmp     r14d, HTTPASM_CRL_EXT_INDEX_ISSUING_DISTRIBUTION_POINT
+    je      .idp
+    cmp     r14d, HTTPASM_CRL_EXT_INDEX_FRESHEST_CRL
+    je      .freshest
+    ; authorityInfoAccess (5.2.7): id-ad-caIssuers alone
+    mov     r8d, httpasm_x509_crl_extensions.authority_info_access
+    call    ex_p_access
+    test    edx, 2
+    jnz     .bad                            ; another access method
+    jmp     .parsed
+.aki:
+    mov     r8d, httpasm_x509_crl_extensions.authority_key_id
+    call    ex_p_aki
+    jmp     .parsed
+.ian:
+    mov     r8d, httpasm_x509_crl_extensions.issuer_alt_names
+    call    ex_p_alt_names
+    jmp     .parsed
+.number:
+    mov     r8d, httpasm_x509_crl_extensions.crl_number
+    call    ex_p_number
+    jmp     .parsed
+.delta:
+    mov     r8d, httpasm_x509_crl_extensions.base_crl_number
+    call    ex_p_number
+    jmp     .parsed
+.idp:
+    call    ex_p_idp
+    jmp     .parsed
+.freshest:
+    mov     r8d, httpasm_x509_crl_extensions.freshest_crl
+    call    ex_p_points
+    test    edx, edx
+    jnz     .bad                            ; 5.2.6: reasons and cRLIssuer omitted
+.parsed:
+    test    eax, eax
+    jnz     .bad
+    jmp     .extension
+.all:
+    ; 5.2.6: no freshestCRL in a delta CRL
+    mov     eax, [rbx + httpasm_x509_crl_extensions.present]
+    and     eax, HTTPASM_CRL_EXT_DELTA_CRL_INDICATOR | HTTPASM_CRL_EXT_FRESHEST_CRL
+    cmp     eax, HTTPASM_CRL_EXT_DELTA_CRL_INDICATOR | HTTPASM_CRL_EXT_FRESHEST_CRL
+    je      .bad
+    ; entries naming their certificate issuer: an indirect CRL's alone (5.2.5, 5.3.3)
+    cmp     dword [r15 + httpasm_crl.entry_issuers], 0
+    je      .good
+    test    dword [rbx + httpasm_x509_crl_extensions.idp_flags], HTTPASM_IDP_INDIRECT
+    jz      .bad
+.good:
+    xor     eax, eax
+.out:
+    EX_EPILOGUE XC_FRAME
 .bad:
     mov     eax, -1
     jmp     .out

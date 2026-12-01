@@ -1477,6 +1477,35 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_access_description_read")]
     internal static partial long AccessDescriptionRead(AccessDescription* description, byte* input, nuint length);
 
+    /// <summary>int httpasm_crl_read(httpasm_crl *crl, const uint8_t *der, size_t length) (M3 step 4c):
+    /// a CRL checked whole - its structure, every entry and entry extension.</summary>
+    /// <param name="crl">Receives where everything lies (written whole first; pointers into the DER).</param>
+    /// <param name="der">The CRL's DER.</param>
+    /// <param name="length">Its octets: one element exactly.</param>
+    /// <returns>0, or -1.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_crl_read")]
+    internal static partial int CrlRead(Crl* crl, byte* der, nuint length);
+
+    /// <summary>void httpasm_crl_cursor_init(httpasm_crl_cursor *cursor, const httpasm_crl *crl) (M3 step 4c).</summary>
+    /// <param name="cursor">Receives a cursor at the first entry.</param>
+    /// <param name="crl">The CRL read.</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_crl_cursor_init")]
+    internal static partial void CrlCursorInit(CrlCursor* cursor, Crl* crl);
+
+    /// <summary>int httpasm_crl_next(httpasm_crl_cursor *cursor, httpasm_crl_entry *entry) (M3 step 4c).</summary>
+    /// <param name="cursor">The cursor, moved past the entry read.</param>
+    /// <param name="entry">Receives the entry (its certificate issuer carried as RFC 5280 5.3.3 has).</param>
+    /// <returns>1 for an entry, 0 at the end, -1 when the octets are no entry.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_crl_next")]
+    internal static partial int CrlNext(CrlCursor* cursor, CrlEntry* entry);
+
+    /// <summary>int httpasm_crl_extensions(httpasm_x509_crl_extensions *x, const httpasm_crl *crl) (M3 step 4c).</summary>
+    /// <param name="extensions">Receives what was read (written whole first).</param>
+    /// <param name="crl">The CRL read (taken as untrusted too).</param>
+    /// <returns>0, or -1 when an extension breaks RFC 5280 5.2's rules.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_crl_extensions")]
+    internal static partial int CrlExtensions(X509CrlExtensions* extensions, Crl* crl);
+
     /// <summary>int httpasm_private_key_matches(const httpasm_private_key *key, const httpasm_public_key *pub).</summary>
     /// <param name="key">A loaded private key.</param>
     /// <param name="publicKey">A read public key.</param>

@@ -233,6 +233,10 @@ extern httpasm_policy_read          ; int64_t (policy, in, length): the PolicyIn
 extern httpasm_policy_mapping_read  ; int64_t (mapping, in, length): the PolicyMapping's length, -1 (anyPolicy refused)
 extern httpasm_distribution_point_read ; int64_t (point, in, length): the DistributionPoint's length, -1
 extern httpasm_access_description_read ; int64_t (description, in, length): the AccessDescription's length, -1
+extern httpasm_crl_read             ; int (httpasm_crl *crl, der, length): 0, -1 (M3 step 4c: the CRL checked whole)
+extern httpasm_crl_cursor_init      ; void (httpasm_crl_cursor *cursor, const httpasm_crl *crl)
+extern httpasm_crl_next             ; int (cursor, httpasm_crl_entry *entry): 1 an entry, 0 the end, -1 no entry
+extern httpasm_crl_extensions       ; int (httpasm_x509_crl_extensions *x, const httpasm_crl *crl): 0, -1 a rule broken
 extern httpasm_tls13_extract        ; int (hash, salt, salt_length, ikm, ikm_length, secret): 0, -1
 extern httpasm_tls13_expand_label   ; int (hash, secret, label, label_length, context, context_length, out, length): 0, -1
 extern httpasm_tls13_derive_secret  ; int (hash, secret, label, label_length, transcript_hash or NULL, out): 0, -1

@@ -3674,6 +3674,47 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
           4b over 3 processes, 41 rounds: the leaf of 100 DNS names 1.33x (6.14 us), the TLS
           leaf 1.05x, the intermediate CA 1.06x; name comparison 1.10-1.13x where values differ;
           non-ASCII names unchanged.
+      - **4c, CRLs** (done 2026-12-01): `asn1/crl.asm`, and the CRL extensions in
+        `asn1/x509ext.asm`. `httpasm_crl_read` checks a CRL whole in one pass - a lookup stops at
+        its match, and must not answer from a list whose later entries are malformed:
+        CertificateList and TBSCertList in order (version present only as v2; the inner
+        algorithm the outer's octets, 5.1.1.2; a non-empty issuer Name, 5.1.2.3; thisUpdate,
+        nextUpdate optional, by a certificate's Time rules through `ha_x509_time`, the certificate
+        reader's time code made a shared function; revokedCertificates absent rather than empty,
+        5.1.2.6; crlExtensions of one extension at least; extensions of a v2 CRL only), and every
+        entry with its extensions: reasonCode a CRLReason of 0-10 but 7, invalidityDate a
+        GeneralizedTime (never UTCTime: 5.3.2), certificateIssuer GeneralNames, each once; others
+        counted, critical ones apart (5.3: such a CRL MUST NOT be used - the caller's decision, as
+        the count says); 16 others an entry at most, twins found by holding identifiers.
+        `httpasm_crl_cursor_init` and `httpasm_crl_next` walk the entries, each with its
+        certificate issuer carried as 5.3.3 has an indirect CRL's (its own certificateIssuer, else
+        the one before it, else the CRL's issuer). `httpasm_crl_extensions` reads
+        authorityKeyIdentifier (the certificate's parser, its fields addressed from a base),
+        issuerAltName, cRLNumber and deltaCRLIndicator's base (non-negative; 21 octets taken),
+        issuingDistributionPoint (fields in order, BOOLEANs only as TRUE, at most one of its three
+        scopes, not empty: 5.2.5), freshestCRL (no reasons or cRLIssuer, and none in a delta CRL:
+        5.2.6), authorityInfoAccess (id-ad-caIssuers alone: 5.2.7), and refuses entries naming a
+        certificate issuer in a CRL that is not indirect (5.2.5, 5.3.3). The distribution point
+        name is one helper now (`ex_dp_name`), the certificate's DistributionPoint and the CRL's
+        IssuingDistributionPoint reading it alike. Struct ids 53-56; the extensions' struct is
+        `httpasm_x509_crl_extensions` (NASM's struc names are labels, and C's typedef names share
+        the ordinary namespace: `httpasm_crl_extensions` is the function).
+        - `CrlTests` (7): what .NET's CertificateRevocationListBuilder writes (an ECDSA CA's CRL:
+          its key identifier, CRL number, times, five entries of four reasons) read to what was
+          built; every shape (v1, no entries, no nextUpdate, 2050+ GeneralizedTimes, every
+          CRLReason, invalidity dates, unknown entry extensions, serials of any sign, a 21-octet
+          number); every refusal of the structure and of the CRL extensions; an indirect CRL's
+          issuers carried through five entries, refused without the indirect scope; a 20,000-entry
+          CRL walked; a hand-made CRL struct's extensions field taken as untrusted. 24 mutations
+          caught (one survivor on the first run showed a vector refused for another reason: a
+          distribution point of two empty names - now two names, the first good).
+        - `tests/fuzz/crl.c`: the read at every tier alike, every pointer inside the input, the
+          walk exactly the entries counted with the issuer carried, the extensions' rules held,
+          and a cursor over the raw input; seeded with every shape and .NET's output.
+        - Against OpenSSL from the octets to one serial's answer (`d2i_X509_CRL`,
+          `X509_CRL_get0_by_serial`, which sorts on its first lookup; ours reads the whole CRL and
+          walks to the last entry, its worst case), 41 rounds: 1,000 entries 212 us (4.8x OpenSSL
+          3.5.9, 5.0x 3.0.13), 100,000 entries 21.4 ms (8.4x, 8.5x).
    5. **PKCS#12.** RFC 7292's PFX: the authenticated safe, safe contents and bags; integrity by
       the legacy HMAC (App. B's KDF) or PBMAC1 (RFC 9879); PBES2 (PBKDF2 with AES-CBC) and the
       legacy 3DES and RC2 encryptions, decrypted; the key and chain handed to the configurations

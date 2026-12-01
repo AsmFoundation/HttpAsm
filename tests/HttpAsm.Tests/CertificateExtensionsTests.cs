@@ -38,7 +38,8 @@ public sealed unsafe class CertificateExtensionsTests
         EkuTime = 1u << 5, EkuOcsp = 1u << 6, EkuOther = 1u << 31;
 
     /// <summary>
-    /// The structs' sizes are the library's (ids 47 to 52), and the table ends after them.
+    /// The structs' sizes are the library's (ids 47 to 52). The size table's end moved on with step
+    /// 4c's structs (ids 53 to 56): <see cref="CrlTests.StructuresMatchTheLibrary"/> checks it now.
     /// </summary>
     [Fact]
     public void StructuresMatchTheLibrary()
@@ -51,7 +52,7 @@ public sealed unsafe class CertificateExtensionsTests
         Assert.Equal((uint)Unsafe.SizeOf<PolicyMapping>(), Native.StructSize(50));
         Assert.Equal((uint)Unsafe.SizeOf<DistributionPoint>(), Native.StructSize(51));
         Assert.Equal((uint)Unsafe.SizeOf<AccessDescription>(), Native.StructSize(52));
-        Assert.Equal(0u, Native.StructSize(53));                    // past the table
+        Assert.Equal(144u, Native.StructSize(53));                  // the next id: step 4c's first struct
     }
 
     /// <summary>
@@ -677,7 +678,7 @@ public sealed unsafe class CertificateExtensionsTests
             ("point", [0x30, 0x04, 0x81, 0x02, 0x08, 0x00], "reasons of eight unused bits"),
             ("point", [0x30, 0x02, 0x80, 0x00], "a distributionPoint primitive"),
             ("point", [0x30, 0x02, 0xA0, 0x00], "a distributionPoint of nothing"),
-            ("point", [0x30, 0x06, 0xA0, 0x04, 0xA0, 0x00, 0xA0, 0x00], "a distributionPoint of two names"),
+            ("point", [0x30, 0x0C, 0xA0, 0x0A, 0xA0, 0x03, 0x86, 0x01, 0x61, 0xA0, 0x03, 0x86, 0x01, 0x62], "a distributionPoint of two names, the first good"),
             ("point", [0x30, 0x04, 0xA0, 0x02, 0xA2, 0x00], "a distributionPoint name [2]"),
             ("point", [0x30, 0x04, 0xA0, 0x02, 0x80, 0x00], "a fullName primitive"),
             ("point", [0x30, 0x04, 0xA0, 0x02, 0xA0, 0x00], "a fullName of no name"),

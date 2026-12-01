@@ -1442,6 +1442,222 @@ static int cx_check_openssl(int which)
 
 static bench_rival cx_rivals[] = { { openssl_name, openssl_certificate_extensions } };
 
+/* ---- CRLs (M3 step 4c): a CRL from its octets to the answer for one serial - what revocation
+ * checking does with a CRL it fetched. OpenSSL: d2i_X509_CRL (every entry decoded into a stack,
+ * its extensions cached), X509_CRL_get0_by_serial (the first lookup sorts the entries, then a
+ * binary search), X509_CRL_free. Ours: httpasm_crl_read (the whole CRL checked: every entry and
+ * entry extension), httpasm_crl_extensions, and a cursor walk to the serial. The serial looked
+ * for is the last entry's: ours walks the whole list (its worst case), OpenSSL's sort does not
+ * care. Two lists: 1,000 entries and 100,000 (a large CA's), each entry a 16-octet serial, a
+ * UTCTime and a reasonCode; the CRL carries an authority key identifier and a CRL number. Built
+ * here, the signature of fixed octets (neither side verifies one). */
+
+static uint8_t *cl_cases[2];
+static size_t cl_lengths[2];
+static const char *const cl_labels[2] = { "1,000 entries", "100,000 entries" };
+static const size_t cl_counts[2] = { 1000, 100000 };
+
+/* cl_head: tag and DER's length (up to 2^32 - 1) at out; returns the header's length. */
+static size_t cl_head(uint8_t *out, uint8_t tag, size_t n)
+{
+    size_t h = 0;
+    out[h++] = tag;
+    if (n < 128) {
+        out[h++] = (uint8_t)n;
+    } else {
+        int octets = n < 0x100 ? 1 : n < 0x10000 ? 2 : n < 0x1000000 ? 3 : 4;
+        out[h++] = (uint8_t)(0x80 | octets);
+        for (int i = octets - 1; i >= 0; i--)
+            out[h++] = (uint8_t)(n >> (8 * i));
+    }
+    return h;
+}
+
+/* cl_serial: entry i's 16-octet serial into out (positive: its top bit clear). */
+static void cl_serial(uint8_t *out, size_t i)
+{
+    for (int k = 0; k < 16; k++)
+        out[k] = (uint8_t)((i * 2654435761u + (size_t)k * 40503u) >> (k % 8));
+    out[0] = (uint8_t)(0x10 | (i & 0x0F));
+    out[12] = (uint8_t)(i >> 24);
+    out[13] = (uint8_t)(i >> 16);
+    out[14] = (uint8_t)(i >> 8);
+    out[15] = (uint8_t)i;
+}
+
+/* cl_make: case `which`'s CRL into a new buffer. Returns 0, or -1 (no memory). */
+static int cl_make(int which)
+{
+    static const uint8_t algorithm[12] = { 0x30, 0x0A, 0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02 };
+    static const uint8_t version[3] = { 0x02, 0x01, 0x01 };
+    static const uint8_t times[30] = { 0x17, 0x0D, '2', '6', '0', '6', '0', '1', '0', '0', '0', '0', '0', '0', 'Z',
+                                       0x17, 0x0D, '2', '6', '0', '6', '0', '8', '0', '0', '0', '0', '0', '0', 'Z' };
+    /* an entry after its serial: revocationDate, then Extensions { reasonCode: keyCompromise } */
+    static const uint8_t entry_tail[29] = { 0x17, 0x0D, '2', '6', '0', '5', '0', '1', '1', '2', '0', '0', '0', '0', 'Z',
+                                            0x30, 0x0C, 0x30, 0x0A, 0x06, 0x03, 0x55, 0x1D, 0x15, 0x04, 0x03, 0x0A, 0x01, 0x01 };
+    /* crlExtensions [0] { SEQUENCE { authorityKeyIdentifier { [0] 11 octets }, cRLNumber 42 } } */
+    static const uint8_t ext[40] = { 0xA0, 0x26, 0x30, 0x24,
+                                     0x30, 0x16, 0x06, 0x03, 0x55, 0x1D, 0x23, 0x04, 0x0F, 0x30, 0x0D, 0x80, 0x0B,
+                                     1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
+                                     0x30, 0x0A, 0x06, 0x03, 0x55, 0x1D, 0x14, 0x04, 0x03, 0x02, 0x01, 0x2A };
+    size_t count = cl_counts[which];
+    size_t entry = 2 + 18 + sizeof entry_tail;  /* SEQUENCE { INTEGER (16 octets), UTCTime, Extensions } */
+    size_t entries = entry * count;
+    size_t capacity = entries + 4096;
+    uint8_t *tbs = malloc(capacity), *out = malloc(capacity + 256);
+    if (tbs == NULL || out == NULL) {
+        free(tbs);
+        free(out);
+        return -1;
+    }
+    /* the TBSCertList's contents after its header: version, algorithm, issuer, times, entries, [0] */
+    uint8_t issuer[256];
+    size_t issuer_n = name_build(issuer, 0x13, "US", 0x0C, "Example Inc.", 0x0C, "Example Issuing CA");
+    size_t e = sizeof ext;
+    size_t body = sizeof version + sizeof algorithm + issuer_n + sizeof times;
+    size_t revoked_head = cl_head(tbs, 0x30, entries);   /* (its length only: written again below) */
+    body += revoked_head + entries + e;
+    size_t t = cl_head(tbs, 0x30, body);
+    memcpy(tbs + t, version, sizeof version);
+    t += sizeof version;
+    memcpy(tbs + t, algorithm, sizeof algorithm);
+    t += sizeof algorithm;
+    memcpy(tbs + t, issuer, issuer_n);
+    t += issuer_n;
+    memcpy(tbs + t, times, sizeof times);
+    t += sizeof times;
+    t += cl_head(tbs + t, 0x30, entries);
+    for (size_t i = 0; i < count; i++) {
+        tbs[t++] = 0x30;
+        tbs[t++] = (uint8_t)(entry - 2);
+        tbs[t++] = 0x02;
+        tbs[t++] = 16;
+        cl_serial(tbs + t, i);
+        t += 16;
+        memcpy(tbs + t, entry_tail, sizeof entry_tail);
+        t += sizeof entry_tail;
+    }
+    memcpy(tbs + t, ext, e);
+    t += e;
+    /* the CertificateList around it */
+    static const uint8_t signature[73] = { 0x03, 0x47, 0x00, 0x30, 0x44, 0x02, 0x20, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11,
+                                           0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11,
+                                           0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x02, 0x20, 0x22, 0x22, 0x22, 0x22,
+                                           0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22,
+                                           0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22 };
+    size_t whole = t + sizeof algorithm + sizeof signature;
+    size_t o = cl_head(out, 0x30, whole);
+    memcpy(out + o, tbs, t);
+    o += t;
+    memcpy(out + o, algorithm, sizeof algorithm);
+    o += sizeof algorithm;
+    memcpy(out + o, signature, sizeof signature);
+    o += sizeof signature;
+    free(tbs);
+    cl_cases[which] = out;
+    cl_lengths[which] = o;
+    return 0;
+}
+
+/* bench_crl_lookup: see bench.h. A call that fails, or that does not find the serial, aborts the
+ * run: the row would otherwise time a refusal. */
+void bench_crl_lookup(const bench_build *b, const bench_case *c, long calls)
+{
+    httpasm_crl crl;
+    httpasm_x509_crl_extensions x;
+    httpasm_crl_cursor cursor;
+    httpasm_crl_entry entry;
+    uint8_t serial[16];
+    cl_serial(serial, (c->length == cl_lengths[0] ? cl_counts[0] : cl_counts[1]) - 1);    /* the last entry's */
+    size_t total = 0;
+    int failed = 0;
+    for (long i = 0; i < calls; i++) {
+        int found = 0;
+        failed |= b->api.httpasm_crl_read(&crl, c->data, c->length) | b->api.httpasm_crl_extensions(&x, &crl);
+        b->api.httpasm_crl_cursor_init(&cursor, &crl);
+        while (b->api.httpasm_crl_next(&cursor, &entry) == 1) {
+            if (entry.serial_length == 16 && memcmp(entry.serial, serial, 16) == 0) {
+                found = 1;
+                break;
+            }
+        }
+        failed |= !found;
+        total += entry.reason;
+    }
+    if (failed) {
+        fprintf(stderr, "bench: rivals: CRL case \"%s\" does not read, or misses its serial, in this build\n", c->input);
+        abort();
+    }
+    bench_sink = total;
+}
+
+typedef void *(*openssl_d2i_crl_fn)(void **out, const unsigned char **in, long length);
+typedef int (*openssl_crl_by_serial_fn)(void *crl, void **revoked, const void *serial);
+typedef void (*openssl_crl_free_fn)(void *crl);
+typedef void *(*openssl_bn_bin2bn_fn)(const unsigned char *s, int len, void *ret);
+typedef void *(*openssl_bn_to_integer_fn)(const void *bn, void *ai);
+typedef void (*openssl_bn_free_fn)(void *bn);
+static openssl_d2i_crl_fn openssl_d2i_crl;
+static openssl_crl_by_serial_fn openssl_crl_by_serial;
+static openssl_crl_free_fn openssl_crl_free;
+static void *openssl_crl_serials[2];
+
+/* openssl_load_crls: d2i_X509_CRL, X509_CRL_get0_by_serial, X509_CRL_free, and each case's last
+ * serial as an ASN1_INTEGER (BN_bin2bn, BN_to_ASN1_INTEGER). Returns 0, or -1. */
+static int openssl_load_crls(void)
+{
+    if (openssl_load_sha1() != 0)           /* (loads libcrypto) */
+        return -1;
+    void *crypto = dlopen("libcrypto.so.3", RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD);
+    openssl_d2i_crl = crypto ? (openssl_d2i_crl_fn)dlsym(crypto, "d2i_X509_CRL") : NULL;
+    openssl_crl_by_serial = crypto ? (openssl_crl_by_serial_fn)dlsym(crypto, "X509_CRL_get0_by_serial") : NULL;
+    openssl_crl_free = crypto ? (openssl_crl_free_fn)dlsym(crypto, "X509_CRL_free") : NULL;
+    openssl_bn_bin2bn_fn bin2bn = crypto ? (openssl_bn_bin2bn_fn)dlsym(crypto, "BN_bin2bn") : NULL;
+    openssl_bn_to_integer_fn to_integer = crypto ? (openssl_bn_to_integer_fn)dlsym(crypto, "BN_to_ASN1_INTEGER") : NULL;
+    openssl_bn_free_fn bn_free = crypto ? (openssl_bn_free_fn)dlsym(crypto, "BN_free") : NULL;
+    if (openssl_d2i_crl == NULL || openssl_crl_by_serial == NULL || openssl_crl_free == NULL || bin2bn == NULL || to_integer == NULL
+        || bn_free == NULL) {
+        fprintf(stderr, "bench: rivals: libcrypto.so.3 lacks the CRL functions\n");
+        return -1;
+    }
+    for (int k = 0; k < 2; k++) {
+        uint8_t serial[16];
+        cl_serial(serial, cl_counts[k] - 1);
+        void *bn = bin2bn(serial, 16, NULL);
+        openssl_crl_serials[k] = bn != NULL ? to_integer(bn, NULL) : NULL;
+        bn_free(bn);
+        if (openssl_crl_serials[k] == NULL)
+            return -1;
+    }
+    return 0;
+}
+
+/* openssl_crl_lookup: OpenSSL's CRL, octets to the answer for the case's last serial, `calls`
+ * times; a lookup that does not find it aborts (the row would time a miss). */
+static void openssl_crl_lookup(const bench_build *b, const bench_case *c, long calls)
+{
+    (void)b;
+    void *serial = openssl_crl_serials[c->length == cl_lengths[0] ? 0 : 1];
+    size_t total = 0;
+    int missed = 0;
+    for (long i = 0; i < calls; i++) {
+        const unsigned char *p = c->data;
+        void *crl = openssl_d2i_crl(NULL, &p, (long)c->length);
+        void *revoked = NULL;
+        int r = crl != NULL ? openssl_crl_by_serial(crl, &revoked, serial) : 0;
+        missed |= r != 1;
+        total += (size_t)r;
+        openssl_crl_free(crl);
+    }
+    if (missed) {
+        fprintf(stderr, "bench: rivals: OpenSSL misses the CRL case's serial\n");
+        abort();
+    }
+    bench_sink = total;
+}
+
+static bench_rival cl_rivals[] = { { openssl_name, openssl_crl_lookup } };
+
 /* ---- PBKDF2 (M3 step 2): a .pfx's key derivation as OpenSSL 3 writes it - HMAC-SHA256, 2,048
  * iterations, 32 octets for AES-256-CBC - and the older files' HMAC-SHA1 (two 20-octet blocks for
  * the same 32). The case's first 16 octets are the password, the next 16 the salt. */
@@ -4246,6 +4462,11 @@ void bench_suite_rivals(void)
         cx_make(i);
         int both = certificates && cx_check_openssl(i) == 0;
         add("certificate_extensions", cx_labels[i], cx_cases[i], cx_lengths[i], bench_certificate_extensions, both ? cx_rivals : NULL, both ? 1 : 0);
+    }
+    int crls = openssl_load_crls() == 0;    /* M3 step 4c: a CRL's octets to one serial's answer */
+    for (int i = 0; i < 2; i++) {
+        if (cl_make(i) == 0)
+            add("crl_lookup", cl_labels[i], cl_cases[i], cl_lengths[i], bench_crl_lookup, crls ? cl_rivals : NULL, crls ? 1 : 0);
     }
     int pbkdf2 = openssl_load_pbkdf2() == 0;
     add("pbkdf2_hmac_sha256", "2048 iterations, 32 octets", sha, 32, bench_pbkdf2_sha256, pbkdf2 ? pbkdf2_sha256_rivals : NULL, pbkdf2 ? 1 : 0);
