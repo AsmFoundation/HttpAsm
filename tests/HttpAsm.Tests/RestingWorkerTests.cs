@@ -62,11 +62,22 @@ public sealed class RestingWorkerTests
         c.ShutdownSend();
         Pause.AtLeast(100);                      // the FIN arrives; a worker that spins starts now
 
-        // The whole process's CPU: the server's worker is a thread of this process.
+        // The whole process's CPU: the server's worker is a thread of this process. The threads'
+        // own times and the collector's counts are taken around it so that a failure names who
+        // used the CPU - a worker that spins, or the runtime's own work left by earlier tests.
+        Dictionary<int, ThreadTime> threadsBefore = ThreadTimes();
+        int[] collectionsBefore = [GC.CollectionCount(0), GC.CollectionCount(1), GC.CollectionCount(2)];
+        TimeSpan pausedBefore = GC.GetTotalPauseDuration();
         TimeSpan before = Process.GetCurrentProcess().TotalProcessorTime;
         Pause.AtLeast(1000);
         TimeSpan used = Process.GetCurrentProcess().TotalProcessorTime - before;
-        Assert.True(used < QuietCpu, $"{used.TotalMilliseconds:F0} ms of CPU over a second in which nothing could be done");
+        if (used >= QuietCpu)
+        {
+            Assert.Fail($"{used.TotalMilliseconds:F0} ms of CPU over a second in which nothing could be done; "
+                + Busiest(threadsBefore, ThreadTimes())
+                + $"; collections {GC.CollectionCount(0) - collectionsBefore[0]}/{GC.CollectionCount(1) - collectionsBefore[1]}/{GC.CollectionCount(2) - collectionsBefore[2]} (gen 0/1/2), "
+                + $"{(GC.GetTotalPauseDuration() - pausedBefore).TotalMilliseconds:F0} ms paused");
+        }
 
         RawResponse first = c.ReadResponse();
         Assert.True(big.AsSpan().SequenceEqual(first.Body), "the large answer");
@@ -76,5 +87,67 @@ public sealed class RestingWorkerTests
         }
 
         Assert.True(c.ServerClosed(), "the server closes once everything was answered");
+    }
+
+    /// <summary>One thread's name and the CPU time it had used, in clock ticks.</summary>
+    /// <param name="Name">The thread's name (<c>comm</c>): the runtime names its own threads
+    /// (".NET BGC", ".NET Tiered Com", ".NET TP Worker"); a thread the library started carries
+    /// the process's name.</param>
+    /// <param name="Ticks">Its user and system time together, in clock ticks (USER_HZ, 100 a
+    /// second on Linux): a 10 ms grain, fine enough for a budget of 250 ms.</param>
+    private readonly record struct ThreadTime(string Name, long Ticks);
+
+    /// <summary>
+    /// Reads every thread of this process from <c>/proc/self/task</c>: its name and the CPU time
+    /// it has used. Taken before and after the quiet second, so a failure can name the threads
+    /// that used the time; a thread that ends meanwhile is simply missing from the second read.
+    /// </summary>
+    /// <returns>The threads by id; empty where <c>/proc</c> cannot be read.</returns>
+    /// <remarks>
+    /// A thread may end between the directory's listing and the reading of its files: that read
+    /// throws (<see cref="IOException"/>, or <see cref="UnauthorizedAccessException"/>), and the
+    /// thread is left out - it is not the one spinning now. The stat line's name may hold spaces
+    /// and parentheses, so its fields are counted from the last ')': utime and stime are fields
+    /// 14 and 15 of proc(5), the 12th and 13th after the name.
+    /// </remarks>
+    private static Dictionary<int, ThreadTime> ThreadTimes()
+    {
+        var threads = new Dictionary<int, ThreadTime>();
+        foreach (string task in Directory.EnumerateDirectories("/proc/self/task"))
+        {
+            try
+            {
+                string stat = File.ReadAllText(Path.Combine(task, "stat"));
+                string[] fields = stat[(stat.LastIndexOf(')') + 2)..].Split(' ');
+                long ticks = long.Parse(fields[11]) + long.Parse(fields[12]);
+                string name = File.ReadAllText(Path.Combine(task, "comm")).TrimEnd('\n');
+                threads[int.Parse(Path.GetFileName(task))] = new ThreadTime(name, ticks);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                // The thread ended between the listing and the read.
+            }
+        }
+
+        return threads;
+    }
+
+    /// <summary>
+    /// Names the threads that used CPU between two reads of <see cref="ThreadTimes"/>, the busiest
+    /// first: the part of a failure message that tells a spinning worker from the runtime's work.
+    /// </summary>
+    /// <param name="before">The threads before the quiet second.</param>
+    /// <param name="after">The threads after it; a thread born meanwhile counts from zero.</param>
+    /// <returns>Up to eight "name (tid) N ms" entries, or a note that no thread used a tick.</returns>
+    private static string Busiest(Dictionary<int, ThreadTime> before, Dictionary<int, ThreadTime> after)
+    {
+        var busy = after
+            .Select(t => (t.Key, t.Value.Name, Ms: (t.Value.Ticks - (before.TryGetValue(t.Key, out ThreadTime b) ? b.Ticks : 0)) * 10))
+            .Where(t => t.Ms > 0)
+            .OrderByDescending(t => t.Ms)
+            .Take(8)
+            .Select(t => $"{t.Name} ({t.Key}) {t.Ms} ms")
+            .ToList();
+        return busy.Count == 0 ? "no thread used a tick" : "threads: " + string.Join(", ", busy);
     }
 }

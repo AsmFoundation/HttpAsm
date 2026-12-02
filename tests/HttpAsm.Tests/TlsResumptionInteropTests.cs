@@ -92,12 +92,21 @@ public sealed class TlsResumptionInteropTests
             Assert.Contains("first", run.Out);
             Assert.Equal(0, resumed);
             Assert.True(File.Exists(sessionFile), $"no session saved:\n{run.Err}");
+            DateTime firstEnded = DateTime.UtcNow;
 
             run = TlsOpenSslCliTests.SClient(credential, $"-sess_in {sessionFile}", ["second\n"], configure: settings, inspect: s => resumed = s.Resumed().Answer);
             Assert.Contains("second", run.Out);
-            // (once, under a whole suite's load in the coverage gate, this run was a full
-            // handshake: s_client's own words then say whether it offered the session at all)
-            Assert.True(resumed == 1, $"not resumed ({resumed}):\n{run.Out}\n{run.Err}");
+            // Twice under the coverage gate's whole-suite load (M2 step 4f4's, 2026-11-30, and
+            // 2026-12-03's at v1 on io_uring) this run was a full handshake, passing every time
+            // alone. s_client's -brief summary does not say whether it offered the session, so the
+            // failure shows what it held - the saved session as openssl reads it: its ticket, the
+            // ticket's lifetime hint, its start time and timeout - and how long after the first
+            // run, by the real clock both sides read (WSL steps it every few seconds).
+            if (resumed != 1)
+            {
+                Assert.Fail($"not resumed ({resumed}), {(DateTime.UtcNow - firstEnded).TotalMilliseconds:F0} ms after the first run "
+                    + $"ended:\n{run.Out}\n{run.Err}\nthe session s_client offered from:\n{SessionText(sessionFile)}");
+            }
 
             var seen = new List<TlsServerHarness.Received>();
             run = TlsOpenSslCliTests.SClient(credential, $"-sess_in {sessionFile} -early_data {earlyFile}", ["third\n"], configure: settings, seen: seen,
@@ -111,6 +120,43 @@ public sealed class TlsResumptionInteropTests
         finally
         {
             Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    /// <summary>
+    /// A saved session as OpenSSL reads it (<c>openssl sess_id -noout -text</c>): whether it holds
+    /// a ticket, the ticket's lifetime hint, its start time and timeout - what decides whether
+    /// s_client offers it. Called only to explain a failure, so it never throws: what cannot be
+    /// read is said in the text instead.
+    /// </summary>
+    /// <param name="sessionFile">The PEM session s_client wrote with <c>-sess_out</c>.</param>
+    /// <returns>openssl's text, its error output after it, or why there is none.</returns>
+    private static string SessionText(string sessionFile)
+    {
+        try
+        {
+            var start = new System.Diagnostics.ProcessStartInfo("openssl", $"sess_id -in {sessionFile} -noout -text")
+            {
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+            };
+            using var p = System.Diagnostics.Process.Start(start)!;
+            Task<string> output = p.StandardOutput.ReadToEndAsync();
+            Task<string> error = p.StandardError.ReadToEndAsync();
+            if (!p.WaitForExit(10000))
+            {
+                p.Kill();
+                return "(openssl sess_id did not end in 10 s)";
+            }
+
+            return output.Result + error.Result;
+        }
+        catch (Exception e) when (e is System.ComponentModel.Win32Exception or IOException or InvalidOperationException)
+        {
+            // no openssl to run (Win32Exception), a pipe that broke, a process gone: the failure's
+            // own message stands without this part
+            return $"(openssl sess_id could not run: {e.Message})";
         }
     }
 }
