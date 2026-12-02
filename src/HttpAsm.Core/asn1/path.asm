@@ -1069,6 +1069,7 @@ pv_name_check:
     mov     edx, r12d
     mov     rcx, r13
     mov     r8, r14
+    xor     r9d, r9d                        ; (permitted: a name within a base)
     call    pv_subtrees_match
     test    eax, eax
     js      .work
@@ -1081,6 +1082,7 @@ pv_name_check:
     mov     edx, r12d
     mov     rcx, r13
     mov     r8, r14
+    mov     r9d, 1                          ; (excluded: a wildcard that may stand for a base too)
     call    pv_subtrees_match
     test    eax, eax
     js      .work
@@ -1103,11 +1105,14 @@ pv_name_check:
 
 ; -----------------------------------------------------------------------------
 ; pv_subtrees_match: rdi = GeneralSubtrees' contents, rsi = their length, edx = a form, rcx =
-;   a name of that form, r8 = its length -> eax 1 when a base of that form admits the name, 0
-;   when none does, -1 past PV_COMPARES_MAX comparisons (or a base canonicalization refuses).
-;   rbx = W. Clobbers the caller-saved registers.
+;   a name of that form, r8 = its length, r9d = 1 for an excluded list (0: permitted) -> eax 1
+;   when a base of that form admits the name (for an excluded list: or, for a wildcard dNSName,
+;   may stand for the base - pv_dns_match), 0 when none does, -1 past PV_COMPARES_MAX
+;   comparisons (or a base canonicalization refuses). rbx = W. Clobbers the caller-saved
+;   registers.
 ; -----------------------------------------------------------------------------
 SM_BASE         equ 0                       ; httpasm_general_name (40)
+SM_EXCLUDED     equ 40                      ; (dword) r9d: the list is an excluded one
 SM_SIZE         equ 48                      ; 5 pushes + 48: aligned
 
 align 16
@@ -1118,6 +1123,7 @@ pv_subtrees_match:
     push    r14
     push    r15
     sub     rsp, SM_SIZE
+    mov     [rsp + SM_EXCLUDED], r9d        ; (kept across the reads, which clobber r9)
     mov     r12, rdi
     mov     r13, rsi
     mov     ebp, edx
@@ -1144,6 +1150,7 @@ pv_subtrees_match:
     mov     rdx, r15
     mov     rcx, [rsp + SM_BASE + httpasm_general_name.value]
     mov     r8, [rsp + SM_BASE + httpasm_general_name.value_length]
+    mov     r9d, [rsp + SM_EXCLUDED]
     call    pv_match
     test    eax, eax
     js      .bad
@@ -1165,9 +1172,10 @@ pv_subtrees_match:
     ret
 
 ; -----------------------------------------------------------------------------
-; pv_match: edi = a form, rsi/rdx = a name of it, rcx/r8 = a base of it -> eax 1 when the base
-;   admits the name, 0 when not, -1 when a base's canonical form cannot be made. Each matcher
-;   takes (rdi = name, rsi = its length, rdx = base, rcx = its length).
+; pv_match: edi = a form, rsi/rdx = a name of it, rcx/r8 = a base of it, r9d = 1 when the base
+;   is an excluded one -> eax 1 when the base admits the name, 0 when not, -1 when a base's
+;   canonical form cannot be made. Each matcher takes (rdi = name, rsi = its length, rdx =
+;   base, rcx = its length; r9d passed through - only pv_dns_match reads it).
 ; -----------------------------------------------------------------------------
 align 16
 pv_match:
@@ -1227,7 +1235,13 @@ pv_ends_with:
 ; -----------------------------------------------------------------------------
 ; pv_dns_match: a dNSName and a base (4.2.1.10): a base of no octets admits every name; a base
 ;   with a leading "." the names below it (at least a label more); else the base itself and the
-;   names below it on a label boundary. ASCII case ignored. -> eax 1 / 0.
+;   names below it on a label boundary. ASCII case ignored. For an excluded base (r9d = 1), a
+;   wildcard name "*.Y" is also inside it when the base is one label more than Y ("bar.Y"): the
+;   wildcard may stand for the excluded name, so the name is held to it as if it were that name
+;   (x509-limbo's CVE-2025-61727 case; Go's fix - RFC 5280 and RFC 9525 together leave it open,
+;   and the defensive reading refuses). A wildcard is never permitted by such a base: it is not
+;   inside it (the plain rule), and may stand for names outside it. -> eax 1 / 0.
+;   Clobbers rcx, rdx, rdi, r8-r11 and the flags.
 ; -----------------------------------------------------------------------------
 align 16
 pv_dns_match:
@@ -1236,6 +1250,51 @@ pv_dns_match:
     jz      .out
     cmp     byte [rdx], '.'
     je      .below
+    test    r9d, r9d
+    jz      .plain                          ; a permitted base: names within it only
+    ; an excluded base B, a name "*.Y": B = "L.Y" for one label L?
+    cmp     rsi, 2
+    jb      .plain
+    cmp     word [rdi], '*.'
+    jne     .plain                          ; no wildcard
+    lea     r8, [rsi - 2]                   ; |Y|
+    lea     r9, [r8 + 2]
+    cmp     rcx, r9
+    jb      .plain                          ; B shorter than "L.Y" with a label of one octet
+    mov     r10, rcx
+    sub     r10, r8                         ; |L| + 1: B's octets before Y
+    cmp     byte [rdx + r10 - 1], '.'
+    jne     .plain                          ; B does not end with ".Y" on a label boundary
+    xor     r11d, r11d                      ; L: no '.' in it (one label, not more)
+.label:
+    cmp     byte [rdx + r11], '.'
+    je      .plain
+    inc     r11
+    lea     r9, [r11 + 1]
+    cmp     r9, r10
+    jb      .label
+    ; B's tail is Y (ASCII case ignored): the wildcard may stand for B. pv_ends_with clobbers
+    ; rdi, rdx and rcx, which the plain rule below needs again: kept on the stack
+    push    rdi
+    push    rsi
+    push    rdx
+    push    rcx
+    sub     rsp, 8                          ; (4 pushes + 8: rsp 16-aligned at the call)
+    lea     rdi, [rdx + r10]                ; Y as B holds it
+    mov     rsi, r8
+    mov     rdx, [rsp + 32]                 ; the name (pushed first) ...
+    add     rdx, 2                          ; ... past its "*."
+    mov     rcx, r8
+    call    pv_ends_with                    ; (equal lengths: the same name)
+    add     rsp, 8
+    pop     rcx
+    pop     rdx
+    pop     rsi
+    pop     rdi
+    test    eax, eax
+    jnz     .out                            ; (eax 1: inside the excluded subtree)
+    mov     eax, 1
+.plain:
     cmp     rsi, rcx
     je      pv_ends_with                    ; the same length: the same name
     jb      .no

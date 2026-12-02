@@ -552,6 +552,50 @@ public sealed unsafe class PathTests
     }
 
     /// <summary>
+    /// A wildcard dNSName is held to the excluded names it may stand for (x509-limbo's
+    /// CVE-2025-61727 case; Go's fix - RFC 5280 and RFC 9525 together leave it open, and the
+    /// defensive reading refuses): "*.example.com" may be "bar.example.com" (RFC 9525 6.3: one
+    /// label), so an excluded base "bar.example.com" - one label more than the wildcard's rest,
+    /// in any case, of a one-octet label too, "example.com" under "*.com" - refuses it as if the
+    /// name were that name. A base two labels below, below a leading dot, elsewhere, or not on a
+    /// label boundary does not; the plain rule still refuses a wildcard inside an excluded base,
+    /// and one outside every permitted base (a permitted "bar.example.com" does not admit
+    /// "*.example.com": the wildcard may stand for names outside it). A name that is no wildcard
+    /// ("f*.example.com", "foo.example.com", and "q.b.example.com" beside an excluded
+    /// "a.b.example.com" - its octets past the first two are that base's tail, so only the "*."
+    /// check keeps it from being read as "*.b.example.com") is held by the plain rule alone.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC5280-4.2.1.10-p1#2")]
+    public void HoldsWildcardsToTheExcludedNamesTheyMayStandFor()
+    {
+        Platform.RequireLinuxX64();
+        using Cert root = Pki.Root("CN=Root");
+        (string Excluded, string Name, bool Refused)[] cases =
+        [
+            ("bar.example.com", "*.example.com", true), ("BAR.Example.COM", "*.example.com", true), ("b.example.com", "*.example.com", true),
+            ("example.com", "*.com", true),
+            ("x.bar.example.com", "*.example.com", false), (".bar.example.com", "*.example.com", false),
+            ("bar.other.com", "*.example.com", false), ("barexample.com", "*.example.com", false),
+            ("example.com", "*.example.com", true), ("bar.example.com", "*.bar.example.com", true),
+            ("foo.example.com", "f*.example.com", false), ("bar.example.com", "foo.example.com", false),
+            ("com", "*.example.com", true), ("bar.exampla.com", "*.example.com", false), ("example.com", "x", false),
+            ("a.b.example.com", "q.b.example.com", false),
+        ];
+        foreach ((string b, string name, bool refused) in cases)
+        {
+            var expected = refused ? (-1, NameError, 0) : (0, None, -1);
+            Assert.True(expected == Constrained(root, Pki.NameConstraints(null, [Gn.Dns(b)]), "CN=leaf", Pki.SubjectAltName(Gn.Dns(name))),
+                $"excluded \"{b}\", name \"{name}\"");
+        }
+
+        Assert.Equal((-1, NameError, 0),
+            Constrained(root, Pki.NameConstraints([Gn.Dns("bar.example.com")]), "CN=leaf", Pki.SubjectAltName(Gn.Dns("*.example.com"))));
+        Assert.Equal((0, None, -1),
+            Constrained(root, Pki.NameConstraints([Gn.Dns("example.com")]), "CN=leaf", Pki.SubjectAltName(Gn.Dns("*.example.com"))));
+    }
+
+    /// <summary>
     /// rfc822Name constraints (4.2.1.10): a base with an '@' is one mailbox (its local part the
     /// same octets, its host ignoring case), a host's base the mailboxes at that host, a leading
     /// "." the mailboxes in the domains below; a name without '@' is no mailbox and lies in no

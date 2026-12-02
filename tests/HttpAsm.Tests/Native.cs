@@ -1663,6 +1663,42 @@ internal static unsafe partial class Native
     internal static partial int ChainVerify(ChainResult* result, TrustStore* store, byte** certificates, nuint* lengths,
         nuint count, PathOptions* options, void* work, nuint workSize);
 
+    /// <summary>int httpasm_identity_dns(extensions, name, length) (M3 step 6e, RFC 9525): the end entity's subjectAltName
+    /// dNSNames against a DNS-ID reference (label by label, ASCII case ignored, the left-most wildcard for one label).</summary>
+    /// <param name="extensions">The end entity's extensions (httpasm_certificate_extensions'), or null.</param>
+    /// <param name="name">The reference name's octets (A-labels).</param>
+    /// <param name="length">Their count.</param>
+    /// <returns>1 a dNSName matches, 0 none does, -1 null extensions or a reference that is no name.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_identity_dns")]
+    internal static partial int IdentityDns(X509Extensions* extensions, byte* name, nuint length);
+
+    /// <summary>int httpasm_identity_ip(extensions, address, length) (M3 step 6e): the end entity's subjectAltName
+    /// iPAddresses against an IP-ID reference, octet for octet.</summary>
+    /// <param name="extensions">The end entity's extensions, or null.</param>
+    /// <param name="address">The reference address: 4 or 16 octets.</param>
+    /// <param name="length">Its octets.</param>
+    /// <returns>1 an iPAddress matches, 0 none does, -1 null arguments or another length.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_identity_ip")]
+    internal static partial int IdentityIp(X509Extensions* extensions, byte* address, nuint length);
+
+    /// <summary>int httpasm_identity_host(extensions, host, length) (M3 step 6e, RFC 9110 4.3.4): a URI host's reference
+    /// identity checked - an IP literal (bare, or IPv6 in brackets) as an IP-ID, any other host as a DNS-ID.</summary>
+    /// <param name="extensions">The end entity's extensions, or null.</param>
+    /// <param name="host">The host's octets.</param>
+    /// <param name="length">Their count.</param>
+    /// <returns>1 matched, 0 not, -1 null extensions, no host, or a host that is neither a name nor an address.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_identity_host")]
+    internal static partial int IdentityHost(X509Extensions* extensions, byte* host, nuint length);
+
+    /// <summary>int httpasm_ip_parse(address, text, length) (M3 step 6e): an IPv4address or IPv6address (RFC 3986) into
+    /// its octets.</summary>
+    /// <param name="address">Receives 4 or 16 octets (16 octets of room).</param>
+    /// <param name="text">The text (null with a length of 0).</param>
+    /// <param name="length">Its octets.</param>
+    /// <returns>4 an IPv4 address, 16 an IPv6 address, -1 no address.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_ip_parse")]
+    internal static partial int IpParse(byte* address, byte* text, nuint length);
+
     /// <summary>int httpasm_pkcs12_load(p12, key, pfx, length, password, password_length) (M3 step 5): a PKCS #12
     /// file opened - its MAC verified, its contents decrypted, the first key prepared, the certificates listed with
     /// the key's chain first.</summary>

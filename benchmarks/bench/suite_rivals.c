@@ -5470,6 +5470,110 @@ static void pv_add(void)
     }
 }
 
+/* ---- service identity (M3 step 6e): BENCH_PATH_DIR's ECDSA leaf (subjectAltName DNS:example.com,
+ * DNS:www.example.com) asked for a host: a name it holds (its second dNSName), a name it does not
+ * hold (every dNSName compared), an IPv6 literal (parsed; no iPAddress there). Ours:
+ * httpasm_identity_host over the leaf's extensions, read once (an engine reads them for its
+ * handshake anyway): each call walks the subjectAltName's GeneralNames. OpenSSL: X509_check_host
+ * and X509_check_ip_asc over the leaf decoded once: each call decodes the subjectAltName
+ * extension (X509_get_ext_d2i) and walks it. */
+
+/* One identity case: its row's label, the host asked, and the answer both must give. */
+typedef struct {
+    const char *label;
+    const char *host;
+    int expected;
+} id_case;
+
+static id_case id_cases[] = {
+    { "a name the leaf holds (www.example.com, its second dNSName)", "www.example.com", 1 },
+    { "a name it does not hold (every dNSName compared)", "other.example.com", 0 },
+    { "an IPv6 literal (parsed; no iPAddress to match)", "2001:db8::1", 0 },
+};
+
+typedef int (*openssl_check_host_fn)(void *x, const char *chk, size_t chklen, unsigned int flags, char **peername);
+typedef int (*openssl_check_ip_asc_fn)(void *x, const char *address, unsigned int flags);
+static openssl_check_host_fn openssl_id_check_host;
+static openssl_check_ip_asc_fn openssl_id_check_ip;
+static void *id_x509;                                   /* OpenSSL's leaf, decoded once */
+
+/* bench_identity_host: see bench.h. Each build's reading of the leaf is made once, in a slot of its
+ * own (PV_BUILDS); an answer other than the case's aborts the run (a row timing a wrong answer would
+ * be meaningless). */
+void bench_identity_host(const bench_build *b, const bench_case *c, long calls)
+{
+    const id_case *k = (const id_case *)(const void *)c->data;
+    static const bench_build *builds[PV_BUILDS];
+    static httpasm_certificate certificates[PV_BUILDS];
+    static httpasm_x509_extensions extensions[PV_BUILDS];
+    int slot = 0;
+    while (slot < PV_BUILDS - 1 && builds[slot] != NULL && builds[slot] != b)
+        slot++;
+    if (builds[slot] != b) {
+        if (b->api.httpasm_certificate_read(&certificates[slot], pv_chains[0].der[2], pv_chains[0].length[2]) != 0
+            || b->api.httpasm_certificate_extensions(&extensions[slot], &certificates[slot]) != 0) {
+            fprintf(stderr, "bench: rivals: the ECDSA leaf does not read in this build\n");
+            abort();
+        }
+        builds[slot] = b;
+    }
+    const uint8_t *host = (const uint8_t *)k->host;
+    size_t length = strlen(k->host);
+    if (b->api.httpasm_identity_host(&extensions[slot], host, length) != k->expected) {
+        fprintf(stderr, "bench: rivals: identity_host answers otherwise for %s in this build\n", k->host);
+        abort();
+    }
+    int answer = 0;
+    for (long i = 0; i < calls; i++)
+        answer |= b->api.httpasm_identity_host(&extensions[slot], host, length);
+    bench_sink = (size_t)calls + (size_t)answer;
+}
+
+/* openssl_identity_host: X509_check_host (a name) or X509_check_ip_asc (an address's text) `calls`
+ * times over the leaf decoded once. */
+static void openssl_identity_host(const bench_build *b, const bench_case *c, long calls)
+{
+    (void)b;
+    const id_case *k = (const id_case *)(const void *)c->data;
+    int is_ip = strchr(k->host, ':') != NULL;
+    size_t length = strlen(k->host);
+    int answer = is_ip ? openssl_id_check_ip(id_x509, k->host, 0) : openssl_id_check_host(id_x509, k->host, length, 0, NULL);
+    if (answer != k->expected) {
+        fprintf(stderr, "bench: rivals: OpenSSL answers %d for %s\n", answer, k->host);
+        abort();
+    }
+    int any = 0;
+    if (is_ip)
+        for (long i = 0; i < calls; i++)
+            any |= openssl_id_check_ip(id_x509, k->host, 0);
+    else
+        for (long i = 0; i < calls; i++)
+            any |= openssl_id_check_host(id_x509, k->host, length, 0, NULL);
+    bench_sink = (size_t)calls + (size_t)any;
+}
+
+static bench_rival id_rivals[] = { { openssl_name, openssl_identity_host } };
+
+/* id_add: the identity cases over BENCH_PATH_DIR's ECDSA leaf (pv_add read it), OpenSSL beside each
+ * when its check functions load and it decodes the leaf. */
+static void id_add(void)
+{
+    if (pv_chains[0].der[2] == NULL)
+        return;                                         /* no BENCH_PATH_DIR: no leaf */
+    void *crypto = dlopen("libcrypto.so.3", RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD);
+    int openssl = 0;
+    if (crypto != NULL && openssl_pv_d2i != NULL) {
+        openssl_id_check_host = (openssl_check_host_fn)dlsym(crypto, "X509_check_host");
+        openssl_id_check_ip = (openssl_check_ip_asc_fn)dlsym(crypto, "X509_check_ip_asc");
+        const unsigned char *p = pv_chains[0].der[2];
+        id_x509 = openssl_pv_d2i(NULL, &p, (long)pv_chains[0].length[2]);
+        openssl = openssl_id_check_host != NULL && openssl_id_check_ip != NULL && id_x509 != NULL;
+    }
+    for (size_t i = 0; i < sizeof id_cases / sizeof id_cases[0]; i++)
+        add("identity_host", id_cases[i].label, &id_cases[i], strlen(id_cases[i].host), bench_identity_host,
+            openssl ? id_rivals : NULL, openssl ? 1 : 0);
+}
+
 /* add: registers one rivals case. name, input, data, length: as bench_case's (the octets are the
  * length); run: HttpAsm's batch; rivals, count: the rivals beside it. */
 static void add(const char *name, const char *input, const void *data, size_t length, bench_batch run, const bench_rival *rivals,
@@ -5570,6 +5674,7 @@ void bench_suite_rivals(void)
     ts_add();                               /* M3 step 6b: the system bundle into a store, and a search of it */
     pr_add();                               /* the PEM reader (v2: sixteen characters a step) */
     pv_add();                               /* M3 step 6c: a server's chain validated from its root */
+    id_add();                               /* M3 step 6e: its leaf's service identity (pv_add read the leaf) */
     int pbkdf2 = openssl_load_pbkdf2() == 0;
     add("pbkdf2_hmac_sha256", "2048 iterations, 32 octets", sha, 32, bench_pbkdf2_sha256, pbkdf2 ? pbkdf2_sha256_rivals : NULL, pbkdf2 ? 1 : 0);
     add("pbkdf2_hmac_sha1", "2048 iterations, 32 octets", sha, 32, bench_pbkdf2_sha1, pbkdf2 ? pbkdf2_sha1_rivals : NULL, pbkdf2 ? 1 : 0);

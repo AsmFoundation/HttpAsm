@@ -4116,6 +4116,56 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
         OpenSSL's `X509_verify_cert` over the same list - its own chain building - (41 rounds): the
         ECDSA chain 288 us, 3.1x 3.5.9 and 4.0x 3.0.13; the RSA chain 94.6 us, 1.9x and 4.5x -
         about 5 us over the validation (282 us and 88.8 us in the same runs).
+      - **6e: service identity** (done 2026-12-02). `asn1/identity.asm`: whether the end entity
+        names the server the client meant to reach (RFC 9525). `httpasm_identity_dns` (a DNS-ID
+        against subjectAltName's dNSNames: label by label, ASCII case ignored, an absolute name's
+        trailing "." left out on either side; the wildcard as 9525 6.3 has it - "*" the whole of
+        the left-most label, once, standing for exactly one label - and nothing else: a partial
+        label ("ba*.example.com"), a "*" further right or inside an A-label make the dNSName
+        invalid, ignored; a wildcard over a single label ("*.com") is refused, as no CA may issue
+        one; a reference must be a name in RFC 1123's preferred syntax - LDH labels of 1 to 63
+        octets, 253 in all, the last not all digits, so "8.8.8.8" is never a host name - its
+        U-labels the caller's to turn into A-labels), `httpasm_identity_ip` (an IP-ID octet for
+        octet: no network matching; an IPv4-mapped address is another address),
+        `httpasm_identity_host` (RFC 9110 4.3.4's choice from a URI's host: a literal IPv4 or IPv6
+        address - bare, or in brackets - is an IP-ID, any other host a DNS-ID) and
+        `httpasm_ip_parse` (RFC 3986's IPv4address and IPv6address: no leading zeros, no
+        inet_aton shorthands, no zones; never a write past the address's 16 octets). The subject's
+        common name is never read (9525 2, 9110 4.3.4: a CN-ID MUST NOT be used): a certificate
+        without subjectAltName names no service. And a fix to 6c that the identity work found:
+        CVE-2025-61727's shape (x509-limbo's cve::cve-2025-61727 - a CA excluding
+        bar.example.com, an end entity for *.example.com, the client asking for bar.example.com -
+        which 6c had validated): a wildcard dNSName is now held to every excluded subtree it may
+        stand for (an excluded base one label longer than the wildcard's rest), as Go's fix
+        holds it; RFC 5280 and RFC 9525 together leave the case open, and the defensive reading
+        refuses. *Proven by* `IdentityTests` (7: names label by label in every case, the
+        wildcard rule's every position and count, the common name never used, references that
+        are no names, addresses octet for octet, the address parser against .NET's - 19 texts
+        taken, 37 refused, 16 canary octets past the address checked on every call - and the
+        host's choice) and `PathTests`' wildcard-under-exclusion test (16 cases); the coverage
+        gate (every block and branch edge of `identity.asm` but 5 listed: the subjectAltName reads
+        that `httpasm_certificate_extensions` already made, and an empty name no caller passes);
+        mutation testing (36 mutations, 31 of `identity.asm` and 5 of the 6c fix: all caught - two
+        after tests were added, the address parser's room check, whose loss wrote two octets
+        past the address while the answer still said -1, and the fix's wildcard check);
+        `tests/fuzz/identity.c` (new: every tier's answers the same, case and an absolute name's
+        dot changing nothing, a match only where the rule allows one, the IP-ID computed apart,
+        the address parser against glibc's inet_pton on both families - glibc refuses an IPv4
+        octet's leading zero too - and the host's choice: 100 million inputs in 14 minutes,
+        counted, no finding, 323 kept as the corpus); and x509-limbo with every case's expected_peer_name checked
+        through `httpasm_identity_host` after the path: all 932 valid cases' names match, and the
+        check turns 2,814 invalid cases that 6d's probe let through (BetterTLS's name constraint
+        cases, webpki's SAN mismatches and wildcard rules, RFC 5280's underscore and an address in
+        a dNSName) into failures; 65 remain, none of them identity's - 15 CRLs (step 7), 27 CA/Browser
+        Forum profile rules (the common name's consistency with the SANs, key sizes, EKU
+        pedantry, a CA certificate as the leaf), 21 pedantic RFC 5280 rules, 2 maximum depths:
+        6g's list. Against OpenSSL's `X509_check_host` and `X509_check_ip_asc` over the same
+        leaf (41 rounds; a leaf of two dNSNames): a name it holds 146 ns, 4.1x 3.5.9 and 4.4x
+        3.0.13; a name it does not hold 117 ns, 5.0x and 5.2x; an IPv6 literal 71 ns, 8.4x and
+        8.8x - the same code at every tier (names of 11 to 17 octets: nothing to vectorize). The
+        next lever, if one is ever wanted (a handshake costs 2,000 times more): a presented name
+        compared before it is checked for syntax - equal to a reference already checked, it is a
+        name.
    7. **Revocation.** OCSP (RFC 6960: the response read and verified - the responder's
       authority, CA or delegated, its freshness, a nonce: RFC 9654; RFC 9919's profile), stapled
       or fetched; CRLs, supplied or fetched (their scope, freshness, delta CRLs; RFC 10007's

@@ -160,7 +160,8 @@
     X(httpasm_path_work)            \
     X(httpasm_path_validate)        \
     X(httpasm_chain_work)           \
-    X(httpasm_chain_verify)
+    X(httpasm_chain_verify)         \
+    X(httpasm_identity_host)
 
 #define BENCH_API_FIELD(name) __typeof__(&name) name;
 
@@ -406,6 +407,11 @@ void bench_path_validate(const bench_build *b, const bench_case *c, long calls);
  * own, then validated), serverAuth asked at a time inside the validity, `calls` times
  * (suite_rivals.c). */
 void bench_chain_verify(const bench_build *b, const bench_case *c, long calls);
+
+/* bench_identity_host: httpasm_identity_host of the case's host over BENCH_PATH_DIR's ECDSA leaf's
+ * extensions, read once in the build's own slot (each call walks the subjectAltName), `calls` times
+ * (suite_rivals.c). */
+void bench_identity_host(const bench_build *b, const bench_case *c, long calls);
 
 /* bench_hkdf_expand: httpasm_hkdf_sha256_expand of the case's length (its data is the info),
  * from a fixed 32-octet PRK, `calls` times: TLS 1.3's key schedule is made of such calls

@@ -228,6 +228,27 @@ LIB_B=/path/to/before ROUNDS=5 benchmarks/tls.sh 10   # the A/B: the tree agains
 
 ## Results
 
+**2026-12-02: service identity (M3 step 6e).** `rivals/identity_host/*` (new): `BENCH_PATH_DIR`'s
+ECDSA leaf (subjectAltName: two dNSNames, example.com and www.example.com) asked for a host.
+Ours: each call `httpasm_identity_host` over the leaf's extensions, read once (an engine has
+read them for its handshake): the host's kind chosen, the reference's syntax checked, the
+subjectAltName's names walked. OpenSSL: `X509_check_host` for a name, `X509_check_ip_asc` for an
+address's text, over the leaf decoded once: each call decodes the subjectAltName extension and
+walks it. Each build's answer is checked before its row is timed. 41 rounds; the 3.5.9 and
+3.0.13 rows are two runs.
+
+| Host | ours (best) | v1 | OpenSSL 3.5.9 | OpenSSL 3.0.13 | paired |
+|---|---:|---:|---:|---:|---|
+| a name the leaf holds (its second dNSName) | 146 ns | 144 ns | 597 ns | 616 ns | 4.1x 3.5.9, 4.4x 3.0.13 |
+| a name it does not hold (every dNSName compared) | 117 ns | 120 ns | 585 ns | 628 ns | 5.0x, 5.2x |
+| an IPv6 literal (parsed; no iPAddress to match) | 71 ns | 71 ns | 597 ns | 636 ns | 8.4x, 8.8x |
+
+The same code runs at every tier: names of 11 to 17 octets leave nothing to vectorize. A name
+the leaf does not hold is the quicker answer here: its length differs from both dNSNames', so
+no octet is compared. The next lever, should one be wanted (a handshake costs 2,000 times
+more): a presented name compared before its syntax is checked - equal to a reference that was
+checked, it is a name.
+
 **2026-12-02: path building (M3 step 6d).** `rivals/chain_verify/*` (new): the same two chains as
 `path_validate`'s, received as a TLS client gets them - the certificate_list [leaf, CA] - with the
 root in a trust store once. Ours: each call `httpasm_chain_verify` over the list - both
