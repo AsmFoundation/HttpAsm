@@ -4668,8 +4668,8 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
           store and options.revocation, OpenSSL's store under CRL_CHECK_ALL - which then gives its
           recorded verdict on every case; without them the tree's build would have aborted, its
           verdicts no longer LimboTests'): every case 621 ms, 3.4x OpenSSL 3.5.9's 2,141 ms; the
-          CRL cases' group, the rest, 17.2 ms, 2.6x. The next levers, measured: about 200 us of a
-          validation's 556 are the SHA-256 of the CA's 397 KB TBSCertList, which both libraries
+          CRL cases' group, the rest, 17.2 ms, 2.6x. The next levers, measured: more than half of a
+          validation's 556 us is the SHA-256 of the CA's 397 KB TBSCertList, which both libraries
           verify in every validation - its digest made once, when the CRL is added, would spare
           it; and for the lookups a branch-free lower bound and the identical issuer's shortcut.
       - **7a's first lever: the lookups** (done 2026-12-02). `ha_crl_find`'s binary search
@@ -4695,6 +4695,41 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
         every block, every edge but its four listed), and 9 mutations - 8 caught; 1 equivalent:
         the tail's sign read from bit 30 instead of 31, which agree for every difference
         `.key_compare` answers (-255 to 255).
+      - **7a's second lever: a CRL's digest made once** (done 2026-12-02). Every validation verified
+        each CRL's signature over its TBSCertList, hashing the whole list - more than half of the
+        512 us a path with the 10,000-entry fixture took (OpenSSL pays it too: its check_crl calls
+        X509_CRL_verify each time). The store now makes the digest when it adds the CRL
+        (`httpasm_crl_record` grows to 456 octets: `digest_hash`, `digest_length`, `digest`), by
+        `ha_signature_digest` - `httpasm_signature_verify`'s very body in a mode with no key and no
+        signature, so the AlgorithmIdentifier is read exactly as a verification reads it and the
+        digest is always the one it takes: SHA-256, -384 or -512 for ECDSA, PKCS #1 v1.5 and
+        RSASSA-PSS (the hash its parameters name); none for pure EdDSA (it signs the list itself),
+        an algorithm the library does not verify, or a malformed one. `rv_verify` then calls
+        `ha_signature_verify_given`, the same body again with the block given: its `.digest` takes
+        the block when its hash is the algorithm's (never otherwise: listed unreachable, the block
+        was made for this algorithm) and copies the hash's own octet count - 32, 48 or 64, never
+        the block's length field, so a record in the caller's memory cannot make the copy overrun
+        the frame. A CRL without a digest is verified over its list as before. The trade: an add
+        hashes the list once (about 300 us for the fixture: 2.39 to 2.71 ms at the best tier, 1.57x
+        slower at v1, where SHA-256 has no SHA extensions), and each validation is spared it (512
+        to 224 us with both CRLs). `bench.sh ab 3ba26ccf`, three processes: path_validate with
+        both CRLs 2.30x faster at the best tier and 6.6x at v1, chain_verify 2.27x and 6.5x -
+        about 4.0x OpenSSL 3.5.9 now, 4.9x 3.0.13 -; crl_store_add 1.13x and 1.57x slower;
+        path_validate and chain_verify without revocation, every TLS handshake (certificate
+        signatures go through the same body) and crl_find, no difference. *Proven by*
+        `CrlStoreTests.MakesEachCrlsDigestOnceWhenAdded` (the digest of each algorithm against
+        .NET's SHA-2 of the TBSCertList - ECDSA under each hash, PKCS #1 under SHA-256 and SHA-512,
+        RSASSA-PSS under SHA-384 -, the octets past it zeros, and none for Ed25519, Ed448,
+        ecdsa-with-SHA1 and ECDSA with parameters), and
+        `RevocationTests.VerifiesEachCrlByTheDigestMadeWhenAdded` (the CA's CRLs under each ECDSA
+        hash validate and their forged twins are WHY_SIGNATURE; one octet of a record's digest
+        changed after the add - RevocationSpec's Tamper hook, writing what a caller must not - and
+        the authentic CRL fails its signature: the stored digest is what is verified); the
+        coverage gate (certsig.asm, crlstore.asm and revocation.asm every block; one edge listed);
+        13 mutations, all caught (six by a crash: a digest scheme's exit or EdDSA's lost, the
+        mode or the block not kept - the body then reads a key that is not there); the stack
+        check, unchanged (13,624 octets for an add - the digest's frames lie beside the canonical
+        form's, not under them - and 9,832 for a validation with revocation).
    8. **Certificate Transparency.** SCTs from the certificate, the TLS extension and OCSP
       (RFC 6962; RFC 9162's version 2 read), their signatures checked against a supplied log
       list, and a policy (how many, from which logs, by the certificate's lifetime).

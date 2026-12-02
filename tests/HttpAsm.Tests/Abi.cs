@@ -1541,8 +1541,9 @@ internal unsafe struct ChainResult
     public ulong Reserved;
 }
 
-/// <summary>httpasm_crl_record (httpasm.h, M3 step 7a): one CRL as a CRL store holds it, 384 octets. Read-only for
-/// callers.</summary>
+/// <summary>httpasm_crl_record (httpasm.h, M3 step 7a): one CRL as a CRL store holds it, 456 octets. Read-only for
+/// callers - path validation verifies the CRL's signature over the digest it keeps (a test that writes the digest is
+/// the one way to show that).</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal unsafe struct CrlRecord
 {
@@ -1572,6 +1573,18 @@ internal unsafe struct CrlRecord
 
     /// <summary>Its extensions, read.</summary>
     public X509CrlExtensions Extensions;
+
+    /// <summary>HTTPASM_HASH_* of its signature's digest, made once when added (3 SHA-256, 4 SHA-384, 5 SHA-512); 0
+    /// when it has none - pure EdDSA signs the list itself, and an algorithm the library does not verify signs
+    /// nothing it takes.</summary>
+    public uint DigestHash;
+
+    /// <summary>The digest's octets: 32, 48, 64.</summary>
+    public uint DigestLength;
+
+    /// <summary>The TBSCertList's digest under <see cref="DigestHash"/>: what validations verify the signature
+    /// over.</summary>
+    public fixed byte Digest[64];
 
     /// <summary>Reserved.</summary>
     public fixed ulong Reserved[2];

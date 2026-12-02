@@ -2410,7 +2410,9 @@ void httpasm_trust_store_free(httpasm_trust_store *store);
                                            delta CRLs only). Consulted, but not under
                                            HTTPASM_PATH_STRICT (HTTPASM_REVOCATION_WHY_PROFILE) */
 
-/* One CRL as a store holds it (384 octets): read-only for callers. */
+/* One CRL as a store holds it (456 octets): read-only for callers - footgun: path validation
+ * verifies the CRL's signature over the digest kept here, so a record written to after its add
+ * verifies a signature over octets the record no longer holds. */
 typedef struct httpasm_crl_record {
     uint64_t name_hash;                 /* XXH64 of its issuer's canonical form */
     uint32_t next;                      /* the next CRL of its bucket, as its index + 1 (0: none) */
@@ -2422,6 +2424,16 @@ typedef struct httpasm_crl_record {
     uint64_t index_count;               /* the entries: crl.entries */
     httpasm_crl crl;                    /* its parts: pointers into der */
     httpasm_x509_crl_extensions extensions; /* its extensions, read (pointers into der) */
+    uint32_t digest_hash;               /* (7a) HTTPASM_HASH_* of its signature's digest, made once
+                                           when added: SHA-256, -384 or -512 by its
+                                           signatureAlgorithm; 0 when it has none to make - pure
+                                           EdDSA signs the TBSCertList itself, and an algorithm
+                                           the library does not verify signs nothing it takes */
+    uint32_t digest_length;             /* its octets: 32, 48, 64 */
+    uint8_t digest[64];                 /* the TBSCertList's digest under that hash: what each
+                                           validation verifies the signature over, so none hashes
+                                           the whole list again (290 us for one of 10,000
+                                           entries) */
     uint64_t reserved[2];
 } httpasm_crl_record;
 
@@ -2450,7 +2462,7 @@ typedef struct httpasm_crl_query {
 } httpasm_crl_query;
 
 /* The capacity a store needs for `crls` CRLs listing `entries` revoked certificates in all,
- * whose DER takes der_octets: 384 octets a CRL, 32 an entry (its place in the sorted index),
+ * whose DER takes der_octets: 456 octets a CRL, 32 an entry (its place in the sorted index),
  * the DER, the buckets and alignment; SIZE_MAX when it passes 64 bits. httpasm_crl_read's
  * crl.entries counts a CRL's entries; without reading, der_octets / 20 bounds them (an entry is
  * 20 octets at least). A room of that size holds them, whatever its alignment. */
@@ -2478,9 +2490,12 @@ int httpasm_crl_store_init(httpasm_crl_store *store, void *room, size_t capacity
  * crl-duplicate-revoked-serial), or one serial listed for more than 64 certificate issuers (an
  * indirect CRL's entries of one serial are walked at each lookup: the bound keeps that short) -
  * nothing kept for -1 and -3; -2 when the room does not hold it
- * (384 octets, its DER and 32 octets an entry beyond what it holds). Its signature is not
- * checked here (above). Needs about 14 KiB of stack (the issuer's canonical form,
- * httpasm_name_canonical's own; a page at a time). */
+ * (456 octets, its DER and 32 octets an entry beyond what it holds). Its signature is not
+ * checked here (above), but its digest is made here, once: the TBSCertList hashed by its
+ * signatureAlgorithm's hash (the record's digest_hash), so every validation verifies the
+ * signature over it instead of hashing the list again - an add costs that hash more (about 300
+ * us for a list of 10,000 entries), each validation that much less. Needs about 14 KiB of stack
+ * (the issuer's canonical form, httpasm_name_canonical's own; a page at a time). */
 int httpasm_crl_store_add(httpasm_crl_store *store, const uint8_t *der, size_t length);
 
 /* Adds every "X509 CRL" block of a PEM text (RFC 7468 6). Each block is measured first and

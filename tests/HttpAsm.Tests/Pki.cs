@@ -288,6 +288,11 @@ internal static class Pki
         string[]? userPolicies = null, nuint? workSize = null, uint depth = 0, RevocationSpec? revocation = null)
     {
         using NativeCrlStore? crls = revocation is null || revocation.NoStore ? null : new NativeCrlStore(revocation.Crls);
+        if (crls is not null)
+        {
+            revocation!.Tamper?.Invoke(crls);
+        }
+
         var judge = new Revocation { Crls = crls is null ? null : crls.Store, Flags = revocation?.Flags ?? 0 };
         nuint room = Native.TrustStoreRoom(1, (nuint)anchor.Length);
         void* storeRoom = NativeMemory.Alloc(room);
@@ -391,6 +396,11 @@ internal static class Pki
         string[]? userPolicies = null, nuint? workSize = null, int offset = 0, uint depth = 0, RevocationSpec? revocation = null)
     {
         using NativeCrlStore? crls = revocation is null || revocation.NoStore ? null : new NativeCrlStore(revocation.Crls);
+        if (crls is not null)
+        {
+            revocation!.Tamper?.Invoke(crls);
+        }
+
         var judge = new Revocation { Crls = crls is null ? null : crls.Store, Flags = revocation?.Flags ?? 0 };
         nuint room = Native.TrustStoreRoom((nuint)anchors.Length, (nuint)anchors.Sum(a => a.Length));
         void* storeRoom = NativeMemory.Alloc(room);

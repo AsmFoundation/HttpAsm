@@ -1,6 +1,8 @@
+using System.Formats.Asn1;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using Xunit;
 using static HttpAsm.Tests.Revocations;
@@ -24,7 +26,7 @@ public sealed unsafe class CrlStoreTests
     public void SizesItsStructuresAsTheHeaderSays()
     {
         Platform.RequireLinuxX64();
-        Assert.Equal(384u, Native.StructSize(65));
+        Assert.Equal(456u, Native.StructSize(65));
         Assert.Equal((uint)Unsafe.SizeOf<CrlRecord>(), Native.StructSize(65));
         Assert.Equal(64u, Native.StructSize(66));
         Assert.Equal((uint)Unsafe.SizeOf<CrlStore>(), Native.StructSize(66));
@@ -35,7 +37,7 @@ public sealed unsafe class CrlStoreTests
         Assert.Equal(0u, Native.StructSize(69));
     }
 
-    /// <summary>The room is httpasm.h's formula - 392 octets a CRL, 32 an entry, the DER, 192 of alignment, then an
+    /// <summary>The room is httpasm.h's formula - 464 octets a CRL, 32 an entry, the DER, 192 of alignment, then an
     /// eight-thousandth and 512 more for the buckets - and SIZE_MAX when any step passes 64 bits.</summary>
     /// <param name="crls">The CRLs.</param>
     /// <param name="entries">Their entries.</param>
@@ -48,7 +50,7 @@ public sealed unsafe class CrlStoreTests
     public void SizesItsRoom(ulong crls, ulong entries, ulong der)
     {
         Platform.RequireLinuxX64();
-        ulong core = (crls * 392) + (entries * 32) + der + 192;
+        ulong core = (crls * 464) + (entries * 32) + der + 192;
         Assert.Equal((nuint)(core + (core >> 13) + 512), Native.CrlStoreRoom((nuint)crls, (nuint)entries, (nuint)der));
         Assert.Equal(nuint.MaxValue, Native.CrlStoreRoom(nuint.MaxValue / 300, 0, 0));
         Assert.Equal(nuint.MaxValue, Native.CrlStoreRoom(0, nuint.MaxValue / 16, 0));
@@ -622,6 +624,62 @@ public sealed unsafe class CrlStoreTests
         Assert.Equal(0, Find(record, &entry, [.. start, 0x01, 0x02, 0x03], issuer));
     }
 
+    /// <summary>
+    /// A CRL's digest is made once, when the store adds it (7a's lever), by its signatureAlgorithm's hash: SHA-256,
+    /// SHA-384 or SHA-512 of its TBSCertList for ECDSA, PKCS #1 v1.5 and RSASSA-PSS (the hash its parameters name), the
+    /// octets past it zeros; none for pure EdDSA (Ed25519 signs the list itself), an algorithm the library does not
+    /// verify (ecdsa-with-SHA1) or a malformed one (ECDSA with parameters). The CRL is added either way: its signature
+    /// is verified in a validation alone (the signatures here are ECDSA's whatever the algorithm says).
+    /// </summary>
+    [Fact]
+    public void MakesEachCrlsDigestOnceWhenAdded()
+    {
+        Platform.RequireLinuxX64();
+        using RSA rsa = RSA.Create(2048);
+        byte[] Ecdsa(HashAlgorithmName hash) => X509SignatureGenerator.CreateForECDsa(Issuer.Key).GetSignatureAlgorithmIdentifier(hash);
+        byte[] Pkcs1(HashAlgorithmName hash) =>
+            X509SignatureGenerator.CreateForRSA(rsa, RSASignaturePadding.Pkcs1).GetSignatureAlgorithmIdentifier(hash);
+        byte[] Pss(HashAlgorithmName hash) => X509SignatureGenerator.CreateForRSA(rsa, RSASignaturePadding.Pss).GetSignatureAlgorithmIdentifier(hash);
+        var cases = new (string Name, byte[] Algorithm, HashAlgorithmName Hash, uint Digest)[]
+        {
+            ("ecdsa-with-SHA256", Ecdsa(HashAlgorithmName.SHA256), HashAlgorithmName.SHA256, 3),
+            ("ecdsa-with-SHA384", Ecdsa(HashAlgorithmName.SHA384), HashAlgorithmName.SHA384, 4),
+            ("ecdsa-with-SHA512", Ecdsa(HashAlgorithmName.SHA512), HashAlgorithmName.SHA512, 5),
+            ("sha256WithRSAEncryption", Pkcs1(HashAlgorithmName.SHA256), HashAlgorithmName.SHA256, 3),
+            ("sha512WithRSAEncryption", Pkcs1(HashAlgorithmName.SHA512), HashAlgorithmName.SHA512, 5),
+            ("RSASSA-PSS over SHA-384", Pss(HashAlgorithmName.SHA384), HashAlgorithmName.SHA384, 4),
+            ("Ed25519", [0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70], HashAlgorithmName.SHA256, 0),
+            ("Ed448", [0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x71], HashAlgorithmName.SHA256, 0),
+            ("ecdsa-with-SHA1", [0x30, 0x09, 0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x01], HashAlgorithmName.SHA1, 0),
+            ("ecdsa-with-SHA256 with NULL parameters",
+                [0x30, 0x0C, 0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02, 0x05, 0x00], HashAlgorithmName.SHA256, 0),
+        };
+        foreach ((string name, byte[] algorithm, HashAlgorithmName hash, uint digest) in cases)
+        {
+            byte[] crl = CrlFactory.Make(new CrlShape
+            {
+                Issuer = Issuer.Name.RawData,
+                Entries = null,
+                Extensions = [AuthorityKeyId(KeyId(Issuer)), CrlNumber(1)],
+                ThisUpdate = ThisUpdate,
+                NextUpdate = NextUpdate,
+                Algorithm = algorithm,
+                Hash = hash,
+                Key = Issuer.Key,
+            });
+            using var store = new NativeCrlStore([crl]);
+            Assert.True(store.Added[0] == 1, $"{name}: added {store.Added[0]}");
+            CrlRecord* record = Native.CrlStoreRecord(store.Store, 0);
+            Assert.True(record->DigestHash == digest, $"{name}: digest hash {record->DigestHash}");
+            byte[] tbs = new AsnReader(crl, AsnEncodingRules.DER).ReadSequence().ReadEncodedValue().ToArray();
+            byte[] expected = digest switch { 3 => SHA256.HashData(tbs), 4 => SHA384.HashData(tbs), 5 => SHA512.HashData(tbs), _ => [] };
+            Assert.True(record->DigestLength == (uint)expected.Length, $"{name}: digest length {record->DigestLength}");
+            Assert.Equal(expected, new ReadOnlySpan<byte>(record->Digest, expected.Length).ToArray());
+            Assert.True(new ReadOnlySpan<byte>(record->Digest + expected.Length, 64 - expected.Length).IndexOfAnyExcept((byte)0) < 0,
+                $"{name}: past the digest, zeros");
+        }
+    }
+
     /// <summary>httpasm_crl_record_find over a record and a serial (the C ABI's lookup).</summary>
     /// <param name="record">The record.</param>
     /// <param name="entry">Receives the entry.</param>
@@ -652,7 +710,7 @@ public sealed unsafe class CrlStoreTests
     public void RefusesEveryOverflowOfTheRoom()
     {
         Platform.RequireLinuxX64();
-        Assert.Equal(nuint.MaxValue, Native.CrlStoreRoom(nuint.MaxValue / 392, (nuint)1 << 58, 0));
+        Assert.Equal(nuint.MaxValue, Native.CrlStoreRoom(nuint.MaxValue / 464, (nuint)1 << 58, 0));
         Assert.Equal(nuint.MaxValue, Native.CrlStoreRoom(0, 0, nuint.MaxValue - 200));
         // a core whose eight-thousandth fits but whose last 512 octets do not
         ulong core = ulong.MaxValue / 8193 * 8192;

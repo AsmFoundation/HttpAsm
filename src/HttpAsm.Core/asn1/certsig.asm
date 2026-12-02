@@ -2,7 +2,11 @@
 ; asn1/certsig.asm - signatures under X.509's AlgorithmIdentifiers (M3 step 6a): a certificate's by
 ; its issuer's key (httpasm_certificate_verify), and any structure signed the same way - a CRL, an
 ; OCSP response (step 7) - over its signed octets (httpasm_signature_verify). Path validation
-; (asn1/path.asm) calls these for every link of a chain.
+; (asn1/path.asm) calls these for every link of a chain. Two internal entries split a signature's
+; digest from its verification (M3 step 7a's lever): ha_signature_digest makes the digest a
+; verification under an algorithm would make, and ha_signature_verify_given verifies over such a
+; digest instead of hashing the data again - a CRL store hashes each list once, when it is added,
+; where every validation would hash it again.
 ;
 ; The algorithms, by the AlgorithmIdentifier's OBJECT IDENTIFIER and parameters:
 ;   ecdsa-with-SHA256, -SHA384, -SHA512 (1.2.840.10045.4.3.2-4; RFC 5758 3.2: parameters absent),
@@ -125,18 +129,35 @@ SV_SALT     equ 408                         ; PSS's salt length
 SV_HASH     equ 416                         ; HTTPASM_HASH_* of the signature (dword)
 SV_MGF      equ 420                         ; PSS: MGF1's hash (dword; 0: another function)
 SV_DLEN     equ 424                         ; the digest's octets (dword)
-SV_FRAME    equ 440                         ; (8 mod 16: with the six pushes, rsp 16-aligned)
+SV_MODE     equ 428                         ; 1: ha_signature_digest's run - the digest alone, no key (dword)
+SV_GIVEN    equ 432                         ; ha_signature_verify_given's digest block, or 0: the data hashed
+SV_OUT      equ 440                         ; ha_signature_digest's block to fill
+SV_FRAME    equ 456                         ; (8 mod 16: with the six pushes, rsp 16-aligned)
+
+; A digest block (httpasm_crl_record's digest_hash, digest_length, digest): the hash (dword), its
+; octets (dword), the digest (64 octets). The layout is the record's, checked when this assembles.
+DG_HASH     equ 0
+DG_LENGTH   equ 4
+DG_OCTETS   equ 8
+    times -((httpasm_crl_record.digest_length - httpasm_crl_record.digest_hash != DG_LENGTH) | (httpasm_crl_record.digest - httpasm_crl_record.digest_hash != DG_OCTETS)) db 0
 
 global httpasm_signature_verify:function (httpasm_signature_verify.end - httpasm_signature_verify)
 align 16
 httpasm_signature_verify:
     CS_PROLOGUE SV_FRAME
+    mov     qword [rbp + SV_GIVEN], 0       ; no digest given: the data hashed here
+.verify:
+    ; (ha_signature_verify_given joins here, SV_GIVEN its block: its arguments are these and one more)
+    mov     rax, [rbp + SV_FRAME + 56]      ; the seventh argument (past the pushes and the return)
+    mov     [rbp + SV_SIG_LEN], rax
+    mov     dword [rbp + SV_MODE], 0
+.body:
+    ; (ha_signature_digest joins here: mode 1, no key, no signature - the algorithm read as for a
+    ; verification, so the digest it makes is always the one a verification takes)
     mov     [rbp + SV_KEY], rdi
     mov     [rbp + SV_DATA], rcx
     mov     [rbp + SV_LEN], r8
     mov     [rbp + SV_SIG], r9
-    mov     rax, [rbp + SV_FRAME + 56]      ; the seventh argument (past the pushes and the return)
-    mov     [rbp + SV_SIG_LEN], rax
     ; AlgorithmIdentifier ::= SEQUENCE { algorithm OBJECT IDENTIFIER, parameters ANY OPTIONAL },
     ; the input exactly that
     mov     r12, rsi
@@ -222,6 +243,8 @@ httpasm_signature_verify:
     jnz     .bad                            ; RFC 5758 3.2: the parameters MUST be absent
     add     eax, HTTPASM_HASH_SHA256        ; (SHA-256, -384, -512: consecutive codes)
     mov     [rbp + SV_HASH], eax
+    cmp     dword [rbp + SV_MODE], 0
+    jne     .digest_only                    ; ha_signature_digest: the hash known, no key to judge
     mov     rbx, [rbp + SV_KEY]
     mov     eax, [rbx + httpasm_public_key.kind]
     mov     edx, 32                         ; the order's octets, by the curve
@@ -270,6 +293,8 @@ httpasm_signature_verify:
 .pkcs1_named:
     add     eax, HTTPASM_HASH_SHA256
     mov     [rbp + SV_HASH], eax
+    cmp     dword [rbp + SV_MODE], 0
+    jne     .digest_only                    ; ha_signature_digest: the hash known, no key to judge
     mov     rbx, [rbp + SV_KEY]
     cmp     dword [rbx + httpasm_public_key.kind], HTTPASM_KEY_RSA
     jne     .bad                            ; an RSASSA-PSS key signs PSS alone (RFC 4055 1.2)
@@ -388,6 +413,8 @@ httpasm_signature_verify:
     ja      .unsupported
     cmp     eax, [rbp + SV_MGF]
     jne     .unsupported
+    cmp     dword [rbp + SV_MODE], 0
+    jne     .digest_only                    ; ha_signature_digest: the parameters read, no key to judge
     ; the key: rsaEncryption's takes any PSS parameters, and so does an id-RSASSA-PSS key without
     ; parameters (pss_hash 0); one with parameters binds the signature's to its own: the same
     ; hash, and the same salt length - RFC 9846 4.3.3 has a certificate signature's parameters
@@ -420,6 +447,8 @@ httpasm_signature_verify:
 
     ; ---- EdDSA: the signed octets themselves (pure EdDSA)
 .ed25519:
+    cmp     dword [rbp + SV_MODE], 0
+    jne     .no_digest                      ; pure EdDSA signs the octets themselves: no digest to make
     test    r14d, r14d
     jnz     .bad                            ; RFC 8410 6: the parameters MUST be absent
     mov     rbx, [rbp + SV_KEY]
@@ -434,6 +463,8 @@ httpasm_signature_verify:
     call    httpasm_ed25519_verify
     jmp     .verdict
 .ed448:
+    cmp     dword [rbp + SV_MODE], 0
+    jne     .no_digest                      ; (as Ed25519)
     test    r14d, r14d
     jnz     .bad
     mov     rbx, [rbp + SV_KEY]
@@ -462,10 +493,47 @@ httpasm_signature_verify:
 .out:
     CS_EPILOGUE SV_FRAME
 
+    ; ---- ha_signature_digest's end: the data's digest under SV_HASH into the caller's block - its
+    ; hash, its octets, the digest - and the hash as the answer
+.digest_only:
+    call    .digest
+    mov     rdi, [rbp + SV_OUT]
+    mov     eax, [rbp + SV_HASH]
+    mov     [rdi + DG_HASH], eax
+    mov     ecx, [rbp + SV_DLEN]
+    mov     [rdi + DG_LENGTH], ecx
+    lea     rsi, [rbp + SV_DIGEST]
+    add     rdi, DG_OCTETS
+    rep     movsb                           ; (32, 48 or 64 octets)
+    mov     eax, [rbp + SV_HASH]
+    jmp     .out
+.no_digest:
+    xor     eax, eax
+    jmp     .out
+
 ; .digest (local; called from the body, rsp 8 mod 16 inside: it pads): the data's digest under
-; SV_HASH into SV_DIGEST, its octets into SV_DLEN. Clobbers the caller-saved registers.
+; SV_HASH into SV_DIGEST, its octets into SV_DLEN - the given block's when SV_GIVEN names one made
+; under this hash (ha_signature_verify_given: the data then not read at all), else the data hashed.
+; The block's octets are SV_HASH's own (32, 48 or 64: (hash - 1) x 16 for SHA-256, -384, -512),
+; never its length field: a block in the caller's memory cannot make the copy overrun the frame.
+; Clobbers the caller-saved registers.
 .digest:
     sub     rsp, 8
+    mov     rax, [rbp + SV_GIVEN]
+    test    rax, rax
+    jz      .digest_hash
+    mov     ecx, [rax + DG_HASH]
+    cmp     ecx, [rbp + SV_HASH]
+    jne     .digest_hash                    ; (never: the block was made for this very algorithm)
+    dec     ecx
+    shl     ecx, 4                          ; SHA-256 (3) 32, SHA-384 (4) 48, SHA-512 (5) 64
+    mov     [rbp + SV_DLEN], ecx
+    lea     rsi, [rax + DG_OCTETS]
+    lea     rdi, [rbp + SV_DIGEST]
+    rep     movsb
+    add     rsp, 8
+    ret
+.digest_hash:
     mov     edi, [rbp + SV_HASH]
     mov     rsi, [rbp + SV_DATA]
     mov     rdx, [rbp + SV_LEN]
@@ -474,6 +542,59 @@ httpasm_signature_verify:
     mov     [rbp + SV_DLEN], eax
     add     rsp, 8
     ret
+.end:
+
+; -----------------------------------------------------------------------------
+; int ha_signature_verify_given(const httpasm_public_key *key, const uint8_t *algorithm,
+;                               size_t algorithm_length, const uint8_t *data, size_t length,
+;                               const uint8_t *signature, size_t signature_length,
+;                               const void *given)
+;   httpasm_signature_verify's answers (0, -1, -4), the data's digest given: given is a digest
+;   block (DG_*: httpasm_crl_record's digest_hash, digest_length, digest) that ha_signature_digest
+;   made of these very data under this very algorithm, taken instead of hashing the data again when
+;   its hash is the algorithm's (a block of another hash is never taken: the data are hashed then).
+;   data and length stay the signed octets: pure EdDSA signs them, and has no digest. The cost a
+;   CRL's signature would pay in every validation - hashing its whole TBSCertList (290 us for one
+;   of 10,000 entries) - is paid once, when the store adds it. Internal (ha_): asn1/revocation.asm.
+;   Footgun (for internal callers): a block not made of these data verifies a signature over
+;   other octets - the store makes it of the very DER it keeps, read-only after the add.
+; -----------------------------------------------------------------------------
+global ha_signature_verify_given:function hidden (ha_signature_verify_given.end - ha_signature_verify_given)
+align 16
+ha_signature_verify_given:
+    CS_PROLOGUE SV_FRAME
+    mov     rax, [rbp + SV_FRAME + 64]      ; the eighth argument (past the pushes, the return and the seventh)
+    mov     [rbp + SV_GIVEN], rax
+    jmp     httpasm_signature_verify.verify ; (the same frame: its body reads the seventh argument there)
+.end:
+
+; -----------------------------------------------------------------------------
+; int ha_signature_digest(const uint8_t *algorithm, size_t algorithm_length, const uint8_t *data,
+;                         size_t length, void *block)
+;   The digest httpasm_signature_verify verifies a signature under that AlgorithmIdentifier over:
+;   the algorithm read exactly as there (its very body, in a mode with no key and no signature, so
+;   a block made here always meets its verification's hash), data[0..length) hashed under its hash
+;   into block (DG_*: the hash, its octets, the digest in 64 octets of room). Returns the hash
+;   (HTTPASM_HASH_SHA256, _SHA384, _SHA512); 0 when the algorithm signs the data themselves
+;   (Ed25519, Ed448: no digest to make); -4 or -1 as httpasm_signature_verify answers an algorithm
+;   it does not verify or a malformed one. block is written only for a hash. Internal (ha_):
+;   asn1/crlstore.asm, once a CRL is added.
+; -----------------------------------------------------------------------------
+global ha_signature_digest:function hidden (ha_signature_digest.end - ha_signature_digest)
+align 16
+ha_signature_digest:
+    CS_PROLOGUE SV_FRAME
+    mov     [rbp + SV_OUT], r8
+    mov     qword [rbp + SV_GIVEN], 0
+    mov     qword [rbp + SV_SIG_LEN], 0
+    mov     dword [rbp + SV_MODE], 1
+    mov     r8, rcx                         ; the body's registers: no key, the algorithm, its
+    mov     rcx, rdx                        ; octets, the data, theirs, no signature
+    mov     rdx, rsi
+    mov     rsi, rdi
+    xor     edi, edi
+    xor     r9d, r9d
+    jmp     httpasm_signature_verify.body
 .end:
 
 ; -----------------------------------------------------------------------------

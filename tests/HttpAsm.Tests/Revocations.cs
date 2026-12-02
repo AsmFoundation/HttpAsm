@@ -13,7 +13,9 @@ namespace HttpAsm.Tests;
 /// <param name="Crls">The CRLs' DER; a CRL the store refuses stays out (its add's answer is kept).</param>
 /// <param name="Flags">HTTPASM_REVOCATION_* (<see cref="Revocations.EndEntity"/>, <see cref="Revocations.Soft"/>).</param>
 /// <param name="NoStore">Point the revocation block at no store at all (its crls NULL): every status undetermined.</param>
-internal sealed record RevocationSpec(byte[][] Crls, uint Flags = 0, bool NoStore = false);
+/// <param name="Tamper">A test's hook, run on the store once its CRLs are in and before the validation: it writes what a
+/// caller must not (a record's digest) to show what the library reads. Null: nothing.</param>
+internal sealed record RevocationSpec(byte[][] Crls, uint Flags = 0, bool NoStore = false, Action<NativeCrlStore>? Tamper = null);
 
 /// <summary>
 /// A CRL store in native memory (M3 step 7a): a room of httpasm_crl_store_room's size for exactly these CRLs (their

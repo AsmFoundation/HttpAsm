@@ -244,6 +244,17 @@ LIB_B=/path/to/before ROUNDS=5 benchmarks/tls.sh 10   # the A/B: the tree agains
 
 ## Results
 
+**2026-12-02: a CRL's digest made once (M3 step 7a's second lever).** `bench.sh ab 3ba26ccf`
+(three processes, every verdict unanimous): `path_validate` with both CRLs consulted 2.30x faster
+at the best tier and 6.6x at v1 (512 to 224 us), `chain_verify` 2.27x and 6.5x (515 to 227 us) -
+now about 4.0x OpenSSL 3.5.9's 904 us and 4.9x 3.0.13's 1,110; `crl_store_add` 1.13x slower at the
+best tier and 1.57x at v1 (2.39 to 2.71 ms: the add now hashes the list once); without revocation,
+`path_validate`, `chain_verify` and every `tls/handshake` row no difference, nor `crl_find`. Each
+validation verified the CA's CRL over its 397 KB TBSCertList - about 290 us of SHA-256 every time,
+which OpenSSL's `check_crl` pays too; the store makes the digest when it adds the CRL
+(`ha_signature_digest`, the verifier's own body in a digest-only mode) and the validation verifies
+the signature over it (`ha_signature_verify_given`).
+
 **2026-12-02: the CRL lookups, branch-free (M3 step 7a's first lever).** `bench.sh ab 06ac7a77`
 (three processes, every verdict unanimous): `crl_find` of a listed serial 1.48x faster at the best
 tier and 1.50x at v1 (244 to 166 ns), of a serial not listed 1.23x and 1.23x (45.3 to 36.5 ns, now

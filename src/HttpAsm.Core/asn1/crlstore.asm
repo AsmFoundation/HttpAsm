@@ -48,6 +48,7 @@ extern httpasm_name_canonical               ; asn1/x500.asm
 extern httpasm_name_equal
 extern httpasm_pem_read                     ; asn1/pem.asm
 extern ha_xxh64                             ; compress/xxh64.asm
+extern ha_signature_digest                  ; asn1/certsig.asm: a CRL's digest, made once
 
 CS_CANONICAL_MAX equ 8192                   ; an issuer's canonical form at most (longer: refused)
 CS_BUCKETS_MIN   equ 16
@@ -113,7 +114,7 @@ section .text
 ; -----------------------------------------------------------------------------
 ; size_t httpasm_crl_store_room(size_t crls, size_t entries, size_t der_octets)
 ;   The capacity a store needs for that many CRLs listing that many entries in all, whose DER
-;   takes der_octets: base = crls x (384 + 8) + entries x 32 + der_octets + 192 (each DER copy
+;   takes der_octets: base = crls x (456 + 8) + entries x 32 + der_octets + 192 (each DER copy
 ;   rounded up to 8, the buckets', the data's and the top's alignments), and base / 8,192 + 512
 ;   more for the buckets (init gives them at most capacity / 16,384 octets, 64 at least). SIZE_MAX
 ;   when it passes 64 bits (no allocation holds it).
@@ -765,6 +766,16 @@ cs_place:
     xor     eax, eax                        ; held already: the slot stays free
     jmp     .out
 .link:
+    ; ---- its signature's digest, made once (7a's lever): each validation verifies the signature
+    ; over it (asn1/revocation.asm's rv_verify) and never hashes the list again - a CRL of 10,000
+    ; entries is 400 KB, 290 us of SHA-256 a validation. No digest for pure EdDSA (it signs the
+    ; list itself) nor for an algorithm the library does not verify: the block stays zeros
+    mov     rdi, [r15 + httpasm_crl_record.crl + httpasm_crl.signature_algorithm]
+    mov     rsi, [r15 + httpasm_crl_record.crl + httpasm_crl.signature_algorithm_length]
+    mov     rdx, [r15 + httpasm_crl_record.crl + httpasm_crl.tbs]
+    mov     rcx, [r15 + httpasm_crl_record.crl + httpasm_crl.tbs_length]
+    lea     r8, [r15 + httpasm_crl_record.digest_hash]
+    call    ha_signature_digest
     mov     rcx, [rbp + CP_BUCKET]
     mov     rdx, [r12 + httpasm_crl_store.index]
     mov     eax, [rdx + rcx * 4]

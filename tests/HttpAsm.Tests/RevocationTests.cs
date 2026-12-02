@@ -602,6 +602,50 @@ public sealed class RevocationTests
         Assert.True(v is { Status: -1, Error: Unknown, Index: 0, Reason: WhyAlgorithm }, v.ToString());
     }
 
+    /// <summary>
+    /// A CRL's signature is verified over the digest the store made when it added the CRL (7a's lever: no validation
+    /// hashes the list again): the CA's CRLs under ecdsa-with-SHA256, -SHA384 and -SHA512 each validate, and their
+    /// forged twins (another key) are WHY_SIGNATURE; and the digest is what is verified - one octet of the record's
+    /// digest changed after the add, the CA's authentic CRL fails its signature (WHY_SIGNATURE) while the root's
+    /// untouched CRL still serves the CA.
+    /// </summary>
+    [Fact]
+    public void VerifiesEachCrlByTheDigestMadeWhenAdded()
+    {
+        using var h = new Hierarchy();
+        using var other = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        foreach (HashAlgorithmName hash in new[] { HashAlgorithmName.SHA256, HashAlgorithmName.SHA384, HashAlgorithmName.SHA512 })
+        {
+            byte[] algorithm = X509SignatureGenerator.CreateForECDsa(h.Ca.Key).GetSignatureAlgorithmIdentifier(hash);
+            byte[] Signed(ECDsa key) => CrlFactory.Make(new CrlShape
+            {
+                Issuer = h.Ca.Name.RawData,
+                Entries = null,
+                Extensions = [AuthorityKeyId(KeyId(h.Ca)), CrlNumber(1)],
+                ThisUpdate = ThisUpdate,
+                NextUpdate = NextUpdate,
+                Algorithm = algorithm,
+                Hash = hash,
+                Key = key,
+            });
+            Verdict v = h.Judge([Signed(h.Ca.Key), h.RootCrl()]);
+            Assert.True(v.Status == 0, $"{hash.Name}: {v}");
+            Verdict forged = h.Judge([Signed(other), h.RootCrl()]);
+            Assert.True(forged is { Status: -1, Error: Unknown, Index: 0, Reason: WhySignature }, $"{hash.Name}: {forged}");
+        }
+
+        // the digest is what is verified: one octet of the CA's CRL's (record 0) changed after the add
+        static unsafe void Spoil(NativeCrlStore store)
+        {
+            CrlRecord* record = Native.CrlStoreRecord(store.Store, 0);
+            Assert.Equal(3u, record->DigestHash);
+            record->Digest[0] ^= 1;
+        }
+
+        Verdict spoiled = Pki.Validate(h.Root.Der, [h.Leaf.Der, h.Ca.Der], revocation: new RevocationSpec([Crl(h.Ca), h.RootCrl()], Tamper: Spoil));
+        Assert.True(spoiled is { Status: -1, Error: Unknown, Index: 0, Reason: WhySignature }, spoiled.ToString());
+    }
+
     /// <summary>An anchor taken as given (HTTPASM_PATH_ANCHOR_AS_GIVEN) is its name and key alone: RFC 10007's keyUsage
     /// is not judged on it - a root without keyUsage signs the CA's CRL then, and not otherwise.</summary>
     [Fact]

@@ -1198,7 +1198,7 @@ endstruc
 HTTPASM_CRL_RECORD_DELTA            equ 1       ; httpasm_crl_record.flags: a delta CRL
 HTTPASM_CRL_RECORD_PROFILE          equ 2       ; breaks a tolerable MUST of RFC 5280 5 (STRICT refuses)
 
-; One CRL as a store holds it (384 octets, struct id 65): its hash and bucket link first (a search
+; One CRL as a store holds it (456 octets, struct id 65): its hash and bucket link first (a search
 ; touches one line a CRL), then its DER, its sorted entry index, its parts and extensions.
 struc httpasm_crl_record
     .name_hash:         resq 1      ; XXH64 of its issuer's canonical form
@@ -1210,6 +1210,9 @@ struc httpasm_crl_record
     .index_count:       resq 1
     .crl:               resb httpasm_crl_size                   ; its parts: pointers into der
     .extensions:        resb httpasm_x509_crl_extensions_size   ; its extensions, read
+    .digest_hash:       resd 1      ; HTTPASM_HASH_* of its signature's digest, made when added (0: none)
+    .digest_length:     resd 1      ; its octets (32, 48, 64)
+    .digest:            resb 64     ; the TBSCertList's digest: what validations verify the signature over
     .reserved:          resq 2
 endstruc
 

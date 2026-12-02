@@ -59,6 +59,7 @@ extern httpasm_general_name_read
 extern httpasm_name_canonical               ; asn1/x500.asm
 extern httpasm_name_equal
 extern httpasm_signature_verify             ; asn1/certsig.asm
+extern ha_signature_verify_given            ; (over the digest the store made: 7a's lever)
 extern httpasm_public_key_read              ; asn1/x509.asm
 extern ha_xxh64                             ; compress/xxh64.asm
 
@@ -602,23 +603,33 @@ rv_crl:
 
 ; -----------------------------------------------------------------------------
 ; rv_verify: rbx = the context, rdi = a record -> eax 0 when the CRL issuer's key (.cur_key) made
-;   its signature over its TBSCertList under its signatureAlgorithm (httpasm_signature_verify),
-;   else -1 with .why raised (WHY_ALGORITHM for an algorithm the library does not verify, else
-;   WHY_SIGNATURE). Clobbers the caller-saved registers.
+;   its signature over its TBSCertList under its signatureAlgorithm, else -1 with .why raised
+;   (WHY_ALGORITHM for an algorithm the library does not verify, else WHY_SIGNATURE). Over the
+;   digest the store made when it added the CRL (ha_signature_verify_given: the list is not hashed
+;   again - 290 us for one of 10,000 entries), or, without one (pure EdDSA signs the list itself),
+;   over the list (httpasm_signature_verify). Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 align 16
 rv_verify:
-    sub     rsp, 24                         ; (rsp 16-aligned at the call; [rsp] the 7th argument)
+    sub     rsp, 24                         ; (rsp 16-aligned at the call; [rsp], [rsp + 8] the 7th and 8th arguments)
     mov     rax, rdi
     mov     rcx, [rax + httpasm_crl_record.crl + httpasm_crl.signature_length]
     mov     [rsp], rcx                      ; signature_length: the stack's argument
+    lea     rcx, [rax + httpasm_crl_record.digest_hash]
+    mov     [rsp + 8], rcx                  ; the digest block (ha_signature_verify_given's alone)
     mov     rdi, [rbx + ha_rv.cur_key]
     mov     rsi, [rax + httpasm_crl_record.crl + httpasm_crl.signature_algorithm]
     mov     rdx, [rax + httpasm_crl_record.crl + httpasm_crl.signature_algorithm_length]
     mov     rcx, [rax + httpasm_crl_record.crl + httpasm_crl.tbs]
     mov     r8, [rax + httpasm_crl_record.crl + httpasm_crl.tbs_length]
     mov     r9, [rax + httpasm_crl_record.crl + httpasm_crl.signature]
+    cmp     dword [rax + httpasm_crl_record.digest_hash], 0
+    je      .whole
+    call    ha_signature_verify_given
+    jmp     .verified
+.whole:
     call    httpasm_signature_verify
+.verified:
     add     rsp, 24
     test    eax, eax
     jz      .out
