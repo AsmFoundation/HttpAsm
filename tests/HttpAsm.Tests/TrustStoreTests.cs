@@ -37,7 +37,8 @@ public sealed unsafe class TrustStoreTests
     // ---- the structures and the room ----------------------------------------------------------------
 
     /// <summary>The three structures are the sizes the header gives them, in .NET's copies too
-    /// (httpasm_struct_size 58, 59, 60), and the table ends after them.</summary>
+    /// (httpasm_struct_size 58, 59, 60). The table's end is checked by the newest structures' test
+    /// (PathTests: path validation's 61-63 follow these).</summary>
     [Fact]
     public void SizesItsStructuresAsTheHeaderSays()
     {
@@ -48,7 +49,6 @@ public sealed unsafe class TrustStoreTests
         Assert.Equal((uint)Unsafe.SizeOf<TrustStore>(), Native.StructSize(59));
         Assert.Equal(32u, Native.StructSize(60));
         Assert.Equal((uint)Unsafe.SizeOf<TrustQuery>(), Native.StructSize(60));
-        Assert.Equal(0u, Native.StructSize(61));                    // past the table
     }
 
     /// <summary>

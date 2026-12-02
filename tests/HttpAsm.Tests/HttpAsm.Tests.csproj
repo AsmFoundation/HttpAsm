@@ -80,6 +80,10 @@
     <!-- The certificates OpenSSL signs under every algorithm the verifier takes (data/certsig/
          make-openssl.sh: run once, committed), which CertificateVerifyTests verify (M3 step 6a). -->
     <None Include="data/certsig/*.crt" CopyToOutputDirectory="PreserveNewest" />
+    <!-- The benchmarks' chains, an ECDSA and an RSA web PKI chain (PathTests.WritesTheBenchmarksChains:
+         run once, committed), which benchmarks/bench's rivals/path_validate times and
+         PathTests.ValidatesTheBenchmarksChains holds valid (M3 step 6c). -->
+    <None Include="data/path/*.der" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>

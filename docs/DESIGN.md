@@ -4018,6 +4018,56 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
         against the commit before, three processes unanimous). The trust store's load of the
         system bundle follows: 1.48 ms, 5.4x 3.5.9 (it was 1.41x) and 21.7x 3.0.13, 3.6-3.7x the
         commit before; its largest part is now the anchors' RSA keys' preparation (0.8 ms).
+      - **6c: path validation** (done 2026-12-02). `asn1/path.asm`: `httpasm_path_validate`
+        (RFC 5280 6.1 over a path from a trust store's anchor: the certificates in TLS's order,
+        options of a time, initial-explicit-policy, -policy-mapping-inhibit and -any-policy-inhibit,
+        a purpose and a user-initial-policy-set; the answer an error of twenty and the certificate
+        it names, and on success the user-constrained policy set) and `httpasm_path_work` (the
+        caller's room: 70,720 octets and 512 a certificate - nothing allocated). Each certificate
+        is read, its issuer compared with the name above (7.1), its signature verified by the key
+        above (6a: SHA-1 and the rest refused as ALGORITHM, not SIGNATURE), its validity held; a
+        critical extension the library does not process refuses it; every certificate that issues
+        another must be a v3 CA by basicConstraints, keyCertSign where it has keyUsage, within every
+        pathLenConstraint (self-issued CAs not counted); and the purpose asked holds of the end
+        entity's extKeyUsage and every CA's that has one. Name constraints are held CA by CA -
+        each certificate's names against each CA above it, which gives RFC 5280's intersection of
+        permitted and union of excluded subtrees without building a set - over dNSName (labels on
+        the left, a leading "." for below only), rfc822Name (mailbox, host, domain), the URI's host
+        (a URI whose host is no domain name refusing its certificate under URI constraints, as
+        4.2.1.10 says), iPAddress (address and mask, one family) and directoryName (the base's RDNs
+        beginning the name's, compared as canonical forms), the subject's emailAddress when there is
+        no subjectAltName; the forms it cannot compare refuse the path where a CA constrains them
+        (NAME_FORM). Policies are RFC 9618's graph: a node is its valid_policy and flags, its
+        expected_policy_set computed from its certificate's mappings when asked, its parents never
+        stored (a node made through the anyPolicy node above says so; every other node's parents
+        are the nodes expecting its policy), each depth a contiguous range of the pool - so the
+        graph is linear, mappings, deletion, pruning and the three inhibitors included, and the
+        output is the set alone (9618 4.2). Beyond 6.1, as validators practice it: the anchor's
+        own validity, basicConstraints, keyUsage, name constraints, extKeyUsage and critical
+        extensions held (HTTPASM_PATH_ANCHOR_AS_GIVEN reads 6.1 to the letter), a CA's extKeyUsage
+        restricting the purpose, a certificate twice refused (6.1's MUST NOT). Bounds: 32
+        certificates, 2^20 name comparisons, 1,024 policy nodes, 8 KiB canonical names - WORK past
+        any, never a guess. *Proven by* `PathTests` (33: every rule broken and kept, each error
+        named by its certificate; name constraints in every form, list and position - the anchor's,
+        a CA's own names, self-issued CAs, the comparison bound; policies by hand-computed RFC 9618
+        graphs - assertions, anyPolicy, the user's set, mappings through a node and through the
+        anyPolicy node, inhibited mappings, requireExplicitPolicy at each distance, inhibitAnyPolicy
+        and self-issued CAs, the graph's bound while it grows, expands and maps; built by `Pki`, a
+        test PKI over .NET's CertificateRequest with raw DER for the extensions .NET lacks);
+        the coverage gate (PathTests at v1-v3: every block of `path.asm`, every branch edge but 18
+        listed - re-reads of DER a reader checked before, a length guard its callers keep, the
+        set's entries that the node bound keeps from filling); mutation testing (39 mutations: 38
+        caught - one only once a dNSName equal to a leading-dot base was tested, one by the test
+        host's crash when a loop ran past its first slot - and one equivalent, the v3 check before
+        cA, which only a v3 certificate can carry); `tests/fuzz/path.c` (new: the input's
+        TBSCertificates signed by the harness under one Ed25519 key, so mutations reach past the
+        signatures to the names, constraints and policies; every tier's verdict the same, a valid
+        path still valid with the anchor as given: 23.2 million inputs in 30 minutes, no finding,
+        376 kept as the corpus);
+        `tests/native/stack.c` (9,096 octets deep: every smaller stack faults in its guard).
+        Against OpenSSL's `X509_verify_cert` from the same DER (41 rounds): an ECDSA chain (P-256
+        leaf and CA under a P-384 root) 439 us, 3.5x 3.5.9 and 4.6x 3.0.13; an RSA chain (2048-bit
+        under a 4096-bit root) 135 us, 2.1x and 5.4x - the two signatures are nearly all of it.
    7. **Revocation.** OCSP (RFC 6960: the response read and verified - the responder's
       authority, CA or delegated, its freshness, a nonce: RFC 9654; RFC 9919's profile), stapled
       or fetched; CRLs, supplied or fetched (their scope, freshness, delta CRLs; RFC 10007's

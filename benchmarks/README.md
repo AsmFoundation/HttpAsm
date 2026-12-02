@@ -228,6 +228,25 @@ LIB_B=/path/to/before ROUNDS=5 benchmarks/tls.sh 10   # the A/B: the tree agains
 
 ## Results
 
+**2026-12-02: path validation (M3 step 6c).** `rivals/path_validate/*` (new): a TLS server's chain
+validated from its root - `BENCH_PATH_DIR`'s fixtures (tests/HttpAsm.Tests/data/path, written once
+by PathTests.WritesTheBenchmarksChains, which `openssl verify` accepts): an ECDSA chain, a P-384
+root over a P-256 CA and leaf, and an RSA chain, a 4096-bit root over 2048-bit ones, each with the
+extensions a web PKI chain carries. Ours: the root in a trust store once; each call
+`httpasm_path_validate` from the leaf's and the CA's DER, serverAuth asked. OpenSSL: the root in an
+X509_STORE once; each call both certificates decoded (`d2i_X509`: a TLS client gets them as DER),
+an X509_STORE_CTX with purpose sslserver and the same time, `X509_verify_cert`, everything freed.
+41 rounds.
+
+| Chain | ours (best) | v1 | OpenSSL 3.5.9 | OpenSSL 3.0.13 | |
+|---|---:|---:|---:|---:|---|
+| ECDSA (P-256 leaf and CA, P-384 root) | 439 us | 650 us | 1,620 us | 1,984 us | 3.5x 3.5.9, 4.6x 3.0.13 |
+| RSA (2048-bit leaf and CA, 4096-bit root) | 135 us | 306 us | 276 us | 648 us | 2.1x, 5.4x |
+
+The time is the two signatures' (6a's verifiers: P-384's and P-256's, RSA-4096's and RSA-2048's)
+and the CA's key's preparation; the reading, the names, the constraints and the policy graph are
+a few microseconds of it.
+
 **2026-12-02: the PEM reader vectorized (6b's lever).** `rivals/pem_read/*` (new): a block
 decoded from its text - the bundle's first certificate as the bundle holds it, and the tls
 suite's RSA-2048 key (`BENCH_TLS_DIR`'s rsa2048.key: PKCS #8 in 64-character lines). Ours

@@ -5220,6 +5220,201 @@ static void pr_add(void)
         add("pem_read", "an RSA-2048 private key (PKCS #8)", pr_key, pr_key_length, bench_pem_read, openssl ? pr_rivals : NULL, openssl ? 1 : 0);
 }
 
+/* ---- path validation (M3 step 6c): a TLS server's chain validated from its root - BENCH_PATH_DIR's
+ * fixtures (tests/HttpAsm.Tests/data/path, PathTests.WritesTheBenchmarksChains: an ECDSA chain, a
+ * P-384 root over a P-256 CA and leaf, and an RSA chain, a 4096-bit root over 2048-bit ones; each
+ * with the extensions a web PKI chain carries - key identifiers, basicConstraints, keyUsage,
+ * extKeyUsage, certificatePolicies, AIA, CRL distribution points, the leaf's subjectAltName). Ours:
+ * the root added to a trust store once (a store prepares its anchors when it loads); each call
+ * httpasm_path_validate from the leaf's and the CA's DER, serverAuth asked at a time inside the
+ * validity - every certificate read, chained, its signature verified, every rule of RFC 5280 6.1
+ * held. OpenSSL: the root in an X509_STORE once; each call the leaf and the CA decoded from their
+ * DER (d2i_X509: a TLS client gets them so), an X509_STORE_CTX over them with purpose sslserver
+ * and the same time, X509_verify_cert, everything freed. */
+
+enum { PV_CHAINS = 2, PV_BUILDS = 4 };
+
+/* One chain: its three certificates' DER (root, CA, leaf) and their names for the rows. */
+typedef struct {
+    const char *prefix;                                 /* the files' prefix: "ecdsa", "rsa" */
+    const char *label;
+    uint8_t *der[3];                                    /* root, ca, leaf */
+    size_t length[3];
+    void *x509_root;                                    /* OpenSSL's root, decoded once */
+    void *store;                                        /* OpenSSL's store holding it */
+} pv_chain;
+
+static pv_chain pv_chains[PV_CHAINS] = {
+    { "ecdsa", "an ECDSA chain (P-256 leaf and CA, P-384 root)", { 0 }, { 0 }, NULL, NULL },
+    { "rsa", "an RSA chain (2048-bit leaf and CA, 4096-bit root)", { 0 }, { 0 }, NULL, NULL },
+};
+static const int64_t pv_time = 1780272000;              /* 2026-06-01T00:00:00Z: inside every fixture's validity */
+
+typedef void *(*openssl_d2i_x509_fn)(void **a, const unsigned char **pp, long length);
+typedef void *(*openssl_sk_new_null_fn)(void);
+typedef int (*openssl_sk_push_fn)(void *sk, const void *p);
+typedef int (*openssl_ctx_set_purpose_fn)(void *ctx, int purpose);
+typedef void (*openssl_ctx_set_time_fn)(void *ctx, unsigned long flags, int64_t t);
+typedef int (*openssl_verify_cert_fn)(void *ctx);
+static openssl_d2i_x509_fn openssl_pv_d2i;
+static openssl_sk_new_null_fn openssl_pv_sk_new;
+static openssl_sk_push_fn openssl_pv_sk_push;
+static openssl_free_fn openssl_pv_sk_free;
+static openssl_store_new_fn openssl_pv_ctx_new;
+static openssl_store_ctx_init_fn openssl_pv_ctx_init;
+static openssl_ctx_set_purpose_fn openssl_pv_set_purpose;
+static openssl_ctx_set_time_fn openssl_pv_set_time;
+static openssl_verify_cert_fn openssl_pv_verify;
+static openssl_free_fn openssl_pv_ctx_free;
+static openssl_free_fn openssl_pv_x509_free;
+static openssl_store_new_fn openssl_pv_store_new;
+static openssl_store_add_cert_fn openssl_pv_add_cert;
+
+/* bench_path_validate: see bench.h. Each build's anchor is prepared once, in a store of its own
+ * (PV_BUILDS kept per chain; a fifth build reloads the last slot); a path that does not validate
+ * aborts the run (a row timing a refusal would be meaningless). */
+void bench_path_validate(const bench_build *b, const bench_case *c, long calls)
+{
+    const pv_chain *chain = (const pv_chain *)(const void *)c->data;
+    static const bench_build *builds[PV_CHAINS][PV_BUILDS];
+    static httpasm_trust_store stores[PV_CHAINS][PV_BUILDS];
+    static uint8_t *rooms[PV_CHAINS][PV_BUILDS], *works[PV_CHAINS][PV_BUILDS];
+    int which = chain == &pv_chains[0] ? 0 : 1, slot = 0;
+    while (slot < PV_BUILDS - 1 && builds[which][slot] != NULL && builds[which][slot] != b)
+        slot++;
+    if (builds[which][slot] != b) {
+        size_t size = b->api.httpasm_trust_store_room(1, chain->length[0]);
+        free(rooms[which][slot]);
+        free(works[which][slot]);
+        rooms[which][slot] = malloc(size);
+        works[which][slot] = malloc(b->api.httpasm_path_work(2));
+        if (rooms[which][slot] == NULL || works[which][slot] == NULL
+            || b->api.httpasm_trust_store_init(&stores[which][slot], rooms[which][slot], size) != 0
+            || b->api.httpasm_trust_store_add(&stores[which][slot], chain->der[0], chain->length[0]) != 1) {
+            fprintf(stderr, "bench: rivals: the %s root is no anchor in this build\n", chain->prefix);
+            abort();
+        }
+        builds[which][slot] = b;
+    }
+    const httpasm_trust_anchor *anchor = b->api.httpasm_trust_store_anchor(&stores[which][slot], 0);
+    const uint8_t *path[2] = { chain->der[2], chain->der[1] };
+    size_t lengths[2] = { chain->length[2], chain->length[1] };
+    httpasm_path_options options;
+    memset(&options, 0, sizeof options);
+    options.time = pv_time;
+    options.purpose = 1u << 1;                          /* serverAuth */
+    size_t room = b->api.httpasm_path_work(2);
+    int status = 0;
+    for (long i = 0; i < calls; i++) {
+        httpasm_path_result result;
+        status |= b->api.httpasm_path_validate(&result, anchor, path, lengths, 2, &options, works[which][slot], room);
+    }
+    if (status != 0) {
+        fprintf(stderr, "bench: rivals: the %s chain does not validate in this build\n", chain->prefix);
+        abort();
+    }
+    bench_sink = (size_t)calls;
+}
+
+/* openssl_path_validate: X509_verify_cert over the case's chain `calls` times, from the leaf's
+ * and the CA's DER each time (the root's store made once). */
+static void openssl_path_validate(const bench_build *b, const bench_case *c, long calls)
+{
+    (void)b;
+    const pv_chain *chain = (const pv_chain *)(const void *)c->data;
+    int verified = 1;
+    for (long i = 0; i < calls; i++) {
+        const unsigned char *p = chain->der[2], *q = chain->der[1];
+        void *leaf = openssl_pv_d2i(NULL, &p, (long)chain->length[2]);
+        void *ca = openssl_pv_d2i(NULL, &q, (long)chain->length[1]);
+        void *untrusted = openssl_pv_sk_new();
+        openssl_pv_sk_push(untrusted, ca);
+        void *ctx = openssl_pv_ctx_new();
+        openssl_pv_ctx_init(ctx, chain->store, leaf, untrusted);
+        openssl_pv_set_purpose(ctx, 2);                 /* X509_PURPOSE_SSL_SERVER */
+        openssl_pv_set_time(ctx, 0, pv_time);
+        verified &= openssl_pv_verify(ctx) == 1;
+        openssl_pv_ctx_free(ctx);
+        openssl_pv_sk_free(untrusted);
+        openssl_pv_x509_free(ca);
+        openssl_pv_x509_free(leaf);
+    }
+    if (!verified) {
+        fprintf(stderr, "bench: rivals: OpenSSL does not verify the %s chain\n", chain->prefix);
+        abort();
+    }
+    bench_sink = (size_t)calls;
+}
+
+static bench_rival pv_rivals[] = { { openssl_name, openssl_path_validate } };
+
+/* pv_read: a file's octets into a fresh buffer. Returns its length, or 0 when it does not read. */
+static size_t pv_read(const char *dir, const char *prefix, const char *part, uint8_t **out)
+{
+    char path[1024];
+    snprintf(path, sizeof path, "%s/%s-%s.der", dir, prefix, part);
+    FILE *f = fopen(path, "rb");
+    if (f == NULL)
+        return 0;
+    static uint8_t buffer[16384];
+    size_t n = fread(buffer, 1, sizeof buffer, f);
+    fclose(f);
+    *out = malloc(n);
+    if (*out == NULL)
+        return 0;
+    memcpy(*out, buffer, n);
+    return n;
+}
+
+/* pv_add: the path validation cases (BENCH_PATH_DIR's two chains), OpenSSL beside each when its
+ * store functions load and it verifies the chain. */
+static void pv_add(void)
+{
+    const char *dir = getenv("BENCH_PATH_DIR");
+    if (dir == NULL)
+        return;
+    void *crypto = openssl_load_sha1() == 0 ? dlopen("libcrypto.so.3", RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD) : NULL;
+    if (crypto != NULL) {
+        openssl_pv_d2i = (openssl_d2i_x509_fn)dlsym(crypto, "d2i_X509");
+        openssl_pv_sk_new = (openssl_sk_new_null_fn)dlsym(crypto, "OPENSSL_sk_new_null");
+        openssl_pv_sk_push = (openssl_sk_push_fn)dlsym(crypto, "OPENSSL_sk_push");
+        openssl_pv_sk_free = (openssl_free_fn)dlsym(crypto, "OPENSSL_sk_free");
+        openssl_pv_ctx_new = (openssl_store_new_fn)dlsym(crypto, "X509_STORE_CTX_new");
+        openssl_pv_ctx_init = (openssl_store_ctx_init_fn)dlsym(crypto, "X509_STORE_CTX_init");
+        openssl_pv_set_purpose = (openssl_ctx_set_purpose_fn)dlsym(crypto, "X509_STORE_CTX_set_purpose");
+        openssl_pv_set_time = (openssl_ctx_set_time_fn)dlsym(crypto, "X509_STORE_CTX_set_time");
+        openssl_pv_verify = (openssl_verify_cert_fn)dlsym(crypto, "X509_verify_cert");
+        openssl_pv_ctx_free = (openssl_free_fn)dlsym(crypto, "X509_STORE_CTX_free");
+        openssl_pv_x509_free = (openssl_free_fn)dlsym(crypto, "X509_free");
+        openssl_pv_store_new = (openssl_store_new_fn)dlsym(crypto, "X509_STORE_new");
+        openssl_pv_add_cert = (openssl_store_add_cert_fn)dlsym(crypto, "X509_STORE_add_cert");
+    }
+    int openssl = openssl_pv_d2i != NULL && openssl_pv_sk_new != NULL && openssl_pv_sk_push != NULL && openssl_pv_sk_free != NULL
+        && openssl_pv_ctx_new != NULL && openssl_pv_ctx_init != NULL && openssl_pv_set_purpose != NULL && openssl_pv_set_time != NULL
+        && openssl_pv_verify != NULL && openssl_pv_ctx_free != NULL && openssl_pv_x509_free != NULL && openssl_pv_store_new != NULL
+        && openssl_pv_add_cert != NULL;
+    static const char *const parts[3] = { "root", "ca", "leaf" };
+    for (int i = 0; i < PV_CHAINS; i++) {
+        pv_chain *chain = &pv_chains[i];
+        int complete = 1;
+        for (int k = 0; k < 3; k++)
+            complete &= (chain->length[k] = pv_read(dir, chain->prefix, parts[k], &chain->der[k])) != 0;
+        if (!complete) {
+            fprintf(stderr, "bench: rivals: %s/%s-*.der: the chain's files are not all there\n", dir, chain->prefix);
+            continue;
+        }
+        int rival = openssl;
+        if (rival) {
+            const unsigned char *p = chain->der[0];
+            chain->x509_root = openssl_pv_d2i(NULL, &p, (long)chain->length[0]);
+            chain->store = openssl_pv_store_new();
+            rival = chain->x509_root != NULL && chain->store != NULL && openssl_pv_add_cert(chain->store, chain->x509_root) == 1;
+        }
+        add("path_validate", chain->label, chain, chain->length[1] + chain->length[2], bench_path_validate, rival ? pv_rivals : NULL,
+            rival ? 1 : 0);
+    }
+}
+
 /* add: registers one rivals case. name, input, data, length: as bench_case's (the octets are the
  * length); run: HttpAsm's batch; rivals, count: the rivals beside it. */
 static void add(const char *name, const char *input, const void *data, size_t length, bench_batch run, const bench_rival *rivals,
@@ -5319,6 +5514,7 @@ void bench_suite_rivals(void)
     cs_add();                               /* M3 step 6a: a certificate's signature under each algorithm */
     ts_add();                               /* M3 step 6b: the system bundle into a store, and a search of it */
     pr_add();                               /* the PEM reader (v2: sixteen characters a step) */
+    pv_add();                               /* M3 step 6c: a server's chain validated from its root */
     int pbkdf2 = openssl_load_pbkdf2() == 0;
     add("pbkdf2_hmac_sha256", "2048 iterations, 32 octets", sha, 32, bench_pbkdf2_sha256, pbkdf2 ? pbkdf2_sha256_rivals : NULL, pbkdf2 ? 1 : 0);
     add("pbkdf2_hmac_sha1", "2048 iterations, 32 octets", sha, 32, bench_pbkdf2_sha1, pbkdf2 ? pbkdf2_sha1_rivals : NULL, pbkdf2 ? 1 : 0);

@@ -154,7 +154,11 @@
     X(httpasm_trust_store_add_pem)  \
     X(httpasm_trust_store_query)    \
     X(httpasm_trust_store_next)     \
-    X(httpasm_pem_read)
+    X(httpasm_pem_read)             \
+    X(httpasm_trust_store_add)      \
+    X(httpasm_trust_store_anchor)   \
+    X(httpasm_path_work)            \
+    X(httpasm_path_validate)
 
 #define BENCH_API_FIELD(name) __typeof__(&name) name;
 
@@ -389,6 +393,11 @@ void bench_trust_store_find(const bench_build *b, const bench_case *c, long call
 /* bench_pem_read: httpasm_pem_read of the case's text into a room of 16 KiB (the label found, every
  * character checked, then decoded), `calls` times (suite_rivals.c). */
 void bench_pem_read(const bench_build *b, const bench_case *c, long calls);
+
+/* bench_path_validate: httpasm_path_validate of the case's chain (a struct of the fixtures: the
+ * leaf's and the CA's DER) from its root, prepared once in a trust store of the build's own, with
+ * serverAuth asked at a time inside the validity, `calls` times (suite_rivals.c). */
+void bench_path_validate(const bench_build *b, const bench_case *c, long calls);
 
 /* bench_hkdf_expand: httpasm_hkdf_sha256_expand of the case's length (its data is the info),
  * from a fixed 32-octet PRK, `calls` times: TLS 1.3's key schedule is made of such calls

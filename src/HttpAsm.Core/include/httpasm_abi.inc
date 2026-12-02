@@ -1194,6 +1194,65 @@ struc httpasm_trust_query
 endstruc
 
 ; -----------------------------------------------------------------------------
+; Path validation (asn1/path.asm, M3 step 6c: RFC 5280 6.1 with RFC 9618's policy graph):
+; what a validation is asked (48 octets), a policy of the result's set (16), the result (32);
+; struct size ids 61-63. httpasm.h documents each field.
+; -----------------------------------------------------------------------------
+HTTPASM_PATH_MAX                    equ 32      ; certificates in a path, the anchor not counted
+HTTPASM_PATH_POLICY_NODES           equ 1024    ; the policy graph's nodes, every depth together
+
+HTTPASM_PATH_EXPLICIT_POLICY        equ 1       ; httpasm_path_options.flags
+HTTPASM_PATH_INHIBIT_MAPPING        equ 2
+HTTPASM_PATH_INHIBIT_ANY_POLICY     equ 4
+HTTPASM_PATH_ANCHOR_AS_GIVEN        equ 8
+
+HTTPASM_PATH_ERROR_NONE             equ 0       ; httpasm_path_result.error
+HTTPASM_PATH_ERROR_MALFORMED        equ 1
+HTTPASM_PATH_ERROR_UNSIGNED         equ 2
+HTTPASM_PATH_ERROR_ALGORITHM        equ 3
+HTTPASM_PATH_ERROR_SIGNATURE        equ 4
+HTTPASM_PATH_ERROR_KEY              equ 5
+HTTPASM_PATH_ERROR_NOT_YET_VALID    equ 6
+HTTPASM_PATH_ERROR_EXPIRED          equ 7
+HTTPASM_PATH_ERROR_ISSUER           equ 8
+HTTPASM_PATH_ERROR_NOT_CA           equ 9
+HTTPASM_PATH_ERROR_PATH_LENGTH      equ 10
+HTTPASM_PATH_ERROR_KEY_USAGE        equ 11
+HTTPASM_PATH_ERROR_NAME             equ 12
+HTTPASM_PATH_ERROR_NAME_FORM        equ 13
+HTTPASM_PATH_ERROR_POLICY           equ 14
+HTTPASM_PATH_ERROR_CRITICAL         equ 15
+HTTPASM_PATH_ERROR_PURPOSE          equ 16
+HTTPASM_PATH_ERROR_LENGTH           equ 17
+HTTPASM_PATH_ERROR_WORK             equ 18
+HTTPASM_PATH_ERROR_DUPLICATE        equ 19
+
+HTTPASM_PATH_ANY_POLICY             equ 1       ; httpasm_path_result.flags
+
+struc httpasm_path_options
+    .time:              resq 1      ; seconds since 1970-01-01T00:00:00Z
+    .flags:             resd 1      ; HTTPASM_PATH_*
+    .purpose:           resd 1      ; an HTTPASM_EKU_* bit, or 0
+    .policies:          resq 1      ; user-initial-policy-set: OIDs' whole DER; NULL: any-policy
+    .policies_length:   resq 1
+    .reserved:          resq 2
+endstruc
+
+struc httpasm_path_policy
+    .id:                resq 1      ; an OBJECT IDENTIFIER's contents
+    .id_length:         resq 1
+endstruc
+
+struc httpasm_path_result
+    .error:             resd 1      ; HTTPASM_PATH_ERROR_*
+    .index:             resd 1      ; the certificate concerned (0 the end entity; count the anchor; -1 the path)
+    .policies:          resq 1      ; httpasm_path_policy[policy_count] in the work room, or NULL
+    .policy_count:      resd 1
+    .flags:             resd 1      ; HTTPASM_PATH_ANY_POLICY
+    .reserved:          resq 1
+endstruc
+
+; -----------------------------------------------------------------------------
 ; TLS 1.3 (RFC 9846): the cipher suites, the alerts, the record layer's sizes, and
 ; httpasm_tls13_record_key, one direction's protection under one traffic secret
 ; (tls/record.asm), 1056 octets (struct size id 28).

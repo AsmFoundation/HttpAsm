@@ -1449,6 +1449,66 @@ internal unsafe struct TrustQuery
     public uint Reserved;
 }
 
+/// <summary>httpasm_path_options (httpasm.h, M3 step 6c): what a path validation is asked, 48 octets.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct PathOptions
+{
+    /// <summary>RFC 5280 6.1.1 (b): when, in seconds since 1970-01-01T00:00:00Z.</summary>
+    public long Time;
+
+    /// <summary>HTTPASM_PATH_*: initial-explicit-policy, -policy-mapping-inhibit, -any-policy-inhibit, the anchor as given.</summary>
+    public uint Flags;
+
+    /// <summary>One HTTPASM_EKU_* bit the end entity must be good for, or 0.</summary>
+    public uint Purpose;
+
+    /// <summary>(c) user-initial-policy-set: OBJECT IDENTIFIERs' whole DER, one after another; null: any-policy.</summary>
+    public byte* Policies;
+
+    /// <summary>Their octets.</summary>
+    public nuint PoliciesLength;
+
+    /// <summary>Reserved (0).</summary>
+    public ulong Reserved0;
+
+    /// <summary>Reserved (0).</summary>
+    public ulong Reserved1;
+}
+
+/// <summary>httpasm_path_policy (httpasm.h, M3 step 6c): one policy of a validated path's set, 16 octets.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct PathPolicy
+{
+    /// <summary>The OBJECT IDENTIFIER's contents (in a certificate, or in the options' set).</summary>
+    public byte* Id;
+
+    /// <summary>Their octets.</summary>
+    public nuint IdLength;
+}
+
+/// <summary>httpasm_path_result (httpasm.h, M3 step 6c): a path validation's answer, 32 octets.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct PathResult
+{
+    /// <summary>HTTPASM_PATH_ERROR_*: 0 when the path is valid.</summary>
+    public int Error;
+
+    /// <summary>The certificate it concerns: 0 the end entity, count the anchor, -1 the path as a whole.</summary>
+    public int Index;
+
+    /// <summary>The user-constrained policy set (in the work room), or null when empty.</summary>
+    public PathPolicy* Policies;
+
+    /// <summary>Its entries.</summary>
+    public uint PolicyCount;
+
+    /// <summary>HTTPASM_PATH_ANY_POLICY: the set is every policy.</summary>
+    public uint Flags;
+
+    /// <summary>Reserved.</summary>
+    public ulong Reserved;
+}
+
 /// <summary>
 /// httpasm_tls13_record_key (httpasm.h): one direction's record protection under one traffic
 /// secret, 1056 octets. Its octets are the secret; the tests make it with

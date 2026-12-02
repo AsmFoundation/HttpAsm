@@ -1618,6 +1618,27 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_trust_store_free")]
     internal static partial void TrustStoreFree(TrustStore* store);
 
+    /// <summary>size_t httpasm_path_work(count) (M3 step 6c): the work room a path of count certificates needs.</summary>
+    /// <param name="count">The path's certificates.</param>
+    /// <returns>Its octets, or SIZE_MAX past HTTPASM_PATH_MAX.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_path_work")]
+    internal static partial nuint PathWork(nuint count);
+
+    /// <summary>int httpasm_path_validate(result, anchor, certificates, lengths, count, options, work, work_size) (M3
+    /// step 6c): RFC 5280 6.1 over the path (the end entity first) from the anchor.</summary>
+    /// <param name="result">Receives the verdict: the error and the index it concerns, the policy set.</param>
+    /// <param name="anchor">The trust anchor (a store's).</param>
+    /// <param name="certificates">The certificates' DER, the end entity first.</param>
+    /// <param name="lengths">Each one's octets.</param>
+    /// <param name="count">Their count.</param>
+    /// <param name="options">The time, flags, purpose and user-initial-policy-set.</param>
+    /// <param name="work">The work room (any alignment).</param>
+    /// <param name="workSize">Its octets.</param>
+    /// <returns>0 valid, -1 not (result says why), -2 the room or an argument.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_path_validate")]
+    internal static partial int PathValidate(PathResult* result, TrustAnchor* anchor, byte** certificates, nuint* lengths,
+        nuint count, PathOptions* options, void* work, nuint workSize);
+
     /// <summary>int httpasm_pkcs12_load(p12, key, pfx, length, password, password_length) (M3 step 5): a PKCS #12
     /// file opened - its MAC verified, its contents decrypted, the first key prepared, the certificates listed with
     /// the key's chain first.</summary>

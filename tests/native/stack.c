@@ -28,7 +28,8 @@
  * encoder frame, Brotli's 60 KiB decoder with its arena; a configuration's init running the
  * three encoders; the client and the server each decoding a Brotli CompressedCertificate under
  * its message frame), and M3 step 2's 3DES decryption (a 40 KiB frame: three keys' round
- * planes) - at v1 and at the best tier:
+ * planes), and M3 step 6c's path validation (a self-signed path: httpasm_name_equal's and
+ * Ed25519's frames under the validator's) - at v1 and at the best tier:
  *   - its depth is measured: run on a painted 128 KiB stack, the lowest octet it changed;
  *   - it runs again, in a forked child, on stacks too small for that depth (from 64 octets short
  *     down to 1 KiB, every 1000 octets: the guard page sits at every kind of place in the frame),
@@ -1874,6 +1875,47 @@ static int prepare_cc(void)
     return 0;
 }
 
+/* M3 step 6c's path validation: the TLS fixtures' self-signed Ed25519 certificate validated from
+ * itself as the trust anchor - read, its name chained (httpasm_name_equal's 11 KiB frame), its
+ * signature verified, its validity, the self-issued check and the policy graph's start, all under
+ * httpasm_path_validate's own frames; its work room static (71 KiB). */
+static httpasm_trust_store path_store;
+static uint8_t path_store_room[8192] __attribute__((aligned(64)));
+static uint8_t path_work[72 * 1024];
+static httpasm_path_options path_options;
+static const httpasm_trust_anchor *path_anchor;
+
+static void run_path_validate(void)
+{
+    httpasm_path_result r;
+    const uint8_t *certificates[1] = { tls_cert_der };
+    size_t lengths[1] = { sizeof tls_cert_der };
+    result = httpasm_path_validate(&r, path_anchor, certificates, lengths, 1, &path_options, path_work, sizeof path_work);
+    out_n = 0;
+}
+
+/* prepare_path: the anchor in a store of its own, the time its notBefore; the path must validate
+ * on the main stack. Returns 0, or 1 (printed). */
+static int prepare_path(void)
+{
+    httpasm_certificate c;
+    if (httpasm_path_work(1) > sizeof path_work || httpasm_certificate_read(&c, tls_cert_der, sizeof tls_cert_der) != 0
+        || httpasm_trust_store_init(&path_store, path_store_room, sizeof path_store_room) != 0
+        || httpasm_trust_store_add(&path_store, tls_cert_der, sizeof tls_cert_der) != 1) {
+        fprintf(stderr, "stack: the path validation's anchor was not taken\n");
+        return 1;
+    }
+    path_anchor = httpasm_trust_store_anchor(&path_store, 0);
+    memset(&path_options, 0, sizeof path_options);
+    path_options.time = c.not_before;
+    run_path_validate();
+    if (result != 0) {
+        fprintf(stderr, "stack: the self-signed path did not validate (%ld)\n", result);
+        return 1;
+    }
+    return 0;
+}
+
 static const stack_call calls[] = {
     { "mlkem512 keypair", run_mk512_keypair }, { "mlkem512 encaps", run_mk512_encaps },
     { "mlkem512 decaps", run_mk512_decaps }, { "mlkem768 keypair", run_mk768_keypair },
@@ -1934,6 +1976,7 @@ static const stack_call calls[] = {
     { "tls13 client: a flight whose Certificate came Brotli-compressed, through its own compressed one", run_cc_client_flight },
     { "tls13 server: the client's Brotli-compressed Certificate (its decoder under the server's frame)", run_cc_server_answer },
     { "des_ede3_cbc_decrypt (40 KiB: the round planes of three keys)", run_des_ede3_cbc_decrypt },
+    { "path_validate (6c: a self-signed path, name_equal and Ed25519 under it)", run_path_validate },
 };
 
 /* ---- running a call on a stack of our own ---- */
@@ -2333,7 +2376,7 @@ static int prepare(void)
     }
     if (prepare_tls() != 0 || prepare_tls_client() != 0 || prepare_tls_names() != 0   /* (after prepare_tls: they use
                                                                                           the key it loads) */
-        || prepare_dc() != 0 || prepare_hpke() != 0 || prepare_ech() != 0 || prepare_cc() != 0)
+        || prepare_dc() != 0 || prepare_hpke() != 0 || prepare_ech() != 0 || prepare_cc() != 0 || prepare_path() != 0)
         return 1;
     return prepare_tls_resume();
 }

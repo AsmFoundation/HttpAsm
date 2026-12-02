@@ -250,6 +250,8 @@ extern httpasm_trust_store_load     ; httpasm_trust_store * (const char *const *
 extern httpasm_trust_store_load_first   ; httpasm_trust_store * (files, file_count, dirs, dir_count, int *error): the first that reads
 extern httpasm_trust_store_load_system  ; httpasm_trust_store * (int *error): load_first over the distributions' places
 extern httpasm_trust_store_free     ; void (httpasm_trust_store *store): a loaded store freed
+extern httpasm_path_work            ; size_t (size_t count): the work room a path of count certificates needs (M3 step 6c)
+extern httpasm_path_validate        ; int (result, anchor, certificates, lengths, count, options, work, work_size): 0 valid, -1 not (result says why), -2 work/arguments
 extern httpasm_pkcs12_kdf           ; int (hash, id, password, password_length, salt, salt_length, iterations, out, length): 0, -1 (M3 step 5, RFC 7292 App. B)
 extern httpasm_pbkdf1_sha1          ; int (password, password_length, salt[8], iterations, out[16]): 0, -1 (RFC 8018 5.1, PBES1)
 extern httpasm_pkcs12_password      ; int64_t (out, capacity, utf8, length): the BMPString password's octets, -1 (RFC 7292 B.1)
