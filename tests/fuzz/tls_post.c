@@ -143,6 +143,10 @@ static int hash_of(uint16_t suite, size_t *length)
 
 static httpasm_private_key key;
 static httpasm_tls13_server_config server_configs[SUITES];
+/* (6f) the trust store suite 0's server validates the client's answers under: the fuzz
+   certificate, which the template's answer sends - an end entity trusted as itself */
+static httpasm_trust_store store;
+static uint8_t store_room[16384];
 static httpasm_tls13_client_config client_config;
 static uint8_t server_messages[SUITES][1024], client_message[1024];    /* the Certificate messages */
 /* the live connections, [suite][role]: each input restores one; a connection's own address stays
@@ -433,12 +437,19 @@ static void setup(void)
     client_config.keylog = fuzz_keylog;
     if (httpasm_tls13_client_config_init(&client_config, chain, lengths, 1, client_message, sizeof client_message) != 0)
         abort();
+    /* (6f) suite 0's server validates (its fuzzed chains reach tls/verify.asm); the others hand
+       the chain to the caller as M2 did */
+    if (httpasm_trust_store_room(1, sizeof cert_der) > sizeof store_room
+        || httpasm_trust_store_init(&store, store_room, sizeof store_room) != 0
+        || httpasm_trust_store_add(&store, cert_der, sizeof cert_der) != 1)
+        abort();
     for (int s = 0; s < SUITES; s++) {
         httpasm_tls13_server_config *config = &server_configs[s];
         config->key = &key;
         config->random = draw;
         config->time = fuzz_clock;
         config->flags = HTTPASM_TLS_CLIENT_AUTH_POST;
+        config->trust = s == 0 ? &store : NULL;
         config->groups[0] = HTTPASM_TLS_GROUP_X25519;
         config->group_count = 1;
         config->suites[0] = suite_codes[s];
@@ -870,7 +881,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t n)
         int failed = 0, closed = 0, peer = 0;
         uint32_t alert = 0;
         size_t tickets_seen = 0;
-        int authenticated = 0, data_seen = 0;
+        int authenticated = 0, data_seen = 0, verified = 0;
         for (size_t cut = 0; cut <= k && !failed; cut++) {
             size_t have = cut < k ? cuts[cut] : w;
             while (at < have && !failed) {
@@ -937,11 +948,20 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t n)
                         tickets_seen += e.length;
                         round_trip(t, c, e.length, positive);
                         break;
-                    case HTTPASM_TLS_EVENT_AUTHENTICATED:
+                    case HTTPASM_TLS_EVENT_AUTHENTICATED: {
                         FUZZ_CHECK(asked && rec->type == HTTPASM_TLS_CONTENT_HANDSHAKE, "AUTHENTICATED without a request");
-                        FUZZ_CHECK(httpasm_tls13_peer_certificates(c, NULL, NULL) >= 0, "AUTHENTICATED without a chain");
+                        int count = httpasm_tls13_peer_certificates(c, NULL, NULL);
+                        FUZZ_CHECK(count >= 0, "AUTHENTICATED without a chain");
+                        /* (6f) VERIFIED exactly when the engine validated this answer's chain: only
+                           under suite 0's store, only a chain of certificates */
+                        int judged = httpasm_tls13_peer_verified(c, NULL);
+                        FUZZ_CHECK(((e.flags & HTTPASM_TLS_EVENT_VERIFIED) != 0) == (judged == 1), "AUTHENTICATED's flags %u, peer_verified %d",
+                                   e.flags, judged);
+                        FUZZ_CHECK(judged == 0 || (s == 0 && count > 0), "validated without a store (suite %d) or a chain (%d)", s, count);
                         authenticated = 1;
+                        verified = judged == 1;
                         break;
+                    }
                     default:
                         break;
                     }
@@ -951,7 +971,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t n)
                     if (role == ROLE_CLIENT)
                         FUZZ_CHECK(tickets_seen == 2 && data_seen == 1, "the template: %zu tickets, %d data", tickets_seen, data_seen);
                     else
-                        FUZZ_CHECK(authenticated, "the template's answer: not AUTHENTICATED");
+                        FUZZ_CHECK(authenticated && (s != 0 || verified), "the template's answer: AUTHENTICATED %d, validated %d",
+                                   authenticated, verified);
                 }
                 at += (size_t)r;
                 next++;

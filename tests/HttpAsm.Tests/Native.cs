@@ -2196,6 +2196,16 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_tls13_peer_certificates")]
     internal static partial int Tls13PeerCertificates(TlsConnection* connection, byte** list, nuint* length);
 
+    /// <summary>int httpasm_tls13_peer_verified(connection, result) (6f): whether the engine validated
+    /// the peer's chain under the configuration's trust store.</summary>
+    /// <param name="connection">The connection.</param>
+    /// <param name="result">Receives the validation's answer when it was made here (zeros
+    /// otherwise), or null.</param>
+    /// <returns>0 not validated, 1 validated by this connection, 2 resumed from a validated
+    /// handshake.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_tls13_peer_verified")]
+    internal static partial int Tls13PeerVerified(TlsConnection* connection, ChainResult* result);
+
     /// <summary>size_t httpasm_tls13_peer_delegated(connection, &amp;dc) (4f3): the delegated
     /// credential the peer authenticated with.</summary>
     /// <param name="connection">The connection.</param>

@@ -69,14 +69,18 @@ internal sealed unsafe class AsmClient : IDisposable
     /// <param name="flags">The options' flags (HTTPASM_TLS_RESUME_EARLY_DATA is refused).</param>
     /// <param name="timeoutMs">The connect's and every I/O's timeout.</param>
     /// <param name="noOptions">Pass NULL options (the other option parameters then unused).</param>
+    /// <param name="identity">(6f) The options' identity - the reference identity a validating
+    /// configuration holds the server to (null: none, the server_name is the reference).</param>
     /// <returns>The client (null on failure) and the error the call reported (0 on success).</returns>
     public static (AsmClient? Client, int Error) ConnectTls(int port, HttpsClientConfig config, string? serverName = "localhost", byte[]? session = null,
-        uint flags = 0, uint timeoutMs = 10000, bool noOptions = false)
+        uint flags = 0, uint timeoutMs = 10000, bool noOptions = false, string? identity = null)
     {
         byte[] name = serverName is null ? [] : Encoding.ASCII.GetBytes(serverName);
         byte[] saved = session ?? [];
+        byte[] reference = identity is null ? [] : Encoding.ASCII.GetBytes(identity);
         fixed (byte* n = name)
         fixed (byte* s = saved)
+        fixed (byte* r = reference)
         {
             // the options and what they point at live through the call only: the client reads
             // them during its handshake, which ends before it returns
@@ -87,6 +91,8 @@ internal sealed unsafe class AsmClient : IDisposable
                 ServerName = serverName is null ? null : n,
                 ServerNameLength = (nuint)name.Length,
                 Flags = flags,
+                Identity = identity is null ? null : r,
+                IdentityLength = (nuint)reference.Length,
             };
             int error = 0;
             nint handle = Native.ClientConnectTls(0x0100007F, (ushort)port, timeoutMs, config.Pointer, noOptions ? null : &options, &error);

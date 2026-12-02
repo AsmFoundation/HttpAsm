@@ -3180,11 +3180,13 @@ int httpasm_tls13_key_update_read(const uint8_t *body, size_t length);
 /* Client authentication (RFC 9846 4.4.2, 4.5): the server's flight carries a CertificateRequest
  * (signature_algorithms: ecdsa_secp256r1_sha256, ed25519, ecdsa_secp384r1_sha384, ed448,
  * ecdsa_secp521r1_sha512, rsa_pss_rsae_*, rsa_pss_pss_*), and the client's CertificateVerify is
- * verified against its leaf's key; httpasm_tls13_peer_certificates hands the chain over. Proving
- * the client holds the leaf's key is all the engine does: whether the chain is to be trusted
- * (issuers, names, dates, revocation) is the caller's to judge until M3's validation. Any of
- * the three flags (_REQUEST, _REQUIRE, _POST) makes config->memory larger by max_message (the
- * chain's span), which httpasm_tls13_request_certificate needs too. */
+ * verified against its leaf's key; httpasm_tls13_peer_certificates hands the chain over. With a
+ * trust store in the configuration (6f) the engine also validates the chain (issuers, dates,
+ * constraints, the clientAuth purpose: "The engines' validation"); without one, proving the
+ * client holds the leaf's key is all the engine does, and whether the chain is to be trusted is
+ * the caller's to judge. Revocation is neither's yet (M3 step 7). Any of the three flags
+ * (_REQUEST, _REQUIRE, _POST) makes config->memory larger by max_message (the chain's span),
+ * which httpasm_tls13_request_certificate needs too. */
 #define HTTPASM_TLS_CLIENT_AUTH_REQUEST 1   /* config flags: ask for a client certificate (an
                                              * empty answer is taken: no client authentication) */
 #define HTTPASM_TLS_CLIENT_AUTH_REQUIRE 2   /* and end the handshake without one
@@ -3359,6 +3361,12 @@ int64_t httpasm_tls_ech_config_make(uint8_t *out, size_t capacity,
 #define HTTPASM_TLS_EVENT_EARLY_REJECTED 8  /* CONNECTED's flags: 0-RTT was offered and rejected:
                                          * a client's early data never reached the server (send
                                          * it again if it should; the engine does not, 4.3.10) */
+#define HTTPASM_TLS_EVENT_VERIFIED  16  /* (6f) CONNECTED's and AUTHENTICATED's flags: the engine
+                                         * validated the peer's chain under the configuration's
+                                         * trust store - in this handshake, or in the one behind
+                                         * the session or ticket resumed (httpasm_tls13_peer_verified).
+                                         * Absent: no store, or a client that declined to send a
+                                         * certificate (a server's REQUEST) */
 
 #define HTTPASM_TLS_MESSAGE_DEFAULT 16384   /* the largest handshake message gathered by default */
 
@@ -3422,9 +3430,14 @@ int httpasm_tls13_ticket_keys_add(httpasm_tls13_ticket_keys *keys, const uint8_t
 #define HTTPASM_TLS_TICKET_LENGTH      240  /* a ticket the engine seals: name, salt, state, tag */
 #define HTTPASM_TLS_TICKET_EARLY_DATA  1    /* ticket state flags: 0-RTT allowed with it */
 #define HTTPASM_TLS_TICKET_CLIENT_AUTH 2    /* the client authenticated: client_leaf its hash */
+#define HTTPASM_TLS_TICKET_VERIFIED    4    /* (6f) the engine validated the client's chain under
+                                             * the issuing configuration's trust store (with
+                                             * CLIENT_AUTH): a configuration with a store resumes
+                                             * a ticket with a certificate behind it only so */
 #define HTTPASM_TLS_IDENTITY_MAX       1024 /* a ticket_store's identity, octets at most */
 #define HTTPASM_TLS_TICKETS_MAX        8    /* tickets after one handshake, at most */
-#define HTTPASM_TLS_SESSION_HEADER     186  /* a client's session: these octets, then its ticket */
+#define HTTPASM_TLS_SESSION_HEADER     218  /* a client's session: these octets, then its ticket
+                                             * (6f: with the reference identity's hash) */
 
 /* What a ticket stands for (192 octets): the engine seals it into its own tickets, or hands it
  * to the configuration's ticket_store and gets it back from ticket_take. Its psk is a secret;
@@ -3584,14 +3597,16 @@ typedef struct httpasm_tls_delegation {
 int64_t httpasm_tls_delegated_credential_make(uint8_t *out, size_t capacity,
                                               const httpasm_tls_delegation *delegation);
 
-/* A server's settings (352 octets), shared by its connections and read-only while they run. The
+/* A server's settings (384 octets), shared by its connections and read-only while they run. The
  * caller sets the "in" fields, then httpasm_tls13_server_config_init sets the rest. Resumption
  * (4e): with ticket_keys (or a ticket store) and a clock, tickets go out after every handshake
  * of a client that offered psk_dhe_ke, and the PSKs they carry are taken back (psk_dhe_ke only:
  * a key exchange beside every PSK); 0-RTT also needs max_early_data and a replay filter (or a
  * single-use store). Names and protocols (4f): an SNI callback picks the configuration by the
  * server_name, and alpn lists the protocols in our order of preference - the first the client
- * also offers is chosen (none in common: no_application_protocol; no list: none chosen). */
+ * also offers is chosen (none in common: no_application_protocol; no list: none chosen).
+ * Validation (6f): with client authentication and a trust store, every client chain is
+ * validated by the engine (see "The engines' validation" below). */
 typedef struct httpasm_tls13_server_config {
     const httpasm_private_key *key;     /* in: the server's key; must outlive the configuration */
     httpasm_tls_random_fn random;       /* in: the random source */
@@ -3673,16 +3688,38 @@ typedef struct httpasm_tls13_server_config {
                                            made (not enabled, no credential, or not smaller
                                            than the message it compresses) */
     uint64_t reserved4;                 /* zero (init refuses other values) */
+    /* (6f) the engine's validation of the client's chain: "The engines' validation" below */
+    const httpasm_trust_store *trust;   /* in: the anchors a client's chain must reach, or NULL:
+                                           judging it is the caller's (httpasm_tls13_peer_certificates).
+                                           Needs client authentication in flags (REQUEST, REQUIRE
+                                           or POST) and a clock: init's -1 otherwise. Read-only
+                                           while connections run; it must outlive them */
+    uint32_t chain_max;                 /* in: the most certificates a client's certificate_list
+                                           may hold to be validated (1 to HTTPASM_CHAIN_MAX; 0:
+                                           HTTPASM_TLS_CHAIN_DEFAULT): a longer list ends the
+                                           handshake, certificate_unknown. A connection's memory
+                                           grows with it: init's memory counts the validation's
+                                           room, 360 + 16 chain_max + httpasm_chain_work(chain_max)
+                                           octets rounded up to 64 (99,072 at the default) */
+    uint32_t verify_flags;              /* in: the validation's HTTPASM_PATH_EXPLICIT_POLICY,
+                                           _INHIBIT_MAPPING, _INHIBIT_ANY_POLICY,
+                                           _ANCHOR_AS_GIVEN (httpasm_path_options' flags) */
+    const uint8_t *policies;            /* in: the user-initial-policy-set (httpasm_path_options'
+                                           policies: OBJECT IDENTIFIERs' DER), kept by pointer;
+                                           NULL: any policy */
+    size_t policies_length;             /* in: its octets (0 with NULL) */
 } httpasm_tls13_server_config;
 
-/* A client's settings (352 octets), shared by its connections and read-only while they run;
+/* A client's settings (384 octets), shared by its connections and read-only while they run;
  * the server configuration's layout for every field both have. The caller sets the "in" fields,
  * then httpasm_tls13_client_config_init sets the rest. What a client offers: TLS 1.3 alone (TLS
  * 1.2 is M3's), the suites and groups in this order, key shares for the first share_count
  * groups, the 11 signature schemes the engine verifies, post_handshake_auth with
  * HTTPASM_TLS_CLIENT_POST_AUTH, middlebox compatibility (a legacy_session_id and one
  * change_cipher_spec), record_size_limit (2^14 + 1: whole records), the protocols listed in alpn
- * (4f), and the server_name a connection's options give (httpasm_tls13_client_options). */
+ * (4f), and the server_name a connection's options give (httpasm_tls13_client_options).
+ * Validation (6f): with a trust store, every server's chain is validated by the engine and its
+ * end entity held to the connection's reference identity ("The engines' validation" below). */
 typedef struct httpasm_tls13_client_config {
     const httpasm_private_key *key;     /* in: our key for client authentication, or NULL (a
                                            CertificateRequest is then declined); must outlive
@@ -3742,9 +3779,26 @@ typedef struct httpasm_tls13_client_config {
                                            server configuration's; NULL: none */
     uint32_t compressed_lengths[HTTPASM_TLS_COMPRESSED_MESSAGES];   /* out: their octets */
     uint64_t reserved4;                 /* zero (init refuses other values) */
+    /* (6f) the engine's validation of the server's chain, where the server configuration's is */
+    const httpasm_trust_store *trust;   /* in: the anchors a server's chain must reach, or NULL:
+                                           judging it is the caller's. Needs a clock (init's -1
+                                           otherwise); every connection then needs a reference
+                                           identity (options' server_name or identity: init's
+                                           -3 without). Read-only while connections run; it
+                                           must outlive them */
+    uint32_t chain_max;                 /* in: the most certificates a server's certificate_list
+                                           may hold to be validated (1 to HTTPASM_CHAIN_MAX; 0:
+                                           HTTPASM_TLS_CHAIN_DEFAULT): a longer list ends the
+                                           handshake, certificate_unknown. A connection's memory
+                                           grows with it: init's memory counts the validation's
+                                           room, 360 + 16 chain_max + httpasm_chain_work(chain_max)
+                                           octets rounded up to 64 (99,072 at the default) */
+    uint32_t verify_flags;              /* in: as the server configuration's */
+    const uint8_t *policies;            /* in: as the server configuration's */
+    size_t policies_length;             /* in: its octets (0 with NULL) */
 } httpasm_tls13_client_config;
 
-/* What one client connection offers beyond its configuration (64 octets; 4f),
+/* What one client connection offers beyond its configuration (80 octets; 4f, 6f),
  * httpasm_tls13_client_init's last argument (NULL: none of it). init reads it and keeps what it
  * needs: the options need not outlive the call, the session must (a second hello names its
  * ticket again). */
@@ -3765,6 +3819,16 @@ typedef struct httpasm_tls13_client_options {
                                            offered - a configuration with HTTPASM_TLS_CLIENT_ECH -
                                            or, with none usable, GREASE under the flag; NULL: none */
     size_t ech_configs_length;          /* its octets */
+    const uint8_t *identity;            /* (6f) the reference identity the server's chain must
+                                           name, with a configuration's trust store: a URI's host
+                                           as httpasm_identity_host takes it - a DNS name (an
+                                           absolute name's dot allowed), an IPv4 address, an
+                                           IPv6 address bare or in "[...]" - not NUL-terminated;
+                                           NULL: the server_name is the reference. Needed with a
+                                           store when the server is reached by address (no
+                                           server_name: RFC 6066 3 has none for an address), or
+                                           known by another name than the one sent */
+    size_t identity_length;             /* its octets (0 with NULL; 1 to 255) */
     uint64_t reserved;                  /* zero (init refuses other values) */
 } httpasm_tls13_client_options;
 
@@ -3774,14 +3838,16 @@ typedef struct httpasm_tls13_event {
     uint32_t alert;                     /* FAILED: the alert's description */
     const uint8_t *data;                /* DATA: the plaintext, inside the input (valid while it is) */
     size_t length;
-    uint32_t flags;                     /* FAILED: HTTPASM_TLS_EVENT_PEER when the peer sent the alert */
+    uint32_t flags;                     /* FAILED: HTTPASM_TLS_EVENT_PEER when the peer sent the
+                                           alert; CONNECTED: _RESUMED, _EARLY_*, _VERIFIED;
+                                           AUTHENTICATED: _VERIFIED */
     uint32_t reserved;
 } httpasm_tls13_event;
 
-/* One connection's state (3864 octets), opaque; its secrets are secret: httpasm_tls13_wipe it.
+/* One connection's state (3880 octets), opaque; its secrets are secret: httpasm_tls13_wipe it.
  * Best 16-aligned (its record keys are then 16-aligned inside it). */
 typedef struct httpasm_tls13_connection {
-    uint64_t opaque[483];
+    uint64_t opaque[485];
 } httpasm_tls13_connection;
 
 /* Checks a server's configuration and fills its "out" fields: the Certificate message built from
@@ -3792,8 +3858,12 @@ typedef struct httpasm_tls13_connection {
  * where none are given; the sizes a connection needs. Returns 0; -1 for no key or no random
  * source, a list over its bound or naming a group or suite the engine lacks, a flag the engine
  * does not know, no chain, protocols that are not a ProtocolNameList's contents, a reserved field
- * not zero, a compression bit RFC 8879 does not define (4g), or a keylog in a library built
- * without the key log; -2 for a certificate that does not parse or a leaf whose key is not
+ * not zero, a compression bit RFC 8879 does not define (4g), a keylog in a library built
+ * without the key log, or (6f) validation's fields apart: a trust store without client
+ * authentication's flags or without a clock, chain_max past HTTPASM_CHAIN_MAX, a verify_flags
+ * bit not one of httpasm_path_options' four, policies that are not OBJECT IDENTIFIERs (or a
+ * length without them), or any of those fields set without a store; -2 for a certificate that
+ * does not parse or a leaf whose key is not
  * config->key's; -3 when buffer is too small (config->certificate_length then holds the octets
  * needed: with compression, the CompressedCertificate messages' room by their encoders' bounds -
  * more than they end up taking, so call once with a NULL buffer and 0 capacity to learn it).
@@ -3803,13 +3873,16 @@ int httpasm_tls13_server_config_init(httpasm_tls13_server_config *config,
                                      size_t count, uint8_t *buffer, size_t capacity);
 
 /* Starts a server connection in memory[0..length), at least config->memory octets (the
- * reassembly span, the peer chain's with client authentication or an SNI callback, then the
- * output span: a server whose SNI callback switches configurations sizes it for the largest of
- * them), which the connection uses until it is wiped. The configuration must outlive the connection and stay
- * as init left it while any connection uses it (every connection reads it live). Returns 0, or
- * -1 when length is too small, or when the configuration was edited since init past the bounds
- * that keep a connection inside its memory (the spans' sum over length, 0 or more than 16
- * groups, 0 or more than 4 suites).
+ * reassembly span, the peer chain's with client authentication or an SNI callback, the
+ * validation's room with a trust store (6f), then the output span: a server whose SNI callback
+ * switches configurations sizes it for the largest of them - a configuration switched to
+ * validates only in a room the started one made, its chain_max no larger, or the handshake ends
+ * with internal_error), which the connection uses until it is wiped. The configuration must
+ * outlive the connection and stay as init left it while any connection uses it (every
+ * connection reads it live). Returns 0, or -1 when length is too small, or when the
+ * configuration was edited since init past the bounds that keep a connection inside its memory
+ * (the spans' sum over length, 0 or more than 16 groups, 0 or more than 4 suites, a chain_max
+ * past HTTPASM_CHAIN_MAX).
  * Footgun: an output_min lowered by hand is not caught; such a connection fails its handshake
  * with internal_error when its flight does not fit, without writing past its spans. */
 int httpasm_tls13_server_init(httpasm_tls13_connection *c, const httpasm_tls13_server_config *config,
@@ -3825,7 +3898,10 @@ int httpasm_tls13_server_init(httpasm_tls13_connection *c, const httpasm_tls13_s
  * max_message under 512 or too small for the shares' private parts, a key that makes no TLS
  * 1.3 signature, protocols that are not a ProtocolNameList's contents, so many that the largest
  * ClientHello would not fit one record (2^14 octets), a reserved field not zero, a compression
- * bit RFC 8879 does not define (4g), or a keylog in a library built without the key log; -2 for
+ * bit RFC 8879 does not define (4g), a keylog in a library built without the key log, or (6f)
+ * validation's fields apart: a trust store without a clock, chain_max past HTTPASM_CHAIN_MAX, a
+ * verify_flags bit not one of httpasm_path_options' four, policies that are not OBJECT
+ * IDENTIFIERs (or a length without them), or any of those fields set without a store; -2 for
  * a certificate that does not parse or a leaf whose key is not config->key's; -3 when buffer is
  * too small (config->certificate_length then holds the octets needed, with compression and a
  * key the compressed messages' room too). With compression and a key (4g) init runs the
@@ -3873,22 +3949,29 @@ int httpasm_tls13_client_config_init(httpasm_tls13_client_config *config,
  * that is not a DNS host name, ech_configs or HTTPASM_TLS_GREASE_ECH on a configuration without
  * HTTPASM_TLS_CLIENT_ECH, ech_configs that are not an ECHConfigList (a length not the rest, a
  * config past it, a 0xfe0d config whose contents do not read - anywhere in the list, after a
- * usable config too: the list is read whole) (nothing written); -2 for a session that cannot be offered (not
+ * usable config too: the list is read whole), (6f) an identity that is neither a DNS name nor an
+ * IP address (httpasm_identity_host's -1), or a configuration with a trust store and neither a
+ * server_name nor an identity (a chain naming any server authenticates none) (nothing
+ * written); -2 for a session that cannot be offered (not
  * one session_save wrote, past its lifetime or seven days by the configuration's clock, seven
  * days past the full handshake that authenticated the server - a chain of resumptions does not
- * stretch it - no clock to judge it by, no configured suite of its hash, or got under another
- * server_name: nothing written; start without it); -1 when the random source failed, or (4f5)
+ * stretch it - no clock to judge it by, no configured suite of its hash, got under another
+ * server_name, or - 6f, with a trust store - one whose handshake the engine did not validate, or
+ * validated for another reference identity: nothing written; start without it); -1 when the random source failed, or (4f5)
  * when the chosen config's public key is one HPKE's Encap refuses (an X25519 or X448 key making
  * the all-zero shared secret, a NIST curve point off its curve: RFC 9180 7.1.4 - the config reads,
  * its key's value is found out only by sealing; no hello goes that could not hide its name), or
  * when a configuration whose output_min was edited down leaves no room for the hello (the
  * connection is failed, internal_error, nothing queued: wipe it).
- * The engine proves the server holds its certificate's key: whether that certificate is to be
- * trusted (its issuer, its names, its dates) is the CALLER's decision until M3's validation -
+ * The engine proves the server holds its certificate's key; with a trust store (6f) it also
+ * validates the chain and holds its end entity to the reference identity, ending the handshake
+ * with the reason's alert ("The engines' validation"). Footgun: WITHOUT a trust store, whether
+ * the certificate is to be trusted (its issuer, its names, its dates) is the CALLER's decision -
  * look at httpasm_tls13_peer_certificates (or, resumed, httpasm_tls13_resumed's hash of the
  * certificate the session's first handshake proved) before sending or taking any application
- * data. Footgun: 0-RTT data is replayable (RFC 9846 8) - send early only what the server may
- * act on twice. */
+ * data: the handshake completes with any server that holds its own certificate's key. Footgun:
+ * 0-RTT data is replayable (RFC 9846 8) - send early only what the server may act on twice; and
+ * it goes before the server is authenticated at all (the session's validation is all there is). */
 int httpasm_tls13_client_init(httpasm_tls13_connection *c, const httpasm_tls13_client_config *config,
                               uint8_t *memory, size_t length,
                               const httpasm_tls13_client_options *options);
@@ -3994,11 +4077,80 @@ int httpasm_tls13_negotiated(const httpasm_tls13_connection *c, uint32_t *suite,
  * HTTPASM_TLS_CLIENT_AUTH_REQUEST takes; a server's is never empty), or -1 before the peer's
  * Certificate came (on a server, no client authentication configured; or the handshake not that
  * far). Once the handshake completed with entries, the peer proved it holds the leaf's key;
- * trusting the chain - for a client, that it names the server it meant to reach - is the
- * caller's decision until M3's validation (see HTTPASM_TLS_CLIENT_AUTH_REQUEST and
- * httpasm_tls13_client_init). */
+ * with a trust store in the configuration the engine also validated the chain (6f: below,
+ * httpasm_tls13_peer_verified); without one, trusting the chain - for a client, that it names
+ * the server it meant to reach - is the caller's decision (see HTTPASM_TLS_CLIENT_AUTH_REQUEST
+ * and httpasm_tls13_client_init). */
 int httpasm_tls13_peer_certificates(const httpasm_tls13_connection *c, const uint8_t **list,
                                     size_t *length);
+
+/* ------------------------------------------------------------------------------------------
+ * The engines' validation (M3 step 6f): a configuration with a trust store (.trust) makes the
+ * engine judge the peer's certificate chain itself, as the handshake goes - the caller's
+ * decision of M2 becomes the library's. When the peer's Certificate comes (before its
+ * CertificateVerify, as OpenSSL, BoringSSL and Go judge it), its certificate_list - the end
+ * entity first, the rest in any order, extraneous certificates among them - goes to
+ * httpasm_chain_verify: a path to one of the store's anchors, valid by RFC 5280 6.1 at the
+ * configuration's clock's time, for the purpose of the peer's role (a server's chain:
+ * id-kp-serverAuth; a client's: id-kp-clientAuth), under the configuration's verify_flags and
+ * policies; the path's end entity's keyUsage, when present, must allow digitalSignature (RFC
+ * 9846 4.5.1.2: TLS 1.3 authenticates by its CertificateVerify). A client then holds the path's
+ * end entity to the connection's reference identity
+ * (RFC 9525: httpasm_identity_dns or _ip - the options' identity, else its server_name; with
+ * ECH rejected, the offered config's public_name, RFC 9849 6.1.7, before ech_required). A server
+ * checks no identity: which client it is, is the application's to decide from the validated
+ * chain. A chain that fails ends the handshake with the alert for its reason (RFC 9846 6.2):
+ *   unknown_ca               no path to an anchor (HTTPASM_PATH_ERROR_UNTRUSTED), or none within
+ *                            a path's bound (LENGTH)
+ *   certificate_expired      a certificate of the path outside its validity at the time
+ *                            (EXPIRED, NOT_YET_VALID: 6.2's "expired or is not currently valid")
+ *   unsupported_certificate  a CA key the library does not take (KEY), a critical extension it
+ *                            does not process (CRITICAL), a name form a constraint names that it
+ *                            cannot check (NAME_FORM), an extKeyUsage without the role's purpose
+ *                            (PURPOSE), an end entity's keyUsage without digitalSignature
+ *   bad_certificate          a certificate that does not read or verify, or breaks a rule of the
+ *                            path (MALFORMED, UNSIGNED, SIGNATURE, ISSUER, NOT_CA, PATH_LENGTH,
+ *                            KEY_USAGE, NAME, POLICY, DUPLICATE), a signature under an algorithm
+ *                            the library does not verify (ALGORITHM: RFC 9846 4.5.1.3-4 names
+ *                            bad_certificate for MD5's and SHA-1's) - and an end entity that does
+ *                            not name the reference identity (RFC 9525 6.6: "a bad certificate
+ *                            error")
+ *   certificate_unknown      a list longer than chain_max, or a search past its bounds (WORK)
+ *   internal_error           the clock not readable then
+ * An empty client Certificate (a server's REQUEST) is not validated: the client declined, as
+ * without a store. Resumption carries a validation over: a validating client offers only a
+ * session whose full handshake the engine validated, for the same reference identity (init's
+ * -2 otherwise); a validating server takes a ticket with a client certificate behind it only
+ * when the engine validated that chain (HTTPASM_TLS_TICKET_VERIFIED). CONNECTED's flags - and
+ * AUTHENTICATED's, after a post-handshake exchange - carry HTTPASM_TLS_EVENT_VERIFIED when the
+ * peer's chain was validated.
+ * The room: a connection validates in its own memory - with a store, the configuration's memory
+ * grows by 360 + 16 chain_max + httpasm_chain_work(chain_max) octets rounded up to 64 (99,072
+ * at HTTPASM_TLS_CHAIN_DEFAULT; 142,848 at HTTPASM_CHAIN_MAX): nothing is allocated, and no
+ * validation can fail for want of memory. The time is the clock's, in seconds.
+ * Footgun: a store validates whatever it holds - the system's bundle trusts every public CA for
+ * every name; a client talking to its own servers trusts its own anchors alone. The store, its
+ * anchors and the policies must stay as they are while connections run.
+ * Footgun: a ticket records THAT the client's chain was validated, not under which store,
+ * flags or policies (as a session does in other libraries): server configurations that share
+ * ticket keys or a ticket store must share their validation too, or a client one of them
+ * validated resumes on another that would have refused it. A client's session binds the
+ * reference identity, not the store: a client keeps the sessions of one validating
+ * configuration for that configuration.
+ * ------------------------------------------------------------------------------------------ */
+
+/* chain_max's default: the certificates a peer's certificate_list may hold to be validated
+ * (servers send 2 to 5; BetterTLS's path building cases send up to 36: HTTPASM_CHAIN_MAX). */
+#define HTTPASM_TLS_CHAIN_DEFAULT 16
+
+/* Whether the engine validated the peer's chain (6f): 0 when it has not (no trust store, a
+ * client that declined, no Certificate yet, a validation that failed); 1 when this connection's
+ * handshake - or, on a server, its last post-handshake authentication - validated it, *result
+ * (when result is not NULL) then its httpasm_chain_result: the path as received indices from the
+ * end entity up, the anchor, the policy set - valid until the connection is wiped or validates
+ * again; 2 when it resumed a session (a client) or ticket (a server) whose full handshake the
+ * engine validated - *result zeroed: no path was built here. */
+int httpasm_tls13_peer_verified(const httpasm_tls13_connection *c, httpasm_chain_result *result);
 
 /* The delegated credential the peer authenticated with (4f3, RFC 9345: its CertificateVerify was
  * made by the credential's key, which its leaf's key had signed, both checked): *dc = the
@@ -4019,8 +4171,9 @@ uint32_t httpasm_tls13_compression(const httpasm_tls13_connection *c, uint32_t *
 /* A client's session (4e) from the index-th ticket the last TICKET event reported (event.length
  * of them; valid until the next httpasm_tls13_receive): HTTPASM_TLS_SESSION_HEADER octets (the
  * suite, the ticket's lifetime, age_add and 0-RTT allowance, when it came, its PSK, the server
- * leaf certificate's SHA-256, when the full handshake behind it authenticated the server) then the
- * ticket, into out[0..capacity), for httpasm_tls13_client_init
+ * leaf certificate's SHA-256, when the full handshake behind it authenticated the server, and -
+ * 6f - whether the engine validated that server's chain and the hash of the reference identity it
+ * held it to) then the ticket, into out[0..capacity), for httpasm_tls13_client_init
  * to resume with. Returns its octets; 0 when there is no such ticket (index past the count, no
  * TICKET event since the last call, a server connection); or minus the octets it needs when
  * capacity is too small (nothing written). Footgun: the session holds the PSK, a secret - keep it
@@ -4031,9 +4184,11 @@ int64_t httpasm_tls13_session_save(const httpasm_tls13_connection *c, size_t ind
 /* Whether the handshake resumed a session (4e): -1 before the ServerHello settled it, or after a
  * failure; 0 for a full handshake; 1 resumed with no certificate behind the PSK (a server's ticket
  * from a client that did not authenticate); 2 resumed, leaf (NULL allowed) then the SHA-256 of
- * the peer's leaf certificate the session carried - for a client the server's (judge it again:
- * the chain is not sent again), for a server the client's. A resumed connection has no peer
- * chain (httpasm_tls13_peer_certificates answers -1). */
+ * the peer's leaf certificate the session carried - for a client the server's (judge it again
+ * without a trust store: the chain is not sent again; with one, 6f, the engine resumed only a
+ * session it validated, for this connection's reference identity: httpasm_tls13_peer_verified
+ * answers 2), for a server the client's. A resumed connection has no peer chain
+ * (httpasm_tls13_peer_certificates answers -1). */
 int httpasm_tls13_resumed(const httpasm_tls13_connection *c, uint8_t leaf[32]);
 
 /* The server_name of the connection's ClientHello (4f): a server's, as the client sent it (a
@@ -4661,8 +4816,9 @@ int httpasm_exchange_respond(httpasm_exchange *exchange, uint16_t status,
 
 /* HTTPS (M2 step 5): the TLS state of the exchange's connection, or NULL on a cleartext
  * connection - for the handler to read what the handshake established: the client's
- * certificates under client authentication (httpasm_tls13_peer_certificates: whether to trust
- * them is the handler's until M3's validation), the server name (httpasm_tls13_server_name),
+ * certificates under client authentication (httpasm_tls13_peer_certificates; validated by the
+ * engine when the configuration has a trust store - httpasm_tls13_peer_verified - else whether
+ * to trust them is the handler's), the server name (httpasm_tls13_server_name),
  * the protocol (httpasm_tls13_alpn), the suite and group (httpasm_tls13_negotiated), the
  * compression used (httpasm_tls13_compression). Valid while the exchange is (a deferred one's
  * too). Footgun: read only - a handler that sends, receives, updates keys or wipes through it
@@ -4740,10 +4896,15 @@ void httpasm_client_close(httpasm_client *client);
  * -ENOMEM, the connect's -errno, -ETIMEDOUT, -ECONNRESET (the server closed during the
  * handshake), -EPROTO, or the TLS failure, -(HTTPASM_ERROR_TLS_ALERT + alert
  * [+ HTTPASM_ERROR_TLS_PEER]), our alert sent before the close.
- * Footgun: the engine proves the server holds the key of the certificate it sent, not who the
- * server is: until M3's validation, check httpasm_tls13_peer_certificates on httpasm_client_tls
- * (pin the leaf, or validate its chain yourself) before sending anything the wrong server must
- * not see. ECH a server rejects fails the connect with ech_required's code, and the retry
+ * Validation (6f): with a trust store in config, the engine validates the server's chain and
+ * holds it to options' identity or server_name - give the URI's host as options' identity
+ * (httpasm_identity_host's form) when it is an address or differs from the name sent - and a
+ * chain that fails ends the connect with its alert's code (bad_certificate for a name it does
+ * not hold, unknown_ca for no path to the store's anchors...). Footgun: WITHOUT a store, the
+ * engine proves the server holds the key of the certificate it sent, not who the server is:
+ * check httpasm_tls13_peer_certificates on httpasm_client_tls (pin the leaf, or validate its
+ * chain yourself) before sending anything the wrong server must not see. ECH a server rejects
+ * fails the connect with ech_required's code, and the retry
  * configs go with the connection: a caller that wants them drives the engine itself
  * (httpasm_tls13_ech). Stack: the handshake runs on the calling thread, as deep as the engine
  * goes (an FFDHE group's or RSA signing's frame: about 50 KiB; Brotli certificates: about 60
@@ -4760,8 +4921,9 @@ httpasm_client *httpasm_client_connect_tls(uint32_t address, uint16_t port, uint
                                            int *error);
 
 /* The client's TLS state (httpasm_client_connect_tls's), or NULL for a cleartext client or a
- * NULL one: the server's certificates (httpasm_tls13_peer_certificates), the protocol
- * (httpasm_tls13_alpn), the suite and group (httpasm_tls13_negotiated), whether it resumed
+ * NULL one: the server's certificates (httpasm_tls13_peer_certificates), whether the engine
+ * validated them (httpasm_tls13_peer_verified: with a trust store in the configuration, 6f), the
+ * protocol (httpasm_tls13_alpn), the suite and group (httpasm_tls13_negotiated), whether it resumed
  * (httpasm_tls13_resumed). Valid until httpasm_client_close. Footgun: read only - sending,
  * receiving, updating keys or wiping through it breaks the client's records. */
 const httpasm_tls13_connection *httpasm_client_tls(const httpasm_client *client);

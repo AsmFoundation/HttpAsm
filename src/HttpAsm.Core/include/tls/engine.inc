@@ -147,6 +147,26 @@ ES_SERVER       equ ES_A                                        ; a server's spa
 ES_CLIENT       equ ES_AREAS                                    ; a client's: + 3 areas
 
 ; -----------------------------------------------------------------------------
+; The validation's room (6f: a connection's .verify, tls/verify.asm's), in the connection's memory
+; after its other spans: the bound it was sized for, the reference identity in its canonical form
+; and that form's SHA-256 (what a client's session binds), the last httpasm_chain_result, the
+; chain's pointer and length arrays, then httpasm_chain_work(VS_MAX)'s room for the search.
+; VS_LENGTH .. VS_RESULT is the reference area: ha_tls_verify_reference fills one in client_init's
+; frame, before anything is written, and ha_tls_verify_init copies it into the room.
+; -----------------------------------------------------------------------------
+VS_MAX          equ 0       ; (dword) the certificates the arrays and the work hold: the
+                            ; configuration's chain_max when the connection started
+VS_LENGTH       equ 4       ; (word) the reference identity's octets (0: none - a server's)
+VS_KIND         equ 7       ; (byte) its kind: 0 none, 1 a DNS name (ASCII letters lowered, an
+                            ; absolute name's trailing dot left out), 4 / 16 an IPv4 / IPv6
+                            ; address (its octets)
+VS_REFERENCE    equ 8       ; its octets (256 octets of room: a name is 253 at most)
+VS_HASH         equ 264     ; SHA-256 over VS_KIND and the octets: what a session binds
+VS_RESULT       equ 296     ; httpasm_chain_result (64): the last validation's answer
+VS_CERTS        equ 360     ; [VS_MAX] the received certificates' pointers, then [VS_MAX] their
+                            ; lengths, then httpasm_chain_work(VS_MAX)'s room
+
+; -----------------------------------------------------------------------------
 ; The fields ha_tls_ech_config_read fills (EC_*: a frame's or a structure's octets, 96).
 ; -----------------------------------------------------------------------------
 EC_LENGTH       equ 0                       ; the ECHConfig's octets: 4 + its length field

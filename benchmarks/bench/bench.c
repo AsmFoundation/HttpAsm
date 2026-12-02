@@ -167,7 +167,8 @@ const bench_build *bench_first_build(void)
 }
 
 /* The per-build states bench_state hands out: (build, key) pairs and their memory, never freed
- * (they live as long as the run). */
+ * (they live as long as the run); a pair whose init refused is kept with NULL memory, so its init
+ * runs (and says why) once. */
 static struct {
     const bench_build *build;
     const void *key;
@@ -175,21 +176,37 @@ static struct {
 } states[64];
 static size_t state_count;
 
+/* state_refused: set by bench_state whenever it answers NULL - an init that refused (now or
+ * before), memory run out, the table full - so make_contenders' probe can leave out a build that
+ * cannot run a case: its batch would otherwise return at once and be timed as the fastest row
+ * (an A/B against a build older than the routine read "SLOWER (proven)", 2026-12-02). */
+static int state_refused;
+
 /* bench_state: see bench.h. */
 void *bench_state(const bench_build *build, const void *key, size_t size, bench_state_init init)
 {
     for (size_t i = 0; i < state_count; i++) {
-        if (states[i].build == build && states[i].key == key)
+        if (states[i].build == build && states[i].key == key) {
+            state_refused |= states[i].memory == NULL;
             return states[i].memory;
+        }
     }
-    if (state_count == sizeof states / sizeof states[0])
+    if (state_count == sizeof states / sizeof states[0]) {
+        fprintf(stderr, "bench: the table of states is full (%zu pairs): no state for build %s\n", state_count, build->name);
+        state_refused = 1;
         return NULL;
+    }
     void *memory = calloc(1, size);
-    if (memory == NULL)
+    if (memory == NULL) {
+        state_refused = 1;
         return NULL;
+    }
     if (init(build, memory, size) != 0) {
+        /* remembered as refused (NULL memory): later batches get NULL at once, and the
+           suite's reason is printed once */
         free(memory);
-        return NULL;
+        memory = NULL;
+        state_refused = 1;
     }
     states[state_count].build = build;
     states[state_count].key = key;
@@ -231,13 +248,17 @@ static int load_build(const char *name, const char *path)
     return 0;
 }
 
-/* make_contenders: the rows of case c: every build at each of the case's tiers (named
- * "TIER", or "BUILD TIER" when there are several builds), then the rivals, then the first row
- * again as its A/A control.
+/* make_contenders: the rows of case c: every build that can run it at each of the case's tiers
+ * (named "TIER", or "BUILD TIER" when there are several builds), then the rivals, then the first
+ * row again as its A/A control.
  *   c    the case; out  the rows, BENCH_MAX_CONTENDERS of room (filled from the start).
- * Each build's tier is set and read back while the rows are made (the features in effect at
- * it), then restored to everything. Returns how many rows, at most BENCH_MAX_CONTENDERS (no
- * suite comes near; past it the rest are dropped). */
+ * Each build is probed first with one call of the case's batch (outside any measurement: it
+ * makes the build's state, which the batches make on their first call anyway): a build whose
+ * state bench_state refused - the suite's init failed, as for an A/B's older build that lacks a
+ * routine the case needs - has no rows, said on stderr, as a rival that cannot run a case has
+ * none. Each build's tier is set and read back while the rows are made (the features in effect
+ * at it), then restored to everything. Returns how many rows, at most BENCH_MAX_CONTENDERS (no
+ * suite comes near; past it the rest are dropped); 0 when no build and no rival can run it. */
 static int make_contenders(const bench_case *c, contender *out)
 {
     int n = 0;
@@ -245,6 +266,14 @@ static int make_contenders(const bench_case *c, contender *out)
     size_t tier_count = c->tiers == BENCH_TIERS_ALL ? sizeof all_tiers / sizeof all_tiers[0] : sizeof best_v1_tiers / sizeof best_v1_tiers[0];
     if (c->ours != NULL) {
         for (size_t b = 0; b < build_count; b++) {
+            state_refused = 0;
+            builds[b].api.httpasm_cpu_limit(HTTPASM_CPU_ALL);
+            c->ours(&builds[b], c, 1);
+            if (state_refused) {
+                fprintf(stderr, "bench: %s/%s/%s: build %s cannot run it (its state was refused): no row for it\n", c->suite, c->name,
+                        c->input, builds[b].name);
+                continue;
+            }
             for (size_t t = 0; t < tier_count && n < BENCH_MAX_CONTENDERS - 1; t++) {
                 contender *k = &out[n++];
                 memset(k, 0, sizeof *k);

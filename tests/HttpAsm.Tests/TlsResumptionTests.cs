@@ -165,9 +165,10 @@ public sealed unsafe class TlsResumptionTests
 
     /// <summary>
     /// A full handshake in each suite leaves the client two sessions (the server's default): each
-    /// a header of 186 octets (version 2, no 0-RTT, the suite, a lifetime of 7,200 s, the client's
+    /// a header of 218 octets (version 3, no 0-RTT, the suite, a lifetime of 7,200 s, the client's
     /// clock as it came, a PSK of the hash's length, the server's record_size_limit (2^14 + 1: ours
-    /// answered), the server leaf's SHA-256, the handshake's time, no server name and no protocol)
+    /// answered), the server leaf's SHA-256, the handshake's time, no server name, no protocol and
+    /// - 6f - no validation: the flag clear, the identity's hash zeros)
     /// and the 240-octet ticket sealed under the current key; their PSKs and
     /// ticket_age_adds differ (a fresh value each: 4.7.1). The server drew each ticket's age_add (4)
     /// and salt (16) after the handshake's draws, the tickets coming after the client's Finished
@@ -211,9 +212,9 @@ public sealed unsafe class TlsResumptionTests
         foreach (byte[] s in sessions)
         {
             Assert.Equal(TlsEngine.SessionHeader + TlsEngine.TicketLength, s.Length);
-            Assert.Equal(2, s[TlsSession.Version]);
+            Assert.Equal(3, s[TlsSession.Version]);
             Assert.Equal(16385, BitConverter.ToUInt16(s, TlsSession.Limit));
-            Assert.Equal(new byte[64], s[TlsSession.ServerName..(TlsSession.Alpn + 32)]);
+            Assert.Equal(new byte[96], s[TlsSession.ServerName..(TlsSession.Identity + 32)]);
             Assert.Equal(0, s[TlsSession.Flags]);
             Assert.Equal(suite, BitConverter.ToUInt16(s, TlsSession.Suite));
             Assert.Equal(7200u, BitConverter.ToUInt32(s, TlsSession.Lifetime));
@@ -483,7 +484,8 @@ public sealed unsafe class TlsResumptionTests
         Assert.Equal(-2, Answer(session[..^1]));
         Assert.Equal(-2, Answer([.. session, 0]));
         Assert.Equal(-2, Answer(Edit(session, s => s[TlsSession.Version] = 1)));                     // 4e's
-        Assert.Equal(-2, Answer(Edit(session, s => s[TlsSession.Version] = 3)));
+        Assert.Equal(-2, Answer(Edit(session, s => s[TlsSession.Version] = 2)));                     // 4f's (6f's is 3)
+        Assert.Equal(-2, Answer(Edit(session, s => s[TlsSession.Version] = 4)));
         Assert.Equal(-2, Answer(Edit(session, s => s[TlsSession.Suite] = 0x04)));                    // 0x1304
         Assert.Equal(-2, Answer(Edit(session, s => s[TlsSession.PskLength] = 48)));
         Assert.Equal(-2, Answer(WithTicket(session, [])));

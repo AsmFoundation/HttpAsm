@@ -1014,10 +1014,12 @@ httpasm_client_send:
 ;   during the handshake), -EPROTO, or the TLS failure, -(HTTPASM_ERROR_TLS_ALERT + alert
 ;   [+ HTTPASM_ERROR_TLS_PEER]), our alert sent first.
 ; -----------------------------------------------------------------------------
-CT_OPTIONS  equ 0       ; the options without their session (64): the start that drops it
-CT_NAME     equ 64      ; httpasm_tls13_alpn's answer: the protocol's name
-CT_BLOCK    equ 72      ; posix_memalign's answer; before it, the connect's error
-CT_FRAME    equ 88      ; six pushes + 88 + the return address: aligned
+CT_OPTIONS  equ 0       ; the options without their session (80: 6f's identity in them, kept
+                        ; for the start without the session - its validation needs it as much)
+CT_NAME     equ httpasm_tls13_client_options_size   ; httpasm_tls13_alpn's answer: the protocol's name
+CT_BLOCK    equ CT_NAME + 8     ; posix_memalign's answer; before it, the connect's error
+CT_FRAME    equ CT_BLOCK + 16   ; six pushes + 104 + the return address: aligned
+    times -(CT_FRAME % 16 != 8) db 0    ; (48 + 8 + CT_FRAME a multiple of 16: the calls aligned)
 
 global httpasm_client_connect_tls:function (httpasm_client_connect_tls.end - httpasm_client_connect_tls)
 align 16
@@ -1199,7 +1201,8 @@ httpasm_client_connect_tls:
 ; const httpasm_tls13_connection *httpasm_client_tls(const httpasm_client *client)
 ;   The client's TLS state, or NULL (a cleartext client, or none): for the caller to read what
 ;   the handshake established - the server's certificates (httpasm_tls13_peer_certificates;
-;   whether to trust them is the caller's until M3), the protocol, the suite, whether it resumed.
+;   whether to trust them is the caller's, or with a trust store in the configuration the
+;   engine's: httpasm_tls13_peer_verified, M3 6f), the protocol, the suite, whether it resumed.
 ;   Read only (sending or receiving through it breaks the client's records); valid until
 ;   httpasm_client_close, the handshake's results also after the connection closed.
 ; -----------------------------------------------------------------------------

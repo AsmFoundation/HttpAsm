@@ -1251,6 +1251,11 @@ httpasm_tls13_receive:
     jz      .flags_set
     xor     ecx, HTTPASM_TLS_EVENT_EARLY_REJECTED | HTTPASM_TLS_EVENT_EARLY_ACCEPTED
 .flags_set:
+    cmp     byte [rbx + httpasm_tls13_connection.verified], 0
+    je      .verified_known
+    or      ecx, HTTPASM_TLS_EVENT_VERIFIED ; (6f) the peer's chain validated: here, or behind
+                                            ; the session or ticket resumed
+.verified_known:
     mov     [r14 + httpasm_tls13_event.flags], ecx
     jmp     .consumed
 .ticket:
@@ -1262,6 +1267,13 @@ httpasm_tls13_receive:
     jmp     .consumed
 .authenticated:
     mov     dword [r14 + httpasm_tls13_event.kind], HTTPASM_TLS_EVENT_AUTHENTICATED
+    ; (6f) whether the engine validated the chain this exchange brought (an empty one: not)
+    xor     ecx, ecx
+    cmp     byte [rbx + httpasm_tls13_connection.verified], 0
+    je      .authenticated_flags
+    mov     ecx, HTTPASM_TLS_EVENT_VERIFIED
+.authenticated_flags:
+    mov     [r14 + httpasm_tls13_event.flags], ecx
     jmp     .consumed
 .alert:
     ; rsi, rdx = an alert's octets: exactly two (6: one alert to a record, whole). None at all is

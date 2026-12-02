@@ -10,7 +10,7 @@
  *   connected=1 suite=0x1301 group=0x11ec scheme=0x0804 resumed=0|1|2 early=none|accepted|rejected
  *   alpn=h2 tickets=N received=N end=notify|fin|quiet|failed alert=N alert_from=peer|ours
  *   send_failed=0|1 (the socket refused our request: the reading went on) ech=none|accepted|rejected
- *   peer_certificates=N first_line=HTTP/1.1 200 OK
+ *   peer_certificates=N verified=0|1|2 first_line=HTTP/1.1 200 OK
  *
  * Options (each a word and its value, any order):
  *   --host A.B.C.D      the server's IPv4 address (default 127.0.0.1)
@@ -36,11 +36,16 @@
  *   --keylog FILE       the key log (SSLKEYLOGFILE lines) appended to FILE. NEVER in production
  *   --ech-configs FILE  an ECHConfigList (`bssl generate-ech`'s -out-ech-config-list): Encrypted
  *                       Client Hello offered with its first usable config (RFC 9849)
+ *   --trust FILE        (M3 6f) a PEM bundle of trust anchors: the engine validates the server's
+ *                       chain against them and holds it to the reference identity (--identity,
+ *                       else --server-name); verified= says how it went
+ *   --identity HOST     the reference identity (a name, an IPv4 address, an IPv6 address bare or
+ *                       in brackets), with --trust
  *
  * Exit status: 0 when the handshake completed and the server sent application data (or, with
  * --request none, when it completed); 1 otherwise; 2 for a bad option or file.
- * The server's certificate is not judged (M3 validates chains): this is a test peer, nothing
- * here may carry a secret.
+ * Without --trust the server's certificate is not judged (the engine proves the server holds its
+ * key, nothing more): this is a test peer, nothing here may carry a secret.
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -80,6 +85,8 @@ static struct {
     int quiet_ms;
     const char *keylog;
     const char *ech_configs;
+    const char *trust;                  /* (6f) a PEM bundle of anchors, or NULL */
+    const char *identity;               /* the reference identity, or NULL: the server_name */
 } opt = { .host = "127.0.0.1", .server_name = "localhost", .quiet_ms = 2000 };
 
 /* usage: the bad option's message and exit 2.
@@ -294,6 +301,10 @@ int main(int argc, char **argv)
             opt.keylog = value;
         else if (strcmp(name, "--ech-configs") == 0)
             opt.ech_configs = value;
+        else if (strcmp(name, "--trust") == 0)
+            opt.trust = value;
+        else if (strcmp(name, "--identity") == 0)
+            opt.identity = value;
         else
             usage("an unknown option");
     }
@@ -344,6 +355,16 @@ int main(int argc, char **argv)
             usage("the key log does not open");
         config.keylog = keylog;
     }
+    if (opt.trust != NULL) {
+        /* (6f) the anchors loaded by the library's own loader (allocated to fit: freed with the
+           process); the engine validates against them at the clock above */
+        const char *paths[1] = { opt.trust };
+        int error = 0;
+        httpasm_trust_store *store = httpasm_trust_store_load(paths, 1, &error);
+        if (store == NULL || store->count == 0)
+            usage("--trust names no PEM bundle of anchors");
+        config.trust = store;
+    }
     /* init's two calls: the Certificate's room measured (-3), then made in a buffer that size */
     uint8_t *certificate_buffer = NULL;
     int r = httpasm_tls13_client_config_init(&config, count != 0 ? certificates : NULL, count != 0 ? lengths : NULL, count, NULL, 0);
@@ -380,6 +401,10 @@ int main(int argc, char **argv)
     if (opt.server_name != NULL) {
         options.server_name = opt.server_name;
         options.server_name_length = strlen(opt.server_name);
+    }
+    if (opt.identity != NULL) {
+        options.identity = (const uint8_t *)opt.identity;
+        options.identity_length = strlen(opt.identity);
     }
     httpasm_tls13_connection *c = aligned_alloc(64, (sizeof *c + 63) / 64 * 64);
     uint8_t *memory = malloc(config.memory);
@@ -537,7 +562,8 @@ int main(int argc, char **argv)
         printf("alert=%u\nalert_from=%s\n", alert, (alert_flags & HTTPASM_TLS_EVENT_PEER) != 0 ? "peer" : "ours");
     int ech = httpasm_tls13_ech(c, NULL, NULL);
     printf("ech=%s\n", ech == HTTPASM_TLS_ECH_ACCEPTED ? "accepted" : ech == HTTPASM_TLS_ECH_REJECTED ? "rejected" : "none");
-    printf("peer_certificates=%d\nfirst_line=%s\n", httpasm_tls13_peer_certificates(c, NULL, NULL), first_line);
+    printf("peer_certificates=%d\nverified=%d\nfirst_line=%s\n", httpasm_tls13_peer_certificates(c, NULL, NULL),
+           httpasm_tls13_peer_verified(c, NULL), first_line);
     fflush(stdout);
 
     /* our close_notify, then the end */

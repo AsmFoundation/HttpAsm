@@ -407,11 +407,17 @@ internal static class TlsSession
     /// <summary>(4f) SHA-256 of the protocol negotiated (zeros: none).</summary>
     public const int Alpn = 152;
 
+    /// <summary>(6f) SHA-256 of the reference identity the engine validated the server's chain
+    /// for - its kind octet (1 a name, 4 or 16 an address) then its canonical octets (a name's
+    /// letters lowered, no trailing dot; an address's octets) - or zeros (no validation; the
+    /// flags' HTTPASM_TLS_TICKET_VERIFIED clear).</summary>
+    public const int Identity = 184;
+
     /// <summary>The ticket's octets (uint16).</summary>
-    public const int TicketLength = 184;
+    public const int TicketLength = 216;
 
     /// <summary>The ticket.</summary>
-    public const int Ticket = 186;
+    public const int Ticket = 218;
 
     /// <summary>The PSK a session holds.</summary>
     /// <param name="session">The session.</param>

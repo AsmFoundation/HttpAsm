@@ -242,14 +242,19 @@ void bench_add(const bench_case *c);
 
 /* bench_state_init: makes a build's state in memory (size octets, zeroed) for a case, through
  * that build's own functions. Returns 0, or nonzero when the build refuses (the state is then
- * not kept, and the batch must not run). */
+ * not kept, and the batch must not run). A refusal is how a suite says a build cannot run a
+ * case - an older build without a routine it needs: that build then has no row for the case
+ * (bench.c's make_contenders probes every build with one call before the rows are made). */
 typedef int (*bench_state_init)(const bench_build *build, void *memory, size_t size);
 
 /* bench_state: the state a batch keeps per build and per key (an HPACK table: its layout is the
  * build's own, so two builds of different commits never share one). The first call for a
- * (build, key) pair allocates size octets and runs init; later calls return the same memory.
- * Meant to be called once per batch, outside the calls it times. Returns the memory, or NULL
- * when memory runs out, init fails, or the table of states is full (64 pairs). */
+ * (build, key) pair allocates size octets and runs init; later calls return the same memory,
+ * and a pair whose init refused stays refused (init runs once). Meant to be called once per
+ * batch, outside the calls it times. Returns the memory, or NULL when memory runs out, init
+ * fails (now or before), or the table of states is full (64 pairs) - every NULL marks the
+ * build as unable to run the case, so a batch that gets NULL returns at once and the build's
+ * rows are left out rather than timed. */
 void *bench_state(const bench_build *build, const void *key, size_t size, bench_state_init init);
 
 /* bench_sink: where batches put their results, so no call is optimized away. */

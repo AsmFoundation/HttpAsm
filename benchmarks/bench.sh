@@ -171,6 +171,25 @@ on_linux "b=$build; r='$repo'; t=\$r/tests/.tools; lib=\$r/src/HttpAsm/bin/$conf
     openssl req -new -x509 -key \$k/rsa2048.key -out \$k/rsa2048.crt -days 3650 -subj /CN=localhost 2>/dev/null &&
     touch \$k/done || exit 1
   fi
+  # (M3 step 6f) the validated handshakes' chain, as the path cases' ECDSA chain: a P-384 root, a
+  # P-256 CA under it, a P-256 leaf for localhost (serverAuth, digitalSignature); chain.crt is what
+  # the server sends (leaf, CA), root.crt what the clients trust. Its own marker: a cache made
+  # before it has the keys above and not these.
+  if [ ! -f \$k/chain.done ]; then
+    printf 'basicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,keyCertSign,cRLSign\n' > \$k/ca.ext &&
+    printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost\n' > \$k/leaf.ext &&
+    openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -out \$k/root.key 2>/dev/null &&
+    openssl req -new -x509 -key \$k/root.key -out \$k/root.crt -days 3650 -subj '/CN=HttpAsm Bench TLS Root' 2>/dev/null &&
+    openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out \$k/ca.key 2>/dev/null &&
+    openssl req -new -key \$k/ca.key -subj '/CN=HttpAsm Bench TLS CA' -out \$k/ca.csr 2>/dev/null &&
+    openssl x509 -req -in \$k/ca.csr -CA \$k/root.crt -CAkey \$k/root.key -days 3650 -extfile \$k/ca.ext -out \$k/ca.crt 2>/dev/null &&
+    openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out \$k/chain.key 2>/dev/null &&
+    openssl req -new -key \$k/chain.key -subj /CN=localhost -out \$k/leaf.csr 2>/dev/null &&
+    openssl x509 -req -in \$k/leaf.csr -CA \$k/ca.crt -CAkey \$k/ca.key -days 3650 -extfile \$k/leaf.ext -out \$k/leaf.crt 2>/dev/null &&
+    cat \$k/leaf.crt \$k/ca.crt > \$k/chain.crt &&
+    openssl verify -CAfile \$k/root.crt -untrusted \$k/ca.crt -purpose sslserver \$k/leaf.crt >/dev/null &&
+    touch \$k/chain.done || exit 1
+  fi
   export BENCH_TLS_DIR=\$k
   # the rivals' PKCS #12 cases read the committed fixtures (M3 step 5)
   export BENCH_PKCS12_DIR=\$r/tests/HttpAsm.Tests/data/pkcs12

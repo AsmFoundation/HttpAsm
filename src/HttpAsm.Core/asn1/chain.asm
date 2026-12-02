@@ -1101,3 +1101,46 @@ cv_try:
     pop     r14
     pop     rbp
     ret
+
+; -----------------------------------------------------------------------------
+; ha_chain_leaf: rdi = the work room httpasm_chain_verify was given -> rax = the end entity's
+;   httpasm_x509_extensions in it (received certificate 0's slot: its extensions, read in place,
+;   pointers into its DER). For the engines' validation (tls/verify.asm, M3 step 6f): the service
+;   identity is checked against the very extensions the path's validation read, without a second
+;   reading of the leaf. Valid only after httpasm_chain_verify answered 0 with this room (the slot
+;   is read at the search's start: every received certificate is), and while the room and the
+;   certificates stay as they were. A leaf: clobbers rax and the flags.
+; -----------------------------------------------------------------------------
+global ha_chain_leaf:function hidden (ha_chain_leaf.end - ha_chain_leaf)
+align 16
+ha_chain_leaf:
+    lea     rax, [rdi + 63]
+    and     rax, -64                        ; W, as httpasm_chain_verify aligned it
+    mov     rax, [rax + CW_SLOTS]           ; slot 0: the end entity's
+    add     rax, CC_EXT
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_chain_policies: rdi = a user-initial-policy-set (OBJECT IDENTIFIERs' DER one after another, or
+;   NULL), rsi = its octets -> eax 0 when httpasm_chain_verify would take it (none: any-policy;
+;   OBJECT IDENTIFIERs alone), -1 when it would refuse it (-2: octets at NULL, another element, a
+;   broken one). For a TLS configuration's init (tls/verify.asm: its policies are checked once,
+;   where a refusal is the caller's to fix, not at every handshake). Clobbers the caller-saved
+;   registers.
+; -----------------------------------------------------------------------------
+HP_OPTIONS      equ 0                       ; httpasm_path_options (48): the set's two fields
+HP_FRAME        equ httpasm_path_options_size + 8   ; (no push + 56: rsp 16-aligned at the call)
+    times -(HP_FRAME % 16 != 8) db 0
+
+global ha_chain_policies:function hidden (ha_chain_policies.end - ha_chain_policies)
+align 16
+ha_chain_policies:
+    sub     rsp, HP_FRAME
+    mov     [rsp + HP_OPTIONS + httpasm_path_options.policies], rdi
+    mov     [rsp + HP_OPTIONS + httpasm_path_options.policies_length], rsi
+    lea     rdi, [rsp + HP_OPTIONS]         ; (cv_user_policies reads those two fields alone)
+    call    cv_user_policies
+    add     rsp, HP_FRAME
+    ret
+.end:

@@ -8,14 +8,22 @@
  *   tls/handshake/<config>  one full handshake, client and server, then the client taking the
  *                           server's NewSessionTickets (both libraries send two by default):
  *                           X25519 with an ECDSA P-256 key, X25519MLKEM768 with the same key,
- *                           X25519 with an RSA-2048 key (rsa_pss_rsae_sha256), and a resumption
- *                           (a ticket's PSK with X25519, psk_dhe_ke);
+ *                           X25519 with an RSA-2048 key (rsa_pss_rsae_sha256), a resumption (a
+ *                           ticket's PSK with X25519, psk_dhe_ke), and (M3 step 6f) X25519 with
+ *                           a P-256 leaf sent with its CA (a P-384 root above them) - the chain
+ *                           as received, then the same handshake with both clients validating
+ *                           it for "localhost": what validation adds to a handshake;
  *   tls/records/<suite>     64 KiB of application data sealed by the server in records of 16
  *                           KiB and opened by the client, on a connection made once:
  *                           TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384,
  *                           TLS_CHACHA20_POLY1305_SHA256 (octets per ns: the throughput).
- * Neither client judges the server's certificate (HttpAsm's engine leaves validation to M3 and
- * its caller; OpenSSL's runs with SSL_VERIFY_NONE), so both do the same work.
+ * Outside the validated case neither client judges the server's certificate (OpenSSL's runs
+ * with SSL_VERIFY_NONE; our engine without a trust store), so both do the same work. In the
+ * validated case both do all of it: our client with a trust store holding the root and the
+ * hello's server_name as the reference identity (path building, RFC 5280 validation with
+ * serverAuth, RFC 9525's name check), OpenSSL's with SSL_VERIFY_PEER, the root as its CA file
+ * and SSL_set1_host("localhost") - each side's verdict checked once before its row is timed (a
+ * validation silently skipped would pass for a fast one).
  *
  * The rival: OpenSSL's libssl.so.3, loaded at run time with the libcrypto.so.3 it needs (the
  * machine's own, as the other suites' rivals: no headers, no build), each function found by
@@ -25,8 +33,14 @@
  * libcrypto too. A libssl without X25519MLKEM768 (3.0) leaves that case without its row.
  *
  * The keys and certificates: BENCH_TLS_DIR holds p256.key, p256.crt, rsa2048.key and
- * rsa2048.crt (PEM; benchmarks/bench.sh makes them with openssl once); without it the suite
- * registers nothing and says why.
+ * rsa2048.crt (self-signed), and (6f) chain.key, chain.crt (the leaf then its CA) and root.crt
+ * (PEM; benchmarks/bench.sh makes them with openssl once); without it the suite registers
+ * nothing and says why.
+ *
+ * Builds: the validated case calls httpasm_trust_store_load and httpasm_tls13_peer_verified,
+ * found in each build by name here rather than in bench.h's table - a build that predates them
+ * (an A/B's baseline before 6f) still loads and runs every other case; the validated case has
+ * no row for it.
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -56,7 +70,9 @@
  *   resume   1: a resumption with a session the state holds;
  *   suite    the cipher suite (ours: its code; OpenSSL: ossl_suite);
  *   minimum  1: our engines get their configuration's memory alone (records no larger than the
- *            flight's output span), 0: TLS_OUTPUT_ROOM more (whole 16 KiB records). */
+ *            flight's output span), 0: TLS_OUTPUT_ROOM more (whole 16 KiB records);
+ *   validate 1 (6f): both clients validate the server's chain against BENCH_TLS_DIR's root.crt for
+ *            "localhost" (the key must be "chain": the only one a root vouches for). */
 typedef struct tls_config {
     const char *label;
     uint16_t group;
@@ -66,26 +82,35 @@ typedef struct tls_config {
     uint16_t suite;
     const char *ossl_suite;
     int minimum;
+    int validate;
 } tls_config;
 
 static const tls_config handshake_configs[] = {
-    { "X25519, ECDSA P-256", HTTPASM_TLS_GROUP_X25519, "X25519", "p256", 0, 0x1301, "TLS_AES_128_GCM_SHA256", 0 },
+    { "X25519, ECDSA P-256", HTTPASM_TLS_GROUP_X25519, "X25519", "p256", 0, 0x1301, "TLS_AES_128_GCM_SHA256", 0, 0 },
     { "X25519MLKEM768, ECDSA P-256", HTTPASM_TLS_GROUP_X25519MLKEM768, "X25519MLKEM768", "p256", 0, 0x1301,
-      "TLS_AES_128_GCM_SHA256", 0 },
-    { "X25519, RSA-2048", HTTPASM_TLS_GROUP_X25519, "X25519", "rsa2048", 0, 0x1301, "TLS_AES_128_GCM_SHA256", 0 },
-    { "resumption, X25519", HTTPASM_TLS_GROUP_X25519, "X25519", "p256", 1, 0x1301, "TLS_AES_128_GCM_SHA256", 0 },
+      "TLS_AES_128_GCM_SHA256", 0, 0 },
+    { "X25519, RSA-2048", HTTPASM_TLS_GROUP_X25519, "X25519", "rsa2048", 0, 0x1301, "TLS_AES_128_GCM_SHA256", 0, 0 },
+    { "resumption, X25519", HTTPASM_TLS_GROUP_X25519, "X25519", "p256", 1, 0x1301, "TLS_AES_128_GCM_SHA256", 0, 0 },
+    /* (6f) the same chain twice: as received, then validated - the rows' difference is the
+     * validation (the CA's certificate on the wire is in both) */
+    { "X25519, ECDSA P-256 chain", HTTPASM_TLS_GROUP_X25519, "X25519", "chain", 0, 0x1301, "TLS_AES_128_GCM_SHA256", 0, 0 },
+    { "X25519, ECDSA P-256 chain, validated", HTTPASM_TLS_GROUP_X25519, "X25519", "chain", 0, 0x1301,
+      "TLS_AES_128_GCM_SHA256", 0, 1 },
 };
 
 static const tls_config record_configs[] = {
-    { "TLS_AES_128_GCM_SHA256", HTTPASM_TLS_GROUP_X25519, "X25519", "p256", 0, 0x1301, "TLS_AES_128_GCM_SHA256", 0 },
-    { "TLS_AES_256_GCM_SHA384", HTTPASM_TLS_GROUP_X25519, "X25519", "p256", 0, 0x1302, "TLS_AES_256_GCM_SHA384", 0 },
+    { "TLS_AES_128_GCM_SHA256", HTTPASM_TLS_GROUP_X25519, "X25519", "p256", 0, 0x1301, "TLS_AES_128_GCM_SHA256", 0, 0 },
+    { "TLS_AES_256_GCM_SHA384", HTTPASM_TLS_GROUP_X25519, "X25519", "p256", 0, 0x1302, "TLS_AES_256_GCM_SHA384", 0, 0 },
     { "TLS_CHACHA20_POLY1305_SHA256", HTTPASM_TLS_GROUP_X25519, "X25519", "p256", 0, 0x1303,
-      "TLS_CHACHA20_POLY1305_SHA256", 0 },
+      "TLS_CHACHA20_POLY1305_SHA256", 0, 0 },
     /* the configuration's memory alone, as src/HttpAsm/tls.asm gives a connection's engine: the
      * record size the HTTPS driver sends with (the cost of records cut to the flight's span) */
     { "TLS_AES_128_GCM_SHA256, minimum memory", HTTPASM_TLS_GROUP_X25519, "X25519", "p256", 0, 0x1301,
-      "TLS_AES_128_GCM_SHA256", 1 },
+      "TLS_AES_128_GCM_SHA256", 1, 0 },
 };
+
+/* The handshake and record configurations together: the rival's states, one per config. */
+#define TLS_CONFIGS (sizeof handshake_configs / sizeof handshake_configs[0] + sizeof record_configs / sizeof record_configs[0])
 
 /* tls_dir: BENCH_TLS_DIR, or NULL. */
 static const char *tls_dir;
@@ -140,7 +165,15 @@ typedef struct ours_state {
     uint8_t *wire;                          /* a flight's records, opened in place */
     size_t wire_capacity;
     int connected;                          /* records cases: the connection made */
+    httpasm_trust_store *trust;             /* (6f) validated cases: the root, by the build's own
+                                               loader (kept for the process: every handshake's
+                                               client reads it) */
 } ours_state;
+
+/* The 6f functions a validated case calls, found in a build by name (the file's header: an older
+ * build lacks them and still runs every other case). */
+typedef httpasm_trust_store *(*trust_store_load_fn)(const char *const *paths, size_t count, int *error);
+typedef int (*peer_verified_fn)(const httpasm_tls13_connection *connection, httpasm_chain_result *result);
 
 /* The case being prepared (ours_init's input: bench_state's init takes no case). */
 static const tls_config *ours_pending;
@@ -263,7 +296,8 @@ static int ours_init(const bench_build *b, void *memory, size_t size)
     }
     if (r != 0)
         return -1;
-    /* the client: the same group (its one share) and suite, a clock for its sessions */
+    /* the client: the same group (its one share) and suite, a clock for its sessions (and, when
+     * it validates, the time it validates at) */
     s->client.random = b->api.httpasm_tls_random;
     s->client.time = b->api.httpasm_tls_time;
     s->client.groups[0] = s->config->group;
@@ -271,6 +305,27 @@ static int ours_init(const bench_build *b, void *memory, size_t size)
     s->client.share_count = 1;
     s->client.suites[0] = s->config->suite;
     s->client.suite_count = 1;
+    peer_verified_fn verified = NULL;
+    if (s->config->validate) {
+        /* (6f) the root as the client's one anchor, read by the build's own loader; a build
+         * without the validation has no row (its client could only skip the work) */
+        trust_store_load_fn load;
+        *(void **)&load = dlsym(b->handle, "httpasm_trust_store_load");
+        *(void **)&verified = dlsym(b->handle, "httpasm_tls13_peer_verified");
+        if (load == NULL || verified == NULL) {
+            fprintf(stderr, "bench: tls: build %s validates no chain in its engine: the validated case has no row for it\n", b->name);
+            return -1;
+        }
+        snprintf(path, sizeof path, "%s/root.crt", tls_dir);
+        const char *paths[1] = { path };
+        int error = 0;
+        s->trust = load(paths, 1, &error);
+        if (s->trust == NULL || s->trust->count != 1) {
+            fprintf(stderr, "bench: tls: %s does not load as one anchor (%d): the validated case has no row\n", path, error);
+            return -1;
+        }
+        s->client.trust = s->trust;
+    }
     if (b->api.httpasm_tls13_client_config_init(&s->client, NULL, NULL, 0, NULL, 0) != 0)
         return -1;
     s->s = aligned_alloc(64, (sizeof *s->s + 63) / 64 * 64);
@@ -294,6 +349,21 @@ static int ours_init(const bench_build *b, void *memory, size_t size)
         b->api.httpasm_tls13_wipe(s->c);
         if (resumed <= 0) {
             fprintf(stderr, "bench: tls: the build's client did not resume: the resumption case has no row for it\n");
+            return -1;
+        }
+    }
+    /* (6f) a validated case's verdict, once: the engine reports the path it built (1), not a
+     * handshake that went through without judging the chain */
+    if (s->config->validate) {
+        if (ours_handshake(b, s, 0, 1) != 0)
+            return -1;
+        httpasm_chain_result result;
+        int answer = verified(s->c, &result);
+        b->api.httpasm_tls13_wipe(s->s);
+        b->api.httpasm_tls13_wipe(s->c);
+        if (answer != 1 || result.length != 2) {
+            fprintf(stderr, "bench: tls: the build's client did not validate the chain (%d, a path of %u): no row for it\n", answer,
+                    result.length);
             return -1;
         }
     }
@@ -380,6 +450,9 @@ static struct {
     int (*SSL_set_session)(SSL *, SSL_SESSION *);
     SSL_SESSION *(*SSL_get1_session)(SSL *);
     int (*SSL_session_reused)(const SSL *);
+    int (*SSL_CTX_load_verify_locations)(SSL_CTX *, const char *, const char *);  /* (6f) the root */
+    int (*SSL_set1_host)(SSL *, const char *);          /* (6f) the name the leaf must hold */
+    long (*SSL_get_verify_result)(const SSL *);         /* (6f) X509_V_OK: the chain validated */
     const BIO_METHOD *(*BIO_s_mem)(void);
     BIO *(*BIO_new)(const BIO_METHOD *);
     int (*BIO_up_ref)(BIO *);
@@ -393,6 +466,8 @@ static struct {
 #define OSSL_TLS1_3_VERSION 0x0304
 #define OSSL_FILETYPE_PEM 1
 #define OSSL_VERIFY_NONE 0
+#define OSSL_VERIFY_PEER 1
+#define OSSL_X509_V_OK 0
 
 /* The rival's row name ("OpenSSL 3.0.13"). */
 static char ossl_name[64];
@@ -434,6 +509,9 @@ static int ossl_load(void)
     OSSL_FIND(ssl, SSL_set_session)
     OSSL_FIND(ssl, SSL_get1_session)
     OSSL_FIND(ssl, SSL_session_reused)
+    OSSL_FIND(ssl, SSL_CTX_load_verify_locations)
+    OSSL_FIND(ssl, SSL_set1_host)
+    OSSL_FIND(ssl, SSL_get_verify_result)
     OSSL_FIND(crypto, BIO_s_mem)
     OSSL_FIND(crypto, BIO_new)
     OSSL_FIND(crypto, BIO_up_ref)
@@ -456,13 +534,16 @@ typedef struct ossl_state {
     SSL *s, *c;
     int connected;
     int refused;                        /* 1: OpenSSL could not run the case (said once) */
+    int validate;                       /* (6f) 1: each client SSL is given the host to check */
 } ossl_state;
 
 /* ossl_states: the rival's state per case (indexed by the case's config), made on first use. */
-static ossl_state ossl_states[8];
+static ossl_state ossl_states[TLS_CONFIGS];
 
 /* ossl_pair: a server and a client SSL joined by two memory BIOs (each SSL owns a reference to
- * both: SSL_free frees them), the client given `session` when not NULL. Returns 0, or -1. */
+ * both: SSL_free frees them), the client given `session` when not NULL, and in a validated case
+ * the host its chain must name (SSL_set1_host: OpenSSL checks it during the handshake, as our
+ * client checks its server_name). Returns 0, or -1. */
 static int ossl_pair(ossl_state *o, SSL **s, SSL **c, SSL_SESSION *session)
 {
     *s = ossl.SSL_new(o->server);
@@ -470,6 +551,8 @@ static int ossl_pair(ossl_state *o, SSL **s, SSL **c, SSL_SESSION *session)
     BIO *to_server = ossl.BIO_new(ossl.BIO_s_mem());
     BIO *to_client = ossl.BIO_new(ossl.BIO_s_mem());
     if (*s == NULL || *c == NULL || to_server == NULL || to_client == NULL)
+        return -1;
+    if (o->validate && ossl.SSL_set1_host(*c, "localhost") != 1)
         return -1;
     ossl.BIO_up_ref(to_server);
     ossl.BIO_up_ref(to_client);
@@ -537,9 +620,32 @@ static ossl_state *ossl_state_of(const bench_case *c)
     }
     if (ossl.SSL_CTX_use_certificate_chain_file(server, cert) != 1 || ossl.SSL_CTX_use_PrivateKey_file(server, key, OSSL_FILETYPE_PEM) != 1)
         return NULL;
-    ossl.SSL_CTX_set_verify(client, OSSL_VERIFY_NONE, NULL);
+    if (config->validate) {
+        /* (6f) the client validates: the root as its one CA (a context's store, read once, as our
+         * client's trust store), every handshake failing on a chain that does not verify */
+        char root[512];
+        snprintf(root, sizeof root, "%s/root.crt", tls_dir);
+        if (ossl.SSL_CTX_load_verify_locations(client, root, NULL) != 1)
+            return NULL;
+        ossl.SSL_CTX_set_verify(client, OSSL_VERIFY_PEER, NULL);
+        o->validate = 1;
+    } else {
+        ossl.SSL_CTX_set_verify(client, OSSL_VERIFY_NONE, NULL);
+    }
     o->server = server;
     o->client = client;
+    if (config->validate) {
+        /* the verdict once, before any batch: a handshake that completed with X509_V_OK under
+         * SSL_VERIFY_PEER is one whose chain and host OpenSSL validated */
+        SSL *s, *c;
+        if (ossl_pair(o, &s, &c, NULL) != 0 || ossl_handshake(s, c) != 0 || ossl.SSL_get_verify_result(c) != OSSL_X509_V_OK) {
+            fprintf(stderr, "bench: tls: %s did not validate the chain: its row is left out\n", ossl_name);
+            o->server = o->client = NULL;
+            return NULL;
+        }
+        ossl.SSL_free(s);
+        ossl.SSL_free(c);
+    }
     if (config->resume) {
         SSL *s, *c;
         if (ossl_pair(o, &s, &c, NULL) != 0 || ossl_handshake(s, c) != 0)

@@ -496,6 +496,11 @@ ha_tls_tickets_send:
     call    httpasm_sha256
 .leaf_set:
     or      byte [rsp + TT_STATE + httpasm_tls13_ticket_state.flags], HTTPASM_TLS_TICKET_CLIENT_AUTH
+    ; (6f) and whether the engine validated that chain - in this handshake, or behind the ticket
+    ; it resumed: a validating configuration resumes a ticket with a certificate only so
+    cmp     byte [rbx + httpasm_tls13_connection.verified], 0
+    je      .authenticated
+    or      byte [rsp + TT_STATE + httpasm_tls13_ticket_state.flags], HTTPASM_TLS_TICKET_VERIFIED
 .authenticated:
     ; ---- ticket_age_add, fresh for each ticket (4.7.1), drawn first
     lea     rdi, [rsp + TT_STATE + httpasm_tls13_ticket_state.age_add]

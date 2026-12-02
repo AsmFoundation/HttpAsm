@@ -1688,7 +1688,7 @@ internal static class TlsExtension
 }
 
 /// <summary>
-/// httpasm_tls13_server_config (httpasm.h): a TLS 1.3 server's settings, 352 octets, shared by its
+/// httpasm_tls13_server_config (httpasm.h): a TLS 1.3 server's settings, 384 octets, shared by its
 /// connections. The test fills the "in" fields (the key, the random source, the lists, the flags,
 /// max_message, and for resumption the clock, the ticket keys or store, the replay filter and the
 /// ticket counts) and httpasm_tls13_server_config_init fills the rest; the structure must stay
@@ -1856,10 +1856,28 @@ internal unsafe struct TlsServerConfig
 
     /// <summary>Zero (init refuses other values).</summary>
     public ulong Reserved4;
+
+    /// <summary>In (6f): the trust store a client's chain must reach (the engine validates it,
+    /// clientAuth, at the clock's time), or null: the chain is the caller's to judge. Needs
+    /// client authentication's flags and a clock.</summary>
+    public TrustStore* Trust;
+
+    /// <summary>In (6f): the most certificates a peer's list may hold to be validated (1 to
+    /// HTTPASM_CHAIN_MAX; 0: HTTPASM_TLS_CHAIN_DEFAULT); the validation room grows with it.</summary>
+    public uint ChainMax;
+
+    /// <summary>In (6f): the validation's HTTPASM_PATH_* flags.</summary>
+    public uint VerifyFlags;
+
+    /// <summary>In (6f): the user-initial-policy-set (OBJECT IDENTIFIERs' DER), or null.</summary>
+    public byte* Policies;
+
+    /// <summary>In (6f): its octets.</summary>
+    public nuint PoliciesLength;
 }
 
 /// <summary>
-/// httpasm_tls13_client_config (httpasm.h): a TLS 1.3 client's settings, 352 octets, laid out as
+/// httpasm_tls13_client_config (httpasm.h): a TLS 1.3 client's settings, 384 octets, laid out as
 /// <see cref="TlsServerConfig"/> for every field both have (the library asserts the offsets,
 /// the clock's included). The caller fills the "in" fields and httpasm_tls13_client_config_init
 /// fills the rest; like the server's, it must stay where it was initialized while connections
@@ -1989,6 +2007,23 @@ internal unsafe struct TlsClientConfig
 
     /// <summary>Zero (init refuses other values).</summary>
     public ulong Reserved4;
+
+    /// <summary>In (6f): the trust store a server's chain must reach (the engine validates it,
+    /// serverAuth, and holds its end entity to the connection's reference identity), or null.
+    /// Needs a clock; every connection then needs a server_name or an identity.</summary>
+    public TrustStore* Trust;
+
+    /// <summary>In (6f): as the server configuration's.</summary>
+    public uint ChainMax;
+
+    /// <summary>In (6f): as the server configuration's.</summary>
+    public uint VerifyFlags;
+
+    /// <summary>In (6f): as the server configuration's.</summary>
+    public byte* Policies;
+
+    /// <summary>In (6f): its octets.</summary>
+    public nuint PoliciesLength;
 }
 
 /// <summary>
@@ -2223,8 +2258,8 @@ internal unsafe struct TlsEchConfigParams
 }
 
 /// <summary>
-/// httpasm_tls13_client_options (httpasm.h, 4f): what one client connection offers beyond its
-/// configuration, 64 octets, httpasm_tls13_client_init's last argument (null: none of it). init
+/// httpasm_tls13_client_options (httpasm.h, 4f, 6f): what one client connection offers beyond its
+/// configuration, 80 octets, httpasm_tls13_client_init's last argument (null: none of it). init
 /// reads it whole and keeps what it needs; only the session must outlive the handshake.
 /// </summary>
 [StructLayout(LayoutKind.Sequential)]
@@ -2254,6 +2289,14 @@ internal unsafe struct TlsClientOptions
 
     /// <summary>Its octets.</summary>
     public nuint EchConfigsLength;
+
+    /// <summary>(6f) The reference identity a validating connection holds the server's end entity
+    /// to - a host as httpasm_identity_host takes it (a DNS name, an IPv4 address, an IPv6 address
+    /// bare or bracketed) - or null: the server_name is the reference.</summary>
+    public byte* Identity;
+
+    /// <summary>Its octets (1 to 255).</summary>
+    public nuint IdentityLength;
 
     /// <summary>Zero.</summary>
     public ulong Reserved;
@@ -2378,12 +2421,12 @@ internal unsafe struct TlsEvent
     public uint Reserved;
 }
 
-/// <summary>httpasm_tls13_connection (httpasm.h): one connection's state, 3,864 octets, opaque (M2 step 6: the
-/// KeyUpdate epoch at its end, octet 3,856).</summary>
+/// <summary>httpasm_tls13_connection (httpasm.h): one connection's state, 3,880 octets, opaque (M2 step 6: the
+/// KeyUpdate epoch, octet 3,856; 6f: the validation room's pointer, 3,864, and its verdict, 3,872).</summary>
 internal unsafe struct TlsConnection
 {
     /// <summary>The state (its secrets included: httpasm_tls13_wipe it).</summary>
-    public fixed ulong Opaque[483];
+    public fixed ulong Opaque[485];
 }
 
 /// <summary>The engine's constants (httpasm.h): NamedGroups, SignatureSchemes, their bits, the
@@ -2514,12 +2557,21 @@ internal static class TlsEngine
     /// authenticated (its leaf's hash is in the state).</summary>
     public const byte TicketClientAuth = 2;
 
+    /// <summary>HTTPASM_TLS_TICKET_VERIFIED (6f): the engine validated the peer's chain - a server's
+    /// ticket, the client's (with <see cref="TicketClientAuth"/>); a client's session, the server's
+    /// for its identity hash.</summary>
+    public const byte TicketVerified = 4;
+
+    /// <summary>HTTPASM_TLS_CHAIN_DEFAULT (6f): a configuration's chain_max when 0.</summary>
+    public const int ChainDefault = 16;
+
     /// <summary>HTTPASM_TLS_TICKET_LENGTH: a ticket the engine seals (name 16, salt 16, state 192,
     /// tag 16).</summary>
     public const int TicketLength = 240;
 
-    /// <summary>HTTPASM_TLS_SESSION_HEADER: a client session's octets before its ticket.</summary>
-    public const int SessionHeader = 186;
+    /// <summary>HTTPASM_TLS_SESSION_HEADER: a client session's octets before its ticket (218 since 6f:
+    /// the reference identity's hash).</summary>
+    public const int SessionHeader = 218;
 
     /// <summary>HTTPASM_TLS_IDENTITY_MAX: a ticket store's identity, octets at most.</summary>
     public const int IdentityMax = 1024;
@@ -2570,6 +2622,10 @@ internal static class TlsEngine
 
     /// <summary>HTTPASM_TLS_EVENT_EARLY_REJECTED: CONNECTED's flag, 0-RTT offered and rejected.</summary>
     public const uint EventEarlyRejected = 8;
+
+    /// <summary>HTTPASM_TLS_EVENT_VERIFIED (6f): CONNECTED's and AUTHENTICATED's flag, the engine
+    /// validated the peer's chain (here, or behind the session or ticket resumed).</summary>
+    public const uint EventVerified = 16;
 
     /// <summary>HTTPASM_TLS_COMPRESSED_CERTIFICATE (RFC 8879 4): the handshake message a
     /// compressed Certificate travels in.</summary>

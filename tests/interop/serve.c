@@ -17,6 +17,9 @@
  *   --key FILE         its private key (PEM or DER)
  *   --client-auth MODE none (default), request (a certificate asked for), require, or post (none
  *                      asked in the handshake, the chain's span kept for --pha's request)
+ *   --client-trust FILE (M3 6f, with --client-auth) a PEM bundle of anchors: the engine validates
+ *                      every client chain against them (clientAuth), its alert ending a handshake
+ *                      whose chain fails; the page then says "client verified"
  *   --groups LIST      NamedGroups in order, comma-separated numbers (0x1d or 29), default the
  *                      library's
  *   --suites LIST      cipher suites in order, as --groups (0x1301 ...), default the library's
@@ -97,6 +100,7 @@ static struct {
     int pha;
     int key_update;
     const char *ech_config, *ech_key, *ech_list;
+    const char *client_trust;           /* (6f) the anchors clients' chains are validated against */
 } opt = { .port = 4433, .bind = "127.0.0.1", .alpn = "h2,http/1.1", .tickets = 2 };
 
 /* usage: the bad option's message and exit 2.
@@ -272,12 +276,14 @@ static void handler(void *context, httpasm_exchange *exchange)
         httpasm_tls13_negotiated(tls, &suite, &group, &scheme);
         int resumed = httpasm_tls13_resumed(tls, NULL);
         int ech = httpasm_tls13_ech(tls, NULL, NULL);
+        int verified = httpasm_tls13_peer_verified(tls, NULL);
         len = snprintf(page, sizeof page,
                        "<!doctype html><title>HttpAsm</title><h1>HttpAsm</h1><p>%s over TLS 1.3: suite 0x%04x, group 0x%04x, "
-                       "scheme 0x%04x%s%s%s.</p>\n",
+                       "scheme 0x%04x%s%s%s%s.</p>\n",
                        version, suite, group, scheme, resumed > 0 ? ", resumed" : "",
                        (r->flags & HTTPASM_REQUEST_EARLY_DATA) ? ", this request in 0-RTT" : "",
-                       ech == HTTPASM_TLS_ECH_ACCEPTED ? ", ECH accepted" : ech == HTTPASM_TLS_ECH_REJECTED ? ", ECH rejected" : "");
+                       ech == HTTPASM_TLS_ECH_ACCEPTED ? ", ECH accepted" : ech == HTTPASM_TLS_ECH_REJECTED ? ", ECH rejected" : "",
+                       verified != 0 ? ", client verified" : "");
     } else {
         len = snprintf(page, sizeof page, "<!doctype html><title>HttpAsm</title><h1>HttpAsm</h1><p>%s in the clear.</p>\n", version);
     }
@@ -486,6 +492,8 @@ int main(int argc, char **argv)
                              : strcmp(value, "post") == 0    ? HTTPASM_TLS_CLIENT_AUTH_POST
                              : strcmp(value, "none") == 0    ? 0
                                                              : (usage("--client-auth none|request|require|post"), 0);
+        else if (strcmp(name, "--client-trust") == 0)
+            opt.client_trust = value;
         else if (strcmp(name, "--groups") == 0)
             opt.group_count = numbers(value, opt.groups, HTTPASM_TLS_GROUPS_MAX);
         else if (strcmp(name, "--suites") == 0)
@@ -569,6 +577,16 @@ int main(int argc, char **argv)
         config.alpn = config.alpn_length != 0 ? alpn : NULL;
         config.compression = opt.compression;
         config.max_message = opt.max_message;
+        if (opt.client_trust != NULL) {
+            /* (6f) the anchors loaded by the library's own loader (allocated to fit, kept for the
+               program's life: every connection reads them) */
+            const char *paths[1] = { opt.client_trust };
+            int error = 0;
+            httpasm_trust_store *store = httpasm_trust_store_load(paths, 1, &error);
+            if (store == NULL || store->count == 0)
+                usage("--client-trust names no PEM bundle of anchors");
+            config.trust = store;
+        }
         if (opt.tickets > 0) {
             config.tickets = (uint8_t)opt.tickets;
             if (opt.early_data > 0) {

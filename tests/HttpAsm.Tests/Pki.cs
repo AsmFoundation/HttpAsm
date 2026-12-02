@@ -45,12 +45,61 @@ internal static class Pki
     /// <param name="subject">Its name (also its issuer).</param>
     /// <param name="extensions">More extensions (none by default).</param>
     /// <returns>The root, with its key (dispose it).</returns>
-    internal static Cert Root(string subject, params X509Extension[] extensions)
+    internal static Cert Root(string subject, params X509Extension[] extensions) => RootOn(ECCurve.NamedCurves.nistP256, subject, extensions);
+
+    /// <summary>
+    /// A self-signed CA on a curve of the caller's: as <see cref="Root"/>, its key on that curve. The certificates it
+    /// signs carry ecdsa-with-SHA256 under that key whatever their own keys are - a P-384 root over P-256 keys is a key
+    /// for one signature algorithm signed with another (RFC 9846 4.5.1.3-6).
+    /// </summary>
+    /// <param name="curve">The key's curve.</param>
+    /// <param name="subject">Its name (also its issuer).</param>
+    /// <param name="extensions">More extensions (none by default).</param>
+    /// <returns>The root, with its key (dispose it).</returns>
+    internal static Cert RootOn(ECCurve curve, string subject, params X509Extension[] extensions)
     {
-        ECDsa key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        ECDsa key = ECDsa.Create(curve);
         var name = new X500DistinguishedName(subject);
         byte[] der = Make(name, key, name, key, [.. CaExtensions(), .. extensions], From, To);
         return new Cert(der, key, name);
+    }
+
+    /// <summary>
+    /// A certificate re-encoded under another signature AlgorithmIdentifier - written in both places it stands, the
+    /// TBSCertificate's signature and the Certificate's signatureAlgorithm (RFC 5280 4.1.1.2: the same), the signature
+    /// value kept as it was: a certificate that reads, whose signature no verifier can take for that algorithm (MD5's
+    /// and SHA-1's are refused before any arithmetic). For the refusals of algorithms .NET will not sign with.
+    /// </summary>
+    /// <param name="der">The certificate.</param>
+    /// <param name="algorithm">The AlgorithmIdentifier's DER.</param>
+    /// <returns>The re-encoded certificate.</returns>
+    /// <exception cref="AsnContentException">The certificate does not read as one.</exception>
+    internal static byte[] WithAlgorithm(byte[] der, byte[] algorithm)
+    {
+        AsnReader certificate = new AsnReader(der, AsnEncodingRules.DER).ReadSequence();
+        AsnReader tbs = certificate.ReadSequence();
+        var w = new AsnWriter(AsnEncodingRules.DER);
+        w.PushSequence();                                   // Certificate
+        w.PushSequence();                                   // TBSCertificate
+        if (tbs.PeekTag().HasSameClassAndValue(new Asn1Tag(TagClass.ContextSpecific, 0)))
+        {
+            w.WriteEncodedValue(tbs.ReadEncodedValue().Span);   // version [0]
+        }
+
+        w.WriteEncodedValue(tbs.ReadEncodedValue().Span);   // serialNumber
+        tbs.ReadEncodedValue();                             // signature: replaced
+        w.WriteEncodedValue(algorithm);
+        while (tbs.HasData)
+        {
+            w.WriteEncodedValue(tbs.ReadEncodedValue().Span);   // issuer .. extensions, as they were
+        }
+
+        w.PopSequence();
+        certificate.ReadEncodedValue();                     // signatureAlgorithm: replaced
+        w.WriteEncodedValue(algorithm);
+        w.WriteEncodedValue(certificate.ReadEncodedValue().Span);  // signatureValue
+        w.PopSequence();
+        return w.Encode();
     }
 
     /// <summary>

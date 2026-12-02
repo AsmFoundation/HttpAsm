@@ -22,7 +22,11 @@ M3 (TLS 1.2 and certificates). Working on Linux x64:
   caller's memory, random source and clock), HTTPS in the server on both backends and in the
   client, resumption and 0-RTT, post-handshake authentication, ECH, certificate compression,
   delegated credentials, the post-quantum hybrid groups; whether a certificate is to be trusted
-  is the caller's until M3;
+  is the caller's, or - M3 so far - the engines' with a trust store in the configuration (path
+  building, RFC 5280's validation, RFC 9525's identity: M3 step 6f);
+- M3 so far (section 7): TLS 1.2's PRF, 3DES and RC2 (PKCS #12's legacy files), the DER and PEM writers,
+  certificates' names and extensions, CRLs, PKCS #12 files, signatures under X.509's algorithms,
+  trust stores, path validation and building, service identity, and the engines validating;
 - the codecs: HTTP/1.1 both ways, chunked bodies, HPACK, HTTP/2's request rules;
 - `specs/` with the requirement registry and the tables generated from the RFC files;
 - the C ABI and the .NET tests that trace requirements, with M1's registry gate passing (every
@@ -4168,6 +4172,112 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
         next lever, if one is ever wanted (a handshake costs 2,000 times more): a presented name
         compared before it is checked for syntax - equal to a reference already checked, it is a
         name.
+      - **6f: the engines validating** (done 2026-12-02). `tls/verify.asm` (new), with the
+        configurations', the options', the connection's and the sessions' fields: a configuration
+        holding a trust store (`trust`, at one offset in both roles' configurations) makes the
+        engine judge the peer's certificate_list itself when its Certificate comes - before its
+        CertificateVerify, as OpenSSL, BoringSSL and Go judge it - through 6d's
+        `httpasm_chain_verify` (a path to one of the store's anchors, valid by 6c at the clock's
+        time, for the peer's role's purpose: serverAuth for a server's chain, clientAuth for a
+        client's; under the configuration's `verify_flags` and `policies`, httpasm_path_options'
+        four flags and user-initial-policy-set) and, for a client, 6e's check of the path's end
+        entity against the connection's reference identity: the options' new `identity` (a name,
+        or an IPv4 or IPv6 address, bare or in brackets - `httpasm_identity_host`'s choice), else
+        the server_name, and with ECH rejected the offered config's public_name (RFC 9849 6.1.7)
+        before ech_required. The end entity's keyUsage, when present, must allow
+        digitalSignature (RFC 9846 4.5.1.2: TLS 1.3 authenticates by its CertificateVerify). A
+        chain that fails ends the handshake with its reason's alert (RFC 9846 6.2; `vp_alerts`,
+        chosen as OpenSSL's ssl_x509err2alert and Go choose where 6.2 leaves room): unknown_ca for
+        no path to an anchor (UNTRUSTED; LENGTH, none within a path's bound); certificate_expired
+        for a certificate outside its validity either way; unsupported_certificate for a key, a
+        critical extension or a constrained name form the library does not take, an extKeyUsage
+        without the role's purpose and a keyUsage without digitalSignature; bad_certificate for a
+        certificate that does not read or verify or that breaks a rule of the path - MD5's and
+        SHA-1's signatures among them, as 4.5.1.3-4 names them - and for an end entity that does
+        not name the reference (RFC 9525 6.6); certificate_unknown for a list longer than
+        `chain_max` or a search past its bounds; internal_error for a clock that reads nothing.
+        A server validates every client chain that is not empty (REQUEST, REQUIRE and POST, the
+        post-handshake answers too: AUTHENTICATED) and checks no identity - which client it is
+        stays the application's to decide from the validated chain. Decisions: the room the
+        search needs comes from the connection's memory - with a store, a configuration's
+        `memory` grows by 360 + 16 chain_max + httpasm_chain_work(chain_max) octets rounded up to
+        64 (99,072 at the default, 142,848 at HTTPASM_CHAIN_MAX), carved by client_init and
+        server_init after the other spans - so nothing is allocated and no validation fails for
+        want of memory; rejected: a callback allocator (a failure mid-handshake, a second
+        ownership model), a room shared by connections (their handshakes serialized, or racing),
+        the stack (frames of 140 KiB). `chain_max` (1 to 64; 0 is HTTPASM_TLS_CHAIN_DEFAULT, 16)
+        bounds the list a peer may send to be validated: memory against length, the caller's
+        choice. Init holds the fields together: a store needs a clock (validity is judged at its
+        time) and a server's needs client authentication's flags; unknown verify_flags, a
+        chain_max past 64, policies that are no OBJECT IDENTIFIERs (or a pointer and a length
+        apart), and any of these fields without a store, are refused (-1: a caller who set them
+        meant the engine to validate); a validating client needs a reference identity (-3
+        without one, and for an identity without a store or one that is no reference identity).
+        Resumption carries the validation: a client's session (version 3, a header of 218
+        octets) records HTTPASM_TLS_TICKET_VERIFIED and the SHA-256 of the reference identity's
+        kind and canonical octets, and a validating client offers only a validated session for
+        the same reference (-2 otherwise - a session whose flag was cleared too, though its hash
+        matches); a validating server takes a ticket with a client certificate behind it only
+        when the engine validated that chain (the ticket state's flag); a resumed handshake
+        reports the validation behind it. A ticket records that a chain was validated, not under
+        which store, flags or policies - as sessions do elsewhere - so configurations that share
+        ticket keys must share their validation too (the header's footgun). CONNECTED's and AUTHENTICATED's flags carry
+        HTTPASM_TLS_EVENT_VERIFIED, and `httpasm_tls13_peer_verified` answers 1 with the path
+        (the `httpasm_chain_result`: the anchor, the received indices, the policy set), 2 for a
+        resumption over a validated handshake, 0 otherwise. An SNI callback's configuration is
+        switched to only within the room the started configuration made (its bound no smaller
+        than the switched one's chain_max; internal_error otherwise). The HTTPS client passes the
+        options' identity (the URI's host) and fails a connect with the alert's code; the interop
+        programs gained `--trust` and `--identity` (httpasm-peer) and `--client-trust`
+        (httpasm-serve). The registry's deferred rows this proves are closed (RFC 9846
+        4.5.1.2-2.2.1#2, 4.5.1.3-3#2, 4.5.1.3-4, 4.5.1.3-6; RFC 9849 6.1.7-2.1.1, 6.1.7-3#1);
+        4.5.1.3-5, a recommendation to deployments, is design now: SHA-1 is refused outright.
+        BoGo's four key-usage tests stay disabled with the reason restated: BoringSSL enforces
+        the bit apart from verification and the runner gives no trust anchor, while without a
+        store this engine judges no certificate's contents (the caller's, as in M2). *Proven by*
+        `TlsValidationTests` (46: 14 tests and 32 cases - each reason's alert, each rule of the
+        path, the reference identity in every form - names, wildcards, addresses bare and
+        bracketed, absolute names, case - the init refusals, the room counted exactly, sessions
+        and tickets validated or refused, post-handshake answers, a configured policy set, ECH's
+        public_name, the SNI switch's room, the HTTPS client, a chain whose leaf entry carries a
+        delegated credential, a clock that reads nothing and a store set after the start); the
+        full suite (3,043 tests at v1, v2 and v3 on epoll and at v3 on io_uring; at v3 on epoll
+        one timing test, Http2FrameTests.SendsAnswersLongerThanTheIdleTimeout, failed once while
+        some 220 openssl processes ran beside it - its reader starved past the 1 s window the
+        slow-read rule allows - and passed 5 runs of 5 alone); the coverage gate (every block of `verify.asm`, every
+        branch edge but 3 listed - httpasm_chain_verify's -2, which this file's own arguments rule
+        out, a verdict past the table, and a client without a reference, which init refuses -
+        and every line 6f changed in the engines reached); mutation testing (66 mutations: 42 of
+        `verify.asm`, 10 of `client.asm`, 8 of `server.asm`, 2 each of `config.asm` and
+        `engine.asm`, 1 each of `ticket.asm` and `chain.asm`'s helpers - 63 caught at once, two of
+        them by a write past the connection's memory that killed the test host; 2 after tests were
+        added, for an entry's extensions passed over - only a delegated credential's entry
+        carries any - and for a session's flag; 1 equivalent, a store without a name, which
+        ha_tls_verify_reference refuses the same way); fuzzing (`tls_post` with a trust store on
+        suite 0's server, so a hostile client's Certificate under real keys reaches the
+        validation at every tier, and tls_client, tls_session, tls_server, client_tls and
+        server_tls for the layouts 6f moved: 18 million inputs in about 40 minutes, the six in
+        parallel - tls_post 8 million, tls_client 5, tls_server 2, client_tls 1.5, server_tls 0.8,
+        tls_session 0.7 - counted, as WSL's clock steps back; no finding (four "slow" inputs
+        reported in the same instant were that clock's step: each runs in under 10 ms); their
+        corpora merged, tls_post's from 351 inputs to 413 - and the replay found tls_client's own
+        session builder still writing the version-2 layout); interop (29 cases: httpasm-peer validating
+        OpenSSL's s_server - the system's and 3.5.9 - for each key kind, by name and for
+        127.0.0.1, and GnuTLS's, BoringSSL's, rustls's, nginx's and h2o's chains, refusing a chain
+        for another name, bad_certificate, and one under no anchor it holds, unknown_ca;
+        httpasm-serve validating s_client's certificate and refusing a server-purpose one,
+        unsupported_certificate); and no new stack case (6f's frames are 64 to about 500 octets;
+        6d's search has its own, and the engine's 64 KiB holds). Against OpenSSL's client with
+        SSL_VERIFY_PEER, the root as its CA file and SSL_set1_host, in the tls suite's whole
+        in-memory handshake (`tls/handshake/X25519, ECDSA P-256 chain, validated`, new: a P-256
+        leaf and CA under a P-384 root; 41 rounds): 776 us, 3.2x OpenSSL 3.5.9's 2,627 us and
+        4.0x 3.0.13's 2,824 us; the same chain as received 264 us (3.9x and 5.6x) - validating
+        adds about 0.5 ms to our handshake and 1.2 to 1.6 ms to OpenSSL's. An A/B against
+        f780c637 (three processes) moved no handshake without a store, and found a gap in the
+        benchmark framework: a build that cannot run a case was timed as if it had (its batch
+        returned at once: "SLOWER (proven), 0.005x") - such a build now has no row. In a
+        handshake the search costs about 1.7 times what 6d measured hot (its 98 KiB room and the
+        certificates are cold after the key exchange and the signatures): the next lever.
    7. **Revocation.** OCSP (RFC 6960: the response read and verified - the responder's
       authority, CA or delegated, its freshness, a nonce: RFC 9654; RFC 9919's profile), stapled
       or fetched; CRLs, supplied or fetched (their scope, freshness, delta CRLs; RFC 10007's

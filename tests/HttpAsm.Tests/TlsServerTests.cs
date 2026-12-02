@@ -16,8 +16,9 @@ public sealed unsafe class TlsServerTests
     /// The .NET copies of httpasm_tls13_server_config, httpasm_tls13_event,
     /// httpasm_tls13_connection, httpasm_tls13_client_config, 4e's ticket keys, ticket state and
     /// replay filter header, 4f's client options, 4f3's delegation and 4f5's ECH key and config
-    /// parameters have the library's sizes - 352 (4g's compression fields included), 32, 3,864,
-    /// 352, 112, 192, 64, 64, 96, 32 and 80 octets - under struct ids 31 to 39, 42 and 43 (40 and
+    /// parameters have the library's sizes - 384 (4g's compression fields and 6f's validation
+    /// fields included), 32, 3,880, 384, 112, 192, 64, 80, 96, 32 and 80 octets - under struct ids
+    /// 31 to 39, 42 and 43 (40 and
     /// 41 are HpkeTests'), the registry's last: id 44 answers 0. A copy of the wrong size would make
     /// the library write past the tests' memory (the connection's zeroing runs to the size it
     /// knows; a store callback writes a whole state), so this is checked before anything else.
@@ -26,14 +27,14 @@ public sealed unsafe class TlsServerTests
     public void StructuresMatchTheLibrary()
     {
         Platform.RequireLinuxX64();
-        Assert.Equal(352, sizeof(TlsServerConfig));
+        Assert.Equal(384, sizeof(TlsServerConfig));
         Assert.Equal(32, sizeof(TlsEvent));
-        Assert.Equal(3864, sizeof(TlsConnection));
-        Assert.Equal(352, sizeof(TlsClientConfig));
+        Assert.Equal(3880, sizeof(TlsConnection));
+        Assert.Equal(384, sizeof(TlsClientConfig));
         Assert.Equal(112, sizeof(TicketKeys));
         Assert.Equal(192, sizeof(TicketState));
         Assert.Equal(64, sizeof(Replay));
-        Assert.Equal(64, sizeof(TlsClientOptions));
+        Assert.Equal(80, sizeof(TlsClientOptions));
         Assert.Equal((uint)sizeof(TlsServerConfig), Native.StructSize(31));
         Assert.Equal((uint)sizeof(TlsEvent), Native.StructSize(32));
         Assert.Equal((uint)sizeof(TlsConnection), Native.StructSize(33));

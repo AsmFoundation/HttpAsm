@@ -1,0 +1,524 @@
+; =============================================================================
+; tls/verify.asm - the engines' validation of the peer's chain (M3 step 6f): with a trust store in
+; a configuration, the engine judges the certificate_list the peer sends - a path to an anchor of
+; the store (asn1/chain.asm's httpasm_chain_verify, which validates each candidate path by
+; asn1/path.asm's RFC 5280 6.1) and, for a client, the path's end entity against the connection's
+; reference identity (asn1/identity.asm, RFC 9525) - and a chain that fails ends the handshake
+; with the alert for its reason (RFC 9846 6.2). httpasm.h's "The engines' validation" is the
+; contract; tls/client.asm and tls/server.asm call ha_tls_peer_validate where they keep a peer's
+; Certificate, tls/config.asm sizes the room, client_init canonicalizes the reference.
+;
+; The room (VS_* below): a connection with a store validates in its own memory, a span its init
+; carves after the others - the bound it was sized for, the reference identity in a canonical
+; form and that form's SHA-256 (what a client's session binds), the last httpasm_chain_result,
+; the chain's pointer and length arrays, and httpasm_chain_work(bound)'s room for the search:
+; nothing is allocated, and no validation fails for want of memory. Decisions (docs/DESIGN.md M3
+; 6f): the room in the connection's memory - a callback allocator would fail mid-handshake, a
+; room shared by connections would serialize their handshakes or race them, and the stack would
+; carry 140 KiB frames; the validation at the Certificate, before its CertificateVerify, as
+; OpenSSL, BoringSSL and Go make it; each path error's alert as OpenSSL's ssl_x509err2alert and
+; Go's choose it where RFC 9846 6.2's descriptions leave room (vp_alerts).
+;
+; Everything here is public - certificates, names, the store's anchors: nothing is constant time.
+; =============================================================================
+default rel
+%include "httpasm_core.inc"
+%include "tls/engine.inc"
+
+extern httpasm_chain_work                   ; asn1/chain.asm
+extern httpasm_chain_verify
+extern ha_chain_leaf
+extern ha_chain_policies
+extern httpasm_identity_dns                 ; asn1/identity.asm
+extern httpasm_identity_ip
+extern httpasm_identity_host
+extern httpasm_ip_parse
+extern ha_tls_now                           ; tls/engine.asm
+
+; The validation's room: tls/engine.inc's VS_* layout (client_init and server_init carve it, the
+; first canonicalizes the reference into its frame with that layout). Its invariants:
+    times -(VS_REFERENCE != VS_KIND + 1) db 0       ; (the hash runs over the kind, then the octets)
+    times -(VS_HASH < VS_REFERENCE + 256) db 0
+    times -(VS_RESULT < VS_HASH + 32) db 0
+    times -(VS_CERTS < VS_RESULT + httpasm_chain_result_size) db 0
+    times -(httpasm_chain_result_size != 64) db 0   ; (httpasm_tls13_peer_verified copies 8 qwords)
+    times -((VS_RESULT % 8) + (VS_CERTS % 8) != 0) db 0
+
+KIND_NAME       equ 1       ; VS_KIND: a DNS name
+
+section .rodata
+
+; Each HTTPASM_PATH_ERROR_*'s alert (RFC 9846 6.2), indexed by the error: certificate_expired
+; for 6.2's "expired or is not currently valid"; unknown_ca where no path reaches an anchor (or
+; none within a path's bound: OpenSSL's CERT_CHAIN_TOO_LONG -> unknown_ca); unsupported_certificate
+; for what the library does not take - a key, a critical extension, a constrained name form - and
+; an extKeyUsage without the role's purpose (OpenSSL's INVALID_PURPOSE and
+; UNHANDLED_CRITICAL_EXTENSION); certificate_unknown for the search's bounds (WORK: "some other
+; issue ... rendering it unacceptable"); bad_certificate for the rest - a certificate corrupt, a
+; signature that does not verify (6.2's own words, where OpenSSL says decrypt_error and Go
+; bad_certificate), a rule of the path broken - and a signature under an algorithm the library
+; does not verify (ALGORITHM): RFC 9846 4.5.1.3-4 names bad_certificate for MD5's (MUST) and
+; SHA-1's (RECOMMENDED), which certsig.asm refuses with every other algorithm it does not take,
+; as Go answers its InsecureAlgorithmError.
+vp_alerts:
+    db HTTPASM_TLS_ALERT_INTERNAL_ERROR             ; 0 NONE: never looked up (a valid path)
+    db HTTPASM_TLS_ALERT_BAD_CERTIFICATE            ; 1 MALFORMED
+    db HTTPASM_TLS_ALERT_BAD_CERTIFICATE            ; 2 UNSIGNED (RFC 9925: never in a path)
+    db HTTPASM_TLS_ALERT_BAD_CERTIFICATE            ; 3 ALGORITHM (4.5.1.3-4: MD5, SHA-1)
+    db HTTPASM_TLS_ALERT_BAD_CERTIFICATE            ; 4 SIGNATURE
+    db HTTPASM_TLS_ALERT_UNSUPPORTED_CERTIFICATE    ; 5 KEY
+    db HTTPASM_TLS_ALERT_CERTIFICATE_EXPIRED        ; 6 NOT_YET_VALID
+    db HTTPASM_TLS_ALERT_CERTIFICATE_EXPIRED        ; 7 EXPIRED
+    db HTTPASM_TLS_ALERT_BAD_CERTIFICATE            ; 8 ISSUER
+    db HTTPASM_TLS_ALERT_BAD_CERTIFICATE            ; 9 NOT_CA
+    db HTTPASM_TLS_ALERT_BAD_CERTIFICATE            ; 10 PATH_LENGTH
+    db HTTPASM_TLS_ALERT_BAD_CERTIFICATE            ; 11 KEY_USAGE
+    db HTTPASM_TLS_ALERT_BAD_CERTIFICATE            ; 12 NAME
+    db HTTPASM_TLS_ALERT_UNSUPPORTED_CERTIFICATE    ; 13 NAME_FORM
+    db HTTPASM_TLS_ALERT_BAD_CERTIFICATE            ; 14 POLICY
+    db HTTPASM_TLS_ALERT_UNSUPPORTED_CERTIFICATE    ; 15 CRITICAL
+    db HTTPASM_TLS_ALERT_UNSUPPORTED_CERTIFICATE    ; 16 PURPOSE
+    db HTTPASM_TLS_ALERT_UNKNOWN_CA                 ; 17 LENGTH
+    db HTTPASM_TLS_ALERT_CERTIFICATE_UNKNOWN        ; 18 WORK
+    db HTTPASM_TLS_ALERT_BAD_CERTIFICATE            ; 19 DUPLICATE
+    db HTTPASM_TLS_ALERT_UNKNOWN_CA                 ; 20 UNTRUSTED
+vp_alerts_end:
+    times -(vp_alerts_end - vp_alerts != HTTPASM_PATH_ERROR_UNTRUSTED + 1) db 0
+
+section .text
+
+; -----------------------------------------------------------------------------
+; ha_tls_verify_room: rdi = n, the certificates a list may hold to be validated (1 to
+;   HTTPASM_CHAIN_MAX: callers bound it) -> rax = the validation room's octets for it: VS_CERTS,
+;   the two arrays (16 n octets) and httpasm_chain_work(n), rounded up to 64 (the spans carved
+;   after it keep their alignment). Clobbers rax, rcx, rdx, rdi and the flags.
+; -----------------------------------------------------------------------------
+global ha_tls_verify_room:function hidden (ha_tls_verify_room.end - ha_tls_verify_room)
+align 16
+ha_tls_verify_room:
+    push    rdi                             ; (one push: rsp 16-aligned at the call)
+    call    httpasm_chain_work              ; (n <= HTTPASM_CHAIN_MAX: a size, never SIZE_MAX)
+    pop     rdx
+    shl     rdx, 4                          ; the arrays: a pointer and a length a certificate
+    lea     rax, [rax + rdx + VS_CERTS + 63]
+    and     rax, -64
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_tls_config_verify: rbx = a configuration (either role's: the validation fields sit at one
+;   offset in both, tls/config.asm asserts it), esi = 1 for a client's, 0 for a server's ->
+;   rax = the validation room a connection of it needs (ha_tls_verify_room of its chain_max; 0
+;   is HTTPASM_TLS_CHAIN_DEFAULT), 0 without a trust store, or -1 when the fields are apart: a
+;   store without a clock (validity is judged at its time), a server's store without client
+;   authentication's flags (no client certificate would ever be asked for), chain_max past
+;   HTTPASM_CHAIN_MAX, a verify_flags bit not one of httpasm_path_options' four, policies
+;   httpasm_chain_verify would refuse (a length without them, a pointer without a length, or
+;   anything but OBJECT IDENTIFIERs: ha_chain_policies) - or, without a store, any of those
+;   fields set: they would do nothing, and a caller who set them meant the engine to validate.
+;   Clobbers the caller-saved registers; rbx kept.
+; -----------------------------------------------------------------------------
+global ha_tls_config_verify:function hidden (ha_tls_config_verify.end - ha_tls_config_verify)
+align 16
+ha_tls_config_verify:
+    push    r12                             ; (one push: rsp 16-aligned at the calls)
+    mov     r12d, esi                       ; the role
+    cmp     qword [rbx + httpasm_tls13_server_config.trust], 0
+    jne     .store
+    ; no store: every validation field zero
+    mov     eax, [rbx + httpasm_tls13_server_config.chain_max]
+    or      eax, [rbx + httpasm_tls13_server_config.verify_flags]
+    or      rax, [rbx + httpasm_tls13_server_config.policies]
+    or      rax, [rbx + httpasm_tls13_server_config.policies_length]
+    jnz     .refused
+    xor     eax, eax
+    jmp     .out
+.store:
+    cmp     qword [rbx + httpasm_tls13_server_config.time], 0
+    je      .refused                        ; no clock to judge validity by
+    test    r12d, r12d
+    jnz     .flags
+    test    dword [rbx + httpasm_tls13_server_config.flags], HTTPASM_TLS_CLIENT_AUTH_REQUEST | HTTPASM_TLS_CLIENT_AUTH_REQUIRE | HTTPASM_TLS_CLIENT_AUTH_POST
+    jz      .refused                        ; a server that never asks for a client's chain
+.flags:
+    test    dword [rbx + httpasm_tls13_server_config.verify_flags], ~(HTTPASM_PATH_EXPLICIT_POLICY | HTTPASM_PATH_INHIBIT_MAPPING | HTTPASM_PATH_INHIBIT_ANY_POLICY | HTTPASM_PATH_ANCHOR_AS_GIVEN)
+    jnz     .refused
+    cmp     dword [rbx + httpasm_tls13_server_config.chain_max], HTTPASM_CHAIN_MAX
+    ja      .refused
+    ; the user-initial-policy-set: both fields or neither, then OBJECT IDENTIFIERs alone - judged
+    ; here once, where a refusal is the caller's to fix (each validation would answer -2)
+    mov     rdi, [rbx + httpasm_tls13_server_config.policies]
+    mov     rsi, [rbx + httpasm_tls13_server_config.policies_length]
+    test    rdi, rdi
+    setnz   al
+    test    rsi, rsi
+    setnz   cl
+    cmp     al, cl
+    jne     .refused                        ; a pointer without octets, or octets without one
+    call    ha_chain_policies
+    test    eax, eax
+    jnz     .refused
+    mov     edi, [rbx + httpasm_tls13_server_config.chain_max]
+    test    edi, edi
+    jnz     .sized
+    mov     edi, HTTPASM_TLS_CHAIN_DEFAULT
+.sized:
+    call    ha_tls_verify_room
+    jmp     .out
+.refused:
+    mov     rax, -1
+.out:
+    pop     r12
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_tls_verify_reference: rdi = a reference area (the VS layout's VS_LENGTH .. VS_RESULT, at its
+;   VS_* offsets: client_init's frame, before the connection is written), rsi = a host - the
+;   options' identity, or the server_name - rdx = its octets -> eax 0 with the area holding the
+;   host's canonical form - an IP literal (RFC 3986's IPv4address, an IPv6address bare or in
+;   "[...]"): VS_KIND 4 or 16 and its octets; a name: VS_KIND 1, ASCII letters lowered and an
+;   absolute name's trailing dot left out - and VS_HASH its SHA-256 over the kind and the octets;
+;   or -1 when the host is no reference identity (httpasm_identity_host's -1: a name outside
+;   preferred syntax - an underscore, a U-label, an all-digit last label - a bracketed host that
+;   is no IPv6 address, more than 255 octets, none). Clobbers the caller-saved registers.
+; Frame: an empty httpasm_x509_extensions - httpasm_identity_host over no names answers 0 for a
+;   reference and -1 for anything else: the library's own syntax judges the host, once.
+; -----------------------------------------------------------------------------
+VR_EXT          equ 0                       ; httpasm_x509_extensions, zeroed: no names
+VR_FRAME        equ (httpasm_x509_extensions_size + 15) & -16
+    times -(httpasm_x509_extensions_size % 8 != 0) db 0
+
+global ha_tls_verify_reference:function hidden (ha_tls_verify_reference.end - ha_tls_verify_reference)
+align 16
+ha_tls_verify_reference:
+    push    rbx
+    push    r12
+    push    r13                             ; (3 pushes + VR_FRAME, a multiple of 16: aligned)
+    sub     rsp, VR_FRAME
+    mov     rbx, rdi                        ; the area
+    mov     r12, rsi                        ; the host
+    mov     r13, rdx
+    mov     eax, -1
+    lea     rcx, [r13 - 1]
+    cmp     rcx, 255 - 1
+    ja      .out                            ; none, or past the area's room
+    lea     rdi, [rsp + VR_EXT]
+    xor     eax, eax
+    mov     ecx, httpasm_x509_extensions_size / 8
+    rep     stosq
+    lea     rdi, [rsp + VR_EXT]
+    mov     rsi, r12
+    mov     rdx, r13
+    call    httpasm_identity_host
+    test    eax, eax
+    js      .out                            ; no reference identity (-1)
+    ; an IP literal: bracketed (identity_host took it, so it is an IPv6 address), or bare
+    lea     rdi, [rbx + VS_REFERENCE]
+    mov     rsi, r12
+    mov     rdx, r13
+    cmp     byte [r12], '['
+    jne     .literal
+    inc     rsi
+    sub     rdx, 2
+.literal:
+    call    httpasm_ip_parse                ; -> 4, 16, or -1 (a name)
+    test    eax, eax
+    js      .name
+    mov     [rbx + VS_KIND], al
+    mov     [rbx + VS_LENGTH], ax
+    jmp     .hash
+.name:
+    ; a name: its octets lowered, an absolute name's one trailing dot left out (identity_dns
+    ; leaves it out the same way: one reference, one form - and one hash for a session)
+    mov     rcx, r13
+    cmp     byte [r12 + rcx - 1], '.'
+    jne     .copy
+    dec     rcx                             ; (identity_host took the name: more than the dot)
+.copy:
+    mov     byte [rbx + VS_KIND], KIND_NAME
+    mov     [rbx + VS_LENGTH], cx
+    xor     edx, edx
+.lower:
+    movzx   eax, byte [r12 + rdx]
+    lea     esi, [rax - 'A']
+    cmp     esi, 'Z' - 'A'
+    ja      .lowered
+    or      eax, 0x20
+.lowered:
+    mov     [rbx + VS_REFERENCE + rdx], al
+    inc     rdx
+    cmp     rdx, rcx
+    jb      .lower
+.hash:
+    movzx   esi, word [rbx + VS_LENGTH]
+    inc     esi                             ; the kind and the octets
+    lea     rdi, [rbx + VS_KIND]
+    lea     rdx, [rbx + VS_HASH]
+    call    httpasm_sha256
+    xor     eax, eax
+.out:
+    add     rsp, VR_FRAME
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_tls_verify_init: rbx = the connection (zeroed by its init, the configuration kept), rdi =
+;   its validation room (ha_tls_verify_room(n) octets of the caller's memory), esi = n (the
+;   configuration's chain_max, its default taken), rdx = a reference area ha_tls_verify_reference
+;   filled (a client's) or 0 (a server's: no identity) -> the room's head written - VS_MAX, the
+;   reference and its hash, or zeros - and .verify set. The rest of the room is the search's to
+;   write. A leaf: clobbers rax, rcx, rsi, rdi.
+; -----------------------------------------------------------------------------
+global ha_tls_verify_init:function hidden (ha_tls_verify_init.end - ha_tls_verify_init)
+align 16
+ha_tls_verify_init:
+    mov     [rbx + httpasm_tls13_connection.verify], rdi
+    mov     [rdi + VS_MAX], esi
+    add     rdi, VS_LENGTH
+    mov     ecx, VS_RESULT - VS_LENGTH
+    test    rdx, rdx
+    jz      .none
+    lea     rsi, [rdx + VS_LENGTH]
+    rep     movsb                           ; the reference and its hash
+    ret
+.none:
+    xor     eax, eax
+    rep     stosb                           ; no identity: kind 0 (the memory held anything)
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_tls_peer_validate: rbx = the connection, the peer's certificate_list just kept in its
+;   peer-chain span (.peer, .peer_length; .peer_count entries, 1 at least - an empty client
+;   Certificate is never validated) -> eax = 0 when the configuration has no trust store
+;   (nothing judged: the caller's, as in M2) or when the chain is valid - a path from it to an
+;   anchor of the store, under clientAuth for a client's chain and serverAuth for a server's, at
+;   the clock's time, under the configuration's flags and policies, its end entity's keyUsage
+;   allowing digitalSignature when present (RFC 9846 4.5.1.2), and for a server's chain its end
+;   entity the reference identity's (the room's, or with ECH rejected the offered config's
+;   public_name: RFC 9849 6.1.7) - .verified then 1; or minus the alert that ends the handshake:
+;   vp_alerts' for the path's error, unsupported_certificate for a keyUsage without
+;   digitalSignature, bad_certificate for an end entity that does not name the
+;   reference (RFC 9525 6.6), certificate_unknown for a list longer than the room's bound or the
+;   configuration's chain_max (the smaller: a configuration the SNI callback switched to, or one
+;   edited since, never passes the room it was given), internal_error for a clock that cannot be
+;   read, or a store the connection has no room for (a configuration switched to or edited to
+;   one: its init sized none). .verified is 0 until the chain is valid (each Certificate is
+;   judged anew: a post-handshake one replaces the handshake's). Clobbers the caller-saved
+;   registers; rbx kept.
+; Frame: the stack arguments of httpasm_chain_verify (work, work_size), httpasm_path_options.
+; -----------------------------------------------------------------------------
+VP_ARGS         equ 0                       ; [0] the work room, [8] its octets
+VP_OPTIONS      equ 16                      ; httpasm_path_options (48)
+VP_FRAME        equ VP_OPTIONS + httpasm_path_options_size  ; (5 pushes + 64: aligned at the calls)
+    times -(VP_FRAME % 16 != 0) db 0
+
+global ha_tls_peer_validate:function hidden (ha_tls_peer_validate.end - ha_tls_peer_validate)
+align 16
+ha_tls_peer_validate:
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, VP_FRAME
+    mov     byte [rbx + httpasm_tls13_connection.verified], 0
+    mov     r12, [rbx + httpasm_tls13_connection.config]
+    xor     eax, eax
+    cmp     qword [r12 + httpasm_tls13_server_config.trust], 0
+    je      .out                            ; no store: the chain is the caller's to judge
+    mov     r13, [rbx + httpasm_tls13_connection.verify]
+    mov     eax, -HTTPASM_TLS_ALERT_INTERNAL_ERROR
+    test    r13, r13
+    jz      .out                            ; a store the connection has no room for
+    ; the bound: the room's, or the configuration's chain_max when it is smaller
+    mov     ebp, [r13 + VS_MAX]
+    mov     ecx, [r12 + httpasm_tls13_server_config.chain_max]
+    test    ecx, ecx
+    jnz     .bounded
+    mov     ecx, HTTPASM_TLS_CHAIN_DEFAULT
+.bounded:
+    cmp     ecx, ebp
+    cmovb   ebp, ecx
+    mov     r14d, [rbx + httpasm_tls13_connection.peer_count]
+    mov     eax, -HTTPASM_TLS_ALERT_CERTIFICATE_UNKNOWN
+    cmp     r14, rbp
+    ja      .out                            ; more certificates than this connection validates
+    ; the arrays: each CertificateEntry's cert_data (a uint24 length, the DER) and its
+    ; extensions passed over (a uint16 length) - the list was read whole when it came
+    ; (httpasm_tls13_certificate_read), so the walk stays inside it
+    mov     rsi, [rbx + httpasm_tls13_connection.peer]
+    mov     r8d, [r13 + VS_MAX]
+    lea     rdi, [r13 + VS_CERTS]           ; the pointers
+    lea     r9, [rdi + r8 * 8]              ; the lengths
+    xor     ecx, ecx
+.entry:
+    movzx   eax, byte [rsi]
+    shl     eax, 16
+    movzx   edx, word [rsi + 1]
+    xchg    dl, dh
+    or      eax, edx                        ; cert_data's octets
+    lea     rdx, [rsi + 3]
+    mov     [rdi + rcx * 8], rdx
+    mov     [r9 + rcx * 8], rax
+    lea     rsi, [rdx + rax]                ; past cert_data: the extensions' uint16 length
+    movzx   eax, word [rsi]
+    xchg    al, ah
+    lea     rsi, [rsi + rax + 2]
+    inc     ecx
+    cmp     ecx, r14d
+    jb      .entry
+    ; the options: the clock's time in seconds, the configuration's flags and policies, the
+    ; purpose the peer's role serves
+    call    ha_tls_now                      ; -> rax ms, 0 when there is no reading
+    test    rax, rax
+    jz      .internal
+    xor     edx, edx
+    mov     ecx, 1000
+    div     rcx
+    mov     [rsp + VP_OPTIONS + httpasm_path_options.time], rax
+    mov     eax, [r12 + httpasm_tls13_server_config.verify_flags]
+    mov     [rsp + VP_OPTIONS + httpasm_path_options.flags], eax
+    mov     eax, HTTPASM_EKU_CLIENT_AUTH    ; a server judges a client's chain
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_CLIENT
+    jz      .purpose
+    mov     eax, HTTPASM_EKU_SERVER_AUTH    ; a client, a server's
+.purpose:
+    mov     [rsp + VP_OPTIONS + httpasm_path_options.purpose], eax
+    mov     rax, [r12 + httpasm_tls13_server_config.policies]
+    mov     [rsp + VP_OPTIONS + httpasm_path_options.policies], rax
+    mov     rax, [r12 + httpasm_tls13_server_config.policies_length]
+    mov     [rsp + VP_OPTIONS + httpasm_path_options.policies_length], rax
+    xor     eax, eax
+    mov     [rsp + VP_OPTIONS + httpasm_path_options.reserved], rax
+    mov     [rsp + VP_OPTIONS + httpasm_path_options.reserved + 8], rax
+    ; the work room after the arrays, httpasm_chain_work(VS_MAX) octets
+    mov     edi, [r13 + VS_MAX]
+    call    httpasm_chain_work
+    mov     [rsp + VP_ARGS + 8], rax
+    mov     eax, [r13 + VS_MAX]
+    shl     rax, 4
+    lea     r15, [r13 + VS_CERTS + rax]
+    mov     [rsp + VP_ARGS], r15
+    ; httpasm_chain_verify(result, store, certificates, lengths, count, options, work, size)
+    lea     rdi, [r13 + VS_RESULT]
+    mov     rsi, [r12 + httpasm_tls13_server_config.trust]
+    lea     rdx, [r13 + VS_CERTS]
+    mov     ecx, [r13 + VS_MAX]
+    lea     rcx, [rdx + rcx * 8]
+    mov     r8, r14
+    lea     r9, [rsp + VP_OPTIONS]
+    call    httpasm_chain_verify
+    test    eax, eax
+    jz      .valid
+    cmp     eax, -1
+    jne     .internal                       ; (-2: never - the room and the arguments are this
+                                            ; file's own, the policies judged at init)
+    ; no valid path: the alert for its reason
+    mov     eax, [r13 + VS_RESULT + httpasm_chain_result.path + httpasm_path_result.error]
+    cmp     eax, HTTPASM_PATH_ERROR_UNTRUSTED
+    ja      .internal                       ; (an error this table does not know: never)
+    lea     rcx, [vp_alerts]
+    movzx   eax, byte [rcx + rax]
+    neg     eax
+    jmp     .out
+.valid:
+    ; the end entity's key must be one that may sign (RFC 9846 4.5.1.2: "the digitalSignature
+    ; bit MUST be set if the Key Usage extension is present" - TLS 1.3 authenticates by its
+    ; CertificateVerify): a keyUsage without it is a certificate for another purpose,
+    ; unsupported_certificate as an extKeyUsage without the role's (OpenSSL's ssl purpose
+    ; checks both, INVALID_PURPOSE)
+    mov     rdi, r15
+    call    ha_chain_leaf                   ; -> rax = the end entity's extensions, as read
+    mov     rdi, rax
+    test    dword [rdi + httpasm_x509_extensions.present], HTTPASM_EXT_KEY_USAGE
+    jz      .usage
+    test    dword [rdi + httpasm_x509_extensions.key_usage], 1  ; digitalSignature (bit 0)
+    mov     eax, -HTTPASM_TLS_ALERT_UNSUPPORTED_CERTIFICATE
+    jz      .out
+.usage:
+    ; a server's chain: its end entity must name the server this client meant to reach
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_CLIENT
+    jz      .verified
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_ECH_REJECTED
+    jz      .reference
+    ; ECH rejected (RFC 9849 6.1.7): the outer handshake authenticates the client-facing
+    ; server, for the offered config's public_name ([0] its octets, then the name)
+    mov     rax, [rbx + httpasm_tls13_connection.ech]
+    movzx   edx, byte [rax + ES_NAME]
+    lea     rsi, [rax + ES_NAME + 1]
+    call    httpasm_identity_dns
+    jmp     .named
+.reference:
+    movzx   ecx, byte [r13 + VS_KIND]
+    lea     rsi, [r13 + VS_REFERENCE]
+    cmp     ecx, KIND_NAME
+    jne     .address
+    movzx   edx, word [r13 + VS_LENGTH]
+    call    httpasm_identity_dns
+    jmp     .named
+.address:
+    test    ecx, ecx
+    jz      .internal                       ; (a client without a reference: init refuses one)
+    mov     edx, ecx                        ; 4 or 16 octets
+    call    httpasm_identity_ip
+.named:
+    cmp     eax, 1
+    mov     eax, -HTTPASM_TLS_ALERT_BAD_CERTIFICATE
+    jne     .out                            ; it names another service (or none)
+.verified:
+    mov     byte [rbx + httpasm_tls13_connection.verified], 1
+    xor     eax, eax
+    jmp     .out
+.internal:
+    mov     eax, -HTTPASM_TLS_ALERT_INTERNAL_ERROR
+.out:
+    add     rsp, VP_FRAME
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; int httpasm_tls13_peer_verified(const httpasm_tls13_connection *c, httpasm_chain_result *result)
+;   Whether the engine validated the peer's chain (6f): 0 (no store, nothing validated yet, a
+;   client that declined, a validation that failed), 1 (validated here: *result the last
+;   validation's answer, its pointers into the connection's room), 2 (resumed from a session or
+;   ticket whose full handshake the engine validated: *result zeroed). result may be NULL. A
+;   leaf: clobbers rax, rcx, rdx.
+; -----------------------------------------------------------------------------
+global httpasm_tls13_peer_verified:function (httpasm_tls13_peer_verified.end - httpasm_tls13_peer_verified)
+align 16
+httpasm_tls13_peer_verified:
+    movzx   eax, byte [rdi + httpasm_tls13_connection.verified]
+    test    rsi, rsi
+    jz      .done
+    xor     edx, edx                        ; (zeros, unless there is a result to copy)
+    cmp     eax, 1
+    jne     .zeros
+    mov     rcx, [rdi + httpasm_tls13_connection.verify]
+    add     rcx, VS_RESULT                  ; (1 is set only after a validation in the room)
+%assign k 0
+%rep 8                                      ; (httpasm_chain_result_size / 8: a literal, since the
+                                            ; coverage build preprocesses alone; asserted below)
+    mov     rdx, [rcx + k]
+    mov     [rsi + k], rdx
+%assign k k + 8
+%endrep
+    ret
+.zeros:
+%assign k 0
+%rep 8
+    mov     [rsi + k], rdx
+%assign k k + 8
+%endrep
+.done:
+    ret
+.end:

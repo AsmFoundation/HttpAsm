@@ -36,10 +36,11 @@ round, in one process pinned to one CPU, in a new random order each round. Four 
   known-field ids). The cryptography's cases race OpenSSL's libcrypto the same way - each AEAD
   sealed and, since M2 step 6g, opened.
 - **`tls`** (M2 step 6g): whole TLS 1.3 handshakes (X25519 or X25519MLKEM768 with an ECDSA
-  P-256 key, X25519 with RSA-2048, a resumption) and 64 KiB of records each way under each
-  suite, the library's client and server talking through memory, beside OpenSSL's libssl
-  doing the same through memory BIOs - the protocol's work alone, no socket. It needs
-  `BENCH_TLS_DIR`'s keys, which `bench.sh` makes. `HTTPASM_BENCH_OPENSSL=3.5.9` races
+  P-256 key, X25519 with RSA-2048, a resumption, and since M3 step 6f a P-256 leaf sent with
+  its CA under a P-384 root, as received and validated by both clients for its name) and 64 KiB
+  of records each way under each suite, the library's client and server talking through memory,
+  beside OpenSSL's libssl doing the same through memory BIOs - the protocol's work alone, no
+  socket. It needs `BENCH_TLS_DIR`'s keys and the chain, which `bench.sh` makes. `HTTPASM_BENCH_OPENSSL=3.5.9` races
   `openssl.sh`'s shared build of the pinned OpenSSL 3.5.9 instead of the machine's 3.0.13 (3.0
   has no ML-KEM: that row then has no rival).
 
@@ -63,6 +64,11 @@ The options: `--suite`, `--filter` (a glob over "suite/name/input"), `--rounds`,
 `--quick`, `--json PATH` (the whole record: every raw sample, the host, the builds and the
 settings) and `--meta KEY=VALUE` (a fact to record with it). From Windows it runs in WSL. The
 runner's sources are `bench/`: `bench.c` (the runner) and one `suite_*.c` per suite.
+
+A build that cannot run a case - an A/B's older build without a routine the case needs, which
+its suite says by refusing that build's state - has no row for it, as a rival that cannot run a
+case has none; the runner says so on stderr. (Before M3 step 6f such a build's batch returned at
+once and was timed: an A/B against a build that predates a case read "SLOWER (proven)".)
 
 ### How to read a verdict
 
@@ -227,6 +233,34 @@ LIB_B=/path/to/before ROUNDS=5 benchmarks/tls.sh 10   # the A/B: the tree agains
 ```
 
 ## Results
+
+**2026-12-02: the engines validating (M3 step 6f).** `tls/handshake/X25519, ECDSA P-256 chain` and
+`..., validated` (new): one full TLS 1.3 handshake in memory, both of a library's engines in one
+thread (as the suite's other handshakes: X25519, TLS_AES_128_GCM_SHA256, two tickets taken), the
+server sending a chain bench.sh makes once - a P-256 leaf for localhost and its P-256 CA, a P-384
+root above them (the path cases' shape). First as received (neither client judges it), then
+validated: our client with a trust store holding the root and the hello's server_name as its
+reference identity - path building, RFC 5280 validation for serverAuth and RFC 9525's name check,
+inside the handshake at the server's Certificate; OpenSSL's client with SSL_VERIFY_PEER, the root
+as its CA file and SSL_set1_host("localhost"). Each side's verdict is checked once before its row
+is timed (ours: httpasm_tls13_peer_verified answers 1 with a path of 2; OpenSSL's: X509_V_OK). 41
+rounds; the 3.5.9 and 3.0.13 rows are two runs (ours: the 3.5.9 run's).
+
+| Handshake | ours (best) | v1 | OpenSSL 3.5.9 | OpenSSL 3.0.13 | paired |
+|---|---:|---:|---:|---:|---|
+| the chain as received | 264 us | 547 us | 1,072 us | 1,587 us | 3.9x 3.5.9, 5.6x 3.0.13 |
+| the chain validated | 776 us | 1,156 us | 2,627 us | 2,824 us | 3.2x, 4.0x |
+
+Validating adds about 0.5 ms to our handshake (the medians' difference, 475 to 512 us in the two
+runs) and 1.2 to 1.6 ms to OpenSSL's. That is about 1.7 times what the search cost hot in 6d's
+`chain_verify` case (288 us): inside a handshake its 98 KiB room and the certificates are cold
+after the key exchange and the signatures - the next lever, with the leaf read twice (once for
+its key, once by the search). `bench.sh ab f780c637` over every handshake case, 11 rounds, three
+processes: no difference on any case without a store (the four before 6f and the chain as
+received, best tier and v1) - a handshake without validation costs what it cost before. That A/B also
+found a gap in the framework: f780c637 cannot validate, its batch returned at once and was timed,
+and the validated case read "SLOWER (proven), 0.005x"; a build that cannot run a case now has no
+row (above, "How to run").
 
 **2026-12-02: service identity (M3 step 6e).** `rivals/identity_host/*` (new): `BENCH_PATH_DIR`'s
 ECDSA leaf (subjectAltName: two dNSNames, example.com and www.example.com) asked for a host.

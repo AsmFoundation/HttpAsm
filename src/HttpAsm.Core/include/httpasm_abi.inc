@@ -1261,6 +1261,8 @@ HTTPASM_CHAIN_MAX                   equ 64      ; certificates received (a path 
 HTTPASM_CHAIN_SIGNATURES            equ 128     ; the certificates of the paths validated, in all
 HTTPASM_CHAIN_STEPS                 equ 1024    ; received certificates taken into paths
 HTTPASM_PATH_ERROR_UNTRUSTED        equ 20      ; no path reaches an anchor of the store
+HTTPASM_TLS_CHAIN_DEFAULT           equ 16      ; (6f) a TLS configuration's chain_max when 0: the
+                                                ; certificates a peer's list may hold to be validated
 
 struc httpasm_chain_result
     .path:              resb httpasm_path_result_size   ; the verdict (index: a received certificate)
@@ -1607,6 +1609,9 @@ HTTPASM_TLS_EVENT_RESUMED       equ 2       ; CONNECTED's flags: a PSK from a ti
 HTTPASM_TLS_EVENT_EARLY_ACCEPTED equ 4      ; CONNECTED's flags: 0-RTT was offered and accepted
 HTTPASM_TLS_EVENT_EARLY_REJECTED equ 8      ; CONNECTED's flags: 0-RTT was offered and rejected (a
                                             ; client's early data is lost: resending is the caller's)
+HTTPASM_TLS_EVENT_VERIFIED      equ 16      ; (6f) CONNECTED's and AUTHENTICATED's flags: the engine
+                                            ; validated the peer's chain (here, or in the handshake
+                                            ; behind the session or ticket resumed)
 
 ; Tickets and resumption (4e; RFC 9846 4.7.1, 4.3.11, 8)
 HTTPASM_TLS_TICKET_VERSION      equ 2       ; httpasm_tls13_ticket_state.version (2: 4f's state,
@@ -1615,14 +1620,18 @@ HTTPASM_TLS_TICKET_STATE        equ 192     ; httpasm_tls13_ticket_state's octet
 HTTPASM_TLS_TICKET_LENGTH       equ 240     ; a sealed ticket: name 16, salt 16, state, tag 16
 HTTPASM_TLS_TICKET_EARLY_DATA   equ 1       ; ticket state flags: 0-RTT allowed with it
 HTTPASM_TLS_TICKET_CLIENT_AUTH  equ 2       ; the client authenticated: .client_leaf its leaf's hash
+HTTPASM_TLS_TICKET_VERIFIED     equ 4       ; (6f) the engine validated the peer's chain: a server's
+                                            ; ticket, the client's (with CLIENT_AUTH); a client's
+                                            ; session (its CS_FLAGS), the server's for CS_IDENTITY
 HTTPASM_TLS_IDENTITY_MAX        equ 1024    ; a ticket_store identity's octets at most
 HTTPASM_TLS_TICKET_LIFETIME_DEFAULT equ 7200    ; seconds (OpenSSL's): 0 in the configuration
 HTTPASM_TLS_TICKET_LIFETIME_MAX equ 604800  ; seven days (4.7.1: no ticket lives longer)
 HTTPASM_TLS_TICKETS_MAX         equ 8       ; tickets after one handshake at most (the configuration's
                                             ; bound; a client's ticket_request asks for fewer or none)
-HTTPASM_TLS_SESSION_HEADER      equ 186     ; a client's session: these octets, then the ticket
-HTTPASM_TLS_SESSION_VERSION     equ 2       ; (2: 4f's header, with the server name, the protocol
-                                            ; and the server's record_size_limit)
+HTTPASM_TLS_SESSION_HEADER      equ 218     ; a client's session: these octets, then the ticket
+HTTPASM_TLS_SESSION_VERSION     equ 3       ; (2: 4f's header, with the server name, the protocol
+                                            ; and the server's record_size_limit; 3: 6f's, with the
+                                            ; reference identity's hash)
 HTTPASM_TLS_REPLAY_HEADER       equ 64      ; httpasm_tls13_replay's octets before its slots
 HTTPASM_TLS_REPLAY_MIN          equ 128     ; the header and one line of 8 slots
 HTTPASM_TLS_REPLAY_TOLERANCE_MAX equ 86400000   ; a day, in milliseconds
@@ -1644,7 +1653,7 @@ HTTPASM_TLS_COMPRESSED_HEAD     equ 12      ; a CompressedCertificate's octets b
                                             ; uint24 length (3)
 
 ; httpasm_tls13_server_config: a server's settings, shared by its connections and read-only while
-; they run (352 octets, struct size id 31). The caller fills the "in" fields and calls
+; they run (384 octets, struct size id 31). The caller fills the "in" fields and calls
 ; httpasm_tls13_server_config_init, which fills the rest.
 struc httpasm_tls13_server_config
     .key:               resq 1      ; in: the private key (httpasm_private_key_load), kept by pointer
@@ -1723,10 +1732,22 @@ struc httpasm_tls13_server_config
                                     ; made (the algorithm not enabled, no such variant, or not
                                     ; smaller than the message it compresses)
     .reserved4:         resq 1      ; zero
+    ; (6f) the engine's validation of the peer's chain - both roles' fields, at one offset in
+    ; both configurations (tls/verify.asm reads either; tls/config.asm asserts the offsets)
+    .trust:             resq 1      ; in: httpasm_trust_store *: the anchors a client's chain must
+                                    ; reach, or 0 (the caller judges it); needs client
+                                    ; authentication's flags and a clock
+    .chain_max:         resd 1      ; in: a peer's certificate_list's most (1 to HTTPASM_CHAIN_MAX;
+                                    ; 0: HTTPASM_TLS_CHAIN_DEFAULT); the validation's room is
+                                    ; sized by it
+    .verify_flags:      resd 1      ; in: HTTPASM_PATH_EXPLICIT_POLICY, _INHIBIT_MAPPING,
+                                    ; _INHIBIT_ANY_POLICY, _ANCHOR_AS_GIVEN
+    .policies:          resq 1      ; in: the user-initial-policy-set (OBJECT IDENTIFIERs' DER), or 0
+    .policies_length:   resq 1      ; in: its octets
 endstruc
 
 ; httpasm_tls13_client_config: a client's settings, shared by its connections and read-only while
-; they run (352 octets, struct size id 34). Every field up to .memory sits where the server
+; they run (384 octets, struct size id 34). Every field up to .memory sits where the server
 ; configuration's does and means the same for a client (the engine's shared routines read
 ; either: the random source, the key, the lists, max_message, the Certificate message, the sizes;
 ; tls/config.asm asserts the offsets), and so do the clock, the key log, the protocols and
@@ -1782,9 +1803,16 @@ struc httpasm_tls13_client_config
                                     ; chain given), as the server configuration's; 0: none
     .compressed_lengths: resd HTTPASM_TLS_COMPRESSED_MESSAGES   ; out: their octets
     .reserved4:         resq 1      ; zero
+    ; (6f) validation, where the server configuration's fields are
+    .trust:             resq 1      ; in: the anchors a server's chain must reach, or 0; needs a
+                                    ; clock, and every connection a reference identity
+    .chain_max:         resd 1      ; in: as the server configuration's
+    .verify_flags:      resd 1      ; in: as the server configuration's
+    .policies:          resq 1      ; in: as the server configuration's
+    .policies_length:   resq 1      ; in: its octets
 endstruc
 
-; httpasm_tls13_client_options: what one client connection offers beyond its configuration (64
+; httpasm_tls13_client_options: what one client connection offers beyond its configuration (80
 ; octets, struct size id 38), httpasm_tls13_client_init's last argument (NULL: nothing). Read by
 ; init alone: nothing in it need outlive the call but the session, which a second ClientHello
 ; names again.
@@ -1800,6 +1828,10 @@ struc httpasm_tls13_client_options
                                     ; server's retry configs): the first usable config is offered
                                     ; (a configuration with HTTPASM_TLS_CLIENT_ECH); 0: none
     .ech_configs_length: resq 1     ; in: its octets
+    .identity:          resq 1      ; in (6f): the reference identity a validating connection
+                                    ; holds the server's end entity to - a host as
+                                    ; httpasm_identity_host takes it; 0: the server_name
+    .identity_length:   resq 1      ; in: its octets (1 to 255)
     .reserved:          resq 1      ; zero
 endstruc
 
@@ -1871,7 +1903,7 @@ struc httpasm_tls13_pending
     .reserved:          resd 1
 endstruc
 
-; httpasm_tls13_connection: one connection's state (3864 octets, struct size id 33), in the
+; httpasm_tls13_connection: one connection's state (3880 octets, struct size id 33), in the
 ; caller's memory; opaque to callers (the C header gives its size only). Its secrets and keys
 ; are secret: wipe it when done (httpasm_tls13_wipe). The same fields serve both roles; where a
 ; client uses one differently, its comment says so (the client's: 4d).
@@ -1986,6 +2018,13 @@ struc httpasm_tls13_connection
     ; key's application_traffic_secret_N. ha_tls_key_update_send refuses the one that would pass
     ; TE_EPOCH_MAX (2^48 - 1), and a peer's update_requested is ignored there (4.7.3-8)
     .write_epoch:       resq 1
+    ; (6f) the engine's validation of the peer's chain (tls/verify.asm)
+    .verify:            resq 1      ; the validation's room (VS_* layout: its bound, the reference
+                                    ; identity, the answer, the chain's arrays, httpasm_chain_work's
+                                    ; room), or 0: the configuration has no trust store
+    .verified:          resb 1      ; httpasm_tls13_peer_verified's answer: 0, 1 (validated here),
+                                    ; 2 (resumed from a validated handshake)
+    .reserved6:         resb 7
 endstruc
 
 ; -----------------------------------------------------------------------------

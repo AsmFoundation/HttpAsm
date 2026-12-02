@@ -76,7 +76,9 @@ it, and so can a host's own loop or a test. It belongs to the
   post-quantum hybrids X25519MLKEM768, SecP256r1MLKEM768 and SecP384r1MLKEM1024; TLS 1.2 within
   RFC 9325's bounds: ECDHE with AEAD suites, the extended master secret. Sans-I/O: the caller's
   memory, random source and clock.
-- **Certificates** - X.509 path building over whatever the peer sends (RFC 4158's search) and
+- **Certificates** - both TLS roles validate the peer's chain against a trust store (the
+  system's or the caller's) as the handshake goes, each failure ending it with its alert: X.509
+  path building over whatever the peer sends (RFC 4158's search) and
   path validation (RFC 5280, with RFC 9618's policy graph), server identity (RFC 9525), OCSP
   and CRLs stapled, supplied or fetched, Certificate Transparency's SCTs, PKCS #12 files, and
   the keys' formats (PEM, PKCS #8, PKCS #1, SEC1).

@@ -390,6 +390,23 @@ internal sealed unsafe class TlsClientHarness : IDisposable
     /// <returns>Its answer.</returns>
     public int ResumedAlone() => Native.Tls13Resumed(connection, null);
 
+    /// <summary>httpasm_tls13_peer_verified (6f): whether the engine validated the server's chain,
+    /// with the result it wrote - garbage-filled first, so zeros prove the call wrote them.</summary>
+    /// <returns>Its answer (0 not validated, 1 here, 2 resumed from a validated handshake) and the
+    /// httpasm_chain_result (its pointers into the connection's room: read them before
+    /// disposing).</returns>
+    public (int Answer, ChainResult Result) Verified()
+    {
+        ChainResult result;
+        new Span<byte>(&result, sizeof(ChainResult)).Fill(0xA5);
+        int answer = Native.Tls13PeerVerified(connection, &result);
+        return (answer, result);
+    }
+
+    /// <summary>httpasm_tls13_peer_verified with a NULL result (the C header allows it).</summary>
+    /// <returns>Its answer.</returns>
+    public int VerifiedAlone() => Native.Tls13PeerVerified(connection, null);
+
     /// <summary>httpasm_tls13_server_name (4f): the server_name this client sent.</summary>
     /// <returns>It, as ASCII, or null when none (the call's NULL pointer and 0 checked to agree).</returns>
     /// <exception cref="InvalidOperationException">The answer and the pointer disagree.</exception>

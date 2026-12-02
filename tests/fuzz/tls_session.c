@@ -23,7 +23,7 @@
  *     server_name, "fuzz.example", or none; HTTPASM_TLS_RESUME_EARLY_DATA or not). A model
  *     written apart from the assembly (tls/client.asm's .session_check and the name match, from
  *     its header's rules: the layout session_save writes, a ticket of 1 to 4,096 octets filling
- *     the rest, version 2, a suite of 9.1 with its hash's PSK length and a configured suite of
+ *     the rest, version 3 (6f's), a suite of 9.1 with its hash's PSK length and a configured suite of
  *     that hash, its age within its lifetime and seven days by the clock, the full handshake
  *     behind it within seven days, got under the very server_name) says whether it is taken:
  *     init must answer 0 exactly then and -2 otherwise, writing nothing at all when it refuses
@@ -102,9 +102,12 @@ static const uint8_t ticket_secret[32] = {
  * order) and of a ticket (tls/ticket.asm's: the key's name, a salt, the sealed state, its tag). */
 enum {
     CS_VERSION = 0, CS_FLAGS = 1, CS_SUITE = 2, CS_LIFETIME = 4, CS_AGE_ADD = 8, CS_EARLY = 12, CS_RECEIVED = 16,
-    CS_PSK_LENGTH = 24, CS_PSK = 32, CS_AUTHENTICATED = 112, CS_SERVER_NAME = 120, CS_ALPN = 152, CS_TICKET_LENGTH = 184,
-    CS_TICKET = HTTPASM_TLS_SESSION_HEADER,
-    SESSION_VERSION = 2,                /* HTTPASM_TLS_SESSION_VERSION (httpasm_abi.inc) */
+    CS_PSK_LENGTH = 24, CS_PSK = 32, CS_AUTHENTICATED = 112, CS_SERVER_NAME = 120, CS_ALPN = 152,
+    CS_IDENTITY = 184,                  /* (6f) the reference identity's hash: a validating client's
+                                           binding; this harness's client validates nothing, so its
+                                           model never reads it (TlsValidationTests prove the rule) */
+    CS_TICKET_LENGTH = 216, CS_TICKET = HTTPASM_TLS_SESSION_HEADER,
+    SESSION_VERSION = 3,                /* HTTPASM_TLS_SESSION_VERSION (httpasm_abi.inc; 3: 6f's) */
     SESSION_TICKET_MAX = 4096,          /* TE_SESSION_TICKET_MAX (tls/engine.inc): the client's bound */
     LIFETIME_MAX = 604800,              /* HTTPASM_TLS_TICKET_LIFETIME_MAX: seven days, seconds */
     TICKET_STATE = sizeof(httpasm_tls13_ticket_state),
@@ -114,6 +117,9 @@ enum {
     HELLO_MAX = 1 << 17,
     DECRYPT_ERROR = 51,
 };
+/* the header's last field ends where the ticket starts: a layout the library changed without this
+   copy fails to build here, not to fuzz the wrong octets */
+_Static_assert(CS_TICKET_LENGTH + 2 == HTTPASM_TLS_SESSION_HEADER, "tls/client.asm's CS_* moved");
 
 static httpasm_private_key key;
 static httpasm_tls13_server_config sealed_server, store_server;

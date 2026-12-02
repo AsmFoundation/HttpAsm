@@ -56,9 +56,14 @@
 ;   - after the handshake: a NewSessionTicket read and dropped (4.7.1-2#2: no resumption until
 ;     4e; counted among the records that bring nothing), a CertificateRequest only when we offered
 ;     post_handshake_auth (unexpected_message otherwise), anything else unexpected_message.
-; The chain's trust (issuers, names, dates) is NOT judged here: the engine proves the server
-; holds its leaf's key; httpasm_tls13_peer_certificates hands the chain to the caller, whose
-; decision it is until M3's validation.
+; The chain's trust (issuers, names, dates): with a trust store in the configuration (6f) the
+; Certificate goes to tls/verify.asm's ha_tls_peer_validate as it is kept - a path to an anchor,
+; its end entity the reference identity's (client_init canonicalized it: the options' identity,
+; else the server_name; with ECH rejected, the offered config's public_name) - and a chain that
+; fails ends the handshake with its reason's alert; a session resumes only when the engine
+; validated its handshake for the same reference. Without a store the engine proves the server
+; holds its leaf's key, and httpasm_tls13_peer_certificates hands the chain to the caller, whose
+; decision it is.
 ;
 ; Our flight: change_cipher_spec (once: before a second hello, or here), then under our handshake
 ; key our Certificate (the configuration's, or an empty one when we have no key or no scheme in
@@ -133,6 +138,10 @@ extern ha_tls_compress_offer                ; (4g: tls/compression.asm)
 extern ha_tls_compress_listed
 extern ha_tls_compress_choose
 extern ha_tls_compress_take
+extern ha_tls_verify_room                   ; (6f: tls/verify.asm)
+extern ha_tls_verify_reference
+extern ha_tls_verify_init
+extern ha_tls_peer_validate
 
 ; A session (4e): what httpasm_tls13_session_save writes and httpasm_tls13_client_init takes,
 ; HTTPASM_TLS_SESSION_HEADER octets and the ticket. Opaque to the caller (the C header gives its
@@ -159,8 +168,13 @@ CS_SERVER_NAME  equ 120                             ; (4f) SHA-256 of the server
                                                     ; that name alone (4.7.1-5, 4.3.11-6)
 CS_ALPN         equ 152                             ; (4f) SHA-256 of the protocol negotiated
                                                     ; (zeros: none): 0-RTT under it alone (4.3.10)
-CS_TICKET_LENGTH equ 184                            ; the ticket's octets
-CS_TICKET       equ 186                             ; the ticket: our PSK identity
+CS_IDENTITY     equ 184                             ; (6f) SHA-256 of the reference identity the
+                                                    ; engine validated the server's chain for
+                                                    ; (VS_HASH; zeros: no validation - CS_FLAGS'
+                                                    ; HTTPASM_TLS_TICKET_VERIFIED clear): a
+                                                    ; validating connection resumes under it alone
+CS_TICKET_LENGTH equ 216                            ; the ticket's octets
+CS_TICKET       equ 218                             ; the ticket: our PSK identity
     times -(CS_TICKET != HTTPASM_TLS_SESSION_HEADER) db 0
     times -(CS_ALPN != CS_SERVER_NAME + 32) db 0    ; (copied from the connection's two as one)
 
@@ -249,8 +263,10 @@ section .text
 ;   Starts a client connection and queues its ClientHello: the connection zeroed and kept to the
 ;   configuration, memory[0..length) split into the reassembly span (config->max_message octets),
 ;   the peer-chain span (max_message again: our shares' private parts until the ServerHello, then
-;   the server's certificate_list, kept for the caller) and the output span (the rest,
-;   config->output_min at least); the random source drawn (the client random, the
+;   the server's certificate_list, kept for the caller), with ECH the ECH span, with a trust
+;   store (6f) the validation's room (ha_tls_verify_room of chain_max: its head the reference
+;   identity, canonical, and its hash), and the output span (the rest, config->output_min at
+;   least); the random source drawn (the client random, the
 ;   legacy_session_id, then each share's private parts in the hello's order; 4f5: the outer
 ;   hello's random and HPKE ikm, or GREASE's octets) and the hello queued in the output
 ;   (httpasm_tls13_output). options (4f; NULL: none of them): a server_name
@@ -265,15 +281,21 @@ section .text
 ;   early traffic key until the server's Finished. Returns 0; -1 when length is under
 ;   config->memory or the configuration no longer holds init's bounds (1 to 16 groups, 1 to 4
 ;   suites, 1 to TE_SHARES_MAX shares and no more than the groups, the shares' private parts
-;   within max_message: a caller may edit a configuration after init, and these bound what the
-;   engine writes into memory), nothing written; -3 for options init cannot take (a reserved
+;   within max_message, 6f's chain_max within HTTPASM_CHAIN_MAX: a caller may edit a
+;   configuration after init, and these bound what the engine writes into memory), nothing
+;   written; -3 for options init cannot take (a reserved
 ;   field or a flag it does not know, a length without its pointer, a server_name that is not a
 ;   DNS host name: ha_tls_host_name_check; 4f5: ech_configs or HTTPASM_TLS_GREASE_ECH on a
 ;   configuration without HTTPASM_TLS_CLIENT_ECH, ech_configs that are not an ECHConfigList:
-;   ha_tls_ech_choose), nothing written; -2 for a session that cannot be
+;   ha_tls_ech_choose; 6f: an identity that is no reference identity, an identity on a
+;   configuration without a trust store, a store with neither an identity nor a server_name, or
+;   a reference - the identity, else the server_name - outside RFC 9525's syntax:
+;   ha_tls_verify_reference), nothing written; -2 for a session that cannot be
 ;   offered (one not written by httpasm_tls13_session_save, a ticket past TE_SESSION_TICKET_MAX,
 ;   past its lifetime or seven days by the configuration's clock, no clock to judge it by, no
-;   suite of its hash in the configuration, or got under another server_name), nothing written;
+;   suite of its hash in the configuration, got under another server_name, or - 6f, with a
+;   store - one whose handshake the engine did not validate, or validated for another
+;   reference identity), nothing written;
 ;   or -1 when the random source failed, when (4f5) HPKE's Encap refuses the chosen config's
 ;   public key (ha_tls_ech_outer: an all-zero X25519/X448 shared secret, a point off its curve -
 ;   found out only by sealing), or when an output_min edited down leaves no room for the hello
@@ -287,7 +309,14 @@ CI_FLAGS        equ 16                              ; the options' flags
 CI_NAME_HASH    equ 24                              ; the server_name's hash (32: zeros for none)
 CI_ECH          equ 56                              ; (4f5) the chosen ECHConfig's fields (EC_SIZE)
 CI_ECH_CONFIG   equ CI_ECH + EC_SIZE                ; the chosen ECHConfig (0: none)
-CI_FRAME        equ CI_ECH_CONFIG + 8 + 8           ; (six pushes + this: rsp 16-aligned at the calls)
+CI_ROOM         equ CI_ECH_CONFIG + 8               ; (6f) the validation room's octets (0: no store)
+CI_BOUND        equ CI_ROOM + 8                     ; its bound: the configuration's chain_max
+CI_REFERENCE    equ CI_BOUND + 8                    ; the reference area (tls/engine.inc's VS_*
+                                                    ; offsets up to VS_RESULT): the identity,
+                                                    ; canonical, and its hash
+CI_FRAME        equ ((CI_REFERENCE + VS_RESULT + 15) & -16) + 8 ; (six pushes + this: rsp
+                                                    ; 16-aligned at the calls)
+    times -(CI_FRAME % 16 != 8) db 0
 
 global httpasm_tls13_client_init:function (httpasm_tls13_client_init.end - httpasm_tls13_client_init)
 align 16
@@ -348,14 +377,33 @@ httpasm_tls13_client_init:
     ja      .done
     cmp     r9, r15
     ja      .done
+    ; (6f) the validation's room, with a trust store: its bound within HTTPASM_CHAIN_MAX (a
+    ; configuration edited since init is held to it here, where it bounds memory)
+    mov     qword [rsp + CI_ROOM], 0
+    cmp     qword [r12 + httpasm_tls13_client_config.trust], 0
+    je      .roomless
+    mov     edi, [r12 + httpasm_tls13_client_config.chain_max]
+    test    edi, edi
+    jnz     .room_bound
+    mov     edi, HTTPASM_TLS_CHAIN_DEFAULT
+.room_bound:
+    cmp     edi, HTTPASM_CHAIN_MAX
+    ja      .done                           ; (eax: -1)
+    mov     [rsp + CI_BOUND], rdi
+    call    ha_tls_verify_room              ; (clobbers rax, rcx, rdx, rdi)
+    mov     [rsp + CI_ROOM], rax
+    mov     eax, -1
+.roomless:
     ; the spans' sum within length (two max_message - with the ECH span, 4f5, its head and three
-    ; more - uint32s: no carry; output_min carried)
+    ; more - uint32s: no carry; the validation's room, 6f, under 2^18: none either; output_min
+    ; carried)
     lea     rcx, [r15 * 2]
     test    dword [r12 + httpasm_tls13_client_config.flags], HTTPASM_TLS_CLIENT_ECH
     jz      .spans_summed
     lea     rcx, [rcx + r15 * 2 + ES_CLIENT]
     add     rcx, r15
 .spans_summed:
+    add     rcx, [rsp + CI_ROOM]
     add     rcx, [r12 + httpasm_tls13_client_config.output_min]
     jc      .done
     cmp     r14, rcx
@@ -431,6 +479,46 @@ httpasm_tls13_client_init:
     ; connection's own sessions will carry
     lea     rdi, [rsp + CI_NAME_HASH]
     call    ha_tls_name_hash
+    ; ---- (6f) the reference identity a validating connection holds the server's chain to: the
+    ; options' identity, else the server_name - canonicalized into the frame, still before
+    ; anything is written. -3: an identity that is no reference identity (or a length without
+    ; it), an identity on a configuration without a trust store (nothing would hold the server
+    ; to it: a caller who gave one meant the engine to), a store with neither (a chain naming
+    ; any server authenticates none)
+    mov     rsi, [rsp + CI_OPTIONS]
+    xor     edx, edx                        ; the identity (0: none) ...
+    xor     ecx, ecx                        ; ... and its octets
+    test    rsi, rsi
+    jz      .identity_read
+    mov     rdx, [rsi + httpasm_tls13_client_options.identity]
+    mov     rcx, [rsi + httpasm_tls13_client_options.identity_length]
+.identity_read:
+    mov     eax, -3
+    test    rdx, rdx
+    jnz     .identity_given
+    test    rcx, rcx
+    jnz     .done                           ; a length without its identity
+    cmp     qword [rsp + CI_ROOM], 0
+    je      .referenced                     ; no store: no reference to hold
+    test    rsi, rsi
+    jz      .done                           ; a store, and no options: no name
+    mov     rdx, [rsi + httpasm_tls13_client_options.server_name]
+    mov     rcx, [rsi + httpasm_tls13_client_options.server_name_length]
+    test    rdx, rdx
+    jz      .done                           ; a store, and neither an identity nor a name
+    jmp     .reference
+.identity_given:
+    cmp     qword [rsp + CI_ROOM], 0
+    je      .done                           ; an identity without a store
+.reference:
+    lea     rdi, [rsp + CI_REFERENCE]
+    mov     rsi, rdx
+    mov     rdx, rcx
+    call    ha_tls_verify_reference         ; -> eax 0, or -1: no reference identity
+    test    eax, eax
+    mov     eax, -3
+    jnz     .done
+.referenced:
     ; ---- a session to resume (4e): checked whole before anything is written (-2: the caller
     ; drops it and starts without one)
     test    rbp, rbp
@@ -447,6 +535,18 @@ httpasm_tls13_client_init:
     mov     ecx, 32
     repe    cmpsb
     mov     eax, -2
+    jne     .done
+    ; (6f) a validating connection resumes only a session whose full handshake the engine
+    ; validated, for this very reference identity: the PSK carries that authentication over
+    ; (4.7.1-5: the certificate must be valid for the name - the validation is what made it so)
+    cmp     qword [rsp + CI_ROOM], 0
+    je      .fresh
+    test    byte [rbp + CS_FLAGS], HTTPASM_TLS_TICKET_VERIFIED
+    jz      .done
+    lea     rsi, [rbp + CS_IDENTITY]
+    lea     rdi, [rsp + CI_REFERENCE + VS_HASH]
+    mov     ecx, 32
+    repe    cmpsb
     jne     .done
 .fresh:
     ; ---- the connection: zeroed, then the configuration, the role, the spans
@@ -554,12 +654,24 @@ httpasm_tls13_client_init:
     add     r13, r15
     ; (4f5) the ECH span when the configuration keeps one: its head and three max_message areas
     test    dword [r12 + httpasm_tls13_client_config.flags], HTTPASM_TLS_CLIENT_ECH
-    jz      .output_span
+    jz      .verify_span
     mov     [rbx + httpasm_tls13_connection.ech], r13
     mov     [rbx + httpasm_tls13_connection.ech_capacity], r15
     lea     rax, [r15 + r15 * 2 + ES_CLIENT]
     add     r13, rax
     sub     r14, rax
+.verify_span:
+    ; (6f) the validation's room when the configuration has a trust store: its head written
+    ; (the bound, the reference and its hash from the frame) and .verify set
+    mov     rax, [rsp + CI_ROOM]
+    test    rax, rax
+    jz      .output_span
+    mov     rdi, r13
+    mov     esi, [rsp + CI_BOUND]
+    lea     rdx, [rsp + CI_REFERENCE]
+    add     r13, rax
+    sub     r14, rax
+    call    ha_tls_verify_init              ; (a leaf: rax, rcx, rsi, rdi)
 .output_span:
     mov     [rbx + httpasm_tls13_connection.output], r13
     sub     r14, r15
@@ -1592,6 +1704,12 @@ ha_tls_client_message:
     bt      rax, HTTPASM_TLS_EXT_KEY_SHARE
     jnc     .illegal
     or      dword [rbx + httpasm_tls13_connection.flags], TF_RESUMED
+    ; (6f) the session's validation carried over (a validating connection offered only one the
+    ; engine validated, for this reference identity: client_init's check)
+    test    byte [rbx + httpasm_tls13_connection.resumed_flags], HTTPASM_TLS_TICKET_VERIFIED
+    jz      .psk_verified
+    mov     byte [rbx + httpasm_tls13_connection.verified], 2
+.psk_verified:
     mov     ecx, 3
 .psk_counted:
     bt      rax, HTTPASM_TLS_EXT_KEY_SHARE
@@ -2054,6 +2172,12 @@ ha_tls_client_message:
     mov     rsi, [rbp + CL_LIST]
     rep     movsb
     or      dword [rbx + httpasm_tls13_connection.flags], TF_PEER_CHAIN
+    ; (6f) with a trust store the chain is judged here, before its CertificateVerify (as
+    ; OpenSSL, BoringSSL and Go judge it): a path to an anchor, its end entity the reference
+    ; identity's (tls/verify.asm) - or the reason's alert ends the handshake
+    call    ha_tls_peer_validate
+    test    eax, eax
+    jnz     .answer
     ; the leaf's SHA-256 (4e): the sessions this connection's tickets make name the server by it
     ; (its cert_data: the list's first entry, a uint24 length then the octets, ha_tls_peer_leaf's
     ; check passed)
@@ -3064,7 +3188,9 @@ ha_tls_client_message:
 ;   them): HTTPASM_TLS_SESSION_HEADER octets - the suite, the ticket's lifetime, ticket_age_add
 ;   and 0-RTT allowance, when it came, its PSK, the server's leaf certificate's SHA-256 (this
 ;   connection's, or the session it resumed carried), and 4f's server_name and protocol hashes
-;   and the server's record_size_limit - then the ticket, into out[0..capacity),
+;   and the server's record_size_limit, and 6f's validation (HTTPASM_TLS_TICKET_VERIFIED in the
+;   flags when the engine validated the server's chain - here or behind the session resumed -
+;   and the reference identity's hash) - then the ticket, into out[0..capacity),
 ;   for httpasm_tls13_client_init to resume with. Returns its octets; 0 when there is no such
 ;   ticket (index past the count, no TICKET event since the last call, a server connection); or
 ;   minus the octets it needs when capacity is too small (nothing written). The session holds the
@@ -3094,6 +3220,10 @@ httpasm_tls13_session_save:
     je      .flags
     mov     al, HTTPASM_TLS_TICKET_EARLY_DATA
 .flags:
+    cmp     byte [rdi + httpasm_tls13_connection.verified], 0
+    je      .flags_set
+    or      al, HTTPASM_TLS_TICKET_VERIFIED ; (6f) the engine validated the server's chain
+.flags_set:
     mov     [rdx + CS_FLAGS], al
     movzx   eax, word [rdi + httpasm_tls13_connection.suite]
     mov     [rdx + CS_SUITE], ax
@@ -3132,6 +3262,26 @@ httpasm_tls13_session_save:
     mov     ecx, 64
     rep     movsb
     pop     rdi
+    ; (6f) the reference identity's hash the validation held the server to (zeros without a
+    ; validation room: the configuration has no trust store)
+    xor     eax, eax
+    mov     rsi, [rdi + httpasm_tls13_connection.verify]
+    test    rsi, rsi
+    jz      .identity_zero
+%assign k 0
+%rep 4
+    mov     rax, [rsi + VS_HASH + k]
+    mov     [rdx + CS_IDENTITY + k], rax
+%assign k k + 8
+%endrep
+    jmp     .identity_set
+.identity_zero:
+%assign k 0
+%rep 4
+    mov     [rdx + CS_IDENTITY + k], rax
+%assign k k + 8
+%endrep
+.identity_set:
     mov     eax, r9d
     mov     [rdx + CS_TICKET_LENGTH], ax
     mov     rsi, [r8 + httpasm_tls13_pending.ticket]

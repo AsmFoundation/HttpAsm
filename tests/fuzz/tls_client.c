@@ -106,15 +106,19 @@ static void put32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
 static void put64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
 
 /* make_session: a session as httpasm_tls13_session_save writes one (tls/client.asm's layout:
- * version 2, 0-RTT allowed, AES-128-GCM-SHA256, a lifetime of 7,200 s, ticket_age_add, 1,024
+ * version 3, 0-RTT allowed, AES-128-GCM-SHA256, a lifetime of 7,200 s, ticket_age_add, 1,024
  * octets of early data, received a second before the clock, a 32-octet PSK and no record limit,
  * a leaf hash, the server authenticated a second before the clock, 4f's server name and protocol
- * hashes zero (none: the fuzzed client names no server and offers no protocol), then the
- * ticket): a hostile server cannot open its ticket, so only the client's checks of the answer
- * matter, which need no real one. */
+ * hashes zero (none: the fuzzed client names no server and offers no protocol), M3 6f's
+ * reference-identity hash zero and no HTTPASM_TLS_TICKET_VERIFIED (these configs hold no trust
+ * store, so the client never asks for one), then the ticket): a hostile server cannot open its
+ * ticket, so only the client's checks of the answer matter, which need no real one. A version or
+ * offset the library moved makes init refuse every input ("init" fails at once), which is how
+ * 6f's move was caught: the header size below pins the layout at build time too. */
+_Static_assert(HTTPASM_TLS_SESSION_HEADER == 218, "tls/client.asm's session layout moved: rewrite make_session");
 static void make_session(void)
 {
-    session[0] = 2;
+    session[0] = 3;                                 /* HTTPASM_TLS_SESSION_VERSION (httpasm_abi.inc) */
     session[1] = HTTPASM_TLS_TICKET_EARLY_DATA;
     session[2] = 0x01, session[3] = 0x13;           /* 0x1301, native order */
     put32(session + 4, 7200);
@@ -127,8 +131,8 @@ static void make_session(void)
     for (int i = 0; i < 32; i++)
         session[80 + i] = (uint8_t)(0xC0 ^ i);
     put64(session + 112, fuzz_clock(NULL) - 1000);
-    memset(session + 120, 0, 64);                   /* no server name, no protocol (4f) */
-    session[184] = 32, session[185] = 0;            /* the ticket's length, native order */
+    memset(session + 120, 0, 96);                   /* no server name, no protocol (4f), no identity (6f) */
+    session[216] = 32, session[217] = 0;            /* the ticket's length, native order */
     for (int i = 0; i < 32; i++)
         session[HTTPASM_TLS_SESSION_HEADER + i] = (uint8_t)(0x70 + i);
 }

@@ -14,6 +14,12 @@
 # authentication, a resumption, 0-RTT, a KeyUpdate, post-handshake authentication, ALPN - and an
 # exchange over it, checked from both sides where both report: httpasm-serve's page names what
 # its connection chose (suite, group, scheme, resumed, 0-RTT), httpasm-peer prints what it chose.
+# And (M3 step 6f) the engines validating against the test PKI's CA: httpasm-peer --trust
+# validates each server's chain for its name (or --identity 127.0.0.1) and reports verified=1,
+# and must refuse a chain for another name (bad_certificate) and one under no anchor it holds
+# (unknown_ca) with its own alert; httpasm-serve --client-trust validates s_client's
+# certificate (its page says "client verified") and refuses a server-purpose one
+# (unsupported_certificate).
 #
 # The peers: the system's (curl, openssl, gnutls-bin, nginx, h2o: apt) are used as they are; the
 # others are built here, pinned, into the cache: BoringSSL's bssl from the BoGo pin's source
@@ -174,6 +180,23 @@ peer_case() {
   result "$name" "$status" "exit $status: $(tr '\n' ' ' < "$log" | head -c 400)"
 }
 
+# peer_fails NAME EXPECT PEER-ARGS...: httpasm-peer against the running server peer, for a
+# connection that must fail (M3 6f: a chain the validation refuses); passes when it exits 1 and
+# its account holds every KEY=VALUE of EXPECT.
+peer_fails() {
+  local name="$1" expect="$2"
+  shift 2
+  local log
+  log="$(logname "$name")"
+  "$work/peer" "$@" > "$log" 2>&1
+  local status=$? kv
+  for kv in $expect; do
+    kv="${kv//\~/ }"
+    grep -qx -- "$kv" "$log" || { result "$name" 1 "no $kv in: $(tr '\n' ' ' < "$log" | head -c 400)"; return; }
+  done
+  [ "$status" = 1 ]; result "$name" $? "exit $status: $(tr '\n' ' ' < "$log" | head -c 400)"
+}
+
 # ===== curl against httpasm-serve: HTTP/1.1 and HTTP/2, every suite and group its OpenSSL has
 peer_curl() {
   command -v curl >/dev/null || { skip curl "curl is not installed"; return; }
@@ -237,6 +260,18 @@ openssl_with() {
     page_has "openssl $tag: s_client to httpasm-serve ($kind certificate)" "HTTP/1.1 over TLS 1.3" "$log"
     stop_serve
   done
+  # (M3 6f) s_client's certificate validated by httpasm-serve against the test CA
+  start_serve --cert "$pki/ecdsa.crt" --key "$pki/ecdsa.key" --alpn http/1.1 --client-auth require --client-trust "$pki/ca.crt"
+  log="$(logname "openssl-$tag-sclient-verified")"
+  printf 'GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' | env $env_lib "$bin" s_client -connect "127.0.0.1:$serve_port" \
+    -servername localhost -tls1_3 -alpn http/1.1 -cert "$pki/client-ecdsa.leaf" -key "$pki/client-ecdsa.key" -quiet > "$log" 2>&1
+  page_has "openssl $tag: httpasm-serve validates s_client's certificate" "client verified" "$log"
+  log="$(logname "openssl-$tag-sclient-foreign")"
+  printf 'GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' | env $env_lib "$bin" s_client -connect "127.0.0.1:$serve_port" \
+    -servername localhost -tls1_3 -alpn http/1.1 -cert "$pki/ecdsa.leaf" -key "$pki/ecdsa.key" -quiet > "$log" 2>&1
+  ! grep -q "over TLS 1.3" "$log" && grep -qE "alert number 43|unsupported certificate" "$log"
+  result "openssl $tag: httpasm-serve refuses s_client's server-purpose certificate" $? "$(tail -c 300 "$log" | tr '\n' ' ')"
+  stop_serve
   start_serve --cert "$pki/rsa.crt" --key "$pki/rsa.key" --alpn http/1.1
   local groups="X25519 X448 P-256 P-384 P-521 ffdhe2048"
   [ "$tag" != system ] && groups="$groups X25519MLKEM768 SecP256r1MLKEM768 SecP384r1MLKEM1024"
@@ -264,8 +299,25 @@ openssl_with() {
     peer_pid=$!
     wait_port "$port"
     peer_case "openssl $tag: httpasm-peer to s_server ($kind certificate)" "connected=1" --port "$port"
+    # (M3 6f) the chain validated against the test CA, for localhost and for 127.0.0.1
+    peer_case "openssl $tag: httpasm-peer validates s_server's $kind chain" "connected=1 verified=1" --port "$port" \
+      --trust "$pki/ca.crt"
+    peer_case "openssl $tag: httpasm-peer validates s_server's $kind chain for 127.0.0.1" "connected=1 verified=1" --port "$port" \
+      --trust "$pki/ca.crt" --server-name none --identity 127.0.0.1
     stop_peer
   done
+  # (M3 6f) refusals: a chain for another name (bad_certificate), one under no anchor held
+  # (unknown_ca: the server's own leaf as the only anchor - the CA above it unknown)
+  port="$(free_port)"
+  env $env_lib "$bin" s_server -accept "$port" -cert "$pki/ecdsa.crt" -key "$pki/ecdsa.key" -tls1_3 -www -quiet \
+    > "$(logname "openssl-$tag-sserver-refused.server")" 2>&1 &
+  peer_pid=$!
+  wait_port "$port"
+  peer_fails "openssl $tag: httpasm-peer refuses s_server's chain for another name" "connected=0 alert=42 alert_from=ours" \
+    --port "$port" --trust "$pki/ca.crt" --server-name other.example
+  peer_fails "openssl $tag: httpasm-peer refuses s_server's chain under no anchor it holds" "connected=0 alert=48 alert_from=ours" \
+    --port "$port" --trust "$pki/client-ecdsa.leaf"
+  stop_peer
   # (-early_data beside -www only from OpenSSL 3.2: the system's 3.0 refuses the pair, so its
   # resumption goes without 0-RTT)
   local early_flag="" early_expect="early=none" early_args=()
@@ -365,6 +417,7 @@ peer_gnutls() {
   peer_case "gnutls: httpasm-peer authenticates to gnutls-serv (RSA)" "connected=1" --port "$port" \
     --cert "$pki/client-rsa.crt" --key "$pki/client-rsa.key"
   peer_case "gnutls: httpasm-peer's KeyUpdate asking gnutls-serv's" "connected=1" --port "$port" --key-update on
+  peer_case "gnutls: httpasm-peer validates gnutls-serv's chain" "connected=1 verified=1" --port "$port" --trust "$pki/ca.crt"
   stop_peer
 }
 
@@ -408,6 +461,7 @@ peer_bssl() {
     peer_pid=$!
     wait_port "$port"
     peer_case "bssl: httpasm-peer to bssl server ($kind certificate)" "connected=1" --port "$port"
+    peer_case "bssl: httpasm-peer validates bssl server's $kind chain" "connected=1 verified=1" --port "$port" --trust "$pki/ca.crt"
     if [ "$kind" = rsa ]; then
       rm -f "$work/peer-session.bin"
       peer_case "bssl: httpasm-peer gets bssl server's ticket" "connected=1" --port "$port" --session-out "$work/peer-session.bin"
@@ -495,6 +549,7 @@ peer_rustls() {
     peer_pid=$!
     wait_port "$port"
     peer_case "rustls: httpasm-peer to tlsserver-mio ($kind certificate)" "connected=1" --port "$port"
+    peer_case "rustls: httpasm-peer validates tlsserver-mio's $kind chain" "connected=1 verified=1" --port "$port" --trust "$pki/ca.crt"
     stop_peer
   done
   # client authentication required, resumption from its session cache (its stateless tickets,
@@ -575,6 +630,8 @@ CONF
   wait_port "$port" || { result "nginx: started" 1 "$(tail -c 300 "$d/error.log")"; stop_peer; return; }
   rm -f "$work/peer-session.bin"
   peer_case "nginx: httpasm-peer GET over TLS 1.3" "connected=1 first_line=HTTP/1.1~200~OK" --port "$port" --session-out "$work/peer-session.bin"
+  peer_case "nginx: httpasm-peer validates nginx's chain" "connected=1 verified=1 first_line=HTTP/1.1~200~OK" --port "$port" \
+    --trust "$pki/ca.crt"
   peer_case "nginx: httpasm-peer resumes, 0-RTT accepted" "connected=1 early=accepted" --port "$port" \
     --session-in "$work/peer-session.bin" --early 'GET /early HTTP/1.1\r\nHost: localhost\r\n\r\n'
   stop_peer
@@ -607,6 +664,8 @@ CONF
   peer_pid=$!
   wait_port "$port" || { result "h2o: started" 1 "$(tail -c 300 "$d/error.log")"; stop_peer; return; }
   peer_case "h2o: httpasm-peer GET over TLS 1.3" "connected=1 first_line=HTTP/1.1~200~OK" --port "$port"
+  peer_case "h2o: httpasm-peer validates h2o's chain" "connected=1 verified=1 first_line=HTTP/1.1~200~OK" --port "$port" \
+    --trust "$pki/ca.crt"
   peer_case "h2o: httpasm-peer offering h2 and http/1.1 (h2o chooses h2)" "connected=1 alpn=h2" --port "$port" \
     --alpn h2,http/1.1 --request none
   stop_peer

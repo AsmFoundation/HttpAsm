@@ -29,6 +29,11 @@
 ; CREDENTIALS, a server's; HTTPASM_TLS_CLIENT_DELEGATED_CREDENTIALS, a client's) needs a clock:
 ; a credential's whole point is its expiry.
 ;
+; Validation (6f), in either configuration (its fields after .reserved4, at one offset in both):
+; tls/verify.asm's ha_tls_config_verify judges them - a trust store with a clock (and a server's
+; with client authentication's flags), the bound, the flags, the policies - and answers the room
+; a connection validates in, which the memory counts after the other spans.
+;
 ; The sizes (output_min), each what the largest exchange queues before the caller takes any of
 ; it:
 ;   a server's: a HelloRetryRequest and its change_cipher_spec, then the ServerHello with the
@@ -62,6 +67,7 @@ extern ha_tls_dc_check                      ; (4f3: tls/delegated.asm)
 extern ha_tls_dc_read
 extern ha_tls_compress_room                 ; (4g: tls/compression.asm)
 extern ha_tls_compress_chain
+extern ha_tls_config_verify                 ; (6f: tls/verify.asm)
 
 CF_CERT         equ 0                               ; an httpasm_certificate
 CF_PUBLIC       equ httpasm_certificate_size        ; the leaf's httpasm_public_key
@@ -135,6 +141,11 @@ CF_SUITES       equ ($ - cf_suites) / 2
     CF_SAME compressed                              ; role's algorithms and messages)
     CF_SAME compressed_lengths
     CF_SAME reserved4
+    CF_SAME trust                                   ; (6f: tls/verify.asm reads either role's
+    CF_SAME chain_max                               ; validation fields)
+    CF_SAME verify_flags
+    CF_SAME policies
+    CF_SAME policies_length
     times -(httpasm_tls13_client_config_size != httpasm_tls13_server_config_size) db 0
 
 section .text
@@ -156,7 +167,10 @@ section .text
 ;   CREDENTIALS without a clock, or a delegated credential (4f3) that is not one the leaf could
 ;   have delegated to .dc_key (ha_tls_config_dc: a .dc without .dc_length or .dc_key, or with them
 ;   and invalid, expiring at or past the leaf's notAfter, its key not .dc_key's or not making its
-;   scheme), or a .compression bit RFC 8879 does not define (4g); -2 for a certificate that does
+;   scheme), a .compression bit RFC 8879 does not define (4g), or (6f) validation's fields apart
+;   (ha_tls_config_verify: a store without client authentication or a clock, a bound past
+;   HTTPASM_CHAIN_MAX, unknown flags, policies that are not OBJECT IDENTIFIERs, fields set
+;   without a store); -2 for a certificate that does
 ;   not parse, one over 2^24 - 1 octets, or a leaf whose key is not config->key's; -3 when buffer
 ;   is too small (config->certificate_length then holds the octets needed: both messages' with a
 ;   credential, and with .compression the room its encoders' bounds ask for the compressed
@@ -261,6 +275,14 @@ httpasm_tls13_server_config_init:
     call    ha_tls_config_ech
     test    eax, eax
     jnz     .refused
+    ; ---- 6f: the validation's fields (a trust store with client authentication and a clock,
+    ; the bound, the flags, the policies) and the room a connection validates in, kept in the
+    ; frame's spare qword until the sizes are made (0: no store)
+    xor     esi, esi                        ; a server's
+    call    ha_tls_config_verify
+    test    rax, rax
+    js      .refused
+    mov     [rsp], rax
     ; ---- the chain: each certificate read, the leaf's key the configuration's, the message built
     ; (two with a credential)
     mov     rdi, r12
@@ -284,8 +306,11 @@ httpasm_tls13_server_config_init:
     test    rax, rax
     jz      .refused                        ; none: the key cannot sign a TLS 1.3 handshake
     mov     [rbx + httpasm_tls13_server_config.schemes], rax
-    ; ---- the sizes a connection needs
+    ; ---- the sizes a connection needs, and (6f) the validation's room among its spans (a
+    ; multiple of 64: the memory stays rounded)
     call    .sizes
+    mov     rax, [rsp]
+    add     [rbx + httpasm_tls13_server_config.memory], rax
     xor     eax, eax
     jmp     .done
 .refused:
@@ -431,7 +456,10 @@ httpasm_tls13_server_config_init:
 ;   the inner hello and 1,024 is what is refused),
 ;   HTTPASM_TLS_CLIENT_DELEGATED_CREDENTIALS without a clock, or a delegated
 ;   credential (4f3: .dc) without a key and chain, or one the leaf could not have delegated to
-;   .dc_key (ha_tls_config_dc), or a .compression bit RFC 8879 does not define (4g); -2 for a
+;   .dc_key (ha_tls_config_dc), a .compression bit RFC 8879 does not define (4g), or (6f)
+;   validation's fields apart (ha_tls_config_verify: a store without a clock, a bound past
+;   HTTPASM_CHAIN_MAX, unknown flags, policies that are not OBJECT IDENTIFIERs, fields set
+;   without a store); -2 for a
 ;   certificate that does not parse, one over 2^24 - 1 octets, or a leaf whose key is not
 ;   config->key's; -3 when buffer is too small (config->certificate_length then holds the octets
 ;   needed: both messages' with a credential, and with .compression the compressed ones' room).
@@ -488,6 +516,14 @@ httpasm_tls13_client_config_init:
     or      rax, [rbx + httpasm_tls13_client_config.reserved5 + 16]
     or      rax, [rbx + httpasm_tls13_client_config.reserved5 + 24]
     jnz     .refused
+    ; ---- 6f: the validation's fields (a trust store with a clock, the bound, the flags, the
+    ; policies) and the room a connection validates in, kept in the frame's spare qword until the
+    ; sizes are made (0: no store)
+    mov     esi, 1                          ; a client's
+    call    ha_tls_config_verify
+    test    rax, rax
+    js      .refused
+    mov     [rsp], rax
     ; ---- the shares: share_count of the list's first groups
     mov     eax, [rbx + httpasm_tls13_client_config.share_count]
     test    eax, eax
@@ -550,6 +586,11 @@ httpasm_tls13_client_config_init:
     mov     [rbx + httpasm_tls13_client_config.compressed_lengths + 16], rax  ; take a server's)
 .sized:
     call    .sizes                          ; -> eax = 0, or -1: a hello past one record
+    test    eax, eax
+    jnz     .done
+    mov     rax, [rsp]                      ; (6f) the validation's room among the spans (a
+    add     [rbx + httpasm_tls13_client_config.memory], rax   ; multiple of 64: still rounded)
+    xor     eax, eax
     jmp     .done
 .refused:
     mov     eax, -1

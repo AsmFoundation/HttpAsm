@@ -78,6 +78,9 @@ extern ha_tls_kex_server
 extern ha_tls_kex_share_length
 extern ha_tls_sign
 extern ha_tls_peer_leaf
+extern ha_tls_verify_room                   ; (6f: tls/verify.asm)
+extern ha_tls_verify_init
+extern ha_tls_peer_validate
 extern ha_tls_verify
 extern ha_tls_request
 extern ha_tls_request_legacy                ; (4f2: RFC 9963's code points listed too)
@@ -176,91 +179,136 @@ section .text
 ;   Starts a server connection: zeroed, the configuration kept, memory[0..length) split into the
 ;   reassembly span (config->max_message octets), with client authentication configured the
 ;   peer-chain span (max_message again: the client's Certificate message, which is gathered
-;   whole, kept for the CertificateVerify and the caller), and the output span (the rest,
-;   config->output_min at least). Returns 0, or -1 when length is under config->memory, or when
-;   the configuration no longer holds the bounds init gave it (nothing written). A leaf:
-;   clobbers rax, rcx, rdx, rdi, r8-r11.
+;   whole, kept for the CertificateVerify and the caller), with ECH keys the ECH span, with a
+;   trust store (6f) the validation's room (tls/verify.asm's ha_tls_verify_room of chain_max, its
+;   head written: no reference identity - a server judges a client's chain alone), and the
+;   output span (the rest, config->output_min at least). Returns 0, or -1 when length is under
+;   config->memory, or when the configuration no longer holds the bounds init gave it (nothing
+;   written). Clobbers the caller-saved registers (the room's size is httpasm_chain_work's).
 ;   The configuration is the caller's memory, read live by every connection, and init checked it
-;   once: one edited since (a caller that changed max_message, the flags, the lists' counts or
-;   output_min without calling init again) is checked again here where it bounds memory, so the
-;   split never passes memory's end (the spans' sum, carried out of 64 bits too, within length)
-;   and the lists stay within the arrays the frames copy them into (1 to 16 groups, 1 to 4
-;   suites: the EncryptedExtensions built in the server's frame holds 16 groups). A smaller
-;   output_min than the flight needs is not caught (nothing here can measure a flight): the
-;   engine's own room checks then fail the handshake with internal_error, inside the spans. A
-;   connection started without the peer-chain span never asks for a certificate, whatever the
-;   flags say later (tls/server.asm's flight); a configuration with an SNI callback (4f) gets
-;   the span whatever its flags, since the one it switches to may ask (that one is held to the
-;   spans when the switch is made: .sni_switch).
+;   once: one edited since (a caller that changed max_message, the flags, the lists' counts,
+;   output_min or chain_max without calling init again) is checked again here where it bounds
+;   memory, so the split never passes memory's end (the spans' sum, carried out of 64 bits too,
+;   within length) and the lists stay within the arrays the frames copy them into (1 to 16
+;   groups, 1 to 4 suites: the EncryptedExtensions built in the server's frame holds 16 groups;
+;   chain_max within HTTPASM_CHAIN_MAX). A smaller output_min than the flight needs is not caught
+;   (nothing here can measure a flight): the engine's own room checks then fail the handshake
+;   with internal_error, inside the spans. A connection started without the peer-chain span
+;   never asks for a certificate, whatever the flags say later (tls/server.asm's flight); a
+;   configuration with an SNI callback (4f) gets the span whatever its flags, since the one it
+;   switches to may ask (that one is held to the spans when the switch is made: .sni_switch,
+;   which holds a configuration with a store to the started one's validation room too).
 ; -----------------------------------------------------------------------------
+SI_BOUND        equ 0                       ; (6f) the validation room's bound (chain_max)
+SI_FRAME        equ 16                      ; (5 pushes + 16: rsp 16-aligned at the calls)
+
 global httpasm_tls13_server_init:function (httpasm_tls13_server_init.end - httpasm_tls13_server_init)
 align 16
 httpasm_tls13_server_init:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, SI_FRAME
+    mov     rbx, rdi                        ; the connection
+    mov     r12, rsi                        ; the configuration
+    mov     r13, rdx                        ; memory
+    mov     r14, rcx                        ; its length
     mov     eax, -1
-    cmp     rcx, [rsi + httpasm_tls13_server_config.memory]
+    cmp     r14, [r12 + httpasm_tls13_server_config.memory]
     jb      .done
-    mov     r8d, [rsi + httpasm_tls13_server_config.group_count]
+    mov     r8d, [r12 + httpasm_tls13_server_config.group_count]
     dec     r8d
     cmp     r8d, HTTPASM_TLS_GROUPS_MAX - 1
     ja      .done                           ; 0, or more than the array holds
-    mov     r8d, [rsi + httpasm_tls13_server_config.suite_count]
+    mov     r8d, [r12 + httpasm_tls13_server_config.suite_count]
     dec     r8d
     cmp     r8d, 4 - 1
     ja      .done
-    mov     r8d, [rsi + httpasm_tls13_server_config.max_message]
+    ; (6f) the validation's room with a trust store: its bound within HTTPASM_CHAIN_MAX (a
+    ; configuration edited since init is held to it here, where it bounds memory)
+    xor     r15d, r15d                      ; the room's octets (0: none)
+    cmp     qword [r12 + httpasm_tls13_server_config.trust], 0
+    je      .roomless
+    mov     edi, [r12 + httpasm_tls13_server_config.chain_max]
+    test    edi, edi
+    jnz     .room_bound
+    mov     edi, HTTPASM_TLS_CHAIN_DEFAULT
+.room_bound:
+    cmp     edi, HTTPASM_CHAIN_MAX
+    ja      .done
+    mov     [rsp + SI_BOUND], rdi
+    call    ha_tls_verify_room              ; (clobbers rax, rcx, rdx, rdi)
+    mov     r15, rax
+    mov     eax, -1
+.roomless:
+    mov     r8d, [r12 + httpasm_tls13_server_config.max_message]
     xor     r9d, r9d                        ; the peer-chain span: none without client authentication
-    test    dword [rsi + httpasm_tls13_server_config.flags], HTTPASM_TLS_CLIENT_AUTH_REQUEST | HTTPASM_TLS_CLIENT_AUTH_REQUIRE | HTTPASM_TLS_CLIENT_AUTH_POST
+    test    dword [r12 + httpasm_tls13_server_config.flags], HTTPASM_TLS_CLIENT_AUTH_REQUEST | HTTPASM_TLS_CLIENT_AUTH_REQUIRE | HTTPASM_TLS_CLIENT_AUTH_POST
     jnz     .peer_span                      ; (_POST: kept for the post-handshake answer alone)
-    cmp     qword [rsi + httpasm_tls13_server_config.sni], 0
+    cmp     qword [r12 + httpasm_tls13_server_config.sni], 0
     je      .spans                          ; (4f: a configuration the SNI callback switches to
                                             ; may ask for a certificate: the span is kept for it)
 .peer_span:
     mov     r9, r8                          ; a Certificate message's most: max_message
 .spans:
-    ; (4f5) with ECH keys, the ECH span: the HPKE context and two max_message areas (r11: eax
-    ; is the -1 every refusal below answers)
+    ; (4f5) with ECH keys, the ECH span: the HPKE context and two max_message areas
     xor     r11d, r11d
-    cmp     qword [rsi + httpasm_tls13_server_config.ech_key_count], 0
+    cmp     qword [r12 + httpasm_tls13_server_config.ech_key_count], 0
     je      .ech_measured
     lea     r11, [r8 * 2 + ES_SERVER]
 .ech_measured:
     lea     r10, [r8 + r9]                  ; (two uint32s: no carry)
     add     r10, r11
-    add     r10, [rsi + httpasm_tls13_server_config.output_min]
+    add     r10, r15                        ; (6f: the room, under 2^18: none either)
+    add     r10, [r12 + httpasm_tls13_server_config.output_min]
     jc      .done                           ; (an output_min near 2^64: no length holds it)
-    cmp     rcx, r10
+    cmp     r14, r10
     jb      .done
-    push    r11                             ; (the ECH span's octets, past the zeroing)
-    mov     r10, rdx                        ; memory
-    mov     r11, rcx                        ; its length
-    mov     rdx, rdi                        ; the connection (rdi goes to the zeroing)
+    mov     rdi, rbx
     xor     eax, eax
     mov     ecx, httpasm_tls13_connection_size / 8
     rep     stosq                           ; TS_START, no flags, no keys, no peer span
-    pop     rax                             ; the ECH span's octets (0: none)
-    mov     [rdx + httpasm_tls13_connection.config], rsi
-    mov     [rdx + httpasm_tls13_connection.message], r10
-    mov     [rdx + httpasm_tls13_connection.message_capacity], r8
-    add     r10, r8                         ; past the reassembly span
+    mov     [rbx + httpasm_tls13_connection.config], r12
+    mov     [rbx + httpasm_tls13_connection.message], r13
+    mov     [rbx + httpasm_tls13_connection.message_capacity], r8
+    add     r13, r8                         ; past the reassembly span
     test    r9, r9
     jz      .ech_span
-    mov     [rdx + httpasm_tls13_connection.peer], r10
-    mov     [rdx + httpasm_tls13_connection.peer_capacity], r9
-    add     r10, r9
+    mov     [rbx + httpasm_tls13_connection.peer], r13
+    mov     [rbx + httpasm_tls13_connection.peer_capacity], r9
+    add     r13, r9
 .ech_span:
-    test    rax, rax
+    test    r11, r11
+    jz      .verify_span
+    mov     [rbx + httpasm_tls13_connection.ech], r13
+    mov     [rbx + httpasm_tls13_connection.ech_capacity], r8
+    add     r13, r11
+.verify_span:
+    ; (6f) the validation's room: its head written (no reference identity) and .verify set
+    test    r15, r15
     jz      .output
-    mov     [rdx + httpasm_tls13_connection.ech], r10
-    mov     [rdx + httpasm_tls13_connection.ech_capacity], r8
-    add     r10, rax
+    mov     rdi, r13
+    mov     esi, [rsp + SI_BOUND]
+    xor     edx, edx
+    call    ha_tls_verify_init              ; (a leaf: rax, rcx, rsi, rdi - r8, r9, r11 kept)
+    add     r13, r15
 .output:
-    mov     [rdx + httpasm_tls13_connection.output], r10
-    sub     r11, r8
-    sub     r11, r9
-    sub     r11, rax
-    mov     [rdx + httpasm_tls13_connection.output_capacity], r11
+    mov     [rbx + httpasm_tls13_connection.output], r13
+    sub     r14, r8
+    sub     r14, r9
+    sub     r14, r11
+    sub     r14, r15
+    mov     [rbx + httpasm_tls13_connection.output_capacity], r14
     xor     eax, eax
 .done:
+    add     rsp, SI_FRAME
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
     ret
 .end:
 
@@ -1824,9 +1872,11 @@ ha_tls_server_message:
 ; when it can serve the connection in the memory server_init split by the first configuration -
 ; one httpasm_tls13_server_config_init filled (its memory set), its lists within the arrays (1 to
 ; 16 groups, 1 to 4 suites), its max_message within the reassembly span, with client
-; authentication a peer-chain span its max_message fits, its output_min within the output span -
-; -> eax = 0 (switched), or -internal_error (the caller sized the connection for a smaller
-; configuration, or handed back one it never initialized: nothing switches, the handshake ends).
+; authentication a peer-chain span its max_message fits, its output_min within the output span,
+; with a trust store (6f) a validation room the started configuration made whose bound is no
+; smaller than its chain_max - -> eax = 0 (switched), or -internal_error (the caller sized the
+; connection for a smaller configuration, or handed back one it never initialized: nothing
+; switches, the handshake ends).
 ; Nothing is queued yet at the first hello, so no span moves. A leaf: clobbers rax, rcx.
 .sni_switch:
     mov     eax, -HTTPASM_TLS_ALERT_INTERNAL_ERROR
@@ -1855,6 +1905,23 @@ ha_tls_server_message:
     mov     rcx, [rsi + httpasm_tls13_server_config.output_min]
     cmp     rcx, [rbx + httpasm_tls13_connection.output_capacity]
     ja      .switch_done
+    ; (6f) with a trust store, a validation room the started configuration made, its bound no
+    ; smaller than this one's chain_max (0: HTTPASM_TLS_CHAIN_DEFAULT)
+    cmp     qword [rsi + httpasm_tls13_server_config.trust], 0
+    je      .switch_take
+    mov     rcx, [rbx + httpasm_tls13_connection.verify]
+    test    rcx, rcx
+    jz      .switch_done                    ; no room: the started configuration had no store
+    mov     ecx, [rcx + VS_MAX]
+    cmp     dword [rsi + httpasm_tls13_server_config.chain_max], 0
+    jne     .switch_bound
+    cmp     ecx, HTTPASM_TLS_CHAIN_DEFAULT
+    jb      .switch_done
+    jmp     .switch_take
+.switch_bound:
+    cmp     [rsi + httpasm_tls13_server_config.chain_max], ecx
+    ja      .switch_done
+.switch_take:
     mov     [rbx + httpasm_tls13_connection.config], rsi
     xor     eax, eax
 .switch_done:
@@ -2066,9 +2133,19 @@ ha_tls_server_message:
     cmp     rax, HTTPASM_TLS_TICKET_LIFETIME_MAX * 1000
     ja      .psk_skip
 .psk_authenticated:
+    ; (6f) a configuration with a trust store takes a ticket with a client certificate behind it
+    ; only when the engine validated that chain (a ticket of a configuration without one, under
+    ; shared keys, carries a certificate nobody judged)
+    mov     rax, [rbx + httpasm_tls13_connection.config]
+    cmp     qword [rax + httpasm_tls13_server_config.trust], 0
+    je      .psk_required
+    test    byte [rbp + SV_TICKET + httpasm_tls13_ticket_state.flags], HTTPASM_TLS_TICKET_CLIENT_AUTH
+    jz      .psk_required
+    test    byte [rbp + SV_TICKET + httpasm_tls13_ticket_state.flags], HTTPASM_TLS_TICKET_VERIFIED
+    jz      .psk_skip
+.psk_required:
     ; a configuration that requires a client certificate takes only a ticket that carried one
     ; (4.4.2: a resumed handshake asks for none)
-    mov     rax, [rbx + httpasm_tls13_connection.config]
     test    dword [rax + httpasm_tls13_server_config.flags], HTTPASM_TLS_CLIENT_AUTH_REQUIRE
     jz      .psk_take
     test    byte [rbp + SV_TICKET + httpasm_tls13_ticket_state.flags], HTTPASM_TLS_TICKET_CLIENT_AUTH
@@ -2151,6 +2228,10 @@ ha_tls_server_message:
     or      dword [rbx + httpasm_tls13_connection.flags], TF_RESUMED
     mov     al, [rbp + SV_TICKET + httpasm_tls13_ticket_state.flags]
     mov     [rbx + httpasm_tls13_connection.resumed_flags], al
+    test    al, HTTPASM_TLS_TICKET_VERIFIED ; (6f) the client's chain validated behind it
+    jz      .psk_verified
+    mov     byte [rbx + httpasm_tls13_connection.verified], 2
+.psk_verified:
     mov     rax, [rbp + SV_TICKET + httpasm_tls13_ticket_state.authenticated]
     mov     [rbx + httpasm_tls13_connection.authenticated], rax   ; (carried into new tickets)
     lea     rdi, [rbx + httpasm_tls13_connection.resumed_leaf]
@@ -2476,8 +2557,10 @@ ha_tls_server_message:
 ; message read (httpasm_tls13_certificate_read), its context the request's exactly (4.5.1:
 ; illegal_parameter otherwise), each entry judged (tls/sign.asm's ha_tls_peer_leaf), and its
 ; certificate_list kept in the peer-chain span with .peer_length, .peer_count and TF_PEER_CHAIN
-; (a later answer replaces an earlier chain) -> eax = 1 with certificates, 0 for an empty list
-; (the client declined), or minus an alert. The state and the transcript are the caller's. Called
+; (a later answer replaces an earlier chain), and with a trust store (6f) the chain validated
+; (tls/verify.asm's ha_tls_peer_validate: .verified 1, or its reason's alert; an empty list clears
+; .verified) -> eax = 1 with certificates, 0 for an empty list (the client declined), or minus
+; an alert. The state and the transcript are the caller's. Called
 ; from the body (one push with the return address: rsp 16-aligned for the calls); keeps r12, r13,
 ; r14 and r15.
 .take_certificate:
@@ -2519,12 +2602,19 @@ ha_tls_server_message:
     mov     rsi, [rbp + SV_LIST]
     rep     movsb
     or      dword [rbx + httpasm_tls13_connection.flags], TF_PEER_CHAIN
+    ; (6f) with a trust store the client's chain is judged here, before its CertificateVerify -
+    ; a path to an anchor under clientAuth (tls/verify.asm) - or the reason's alert
+    call    ha_tls_peer_validate
+    test    eax, eax
+    jnz     .take_done
     mov     eax, 1
     jmp     .take_done
 .take_empty:
     mov     qword [rbx + httpasm_tls13_connection.peer_length], 0
     mov     dword [rbx + httpasm_tls13_connection.peer_count], 0
     or      dword [rbx + httpasm_tls13_connection.flags], TF_PEER_CHAIN
+    mov     byte [rbx + httpasm_tls13_connection.verified], 0   ; (6f: no chain, no verdict -
+                                            ; a post-handshake decline replaces a validated one)
     xor     eax, eax
     jmp     .take_done
 .take_illegal:
