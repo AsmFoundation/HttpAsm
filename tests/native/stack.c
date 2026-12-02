@@ -29,7 +29,9 @@
  * three encoders; the client and the server each decoding a Brotli CompressedCertificate under
  * its message frame), and M3 step 2's 3DES decryption (a 40 KiB frame: three keys' round
  * planes), and M3 step 6c's path validation (a self-signed path: httpasm_name_equal's and
- * Ed25519's frames under the validator's) - at v1 and at the best tier:
+ * Ed25519's frames under the validator's), and 6d's path building (that certificate trusted as
+ * itself: the search's canonical forms and the validation under its frames) - at v1 and at the
+ * best tier:
  *   - its depth is measured: run on a painted 128 KiB stack, the lowest octet it changed;
  *   - it runs again, in a forked child, on stacks too small for that depth (from 64 octets short
  *     down to 1 KiB, every 1000 octets: the guard page sits at every kind of place in the frame),
@@ -1916,6 +1918,38 @@ static int prepare_path(void)
     return 0;
 }
 
+/* M3 step 6d's path building: the same certificate received as a list's end entity and held by
+ * the store - trusted as itself: the search's preparation (its two names canonicalized), the
+ * anchors' walk, and httpasm_path_validate under httpasm_chain_verify's frames; its room static
+ * (73 KiB). */
+static uint8_t chain_work_room[80 * 1024];
+
+static void run_chain_verify(void)
+{
+    httpasm_chain_result r;
+    const uint8_t *certificates[1] = { tls_cert_der };
+    size_t lengths[1] = { sizeof tls_cert_der };
+    result = httpasm_chain_verify(&r, &path_store, certificates, lengths, 1, &path_options, chain_work_room,
+                                  sizeof chain_work_room);
+    out_n = 0;
+}
+
+/* prepare_chain: the search over prepare_path's store must find the path on the main stack.
+ * Returns 0, or 1 (printed). */
+static int prepare_chain(void)
+{
+    if (httpasm_chain_work(1) > sizeof chain_work_room) {
+        fprintf(stderr, "stack: the path building's room is too small\n");
+        return 1;
+    }
+    run_chain_verify();
+    if (result != 0) {
+        fprintf(stderr, "stack: the certificate trusted as itself was not found (%ld)\n", result);
+        return 1;
+    }
+    return 0;
+}
+
 static const stack_call calls[] = {
     { "mlkem512 keypair", run_mk512_keypair }, { "mlkem512 encaps", run_mk512_encaps },
     { "mlkem512 decaps", run_mk512_decaps }, { "mlkem768 keypair", run_mk768_keypair },
@@ -1977,6 +2011,7 @@ static const stack_call calls[] = {
     { "tls13 server: the client's Brotli-compressed Certificate (its decoder under the server's frame)", run_cc_server_answer },
     { "des_ede3_cbc_decrypt (40 KiB: the round planes of three keys)", run_des_ede3_cbc_decrypt },
     { "path_validate (6c: a self-signed path, name_equal and Ed25519 under it)", run_path_validate },
+    { "chain_verify (6d: the end entity trusted as itself, path_validate under the search)", run_chain_verify },
 };
 
 /* ---- running a call on a stack of our own ---- */
@@ -2376,7 +2411,8 @@ static int prepare(void)
     }
     if (prepare_tls() != 0 || prepare_tls_client() != 0 || prepare_tls_names() != 0   /* (after prepare_tls: they use
                                                                                           the key it loads) */
-        || prepare_dc() != 0 || prepare_hpke() != 0 || prepare_ech() != 0 || prepare_cc() != 0 || prepare_path() != 0)
+        || prepare_dc() != 0 || prepare_hpke() != 0 || prepare_ech() != 0 || prepare_cc() != 0 || prepare_path() != 0
+        || prepare_chain() != 0)
         return 1;
     return prepare_tls_resume();
 }

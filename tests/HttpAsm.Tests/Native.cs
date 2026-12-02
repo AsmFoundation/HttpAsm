@@ -1639,6 +1639,30 @@ internal static unsafe partial class Native
     internal static partial int PathValidate(PathResult* result, TrustAnchor* anchor, byte** certificates, nuint* lengths,
         nuint count, PathOptions* options, void* work, nuint workSize);
 
+    /// <summary>size_t httpasm_chain_work(count) (M3 step 6d): the work room a search over count received certificates
+    /// needs.</summary>
+    /// <param name="count">The certificates received.</param>
+    /// <returns>Its octets (71,808 and 1,664 a certificate up to 32, then 512 a certificate), or SIZE_MAX past
+    /// HTTPASM_CHAIN_MAX (64).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_chain_work")]
+    internal static partial nuint ChainWork(nuint count);
+
+    /// <summary>int httpasm_chain_verify(result, store, certificates, lengths, count, options, work, work_size) (M3 step
+    /// 6d): a path built from the received certificates (the end entity first, the rest in any order, extraneous ones
+    /// among them) to an anchor of the store, each candidate path validated as httpasm_path_validate does.</summary>
+    /// <param name="result">Receives the answer: the verdict, and on 0 the anchor, the path's order and length.</param>
+    /// <param name="store">The trust store (only read).</param>
+    /// <param name="certificates">The received certificates' DER, the end entity first.</param>
+    /// <param name="lengths">Each one's octets.</param>
+    /// <param name="count">Their count.</param>
+    /// <param name="options">The time, flags, purpose and user-initial-policy-set each validation takes.</param>
+    /// <param name="work">The work room (any alignment).</param>
+    /// <param name="workSize">Its octets.</param>
+    /// <returns>0 a path valid, -1 none (result says why), -2 the room or an argument.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_chain_verify")]
+    internal static partial int ChainVerify(ChainResult* result, TrustStore* store, byte** certificates, nuint* lengths,
+        nuint count, PathOptions* options, void* work, nuint workSize);
+
     /// <summary>int httpasm_pkcs12_load(p12, key, pfx, length, password, password_length) (M3 step 5): a PKCS #12
     /// file opened - its MAC verified, its contents decrypted, the first key prepared, the certificates listed with
     /// the key's chain first.</summary>

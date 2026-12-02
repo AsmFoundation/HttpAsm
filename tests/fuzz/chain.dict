@@ -1,0 +1,36 @@
+# chain.dict - what asn1/chain.asm (and path validation under it) compares against, which libFuzzer
+# cannot see in NASM code: the key identifiers it sorts by (subjectKeyIdentifier,
+# authorityKeyIdentifier and its keyIdentifier [0]), the extensions that make a candidate able to
+# issue (basicConstraints, keyUsage, extKeyUsage) or not (an unknown critical one), the
+# subjectAltName that joins the loop's pair, commonName (the names chained, here: the seeds' CN
+# values, so mutations move a certificate to another place in the graph), and the validity's
+# UTCTime and GeneralizedTime tags (expired variants sort last).
+"\x06\x03\x55\x1d\x0e"
+"\x06\x03\x55\x1d\x23"
+"\x80\x04"
+"\x80\x14"
+"\x04\x04"
+"\x04\x14"
+"\x06\x03\x55\x1d\x13"
+"\x06\x03\x55\x1d\x0f"
+"\x06\x03\x55\x1d\x25"
+"\x06\x03\x55\x1d\x11"
+"\x06\x03\x55\x1d\x1e"
+"\x06\x03\x55\x1d\x20"
+"\x06\x09\x2b\x06\x01\x04\x01\x83\xb2\x03\x01"
+"\x01\x01\xff"
+"\x30\x03\x01\x01\xff"
+"\x30\x00"
+"\x06\x03\x55\x04\x03"
+"\x17\x0d"
+"\x18\x0f"
+"Fuzz Root"
+"Root A"
+"Root B"
+"CA 1"
+"CA 2"
+"leaf"
+"Twin"
+"F1"
+"F2"
+"self.example"

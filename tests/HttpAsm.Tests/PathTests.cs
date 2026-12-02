@@ -48,8 +48,9 @@ public sealed unsafe class PathTests
     // ---- the structures and the room ----------------------------------------------------------------
 
     /// <summary>The three structures are the sizes the header gives them, in .NET's copies too
-    /// (httpasm_struct_size 61, 62, 63), and the table ends after them; the work room is
-    /// httpasm.h's 70,720 octets and 512 a certificate, and SIZE_MAX past HTTPASM_PATH_MAX.</summary>
+    /// (httpasm_struct_size 61, 62, 63; ChainTests checks 64, step 6d's, and the table's end); the
+    /// work room is httpasm.h's 70,720 octets and 512 a certificate, and SIZE_MAX past
+    /// HTTPASM_PATH_MAX.</summary>
     [Fact]
     public void SizesItsStructuresAsTheHeaderSays()
     {
@@ -60,7 +61,6 @@ public sealed unsafe class PathTests
         Assert.Equal((uint)Unsafe.SizeOf<PathPolicy>(), Native.StructSize(62));
         Assert.Equal(32u, Native.StructSize(63));
         Assert.Equal((uint)Unsafe.SizeOf<PathResult>(), Native.StructSize(63));
-        Assert.Equal(0u, Native.StructSize(64));                    // past the table
         Assert.Equal((nuint)70_720, Native.PathWork(0));
         Assert.Equal((nuint)72_256, Native.PathWork(3));
         Assert.Equal((nuint)(70_720 + 32 * 512), Native.PathWork(32));
@@ -1365,14 +1365,19 @@ public sealed unsafe class PathTests
         }
     }
 
-    /// <summary>A TBSCertificate for the path fuzzer: version 3, a serial, Ed25519 in its signature field and
-    /// key, the default validity, the names and extensions given.</summary>
+    /// <summary>A TBSCertificate for the path fuzzer (and the chain fuzzer's, ChainTests): version 3, a serial,
+    /// Ed25519 in its signature field and key, the default validity unless others are given, the names and
+    /// extensions given.</summary>
     /// <param name="publicKey">The Ed25519 public key (the harness's fixed key).</param>
     /// <param name="subject">Its subject.</param>
     /// <param name="issuer">Its issuer.</param>
     /// <param name="extensions">Its extensions (none: no [3]).</param>
+    /// <param name="from">Its notBefore (default <see cref="Pki.From"/>: the seeds written before it was a parameter
+    /// stay the same octets).</param>
+    /// <param name="to">Its notAfter (default <see cref="Pki.To"/>).</param>
     /// <returns>The TBSCertificate's DER.</returns>
-    private static byte[] FuzzTbs(byte[] publicKey, string subject, string issuer, X509Extension[] extensions) => Pki.Der(w =>
+    internal static byte[] FuzzTbs(byte[] publicKey, string subject, string issuer, X509Extension[] extensions,
+        DateTimeOffset? from = null, DateTimeOffset? to = null) => Pki.Der(w =>
     {
         w.PushSequence();
         var version = new System.Formats.Asn1.Asn1Tag(System.Formats.Asn1.TagClass.ContextSpecific, 0, isConstructed: true);
@@ -1386,8 +1391,8 @@ public sealed unsafe class PathTests
         w.PopSequence();
         w.WriteEncodedValue(new X500DistinguishedName(issuer).RawData);
         w.PushSequence();
-        w.WriteUtcTime(Pki.From);
-        w.WriteUtcTime(Pki.To);
+        w.WriteUtcTime(from ?? Pki.From);
+        w.WriteUtcTime(to ?? Pki.To);
         w.PopSequence();
         w.WriteEncodedValue(new X500DistinguishedName(subject).RawData);
         w.PushSequence();
@@ -1526,7 +1531,7 @@ public sealed unsafe class PathTests
     /// <param name="algorithmOid">The signature algorithm's OID (both AlgorithmIdentifiers).</param>
     /// <param name="hash">The hash the signature is made over (default SHA-256).</param>
     /// <returns>Its DER.</returns>
-    private static byte[] Version1(string issuer, string subject, ECDsa key, ECDsa issuerKey, string algorithmOid = "1.2.840.10045.4.3.2",
+    internal static byte[] Version1(string issuer, string subject, ECDsa key, ECDsa issuerKey, string algorithmOid = "1.2.840.10045.4.3.2",
         HashAlgorithmName? hash = null)
     {
         byte[] algorithm = Pki.Der(w =>
@@ -1565,7 +1570,7 @@ public sealed unsafe class PathTests
     /// <param name="issuer">Its issuer name.</param>
     /// <param name="subject">Its subject.</param>
     /// <returns>Its DER.</returns>
-    private static byte[] UnsignedUnder(string issuer, string subject)
+    internal static byte[] UnsignedUnder(string issuer, string subject)
     {
         using ECDsa key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         byte[] unsigned = Pki.Der(w =>

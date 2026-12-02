@@ -228,6 +228,26 @@ LIB_B=/path/to/before ROUNDS=5 benchmarks/tls.sh 10   # the A/B: the tree agains
 
 ## Results
 
+**2026-12-02: path building (M3 step 6d).** `rivals/chain_verify/*` (new): the same two chains as
+`path_validate`'s, received as a TLS client gets them - the certificate_list [leaf, CA] - with the
+root in a trust store once. Ours: each call `httpasm_chain_verify` over the list - both
+certificates read and their names hashed, the store searched by the CA's issuer, the path built
+and validated as 6c validates it. OpenSSL: `X509_verify_cert` from the same DER, its own chain
+building over the untrusted stack (the same rival as path_validate's: it always builds). 41
+rounds; the 3.5.9 and 3.0.13 rows are two runs, path_validate measured in each beside it.
+
+| Chain | ours (best) | v1 | OpenSSL 3.5.9 | OpenSSL 3.0.13 | | path_validate, the same run |
+|---|---:|---:|---:|---:|---|---:|
+| ECDSA (P-256 leaf and CA, P-384 root) | 288 us | 342 us | 902 us | 1,147 us | 3.1x 3.5.9, 4.0x 3.0.13 | 282 us |
+| RSA (2048-bit leaf and CA, 4096-bit root) | 94.6 us | 223 us | 179 us | 425 us | 1.9x, 4.5x | 88.8 us |
+
+The search costs about 5 us over the validation it leads to: two certificates read, four names
+canonicalized and hashed, one store search; the validation then reads both certificates again -
+the next lever, a validation over certificates the search has read. (This machine ran
+path_validate at 282 us and 88.8 us here, against 6c's 439 us and 135 us below: a faster state of
+the same machine - OpenSSL's rows moved alike, and the paired ratios, 3.2x and 2.0x against
+3.5.9, held.)
+
 **2026-12-02: path validation (M3 step 6c).** `rivals/path_validate/*` (new): a TLS server's chain
 validated from its root - `BENCH_PATH_DIR`'s fixtures (tests/HttpAsm.Tests/data/path, written once
 by PathTests.WritesTheBenchmarksChains, which `openssl verify` accepts): an ECDSA chain, a P-384

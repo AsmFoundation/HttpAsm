@@ -76,9 +76,10 @@ it, and so can a host's own loop or a test. It belongs to the
   post-quantum hybrids X25519MLKEM768, SecP256r1MLKEM768 and SecP384r1MLKEM1024; TLS 1.2 within
   RFC 9325's bounds: ECDHE with AEAD suites, the extended master secret. Sans-I/O: the caller's
   memory, random source and clock.
-- **Certificates** - X.509 path validation (RFC 5280, with RFC 9618's policy graph), server
-  identity (RFC 9525), OCSP and CRLs stapled, supplied or fetched, Certificate Transparency's
-  SCTs, PKCS #12 files, and the keys' formats (PEM, PKCS #8, PKCS #1, SEC1).
+- **Certificates** - X.509 path building over whatever the peer sends (RFC 4158's search) and
+  path validation (RFC 5280, with RFC 9618's policy graph), server identity (RFC 9525), OCSP
+  and CRLs stapled, supplied or fetched, Certificate Transparency's SCTs, PKCS #12 files, and
+  the keys' formats (PEM, PKCS #8, PKCS #1, SEC1).
 - **Cryptography** - SHA-1, SHA-2, SHA-3, HMAC, HKDF, PBKDF2, AES-GCM and AES-CBC,
   ChaCha20-Poly1305, X25519, X448, ECDH and ECDSA on P-256/384/521, Ed25519, Ed448, RSA, ML-KEM
   and FFDHE; held to NIST's and Wycheproof's vectors, checked for constant time under valgrind
@@ -106,7 +107,7 @@ it, and so can a host's own loop or a test. It belongs to the
 | tlsfuzzer | every script passes | the TLS server: about 20,000 scripted probes a run |
 | RFC 8448 | five traces, octet for octet | the key schedule, records and handshakes, where RFC 9846 still holds them |
 | Interop | 117 of 117 | curl, OpenSSL, GnuTLS, BoringSSL, rustls, nginx, h2o, Chromium, Firefox |
-| Fuzzing | 36 fuzzers | every parser, at every CPU tier, against a guard page; TLS's 19 ran about 110 million inputs |
+| Fuzzing | 37 fuzzers | every parser, at every CPU tier, against a guard page; TLS's 19 ran about 110 million inputs |
 | Floods and smuggling | 17 floods, 1,671 requests | every published HTTP/2 flood; defparam's and PortSwigger's mutations |
 | Faults | every allocation, 35 system calls | each failed in turn: no crash, hang or spin |
 | Constant time | valgrind and dudect | every function that takes a secret |

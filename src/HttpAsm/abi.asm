@@ -44,7 +44,7 @@ httpasm_abi_version:
 ;   55 httpasm_crl_cursor, 56 httpasm_x509_crl_extensions (M3 step 4c), 57 httpasm_pkcs12
 ;   (M3 step 5), 58 httpasm_trust_anchor, 59 httpasm_trust_store, 60 httpasm_trust_query (M3
 ;   step 6b), 61 httpasm_path_options, 62 httpasm_path_policy, 63 httpasm_path_result (M3 step
-;   6c); 0 for anything else.
+;   6c), 64 httpasm_chain_result (M3 step 6d); 0 for anything else.
 ;   In: edi. Out: eax. Clobbers rcx and the flags.
 ; -----------------------------------------------------------------------------
 section .rodata
@@ -114,6 +114,7 @@ struct_sizes:
     dd httpasm_path_options_size                    ; 61-63: path validation (M3 step 6c)
     dd httpasm_path_policy_size
     dd httpasm_path_result_size
+    dd httpasm_chain_result_size                    ; 64: path building (M3 step 6d)
 STRUCT_SIZES equ ($ - struct_sizes) / 4
 
 section .text

@@ -1509,6 +1509,31 @@ internal unsafe struct PathResult
     public ulong Reserved;
 }
 
+/// <summary>httpasm_chain_result (httpasm.h, M3 step 6d): a path building's answer, 64 octets.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct ChainResult
+{
+    /// <summary>The verdict: on 0 the path found's (its policy set in the work room); on -1 why none is valid - its
+    /// index a received certificate (0 the end entity), the received count for the anchor, -1 the path.</summary>
+    public PathResult Path;
+
+    /// <summary>On 0: the path's anchor (the store's); null otherwise.</summary>
+    public TrustAnchor* Anchor;
+
+    /// <summary>On 0: the path as indices into the received certificates, from the end entity up (in the work room);
+    /// null otherwise.</summary>
+    public uint* Order;
+
+    /// <summary>On 0: the path's certificates (the anchor not counted).</summary>
+    public uint Length;
+
+    /// <summary>The paths httpasm_path_validate was asked about.</summary>
+    public uint Validations;
+
+    /// <summary>Reserved.</summary>
+    public ulong Reserved;
+}
+
 /// <summary>
 /// httpasm_tls13_record_key (httpasm.h): one direction's record protection under one traffic
 /// secret, 1056 octets. Its octets are the secret; the tests make it with

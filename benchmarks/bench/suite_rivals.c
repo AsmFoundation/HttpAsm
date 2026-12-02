@@ -5348,6 +5348,59 @@ static void openssl_path_validate(const bench_build *b, const bench_case *c, lon
 
 static bench_rival pv_rivals[] = { { openssl_name, openssl_path_validate } };
 
+/* ---- path building (M3 step 6d): the same chains received as a TLS client gets them - the
+ * certificate_list [leaf, CA] - and the path built to the store's root, then validated. Ours: each
+ * call httpasm_chain_verify over the list (the store made once, as path validation's): both
+ * certificates read and their names hashed, the store searched by the CA's issuer, the path
+ * validated as 6c's case validates it. OpenSSL: openssl_path_validate itself - X509_verify_cert
+ * builds its chain from the untrusted stack the same way (the leaf and the CA decoded each call),
+ * so this case and path_validate share their rival: the difference between the two rows of ours
+ * is the search's own cost. */
+
+/* bench_chain_verify: see bench.h. As bench_path_validate: each build's store made once, in a slot
+ * of its own (PV_BUILDS a chain); a list that finds no valid path aborts the run. */
+void bench_chain_verify(const bench_build *b, const bench_case *c, long calls)
+{
+    const pv_chain *chain = (const pv_chain *)(const void *)c->data;
+    static const bench_build *builds[PV_CHAINS][PV_BUILDS];
+    static httpasm_trust_store stores[PV_CHAINS][PV_BUILDS];
+    static uint8_t *rooms[PV_CHAINS][PV_BUILDS], *works[PV_CHAINS][PV_BUILDS];
+    int which = chain == &pv_chains[0] ? 0 : 1, slot = 0;
+    while (slot < PV_BUILDS - 1 && builds[which][slot] != NULL && builds[which][slot] != b)
+        slot++;
+    if (builds[which][slot] != b) {
+        size_t size = b->api.httpasm_trust_store_room(1, chain->length[0]);
+        free(rooms[which][slot]);
+        free(works[which][slot]);
+        rooms[which][slot] = malloc(size);
+        works[which][slot] = malloc(b->api.httpasm_chain_work(2));
+        if (rooms[which][slot] == NULL || works[which][slot] == NULL
+            || b->api.httpasm_trust_store_init(&stores[which][slot], rooms[which][slot], size) != 0
+            || b->api.httpasm_trust_store_add(&stores[which][slot], chain->der[0], chain->length[0]) != 1) {
+            fprintf(stderr, "bench: rivals: the %s root is no anchor in this build\n", chain->prefix);
+            abort();
+        }
+        builds[which][slot] = b;
+    }
+    const uint8_t *list[2] = { chain->der[2], chain->der[1] };
+    size_t lengths[2] = { chain->length[2], chain->length[1] };
+    httpasm_path_options options;
+    memset(&options, 0, sizeof options);
+    options.time = pv_time;
+    options.purpose = 1u << 1;                          /* serverAuth */
+    size_t room = b->api.httpasm_chain_work(2);
+    int status = 0;
+    for (long i = 0; i < calls; i++) {
+        httpasm_chain_result result;
+        status |= b->api.httpasm_chain_verify(&result, &stores[which][slot], list, lengths, 2, &options, works[which][slot], room);
+    }
+    if (status != 0) {
+        fprintf(stderr, "bench: rivals: no path is found for the %s list in this build\n", chain->prefix);
+        abort();
+    }
+    bench_sink = (size_t)calls;
+}
+
 /* pv_read: a file's octets into a fresh buffer. Returns its length, or 0 when it does not read. */
 static size_t pv_read(const char *dir, const char *prefix, const char *part, uint8_t **out)
 {
@@ -5412,6 +5465,8 @@ static void pv_add(void)
         }
         add("path_validate", chain->label, chain, chain->length[1] + chain->length[2], bench_path_validate, rival ? pv_rivals : NULL,
             rival ? 1 : 0);
+        add("chain_verify", chain->label, chain, chain->length[1] + chain->length[2], bench_chain_verify, rival ? pv_rivals : NULL,
+            rival ? 1 : 0);                             /* M3 step 6d: the same list, its path built first */
     }
 }
 

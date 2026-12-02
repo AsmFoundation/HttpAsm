@@ -545,6 +545,38 @@ httpasm_trust_store_query:
 .end:
 
 ; -----------------------------------------------------------------------------
+; void ha_trust_store_seek(const httpasm_trust_store *store, httpasm_trust_query *query,
+;                          const uint8_t *name, size_t length, uint64_t hash)
+;   httpasm_trust_store_query for a name whose hash the caller computed already: the XXH64
+;   (seed 0) of its canonical form as httpasm_name_canonical writes it in TS_CANONICAL_MAX octets
+;   at most - the hash ts_place indexes each anchor's subject by. Path building (asn1/chain.asm)
+;   hashes each received certificate's issuer once and searches from it at every place the
+;   certificate tops a path, so the canonical form is not made again each time. Footgun: any
+;   other hash finds nothing, silently - which is why it is internal (ha_: not in httpasm.h).
+;   The name must be a Name (the hash says so: a form was made of it) and outlive the search.
+;   Clobbers rax, rcx, rdx and the flags.
+; -----------------------------------------------------------------------------
+global ha_trust_store_seek:function hidden (ha_trust_store_seek.end - ha_trust_store_seek)
+align 16
+ha_trust_store_seek:
+    mov     [rsi + httpasm_trust_query.name], rdx
+    mov     [rsi + httpasm_trust_query.name_length], rcx
+    mov     [rsi + httpasm_trust_query.hash], r8
+    mov     dword [rsi + httpasm_trust_query.reserved], 0
+    xor     eax, eax                        ; next 0: nothing to find, unless the bucket has a head
+    mov     ecx, [rdi + httpasm_trust_store.buckets]
+    test    ecx, ecx
+    jz      .head                           ; a store init refused: nothing to find
+    dec     ecx
+    and     rcx, r8
+    mov     rdx, [rdi + httpasm_trust_store.index]
+    mov     eax, [rdx + rcx * 4]
+.head:
+    mov     [rsi + httpasm_trust_query.next], eax
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
 ; const httpasm_trust_anchor *httpasm_trust_store_next(const httpasm_trust_store *store,
 ;                                                     httpasm_trust_query *query)
 ;   The search's next anchor whose subject matches its name (the hash first, then the octets -

@@ -4068,6 +4068,54 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
         Against OpenSSL's `X509_verify_cert` from the same DER (41 rounds): an ECDSA chain (P-256
         leaf and CA under a P-384 root) 439 us, 3.5x 3.5.9 and 4.6x 3.0.13; an RSA chain (2048-bit
         under a 4096-bit root) 135 us, 2.1x and 5.4x - the two signatures are nearly all of it.
+      - **6d: path building** (done 2026-12-02). `asn1/chain.asm`: `httpasm_chain_verify` (from a
+        certificate_list as TLS delivers it - the end entity first, the rest in any order,
+        extraneous ones among them: RFC 9846 4.5.1 - to an anchor of a trust store, every
+        prospective path validated by 6c under the caller's options; the answer the path found -
+        its received indices from the end entity up, its anchor, the validation's policy set - or
+        why none is valid) and `httpasm_chain_work` (the caller's room: 71,808 octets and 1,664 a
+        certificate up to 32, 512 a certificate past it - nothing allocated). RFC 4158's forward
+        search, depth-first: at each top the store's anchors of its issuer's name first, then the
+        received certificates of that subject, each searched above before the next. Candidates
+        are sorted by 4158 3.5 - key identifiers (equal, unknown, different: they sort, never rule
+        out, 3.5.12's NOTE), the time within the validity, the ability to issue (a v3 cA,
+        keyCertSign, no unknown critical extension, the purpose; for an anchor its own checks,
+        none when taken as given) - so the first path that reaches an anchor is the most plausible,
+        and a candidate that cannot be valid is tried last: its error is the answer when nothing is
+        valid (3.5.4's NOTE); else LENGTH when a path was cut, else UNTRUSTED naming the
+        certificate whose issuer was found nowhere, at the deepest place. Loops by 4158 5.2's pair -
+        the subject (7.1), subjectAltName and key - the anchor's included; a repeated DER passed
+        over; unreadable and RFC 9925 unsigned extras extraneous; the end entity's own DER in the
+        store trusted as itself (validated as given: OpenSSL's and Go's chain of one, checked as an
+        end entity). Each received name is canonicalized and hashed once, with the store's index
+        hash (`ha_trust_store_seek` searches the store by it), so a step costs a 64-bit comparison
+        a certificate. Bounds: 64 certificates a list (x509-limbo's BetterTLS path building sends
+        36: a first bound of 32 would have refused its valid cases), 32 a path (6c's; a candidate
+        that would make a longer one is cut), 128 certificates in the paths validated (a signature
+        each at most: the search's dominant cost), 1,024 steps - WORK past either. *Proven by*
+        `ChainTests` (24: every order of a list, every length to 32 and a path of 34 cut - with and
+        without a shorter way -, the answer when nothing is valid, backtracking through
+        cross-certificates and Let's Encrypt's 2021 shape, each sorting rule proven by the
+        validations a search makes, loops by each field of the pair, the end entity trusted as
+        itself, extraneous certificates, names by 7.1 and past 8 KiB, the options each validation
+        takes, both bounds exactly at and one past their limits, anchors of one name past a chunk,
+        a room at any alignment, one store searched from eight threads); the coverage gate (every
+        block of `chain.asm`, every branch edge but 3 listed: an XXH64 collision, and the
+        validation's -2 twice, which the arguments' checks keep unreachable); mutation testing (49
+        mutations of `chain.asm` and the seek, every rule broken in turn: all caught - three tests
+        were added on the way, for the subjectAltName in the pair, a failing CA's repeats and the
+        anchor's index in a list with extras); `tests/fuzz/chain.c` (new: the harness signs, as
+        path.c; every tier's answer the same, the path found valid again by 6c directly, and
+        whether a path exists the same with the list reversed: 25 million inputs in 17 minutes -
+        counted, since WSL's wall clock stepped back and ended timed runs early - no finding, 354
+        kept as the corpus; its first run found a bug in the harness itself, a list past its
+        arrays); `tests/native/stack.c` (9,240 octets deep); and x509-limbo's path building cases
+        run through it before the commit (bettertls::pathbuilding, pathological, pathlen, cve,
+        rfc5280::chain: all 56 valid ones build their path - the 64-certificate bound came from
+        there - and the 4 invalid ones that pass, none for path building, are 6g's list). Against
+        OpenSSL's `X509_verify_cert` over the same list - its own chain building - (41 rounds): the
+        ECDSA chain 288 us, 3.1x 3.5.9 and 4.0x 3.0.13; the RSA chain 94.6 us, 1.9x and 4.5x -
+        about 5 us over the validation (282 us and 88.8 us in the same runs).
    7. **Revocation.** OCSP (RFC 6960: the response read and verified - the responder's
       authority, CA or delegated, its freshness, a nonce: RFC 9654; RFC 9919's profile), stapled
       or fetched; CRLs, supplied or fetched (their scope, freshness, delta CRLs; RFC 10007's

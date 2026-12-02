@@ -64,12 +64,17 @@ internal static class Pki
     /// <param name="to">Its notAfter (default <see cref="To"/>).</param>
     /// <param name="key">Its key (default: a new P-256 key; the certificate owns it).</param>
     /// <param name="issuerName">The issuer name written (default the issuer's subject).</param>
+    /// <param name="subjectName">The subject written instead of <paramref name="subject"/>'s parse (raw octets: a
+    /// name .NET would not write, such as spaces RFC 4518 ignores).</param>
     /// <returns>The certificate, with its key (dispose it).</returns>
+    /// <remarks>Footgun: a key passed in is the new certificate's to dispose too - two certificates of one key
+    /// (cross-certificates, re-issued CAs) both dispose it, which <see cref="ECDsa"/> takes (Dispose twice is a
+    /// no-op).</remarks>
     internal static Cert Issue(this Cert issuer, string subject, IEnumerable<X509Extension> extensions, DateTimeOffset? from = null,
-        DateTimeOffset? to = null, ECDsa? key = null, X500DistinguishedName? issuerName = null)
+        DateTimeOffset? to = null, ECDsa? key = null, X500DistinguishedName? issuerName = null, X500DistinguishedName? subjectName = null)
     {
         ECDsa own = key ?? ECDsa.Create(ECCurve.NamedCurves.nistP256);
-        var name = new X500DistinguishedName(subject);
+        var name = subjectName ?? new X500DistinguishedName(subject);
         byte[] der = Make(name, own, issuerName ?? issuer.Name, issuer.Key, extensions, from ?? From, to ?? To);
         return new Cert(der, own, name);
     }
@@ -305,6 +310,164 @@ internal static class Pki
     /// <returns>The verdict.</returns>
     internal static Verdict Validate(Cert anchor, params Cert[] path) => Validate(anchor.Der, [.. path.Select(c => c.Der)]);
 
+    /// <summary>
+    /// Builds a path with the library (httpasm_chain_verify, M3 step 6d): the anchors added to a
+    /// trust store of their own in the order given (a store's bucket walks from the anchor added
+    /// last: <see cref="Built.Anchor"/> names the one the path ends at by its DER, not by that
+    /// order), the received certificates (the end entity first) copied to native memory, and a
+    /// work room of httpasm_chain_work's size (or the size given) placed offset octets past a
+    /// 64-aligned start - the library must take any alignment.
+    /// </summary>
+    /// <param name="anchors">The store's certificates (a DER the store refuses fails the test).</param>
+    /// <param name="received">The certificate_list: the end entity first.</param>
+    /// <param name="time">The validation time (default <see cref="Now"/>).</param>
+    /// <param name="flags">HTTPASM_PATH_* flags.</param>
+    /// <param name="purpose">An HTTPASM_EKU_* bit, or 0.</param>
+    /// <param name="userPolicies">user-initial-policy-set's OIDs, or null for any-policy.</param>
+    /// <param name="workSize">The work room's octets (default httpasm_chain_work's).</param>
+    /// <param name="offset">The room's octets past a 64-aligned address (0 to 63).</param>
+    /// <returns>The answer.</returns>
+    /// <exception cref="InvalidOperationException">The trust store refuses an anchor.</exception>
+    internal static unsafe Built Build(byte[][] anchors, byte[][] received, long? time = null, uint flags = 0, uint purpose = 0,
+        string[]? userPolicies = null, nuint? workSize = null, int offset = 0)
+    {
+        nuint room = Native.TrustStoreRoom((nuint)anchors.Length, (nuint)anchors.Sum(a => a.Length));
+        void* storeRoom = NativeMemory.Alloc(room);
+        TrustStore store;
+        var copies = new byte*[received.Length];
+        var lengths = new nuint[received.Length];
+        byte[] policies = userPolicies is null ? [] : [.. userPolicies.SelectMany(p => Der(w => w.WriteObjectIdentifier(p)))];
+        nuint size = workSize ?? Native.ChainWork((nuint)received.Length);
+        // past HTTPASM_CHAIN_MAX the size is SIZE_MAX, which no allocation gives: the library judges
+        // the length before it looks at the room, so a token room serves
+        nuint allocation = size == 0 || size == nuint.MaxValue ? 1 : size;
+        void* block = NativeMemory.AlignedAlloc(allocation + 64, 64);
+        void* work = (byte*)block + offset;
+        try
+        {
+            Assert.Equal(0, Native.TrustStoreInit(&store, storeRoom, room));
+            foreach (byte[] anchor in anchors)
+            {
+                fixed (byte* a = anchor)
+                {
+                    if (Native.TrustStoreAdd(&store, a, (nuint)anchor.Length) < 0)
+                    {
+                        throw new InvalidOperationException("the trust store did not take an anchor");
+                    }
+                }
+            }
+
+            for (int i = 0; i < received.Length; i++)
+            {
+                copies[i] = (byte*)NativeMemory.Alloc((nuint)Math.Max(1, received[i].Length));
+                received[i].CopyTo(new Span<byte>(copies[i], received[i].Length));
+                lengths[i] = (nuint)received[i].Length;
+            }
+
+            fixed (byte** certificates = copies)
+            fixed (nuint* sizes = lengths)
+            fixed (byte* p = policies)
+            {
+                var options = new PathOptions
+                {
+                    Time = time ?? Now,
+                    Flags = flags,
+                    Purpose = purpose,
+                    Policies = userPolicies is null ? null : p,
+                    PoliciesLength = (nuint)policies.Length,
+                };
+                ChainResult result;
+                int status = Native.ChainVerify(&result, &store, certificates, sizes, (nuint)received.Length, &options, work, size);
+                var set = new List<string>();
+                for (int i = 0; i < result.Path.PolicyCount; i++)
+                {
+                    byte[] contents = new ReadOnlySpan<byte>(result.Path.Policies[i].Id, (int)result.Path.Policies[i].IdLength).ToArray();
+                    byte[] element = [0x06, (byte)contents.Length, .. contents];
+                    set.Add(new AsnReader(element, AsnEncodingRules.DER).ReadObjectIdentifier());
+                }
+
+                // (read out of the answer before any lambda: a local whose address was taken cannot be captured)
+                int[] order = new int[result.Order is null ? 0 : (int)result.Length];
+                for (int i = 0; i < order.Length; i++)
+                {
+                    order[i] = (int)result.Order[i];
+                }
+
+                int anchorIndex = -1;
+                if (result.Anchor is not null)
+                {
+                    byte[] der = new ReadOnlySpan<byte>(result.Anchor->Der, (int)result.Anchor->DerLength).ToArray();
+                    anchorIndex = Array.FindIndex(anchors, a => a.AsSpan().SequenceEqual(der));
+                    Assert.True(anchorIndex >= 0, "the answer's anchor is none of the store's");
+                }
+
+                // the answer's pointers point where httpasm.h says: the order into the room, the
+                // anchor into the store's
+                if (result.Order is not null)
+                {
+                    Assert.True((byte*)result.Order >= (byte*)work && (byte*)result.Order + 4 * result.Length <= (byte*)work + size);
+                }
+
+                if (status != 0)
+                {
+                    Assert.True(result.Anchor is null && result.Order is null && result.Length == 0, "a refusal carries no path");
+                }
+
+                return new Built(status, result.Path.Error, result.Path.Index, order, anchorIndex, (int)result.Validations,
+                    [.. set], (result.Path.Flags & 1) != 0);
+            }
+        }
+        finally
+        {
+            foreach (byte* copy in copies)
+            {
+                NativeMemory.Free(copy);
+            }
+
+            NativeMemory.AlignedFree(block);
+            NativeMemory.Free(storeRoom);
+        }
+    }
+
+    /// <summary>
+    /// <see cref="Build(byte[][], byte[][], long?, uint, uint, string[], nuint?, int)"/> over certificates: the
+    /// anchors' DER, and the received list's (the end entity first).
+    /// </summary>
+    /// <param name="anchors">The store's certificates.</param>
+    /// <param name="received">The certificate_list, the end entity first.</param>
+    /// <returns>The answer.</returns>
+    internal static Built Build(Cert[] anchors, params Cert[] received) =>
+        Build([.. anchors.Select(c => c.Der)], [.. received.Select(c => c.Der)]);
+
+    /// <summary>subjectKeyIdentifier (2.5.29.14), not critical.</summary>
+    /// <param name="id">The keyIdentifier's octets.</param>
+    /// <returns>The extension.</returns>
+    internal static X509Extension SubjectKeyId(byte[] id) => new X509SubjectKeyIdentifierExtension(id, false);
+
+    /// <summary>authorityKeyIdentifier (2.5.29.35), not critical: keyIdentifier alone.</summary>
+    /// <param name="id">The keyIdentifier's octets.</param>
+    /// <returns>The extension.</returns>
+    internal static X509Extension AuthorityKeyId(byte[] id) => X509AuthorityKeyIdentifierExtension.CreateFromSubjectKeyIdentifier(id);
+
+    /// <summary>
+    /// A self-signed certificate with exactly the extensions given, valid from and to the times
+    /// given: an end entity trusted as itself, or a root that breaks a rule.
+    /// </summary>
+    /// <param name="subject">Its name (also its issuer).</param>
+    /// <param name="extensions">Its extensions.</param>
+    /// <param name="from">Its notBefore (default <see cref="From"/>).</param>
+    /// <param name="to">Its notAfter (default <see cref="To"/>).</param>
+    /// <param name="key">Its key (default: a new P-256 key; the certificate owns it).</param>
+    /// <returns>The certificate, with its key (dispose it).</returns>
+    internal static Cert SelfSigned(string subject, X509Extension[] extensions, DateTimeOffset? from = null, DateTimeOffset? to = null,
+        ECDsa? key = null)
+    {
+        ECDsa own = key ?? ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var name = new X500DistinguishedName(subject);
+        byte[] der = Make(name, own, name, own, extensions, from ?? From, to ?? To);
+        return new Cert(der, own, name);
+    }
+
     /// <summary>DER written by a delegate.</summary>
     /// <param name="write">What to write.</param>
     /// <returns>The octets.</returns>
@@ -399,6 +562,29 @@ internal sealed record Verdict(int Status, int Error, int Index, string[] Polici
     /// <returns>The status, error and index, and the set.</returns>
     public override string ToString() =>
         $"status {Status}, error {Error}, index {Index}, policies [{string.Join(", ", Policies)}]{(AnyPolicy ? " + any" : "")}";
+}
+
+/// <summary>A path building's answer (httpasm_chain_verify), as plain values.</summary>
+/// <param name="Status">The return: 0, -1, -2.</param>
+/// <param name="Error">result.path.error (HTTPASM_PATH_ERROR_*).</param>
+/// <param name="Index">result.path.index: a received certificate (0 the end entity), the received count for the anchor,
+/// -1 the path.</param>
+/// <param name="Order">On 0: the path as received indices, the end entity first; empty otherwise.</param>
+/// <param name="Anchor">On 0: the index, among the anchors given, of the one the path ends at; -1 otherwise.</param>
+/// <param name="Validations">result.validations: the paths validated.</param>
+/// <param name="Policies">On 0: the user-constrained policy set's OIDs, dotted.</param>
+/// <param name="AnyPolicy">Whether the set is every policy (HTTPASM_PATH_ANY_POLICY).</param>
+internal sealed record Built(int Status, int Error, int Index, int[] Order, int Anchor, int Validations, string[] Policies, bool AnyPolicy)
+{
+    /// <summary>The path, as the received indices from the end entity up (status 0): what most checks compare.</summary>
+    /// <value>"0 2 1", say; empty when no path was found.</value>
+    public string Path => string.Join(' ', Order);
+
+    /// <summary>A short form for assertion messages.</summary>
+    /// <returns>The status, error and index, the path, its anchor, the validations and the set.</returns>
+    public override string ToString() =>
+        $"status {Status}, error {Error}, index {Index}, path [{Path}] to anchor {Anchor}, {Validations} validations, " +
+        $"policies [{string.Join(", ", Policies)}]{(AnyPolicy ? " + any" : "")}";
 }
 
 /// <summary>

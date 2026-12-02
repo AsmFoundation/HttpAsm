@@ -1253,6 +1253,25 @@ struc httpasm_path_result
 endstruc
 
 ; -----------------------------------------------------------------------------
+; Path building (asn1/chain.asm, M3 step 6d: from a peer's certificate_list to a trust store's
+; anchor, each path validated by httpasm_path_validate): the bounds and the answer (64 octets,
+; struct size id 64). httpasm.h documents each.
+; -----------------------------------------------------------------------------
+HTTPASM_CHAIN_MAX                   equ 64      ; certificates received (a path takes HTTPASM_PATH_MAX of them)
+HTTPASM_CHAIN_SIGNATURES            equ 128     ; the certificates of the paths validated, in all
+HTTPASM_CHAIN_STEPS                 equ 1024    ; received certificates taken into paths
+HTTPASM_PATH_ERROR_UNTRUSTED        equ 20      ; no path reaches an anchor of the store
+
+struc httpasm_chain_result
+    .path:              resb httpasm_path_result_size   ; the verdict (index: a received certificate)
+    .anchor:            resq 1      ; const httpasm_trust_anchor *: on 0, the path's
+    .order:             resq 1      ; const uint32_t *: on 0, the path as received indices, in the room
+    .length:            resd 1      ; on 0: the path's certificates
+    .validations:       resd 1      ; paths httpasm_path_validate was asked about
+    .reserved:          resq 1
+endstruc
+
+; -----------------------------------------------------------------------------
 ; TLS 1.3 (RFC 9846): the cipher suites, the alerts, the record layer's sizes, and
 ; httpasm_tls13_record_key, one direction's protection under one traffic secret
 ; (tls/record.asm), 1056 octets (struct size id 28).
