@@ -1180,25 +1180,51 @@ ha_crl_find:
     mov     rsi, r13
     call    cs_prefix
     mov     rbx, rax                        ; the serial's prefix (.key_compare's)
-    ; the run's start: the first entry not below the serial (a lower bound over [lo, hi))
-    xor     r8d, r8d                        ; lo
-    mov     r9, [rbp + httpasm_crl_record.index_count]  ; hi
-.search:
-    cmp     r8, r9
-    jae     .run
-    lea     r10, [r8 + r9]
-    shr     r10, 1                          ; mid
+    ; the run's start: the first entry not below the serial - a lower bound with no branch on the
+    ; comparisons (Khuong and Morin's branch-free search: the base moves by a conditional move, so
+    ; the path through the index costs no misprediction): each probe's (length, prefix) compared as
+    ; one 96-bit number (cmp, then sbb: the borrow out says "below"), its tail only when the two are
+    ; equal - rare among random serials, constant where serials share their first eight octets, so
+    ; that branch is predicted either way
+    mov     r8, [rbp + httpasm_crl_record.index]           ; the base: an entry's address
+    mov     r9, [rbp + httpasm_crl_record.index_count]     ; the entries from it still in play
+    test    r9, r9
+    jz      .none                                          ; an empty list lists nothing
+.halve:
+    cmp     r9, 1
+    jbe     .bound
+    mov     r11, r9
+    shr     r11, 1                                         ; half
+    mov     r10, r11
+    shl     r10, CI_SHIFT
+    add     r10, r8                                        ; the probe: base + half
+    mov     rax, [r10 + CI_PREFIX]
+    mov     ecx, [r10 + CI_LENGTH]
+    cmp     rax, rbx
+    jne     .unequal
+    cmp     rcx, r13
+    jne     .unequal
     mov     rdi, r10
-    shl     rdi, CI_SHIFT
-    add     rdi, [rbp + httpasm_crl_record.index]
-    call    .key_compare                    ; (keeps r8-r10)
-    test    eax, eax
-    jge     .left
-    lea     r8, [r10 + 1]                   ; mid below the serial: the run is above it
-    jmp     .search
-.left:
-    mov     r9, r10                         ; mid not below: the run starts there or below
-    jmp     .search
+    call    .key_compare                                   ; (keeps r8-r11)
+    bt      eax, 31                                        ; CF: the probe below the serial
+    jmp     .decide
+.unequal:
+    cmp     rax, rbx                                       ; the prefixes' borrow ...
+    sbb     rcx, r13                                       ; ... through the lengths': CF when below
+.decide:
+    cmovc   r8, r10                                        ; below: the bound lies past the probe
+    sub     r9, r11
+    jmp     .halve
+.bound:
+    ; r8: the last entry below the serial, or the first entry - the run starts there, or just
+    ; after it when it is below
+    mov     rdi, r8
+    call    .key_compare
+    shr     eax, 31                                        ; 1 when below
+    shl     eax, CI_SHIFT
+    add     r8, rax
+    sub     r8, [rbp + httpasm_crl_record.index]
+    shr     r8, CI_SHIFT                                   ; as an index (.run's)
 .run:
     ; r8: the next candidate; the run is the entries equal to the serial from the lower bound
     cmp     r8, [rbp + httpasm_crl_record.index_count]
@@ -1259,7 +1285,7 @@ ha_crl_find:
 
 ; .key_compare (local; it calls nothing): rdi = an index entry -> eax < 0, 0, > 0 as its serial
 ; sorts before, with or after the one sought (r12, r13; its prefix in rbx; the DER through rbp's
-; record). Keeps r8-r10. Clobbers rax, rcx, rdx, rsi, rdi and the flags.
+; record). Keeps r8-r11. Clobbers rax, rcx, rdx, rsi, rdi and the flags.
 .key_compare:
     mov     eax, [rdi + CI_LENGTH]
     cmp     rax, r13
@@ -1292,8 +1318,12 @@ ha_crl_find:
 ; int httpasm_crl_record_find(const httpasm_crl_record *record, httpasm_crl_entry *entry,
 ;                             const uint8_t *serial, size_t serial_length,
 ;                             const uint8_t *issuer, size_t issuer_length)
-;   ha_crl_find with the names compared (relation -1); a listing's entry read again from the CRL
-;   (a cursor at it, carrying its certificate issuer: httpasm_crl_next's form). Returns 1 with
+;   ha_crl_find, then a listing's entry read again from the CRL (a cursor at it, carrying its
+;   certificate issuer: httpasm_crl_next's form). The relation: an issuer of the very octets of the
+;   CRL's own issuer is the CRL's (a CA writes its subject as its children's issuer and as its
+;   CRLs' issuer), so its entries that name no certificate issuer are that certificate's at once
+;   (1: no Name checked nor compared - httpasm_name_equal's checks of both names cost more than the
+;   search); any other issuer is compared by name at each entry of the serial (-1). Returns 1 with
 ;   entry filled, 0 when not listed (entry untouched). Frame: a cursor.
 ; -----------------------------------------------------------------------------
 RF_CURSOR   equ 0                           ; httpasm_crl_cursor (32)
@@ -1307,11 +1337,38 @@ httpasm_crl_record_find:
     sub     rsp, RF_FRAME
     mov     rbx, rdi                        ; the record
     mov     r12, rsi                        ; the entry
+    ; the relation: the CRL issuer's very octets (8 at a time, then one by one: a Name is tens of
+    ; octets), else the names compared
+    mov     r10d, -1
+    cmp     r9, [rbx + httpasm_crl_record.crl + httpasm_crl.issuer_length]
+    jne     .related
+    mov     r11, [rbx + httpasm_crl_record.crl + httpasm_crl.issuer]
+    xor     esi, esi                        ; the offset
+.eight:
+    lea     rax, [rsi + 8]
+    cmp     rax, r9
+    ja      .ones
+    mov     rax, [r8 + rsi]
+    cmp     rax, [r11 + rsi]
+    jne     .related
+    add     rsi, 8
+    jmp     .eight
+.ones:
+    cmp     rsi, r9
+    jae     .identical
+    movzx   eax, byte [r8 + rsi]
+    cmp     al, [r11 + rsi]
+    jne     .related
+    inc     rsi
+    jmp     .ones
+.identical:
+    mov     r10d, 1
+.related:
     mov     rsi, rdx
     mov     rdx, rcx
     mov     rcx, r8
     mov     r8, r9
-    mov     r9d, -1
+    mov     r9d, r10d
     call    ha_crl_find
     test    rax, rax
     jz      .out                            ; (eax 0: not listed)

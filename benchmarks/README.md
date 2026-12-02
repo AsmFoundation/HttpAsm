@@ -244,6 +244,16 @@ LIB_B=/path/to/before ROUNDS=5 benchmarks/tls.sh 10   # the A/B: the tree agains
 
 ## Results
 
+**2026-12-02: the CRL lookups, branch-free (M3 step 7a's first lever).** `bench.sh ab 06ac7a77`
+(three processes, every verdict unanimous): `crl_find` of a listed serial 1.48x faster at the best
+tier and 1.50x at v1 (244 to 166 ns), of a serial not listed 1.23x and 1.23x (45.3 to 36.5 ns, now
+1.22x OpenSSL 3.0.13's 44.5); `crl_store_add` and `crl_lookup` no difference. Two changes:
+`ha_crl_find`'s lower bound moves its base by `cmovc` on the borrow of one 96-bit comparison
+(length, then prefix), so the search costs no misprediction; and `httpasm_crl_record_find` takes
+an issuer of the CRL issuer's very octets for the CRL's own without `httpasm_name_equal` checking
+both Names (about 70 ns). A listed serial still costs OpenSSL's 71 ns more than twice over: its
+entry read again from the DER (about 100 ns), which OpenSSL decoded at load.
+
 **2026-12-02: CRLs and revocation (M3 step 7a).** The new revocation cases, on the committed
 fixtures (`tests/HttpAsm.Tests/data/revocation`: a P-256 root, CA and leaf as a web PKI's, the
 root's CRL for the CA and the CA's CRL for the leaf - 10,000 entries of 16-octet serials in

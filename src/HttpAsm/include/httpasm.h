@@ -2516,9 +2516,12 @@ const httpasm_crl_record *httpasm_crl_store_next(const httpasm_crl_store *store,
  * name - the entry's certificateIssuer (or the one an earlier entry named: 5.3.3) holding it as a
  * directoryName, or, when no entry before it named one, the CRL's own issuer being it (RFC 5280
  * 7.1). Returns 1 with entry filled (httpasm_crl_next's form); 0 when it is not listed (entry
- * untouched). A binary search over the store's index, then the names of the entries of that
- * serial. Listed is all it says: whether that revokes is RFC 5280 6.3's (path validation:
- * removeFromCRL un-lists, a delta CRL may hold newer news). */
+ * untouched). A branch-free binary search over the store's index, then the names of the entries of
+ * that serial - an issuer of the CRL issuer's very octets is the CRL's at once (the common case: a
+ * CA writes its subject as its children's issuer), any other compared by name. A hit reads its
+ * entry again from the CRL's DER (the index keeps where it lies, not its fields). Listed is all it
+ * says: whether that revokes is RFC 5280 6.3's (path validation: removeFromCRL un-lists, a delta
+ * CRL may hold newer news). */
 int httpasm_crl_record_find(const httpasm_crl_record *record, httpasm_crl_entry *entry,
                             const uint8_t *serial, size_t serial_length, const uint8_t *issuer,
                             size_t issuer_length);

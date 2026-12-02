@@ -4672,6 +4672,29 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
           validation's 556 are the SHA-256 of the CA's 397 KB TBSCertList, which both libraries
           verify in every validation - its digest made once, when the CRL is added, would spare
           it; and for the lookups a branch-free lower bound and the identical issuer's shortcut.
+      - **7a's first lever: the lookups** (done 2026-12-02). `ha_crl_find`'s binary search
+        branch-free (Khuong and Morin's: the base moves by `cmovc`, so the path through the index
+        costs no misprediction): a probe's (length, prefix) compared with the serial's as one
+        96-bit number - `cmp` of the prefixes, then `sbb` of the lengths, the borrow out saying
+        "below" - and its tail only when both are equal (rare among random serials, constant
+        where serials share their first eight octets: that branch is predicted either way), the
+        bound's last step `shr` of the sign. `httpasm_crl_record_find` takes an issuer of the CRL
+        issuer's very octets for the CRL's own at once (eight octets a step, then one), where
+        before it had `httpasm_name_equal` check both Names (about 70 ns) to find them identical;
+        any other issuer is compared by name as before. `bench.sh ab 06ac7a77`, three processes:
+        a listed serial 1.48x faster at the best tier and 1.50x at v1 (244 to 166 ns), one not
+        listed 1.23x (45.3 to 36.5 ns: now 1.22x OpenSSL 3.0.13's 44.5); adding a CRL and the
+        4c walks no difference. OpenSSL still answers a listed serial in 71 ns: the library reads
+        the entry again from the CRL's DER through the general reader (about 100 ns), where
+        OpenSSL returns what its load decoded - 4c's entry-shaped fast path, still to come.
+        *Proven by* `CrlStoreTests.ComparesIssuersOfTheSameLengthOctetByOctet` (an issuer of
+        the CRL's length differing in an early octet, in its last, its octets but the last, and
+        one retyped - PrintableString for UTF8String - that names the same: found) and
+        `FindsSerialsOfOnePrefixAndOtherLengths` (0x12, 0x1200, 0x120000 and two long serials of
+        one eight-octet start, each found; two more lengths not), the coverage gate (crlstore.asm
+        every block, every edge but its four listed), and 9 mutations - 8 caught; 1 equivalent:
+        the tail's sign read from bit 30 instead of 31, which agree for every difference
+        `.key_compare` answers (-255 to 255).
    8. **Certificate Transparency.** SCTs from the certificate, the TLS extension and OCSP
       (RFC 6962; RFC 9162's version 2 read), their signatures checked against a supplied log
       list, and a policy (how many, from which logs, by the certificate's lifetime).

@@ -547,6 +547,66 @@ public sealed unsafe class CrlStoreTests
         Assert.True(v.Status == 0, v.ToString());
     }
 
+    /// <summary>
+    /// httpasm_crl_record_find takes an issuer of the CRL issuer's very octets for the CRL's own at once (no Name
+    /// checked nor compared) and compares any other by RFC 5280 7.1 - so an issuer of the same length that differs in
+    /// one octet, early (where the comparison takes eight octets at a time) or last (one at a time), names another
+    /// issuer: the serial is not its; and one written otherwise but naming the same - an attribute's PrintableString
+    /// for its UTF8String, or the reverse - is the CRL's issuer: the serial found.
+    /// </summary>
+    [Fact]
+    public void ComparesIssuersOfTheSameLengthOctetByOctet()
+    {
+        Platform.RequireLinuxX64();
+        byte[] serial = [0x12, 0x34, 0x56];
+        using var store = new NativeCrlStore([Crl(Issuer, [Entry(serial, 1)])]);
+        CrlRecord* record = Native.CrlStoreRecord(store.Store, 0);
+        byte[] issuer = Issuer.Name.RawData;
+        // an attribute's value inside the eight-octet steps, and a tail the octet steps take (the name's length no
+        // multiple of eight)
+        int at = issuer.AsSpan().IndexOf("HttpAsm"u8);
+        Assert.True(at > 2 && at < issuer.Length - issuer.Length % 8 && issuer.Length % 8 != 0, $"HttpAsm at {at} of {issuer.Length}");
+        byte[] early = (byte[])issuer.Clone();
+        early[at] ^= 0x02;                                              // "JttpAsm": another name (not a case: 7.1 folds those)
+        byte[] last = (byte[])issuer.Clone();
+        last[^1] ^= 0x01;                                               // the last value's last letter another ("Issues")
+        byte[] retyped = (byte[])issuer.Clone();
+        retyped[at - 2] = retyped[at - 2] == 0x0C ? (byte)0x13 : (byte)0x0C; // UTF8String <-> PrintableString
+        CrlEntry entry;
+        Assert.Equal(1, Find(record, &entry, serial, issuer));
+        Assert.Equal(0, Find(record, &entry, serial, early));
+        Assert.Equal(0, Find(record, &entry, serial, last));
+        Assert.Equal(0, Find(record, &entry, serial, issuer[..^1]));   // its octets but the last: no Name at all
+        Assert.Equal(1, Find(record, &entry, serial, retyped));
+        Assert.Equal(1u, entry.Reason);
+    }
+
+    /// <summary>
+    /// Serials that share their first eight octets as the index holds them (a short serial left-aligned, zeros after
+    /// it) but differ in length are apart: the search compares the lengths with the prefixes, as one number, and finds
+    /// each of 0x12, 0x1200 and 0x120000, and of two long serials of one eight-octet start; 0x12000000 and a third long
+    /// length, listed nowhere, are not found.
+    /// </summary>
+    [Fact]
+    public void FindsSerialsOfOnePrefixAndOtherLengths()
+    {
+        Platform.RequireLinuxX64();
+        byte[] start = [0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48];
+        byte[][] listed = [[0x12], [0x12, 0x00], [0x12, 0x00, 0x00], [.. start, 0x01], [.. start, 0x01, 0x02], [0x7F]];
+        using var store = new NativeCrlStore([Crl(Issuer, [.. listed.Select(s => Entry(s))])]);
+        CrlRecord* record = Native.CrlStoreRecord(store.Store, 0);
+        byte[] issuer = Issuer.Name.RawData;
+        CrlEntry entry;
+        foreach (byte[] s in listed)
+        {
+            Assert.Equal(1, Find(record, &entry, s, issuer));
+            Assert.Equal(s, new ReadOnlySpan<byte>(entry.Serial, (int)entry.SerialLength).ToArray());
+        }
+
+        Assert.Equal(0, Find(record, &entry, [0x12, 0x00, 0x00, 0x00], issuer));
+        Assert.Equal(0, Find(record, &entry, [.. start, 0x01, 0x02, 0x03], issuer));
+    }
+
     /// <summary>httpasm_crl_record_find over a record and a serial (the C ABI's lookup).</summary>
     /// <param name="record">The record.</param>
     /// <param name="entry">Receives the entry.</param>
