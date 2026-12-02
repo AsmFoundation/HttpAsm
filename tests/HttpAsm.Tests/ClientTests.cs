@@ -693,27 +693,39 @@ public sealed class ClientTests
 
     /// <summary>
     /// A request larger than the socket takes at once is sent across several sendmsg calls:
-    /// an 8 MiB head (one field) to a server reading at most 64 KiB every 20 ms for its first 7
-    /// MiB (about 2.3 s), with a 2 s timeout, so the first call times out having sent part of the
+    /// a head of one field, 4 MiB more than the client's send buffer can ever hold (tcp_wmem's
+    /// maximum: 8 MiB with Linux's default 4 MiB), to a server reading at most 16 KiB every 20 ms
+    /// for its first 3 s, with a 2 s timeout, so the first call times out having sent part of the
     /// head and the next one goes on from there; the server then reads the rest at full speed and
     /// answers. A server that reads nothing fails the send with -ETIMEDOUT once the timeout passes
     /// with nothing sent.
     /// </summary>
     /// <remarks>
-    /// The listener's receive buffer is 64 KiB (accepted sockets inherit it): loopback
-    /// otherwise autotunes both ends' buffers to megabytes, enough to take most of the head
-    /// with the server reading nothing - no call would be cut short - and enough left in them
-    /// at the end that draining them outlasted the client's receive timeout. The timeout was 500
-    /// ms over a 4 MiB slow phase until 2026-12-01: twice, under the coverage gate's six
-    /// instrumented processes, the slow reader's thread stalled a whole timeout with the socket's
-    /// buffers full, the call moved nothing, and the huge request failed with -ETIMEDOUT - the
-    /// client right, the test's margin too thin. A stall must now last 2 s to do that.
+    /// The first call is cut short by arithmetic, not by luck: to take the whole head it must
+    /// hand the kernel all of it, which needs the server to have read the head less the send
+    /// buffer (at most tcp_wmem's maximum) and the receive buffer (the listener's 64 KiB, doubled
+    /// by the kernel: accepted sockets inherit it) - 3.9 MiB at least - while in 2 s the slow
+    /// reader takes at most 100 reads of 16 KiB, 1.6 MiB. Until 2026-12-02 the slow phase was the
+    /// first 7 MiB read at up to 64 KiB a read, which drains 3.9 MiB in 1.2 s: the first call
+    /// timed out only while the send buffer's autotuning lagged, and CI run 46802811919's coverage
+    /// gate saw a run where it had not (client.asm's .partial_head never ran). The listener's
+    /// buffer is held small because loopback otherwise autotunes both ends' buffers to megabytes,
+    /// enough to take most of the head with the server reading nothing. The timeout was 500 ms
+    /// over a 4 MiB slow phase until 2026-12-01: twice, under the coverage gate's six instrumented
+    /// processes, the slow reader's thread stalled a whole timeout with the socket's buffers
+    /// full, the call moved nothing, and the huge request failed with -ETIMEDOUT - the client
+    /// right, the test's margin too thin. A stall must last 2 s to do that.
     /// </remarks>
     /// <returns>A task.</returns>
     [Fact]
     public async Task SendsWhatTheSocketTakesAndTimesOutOnWhatItWillNot()
     {
         Platform.RequireLinuxX64();
+        // tcp_wmem's third value: the most the client's send buffer autotunes to (a socket that
+        // never set SO_SNDBUF); the head is 4 MiB more, so no send buffer takes it whole
+        long sendMax = long.Parse(File.ReadAllText("/proc/sys/net/ipv4/tcp_wmem").Split((char[])['\t', ' ', '\n'],
+            StringSplitOptions.RemoveEmptyEntries)[2], System.Globalization.CultureInfo.InvariantCulture);
+        int hugeLength = checked((int)(sendMax + (4 << 20)));
         var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Server.ReceiveBufferSize = 64 << 10;
         listener.Start();
@@ -723,11 +735,15 @@ public sealed class ClientTests
         Task serving = Task.Factory.StartNew(() =>
         {
             using Socket slow = listener.AcceptSocket();
+            var since = System.Diagnostics.Stopwatch.StartNew();   // the slow phase's clock
             byte[] buffer = new byte[256 << 10];
             var tail = new List<byte>();
             while (true)
             {
-                int n = slow.Receive(buffer);
+                // the slow phase: 16 KiB a read for the first 3 s (past the client's 2 s timeout,
+                // which must find its first call unfinished), then whatever has arrived
+                bool slowly = since.ElapsedMilliseconds < 3000;
+                int n = slow.Receive(buffer, 0, slowly ? 16 << 10 : buffer.Length, SocketFlags.None);
                 if (n == 0)
                 {
                     return;
@@ -748,10 +764,10 @@ public sealed class ClientTests
                     return;
                 }
 
-                // Slowly for the head's first 7 MiB (at most 64 KiB per 20 ms, about 2.3 s: the
-                // first send call times out at 2 s with part of it sent), then at full speed, so
-                // what the buffers hold at the end drains well within the client's receive timeout.
-                if (Interlocked.Read(ref headLength) < 7 << 20)
+                // Slowly for the first 3 s (at most 16 KiB per 20 ms: the first send call times out
+                // at 2 s with part of the head sent), then at full speed, so what the buffers hold
+                // at the end drains well within the client's receive timeout.
+                if (slowly)
                 {
                     Pause.AtLeast(20);
                 }
@@ -760,9 +776,9 @@ public sealed class ClientTests
 
         using (var client = new AsmClient(port, timeoutMs: 2000))
         {
-            ClientResult huge = client.Send("GET", "/", "", 0, ("X-Huge", new string('h', 8 << 20)));
+            ClientResult huge = client.Send("GET", "/", "", 0, ("X-Huge", new string('h', hugeLength)));
             Assert.Equal((0, "sent"), (huge.Result, huge.Text));
-            Assert.True(Interlocked.Read(ref headLength) > 8 << 20);
+            Assert.True(Interlocked.Read(ref headLength) > hugeLength);
         }
 
         using (var stalled = new AsmClient(port, timeoutMs: 300))
