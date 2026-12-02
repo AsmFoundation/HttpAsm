@@ -56,9 +56,15 @@ public sealed unsafe class CrlStoreTests
         Assert.Equal(nuint.MaxValue, Native.CrlStoreRoom(0, 0, nuint.MaxValue));
     }
 
-    /// <summary>init refuses no room, a room past the address space's end, and a room that does not hold the buckets -
-    /// -1 with the store all zeros, so it holds and finds nothing; a refused store's add has no room (-2) and its
-    /// query finds nothing.</summary>
+    /// <summary>
+    /// init refuses no room, a room past the address space's end, and a room that does not hold the buckets - -1 with
+    /// the store all zeros, so it holds and finds nothing; a refused store's add has no room (-2) and its query finds
+    /// nothing. Sixteen buckets are 64 octets: a room of 64 starting an octet past a 64-aligned address cannot hold
+    /// them (their end aligned past its top), one starting on it holds them exactly - taken, with no room for a CRL.
+    /// </summary>
+    /// <remarks>The rooms are carved from one 64-aligned allocation: a stackalloc's alignment varies from run to run, and
+    /// a 64-octet one on a 64-aligned address holds the buckets - init took it about one run in four (CI run
+    /// 46928354322's coverage step, where the test expected the refusal).</remarks>
     [Fact]
     public void RefusesRoomsThatCannotHoldIt()
     {
@@ -67,20 +73,29 @@ public sealed unsafe class CrlStoreTests
         Assert.Equal(-1, Native.CrlStoreInit(&store, null, 4096));
         Assert.True(store.Count == 0 && store.Buckets == 0 && store.Room is null);
         Assert.Equal(-1, Native.CrlStoreInit(&store, (void*)(nuint.MaxValue - 16), 64));
-        byte* small = stackalloc byte[64];
-        Assert.Equal(-1, Native.CrlStoreInit(&store, small, 64));   // 16 buckets alone are 64 octets, aligned past
-        byte[] crl = Crl(Issuer);
-        fixed (byte* p = crl)
+        byte* aligned = (byte*)NativeMemory.AlignedAlloc(256, 64);
+        try
         {
-            Assert.Equal(-2, Native.CrlStoreAdd(&store, p, (nuint)crl.Length));
+            Assert.Equal(-1, Native.CrlStoreInit(&store, aligned + 1, 64));    // the buckets aligned past its top
+            byte[] crl = Crl(Issuer);
+            CrlQuery query;
+            byte[] name = Issuer.Name.RawData;
+            fixed (byte* p = crl)
+            fixed (byte* n = name)
+            {
+                Assert.Equal(-2, Native.CrlStoreAdd(&store, p, (nuint)crl.Length));
+                Assert.Equal(0, Native.CrlStoreQuery(&store, &query, n, (nuint)name.Length));
+                Assert.True(Native.CrlStoreNext(&store, &query) is null);
+                Assert.Equal(0, Native.CrlStoreInit(&store, aligned, 64));         // the buckets exactly
+                Assert.Equal(16u, store.Buckets);
+                Assert.Equal(-2, Native.CrlStoreAdd(&store, p, (nuint)crl.Length));
+                Assert.Equal(0, Native.CrlStoreQuery(&store, &query, n, (nuint)name.Length));
+                Assert.True(Native.CrlStoreNext(&store, &query) is null);
+            }
         }
-
-        CrlQuery query;
-        byte[] name = Issuer.Name.RawData;
-        fixed (byte* n = name)
+        finally
         {
-            Assert.Equal(0, Native.CrlStoreQuery(&store, &query, n, (nuint)name.Length));
-            Assert.True(Native.CrlStoreNext(&store, &query) is null);
+            NativeMemory.AlignedFree(aligned);
         }
     }
 
