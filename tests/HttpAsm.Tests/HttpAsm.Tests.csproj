@@ -84,6 +84,13 @@
          run once, committed), which benchmarks/bench's rivals/path_validate times and
          PathTests.ValidatesTheBenchmarksChains holds valid (M3 step 6c). -->
     <None Include="data/path/*.der" CopyToOutputDirectory="PreserveNewest" />
+    <!-- x509-limbo's cases this library answers otherwise than limbo expects, each with the verdict
+         it gives and why (M3 step 6g), which LimboTests holds the suite to. -->
+    <None Include="data/limbo/*.tsv" CopyToOutputDirectory="PreserveNewest" />
+    <!-- Twenty public servers' certificate_lists as they sent them, with the system bundle's anchors
+         for their issuers and OpenSSL 3.5.9's verdicts (M3 step 6g), which PublicChainTests
+         validates under the default rules and RFC 5280's profile. -->
+    <None Include="data/chains/*.pem;data/chains/*.tsv" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>

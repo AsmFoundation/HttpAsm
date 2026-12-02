@@ -1468,8 +1468,11 @@ internal unsafe struct PathOptions
     /// <summary>Their octets.</summary>
     public nuint PoliciesLength;
 
+    /// <summary>(6g) With HTTPASM_PATH_DEPTH: the most intermediate certificates a path may hold.</summary>
+    public uint Depth;
+
     /// <summary>Reserved (0).</summary>
-    public ulong Reserved0;
+    public uint Reserved0;
 
     /// <summary>Reserved (0).</summary>
     public ulong Reserved1;

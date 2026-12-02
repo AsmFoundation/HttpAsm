@@ -277,7 +277,7 @@ RFC9846-4.5.1.1-3#*			M3	OCSP responses in a client's Certificate come with M3's
 RFC9846-4.5.1.2-2.1.1			M3	certificate contents (version, key usage) are M3's validation; M2 sends and hands over the chains it is given
 RFC9846-4.5.1.2-2.3.1			M3	certificate_authorities comes with M3's certificate selection
 RFC9846-4.5.1.2-4.1.1			M3	oid_filters come with M3's certificate selection
-RFC9846-4.5.1.2-7#*			M3	chain selection by the peer's signature algorithms comes with M3's certificate selection
+RFC9846-4.5.1.2-7#1			M3	chain selection by the peer's signature algorithms comes with M3's certificate selection
 RFC9846-4.5.1.2-8#1			design	the server sends its configured chain whatever the client's lists say of certificate signatures (8's fallback is its one behavior), choosing only its CertificateVerify's scheme
 RFC9846-4.5.1.2-8#2			app	the chain is the operator's configuration
 RFC9846-4.5.1.3-5			design	a recommendation to deployments (moving their certificates to SHA-256 or better); the engines' validation (M3 6f) refuses SHA-1 signatures outright, 4.5.1.3-4#2

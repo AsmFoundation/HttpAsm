@@ -1,0 +1,23 @@
+# Public servers' certificate_lists as they sent them (OpenSSL 3.5.9's s_client -showcerts, SNI set; M3 step 6g)
+# and the anchors Ubuntu 24.04's bundle holds for their issuers: name TAB host TAB captured (seconds since 1970)
+# TAB OpenSSL 3.5.9's verify under -x509_strict at that time for that host (-purpose sslserver).
+amazon	aws.amazon.com	1796201672	OK
+apple	www.apple.com	1796201675	OK
+bbc	www.bbc.co.uk	1796201679	OK
+cisco	www.cisco.com	1796201678	OK
+cloudflare-ecdsa	www.cloudflare.com	1796201673	OK
+cloudflare-rsa	www.cloudflare.com	1796201674	OK
+digicert	www.digicert.com	1796201672	OK
+github	github.com	1796201670	OK
+globalsign	www.globalsign.com	1796201672	OK
+godaddy	www.godaddy.com	1796201676	OK
+google-ecdsa	www.google.com	1796201669	OK
+google-rsa	www.google.com	1796201670	OK
+govuk	www.gov.uk	1796201680	OK
+identrust	www.identrust.com	1796201678	OK
+letsencrypt	letsencrypt.org	1796201671	OK
+microsoft	www.microsoft.com	1796201673	OK
+mozilla	www.mozilla.org	1796201679	OK
+sectigo	www.sectigo.com	1796201677	OK
+sslcom	www.ssl.com	1796201675	OK
+wikipedia	www.wikipedia.org	1796201674	OK

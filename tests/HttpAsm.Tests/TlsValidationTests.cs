@@ -92,8 +92,11 @@ public sealed unsafe class TlsValidationTests
     /// without digitalSignature (RFC 9846 4.5.1.2) - unsupported_certificate; an issuer that is no CA, a signature that does not verify -
     /// bad_certificate; a leaf signed under md5WithRSAEncryption or ecdsa-with-SHA1 -
     /// bad_certificate, as RFC 9846 4.5.1.3-4 names for MD5 (MUST) and SHA-1 (RECOMMENDED); a list
-    /// longer than chain_max - certificate_unknown. The server sees the same alert as the peer's,
-    /// the client's validation answers 0, and nothing of the connection's goes on.
+    /// longer than chain_max - certificate_unknown. And (6g) the name is judged first, before any
+    /// path is searched, as OpenSSL's verify_chain and Go's Verify judge it: a chain for another
+    /// name under no anchor of the store is bad_certificate, not unknown_ca, and an end entity whose
+    /// extensions do not read is bad_certificate before the search reads it. The server sees the same alert
+    /// as the peer's, the client's validation answers 0, and nothing of the connection's goes on.
     /// </summary>
     /// <param name="reason">The case (the switch below makes it).</param>
     /// <param name="alert">The alert it ends with.</param>
@@ -111,6 +114,8 @@ public sealed unsafe class TlsValidationTests
     [InlineData("md5", BadCertificate)]
     [InlineData("sha1", BadCertificate)]
     [InlineData("longer than chain_max", CertificateUnknown)]
+    [InlineData("untrusted, another name", BadCertificate)]
+    [InlineData("extensions that do not read", BadCertificate)]
     [Requirement("RFC9846-4.5.1.3-4#1", "RFC9846-4.5.1.3-4#2", "RFC9525-6.6-3#1", "RFC9846-4.5.1.2-2.2.1#2")]
     public void EndsTheHandshakeWithEachReasonsAlert(string reason, uint alert)
     {
@@ -122,7 +127,7 @@ public sealed unsafe class TlsValidationTests
             _ => World.Now,
         };
         using var clock = new TlsClock(now);
-        using var trust = new NativeTrust(reason == "untrusted" ? World.OtherRoot.Der : World.Root.Der);
+        using var trust = new NativeTrust(reason is "untrusted" or "untrusted, another name" ? World.OtherRoot.Der : World.Root.Der);
         using var other = reason switch
         {
             "client purpose" => World.Ca.IssueLeaf("CN=leaf", World.Names, Pki.ExtendedKeyUsage(ValidationPki.ClientAuth)),
@@ -130,6 +135,12 @@ public sealed unsafe class TlsValidationTests
             "key usage" => World.Ca.IssueLeaf("CN=leaf", World.Names, Pki.ExtendedKeyUsage(ValidationPki.ServerAuth),
                 Pki.KeyUsage(System.Security.Cryptography.X509Certificates.X509KeyUsageFlags.KeyAgreement)),
             "issuer not a CA" => World.NotCa.IssueLeaf("CN=leaf", World.Names, Pki.ExtendedKeyUsage(ValidationPki.ServerAuth)),
+            // a subjectAltName whose GeneralName is a primitive [0] (an otherName is constructed):
+            // the certificate reads - the engine's entry check (ha_tls_peer_leaf) passes it - and
+            // its extensions do not, which the name check meets first
+            "extensions that do not read" => World.Ca.IssueLeaf("CN=leaf",
+                new System.Security.Cryptography.X509Certificates.X509Extension(new Oid("2.5.29.17"), [0x30, 0x05, 0x80, 0x03, 0x61, 0x62, 0x63], false),
+                Pki.ExtendedKeyUsage(ValidationPki.ServerAuth)),
             _ => null,
         };
         byte[][] chain = other is null ? World.ServerChain : [other.Der, reason == "issuer not a CA" ? World.NotCa.Der : World.Ca.Der];
@@ -150,7 +161,8 @@ public sealed unsafe class TlsValidationTests
         }
 
         using (TlsServerHarness server = World.Server(chain, other))
-        using (TlsClientHarness client = World.Client(trust, clock, serverName: reason == "another name" ? "other.example.com" : "www.example.com",
+        using (TlsClientHarness client = World.Client(trust, clock,
+            serverName: reason is "another name" or "untrusted, another name" ? "other.example.com" : "www.example.com",
             identity: reason == "another address" ? "192.0.2.9" : null, chainMax: reason == "longer than chain_max" ? 1u : 0u))
         {
             Assert.Equal(0, client.InitAnswer);
@@ -361,11 +373,13 @@ public sealed unsafe class TlsValidationTests
     /// <summary>
     /// A configuration's validation fields are refused when they are apart (init's -1, either
     /// role): a store without a clock; a server's store without client authentication's flags;
-    /// chain_max past HTTPASM_CHAIN_MAX; a verify_flags bit outside httpasm_path_options' four;
-    /// policies that are not OBJECT IDENTIFIERs, a pointer without octets, octets without a
-    /// pointer; and any of those fields without a store. Accepted, the memory grows by the room
-    /// exactly - 360 + 16 n + httpasm_chain_work(n) rounded to 64, for n the bound (16 by default,
-    /// 1, 64) - and a server with _POST alone takes a store.
+    /// chain_max past HTTPASM_CHAIN_MAX; a verify_flags bit outside the five a configuration
+    /// takes (httpasm_path_options' four and M3 6g's STRICT: DEPTH, 32, asks a field no
+    /// configuration has, and 64 is no flag); policies that are not OBJECT IDENTIFIERs, a pointer
+    /// without octets, octets without a pointer; and any of those fields without a store.
+    /// Accepted, the memory grows by the room exactly - 360 + 16 n + httpasm_chain_work(n)
+    /// rounded to 64, for n the bound (16 by default, 1, 64) - every flag it takes together is
+    /// taken, and a server with _POST alone takes a store.
     /// </summary>
     [Fact]
     public void RefusesValidationFieldsApart()
@@ -389,7 +403,8 @@ public sealed unsafe class TlsValidationTests
 
         Assert.Equal(-1, Client(c => { c->Trust = trust.Store; c->Time = null; }));
         Assert.Equal(-1, Client(c => { c->Trust = trust.Store; c->ChainMax = 65; }));
-        Assert.Equal(-1, Client(c => { c->Trust = trust.Store; c->VerifyFlags = 16; }));
+        Assert.Equal(-1, Client(c => { c->Trust = trust.Store; c->VerifyFlags = 32; }));
+        Assert.Equal(-1, Client(c => { c->Trust = trust.Store; c->VerifyFlags = 64; }));
         Assert.Equal(-1, Client(c => { c->Trust = trust.Store; c->Policies = oid.Pointer; }));
         Assert.Equal(-1, Client(c => { c->Trust = trust.Store; c->PoliciesLength = 5; }));
         Assert.Equal(-1, Client(c => { c->Trust = trust.Store; c->Policies = integer.Pointer; c->PoliciesLength = 3; }));
@@ -404,7 +419,7 @@ public sealed unsafe class TlsValidationTests
         }
 
         using (TlsClientHarness client = World.Client(trust, clock, "www.example.com",
-            configureMore: c => { c->VerifyFlags = 15; c->Policies = oid.Pointer; c->PoliciesLength = 5; }))
+            configureMore: c => { c->VerifyFlags = 31; c->Policies = oid.Pointer; c->PoliciesLength = 5; }))
         {
             Assert.Equal(0, client.ConfigAnswer);
         }
@@ -913,6 +928,54 @@ public sealed unsafe class TlsValidationTests
         Assert.Equal(1, answer);
         Assert.Equal(2u, result.Length);
         Assert.Equal([0u, 1u], new ReadOnlySpan<uint>(result.Order, 2).ToArray());
+    }
+
+    /// <summary>
+    /// HTTPASM_PATH_STRICT in a configuration's verify_flags (M3 6g) holds the peer's chain to RFC
+    /// 5280's profile: this file's PKI carries no key identifiers - its CA no
+    /// subjectKeyIdentifier, its certificates no authorityKeyIdentifier - so a client asking for
+    /// the profile ends the handshake bad_certificate (HTTPASM_PATH_ERROR_PROFILE; the server sees
+    /// it as the peer's), while one that does not validates the same chain; a chain that keeps the
+    /// profile - key identifiers in place - validates under it.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC5280-4.2.1.1-p2#1", "RFC5280-4.2.1.2-p2#1")]
+    public void HoldsTheChainToTheProfileWhenAsked()
+    {
+        Platform.RequireLinuxX64();
+        using var clock = new TlsClock(World.Now);
+        using (var trust = new NativeTrust(World.Root.Der))
+        using (TlsServerHarness server = World.Server(World.ServerChain))
+        using (TlsClientHarness client = World.Client(trust, clock, "www.example.com", configureMore: c => c->VerifyFlags = 16))
+        {
+            TlsPump.Seen seen = TlsPump.Run(client, server);
+            Assert.Null(seen.ClientConnected);
+            Assert.Equal(BadCertificate, seen.ClientAlert);
+            Assert.Equal(BadCertificate, seen.ServerAlert);
+        }
+
+        using (var trust = new NativeTrust(World.Root.Der))
+        using (TlsServerHarness server = World.Server(World.ServerChain))
+        using (TlsClientHarness client = World.Client(trust, clock, "www.example.com"))
+        {
+            Assert.Equal(TlsEngine.EventVerified, TlsPump.Run(client, server).ClientConnected);
+        }
+
+        byte[] rootId = [.. Enumerable.Repeat((byte)0x11, 20)], caId = [.. Enumerable.Repeat((byte)0x22, 20)];
+        var ca = System.Security.Cryptography.X509Certificates.X509KeyUsageFlags.KeyCertSign
+            | System.Security.Cryptography.X509Certificates.X509KeyUsageFlags.CrlSign;
+        using Cert root = Pki.SelfSigned("CN=Strict Root",
+            [new System.Security.Cryptography.X509Certificates.X509BasicConstraintsExtension(true, false, 0, true), Pki.KeyUsage(ca), Pki.SubjectKeyId(rootId)]);
+        using Cert intermediate = root.Issue("CN=Strict CA",
+            [new System.Security.Cryptography.X509Certificates.X509BasicConstraintsExtension(true, false, 0, true), Pki.KeyUsage(ca), Pki.SubjectKeyId(caId),
+                Pki.AuthorityKeyId(rootId)]);
+        using Cert leaf = intermediate.IssueLeaf("CN=www.example.com", World.Names, Pki.ExtendedKeyUsage(ValidationPki.ServerAuth), Pki.AuthorityKeyId(caId));
+        using (var trust = new NativeTrust(root.Der))
+        using (TlsServerHarness server = World.Server([leaf.Der, intermediate.Der], leaf))
+        using (TlsClientHarness client = World.Client(trust, clock, "www.example.com", configureMore: c => c->VerifyFlags = 16))
+        {
+            Assert.Equal(TlsEngine.EventVerified, TlsPump.Run(client, server).ClientConnected);
+        }
     }
 
     /// <summary>

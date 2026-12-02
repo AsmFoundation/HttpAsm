@@ -421,7 +421,9 @@ httpasm_chain_verify:
     ; the path it would make: d + 2 certificates, m at most - past HTTPASM_PATH_MAX no path is
     ; validated, so the candidate is passed over (cut). Under 32 certificates m is the count and
     ; the loop rule keeps every path's certificates apart, so only a list of more ever cuts: the
-    ; check also keeps the depths' states, m of them, from being passed.
+    ; check also keeps the depths' states, m of them, from being passed. (6g's
+    ; HTTPASM_PATH_DEPTH is the validation's: a path past it is refused LENGTH and the search
+    ; goes on - a self-issued certificate counts no depth, which no cut here could know.)
     lea     rax, [r12 + 2]
     cmp     rax, [rbx + CW_DEPTH_MAX]
     ja      .cut

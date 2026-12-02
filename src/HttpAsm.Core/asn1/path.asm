@@ -22,9 +22,16 @@
 ; iPAddress (the base's mask over both; the families must agree) and directoryName (the
 ; base's RDNs begin the name's: their canonical forms, httpasm_name_canonical, compared as
 ; octets - RFC 5280 7.1's comparison, RDN by RDN). A base of no octets admits every name of its
-; form. Every comparison counts against PV_COMPARES_MAX (2^20) over the whole path, so a
-; certificate of many names under a CA of many subtrees cannot make the work quadratic in the
-; input without bound.
+; form. The work is bounded over the whole path by PV_COMPARES_MAX (2^20): (6g) before a
+; certificate's names are walked under a CA's constraints, the pair is charged its names (its
+; subject, the subject's attributes and its subjectAltName's entries: pv_name_count) times the
+; CA's subtrees (permitted and excluded), and a path whose charges pass the bound is WORK at once,
+; before any comparison - OpenSSL's NAME_CONSTRAINTS_check rule and bound. Each name walks every
+; subtree of the lists its form appears in, compared or not, so the product bounds the walk
+; itself; the comparisons, a part of it, are still counted against the same bound (6c's count,
+; which the charges now keep from ever passing it). A certificate of many names under a CA of
+; many subtrees cannot make the work quadratic in the input without bound - nor spend the
+; bound's million comparisons to find that out (x509-limbo's nc-dos cases: 29 ms each before).
 ;
 ; Policies (RFC 9618 5). A node is { valid_policy, flags, the mappings that give its
 ; expected_policy_set }: its expected_policy_set is {valid_policy}, or (PNF_MAPPED) the
@@ -41,7 +48,16 @@
 ; Beyond RFC 5280 6.1 (each documented in httpasm.h): the anchor's own validity,
 ; basicConstraints, keyUsage, name constraints, extKeyUsage and critical extensions are held
 ; (unless HTTPASM_PATH_ANCHOR_AS_GIVEN); a CA's extKeyUsage restricts the purpose below it; a
-; certificate twice in the path refuses it. Certificates are public: nothing here is constant
+; certificate twice in the path refuses it; the anchor's own certificate at the top of the path
+; (its DER the anchor's: a self-issued certificate trusted as itself) is not verified - its
+; signature begins the path (RFC 9846 4.5.1.2), so a root self-signed under SHA-1 is still an
+; anchor of itself. And M3 step 6g's, from x509-limbo's cases: every key
+; of the path is one the library takes, no RSA key under 2048 bits - the anchor's, a CA's, the
+; end entity's (pv_key_size); a dNSName or rfc822Name under constraints of its form must be a
+; name of that form, a dNSName's trailing "." left out as identity matching leaves it out
+; (pv_name_form: the same name both judge); HTTPASM_PATH_DEPTH bounds the intermediates; and
+; HTTPASM_PATH_STRICT holds every certificate, the anchor's too, to RFC 5280's profile
+; (pv_strict: HTTPASM_PATH_ERROR_PROFILE). Certificates are public: nothing here is constant
 ; time.
 ; =============================================================================
 default rel
@@ -58,10 +74,17 @@ extern httpasm_certificate_verify           ; asn1/certsig.asm
 extern httpasm_name_equal                   ; asn1/x500.asm
 extern httpasm_name_canonical
 extern httpasm_asn1_read                    ; asn1/asn1.asm
+extern ha_identity_name                     ; asn1/identity.asm (6g: the names constraints judge)
 
 PV_CANON_MAX        equ 8192                ; a name's canonical form at most (longer: WORK)
-PV_COMPARES_MAX     equ 1 << 20             ; comparisons of a name with a subtree's base, a path
+PV_COMPARES_MAX     equ 1 << 20             ; (name, subtree) pairs charged, and comparisons made, a path
 PV_KEY_CERT_SIGN    equ 1 << 5              ; keyUsage's keyCertSign (bit 5: RFC 5280 4.2.1.3)
+PV_RSA_MIN          equ 2048                ; (6g) the fewest bits an RSA key of a path may have
+PV_SERIAL_MAX       equ 20                  ; (6g) a serialNumber's octets at most (4.1.2.2)
+PV_LOCAL_MAX        equ 64                  ; (6g) a mailbox's local part at most (RFC 5321 4.5.3.1.1)
+PSF_ISSUES          equ 1                   ; (6g) pv_strict: the certificate issues (a CA of the path, the anchor)
+PSF_SELF_ISSUED     equ 2                   ; its issuer and subject the same name (6.1's self-issued)
+PSF_ANCHOR          equ 4                   ; the anchor's own: its serialNumber and authorityKeyIdentifier not judged
 PV_KEY_SLOT         equ (httpasm_public_key_size + 63) & ~63
 
 ; ---- the work header (W: the caller's room aligned up to 64)
@@ -94,7 +117,9 @@ PW_OUT          equ 192                     ; the policy set's entries (httpasm_
 PW_I            equ 200                     ; RFC 5280's i of the certificate being processed
 PW_USER_ANY     equ 208                     ; 1 when user-initial-policy-set is any-policy
 PW_LEVELS       equ 216                     ; per depth 0..n: (dword) first node, (dword) count
-PW_SIZE         equ 512                     ; (216 + 33 x 8 = 480)
+PW_DEPTH_LEFT   equ 480                     ; (6g) HTTPASM_PATH_DEPTH: the logical intermediates left
+PW_PAIRS        equ 488                     ; (6g) (name, subtree) pairs charged so far (pv_names)
+PW_SIZE         equ 512                     ; (216 + 33 x 8 = 480, then PW_DEPTH_LEFT and PW_PAIRS: 496)
 
 ; ---- a certificate's slot (slot k for certificates[k])
 CS_CERT         equ 0                       ; httpasm_certificate (152)
@@ -124,6 +149,9 @@ section .rodata
 pv_any_policy:      db 0x55, 0x1D, 0x20, 0x00                              ; anyPolicy (2.5.29.32.0)
 pv_email_address:   db 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x01  ; emailAddress (1.2.840.113549.1.9.1)
 pv_smtp_utf8:       db 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x08, 0x09      ; SmtpUTF8Mailbox (1.3.6.1.5.5.7.8.9)
+; (6g) RFC 5321 4.1.2's atext as a bitmap of the 128 ASCII octets (octet c's bit c mod 8 in octet
+; c / 8): letters, digits and ! # $ % & ' * + - / = ? ^ _ ` { | } ~ - 81 of them
+pv_atext:           db 0x00, 0x00, 0x00, 0x00, 0xFA, 0xAC, 0xFF, 0xA3, 0xFE, 0xFF, 0xFF, 0xC7, 0xFF, 0xFF, 0xFF, 0x7F
 
 section .text
 
@@ -220,6 +248,10 @@ httpasm_path_validate:
     mov     [rbx + PW_FLAGS], eax
     mov     eax, [r9 + httpasm_path_options.purpose]
     mov     [rbx + PW_PURPOSE], eax
+    ; (6g) HTTPASM_PATH_DEPTH: options->depth logical intermediates at most, counted down the
+    ; path (a self-issued certificate is none: .depth below)
+    mov     eax, [r9 + httpasm_path_options.depth]
+    mov     [rbx + PW_DEPTH_LEFT], rax
     ; the room's regions after the header
     lea     rax, [rbx + PW_SIZE]
     mov     [rbx + PW_SLOTS], rax
@@ -260,6 +292,7 @@ httpasm_path_validate:
     mov     [rbx + PW_INHIBIT_ANY], rdx
     mov     [rbx + PW_MAX_LENGTH], r8
     mov     qword [rbx + PW_COMPARES], 0
+    mov     qword [rbx + PW_PAIRS], 0
     ; the working key and issuer name: the anchor's
     mov     rsi, [rbx + PW_ANCHOR]
     lea     rax, [rsi + httpasm_trust_anchor.key]
@@ -308,13 +341,21 @@ httpasm_path_validate:
     cmp     r12, [rbx + PW_COUNT]
     jb      .twin_a
 
+    ; ---- (6g) the anchor's key, as given or not (it verifies the path's first signature): no
+    ; RSA key under PV_RSA_MIN bits (the store read it whole: its kind is one the library takes)
+    mov     r14, [rbx + PW_COUNT]           ; the anchor's index: count
+    mov     rdi, [rbx + PW_ANCHOR]
+    lea     rdi, [rdi + httpasm_trust_anchor.key]
+    call    pv_key_size
+    test    eax, eax
+    jnz     .fail
+
     ; ---- the anchor's own constraints (RFC 5937's, as validators apply them): its validity, a
     ; CA by basicConstraints when it has the extension (its pathLenConstraint counts from here),
     ; keyCertSign when it has keyUsage, no critical extension the library does not process, the
     ; purpose; its name constraints join the CAs' (pv_names_all)
     test    dword [rbx + PW_FLAGS], HTTPASM_PATH_ANCHOR_AS_GIVEN
     jnz     .path
-    mov     r14, [rbx + PW_COUNT]           ; the anchor's index: count
     mov     r12, [rbx + PW_ANCHOR]
     mov     rax, [rbx + PW_TIME]
     cmp     rax, [r12 + httpasm_trust_anchor.certificate + httpasm_certificate.not_before]
@@ -323,6 +364,20 @@ httpasm_path_validate:
     jg      .expired
     cmp     dword [r12 + httpasm_trust_anchor.extensions + httpasm_x509_extensions.unknown_critical], 0
     jne     .critical
+    ; (6g) HTTPASM_PATH_STRICT: RFC 5280's profile on the anchor's certificate - one that issues
+    ; (the path's first certificate); its serialNumber and authorityKeyIdentifier aside
+    ; (PSF_ANCHOR): neither has a part in validating with it - an anchor is trusted as given
+    ; (6.1.1 (d)) and revoked by its removal, never by serial (real anchors break both: Starfield
+    ; Root G2's serial is 0; x509-limbo's cve-2024-0567 trusts a cross-signed root without one)
+    test    dword [rbx + PW_FLAGS], HTTPASM_PATH_STRICT
+    jz      .anchor_ca
+    mov     edx, PSF_ISSUES | PSF_ANCHOR
+    lea     rdi, [r12 + httpasm_trust_anchor.certificate]
+    lea     rsi, [r12 + httpasm_trust_anchor.extensions]
+    call    pv_strict
+    test    eax, eax
+    jnz     .fail
+.anchor_ca:
     test    dword [r12 + httpasm_trust_anchor.extensions + httpasm_x509_extensions.present], HTTPASM_EXT_BASIC_CONSTRAINTS
     jz      .anchor_usage
     cmp     dword [r12 + httpasm_trust_anchor.extensions + httpasm_x509_extensions.ca], 1
@@ -381,7 +436,28 @@ httpasm_path_validate:
     call    httpasm_name_equal
     cmp     eax, 1
     jne     .issuer
-    ; (a)(1): the key above it made its signature
+    ; (a)(1): the key above it made its signature - unless it is the anchor's own certificate at
+    ; the top of the path (its DER the anchor's, octet for octet: a self-issued certificate the
+    ; store holds, trusted as itself - chain.asm's chain of one - or a root a caller put above
+    ; its path). Its signature begins the path rather than continuing it: an anchor is trusted as
+    ; given (RFC 5280 6.1.1 (d)), and certificates that are trust anchors are not validated as
+    ; part of the chain and may be signed with any algorithm (RFC 9846 4.5.1.2) - the system
+    ; bundle's roots self-signed under SHA-1 (6g: ACCVRAIZ1, Certum Trusted Network CA, TWCA
+    ; Root Certification Authority) are such anchors. Its other checks stay its own.
+    lea     rax, [r14 + 1]
+    cmp     rax, [rbx + PW_COUNT]
+    jne     .verify                         ; below the top: the key of a CA of the path signed it
+    mov     rax, [rbx + PW_ANCHOR]
+    mov     rcx, [rax + httpasm_trust_anchor.der_length]
+    mov     rdx, [rbx + PW_LENGTHS]
+    cmp     rcx, [rdx + r14 * 8]
+    jne     .verify                         ; (most tops: another length)
+    mov     rdi, [rax + httpasm_trust_anchor.der]
+    mov     rdx, [rbx + PW_CERTS]
+    mov     rsi, [rdx + r14 * 8]
+    repe    cmpsb                           ; (an anchor's DER is never empty: rcx > 0)
+    je      .verified
+.verify:
     lea     rdi, [r13 + CS_CERT]
     mov     rsi, [rbx + PW_KEY]
     call    httpasm_certificate_verify
@@ -389,6 +465,7 @@ httpasm_path_validate:
     je      .algorithm
     test    eax, eax
     jnz     .signature
+.verified:
     ; (a)(2): the time within its validity (both bounds included)
     mov     rax, [rbx + PW_TIME]
     cmp     rax, [r13 + CS_CERT + httpasm_certificate.not_before]
@@ -408,12 +485,40 @@ httpasm_path_validate:
     jne     .issued
     or      dword [r13 + CS_FLAGS], CSF_SELF_ISSUED
 .issued:
+    ; (6g) HTTPASM_PATH_STRICT: RFC 5280's profile on this certificate - one that issues when it
+    ; is above the end entity (k > 0)
+    test    dword [rbx + PW_FLAGS], HTTPASM_PATH_STRICT
+    jz      .strict_done
+    xor     edx, edx
+    test    r14, r14
+    setnz   dl                              ; PSF_ISSUES
+    test    dword [r13 + CS_FLAGS], CSF_SELF_ISSUED
+    jz      .strict_call
+    or      edx, PSF_SELF_ISSUED
+.strict_call:
+    lea     rdi, [r13 + CS_CERT]
+    lea     rsi, [r13 + CS_EXT]
+    call    pv_strict
+    test    eax, eax
+    jnz     .fail
+.strict_done:
     ; a certificate that issues another: 6.1.4 (k)-(n), and the purpose's chaining
     test    r14, r14
     jz      .names
     call    pv_ca
     test    eax, eax
     jnz     .fail
+    ; (6g) HTTPASM_PATH_DEPTH: an intermediate that is not self-issued counts against the
+    ; bound (a key rollover's self-issued certificate is no logical intermediate: x509-limbo's
+    ; max_chain_depth, as max_path_length's own 6.1.4 (l)); past it, the path's LENGTH
+    test    dword [rbx + PW_FLAGS], HTTPASM_PATH_DEPTH
+    jz      .depth
+    test    dword [r13 + CS_FLAGS], CSF_SELF_ISSUED
+    jnz     .depth
+    cmp     qword [rbx + PW_DEPTH_LEFT], 0
+    je      .too_deep
+    dec     qword [rbx + PW_DEPTH_LEFT]
+.depth:
     ; 6.1.3 (b), (c): its names within every CA's constraints above it - skipped for a
     ; self-issued certificate that is not the end entity
     test    dword [r13 + CS_FLAGS], CSF_SELF_ISSUED
@@ -447,6 +552,11 @@ httpasm_path_validate:
     call    httpasm_public_key_read
     test    eax, eax
     js      .key
+    ; (6g) no RSA key under PV_RSA_MIN bits verifies the next certificate's signature
+    mov     rdi, [rbx + PW_SPARE_KEY]
+    call    pv_key_size
+    test    eax, eax
+    jnz     .fail
     mov     rax, [rbx + PW_SPARE_KEY]
     mov     [rbx + PW_KEY], rax
     mov     rcx, [rbx + PW_KEYS]
@@ -497,6 +607,19 @@ httpasm_path_validate:
 
     ; ---- 6.1.5: the end entity's wrap-up
 .wrap_up:
+    ; (6g) the end entity's key: of a kind the library reads - what it verifies with (a TLS
+    ; peer's CertificateVerify, a delegation) - and no RSA key under PV_RSA_MIN bits. Read into
+    ; the spare slot: the working key, its issuer's, is spent
+    mov     rdi, [rbx + PW_SPARE_KEY]
+    mov     rsi, [r13 + CS_CERT + httpasm_certificate.spki]
+    mov     rdx, [r13 + CS_CERT + httpasm_certificate.spki_length]
+    call    httpasm_public_key_read
+    test    eax, eax
+    js      .key
+    mov     rdi, [rbx + PW_SPARE_KEY]
+    call    pv_key_size
+    test    eax, eax
+    jnz     .fail
     ; (a) explicit_policy one less when not 0; (b) requireExplicitPolicy 0 in the end entity:
     ; explicit_policy 0
     xor     eax, eax
@@ -555,8 +678,10 @@ httpasm_path_validate:
 .duplicate:
     mov     eax, HTTPASM_PATH_ERROR_DUPLICATE
     jmp     .fail
+.too_deep:
+    mov     eax, HTTPASM_PATH_ERROR_LENGTH
 .fail_path:
-    mov     r14, -1                         ; the path as a whole (its policy set)
+    mov     r14, -1                         ; the path as a whole (its policy set, its depth)
 .fail:
     ; eax: the error, r14: the certificate it concerns
     mov     [r15 + httpasm_path_result.error], eax
@@ -657,6 +782,348 @@ pv_purpose:
     test    [rdi + httpasm_x509_extensions.ext_key_usage], ecx
     jnz     .out
     mov     eax, HTTPASM_PATH_ERROR_PURPOSE
+.out:
+    ret
+
+; -----------------------------------------------------------------------------
+; pv_key_size: rdi = a public key (httpasm_public_key) -> eax 0, or HTTPASM_PATH_ERROR_KEY for an
+;   RSA key (either kind) under PV_RSA_MIN bits (6g: NIST SP 800-131A has disallowed 1024-bit RSA
+;   for signatures since 2014, and no anchor of the public bundle holds one). Clobbers the flags.
+; -----------------------------------------------------------------------------
+align 16
+pv_key_size:
+    xor     eax, eax
+    cmp     dword [rdi + httpasm_public_key.kind], HTTPASM_KEY_RSA
+    je      .rsa
+    cmp     dword [rdi + httpasm_public_key.kind], HTTPASM_KEY_RSA_PSS
+    jne     .out
+.rsa:
+    cmp     dword [rdi + httpasm_public_key.bits], PV_RSA_MIN
+    jae     .out
+    mov     eax, HTTPASM_PATH_ERROR_KEY
+.out:
+    ret
+
+; -----------------------------------------------------------------------------
+; pv_strict: rdi = a certificate (httpasm_certificate), rsi = its extensions, edx = PSF_* (it
+;   issues; it is self-issued; it is the anchor's) -> eax 0, or HTTPASM_PATH_ERROR_PROFILE when it breaks a rule of
+;   RFC 5280's profile (6g, HTTPASM_PATH_STRICT; httpasm.h lists them): its serialNumber
+;   (4.1.2.2), its subject (4.1.2.6, 4.2.1.6), its key identifiers (4.2.1.1, 4.2.1.2),
+;   keyUsage and basicConstraints (4.2.1.3, 4.2.1.9), nameConstraints (4.2.1.10: its dNSName
+;   bases walked, pv_dns_bases), the criticality the profile fixes for policyConstraints and
+;   inhibitAnyPolicy (4.2.1.11, 4.2.1.14) and for the extensions that are never critical. Each
+;   is a MUST of a conforming CA that a validator can see on the certificate alone.
+;   Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+pv_strict:
+    mov     r8, rdi                         ; the certificate
+    mov     r9, rsi                         ; its extensions
+    mov     r10d, edx                       ; PSF_*
+    mov     r11d, [r9 + httpasm_x509_extensions.present]
+    mov     ecx, [r9 + httpasm_x509_extensions.critical]   ; (a bit set here is set in present too)
+    ; 4.1.2.2: serialNumber positive, not zero, 20 octets at most (its contents', a leading 00
+    ; that keeps it positive among them) - an anchor's aside (PSF_ANCHOR)
+    test    r10d, PSF_ANCHOR
+    jnz     .issuer
+    mov     rax, [r8 + httpasm_certificate.serial_length]
+    dec     rax
+    cmp     rax, PV_SERIAL_MAX - 1
+    ja      .bad                            ; none, or past 20 octets
+    mov     rax, [r8 + httpasm_certificate.serial]
+    movzx   edx, byte [rax]
+    test    dl, 0x80
+    jnz     .bad                            ; negative
+    cmp     qword [r8 + httpasm_certificate.serial_length], 1
+    jne     .issuer
+    test    dl, dl
+    jz      .bad                            ; zero
+.issuer:
+    ; (4.1.2.4's empty issuer is httpasm_certificate_read's own refusal: never here.) 4.1.2.6,
+    ; 4.2.1.6: an empty subject (30 00, an empty RDNSequence, is two octets) - never a CA's, and
+    ; only beside a critical subjectAltName
+    cmp     qword [r8 + httpasm_certificate.subject_length], 2
+    ja      .identifiers
+    cmp     dword [r9 + httpasm_x509_extensions.ca], 1
+    je      .bad
+    test    ecx, HTTPASM_EXT_SUBJECT_ALT_NAME
+    jz      .bad
+.identifiers:
+    ; never critical: authorityKeyIdentifier (4.2.1.1), subjectKeyIdentifier (4.2.1.2),
+    ; subjectDirectoryAttributes (4.2.1.8), freshestCRL (4.2.1.15), authorityInfoAccess and
+    ; subjectInfoAccess (4.2.2.1, 4.2.2.2)
+    test    ecx, HTTPASM_EXT_AUTHORITY_KEY_ID | HTTPASM_EXT_SUBJECT_KEY_ID | HTTPASM_EXT_SUBJECT_DIRECTORY_ATTRIBUTES | HTTPASM_EXT_FRESHEST_CRL | HTTPASM_EXT_AUTHORITY_INFO_ACCESS | HTTPASM_EXT_SUBJECT_INFO_ACCESS
+    jnz     .bad
+    ; 4.2.1.1: authorityKeyIdentifier's keyIdentifier in every certificate of the path but a
+    ; self-issued one (an anchor's aside: PSF_ANCHOR)
+    test    r10d, PSF_SELF_ISSUED | PSF_ANCHOR
+    jnz     .ski
+    cmp     qword [r9 + httpasm_x509_extensions.authority_key_id_length], 0
+    je      .bad                            ; (no extension, or one without its keyIdentifier)
+.ski:
+    ; 4.2.1.2: subjectKeyIdentifier in every CA (cA TRUE)
+    cmp     dword [r9 + httpasm_x509_extensions.ca], 1
+    jne     .key_usage
+    test    r11d, HTTPASM_EXT_SUBJECT_KEY_ID
+    jz      .bad
+.key_usage:
+    ; 4.2.1.3: keyUsage in a certificate that issues; 4.2.1.9: keyCertSign only with cA
+    test    r10d, PSF_ISSUES
+    jz      .key_cert_sign
+    test    r11d, HTTPASM_EXT_KEY_USAGE
+    jz      .bad
+.key_cert_sign:
+    test    r11d, HTTPASM_EXT_KEY_USAGE
+    jz      .basic
+    test    dword [r9 + httpasm_x509_extensions.key_usage], PV_KEY_CERT_SIGN
+    jz      .basic
+    cmp     dword [r9 + httpasm_x509_extensions.ca], 1
+    jne     .bad
+.basic:
+    ; 4.2.1.9: basicConstraints, critical, in a certificate that issues; a pathLenConstraint
+    ; only with cA, and beside keyCertSign when keyUsage is there
+    test    r10d, PSF_ISSUES
+    jz      .path_length
+    test    ecx, HTTPASM_EXT_BASIC_CONSTRAINTS
+    jz      .bad
+.path_length:
+    cmp     dword [r9 + httpasm_x509_extensions.path_length], 0
+    jl      .policy                         ; (-1: none)
+    cmp     dword [r9 + httpasm_x509_extensions.ca], 1
+    jne     .bad
+    test    r11d, HTTPASM_EXT_KEY_USAGE
+    jz      .policy
+    test    dword [r9 + httpasm_x509_extensions.key_usage], PV_KEY_CERT_SIGN
+    jz      .bad
+.policy:
+    ; 4.2.1.11, 4.2.1.14: policyConstraints and inhibitAnyPolicy critical when present
+    mov     eax, r11d
+    and     eax, HTTPASM_EXT_POLICY_CONSTRAINTS | HTTPASM_EXT_INHIBIT_ANY_POLICY
+    mov     edx, ecx
+    and     edx, eax
+    cmp     edx, eax
+    jne     .bad
+    ; 4.2.1.10: nameConstraints only in a CA, critical, its dNSName bases domain names
+    test    r11d, HTTPASM_EXT_NAME_CONSTRAINTS
+    jz      .ok
+    test    ecx, HTTPASM_EXT_NAME_CONSTRAINTS
+    jz      .bad
+    cmp     dword [r9 + httpasm_x509_extensions.ca], 1
+    jne     .bad
+    push    r9                              ; (one push: aligned at the call)
+    mov     rdi, [r9 + httpasm_x509_extensions.permitted_subtrees]
+    mov     rsi, [r9 + httpasm_x509_extensions.permitted_subtrees_length]
+    call    pv_dns_bases
+    mov     r9, [rsp]
+    test    eax, eax
+    jnz     .bad_pop
+    mov     rdi, [r9 + httpasm_x509_extensions.excluded_subtrees]
+    mov     rsi, [r9 + httpasm_x509_extensions.excluded_subtrees_length]
+    call    pv_dns_bases
+    pop     r9
+    test    eax, eax
+    jnz     .bad
+.ok:
+    xor     eax, eax
+    ret
+.bad_pop:
+    pop     r9
+.bad:
+    mov     eax, HTTPASM_PATH_ERROR_PROFILE
+    ret
+
+; -----------------------------------------------------------------------------
+; pv_dns_bases: rdi = GeneralSubtrees' contents, rsi = their length -> eax 0, or -1 when a
+;   dNSName base is no domain name: a leading or a trailing "." (4.2.1.10: a DNS constraint is a
+;   name labels are added to on the left - the leading "." belongs to URI and mailbox
+;   constraints, which OpenSSL's and Go's reading of a dNSName base follow). A base of no octets
+;   (every name) is no bad one. httpasm_certificate_extensions read each subtree.
+;   Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+DB_NAME         equ 0                       ; httpasm_general_name (40)
+DB_SIZE         equ 48                      ; 3 pushes + 48: aligned
+
+align 16
+pv_dns_bases:
+    push    rbp
+    push    r12
+    push    r13
+    sub     rsp, DB_SIZE
+    mov     r12, rdi
+    mov     r13, rsi
+    xor     ebp, ebp
+.next:
+    test    r13, r13
+    jz      .out
+    lea     rdi, [rsp + DB_NAME]
+    mov     rsi, r12
+    mov     rdx, r13
+    call    httpasm_general_subtree_read
+    test    rax, rax
+    jle     .out                            ; (httpasm_certificate_extensions read each one)
+    add     r12, rax
+    sub     r13, rax
+    cmp     dword [rsp + DB_NAME + httpasm_general_name.kind], HTTPASM_GN_DNS
+    jne     .next
+    mov     rcx, [rsp + DB_NAME + httpasm_general_name.value_length]
+    test    rcx, rcx
+    jz      .next
+    mov     rdx, [rsp + DB_NAME + httpasm_general_name.value]
+    cmp     byte [rdx], '.'
+    je      .bad
+    cmp     byte [rdx + rcx - 1], '.'
+    jne     .next
+.bad:
+    mov     ebp, -1
+.out:
+    mov     eax, ebp
+    add     rsp, DB_SIZE
+    pop     r13
+    pop     r12
+    pop     rbp
+    ret
+
+; -----------------------------------------------------------------------------
+; pv_name_form: edi = a name's form, rsi/rdx = its value -> eax 0 with rsi/rdx the name as the
+;   constraints compare it, or -1 when it is no name of its form (6g: HTTPASM_PATH_ERROR_NAME
+;   then - no subtree can say where it lies, and read another way it could stand inside an
+;   excluded one). A dNSName: an absolute name's one trailing "." left out, as 6e's identity
+;   matching leaves it out - so the name a constraint judged is the name an identity check
+;   reads ("bar.example.com." stood outside an excluded "bar.example.com" yet matched it as an
+;   identity) - then RFC 1034/1123's preferred syntax with 6e's wildcard (ha_identity_name); an
+;   rfc822Name: RFC 5321 4.1.2's Mailbox (pv_mailbox). Other forms pass as they are.
+;   rdi kept; clobbers rax, rcx, r8-r11 and the flags.
+; -----------------------------------------------------------------------------
+align 16
+pv_name_form:
+    cmp     edi, HTTPASM_GN_RFC822
+    je      pv_mailbox
+    xor     eax, eax
+    cmp     edi, HTTPASM_GN_DNS
+    jne     .out
+    cmp     rdx, 1
+    jbe     .syntax
+    cmp     byte [rsi + rdx - 1], '.'
+    jne     .syntax
+    dec     rdx                             ; (an absolute name: its trailing "." left out)
+.syntax:
+    mov     eax, -1
+    test    rdx, rdx
+    jz      .out                            ; (no octets: no name - ha_identity_name is never
+                                            ; given one)
+    push    rdi
+    push    rsi
+    push    rdx                             ; (3 pushes: aligned at the call)
+    mov     rdi, rsi
+    mov     rsi, rdx
+    mov     edx, 1                          ; a presented name: the wildcard label allowed
+    call    ha_identity_name                ; -> -1, or 0 / 1 (a name, a wildcard name)
+    pop     rdx
+    pop     rsi
+    pop     rdi
+    sar     eax, 31                         ; -1 stays, 0 and 1 become 0
+.out:
+    ret
+
+; -----------------------------------------------------------------------------
+; pv_mailbox: rsi/rdx = an rfc822Name -> eax 0 when it is RFC 5321 4.1.2's Mailbox, else -1
+;   (6g). Local-part "@" Domain: the local part a Dot-string - atoms of atext (pv_atext) joined
+;   by single dots - or a Quoted-string (printable ASCII; '"' and '\' only as a backslash
+;   pair's second octet), 64 octets at most (4.5.3.1.1); the domain an address-literal
+;   ("[" ... "]") or a domain name in preferred syntax without a wildcard (ha_identity_name).
+;   pv_mail_match's host after the last "@" is then the domain this read found.
+;   rdi, rsi and rdx kept; clobbers rax, rcx, r8-r11 and the flags.
+; -----------------------------------------------------------------------------
+align 16
+pv_mailbox:
+    mov     eax, -1
+    test    rdx, rdx
+    jz      .out
+    xor     ecx, ecx                        ; the next octet
+    cmp     byte [rsi], '"'
+    je      .quoted
+    ; a Dot-string: atext runs with single dots between them, up to the "@"
+    xor     r8d, r8d                        ; the atom's start
+    lea     r10, [rel pv_atext]
+.dot:
+    cmp     rcx, rdx
+    jae     .out                            ; no "@"
+    movzx   r9d, byte [rsi + rcx]
+    cmp     r9b, '@'
+    je      .dot_end
+    cmp     r9b, '.'
+    je      .dot_dot
+    cmp     r9d, 127
+    ja      .out                            ; not ASCII
+    bt      dword [r10], r9d
+    jnc     .out                            ; not atext
+    inc     rcx
+    jmp     .dot
+.dot_dot:
+    cmp     rcx, r8
+    je      .out                            ; an empty atom: a leading dot, or two together
+    inc     rcx
+    mov     r8, rcx
+    jmp     .dot
+.dot_end:
+    cmp     rcx, r8
+    je      .out                            ; an empty atom before the "@": a trailing dot, or none
+    jmp     .local_end
+.quoted:
+    inc     rcx                             ; past the opening '"'
+.q:
+    cmp     rcx, rdx
+    jae     .out                            ; unterminated
+    movzx   r9d, byte [rsi + rcx]
+    cmp     r9b, '"'
+    je      .q_end
+    cmp     r9b, '\'
+    jne     .q_text
+    inc     rcx                             ; a backslash pair: the octet it quotes
+    cmp     rcx, rdx
+    jae     .out
+    movzx   r9d, byte [rsi + rcx]
+.q_text:
+    sub     r9d, ' '
+    cmp     r9d, '~' - ' '
+    ja      .out                            ; a control octet, DEL, or not ASCII
+    inc     rcx
+    jmp     .q
+.q_end:
+    inc     rcx                             ; past the closing '"'
+    cmp     rcx, rdx
+    jae     .out
+    cmp     byte [rsi + rcx], '@'
+    jne     .out                            ; the "@" right after it
+.local_end:
+    ; rcx: the "@" (the local part's octets); then the domain, an octet at least
+    cmp     rcx, PV_LOCAL_MAX
+    ja      .out
+    lea     r8, [rcx + 1]
+    mov     r9, rdx
+    sub     r9, r8                          ; the domain's octets
+    jz      .out
+    cmp     byte [rsi + r8], '['
+    je      .literal
+    push    rdi
+    push    rsi
+    push    rdx                             ; (3 pushes: aligned at the call)
+    lea     rdi, [rsi + r8]
+    mov     rsi, r9
+    xor     edx, edx                        ; no wildcard in a mailbox's domain
+    call    ha_identity_name                ; -> 0 a name, -1 not
+    pop     rdx
+    pop     rsi
+    pop     rdi
+    jmp     .out
+.literal:
+    ; an address-literal: "[" ... "]", 3 octets at least - nothing inside it is compared (no
+    ; rfc822Name base names a literal host)
+    cmp     r9, 3
+    jb      .out
+    cmp     byte [rsi + rdx - 1], ']'
+    jne     .out
+    xor     eax, eax
 .out:
     ret
 
@@ -769,6 +1236,7 @@ NC_SET          equ 88                      ; an RDN's attributes: the next one
 NC_SET_LEFT     equ 96
 NC_ATV          equ 104                     ; an attribute's contents (type, then value)
 NC_ATV_LEFT     equ 112
+NC_SUBTREES     equ 120                     ; (6g) the CA's subtrees, permitted and excluded
 NC_SIZE         equ 128                     ; 5 pushes + 128: aligned
 
 align 16
@@ -785,12 +1253,28 @@ pv_names:
     mov     rsi, [r13 + httpasm_x509_extensions.permitted_subtrees_length]
     call    pv_forms
     mov     [rsp + NC_PERMITTED], eax
+    mov     [rsp + NC_SUBTREES], rdx
     mov     rdi, [r13 + httpasm_x509_extensions.excluded_subtrees]
     mov     rsi, [r13 + httpasm_x509_extensions.excluded_subtrees_length]
     call    pv_forms
     mov     [rsp + NC_EXCLUDED], eax
+    add     [rsp + NC_SUBTREES], rdx
     or      eax, [rsp + NC_PERMITTED]
     mov     [rsp + NC_FORMS], eax
+
+    ; (6g) the walk's bound, charged before any of it: this certificate's names times the CA's
+    ; subtrees (each name may walk every subtree of the lists its form is in, compared or not),
+    ; added to the path's charges; past PV_COMPARES_MAX the path is WORK at once - OpenSSL's
+    ; NAME_CONSTRAINTS_check rule and bound, so a pathological pair is refused after a count of
+    ; its names, not after a million comparisons. (Both counts are below 2^24 - a certificate's
+    ; octets - so the product, and the sum, fit in 64 bits.)
+    mov     rdi, r12
+    call    pv_name_count
+    mul     qword [rsp + NC_SUBTREES]       ; rdx:rax = names x subtrees (rdx 0)
+    add     rax, [rbx + PW_PAIRS]
+    cmp     rax, PV_COMPARES_MAX
+    ja      .work
+    mov     [rbx + PW_PAIRS], rax
 
     ; the subject, when not empty (30 00: the two octets of an empty RDNSequence), as a
     ; directoryName - compared in canonical form
@@ -889,6 +1373,9 @@ pv_names:
     mov     edi, HTTPASM_GN_RFC822
     mov     rsi, [rsp + NC_ELEMENT + httpasm_asn1.content]
     mov     rdx, [rsp + NC_ELEMENT + httpasm_asn1.content_length]
+    call    pv_name_form                    ; (6g) a mailbox, or no name of its form
+    test    eax, eax
+    jnz     .name
     call    .check
     test    eax, eax
     jnz     .out
@@ -971,6 +1458,9 @@ pv_names:
     mov     edi, eax
     mov     rsi, [rsp + NC_NAME + httpasm_general_name.value]
     mov     rdx, [rsp + NC_NAME + httpasm_general_name.value_length]
+    call    pv_name_form                    ; (6g) the name as compared, or no name of its form
+    test    eax, eax
+    jnz     .name
     call    .check
     test    eax, eax
     jnz     .out
@@ -1008,9 +1498,11 @@ pv_names:
 
 ; -----------------------------------------------------------------------------
 ; pv_forms: rdi = GeneralSubtrees' contents, rsi = their length -> eax = the forms they name
-;   (bit HTTPASM_GN_* each). Clobbers the caller-saved registers.
+;   (bit HTTPASM_GN_* each), rdx = how many subtrees there are (6g: the walk's bound, pv_names).
+;   Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 FO_NAME         equ 0                       ; httpasm_general_name (40)
+FO_COUNT        equ 40                      ; (6g) the subtrees read
 FO_SIZE         equ 48                      ; 3 pushes + 48: aligned
 
 align 16
@@ -1022,6 +1514,7 @@ pv_forms:
     mov     r12, rdi
     mov     r13, rsi
     xor     ebp, ebp
+    mov     qword [rsp + FO_COUNT], 0
 .next:
     test    r13, r13
     jz      .out
@@ -1033,12 +1526,110 @@ pv_forms:
     jle     .out                            ; (httpasm_certificate_extensions read each one)
     add     r12, rax
     sub     r13, rax
+    inc     qword [rsp + FO_COUNT]
     mov     ecx, [rsp + FO_NAME + httpasm_general_name.kind]
     bts     ebp, ecx
     jmp     .next
 .out:
     mov     eax, ebp
+    mov     rdx, [rsp + FO_COUNT]
     add     rsp, FO_SIZE
+    pop     r13
+    pop     r12
+    pop     rbp
+    ret
+
+; -----------------------------------------------------------------------------
+; pv_name_count: rdi = a certificate's slot -> rax = an upper bound on the names pv_names may
+;   walk a CA's subtrees with (6g): 1 for its subject (a directoryName), each of its subject's
+;   attributes (an emailAddress among them is an rfc822Name when there is no subjectAltName),
+;   and each of its subjectAltName's entries - the names OpenSSL's NAME_CONSTRAINTS_check
+;   counts, and one more. httpasm_certificate_read read the subject and
+;   httpasm_certificate_extensions each GeneralName under DER, so every read here answers again
+;   (a read that did not would end the count: a count too small only charges less, and the
+;   comparisons are still counted). Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+NM_ELEMENT      equ 0                       ; httpasm_asn1 (32)
+NM_NAME         equ 32                      ; httpasm_general_name (40)
+NM_SET          equ 72                      ; an RDN's attributes left: where, and how many octets
+NM_SET_LEFT     equ 80
+NM_SIZE         equ 88                      ; the return, 4 pushes and 88: 128, aligned at the calls
+
+align 16
+pv_name_count:
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    sub     rsp, NM_SIZE
+    mov     r12, rdi                        ; the slot
+    mov     ebp, 1                          ; the subject itself
+    ; the subject's attributes: RDNSequence's SETs, each SET's AttributeTypeAndValues
+    lea     rdi, [rsp + NM_ELEMENT]
+    mov     rsi, [r12 + CS_CERT + httpasm_certificate.subject]
+    mov     rdx, [r12 + CS_CERT + httpasm_certificate.subject_length]
+    mov     ecx, HTTPASM_ASN1_DER
+    call    httpasm_asn1_read
+    test    eax, eax
+    jnz     .alt_names
+    mov     r13, [rsp + NM_ELEMENT + httpasm_asn1.content]
+    mov     r14, [rsp + NM_ELEMENT + httpasm_asn1.content_length]
+.rdn:
+    test    r14, r14
+    jz      .alt_names
+    lea     rdi, [rsp + NM_ELEMENT]
+    mov     rsi, r13
+    mov     rdx, r14
+    mov     ecx, HTTPASM_ASN1_DER
+    call    httpasm_asn1_read
+    test    eax, eax
+    jnz     .alt_names
+    mov     rax, [rsp + NM_ELEMENT + httpasm_asn1.length]
+    add     r13, rax
+    sub     r14, rax
+    mov     rax, [rsp + NM_ELEMENT + httpasm_asn1.content]
+    mov     [rsp + NM_SET], rax
+    mov     rax, [rsp + NM_ELEMENT + httpasm_asn1.content_length]
+    mov     [rsp + NM_SET_LEFT], rax
+.attribute:
+    cmp     qword [rsp + NM_SET_LEFT], 0
+    je      .rdn
+    lea     rdi, [rsp + NM_ELEMENT]
+    mov     rsi, [rsp + NM_SET]
+    mov     rdx, [rsp + NM_SET_LEFT]
+    mov     ecx, HTTPASM_ASN1_DER
+    call    httpasm_asn1_read               ; AttributeTypeAndValue
+    test    eax, eax
+    jnz     .alt_names
+    mov     rax, [rsp + NM_ELEMENT + httpasm_asn1.length]
+    add     [rsp + NM_SET], rax
+    sub     [rsp + NM_SET_LEFT], rax
+    inc     rbp
+    jmp     .attribute
+.alt_names:
+    ; the subjectAltName's entries, when it has one
+    test    dword [r12 + CS_EXT + httpasm_x509_extensions.present], HTTPASM_EXT_SUBJECT_ALT_NAME
+    jz      .out
+    mov     r13, [r12 + CS_EXT + httpasm_x509_extensions.subject_alt_names]
+    mov     r14, [r12 + CS_EXT + httpasm_x509_extensions.subject_alt_names_length]
+.alt:
+    test    r14, r14
+    jz      .out
+    lea     rdi, [rsp + NM_NAME]
+    mov     rsi, r13
+    mov     rdx, r14
+    xor     ecx, ecx
+    call    httpasm_general_name_read
+    test    rax, rax
+    jle     .out
+    add     r13, rax
+    sub     r14, rax
+    inc     rbp
+    jmp     .alt
+.out:
+    mov     rax, rbp
+    add     rsp, NM_SIZE
+    pop     r14
     pop     r13
     pop     r12
     pop     rbp
@@ -1245,6 +1836,14 @@ pv_ends_with:
 ; -----------------------------------------------------------------------------
 align 16
 pv_dns_match:
+    ; (6g) a base's one trailing "." left out, as a name's is (pv_name_form): an absolute
+    ; "example.com." is the domain "example.com" (HTTPASM_PATH_STRICT refuses such a base)
+    cmp     rcx, 1
+    jbe     .base
+    cmp     byte [rdx + rcx - 1], '.'
+    jne     .base
+    dec     rcx
+.base:
     mov     eax, 1
     test    rcx, rcx
     jz      .out

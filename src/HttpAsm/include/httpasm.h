@@ -2397,10 +2397,14 @@ void httpasm_trust_store_free(httpasm_trust_store *store);
  * the end entity must carry (RFC 9525's service identity) is step 6e's.
  *
  * The work is the caller's room (httpasm_path_work(count) octets): nothing is allocated, and the
- * bounds hold whatever the certificates say - HTTPASM_PATH_MAX certificates, 2^20 comparisons of
- * a name with a constraint, HTTPASM_PATH_POLICY_NODES policy nodes (RFC 9618 6.3's "Limit Policy
- * Tree Size" on a graph that is already linear): past one, the path is refused
- * (HTTPASM_PATH_ERROR_WORK). Certificates and keys are public: none of it is constant time.
+ * bounds hold whatever the certificates say - HTTPASM_PATH_MAX certificates, 2^20 (name,
+ * constraint) pairs over the path - (6g) a certificate's names (its subject, the subject's
+ * attributes, its subjectAltName's entries) times a CA's subtrees, charged before any of them is
+ * compared, as OpenSSL's NAME_CONSTRAINTS_check charges them, so a pathological pair is refused
+ * after a count rather than a million comparisons -, HTTPASM_PATH_POLICY_NODES policy nodes (RFC
+ * 9618 6.3's "Limit Policy Tree Size" on a graph that is already linear): past one, the path is
+ * refused (HTTPASM_PATH_ERROR_WORK). Certificates and keys are public: none of it is constant
+ * time.
  * ------------------------------------------------------------------------------------------ */
 
 /* The certificates a path may hold, the anchor not counted (it is 6.1's input (d), not a
@@ -2421,6 +2425,17 @@ void httpasm_trust_store_free(httpasm_trust_store *store);
                                                        certificate's validity, basicConstraints,
                                                        keyUsage, name constraints and extKeyUsage
                                                        are not applied (RFC 5280 6.1 as written) */
+#define HTTPASM_PATH_STRICT             (1u << 4)   /* (M3 6g) RFC 5280's profile held to every
+                                                       certificate of the path and to the anchor's
+                                                       (unless ANCHOR_AS_GIVEN): the section 4
+                                                       MUSTs a conforming CA follows that a
+                                                       validator can see - HTTPASM_PATH_ERROR_PROFILE
+                                                       lists them. Off by default, as OpenSSL's
+                                                       X509_V_FLAG_X509_STRICT: real chains break
+                                                       some (a public root without a
+                                                       subjectKeyIdentifier; private CAs' leaves
+                                                       without authorityKeyIdentifier) */
+#define HTTPASM_PATH_DEPTH              (1u << 5)   /* (6g) options.depth bounds the intermediates */
 
 /* What a validation is asked (48 octets). */
 typedef struct httpasm_path_options {
@@ -2436,7 +2451,15 @@ typedef struct httpasm_path_options {
                                            policies_length 0 is any-policy. Kept by pointer: the
                                            result's set may point into it */
     size_t policies_length;
-    uint64_t reserved[2];               /* 0 */
+    uint32_t depth;                     /* (6g) with HTTPASM_PATH_DEPTH: the most logical
+                                           intermediates a path may hold - a self-issued
+                                           certificate (a key rollover) is none (0: the end entity
+                                           straight under the anchor). A deeper path is
+                                           HTTPASM_PATH_ERROR_LENGTH (index -1); path building
+                                           goes on to the paths within it (OpenSSL's verify depth,
+                                           x509-limbo's max_chain_depth); ignored without the flag */
+    uint32_t reserved0;                 /* 0 */
+    uint64_t reserved1;                 /* 0 */
 } httpasm_path_options;
 
 /* One policy of a validated path's set (16 octets): an OBJECT IDENTIFIER's contents, in one of
@@ -2453,9 +2476,15 @@ typedef struct httpasm_path_policy {
 #define HTTPASM_PATH_ERROR_UNSIGNED      2  /* an RFC 9925 unsigned certificate (9925 4: never in a
                                                path) */
 #define HTTPASM_PATH_ERROR_ALGORITHM     3  /* signed under an algorithm the library does not
-                                               verify (SHA-1 in any role among them) */
+                                               verify (SHA-1 in any role among them - but the
+                                               anchor's own self-signature, which is never
+                                               verified: httpasm_path_validate) */
 #define HTTPASM_PATH_ERROR_SIGNATURE     4  /* the issuer's key did not make the signature */
-#define HTTPASM_PATH_ERROR_KEY           5  /* a CA's public key is of no kind the library reads */
+#define HTTPASM_PATH_ERROR_KEY           5  /* a key of the path the library does not take: a CA's
+                                               or (6g) the end entity's of no kind it reads, or
+                                               (6g) an RSA key under 2048 bits - the anchor's, a
+                                               CA's or the end entity's (NIST SP 800-131A: 1024-bit
+                                               RSA has been disallowed for signatures since 2014) */
 #define HTTPASM_PATH_ERROR_NOT_YET_VALID 6  /* time before notBefore */
 #define HTTPASM_PATH_ERROR_EXPIRED       7  /* time after notAfter */
 #define HTTPASM_PATH_ERROR_ISSUER        8  /* the issuer is not the subject above it (7.1) */
@@ -2465,7 +2494,12 @@ typedef struct httpasm_path_policy {
 #define HTTPASM_PATH_ERROR_PATH_LENGTH  10  /* more intermediates than a pathLenConstraint allows */
 #define HTTPASM_PATH_ERROR_KEY_USAGE    11  /* a CA's keyUsage without keyCertSign */
 #define HTTPASM_PATH_ERROR_NAME         12  /* a name outside a CA's permitted subtrees, or inside
-                                               its excluded ones */
+                                               its excluded ones - or (6g) a dNSName or rfc822Name
+                                               that is no name of its form (RFC 1034/1123's
+                                               preferred syntax with 6e's wildcard; RFC 5321's
+                                               Mailbox) under constraints of that form: no subtree
+                                               can say where it lies, and the same name read
+                                               another way could stand inside an excluded one */
 #define HTTPASM_PATH_ERROR_NAME_FORM    13  /* a name of a form a CA constrains that the library
                                                cannot compare (4.2.1.10: process or reject) */
 #define HTTPASM_PATH_ERROR_POLICY       14  /* no valid policy where one is required: explicit_policy
@@ -2473,8 +2507,10 @@ typedef struct httpasm_path_policy {
 #define HTTPASM_PATH_ERROR_CRITICAL     15  /* a critical extension the library does not process */
 #define HTTPASM_PATH_ERROR_PURPOSE      16  /* an extKeyUsage without the purpose asked */
 #define HTTPASM_PATH_ERROR_LENGTH       17  /* no certificate, or more than HTTPASM_PATH_MAX */
-#define HTTPASM_PATH_ERROR_WORK         18  /* past a bound: 2^20 name comparisons, the policy
-                                               nodes, a name past 8 KiB in canonical form */
+#define HTTPASM_PATH_ERROR_WORK         18  /* past a bound: 2^20 (name, constraint) pairs over
+                                               the path (6g: names times subtrees, charged before
+                                               any comparison), the policy nodes, a name past 8
+                                               KiB in canonical form */
 #define HTTPASM_PATH_ERROR_DUPLICATE    19  /* one certificate twice in the path (6.1) */
 
 /* httpasm_path_result.flags */
@@ -2511,7 +2547,12 @@ size_t httpasm_path_work(size_t count);
  * options->policies holds anything but OBJECT IDENTIFIERs (nothing read; result->error
  * HTTPASM_PATH_ERROR_WORK; result NULL: -2 and nothing written). The
  * certificates, options->policies and the work room must stay as they are while the result's
- * policy set is used. */
+ * policy set is used. The anchor's own certificate at the top of the path (certificates[count -
+ * 1] octet for octet the anchor's DER: a self-issued certificate trusted as itself, or a root a
+ * caller put above its path) is not verified: its signature begins the path rather than
+ * continuing it (RFC 5280 6.1.1 (d); RFC 9846 4.5.1.2: trust anchors are not validated as part of
+ * the chain and may be signed with any algorithm - roots self-signed under SHA-1 are in every
+ * system bundle); its validity, extensions and the rest stay its own. */
 int httpasm_path_validate(httpasm_path_result *result, const httpasm_trust_anchor *anchor,
                           const uint8_t *const *certificates, const size_t *lengths, size_t count,
                           const httpasm_path_options *options, void *work, size_t work_size);
@@ -2550,9 +2591,11 @@ int httpasm_path_validate(httpasm_path_result *result, const httpasm_trust_ancho
  *
  * The end entity trusted as itself: an anchor whose DER is certificates[0]'s (a self-issued
  * certificate the store holds) ends the path of that certificate alone, validated with
- * HTTPASM_PATH_ANCHOR_AS_GIVEN: checked as an end entity (its signature by its own key, its
- * validity, critical extensions, purpose, policies), never as a CA - a trusted self-signed
- * certificate is a chain of one, as OpenSSL and Go take it.
+ * HTTPASM_PATH_ANCHOR_AS_GIVEN: checked as an end entity (its validity, critical extensions,
+ * purpose, policies; under HTTPASM_PATH_STRICT the profile, its serialNumber and key identifiers
+ * included), never as a CA, and its signature not verified - it is the anchor's own, which
+ * begins the path (httpasm_path_validate's rule: a root self-signed under SHA-1 is still trusted
+ * as itself) - a trusted self-signed certificate is a chain of one, as OpenSSL and Go take it.
  *
  * Names: each received certificate's subject and issuer are canonicalized once
  * (httpasm_name_canonical) and hashed as the store hashes its anchors' subjects, so finding a
@@ -2586,6 +2629,28 @@ int httpasm_path_validate(httpasm_path_result *result, const httpasm_trust_ancho
  * received certificate that is not a loop - at the deepest place the search reached (the first
  * such there). */
 #define HTTPASM_PATH_ERROR_UNTRUSTED    20
+
+/* httpasm_path_result.error under HTTPASM_PATH_STRICT (M3 6g): a certificate of the path, or the
+ * anchor's, breaks a rule of RFC 5280's profile - the MUSTs of its section 4 that a validator can
+ * see on a certificate: a serialNumber that is zero, negative or past 20 octets (4.1.2.2: the
+ * path's certificates - an anchor is revoked by its removal, never by serial, and Starfield Root
+ * G2's is 0); a CA
+ * (cA TRUE) with an empty subject, or an empty subject without a critical subjectAltName
+ * (4.1.2.6, 4.2.1.6 - an empty issuer, 4.1.2.4, is httpasm_certificate_read's own refusal,
+ * MALFORMED with or without the flag); no authorityKeyIdentifier's keyIdentifier in a
+ * certificate of the path that is not self-issued (4.2.1.1 - an anchor is trusted as given, 6.1.1
+ * (d), so its own is not judged: a cross-signed anchor needs none); no subjectKeyIdentifier in a
+ * CA, the anchor too (4.2.1.2); a
+ * certificate that issues (and the anchor) without keyUsage (4.2.1.3) or without a critical
+ * basicConstraints (4.2.1.9); keyCertSign without cA, a pathLenConstraint without cA or beside a
+ * keyUsage without keyCertSign (4.2.1.9); nameConstraints outside a CA, not critical, or with a
+ * dNSName base that is no domain name - a leading or trailing "." (4.2.1.10); policyConstraints
+ * or inhibitAnyPolicy not critical (4.2.1.11, 4.2.1.14); authorityKeyIdentifier,
+ * subjectKeyIdentifier, subjectDirectoryAttributes, freshestCRL, authorityInfoAccess or
+ * subjectInfoAccess critical (4.2.1.1, 4.2.1.2, 4.2.1.8, 4.2.1.15, 4.2.2.1, 4.2.2.2). "Self-issued"
+ * is 6.1's: issuer and subject the same name (a root, or a key rollover's certificate). Its
+ * index names the certificate. A TLS engine answers it bad_certificate. */
+#define HTTPASM_PATH_ERROR_PROFILE      21
 
 /* A search's answer (64 octets, struct id 64). */
 typedef struct httpasm_chain_result {
@@ -3703,7 +3768,9 @@ typedef struct httpasm_tls13_server_config {
                                            octets rounded up to 64 (99,072 at the default) */
     uint32_t verify_flags;              /* in: the validation's HTTPASM_PATH_EXPLICIT_POLICY,
                                            _INHIBIT_MAPPING, _INHIBIT_ANY_POLICY,
-                                           _ANCHOR_AS_GIVEN (httpasm_path_options' flags) */
+                                           _ANCHOR_AS_GIVEN and (6g) _STRICT
+                                           (httpasm_path_options' flags; _DEPTH asks a field no
+                                           configuration has: init's -1) */
     const uint8_t *policies;            /* in: the user-initial-policy-set (httpasm_path_options'
                                            policies: OBJECT IDENTIFIERs' DER), kept by pointer;
                                            NULL: any policy */
@@ -4088,18 +4155,22 @@ int httpasm_tls13_peer_certificates(const httpasm_tls13_connection *c, const uin
  * The engines' validation (M3 step 6f): a configuration with a trust store (.trust) makes the
  * engine judge the peer's certificate chain itself, as the handshake goes - the caller's
  * decision of M2 becomes the library's. When the peer's Certificate comes (before its
- * CertificateVerify, as OpenSSL, BoringSSL and Go judge it), its certificate_list - the end
- * entity first, the rest in any order, extraneous certificates among them - goes to
- * httpasm_chain_verify: a path to one of the store's anchors, valid by RFC 5280 6.1 at the
- * configuration's clock's time, for the purpose of the peer's role (a server's chain:
- * id-kp-serverAuth; a client's: id-kp-clientAuth), under the configuration's verify_flags and
- * policies; the path's end entity's keyUsage, when present, must allow digitalSignature (RFC
- * 9846 4.5.1.2: TLS 1.3 authenticates by its CertificateVerify). A client then holds the path's
- * end entity to the connection's reference identity
- * (RFC 9525: httpasm_identity_dns or _ip - the options' identity, else its server_name; with
- * ECH rejected, the offered config's public_name, RFC 9849 6.1.7, before ech_required). A server
+ * CertificateVerify, as OpenSSL, BoringSSL and Go judge it), a client first holds its end entity
+ * (the list's first certificate, the first of every path) to the connection's reference identity
+ * (RFC 9525: httpasm_identity_dns or _ip - the options' identity, else its server_name; with ECH
+ * rejected, the offered config's public_name, RFC 9849 6.1.7, before ech_required) - (6g) before
+ * any path is searched, as OpenSSL's verify_chain checks the host before the signatures and Go's
+ * Verify before it builds a chain, so a chain for another name costs one certificate's read.
+ * Then the certificate_list - the end entity first, the rest in any order, extraneous
+ * certificates among them - goes to httpasm_chain_verify: a path to one of the store's anchors,
+ * valid by RFC 5280 6.1 at the configuration's clock's time, for the purpose of the peer's role (a
+ * server's chain: id-kp-serverAuth; a client's: id-kp-clientAuth), under the configuration's
+ * verify_flags and policies; the path's end entity's keyUsage, when present, must allow
+ * digitalSignature (RFC 9846 4.5.1.2: TLS 1.3 authenticates by its CertificateVerify). A server
  * checks no identity: which client it is, is the application's to decide from the validated
- * chain. A chain that fails ends the handshake with the alert for its reason (RFC 9846 6.2):
+ * chain. A chain that fails ends the handshake with the alert for its reason (RFC 9846 6.2) -
+ * the first check that fails gives it: a chain for another name is bad_certificate whatever else
+ * is wrong with it:
  *   unknown_ca               no path to an anchor (HTTPASM_PATH_ERROR_UNTRUSTED), or none within
  *                            a path's bound (LENGTH)
  *   certificate_expired      a certificate of the path outside its validity at the time
@@ -4110,11 +4181,12 @@ int httpasm_tls13_peer_certificates(const httpasm_tls13_connection *c, const uin
  *                            (PURPOSE), an end entity's keyUsage without digitalSignature
  *   bad_certificate          a certificate that does not read or verify, or breaks a rule of the
  *                            path (MALFORMED, UNSIGNED, SIGNATURE, ISSUER, NOT_CA, PATH_LENGTH,
- *                            KEY_USAGE, NAME, POLICY, DUPLICATE), a signature under an algorithm
+ *                            KEY_USAGE, NAME, POLICY, DUPLICATE) or, under HTTPASM_PATH_STRICT in
+ *                            verify_flags, of RFC 5280's profile (PROFILE), a signature under an algorithm
  *                            the library does not verify (ALGORITHM: RFC 9846 4.5.1.3-4 names
  *                            bad_certificate for MD5's and SHA-1's) - and an end entity that does
  *                            not name the reference identity (RFC 9525 6.6: "a bad certificate
- *                            error")
+ *                            error"), or whose extensions do not read when its name is sought
  *   certificate_unknown      a list longer than chain_max, or a search past its bounds (WORK)
  *   internal_error           the clock not readable then
  * An empty client Certificate (a server's REQUEST) is not validated: the client declined, as

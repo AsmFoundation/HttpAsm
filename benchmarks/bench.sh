@@ -26,13 +26,17 @@
 # tests/run-linux.sh): tests/tools.sh fetches the rivals' pinned sources; they are compiled once
 # with -O3 -march=native (their best: picohttpparser's and llhttp's SSE4.2 paths need it) into a
 # cache outside the repository; bench.c and the suites with -O2, warnings as errors, against
+# libhttpasm.so of CONFIG (Release; HTTPASM_BENCH_CONFIG to change it), which must be built
+# first (dotnet build HttpAsm.slnx -c Release). The runner finds that library through its
+# RUNPATH; an ab build is a git worktree of COMMIT under benchmarks/.ab/, built with dotnet.
 # The rivals' OpenSSL is the machine's libssl.so.3 and libcrypto.so.3 (3.0.13 here and on CI);
 # HTTPASM_BENCH_OPENSSL=3.5.9 makes it benchmarks/openssl.sh's shared build of the pinned 3.5.9
 # (built on first use), put first on the runner's LD_LIBRARY_PATH - every OpenSSL row is then
 # 3.5.9's, X25519MLKEM768's handshake among them (3.0 has no ML-KEM).
-# libhttpasm.so of CONFIG (Release; HTTPASM_BENCH_CONFIG to change it), which must be built
-# first (dotnet build HttpAsm.slnx -c Release). The runner finds that library through its
-# RUNPATH; an ab build is a git worktree of COMMIT under benchmarks/.ab/, built with dotnet.
+# HTTPASM_BENCH_LIMBO=1 adds the rivals/x509_limbo rows (M3 step 6g): x509-limbo's 9,807 cases
+# judged by both libraries, a call a pass over a group of them - opt-in, as a pass takes seconds
+# (ours about 3, OpenSSL's about 10); tests/tools.sh's pinned limbo.json packed by
+# benchmarks/bench/limbo.py into the cache.
 # =============================================================================
 set -euo pipefail
 
@@ -199,6 +203,19 @@ on_linux "b=$build; r='$repo'; t=\$r/tests/.tools; lib=\$r/src/HttpAsm/bin/$conf
   export BENCH_TRUST_BUNDLE=\${BENCH_TRUST_BUNDLE:-/etc/ssl/certs/ca-certificates.crt}
   # and the path validation cases the committed chains (M3 step 6c: PathTests.WritesTheBenchmarksChains)
   export BENCH_PATH_DIR=\$r/tests/HttpAsm.Tests/data/path
+  # HTTPASM_BENCH_LIMBO=1: x509-limbo's suite as rows too (M3 step 6g; opt-in - a pass over its
+  # 9,807 cases takes seconds, ours about 3, OpenSSL's about 10), packed once per pin by
+  # benchmarks/bench/limbo.py (the system's python3: a python3 earlier on PATH may be a Windows
+  # one under WSL)
+  if [ '${HTTPASM_BENCH_LIMBO:-}' = 1 ]; then
+    py=/usr/bin/python3; [ -x \$py ] || py=python3
+    lt=\$r/tests/HttpAsm.Tests/data/limbo
+    if [ ! \$b/limbo.bin -nt \$t/limbo/limbo.json ] || [ ! \$b/limbo.bin -nt \$r/benchmarks/bench/limbo.py ] \
+      || [ ! \$b/limbo.bin -nt \$lt/deviations.tsv ] || [ ! \$b/limbo.bin -nt \$lt/openssl-3.5.9.tsv ]; then
+      \$py -I \$r/benchmarks/bench/limbo.py \$t/limbo/limbo.json \$lt/deviations.tsv \$lt/openssl-3.5.9.tsv \$b/limbo.bin || exit 1
+    fi
+    export BENCH_LIMBO=\$b/limbo.bin
+  fi
   # HTTPASM_BENCH_OPENSSL=3.5.9: the rivals' libssl and libcrypto from benchmarks/openssl.sh's build
   if [ '$bench_openssl' = 3.5.9 ]; then o=\$(bash \$r/benchmarks/openssl.sh) || exit 1; export LD_LIBRARY_PATH=\$o; fi
   $sde_setup

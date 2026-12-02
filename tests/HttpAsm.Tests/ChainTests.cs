@@ -714,6 +714,65 @@ public sealed unsafe class ChainTests
         Assert.Equal((0, "0 1", 1), Found(Pki.Build([leaf, root], leaf, ca)));
     }
 
+    /// <summary>
+    /// The end entity trusted as itself is the anchor's own certificate, whose signature begins the
+    /// path: it is not verified (RFC 9846 4.5.1.2 - certificates that are trust anchors are not
+    /// validated as part of the chain and may be signed with any algorithm; OpenSSL and Go never
+    /// check it). Found by the
+    /// system bundle's roots (6g): three of Ubuntu's are self-signed under SHA-1, which a
+    /// certificate of a path is refused for. The same self-signed certificate under ecdsa-with-SHA1
+    /// or under an algorithm no one knows (its signature's octets left as they were) is trusted as
+    /// itself all the same; a variant of it (the same name and key, other octets, SHA-1 too) is no
+    /// anchor of itself. Path validation's own rule underneath: a root a caller put above its path,
+    /// octet for octet the anchor's DER, is passed over by the signature check alone (the end
+    /// entity below still verified by its key), while the same root re-encoded under SHA-1 above
+    /// the original anchor is a certificate of the path like any: ALGORITHM, at its index.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9846-4.5.1.2-7#2")]
+    public void TakesTheAnchorsOwnCertificateUnverified()
+    {
+        Platform.RequireLinuxX64();
+        byte[] sha1 = Pki.Der(w =>
+        {
+            w.PushSequence();
+            w.WriteObjectIdentifier("1.2.840.10045.4.1");   // ecdsa-with-SHA1
+            w.PopSequence();
+        });
+        byte[] unknown = Pki.Der(w =>
+        {
+            w.PushSequence();
+            w.WriteObjectIdentifier("1.3.6.1.4.1.55555.9");   // no algorithm at all
+            w.PopSequence();
+        });
+        X509Extension[] leafExtensions =
+            [Pki.BasicConstraints(false), Pki.KeyUsage(X509KeyUsageFlags.DigitalSignature), Pki.ExtendedKeyUsage(ServerAuthOid)];
+        using Cert self = Pki.SelfSigned("CN=self.example", leafExtensions);
+        byte[] selfSha1 = Pki.WithAlgorithm(self.Der, sha1), selfUnknown = Pki.WithAlgorithm(self.Der, unknown);
+        Assert.Equal((0, "0", 1), Found(Pki.Build([selfSha1], [selfSha1], purpose: ServerAuth)));
+        Assert.Equal((0, "0", 1), Found(Pki.Build([selfUnknown], [selfUnknown], purpose: ServerAuth)));
+        // (its other checks stay: a day past its notAfter it is EXPIRED, as the unaltered one is)
+        long later = Pki.To.AddDays(1).ToUnixTimeSeconds();
+        Assert.Equal((-1, Expired, 0, 1), Full(Pki.Build([selfSha1], [selfSha1], time: later, purpose: ServerAuth)));
+        // the variant: same name and key, other octets - a loop through the store's anchor, no path
+        using Cert variant = Pki.SelfSigned("CN=self.example", leafExtensions, from: Pki.From.AddDays(1), key: self.Key);
+        Assert.Equal((-1, Untrusted, 0, 0), Full(Pki.Build([selfSha1], [Pki.WithAlgorithm(variant.Der, sha1)], purpose: ServerAuth)));
+
+        using Cert root = Pki.Root("CN=Root, O=Unverified Anchor");
+        using Cert leaf = root.IssueLeaf("CN=leaf");
+        byte[] rootSha1 = Pki.WithAlgorithm(root.Der, sha1);
+        Verdict above = Pki.Validate(rootSha1, [leaf.Der, rootSha1]);
+        Assert.True(above.Status == 0, $"the anchor's own DER above the path: {above}");
+        Verdict other = Pki.Validate(root.Der, [leaf.Der, rootSha1]);
+        Assert.Equal((-1, 3, 1), (other.Status, other.Error, other.Index));    // ALGORITHM: not the anchor's octets
+        // and below the top the anchor's DER is no exemption: under a CA of the root's own name (a
+        // key rollover, self-issued, so the names chain), the anchor's DER again - verified by the
+        // rollover's key, under SHA-1: ALGORITHM at the end entity
+        using Cert rollover = root.IssueCa("CN=Root, O=Unverified Anchor");
+        Verdict below = Pki.Validate(rootSha1, [rootSha1, rollover.Der]);
+        Assert.Equal((-1, 3, 0), (below.Status, below.Error, below.Index));
+    }
+
     // ---- extraneous certificates -------------------------------------------------------------------------
 
     /// <summary>

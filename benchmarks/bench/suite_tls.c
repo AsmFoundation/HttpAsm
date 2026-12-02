@@ -735,7 +735,7 @@ void bench_suite_tls(void)
        returns at once (which read as a rival millions of times faster) */
     for (size_t i = 0; i < sizeof handshake_configs / sizeof handshake_configs[0]; i++) {
         bench_case c = { "tls", "handshake", handshake_configs[i].label, NULL, 0, 0, (void *)&handshake_configs[i],
-                         bench_tls_handshake, BENCH_TIERS_BEST_V1, NULL, 0 };
+                         bench_tls_handshake, BENCH_TIERS_BEST_V1, NULL, 0, 0 };     /* (calls 0: the runner chooses) */
         if (rival && ossl_state_of(&c) != NULL) {
             c.rivals = handshake_rivals;
             c.rival_count = 1;
@@ -744,7 +744,7 @@ void bench_suite_tls(void)
     }
     for (size_t i = 0; i < sizeof record_configs / sizeof record_configs[0]; i++) {
         bench_case c = { "tls", "records", record_configs[i].label, NULL, 0, TLS_RECORD_OCTETS, (void *)&record_configs[i],
-                         bench_tls_records, BENCH_TIERS_BEST_V1, NULL, 0 };
+                         bench_tls_records, BENCH_TIERS_BEST_V1, NULL, 0, 0 };      /* (calls 0: the runner chooses) */
         if (rival && ossl_state_of(&c) != NULL) {
             c.rivals = record_rivals;
             c.rival_count = 1;

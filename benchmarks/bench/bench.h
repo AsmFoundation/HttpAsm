@@ -221,7 +221,13 @@ enum bench_tiers {
  *   state         what the suite prepared for the case (a decoder, a field array), its own;
  *   ours          HttpAsm's batch, run per build and tier (NULL: the rivals only);
  *   tiers         which tiers `ours` runs at;
- *   rivals        the rivals' batches on the same input (rival_count of them). */
+ *   rivals        the rivals' batches on the same input (rival_count of them);
+ *   calls         the batch, fixed (M3 step 6g): 0 lets the runner choose it - doubled from 16
+ *                 calls until a sample takes sample_us, each sample after a warm-up of a sixteenth
+ *                 of it - which is what every short routine wants; a case whose one call already
+ *                 lasts far longer than a sample (a pass over x509-limbo's suite: seconds) fixes it
+ *                 at 1, and its samples have no warm-up (a call of seconds puts its own code in
+ *                 place). Footgun: a fixed batch of a short routine times the clock's own cost. */
 typedef struct bench_case {
     const char *suite;
     const char *name;
@@ -234,6 +240,7 @@ typedef struct bench_case {
     enum bench_tiers tiers;
     const bench_rival *rivals;
     size_t rival_count;
+    long calls;
 } bench_case;
 
 /* bench_add: registers a case (copied); a suite calls it from its registration function.
@@ -417,6 +424,15 @@ void bench_chain_verify(const bench_build *b, const bench_case *c, long calls);
  * extensions, read once in the build's own slot (each call walks the subjectAltName), `calls` times
  * (suite_rivals.c). */
 void bench_identity_host(const bench_build *b, const bench_case *c, long calls);
+
+/* bench_x509_limbo (M3 step 6g): `calls` passes over a group of x509-limbo's cases (BENCH_LIMBO's
+ * file, benchmarks/bench/limbo.py's packing), each case judged as LimboTests judges it, in the
+ * engines' order - the end entity's name, then httpasm_chain_verify under HTTPASM_PATH_STRICT
+ * from the received DER to the case's trust store (made once per build, with every verdict
+ * checked against the gate's before any timing), then the end entity's keyUsage (suite_rivals.c).
+ * A build whose verdicts are not LimboTests' has no rows; the tree's own build aborts the run
+ * instead. */
+void bench_x509_limbo(const bench_build *b, const bench_case *c, long calls);
 
 /* bench_hkdf_expand: httpasm_hkdf_sha256_expand of the case's length (its data is the info),
  * from a fixed 32-octet PRK, `calls` times: TLS 1.3's key schedule is made of such calls

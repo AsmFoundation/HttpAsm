@@ -1,9 +1,11 @@
 ; =============================================================================
 ; tls/verify.asm - the engines' validation of the peer's chain (M3 step 6f): with a trust store in
-; a configuration, the engine judges the certificate_list the peer sends - a path to an anchor of
-; the store (asn1/chain.asm's httpasm_chain_verify, which validates each candidate path by
-; asn1/path.asm's RFC 5280 6.1) and, for a client, the path's end entity against the connection's
-; reference identity (asn1/identity.asm, RFC 9525) - and a chain that fails ends the handshake
+; a configuration, the engine judges the certificate_list the peer sends - for a client, first its
+; end entity against the connection's reference identity (asn1/identity.asm, RFC 9525: 6g put it
+; first, as OpenSSL's verify_chain checks the host before any signature and Go's Verify before it
+; builds a chain, so a chain for another name costs one certificate read, not a search), then a
+; path to an anchor of the store (asn1/chain.asm's httpasm_chain_verify, which validates each
+; candidate path by asn1/path.asm's RFC 5280 6.1) - and a chain that fails ends the handshake
 ; with the alert for its reason (RFC 9846 6.2). httpasm.h's "The engines' validation" is the
 ; contract; tls/client.asm and tls/server.asm call ha_tls_peer_validate where they keep a peer's
 ; Certificate, tls/config.asm sizes the room, client_init canonicalizes the reference.
@@ -25,6 +27,8 @@ default rel
 %include "httpasm_core.inc"
 %include "tls/engine.inc"
 
+extern httpasm_certificate_read             ; asn1/x509.asm (6g: the end entity, read for its name first)
+extern httpasm_certificate_extensions       ; asn1/x509ext.asm
 extern httpasm_chain_work                   ; asn1/chain.asm
 extern httpasm_chain_verify
 extern ha_chain_leaf
@@ -82,8 +86,10 @@ vp_alerts:
     db HTTPASM_TLS_ALERT_CERTIFICATE_UNKNOWN        ; 18 WORK
     db HTTPASM_TLS_ALERT_BAD_CERTIFICATE            ; 19 DUPLICATE
     db HTTPASM_TLS_ALERT_UNKNOWN_CA                 ; 20 UNTRUSTED
+    db HTTPASM_TLS_ALERT_BAD_CERTIFICATE            ; 21 PROFILE (6g, HTTPASM_PATH_STRICT: a rule of the
+                                                    ; profile broken - a certificate the CA got wrong)
 vp_alerts_end:
-    times -(vp_alerts_end - vp_alerts != HTTPASM_PATH_ERROR_UNTRUSTED + 1) db 0
+    times -(vp_alerts_end - vp_alerts != HTTPASM_PATH_ERROR_PROFILE + 1) db 0
 
 section .text
 
@@ -112,7 +118,9 @@ ha_tls_verify_room:
 ;   is HTTPASM_TLS_CHAIN_DEFAULT), 0 without a trust store, or -1 when the fields are apart: a
 ;   store without a clock (validity is judged at its time), a server's store without client
 ;   authentication's flags (no client certificate would ever be asked for), chain_max past
-;   HTTPASM_CHAIN_MAX, a verify_flags bit not one of httpasm_path_options' four, policies
+;   HTTPASM_CHAIN_MAX, a verify_flags bit not one of the five a configuration takes
+;   (httpasm_path_options' EXPLICIT_POLICY, INHIBIT_MAPPING, INHIBIT_ANY_POLICY, ANCHOR_AS_GIVEN
+;   and - 6g - STRICT; DEPTH asks a field no configuration has), policies
 ;   httpasm_chain_verify would refuse (a length without them, a pointer without a length, or
 ;   anything but OBJECT IDENTIFIERs: ha_chain_policies) - or, without a store, any of those
 ;   fields set: they would do nothing, and a caller who set them meant the engine to validate.
@@ -141,7 +149,7 @@ ha_tls_config_verify:
     test    dword [rbx + httpasm_tls13_server_config.flags], HTTPASM_TLS_CLIENT_AUTH_REQUEST | HTTPASM_TLS_CLIENT_AUTH_REQUIRE | HTTPASM_TLS_CLIENT_AUTH_POST
     jz      .refused                        ; a server that never asks for a client's chain
 .flags:
-    test    dword [rbx + httpasm_tls13_server_config.verify_flags], ~(HTTPASM_PATH_EXPLICIT_POLICY | HTTPASM_PATH_INHIBIT_MAPPING | HTTPASM_PATH_INHIBIT_ANY_POLICY | HTTPASM_PATH_ANCHOR_AS_GIVEN)
+    test    dword [rbx + httpasm_tls13_server_config.verify_flags], ~(HTTPASM_PATH_EXPLICIT_POLICY | HTTPASM_PATH_INHIBIT_MAPPING | HTTPASM_PATH_INHIBIT_ANY_POLICY | HTTPASM_PATH_ANCHOR_AS_GIVEN | HTTPASM_PATH_STRICT)
     jnz     .refused
     cmp     dword [rbx + httpasm_tls13_server_config.chain_max], HTTPASM_CHAIN_MAX
     ja      .refused
@@ -308,13 +316,20 @@ ha_tls_verify_init:
 ;   edited since, never passes the room it was given), internal_error for a clock that cannot be
 ;   read, or a store the connection has no room for (a configuration switched to or edited to
 ;   one: its init sized none). .verified is 0 until the chain is valid (each Certificate is
-;   judged anew: a post-handshake one replaces the handshake's). Clobbers the caller-saved
-;   registers; rbx kept.
-; Frame: the stack arguments of httpasm_chain_verify (work, work_size), httpasm_path_options.
+;   judged anew: a post-handshake one replaces the handshake's). (6g) A client judges the name
+;   first, on the list's first certificate - the end entity of every path the search could
+;   build - before a path is searched: a chain for another name is bad_certificate after one
+;   certificate's read, whatever else is wrong with it (a chain that also has no path to an
+;   anchor answered unknown_ca before); one whose first certificate does not read is
+;   bad_certificate, as the path's MALFORMED was. Clobbers the caller-saved registers; rbx kept.
+; Frame: the stack arguments of httpasm_chain_verify (work, work_size), httpasm_path_options,
+;   and (6g) the end entity read for its name.
 ; -----------------------------------------------------------------------------
 VP_ARGS         equ 0                       ; [0] the work room, [8] its octets
 VP_OPTIONS      equ 16                      ; httpasm_path_options (48)
-VP_FRAME        equ VP_OPTIONS + httpasm_path_options_size  ; (5 pushes + 64: aligned at the calls)
+VP_CERT         equ VP_OPTIONS + httpasm_path_options_size  ; (6g) httpasm_certificate
+VP_EXT          equ VP_CERT + ((httpasm_certificate_size + 15) & ~15)   ; its httpasm_x509_extensions
+VP_FRAME        equ (VP_EXT + httpasm_x509_extensions_size + 15) & ~15  ; (5 pushes + it: aligned at the calls)
     times -(VP_FRAME % 16 != 0) db 0
 
 global ha_tls_peer_validate:function hidden (ha_tls_peer_validate.end - ha_tls_peer_validate)
@@ -372,78 +387,25 @@ ha_tls_peer_validate:
     inc     ecx
     cmp     ecx, r14d
     jb      .entry
-    ; the options: the clock's time in seconds, the configuration's flags and policies, the
-    ; purpose the peer's role serves
-    call    ha_tls_now                      ; -> rax ms, 0 when there is no reading
-    test    rax, rax
-    jz      .internal
-    xor     edx, edx
-    mov     ecx, 1000
-    div     rcx
-    mov     [rsp + VP_OPTIONS + httpasm_path_options.time], rax
-    mov     eax, [r12 + httpasm_tls13_server_config.verify_flags]
-    mov     [rsp + VP_OPTIONS + httpasm_path_options.flags], eax
-    mov     eax, HTTPASM_EKU_CLIENT_AUTH    ; a server judges a client's chain
+    ; (6g) a server's chain: its end entity must name the server this client meant to reach -
+    ; judged first, on the list's first certificate (TLS 1.3's end entity, the first of every
+    ; path the search builds), before any path is searched or signature verified: OpenSSL's
+    ; verify_chain checks the host before the signatures, Go's Verify before it builds a chain
     test    dword [rbx + httpasm_tls13_connection.flags], TF_CLIENT
-    jz      .purpose
-    mov     eax, HTTPASM_EKU_SERVER_AUTH    ; a client, a server's
-.purpose:
-    mov     [rsp + VP_OPTIONS + httpasm_path_options.purpose], eax
-    mov     rax, [r12 + httpasm_tls13_server_config.policies]
-    mov     [rsp + VP_OPTIONS + httpasm_path_options.policies], rax
-    mov     rax, [r12 + httpasm_tls13_server_config.policies_length]
-    mov     [rsp + VP_OPTIONS + httpasm_path_options.policies_length], rax
-    xor     eax, eax
-    mov     [rsp + VP_OPTIONS + httpasm_path_options.reserved], rax
-    mov     [rsp + VP_OPTIONS + httpasm_path_options.reserved + 8], rax
-    ; the work room after the arrays, httpasm_chain_work(VS_MAX) octets
-    mov     edi, [r13 + VS_MAX]
-    call    httpasm_chain_work
-    mov     [rsp + VP_ARGS + 8], rax
+    jz      .options
+    lea     rdi, [rsp + VP_CERT]
+    mov     rsi, [r13 + VS_CERTS]           ; certificates[0]
     mov     eax, [r13 + VS_MAX]
-    shl     rax, 4
-    lea     r15, [r13 + VS_CERTS + rax]
-    mov     [rsp + VP_ARGS], r15
-    ; httpasm_chain_verify(result, store, certificates, lengths, count, options, work, size)
-    lea     rdi, [r13 + VS_RESULT]
-    mov     rsi, [r12 + httpasm_tls13_server_config.trust]
-    lea     rdx, [r13 + VS_CERTS]
-    mov     ecx, [r13 + VS_MAX]
-    lea     rcx, [rdx + rcx * 8]
-    mov     r8, r14
-    lea     r9, [rsp + VP_OPTIONS]
-    call    httpasm_chain_verify
+    mov     rdx, [r13 + VS_CERTS + rax * 8] ; lengths[0] (the lengths follow the VS_MAX pointers)
+    call    httpasm_certificate_read
     test    eax, eax
-    jz      .valid
-    cmp     eax, -1
-    jne     .internal                       ; (-2: never - the room and the arguments are this
-                                            ; file's own, the policies judged at init)
-    ; no valid path: the alert for its reason
-    mov     eax, [r13 + VS_RESULT + httpasm_chain_result.path + httpasm_path_result.error]
-    cmp     eax, HTTPASM_PATH_ERROR_UNTRUSTED
-    ja      .internal                       ; (an error this table does not know: never)
-    lea     rcx, [vp_alerts]
-    movzx   eax, byte [rcx + rax]
-    neg     eax
-    jmp     .out
-.valid:
-    ; the end entity's key must be one that may sign (RFC 9846 4.5.1.2: "the digitalSignature
-    ; bit MUST be set if the Key Usage extension is present" - TLS 1.3 authenticates by its
-    ; CertificateVerify): a keyUsage without it is a certificate for another purpose,
-    ; unsupported_certificate as an extKeyUsage without the role's (OpenSSL's ssl purpose
-    ; checks both, INVALID_PURPOSE)
-    mov     rdi, r15
-    call    ha_chain_leaf                   ; -> rax = the end entity's extensions, as read
-    mov     rdi, rax
-    test    dword [rdi + httpasm_x509_extensions.present], HTTPASM_EXT_KEY_USAGE
-    jz      .usage
-    test    dword [rdi + httpasm_x509_extensions.key_usage], 1  ; digitalSignature (bit 0)
-    mov     eax, -HTTPASM_TLS_ALERT_UNSUPPORTED_CERTIFICATE
-    jz      .out
-.usage:
-    ; a server's chain: its end entity must name the server this client meant to reach
-    test    dword [rbx + httpasm_tls13_connection.flags], TF_CLIENT
-    jz      .verified
+    jnz     .unread
+    lea     rdi, [rsp + VP_EXT]
+    lea     rsi, [rsp + VP_CERT]
+    call    httpasm_certificate_extensions
+    test    eax, eax
+    jnz     .unread
+    lea     rdi, [rsp + VP_EXT]
     test    dword [rbx + httpasm_tls13_connection.flags], TF_ECH_REJECTED
     jz      .reference
     ; ECH rejected (RFC 9849 6.1.7): the outer handshake authenticates the client-facing
@@ -469,10 +431,87 @@ ha_tls_peer_validate:
 .named:
     cmp     eax, 1
     mov     eax, -HTTPASM_TLS_ALERT_BAD_CERTIFICATE
-    jne     .out                            ; it names another service (or none)
+    jne     .out                            ; it names another service (or none: RFC 9525 6.6)
+.options:
+    ; the options: the clock's time in seconds, the configuration's flags and policies, the
+    ; purpose the peer's role serves
+    call    ha_tls_now                      ; -> rax ms, 0 when there is no reading
+    test    rax, rax
+    jz      .internal
+    xor     edx, edx
+    mov     ecx, 1000
+    div     rcx
+    mov     [rsp + VP_OPTIONS + httpasm_path_options.time], rax
+    mov     eax, [r12 + httpasm_tls13_server_config.verify_flags]
+    mov     [rsp + VP_OPTIONS + httpasm_path_options.flags], eax
+    mov     eax, HTTPASM_EKU_CLIENT_AUTH    ; a server judges a client's chain
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_CLIENT
+    jz      .purpose
+    mov     eax, HTTPASM_EKU_SERVER_AUTH    ; a client, a server's
+.purpose:
+    mov     [rsp + VP_OPTIONS + httpasm_path_options.purpose], eax
+    mov     rax, [r12 + httpasm_tls13_server_config.policies]
+    mov     [rsp + VP_OPTIONS + httpasm_path_options.policies], rax
+    mov     rax, [r12 + httpasm_tls13_server_config.policies_length]
+    mov     [rsp + VP_OPTIONS + httpasm_path_options.policies_length], rax
+    xor     eax, eax
+    mov     [rsp + VP_OPTIONS + httpasm_path_options.depth], rax    ; (depth and reserved0: no
+                                                                    ; HTTPASM_PATH_DEPTH here)
+    mov     [rsp + VP_OPTIONS + httpasm_path_options.reserved1], rax
+    times -(httpasm_path_options.reserved0 != httpasm_path_options.depth + 4) db 0
+    ; the work room after the arrays, httpasm_chain_work(VS_MAX) octets
+    mov     edi, [r13 + VS_MAX]
+    call    httpasm_chain_work
+    mov     [rsp + VP_ARGS + 8], rax
+    mov     eax, [r13 + VS_MAX]
+    shl     rax, 4
+    lea     r15, [r13 + VS_CERTS + rax]
+    mov     [rsp + VP_ARGS], r15
+    ; httpasm_chain_verify(result, store, certificates, lengths, count, options, work, size)
+    lea     rdi, [r13 + VS_RESULT]
+    mov     rsi, [r12 + httpasm_tls13_server_config.trust]
+    lea     rdx, [r13 + VS_CERTS]
+    mov     ecx, [r13 + VS_MAX]
+    lea     rcx, [rdx + rcx * 8]
+    mov     r8, r14
+    lea     r9, [rsp + VP_OPTIONS]
+    call    httpasm_chain_verify
+    test    eax, eax
+    jz      .valid
+    cmp     eax, -1
+    jne     .internal                       ; (-2: never - the room and the arguments are this
+                                            ; file's own, the policies judged at init)
+    ; no valid path: the alert for its reason
+    mov     eax, [r13 + VS_RESULT + httpasm_chain_result.path + httpasm_path_result.error]
+    cmp     eax, HTTPASM_PATH_ERROR_PROFILE
+    ja      .internal                       ; (an error this table does not know: never)
+    lea     rcx, [vp_alerts]
+    movzx   eax, byte [rcx + rax]
+    neg     eax
+    jmp     .out
+.valid:
+    ; the end entity's key must be one that may sign (RFC 9846 4.5.1.2: "the digitalSignature
+    ; bit MUST be set if the Key Usage extension is present" - TLS 1.3 authenticates by its
+    ; CertificateVerify): a keyUsage without it is a certificate for another purpose,
+    ; unsupported_certificate as an extKeyUsage without the role's (OpenSSL's ssl purpose
+    ; checks both, INVALID_PURPOSE)
+    mov     rdi, r15
+    call    ha_chain_leaf                   ; -> rax = the end entity's extensions, as read
+    mov     rdi, rax
+    test    dword [rdi + httpasm_x509_extensions.present], HTTPASM_EXT_KEY_USAGE
+    jz      .verified
+    test    dword [rdi + httpasm_x509_extensions.key_usage], 1  ; digitalSignature (bit 0)
+    mov     eax, -HTTPASM_TLS_ALERT_UNSUPPORTED_CERTIFICATE
+    jz      .out
+    ; (a client's name was judged before the search: .named)
 .verified:
     mov     byte [rbx + httpasm_tls13_connection.verified], 1
     xor     eax, eax
+    jmp     .out
+.unread:
+    ; (6g) the end entity does not read (or its extensions break the profile): no path could
+    ; hold it - bad_certificate, as the search's MALFORMED answers
+    mov     eax, -HTTPASM_TLS_ALERT_BAD_CERTIFICATE
     jmp     .out
 .internal:
     mov     eax, -HTTPASM_TLS_ALERT_INTERNAL_ERROR

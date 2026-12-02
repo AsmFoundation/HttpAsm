@@ -28,7 +28,8 @@
  *   --once CONTENDER    the child's side of --icount: runs CONTENDER's batch of --calls calls
  *                       once, on every selected case, between SSC marks 0x111 (start) and
  *                       0x222 (stop), untimed
- *   --calls N           the batch --once runs (default 10000)
+ *   --calls N           the batch --once runs (default 10000; --icount gives a case that fixes
+ *                       its batch, bench_case.calls, that batch instead)
  * Exit status: 0, 1 when a build cannot be loaded or a case cannot run, 2 on a usage error.
  *
  * The method, briefly (README.md says why): every contender of a case runs once per round, in
@@ -311,14 +312,17 @@ static int make_contenders(const bench_case *c, contender *out)
 }
 
 /* run_one: one sample of contender k on case c: its tier set (a build's), a warm-up of a
- * sixteenth of the batch (its code and branch history in place), then `calls` calls timed.
+ * sixteenth of the batch (its code and branch history in place) - none for a case that fixes
+ * its batch (bench_case.calls: a call of seconds warms its own code, and a warm-up call would
+ * double the run) - then `calls` calls timed.
  *   c  the case; k  the contender; calls  the batch (at least 1).
  * Returns the batch's time over its calls, in ns per call. */
 static double run_one(const bench_case *c, const contender *k, long calls)
 {
     if (k->build != NULL)
         k->build->api.httpasm_cpu_limit(k->cap);
-    k->run(k->build, c, calls / 16 > 0 ? calls / 16 : 1);
+    if (c->calls <= 0)
+        k->run(k->build, c, calls / 16 > 0 ? calls / 16 : 1);
     double t0 = now_ns();
     k->run(k->build, c, calls);
     return (now_ns() - t0) / (double)calls;
@@ -599,9 +603,11 @@ static int run_case(FILE *json, int first, const bench_case *c, size_t case_inde
     }
     /* The batch: doubled until the first contender's takes sample_us, so the clock's resolution
      * and the timing call's own cost are rounding errors, and many samples fit between the
-     * host's interruptions. Every contender then runs the same number of calls. */
-    long calls = 16;
-    for (;;) {
+     * host's interruptions. Every contender then runs the same number of calls. A case that
+     * fixes its batch (c->calls: a call of seconds, which 16 of would make each sample minutes
+     * long) skips the doubling - and its probe, which would time a whole batch for nothing. */
+    long calls = c->calls > 0 ? c->calls : 16;
+    while (c->calls <= 0) {
         double ns = run_one(c, &k[0], calls) * (double)calls;
         if (ns >= (double)opt.sample_ns || calls > (1L << 30))
             break;
@@ -745,9 +751,12 @@ static int icount_case(const bench_case *c)
     if (self_length <= 0)
         return -1;
     self[self_length] = 0;
-    snprintf(calls, sizeof calls, "%ld", opt.once_calls);
+    /* a case that fixes its batch (bench_case.calls: a call of seconds) is counted over that
+       batch, not --calls' (10,000 passes under SDE would run for days) */
+    long batch = c->calls > 0 ? c->calls : opt.once_calls;
+    snprintf(calls, sizeof calls, "%ld", batch);
     snprintf(model, sizeof model, "-%s", opt.sde_cpu);
-    printf("\n%s  (SDE %s, %ld calls, instructions counted between the marks)\n", id, model, opt.once_calls);
+    printf("\n%s  (SDE %s, %ld calls, instructions counted between the marks)\n", id, model, batch);
     printf("  %-24s %14s %12s  %s\n", "contender", "instr/call", "instr/octet", "instruction classes, most frequent first");
     for (int i = 0; i < n; i++) {
         if (k[i].control_of >= 0)
@@ -796,7 +805,7 @@ static int icount_case(const bench_case *c)
             return -1;
         }
         unlink(mix);
-        double per_call = (double)total / (double)opt.once_calls;
+        double per_call = (double)total / (double)batch;
         char per_octet[24] = "-";
         if (c->octets > 0)
             snprintf(per_octet, sizeof per_octet, "%.3f", per_call / (double)c->octets);

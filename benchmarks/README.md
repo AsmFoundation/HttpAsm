@@ -34,7 +34,10 @@ round, in one process pinned to one CPU, in a new random order each round. Four 
   lines and checks almost nothing else; llhttp checks the grammar; HttpAsm also applies RFC
   9112's semantics (target and Host grammar, field names and values, every framing rule,
   known-field ids). The cryptography's cases race OpenSSL's libcrypto the same way - each AEAD
-  sealed and, since M2 step 6g, opened.
+  sealed and, since M2 step 6g, opened. Since M3 step 6g, `x509_limbo`: x509-limbo's 9,807 cases
+  judged by both libraries, a call a pass over a group of them - opt-in (`HTTPASM_BENCH_LIMBO=1`:
+  a pass takes seconds, ours about 3 and OpenSSL's about 10, and bench.sh packs the suite with
+  `bench/limbo.py` first).
 - **`tls`** (M2 step 6g): whole TLS 1.3 handshakes (X25519 or X25519MLKEM768 with an ECDSA
   P-256 key, X25519 with RSA-2048, a resumption, and since M3 step 6f a P-256 leaf sent with
   its CA under a P-384 root, as received and validated by both clients for its name) and 64 KiB
@@ -58,6 +61,7 @@ benchmarks/bench.sh --list                          # the cases, as "suite/name/
 benchmarks/bench.sh ab HEAD~1 --suite parsers       # a change against the commit before it
 benchmarks/bench.sh icount --filter 'parsers/*'    # exact instructions per call (Intel SDE)
 benchmarks/bench.sh mca field_value_scan            # llvm-mca on each version's loops
+HTTPASM_BENCH_LIMBO=1 benchmarks/bench.sh --filter 'rivals/x509_limbo/*'   # x509-limbo's suite (opt-in)
 ```
 
 The options: `--suite`, `--filter` (a glob over "suite/name/input"), `--rounds`, `--sample-us`,
@@ -233,6 +237,45 @@ LIB_B=/path/to/before ROUNDS=5 benchmarks/tls.sh 10   # the A/B: the tree agains
 ```
 
 ## Results
+
+**2026-12-02: x509-limbo (M3 step 6g).** `rivals/x509_limbo/*` (new, opt-in:
+`HTTPASM_BENCH_LIMBO=1`): x509-limbo's pinned suite judged by both libraries, one call a pass
+over a group of its cases - each case's trust store made once (as a client's is), the received
+certificates read from their DER on every call. Ours, in the engines' order: the end entity's
+name (`httpasm_identity_host`), then `httpasm_chain_verify` under HTTPASM_PATH_STRICT (and
+HTTPASM_PATH_DEPTH for max_chain_depth), then its keyUsage - LimboTests' judgment, every
+verdict checked against the gate's before any timing (the tree's build aborts otherwise).
+OpenSSL: `X509_verify_cert` with X509_V_FLAG_X509_STRICT and X509_V_FLAG_PARTIAL_CHAIN, the
+time, the purpose, the host, address or mailbox and the depth set as `tests/limbo/openssl.py`'s
+`openssl verify` sets them, without the CRL cases' CRLs (3.5.9 then gives its recorded verdict on
+all but those 13 cases). 21 rounds, one call a sample (`bench_case.calls`, below); the 3.5.9 and
+3.0.13 rows are two runs.
+
+| Cases | ours (best) | v1 | OpenSSL 3.5.9 | OpenSSL 3.0.13 | paired |
+|---|---:|---:|---:|---:|---|
+| every case (9,807) | 701 ms | 756 ms | 2,407 ms | 7,685 ms | 3.4x 3.5.9, 10.7x 3.0.13 |
+| BetterTLS's path building (81) | 16.0 ms | 17.1 ms | 49.6 ms | 180 ms | 3.0x, 11.8x |
+| the pathological cases (11) | 1.65 ms | 2.32 ms | 26.4 ms | 76.3 ms | 15x, 43x |
+| RFC 5280's, the Web PKI's, CRLs' and the rest (224) | 17.6 ms | 20.7 ms | 48.9 ms | 88.7 ms | 2.8x, 5.1x |
+
+The first run of these rows found two leads, which 6g followed before the run above. Every case
+took 2,203 ms - only 1.12x OpenSSL 3.5.9 - and the pathological ones 62.8 ms, OpenSSL 3.5.9
+2.3 times faster at 26.4 ms. Timed alone, nc-dos-1 and nc-dos-2 took 28.8 ms each: the bound's
+million name comparisons spent before WORK, where OpenSSL's NAME_CONSTRAINTS_check refuses after
+counting names times constraints (its 1.3 and 4.1 ms are the parse); path validation now charges
+the walk the same way before it runs (`asn1/path.asm`, pv_name_count), which also bounds the walk
+itself - each name reads every subtree of its lists, compared or not, which 6c's count of
+comparisons never did. And OpenSSL's verify_chain judges the host before any signature (Go's
+Verify before it builds a chain): it refuses 5,835 of limbo's 9,807 cases on the name alone,
+where the library verified three P-256 signatures for each before its name check failed; the
+engines now judge the name first (`tls/verify.asm`). On every other pathological case the library was already 7 to
+1,000 times faster (OpenSSL's pathological chains: 2.2 to 6.7 ms each, ours LENGTH at once).
+
+The framework gained a fixed batch: `bench_case.calls`, 1 for these rows. A pass takes seconds,
+and the runner's batch, doubled from 16 calls until a sample lasts sample_us, made each sample 16
+passes - the first run of these rows took 35 minutes. A case that fixes its batch has no
+calibration probe and no warm-up (a call of seconds warms its own code), and `icount` counts that
+batch instead of `--calls`.
 
 **2026-12-02: the engines validating (M3 step 6f).** `tls/handshake/X25519, ECDSA P-256 chain` and
 `..., validated` (new): one full TLS 1.3 handshake in memory, both of a library's engines in one

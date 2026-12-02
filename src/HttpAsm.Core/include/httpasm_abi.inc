@@ -1205,6 +1205,8 @@ HTTPASM_PATH_EXPLICIT_POLICY        equ 1       ; httpasm_path_options.flags
 HTTPASM_PATH_INHIBIT_MAPPING        equ 2
 HTTPASM_PATH_INHIBIT_ANY_POLICY     equ 4
 HTTPASM_PATH_ANCHOR_AS_GIVEN        equ 8
+HTTPASM_PATH_STRICT                 equ 16      ; (6g) RFC 5280's profile: HTTPASM_PATH_ERROR_PROFILE
+HTTPASM_PATH_DEPTH                  equ 32      ; (6g) options.depth bounds the intermediates
 
 HTTPASM_PATH_ERROR_NONE             equ 0       ; httpasm_path_result.error
 HTTPASM_PATH_ERROR_MALFORMED        equ 1
@@ -1235,7 +1237,9 @@ struc httpasm_path_options
     .purpose:           resd 1      ; an HTTPASM_EKU_* bit, or 0
     .policies:          resq 1      ; user-initial-policy-set: OIDs' whole DER; NULL: any-policy
     .policies_length:   resq 1
-    .reserved:          resq 2
+    .depth:             resd 1      ; (6g) with HTTPASM_PATH_DEPTH: the most intermediates
+    .reserved0:         resd 1
+    .reserved1:         resq 1
 endstruc
 
 struc httpasm_path_policy
@@ -1261,6 +1265,7 @@ HTTPASM_CHAIN_MAX                   equ 64      ; certificates received (a path 
 HTTPASM_CHAIN_SIGNATURES            equ 128     ; the certificates of the paths validated, in all
 HTTPASM_CHAIN_STEPS                 equ 1024    ; received certificates taken into paths
 HTTPASM_PATH_ERROR_UNTRUSTED        equ 20      ; no path reaches an anchor of the store
+HTTPASM_PATH_ERROR_PROFILE          equ 21      ; (6g, HTTPASM_PATH_STRICT) RFC 5280's profile broken
 HTTPASM_TLS_CHAIN_DEFAULT           equ 16      ; (6f) a TLS configuration's chain_max when 0: the
                                                 ; certificates a peer's list may hold to be validated
 
@@ -1741,7 +1746,7 @@ struc httpasm_tls13_server_config
                                     ; 0: HTTPASM_TLS_CHAIN_DEFAULT); the validation's room is
                                     ; sized by it
     .verify_flags:      resd 1      ; in: HTTPASM_PATH_EXPLICIT_POLICY, _INHIBIT_MAPPING,
-                                    ; _INHIBIT_ANY_POLICY, _ANCHOR_AS_GIVEN
+                                    ; _INHIBIT_ANY_POLICY, _ANCHOR_AS_GIVEN, (6g) _STRICT
     .policies:          resq 1      ; in: the user-initial-policy-set (OBJECT IDENTIFIERs' DER), or 0
     .policies_length:   resq 1      ; in: its octets
 endstruc

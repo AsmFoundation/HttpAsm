@@ -12,7 +12,8 @@
  * the end entity first, at most HTTPASM_CHAIN_MAX. The options octet is path.c's: bits 0-3
  * HTTPASM_PATH_*'s four flags; bits 4-5 the purpose (none, serverAuth, clientAuth, codeSigning);
  * bit 6 a user-initial-policy-set of 1.3.6.1.4.1.55555.10.1 and .2; bit 7 the time a year later.
- * (ChainTests.WritesTheFuzzersSeeds writes the seeds.)
+ * And (M3 6g) path.c's from the input's fuzz hash: HTTPASM_PATH_STRICT, HTTPASM_PATH_DEPTH with a
+ * depth of 0 to 3. (ChainTests.WritesTheFuzzersSeeds writes the seeds.)
  *
  * For every input, at every CPU tier (fuzz.h), it requires:
  *   - an answer of 0 or -1 (the room is httpasm_chain_work's, the arguments well-formed);
@@ -21,10 +22,11 @@
  *     validations; a policy set inside the certificates or the user's set; and that path valid
  *     again when httpasm_path_validate is asked about it directly (the anchor as given when it is
  *     the end entity's own DER);
- *   - on -1: an error of 1 to 20 but DUPLICATE (no path is built with a certificate twice), and
- *     LENGTH only for a list of more than HTTPASM_PATH_MAX (a path cut there; index -1 - the count
- *     itself is 1 to HTTPASM_CHAIN_MAX); an index from -1 to the count; no anchor, no order, no
- *     length; at most HTTPASM_CHAIN_SIGNATURES validations;
+ *   - on -1: an error of 1 to 21 but DUPLICATE (no path is built with a certificate twice) -
+ *     PROFILE under STRICT alone - and LENGTH only for a list of more than HTTPASM_PATH_MAX (a path
+ *     cut there) or under DEPTH (a path past it), index -1 - the count itself is 1 to
+ *     HTTPASM_CHAIN_MAX; an index from -1 to the count; no anchor, no order, no length; at most
+ *     HTTPASM_CHAIN_SIGNATURES validations;
  *   - every tier's answer the same (status, error, index, validations, the path and its anchor);
  *   - the list's order irrelevant to whether a path exists: with the certificates after the
  *     first reversed, a search that found a path finds one (or stops at a bound: WORK), and one
@@ -170,9 +172,13 @@ static int search(answer *a, const httpasm_trust_store *store, const uint8_t *co
                                             sizeof path_room);
         FUZZ_CHECK(status2 == 0, "the path found does not validate: error %d index %d", direct.error, direct.index);
     } else {
-        /* LENGTH only for a list that can make a path past HTTPASM_PATH_MAX (a cut), for the path */
-        FUZZ_CHECK(result.path.error >= 1 && result.path.error <= 20 && result.path.error != HTTPASM_PATH_ERROR_DUPLICATE
-                       && (result.path.error != HTTPASM_PATH_ERROR_LENGTH || (count > HTTPASM_PATH_MAX && result.path.index == -1)),
+        /* LENGTH only for a list that can make a path past HTTPASM_PATH_MAX (a cut), or (6g) a
+           path past the depth asked - the path's, index -1; PROFILE only under STRICT */
+        FUZZ_CHECK(result.path.error >= 1 && result.path.error <= HTTPASM_PATH_ERROR_PROFILE
+                       && result.path.error != HTTPASM_PATH_ERROR_DUPLICATE
+                       && (result.path.error != HTTPASM_PATH_ERROR_PROFILE || (options->flags & HTTPASM_PATH_STRICT))
+                       && (result.path.error != HTTPASM_PATH_ERROR_LENGTH
+                           || ((count > HTTPASM_PATH_MAX || (options->flags & HTTPASM_PATH_DEPTH)) && result.path.index == -1)),
                    "error %d index %d of %zu", result.path.error, result.path.index, count);
         FUZZ_CHECK(result.path.index >= -1 && result.path.index <= (int)count, "index %d of %zu", result.path.index, count);
         FUZZ_CHECK(result.anchor == NULL && result.order == NULL && result.length == 0, "a refusal with a path");
@@ -225,6 +231,15 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t n)
     if (options_octet & 0x40) {
         options.policies = user_policies;
         options.policies_length = sizeof user_policies;
+    }
+    /* (M3 6g) path.c's choice from the input's hash: HTTPASM_PATH_STRICT (bit 0), and
+       HTTPASM_PATH_DEPTH with a depth of 0 to 3 (bits 1-3) */
+    uint64_t h = fuzz_hash(data, n);
+    if (h & 1)
+        options.flags |= HTTPASM_PATH_STRICT;
+    if (h & 2) {
+        options.flags |= HTTPASM_PATH_DEPTH;
+        options.depth = (uint32_t)(h >> 2) & 3;
     }
 
     for (size_t tier = 0; tier < FUZZ_TIERS; tier++) {

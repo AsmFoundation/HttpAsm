@@ -5574,6 +5574,405 @@ static void id_add(void)
             openssl ? id_rivals : NULL, openssl ? 1 : 0);
 }
 
+/* ---- x509-limbo (M3 step 6g): the pinned suite's 9,807 cases, each judged as LimboTests judges
+ * it - benchmarks/bench/limbo.py packs them into the file BENCH_LIMBO names (bench.sh makes it
+ * when HTTPASM_BENCH_LIMBO=1: these cases are opt-in, a pass over the suite taking seconds) - one
+ * call a pass over a group of cases, the batch fixed at one call (bench_case.calls: the runner's
+ * 16-call floor made a sample 16 passes, minutes), a row per group (every case, BetterTLS's path
+ * building suite, the pathological cases built to exhaust a validator, and the rest; BetterTLS's
+ * name constraint cases are nearly all of "every case"), every case's trust store made once
+ * beforehand, as a client's store is made once, and
+ * the received certificates read from their DER on every call, as a handshake reads them. Ours,
+ * in the engines' order (6g): the end entity's name first (httpasm_identity_host: a DNS-ID or an
+ * IP-ID by the name's form), then httpasm_chain_verify under HTTPASM_PATH_STRICT (and
+ * HTTPASM_PATH_DEPTH with the case's max_chain_depth) at the case's time for its purpose, then
+ * the end entity's keyUsage against the usages the case asks - as OpenSSL's verify_chain checks
+ * the host before any signature. OpenSSL: the received certificates decoded (d2i_X509), an
+ * X509_STORE_CTX over the case's X509_STORE with X509_V_FLAG_X509_STRICT |
+ * X509_V_FLAG_PARTIAL_CHAIN, the time, the purpose, the
+ * host, address or mailbox and the depth, X509_verify_cert, everything freed - as
+ * tests/limbo/openssl.py's `openssl verify` runs each case, but without its CRLs (the library
+ * consults none before M3 step 7). Before anything is timed, each side's verdict on every case is
+ * checked: the tree's build must give LimboTests' verdicts (an abort otherwise: its rows would time
+ * something else than the gate validates), another build that does not (an older one, or one that
+ * refuses the options) has no rows; OpenSSL's differences from its recorded verdicts - the CRL
+ * cases, which its file judged with their CRLs - are counted on stderr. */
+
+enum { LB_GROUPS = 4, LB_FAMILIES = 4 };
+
+/* One case as limbo.py packed it: pointers into the file's bytes, which stay loaded. */
+typedef struct {
+    const char *id;
+    size_t id_length;
+    uint8_t family, client, has_depth, ours, theirs, kind; /* kind: 0 none, 1 DNS, 2 IP, 3 RFC822 */
+    uint32_t depth, our_purpose, their_purpose, usage;  /* usage bit 31: a usage no bit names */
+    int64_t time;
+    const uint8_t *peer;                                /* NUL-terminated (not counted) */
+    size_t peer_length;
+    size_t trusted, received;                           /* how many of each */
+    const uint8_t **der;                                /* the trusted certificates, then the received list */
+    size_t *length;
+    void *store;                                        /* OpenSSL's X509_STORE of the trusted ones */
+} lb_case;
+
+/* One row: the families it covers (bit f: limbo.py's family f) and its label with its count. */
+typedef struct {
+    const char *name;
+    unsigned families;
+    char label[96];
+    size_t count;
+} lb_group;
+
+/* A build's state (bench_state's memory): every case's trust store, made by that build, and a
+ * work room for the longest list. */
+typedef struct {
+    httpasm_trust_store *stores;
+    size_t room;
+    uint8_t *work;
+} lb_state;
+
+static lb_case *lb_cases;
+static size_t lb_count, lb_most;                        /* the cases; the longest received list */
+static lb_group lb_groups[LB_GROUPS] = {
+    /* (no row of BetterTLS's name constraint cases alone: 9,491 of the 9,807 and nearly all of
+       the time, they would double the run to say what "every case" says) */
+    { "every case", 0xF, "", 0 },
+    { "BetterTLS's path building cases", 1u << 1, "", 0 },
+    { "the pathological cases (resource exhaustion)", 1u << 2, "", 0 },
+    { "RFC 5280's, the Web PKI's, CRLs' and the rest", 1u << 3, "", 0 },
+};
+
+typedef void (*openssl_ctx_set_flags_fn)(void *ctx, unsigned long flags);
+typedef void (*openssl_ctx_set_depth_fn)(void *ctx, int depth);
+typedef void *(*openssl_ctx_param_fn)(void *ctx);
+typedef int (*openssl_param_set1_host_fn)(void *param, const char *name, size_t length);
+typedef int (*openssl_param_set1_ip_asc_fn)(void *param, const char *address);
+typedef void (*openssl_sk_pop_free_fn)(void *sk, void (*free_one)(void *));
+static openssl_ctx_set_flags_fn openssl_lb_set_flags;
+static openssl_ctx_set_depth_fn openssl_lb_set_depth;
+static openssl_ctx_param_fn openssl_lb_param;
+static openssl_param_set1_host_fn openssl_lb_host, openssl_lb_email;    /* (set1_email has set1_host's shape) */
+static openssl_param_set1_ip_asc_fn openssl_lb_ip;
+static openssl_sk_pop_free_fn openssl_lb_pop_free;
+
+/* lb_ours: one case through a build, as LimboTests' Run judges it - in the engines' order (6g):
+ * the end entity's name first (a client judges it before any search), then the path, then the end
+ * entity's usages. Returns 1 when the chain is taken, else 0. */
+static int lb_ours(const bench_build *b, const httpasm_trust_store *store, const lb_case *k, uint8_t *work, size_t room)
+{
+    httpasm_certificate certificate;
+    httpasm_x509_extensions extensions;
+    int read = b->api.httpasm_certificate_read(&certificate, k->der[k->trusted], k->length[k->trusted]) == 0
+        && b->api.httpasm_certificate_extensions(&extensions, &certificate) == 0;
+    if (k->kind == 1 || k->kind == 2) {             /* (an RFC822 name: TLS never asks one) */
+        if (!read || b->api.httpasm_identity_host(&extensions, k->peer, k->peer_length) != 1)
+            return 0;
+    }
+    httpasm_path_options options;
+    memset(&options, 0, sizeof options);
+    options.time = k->time;
+    options.purpose = k->our_purpose;
+    options.flags = HTTPASM_PATH_STRICT | (k->has_depth ? HTTPASM_PATH_DEPTH : 0);
+    options.depth = k->depth;
+    httpasm_chain_result result;
+    if (b->api.httpasm_chain_verify(&result, store, k->der + k->trusted, k->length + k->trusted, k->received, &options, work, room) != 0)
+        return 0;
+    /* each usage asked: allowed by keyUsage when the end entity has one (LimboTests' rule); the
+       end entity read, as it must have for a path to hold it */
+    if (!read || (k->usage >> 31) != 0 || (k->usage != 0 && extensions.key_usage != 0 && (extensions.key_usage & k->usage) != k->usage))
+        return 0;
+    return 1;
+}
+
+/* lb_theirs: one case through OpenSSL, as tests/limbo/openssl.py's verify judges it (no CRLs).
+ * Returns 1 when X509_verify_cert takes the chain. */
+static int lb_theirs(const lb_case *k)
+{
+    const unsigned char *p = k->der[k->trusted];
+    void *leaf = openssl_pv_d2i(NULL, &p, (long)k->length[k->trusted]);
+    void *untrusted = openssl_pv_sk_new();
+    for (size_t i = 1; i < k->received; i++) {
+        const unsigned char *q = k->der[k->trusted + i];
+        void *x = openssl_pv_d2i(NULL, &q, (long)k->length[k->trusted + i]);
+        if (x != NULL)
+            openssl_pv_sk_push(untrusted, x);           /* (one that does not decode: passed over) */
+    }
+    int taken = 0;
+    if (leaf != NULL) {
+        void *ctx = openssl_pv_ctx_new();
+        openssl_pv_ctx_init(ctx, k->store, leaf, untrusted);
+        openssl_lb_set_flags(ctx, 0x20 | 0x80000);      /* X509_V_FLAG_X509_STRICT | X509_V_FLAG_PARTIAL_CHAIN */
+        openssl_pv_set_time(ctx, 0, k->time);
+        openssl_pv_set_purpose(ctx, (int)k->their_purpose);
+        void *param = openssl_lb_param(ctx);
+        if (k->kind == 1)
+            openssl_lb_host(param, (const char *)k->peer, k->peer_length);
+        else if (k->kind == 2)
+            openssl_lb_ip(param, (const char *)k->peer);
+        else if (k->kind == 3)
+            openssl_lb_email(param, (const char *)k->peer, k->peer_length);
+        if (k->has_depth)
+            openssl_lb_set_depth(ctx, (int)k->depth);
+        taken = openssl_pv_verify(ctx) == 1;
+        openssl_pv_ctx_free(ctx);
+        openssl_pv_x509_free(leaf);
+    }
+    openssl_lb_pop_free(untrusted, openssl_pv_x509_free);
+    return taken;
+}
+
+/* lb_init: bench_state's init for a build - every case's trust store made by it (an anchor it
+ * refuses left out, as LimboTests leaves it out), the work room, and every verdict checked against
+ * LimboTests'. Returns 0, or 1 when the build cannot run the cases: memory, or verdicts that are
+ * not the gate's - an abort for the tree's own build, whose rows must time what the gate holds. */
+static int lb_init(const bench_build *b, void *memory, size_t size)
+{
+    (void)size;
+    lb_state *s = (lb_state *)memory;
+    s->stores = calloc(lb_count, sizeof *s->stores);
+    s->room = b->api.httpasm_chain_work(lb_most < HTTPASM_CHAIN_MAX ? lb_most : HTTPASM_CHAIN_MAX);
+    s->work = malloc(s->room);
+    if (s->stores == NULL || s->work == NULL)
+        return 1;
+    for (size_t i = 0; i < lb_count; i++) {
+        const lb_case *k = &lb_cases[i];
+        size_t octets = 0;
+        for (size_t t = 0; t < k->trusted; t++)
+            octets += k->length[t];
+        size_t capacity = b->api.httpasm_trust_store_room(k->trusted ? k->trusted : 1, octets ? octets : 1);
+        void *room = malloc(capacity);              /* (kept for the run: the store lives in it) */
+        if (room == NULL || b->api.httpasm_trust_store_init(&s->stores[i], room, capacity) != 0)
+            return 1;
+        for (size_t t = 0; t < k->trusted; t++)
+            (void)b->api.httpasm_trust_store_add(&s->stores[i], k->der[t], k->length[t]);
+    }
+    size_t differ = 0;
+    for (size_t i = 0; i < lb_count; i++) {
+        if (lb_ours(b, &s->stores[i], &lb_cases[i], s->work, s->room) != lb_cases[i].ours) {
+            if (differ++ < 5)
+                fprintf(stderr, "bench: rivals: x509-limbo: build %s answers %s otherwise than LimboTests\n", b->name, lb_cases[i].id);
+        }
+    }
+    if (differ != 0) {
+        fprintf(stderr, "bench: rivals: x509-limbo: build %s gives %zu verdicts that are not LimboTests'\n", b->name, differ);
+        if (b == bench_first_build())
+            abort();                                    /* the tree's rows would time something else */
+        return 1;                                       /* an older build: no rows */
+    }
+    return 0;
+}
+
+/* bench_x509_limbo: see bench.h. The state (every store, the room) is made per build by the probe
+ * call make_contenders makes before any timing. */
+void bench_x509_limbo(const bench_build *b, const bench_case *c, long calls)
+{
+    const lb_group *g = (const lb_group *)(const void *)c->data;
+    lb_state *s = (lb_state *)bench_state(b, &lb_cases, sizeof(lb_state), lb_init);
+    if (s == NULL)
+        return;                                         /* this build cannot run the cases */
+    size_t taken = 0;
+    for (long call = 0; call < calls; call++)
+        for (size_t i = 0; i < lb_count; i++)
+            if ((g->families >> lb_cases[i].family) & 1u)
+                taken += (size_t)lb_ours(b, &s->stores[i], &lb_cases[i], s->work, s->room);
+    bench_sink = taken;
+}
+
+/* openssl_x509_limbo: the group's cases through X509_verify_cert, `calls` passes. */
+static void openssl_x509_limbo(const bench_build *b, const bench_case *c, long calls)
+{
+    (void)b;
+    const lb_group *g = (const lb_group *)(const void *)c->data;
+    size_t taken = 0;
+    for (long call = 0; call < calls; call++)
+        for (size_t i = 0; i < lb_count; i++)
+            if ((g->families >> lb_cases[i].family) & 1u)
+                taken += (size_t)lb_theirs(&lb_cases[i]);
+    bench_sink = taken;
+}
+
+static bench_rival lb_rivals[] = { { openssl_name, openssl_x509_limbo } };
+
+/* lb_load: limbo.py's file into lb_cases (the file's bytes kept: the cases point into them).
+ * Returns 0, or -1 when it does not read as that format (said on stderr). */
+static int lb_load(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    if (f == NULL) {
+        fprintf(stderr, "bench: rivals: x509-limbo: %s does not open\n", path);
+        return -1;
+    }
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    uint8_t *bytes = size > 12 ? malloc((size_t)size) : NULL;
+    int ok = bytes != NULL && fread(bytes, 1, (size_t)size, f) == (size_t)size;
+    fclose(f);
+    if (!ok || memcmp(bytes, "HALB", 4) != 0) {
+        fprintf(stderr, "bench: rivals: x509-limbo: %s is not limbo.py's file\n", path);
+        return -1;
+    }
+    const uint8_t *at = bytes + 4, *end = bytes + size;
+    /* the readers: each checks the octets are there (a short file is refused, never read past) */
+#define LB_NEED(n) do { if ((size_t)(end - at) < (size_t)(n)) goto short_file; } while (0)
+#define LB_U16(v) do { LB_NEED(2); uint16_t t_; memcpy(&t_, at, 2); (v) = t_; at += 2; } while (0)
+#define LB_U32(v) do { LB_NEED(4); uint32_t t_; memcpy(&t_, at, 4); (v) = t_; at += 4; } while (0)
+    uint32_t version, count;
+    LB_U32(version);
+    LB_U32(count);
+    if (version != 1 || count == 0)
+        goto short_file;
+    lb_cases = calloc(count, sizeof *lb_cases);
+    if (lb_cases == NULL)
+        goto short_file;
+    for (uint32_t i = 0; i < count; i++) {
+        lb_case *k = &lb_cases[i];
+        size_t n;
+        LB_U16(n);
+        LB_NEED(n);
+        k->id = (const char *)at;
+        k->id_length = n;
+        at += n;
+        LB_NEED(8);
+        k->family = at[0], k->client = at[1], k->has_depth = at[2], k->ours = at[3], k->theirs = at[4], k->kind = at[5];
+        at += 8;
+        LB_U32(k->depth);
+        LB_U32(k->our_purpose);
+        LB_U32(k->their_purpose);
+        LB_U32(k->usage);
+        LB_NEED(8);
+        memcpy(&k->time, at, 8);
+        at += 8;
+        LB_U16(n);
+        LB_NEED(n + 1);
+        k->peer = at;
+        k->peer_length = n;
+        at += n + 1;
+        if (k->family >= LB_FAMILIES)
+            goto short_file;
+        size_t trusted, received;
+        LB_U16(trusted);
+        const uint8_t *trusted_at = at;
+        for (size_t t = 0; t < trusted; t++) {          /* (a first walk: the count of both lists) */
+            uint32_t length;
+            LB_U32(length);
+            LB_NEED(length);
+            at += length;
+        }
+        LB_U16(received);
+        if (received == 0)
+            goto short_file;
+        k->trusted = trusted, k->received = received;
+        k->der = malloc((trusted + received) * sizeof *k->der);
+        k->length = malloc((trusted + received) * sizeof *k->length);
+        if (k->der == NULL || k->length == NULL)
+            goto short_file;
+        const uint8_t *walk = trusted_at;
+        for (size_t t = 0; t < trusted; t++) {
+            uint32_t length;
+            memcpy(&length, walk, 4);
+            k->der[t] = walk + 4, k->length[t] = length;
+            walk += 4 + length;
+        }
+        for (size_t r = 0; r < received; r++) {
+            uint32_t length;
+            LB_U32(length);
+            LB_NEED(length);
+            k->der[trusted + r] = at, k->length[trusted + r] = length;
+            at += length;
+        }
+        if (received > lb_most)
+            lb_most = received;
+    }
+#undef LB_U32
+#undef LB_U16
+#undef LB_NEED
+    lb_count = count;
+    return 0;
+short_file:
+    fprintf(stderr, "bench: rivals: x509-limbo: %s ends early or holds a value out of its range\n", path);
+    return -1;
+}
+
+/* lb_add: the x509-limbo cases, when BENCH_LIMBO names limbo.py's file - OpenSSL beside each row when
+ * its verify functions load (its stores made here, once, and its verdicts compared with the ones
+ * its file recorded). */
+static void lb_add(void)
+{
+    const char *path = getenv("BENCH_LIMBO");
+    if (path == NULL || lb_load(path) != 0)
+        return;
+    void *crypto = openssl_load_sha1() == 0 ? dlopen("libcrypto.so.3", RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD) : NULL;
+    int openssl = 0;
+    if (crypto != NULL) {
+        openssl_pv_d2i = (openssl_d2i_x509_fn)dlsym(crypto, "d2i_X509");
+        openssl_pv_sk_new = (openssl_sk_new_null_fn)dlsym(crypto, "OPENSSL_sk_new_null");
+        openssl_pv_sk_push = (openssl_sk_push_fn)dlsym(crypto, "OPENSSL_sk_push");
+        openssl_pv_ctx_new = (openssl_store_new_fn)dlsym(crypto, "X509_STORE_CTX_new");
+        openssl_pv_ctx_init = (openssl_store_ctx_init_fn)dlsym(crypto, "X509_STORE_CTX_init");
+        openssl_pv_set_purpose = (openssl_ctx_set_purpose_fn)dlsym(crypto, "X509_STORE_CTX_set_purpose");
+        openssl_pv_set_time = (openssl_ctx_set_time_fn)dlsym(crypto, "X509_STORE_CTX_set_time");
+        openssl_pv_verify = (openssl_verify_cert_fn)dlsym(crypto, "X509_verify_cert");
+        openssl_pv_ctx_free = (openssl_free_fn)dlsym(crypto, "X509_STORE_CTX_free");
+        openssl_pv_x509_free = (openssl_free_fn)dlsym(crypto, "X509_free");
+        openssl_pv_store_new = (openssl_store_new_fn)dlsym(crypto, "X509_STORE_new");
+        openssl_pv_add_cert = (openssl_store_add_cert_fn)dlsym(crypto, "X509_STORE_add_cert");
+        openssl_lb_set_flags = (openssl_ctx_set_flags_fn)dlsym(crypto, "X509_STORE_CTX_set_flags");
+        openssl_lb_set_depth = (openssl_ctx_set_depth_fn)dlsym(crypto, "X509_STORE_CTX_set_depth");
+        openssl_lb_param = (openssl_ctx_param_fn)dlsym(crypto, "X509_STORE_CTX_get0_param");
+        openssl_lb_host = (openssl_param_set1_host_fn)dlsym(crypto, "X509_VERIFY_PARAM_set1_host");
+        openssl_lb_email = (openssl_param_set1_host_fn)dlsym(crypto, "X509_VERIFY_PARAM_set1_email");
+        openssl_lb_ip = (openssl_param_set1_ip_asc_fn)dlsym(crypto, "X509_VERIFY_PARAM_set1_ip_asc");
+        openssl_lb_pop_free = (openssl_sk_pop_free_fn)dlsym(crypto, "OPENSSL_sk_pop_free");
+        openssl = openssl_pv_d2i != NULL && openssl_pv_sk_new != NULL && openssl_pv_sk_push != NULL && openssl_pv_ctx_new != NULL
+            && openssl_pv_ctx_init != NULL && openssl_pv_set_purpose != NULL && openssl_pv_set_time != NULL && openssl_pv_verify != NULL
+            && openssl_pv_ctx_free != NULL && openssl_pv_x509_free != NULL && openssl_pv_store_new != NULL && openssl_pv_add_cert != NULL
+            && openssl_lb_set_flags != NULL && openssl_lb_set_depth != NULL && openssl_lb_param != NULL && openssl_lb_host != NULL
+            && openssl_lb_email != NULL && openssl_lb_ip != NULL && openssl_lb_pop_free != NULL;
+    }
+    if (openssl) {
+        size_t differ = 0;
+        for (size_t i = 0; i < lb_count && openssl; i++) {
+            lb_case *k = &lb_cases[i];
+            k->store = openssl_pv_store_new();
+            openssl = k->store != NULL;
+            for (size_t t = 0; openssl && t < k->trusted; t++) {
+                const unsigned char *p = k->der[t];
+                void *x = openssl_pv_d2i(NULL, &p, (long)k->length[t]);
+                if (x != NULL) {
+                    openssl_pv_add_cert(k->store, x);   /* (the store holds its own reference) */
+                    openssl_pv_x509_free(x);
+                }
+            }
+            if (openssl && lb_theirs(k) != k->theirs)
+                differ++;
+        }
+        if (openssl)
+            fprintf(stderr, "bench: rivals: x509-limbo: OpenSSL gives %zu of %zu verdicts otherwise than its file recorded"
+                            " (which ran the CRL cases with their CRLs)\n", differ, lb_count);
+    }
+    for (int g = 0; g < LB_GROUPS; g++) {
+        lb_group *group = &lb_groups[g];
+        for (size_t i = 0; i < lb_count; i++)
+            group->count += (group->families >> lb_cases[i].family) & 1u;
+        snprintf(group->label, sizeof group->label, "%s (%zu)", group->name, group->count);
+        bench_case c;                                   /* by hand: no octets per call to report */
+        memset(&c, 0, sizeof c);
+        c.suite = "rivals";
+        c.name = "x509_limbo";
+        c.input = group->label;
+        c.data = (const uint8_t *)group;
+        c.length = group->count;
+        c.octets = 0;
+        c.ours = bench_x509_limbo;
+        c.tiers = BENCH_TIERS_BEST_V1;
+        c.rivals = openssl ? lb_rivals : NULL;
+        c.rival_count = openssl ? 1 : 0;
+        c.calls = 1;                                    /* a call is a pass: seconds already */
+        bench_add(&c);
+    }
+}
+
 /* add: registers one rivals case. name, input, data, length: as bench_case's (the octets are the
  * length); run: HttpAsm's batch; rivals, count: the rivals beside it. */
 static void add(const char *name, const char *input, const void *data, size_t length, bench_batch run, const bench_rival *rivals,
@@ -5675,6 +6074,7 @@ void bench_suite_rivals(void)
     pr_add();                               /* the PEM reader (v2: sixteen characters a step) */
     pv_add();                               /* M3 step 6c: a server's chain validated from its root */
     id_add();                               /* M3 step 6e: its leaf's service identity (pv_add read the leaf) */
+    lb_add();                               /* M3 step 6g: x509-limbo's suite, when BENCH_LIMBO names it */
     int pbkdf2 = openssl_load_pbkdf2() == 0;
     add("pbkdf2_hmac_sha256", "2048 iterations, 32 octets", sha, 32, bench_pbkdf2_sha256, pbkdf2 ? pbkdf2_sha256_rivals : NULL, pbkdf2 ? 1 : 0);
     add("pbkdf2_hmac_sha1", "2048 iterations, 32 octets", sha, 32, bench_pbkdf2_sha1, pbkdf2 ? pbkdf2_sha1_rivals : NULL, pbkdf2 ? 1 : 0);

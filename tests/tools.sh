@@ -382,5 +382,15 @@ mkdir -p "$tools/cfrg"
 fetch cfrg/hpke-test-vectors.json \
   https://raw.githubusercontent.com/cfrg/draft-irtf-cfrg-hpke/5f503c564da00b0687b3de75f1dfbdfc4079ad31/test-vectors.json \
   61fc662f01996cd06d713dacf5e133167bd309a1f329442d53f1e21a47b3ede6
+#   x509-limbo (LimboTests, M3 step 6g): C2SP's X.509 path validation test suite - 9,807 cases
+#   (BetterTLS's, RFC 5280's, webpki's, CRLs, path lengths, pathological ones, CVEs), each a
+#   trust store, a peer certificate with its untrusted intermediates, a time, a purpose and a
+#   peer name, and the verdict - at C2SP/x509-limbo commit b124237 (2026-11-17, "Replace chrono
+#   with jiff 1.0"): limbo.json, 41,805,636 octets, too big for the repository. Apache 2.0
+#   (BetterTLS's cases: Apache 2.0 too).
+mkdir -p "$tools/limbo"
+fetch limbo/limbo.json \
+  https://raw.githubusercontent.com/C2SP/x509-limbo/b12423782a88abead01141fa6582254e3eb49e74/limbo.json \
+  56799cefd65fc9e0bdb9cb0f97fce6734533b45df3de4fc17fdc7b7b79654fca
 
 echo "$tools"

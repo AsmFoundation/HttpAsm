@@ -475,7 +475,10 @@ public sealed unsafe class PathTests
     /// <summary>
     /// A CA's public key of a kind the library does not read (an ECDSA key on brainpoolP256r1)
     /// verifies nothing below it: HTTPASM_PATH_ERROR_KEY, named by the CA - found when the CA
-    /// would become the working key (6.1.4 (d)), after its own checks passed.
+    /// would become the working key (6.1.4 (d)), after its own checks passed. As an end entity
+    /// (M3 6g) its key is read too - what the path's user verifies with (a TLS peer's
+    /// CertificateVerify) - and refused the same way, named by the end entity, after the rest of
+    /// its checks passed.
     /// </summary>
     [Fact]
     [Requirement("RFC5280-6.1.3-p2")]
@@ -486,7 +489,7 @@ public sealed unsafe class PathTests
         using Cert ca = root.Issue("CN=Brainpool CA", Pki.CaExtensions(), key: ECDsa.Create(ECCurve.NamedCurves.brainpoolP256r1));
         using Cert leaf = ca.IssueLeaf("CN=leaf");
         Assert.Equal((-1, KeyError, 1), Short(Pki.Validate(root, leaf, ca)));
-        Assert.Equal((0, None, -1), Short(Pki.Validate(root, ca)));       // as an end entity its key is not read
+        Assert.Equal((-1, KeyError, 0), Short(Pki.Validate(root, ca)));   // as an end entity: its key read, refused
     }
 
     /// <summary>
@@ -561,9 +564,11 @@ public sealed unsafe class PathTests
     /// label boundary does not; the plain rule still refuses a wildcard inside an excluded base,
     /// and one outside every permitted base (a permitted "bar.example.com" does not admit
     /// "*.example.com": the wildcard may stand for names outside it). A name that is no wildcard
-    /// ("f*.example.com", "foo.example.com", and "q.b.example.com" beside an excluded
-    /// "a.b.example.com" - its octets past the first two are that base's tail, so only the "*."
-    /// check keeps it from being read as "*.b.example.com") is held by the plain rule alone.
+    /// ("foo.example.com", and "q.b.example.com" beside an excluded "a.b.example.com" - its
+    /// octets past the first two are that base's tail, so only the "*." check keeps it from
+    /// being read as "*.b.example.com") is held by the plain rule alone; one that is no name at
+    /// all ("f*.example.com": a "*" inside a label) is refused under any dNSName constraint (M3
+    /// 6g: no subtree can say where it lies).
     /// </summary>
     [Fact]
     [Requirement("RFC5280-4.2.1.10-p1#2")]
@@ -578,7 +583,7 @@ public sealed unsafe class PathTests
             ("x.bar.example.com", "*.example.com", false), (".bar.example.com", "*.example.com", false),
             ("bar.other.com", "*.example.com", false), ("barexample.com", "*.example.com", false),
             ("example.com", "*.example.com", true), ("bar.example.com", "*.bar.example.com", true),
-            ("foo.example.com", "f*.example.com", false), ("bar.example.com", "foo.example.com", false),
+            ("foo.example.com", "f*.example.com", true), ("bar.example.com", "foo.example.com", false),
             ("com", "*.example.com", true), ("bar.exampla.com", "*.example.com", false), ("example.com", "x", false),
             ("a.b.example.com", "q.b.example.com", false),
         ];
@@ -802,9 +807,11 @@ public sealed unsafe class PathTests
 
     /// <summary>
     /// The comparisons of names with bases are bounded over the path (2^20, httpasm.h): a CA of
-    /// 1,100 dNSName bases and a leaf of 1,000 names that each lie in the last base alone makes
-    /// 1,100,000 comparisons - HTTPASM_PATH_ERROR_WORK - where 900 names (990,000) still pass, so
-    /// a hostile pair of certificates cannot make the work quadratic without bound.
+    /// 1,100 dNSName bases and a leaf of 1,000 names that each lie in the last base alone would make
+    /// 1,100,000 comparisons - HTTPASM_PATH_ERROR_WORK, since 6g before any of them is made (the
+    /// leaf's 1,002 names times the 1,100 subtrees charged first, as OpenSSL charges them) - where
+    /// 900 names (990,000 comparisons, 992,200 pairs charged) still pass, so a hostile pair of
+    /// certificates cannot make the work quadratic without bound.
     /// </summary>
     [Fact]
     [Requirement("RFC5280-6.1-p14")]
@@ -822,8 +829,8 @@ public sealed unsafe class PathTests
 
     /// <summary>
     /// The comparisons at their edges: a name or a directoryName base past what a canonical form
-    /// holds (65 RDNs: httpasm_name_canonical's bound) cannot be compared - HTTPASM_PATH_ERROR_WORK,
-    /// never a guess; an emailAddress that is not an IA5String (PKCS #9's type) is no mailbox to
+    /// holds (65 RDNs: httpasm_name_canonical's bound), a permitted base or an excluded one, cannot
+    /// be compared - HTTPASM_PATH_ERROR_WORK, never a guess; an emailAddress that is not an IA5String (PKCS #9's type) is no mailbox to
     /// hold; a subjectAltName's directoryName inside the subtree passes; bases of other forms in a
     /// list are passed over; an empty directoryName base admits every name; names whose canonical
     /// forms need one and two length octets compare alike; a base in capitals matches; a mailbox
@@ -841,6 +848,7 @@ public sealed unsafe class PathTests
         Assert.Equal((-1, Work, 0), ConstrainedNamed(root, anyDirectory, new X500DistinguishedName(ManyRdns(65))));
         Assert.Equal((0, None, -1), ConstrainedNamed(root, anyDirectory, new X500DistinguishedName(ManyRdns(64))));
         Assert.Equal((-1, Work, 0), Constrained(root, Pki.NameConstraints([new Gn(4, ManyRdns(65))]), "CN=leaf"));
+        Assert.Equal((-1, Work, 0), Constrained(root, Pki.NameConstraints(null, [new Gn(4, ManyRdns(65))]), "CN=leaf"));  // (excluded alike)
         Assert.Equal((-1, Work, 0), Constrained(root, Pki.NameConstraints([Gn.Directory("O=Example")]), "O=Example",
             Pki.SubjectAltName(new Gn(4, ManyRdns(65)))));
         Assert.Equal((0, None, -1), Constrained(root, Pki.NameConstraints([Gn.Directory("O=Example")]), "O=Example",
@@ -880,6 +888,7 @@ public sealed unsafe class PathTests
         Assert.Equal((0, None, -1), Constrained(root, uris, "CN=leaf", Pki.SubjectAltName(Gn.Uri("https://example.com?q"), Gn.Uri("https://example.com#f"))));
 
         // the comparison bound over excluded subtrees: 1,100 bases none of 1,000 names lies in
+        // (since 6g refused before any comparison: the names times the subtrees charged first)
         Gn[] bases = [.. Enumerable.Range(0, 1100).Select(i => Gn.Dns($"n{i}.test"))];
         Assert.Equal((-1, Work, 0), Constrained(root, Pki.NameConstraints(null, bases), "CN=leaf",
             Pki.SubjectAltName([.. Enumerable.Range(0, 1000).Select(i => Gn.Dns($"x{i}.elsewhere.test"))])));
@@ -1246,7 +1255,11 @@ public sealed unsafe class PathTests
     /// entity - every TBSCertificate carrying the harness's fixed Ed25519 key (RFC 8032's seed 01 02
     /// ... 20), which signs them all: chains under each rule of RFC 5280 6.1 - name constraints of
     /// every form with names of every form, policies with mappings and the three constraints, path
-    /// lengths, purposes, self-issued CAs, an unknown critical extension, an emailAddress subject.
+    /// lengths, purposes, self-issued CAs, an unknown critical extension, an emailAddress subject;
+    /// and (6g) the anchor's own certificate at the top of a path and as a chain of one, whose
+    /// signature path validation passes over (the comparison is a string instruction libFuzzer
+    /// cannot see, so a seed reaches it). The TBSCertificates are the same on every run: writing
+    /// the seeds again changes no committed one.
     /// </summary>
     /// <exception cref="InvalidOperationException">HTTPASM_PATH_SEEDS is not set.</exception>
     [Fact(Explicit = true)]
@@ -1294,6 +1307,11 @@ public sealed unsafe class PathTests
             Tbs("CN=CA 2", "CN=CA", [.. ca, Pki.Policies(Pki.AnyPolicy), Pki.PolicyMappings((P1, P2))]),
             Tbs("CN=CA", "CN=Fuzz Root", [.. ca, Pki.Policies(P1, Pki.AnyPolicy)]));
         Seed(0x00, root, Tbs("CN=leaf", "CN=Fuzz Root", Pki.Policies(P1, P2, P3)));
+        // (6g) the anchor's own certificate at the top of the path, its signature unverified (one key
+        // signs every item, deterministically, so the same TBS is the same DER): above an end entity,
+        // and alone - the chain of one
+        Seed(0x00, root, Tbs("CN=leaf", "CN=Fuzz Root"), root);
+        Seed(0x00, root, root);
     }
 
     /// <summary>

@@ -12,18 +12,22 @@
  * trust store of its own), the next ones the path, the end entity first (TLS's order), at most
  * HTTPASM_PATH_MAX. The options octet: bits 0-3 HTTPASM_PATH_*'s four flags; bits 4-5 the
  * purpose (none, serverAuth, clientAuth, codeSigning); bit 6 a user-initial-policy-set of
- * 1.3.6.1.4.1.55555.10.1 and .2 (PathTests' P1 and P2); bit 7 the time a year later.
+ * 1.3.6.1.4.1.55555.10.1 and .2 (PathTests' P1 and P2); bit 7 the time a year later. And (M3 6g)
+ * the input's fuzz hash: bit 0 HTTPASM_PATH_STRICT, bit 1 HTTPASM_PATH_DEPTH with a depth of bits
+ * 2-3 (the octet's bits are all taken; the hash keeps the committed corpus's meaning).
  * (PathTests.WritesTheFuzzersSeeds writes the seeds: chains under every rule of RFC 5280 6.1.)
  *
  * For every input, at every CPU tier (fuzz.h), it requires:
  *   - an answer of 0 or -1 (the room is always httpasm_path_work's, the arguments well-formed):
- *     0 with error 0 and index -1; -1 with an error of 1 to 19 (never LENGTH, the count being
- *     1 to HTTPASM_PATH_MAX) and an index from -1 to the count (the anchor);
+ *     0 with error 0 and index -1; -1 with an error of 1 to 19 or PROFILE (21, under STRICT
+ *     alone) - LENGTH only under DEPTH, the path's (index -1): the count is 1 to
+ *     HTTPASM_PATH_MAX - and an index from -1 to the count (the anchor);
  *   - a policy set of at most HTTPASM_PATH_POLICY_NODES entries, NULL when empty, every entry an
  *     OID's octets inside one of the certificates or the user's set;
  *   - every tier's verdict the same (answer, error, index, the set's OIDs and flag);
  *   - a valid path still valid when the anchor is taken as its name and key alone
- *     (HTTPASM_PATH_ANCHOR_AS_GIVEN only removes rules).
+ *     (HTTPASM_PATH_ANCHOR_AS_GIVEN only removes rules), and (6g) without STRICT and DEPTH
+ *     (they only add rules).
  */
 #include "fuzz.h"
 
@@ -138,6 +142,16 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t n)
         options.policies = user_policies;
         options.policies_length = sizeof user_policies;
     }
+    /* (M3 6g) the input's hash picks HTTPASM_PATH_STRICT (bit 0) and HTTPASM_PATH_DEPTH with a
+       depth of 0 to 3 (bits 1-3): the options octet's bits are all taken, and drawing from the
+       hash keeps every committed input's meaning */
+    uint64_t h = fuzz_hash(data, n);
+    if (h & 1)
+        options.flags |= HTTPASM_PATH_STRICT;
+    if (h & 2) {
+        options.flags |= HTTPASM_PATH_DEPTH;
+        options.depth = (uint32_t)(h >> 2) & 3;
+    }
     size_t room = httpasm_path_work(count);
     uint8_t *work = fuzz_out(room);
 
@@ -150,8 +164,12 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t n)
         if (status == 0) {
             FUZZ_CHECK(result.error == 0 && result.index == -1, "valid with error %d index %d", result.error, result.index);
         } else {
-            FUZZ_CHECK(result.error >= 1 && result.error <= 19 && result.error != HTTPASM_PATH_ERROR_LENGTH,
-                       "error %d", result.error);
+            /* 1 to 19 and (6g) PROFILE - that one under STRICT alone; LENGTH only past the depth
+               asked (the count is 1 to HTTPASM_PATH_MAX), the path's: index -1 */
+            FUZZ_CHECK(result.error >= 1 && result.error <= HTTPASM_PATH_ERROR_PROFILE && result.error != HTTPASM_PATH_ERROR_UNTRUSTED
+                           && (result.error != HTTPASM_PATH_ERROR_PROFILE || (options.flags & HTTPASM_PATH_STRICT))
+                           && (result.error != HTTPASM_PATH_ERROR_LENGTH || ((options.flags & HTTPASM_PATH_DEPTH) && result.index == -1)),
+                       "error %d index %d", result.error, result.index);
             FUZZ_CHECK(result.index >= -1 && result.index <= (int)count, "index %d of %zu", result.index, count);
         }
         FUZZ_CHECK(result.policy_count <= HTTPASM_PATH_POLICY_NODES, "%u policies", result.policy_count);
@@ -182,6 +200,14 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t n)
             httpasm_path_result again;
             FUZZ_CHECK(httpasm_path_validate(&again, anchor, path, sizes, count, &relaxed, work, room) == 0,
                        "valid, but not with the anchor as given: error %d index %d", again.error, again.index);
+        }
+        /* (6g) STRICT and DEPTH only add rules: a path valid under them is valid without them */
+        if (status == 0 && (options.flags & (HTTPASM_PATH_STRICT | HTTPASM_PATH_DEPTH))) {
+            httpasm_path_options plain = options;
+            plain.flags &= ~(uint32_t)(HTTPASM_PATH_STRICT | HTTPASM_PATH_DEPTH);
+            httpasm_path_result again;
+            FUZZ_CHECK(httpasm_path_validate(&again, anchor, path, sizes, count, &plain, work, room) == 0,
+                       "valid under STRICT or DEPTH, not without them: error %d index %d", again.error, again.index);
         }
     }
     httpasm_cpu_limit(HTTPASM_CPU_ALL);

@@ -9,7 +9,7 @@ This file is the single plan: the decisions, the architecture and the milestones
 decisions are made. Evidence (measurements, test reports) lives next to the code that produced
 it.
 
-**Status (2026-12-01):** in development. M1 is complete, and so are phase H (M1's code hardened
+**Status (2026-12-02):** in development. M1 is complete, and so are phase H (M1's code hardened
 and accelerated) and M2 (crypto and TLS 1.3: the engine both ways, HTTPS on both backends, and
 its proof - the registry gate, RFC 8448's traces, BoGo, tlsfuzzer, interop, the fuzzing
 campaign, the benchmarks against OpenSSL, nginx and h2o; section 7). Next, to full completion:
@@ -23,10 +23,12 @@ M3 (TLS 1.2 and certificates). Working on Linux x64:
   client, resumption and 0-RTT, post-handshake authentication, ECH, certificate compression,
   delegated credentials, the post-quantum hybrid groups; whether a certificate is to be trusted
   is the caller's, or - M3 so far - the engines' with a trust store in the configuration (path
-  building, RFC 5280's validation, RFC 9525's identity: M3 step 6f);
+  building, RFC 5280's validation and, on request, its profile, RFC 9525's identity: M3 steps 6f
+  and 6g);
 - M3 so far (section 7): TLS 1.2's PRF, 3DES and RC2 (PKCS #12's legacy files), the DER and PEM writers,
   certificates' names and extensions, CRLs, PKCS #12 files, signatures under X.509's algorithms,
-  trust stores, path validation and building, service identity, and the engines validating;
+  trust stores, path validation and building, service identity, the engines validating, and
+  x509-limbo's 9,807 cases with the differential against OpenSSL's verdicts;
 - the codecs: HTTP/1.1 both ways, chunked bodies, HPACK, HTTP/2's request rules;
 - `specs/` with the requirement registry and the tables generated from the RFC files;
 - the C ABI and the .NET tests that trace requirements, with M1's registry gate passing (every
@@ -4278,6 +4280,216 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
         returned at once: "SLOWER (proven), 0.005x") - such a build now has no row. In a
         handshake the search costs about 1.7 times what 6d measured hot (its 98 KiB room and the
         certificates are cold after the key exchange and the signatures): the next lever.
+      - **6g: x509-limbo and the differential against OpenSSL** (done 2026-12-02). C2SP's
+        x509-limbo, pinned at b1242378 (9,807 cases; tests/tools.sh fetches its 41.8 MB
+        limbo.json by commit and SHA-256), runs in the suite: `LimboTests` puts every case to the
+        library as a TLS client meets a chain, in the engines' order - the trusted certificates in
+        a store (anchors, self-signed or not, as limbo means them; one the store refuses left out),
+        the peer and the untrusted intermediates as the received list; the end entity's name
+        first, through 6e's identity functions; then `httpasm_chain_verify` at the case's time (the
+        pin's, 2026-11-17T15:57:29Z, when it gives none: limbo's "now" would move the verdicts with
+        the calendar) for the purpose it names or the engines' (serverAuth for a server's chain,
+        clientAuth for a client's), under HTTPASM_PATH_STRICT (limbo's own OpenSSL harness runs
+        X509_V_FLAG_X509_STRICT) and its max_chain_depth as HTTPASM_PATH_DEPTH; then the end
+        entity's keyUsage against the usages asked.
+        Each verdict must be limbo's, or the case listed in `data/limbo/deviations.tsv` with the
+        verdict the library gives and the decision behind it; a listed case whose verdict moved,
+        or that now agrees (a stale line), fails too. 9,763 cases agree; the 44 listed: 16 CRL
+        cases (15 taken until step 7 reads CRLs, which takes their lines away; one refused because
+        STRICT holds the CRL issuer to keyUsage), 3 valid ML-DSA chains (FIPS 204 is not in M3's
+        list), 24 CA/Browser Forum rules beyond RFC 5280 (the common name's consistency with the
+        SANs, extKeyUsage pedantry, public suffixes, root AKI fields, RSA moduli not a multiple of
+        8, an end entity with cA, a CA as the leaf; and the one case where webpki's reading
+        conflicts with RFC 5280's, a non-critical nameConstraints: RFC 5280 wins) and 1 RFC 5280
+        case (a cross-signed anchor without an AKI, which RFC 5280 6.1.1 (d) trusts as given).
+        What the library gained from limbo's cases:
+        - **HTTPASM_PATH_STRICT** (16): RFC 5280's profile on every certificate of the path and on
+          the anchor - each a MUST of a conforming CA that a validator can see on the certificate
+          alone: a serialNumber positive, not zero, at most 20 octets (4.1.2.2); a subject
+          populated in a CA, empty only beside a critical subjectAltName (4.1.2.6, 4.2.1.6);
+          authorityKeyIdentifier, subjectKeyIdentifier, subjectDirectoryAttributes, freshestCRL,
+          authorityInfoAccess and subjectInfoAccess never critical; authorityKeyIdentifier's
+          keyIdentifier in every certificate but a self-issued one (4.2.1.1); subjectKeyIdentifier
+          in every CA (4.2.1.2); keyUsage in every certificate that issues, keyCertSign only with
+          cA (4.2.1.3, 4.2.1.9); basicConstraints critical in an issuer, a pathLenConstraint only
+          with cA and keyCertSign (4.2.1.9); policyConstraints and inhibitAnyPolicy critical
+          (4.2.1.11, 4.2.1.14); nameConstraints only in a CA, critical, its dNSName bases domain
+          names - no leading or trailing "." (4.2.1.10). A break is HTTPASM_PATH_ERROR_PROFILE
+          (21), bad_certificate in the engines (verify_flags takes the flag). The anchor's
+          serialNumber and authorityKeyIdentifier are not judged - an anchor is trusted as given
+          (6.1.1 (d)) and revoked by its removal: Starfield's, Go Daddy's, SECOM's and HARICA's
+          roots have serial 0, and cve-2024-0567's cross-signed anchor has no AKI. Opt-in, as
+          OpenSSL's X509_STRICT is: Ubuntu's bundle holds roots that break it (TWCA Global Root
+          CA has no subjectKeyIdentifier), and a strictness that refused real chains could not be
+          the default - `PublicChainTests` holds twenty public servers' chains under it.
+        - **HTTPASM_PATH_DEPTH** (32) with `httpasm_path_options.depth` (the reserved field's
+          first half): at most that many logical intermediates, a key rollover's self-issued
+          certificate none (limbo's max-chain-depth-1-self-issued); a deeper path is LENGTH for
+          the path (index -1), and path building goes on to the paths within the bound
+          (OpenSSL's verify depth, which counts every certificate).
+        - **Always**: no RSA key under 2048 bits serves a path - the anchor's, a CA's, the end
+          entity's (KEY: NIST SP 800-131A has disallowed 1024-bit RSA signatures since 2014; no
+          root of the bundle holds one), and the end entity's key must be of a kind the library
+          reads (it is what the peer's CertificateVerify is checked with). Under name constraints
+          of their form, a dNSName and an rfc822Name must be names of that form - RFC 1123's
+          preferred syntax with 6e's wildcard, RFC 5321's Mailbox (a Dot-string or a
+          Quoted-string of at most 64 octets, then a domain or an address-literal) - or the path
+          is NAME: no subtree can say where a non-name lies, and a dNSName read another way could
+          stand inside an excluded subtree. That closed a bypass: "bar.example.com." stood outside
+          an excluded "bar.example.com" yet matched it as an identity; an absolute name's dot, and
+          a base's, are now left out on both sides.
+        - **The anchor's own certificate unverified** (found by `PublicChainTests` on the system
+          bundle): a top of the path that is octet for octet the anchor's DER - the end entity
+          trusted as itself, or a root a caller put above its path - is not checked against the
+          anchor's key: its signature begins the path rather than continuing it (RFC 9846 4.5.1.2:
+          certificates that are trust anchors are not validated as part of the chain and may be
+          signed with any algorithm; OpenSSL and Go never check it). Three of Ubuntu's 112 roots
+          (ACCVRAIZ1, Certum Trusted Network CA, TWCA Root Certification Authority), self-signed
+          under SHA-1, were refused as chains of one (ALGORITHM) until then. RFC 9846
+          4.5.1.2-7#2 is proven; #1, the sender's chain selection, stays deferred to M3.
+        - **The name constraints' walk charged before it runs** (found by the x509_limbo
+          benchmark: OpenSSL 3.5.9 was 2.3 times faster on limbo's pathological cases): before a
+          certificate's names are held to a CA's constraints, the pair is charged the
+          certificate's names (pv_name_count: its subject, each of the subject's attributes, each
+          subjectAltName entry) times the CA's subtrees (permitted and excluded), summed over the
+          path; past 2^20 the path is WORK at once - OpenSSL's NAME_CONSTRAINTS_check rule and
+          bound. It replaces a million comparisons (28.8 ms for nc-dos-1 and nc-dos-2, which the
+          rule refuses after counting) with a count, and bounds what 6c's count of comparisons
+          never did: the walk, in which each name reads every subtree of its lists, compared or
+          not - a dNSName under one dNSName base among a thousand URI ones read them all and
+          counted one comparison. The comparisons are still counted against the same bound (the
+          charges keep them from passing it).
+        - **The engines judge the name first** (the same benchmark: OpenSSL refuses 5,835 of
+          limbo's 9,807 cases on the name, before any signature - its verify_chain checks the host
+          before them, Go's Verify before it builds a chain - where the library verified three
+          P-256 signatures for each): a client holds the list's first certificate - the end entity
+          of every path the search can build - to its reference identity before
+          `httpasm_chain_verify` runs. A chain for another name is bad_certificate after one
+          certificate's read, whatever else is wrong with it (one under no anchor of the store was
+          unknown_ca before); one whose extensions do not read is bad_certificate before the
+          search reads it. The verdicts are the same - every check must pass - and the first that
+          fails gives the alert.
+        **The differential.** `tests/limbo/openssl.py` runs OpenSSL 3.5.9's `openssl verify` on
+        every case as the library is asked (-x509_strict, -partial_chain, -attime, the purpose,
+        -verify_hostname / -verify_ip / -verify_email, -verify_depth, and the CRLs it is given:
+        43 s on 8 threads) into `data/limbo/openssl-3.5.9.tsv`;
+        `LimboTests.AgreesWithOpenSslWhereLimboSidesWithIt` holds every difference to limbo's
+        verdict: OpenSSL's own deviation (the library agrees with limbo), or one of
+        deviations.tsv's. 9,568 cases agree with OpenSSL; of the 239 that differ, 18 are the
+        library's listed ones (13 CRL cases, 3 ML-DSA chains, 2 webpki rules) and 221 are
+        OpenSSL's: 90 BetterTLS cases where it holds a hostname-like common name to DNS name
+        constraints (`NAME_CONSTRAINTS_check_CN`) and 68 where `-verify_hostname` falls back to
+        the common name, both of which RFC 9525 forbids; 24 where its path building does not
+        backtrack (22 BetterTLS path building cases, nc-forbids-alternate-chain-ica and
+        nc-forbids-same-chain-ica); 3 intermediates signed under ecdsa-with-SHA1 it accepts; 15
+        RFC 5280 profile rules and 14 CA/B Forum rules -x509_strict does not hold (non-critical
+        or empty name constraints, invalid names under permitting ones, serials of 0, negative or
+        past 20 octets, P-192 and DSA keys, weak RSA, v1 certificates, root AKI fields, a
+        wildcard SAN under an excluded subtree - CVE-2025-61727's shape); 2 ML-DSA keyUsages it
+        does not check; 2 where it takes notAfter as exclusive; 2 CA certificates as leaves its
+        purpose check refuses; 1 depth that counts a self-issued certificate. Where both refuse
+        (8,732 cases), the two reasons fall in the same coarse class (names, path, time,
+        signature, CA, purpose, critical, profile, policy, work) in 8,137 (93.2%): 555 of the rest
+        are certificates that do not read - 550 BetterTLS leaves whose subjectAltName holds
+        GeneralNames that do not exist ([9] to [15]) or must be constructed and are not ([0],
+        [3], [4], [5]): MALFORMED here, while OpenSSL marks them invalid and then reports no
+        issuer, or a name mismatch - and 40 are OpenSSL reporting "unable to get local issuer
+        certificate" where its path building passed over the one candidate whose own failure
+        the library reports (RFC 4158 3.5.4's meaningful error), or "invalid CA certificate" for
+        a profile rule. **Public chains** (`PublicChainTests`): twenty certificate_lists captured
+        from public servers as they sent them (Google's and Cloudflare's under ECDSA and RSA,
+        GitHub's, Let's Encrypt's, Wikipedia's, Mozilla's, Microsoft's, Apple's, Amazon's,
+        DigiCert's, GlobalSign's, Sectigo's, SSL.com's, Go Daddy's, IdenTrust's, Cisco's, the
+        BBC's, GOV.UK's; fourteen roots), each beside the bundle's anchors for its issuers, with
+        OpenSSL 3.5.9's -x509_strict verdict recorded (it takes all twenty): each validates at
+        its capture time under the default rules and STRICT, names its host and no other, takes
+        exactly its depth and refuses one fewer, is EXPIRED a second past its leaf's notAfter,
+        UNTRUSTED under no anchor of its own, and builds the same path from its intermediates
+        reversed; and every root of the system bundle validates as itself (112 on Ubuntu 24.04;
+        under STRICT 7 refused, all for PROFILE as end entities of a chain of one: six with
+        serial 0 and TWCA Global Root CA). *Proven by* `LimboTests` (the two gates, and an
+        explicit writer of the differences with limbo, with OpenSSL and of every case's two
+        reasons), `PathProfileTests` (10: each profile rule broken by the end entity, a CA or the
+        anchor and taken without the flag, the names, the serial, the anchor taken as given, RSA
+        keys of both kinds, domain names and mailboxes under constraints - every octet past
+        ASCII in either kind of local part refused by the readers first -, the walk charged
+        before it runs - exactly 2^20 pairs taken, one subtree more refused, either list, the
+        charges added up over two CAs -, the depth bound in validation and in path building),
+        `PublicChainTests` (21: the twenty chains and the bundle),
+        `ChainTests.TakesTheAnchorsOwnCertificateUnverified` (a chain of one under
+        ecdsa-with-SHA1 and an unknown algorithm, the variant refused, the rule held to the top
+        alone) and 6g's cases in `PathTests` and `TlsValidationTests` (STRICT through the
+        engines: bad_certificate; verify_flags 16 taken, 32 and 64 refused; the name judged
+        first: a chain for another name under no anchor of the store bad_certificate, an end
+        entity whose extensions do not read too); the full suite (3,081 tests at v1, v2 and v3
+        on epoll and at v3 on io_uring, every one passing on a quiet machine; an earlier run at
+        v2 and v3 on epoll, with bench.sh compiling its runner and OpenSSL judging limbo's cases
+        beside it, failed idle-timeout tests - Http2FrameTests.SendsAnswersLongerThanTheIdleTimeout
+        at both, ServerTests.ClosesIdleConnections at v3 - which passed run again alone, the
+        whole suites and the two tests 5 runs of 5 at each tier); the coverage gate (every block
+        of path.asm, chain.asm, identity.asm and verify.asm, every branch edge but those listed -
+        ten new: pv_dns_bases' re-read of the subtrees the extensions reader read, a dNSName of
+        no octets, which the subjectAltName reader refuses, an octet past ASCII in a Dot-string,
+        which the readers refuse in every IA5String, pv_mail_match's name without "@", which
+        6g's own Mailbox rule refuses first, pv_name_count's four re-reads, pv_subtrees_match's
+        count of comparisons, which the charges keep under the bound, and tls/verify.asm's read
+        of an end entity that ha_tls_peer_leaf read when the Certificate came; five more edges
+        reached by tests added on the way - a CA's certificate as the end entity with a
+        pathLenConstraint and no keyUsage, an empty dNSName base, an empty emailAddress,
+        Quoted-strings that end on a backslash or at their closing quote - and the excluded
+        list's WORK, which the comparisons' count reached before the charge, reached again by a
+        directoryName base too long to compare); mutation testing (66 mutations of 6g's code -
+        path.asm's key sizes, the depth bound, STRICT's plumbing and each of its rules, the name
+        and Mailbox syntax, the anchor's
+        own certificate; verify.asm's flag and alert - 58 caught at once, 6 after tests were
+        added: an id-RSASSA-PSS key of 1024 bits, a CA's empty subject beside a critical
+        subjectAltName - which the next rule masked -, a control octet or DEL in a Quoted-string,
+        octets after its closing quote with no "@", an empty address-literal and one without its
+        "]"; 1 equivalent, a wildcard allowed in a mailbox's domain, whose answer from
+        ha_identity_name, 1, pv_mailbox's callers refuse as they refuse -1; and 1 unreachable,
+        the Dot-string's ASCII check, since the readers keep every IA5String ASCII; then 14 of the
+        two changes the benchmark led to - the walk's charge, its bound, its sum over the path,
+        each of its counts and its start, and the engines' order - 13 caught, 1 equivalent:
+        extensions that do not read used for the name anyway, which a reader that zeroes its
+        struct first leaves to fail the name check or the search's own read, bad_certificate
+        either way); fuzzing (`path.c` and `chain.c` under STRICT and DEPTH - the fuzz hash's
+        bits - with their oracles: PROFILE only under STRICT, LENGTH only under DEPTH, a path
+        valid under them valid without; two new seeds, the anchor's own certificate above a path
+        and alone; and
+        `identity`, `tls_post` through the engines: 128 million inputs in about 36 minutes, the
+        four in parallel - path 35 million, chain 25, identity 60, tls_post 8 - counted, no
+        finding; then, after the two changes the benchmark led to, path 13 million, chain 11 and
+        tls_post 3.5 in about 12 minutes, no finding; their corpora merged, path 376 to 416
+        inputs, chain 354 to 412, identity 323 to 344, tls_post 413 to 423, and replayed at every
+        tier); and no new stack case (pv_strict has no frame; pv_dns_bases, pv_name_form,
+        pv_mailbox and pv_name_count frames of 128 octets at most; ha_tls_peer_validate's grew by
+        480 octets, the end entity it reads, inside the engine's 64 KiB).
+        Against OpenSSL's `X509_verify_cert` over x509-limbo itself (`rivals/x509_limbo/*`, new,
+        opt-in with HTTPASM_BENCH_LIMBO=1: `benchmarks/bench/limbo.py` packs the pinned suite;
+        one call a pass over a group of cases, each case's store made once and the received DER
+        read on every call, every verdict checked against LimboTests' before any timing; OpenSSL
+        set up as tests/limbo/openssl.py's verify, without the CRLs; 21 rounds, the 3.5.9 and
+        3.0.13 rows two runs): every case 701 ms, 3.4x OpenSSL 3.5.9's 2,407 ms and 10.7x
+        3.0.13's 7,685 ms; BetterTLS's path building cases 16.0 ms, 3.0x and 11.8x; the
+        pathological ones 1.65 ms, 15x and 43x; the rest 17.6 ms, 2.8x and 5.1x. The first run of
+        these rows, before the two changes above, read 2,203 ms for every case - 1.12x 3.5.9 - and
+        62.8 ms for the pathological cases, OpenSSL 3.5.9 2.3 times faster: timed alone, nc-dos-1
+        and nc-dos-2 spent the bound's million comparisons (28.8 ms each) where OpenSSL's count
+        refuses them in its parse's time (1.3 and 4.1 ms), and 5,835 cases OpenSSL refuses on the
+        name before a signature cost the library three P-256 verifications each. The framework
+        gained a case's fixed batch (`bench_case.calls`): a pass of seconds under the runner's
+        16-call floor made each sample 16 passes, the first run 35 minutes. `bench.sh ab
+        9dec111c` (three processes): path_validate and chain_verify at the best tier and v1, and
+        every TLS handshake case, no difference - the end entity's second read, for its name,
+        costs nothing measurable in a validated handshake (chain_verify's ECDSA row at v1, which
+        three processes left undecided, gave no difference in five). The next levers,
+        measured: in a full validation the signatures are three quarters of the cost (three P-256
+        verifications, 57.5 us each, in each BetterTLS case) - verifying them last, after every
+        cheaper rule of the path (6.1's verdict is the same in any order), would spare them on
+        the 2,135 cases now refused for a name constraint after them (6,039 are refused on the
+        name before any search); and a fuzzer for a validating client under a
+        hostile server's Certificate (tls_post's twin: no fuzzer can reach a client's validation
+        today, as no input knows a handshake's keys - its parts are fuzzed one by one).
    7. **Revocation.** OCSP (RFC 6960: the response read and verified - the responder's
       authority, CA or delegated, its freshness, a nonce: RFC 9654; RFC 9919's profile), stapled
       or fetched; CRLs, supplied or fetched (their scope, freshness, delta CRLs; RFC 10007's

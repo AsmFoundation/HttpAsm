@@ -75,7 +75,7 @@ httpasm_identity_dns:
     mov     rdi, r12
     mov     rsi, r13
     xor     edx, edx                        ; no wildcard in a reference
-    call    id_name
+    call    ha_identity_name
     test    eax, eax
     js      .out
     ; the presented dNSNames, one after another
@@ -104,10 +104,10 @@ httpasm_identity_dns:
     jne     .presented
     dec     rsi                             ; (an absolute name: its trailing "." left out)
 .presented:
-    mov     rbp, rdi                        ; (kept across id_name)
+    mov     rbp, rdi                        ; (kept across ha_identity_name)
     mov     [rsp + ID_NAME + httpasm_general_name.value_length], rsi
     mov     edx, 1                          ; a wildcard allowed
-    call    id_name
+    call    ha_identity_name
     test    eax, eax
     js      .next                           ; no name: it matches nothing (6.3-6)
     mov     rsi, [rsp + ID_NAME + httpasm_general_name.value_length]
@@ -536,15 +536,19 @@ id_ipv6:
     ret
 
 ; -----------------------------------------------------------------------------
-; id_name: rdi = a name, rsi = its octets (an absolute name's trailing "." already left out),
+; ha_identity_name: rdi = a name, rsi = its octets (an absolute name's trailing "." already left out),
 ;   edx = 1 when a wildcard label is allowed (a presented name) -> eax -1 when it is no name in
 ;   preferred name syntax - or its last label is all digits (RFC 1123 2.1: the highest-level label
 ;   is alphabetic, so "8.8.8.8" is never a host name, only an address's text) - 0 a name, 1 a
 ;   name whose left-most label is "*" (allowed only, and followed by two labels at least).
+;   Library-internal (M3 6g): asn1/path.asm holds the names under name constraints to the same
+;   syntax (pv_name_form; a mailbox's domain, no wildcard), so a name the identity check would
+;   read is the name the constraints judged. Every caller passes an octet at least.
 ;   Clobbers rcx, rdx, r8-r11 and the flags.
 ; -----------------------------------------------------------------------------
+global ha_identity_name:function hidden (ha_identity_name.end - ha_identity_name)
 align 16
-id_name:
+ha_identity_name:
     mov     eax, -1
     test    rsi, rsi
     jz      .out
@@ -624,6 +628,7 @@ id_name:
     mov     eax, -1
 .out:
     ret
+.end:
 
 ; -----------------------------------------------------------------------------
 ; id_equal: rdi, rdx = two strings of rcx octets each (rcx > 0) -> eax 1 when they are the same

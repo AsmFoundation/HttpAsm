@@ -279,10 +279,11 @@ internal static class Pki
     /// <param name="purpose">An HTTPASM_EKU_* bit, or 0.</param>
     /// <param name="userPolicies">user-initial-policy-set's OIDs, or null for any-policy.</param>
     /// <param name="workSize">The work room's octets (default httpasm_path_work's).</param>
+    /// <param name="depth">options.depth (M3 6g: read only with HTTPASM_PATH_DEPTH in flags).</param>
     /// <returns>The verdict.</returns>
     /// <exception cref="InvalidOperationException">The anchor is not taken by the trust store.</exception>
     internal static unsafe Verdict Validate(byte[] anchor, byte[][] path, long? time = null, uint flags = 0, uint purpose = 0,
-        string[]? userPolicies = null, nuint? workSize = null)
+        string[]? userPolicies = null, nuint? workSize = null, uint depth = 0)
     {
         nuint room = Native.TrustStoreRoom(1, (nuint)anchor.Length);
         void* storeRoom = NativeMemory.Alloc(room);
@@ -323,6 +324,7 @@ internal static class Pki
                     Purpose = purpose,
                     Policies = userPolicies is null ? null : p,
                     PoliciesLength = (nuint)policies.Length,
+                    Depth = depth,
                 };
                 PathResult result;
                 int status = Native.PathValidate(&result, Native.TrustStoreAnchor(&store, 0), certificates, sizes, (nuint)path.Length,
@@ -375,10 +377,11 @@ internal static class Pki
     /// <param name="userPolicies">user-initial-policy-set's OIDs, or null for any-policy.</param>
     /// <param name="workSize">The work room's octets (default httpasm_chain_work's).</param>
     /// <param name="offset">The room's octets past a 64-aligned address (0 to 63).</param>
+    /// <param name="depth">options.depth (M3 6g: read only with HTTPASM_PATH_DEPTH in flags).</param>
     /// <returns>The answer.</returns>
     /// <exception cref="InvalidOperationException">The trust store refuses an anchor.</exception>
     internal static unsafe Built Build(byte[][] anchors, byte[][] received, long? time = null, uint flags = 0, uint purpose = 0,
-        string[]? userPolicies = null, nuint? workSize = null, int offset = 0)
+        string[]? userPolicies = null, nuint? workSize = null, int offset = 0, uint depth = 0)
     {
         nuint room = Native.TrustStoreRoom((nuint)anchors.Length, (nuint)anchors.Sum(a => a.Length));
         void* storeRoom = NativeMemory.Alloc(room);
@@ -424,6 +427,7 @@ internal static class Pki
                     Purpose = purpose,
                     Policies = userPolicies is null ? null : p,
                     PoliciesLength = (nuint)policies.Length,
+                    Depth = depth,
                 };
                 ChainResult result;
                 int status = Native.ChainVerify(&result, &store, certificates, sizes, (nuint)received.Length, &options, work, size);
