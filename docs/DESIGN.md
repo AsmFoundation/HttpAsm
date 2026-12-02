@@ -316,6 +316,22 @@ stays only if the difference is within noise.
        let 10 to 15 workers have one where rings are charged, and a CI runner put the rest on
        epoll; 256 and 4096 (21 pages) allow 57 to 97. `httpasm_server_io` says MIXED when
        only some workers got a ring.
+   - **A stopped listener stops listening**, on both backends (2026-12-03): each worker shuts
+     its listener (`shutdown(SHUT_RD)`) after its interest leaves and before its close, and a
+     failed start shuts the listeners it opened. The same fork hazard as above, for the
+     listening itself: a listener a fork holds stayed listening in the port's SO_REUSEPORT
+     group, and the kernel queued a share of the port's connections on it - after a restart,
+     beside the new listeners - nobody accepting them until the child's copy went and reset
+     them (the .NET suite's `WaitsWithEpollUnlessAskedForIoUring` read "Connection reset by
+     peer" on its first connection after a restart, once in ten whole runs: another test's
+     Process.Start had forked across the stop). Linux's `inet_shutdown` makes a listener's
+     shut read side a disconnect - out of the listening hash and its group at once, its queue
+     reset as the close would reset it - whoever holds the socket; the interest leaves first,
+     as the shut socket reports EPOLLHUP. `tests/native/forks.c`'s scenarios 2 to 4 hold it: a
+     connection to a stopped listener's port refused while a child holds the listener, all 32
+     connections to its restart served (a kept listener takes about half of them), and a
+     start failed after its listeners listened (`pthread_create` interposed) leaving the port
+     refusing; each fails without its shut (two mutations), and both backends pass.
    - **Why epoll is the default** (`benchmarks/README.md`, 2026-11-23, Linux 5.15): io_uring
      as built cost 5.10 to 5.46 µs of server CPU per HTTP/1.1 keep-alive request against
      epoll's 4.99, and was never cheaper than epoll in five interleaved rounds; pipelined and

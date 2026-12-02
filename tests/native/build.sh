@@ -16,7 +16,10 @@
 #   stack     tests/native/stack.c: the large frames (ML-KEM's) touch their stack a page at a time:
 #             on a stack too small, a fault in the guard page and nothing written below it
 #   forks     tests/native/forks.c: a child holding copies of the server's descriptors (what
-#             every fork does until its exec): no event for a connection or listener closed
+#             every fork does until its exec): no event for a connection or listener closed, a
+#             stopped listener (or a failed start's) refusing, a restart's taking every
+#             connection (its pthread_create interposed: dlsym, in the C library since glibc
+#             2.34, in libdl before - hence -ldl, a stub now)
 #   keylog    tests/native/keylog.c (4f): the TLS key log logs both sides' secrets ("keylog on");
 #             keylog-off, the same program against the NoKeyLog configuration's library (built
 #             when that library is there: run-linux.sh builds it), whose inits refuse a key log
@@ -46,7 +49,7 @@ for source in tests/native/tiers.c tests/native/fallback.c tests/native/signals.
   cc -O2 -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror \
     -I "$here/src/HttpAsm/include" \
     "$here/$source" \
-    -L "$lib" -l:libhttpasm.so -Wl,-rpath,"$lib" -lpthread \
+    -L "$lib" -l:libhttpasm.so -Wl,-rpath,"$lib" -lpthread -ldl \
     -o "$out/$program"
 done
 nokeylog="$here/src/HttpAsm/bin/NoKeyLog/libc/linux-x64"

@@ -20,9 +20,11 @@
 ; differ.
 ;
 ; Stopping: httpasm_server_stop sets the server's stop flag and wakes every worker through its
-; eventfd. A worker then closes its listener and the connections that are between requests,
-; lets in-flight exchanges finish (deferred ones included, even when their client is gone), and
-; after HA_STOP_GRACE_MS closes whatever remains. stop returns when every worker has exited.
+; eventfd. A worker then closes its listener (shut first, so that no copy of its descriptor a
+; forked child holds keeps it listening: begin_stop) and the connections that are between
+; requests, lets in-flight exchanges finish (deferred ones included, even when their client is
+; gone), and after HA_STOP_GRACE_MS closes whatever remains. stop returns when every worker has
+; exited.
 ;
 ; Each worker's eventfd and completion queue live as long as the server, not only while it
 ; runs: a deferred exchange may be answered by another thread at any time, also after a stop.
@@ -378,6 +380,18 @@ close_worker:
     mov     dword [rbx + %1], -1
 %%skip:
 %endmacro
+    ; A listener still open here belongs to a start that failed (a stop's begin_stop closed its
+    ; own): it may be listening already, and a fork meanwhile would keep it listening for the
+    ; port's connections, nobody accepting them - so it stops listening first, as begin_stop's
+    ; does. Its registration needs no removal: the epoll instance or the ring goes with the
+    ; worker, and no worker waits on it. (A socket not listening yet answers ENOTCONN: nothing.)
+    mov     edi, [rbx + worker.listen_fd]
+    test    edi, edi
+    js      .no_listener
+    mov     esi, SHUT_RD
+    mov     eax, SYS_shutdown
+    syscall
+.no_listener:
     CLOSE_FD worker.listen_fd
     CLOSE_FD worker.epfd
     pop     rbx
@@ -1202,6 +1216,22 @@ begin_stop:
     mov     eax, SYS_epoll_ctl
     syscall
 .close_listener:
+    ; The listener stops listening before its descriptor goes. A close() ends a socket only with
+    ; its last descriptor, and every fork() copies them all: a child holds the listener until it
+    ; execs (a .NET application's Process.Start, a test suite's tools; CLOEXEC acts at the exec
+    ; alone) - for its whole life if it never execs. Meanwhile the socket keeps listening in the
+    ; port's SO_REUSEPORT group: the kernel queues a share of new connections on it (after a
+    ; restart, beside the new listeners), which nobody accepts, and resets them when the copy
+    ; closes. shutdown(SHUT_RD) acts on the socket itself, whoever holds it: Linux's
+    ; inet_shutdown turns a listener's shut read side into a disconnect - the socket leaves the
+    ; listening hash and its group at once, its queue reset (as the close would reset it). Its
+    ; interest went first (epoll's DEL, io_uring's poll removal above): the shut socket reports
+    ; EPOLLHUP, which a registration still in place would return at every wait.
+    ; (tests/native/forks.c, scenarios 2 and 3.) The answer is not looked at: the close follows.
+    mov     edi, [rbx + worker.listen_fd]
+    mov     esi, SHUT_RD
+    mov     eax, SYS_shutdown
+    syscall
     mov     edi, [rbx + worker.listen_fd]
     mov     eax, SYS_close
     syscall

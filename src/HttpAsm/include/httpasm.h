@@ -5154,7 +5154,13 @@ uint32_t httpasm_server_io(const httpasm_server *server);
 /* Stops accepting, lets exchanges in flight finish for up to 5 seconds (deferred ones too, even
  * when their client is gone), closes every connection, and returns when every worker has
  * exited. A deferred exchange may still be answered after that (its answer is dropped, freed by
- * the next start or by httpasm_server_destroy). The server may be started again. */
+ * the next start or by httpasm_server_destroy). The server may be started again.
+ * The listeners stop listening at once (shut before they are closed), even where another process
+ * holds copies of their descriptors - a child between its fork and its exec (Process.Start, a
+ * tool a test runs), or one that never execs: connections to the port are refused from then on,
+ * or taken by a restart's listeners alone, never queued on a listener nobody accepts from (the
+ * port's SO_REUSEPORT group would otherwise give it a share of them, reset when the copy goes).
+ * Connections the kernel had queued but no worker had accepted yet are reset, as by a close. */
 void httpasm_server_stop(httpasm_server *server);
 
 /* Stops the server if it runs, and frees it with every answer still waiting for it. Every

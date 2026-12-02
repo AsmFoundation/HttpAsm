@@ -1,7 +1,8 @@
 /*
- * forks.c - proves that the server's event registrations end with its own descriptors, whatever
- * other processes hold: a connection the server closed gets no more events, and a stopping
- * server's listener stops reporting, while a child holds copies of the server's descriptors.
+ * forks.c - proves that the server's event registrations and its listening end with its own
+ * descriptors, whatever other processes hold: a connection the server closed gets no more
+ * events, a stopping server's listener stops reporting and stops listening, and a restart's
+ * listeners take every connection, while a child holds copies of the server's descriptors.
  * Every fork() makes such a child for a while (the server's descriptors are CLOEXEC, so an exec
  * drops them, but between the fork and the exec the child holds every one of them), and a child
  * that never execs holds them for its whole life. A process that embeds the server and starts
@@ -19,6 +20,15 @@
  * corruption (out)" abort, whenever tests that start processes ran beside the HTTP/2 ones.
  * libuv removes each descriptor from its epoll set before closing it for the same reason.
  *
+ * The listener's own life is the same story: close() ends a socket only with its last
+ * descriptor, so a listener a child holds stays listening in its port's SO_REUSEPORT group, and
+ * the kernel queues a share of the port's new connections on it - after a restart, beside the
+ * new listeners - nobody accepting them, until the child's copy goes and they are reset. The
+ * .NET suite met it as "Connection reset by peer" on the first connection after a restart
+ * (ServerTests.WaitsWithEpollUnlessAskedForIoUring, 2026-12-03, once in ten whole runs: another
+ * test's Process.Start forked across the stop). The server now shuts its listener before the
+ * close (shutdown(SHUT_RD): Linux ends a listener's listening at once, whoever holds it).
+ *
  * Each scenario runs one worker on the backend HTTPASM_TEST_IO names (uring: io_uring; anything
  * else: epoll), and holds a child (forked, blocked on a pipe) across the part that matters:
  *   1. connection: connection A answered; the child forked (it holds the server's end of A); A
@@ -29,16 +39,31 @@
  *      connection is answered (the server still serves).
  *   2. listener: a request deferred (the stop then waits for its answer); the child forked (it
  *      holds the listener); httpasm_server_stop on a thread, and the listener seen closed; a
- *      client connects (the child's copy keeps the socket listening, so the kernel queues the
- *      connection on it); the CPU time over a quiet window again; then the deferred answer,
- *      which its client must get whole, and the stop must finish.
+ *      connection to the port refused (ECONNREFUSED: the shut listener no longer listens, the
+ *      child's copy notwithstanding - before the shut, the kernel queued the connection on it);
+ *      the CPU time over a quiet window again (a registration the child's copy kept alive
+ *      would report the shut socket's EPOLLHUP at every wait); then the deferred answer, which
+ *      its client must get whole, and the stop must finish.
+ *   3. restart: the child forked (it holds the listener); httpasm_server_stop; a connection to
+ *      the port refused; httpasm_server_start again, on the same port; then RESTART_CONNECTIONS
+ *      connections, one after another, each answered - every one reached the new listener,
+ *      none queued on the old one (which, kept listening by the child's copy, would share the
+ *      port's SO_REUSEPORT group with the new one and take about half of them, each answer then
+ *      timing out: 2^-32 is the chance of a server that kept it passing).
+ *   4. failed start: a start whose every listener listens fails (this program's pthread_create,
+ *      interposed for the whole process as faults.c's allocator is, forks the child at its
+ *      first call - the first worker's thread, after every worker opened - and fails with
+ *      EAGAIN); a connection to the port refused (the failed start's listeners shut before
+ *      their close, held by the child or not); the child released, the next start serves.
  *
  * Usage: forks            (HTTPASM_TEST_IO=uring: the server on io_uring)
  * Exit status: 0 when every check held; 1 when one did not (printed); 2 when the setup failed.
  * Build: tests/native/build.sh.
  */
+#define _GNU_SOURCE                                 /* RTLD_NEXT: the C library's pthread_create */
 #include <arpa/inet.h>
 #include <dirent.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <netinet/in.h>
 #include <pthread.h>
@@ -68,6 +93,11 @@ static const char body[] = "forked";
  * that broke must fail the run, not hang it. */
 #define ANSWER_TIMEOUT_MS 5000
 #define WAIT_MS 2000
+
+/* Scenario 3's connections after the restart: with the old listener kept in the port's group, each
+ * would reach it with a chance of about one half (the group's hash of its addresses and ports), so
+ * a server that keeps it passes with a chance of 2^-32; each takes well under a millisecond. */
+#define RESTART_CONNECTIONS 32
 
 /* The exchange the handler deferred (scenario 2), answered by main once the window is over. */
 static _Atomic(httpasm_exchange *) deferred;
@@ -169,6 +199,34 @@ static int dial(uint16_t port)
     return fd;
 }
 
+/* refused: checks that no socket listens on 127.0.0.1:port - a connection to it is refused
+ * (ECONNREFUSED), the stopped server's listener included, whatever copies of it the child holds.
+ *   port  the stopped server's; what  the check's name, for the message.
+ * Returns 0 when refused; 1 (printed) when the connection was made (a listener took it into its
+ * queue, nobody accepting from it) or failed otherwise. */
+static int refused(uint16_t port, const char *what)
+{
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        perror("forks: socket");
+        return 1;
+    }
+    struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    int made = connect(fd, (struct sockaddr *)&to, sizeof to);
+    int error = errno;                              /* close may change it */
+    close(fd);
+    if (made == 0) {
+        fprintf(stderr, "forks: %s: a connection to port %u was made - a listener the child's copy keeps listening "
+                "took it, nobody accepting\n", what, port);
+        return 1;
+    }
+    if (error != ECONNREFUSED) {
+        fprintf(stderr, "forks: %s: connect failed with %s, not ECONNREFUSED\n", what, strerror(error));
+        return 1;
+    }
+    return 0;
+}
+
 /* send_request: sends one keep-alive GET.
  *   fd  a connected socket; target  the request-target ("/" or "/defer").
  * Returns 0, or -1 (printed). */
@@ -184,7 +242,10 @@ static int send_request(int fd, const char *target)
 }
 
 /* read_answer: reads one answer - its head, then the body's octets (the handler's only body, so
- * a keep-alive answer ends right there) - and checks it is a 200 carrying `body`.
+ * a keep-alive answer ends right there) - and checks it is a 200 carrying `body`. A read an
+ * interruption ends (EINTR: a socket read under SO_RCVTIMEO is not restarted - a signal, or the
+ * kernel's io_uring notifying this thread, as a server's ring made here may) is read again, until
+ * ANSWER_TIMEOUT_MS from the first read: an interruption is not the server's answer.
  *   fd  the socket; what  the check's name, for the message.
  * Returns 0 when a whole 200 came; -1 (printed) when the connection ended, failed or timed out
  * first, or the answer is another. */
@@ -192,6 +253,7 @@ static int read_answer(int fd, const char *what)
 {
     char answer[2048];
     size_t used = 0;
+    double deadline = monotonic_ms() + ANSWER_TIMEOUT_MS;
     for (;;) {
         answer[used] = 0;
         const char *end = strstr(answer, "\r\n\r\n");
@@ -202,6 +264,8 @@ static int read_answer(int fd, const char *what)
             return -1;
         }
         ssize_t n = read(fd, answer + used, sizeof answer - 1 - used);
+        if (n < 0 && errno == EINTR && monotonic_ms() < deadline)
+            continue;
         if (n <= 0) {
             fprintf(stderr, "forks: %s: %s after %zu octets of the answer\n", what,
                     n == 0 ? "the server closed the connection" : strerror(errno), used);
@@ -443,10 +507,13 @@ static int scenario_listener(int uring)
                 "%d before the stop)\n", descriptors(), before);
         failed = 1;
     }
-    /* the child's copy keeps the socket listening: this connection waits in its queue (a refusal
-       would mean no copy was held, which is not this program's concern: only the worker is) */
-    int c = dial(port);
-    failed |= quiet_cpu("listener: a stopping server's listener held by a child, a connection queued on it");
+    /* the listener was shut before its close: the child's copy keeps a socket that no longer
+       listens, so a connection is refused - never queued where nobody accepts (before the shut, the
+       copy kept the socket listening and the kernel queued this connection on it) */
+    failed |= refused(port, "listener: a stopping server's listener held by a child");
+    /* the shut socket reports EPOLLHUP: a registration the child's copy kept would spin the
+       worker through the grace (its interest leaves before the shut: begin_stop) */
+    failed |= quiet_cpu("listener: a stopping server's listener held by a child, shut");
     httpasm_exchange_respond(atomic_load(&deferred), 200, NULL, 0, (const uint8_t *)body, sizeof body - 1);
     if (read_answer(d, "listener: the deferred answer") != 0)
         failed = 1;
@@ -461,23 +528,163 @@ static int scenario_listener(int uring)
     pthread_join(thread, NULL);
     if (release(child, gate) != 0)
         failed = 1;
-    if (c >= 0)
-        close(c);
     close(d);
     httpasm_server_destroy(server);
     if (!failed)
-        printf("forks: listener (%s): a stopping server's listener held by a child: no more events, the stop finished\n",
+        printf("forks: listener (%s): a stopping server's listener held by a child: refusing, no more events, the stop "
+               "finished\n", uring ? "io_uring" : "epoll");
+    return failed;
+}
+
+/* scenario_restart: scenario 3 (the file's header).
+ *   uring  the backend.
+ * Returns 0, 1 when a check failed (printed), 2 when the setup failed. */
+static int scenario_restart(int uring)
+{
+    httpasm_server *server = start_server(uring);
+    if (server == NULL)
+        return 2;
+    uint16_t port = httpasm_server_port(server);
+    int gate = -1;
+    pid_t child = hold(&gate);
+    if (child < 0) {
+        httpasm_server_destroy(server);
+        return 2;
+    }
+
+    int failed = 0;
+    httpasm_server_stop(server);
+    failed |= refused(port, "restart: a stopped server's listener held by a child");
+    int started = httpasm_server_start(server);
+    if (started != 0 || httpasm_server_port(server) != port) {
+        fprintf(stderr, "forks: restart: the server did not start again on its port (%d, port %u, was %u)\n", started,
+                httpasm_server_port(server), port);
+        release(child, gate);
+        httpasm_server_destroy(server);
+        return 2;
+    }
+    /* every connection reaches the new listener: one that reached a listener the child's copy
+       kept would wait for an answer until ANSWER_TIMEOUT_MS, so the first such ends the loop */
+    for (int i = 0; i < RESTART_CONNECTIONS && !failed; i++) {
+        char what[64];
+        snprintf(what, sizeof what, "restart: connection %d after the restart", i + 1);
+        int fd = dial(port);
+        if (fd < 0 || ask(fd, what) != 0)
+            failed = 1;
+        if (fd >= 0)
+            close(fd);
+    }
+    if (release(child, gate) != 0)
+        failed = 1;
+    httpasm_server_destroy(server);
+    if (!failed)
+        printf("forks: restart (%s): a server stopped while a child held its listener: refusing, then all %d connections "
+               "to its restart served\n", uring ? "io_uring" : "epoll", RESTART_CONNECTIONS);
+    return failed;
+}
+
+/* The C library's pthread_create, found by main (dlsym's RTLD_NEXT: the definition after this
+ * program's own), which the interposed one below calls for every thread it lets be made. */
+static int (*real_pthread_create)(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
+
+/* Scenario 4's fault: set, the next pthread_create - the start's first worker thread, made only
+ * once every worker opened its listener - forks the holder into failed_start_child and
+ * failed_start_gate, and fails with EAGAIN (as a process out of threads would see it), once. */
+static atomic_int fail_next_thread;
+static pid_t failed_start_child = -1;
+static int failed_start_gate = -1;
+
+/* pthread_create: interposed on the C library's for the whole process - libhttpasm.so's calls
+ * through its PLT included, as faults.c's allocator is - passing every call through, but the one
+ * fail_next_thread arms (above). Called before main has found the real one (it is not: nothing
+ * here starts a thread before main), it fails with EAGAIN rather than jump through NULL.
+ *   thread, attributes, start, argument  pthread_create's.
+ * Returns the C library's answer, or EAGAIN for the armed call (no thread made). */
+int pthread_create(pthread_t *thread, const pthread_attr_t *attributes, void *(*start)(void *), void *argument)
+{
+    if (atomic_exchange(&fail_next_thread, 0)) {
+        failed_start_child = hold(&failed_start_gate);
+        return EAGAIN;
+    }
+    if (real_pthread_create == NULL)
+        return EAGAIN;
+    return real_pthread_create(thread, attributes, start, argument);
+}
+
+/* scenario_failed_start: scenario 4 (the file's header).
+ *   uring  the backend.
+ * Returns 0, 1 when a check failed (printed), 2 when the setup failed. */
+static int scenario_failed_start(int uring)
+{
+    httpasm_server_options options;
+    memset(&options, 0, sizeof options);
+    options.handler = handler;
+    options.workers = 1;
+    options.bind_address = htonl(INADDR_LOOPBACK);
+    options.flags = uring ? HTTPASM_SERVER_URING : 0;
+    int error = 0;
+    httpasm_server *server = httpasm_server_create(&options, &error);
+    if (server == NULL) {
+        fprintf(stderr, "forks: failed start: no server (error %d)\n", error);
+        return 2;
+    }
+    failed_start_child = -1;
+    atomic_store(&fail_next_thread, 1);
+    int started = httpasm_server_start(server);
+    atomic_store(&fail_next_thread, 0);             /* (consumed by the start, unless it never got there) */
+    uint16_t port = httpasm_server_port(server);    /* the kernel's choice, learned by the worker's open */
+    if (started != -EAGAIN || failed_start_child < 0 || port == 0) {
+        fprintf(stderr, "forks: failed start: the start did not fail where the interposed pthread_create failed it "
+                "(%d, port %u)\n", started, port);
+        if (failed_start_child >= 0)
+            release(failed_start_child, failed_start_gate);
+        httpasm_server_destroy(server);
+        return 2;
+    }
+
+    /* the start's listeners were listening when the child forked: shut by close_worker before
+       their close, the child's copies hold sockets that no longer listen */
+    int failed = refused(port, "failed start: a failed start's listener held by a child");
+    if (release(failed_start_child, failed_start_gate) != 0)
+        failed = 1;
+    /* nothing of the failed start stays in the way: the next start serves */
+    started = httpasm_server_start(server);
+    if (started != 0) {
+        fprintf(stderr, "forks: failed start: the next start failed (%d)\n", started);
+        failed = 1;
+    } else {
+        int fd = dial(httpasm_server_port(server));
+        if (fd < 0 || ask(fd, "failed start: a connection to the next start") != 0)
+            failed = 1;
+        if (fd >= 0)
+            close(fd);
+    }
+    httpasm_server_destroy(server);
+    if (!failed)
+        printf("forks: failed start (%s): a failed start's listener held by a child: refusing; the next start served\n",
                uring ? "io_uring" : "epoll");
     return failed;
 }
 
-/* main: both scenarios on HTTPASM_TEST_IO's backend. Returns 0, 1 when a check failed, 2 when
- * the setup failed (the worst of the two). */
+/* main: the four scenarios on HTTPASM_TEST_IO's backend, after finding the C library's
+ * pthread_create for the interposed one. Returns 0, 1 when a check failed, 2 when the setup
+ * failed (the worst of the four). */
 int main(void)
 {
+    /* POSIX's way of taking a function's address from dlsym (a void * cast to a function pointer
+       is not C's) */
+    *(void **)&real_pthread_create = dlsym(RTLD_NEXT, "pthread_create");
+    if (real_pthread_create == NULL) {
+        fprintf(stderr, "forks: the C library's pthread_create was not found (%s)\n", dlerror());
+        return 2;
+    }
     const char *io = getenv("HTTPASM_TEST_IO");
     int uring = io != NULL && strcmp(io, "uring") == 0;
-    int first = scenario_connection(uring);
-    int second = scenario_listener(uring);
-    return first > second ? first : second;
+    int results[4] = { scenario_connection(uring), scenario_listener(uring), scenario_restart(uring),
+                       scenario_failed_start(uring) };
+    int worst = 0;
+    for (int i = 0; i < 4; i++)
+        if (results[i] > worst)
+            worst = results[i];
+    return worst;
 }

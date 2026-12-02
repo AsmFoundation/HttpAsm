@@ -189,7 +189,9 @@ run_native() {
   # nothing below it (no stack clash), at v1 and the best tier.
   # tests/native/forks: a child holding copies of the server's descriptors (every fork does until
   # its exec): a closed connection and a stopping server's listener report nothing more, on both
-  # backends (epoll once kept their registrations: a spinning worker and freed memory used).
+  # backends (epoll once kept their registrations: a spinning worker and freed memory used); a
+  # stopped listener and a failed start's refuse connections, and a restart's takes them all (a
+  # listener the child held once kept listening: connections queued nowhere, then reset).
   # tests/native/keylog (4f): the key log logs both sides (this configuration's library), and the
   # NoKeyLog configuration's refuses one (keylog-off: RFC 9850 1.1's conditional compilation).
   echo "run-linux.sh: tests/native/fallback, signals, faults, floods, dates and forks (epoll, io_uring), random, stack, keylog, cpu and tiers, natively" >&2

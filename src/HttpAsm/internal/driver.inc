@@ -55,6 +55,7 @@ EFD_NONBLOCK        equ 0x800
 EFD_CLOEXEC         equ 0x80000
 MSG_NOSIGNAL        equ 0x4000
 MSG_DONTWAIT        equ 0x40    ; this one call never blocks (io_uring: fails with EAGAIN, never waits)
+SHUT_RD             equ 0   ; a listener's: it stops listening, whoever holds copies (begin_stop)
 SHUT_WR             equ 1
 EAGAIN              equ 11
 EINTR               equ 4
