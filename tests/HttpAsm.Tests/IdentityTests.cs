@@ -168,6 +168,62 @@ public sealed unsafe class IdentityTests
     }
 
     /// <summary>
+    /// Names that do not read - in an extensions struct made by hand, which the contract leaves out
+    /// (httpasm_certificate_extensions read every name before an engine asks) and the fuzzer hands
+    /// over - end the search where they start, for both kinds of identifier: a name before them
+    /// still matches (1), a reference none of those before them names answers 0, and nothing past
+    /// the names is read (they lie in native memory of their exact size, against which a read past
+    /// would fault under the fuzzer's guard page and here read the allocator's).
+    /// </summary>
+    [Fact]
+    public void StopsWhereTheNamesStopReading()
+    {
+        Platform.RequireLinuxX64();
+        // a dNSName, an iPAddress, then a dNSName that claims 9 octets and has 1
+        byte[] names = [0x82, 0x0F, .. "www.example.com"u8, 0x87, 0x04, 192, 0, 2, 1, 0x82, 0x09, (byte)'a'];
+        byte[] address = [192, 0, 2, 1], other = [192, 0, 2, 2];
+        byte* copy = (byte*)System.Runtime.InteropServices.NativeMemory.Alloc((nuint)names.Length);
+        // the struct native too: the local functions below take its pointer, not a local's address
+        var extensions = (X509Extensions*)System.Runtime.InteropServices.NativeMemory.AllocZeroed((nuint)sizeof(X509Extensions));
+        try
+        {
+            names.CopyTo(new Span<byte>(copy, names.Length));
+            extensions->SubjectAltNames = copy;
+            extensions->SubjectAltNamesLength = (nuint)names.Length;
+            int Dns(string reference)
+            {
+                byte[] r = Encoding.ASCII.GetBytes(reference);
+                fixed (byte* p = r)
+                {
+                    return Native.IdentityDns(extensions, p, (nuint)r.Length);
+                }
+            }
+
+            int IpOf(byte[] a)
+            {
+                fixed (byte* p = a)
+                {
+                    return Native.IdentityIp(extensions, p, (nuint)a.Length);
+                }
+            }
+
+            Assert.Equal(1, Dns("www.example.com"));
+            Assert.Equal(0, Dns("other.example.com"));                     // the broken name ends it
+            Assert.Equal(1, IpOf(address));
+            Assert.Equal(0, IpOf(other));
+            extensions->SubjectAltNames = copy + names.Length - 3;          // the broken name alone
+            extensions->SubjectAltNamesLength = 3;
+            Assert.Equal(0, Dns("a.example.com"));
+            Assert.Equal(0, IpOf(address));
+        }
+        finally
+        {
+            System.Runtime.InteropServices.NativeMemory.Free(extensions);
+            System.Runtime.InteropServices.NativeMemory.Free(copy);
+        }
+    }
+
+    /// <summary>
     /// The address parser takes RFC 3986's IPv4address (no leading zeros, 0 to 255, four octets)
     /// and IPv6address (RFC 4291 2.2: up to eight groups of 1 to 4 hex digits, "::" once for one
     /// group of zeros or more, an IPv4 tail) - each answer's octets the ones .NET's parser gives - and

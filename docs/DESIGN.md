@@ -4143,8 +4143,10 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
         are no names, addresses octet for octet, the address parser against .NET's - 19 texts
         taken, 37 refused, 16 canary octets past the address checked on every call - and the
         host's choice) and `PathTests`' wildcard-under-exclusion test (16 cases); the coverage
-        gate (every block and branch edge of `identity.asm` but 5 listed: the subjectAltName reads
-        that `httpasm_certificate_extensions` already made, and an empty name no caller passes);
+        gate (every block and branch edge of `identity.asm` but 1 listed, an empty name no caller
+        passes - names that do not read, which `httpasm_certificate_extensions` never hands over,
+        end the search: the fuzzer reaches them and a test does, after CI run 46808811436 found
+        them listed as unreachable);
         mutation testing (36 mutations, 31 of `identity.asm` and 5 of the 6c fix: all caught - two
         after tests were added, the address parser's room check, whose loss wrote two octets
         past the address while the answer still said -1, and the fix's wildcard check);
