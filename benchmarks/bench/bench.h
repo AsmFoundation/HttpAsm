@@ -420,6 +420,24 @@ void bench_path_validate(const bench_build *b, const bench_case *c, long calls);
  * (suite_rivals.c). */
 void bench_chain_verify(const bench_build *b, const bench_case *c, long calls);
 
+/* bench_crl_store_add (M3 step 7a): httpasm_crl_store_add of BENCH_REVOCATION_DIR's 10,000-entry CRL into
+ * an empty store of a room made once (the store init'ed again each call), `calls` times; the CRL
+ * functions found by name in the build - one without them has no rows (suite_rivals.c). */
+void bench_crl_store_add(const bench_build *b, const bench_case *c, long calls);
+
+/* bench_crl_find (M3 step 7a): httpasm_crl_record_find of a serial (the case's data: 1 a listed one, 0
+ * the leaf's, which is not) in that CRL, held in a store made once per build, `calls` times. */
+void bench_crl_find(const bench_build *b, const bench_case *c, long calls);
+
+/* bench_path_revocation (M3 step 7a): httpasm_path_validate of BENCH_REVOCATION_DIR's [leaf, CA] path
+ * with options.revocation over a store holding both CRLs (every certificate judged, hard),
+ * serverAuth at a time inside the validity, `calls` times. */
+void bench_path_revocation(const bench_build *b, const bench_case *c, long calls);
+
+/* bench_chain_revocation (M3 step 7a): httpasm_chain_verify of that path received as a TLS client gets
+ * it, its CRLs consulted as bench_path_revocation's, `calls` times. */
+void bench_chain_revocation(const bench_build *b, const bench_case *c, long calls);
+
 /* bench_identity_host: httpasm_identity_host of the case's host over BENCH_PATH_DIR's ECDSA leaf's
  * extensions, read once in the build's own slot (each call walks the subjectAltName), `calls` times
  * (suite_rivals.c). */
@@ -429,9 +447,10 @@ void bench_identity_host(const bench_build *b, const bench_case *c, long calls);
  * file, benchmarks/bench/limbo.py's packing), each case judged as LimboTests judges it, in the
  * engines' order - the end entity's name, then httpasm_chain_verify under HTTPASM_PATH_STRICT
  * from the received DER to the case's trust store (made once per build, with every verdict
- * checked against the gate's before any timing), then the end entity's keyUsage (suite_rivals.c).
- * A build whose verdicts are not LimboTests' has no rows; the tree's own build aborts the run
- * instead. */
+ * checked against the gate's before any timing) - every certificate judged by the case's CRLs,
+ * when it has any, from a CRL store made once per build (M3 step 7a) - then the end entity's
+ * keyUsage (suite_rivals.c). A build whose verdicts are not LimboTests' (one before CRL stores,
+ * on the CRL cases) has no rows; the tree's own build aborts the run instead. */
 void bench_x509_limbo(const bench_build *b, const bench_case *c, long calls);
 
 /* bench_hkdf_expand: httpasm_hkdf_sha256_expand of the case's length (its data is the info),

@@ -5591,12 +5591,15 @@ static void id_add(void)
  * X509_STORE_CTX over the case's X509_STORE with X509_V_FLAG_X509_STRICT |
  * X509_V_FLAG_PARTIAL_CHAIN, the time, the purpose, the
  * host, address or mailbox and the depth, X509_verify_cert, everything freed - as
- * tests/limbo/openssl.py's `openssl verify` runs each case, but without its CRLs (the library
- * consults none before M3 step 7). Before anything is timed, each side's verdict on every case is
- * checked: the tree's build must give LimboTests' verdicts (an abort otherwise: its rows would time
- * something else than the gate validates), another build that does not (an older one, or one that
- * refuses the options) has no rows; OpenSSL's differences from its recorded verdicts - the CRL
- * cases, which its file judged with their CRLs - are counted on stderr. */
+ * tests/limbo/openssl.py's `openssl verify` runs each case. A case's CRLs (M3 step 7a: limbo.py's
+ * format 2) go with it on both sides: ours in a CRL store made once per case, every certificate
+ * judged by them (options.revocation, hard: LimboTests' judgment); OpenSSL's in the case's
+ * X509_STORE with X509_V_FLAG_CRL_CHECK | X509_V_FLAG_CRL_CHECK_ALL (openssl.py's -crl_check_all).
+ * Before anything is timed, each side's verdict on every case is checked: the tree's build must
+ * give LimboTests' verdicts (an abort otherwise: its rows would time something else than the gate
+ * validates), another build that does not (an older one, without CRL stores, or one that refuses
+ * the options) has no rows; OpenSSL's differences from its recorded verdicts are counted on
+ * stderr. */
 
 enum { LB_GROUPS = 4, LB_FAMILIES = 4 };
 
@@ -5609,10 +5612,10 @@ typedef struct {
     int64_t time;
     const uint8_t *peer;                                /* NUL-terminated (not counted) */
     size_t peer_length;
-    size_t trusted, received;                           /* how many of each */
-    const uint8_t **der;                                /* the trusted certificates, then the received list */
+    size_t trusted, received, crls;                     /* how many of each */
+    const uint8_t **der;                                /* the trusted certificates, the received list, the CRLs */
     size_t *length;
-    void *store;                                        /* OpenSSL's X509_STORE of the trusted ones */
+    void *store;                                        /* OpenSSL's X509_STORE of the trusted ones and the CRLs */
 } lb_case;
 
 /* One row: the families it covers (bit f: limbo.py's family f) and its label with its count. */
@@ -5623,13 +5626,20 @@ typedef struct {
     size_t count;
 } lb_group;
 
-/* A build's state (bench_state's memory): every case's trust store, made by that build, and a
- * work room for the longest list. */
+/* A build's state (bench_state's memory): every case's trust store and CRL store (all zeros for a
+ * case without CRLs), made by that build, and a work room for the longest list. */
 typedef struct {
     httpasm_trust_store *stores;
+    httpasm_crl_store *crl_stores;
     size_t room;
     uint8_t *work;
 } lb_state;
+
+/* A build's CRL store functions (M3 step 7a), found by name: a build before them has none, and runs
+ * no case of CRLs - its verdicts there would not be LimboTests' (no rows for it). */
+typedef size_t (*lb_crl_room_fn)(size_t crls, size_t entries, size_t der_octets);
+typedef int (*lb_crl_init_fn)(httpasm_crl_store *store, void *room, size_t capacity);
+typedef int (*lb_crl_add_fn)(httpasm_crl_store *store, const uint8_t *der, size_t length);
 
 static lb_case *lb_cases;
 static size_t lb_count, lb_most;                        /* the cases; the longest received list */
@@ -5648,6 +5658,10 @@ typedef void *(*openssl_ctx_param_fn)(void *ctx);
 typedef int (*openssl_param_set1_host_fn)(void *param, const char *name, size_t length);
 typedef int (*openssl_param_set1_ip_asc_fn)(void *param, const char *address);
 typedef void (*openssl_sk_pop_free_fn)(void *sk, void (*free_one)(void *));
+typedef int (*openssl_lb_add_crl_fn)(void *store, void *crl);
+static openssl_d2i_crl_fn openssl_lb_d2i_crl;           /* (7a: the cases' CRLs into their stores) */
+static openssl_lb_add_crl_fn openssl_lb_add_crl;
+static openssl_free_fn openssl_lb_crl_free;
 static openssl_ctx_set_flags_fn openssl_lb_set_flags;
 static openssl_ctx_set_depth_fn openssl_lb_set_depth;
 static openssl_ctx_param_fn openssl_lb_param;
@@ -5656,9 +5670,11 @@ static openssl_param_set1_ip_asc_fn openssl_lb_ip;
 static openssl_sk_pop_free_fn openssl_lb_pop_free;
 
 /* lb_ours: one case through a build, as LimboTests' Run judges it - in the engines' order (6g):
- * the end entity's name first (a client judges it before any search), then the path, then the end
- * entity's usages. Returns 1 when the chain is taken, else 0. */
-static int lb_ours(const bench_build *b, const httpasm_trust_store *store, const lb_case *k, uint8_t *work, size_t room)
+ * the end entity's name first (a client judges it before any search), then the path (with the
+ * case's CRLs, crls non-NULL: every certificate judged, hard - 7a), then the end entity's usages.
+ * Returns 1 when the chain is taken, else 0. */
+static int lb_ours(const bench_build *b, const httpasm_trust_store *store, const httpasm_crl_store *crls, const lb_case *k,
+                   uint8_t *work, size_t room)
 {
     httpasm_certificate certificate;
     httpasm_x509_extensions extensions;
@@ -5674,6 +5690,12 @@ static int lb_ours(const bench_build *b, const httpasm_trust_store *store, const
     options.purpose = k->our_purpose;
     options.flags = HTTPASM_PATH_STRICT | (k->has_depth ? HTTPASM_PATH_DEPTH : 0);
     options.depth = k->depth;
+    httpasm_revocation revocation;
+    if (crls != NULL) {
+        memset(&revocation, 0, sizeof revocation);      /* (flags 0: every certificate, hard) */
+        revocation.crls = crls;
+        options.revocation = &revocation;
+    }
     httpasm_chain_result result;
     if (b->api.httpasm_chain_verify(&result, store, k->der + k->trusted, k->length + k->trusted, k->received, &options, work, room) != 0)
         return 0;
@@ -5684,8 +5706,9 @@ static int lb_ours(const bench_build *b, const httpasm_trust_store *store, const
     return 1;
 }
 
-/* lb_theirs: one case through OpenSSL, as tests/limbo/openssl.py's verify judges it (no CRLs).
- * Returns 1 when X509_verify_cert takes the chain. */
+/* lb_theirs: one case through OpenSSL, as tests/limbo/openssl.py's verify judges it (the case's
+ * CRLs in its store, checked for every certificate when it has any). Returns 1 when
+ * X509_verify_cert takes the chain. */
 static int lb_theirs(const lb_case *k)
 {
     const unsigned char *p = k->der[k->trusted];
@@ -5702,6 +5725,8 @@ static int lb_theirs(const lb_case *k)
         void *ctx = openssl_pv_ctx_new();
         openssl_pv_ctx_init(ctx, k->store, leaf, untrusted);
         openssl_lb_set_flags(ctx, 0x20 | 0x80000);      /* X509_V_FLAG_X509_STRICT | X509_V_FLAG_PARTIAL_CHAIN */
+        if (k->crls != 0)
+            openssl_lb_set_flags(ctx, 0x4 | 0x8);       /* X509_V_FLAG_CRL_CHECK | X509_V_FLAG_CRL_CHECK_ALL (set_flags adds) */
         openssl_pv_set_time(ctx, 0, k->time);
         openssl_pv_set_purpose(ctx, (int)k->their_purpose);
         void *param = openssl_lb_param(ctx);
@@ -5722,18 +5747,24 @@ static int lb_theirs(const lb_case *k)
 }
 
 /* lb_init: bench_state's init for a build - every case's trust store made by it (an anchor it
- * refuses left out, as LimboTests leaves it out), the work room, and every verdict checked against
- * LimboTests'. Returns 0, or 1 when the build cannot run the cases: memory, or verdicts that are
- * not the gate's - an abort for the tree's own build, whose rows must time what the gate holds. */
+ * refuses left out, as LimboTests leaves it out), every case's CRL store (each CRL added, the ones
+ * the store refuses left out, as LimboTests' store leaves them out), the work room, and every
+ * verdict checked against LimboTests'. Returns 0, or 1 when the build cannot run the cases:
+ * memory, CRLs without the build's CRL stores (one before M3 step 7a), or verdicts that are not
+ * the gate's - an abort for the tree's own build, whose rows must time what the gate holds. */
 static int lb_init(const bench_build *b, void *memory, size_t size)
 {
     (void)size;
     lb_state *s = (lb_state *)memory;
     s->stores = calloc(lb_count, sizeof *s->stores);
+    s->crl_stores = calloc(lb_count, sizeof *s->crl_stores);
     s->room = b->api.httpasm_chain_work(lb_most < HTTPASM_CHAIN_MAX ? lb_most : HTTPASM_CHAIN_MAX);
     s->work = malloc(s->room);
-    if (s->stores == NULL || s->work == NULL)
+    if (s->stores == NULL || s->crl_stores == NULL || s->work == NULL)
         return 1;
+    lb_crl_room_fn crl_room = (lb_crl_room_fn)dlsym(b->handle, "httpasm_crl_store_room");
+    lb_crl_init_fn crl_init = (lb_crl_init_fn)dlsym(b->handle, "httpasm_crl_store_init");
+    lb_crl_add_fn crl_add = (lb_crl_add_fn)dlsym(b->handle, "httpasm_crl_store_add");
     for (size_t i = 0; i < lb_count; i++) {
         const lb_case *k = &lb_cases[i];
         size_t octets = 0;
@@ -5745,10 +5776,27 @@ static int lb_init(const bench_build *b, void *memory, size_t size)
             return 1;
         for (size_t t = 0; t < k->trusted; t++)
             (void)b->api.httpasm_trust_store_add(&s->stores[i], k->der[t], k->length[t]);
+        if (k->crls == 0)
+            continue;
+        if (crl_room == NULL || crl_init == NULL || crl_add == NULL)
+            return 1;                                   /* a build before CRL stores: no rows */
+        /* the room for the case's CRLs: entries bounded by their octets (an entry is 20 at least) */
+        const uint8_t *const *crl_der = k->der + k->trusted + k->received;
+        const size_t *crl_length = k->length + k->trusted + k->received;
+        size_t crl_octets = 0;
+        for (size_t c = 0; c < k->crls; c++)
+            crl_octets += crl_length[c];
+        size_t crl_capacity = crl_room(k->crls, crl_octets / 20, crl_octets);
+        void *crl_memory = malloc(crl_capacity);    /* (kept for the run, as the trust store's) */
+        if (crl_memory == NULL || crl_init(&s->crl_stores[i], crl_memory, crl_capacity) != 0)
+            return 1;
+        for (size_t c = 0; c < k->crls; c++)
+            (void)crl_add(&s->crl_stores[i], crl_der[c], crl_length[c]);
     }
     size_t differ = 0;
     for (size_t i = 0; i < lb_count; i++) {
-        if (lb_ours(b, &s->stores[i], &lb_cases[i], s->work, s->room) != lb_cases[i].ours) {
+        const httpasm_crl_store *crls = lb_cases[i].crls != 0 ? &s->crl_stores[i] : NULL;
+        if (lb_ours(b, &s->stores[i], crls, &lb_cases[i], s->work, s->room) != lb_cases[i].ours) {
             if (differ++ < 5)
                 fprintf(stderr, "bench: rivals: x509-limbo: build %s answers %s otherwise than LimboTests\n", b->name, lb_cases[i].id);
         }
@@ -5774,7 +5822,8 @@ void bench_x509_limbo(const bench_build *b, const bench_case *c, long calls)
     for (long call = 0; call < calls; call++)
         for (size_t i = 0; i < lb_count; i++)
             if ((g->families >> lb_cases[i].family) & 1u)
-                taken += (size_t)lb_ours(b, &s->stores[i], &lb_cases[i], s->work, s->room);
+                taken += (size_t)lb_ours(b, &s->stores[i], lb_cases[i].crls != 0 ? &s->crl_stores[i] : NULL, &lb_cases[i], s->work,
+                                         s->room);
     bench_sink = taken;
 }
 
@@ -5820,8 +5869,8 @@ static int lb_load(const char *path)
     uint32_t version, count;
     LB_U32(version);
     LB_U32(count);
-    if (version != 1 || count == 0)
-        goto short_file;
+    if (version != 2 || count == 0)
+        goto short_file;                                /* (version 1 had no CRLs: bench.sh packs again) */
     lb_cases = calloc(count, sizeof *lb_cases);
     if (lb_cases == NULL)
         goto short_file;
@@ -5850,39 +5899,40 @@ static int lb_load(const char *path)
         at += n + 1;
         if (k->family >= LB_FAMILIES)
             goto short_file;
-        size_t trusted, received;
-        LB_U16(trusted);
-        const uint8_t *trusted_at = at;
-        for (size_t t = 0; t < trusted; t++) {          /* (a first walk: the count of both lists) */
-            uint32_t length;
-            LB_U32(length);
-            LB_NEED(length);
-            at += length;
+        /* the three lists - trusted, received, CRLs - each a u16 count of (u32 length, DER): a first
+           walk checks them and counts, a second fills der[] and length[] in that order */
+        size_t counts[3];
+        const uint8_t *starts[3];
+        for (int list = 0; list < 3; list++) {
+            LB_U16(counts[list]);
+            starts[list] = at;
+            for (size_t e = 0; e < counts[list]; e++) {
+                uint32_t length;
+                LB_U32(length);
+                LB_NEED(length);
+                at += length;
+            }
         }
-        LB_U16(received);
-        if (received == 0)
-            goto short_file;
-        k->trusted = trusted, k->received = received;
-        k->der = malloc((trusted + received) * sizeof *k->der);
-        k->length = malloc((trusted + received) * sizeof *k->length);
+        if (counts[1] == 0)
+            goto short_file;                            /* no end entity */
+        k->trusted = counts[0], k->received = counts[1], k->crls = counts[2];
+        size_t all = counts[0] + counts[1] + counts[2];
+        k->der = malloc(all * sizeof *k->der);
+        k->length = malloc(all * sizeof *k->length);
         if (k->der == NULL || k->length == NULL)
             goto short_file;
-        const uint8_t *walk = trusted_at;
-        for (size_t t = 0; t < trusted; t++) {
-            uint32_t length;
-            memcpy(&length, walk, 4);
-            k->der[t] = walk + 4, k->length[t] = length;
-            walk += 4 + length;
+        size_t slot = 0;
+        for (int list = 0; list < 3; list++) {
+            const uint8_t *walk = starts[list];
+            for (size_t e = 0; e < counts[list]; e++, slot++) {
+                uint32_t length;
+                memcpy(&length, walk, 4);
+                k->der[slot] = walk + 4, k->length[slot] = length;
+                walk += 4 + length;
+            }
         }
-        for (size_t r = 0; r < received; r++) {
-            uint32_t length;
-            LB_U32(length);
-            LB_NEED(length);
-            k->der[trusted + r] = at, k->length[trusted + r] = length;
-            at += length;
-        }
-        if (received > lb_most)
-            lb_most = received;
+        if (k->received > lb_most)
+            lb_most = k->received;
     }
 #undef LB_U32
 #undef LB_U16
@@ -5924,11 +5974,15 @@ static void lb_add(void)
         openssl_lb_email = (openssl_param_set1_host_fn)dlsym(crypto, "X509_VERIFY_PARAM_set1_email");
         openssl_lb_ip = (openssl_param_set1_ip_asc_fn)dlsym(crypto, "X509_VERIFY_PARAM_set1_ip_asc");
         openssl_lb_pop_free = (openssl_sk_pop_free_fn)dlsym(crypto, "OPENSSL_sk_pop_free");
+        openssl_lb_d2i_crl = (openssl_d2i_crl_fn)dlsym(crypto, "d2i_X509_CRL");
+        openssl_lb_add_crl = (openssl_lb_add_crl_fn)dlsym(crypto, "X509_STORE_add_crl");
+        openssl_lb_crl_free = (openssl_free_fn)dlsym(crypto, "X509_CRL_free");
         openssl = openssl_pv_d2i != NULL && openssl_pv_sk_new != NULL && openssl_pv_sk_push != NULL && openssl_pv_ctx_new != NULL
             && openssl_pv_ctx_init != NULL && openssl_pv_set_purpose != NULL && openssl_pv_set_time != NULL && openssl_pv_verify != NULL
             && openssl_pv_ctx_free != NULL && openssl_pv_x509_free != NULL && openssl_pv_store_new != NULL && openssl_pv_add_cert != NULL
             && openssl_lb_set_flags != NULL && openssl_lb_set_depth != NULL && openssl_lb_param != NULL && openssl_lb_host != NULL
-            && openssl_lb_email != NULL && openssl_lb_ip != NULL && openssl_lb_pop_free != NULL;
+            && openssl_lb_email != NULL && openssl_lb_ip != NULL && openssl_lb_pop_free != NULL && openssl_lb_d2i_crl != NULL
+            && openssl_lb_add_crl != NULL && openssl_lb_crl_free != NULL;
     }
     if (openssl) {
         size_t differ = 0;
@@ -5944,12 +5998,20 @@ static void lb_add(void)
                     openssl_pv_x509_free(x);
                 }
             }
+            for (size_t c = 0; openssl && c < k->crls; c++) {
+                const unsigned char *p = k->der[k->trusted + k->received + c];
+                void *crl = openssl_lb_d2i_crl(NULL, &p, (long)k->length[k->trusted + k->received + c]);
+                if (crl != NULL) {
+                    openssl_lb_add_crl(k->store, crl);  /* (-CRLfile's: a CRL that does not decode left out) */
+                    openssl_lb_crl_free(crl);
+                }
+            }
             if (openssl && lb_theirs(k) != k->theirs)
                 differ++;
         }
         if (openssl)
-            fprintf(stderr, "bench: rivals: x509-limbo: OpenSSL gives %zu of %zu verdicts otherwise than its file recorded"
-                            " (which ran the CRL cases with their CRLs)\n", differ, lb_count);
+            fprintf(stderr, "bench: rivals: x509-limbo: OpenSSL gives %zu of %zu verdicts otherwise than its file recorded\n", differ,
+                    lb_count);
     }
     for (int g = 0; g < LB_GROUPS; g++) {
         lb_group *group = &lb_groups[g];
@@ -5971,6 +6033,420 @@ static void lb_add(void)
         c.calls = 1;                                    /* a call is a pass: seconds already */
         bench_add(&c);
     }
+}
+
+/* ---- revocation (M3 step 7a): BENCH_REVOCATION_DIR's fixtures (tests/HttpAsm.Tests/data/revocation,
+ * RevocationTests.WritesTheBenchmarksCrls: a P-256 root, CA and leaf as a web PKI's, the root's CRL
+ * for the CA - a few entries - and the CA's CRL for the leaf: 10,000 entries of 16-octet serials in
+ * revocation order, the leaf's not among them; each CRL as a CA's tooling writes it, with its
+ * authority key identifier and number). The cases:
+ *   - crl_store_add: the CA's CRL added to an empty store - read whole, its extensions read, its
+ *     10,000 entries indexed and sorted, its issuer's canonical form hashed. OpenSSL: d2i_X509_CRL
+ *     (every entry decoded) and one X509_CRL_get0_by_serial (which sorts the entries the first
+ *     time: OpenSSL's own index), then X509_CRL_free - what loading a CRL for lookups costs each;
+ *   - crl_find, a hit and a miss: one serial sought in it. Ours: httpasm_crl_record_find (a binary
+ *     search; the names compared). OpenSSL: X509_CRL_get0_by_serial on the CRL decoded and sorted
+ *     once;
+ *   - path_validate and chain_verify with revocation: the [leaf, CA] path validated with both CRLs
+ *     consulted for every certificate (hard). Ours: httpasm_path_validate / httpasm_chain_verify with
+ *     options.revocation over a store holding both. OpenSSL: X509_verify_cert with both CRLs in the
+ *     X509_STORE and X509_V_FLAG_CRL_CHECK | X509_V_FLAG_CRL_CHECK_ALL, the leaf and the CA decoded
+ *     each call (as openssl_path_validate does) - the CRLs' signatures verified each call by both.
+ * The CRL functions are found by name in each build (not in BENCH_API: an A/B's older build without
+ * them has no rows for these cases, and keeps its rows elsewhere). */
+
+enum { RV_FILES = 5 };
+
+/* The fixtures: root, ca, leaf (DER), root.crl, ca.crl (DER); the leaf's and a listed serial. */
+typedef struct {
+    uint8_t *der[RV_FILES];
+    size_t length[RV_FILES];
+    const uint8_t *leaf_serial, *listed_serial;          /* INTEGER contents, inside der[2] and der[4] */
+    size_t leaf_serial_length, listed_serial_length;
+    const uint8_t *leaf_issuer;                          /* the leaf's issuer Name (whole DER), inside der[2] */
+    size_t leaf_issuer_length;
+    void *x509_root, *store, *crl_ca;                    /* OpenSSL's root, its store with both CRLs, the CA's CRL (sorted) */
+    void *leaf_serial_asn1, *listed_serial_asn1;         /* the two serials as ASN1_INTEGERs */
+} rv_fixture;
+static rv_fixture rv;
+
+/* One build's revocation functions (found by name) and its prepared stores. */
+typedef size_t (*rv_room_fn)(size_t crls, size_t entries, size_t der_octets);
+typedef int (*rv_init_fn)(httpasm_crl_store *store, void *room, size_t capacity);
+typedef int (*rv_add_fn)(httpasm_crl_store *store, const uint8_t *der, size_t length);
+typedef const httpasm_crl_record *(*rv_record_fn)(const httpasm_crl_store *store, size_t i);
+typedef int (*rv_find_fn)(const httpasm_crl_record *record, httpasm_crl_entry *entry, const uint8_t *serial, size_t serial_length,
+                          const uint8_t *issuer, size_t issuer_length);
+typedef struct {
+    rv_room_fn room;
+    rv_init_fn init;
+    rv_add_fn add;
+    rv_record_fn record;
+    rv_find_fn find;
+    httpasm_trust_store trust;                           /* the root */
+    httpasm_crl_store crls;                              /* both CRLs */
+    httpasm_revocation revocation;                       /* over them: every certificate, hard */
+    uint8_t *add_room;                                   /* crl_store_add's room for the CA's CRL alone */
+    size_t add_capacity;
+    uint8_t *path_work, *chain_work;
+} rv_state;
+
+/* (d2i_X509_CRL's and X509_CRL_get0_by_serial's types are the CRL parsing cases' own, above:
+ * openssl_d2i_crl_fn, openssl_crl_by_serial_fn; these rows find their own pointers, as a run may
+ * select them alone) */
+typedef int (*openssl_store_add_crl_fn)(void *store, void *crl);
+typedef int (*openssl_store_set_flags_fn)(void *store, unsigned long flags);
+typedef void *(*openssl_d2i_integer_fn)(void **a, const unsigned char **pp, long length);
+static openssl_d2i_crl_fn openssl_rv_d2i_crl;
+static openssl_crl_by_serial_fn openssl_rv_by_serial;
+static openssl_free_fn openssl_rv_crl_free;
+static openssl_store_add_crl_fn openssl_rv_add_crl;
+static openssl_store_set_flags_fn openssl_rv_set_flags;
+static openssl_d2i_integer_fn openssl_rv_d2i_integer;
+
+/* rv_init: bench_state's init for a build - its revocation functions found by name (an older build
+ * without them refuses: no rows), the root in a trust store, both CRLs in a CRL store, the rooms;
+ * the path must validate with the CRLs (the tree's build aborts the run otherwise). */
+static int rv_init(const bench_build *b, void *memory, size_t size)
+{
+    (void)size;
+    rv_state *s = (rv_state *)memory;
+    s->room = (rv_room_fn)dlsym(b->handle, "httpasm_crl_store_room");
+    s->init = (rv_init_fn)dlsym(b->handle, "httpasm_crl_store_init");
+    s->add = (rv_add_fn)dlsym(b->handle, "httpasm_crl_store_add");
+    s->record = (rv_record_fn)dlsym(b->handle, "httpasm_crl_store_record");
+    s->find = (rv_find_fn)dlsym(b->handle, "httpasm_crl_record_find");
+    if (s->room == NULL || s->init == NULL || s->add == NULL || s->record == NULL || s->find == NULL)
+        return 1;                                       /* a build before step 7a */
+    size_t trust_size = b->api.httpasm_trust_store_room(1, rv.length[0]);
+    void *trust_room = malloc(trust_size);              /* (kept for the run: the stores live in their rooms) */
+    httpasm_crl crl;
+    memset(&crl, 0, sizeof crl);
+    size_t entries = 0;
+    for (int k = 3; k < 5; k++) {
+        httpasm_crl one;
+        if (dlsym(b->handle, "httpasm_crl_read") != NULL
+            && ((int (*)(httpasm_crl *, const uint8_t *, size_t))dlsym(b->handle, "httpasm_crl_read"))(&one, rv.der[k], rv.length[k]) == 0)
+            entries += one.entries;
+    }
+    size_t crl_size = s->room(2, entries, rv.length[3] + rv.length[4]);
+    void *crl_room = malloc(crl_size);
+    s->add_capacity = s->room(1, entries, rv.length[4]);
+    s->add_room = malloc(s->add_capacity);
+    s->path_work = malloc(b->api.httpasm_path_work(2));
+    s->chain_work = malloc(b->api.httpasm_chain_work(2));
+    if (trust_room == NULL || crl_room == NULL || s->add_room == NULL || s->path_work == NULL || s->chain_work == NULL
+        || b->api.httpasm_trust_store_init(&s->trust, trust_room, trust_size) != 0
+        || b->api.httpasm_trust_store_add(&s->trust, rv.der[0], rv.length[0]) != 1 || s->init(&s->crls, crl_room, crl_size) != 0
+        || s->add(&s->crls, rv.der[3], rv.length[3]) != 1 || s->add(&s->crls, rv.der[4], rv.length[4]) != 1)
+        return 1;
+    memset(&s->revocation, 0, sizeof s->revocation);
+    s->revocation.crls = &s->crls;
+    httpasm_path_options options;
+    memset(&options, 0, sizeof options);
+    options.time = pv_time;
+    options.purpose = 1u << 1;
+    options.revocation = &s->revocation;
+    const uint8_t *path[2] = { rv.der[2], rv.der[1] };
+    size_t lengths[2] = { rv.length[2], rv.length[1] };
+    httpasm_path_result result;
+    if (b->api.httpasm_path_validate(&result, b->api.httpasm_trust_store_anchor(&s->trust, 0), path, lengths, 2, &options, s->path_work,
+                                     b->api.httpasm_path_work(2)) != 0) {
+        fprintf(stderr, "bench: rivals: revocation: build %s refuses the fixtures' path (error %d)\n", b->name, result.error);
+        if (b == bench_first_build())
+            abort();                                    /* the tree's rows would time a refusal */
+        return 1;
+    }
+    return 0;
+}
+
+/* bench_crl_store_add: see bench.h. */
+void bench_crl_store_add(const bench_build *b, const bench_case *c, long calls)
+{
+    (void)c;
+    rv_state *s = (rv_state *)bench_state(b, &rv, sizeof(rv_state), rv_init);
+    if (s == NULL)
+        return;
+    int added = 1;
+    for (long i = 0; i < calls; i++) {
+        httpasm_crl_store store;
+        s->init(&store, s->add_room, s->add_capacity);
+        added &= s->add(&store, rv.der[4], rv.length[4]) == 1;
+    }
+    if (!added) {
+        fprintf(stderr, "bench: rivals: revocation: build %s refuses the CA's CRL\n", b->name);
+        abort();
+    }
+    bench_sink = (size_t)calls;
+}
+
+/* openssl_crl_store_add: d2i_X509_CRL of the CA's CRL, one lookup (OpenSSL sorts the entries at the
+ * first), X509_CRL_free, `calls` times. */
+static void openssl_crl_store_add(const bench_build *b, const bench_case *c, long calls)
+{
+    (void)b;
+    (void)c;
+    int read = 1;
+    for (long i = 0; i < calls; i++) {
+        const unsigned char *p = rv.der[4];
+        void *crl = openssl_rv_d2i_crl(NULL, &p, (long)rv.length[4]);
+        void *revoked = NULL;
+        read &= crl != NULL && openssl_rv_by_serial(crl, &revoked, rv.leaf_serial_asn1) == 0;
+        openssl_rv_crl_free(crl);
+    }
+    if (!read) {
+        fprintf(stderr, "bench: rivals: revocation: OpenSSL does not read the CA's CRL\n");
+        abort();
+    }
+    bench_sink = (size_t)calls;
+}
+
+/* bench_crl_find: see bench.h. The case's data: 1 the listed serial (a hit), 0 the leaf's (a miss). */
+void bench_crl_find(const bench_build *b, const bench_case *c, long calls)
+{
+    rv_state *s = (rv_state *)bench_state(b, &rv, sizeof(rv_state), rv_init);
+    if (s == NULL)
+        return;
+    int hit = *(const int *)c->data;
+    const httpasm_crl_record *record = s->record(&s->crls, 1);     /* the CA's CRL, added second */
+    const uint8_t *serial = hit ? rv.listed_serial : rv.leaf_serial;
+    size_t serial_length = hit ? rv.listed_serial_length : rv.leaf_serial_length;
+    int found = 0;
+    for (long i = 0; i < calls; i++) {
+        httpasm_crl_entry entry;
+        found += s->find(record, &entry, serial, serial_length, rv.leaf_issuer, rv.leaf_issuer_length);
+    }
+    if (found != (hit ? calls : 0)) {
+        fprintf(stderr, "bench: rivals: revocation: build %s finds %d of %ld\n", b->name, found, calls);
+        abort();
+    }
+    bench_sink = (size_t)calls;
+}
+
+/* openssl_crl_find: X509_CRL_get0_by_serial on the CA's CRL (decoded and sorted once), `calls` times. */
+static void openssl_crl_find(const bench_build *b, const bench_case *c, long calls)
+{
+    (void)b;
+    int hit = *(const int *)c->data;
+    void *serial = hit ? rv.listed_serial_asn1 : rv.leaf_serial_asn1;
+    int found = 0;
+    for (long i = 0; i < calls; i++) {
+        void *revoked = NULL;
+        found += openssl_rv_by_serial(rv.crl_ca, &revoked, serial) == 1;
+    }
+    if (found != (hit ? calls : 0)) {
+        fprintf(stderr, "bench: rivals: revocation: OpenSSL finds %d of %ld\n", found, calls);
+        abort();
+    }
+    bench_sink = (size_t)calls;
+}
+
+/* bench_path_revocation: see bench.h. */
+void bench_path_revocation(const bench_build *b, const bench_case *c, long calls)
+{
+    (void)c;
+    rv_state *s = (rv_state *)bench_state(b, &rv, sizeof(rv_state), rv_init);
+    if (s == NULL)
+        return;
+    httpasm_path_options options;
+    memset(&options, 0, sizeof options);
+    options.time = pv_time;
+    options.purpose = 1u << 1;
+    options.revocation = &s->revocation;
+    const uint8_t *path[2] = { rv.der[2], rv.der[1] };
+    size_t lengths[2] = { rv.length[2], rv.length[1] };
+    const httpasm_trust_anchor *anchor = b->api.httpasm_trust_store_anchor(&s->trust, 0);
+    size_t room = b->api.httpasm_path_work(2);
+    int status = 0;
+    for (long i = 0; i < calls; i++) {
+        httpasm_path_result result;
+        status |= b->api.httpasm_path_validate(&result, anchor, path, lengths, 2, &options, s->path_work, room);
+    }
+    if (status != 0)
+        abort();
+    bench_sink = (size_t)calls;
+}
+
+/* bench_chain_revocation: see bench.h. */
+void bench_chain_revocation(const bench_build *b, const bench_case *c, long calls)
+{
+    (void)c;
+    rv_state *s = (rv_state *)bench_state(b, &rv, sizeof(rv_state), rv_init);
+    if (s == NULL)
+        return;
+    httpasm_path_options options;
+    memset(&options, 0, sizeof options);
+    options.time = pv_time;
+    options.purpose = 1u << 1;
+    options.revocation = &s->revocation;
+    const uint8_t *list[2] = { rv.der[2], rv.der[1] };
+    size_t lengths[2] = { rv.length[2], rv.length[1] };
+    size_t room = b->api.httpasm_chain_work(2);
+    int status = 0;
+    for (long i = 0; i < calls; i++) {
+        httpasm_chain_result result;
+        status |= b->api.httpasm_chain_verify(&result, &s->trust, list, lengths, 2, &options, s->chain_work, room);
+    }
+    if (status != 0)
+        abort();
+    bench_sink = (size_t)calls;
+}
+
+/* openssl_path_revocation: X509_verify_cert over [leaf, CA] with both CRLs consulted for every
+ * certificate (the store's flags), the leaf and the CA decoded each call, `calls` times. */
+static void openssl_path_revocation(const bench_build *b, const bench_case *c, long calls)
+{
+    (void)b;
+    (void)c;
+    int verified = 1;
+    for (long i = 0; i < calls; i++) {
+        const unsigned char *p = rv.der[2], *q = rv.der[1];
+        void *leaf = openssl_pv_d2i(NULL, &p, (long)rv.length[2]);
+        void *ca = openssl_pv_d2i(NULL, &q, (long)rv.length[1]);
+        void *untrusted = openssl_pv_sk_new();
+        openssl_pv_sk_push(untrusted, ca);
+        void *ctx = openssl_pv_ctx_new();
+        openssl_pv_ctx_init(ctx, rv.store, leaf, untrusted);
+        openssl_pv_set_purpose(ctx, 2);                 /* X509_PURPOSE_SSL_SERVER */
+        openssl_pv_set_time(ctx, 0, pv_time);
+        verified &= openssl_pv_verify(ctx) == 1;
+        openssl_pv_ctx_free(ctx);
+        openssl_pv_sk_free(untrusted);
+        openssl_pv_x509_free(ca);
+        openssl_pv_x509_free(leaf);
+    }
+    if (!verified) {
+        fprintf(stderr, "bench: rivals: revocation: OpenSSL does not verify the chain with its CRLs\n");
+        abort();
+    }
+    bench_sink = (size_t)calls;
+}
+
+static bench_rival rv_add_rivals[] = { { openssl_name, openssl_crl_store_add } };
+static bench_rival rv_find_rivals[] = { { openssl_name, openssl_crl_find } };
+static bench_rival rv_path_rivals[] = { { openssl_name, openssl_path_revocation } };
+
+/* rv_element: the DER element at p (before end) - *contents and *length its contents - for a light
+ * walk of the fixtures' fields (DER: definite lengths, short or up to three octets long). Returns
+ * where the next element starts, or NULL when no element fits there. */
+static const uint8_t *rv_element(const uint8_t *p, const uint8_t *end, const uint8_t **contents, size_t *length)
+{
+    if (p + 2 > end)
+        return NULL;
+    size_t l = p[1], h = 2;
+    if (l & 0x80) {
+        size_t n = l & 0x7F;
+        if (n == 0 || n > 3 || p + 2 + n > end)
+            return NULL;
+        l = 0;
+        for (size_t i = 0; i < n; i++)
+            l = (l << 8) | p[2 + i];
+        h += n;
+    }
+    if (p + h + l > end)
+        return NULL;
+    *contents = p + h;
+    *length = l;
+    return p + h + l;                                   /* the next element */
+}
+
+/* rv_add: the revocation cases (BENCH_REVOCATION_DIR's files), OpenSSL beside each when its CRL and
+ * store functions load and it verifies the chain with the CRLs. */
+static void rv_add(void)
+{
+    const char *dir = getenv("BENCH_REVOCATION_DIR");
+    if (dir == NULL)
+        return;
+    static const char *const parts[RV_FILES] = { "root.der", "ca.der", "leaf.der", "root.crl", "ca.crl" };
+    for (int k = 0; k < RV_FILES; k++) {
+        char path[1024];
+        snprintf(path, sizeof path, "%s/%s", dir, parts[k]);
+        FILE *f = fopen(path, "rb");
+        if (f == NULL) {
+            fprintf(stderr, "bench: rivals: %s: the revocation fixtures are not all there\n", path);
+            return;
+        }
+        fseek(f, 0, SEEK_END);
+        long n = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        rv.der[k] = malloc((size_t)n);
+        rv.length[k] = rv.der[k] != NULL ? fread(rv.der[k], 1, (size_t)n, f) : 0;
+        fclose(f);
+        if (rv.length[k] != (size_t)n)
+            return;
+    }
+    /* the leaf's serial and issuer: Certificate { TBSCertificate { [0] version, serial, sig, issuer ... } } */
+    const uint8_t *cert, *tbs, *field, *end;
+    size_t cert_length, tbs_length, field_length;
+    if (rv_element(rv.der[2], rv.der[2] + rv.length[2], &cert, &cert_length) == NULL
+        || rv_element(cert, cert + cert_length, &tbs, &tbs_length) == NULL)
+        return;
+    end = tbs + tbs_length;
+    const uint8_t *next = rv_element(tbs, end, &field, &field_length);            /* [0] version */
+    const uint8_t *serial_element = next;
+    next = rv_element(next, end, &rv.leaf_serial, &rv.leaf_serial_length);      /* serialNumber */
+    next = next != NULL ? rv_element(next, end, &field, &field_length) : NULL;  /* signature */
+    const uint8_t *issuer = next;
+    next = next != NULL ? rv_element(next, end, &field, &field_length) : NULL;  /* issuer */
+    if (next == NULL)
+        return;
+    rv.leaf_issuer = issuer;
+    rv.leaf_issuer_length = (size_t)(next - issuer);
+    /* a listed serial: the CA's CRL's first entry - CertificateList { TBSCertList { version, sig,
+       issuer, thisUpdate, nextUpdate, revokedCertificates { { serial, ... } ... } ... } } */
+    const uint8_t *list, *tbl, *revoked, *entry;
+    size_t list_length, tbl_length, revoked_length, entry_length;
+    if (rv_element(rv.der[4], rv.der[4] + rv.length[4], &list, &list_length) == NULL
+        || rv_element(list, list + list_length, &tbl, &tbl_length) == NULL)
+        return;
+    end = tbl + tbl_length;
+    next = tbl;
+    for (int i = 0; i < 5 && next != NULL; i++)                                 /* version .. nextUpdate */
+        next = rv_element(next, end, &field, &field_length);
+    if (next == NULL || rv_element(next, end, &revoked, &revoked_length) == NULL
+        || rv_element(revoked, revoked + revoked_length, &entry, &entry_length) == NULL
+        || rv_element(entry, entry + entry_length, &rv.listed_serial, &rv.listed_serial_length) == NULL)
+        return;
+    void *crypto = openssl_load_sha1() == 0 ? dlopen("libcrypto.so.3", RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD) : NULL;
+    int openssl = crypto != NULL && openssl_pv_d2i != NULL && openssl_pv_store_new != NULL;     /* (pv_add loaded these) */
+    if (openssl) {
+        openssl_rv_d2i_crl = (openssl_d2i_crl_fn)dlsym(crypto, "d2i_X509_CRL");
+        openssl_rv_by_serial = (openssl_crl_by_serial_fn)dlsym(crypto, "X509_CRL_get0_by_serial");
+        openssl_rv_crl_free = (openssl_free_fn)dlsym(crypto, "X509_CRL_free");
+        openssl_rv_add_crl = (openssl_store_add_crl_fn)dlsym(crypto, "X509_STORE_add_crl");
+        openssl_rv_set_flags = (openssl_store_set_flags_fn)dlsym(crypto, "X509_STORE_set_flags");
+        openssl_rv_d2i_integer = (openssl_d2i_integer_fn)dlsym(crypto, "d2i_ASN1_INTEGER");
+        openssl = openssl_rv_d2i_crl != NULL && openssl_rv_by_serial != NULL && openssl_rv_crl_free != NULL && openssl_rv_add_crl != NULL
+            && openssl_rv_set_flags != NULL && openssl_rv_d2i_integer != NULL;
+    }
+    if (openssl) {
+        const unsigned char *p = rv.der[0];
+        rv.x509_root = openssl_pv_d2i(NULL, &p, (long)rv.length[0]);
+        rv.store = openssl_pv_store_new();
+        const unsigned char *r = rv.der[3], *a = rv.der[4], *a2 = rv.der[4];
+        void *root_crl = openssl_rv_d2i_crl(NULL, &r, (long)rv.length[3]);
+        void *ca_crl = openssl_rv_d2i_crl(NULL, &a, (long)rv.length[4]);
+        rv.crl_ca = openssl_rv_d2i_crl(NULL, &a2, (long)rv.length[4]);
+        const unsigned char *s1 = serial_element, *s2 = rv.listed_serial - 2;  /* the INTEGERs whole (short lengths) */
+        rv.leaf_serial_asn1 = openssl_rv_d2i_integer(NULL, &s1, (long)(rv.leaf_serial_length + 2));
+        rv.listed_serial_asn1 = openssl_rv_d2i_integer(NULL, &s2, (long)(rv.listed_serial_length + 2));
+        openssl = rv.x509_root != NULL && rv.store != NULL && root_crl != NULL && ca_crl != NULL && rv.crl_ca != NULL
+            && rv.leaf_serial_asn1 != NULL && rv.listed_serial_asn1 != NULL && openssl_pv_add_cert(rv.store, rv.x509_root) == 1
+            && openssl_rv_add_crl(rv.store, root_crl) == 1 && openssl_rv_add_crl(rv.store, ca_crl) == 1
+            && openssl_rv_set_flags(rv.store, 0x4 | 0x8) == 1;  /* X509_V_FLAG_CRL_CHECK | X509_V_FLAG_CRL_CHECK_ALL */
+        void *revoked = NULL;
+        openssl = openssl && openssl_rv_by_serial(rv.crl_ca, &revoked, rv.leaf_serial_asn1) == 0;   /* (sorted now) */
+    }
+    static const int miss = 0, hit = 1;
+    size_t ca_crl_octets = rv.length[4];
+    add("crl_store_add", "a CA's CRL of 10,000 entries (read, indexed and sorted)", &rv, ca_crl_octets, bench_crl_store_add,
+        openssl ? rv_add_rivals : NULL, openssl ? 1 : 0);
+    add("crl_find", "a serial it lists (of 10,000)", &hit, 0, bench_crl_find, openssl ? rv_find_rivals : NULL, openssl ? 1 : 0);
+    add("crl_find", "a serial it does not list (of 10,000)", &miss, 0, bench_crl_find, openssl ? rv_find_rivals : NULL, openssl ? 1 : 0);
+    add("path_validate", "the ECDSA chain, both CRLs consulted (every certificate, hard)", &rv, rv.length[1] + rv.length[2],
+        bench_path_revocation, openssl ? rv_path_rivals : NULL, openssl ? 1 : 0);
+    add("chain_verify", "the ECDSA chain, both CRLs consulted (every certificate, hard)", &rv, rv.length[1] + rv.length[2],
+        bench_chain_revocation, openssl ? rv_path_rivals : NULL, openssl ? 1 : 0);
 }
 
 /* add: registers one rivals case. name, input, data, length: as bench_case's (the octets are the
@@ -6073,6 +6549,7 @@ void bench_suite_rivals(void)
     ts_add();                               /* M3 step 6b: the system bundle into a store, and a search of it */
     pr_add();                               /* the PEM reader (v2: sixteen characters a step) */
     pv_add();                               /* M3 step 6c: a server's chain validated from its root */
+    rv_add();                               /* M3 step 7a: CRLs - their store, lookups, a path with them */
     id_add();                               /* M3 step 6e: its leaf's service identity (pv_add read the leaf) */
     lb_add();                               /* M3 step 6g: x509-limbo's suite, when BENCH_LIMBO names it */
     int pbkdf2 = openssl_load_pbkdf2() == 0;

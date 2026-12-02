@@ -241,10 +241,10 @@ public sealed unsafe class LimboTests
     /// <param name="PeerKind">The expected peer name's kind (DNS, IP, RFC822), or null.</param>
     /// <param name="PeerName">Its value, or null.</param>
     /// <param name="MaxDepth">max_chain_depth, or null.</param>
-    /// <param name="Crls">How many CRLs the case supplies.</param>
+    /// <param name="Crls">The CRLs the case supplies (DER), consulted since step 7a (RFC 5280 6.3).</param>
     /// <param name="ExpectSuccess">limbo's verdict: SUCCESS.</param>
     private sealed record LimboCase(string Id, string[] Features, bool Client, byte[][] Trusted, byte[][] Received, long? Time,
-        string[] KeyUsage, string[] Purposes, string? PeerKind, string? PeerName, int? MaxDepth, int Crls, bool ExpectSuccess);
+        string[] KeyUsage, string[] Purposes, string? PeerKind, string? PeerName, int? MaxDepth, byte[][] Crls, bool ExpectSuccess);
 
     /// <summary>The pinned limbo.json (tests/tools.sh's), or the test ends (Vectors.Path's rule).</summary>
     /// <returns>Its path.</returns>
@@ -285,14 +285,14 @@ public sealed unsafe class LimboTests
                 kind,
                 value,
                 depth,
-                Strings("crls").Length,
+                [.. Strings("crls").Select(Pem)],
                 t.GetProperty("expected_result").GetString() == "SUCCESS"));
         }
 
         return cases;
     }
 
-    /// <summary>A PEM block's DER (limbo's certificates: one block each).</summary>
+    /// <summary>A PEM block's DER (limbo's certificates and, 7a, CRLs: one block each).</summary>
     /// <param name="pem">The block's text.</param>
     /// <returns>Its octets.</returns>
     /// <exception cref="InvalidDataException">No PEM block.</exception>
@@ -303,7 +303,7 @@ public sealed unsafe class LimboTests
         int end = pem.IndexOf("-----END ", StringComparison.Ordinal);
         if (start < 0 || end < start)
         {
-            throw new InvalidDataException("a certificate that is not PEM");
+            throw new InvalidDataException("a certificate or CRL that is not PEM");
         }
 
         return Convert.FromBase64String(string.Concat(pem[start..end].Where(ch => !char.IsWhiteSpace(ch))));
@@ -393,6 +393,14 @@ public sealed unsafe class LimboTests
                 return (false, unnamed);
             }
 
+            // (7a) the case's CRLs, consulted for every certificate of a path, hard (limbo's harnesses check the
+            // chain: OpenSSL's -crl_check_all; webpki's RevocationCheckDepth::Chain with UnknownStatusPolicy::Deny) -
+            // a CRL the store refuses stays out of it, and the refusal is part of the reason
+            using NativeCrlStore? crls = c.Crls.Length > 0 ? new NativeCrlStore(c.Crls) : null;
+            var revocation = new Revocation { Crls = crls is null ? null : crls.Store };
+            string crlRefusals = crls is null || crls.Added.All(a => a == 1)
+                ? ""
+                : $", CRLs added {string.Join(" ", crls.Added)}";
             ChainResult result;
             int status;
             fixed (byte** certificates = copies)
@@ -412,13 +420,15 @@ public sealed unsafe class LimboTests
                     Purpose = purpose != 0 ? purpose : c.Client ? 1u << 2 : 1u << 1,
                     Flags = Strict | (c.MaxDepth is null ? 0u : Depth),
                     Depth = (uint)(c.MaxDepth ?? 0),
+                    Revocation = crls is null ? null : &revocation,
                 };
                 status = Native.ChainVerify(&result, &store, certificates, sizes, (nuint)c.Received.Length, &options, work, size);
             }
 
             if (status != 0)
             {
-                return (false, $"{PathError(result.Path.Error)} at {result.Path.Index}{(refused > 0 ? $", {refused} anchors refused by the store" : "")}");
+                string reason = result.Path.Error is 22 or 23 ? $" ({result.Path.Reason})" : "";
+                return (false, $"{PathError(result.Path.Error)}{reason} at {result.Path.Index}{(refused > 0 ? $", {refused} anchors refused by the store" : "")}{crlRefusals}");
             }
 
             return Usages(c, copies[0], lengths[0]);
@@ -574,6 +584,8 @@ public sealed unsafe class LimboTests
         19 => "DUPLICATE",
         20 => "UNTRUSTED",
         21 => "PROFILE",
+        22 => "REVOKED",
+        23 => "REVOCATION_UNKNOWN",
         _ => error.ToString(System.Globalization.CultureInfo.InvariantCulture),
     };
 }

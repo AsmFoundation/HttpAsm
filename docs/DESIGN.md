@@ -24,11 +24,12 @@ M3 (TLS 1.2 and certificates). Working on Linux x64:
   delegated credentials, the post-quantum hybrid groups; whether a certificate is to be trusted
   is the caller's, or - M3 so far - the engines' with a trust store in the configuration (path
   building, RFC 5280's validation and, on request, its profile, RFC 9525's identity: M3 steps 6f
-  and 6g);
+  and 6g; revocation by the configuration's CRLs: 7a);
 - M3 so far (section 7): TLS 1.2's PRF, 3DES and RC2 (PKCS #12's legacy files), the DER and PEM writers,
   certificates' names and extensions, CRLs, PKCS #12 files, signatures under X.509's algorithms,
-  trust stores, path validation and building, service identity, the engines validating, and
-  x509-limbo's 9,807 cases with the differential against OpenSSL's verdicts;
+  trust stores, path validation and building, service identity, the engines validating,
+  x509-limbo's 9,807 cases with the differential against OpenSSL's verdicts, and CRL stores with
+  RFC 5280 6.3's revocation in path validation (7a);
 - the codecs: HTTP/1.1 both ways, chunked bodies, HPACK, HTTP/2's request rules;
 - `specs/` with the requirement registry and the tables generated from the RFC files;
 - the C ABI and the .NET tests that trace requirements, with M1's registry gate passing (every
@@ -4495,6 +4496,182 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
       or fetched; CRLs, supplied or fetched (their scope, freshness, delta CRLs; RFC 10007's
       keyUsage); the fetching through our own client (CRL distribution points, OCSP, AIA's
       caIssuers for a missing intermediate) behind a cache and a policy (soft or hard failure).
+      In four parts, each committed behind its gates: 7a CRLs and revocation in path validation,
+      7b OCSP (its responses read, verified and judged), 7c the engines (status_request: a
+      server staples, a client asks and judges, with their alerts), 7d fetching (CRL
+      distribution points, OCSP and AIA's caIssuers through the library's own client) behind a
+      cache and a policy.
+      - **7a: CRLs, and revocation in path validation** (done 2026-12-02). RFC 5280 6.3's CRL
+        processing, with RFC 10007's update of 6.3.3 (f) and RFC 9608 4's exemptions, inside path
+        validation, over CRLs a caller holds in a store; the engines judge every peer chain by them.
+        - **The store** (asn1/crlstore.asm, `httpasm_crl_store`): the trust store's twin - the
+          caller's room (`httpasm_crl_store_room(crls, entries, der)`: 384 octets a CRL, 32 an
+          entry, the DER, the buckets), CRLs copied in, indexed by their issuer's canonical form
+          (one hash and a comparison find an issuer's CRLs, newest added first). Each CRL is read
+          whole and its extensions read when added, and refused (-3) when RFC 5280 forbids its use
+          for any certificate's status: a v2 CRL without cRLNumber or with a critical one (5.2.3;
+          x509-limbo's crlnumber-missing and -critical), no nextUpdate (5.1.2.5), an unknown
+          critical CRL or entry extension (5.2, 5.3), onlyContainsAttributeCerts, one serial listed
+          twice for one certificate issuer (x509-limbo's crl-duplicate-revoked-serial; CA/Browser
+          Forum servercert#589) or for more than 64 issuers (the bound a lookup's walk keeps). A v1
+          CRL is taken (5's p10: applications process v1 complete CRLs). Its entries are indexed -
+          32 octets each: the serial's first eight octets as a number, where the serial, the entry
+          and its certificate issuer lie - and sorted by heapsort (n log n in any order: CRLs are
+          commonly in revocation order, a quicksort's worst case), serial then certificate issuer,
+          so a lookup is a binary search and twins are neighbours. A CRL that breaks a MUST a
+          validator can tolerate - v1, no authorityKeyIdentifier's keyIdentifier, a cRLNumber past
+          20 octets, a deltaCRLIndicator or issuingDistributionPoint not critical, freshestCRL or
+          AIA critical, an entry's certificateIssuer not critical, removeFromCRL in a complete CRL
+          - is held, flagged HTTPASM_CRL_RECORD_PROFILE: HTTPASM_PATH_STRICT does not consult it.
+          The signature is not checked when added: in each validation, by the key the
+          certificate's own path proves for the CRL's issuer. `httpasm_crl_store_add_pem` is all
+          or nothing, as the trust store's; `httpasm_crl_record_find` is the lookup for callers.
+        - **The algorithm** (asn1/revocation.asm, `options.revocation`, `httpasm_revocation`:
+          the store, HTTPASM_REVOCATION_END_ENTITY for the end entity alone - OpenSSL's CRL_CHECK;
+          without it every certificate but the anchor's own, CRL_CHECK_ALL and webpki's Chain - and
+          _SOFT). A CA is judged while its issuer's key is still the working key (path.asm, before
+          6.1.4 replaces it): the CRLs its issuer signed verify with the key this very path proves,
+          so 6.3.3 (f)'s "the same trust anchor" holds by construction; the end entity after its
+          other checks. For each of the certificate's distribution points, then 6.3.3's last step
+          (the issuer as the point's name, with its issuerAltName): the CRLs of the point's CRL
+          issuer - the certificate's issuer, or a cRLIssuer's directoryName that is a CA of the path
+          above the certificate or the anchor (its key the working key, the anchor's, or read again
+          into a third key slot; any other signer is WHY_ISSUER: its own path is not this one) and
+          then only indirect CRLs; each covering the certificate - the issuing distribution point's
+          name meeting the point's by RFC 5280 7's comparisons (directoryNames by 7.1; dNSNames and
+          hosts without regard to case; a URI's scheme and host without regard to case and the rest
+          exactly, 7.4; a mailbox's local part exactly, 7.5; nameRelativeToCRLIssuer completed under
+          its CRL issuer), onlyContainsUserCerts and onlyContainsCACerts against cA, the reasons of
+          onlySomeReasons and the point's, something not yet covered (6.3.3 (e)); RFC 10007: the
+          issuer's v3 certificate carries keyUsage with cRLSign (an anchor as given is a name and a
+          key: not judged). Two walks of the CRL issuer's CRLs, so that the answer never depends
+          on the order they were added in. First every one is searched for the certificate (a
+          binary search), current or not: listed for a reason other than certificateHold or
+          removeFromCRL in any authentic one (its signature verified then), the certificate is
+          REVOKED - revocation is permanent, so neither an attacker who withholds newer CRLs nor an
+          older CRL added after a newer one (a cache refilled, a CRL replayed while still current)
+          takes a revocation back; a CRL not current is otherwise passed over unverified (the
+          costliest step spared). Then the current ones, newest thisUpdate first (OpenSSL's
+          get_crl_sk's choice; of a tie, the one added last), a round each until every reason is
+          covered: its signature verified; the newest current delta CRL of its scope searched
+          first (5.2.4's conditions: the same issuing distribution point and authority key
+          identifier, base <= the complete CRL's number < the delta's; the latest thisUpdate, of a
+          tie the one added last; a forged newest delta gives way to the next); removeFromCRL
+          releases, certificateHold revokes while the newest CRL lists it; reasons added; every
+          reason covered: UNREVOKED. A forged or out-of-scope newest CRL gives way to the next
+          newest; with k current CRLs of an issuer, k + 2 walks at most (two when the newest
+          decides). Undetermined is
+          HTTPASM_PATH_ERROR_REVOCATION_UNKNOWN (23) unless soft, its reason the most specific a CRL
+          was passed over for (WHY_NONE ... WHY_SIGNATURE); REVOKED is 22, its reason the
+          CRLReason; both in `httpasm_path_result.reason`, carried through path building (a revoked
+          intermediate is passed over for another path). Not judged: noRevAvail or ocsp-nocheck
+          (RFC 9608 4), and the anchor's own certificate at a path's top. One departure, on the side
+          of revocation: a complete CRL's permanent listing stands against a delta's removeFromCRL,
+          which 5.2.4 allows only for a hold released - a CRL issuer's error the letter would turn
+          into acceptance.
+        - **The engines** (tls/verify.asm): a configuration's `crls` (with its trust store) and
+          `revocation` flags (END_ENTITY, SOFT; refused apart, as 6f's fields): a revoked
+          certificate ends the handshake with certificate_revoked, an undetermined one with
+          certificate_unknown (6.2's "some other issue"; OpenSSL's UNABLE_TO_GET_CRL answers
+          unknown_ca, which would say no anchor was found). Both configurations grew to 400 octets.
+        - **x509-limbo**: LimboTests hands every case's CRLs to a store and judges every
+          certificate, hard (limbo's harnesses check the chain); the 15 CRL lines of
+          deviations.tsv are gone - 9,778 cases agree, 29 listed. crl::issuer-no-keyusage-extension
+          stays a FAILURE, its reason rewritten: RFC 10007 requires the v3 CRL issuer's keyUsage
+          that limbo reads 6.3.3 (f) as optional. The OpenSSL differential (its verdicts were
+          always taken with the CRLs: -crl_check_all) agrees on every CRL case where limbo sides
+          with it: OpenSSL 3.5.9 takes the CRL without cRLNumber and the CRL listing a serial twice
+          (its own deviations), and refuses issuer-no-keyusage-extension as the library does.
+        - **Decisions**: CRLs in a store the caller builds and swaps (adds alone, as the trust
+          store; searches safe on any threads); a listing in an authentic CRL revokes whatever its
+          freshness; the answer independent of the order CRLs were added in (mutation testing
+          found the first design's dependence: its one walk took the newest added CRL that covered
+          every reason, so a newer CRL's revocation hid behind an older one added after it - the
+          two walks above replaced it); indirect CRLs only from a CA of the path or its anchor (a
+          delegated signer's certificate would need a path of its own, 6.3.3 (f) - webpki takes
+          none, OpenSSL only with EXTENDED_CRL_SUPPORT); the issuer's key must have signed the CRL
+          (a rollover's new key signing for certificates of the old is not taken, as OpenSSL by
+          default); hard by default. Files and fetching are 7d's.
+        - **Proof**: `RevocationTests` (86 cases: every verdict, index and reason held to the
+          RFC's - listings and reasons, the CA and the end entity alone, soft and hard, freshness,
+          forged and SHA-1 CRLs, holds, RFC 10007, the exemptions, the anchor's own certificate
+          (its own CRL listing it), partitions by reasons and points, the user and CA scopes, the
+          implicit point and issuerAltName, relative names completed under names of every DER
+          length, 34 name pairs of every GeneralName form, indirect CRLs of every CA above and of
+          an anchor as given, deltas - their numbers, scopes, authority keys, ties, a forged newest
+          one, STRICT -, the reason kept across CRLs and points, path building around a revoked
+          intermediate, and the walks' order: a newer CRL's listing behind an older one added
+          after it, a stale listing beside a current CRL, holds put and released by the newer of
+          two, a forged or out-of-scope newest CRL, ties, complete CRLs whose numbers disagree
+          with their times - each in both orders of adding; and two explicit writers, the
+          fuzzer's seeds and the benchmarks' fixtures), `CrlStoreTests` (44: the room's formula
+          and its overflow, every refusal of init and add, the profile's 14 flags, lookups over
+          10,000 entries in three orders, indirect runs of 64 and 65 issuers, buckets shared by 40
+          issuers, PEM all or nothing - every room that holds a block short -, and the benchmarks'
+          committed fixtures held valid), `TlsRevocationTests`
+          (9: the configurations' fields refused apart, a server's and a client's chain revoked,
+          undetermined and soft through the engines, with their alerts) and LimboTests' two gates
+          with every case's CRLs; the full suite (3,224 tests at v1, v2 and v3 on epoll and at v3
+          on io_uring - v2's one failure, Http2FrameTests.SendsAnswersLongerThanTheIdleTimeout,
+          load-sensitive by its own remarks, passed 5 runs of 5 alone and the whole suite again);
+          the coverage gate (every block of crlstore.asm and
+          revocation.asm, 96 and 134, and every branch edge but 12 listed: crlstore's CRL of 4 GiB
+          or more, a PEM block whose decode fails after its measure, an XXH64 collision and an
+          indirect entry's issuer re-read; revocation's re-reads of what the extension readers
+          read - a distribution point, a cRLIssuer name, a CA's key, either side of a name
+          comparison -, a URI of no octets, and the two walks' ties, which the bucket's
+          newest-added-first order decides before the comparison); mutation testing (138 in two
+          batches: the first's 111 - the store's room, index, sort, twins, refusals, profile
+          flags, bucket links, PEM's all or nothing and lookup; the exemptions, points, scopes,
+          reasons, RFC 10007, freshness, authenticity, holds, deltas with their scopes and
+          numbers, indirect CRLs, the names' comparisons and completions; path.asm's and
+          chain.asm's hooks; verify.asm's configuration and alerts - 103 caught at once, 3
+          equivalent (a v1 CRL's own profile check, which the missing authorityKeyIdentifier's
+          flags anyway, as the reader refuses a v1 CRL's extensions; the direct CRL's issuer
+          shortcut, whose name comparison answers the same; the IDP name forms' comparison, which
+          the names' first octets make already - a context tag against a SEQUENCE's), and 5 with
+          a test missing: a v1 CRL updated by a delta of its very scope, STRICT taking a
+          profile-breaking delta of the complete CRL's scope, the anchor's own certificate judged
+          (two), and a complete CRL taken for a delta - whose test showed the add order deciding
+          which CRL answered, and the two walks replaced the one; the second batch's 27 of the
+          walks and passes, with those five again and their tests - all caught, two by the
+          timeout (a bound that never moves loops)); fuzzing (`revocation.c`, new: the input's
+          TBSCertLists and TBSCertificates signed by one Ed25519 key, so every CRL its CAs issue
+          verifies and the scopes, names, deltas and listings behind the signatures are reached -
+          its oracles each add's answer, the verdict's shape, every tier's the same, revocation
+          only refusing (valid with it, valid without it, soft and for the end entity alone), and
+          the CRLs added in reverse giving the same verdict whenever no two share a thisUpdate; 14
+          seeds; `crl.c` with the store's add and lookups beside the reader, every listing found
+          and every twin refused; and `path`, `chain`, `tls_post`: 143 million inputs in about
+          24 minutes, the five in parallel - revocation 15 million, crl 80, path 25, chain 18,
+          tls_post 5 - no finding); tests/native/stack's four cases (13,624 octets for an add and
+          for a query - the issuer's canonical form -, 9,832 for a validation with revocation and
+          9,976 for chain_verify with it, at v1 and the best tier: the header's "about 14 KiB" and
+          "about 10 KiB"); and 17 registry rows proven by name: RFC5280-6.3-p1, 6.3.3-p25,
+          5-p10#2, 5.1.2.5-p2#1, 5.2-p1, 5.3-p1, 5.2.1-p2#1, 5.2.3-p1#1 and #2, 5.2.4-p7, p23#1 and
+          #3, 5.2.5-p3#1, #2, p8#1 and #2, and RFC10007-4-5.1.
+        - **Benchmarks** (`rivals/crl_store_add`, `crl_find`, and `path_validate` and
+          `chain_verify` with revocation, new; the committed fixtures of
+          tests/HttpAsm.Tests/data/revocation - a web PKI's three certificates, the CA's CRL of
+          10,000 entries, 397 KB - written by RevocationTests.WritesTheBenchmarksCrls): a CRL added
+          in 2.43 ms, 3.7x OpenSSL 3.5.9's d2i_X509_CRL and the sort its first lookup makes (3.9x
+          3.0.13's); a path validated with both CRLs consulted for every certificate in 556 us,
+          1.63x OpenSSL 3.5.9's X509_verify_cert under CRL_CHECK_ALL (2.3x 3.0.13's), built from
+          the list in 532 us (1.68x, 2.3x). The C ABI's lookup is slower: a listed serial 239 ns
+          against OpenSSL's 68 - the given issuer's Name checked in full before its octets are
+          found identical, and the entry read again from the DER, where OpenSSL returns what its
+          load decoded - and one not listed 45 ns against 39; path validation's own lookup reads
+          the index's reason after the binary search and decodes nothing. `bench.sh ab 7c37d96c`:
+          no difference on path_validate and chain_verify without revocation and on the whole tls
+          suite - the hooks cost nothing when no revocation is asked. x509-limbo's opt-in rows now
+          give each case its CRLs on both sides (bench/limbo.py's format 2: the library's CRL
+          store and options.revocation, OpenSSL's store under CRL_CHECK_ALL - which then gives its
+          recorded verdict on every case; without them the tree's build would have aborted, its
+          verdicts no longer LimboTests'): every case 621 ms, 3.4x OpenSSL 3.5.9's 2,141 ms; the
+          CRL cases' group, the rest, 17.2 ms, 2.6x. The next levers, measured: about 200 us of a
+          validation's 556 are the SHA-256 of the CA's 397 KB TBSCertList, which both libraries
+          verify in every validation - its digest made once, when the CRL is added, would spare
+          it; and for the lookups a branch-free lower bound and the identical issuer's shortcut.
    8. **Certificate Transparency.** SCTs from the certificate, the TLS extension and OCSP
       (RFC 6962; RFC 9162's version 2 read), their signatures checked against a supplied log
       list, and a policy (how many, from which logs, by the certificate's lifetime).

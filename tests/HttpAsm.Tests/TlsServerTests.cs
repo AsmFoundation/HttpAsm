@@ -27,10 +27,10 @@ public sealed unsafe class TlsServerTests
     public void StructuresMatchTheLibrary()
     {
         Platform.RequireLinuxX64();
-        Assert.Equal(384, sizeof(TlsServerConfig));
+        Assert.Equal(400, sizeof(TlsServerConfig));
         Assert.Equal(32, sizeof(TlsEvent));
         Assert.Equal(3880, sizeof(TlsConnection));
-        Assert.Equal(384, sizeof(TlsClientConfig));
+        Assert.Equal(400, sizeof(TlsClientConfig));
         Assert.Equal(112, sizeof(TicketKeys));
         Assert.Equal(192, sizeof(TicketState));
         Assert.Equal(64, sizeof(Replay));

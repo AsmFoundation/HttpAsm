@@ -280,11 +280,15 @@ internal static class Pki
     /// <param name="userPolicies">user-initial-policy-set's OIDs, or null for any-policy.</param>
     /// <param name="workSize">The work room's octets (default httpasm_path_work's).</param>
     /// <param name="depth">options.depth (M3 6g: read only with HTTPASM_PATH_DEPTH in flags).</param>
+    /// <param name="revocation">(M3 7a) options.revocation: the CRLs (a store of their own) and the flags, or null for
+    /// none (not judged).</param>
     /// <returns>The verdict.</returns>
     /// <exception cref="InvalidOperationException">The anchor is not taken by the trust store.</exception>
     internal static unsafe Verdict Validate(byte[] anchor, byte[][] path, long? time = null, uint flags = 0, uint purpose = 0,
-        string[]? userPolicies = null, nuint? workSize = null, uint depth = 0)
+        string[]? userPolicies = null, nuint? workSize = null, uint depth = 0, RevocationSpec? revocation = null)
     {
+        using NativeCrlStore? crls = revocation is null || revocation.NoStore ? null : new NativeCrlStore(revocation.Crls);
+        var judge = new Revocation { Crls = crls is null ? null : crls.Store, Flags = revocation?.Flags ?? 0 };
         nuint room = Native.TrustStoreRoom(1, (nuint)anchor.Length);
         void* storeRoom = NativeMemory.Alloc(room);
         TrustStore store;
@@ -325,6 +329,7 @@ internal static class Pki
                     Policies = userPolicies is null ? null : p,
                     PoliciesLength = (nuint)policies.Length,
                     Depth = depth,
+                    Revocation = revocation is null ? null : &judge,
                 };
                 PathResult result;
                 int status = Native.PathValidate(&result, Native.TrustStoreAnchor(&store, 0), certificates, sizes, (nuint)path.Length,
@@ -337,7 +342,7 @@ internal static class Pki
                     set.Add(new AsnReader(element, AsnEncodingRules.DER).ReadObjectIdentifier());
                 }
 
-                return new Verdict(status, result.Error, result.Index, [.. set], (result.Flags & 1) != 0);
+                return new Verdict(status, result.Error, result.Index, [.. set], (result.Flags & 1) != 0, result.Reason);
             }
         }
         finally
@@ -378,11 +383,15 @@ internal static class Pki
     /// <param name="workSize">The work room's octets (default httpasm_chain_work's).</param>
     /// <param name="offset">The room's octets past a 64-aligned address (0 to 63).</param>
     /// <param name="depth">options.depth (M3 6g: read only with HTTPASM_PATH_DEPTH in flags).</param>
+    /// <param name="revocation">(M3 7a) options.revocation: the CRLs (a store of their own) and the flags, or null for
+    /// none (not judged).</param>
     /// <returns>The answer.</returns>
     /// <exception cref="InvalidOperationException">The trust store refuses an anchor.</exception>
     internal static unsafe Built Build(byte[][] anchors, byte[][] received, long? time = null, uint flags = 0, uint purpose = 0,
-        string[]? userPolicies = null, nuint? workSize = null, int offset = 0, uint depth = 0)
+        string[]? userPolicies = null, nuint? workSize = null, int offset = 0, uint depth = 0, RevocationSpec? revocation = null)
     {
+        using NativeCrlStore? crls = revocation is null || revocation.NoStore ? null : new NativeCrlStore(revocation.Crls);
+        var judge = new Revocation { Crls = crls is null ? null : crls.Store, Flags = revocation?.Flags ?? 0 };
         nuint room = Native.TrustStoreRoom((nuint)anchors.Length, (nuint)anchors.Sum(a => a.Length));
         void* storeRoom = NativeMemory.Alloc(room);
         TrustStore store;
@@ -428,6 +437,7 @@ internal static class Pki
                     Policies = userPolicies is null ? null : p,
                     PoliciesLength = (nuint)policies.Length,
                     Depth = depth,
+                    Revocation = revocation is null ? null : &judge,
                 };
                 ChainResult result;
                 int status = Native.ChainVerify(&result, &store, certificates, sizes, (nuint)received.Length, &options, work, size);
@@ -467,7 +477,7 @@ internal static class Pki
                 }
 
                 return new Built(status, result.Path.Error, result.Path.Index, order, anchorIndex, (int)result.Validations,
-                    [.. set], (result.Path.Flags & 1) != 0);
+                    [.. set], (result.Path.Flags & 1) != 0, result.Path.Reason);
             }
         }
         finally
@@ -609,12 +619,13 @@ internal sealed record Cert(byte[] Der, ECDsa Key, X500DistinguishedName Name) :
 /// <param name="Index">result.index: 0 the end entity, count the anchor, -1 the path.</param>
 /// <param name="Policies">The user-constrained policy set's OIDs, dotted.</param>
 /// <param name="AnyPolicy">Whether the set is every policy (HTTPASM_PATH_ANY_POLICY).</param>
-internal sealed record Verdict(int Status, int Error, int Index, string[] Policies, bool AnyPolicy)
+/// <param name="Reason">(M3 7a) result.reason: REVOKED's CRLReason, REVOCATION_UNKNOWN's WHY_*, else 0.</param>
+internal sealed record Verdict(int Status, int Error, int Index, string[] Policies, bool AnyPolicy, uint Reason = 0)
 {
     /// <summary>A short form for assertion messages.</summary>
-    /// <returns>The status, error and index, and the set.</returns>
+    /// <returns>The status, error, index and reason, and the set.</returns>
     public override string ToString() =>
-        $"status {Status}, error {Error}, index {Index}, policies [{string.Join(", ", Policies)}]{(AnyPolicy ? " + any" : "")}";
+        $"status {Status}, error {Error}, index {Index}, reason {Reason}, policies [{string.Join(", ", Policies)}]{(AnyPolicy ? " + any" : "")}";
 }
 
 /// <summary>A path building's answer (httpasm_chain_verify), as plain values.</summary>
@@ -627,7 +638,9 @@ internal sealed record Verdict(int Status, int Error, int Index, string[] Polici
 /// <param name="Validations">result.validations: the paths validated.</param>
 /// <param name="Policies">On 0: the user-constrained policy set's OIDs, dotted.</param>
 /// <param name="AnyPolicy">Whether the set is every policy (HTTPASM_PATH_ANY_POLICY).</param>
-internal sealed record Built(int Status, int Error, int Index, int[] Order, int Anchor, int Validations, string[] Policies, bool AnyPolicy)
+/// <param name="Reason">(M3 7a) result.path.reason: REVOKED's CRLReason, REVOCATION_UNKNOWN's WHY_*, else 0.</param>
+internal sealed record Built(int Status, int Error, int Index, int[] Order, int Anchor, int Validations, string[] Policies, bool AnyPolicy,
+    uint Reason = 0)
 {
     /// <summary>The path, as the received indices from the end entity up (status 0): what most checks compare.</summary>
     /// <value>"0 2 1", say; empty when no path was found.</value>
@@ -636,7 +649,7 @@ internal sealed record Built(int Status, int Error, int Index, int[] Order, int 
     /// <summary>A short form for assertion messages.</summary>
     /// <returns>The status, error and index, the path, its anchor, the validations and the set.</returns>
     public override string ToString() =>
-        $"status {Status}, error {Error}, index {Index}, path [{Path}] to anchor {Anchor}, {Validations} validations, " +
+        $"status {Status}, error {Error}, index {Index}, reason {Reason}, path [{Path}] to anchor {Anchor}, {Validations} validations, " +
         $"policies [{string.Join(", ", Policies)}]{(AnyPolicy ? " + any" : "")}";
 }
 

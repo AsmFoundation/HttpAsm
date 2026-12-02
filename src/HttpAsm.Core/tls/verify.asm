@@ -88,8 +88,13 @@ vp_alerts:
     db HTTPASM_TLS_ALERT_UNKNOWN_CA                 ; 20 UNTRUSTED
     db HTTPASM_TLS_ALERT_BAD_CERTIFICATE            ; 21 PROFILE (6g, HTTPASM_PATH_STRICT: a rule of the
                                                     ; profile broken - a certificate the CA got wrong)
+    db HTTPASM_TLS_ALERT_CERTIFICATE_REVOKED        ; 22 REVOKED (7a: 6.2's own alert)
+    db HTTPASM_TLS_ALERT_CERTIFICATE_UNKNOWN        ; 23 REVOCATION_UNKNOWN (7a: "some other issue
+                                                    ; ... rendering it unacceptable"; OpenSSL's
+                                                    ; UNABLE_TO_GET_CRL answers unknown_ca, which
+                                                    ; would say no anchor was found)
 vp_alerts_end:
-    times -(vp_alerts_end - vp_alerts != HTTPASM_PATH_ERROR_PROFILE + 1) db 0
+    times -(vp_alerts_end - vp_alerts != HTTPASM_PATH_ERROR_REVOCATION_UNKNOWN + 1) db 0
 
 section .text
 
@@ -122,28 +127,43 @@ ha_tls_verify_room:
 ;   (httpasm_path_options' EXPLICIT_POLICY, INHIBIT_MAPPING, INHIBIT_ANY_POLICY, ANCHOR_AS_GIVEN
 ;   and - 6g - STRICT; DEPTH asks a field no configuration has), policies
 ;   httpasm_chain_verify would refuse (a length without them, a pointer without a length, or
-;   anything but OBJECT IDENTIFIERs: ha_chain_policies) - or, without a store, any of those
-;   fields set: they would do nothing, and a caller who set them meant the engine to validate.
-;   Clobbers the caller-saved registers; rbx kept.
+;   anything but OBJECT IDENTIFIERs: ha_chain_policies), (7a) revocation flags other than
+;   HTTPASM_REVOCATION_END_ENTITY and _SOFT or without a CRL store, reserved6 set - or, without a
+;   trust store, any of those fields set (crls among them): they would do nothing, and a caller
+;   who set them meant the engine to validate. Clobbers the caller-saved registers; rbx kept.
 ; -----------------------------------------------------------------------------
 global ha_tls_config_verify:function hidden (ha_tls_config_verify.end - ha_tls_config_verify)
 align 16
 ha_tls_config_verify:
     push    r12                             ; (one push: rsp 16-aligned at the calls)
     mov     r12d, esi                       ; the role
+    cmp     dword [rbx + httpasm_tls13_server_config.reserved6], 0
+    jne     .refused                        ; (7a) a reserved field set
     cmp     qword [rbx + httpasm_tls13_server_config.trust], 0
     jne     .store
     ; no store: every validation field zero
     mov     eax, [rbx + httpasm_tls13_server_config.chain_max]
     or      eax, [rbx + httpasm_tls13_server_config.verify_flags]
+    or      eax, [rbx + httpasm_tls13_server_config.revocation]
     or      rax, [rbx + httpasm_tls13_server_config.policies]
     or      rax, [rbx + httpasm_tls13_server_config.policies_length]
+    or      rax, [rbx + httpasm_tls13_server_config.crls]
     jnz     .refused
     xor     eax, eax
     jmp     .out
 .store:
     cmp     qword [rbx + httpasm_tls13_server_config.time], 0
     je      .refused                        ; no clock to judge validity by
+    ; (7a) revocation: its flags HTTPASM_REVOCATION_* alone, and only beside a CRL store (flags
+    ; without one would judge nothing)
+    mov     eax, [rbx + httpasm_tls13_server_config.revocation]
+    test    eax, ~(HTTPASM_REVOCATION_END_ENTITY | HTTPASM_REVOCATION_SOFT)
+    jnz     .refused
+    test    eax, eax
+    jz      .roles
+    cmp     qword [rbx + httpasm_tls13_server_config.crls], 0
+    je      .refused
+.roles:
     test    r12d, r12d
     jnz     .flags
     test    dword [rbx + httpasm_tls13_server_config.flags], HTTPASM_TLS_CLIENT_AUTH_REQUEST | HTTPASM_TLS_CLIENT_AUTH_REQUIRE | HTTPASM_TLS_CLIENT_AUTH_POST
@@ -323,14 +343,18 @@ ha_tls_verify_init:
 ;   anchor answered unknown_ca before); one whose first certificate does not read is
 ;   bad_certificate, as the path's MALFORMED was. Clobbers the caller-saved registers; rbx kept.
 ; Frame: the stack arguments of httpasm_chain_verify (work, work_size), httpasm_path_options,
-;   and (6g) the end entity read for its name.
+;   (6g) the end entity read for its name, and (7a) the httpasm_revocation the options point at
+;   when the configuration has a CRL store (each path's certificates judged by it: a revoked one
+;   is certificate_revoked, one of undetermined status certificate_unknown unless soft).
 ; -----------------------------------------------------------------------------
 VP_ARGS         equ 0                       ; [0] the work room, [8] its octets
 VP_OPTIONS      equ 16                      ; httpasm_path_options (48)
 VP_CERT         equ VP_OPTIONS + httpasm_path_options_size  ; (6g) httpasm_certificate
 VP_EXT          equ VP_CERT + ((httpasm_certificate_size + 15) & ~15)   ; its httpasm_x509_extensions
-VP_FRAME        equ (VP_EXT + httpasm_x509_extensions_size + 15) & ~15  ; (5 pushes + it: aligned at the calls)
+VP_REVOCATION   equ VP_EXT + ((httpasm_x509_extensions_size + 15) & ~15) ; (7a) httpasm_revocation
+VP_FRAME        equ (VP_REVOCATION + httpasm_revocation_size + 15) & ~15 ; (5 pushes + it: aligned at the calls)
     times -(VP_FRAME % 16 != 0) db 0
+    times -(httpasm_revocation_size != 64) db 0     ; (its six reserved qwords zeroed: .options)
 
 global ha_tls_peer_validate:function hidden (ha_tls_peer_validate.end - ha_tls_peer_validate)
 align 16
@@ -457,8 +481,25 @@ ha_tls_peer_validate:
     xor     eax, eax
     mov     [rsp + VP_OPTIONS + httpasm_path_options.depth], rax    ; (depth and reserved0: no
                                                                     ; HTTPASM_PATH_DEPTH here)
-    mov     [rsp + VP_OPTIONS + httpasm_path_options.reserved1], rax
     times -(httpasm_path_options.reserved0 != httpasm_path_options.depth + 4) db 0
+    ; (7a) revocation: with the configuration's CRL store, each path's certificates judged by it
+    ; under its flags (the block lives in this frame for the search's length)
+    mov     [rsp + VP_OPTIONS + httpasm_path_options.revocation], rax
+    mov     rcx, [r12 + httpasm_tls13_server_config.crls]
+    test    rcx, rcx
+    jz      .work
+    mov     [rsp + VP_REVOCATION + httpasm_revocation.crls], rcx
+    mov     ecx, [r12 + httpasm_tls13_server_config.revocation]
+    mov     [rsp + VP_REVOCATION + httpasm_revocation.flags], ecx
+    mov     [rsp + VP_REVOCATION + httpasm_revocation.reserved0], eax
+%assign k 0
+%rep 6
+    mov     [rsp + VP_REVOCATION + httpasm_revocation.reserved + k], rax
+%assign k k + 8
+%endrep
+    lea     rcx, [rsp + VP_REVOCATION]
+    mov     [rsp + VP_OPTIONS + httpasm_path_options.revocation], rcx
+.work:
     ; the work room after the arrays, httpasm_chain_work(VS_MAX) octets
     mov     edi, [r13 + VS_MAX]
     call    httpasm_chain_work
@@ -483,7 +524,7 @@ ha_tls_peer_validate:
                                             ; file's own, the policies judged at init)
     ; no valid path: the alert for its reason
     mov     eax, [r13 + VS_RESULT + httpasm_chain_result.path + httpasm_path_result.error]
-    cmp     eax, HTTPASM_PATH_ERROR_PROFILE
+    cmp     eax, HTTPASM_PATH_ERROR_REVOCATION_UNKNOWN
     ja      .internal                       ; (an error this table does not know: never)
     lea     rcx, [vp_alerts]
     movzx   eax, byte [rcx + rax]

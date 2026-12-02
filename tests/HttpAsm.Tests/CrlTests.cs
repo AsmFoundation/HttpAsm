@@ -1004,6 +1004,14 @@ internal sealed record CrlShape
 
     /// <summary>The signature BIT STRING's unused bits.</summary>
     public int SignatureUnusedBits { get; init; }
+
+    /// <summary>(M3 step 7a) The key that signs it - the CRL issuer's - or null for the factory's own (a CRL whose
+    /// signature no CA of a test PKI made).</summary>
+    public ECDsa? Key { get; init; }
+
+    /// <summary>(M3 step 7a) The hash the signature is made over (SHA-256 when null); the algorithm written stays
+    /// <see cref="Algorithm"/>'s, so a SHA-1 signature needs both.</summary>
+    public HashAlgorithmName? Hash { get; init; }
 }
 
 /// <summary>
@@ -1019,10 +1027,39 @@ internal static class CrlFactory
     /// <summary>ecdsa-with-SHA256's AlgorithmIdentifier.</summary>
     private static readonly byte[] EcdsaSha256 = [0x30, 0x0A, 0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02];
 
-    /// <summary>Makes a CRL.</summary>
+    /// <summary>Makes a CRL: <see cref="Tbs"/>'s TBSCertList, signed.</summary>
     /// <param name="shape">Its shape.</param>
     /// <returns>The CRL's DER.</returns>
     public static byte[] Make(CrlShape shape)
+    {
+        byte[] algorithm = shape.Algorithm ?? EcdsaSha256;
+        byte[] tbsDer = Tbs(shape);
+        byte[] signature = shape.Signature ??
+            (shape.Key ?? Key).SignData(tbsDer, shape.Hash ?? HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence);
+        var crl = new AsnWriter(AsnEncodingRules.DER);
+        crl.PushSequence();
+        crl.WriteEncodedValue(tbsDer);
+        crl.WriteEncodedValue(algorithm);
+        if (shape.SignatureUnusedBits != 0)
+        {
+            crl.WriteEncodedValue([0x03, (byte)(signature.Length + 2), (byte)shape.SignatureUnusedBits, .. signature, 0x00]);
+        }
+        else
+        {
+            crl.WriteBitString(signature);
+        }
+
+        crl.PopSequence();
+        return crl.Encode();
+    }
+
+    /// <summary>
+    /// A CRL's TBSCertList alone (M3 step 7a: tests/fuzz/revocation.c's seeds, which the harness signs with its own
+    /// key): the shape's every field, the signature field its InnerAlgorithm (else Algorithm, else ecdsa-with-SHA256).
+    /// </summary>
+    /// <param name="shape">Its shape (Key, Hash, Signature and SignatureUnusedBits unused: nothing is signed).</param>
+    /// <returns>The TBSCertList's DER.</returns>
+    public static byte[] Tbs(CrlShape shape)
     {
         byte[] algorithm = shape.Algorithm ?? EcdsaSha256;
         var tbs = new AsnWriter(AsnEncodingRules.DER);
@@ -1083,23 +1120,7 @@ internal static class CrlFactory
         }
 
         tbs.PopSequence();
-        byte[] tbsDer = tbs.Encode();
-        byte[] signature = shape.Signature ?? Key.SignData(tbsDer, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence);
-        var crl = new AsnWriter(AsnEncodingRules.DER);
-        crl.PushSequence();
-        crl.WriteEncodedValue(tbsDer);
-        crl.WriteEncodedValue(algorithm);
-        if (shape.SignatureUnusedBits != 0)
-        {
-            crl.WriteEncodedValue([0x03, (byte)(signature.Length + 2), (byte)shape.SignatureUnusedBits, .. signature, 0x00]);
-        }
-        else
-        {
-            crl.WriteBitString(signature);
-        }
-
-        crl.PopSequence();
-        return crl.Encode();
+        return tbs.Encode();
     }
 
     /// <summary>A Time as RFC 5280 5.1.2.4 has it: UTCTime through 2049, GeneralizedTime from 2050.</summary>

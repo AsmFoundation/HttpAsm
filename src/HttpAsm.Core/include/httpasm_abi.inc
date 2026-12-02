@@ -1193,6 +1193,70 @@ struc httpasm_trust_query
     .reserved:          resd 1
 endstruc
 
+; ---- CRL stores and revocation (M3 step 7a: asn1/crlstore.asm, asn1/revocation.asm) ----
+
+HTTPASM_CRL_RECORD_DELTA            equ 1       ; httpasm_crl_record.flags: a delta CRL
+HTTPASM_CRL_RECORD_PROFILE          equ 2       ; breaks a tolerable MUST of RFC 5280 5 (STRICT refuses)
+
+; One CRL as a store holds it (384 octets, struct id 65): its hash and bucket link first (a search
+; touches one line a CRL), then its DER, its sorted entry index, its parts and extensions.
+struc httpasm_crl_record
+    .name_hash:         resq 1      ; XXH64 of its issuer's canonical form
+    .next:              resd 1      ; the next CRL of its bucket, as its index + 1 (0: none)
+    .flags:             resd 1      ; HTTPASM_CRL_RECORD_*
+    .der:               resq 1      ; const uint8_t *: its DER, the store's copy
+    .der_length:        resq 1
+    .index:             resq 1      ; its entries sorted by serial (asn1/crlstore.asm's CI_* form)
+    .index_count:       resq 1
+    .crl:               resb httpasm_crl_size                   ; its parts: pointers into der
+    .extensions:        resb httpasm_x509_crl_extensions_size   ; its extensions, read
+    .reserved:          resq 2
+endstruc
+
+; A CRL store (64 octets, struct id 66): the room's layout and counts.
+struc httpasm_crl_store
+    .room:              resq 1      ; the memory init was given
+    .capacity:          resq 1
+    .index:             resq 1      ; uint32_t *: the buckets, at the room's start
+    .data:              resq 1      ; the DER copies' and entry indexes' start, after the buckets
+    .data_used:         resq 1
+    .top:               resq 1      ; the records' top: record i at top - (i + 1) x 384
+    .count:             resd 1
+    .buckets:           resd 1      ; a power of two
+    .skipped:           resd 1      ; CRLs add_pem left out
+    .reserved:          resd 1
+endstruc
+
+; A search for one issuer's CRLs (32 octets, struct id 67): httpasm_trust_query's layout.
+struc httpasm_crl_query
+    .name:              resq 1      ; the Name sought, kept by pointer
+    .name_length:       resq 1
+    .hash:              resq 1      ; its canonical form's XXH64
+    .next:              resd 1      ; the next CRL to look at, as index + 1 (0: no more)
+    .reserved:          resd 1
+endstruc
+
+HTTPASM_REVOCATION_END_ENTITY       equ 1       ; httpasm_revocation.flags: the end entity alone
+HTTPASM_REVOCATION_SOFT             equ 2       ; an undetermined status passes
+
+; What a validation judges revocation by (64 octets, struct id 68).
+struc httpasm_revocation
+    .crls:              resq 1      ; const httpasm_crl_store *, or 0: none
+    .flags:             resd 1      ; HTTPASM_REVOCATION_*
+    .reserved0:         resd 1
+    .reserved:          resq 6      ; (7b: OCSP)
+endstruc
+
+HTTPASM_REVOCATION_WHY_NONE             equ 0   ; httpasm_path_result.reason for REVOCATION_UNKNOWN
+HTTPASM_REVOCATION_WHY_SCOPE            equ 1
+HTTPASM_REVOCATION_WHY_ISSUER           equ 2
+HTTPASM_REVOCATION_WHY_STALE            equ 3
+HTTPASM_REVOCATION_WHY_NOT_YET_VALID    equ 4
+HTTPASM_REVOCATION_WHY_PROFILE          equ 5
+HTTPASM_REVOCATION_WHY_KEY_USAGE        equ 6
+HTTPASM_REVOCATION_WHY_ALGORITHM        equ 7
+HTTPASM_REVOCATION_WHY_SIGNATURE        equ 8
+
 ; -----------------------------------------------------------------------------
 ; Path validation (asn1/path.asm, M3 step 6c: RFC 5280 6.1 with RFC 9618's policy graph):
 ; what a validation is asked (48 octets), a policy of the result's set (16), the result (32);
@@ -1239,7 +1303,7 @@ struc httpasm_path_options
     .policies_length:   resq 1
     .depth:             resd 1      ; (6g) with HTTPASM_PATH_DEPTH: the most intermediates
     .reserved0:         resd 1
-    .reserved1:         resq 1
+    .revocation:        resq 1      ; (7a) const httpasm_revocation *, or 0: not judged
 endstruc
 
 struc httpasm_path_policy
@@ -1253,7 +1317,8 @@ struc httpasm_path_result
     .policies:          resq 1      ; httpasm_path_policy[policy_count] in the work room, or NULL
     .policy_count:      resd 1
     .flags:             resd 1      ; HTTPASM_PATH_ANY_POLICY
-    .reserved:          resq 1
+    .reason:            resd 1      ; (7a) REVOKED: the CRLReason; REVOCATION_UNKNOWN: a WHY_*
+    .reserved:          resd 1
 endstruc
 
 ; -----------------------------------------------------------------------------
@@ -1266,6 +1331,8 @@ HTTPASM_CHAIN_SIGNATURES            equ 128     ; the certificates of the paths 
 HTTPASM_CHAIN_STEPS                 equ 1024    ; received certificates taken into paths
 HTTPASM_PATH_ERROR_UNTRUSTED        equ 20      ; no path reaches an anchor of the store
 HTTPASM_PATH_ERROR_PROFILE          equ 21      ; (6g, HTTPASM_PATH_STRICT) RFC 5280's profile broken
+HTTPASM_PATH_ERROR_REVOKED          equ 22      ; (7a) a certificate listed by an authentic CRL
+HTTPASM_PATH_ERROR_REVOCATION_UNKNOWN equ 23    ; (7a) a status no CRL determined (not SOFT)
 HTTPASM_TLS_CHAIN_DEFAULT           equ 16      ; (6f) a TLS configuration's chain_max when 0: the
                                                 ; certificates a peer's list may hold to be validated
 
@@ -1658,7 +1725,7 @@ HTTPASM_TLS_COMPRESSED_HEAD     equ 12      ; a CompressedCertificate's octets b
                                             ; uint24 length (3)
 
 ; httpasm_tls13_server_config: a server's settings, shared by its connections and read-only while
-; they run (384 octets, struct size id 31). The caller fills the "in" fields and calls
+; they run (400 octets, struct size id 31). The caller fills the "in" fields and calls
 ; httpasm_tls13_server_config_init, which fills the rest.
 struc httpasm_tls13_server_config
     .key:               resq 1      ; in: the private key (httpasm_private_key_load), kept by pointer
@@ -1749,10 +1816,14 @@ struc httpasm_tls13_server_config
                                     ; _INHIBIT_ANY_POLICY, _ANCHOR_AS_GIVEN, (6g) _STRICT
     .policies:          resq 1      ; in: the user-initial-policy-set (OBJECT IDENTIFIERs' DER), or 0
     .policies_length:   resq 1      ; in: its octets
+    .crls:              resq 1      ; (7a) in: const httpasm_crl_store *: the CRLs each peer chain's
+                                    ; certificates are judged by (RFC 5280 6.3), or 0: not judged
+    .revocation:        resd 1      ; (7a) in: HTTPASM_REVOCATION_END_ENTITY, _SOFT
+    .reserved6:         resd 1      ; zero
 endstruc
 
 ; httpasm_tls13_client_config: a client's settings, shared by its connections and read-only while
-; they run (384 octets, struct size id 34). Every field up to .memory sits where the server
+; they run (400 octets, struct size id 34). Every field up to .memory sits where the server
 ; configuration's does and means the same for a client (the engine's shared routines read
 ; either: the random source, the key, the lists, max_message, the Certificate message, the sizes;
 ; tls/config.asm asserts the offsets), and so do the clock, the key log, the protocols and
@@ -1815,6 +1886,9 @@ struc httpasm_tls13_client_config
     .verify_flags:      resd 1      ; in: as the server configuration's
     .policies:          resq 1      ; in: as the server configuration's
     .policies_length:   resq 1      ; in: its octets
+    .crls:              resq 1      ; (7a) in: as the server configuration's
+    .revocation:        resd 1      ; (7a) in: as the server configuration's
+    .reserved6:         resd 1      ; zero
 endstruc
 
 ; httpasm_tls13_client_options: what one client connection offers beyond its configuration (80

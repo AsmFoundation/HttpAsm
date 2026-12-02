@@ -146,6 +146,9 @@ CF_SUITES       equ ($ - cf_suites) / 2
     CF_SAME verify_flags
     CF_SAME policies
     CF_SAME policies_length
+    CF_SAME crls                                    ; (7a: revocation, read by tls/verify.asm too)
+    CF_SAME revocation
+    CF_SAME reserved6
     times -(httpasm_tls13_client_config_size != httpasm_tls13_server_config_size) db 0
 
 section .text

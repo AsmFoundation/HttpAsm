@@ -1585,6 +1585,77 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_trust_store_next")]
     internal static partial TrustAnchor* TrustStoreNext(TrustStore* store, TrustQuery* query);
 
+    /// <summary>size_t httpasm_crl_store_room(size_t crls, size_t entries, size_t der_octets) (M3 step 7a): the
+    /// capacity a CRL store needs for that many CRLs listing that many entries in that much DER.</summary>
+    /// <param name="crls">The CRLs.</param>
+    /// <param name="entries">The revoked certificates they list, in all.</param>
+    /// <param name="derOctets">Their DER's octets in all.</param>
+    /// <returns>The capacity; SIZE_MAX when it passes 64 bits.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_crl_store_room")]
+    internal static partial nuint CrlStoreRoom(nuint crls, nuint entries, nuint derOctets);
+
+    /// <summary>int httpasm_crl_store_init(store, room, capacity) (M3 step 7a): an empty CRL store over the room.</summary>
+    /// <param name="store">The store.</param>
+    /// <param name="room">The room (any alignment).</param>
+    /// <param name="capacity">Its octets.</param>
+    /// <returns>0; -1 when room is NULL, wraps, or does not hold the buckets (store then all zeros).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_crl_store_init")]
+    internal static partial int CrlStoreInit(CrlStore* store, void* room, nuint capacity);
+
+    /// <summary>int httpasm_crl_store_add(store, der, length) (M3 step 7a): one CRL, read, judged and indexed.</summary>
+    /// <param name="store">The store.</param>
+    /// <param name="der">The CRL's DER.</param>
+    /// <param name="length">Its octets.</param>
+    /// <returns>1 added; 0 held already; -1 it does not read; -3 RFC 5280 forbids its use; -2 the room is full.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_crl_store_add")]
+    internal static partial int CrlStoreAdd(CrlStore* store, byte* der, nuint length);
+
+    /// <summary>int64_t httpasm_crl_store_add_pem(store, text, length) (M3 step 7a): every X509 CRL block of a PEM
+    /// text, all or nothing.</summary>
+    /// <param name="store">The store.</param>
+    /// <param name="text">The PEM text.</param>
+    /// <param name="length">Its octets.</param>
+    /// <returns>The CRLs added; -1 a malformed block; -2 the room ran out (the store as it was either way).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_crl_store_add_pem")]
+    internal static partial long CrlStoreAddPem(CrlStore* store, byte* text, nuint length);
+
+    /// <summary>const httpasm_crl_record *httpasm_crl_store_record(store, i) (M3 step 7a).</summary>
+    /// <param name="store">The store.</param>
+    /// <param name="index">Which CRL, in the order added.</param>
+    /// <returns>The record, or null past the last.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_crl_store_record")]
+    internal static partial CrlRecord* CrlStoreRecord(CrlStore* store, nuint index);
+
+    /// <summary>int httpasm_crl_store_query(store, query, name, length) (M3 step 7a): starts a search for an
+    /// issuer's CRLs.</summary>
+    /// <param name="store">The store.</param>
+    /// <param name="query">The search.</param>
+    /// <param name="name">A Name's DER (kept by pointer).</param>
+    /// <param name="length">Its octets.</param>
+    /// <returns>0; -1 when name is not a Name.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_crl_store_query")]
+    internal static partial int CrlStoreQuery(CrlStore* store, CrlQuery* query, byte* name, nuint length);
+
+    /// <summary>const httpasm_crl_record *httpasm_crl_store_next(store, query) (M3 step 7a).</summary>
+    /// <param name="store">The store.</param>
+    /// <param name="query">The search.</param>
+    /// <returns>The next CRL of that issuer (newest added first), or null.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_crl_store_next")]
+    internal static partial CrlRecord* CrlStoreNext(CrlStore* store, CrlQuery* query);
+
+    /// <summary>int httpasm_crl_record_find(record, entry, serial, serial_length, issuer, issuer_length) (M3 step
+    /// 7a): the certificate of that serial and issuer on the record's CRL.</summary>
+    /// <param name="record">The CRL's record.</param>
+    /// <param name="entry">Receives the listing's entry.</param>
+    /// <param name="serial">The serial's INTEGER contents.</param>
+    /// <param name="serialLength">Their octets.</param>
+    /// <param name="issuer">The certificate's issuer Name (whole DER).</param>
+    /// <param name="issuerLength">Its octets.</param>
+    /// <returns>1 listed (entry filled); 0 not listed.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_crl_record_find")]
+    internal static partial int CrlRecordFind(CrlRecord* record, CrlEntry* entry, byte* serial, nuint serialLength,
+        byte* issuer, nuint issuerLength);
+
     /// <summary>httpasm_trust_store *httpasm_trust_store_load(paths, count, error) (M3 step 6b): PEM files and
     /// directories into a store the library allocates.</summary>
     /// <param name="paths">The NUL-terminated paths.</param>
@@ -1642,7 +1713,7 @@ internal static unsafe partial class Native
     /// <summary>size_t httpasm_chain_work(count) (M3 step 6d): the work room a search over count received certificates
     /// needs.</summary>
     /// <param name="count">The certificates received.</param>
-    /// <returns>Its octets (71,808 and 1,664 a certificate up to 32, then 512 a certificate), or SIZE_MAX past
+    /// <returns>Its octets (74,112 and 1,664 a certificate up to 32, then 512 a certificate), or SIZE_MAX past
     /// HTTPASM_CHAIN_MAX (64).</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_chain_work")]
     internal static partial nuint ChainWork(nuint count);

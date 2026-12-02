@@ -30,8 +30,10 @@
  * its message frame), and M3 step 2's 3DES decryption (a 40 KiB frame: three keys' round
  * planes), and M3 step 6c's path validation (a self-signed path: httpasm_name_equal's and
  * Ed25519's frames under the validator's), and 6d's path building (that certificate trusted as
- * itself: the search's canonical forms and the validation under its frames) - at v1 and at the
- * best tier:
+ * itself: the search's canonical forms and the validation under its frames), and 7a's revocation
+ * (a CRL store's add and search, each with an 8 KiB canonical form; a leaf's path validated, and
+ * built, with its root's CRL consulted - revocation.asm's frames under the validator's) - at v1 and
+ * at the best tier:
  *   - its depth is measured: run on a painted 128 KiB stack, the lowest octet it changed;
  *   - it runs again, in a forked child, on stacks too small for that depth (from 64 octets short
  *     down to 1 KiB, every 1000 octets: the guard page sits at every kind of place in the frame),
@@ -67,6 +69,7 @@
 
 #include "httpasm.h"
 #include "delegation.h"                  /* (4f3: the delegated credential's fixtures) */
+#include "revocation.h"                  /* (M3 7a: an Ed25519 root, its leaf and its CRL) */
 
 #define PAGE 4096
 #define SENTINEL (64 * 1024)                /* below the guard: where a frame that stepped over it lands */
@@ -1880,7 +1883,7 @@ static int prepare_cc(void)
 /* M3 step 6c's path validation: the TLS fixtures' self-signed Ed25519 certificate validated from
  * itself as the trust anchor - read, its name chained (httpasm_name_equal's 11 KiB frame), its
  * signature verified, its validity, the self-issued check and the policy graph's start, all under
- * httpasm_path_validate's own frames; its work room static (71 KiB). */
+ * httpasm_path_validate's own frames; its work room static (72 KiB: 6g and 7a grew it). */
 static httpasm_trust_store path_store;
 static uint8_t path_store_room[8192] __attribute__((aligned(64)));
 static uint8_t path_work[72 * 1024];
@@ -1921,7 +1924,7 @@ static int prepare_path(void)
 /* M3 step 6d's path building: the same certificate received as a list's end entity and held by
  * the store - trusted as itself: the search's preparation (its two names canonicalized), the
  * anchors' walk, and httpasm_path_validate under httpasm_chain_verify's frames; its room static
- * (73 KiB). */
+ * (75 KiB). */
 static uint8_t chain_work_room[80 * 1024];
 
 static void run_chain_verify(void)
@@ -1945,6 +1948,90 @@ static int prepare_chain(void)
     run_chain_verify();
     if (result != 0) {
         fprintf(stderr, "stack: the certificate trusted as itself was not found (%ld)\n", result);
+        return 1;
+    }
+    return 0;
+}
+
+/* M3 step 7a's revocation (revocation.h's fixtures): the root's CRL added to a store - read, its
+ * extensions read, its entries indexed and sorted, its issuer's canonical form made in cs_place's
+ * 8 KiB frame with httpasm_name_canonical's under it; the store searched by that name (the query's
+ * own 8 KiB form); and the leaf's path validated with the CRL consulted - ha_revocation_check's
+ * frames (the issuer's canonical form, the bucket walk and httpasm_name_equal, the binary search,
+ * Ed25519's verification of the CRL) under httpasm_path_validate's, and again under
+ * httpasm_chain_verify's search. */
+static httpasm_trust_store rv_trust;
+static uint8_t rv_trust_room[8192] __attribute__((aligned(64)));
+static httpasm_crl_store rv_store;                  /* the validations' store: the CRL added once */
+static uint8_t rv_store_room[4096] __attribute__((aligned(64)));
+static httpasm_crl_store rv_scratch;                /* the add's own store, made again each run */
+static uint8_t rv_scratch_room[4096] __attribute__((aligned(64)));
+static httpasm_revocation rv_revocation;
+static httpasm_path_options rv_options;
+
+static void run_crl_store_add(void)
+{
+    result = httpasm_crl_store_init(&rv_scratch, rv_scratch_room, sizeof rv_scratch_room);
+    if (result == 0)
+        result = httpasm_crl_store_add(&rv_scratch, rv_crl_der, sizeof rv_crl_der);
+    out_n = 0;
+}
+
+static void run_crl_store_query(void)
+{
+    httpasm_crl_query query;
+    const httpasm_crl_record *record = httpasm_crl_store_record(&rv_store, 0);
+    result = httpasm_crl_store_query(&rv_store, &query, record->crl.issuer, record->crl.issuer_length);
+    if (result == 0)
+        result = httpasm_crl_store_next(&rv_store, &query) == record ? 1 : 2;
+    out_n = 0;
+}
+
+static void run_path_revocation(void)
+{
+    httpasm_path_result r;
+    const uint8_t *certificates[1] = { rv_leaf_der };
+    size_t lengths[1] = { sizeof rv_leaf_der };
+    result = httpasm_path_validate(&r, httpasm_trust_store_anchor(&rv_trust, 0), certificates, lengths, 1, &rv_options, path_work,
+                                   sizeof path_work);
+    out_n = 0;
+}
+
+static void run_chain_revocation(void)
+{
+    httpasm_chain_result r;
+    const uint8_t *certificates[1] = { rv_leaf_der };
+    size_t lengths[1] = { sizeof rv_leaf_der };
+    result = httpasm_chain_verify(&r, &rv_trust, certificates, lengths, 1, &rv_options, chain_work_room, sizeof chain_work_room);
+    out_n = 0;
+}
+
+/* prepare_revocation: the root in a trust store, the CRL in a CRL store, the options at RV_NOW with
+ * every certificate judged, hard; each call must succeed on the main stack (the add 1, the search 1,
+ * both validations 0: the CRL covers the leaf and does not list it). Returns 0, or 1 (printed). */
+static int prepare_revocation(void)
+{
+    if (httpasm_trust_store_init(&rv_trust, rv_trust_room, sizeof rv_trust_room) != 0
+        || httpasm_trust_store_add(&rv_trust, rv_root_der, sizeof rv_root_der) != 1
+        || httpasm_crl_store_init(&rv_store, rv_store_room, sizeof rv_store_room) != 0
+        || httpasm_crl_store_add(&rv_store, rv_crl_der, sizeof rv_crl_der) != 1) {
+        fprintf(stderr, "stack: the revocation fixtures were not taken\n");
+        return 1;
+    }
+    memset(&rv_revocation, 0, sizeof rv_revocation);
+    rv_revocation.crls = &rv_store;
+    memset(&rv_options, 0, sizeof rv_options);
+    rv_options.time = RV_NOW;
+    rv_options.revocation = &rv_revocation;
+    run_crl_store_add();
+    long added = result;
+    run_crl_store_query();
+    long found = result;
+    run_path_revocation();
+    long path = result;
+    run_chain_revocation();
+    if (added != 1 || found != 1 || path != 0 || result != 0) {
+        fprintf(stderr, "stack: revocation's calls answered %ld %ld %ld %ld\n", added, found, path, result);
         return 1;
     }
     return 0;
@@ -2012,6 +2099,10 @@ static const stack_call calls[] = {
     { "des_ede3_cbc_decrypt (40 KiB: the round planes of three keys)", run_des_ede3_cbc_decrypt },
     { "path_validate (6c: a self-signed path, name_equal and Ed25519 under it)", run_path_validate },
     { "chain_verify (6d: the end entity trusted as itself, path_validate under the search)", run_chain_verify },
+    { "crl_store_add (7a: the CRL read and indexed, its issuer's canonical form under cs_place's frame)", run_crl_store_add },
+    { "crl_store_query (7a: the issuer's canonical form, the bucket's name_equal)", run_crl_store_query },
+    { "path_validate with revocation (7a: ha_revocation_check - the lookup, name_equal, Ed25519 - under it)", run_path_revocation },
+    { "chain_verify with revocation (7a: the search, the validation and the CRL's check under it)", run_chain_revocation },
 };
 
 /* ---- running a call on a stack of our own ---- */
@@ -2412,7 +2503,7 @@ static int prepare(void)
     if (prepare_tls() != 0 || prepare_tls_client() != 0 || prepare_tls_names() != 0   /* (after prepare_tls: they use
                                                                                           the key it loads) */
         || prepare_dc() != 0 || prepare_hpke() != 0 || prepare_ech() != 0 || prepare_cc() != 0 || prepare_path() != 0
-        || prepare_chain() != 0)
+        || prepare_chain() != 0 || prepare_revocation() != 0)
         return 1;
     return prepare_tls_resume();
 }

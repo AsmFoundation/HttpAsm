@@ -120,7 +120,8 @@ CW_PATH_CERTS       equ 424                 ; [32] the path's certificates, for 
 CW_PATH_LENGTHS     equ 680                 ; [32] their lengths
 CW_DEPTH_MAX        equ 936                 ; m = min(count, HTTPASM_PATH_MAX): the depths' states, a path's length at most
 CW_CUT              equ 944                 ; 1 once a candidate was passed over for making a path too long
-CW_SIZE             equ 1024                ; (952 used)
+CW_VERDICT_REASON   equ 952                 ; (dword, 7a) the first anchor-reaching path's reason
+CW_SIZE             equ 1024                ; (956 used)
 
 ; ---- a received certificate's slot (slot i for certificates[i])
 CC_CERT             equ 0                   ; httpasm_certificate
@@ -183,7 +184,8 @@ section .text
     times -(CW_ORDER + 4 * HTTPASM_PATH_MAX > CW_PATH_CERTS) db 0
     times -(CW_PATH_CERTS + 8 * HTTPASM_PATH_MAX > CW_PATH_LENGTHS) db 0
     times -(CW_PATH_LENGTHS + 8 * HTTPASM_PATH_MAX > CW_DEPTH_MAX) db 0
-    times -(CW_CUT + 8 > CW_SIZE) db 0
+    times -(CW_CUT + 8 > CW_VERDICT_REASON) db 0
+    times -(CW_VERDICT_REASON + 4 > CW_SIZE) db 0
     times -(CW_LEAF_OPTIONS + httpasm_path_options_size > CW_ORDER) db 0
     times -(CW_TRY + httpasm_path_result_size > CW_LEAF_OPTIONS) db 0
     times -((CC_SIZE % 64) + (CD_SIZE % 64) + (CW_SIZE % 64) != 0) db 0
@@ -195,8 +197,8 @@ section .text
 ;   The work room httpasm_chain_verify needs for count received certificates: 64 octets to align
 ;   the start, the header, a slot a certificate, and for m = min(count, HTTPASM_PATH_MAX) - the
 ;   longest path the list can make - a depth's state a certificate and httpasm_path_work(m) for
-;   the validations: 71,808 octets and 1,664 a certificate up to 32, then 512 a certificate
-;   (108,672 + 512 count). SIZE_MAX past HTTPASM_CHAIN_MAX.
+;   the validations: 74,112 octets and 1,664 a certificate up to 32, then 512 a certificate
+;   (110,976 + 512 count). SIZE_MAX past HTTPASM_CHAIN_MAX.
 ;   Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 global httpasm_chain_work:function (httpasm_chain_work.end - httpasm_chain_work)
@@ -497,6 +499,8 @@ httpasm_chain_verify:
     mov     [r15 + httpasm_chain_result.path + httpasm_path_result.error], eax
     mov     eax, [rbx + CW_VERDICT_INDEX]
     mov     [r15 + httpasm_chain_result.path + httpasm_path_result.index], eax
+    mov     eax, [rbx + CW_VERDICT_REASON]  ; (7a) a revocation error's reason; 0 otherwise
+    mov     [r15 + httpasm_chain_result.path + httpasm_path_result.reason], eax
     mov     eax, -1
     jmp     .return
 .unkept:
@@ -1082,6 +1086,8 @@ cv_try:
     mov     qword [rbx + CW_KEPT], 1
     mov     ecx, [rbx + CW_TRY + httpasm_path_result.error]
     mov     [rbx + CW_VERDICT_ERROR], ecx
+    mov     ecx, [rbx + CW_TRY + httpasm_path_result.reason]
+    mov     [rbx + CW_VERDICT_REASON], ecx  ; (7a) REVOKED's CRLReason, REVOCATION_UNKNOWN's why
     ; its index as certificate_list's: a place in the path is the received certificate there,
     ; the anchor (d + 1) is count, the path (-1) stays
     movsxd  rcx, dword [rbx + CW_TRY + httpasm_path_result.index]

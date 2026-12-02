@@ -49,7 +49,7 @@ public sealed unsafe class PathTests
 
     /// <summary>The three structures are the sizes the header gives them, in .NET's copies too
     /// (httpasm_struct_size 61, 62, 63; ChainTests checks 64, step 6d's, and the table's end); the
-    /// work room is httpasm.h's 70,720 octets and 512 a certificate, and SIZE_MAX past
+    /// work room is httpasm.h's 73,024 octets and 512 a certificate, and SIZE_MAX past
     /// HTTPASM_PATH_MAX.</summary>
     [Fact]
     public void SizesItsStructuresAsTheHeaderSays()
@@ -61,9 +61,9 @@ public sealed unsafe class PathTests
         Assert.Equal((uint)Unsafe.SizeOf<PathPolicy>(), Native.StructSize(62));
         Assert.Equal(32u, Native.StructSize(63));
         Assert.Equal((uint)Unsafe.SizeOf<PathResult>(), Native.StructSize(63));
-        Assert.Equal((nuint)70_720, Native.PathWork(0));
-        Assert.Equal((nuint)72_256, Native.PathWork(3));
-        Assert.Equal((nuint)(70_720 + 32 * 512), Native.PathWork(32));
+        Assert.Equal((nuint)73_024, Native.PathWork(0));
+        Assert.Equal((nuint)74_560, Native.PathWork(3));
+        Assert.Equal((nuint)(73_024 + 32 * 512), Native.PathWork(32));
         Assert.Equal(nuint.MaxValue, Native.PathWork(33));
     }
 

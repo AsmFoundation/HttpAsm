@@ -84,6 +84,11 @@
          run once, committed), which benchmarks/bench's rivals/path_validate times and
          PathTests.ValidatesTheBenchmarksChains holds valid (M3 step 6c). -->
     <None Include="data/path/*.der" CopyToOutputDirectory="PreserveNewest" />
+    <!-- A web PKI's root, CA and leaf with their CRLs - the CA's of 10,000 entries - written by
+         RevocationTests.WritesTheBenchmarksCrls (explicit; run once, committed), which
+         benchmarks/bench's revocation rows time and CrlStoreTests.HoldsTheBenchmarksFixtures holds
+         valid (M3 step 7a). -->
+    <None Include="data/revocation/*.der;data/revocation/*.crl" CopyToOutputDirectory="PreserveNewest" />
     <!-- x509-limbo's cases this library answers otherwise than limbo expects, each with the verdict
          it gives and why (M3 step 6g), which LimboTests holds the suite to. -->
     <None Include="data/limbo/*.tsv" CopyToOutputDirectory="PreserveNewest" />

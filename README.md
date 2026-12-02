@@ -109,9 +109,9 @@ it, and so can a host's own loop or a test. It belongs to the
 | tlsfuzzer | every script passes | the TLS server: about 20,000 scripted probes a run |
 | RFC 8448 | five traces, octet for octet | the key schedule, records and handshakes, where RFC 9846 still holds them |
 | Interop | 146 of 146 | curl, OpenSSL, GnuTLS, BoringSSL, rustls, nginx, h2o, Chromium, Firefox |
-| [x509-limbo](https://github.com/C2SP/x509-limbo) | 9,763 of 9,807 as expected | X.509 path validation; the other 44 are decisions on record, and every verdict that differs from OpenSSL 3.5.9's is explained |
+| [x509-limbo](https://github.com/C2SP/x509-limbo) | 9,778 of 9,807 as expected | X.509 path validation and revocation by CRLs; the other 29 are decisions on record, and every verdict that differs from OpenSSL 3.5.9's is explained |
 | Public chains | 20 servers, 112 roots | real Web PKI chains and Ubuntu's root bundle, under the default rules and RFC 5280's profile |
-| Fuzzing | 38 fuzzers | every parser, at every CPU tier, against a guard page; TLS's 19 ran about 110 million inputs |
+| Fuzzing | 39 fuzzers | every parser, at every CPU tier, against a guard page; TLS's 19 ran about 110 million inputs |
 | Floods and smuggling | 17 floods, 1,671 requests | every published HTTP/2 flood; defparam's and PortSwigger's mutations |
 | Faults | every allocation, 35 system calls | each failed in turn: no crash, hang or spin |
 | Constant time | valgrind and dudect | every function that takes a secret |

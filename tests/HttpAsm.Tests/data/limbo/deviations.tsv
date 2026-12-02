@@ -5,22 +5,7 @@
 # on a listed case whose verdict moved, and on a listed case that now agrees with limbo (its line goes).
 # Every reason is a decision on record: a feature the library does not implement, a reading of the
 # RFCs it takes on purpose, or the step that will close it.
-crl::crlnumber-critical	SUCCESS	the case's CRLs are not consulted yet: revocation (RFC 5280 6.3 over supplied CRLs, the CRL's own validation) is M3 step 7, which takes this line away
-crl::crlnumber-missing	SUCCESS	the case's CRLs are not consulted yet: revocation (RFC 5280 6.3 over supplied CRLs, the CRL's own validation) is M3 step 7, which takes this line away
-crl::issuer-missing-crlsign	SUCCESS	the case's CRLs are not consulted yet: revocation (RFC 5280 6.3 over supplied CRLs, the CRL's own validation) is M3 step 7, which takes this line away
-crl::issuer-no-keyusage-extension	FAILURE	HTTPASM_PATH_STRICT, which this gate runs, holds RFC 5280 4.2.1.3's MUST - keyUsage in a CA certificate whose key verifies certificates or CRLs - and the CRL issuer has none; limbo expects the CRL behavior apart from the profile. Without the flag it validates
-crl::revoked-certificate-with-crl	SUCCESS	the case's CRLs are not consulted yet: revocation (RFC 5280 6.3 over supplied CRLs, the CRL's own validation) is M3 step 7, which takes this line away
-crl::structure::crl-duplicate-revoked-serial	SUCCESS	the case's CRLs are not consulted yet: revocation (RFC 5280 6.3 over supplied CRLs, the CRL's own validation) is M3 step 7, which takes this line away
-crl::structure::crl-invalid-signature	SUCCESS	the case's CRLs are not consulted yet: revocation (RFC 5280 6.3 over supplied CRLs, the CRL's own validation) is M3 step 7, which takes this line away
-crl::structure::crl-unknown-critical-extension	SUCCESS	the case's CRLs are not consulted yet: revocation (RFC 5280 6.3 over supplied CRLs, the CRL's own validation) is M3 step 7, which takes this line away
-crl::structure::crl-wrong-signing-key	SUCCESS	the case's CRLs are not consulted yet: revocation (RFC 5280 6.3 over supplied CRLs, the CRL's own validation) is M3 step 7, which takes this line away
-crl::structure::entry-unknown-critical-extension	SUCCESS	the case's CRLs are not consulted yet: revocation (RFC 5280 6.3 over supplied CRLs, the CRL's own validation) is M3 step 7, which takes this line away
-crl::structure::entry-unknown-noncritical-extension	SUCCESS	the case's CRLs are not consulted yet: revocation (RFC 5280 6.3 over supplied CRLs, the CRL's own validation) is M3 step 7, which takes this line away
-crl::temporal::crl-validity-no-overlap	SUCCESS	the case's CRLs are not consulted yet: revocation (RFC 5280 6.3 over supplied CRLs, the CRL's own validation) is M3 step 7, which takes this line away
-crl::temporal::next-update-in-past	SUCCESS	the case's CRLs are not consulted yet: revocation (RFC 5280 6.3 over supplied CRLs, the CRL's own validation) is M3 step 7, which takes this line away
-crl::temporal::revocation-date-before-not-before	SUCCESS	the case's CRLs are not consulted yet: revocation (RFC 5280 6.3 over supplied CRLs, the CRL's own validation) is M3 step 7, which takes this line away
-crl::temporal::revocation-date-in-future	SUCCESS	the case's CRLs are not consulted yet: revocation (RFC 5280 6.3 over supplied CRLs, the CRL's own validation) is M3 step 7, which takes this line away
-crl::temporal::this-update-in-future	SUCCESS	the case's CRLs are not consulted yet: revocation (RFC 5280 6.3 over supplied CRLs, the CRL's own validation) is M3 step 7, which takes this line away
+crl::issuer-no-keyusage-extension	FAILURE	RFC 10007 updates RFC 5280 6.3.3 (f): a v3 CRL issuer certificate must carry keyUsage with cRLSign, and this CRL issuer (the anchor) has no keyUsage at all - the CRL is not used, the leaf's status undetermined (HTTPASM_REVOCATION_WHY_KEY_USAGE); limbo reads 6.3.3 (f) as RFC 5280 wrote it. HTTPASM_PATH_STRICT, which this gate runs, also holds 4.2.1.3's MUST (keyUsage in a CA whose key verifies certificates or CRLs)
 rfc5280::aki::cross-signed-root-missing-aki	SUCCESS	pedantic-rfc5280: the anchor is trusted as given (RFC 5280 6.1.1 (d)) - its own authorityKeyIdentifier is not judged under HTTPASM_PATH_STRICT, as limbo's own cve::cve-2024-0567 trusts a cross-signed root without one and expects the chain valid
 rfc9881::ml-dsa-44	FAILURE	has-mldsa: ML-DSA (FIPS 204; RFC 9881's certificates) is not among the signatures the library verifies - the trust store refuses the ML-DSA anchor, so no path reaches one
 rfc9881::ml-dsa-65	FAILURE	has-mldsa: ML-DSA (FIPS 204; RFC 9881's certificates) is not among the signatures the library verifies - the trust store refuses the ML-DSA anchor, so no path reaches one

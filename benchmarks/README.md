@@ -37,7 +37,12 @@ round, in one process pinned to one CPU, in a new random order each round. Four 
   sealed and, since M2 step 6g, opened. Since M3 step 6g, `x509_limbo`: x509-limbo's 9,807 cases
   judged by both libraries, a call a pass over a group of them - opt-in (`HTTPASM_BENCH_LIMBO=1`:
   a pass takes seconds, ours about 3 and OpenSSL's about 10, and bench.sh packs the suite with
-  `bench/limbo.py` first).
+  `bench/limbo.py` first). Since M3 step 7a, revocation (`BENCH_REVOCATION_DIR`: the committed
+  fixtures of `tests/HttpAsm.Tests/data/revocation`, a web PKI's root, CA and leaf with a CRL of
+  10,000 entries): `crl_store_add` (a CRL read, indexed and sorted - OpenSSL's decode and the sort
+  its first lookup makes), `crl_find` (a listed serial and one not listed), and `path_validate`
+  and `chain_verify` with both CRLs consulted for every certificate (OpenSSL's `X509_verify_cert`
+  with `X509_V_FLAG_CRL_CHECK_ALL`).
 - **`tls`** (M2 step 6g): whole TLS 1.3 handshakes (X25519 or X25519MLKEM768 with an ECDSA
   P-256 key, X25519 with RSA-2048, a resumption, and since M3 step 6f a P-256 leaf sent with
   its CA under a P-384 root, as received and validated by both clients for its name) and 64 KiB
@@ -62,6 +67,7 @@ benchmarks/bench.sh ab HEAD~1 --suite parsers       # a change against the commi
 benchmarks/bench.sh icount --filter 'parsers/*'    # exact instructions per call (Intel SDE)
 benchmarks/bench.sh mca field_value_scan            # llvm-mca on each version's loops
 HTTPASM_BENCH_LIMBO=1 benchmarks/bench.sh --filter 'rivals/x509_limbo/*'   # x509-limbo's suite (opt-in)
+benchmarks/bench.sh --filter 'rivals/crl_*'         # revocation: a CRL's store and its lookups
 ```
 
 The options: `--suite`, `--filter` (a glob over "suite/name/input"), `--rounds`, `--sample-us`,
@@ -237,6 +243,55 @@ LIB_B=/path/to/before ROUNDS=5 benchmarks/tls.sh 10   # the A/B: the tree agains
 ```
 
 ## Results
+
+**2026-12-02: CRLs and revocation (M3 step 7a).** The new revocation cases, on the committed
+fixtures (`tests/HttpAsm.Tests/data/revocation`: a P-256 root, CA and leaf as a web PKI's, the
+root's CRL for the CA and the CA's CRL for the leaf - 10,000 entries of 16-octet serials in
+revocation order, 397 KB). OpenSSL beside each: its CRL decoded (`d2i_X509_CRL`) and sorted by its
+first `X509_CRL_get0_by_serial`, the same lookup on a CRL decoded once, and `X509_verify_cert`
+with both CRLs in its store under `X509_V_FLAG_CRL_CHECK_ALL`. 41 rounds; ratios paired, the
+library's best tier against each OpenSSL.
+
+| Case | ours (best) | v1 | OpenSSL 3.5.9 | OpenSSL 3.0.13 | paired |
+|---|---:|---:|---:|---:|---|
+| `crl_store_add`: the CA's CRL into a store (read, indexed, sorted) | 2.43 ms | 2.43 ms | 9.09 ms | 9.67 ms | 3.7x, 3.9x |
+| `crl_find`: a serial it lists | 239 ns | 241 ns | 68.3 ns | 70.0 ns | OpenSSL 3.5x, 3.6x faster |
+| `crl_find`: a serial it does not list | 45.1 ns | 44.4 ns | 38.8 ns | 45.9 ns | OpenSSL 1.16x faster; no difference |
+| `path_validate`: [leaf, CA], both CRLs consulted | 556 us | 1,712 us | 904 us | 1,218 us | 1.63x, 2.3x |
+| `chain_verify`: the same, built from the list | 532 us | 1,622 us | 900 us | 1,257 us | 1.68x, 2.3x |
+
+The lookups are where OpenSSL wins, and why: a hit costs the library a binary search (about 45
+ns), the full name check of the issuer `httpasm_crl_record_find` was given (about 70 ns:
+`httpasm_name_equal` checks both Names before it finds their octets identical) and the entry read
+again from the CRL's DER (about 100 ns: eight DER elements and a time) - where OpenSSL returns a
+pointer into the entries its `d2i_X509_CRL` decoded at load, which its 3.7x slower add pays for.
+Path validation's own lookup (`ha_crl_find`, relation known) reads the entry's reason from the
+index and decodes nothing: the binary search alone. Of a validation's 556 us, about 200 are the
+SHA-256 of the CA's 397 KB TBSCertList, whose signature both libraries verify in every validation
+(OpenSSL keeps no verified CRL either); four P-256 signatures are most of the rest. Both are 7a's
+next levers: a branch-free lower bound and the identical issuer's shortcut for the lookups, and
+the CRL's digest computed once, when it is added, for its signature to be verified by digest.
+
+`bench.sh ab 7c37d96c` (main before 7a; three processes, a verdict only when all three give it):
+`path_validate` and `chain_verify` without revocation at the best tier and v1, and every case of
+the `tls` suite (handshakes - validated ones among them - and records), no difference: the hooks
+7a put into path validation and the engines cost nothing when no revocation is asked (two rows
+were left undecided by one process each - chain_verify's RSA chain at its best tier, 0.990x,
+0.997x and 1.214x, and the AES-128-GCM records at theirs, 1.005x, 0.976x and 1.002x).
+
+`rivals/x509_limbo/*` now gives each case its CRLs on both sides (`bench/limbo.py`'s format 2):
+the library's CRL store made once per case and every certificate judged by it, as LimboTests
+judges it - without them the tree's build aborted, its verdicts on the 15 CRL cases no longer the
+gate's - and OpenSSL's store holding them under `X509_V_FLAG_CRL_CHECK_ALL`, which now gives the
+verdict its file recorded on every one of the 9,807 cases (13 differed without the CRLs). 41
+rounds against OpenSSL 3.5.9:
+
+| Cases | ours (best) | v1 | OpenSSL 3.5.9 | paired |
+|---|---:|---:|---:|---|
+| every case (9,807) | 621 ms | 660 ms | 2,141 ms | 3.4x |
+| BetterTLS's path building (81) | 14.8 ms | 15.6 ms | 43.3 ms | 2.9x |
+| the pathological cases (11) | 1.64 ms | 1.91 ms | 23.7 ms | 14x |
+| RFC 5280's, the Web PKI's, CRLs' and the rest (224) | 17.2 ms | 20.3 ms | 44.8 ms | 2.6x |
 
 **2026-12-02: x509-limbo (M3 step 6g).** `rivals/x509_limbo/*` (new, opt-in:
 `HTTPASM_BENCH_LIMBO=1`): x509-limbo's pinned suite judged by both libraries, one call a pass

@@ -282,7 +282,8 @@ uint32_t httpasm_abi_version(void);
  * 54 httpasm_crl_entry, 55 httpasm_crl_cursor, 56 httpasm_x509_crl_extensions, 57 httpasm_pkcs12,
  * 58 httpasm_trust_anchor, 59 httpasm_trust_store, 60 httpasm_trust_query,
  * 61 httpasm_path_options, 62 httpasm_path_policy, 63 httpasm_path_result,
- * 64 httpasm_chain_result; 0 for any other value. */
+ * 64 httpasm_chain_result, 65 httpasm_crl_record, 66 httpasm_crl_store, 67 httpasm_crl_query,
+ * 68 httpasm_revocation; 0 for any other value. */
 uint32_t httpasm_struct_size(uint32_t which);
 
 /* ------------------------------------------------------------------------------------------
@@ -2370,6 +2371,210 @@ httpasm_trust_store *httpasm_trust_store_load_system(int *error);
 void httpasm_trust_store_free(httpasm_trust_store *store);
 
 /* ------------------------------------------------------------------------------------------
+ * CRL stores (M3 step 7a): the certificate revocation lists a caller holds, consulted by path
+ * validation for each certificate's status (RFC 5280 6.3). Each CRL is read, checked and indexed
+ * once, when added: read whole (httpasm_crl_read) and its extensions read
+ * (httpasm_crl_extensions); refused when RFC 5280 says it cannot be used; its entries sorted by
+ * serial, so finding a certificate is a binary search (a CRL of a million entries answers in
+ * twenty comparisons, where a walk would read them all); and indexed by its issuer's canonical
+ * form (httpasm_name_canonical), as a trust store indexes its anchors' subjects - path validation
+ * asks "which CRLs did this certificate's issuer publish" with one hash and one comparison a CRL
+ * of that name. Its signature is not verified when added: it is verified in each validation, by
+ * the key of the issuer the certificate's own path proves (RFC 5280 6.3.3 (f), (g)), so a CRL
+ * can be added before, and whatever, the anchors it will chain to.
+ *
+ * The room is the caller's (httpasm_crl_store_room); nothing is allocated. A store is only added
+ * to: adds must not overlap anything, while validations and queries alone may run on any threads
+ * at once (they write only their own work rooms and queries). A newer CRL of a scope is added
+ * beside the older one, in any order: validation searches every CRL of a certificate's issuer for
+ * its listing, then takes the current ones newest thisUpdate first - or the application builds a
+ * new store and swaps it in (the old CRLs' room is then reclaimed, and a store that only grows
+ * costs a binary search a CRL of the issuer per certificate validated). Files
+ * and fetching (CRL distribution points) are step 7d's. CRLs are public: nothing here is
+ * constant time.
+ * ------------------------------------------------------------------------------------------ */
+
+/* httpasm_crl_record.flags */
+#define HTTPASM_CRL_RECORD_DELTA    1u  /* a delta CRL (deltaCRLIndicator, RFC 5280 5.2.4): used
+                                           only to update a complete CRL of its scope, never alone */
+#define HTTPASM_CRL_RECORD_PROFILE  2u  /* it breaks a MUST of RFC 5280 5's profile that a
+                                           validator can tolerate: a v1 CRL (5: CRLs issued are
+                                           v2); no authorityKeyIdentifier's
+                                           keyIdentifier, or one marked critical (5.2.1, 4.2.1.1);
+                                           a CRL number past 20 octets (5.2.3); a deltaCRLIndicator
+                                           or issuingDistributionPoint not critical (5.2.4,
+                                           5.2.5); a freshestCRL or authorityInfoAccess critical
+                                           (5.2.6, 5.2.7); an entry's certificateIssuer not
+                                           critical, or its reasonCode or invalidityDate critical
+                                           (5.3.1-5.3.3); removeFromCRL in a complete CRL (5.3.1:
+                                           delta CRLs only). Consulted, but not under
+                                           HTTPASM_PATH_STRICT (HTTPASM_REVOCATION_WHY_PROFILE) */
+
+/* One CRL as a store holds it (384 octets): read-only for callers. */
+typedef struct httpasm_crl_record {
+    uint64_t name_hash;                 /* XXH64 of its issuer's canonical form */
+    uint32_t next;                      /* the next CRL of its bucket, as its index + 1 (0: none) */
+    uint32_t flags;                     /* HTTPASM_CRL_RECORD_* */
+    const uint8_t *der;                 /* its DER: the store's copy */
+    size_t der_length;
+    const void *index;                  /* its entries sorted by serial, in the store's own form
+                                           (httpasm_crl_record_find reads it) */
+    uint64_t index_count;               /* the entries: crl.entries */
+    httpasm_crl crl;                    /* its parts: pointers into der */
+    httpasm_x509_crl_extensions extensions; /* its extensions, read (pointers into der) */
+    uint64_t reserved[2];
+} httpasm_crl_record;
+
+/* A store (64 octets): the room's layout and counts. Its fields are the functions' to keep. */
+typedef struct httpasm_crl_store {
+    uint8_t *room;                      /* the memory init was given */
+    size_t capacity;
+    uint32_t *index;                    /* the buckets, at the room's start */
+    uint8_t *data;                      /* the DER copies' and the entry indexes' start */
+    size_t data_used;                   /* the octets they take */
+    uint8_t *top;                       /* the records' top: they grow down from it */
+    uint32_t count;                     /* the CRLs held */
+    uint32_t buckets;                   /* the index's buckets: a power of two */
+    uint32_t skipped;                   /* CRLs add_pem has left out (add's -1 and -3) */
+    uint32_t reserved;
+} httpasm_crl_store;
+
+/* A search for the CRLs of one issuer name (32 octets): httpasm_crl_store_query starts it,
+ * httpasm_crl_store_next walks it. */
+typedef struct httpasm_crl_query {
+    const uint8_t *name;                /* the Name sought, kept by pointer */
+    size_t name_length;
+    uint64_t hash;                      /* its canonical form's XXH64 */
+    uint32_t next;                      /* the next CRL to look at, as index + 1 (0: no more) */
+    uint32_t reserved;
+} httpasm_crl_query;
+
+/* The capacity a store needs for `crls` CRLs listing `entries` revoked certificates in all,
+ * whose DER takes der_octets: 384 octets a CRL, 32 an entry (its place in the sorted index),
+ * the DER, the buckets and alignment; SIZE_MAX when it passes 64 bits. httpasm_crl_read's
+ * crl.entries counts a CRL's entries; without reading, der_octets / 20 bounds them (an entry is
+ * 20 octets at least). A room of that size holds them, whatever its alignment. */
+size_t httpasm_crl_store_room(size_t crls, size_t entries, size_t der_octets);
+
+/* An empty store over room[0..capacity) (any alignment: init aligns inside it). The buckets are
+ * one per 64 KiB of room (16 to 2^16). Returns 0; -1 when room is NULL, room + capacity wraps, or
+ * the capacity does not hold the buckets (store then all zeros: it holds and finds nothing). The
+ * room must outlive the store; nothing is allocated. */
+int httpasm_crl_store_init(httpasm_crl_store *store, void *room, size_t capacity);
+
+/* Adds one CRL's DER, copied into the room (der may be anywhere but the room's free part).
+ * Returns 1 (added); 0 when a CRL of the same DER is held (nothing changes); -1 when it does not
+ * read - httpasm_crl_read or httpasm_crl_extensions refuses it, it passes 4 GiB, or its issuer's
+ * canonical form passes 8 KiB (64 RDNs, 64 attributes an RDN: no query could find it); -3 when it
+ * reads but RFC 5280 forbids its use for any certificate's status: a v2 CRL without cRLNumber, or
+ * one marked critical (5.2.3: every conforming CRL carries a non-critical one - x509-limbo's
+ * crlnumber-missing and -critical; a v1 CRL, which has no extensions, is taken: 5's p10 has an
+ * application process v1 complete CRLs, HTTPASM_CRL_RECORD_PROFILE flags it), no nextUpdate
+ * (5.1.2.5: its freshness could not be judged),
+ * a critical CRL extension or entry extension the library does not process (5.2, 5.3: the
+ * application MUST NOT use the CRL), onlyContainsAttributeCerts (6.3.3 (b)(2)(iv): it never
+ * covers a public-key certificate), one serial listed twice for the same certificate issuer (the
+ * list is not what it claims to be: CA/Browser Forum servercert#589, x509-limbo's
+ * crl-duplicate-revoked-serial), or one serial listed for more than 64 certificate issuers (an
+ * indirect CRL's entries of one serial are walked at each lookup: the bound keeps that short) -
+ * nothing kept for -1 and -3; -2 when the room does not hold it
+ * (384 octets, its DER and 32 octets an entry beyond what it holds). Its signature is not
+ * checked here (above). Needs about 14 KiB of stack (the issuer's canonical form,
+ * httpasm_name_canonical's own; a page at a time). */
+int httpasm_crl_store_add(httpasm_crl_store *store, const uint8_t *der, size_t length);
+
+/* Adds every "X509 CRL" block of a PEM text (RFC 7468 6). Each block is measured first and
+ * only a CRL's decoded, straight into the room. CRLs add refuses (-1, -3) add to store->skipped;
+ * CRLs held already are passed over; blocks of other labels are ignored. Returns the CRLs added;
+ * -1 when a block is malformed, -2 when the room runs out - either way the store is exactly as
+ * it was before the call (all or nothing). */
+int64_t httpasm_crl_store_add_pem(httpasm_crl_store *store, const uint8_t *text, size_t length);
+
+/* The i-th CRL in the order added (0 the first), or NULL past the last: how a caller walks every
+ * CRL held - to list them, or to find a record for httpasm_crl_record_find without an issuer
+ * search. The record lies in the store's room: it stays where it is through later adds (records
+ * never move) and is gone with the room. */
+const httpasm_crl_record *httpasm_crl_store_record(const httpasm_crl_store *store, size_t i);
+
+/* Starts a search for the CRLs whose issuer matches name[0..length) - a Name's DER: a
+ * certificate's issuer, or a distribution point's cRLIssuer - by RFC 5280 7.1
+ * (httpasm_name_equal). The name is kept by pointer and must outlive the search. A name whose
+ * canonical form passes 8 KiB matches no CRL and finds nothing. Returns 0; -1 when name is not a
+ * Name (the search then finds nothing). Needs about 14 KiB of stack (the canonical form,
+ * httpasm_name_canonical's own; a page at a time). */
+int httpasm_crl_store_query(const httpasm_crl_store *store, httpasm_crl_query *query,
+                            const uint8_t *name, size_t length);
+
+/* The search's next CRL (complete or delta) whose issuer matches its name, newest added first,
+ * or NULL when there is no more (a hash collision never answers). */
+const httpasm_crl_record *httpasm_crl_store_next(const httpasm_crl_store *store,
+                                                 httpasm_crl_query *query);
+
+/* Finds the certificate of serial[0..serial_length) (an INTEGER's contents, as
+ * httpasm_certificate.serial holds them) and issuer[0..issuer_length) (the certificate's issuer
+ * Name, whole DER) on record's CRL: an entry of that serial whose certificate issuer is that
+ * name - the entry's certificateIssuer (or the one an earlier entry named: 5.3.3) holding it as a
+ * directoryName, or, when no entry before it named one, the CRL's own issuer being it (RFC 5280
+ * 7.1). Returns 1 with entry filled (httpasm_crl_next's form); 0 when it is not listed (entry
+ * untouched). A binary search over the store's index, then the names of the entries of that
+ * serial. Listed is all it says: whether that revokes is RFC 5280 6.3's (path validation:
+ * removeFromCRL un-lists, a delta CRL may hold newer news). */
+int httpasm_crl_record_find(const httpasm_crl_record *record, httpasm_crl_entry *entry,
+                            const uint8_t *serial, size_t serial_length, const uint8_t *issuer,
+                            size_t issuer_length);
+
+/* httpasm_revocation.flags */
+#define HTTPASM_REVOCATION_END_ENTITY   (1u << 0)   /* judge the end entity alone (OpenSSL's
+                                                       X509_V_FLAG_CRL_CHECK); without it, every
+                                                       certificate of the path but the anchor's
+                                                       own (RFC 5280 6.1.3 (a)(3) asks it of each:
+                                                       OpenSSL's CRL_CHECK_ALL, webpki's Chain) */
+#define HTTPASM_REVOCATION_SOFT         (1u << 1)   /* a certificate whose status nothing
+                                                       determines passes ("soft fail": webpki's
+                                                       UnknownStatusPolicy::Allow); without it,
+                                                       HTTPASM_PATH_ERROR_REVOCATION_UNKNOWN.
+                                                       Footgun: an attacker who keeps a client from
+                                                       fresh revocation data then keeps a revoked
+                                                       certificate in use - a listing in any
+                                                       authentic CRL still revokes, stale or not */
+
+/* What a validation judges certificates' revocation by (64 octets): httpasm_path_options'
+ * revocation. Kept by pointer for the validation's length only. */
+typedef struct httpasm_revocation {
+    const httpasm_crl_store *crls;      /* the CRLs consulted, or NULL: none (every status
+                                           undetermined: soft passes them, hard refuses) */
+    uint32_t flags;                     /* HTTPASM_REVOCATION_* */
+    uint32_t reserved0;                 /* 0 */
+    uint64_t reserved[6];               /* 0 (step 7b: OCSP responses) */
+} httpasm_revocation;
+
+/* httpasm_path_result.reason for HTTPASM_PATH_ERROR_REVOCATION_UNKNOWN: why no CRL determined the
+ * certificate's status - of the CRLs passed over, the most specific reason (the highest value). */
+#define HTTPASM_REVOCATION_WHY_NONE             0   /* the store holds no CRL of the certificate's
+                                                       issuer, nor of a distribution point's CRL
+                                                       issuer */
+#define HTTPASM_REVOCATION_WHY_SCOPE            1   /* the issuer's CRLs do not cover it, or not for
+                                                       every reason: an issuing distribution point
+                                                       of another name, onlyContainsUserCerts for a
+                                                       CA, onlyContainsCACerts for an end entity,
+                                                       onlySomeReasons short of all */
+#define HTTPASM_REVOCATION_WHY_ISSUER           2   /* a distribution point names a CRL issuer that
+                                                       is no CA of the path nor its anchor: an
+                                                       indirect CRL whose signer's own path the
+                                                       library cannot validate (6.3.3 (f)) */
+#define HTTPASM_REVOCATION_WHY_STALE            3   /* the CRL that covers it is past its
+                                                       nextUpdate (and does not list it) */
+#define HTTPASM_REVOCATION_WHY_NOT_YET_VALID    4   /* its thisUpdate is after the time */
+#define HTTPASM_REVOCATION_WHY_PROFILE          5   /* (HTTPASM_PATH_STRICT) it breaks RFC 5280 5's
+                                                       profile: HTTPASM_CRL_RECORD_PROFILE */
+#define HTTPASM_REVOCATION_WHY_KEY_USAGE        6   /* its issuer's certificate is v3 without
+                                                       keyUsage's cRLSign (RFC 10007's 6.3.3 (f):
+                                                       the key is not certified to sign CRLs) */
+#define HTTPASM_REVOCATION_WHY_ALGORITHM        7   /* signed under an algorithm the library does
+                                                       not verify (SHA-1 among them) */
+#define HTTPASM_REVOCATION_WHY_SIGNATURE        8   /* its issuer's key did not make its signature */
+
+/* ------------------------------------------------------------------------------------------
  * Path validation (RFC 5280 6.1, with RFC 9618's policy graph), M3 step 6c: whether a
  * prospective certification path - a trust anchor (a store's: httpasm_trust_store_next) and the
  * certificates below it, down to the end entity - is valid at a time, for a purpose and a set of
@@ -2393,8 +2598,37 @@ void httpasm_trust_store_free(httpasm_trust_store *store);
  * constraints and extKeyUsage (RFC 5937's trust anchor constraints, as OpenSSL, Go, BoringSSL
  * and Windows apply them; HTTPASM_PATH_ANCHOR_AS_GIVEN reads RFC 5280 to the letter instead);
  * a CA's extKeyUsage restricts the paths below it (RFC 5280 leaves that to the application); a
- * certificate twice in a path refuses it (6.1's MUST NOT). Revocation is step 7's; which name
- * the end entity must carry (RFC 9525's service identity) is step 6e's.
+ * certificate twice in a path refuses it (6.1's MUST NOT). Which name the end entity must carry
+ * (RFC 9525's service identity) is step 6e's.
+ *
+ * Revocation (M3 step 7a), when options->revocation is given: 6.1.3 (a)(3) - each certificate
+ * not revoked - by RFC 5280 6.3's CRL processing over the CRLs of a store (httpasm_crl_store),
+ * for every certificate of the path or the end entity alone (HTTPASM_REVOCATION_END_ENTITY), a
+ * CA's while its issuer's key is the working key (the CRL's signer is its issuer: the same anchor
+ * by construction, 6.3.3 (f)), the end entity's after its other checks. For each of the
+ * certificate's CRL distribution points, then for the CRLs of its issuer that name none (6.3.3's
+ * last step: the issuer as the point's name): the CRLs of the point's CRL issuer (the
+ * certificate's issuer, or the cRLIssuer of an indirect CRL - which the library authenticates
+ * only when it is the anchor or a CA of the path above the certificate) whose scope covers it -
+ * the issuing distribution point's name meeting the point's (RFC 5280 7's comparisons:
+ * directoryNames by 7.1, dNSNames and hosts without regard to case, a URI's scheme and host
+ * without regard to case and the rest exactly, nameRelativeToCRLIssuer completed under its CRL
+ * issuer), onlyContainsUserCerts and onlyContainsCACerts against basicConstraints' cA, the
+ * reasons of onlySomeReasons and the point - each adding reasons not yet covered (6.3.3 (e)),
+ * its issuer certified for cRLSign (RFC 10007: a v3 issuer certificate must have keyUsage with
+ * it; not judged for an anchor under HTTPASM_PATH_ANCHOR_AS_GIVEN, which is its name and key
+ * alone), and its signature made by the issuer's key. Every such CRL is searched first, current
+ * or not: a listing for good in any authentic one revokes (HTTPASM_PATH_ERROR_REVOKED says when),
+ * so the answer never depends on the order the store's CRLs were added in. Then the current ones
+ * (thisUpdate <= time <= nextUpdate), newest thisUpdate first (OpenSSL's choice), each with the
+ * newest current delta CRL of its scope applied first (5.2.4's conditions: the same issuer,
+ * issuing distribution point and authority key identifier, base <= the complete CRL's number <
+ * the delta's), add their reasons - a hold revokes while the newest of them lists it; covering
+ * every reason (keyCompromise through aACompromise) determines UNREVOKED.
+ * Undetermined is HTTPASM_PATH_ERROR_REVOCATION_UNKNOWN, unless HTTPASM_REVOCATION_SOFT. Not
+ * judged: the anchor's own certificate at the top of a path (an anchor is trusted as given, and
+ * revoked by its removal), and a certificate with noRevAvail or ocsp-nocheck (RFC 9608 4: 6.1.3
+ * (a)(3) is skipped for it).
  *
  * The work is the caller's room (httpasm_path_work(count) octets): nothing is allocated, and the
  * bounds hold whatever the certificates say - HTTPASM_PATH_MAX certificates, 2^20 (name,
@@ -2459,7 +2693,10 @@ typedef struct httpasm_path_options {
                                            goes on to the paths within it (OpenSSL's verify depth,
                                            x509-limbo's max_chain_depth); ignored without the flag */
     uint32_t reserved0;                 /* 0 */
-    uint64_t reserved1;                 /* 0 */
+    const httpasm_revocation *revocation;   /* (7a) what each certificate's revocation status is
+                                           judged by (CRLs, which certificates, soft or hard), or
+                                           NULL: not judged - RFC 5280 6.1.3 (a)(3) left to the
+                                           caller. Read during the validation only */
 } httpasm_path_options;
 
 /* One policy of a validated path's set (16 octets): an OBJECT IDENTIFIER's contents, in one of
@@ -2528,10 +2765,14 @@ typedef struct httpasm_path_result {
                                            9618 4.2), in the work room; NULL when it is empty */
     uint32_t policy_count;
     uint32_t flags;                     /* HTTPASM_PATH_ANY_POLICY */
-    uint64_t reserved;
+    uint32_t reason;                    /* (7a) HTTPASM_PATH_ERROR_REVOKED: the entry's CRLReason
+                                           (0 unspecified, 1 keyCompromise ... 6 certificateHold
+                                           ... 10 aACompromise); _REVOCATION_UNKNOWN: an
+                                           HTTPASM_REVOCATION_WHY_*; 0 otherwise */
+    uint32_t reserved;
 } httpasm_path_result;
 
-/* The work room a path of count certificates needs: 70,720 octets and 512 a certificate (72,256
+/* The work room a path of count certificates needs: 73,024 octets and 512 a certificate (74,560
  * for 3: the policy graph's pool and the policy set's entries are most of it); SIZE_MAX past
  * HTTPASM_PATH_MAX. The same room serves one validation at a time. */
 size_t httpasm_path_work(size_t count);
@@ -2652,6 +2893,26 @@ int httpasm_path_validate(httpasm_path_result *result, const httpasm_trust_ancho
  * index names the certificate. A TLS engine answers it bad_certificate. */
 #define HTTPASM_PATH_ERROR_PROFILE      21
 
+/* httpasm_path_result.error with options->revocation (M3 step 7a): a certificate of the path is
+ * revoked - an authentic CRL of its scope lists it (its issuer's key made the CRL's signature,
+ * the issuer's certificate certifies that key for cRLSign: RFC 10007) with a reason other than
+ * certificateHold or removeFromCRL, current or not (revocation is permanent: a stale CRL's listing
+ * stands, so an attacker withholding newer CRLs cannot take it back, and an older CRL added after
+ * a newer one cannot hide it), or the newest current one that covers it lists it on hold
+ * (certificateHold), the newest current delta CRL of its scope first (removeFromCRL there releases
+ * a hold). x509-limbo's revocation-date-in-future and -before-not-before: listed is
+ * revoked, whatever the revocationDate. result->reason holds the entry's CRLReason, ->index the
+ * certificate. A TLS engine answers certificate_revoked. */
+#define HTTPASM_PATH_ERROR_REVOKED      22
+
+/* httpasm_path_result.error with options->revocation, without HTTPASM_REVOCATION_SOFT: a
+ * certificate's status is undetermined - no current, authentic CRL of the store covers it for
+ * every reason (RFC 5280 6.3.3's UNDETERMINED: none of its issuer's, its distribution points'
+ * scopes not all covered, stale, of a signature its issuer's key did not make, ...).
+ * result->reason says why (HTTPASM_REVOCATION_WHY_*), ->index which certificate. A TLS engine
+ * answers certificate_unknown (RFC 9846 6.2: an unspecified issue that makes it unacceptable). */
+#define HTTPASM_PATH_ERROR_REVOCATION_UNKNOWN 23
+
 /* A search's answer (64 octets, struct id 64). */
 typedef struct httpasm_chain_result {
     httpasm_path_result path;           /* the verdict. On 0: the path found's (its policy set, in the
@@ -2670,8 +2931,8 @@ typedef struct httpasm_chain_result {
     uint64_t reserved;
 } httpasm_chain_result;
 
-/* The work room a search over count received certificates needs: 71,808 octets and 1,664 a
- * certificate up to HTTPASM_PATH_MAX, 512 a certificate past it (108,672 + 512 count; 141,440 at
+/* The work room a search over count received certificates needs: 74,112 octets and 1,664 a
+ * certificate up to HTTPASM_PATH_MAX, 512 a certificate past it (110,976 + 512 count; 143,744 at
  * 64) - a slot a certificate for its parts and its names' hashes; for the longest path the list
  * can make, a depth's candidates a certificate and httpasm_path_work's room. SIZE_MAX past
  * HTTPASM_CHAIN_MAX. */
@@ -2688,7 +2949,8 @@ size_t httpasm_chain_work(size_t count);
  * HTTPASM_CHAIN_MAX is HTTPASM_PATH_ERROR_LENGTH (-1), judged before the arguments. The result's
  * pointers point into work, store, the certificates and options->policies: they hold while those
  * do. The store is only read - searches over one store may run on any threads at once, each with
- * its own room. Needs about 10 KiB of stack (httpasm_path_validate's, httpasm_name_equal's). */
+ * its own room. Needs about 10 KiB of stack (httpasm_path_validate's, httpasm_name_equal's; (7a)
+ * revocation's checks under the validation's frames add less than a kilobyte). */
 int httpasm_chain_verify(httpasm_chain_result *result, const httpasm_trust_store *store,
                          const uint8_t *const *certificates, const size_t *lengths, size_t count,
                          const httpasm_path_options *options, void *work, size_t work_size);
@@ -3662,7 +3924,7 @@ typedef struct httpasm_tls_delegation {
 int64_t httpasm_tls_delegated_credential_make(uint8_t *out, size_t capacity,
                                               const httpasm_tls_delegation *delegation);
 
-/* A server's settings (384 octets), shared by its connections and read-only while they run. The
+/* A server's settings (400 octets), shared by its connections and read-only while they run. The
  * caller sets the "in" fields, then httpasm_tls13_server_config_init sets the rest. Resumption
  * (4e): with ticket_keys (or a ticket store) and a clock, tickets go out after every handshake
  * of a client that offered psk_dhe_ke, and the PSKs they carry are taken back (psk_dhe_ke only:
@@ -3765,7 +4027,7 @@ typedef struct httpasm_tls13_server_config {
                                            handshake, certificate_unknown. A connection's memory
                                            grows with it: init's memory counts the validation's
                                            room, 360 + 16 chain_max + httpasm_chain_work(chain_max)
-                                           octets rounded up to 64 (99,072 at the default) */
+                                           octets rounded up to 64 (101,376 at the default) */
     uint32_t verify_flags;              /* in: the validation's HTTPASM_PATH_EXPLICIT_POLICY,
                                            _INHIBIT_MAPPING, _INHIBIT_ANY_POLICY,
                                            _ANCHOR_AS_GIVEN and (6g) _STRICT
@@ -3775,9 +4037,20 @@ typedef struct httpasm_tls13_server_config {
                                            policies: OBJECT IDENTIFIERs' DER), kept by pointer;
                                            NULL: any policy */
     size_t policies_length;             /* in: its octets (0 with NULL) */
+    const httpasm_crl_store *crls;      /* in (7a): the CRLs a client's chain's certificates are
+                                           judged by (RFC 5280 6.3: httpasm_path_options'
+                                           revocation), or NULL: revocation is not judged. Needs
+                                           the trust store (init's -1 otherwise). Read-only while
+                                           connections run (adding to it then is a race): it must
+                                           outlive them - a newer store is a new configuration */
+    uint32_t revocation;                /* in (7a): HTTPASM_REVOCATION_END_ENTITY (the end entity
+                                           alone) and _SOFT (an undetermined status passes); 0:
+                                           every certificate, hard. Nonzero without crls: init's
+                                           -1 */
+    uint32_t reserved6;                 /* zero (init refuses other values) */
 } httpasm_tls13_server_config;
 
-/* A client's settings (384 octets), shared by its connections and read-only while they run;
+/* A client's settings (400 octets), shared by its connections and read-only while they run;
  * the server configuration's layout for every field both have. The caller sets the "in" fields,
  * then httpasm_tls13_client_config_init sets the rest. What a client offers: TLS 1.3 alone (TLS
  * 1.2 is M3's), the suites and groups in this order, key shares for the first share_count
@@ -3859,10 +4132,14 @@ typedef struct httpasm_tls13_client_config {
                                            handshake, certificate_unknown. A connection's memory
                                            grows with it: init's memory counts the validation's
                                            room, 360 + 16 chain_max + httpasm_chain_work(chain_max)
-                                           octets rounded up to 64 (99,072 at the default) */
+                                           octets rounded up to 64 (101,376 at the default) */
     uint32_t verify_flags;              /* in: as the server configuration's */
     const uint8_t *policies;            /* in: as the server configuration's */
     size_t policies_length;             /* in: its octets (0 with NULL) */
+    const httpasm_crl_store *crls;      /* in (7a): the CRLs a server's chain's certificates are
+                                           judged by, as the server configuration's */
+    uint32_t revocation;                /* in (7a): as the server configuration's */
+    uint32_t reserved6;                 /* zero (init refuses other values) */
 } httpasm_tls13_client_config;
 
 /* What one client connection offers beyond its configuration (80 octets; 4f, 6f),
@@ -4165,12 +4442,13 @@ int httpasm_tls13_peer_certificates(const httpasm_tls13_connection *c, const uin
  * certificates among them - goes to httpasm_chain_verify: a path to one of the store's anchors,
  * valid by RFC 5280 6.1 at the configuration's clock's time, for the purpose of the peer's role (a
  * server's chain: id-kp-serverAuth; a client's: id-kp-clientAuth), under the configuration's
- * verify_flags and policies; the path's end entity's keyUsage, when present, must allow
- * digitalSignature (RFC 9846 4.5.1.2: TLS 1.3 authenticates by its CertificateVerify). A server
- * checks no identity: which client it is, is the application's to decide from the validated
- * chain. A chain that fails ends the handshake with the alert for its reason (RFC 9846 6.2) -
- * the first check that fails gives it: a chain for another name is bad_certificate whatever else
- * is wrong with it:
+ * verify_flags and policies, (7a) each certificate's revocation judged by the configuration's
+ * crls when it has a store (its revocation flags: the end entity alone, soft); the path's end
+ * entity's keyUsage, when present, must allow digitalSignature (RFC 9846 4.5.1.2: TLS 1.3
+ * authenticates by its CertificateVerify). A server checks no identity: which client it is, is
+ * the application's to decide from the validated chain. A chain that fails ends the handshake
+ * with the alert for its reason (RFC 9846 6.2) - the first check that fails gives it: a chain
+ * for another name is bad_certificate whatever else is wrong with it:
  *   unknown_ca               no path to an anchor (HTTPASM_PATH_ERROR_UNTRUSTED), or none within
  *                            a path's bound (LENGTH)
  *   certificate_expired      a certificate of the path outside its validity at the time
@@ -4187,7 +4465,11 @@ int httpasm_tls13_peer_certificates(const httpasm_tls13_connection *c, const uin
  *                            bad_certificate for MD5's and SHA-1's) - and an end entity that does
  *                            not name the reference identity (RFC 9525 6.6: "a bad certificate
  *                            error"), or whose extensions do not read when its name is sought
- *   certificate_unknown      a list longer than chain_max, or a search past its bounds (WORK)
+ *   certificate_revoked      (7a) a certificate of the path an authentic CRL lists (REVOKED)
+ *   certificate_unknown      a list longer than chain_max, a search past its bounds (WORK), or
+ *                            (7a) a certificate whose status no CRL of the store determined
+ *                            (REVOCATION_UNKNOWN: 6.2's "some other issue ... rendering it
+ *                            unacceptable"; not under HTTPASM_REVOCATION_SOFT)
  *   internal_error           the clock not readable then
  * An empty client Certificate (a server's REQUEST) is not validated: the client declined, as
  * without a store. Resumption carries a validation over: a validating client offers only a
@@ -4197,8 +4479,8 @@ int httpasm_tls13_peer_certificates(const httpasm_tls13_connection *c, const uin
  * AUTHENTICATED's, after a post-handshake exchange - carry HTTPASM_TLS_EVENT_VERIFIED when the
  * peer's chain was validated.
  * The room: a connection validates in its own memory - with a store, the configuration's memory
- * grows by 360 + 16 chain_max + httpasm_chain_work(chain_max) octets rounded up to 64 (99,072
- * at HTTPASM_TLS_CHAIN_DEFAULT; 142,848 at HTTPASM_CHAIN_MAX): nothing is allocated, and no
+ * grows by 360 + 16 chain_max + httpasm_chain_work(chain_max) octets rounded up to 64 (101,376
+ * at HTTPASM_TLS_CHAIN_DEFAULT; 145,152 at HTTPASM_CHAIN_MAX): nothing is allocated, and no
  * validation can fail for want of memory. The time is the clock's, in seconds.
  * Footgun: a store validates whatever it holds - the system's bundle trusts every public CA for
  * every name; a client talking to its own servers trusts its own anchors alone. The store, its

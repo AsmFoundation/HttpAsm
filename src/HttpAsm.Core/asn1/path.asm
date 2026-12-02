@@ -59,9 +59,18 @@
 ; HTTPASM_PATH_STRICT holds every certificate, the anchor's too, to RFC 5280's profile
 ; (pv_strict: HTTPASM_PATH_ERROR_PROFILE). Certificates are public: nothing here is constant
 ; time.
+;
+; Revocation (M3 step 7a): with options->revocation, 6.1.3 (a)(3) by RFC 5280 6.3's CRL
+; processing (asn1/revocation.asm, through pv_revocation): a CA's status while its issuer's key
+; is still the working key - before 6.1.4 replaces it - so the CRLs its issuer signed are
+; verified by the key this very path proves (6.3.3 (f): the same anchor, by construction); the
+; end entity's after its other checks, before the policy set's verdict (the signature
+; verifications a CRL costs come last). The anchor's own certificate at the top of a path is not
+; judged (CSF_ANCHOR_OWN: an anchor is trusted as given, revoked by its removal).
 ; =============================================================================
 default rel
 %include "httpasm_core.inc"
+%include "asn1/revocation.inc"
 
 extern httpasm_certificate_read             ; asn1/x509.asm
 extern httpasm_public_key_read
@@ -75,6 +84,7 @@ extern httpasm_name_equal                   ; asn1/x500.asm
 extern httpasm_name_canonical
 extern httpasm_asn1_read                    ; asn1/asn1.asm
 extern ha_identity_name                     ; asn1/identity.asm (6g: the names constraints judge)
+extern ha_revocation_check                  ; asn1/revocation.asm (7a: RFC 5280 6.3)
 
 PV_CANON_MAX        equ 8192                ; a name's canonical form at most (longer: WORK)
 PV_COMPARES_MAX     equ 1 << 20             ; (name, subtree) pairs charged, and comparisons made, a path
@@ -119,7 +129,9 @@ PW_USER_ANY     equ 208                     ; 1 when user-initial-policy-set is 
 PW_LEVELS       equ 216                     ; per depth 0..n: (dword) first node, (dword) count
 PW_DEPTH_LEFT   equ 480                     ; (6g) HTTPASM_PATH_DEPTH: the logical intermediates left
 PW_PAIRS        equ 488                     ; (6g) (name, subtree) pairs charged so far (pv_names)
-PW_SIZE         equ 512                     ; (216 + 33 x 8 = 480, then PW_DEPTH_LEFT and PW_PAIRS: 496)
+PW_REV_KEY      equ 496                     ; (7a) the third key slot: an indirect CRL issuer's key
+PW_SIZE         equ 512                     ; (216 + 33 x 8 = 480, then PW_DEPTH_LEFT, PW_PAIRS and
+                                            ; PW_REV_KEY: 504)
 
 ; ---- a certificate's slot (slot k for certificates[k])
 CS_CERT         equ 0                       ; httpasm_certificate (152)
@@ -128,6 +140,10 @@ CS_FLAGS        equ 472                     ; CSF_*
 CS_SIZE         equ 512
 CS_SHIFT        equ 9                       ; log2(CS_SIZE)
 CSF_SELF_ISSUED equ 1                       ; its issuer is its subject (7.1's comparison)
+CSF_ANCHOR_OWN  equ 2                       ; (7a) the anchor's own certificate at the top of the
+                                            ; path: its signature not verified, its revocation
+                                            ; not judged
+
 
 ; ---- a policy node (RFC 9618 5)
 PN_OID          equ 0                       ; valid_policy: an OID's contents
@@ -143,7 +159,7 @@ PNF_VIA_ANY     equ 4                       ; its one parent: the anyPolicy node
 PNF_DELETED     equ 8                       ; pruned, or deleted by 6.1.4 (b)(2)
 
 ; the room httpasm_path_work names, but for the certificates' slots
-PV_FIXED        equ 64 + PW_SIZE + 2 * PV_KEY_SLOT + 2 * PV_CANON_MAX + HTTPASM_PATH_POLICY_NODES * (PN_SIZE + httpasm_path_policy_size)
+PV_FIXED        equ 64 + PW_SIZE + 3 * PV_KEY_SLOT + 2 * PV_CANON_MAX + HTTPASM_PATH_POLICY_NODES * (PN_SIZE + httpasm_path_policy_size)
 
 section .rodata
 pv_any_policy:      db 0x55, 0x1D, 0x20, 0x00                              ; anyPolicy (2.5.29.32.0)
@@ -155,12 +171,19 @@ pv_atext:           db 0x00, 0x00, 0x00, 0x00, 0xFA, 0xAC, 0xFF, 0xA3, 0xFE, 0xF
 
 section .text
 
+; (7a) asn1/revocation.asm reads the slots of the CAs above a certificate (an indirect CRL's issuer):
+; asn1/revocation.inc's slot layout must be this file's CS_*, checked when the file assembles (a
+; negative count refuses it; true emits nothing - a %if could not see the equs in the coverage
+; build's preprocess-only pass).
+    times -((CS_SIZE != HA_RV_SLOT) | (CS_CERT != HA_RV_SLOT_CERT) | (CS_EXT != HA_RV_SLOT_EXT)) db 0
+
 ; -----------------------------------------------------------------------------
 ; size_t httpasm_path_work(size_t count)
 ;   The work room httpasm_path_validate needs for a path of count certificates: the header, a
-;   slot a certificate (its parts and extensions, read in place), two key slots (the working key
-;   and the next CA's), two canonical names' scratch, the policy pool and the policy set's
-;   entries, and 64 octets to align the start. SIZE_MAX past HTTPASM_PATH_MAX.
+;   slot a certificate (its parts and extensions, read in place), three key slots (the working
+;   key, the next CA's, and (7a) an indirect CRL issuer's), two canonical names' scratch, the
+;   policy pool and the policy set's entries, and 64 octets to align the start. SIZE_MAX past
+;   HTTPASM_PATH_MAX.
 ;   Clobbers the flags.
 ; -----------------------------------------------------------------------------
 global httpasm_path_work:function (httpasm_path_work.end - httpasm_path_work)
@@ -261,6 +284,8 @@ httpasm_path_validate:
     mov     [rbx + PW_KEYS], rax
     mov     [rbx + PW_SPARE_KEY], rax       ; the first CA's key goes into slot 0
     add     rax, 2 * PV_KEY_SLOT
+    mov     [rbx + PW_REV_KEY], rax         ; (7a) the third: an indirect CRL issuer's key
+    add     rax, PV_KEY_SLOT
     mov     [rbx + PW_CANON_A], rax
     add     rax, PV_CANON_MAX
     mov     [rbx + PW_CANON_B], rax
@@ -456,7 +481,10 @@ httpasm_path_validate:
     mov     rdx, [rbx + PW_CERTS]
     mov     rsi, [rdx + r14 * 8]
     repe    cmpsb                           ; (an anchor's DER is never empty: rcx > 0)
-    je      .verified
+    jne     .verify
+    ; (7a) the anchor's own: its revocation is not judged either (pv_revocation)
+    or      dword [r13 + CS_FLAGS], CSF_ANCHOR_OWN
+    jmp     .verified
 .verify:
     lea     rdi, [r13 + CS_CERT]
     mov     rsi, [rbx + PW_KEY]
@@ -534,6 +562,11 @@ httpasm_path_validate:
     jnz     .fail
     test    r14, r14
     jz      .wrap_up
+    ; (7a) (a)(3): a CA's revocation, while the working key is still its issuer's (the CRLs its
+    ; issuer signed verify with it: 6.3.3 (f), the path's own anchor)
+    call    pv_revocation
+    test    eax, eax
+    jnz     .fail
 
     ; ---- 6.1.4: the preparation for certificate i + 1
     ; (b): its policy mappings
@@ -635,6 +668,11 @@ httpasm_path_validate:
     call    pv_purpose
     test    eax, eax
     jnz     .fail
+    ; (7a) (a)(3): the end entity's revocation, after its other checks (its issuer's key is still
+    ; the working key: its own went to the spare slot)
+    call    pv_revocation
+    test    eax, eax
+    jnz     .fail
     ; (g): the user-constrained policy set, and the verdict on it
     call    pv_policy_end
     test    eax, eax
@@ -705,6 +743,110 @@ httpasm_path_validate:
     pop     rbx
     ret
 .end:
+
+; -----------------------------------------------------------------------------
+; pv_revocation: rbx = W, r15 = the result, r14 = k, r13 = its slot (read, its extensions read)
+;   -> eax 0 when certificate k is not revoked, or is not judged - no options->revocation,
+;   HTTPASM_REVOCATION_END_ENTITY and k > 0, or the anchor's own certificate (CSF_ANCHOR_OWN);
+;   else HTTPASM_PATH_ERROR_REVOKED (result->reason its CRLReason) or, without
+;   HTTPASM_REVOCATION_SOFT, HTTPASM_PATH_ERROR_REVOCATION_UNKNOWN (result->reason a WHY_*). RFC
+;   5280 6.3 itself is asn1/revocation.asm's (ha_revocation_check), given: the working key (its
+;   issuer's: PW_KEY until 6.1.4 replaces it, so the caller asks before then), its issuer's
+;   certificate (slot k + 1's, or the anchor's - none for an anchor as given: RFC 10007's keyUsage
+;   is not judged on a name and a key), the slots above it and the anchor (an indirect CRL's
+;   issuer), the third key slot, the canonical names' scratch. Frame: the context.
+;   Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+PR_FRAME        equ (ha_rv_size + 15) & ~15 ; (one push and a multiple of 16: rsp 16-aligned)
+
+align 16
+pv_revocation:
+    push    rbp
+    sub     rsp, PR_FRAME
+    mov     rbp, rsp
+    xor     eax, eax
+    mov     rdx, [rbx + PW_OPTIONS]
+    mov     rdx, [rdx + httpasm_path_options.revocation]
+    test    rdx, rdx
+    jz      .out                            ; not asked: (a)(3) the caller's
+    mov     ecx, [rdx + httpasm_revocation.flags]
+    test    ecx, HTTPASM_REVOCATION_END_ENTITY
+    jz      .judged
+    test    r14, r14
+    jnz     .out                            ; a CA, and the end entity alone asked about
+.judged:
+    test    dword [r13 + CS_FLAGS], CSF_ANCHOR_OWN
+    jnz     .out                            ; the anchor's own: trusted as given
+    mov     rax, [rdx + httpasm_revocation.crls]
+    mov     [rbp + ha_rv.store], rax
+    mov     [rbp + ha_rv.flags], ecx
+    mov     eax, [rbx + PW_FLAGS]
+    mov     [rbp + ha_rv.path_flags], eax
+    mov     rax, [rbx + PW_TIME]
+    mov     [rbp + ha_rv.time], rax
+    lea     rax, [r13 + CS_CERT]
+    mov     [rbp + ha_rv.cert], rax
+    lea     rax, [r13 + CS_EXT]
+    mov     [rbp + ha_rv.ext], rax
+    mov     rax, [rbx + PW_KEY]
+    mov     [rbp + ha_rv.key], rax
+    ; its issuer's certificate: slot k + 1's, or the anchor's (none when taken as given)
+    lea     rax, [r14 + 1]
+    cmp     rax, [rbx + PW_COUNT]
+    je      .anchor_issuer
+    shl     rax, CS_SHIFT
+    add     rax, [rbx + PW_SLOTS]
+    lea     rcx, [rax + CS_EXT]
+    add     rax, CS_CERT
+    jmp     .issuer
+.anchor_issuer:
+    xor     eax, eax
+    xor     ecx, ecx
+    test    dword [rbx + PW_FLAGS], HTTPASM_PATH_ANCHOR_AS_GIVEN
+    jnz     .issuer
+    mov     rax, [rbx + PW_ANCHOR]
+    lea     rcx, [rax + httpasm_trust_anchor.extensions]
+    add     rax, httpasm_trust_anchor.certificate
+.issuer:
+    mov     [rbp + ha_rv.issuer_cert], rax
+    mov     [rbp + ha_rv.issuer_ext], rcx
+    mov     rax, [rbx + PW_SLOTS]
+    mov     [rbp + ha_rv.slots], rax
+    mov     [rbp + ha_rv.index], r14
+    mov     rax, [rbx + PW_COUNT]
+    mov     [rbp + ha_rv.count], rax
+    mov     rax, [rbx + PW_ANCHOR]
+    mov     [rbp + ha_rv.anchor], rax
+    mov     rax, [rbx + PW_REV_KEY]
+    mov     [rbp + ha_rv.spare_key], rax
+    mov     rax, [rbx + PW_CANON_A]
+    mov     [rbp + ha_rv.canon_a], rax
+    mov     rax, [rbx + PW_CANON_B]
+    mov     [rbp + ha_rv.canon_b], rax
+    mov     rdi, rbp
+    call    ha_revocation_check
+    ; the answer: UNREVOKED passes; REVOKED fails; UNDETERMINED fails unless soft
+    xor     eax, eax
+    mov     ecx, [rbp + ha_rv.status]
+    cmp     ecx, HA_RV_UNREVOKED
+    je      .out
+    mov     edx, [rbp + ha_rv.reason]
+    cmp     ecx, HA_RV_REVOKED
+    jne     .undetermined
+    mov     [r15 + httpasm_path_result.reason], edx
+    mov     eax, HTTPASM_PATH_ERROR_REVOKED
+    jmp     .out
+.undetermined:
+    mov     rcx, [rbx + PW_OPTIONS]
+    mov     rcx, [rcx + httpasm_path_options.revocation]
+    test    dword [rcx + httpasm_revocation.flags], HTTPASM_REVOCATION_SOFT
+    jnz     .out                            ; soft: nothing said is no objection (eax 0)
+    mov     [r15 + httpasm_path_result.reason], edx
+    mov     eax, HTTPASM_PATH_ERROR_REVOCATION_UNKNOWN
+.out:
+    add     rsp, PR_FRAME
+    pop     rbp
+    ret
 
 ; -----------------------------------------------------------------------------
 ; pv_user_policies: options->policies checked to be OBJECT IDENTIFIERs, each one element read

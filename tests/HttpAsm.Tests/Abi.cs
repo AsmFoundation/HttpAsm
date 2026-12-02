@@ -1474,8 +1474,8 @@ internal unsafe struct PathOptions
     /// <summary>Reserved (0).</summary>
     public uint Reserved0;
 
-    /// <summary>Reserved (0).</summary>
-    public ulong Reserved1;
+    /// <summary>(7a) What each certificate's revocation status is judged by, or null: not judged.</summary>
+    public Revocation* Revocation;
 }
 
 /// <summary>httpasm_path_policy (httpasm.h, M3 step 6c): one policy of a validated path's set, 16 octets.</summary>
@@ -1508,8 +1508,12 @@ internal unsafe struct PathResult
     /// <summary>HTTPASM_PATH_ANY_POLICY: the set is every policy.</summary>
     public uint Flags;
 
+    /// <summary>(7a) HTTPASM_PATH_ERROR_REVOKED: the entry's CRLReason; _REVOCATION_UNKNOWN: an
+    /// HTTPASM_REVOCATION_WHY_*; 0 otherwise.</summary>
+    public uint Reason;
+
     /// <summary>Reserved.</summary>
-    public ulong Reserved;
+    public uint Reserved;
 }
 
 /// <summary>httpasm_chain_result (httpasm.h, M3 step 6d): a path building's answer, 64 octets.</summary>
@@ -1535,6 +1539,114 @@ internal unsafe struct ChainResult
 
     /// <summary>Reserved.</summary>
     public ulong Reserved;
+}
+
+/// <summary>httpasm_crl_record (httpasm.h, M3 step 7a): one CRL as a CRL store holds it, 384 octets. Read-only for
+/// callers.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct CrlRecord
+{
+    /// <summary>XXH64 of its issuer's canonical form.</summary>
+    public ulong NameHash;
+
+    /// <summary>The next CRL of its bucket, as its index + 1 (0: none).</summary>
+    public uint Next;
+
+    /// <summary>HTTPASM_CRL_RECORD_*: 1 a delta CRL, 2 a tolerable MUST of RFC 5280 5 broken.</summary>
+    public uint Flags;
+
+    /// <summary>Its DER: the store's copy.</summary>
+    public byte* Der;
+
+    /// <summary>Its octets.</summary>
+    public nuint DerLength;
+
+    /// <summary>Its entries sorted by serial, in the store's own form.</summary>
+    public void* Index;
+
+    /// <summary>The entries: <see cref="Crl"/>'s count.</summary>
+    public ulong IndexCount;
+
+    /// <summary>Its parts: pointers into <see cref="Der"/>.</summary>
+    public Crl Crl;
+
+    /// <summary>Its extensions, read.</summary>
+    public X509CrlExtensions Extensions;
+
+    /// <summary>Reserved.</summary>
+    public fixed ulong Reserved[2];
+}
+
+/// <summary>httpasm_crl_store (httpasm.h, M3 step 7a): a CRL store's layout and counts, 64 octets.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct CrlStore
+{
+    /// <summary>The room init was given.</summary>
+    public byte* Room;
+
+    /// <summary>Its octets.</summary>
+    public nuint Capacity;
+
+    /// <summary>The buckets, at the room's start.</summary>
+    public uint* Index;
+
+    /// <summary>The DER copies' and the entry indexes' start.</summary>
+    public byte* Data;
+
+    /// <summary>The octets they take.</summary>
+    public nuint DataUsed;
+
+    /// <summary>The records' top: they grow down from it.</summary>
+    public byte* Top;
+
+    /// <summary>The CRLs held.</summary>
+    public uint Count;
+
+    /// <summary>The index's buckets: a power of two.</summary>
+    public uint Buckets;
+
+    /// <summary>CRLs add_pem left out (add's -1 and -3).</summary>
+    public uint Skipped;
+
+    /// <summary>Reserved.</summary>
+    public uint Reserved;
+}
+
+/// <summary>httpasm_crl_query (httpasm.h, M3 step 7a): a search for one issuer's CRLs, 32 octets.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct CrlQuery
+{
+    /// <summary>The Name sought, kept by pointer.</summary>
+    public byte* Name;
+
+    /// <summary>Its octets.</summary>
+    public nuint NameLength;
+
+    /// <summary>Its canonical form's XXH64.</summary>
+    public ulong Hash;
+
+    /// <summary>The next CRL to look at, as index + 1 (0: no more).</summary>
+    public uint Next;
+
+    /// <summary>Reserved.</summary>
+    public uint Reserved;
+}
+
+/// <summary>httpasm_revocation (httpasm.h, M3 step 7a): what a validation judges revocation by, 64 octets.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct Revocation
+{
+    /// <summary>The CRLs consulted, or null: none (every status undetermined).</summary>
+    public CrlStore* Crls;
+
+    /// <summary>HTTPASM_REVOCATION_*: 1 the end entity alone, 2 soft.</summary>
+    public uint Flags;
+
+    /// <summary>Reserved (0).</summary>
+    public uint Reserved0;
+
+    /// <summary>Reserved (0): step 7b's OCSP responses.</summary>
+    public fixed ulong Reserved[6];
 }
 
 /// <summary>
@@ -1691,7 +1803,7 @@ internal static class TlsExtension
 }
 
 /// <summary>
-/// httpasm_tls13_server_config (httpasm.h): a TLS 1.3 server's settings, 384 octets, shared by its
+/// httpasm_tls13_server_config (httpasm.h): a TLS 1.3 server's settings, 400 octets, shared by its
 /// connections. The test fills the "in" fields (the key, the random source, the lists, the flags,
 /// max_message, and for resumption the clock, the ticket keys or store, the replay filter and the
 /// ticket counts) and httpasm_tls13_server_config_init fills the rest; the structure must stay
@@ -1877,10 +1989,20 @@ internal unsafe struct TlsServerConfig
 
     /// <summary>In (6f): its octets.</summary>
     public nuint PoliciesLength;
+
+    /// <summary>In (7a): the CRL store each client chain's certificates are judged by (RFC 5280 6.3), or null: not
+    /// judged. Needs <see cref="Trust"/>.</summary>
+    public CrlStore* Crls;
+
+    /// <summary>In (7a): HTTPASM_REVOCATION_END_ENTITY, _SOFT; nonzero needs <see cref="Crls"/>.</summary>
+    public uint Revocation;
+
+    /// <summary>Zero (init refuses other values).</summary>
+    public uint Reserved6;
 }
 
 /// <summary>
-/// httpasm_tls13_client_config (httpasm.h): a TLS 1.3 client's settings, 384 octets, laid out as
+/// httpasm_tls13_client_config (httpasm.h): a TLS 1.3 client's settings, 400 octets, laid out as
 /// <see cref="TlsServerConfig"/> for every field both have (the library asserts the offsets,
 /// the clock's included). The caller fills the "in" fields and httpasm_tls13_client_config_init
 /// fills the rest; like the server's, it must stay where it was initialized while connections
@@ -2027,6 +2149,16 @@ internal unsafe struct TlsClientConfig
 
     /// <summary>In (6f): its octets.</summary>
     public nuint PoliciesLength;
+
+    /// <summary>In (7a): the CRL store each server chain's certificates are judged by, as the server
+    /// configuration's.</summary>
+    public CrlStore* Crls;
+
+    /// <summary>In (7a): as the server configuration's.</summary>
+    public uint Revocation;
+
+    /// <summary>Zero (init refuses other values).</summary>
+    public uint Reserved6;
 }
 
 /// <summary>

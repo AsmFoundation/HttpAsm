@@ -4,8 +4,10 @@
 received list, the time, the purpose, the depth, the peer's name - with the verdicts each side must
 give before it is timed: the library's as LimboTests holds it (limbo's expected result, or the
 verdict tests/HttpAsm.Tests/data/limbo/deviations.tsv lists), OpenSSL's as openssl-3.5.9.tsv
-records it (tests/limbo/openssl.py's run, CRLs included - the bench passes none, so the CRL cases'
-verdicts may differ: the runner reports, never aborts, on OpenSSL's).
+records it (tests/limbo/openssl.py's run). Since M3 step 7a each case's CRLs go with it: the
+library judges every certificate by them (LimboTests' store and options.revocation), OpenSSL by
+X509_V_FLAG_CRL_CHECK_ALL as openssl.py's -crl_check_all (the runner reports, never aborts, on a
+verdict of OpenSSL's that differs from its file).
 
 Each case is put to both libraries as LimboTests and tests/limbo/openssl.py put it: the library
 under HTTPASM_PATH_STRICT (and HTTPASM_PATH_DEPTH for max_chain_depth), the case's purpose if it
@@ -14,7 +16,7 @@ client's); OpenSSL under X509_V_FLAG_X509_STRICT and X509_V_FLAG_PARTIAL_CHAIN, 
 sslclient as openssl.py chooses it; a case without validation_time at the pin's time
 (2026-11-17T15:57:29Z, LimboTests.PinTime).
 
-Format (little-endian): "HALB", u32 1, u32 count; then per case:
+Format (little-endian): "HALB", u32 2 (the version: 1 had no CRLs), u32 count; then per case:
   u16 id length, the id;
   u8 family (0 bettertls::nameconstraints, 1 bettertls::pathbuilding, 2 pathological, 3 the rest);
   u8 client (1: CLIENT validation); u8 has depth; u8 the library's verdict (1 SUCCESS);
@@ -23,7 +25,8 @@ Format (little-endian): "HALB", u32 1, u32 count; then per case:
   sslclient, 2 sslserver); u32 key usage (bit i: RFC 5280 4.2.1.3's bit i asked of the end entity;
   bit 31: a usage the library cannot name, which LimboTests refuses); i64 time;
   u16 peer length, the peer's octets and a NUL (not counted);
-  u16 trusted count, each: u32 length, DER;  u16 received count (the peer first), each: u32 length, DER.
+  u16 trusted count, each: u32 length, DER;  u16 received count (the peer first), each: u32 length, DER;
+  u16 CRL count, each: u32 length, DER (the case's "crls", decoded from their PEM).
 
 Usage: python3 -I limbo.py LIMBO.JSON DEVIATIONS.TSV OPENSSL.TSV OUT
 Exit status: 0, or 1 when an input does not read as expected.
@@ -131,6 +134,7 @@ def pack(case: dict, listed: dict, openssl: dict) -> bytes:
     depth = case.get("max_chain_depth")
     trusted = [der(p) for p in case["trusted_certs"]]
     received = [der(case["peer_certificate"])] + [der(p) for p in case["untrusted_intermediates"]]
+    crls = [der(p) for p in case.get("crls") or []]
     out = bytearray()
     out += struct.pack("<H", len(cid.encode("utf-8"))) + cid.encode("utf-8")
     out += struct.pack("<BBBBBBH", family(cid), case["validation_kind"] == "CLIENT", depth is not None, ours, openssl[cid], kind, 0)
@@ -138,6 +142,7 @@ def pack(case: dict, listed: dict, openssl: dict) -> bytes:
     out += struct.pack("<H", len(name)) + name + b"\0"
     out += struct.pack("<H", len(trusted)) + b"".join(struct.pack("<I", len(d)) + d for d in trusted)
     out += struct.pack("<H", len(received)) + b"".join(struct.pack("<I", len(d)) + d for d in received)
+    out += struct.pack("<H", len(crls)) + b"".join(struct.pack("<I", len(d)) + d for d in crls)
     return bytes(out)
 
 
@@ -158,7 +163,7 @@ def main() -> int:
         print(f"limbo.py: {e}", file=sys.stderr)
         return 1
     with open(sys.argv[4], "wb") as f:
-        f.write(b"HALB" + struct.pack("<II", 1, len(packed)) + b"".join(packed))
+        f.write(b"HALB" + struct.pack("<II", 2, len(packed)) + b"".join(packed))
     print(f"limbo.py: {len(packed)} cases packed into {sys.argv[4]}", file=sys.stderr)
     return 0
 

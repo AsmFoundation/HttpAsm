@@ -9,10 +9,10 @@ not (-partial_chain), RFC 5280's profile (-x509_strict, the library's HTTPASM_PA
 case's time or the pin's (2026-11-17T15:57:29Z) when it gives none (-attime), the purpose it names or
 the engines' - serverAuth for a server's chain, clientAuth for a client's (-purpose sslserver /
 sslclient) - the peer's name (-verify_hostname, -verify_ip; an RFC822 name with -verify_email), its
-max_chain_depth (-verify_depth), and its CRLs when it has any (-crl_check_all with -CRLfile: the
-library takes no CRLs before M3 step 7). The verdict: SUCCESS when verify exits 0, else FAILURE with
-OpenSSL's first "error N at D depth lookup: ..." line (file paths left out, so the file is the same
-from run to run).
+max_chain_depth (-verify_depth), and its CRLs when it has any (-crl_check_all with -CRLfile: every
+certificate's status judged, as LimboTests has the library judge it since M3 step 7a). The
+verdict: SUCCESS when verify exits 0, else FAILURE with OpenSSL's first "error N at D depth
+lookup: ..." line (file paths left out, so the file is the same from run to run).
 
 Run it with the pinned OpenSSL (benchmarks/openssl.sh and tests/interop build 3.5.9 into
 ~/.cache/httpasm/openssl-3.5.9) whenever the pin of limbo or of OpenSSL moves:
