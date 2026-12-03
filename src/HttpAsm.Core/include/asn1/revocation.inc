@@ -1,8 +1,9 @@
 ; =============================================================================
 ; asn1/revocation.inc - what asn1/path.asm and asn1/revocation.asm share (M3 step 7a): the
-; context path validation hands RFC 5280 6.3's CRL processing for one certificate of a path, and
-; the layout of path.asm's certificate slots revocation.asm reads (an indirect CRL's issuer is
-; looked for among the CAs above the certificate).
+; context path validation hands RFC 5280 6.3's CRL processing - and, M3 step 7b, the OCSP
+; responses judged before it (RFC 6960) - for one certificate of a path, and the layout of
+; path.asm's certificate slots revocation.asm reads (an indirect CRL's issuer is looked for among
+; the CAs above the certificate).
 ;
 ; The context lives in path.asm's frame for one call of ha_revocation_check: path.asm fills the
 ; "in" fields, revocation.asm writes the answer and keeps its state in the rest. Everything it
@@ -11,9 +12,11 @@
 ; =============================================================================
 
 ; ha_rv.status: RFC 5280 6.3.2 (b)'s cert_status as the caller needs it
-HA_RV_UNREVOKED     equ 0           ; not revoked: current CRLs cover every reason, or not judged
-                                    ; (noRevAvail, ocsp-nocheck: RFC 9608 4)
-HA_RV_REVOKED       equ 1           ; listed by an authentic CRL (.reason: its CRLReason)
+HA_RV_UNREVOKED     equ 0           ; not revoked: current CRLs cover every reason, (7b) a current,
+                                    ; authorized OCSP response says good and no authentic CRL lists
+                                    ; it, or not judged (noRevAvail, ocsp-nocheck: RFC 9608 4)
+HA_RV_REVOKED       equ 1           ; listed by an authentic CRL, or (7b) revoked by an authorized
+                                    ; OCSP response (.reason: its CRLReason)
 HA_RV_UNDETERMINED  equ 2           ; nothing determined it (.reason: HTTPASM_REVOCATION_WHY_*)
 
 ; path.asm's certificate slots, as revocation.asm reads them (path.asm checks its own CS_*
@@ -43,6 +46,18 @@ struc ha_rv
     .canon_a:       resq 1          ; 8 KiB scratch: the issuer's canonical form; an issuing
                                     ;   distribution point's name completed under its CRL issuer
     .canon_b:       resq 1          ; 8 KiB scratch: a distribution point's name completed
+    ; (7b) the OCSP responses (httpasm_revocation's), judged before the CRLs; a nested check of a
+    ; delegated responder's own certificate runs with none (.ocsp_count 0: CRLs alone)
+    .ocsp:          resq 1          ; const uint8_t *const *: the OCSPResponses' DER
+    .ocsp_lengths:  resq 1          ; const size_t *: their octets
+    .ocsp_count:    resq 1          ; 0: none
+    .issuer_spki:   resq 1          ; its issuer's subjectPublicKeyInfo (slot k + 1's certificate,
+    .issuer_spki_len: resq 1        ;   or the anchor's - an anchor as given too): a CertID's
+                                    ;   issuerKeyHash hashes its key's bits
+    .issuer_subject: resq 1         ; that certificate's subject (whole DER): what OpenSSL's and Go's
+    .issuer_subject_len: resq 1     ;   clients hash for issuerNameHash, where RFC 6960 4.1.1 hashes
+                                    ;   the certificate's issuer field - the same octets but where a
+                                    ;   CA writes its name otherwise, and either names it
     ; ---- out (revocation.asm)
     .status:        resd 1          ; HA_RV_*
     .reason:        resd 1          ; REVOKED: the CRLReason; UNDETERMINED: a WHY_*
@@ -66,4 +81,13 @@ struc ha_rv
                                     ;   certificate issuer is then the certificate's), else 0
     .cur_indirect:  resd 1          ; 1 when the point names it (cRLIssuer): its CRLs must be
                                     ;   indirect (6.3.3 (b)(1))
+    .listing:       resd 1          ; (7b) 1 once a current, authorized OCSP response said good:
+                                    ;   the CRLs are searched for a listing alone (a permanent
+                                    ;   revocation an authentic CRL states still revokes), their
+                                    ;   coverage not needed
+    .reserved_rv:   resd 1
 endstruc
+
+; The context's "in" fields run from its start to .status: a nested check (a delegated OCSP
+; responder's certificate) copies them whole, then sets its own certificate.
+HA_RV_IN_SIZE       equ ha_rv.status

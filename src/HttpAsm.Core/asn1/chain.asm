@@ -75,6 +75,7 @@ extern httpasm_trust_store_next             ; asn1/store.asm
 extern ha_trust_store_seek
 extern httpasm_path_work                    ; asn1/path.asm
 extern httpasm_path_validate
+extern ha_revocation_args                   ; asn1/revocation.asm (7b: the OCSP block, an argument)
 extern ha_xxh64                             ; compress/xxh64.asm
 
 CV_CANON_MAX        equ 8192                ; a name's canonical form at most: the store's bound
@@ -296,6 +297,10 @@ httpasm_chain_verify:
     jb      .no_work
     mov     rdi, r14
     call    cv_user_policies                ; (each validation would refuse them alike: -2)
+    test    eax, eax
+    jnz     .no_work
+    mov     rdi, r14
+    call    ha_revocation_args              ; (7b) the OCSP block: each validation's -2 alike
     test    eax, eax
     jnz     .no_work
 

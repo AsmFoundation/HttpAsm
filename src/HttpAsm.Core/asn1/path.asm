@@ -85,6 +85,7 @@ extern httpasm_name_canonical
 extern httpasm_asn1_read                    ; asn1/asn1.asm
 extern ha_identity_name                     ; asn1/identity.asm (6g: the names constraints judge)
 extern ha_revocation_check                  ; asn1/revocation.asm (7a: RFC 5280 6.3)
+extern ha_revocation_args                   ; (7b: the OCSP responses' block, an argument)
 
 PV_CANON_MAX        equ 8192                ; a name's canonical form at most (longer: WORK)
 PV_COMPARES_MAX     equ 1 << 20             ; (name, subtree) pairs charged, and comparisons made, a path
@@ -295,6 +296,11 @@ httpasm_path_validate:
     mov     [rbx + PW_OUT], rax
     ; the caller's user-initial-policy-set: OBJECT IDENTIFIERs alone (else -2)
     call    pv_user_policies
+    test    eax, eax
+    jnz     .no_work
+    ; (7b) the revocation block's OCSP responses: within the bound, their arrays given (else -2)
+    mov     rdi, [rbx + PW_OPTIONS]
+    call    ha_revocation_args
     test    eax, eax
     jnz     .no_work
 
@@ -750,11 +756,15 @@ httpasm_path_validate:
 ;   HTTPASM_REVOCATION_END_ENTITY and k > 0, or the anchor's own certificate (CSF_ANCHOR_OWN);
 ;   else HTTPASM_PATH_ERROR_REVOKED (result->reason its CRLReason) or, without
 ;   HTTPASM_REVOCATION_SOFT, HTTPASM_PATH_ERROR_REVOCATION_UNKNOWN (result->reason a WHY_*). RFC
-;   5280 6.3 itself is asn1/revocation.asm's (ha_revocation_check), given: the working key (its
-;   issuer's: PW_KEY until 6.1.4 replaces it, so the caller asks before then), its issuer's
-;   certificate (slot k + 1's, or the anchor's - none for an anchor as given: RFC 10007's keyUsage
-;   is not judged on a name and a key), the slots above it and the anchor (an indirect CRL's
-;   issuer), the third key slot, the canonical names' scratch. Frame: the context.
+;   5280 6.3 itself - and (7b) the OCSP responses judged before it - is asn1/revocation.asm's
+;   (ha_revocation_check), given: the working key (its issuer's: PW_KEY until 6.1.4 replaces it,
+;   so the caller asks before then), its issuer's certificate (slot k + 1's, or the anchor's -
+;   none for an anchor as given: RFC 10007's keyUsage is not judged on a name and a key) and that
+;   certificate's subjectPublicKeyInfo and subject (a CertID's key hash, and the name hash OpenSSL
+;   and Go make: the anchor's as given too), the
+;   slots above it and the anchor (an indirect CRL's issuer), the third key slot (an indirect
+;   CRL issuer's key, a delegated OCSP responder's), the canonical names' scratch, the options'
+;   OCSP responses. Frame: the context.
 ;   Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 PR_FRAME        equ (ha_rv_size + 15) & ~15 ; (one push and a multiple of 16: rsp 16-aligned)
@@ -780,6 +790,13 @@ pv_revocation:
     mov     rax, [rdx + httpasm_revocation.crls]
     mov     [rbp + ha_rv.store], rax
     mov     [rbp + ha_rv.flags], ecx
+    ; (7b) the OCSP responses (ha_revocation_args checked the block's arrays and bound)
+    mov     rax, [rdx + httpasm_revocation.ocsp]
+    mov     [rbp + ha_rv.ocsp], rax
+    mov     rax, [rdx + httpasm_revocation.ocsp_lengths]
+    mov     [rbp + ha_rv.ocsp_lengths], rax
+    mov     rax, [rdx + httpasm_revocation.ocsp_count]
+    mov     [rbp + ha_rv.ocsp_count], rax
     mov     eax, [rbx + PW_FLAGS]
     mov     [rbp + ha_rv.path_flags], eax
     mov     rax, [rbx + PW_TIME]
@@ -790,7 +807,9 @@ pv_revocation:
     mov     [rbp + ha_rv.ext], rax
     mov     rax, [rbx + PW_KEY]
     mov     [rbp + ha_rv.key], rax
-    ; its issuer's certificate: slot k + 1's, or the anchor's (none when taken as given)
+    ; its issuer's certificate: slot k + 1's, or the anchor's (none when taken as given) - and,
+    ; for a CertID's issuerKeyHash (7b), that certificate's subjectPublicKeyInfo, an anchor's as
+    ; given too (the key PW_KEY holds is the one it carries)
     lea     rax, [r14 + 1]
     cmp     rax, [rbx + PW_COUNT]
     je      .anchor_issuer
@@ -798,8 +817,17 @@ pv_revocation:
     add     rax, [rbx + PW_SLOTS]
     lea     rcx, [rax + CS_EXT]
     add     rax, CS_CERT
+    mov     rdx, [rax + httpasm_certificate.spki]
+    mov     rsi, [rax + httpasm_certificate.spki_length]
+    mov     r8, [rax + httpasm_certificate.subject]
+    mov     r9, [rax + httpasm_certificate.subject_length]
     jmp     .issuer
 .anchor_issuer:
+    mov     rax, [rbx + PW_ANCHOR]
+    mov     rdx, [rax + httpasm_trust_anchor.certificate + httpasm_certificate.spki]
+    mov     rsi, [rax + httpasm_trust_anchor.certificate + httpasm_certificate.spki_length]
+    mov     r8, [rax + httpasm_trust_anchor.certificate + httpasm_certificate.subject]
+    mov     r9, [rax + httpasm_trust_anchor.certificate + httpasm_certificate.subject_length]
     xor     eax, eax
     xor     ecx, ecx
     test    dword [rbx + PW_FLAGS], HTTPASM_PATH_ANCHOR_AS_GIVEN
@@ -810,6 +838,10 @@ pv_revocation:
 .issuer:
     mov     [rbp + ha_rv.issuer_cert], rax
     mov     [rbp + ha_rv.issuer_ext], rcx
+    mov     [rbp + ha_rv.issuer_spki], rdx
+    mov     [rbp + ha_rv.issuer_spki_len], rsi
+    mov     [rbp + ha_rv.issuer_subject], r8
+    mov     [rbp + ha_rv.issuer_subject_len], r9
     mov     rax, [rbx + PW_SLOTS]
     mov     [rbp + ha_rv.slots], rax
     mov     [rbp + ha_rv.index], r14

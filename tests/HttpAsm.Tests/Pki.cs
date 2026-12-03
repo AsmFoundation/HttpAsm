@@ -280,7 +280,8 @@ internal static class Pki
     /// <param name="userPolicies">user-initial-policy-set's OIDs, or null for any-policy.</param>
     /// <param name="workSize">The work room's octets (default httpasm_path_work's).</param>
     /// <param name="depth">options.depth (M3 6g: read only with HTTPASM_PATH_DEPTH in flags).</param>
-    /// <param name="revocation">(M3 7a) options.revocation: the CRLs (a store of their own) and the flags, or null for
+    /// <param name="revocation">(M3 7a) options.revocation: the CRLs (a store of their own), (7b) the OCSP responses
+    /// (native copies of their own) and the flags, or null for
     /// none (not judged).</param>
     /// <returns>The verdict.</returns>
     /// <exception cref="InvalidOperationException">The anchor is not taken by the trust store.</exception>
@@ -294,6 +295,10 @@ internal static class Pki
         }
 
         var judge = new Revocation { Crls = crls is null ? null : crls.Store, Flags = revocation?.Flags ?? 0 };
+        // (M3 7b) the OCSP responses, copied for the validation's length
+        using NativeOcsp? ocsp = revocation?.Ocsp is null ? null : new NativeOcsp(revocation.Ocsp);
+        ocsp?.Fill(ref judge);
+        revocation?.Block?.Invoke(ref judge);
         nuint room = Native.TrustStoreRoom(1, (nuint)anchor.Length);
         void* storeRoom = NativeMemory.Alloc(room);
         TrustStore store;
@@ -388,7 +393,8 @@ internal static class Pki
     /// <param name="workSize">The work room's octets (default httpasm_chain_work's).</param>
     /// <param name="offset">The room's octets past a 64-aligned address (0 to 63).</param>
     /// <param name="depth">options.depth (M3 6g: read only with HTTPASM_PATH_DEPTH in flags).</param>
-    /// <param name="revocation">(M3 7a) options.revocation: the CRLs (a store of their own) and the flags, or null for
+    /// <param name="revocation">(M3 7a) options.revocation: the CRLs (a store of their own), (7b) the OCSP responses
+    /// (native copies of their own) and the flags, or null for
     /// none (not judged).</param>
     /// <returns>The answer.</returns>
     /// <exception cref="InvalidOperationException">The trust store refuses an anchor.</exception>
@@ -402,6 +408,10 @@ internal static class Pki
         }
 
         var judge = new Revocation { Crls = crls is null ? null : crls.Store, Flags = revocation?.Flags ?? 0 };
+        // (M3 7b) the OCSP responses, copied for the search's length
+        using NativeOcsp? ocsp = revocation?.Ocsp is null ? null : new NativeOcsp(revocation.Ocsp);
+        ocsp?.Fill(ref judge);
+        revocation?.Block?.Invoke(ref judge);
         nuint room = Native.TrustStoreRoom((nuint)anchors.Length, (nuint)anchors.Sum(a => a.Length));
         void* storeRoom = NativeMemory.Alloc(room);
         TrustStore store;

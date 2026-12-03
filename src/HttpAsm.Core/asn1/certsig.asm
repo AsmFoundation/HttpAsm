@@ -747,13 +747,19 @@ cs_ecdsa_raw:
 ;   SEQUENCE { OBJECT IDENTIFIER, NULL OPTIONAL } exactly (RFC 8017 B.1 and RFC 4055 2.1: the
 ;   hashes' parameters NULL, or absent - implementations MUST accept both). Clobbers the
 ;   caller-saved registers.
+;   (M3 step 7b) ha_hash_algorithm is the same function for asn1/ocsp.asm - an OCSP CertID's
+;   hashAlgorithm (RFC 6960 4.1.1) is a hash's AlgorithmIdentifier of this very shape, so one
+;   recognizer decides both and a CertID's hash can never be read differently from a signature's.
+;   Hidden: the library's alone.
 ; -----------------------------------------------------------------------------
 HA_E1       equ 0                           ; httpasm_asn1: the SEQUENCE
 HA_E2       equ 32                          ; its algorithm
 HA_E3       equ 64                          ; its parameters
 HA_FRAME    equ 104                         ; (8 mod 16)
 
+global ha_hash_algorithm:function hidden (cs_hash_algorithm.end - ha_hash_algorithm)
 align 16
+ha_hash_algorithm:
 cs_hash_algorithm:
     CS_PROLOGUE HA_FRAME
     mov     r12, rdi
@@ -819,6 +825,7 @@ cs_hash_algorithm:
     mov     eax, -1
 .out:
     CS_EPILOGUE HA_FRAME
+.end:
 
 ; -----------------------------------------------------------------------------
 ; cs_mask_algorithm: rdi = a MaskGenAlgorithm's whole DER (exactly), rsi = its octets -> eax = the

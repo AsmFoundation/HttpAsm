@@ -205,6 +205,8 @@ on_linux "b=$build; r='$repo'; t=\$r/tests/.tools; lib=\$r/src/HttpAsm/bin/$conf
   export BENCH_PATH_DIR=\$r/tests/HttpAsm.Tests/data/path
   # and the revocation cases the committed CRLs (M3 step 7a: RevocationTests.WritesTheBenchmarksCrls)
   export BENCH_REVOCATION_DIR=\$r/tests/HttpAsm.Tests/data/revocation
+  # and the OCSP cases the committed responses (M3 step 7b: OcspValidationTests.WritesTheBenchmarksOcsp)
+  export BENCH_OCSP_DIR=\$r/tests/HttpAsm.Tests/data/ocsp
   # HTTPASM_BENCH_LIMBO=1: x509-limbo's suite as rows too (M3 step 6g; opt-in - a pass over its
   # 9,807 cases takes seconds, ours about 3, OpenSSL's about 10), packed once per pin by
   # benchmarks/bench/limbo.py (the system's python3: a python3 earlier on PATH may be a Windows

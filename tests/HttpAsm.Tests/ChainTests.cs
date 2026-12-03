@@ -57,7 +57,8 @@ public sealed unsafe class ChainTests
     // ---- the structures and the room ----------------------------------------------------------------
 
     /// <summary>The answer is the 64 octets the header gives it, in .NET's copy too (httpasm_struct_size 64), and
-    /// the table ends after step 7a's four (65-68: CrlStoreTests holds them); the work room is httpasm.h's 74,112 octets and 1,664 a certificate up to
+    /// the table ends after step 7a's four (65-68: CrlStoreTests holds them) and step 7b's three (69-71: OcspTests
+    /// holds them); the work room is httpasm.h's 74,112 octets and 1,664 a certificate up to
     /// HTTPASM_PATH_MAX, 512 a certificate past it (the longest path stays 32), and SIZE_MAX past
     /// HTTPASM_CHAIN_MAX (64).</summary>
     [Fact]
@@ -66,7 +67,7 @@ public sealed unsafe class ChainTests
         Platform.RequireLinuxX64();
         Assert.Equal(64u, Native.StructSize(64));
         Assert.Equal((uint)Unsafe.SizeOf<ChainResult>(), Native.StructSize(64));
-        Assert.Equal(0u, Native.StructSize(69));                    // past the table (7a ends it at 68)
+        Assert.Equal(0u, Native.StructSize(72));                    // past the table (7b ends it at 71)
         for (nuint n = 0; n <= 32; n++)
         {
             Assert.Equal(74_112 + 1_664 * n, Native.ChainWork(n));

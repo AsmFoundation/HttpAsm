@@ -15,7 +15,78 @@ namespace HttpAsm.Tests;
 /// <param name="NoStore">Point the revocation block at no store at all (its crls NULL): every status undetermined.</param>
 /// <param name="Tamper">A test's hook, run on the store once its CRLs are in and before the validation: it writes what a
 /// caller must not (a record's digest) to show what the library reads. Null: nothing.</param>
-internal sealed record RevocationSpec(byte[][] Crls, uint Flags = 0, bool NoStore = false, Action<NativeCrlStore>? Tamper = null);
+/// <param name="Ocsp">(M3 step 7b) OCSPResponses' DER for the block's ocsp array, in this order (copied to native
+/// memory for the validation), or null: none (ocsp NULL, count 0).</param>
+/// <param name="Block">(M3 step 7b) A test's hook on the revocation block itself, run once it is filled and before the
+/// validation: it writes what a caller must not (a count without its arrays) to show what the library refuses. Null:
+/// nothing.</param>
+internal sealed record RevocationSpec(byte[][] Crls, uint Flags = 0, bool NoStore = false, Action<NativeCrlStore>? Tamper = null,
+    byte[][]? Ocsp = null, BlockTamper? Block = null);
+
+/// <summary>Edits a revocation block in place (<see cref="RevocationSpec.Block"/>): the tests' way to break its
+/// arguments.</summary>
+/// <param name="block">The block a validation is about to read.</param>
+internal delegate void BlockTamper(ref Revocation block);
+
+/// <summary>
+/// OCSP responses in native memory for a validation's revocation block (M3 step 7b): each response's DER copied to an
+/// allocation of its own (so a read past one's end touches no other's octets), the pointer and length arrays the block
+/// points at.
+/// </summary>
+/// <remarks>Footgun: the block keeps the arrays by pointer - a validation must finish before this is disposed.</remarks>
+internal sealed unsafe class NativeOcsp : IDisposable
+{
+    /// <summary>The responses' copies.</summary>
+    private readonly byte*[] copies;
+
+    /// <summary>The array of pointers the block's ocsp points at (native).</summary>
+    public byte** Pointers { get; }
+
+    /// <summary>The array of lengths the block's ocsp_lengths points at (native).</summary>
+    public nuint* Lengths { get; }
+
+    /// <summary>The responses' count (the block's ocsp_count).</summary>
+    public ulong Count { get; }
+
+    /// <summary>Copies the responses.</summary>
+    /// <param name="responses">The OCSPResponses' DER, in the block's order.</param>
+    public NativeOcsp(IReadOnlyList<byte[]> responses)
+    {
+        copies = new byte*[responses.Count];
+        Pointers = (byte**)NativeMemory.Alloc((nuint)Math.Max(1, responses.Count), (nuint)sizeof(byte*));
+        Lengths = (nuint*)NativeMemory.Alloc((nuint)Math.Max(1, responses.Count), (nuint)sizeof(nuint));
+        for (int i = 0; i < responses.Count; i++)
+        {
+            copies[i] = (byte*)NativeMemory.Alloc((nuint)Math.Max(1, responses[i].Length));
+            responses[i].CopyTo(new Span<byte>(copies[i], responses[i].Length));
+            Pointers[i] = copies[i];
+            Lengths[i] = (nuint)responses[i].Length;
+        }
+
+        Count = (ulong)responses.Count;
+    }
+
+    /// <summary>Sets the revocation block's three OCSP fields to these responses.</summary>
+    /// <param name="block">The block a validation reads.</param>
+    public void Fill(ref Revocation block)
+    {
+        block.Ocsp = Pointers;
+        block.OcspLengths = Lengths;
+        block.OcspCount = Count;
+    }
+
+    /// <summary>Frees the copies and the arrays.</summary>
+    public void Dispose()
+    {
+        foreach (byte* copy in copies)
+        {
+            NativeMemory.Free(copy);
+        }
+
+        NativeMemory.Free(Pointers);
+        NativeMemory.Free(Lengths);
+    }
+}
 
 /// <summary>
 /// A CRL store in native memory (M3 step 7a): a room of httpasm_crl_store_room's size for exactly these CRLs (their

@@ -1658,8 +1658,20 @@ internal unsafe struct Revocation
     /// <summary>Reserved (0).</summary>
     public uint Reserved0;
 
-    /// <summary>Reserved (0): step 7b's OCSP responses.</summary>
-    public fixed ulong Reserved[6];
+    /// <summary>(M3 step 7b) The OCSPResponses' DER, <see cref="OcspCount"/> of them, or null: none. Judged
+    /// before the CRLs: an authorized single response of a certificate's CertID decides, a listing in an
+    /// authentic CRL still revokes after its good.</summary>
+    public byte** Ocsp;
+
+    /// <summary>Their octets.</summary>
+    public nuint* OcspLengths;
+
+    /// <summary>Their count: 0 with <see cref="Ocsp"/> null, at most 64 (HTTPASM_REVOCATION_OCSP_MAX) - more,
+    /// or a count without its arrays, is an argument the validation refuses (-2).</summary>
+    public ulong OcspCount;
+
+    /// <summary>Reserved (0).</summary>
+    public fixed ulong Reserved[3];
 }
 
 /// <summary>
@@ -3243,6 +3255,151 @@ internal unsafe struct CrlCursor
 
     /// <summary>Its count.</summary>
     public nuint IssuerLength;
+}
+
+/// <summary>
+/// httpasm_ocsp_response (httpasm.h, M3 step 7b): an OCSPResponse as httpasm_ocsp_response_read found it, 160
+/// octets - pointers into the DER read, valid while it is. Read is not authentic: the signature, the signer's
+/// authority and the freshness are path validation's to judge.
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct OcspResponse
+{
+    /// <summary>HTTPASM_OCSP_*: 0 successful, 1 malformedRequest, 2 internalError, 3 tryLater, 5 sigRequired, 6
+    /// unauthorized - another than 0 leaves every other field zero.</summary>
+    public uint Status;
+
+    /// <summary>HTTPASM_OCSP_BY_NAME (1), HTTPASM_OCSP_BY_KEY (2): the ResponderID's choice.</summary>
+    public uint ResponderKind;
+
+    /// <summary>tbsResponseData's whole encoding: what the signature covers.</summary>
+    public byte* Tbs;
+
+    /// <summary>Its octets.</summary>
+    public nuint TbsLength;
+
+    /// <summary>byName: the Name's whole encoding; byKey: the KeyHash's 20 octets.</summary>
+    public byte* Responder;
+
+    /// <summary>Its octets.</summary>
+    public nuint ResponderLength;
+
+    /// <summary>responses' contents (OcspNext walks them).</summary>
+    public byte* Responses;
+
+    /// <summary>Their octets.</summary>
+    public nuint ResponsesLength;
+
+    /// <summary>signatureAlgorithm's whole encoding.</summary>
+    public byte* SignatureAlgorithm;
+
+    /// <summary>Its octets.</summary>
+    public nuint SignatureAlgorithmLength;
+
+    /// <summary>The signature's octets (past the BIT STRING's unused-bits octet).</summary>
+    public byte* Signature;
+
+    /// <summary>Their count.</summary>
+    public nuint SignatureLength;
+
+    /// <summary>certs' contents (the certificates' DER one after the other), or null when absent.</summary>
+    public byte* Certs;
+
+    /// <summary>Their octets.</summary>
+    public nuint CertsLength;
+
+    /// <summary>The nonce's octets (RFC 9654: 1 to 128), or null.</summary>
+    public byte* Nonce;
+
+    /// <summary>Their count.</summary>
+    public nuint NonceLength;
+
+    /// <summary>producedAt, seconds since 1970-01-01T00:00:00Z.</summary>
+    public long ProducedAt;
+
+    /// <summary>The SingleResponses in responses.</summary>
+    public ulong SingleResponses;
+
+    /// <summary>The certificates in certs.</summary>
+    public uint Certificates;
+
+    /// <summary>HTTPASM_OCSP_NONCE (1): responseExtensions carry a nonce.</summary>
+    public uint Flags;
+
+    /// <summary>responseExtensions of other identifiers.</summary>
+    public uint Unknown;
+
+    /// <summary>Of them, critical: the response is not to be used.</summary>
+    public uint UnknownCritical;
+
+    /// <summary>singleExtensions of other identifiers marked critical, in all single responses.</summary>
+    public uint SingleUnknownCritical;
+
+    /// <summary>Unused (0).</summary>
+    public uint Reserved;
+}
+
+/// <summary>httpasm_ocsp_single (httpasm.h, M3 step 7b): one SingleResponse, 96 octets.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct OcspSingle
+{
+    /// <summary>CertID's issuerNameHash: the hash of the issuer's Name.</summary>
+    public byte* NameHash;
+
+    /// <summary>Its octets.</summary>
+    public nuint NameHashLength;
+
+    /// <summary>CertID's issuerKeyHash: the hash of the issuer key's subjectPublicKey bits.</summary>
+    public byte* KeyHash;
+
+    /// <summary>Its octets.</summary>
+    public nuint KeyHashLength;
+
+    /// <summary>CertID's serialNumber's contents.</summary>
+    public byte* Serial;
+
+    /// <summary>Their count.</summary>
+    public nuint SerialLength;
+
+    /// <summary>thisUpdate, seconds since 1970-01-01T00:00:00Z.</summary>
+    public long ThisUpdate;
+
+    /// <summary>nextUpdate, 0 when absent (Flags without HTTPASM_OCSP_NEXT_UPDATE).</summary>
+    public long NextUpdate;
+
+    /// <summary>revoked: RevokedInfo's revocationTime; else 0.</summary>
+    public long RevocationTime;
+
+    /// <summary>CertID's hashAlgorithm: HTTPASM_HASH_SHA1 (1), _SHA256 (3), _SHA384 (4), _SHA512 (5); 0
+    /// another (SHA-224 among them).</summary>
+    public uint Hash;
+
+    /// <summary>HTTPASM_OCSP_GOOD (0), _REVOKED (1), _UNKNOWN (2).</summary>
+    public uint Status;
+
+    /// <summary>revoked: revocationReason, 0 when absent.</summary>
+    public uint Reason;
+
+    /// <summary>HTTPASM_OCSP_NEXT_UPDATE (1), HTTPASM_OCSP_REASON (2).</summary>
+    public uint Flags;
+
+    /// <summary>singleExtensions of other identifiers.</summary>
+    public uint Unknown;
+
+    /// <summary>Of them, critical: this single response is not to be used.</summary>
+    public uint UnknownCritical;
+}
+
+/// <summary>httpasm_ocsp_cursor (httpasm.h, M3 step 7b): a walk over a response's single responses, 16
+/// octets.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct OcspCursor
+{
+    /// <summary>The next single response's first octet.</summary>
+    public byte* Next;
+
+    /// <summary>The responses' end.</summary>
+    public byte* End;
 }
 
 /// <summary>httpasm_pkcs12 (httpasm.h, M3 step 5): httpasm_pkcs12_load's room, arrays, policy and report, 88

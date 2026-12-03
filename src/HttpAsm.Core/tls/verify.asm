@@ -492,9 +492,12 @@ ha_tls_peer_validate:
     mov     ecx, [r12 + httpasm_tls13_server_config.revocation]
     mov     [rsp + VP_REVOCATION + httpasm_revocation.flags], ecx
     mov     [rsp + VP_REVOCATION + httpasm_revocation.reserved0], eax
+    ; no OCSP responses (7b: the stapled one is 7c's) and the reserved qwords: the six qwords from
+    ; .ocsp to the block's end, zero (the assertion keeps the stores covering them exactly)
+    times -(httpasm_revocation.ocsp + 48 != httpasm_revocation_size) db 0
 %assign k 0
 %rep 6
-    mov     [rsp + VP_REVOCATION + httpasm_revocation.reserved + k], rax
+    mov     [rsp + VP_REVOCATION + httpasm_revocation.ocsp + k], rax
 %assign k k + 8
 %endrep
     lea     rcx, [rsp + VP_REVOCATION]

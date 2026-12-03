@@ -28,8 +28,9 @@ M3 (TLS 1.2 and certificates). Working on Linux x64:
 - M3 so far (section 7): TLS 1.2's PRF, 3DES and RC2 (PKCS #12's legacy files), the DER and PEM writers,
   certificates' names and extensions, CRLs, PKCS #12 files, signatures under X.509's algorithms,
   trust stores, path validation and building, service identity, the engines validating,
-  x509-limbo's 9,807 cases with the differential against OpenSSL's verdicts, and CRL stores with
-  RFC 5280 6.3's revocation in path validation (7a);
+  x509-limbo's 9,807 cases with the differential against OpenSSL's verdicts, CRL stores with
+  RFC 5280 6.3's revocation in path validation (7a), and OCSP - responses read and judged in path
+  validation before the CRLs, requests written (RFC 6960, 9654, 9919: 7b);
 - the codecs: HTTP/1.1 both ways, chunked bodies, HPACK, HTTP/2's request rules;
 - `specs/` with the requirement registry and the tables generated from the RFC files;
 - the C ABI and the .NET tests that trace requirements, with M1's registry gate passing (every
@@ -4746,6 +4747,144 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
         mode or the block not kept - the body then reads a key that is not there); the stack
         check, unchanged (13,624 octets for an add - the digest's frames lie beside the canonical
         form's, not under them - and 9,832 for a validation with revocation).
+      - **7b: OCSP** (done 2026-12-02). RFC 6960's responses read, verified and judged in path
+        validation, with RFC 9654's nonce and RFC 9919's lightweight profile, and the request
+        RFC 9919 3.1 profiles written.
+        - **The reader** (asn1/ocsp.asm, `httpasm_ocsp_response_read`, 160 octets): the whole
+          response checked in one pass, as a CRL is - OCSPResponse's status (0-3, 5, 6) with
+          responseBytes for a success alone, id-pkix-ocsp-basic alone, the BasicOCSPResponse the
+          OCTET STRING's one element, ResponseData's version absent (v1, its DEFAULT, the only one),
+          byName a Name by x500.asm's rules or byKey 20 octets, the times GeneralizedTimes in RFC 9919
+          3.2.4's form (Zulu, seconds, no fraction), every SingleResponse read, certs' certificates
+          each read whole, the Extensions of both levels with no twin, FALSE not written out, 16
+          unknown identifiers at most; the nonce read (1 to 128 octets, RFC 9654 2.1), every other
+          extension counted with its critical ones apart. `httpasm_ocsp_cursor_init` and
+          `httpasm_ocsp_next` walk the single responses (96 octets each): CertID's hash named
+          (SHA-1, SHA-256/384/512 by certsig's own recognizer, `ha_hash_algorithm`; SHA-224 and any
+          other 0), the status, the revocation's time and reason (0-10 but 7), nextUpdate.
+        - **The request** (`httpasm_ocsp_request_write`): one Request, unsigned, no requestorName,
+          no singleRequestExtensions, requestExtensions the nonce alone when given - written back to
+          front by asn1/der.asm's writer (every element read back under DER), SHA-256 or SHA-1
+          CertIDs with NULL parameters, as OpenSSL and Go write them: `openssl ocsp -reqout`'s
+          request is ours octet for octet (OcspInteropTests, OpenSSL 3.0 and 3.5.9).
+        - **The judgment** (asn1/revocation.asm's `rv_ocsp`, before the CRLs; `httpasm_revocation`'s
+          `ocsp`, `ocsp_lengths`, `ocsp_count` - at most 64, a count without its arrays an argument
+          refused, -2): every response read; a successful one without a critical extension the library
+          does not understand walked; each single response of the certificate's CertID - its hash
+          SHA-1 or SHA-2's, issuerNameHash that hash of the certificate's issuer field (6960 4.1.1)
+          or of the issuer certificate's subject (OpenSSL's and Go's CertIDs hash the subject: the
+          same octets but where a CA writes its name otherwise there, and either names the CA the
+          path chains to), issuerKeyHash of the issuer key's bits, the serial - judged. Revoked for a
+          reason other than certificateHold (or none): REVOKED once the response is authentic, current
+          or not (7a's rule for a listing: revocation is permanent). Good, on hold, unknown: current
+          alone (RFC 9919 5: nextUpdate present, thisUpdate <= time <= nextUpdate), the newest
+          thisUpdate of the authentic ones having the word, of a tie a hold before good before
+          unknown, so the answer never depends on the responses' order; a single response the best
+          so far outranks is not even verified. Good determines UNREVOKED, though every CRL of the
+          certificate's scope is still searched for a listing, which revokes (a permanent revocation
+          an authentic CRL states outweighs a responder's good, which may be older); a hold is
+          REVOKED (certificateHold); unknown leaves the status to the CRLs (WHY_UNKNOWN, 9, when they
+          do not decide). Authentic (6960 4.2.2.2): signed by the issuer's own key - the responderID
+          naming it, byKey or byName - or by a delegated responder among the response's certs, the
+          responderID naming it: issued by the issuer's very key (a delegation under another key of
+          the issuer's name does not count: 4.2.2.2's "signed by the same key"), under the
+          certificate's issuer name, extKeyUsage id-kp-OCSPSigning itself (anyExtendedKeyUsage
+          designates none), keyUsage - when present - digitalSignature or nonRepudiation (5280
+          4.2.1.12), no critical extension the library does not process, current, and not revoked:
+          id-pkix-ocsp-nocheck, or the store's CRLs judging it as any certificate of its issuer (a
+          nested check on a copy of the context, OCSP left out - so a responder can neither vouch
+          for itself nor revoke itself into a loop), undetermined passing under the soft policy
+          alone. A response is judged once for all its single responses. The reasons a response was
+          passed over join 7a's: WHY_ISSUER, WHY_KEY_USAGE, WHY_STALE, WHY_NOT_YET_VALID,
+          WHY_ALGORITHM, WHY_SIGNATURE, WHY_UNKNOWN - the most specific kept, whatever the order.
+        - **Decisions**: the responses are the caller's (a stapled one is 7c's, fetched ones 7d's),
+          judged in path validation, as the CRLs are; a nonce is the requester's to check (RFC 9919
+          5: a client that sent none ignores one); RFC 9919's profile for times (no fraction);
+          SHA-1 signatures refused (as everywhere: RFC 6960 4.3's SHOULD for sha1WithRSA is
+          RFC 9155's no); one interop rule beyond 6960 4.1.1's letter (either name encoding).
+        - **Proof**: `OcspTests` (75 cases: the structures' sizes; a full response read field by
+          field - .NET verifying the signature read over the tbs read; both responder ids and ten
+          other ResponderIDs refused; the error statuses alone, and refused with responseBytes;
+          statuses out of range; four other responseTypes; octets past every structure; a version
+          written out; Zulu GeneralizedTimes with seconds alone, in all four places; a signature of
+          unused bits; certs absent, empty, of two, broken; the nonce at 1, 32 and 128 octets,
+          refused at 0, 129 and every other shape; both levels' extensions counted, their bound,
+          twins and FALSE; each CertID hash with and without NULL, SHA-224 and MD5 as none; every
+          reason; certStatus' and nextUpdate's shapes; the CertID's fields; a negative serial;
+          `RefusesABreakAtEveryPosition` - every position of every structure the reader parses, cut
+          short or of the wrong type, in two full responses, each refused; the cursor's walk, end and
+          garbage; the request writer octet for octet against .NET's own writing, SHA-256 and SHA-1,
+          nonces of 1, 32 and 128 octets, a negative serial kept, every refused argument and every
+          capacity short), `OcspValidationTests` (31 cases and two explicit writers - the fuzzers'
+          seeds, the benchmarks' fixtures: the issuer's own responses; revoked with each reason,
+          permanent whatever its freshness; holds current and not; freshness at its bounds and a
+          second past them, a response without nextUpdate refused before 1970 too; unknown left to
+          the CRLs; the issuer's signature byKey and byName, forged, SHA-1, SHA-384, SHA-512;
+          delegated responders - carried, among others, byName, not carried - and every refusal of
+          4.2.2.2 (no EKU, anyExtendedKeyUsage, serverAuth, issued by the root, by a CA's namesake
+          under another key, by the CA's key under another name, expired, early, a critical
+          extension, keyUsage keyCertSign alone; nonRepudiation alone taken), a responder's key no
+          library verifies, a namesake of the issuer, responders without nocheck judged by the CRLs
+          hard and soft, revoked, and its own responses about itself not consulted; the CertID under
+          each hash, of other serials, names, keys and lengths, both name encodings (the issuer
+          field's and the subject's, a CA's and an anchor's, as given too); the newest authentic word
+          in both orders of every pair; a listing after a good; responses it cannot use passed over,
+          a nonce ignored; the exemptions, an expired and a forged certificate refused before any
+          status; path building around a revoked CA; the OCSP block's arguments; the reasons kept
+          across responses; one judgment for all the singles of a response; the committed fixtures
+          held), `OcspInteropTests` (5: OpenSSL's request octet for octet, with and without its
+          nonce, SHA-256 and SHA-1; OpenSSL's responder's good, revoked and unknown, byName and
+          byKey; its delegated responder's - OpenSSL 3.0.13 and 3.5.9); 100 registry rows named
+          (RFC 6960: 59 of 131; RFC 9654: 2 of 6; RFC 9919: 39 of 92 - the rest the responder's, or
+          7c's and 7d's); the full suite (3,343 tests at v1, v2 and v3 on epoll and at v3 on
+          io_uring, all passing; on the way ServerTests.WaitsWithEpollUnlessAskedForIoUring once
+          read a reset after a restart - a forked child's copy of the stopped listener, fixed in a
+          commit of its own (5c24677e: M1 step 4's "a stopped listener stops listening") - and
+          RestingWorkerTests went over its quiet second's budget in two whole runs at v3 on epoll,
+          335 ms of 250, and in none of the 14 runs since: its failure now names the busy threads
+          and the collector's work, e623457c); the coverage gate (the whole suite at every
+          tier, 3,343 tests: ocsp.asm and revocation.asm every block, every edge but five listed -
+          ha_ocsp_digest's unknown hash code, the issuer's key bits path validation read already, the
+          WHY_UNKNOWN raise kept, a certificate of certs that reads no more; run again with the
+          listener's fix, the gate held, two of its runs failing one load-sensitive test each -
+          TlsResumptionInteropTests at v1 and Http2FrameTests' idle timeout at v2, on io_uring -,
+          each passing 5 runs of 5 alone); mutation testing (97:
+          94 caught - one only once its text was fixed, one once a test was added for an anchor
+          whose subject encodes its name otherwise -, 3 equivalent: the version tag, which the
+          responderID's dispatch refuses as well; rv_responder's own nocheck skip, which the nested
+          check makes again (RFC 9608 4); chain_verify's argument check, whose validation's -2
+          propagates to the same answer); fuzzing (`ocsp.c`, new: the reader on any octets - its
+          answer and fields the same at every tier, every pointer inside the input, the flags,
+          the nonce's bounds, the certificates' count a walk of certs reads -, a walk of the
+          single responses it counted, a cursor over the raw input, and the request for the
+          response's first certificate under SHA-256 and SHA-1, read back as one DER SEQUENCE
+          whose CertID hashes are httpasm_sha256's and httpasm_sha1's, -2 one octet short;
+          `ocsp_path.c`, new: path validation judged by the input's responses, responder
+          certificates and CRLs, each signed by one Ed25519 key so that the authorization,
+          freshness and ordering rules behind the signatures are reached - its oracles every
+          tier's verdict the same, revocation only refusing (valid with it, valid without it;
+          hard, soft; every certificate, the end entity alone), and the responses reversed
+          giving the same verdict; 8 and 15 seeds, OcspValidationTests' writer; and `revocation`,
+          `path`, `chain`, `tls_post`: 161 million inputs, the six in parallel - ocsp 100
+          million, ocsp_path 15, path 18, chain 13, revocation 10, tls_post 5 - no finding but a
+          slow-unit artifact each, five written in the same second and the sixth 33 s later: a
+          stall of the whole machine, each input running in milliseconds alone); tests/native/stack's two new cases (a
+          delegated responder named byName and judged by the CRL: 12,488 octets for a validation,
+          12,632 for chain_verify, at v1 and the best tier - the header's "about 12.5 KiB").
+        - **Benchmarks** (`rivals/ocsp_response_read` and `path_validate` with OCSP, new; the
+          committed fixtures of tests/HttpAsm.Tests/data/ocsp, written by
+          OcspValidationTests.WritesTheBenchmarksOcsp): a response read in 339 ns, 8.0x OpenSSL
+          3.5.9's d2i_OCSP_RESPONSE with OCSP_response_get1_basic (8.2x 3.0.13's); a path validated
+          with the leaf's response in 167 us, 2.6x a stapling client's flow in OpenSSL 3.5.9 -
+          X509_verify_cert, then OCSP_basic_verify, OCSP_resp_find_status and OCSP_check_validity -
+          (4.2x 3.0.13's), with both responses in 224 us (2.3x, 3.6x), with a delegated
+          responder's in 223 us (2.5x, 4.1x): P-256 signatures, about 56 us each, are nearly all
+          of it. `bench.sh ab 22ae6261`, three processes: path_validate and chain_verify with and
+          without the CRLs, and every TLS handshake, no difference - the OCSP step costs nothing
+          when no response is given; the CRL rows 1 to 4% slower with none of their code changed:
+          the same instructions per call under SDE in both builds, the functions moved by 368
+          octets, and a control moving them 16 octets back moved those verdicts by 2% either way
+          (benchmarks/README.md): layout, not work.
    8. **Certificate Transparency.** SCTs from the certificate, the TLS extension and OCSP
       (RFC 6962; RFC 9162's version 2 read), their signatures checked against a supplied log
       list, and a policy (how many, from which logs, by the certificate's lifetime).

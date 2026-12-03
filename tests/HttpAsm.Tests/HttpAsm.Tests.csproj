@@ -89,6 +89,12 @@
          benchmarks/bench's revocation rows time and CrlStoreTests.HoldsTheBenchmarksFixtures holds
          valid (M3 step 7a). -->
     <None Include="data/revocation/*.der;data/revocation/*.crl" CopyToOutputDirectory="PreserveNewest" />
+    <!-- A web PKI's root, CA and leaf with their OCSP responses - the CA's for the leaf, the root's
+         for the CA, a delegated responder's for the leaf - written by
+         OcspValidationTests.WritesTheBenchmarksOcsp (explicit; run once, committed), which
+         benchmarks/bench's OCSP rows time and OcspValidationTests.HoldsTheBenchmarksFixtures holds
+         valid (M3 step 7b). -->
+    <None Include="data/ocsp/*.der;data/ocsp/*.ocsp" CopyToOutputDirectory="PreserveNewest" />
     <!-- x509-limbo's cases this library answers otherwise than limbo expects, each with the verdict
          it gives and why (M3 step 6g), which LimboTests holds the suite to. -->
     <None Include="data/limbo/*.tsv" CopyToOutputDirectory="PreserveNewest" />

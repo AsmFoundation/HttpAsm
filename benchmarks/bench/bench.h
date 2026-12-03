@@ -438,6 +438,16 @@ void bench_path_revocation(const bench_build *b, const bench_case *c, long calls
  * it, its CRLs consulted as bench_path_revocation's, `calls` times. */
 void bench_chain_revocation(const bench_build *b, const bench_case *c, long calls);
 
+/* bench_ocsp_response_read (M3 step 7b): httpasm_ocsp_response_read of BENCH_OCSP_DIR's leaf.ocsp (the
+ * CA's response for the leaf: one single response), `calls` times; the reader found by name in the
+ * build - one without it has no rows (suite_rivals.c). */
+void bench_ocsp_response_read(const bench_build *b, const bench_case *c, long calls);
+
+/* bench_path_ocsp (M3 step 7b): httpasm_path_validate of BENCH_OCSP_DIR's [leaf, CA] path with
+ * options.revocation's OCSP responses (the case's data: which responses, which certificates judged;
+ * no CRL store), serverAuth at a time inside the validity, `calls` times. */
+void bench_path_ocsp(const bench_build *b, const bench_case *c, long calls);
+
 /* bench_identity_host: httpasm_identity_host of the case's host over BENCH_PATH_DIR's ECDSA leaf's
  * extensions, read once in the build's own slot (each call walks the subjectAltName), `calls` times
  * (suite_rivals.c). */

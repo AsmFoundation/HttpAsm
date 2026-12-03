@@ -1499,6 +1499,45 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_crl_next")]
     internal static partial int CrlNext(CrlCursor* cursor, CrlEntry* entry);
 
+    /// <summary>int httpasm_ocsp_response_read(httpasm_ocsp_response *response, const uint8_t *der, size_t
+    /// length) (M3 step 7b): an OCSPResponse checked whole - its structure, every single response, every
+    /// certificate of certs, the extensions.</summary>
+    /// <param name="response">Receives where everything lies (written whole first; pointers into the DER).</param>
+    /// <param name="der">The response's DER.</param>
+    /// <param name="length">Its octets: one element exactly.</param>
+    /// <returns>0, or -1.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_ocsp_response_read")]
+    internal static partial int OcspResponseRead(OcspResponse* response, byte* der, nuint length);
+
+    /// <summary>void httpasm_ocsp_cursor_init(httpasm_ocsp_cursor *cursor, const httpasm_ocsp_response *response)
+    /// (M3 step 7b).</summary>
+    /// <param name="cursor">Receives a cursor at the first single response.</param>
+    /// <param name="response">The response read.</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_ocsp_cursor_init")]
+    internal static partial void OcspCursorInit(OcspCursor* cursor, OcspResponse* response);
+
+    /// <summary>int httpasm_ocsp_next(httpasm_ocsp_cursor *cursor, httpasm_ocsp_single *single) (M3 step
+    /// 7b).</summary>
+    /// <param name="cursor">The cursor, moved past the single response read.</param>
+    /// <param name="single">Receives the single response (written whole first).</param>
+    /// <returns>1 for a single response, 0 at the end, -1 when the octets are none.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_ocsp_next")]
+    internal static partial int OcspNext(OcspCursor* cursor, OcspSingle* single);
+
+    /// <summary>int64_t httpasm_ocsp_request_write(out, capacity, certificate, issuer, hash, nonce, nonce_length)
+    /// (M3 step 7b): the OCSPRequest RFC 9919 3.1 profiles for the certificate's status.</summary>
+    /// <param name="output">Receives the request at its start.</param>
+    /// <param name="capacity">Its octets.</param>
+    /// <param name="certificate">The certificate asked about (read).</param>
+    /// <param name="issuer">Its issuer's certificate (read): its key's bits are the CertID's key hash.</param>
+    /// <param name="hash">HTTPASM_HASH_SHA256 (3) or HTTPASM_HASH_SHA1 (1).</param>
+    /// <param name="nonce">The nonce's octets, or null.</param>
+    /// <param name="nonceLength">Their count: 0 for no nonce, at most 128.</param>
+    /// <returns>The request's octets; -1 for a bad argument; -2 when capacity is too small.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_ocsp_request_write")]
+    internal static partial long OcspRequestWrite(byte* output, nuint capacity, Certificate* certificate,
+        Certificate* issuer, uint hash, byte* nonce, nuint nonceLength);
+
     /// <summary>int httpasm_crl_extensions(httpasm_x509_crl_extensions *x, const httpasm_crl *crl) (M3 step 4c).</summary>
     /// <param name="extensions">Receives what was read (written whole first).</param>
     /// <param name="crl">The CRL read (taken as untrusted too).</param>

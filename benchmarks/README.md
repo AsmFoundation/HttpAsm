@@ -43,6 +43,12 @@ round, in one process pinned to one CPU, in a new random order each round. Four 
   its first lookup makes), `crl_find` (a listed serial and one not listed), and `path_validate`
   and `chain_verify` with both CRLs consulted for every certificate (OpenSSL's `X509_verify_cert`
   with `X509_V_FLAG_CRL_CHECK_ALL`).
+  Since M3 step 7b, OCSP (`BENCH_OCSP_DIR`: the committed fixtures of
+  `tests/HttpAsm.Tests/data/ocsp`, the same kind of PKI with the CA's response for the leaf, the
+  root's for the CA and a delegated responder's for the leaf): `ocsp_response_read` (OpenSSL's
+  `d2i_OCSP_RESPONSE` and `OCSP_response_get1_basic`) and `path_validate` with the responses judged
+  - the leaf's alone, both, the delegated responder's - beside a stapling client's flow in OpenSSL
+  (`X509_verify_cert`, then `OCSP_basic_verify`, `OCSP_resp_find_status` and `OCSP_check_validity`).
 - **`tls`** (M2 step 6g): whole TLS 1.3 handshakes (X25519 or X25519MLKEM768 with an ECDSA
   P-256 key, X25519 with RSA-2048, a resumption, and since M3 step 6f a P-256 leaf sent with
   its CA under a P-384 root, as received and validated by both clients for its name) and 64 KiB
@@ -243,6 +249,56 @@ LIB_B=/path/to/before ROUNDS=5 benchmarks/tls.sh 10   # the A/B: the tree agains
 ```
 
 ## Results
+
+**2026-12-03: OCSP (M3 step 7b).** The new cases, on the committed fixtures
+(`tests/HttpAsm.Tests/data/ocsp`, written by `OcspValidationTests.WritesTheBenchmarksOcsp`: a P-256
+root, CA and leaf as a web PKI's; the CA's own response for the leaf - one SingleResponse, byKey, a
+SHA-256 CertID, good -, the root's for the CA, and the leaf's from a delegated responder of the CA,
+id-kp-OCSPSigning and id-pkix-ocsp-nocheck, carried in its certs). OpenSSL beside each: its read
+(`d2i_OCSP_RESPONSE` and `OCSP_response_get1_basic`), and a stapling client's flow (s_client's status
+callback, nginx's `ssl_stapling_verify`): `X509_verify_cert` of the chain, then for each certificate
+judged `d2i_OCSP_RESPONSE`, `OCSP_response_get1_basic`, `OCSP_basic_verify` (the signer found among
+the chain or the response's certs, its own chain verified to the root), `OCSP_cert_to_id` under
+SHA-256, `OCSP_resp_find_status` and `OCSP_check_validity`. 41 rounds; ratios paired, the library's
+best tier against each OpenSSL.
+
+| Case | ours (best) | v1 | OpenSSL 3.5.9 | OpenSSL 3.0.13 | paired |
+|---|---:|---:|---:|---:|---|
+| `ocsp_response_read`: the CA's response for the leaf, read whole | 339 ns | 341 ns | 2,726 ns | 2,722 ns | 8.0x, 8.2x |
+| `path_validate`: [leaf, CA], the leaf's response (end entity, hard) | 167 us | 175 us | 428 us | 696 us | 2.6x, 4.2x |
+| `path_validate`: the same, both responses (every certificate, hard) | 224 us | 236 us | 523 us | 830 us | 2.3x, 3.6x |
+| `path_validate`: the leaf's response from a delegated responder | 223 us | 236 us | 565 us | 927 us | 2.5x, 4.1x |
+
+A validation's time is its P-256 signatures, about 56 us each: the path's two, one per response,
+and one more for a delegated responder's certificate (167, 224 and 223 us: three, four and four).
+The read checks every field of the response in one pass (its single response, both levels'
+extensions, the certificates read whole) into a 160-octet struct of pointers into the response;
+OpenSSL's `d2i` allocates its whole ASN.1 tree. OpenSSL's flow also verifies more:
+`OCSP_basic_verify` builds and verifies the signer's chain to the root again, which path validation
+has just done - one signature more per response.
+
+`bench.sh ab 22ae6261` (main before 7b; three processes, a verdict only when all three give it):
+`path_validate` and `chain_verify` without revocation and with both CRLs, at the best tier and v1,
+and every `tls/handshake` row, no difference - four rows left undecided by one process each
+(chain_verify's ECDSA chain at v1, 1.000x, 0.996x and 0.990x; the X25519 ECDSA P-256 handshake at
+v1, 1.009x, 0.999x and 1.010x, and its chain at the best tier, 1.014x, 0.999x and 1.008x): the OCSP
+step 7b put before the CRLs costs nothing when no response is given. The CRL rows read 1 to 4%
+slower (proven for `crl_store_add`, 0.982x to 0.990x, and `crl_lookup` of 100,000 entries, 0.974x
+to 0.987x; the others' processes disagreed, 0.962x to 0.989x) though 7b changed none of their code,
+and that is the code's place, not its work:
+- the reader's and the store's functions are the same octets at other addresses (an address-masked
+  comparison of each function's instructions): the new `ocsp.asm` and the listener fix's lines moved
+  them by 368 octets, so their offsets in a 64-octet line changed - `httpasm_crl_read` 16 to 0,
+  `httpasm_crl_next` 32 to 16, `httpasm_crl_store_add` 32 to 16;
+- Intel SDE counts the same instructions per call in both builds (`bench.sh icount`, 4 calls a
+  batch): `crl_lookup` 2,731,692 for 1,000 entries and 272,506,728 for 100,000 in each,
+  `crl_store_add` 29,518,120 and `crl_find` 1,881 and 439 within 1.5 (fewer in the tree);
+- the control: the same tree with 16 octets of padding before crl.asm's code, which puts those
+  functions back at 22ae6261's offsets, read `crl_lookup` slower still (0.947x to 0.980x, proven at
+  both sizes) and `crl_find` of an unlisted serial no different (0.996x to 1.006x, from 0.977x to
+  0.989x) - identical code moved 16 octets moves these verdicts by 2% either way, as much as 7b's.
+(10,000 calls a batch, icount's default, ran for over an hour on the 100,000-entry CRL under SDE:
+`--calls 4` counts exactly as well.)
 
 **2026-12-02: a CRL's digest made once (M3 step 7a's second lever).** `bench.sh ab 3ba26ccf`
 (three processes, every verdict unanimous): `path_validate` with both CRLs consulted 2.30x faster

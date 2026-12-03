@@ -43,9 +43,32 @@
 ; removeFromCRL, which 5.2.4 allows only for a certificate released from hold (or expired) - a
 ; CRL issuer's error the letter would turn into acceptance.
 ;
-; CRLs and certificates are public: nothing here is constant time. Every function keeps rbx as
-; the context (ha_rv) and rbp as its frame's base, six pushes and a frame of 8 mod 16 where it
-; calls.
+; OCSP (M3 step 7b: RFC 6960 with RFC 9919's client rules), before the CRLs, when the context holds
+; responses (rv_ocsp): every response is read (asn1/ocsp.asm), a successful one without a critical
+; extension the library does not understand walked, and each single response of the certificate's
+; CertID - its hash SHA-1 or SHA-2's, issuerNameHash that hash of the certificate's issuer field
+; (or of the issuer's subject where that is another encoding of the name: OpenSSL and Go hash the
+; subject), issuerKeyHash of the issuer key's bits, the certificate's serial - judged:
+;   - revoked for good (a reason other than certificateHold, or none): REVOKED once the response is
+;     authentic, current or not - the same rule as a CRL's listing, for the same reason;
+;   - good, on hold, unknown: current alone (RFC 9919 5: nextUpdate present, thisUpdate <= time <=
+;     nextUpdate; else WHY_STALE or WHY_NOT_YET_VALID), and the newest thisUpdate of the authentic
+;     ones has the word - of a tie, a hold before good before unknown. Good determines UNREVOKED,
+;     but the CRLs are still searched for a listing (.listing: an authentic permanent revocation
+;     in a CRL outweighs a responder's good, which may be older); a hold is REVOKED
+;     (certificateHold); unknown leaves the CRLs to decide (WHY_UNKNOWN if they do not).
+;   Authentic (6960 4.2.2.2, rv_ocsp_authentic, once a response): signed by the issuer's own key -
+;   the responderID naming it (byKey: SHA-1 of its key's bits; byName: the certificate's issuer
+;   field by RFC 5280 7.1) - or by a delegated responder among the response's certificates
+;   (rv_responder: issued by the issuer's very key, id-kp-OCSPSigning, current, and not revoked:
+;   id-pkix-ocsp-nocheck, or the store's CRLs in a nested check). The answer never depends on the
+;   order the responses come in: every authentic permanent revocation counts, and the newest
+;   authentic current one is the newest whichever was read first (a single response its best so
+;   far outranks is not even verified).
+;
+; CRLs, OCSP responses and certificates are public: nothing here is constant time. Every function
+; keeps rbx as the context (ha_rv) and rbp as its frame's base, six pushes and a frame of 8 mod 16
+; where it calls - rv_ocsp's helpers keep rbp as rv_ocsp's frame, which they read.
 ; =============================================================================
 default rel
 %include "httpasm_core.inc"
@@ -62,12 +85,31 @@ extern httpasm_signature_verify             ; asn1/certsig.asm
 extern ha_signature_verify_given            ; (over the digest the store made: 7a's lever)
 extern httpasm_public_key_read              ; asn1/x509.asm
 extern ha_xxh64                             ; compress/xxh64.asm
+extern httpasm_asn1_read                    ; asn1/asn1.asm (7b: a response's certificates)
+extern httpasm_certificate_read             ; asn1/x509.asm
+extern httpasm_certificate_verify           ; asn1/certsig.asm
+extern httpasm_certificate_extensions       ; asn1/x509ext.asm
+extern httpasm_ocsp_response_read           ; asn1/ocsp.asm
+extern httpasm_ocsp_cursor_init
+extern httpasm_ocsp_next
+extern ha_ocsp_digest
+extern ha_key_bits
 
 RV_CANON_MAX    equ 8192                    ; a canonical form, or a name completed, at most
 RV_ALL_REASONS  equ 0x1FE                   ; ReasonFlags keyCompromise (1) ... aACompromise (8)
 RV_CRL_SIGN     equ 1 << 6                  ; keyUsage's cRLSign (bit 6: RFC 5280 4.2.1.3)
+RV_SIGNING      equ 3                       ; keyUsage's digitalSignature (bit 0), nonRepudiation
+                                            ; (bit 1): 5280 4.2.1.12's bits for OCSP signing
 RV_HOLD         equ 6                       ; CRLReason certificateHold
 RV_REMOVE       equ 8                       ; CRLReason removeFromCRL
+; (7b) the ranks of current single responses of one thisUpdate (rv_ocsp: the higher wins a tie)
+OC_RANK_UNKNOWN equ 1                       ; the responder knows nothing of it
+OC_RANK_GOOD    equ 2
+OC_RANK_HOLD    equ 3                       ; revoked, certificateHold: a revocation first
+
+section .rodata
+; (7b) the octets of a digest by its HTTPASM_HASH_* code (0 and SHA-224's 2: none the matcher meets)
+rv_digest_octets:   dd 0, 20, 28, 32, 48, 64
 CI_ISSUER_LEN   equ 24                      ; asn1/crlstore.asm's index entry: (dword) certificate
 CI_REASON       equ 28                      ; issuer named, (dword) the CRLReason
 
@@ -103,10 +145,12 @@ section .text
 
 ; -----------------------------------------------------------------------------
 ; void ha_revocation_check(ha_rv *context)
-;   RFC 5280 6.3 for the certificate the context names (this file's header): .status and .reason
-;   answer - HA_RV_UNREVOKED (current CRLs cover every reason, or the certificate is exempt),
-;   HA_RV_REVOKED (.reason its CRLReason), HA_RV_UNDETERMINED (.reason a WHY_*). A store of no CRL
-;   for it is UNDETERMINED (WHY_NONE). Clobbers the caller-saved registers.
+;   The revocation status of the certificate the context names (this file's header): its OCSP
+;   responses first (7b), then RFC 5280 6.3 over the store's CRLs. .status and .reason answer -
+;   HA_RV_UNREVOKED (current CRLs cover every reason; or a current, authorized OCSP response says
+;   good and no authentic CRL lists it; or the certificate is exempt), HA_RV_REVOKED (.reason its
+;   CRLReason), HA_RV_UNDETERMINED (.reason a WHY_*). No response of its CertID and a store of no
+;   CRL for it is UNDETERMINED (WHY_NONE). Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 global ha_revocation_check:function hidden (ha_revocation_check.end - ha_revocation_check)
 align 16
@@ -120,13 +164,25 @@ ha_revocation_check:
     mov     [rbx + ha_rv.mask], eax
     mov     [rbx + ha_rv.why], eax          ; WHY_NONE
     mov     [rbx + ha_rv.hashed], eax
+    mov     [rbx + ha_rv.listing], eax      ; (7b) the CRLs' whole processing, until OCSP says good
     ; RFC 9608 4: noRevAvail (no revocation information is ever published for it) or ocsp-nocheck
     ; (an OCSP responder's own certificate): step (a)(3) is skipped
     mov     rax, [rbx + ha_rv.ext]
     test    dword [rax + httpasm_x509_extensions.present], HTTPASM_EXT_NO_REV_AVAIL | HTTPASM_EXT_OCSP_NO_CHECK
     jnz     .out
+    ; ---- (7b) the OCSP responses first (RFC 9919 4.1: a client asks the responder before the CRL)
+    cmp     qword [rbx + ha_rv.ocsp_count], 0
+    je      .crls
+    call    rv_ocsp
+    cmp     eax, 1
+    je      .out                            ; revoked by an authorized response
+    cmp     eax, 2
+    jne     .crls                           ; nothing determined: the CRLs as without OCSP
+    mov     dword [rbx + ha_rv.listing], 1  ; good: only an authentic CRL's listing may still revoke
+.crls:
     cmp     qword [rbx + ha_rv.store], 0
-    je      .undetermined                   ; no CRL at all
+    je      .unlisted                       ; no CRL at all
+    mov     rax, [rbx + ha_rv.ext]
     ; ---- each of its CRL distribution points
     test    dword [rax + httpasm_x509_extensions.present], HTTPASM_EXT_CRL_DISTRIBUTION_POINTS
     jz      .implicit
@@ -161,6 +217,9 @@ ha_revocation_check:
     call    rv_point
     test    eax, eax
     jnz     .out
+.unlisted:
+    cmp     dword [rbx + ha_rv.listing], 0
+    jne     .out                            ; (7b) good, and no authentic CRL lists it: UNREVOKED
 .undetermined:
     mov     dword [rbx + ha_rv.status], HA_RV_UNDETERMINED
     mov     eax, [rbx + ha_rv.why]
@@ -314,7 +373,8 @@ rv_point:
 ;     its signature, its newest delta, a hold) until every reason is covered. A round walks the
 ;     issuer's CRLs for the newest one older than the last tried (the bound: rv_delta's rule), so a
 ;     hold the newest CRL puts or releases is its word, never an older one's, and a forged or
-;     out-of-scope newest CRL gives way to the next.
+;     out-of-scope newest CRL gives way to the next. Not walked once a current, authorized OCSP
+;     response said good (7b, .listing): the status is determined, a listing alone can change it.
 ;   A round is a walk of the issuer's CRLs: with k current ones, k + 2 walks at most (the listing's,
 ;   one a CRL tried, and a last that finds none untried), and two in the common case, where the
 ;   newest decides. Frame: none - r12 the hash, r13 the round's newest candidate, r14 and r15 the
@@ -348,6 +408,8 @@ rv_crls:
     jz      .listed
     jmp     .out                            ; (eax 1: REVOKED)
 .rounds:
+    cmp     dword [rbx + ha_rv.listing], 0
+    jne     .none                           ; (7b) after an OCSP response's good: the listing alone
     ; ---- the coverage: the current complete CRLs, newest first
     mov     r14, 0x7FFFFFFFFFFFFFFF          ; the bound's thisUpdate: later than any (a year 9999 at most)
     xor     r15d, r15d                      ; its record (no record lies at 0: at the bound's time, every one is older)
@@ -1503,3 +1565,615 @@ rv_expand:
     mov     [rdi], al
     inc     rdi
     ret
+
+; -----------------------------------------------------------------------------
+; rv_ocsp (7b): rbx = the context (.ocsp_count responses, one at least) -> eax 1 when an authentic
+;   single response of the certificate's CertID revoked it (.status REVOKED, .reason its CRLReason:
+;   a permanent one current or not, a hold when it is the newest current word); 2 when the newest
+;   current authentic one says good; 0 when none determined it (.why raised - WHY_UNKNOWN when the
+;   newest says unknown, the freshness and authority reasons of the others). This file's header
+;   has the rules. Each response is read once; its authority is judged once, at its first single
+;   response that needs it (OC_AUTH). Frame: the response, a single response and the cursor, the
+;   CertID digests per hash (made once a certificate: rv_ocsp_slot), the issuer key's bits, the
+;   walk, the best so far. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+OC_SLOT         equ 192                     ; a hash's digests: the certificate's issuer field's, the
+OC_KEY          equ 64                      ;   issuer key bits' (+ 64), the issuer's subject's (+ 128:
+OC_SUBJECT      equ 128                     ;   made only when its octets are another encoding)
+OC_RESPONSE     equ 0                                           ; httpasm_ocsp_response (160)
+OC_SINGLE       equ OC_RESPONSE + httpasm_ocsp_response_size    ; httpasm_ocsp_single (96)
+OC_CURSOR       equ OC_SINGLE + httpasm_ocsp_single_size        ; httpasm_ocsp_cursor (16)
+OC_DIGESTS      equ OC_CURSOR + httpasm_ocsp_cursor_size        ; hash code n's at + n x OC_SLOT
+OC_HAVE         equ OC_DIGESTS + 6 * OC_SLOT    ; (dword) bit n: hash n's digests made
+OC_AUTH         equ OC_HAVE + 4             ; (dword) the response's authority: 0 not judged, 1 authentic, 2 not
+OC_BITS         equ OC_HAVE + 8             ; the issuer key's subjectPublicKey bits
+OC_BITS_LEN     equ OC_BITS + 8
+OC_INDEX        equ OC_BITS_LEN + 8         ; the next response's index
+OC_BEST_TIME    equ OC_INDEX + 8            ; the newest current authentic single response's thisUpdate
+OC_BEST_RANK    equ OC_BEST_TIME + 8        ; (dword) and its rank (OC_RANK_*; 0: none yet)
+OC_RANK         equ OC_BEST_RANK + 4        ; (dword) the rank of the one judged now
+OC_ALT          equ OC_RANK + 4             ; (dword) 1 when the issuer's subject is other octets than
+                                            ; the certificate's issuer field (its digest made too)
+OC_FRAME        equ OC_ALT + 8              ; (1480: 8 mod 16 - rsp 16-aligned at the calls)
+    times -(OC_FRAME % 16 != 8) db 0
+
+align 16
+rv_ocsp:
+    RV_PUSH
+    sub     rsp, OC_FRAME
+    mov     rbp, rsp
+    xor     eax, eax
+    mov     [rbp + OC_HAVE], eax            ; no digest made yet
+    mov     [rbp + OC_BEST_RANK], eax       ; no word yet
+    mov     [rbp + OC_INDEX], rax
+    ; the issuer key's bits, once: a CertID's issuerKeyHash, byKey's KeyHash
+    mov     rdi, [rbx + ha_rv.issuer_spki]
+    mov     rsi, [rbx + ha_rv.issuer_spki_len]
+    call    ha_key_bits
+    test    rax, rax
+    jz      .none                           ; (never: path validation read the issuer's key from it)
+    mov     [rbp + OC_BITS], rax
+    mov     [rbp + OC_BITS_LEN], rdx
+    ; the issuer's subject: the certificate's issuer field octet for octet (the common case: a CA
+    ; writes its subject as its children's issuer), or another encoding of the same name - path
+    ; validation compared them by RFC 5280 7.1 -, whose hash a CertID made as OpenSSL and Go make
+    ; it then carries (rv_ocsp_matches takes either)
+    mov     dword [rbp + OC_ALT], 0
+    mov     rax, [rbx + ha_rv.cert]
+    mov     rcx, [rax + httpasm_certificate.issuer_length]
+    cmp     rcx, [rbx + ha_rv.issuer_subject_len]
+    jne     .alternative
+    mov     rsi, [rax + httpasm_certificate.issuer]
+    mov     rdi, [rbx + ha_rv.issuer_subject]
+    repe    cmpsb                           ; (a Name has two octets at least: rcx > 0)
+    je      .response
+.alternative:
+    mov     dword [rbp + OC_ALT], 1
+.response:
+    mov     rcx, [rbp + OC_INDEX]
+    cmp     rcx, [rbx + ha_rv.ocsp_count]
+    jae     .decided
+    inc     qword [rbp + OC_INDEX]
+    mov     rax, [rbx + ha_rv.ocsp]
+    mov     rsi, [rax + rcx * 8]
+    mov     rax, [rbx + ha_rv.ocsp_lengths]
+    mov     rdx, [rax + rcx * 8]
+    lea     rdi, [rbp + OC_RESPONSE]
+    call    httpasm_ocsp_response_read
+    test    eax, eax
+    jnz     .response                       ; not a response: it names no certificate
+    cmp     dword [rbp + OC_RESPONSE + httpasm_ocsp_response.status], HTTPASM_OCSP_SUCCESSFUL
+    jne     .response                       ; an error status: no certificate's status in it
+    cmp     dword [rbp + OC_RESPONSE + httpasm_ocsp_response.unknown_critical], 0
+    jne     .response                       ; a critical extension not understood: not to be used
+                                            ; (6960 4.1.2, 5280 4.2's rule for Extensions)
+    mov     dword [rbp + OC_AUTH], 0        ; its authority not judged yet
+    lea     rdi, [rbp + OC_CURSOR]
+    lea     rsi, [rbp + OC_RESPONSE]
+    call    httpasm_ocsp_cursor_init
+.single:
+    lea     rdi, [rbp + OC_CURSOR]
+    lea     rsi, [rbp + OC_SINGLE]
+    call    httpasm_ocsp_next
+    cmp     eax, 1
+    jne     .response                       ; the end (-1: never - the response read whole)
+    call    rv_ocsp_matches
+    test    eax, eax
+    jz      .single                         ; another certificate's
+    cmp     dword [rbp + OC_SINGLE + httpasm_ocsp_single.unknown_critical], 0
+    jne     .single                         ; a critical extension not understood: not to be used
+    cmp     dword [rbp + OC_SINGLE + httpasm_ocsp_single.status], HTTPASM_OCSP_REVOKED
+    jne     .current
+    ; ---- revoked for good - a reason other than certificateHold, or none (unspecified): authentic
+    ; is enough, current or not (revocation is permanent, so a stale statement of it is what a
+    ; fresh one would say, and an attacker who withholds newer responses cannot take it back)
+    test    dword [rbp + OC_SINGLE + httpasm_ocsp_single.flags], HTTPASM_OCSP_REASON
+    jz      .permanent
+    cmp     dword [rbp + OC_SINGLE + httpasm_ocsp_single.reason], RV_HOLD
+    je      .current                        ; a hold: the newest current word, as for a CRL
+.permanent:
+    call    rv_ocsp_authentic
+    test    eax, eax
+    jz      .single
+    mov     dword [rbx + ha_rv.status], HA_RV_REVOKED
+    mov     eax, [rbp + OC_SINGLE + httpasm_ocsp_single.reason]     ; (0 when absent: unspecified)
+    mov     [rbx + ha_rv.reason], eax
+    mov     eax, 1
+    jmp     .out
+.current:
+    ; ---- good, on hold, unknown: current alone - RFC 9919 5: nextUpdate present (absent: the
+    ; response rejected), thisUpdate <= time <= nextUpdate (6960 4.2.2.1's unreliable ones out)
+    test    dword [rbp + OC_SINGLE + httpasm_ocsp_single.flags], HTTPASM_OCSP_NEXT_UPDATE
+    jz      .stale
+    mov     rax, [rbx + ha_rv.time]
+    cmp     rax, [rbp + OC_SINGLE + httpasm_ocsp_single.this_update]
+    jl      .early
+    cmp     rax, [rbp + OC_SINGLE + httpasm_ocsp_single.next_update]
+    jg      .stale
+    ; its rank: of one thisUpdate, a hold before good before unknown (a statement of revocation
+    ; first, a statement of status before none)
+    mov     ecx, OC_RANK_GOOD
+    mov     edx, OC_RANK_HOLD
+    mov     eax, [rbp + OC_SINGLE + httpasm_ocsp_single.status]
+    cmp     eax, HTTPASM_OCSP_REVOKED
+    cmove   ecx, edx
+    mov     edx, OC_RANK_UNKNOWN
+    cmp     eax, HTTPASM_OCSP_UNKNOWN
+    cmove   ecx, edx
+    mov     [rbp + OC_RANK], ecx
+    ; one the best so far outranks - older, or as new and of no higher rank - changes nothing, so its
+    ; signature is spared: the best is authentic, and the answer is the newest authentic word
+    ; whatever order the responses come in
+    cmp     dword [rbp + OC_BEST_RANK], 0
+    je      .candidate
+    mov     rax, [rbp + OC_SINGLE + httpasm_ocsp_single.this_update]
+    cmp     rax, [rbp + OC_BEST_TIME]
+    jg      .candidate
+    jl      .single
+    cmp     ecx, [rbp + OC_BEST_RANK]
+    jbe     .single
+.candidate:
+    call    rv_ocsp_authentic
+    test    eax, eax
+    jz      .single
+    mov     rax, [rbp + OC_SINGLE + httpasm_ocsp_single.this_update]
+    mov     [rbp + OC_BEST_TIME], rax
+    mov     eax, [rbp + OC_RANK]
+    mov     [rbp + OC_BEST_RANK], eax
+    jmp     .single
+.early:
+    RV_WHY  HTTPASM_REVOCATION_WHY_NOT_YET_VALID
+    jmp     .single
+.stale:
+    RV_WHY  HTTPASM_REVOCATION_WHY_STALE
+    jmp     .single
+.decided:
+    ; ---- every response read: the newest current authentic word
+    mov     eax, [rbp + OC_BEST_RANK]
+    cmp     eax, OC_RANK_HOLD
+    je      .hold
+    cmp     eax, OC_RANK_GOOD
+    je      .good
+    cmp     eax, OC_RANK_UNKNOWN
+    jne     .none
+    RV_WHY  HTTPASM_REVOCATION_WHY_UNKNOWN  ; its responder knows nothing of it: the CRLs decide
+.none:
+    xor     eax, eax
+    jmp     .out
+.good:
+    mov     eax, 2
+    jmp     .out
+.hold:
+    mov     dword [rbx + ha_rv.status], HA_RV_REVOKED
+    mov     dword [rbx + ha_rv.reason], RV_HOLD
+    mov     eax, 1
+.out:
+    add     rsp, OC_FRAME
+    RV_POP
+    ret
+
+; -----------------------------------------------------------------------------
+; rv_ocsp_slot (7b): rbx = the context, rbp = rv_ocsp's frame, edi = a hash code (SHA-1, SHA-256,
+;   -384, -512) -> rax = its slot in OC_DIGESTS: that hash of the certificate's issuer field (its
+;   DER as the certificate holds it: a CertID's issuerNameHash, 6960 4.1.1), at + OC_KEY of the
+;   issuer key's bits (issuerKeyHash; SHA-1's is byKey's KeyHash too), and - when the issuer's
+;   subject is another encoding (OC_ALT) - at + OC_SUBJECT of that subject (the name hash OpenSSL
+;   and Go make) - made at the first need, once a certificate (OC_HAVE).
+;   Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+rv_ocsp_slot:
+    push    r12
+    push    r13
+    sub     rsp, 8                          ; (two pushes and 8: rsp 16-aligned at the calls)
+    mov     r12d, edi
+    imul    r13d, edi, OC_SLOT              ; (the code's slot: a few hundred octets in)
+    lea     r13, [rbp + OC_DIGESTS + r13]
+    bt      dword [rbp + OC_HAVE], r12d
+    jc      .made
+    mov     edi, r12d
+    mov     rax, [rbx + ha_rv.cert]
+    mov     rsi, [rax + httpasm_certificate.issuer]
+    mov     rdx, [rax + httpasm_certificate.issuer_length]
+    mov     rcx, r13
+    call    ha_ocsp_digest
+    mov     edi, r12d
+    mov     rsi, [rbp + OC_BITS]
+    mov     rdx, [rbp + OC_BITS_LEN]
+    lea     rcx, [r13 + OC_KEY]
+    call    ha_ocsp_digest
+    cmp     dword [rbp + OC_ALT], 0
+    je      .both
+    mov     edi, r12d
+    mov     rsi, [rbx + ha_rv.issuer_subject]
+    mov     rdx, [rbx + ha_rv.issuer_subject_len]
+    lea     rcx, [r13 + OC_SUBJECT]
+    call    ha_ocsp_digest
+.both:
+    bts     dword [rbp + OC_HAVE], r12d
+.made:
+    mov     rax, r13
+    add     rsp, 8
+    pop     r13
+    pop     r12
+    ret
+
+; -----------------------------------------------------------------------------
+; rv_ocsp_matches (7b): rbx = the context, rbp = rv_ocsp's frame (OC_SINGLE a single response) ->
+;   eax 1 when its CertID names the certificate (6960 4.1.1): a hash the library makes,
+;   issuerNameHash that hash of the certificate's issuer field - or of the issuer's subject, where
+;   that is another encoding of the name (OpenSSL's and Go's CertIDs hash the subject; either names
+;   the CA path validation chained to, and the key hash binds its key) -, issuerKeyHash of its
+;   issuer key's bits (rv_ocsp_slot), serialNumber's contents the certificate's serial's octets
+;   (DER's INTEGER: one encoding a value); else 0. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+rv_ocsp_matches:
+    push    r12
+    push    r13
+    sub     rsp, 8                          ; (two pushes and 8: rsp 16-aligned at the call)
+    xor     eax, eax
+    mov     edi, [rbp + OC_SINGLE + httpasm_ocsp_single.hash]
+    test    edi, edi
+    jz      .out                            ; a hash the library does not make: no certificate's
+    mov     r12d, edi
+    call    rv_ocsp_slot
+    mov     r13, rax
+    lea     rcx, [rel rv_digest_octets]
+    mov     ecx, [rcx + r12 * 4]            ; the hash's octets
+    cmp     [rbp + OC_SINGLE + httpasm_ocsp_single.name_hash_length], rcx
+    jne     .no
+    cmp     [rbp + OC_SINGLE + httpasm_ocsp_single.key_hash_length], rcx
+    jne     .no
+    mov     rdx, rcx
+    mov     rsi, [rbp + OC_SINGLE + httpasm_ocsp_single.name_hash]
+    mov     rdi, r13
+    repe    cmpsb                           ; (rcx 20 at least: a digest)
+    je      .key
+    cmp     dword [rbp + OC_ALT], 0
+    je      .no
+    mov     rsi, [rbp + OC_SINGLE + httpasm_ocsp_single.name_hash]
+    lea     rdi, [r13 + OC_SUBJECT]         ; the issuer's subject's encoding of the name
+    mov     rcx, rdx
+    repe    cmpsb
+    jne     .no
+.key:
+    mov     rsi, [rbp + OC_SINGLE + httpasm_ocsp_single.key_hash]
+    lea     rdi, [r13 + OC_KEY]
+    mov     rcx, rdx
+    repe    cmpsb
+    jne     .no
+    mov     rax, [rbx + ha_rv.cert]
+    mov     rcx, [rax + httpasm_certificate.serial_length]
+    cmp     rcx, [rbp + OC_SINGLE + httpasm_ocsp_single.serial_length]
+    jne     .no
+    mov     rsi, [rax + httpasm_certificate.serial]
+    mov     rdi, [rbp + OC_SINGLE + httpasm_ocsp_single.serial]
+    repe    cmpsb                           ; (an INTEGER has one octet at least)
+    jne     .no
+    mov     eax, 1
+    jmp     .out
+.no:
+    xor     eax, eax
+.out:
+    add     rsp, 8
+    pop     r13
+    pop     r12
+    ret
+
+; -----------------------------------------------------------------------------
+; rv_ocsp_authentic (7b): rbx = the context, rbp = rv_ocsp's frame (OC_RESPONSE the response,
+;   OC_AUTH its judgment so far) -> eax 1 when the response is authentic for the certificate's
+;   issuer (6960 4.2.2.2, RFC 9919 8.2): signed by the issuer's own key - its responderID naming the
+;   issuer (byKey: SHA-1 of the issuer key's bits; byName: the certificate's issuer field, by RFC
+;   5280 7.1) and the working key verifying it - or by a delegated responder among its
+;   certificates (rv_responder: tried too when a responderID naming the issuer fails, as a
+;   responder's certificate may carry the issuer's name); else 0 (.why raised). Judged once a
+;   response: its other single responses take the same answer. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+rv_ocsp_authentic:
+    sub     rsp, 8                          ; (rsp 16-aligned at the calls)
+    mov     eax, [rbp + OC_AUTH]
+    test    eax, eax
+    jnz     .judged
+    ; ---- the issuer itself: the responderID names it
+    cmp     dword [rbp + OC_RESPONSE + httpasm_ocsp_response.responder_kind], HTTPASM_OCSP_BY_KEY
+    jne     .by_name
+    mov     edi, HTTPASM_HASH_SHA1
+    call    rv_ocsp_slot
+    lea     rdi, [rax + OC_KEY]             ; SHA-1 of the issuer key's bits
+    mov     rsi, [rbp + OC_RESPONSE + httpasm_ocsp_response.responder]
+    mov     ecx, 20                         ; (byKey's KeyHash: 20 octets, the reader's rule)
+    repe    cmpsb
+    jne     .delegated
+    jmp     .issuer
+.by_name:
+    mov     rdi, [rbp + OC_RESPONSE + httpasm_ocsp_response.responder]
+    mov     rsi, [rbp + OC_RESPONSE + httpasm_ocsp_response.responder_length]
+    mov     rax, [rbx + ha_rv.cert]
+    mov     rdx, [rax + httpasm_certificate.issuer]
+    mov     rcx, [rax + httpasm_certificate.issuer_length]
+    call    httpasm_name_equal
+    cmp     eax, 1
+    jne     .delegated
+.issuer:
+    ; its signature by the issuer's key: the working key, the one that verified the certificate
+    mov     rdi, [rbx + ha_rv.key]
+    lea     rsi, [rbp + OC_RESPONSE]
+    call    rv_ocsp_verify
+    test    eax, eax
+    jz      .authentic
+.delegated:
+    ; ---- a responder the issuer authorized, among the response's certificates
+    lea     rdi, [rbp + OC_RESPONSE]
+    call    rv_responder
+    test    eax, eax
+    jnz     .authentic
+    mov     dword [rbp + OC_AUTH], 2
+    xor     eax, eax
+    add     rsp, 8
+    ret
+.authentic:
+    mov     dword [rbp + OC_AUTH], 1
+    mov     eax, 1
+    add     rsp, 8
+    ret
+.judged:
+    ; judged before: 1 authentic, 2 not
+    xor     ecx, ecx
+    cmp     eax, 1
+    sete    cl
+    mov     eax, ecx
+    add     rsp, 8
+    ret
+
+; -----------------------------------------------------------------------------
+; rv_ocsp_verify (7b): rbx = the context, rdi = a key (httpasm_public_key), rsi = a read response
+;   -> eax 0 when the key made the response's signature over its tbsResponseData under its
+;   signatureAlgorithm (6960 4.2.1: the signature over ResponseData's DER), else -1 with .why
+;   raised (WHY_ALGORITHM for an algorithm the library does not verify - SHA-1's among them -,
+;   else WHY_SIGNATURE). Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+rv_ocsp_verify:
+    sub     rsp, 24                         ; (rsp 16-aligned at the call; [rsp] the 7th argument)
+    mov     rax, rsi
+    mov     rcx, [rax + httpasm_ocsp_response.signature_length]
+    mov     [rsp], rcx
+    mov     rsi, [rax + httpasm_ocsp_response.signature_algorithm]
+    mov     rdx, [rax + httpasm_ocsp_response.signature_algorithm_length]
+    mov     rcx, [rax + httpasm_ocsp_response.tbs]
+    mov     r8, [rax + httpasm_ocsp_response.tbs_length]
+    mov     r9, [rax + httpasm_ocsp_response.signature]
+    call    httpasm_signature_verify
+    add     rsp, 24
+    test    eax, eax
+    jz      .out
+    mov     ecx, HTTPASM_REVOCATION_WHY_SIGNATURE
+    mov     edx, HTTPASM_REVOCATION_WHY_ALGORITHM
+    cmp     eax, -4
+    cmove   ecx, edx
+    cmp     ecx, [rbx + ha_rv.why]
+    jbe     .bad
+    mov     [rbx + ha_rv.why], ecx
+.bad:
+    mov     eax, -1
+.out:
+    ret
+
+; -----------------------------------------------------------------------------
+; rv_responder (7b): rbx = the context, rdi = a read response -> eax 1 when one of its certificates
+;   is a responder the certificate's issuer authorized (6960 4.2.2.2) and its key made the
+;   response's signature; else 0 (.why raised: WHY_ISSUER for a responder not authorized - none
+;   named, not issued by the issuer's key, without id-kp-OCSPSigning, not current, revoked -,
+;   WHY_KEY_USAGE for one whose keyUsage does not allow signing, the signature's own reasons).
+;   A candidate is a certificate the responderID names - byKey: SHA-1 of its key's bits; byName: its
+;   subject, by RFC 5280 7.1 - judged in order:
+;   - issued by the certificate's issuer: its issuer field the certificate's issuer (7.1), its
+;     signature by the issuer's very key ("signed by the same key": 4.2.2.2 - a delegation the
+;     issuer made under another key of its name does not count);
+;   - no critical extension the library does not process (RFC 5280 4.2); extKeyUsage holding
+;     id-kp-OCSPSigning itself (4.2.2.2: anyExtendedKeyUsage designates no delegation); keyUsage,
+;     when present, with digitalSignature or nonRepudiation (5280 4.2.1.12: the bits consistent
+;     with signing OCSP responses);
+;   - current at the validation's time;
+;   - its key read (into the spare key slot: free while OCSP is judged, and done with before the
+;     nested check below may read an indirect CRL issuer's key into it) and the response's
+;     signature by it;
+;   - not revoked: id-pkix-ocsp-nocheck trusts it for its lifetime (4.2.2.2.1); else the store's
+;     CRLs judge it as any certificate of its issuer - a nested ha_revocation_check on a copy of
+;     the context (the same issuer, key, path and anchor; no OCSP, so it nests once at most) -
+;     whose undetermined status passes under HTTPASM_REVOCATION_SOFT alone (the local policy
+;     4.2.2.2.1 leaves to the client).
+;   Registers: r12 the response, r13 the candidate's DER. Frame: the candidate, its extensions, the
+;   nested context, an element, SHA-1 of its key's bits, the walk.
+;   Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+RS_CERT     equ 0                                       ; httpasm_certificate (152)
+RS_EXT      equ RS_CERT + httpasm_certificate_size      ; httpasm_x509_extensions (320)
+RS_RV       equ RS_EXT + httpasm_x509_extensions_size   ; ha_rv: the nested check's context
+RS_E1       equ RS_RV + ((ha_rv_size + 7) & ~7)         ; httpasm_asn1 (32)
+RS_SHA1     equ RS_E1 + 32                              ; SHA-1 of a candidate's key bits (20)
+RS_NEXT     equ RS_SHA1 + 24                            ; the next certificate
+RS_END      equ RS_NEXT + 8                             ; the certificates' end
+RS_FRAME    equ ((RS_END + 8 + 8 + 15) & ~15) - 8       ; (8 mod 16: rsp 16-aligned at the calls)
+    times -(RS_FRAME % 16 != 8) db 0
+    times -(RS_FRAME < RS_END + 8) db 0
+    times -(HA_RV_IN_SIZE % 8 != 0) db 0    ; (the nested copy moves the "in" fields by qwords)
+
+align 16
+rv_responder:
+    RV_PUSH
+    sub     rsp, RS_FRAME
+    mov     rbp, rsp
+    mov     r12, rdi                        ; the response
+    mov     rax, [r12 + httpasm_ocsp_response.certs]
+    mov     [rbp + RS_NEXT], rax
+    add     rax, [r12 + httpasm_ocsp_response.certs_length]
+    mov     [rbp + RS_END], rax
+.candidate:
+    mov     r13, [rbp + RS_NEXT]
+    cmp     r13, [rbp + RS_END]
+    jae     .unauthorized
+    lea     rdi, [rbp + RS_E1]
+    mov     rsi, r13
+    mov     rdx, [rbp + RS_END]
+    sub     rdx, r13
+    mov     ecx, HTTPASM_ASN1_DER
+    call    httpasm_asn1_read
+    test    eax, eax
+    jnz     .unauthorized                   ; (never: the response read every certificate whole)
+    mov     rax, [rbp + RS_E1 + httpasm_asn1.length]
+    add     [rbp + RS_NEXT], rax
+    lea     rdi, [rbp + RS_CERT]
+    mov     rsi, r13
+    mov     rdx, rax
+    call    httpasm_certificate_read
+    test    eax, eax
+    jnz     .candidate                      ; (never: as above)
+    ; ---- the one the responderID names
+    cmp     dword [r12 + httpasm_ocsp_response.responder_kind], HTTPASM_OCSP_BY_KEY
+    jne     .by_name
+    mov     rdi, [rbp + RS_CERT + httpasm_certificate.spki]
+    mov     rsi, [rbp + RS_CERT + httpasm_certificate.spki_length]
+    call    ha_key_bits
+    test    rax, rax
+    jz      .candidate                      ; no key's bits: the certificate reader checks its spki a
+                                            ; SEQUENCE alone (its inside is the key reader's), so a
+                                            ; certificate of certs may hold none - it names no one
+    mov     rdi, rax
+    mov     rsi, rdx
+    lea     rdx, [rbp + RS_SHA1]
+    call    httpasm_sha1
+    lea     rdi, [rbp + RS_SHA1]
+    mov     rsi, [r12 + httpasm_ocsp_response.responder]
+    mov     ecx, 20
+    repe    cmpsb
+    jne     .candidate
+    jmp     .named
+.by_name:
+    mov     rdi, [r12 + httpasm_ocsp_response.responder]
+    mov     rsi, [r12 + httpasm_ocsp_response.responder_length]
+    mov     rdx, [rbp + RS_CERT + httpasm_certificate.subject]
+    mov     rcx, [rbp + RS_CERT + httpasm_certificate.subject_length]
+    call    httpasm_name_equal
+    cmp     eax, 1
+    jne     .candidate
+.named:
+    ; ---- issued by the certificate's issuer: its name, and its very key (4.2.2.2)
+    mov     rdi, [rbp + RS_CERT + httpasm_certificate.issuer]
+    mov     rsi, [rbp + RS_CERT + httpasm_certificate.issuer_length]
+    mov     rax, [rbx + ha_rv.cert]
+    mov     rdx, [rax + httpasm_certificate.issuer]
+    mov     rcx, [rax + httpasm_certificate.issuer_length]
+    call    httpasm_name_equal
+    cmp     eax, 1
+    jne     .refused
+    lea     rdi, [rbp + RS_CERT]
+    mov     rsi, [rbx + ha_rv.key]
+    call    httpasm_certificate_verify
+    test    eax, eax
+    jnz     .refused
+    ; ---- its extensions: none critical unprocessed, id-kp-OCSPSigning, keyUsage allowing signing
+    lea     rdi, [rbp + RS_EXT]
+    lea     rsi, [rbp + RS_CERT]
+    call    httpasm_certificate_extensions
+    test    eax, eax
+    jnz     .refused
+    cmp     dword [rbp + RS_EXT + httpasm_x509_extensions.unknown_critical], 0
+    jne     .refused
+    test    dword [rbp + RS_EXT + httpasm_x509_extensions.ext_key_usage], HTTPASM_EKU_OCSP_SIGNING
+    jz      .refused                        ; (0 without extKeyUsage)
+    test    dword [rbp + RS_EXT + httpasm_x509_extensions.present], HTTPASM_EXT_KEY_USAGE
+    jz      .current
+    test    dword [rbp + RS_EXT + httpasm_x509_extensions.key_usage], RV_SIGNING
+    jnz     .current
+    RV_WHY  HTTPASM_REVOCATION_WHY_KEY_USAGE
+    jmp     .candidate
+.current:
+    mov     rax, [rbx + ha_rv.time]
+    cmp     rax, [rbp + RS_CERT + httpasm_certificate.not_before]
+    jl      .refused
+    cmp     rax, [rbp + RS_CERT + httpasm_certificate.not_after]
+    jg      .refused
+    ; ---- its key, and the response's signature by it
+    mov     rdi, [rbx + ha_rv.spare_key]
+    mov     rsi, [rbp + RS_CERT + httpasm_certificate.spki]
+    mov     rdx, [rbp + RS_CERT + httpasm_certificate.spki_length]
+    call    httpasm_public_key_read
+    test    eax, eax
+    js      .algorithm                      ; a key the library does not read: none it verifies
+    mov     rdi, [rbx + ha_rv.spare_key]
+    mov     rsi, r12
+    call    rv_ocsp_verify
+    test    eax, eax
+    jnz     .candidate                      ; (.why raised)
+    ; ---- not revoked
+    test    dword [rbp + RS_EXT + httpasm_x509_extensions.present], HTTPASM_EXT_OCSP_NO_CHECK
+    jnz     .authorized
+    lea     rdi, [rbp + RS_RV]
+    mov     rsi, rbx
+    mov     ecx, HA_RV_IN_SIZE / 8
+    rep     movsq                           ; the context's "in" fields
+    lea     rax, [rbp + RS_CERT]
+    mov     [rbp + RS_RV + ha_rv.cert], rax
+    lea     rax, [rbp + RS_EXT]
+    mov     [rbp + RS_RV + ha_rv.ext], rax
+    mov     qword [rbp + RS_RV + ha_rv.ocsp_count], 0   ; its CRLs alone: no OCSP within OCSP
+    lea     rdi, [rbp + RS_RV]
+    call    ha_revocation_check
+    mov     eax, [rbp + RS_RV + ha_rv.status]
+    cmp     eax, HA_RV_UNREVOKED
+    je      .authorized
+    cmp     eax, HA_RV_REVOKED
+    je      .refused
+    test    dword [rbx + ha_rv.flags], HTTPASM_REVOCATION_SOFT
+    jnz     .authorized                     ; undetermined, under the soft policy
+.refused:
+    RV_WHY  HTTPASM_REVOCATION_WHY_ISSUER
+    jmp     .candidate
+.algorithm:
+    RV_WHY  HTTPASM_REVOCATION_WHY_ALGORITHM
+    jmp     .candidate
+.authorized:
+    mov     eax, 1
+    jmp     .out
+.unauthorized:
+    RV_WHY  HTTPASM_REVOCATION_WHY_ISSUER  ; no certificate of it is an authorized responder
+    xor     eax, eax
+.out:
+    add     rsp, RS_FRAME
+    RV_POP
+    ret
+
+; -----------------------------------------------------------------------------
+; ha_revocation_args (7b): rdi = an httpasm_path_options -> eax 0 when its revocation block, if
+;   any, is one a validation takes; -1 when it holds OCSP responses past
+;   HTTPASM_REVOCATION_OCSP_MAX, or some without their arrays - what httpasm_path_validate and
+;   httpasm_chain_verify refuse as an argument (-2, nothing read; the chain judges it before its
+;   search, as it judges the policies). The responses themselves are read when judged: one that
+;   does not read is no response of any certificate. Hidden: the library's alone. Clobbers rcx and
+;   rdx.
+; -----------------------------------------------------------------------------
+global ha_revocation_args:function hidden (ha_revocation_args.end - ha_revocation_args)
+align 16
+ha_revocation_args:
+    xor     eax, eax
+    mov     rdx, [rdi + httpasm_path_options.revocation]
+    test    rdx, rdx
+    jz      .out                            ; none: nothing judged
+    mov     rcx, [rdx + httpasm_revocation.ocsp_count]
+    test    rcx, rcx
+    jz      .out                            ; no responses (their arrays unread)
+    cmp     rcx, HTTPASM_REVOCATION_OCSP_MAX
+    ja      .bad
+    cmp     qword [rdx + httpasm_revocation.ocsp], 0
+    je      .bad
+    cmp     qword [rdx + httpasm_revocation.ocsp_lengths], 0
+    jne     .out
+.bad:
+    mov     eax, -1
+.out:
+    ret
+.end:

@@ -283,7 +283,8 @@ uint32_t httpasm_abi_version(void);
  * 58 httpasm_trust_anchor, 59 httpasm_trust_store, 60 httpasm_trust_query,
  * 61 httpasm_path_options, 62 httpasm_path_policy, 63 httpasm_path_result,
  * 64 httpasm_chain_result, 65 httpasm_crl_record, 66 httpasm_crl_store, 67 httpasm_crl_query,
- * 68 httpasm_revocation; 0 for any other value. */
+ * 68 httpasm_revocation, 69 httpasm_ocsp_response, 70 httpasm_ocsp_single, 71 httpasm_ocsp_cursor; 0
+ * for any other value. */
 uint32_t httpasm_struct_size(uint32_t which);
 
 /* ------------------------------------------------------------------------------------------
@@ -2196,6 +2197,154 @@ typedef struct httpasm_x509_crl_extensions {
 int httpasm_crl_extensions(httpasm_x509_crl_extensions *x, const httpasm_crl *crl);
 
 /* ------------------------------------------------------------------------------------------
+ * OCSP (RFC 6960, with RFC 9654's nonce and RFC 9919's profile; M3 step 7b): a response read and
+ * checked whole, its single responses walked by a cursor, and a request written. Path validation
+ * judges certificates by the responses a caller holds (httpasm_revocation's ocsp: a TLS server's
+ * stapled one, 7c; fetched ones, 7d): a single response whose CertID is the certificate's, in a
+ * response its issuer signed or a responder its issuer authorized (6960 4.2.2.2), current (9919
+ * 5: nextUpdate present, thisUpdate <= time <= nextUpdate). The messages are public: none of this
+ * is constant time.
+ * ------------------------------------------------------------------------------------------ */
+
+/* httpasm_ocsp_response.status: OCSPResponseStatus (6960 4.2.1). Only a successful response has
+ * responseBytes; the others carry no field but the status (4 is not used). */
+#define HTTPASM_OCSP_SUCCESSFUL         0u
+#define HTTPASM_OCSP_MALFORMED_REQUEST  1u
+#define HTTPASM_OCSP_INTERNAL_ERROR     2u
+#define HTTPASM_OCSP_TRY_LATER          3u
+#define HTTPASM_OCSP_SIG_REQUIRED       5u
+#define HTTPASM_OCSP_UNAUTHORIZED       6u
+
+/* httpasm_ocsp_response.responder_kind: ResponderID's choice (6960 4.2.1). */
+#define HTTPASM_OCSP_BY_NAME 1u             /* byName [1]: responder holds the Name's whole encoding */
+#define HTTPASM_OCSP_BY_KEY  2u             /* byKey [2]: responder holds the KeyHash's 20 octets -
+                                               SHA-1 of the responder key's subjectPublicKey bits
+                                               (RFC 9919 3.2.2: what responders conforming to it use) */
+
+/* httpasm_ocsp_response.flags */
+#define HTTPASM_OCSP_NONCE 1u               /* responseExtensions carry a nonce (RFC 9654) */
+
+/* An OCSPResponse as httpasm_ocsp_response_read found it (160 octets, struct id 69): pointers into
+ * the DER read, valid while it is. */
+typedef struct httpasm_ocsp_response {
+    uint32_t status;                    /* HTTPASM_OCSP_*: a status other than SUCCESSFUL leaves
+                                           every other field zero */
+    uint32_t responder_kind;            /* HTTPASM_OCSP_BY_NAME, _BY_KEY */
+    const uint8_t *tbs;                 /* tbsResponseData's whole encoding: what the signature covers */
+    size_t tbs_length;
+    const uint8_t *responder;           /* byName: the Name's whole encoding; byKey: the 20 octets */
+    size_t responder_length;
+    const uint8_t *responses;           /* responses' contents (httpasm_ocsp_next walks them) */
+    size_t responses_length;
+    const uint8_t *signature_algorithm; /* signatureAlgorithm's whole encoding */
+    size_t signature_algorithm_length;
+    const uint8_t *signature;           /* signature's octets (the BIT STRING's, whole octets) */
+    size_t signature_length;
+    const uint8_t *certs;               /* certs' contents - the certificates' DER one after the
+                                           other, each read whole (httpasm_certificate_read) - or NULL */
+    size_t certs_length;
+    const uint8_t *nonce;               /* the nonce's octets (1 to 128: RFC 9654 2.1), or NULL */
+    size_t nonce_length;
+    int64_t produced_at;                /* seconds since 1970-01-01T00:00:00Z */
+    uint64_t single_responses;          /* SingleResponses in responses (0 is possible: it serves none) */
+    uint32_t certificates;              /* certificates in certs */
+    uint32_t flags;                     /* HTTPASM_OCSP_NONCE */
+    uint32_t unknown;                   /* responseExtensions of other identifiers */
+    uint32_t unknown_critical;          /* of them, critical: 6960 4.1.2 - not understood, the
+                                           response is not to be used (path validation does not) */
+    uint32_t single_unknown_critical;   /* singleExtensions of other identifiers marked critical, in
+                                           all single responses (each such one is not to be used) */
+    uint32_t reserved;
+} httpasm_ocsp_response;
+
+/* Reads an OCSPResponse's DER (der[0..length), one element exactly) and checks it whole in one
+ * pass, as httpasm_crl_read checks a CRL: OCSPResponse { responseStatus ENUMERATED (0-3, 5, 6),
+ * responseBytes [0] EXPLICIT present for a successful status alone }; responseType
+ * id-pkix-ocsp-basic (1.3.6.1.5.5.7.48.1.1: 6960 4.2.1's one type; any other is refused) whose
+ * response OCTET STRING is exactly a BasicOCSPResponse { tbsResponseData, signatureAlgorithm,
+ * signature BIT STRING of whole octets, certs [0] EXPLICIT SEQUENCE OF Certificate OPTIONAL };
+ * ResponseData { version [0] absent (v1 is its DEFAULT, which DER leaves out), responderID byName
+ * [1] a Name or byKey [2] an OCTET STRING of 20 octets, producedAt GeneralizedTime (Zulu, no
+ * fraction: RFC 9919 3.2.4), responses SEQUENCE OF SingleResponse, responseExtensions [1] OPTIONAL
+ * of one extension at least, each once - the nonce read (RFC 9654: an OCTET STRING of 1 to 128
+ * octets), others counted }. Each SingleResponse is checked as httpasm_ocsp_next reads it. response
+ * is written whole first. Returns 0, or -1 (response's fields then unspecified). Footgun: a read
+ * response is not yet authentic - its signature, its signer's authority and its freshness are path
+ * validation's to judge (httpasm_revocation's ocsp), or the caller's. */
+int httpasm_ocsp_response_read(httpasm_ocsp_response *response, const uint8_t *der, size_t length);
+
+/* httpasm_ocsp_single.status: CertStatus' choice. */
+#define HTTPASM_OCSP_GOOD    0u             /* good [0]: not revoked (6960 2.2: possibly not issued) */
+#define HTTPASM_OCSP_REVOKED 1u             /* revoked [1]: revocation_time, reason */
+#define HTTPASM_OCSP_UNKNOWN 2u             /* unknown [2]: the responder does not know it */
+
+/* httpasm_ocsp_single.flags */
+#define HTTPASM_OCSP_NEXT_UPDATE 1u         /* nextUpdate present (RFC 9919 5: a response without it is
+                                               refused by path validation) */
+#define HTTPASM_OCSP_REASON      2u         /* revocationReason present */
+
+/* One SingleResponse (96 octets, struct id 70). */
+typedef struct httpasm_ocsp_single {
+    const uint8_t *name_hash;           /* CertID's issuerNameHash: the hash of the issuer's Name */
+    size_t name_hash_length;
+    const uint8_t *key_hash;            /* CertID's issuerKeyHash: the hash of the issuer key's
+                                           subjectPublicKey bits */
+    size_t key_hash_length;
+    const uint8_t *serial;              /* CertID's serialNumber's contents */
+    size_t serial_length;
+    int64_t this_update;
+    int64_t next_update;                /* 0 when absent (flags without HTTPASM_OCSP_NEXT_UPDATE) */
+    int64_t revocation_time;            /* revoked: RevokedInfo's revocationTime; else 0 */
+    uint32_t hash;                      /* CertID's hashAlgorithm: HTTPASM_HASH_SHA1, _SHA256,
+                                           _SHA384, _SHA512 (parameters NULL or absent); 0 another -
+                                           such a CertID names no certificate the library hashes */
+    uint32_t status;                    /* HTTPASM_OCSP_GOOD, _REVOKED, _UNKNOWN */
+    uint32_t reason;                    /* revoked: revocationReason (a CRLReason of 0 to 10 but 7);
+                                           0 when absent, as unspecified */
+    uint32_t flags;                     /* HTTPASM_OCSP_NEXT_UPDATE, _REASON */
+    uint32_t unknown;                   /* singleExtensions of other identifiers */
+    uint32_t unknown_critical;          /* of them, critical: this single response is not to be used */
+} httpasm_ocsp_single;
+
+/* A walk over a response's single responses (16 octets, struct id 71). */
+typedef struct httpasm_ocsp_cursor {
+    const uint8_t *next;
+    const uint8_t *end;
+} httpasm_ocsp_cursor;
+
+/* A cursor at response's first single response (none for a response without, or not successful). */
+void httpasm_ocsp_cursor_init(httpasm_ocsp_cursor *cursor, const httpasm_ocsp_response *response);
+
+/* The cursor's next single response into single, the cursor past it: SingleResponse { CertID {
+ * hashAlgorithm, issuerNameHash OCTET STRING, issuerKeyHash OCTET STRING, serialNumber INTEGER },
+ * certStatus good [0] NULL | revoked [1] { revocationTime GeneralizedTime, revocationReason [0]
+ * EXPLICIT CRLReason OPTIONAL (0 to 10 but 7) } | unknown [2] NULL, thisUpdate GeneralizedTime,
+ * nextUpdate [0] EXPLICIT GeneralizedTime OPTIONAL, singleExtensions [1] EXPLICIT OPTIONAL of one
+ * extension at least (each once; all counted) }. Returns 1 for a single response, 0 at the end
+ * (single untouched), -1 when the octets are no single response - which a cursor of a response
+ * httpasm_ocsp_response_read read never meets. single is written whole first. */
+int httpasm_ocsp_next(httpasm_ocsp_cursor *cursor, httpasm_ocsp_single *single);
+
+/* Writes the OCSPRequest asking a responder for certificate's status (RFC 6960 4.1, in RFC 9919
+ * 3.1's profile: one Request, no singleRequestExtensions, no requestorName, unsigned) into
+ * out[0..capacity): its CertID under hash - HTTPASM_HASH_SHA256 (9919 3.1.1's MUST) or
+ * HTTPASM_HASH_SHA1 (for a responder that answers no other; 9919 has clients transition from it) -
+ * over the certificate's issuer Name (as the certificate holds it), the issuer key's
+ * subjectPublicKey bits (issuer's, httpasm_certificate_read's) and its serial; and, when
+ * nonce_length is not 0, requestExtensions holding the nonce alone (RFC 9654 2.1: 1 to 128 octets -
+ * a requester's MUST is 32 from a strong random source, the caller's). Returns the request's
+ * octets; -1 when hash is another, nonce_length passes 128, nonce is NULL with a length, or
+ * issuer's key is no subjectPublicKeyInfo; -2 when capacity is smaller (nothing guaranteed
+ * written). Deterministic: the same inputs, the same octets (a responder's cache can key on them).
+ * Footgun: issuerNameHash hashes the certificate's issuer field, as RFC 6960 4.1.1 says, where
+ * OpenSSL's and Go's requests hash the issuer certificate's subject - the same octets unless a CA
+ * writes its name in another encoding in the certificates it issues, when a responder keyed on
+ * the subject's hash does not recognize the request (path validation takes either hash). */
+int64_t httpasm_ocsp_request_write(uint8_t *out, size_t capacity, const httpasm_certificate *certificate,
+                                   const httpasm_certificate *issuer, uint32_t hash,
+                                   const uint8_t *nonce, size_t nonce_length);
+
+/* ------------------------------------------------------------------------------------------
  * Signatures under X.509 AlgorithmIdentifiers (M3 step 6a): a certificate's by its issuer's key,
  * and any structure signed the same way (a CRL, an OCSP response). Path validation calls these
  * for every link; they are usable alone. Verified:
@@ -2557,20 +2706,34 @@ int httpasm_crl_record_find(const httpasm_crl_record *record, httpasm_crl_entry 
                                                        authentic CRL still revokes, stale or not */
 
 /* What a validation judges certificates' revocation by (64 octets): httpasm_path_options'
- * revocation. Kept by pointer for the validation's length only. */
+ * revocation. Kept by pointer for the validation's length only. A certificate is judged by the
+ * OCSP responses first (7b): a current, authorized single response of its CertID says good,
+ * revoked or unknown; then by the CRLs - all of them when no response determined it, their
+ * listings alone after a good one (a listing in an authentic CRL revokes whatever else says, as
+ * 7a's rule has it). Neither determining it: undetermined (soft or hard by flags). */
 typedef struct httpasm_revocation {
-    const httpasm_crl_store *crls;      /* the CRLs consulted, or NULL: none (every status
-                                           undetermined: soft passes them, hard refuses) */
+    const httpasm_crl_store *crls;      /* the CRLs consulted, or NULL: none */
     uint32_t flags;                     /* HTTPASM_REVOCATION_* */
     uint32_t reserved0;                 /* 0 */
-    uint64_t reserved[6];               /* 0 (step 7b: OCSP responses) */
+    const uint8_t *const *ocsp;         /* (7b) OCSPResponses' DER, ocsp_count of them (any order;
+                                           each read, its single responses matched by CertID to
+                                           every certificate judged), or NULL: none */
+    const size_t *ocsp_lengths;         /* their octets */
+    uint64_t ocsp_count;                /* 0 with ocsp NULL; at most HTTPASM_REVOCATION_OCSP_MAX */
+    uint64_t reserved[3];               /* 0 */
 } httpasm_revocation;
 
-/* httpasm_path_result.reason for HTTPASM_PATH_ERROR_REVOCATION_UNKNOWN: why no CRL determined the
- * certificate's status - of the CRLs passed over, the most specific reason (the highest value). */
-#define HTTPASM_REVOCATION_WHY_NONE             0   /* the store holds no CRL of the certificate's
-                                                       issuer, nor of a distribution point's CRL
-                                                       issuer */
+/* httpasm_revocation.ocsp_count at most: each response is read for each certificate judged, so the
+ * bound keeps a validation's work in step with the path's (a client staples one; RFC 6961's
+ * multi-stapling, which TLS 1.3 carries in each CertificateEntry, one a certificate). */
+#define HTTPASM_REVOCATION_OCSP_MAX 64
+
+/* httpasm_path_result.reason for HTTPASM_PATH_ERROR_REVOCATION_UNKNOWN: why neither an OCSP
+ * response nor a CRL determined the certificate's status - of the responses and CRLs passed over,
+ * the most specific reason (the highest value). */
+#define HTTPASM_REVOCATION_WHY_NONE             0   /* no response of its CertID, and the store holds
+                                                       no CRL of the certificate's issuer, nor of a
+                                                       distribution point's CRL issuer */
 #define HTTPASM_REVOCATION_WHY_SCOPE            1   /* the issuer's CRLs do not cover it, or not for
                                                        every reason: an issuing distribution point
                                                        of another name, onlyContainsUserCerts for a
@@ -2579,18 +2742,34 @@ typedef struct httpasm_revocation {
 #define HTTPASM_REVOCATION_WHY_ISSUER           2   /* a distribution point names a CRL issuer that
                                                        is no CA of the path nor its anchor: an
                                                        indirect CRL whose signer's own path the
-                                                       library cannot validate (6.3.3 (f)) */
+                                                       library cannot validate (6.3.3 (f)); (7b) an
+                                                       OCSP response its issuer did not authorize -
+                                                       its responder neither the issuer nor a
+                                                       certificate the issuer's very key issued,
+                                                       current, for id-kp-OCSPSigning, and not
+                                                       revoked (6960 4.2.2.2) */
 #define HTTPASM_REVOCATION_WHY_STALE            3   /* the CRL that covers it is past its
-                                                       nextUpdate (and does not list it) */
-#define HTTPASM_REVOCATION_WHY_NOT_YET_VALID    4   /* its thisUpdate is after the time */
+                                                       nextUpdate (and does not list it); (7b) a
+                                                       single response past its nextUpdate, or
+                                                       without one (RFC 9919 5) */
+#define HTTPASM_REVOCATION_WHY_NOT_YET_VALID    4   /* its thisUpdate is after the time (a CRL's or
+                                                       a single response's) */
 #define HTTPASM_REVOCATION_WHY_PROFILE          5   /* (HTTPASM_PATH_STRICT) it breaks RFC 5280 5's
                                                        profile: HTTPASM_CRL_RECORD_PROFILE */
 #define HTTPASM_REVOCATION_WHY_KEY_USAGE        6   /* its issuer's certificate is v3 without
                                                        keyUsage's cRLSign (RFC 10007's 6.3.3 (f):
-                                                       the key is not certified to sign CRLs) */
+                                                       the key is not certified to sign CRLs); (7b)
+                                                       a delegated OCSP responder's certificate
+                                                       whose keyUsage holds neither
+                                                       digitalSignature nor nonRepudiation (RFC
+                                                       5280 4.2.1.12's bits for OCSP signing) */
 #define HTTPASM_REVOCATION_WHY_ALGORITHM        7   /* signed under an algorithm the library does
                                                        not verify (SHA-1 among them) */
-#define HTTPASM_REVOCATION_WHY_SIGNATURE        8   /* its issuer's key did not make its signature */
+#define HTTPASM_REVOCATION_WHY_SIGNATURE        8   /* its issuer's key (or, 7b, its responder's)
+                                                       did not make its signature */
+#define HTTPASM_REVOCATION_WHY_UNKNOWN          9   /* (7b) a current, authorized OCSP response says
+                                                       unknown: its responder knows nothing of the
+                                                       certificate (6960 2.2) */
 
 /* ------------------------------------------------------------------------------------------
  * Path validation (RFC 5280 6.1, with RFC 9618's policy graph), M3 step 6c: whether a
@@ -2643,6 +2822,31 @@ typedef struct httpasm_revocation {
  * issuing distribution point and authority key identifier, base <= the complete CRL's number <
  * the delta's), add their reasons - a hold revokes while the newest of them lists it; covering
  * every reason (keyCompromise through aACompromise) determines UNREVOKED.
+ *
+ * OCSP (M3 step 7b), before the CRLs, when options->revocation holds responses (RFC 6960 with RFC
+ * 9919's client rules): every response read, a successful one without a critical extension the
+ * library does not understand walked for single responses of the certificate's CertID - its hash
+ * SHA-1, SHA-256, SHA-384 or SHA-512, issuerNameHash that hash of the certificate's issuer field
+ * (its DER as the certificate holds it: 6960 4.1.1) - or of the issuer certificate's subject, where
+ * a CA writes its name otherwise there (OpenSSL's and Go's CertIDs hash the subject; either names
+ * the CA the path chains to) -, issuerKeyHash of the issuer key's subjectPublicKey bits, the
+ * certificate's serial. One counts when its response is authentic
+ * (6960 4.2.2.2): signed by the issuer's own key - the responderID naming it, byKey (SHA-1 of its
+ * key's bits) or byName - or by a delegated responder among the response's certs, issued by the
+ * issuer's very key (a delegation under another key of the issuer's name does not count), with
+ * extKeyUsage id-kp-OCSPSigning itself, keyUsage (when present) digitalSignature or
+ * nonRepudiation, no critical extension the library does not process, current, and not revoked
+ * - id-pkix-ocsp-nocheck, or the store's CRLs judging it as any certificate of its issuer,
+ * undetermined passing only under HTTPASM_REVOCATION_SOFT. Revoked for a reason other than
+ * certificateHold (or none): REVOKED, current or not. Good, on hold and unknown count current
+ * alone (RFC 9919 5: nextUpdate present - none is rejected -, thisUpdate <= time <= nextUpdate),
+ * and the newest thisUpdate of them has the word, of a tie a hold before good before unknown: a
+ * hold is REVOKED (certificateHold); good determines UNREVOKED - though every CRL of the
+ * certificate's scope is still searched for a listing, which revokes as above (a permanent
+ * revocation an authentic CRL states outweighs a responder's good, which may be older); unknown
+ * leaves the status to the CRLs. The answer never depends on the responses' order. A nonce in a
+ * response is not looked at (RFC 9919 5: the caller that sent one checks it).
+ *
  * Undetermined is HTTPASM_PATH_ERROR_REVOCATION_UNKNOWN, unless HTTPASM_REVOCATION_SOFT. Not
  * judged: the anchor's own certificate at the top of a path (an anchor is trusted as given, and
  * revoked by its removal), and a certificate with noRevAvail or ocsp-nocheck (RFC 9608 4: 6.1.3
@@ -2802,9 +3006,11 @@ size_t httpasm_path_work(size_t count);
  * 0, its policy set filled); -1 when it is not (result->error says why, result->index where; a
  * count of 0 or past HTTPASM_PATH_MAX is HTTPASM_PATH_ERROR_LENGTH, judged before the arguments: an
  * empty path's arrays may be NULL); -2 when work_size is smaller
- * than httpasm_path_work(count), work, anchor, certificates, lengths or options is NULL, or
- * options->policies holds anything but OBJECT IDENTIFIERs (nothing read; result->error
- * HTTPASM_PATH_ERROR_WORK; result NULL: -2 and nothing written). The
+ * than httpasm_path_work(count), work, anchor, certificates, lengths or options is NULL,
+ * options->policies holds anything but OBJECT IDENTIFIERs, or (7b) options->revocation holds
+ * more than HTTPASM_REVOCATION_OCSP_MAX OCSP responses or a count without its ocsp or
+ * ocsp_lengths array (nothing read; result->error HTTPASM_PATH_ERROR_WORK; result NULL: -2 and
+ * nothing written). The
  * certificates, options->policies and the work room must stay as they are while the result's
  * policy set is used. The anchor's own certificate at the top of the path (certificates[count -
  * 1] octet for octet the anchor's DER: a self-issued certificate trusted as itself, or a root a
@@ -2961,14 +3167,17 @@ size_t httpasm_chain_work(size_t count);
  * and user-initial-policy-set). Returns 0 when a path is valid (result's path verdict 0, anchor,
  * order and length the path); -1 when none is (result->path says why); -2 when work_size is
  * smaller than httpasm_chain_work(count), or store, certificates, lengths, options or work is
- * NULL, or options->policies holds anything but OBJECT IDENTIFIERs (nothing read; the verdict
+ * NULL, options->policies holds anything but OBJECT IDENTIFIERs, or (7b) options->revocation's
+ * OCSP block is one httpasm_path_validate refuses (nothing read; the verdict
  * HTTPASM_PATH_ERROR_WORK, its index -1, as httpasm_path_validate's -2; result NULL: -2 and
  * nothing written). A count of 0 or past
  * HTTPASM_CHAIN_MAX is HTTPASM_PATH_ERROR_LENGTH (-1), judged before the arguments. The result's
  * pointers point into work, store, the certificates and options->policies: they hold while those
  * do. The store is only read - searches over one store may run on any threads at once, each with
  * its own room. Needs about 10 KiB of stack (httpasm_path_validate's, httpasm_name_equal's; (7a)
- * revocation's checks under the validation's frames add less than a kilobyte). */
+ * revocation's checks under the validation's frames add less than a kilobyte) - about 12.5 KiB
+ * when (7b) OCSP responses are judged: a delegated responder's certificate named byName and
+ * checked by the CRLs in a nested check, the deepest (tests/native/stack: 12,632 octets). */
 int httpasm_chain_verify(httpasm_chain_result *result, const httpasm_trust_store *store,
                          const uint8_t *const *certificates, const size_t *lengths, size_t count,
                          const httpasm_path_options *options, void *work, size_t work_size);

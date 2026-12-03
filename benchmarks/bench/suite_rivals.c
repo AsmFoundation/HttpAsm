@@ -6449,6 +6449,334 @@ static void rv_add(void)
         bench_chain_revocation, openssl ? rv_path_rivals : NULL, openssl ? 1 : 0);
 }
 
+/* ---- OCSP (M3 step 7b): BENCH_OCSP_DIR's fixtures (tests/HttpAsm.Tests/data/ocsp,
+ * OcspValidationTests.WritesTheBenchmarksOcsp: a P-256 root, CA and leaf as a web PKI's; leaf.ocsp,
+ * the CA's own response for the leaf - one SingleResponse, byKey, a SHA-256 CertID, good -, ca.ocsp,
+ * the root's for the CA, and delegated.ocsp, the leaf's from a delegated responder of the CA
+ * (id-kp-OCSPSigning, id-pkix-ocsp-nocheck) carried in its certs; each current from 2026 to 2126).
+ * The cases:
+ *   - ocsp_response_read: leaf.ocsp read whole. Ours: httpasm_ocsp_response_read (every field, the
+ *     single response checked). OpenSSL: d2i_OCSP_RESPONSE and OCSP_response_get1_basic, then the
+ *     frees - what reading a stapled response costs each;
+ *   - path_validate with OCSP: the [leaf, CA] path validated with its responses judged - the leaf's
+ *     alone (END_ENTITY: the stapled response a TLS client gets), both (every certificate), or the
+ *     delegated responder's for the leaf. Ours: httpasm_path_validate with options.revocation's ocsp
+ *     (no CRL store). OpenSSL - a stapling client's flow (s_client's status callback, nginx's
+ *     ssl_stapling_verify): X509_verify_cert of the chain (no CRLs), then for each certificate judged
+ *     d2i_OCSP_RESPONSE, OCSP_response_get1_basic, OCSP_basic_verify (the signer found among the
+ *     chain or the response's certs, its own chain verified to the root), OCSP_cert_to_id under
+ *     SHA-256, OCSP_resp_find_status and OCSP_check_validity - the leaf and the CA decoded each call,
+ *     as openssl_path_revocation does.
+ * The OCSP functions are found by name in each build (an A/B's older build without them has no rows). */
+
+enum { OC_FILES = 6 };
+
+/* The fixtures: root, ca, leaf (DER), leaf.ocsp, ca.ocsp, delegated.ocsp. */
+typedef struct {
+    uint8_t *der[OC_FILES];
+    size_t length[OC_FILES];
+    void *store;                                         /* OpenSSL's store: the root alone (no CRL flags) */
+    void *x509_root;
+} oc_fixture;
+static oc_fixture oc;
+
+/* One build's OCSP functions (found by name) and its prepared trust store. */
+typedef int (*oc_read_fn)(httpasm_ocsp_response *response, const uint8_t *der, size_t length);
+typedef struct {
+    oc_read_fn read;
+    httpasm_trust_store trust;                           /* the root */
+    uint8_t *path_work;
+} oc_state;
+
+/* The case of a path_validate row: which responses, and the flags. */
+typedef struct {
+    int files[2];                                        /* der[] indices of the responses (0: none) */
+    size_t count;
+    uint32_t flags;                                      /* HTTPASM_REVOCATION_* */
+} oc_case;
+
+typedef void *(*openssl_d2i_ocsp_fn)(void **a, const unsigned char **pp, long length);
+typedef void *(*openssl_get1_basic_fn)(void *response);
+typedef int (*openssl_basic_verify_fn)(void *basic, void *certs, void *store, unsigned long flags);
+typedef void *(*openssl_cert_to_id_fn)(const void *digest, const void *subject, const void *issuer);
+typedef const void *(*openssl_evp_md_fn)(void);
+typedef int (*openssl_find_status_fn)(void *basic, void *id, int *status, int *reason, void **revoked, void **this_update,
+                                      void **next_update);
+typedef int (*openssl_check_validity_fn)(void *this_update, void *next_update, long seconds, long max_age);
+static openssl_d2i_ocsp_fn openssl_oc_d2i;
+static openssl_get1_basic_fn openssl_oc_get1_basic;
+static openssl_basic_verify_fn openssl_oc_basic_verify;
+static openssl_cert_to_id_fn openssl_oc_cert_to_id;
+static openssl_evp_md_fn openssl_oc_sha256;
+static openssl_find_status_fn openssl_oc_find_status;
+static openssl_check_validity_fn openssl_oc_check_validity;
+static openssl_free_fn openssl_oc_response_free, openssl_oc_basic_free, openssl_oc_id_free;
+
+/* oc_init: bench_state's init for a build - its OCSP reader found by name (an older build without it
+ * refuses: no rows), the root in a trust store, the path room; the path must validate with both
+ * responses (the tree's build aborts the run otherwise). */
+static int oc_init(const bench_build *b, void *memory, size_t size)
+{
+    (void)size;
+    oc_state *s = (oc_state *)memory;
+    s->read = (oc_read_fn)dlsym(b->handle, "httpasm_ocsp_response_read");
+    if (s->read == NULL)
+        return 1;                                       /* a build before step 7b */
+    size_t trust_size = b->api.httpasm_trust_store_room(1, oc.length[0]);
+    void *trust_room = malloc(trust_size);              /* (kept for the run: the store lives in its room) */
+    s->path_work = malloc(b->api.httpasm_path_work(2));
+    if (trust_room == NULL || s->path_work == NULL || b->api.httpasm_trust_store_init(&s->trust, trust_room, trust_size) != 0
+        || b->api.httpasm_trust_store_add(&s->trust, oc.der[0], oc.length[0]) != 1)
+        return 1;
+    httpasm_revocation revocation;
+    memset(&revocation, 0, sizeof revocation);
+    const uint8_t *responses[2] = { oc.der[3], oc.der[4] };
+    size_t response_lengths[2] = { oc.length[3], oc.length[4] };
+    revocation.ocsp = responses;
+    revocation.ocsp_lengths = response_lengths;
+    revocation.ocsp_count = 2;
+    httpasm_path_options options;
+    memset(&options, 0, sizeof options);
+    options.time = pv_time;
+    options.purpose = 1u << 1;
+    options.revocation = &revocation;
+    const uint8_t *path[2] = { oc.der[2], oc.der[1] };
+    size_t lengths[2] = { oc.length[2], oc.length[1] };
+    httpasm_path_result result;
+    if (b->api.httpasm_path_validate(&result, b->api.httpasm_trust_store_anchor(&s->trust, 0), path, lengths, 2, &options, s->path_work,
+                                     b->api.httpasm_path_work(2)) != 0) {
+        fprintf(stderr, "bench: rivals: ocsp: build %s refuses the fixtures' path (error %d, reason %u)\n", b->name, result.error,
+                result.reason);
+        if (b == bench_first_build())
+            abort();                                    /* the tree's rows would time a refusal */
+        return 1;
+    }
+    return 0;
+}
+
+/* bench_ocsp_response_read: see bench.h. */
+void bench_ocsp_response_read(const bench_build *b, const bench_case *c, long calls)
+{
+    (void)c;
+    oc_state *s = (oc_state *)bench_state(b, &oc, sizeof(oc_state), oc_init);
+    if (s == NULL)
+        return;
+    int status = 0;
+    for (long i = 0; i < calls; i++) {
+        httpasm_ocsp_response response;
+        status |= s->read(&response, oc.der[3], oc.length[3]);
+    }
+    if (status != 0) {
+        fprintf(stderr, "bench: rivals: ocsp: build %s does not read the leaf's response\n", b->name);
+        abort();
+    }
+    bench_sink = (size_t)calls;
+}
+
+/* openssl_ocsp_response_read: d2i_OCSP_RESPONSE and OCSP_response_get1_basic of the leaf's response,
+ * then the frees, `calls` times. */
+static void openssl_ocsp_response_read(const bench_build *b, const bench_case *c, long calls)
+{
+    (void)b;
+    (void)c;
+    int read = 1;
+    for (long i = 0; i < calls; i++) {
+        const unsigned char *p = oc.der[3];
+        void *response = openssl_oc_d2i(NULL, &p, (long)oc.length[3]);
+        void *basic = response != NULL ? openssl_oc_get1_basic(response) : NULL;
+        read &= basic != NULL;
+        openssl_oc_basic_free(basic);
+        openssl_oc_response_free(response);
+    }
+    if (!read) {
+        fprintf(stderr, "bench: rivals: ocsp: OpenSSL does not read the leaf's response\n");
+        abort();
+    }
+    bench_sink = (size_t)calls;
+}
+
+/* bench_path_ocsp: see bench.h. The case's data: an oc_case. */
+void bench_path_ocsp(const bench_build *b, const bench_case *c, long calls)
+{
+    oc_state *s = (oc_state *)bench_state(b, &oc, sizeof(oc_state), oc_init);
+    if (s == NULL)
+        return;
+    const oc_case *k = (const oc_case *)c->data;
+    const uint8_t *responses[2];
+    size_t response_lengths[2];
+    for (size_t i = 0; i < k->count; i++) {
+        responses[i] = oc.der[k->files[i]];
+        response_lengths[i] = oc.length[k->files[i]];
+    }
+    httpasm_revocation revocation;
+    memset(&revocation, 0, sizeof revocation);
+    revocation.flags = k->flags;
+    revocation.ocsp = responses;
+    revocation.ocsp_lengths = response_lengths;
+    revocation.ocsp_count = k->count;
+    httpasm_path_options options;
+    memset(&options, 0, sizeof options);
+    options.time = pv_time;
+    options.purpose = 1u << 1;
+    options.revocation = &revocation;
+    const uint8_t *path[2] = { oc.der[2], oc.der[1] };
+    size_t lengths[2] = { oc.length[2], oc.length[1] };
+    const httpasm_trust_anchor *anchor = b->api.httpasm_trust_store_anchor(&s->trust, 0);
+    size_t room = b->api.httpasm_path_work(2);
+    int status = 0;
+    for (long i = 0; i < calls; i++) {
+        httpasm_path_result result;
+        status |= b->api.httpasm_path_validate(&result, anchor, path, lengths, 2, &options, s->path_work, room);
+    }
+    if (status != 0) {
+        fprintf(stderr, "bench: rivals: ocsp: build %s refuses the path with its responses\n", b->name);
+        abort();
+    }
+    bench_sink = (size_t)calls;
+}
+
+/* openssl_ocsp_status: one certificate judged by one response as a stapling client judges it - the
+ * response read, its signature and signer verified (the signer among `untrusted` or its certs, its
+ * chain to the store's root), the certificate's status found under a SHA-256 CertID and its times
+ * checked (300 s of leeway, no maximum age: OpenSSL's s_client's). Returns 1 when good. */
+static int openssl_ocsp_status(const uint8_t *der, size_t length, void *subject, void *issuer, void *untrusted)
+{
+    const unsigned char *p = der;
+    void *response = openssl_oc_d2i(NULL, &p, (long)length);
+    void *basic = response != NULL ? openssl_oc_get1_basic(response) : NULL;
+    int good = 0;
+    if (basic != NULL && openssl_oc_basic_verify(basic, untrusted, oc.store, 0) == 1) {
+        void *id = openssl_oc_cert_to_id(openssl_oc_sha256(), subject, issuer);
+        int status = -1, reason = -1;
+        void *revoked = NULL, *this_update = NULL, *next_update = NULL;
+        good = id != NULL && openssl_oc_find_status(basic, id, &status, &reason, &revoked, &this_update, &next_update) == 1
+            && status == 0 && openssl_oc_check_validity(this_update, next_update, 300, -1) == 1;
+        openssl_oc_id_free(id);
+    }
+    openssl_oc_basic_free(basic);
+    openssl_oc_response_free(response);
+    return good;
+}
+
+/* openssl_path_ocsp: X509_verify_cert over [leaf, CA] (no CRLs), then each certificate the case
+ * judges by its response (openssl_ocsp_status), the leaf and the CA decoded each call, `calls` times. */
+static void openssl_path_ocsp(const bench_build *b, const bench_case *c, long calls)
+{
+    (void)b;
+    const oc_case *k = (const oc_case *)c->data;
+    int verified = 1;
+    for (long i = 0; i < calls; i++) {
+        const unsigned char *p = oc.der[2], *q = oc.der[1];
+        void *leaf = openssl_pv_d2i(NULL, &p, (long)oc.length[2]);
+        void *ca = openssl_pv_d2i(NULL, &q, (long)oc.length[1]);
+        void *untrusted = openssl_pv_sk_new();
+        openssl_pv_sk_push(untrusted, ca);
+        void *ctx = openssl_pv_ctx_new();
+        openssl_pv_ctx_init(ctx, oc.store, leaf, untrusted);
+        openssl_pv_set_purpose(ctx, 2);                 /* X509_PURPOSE_SSL_SERVER */
+        openssl_pv_set_time(ctx, 0, pv_time);
+        verified &= openssl_pv_verify(ctx) == 1;
+        openssl_pv_ctx_free(ctx);
+        /* the leaf's response (its issuer the CA), and the CA's when every certificate is judged
+           (its issuer the root, the signer found among the untrusted chain's then) */
+        verified &= openssl_ocsp_status(oc.der[k->files[0]], oc.length[k->files[0]], leaf, ca, untrusted);
+        if (k->count > 1) {
+            openssl_pv_sk_push(untrusted, oc.x509_root);
+            verified &= openssl_ocsp_status(oc.der[k->files[1]], oc.length[k->files[1]], ca, oc.x509_root, untrusted);
+        }
+        openssl_pv_sk_free(untrusted);
+        openssl_pv_x509_free(ca);
+        openssl_pv_x509_free(leaf);
+    }
+    if (!verified) {
+        fprintf(stderr, "bench: rivals: ocsp: OpenSSL does not verify the chain with its responses\n");
+        abort();
+    }
+    bench_sink = (size_t)calls;
+}
+
+static bench_rival oc_read_rivals[] = { { openssl_name, openssl_ocsp_response_read } };
+static bench_rival oc_path_rivals[] = { { openssl_name, openssl_path_ocsp } };
+
+/* oc_add: the OCSP cases (BENCH_OCSP_DIR's files), OpenSSL beside each when its OCSP functions load
+ * and it judges the chain good by the responses. */
+static void oc_add(void)
+{
+    const char *dir = getenv("BENCH_OCSP_DIR");
+    if (dir == NULL)
+        return;
+    static const char *const parts[OC_FILES] = { "root.der", "ca.der", "leaf.der", "leaf.ocsp", "ca.ocsp", "delegated.ocsp" };
+    for (int k = 0; k < OC_FILES; k++) {
+        char path[1024];
+        snprintf(path, sizeof path, "%s/%s", dir, parts[k]);
+        FILE *f = fopen(path, "rb");
+        if (f == NULL) {
+            fprintf(stderr, "bench: rivals: %s: the OCSP fixtures are not all there\n", path);
+            return;
+        }
+        fseek(f, 0, SEEK_END);
+        long n = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        oc.der[k] = malloc((size_t)n);
+        oc.length[k] = oc.der[k] != NULL ? fread(oc.der[k], 1, (size_t)n, f) : 0;
+        fclose(f);
+        if (oc.length[k] != (size_t)n)
+            return;
+    }
+    void *crypto = openssl_load_sha1() == 0 ? dlopen("libcrypto.so.3", RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD) : NULL;
+    int openssl = crypto != NULL && openssl_pv_d2i != NULL && openssl_pv_store_new != NULL;     /* (pv_add loaded these) */
+    if (openssl) {
+        openssl_oc_d2i = (openssl_d2i_ocsp_fn)dlsym(crypto, "d2i_OCSP_RESPONSE");
+        openssl_oc_get1_basic = (openssl_get1_basic_fn)dlsym(crypto, "OCSP_response_get1_basic");
+        openssl_oc_basic_verify = (openssl_basic_verify_fn)dlsym(crypto, "OCSP_basic_verify");
+        openssl_oc_cert_to_id = (openssl_cert_to_id_fn)dlsym(crypto, "OCSP_cert_to_id");
+        openssl_oc_sha256 = (openssl_evp_md_fn)dlsym(crypto, "EVP_sha256");
+        openssl_oc_find_status = (openssl_find_status_fn)dlsym(crypto, "OCSP_resp_find_status");
+        openssl_oc_check_validity = (openssl_check_validity_fn)dlsym(crypto, "OCSP_check_validity");
+        openssl_oc_response_free = (openssl_free_fn)dlsym(crypto, "OCSP_RESPONSE_free");
+        openssl_oc_basic_free = (openssl_free_fn)dlsym(crypto, "OCSP_BASICRESP_free");
+        openssl_oc_id_free = (openssl_free_fn)dlsym(crypto, "OCSP_CERTID_free");
+        openssl = openssl_oc_d2i != NULL && openssl_oc_get1_basic != NULL && openssl_oc_basic_verify != NULL && openssl_oc_cert_to_id != NULL
+            && openssl_oc_sha256 != NULL && openssl_oc_find_status != NULL && openssl_oc_check_validity != NULL
+            && openssl_oc_response_free != NULL && openssl_oc_basic_free != NULL && openssl_oc_id_free != NULL;
+    }
+    if (openssl) {
+        const unsigned char *p = oc.der[0];
+        oc.x509_root = openssl_pv_d2i(NULL, &p, (long)oc.length[0]);
+        oc.store = openssl_pv_store_new();
+        openssl = oc.x509_root != NULL && oc.store != NULL && openssl_pv_add_cert(oc.store, oc.x509_root) == 1;
+    }
+    static const oc_case leaf_only = { { 3, 0 }, 1, HTTPASM_REVOCATION_END_ENTITY };
+    static const oc_case both = { { 3, 4 }, 2, 0 };
+    static const oc_case delegated = { { 5, 0 }, 1, HTTPASM_REVOCATION_END_ENTITY };
+    if (openssl) {
+        /* OpenSSL must judge every case's leaf response good, or its rows would time a refusal (the
+           CA's response is judged in the rows themselves, which abort on a refusal) */
+        const oc_case *cases[3] = { &leaf_only, &both, &delegated };
+        for (int i = 0; i < 3 && openssl; i++) {
+            const unsigned char *pl = oc.der[2], *pc = oc.der[1];
+            void *leaf = openssl_pv_d2i(NULL, &pl, (long)oc.length[2]);
+            void *ca = openssl_pv_d2i(NULL, &pc, (long)oc.length[1]);
+            void *untrusted = openssl_pv_sk_new();
+            openssl_pv_sk_push(untrusted, ca);
+            openssl = openssl_ocsp_status(oc.der[cases[i]->files[0]], oc.length[cases[i]->files[0]], leaf, ca, untrusted) == 1;
+            openssl_pv_sk_free(untrusted);
+            openssl_pv_x509_free(ca);
+            openssl_pv_x509_free(leaf);
+        }
+        if (!openssl)
+            fprintf(stderr, "bench: rivals: ocsp: OpenSSL does not judge the fixtures' responses good: no OpenSSL rows\n");
+    }
+    add("ocsp_response_read", "a CA's response for one certificate (ECDSA P-256, a SHA-256 CertID)", &oc, oc.length[3],
+        bench_ocsp_response_read, openssl ? oc_read_rivals : NULL, openssl ? 1 : 0);
+    add("path_validate", "the ECDSA chain, the leaf's stapled OCSP response (the end entity, hard)", &leaf_only,
+        oc.length[1] + oc.length[2], bench_path_ocsp, openssl ? oc_path_rivals : NULL, openssl ? 1 : 0);
+    add("path_validate", "the ECDSA chain, OCSP responses for both (every certificate, hard)", &both, oc.length[1] + oc.length[2],
+        bench_path_ocsp, openssl ? oc_path_rivals : NULL, openssl ? 1 : 0);
+    add("path_validate", "the ECDSA chain, the leaf's response from a delegated responder (end entity)", &delegated,
+        oc.length[1] + oc.length[2], bench_path_ocsp, openssl ? oc_path_rivals : NULL, openssl ? 1 : 0);
+}
+
 /* add: registers one rivals case. name, input, data, length: as bench_case's (the octets are the
  * length); run: HttpAsm's batch; rivals, count: the rivals beside it. */
 static void add(const char *name, const char *input, const void *data, size_t length, bench_batch run, const bench_rival *rivals,
@@ -6550,6 +6878,7 @@ void bench_suite_rivals(void)
     pr_add();                               /* the PEM reader (v2: sixteen characters a step) */
     pv_add();                               /* M3 step 6c: a server's chain validated from its root */
     rv_add();                               /* M3 step 7a: CRLs - their store, lookups, a path with them */
+    oc_add();                               /* M3 step 7b: OCSP - a response read, a path judged by responses */
     id_add();                               /* M3 step 6e: its leaf's service identity (pv_add read the leaf) */
     lb_add();                               /* M3 step 6g: x509-limbo's suite, when BENCH_LIMBO names it */
     int pbkdf2 = openssl_load_pbkdf2() == 0;

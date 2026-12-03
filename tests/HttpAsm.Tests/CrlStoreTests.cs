@@ -20,8 +20,8 @@ public sealed unsafe class CrlStoreTests
     /// <summary>The CRLs' default issuer, a test PKI's root (its key signs them).</summary>
     private static readonly Cert Issuer = Pki.Root("CN=CRL Store Issuer, O=HttpAsm");
 
-    /// <summary>The structures are the sizes the header gives them, in .NET's copies too (httpasm_struct_size 65-68),
-    /// and the table ends after them.</summary>
+    /// <summary>The structures are the sizes the header gives them, in .NET's copies too (httpasm_struct_size 65-68;
+    /// the table goes on with step 7b's OCSP structures, whose class checks them and the table's end).</summary>
     [Fact]
     public void SizesItsStructuresAsTheHeaderSays()
     {
@@ -34,7 +34,6 @@ public sealed unsafe class CrlStoreTests
         Assert.Equal((uint)Unsafe.SizeOf<CrlQuery>(), Native.StructSize(67));
         Assert.Equal(64u, Native.StructSize(68));
         Assert.Equal((uint)Unsafe.SizeOf<Revocation>(), Native.StructSize(68));
-        Assert.Equal(0u, Native.StructSize(69));
     }
 
     /// <summary>The room is httpasm.h's formula - 464 octets a CRL, 32 an entry, the DER, 192 of alignment, then an

@@ -32,8 +32,11 @@
  * Ed25519's frames under the validator's), and 6d's path building (that certificate trusted as
  * itself: the search's canonical forms and the validation under its frames), and 7a's revocation
  * (a CRL store's add and search, each with an 8 KiB canonical form; a leaf's path validated, and
- * built, with its root's CRL consulted - revocation.asm's frames under the validator's) - at v1 and
- * at the best tier:
+ * built, with its root's CRL consulted - revocation.asm's frames under the validator's), and 7b's
+ * OCSP (a leaf's path validated, and built, with a delegated responder's response judged: the
+ * response read, the responder named byName - httpasm_name_equal under rv_responder's frame -, its
+ * signature, and its own status by the root's CRL in a nested check, the deepest frames OCSP
+ * stacks) - at v1 and at the best tier:
  *   - its depth is measured: run on a painted 128 KiB stack, the lowest octet it changed;
  *   - it runs again, in a forked child, on stacks too small for that depth (from 64 octets short
  *     down to 1 KiB, every 1000 octets: the guard page sits at every kind of place in the frame),
@@ -70,6 +73,7 @@
 #include "httpasm.h"
 #include "delegation.h"                  /* (4f3: the delegated credential's fixtures) */
 #include "revocation.h"                  /* (M3 7a: an Ed25519 root, its leaf and its CRL) */
+#include "ocsp.h"                        /* (M3 7b: another root, leaf and CRL, and a delegated responder's response) */
 
 #define PAGE 4096
 #define SENTINEL (64 * 1024)                /* below the guard: where a frame that stepped over it lands */
@@ -2037,6 +2041,69 @@ static int prepare_revocation(void)
     return 0;
 }
 
+/* M3 step 7b's OCSP (ocsp.h's fixtures): the leaf's path validated, and built, with the delegated
+ * responder's response judged - every certificate but the anchor's own, hard: the response read, its
+ * responder found byName among its certs (httpasm_name_equal's frames under rv_responder's), its
+ * certificate verified and its key read, the response's signature, and - no nocheck - the responder's
+ * own status by the root's CRL, a nested ha_revocation_check under rv_responder: OCSP's deepest. */
+static httpasm_trust_store oc_trust;
+static uint8_t oc_trust_room[8192] __attribute__((aligned(64)));
+static httpasm_crl_store oc_store;                  /* the root's CRL, added once */
+static uint8_t oc_store_room[4096] __attribute__((aligned(64)));
+static httpasm_revocation oc_revocation;
+static httpasm_path_options oc_options;
+static const uint8_t *oc_responses[1] = { oc_response_der };
+static const size_t oc_response_lengths[1] = { sizeof oc_response_der };
+
+static void run_path_ocsp(void)
+{
+    httpasm_path_result r;
+    const uint8_t *certificates[1] = { oc_leaf_der };
+    size_t lengths[1] = { sizeof oc_leaf_der };
+    result = httpasm_path_validate(&r, httpasm_trust_store_anchor(&oc_trust, 0), certificates, lengths, 1, &oc_options, path_work,
+                                   sizeof path_work);
+    out_n = 0;
+}
+
+static void run_chain_ocsp(void)
+{
+    httpasm_chain_result r;
+    const uint8_t *certificates[1] = { oc_leaf_der };
+    size_t lengths[1] = { sizeof oc_leaf_der };
+    result = httpasm_chain_verify(&r, &oc_trust, certificates, lengths, 1, &oc_options, chain_work_room, sizeof chain_work_room);
+    out_n = 0;
+}
+
+/* prepare_ocsp: the root in a trust store, its CRL in a CRL store, the response in the options at
+ * OC_NOW, every certificate judged, hard; both validations must answer 0 on the main stack (the
+ * responder authorized by the CRL, the leaf good). Returns 0, or 1 (printed). */
+static int prepare_ocsp(void)
+{
+    if (httpasm_trust_store_init(&oc_trust, oc_trust_room, sizeof oc_trust_room) != 0
+        || httpasm_trust_store_add(&oc_trust, oc_root_der, sizeof oc_root_der) != 1
+        || httpasm_crl_store_init(&oc_store, oc_store_room, sizeof oc_store_room) != 0
+        || httpasm_crl_store_add(&oc_store, oc_crl_der, sizeof oc_crl_der) != 1) {
+        fprintf(stderr, "stack: the OCSP fixtures were not taken\n");
+        return 1;
+    }
+    memset(&oc_revocation, 0, sizeof oc_revocation);
+    oc_revocation.crls = &oc_store;
+    oc_revocation.ocsp = oc_responses;
+    oc_revocation.ocsp_lengths = oc_response_lengths;
+    oc_revocation.ocsp_count = 1;
+    memset(&oc_options, 0, sizeof oc_options);
+    oc_options.time = OC_NOW;
+    oc_options.revocation = &oc_revocation;
+    run_path_ocsp();
+    long path = result;
+    run_chain_ocsp();
+    if (path != 0 || result != 0) {
+        fprintf(stderr, "stack: OCSP's calls answered %ld %ld\n", path, result);
+        return 1;
+    }
+    return 0;
+}
+
 static const stack_call calls[] = {
     { "mlkem512 keypair", run_mk512_keypair }, { "mlkem512 encaps", run_mk512_encaps },
     { "mlkem512 decaps", run_mk512_decaps }, { "mlkem768 keypair", run_mk768_keypair },
@@ -2103,6 +2170,8 @@ static const stack_call calls[] = {
     { "crl_store_query (7a: the issuer's canonical form, the bucket's name_equal)", run_crl_store_query },
     { "path_validate with revocation (7a: ha_revocation_check - the lookup, name_equal, Ed25519 - under it)", run_path_revocation },
     { "chain_verify with revocation (7a: the search, the validation and the CRL's check under it)", run_chain_revocation },
+    { "path_validate with OCSP (7b: rv_responder - name_equal, the nested CRL check - under it)", run_path_ocsp },
+    { "chain_verify with OCSP (7b: the search, the validation and the response's judgment under it)", run_chain_ocsp },
 };
 
 /* ---- running a call on a stack of our own ---- */
@@ -2503,7 +2572,7 @@ static int prepare(void)
     if (prepare_tls() != 0 || prepare_tls_client() != 0 || prepare_tls_names() != 0   /* (after prepare_tls: they use
                                                                                           the key it loads) */
         || prepare_dc() != 0 || prepare_hpke() != 0 || prepare_ech() != 0 || prepare_cc() != 0 || prepare_path() != 0
-        || prepare_chain() != 0 || prepare_revocation() != 0)
+        || prepare_chain() != 0 || prepare_revocation() != 0 || prepare_ocsp() != 0)
         return 1;
     return prepare_tls_resume();
 }

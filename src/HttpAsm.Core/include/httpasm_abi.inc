@@ -1050,6 +1050,74 @@ struc httpasm_crl_cursor
     .issuer_length:                 resq 1
 endstruc
 
+; OCSP (asn1/ocsp.asm, M3 step 7b: RFC 6960 with RFC 9654's nonce and RFC 9919's profile):
+; a response as httpasm_ocsp_response_read found it (160 octets, struct id 69), one single response
+; (96, id 70), a walk over them (16, id 71). httpasm.h documents each field.
+HTTPASM_OCSP_SUCCESSFUL             equ 0       ; httpasm_ocsp_response.status (OCSPResponseStatus)
+HTTPASM_OCSP_MALFORMED_REQUEST      equ 1
+HTTPASM_OCSP_INTERNAL_ERROR         equ 2
+HTTPASM_OCSP_TRY_LATER              equ 3
+HTTPASM_OCSP_SIG_REQUIRED           equ 5
+HTTPASM_OCSP_UNAUTHORIZED           equ 6
+HTTPASM_OCSP_BY_NAME                equ 1       ; httpasm_ocsp_response.responder_kind
+HTTPASM_OCSP_BY_KEY                 equ 2
+HTTPASM_OCSP_NONCE                  equ 1       ; httpasm_ocsp_response.flags
+HTTPASM_OCSP_GOOD                   equ 0       ; httpasm_ocsp_single.status (CertStatus)
+HTTPASM_OCSP_REVOKED                equ 1
+HTTPASM_OCSP_UNKNOWN                equ 2
+HTTPASM_OCSP_NEXT_UPDATE            equ 1       ; httpasm_ocsp_single.flags
+HTTPASM_OCSP_REASON                 equ 2
+
+struc httpasm_ocsp_response
+    .status:                        resd 1  ; HTTPASM_OCSP_*
+    .responder_kind:                resd 1  ; HTTPASM_OCSP_BY_*
+    .tbs:                           resq 1  ; tbsResponseData's whole encoding
+    .tbs_length:                    resq 1
+    .responder:                     resq 1  ; byName: the Name, whole; byKey: the 20 octets
+    .responder_length:              resq 1
+    .responses:                     resq 1  ; responses' contents
+    .responses_length:              resq 1
+    .signature_algorithm:           resq 1  ; signatureAlgorithm, whole
+    .signature_algorithm_length:    resq 1
+    .signature:                     resq 1  ; signature's octets
+    .signature_length:              resq 1
+    .certs:                         resq 1  ; certs' contents (the Certificates one after the other), or 0
+    .certs_length:                  resq 1
+    .nonce:                         resq 1  ; the nonce's octets, or 0
+    .nonce_length:                  resq 1
+    .produced_at:                   resq 1  ; seconds since 1970-01-01T00:00:00Z
+    .single_responses:              resq 1
+    .certificates:                  resd 1
+    .flags:                         resd 1  ; HTTPASM_OCSP_NONCE
+    .unknown:                       resd 1
+    .unknown_critical:              resd 1
+    .single_unknown_critical:       resd 1
+    .reserved:                      resd 1
+endstruc
+
+struc httpasm_ocsp_single
+    .name_hash:                     resq 1  ; CertID's issuerNameHash
+    .name_hash_length:              resq 1
+    .key_hash:                      resq 1  ; CertID's issuerKeyHash
+    .key_hash_length:               resq 1
+    .serial:                        resq 1  ; CertID's serialNumber's contents
+    .serial_length:                 resq 1
+    .this_update:                   resq 1
+    .next_update:                   resq 1  ; 0 when absent
+    .revocation_time:               resq 1  ; revoked: revocationTime
+    .hash:                          resd 1  ; HTTPASM_HASH_* of CertID's hashAlgorithm, 0 another
+    .status:                        resd 1  ; HTTPASM_OCSP_GOOD, _REVOKED, _UNKNOWN
+    .reason:                        resd 1  ; revoked: revocationReason, 0 absent
+    .flags:                         resd 1  ; HTTPASM_OCSP_NEXT_UPDATE, _REASON
+    .unknown:                       resd 1
+    .unknown_critical:              resd 1
+endstruc
+
+struc httpasm_ocsp_cursor
+    .next:                          resq 1  ; the next single response's first octet
+    .end:                           resq 1  ; the responses' end
+endstruc
+
 ; httpasm_x509_crl_extensions: what httpasm_crl_extensions read (176 octets, struct id 56). The
 ; authority key identifier's three fields keep httpasm_x509_extensions' spacing (ex_p_aki).
 struc httpasm_x509_crl_extensions
@@ -1247,8 +1315,13 @@ struc httpasm_revocation
     .crls:              resq 1      ; const httpasm_crl_store *, or 0: none
     .flags:             resd 1      ; HTTPASM_REVOCATION_*
     .reserved0:         resd 1
-    .reserved:          resq 6      ; (7b: OCSP)
+    .ocsp:              resq 1      ; (7b) const uint8_t *const *: OCSPResponses' DER, or 0: none
+    .ocsp_lengths:      resq 1      ; const size_t *: their octets
+    .ocsp_count:        resq 1      ; at most HTTPASM_REVOCATION_OCSP_MAX
+    .reserved:          resq 3
 endstruc
+
+HTTPASM_REVOCATION_OCSP_MAX         equ 64      ; httpasm_revocation.ocsp_count at most
 
 HTTPASM_REVOCATION_WHY_NONE             equ 0   ; httpasm_path_result.reason for REVOCATION_UNKNOWN
 HTTPASM_REVOCATION_WHY_SCOPE            equ 1
@@ -1259,6 +1332,7 @@ HTTPASM_REVOCATION_WHY_PROFILE          equ 5
 HTTPASM_REVOCATION_WHY_KEY_USAGE        equ 6
 HTTPASM_REVOCATION_WHY_ALGORITHM        equ 7
 HTTPASM_REVOCATION_WHY_SIGNATURE        equ 8
+HTTPASM_REVOCATION_WHY_UNKNOWN          equ 9   ; (7b) an authorized, current OCSP response says unknown
 
 ; -----------------------------------------------------------------------------
 ; Path validation (asn1/path.asm, M3 step 6c: RFC 5280 6.1 with RFC 9618's policy graph):
