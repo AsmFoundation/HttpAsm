@@ -1854,7 +1854,7 @@ internal static class TlsExtension
 }
 
 /// <summary>
-/// httpasm_tls13_server_config (httpasm.h): a TLS 1.3 server's settings, 440 octets, shared by its
+/// httpasm_tls13_server_config (httpasm.h): a TLS 1.3 server's settings, 464 octets, shared by its
 /// connections. The test fills the "in" fields (the key, the random source, the lists, the flags,
 /// max_message, and for resumption the clock, the ticket keys or store, the replay filter and the
 /// ticket counts) and httpasm_tls13_server_config_init fills the rest; the structure must stay
@@ -2060,10 +2060,21 @@ internal unsafe struct TlsServerConfig
     /// <summary>In (7c): their octets (1 to HTTPASM_TLS_STAPLE_MAX; 0 for a null entry); null with
     /// <see cref="Ocsp"/> null.</summary>
     public nuint* OcspLengths;
+
+    /// <summary>In (7d3): the validation's own search, called in httpasm_chain_verify's place (httpasm_chain_verify_fn:
+    /// its arguments with <see cref="VerifyContext"/> first), or null: httpasm_chain_verify. Needs the trust store.</summary>
+    public delegate* unmanaged<void*, ChainResult*, TrustStore*, byte**, nuint*, nuint, PathOptions*, void*, nuint, int> Verify;
+
+    /// <summary>In (7d3): the search's first argument (null without <see cref="Verify"/>).</summary>
+    public void* VerifyContext;
+
+    /// <summary>In (7d3): the octets the search's work room needs for chain_max certificates (0: httpasm_chain_work's;
+    /// at most HTTPASM_TLS_VERIFY_ROOM_MAX, 16 MiB); the connection's memory counts the larger.</summary>
+    public nuint VerifyRoom;
 }
 
 /// <summary>
-/// httpasm_tls13_client_config (httpasm.h): a TLS 1.3 client's settings, 440 octets, laid out as
+/// httpasm_tls13_client_config (httpasm.h): a TLS 1.3 client's settings, 464 octets, laid out as
 /// <see cref="TlsServerConfig"/> for every field both have (the library asserts the offsets,
 /// the clock's included). The caller fills the "in" fields and httpasm_tls13_client_config_init
 /// fills the rest; like the server's, it must stay where it was initialized while connections
@@ -2227,6 +2238,15 @@ internal unsafe struct TlsClientConfig
 
     /// <summary>In (7c): their octets.</summary>
     public nuint* OcspLengths;
+
+    /// <summary>In (7d3): as the server configuration's.</summary>
+    public delegate* unmanaged<void*, ChainResult*, TrustStore*, byte**, nuint*, nuint, PathOptions*, void*, nuint, int> Verify;
+
+    /// <summary>In (7d3): its first argument.</summary>
+    public void* VerifyContext;
+
+    /// <summary>In (7d3): as the server configuration's.</summary>
+    public nuint VerifyRoom;
 }
 
 /// <summary>

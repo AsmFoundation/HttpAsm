@@ -36,7 +36,10 @@
  * OCSP (a leaf's path validated, and built, with a delegated responder's response judged: the
  * response read, the responder named byName - httpasm_name_equal under rv_responder's frame -, its
  * signature, and its own status by the root's CRL in a nested check, the deepest frames OCSP
- * stacks) - at v1 and at the best tier:
+ * stacks), and 7d's online verification (both CRLs fetched and added to the cache's store; both
+ * responses taken from the cache before the first search), and 7d3's engines' search (a validating
+ * server receiving a client's flight whose chain httpasm_online_verify judges: the online
+ * verification's deepest frames under the engine's) - at v1 and at the best tier:
  *   - its depth is measured: run on a painted 128 KiB stack, the lowest octet it changed;
  *   - it runs again, in a forked child, on stacks too small for that depth (from 64 octets short
  *     down to 1 KiB, every 1000 octets: the guard page sits at every kind of place in the frame),
@@ -2230,6 +2233,167 @@ static int prepare_online(void)
     return 0;
 }
 
+/* M3 step 7d3's engines' search: a validating server - the online fixtures' root its store, client authentication
+ * required and status_request asked (so revocation is judged with no CRL store of its own), its clock at ON_TIME -
+ * whose configuration's search is httpasm_online_verify over an object each run makes with NO_OCSP: as it receives the
+ * client's flight it judges the client's [leaf, CA] (online_pki.h's, under the fixtures' Ed25519 key), both CRLs fetched
+ * and added to the object's store - httpasm_crl_store_add under the online verification's frames, under the engine's
+ * (ha_tls_peer_validate's under the server's message frame): the deepest a configuration's search stacks. The client's
+ * hello and flight are made once (prepare_tls_online); every run replays them from the server's same draws. */
+static httpasm_private_key to_client_key;
+static httpasm_tls13_client_config to_client_config;
+static httpasm_tls13_server_config to_server_config;
+static uint8_t to_client_certificate[2048], to_server_certificate[400];
+static uint8_t to_client_memory[64 * 1024];
+static uint8_t to_server_memory[512 * 1024] __attribute__((aligned(64)));
+static uint8_t to_hello[4096], to_answer[4096], to_copy[4096];
+static size_t to_hello_n, to_answer_n;
+static uint64_t to_server_counter;
+static httpasm_tls13_connection to_server, to_client;
+
+/* to_clock: the validating server's clock, at the online fixtures' time.
+ *   context  unused. Returns ON_TIME in milliseconds. */
+static uint64_t to_clock(void *context)
+{
+    (void)context;
+    return (uint64_t)ON_TIME * 1000;
+}
+
+/* run_tls13_server_online: an object made with NO_OCSP becomes the configuration's verify_context; the server started
+ * where the prepared handshake's did (its counter), the client's hello and flight received (fresh copies: records are
+ * opened in place) - the client's chain judged by httpasm_online_verify, both CRLs fetched and added; result the
+ * flight's octets taken (tls_feed's failure, -2 when a start was refused, -3 when the handshake did not complete, -4
+ * when the chain was not judged valid), the connection wiped and the object destroyed. */
+static void run_tls13_server_online(void)
+{
+    const uint8_t *queued;
+    unsigned kinds = 0;
+    out_n = 0;
+    httpasm_online_options settings;
+    memset(&settings, 0, sizeof settings);
+    settings.fetch.flags = HTTPASM_FETCH_ALLOW_LOOPBACK;
+    settings.fetch.timeout_ms = 2000;
+    settings.fetch.total_ms = 5000;
+    settings.flags = HTTPASM_ONLINE_NO_OCSP;
+    httpasm_online *online = httpasm_online_create(&settings, NULL);
+    if (online == NULL) {
+        result = -2;
+        return;
+    }
+    to_server_config.verify_context = online;   /* (read at each handshake: no init judges the object) */
+    tls_counter = to_server_counter;
+    if (httpasm_tls13_server_init(&to_server, &to_server_config, to_server_memory, to_server_config.memory) != 0) {
+        httpasm_online_destroy(online);
+        result = -2;
+        return;
+    }
+    memcpy(to_copy, to_hello, to_hello_n);
+    result = tls_feed(&to_server, to_copy, to_hello_n, &kinds, 0);
+    if (result > 0) {
+        httpasm_tls13_output_done(&to_server, httpasm_tls13_output(&to_server, &queued));
+        memcpy(to_copy, to_answer, to_answer_n);
+        result = tls_feed(&to_server, to_copy, to_answer_n, &kinds, 0);
+        if (result > 0 && !(kinds & 1u << HTTPASM_TLS_EVENT_CONNECTED))
+            result = -3;
+        else if (result > 0 && httpasm_tls13_peer_verified(&to_server, NULL) != 1)
+            result = -4;
+    }
+    httpasm_tls13_wipe(&to_server);
+    httpasm_online_destroy(online);
+}
+
+/* prepare_tls_online: the configurations (the client's key the fixtures' Ed25519 seed 01 02 ... 20 as PKCS#8, its
+ * chain online_pki.h's [leaf, CA]; the server's tls_key with its certificate), then the handshake once on the main
+ * stack - the client's hello, the server's flight from its counter, the client's flight (Certificate, CertificateVerify,
+ * Finished) - and the measured run's reference: the server must complete with the chain judged valid. Runs after
+ * prepare_tls (tls_key) and prepare_online (the responder, st_pki, st_trust). Returns 0, or 1 with the reason printed. */
+static int prepare_tls_online(void)
+{
+    static const uint8_t prefix[16] = { 0x30, 0x2E, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20 };
+    uint8_t pkcs8[48];
+    memcpy(pkcs8, prefix, sizeof prefix);
+    for (int i = 0; i < 32; i++)
+        pkcs8[16 + i] = (uint8_t)(i + 1);       /* the fixtures' seed: 01 02 ... 20 */
+    const uint8_t *client_chain[2] = { st_pki.leaf, st_pki.ca };
+    size_t client_lengths[2] = { st_pki.leaf_length, st_pki.ca_length };
+    const uint8_t *server_chain[1] = { tls_cert_der };
+    size_t server_lengths[1] = { sizeof tls_cert_der };
+    /* zeroed each time: prepare runs at every tier, and init fills the lists it was not given */
+    memset(&to_client_config, 0, sizeof to_client_config);
+    memset(&to_server_config, 0, sizeof to_server_config);
+    to_client_config.key = &to_client_key;
+    to_client_config.random = tls_draw;
+    to_server_config.key = &tls_key;
+    to_server_config.random = tls_draw;
+    to_server_config.flags = HTTPASM_TLS_CLIENT_AUTH_REQUIRE | HTTPASM_TLS_STATUS_REQUEST;
+    to_server_config.time = to_clock;
+    to_server_config.trust = &st_trust;
+    to_server_config.verify = httpasm_online_verify;
+    to_server_config.verify_room = httpasm_online_work(HTTPASM_TLS_CHAIN_DEFAULT);
+    if (httpasm_private_key_load(&to_client_key, pkcs8, sizeof pkcs8) != HTTPASM_KEY_ED25519
+        || httpasm_tls13_client_config_init(&to_client_config, client_chain, client_lengths, 2, to_client_certificate,
+                                            sizeof to_client_certificate) != 0
+        || to_client_config.memory > sizeof to_client_memory
+        || httpasm_tls13_server_config_init(&to_server_config, server_chain, server_lengths, 1, to_server_certificate,
+                                            sizeof to_server_certificate) != 0
+        || to_server_config.memory > sizeof to_server_memory) {
+        fprintf(stderr, "stack: the online search's client or server configuration was refused (server memory %zu)\n",
+                to_server_config.memory);
+        return 1;
+    }
+    /* the client's hello, then the server's flight from the counter where the client's draws stopped */
+    const uint8_t *queued;
+    unsigned kinds = 0;
+    tls_counter = 0;
+    if (httpasm_tls13_client_init(&to_client, &to_client_config, to_client_memory, to_client_config.memory, NULL) != 0) {
+        fprintf(stderr, "stack: the online search's client refused to start\n");
+        return 1;
+    }
+    to_hello_n = httpasm_tls13_output(&to_client, &queued);
+    if (to_hello_n == 0 || to_hello_n > sizeof to_hello) {
+        fprintf(stderr, "stack: the online search's client hello is %zu octets\n", to_hello_n);
+        httpasm_tls13_wipe(&to_client);
+        return 1;
+    }
+    memcpy(to_hello, queued, to_hello_n);
+    httpasm_tls13_output_done(&to_client, to_hello_n);
+    to_server_counter = tls_counter;
+    /* (no object yet: the hello is answered without a search - the client's chain comes in its flight) */
+    to_server_config.verify_context = NULL;
+    long taken = -2;
+    if (httpasm_tls13_server_init(&to_server, &to_server_config, to_server_memory, to_server_config.memory) == 0) {
+        memcpy(to_copy, to_hello, to_hello_n);
+        taken = tls_feed(&to_server, to_copy, to_hello_n, &kinds, 0);
+        size_t flight_n = httpasm_tls13_output(&to_server, &queued);
+        if (taken > 0 && flight_n > 0 && flight_n <= sizeof to_copy) {
+            memcpy(to_copy, queued, flight_n);
+            httpasm_tls13_output_done(&to_server, flight_n);
+            unsigned client_kinds = 0;
+            taken = tls_feed(&to_client, to_copy, flight_n, &client_kinds, 0);
+            to_answer_n = httpasm_tls13_output(&to_client, &queued);
+            if (taken > 0 && (client_kinds & 1u << HTTPASM_TLS_EVENT_CONNECTED) && to_answer_n > 0 && to_answer_n <= sizeof to_answer)
+                memcpy(to_answer, queued, to_answer_n);
+            else
+                taken = -5;
+        } else if (taken > 0) {
+            taken = -6;
+        }
+        httpasm_tls13_wipe(&to_server);
+    }
+    httpasm_tls13_wipe(&to_client);
+    if (taken <= 0) {
+        fprintf(stderr, "stack: the online search's handshake did not reach the client's flight (%ld)\n", taken);
+        return 1;
+    }
+    /* the reference: the measured run itself, on the main stack */
+    run_tls13_server_online();
+    if (result != (long)to_answer_n) {
+        fprintf(stderr, "stack: the online search's server answered %ld on the client's flight\n", result);
+        return 1;
+    }
+    return 0;
+}
+
 static const stack_call calls[] = {
     { "mlkem512 keypair", run_mk512_keypair }, { "mlkem512 encaps", run_mk512_encaps },
     { "mlkem512 decaps", run_mk512_decaps }, { "mlkem768 keypair", run_mk768_keypair },
@@ -2301,6 +2465,8 @@ static const stack_call calls[] = {
     { "chain_verify_online (7d: both CRLs fetched and added to the cache's store - crl_store_add under it)", run_chain_verify_online },
     { "chain_verify_online, cached (7d: both responses fetched, then taken before the first search - the trust store's query under it)",
       run_chain_verify_online_cached },
+    { "tls13 server: a client's chain judged by httpasm_online_verify (7d3: both CRLs fetched and added under the engine's frames)",
+      run_tls13_server_online },
 };
 
 /* ---- running a call on a stack of our own ---- */
@@ -2701,7 +2867,8 @@ static int prepare(void)
     if (prepare_tls() != 0 || prepare_tls_client() != 0 || prepare_tls_names() != 0   /* (after prepare_tls: they use
                                                                                           the key it loads) */
         || prepare_dc() != 0 || prepare_hpke() != 0 || prepare_ech() != 0 || prepare_cc() != 0 || prepare_path() != 0
-        || prepare_chain() != 0 || prepare_revocation() != 0 || prepare_ocsp() != 0 || prepare_online() != 0)
+        || prepare_chain() != 0 || prepare_revocation() != 0 || prepare_ocsp() != 0 || prepare_online() != 0
+        || prepare_tls_online() != 0)                   /* (after prepare_online: its responder and PKI) */
         return 1;
     return prepare_tls_resume();
 }

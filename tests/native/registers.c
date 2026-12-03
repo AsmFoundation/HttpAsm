@@ -228,6 +228,12 @@ static int online_calls(void)
         check(flags ? "httpasm_chain_verify_online, NO_OCSP (both CRLs fetched)" : "httpasm_chain_verify_online (both responders asked)",
               (const void *)httpasm_chain_verify_online, verify_args, 0);
         check("httpasm_chain_verify_online, from the cache", (const void *)httpasm_chain_verify_online, verify_args, 0);
+        /* (7d3) the engines' search: the same verification through httpasm_online_verify, the object first - a
+         * trampoline that swaps the first two arguments and jumps, so a 0 also says the swap reached the verification
+         * (unswapped, it would take the result for the object) */
+        uint64_t hook_args[9] = { (uint64_t)online, (uint64_t)&result, (uint64_t)&store, (uint64_t)chain, (uint64_t)lengths, 2,
+                                  (uint64_t)&options, (uint64_t)work, room };
+        check("httpasm_online_verify (httpasm_chain_verify_fn's shape), from the cache", (const void *)httpasm_online_verify, hook_args, 0);
         uint64_t issuer_args[9] = { (uint64_t)&result, (uint64_t)online, (uint64_t)&store, (uint64_t)chain, (uint64_t)lengths, 1,
                                     (uint64_t)&plain, (uint64_t)work, room };
         check("httpasm_chain_verify_online, the CA fetched from caIssuers", (const void *)httpasm_chain_verify_online, issuer_args, 0);

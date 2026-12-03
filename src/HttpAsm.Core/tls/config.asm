@@ -157,6 +157,9 @@ CF_SUITES       equ ($ - cf_suites) / 2
     CF_SAME reserved6
     CF_SAME ocsp                                    ; (7c: our staples, either role's - the
     CF_SAME ocsp_lengths                            ; chain's builder reads them)
+    CF_SAME verify                                  ; (7d3: tls/verify.asm calls either role's
+    CF_SAME verify_context                          ; search, and sizes its room)
+    CF_SAME verify_room
     times -(httpasm_tls13_client_config_size != httpasm_tls13_server_config_size) db 0
 
 section .text

@@ -391,6 +391,12 @@ httpasm_tls13_client_init:
     cmp     edi, HTTPASM_CHAIN_MAX
     ja      .done                           ; (eax: -1)
     mov     [rsp + CI_BOUND], rdi
+    ; (7d3) the search's room, held to its bound again (a configuration edited after its init)
+    mov     rsi, [r12 + httpasm_tls13_client_config.verify_room]
+    mov     eax, HTTPASM_TLS_VERIFY_ROOM_MAX
+    cmp     rsi, rax
+    mov     eax, -1
+    ja      .done
     call    ha_tls_verify_room              ; (clobbers rax, rcx, rdx, rdi)
     mov     [rsp + CI_ROOM], rax
     mov     eax, -1

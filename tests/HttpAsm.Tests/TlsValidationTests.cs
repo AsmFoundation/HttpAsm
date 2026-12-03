@@ -823,6 +823,189 @@ public sealed unsafe class TlsValidationTests
         }
     }
 
+    /// <summary>httpasm_chain_verify as a configuration's search (httpasm_chain_verify_fn): the context unused.</summary>
+    /// <param name="context">The configuration's verify_context.</param>
+    /// <param name="result">The result.</param>
+    /// <param name="store">The trust store.</param>
+    /// <param name="certificates">The received list.</param>
+    /// <param name="lengths">Its lengths.</param>
+    /// <param name="count">Its count.</param>
+    /// <param name="options">The options.</param>
+    /// <param name="work">The work room.</param>
+    /// <param name="workSize">Its octets.</param>
+    /// <returns>httpasm_chain_verify's answer.</returns>
+    [UnmanagedCallersOnly]
+    private static int PlainSearch(void* context, ChainResult* result, TrustStore* store, byte** certificates, nuint* lengths, nuint count,
+        PathOptions* options, void* work, nuint workSize) =>
+        Native.ChainVerify(result, store, certificates, lengths, count, options, work, workSize);
+
+    /// <summary>
+    /// (7d3) An SNI callback's configuration searches only within the room the started configuration made: a search's
+    /// verify_room no larger than the started one's (or none: httpasm_chain_work's, within the room the bound keeps) serves
+    /// it - VERIFIED; one asking more than the started configuration made - a larger verify_room, or any when the started
+    /// one had no search - ends the handshake internal_error at the hello.
+    /// </summary>
+    [Fact]
+    public void SwitchesOnlyToASearchItsRoomHolds()
+    {
+        Platform.RequireLinuxX64();
+        using var clock = new TlsClock(World.Now);
+        using var trust = new NativeTrust(World.Root.Der);
+        nuint room = Native.ChainWork(TlsEngine.ChainDefault) + 8192;
+        (nuint Started, nuint To, uint? Alert)[] cases =
+        [
+            (room, room, null), (room, room - 4096, null), (room, 0, null), (room, room + 64, InternalError), (0, 4096, InternalError),
+        ];
+        foreach ((nuint startedRoom, nuint toRoom, uint? alert) in cases)
+        {
+            using TlsServerHarness to = World.Server(World.ServerChain, flags: TlsEngine.ClientAuthRequire, trust: trust, clock: clock,
+                configureMore: c =>
+                {
+                    c->Verify = &PlainSearch;
+                    c->VerifyRoom = toRoom;
+                });
+            Assert.Equal(0, to.ConfigAnswer);
+            using var script = new SniScript { Decide = _ => (0, (nint)to.ConfigPointer) };
+            using TlsServerHarness server = World.Server(World.ServerChain, flags: TlsEngine.ClientAuthRequire, trust: trust, clock: clock,
+                configureMore: c =>
+                {
+                    script.Install(c);
+                    if (startedRoom != 0)
+                    {
+                        c->Verify = &PlainSearch;
+                        c->VerifyRoom = startedRoom;
+                    }
+                });
+            using TlsClientHarness client = World.Client(null, clock, "www.example.com", key: World.ClientLeaf, chain: World.ClientChain);
+            TlsPump.Seen seen = TlsPump.Run(client, server);
+            Assert.True(seen.ServerAlert == alert, $"started {startedRoom}, to {toRoom}: alert {seen.ServerAlert}");
+            Assert.Equal(alert is null ? TlsEngine.EventVerified : null, seen.ServerConnected);
+        }
+    }
+
+    /// <summary>What <see cref="ForgingSearch"/> answers: the verify_context it is given points at one.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Forged
+    {
+        /// <summary>The search's answer.</summary>
+        public int Answer;
+
+        /// <summary>result->path.error it writes.</summary>
+        public int Error;
+    }
+
+    /// <summary>
+    /// A search of the caller's that judges nothing (httpasm_chain_verify_fn's shape): it fills its whole work room with 0xA5 -
+    /// nothing httpasm_chain_verify would leave there (its slots, the end entity's extensions) remains for the engine to find:
+    /// an engine that read the room would follow a pointer of 0xA5s and fault - writes a result of its context's verdict (the
+    /// end entity's index, no anchor, no path, path.ocsp -2: no status judged) and answers its context's answer.
+    /// </summary>
+    /// <param name="context">A <see cref="Forged"/>.</param>
+    /// <param name="result">The result.</param>
+    /// <param name="store">The trust store (unused).</param>
+    /// <param name="certificates">The received list (unused).</param>
+    /// <param name="lengths">Its lengths (unused).</param>
+    /// <param name="count">Its count (unused).</param>
+    /// <param name="options">The options (unused).</param>
+    /// <param name="work">The work room, filled.</param>
+    /// <param name="workSize">Its octets.</param>
+    /// <returns>The context's answer.</returns>
+    [UnmanagedCallersOnly]
+    private static int ForgingSearch(void* context, ChainResult* result, TrustStore* store, byte** certificates, nuint* lengths, nuint count,
+        PathOptions* options, void* work, nuint workSize)
+    {
+        var forged = (Forged*)context;
+        NativeMemory.Fill(work, workSize, 0xA5);
+        *result = default;
+        result->Path.Error = forged->Error;
+        result->Path.Ocsp = -2;
+        return forged->Answer;
+    }
+
+    /// <summary>
+    /// (7d3) After a configuration's search the engine trusts its answer and result alone, never its work room: a search that
+    /// answers 0 over a room it filled with 0xA5 leaves the end entity's keyUsage to the engine's own reading - a client's (read
+    /// for its name before the search) and a server's (read after it): VERIFIED for leaves that may sign,
+    /// unsupported_certificate for a keyUsage without digitalSignature, bad_certificate for a client leaf whose extensions do
+    /// not read; any other answer (-2, 5) and a -1 whose error is NONE (0), past the alert table (24) or negative ends the
+    /// handshake internal_error - a search's own failure is never a verdict; a -1 with UNTRUSTED is unknown_ca, as
+    /// httpasm_chain_verify's.
+    /// </summary>
+    [Fact]
+    public void JudgesTheEndEntityItselfAfterACallersSearch()
+    {
+        Platform.RequireLinuxX64();
+        using var clock = new TlsClock(World.Now);
+        using var trust = new NativeTrust(World.Root.Der);
+        var keyAgreement = Pki.KeyUsage(System.Security.Cryptography.X509Certificates.X509KeyUsageFlags.KeyAgreement);
+        using Cert agreeing = World.Ca.IssueLeaf("CN=leaf", World.Names, Pki.ExtendedKeyUsage(ValidationPki.ServerAuth), keyAgreement);
+        using Cert agreeingClient = World.Ca.IssueLeaf("CN=client", Pki.ExtendedKeyUsage(ValidationPki.ClientAuth), keyAgreement);
+        // a subjectAltName whose GeneralName is a primitive [0]: the certificate reads (ha_tls_peer_leaf passes it), its
+        // extensions do not
+        using Cert unreadClient = World.Ca.IssueLeaf("CN=client",
+            new System.Security.Cryptography.X509Certificates.X509Extension(new Oid("2.5.29.17"), [0x30, 0x05, 0x80, 0x03, 0x61, 0x62, 0x63], false),
+            Pki.ExtendedKeyUsage(ValidationPki.ClientAuth));
+        var forged = (Forged*)NativeMemory.AllocZeroed((nuint)sizeof(Forged));
+        try
+        {
+            // the client's side: the server's chain, judged by the forging search
+            (string What, Cert? Leaf, int Answer, int Error, uint? Alert)[] clientCases =
+            [
+                ("0", null, 0, 0, null),
+                ("0 over a keyUsage without digitalSignature", agreeing, 0, 0, UnsupportedCertificate),
+                ("-2", null, -2, 0, InternalError),
+                ("5", null, 5, 0, InternalError),
+                ("-1 without an error", null, -1, 0, InternalError),
+                ("-1 past the alert table", null, -1, 24, InternalError),
+                ("-1 with a negative error", null, -1, -5, InternalError),
+                ("-1 UNTRUSTED", null, -1, 20, UnknownCa),
+            ];
+            foreach ((string what, Cert? leaf, int answer, int error, uint? alert) in clientCases)
+            {
+                *forged = new Forged { Answer = answer, Error = error };
+                using TlsServerHarness server = World.Server(leaf is null ? World.ServerChain : [leaf.Der, World.Ca.Der], leaf);
+                using TlsClientHarness client = World.Client(trust, clock, "www.example.com", configureMore: c =>
+                {
+                    c->Verify = &ForgingSearch;
+                    c->VerifyContext = forged;
+                });
+                Assert.True(client.InitAnswer == 0, $"{what}: client_init {client.InitAnswer}");
+                TlsPump.Seen seen = TlsPump.Run(client, server);
+                Assert.True(seen.ClientConnected == (alert is null ? (uint?)TlsEngine.EventVerified : null) && seen.ClientAlert == alert,
+                    $"{what}: client {seen.ClientConnected} / alert {seen.ClientAlert}");
+                Assert.Equal(alert is null ? 1 : 0, client.Verified().Answer);
+            }
+
+            // the server's side: a client's chain, judged by the forging search answering 0
+            (string What, Cert Leaf, uint? Alert)[] serverCases =
+            [
+                ("a client leaf that may sign", World.ClientLeaf, null),
+                ("a keyUsage without digitalSignature", agreeingClient, UnsupportedCertificate),
+                ("extensions that do not read", unreadClient, BadCertificate),
+            ];
+            foreach ((string what, Cert leaf, uint? alert) in serverCases)
+            {
+                *forged = new Forged { Answer = 0 };
+                using TlsServerHarness server = World.Server(World.ServerChain, flags: TlsEngine.ClientAuthRequire, trust: trust, clock: clock,
+                    configureMore: c =>
+                    {
+                        c->Verify = &ForgingSearch;
+                        c->VerifyContext = forged;
+                    });
+                Assert.True(server.ConfigAnswer == 0, $"{what}: init {server.ConfigAnswer}");
+                using TlsClientHarness client = World.Client(null, clock, "www.example.com", key: leaf, chain: [leaf.Der, World.Ca.Der]);
+                TlsPump.Seen seen = TlsPump.Run(client, server);
+                Assert.True(seen.ServerConnected == (alert is null ? (uint?)TlsEngine.EventVerified : null) && seen.ServerAlert == alert,
+                    $"{what}: server {seen.ServerConnected} / alert {seen.ServerAlert}");
+                Assert.Equal(alert is null ? 1 : 0, server.Verified().Answer);
+            }
+        }
+        finally
+        {
+            NativeMemory.Free(forged);
+        }
+    }
+
     /// <summary>
     /// The HTTP client over TLS (httpasm_client_connect_tls) validates as the engine does, its
     /// options naming the reference: a configuration with a store connects to our HTTPS server for

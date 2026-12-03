@@ -3285,6 +3285,26 @@ int httpasm_chain_verify(httpasm_chain_result *result, const httpasm_trust_store
                          const uint8_t *const *certificates, const size_t *lengths, size_t count,
                          const httpasm_path_options *options, void *work, size_t work_size);
 
+/* (7d3) A search in httpasm_chain_verify's place: its contract exactly - the same arguments, the
+ * same answers (0, -1 with result->path saying why, -2 refused), the result's pointers into work -
+ * with a context first. A TLS configuration's verify (both roles) is one: the engine calls it
+ * where it would call httpasm_chain_verify, giving it the configuration's verify_room of work room
+ * (or httpasm_chain_work's when larger). httpasm_online_verify (outer library) is the library's
+ * own, over an online object. What the engine relies on: the answer and *result alone - after a 0
+ * it reads the end entity's extensions itself, never the room, so a search need not be
+ * httpasm_chain_verify underneath; result->path.ocsp indexes options->revocation->ocsp as given
+ * (the peer's staples, the end entity's first), a response the search adds of its own going after
+ * them - Footgun: an end entity's staple outranked by such a response is no longer the one whose
+ * word its status took, and the handshake ends bad_certificate_status_response (RFC 6066 8, 7c);
+ * any answer but 0 and -1, or a -1 whose path.error is NONE or none the alert table knows, ends
+ * the handshake internal_error; result's order and anchor must hold while the connection lives
+ * (httpasm_tls13_peer_verified hands them out). */
+typedef int (*httpasm_chain_verify_fn)(void *context, httpasm_chain_result *result,
+                                       const httpasm_trust_store *store,
+                                       const uint8_t *const *certificates, const size_t *lengths,
+                                       size_t count, const httpasm_path_options *options,
+                                       void *work, size_t work_size);
+
 /* ------------------------------------------------------------------------------------------
  * Service identity (M3 step 6e, RFC 9525): whether an end entity's certificate names the service
  * a client meant to reach. The reference identity is the client's own, built from what it was
@@ -4297,7 +4317,7 @@ typedef struct httpasm_tls_delegation {
 int64_t httpasm_tls_delegated_credential_make(uint8_t *out, size_t capacity,
                                               const httpasm_tls_delegation *delegation);
 
-/* A server's settings (440 octets), shared by its connections and read-only while they run. The
+/* A server's settings (464 octets), shared by its connections and read-only while they run. The
  * caller sets the "in" fields, then httpasm_tls13_server_config_init sets the rest. Resumption
  * (4e): with ticket_keys (or a ticket store) and a clock, tickets go out after every handshake
  * of a client that offered psk_dhe_ke, and the PSKs they carry are taken back (psk_dhe_ke only:
@@ -4441,9 +4461,19 @@ typedef struct httpasm_tls13_server_config {
     const size_t *ocsp_lengths;         /* in: their octets (1 to HTTPASM_TLS_STAPLE_MAX; 0 for a
                                            NULL entry); NULL with ocsp NULL (init's -1 for one
                                            without the other) */
+    /* (7d3) the validation's own search: "The engines' validation" below */
+    httpasm_chain_verify_fn verify;     /* in: called in httpasm_chain_verify's place, or NULL:
+                                           httpasm_chain_verify. Needs the trust store (init's -1
+                                           otherwise) */
+    void *verify_context;               /* in: its first argument (NULL without verify) */
+    size_t verify_room;                 /* in: the octets its work room needs for chain_max
+                                           certificates, or 0: httpasm_chain_work's (the online
+                                           verification's: httpasm_online_work(chain_max)); the
+                                           connection's memory counts the larger. At most
+                                           HTTPASM_TLS_VERIFY_ROOM_MAX (init's -1); 0 without verify */
 } httpasm_tls13_server_config;
 
-/* A client's settings (440 octets), shared by its connections and read-only while they run;
+/* A client's settings (464 octets), shared by its connections and read-only while they run;
  * the server configuration's layout for every field both have. The caller sets the "in" fields,
  * then httpasm_tls13_client_config_init sets the rest. What a client offers: TLS 1.3 alone (TLS
  * 1.2 is M3's), the suites and groups in this order, key shares for the first share_count
@@ -4538,6 +4568,9 @@ typedef struct httpasm_tls13_client_config {
                                            (RFC 9846 4.5.1.1-3), as the server configuration's;
                                            NULL without a key and chain (init's -1 otherwise) */
     const size_t *ocsp_lengths;         /* in: their octets, as the server configuration's */
+    httpasm_chain_verify_fn verify;     /* in (7d3): as the server configuration's */
+    void *verify_context;               /* in: its first argument */
+    size_t verify_room;                 /* in: as the server configuration's */
 } httpasm_tls13_client_config;
 
 /* What one client connection offers beyond its configuration (80 octets; 4f, 6f),
@@ -4913,8 +4946,30 @@ int httpasm_tls13_peer_certificates(const httpasm_tls13_connection *c, const uin
  * peer's chain was validated.
  * The room: a connection validates in its own memory - with a store, the configuration's memory
  * grows by 360 + 32 chain_max + httpasm_chain_work(chain_max) octets rounded up to 64 (101,632
- * at HTTPASM_TLS_CHAIN_DEFAULT; 146,176 at HTTPASM_CHAIN_MAX): nothing is allocated, and no
- * validation can fail for want of memory. The time is the clock's, in seconds.
+ * at HTTPASM_TLS_CHAIN_DEFAULT; 146,176 at HTTPASM_CHAIN_MAX) - verify_room in place of
+ * httpasm_chain_work(chain_max) when that is larger: nothing is allocated, and no validation can
+ * fail for want of memory. The time is the clock's, in seconds.
+ * The search (7d3): a configuration's verify, when set, searches in httpasm_chain_verify's place -
+ * the same arguments (the trust store, the received list and its staples, the options: the
+ * clock's time, the role's purpose, the flags, the policies, the revocation block) with
+ * verify_context first, and the work room it asked for (verify_room). httpasm_online_verify with an
+ * online object (and verify_room httpasm_online_work(chain_max)) has the engine fetch what its
+ * verdict lacks: the peer's chain's OCSP responses, CRLs and missing issuers - the end entity's
+ * own staple, when the peer sent one, keeping its word over the cache's newer response for it
+ * (RFC 6066 8's check stays the staple's: httpasm_chain_verify_online). Its answer is judged as
+ * httpasm_chain_verify's - any but 0 and -1 (a -2 among them), or a -1 without an error this
+ * section's table knows, is internal_error - and after its 0 the engine reads the end entity's
+ * keyUsage itself: nothing in the search's room is read. Footgun: it runs inside
+ * httpasm_tls13_receive - a search that fetches blocks the connection's caller for the network's
+ * time (an event loop's online object is HTTPASM_ONLINE_CACHED, its cache filled elsewhere: by a
+ * thread of its own verifying the same chains) - and on the caller's stack, under the engine's
+ * frames: a server receiving a client's flight whose chain httpasm_online_verify judges, both CRLs
+ * fetched and added, measured 24,544 octets (tests/native/stack); about 31 KiB with a long issuer
+ * name's canonical form in the trust store's query. Footgun: a search may add certificates
+ * to the list (the online verification's caIssuers): httpasm_tls13_peer_verified's order then
+ * names indices past the peer's count - certificates the hook found, in its work room (the
+ * connection's), not in httpasm_tls13_peer_certificates' list. A configuration the SNI callback
+ * switches to (4f) must not ask more verify_room than the started one's.
  * Footgun: a store validates whatever it holds - the system's bundle trusts every public CA for
  * every name; a client talking to its own servers trusts its own anchors alone. The store, its
  * anchors and the policies must stay as they are while connections run.
@@ -4929,6 +4984,10 @@ int httpasm_tls13_peer_certificates(const httpasm_tls13_connection *c, const uin
 /* chain_max's default: the certificates a peer's certificate_list may hold to be validated
  * (servers send 2 to 5; BetterTLS's path building cases send up to 36: HTTPASM_CHAIN_MAX). */
 #define HTTPASM_TLS_CHAIN_DEFAULT 16
+
+/* (7d3) verify_room's most: 16 MiB (the online verification's for 64 certificates is about 260 KiB;
+ * the bound keeps every connection's memory sum far from a carry). */
+#define HTTPASM_TLS_VERIFY_ROOM_MAX (1u << 24)
 
 /* Whether the engine validated the peer's chain (6f): 0 when it has not (no trust store, a
  * client that declined, no Certificate yet, a validation that failed); 1 when this connection's
@@ -5973,7 +6032,10 @@ size_t httpasm_online_work(size_t count);
  * certificate in the list when that one's subject is its issuer name, octet for octet, and the
  * trust store's anchors of that name - join the responses judged: a verification whose answers the
  * cache holds searches once (a list in another order costs a search more a certificate whose
- * issuer is not next to it). options->revocation is taken as
+ * issuer is not next to it). (7d3) The end entity is left out of that when options->revocation
+ * gives responses: they speak for it (a TLS peer's staple), and the cache's newer response would
+ * take its word - the cache's joins only when they leave its status undetermined, so path.ocsp
+ * names the caller's response whenever one decided. options->revocation is taken as
  * httpasm_chain_verify takes it - its CRLs, flags and responses (a stapled one) - with the cache's
  * CRLs (as its more_crls, which must be NULL) and responses beside them; under
  * HTTPASM_REVOCATION_SOFT the searches judge hard - so an undetermined status is still fetched for -
@@ -6000,6 +6062,15 @@ int httpasm_chain_verify_online(httpasm_chain_result *result, httpasm_online *on
                                 const httpasm_trust_store *store, const uint8_t *const *certificates,
                                 const size_t *lengths, size_t count,
                                 const httpasm_path_options *options, void *work, size_t work_size);
+
+/* httpasm_chain_verify_online in httpasm_chain_verify_fn's shape (7d3): a TLS configuration's
+ * verify - verify_context the online object, verify_room httpasm_online_work(chain_max) - so the
+ * engine fetches what its verdict on the peer's chain lacks. online first, the rest as
+ * httpasm_chain_verify_online takes them; its answers. */
+int httpasm_online_verify(void *online, httpasm_chain_result *result,
+                          const httpasm_trust_store *store, const uint8_t *const *certificates,
+                          const size_t *lengths, size_t count, const httpasm_path_options *options,
+                          void *work, size_t work_size);
 
 #ifdef __cplusplus
 }

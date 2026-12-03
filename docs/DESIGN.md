@@ -5007,8 +5007,9 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
           configurations end 40 octets sooner (benchmarks/README.md).
       - **7d: fetching** (first part done 2026-12-03: the transport; the second part's first
         half - two CRL stores, the path a verdict concerns, certs-only CMS - done 2026-12-03; its
-        second half - the cache and the online verification - done 2026-12-03; the engines' hook
-        follows). What certificates name, fetched by the library
+        second half - the cache and the online verification - done 2026-12-03; the engines' search
+        - 7d3a - done 2026-12-03; a server's staple from the online object - 7d3b - follows). What
+        certificates name, fetched by the library
         itself - a CRL distribution point's CRL, an AIA's OCSP responder and caIssuers - under a
         policy for what may be reached and bounds on what it costs.
         - **CRL files** (trust.asm, `httpasm_crl_store_load` / `_free`): the trust store loader's
@@ -5397,6 +5398,76 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
             faster at the best tier and at v1 in every process - 373.6 us to 186.3 us, the pair
             given costing 183.6: about 3 us of lookups where two searches were; the CRL rows and
             the given ones no different (0.997x to 1.006x).
+        - **The engines' search** (7d3a, done 2026-12-03): a TLS configuration's `verify` - an
+          `httpasm_chain_verify_fn`, httpasm_chain_verify's contract with a context first - with
+          `verify_context` and `verify_room` (both roles, beside the validation fields: config.asm
+          asserts their offsets agree; 464 octets each now). The engine calls it where it would
+          call httpasm_chain_verify, in a room sized by the larger of httpasm_chain_work(chain_max)
+          and verify_room - counted in the connection's memory at init (360 + 32 chain_max + that,
+          rounded up to 64), nothing allocated per handshake. `httpasm_online_verify` (outer
+          library) is httpasm_chain_verify_online in that shape - two instructions: the first two
+          arguments swapped, a jump - so `verify = httpasm_online_verify`, an online object as the
+          context and `httpasm_online_work(chain_max)` as the room make a client, or a server
+          judging client certificates, fetch what its verdict on the peer's chain lacks: OCSP
+          responses, CRLs, a missing issuer.
+          - **Decisions**: init refuses a context or a room without a verify, a room past
+            HTTPASM_TLS_VERIFY_ROOM_MAX (16 MiB: the memory's sums stay far from a carry) and a
+            verify without a trust store; client_init and server_init refuse a room edited past its
+            most after init (a sum that would wrap); a configuration the SNI callback switches to
+            (4f) may search only within the room the started one made (its verify_room no larger,
+            or none); the engine trusts the search's answer and result alone - any answer but 0 and
+            -1, or a -1 whose error the alert table does not know (NONE included), is
+            internal_error, and after a 0 the end entity's extensions are the engine's own reading
+            (a client's, read for its name before the search; a server's, read then), never the
+            search's room; the search runs inside httpasm_tls13_receive, on its caller's thread and
+            stack - a fetching one blocks for the network's time (an event loop's object is
+            HTTPASM_ONLINE_CACHED, its cache filled by a thread of its own): the header's footguns.
+          - **The staple keeps its word**: with the peer's staples (HTTPASM_TLS_STATUS_REQUEST),
+            the end entity's own staple must be the response whose word its status took (7c: RFC
+            6066 8's "satisfactory", path.ocsp 0). The online verification puts the caller's
+            responses first and its own after them, but its speculation (the cache's answers before
+            the first search) took the end entity's cached response too - and a newer one outranks
+            a current staple (the newest authentic word wins), so a valid handshake ended
+            bad_certificate_status_response. Now the end entity is left to the caller's responses
+            when it gave any: the cache's joins only when they leave its status undetermined - a
+            stale staple is then still unsatisfactory, as it is without a search of the
+            configuration's.
+          - **Found on the way** (a review of the step before its gates): the engine read the end
+            entity's extensions out of the search's room (ha_chain_leaf: httpasm_chain_verify's
+            slot layout), which httpasm_chain_verify_fn never promised - a search that judged
+            another way would have handed the engine a pointer of whatever its room held (the
+            mutant that reads the room again crashes the test host under a search that fills it
+            with 0xA5); and the staple above.
+          - **Proof**: OnlineTests (the TLS cases, handshakes in memory over the loopback PKI: a
+            client fetching what a server's chain lacks, a second connection taking both answers
+            from the cache in one search; certificate_revoked, and every responder down -
+            certificate_unknown hard, VERIFIED soft; a server judging a client's chain; a server
+            sending its leaf alone, the CA fetched by caIssuers and the path naming index 1; the
+            fields as init and the connections' inits judge them and the memory they count; what
+            the engine hands a search of the caller's; the staple's word over the cache's newer
+            response and a stale staple still unsatisfactory - in a handshake and directly),
+            TlsValidationTests (an SNI switch only to a search its room holds; a forging search
+            that fills its room with 0xA5 and answers anything: keyUsage by the engine's own
+            reading on both sides, bad_certificate for a client leaf whose extensions do not read,
+            internal_error for each answer it has no business giving, unknown_ca for its
+            UNTRUSTED); the natives - registers (httpasm_online_verify from the cache: every
+            callee-saved register kept, the swap reaching the verification), stack (a server
+            judging a client's chain through httpasm_online_verify, both CRLs fetched and added
+            under the engine's frames: 24,544 octets at best - the header's figure); mutation
+            testing (18, all caught: 13 for the hook - 4 of them survivors of the first round,
+            each with its test now: the room counted in the memory, a verify alone without a
+            store, a room edited past its most after init on each side - and 5 for the two
+            fixes); the coverage gate (passed on its first run: 8,118 of 8,159 blocks and 20,288 of
+            20,716 edges, each of the 469 unrun markers listed - tls/verify.asm 49 of 49 blocks and
+            125 of 128 edges, its three unrun listed: two certificate reads ha_tls_peer_leaf made
+            first, a client's room always holding a reference; the two entries a search made
+            reachable - an answer of -2, an error past the table - removed); the online fuzzer (400,000
+            inputs, no finding); the full suite (3,717 tests at v1, v2 and v3 on epoll and at v3 on
+            io_uring, all passing).
+          - **Benchmarks**: `bench.sh ab aa1289d0` (three processes): the handshakes over the ECDSA
+            chain - as received, validated, validated and stapled - and the online verification's
+            rows (its CRLs, its responses in the cache) no different at the best tier or at v1
+            (0.991x to 1.005x): a configuration without a search costs what it cost.
    8. **Certificate Transparency.** SCTs from the certificate, the TLS extension and OCSP
       (RFC 6962; RFC 9162's version 2 read), their signatures checked against a supplied log
       list, and a policy (how many, from which logs, by the certificate's lifetime).

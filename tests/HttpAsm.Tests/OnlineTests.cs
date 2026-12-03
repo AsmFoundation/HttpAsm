@@ -1103,7 +1103,10 @@ public sealed unsafe class OnlineTests
 
     /// <summary>
     /// A stapled response is judged first: the leaf's own response given with the chain, its responder is never asked
-    /// (the CA's is), and path.ocsp names the stapled one (index 0).
+    /// (the CA's is), and path.ocsp names the stapled one (index 0). (7d3) The cache's newer response for the leaf - a
+    /// verification without the staple fetched it (thisUpdate 2026-05-01, the staple's 2026-01-01) - does not take the
+    /// staple's word: the end entity is left out of the speculation when responses are given, so the next verification
+    /// with the staple searches once (the CA's response the cache's) and path.ocsp names the staple again.
     /// </summary>
     [Fact]
     public void JudgesTheStapledResponseFirst()
@@ -1111,9 +1114,19 @@ public sealed unsafe class OnlineTests
         Platform.RequireLinuxX64();
         using var p = new OnlinePki();
         using var online = new Online();
-        Answer answer = Verify(online, p, [p.Leaf.Der, p.Ca.Der], stapled: [Response(p.Ca, Single(p.Leaf, p.Ca))]);
+        byte[] staple = Response(p.Ca, Single(p.Leaf, p.Ca));
+        Answer answer = Verify(online, p, [p.Leaf.Der, p.Ca.Der], stapled: [staple]);
         Assert.True(answer is { Status: 0, Ocsp: 0 }, answer.ToString());
         Assert.Equal((0, 1), (p.Hits("/ocsp/leaf"), p.Hits("/ocsp/ca")));
+
+        var newer = new DateTimeOffset(2026, 5, 1, 0, 0, 0, TimeSpan.Zero);
+        p.Serve("/ocsp/leaf", OcspFactory.Make(Shape(p.Ca, Single(p.Leaf, p.Ca) with { ThisUpdate = newer }) with { ProducedAt = newer }));
+        Answer fetched = Verify(online, p, [p.Leaf.Der, p.Ca.Der]);
+        Assert.True(fetched is { Status: 0, Ocsp: 1 }, fetched.ToString());     // the leaf's fetched response, after the CA's
+        ulong before = online.Stats.Searches;
+        Answer again = Verify(online, p, [p.Leaf.Der, p.Ca.Der], stapled: [staple]);
+        Assert.True(again is { Status: 0, Ocsp: 0 }, again.ToString());
+        Assert.Equal((1ul, 1, 1), (online.Stats.Searches - before, p.Hits("/ocsp/leaf"), p.Hits("/ocsp/ca")));
     }
 
     /// <summary>
@@ -1270,13 +1283,16 @@ public sealed unsafe class OnlineTests
             Assert.Equal((0, 0, 1, 1), (p.Hits("/ocsp/leaf"), p.Hits("/ocsp/ca"), p.Hits("/ca.crl"), p.Hits("/root.crl")));
         }
 
-        // the chain's responses in the cache (a first verification asked for them), then 64 stapled ones again - the
-        // room found full at the leaf's next certificate, and at the CA's anchor when the CA comes alone
+        // the chain's responses in the cache (a first verification asked for them), then 64 stapled ones again - the end
+        // entity left to the stapled ones (7d3), the room found full at the CA's anchor, at the CA's next certificate when
+        // the root's own follows it, and never asked when the CA comes alone (the end entity then: nothing speculated)
         using (var online = new Online(NoCrls))
         {
             Assert.Equal(0, Verify(online, p, [p.Leaf.Der, p.Ca.Der]).Status);
             Answer full = Verify(online, p, [p.Leaf.Der, p.Ca.Der], stapled: [.. Enumerable.Repeat(unrelated, 64)]);
             Assert.True(full is { Status: -1, Error: Unknown, Index: 1 }, full.ToString());   // NO_CRLS: nothing decides
+            Answer rooted = Verify(online, p, [p.Leaf.Der, p.Ca.Der, p.Root.Der], stapled: [.. Enumerable.Repeat(unrelated, 64)]);
+            Assert.True(rooted is { Status: -1, Error: Unknown, Index: 1 }, rooted.ToString());
             Answer alone = Verify(online, p, [p.Ca.Der], stapled: [.. Enumerable.Repeat(unrelated, 64)]);
             Assert.True(alone is { Status: -1, Error: Unknown, Index: 0 }, alone.ToString());
         }
@@ -1759,6 +1775,386 @@ public sealed unsafe class OnlineTests
         Answer after = Verify(online, p, [p.Leaf.Der, p.Ca.Der], flags: EndEntity, time: Pki.Now + 2 * 86400);
         Assert.True(after is { Status: 0 }, after.ToString());
         Assert.Equal(2, p.Hits("/ca.crl"));                             // the CA's CRL stayed through the rebuild
+    }
+
+    // ---- the engines' search (M3 step 7d3): a TLS configuration's verify -------------------------------------------
+
+    /// <summary>certificate_revoked (RFC 9846 6.2).</summary>
+    private const uint CertificateRevoked = 44;
+
+    /// <summary>certificate_unknown.</summary>
+    private const uint CertificateUnknown = 46;
+
+    /// <summary>internal_error.</summary>
+    private const uint InternalError = 80;
+
+    /// <summary>The engine's search type: httpasm_chain_verify_fn.</summary>
+    private static delegate* unmanaged<void*, ChainResult*, TrustStore*, byte**, nuint*, nuint, PathOptions*, void*, nuint, int> OnlineVerify =>
+        (delegate* unmanaged<void*, ChainResult*, TrustStore*, byte**, nuint*, nuint, PathOptions*, void*, nuint, int>)NativeLibrary.GetExport(
+            NativeLibrary.Load("httpasm", typeof(Native).Assembly, null), "httpasm_online_verify");
+
+    /// <summary>A PKI whose leaf serves www.example.com (its subjectAltName, serverAuth) and names the responder.</summary>
+    /// <returns>The PKI.</returns>
+    private static OnlinePki ServingPki() => new(q => [Pki.SubjectAltName(Gn.Dns("www.example.com")), Pki.ExtendedKeyUsage("1.3.6.1.5.5.7.3.1"),
+        AuthorityInfoAccess([q.Url("/ocsp/leaf")], [q.Url("/ca.cer")]), DistributionPoints(new Point([Gn.Uri(q.Url("/ca.crl"))]))]);
+
+    /// <summary>A server of the engine sending the PKI's chain (or the leaf alone), signing with the leaf's key.</summary>
+    /// <param name="p">The PKI.</param>
+    /// <param name="leafAlone">Sends [leaf] alone (its issuer for the client's search to find).</param>
+    /// <returns>The server.</returns>
+    private static TlsServerHarness Serving(OnlinePki p, bool leafAlone = false) =>
+        new(p.Leaf.Key.ExportPkcs8PrivateKey(), leafAlone ? [p.Leaf.Der] : [p.Leaf.Der, p.Ca.Der]);
+
+    /// <summary>A validating client for www.example.com whose search is the online object's (verify = httpasm_online_verify,
+    /// verify_room = httpasm_online_work(chain_max)), asking for staples so revocation is judged (none come: the server staples
+    /// nothing) under the flags given.</summary>
+    /// <param name="online">The object.</param>
+    /// <param name="trust">The store.</param>
+    /// <param name="clock">The clock.</param>
+    /// <param name="revocation">The revocation flags (0: every certificate, hard).</param>
+    /// <param name="room">The verify_room instead of httpasm_online_work(16).</param>
+    /// <returns>The client.</returns>
+    private static TlsClientHarness OnlineClient(Online online, NativeTrust trust, TlsClock clock, uint revocation = 0, nuint? room = null) =>
+        new(serverName: "www.example.com", flags: TlsEngine.StatusRequest, configure: c =>
+        {
+            c->Time = &TlsClock.Read;
+            c->TimeContext = clock.Cell;
+            c->Trust = trust.Store;
+            c->Revocation = revocation;
+            c->Verify = OnlineVerify;
+            c->VerifyContext = (void*)online.Handle;
+            c->VerifyRoom = room ?? Native.OnlineWork(16);
+        });
+
+    /// <summary>
+    /// A client whose configuration's search is the online verification validates a server that staples nothing: each
+    /// certificate's responder asked (the CA's, the leaf's) and the handshake VERIFIED; a second connection's search takes
+    /// both from the cache before its first search (one search, nothing fetched).
+    /// </summary>
+    [Fact]
+    public void FetchesWhatTheHandshakesVerdictLacks()
+    {
+        Platform.RequireLinuxX64();
+        using var p = ServingPki();
+        using var clock = new TlsClock((ulong)Pki.Now * 1000);
+        using var trust = new NativeTrust(p.Root.Der);
+        using var online = new Online(NoCrls);
+        for (int i = 0; i < 2; i++)
+        {
+            using TlsServerHarness server = Serving(p);
+            using TlsClientHarness client = OnlineClient(online, trust, clock);
+            Assert.Equal(0, client.InitAnswer);
+            TlsPump.Seen seen = TlsPump.Run(client, server);
+            Assert.True(seen.ClientConnected == TlsEngine.EventVerified, $"connection {i}: client {seen.ClientConnected} / alert {seen.ClientAlert}");
+            Assert.Equal(1, client.Verified().Answer);
+        }
+
+        Assert.Equal((1, 1), (p.Hits("/ocsp/leaf"), p.Hits("/ocsp/ca")));
+        Assert.Equal((2ul, 4ul), (online.Stats.Fetches, online.Stats.Searches));
+    }
+
+    /// <summary>
+    /// The search's verdicts are the handshake's alerts as httpasm_chain_verify's are: the leaf's responder stating it revoked
+    /// ends the handshake certificate_revoked; every responder down (500) leaves the statuses undetermined -
+    /// certificate_unknown under hard revocation, VERIFIED under soft.
+    /// </summary>
+    [Fact]
+    public void EndsTheHandshakeAsTheSearchJudges()
+    {
+        Platform.RequireLinuxX64();
+        using var clock = new TlsClock((ulong)Pki.Now * 1000);
+        using (var p = ServingPki())
+        {
+            p.Serve("/ocsp/leaf", Response(p.Ca, Single(p.Leaf, p.Ca, StatusRevoked, 1)));
+            using var trust = new NativeTrust(p.Root.Der);
+            using var online = new Online(NoCrls);
+            using TlsServerHarness server = Serving(p);
+            using TlsClientHarness client = OnlineClient(online, trust, clock);
+            TlsPump.Seen seen = TlsPump.Run(client, server);
+            Assert.True(seen.ClientConnected is null && seen.ClientAlert == CertificateRevoked && seen.ServerAlert == CertificateRevoked,
+                $"client {seen.ClientConnected} / alert {seen.ClientAlert}, server saw {seen.ServerAlert}");
+        }
+
+        using (var p = ServingPki())
+        {
+            p.Fail("/ocsp/");
+            using var trust = new NativeTrust(p.Root.Der);
+            foreach ((uint revocation, uint alert) in new[] { (0u, CertificateUnknown), (Soft, 0u) })
+            {
+                using var online = new Online(NoCrls);
+                using TlsServerHarness server = Serving(p);
+                using TlsClientHarness client = OnlineClient(online, trust, clock, revocation);
+                TlsPump.Seen seen = TlsPump.Run(client, server);
+                if (alert == 0)
+                {
+                    Assert.True(seen.ClientConnected == TlsEngine.EventVerified, $"soft: client {seen.ClientConnected} / alert {seen.ClientAlert}");
+                }
+                else
+                {
+                    Assert.True(seen.ClientConnected is null && seen.ClientAlert == alert, $"hard: client {seen.ClientConnected} / alert {seen.ClientAlert}");
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// A server's configuration searches the same way (both roles' fields): requiring a client certificate and asking for
+    /// staples (none come), its search fetches the client's chain's statuses - the CA's and the client leaf's responders
+    /// asked - and the handshake is VERIFIED on the server's side.
+    /// </summary>
+    [Fact]
+    public void FetchesWhatAClientsChainLacks()
+    {
+        Platform.RequireLinuxX64();
+        using var p = ServingPki();
+        using Cert clientLeaf = p.Ca.IssueLeaf("CN=Online Client", Pki.ExtendedKeyUsage("1.3.6.1.5.5.7.3.2"),
+            AuthorityInfoAccess([p.Url("/ocsp/client")], [p.Url("/ca.cer")]));
+        p.Serve("/ocsp/client", Response(p.Ca, Single(clientLeaf, p.Ca)));
+        using var clock = new TlsClock((ulong)Pki.Now * 1000);
+        using var trust = new NativeTrust(p.Root.Der);
+        using var online = new Online(NoCrls);
+        using TlsServerHarness server = new(p.Leaf.Key.ExportPkcs8PrivateKey(), [p.Leaf.Der, p.Ca.Der],
+            flags: TlsEngine.ClientAuthRequire | TlsEngine.StatusRequest, configure: c =>
+            {
+                c->Time = &TlsClock.Read;
+                c->TimeContext = clock.Cell;
+                c->Trust = trust.Store;
+                c->Verify = OnlineVerify;
+                c->VerifyContext = (void*)online.Handle;
+                c->VerifyRoom = Native.OnlineWork(16);
+            });
+        Assert.Equal(0, server.ConfigAnswer);
+        using TlsClientHarness client = new(clientLeaf.Key.ExportPkcs8PrivateKey(), [clientLeaf.Der, p.Ca.Der], serverName: "www.example.com",
+            configure: c =>
+            {
+                c->Time = &TlsClock.Read;
+                c->TimeContext = clock.Cell;
+            });
+        TlsPump.Seen seen = TlsPump.Run(client, server);
+        Assert.True(seen.ServerConnected == TlsEngine.EventVerified, $"server {seen.ServerConnected} / alert {seen.ServerAlert}");
+        Assert.Equal(1, server.Verified().Answer);
+        Assert.Equal((1, 1), (p.Hits("/ocsp/client"), p.Hits("/ocsp/ca")));
+    }
+
+    /// <summary>
+    /// A server sending its leaf alone: the search fetches the CA from the leaf's caIssuers and the handshake is VERIFIED -
+    /// httpasm_tls13_peer_verified's path then names index 1, past the peer's one certificate (the issuer the search found,
+    /// in its work room).
+    /// </summary>
+    [Fact]
+    public void FindsTheIssuerAServerLeftOut()
+    {
+        Platform.RequireLinuxX64();
+        using var p = ServingPki();
+        using var clock = new TlsClock((ulong)Pki.Now * 1000);
+        using var trust = new NativeTrust(p.Root.Der);
+        using var online = new Online(NoCrls);
+        using TlsServerHarness server = Serving(p, leafAlone: true);
+        using TlsClientHarness client = OnlineClient(online, trust, clock);
+        TlsPump.Seen seen = TlsPump.Run(client, server);
+        Assert.True(seen.ClientConnected == TlsEngine.EventVerified, $"client {seen.ClientConnected} / alert {seen.ClientAlert}");
+        (int answer, ChainResult result) = client.Verified();
+        Assert.Equal(1, answer);
+        Assert.Equal([0u, 1u], new ReadOnlySpan<uint>(result.Order, (int)result.Length).ToArray());
+        Assert.Equal(1, p.Hits("/ca.cer"));
+    }
+
+    /// <summary>
+    /// The end entity's own staple keeps its word over the cache's newer response for it: a first connection, whose server
+    /// staples nothing, fetches the leaf's response (thisUpdate 2026-05-01) and the CA's into the cache; the next server
+    /// staples an older, current response for its leaf (thisUpdate 2026-01-01) - the cache's is left out of the first search
+    /// (the end entity is the caller's responses' to speak for), so the staple decides, path.ocsp names it (0) and the
+    /// handshake is VERIFIED in one search; a stale staple (its nextUpdate 2026-02-01) is still not satisfactory - the
+    /// cache's response decides the leaf's status then (a second search), and the handshake ends
+    /// bad_certificate_status_response (RFC 6066 8), as it does with httpasm_chain_verify searching. Nothing is fetched again.
+    /// </summary>
+    [Fact]
+    public void KeepsTheStaplesWordOverTheCaches()
+    {
+        Platform.RequireLinuxX64();
+        using var p = ServingPki();
+        var newer = new DateTimeOffset(2026, 5, 1, 0, 0, 0, TimeSpan.Zero);
+        p.Serve("/ocsp/leaf", OcspFactory.Make(Shape(p.Ca, Single(p.Leaf, p.Ca) with { ThisUpdate = newer }) with { ProducedAt = newer }));
+        using var clock = new TlsClock((ulong)Pki.Now * 1000);
+        using var trust = new NativeTrust(p.Root.Der);
+        using var online = new Online(NoCrls);
+        using (TlsServerHarness server = Serving(p))
+        using (TlsClientHarness client = OnlineClient(online, trust, clock))
+        {
+            TlsPump.Seen seen = TlsPump.Run(client, server);
+            Assert.True(seen.ClientConnected == TlsEngine.EventVerified, $"unstapled: client {seen.ClientConnected} / alert {seen.ClientAlert}");
+        }
+
+        Assert.Equal((1, 1, 3ul), (p.Hits("/ocsp/leaf"), p.Hits("/ocsp/ca"), online.Stats.Searches));
+        (string What, OcspSingleSpec Staple, uint? Alert, ulong Searches)[] cases =
+        [
+            ("a current staple", Single(p.Leaf, p.Ca), null, 1),
+            ("a stale staple", Single(p.Leaf, p.Ca) with { NextUpdate = new DateTimeOffset(2026, 2, 1, 0, 0, 0, TimeSpan.Zero) },
+                TlsEngine.BadCertificateStatusResponse, 2),
+        ];
+        foreach ((string what, OcspSingleSpec staple, uint? alert, ulong searches) in cases)
+        {
+            ulong before = online.Stats.Searches;
+            byte[][] chain = [p.Leaf.Der, p.Ca.Der];
+            using var staples = new NativeStaples([Response(p.Ca, staple), null]);
+            using TlsServerHarness server = new(p.Leaf.Key.ExportPkcs8PrivateKey(), chain,
+                certificateExtra: TlsStaplingTests.Extra(chain, staples.Responses), configure: c => staples.Set(c));
+            Assert.True(server.ConfigAnswer == 0, $"{what}: init {server.ConfigAnswer}");
+            using TlsClientHarness client = OnlineClient(online, trust, clock);
+            TlsPump.Seen seen = TlsPump.Run(client, server);
+            Assert.True(seen.ClientConnected == (alert is null ? (uint?)TlsEngine.EventVerified : null) && seen.ClientAlert == alert,
+                $"{what}: client {seen.ClientConnected} / alert {seen.ClientAlert}");
+            (int answer, ChainResult result) = client.Verified();
+            Assert.True(alert is not null || (answer, result.Path.Ocsp) == (1, 0), $"{what}: answer {answer}, path.ocsp {result.Path.Ocsp}");
+            Assert.Equal(searches, online.Stats.Searches - before);
+        }
+
+        Assert.Equal((1, 1), (p.Hits("/ocsp/leaf"), p.Hits("/ocsp/ca")));
+    }
+
+    /// <summary>
+    /// The search's fields as init judges them: a verify needs the trust store (alone, or with its context and room); a
+    /// context or a room without a verify, or a room past HTTPASM_TLS_VERIFY_ROOM_MAX (16 MiB), is refused (-1); the
+    /// connection's memory counts the search's room (the larger of it and httpasm_chain_work's); a room the search finds too
+    /// small (below httpasm_online_work: its -2) ends the handshake internal_error; a room edited past its most after the
+    /// configuration's init - one that would wrap the memory's sum - is refused by client_init and server_init.
+    /// </summary>
+    [Fact]
+    public void HoldsTheSearchsFieldsTogether()
+    {
+        Platform.RequireLinuxX64();
+        using var p = ServingPki();
+        using var clock = new TlsClock((ulong)Pki.Now * 1000);
+        using var trust = new NativeTrust(p.Root.Der);
+        using var online = new Online(NoCrls);
+        foreach ((string what, ClientConfigSetter edit) in new (string, ClientConfigSetter)[]
+        {
+            ("a verify without a store", c => { c->Trust = null; c->Revocation = 0; c->Flags = 0; }),
+            ("a verify alone without a store", c => { c->Trust = null; c->Revocation = 0; c->Flags = 0; c->VerifyContext = null; c->VerifyRoom = 0; }),
+            ("a context without a verify", c => c->Verify = null),
+            ("a room without a verify", c => { c->Verify = null; c->VerifyContext = null; }),
+            ("a room past its most", c => c->VerifyRoom = (1u << 24) + 1),
+        })
+        {
+            using TlsClientHarness refused = new(serverName: "www.example.com", flags: TlsEngine.StatusRequest, configure: c =>
+            {
+                c->Time = &TlsClock.Read;
+                c->TimeContext = clock.Cell;
+                c->Trust = trust.Store;
+                c->Verify = OnlineVerify;
+                c->VerifyContext = (void*)online.Handle;
+                c->VerifyRoom = Native.OnlineWork(16);
+                edit(c);
+            });
+            Assert.True(refused.ConfigAnswer == -1, $"{what}: {refused.ConfigAnswer}");
+        }
+
+        // the connection's memory counts the search's room: 360 + 32 chain_max + the larger of httpasm_chain_work(chain_max) and
+        // verify_room, rounded up to 64
+        static ulong Room(nuint search) => (360 + (32 * 16ul) + (ulong)search + 63) & ~63ul;
+        using (TlsClientHarness plain = new(serverName: "www.example.com", flags: TlsEngine.StatusRequest, configure: c =>
+        {
+            c->Time = &TlsClock.Read;
+            c->TimeContext = clock.Cell;
+            c->Trust = trust.Store;
+        }))
+        using (TlsClientHarness searching = OnlineClient(online, trust, clock))
+        using (TlsClientHarness modest = OnlineClient(online, trust, clock, room: 4096))
+        {
+            Assert.Equal(Room(Native.OnlineWork(16)) - Room(Native.ChainWork(16)), searching.Config.Memory - plain.Config.Memory);
+            Assert.Equal(plain.Config.Memory, modest.Config.Memory);                // (a room below httpasm_chain_work's adds nothing)
+        }
+
+        using TlsServerHarness server = Serving(p);
+        using TlsClientHarness small = OnlineClient(online, trust, clock, room: Native.ChainWork(16));
+        Assert.Equal(0, small.InitAnswer);
+        TlsPump.Seen seen = TlsPump.Run(small, server);
+        Assert.True(seen.ClientConnected is null && seen.ClientAlert == InternalError, $"client {seen.ClientConnected} / alert {seen.ClientAlert}");
+
+        // a room edited past its most after the configuration's init - one that would wrap the connection's memory sum to a
+        // few hundred octets: client_init refuses it (-1), and server_init (the harness throws when the connection does not
+        // start)
+        using (TlsClientHarness edited = new(serverName: "www.example.com", flags: TlsEngine.StatusRequest, configure: c =>
+        {
+            c->Time = &TlsClock.Read;
+            c->TimeContext = clock.Cell;
+            c->Trust = trust.Store;
+            c->Verify = OnlineVerify;
+            c->VerifyContext = (void*)online.Handle;
+            c->VerifyRoom = Native.OnlineWork(16);
+        }, beforeStart: c => c->VerifyRoom = nuint.MaxValue - 100))
+        {
+            Assert.Equal((0, -1), (edited.ConfigAnswer, edited.InitAnswer));
+        }
+
+        Assert.Throws<InvalidOperationException>(() => new TlsServerHarness(p.Leaf.Key.ExportPkcs8PrivateKey(), [p.Leaf.Der, p.Ca.Der],
+            flags: TlsEngine.ClientAuthRequire, configure: c =>
+            {
+                c->Time = &TlsClock.Read;
+                c->TimeContext = clock.Cell;
+                c->Trust = trust.Store;
+                c->Verify = OnlineVerify;
+                c->VerifyContext = (void*)online.Handle;
+                c->VerifyRoom = Native.OnlineWork(16);
+            }, beforeStart: c => c->VerifyRoom = nuint.MaxValue - 100));
+    }
+
+    /// <summary>The arguments a recording search saw (one call: the tests run one handshake at a time).</summary>
+    private static (nint Context, nuint Count, long Time, uint Purpose, ulong Staples, bool Revocation, nuint WorkSize) seenBySearch;
+
+    /// <summary>
+    /// A search of the caller's own: records what the engine handed it, then answers as httpasm_chain_verify does over the
+    /// same arguments (httpasm_chain_verify_fn's contract).
+    /// </summary>
+    /// <param name="context">The configuration's verify_context.</param>
+    /// <param name="result">The result.</param>
+    /// <param name="store">The trust store.</param>
+    /// <param name="certificates">The received list.</param>
+    /// <param name="lengths">Its lengths.</param>
+    /// <param name="count">Its count.</param>
+    /// <param name="options">The options.</param>
+    /// <param name="work">The work room.</param>
+    /// <param name="workSize">Its octets.</param>
+    /// <returns>httpasm_chain_verify's answer.</returns>
+    [UnmanagedCallersOnly]
+    private static int RecordingSearch(void* context, ChainResult* result, TrustStore* store, byte** certificates, nuint* lengths, nuint count,
+        PathOptions* options, void* work, nuint workSize)
+    {
+        seenBySearch = ((nint)context, count, options->Time, options->Purpose, options->Revocation is null ? 0 : options->Revocation->OcspCount,
+            options->Revocation is not null, workSize);
+        return Native.ChainVerify(result, store, certificates, lengths, count, options, work, workSize);
+    }
+
+    /// <summary>
+    /// The engine hands a search of the caller's what it would hand httpasm_chain_verify: verify_context first, the received
+    /// list's two certificates, the clock's time in seconds, the serverAuth purpose, the revocation block it asked for (no
+    /// staples came), and the room it asked for - the larger of verify_room and httpasm_chain_work(chain_max).
+    /// </summary>
+    [Fact]
+    public void HandsTheSearchWhatTheEngineWouldJudge()
+    {
+        Platform.RequireLinuxX64();
+        using var p = ServingPki();
+        using var clock = new TlsClock((ulong)Pki.Now * 1000);
+        using var trust = new NativeTrust(p.Root.Der);
+        foreach (nuint room in new nuint[] { 0, Native.ChainWork(16) + 4096 })
+        {
+            seenBySearch = default;
+            using TlsServerHarness server = Serving(p);
+            using TlsClientHarness client = new(serverName: "www.example.com", flags: TlsEngine.StatusRequest, configure: c =>
+            {
+                c->Time = &TlsClock.Read;
+                c->TimeContext = clock.Cell;
+                c->Trust = trust.Store;
+                c->Revocation = Soft;
+                c->Verify = &RecordingSearch;
+                c->VerifyContext = (void*)0x5A5A;
+                c->VerifyRoom = room;
+            });
+            TlsPump.Seen seen = TlsPump.Run(client, server);
+            Assert.True(seen.ClientConnected == TlsEngine.EventVerified, $"room {room}: client {seen.ClientConnected} / alert {seen.ClientAlert}");
+            Assert.Equal(((nint)0x5A5A, (nuint)2, Pki.Now, 2u, 0ul, true, room == 0 ? Native.ChainWork(16) : room), seenBySearch);
+        }
     }
 
     /// <summary>

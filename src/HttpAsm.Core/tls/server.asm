@@ -240,6 +240,12 @@ httpasm_tls13_server_init:
     cmp     edi, HTTPASM_CHAIN_MAX
     ja      .done
     mov     [rsp + SI_BOUND], rdi
+    ; (7d3) the search's room, held to its bound again (a configuration edited after its init)
+    mov     rsi, [r12 + httpasm_tls13_server_config.verify_room]
+    mov     eax, HTTPASM_TLS_VERIFY_ROOM_MAX
+    cmp     rsi, rax
+    mov     eax, -1
+    ja      .done
     call    ha_tls_verify_room              ; (clobbers rax, rcx, rdx, rdi)
     mov     r15, rax
     mov     eax, -1
@@ -1929,7 +1935,8 @@ ha_tls_server_message:
 ; 16 groups, 1 to 4 suites), its max_message within the reassembly span, with client
 ; authentication a peer-chain span its max_message fits, its output_min within the output span,
 ; with a trust store (6f) a validation room the started configuration made whose bound is no
-; smaller than its chain_max - -> eax = 0 (switched), or -internal_error (the caller sized the
+; smaller than its chain_max and (7d3) whose search room holds its verify_room (none, or no larger
+; than the started configuration's) - -> eax = 0 (switched), or -internal_error (the caller sized the
 ; connection for a smaller configuration, or handed back one it never initialized: nothing
 ; switches, the handshake ends).
 ; Nothing is queued yet at the first hello, so no span moves. A leaf: clobbers rax, rcx.
@@ -1972,9 +1979,20 @@ ha_tls_server_message:
     jne     .switch_bound
     cmp     ecx, HTTPASM_TLS_CHAIN_DEFAULT
     jb      .switch_done
-    jmp     .switch_take
+    jmp     .switch_search
 .switch_bound:
     cmp     [rsi + httpasm_tls13_server_config.chain_max], ecx
+    ja      .switch_done
+.switch_search:
+    ; (7d3) its search's room within the room's: none of its own (0: httpasm_chain_work's, which
+    ; the bound above keeps within), or no larger than the started configuration's - the
+    ; connection's configuration until this switch - which sized the room
+    mov     rcx, [rsi + httpasm_tls13_server_config.verify_room]
+    test    rcx, rcx
+    jz      .switch_take
+    mov     rcx, [rbx + httpasm_tls13_connection.config]
+    mov     rcx, [rcx + httpasm_tls13_server_config.verify_room]
+    cmp     [rsi + httpasm_tls13_server_config.verify_room], rcx
     ja      .switch_done
 .switch_take:
     mov     [rbx + httpasm_tls13_connection.config], rsi

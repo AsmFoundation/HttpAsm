@@ -630,6 +630,22 @@ httpasm_chain_verify_online:
     ret
 .end:
 
+; -----------------------------------------------------------------------------
+; int httpasm_online_verify(void *online, httpasm_chain_result *result, const httpasm_trust_store
+;     *store, const uint8_t *const *certificates, const size_t *lengths, size_t count,
+;     const httpasm_path_options *options, void *work, size_t work_size)
+;   httpasm_chain_verify_online in httpasm_chain_verify_fn's shape (7d3: a TLS configuration's
+;   verify, its context the online object): the first two arguments swapped; the last three sit on
+;   the stack where both shapes put them (the seventh to the ninth), so a tail jump passes them as
+;   they are - no frame of its own, the answer httpasm_chain_verify_online's.
+; -----------------------------------------------------------------------------
+global httpasm_online_verify:function (httpasm_online_verify.end - httpasm_online_verify)
+align 16
+httpasm_online_verify:
+    xchg    rdi, rsi
+    jmp     httpasm_chain_verify_online
+.end:
+
 ; =============================================================================
 ; The verification's steps (rbx = the state, ov, in each)
 ; =============================================================================
@@ -1185,9 +1201,11 @@ ov_cached:
 ;   a verification whose answers the cache holds searches once instead of once a certificate and a
 ;   last time (a response otherwise joins only when its certificate's status is the verdict). A
 ;   guess that is wrong costs a request and a lookup: its key is no response's. Nothing is
-;   fetched; skipped without an OCSP response to take (NO_OCSP, an empty cache). O(count): the
-;   next certificate only, never a search of the list. Clobbers ov.cert, ov.issuer, ov.request,
-;   ov.key and the caller-saved registers.
+;   fetched; skipped without an OCSP response to take (NO_OCSP, an empty cache). (7d3) The end
+;   entity is left to the caller's responses when it gave any (a peer's staple must keep the
+;   word a newer cached response would take: see .certificate). O(count): the next certificate
+;   only, never a search of the list. Clobbers ov.cert, ov.issuer, ov.request, ov.key and the
+;   caller-saved registers.
 ; Frame: the trust store's query (32 octets).
 ; -----------------------------------------------------------------------------
 SP_QUERY        equ 0                       ; httpasm_trust_query
@@ -1208,7 +1226,17 @@ ov_speculate:
     je      .out                            ; (read unlocked, a hint: an entry added the next
                                             ; moment is found by a later verification, or as the
                                             ; verdict's)
-    xor     r12d, r12d                      ; the certificate at hand
+    ; the certificate at hand: the end entity first - unless the caller gave responses (a TLS
+    ; peer's staples, the end entity's first): those speak for it, and the cache's would compete
+    ; with them, the newest authentic word winning - a satisfactory staple outranked by a newer
+    ; cached response would leave the end entity's status another's (path.ocsp past the caller's
+    ; responses: tls/verify.asm's RFC 6066 check ends the handshake
+    ; bad_certificate_status_response). Its cached response then joins only as the verdict's
+    ; (ov_cached: the responses given left its status undetermined); the certificates above it are
+    ; still speculated
+    xor     r12d, r12d
+    cmp     dword [rbx + ov.stapled], 0
+    setne   r12b
 .certificate:
     cmp     r12, [rbx + ov.count]
     jae     .out

@@ -1439,6 +1439,9 @@ HTTPASM_PATH_ERROR_REVOKED          equ 22      ; (7a) a certificate listed by a
 HTTPASM_PATH_ERROR_REVOCATION_UNKNOWN equ 23    ; (7a) a status no CRL determined (not SOFT)
 HTTPASM_TLS_CHAIN_DEFAULT           equ 16      ; (6f) a TLS configuration's chain_max when 0: the
                                                 ; certificates a peer's list may hold to be validated
+HTTPASM_TLS_VERIFY_ROOM_MAX         equ 1 << 24 ; (7d3) a configuration's verify_room at most (16 MiB:
+                                                ; the online verification's for 64 certificates is
+                                                ; about 260 KiB)
 
 struc httpasm_chain_result
     .path:              resb httpasm_path_result_size   ; the verdict (index: a received certificate)
@@ -1845,7 +1848,7 @@ HTTPASM_TLS_COMPRESSED_HEAD     equ 12      ; a CompressedCertificate's octets b
                                             ; uint24 length (3)
 
 ; httpasm_tls13_server_config: a server's settings, shared by its connections and read-only while
-; they run (440 octets, struct size id 31). The caller fills the "in" fields and calls
+; they run (464 octets, struct size id 31). The caller fills the "in" fields and calls
 ; httpasm_tls13_server_config_init, which fills the rest.
 struc httpasm_tls13_server_config
     .key:               resq 1      ; in: the private key (httpasm_private_key_load), kept by pointer
@@ -1952,10 +1955,17 @@ struc httpasm_tls13_server_config
                                     ; nothing kept by pointer; 0: none
     .ocsp_lengths:      resq 1      ; in: const size_t *: their octets (1 to HTTPASM_TLS_STAPLE_MAX;
                                     ; 0 with a null pointer); 0 with .ocsp 0
+    ; (7d3) the validation's own search, called in httpasm_chain_verify's place (both roles')
+    .verify:            resq 1      ; in: httpasm_chain_verify_fn - int (*)(void *context, result,
+                                    ; store, certificates, lengths, count, options, work, work_size)
+                                    ; - or 0: httpasm_chain_verify
+    .verify_context:    resq 1      ; in: its first argument
+    .verify_room:       resq 1      ; in: the octets its work room needs for chain_max certificates
+                                    ; (0: httpasm_chain_work's), HTTPASM_TLS_VERIFY_ROOM_MAX at most
 endstruc
 
 ; httpasm_tls13_client_config: a client's settings, shared by its connections and read-only while
-; they run (440 octets, struct size id 34). Every field up to .memory sits where the server
+; they run (464 octets, struct size id 34). Every field up to .memory sits where the server
 ; configuration's does and means the same for a client (the engine's shared routines read
 ; either: the random source, the key, the lists, max_message, the Certificate message, the sizes;
 ; tls/config.asm asserts the offsets), and so do the clock, the key log, the protocols and
@@ -2024,6 +2034,9 @@ struc httpasm_tls13_client_config
     .ocsp:              resq 1      ; (7c) in: our chain's responses, stapled when a server's
                                     ; CertificateRequest asks (as the server configuration's)
     .ocsp_lengths:      resq 1      ; in: their octets
+    .verify:            resq 1      ; (7d3) in: as the server configuration's
+    .verify_context:    resq 1      ; in: its first argument
+    .verify_room:       resq 1      ; in: as the server configuration's
 endstruc
 
 ; httpasm_tls13_client_options: what one client connection offers beyond its configuration (80

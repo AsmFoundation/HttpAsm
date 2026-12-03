@@ -67,7 +67,10 @@ section .rodata
 ; SHA-1's (RECOMMENDED), which certsig.asm refuses with every other algorithm it does not take,
 ; as Go answers its InsecureAlgorithmError.
 vp_alerts:
-    db HTTPASM_TLS_ALERT_INTERNAL_ERROR             ; 0 NONE: never looked up (a valid path)
+    db HTTPASM_TLS_ALERT_INTERNAL_ERROR             ; 0 NONE: never looked up (a valid path) after
+                                                    ; httpasm_chain_verify's -1; (7d3) a
+                                                    ; configuration's search's -1 without an
+                                                    ; error is its own failure, never a pass
     db HTTPASM_TLS_ALERT_BAD_CERTIFICATE            ; 1 MALFORMED
     db HTTPASM_TLS_ALERT_BAD_CERTIFICATE            ; 2 UNSIGNED (RFC 9925: never in a path)
     db HTTPASM_TLS_ALERT_BAD_CERTIFICATE            ; 3 ALGORITHM (4.5.1.3-4: MD5, SHA-1)
@@ -102,23 +105,48 @@ section .text
 
 ; -----------------------------------------------------------------------------
 ; ha_tls_verify_room: rdi = n, the certificates a list may hold to be validated (1 to
-;   HTTPASM_CHAIN_MAX: callers bound it) -> rax = the validation room's octets for it: VS_CERTS,
-;   the four arrays (32 n octets: the certificates' pointers and lengths, and - 7c - the stapled
-;   responses', at most one an entry) and httpasm_chain_work(n), rounded up to 64 (the spans
-;   carved after it keep their alignment). Clobbers rax, rcx, rdx, rdi and the flags.
+;   HTTPASM_CHAIN_MAX: callers bound it), rsi = (7d3) the configuration's verify_room (0 without a
+;   search of its own; HTTPASM_TLS_VERIFY_ROOM_MAX at most: ha_tls_config_verify refused more) ->
+;   rax = the validation room's octets for it: VS_CERTS, the four arrays (32 n octets: the
+;   certificates' pointers and lengths, and - 7c - the stapled responses', at most one an entry)
+;   and the search's room - httpasm_chain_work(n), or verify_room when larger - rounded up to 64
+;   (the spans carved after it keep their alignment). Clobbers rax, rcx, rdx, rdi and the flags.
 ; -----------------------------------------------------------------------------
 global ha_tls_verify_room:function hidden (ha_tls_verify_room.end - ha_tls_verify_room)
 align 16
 ha_tls_verify_room:
-    push    rdi                             ; (one push: rsp 16-aligned at the call)
+    push    rsi
+    push    rdi
+    sub     rsp, 8                          ; (two pushes and 8: rsp 16-aligned at the call)
     call    httpasm_chain_work              ; (n <= HTTPASM_CHAIN_MAX: a size, never SIZE_MAX)
+    add     rsp, 8
     pop     rdx
+    pop     rsi
+    cmp     rax, rsi
+    cmovb   rax, rsi                        ; (7d3) the search's room: the larger of the two
     shl     rdx, 5                          ; the arrays: a pointer and a length a certificate,
                                             ; and a staple's pointer and length an entry (7c)
     lea     rax, [rax + rdx + VS_CERTS + 63]
     and     rax, -64
     ret
 .end:
+
+; -----------------------------------------------------------------------------
+; ha_tls_search_room: edi = the room's bound (VS_MAX), rsi = a configuration (either role's) ->
+;   rax = the octets the search may use of the room the bound sized: httpasm_chain_work(bound), or
+;   (7d3) the configuration's verify_room when larger - what ha_tls_verify_room counted, so the
+;   search never runs past the room (a configuration switched to, 4f, had its verify_room held to
+;   the started one's: tls/server.asm's .sni_switch). Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+ha_tls_search_room:
+    push    rsi                             ; (one push: rsp 16-aligned at the call)
+    call    httpasm_chain_work
+    pop     rsi
+    mov     rcx, [rsi + httpasm_tls13_server_config.verify_room]
+    cmp     rax, rcx
+    cmovb   rax, rcx
+    ret
 
 ; -----------------------------------------------------------------------------
 ; ha_tls_config_verify: rbx = a configuration (either role's: the validation fields sit at one
@@ -133,9 +161,11 @@ ha_tls_verify_room:
 ;   httpasm_chain_verify would refuse (a length without them, a pointer without a length, or
 ;   anything but OBJECT IDENTIFIERs: ha_chain_policies), (7a) revocation flags other than
 ;   HTTPASM_REVOCATION_END_ENTITY and _SOFT, or beside neither a CRL store nor (7c)
-;   HTTPASM_TLS_STATUS_REQUEST, reserved6 set - or, without a trust store, any of those fields set
-;   (crls among them) or (7c) HTTPASM_TLS_STATUS_REQUEST: they would do nothing, and a caller who
-;   set them meant the engine to validate. Clobbers the caller-saved registers; rbx kept.
+;   HTTPASM_TLS_STATUS_REQUEST, reserved6 set, (7d3) a verify_context or verify_room without a
+;   verify, a verify_room past HTTPASM_TLS_VERIFY_ROOM_MAX - or, without a trust store, any of those
+;   fields set (crls and verify among them) or (7c) HTTPASM_TLS_STATUS_REQUEST: they would do
+;   nothing, and a caller who set them meant the engine to validate. Clobbers the caller-saved
+;   registers; rbx kept.
 ; -----------------------------------------------------------------------------
 global ha_tls_config_verify:function hidden (ha_tls_config_verify.end - ha_tls_config_verify)
 align 16
@@ -153,6 +183,9 @@ ha_tls_config_verify:
     or      rax, [rbx + httpasm_tls13_server_config.policies]
     or      rax, [rbx + httpasm_tls13_server_config.policies_length]
     or      rax, [rbx + httpasm_tls13_server_config.crls]
+    or      rax, [rbx + httpasm_tls13_server_config.verify]          ; (7d3)
+    or      rax, [rbx + httpasm_tls13_server_config.verify_context]
+    or      rax, [rbx + httpasm_tls13_server_config.verify_room]
     jnz     .refused
     ; (7c) asking for the peer's staples needs the validation that judges them
     test    dword [rbx + httpasm_tls13_server_config.flags], HTTPASM_TLS_STATUS_REQUEST
@@ -196,11 +229,23 @@ ha_tls_config_verify:
     call    ha_chain_policies
     test    eax, eax
     jnz     .refused
+    ; (7d3) the search of the caller's: a context and a room only beside it, the room bounded (the
+    ; connection's memory sums it: a bound keeps every sum far from a carry)
+    cmp     qword [rbx + httpasm_tls13_server_config.verify], 0
+    jne     .search
+    mov     rax, [rbx + httpasm_tls13_server_config.verify_context]
+    or      rax, [rbx + httpasm_tls13_server_config.verify_room]
+    jnz     .refused
+.search:
+    mov     eax, HTTPASM_TLS_VERIFY_ROOM_MAX
+    cmp     [rbx + httpasm_tls13_server_config.verify_room], rax
+    ja      .refused
     mov     edi, [rbx + httpasm_tls13_server_config.chain_max]
     test    edi, edi
     jnz     .sized
     mov     edi, HTTPASM_TLS_CHAIN_DEFAULT
 .sized:
+    mov     rsi, [rbx + httpasm_tls13_server_config.verify_room]
     call    ha_tls_verify_room
     jmp     .out
 .refused:
@@ -332,7 +377,12 @@ ha_tls_verify_init:
 ; -----------------------------------------------------------------------------
 ; ha_tls_peer_validate: rbx = the connection, the peer's certificate_list just kept in its
 ;   peer-chain span (.peer, .peer_length; .peer_count entries, 1 at least - an empty client
-;   Certificate is never validated) -> eax = 0 when the configuration has no trust store
+;   Certificate is never validated) -> (7d3: the search is the configuration's verify when it has
+;   one - httpasm_chain_verify's contract, its context first, the room sized for it; any answer of
+;   its but 0 and -1, -2 among them, or a -1 whose error the table does not know, NONE among them,
+;   is internal_error; after its 0 the end entity's extensions are the engine's own reading, a
+;   client's read for its name and a server's read then, never anything in the search's room)
+;   eax = 0 when the configuration has no trust store
 ;   (nothing judged: the caller's, as in M2) or when the chain is valid - a path from it to an
 ;   anchor of the store, under clientAuth for a client's chain and serverAuth for a server's, at
 ;   the clock's time, under the configuration's flags and policies, its end entity's keyUsage
@@ -359,7 +409,8 @@ ha_tls_verify_init:
 ;   ocsp: 0) - RFC 6066 8's "satisfactory" - or the handshake ends bad_certificate_status_response,
 ;   as it does for an end entity left undetermined with its staple.
 ; Frame: the stack arguments of httpasm_chain_verify (work, work_size), httpasm_path_options,
-;   (6g) the end entity read for its name, and (7a) the httpasm_revocation the options point at
+;   (6g) the end entity read for its name - (7d3) or, a server's, read after a configuration's
+;   search answered 0 - and (7a) the httpasm_revocation the options point at
 ;   when the configuration has a CRL store - (7c) or asks for staples (HTTPASM_TLS_STATUS_REQUEST)
 ;   - (each path's certificates judged by it: a revoked one is certificate_revoked, one of
 ;   undetermined status certificate_unknown unless soft).
@@ -563,14 +614,19 @@ ha_tls_peer_validate:
     mov     [rsp + VP_OPTIONS + httpasm_path_options.revocation], rcx
 .work:
     ; the work room after the arrays (the certificates' and, 7c, the staples': 32 octets an
-    ; entry), httpasm_chain_work(VS_MAX) octets
+    ; entry): httpasm_chain_work(VS_MAX) octets, or (7d3) the configuration's verify_room when
+    ; larger - what the room was sized by
     mov     edi, [r13 + VS_MAX]
-    call    httpasm_chain_work
+    mov     rsi, r12
+    call    ha_tls_search_room
     mov     [rsp + VP_ARGS + 8], rax
     mov     eax, [r13 + VS_MAX]
     shl     rax, 5
     lea     r15, [r13 + VS_CERTS + rax]
     mov     [rsp + VP_ARGS], r15
+    mov     rax, [r12 + httpasm_tls13_server_config.verify]
+    test    rax, rax
+    jnz     .hook
     ; httpasm_chain_verify(result, store, certificates, lengths, count, options, work, size)
     lea     rdi, [r13 + VS_RESULT]
     mov     rsi, [r12 + httpasm_tls13_server_config.trust]
@@ -580,11 +636,36 @@ ha_tls_peer_validate:
     mov     r8, r14
     lea     r9, [rsp + VP_OPTIONS]
     call    httpasm_chain_verify
+    jmp     .searched
+.hook:
+    ; (7d3) the configuration's own search, httpasm_chain_verify's contract with its context first:
+    ; (context, result, store, certificates, lengths, count, options, work, size) - the last three
+    ; pushed below the frame (each memory operand read before its push moves rsp), over 8 octets
+    ; of padding: rsp 16-aligned at the call, as the frame leaves it
+    sub     rsp, 8
+    push    qword [rsp + 8 + VP_ARGS + 8]   ; work_size
+    push    qword [rsp + 16 + VP_ARGS]      ; work
+    lea     rcx, [rsp + 24 + VP_OPTIONS]
+    push    rcx                             ; options
+    mov     rdi, [r12 + httpasm_tls13_server_config.verify_context]
+    lea     rsi, [r13 + VS_RESULT]
+    mov     rdx, [r12 + httpasm_tls13_server_config.trust]
+    lea     rcx, [r13 + VS_CERTS]
+    mov     r8d, [r13 + VS_MAX]
+    lea     r8, [rcx + r8 * 8]
+    mov     r9, r14
+    call    rax
+    add     rsp, 32
+.searched:
     test    eax, eax
     jz      .valid
     cmp     eax, -1
-    jne     .internal                       ; (-2: never - the room and the arguments are this
-                                            ; file's own, the policies judged at init)
+    jne     .internal                       ; (-2: never from httpasm_chain_verify - the room and
+                                            ; the arguments are this file's own, the policies
+                                            ; judged at init; 7d3: a configuration's search's -2,
+                                            ; or any answer it has no business giving, is its own
+                                            ; failure - an online object out of memory, say - and
+                                            ; ends the handshake internal_error, never a verdict)
     ; no valid path: the alert for its reason - (7c) the end entity's status undetermined where
     ; its entry stapled a response means that response was not satisfactory (RFC 6066 8: abort
     ; with bad_certificate_status_response); a CA's undetermined status - stapled or not - or
@@ -592,7 +673,9 @@ ha_tls_peer_validate:
     ; response the server sends for its own certificate)
     mov     eax, [r13 + VS_RESULT + httpasm_chain_result.path + httpasm_path_result.error]
     cmp     eax, HTTPASM_PATH_ERROR_REVOCATION_UNKNOWN
-    ja      .internal                       ; (an error this table does not know: never)
+    ja      .internal                       ; (an error this table does not know - never from
+                                            ; httpasm_chain_verify; a configuration's search's,
+                                            ; 7d3, negative ones among them: internal_error)
     jb      .alert
     test    byte [rbx + httpasm_tls13_connection.staple], TS_PEER_LEAF
     jz      .alert
@@ -612,9 +695,12 @@ ha_tls_peer_validate:
     ; CertificateVerify): a keyUsage without it is a certificate for another purpose,
     ; unsupported_certificate as an extKeyUsage without the role's (OpenSSL's ssl purpose
     ; checks both, INVALID_PURPOSE)
+    cmp     qword [r12 + httpasm_tls13_server_config.verify], 0
+    jne     .own_reading                    ; (7d3) a configuration's search: its room is its own
     mov     rdi, r15
     call    ha_chain_leaf                   ; -> rax = the end entity's extensions, as read
     mov     rdi, rax
+.usage:
     test    dword [rdi + httpasm_x509_extensions.present], HTTPASM_EXT_KEY_USAGE
     jz      .verified
     test    dword [rdi + httpasm_x509_extensions.key_usage], 1  ; digitalSignature (bit 0)
@@ -640,6 +726,31 @@ ha_tls_peer_validate:
     mov     byte [rbx + httpasm_tls13_connection.verified], 1
     xor     eax, eax
     jmp     .out
+.own_reading:
+    ; (7d3) a configuration's search answered 0: the end entity's extensions are the engine's own
+    ; reading, never the search's room - httpasm_chain_verify's layout there (ha_chain_leaf's slot)
+    ; is nothing httpasm_chain_verify_fn promises, and a search that judged another way (or a
+    ; careless one) would hand the engine a stale or forged pointer. A client's were read for its
+    ; name before the search (VP_EXT: the search's stack arguments went below the frame); a
+    ; server's are read now, one certificate's read on this path alone - an end entity that does
+    ; not read is bad_certificate, as the search's MALFORMED would have been
+    lea     rdi, [rsp + VP_EXT]
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_CLIENT
+    jnz     .usage
+    lea     rdi, [rsp + VP_CERT]
+    mov     rsi, [r13 + VS_CERTS]           ; certificates[0]
+    mov     eax, [r13 + VS_MAX]
+    mov     rdx, [r13 + VS_CERTS + rax * 8] ; lengths[0] (the lengths follow the VS_MAX pointers)
+    call    httpasm_certificate_read
+    test    eax, eax
+    jnz     .unread                         ; (never: ha_tls_peer_leaf read these octets)
+    lea     rdi, [rsp + VP_EXT]
+    lea     rsi, [rsp + VP_CERT]
+    call    httpasm_certificate_extensions
+    test    eax, eax
+    jnz     .unread                         ; (a server reads them first here)
+    lea     rdi, [rsp + VP_EXT]
+    jmp     .usage
 .unread:
     ; (6g) the end entity does not read (or its extensions break the profile): no path could
     ; hold it - bad_certificate, as the search's MALFORMED answers
