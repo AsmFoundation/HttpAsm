@@ -517,7 +517,7 @@ public sealed class ServerTests
         c.Send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
 
         Assert.Equal("after", c.ReadResponse().Text);
-        Assert.Equal(-25, refused);                                 // -HTTPASM_ERROR_STATUS
+        Assert.Equal(ErrorRule.Of(ParseError.Status), refused);    // STATUS's rule code
     }
 
     /// <summary>
@@ -757,8 +757,8 @@ public sealed class ServerTests
         c.Send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
 
         Assert.Equal("fine", c.ReadResponse().Text);
-        Assert.Equal(-(int)ParseError.FieldName, badName);
-        Assert.Equal(-(int)ParseError.FramingField, framing);
+        Assert.Equal(ErrorRule.Of(ParseError.FieldName), badName);
+        Assert.Equal(ErrorRule.Of(ParseError.FramingField), framing);
     }
 
     /// <summary>

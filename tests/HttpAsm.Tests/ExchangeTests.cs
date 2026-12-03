@@ -131,7 +131,7 @@ public sealed unsafe class ExchangeTests
         c.Send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
 
         Assert.Equal("yes", c.ReadResponse().Text);
-        Assert.Equal(-(int)ParseError.FramingField, refused);
+        Assert.Equal(ErrorRule.Of(ParseError.FramingField), refused);
     }
 
     /// <summary>
@@ -210,7 +210,7 @@ public sealed unsafe class ExchangeTests
         // The 201 can reach the client before the responder thread queues its Respond's 0 (CI's
         // coverage run met it once in six suites): wait for all five results, then compare.
         Assert.True(SpinWait.SpinUntil(() => results.Count == 5, TimeSpan.FromSeconds(10)), $"{results.Count} results");
-        Assert.Equal([-(int)ParseError.Status, -(int)ParseError.Status, -(int)ParseError.FramingField, -(int)ParseError.FramingField, 0], results.ToArray());
+        Assert.Equal([ErrorRule.Of(ParseError.Status), ErrorRule.Of(ParseError.Status), ErrorRule.Of(ParseError.FramingField), ErrorRule.Of(ParseError.FramingField), 0], results.ToArray());
     }
 
     /// <summary>

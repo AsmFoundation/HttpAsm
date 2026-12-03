@@ -5064,8 +5064,11 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
           and every load is judged whole under allocation failures), a send's "poll again" after
           EAGAIN (seccomp fails it in tests/native/deadline.c), and the fetch's request-target
           built flush against its frame's top (an octet past it lands on a saved register:
-          tests/native/registers.c). Open, for its own commit: the client's -HTTPASM_ERROR_* rule
-          codes (1 to 37) share their numbers with errno's (-12 is FIELD_VALUE and ENOMEM).
+          tests/native/registers.c). Fixed after it in a commit of its own: the client's
+          -HTTPASM_ERROR_* rule codes (1 to 37) shared their numbers with errno's (-12 was
+          FIELD_VALUE and ENOMEM, -32 a rule and EPIPE) - the clients now answer a broken rule
+          -(HTTPASM_ERROR_RULE + rule), HTTPASM_ERROR_RULE 0x3000: above every errno (Linux's stay
+          below 4096), apart from the TLS codes (0x1000) and the fetch's (0x2001).
         - **Proof**: `UrlTests` (7: the structure; 43 http URIs into their parts, 69 refusals, 22
           passed over - each also the reference's -; every octet in ten places; 20,000 mutated URIs
           against a reference written from RFC 3986's ABNF as regular expressions; reads at a guard

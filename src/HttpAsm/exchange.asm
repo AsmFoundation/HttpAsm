@@ -104,10 +104,12 @@ httpasm_exchange_defer:
 ;   Answers the exchange: the status, the caller's fields (the library adds Date, the framing
 ;   and Connection), and the body (none for HEAD, 1xx, 204, 304). Inside the handler, or after
 ;   httpasm_exchange_defer from any thread; once.
-;   Returns 0; -HTTPASM_ERROR_* when the writer refused the status or a field (nothing is sent,
-;   and the exchange may be answered again), -HTTPASM_ERROR_STATUS also for a 2xx to CONNECT
-;   (a tunnel, not carried before M6); -EINVAL when it was already answered, or never
-;   deferred outside its handler; -ENOMEM.
+;   Returns 0; -(HTTPASM_ERROR_RULE + the rule's HTTPASM_ERROR_*) when the writer refused the
+;   status or a field (nothing is sent, and the exchange may be answered again), STATUS's also
+;   for a 2xx to CONNECT (a tunnel, not carried before M6); -EINVAL when it was already
+;   answered, or never deferred outside its handler; -ENOMEM. The rules alone (1 to 37) were
+;   errno's numbers too until M3 step 7d: -12 was FIELD_VALUE and ENOMEM, -22 TE_UNKNOWN and
+;   EINVAL.
 ;   The fields and body are copied before this returns: the caller may free them.
 ; -----------------------------------------------------------------------------
 global httpasm_exchange_respond:function (httpasm_exchange_respond.end - httpasm_exchange_respond)
@@ -145,7 +147,7 @@ httpasm_exchange_respond:
     lea     eax, [r12 - 200]                ; r12d = the status
     cmp     eax, 100
     jae     .dispatch                       ; not 2xx: an ordinary answer
-    mov     eax, -HTTPASM_ERROR_STATUS
+    mov     eax, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_STATUS)
     jmp     .out
 .dispatch:
     cmp     dword [rbx + exchange.state], X_IN_HANDLER
@@ -271,7 +273,8 @@ httpasm_exchange_respond:
     xor     eax, eax
     jmp     .out
 .refused:
-    mov     r12, rax                        ; -HTTPASM_ERROR_*
+    sub     rax, HTTPASM_ERROR_RULE         ; the writer's -rule as the rule's code, apart from errno's
+    mov     r12, rax
     mov     rdi, r13
     call    free wrt ..plt
     mov     dword [rbx + exchange.state], X_DEFERRED   ; the caller may answer again, correctly
@@ -282,7 +285,7 @@ httpasm_exchange_respond:
     ; HTTP/2: the connection's HPACK encoder is the worker's alone, so this thread checks the
     ; answer (errors come back here, synchronously, as with HTTP/1.1) and posts copies of its
     ; fields and body; the worker encodes them (ha_h2_completion).
-    mov     eax, -HTTPASM_ERROR_STATUS
+    mov     eax, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_STATUS)
     cmp     r12d, 200
     jb      .h2_refused
     cmp     r12d, 599
@@ -293,6 +296,7 @@ httpasm_exchange_respond:
     call    ha_check_fields
     test    eax, eax
     jz      .h2_checked
+    add     eax, HTTPASM_ERROR_RULE         ; the rule's code, -(HTTPASM_ERROR_RULE + rule)
     neg     eax
     jmp     .h2_refused
 .h2_checked:

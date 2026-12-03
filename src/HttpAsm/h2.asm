@@ -2731,8 +2731,9 @@ h2_bad_request:
 ;   1xx, 204 and 304). HEAD and the bodiless statuses end the stream on HEADERS.
 ;   In: rdi = conn, rsi = stream, edx = status (200-599), rcx = fields, r8d = count, r9 = body,
 ;   [rsp + 8] = the body's length. Out: eax = 0 (also when the stream is gone: the answer is
-;   dropped), -HTTPASM_ERROR_* (nothing sent; _STATUS also for a 205 with a body, which must
-;   carry none), or -ENOMEM.
+;   dropped), -(HTTPASM_ERROR_RULE + the rule's HTTPASM_ERROR_*) (nothing sent; STATUS's also for
+;   a 205 with a body, which must carry none), or -ENOMEM - apart from it, as
+;   httpasm_exchange_respond answers the application.
 ;   Clobbers every caller-saved register.
 ; -----------------------------------------------------------------------------
 R_STATUS    equ 0
@@ -2770,7 +2771,7 @@ ha_h2_respond:
     jnz     .out                            ; the stream is gone: the answer is dropped
     test    r12, r12
     jz      .out
-    mov     eax, -HTTPASM_ERROR_STATUS
+    mov     eax, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_STATUS)
     cmp     dword [rsp + R_STATUS], 200
     jb      .out
     cmp     dword [rsp + R_STATUS], 599
@@ -2786,6 +2787,7 @@ ha_h2_respond:
     call    ha_check_fields
     test    eax, eax
     jz      .fields_ok
+    add     eax, HTTPASM_ERROR_RULE         ; the rule's code, -(HTTPASM_ERROR_RULE + rule)
     neg     eax
     jmp     .out
 .fields_ok:

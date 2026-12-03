@@ -11,8 +11,8 @@
  * never a reset that could destroy the answer in flight).
  *
  * For every input it requires:
- *   - the client returns within its timeout (2 s), with 0, -HTTPASM_ERROR_* (an invalid response)
- *     or -errno; then the connection is closed or reusable as documented;
+ *   - the client returns within its timeout (2 s), with 0, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_*)
+ *     (an invalid response) or -errno; then the connection is closed or reusable as documented;
  *   - a 0 agrees with the parsers: the first final head of the answer (1xx skipped) read by
  *     httpasm_h1_parse_response has the client's status, fields and flags; the body is what the
  *     framing says - Content-Length octets, the chunked body decoded by httpasm_h1_chunked_decode
@@ -203,7 +203,7 @@ static int expected(uint8_t *buf, size_t n, uint32_t method, httpasm_response_he
         /* 101 (Switching Protocols) is no interim answer to skip: after it the connection
          * speaks another protocol (RFC 9110 15.2.2), one this client never asked for (it sends
          * no Upgrade; RFC 9110 7.8: a server must not switch to a protocol the request did not
-         * name). The client refuses it (-HTTPASM_ERROR_STATUS), and so does this oracle: CI's
+         * name). The client refuses it (HTTPASM_ERROR_STATUS's rule code), and so does this oracle: CI's
          * fuzzing found the oracle skipping "101 Continue" as an interim answer (2026-11-26). */
         if (h->status == 101)
             return 0;
@@ -306,16 +306,17 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             FUZZ_CHECK(same_field(&resp.trailers[i], &trailers[i]), "trailer %u differs", i);
     } else {
         FUZZ_CHECK(r < 0, "result %d", r);
-        /* Every refusal is -HTTPASM_ERROR_* (1-37) or -errno (Linux's run to 133): never a parser's
-         * status, which the client returned for a refused trailer section until 2026-11-27, and
-         * which the check below, taking all else for I/O, let pass. */
-        FUZZ_CHECK(r >= -133, "result %d is neither -HTTPASM_ERROR_* nor -errno", r);
+        /* Every refusal is a rule's, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_*: 1 to 37), or -errno
+         * (Linux's run to 133): never a parser's status, which the client returned for a refused
+         * trailer section until 2026-11-27, and which an earlier check, taking all else for I/O,
+         * let pass. */
+        int rule = r <= -(HTTPASM_ERROR_RULE + 1) && r >= -(HTTPASM_ERROR_RULE + 0xFF);
+        FUZZ_CHECK(rule || r >= -133, "result %d is neither a rule's code nor -errno", r);
         FUZZ_CHECK(r != -ETIMEDOUT, "the client timed out on an answer the server had finished");
-        /* A refusal of the response itself (-HTTPASM_ERROR_*, 1 to 37): the parsers must find
-         * no valid complete one. -errno codes are I/O, the server's doing, not a verdict; the
-         * ranges overlap only for ENOMEM (12), which a loopback answer of at most 64 KiB does
-         * not cause. */
-        if (r >= -37)
+        /* A refusal of the response itself (a rule's code): the parsers must find no valid
+         * complete one. -errno codes are I/O, the server's doing, not a verdict - apart from the
+         * rules' since M3 step 7d (they shared the numbers 1 to 37: ENOMEM was FIELD_VALUE's). */
+        if (rule)
             FUZZ_CHECK(!valid, "the client refused (%d) what the parsers read as a valid response", r);
     }
     httpasm_client_close(client);

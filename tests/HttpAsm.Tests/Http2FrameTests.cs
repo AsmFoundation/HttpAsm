@@ -2064,7 +2064,7 @@ public sealed class Http2FrameTests
         using var c = new H2Connection(server.Port);
 
         c.SendRequest(1, path: "/checked");
-        Assert.Equal(FormattableString.Invariant($"{-(int)ParseError.Status} {-(int)ParseError.Status} {-(int)ParseError.FramingField}"),
+        Assert.Equal(FormattableString.Invariant($"{ErrorRule.Of(ParseError.Status)} {ErrorRule.Of(ParseError.Status)} {ErrorRule.Of(ParseError.FramingField)}"),
             Encoding.ASCII.GetString(c.ReadResponse(1).Body));
 
         c.SendRequest(3, path: "/dated");

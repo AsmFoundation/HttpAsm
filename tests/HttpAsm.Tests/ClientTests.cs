@@ -13,7 +13,7 @@ using Microsoft.Extensions.Logging;
 namespace HttpAsm.Tests;
 
 /// <summary>What one httpasm_client_send reported, copied out of the client's buffers.</summary>
-/// <param name="Result">0, -HTTPASM_ERROR_*, or -errno.</param>
+/// <param name="Result">0, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_*) (<see cref="ErrorRule"/>), a TLS code, or -errno.</param>
 /// <param name="Status">The status (0 when the call failed).</param>
 /// <param name="Fields">The header fields.</param>
 /// <param name="Body">The decoded body.</param>
@@ -432,21 +432,23 @@ public sealed class ClientTests
     /// <summary>
     /// A chunked answer's trailers take the client's field records the head left
     /// (HTTPASM_CLIENT_FIELDS, 256): after a head of one field, 255 trailer fields are read whole
-    /// and 256 are refused with -HTTPASM_ERROR_TOO_MANY_FIELDS. A malformed trailer line is
-    /// refused with its own rule. The client returned a parser's status there (-431, -400) until
-    /// 2026-11-27, against its contract (-HTTPASM_ERROR_* for an invalid response):
+    /// and 256 are refused with TOO_MANY_FIELDS. A malformed trailer line is refused with its own
+    /// rule - each answered -(HTTPASM_ERROR_RULE + the rule), apart from every errno: a bare CR
+    /// in a value (FIELD_VALUE, 12) was -12 until M3 step 7d, ENOMEM's number too. The client
+    /// returned a parser's status there (-431, -400) until 2026-11-27, against its contract:
     /// tests/fuzz/client's 10-minute campaign found its oracle allowing the trailers only the
     /// head's 128 records, and the oracle also took any result below -37 for I/O.
     /// </summary>
     /// <param name="trailers">How many trailer fields the answer carries.</param>
     /// <param name="extra">A last trailer line, or empty.</param>
-    /// <param name="result">0, or the -HTTPASM_ERROR_* expected.</param>
+    /// <param name="result">0, or the -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_*) expected.</param>
     [Theory]
     [InlineData(255, "", 0)]
-    [InlineData(256, "", -(int)ParseError.TooManyFields)]
-    [InlineData(1, "Bad Name: x\r\n", -(int)ParseError.WhitespaceBeforeColon)]
-    [InlineData(1, "X-Folded: a\r\n b\r\n", -(int)ParseError.ObsFold)]
-    [InlineData(1, "X-Bare: a\n", -(int)ParseError.BareLf)]
+    [InlineData(256, "", -(ErrorRule.Base + (int)ParseError.TooManyFields))]
+    [InlineData(1, "Bad Name: x\r\n", -(ErrorRule.Base + (int)ParseError.WhitespaceBeforeColon))]
+    [InlineData(1, "X-Folded: a\r\n b\r\n", -(ErrorRule.Base + (int)ParseError.ObsFold))]
+    [InlineData(1, "X-Bare: a\n", -(ErrorRule.Base + (int)ParseError.BareLf))]
+    [InlineData(1, "X-Cr: a\rb\r\n", -(ErrorRule.Base + (int)ParseError.FieldValue))]   // once -12: ENOMEM's number too
     public void BoundsTrailersByTheClientsRecords(int trailers, string extra, int result)
     {
         Platform.RequireLinuxX64();
@@ -471,14 +473,17 @@ public sealed class ClientTests
     /// Protocols) to a request that asked for no upgrade. A 101 is no interim answer to skip:
     /// after it the connection speaks another protocol (RFC 9110 15.2.2), one a server must not
     /// switch to unasked (RFC9110-7.8-5#3), so the octets after it are not this client's to read
-    /// as HTTP/1.1 (-HTTPASM_ERROR_STATUS, 25). The fuzzer's oracle once skipped it as an
+    /// as HTTP/1.1 (STATUS's rule code, -(HTTPASM_ERROR_RULE + 25)). The fuzzer's oracle once skipped it as an
     /// interim answer, and CI's fuzzing caught the difference (2026-11-26, the seed
     /// tests/fuzz/seeds/client/switching-protocols). A Content-Length of 5.7 GB followed by five
     /// octets and the close is that close in a body: the client grows its input as octets
     /// arrive, and never asks for the named size up front (it did: tests/fuzz/client's CI run
     /// of 2026-11-26 reported "malloc(5777777824)"; the seed huge-content-length keeps the
-    /// fuzzer's memory limit on it). And a server that stalls inside each framing - a length,
-    /// a chunk, the trailers, a body delimited by the close - fails it with the timeout.
+    /// fuzzer's memory limit on it). A chunk-size that is no hexadecimal number is the chunked
+    /// coding's rule broken (CHUNK's code, -(HTTPASM_ERROR_RULE + 26): no case judged the code
+    /// until the rule codes' mutations found its conversion untested). And a server that stalls
+    /// inside each framing - a length, a chunk, the trailers, a body delimited by the close -
+    /// fails it with the timeout.
     /// </summary>
     /// <param name="answer">The canned server's answer.</param>
     /// <param name="close">Whether it closes after it.</param>
@@ -487,8 +492,9 @@ public sealed class ClientTests
     [InlineData("HTTP/1.1 2000 OK\r\n\r\n", true, -400)]
     [InlineData("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort", true, -104)]
     [InlineData("", false, -110)]
-    [InlineData("HTTP/1.1 101 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", true, -25)]
+    [InlineData("HTTP/1.1 101 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", true, -(ErrorRule.Base + (int)ParseError.Status))]
     [InlineData("HTTP/1.1 200 OK\r\nContent-Length: 5777777777\r\n\r\nhello", true, -104)]
+    [InlineData("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nok\r\n0\r\n\r\n", true, -(ErrorRule.Base + (int)ParseError.Chunk))]
     [InlineData("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort", false, -110)]
     [InlineData("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel", false, -110)]
     [InlineData("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-T: 1\r\n", false, -110)]
@@ -698,7 +704,7 @@ public sealed class ClientTests
         using var server = new TestServer(x => x.Respond(200, x.Fields.Count.ToString(System.Globalization.CultureInfo.InvariantCulture)));
         using var client = new AsmClient(server.Port);
 
-        Assert.Equal(-(int)ParseError.Method, client.Send("G T", "/").Result);
+        Assert.Equal(ErrorRule.Of(ParseError.Method), client.Send("G T", "/").Result);
         (string, string)[] fields = [.. Enumerable.Range(0, 8).Select(i => ($"X-Large-{i}", new string('v', 1000)))];
         Assert.Equal("9", client.Send("GET", "/", "", 0, fields).Text);         // Host and the eight
     }

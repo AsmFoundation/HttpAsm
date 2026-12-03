@@ -2778,7 +2778,7 @@ internal static unsafe partial class Native
     /// <param name="body">The body.</param>
     /// <param name="length">Its length.</param>
     /// <param name="response">Receives the response.</param>
-    /// <returns>0, -HTTPASM_ERROR_*, or -errno.</returns>
+    /// <returns>0, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_*) (<see cref="ErrorRule"/>), a TLS code, or -errno.</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_client_send")]
     internal static partial int ClientSend(nint client, HttpRequest* request, byte* body, nuint length, ClientResponse* response);
 
@@ -2820,7 +2820,7 @@ internal static unsafe partial class Native
     /// <param name="output">Receives the body.</param>
     /// <param name="capacity">Its room.</param>
     /// <param name="result">Receives what happened, or null.</param>
-    /// <returns>The body's octets, or a negated errno, HTTPASM_ERROR_* rule or HTTPASM_ERROR_FETCH_* code.</returns>
+    /// <returns>The body's octets, or a negated errno, rule code (<see cref="ErrorRule"/>) or HTTPASM_ERROR_FETCH_* code.</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_fetch")]
     internal static partial long Fetch(FetchOptions* options, byte* uri, nuint length, byte* output, nuint capacity, FetchResult* result);
 

@@ -166,6 +166,14 @@ typedef struct httpasm_request {
 #define HTTPASM_ERROR_TLS_ALERT           0x1000
 #define HTTPASM_ERROR_TLS_PEER            0x0100
 
+/* The HTTP clients: an HTTP rule broken - by the response, or by the request the writer refused -
+ * as an error code: httpasm_client_send (and httpasm_fetch and httpasm_ocsp_fetch, which return
+ * its answers) answer -(HTTPASM_ERROR_RULE + the rule's HTTPASM_ERROR_*). Footgun fixed in M3
+ * step 7d: the rules alone (1 to 37) were errno's numbers too - -12 meant HTTPASM_ERROR_FIELD_VALUE
+ * and ENOMEM, -32 a rule and EPIPE. Above every errno (Linux's stay below 4096), apart from the TLS
+ * codes (0x1000 to 0x11FF) and the fetch's (0x2001 on), so no code is two things. */
+#define HTTPASM_ERROR_RULE                0x3000
+
 /* What a server answers (48 octets), for httpasm_h1_write_response. flags is in and out. */
 typedef struct httpasm_response {
     const httpasm_field *fields;    /* the handler's fields; never Content-Length,
@@ -5555,10 +5563,11 @@ int httpasm_exchange_defer(httpasm_exchange *exchange);
 /* Answers the exchange: status, the caller's fields (the library adds Date, Content-Length or
  * chunked, Connection), and the body (left out for HEAD, 1xx, 204, 304). In the handler, or
  * after httpasm_exchange_defer from any thread; once. The fields and body are copied before it
- * returns. 0; -HTTPASM_ERROR_* when the status or a field is refused (nothing sent: answer
- * again); -EINVAL when already answered; -ENOMEM. Footgun: a 2xx to CONNECT is refused
- * (-HTTPASM_ERROR_STATUS), because it would start a tunnel the server cannot carry yet; answer
- * CONNECT with a 4xx or 5xx (501, 405). */
+ * returns. 0; -(HTTPASM_ERROR_RULE + the rule's HTTPASM_ERROR_*) when the status or a field is
+ * refused (nothing sent: answer again); -EINVAL when already answered; -ENOMEM - apart since M3
+ * step 7d: the rules alone shared errno's numbers (-12 FIELD_VALUE and ENOMEM). Footgun: a 2xx to
+ * CONNECT is refused (STATUS's code), because it would start a tunnel the server cannot carry
+ * yet; answer CONNECT with a 4xx or 5xx (501, 405). */
 int httpasm_exchange_respond(httpasm_exchange *exchange, uint16_t status,
                              const httpasm_field *fields, uint32_t count, const uint8_t *body,
                              size_t length);
@@ -5609,9 +5618,10 @@ httpasm_client *httpasm_client_connect(uint32_t address, uint16_t port, uint32_t
 /* Sends a request (method, target, authority as Host, fields; flags HTTPASM_REQUEST_CLOSE or
  * _EXPECT_CONTINUE; the framing is the client's: Content-Length when there is a body or the
  * method defines one) and reads the final response whole: 1xx skipped, the body by its framing
- * (chunked decoded, trailers apart, or until the close). 0; -HTTPASM_ERROR_* for a request the
- * writer refuses (nothing sent) or an invalid response (connection closed; a trailer section's
- * rule too, and the limits of HTTPASM_CLIENT_FIELDS); -errno for I/O
+ * (chunked decoded, trailers apart, or until the close). 0; -(HTTPASM_ERROR_RULE + the rule's
+ * HTTPASM_ERROR_*) for a request the writer refuses (nothing sent) or an invalid response
+ * (connection closed; a trailer section's rule too, and the limits of HTTPASM_CLIENT_FIELDS:
+ * HTTPASM_ERROR_TOO_MANY_FIELDS); -errno for I/O
  * (ETIMEDOUT, ECONNRESET, ENOMEM; connection closed) - httpasm_client_limit's bounds among them:
  * -EMSGSIZE for a response past its max_response, -ETIMEDOUT past its total_ms (connection
  * closed); -ENOTCONN once the connection is closed,
@@ -5782,7 +5792,8 @@ typedef struct httpasm_fetch_result {
     uint32_t reserved;
 } httpasm_fetch_result;
 
-/* The fetch's own failures, negated - above every errno, HTTPASM_ERROR_* rule and TLS code. */
+/* The fetch's own failures, negated - above every errno, apart from the rule (HTTPASM_ERROR_RULE)
+ * and TLS (HTTPASM_ERROR_TLS_ALERT) codes. */
 #define HTTPASM_ERROR_FETCH_URI         0x2001  /* no http URI (httpasm_url_read's -1) */
 #define HTTPASM_ERROR_FETCH_UNSUPPORTED 0x2002  /* a URI the library does not fetch (its -2:
                                                    https, ldap, an IP-literal...) */
@@ -5801,7 +5812,7 @@ typedef struct httpasm_fetch_result {
  * -ETIMEDOUT (total_ms passed: in resolution, a connect, the request or the response), -EMSGSIZE
  * (a body past capacity), httpasm_client_connect's -errno (the last address tried:
  * -ECONNREFUSED...), and httpasm_client_send's (-ECONNRESET, an invalid response's
- * -HTTPASM_ERROR_*). result (NULL: not wanted) is written whole on every answer. */
+ * -(HTTPASM_ERROR_RULE + rule)). result (NULL: not wanted) is written whole on every answer. */
 int64_t httpasm_fetch(const httpasm_fetch_options *options, const uint8_t *uri, size_t length,
                       uint8_t *out, size_t capacity, httpasm_fetch_result *result);
 

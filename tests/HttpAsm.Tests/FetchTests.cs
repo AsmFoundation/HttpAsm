@@ -392,7 +392,7 @@ public sealed unsafe class FetchTests
         Platform.RequireLinuxX64();
         using var responder = new FetchResponder(_ => FetchResponder.Reply.Of("HTTP/1.1 200 OK\nContent-Length: 1\r\n\r\nx"));
         Fetched f = Get($"http://127.0.0.1:{responder.Port}/x", Local());
-        Assert.Equal(-(long)ParseError.BareLf, f.Code);
+        Assert.Equal(ErrorRule.Of(ParseError.BareLf), f.Code);
         Assert.Equal(0, f.Result.Status);
         Assert.Equal(Loopback, f.Result.Address);
     }

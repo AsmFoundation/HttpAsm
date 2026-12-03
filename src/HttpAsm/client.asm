@@ -604,9 +604,9 @@ client_receive:
 ;   Sends a request and reads its final response (see this file's header). request gives the
 ;   method, target, authority (sent as Host), fields, and in flags HTTPASM_REQUEST_CLOSE (ask to
 ;   close after) or _EXPECT_CONTINUE; the framing is the client's: Content-Length when there is
-;   a body or the method defines one (POST, PUT, PATCH). Returns 0; -HTTPASM_ERROR_* for a
-;   request the writer refuses (nothing sent, the connection unchanged) or an invalid response
-;   (the connection closed); -errno for I/O (ETIMEDOUT, ECONNRESET when the server closed before
+;   a body or the method defines one (POST, PUT, PATCH). Returns 0; -(HTTPASM_ERROR_RULE + the
+;   rule's HTTPASM_ERROR_*) for a request the writer refuses (nothing sent, the connection
+;   unchanged) or an invalid response (the connection closed); -errno for I/O (ETIMEDOUT, ECONNRESET when the server closed before
 ;   a whole response, ENOMEM) with the connection closed; -ENOTCONN once it is.
 ;   Before sending, the connection must be quiet: -ECONNRESET when the server closed it while
 ;   idle (the request was not sent: safe to retry on a new connection), -EPROTO when it sent
@@ -731,7 +731,7 @@ httpasm_client_send:
     lea     rdx, [rsp + S_REQUEST]
     call    httpasm_h1_write_request
     test    rax, rax
-    js      .out                            ; refused: nothing sent
+    js      .request_refused                ; refused: nothing sent
     jnz     .head_written
     mov     rsi, [rbx + client.wcap]        ; no room: twice as much
     shl     rsi, 1
@@ -1056,7 +1056,7 @@ httpasm_client_send:
     je      .trailers_fit                   ; an empty section fits whatever the room
     cmp     dword [rsp + S_NO_ROOM], 0
     je      .trailers_fit
-    mov     rax, -HTTPASM_ERROR_TOO_MANY_FIELDS ; a field the records have no room for
+    mov     rax, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_TOO_MANY_FIELDS) ; a field the records have no room for
     jmp     .broken
 .trailers_fit:
     add     rax, [rsp + S_BODY_END]
@@ -1127,20 +1127,26 @@ httpasm_client_send:
     xor     eax, eax
     jmp     .out
 
+.request_refused:
+    ; The writer's refusal names the request's rule (-HTTPASM_ERROR_*): answered as a rule,
+    ; -(HTTPASM_ERROR_RULE + rule), apart from every errno - the rules alone were errno's
+    ; numbers too (-12 FIELD_VALUE and ENOMEM). Nothing was sent: the connection stays.
+    sub     rax, HTTPASM_ERROR_RULE
+    jmp     .out
 .bad_status:
-    mov     rax, -HTTPASM_ERROR_STATUS
+    mov     rax, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_STATUS)
     jmp     .broken
 .bad_response_length:
-    mov     rax, -HTTPASM_ERROR_CONTENT_LENGTH
+    mov     rax, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_CONTENT_LENGTH)
     jmp     .broken
 .bad_response_chunk:
-    mov     rax, -HTTPASM_ERROR_CHUNK
+    mov     rax, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_CHUNK)
     jmp     .broken
 .bad_trailers:
     ; The trailer parser's refusal names its rule in edx (its status, -400 or -431, is no
     ; HTTPASM_ERROR_* code: this function returned it as is until 2026-11-27, against its
     ; contract, which tests/fuzz/client's oracle let pass by taking anything below -37 for I/O).
-    mov     eax, edx
+    lea     eax, [rdx + HTTPASM_ERROR_RULE]
     neg     rax
     jmp     .broken
 .bad_response:
@@ -1149,7 +1155,7 @@ httpasm_client_send:
     movzx   ecx, word [r15 + httpasm_client_response.head + httpasm_response_head.error]
     test    ecx, ecx
     jz      .broken
-    mov     eax, ecx
+    lea     eax, [rcx + HTTPASM_ERROR_RULE]
     neg     rax
     jmp     .broken
 .reset:

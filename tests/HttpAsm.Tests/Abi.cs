@@ -1065,6 +1065,25 @@ internal static class Abi
     public const int TargetAsterisk = 4;
 }
 
+/// <summary>
+/// How the calls that answer both rules and errno's - httpasm_client_send (the fetches return its answers) and
+/// httpasm_exchange_respond - answer a broken HTTP rule (httpasm.h's HTTPASM_ERROR_RULE): -(<see cref="Base"/> + the
+/// rule's <see cref="ParseError"/>), apart from every errno. The rules alone (1 to 37) were errno's numbers too until
+/// M3 step 7d: -12 meant FieldValue and ENOMEM, -22 TeUnknown and EINVAL. The parsers and writers, which answer rules
+/// alone, still answer -rule.
+/// </summary>
+internal static class ErrorRule
+{
+    /// <summary>HTTPASM_ERROR_RULE: above every errno (Linux's stay below 4096), apart from the TLS codes (0x1000)
+    /// and the fetch's (0x2001).</summary>
+    public const int Base = 0x3000;
+
+    /// <summary>The answer for a rule (a theory's constant takes <c>-(ErrorRule.Base + (int)rule)</c> instead).</summary>
+    /// <param name="rule">The rule broken.</param>
+    /// <returns>-(<see cref="Base"/> + rule).</returns>
+    public static int Of(ParseError rule) => -(Base + (int)rule);
+}
+
 /// <summary>httpasm.h's HTTPASM_ERROR_* values (public: theory tests take them as parameters).</summary>
 public enum ParseError
 {

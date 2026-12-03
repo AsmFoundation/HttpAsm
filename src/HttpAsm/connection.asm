@@ -687,8 +687,10 @@ conn_rebase:
 ;   The request's version and method (the current one, or HTTP/1.1 GET when the head could not
 ;   be parsed) decide the framing. Date is the worker's cached value. A connection that does not
 ;   persist (RFC 9112 9.3) is closed after the response, which says so.
-;   Out: eax = 0, -HTTPASM_ERROR_* (the writer refused the fields; nothing was written), or
-;   -ENOMEM. Clobbers every caller-saved register. Keeps rbx, rbp, r12-r15.
+;   Out: eax = 0, -(HTTPASM_ERROR_RULE + the rule's HTTPASM_ERROR_*) (the writer refused the
+;   status or a field; nothing was written), or -ENOMEM - apart: the rule alone was errno's
+;   number too (FIELD_VALUE 12, ENOMEM's), and httpasm_exchange_respond hands this to the
+;   application as it is. Clobbers every caller-saved register. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 global ha_conn_respond:function hidden (ha_conn_respond.end - ha_conn_respond)
 align 16
@@ -747,7 +749,7 @@ ha_conn_respond:
     mov     rdx, rsp
     call    httpasm_h1_write_response
     test    rax, rax
-    js      .out                            ; refused: eax = -HTTPASM_ERROR_*
+    js      .writer_refused                 ; refused: eax = -HTTPASM_ERROR_*
     jnz     .head_written
     shl     r15, 1                          ; the head did not fit: twice the room
     jmp     .write_head
@@ -774,6 +776,9 @@ ha_conn_respond:
     add     [rbx + conn.wlen], r13
 .done:
     xor     eax, eax
+    jmp     .out
+.writer_refused:
+    sub     eax, HTTPASM_ERROR_RULE         ; the rule's code, -(HTTPASM_ERROR_RULE + rule)
 .out:
     add     rsp, httpasm_response_size + 8
     pop     r15

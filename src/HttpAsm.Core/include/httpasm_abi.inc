@@ -136,6 +136,14 @@ HTTPASM_ERROR_H2_AUTHORITY          equ 37  ; :authority empty, not uri-host [ "
 HTTPASM_ERROR_TLS_ALERT             equ 0x1000
 HTTPASM_ERROR_TLS_PEER              equ 0x0100
 
+; The HTTP clients: an HTTP rule broken - by the response, or by the request the writer refused -
+; as an error code: httpasm_client_send (and the fetches, which return its answers) answer
+; -(HTTPASM_ERROR_RULE + the rule's HTTPASM_ERROR_*). The rules alone (1 to 37) were errno's
+; numbers too - -12 meant HTTPASM_ERROR_FIELD_VALUE and ENOMEM, -32 a rule and EPIPE (found in M3
+; step 7d). Above every errno (Linux's stay below 4096), apart from the TLS codes (0x1000 to
+; 0x11FF) and the fetch's (0x2001 on), so no code is two things.
+HTTPASM_ERROR_RULE                  equ 0x3000
+
 ; -----------------------------------------------------------------------------
 ; httpasm_response: what a server answers (48 octets), for httpasm_h1_write_response. flags is
 ; in and out: the writer reports how the body must be framed.
