@@ -5005,6 +5005,137 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
           without revocation and the OCSP read, no difference (two rows undecided, their
           processes disagreeing); the validated cases have no row for e952ec8e, whose
           configurations end 40 octets sooner (benchmarks/README.md).
+      - **7d: fetching** (first part done 2026-12-03: the transport; the cache, the online
+        verification and the engines' hook follow). What certificates name, fetched by the library
+        itself - a CRL distribution point's CRL, an AIA's OCSP responder and caIssuers - under a
+        policy for what may be reached and bounds on what it costs.
+        - **CRL files** (trust.asm, `httpasm_crl_store_load` / `_free`): the trust store loader's
+          twin over the same reading (files, directories, 64 MiB at most) - each file turned into
+          records as it lands (a DER CRL whole when its first octet is a SEQUENCE's, else a PEM
+          text's "X509 CRL" blocks), then one malloc holding the store and the room
+          `httpasm_crl_store_room` sizes for them; refused CRLs counted in `skipped`.
+        - **The URI** (semantics/url.asm, `httpasm_url_read`, 32 octets): an http URI read as RFC
+          3986 has it - the scheme case-insensitively, "//", the authority by HA_URI_HOST (the
+          rule every entry point shares: no userinfo, RFC 9110 4.2.4), a port of 1 to 65535 (empty:
+          80), the path and query (no "[" or "]"), the fragment checked and dropped, nothing
+          decoded; a dotted quad by the grammar flagged with its address. -2 for what the library
+          does not fetch: another scheme (https needs a validation of its own: RFC 5280's http
+          avoids the chicken and egg), an IP-literal, a pct-encoded name (a resolver takes names;
+          IDNA is not made) - after every part is checked, so -1 always means malformed.
+        - **The client's bounds** (client.asm, `httpasm_client_limit`): a response's octets
+          (-EMSGSIZE: a Content-Length past them at the head, before any body is waited for; a TLS
+          record whose plaintext would pass them, nothing of it copied) and a send's whole time (a
+          deadline each wait polls against, the connect's own timeout still bounding each wait; sends
+          that never block under it; a call interrupted, or finding nothing after its poll, made
+          again - only the time ends a send). Without them a server set the cost: the input grew as
+          long as octets came, and one octet per timeout held a send for ever.
+        - **The fetch** (fetch.asm, `httpasm_fetch`, `httpasm_ocsp_fetch`, `httpasm_resolve`): the
+          URI read, its name resolved (getaddrinfo by default; the caller's resolver plugs in),
+          each address judged by the policy and the first allowed one connected to, one request with
+          Host the URI's authority octet for octet (RFC 9112 3.2) and Connection: close, a 200's body
+          copied into the caller's room - no redirect followed, no proxy. OCSP (RFC 6960 A.1 as RFC
+          9919 6 has it): GET when the whole URL - the URI's start as written, the path, a "/", the
+          request's base64 with "+", "/" and "=" percent-encoded - is 255 octets or fewer, POST with
+          application/ocsp-request otherwise or to a URI with a query. Cache-Control and Age read
+          as RFC 9111 has them (the first max-age, an invalid one stale, 2^31 at most, the first
+          valid Age; no-store, no-cache): guidance for 7d's cache, the response's own nextUpdate
+          deciding (RFC 9919 8.5).
+        - **The policy** (`httpasm_fetch_address_allowed`): the URI is the certificate's, and anyone
+          writes certificates - a peer's chain chooses what gets fetched. By default only what IANA's
+          IPv4 Special-Purpose Address Registry (RFC 6890) calls globally reachable;
+          HTTPASM_FETCH_ALLOW_LOOPBACK, _PRIVATE (RFC 1918, 6598, the documentation and benchmarking
+          nets) and _LINK_LOCAL (where clouds' metadata services answer) open the rest; 0.0.0.0/8
+          (which reaches the local host), multicast and 240/4 never. The address judged is the one
+          connected to, after resolution: "localhost", "2130706433" and "0x7f.1" are all loopback,
+          and a name's addresses are tried in turn, the refused ones skipped.
+        - **Decisions**: http alone (https and LDAP passed over as RFC 5280 expects); IPv4 alone
+          (the client's); no redirects, no proxies; the body's syntax is its reader's to judge;
+          getaddrinfo has no timeout of its own - resolv.conf bounds it, a caller's resolver can
+          bound it harder (the footgun is in the header); -2 from the reader is a URI to pass over,
+          never an error to fail a verification with.
+        - **Found on the way**: the M1 client's input grew without a bound and its timeout bounded
+          each wait, not their sum (the client's bounds above); the first fetch rebuilt Host
+          from the port it read, dropping a ":80" or a leading zero, against RFC 9112 3.2's
+          "identical" (found while writing its mutations: Host is now the URI's own octets); under
+          a deadline a read's EAGAIN was a timeout while a send's polled again (both poll again
+          now: only the time ends a send); and three paths no test had reached, each now with the
+          test that does - the loaders' directory loop failing a load on memory (a take grows the
+          text only for a file past the room its reads left: faults.c's CRL directory holds 190 KiB
+          and every load is judged whole under allocation failures), a send's "poll again" after
+          EAGAIN (seccomp fails it in tests/native/deadline.c), and the fetch's request-target
+          built flush against its frame's top (an octet past it lands on a saved register:
+          tests/native/registers.c). Open, for its own commit: the client's -HTTPASM_ERROR_* rule
+          codes (1 to 37) share their numbers with errno's (-12 is FIELD_VALUE and ENOMEM).
+        - **Proof**: `UrlTests` (7: the structure; 43 http URIs into their parts, 69 refusals, 22
+          passed over - each also the reference's -; every octet in ten places; 20,000 mutated URIs
+          against a reference written from RFC 3986's ABNF as regular expressions; reads at a guard
+          page's end, a length past 4 GiB refused before any octet is read), `AuthorityTests` (the
+          reader as the authority rule's ninth entry point: every vector), `FetchTests` (28 tests over
+          a scripted loopback server keeping every request: GETs and their targets, framings,
+          statuses and redirects, the bounds in octets and time, the policy at every RFC 6890
+          range's edges and on 100,000 random addresses against a C# table of the registry, names
+          judged by their address, several addresses in turn, resolvers slow and refused, the
+          defaults, Cache-Control and Age in 40 shapes, OCSP's GET line octet for octet at its 255 -
+          its encoding ending in a plain character, in "%3D" and in "%3D%3D" -, POST, no-cache, and
+          OpenSSL 3.0.13's and 3.5.9's own responder answering our request by GET and by POST),
+          `ClientTests` (BoundsAResponseInOctets, BoundsASendInTime), `HttpsClientTests`
+          (BoundsASendOverTls; BoundsTlsReadsInOctetsAndTime: a chunked answer whole in one record
+          past the bound, a silent server under the total), `CrlStoreTests` (the loader, its DER
+          file's CRL listing 64 certificates: the room is sized from the counts); tests/native's
+          `resolve` (getaddrinfo interposed), `deadline` (new: EINTR and EAGAIN failed once at
+          every call of ten entries - sendmsg, sendto, recvfrom, poll, cleartext and TLS - by
+          seccomp's user notification, 581 runs, each answer whole; a stopped server under an 8 KiB
+          send buffer, each request ended at its 400 ms total, not the connect's 3 s), `registers`
+          (new: sentinels in rbx, rbp and r12-r15 around 48 calls of the fetch's entry points,
+          targets at the frame's top among them), `faults` (the CRL loads and five fetches under
+          every allocation and system call failed in turn - 1,600 whole scenarios, 24 CRL loads and
+          88 fetches refused - each directory loaded alone too, every load that succeeds judged
+          whole while only allocations fail); mutation testing (104: url.asm's 24, fetch.asm's 53,
+          client.asm's 14 and trust.asm's 10, then f23b, r1 and r2 - 87 caught at first, each of the
+          14 survivors then taken by a test written for it: u22 (a 4 GiB length at a guard page's
+          end), f19 (the 255 line on a percent-encoding), f29 (a slow resolver of refused
+          addresses), c9 and c14 (BoundsTlsReadsInOctetsAndTime), t4 (a DER CRL with entries), f50
+          and f52 (resolve), c8 and c11 (deadline's EAGAIN), f23 (its bound made exact and its
+          buffer moved flush to the frame's top, then f23b: registers), t7 (faults' 190 KiB
+          directory) - but two equivalent: c2, the input's growth past the bound, which no read
+          fills; c10, a TLS send without MSG_DONTWAIT - one record a send, which Linux queues whole
+          without waiting for room on any GSO path (deadline.c says why); the new read rule's r1 and
+          r2 caught by deadline); fuzzing (`url`, `fetch` and `crl_load` new - the reader against a
+          C reference of the grammar with inet_pton for IPv6; the fetcher against a server thread
+          answering the input, with client.c's oracle, its own reading of Cache-Control and Age and
+          the OCSP request's form and line; the loader against the store's own DER and PEM adders -
+          and `client`, `client_tls`, whose code changed: 71.3 million inputs, the five in parallel
+          - url 60 million, fetch 3.5, crl_load 3, client 3, client_tls 1.8 - no finding but
+          slow-unit artifacts of WSL's clock steps, each input about 20 ms alone; the corpora merged:
+          url 438, fetch 534, crl_load 237, client 129 -> 184, client_tls 201 -> 202); the coverage
+          gate (the whole suite at every tier on both backends, the natives and the replays: url.asm
+          every block and edge, fetch.asm every block and every edge but one race; first run, 14
+          markers unrun - deadline.c's runs ended by _exit, which never wrote their marks; a client
+          connected with no timeout of its own under a total; a TLS input growing under a bound (a
+          Content-Length body's input is sized at the head); an OCSP fetch's NULL result; a room as
+          large as size_t counts - each now run; 7 listed: five edges of HA_URI_HOST's expansion in
+          httpasm_url_read that its authority's end excludes ('/', '?', the empty host), the fetch's
+          race between two checks of the time left, a DER take's growth the reads' 64 KiB of slack
+          rules out; the idle peek's EINTR retired from the list, deadline.c injecting it; and a
+          clock step's "certificate is not yet valid" in TlsClientInteropTests, the credentials
+          openssl makes now dated a day back by `ca -selfsign`; then 7,925 of 7,962 blocks and
+          19,802 of 20,200 edges run, the rest listed); the full suite (3,652 tests at v1, v2 and v3
+          on epoll and at v3 on io_uring, all passing; on the way two tests that failed by their own
+          design, each fixed in it: RestingWorkerTests judged the whole process's CPU over its quiet
+          second, and the runtime's tiered compiler working through one (290 ms, every worker idle)
+          failed it twice - it now judges the threads the server started, which no name picks out
+          (the old epoll spin put back showed its worker named ".NET TP Worker", its creator's), the
+          spin still caught at 1,090 ms; and ChainTests.TrustsTheEndEntityAsItself made anchors
+          until one matched a first one's DER length, which 200 tries missed once - a pair of one
+          length is now taken from a pool).
+        - **Benchmarks** (`rivals/url_read` and `rivals/fetch`, new; benchmarks/README.md has the
+          table): a URI a certificate names read into its parts in 68 to 140 ns, 2.3x to 6.7x
+          OpenSSL's `OSSL_HTTP_parse_url` (3.0.13 and 3.5.9: it copies each part into memory it
+          allocates), no tier differing (no vector code: a URI is tens of octets); a 2 KiB body
+          fetched by GET on loopback, one connection a call, in 72 us against `OSSL_HTTP_get`'s
+          132 us (1.8x both versions' - the kernel's connect, sends, reads and closes are most of
+          either); `bench.sh ab 25e76623` on `rivals/trust_store_load`, its loader now serving CRL
+          files too: no difference at either tier in three runs of three processes.
    8. **Certificate Transparency.** SCTs from the certificate, the TLS extension and OCSP
       (RFC 6962; RFC 9162's version 2 read), their signatures checked against a supplied log
       list, and a policy (how many, from which logs, by the certificate's lifetime).

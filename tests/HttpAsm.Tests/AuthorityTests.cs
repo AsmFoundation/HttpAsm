@@ -4,14 +4,17 @@ namespace HttpAsm.Tests;
 
 /// <summary>
 /// One authority rule for every entry point (semantics/authority.inc and semantics/ipv6.asm).
-/// Each authority of <see cref="Authorities"/> goes to all eight entry points: HTTP/1.1's Host,
-/// absolute-form target and CONNECT target, as parsed and as written, and HTTP/2's :authority
-/// (a GET's and a CONNECT's) and Host. Each must give the verdict of RFC 3986's uri-host
-/// [ ":" port ], plus only that entry point's own documented rule:
+/// Each authority of <see cref="Authorities"/> goes to all nine entry points: HTTP/1.1's Host,
+/// absolute-form target and CONNECT target, as parsed and as written, HTTP/2's :authority
+/// (a GET's and a CONNECT's) and Host, and the URI reader the fetcher uses (M3 step 7d's
+/// httpasm_url_read). Each must give the verdict of RFC 3986's uri-host [ ":" port ], plus
+/// only that entry point's own documented rule:
 /// <list type="bullet">
 /// <item>an http(s) URI's host may not be empty (RFC 9110 4.2.1);</item>
 /// <item>CONNECT needs a host and a port of 1 to 65535 (RFC 9112 3.2.3);</item>
-/// <item>HTTP/2's :authority may not be empty.</item>
+/// <item>HTTP/2's :authority may not be empty;</item>
+/// <item>the URI reader needs a host and a port of 1 to 65535 when one is given, and passes
+/// over (-2, not -1) a host it cannot reach: an IP-literal, or one with a pct-encoding.</item>
 /// </list>
 /// The rule is one macro assembled into each version's code. An authority one entry point
 /// accepts and another refuses can be played against a hop of the other version, which is how
@@ -180,6 +183,20 @@ public sealed unsafe class AuthorityTests
             Expect("HTTP/1.1 absolute-form, written", host && namesHost, H1Messages.WriteRequest("GET", $"http://{authority}/", "h").Result > 0);
         }
 
+        // The URI reader, which reads the authority of a URI a certificate names: valid for a
+        // valid uri-host with a host and a port of 1 to 65535 or none (PortInRange is read only
+        // then), and -2 rather than 0 for a host the fetcher cannot reach.
+        if (authority.IndexOfAny(['/', '?', '#']) < 0)
+        {
+            bool url = host && namesHost && PortInRange(authority);
+            int expected = !url ? -1 : authority.StartsWith('[') || authority.Contains('%') ? -2 : 0;
+            int actual = UrlTests.Read($"http://{authority}/").Result;
+            if (actual != expected)
+            {
+                verdicts.Add($"URI reader: expected {expected}, got {actual}");
+            }
+        }
+
         Expect("HTTP/1.1 CONNECT, written", connect, H1Messages.WriteRequest("CONNECT", authority, authority).Result > 0);
         Expect("HTTP/2 :authority", host && authority.Length > 0, Http2([(":method", "GET"), (":scheme", "http"), (":path", "/"), (":authority", authority)]));
         Expect("HTTP/2 CONNECT :authority", connect, Http2([(":method", "CONNECT"), (":authority", authority)]));
@@ -213,6 +230,23 @@ public sealed unsafe class AuthorityTests
         Assert.Contains('~', allowed.Select(o => (char)o));
         var pairs = allowed.Where(o => allowed.Contains(o ^ 0x20) && !char.IsAsciiLetter((char)o)).Select(o => $"0x{o:X2}").ToList();
         Assert.True(pairs.Count == 0, "pairs that fold alike: " + string.Join(", ", pairs));
+    }
+
+    /// <summary>Whether a valid authority's port, when it has one, is 1 to 65535: none, or ":" alone,
+    /// count as the default.</summary>
+    /// <param name="authority">An authority uri-host [ ":" port ] accepts (its port all digits).</param>
+    /// <returns>True when the URI reader takes its port.</returns>
+    private static bool PortInRange(string authority)
+    {
+        // An IP-literal's own colons sit inside its brackets: the port's ":" follows the "]".
+        int colon = authority.IndexOf(':', authority.StartsWith('[') ? authority.IndexOf(']') + 1 : 0);
+        if (colon < 0 || colon == authority.Length - 1)
+        {
+            return true;
+        }
+
+        System.Numerics.BigInteger port = System.Numerics.BigInteger.Parse(authority[(colon + 1)..]);
+        return port >= 1 && port <= 65535;
     }
 
     /// <summary>Whether httpasm_h1_parse_request takes a head.</summary>

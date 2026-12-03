@@ -1,0 +1,208 @@
+/*
+ * registers.c - the registers the System V x86-64 ABI says a callee keeps (rbx, rbp, r12-r15 and the stack pointer,
+ * the direction flag clear on return), kept by M3 step 7d's entry points: those whose frames hold what they build -
+ * httpasm_fetch's request-target (an empty path's "/" and a query of up to 255 octets, flush against its frame's top)
+ * and httpasm_ocsp_fetch's GET line (the request's base64 in the same 256 octets) - and the others step 7d added.
+ * An octet written past a frame's top lands on a register the entry point saved there, and the caller gets it back
+ * changed: no test that calls from C# or from C notices that (their compilers keep what they need wherever they
+ * like), so the step 7d mutation run's f23b - the frame's bound one octet too far, a 256-octet query built into 256
+ * octets of room plus the saved r15's lowest octet - passed every class.
+ *
+ * kept_call (below, in assembly) calls a function with up to eight integer arguments after loading sentinels into
+ * rbx, rbp and r12-r15 (DF clear, as the ABI has every call made), and answers which came back otherwise: a bit each
+ * for rbx, rbp, r12, r13, r14, r15, rsp, and DF set on return. Each call below is judged on both: its answer, and
+ * every bit 0.
+ *
+ * The calls need no network: each fetch's target is built before its address is judged, and 127.0.0.1 without
+ * HTTPASM_FETCH_ALLOW_LOOPBACK is refused (-HTTPASM_ERROR_FETCH_REFUSED) before any connect.
+ *
+ * Usage: registers
+ * Exit status: 0 when every call kept every register; 1 with the failing calls listed.
+ * Build: tests/native/build.sh.
+ */
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "httpasm.h"
+
+/* The trampoline's state: where it writes the changed registers' bits, and the stack pointer to compare. Globals,
+ * not statics: the assembly names them (hidden: the executable's own, reached rip-relative). */
+__attribute__((visibility("hidden"))) uint64_t *kept_changed;
+__attribute__((visibility("hidden"))) uint64_t kept_rsp;
+
+/* kept_call(fn, args, changed): calls fn(args[0], ..., args[7]) - six in registers, two on the stack - with
+ * sentinels in rbx, rbp, r12-r15 and rsp 16-aligned at the call, then writes to *changed a bit for each register
+ * that came back otherwise (1 rbx, 2 rbp, 4 r12, 8 r13, 16 r14, 32 r15, 64 rsp, 128 DF set), puts the stack pointer
+ * and DF right again (so a failing callee still returns here), and returns fn's rax. Not reentrant (the globals). */
+__asm__(
+    "    .intel_syntax noprefix\n"
+    "    .text\n"
+    "    .p2align 4\n"
+    "    .globl kept_call\n"
+    "    .type kept_call, @function\n"
+    "kept_call:\n"
+    "    push    rbx\n"
+    "    push    rbp\n"
+    "    push    r12\n"
+    "    push    r13\n"
+    "    push    r14\n"
+    "    push    r15\n"
+    "    sub     rsp, 8\n"                      /* six pushes, 8 and the return address: 16-aligned */
+    "    mov     [rip + kept_changed], rdx\n"
+    "    mov     [rip + kept_rsp], rsp\n"
+    "    mov     rax, rdi\n"
+    "    mov     r10, rsi\n"
+    "    push    qword ptr [r10 + 56]\n"        /* the stack arguments: the eighth, then the seventh */
+    "    push    qword ptr [r10 + 48]\n"
+    "    mov     rdi, [r10]\n"
+    "    mov     rsi, [r10 + 8]\n"
+    "    mov     rdx, [r10 + 16]\n"
+    "    mov     rcx, [r10 + 24]\n"
+    "    mov     r8, [r10 + 32]\n"
+    "    mov     r9, [r10 + 40]\n"
+    "    movabs  rbx, 0x1b1b1b1b1b1b1b1b\n"
+    "    movabs  rbp, 0x2b2b2b2b2b2b2b2b\n"
+    "    movabs  r12, 0x3c3c3c3c3c3c3c3c\n"
+    "    movabs  r13, 0x4d4d4d4d4d4d4d4d\n"
+    "    movabs  r14, 0x5e5e5e5e5e5e5e5e\n"
+    "    movabs  r15, 0x6f6f6f6f6f6f6f6f\n"
+    "    call    rax\n"
+    "    add     rsp, 16\n"
+    "    xor     r11d, r11d\n"
+    "    movabs  r10, 0x1b1b1b1b1b1b1b1b\n"
+    "    cmp     rbx, r10\n"
+    "    je      1f\n"
+    "    or      r11d, 1\n"
+    "1:  movabs  r10, 0x2b2b2b2b2b2b2b2b\n"
+    "    cmp     rbp, r10\n"
+    "    je      1f\n"
+    "    or      r11d, 2\n"
+    "1:  movabs  r10, 0x3c3c3c3c3c3c3c3c\n"
+    "    cmp     r12, r10\n"
+    "    je      1f\n"
+    "    or      r11d, 4\n"
+    "1:  movabs  r10, 0x4d4d4d4d4d4d4d4d\n"
+    "    cmp     r13, r10\n"
+    "    je      1f\n"
+    "    or      r11d, 8\n"
+    "1:  movabs  r10, 0x5e5e5e5e5e5e5e5e\n"
+    "    cmp     r14, r10\n"
+    "    je      1f\n"
+    "    or      r11d, 16\n"
+    "1:  movabs  r10, 0x6f6f6f6f6f6f6f6f\n"
+    "    cmp     r15, r10\n"
+    "    je      1f\n"
+    "    or      r11d, 32\n"
+    "1:  cmp     rsp, [rip + kept_rsp]\n"
+    "    je      1f\n"
+    "    or      r11d, 64\n"
+    "    mov     rsp, [rip + kept_rsp]\n"       /* back where the pops below expect it */
+    "1:  pushfq\n"
+    "    pop     r10\n"
+    "    test    r10d, 0x400\n"
+    "    jz      1f\n"
+    "    or      r11d, 128\n"
+    "    cld\n"
+    "1:  mov     r10, [rip + kept_changed]\n"
+    "    mov     [r10], r11\n"
+    "    add     rsp, 8\n"
+    "    pop     r15\n"
+    "    pop     r14\n"
+    "    pop     r13\n"
+    "    pop     r12\n"
+    "    pop     rbp\n"
+    "    pop     rbx\n"
+    "    ret\n"
+    "    .size kept_call, . - kept_call\n"
+    "    .att_syntax prefix\n");
+
+int64_t kept_call(const void *fn, const uint64_t *args, uint64_t *changed);
+
+static int failures;
+
+/* check: one call through kept_call, its answer and its registers judged; prints a failure.
+ *   what      the call's name.
+ *   fn        the entry point.
+ *   args      its eight arguments (the unused ones anything).
+ *   expected  its answer. */
+static void check(const char *what, const void *fn, const uint64_t args[8], int64_t expected)
+{
+    uint64_t changed = 0;
+    int64_t got = kept_call(fn, args, &changed);
+    if (got != expected || changed != 0) {
+        printf("registers: FAILED: %s answered %lld (%lld expected), changed:%s%s%s%s%s%s%s%s\n", what, (long long)got,
+               (long long)expected, changed & 1 ? " rbx" : "", changed & 2 ? " rbp" : "", changed & 4 ? " r12" : "",
+               changed & 8 ? " r13" : "", changed & 16 ? " r14" : "", changed & 32 ? " r15" : "",
+               changed & 64 ? " rsp" : "", changed & 128 ? " DF" : "");
+        failures++;
+    }
+}
+
+/* uri_with_target: "http://127.0.0.1:1" then a query target of exactly n octets ("?" then n - 1 "q"): an empty
+ * path, so the fetch builds "/" and the query (n + 1 octets) - in its frame up to n = 255, on the heap past it.
+ *   out  room for 19 + n octets.
+ *   n    the target's octets (1 at least).
+ * Returns the URI's length. */
+static size_t uri_with_target(char *out, size_t n)
+{
+    size_t at = (size_t)sprintf(out, "http://127.0.0.1:1?");
+    memset(out + at, 'q', n - 1);
+    return at + n - 1;
+}
+
+int main(void)
+{
+    static char uri[1024];
+    static uint8_t room[64];
+    httpasm_fetch_options options;
+    memset(&options, 0, sizeof options);            /* no ALLOW flag: 127.0.0.1 refused before any connect */
+    httpasm_fetch_result result;
+    const int64_t refused = -HTTPASM_ERROR_FETCH_REFUSED;
+
+    /* httpasm_fetch: targets of 254 and 255 octets (the frame's, its last octet at the frame's top) and 256 and 257
+     * (the heap's) */
+    for (size_t n = 254; n <= 257; n++) {
+        size_t length = uri_with_target(uri, n);
+        uint64_t args[8] = { (uint64_t)&options, (uint64_t)uri, length, (uint64_t)room, sizeof room, (uint64_t)&result, 0, 0 };
+        char what[64];
+        snprintf(what, sizeof what, "httpasm_fetch, a %zu-octet query target", n);
+        check(what, (const void *)httpasm_fetch, args, refused);
+    }
+
+    /* httpasm_ocsp_fetch: GET lines up to RFC 9919 6's 255 octets of URL (its target, built in the same 256 octets,
+     * is the URL less "http://127.0.0.1:1": 237 at most here), then POSTs (the target the URI's own) past them: the
+     * whole URL is 30 octets and the path, so paths of 200 to 225 GET and 226 to 240 POST */
+    static const uint8_t request[] = { 0x30, 0x03, 0x02, 0x01, 0x05 };   /* "MAMCAQU=": "MAMCAQU%3D", 10 octets */
+    for (size_t path = 200; path <= 240; path++) {
+        int at = sprintf(uri, "http://127.0.0.1:1/");
+        memset(uri + at, 'p', path);
+        size_t length = (size_t)at + path;
+        uint64_t args[8] = { (uint64_t)&options, (uint64_t)uri, length, (uint64_t)request, sizeof request,
+                             (uint64_t)room, sizeof room, (uint64_t)&result };
+        char what[64];
+        snprintf(what, sizeof what, "httpasm_ocsp_fetch, a %zu-octet path", path);
+        check(what, (const void *)httpasm_ocsp_fetch, args, refused);
+    }
+
+    /* httpasm_url_read, httpasm_fetch_address_allowed, httpasm_resolve (getaddrinfo's "localhost") */
+    httpasm_url url;
+    size_t length = uri_with_target(uri, 255);
+    uint64_t read_args[8] = { (uint64_t)&url, (uint64_t)uri, length, 0, 0, 0, 0, 0 };
+    check("httpasm_url_read", (const void *)httpasm_url_read, read_args, 0);
+    uint64_t allowed_args[8] = { htonl(0x08080808), 0, 0, 0, 0, 0, 0, 0 };
+    check("httpasm_fetch_address_allowed", (const void *)httpasm_fetch_address_allowed, allowed_args, 1);
+    uint32_t addresses[8];
+    uint64_t resolve_args[8] = { 0, (uint64_t)"localhost", (uint64_t)addresses, 8, 0, 0, 0, 0 };
+    uint64_t changed = 0;
+    int64_t n = kept_call((const void *)httpasm_resolve, resolve_args, &changed);
+    if (n < 1 || changed != 0) {
+        printf("registers: FAILED: httpasm_resolve answered %lld, changed bits 0x%llx\n", (long long)n, (unsigned long long)changed);
+        failures++;
+    }
+
+    printf("registers: %s\n", failures == 0 ? "every call kept rbx, rbp, r12-r15, rsp and DF" : "FAILED");
+    return failures == 0 ? 0 : 1;
+}

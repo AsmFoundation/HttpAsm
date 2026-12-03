@@ -1,6 +1,8 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 
 namespace HttpAsm.Tests;
 
@@ -74,10 +76,38 @@ public sealed class TlsOpenSslCliTests
                 throw new InvalidOperationException($"genpkey: {output}{error}");
             }
 
-            (exit, output, error) = Run("openssl", "req -x509 -new -key key.pem -subj /CN=localhost -days 2 -outform DER -out cert.der", directory);
+            // Self-signed by `ca -selfsign`, not `req -x509`: req (before OpenSSL 3.4's -not_before) dates the
+            // certificate from the moment it is made, and WSL's clock steps back now and then ("Clock change detected"),
+            // so a peer verifying it a moment later could read "certificate is not yet valid" (a coverage gate's
+            // TlsClientInteropTests.AuthenticatesToOpenSsl(ed448), 2026-12-03). ca takes a start date: a day back. The
+            // extensions are req -x509's own (openssl.cnf's v3_ca), the serial random as req's is, the times UTCTime.
+            (exit, output, error) = Run("openssl", "req -new -key key.pem -subj /CN=localhost -out req.pem", directory);
             if (exit != 0)
             {
                 throw new InvalidOperationException($"req: {output}{error}");
+            }
+
+            File.WriteAllText(Path.Combine(directory, "ca.cnf"),
+                "[ca]\ndefault_ca = d\n[d]\ndatabase = index.txt\nnew_certs_dir = .\nserial = serial\ndefault_md = default\n"
+                + "policy = p\nunique_subject = no\ncopy_extensions = none\nx509_extensions = v3\n[p]\ncommonName = supplied\n"
+                + "[v3]\nsubjectKeyIdentifier = hash\nauthorityKeyIdentifier = keyid:always,issuer\nbasicConstraints = critical,CA:true\n");
+            File.WriteAllText(Path.Combine(directory, "index.txt"), "");
+            File.WriteAllText(Path.Combine(directory, "serial"), RandomNumberGenerator.GetHexString(32) + "\n");
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            string start = now.AddDays(-1).ToString("yyyyMMddHHmmss'Z'", CultureInfo.InvariantCulture);
+            string end = now.AddDays(2).ToString("yyyyMMddHHmmss'Z'", CultureInfo.InvariantCulture);
+            (exit, output, error) = Run("openssl",
+                $"ca -batch -selfsign -config ca.cnf -keyfile key.pem -startdate {start} -enddate {end} -in req.pem -out cert.pem -notext",
+                directory);
+            if (exit != 0)
+            {
+                throw new InvalidOperationException($"ca: {output}{error}");
+            }
+
+            (exit, output, error) = Run("openssl", "x509 -in cert.pem -outform DER -out cert.der", directory);
+            if (exit != 0)
+            {
+                throw new InvalidOperationException($"x509: {output}{error}");
             }
 
             return new TlsInteropTests.Credential(File.ReadAllBytes(Path.Combine(directory, "key.pem")), File.ReadAllBytes(Path.Combine(directory, "cert.der")));

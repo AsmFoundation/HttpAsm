@@ -528,6 +528,129 @@ public sealed unsafe class CrlStoreTests
     }
 
     /// <summary>
+    /// (M3 step 7d) httpasm_crl_store_load: a DER file is one CRL (the whole file); a PEM file's "X509 CRL" blocks
+    /// are its CRLs (a CERTIFICATE block passed over, a CRL add refuses counted in skipped); a CRL named twice is
+    /// held once; a directory's entries are read as files - hidden ones, subdirectories, a DER that is no CRL, a
+    /// malformed PEM and an empty file left out. The loaded store is searchable (each issuer's CRLs found, newest
+    /// added first) and httpasm_crl_store_free frees it. A missing path (-3), a named DER that is no CRL (-1) and a
+    /// named PEM with a malformed block (-1) fail the load; no paths make an empty store, and a named PEM text with no
+    /// CRL adds none. The DER file's CRL lists 64 revoked certificates and the PEM's one: the store's room is sized
+    /// from the counts the loader takes of each (a DER file's entries uncounted left its CRL no room - add's -2,
+    /// "skipped" - which a CRL of no entries never showed: the step 7d mutation run's t4).
+    /// </summary>
+    [Fact]
+    public void LoadsCrlFilesAndDirectories()
+    {
+        Platform.RequireLinuxX64();
+        using Cert other = Pki.Root("CN=Loaded CRL Issuer");
+        byte[] a = Crl(Issuer, [.. Enumerable.Range(1, 64).Select(i => Entry([(byte)i]))], number: 21);
+        byte[] b = Crl(other, [Entry([0x0A], 1)], number: 22);
+        byte[] refused = Crl(Issuer, number: null);                   // a v2 CRL without cRLNumber: add's -3
+        string dir = Directory.CreateTempSubdirectory("httpasm-crls-").FullName;
+        try
+        {
+            string der = Path.Combine(dir, "a.crl");
+            File.WriteAllBytes(der, a);
+            string pem = Path.Combine(dir, "bundle.pem");
+            File.WriteAllText(pem, Pem("X509 CRL", b) + Pem("CERTIFICATE", other.Der) + Pem("X509 CRL", refused) + Pem("X509 CRL", a));
+            File.WriteAllBytes(Path.Combine(dir, ".hidden.crl"), Crl(other, number: 23));
+            Directory.CreateDirectory(Path.Combine(dir, "sub"));
+            File.WriteAllBytes(Path.Combine(dir, "sub", "c.crl"), Crl(other, number: 24));
+            string notACrl = Path.Combine(dir, "certificate.der");
+            File.WriteAllBytes(notACrl, other.Der);
+            string broken = Path.Combine(dir, "broken.pem");
+            File.WriteAllText(broken, "-----BEGIN X509 CRL-----\n!!!!\n-----END X509 CRL-----\n");
+            File.WriteAllBytes(Path.Combine(dir, "empty"), []);
+            string noCrl = Path.Combine(dir, "only-a-certificate.pem");
+            File.WriteAllText(noCrl, Pem("CERTIFICATE", other.Der));
+
+            foreach ((string what, string[] paths, uint count, uint skipped) in new (string, string[], uint, uint)[]
+            {
+                ("a DER file", [der], 1, 0),
+                ("a PEM file", [pem], 2, 1),
+                ("a CRL named twice", [der, pem], 2, 1),
+                ("a directory", [dir], 2, 1),
+                ("a PEM text of no CRL", [noCrl], 0, 0),
+                ("no paths", [], 0, 0),
+            })
+            {
+                CrlStore* store = LoadCrls(out int error, paths);
+                try
+                {
+                    Assert.True(store is not null && error == 0, $"{what}: error {error}");
+                    Assert.True(store->Count == count && store->Skipped == skipped, $"{what}: {store->Count} held, {store->Skipped} skipped");
+                    if (count == 2)
+                    {
+                        // each issuer's CRL found where it is held (the issuer's own: a by its number, b by its entry)
+                        foreach ((Cert issuer, byte[] crl) in new[] { (Issuer, a), (other, b) })
+                        {
+                            CrlQuery query;
+                            byte[] name = issuer.Name.RawData;
+                            fixed (byte* n = name)
+                            {
+                                Assert.Equal(0, Native.CrlStoreQuery(store, &query, n, (nuint)name.Length));
+                                CrlRecord* found = Native.CrlStoreNext(store, &query);
+                                Assert.True(found is not null && new ReadOnlySpan<byte>(found->Der, (int)found->DerLength).SequenceEqual(crl),
+                                    $"{what}: {issuer.Name.Name}'s CRL");
+                                Assert.True(Native.CrlStoreNext(store, &query) is null, $"{what}: one CRL of {issuer.Name.Name}");
+                            }
+                        }
+                    }
+                }
+                finally
+                {
+                    Native.CrlStoreFree(store);
+                }
+            }
+
+            foreach ((string what, string path, int expected) in new[]
+            {
+                ("a missing file", Path.Combine(dir, "missing.crl"), -3),
+                ("a named DER that is no CRL", notACrl, -1),
+                ("a named PEM with a malformed block", broken, -1),
+            })
+            {
+                CrlStore* store = LoadCrls(out int error, path);
+                Assert.True(store is null && error == expected, $"{what}: error {error}");
+            }
+
+            Native.CrlStoreFree(null);                                   // nothing, as free(NULL)
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    /// <summary>httpasm_crl_store_load over paths.</summary>
+    /// <param name="error">Receives *error.</param>
+    /// <param name="paths">The paths.</param>
+    /// <returns>The store (CrlStoreFree it), or null.</returns>
+    private static CrlStore* LoadCrls(out int error, params string[] paths)
+    {
+        nint[] strings = [.. paths.Select(p => Marshal.StringToCoTaskMemUTF8(p))];
+        try
+        {
+            int e;
+            CrlStore* store;
+            fixed (nint* p = strings)
+            {
+                store = Native.CrlStoreLoad((byte**)p, (nuint)strings.Length, &e);
+            }
+
+            error = e;
+            return store;
+        }
+        finally
+        {
+            foreach (nint s in strings)
+            {
+                Marshal.FreeCoTaskMem(s);
+            }
+        }
+    }
+
+    /// <summary>
     /// The benchmarks' committed revocation fixtures (data/revocation: RevocationTests.WritesTheBenchmarksCrls' files,
     /// without which benchmarks/bench's revocation rows abort) still hold: the CA's CRL is added and its 10,000 entries
     /// indexed; it lists its first entry's serial and not the leaf's; and the [leaf, CA] path validates at 2026-06-01

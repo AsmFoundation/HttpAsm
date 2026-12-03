@@ -20,6 +20,13 @@
 ; freed before returning. A loaded store is one allocation: httpasm_trust_store_free is free().
 ; Environment variables are read with secure_getenv (ignored in a setuid or setgid process: a
 ; caller's SSL_CERT_FILE must not choose a privileged program's trust).
+; (M3 step 7d) CRL stores the same way: httpasm_crl_store_load reads CRL files and directories
+; through the same reading (tl_read_file, tl_read_dir, tl_read_named), each file turned into
+; records as it lands (cl_take: a DER CRL whole, a PEM text's "X509 CRL" blocks decoded - a text
+; of DER cannot be concatenated as PEM is), then one malloc for the CRL store and its room
+; (cl_build: httpasm_crl_store_room's for the records' counts, each record added);
+; httpasm_crl_store_free frees it. Both loaders run tl_load's body, the text's kind (TX_KIND)
+; choosing how a file is taken in (tx_take) and what store is built (tl_finish).
 ; =============================================================================
 default rel
 %include "httpasm.inc"
@@ -57,13 +64,18 @@ TL_DENTS        equ 1 << 15                 ; getdents64's buffer
 %endmacro
 
 ; The text: one growing malloc'd buffer and what its files measured (TX_* offsets in the frames
-; that hold one, all zero to begin with).
+; that hold one, all zero to begin with). (7d) Of two kinds: an anchors' PEM text (TX_KIND 0, the
+; files as they read), or a CRLs' records (TX_CRLS: each file turned, as it lands, into records of
+; an 8-octet length and a CRL's DER - cl_take - DER files and PEM texts alike).
 TX_PTR          equ 0
 TX_LENGTH       equ 8
 TX_CAPACITY     equ 16
-TX_COUNT        equ 24                      ; CERTIFICATE blocks in it
+TX_COUNT        equ 24                      ; CERTIFICATE blocks in it (TX_CRLS: its records)
 TX_DER          equ 32                      ; their DER's octets
-TX_SIZE         equ 40
+TX_KIND         equ 40                      ; (7d) 0, or TX_CRLS
+TX_ENTRIES      equ 48                      ; (7d) TX_CRLS: the revoked certificates its CRLs list
+TX_SIZE         equ 56
+TX_CRLS         equ 1
 
 section .rodata
 tl_ssl_cert_file:   db "SSL_CERT_FILE", 0
@@ -296,6 +308,212 @@ tl_take:
     ret
 
 ; -----------------------------------------------------------------------------
+; tx_take (7d): rdi = a text, rsi = its length before the file just appended -> what tl_take
+;   answers for an anchors' text, or cl_take for a CRLs' (TX_KIND): the file taken in by its
+;   text's kind. A tail jump: the callee returns to the caller, the stack as it found it.
+; -----------------------------------------------------------------------------
+align 16
+tx_take:
+    cmp     qword [rdi + TX_KIND], TX_CRLS
+    je      cl_take
+    jmp     tl_take
+
+; -----------------------------------------------------------------------------
+; cl_take (7d): rdi = a CRLs' text (TX_CRLS), rsi = its length before the file just appended (the
+;   file's octets, then tl_read_file's newline) -> eax = 0: the file's CRLs made records in its
+;   place - each its DER's length (8 octets) then the DER - and counted in TX_COUNT, TX_ENTRIES and
+;   TX_DER: a file whose first octet is a SEQUENCE's is one DER CRL, read whole (httpasm_crl_read:
+;   the usual .crl file); any other is a PEM text whose "X509 CRL" blocks (RFC 7468 5) are
+;   decoded, blocks of other labels passed over (a text of none: no CRL, no error); a block that
+;   decodes to no CRL httpasm_crl_read takes is counted with no entries - the store's add refuses
+;   it later, a skipped CRL. -1 (a DER file that is no CRL, or a malformed PEM block) or -5
+;   (memory): the file cut off again, the text as it was.
+;   A DER file's record: its octets moved up 8 (the length field's room, less the newline's) -
+;   from the end down, as they overlap. A PEM text's: every CRL block measured (httpasm_pem_read
+;   without room), room grown for their records past the file, each block decoded there with its
+;   length before it, then the records moved down over the file (from the start up: they lie
+;   above it).
+; Frame: an httpasm_crl (a CRL read for its entries), an httpasm_pem (each block), the blocks'
+;   count and DER (the room the records want).
+; -----------------------------------------------------------------------------
+CT_CRL      equ 0                           ; httpasm_crl
+CT_PEM      equ CT_CRL + httpasm_crl_size   ; httpasm_pem
+CT_BLOCKS   equ CT_PEM + httpasm_pem_size   ; the CRL blocks measured
+CT_OCTETS   equ CT_BLOCKS + 8               ; their DER's octets
+CT_FRAME    equ CT_OCTETS + 8 + 8           ; (six pushes after the return address: rsp 16-aligned
+    times -(CT_FRAME % 16 != 8) db 0        ; at the calls when the frame is 8 mod 16)
+
+align 16
+cl_take:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, CT_FRAME
+    mov     rbp, rsp
+    mov     rbx, rdi                        ; the text
+    mov     r12, rsi                        ; the file's start
+    mov     r13, [rbx + TX_LENGTH]
+    sub     r13, r12
+    dec     r13                             ; the file's octets (its newline left out)
+    jz      .pem                            ; an empty file: a PEM text of no CRL
+    mov     rsi, [rbx + TX_PTR]
+    cmp     byte [rsi + r12], 0x30
+    jne     .pem
+    ; ---- a DER file: one CRL, the whole file (httpasm_crl_read refuses octets after it)
+    lea     rdi, [rbp + CT_CRL]
+    add     rsi, r12
+    mov     rdx, r13
+    call    httpasm_crl_read
+    test    eax, eax
+    jnz     .malformed
+    mov     rdi, rbx
+    mov     esi, 8
+    call    tl_grow                         ; (the record's 8, of which the newline gives 1)
+    test    eax, eax
+    jnz     .memory
+    mov     r14, [rbx + TX_PTR]
+    add     r14, r12                        ; the record's start (the DER, before the move)
+    lea     rsi, [r14 + r13 - 1]            ; the move: from the DER's last octet down
+    lea     rdi, [r14 + r13 + 8 - 1]
+    mov     rcx, r13
+    std
+    rep     movsb
+    cld                                     ; (the ABI's direction, before anything else runs)
+    mov     [r14], r13                      ; its length
+    lea     rax, [r12 + r13 + 8]
+    mov     [rbx + TX_LENGTH], rax
+    inc     qword [rbx + TX_COUNT]
+    add     [rbx + TX_DER], r13
+    mov     rax, [rbp + CT_CRL + httpasm_crl.entries]
+    add     [rbx + TX_ENTRIES], rax
+    xor     eax, eax
+    jmp     .out
+.pem:
+    ; ---- a PEM text: its CRL blocks measured first (their records' room), then decoded
+    xor     r14d, r14d                      ; the offset in the file
+    mov     qword [rbp + CT_BLOCKS], 0
+    mov     qword [rbp + CT_OCTETS], 0
+.measure:
+    call    .block                          ; -> eax: 1 none left, -1 malformed; a block measured
+    cmp     eax, 1                          ; otherwise (-2: no room to decode into, its fields
+    je      .measured                       ; filled all the same - tl_measure's convention)
+    cmp     eax, -1
+    je      .malformed
+    call    .is_crl
+    jne     .measure_next
+    inc     qword [rbp + CT_BLOCKS]
+    mov     rax, [rbp + CT_PEM + httpasm_pem.der_length]
+    add     [rbp + CT_OCTETS], rax
+.measure_next:
+    add     r14, [rbp + CT_PEM + httpasm_pem.end]
+    jmp     .measure
+.measured:
+    mov     rsi, [rbp + CT_BLOCKS]
+    shl     rsi, 3
+    add     rsi, [rbp + CT_OCTETS]          ; the records: 8 octets and the DER each
+    mov     rdi, rbx
+    call    tl_grow
+    test    eax, eax
+    jnz     .memory
+    mov     r15, [rbx + TX_LENGTH]          ; the records made here, past the file and its newline
+    xor     r14d, r14d
+.decode:
+    call    .block
+    cmp     eax, 1
+    je      .decoded                        ; (-1: never - the same octets measured above)
+    call    .is_crl
+    jne     .decode_next
+    mov     rcx, [rbx + TX_PTR]
+    mov     rax, [rbp + CT_PEM + httpasm_pem.der_length]
+    mov     [rcx + r15], rax                ; the record's length
+    lea     rdi, [rbp + CT_PEM]             ; the block again, decoded into the record
+    lea     rsi, [rcx + r12]
+    add     rsi, r14
+    mov     rdx, r13
+    sub     rdx, r14
+    lea     rcx, [rcx + r15 + 8]
+    mov     r8, rax
+    call    httpasm_pem_read
+    mov     rcx, [rbx + TX_PTR]
+    lea     rdi, [rbp + CT_CRL]             ; its entries (a block that is no CRL: none counted -
+    lea     rsi, [rcx + r15 + 8]            ; the store's add refuses it)
+    mov     rdx, [rbp + CT_PEM + httpasm_pem.der_length]
+    call    httpasm_crl_read
+    test    eax, eax
+    jnz     .counted
+    mov     rax, [rbp + CT_CRL + httpasm_crl.entries]
+    add     [rbx + TX_ENTRIES], rax
+.counted:
+    inc     qword [rbx + TX_COUNT]
+    mov     rax, [rbp + CT_PEM + httpasm_pem.der_length]
+    add     [rbx + TX_DER], rax
+    lea     r15, [r15 + rax + 8]
+.decode_next:
+    add     r14, [rbp + CT_PEM + httpasm_pem.end]
+    jmp     .decode
+.decoded:
+    ; the records moved down over the file (forward: they lie above it), the text's end after them
+    mov     rcx, r15
+    sub     rcx, [rbx + TX_LENGTH]          ; their octets
+    mov     rsi, [rbx + TX_PTR]
+    lea     rdi, [rsi + r12]
+    add     rsi, [rbx + TX_LENGTH]
+    lea     rax, [r12 + rcx]
+    rep     movsb
+    mov     [rbx + TX_LENGTH], rax
+    xor     eax, eax
+    jmp     .out
+.memory:
+    mov     eax, -5
+    jmp     .cut
+.malformed:
+    mov     eax, -1
+.cut:
+    mov     [rbx + TX_LENGTH], r12          ; the file cut off: the text as it was
+.out:
+    add     rsp, CT_FRAME
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; .block: the PEM block at the file's offset r14 measured into the frame's httpasm_pem
+; (httpasm_pem_read with no room) -> eax as httpasm_pem_read answers (-2 for a block measured: no
+; room to decode it into; 1 none left; -1 malformed). (Called from cl_take's body:
+; rbp its frame, the stack 16-aligned again at the call inside by the call's own 8 and the pad.)
+.block:
+    sub     rsp, 8
+    lea     rdi, [rbp + CT_PEM]
+    mov     rsi, [rbx + TX_PTR]
+    add     rsi, r12
+    add     rsi, r14
+    mov     rdx, r13
+    sub     rdx, r14
+    xor     ecx, ecx
+    xor     r8d, r8d
+    call    httpasm_pem_read
+    add     rsp, 8
+    ret
+
+; .is_crl: ZF set when the frame's block is labeled "X509 CRL" (RFC 7468 5's label). A leaf:
+; clobbers rax, rcx, rsi.
+.is_crl:
+    cmp     qword [rbp + CT_PEM + httpasm_pem.label_length], 8
+    jne     .is_crl_out
+    mov     rsi, [rbp + CT_PEM + httpasm_pem.label]
+    mov     rax, [rsi]
+    mov     rcx, 'X509 CRL'
+    cmp     rax, rcx
+.is_crl_out:
+    ret
+
+; -----------------------------------------------------------------------------
 ; tl_read_named: rdi = a text, rsi = a file the caller named (or SSL_CERT_FILE's, or a bundle of
 ;   load_first's list) -> eax = 0 (appended and measured), -1 (its PEM is malformed: the text as
 ;   it was), -3 (it does not read), -5 (memory, or the text past its bound).
@@ -312,7 +530,7 @@ tl_read_named:
     jnz     .out
     mov     rdi, rbx
     mov     rsi, r12
-    call    tl_take
+    call    tx_take
 .out:
     pop     r13
     pop     r12
@@ -432,7 +650,9 @@ tl_read_dir:
     jnz     .entry                          ; unreadable: left out
     mov     rdi, rbx
     mov     rsi, [rbp + RD_MARK]
-    call    tl_take                         ; (malformed: cut off again, left out)
+    call    tx_take                         ; (malformed: cut off again, left out; -5 too, its
+    cmp     eax, -5                         ; part cut off, but the load then fails: memory)
+    je      .memory
     jmp     .entry
 .listed:
     xor     r14d, r14d
@@ -521,8 +741,70 @@ tl_build:
     ret
 
 ; -----------------------------------------------------------------------------
+; cl_build (7d): rdi = a CRLs' text (its files read, their CRLs made records) -> rax = a store
+;   holding them (one malloc: the store, then its room, httpasm_crl_store_room's for the text's
+;   counts), or NULL with edx = -5 (memory). Each record added in turn (httpasm_crl_store_add): a
+;   CRL held already passed over (0), one add refuses (-1: it does not read; -3: RFC 5280 forbids
+;   its use) counted in store->skipped; -2 never - the room is the counts' own (a record that is
+;   no CRL counted no entries, and add keeps nothing of it). The counts bound the room: 64 MiB of
+;   text hold fewer records and entries than would pass 64 bits.
+; -----------------------------------------------------------------------------
+align 16
+cl_build:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15                             ; (five pushes: rsp 16-aligned at the calls)
+    mov     rbx, rdi
+    mov     rdi, [rbx + TX_COUNT]
+    mov     rsi, [rbx + TX_ENTRIES]
+    mov     rdx, [rbx + TX_DER]
+    call    httpasm_crl_store_room
+    mov     r12, rax
+    lea     rdi, [rax + httpasm_crl_store_size]
+    call    malloc wrt ..plt
+    test    rax, rax
+    jz      .memory
+    mov     r13, rax
+    mov     rdi, r13
+    lea     rsi, [r13 + httpasm_crl_store_size]
+    mov     rdx, r12
+    call    httpasm_crl_store_init          ; (0: the room holds the buckets - 704 octets, the
+                                            ; least store_room answers, hold its 16)
+    xor     r14d, r14d                      ; the record's offset
+.record:
+    cmp     r14, [rbx + TX_LENGTH]
+    jae     .built
+    mov     rax, [rbx + TX_PTR]
+    mov     rdx, [rax + r14]                ; its DER's octets
+    lea     rsi, [rax + r14 + 8]
+    lea     r14, [r14 + rdx + 8]
+    mov     rdi, r13
+    call    httpasm_crl_store_add
+    test    eax, eax
+    jns     .record                         ; added (1), or held already (0)
+    inc     dword [r13 + httpasm_crl_store.skipped]
+    jmp     .record
+.built:
+    mov     rax, r13
+    xor     edx, edx
+    jmp     .out
+.memory:
+    xor     eax, eax
+    mov     edx, -5
+.out:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; -----------------------------------------------------------------------------
 ; tl_finish: rdi = a text, rsi = the error pointer (or NULL), edx = 0 to build the store, or an
-;   error -> rax = the store or NULL, *error set when error is not NULL, the text freed.
+;   error -> rax = the store or NULL, *error set when error is not NULL, the text freed. (7d) The
+;   store its text's kind: an anchors' (tl_build) or a CRLs' (cl_build).
 ; -----------------------------------------------------------------------------
 align 16
 tl_finish:
@@ -537,7 +819,13 @@ tl_finish:
     mov     r14d, edx
     test    edx, edx
     jnz     .report
+    cmp     qword [rbx + TX_KIND], TX_CRLS
+    je      .crls
     call    tl_build
+    jmp     .built
+.crls:
+    call    cl_build                        ; (rdi: the text still)
+.built:
     mov     r13, rax
     mov     r14d, edx
 .report:
@@ -562,13 +850,58 @@ tl_finish:
 ;   malformed, fails the load (-3, -1); so does a directory that does not open (-3). Returns the
 ;   store (httpasm_trust_store_free it), or NULL with *error (when error is not NULL) the
 ;   reason: -1, -3, or -5 (memory, or more than 64 MiB of text). On success *error is 0.
+;   (7d: tl_load's body, an anchors' text.)
 ; -----------------------------------------------------------------------------
-LD_TEXT     equ 0                           ; the text (TX_SIZE)
-LD_FRAME    equ TX_SIZE                     ; (40: 8 mod 16)
-
 global httpasm_trust_store_load:function (httpasm_trust_store_load.end - httpasm_trust_store_load)
 align 16
 httpasm_trust_store_load:
+    xor     ecx, ecx                        ; an anchors' text (TX_KIND 0)
+    jmp     tl_load
+.end:
+
+; -----------------------------------------------------------------------------
+; httpasm_crl_store *httpasm_crl_store_load(const char *const *paths, size_t count, int *error)
+;   (7d) A CRL store of every CRL in the files and directories named, as httpasm_trust_store_load
+;   reads anchors: each path a directory (its entries not starting with '.' read as files; one
+;   that does not read, or holds no CRL it can take - a DER that is no CRL, a malformed PEM block -
+;   left out) or else a file - a DER CRL (its first octet a SEQUENCE's: the whole file one CRL) or a
+;   PEM text whose "X509 CRL" blocks are its CRLs (other blocks passed over). A named file that does
+;   not read (-3), a named DER that is no CRL or PEM text with a malformed block (-1), or a named
+;   directory that does not open (-3) fails the load. One malloc holds the store and its room,
+;   httpasm_crl_store_room's for what was read; each CRL added (httpasm_crl_store_add), one held
+;   already passed over, one add refuses (-1, -3) counted in store->skipped. Returns the store
+;   (httpasm_crl_store_free it), or NULL with *error (when error is not NULL) the reason: -1, -3, or
+;   -5 (memory, or more than 64 MiB read). On success *error is 0. (tl_load's body, a CRLs' text.)
+; -----------------------------------------------------------------------------
+global httpasm_crl_store_load:function (httpasm_crl_store_load.end - httpasm_crl_store_load)
+align 16
+httpasm_crl_store_load:
+    mov     ecx, TX_CRLS
+    jmp     tl_load
+.end:
+
+; -----------------------------------------------------------------------------
+; void httpasm_crl_store_free(httpasm_crl_store *store)
+;   (7d) A loaded CRL store freed: it is one allocation. NULL does nothing (free's own rule).
+; -----------------------------------------------------------------------------
+global httpasm_crl_store_free:function (httpasm_crl_store_free.end - httpasm_crl_store_free)
+align 16
+httpasm_crl_store_free:
+    jmp     free wrt ..plt
+.end:
+
+; -----------------------------------------------------------------------------
+; tl_load (7d: the body httpasm_trust_store_load had): rdi = paths, rsi = count, rdx = error, ecx =
+;   the text's kind (0 anchors, TX_CRLS) -> rax = the store or NULL, as the loaders answer: each
+;   path a directory (tl_read_dir), or else a named file (tl_read_named), the first failure ending
+;   the reading; then tl_finish (the store built by its kind, the error reported, the text freed).
+;   Entered by a jump from either loader: the stack as their callers left it.
+; -----------------------------------------------------------------------------
+LD_TEXT     equ 0                           ; the text (TX_SIZE)
+LD_FRAME    equ TX_SIZE                     ; (56: 8 mod 16)
+
+align 16
+tl_load:
     push    rbx
     push    rbp
     push    r12
@@ -580,10 +913,12 @@ httpasm_trust_store_load:
     mov     r12, rdi                        ; paths
     mov     r13, rsi                        ; count
     mov     r14, rdx                        ; error
+    mov     r15d, ecx                       ; the kind (kept across the zeroing's rcx)
     lea     rdi, [rbp + LD_TEXT]
     xor     eax, eax
     mov     ecx, TX_SIZE / 8
     rep     stosq                           ; an empty text
+    mov     [rbp + LD_TEXT + TX_KIND], r15
     xor     ebx, ebx
 .path:
     cmp     rbx, r13
@@ -636,7 +971,7 @@ LF_DIRS     equ LF_FOUND + 8                ; the arguments kept
 LF_DIR_COUNT equ LF_DIRS + 8
 LF_ERROR    equ LF_DIR_COUNT + 8
 LF_DIR      equ LF_ERROR + 8                ; one SSL_CERT_DIR entry, NUL-terminated (TL_PATH_MAX)
-LF_FRAME    equ LF_DIR + TL_PATH_MAX        ; (4,168: 8 mod 16)
+LF_FRAME    equ LF_DIR + TL_PATH_MAX        ; (4,184 since 7d's TX_SIZE of 56: 8 mod 16)
 
 global httpasm_trust_store_load_first:function (httpasm_trust_store_load_first.end - httpasm_trust_store_load_first)
 align 16

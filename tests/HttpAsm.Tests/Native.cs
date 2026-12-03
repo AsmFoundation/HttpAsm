@@ -1524,6 +1524,18 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_ocsp_next")]
     internal static partial int OcspNext(OcspCursor* cursor, OcspSingle* single);
 
+    /// <summary>int httpasm_url_read(httpasm_url *url, const uint8_t *uri, size_t length) (M3 step 7d): an http
+    /// URI read for the library's client to fetch - the host, the port (80 by default), the target without the
+    /// fragment; an IPv4address host flagged with its address.</summary>
+    /// <param name="url">Receives where the host and the target lie (pointers into <paramref name="uri"/>,
+    /// written whole first; all zeros on failure).</param>
+    /// <param name="uri">The URI's octets (no NUL needed; a NUL in them is malformed).</param>
+    /// <param name="length">Their count; past 4 GiB is malformed.</param>
+    /// <returns>0; -1 when it is no http URI; -2 a URI the library does not fetch (another scheme, the rest
+    /// unread; or an http URI valid whole whose host is an IP-literal or holds a pct-encoding).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_url_read")]
+    internal static partial int UrlRead(Url* url, byte* uri, nuint length);
+
     /// <summary>int64_t httpasm_ocsp_request_write(out, capacity, certificate, issuer, hash, nonce, nonce_length)
     /// (M3 step 7b): the OCSPRequest RFC 9919 3.1 profiles for the certificate's status.</summary>
     /// <param name="output">Receives the request at its start.</param>
@@ -1657,6 +1669,20 @@ internal static unsafe partial class Native
     /// <returns>The CRLs added; -1 a malformed block; -2 the room ran out (the store as it was either way).</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_crl_store_add_pem")]
     internal static partial long CrlStoreAddPem(CrlStore* store, byte* text, nuint length);
+
+    /// <summary>httpasm_crl_store *httpasm_crl_store_load(paths, count, error) (M3 step 7d): every CRL of the files
+    /// (DER, or PEM "X509 CRL" blocks) and directories named, in one allocation.</summary>
+    /// <param name="paths">The NUL-terminated paths.</param>
+    /// <param name="count">Their count.</param>
+    /// <param name="error">Receives 0, or -1 (malformed), -3 (unreadable), -5 (memory); may be null.</param>
+    /// <returns>The store (CrlStoreFree it), or null.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_crl_store_load")]
+    internal static partial CrlStore* CrlStoreLoad(byte** paths, nuint count, int* error);
+
+    /// <summary>void httpasm_crl_store_free(store) (M3 step 7d): a loaded store freed; null does nothing.</summary>
+    /// <param name="store">The store, or null.</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_crl_store_free")]
+    internal static partial void CrlStoreFree(CrlStore* store);
 
     /// <summary>const httpasm_crl_record *httpasm_crl_store_record(store, i) (M3 step 7a).</summary>
     /// <param name="store">The store.</param>
@@ -2760,6 +2786,58 @@ internal static unsafe partial class Native
     /// <param name="client">The client.</param>
     [LibraryImport(Library, EntryPoint = "httpasm_client_close")]
     internal static partial void ClientClose(nint client);
+
+    /// <summary>void httpasm_client_limit(client, max_response, total_ms) (M3 step 7d): each later send bounded in
+    /// the input's octets (-EMSGSIZE past them) and in time as a whole (-ETIMEDOUT past it).</summary>
+    /// <param name="client">The client.</param>
+    /// <param name="maxResponse">The response's head and body as they arrive, at most (0: no bound).</param>
+    /// <param name="totalMs">Each send's milliseconds, writing and reading together (0: none).</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_client_limit")]
+    internal static partial void ClientLimit(nint client, nuint maxResponse, uint totalMs);
+
+    /// <summary>int httpasm_resolve(context, host, addresses, capacity) (M3 step 7d): getaddrinfo's IPv4 addresses
+    /// of a name, each once.</summary>
+    /// <param name="context">Unused.</param>
+    /// <param name="host">The NUL-terminated name.</param>
+    /// <param name="addresses">Receives the addresses (network order).</param>
+    /// <param name="capacity">Their room.</param>
+    /// <returns>Their count, or getaddrinfo's negative EAI_* code.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_resolve")]
+    internal static partial int Resolve(void* context, byte* host, uint* addresses, uint capacity);
+
+    /// <summary>int httpasm_fetch_address_allowed(address, flags) (M3 step 7d): the fetch's address policy.</summary>
+    /// <param name="address">The address, network order (its first octet the lowest).</param>
+    /// <param name="flags">HTTPASM_FETCH_ALLOW_* bits.</param>
+    /// <returns>1 when a fetch may connect to it, else 0.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_fetch_address_allowed")]
+    internal static partial int FetchAddressAllowed(uint address, uint flags);
+
+    /// <summary>int64_t httpasm_fetch(options, uri, length, out, capacity, result) (M3 step 7d): GET of an http URI,
+    /// a 200's body copied out.</summary>
+    /// <param name="options">The options, or null for the defaults.</param>
+    /// <param name="uri">The URI's octets.</param>
+    /// <param name="length">Their count.</param>
+    /// <param name="output">Receives the body.</param>
+    /// <param name="capacity">Its room.</param>
+    /// <param name="result">Receives what happened, or null.</param>
+    /// <returns>The body's octets, or a negated errno, HTTPASM_ERROR_* rule or HTTPASM_ERROR_FETCH_* code.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_fetch")]
+    internal static partial long Fetch(FetchOptions* options, byte* uri, nuint length, byte* output, nuint capacity, FetchResult* result);
+
+    /// <summary>int64_t httpasm_ocsp_fetch(options, uri, length, request, request_length, out, capacity, result) (M3
+    /// step 7d): an OCSPRequest sent as RFC 9919 6 says (GET to 255 octets of URL, POST past them).</summary>
+    /// <param name="options">The options, or null for the defaults.</param>
+    /// <param name="uri">The responder URI's octets.</param>
+    /// <param name="length">Their count.</param>
+    /// <param name="request">The request's DER.</param>
+    /// <param name="requestLength">Its octets.</param>
+    /// <param name="output">Receives the response.</param>
+    /// <param name="capacity">Its room.</param>
+    /// <param name="result">Receives what happened, or null.</param>
+    /// <returns>The response's octets, or what <see cref="Fetch"/> answers; -EINVAL for a null or empty request.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_ocsp_fetch")]
+    internal static partial long OcspFetch(FetchOptions* options, byte* uri, nuint length, byte* request, nuint requestLength, byte* output,
+        nuint capacity, FetchResult* result);
 
     /// <summary>httpasm_client *httpasm_client_connect_tls(address, port, timeout_ms, config,
     /// options, int *error) (HTTPS, M2 step 5): the connect, then the whole TLS 1.3 handshake.</summary>

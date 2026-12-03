@@ -154,6 +154,12 @@ internal sealed unsafe class AsmClient : IDisposable
         }
     }
 
+    /// <summary>httpasm_client_limit (M3 step 7d): bounds each later send - the response's octets as they arrive
+    /// (-EMSGSIZE past them) and the send's whole time (-ETIMEDOUT past it).</summary>
+    /// <param name="maxResponse">The octets of input, at most (0: no bound).</param>
+    /// <param name="totalMs">Each send's milliseconds (0: none).</param>
+    public void Limit(nuint maxResponse, uint totalMs) => Native.ClientLimit(client, maxResponse, totalMs);
+
     /// <summary>Closes the client.</summary>
     public void Dispose()
     {
@@ -795,5 +801,117 @@ public sealed class ClientTests
         stalledDone.Set();
         listener.Stop();
         await serving.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+    }
+
+    /// <summary>
+    /// httpasm_client_limit's octets (M3 step 7d): a response within the bound is read as ever; one past it fails
+    /// with -EMSGSIZE and closes the connection, whatever its framing - a Content-Length past it at its head, before
+    /// any body is waited for (the server held the connection open: the answer comes at once all the same); a chunked
+    /// body and a close-delimited one when their octets pass it. A bound of 0 is none.
+    /// </summary>
+    [Fact]
+    public void BoundsAResponseInOctets()
+    {
+        Platform.RequireLinuxX64();
+        string body = new('x', 5000);
+        (string Answer, nuint Bound, int Expected)[] cases =
+        [
+            ($"HTTP/1.1 200 OK\r\nContent-Length: 5000\r\n\r\n{body}", 8000, 0),
+            ($"HTTP/1.1 200 OK\r\nContent-Length: 5000\r\n\r\n{body}", 0, 0),
+            ($"HTTP/1.1 200 OK\r\nContent-Length: 5000\r\n\r\n{body}", 1000, -90),
+            ($"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1388\r\n{body}\r\n0\r\n\r\n", 8000, 0),
+            ($"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1388\r\n{body}\r\n0\r\n\r\n", 3000, -90),
+            ($"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{body}", 8000, 0),
+            ($"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{body}", 3000, -90),
+            ("HTTP/1.1 200 OK\r\nContent-Length: 1000000000000\r\n\r\nx", 1 << 20, -90),
+        ];
+        foreach ((string answer, nuint bound, int expected) in cases)
+        {
+            using var server = new CannedServer([answer], close: expected == 0);
+            using var client = new AsmClient(server.Port, timeoutMs: 5000);
+            client.Limit(bound, 0);
+            long start = Environment.TickCount64;
+            ClientResult r = client.Send("GET", "/");
+            Assert.True(r.Result == expected, $"bound {bound}: {r.Result} for {answer[..40]}");
+            Assert.True(Environment.TickCount64 - start < 3000, "a bound that waited for the octets it refuses");
+            if (expected == 0)
+            {
+                Assert.Equal(body, r.Text);
+            }
+            else
+            {
+                Assert.Equal(-107, client.Send("GET", "/").Result);              // -ENOTCONN: closed
+            }
+        }
+    }
+
+    /// <summary>
+    /// httpasm_client_limit's time (M3 step 7d): a server dripping its body one octet every 50 ms - each wait far
+    /// inside the connect's timeout - is cut off by the send's total (-ETIMEDOUT at about 300 ms, the connection
+    /// closed); a server that never reads a 64 MiB upload is cut off the same way while the client waits to write
+    /// (the deadline's poll for room); and a silent server still meets the connect's own timeout first when it is
+    /// nearer than the total - or the total alone, for a client connected with no timeout of its own (0). A total of 0
+    /// is none.
+    /// </summary>
+    /// <returns>A task.</returns>
+    [Fact]
+    public async Task BoundsASendInTime()
+    {
+        Platform.RequireLinuxX64();
+        string drip = "HTTP/1.1 200 OK\r\nContent-Length: 200\r\n\r\n" + string.Join(CannedServer.Pause, Enumerable.Repeat("d", 200));
+        using (var server = new CannedServer([drip], close: true, pauseMs: 50))
+        using (var client = new AsmClient(server.Port, timeoutMs: 5000))
+        {
+            client.Limit(0, 300);
+            long start = Environment.TickCount64;
+            Assert.Equal(-110, client.Send("GET", "/").Result);
+            long took = Environment.TickCount64 - start;
+            Assert.True(took >= 250 && took < 3000, $"took {took} ms");
+            Assert.Equal(-107, client.Send("GET", "/").Result);
+        }
+
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        using var done = new ManualResetEventSlim();
+        Task deaf = Task.Factory.StartNew(() =>
+        {
+            using Socket s = listener.AcceptSocket();                            // accepted, never read
+            done.Wait(TimeSpan.FromSeconds(20));
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        try
+        {
+            using var client = new AsmClient(((IPEndPoint)listener.LocalEndpoint).Port, timeoutMs: 10000);
+            client.Limit(0, 400);
+            long start = Environment.TickCount64;
+            Assert.Equal(-110, client.Send("POST", "/", new byte[64 << 20]).Result);
+            long took = Environment.TickCount64 - start;
+            Assert.True(took >= 350 && took < 5000, $"took {took} ms");
+        }
+        finally
+        {
+            done.Set();
+            listener.Stop();
+            await deaf.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+        }
+
+        using (var silent = new CannedServer([CannedServer.Pause + "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"], close: true, pauseMs: 3000))
+        using (var client = new AsmClient(silent.Port, timeoutMs: 300))
+        {
+            client.Limit(0, 20000);
+            long start = Environment.TickCount64;
+            Assert.Equal(-110, client.Send("GET", "/").Result);
+            long took = Environment.TickCount64 - start;
+            Assert.True(took >= 250 && took < 2500, $"took {took} ms: the wait's own timeout, not the total");
+        }
+
+        using (var silent = new CannedServer([CannedServer.Pause + "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"], close: true, pauseMs: 3000))
+        using (var client = new AsmClient(silent.Port, timeoutMs: 0))
+        {
+            client.Limit(0, 300);
+            long start = Environment.TickCount64;
+            Assert.Equal(-110, client.Send("GET", "/").Result);
+            long took = Environment.TickCount64 - start;
+            Assert.True(took >= 250 && took < 2500, $"took {took} ms: no timeout of the connect's, the total alone");
+        }
     }
 }

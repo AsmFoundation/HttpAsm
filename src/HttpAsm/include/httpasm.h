@@ -283,8 +283,8 @@ uint32_t httpasm_abi_version(void);
  * 58 httpasm_trust_anchor, 59 httpasm_trust_store, 60 httpasm_trust_query,
  * 61 httpasm_path_options, 62 httpasm_path_policy, 63 httpasm_path_result,
  * 64 httpasm_chain_result, 65 httpasm_crl_record, 66 httpasm_crl_store, 67 httpasm_crl_query,
- * 68 httpasm_revocation, 69 httpasm_ocsp_response, 70 httpasm_ocsp_single, 71 httpasm_ocsp_cursor; 0
- * for any other value. */
+ * 68 httpasm_revocation, 69 httpasm_ocsp_response, 70 httpasm_ocsp_single, 71 httpasm_ocsp_cursor,
+ * 72 httpasm_url, 73 httpasm_fetch_options, 74 httpasm_fetch_result; 0 for any other value. */
 uint32_t httpasm_struct_size(uint32_t which);
 
 /* ------------------------------------------------------------------------------------------
@@ -2315,6 +2315,50 @@ typedef struct httpasm_ocsp_cursor {
 /* A cursor at response's first single response (none for a response without, or not successful). */
 void httpasm_ocsp_cursor_init(httpasm_ocsp_cursor *cursor, const httpasm_ocsp_response *response);
 
+/* ------------------------------------------------------------------------------------------
+ * URIs to fetch (M3 step 7d): what a certificate's CRL distribution points and authority
+ * information access name (RFC 5280 4.2.1.13, 4.2.2.1) read as http URIs (RFC 3986's syntax
+ * for RFC 9110 4.2.1's scheme), for the library's client to fetch.
+ * ------------------------------------------------------------------------------------------ */
+
+#define HTTPASM_URL_SLASH   1   /* the URI's path is empty: the request's target is "/" then
+                                   .target (its query, or nothing) - RFC 9112 3.2.1 */
+#define HTTPASM_URL_IPV4    2   /* the host is an IPv4address (RFC 3986 3.2.2: four dec-octets,
+                                   no leading zeros): .address holds it, 0.0.0.0 too */
+
+/* An http URI as httpasm_url_read found it (32 octets; struct id 72). The pointers are into the
+ * URI read: nothing is decoded - a target's pct-encodings stay as the URI wrote them, and it goes
+ * out so (a host with one is not read: -2). */
+typedef struct httpasm_url {
+    const uint8_t *host;        /* the reg-name or IPv4address, without the port (its case as
+                                   written: DNS names compare case-insensitively) */
+    const uint8_t *target;      /* the path and the query - the fragment left out (it is never
+                                   sent); with HTTPASM_URL_SLASH, "/" goes before it */
+    uint32_t host_length;
+    uint32_t target_length;
+    uint32_t address;           /* with HTTPASM_URL_IPV4: the address, network byte order (its
+                                   first octet the lowest), as httpasm_client_connect takes it */
+    uint16_t port;              /* the URI's, or 80 */
+    uint16_t flags;             /* HTTPASM_URL_* */
+} httpasm_url;
+
+/* Reads uri[0..length) as an http URI into url (written whole first; all zeros again on failure).
+ * The scheme case-insensitively "http"; "//" and an authority that is not empty: uri-host by the
+ * grammar Host follows (no userinfo - RFC 9110 4.2.4 -, each pct-encoding whole) and an optional
+ * port, 1 to 65535 (empty or absent: 80); a path and query of octets a request-target may hold
+ * but "[" and "]", each "%" followed by two HEXDIG; a fragment checked so and dropped. Returns 0;
+ * -1 when it is no http URI (no scheme, no "//", an empty host, a userinfo, a port of 0 or past
+ * 65535, an octet a target may not hold, a broken pct-encoding, a second "#", more than 4 GiB);
+ * -2 when it is a URI the library does not fetch: another scheme (https, ldap, ...: the rest
+ * unread; a caller passes over it, as RFC 5280 4.2.1.13 expects http for CRLs), or an http URI
+ * valid whole whose host is an IP-literal (the client connects over IPv4) or holds a
+ * pct-encoding (a resolver takes names; a non-ASCII name needs IDNA's conversion first) - every
+ * part is checked before that answer, so -1 always means malformed. Footgun: the URI comes from
+ * a certificate, which anyone can write - a host of 127.0.0.1 or an internal name is the
+ * certificate's choice, not the network's (fetching it unchecked is a server-side request
+ * forgery): the fetcher's policy, not this reader, decides what may be reached. */
+int httpasm_url_read(httpasm_url *url, const uint8_t *uri, size_t length);
+
 /* The cursor's next single response into single, the cursor past it: SingleResponse { CertID {
  * hashAlgorithm, issuerNameHash OCTET STRING, issuerKeyHash OCTET STRING, serialNumber INTEGER },
  * certStatus good [0] NULL | revoked [1] { revocationTime GeneralizedTime, revocationReason [0]
@@ -2653,6 +2697,27 @@ int httpasm_crl_store_add(httpasm_crl_store *store, const uint8_t *der, size_t l
  * -1 when a block is malformed, -2 when the room runs out - either way the store is exactly as
  * it was before the call (all or nothing). */
 int64_t httpasm_crl_store_add_pem(httpasm_crl_store *store, const uint8_t *text, size_t length);
+
+/* (M3 step 7d) A store of every CRL in the files and directories named, allocated to fit them (one
+ * malloc: httpasm_crl_store_free it) - as httpasm_trust_store_load reads anchors. A path is a
+ * directory (each entry not starting with '.' read as a file; an entry that does not read, or
+ * holds no CRL to take - a DER that is no CRL, a malformed PEM block -, is left out) or a file: a
+ * DER CRL (its first octet a SEQUENCE's: the whole file one CRL, the usual .crl) or a PEM text,
+ * its "X509 CRL" blocks the CRLs (RFC 7468 5; other labels passed over, a text of none adding
+ * nothing). A named file that does not read (-3), a named DER that is no CRL or PEM text with a
+ * malformed block (-1), or a named directory that does not open (-3) fails the load. Each CRL is
+ * added as httpasm_crl_store_add adds it: one held already passed over, one add refuses (-1, -3:
+ * RFC 5280 forbids its use) counted in store->skipped. Returns the store, or NULL with *error (when
+ * error is not NULL) the reason: -1, -3, or -5 (memory, or more than 64 MiB read). *error is 0 on
+ * success; store->count and store->skipped say what it took and left out. Footgun: a CRL is
+ * current until its nextUpdate - a store loaded once and kept goes stale (validations then find
+ * the status undetermined: certificate_unknown, unless soft); load anew and swap the
+ * configuration's store as the files are refreshed. */
+httpasm_crl_store *httpasm_crl_store_load(const char *const *paths, size_t count, int *error);
+
+/* Frees a store httpasm_crl_store_load made (one allocation); NULL does nothing. Footgun: never
+ * while a validation or a configuration still uses it. */
+void httpasm_crl_store_free(httpasm_crl_store *store);
 
 /* The i-th CRL in the order added (0 the first), or NULL past the last: how a caller walks every
  * CRL held - to list them, or to find a record for httpasm_crl_record_find without an issuer
@@ -5547,7 +5612,9 @@ httpasm_client *httpasm_client_connect(uint32_t address, uint16_t port, uint32_t
  * (chunked decoded, trailers apart, or until the close). 0; -HTTPASM_ERROR_* for a request the
  * writer refuses (nothing sent) or an invalid response (connection closed; a trailer section's
  * rule too, and the limits of HTTPASM_CLIENT_FIELDS); -errno for I/O
- * (ETIMEDOUT, ECONNRESET, ENOMEM; connection closed); -ENOTCONN once the connection is closed,
+ * (ETIMEDOUT, ECONNRESET, ENOMEM; connection closed) - httpasm_client_limit's bounds among them:
+ * -EMSGSIZE for a response past its max_response, -ETIMEDOUT past its total_ms (connection
+ * closed); -ENOTCONN once the connection is closed,
  * which also follows a response that does not keep it, or a request that asked to close.
  * Unsolicited octets are never read as a response (RFC 9112 9.2): octets after a response
  * close the connection once it is returned; octets that came while idle fail the next send
@@ -5560,6 +5627,20 @@ int httpasm_client_send(httpasm_client *client, const httpasm_request *request,
  * first (best effort: a full socket drops it rather than block the close), then the TLS state's
  * secrets and the saved session are wiped. */
 void httpasm_client_close(httpasm_client *client);
+
+/* Bounds each later httpasm_client_send (M3 step 7d; HTTPS too): max_response octets of input -
+ * the response's head and body as they arrive, a chunked body's framing counted until it is
+ * decoded (0: no bound) - past which the send fails with -EMSGSIZE and the connection closes (a
+ * Content-Length past it fails at once, before its octets come); total_ms for the whole of each
+ * send, the request's writing and the response's reading together (0: none), past which it fails
+ * with -ETIMEDOUT and closes. Under total_ms every wait is a poll for the time left (each still
+ * bounded by the connect's timeout_ms, whichever is nearer), sends never block, and a call that
+ * is interrupted (EINTR) or finds nothing after its poll (EAGAIN) is made again: only the time
+ * ends a send. Footgun: without them the server sets the cost - the input grows as
+ * long as octets come, and timeout_ms bounds each wait, not their sum, so a server sending one
+ * octet per wait holds a send for as long as it likes. Any client talking to a server it does not
+ * trust (a URI from a certificate: httpasm_fetch sets both) wants them. */
+void httpasm_client_limit(httpasm_client *client, size_t max_response, uint32_t total_ms);
 
 /* HTTPS (M2 step 5): httpasm_client_connect, then a TLS 1.3 handshake, complete before it
  * returns; every request and response after it travels in records, with httpasm_client_send and
@@ -5620,6 +5701,120 @@ const httpasm_tls13_connection *httpasm_client_tls(const httpasm_client *client)
  * (session may be NULL then). Footgun: a session holds the resumption secret - keep it as a
  * secret (memory others cannot read; wiped when done). */
 int64_t httpasm_client_session(const httpasm_client *client, uint8_t *session, size_t capacity);
+
+/* ------------------------------------------------------------------------------------------
+ * Fetching what certificates name (M3 step 7d, Linux): a CRL from a CRL distribution point
+ * (RFC 5280 4.2.1.13), a certificate from an authority information access' caIssuers (4.2.2.1),
+ * an OCSP response from its responder (RFC 6960 A.1, RFC 9919 6) - over http (httpasm_url_read's
+ * URIs), with the client above: one connection, one request, closed after. Blocking: the calling
+ * thread waits for the network (an event loop's thread should not fetch).
+ * Footgun: the URI is the certificate's, and anyone can write a certificate - a peer's chain
+ * chooses what gets fetched. So the fetch connects only to addresses the IANA IPv4
+ * Special-Purpose Address Registry (RFC 6890) calls globally reachable, unless the options' flags
+ * open loopback, link-local or the private ranges; 0.0.0.0/8, multicast and 240/4 never. The
+ * address judged is the one connected to, after resolution, whatever the name's form
+ * ("localhost", "2130706433" and "0x7f.1" all resolve to loopback). It reads at most capacity
+ * octets of body (and a head's room), ends by total_ms, follows no redirect, uses no proxy.
+ * ------------------------------------------------------------------------------------------ */
+
+/* A name resolver: at most capacity IPv4 addresses of host (a reg-name as httpasm_url_read found
+ * it, NUL-terminated; never an IPv4address, which the fetch takes as it is) into addresses,
+ * network byte order; returns how many (0: none), or a negative value when the name does not
+ * resolve. context: the options' own. Called on the fetching thread, before any connect. */
+typedef int (*httpasm_resolver)(void *context, const char *host, uint32_t *addresses,
+                                uint32_t capacity);
+
+/* The default resolver: getaddrinfo(host, AF_INET, SOCK_STREAM) - /etc/hosts, then DNS as
+ * nsswitch.conf says - each IPv4 address once, in getaddrinfo's order. Returns the count, or
+ * getaddrinfo's EAI_* code (negative). context is unused. Footgun: getaddrinfo takes no timeout
+ * and nothing can cut it short: resolv.conf's (5 s a try, 2 tries by default) bound it, so a
+ * fetch can outlast its total_ms by them (it fails with -ETIMEDOUT after); a caller that needs a
+ * hard bound plugs in a resolver of its own. */
+int httpasm_resolve(void *context, const char *host, uint32_t *addresses, uint32_t capacity);
+
+#define HTTPASM_FETCH_TIMEOUT_MS        5000    /* the default timeout_ms */
+#define HTTPASM_FETCH_TOTAL_MS          10000   /* the default total_ms */
+
+/* httpasm_fetch_options.flags: the ranges a fetch may connect to beyond the globally reachable
+ * addresses, and the request's own asks. Any other bit is refused (-EINVAL). */
+#define HTTPASM_FETCH_ALLOW_LOOPBACK    0x0001  /* 127.0.0.0/8 */
+#define HTTPASM_FETCH_ALLOW_PRIVATE     0x0002  /* 10/8, 100.64/10, 172.16/12, 192.168/16, and the
+                                                   registry's other non-global unicast: 192.0.0/24,
+                                                   192.0.2/24, 192.88.99/24, 198.18/15,
+                                                   198.51.100/24, 203.0.113/24 */
+#define HTTPASM_FETCH_ALLOW_LINK_LOCAL  0x0004  /* 169.254.0.0/16 - where clouds' metadata services
+                                                   answer: open it only where a responder lives */
+#define HTTPASM_FETCH_NO_CACHE          0x0010  /* send Cache-Control: no-cache and Pragma: no-cache:
+                                                   for a fetch again after a stale response (RFC
+                                                   9919 7.2 forbids them otherwise) */
+
+/* Whether the fetch's policy lets it connect to address (network byte order) under flags'
+ * HTTPASM_FETCH_ALLOW_* bits: 1 or 0 - the one judge httpasm_fetch asks, for a caller that holds
+ * its own connections (or a resolver's answers) to the same rule. */
+int httpasm_fetch_address_allowed(uint32_t address, uint32_t flags);
+
+/* How a fetch reaches a URI (32 octets). NULL options, or zero fields, take the defaults. */
+typedef struct httpasm_fetch_options {
+    httpasm_resolver resolver;      /* NULL: httpasm_resolve */
+    void *context;                  /* the resolver's */
+    uint32_t timeout_ms;            /* each connect and each wait; 0: HTTPASM_FETCH_TIMEOUT_MS */
+    uint32_t total_ms;              /* the whole fetch, resolution included; 0: _TOTAL_MS */
+    uint32_t flags;                 /* HTTPASM_FETCH_* */
+    uint32_t reserved;              /* 0 (else -EINVAL) */
+} httpasm_fetch_options;
+
+#define HTTPASM_FETCH_RESULT_NO_STORE   0x0001  /* the response's Cache-Control said no-store */
+#define HTTPASM_FETCH_RESULT_NO_CACHE   0x0002  /* ... no-cache (qualified or not) */
+#define HTTPASM_FETCH_RESULT_POST       0x0004  /* httpasm_ocsp_fetch sent POST (GET otherwise) */
+
+/* What a fetch did (32 octets), written whole on every answer. max_age is the response's
+ * Cache-Control max-age less its Age (RFC 9111: the first max-age; an invalid one 0, stale; past
+ * 2^31, 2^31; 0 at least), -1 without one - caching guidance only: a CRL's or an OCSP response's
+ * own nextUpdate decides (RFC 9919 8.5). */
+typedef struct httpasm_fetch_result {
+    uint64_t length;                /* the body's octets in out (0 unless the fetch returned it) */
+    int64_t max_age;                /* seconds, or -1 */
+    uint32_t address;               /* the address connected to, or the last tried (network
+                                       order); 0 when none was */
+    uint16_t status;                /* the response's status, 0 before one came */
+    uint16_t port;                  /* the port connected to, or the last tried */
+    uint32_t flags;                 /* HTTPASM_FETCH_RESULT_* */
+    uint32_t reserved;
+} httpasm_fetch_result;
+
+/* The fetch's own failures, negated - above every errno, HTTPASM_ERROR_* rule and TLS code. */
+#define HTTPASM_ERROR_FETCH_URI         0x2001  /* no http URI (httpasm_url_read's -1) */
+#define HTTPASM_ERROR_FETCH_UNSUPPORTED 0x2002  /* a URI the library does not fetch (its -2:
+                                                   https, ldap, an IP-literal...) */
+#define HTTPASM_ERROR_FETCH_RESOLVE     0x2003  /* the name resolved to no IPv4 address */
+#define HTTPASM_ERROR_FETCH_REFUSED     0x2004  /* every address of the name is one the policy
+                                                   refuses: nothing was connected to */
+#define HTTPASM_ERROR_FETCH_STATUS      0x2005  /* a status other than 200 (result.status) */
+
+/* GETs an http URI: a CRL (a CRL distribution point's: RFC 5280 4.2.1.13 wants one DER CRL
+ * there), a certificate or a certs-only CMS message (a caIssuers': 4.2.2.1) - with Host the URI's
+ * authority octet for octet (RFC 9112 3.2: "h", "h:80", "h:0080" as written) and Connection:
+ * close; the URI's fragment is not sent, an empty path goes as "/". The body of a 200
+ * response is copied to out; returns its octets. Nothing checks what the body holds: the reader
+ * of its kind does (httpasm_crl_store_add, httpasm_certificate_read). Failures: -EINVAL (options
+ * with a flag unknown or reserved set; out NULL with capacity > 0), -HTTPASM_ERROR_FETCH_*,
+ * -ETIMEDOUT (total_ms passed: in resolution, a connect, the request or the response), -EMSGSIZE
+ * (a body past capacity), httpasm_client_connect's -errno (the last address tried:
+ * -ECONNREFUSED...), and httpasm_client_send's (-ECONNRESET, an invalid response's
+ * -HTTPASM_ERROR_*). result (NULL: not wanted) is written whole on every answer. */
+int64_t httpasm_fetch(const httpasm_fetch_options *options, const uint8_t *uri, size_t length,
+                      uint8_t *out, size_t capacity, httpasm_fetch_result *result);
+
+/* Sends an OCSPRequest (httpasm_ocsp_request_write's) to a responder's URI (AIA's id-ad-ocsp) as
+ * RFC 9919 6 says: GET when the whole URL - the URI's scheme and authority as written, its path, a
+ * "/" unless the path ends in one, and the request's base64 (RFC 4648 4) with "+", "/" and "="
+ * percent-encoded - is 255 octets or fewer (caches can answer it); POST with Content-Type:
+ * application/ocsp-request otherwise, or to a URI with a query (the encoding cannot follow one).
+ * The body of a 200 response is copied to out (an OCSPResponse for httpasm_ocsp_response_read);
+ * returns its octets. Failures: httpasm_fetch's, and -EINVAL for a request NULL or empty. */
+int64_t httpasm_ocsp_fetch(const httpasm_fetch_options *options, const uint8_t *uri, size_t length,
+                           const uint8_t *request, size_t request_length, uint8_t *out,
+                           size_t capacity, httpasm_fetch_result *result);
 
 #ifdef __cplusplus
 }

@@ -3434,6 +3434,87 @@ internal unsafe struct OcspCursor
     public byte* End;
 }
 
+/// <summary>httpasm_url (httpasm.h, M3 step 7d): an http URI as httpasm_url_read found it, 32 octets. The
+/// pointers are into the URI read, which must stay pinned while they are used: nothing is copied or
+/// decoded.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct Url
+{
+    /// <summary>The reg-name or IPv4address, without the port, as the URI wrote it (a host with a pct-encoding is
+    /// not read).</summary>
+    public byte* Host;
+
+    /// <summary>The path and the query, the fragment left out; with HTTPASM_URL_SLASH, "/" goes before
+    /// it.</summary>
+    public byte* Target;
+
+    /// <summary>The host's octets.</summary>
+    public uint HostLength;
+
+    /// <summary>The target's octets (0 for a URI with neither path nor query).</summary>
+    public uint TargetLength;
+
+    /// <summary>With HTTPASM_URL_IPV4: the address in network byte order (its first octet the lowest).</summary>
+    public uint Address;
+
+    /// <summary>The URI's port, or 80.</summary>
+    public ushort Port;
+
+    /// <summary>HTTPASM_URL_* bits.</summary>
+    public ushort Flags;
+}
+
+/// <summary>httpasm_fetch_options (httpasm.h, M3 step 7d): how a fetch reaches a URI, 32 octets. Zero fields take
+/// their defaults (the libc resolver, HTTPASM_FETCH_TIMEOUT_MS, HTTPASM_FETCH_TOTAL_MS, no range opened).</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct FetchOptions
+{
+    /// <summary>The resolver (an [UnmanagedCallersOnly] method's address), or null: httpasm_resolve.</summary>
+    public delegate* unmanaged<void*, byte*, uint*, uint, int> Resolver;
+
+    /// <summary>The resolver's context.</summary>
+    public void* Context;
+
+    /// <summary>Each connect and each wait, in milliseconds (0: the default).</summary>
+    public uint TimeoutMs;
+
+    /// <summary>The whole fetch, resolution included, in milliseconds (0: the default).</summary>
+    public uint TotalMs;
+
+    /// <summary>HTTPASM_FETCH_* bits (others: -EINVAL).</summary>
+    public uint Flags;
+
+    /// <summary>0 (else -EINVAL).</summary>
+    public uint Reserved;
+}
+
+/// <summary>httpasm_fetch_result (httpasm.h, M3 step 7d): what a fetch did, 32 octets, written whole on every
+/// answer.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct FetchResult
+{
+    /// <summary>The body's octets copied out (0 unless the fetch returned them).</summary>
+    public ulong Length;
+
+    /// <summary>Cache-Control's max-age less Age, in seconds; -1 without max-age.</summary>
+    public long MaxAge;
+
+    /// <summary>The address connected to, or the last tried (network order); 0 when none was.</summary>
+    public uint Address;
+
+    /// <summary>The response's status, 0 before one came.</summary>
+    public ushort Status;
+
+    /// <summary>The port connected to, or the last tried.</summary>
+    public ushort Port;
+
+    /// <summary>HTTPASM_FETCH_RESULT_* bits.</summary>
+    public uint Flags;
+
+    /// <summary>Unused.</summary>
+    public uint Reserved;
+}
+
 /// <summary>httpasm_pkcs12 (httpasm.h, M3 step 5): httpasm_pkcs12_load's room, arrays, policy and report, 88
 /// octets. The room must be 3 x the file's length at least: the certificates' DER, then two work areas the
 /// library wipes before it returns.</summary>

@@ -17,10 +17,15 @@
  * grammar; HttpAsm also applies RFC 9112's semantics (target and Host grammar, field names and
  * values, every framing rule, known-field ids).
  */
+#include <arpa/inet.h>
 #include <dlfcn.h>
+#include <netinet/in.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 #include <llhttp.h>
 #include <nghttp2/nghttp2.h>
@@ -6777,6 +6782,248 @@ static void oc_add(void)
         oc.length[1] + oc.length[2], bench_path_ocsp, openssl ? oc_path_rivals : NULL, openssl ? 1 : 0);
 }
 
+/* ---- fetching (M3 step 7d): what certificates name, read and fetched.
+ *   - url_read: a URI a certificate names, read into its parts. Ours: httpasm_url_read (the host, port and
+ *     target pointed at in the URI: nothing copied). OpenSSL's: OSSL_HTTP_parse_url (the parts each copied
+ *     into memory it allocates, then freed) - what OSSL_HTTP_get reads its URL with.
+ *   - fetch: a 2 KiB body fetched by GET from a server thread of this process on loopback, one connection
+ *     each call (as a CRL distribution point's or a caIssuers' fetch is). Ours: httpasm_fetch (the policy
+ *     opening loopback; the body copied out). OpenSSL's: OSSL_HTTP_get (no proxy; the body read out of the
+ *     memory BIO it returns). Both rows are mostly the kernel's: a TCP connect, two sends, the reads, the
+ *     closes - what the row shows is the rest, each side's own work around them. */
+
+/* The URIs: a CRL distribution point's and an OCSP responder's as a public CA writes them, and one with a
+ * port, a deeper path and a query. */
+static const char *const fe_uris[3] = {
+    "http://crl3.digicert.com/DigiCertGlobalRootG2.crl",
+    "http://ocsp.digicert.com",
+    "http://pki.example.com:8080/repository/issuing/2026/intermediate.p7c?format=der",
+};
+static const char *const fe_labels[3] = { "a CRL distribution point", "an OCSP responder", "a port, a path and a query" };
+
+typedef int (*fe_url_read_fn)(httpasm_url *url, const uint8_t *uri, size_t length);
+typedef int64_t (*fe_fetch_fn)(const httpasm_fetch_options *options, const uint8_t *uri, size_t length, uint8_t *out,
+                               size_t capacity, httpasm_fetch_result *result);
+typedef int (*openssl_parse_url_fn)(const char *url, int *ssl, char **user, char **host, char **port, int *port_number,
+                                    char **path, char **query, char **fragment);
+typedef void (*openssl_crypto_free_fn)(void *pointer, const char *file, int line);
+typedef void *(*openssl_http_get_fn)(const char *url, const char *proxy, const char *no_proxy, void *bio, void *rbio,
+                                     void *bio_update, void *arg, int buf_size, const void *headers,
+                                     const char *expected_content_type, int expect_asn1, size_t max_response, int timeout);
+typedef int (*openssl_bio_read_fn)(void *bio, void *data, int length);
+typedef int (*openssl_bio_free_fn)(void *bio);
+static openssl_parse_url_fn openssl_fe_parse_url;
+static openssl_crypto_free_fn openssl_fe_free;
+static openssl_http_get_fn openssl_fe_get;
+static openssl_bio_read_fn openssl_fe_bio_read;
+static openssl_bio_free_fn openssl_fe_bio_free;
+
+/* One build's fetch functions, found by name (a build before step 7d has none: no rows). */
+typedef struct {
+    fe_url_read_fn url_read;
+    fe_fetch_fn fetch;
+} fe_state;
+
+/* The loopback server: its port and the URL it answers at; the body it sends. */
+static uint16_t fe_port;
+static char fe_url[64];
+static uint8_t fe_body[2048];
+static uint8_t fe_room[4096];                           /* where a fetch's body lands */
+
+/* fe_serve: the server thread: each connection's request read to its head's end, the canned answer sent
+ * (Content-Length, Connection: close), the connection closed. */
+static void *fe_serve(void *listener)
+{
+    int fd0 = (int)(intptr_t)listener;
+    static uint8_t answer[sizeof fe_body + 128];
+    int head = snprintf((char *)answer, sizeof answer, "HTTP/1.1 200 OK\r\nContent-Type: application/pkix-crl\r\n"
+                                                       "Content-Length: %zu\r\nConnection: close\r\n\r\n", sizeof fe_body);
+    memcpy(answer + head, fe_body, sizeof fe_body);
+    size_t length = (size_t)head + sizeof fe_body;
+    for (;;) {
+        int fd = accept(fd0, NULL, NULL);
+        if (fd < 0)
+            continue;
+        char request[4096];
+        size_t got = 0;
+        while (got < sizeof request) {
+            ssize_t r = recv(fd, request + got, sizeof request - got, 0);
+            if (r <= 0)
+                break;
+            got += (size_t)r;
+            if (got >= 4 && memcmp(request + got - 4, "\r\n\r\n", 4) == 0)
+                break;                                  /* (a fetch's head comes whole: its end ends it) */
+        }
+        for (size_t sent = 0; sent < length;) {
+            ssize_t w = send(fd, answer + sent, length - sent, MSG_NOSIGNAL);
+            if (w <= 0)
+                break;
+            sent += (size_t)w;
+        }
+        close(fd);
+    }
+    return NULL;
+}
+
+/* fe_init: bench_state's init for a build - its fetch functions found by name; the tree's build must fetch
+ * the body whole (the run aborts otherwise: its rows would time a failure). */
+static int fe_init(const bench_build *b, void *memory, size_t size)
+{
+    (void)size;
+    fe_state *s = (fe_state *)memory;
+    s->url_read = (fe_url_read_fn)dlsym(b->handle, "httpasm_url_read");
+    s->fetch = (fe_fetch_fn)dlsym(b->handle, "httpasm_fetch");
+    if (s->url_read == NULL || s->fetch == NULL)
+        return 1;                                       /* a build before step 7d */
+    httpasm_fetch_options options = { .flags = HTTPASM_FETCH_ALLOW_LOOPBACK, .timeout_ms = 5000, .total_ms = 10000 };
+    httpasm_fetch_result result;
+    int64_t got = s->fetch(&options, (const uint8_t *)fe_url, strlen(fe_url), fe_room, sizeof fe_room, &result);
+    if (got != (int64_t)sizeof fe_body || memcmp(fe_room, fe_body, sizeof fe_body) != 0) {
+        fprintf(stderr, "bench: rivals: fetch: build %s does not fetch the body (%lld)\n", b->name, (long long)got);
+        if (b == bench_first_build())
+            abort();
+        return 1;
+    }
+    return 0;
+}
+
+/* bench_url_read: see bench.h. The case's data: the URI, NUL-terminated. */
+void bench_url_read(const bench_build *b, const bench_case *c, long calls)
+{
+    fe_state *s = (fe_state *)bench_state(b, fe_uris, sizeof(fe_state), fe_init);
+    if (s == NULL)
+        return;
+    const uint8_t *uri = (const uint8_t *)c->data;
+    int status = 0;
+    size_t sum = 0;
+    for (long i = 0; i < calls; i++) {
+        httpasm_url url;
+        status |= s->url_read(&url, uri, c->length);
+        sum += url.target_length;
+    }
+    if (status != 0) {
+        fprintf(stderr, "bench: rivals: fetch: build %s does not read %s\n", b->name, (const char *)uri);
+        abort();
+    }
+    bench_sink = sum;
+}
+
+/* openssl_url_read: OSSL_HTTP_parse_url of the URI, each part it allocated freed, `calls` times. */
+static void openssl_url_read(const bench_build *b, const bench_case *c, long calls)
+{
+    (void)b;
+    int read = 1;
+    size_t sum = 0;
+    for (long i = 0; i < calls; i++) {
+        int ssl = 0, port_number = 0;
+        char *user = NULL, *host = NULL, *port = NULL, *path = NULL, *query = NULL, *fragment = NULL;
+        read &= openssl_fe_parse_url((const char *)c->data, &ssl, &user, &host, &port, &port_number, &path, &query, &fragment);
+        sum += (size_t)port_number;
+        openssl_fe_free(user, "", 0);
+        openssl_fe_free(host, "", 0);
+        openssl_fe_free(port, "", 0);
+        openssl_fe_free(path, "", 0);
+        openssl_fe_free(query, "", 0);
+        openssl_fe_free(fragment, "", 0);
+    }
+    if (!read) {
+        fprintf(stderr, "bench: rivals: fetch: OpenSSL does not read %s\n", (const char *)c->data);
+        abort();
+    }
+    bench_sink = sum;
+}
+
+/* bench_fetch: see bench.h. */
+void bench_fetch(const bench_build *b, const bench_case *c, long calls)
+{
+    (void)c;
+    fe_state *s = (fe_state *)bench_state(b, fe_uris, sizeof(fe_state), fe_init);
+    if (s == NULL)
+        return;
+    httpasm_fetch_options options = { .flags = HTTPASM_FETCH_ALLOW_LOOPBACK, .timeout_ms = 5000, .total_ms = 10000 };
+    size_t length = strlen(fe_url);
+    int whole = 1;
+    for (long i = 0; i < calls; i++) {
+        httpasm_fetch_result result;
+        whole &= s->fetch(&options, (const uint8_t *)fe_url, length, fe_room, sizeof fe_room, &result) == (int64_t)sizeof fe_body;
+    }
+    if (!whole) {
+        fprintf(stderr, "bench: rivals: fetch: build %s failed a fetch\n", b->name);
+        abort();
+    }
+    bench_sink = (size_t)calls;
+}
+
+/* openssl_fetch: OSSL_HTTP_get of the URL (no proxy, a 5 s timeout), the body read out of its BIO, the BIO
+ * freed, `calls` times. */
+static void openssl_fetch(const bench_build *b, const bench_case *c, long calls)
+{
+    (void)b;
+    (void)c;
+    int whole = 1;
+    for (long i = 0; i < calls; i++) {
+        void *bio = openssl_fe_get(fe_url, NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, 0, sizeof fe_room, 5);
+        whole &= bio != NULL && openssl_fe_bio_read(bio, fe_room, (int)sizeof fe_room) == (int)sizeof fe_body;
+        if (bio != NULL)
+            openssl_fe_bio_free(bio);
+    }
+    if (!whole) {
+        fprintf(stderr, "bench: rivals: fetch: OpenSSL failed a fetch\n");
+        abort();
+    }
+    bench_sink = (size_t)calls;
+}
+
+static const bench_rival fe_url_rivals[] = { { "openssl", openssl_url_read } };
+static const bench_rival fe_fetch_rivals[] = { { "openssl", openssl_fetch } };
+
+/* fe_add: the fetch cases - the server thread started, OpenSSL's HTTP functions found (3.0's: a rival row
+ * beside each case when they load and do the job). */
+static void fe_add(void)
+{
+    int listener = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    struct sockaddr_in at = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    socklen_t length = sizeof at;
+    pthread_t thread;
+    for (size_t i = 0; i < sizeof fe_body; i++)
+        fe_body[i] = (uint8_t)(i * 7 + 3);
+    if (listener < 0 || bind(listener, (struct sockaddr *)&at, sizeof at) != 0 || listen(listener, 128) != 0
+        || getsockname(listener, (struct sockaddr *)&at, &length) != 0
+        || pthread_create(&thread, NULL, fe_serve, (void *)(intptr_t)listener) != 0) {
+        fprintf(stderr, "bench: rivals: fetch: no loopback server: no fetch cases\n");
+        return;
+    }
+    pthread_detach(thread);
+    fe_port = ntohs(at.sin_port);
+    snprintf(fe_url, sizeof fe_url, "http://127.0.0.1:%u/root.crl", fe_port);
+    void *crypto = openssl_load() == 0 ? dlopen("libcrypto.so.3", RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD) : NULL;
+    int openssl = 0;
+    if (crypto != NULL) {
+        openssl_fe_parse_url = (openssl_parse_url_fn)dlsym(crypto, "OSSL_HTTP_parse_url");
+        openssl_fe_free = (openssl_crypto_free_fn)dlsym(crypto, "CRYPTO_free");
+        openssl_fe_get = (openssl_http_get_fn)dlsym(crypto, "OSSL_HTTP_get");
+        openssl_fe_bio_read = (openssl_bio_read_fn)dlsym(crypto, "BIO_read");
+        openssl_fe_bio_free = (openssl_bio_free_fn)dlsym(crypto, "BIO_free");
+        openssl = openssl_fe_parse_url != NULL && openssl_fe_free != NULL && openssl_fe_get != NULL && openssl_fe_bio_read != NULL
+            && openssl_fe_bio_free != NULL;
+    }
+    int fetching = openssl;
+    if (openssl) {
+        /* OpenSSL must fetch the body whole, or its rows would time a failure */
+        void *bio = openssl_fe_get(fe_url, NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, 0, sizeof fe_room, 5);
+        fetching = bio != NULL && openssl_fe_bio_read(bio, fe_room, (int)sizeof fe_room) == (int)sizeof fe_body
+            && memcmp(fe_room, fe_body, sizeof fe_body) == 0;
+        if (bio != NULL)
+            openssl_fe_bio_free(bio);
+        if (!fetching)
+            fprintf(stderr, "bench: rivals: fetch: OpenSSL does not fetch the body: no OpenSSL fetch row\n");
+    }
+    for (int i = 0; i < 3; i++)
+        add("url_read", fe_labels[i], fe_uris[i], strlen(fe_uris[i]), bench_url_read, openssl ? fe_url_rivals : NULL, openssl ? 1 : 0);
+    add("fetch", "a 2 KiB body by GET on loopback, one connection a call", fe_url, sizeof fe_body, bench_fetch,
+        fetching ? fe_fetch_rivals : NULL, fetching ? 1 : 0);
+}
+
 /* add: registers one rivals case. name, input, data, length: as bench_case's (the octets are the
  * length); run: HttpAsm's batch; rivals, count: the rivals beside it. */
 static void add(const char *name, const char *input, const void *data, size_t length, bench_batch run, const bench_rival *rivals,
@@ -6879,6 +7126,7 @@ void bench_suite_rivals(void)
     pv_add();                               /* M3 step 6c: a server's chain validated from its root */
     rv_add();                               /* M3 step 7a: CRLs - their store, lookups, a path with them */
     oc_add();                               /* M3 step 7b: OCSP - a response read, a path judged by responses */
+    fe_add();                               /* M3 step 7d: a URI read, a fetch on loopback */
     id_add();                               /* M3 step 6e: its leaf's service identity (pv_add read the leaf) */
     lb_add();                               /* M3 step 6g: x509-limbo's suite, when BENCH_LIMBO names it */
     int pbkdf2 = openssl_load_pbkdf2() == 0;

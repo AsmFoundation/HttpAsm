@@ -250,6 +250,11 @@ extern httpasm_trust_store_load     ; httpasm_trust_store * (const char *const *
 extern httpasm_trust_store_load_first   ; httpasm_trust_store * (files, file_count, dirs, dir_count, int *error): the first that reads
 extern httpasm_trust_store_load_system  ; httpasm_trust_store * (int *error): load_first over the distributions' places
 extern httpasm_trust_store_free     ; void (httpasm_trust_store *store): a loaded store freed
+extern httpasm_crl_store_room       ; size_t (size_t crls, size_t entries, size_t der_octets): a store's capacity (M3 step 7a)
+extern httpasm_crl_store_init       ; int (httpasm_crl_store *store, void *room, size_t capacity): 0, -1
+extern httpasm_crl_store_add        ; int (store, const uint8_t *der, size_t length): 1 added, 0 held, -1 no CRL, -2 full, -3 unusable
+extern httpasm_crl_store_load       ; httpasm_crl_store * (const char *const *paths, size_t count, int *error) (7d: trust.asm)
+extern httpasm_crl_store_free       ; void (httpasm_crl_store *store): a loaded store freed (7d)
 extern httpasm_path_work            ; size_t (size_t count): the work room a path of count certificates needs (M3 step 6c)
 extern httpasm_path_validate        ; int (result, anchor, certificates, lengths, count, options, work, work_size): 0 valid, -1 not (result says why), -2 work/arguments
 extern httpasm_chain_work           ; size_t (size_t count): the work room a search over count received certificates needs (M3 step 6d)
@@ -349,5 +354,60 @@ extern httpasm_exchange_tls         ; const httpasm_tls13_connection * (exchange
 extern httpasm_client_connect       ; httpasm_client * (address, port, timeout_ms, int *error)
 extern httpasm_client_send          ; int (client, request, body, length, response)
 extern httpasm_client_close         ; void (client)
+extern httpasm_client_limit         ; void (client, size_t max_response, uint32_t total_ms) (M3 step 7d)
+
+; -----------------------------------------------------------------------------
+; Fetching what certificates name (M3 step 7d, fetch.asm; httpasm.h has the rules)
+; -----------------------------------------------------------------------------
+; httpasm_fetch_options: how a fetch reaches a URI (32 octets). Zero fields take their defaults.
+struc httpasm_fetch_options
+    .resolver:          resq 1  ; int (*)(void *context, const char *host, uint32_t *addresses,
+                                ;  uint32_t capacity), or 0: httpasm_resolve (getaddrinfo)
+    .context:           resq 1  ; the resolver's
+    .timeout_ms:        resd 1  ; the connect and each wait; 0: HTTPASM_FETCH_TIMEOUT_MS
+    .total_ms:          resd 1  ; the whole fetch, the name's resolution included; 0: _TOTAL_MS
+    .flags:             resd 1  ; HTTPASM_FETCH_* (others refused: -EINVAL)
+    .reserved:          resd 1  ; 0
+endstruc
+
+HTTPASM_FETCH_TIMEOUT_MS        equ 5000
+HTTPASM_FETCH_TOTAL_MS          equ 10000
+; httpasm_fetch_options.flags: the address ranges a fetch may connect to beyond the globally
+; reachable ones (RFC 6890's registry), and the request's own asks
+HTTPASM_FETCH_ALLOW_LOOPBACK    equ 0x0001  ; 127.0.0.0/8
+HTTPASM_FETCH_ALLOW_PRIVATE     equ 0x0002  ; 10/8, 100.64/10, 172.16/12, 192.168/16, 192.0.0/24,
+                                            ; 192.0.2/24, 192.88.99/24, 198.18/15, 198.51.100/24,
+                                            ; 203.0.113/24
+HTTPASM_FETCH_ALLOW_LINK_LOCAL  equ 0x0004  ; 169.254.0.0/16 (cloud metadata services live here)
+HTTPASM_FETCH_NO_CACHE          equ 0x0010  ; Cache-Control: no-cache and Pragma: no-cache sent
+                                            ; (RFC 9919 7.2: after a stale response only)
+
+; httpasm_fetch_result: what a fetch did (32 octets)
+struc httpasm_fetch_result
+    .length:            resq 1  ; the body's octets in out (0 unless the fetch returned them)
+    .max_age:           resq 1  ; int64: Cache-Control's max-age less Age, seconds; -1 without
+    .address:           resd 1  ; the address connected to or last tried (network order), 0: none
+    .status:            resw 1  ; the response's status, 0 before one
+    .port:              resw 1  ; the port connected to or last tried
+    .flags:             resd 1  ; HTTPASM_FETCH_RESULT_*
+    .reserved:          resd 1
+endstruc
+
+HTTPASM_FETCH_RESULT_NO_STORE   equ 0x0001  ; the response's Cache-Control said no-store
+HTTPASM_FETCH_RESULT_NO_CACHE   equ 0x0002  ; ... no-cache (qualified or not)
+HTTPASM_FETCH_RESULT_POST       equ 0x0004  ; an OCSP request that went as POST (GET otherwise)
+
+; The fetch's own failures, negated (above every errno, rule and TLS code)
+HTTPASM_ERROR_FETCH_URI         equ 0x2001  ; no http URI (httpasm_url_read's -1)
+HTTPASM_ERROR_FETCH_UNSUPPORTED equ 0x2002  ; a URI the library does not fetch (its -2)
+HTTPASM_ERROR_FETCH_RESOLVE     equ 0x2003  ; the name resolved to no IPv4 address
+HTTPASM_ERROR_FETCH_REFUSED     equ 0x2004  ; every address of the name is one the policy refuses
+HTTPASM_ERROR_FETCH_STATUS      equ 0x2005  ; a status other than 200 (result.status)
+
+extern httpasm_url_read             ; int (httpasm_url *url, const uint8_t *uri, size_t length) (7d: core)
+extern httpasm_resolve              ; int (context, const char *host, uint32_t *addresses, uint32_t capacity)
+extern httpasm_fetch_address_allowed ; int (uint32_t address, uint32_t flags): 1 or 0
+extern httpasm_fetch                ; int64_t (options, uri, length, out, capacity, result)
+extern httpasm_ocsp_fetch           ; int64_t (options, uri, length, request, request_length, out, capacity, result)
 
 %endif

@@ -448,6 +448,14 @@ void bench_ocsp_response_read(const bench_build *b, const bench_case *c, long ca
  * no CRL store), serverAuth at a time inside the validity, `calls` times. */
 void bench_path_ocsp(const bench_build *b, const bench_case *c, long calls);
 
+/* bench_url_read (M3 step 7d): httpasm_url_read of the case's URI (its data, NUL-terminated; its length the
+ * URI's): what a certificate's CRL distribution point or AIA names, read into its parts. */
+void bench_url_read(const bench_build *b, const bench_case *c, long calls);
+
+/* bench_fetch (M3 step 7d): httpasm_fetch of a 2 KiB body from the rivals suite's loopback server, a
+ * connection a call (the case's octets: the body's). */
+void bench_fetch(const bench_build *b, const bench_case *c, long calls);
+
 /* bench_identity_host: httpasm_identity_host of the case's host over BENCH_PATH_DIR's ECDSA leaf's
  * extensions, read once in the build's own slot (each call walks the subjectAltName), `calls` times
  * (suite_rivals.c). */

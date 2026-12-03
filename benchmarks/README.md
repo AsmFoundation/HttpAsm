@@ -49,6 +49,12 @@ round, in one process pinned to one CPU, in a new random order each round. Four 
   `d2i_OCSP_RESPONSE` and `OCSP_response_get1_basic`) and `path_validate` with the responses judged
   - the leaf's alone, both, the delegated responder's - beside a stapling client's flow in OpenSSL
   (`X509_verify_cert`, then `OCSP_basic_verify`, `OCSP_resp_find_status` and `OCSP_check_validity`).
+  Since M3 step 7d, fetching: `url_read` (a URI a certificate names - a public CA's CRL distribution
+  point and OCSP responder, and one with a port, a deeper path and a query - read into its parts:
+  OpenSSL's `OSSL_HTTP_parse_url`, which copies each part into memory it allocates) and `fetch` (a 2 KiB
+  body by GET from a server thread of the runner on loopback, one connection a call: OpenSSL's
+  `OSSL_HTTP_get` with no proxy, the body read out of the BIO it returns) - mostly the kernel's work
+  (a connect, the sends, the reads, the closes), each side's own around it.
 - **`tls`** (M2 step 6g): whole TLS 1.3 handshakes (X25519 or X25519MLKEM768 with an ECDSA
   P-256 key, X25519 with RSA-2048, a resumption, and since M3 step 6f a P-256 leaf sent with
   its CA under a P-384 root, as received and validated by both clients for its name - since 7c
@@ -251,6 +257,29 @@ LIB_B=/path/to/before ROUNDS=5 benchmarks/tls.sh 10   # the A/B: the tree agains
 ```
 
 ## Results
+
+**2026-12-03: fetching (M3 step 7d, first part).** `rivals/url_read` (new): a URI a certificate names
+read into its parts - ours points into the URI (host, target, the port read, a dotted quad's
+address), OpenSSL's `OSSL_HTTP_parse_url` copies each part into memory it allocates (freed each
+call). `rivals/fetch` (new): a 2 KiB body by GET from a server thread of the runner on loopback, one
+connection a call - ours `httpasm_fetch` (the policy opening loopback, the body copied into the
+room), OpenSSL's `OSSL_HTTP_get` with no proxy (the body read out of the BIO it returns). 41 rounds;
+the 3.5.9 rows are a run of their own (ours within 10% of the 3.0.13 run's).
+
+| Case | ours (best) | v1 | OpenSSL 3.5.9 | OpenSSL 3.0.13 | paired |
+|---|---:|---:|---:|---:|---|
+| url_read: a CRL distribution point | 101 ns | 100 ns | 440 ns | 388 ns | 3.9x 3.5.9, 3.9x 3.0.13 |
+| url_read: an OCSP responder | 68 ns | 66 ns | 491 ns | 414 ns | 6.7x, 6.5x |
+| url_read: a port, a path and a query | 140 ns | 141 ns | 317 ns | 325 ns | 2.3x, 2.4x |
+| fetch: a 2 KiB body by GET on loopback | 72 us | 72 us | 134 us | 132 us | 1.8x, 1.8x |
+
+The reader has no vector code (a URI is tens of octets, its rules octet by octet): the tiers do not
+differ. Most of a fetch is the kernel's - a connect, the request's send, the reads, the closes -
+in both rows; what separates them is the rest: OpenSSL's URL parse, its BIO stack and its response
+reading against our client's one receive buffer. `bench.sh ab 25e76623` (main before 7d) on
+`rivals/trust_store_load`, whose loader now also serves CRL files (tl_load's body shared, the
+text's kind choosing the take): no difference at the best tier or at v1 in each of three runs of
+three processes (best 0.986x to 1.027x, v1 0.989x to 1.011x).
 
 **2026-12-03: OCSP stapling (M3 step 7c).** `tls/handshake/X25519, ECDSA P-256 chain, validated,
 stapled` (new): 6f's validated handshake with the leaf's OCSP response stapled by both servers and

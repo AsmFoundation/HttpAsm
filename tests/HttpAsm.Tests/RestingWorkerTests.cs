@@ -5,15 +5,20 @@ namespace HttpAsm.Tests;
 
 /// <summary>
 /// A worker that can do nothing for a connection rests: its wait returns only for something it
-/// can act on. Measured as this test process's CPU time over a quiet second, so these tests run
-/// alone (<see cref="SerialCollection"/>): any other test's work would be counted too.
+/// can act on. Measured as the CPU time, over a quiet second, of the threads the server started -
+/// the ones that appeared while it was created and started - not the whole process's: the
+/// runtime's own threads are this process's too, and one of them compiling (290 ms of ".NET Tiered
+/// Com" in a second, a full suite run of 2026-12-03, every worker idle) failed the whole-process
+/// measure. A name cannot pick the server's threads out: a thread inherits its creator's name, a
+/// runtime thread's when a test thread starts the server. These tests still run alone
+/// (<see cref="SerialCollection"/>), so no other test's threads appear in that window.
 /// </summary>
 [Collection(nameof(SerialCollection))]
 public sealed class RestingWorkerTests
 {
     /// <summary>
-    /// The most CPU time the process may use over the quiet second. A worker that spins uses all
-    /// of it (0.98 s was measured); the test host's own threads use a few milliseconds.
+    /// The most CPU time the server's threads may use over the quiet second. A worker that spins
+    /// uses all of it (0.98 s was measured); a resting one a tick at most.
     /// </summary>
     private static readonly TimeSpan QuietCpu = TimeSpan.FromMilliseconds(250);
 
@@ -47,7 +52,11 @@ public sealed class RestingWorkerTests
         Platform.RequireLinuxX64();
         byte[] big = new byte[8 << 20];
         new Random(8).NextBytes(big);
+        HashSet<int> earlier = [.. ThreadTimes().Keys];
         using var server = new TestServer(x => x.Respond(200, x.Target == "/big" ? big : Encoding.ASCII.GetBytes("small")), workers: 1);
+        // the server's threads: those its create and start made (its worker among them)
+        HashSet<int> serverThreads = [.. ThreadTimes().Keys.Where(t => !earlier.Contains(t))];
+        Assert.True(serverThreads.Count > 0 || !Directory.Exists("/proc/self/task"), "the server started no thread");
         using var c = new RawConnection(server.Port, timeoutMs: 20000, receiveBuffer: 16 << 10);
         var requests = new StringBuilder("GET /big HTTP/1.1\r\nHost: t\r\n\r\n");
         int smalls = 0;
@@ -62,19 +71,26 @@ public sealed class RestingWorkerTests
         c.ShutdownSend();
         Pause.AtLeast(100);                      // the FIN arrives; a worker that spins starts now
 
-        // The whole process's CPU: the server's worker is a thread of this process. The threads'
-        // own times and the collector's counts are taken around it so that a failure names who
-        // used the CPU - a worker that spins, or the runtime's own work left by earlier tests.
+        // The server's threads' CPU (this class's header says why not the process's). The whole
+        // process's time, every thread's and the collector's counts are taken around it too, so
+        // that a failure names who used the CPU - a worker that spins, or the runtime's work.
         Dictionary<int, ThreadTime> threadsBefore = ThreadTimes();
         int[] collectionsBefore = [GC.CollectionCount(0), GC.CollectionCount(1), GC.CollectionCount(2)];
         TimeSpan pausedBefore = GC.GetTotalPauseDuration();
         TimeSpan before = Process.GetCurrentProcess().TotalProcessorTime;
         Pause.AtLeast(1000);
         TimeSpan used = Process.GetCurrentProcess().TotalProcessorTime - before;
-        if (used >= QuietCpu)
+        Dictionary<int, ThreadTime> threadsAfter = ThreadTimes();
+        // Judged: the server's threads, and every thread born since its start that the runtime did
+        // not name (io_uring's kernel workers, "iou-wrk-..."; a runtime thread born later is not the
+        // server's). One born during the second counts from zero; one gone by its end is not read.
+        long serverMs = threadsAfter
+            .Where(t => !earlier.Contains(t.Key) && (serverThreads.Contains(t.Key) || !t.Value.Name.StartsWith(".NET ", StringComparison.Ordinal)))
+            .Sum(t => (t.Value.Ticks - (threadsBefore.TryGetValue(t.Key, out ThreadTime b) ? b.Ticks : 0)) * 10);
+        if (serverMs >= (long)QuietCpu.TotalMilliseconds)
         {
-            Assert.Fail($"{used.TotalMilliseconds:F0} ms of CPU over a second in which nothing could be done; "
-                + Busiest(threadsBefore, ThreadTimes())
+            Assert.Fail($"{serverMs} ms of the server's threads' CPU ({used.TotalMilliseconds:F0} ms the process's) over a second in which nothing could be done; "
+                + Busiest(threadsBefore, threadsAfter)
                 + $"; collections {GC.CollectionCount(0) - collectionsBefore[0]}/{GC.CollectionCount(1) - collectionsBefore[1]}/{GC.CollectionCount(2) - collectionsBefore[2]} (gen 0/1/2), "
                 + $"{(GC.GetTotalPauseDuration() - pausedBefore).TotalMilliseconds:F0} ms paused");
         }
@@ -92,7 +108,8 @@ public sealed class RestingWorkerTests
     /// <summary>One thread's name and the CPU time it had used, in clock ticks.</summary>
     /// <param name="Name">The thread's name (<c>comm</c>): the runtime names its own threads
     /// (".NET BGC", ".NET Tiered Com", ".NET TP Worker"); a thread the library started carries
-    /// the process's name.</param>
+    /// its creator's name (Linux copies it to a new thread) - a runtime thread's when a test
+    /// thread started the server - and io_uring's kernel workers are "iou-wrk-...".</param>
     /// <param name="Ticks">Its user and system time together, in clock ticks (USER_HZ, 100 a
     /// second on Linux): a 10 ms grain, fine enough for a budget of 250 ms.</param>
     private readonly record struct ThreadTime(string Name, long Ticks);

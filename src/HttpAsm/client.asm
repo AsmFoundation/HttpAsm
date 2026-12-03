@@ -19,7 +19,10 @@
 ; error or an invalid response closes it too: its framing can no longer be trusted.
 ;
 ; Not thread-safe: one thread at a time per client. Timeouts (SO_RCVTIMEO, SO_SNDTIMEO) bound
-; the connect and every read and write.
+; the connect and every read and write. httpasm_client_limit (M3 step 7d) bounds a send as a
+; whole: the input's octets (-EMSGSIZE past them) and its time (a deadline each wait polls
+; against, -ETIMEDOUT past it) - what a fetch from a URI a certificate names needs, since the
+; per-wait timeout alone lets a server drip one octet per wait for ever.
 ;
 ; HTTPS (M2 step 5, httpasm_client_connect_tls): the same client over TLS 1.3, the handshake
 ; completed before the connect returns. Only the socket's side changes, as in the server's
@@ -56,6 +59,8 @@ ECONNRESET          equ 104
 ETIMEDOUT           equ 110
 EINPROGRESS         equ 115         ; a blocking connect whose SO_SNDTIMEO passed: read as ETIMEDOUT
 EPROTO              equ 71          ; the server sent octets no request asked for
+EMSGSIZE            equ 90          ; a response past httpasm_client_limit's bound
+POLLIN              equ 1           ; (httpasm_client_limit's deadline waits with poll)
 
 HA_CLIENT_BUFFER    equ 16384   ; the input to start with (it grows as a response needs)
 HA_CLIENT_OUTPUT    equ 4096    ; the request head's buffer to start with
@@ -90,6 +95,11 @@ struc client
     .session:           resq 1  ; the newest session the server's tickets gave (malloc'd, exactly
                                 ; .session_length octets; a secret: wiped before it is freed)
     .session_length:    resq 1
+    .max_input:         resq 1  ; httpasm_client_limit's bound on the input's octets (0: none)
+    .deadline:          resq 1  ; the current send's end, CLOCK_MONOTONIC milliseconds (0: none)
+    .total:             resd 1  ; httpasm_client_limit's milliseconds for each send (0: none)
+    .timeout:           resd 1  ; the connect's timeout_ms: each wait's bound (0: none), which a
+                                ; deadline's poll keeps as SO_RCVTIMEO and SO_SNDTIMEO do
 endstruc
 
 section .text
@@ -264,6 +274,7 @@ httpasm_client_connect:
     mov     r13, rax
     mov     [r13 + client.fd], r12d
     mov     dword [r13 + client.open], 1
+    mov     [r13 + client.timeout], r15d
     mov     edi, HA_CLIENT_BUFFER
     call    malloc wrt ..plt
     mov     [r13 + client.rbuf], rax
@@ -370,6 +381,112 @@ httpasm_client_close:
 .end:
 
 ; -----------------------------------------------------------------------------
+; void httpasm_client_limit(httpasm_client *client, size_t max_response, uint32_t total_ms)
+;   Bounds each later httpasm_client_send (M3 step 7d, for fetching what certificates name):
+;   max_response octets of input - the response's head and body as they arrive, a chunked
+;   body's framing included until it is decoded (0: no bound) - past which the send fails with
+;   -EMSGSIZE and the connection closes (a Content-Length past it fails at once, before its
+;   octets come); total_ms for the whole of each send, the request's writing and the response's
+;   reading together (0: none), past which it fails with -ETIMEDOUT and the connection closes.
+;   Under total_ms every wait is a poll for the time left (client_wait: still bounded by the
+;   connect's timeout_ms), sends never block (MSG_DONTWAIT), and a call interrupted (EINTR) or
+;   finding nothing after its poll (EAGAIN: a send's room taken, a spurious read) is made again -
+;   only the time ends a send (tests/native/deadline.c fails each such call in turn).
+;   Without them a server bounds its own cost: the input grows as long as octets come, and the
+;   connect's timeout_ms bounds each wait, not their sum - one octet per wait holds a send for
+;   as long as the server likes. Clobbers nothing but the client's fields.
+; -----------------------------------------------------------------------------
+global httpasm_client_limit:function (httpasm_client_limit.end - httpasm_client_limit)
+align 16
+httpasm_client_limit:
+    mov     [rdi + client.max_input], rsi
+    mov     [rdi + client.total], edx
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_clock_ms: rax = CLOCK_MONOTONIC in milliseconds - the deadlines' clock, never set back
+;   (httpasm_client_limit's here, httpasm_fetch's in fetch.asm). The system call itself, not
+;   the C library's: no call, so any stack alignment will do. Clobbers rcx, rdx, rsi, rdi, r11
+;   and the flags.
+; -----------------------------------------------------------------------------
+global ha_clock_ms:function hidden (ha_clock_ms.end - ha_clock_ms)
+align 16
+ha_clock_ms:
+    sub     rsp, 24                         ; a struct timespec
+    xor     eax, eax
+    mov     [rsp], rax                      ; zeroed first: a call the kernel refuses (a seccomp
+    mov     [rsp + 8], rax                  ;  filter: the system call, not the vDSO) reads 0,
+    mov     edi, CLOCK_MONOTONIC            ;  not the stack's leftovers - a deadline then never
+    mov     rsi, rsp                        ;  ends, and each wait's own timeout still bounds it
+    mov     eax, SYS_clock_gettime
+    syscall
+    imul    rcx, [rsp], 1000                ; seconds as milliseconds
+    mov     rax, [rsp + 8]                  ; nanoseconds
+    xor     edx, edx
+    mov     esi, 1000000
+    div     rsi
+    add     rax, rcx
+    add     rsp, 24
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; client_wait: under the current send's deadline (httpasm_client_limit's total_ms), waits until
+;   the socket is ready for edi's events - POLLIN before a read, POLLOUT before a write - or the
+;   deadline passes, or the connect's timeout_ms does (each wait's own bound, which the socket's
+;   SO_RCVTIMEO and SO_SNDTIMEO keep without a deadline: the poll must keep it too, or a silent
+;   server would hold every wait to the whole deadline). Without a deadline it returns at once.
+;   A ready socket can still hold an error: the read or write after this reports it.
+;   In: rbx = client, edi = the events. Out: rax = 0 (ready, or no deadline), -ETIMEDOUT (the
+;   deadline or the wait's timeout passed first), or poll's -errno. Clobbers rcx, rdx, rsi, rdi,
+;   r11 and the flags.
+; -----------------------------------------------------------------------------
+align 16
+client_wait:
+    xor     eax, eax
+    cmp     qword [rbx + client.deadline], 0
+    je      .no_deadline
+    push    r12
+    sub     rsp, 16                         ; a struct pollfd (8)
+    mov     r12d, edi
+.again:
+    call    ha_clock_ms
+    mov     rdx, [rbx + client.deadline]
+    sub     rdx, rax                        ; the milliseconds left
+    jle     .timed_out
+    mov     eax, [rbx + client.timeout]
+    test    eax, eax
+    jz      .whole
+    cmp     rdx, rax
+    cmova   rdx, rax                        ; this wait's own bound, when nearer
+.whole:
+    mov     eax, 0x7FFFFFFF
+    cmp     rdx, rax
+    cmova   rdx, rax                        ; (poll's timeout is an int)
+    mov     eax, [rbx + client.fd]
+    mov     [rsp], eax                      ; fd
+    mov     [rsp + 4], r12d                 ; events (low 16 bits), revents 0
+    mov     rdi, rsp
+    mov     esi, 1
+    mov     eax, SYS_poll
+    syscall
+    cmp     rax, -EINTR
+    je      .again                          ; a signal: the time left, measured again
+    test    rax, rax
+    js      .out
+    jz      .timed_out
+    xor     eax, eax
+    jmp     .out
+.timed_out:
+    mov     rax, -ETIMEDOUT
+.out:
+    add     rsp, 16
+    pop     r12
+.no_deadline:
+    ret
+
+; -----------------------------------------------------------------------------
 ; client_hangup: the connection carries no more requests: the socket closes (the input stays,
 ; so the last response remains readable). HTTPS: ct_hangup instead (its tail call), which says
 ; close_notify before the close. In: rbx = client. Clobbers every caller-saved register (the
@@ -392,7 +509,9 @@ client_hangup:
 ; -----------------------------------------------------------------------------
 ; client_receive: reads what the socket has into the input, growing it when full.
 ;   In: rbx = client. Out: rax = octets read (> 0), 0 at the end of the stream, or -errno
-;   (-ETIMEDOUT when the read timed out). Clobbers every caller-saved register.
+;   (-ETIMEDOUT when the read timed out, or the send's deadline passed; -EMSGSIZE when the input
+;   already holds httpasm_client_limit's max_response octets). Clobbers every caller-saved
+;   register.
 ;   HTTPS: ct_receive instead (its tail call), to the same contract over records: plaintext
 ;   octets, 0 only at the server's close_notify, a FIN without it -ECONNRESET.
 ; -----------------------------------------------------------------------------
@@ -402,10 +521,22 @@ client_receive:
     jne     ct_receive
     sub     rsp, 8
     mov     rax, [rbx + client.rlen]
+    ; The bound first: an input holding max_input octets takes no more, whatever its room.
+    mov     rcx, [rbx + client.max_input]
+    test    rcx, rcx
+    jz      .room
+    cmp     rax, rcx
+    jae     .too_large
+.room:
     cmp     rax, [rbx + client.rcap]
     jb      .read
     mov     rsi, [rbx + client.rcap]        ; full: twice the room
     shl     rsi, 1
+    test    rcx, rcx
+    jz      .grow
+    cmp     rsi, rcx
+    cmova   rsi, rcx                        ; no more than the bound (rcap = rlen < it: still more)
+.grow:
     mov     rdi, [rbx + client.rbuf]
     push    rsi
     sub     rsp, 8
@@ -417,11 +548,24 @@ client_receive:
     mov     [rbx + client.rbuf], rax
     mov     [rbx + client.rcap], rsi
 .read:
+    ; Under a deadline, the wait is poll's, for the time left: the read below then finds
+    ; octets (or the end, or an error) at once.
+    mov     edi, POLLIN
+    call    client_wait
+    test    rax, rax
+    jnz     .out
     mov     edi, [rbx + client.fd]
     mov     rsi, [rbx + client.rbuf]
     add     rsi, [rbx + client.rlen]
     mov     rdx, [rbx + client.rcap]
     sub     rdx, [rbx + client.rlen]
+    mov     rcx, [rbx + client.max_input]
+    test    rcx, rcx
+    jz      .ask
+    sub     rcx, [rbx + client.rlen]        ; no more than the bound leaves room for
+    cmp     rdx, rcx
+    cmova   rdx, rcx
+.ask:
     xor     r10d, r10d
     xor     r8d, r8d
     xor     r9d, r9d
@@ -430,13 +574,23 @@ client_receive:
     cmp     rax, -EINTR
     je      .read
     cmp     rax, -EAGAIN
-    je      .timed_out
+    jne     .received
+    ; Blocking, EAGAIN is SO_RCVTIMEO passed. Under a deadline the poll above found the socket
+    ; readable, so an EAGAIN after it says nothing of the time - the deadline decides when to give
+    ; up, as a send's EAGAIN polls again (tests/native/deadline.c fails a read this way in turn).
+    cmp     qword [rbx + client.deadline], 0
+    jne     .read
+    jmp     .timed_out
+.received:
     test    rax, rax
     jle     .out
     add     [rbx + client.rlen], rax
     jmp     .out
 .timed_out:
     mov     rax, -ETIMEDOUT
+    jmp     .out
+.too_large:
+    mov     rax, -EMSGSIZE
     jmp     .out
 .no_memory:
     mov     rax, -ENOMEM
@@ -493,6 +647,17 @@ httpasm_client_send:
     mov     eax, -ENOTCONN
     cmp     dword [rbx + client.open], 0
     je      .out
+
+    ; httpasm_client_limit's total: this send's deadline, from now (0: none). Every wait below
+    ; (client_wait) is for the time left, so the whole send ends by it.
+    mov     qword [rbx + client.deadline], 0
+    cmp     dword [rbx + client.total], 0
+    je      .no_deadline
+    call    ha_clock_ms
+    mov     ecx, [rbx + client.total]
+    add     rax, rcx
+    mov     [rbx + client.deadline], rax
+.no_deadline:
 
     ; The last response leaves the input (whatever followed it closed the connection already,
     ; at .persistence, so an open client moves nothing here and only resets the marks).
@@ -600,15 +765,32 @@ httpasm_client_send:
     mov     rax, [rsp + S_IOV + 8]
     or      rax, [rsp + S_IOV + 24]
     jz      .sent
+    mov     edi, POLLOUT                    ; under a deadline: room in the socket, in the time left
+    call    client_wait
+    test    rax, rax
+    jnz     .io_error_rax
     mov     edi, [rbx + client.fd]
     lea     rsi, [rsp + S_MSG]
     mov     edx, MSG_NOSIGNAL
+    ; Under a deadline the send never blocks: the poll above is the wait that keeps the
+    ; deadline, and a blocking sendmsg would go on waiting - up to SO_SNDTIMEO - for room for
+    ; the whole of what it was given (a 64 MiB body waited out the connect's 10 s timeout under
+    ; a 400 ms total, ClientTests.BoundsASendInTime, 2026-12-03). It sends what fits, and the
+    ; loop polls again for the rest.
+    cmp     qword [rbx + client.deadline], 0
+    je      .send_flags
+    or      edx, MSG_DONTWAIT
+.send_flags:
     mov     eax, SYS_sendmsg
     syscall
     cmp     rax, -EINTR
     je      .send
     cmp     rax, -EAGAIN
-    je      .timed_out
+    jne     .send_done
+    cmp     qword [rbx + client.deadline], 0
+    jne     .send                           ; full for now: poll again, in the time left
+    jmp     .timed_out                      ; blocking: SO_SNDTIMEO passed
+.send_done:
     test    rax, rax
     js      .io_error
     ; Advance the iovecs past what was sent.
@@ -729,6 +911,14 @@ httpasm_client_send:
     mov     rax, [rsp + S_HEAD]
     add     rax, [r15 + httpasm_client_response.head + httpasm_response_head.content_length]
     jc      .bad_response_length
+    ; A message the bound cannot hold fails now, before its octets come: the server named its
+    ; length, and none of it would be returned anyway.
+    mov     rcx, [rbx + client.max_input]
+    test    rcx, rcx
+    jz      .length_known
+    cmp     rax, rcx
+    ja      .too_large
+.length_known:
     mov     [rsp + S_BODY_END], rax         ; the message's end
 .length_read:
     mov     rax, [rsp + S_BODY_END]
@@ -967,6 +1157,9 @@ httpasm_client_send:
     jmp     .broken
 .timed_out:
     mov     rax, -ETIMEDOUT
+    jmp     .broken
+.too_large:
+    mov     rax, -EMSGSIZE
     jmp     .broken
 .no_memory:
     mov     rax, -ENOMEM
@@ -1384,8 +1577,9 @@ ct_save_session:
 ;   is empty.
 ;   In: rbx = client, r12 = its tlsc, esi = 0 (wait as SO_SNDTIMEO allows) or MSG_DONTWAIT (send
 ;   what fits now: the best effort of an alert or a close). Called with rsp 16-aligned.
-;   Out: rax = 0 when all of it went; -ETIMEDOUT (waiting: the timeout passed); -EAGAIN (not
-;   waiting: the socket is full, the rest stays queued); the socket's -errno.
+;   Out: rax = 0 when all of it went; -ETIMEDOUT (waiting: the timeout, or a send's deadline,
+;   passed); -EAGAIN (not waiting: the socket is full, the rest stays queued); the socket's
+;   -errno.
 ;   Clobbers every caller-saved register.
 ; -----------------------------------------------------------------------------
 align 16
@@ -1399,10 +1593,25 @@ ct_flush:
     call    httpasm_tls13_output
     test    rax, rax
     jz      .out                            ; empty (rax 0)
+    test    r13d, r13d
+    jnz     .send                           ; not waiting: no deadline to keep either
+    mov     [rsp + 8], rax                  ; (the output's octets, kept across the wait)
+    mov     edi, POLLOUT
+    call    client_wait                     ; under a send's deadline: room, in the time left
+    test    rax, rax
+    jnz     .out
+    mov     rax, [rsp + 8]
+.send:
     mov     edi, [rbx + client.fd]
     mov     rsi, [rsp]
     mov     rdx, rax
     mov     r10d, r13d
+    ; a waiting flush under a deadline sends without blocking: the poll above keeps the
+    ; deadline, where a blocking send would wait past it for the record's whole room
+    cmp     qword [rbx + client.deadline], 0
+    je      .send_flags
+    or      r10d, MSG_DONTWAIT
+.send_flags:
     or      r10d, MSG_NOSIGNAL
     xor     r8d, r8d
     xor     r9d, r9d
@@ -1421,6 +1630,8 @@ ct_flush:
     jne     .out
     test    r13d, r13d
     jnz     .out                            ; not waiting: -EAGAIN as it is
+    cmp     qword [rbx + client.deadline], 0
+    jne     .more                           ; under a deadline: full for now, poll again
     mov     rax, -ETIMEDOUT                 ; waiting: SO_SNDTIMEO passed
 .out:
     add     rsp, 16
@@ -1477,9 +1688,10 @@ ct_write:
 ;   In: rbx = client; called with rsp 8 below 16-aligned (client_receive's entry).
 ;   Out: rax = octets copied (> 0); 0 at the server's close_notify; -ECONNRESET at a FIN without
 ;   it (an incomplete close, RFC 9112 9.8: a body delimited by the close is never whole without
-;   close_notify, and nothing else ends at a FIN); -ETIMEDOUT; -ENOMEM; the socket's -errno; or
-;   the TLS failure's code (our alert sent first, best effort). Clobbers every caller-saved
-;   register.
+;   close_notify, and nothing else ends at a FIN); -ETIMEDOUT (a wait, or the send's deadline);
+;   -EMSGSIZE (a record whose plaintext would take the input past httpasm_client_limit's bound:
+;   nothing copied); -ENOMEM; the socket's -errno; or the TLS failure's code (our alert sent
+;   first, best effort). Clobbers every caller-saved register.
 ; -----------------------------------------------------------------------------
 align 16
 ct_receive:
@@ -1512,12 +1724,25 @@ ct_receive:
 .copy:
     mov     rax, [rbx + client.rlen]
     add     rax, r13                        ; the room it all needs
+    ; httpasm_client_limit's bound: a record's plaintext goes into the input whole or not at
+    ; all, so one that would take it past the bound fails the read (nothing copied).
+    mov     rcx, [rbx + client.max_input]
+    test    rcx, rcx
+    jz      .bounded
+    cmp     rax, rcx
+    ja      .too_large
+.bounded:
     cmp     rax, [rbx + client.rcap]
     jbe     .room
     mov     rsi, [rbx + client.rcap]
     shl     rsi, 1
+    test    rcx, rcx
+    jz      .double
+    cmp     rsi, rcx
+    cmova   rsi, rcx                        ; no more than the bound...
+.double:
     cmp     rsi, rax
-    cmovb   rsi, rax
+    cmovb   rsi, rax                        ; ...but what the record needs (within it, above)
     mov     [rsp], rsi                      ; (the new capacity, kept across the call)
     mov     rdi, [rbx + client.rbuf]
     call    realloc wrt ..plt
@@ -1538,7 +1763,11 @@ ct_receive:
     jmp     .out
 .read:
     ; a wait for more (tin's room holds a record whole: the engine refuses a longer one at its
-    ; header, so a partial record never fills tin)
+    ; header, so a partial record never fills tin); under a deadline, poll's for the time left
+    mov     edi, POLLIN
+    call    client_wait
+    test    rax, rax
+    jnz     .out
     mov     edi, [rbx + client.fd]
     mov     rsi, [r12 + tlsc.tin]
     add     rsi, [r12 + tlsc.tin_len]
@@ -1552,7 +1781,11 @@ ct_receive:
     cmp     rax, -EINTR
     je      .read
     cmp     rax, -EAGAIN
-    je      .timed_out                      ; SO_RCVTIMEO passed
+    jne     .received
+    cmp     qword [rbx + client.deadline], 0
+    jne     .read                           ; under a deadline: poll again, in the time left
+    jmp     .timed_out                      ; blocking: SO_RCVTIMEO passed
+.received:
     test    rax, rax
     js      .out
     jz      .truncated
@@ -1566,6 +1799,9 @@ ct_receive:
     jmp     .out
 .timed_out:
     mov     rax, -ETIMEDOUT
+    jmp     .out
+.too_large:
+    mov     rax, -EMSGSIZE
     jmp     .out
 .no_memory:
     mov     rax, -ENOMEM

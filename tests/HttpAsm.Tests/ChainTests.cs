@@ -57,8 +57,8 @@ public sealed unsafe class ChainTests
     // ---- the structures and the room ----------------------------------------------------------------
 
     /// <summary>The answer is the 64 octets the header gives it, in .NET's copy too (httpasm_struct_size 64), and
-    /// the table ends after step 7a's four (65-68: CrlStoreTests holds them) and step 7b's three (69-71: OcspTests
-    /// holds them); the work room is httpasm.h's 74,112 octets and 1,664 a certificate up to
+    /// the table goes on with step 7a's four (65-68: CrlStoreTests holds them), step 7b's three (69-71: OcspTests
+    /// holds them) and step 7d's (72: UrlTests; 73-74 and the table's end: FetchTests); the work room is httpasm.h's 74,112 octets and 1,664 a certificate up to
     /// HTTPASM_PATH_MAX, 512 a certificate past it (the longest path stays 32), and SIZE_MAX past
     /// HTTPASM_CHAIN_MAX (64).</summary>
     [Fact]
@@ -67,7 +67,6 @@ public sealed unsafe class ChainTests
         Platform.RequireLinuxX64();
         Assert.Equal(64u, Native.StructSize(64));
         Assert.Equal((uint)Unsafe.SizeOf<ChainResult>(), Native.StructSize(64));
-        Assert.Equal(0u, Native.StructSize(72));                    // past the table (7b ends it at 71)
         for (nuint n = 0; n <= 32; n++)
         {
             Assert.Equal(74_112 + 1_664 * n, Native.ChainWork(n));
@@ -682,27 +681,41 @@ public sealed unsafe class ChainTests
         Assert.Equal((-1, Untrusted, 0, 0), Full(Pki.Build([selfVariant], self)));
 
         // an anchor of the end entity's own name and of its DER's very length, but another key: its octets differ,
-        // so it is an anchor like any (validated as one: its key did not sign). ECDSA signatures vary in length, so
-        // anchors are made until one's DER is as long.
-        using Cert sameName = Pki.SelfSigned("CN=Same Length", Pki.CaExtensions());
-        Cert? twin = null;
-        for (int i = 0; i < 200 && twin is null; i++)
+        // so it is an anchor like any (validated as one: its key did not sign). ECDSA signatures (and serials) vary in
+        // length, so the two are a pair of one length taken from a pool of anchors as they are made - of the few
+        // lengths there are, a pair turns up within a handful (the pigeonhole). Making anchors until one matched a
+        // first anchor's length failed once in a full run (v2 on epoll, 2026-12-03): 200 tries were not enough when
+        // that first anchor's length was a rare one.
+        var pool = new List<Cert>();
+        Cert? sameName = null, twin = null;
+        try
         {
-            Cert candidate = Pki.SelfSigned("CN=Same Length", Pki.CaExtensions());
-            if (candidate.Der.Length == sameName.Der.Length)
+            for (int i = 0; i < 64 && twin is null; i++)
             {
-                twin = candidate;
+                Cert candidate = Pki.SelfSigned("CN=Same Length", Pki.CaExtensions());
+                sameName = pool.FirstOrDefault(p => p.Der.Length == candidate.Der.Length);
+                if (sameName is null)
+                {
+                    pool.Add(candidate);
+                }
+                else
+                {
+                    twin = candidate;
+                }
             }
-            else
-            {
-                candidate.Dispose();
-            }
-        }
 
-        Assert.NotNull(twin);
-        using (twin)
+            Assert.NotNull(twin);
+            Assert.Equal((-1, Signature, 0, 1), Full(Pki.Build([twin], sameName!)));
+        }
+        finally
         {
-            Assert.Equal((-1, Signature, 0, 1), Full(Pki.Build([twin], sameName)));
+            // (sameName is one of the pool's)
+            foreach (Cert c in pool)
+            {
+                c.Dispose();
+            }
+
+            twin?.Dispose();
         }
 
         using Cert root = Pki.Root("CN=Root, O=Chain Tests");

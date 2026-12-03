@@ -1118,6 +1118,23 @@ struc httpasm_ocsp_cursor
     .end:                           resq 1  ; the responses' end
 endstruc
 
+; An http URI as httpasm_url_read found it (32 octets, struct id 72; M3 step 7d: what a CRL
+; distribution point or an AIA access location names, for the library's client to fetch).
+; httpasm.h documents each field.
+HTTPASM_URL_SLASH                   equ 1       ; httpasm_url.flags: the URI's path is empty - the
+                                                ; request's target is "/" then .target (a query)
+HTTPASM_URL_IPV4                    equ 2       ; httpasm_url.flags: the host is an IPv4address
+                                                ; (.address holds it; 0.0.0.0 too)
+struc httpasm_url
+    .host:                          resq 1  ; the reg-name or IPv4address, in the URI
+    .target:                        resq 1  ; the path and query, in the URI (the fragment left out)
+    .host_length:                   resd 1
+    .target_length:                 resd 1
+    .address:                       resd 1  ; an IPv4address host, network order; 0 for a reg-name
+    .port:                          resw 1  ; 80 unless the URI names one
+    .flags:                         resw 1  ; HTTPASM_URL_*
+endstruc
+
 ; httpasm_x509_crl_extensions: what httpasm_crl_extensions read (176 octets, struct id 56). The
 ; authority key identifier's three fields keep httpasm_x509_extensions' spacing (ex_p_aki).
 struc httpasm_x509_crl_extensions

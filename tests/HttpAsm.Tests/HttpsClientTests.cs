@@ -597,4 +597,111 @@ public sealed class HttpsClientTests
 
         await app.StopAsync(ct);
     }
+
+    /// <summary>
+    /// httpasm_client_limit over TLS (M3 step 7d): under a bound and a deadline the client still reads answers of
+    /// many records and sends uploads of many (its waits are the deadline's polls, for the time left); a record whose
+    /// plaintext would take the input past the bound fails the send with -EMSGSIZE (nothing of it copied) and closes;
+    /// and a server that stops reading after its handshake leaves a 16 MiB upload waiting for room until the total
+    /// ends it (-ETIMEDOUT), whatever the connect's own timeout.
+    /// </summary>
+    [Fact]
+    public void BoundsASendOverTls()
+    {
+        Platform.RequireLinuxX64();
+        using HttpsConfig server = HttpsServerTests.Config();
+        using var http = new TestServer(HttpsServerTests.Echo, maxBody: 4 << 20, tls: server);
+        using var config = new HttpsClientConfig(Http11);
+        using (AsmClient client = Connect(http.Port, config))
+        {
+            client.Limit(1 << 20, 10_000);
+            ClientResult r = client.Send("GET", "/?n=100000");
+            Assert.Equal(0, r.Result);
+            Assert.Equal(HttpsServerTests.Pattern(100_000), r.Body);
+            byte[] upload = HttpsServerTests.Pattern(70_000);
+            Assert.Equal(upload, client.Send("POST", "/", upload).Body);
+            client.Limit(100, 10_000);
+            Assert.Equal(-90, client.Send("GET", "/?n=1000").Result);
+            Assert.Equal(-107, client.Send("GET", "/").Result);
+        }
+
+        using var stop = new ManualResetEventSlim();
+        using var deaf = new EngineTlsServer(Engine(), peer =>
+        {
+            Assert.True(peer.Handshake());
+            stop.Wait(TimeSpan.FromSeconds(20));                                 // reads nothing more
+        });
+        using (AsmClient client = Connect(deaf.Port, config))
+        {
+            client.Limit(0, 400);
+            long start = Environment.TickCount64;
+            Assert.Equal(-110, client.Send("POST", "/", new byte[16 << 20]).Result);
+            long took = Environment.TickCount64 - start;
+            Assert.True(took >= 350 && took < 5000, $"took {took} ms");
+        }
+
+        stop.Set();
+    }
+
+    /// <summary>
+    /// httpasm_client_limit on TLS reads (M3 step 7d), with a peer of our own choosing what each record holds: a
+    /// chunked answer whole in one record - no Content-Length for the head's check to refuse first - whose plaintext
+    /// would take the input past the bound fails the send with -EMSGSIZE and closes, nothing of it copied, while a
+    /// bound it fits answers it; a chunked answer of 40,000 octets in three records grows the input past its first
+    /// 16 KiB under a bound of 1 MiB (each growth no more than the bound); and a server that handshakes, then says
+    /// nothing, leaves the read waiting only until the send's total (-ETIMEDOUT at about 300 ms), never for the
+    /// connect's 10 s timeout. No other test reached any of them: the step 7d mutation run's c9 (the record's check
+    /// gone, the record copied past the bound - the body complete in it answered 0) and c14 (the read's poll for the
+    /// time left gone: it waited out SO_RCVTIMEO) passed every class until this one, and the coverage gate found the
+    /// bounded growth unrun (a Content-Length body's input is sized at the head instead).
+    /// </summary>
+    [Fact]
+    public void BoundsTlsReadsInOctetsAndTime()
+    {
+        Platform.RequireLinuxX64();
+        using var config = new HttpsClientConfig(Http11);
+        foreach ((uint bound, int size, int expected) in new[] { (8000u, 5000, 0), (1000u, 5000, -90), (1u << 20, 40_000, 0) })
+        {
+            string body = new('x', size);
+            string answer = $"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{size:x}\r\n{body}\r\n0\r\n\r\n";
+            using var chunked = new EngineTlsServer(Engine(), peer =>
+            {
+                Assert.True(peer.Handshake());
+                peer.ReadRequest();
+                peer.Write(answer);                                              // 5,000: one record; 40,000: three
+                peer.WaitForEnd();
+            });
+            using AsmClient client = Connect(chunked.Port, config);
+            client.Limit(bound, 10_000);
+            ClientResult r = client.Send("GET", "/");
+            Assert.True(r.Result == expected, $"bound {bound}: {r.Result}");
+            if (expected == 0)
+            {
+                Assert.Equal(body, r.Text);
+            }
+            else
+            {
+                Assert.Equal(-107, client.Send("GET", "/").Result);              // -ENOTCONN: closed
+            }
+        }
+
+        using var stop = new ManualResetEventSlim();
+        using var silent = new EngineTlsServer(Engine(), peer =>
+        {
+            Assert.True(peer.Handshake());
+            stop.Wait(TimeSpan.FromSeconds(20));                                 // answers nothing
+        });
+        (AsmClient? waiting, int error) = AsmClient.ConnectTls(silent.Port, config, timeoutMs: 10_000);
+        Assert.True(waiting is not null, $"httpasm_client_connect_tls: {error}");
+        using (waiting)
+        {
+            waiting.Limit(0, 300);
+            long start = Environment.TickCount64;
+            Assert.Equal(-110, waiting.Send("GET", "/").Result);
+            long took = Environment.TickCount64 - start;
+            Assert.True(took >= 250 && took < 3000, $"took {took} ms: the total's, not the connect's 10 s");
+        }
+
+        stop.Set();
+    }
 }

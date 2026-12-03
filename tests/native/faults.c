@@ -21,8 +21,20 @@
  * Then the trust stores (M3 step 6b): a PEM file and a directory loaded (httpasm_trust_store_load)
  * and the system's (httpasm_trust_store_load_system, SSL_CERT_FILE and SSL_CERT_DIR pointed at the
  * same files by main), each store freed - the loaders' allocations (the text's growth, the
- * directory listing's buffer, the store) and their system calls (openat, read, getdents64) - first
- * when a sweep entry asks (scenario_trust_first), so their calls are among a call's first.
+ * directory listing's buffer, the store) and their system calls (openat, read, getdents64) - and
+ * the CRL stores (M3 step 7d): a DER CRL file and a directory holding the same CRL as PEM
+ * (httpasm_crl_store_load: the records' growth, the PEM blocks decoded, the store sized for them),
+ * first when a sweep entry asks (scenario_trust_first), so their calls are among a call's first.
+ * Each directory is loaded alone too, and while only allocations fail (no system call), a load
+ * that succeeds must hold every entry its files hold: memory's failure fails a load (-5), never
+ * passes an entry over as an unreadable file is - a store answering without a CRL its directory
+ * holds reads "unknown" where it should read "revoked" (SCENARIO_PARTIAL, a failure; found by the
+ * step 7d mutation run, whose t7 - the directory loop's memory check gone - passed every test).
+ * And the fetches (M3 step 7d), against the cleartext server: a GET of /big (the client's input
+ * growing under httpasm_client_limit's bound and deadline: its polls), one of an empty path with a
+ * query too long for the fetch's frame (its target on the heap), one through getaddrinfo
+ * ("localhost": the resolver's own allocations and system calls), and an OCSP request as GET and
+ * as POST.
  *
  *   1. Allocation failures. This program defines malloc, calloc and realloc (they interpose on
  *      the C library's for the whole process, libhttpasm.so included) and counts the calls; the
@@ -93,6 +105,7 @@
 #include <unistd.h>
 
 #include "httpasm.h"
+#include "revocation.h"
 
 /* ---- 1. The allocator: glibc's own entry points, with a countdown. */
 extern void *__libc_malloc(size_t);
@@ -120,11 +133,12 @@ static long main_fail_at = -1;
  * call site instead (below). */
 static _Atomic long other_allocations;
 
-/* STEPS: the scenario steps the site tables have room for. The scenario takes 18: its
- * server's create and start, its ten raw connections, the client's, its stop and destroy; the
- * HTTPS server's create and start, its client, its HTTP/2 and its cleartext connections, its
- * stop and destroy. */
-#define STEPS 20
+/* STEPS: the scenario steps the site tables have room for (step 0 is before the first; a step
+ * past the last would share its row, and its sites would be named alike). The scenario takes 20:
+ * its server's create and start, its ten raw connections, the client's, the fetches (M3 step
+ * 7d), its stop and destroy; the HTTPS server's create and start, its client, its HTTP/2 and its
+ * cleartext connections, its stop and destroy; the trust and CRL stores' loads. */
+#define STEPS 24
 
 /* step: the scenario's step, moved on by its own thread alone (step_enter) and only once the
  * server's threads are done with the step before: every step is one connection, and the next
@@ -782,6 +796,42 @@ static int client_get(httpasm_client *c, const char *target)
     return httpasm_client_send(c, &q, NULL, 0, &r);
 }
 
+/* fetch_steps: the fetches (this file's header) against the cleartext server at port: /big, an
+ * empty path with a 300-octet query, "localhost" through getaddrinfo, an OCSP request as GET and as
+ * POST (a query on the responder URI). The room is static (the scenario allocates nothing of its
+ * own: an allocation failed in it would be the harness's, not the library's). Returns 0 when every
+ * fetch answered its body, -1 at the first that did not (an injected failure's report). */
+static int fetch_steps(uint16_t port)
+{
+    static uint8_t room[512 << 10];
+    static char uri[512];
+    static const uint8_t request[] = { 0x30, 0x03, 0x02, 0x01, 0x05 };
+    httpasm_fetch_options options;
+    memset(&options, 0, sizeof options);
+    options.flags = HTTPASM_FETCH_ALLOW_LOOPBACK;
+    options.timeout_ms = 1000;
+    options.total_ms = 3000;
+    httpasm_fetch_result result;
+    int n = snprintf(uri, sizeof uri, "http://127.0.0.1:%u/big", port);
+    if (httpasm_fetch(&options, (const uint8_t *)uri, (size_t)n, room, sizeof room, &result) != (int64_t)sizeof big_body)
+        return -1;
+    n = snprintf(uri, sizeof uri, "http://127.0.0.1:%u?", port);
+    memset(uri + n, 'q', 300);
+    n += 300;
+    if (httpasm_fetch(&options, (const uint8_t *)uri, (size_t)n, room, sizeof room, &result) != 2)
+        return -1;
+    n = snprintf(uri, sizeof uri, "http://localhost:%u/", port);
+    if (httpasm_fetch(&options, (const uint8_t *)uri, (size_t)n, room, sizeof room, &result) != 2)
+        return -1;
+    n = snprintf(uri, sizeof uri, "http://127.0.0.1:%u/ocsp", port);
+    if (httpasm_ocsp_fetch(&options, (const uint8_t *)uri, (size_t)n, request, sizeof request, room, sizeof room, &result) != 2)
+        return -1;
+    n = snprintf(uri, sizeof uri, "http://127.0.0.1:%u/ocsp?post", port);
+    if (httpasm_ocsp_fetch(&options, (const uint8_t *)uri, (size_t)n, request, sizeof request, room, sizeof room, &result) != 2)
+        return -1;
+    return 0;
+}
+
 /* client_get_padded: a GET of "/" whose head carries a 5,000-octet field: past the client's
  * 4 KiB head buffer, which grows to write it. Returns httpasm_client_send's result. */
 static int client_get_padded(httpasm_client *c)
@@ -873,6 +923,9 @@ static int cleartext_steps(void)
             result = 4;
         httpasm_client_close(c);
     }
+    step_enter("the fetches");
+    if (fetch_steps(port) != 0 && result == 0)
+        result = 12;
     step_enter("the server's stop and destroy");
     httpasm_server_stop(s);
     httpasm_server_destroy(s);
@@ -941,6 +994,11 @@ static int https_steps(void)
  * certificate, and a directory holding it again (the loads read both; the store holds it once). */
 static char trust_root[64], trust_file[96], trust_dir[96], trust_entry[128];
 
+/* The CRL stores' files (M3 step 7d), under trust_root as well: revocation.h's CRL as DER in a
+ * file, and as PEM ("X509 CRL") in a directory of its own - the block written over and over to
+ * about 190 KiB, so that turning it into records grows the loader's text (build_trust says why). */
+static char crl_file[96], crl_dir[96], crl_entry[128];
+
 /* trust_owner: the process that made them, the one that removes them (remove_trust is an atexit
  * handler, and the children, which end with exit(), inherit it). */
 static pid_t trust_owner;
@@ -949,19 +1007,29 @@ static pid_t trust_owner;
  * openat, read and getdents64's first SWEEP_LIMIT calls are then the loaders'). */
 static int scenario_trust_first;
 
-/* trust_pem: tls_cert_der as one PEM block (RFC 7468: base64, 64 characters a line) into out.
- * Returns its length. */
-static size_t trust_pem(char *out)
+/* syscalls_fail: 1 in a child whose system calls are failed (a lasting filter, set_syscall, or the
+ * supervised k-th call, start_supervised): a directory's entry may then be passed over as an
+ * unreadable file is, so trust_steps judges a load's wholeness only while it is 0 (allocations
+ * alone fail, which must fail a load instead). */
+static int syscalls_fail;
+
+/* SCENARIO_PARTIAL: trust_steps' answer for a load that succeeded without an entry its files hold
+ * while only allocations failed - judged a failure (judge), never an outcome. */
+#define SCENARIO_PARTIAL 99
+
+/* trust_pem: der as one PEM block labelled label (RFC 7468: base64, 64 characters a line) into
+ * out. Returns its length. */
+static size_t trust_pem(char *out, const uint8_t *der, size_t der_length, const char *label)
 {
     static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    size_t o = (size_t)sprintf(out, "-----BEGIN CERTIFICATE-----\n"), line = 0;
-    for (size_t i = 0; i < sizeof tls_cert_der; i += 3) {
-        uint32_t v = (uint32_t)tls_cert_der[i] << 16;
-        size_t n = sizeof tls_cert_der - i < 3 ? sizeof tls_cert_der - i : 3;
+    size_t o = (size_t)sprintf(out, "-----BEGIN %s-----\n", label), line = 0;
+    for (size_t i = 0; i < der_length; i += 3) {
+        uint32_t v = (uint32_t)der[i] << 16;
+        size_t n = der_length - i < 3 ? der_length - i : 3;
         if (n > 1)
-            v |= (uint32_t)tls_cert_der[i + 1] << 8;
+            v |= (uint32_t)der[i + 1] << 8;
         if (n > 2)
-            v |= tls_cert_der[i + 2];
+            v |= der[i + 2];
         out[o++] = alphabet[v >> 18 & 63];
         out[o++] = alphabet[v >> 12 & 63];
         out[o++] = n > 1 ? alphabet[v >> 6 & 63] : '=';
@@ -973,15 +1041,16 @@ static size_t trust_pem(char *out)
     }
     if (line != 0)
         out[o++] = '\n';
-    return o + (size_t)sprintf(out + o, "-----END CERTIFICATE-----\n");
+    return o + (size_t)sprintf(out + o, "-----END %s-----\n", label);
 }
 
 /* build_trust: the trust stores' files under a fresh /tmp directory, and SSL_CERT_FILE and
  * SSL_CERT_DIR naming them (for load_system). Returns 0, or -1 (printed) when a file cannot be made. */
 static int build_trust(void)
 {
-    char pem[1024];
-    size_t length = trust_pem(pem);
+    char pem[1024], crl_pem[1024];
+    size_t length = trust_pem(pem, tls_cert_der, sizeof tls_cert_der, "CERTIFICATE");
+    size_t crl_length = trust_pem(crl_pem, rv_crl_der, sizeof rv_crl_der, "X509 CRL");
     strcpy(trust_root, "/tmp/httpasm-faults-XXXXXX");
     trust_owner = getpid();
     if (mkdtemp(trust_root) == NULL) {
@@ -991,10 +1060,34 @@ static int build_trust(void)
     snprintf(trust_file, sizeof trust_file, "%s/bundle.pem", trust_root);
     snprintf(trust_dir, sizeof trust_dir, "%s/certs", trust_root);
     snprintf(trust_entry, sizeof trust_entry, "%s/certs/fuzz.pem", trust_root);
+    snprintf(crl_file, sizeof crl_file, "%s/root.crl", trust_root);
+    snprintf(crl_dir, sizeof crl_dir, "%s/crls", trust_root);
+    snprintf(crl_entry, sizeof crl_entry, "%s/crls/root.pem", trust_root);
     FILE *f = NULL;
     if (mkdir(trust_dir, 0700) != 0 || (f = fopen(trust_file, "w")) == NULL || fwrite(pem, 1, length, f) != length
         || fclose(f) != 0 || (f = fopen(trust_entry, "w")) == NULL || fwrite(pem, 1, length, f) != length || fclose(f) != 0) {
         perror("faults: the trust stores' files");
+        return -1;
+    }
+    if (mkdir(crl_dir, 0700) != 0 || (f = fopen(crl_file, "w")) == NULL || fwrite(rv_crl_der, 1, sizeof rv_crl_der, f) != sizeof rv_crl_der
+        || fclose(f) != 0 || (f = fopen(crl_entry, "w")) == NULL) {
+        perror("faults: the CRL stores' files");
+        return -1;
+    }
+    /* The directory's PEM holds the block over and over, to about 190 KiB (held once): each read
+     * wants 64 KiB of room, so the text ends 256 KiB with 66 KiB free, and the blocks' records
+     * want about 142 KiB - the take grows the text, an allocation to fail inside a directory's
+     * entry (one block's records always fit in the room the reads leave: that path untaken, the
+     * step 7d mutation run's t7 passed this sweep too). */
+    for (size_t written = 0; written + crl_length <= (190u << 10); written += crl_length) {
+        if (fwrite(crl_pem, 1, crl_length, f) != crl_length) {
+            fclose(f);
+            perror("faults: the CRL stores' files");
+            return -1;
+        }
+    }
+    if (fclose(f) != 0) {
+        perror("faults: the CRL stores' files");
         return -1;
     }
     if (setenv("SSL_CERT_FILE", trust_file, 1) != 0 || setenv("SSL_CERT_DIR", trust_dir, 1) != 0) {
@@ -1014,32 +1107,71 @@ static void remove_trust(void)
     (void)unlink(trust_entry);
     (void)unlink(trust_file);
     (void)rmdir(trust_dir);
+    (void)unlink(crl_entry);
+    (void)unlink(crl_file);
+    (void)rmdir(crl_dir);
     (void)rmdir(trust_root);
 }
 
-/* trust_steps: the trust stores' loads - the file and the directory named, then the system's -
- * each store freed. Returns 0; 9 when httpasm_trust_store_load reported a failure, 10 when
- * httpasm_trust_store_load_system did (the reasons an injected failure gives: -3, -5). */
+/* trust_steps: the trust stores' loads - the file and the directory named, the directory alone,
+ * then the system's - and the CRL store's (the DER file and the PEM directory, then the directory
+ * alone), each store freed. Every file holds the same one certificate or CRL, so a whole load
+ * holds 1; a directory loaded alone is the load in which an entry passed over shows (beside the
+ * file, the file's copy would hide it). Returns 0; 9 when httpasm_trust_store_load reported a
+ * failure, 10 when httpasm_trust_store_load_system did, 11 when httpasm_crl_store_load did (the
+ * reasons an injected failure gives: -3, -5); SCENARIO_PARTIAL when a load succeeded holding
+ * other than 1 while no system call fails (syscalls_fail 0: allocations alone, whose failure
+ * must fail the load). */
 static int trust_steps(void)
 {
     step_enter("the trust stores' loads");
+    int whole = !syscalls_fail;
     const char *paths[2] = { trust_file, trust_dir };
     int error = 0;
     httpasm_trust_store *store = httpasm_trust_store_load(paths, 2, &error);
     if (store == NULL)
         return 9;
+    uint32_t held = store->count;
     httpasm_trust_store_free(store);
+    if (whole && held != 1)
+        return SCENARIO_PARTIAL;
+    store = httpasm_trust_store_load(&paths[1], 1, &error);
+    if (store == NULL)
+        return 9;
+    held = store->count;
+    httpasm_trust_store_free(store);
+    if (whole && held != 1)
+        return SCENARIO_PARTIAL;
     store = httpasm_trust_store_load_system(&error);
     if (store == NULL)
         return 10;
+    held = store->count;
     httpasm_trust_store_free(store);
+    if (whole && held != 1)
+        return SCENARIO_PARTIAL;
+    const char *crl_paths[2] = { crl_file, crl_dir };
+    httpasm_crl_store *crls = httpasm_crl_store_load(crl_paths, 2, &error);
+    if (crls == NULL)
+        return 11;
+    held = crls->count;
+    httpasm_crl_store_free(crls);
+    if (whole && held != 1)
+        return SCENARIO_PARTIAL;
+    crls = httpasm_crl_store_load(&crl_paths[1], 1, &error);
+    if (crls == NULL)
+        return 11;
+    held = crls->count;
+    httpasm_crl_store_free(crls);
+    if (whole && held != 1)
+        return SCENARIO_PARTIAL;
     return 0;
 }
 
 /* scenario: both halves, cleartext then HTTPS (HTTPS first when scenario_https_first is set),
  * then the trust stores' step (first when scenario_trust_first is set), from step 0. Returns 0
- * when all went whole, else the first failure code (1-4 the cleartext steps', 5-8 the HTTPS
- * steps', 9-10 the trust stores'), as cleartext_steps, https_steps and trust_steps report them. */
+ * when all went whole, else the first failure code (1-4 and 12 the cleartext steps' - 12 the
+ * fetches' -, 5-8 the HTTPS steps', 9-11 the trust and CRL stores'), as cleartext_steps,
+ * https_steps and trust_steps report them. */
 static int scenario(void)
 {
     step_reset();
@@ -1074,9 +1206,9 @@ static int fail_syscall(int nr, int err)
 
 /* outcomes[k]: how many children ended with scenario() returning k (0: the whole scenario,
  * 1-4: the cleartext step whose API reported the failure, 5-8: the HTTPS step's, 9-10: the trust
- * stores' load and load_system, 100: the
+ * stores' load and load_system, 11: the CRL store's load, 12: a fetch, 100: the
  * filter could not be installed) - the evidence that the injected failures reach the library
- * rather than passing unnoticed. */
+ * rather than passing unnoticed. SCENARIO_PARTIAL (99) is never counted: judge fails it. */
 static long outcomes[101];
 
 /* CHILD_CPU_LIMIT: the most CPU seconds a child may use. A whole scenario takes tens of
@@ -1088,12 +1220,16 @@ static long outcomes[101];
 /* child_cpu_most: the most CPU seconds any child used, reported as the margin under the limit. */
 static double child_cpu_most;
 
-/* judge: a child's end, from wait4. Returns 0 when it ended by itself (any exit status,
- * counted in outcomes) within the CPU limit, else -1 with *how describing it. */
+/* judge: a child's end, from wait4. Returns 0 when it ended by itself (any exit status but
+ * SCENARIO_PARTIAL, counted in outcomes) within the CPU limit, else -1 with *how describing it. */
 static int judge(int status, const struct rusage *usage, char *how, size_t how_size)
 {
     if (WIFSIGNALED(status)) {
         snprintf(how, how_size, WTERMSIG(status) == SIGALRM ? "hung (20 s)" : "killed by signal %d", WTERMSIG(status));
+        return -1;
+    }
+    if (WEXITSTATUS(status) == SCENARIO_PARTIAL) {
+        snprintf(how, how_size, "a trust or CRL load succeeded without an entry its files hold (memory's failure passed over)");
         return -1;
     }
     double cpu = (double)(usage->ru_utime.tv_sec + usage->ru_stime.tv_sec) + (usage->ru_utime.tv_usec + usage->ru_stime.tv_usec) / 1e6;
@@ -1556,6 +1692,7 @@ done:
 
 static void set_syscall(long packed)
 {
+    syscalls_fail = 1;                          /* (trust_steps: entries may be passed over now) */
     if (fail_syscall((int)(packed >> 16), (int)(packed & 0xFFFF)) != 0)
         exit(100);
 }
@@ -1637,6 +1774,7 @@ static void start_supervised(long unused)
 {
     (void)unused;
     pthread_t t;
+    syscalls_fail = 1;                          /* (trust_steps: entries may be passed over now) */
     atomic_store(&notify_fd, -1);
     if (pthread_create(&t, NULL, supervise, NULL) != 0)
         exit(100);
@@ -1933,6 +2071,8 @@ static const struct sweep_entry sweep_entries[] = {
     { SYS_sendmsg, EPIPE, 1, 0, "sendmsg EPIPE", 0, 0 },
     { SYS_connect, ECONNREFUSED, 1, 0, "connect ECONNREFUSED", 0, 0 },
     { SYS_poll, EINTR, 1, 0, "poll EINTR", 0, 0 },
+    { SYS_poll, ENOMEM, 1, 0, "poll ENOMEM", 0, 0 },
+    { SYS_clock_gettime, EINVAL, 1, 0, "clock_gettime EINVAL (the system call: the library's deadlines)", 0, 0 },
     { SYS_getsockopt, ENOBUFS, 1, 0, "getsockopt ENOBUFS", 0, 0 },
     { SYS_shutdown, ENOTCONN, 1, 0, "shutdown ENOTCONN", 0, 0 },
     { SYS_read, EAGAIN, 1, 0, "read EAGAIN", 0, 0 },
@@ -2062,6 +2202,7 @@ int main(int argc, char **argv)
         { SYS_sendmsg, ENOBUFS, "sendmsg ENOBUFS" },     { SYS_connect, ECONNREFUSED, "connect ECONNREFUSED" },
         { SYS_clone3, EAGAIN, "clone3 EAGAIN" },         { SYS_clone, EAGAIN, "clone EAGAIN" },
         { SYS_shutdown, ENOTCONN, "shutdown ENOTCONN" }, { SYS_timerfd_create, EMFILE, "timerfd_create EMFILE" },
+        { SYS_poll, ENOMEM, "poll ENOMEM" },             { SYS_clock_gettime, EINVAL, "clock_gettime EINVAL" },
         { SYS_getrandom, ENOSYS, "getrandom ENOSYS (no TLS handshake can draw)" },
         { SYS_openat, EACCES, "openat EACCES (no trust store reads)" },
         { SYS_getdents64, EIO, "getdents64 EIO (no directory lists)" },
@@ -2100,10 +2241,10 @@ int main(int argc, char **argv)
 
     printf("faults: the children's scenarios: %ld whole, %ld refused at create, %ld at start, %ld at the client's connect, "
            "%ld at its send; HTTPS: %ld at create, %ld at start, %ld at the client's TLS connect, %ld at its send; trust "
-           "stores: %ld at load, %ld at load_system; %ld without a filter; the most CPU a child used: %.2f s (the limit is "
-           "%.1f s)\n",
+           "stores: %ld at load, %ld at load_system; CRL stores: %ld at load; fetches: %ld; %ld without a filter; the most "
+           "CPU a child used: %.2f s (the limit is %.1f s)\n",
            outcomes[0], outcomes[1], outcomes[2], outcomes[3], outcomes[4], outcomes[5], outcomes[6], outcomes[7], outcomes[8],
-           outcomes[9], outcomes[10], outcomes[100], child_cpu_most, CHILD_CPU_LIMIT);
+           outcomes[9], outcomes[10], outcomes[11], outcomes[12], outcomes[100], child_cpu_most, CHILD_CPU_LIMIT);
 
     int exhausted = exhaustion(0, "epoll", 0) + exhaustion(HTTPASM_SERVER_URING, "io_uring", 0)
                     + exhaustion(0, "epoll, 50 ms idle", 50) + exhaustion(HTTPASM_SERVER_URING, "io_uring, 50 ms idle", 50)

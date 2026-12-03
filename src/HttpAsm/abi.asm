@@ -46,7 +46,8 @@ httpasm_abi_version:
 ;   step 6b), 61 httpasm_path_options, 62 httpasm_path_policy, 63 httpasm_path_result (M3 step
 ;   6c), 64 httpasm_chain_result (M3 step 6d), 65 httpasm_crl_record, 66 httpasm_crl_store,
 ;   67 httpasm_crl_query, 68 httpasm_revocation (M3 step 7a), 69 httpasm_ocsp_response,
-;   70 httpasm_ocsp_single, 71 httpasm_ocsp_cursor (7b); 0 for anything else.
+;   70 httpasm_ocsp_single, 71 httpasm_ocsp_cursor (7b), 72 httpasm_url, 73 httpasm_fetch_options,
+;   74 httpasm_fetch_result (7d); 0 for anything else.
 ;   In: edi. Out: eax. Clobbers rcx and the flags.
 ; -----------------------------------------------------------------------------
 section .rodata
@@ -124,6 +125,9 @@ struct_sizes:
     dd httpasm_ocsp_response_size                  ; 69-71: OCSP (M3 step 7b)
     dd httpasm_ocsp_single_size
     dd httpasm_ocsp_cursor_size
+    dd httpasm_url_size                             ; 72-74: fetching (M3 step 7d)
+    dd httpasm_fetch_options_size
+    dd httpasm_fetch_result_size
 STRUCT_SIZES equ ($ - struct_sizes) / 4
 
 section .text

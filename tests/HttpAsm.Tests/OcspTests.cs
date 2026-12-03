@@ -115,7 +115,7 @@ public sealed unsafe class OcspTests
     // ---- the structures ------------------------------------------------------------------------------
 
     /// <summary>The three structures are the sizes the header gives them, in .NET's copies too (httpasm_struct_size
-    /// 69-71), and the table ends after them.</summary>
+    /// 69-71; the table goes on with step 7d's httpasm_url, whose class checks it and the table's end).</summary>
     [Fact]
     public void SizesItsStructuresAsTheHeaderSays()
     {
@@ -126,7 +126,6 @@ public sealed unsafe class OcspTests
         Assert.Equal((uint)Unsafe.SizeOf<OcspSingle>(), Native.StructSize(70));
         Assert.Equal(16u, Native.StructSize(71));
         Assert.Equal((uint)Unsafe.SizeOf<OcspCursor>(), Native.StructSize(71));
-        Assert.Equal(0u, Native.StructSize(72));
     }
 
     // ---- a response read whole -----------------------------------------------------------------------
