@@ -405,7 +405,72 @@ public sealed unsafe class OnlineTests
         Assert.True(second is { Status: 0, Error: 0 }, second.ToString());
         Assert.Equal(requests, p.Responder.Requests.Count);
         Assert.Equal(2ul, online.Stats.Fetches);
-        Assert.Equal(6ul, online.Stats.Searches);                       // (the cache's answers taken one a search)
+        Assert.Equal(4ul, online.Stats.Searches);                       // (the cache's answers taken before one search)
+        Assert.Equal(0, second.Ocsp);                                   // (the leaf's, taken first)
+    }
+
+    /// <summary>
+    /// The cache's responses join the first search when the certificates chain as they most likely do: each one under
+    /// the next in the list (its subject the certificate's issuer name) and under the trust store's anchors of that
+    /// name - [leaf, CA] and [leaf, sub-CA, CA], fetched once (three and four searches), then verified again in one
+    /// search each, nothing fetched. A list in another order takes the guess for the certificates it fits ([leaf, an
+    /// unrelated certificate, CA]: the CA's response at once, the leaf's when its status is the verdict - two searches).
+    /// A response the cache holds that decides nothing at this verification's moment (its thisUpdate a day ahead) is
+    /// taken, tried and not asked for again in it, and stays kept - it decided when it was fetched: the CRLs decide.
+    /// </summary>
+    [Fact]
+    public void TakesTheCachesAnswersBeforeTheFirstSearch()
+    {
+        Platform.RequireLinuxX64();
+        using var p = new OnlinePki();
+        using (var online = new Online(NoCrls))
+        {
+            Assert.Equal(0, Verify(online, p, [p.Leaf.Der, p.Ca.Der]).Status);
+            Assert.Equal(3ul, online.Stats.Searches);
+            Assert.Equal(0, Verify(online, p, [p.Leaf.Der, p.Ca.Der]).Status);
+            Assert.Equal((4ul, 2ul), (online.Stats.Searches, online.Stats.Fetches));
+            // another order: [leaf, a stranger, CA] - the leaf's next is no issuer of it (a name of another length, and
+            // one of the issuer's length that differs in its octets)
+            using Cert stranger = Pki.Root("CN=Online Stranger Between");
+            Assert.Equal(0, Verify(online, p, [p.Leaf.Der, stranger.Der, p.Ca.Der]).Status);
+            Assert.Equal((6ul, 2ul), (online.Stats.Searches, online.Stats.Fetches));
+            using Cert twin = Pki.Root("CN=Online CB");
+            Assert.Equal(0, Verify(online, p, [p.Leaf.Der, twin.Der, p.Ca.Der]).Status);
+            Assert.Equal((8ul, 2ul), (online.Stats.Searches, online.Stats.Fetches));
+            // the root in the list too: the CA's response found under its next (the root) and again under the anchor -
+            // one key, taken once; and a list holding octets that are no certificate, passed over
+            Assert.Equal(0, Verify(online, p, [p.Leaf.Der, p.Ca.Der, p.Root.Der]).Status);
+            Assert.Equal((9ul, 2ul), (online.Stats.Searches, online.Stats.Fetches));
+            Assert.Equal(0, Verify(online, p, [p.Leaf.Der, p.Ca.Der, [0x30, 0x00]]).Status);
+            Assert.Equal((10ul, 2ul), (online.Stats.Searches, online.Stats.Fetches));
+        }
+
+        // [leaf, sub-CA, CA]: three responders
+        using Cert sub = p.Ca.Issue("CN=Online Sub CA", [.. Pki.CaExtensions(), AuthorityInfoAccess([p.Url("/ocsp/sub")], [])]);
+        using Cert deep = sub.IssueLeaf("CN=Online Deep Leaf", AuthorityInfoAccess([p.Url("/ocsp/deep")], []));
+        p.Serve("/ocsp/sub", Response(p.Ca, Single(sub, p.Ca)));
+        p.Serve("/ocsp/deep", Response(sub, Single(deep, sub)));
+        using (var online = new Online(NoCrls))
+        {
+            Assert.Equal(0, Verify(online, p, [deep.Der, sub.Der, p.Ca.Der]).Status);
+            Assert.Equal((4ul, 3ul), (online.Stats.Searches, online.Stats.Fetches));
+            Assert.Equal(0, Verify(online, p, [deep.Der, sub.Der, p.Ca.Der]).Status);
+            Assert.Equal((5ul, 3ul), (online.Stats.Searches, online.Stats.Fetches));
+        }
+
+        // a cached response not yet valid at this verification's moment: taken, deciding nothing, not asked for
+        // again, not dropped - the CA's CRL decides the leaf
+        DateTimeOffset now = DateTimeOffset.FromUnixTimeSeconds(Pki.Now);
+        p.Serve("/ocsp/leaf", Response(p.Ca, Single(p.Leaf, p.Ca) with { ThisUpdate = now.AddDays(1), NextUpdate = now.AddDays(7) }));
+        using (var later = new Online())
+        {
+            Assert.Equal(0, Verify(later, p, [p.Leaf.Der, p.Ca.Der], flags: EndEntity, time: Pki.Now + 2 * 86400).Status);
+            int asked = p.Hits("/ocsp/leaf"), crls = p.Hits("/ca.crl");
+            Answer earlier = Verify(later, p, [p.Leaf.Der, p.Ca.Der], flags: EndEntity);
+            Assert.True(earlier is { Status: 0 }, earlier.ToString());
+            Assert.Equal((asked, crls + 1), (p.Hits("/ocsp/leaf"), p.Hits("/ca.crl")));
+            Assert.Equal((2ul, 0ul), (later.Stats.Entries, later.Stats.Dropped));
+        }
     }
 
     /// <summary>
@@ -1181,7 +1246,8 @@ public sealed unsafe class OnlineTests
     /// <summary>
     /// The stapled responses all go first in the list judged, and the cache's join them only while the list has room
     /// (HTTPASM_REVOCATION_OCSP_MAX): two stapled ones (the leaf's and the CA's) leave nothing to ask; 64 stapled ones
-    /// that name neither certificate fill the list, so no responder is asked and the CRLs decide.
+    /// that name neither certificate fill the list, so no responder is asked and the CRLs decide - and the cache's own
+    /// responses for the chain, which would join the first search, find no room either (the CRLs decide again).
     /// </summary>
     [Fact]
     public void JudgesStapledResponsesBesideTheCaches()
@@ -1202,6 +1268,17 @@ public sealed unsafe class OnlineTests
             Answer full = Verify(online, p, [p.Leaf.Der, p.Ca.Der], stapled: [.. Enumerable.Repeat(unrelated, 64)]);
             Assert.True(full is { Status: 0 }, full.ToString());
             Assert.Equal((0, 0, 1, 1), (p.Hits("/ocsp/leaf"), p.Hits("/ocsp/ca"), p.Hits("/ca.crl"), p.Hits("/root.crl")));
+        }
+
+        // the chain's responses in the cache (a first verification asked for them), then 64 stapled ones again - the
+        // room found full at the leaf's next certificate, and at the CA's anchor when the CA comes alone
+        using (var online = new Online(NoCrls))
+        {
+            Assert.Equal(0, Verify(online, p, [p.Leaf.Der, p.Ca.Der]).Status);
+            Answer full = Verify(online, p, [p.Leaf.Der, p.Ca.Der], stapled: [.. Enumerable.Repeat(unrelated, 64)]);
+            Assert.True(full is { Status: -1, Error: Unknown, Index: 1 }, full.ToString());   // NO_CRLS: nothing decides
+            Answer alone = Verify(online, p, [p.Ca.Der], stapled: [.. Enumerable.Repeat(unrelated, 64)]);
+            Assert.True(alone is { Status: -1, Error: Unknown, Index: 0 }, alone.ToString());
         }
     }
 
@@ -1318,6 +1395,9 @@ public sealed unsafe class OnlineTests
         using var online = new Online();
         Answer answer = Verify(online, p, [leaf, p.Ca.Der]);
         Assert.True(answer is { Status: 0, Path: "0 1" }, answer.ToString());
+        Assert.Equal((0, 1, 1), (p.Hits("/ocsp/leaf"), p.Hits("/ocsp/ca"), p.Hits("/ca.crl")));
+        // again, the cache's answers looked for before the first search: none for the leaf either
+        Assert.Equal(0, Verify(online, p, [leaf, p.Ca.Der]).Status);
         Assert.Equal((0, 1, 1), (p.Hits("/ocsp/leaf"), p.Hits("/ocsp/ca"), p.Hits("/ca.crl")));
     }
 

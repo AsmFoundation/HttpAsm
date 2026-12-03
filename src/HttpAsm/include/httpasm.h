@@ -5968,7 +5968,12 @@ void httpasm_online_stats_get(httpasm_online *online, httpasm_online_stats *stat
 size_t httpasm_online_work(size_t count);
 
 /* httpasm_chain_verify with the online object's cache consulted and, while the verdict is one a
- * fetch could change, fetching (this section's header). options->revocation is taken as
+ * fetch could change, fetching (this section's header). Before its first search, the cache's OCSP
+ * responses for each received certificate under the issuer it most likely has - the next
+ * certificate in the list when that one's subject is its issuer name, octet for octet, and the
+ * trust store's anchors of that name - join the responses judged: a verification whose answers the
+ * cache holds searches once (a list in another order costs a search more a certificate whose
+ * issuer is not next to it). options->revocation is taken as
  * httpasm_chain_verify takes it - its CRLs, flags and responses (a stapled one) - with the cache's
  * CRLs (as its more_crls, which must be NULL) and responses beside them; under
  * HTTPASM_REVOCATION_SOFT the searches judge hard - so an undetermined status is still fetched for -
@@ -5985,10 +5990,12 @@ size_t httpasm_online_work(size_t count);
  * count - issuers the verification fetched, copied into the work room (the path's policies may
  * point into them: they hold while the room does) - and path.ocsp a response past the caller's
  * ocsp_count (one the cache held: an index alone - the response stays the cache's, which may drop
- * it the moment the call returns). Blocking while it fetches. Needs about 14.5 KiB of stack
- * (tests/native/stack: 14,552 octets - a fetched CRL added to the cache's store,
- * httpasm_crl_store_add's frames under this function's; its searches, httpasm_chain_verify's
- * 12,664 with OCSP under two frames of this function's, stay below). */
+ * it the moment the call returns). Blocking while it fetches. Needs about 20.5 KiB of stack:
+ * httpasm_trust_store_query's 20 KiB under this function's frames when it looks for the anchors
+ * of a certificate's issuer name before the first search (a long name's canonical form; the
+ * fixtures' short ones take 14,088 octets there - tests/native/stack), httpasm_crl_store_add's 14
+ * KiB when a fetched CRL joins the store (14,552 measured), httpasm_chain_verify's 12.5 KiB in its
+ * searches. */
 int httpasm_chain_verify_online(httpasm_chain_result *result, httpasm_online *online,
                                 const httpasm_trust_store *store, const uint8_t *const *certificates,
                                 const size_t *lengths, size_t count,

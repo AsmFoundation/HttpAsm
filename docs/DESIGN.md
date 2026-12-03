@@ -5360,6 +5360,43 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
             the cache's responses before the first). `bench.sh ab 25018ab4` (three processes):
             path_validate, chain_verify and the validated handshakes no different at either tier
             (0.996x to 1.008x).
+        - **The cache's answers before the first search** (done 2026-12-03, after the online
+          verification's benchmark): a response joined a search only once its certificate's
+          status was the verdict, so a verification whose responses the cache held searched once a
+          certificate and once more (374 us for [leaf, CA], against 184 with the pair given). Now,
+          before the first search, each received certificate's response is looked up under the
+          issuer it most likely has - the next certificate in the list when that one's subject is
+          its issuer name, octet for octet (RFC 9846 4.4.2: each certificate should certify the
+          one before it), and the trust store's anchors of that name (httpasm_trust_store_query) -
+          and a fresh one joins the responses judged, its key tried (ov_speculate, ov_cached).
+          - **Decisions**: the next certificate alone, never a search of the list (a peer's 64
+            certificates cost 64 reads, not 64 squared); a wrong guess costs a request and a
+            lookup (its key is no response's); skipped with NO_OCSP or an empty cache; nothing is
+            fetched and nothing taken this way is on trial (each entry was, in the verification
+            that fetched it) - one that decides nothing at this moment (its thisUpdate ahead) is
+            tried, so its certificate's verdict goes to the CRLs, and it stays kept. A list in
+            another order costs a search more each certificate whose issuer is not next to it.
+            The stack: httpasm_trust_store_query's canonical form under the online frames - the
+            header's "about 20.5 KiB" (14,088 octets measured with the fixtures' short names).
+          - **Proof**: OnlineTests.TakesTheCachesAnswersBeforeTheFirstSearch ([leaf, CA] and
+            [leaf, sub-CA, CA] in one search from the cache, by httpasm_online_stats' searches;
+            lists in other orders - a stranger of another name length, one of the same length, the
+            root itself in the list (one key found twice, taken once), octets that are no
+            certificate; a cached response not yet valid: tried, not asked again, kept), the room
+            found full at a next certificate and at an anchor (64 stapled), a long serial's
+            request past its room; registers and stack natives (a second online case: the
+            responses cached); mutation testing (9: 8 caught, 1 equivalent - the names compared by
+            length alone, a wrong issuer's key being no response's); online.asm's two new unrun
+            markers listed (the tried list cannot fill before the list of responses; a read
+            certificate's issuer is always a Name to the trust store's query); the online fuzzer
+            (390,558 inputs, no finding); the coverage gate (first run: 8,110 of 8,151 blocks,
+            20,264 of 20,692 edges, each of the 469 unrun markers listed); the full suite (3,708
+            tests at every tier on both backends, all passing).
+          - **Benchmarks**: `bench.sh ab 600c8312` (the online verification's commit; three
+            processes): `rivals/chain_verify_online`, its two OCSP responses in the cache, 2.00x
+            faster at the best tier and at v1 in every process - 373.6 us to 186.3 us, the pair
+            given costing 183.6: about 3 us of lookups where two searches were; the CRL rows and
+            the given ones no different (0.997x to 1.006x).
    8. **Certificate Transparency.** SCTs from the certificate, the TLS extension and OCSP
       (RFC 6962; RFC 9162's version 2 read), their signatures checked against a supplied log
       list, and a policy (how many, from which logs, by the certificate's lifetime).

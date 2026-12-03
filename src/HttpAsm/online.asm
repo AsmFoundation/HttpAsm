@@ -535,6 +535,9 @@ httpasm_chain_verify_online:
     mov     [rbx + ov.revocation + httpasm_revocation.ocsp], rax
     lea     rax, [rbx + ov.ocsp_lengths]
     mov     [rbx + ov.revocation + httpasm_revocation.ocsp_lengths], rax
+    ; the cache's responses for the certificates as they most likely chain, before the first
+    ; search: one search, when the cache holds every answer
+    call    ov_speculate
 
     ; ---- the passes
 .passes:
@@ -1101,6 +1104,171 @@ ov_take:
     movdqu  [rbx + ov.ocsp_key + rax + 16], xmm1
     inc     dword [rbx + ov.ocsp_keys]
 .out:
+    ret
+
+; -----------------------------------------------------------------------------
+; ov_cached: rdi = a certificate (httpasm_certificate, read) that may have issued ov.cert -> eax 1
+;   when the cache's fresh response for that pair joined the list each search looks up (its
+;   request's SHA-256, the key ov_revocation would build for it, now tried), 0 when it did not
+;   (no request can name the pair, the cache holds none, or the key was tried already), -1 when
+;   nothing more may join (the list of responses or the tried list full). Only the cache is
+;   consulted, and nothing taken here is on trial: each entry was, in the verification that
+;   fetched it. Clobbers ov.request, ov.key and the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+ov_cached:
+    push    r12
+    push    r13
+    push    r14                             ; (3 pushes: aligned at the calls)
+    mov     eax, [rbx + ov.stapled]
+    add     eax, [rbx + ov.ocsp_keys]
+    cmp     eax, HTTPASM_REVOCATION_OCSP_MAX
+    jae     .full
+    ; the request ov_revocation would build for (ov.cert, this issuer), and its key
+    mov     rcx, rdi
+    lea     rdi, [rbx + ov.request]
+    mov     esi, ONLINE_REQUEST_MAX
+    lea     rdx, [rbx + ov.cert]
+    mov     r8d, HTTPASM_HASH_SHA256
+    xor     r9d, r9d
+    push    0                               ; nonce_length
+    push    0                               ; (alignment: 2 pushes)
+    call    httpasm_ocsp_request_write
+    add     rsp, 16
+    test    rax, rax
+    jle     .none                           ; (a request past its room: no responder for it)
+    lea     rdi, [rbx + ov.request]
+    mov     rsi, rax
+    lea     rdx, [rbx + ov.key]
+    call    httpasm_sha256
+    mov     r12, [rbx + ov.online]
+    OL_LOCK r12, rdlock
+    mov     rdi, r12
+    mov     esi, OK_OCSP
+    lea     rdx, [rbx + ov.key]
+    mov     rcx, [rbx + ov.time]
+    call    ol_find
+    mov     r13, rax                        ; (the fresh entry, or 0: past the unlock)
+    OL_UNLOCK r12
+    test    r13, r13
+    jz      .none                           ; a miss tries nothing: its own verdict may fetch it
+    call    ov_tried
+    cmp     eax, 2
+    je      .full
+    test    eax, eax
+    jnz     .none                           ; taken already
+    mov     eax, [rbx + ov.ocsp_keys]
+    shl     eax, 5
+    movdqu  xmm0, [rbx + ov.key]
+    movdqu  xmm1, [rbx + ov.key + 16]
+    movdqu  [rbx + ov.ocsp_key + rax], xmm0
+    movdqu  [rbx + ov.ocsp_key + rax + 16], xmm1
+    inc     dword [rbx + ov.ocsp_keys]
+    mov     eax, 1
+    jmp     .out
+.none:
+    xor     eax, eax
+    jmp     .out
+.full:
+    mov     eax, -1
+.out:
+    pop     r14
+    pop     r13
+    pop     r12
+    ret
+
+; -----------------------------------------------------------------------------
+; ov_speculate: before the first search, the cache's fresh responses for the caller's certificates
+;   under the issuers they most likely have join the list - each certificate's next one in the list
+;   when its subject is the certificate's issuer name, octet for octet (RFC 9846 4.4.2: each
+;   certificate should certify the one before it), and the trust store's anchors of that name - so
+;   a verification whose answers the cache holds searches once instead of once a certificate and a
+;   last time (a response otherwise joins only when its certificate's status is the verdict). A
+;   guess that is wrong costs a request and a lookup: its key is no response's. Nothing is
+;   fetched; skipped without an OCSP response to take (NO_OCSP, an empty cache). O(count): the
+;   next certificate only, never a search of the list. Clobbers ov.cert, ov.issuer, ov.request,
+;   ov.key and the caller-saved registers.
+; Frame: the trust store's query (32 octets).
+; -----------------------------------------------------------------------------
+SP_QUERY        equ 0                       ; httpasm_trust_query
+SP_FRAME        equ 32                      ; (5 pushes leave rsp 16-aligned: a frame of 0 mod 16 keeps it)
+
+align 16
+ov_speculate:
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    push    rbp
+    sub     rsp, SP_FRAME
+    mov     rbp, [rbx + ov.online]
+    test    dword [rbp + ol.flags], HTTPASM_ONLINE_NO_OCSP
+    jnz     .out
+    cmp     qword [rbp + ol.count], 0
+    je      .out                            ; (read unlocked, a hint: an entry added the next
+                                            ; moment is found by a later verification, or as the
+                                            ; verdict's)
+    xor     r12d, r12d                      ; the certificate at hand
+.certificate:
+    cmp     r12, [rbx + ov.count]
+    jae     .out
+    lea     rdi, [rbx + ov.cert]
+    mov     rsi, [rbx + ov.certs + r12 * 8]
+    mov     rdx, [rbx + ov.lengths + r12 * 8]
+    call    httpasm_certificate_read
+    test    eax, eax
+    jnz     .next                           ; (the search judges it: MALFORMED, or passed over)
+    ; the next certificate, when its subject is this one's issuer name
+    lea     rax, [r12 + 1]
+    cmp     rax, [rbx + ov.count]
+    jae     .anchors
+    lea     rdi, [rbx + ov.issuer]
+    mov     rsi, [rbx + ov.certs + rax * 8]
+    mov     rdx, [rbx + ov.lengths + rax * 8]
+    call    httpasm_certificate_read
+    test    eax, eax
+    jnz     .anchors
+    mov     rcx, [rbx + ov.cert + httpasm_certificate.issuer_length]
+    cmp     rcx, [rbx + ov.issuer + httpasm_certificate.subject_length]
+    jne     .anchors
+    mov     rsi, [rbx + ov.cert + httpasm_certificate.issuer]
+    mov     rdi, [rbx + ov.issuer + httpasm_certificate.subject]
+    repe    cmpsb
+    jne     .anchors
+    lea     rdi, [rbx + ov.issuer]
+    call    ov_cached
+    test    eax, eax
+    js      .out                            ; nothing more may join
+.anchors:
+    ; the trust store's anchors of the issuer's name (its own certificate, read when added)
+    mov     rdi, [rbx + ov.store]
+    lea     rsi, [rsp + SP_QUERY]
+    mov     rdx, [rbx + ov.cert + httpasm_certificate.issuer]
+    mov     rcx, [rbx + ov.cert + httpasm_certificate.issuer_length]
+    call    httpasm_trust_store_query
+    test    eax, eax
+    jnz     .next
+.anchor:
+    mov     rdi, [rbx + ov.store]
+    lea     rsi, [rsp + SP_QUERY]
+    call    httpasm_trust_store_next
+    test    rax, rax
+    jz      .next
+    lea     rdi, [rax + httpasm_trust_anchor.certificate]
+    call    ov_cached
+    test    eax, eax
+    js      .out
+    jmp     .anchor
+.next:
+    inc     r12
+    jmp     .certificate
+.out:
+    add     rsp, SP_FRAME
+    pop     rbp
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
     ret
 
 ; -----------------------------------------------------------------------------

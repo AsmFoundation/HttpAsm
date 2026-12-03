@@ -270,6 +270,14 @@ LIB_B=/path/to/before ROUNDS=5 benchmarks/tls.sh 10   # the A/B: the tree agains
 
 ## Results
 
+**2026-12-03: the cache's answers before the first search (M3 step 7d).** `bench.sh ab 600c8312` (the
+online verification's commit: three processes, a verdict only when all three give it) on the online
+rows: `chain_verify_online` with its two OCSP responses in the cache 2.00x faster at the best tier and
+at v1 in every process (2.001x, 2.000x, 2.005x; v1 2.009x, 2.003x, 2.001x) - 373.6 us to 186.3 us,
+where the pair given costs 183.6: the responses now join the first search (each certificate's looked
+up under the next certificate and the trust store's anchors of its issuer name), about 3 us of
+lookups in place of two searches. The CRL rows and the given ones: no difference (0.997x to 1.006x).
+
 **2026-12-03: the online verification (M3 step 7d, the second part's second half).**
 `rivals/chain_verify` and `rivals/chain_verify_online` over `tests/native/online_pki.h`'s Ed25519 PKI
 (new rows): [leaf, CA] with every certificate's status judged hard - by its two CRLs or its two OCSP
