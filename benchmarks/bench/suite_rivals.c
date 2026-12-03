@@ -7024,6 +7024,173 @@ static void fe_add(void)
         fetching ? fe_fetch_rivals : NULL, fetching ? 1 : 0);
 }
 
+/* ---- a certs-only CMS message (M3 step 7d): what an AIA's caIssuers may hold besides one certificate (RFC
+ * 5280 4.2.2.1: the ".p7c" a CA publishes) - built here around the revocation fixtures' CA and root (rv_add
+ * read them), DER as `openssl crl2pkcs7 -nocrl` writes it: ContentInfo { id-signedData, [0] SignedData {
+ * version 1, digestAlgorithms {}, encapContentInfo { id-data }, certificates [0] { CA, root }, signerInfos {}
+ * } }. The case:
+ *   - pkcs7_certificates: the message read into its certificates. Ours: httpasm_pkcs7_certificates (the
+ *     structure read under BER, each member read whole as a DER certificate - httpasm_certificate_read -
+ *     and pointed at in the message: nothing copied, nothing allocated). OpenSSL's: d2i_PKCS7 (every
+ *     field decoded, each certificate into an X509 object it allocates), then PKCS7_free - what reading a
+ *     .p7c's certificates costs in it (`openssl pkcs7 -print_certs` reads so).
+ * httpasm_pkcs7_certificates is found by name in each build (an A/B's older build without it has no row). */
+
+typedef int64_t (*p7_certificates_fn)(const uint8_t *in, size_t length, const uint8_t **certificates, size_t *lengths,
+                                      size_t capacity);
+typedef void *(*openssl_d2i_pkcs7_fn)(void **out, const unsigned char **in, long length);
+typedef void (*openssl_pkcs7_free_fn)(void *p7);
+static openssl_d2i_pkcs7_fn openssl_p7_d2i;
+static openssl_pkcs7_free_fn openssl_p7_free;
+
+/* The message (CA and root: about 1 KiB of the 4 KiB) and its length. */
+static uint8_t p7_message[4096];
+static size_t p7_length;
+
+/* p7_head: an element's identifier and length octets at out - DER's: the short form below 128, else 0x82
+ * and two octets (the message is far below 64 KiB). Returns how many it wrote (2 or 4). */
+static size_t p7_head(uint8_t *out, uint8_t tag, size_t length)
+{
+    out[0] = tag;
+    if (length < 0x80) {
+        out[1] = (uint8_t)length;
+        return 2;
+    }
+    out[1] = 0x82;
+    out[2] = (uint8_t)(length >> 8);
+    out[3] = (uint8_t)length;
+    return 4;
+}
+
+/* p7_size: an element's whole size, its contents length octets long (p7_head's header and the contents). */
+static size_t p7_size(size_t length)
+{
+    return (length < 0x80 ? 2 : 4) + length;
+}
+
+/* p7_build: the message around ca and root, written to p7_message from the outside in (each element's
+ * length known from its contents' before any octet is written). Returns 0, or 1 when it would not fit. */
+static int p7_build(const uint8_t *ca, size_t ca_length, const uint8_t *root, size_t root_length)
+{
+    static const uint8_t signed_data_oid[] = { 0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x02 };
+    static const uint8_t fixed_fields[] = { 0x02, 0x01, 0x01,                                      /* version 1 */
+                                            0x31, 0x00,                                            /* digestAlgorithms */
+                                            0x30, 0x0B, 0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x01 };
+    static const uint8_t signer_infos[] = { 0x31, 0x00 };
+    size_t certificates = ca_length + root_length;
+    size_t signed_data = sizeof fixed_fields + p7_size(certificates) + sizeof signer_infos;
+    size_t content = p7_size(signed_data);
+    size_t info = sizeof signed_data_oid + p7_size(content);
+    if (p7_size(info) > sizeof p7_message || info > 0xFFFF)
+        return 1;
+    uint8_t *p = p7_message;
+    p += p7_head(p, 0x30, info);                        /* ContentInfo */
+    memcpy(p, signed_data_oid, sizeof signed_data_oid);
+    p += sizeof signed_data_oid;
+    p += p7_head(p, 0xA0, content);                     /* content [0] EXPLICIT */
+    p += p7_head(p, 0x30, signed_data);                 /* SignedData */
+    memcpy(p, fixed_fields, sizeof fixed_fields);
+    p += sizeof fixed_fields;
+    p += p7_head(p, 0xA0, certificates);                /* certificates [0] IMPLICIT */
+    memcpy(p, ca, ca_length);
+    p += ca_length;
+    memcpy(p, root, root_length);
+    p += root_length;
+    memcpy(p, signer_infos, sizeof signer_infos);
+    p += sizeof signer_infos;
+    p7_length = (size_t)(p - p7_message);
+    return 0;
+}
+
+/* p7_init: bench_state's init for a build - its reader found by name; the tree's build must read both
+ * certificates (the run aborts otherwise: its rows would time a refusal). */
+static int p7_init(const bench_build *b, void *memory, size_t size)
+{
+    (void)size;
+    p7_certificates_fn *read = (p7_certificates_fn *)memory;
+    *read = (p7_certificates_fn)dlsym(b->handle, "httpasm_pkcs7_certificates");
+    if (*read == NULL)
+        return 1;                                       /* a build before step 7d's second part */
+    const uint8_t *certificates[2];
+    size_t lengths[2];
+    if ((*read)(p7_message, p7_length, certificates, lengths, 2) != 2 || lengths[0] != rv.length[1]
+        || memcmp(certificates[0], rv.der[1], rv.length[1]) != 0 || lengths[1] != rv.length[0]
+        || memcmp(certificates[1], rv.der[0], rv.length[0]) != 0) {
+        fprintf(stderr, "bench: rivals: pkcs7: build %s does not read the message's two certificates\n", b->name);
+        if (b == bench_first_build())
+            abort();
+        return 1;
+    }
+    return 0;
+}
+
+/* bench_pkcs7_certificates: see bench.h. */
+void bench_pkcs7_certificates(const bench_build *b, const bench_case *c, long calls)
+{
+    (void)c;
+    p7_certificates_fn *read = (p7_certificates_fn *)bench_state(b, p7_message, sizeof(p7_certificates_fn), p7_init);
+    if (read == NULL)
+        return;
+    int64_t sum = 0;
+    for (long i = 0; i < calls; i++) {
+        const uint8_t *certificates[2];
+        size_t lengths[2];
+        sum += (*read)(p7_message, p7_length, certificates, lengths, 2);
+    }
+    if (sum != 2 * (int64_t)calls) {
+        fprintf(stderr, "bench: rivals: pkcs7: build %s refused the message\n", b->name);
+        abort();
+    }
+    bench_sink = (size_t)sum;
+}
+
+/* openssl_pkcs7_certificates: d2i_PKCS7 of the message (consumed whole), then PKCS7_free, `calls` times. */
+static void openssl_pkcs7_certificates(const bench_build *b, const bench_case *c, long calls)
+{
+    (void)b;
+    (void)c;
+    int whole = 1;
+    for (long i = 0; i < calls; i++) {
+        const unsigned char *in = p7_message;
+        void *p7 = openssl_p7_d2i(NULL, &in, (long)p7_length);
+        whole &= p7 != NULL && in == p7_message + p7_length;
+        openssl_p7_free(p7);                            /* (NULL: nothing) */
+    }
+    if (!whole) {
+        fprintf(stderr, "bench: rivals: pkcs7: OpenSSL refused the message\n");
+        abort();
+    }
+    bench_sink = (size_t)calls;
+}
+
+static const bench_rival p7_rivals[] = { { "openssl", openssl_pkcs7_certificates } };
+
+/* p7_add: the certs-only case, when rv_add read the revocation fixtures - OpenSSL beside it when its PKCS#7
+ * functions load and it reads the message whole. */
+static void p7_add(void)
+{
+    if (rv.length[0] == 0 || rv.length[1] == 0 || p7_build(rv.der[1], rv.length[1], rv.der[0], rv.length[0]) != 0)
+        return;                                         /* (rv_add said why on stderr) */
+    void *crypto = openssl_load() == 0 ? dlopen("libcrypto.so.3", RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD) : NULL;
+    int openssl = 0;
+    if (crypto != NULL) {
+        openssl_p7_d2i = (openssl_d2i_pkcs7_fn)dlsym(crypto, "d2i_PKCS7");
+        openssl_p7_free = (openssl_pkcs7_free_fn)dlsym(crypto, "PKCS7_free");
+        openssl = openssl_p7_d2i != NULL && openssl_p7_free != NULL;
+    }
+    if (openssl) {
+        /* OpenSSL must read the message whole, or its row would time a refusal */
+        const unsigned char *in = p7_message;
+        void *p7 = openssl_p7_d2i(NULL, &in, (long)p7_length);
+        openssl = p7 != NULL && in == p7_message + p7_length;
+        openssl_p7_free(p7);
+        if (!openssl)
+            fprintf(stderr, "bench: rivals: pkcs7: OpenSSL does not read the message: no OpenSSL row\n");
+    }
+    add("pkcs7_certificates", "a CA's certs-only .p7c: its CA and root (P-256)", p7_message, p7_length, bench_pkcs7_certificates,
+        openssl ? p7_rivals : NULL, openssl ? 1 : 0);
+}
+
 /* add: registers one rivals case. name, input, data, length: as bench_case's (the octets are the
  * length); run: HttpAsm's batch; rivals, count: the rivals beside it. */
 static void add(const char *name, const char *input, const void *data, size_t length, bench_batch run, const bench_rival *rivals,
@@ -7127,6 +7294,7 @@ void bench_suite_rivals(void)
     rv_add();                               /* M3 step 7a: CRLs - their store, lookups, a path with them */
     oc_add();                               /* M3 step 7b: OCSP - a response read, a path judged by responses */
     fe_add();                               /* M3 step 7d: a URI read, a fetch on loopback */
+    p7_add();                               /* M3 step 7d: a certs-only .p7c read (rv_add read its certificates) */
     id_add();                               /* M3 step 6e: its leaf's service identity (pv_add read the leaf) */
     lb_add();                               /* M3 step 6g: x509-limbo's suite, when BENCH_LIMBO names it */
     int pbkdf2 = openssl_load_pbkdf2() == 0;

@@ -54,7 +54,11 @@ round, in one process pinned to one CPU, in a new random order each round. Four 
   OpenSSL's `OSSL_HTTP_parse_url`, which copies each part into memory it allocates) and `fetch` (a 2 KiB
   body by GET from a server thread of the runner on loopback, one connection a call: OpenSSL's
   `OSSL_HTTP_get` with no proxy, the body read out of the BIO it returns) - mostly the kernel's work
-  (a connect, the sends, the reads, the closes), each side's own around it.
+  (a connect, the sends, the reads, the closes), each side's own around it; and `pkcs7_certificates`
+  (a CA's certs-only ".p7c", what an AIA's caIssuers may hold - built by the runner around the
+  revocation fixtures' CA and root, as `openssl crl2pkcs7 -nocrl` writes one - read into its
+  certificates, each read whole as DER and pointed at: OpenSSL's `d2i_PKCS7`, every certificate
+  decoded into an `X509` it allocates, then `PKCS7_free`).
 - **`tls`** (M2 step 6g): whole TLS 1.3 handshakes (X25519 or X25519MLKEM768 with an ECDSA
   P-256 key, X25519 with RSA-2048, a resumption, and since M3 step 6f a P-256 leaf sent with
   its CA under a P-384 root, as received and validated by both clients for its name - since 7c
@@ -257,6 +261,29 @@ LIB_B=/path/to/before ROUNDS=5 benchmarks/tls.sh 10   # the A/B: the tree agains
 ```
 
 ## Results
+
+**2026-12-03: certs-only CMS, two CRL stores, the kept path (M3 step 7d, the second part's first
+half).** `rivals/pkcs7_certificates` (new): a CA's certs-only ".p7c" - built by the runner around
+the revocation fixtures' CA and root, as `openssl crl2pkcs7 -nocrl` writes one - read into its two
+certificates: ours `httpasm_pkcs7_certificates` (the message read under BER, each certificate read
+whole as DER and pointed at, nothing allocated), OpenSSL's `d2i_PKCS7`, then `PKCS7_free`. 41
+rounds; the 3.5.9 row a run of its own (ours within 1% of the 3.0.13 run's).
+
+| Case | ours (best) | v1 | OpenSSL 3.5.9 | OpenSSL 3.0.13 | paired |
+|---|---:|---:|---:|---:|---|
+| pkcs7_certificates: a CA's .p7c, its CA and root (P-256) | 1.37 us | 1.37 us | 53.5 us | 291 us | 39x 3.5.9, 212x 3.0.13 |
+
+The gap is mostly what each library does with a certificate: OpenSSL decodes every one whole into
+an `X509` it allocates, its public key included (3.5.9's decode is 5.4x 3.0.13's), where ours reads
+each certificate's structure and leaves its key to the path that uses it. No vector code: the
+message is a few elements around the certificates, and the tiers do not differ. `bench.sh ab
+e6bf6b03` (main before this step: three processes, a verdict only when all three give it) on
+`rivals/path_validate/*` (the ECDSA and RSA chains, both CRLs consulted, the three OCSP cases),
+`rivals/chain_verify/*` (the chains, both CRLs) and `tls/handshake/*chain*` (as received,
+validated, validated and stapled): no difference at the best tier or at v1 on any row - the walk
+across the two CRL stores (rv_seek, rv_next and the rounds' ranks) and the kept path cost nothing
+measurable (path_validate 0.976x to 1.018x, chain_verify 0.973x to 1.023x, the handshakes 0.976x
+to 1.046x across the processes and tiers).
 
 **2026-12-03: fetching (M3 step 7d, first part).** `rivals/url_read` (new): a URI a certificate names
 read into its parts - ours points into the URI (host, target, the port read, a dotted quad's

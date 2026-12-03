@@ -5005,8 +5005,9 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
           without revocation and the OCSP read, no difference (two rows undecided, their
           processes disagreeing); the validated cases have no row for e952ec8e, whose
           configurations end 40 octets sooner (benchmarks/README.md).
-      - **7d: fetching** (first part done 2026-12-03: the transport; the cache, the online
-        verification and the engines' hook follow). What certificates name, fetched by the library
+      - **7d: fetching** (first part done 2026-12-03: the transport; the second part's first
+        half - two CRL stores, the path a verdict concerns, certs-only CMS - done 2026-12-03; the
+        cache, the online verification and the engines' hook follow). What certificates name, fetched by the library
         itself - a CRL distribution point's CRL, an AIA's OCSP responder and caIssuers - under a
         policy for what may be reached and bounds on what it costs.
         - **CRL files** (trust.asm, `httpasm_crl_store_load` / `_free`): the trust store loader's
@@ -5139,6 +5140,116 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
           132 us (1.8x both versions' - the kernel's connect, sends, reads and closes are most of
           either); `bench.sh ab 25e76623` on `rivals/trust_store_load`, its loader now serving CRL
           files too: no difference at either tier in three runs of three processes.
+        - **What the online verification stands on** (the second part's first half, done
+          2026-12-03 - each piece usable alone):
+          - **Two CRL stores** (revocation.asm, `httpasm_revocation.more_crls`): a verification
+            that fetches keeps what it fetched in a store of its own (the cache), while the
+            engines' configurations and the caller hold theirs - one verdict must consult both,
+            and never depend on how the CRLs are split between them. The two are searched as one
+            store whose more_crls CRLs were all added after its crls ones. Every walk of an
+            issuer's CRLs - the listing, the coverage's rounds, a delta's - goes through
+            more_crls, then crls (rv_seek, rv_next: one store's walk goes from the CRL added last
+            to the first, so the walk across both meets them in the one store's order, and the
+            listing's first met - whose CRLReason answers when two listings of a certificate
+            disagree - is the one store's); "of a tie the one added last" compares ranks (rv_rank:
+            within a store the lower record was added later - records grow down from the room's
+            top - and every more_crls record ranks above every crls one: the address's
+            complement halved, bit 63 for more_crls's room - a total order across both with no
+            counter in the records). No store is "neither".
+          - **The path a verdict concerns** (chain.asm): a -1 whose verdict a path that reached
+            an anchor gave (REVOKED, REVOCATION_UNKNOWN, an expired CA, ...) now carries that path
+            - result.anchor, order and length, as a valid path's are - copied when the search
+            keeps the verdict (32 indices, the anchor, the length: the work room 128 octets
+            larger, 74,240 octets and 1,664 a certificate). Whoever acts on the verdict names a
+            certificate's issuer without searching again: the next index up, or the anchor past
+            the path's end - an OCSP request for a CA's status needs its issuer's name and key.
+            The first such path's, as the verdict is; a -1 no path reaching an anchor gave
+            (UNTRUSTED, a cut, WORK) and a -2 carry none.
+          - **Certs-only CMS** (asn1/pkcs7.asm, `httpasm_pkcs7_certificates`): what an AIA's
+            caIssuers may hold besides one DER certificate (RFC 5280 4.2.2.1: "a collection of
+            certificates in a BER or DER encoded 'certs-only' CMS message") - a ".p7c". One
+            ContentInfo exactly, BER as the sender chose it (indefinite lengths too):
+            id-signedData; SignedData's version an INTEGER of 0 to 5, digestAlgorithms and
+            signerInfos SETs (their members not read: nothing verifies a signature here - a
+            certs-only message has none - and every certificate is judged where a path uses it),
+            encapContentInfo a SEQUENCE starting with an OBJECT IDENTIFIER, certificates [0] and
+            crls [1] in their order, nothing after signerInfos, after SignedData or after content
+            [0]. Every member of the set must be an element; each Certificate that reads whole as
+            DER is one of the answer's, in the set's order (pointers into the message: nothing
+            allocated), attribute certificates and other choices passed over; nothing written on
+            -1 (the structure and every member read first).
+          - **Decisions**: a second store, not one store the online verification owns (its first
+            draft made the caller's crls NULL and copied every local CRL in): the engines' CRLs
+            stay where their configurations hold them, nothing copied, no lock over a caller's
+            store; ranks by address (httpasm_crl_record unchanged); the kept path in the
+            result's own fields (no new output); a .p7c's certificates must be DER (a signature
+            covers DER octets: one encoded otherwise could never be validated), the message
+            around them BER.
+          - **Proof**: Pki.Validate and Pki.Build run every revocation case three ways unless a
+            test's hook edits the one store or its block - every CRL in crls, every one in
+            more_crls (crls NULL), split in halves in their order (the first half in crls) - each
+            verdict the first's (status, error, index, reason, the response taken): every
+            revocation case of RevocationTests, OcspValidationTests, CrlStoreTests and ChainTests
+            is a differential of the two-store walk (a mutation that never walked the second store
+            failed dozens); RevocationTests.CountsTheSecondStoresCrlsAsAddedLast (two CRLs of one
+            thisUpdate - a hold and its release - in two stores whose rooms are one block's
+            halves, more_crls's above and below: more_crls's decides either way);
+            ChainTests.AnswersThePathItsVerdictConcerns (a CA's verdict with the anchor past the
+            path's end, the end entity's with its issuer next, the second of two anchors,
+            UNTRUSTED with none) and Pki.Build's shape on every answer (a kept path whole, no
+            other refusal carrying any); `Pkcs7Tests` (7: one, three and no certificates beside
+            crls under every CMSVersion; every refusal by shape and every truncation;
+            RefusesEachFieldOutOfPlace's 20 messages built field by field, each one field out of
+            place from one that reads; members passed over; the room, a canary after it; BER's
+            indefinite lengths; OpenSSL's `crl2pkcs7 -nocrl` message - each at a guard page's end,
+            each refusal writing nothing); mutation testing (37: the walk and its ranks 13, the
+            kept path 4, the reader 20 - 36 caught, k2 by an abort, p5 by the count call's NULL
+            arrays, s4 by a hang; one equivalent, s10: the first round's rank bound 0 instead of
+            -1, read only at a thisUpdate of INT64_MAX, which no time reaches; p11, an element
+            after content [0] taken, survived the first round - RefusesEachFieldOutOfPlace was
+            written for it, and the eight checks it covers, then mutated, were all caught);
+            fuzzing (`pkcs7`, new: the reader at every tier against canaries - nothing written on
+            -1, nothing past the room, the count the same with no room, each certificate inside
+            the message after the one before and reading whole; 17 seeds; `revocation` with the
+            CRLs also split across the two stores at a point the input's hash picks - the one
+            store's verdict exactly; `chain` with its oracle made whole - a refusal carries no
+            path, or the kept one, which validated again directly gives the same refusal at the
+            same place; and `path`, `ocsp_path`: 245 million inputs, the five in parallel - pkcs7
+            150 million, path 35, revocation 25, ocsp_path 25, chain 10 - no finding but a
+            slow-unit artifact each, all five written in the same 11-second stall, each input 20
+            to 30 ms alone; the corpora merged: pkcs7 217, revocation 445 -> 464, chain 438 ->
+            448, path 421 -> 429, ocsp_path 504 -> 516); the coverage gate (the whole suite at
+            every tier on both backends, the natives and the replays: pkcs7.asm, revocation.asm
+            and chain.asm every block; first run, the chain replay stopped (below) and five
+            markers unrun, each listed - rv_seek's and rv_next's guards for no store at all (the
+            walks run only after .crls found one), pkcs7.asm's second read of a set's member
+            (.check read every one first), and the rounds' tie of a rank above the best's in
+            rv_crls and rv_delta (the walk across both stores meets an issuer's CRLs in falling
+            rank, so of a tie the first met is already the one added last: 7a's two entries for
+            the address comparison the rank replaced, moved to it); then 7,945 of 7,982 blocks and
+            19,891 of 20,292 edges run, the rest listed); tests/native/stack's revocation cases 16
+            to 32 octets deeper (rv_next's frame under the walks: 9,912 and 10,056 octets with
+            CRLs, 12,520 and 12,664 with OCSP - the header's "about 10 KiB" and "about 12.5 KiB"
+            stand); the full suite (3,663 tests at v1, v2 and v3 on epoll and at v3 on io_uring,
+            all passing).
+          - **Found on the way**: the chain fuzzer's oracle still required every refusal to
+            carry no path - the coverage gate's replay stopped on its seed-003, a kept verdict;
+            and its direct validation's room was 6c's path work (70,720 octets and 512 a
+            certificate), short for a path of 28 certificates or more since the work grew to
+            73,024 - sized for the longest path now, checked when the fuzzer starts.
+          - **Benchmarks** (`rivals/pkcs7_certificates`, new; benchmarks/README.md has the
+            table): a CA's certs-only .p7c (the revocation fixtures' CA and root, as `openssl
+            crl2pkcs7 -nocrl` writes one) read into its two certificates in 1.37 us, the best tier
+            and v1 alike (no vector code: the message is a few elements, each certificate's own
+            read the cost), against OpenSSL's `d2i_PKCS7` in 291 us (3.0.13) and 53.5 us (3.5.9) -
+            212x and 39x: OpenSSL decodes every certificate whole into an X509 it allocates, its
+            public key included, where ours reads each certificate's structure and leaves its key
+            to the path that uses it. `bench.sh ab e6bf6b03` (three processes, every verdict
+            unanimous): `path_validate` and `chain_verify` without revocation, with both CRLs and
+            with the OCSP responses, and the handshakes over the ECDSA chain - as received,
+            validated, validated and stapled - no difference at the best tier or at v1 (0.973x to
+            1.046x across the processes): the walk across two stores and the kept path cost
+            nothing measurable.
    8. **Certificate Transparency.** SCTs from the certificate, the TLS extension and OCSP
       (RFC 6962; RFC 9162's version 2 read), their signatures checked against a supplied log
       list, and a policy (how many, from which logs, by the certificate's lifetime).

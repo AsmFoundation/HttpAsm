@@ -456,6 +456,10 @@ void bench_url_read(const bench_build *b, const bench_case *c, long calls);
  * connection a call (the case's octets: the body's). */
 void bench_fetch(const bench_build *b, const bench_case *c, long calls);
 
+/* bench_pkcs7_certificates (M3 step 7d): httpasm_pkcs7_certificates of the rivals suite's certs-only message
+ * (the case's data: a CA's .p7c holding the revocation fixtures' CA and root), room for both, `calls` times. */
+void bench_pkcs7_certificates(const bench_build *b, const bench_case *c, long calls);
+
 /* bench_identity_host: httpasm_identity_host of the case's host over BENCH_PATH_DIR's ECDSA leaf's
  * extensions, read once in the build's own slot (each call walks the subjectAltName), `calls` times
  * (suite_rivals.c). */

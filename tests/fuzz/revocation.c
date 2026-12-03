@@ -37,7 +37,11 @@
  *     tie alone is broken by it): added last to first, they give the same answer, error and index,
  *     and the same reason but for REVOKED's (two listings of one certificate may carry different
  *     CRLReasons, and the first met answers) - every CRL of an issuer is searched for the listing,
- *     and the current ones are taken newest thisUpdate first (v1 alone: the order is no tier's).
+ *     and the current ones are taken newest thisUpdate first (v1 alone: the order is no tier's);
+ *   - (7d) the two stores answer as one: the CRLs split at a point the input's hash picks - the first ones in crls,
+ *     the rest in more_crls, which the walk takes as added after - give the one store's verdict exactly (answer,
+ *     error, index, reason, ocsp: the order kept, REVOKED's reason too), unless a CRL's octets are in both halves (one
+ *     store keeps the first such add, two keep both: a tie among them may then break otherwise; v1 alone).
  */
 #include "fuzz.h"
 
@@ -261,6 +265,40 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t n)
                        && (result.error == HTTPASM_PATH_ERROR_REVOKED || result.reason == w->reason),
                    "CRLs added in reverse: %d/%d/%d/%u, in order: %d/%d/%d/%u", status, result.error, result.index, result.reason,
                    w->status, w->error, w->index, w->reason);
+    }
+    {
+        /* (7d) the two stores: split at the hash's point, the order kept (this file's header) */
+        httpasm_cpu_limit(fuzz_caps[0]);
+        size_t split = (size_t)((fuzz_hash(data, n) >> 8) % (crl_count + 1));
+        int twice = 0;
+        for (size_t i = 0; i < split && !twice; i++)
+            for (size_t j = split; j < crl_count && !twice; j++)
+                twice = lengths[count + 1 + i] == lengths[count + 1 + j]
+                        && memcmp(items_der[count + 1 + i], items_der[count + 1 + j], lengths[count + 1 + i]) == 0;
+        if (!twice) {
+            uint8_t *more_memory = malloc(crl_room);
+            if (more_memory == NULL)
+                abort();
+            httpasm_crl_store first, second;
+            FUZZ_CHECK(httpasm_crl_store_init(&first, crl_memory, crl_room) == 0 && httpasm_crl_store_init(&second, more_memory, crl_room) == 0,
+                       "a CRL store refused its room");
+            for (size_t i = 0; i < crl_count; i++) {
+                size_t k = count + 1 + i;
+                int added = httpasm_crl_store_add(i < split ? &first : &second, items_der[k], lengths[k]);
+                FUZZ_CHECK(added == 1 || added == 0 || added == -1 || added == -3, "CRL %zu added %d split", i, added);
+            }
+            httpasm_revocation both = revocation;
+            both.crls = &first;
+            both.more_crls = &second;
+            httpasm_path_result result;
+            int status = validate(&result, anchor, path, sizes, count, options, &both, work, room);
+            const verdict *w = &verdicts[0];
+            FUZZ_CHECK(status == w->status && result.error == w->error && result.index == w->index && result.reason == w->reason
+                           && result.ocsp == w->ocsp,
+                       "CRLs split at %zu of %zu: %d/%d/%d/%u/%d, in one store: %d/%d/%d/%u/%d", split, crl_count, status, result.error,
+                       result.index, result.reason, result.ocsp, w->status, w->error, w->index, w->reason, w->ocsp);
+            free(more_memory);
+        }
     }
     free(crl_memory);
     return 0;

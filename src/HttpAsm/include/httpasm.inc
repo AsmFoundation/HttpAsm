@@ -266,6 +266,7 @@ extern httpasm_ip_parse             ; int (address[16], text, length): 4 IPv4, 1
 extern httpasm_pkcs12_kdf           ; int (hash, id, password, password_length, salt, salt_length, iterations, out, length): 0, -1 (M3 step 5, RFC 7292 App. B)
 extern httpasm_pbkdf1_sha1          ; int (password, password_length, salt[8], iterations, out[16]): 0, -1 (RFC 8018 5.1, PBES1)
 extern httpasm_pkcs12_password      ; int64_t (out, capacity, utf8, length): the BMPString password's octets, -1 (RFC 7292 B.1)
+extern httpasm_pkcs7_certificates   ; int64_t (in, length, certificates, lengths, capacity): a certs-only CMS message's certificates, -1 (7d)
 extern httpasm_pkcs12_load          ; int (httpasm_pkcs12 *p12, httpasm_private_key *key or NULL, pfx, length, password, password_length): the kind, 0 no key, -1..-5
 extern httpasm_private_key_load_encrypted ; int (key, data, length, password, password_length): the kind, -1 malformed, -2 wrong password, -4 unsupported, -5 work
 extern httpasm_tls13_extract        ; int (hash, salt, salt_length, ikm, ikm_length, secret): 0, -1

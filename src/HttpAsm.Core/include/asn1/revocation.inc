@@ -28,6 +28,9 @@ HA_RV_SLOT_EXT      equ 152         ; its httpasm_x509_extensions (CS_EXT)
 struc ha_rv
     ; ---- in (path.asm)
     .store:         resq 1          ; const httpasm_crl_store *: the CRLs, or 0 (none: undetermined)
+    .more_store:    resq 1          ; (7d) httpasm_revocation.more_crls: a second store, or 0 - the
+                                    ;   walks search both as one (revocation.asm's rv_seek, rv_next,
+                                    ;   rv_rank)
     .flags:         resd 1          ; httpasm_revocation.flags (HTTPASM_REVOCATION_*)
     .path_flags:    resd 1          ; httpasm_path_options.flags: STRICT, ANCHOR_AS_GIVEN
     .time:          resq 1          ; the validation's time, seconds since 1970

@@ -1692,8 +1692,12 @@ internal unsafe struct Revocation
     /// or a count without its arrays, is an argument the validation refuses (-2).</summary>
     public ulong OcspCount;
 
+    /// <summary>(M3 step 7d) A second store searched with <see cref="Crls"/> as one store whose second half was added
+    /// last (the online verification's cache), or null.</summary>
+    public CrlStore* MoreCrls;
+
     /// <summary>Reserved (0).</summary>
-    public fixed ulong Reserved[3];
+    public fixed ulong Reserved[2];
 }
 
 /// <summary>

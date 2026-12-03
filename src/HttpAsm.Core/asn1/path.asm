@@ -790,6 +790,8 @@ pv_revocation:
     jnz     .out                            ; the anchor's own: trusted as given
     mov     rax, [rdx + httpasm_revocation.crls]
     mov     [rbp + ha_rv.store], rax
+    mov     rax, [rdx + httpasm_revocation.more_crls]
+    mov     [rbp + ha_rv.more_store], rax   ; (7d) the second store, searched with the first
     mov     [rbp + ha_rv.flags], ecx
     ; (7b) the OCSP responses (ha_revocation_args checked the block's arrays and bound)
     mov     rax, [rdx + httpasm_revocation.ocsp]

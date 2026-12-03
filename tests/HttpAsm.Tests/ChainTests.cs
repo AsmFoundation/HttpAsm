@@ -58,7 +58,7 @@ public sealed unsafe class ChainTests
 
     /// <summary>The answer is the 64 octets the header gives it, in .NET's copy too (httpasm_struct_size 64), and
     /// the table goes on with step 7a's four (65-68: CrlStoreTests holds them), step 7b's three (69-71: OcspTests
-    /// holds them) and step 7d's (72: UrlTests; 73-74 and the table's end: FetchTests); the work room is httpasm.h's 74,112 octets and 1,664 a certificate up to
+    /// holds them) and step 7d's (72: UrlTests; 73-74 and the table's end: FetchTests); the work room is httpasm.h's 74,240 octets and 1,664 a certificate up to
     /// HTTPASM_PATH_MAX, 512 a certificate past it (the longest path stays 32), and SIZE_MAX past
     /// HTTPASM_CHAIN_MAX (64).</summary>
     [Fact]
@@ -69,15 +69,15 @@ public sealed unsafe class ChainTests
         Assert.Equal((uint)Unsafe.SizeOf<ChainResult>(), Native.StructSize(64));
         for (nuint n = 0; n <= 32; n++)
         {
-            Assert.Equal(74_112 + 1_664 * n, Native.ChainWork(n));
+            Assert.Equal(74_240 + 1_664 * n, Native.ChainWork(n));
         }
 
         for (nuint n = 33; n <= 64; n++)
         {
-            Assert.Equal(110_976 + 512 * n, Native.ChainWork(n));
+            Assert.Equal(111_104 + 512 * n, Native.ChainWork(n));
         }
 
-        Assert.Equal((nuint)143_744, Native.ChainWork(64));
+        Assert.Equal((nuint)143_872, Native.ChainWork(64));
         Assert.Equal(nuint.MaxValue, Native.ChainWork(65));
         Assert.Equal(nuint.MaxValue, Native.ChainWork(nuint.MaxValue));
     }
@@ -279,6 +279,42 @@ public sealed unsafe class ChainTests
         Assert.Equal((-1, Untrusted, 2, 0), Full(Pki.Build([root], leaf, caA, mid, caB)));
         Assert.Equal((-1, Untrusted, 1, 0), Full(Pki.Build([root], leaf, caB, caC)));
         Assert.Equal((-1, Untrusted, 1, 0), Full(Pki.Build([root], leaf, caC, caB)));
+    }
+
+    /// <summary>
+    /// (M3 step 7d) A -1 whose verdict a path that reached an anchor gave carries that path - result.anchor, order and
+    /// length, as a valid path's are carried - so that whoever acts on the verdict names a certificate's issuer
+    /// without searching again: the next index up, or the anchor past the path's end (an OCSP request for a CA's
+    /// status needs its issuer's name and key). The first such path's, not a later one's: received with a dead branch
+    /// and another anchor, the path to the anchor the verdict came from. A -1 that no path reaching an anchor gave
+    /// (UNTRUSTED, a cut) and a -2 carry none - Pki.Build asserts that shape on every answer.
+    /// </summary>
+    [Fact]
+    public void AnswersThePathItsVerdictConcerns()
+    {
+        Platform.RequireLinuxX64();
+        using Cert root = Pki.Root("CN=Root, O=Chain Tests");
+        using Cert otherRoot = Pki.Root("CN=Other Root");
+        using Cert caExpired = root.Issue("CN=CA", Pki.CaExtensions(), from: LastYear, to: LastYearEnd);
+        using Cert underExpired = caExpired.IssueLeaf("CN=leaf");
+        // the CA's verdict (index 2: its received place): its issuer is past the path's end, the anchor
+        Built ca = Pki.Build([root], underExpired, otherRoot, caExpired);
+        Assert.True(ca is { Status: -1, Error: Expired, Index: 2, KeptPath: "0 2", KeptAnchor: 0, Path: "", Anchor: -1 }, ca.ToString());
+
+        using Cert goodCa = root.IssueCa("CN=CA");
+        using Cert leafExpired = goodCa.Issue("CN=leaf", [], from: LastYear, to: LastYearEnd);
+        // the end entity's (index 0): its issuer is the next up, received index 1
+        Built leaf = Pki.Build([root], leafExpired, goodCa);
+        Assert.True(leaf is { Status: -1, Error: Expired, Index: 0, KeptPath: "0 1", KeptAnchor: 0 }, leaf.ToString());
+
+        // the second of two anchors given, the path to it
+        Built second = Pki.Build([otherRoot.Der, root.Der], [leafExpired.Der, goodCa.Der]);
+        Assert.True(second is { Status: -1, Index: 0, KeptPath: "0 1", KeptAnchor: 1 }, second.ToString());
+
+        // no anchor reached: nothing kept
+        using Cert stranger = otherRoot.IssueLeaf("CN=stray");
+        Built untrusted = Pki.Build([root], stranger);
+        Assert.True(untrusted is { Status: -1, Error: Untrusted, KeptPath: "", KeptAnchor: -1 }, untrusted.ToString());
     }
 
     /// <summary>

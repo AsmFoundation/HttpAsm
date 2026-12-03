@@ -25,8 +25,13 @@
  *   - on -1: an error of 1 to 21 but DUPLICATE (no path is built with a certificate twice) -
  *     PROFILE under STRICT alone - and LENGTH only for a list of more than HTTPASM_PATH_MAX (a path
  *     cut there) or under DEPTH (a path past it), index -1 - the count itself is 1 to
- *     HTTPASM_CHAIN_MAX; an index from -1 to the count; no anchor, no order, no length; at most
- *     HTTPASM_CHAIN_SIGNATURES validations;
+ *     HTTPASM_CHAIN_MAX; an index from -1 to the count; at most HTTPASM_CHAIN_SIGNATURES
+ *     validations; and (M3 7d) either no anchor, no order and no length, or - the verdict a path
+ *     that reached an anchor gave - that path whole: never UNTRUSTED's, its anchor of the store,
+ *     its order in the room from the end entity up, each received index once, and validated
+ *     again directly (the anchor as given when it is the end entity's own DER) the same verdict:
+ *     -1, the error, the reason, and the index at the same place (a path's place is the received
+ *     certificate there, the anchor's is the count);
  *   - (7c) either way the path result's ocsp -2: no revocation is asked here, so no end entity's
  *     status is judged;
  *   - every tier's answer the same (status, error, index, validations, the path and its anchor);
@@ -47,7 +52,9 @@ static httpasm_ed25519_private_key signer;              /* the fixed key every c
 static uint8_t certificates[ITEMS_MAX][CERT_MAX];       /* the items, signed */
 static size_t lengths[ITEMS_MAX];
 static uint8_t store_room[STORE_ROOM] __attribute__((aligned(64)));
-static uint8_t path_room[(70720 + HTTPASM_PATH_MAX * 512) + 64] __attribute__((aligned(64)));
+/* a direct validation's room: httpasm_path_work(HTTPASM_PATH_MAX) - 73,024 octets and 512 a
+   certificate - and slack (LLVMFuzzerInitialize checks it holds the longest path's) */
+static uint8_t path_room[(73024 + HTTPASM_PATH_MAX * 512) + 64] __attribute__((aligned(64)));
 static const uint8_t ed25519_algorithm[] = { 0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70 };
 /* the user-initial-policy-set bit 6 asks for: 1.3.6.1.4.1.55555.10.1 and .2 */
 static const uint8_t user_policies[] = { 0x06, 0x0A, 0x2B, 0x06, 0x01, 0x04, 0x01, 0x83, 0xB2, 0x03, 0x0A, 0x01,
@@ -71,6 +78,13 @@ int LLVMFuzzerInitialize(int *argc, char ***argv)
     for (int i = 0; i < 32; i++)
         seed[i] = (uint8_t)(i + 1);
     httpasm_ed25519_private_key_init(&signer, seed);
+    /* a path's work grows with the library: a room too small would fail every direct validation
+       of a long path with -2, which the checks would report as the search's fault */
+    if (httpasm_path_work(HTTPASM_PATH_MAX) > sizeof path_room) {
+        fprintf(stderr, "chain.c: path_room holds %zu octets, httpasm_path_work(%d) wants %zu\n", sizeof path_room,
+                HTTPASM_PATH_MAX, httpasm_path_work(HTTPASM_PATH_MAX));
+        abort();
+    }
     return 0;
 }
 
@@ -185,7 +199,53 @@ static int search(answer *a, const httpasm_trust_store *store, const uint8_t *co
                            || ((count > HTTPASM_PATH_MAX || (options->flags & HTTPASM_PATH_DEPTH)) && result.path.index == -1)),
                    "error %d index %d of %zu", result.path.error, result.path.index, count);
         FUZZ_CHECK(result.path.index >= -1 && result.path.index <= (int)count, "index %d of %zu", result.path.index, count);
-        FUZZ_CHECK(result.anchor == NULL && result.order == NULL && result.length == 0, "a refusal with a path");
+        if (result.order == NULL) {
+            FUZZ_CHECK(result.anchor == NULL && result.length == 0, "a refusal with part of a path: anchor %p, length %u",
+                       (const void *)result.anchor, result.length);
+        } else {
+            /* (7d) the verdict a path that reached an anchor gave, with that path: UNTRUSTED says no path
+               reached one, so it never carries one */
+            FUZZ_CHECK(result.path.error != HTTPASM_PATH_ERROR_UNTRUSTED && result.anchor != NULL && result.length >= 1
+                           && result.length <= count && result.length <= HTTPASM_PATH_MAX,
+                       "a kept path of %u of %zu, anchor %p, error %d", result.length, count, (const void *)result.anchor,
+                       result.path.error);
+            FUZZ_CHECK(fuzz_within((const uint8_t *)result.order, 4 * (size_t)result.length, work, room),
+                       "the kept order outside the room");
+            FUZZ_CHECK(result.order[0] == 0, "the kept path starts at %u", result.order[0]);
+            uint64_t seen = 0;
+            for (uint32_t k = 0; k < result.length; k++) {
+                uint32_t i = result.order[k];
+                FUZZ_CHECK(i < count && !(seen >> i & 1), "the kept path's %u-th certificate %u", k, i);
+                seen |= (uint64_t)1 << i;
+                a->order[k] = i;                        /* (compared across the tiers as a found path is) */
+            }
+            int anchored = 0;
+            for (size_t j = 0; j < store->count; j++)
+                anchored |= httpasm_trust_store_anchor(store, j) == result.anchor;
+            FUZZ_CHECK(anchored, "the kept anchor is none of the store's");
+            /* the verdict is that path's own: validated again directly - under the options the search
+               gave it, the anchor as given for the end entity's own DER - the same refusal, at the same
+               place in certificate_list's terms */
+            const uint8_t *path[HTTPASM_CHAIN_MAX];
+            size_t path_sizes[HTTPASM_CHAIN_MAX];
+            for (uint32_t k = 0; k < result.length; k++) {
+                path[k] = list[result.order[k]];
+                path_sizes[k] = sizes[result.order[k]];
+            }
+            httpasm_path_options again = *options;
+            if (result.length == 1 && result.anchor->der_length == sizes[0] && memcmp(result.anchor->der, list[0], sizes[0]) == 0)
+                again.flags |= HTTPASM_PATH_ANCHOR_AS_GIVEN;
+            httpasm_path_result direct;
+            int status2 = httpasm_path_validate(&direct, result.anchor, path, path_sizes, result.length, &again, path_room,
+                                                sizeof path_room);
+            int place = direct.index < 0 ? -1 : direct.index >= (int)result.length ? (int)count : (int)result.order[direct.index];
+            FUZZ_CHECK(status2 == -1 && direct.error == result.path.error && direct.reason == result.path.reason
+                           && place == result.path.index,
+                       "the kept path validated directly: %d, error %d reason %u at %d (place %d); the search's error %d reason %u "
+                       "at %d",
+                       status2, direct.error, direct.reason, direct.index, place, result.path.error, result.path.reason,
+                       result.path.index);
+        }
     }
     return status;
 }

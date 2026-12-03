@@ -185,8 +185,9 @@ ha_revocation_check:
     jne     .crls                           ; nothing determined: the CRLs as without OCSP
     mov     dword [rbx + ha_rv.listing], 1  ; good: only an authentic CRL's listing may still revoke
 .crls:
-    cmp     qword [rbx + ha_rv.store], 0
-    je      .unlisted                       ; no CRL at all
+    mov     rax, [rbx + ha_rv.store]
+    or      rax, [rbx + ha_rv.more_store]
+    jz      .unlisted                       ; no CRL at all: neither store
     mov     rax, [rbx + ha_rv.ext]
     ; ---- each of its CRL distribution points
     test    dword [rax + httpasm_x509_extensions.present], HTTPASM_EXT_CRL_DISTRIBUTION_POINTS
@@ -374,6 +375,108 @@ rv_point:
     ret
 
 ; -----------------------------------------------------------------------------
+; The two stores (7d): httpasm_revocation's crls and more_crls (the online verification's cache, or an
+; application's second source) are searched as one store whose more_crls CRLs were added after its
+; crls ones. rv_seek and rv_next walk an issuer's CRLs in both in that store's order: one store's
+; bucket walk goes from the CRL added last to the first, so more_crls's come first, then crls's (a
+; query's reserved word names the store it is in: 1 more_crls, 0 crls) - the listing's first met,
+; whose CRLReason answers when two listings of a certificate disagree, is the one store's. rv_rank
+; orders records the way "added after" orders them in one store - within a store records grow down
+; from its top, so of two the lower was added later; every record of more_crls counts as added after
+; every record of crls - for the rounds' "of a tie the one added last" (rv_crls, rv_delta).
+; -----------------------------------------------------------------------------
+
+; -----------------------------------------------------------------------------
+; rv_seek (7d): rbx = the context, rsi = a query, rdx = the Name sought, rcx = its octets, r8 = its
+;   canonical form's hash -> the query set to search the first store of the walk there is
+;   (ha_rv.more_store, else ha_rv.store), its reserved word naming it (1, 0); with neither, a search
+;   that finds nothing (a guard: the walks run only after .crls found a store). Clobbers the
+;   caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+rv_seek:
+    mov     rdi, [rbx + ha_rv.more_store]
+    test    rdi, rdi
+    jz      .crls
+    push    rsi                             ; (the query, kept across the seek)
+    call    ha_crl_store_seek
+    pop     rsi
+    mov     dword [rsi + httpasm_crl_query.reserved], 1
+    ret
+.crls:
+    mov     rdi, [rbx + ha_rv.store]
+    test    rdi, rdi
+    jnz     ha_crl_store_seek               ; (a tail call: the seek's reserved 0 names crls)
+    ; no store: the query as the seek leaves it, with nothing to find (next 0)
+    mov     [rsi + httpasm_crl_query.name], rdx
+    mov     [rsi + httpasm_crl_query.name_length], rcx
+    mov     [rsi + httpasm_crl_query.hash], r8
+    mov     qword [rsi + httpasm_crl_query.next], 0     ; (next and reserved)
+    ret
+
+; -----------------------------------------------------------------------------
+; rv_next (7d): rbx = the context, rsi = a query rv_seek set -> rax = its next CRL record in the
+;   store its reserved word names (httpasm_crl_store_next) and, past more_crls's last, the same
+;   Name's CRLs in crls (sought again with the query's own name, length and hash), or 0 when neither
+;   store holds more. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+rv_next:
+    push    r12                             ; (one push: rsp 16-aligned at the calls)
+    mov     r12, rsi
+.walk:
+    mov     rdi, [rbx + ha_rv.store]
+    cmp     dword [r12 + httpasm_crl_query.reserved], 0
+    je      .store
+    mov     rdi, [rbx + ha_rv.more_store]
+.store:
+    xor     eax, eax
+    test    rdi, rdi
+    jz      .out                            ; (rv_seek found no store: next 0, nothing to walk)
+    mov     rsi, r12
+    call    httpasm_crl_store_next
+    test    rax, rax
+    jnz     .out
+    cmp     dword [r12 + httpasm_crl_query.reserved], 0
+    je      .out                            ; crls's last: no more
+    mov     rdi, [rbx + ha_rv.store]
+    test    rdi, rdi
+    jz      .out                            ; more_crls's last, and no crls
+    mov     rsi, r12
+    mov     rdx, [r12 + httpasm_crl_query.name]
+    mov     rcx, [r12 + httpasm_crl_query.name_length]
+    mov     r8, [r12 + httpasm_crl_query.hash]
+    call    ha_crl_store_seek               ; (its reserved 0 names crls)
+    jmp     .walk
+.out:
+    pop     r12
+    ret
+
+; -----------------------------------------------------------------------------
+; rv_rank (7d): rbx = the context, rdi = a CRL record of ha_rv.store or ha_rv.more_store -> rax = its
+;   rank: of two records, the one added later has the higher rank (this section's header: within a
+;   store the lower address, more_crls's above crls's). The address's complement, halved, keeps the
+;   order within a store in 63 bits; bit 63 marks more_crls's room. Keeps rdi; clobbers rcx and rdx.
+; -----------------------------------------------------------------------------
+align 16
+rv_rank:
+    mov     rax, rdi
+    not     rax
+    shr     rax, 1                          ; a lower address, a higher rank (bit 63 clear)
+    mov     rcx, [rbx + ha_rv.more_store]
+    test    rcx, rcx
+    jz      .out
+    mov     rdx, [rcx + httpasm_crl_store.room]
+    cmp     rdi, rdx
+    jb      .out
+    add     rdx, [rcx + httpasm_crl_store.capacity]
+    cmp     rdi, rdx
+    jae     .out
+    bts     rax, 63                         ; more_crls's: after every one of crls
+.out:
+    ret
+
+; -----------------------------------------------------------------------------
 ; rv_crls: rbx = the context (.cur_* the CRL issuer: its Name, key, certificate), r8 = the hash of
 ;   the Name's canonical form -> eax 1 when its complete CRLs determined the status, else 0. Two
 ;   walks of the store's CRLs of that issuer (ha_crl_store_seek, .query), so that the answer never
@@ -400,17 +503,15 @@ rv_crls:
     RV_PUSH
     sub     rsp, 8                          ; (six pushes and 8: rsp 16-aligned at the calls)
     mov     r12, r8                         ; the hash: each walk seeks it again
-    ; ---- the listing: every complete CRL of the issuer, current or not
-    mov     rdi, [rbx + ha_rv.store]
+    ; ---- the listing: every complete CRL of the issuer, current or not, in both stores
     lea     rsi, [rbx + ha_rv.query]
     mov     rdx, [rbx + ha_rv.cur_name]
     mov     rcx, [rbx + ha_rv.cur_name_len]
     mov     r8, r12
-    call    ha_crl_store_seek
+    call    rv_seek
 .listed:
-    mov     rdi, [rbx + ha_rv.store]
     lea     rsi, [rbx + ha_rv.query]
-    call    httpasm_crl_store_next
+    call    rv_next
     test    rax, rax
     jz      .rounds
     test    dword [rax + httpasm_crl_record.flags], HTTPASM_CRL_RECORD_DELTA
@@ -426,19 +527,17 @@ rv_crls:
     jne     .none                           ; (7b) after an OCSP response's good: the listing alone
     ; ---- the coverage: the current complete CRLs, newest first
     mov     r14, 0x7FFFFFFFFFFFFFFF          ; the bound's thisUpdate: later than any (a year 9999 at most)
-    xor     r15d, r15d                      ; its record (no record lies at 0: at the bound's time, every one is older)
+    mov     r15, -1                         ; its rank (rv_rank's): above every record's
 .round:
-    xor     r13d, r13d                      ; the newest candidate so far (0: none)
-    mov     rdi, [rbx + ha_rv.store]
+    xor     r13d, r13d                      ; the newest candidate so far (0: none); rbp its rank
     lea     rsi, [rbx + ha_rv.query]
     mov     rdx, [rbx + ha_rv.cur_name]
     mov     rcx, [rbx + ha_rv.cur_name_len]
     mov     r8, r12
-    call    ha_crl_store_seek
+    call    rv_seek
 .candidate:
-    mov     rdi, [rbx + ha_rv.store]
     lea     rsi, [rbx + ha_rv.query]
-    call    httpasm_crl_store_next
+    call    rv_next
     test    rax, rax
     jz      .chosen
     test    dword [rax + httpasm_crl_record.flags], HTTPASM_CRL_RECORD_DELTA
@@ -451,25 +550,29 @@ rv_crls:
     jl      .candidate
     cmp     rcx, [rax + httpasm_crl_record.crl + httpasm_crl.next_update]
     jg      .candidate
-    ; older than the last one tried: an earlier thisUpdate, or the same and added before it (records
-    ; grow down: one added earlier lies higher in the room)
+    ; older than the last one tried: an earlier thisUpdate, or the same and added before it (its
+    ; rank lower: rv_rank orders the two stores as one)
+    mov     rdi, rax
+    call    rv_rank                         ; rax: its rank (rdi kept: the record)
+    mov     rdx, [rdi + httpasm_crl_record.crl + httpasm_crl.this_update]
     cmp     rdx, r14
     jg      .candidate
     jl      .newer
     cmp     rax, r15
-    jbe     .candidate
+    jae     .candidate
 .newer:
-    ; newer than the best so far: a later thisUpdate, or the same and added after it (lower in the
-    ; room) - of a tie the one added last, as a refreshed CRL is
+    ; newer than the best so far: a later thisUpdate, or the same and added after it (a higher
+    ; rank) - of a tie the one added last, as a refreshed CRL is
     test    r13, r13
     jz      .best
     cmp     rdx, [r13 + httpasm_crl_record.crl + httpasm_crl.this_update]
     jl      .candidate
     jg      .best
-    cmp     rax, r13
-    jae     .candidate
+    cmp     rax, rbp
+    jbe     .candidate
 .best:
-    mov     r13, rax
+    mov     r13, rdi
+    mov     rbp, rax
     jmp     .candidate
 .chosen:
     test    r13, r13
@@ -480,7 +583,7 @@ rv_crls:
     test    eax, eax
     jnz     .out                            ; (eax 1)
     mov     r14, [r13 + httpasm_crl_record.crl + httpasm_crl.this_update]
-    mov     r15, r13
+    mov     r15, rbp                        ; the bound: the one tried's rank
     jmp     .round                          ; the next newest
 .none:
     xor     eax, eax
@@ -735,7 +838,8 @@ rv_verify:
 ;   Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 DL_BOUND_TIME   equ 0
-DL_BOUND_REC    equ 8
+DL_BOUND_REC    equ 8                       ; (7d) the bound's rank (rv_rank's), not its record
+DL_BEST_RANK    equ 16                      ; (7d) the newest candidate's rank
 DL_FRAME        equ 24                      ; (8 mod 16)
 
 align 16
@@ -748,19 +852,17 @@ rv_delta:
     je      .none                           ; a v1 CRL: no number for a delta's base to meet
     mov     rax, 0x7FFFFFFFFFFFFFFF
     mov     [rbp + DL_BOUND_TIME], rax
-    mov     qword [rbp + DL_BOUND_REC], 0   ; (no record lies at 0: at the bound's time, every one is older)
+    mov     qword [rbp + DL_BOUND_REC], -1  ; (a rank above every record's: at the bound's time, every one is older)
 .round:
     xor     r13d, r13d                      ; the newest candidate so far (0: none)
-    mov     rdi, [rbx + ha_rv.store]
     lea     rsi, [rbx + ha_rv.delta_query]
     mov     rdx, [r12 + httpasm_crl_record.crl + httpasm_crl.issuer]
     mov     rcx, [r12 + httpasm_crl_record.crl + httpasm_crl.issuer_length]
     mov     r8, [r12 + httpasm_crl_record.name_hash]
-    call    ha_crl_store_seek
+    call    rv_seek
 .candidate:
-    mov     rdi, [rbx + ha_rv.store]
     lea     rsi, [rbx + ha_rv.delta_query]
-    call    httpasm_crl_store_next
+    call    rv_next
     test    rax, rax
     jz      .chosen
     mov     r14, rax
@@ -776,24 +878,27 @@ rv_delta:
     jl      .candidate
     cmp     rax, [r14 + httpasm_crl_record.crl + httpasm_crl.next_update]
     jg      .candidate
-    ; older than the last one tried: an earlier thisUpdate, or the same and added before it (records
-    ; grow down: one added earlier lies higher in the room)
+    ; older than the last one tried: an earlier thisUpdate, or the same and added before it (its
+    ; rank lower: rv_rank orders the two stores as one)
+    mov     rdi, r14
+    call    rv_rank
+    mov     r15, rax                        ; the candidate's rank
     mov     rax, [r14 + httpasm_crl_record.crl + httpasm_crl.this_update]
     cmp     rax, [rbp + DL_BOUND_TIME]
     jg      .candidate
     jl      .newer
-    cmp     r14, [rbp + DL_BOUND_REC]
-    jbe     .candidate
+    cmp     r15, [rbp + DL_BOUND_REC]
+    jae     .candidate
 .newer:
-    ; newer than the best so far: a later thisUpdate, or the same and added after it (lower in the
-    ; room) - of a tie the one added last, as a refreshed CRL is
+    ; newer than the best so far: a later thisUpdate, or the same and added after it (a higher
+    ; rank) - of a tie the one added last, as a refreshed CRL is
     test    r13, r13
     jz      .scope
     cmp     rax, [r13 + httpasm_crl_record.crl + httpasm_crl.this_update]
     jl      .candidate
     jg      .scope
-    cmp     r14, r13
-    jae     .candidate
+    cmp     r15, [rbp + DL_BEST_RANK]
+    jbe     .candidate
 .scope:
     mov     rdi, r12
     mov     rsi, r14
@@ -817,6 +922,7 @@ rv_delta:
     test    eax, eax
     jns     .candidate
     mov     r13, r14
+    mov     [rbp + DL_BEST_RANK], r15
     jmp     .candidate
 .chosen:
     test    r13, r13
@@ -827,7 +933,8 @@ rv_delta:
     jz      .verified
     mov     rax, [r13 + httpasm_crl_record.crl + httpasm_crl.this_update]
     mov     [rbp + DL_BOUND_TIME], rax
-    mov     [rbp + DL_BOUND_REC], r13
+    mov     rax, [rbp + DL_BEST_RANK]
+    mov     [rbp + DL_BOUND_REC], rax       ; the bound: the one tried's rank
     jmp     .round                          ; the next newest
 .verified:
     mov     rax, [rbx + ha_rv.cert]

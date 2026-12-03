@@ -1343,7 +1343,8 @@ struc httpasm_revocation
     .ocsp:              resq 1      ; (7b) const uint8_t *const *: OCSPResponses' DER, or 0: none
     .ocsp_lengths:      resq 1      ; const size_t *: their octets
     .ocsp_count:        resq 1      ; at most HTTPASM_REVOCATION_OCSP_MAX
-    .reserved:          resq 3
+    .more_crls:         resq 1      ; (7d) const httpasm_crl_store *: a second store beside crls, or 0
+    .reserved:          resq 2
 endstruc
 
 HTTPASM_REVOCATION_OCSP_MAX         equ 64      ; httpasm_revocation.ocsp_count at most

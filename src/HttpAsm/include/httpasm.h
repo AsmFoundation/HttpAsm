@@ -2793,7 +2793,15 @@ typedef struct httpasm_revocation {
                                            every certificate judged), or NULL: none */
     const size_t *ocsp_lengths;         /* their octets */
     uint64_t ocsp_count;                /* 0 with ocsp NULL; at most HTTPASM_REVOCATION_OCSP_MAX */
-    uint64_t reserved[3];               /* 0 */
+    const httpasm_crl_store *more_crls; /* (7d) a second store consulted beside crls - the online
+                                           verification's cache (httpasm_chain_verify_online), or
+                                           an application's second source - or NULL: none. The two
+                                           are searched as one store whose more_crls CRLs were all
+                                           added after its crls ones: every CRL of an issuer in
+                                           either for a listing; the current ones newest first
+                                           across both, of one thisUpdate the one added last (in
+                                           more_crls before crls). Either may be NULL */
+    uint64_t reserved[2];               /* 0 */
 } httpasm_revocation;
 
 /* httpasm_revocation.ocsp_count at most: each response is read for each certificate judged, so the
@@ -3234,16 +3242,22 @@ typedef struct httpasm_chain_result {
                                            LENGTH, MALFORMED or UNSIGNED for the list or the end
                                            entity. Its index names a received certificate (0 the end
                                            entity), count for the anchor, -1 the path or the list */
-    const httpasm_trust_anchor *anchor; /* on 0: the path's anchor (the store's); NULL otherwise */
+    const httpasm_trust_anchor *anchor; /* on 0: the path's anchor (the store's); (7d) on -1 with a
+                                           path that reached an anchor, the anchor of the path the
+                                           verdict concerns; NULL otherwise */
     const uint32_t *order;              /* on 0: the path as indices into certificates, from the end
-                                           entity (0) up - in the work room; NULL otherwise */
-    uint32_t length;                    /* on 0: the path's certificates (the anchor not counted) */
+                                           entity (0) up - in the work room; (7d) on -1, the
+                                           verdict's path when one reached an anchor (so the next
+                                           index up from the one path.index names is its issuer,
+                                           or the anchor past the last); NULL otherwise */
+    uint32_t length;                    /* the path's certificates (the anchor not counted): on 0,
+                                           and on -1 with order */
     uint32_t validations;               /* paths httpasm_path_validate was asked about */
     uint64_t reserved;
 } httpasm_chain_result;
 
-/* The work room a search over count received certificates needs: 74,112 octets and 1,664 a
- * certificate up to HTTPASM_PATH_MAX, 512 a certificate past it (110,976 + 512 count; 143,744 at
+/* The work room a search over count received certificates needs: 74,240 octets and 1,664 a
+ * certificate up to HTTPASM_PATH_MAX, 512 a certificate past it (111,104 + 512 count; 143,872 at
  * 64) - a slot a certificate for its parts and its names' hashes; for the longest path the list
  * can make, a depth's candidates a certificate and httpasm_path_work's room. SIZE_MAX past
  * HTTPASM_CHAIN_MAX. */
@@ -3264,7 +3278,8 @@ size_t httpasm_chain_work(size_t count);
  * its own room. Needs about 10 KiB of stack (httpasm_path_validate's, httpasm_name_equal's; (7a)
  * revocation's checks under the validation's frames add less than a kilobyte) - about 12.5 KiB
  * when (7b) OCSP responses are judged: a delegated responder's certificate named byName and
- * checked by the CRLs in a nested check, the deepest (tests/native/stack: 12,632 octets). */
+ * checked by the CRLs in a nested check, the deepest (tests/native/stack: 12,664 octets since
+ * 7d's second CRL store - the walk across both, rv_next, a frame deeper). */
 int httpasm_chain_verify(httpasm_chain_result *result, const httpasm_trust_store *store,
                          const uint8_t *const *certificates, const size_t *lengths, size_t count,
                          const httpasm_path_options *options, void *work, size_t work_size);
@@ -3458,6 +3473,26 @@ int httpasm_pbkdf1_sha1(const uint8_t *password, size_t password_length, const u
  * surrogate, past U+10FFFF) - out then wiped. No branch or address depends on a code point;
  * the characters' UTF-8 and UTF-16 lengths (the password's shape) steer the position. */
 int64_t httpasm_pkcs12_password(uint8_t *out, size_t capacity, const uint8_t *utf8, size_t length);
+
+/* (M3 step 7d) The certificates of a certs-only CMS message (RFC 5652's SignedData without a
+ * signer: the ".p7c" a CA publishes), what an authority information access's caIssuers may hold
+ * besides one DER certificate (RFC 5280 4.2.2.1: "a collection of certificates in a BER or DER
+ * encoded 'certs-only' CMS message"). in[0..length) must be one ContentInfo exactly, BER as the
+ * sender chose it (indefinite lengths too): contentType id-signedData; SignedData's version 0 to
+ * 5, digestAlgorithms and signerInfos SETs (their members not read: nothing here verifies a
+ * signature - a certs-only message has none - and every certificate is judged where a path uses
+ * it), encapContentInfo a SEQUENCE starting with an OBJECT IDENTIFIER, the optional certificates
+ * [0] and crls [1] in their order, nothing after signerInfos. Every member of the CertificateSet
+ * must be an element; each that is a Certificate reading whole as DER (httpasm_certificate_read:
+ * a signature covers DER octets, so one encoded otherwise could never be validated) is one of
+ * the answer's, in the set's order - attribute certificates and other choices passed over. The
+ * first capacity of them are written to certificates[] and lengths[] (pointers into in; the
+ * arrays may be NULL with capacity 0, to count). Returns how many the message holds, whatever
+ * capacity is; -1 when it is malformed, nothing written (the structure and every member are read
+ * before the first certificate is written). No allocation; certificates are public: nothing is
+ * constant time. */
+int64_t httpasm_pkcs7_certificates(const uint8_t *in, size_t length, const uint8_t **certificates,
+                                   size_t *lengths, size_t capacity);
 
 /* ------------------------------------------------------------------------------------------
  * TLS 1.3 (RFC 9846): the key schedule (7.1-7.5) and the record layer (5). The handshake that

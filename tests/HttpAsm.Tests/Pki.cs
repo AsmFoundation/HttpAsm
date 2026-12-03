@@ -285,16 +285,57 @@ internal static class Pki
     /// none (not judged).</param>
     /// <returns>The verdict.</returns>
     /// <exception cref="InvalidOperationException">The anchor is not taken by the trust store.</exception>
-    internal static unsafe Verdict Validate(byte[] anchor, byte[][] path, long? time = null, uint flags = 0, uint purpose = 0,
+    /// <remarks>(M3 7d) Every revocation case is also a differential of the two stores' walk (httpasm_revocation.more_crls):
+    /// unless a <see cref="RevocationSpec.Tamper"/> or <see cref="RevocationSpec.Block"/> hook edits the one store or the
+    /// block, the validation runs again with the CRLs all in more_crls, and split in their order (the first half in crls,
+    /// the rest in more_crls, which the walk takes as added after) - each verdict must be the first's.</remarks>
+    internal static Verdict Validate(byte[] anchor, byte[][] path, long? time = null, uint flags = 0, uint purpose = 0,
         string[]? userPolicies = null, nuint? workSize = null, uint depth = 0, RevocationSpec? revocation = null)
     {
-        using NativeCrlStore? crls = revocation is null || revocation.NoStore ? null : new NativeCrlStore(revocation.Crls);
+        Verdict one = ValidateIn(anchor, path, time, flags, purpose, userPolicies, workSize, depth, revocation, StoreSplit.Crls);
+        if (revocation is { NoStore: false, Tamper: null, Block: null })
+        {
+            foreach (StoreSplit split in new[] { StoreSplit.MoreCrls, StoreSplit.Halves })
+            {
+                Verdict other = ValidateIn(anchor, path, time, flags, purpose, userPolicies, workSize, depth, revocation, split);
+                Assert.True(other.SameAs(one), $"the CRLs placed as {split}: {other}; in crls alone: {one}");
+            }
+        }
+
+        return one;
+    }
+
+    /// <summary><see cref="Validate(byte[], byte[][], long?, uint, uint, string[], nuint?, uint, RevocationSpec?)"/>'s
+    /// one validation, the CRLs placed in the two stores as split says.</summary>
+    /// <param name="anchor">The anchor's DER.</param>
+    /// <param name="path">The certificates, the end entity first.</param>
+    /// <param name="time">The validation time (default <see cref="Now"/>).</param>
+    /// <param name="flags">HTTPASM_PATH_* flags.</param>
+    /// <param name="purpose">An HTTPASM_EKU_* bit, or 0.</param>
+    /// <param name="userPolicies">user-initial-policy-set's OIDs, or null for any-policy.</param>
+    /// <param name="workSize">The work room's octets (default httpasm_path_work's).</param>
+    /// <param name="depth">options.depth.</param>
+    /// <param name="revocation">options.revocation, or null.</param>
+    /// <param name="split">Where the CRLs go.</param>
+    /// <returns>The verdict.</returns>
+    /// <exception cref="InvalidOperationException">The anchor is not taken by the trust store.</exception>
+    private static unsafe Verdict ValidateIn(byte[] anchor, byte[][] path, long? time, uint flags, uint purpose,
+        string[]? userPolicies, nuint? workSize, uint depth, RevocationSpec? revocation, StoreSplit split)
+    {
+        (byte[][] first, byte[][] second) = Split(revocation, split);
+        using NativeCrlStore? crls = revocation is null || revocation.NoStore || split == StoreSplit.MoreCrls ? null : new NativeCrlStore(first);
+        using NativeCrlStore? more = revocation is null || revocation.NoStore || split == StoreSplit.Crls ? null : new NativeCrlStore(second);
         if (crls is not null)
         {
             revocation!.Tamper?.Invoke(crls);
         }
 
-        var judge = new Revocation { Crls = crls is null ? null : crls.Store, Flags = revocation?.Flags ?? 0 };
+        var judge = new Revocation
+        {
+            Crls = crls is null ? null : crls.Store,
+            MoreCrls = more is null ? null : more.Store,
+            Flags = revocation?.Flags ?? 0,
+        };
         // (M3 7b) the OCSP responses, copied for the validation's length
         using NativeOcsp? ocsp = revocation?.Ocsp is null ? null : new NativeOcsp(revocation.Ocsp);
         ocsp?.Fill(ref judge);
@@ -376,6 +417,21 @@ internal static class Pki
     /// <returns>The verdict.</returns>
     internal static Verdict Validate(Cert anchor, params Cert[] path) => Validate(anchor.Der, [.. path.Select(c => c.Der)]);
 
+    /// <summary>(M3 7d) A revocation spec's CRLs as two stores' contents.</summary>
+    /// <param name="revocation">The spec, or null (no CRLs).</param>
+    /// <param name="split">Where they go.</param>
+    /// <returns>crls's CRLs and more_crls's, in the spec's order.</returns>
+    private static (byte[][] First, byte[][] Second) Split(RevocationSpec? revocation, StoreSplit split)
+    {
+        byte[][] all = revocation?.Crls ?? [];
+        return split switch
+        {
+            StoreSplit.Crls => (all, []),
+            StoreSplit.MoreCrls => ([], all),
+            _ => (all[..(all.Length / 2)], all[(all.Length / 2)..]),
+        };
+    }
+
     /// <summary>
     /// Builds a path with the library (httpasm_chain_verify, M3 step 6d): the anchors added to a
     /// trust store of their own in the order given (a store's bucket walks from the anchor added
@@ -398,16 +454,56 @@ internal static class Pki
     /// none (not judged).</param>
     /// <returns>The answer.</returns>
     /// <exception cref="InvalidOperationException">The trust store refuses an anchor.</exception>
-    internal static unsafe Built Build(byte[][] anchors, byte[][] received, long? time = null, uint flags = 0, uint purpose = 0,
+    /// <remarks>(M3 7d) Every revocation case is also a differential of the two stores' walk, as in <see
+    /// cref="Validate(byte[], byte[][], long?, uint, uint, string[], nuint?, uint, RevocationSpec?)"/>.</remarks>
+    internal static Built Build(byte[][] anchors, byte[][] received, long? time = null, uint flags = 0, uint purpose = 0,
         string[]? userPolicies = null, nuint? workSize = null, int offset = 0, uint depth = 0, RevocationSpec? revocation = null)
     {
-        using NativeCrlStore? crls = revocation is null || revocation.NoStore ? null : new NativeCrlStore(revocation.Crls);
+        Built one = BuildIn(anchors, received, time, flags, purpose, userPolicies, workSize, offset, depth, revocation, StoreSplit.Crls);
+        if (revocation is { NoStore: false, Tamper: null, Block: null })
+        {
+            foreach (StoreSplit split in new[] { StoreSplit.MoreCrls, StoreSplit.Halves })
+            {
+                Built other = BuildIn(anchors, received, time, flags, purpose, userPolicies, workSize, offset, depth, revocation, split);
+                Assert.True(other.SameAs(one), $"the CRLs placed as {split}: {other}; in crls alone: {one}");
+            }
+        }
+
+        return one;
+    }
+
+    /// <summary><see cref="Build(byte[][], byte[][], long?, uint, uint, string[], nuint?, int, uint, RevocationSpec?)"/>'s
+    /// one search, the CRLs placed in the two stores as split says.</summary>
+    /// <param name="anchors">The store's certificates.</param>
+    /// <param name="received">The certificate_list: the end entity first.</param>
+    /// <param name="time">The validation time (default <see cref="Now"/>).</param>
+    /// <param name="flags">HTTPASM_PATH_* flags.</param>
+    /// <param name="purpose">An HTTPASM_EKU_* bit, or 0.</param>
+    /// <param name="userPolicies">user-initial-policy-set's OIDs, or null for any-policy.</param>
+    /// <param name="workSize">The work room's octets (default httpasm_chain_work's).</param>
+    /// <param name="offset">The room's octets past a 64-aligned address.</param>
+    /// <param name="depth">options.depth.</param>
+    /// <param name="revocation">options.revocation, or null.</param>
+    /// <param name="split">Where the CRLs go.</param>
+    /// <returns>The answer.</returns>
+    /// <exception cref="InvalidOperationException">The trust store refuses an anchor.</exception>
+    private static unsafe Built BuildIn(byte[][] anchors, byte[][] received, long? time, uint flags, uint purpose,
+        string[]? userPolicies, nuint? workSize, int offset, uint depth, RevocationSpec? revocation, StoreSplit split)
+    {
+        (byte[][] first, byte[][] second) = Split(revocation, split);
+        using NativeCrlStore? crls = revocation is null || revocation.NoStore || split == StoreSplit.MoreCrls ? null : new NativeCrlStore(first);
+        using NativeCrlStore? more = revocation is null || revocation.NoStore || split == StoreSplit.Crls ? null : new NativeCrlStore(second);
         if (crls is not null)
         {
             revocation!.Tamper?.Invoke(crls);
         }
 
-        var judge = new Revocation { Crls = crls is null ? null : crls.Store, Flags = revocation?.Flags ?? 0 };
+        var judge = new Revocation
+        {
+            Crls = crls is null ? null : crls.Store,
+            MoreCrls = more is null ? null : more.Store,
+            Flags = revocation?.Flags ?? 0,
+        };
         // (M3 7b) the OCSP responses, copied for the search's length
         using NativeOcsp? ocsp = revocation?.Ocsp is null ? null : new NativeOcsp(revocation.Ocsp);
         ocsp?.Fill(ref judge);
@@ -491,13 +587,24 @@ internal static class Pki
                     Assert.True((byte*)result.Order >= (byte*)work && (byte*)result.Order + 4 * result.Length <= (byte*)work + size);
                 }
 
-                if (status != 0)
+                // (7d) a -1 whose verdict a path that reached an anchor gave carries that path - its anchor, order and
+                // length together, the anchor among the store's -, every other refusal (-2, UNTRUSTED, a cut, the list's
+                // own) none
+                bool kept = status == -1 && result.Order is not null;
+                if (status != 0 && !kept)
                 {
                     Assert.True(result.Anchor is null && result.Order is null && result.Length == 0, "a refusal carries no path");
                 }
 
-                return new Built(status, result.Path.Error, result.Path.Index, order, anchorIndex, (int)result.Validations,
-                    [.. set], (result.Path.Flags & 1) != 0, result.Path.Reason, result.Path.Ocsp);
+                if (kept)
+                {
+                    Assert.True(result.Anchor is not null && result.Length is >= 1 and <= 32, "the verdict's path whole");
+                    Assert.True(result.Path.Index >= -1 && result.Path.Index <= received.Length, "the verdict's index");
+                }
+
+                return new Built(status, result.Path.Error, result.Path.Index, status == 0 ? order : [], status == 0 ? anchorIndex : -1,
+                    (int)result.Validations, [.. set], (result.Path.Flags & 1) != 0, result.Path.Reason, result.Path.Ocsp,
+                    kept ? order : [], kept ? anchorIndex : -1);
             }
         }
         finally
@@ -648,6 +755,13 @@ internal sealed record Verdict(int Status, int Error, int Index, string[] Polici
     /// <returns>The status, error, index, reason and response taken, and the set.</returns>
     public override string ToString() =>
         $"status {Status}, error {Error}, index {Index}, reason {Reason}, ocsp {Ocsp}, policies [{string.Join(", ", Policies)}]{(AnyPolicy ? " + any" : "")}";
+
+    /// <summary>Whether another verdict says the same: every field, the policy set's OIDs compared in order (a record's
+    /// own equality compares arrays by reference).</summary>
+    /// <param name="other">The other verdict.</param>
+    /// <returns>True when they agree.</returns>
+    public bool SameAs(Verdict other) =>
+        this with { Policies = [] } == other with { Policies = [] } && Policies.SequenceEqual(other.Policies);
 }
 
 /// <summary>A path building's answer (httpasm_chain_verify), as plain values.</summary>
@@ -663,9 +777,17 @@ internal sealed record Verdict(int Status, int Error, int Index, string[] Polici
 /// <param name="Reason">(M3 7a) result.path.reason: REVOKED's CRLReason, REVOCATION_UNKNOWN's WHY_*, else 0.</param>
 /// <param name="Ocsp">(M3 7c) result.path.ocsp: the valid path's end entity's deciding OCSP response, -1 for none (and
 /// for a chain without a valid path).</param>
+/// <param name="Kept">(M3 7d) On -1 with a path that reached an anchor: that path - the one the verdict concerns - as
+/// received indices from the end entity up (result.order then); empty otherwise.</param>
+/// <param name="KeptAnchor">(M3 7d) With <paramref name="Kept"/>: the index, among the anchors given, of that path's
+/// anchor; -1 otherwise.</param>
 internal sealed record Built(int Status, int Error, int Index, int[] Order, int Anchor, int Validations, string[] Policies, bool AnyPolicy,
-    uint Reason = 0, int Ocsp = -1)
+    uint Reason = 0, int Ocsp = -1, int[]? Kept = null, int KeptAnchor = -1)
 {
+    /// <summary>(M3 7d) The verdict's path as text ("0 1"), as <see cref="Path"/> is the valid one's.</summary>
+    /// <value>Empty when the answer kept none.</value>
+    public string KeptPath => string.Join(' ', Kept ?? []);
+
     /// <summary>The path, as the received indices from the end entity up (status 0): what most checks compare.</summary>
     /// <value>"0 2 1", say; empty when no path was found.</value>
     public string Path => string.Join(' ', Order);
@@ -674,7 +796,30 @@ internal sealed record Built(int Status, int Error, int Index, int[] Order, int 
     /// <returns>The status, error and index, the path, its anchor, the validations and the set.</returns>
     public override string ToString() =>
         $"status {Status}, error {Error}, index {Index}, reason {Reason}, path [{Path}] to anchor {Anchor}, {Validations} validations, " +
-        $"policies [{string.Join(", ", Policies)}]{(AnyPolicy ? " + any" : "")}";
+        $"policies [{string.Join(", ", Policies)}]{(AnyPolicy ? " + any" : "")}" +
+        (KeptAnchor >= 0 ? $", the verdict's path [{KeptPath}] to anchor {KeptAnchor}" : "");
+
+    /// <summary>Whether another answer says the same: every field, the path and the policy set compared in order (a
+    /// record's own equality compares arrays by reference).</summary>
+    /// <param name="other">The other answer.</param>
+    /// <returns>True when they agree.</returns>
+    public bool SameAs(Built other) =>
+        this with { Order = [], Policies = [], Kept = null } == other with { Order = [], Policies = [], Kept = null }
+        && Order.SequenceEqual(other.Order) && Policies.SequenceEqual(other.Policies) && KeptPath == other.KeptPath;
+}
+
+/// <summary>(M3 step 7d) Where a validation's CRLs go between httpasm_revocation's two stores.</summary>
+internal enum StoreSplit
+{
+    /// <summary>All in crls (more_crls null): the one-store walk.</summary>
+    Crls,
+
+    /// <summary>All in more_crls (crls null).</summary>
+    MoreCrls,
+
+    /// <summary>The first half (in their order) in crls, the rest in more_crls - which the walk takes as added after,
+    /// so the order the one-store walk saw is kept.</summary>
+    Halves,
 }
 
 /// <summary>

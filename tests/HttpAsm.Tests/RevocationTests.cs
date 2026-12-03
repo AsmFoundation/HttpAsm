@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using Xunit;
@@ -523,6 +524,70 @@ public sealed class RevocationTests
         Verdict last = h.Judge([tieClear, tieHold, h.RootCrl()]);
         Assert.True(last is { Status: -1, Error: Revoked, Reason: 6 }, last.ToString());
         Assert.True(h.Judge([tieHold, tieClear, h.RootCrl()]).Status == 0, "the clear one added last");
+    }
+
+    /// <summary>
+    /// (M3 step 7d) httpasm_revocation.more_crls: two stores searched as one whose more_crls CRLs were all added after
+    /// its crls ones - of two current CRLs of one thisUpdate, more_crls's answers first, wherever the two stores' rooms
+    /// lie (more_crls's above crls's, then below: the walk ranks a record by its store before its address, an address
+    /// alone would rank by where the allocator put the rooms); a hold there revokes, a clear there clears. Every other
+    /// revocation case runs split between the stores too (Pki.Validate's differential).
+    /// </summary>
+    [Fact]
+    public void CountsTheSecondStoresCrlsAsAddedLast()
+    {
+        Platform.RequireLinuxX64();
+        using var h = new Hierarchy();
+        DateTimeOffset now = DateTimeOffset.FromUnixTimeSeconds(Pki.Now);
+        byte[] tieHold = Crl(h.Ca, [Entry(h.Leaf, 6)], number: 4, thisUpdate: now.AddDays(-1));
+        byte[] tieClear = Crl(h.Ca, number: 5, thisUpdate: now.AddDays(-1));
+        byte[] root = h.RootCrl();
+        foreach (bool moreAbove in new[] { true, false })
+        {
+            Verdict cleared = JudgeInTwo(h, [tieHold, root], [tieClear], moreAbove);
+            Assert.True(cleared.Status == 0, $"more_crls above crls: {moreAbove}: {cleared}");
+            Verdict held = JudgeInTwo(h, [tieClear, root], [tieHold], moreAbove);
+            Assert.True(held is { Status: -1, Error: Revoked, Index: 0, Reason: 6 }, $"more_crls above crls: {moreAbove}: {held}");
+        }
+    }
+
+    /// <summary>Judges the hierarchy's path with its CRLs in two stores whose rooms are the two halves of one block -
+    /// more_crls's the upper half or the lower - the stores put into the revocation block by its Block hook.</summary>
+    /// <param name="h">The hierarchy.</param>
+    /// <param name="crls">crls's CRLs, added in order.</param>
+    /// <param name="more">more_crls's CRLs, added in order.</param>
+    /// <param name="moreAbove">Whether more_crls's room is the upper half.</param>
+    /// <returns>The verdict.</returns>
+    private static unsafe Verdict JudgeInTwo(Hierarchy h, byte[][] crls, byte[][] more, bool moreAbove)
+    {
+        const int Room = 256 << 10;
+        byte* block = (byte*)NativeMemory.AlignedAlloc(2 * Room, 64);
+        var stores = (CrlStore*)NativeMemory.AllocZeroed((nuint)(2 * sizeof(CrlStore)));
+        try
+        {
+            Assert.Equal(0, Native.CrlStoreInit(&stores[0], moreAbove ? block : block + Room, Room));
+            Assert.Equal(0, Native.CrlStoreInit(&stores[1], moreAbove ? block + Room : block, Room));
+            foreach ((byte[][] list, int store) in new[] { (crls, 0), (more, 1) })
+            {
+                foreach (byte[] crl in list)
+                {
+                    fixed (byte* d = crl)
+                    {
+                        Assert.Equal(1, Native.CrlStoreAdd(&stores[store], d, (nuint)crl.Length));
+                    }
+                }
+            }
+
+            // (an integer captured, the pointers made inside: a lambda takes no pointer-typed local)
+            nint both = (nint)stores;
+            return Pki.Validate(h.Root.Der, [h.Leaf.Der, h.Ca.Der], revocation: new RevocationSpec([],
+                Block: (ref Revocation r) => { r.Crls = (CrlStore*)both; r.MoreCrls = (CrlStore*)both + 1; }));
+        }
+        finally
+        {
+            NativeMemory.Free(stores);
+            NativeMemory.AlignedFree(block);
+        }
     }
 
     /// <summary>A complete CRL is never taken for a delta (5.2.4: a delta carries deltaCRLIndicator): of two complete CRLs

@@ -1778,7 +1778,7 @@ internal static unsafe partial class Native
     /// <summary>size_t httpasm_chain_work(count) (M3 step 6d): the work room a search over count received certificates
     /// needs.</summary>
     /// <param name="count">The certificates received.</param>
-    /// <returns>Its octets (74,112 and 1,664 a certificate up to 32, then 512 a certificate), or SIZE_MAX past
+    /// <returns>Its octets (74,240 and 1,664 a certificate up to 32, then 512 a certificate), or SIZE_MAX past
     /// HTTPASM_CHAIN_MAX (64).</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_chain_work")]
     internal static partial nuint ChainWork(nuint count);
@@ -1896,6 +1896,17 @@ internal static unsafe partial class Native
     /// <returns>The octets written, or -1 (room short, or not UTF-8: the output wiped).</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_pkcs12_password")]
     internal static partial long Pkcs12Password(byte* output, nuint capacity, byte* utf8, nuint length);
+
+    /// <summary>int64_t httpasm_pkcs7_certificates(in, length, certificates, lengths, capacity) (M3 step 7d): a
+    /// certs-only CMS message's certificates (a caIssuers' .p7c).</summary>
+    /// <param name="input">The message (BER).</param>
+    /// <param name="length">Its octets.</param>
+    /// <param name="certificates">Receives the first capacity certificates' starts (pointers into the message), or null.</param>
+    /// <param name="lengths">Receives their octets, or null.</param>
+    /// <param name="capacity">The arrays' room (0 with null arrays: count only).</param>
+    /// <returns>How many the message holds (whatever the room), or -1 when it is malformed (nothing written).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_pkcs7_certificates")]
+    internal static partial long Pkcs7Certificates(byte* input, nuint length, byte** certificates, nuint* lengths, nuint capacity);
 
     /// <summary>int httpasm_private_key_matches(const httpasm_private_key *key, const httpasm_public_key *pub).</summary>
     /// <param name="key">A loaded private key.</param>
