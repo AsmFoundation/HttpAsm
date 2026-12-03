@@ -1169,13 +1169,13 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
      secret) 68.3 us, 1.28x OpenSSL's per-handshake EVP sequence (87.3 us). Then z2 inverted by
      safegcd (`ha_modinv256`, `crypto/inverse.asm`, on z2 fully reduced so a small-order point's
      0 still comes back 0) in place of the chain: 2.11 us against 3.76 at v3 and 4.03 at v1;
-     `bench.sh ab` against 9ba6d8d, three processes: a shared secret 1.047-1.051x at v3 and
+     `bench.sh ab` against 5348fb6, three processes: a shared secret 1.047-1.051x at v3 and
      1.055-1.057x at v1 (the tiers suite, proven at every tier), a key share 1.052-1.065x
      (proven); 32.3 us a shared secret at v3, 37.8 at v1. Then the public key from a
      precomputed table of base-point multiples, as this entry planned: Ed25519's fixed base
      (`ha_x25519_base_v` in `crypto/ed25519.asm`: k B on edwards25519 from its 43-window table,
      constant time, then u = (Z + Y) / (Z - Y) by RFC 7748 4.1's birational map, which takes B to
-     u = 9), the ladder's octets on 2,062 scalars and every tier; `bench.sh ab` against e5a7526:
+     u = 9), the ladder's octets on 2,062 scalars and every tier; `bench.sh ab` against 65fa415:
      a public key 3.65x, 3.57x, 3.64x (8.92 us against 32.5; OpenSSL 44.0: 4.9x), a key share
      1.540x, 1.538x, 1.535x at v3 and 1.56x at v1 (41.2 us; OpenSSL 87.0: 2.1x), all proven.
    - **Randomness** (2026-11-27), `src/HttpAsm/random.asm` (the OS-side library: the core makes
@@ -1227,7 +1227,7 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
      shared, the additions branching on infinity and on equal and opposite points (a crafted key
      or signature can bring them about; the tests build one of each); then it compares x(R)
      with r in Jacobian coordinates (X = r Z^2, or (r + n) Z^2 when r + n < p) without an
-     inversion. The first version (a90bcdf) ran both constant-time multiplications: 65.1 us
+     inversion. The first version (b436178) ran both constant-time multiplications: 65.1 us
      against 55.6 now. *Validation:* a public
      key must be 04 || x || y with x, y below p on the curve (RFC 9846 4.2.8.2; it also stops
      the invalid-curve attack); private keys, r and s must be in [1, n - 1]; every refusal
@@ -1411,7 +1411,7 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
      1.22x v1. Then v3's square of its own (the 15 products above the diagonal once, doubled
      with the six squares added, the low half reduced and the high half added: 21 + 36 mulx
      against the product's 72; about 15% under the product of a value with itself a call in
-     the scratchpad): `bench.sh ab` against a162801, three processes, a shared secret, a
+     the scratchpad): `bench.sh ab` against 1551e43, three processes, a shared secret, a
      verification and a key share 1.03x each (proven), a signature and a public key about 1.02x;
      less than the square's own gain because the doublings' and additions' small operations
      (adds, subtractions, halvings, the selections by mask) are a large part of them. Next: those
@@ -1594,7 +1594,7 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
      the first 4 qwords) beside the entries, then the hash check (refused as before: the work
      before it touched only public data and z, all wiped). So the matrix is now sampled whole
      before the products, at k = 4 too (8 KiB more stack: 27,232 octets deep at most, still
-     proven by `tests/native/stack`: 278 runs). *Proven faster* by `bench.sh ab 81a1e79`, three
+     proven by `tests/native/stack`: 278 runs). *Proven faster* by `bench.sh ab 957bf1d`, three
      processes unanimous: ML-KEM-768 encapsulation 1.19x, decapsulation 1.21-1.24x; ML-KEM-1024
      1.13x and 1.20x; key generation (no hash to pool) and every v1 row (the layout control)
      unchanged. Now: ML-KEM-768 key pair 9.92 us against mlkem-native's 10.91 (1.10x),
@@ -3779,7 +3779,7 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
           year; 12 mutations caught - two only once `CrlTests.FillsEveryFieldOfTheEntryWhateverTheStructHeld`
           existed (the entry's dates, and its certificate issuer, left unzeroed: no test had
           handed `httpasm_crl_next` a struct of junk, which a stale issuer pointer then reads as
-          the entry's own). `bench.sh ab 123f5df8`, 3 processes: 1.11x at 1,000 and at
+          the entry's own). `bench.sh ab b193fc47`, 3 processes: 1.11x at 1,000 and at
           100,000 entries (190.5 us and 19.5 ms: 5.4x and 9.8x OpenSSL 3.5.9); certificates
           unchanged. Still each entry read twice through the general reader (about 865 cycles an
           entry): an entry-shaped fast path and the lookup by serial are step 7's.
@@ -4293,7 +4293,7 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
         leaf and CA under a P-384 root; 41 rounds): 776 us, 3.2x OpenSSL 3.5.9's 2,627 us and
         4.0x 3.0.13's 2,824 us; the same chain as received 264 us (3.9x and 5.6x) - validating
         adds about 0.5 ms to our handshake and 1.2 to 1.6 ms to OpenSSL's. An A/B against
-        f780c637 (three processes) moved no handshake without a store, and found a gap in the
+        0eb6f2cc (three processes) moved no handshake without a store, and found a gap in the
         benchmark framework: a build that cannot run a case was timed as if it had (its batch
         returned at once: "SLOWER (proven), 0.005x") - such a build now has no row. In a
         handshake the search costs about 1.7 times what 6d measured hot (its 98 KiB room and the
@@ -4497,7 +4497,7 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
         name before a signature cost the library three P-256 verifications each. The framework
         gained a case's fixed batch (`bench_case.calls`): a pass of seconds under the runner's
         16-call floor made each sample 16 passes, the first run 35 minutes. `bench.sh ab
-        9dec111c` (three processes): path_validate and chain_verify at the best tier and v1, and
+        1f6e0660` (three processes): path_validate and chain_verify at the best tier and v1, and
         every TLS handshake case, no difference - the end entity's second read, for its name,
         costs nothing measurable in a validated handshake (chain_verify's ECDSA row at v1, which
         three processes left undecided, gave no difference in five). The next levers,
@@ -4678,7 +4678,7 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
           against OpenSSL's 68 - the given issuer's Name checked in full before its octets are
           found identical, and the entry read again from the DER, where OpenSSL returns what its
           load decoded - and one not listed 45 ns against 39; path validation's own lookup reads
-          the index's reason after the binary search and decodes nothing. `bench.sh ab 7c37d96c`:
+          the index's reason after the binary search and decodes nothing. `bench.sh ab 36726ae1`:
           no difference on path_validate and chain_verify without revocation and on the whole tls
           suite - the hooks cost nothing when no revocation is asked. x509-limbo's opt-in rows now
           give each case its CRLs on both sides (bench/limbo.py's format 2: the library's CRL
@@ -4698,7 +4698,7 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
         bound's last step `shr` of the sign. `httpasm_crl_record_find` takes an issuer of the CRL
         issuer's very octets for the CRL's own at once (eight octets a step, then one), where
         before it had `httpasm_name_equal` check both Names (about 70 ns) to find them identical;
-        any other issuer is compared by name as before. `bench.sh ab 06ac7a77`, three processes:
+        any other issuer is compared by name as before. `bench.sh ab 820d5c08`, three processes:
         a listed serial 1.48x faster at the best tier and 1.50x at v1 (244 to 166 ns), one not
         listed 1.23x (45.3 to 36.5 ns: now 1.22x OpenSSL 3.0.13's 44.5); adding a CRL and the
         4c walks no difference. OpenSSL still answers a listed serial in 71 ns: the library reads
@@ -4729,7 +4729,7 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
         the frame. A CRL without a digest is verified over its list as before. The trade: an add
         hashes the list once (about 300 us for the fixture: 2.39 to 2.71 ms at the best tier, 1.57x
         slower at v1, where SHA-256 has no SHA extensions), and each validation is spared it (512
-        to 224 us with both CRLs). `bench.sh ab 3ba26ccf`, three processes: path_validate with
+        to 224 us with both CRLs). `bench.sh ab af6c0277`, three processes: path_validate with
         both CRLs 2.30x faster at the best tier and 6.6x at v1, chain_verify 2.27x and 6.5x -
         about 4.0x OpenSSL 3.5.9 now, 4.9x 3.0.13 -; crl_store_add 1.13x and 1.57x slower;
         path_validate and chain_verify without revocation, every TLS handshake (certificate
@@ -4839,10 +4839,10 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
           7c's and 7d's); the full suite (3,343 tests at v1, v2 and v3 on epoll and at v3 on
           io_uring, all passing; on the way ServerTests.WaitsWithEpollUnlessAskedForIoUring once
           read a reset after a restart - a forked child's copy of the stopped listener, fixed in a
-          commit of its own (5c24677e: M1 step 4's "a stopped listener stops listening") - and
+          commit of its own (c5f07a7c: M1 step 4's "a stopped listener stops listening") - and
           RestingWorkerTests went over its quiet second's budget in two whole runs at v3 on epoll,
           335 ms of 250, and in none of the 14 runs since: its failure now names the busy threads
-          and the collector's work, e623457c); the coverage gate (the whole suite at every
+          and the collector's work, 79e2fe36); the coverage gate (the whole suite at every
           tier, 3,343 tests: ocsp.asm and revocation.asm every block, every edge but five listed -
           ha_ocsp_digest's unknown hash code, the issuer's key bits path validation read already, the
           WHY_UNKNOWN raise kept, a certificate of certs that reads no more; run again with the
@@ -4879,7 +4879,7 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
           X509_verify_cert, then OCSP_basic_verify, OCSP_resp_find_status and OCSP_check_validity -
           (4.2x 3.0.13's), with both responses in 224 us (2.3x, 3.6x), with a delegated
           responder's in 223 us (2.5x, 4.1x): P-256 signatures, about 56 us each, are nearly all
-          of it. `bench.sh ab 22ae6261`, three processes: path_validate and chain_verify with and
+          of it. `bench.sh ab 8930db57`, three processes: path_validate and chain_verify with and
           without the CRLs, and every TLS handshake, no difference - the OCSP step costs nothing
           when no response is given; the CRL rows 1 to 4% slower with none of their code changed:
           the same instructions per call under SDE in both builds, the functions moved by 368
@@ -5000,10 +5000,10 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
           status callback in the stapling client's flow): 555 us at the best tier, 4.5x OpenSSL
           3.5.9's 2,437 us and 5.0x 3.0.13's 2,792; stapling adds about 60 us to our validated
           handshake (one P-256 signature and the read) and about 900 us to OpenSSL's
-          (OCSP_basic_verify verifies the signer's chain again). `bench.sh ab e952ec8e`, three
+          (OCSP_basic_verify verifies the signer's chain again). `bench.sh ab b209437f`, three
           processes: every handshake both builds run, path_validate and chain_verify with and
           without revocation and the OCSP read, no difference (two rows undecided, their
-          processes disagreeing); the validated cases have no row for e952ec8e, whose
+          processes disagreeing); the validated cases have no row for b209437f, whose
           configurations end 40 octets sooner (benchmarks/README.md).
       - **7d: fetching** (first part done 2026-12-03: the transport; the second part's first
         half - two CRL stores, the path a verdict concerns, certs-only CMS - done 2026-12-03; the
@@ -5138,7 +5138,7 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
           allocates), no tier differing (no vector code: a URI is tens of octets); a 2 KiB body
           fetched by GET on loopback, one connection a call, in 72 us against `OSSL_HTTP_get`'s
           132 us (1.8x both versions' - the kernel's connect, sends, reads and closes are most of
-          either); `bench.sh ab 25e76623` on `rivals/trust_store_load`, its loader now serving CRL
+          either); `bench.sh ab 166da71d` on `rivals/trust_store_load`, its loader now serving CRL
           files too: no difference at either tier in three runs of three processes.
         - **What the online verification stands on** (the second part's first half, done
           2026-12-03 - each piece usable alone):
@@ -5244,7 +5244,7 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
             read the cost), against OpenSSL's `d2i_PKCS7` in 291 us (3.0.13) and 53.5 us (3.5.9) -
             212x and 39x: OpenSSL decodes every certificate whole into an X509 it allocates, its
             public key included, where ours reads each certificate's structure and leaves its key
-            to the path that uses it. `bench.sh ab e6bf6b03` (three processes, every verdict
+            to the path that uses it. `bench.sh ab d0d55eeb` (three processes, every verdict
             unanimous): `path_validate` and `chain_verify` without revocation, with both CRLs and
             with the OCSP responses, and the handshakes over the ECDSA chain - as received,
             validated, validated and stapled - no difference at the best tier or at v1 (0.973x to

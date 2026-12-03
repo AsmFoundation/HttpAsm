@@ -277,7 +277,7 @@ The gap is mostly what each library does with a certificate: OpenSSL decodes eve
 an `X509` it allocates, its public key included (3.5.9's decode is 5.4x 3.0.13's), where ours reads
 each certificate's structure and leaves its key to the path that uses it. No vector code: the
 message is a few elements around the certificates, and the tiers do not differ. `bench.sh ab
-e6bf6b03` (main before this step: three processes, a verdict only when all three give it) on
+d0d55eeb` (main before this step: three processes, a verdict only when all three give it) on
 `rivals/path_validate/*` (the ECDSA and RSA chains, both CRLs consulted, the three OCSP cases),
 `rivals/chain_verify/*` (the chains, both CRLs) and `tls/handshake/*chain*` (as received,
 validated, validated and stapled): no difference at the best tier or at v1 on any row - the walk
@@ -303,7 +303,7 @@ the 3.5.9 rows are a run of their own (ours within 10% of the 3.0.13 run's).
 The reader has no vector code (a URI is tens of octets, its rules octet by octet): the tiers do not
 differ. Most of a fetch is the kernel's - a connect, the request's send, the reads, the closes -
 in both rows; what separates them is the rest: OpenSSL's URL parse, its BIO stack and its response
-reading against our client's one receive buffer. `bench.sh ab 25e76623` (main before 7d) on
+reading against our client's one receive buffer. `bench.sh ab 166da71d` (main before 7d) on
 `rivals/trust_store_load`, whose loader now also serves CRL files (tl_load's body shared, the
 text's kind choosing the take): no difference at the best tier or at v1 in each of three runs of
 three processes (best 0.986x to 1.027x, v1 0.989x to 1.011x).
@@ -335,11 +335,11 @@ OpenSSL's (2,437 against 1,538; 2,792 against 1,884): `OCSP_basic_verify` builds
 signer's chain to the root again - two signatures more - beside the response's own, and every call
 decodes the response.
 
-`bench.sh ab e952ec8e` (main before 7c; three processes, a verdict only when all three give it):
+`bench.sh ab b209437f` (main before 7c; three processes, a verdict only when all three give it):
 every handshake both builds can run - the four without a chain and the chain as received, at the
 best tier and v1 - no difference: the staple's choice per hello, the variant's lookup, the request's
 ask and the validation's walk of each entry's extensions cost nothing a handshake shows. The
-validated cases have no row for e952ec8e: 7c grew both configurations from 400 to 440 octets
+validated cases have no row for b209437f: 7c grew both configurations from 400 to 440 octets
 (compressed_lengths' twelve messages in place, ocsp and ocsp_lengths after), so a build before it
 reads its trust store 24 octets earlier, where this layout keeps zeros - its client validates
 nothing, and the case's once-checked verdict leaves the row out (its init refuses the stapled case's
@@ -375,7 +375,7 @@ OpenSSL's `d2i` allocates its whole ASN.1 tree. OpenSSL's flow also verifies mor
 `OCSP_basic_verify` builds and verifies the signer's chain to the root again, which path validation
 has just done - one signature more per response.
 
-`bench.sh ab 22ae6261` (main before 7b; three processes, a verdict only when all three give it):
+`bench.sh ab 8930db57` (main before 7b; three processes, a verdict only when all three give it):
 `path_validate` and `chain_verify` without revocation and with both CRLs, at the best tier and v1,
 and every `tls/handshake` row, no difference - four rows left undecided by one process each
 (chain_verify's ECDSA chain at v1, 1.000x, 0.996x and 0.990x; the X25519 ECDSA P-256 handshake at
@@ -392,13 +392,13 @@ and that is the code's place, not its work:
   batch): `crl_lookup` 2,731,692 for 1,000 entries and 272,506,728 for 100,000 in each,
   `crl_store_add` 29,518,120 and `crl_find` 1,881 and 439 within 1.5 (fewer in the tree);
 - the control: the same tree with 16 octets of padding before crl.asm's code, which puts those
-  functions back at 22ae6261's offsets, read `crl_lookup` slower still (0.947x to 0.980x, proven at
+  functions back at 8930db57's offsets, read `crl_lookup` slower still (0.947x to 0.980x, proven at
   both sizes) and `crl_find` of an unlisted serial no different (0.996x to 1.006x, from 0.977x to
   0.989x) - identical code moved 16 octets moves these verdicts by 2% either way, as much as 7b's.
 (10,000 calls a batch, icount's default, ran for over an hour on the 100,000-entry CRL under SDE:
 `--calls 4` counts exactly as well.)
 
-**2026-12-02: a CRL's digest made once (M3 step 7a's second lever).** `bench.sh ab 3ba26ccf`
+**2026-12-02: a CRL's digest made once (M3 step 7a's second lever).** `bench.sh ab af6c0277`
 (three processes, every verdict unanimous): `path_validate` with both CRLs consulted 2.30x faster
 at the best tier and 6.6x at v1 (512 to 224 us), `chain_verify` 2.27x and 6.5x (515 to 227 us) -
 now about 4.0x OpenSSL 3.5.9's 904 us and 4.9x 3.0.13's 1,110; `crl_store_add` 1.13x slower at the
@@ -409,7 +409,7 @@ which OpenSSL's `check_crl` pays too; the store makes the digest when it adds th
 (`ha_signature_digest`, the verifier's own body in a digest-only mode) and the validation verifies
 the signature over it (`ha_signature_verify_given`).
 
-**2026-12-02: the CRL lookups, branch-free (M3 step 7a's first lever).** `bench.sh ab 06ac7a77`
+**2026-12-02: the CRL lookups, branch-free (M3 step 7a's first lever).** `bench.sh ab 820d5c08`
 (three processes, every verdict unanimous): `crl_find` of a listed serial 1.48x faster at the best
 tier and 1.50x at v1 (244 to 166 ns), of a serial not listed 1.23x and 1.23x (45.3 to 36.5 ns, now
 1.22x OpenSSL 3.0.13's 44.5); `crl_store_add` and `crl_lookup` no difference. Two changes:
@@ -447,7 +447,7 @@ SHA-256 of the CA's 397 KB TBSCertList, whose signature both libraries verify in
 next levers: a branch-free lower bound and the identical issuer's shortcut for the lookups, and
 the CRL's digest computed once, when it is added, for its signature to be verified by digest.
 
-`bench.sh ab 7c37d96c` (main before 7a; three processes, a verdict only when all three give it):
+`bench.sh ab 36726ae1` (main before 7a; three processes, a verdict only when all three give it):
 `path_validate` and `chain_verify` without revocation at the best tier and v1, and every case of
 the `tls` suite (handshakes - validated ones among them - and records), no difference: the hooks
 7a put into path validation and the engines cost nothing when no revocation is asked (two rows
@@ -528,10 +528,10 @@ Validating adds about 0.5 ms to our handshake (the medians' difference, 475 to 5
 runs) and 1.2 to 1.6 ms to OpenSSL's. That is about 1.7 times what the search cost hot in 6d's
 `chain_verify` case (288 us): inside a handshake its 98 KiB room and the certificates are cold
 after the key exchange and the signatures - the next lever, with the leaf read twice (once for
-its key, once by the search). `bench.sh ab f780c637` over every handshake case, 11 rounds, three
+its key, once by the search). `bench.sh ab 0eb6f2cc` over every handshake case, 11 rounds, three
 processes: no difference on any case without a store (the four before 6f and the chain as
 received, best tier and v1) - a handshake without validation costs what it cost before. That A/B also
-found a gap in the framework: f780c637 cannot validate, its batch returned at once and was timed,
+found a gap in the framework: 0eb6f2cc cannot validate, its batch returned at once and was timed,
 and the validated case read "SLOWER (proven), 0.005x"; a build that cannot run a case now has no
 row (above, "How to run").
 
@@ -600,7 +600,7 @@ decoded from its text - the bundle's first certificate as the bundle holds it, a
 suite's RSA-2048 key (`BENCH_TLS_DIR`'s rsa2048.key: PKCS #8 in 64-character lines). Ours
 `httpasm_pem_read` into a 16 KiB room (the label found, every character checked, then decoded,
 in constant time); OpenSSL `PEM_read_bio` over a memory BIO, its name, header and data freed.
-41 rounds; the A/B against the commit before (ebe7a351) over three processes, unanimous.
+41 rounds; the A/B against the commit before (3890c557) over three processes, unanimous.
 
 | Case | ours (best) | v1 | OpenSSL 3.5.9 | OpenSSL 3.0.13 | | the commit before |
 |---|---:|---:|---:|---:|---|---|
@@ -689,7 +689,7 @@ lead over v1 is the SHA extensions' (3.5x on SHA-256's files, 2.3x on SHA-1's; t
 SHA-512: 1.16x). Ours took the same time in both runs (within 2%). The next lever: a file's
 independent derivations (its MAC's, each encryption's) interleaved, two or three chains in flight.
 
-**2026-12-01: a CRL entry's cost, no division left.** `bench.sh ab 123f5df8` (step 4c) over 3
+**2026-12-01: a CRL entry's cost, no division left.** `bench.sh ab b193fc47` (step 4c) over 3
 processes, 41 rounds each, every verdict given by all three: the time code's three hardware
 divisions (two idiv for the leap days before a year, a div for this year's) became reciprocal
 multiplications, exact over years 0000-9999; the reader's February-29th check decides a
@@ -724,7 +724,7 @@ One tier: nothing here is vectorized yet (v1 and the best tier are the same). Ab
 an entry, which reads each entry twice (the whole-CRL check, then the walk): the next commit
 takes on the cost per entry.
 
-**2026-12-01: the ASN.1 reader's strings, 16 octets at a time.** `bench.sh ab 73ec1f89` (step
+**2026-12-01: the ASN.1 reader's strings, 16 octets at a time.** `bench.sh ab a0577722` (step
 4b, the reader checking a string octet by octet) over 3 processes, 41 rounds each; every verdict
 below given by all three:
 
@@ -1061,10 +1061,10 @@ has their measurements).
 **2026-11-27: ML-KEM, v3 with the pool.** The hashes that ran one state at a time, H(ek) beside
 an encapsulation's matrix and H(ek) and J(z || c) beside a decapsulation's, now share the four
 lanes of the matrix's permutations (`mk_pool_v3`: each lane runs a hash or an entry, and takes
-the next entry when it finishes). `bench.sh ab 81a1e79` (the commit before), 41 rounds a process,
+the next entry when it finishes). `bench.sh ab 957bf1d` (the commit before), 41 rounds a process,
 three processes:
 
-| Case | v3 | v3 at 81a1e79 | mlkem-native 2.1.0 | A/B, three processes |
+| Case | v3 | v3 at 957bf1d | mlkem-native 2.1.0 | A/B, three processes |
 |---|---:|---:|---:|---|
 | ML-KEM-768 key pair | 9.92 us | 9.96 us | 10.91 us | no difference (nothing to pool) |
 | ML-KEM-768 encapsulation | 8.60 us | 10.27 us | 11.99 us | 1.19x faster (proven) |
@@ -1183,7 +1183,7 @@ generic six-limb Montgomery product (scratchpad p384/f6.asm) takes 130 cycles ch
 at throughput; m by shl and add (p's n0 is 2^32 + 1) measured 131, no gain. Most of a shared
 secret is 380 doublings (4 products and 4 squares each) and 76 additions (11 and 5). v3's own
 square (about 15% under the product of a value with itself a call in the scratchpad), by
-`bench.sh ab` against a162801 at 41 rounds in three processes: a shared secret 1.032x, 1.030x,
+`bench.sh ab` against 1551e43 at 41 rounds in three processes: a shared secret 1.032x, 1.030x,
 1.035x, a verification 1.034x, 1.032x, 1.030x, a key share 1.033x, 1.026x, 1.023x (each proven),
 a signature 1.018x to 1.023x and a public key 1.012x to 1.023x (not proven: two processes of
 three), v1 unchanged (it still squares through its product). The rest of a doubling's and an
@@ -1225,9 +1225,9 @@ cycles at k = 16 from a chain of dependent imuls):
   and 716 -> 709;
 - the table read sixteen limbs a pass (four ymm) instead of eight: 340 -> 300 cycles at k = 16,
   and a few percent at 3072 and 4096 bits, which read through the same routine (743 -> 618 us
-  at 2048 bits for these three, f1f6ce5);
+  at 2048 bits for these three, 2c4d01e);
 - 5-bit windows up to k = 16 (a 32-entry table: half the table's operations and half each
-  gather, a fifth more products): about 2%, by `bench.sh ab f1f6ce5` at 41 rounds in three
+  gather, a fifth more products): about 2%, by `bench.sh ab 2c4d01e` at 41 rounds in three
   processes (PSS 1.017x, 1.020x, 1.022x: proven; PKCS#1 1.014x to 1.023x, two of three); by the
   measured operations it would break even at k = 24 and lose at k = 32, which keep 6 bits.
 Tried and not kept: the product in CIOS order with both rows straight (731 cycles against 709);
@@ -1334,7 +1334,7 @@ product 48 cycles chained and 26 four at a time, a square 40 and 22, an addition
 product 46 and 40.
 
 Then (with Ed25519, 2026-11-27) z2's inversion by safegcd (`crypto/inverse.asm`) instead of
-Fermat's chain: `bench.sh ab 9ba6d8d --filter '*/x25519*'`, 41 rounds, three processes: the
+Fermat's chain: `bench.sh ab 5348fb6 --filter '*/x25519*'`, 41 rounds, three processes: the
 tiers suite's shared secret 1.055x, 1.057x, 1.057x at v1 and 1.048x, 1.047x, 1.051x at v3
 (proven at every tier: 37.8 and 32.3 us), a key share 1.052x, 1.065x, 1.056x (proven: 64.5 us,
 OpenSSL 87.5). The rivals suite's shared secret gave 1.044x, 1.057x, 1.059x, not proven: its
@@ -1342,7 +1342,7 @@ first process ran disturbed (its median 17% over its fastest, the interval 0.95-
 
 Then the public key by edwards25519's fixed base (Ed25519's table, `ha_x25519_base_v`) instead
 of the ladder, with a case of its own (`x25519_public_key`; OpenSSL's rival makes the key from
-raw octets, which derives its public key, and takes it): `bench.sh ab e5a7526 --filter
+raw octets, which derives its public key, and takes it): `bench.sh ab 65fa415 --filter
 'rivals/x25519*'`, 41 rounds, three processes:
 
 | Case | v3 | v1 | before (v3) | OpenSSL 3.0.13 | |
