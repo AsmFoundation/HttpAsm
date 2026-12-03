@@ -613,6 +613,15 @@ public sealed unsafe class TlsMessageTests
                 (0, 1) => [V16([0, .. V16(Ascii("example.com"))]), V16([0, .. V16(Ascii("a")), 0, .. V16(Ascii("b"))]), V16([1, .. V16(Ascii("a"))]), V16([0, .. V16()]), V16(0), V16(0, 0), V16()],
                 (0, 16) => [[], [1, 2, 3]],
                 (0, _) => [[], [0]],
+                // (7c) status_request: a ClientHello's CertificateStatusRequest (ocsp with empty lists, with
+                // ResponderIDs and request_extensions, an empty ResponderID, another status_type left as
+                // it came); a Certificate entry's CertificateStatus (HTTPASM_TLS_IN_CT, 8: ocsp, the
+                // uint24 length filling the rest; another status_type); a CertificateRequest's (_CR, 16),
+                // empty
+                (5, 1) => [[1, .. V16(), .. V16()], [1, .. V16([.. V16(0xA1, 0x01, 0x00), .. V16(7)]), .. V16(0x30, 0)], [1, .. V16(V16()), .. V16()],
+                    [2, 0x99, 0x88]],
+                (5, 8) => [[1, 0, 0, 3, 0x30, 1, 0], [1, 0, 0, 1, 0x30], [2, 0, 0, 1, 0x30]],
+                (5, 16) => [[]],
                 (10 or 13 or 50, _) => [V16(0, 0x1D, 0, 0x17), V16(0x1D), V16(), V16(0, 0x1D, 0)],
                 (16, 4) => [V16(V8(Ascii("h2"))), V16([.. V8(Ascii("h2")), .. V8(Ascii("h3"))]), V16(V8()), V16()],
                 (16, _) => [V16([.. V8(Ascii("h2")), .. V8(Ascii("http/1.1"))]), V16(V8()), V16()],
@@ -780,6 +789,11 @@ public sealed unsafe class TlsMessageTests
         return type switch
         {
             0 => message == 1 ? V16([0, .. V16("example.com"u8.ToArray())]) : [],
+            // (7c) ocsp's CertificateStatusRequest: a ResponderID and request_extensions half the time each
+            5 => message == 1
+                ? [1, .. V16(random.Next(2) == 0 ? [] : V16(RandomNumberGenerator.GetBytes(random.Next(1, 4)))),
+                    .. V16(random.Next(2) == 0 ? [] : RandomNumberGenerator.GetBytes(random.Next(1, 4)))]
+                : [],
             10 or 13 or 50 => V16(pairs),
             16 => V16([.. V8("h2"u8.ToArray()), .. V8("http/1.1"u8.ToArray())]),
             27 => V8(pairs),

@@ -746,6 +746,59 @@ public sealed class OcspValidationTests
         Both(R(keyCompromise, attacker.Key), R(good), Valid);
     }
 
+    /// <summary>
+    /// (M3 7c) The result names the response whose word the end entity's status took (httpasm_path_result.ocsp - what a TLS
+    /// client holds a stapled response to: RFC 6066 8's "satisfactory"): the good, the hold, the authentic permanent
+    /// revocation (though older than a good); of two current ones the newer wherever it stands, of one thisUpdate the
+    /// higher rank's; the authentic one past a forgery and past one that does not read. -1 when it was judged and none
+    /// took: an unknown left to the CRLs, a CRL's listing overruling a good, no response of its CertID (a CA's own never
+    /// counts). -2 when it was not judged - no revocation asked, an exempt end entity (RFC 9608 4), the path failing at
+    /// a revoked CA before it - which a TLS client takes as a staple nobody asked about. Path building carries its valid
+    /// path's; -2 without one.
+    /// </summary>
+    [Fact]
+    public void NamesTheResponseWhoseWordTheEndEntitysStatusTook()
+    {
+        using var h = new Hierarchy();
+        using var attacker = Pki.Root("CN=OCSP Word Forger");
+        var t1 = new DateTimeOffset(2026, 2, 1, 0, 0, 0, TimeSpan.Zero);
+        var t2 = new DateTimeOffset(2026, 3, 1, 0, 0, 0, TimeSpan.Zero);
+        byte[] R(OcspSingleSpec s, ECDsa? key = null) => OcspFactory.Make(Shape(h.Ca, s) with { Key = key ?? h.Ca.Key });
+        OcspSingleSpec good = Single(h.Leaf, h.Ca), hold = Single(h.Leaf, h.Ca, StatusRevoked, 6);
+        OcspSingleSpec unknown = Single(h.Leaf, h.Ca, StatusUnknown), keyCompromise = Single(h.Leaf, h.Ca, StatusRevoked, 1);
+        void Took(Verdict v, int status, int ocsp) => Assert.True(v.Status == status && v.Ocsp == ocsp, v.ToString());
+
+        // JudgeLeaf puts the root's good for the CA at 0: the leaf's responses follow it
+        Took(h.JudgeLeaf([R(good)]), 0, 1);
+        Took(h.JudgeLeaf([R(hold)]), -1, 1);
+        Took(h.JudgeLeaf([R(good with { ThisUpdate = t2 }), R(keyCompromise with { ThisUpdate = t1 })]), -1, 2);
+        Took(h.JudgeLeaf([R(good with { ThisUpdate = t1 }), R(good with { ThisUpdate = t2 })]), 0, 2);
+        Took(h.JudgeLeaf([R(good with { ThisUpdate = t2 }), R(good with { ThisUpdate = t1 })]), 0, 1);
+        Took(h.JudgeLeaf([R(good with { ThisUpdate = t2 }), R(hold with { ThisUpdate = t2 })]), -1, 2);
+        Took(h.JudgeLeaf([R(good with { ThisUpdate = t2 }, attacker.Key), R(good with { ThisUpdate = t1 })]), 0, 2);
+        Took(h.JudgeLeaf([[0x30, 0x03, 0x0A, 0x01, 0x00], R(good)]), 0, 2);
+        // none took
+        Took(h.JudgeLeaf([R(unknown)], [Crl(h.Ca)]), 0, -1);
+        Verdict overruled = h.JudgeLeaf([R(good)], [Crl(h.Ca, [Entry(h.Leaf, 1)])]);
+        Assert.True(overruled.Error == Revocations.Revoked && overruled.Ocsp == -1, overruled.ToString());
+        Took(h.Judge([h.CaGood()], [Crl(h.Ca)]), 0, -1);
+        Took(Pki.Validate(h.Root.Der, [h.Leaf.Der, h.Ca.Der]), 0, -2);
+        Verdict atTheCa = h.Judge([Response(h.Root, Single(h.Ca, h.Root, StatusRevoked, 1)), R(good)]);
+        Assert.True(atTheCa.Error == Revocations.Revoked && atTheCa.Index == 1 && atTheCa.Ocsp == -2, atTheCa.ToString());
+        // the end entity alone judged: its response's index is its place among them all
+        Took(h.Judge([R(good)], flags: EndEntity), 0, 0);
+        // not judged (-2): an exempt end entity (RFC 9608 4: noRevAvail), whatever response names it
+        using (var exempt = new Hierarchy([new X509Extension("2.5.29.56", [0x05, 0x00], false)]))
+        {
+            Took(exempt.JudgeLeaf([Response(exempt.Ca, Single(exempt.Leaf, exempt.Ca))]), 0, -2);
+        }
+        // path building
+        Built built = Pki.Build([h.Root.Der], [h.Leaf.Der, h.Ca.Der], revocation: new RevocationSpec([], NoStore: true, Ocsp: [h.CaGood(), R(good)]));
+        Assert.True(built.Status == 0 && built.Ocsp == 1, built.ToString());
+        built = Pki.Build([h.Root.Der], [h.Leaf.Der, h.Ca.Der], revocation: new RevocationSpec([], NoStore: true, Ocsp: [h.CaGood(), R(keyCompromise)]));
+        Assert.True(built.Status == -1 && built.Error == Revocations.Revoked && built.Ocsp == -2, built.ToString());
+    }
+
     // ---- with the CRLs -----------------------------------------------------------------------------------
 
     /// <summary>

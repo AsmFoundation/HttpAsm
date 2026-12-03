@@ -51,7 +51,9 @@ round, in one process pinned to one CPU, in a new random order each round. Four 
   (`X509_verify_cert`, then `OCSP_basic_verify`, `OCSP_resp_find_status` and `OCSP_check_validity`).
 - **`tls`** (M2 step 6g): whole TLS 1.3 handshakes (X25519 or X25519MLKEM768 with an ECDSA
   P-256 key, X25519 with RSA-2048, a resumption, and since M3 step 6f a P-256 leaf sent with
-  its CA under a P-384 root, as received and validated by both clients for its name) and 64 KiB
+  its CA under a P-384 root, as received and validated by both clients for its name - since 7c
+  also with the leaf's OCSP response stapled by both servers and judged by both clients, the
+  response `bench.sh` makes afresh each run) and 64 KiB
   of records each way under each suite, the library's client and server talking through memory,
   beside OpenSSL's libssl doing the same through memory BIOs - the protocol's work alone, no
   socket. It needs `BENCH_TLS_DIR`'s keys and the chain, which `bench.sh` makes. `HTTPASM_BENCH_OPENSSL=3.5.9` races
@@ -249,6 +251,46 @@ LIB_B=/path/to/before ROUNDS=5 benchmarks/tls.sh 10   # the A/B: the tree agains
 ```
 
 ## Results
+
+**2026-12-03: OCSP stapling (M3 step 7c).** `tls/handshake/X25519, ECDSA P-256 chain, validated,
+stapled` (new): 6f's validated handshake with the leaf's OCSP response stapled by both servers and
+judged by both clients - the CA's response about the leaf (a SHA-256 CertID, byKey, no nonce), which
+`bench.sh` makes afresh every run with `openssl ocsp`, current for a day (both clients judge it by the
+real clock). Ours: the server's configuration holds the response (init builds the stapled twin of
+its Certificate message), the client asks (HTTPASM_TLS_STATUS_REQUEST) and judges it, the end entity
+alone and hard (HTTPASM_REVOCATION_END_ENTITY: inside path validation, by 7b's rules), its verdict
+checked once (the path result's ocsp 0: the staple answered). OpenSSL: the server's status callback
+hands each connection a copy of the response (`SSL_set_tlsext_status_ocsp_resp`, as nginx's and
+s_server's do), the client asks (status_type ocsp) and its callback runs 7b's rival flow -
+`d2i_OCSP_RESPONSE`, `OCSP_response_get1_basic`, `OCSP_basic_verify` against the peer's chain and the
+client's store, `OCSP_cert_to_id` under SHA-256, `OCSP_resp_find_status` and `OCSP_check_validity` -,
+its verdict checked once (the callback judged the staple good). 41 rounds; the 3.5.9 and 3.0.13 rows
+are two runs (ours the 3.0.13 run's, the 3.5.9 run's within 4%).
+
+| Handshake | ours (best) | v1 | OpenSSL 3.5.9 | OpenSSL 3.0.13 | paired |
+|---|---:|---:|---:|---:|---|
+| the chain as received | 199 us | 313 us | 684 us | 969 us | 3.4x 3.5.9, 4.9x 3.0.13 |
+| the chain validated | 492 us | 677 us | 1,538 us | 1,884 us | 3.1x, 3.8x |
+| validated, the leaf's staple judged | 555 us | 742 us | 2,437 us | 2,792 us | 4.5x, 5.0x |
+
+Stapling adds about 60 us to our validated handshake (555 against 492 us in one run, 549 against 497
+in the other): the response's P-256 signature (about 56 us) and its read. It adds about 900 us to
+OpenSSL's (2,437 against 1,538; 2,792 against 1,884): `OCSP_basic_verify` builds and verifies the
+signer's chain to the root again - two signatures more - beside the response's own, and every call
+decodes the response.
+
+`bench.sh ab e952ec8e` (main before 7c; three processes, a verdict only when all three give it):
+every handshake both builds can run - the four without a chain and the chain as received, at the
+best tier and v1 - no difference: the staple's choice per hello, the variant's lookup, the request's
+ask and the validation's walk of each entry's extensions cost nothing a handshake shows. The
+validated cases have no row for e952ec8e: 7c grew both configurations from 400 to 440 octets
+(compressed_lengths' twelve messages in place, ocsp and ocsp_lengths after), so a build before it
+reads its trust store 24 octets earlier, where this layout keeps zeros - its client validates
+nothing, and the case's once-checked verdict leaves the row out (its init refuses the stapled case's
+flag outright). `path_validate` and `chain_verify` with and without revocation, and the OCSP read:
+no difference, two rows undecided by their processes (`path_validate`'s ECDSA chain at the best tier,
+0.992x, 1.003x and 0.981x; `chain_verify`'s RSA chain at the best tier, 1.084x, 0.997x and 0.982x) -
+the end entity's word that revocation.asm and path.asm now keep costs nothing.
 
 **2026-12-03: OCSP (M3 step 7b).** The new cases, on the committed fixtures
 (`tests/HttpAsm.Tests/data/ocsp`, written by `OcspValidationTests.WritesTheBenchmarksOcsp`: a P-256

@@ -567,6 +567,15 @@ internal sealed unsafe class TlsClientHarness : IDisposable
     }
 
     /// <summary>
+    /// (M3 7c) What the server stapled: each entry's OCSPResponse as the connection keeps the list (its status_request's
+    /// CertificateStatus past status_type and the uint24 length), null for an entry without one - read by the library's
+    /// own entry reader (<see cref="TlsStaples.Read"/>).
+    /// </summary>
+    /// <returns>One element an entry, the leaf's first; empty before the server's Certificate.</returns>
+    /// <exception cref="InvalidDataException">The kept list does not walk.</exception>
+    public List<byte[]?> PeerStaples() => TlsStaples.Read(connection);
+
+    /// <summary>
     /// Our record key's next sequence number, read and written in the connection itself (the
     /// server harness's offset: the connection's layout is one for both roles): white-box, for
     /// the tests of AES-GCM's record limit, which set it instead of sealing 23 million records.

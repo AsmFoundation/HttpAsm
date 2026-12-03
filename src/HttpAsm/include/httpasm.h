@@ -2991,7 +2991,21 @@ typedef struct httpasm_path_result {
                                            (0 unspecified, 1 keyCompromise ... 6 certificateHold
                                            ... 10 aACompromise); _REVOCATION_UNKNOWN: an
                                            HTTPASM_REVOCATION_WHY_*; 0 otherwise */
-    uint32_t reserved;
+    int32_t ocsp;                       /* (7c) the index in options->revocation->ocsp of the
+                                           response whose word the END ENTITY's status took - an
+                                           authentic revocation, or the newest current authentic
+                                           hold or good (of an older and a newer, the newer's) -;
+                                           -1 when its status was judged and none did: no
+                                           response named it authentically and currently, the
+                                           newest said unknown (the CRLs then decide), or an
+                                           authentic CRL's listing overruled a good; -2 when it
+                                           was not judged: revocation not asked, the end entity
+                                           exempt (RFC 9608 4) or the anchor's own certificate,
+                                           or the path failed before it. What a TLS client holds
+                                           a stapled response to: it must be the one that
+                                           answered (RFC 6066 8) - unless nothing was asked of
+                                           it (-2). In a httpasm_chain_result: the valid path's;
+                                           -2 without one */
 } httpasm_path_result;
 
 /* The work room a path of count certificates needs: 73,024 octets and 512 a certificate (74,560
@@ -3736,9 +3750,11 @@ int httpasm_tls13_key_update_read(const uint8_t *body, size_t length);
  * ecdsa_secp521r1_sha512, rsa_pss_rsae_*, rsa_pss_pss_*), and the client's CertificateVerify is
  * verified against its leaf's key; httpasm_tls13_peer_certificates hands the chain over. With a
  * trust store in the configuration (6f) the engine also validates the chain (issuers, dates,
- * constraints, the clientAuth purpose: "The engines' validation"); without one, proving the
- * client holds the leaf's key is all the engine does, and whether the chain is to be trusted is
- * the caller's to judge. Revocation is neither's yet (M3 step 7). Any of the three flags
+ * constraints, the clientAuth purpose: "The engines' validation") - and its revocation, by the
+ * configuration's CRLs (M3 step 7a) and the response the client staples when the requests ask for
+ * one (HTTPASM_TLS_STATUS_REQUEST, 7c); without one, proving the client holds the leaf's key is
+ * all the engine does, and whether the chain is to be trusted is the caller's to judge, its
+ * revocation included. Any of the three flags
  * (_REQUEST, _REQUIRE, _POST) makes config->memory larger by max_message (the chain's span),
  * which httpasm_tls13_request_certificate needs too. */
 #define HTTPASM_TLS_CLIENT_AUTH_REQUEST 1   /* config flags: ask for a client certificate (an
@@ -3804,6 +3820,20 @@ int httpasm_tls13_key_update_read(const uint8_t *body, size_t length);
                                              * refuses the early data (GnuTLS does). Footgun: set
                                              * on a floored clock, 0-RTT to such servers fails at
                                              * random (15% of loopback resumptions measured) */
+#define HTTPASM_TLS_STATUS_REQUEST     2048 /* both configurations' flags (M3 step 7c): ask the
+                                             * peer for its certificates' OCSP status - RFC 6066 8
+                                             * as RFC 9846 4.5.1.1 carries it. A client's
+                                             * ClientHello offers status_request; a server's
+                                             * CertificateRequests carry it empty. The responses
+                                             * the peer staples in its CertificateEntries are
+                                             * judged in the validation (the trust store
+                                             * required: init's -1 without), with the
+                                             * configuration's CRLs or none, under its revocation
+                                             * flags: see "The engines' validation". Footgun: the
+                                             * default flags judge every certificate - a server
+                                             * staples its leaf's response alone, so without CRLs
+                                             * for the CAs set HTTPASM_REVOCATION_END_ENTITY, or
+                                             * every handshake ends certificate_unknown */
 
 /* Delegated credentials (RFC 9345; 4f3): a short-lived key a certificate's owner delegates TLS
  * authentication to - a front end serving with a key that expires within days, the certificate's
@@ -3811,6 +3841,11 @@ int httpasm_tls13_key_update_read(const uint8_t *body, size_t length);
  * dc, dc_length and dc_key send it (to a peer that asked); the flags above take a peer's. */
 #define HTTPASM_TLS_DC_MAX              65531   /* a credential's octets at most (its extension
                                                  * within a CertificateEntry's extensions) */
+#define HTTPASM_TLS_STAPLE_MAX          65527   /* (7c) a stapled OCSPResponse's octets at most: its
+                                                 * status_request (8 octets of header, type and
+                                                 * length) within a CertificateEntry's extensions -
+                                                 * beside a credential on the leaf, the two within
+                                                 * them together (init's -2 otherwise) */
 #define HTTPASM_TLS_DC_VALIDITY_MAX     604800  /* seconds: a credential may expire at most 7 days
                                                  * ahead (9345 4.1.3's maximum validity period) */
 #define HTTPASM_TLS_DELEGATION_SERVER   0       /* a server's credential ("TLS, server delegated
@@ -3937,7 +3972,9 @@ int64_t httpasm_tls_ech_config_make(uint8_t *out, size_t capacity,
 #define HTTPASM_TLS_COMPRESS_BROTLI  (1u << 2)  /* brotli (2): RFC 7932 */
 #define HTTPASM_TLS_COMPRESS_ZSTD    (1u << 3)  /* zstd (3): RFC 8878 */
 #define HTTPASM_TLS_COMPRESS_ALL     (HTTPASM_TLS_COMPRESS_ZLIB | HTTPASM_TLS_COMPRESS_BROTLI | HTTPASM_TLS_COMPRESS_ZSTD)
-#define HTTPASM_TLS_COMPRESSED_MESSAGES 6       /* compressed_lengths' entries: 2 variants x 3 */
+#define HTTPASM_TLS_COMPRESSED_MESSAGES 12      /* compressed_lengths' entries: 4 variants x 3 (the
+                                                   Certificate message, the credential's, and each
+                                                   stapled: 7c) */
 #define HTTPASM_TLS_COMPRESSED_HEAD  12         /* a CompressedCertificate's octets before its data */
 
 /* The random source the engine draws from: fills out[0..length) and returns 0, or nonzero when
@@ -4151,7 +4188,7 @@ typedef struct httpasm_tls_delegation {
 int64_t httpasm_tls_delegated_credential_make(uint8_t *out, size_t capacity,
                                               const httpasm_tls_delegation *delegation);
 
-/* A server's settings (400 octets), shared by its connections and read-only while they run. The
+/* A server's settings (440 octets), shared by its connections and read-only while they run. The
  * caller sets the "in" fields, then httpasm_tls13_server_config_init sets the rest. Resumption
  * (4e): with ticket_keys (or a ticket store) and a clock, tickets go out after every handshake
  * of a client that offered psk_dhe_ke, and the PSKs they carry are taken back (psk_dhe_ke only:
@@ -4238,10 +4275,14 @@ typedef struct httpasm_tls13_server_config {
                                            none made */
     uint32_t compressed_lengths[HTTPASM_TLS_COMPRESSED_MESSAGES];   /* out: each message's
                                            octets, [variant * 3 + algorithm - 1] (variant 0 the
-                                           Certificate message's, 1 the credential's); 0: not
-                                           made (not enabled, no credential, or not smaller
-                                           than the message it compresses) */
-    uint64_t reserved4;                 /* zero (init refuses other values) */
+                                           Certificate message's, 1 the credential's, 2 and 3
+                                           their stapled twins: 7c); 0: not made (not enabled,
+                                           no credential or response, or not smaller than the
+                                           message it compresses) */
+    uint64_t stapled;                   /* out (7c): the octets the stapled variants add to
+                                           their twins (each response's status_request: 8 +
+                                           its octets), 0: none made - the stapled messages
+                                           follow the others in the buffer */
     /* (6f) the engine's validation of the client's chain: "The engines' validation" below */
     const httpasm_trust_store *trust;   /* in: the anchors a client's chain must reach, or NULL:
                                            judging it is the caller's (httpasm_tls13_peer_certificates).
@@ -4253,8 +4294,8 @@ typedef struct httpasm_tls13_server_config {
                                            HTTPASM_TLS_CHAIN_DEFAULT): a longer list ends the
                                            handshake, certificate_unknown. A connection's memory
                                            grows with it: init's memory counts the validation's
-                                           room, 360 + 16 chain_max + httpasm_chain_work(chain_max)
-                                           octets rounded up to 64 (101,376 at the default) */
+                                           room, 360 + 32 chain_max + httpasm_chain_work(chain_max)
+                                           octets rounded up to 64 (101,632 at the default) */
     uint32_t verify_flags;              /* in: the validation's HTTPASM_PATH_EXPLICIT_POLICY,
                                            _INHIBIT_MAPPING, _INHIBIT_ANY_POLICY,
                                            _ANCHOR_AS_GIVEN and (6g) _STRICT
@@ -4272,12 +4313,28 @@ typedef struct httpasm_tls13_server_config {
                                            outlive them - a newer store is a new configuration */
     uint32_t revocation;                /* in (7a): HTTPASM_REVOCATION_END_ENTITY (the end entity
                                            alone) and _SOFT (an undetermined status passes); 0:
-                                           every certificate, hard. Nonzero without crls: init's
-                                           -1 */
+                                           every certificate, hard. Nonzero with neither crls
+                                           nor HTTPASM_TLS_STATUS_REQUEST: init's -1 */
     uint32_t reserved6;                 /* zero (init refuses other values) */
+    /* (7c) OCSP stapling: our chain's status, sent to a client whose ClientHello asks for it
+       (status_request naming ocsp) in each certificate's CertificateEntry (RFC 9846 4.5.1.1) */
+    const uint8_t *const *ocsp;         /* in: one OCSPResponse (DER) per certificate of the
+                                           chain init is given, the leaf's first (NULL for one
+                                           with none), or NULL: no stapling. Each must read as a
+                                           successful response (httpasm_ocsp_response_read;
+                                           init's -2 otherwise); init copies them into the
+                                           stapled messages, so nothing is kept by pointer.
+                                           Footgun: a response expires (its nextUpdate) - a
+                                           server refreshes its staples by initializing a new
+                                           configuration with fresher ones, as for a new
+                                           certificate; a stale one makes a client end the
+                                           handshake (bad_certificate_status_response) */
+    const size_t *ocsp_lengths;         /* in: their octets (1 to HTTPASM_TLS_STAPLE_MAX; 0 for a
+                                           NULL entry); NULL with ocsp NULL (init's -1 for one
+                                           without the other) */
 } httpasm_tls13_server_config;
 
-/* A client's settings (400 octets), shared by its connections and read-only while they run;
+/* A client's settings (440 octets), shared by its connections and read-only while they run;
  * the server configuration's layout for every field both have. The caller sets the "in" fields,
  * then httpasm_tls13_client_config_init sets the rest. What a client offers: TLS 1.3 alone (TLS
  * 1.2 is M3's), the suites and groups in this order, key shares for the first share_count
@@ -4345,7 +4402,7 @@ typedef struct httpasm_tls13_client_config {
     const uint8_t *compressed;          /* out (4g): our CompressedCertificate messages, as the
                                            server configuration's; NULL: none */
     uint32_t compressed_lengths[HTTPASM_TLS_COMPRESSED_MESSAGES];   /* out: their octets */
-    uint64_t reserved4;                 /* zero (init refuses other values) */
+    uint64_t stapled;                   /* out (7c): as the server configuration's */
     /* (6f) the engine's validation of the server's chain, where the server configuration's is */
     const httpasm_trust_store *trust;   /* in: the anchors a server's chain must reach, or NULL:
                                            judging it is the caller's. Needs a clock (init's -1
@@ -4358,8 +4415,8 @@ typedef struct httpasm_tls13_client_config {
                                            HTTPASM_TLS_CHAIN_DEFAULT): a longer list ends the
                                            handshake, certificate_unknown. A connection's memory
                                            grows with it: init's memory counts the validation's
-                                           room, 360 + 16 chain_max + httpasm_chain_work(chain_max)
-                                           octets rounded up to 64 (101,376 at the default) */
+                                           room, 360 + 32 chain_max + httpasm_chain_work(chain_max)
+                                           octets rounded up to 64 (101,632 at the default) */
     uint32_t verify_flags;              /* in: as the server configuration's */
     const uint8_t *policies;            /* in: as the server configuration's */
     size_t policies_length;             /* in: its octets (0 with NULL) */
@@ -4367,6 +4424,11 @@ typedef struct httpasm_tls13_client_config {
                                            judged by, as the server configuration's */
     uint32_t revocation;                /* in (7a): as the server configuration's */
     uint32_t reserved6;                 /* zero (init refuses other values) */
+    const uint8_t *const *ocsp;         /* in (7c): our chain's OCSP responses, stapled when a
+                                           server's CertificateRequest carries status_request
+                                           (RFC 9846 4.5.1.1-3), as the server configuration's;
+                                           NULL without a key and chain (init's -1 otherwise) */
+    const size_t *ocsp_lengths;         /* in: their octets, as the server configuration's */
 } httpasm_tls13_client_config;
 
 /* What one client connection offers beyond its configuration (80 octets; 4f, 6f),
@@ -4433,11 +4495,17 @@ typedef struct httpasm_tls13_connection {
  * without the key log, or (6f) validation's fields apart: a trust store without client
  * authentication's flags or without a clock, chain_max past HTTPASM_CHAIN_MAX, a verify_flags
  * bit not one of httpasm_path_options' four, policies that are not OBJECT IDENTIFIERs (or a
- * length without them), or any of those fields set without a store; -2 for a certificate that
- * does not parse or a leaf whose key is not
- * config->key's; -3 when buffer is too small (config->certificate_length then holds the octets
+ * length without them), or any of those fields set without a store, (7c) ocsp without
+ * ocsp_lengths or the reverse, or HTTPASM_TLS_STATUS_REQUEST without a store; -2 for a
+ * certificate that does not parse or a leaf whose key is not
+ * config->key's, or (7c) a staple init will not send: not a successful OCSPResponse, of no
+ * octets or past HTTPASM_TLS_STAPLE_MAX, a length without its response, the leaf's beside a
+ * delegated credential past its entry's 65,535 octets of extensions, or a stapled message past
+ * 2^24 - 1 octets; -3 when buffer is too small (config->certificate_length then holds the octets
  * needed: with compression, the CompressedCertificate messages' room by their encoders' bounds -
- * more than they end up taking, so call once with a NULL buffer and 0 capacity to learn it).
+ * more than they end up taking, so call once with a NULL buffer and 0 capacity to learn it; with
+ * staples (7c), the stapled twins - the plain message, and the credential's, again with each
+ * response's status_request - and their compressed messages too).
  * With compression (4g) init runs the encoders: about 88 KiB of stack. */
 int httpasm_tls13_server_config_init(httpasm_tls13_server_config *config,
                                      const uint8_t *const *chain, const size_t *lengths,
@@ -4472,11 +4540,14 @@ int httpasm_tls13_server_init(httpasm_tls13_connection *c, const httpasm_tls13_s
  * bit RFC 8879 does not define (4g), a keylog in a library built without the key log, or (6f)
  * validation's fields apart: a trust store without a clock, chain_max past HTTPASM_CHAIN_MAX, a
  * verify_flags bit not one of httpasm_path_options' four, policies that are not OBJECT
- * IDENTIFIERs (or a length without them), or any of those fields set without a store; -2 for
- * a certificate that does not parse or a leaf whose key is not config->key's; -3 when buffer is
- * too small (config->certificate_length then holds the octets needed, with compression and a
- * key the compressed messages' room too). With compression and a key (4g) init runs the
- * encoders: about 88 KiB of stack. */
+ * IDENTIFIERs (or a length without them), or any of those fields set without a store, (7c)
+ * staples without a key and chain, ocsp without ocsp_lengths or the reverse, or
+ * HTTPASM_TLS_STATUS_REQUEST without a store; -2 for a certificate that does not parse or a leaf
+ * whose key is not config->key's, or (7c) a staple init will not send (as the server
+ * configuration's); -3 when buffer is too small (config->certificate_length then holds the
+ * octets needed, with compression and a key the compressed messages' room too, with staples the
+ * stapled twins'). With compression and a key (4g) init runs the encoders: about 88 KiB of
+ * stack. */
 int httpasm_tls13_client_config_init(httpasm_tls13_client_config *config,
                                      const uint8_t *const *chain, const size_t *lengths,
                                      size_t count, uint8_t *buffer, size_t capacity);
@@ -4670,7 +4741,14 @@ int httpasm_tls13_peer_certificates(const httpasm_tls13_connection *c, const uin
  * valid by RFC 5280 6.1 at the configuration's clock's time, for the purpose of the peer's role (a
  * server's chain: id-kp-serverAuth; a client's: id-kp-clientAuth), under the configuration's
  * verify_flags and policies, (7a) each certificate's revocation judged by the configuration's
- * crls when it has a store (its revocation flags: the end entity alone, soft); the path's end
+ * crls when it has a store (its revocation flags: the end entity alone, soft) and (7c) by the
+ * OCSP responses the peer stapled when the configuration asked for them
+ * (HTTPASM_TLS_STATUS_REQUEST: a client's ClientHello offers status_request, a server's
+ * CertificateRequests carry it empty) - each CertificateEntry's status_request a CertificateStatus
+ * (RFC 6066 8, in the entry of the certificate it is about: RFC 9846 4.5.1.1) whose response is
+ * evidence for the certificate its CertID names, judged by 7b's rules before the CRLs (an
+ * authorized responder, fresh at the clock's time, the newest word; a CRL's listing still revokes
+ * after a good); the path's end
  * entity's keyUsage, when present, must allow digitalSignature (RFC 9846 4.5.1.2: TLS 1.3
  * authenticates by its CertificateVerify). A server checks no identity: which client it is, is
  * the application's to decide from the validated chain. A chain that fails ends the handshake
@@ -4692,12 +4770,31 @@ int httpasm_tls13_peer_certificates(const httpasm_tls13_connection *c, const uin
  *                            bad_certificate for MD5's and SHA-1's) - and an end entity that does
  *                            not name the reference identity (RFC 9525 6.6: "a bad certificate
  *                            error"), or whose extensions do not read when its name is sought
- *   certificate_revoked      (7a) a certificate of the path an authentic CRL lists (REVOKED)
+ *   certificate_revoked      (7a) a certificate of the path an authentic CRL lists, or (7c) an
+ *                            authentic stapled response says revoked (REVOKED; a hold too)
  *   certificate_unknown      a list longer than chain_max, a search past its bounds (WORK), or
- *                            (7a) a certificate whose status no CRL of the store determined
- *                            (REVOCATION_UNKNOWN: 6.2's "some other issue ... rendering it
- *                            unacceptable"; not under HTTPASM_REVOCATION_SOFT)
+ *                            (7a) a certificate whose status no CRL of the store nor (7c) stapled
+ *                            response determined (REVOCATION_UNKNOWN: 6.2's "some other issue ...
+ *                            rendering it unacceptable"; not under HTTPASM_REVOCATION_SOFT) - the
+ *                            end entity's with a staple of its own aside:
+ *   bad_certificate_status_response  (7c, RFC 6066 8) the end entity stapled a response and its
+ *                            status, judged, was not that response's word: the response unknown,
+ *                            stale, not yet valid, from no authorized responder, about another
+ *                            certificate, signed wrongly, or outweighed (a status a CRL
+ *                            determined instead). An end entity nobody judges (not asked by the
+ *                            revocation flags, exempt by RFC 9608 4's noRevAvail, or trusted as
+ *                            itself: an anchor is trusted as given, its revocation the store's)
+ *                            leaves its staple unjudged, whatever it says; a CA's staple that
+ *                            fails is certificate_unknown's, not this alert's
  *   internal_error           the clock not readable then
+ * A peer that stapled nothing when asked (RFC 6066 8 lets a server send none) is judged by the
+ * CRLs alone. Footgun: must-staple (RFC 7633's TLS Feature extension) is not read - a client that
+ * wants every server's status known sets HTTPASM_REVOCATION_END_ENTITY without _SOFT (a staple
+ * or a covering CRL then required: certificate_unknown otherwise). httpasm_tls13_peer_certificates'
+ * list keeps the staples as they came (each entry's status_request); the result's path.ocsp
+ * names the response whose word the end entity's status took - the staples numbered from 0 in the
+ * order their entries came (the leaf's, when it stapled one, is 0), -1 for none, -2 when the end
+ * entity's status was not judged.
  * An empty client Certificate (a server's REQUEST) is not validated: the client declined, as
  * without a store. Resumption carries a validation over: a validating client offers only a
  * session whose full handshake the engine validated, for the same reference identity (init's
@@ -4706,8 +4803,8 @@ int httpasm_tls13_peer_certificates(const httpasm_tls13_connection *c, const uin
  * AUTHENTICATED's, after a post-handshake exchange - carry HTTPASM_TLS_EVENT_VERIFIED when the
  * peer's chain was validated.
  * The room: a connection validates in its own memory - with a store, the configuration's memory
- * grows by 360 + 16 chain_max + httpasm_chain_work(chain_max) octets rounded up to 64 (101,376
- * at HTTPASM_TLS_CHAIN_DEFAULT; 145,152 at HTTPASM_CHAIN_MAX): nothing is allocated, and no
+ * grows by 360 + 32 chain_max + httpasm_chain_work(chain_max) octets rounded up to 64 (101,632
+ * at HTTPASM_TLS_CHAIN_DEFAULT; 146,176 at HTTPASM_CHAIN_MAX): nothing is allocated, and no
  * validation can fail for want of memory. The time is the clock's, in seconds.
  * Footgun: a store validates whatever it holds - the system's bundle trusts every public CA for
  * every name; a client talking to its own servers trusts its own anchors alone. The store, its

@@ -229,6 +229,7 @@ ha_tls_check_extensions:
     mov     rbx, rdi
     mov     ebp, esi
     XC_CHECK HTTPASM_TLS_EXT_SERVER_NAME, xc_server_name
+    XC_CHECK HTTPASM_TLS_EXT_STATUS_REQUEST, xc_status      ; (7c)
     XC_CHECK HTTPASM_TLS_EXT_SUPPORTED_GROUPS, xc_pairs16
     XC_CHECK HTTPASM_TLS_EXT_SIGNATURE_ALGORITHMS, xc_pairs16
     XC_CHECK HTTPASM_TLS_EXT_ALPN, xc_alpn
@@ -312,6 +313,76 @@ align 16
 xc_empty:
     test    rdx, rdx
     jnz     xc_decode
+    jmp     xc_good
+
+; xc_status (7c: RFC 6066 8, in TLS 1.3 RFC 9846 4.5.1.1): a ClientHello's CertificateStatusRequest
+; - status_type, then for ocsp (1) an OCSPStatusRequest: responder_id_list<0..2^16-1> of
+; ResponderID<1..2^16-1>, then request_extensions<0..2^16-1>, nothing after (decode_error;
+; ResponderIDs' and Extensions' DER is a responder's to read: the engine queries none, so they are
+; not looked into); a status_type no document gives this extension cannot be measured past its
+; octet, so its request is left as it came (a server answers ocsp's alone). A CertificateRequest's:
+; no data (4.5.1.1-3: the server's ask). A CertificateEntry's CertificateStatus: status_type ocsp
+; (another: illegal_parameter - we ask for ocsp alone), OCSPResponse<1..2^24-1> filling the rest
+; (decode_error); the response itself is the validation's to read and judge.
+align 16
+xc_status:
+    cmp     ebp, HTTPASM_TLS_IN_CR
+    je      xc_empty
+    test    rdx, rdx
+    jz      xc_decode                       ; not even a status_type
+    cmp     ebp, HTTPASM_TLS_IN_CT
+    je      .response
+    cmp     byte [rsi], 1
+    jne     xc_good                         ; a ClientHello's other type: not ours to read
+    inc     rsi
+    dec     rdx
+    ; responder_id_list<0..2^16-1>: its length within the data, each ResponderID within it
+    cmp     rdx, 2
+    jb      xc_decode
+    XC_U16  ecx, rsi
+    add     rsi, 2
+    sub     rdx, 2
+    cmp     rcx, rdx
+    ja      xc_decode
+    sub     rdx, rcx                        ; what follows the list
+    lea     r8, [rsi + rcx]                 ; the list's end
+.responder:
+    cmp     rsi, r8
+    jae     .extensions
+    mov     r9, r8
+    sub     r9, rsi                         ; the list's octets left
+    cmp     r9, 2
+    jb      xc_decode
+    XC_U16  eax, rsi
+    test    eax, eax
+    jz      xc_decode                       ; ResponderID<1..2^16-1>
+    add     rsi, 2
+    sub     r9, 2
+    cmp     rax, r9
+    ja      xc_decode
+    add     rsi, rax
+    jmp     .responder
+.extensions:
+    ; request_extensions<0..2^16-1>, filling the rest exactly
+    mov     rsi, r8
+    call    xc_vector16
+    jc      xc_decode
+    jmp     xc_good
+.response:
+    cmp     byte [rsi], 1
+    jne     xc_illegal                      ; a CertificateStatus of a type we never asked for
+    cmp     rdx, 1 + 3 + 1
+    jb      xc_decode                       ; OCSPResponse<1..2^24-1>: one octet at least
+    movzx   eax, byte [rsi + 1]
+    shl     eax, 16
+    movzx   ecx, word [rsi + 2]
+    xchg    cl, ch
+    or      eax, ecx                        ; its uint24 length
+    test    eax, eax
+    jz      xc_decode
+    add     rax, 1 + 3
+    cmp     rax, rdx
+    jne     xc_decode                       ; short of the data, or past it
     jmp     xc_good
 
 ; xc_server_name (RFC 6066 3): a ClientHello's ServerNameList<1..2^16-1>, each ServerName a

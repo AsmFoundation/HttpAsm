@@ -101,6 +101,7 @@ internal static class TlsModel
             int answer = index switch
             {
                 0 => ServerName(d, message),
+                2 => StatusRequest(d, message),
                 3 or 5 or 28 => Pairs16(d),
                 8 => Alpn(d, message),
                 15 => Compression(d),
@@ -257,6 +258,83 @@ internal static class TlsModel
     /// <param name="d">The data.</param>
     /// <returns>0 or decode_error.</returns>
     private static int Compression(ReadOnlySpan<byte> d) => Vector8Pairs(d);
+
+    /// <summary>
+    /// (M3 7c) status_request (RFC 6066 8; RFC 9846 4.5.1.1): a CertificateRequest's empty; a
+    /// CertificateEntry's CertificateStatus - status_type ocsp (another: illegal_parameter, an
+    /// answer to what was never asked), OCSPResponse&lt;1..2^24-1&gt; filling the rest; a ClientHello's
+    /// CertificateStatusRequest - a status_type, then for ocsp responder_id_list&lt;0..2^16-1&gt; of
+    /// ResponderID&lt;1..2^16-1&gt; and request_extensions&lt;0..2^16-1&gt; filling the rest (another type's
+    /// request cannot be measured: taken as it is). No data at all, anywhere but a request:
+    /// decode_error.
+    /// </summary>
+    /// <param name="d">The data.</param>
+    /// <param name="message">The message's bit.</param>
+    /// <returns>0 or minus an alert.</returns>
+    private static int StatusRequest(ReadOnlySpan<byte> d, int message)
+    {
+        if (message == 16)
+        {
+            return d.Length == 0 ? 0 : DecodeError;
+        }
+
+        if (d.Length == 0)
+        {
+            return DecodeError;
+        }
+
+        if (message == 8)
+        {
+            if (d[0] != 1)
+            {
+                return IllegalParameter;
+            }
+
+            if (d.Length < 5)
+            {
+                return DecodeError;
+            }
+
+            int n = (d[1] << 16) | (d[2] << 8) | d[3];
+            return n != 0 && 4 + n == d.Length ? 0 : DecodeError;
+        }
+
+        if (d[0] != 1)
+        {
+            return 0;
+        }
+
+        ReadOnlySpan<byte> rest = d[1..];
+        if (rest.Length < 2)
+        {
+            return DecodeError;
+        }
+
+        int list = U16(rest, 0);
+        if (list > rest.Length - 2)
+        {
+            return DecodeError;
+        }
+
+        int at = 2, end = 2 + list;
+        while (at < end)
+        {
+            if (end - at < 2)
+            {
+                return DecodeError;
+            }
+
+            int id = U16(rest, at);
+            if (id == 0 || id > end - at - 2)
+            {
+                return DecodeError;
+            }
+
+            at += 2 + id;
+        }
+
+        return Vector16(rest[end..], out _) ? 0 : DecodeError;
+    }
 
     /// <summary>server_name (RFC 6066 3).</summary>
     /// <param name="d">The data.</param>

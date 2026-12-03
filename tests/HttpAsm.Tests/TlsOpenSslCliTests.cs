@@ -89,7 +89,8 @@ public sealed class TlsOpenSslCliTests
     }
 
     /// <summary>What one s_client run saw.</summary>
-    /// <param name="Out">Its standard output: the echo (and -msg's lines when asked).</param>
+    /// <param name="Out">Its standard output: the echo (and -msg's lines when asked); without -brief also s_client's
+    /// full report - the chain, the session and, with -status, the stapled OCSP response it printed (7c).</param>
     /// <param name="Err">Its standard error: -brief's summary.</param>
     /// <param name="Negotiated">The engine's own account.</param>
     /// <param name="Served">What the server pump saw.</param>
@@ -97,7 +98,7 @@ public sealed class TlsOpenSslCliTests
 
     /// <summary>
     /// One s_client run against the engine over loopback TCP: s_client connects (TLS 1.3 only,
-    /// -brief, any extra arguments), its standard input gets the lines one by one (each after
+    /// -brief unless asked not to, any extra arguments), its standard input gets the lines one by one (each after
     /// the server took a record, when waitBetween is set: s_client reads a command letter only
     /// alone on a read), the engine echoes the first application data and closes, and s_client,
     /// with its input still open, ends on the server's close.
@@ -119,13 +120,16 @@ public sealed class TlsOpenSslCliTests
     /// <param name="chain">The server's chain (DER, the leaf first: the credential's key is the
     /// leaf's), or null for the credential's certificate alone.</param>
     /// <param name="certificateExtra">Octets of the configuration init's buffer past the
-    /// Certificate message's (4g: the compressed messages' room).</param>
+    /// Certificate message's (4g: the compressed messages' room; 7c: the stapled twins').</param>
+    /// <param name="brief">Whether s_client runs with -brief (the default). False for a run whose
+    /// evidence is in s_client's full report (7c: -brief makes s_client's standard output a null
+    /// BIO, and -status prints the stapled response there - with -brief it is never seen).</param>
     /// <returns>What happened.</returns>
     /// <exception cref="InvalidOperationException">The server pump failed.</exception>
     /// <exception cref="TimeoutException">s_client did not end.</exception>
     internal static SClientRun SClient(TlsInteropTests.Credential credential, string arguments, string[] lines, bool waitBetween = false,
         uint flags = 0, Action<TlsServerHarness>? inspect = null, ConfigSetter? configure = null, List<TlsServerHarness.Received>? seen = null,
-        string openssl = "openssl", IReadOnlyList<byte[]>? chain = null, int certificateExtra = 0)
+        string openssl = "openssl", IReadOnlyList<byte[]>? chain = null, int certificateExtra = 0, bool brief = true)
     {
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
@@ -152,7 +156,7 @@ public sealed class TlsOpenSslCliTests
         }) { IsBackground = true };
         pump.Start();
 
-        var start = new ProcessStartInfo(openssl, $"s_client -connect 127.0.0.1:{port} -tls1_3 -brief -servername localhost {arguments}")
+        var start = new ProcessStartInfo(openssl, $"s_client -connect 127.0.0.1:{port} -tls1_3{(brief ? " -brief" : "")} -servername localhost {arguments}")
         {
             RedirectStandardInput = true,
             RedirectStandardOutput = true,

@@ -165,11 +165,16 @@ ha_revocation_check:
     mov     [rbx + ha_rv.why], eax          ; WHY_NONE
     mov     [rbx + ha_rv.hashed], eax
     mov     [rbx + ha_rv.listing], eax      ; (7b) the CRLs' whole processing, until OCSP says good
+    mov     [rbx + ha_rv.ocsp_word], eax    ; (7c) no response's word taken yet
     ; RFC 9608 4: noRevAvail (no revocation information is ever published for it) or ocsp-nocheck
-    ; (an OCSP responder's own certificate): step (a)(3) is skipped
+    ; (an OCSP responder's own certificate): step (a)(3) is skipped - (7c) .ocsp_word all ones:
+    ; not judged, which path.asm reports as -2 (a stapled response is then nobody's question)
     mov     rax, [rbx + ha_rv.ext]
     test    dword [rax + httpasm_x509_extensions.present], HTTPASM_EXT_NO_REV_AVAIL | HTTPASM_EXT_OCSP_NO_CHECK
-    jnz     .out
+    jz      .judged
+    mov     dword [rbx + ha_rv.ocsp_word], -1
+    jmp     .out
+.judged:
     ; ---- (7b) the OCSP responses first (RFC 9919 4.1: a client asks the responder before the CRL)
     cmp     qword [rbx + ha_rv.ocsp_count], 0
     je      .crls
@@ -231,6 +236,15 @@ ha_revocation_check:
 .why:
     mov     [rbx + ha_rv.reason], eax
 .out:
+    ; (7c) a good overruled: an OCSP response said good (.listing) and an authentic CRL's listing
+    ; revoked it all the same - the CRL's word stands, not the response's. (A revocation the
+    ; responses made returns before .listing is set; the exemptions leave both at 0.)
+    cmp     dword [rbx + ha_rv.listing], 0
+    je      .answered
+    cmp     dword [rbx + ha_rv.status], HA_RV_REVOKED
+    jne     .answered
+    mov     dword [rbx + ha_rv.ocsp_word], 0
+.answered:
     add     rsp, 8
     RV_POP
     ret
@@ -1571,7 +1585,9 @@ rv_expand:
 ;   single response of the certificate's CertID revoked it (.status REVOKED, .reason its CRLReason:
 ;   a permanent one current or not, a hold when it is the newest current word); 2 when the newest
 ;   current authentic one says good; 0 when none determined it (.why raised - WHY_UNKNOWN when the
-;   newest says unknown, the freshness and authority reasons of the others). This file's header
+;   newest says unknown, the freshness and authority reasons of the others). (7c) On 1 and 2,
+;   .ocsp_word is 1 + the index of the response whose word was taken (a newer candidate of a later
+;   response replaces an older one's: the newest's index, whatever the order). This file's header
 ;   has the rules. Each response is read once; its authority is judged once, at its first single
 ;   response that needs it (OC_AUTH). Frame: the response, a single response and the cursor, the
 ;   CertID digests per hash (made once a certificate: rv_ocsp_slot), the issuer key's bits, the
@@ -1594,7 +1610,9 @@ OC_BEST_RANK    equ OC_BEST_TIME + 8        ; (dword) and its rank (OC_RANK_*; 0
 OC_RANK         equ OC_BEST_RANK + 4        ; (dword) the rank of the one judged now
 OC_ALT          equ OC_RANK + 4             ; (dword) 1 when the issuer's subject is other octets than
                                             ; the certificate's issuer field (its digest made too)
-OC_FRAME        equ OC_ALT + 8              ; (1480: 8 mod 16 - rsp 16-aligned at the calls)
+OC_BEST_INDEX   equ OC_ALT + 4              ; (dword, 7c) 1 + the best's response index (ha_rv.ocsp_word
+                                            ; once it is the word taken): OC_INDEX when it was found
+OC_FRAME        equ OC_BEST_INDEX + 4       ; (1480: 8 mod 16 - rsp 16-aligned at the calls)
     times -(OC_FRAME % 16 != 8) db 0
 
 align 16
@@ -1678,6 +1696,8 @@ rv_ocsp:
     mov     dword [rbx + ha_rv.status], HA_RV_REVOKED
     mov     eax, [rbp + OC_SINGLE + httpasm_ocsp_single.reason]     ; (0 when absent: unspecified)
     mov     [rbx + ha_rv.reason], eax
+    mov     eax, [rbp + OC_INDEX]           ; (7c) this response's word taken: 1 + its index (OC_INDEX
+    mov     [rbx + ha_rv.ocsp_word], eax    ; was stepped past it when it was read)
     mov     eax, 1
     jmp     .out
 .current:
@@ -1720,6 +1740,8 @@ rv_ocsp:
     mov     [rbp + OC_BEST_TIME], rax
     mov     eax, [rbp + OC_RANK]
     mov     [rbp + OC_BEST_RANK], eax
+    mov     eax, [rbp + OC_INDEX]           ; (7c) whose it is: 1 + the response's index
+    mov     [rbp + OC_BEST_INDEX], eax
     jmp     .single
 .early:
     RV_WHY  HTTPASM_REVOCATION_WHY_NOT_YET_VALID
@@ -1738,14 +1760,18 @@ rv_ocsp:
     jne     .none
     RV_WHY  HTTPASM_REVOCATION_WHY_UNKNOWN  ; its responder knows nothing of it: the CRLs decide
 .none:
-    xor     eax, eax
+    xor     eax, eax                        ; (no word taken: .ocsp_word stays 0)
     jmp     .out
 .good:
+    mov     eax, [rbp + OC_BEST_INDEX]      ; (7c) the good's response: its word taken (a CRL's
+    mov     [rbx + ha_rv.ocsp_word], eax    ; listing may still overrule it: ha_revocation_check)
     mov     eax, 2
     jmp     .out
 .hold:
     mov     dword [rbx + ha_rv.status], HA_RV_REVOKED
     mov     dword [rbx + ha_rv.reason], RV_HOLD
+    mov     eax, [rbp + OC_BEST_INDEX]      ; (7c) the hold's response: its word taken
+    mov     [rbx + ha_rv.ocsp_word], eax
     mov     eax, 1
 .out:
     add     rsp, OC_FRAME

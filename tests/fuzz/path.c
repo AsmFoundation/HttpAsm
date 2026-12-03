@@ -21,7 +21,8 @@
  *   - an answer of 0 or -1 (the room is always httpasm_path_work's, the arguments well-formed):
  *     0 with error 0 and index -1; -1 with an error of 1 to 19 or PROFILE (21, under STRICT
  *     alone) - LENGTH only under DEPTH, the path's (index -1): the count is 1 to
- *     HTTPASM_PATH_MAX - and an index from -1 to the count (the anchor);
+ *     HTTPASM_PATH_MAX - and an index from -1 to the count (the anchor); (7c) either way ocsp -2,
+ *     no revocation being asked;
  *   - a policy set of at most HTTPASM_PATH_POLICY_NODES entries, NULL when empty, every entry an
  *     OID's octets inside one of the certificates or the user's set;
  *   - every tier's verdict the same (answer, error, index, the set's OIDs and flag);
@@ -161,6 +162,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t n)
         int status = httpasm_path_validate(&result, anchor, path, sizes, count, &options, work, room);
         verdict *v = &verdicts[tier];
         FUZZ_CHECK(status == 0 || status == -1, "answer %d", status);
+        /* (7c) no revocation asked: the end entity's status never judged */
+        FUZZ_CHECK(result.ocsp == -2, "ocsp %d without revocation", result.ocsp);
         if (status == 0) {
             FUZZ_CHECK(result.error == 0 && result.index == -1, "valid with error %d index %d", result.error, result.index);
         } else {

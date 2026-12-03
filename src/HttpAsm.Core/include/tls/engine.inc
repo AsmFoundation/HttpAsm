@@ -150,7 +150,8 @@ ES_CLIENT       equ ES_AREAS                                    ; a client's: + 
 ; The validation's room (6f: a connection's .verify, tls/verify.asm's), in the connection's memory
 ; after its other spans: the bound it was sized for, the reference identity in its canonical form
 ; and that form's SHA-256 (what a client's session binds), the last httpasm_chain_result, the
-; chain's pointer and length arrays, then httpasm_chain_work(VS_MAX)'s room for the search.
+; chain's pointer and length arrays, (7c) the stapled OCSP responses' pointer and length arrays,
+; then httpasm_chain_work(VS_MAX)'s room for the search.
 ; VS_LENGTH .. VS_RESULT is the reference area: ha_tls_verify_reference fills one in client_init's
 ; frame, before anything is written, and ha_tls_verify_init copies it into the room.
 ; -----------------------------------------------------------------------------
@@ -164,7 +165,25 @@ VS_REFERENCE    equ 8       ; its octets (256 octets of room: a name is 253 at m
 VS_HASH         equ 264     ; SHA-256 over VS_KIND and the octets: what a session binds
 VS_RESULT       equ 296     ; httpasm_chain_result (64): the last validation's answer
 VS_CERTS        equ 360     ; [VS_MAX] the received certificates' pointers, then [VS_MAX] their
-                            ; lengths, then httpasm_chain_work(VS_MAX)'s room
+                            ; lengths, then (7c) [VS_MAX] the stapled OCSP responses' pointers
+                            ; and [VS_MAX] their lengths (at VS_CERTS + 16 VS_MAX: at most one
+                            ; an entry, the leaf's first), then httpasm_chain_work(VS_MAX)'s room
+                            ; (at VS_CERTS + 32 VS_MAX)
+VS_STAPLES      equ 6       ; (7c, byte) the stapled responses the arrays hold (0: none came; at
+                            ; most VS_MAX, 64): the head's one spare octet, between VS_LENGTH's
+                            ; word and VS_KIND - inside the reference area init copies, so
+                            ; ha_tls_peer_leaf writes it before anything reads it, every
+                            ; Certificate (the reference's hash runs from VS_KIND: not over it)
+
+; The connection's .staple byte (7c: its 32 flag bits are all taken): OCSP stapling's state.
+TS_ASKED        equ 1       ; we asked for the peer's staples: our ClientHello offered
+                            ; status_request (a client), our CertificateRequest carried it (a
+                            ; server) - a CertificateEntry may then carry one
+TS_OWN          equ 2       ; we staple: the peer asked and our configuration has the stapled
+                            ; variants (a server: the hello's status_request named ocsp; a
+                            ; client: the request carried status_request)
+TS_PEER_LEAF    equ 4       ; the peer's leaf entry carried a staple (VS_STAPLES' first): RFC
+                            ; 6066 8's "satisfactory" is then asked of it
 
 ; -----------------------------------------------------------------------------
 ; The fields ha_tls_ech_config_read fills (EC_*: a frame's or a structure's octets, 96).
@@ -210,6 +229,13 @@ TE_DC_OFFER_LENGTH  equ 22
 ; tls/compression.asm's ha_tls_compress_offer (4g): compress_certificate's octets at most (its
 ; header, the list's length octet, three algorithms)
 TE_COMPRESS_OFFER_MAX equ 4 + 1 + 6
+; (7c) a server's ask for the client's staples: status_request, empty, in a CertificateRequest
+; (RFC 9846 4.5.1.1-3) - its header alone: 00 05 00 00
+TE_STATUS_ASK_LENGTH equ 4
+; (7c) a client's ask: status_request in its ClientHello - its header, then a
+; CertificateStatusRequest naming ocsp with an empty responder_id_list and no request_extensions
+; (RFC 6066 8): 00 05 00 05 01 00 00 00 00
+TE_STATUS_OFFER_LENGTH equ 9
 
 ; A DelegatedCredential's fields (tls/delegated.asm's ha_tls_dc_read fills them)
 DR_VALID            equ 0       ; valid_time (uint32)

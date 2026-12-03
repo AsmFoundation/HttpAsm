@@ -268,6 +268,8 @@ httpasm_chain_verify:
     mov     [r15 + 48], rax
     mov     [r15 + 56], rax
     mov     dword [r15 + httpasm_chain_result.path + httpasm_path_result.index], -1
+    mov     dword [r15 + httpasm_chain_result.path + httpasm_path_result.ocsp], -2  ; (7c) a valid
+                                            ; path's validation sets it (copied whole with it)
     ; the list's length first: none (whose arrays may well be NULL), or past the bound, is the
     ; list's own failure
     test    r8, r8

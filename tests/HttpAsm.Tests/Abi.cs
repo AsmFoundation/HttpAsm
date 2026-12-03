@@ -1512,8 +1512,11 @@ internal unsafe struct PathResult
     /// HTTPASM_REVOCATION_WHY_*; 0 otherwise.</summary>
     public uint Reason;
 
-    /// <summary>Reserved.</summary>
-    public uint Reserved;
+    /// <summary>(7c) The index in the revocation block's responses of the one whose word the end entity's status took
+    /// (an authentic revocation, or the newest current authentic hold or good), -1 when none did - no authentic
+    /// current response named it, the newest said unknown, a CRL's listing overruled a good, or the end entity was
+    /// not judged. A TLS client's test of a stapled response: it must be the one that answered (RFC 6066 8).</summary>
+    public int Ocsp;
 }
 
 /// <summary>httpasm_chain_result (httpasm.h, M3 step 6d): a path building's answer, 64 octets.</summary>
@@ -1828,7 +1831,7 @@ internal static class TlsExtension
 }
 
 /// <summary>
-/// httpasm_tls13_server_config (httpasm.h): a TLS 1.3 server's settings, 400 octets, shared by its
+/// httpasm_tls13_server_config (httpasm.h): a TLS 1.3 server's settings, 440 octets, shared by its
 /// connections. The test fills the "in" fields (the key, the random source, the lists, the flags,
 /// max_message, and for resumption the clock, the ticket keys or store, the replay filter and the
 /// ticket counts) and httpasm_tls13_server_config_init fills the rest; the structure must stay
@@ -1991,11 +1994,12 @@ internal unsafe struct TlsServerConfig
     public byte* Compressed;
 
     /// <summary>Out: each message's octets, [variant * 3 + algorithm - 1] (variant 0 the
-    /// Certificate message's, 1 the credential's); 0: not made.</summary>
-    public fixed uint CompressedLengths[6];
+    /// Certificate message's, 1 the credential's, 2 and 3 their stapled twins: 7c); 0: not made.</summary>
+    public fixed uint CompressedLengths[12];
 
-    /// <summary>Zero (init refuses other values).</summary>
-    public ulong Reserved4;
+    /// <summary>Out (7c): the octets the stapled variants add to their twins (each response's status_request: 8 and
+    /// its octets); 0: none made. The stapled messages follow the others in the buffer.</summary>
+    public ulong Stapled;
 
     /// <summary>In (6f): the trust store a client's chain must reach (the engine validates it,
     /// clientAuth, at the clock's time), or null: the chain is the caller's to judge. Needs
@@ -2019,15 +2023,24 @@ internal unsafe struct TlsServerConfig
     /// judged. Needs <see cref="Trust"/>.</summary>
     public CrlStore* Crls;
 
-    /// <summary>In (7a): HTTPASM_REVOCATION_END_ENTITY, _SOFT; nonzero needs <see cref="Crls"/>.</summary>
+    /// <summary>In (7a): HTTPASM_REVOCATION_END_ENTITY, _SOFT; nonzero needs <see cref="Crls"/> or (7c)
+    /// HTTPASM_TLS_STATUS_REQUEST.</summary>
     public uint Revocation;
 
     /// <summary>Zero (init refuses other values).</summary>
     public uint Reserved6;
+
+    /// <summary>In (7c): one OCSPResponse's DER per chain certificate given to init (the leaf's first; null for one
+    /// with none), or null: no stapling. Copied into the stapled messages at init: nothing kept by pointer.</summary>
+    public byte** Ocsp;
+
+    /// <summary>In (7c): their octets (1 to HTTPASM_TLS_STAPLE_MAX; 0 for a null entry); null with
+    /// <see cref="Ocsp"/> null.</summary>
+    public nuint* OcspLengths;
 }
 
 /// <summary>
-/// httpasm_tls13_client_config (httpasm.h): a TLS 1.3 client's settings, 400 octets, laid out as
+/// httpasm_tls13_client_config (httpasm.h): a TLS 1.3 client's settings, 440 octets, laid out as
 /// <see cref="TlsServerConfig"/> for every field both have (the library asserts the offsets,
 /// the clock's included). The caller fills the "in" fields and httpasm_tls13_client_config_init
 /// fills the rest; like the server's, it must stay where it was initialized while connections
@@ -2152,11 +2165,11 @@ internal unsafe struct TlsClientConfig
     /// null: none.</summary>
     public byte* Compressed;
 
-    /// <summary>Out: their octets.</summary>
-    public fixed uint CompressedLengths[6];
+    /// <summary>Out: their octets (twelve: four variants, 7c's stapled twins among them).</summary>
+    public fixed uint CompressedLengths[12];
 
-    /// <summary>Zero (init refuses other values).</summary>
-    public ulong Reserved4;
+    /// <summary>Out (7c): as the server configuration's.</summary>
+    public ulong Stapled;
 
     /// <summary>In (6f): the trust store a server's chain must reach (the engine validates it,
     /// serverAuth, and holds its end entity to the connection's reference identity), or null.
@@ -2184,6 +2197,13 @@ internal unsafe struct TlsClientConfig
 
     /// <summary>Zero (init refuses other values).</summary>
     public uint Reserved6;
+
+    /// <summary>In (7c): our chain's OCSP responses, stapled when a server's CertificateRequest carries
+    /// status_request; as the server configuration's (null without a key and chain).</summary>
+    public byte** Ocsp;
+
+    /// <summary>In (7c): their octets.</summary>
+    public nuint* OcspLengths;
 }
 
 /// <summary>
@@ -2675,6 +2695,18 @@ internal static class TlsEngine
     /// <summary>HTTPASM_TLS_CLIENT_EXACT_CLOCK: the client's clock reads exact milliseconds (a test's simulated
     /// clock), so a ticket's age goes as the readings' difference; without it, 1 ms less (a floored clock's).</summary>
     public const uint ClientExactClock = 1024;
+
+    /// <summary>HTTPASM_TLS_STATUS_REQUEST (M3 7c): both configurations' flag - ask the peer for its certificates' OCSP
+    /// status (a client's ClientHello offers status_request, a server's CertificateRequests carry it empty) and judge
+    /// what it staples; needs the trust store.</summary>
+    public const uint StatusRequest = 2048;
+
+    /// <summary>HTTPASM_TLS_STAPLE_MAX (7c): a stapled OCSPResponse's octets at most (its status_request within a
+    /// CertificateEntry's extensions&lt;0..2^16-1&gt;).</summary>
+    public const int StapleMax = 65527;
+
+    /// <summary>bad_certificate_status_response (RFC 6066 8, 113): a stapled response that is not satisfactory.</summary>
+    public const uint BadCertificateStatusResponse = 113;
 
     /// <summary>HTTPASM_TLS_GREASE_ECH: an options flag - GREASE ECH without configurations.</summary>
     public const uint GreaseEch = 2;

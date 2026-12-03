@@ -27,10 +27,12 @@
  *     unless STRICT; REVOKED (22) with a CRLReason of 0 to 10 but 7, REVOCATION_UNKNOWN (23) never
  *     soft and with a WHY_ of 0 to 8; either at index 0 alone under END_ENTITY, at a certificate of
  *     the path otherwise (never the anchor: it is not judged); the index -1 to the count;
- *   - every tier's verdict the same (answer, error, index, reason);
- *   - revocation only refuses: a path valid with it is valid without it (options.revocation NULL);
- *     valid hard, it is valid soft; valid with every certificate judged, it is valid with the end
- *     entity alone;
+ *   - (7c) the result's ocsp -1 (the end entity judged: no response here, so none answered) or -2
+ *     (not judged);
+ *   - every tier's verdict the same (answer, error, index, reason, ocsp);
+ *   - revocation only refuses: a path valid with it is valid without it (options.revocation NULL;
+ *     ocsp -2 then); valid hard, it is valid soft; valid with every certificate judged, it is valid
+ *     with the end entity alone - in both, ocsp the same;
  *   - the order the CRLs were added in decides nothing unless two of them share a thisUpdate (a
  *     tie alone is broken by it): added last to first, they give the same answer, error and index,
  *     and the same reason but for REVOKED's (two listings of one certificate may carry different
@@ -49,7 +51,7 @@ static const uint8_t ed25519_algorithm[] = { 0x30, 0x05, 0x06, 0x03, 0x2B, 0x65,
 
 /* One tier's verdict, for the comparison across tiers. */
 typedef struct {
-    int status, error, index;
+    int status, error, index, ocsp;     /* (7c) ocsp: the end entity's word, -1 or -2 here */
     uint32_t reason;
     int added[15];
 } verdict;
@@ -206,31 +208,38 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t n)
                                && (!(revocation.flags & HTTPASM_REVOCATION_END_ENTITY) || result.index == 0),
                            "revocation's error %d at index %d of %zu (flags %x)", e, result.index, count, revocation.flags);
         }
+        /* (7c) no response here: the end entity judged by the CRLs alone (-1), or not judged (-2) */
+        FUZZ_CHECK(result.ocsp == -1 || result.ocsp == -2, "ocsp %d without responses", result.ocsp);
         v->status = status;
         v->error = result.error;
         v->index = result.index;
+        v->ocsp = result.ocsp;
         v->reason = result.reason;
         if (tier > 0) {
             verdict *w = &verdicts[0];
             FUZZ_CHECK(v->status == w->status && v->error == w->error && v->index == w->index && v->reason == w->reason
-                           && memcmp(v->added, w->added, sizeof v->added[0] * crl_count) == 0,
-                       "tier %zu: %d/%d/%d/%u, v1: %d/%d/%d/%u", tier, v->status, v->error, v->index, v->reason, w->status, w->error,
-                       w->index, w->reason);
+                           && v->ocsp == w->ocsp && memcmp(v->added, w->added, sizeof v->added[0] * crl_count) == 0,
+                       "tier %zu: %d/%d/%d/%u/%d, v1: %d/%d/%d/%u/%d", tier, v->status, v->error, v->index, v->reason, v->ocsp,
+                       w->status, w->error, w->index, w->reason, w->ocsp);
         }
         if (status == 0) {
             /* revocation only refuses: valid without it; valid soft when valid hard; valid for the end
-               entity alone when valid for every certificate */
+               entity alone when valid for every certificate - (7c) the end entity's ocsp -2 without
+               revocation, and the same soft or alone (whether it was judged is its own) */
             httpasm_path_result again;
             FUZZ_CHECK(validate(&again, anchor, path, sizes, count, options, NULL, work, room) == 0,
                        "valid with revocation, %d without it", again.error);
+            FUZZ_CHECK(again.ocsp == -2, "no revocation asked, yet ocsp %d", again.ocsp);
             soft = revocation;
             soft.flags |= HTTPASM_REVOCATION_SOFT;
             FUZZ_CHECK(validate(&again, anchor, path, sizes, count, options, &soft, work, room) == 0, "valid hard, %d soft",
                        again.error);
+            FUZZ_CHECK(again.ocsp == result.ocsp, "ocsp %d hard, %d soft", result.ocsp, again.ocsp);
             end_entity = revocation;
             end_entity.flags |= HTTPASM_REVOCATION_END_ENTITY;
             FUZZ_CHECK(validate(&again, anchor, path, sizes, count, options, &end_entity, work, room) == 0,
                        "valid for every certificate, %d for the end entity alone", again.error);
+            FUZZ_CHECK(again.ocsp == result.ocsp, "ocsp %d with every certificate judged, %d alone", result.ocsp, again.ocsp);
         }
     }
     if (apart) {

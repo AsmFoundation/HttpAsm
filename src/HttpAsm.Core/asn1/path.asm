@@ -235,6 +235,7 @@ httpasm_path_validate:
     mov     [r15 + 16], rax
     mov     [r15 + 24], rax
     mov     dword [r15 + httpasm_path_result.index], -1
+    mov     dword [r15 + httpasm_path_result.ocsp], -2     ; (7c) the end entity not judged yet
     ; the path's length first: none (whose arrays may well be NULL: nothing to point at), or past
     ; the bound, is the path's own failure
     test    r8, r8
@@ -857,6 +858,15 @@ pv_revocation:
     mov     [rbp + ha_rv.canon_b], rax
     mov     rdi, rbp
     call    ha_revocation_check
+    ; (7c) the end entity's: the response whose word its status took (-1: none; -2: exempt, not
+    ; judged - .ocsp_word all ones) - what an engine holds a peer's stapled response to (RFC 6066
+    ; 8: satisfactory or the handshake ends)
+    test    r14, r14
+    jnz     .answer
+    mov     eax, [rbp + ha_rv.ocsp_word]
+    dec     eax
+    mov     [r15 + httpasm_path_result.ocsp], eax
+.answer:
     ; the answer: UNREVOKED passes; REVOKED fails; UNDETERMINED fails unless soft
     xor     eax, eax
     mov     ecx, [rbp + ha_rv.status]

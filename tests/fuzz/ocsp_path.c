@@ -28,14 +28,18 @@
  *     UNTRUSTED (20), LENGTH and PROFILE unless STRICT; REVOKED (22) with a CRLReason of 0 to 10 but
  *     7, REVOCATION_UNKNOWN (23) never soft and with a WHY_ of 0 to 9; either at index 0 alone under
  *     END_ENTITY, at a certificate of the path otherwise; the index -1 to the count;
- *   - every tier's verdict the same (answer, error, index, reason);
- *   - revocation only refuses: a path valid with it is valid without it; valid hard, it is valid
- *     soft; valid with every certificate judged, it is valid with the end entity alone;
+ *   - (7c) the result's ocsp - the response whose word the end entity's status took - one of the
+ *     list's that read, or -1 (judged, no response's word) or -2 (not judged);
+ *   - every tier's verdict the same (answer, error, index, reason, ocsp);
+ *   - revocation only refuses: a path valid with it is valid without it (and then ocsp -2); valid
+ *     hard, it is valid soft; valid with every certificate judged, it is valid with the end entity
+ *     alone - in both, ocsp the same response (the end entity's word is its own);
  *   - the order of the responses decides nothing: reversed, they give the same answer, error and
  *     index, and the same reason but for REVOKED's (two authentic permanent revocations may carry
  *     different reasons, and the first met answers) - every response is read, a permanent
  *     revocation counts wherever it is, and of the current ones the newest thisUpdate has the word,
- *     a tie broken by the status, never by the order.
+ *     a tie broken by the status, never by the order; and ocsp the same kind (a response, -1 or -2:
+ *     which response among equals may differ).
  */
 #include "fuzz.h"
 
@@ -58,9 +62,9 @@ static uint8_t store_room[STORE_ROOM] __attribute__((aligned(64)));
 static const uint8_t ed25519_algorithm[] = { 0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70 };
 static const uint8_t basic_oid[] = { 0x06, 0x09, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01, 0x01 };
 
-/* One tier's verdict, for the comparison across tiers. */
+/* One tier's verdict, for the comparison across tiers (7c: with the end entity's word, ocsp). */
 typedef struct {
-    int status, error, index;
+    int status, error, index, ocsp;
     uint32_t reason;
     int added[15], read[15];
 } verdict;
@@ -303,32 +307,43 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t n)
                                && (!(revocation.flags & HTTPASM_REVOCATION_END_ENTITY) || result.index == 0),
                            "revocation's error %d at index %d of %zu (flags %x)", e, result.index, count, revocation.flags);
         }
+        /* (7c) the end entity's word: a response of the list that read, -1 (judged, no response's
+           word) or -2 (not judged) - what a TLS client holds the leaf's staple to */
+        FUZZ_CHECK(result.ocsp >= -2 && result.ocsp < (int)response_count && (result.ocsp < 0 || v->read[result.ocsp] == 0),
+                   "ocsp %d of %zu responses", result.ocsp, response_count);
         v->status = status;
         v->error = result.error;
         v->index = result.index;
+        v->ocsp = result.ocsp;
         v->reason = result.reason;
         if (tier > 0) {
             verdict *w = &verdicts[0];
             FUZZ_CHECK(v->status == w->status && v->error == w->error && v->index == w->index && v->reason == w->reason
-                           && memcmp(v->added, w->added, sizeof v->added[0] * crl_count) == 0
+                           && v->ocsp == w->ocsp && memcmp(v->added, w->added, sizeof v->added[0] * crl_count) == 0
                            && memcmp(v->read, w->read, sizeof v->read[0] * response_count) == 0,
-                       "tier %zu: %d/%d/%d/%u, v1: %d/%d/%d/%u", tier, v->status, v->error, v->index, v->reason, w->status, w->error,
-                       w->index, w->reason);
+                       "tier %zu: %d/%d/%d/%u/%d, v1: %d/%d/%d/%u/%d", tier, v->status, v->error, v->index, v->reason, v->ocsp,
+                       w->status, w->error, w->index, w->reason, w->ocsp);
         }
         if (status == 0) {
             /* revocation only refuses: valid without it; valid soft when valid hard; valid for the end
-               entity alone when valid for every certificate */
+               entity alone when valid for every certificate - and (7c) the end entity's word is its
+               own: not judged without revocation, the same response soft or for the end entity alone
+               (neither the policy nor the CAs' judgment changes which response answered for it) */
             httpasm_path_result again;
             FUZZ_CHECK(validate(&again, anchor, path, sizes, count, options, NULL, work, room) == 0,
                        "valid with revocation, %d without it", again.error);
+            FUZZ_CHECK(again.ocsp == -2, "no revocation asked, yet the end entity's word is %d", again.ocsp);
             soft = revocation;
             soft.flags |= HTTPASM_REVOCATION_SOFT;
             FUZZ_CHECK(validate(&again, anchor, path, sizes, count, options, &soft, work, room) == 0, "valid hard, %d soft",
                        again.error);
+            FUZZ_CHECK(again.ocsp == result.ocsp, "the end entity's word %d hard, %d soft", result.ocsp, again.ocsp);
             end_entity = revocation;
             end_entity.flags |= HTTPASM_REVOCATION_END_ENTITY;
             FUZZ_CHECK(validate(&again, anchor, path, sizes, count, options, &end_entity, work, room) == 0,
                        "valid for every certificate, %d for the end entity alone", again.error);
+            FUZZ_CHECK(again.ocsp == result.ocsp, "the end entity's word %d with every certificate judged, %d alone", result.ocsp,
+                       again.ocsp);
         }
     }
     if (response_count > 1) {
@@ -344,6 +359,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t n)
                        && (result.error == HTTPASM_PATH_ERROR_REVOKED || result.reason == w->reason),
                    "responses in reverse: %d/%d/%d/%u, in order: %d/%d/%d/%u", status, result.error, result.index, result.reason,
                    w->status, w->error, w->index, w->reason);
+        /* (7c) whether a response answered for the end entity, or none, or it was not judged, does
+           not depend on the order either (which response, among equals, may) */
+        FUZZ_CHECK((result.ocsp >= 0) == (w->ocsp >= 0) && (result.ocsp == -2) == (w->ocsp == -2),
+                   "the end entity's word %d in reverse, %d in order", result.ocsp, w->ocsp);
     }
     free(crl_memory);
     return 0;

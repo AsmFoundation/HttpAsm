@@ -595,10 +595,12 @@ ha_tls_hash_parts:
 ; ha_tls_peer_leaf: rbx = the connection, rsi = the peer's certificate_list (of a Certificate
 ;   message httpasm_tls13_certificate_read accepted), rdx = its octets: each entry judged as an
 ;   answer to what we sent -> eax = 0, or minus an alert:
-;     unsupported_extension    an entry carries an extension other than delegated_credential, or
-;                              another beside it (4.5.1-6.6.1#1, #2: a server's must answer one our
-;                              ClientHello offered, a client's one our CertificateRequest asked
-;                              for, and delegated_credential is the one we offer and ask for);
+;     unsupported_extension    an entry carries an extension other than delegated_credential and
+;                              status_request, or a status_request we did not ask for (4.5.1-
+;                              6.6.1#1, #2: a server's must answer one our ClientHello offered, a
+;                              client's one our CertificateRequest asked for; 7c: TS_ASKED - a
+;                              staple is allowed on any entry, each certificate's own: RFC 9846
+;                              4.5.1.1), and the leaf's sets TS_PEER_LEAF (cleared first);
 ;     unexpected_message       an entry carries delegated_credential and we did not ask for it
 ;                              (4f3: RFC 9345 4.1.1-3, 4.1.2-1#2; TF_DC_ASKED clear);
 ;     bad_certificate          a cert_data that is no certificate (httpasm_certificate_read);
@@ -628,6 +630,7 @@ ha_tls_peer_leaf:
     xor     r14d, r14d                      ; the next entry's offset
     xor     ebp, ebp                        ; the entry's place (0: the leaf)
     and     dword [rbx + httpasm_tls13_connection.flags], ~TF_PEER_DC   ; (4f3: judged anew)
+    and     byte [rbx + httpasm_tls13_connection.staple], ~TS_PEER_LEAF ; (7c: so is its staple)
     mov     qword [rsp + PL_DC], 0
 .entry:
     mov     rdi, r12                        ; entry(list, length, offset, &cert, &length, &ext)
@@ -640,14 +643,34 @@ ha_tls_peer_leaf:
     test    rax, rax
     js      .done                           ; (never: the reader accepted this list; eax its alert)
     mov     r14, rax
-    ; (4f3) the one extension an entry may carry: delegated_credential, when we asked for it
+    ; the extensions an entry may carry, each one we asked for: delegated_credential (4f3) and
+    ; status_request (7c: TS_ASKED - our ClientHello offered it, or our CertificateRequest
+    ; carried it; RFC 9846 4.5.1.1, any entry: each certificate's own OCSP response). Any other
+    ; type beside them, known or not, or a status_request we did not ask for:
+    ; unsupported_extension; a credential we did not ask for: unexpected_message (below)
     mov     eax, [rsp + PL_EXT + httpasm_tls_extensions.count]
     test    eax, eax
     jz      .no_extensions
-    cmp     eax, 1
-    jne     .unsupported_extension          ; (another type beside it, known or not)
+    mov     rcx, [rsp + PL_EXT + httpasm_tls_extensions.present]
+    xor     edx, edx                        ; how many of the two it carries
+    bt      rcx, HTTPASM_TLS_EXT_DELEGATED_CREDENTIAL
+    adc     edx, 0
+    bt      rcx, HTTPASM_TLS_EXT_STATUS_REQUEST
+    adc     edx, 0
+    cmp     eax, edx
+    jne     .unsupported_extension          ; (another type beside them)
+    bt      rcx, HTTPASM_TLS_EXT_STATUS_REQUEST
+    jnc     .credential_entry
+    test    byte [rbx + httpasm_tls13_connection.staple], TS_ASKED
+    jz      .unsupported_extension          ; (7c) a staple we never asked for
+    test    ebp, ebp
+    jnz     .credential_entry
+    ; the leaf's: RFC 6066 8's "satisfactory" asked of it after the validation (tls/verify.asm,
+    ; which keeps every entry's response from the chain's copy)
+    or      byte [rbx + httpasm_tls13_connection.staple], TS_PEER_LEAF
+.credential_entry:
     bt      qword [rsp + PL_EXT + httpasm_tls_extensions.present], HTTPASM_TLS_EXT_DELEGATED_CREDENTIAL
-    jnc     .unsupported_extension          ; (another type)
+    jnc     .no_extensions
     test    dword [rbx + httpasm_tls13_connection.flags], TF_DC_ASKED
     jz      .unexpected_message             ; a credential we did not ask for
     test    ebp, ebp

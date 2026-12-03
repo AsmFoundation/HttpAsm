@@ -4885,6 +4885,126 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
           the same instructions per call under SDE in both builds, the functions moved by 368
           octets, and a control moving them 16 octets back moved those verdicts by 2% either way
           (benchmarks/README.md): layout, not work.
+      - **7c: OCSP stapling in the engines** (done 2026-12-03). RFC 6066 8's status_request as RFC
+        9846 4.5.1.1 carries it in TLS 1.3, in both roles and both directions: a configuration's
+        responses stapled to a peer that asks, a peer's staples asked for and judged in the
+        validation.
+        - **The flag**: HTTPASM_TLS_STATUS_REQUEST (either configuration; the trust store required:
+          init's -1) asks the peer for its certificates' status - a client's ClientHello offers
+          status_request (ocsp, empty responder_id_list and request_extensions: 01 0000 0000), a
+          server's CertificateRequests, the handshake's and every post-handshake one, carry it
+          empty (4.5.1.1-3) - and has the validation judge what comes; revocation flags are taken
+          beside it without CRLs. Footgun, documented: the default flags judge every certificate,
+          and a server staples its leaf's response alone.
+        - **Our staples**: a configuration's ocsp and ocsp_lengths (one OCSPResponse a chain
+          certificate, the leaf's first, NULL for none) read at init - each a successful
+          OCSPResponse (httpasm_ocsp_response_read; -2 otherwise), 1 to HTTPASM_TLS_STAPLE_MAX
+          (65,527) octets, the leaf's beside a delegated credential within its entry's uint16 -
+          and copied into stapled twins of the Certificate message built at init (variant 2, and 3
+          for the credential's: ha_tls_config_variant places all four; .stapled the octets the
+          twins add; compressed in slots 6 to 8 under 4g's encoders), so nothing is kept by
+          pointer and a handshake picks a message, never builds one. A server sends the twin to
+          a ClientHello whose status_request names ocsp (another status_type, or
+          status_request_v2 alone, gets the plain message: RFC 6066 8 MUST NOT otherwise); a
+          client to a CertificateRequest that carries status_request; a client without a key
+          refuses staples (-1).
+        - **The peer's**: ha_tls_peer_leaf takes status_request in any CertificateEntry only when
+          we asked (TS_ASKED; else unsupported_extension, as OpenSSL answers an unasked one) and
+          marks the leaf's (TS_PEER_LEAF, cleared for each Certificate); xc_status checks the
+          extension's syntax in each message (a ClientHello's CertificateStatusRequest -
+          ResponderIDs of 1 octet at least, request_extensions filling the rest; a
+          CertificateRequest's, empty; a CertificateEntry's CertificateStatus - ocsp, else
+          illegal_parameter, and its OCSPResponse<1..2^24-1> filling the rest); verify.asm keeps
+          each entry's response (the validation's room grows by 16 octets an entry: 360 + 32
+          chain_max + the work) and hands them with the CRLs to path validation, which judges each
+          as evidence for the certificate its CertID names by 7b's rules. RFC 6066 8's
+          "satisfactory": the end entity's own staple must be the response whose word its status
+          took (the path result's new ocsp field: 0) - one unknown, stale, not yet valid, not
+          authentic, about another certificate, or outweighed by a CRL ends the handshake
+          bad_certificate_status_response (113), as does an end entity left undetermined with its
+          own staple; a CA's undetermined status is certificate_unknown, a revocation
+          certificate_revoked; a peer that staples nothing is judged by the CRLs alone. An end
+          entity nobody judges - not asked by the flags, exempt by noRevAvail, or trusted as
+          itself (an anchor is trusted as given) - leaves its staple unjudged.
+        - **httpasm_path_result.ocsp** (the reserved word's place): the index of the response whose
+          word the end entity's status took - an authentic revocation, or the newest current
+          authentic hold or good -; -1 judged with none (unknown, none authentic and current, a
+          CRL's listing overruling a good); -2 not judged (no revocation asked, exempt, the
+          anchor's own certificate, a path that failed before it).
+        - **Decisions**: the responses are the caller's, refreshed by a new configuration (as a new
+          certificate is: a stale staple ends clients' handshakes - the footgun says so); the
+          server queries no responder, so a ClientHello's responder_id_list and request_extensions
+          are read and not used (RFC 6066 8-p10's SHOULDs deferred as an option: the response is
+          prepared ahead, as OpenSSL's and Go's servers staple); must-staple (RFC 7633) is not
+          read - a client that wants every server's status known sets END_ENTITY without SOFT; TLS
+          1.2's CertificateStatus message is M3 step 9's.
+        - **Proof**: `TlsStaplingTests` (23 cases, both engines in one process over
+          ValidationPki's certificates: the server's staple judged - good VERIFIED with path.ocsp
+          0, revoked and held 44, unknown, stale, not yet valid, forged and another certificate's
+          113 -, beside the CRLs - a listing after a good 44, an unknown beside covering CRLs 113,
+          the CA by its CRL and the leaf by its staple VERIFIED -, without one - hard 46, soft and
+          with covering CRLs VERIFIED -, each certificate's own - both, the leaf's alone 46, the
+          CA's revoked 44, the CA's alone 46 -, only for a client that asks; a client's staple
+          judged by a server that asks (good, revoked, unknown, none, not asked); each Certificate
+          of a connection judged anew (a scripted client staples in the handshake, not after it);
+          every handshake shape - a retry, compressed in slots 6 to 8, post-handshake
+          authentication, a resumption carrying the verdict -; the server's answer to every
+          status_request a scripted hello sends (ocsp as ours, naming a responder with a nonce,
+          another type, status_request_v2 alone and beside it, a list past its data), and its
+          choice per hello after a HelloRetryRequest that drops or adds the ask; our hello's offer
+          octet for octet and the 9 octets init sizes it with (the longest protocol list a hello
+          sends in one record, 9 shorter with the flag); the client's choice per post-handshake
+          request against a scripted server; the stapled twins built octet for octet, output_min's
+          growth, every refusal (-1, -2, -3) and every bound (HTTPASM_TLS_STAPLE_MAX, beside a
+          credential, and a stapled message's uint24 body - a chain of 16 MiB, its twin one octet
+          past refused and exactly at it taken, the credential's twin too); the credential's stapled twin; the unjudged leaves - noRevAvail, and trusted
+          as itself with a good, a revoked and an unknown staple), `TlsStaplingInteropTests` (20:
+          OpenSSL 3.0.13 and 3.5.9 each - our client judging `s_server -status_file`'s staple, good
+          VERIFIED and path.ocsp 0, revoked 44, unknown 113, each alert in s_server's errors;
+          `s_client -status` printing our server's staple - the leaf's, once, though we staple the
+          CA's too -, a revoked one, "no response sent", nothing when not asked; s_client passing
+          over our CertificateRequest's ask, soft VERIFIED; our client stapling nothing s_server's
+          request did not ask for), `OcspValidationTests.NamesTheResponseWhoseWordTheEndEntitysStatusTook`
+          (path.ocsp in path validation and building), `TlsMessageTests` (the extension's samples
+          in every message - a ClientHello's, a CertificateRequest's, a Certificate entry's - beside
+          the model, with every truncation and changed octet),
+          and TlsClientRulesTests' unasked staple (unsupported_extension); 13 registry rows named
+          (RFC 6066 8 and 11.6: 8 of 11 - p10#2 and #3 deferred as an option, p11 to M3 step 9's
+          TLS 1.2; RFC 9846 4.5.1.1: 5 more, 7 of 9 - its SCT rows are step 8's); mutation testing
+          (73: 72 caught - 7 once their tests were written: the samples filed under swapped
+          message bits, the choice per hello and per request, the hello's 9 octets -, 1
+          equivalent: a CertificateStatus's empty response, which the length's equality refuses
+          too); fuzzing (`tls_server`'s configuration [0] staples; `tls_post`'s client carries a
+          leaf the fuzz certificate issued and its staple, suite 0's server asking and judging -
+          an end entity trusted as itself would never be judged; `ocsp_path`, `revocation`,
+          `chain` and `path` check path.ocsp - its range, every tier's, -2 without revocation, the
+          same soft and for the end entity alone, the same kind in reverse; 5 new seeds:
+          222.5 million inputs, the seven in parallel, and tls_post 4 million more, no finding
+          but slow-unit artifacts of WSL's clock steps, each input milliseconds alone; the
+          deterministic replay then caught a harness bug the campaign could not: tls_post's staple
+          arrays one entry short of its client's new two-certificate chain - init read past them,
+          into the ASan build's zeroed redzone, and in the replay's build into the next object, a
+          staple it refused -, fixed, every fuzzer's seeds and corpus replaying clean);
+          tests/native/stack unchanged (no frame near a page: init with the three encoders 90,000
+          octets, the header's "about 88 KiB"); the full suite (3,387 tests at v1, v2 and v3 on epoll and at v3 on io_uring, all
+          passing - 3,388 with the boundary test, in the coverage gate's six runs; its first run
+          failed BuildsTheStapledMessages once, at v3 on io_uring - the test's own bound on
+          output_min's growth, which left out the rounding to 64 that a staple's ECDSA signature
+          length, 70 to 72 octets, can cross: the interval made exact, 30 fresh runs clean); the coverage gate (the whole suite at every tier and every fuzzer's replay: every block
+          and edge 7c added ran but one, listed - ha_tls_config_variant's no-chain exit, which no
+          caller reaches, each holding a chain; the stapled messages' uint24 bounds, which its first
+          run found unrun, reached by RefusesStapledMessagesPastAUint24, written for them).
+        - **Benchmarks** (`tls/handshake/X25519, ECDSA P-256 chain, validated, stapled`, new: both
+          servers staple the CA's response about the leaf, which bench.sh makes afresh each run,
+          both clients ask and judge it - ours by 7b's rules inside the validation, OpenSSL's
+          status callback in the stapling client's flow): 555 us at the best tier, 4.5x OpenSSL
+          3.5.9's 2,437 us and 5.0x 3.0.13's 2,792; stapling adds about 60 us to our validated
+          handshake (one P-256 signature and the read) and about 900 us to OpenSSL's
+          (OCSP_basic_verify verifies the signer's chain again). `bench.sh ab e952ec8e`, three
+          processes: every handshake both builds run, path_validate and chain_verify with and
+          without revocation and the OCSP read, no difference (two rows undecided, their
+          processes disagreeing); the validated cases have no row for e952ec8e, whose
+          configurations end 40 octets sooner (benchmarks/README.md).
    8. **Certificate Transparency.** SCTs from the certificate, the TLS extension and OCSP
       (RFC 6962; RFC 9162's version 2 read), their signatures checked against a supplied log
       list, and a policy (how many, from which logs, by the certificate's lifetime).

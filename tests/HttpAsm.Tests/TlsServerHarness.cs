@@ -597,6 +597,14 @@ internal sealed unsafe class TlsServerHarness : IDisposable
         return (count, count < 0 ? [] : new ReadOnlySpan<byte>(list, (int)length).ToArray());
     }
 
+    /// <summary>
+    /// (M3 7c) What the client stapled: each entry's OCSPResponse as the connection keeps its list (past status_type
+    /// and the uint24 length), null for an entry without one (<see cref="TlsStaples.Read"/>).
+    /// </summary>
+    /// <returns>One element an entry, the leaf's first; empty before the client's Certificate.</returns>
+    /// <exception cref="InvalidDataException">The kept list does not walk.</exception>
+    public List<byte[]?> PeerStaples() => TlsStaples.Read(connection);
+
     /// <summary>httpasm_tls13_request_certificate on this connection: post-handshake
     /// authentication's CertificateRequest queued in the output (take it with
     /// <see cref="TakeOutput()"/>); the client's answer then goes through <see cref="Receive"/>.

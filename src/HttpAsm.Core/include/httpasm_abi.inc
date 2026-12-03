@@ -1395,7 +1395,8 @@ struc httpasm_path_result
     .policy_count:      resd 1
     .flags:             resd 1      ; HTTPASM_PATH_ANY_POLICY
     .reason:            resd 1      ; (7a) REVOKED: the CRLReason; REVOCATION_UNKNOWN: a WHY_*
-    .reserved:          resd 1
+    .ocsp:              resd 1      ; (7c) the end entity's status: the index of the OCSP response
+                                    ; whose word it took, -1 for none, -2 when it was not judged
 endstruc
 
 ; -----------------------------------------------------------------------------
@@ -1663,6 +1664,21 @@ HTTPASM_TLS_CLIENT_EXACT_CLOCK  equ 1024    ; the clock reads exact milliseconds
                                             ; without it D - 1 (floored readings: never over the
                                             ; true age, which GnuTLS requires)
 
+; both configurations' flags, one meaning in either role (M3 step 7c)
+HTTPASM_TLS_STATUS_REQUEST      equ 2048    ; ask the peer for its certificates' OCSP status
+                                            ; (RFC 6066 8 as RFC 9846 4.5.1.1 carries it): a client's
+                                            ; ClientHello offers status_request, a server's
+                                            ; CertificateRequests carry it empty; the responses the
+                                            ; peer staples in its CertificateEntries are judged in
+                                            ; the validation (the trust store required), CRLs or none
+
+; OCSP stapling (M3 step 7c)
+HTTPASM_TLS_STAPLE_MAX          equ 65527   ; a stapled OCSPResponse's octets at most: its
+                                            ; status_request (4 octets of header, the status_type
+                                            ; and a uint24 length) within a CertificateEntry's
+                                            ; extensions<0..2^16-1> (beside a credential on the
+                                            ; leaf: their sum within it too)
+
 ; Delegated credentials (4f3, RFC 9345)
 HTTPASM_TLS_DC_MAX              equ 65531   ; a credential's octets at most: its extension (4 octets
                                             ; of header) within a CertificateEntry's extensions<0..2^16-1>
@@ -1794,15 +1810,16 @@ HTTPASM_TLS_COMPRESS_ZLIB       equ 1 << 1  ; zlib (1): RFC 1950
 HTTPASM_TLS_COMPRESS_BROTLI     equ 1 << 2  ; brotli (2): RFC 7932
 HTTPASM_TLS_COMPRESS_ZSTD       equ 1 << 3  ; zstd (3): RFC 8878
 HTTPASM_TLS_COMPRESS_ALL        equ HTTPASM_TLS_COMPRESS_ZLIB | HTTPASM_TLS_COMPRESS_BROTLI | HTTPASM_TLS_COMPRESS_ZSTD
-HTTPASM_TLS_COMPRESSED_MESSAGES equ 6       ; two variants (the Certificate message, the
-                                            ; credential's: 4f3) x three algorithms
+HTTPASM_TLS_COMPRESSED_MESSAGES equ 12      ; four variants (the Certificate message, the
+                                            ; credential's - 4f3 -, and each stapled - 7c) x three
+                                            ; algorithms
 HTTPASM_TLS_COMPRESSED_HEAD     equ 12      ; a CompressedCertificate's octets before the
                                             ; compressed data: the message's header (4),
                                             ; algorithm (2), uncompressed_length (3), the data's
                                             ; uint24 length (3)
 
 ; httpasm_tls13_server_config: a server's settings, shared by its connections and read-only while
-; they run (400 octets, struct size id 31). The caller fills the "in" fields and calls
+; they run (440 octets, struct size id 31). The caller fills the "in" fields and calls
 ; httpasm_tls13_server_config_init, which fills the rest.
 struc httpasm_tls13_server_config
     .key:               resq 1      ; in: the private key (httpasm_private_key_load), kept by pointer
@@ -1877,10 +1894,15 @@ struc httpasm_tls13_server_config
                                     ; in .compressed_lengths' order; 0: none made
     .compressed_lengths: resd HTTPASM_TLS_COMPRESSED_MESSAGES   ; out: each message's octets, header
                                     ; included, [variant * 3 + algorithm - 1] (variant 0: the
-                                    ; Certificate message's; 1: the credential's, 4f3); 0: not
-                                    ; made (the algorithm not enabled, no such variant, or not
-                                    ; smaller than the message it compresses)
-    .reserved4:         resq 1      ; zero
+                                    ; Certificate message's; 1: the credential's, 4f3; 2 and 3:
+                                    ; their stapled twins, 7c); 0: not made (the algorithm not
+                                    ; enabled, no such variant, or not smaller than the message
+                                    ; it compresses)
+    .stapled:           resq 1      ; (7c) out: the octets the stapled variants add to their
+                                    ; twins - each entry's status_request (8 octets of header,
+                                    ; type and length, and its response) -, 0: none made (no
+                                    ; response given). Variant 2 follows variant 1 (or 0 without
+                                    ; a credential), variant 3 follows 2: ha_tls_config_variant
     ; (6f) the engine's validation of the peer's chain - both roles' fields, at one offset in
     ; both configurations (tls/verify.asm reads either; tls/config.asm asserts the offsets)
     .trust:             resq 1      ; in: httpasm_trust_store *: the anchors a client's chain must
@@ -1897,10 +1919,17 @@ struc httpasm_tls13_server_config
                                     ; certificates are judged by (RFC 5280 6.3), or 0: not judged
     .revocation:        resd 1      ; (7a) in: HTTPASM_REVOCATION_END_ENTITY, _SOFT
     .reserved6:         resd 1      ; zero
+    ; (7c) our own certificates' OCSP status, stapled to a peer that asks (both roles' fields)
+    .ocsp:              resq 1      ; in: const uint8_t *const *: one OCSPResponse's DER per chain
+                                    ; certificate init is given (the leaf's first; 0 for none of
+                                    ; its own), each copied into the stapled variants at init -
+                                    ; nothing kept by pointer; 0: none
+    .ocsp_lengths:      resq 1      ; in: const size_t *: their octets (1 to HTTPASM_TLS_STAPLE_MAX;
+                                    ; 0 with a null pointer); 0 with .ocsp 0
 endstruc
 
 ; httpasm_tls13_client_config: a client's settings, shared by its connections and read-only while
-; they run (400 octets, struct size id 34). Every field up to .memory sits where the server
+; they run (440 octets, struct size id 34). Every field up to .memory sits where the server
 ; configuration's does and means the same for a client (the engine's shared routines read
 ; either: the random source, the key, the lists, max_message, the Certificate message, the sizes;
 ; tls/config.asm asserts the offsets), and so do the clock, the key log, the protocols and
@@ -1955,7 +1984,7 @@ struc httpasm_tls13_client_config
     .compressed:        resq 1      ; out (4g): our CompressedCertificate messages (a key and a
                                     ; chain given), as the server configuration's; 0: none
     .compressed_lengths: resd HTTPASM_TLS_COMPRESSED_MESSAGES   ; out: their octets
-    .reserved4:         resq 1      ; zero
+    .stapled:           resq 1      ; (7c) out: as the server configuration's
     ; (6f) validation, where the server configuration's fields are
     .trust:             resq 1      ; in: the anchors a server's chain must reach, or 0; needs a
                                     ; clock, and every connection a reference identity
@@ -1966,6 +1995,9 @@ struc httpasm_tls13_client_config
     .crls:              resq 1      ; (7a) in: as the server configuration's
     .revocation:        resd 1      ; (7a) in: as the server configuration's
     .reserved6:         resd 1      ; zero
+    .ocsp:              resq 1      ; (7c) in: our chain's responses, stapled when a server's
+                                    ; CertificateRequest asks (as the server configuration's)
+    .ocsp_lengths:      resq 1      ; in: their octets
 endstruc
 
 ; httpasm_tls13_client_options: what one client connection offers beyond its configuration (80
@@ -2180,7 +2212,9 @@ struc httpasm_tls13_connection
                                     ; room), or 0: the configuration has no trust store
     .verified:          resb 1      ; httpasm_tls13_peer_verified's answer: 0, 1 (validated here),
                                     ; 2 (resumed from a validated handshake)
-    .reserved6:         resb 7
+    .staple:            resb 1      ; (7c) TS_* bits (tls/engine.inc): what was asked and stapled -
+                                    ; the connection's 32 flag bits are all taken
+    .reserved6:         resb 6
 endstruc
 
 ; -----------------------------------------------------------------------------

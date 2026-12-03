@@ -12,7 +12,10 @@
  *                           ticket's PSK with X25519, psk_dhe_ke), and (M3 step 6f) X25519 with
  *                           a P-256 leaf sent with its CA (a P-384 root above them) - the chain
  *                           as received, then the same handshake with both clients validating
- *                           it for "localhost": what validation adds to a handshake;
+ *                           it for "localhost": what validation adds to a handshake - and (M3 step
+ *                           7c) validated with the leaf's OCSP response stapled: both servers
+ *                           staple the CA's good answer about the leaf, both clients ask for it
+ *                           and judge it (what stapling adds to a validated handshake);
  *   tls/records/<suite>     64 KiB of application data sealed by the server in records of 16
  *                           KiB and opened by the client, on a connection made once:
  *                           TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384,
@@ -23,7 +26,17 @@
  * hello's server_name as the reference identity (path building, RFC 5280 validation with
  * serverAuth, RFC 9525's name check), OpenSSL's with SSL_VERIFY_PEER, the root as its CA file
  * and SSL_set1_host("localhost") - each side's verdict checked once before its row is timed (a
- * validation silently skipped would pass for a fast one).
+ * validation silently skipped would pass for a fast one). In the stapled case (7c) the servers
+ * staple BENCH_TLS_DIR's staple.der to the leaf's entry - ours from its configuration's ocsp,
+ * OpenSSL's from a status callback (SSL_set_tlsext_status_ocsp_resp, a copy a handshake, as
+ * nginx's and s_server's do) - and the clients ask for it and judge it, the end entity alone and
+ * hard: ours with HTTPASM_TLS_STATUS_REQUEST and HTTPASM_REVOCATION_END_ENTITY (the response
+ * judged inside the path validation, by 7b's rules), OpenSSL's with status_type ocsp and a status
+ * callback in the stapling client's flow (s_client's, nginx's ssl_stapling_verify, 7b's
+ * path_validate rival): d2i_OCSP_RESPONSE, OCSP_response_get1_basic, OCSP_basic_verify against
+ * the peer's chain and the client's store, OCSP_cert_to_id under SHA-256, OCSP_resp_find_status
+ * good and OCSP_check_validity - each verdict checked once as above (ours: the path result names
+ * the staple, path.ocsp 0; OpenSSL's: its callback judged the response good).
  *
  * The rival: OpenSSL's libssl.so.3, loaded at run time with the libcrypto.so.3 it needs (the
  * machine's own, as the other suites' rivals: no headers, no build), each function found by
@@ -34,13 +47,17 @@
  *
  * The keys and certificates: BENCH_TLS_DIR holds p256.key, p256.crt, rsa2048.key and
  * rsa2048.crt (self-signed), and (6f) chain.key, chain.crt (the leaf then its CA) and root.crt
- * (PEM; benchmarks/bench.sh makes them with openssl once); without it the suite registers
- * nothing and says why.
+ * (PEM; benchmarks/bench.sh makes them with openssl once), and (7c) staple.der (DER: the CA's
+ * OCSP response about the leaf, which bench.sh makes afresh every run, current for a day: both
+ * clients judge it by the real clock); without it the suite registers nothing and says why.
  *
  * Builds: the validated case calls httpasm_trust_store_load and httpasm_tls13_peer_verified,
  * found in each build by name here rather than in bench.h's table - a build that predates them
  * (an A/B's baseline before 6f) still loads and runs every other case; the validated case has
- * no row for it.
+ * no row for it. Nor have the validated cases for a build before 7c: its configurations end 40
+ * octets sooner (7c grew compressed_lengths in place and added ocsp and ocsp_lengths), so it reads
+ * the trust store's field where this file's layout keeps zeros, and its client validates nothing -
+ * the once-checked verdict leaves that row out - and its init refuses the stapled case's flag.
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -72,7 +89,9 @@
  *   minimum  1: our engines get their configuration's memory alone (records no larger than the
  *            flight's output span), 0: TLS_OUTPUT_ROOM more (whole 16 KiB records);
  *   validate 1 (6f): both clients validate the server's chain against BENCH_TLS_DIR's root.crt for
- *            "localhost" (the key must be "chain": the only one a root vouches for). */
+ *            "localhost" (the key must be "chain": the only one a root vouches for);
+ *   staple   1 (7c): both servers staple staple.der to the leaf's entry, and both validating
+ *            clients ask for it and judge it, the end entity alone, hard (validate must be 1). */
 typedef struct tls_config {
     const char *label;
     uint16_t group;
@@ -83,30 +102,35 @@ typedef struct tls_config {
     const char *ossl_suite;
     int minimum;
     int validate;
+    int staple;
 } tls_config;
 
 static const tls_config handshake_configs[] = {
-    { "X25519, ECDSA P-256", HTTPASM_TLS_GROUP_X25519, "X25519", "p256", 0, 0x1301, "TLS_AES_128_GCM_SHA256", 0, 0 },
+    { "X25519, ECDSA P-256", HTTPASM_TLS_GROUP_X25519, "X25519", "p256", 0, 0x1301, "TLS_AES_128_GCM_SHA256", 0, 0, 0 },
     { "X25519MLKEM768, ECDSA P-256", HTTPASM_TLS_GROUP_X25519MLKEM768, "X25519MLKEM768", "p256", 0, 0x1301,
-      "TLS_AES_128_GCM_SHA256", 0, 0 },
-    { "X25519, RSA-2048", HTTPASM_TLS_GROUP_X25519, "X25519", "rsa2048", 0, 0x1301, "TLS_AES_128_GCM_SHA256", 0, 0 },
-    { "resumption, X25519", HTTPASM_TLS_GROUP_X25519, "X25519", "p256", 1, 0x1301, "TLS_AES_128_GCM_SHA256", 0, 0 },
+      "TLS_AES_128_GCM_SHA256", 0, 0, 0 },
+    { "X25519, RSA-2048", HTTPASM_TLS_GROUP_X25519, "X25519", "rsa2048", 0, 0x1301, "TLS_AES_128_GCM_SHA256", 0, 0, 0 },
+    { "resumption, X25519", HTTPASM_TLS_GROUP_X25519, "X25519", "p256", 1, 0x1301, "TLS_AES_128_GCM_SHA256", 0, 0, 0 },
     /* (6f) the same chain twice: as received, then validated - the rows' difference is the
      * validation (the CA's certificate on the wire is in both) */
-    { "X25519, ECDSA P-256 chain", HTTPASM_TLS_GROUP_X25519, "X25519", "chain", 0, 0x1301, "TLS_AES_128_GCM_SHA256", 0, 0 },
+    { "X25519, ECDSA P-256 chain", HTTPASM_TLS_GROUP_X25519, "X25519", "chain", 0, 0x1301, "TLS_AES_128_GCM_SHA256", 0, 0, 0 },
     { "X25519, ECDSA P-256 chain, validated", HTTPASM_TLS_GROUP_X25519, "X25519", "chain", 0, 0x1301,
-      "TLS_AES_128_GCM_SHA256", 0, 1 },
+      "TLS_AES_128_GCM_SHA256", 0, 1, 0 },
+    /* (7c) and validated with the leaf's response stapled and judged: the rows' difference from the
+     * one above is the staple - its octets on the wire, and the response's judgment */
+    { "X25519, ECDSA P-256 chain, validated, stapled", HTTPASM_TLS_GROUP_X25519, "X25519", "chain", 0, 0x1301,
+      "TLS_AES_128_GCM_SHA256", 0, 1, 1 },
 };
 
 static const tls_config record_configs[] = {
-    { "TLS_AES_128_GCM_SHA256", HTTPASM_TLS_GROUP_X25519, "X25519", "p256", 0, 0x1301, "TLS_AES_128_GCM_SHA256", 0, 0 },
-    { "TLS_AES_256_GCM_SHA384", HTTPASM_TLS_GROUP_X25519, "X25519", "p256", 0, 0x1302, "TLS_AES_256_GCM_SHA384", 0, 0 },
+    { "TLS_AES_128_GCM_SHA256", HTTPASM_TLS_GROUP_X25519, "X25519", "p256", 0, 0x1301, "TLS_AES_128_GCM_SHA256", 0, 0, 0 },
+    { "TLS_AES_256_GCM_SHA384", HTTPASM_TLS_GROUP_X25519, "X25519", "p256", 0, 0x1302, "TLS_AES_256_GCM_SHA384", 0, 0, 0 },
     { "TLS_CHACHA20_POLY1305_SHA256", HTTPASM_TLS_GROUP_X25519, "X25519", "p256", 0, 0x1303,
-      "TLS_CHACHA20_POLY1305_SHA256", 0, 0 },
+      "TLS_CHACHA20_POLY1305_SHA256", 0, 0, 0 },
     /* the configuration's memory alone, as src/HttpAsm/tls.asm gives a connection's engine: the
      * record size the HTTPS driver sends with (the cost of records cut to the flight's span) */
     { "TLS_AES_128_GCM_SHA256, minimum memory", HTTPASM_TLS_GROUP_X25519, "X25519", "p256", 0, 0x1301,
-      "TLS_AES_128_GCM_SHA256", 1, 0 },
+      "TLS_AES_128_GCM_SHA256", 1, 0, 0 },
 };
 
 /* The handshake and record configurations together: the rival's states, one per config. */
@@ -168,6 +192,10 @@ typedef struct ours_state {
     httpasm_trust_store *trust;             /* (6f) validated cases: the root, by the build's own
                                                loader (kept for the process: every handshake's
                                                client reads it) */
+    uint8_t *staple;                        /* (7c) the stapled case: staple.der, which init copies
+                                               into the stapled twin (kept: read once) */
+    const uint8_t *staples[2];              /* the configuration's ocsp: the leaf's, none for the CA */
+    size_t staple_lengths[2];               /* its ocsp_lengths */
 } ours_state;
 
 /* The 6f functions a validated case calls, found in a build by name (the file's header: an older
@@ -286,6 +314,24 @@ static int ours_init(const bench_build *b, void *memory, size_t size)
     s->server.suite_count = 1;
     s->server.tickets = 2;
     s->server.ticket_keys = &s->tickets;
+    if (s->config->staple) {
+        /* (7c) the leaf's response, stapled to a client that asks (init reads it, checks it is a
+         * successful OCSPResponse and builds the stapled twin: the -3 below sizes the buffer for
+         * both messages) */
+        snprintf(path, sizeof path, "%s/staple.der", tls_dir);
+        size_t staple_length;
+        s->staple = read_file(path, &staple_length);
+        if (s->staple == NULL || count != 2) {
+            fprintf(stderr, "bench: tls: %s does not read: the stapled case has no row\n", path);
+            return -1;
+        }
+        s->staples[0] = s->staple;
+        s->staple_lengths[0] = staple_length;
+        s->staples[1] = NULL;                   /* the CA: no response of its own */
+        s->staple_lengths[1] = 0;
+        s->server.ocsp = s->staples;
+        s->server.ocsp_lengths = s->staple_lengths;
+    }
     int r = b->api.httpasm_tls13_server_config_init(&s->server, certificates, lengths, count, NULL, 0);
     if (r == -3) {
         s->certificate_buffer = malloc(s->server.certificate_length);
@@ -325,9 +371,18 @@ static int ours_init(const bench_build *b, void *memory, size_t size)
             return -1;
         }
         s->client.trust = s->trust;
+        if (s->config->staple) {
+            /* (7c) ask for the server's staple and judge it: the end entity alone, hard (a missing
+             * or unsatisfactory staple ends the handshake) */
+            s->client.flags |= HTTPASM_TLS_STATUS_REQUEST;
+            s->client.revocation = HTTPASM_REVOCATION_END_ENTITY;
+        }
     }
-    if (b->api.httpasm_tls13_client_config_init(&s->client, NULL, NULL, 0, NULL, 0) != 0)
+    if (b->api.httpasm_tls13_client_config_init(&s->client, NULL, NULL, 0, NULL, 0) != 0) {
+        if (s->config->staple)
+            fprintf(stderr, "bench: tls: build %s does not staple: the stapled case has no row for it\n", b->name);
         return -1;
+    }
     s->s = aligned_alloc(64, (sizeof *s->s + 63) / 64 * 64);
     s->c = aligned_alloc(64, (sizeof *s->c + 63) / 64 * 64);
     s->s_memory = malloc(s->server.memory + TLS_OUTPUT_ROOM);
@@ -364,6 +419,14 @@ static int ours_init(const bench_build *b, void *memory, size_t size)
         if (answer != 1 || result.length != 2) {
             fprintf(stderr, "bench: tls: the build's client did not validate the chain (%d, a path of %u): no row for it\n", answer,
                     result.length);
+            return -1;
+        }
+        /* (7c) and the stapled case's end entity took its status from the staple (path.ocsp 0: the
+         * leaf's response, the first and only staple) - a handshake that never judged it would
+         * pass for a fast one */
+        if (s->config->staple && result.path.ocsp != 0) {
+            fprintf(stderr, "bench: tls: the build's client did not judge the staple (path.ocsp %d): no row for it\n",
+                    result.path.ocsp);
             return -1;
         }
     }
@@ -453,6 +516,27 @@ static struct {
     int (*SSL_CTX_load_verify_locations)(SSL_CTX *, const char *, const char *);  /* (6f) the root */
     int (*SSL_set1_host)(SSL *, const char *);          /* (6f) the name the leaf must hold */
     long (*SSL_get_verify_result)(const SSL *);         /* (6f) X509_V_OK: the chain validated */
+    /* (7c) stapling: the status callbacks' registration, the staple in and out (SSL_ctrl), and
+     * the client's judgment - 7b's path_validate rival's OCSP calls */
+    long (*SSL_ctrl)(SSL *, int, long, void *);
+    long (*SSL_CTX_callback_ctrl)(SSL_CTX *, int, void (*)(void));
+    void *(*SSL_get_peer_cert_chain)(const SSL *);      /* STACK_OF(X509): a client's has the leaf first */
+    void *(*SSL_get0_peer_certificate)(const SSL *);    /* X509 */
+    SSL_CTX *(*SSL_get_SSL_CTX)(const SSL *);
+    void *(*SSL_CTX_get_cert_store)(const SSL_CTX *);   /* X509_STORE: the root the client trusts */
+    void *(*OPENSSL_sk_value)(const void *, int);
+    void *(*CRYPTO_malloc)(size_t, const char *, int);  /* OPENSSL_malloc: OpenSSL frees the staple it is given */
+    void *(*d2i_OCSP_RESPONSE)(void **, const unsigned char **, long);
+    int (*OCSP_response_status)(void *);
+    void *(*OCSP_response_get1_basic)(void *);
+    int (*OCSP_basic_verify)(void *, void *, void *, unsigned long);
+    void *(*OCSP_cert_to_id)(const void *, const void *, const void *);
+    const void *(*EVP_sha256)(void);
+    int (*OCSP_resp_find_status)(void *, void *, int *, int *, void **, void **, void **);
+    int (*OCSP_check_validity)(void *, void *, long, long);
+    void (*OCSP_RESPONSE_free)(void *);
+    void (*OCSP_BASICRESP_free)(void *);
+    void (*OCSP_CERTID_free)(void *);
     const BIO_METHOD *(*BIO_s_mem)(void);
     BIO *(*BIO_new)(const BIO_METHOD *);
     int (*BIO_up_ref)(BIO *);
@@ -468,6 +552,18 @@ static struct {
 #define OSSL_VERIFY_NONE 0
 #define OSSL_VERIFY_PEER 1
 #define OSSL_X509_V_OK 0
+/* (7c) stapling's: the SSL_CTX_set_tlsext_status_cb/_arg/_type and SSL_get/set_tlsext_status_ocsp_resp
+ * macros' commands (tls1.h over ssl.h's numbers), the callbacks' answers, OCSP's codes (ocsp.h) */
+#define OSSL_CTRL_SET_TLSEXT_STATUS_REQ_CB 63
+#define OSSL_CTRL_SET_TLSEXT_STATUS_REQ_CB_ARG 64
+#define OSSL_CTRL_SET_TLSEXT_STATUS_REQ_TYPE 65
+#define OSSL_CTRL_GET_TLSEXT_STATUS_REQ_OCSP_RESP 70
+#define OSSL_CTRL_SET_TLSEXT_STATUS_REQ_OCSP_RESP 71
+#define OSSL_TLSEXT_STATUSTYPE_ocsp 1
+#define OSSL_TLSEXT_ERR_OK 0
+#define OSSL_TLSEXT_ERR_ALERT_FATAL 2
+#define OSSL_OCSP_RESPONSE_STATUS_SUCCESSFUL 0
+#define OSSL_V_OCSP_CERTSTATUS_GOOD 0
 
 /* The rival's row name ("OpenSSL 3.0.13"). */
 static char ossl_name[64];
@@ -512,6 +608,25 @@ static int ossl_load(void)
     OSSL_FIND(ssl, SSL_CTX_load_verify_locations)
     OSSL_FIND(ssl, SSL_set1_host)
     OSSL_FIND(ssl, SSL_get_verify_result)
+    OSSL_FIND(ssl, SSL_ctrl)
+    OSSL_FIND(ssl, SSL_CTX_callback_ctrl)
+    OSSL_FIND(ssl, SSL_get_peer_cert_chain)
+    OSSL_FIND(ssl, SSL_get0_peer_certificate)
+    OSSL_FIND(ssl, SSL_get_SSL_CTX)
+    OSSL_FIND(ssl, SSL_CTX_get_cert_store)
+    OSSL_FIND(crypto, OPENSSL_sk_value)
+    OSSL_FIND(crypto, CRYPTO_malloc)
+    OSSL_FIND(crypto, d2i_OCSP_RESPONSE)
+    OSSL_FIND(crypto, OCSP_response_status)
+    OSSL_FIND(crypto, OCSP_response_get1_basic)
+    OSSL_FIND(crypto, OCSP_basic_verify)
+    OSSL_FIND(crypto, OCSP_cert_to_id)
+    OSSL_FIND(crypto, EVP_sha256)
+    OSSL_FIND(crypto, OCSP_resp_find_status)
+    OSSL_FIND(crypto, OCSP_check_validity)
+    OSSL_FIND(crypto, OCSP_RESPONSE_free)
+    OSSL_FIND(crypto, OCSP_BASICRESP_free)
+    OSSL_FIND(crypto, OCSP_CERTID_free)
     OSSL_FIND(crypto, BIO_s_mem)
     OSSL_FIND(crypto, BIO_new)
     OSSL_FIND(crypto, BIO_up_ref)
@@ -539,6 +654,73 @@ typedef struct ossl_state {
 
 /* ossl_states: the rival's state per case (indexed by the case's config), made on first use. */
 static ossl_state ossl_states[TLS_CONFIGS];
+
+/* (7c) The stapled case's response, for OpenSSL's server, and the client's count of staples it
+ * judged good (the verdict checked once before the row is timed): both status callbacks' argument. */
+typedef struct ossl_staple {
+    uint8_t *der;                       /* staple.der (read once) */
+    size_t length;
+    long judged;                        /* the client callback's good verdicts */
+} ossl_staple;
+static ossl_staple ossl_stapled;
+
+/* ossl_staple_server: OpenSSL's server status callback (SSL_CTX_set_tlsext_status_cb: called for a
+ * client that asked) - a copy of the response handed to the connection, which frees what it is
+ * given, so each handshake staples its own copy, as nginx's and s_server's callbacks do. Returns
+ * SSL_TLSEXT_ERR_OK, or _ALERT_FATAL when the copy cannot be made or taken (never here: the
+ * verdict check would leave the row out).
+ *   s  the server's connection; arg  the ossl_staple. */
+static int ossl_staple_server(SSL *s, void *arg)
+{
+    ossl_staple *st = arg;
+    uint8_t *copy = ossl.CRYPTO_malloc(st->length, __FILE__, __LINE__);
+    if (copy == NULL)
+        return OSSL_TLSEXT_ERR_ALERT_FATAL;
+    memcpy(copy, st->der, st->length);
+    if (ossl.SSL_ctrl(s, OSSL_CTRL_SET_TLSEXT_STATUS_REQ_OCSP_RESP, (long)st->length, copy) != 1)
+        return OSSL_TLSEXT_ERR_ALERT_FATAL;   /* (the copy then OpenSSL's to leak, once) */
+    return OSSL_TLSEXT_ERR_OK;
+}
+
+/* ossl_staple_client: OpenSSL's client status callback - the stapling client's flow (the file's
+ * header): the stapled response decoded, its basic response's signature verified against the
+ * peer's chain and the client's store (the signer, the CA, found in the chain and its own chain
+ * verified to the root), the leaf's single response found under a SHA-256 CertID, good and
+ * current (five minutes of leeway, no maximum age). Returns 1 (the handshake goes on) or 0 (OpenSSL
+ * ends it with bad_certificate_status_response) - a missing staple 0 too, as our hard client
+ * refuses one; a good verdict counted in the argument.
+ *   s  the client's connection; arg  the ossl_staple. */
+static int ossl_staple_client(SSL *s, void *arg)
+{
+    ossl_staple *st = arg;
+    const unsigned char *p = NULL;
+    long n = ossl.SSL_ctrl(s, OSSL_CTRL_GET_TLSEXT_STATUS_REQ_OCSP_RESP, 0, (void *)&p);
+    if (p == NULL || n <= 0)
+        return 0;
+    void *response = ossl.d2i_OCSP_RESPONSE(NULL, &p, n), *basic = NULL, *id = NULL;
+    int good = 0;
+    if (response != NULL && ossl.OCSP_response_status(response) == OSSL_OCSP_RESPONSE_STATUS_SUCCESSFUL
+        && (basic = ossl.OCSP_response_get1_basic(response)) != NULL) {
+        void *chain = ossl.SSL_get_peer_cert_chain(s);                  /* (not counted up: borrowed) */
+        void *store = ossl.SSL_CTX_get_cert_store(ossl.SSL_get_SSL_CTX(s));
+        void *leaf = ossl.SSL_get0_peer_certificate(s);
+        void *issuer = chain != NULL ? ossl.OPENSSL_sk_value(chain, 1) : NULL;
+        int status = -1, reason = -1;
+        void *revoked = NULL, *this_update = NULL, *next_update = NULL;
+        good = ossl.OCSP_basic_verify(basic, chain, store, 0) == 1 && leaf != NULL && issuer != NULL
+               && (id = ossl.OCSP_cert_to_id(ossl.EVP_sha256(), leaf, issuer)) != NULL
+               && ossl.OCSP_resp_find_status(basic, id, &status, &reason, &revoked, &this_update, &next_update) == 1
+               && status == OSSL_V_OCSP_CERTSTATUS_GOOD && ossl.OCSP_check_validity(this_update, next_update, 300, -1) == 1;
+    }
+    if (id != NULL)
+        ossl.OCSP_CERTID_free(id);
+    if (basic != NULL)
+        ossl.OCSP_BASICRESP_free(basic);
+    if (response != NULL)
+        ossl.OCSP_RESPONSE_free(response);
+    st->judged += good;
+    return good;
+}
 
 /* ossl_pair: a server and a client SSL joined by two memory BIOs (each SSL owns a reference to
  * both: SSL_free frees them), the client given `session` when not NULL, and in a validated case
@@ -632,14 +814,39 @@ static ossl_state *ossl_state_of(const bench_case *c)
     } else {
         ossl.SSL_CTX_set_verify(client, OSSL_VERIFY_NONE, NULL);
     }
+    if (config->staple) {
+        /* (7c) the server staples (its status callback, for a client that asks), the client asks
+         * (status_type ocsp) and judges (its own callback); the response read once for every case
+         * (the ctrl answers are not checked: these commands only store their argument - the
+         * verdict below proves the flow ran) */
+        if (ossl_stapled.der == NULL) {
+            char staple[512];
+            snprintf(staple, sizeof staple, "%s/staple.der", tls_dir);
+            ossl_stapled.der = read_file(staple, &ossl_stapled.length);
+            if (ossl_stapled.der == NULL) {
+                fprintf(stderr, "bench: tls: %s does not read: the stapled case has no %s row\n", staple, ossl_name);
+                return NULL;
+            }
+        }
+        (void)ossl.SSL_CTX_callback_ctrl(server, OSSL_CTRL_SET_TLSEXT_STATUS_REQ_CB, (void (*)(void))ossl_staple_server);
+        (void)ossl.SSL_CTX_ctrl(server, OSSL_CTRL_SET_TLSEXT_STATUS_REQ_CB_ARG, 0, &ossl_stapled);
+        (void)ossl.SSL_CTX_ctrl(client, OSSL_CTRL_SET_TLSEXT_STATUS_REQ_TYPE, OSSL_TLSEXT_STATUSTYPE_ocsp, NULL);
+        (void)ossl.SSL_CTX_callback_ctrl(client, OSSL_CTRL_SET_TLSEXT_STATUS_REQ_CB, (void (*)(void))ossl_staple_client);
+        (void)ossl.SSL_CTX_ctrl(client, OSSL_CTRL_SET_TLSEXT_STATUS_REQ_CB_ARG, 0, &ossl_stapled);
+    }
     o->server = server;
     o->client = client;
     if (config->validate) {
         /* the verdict once, before any batch: a handshake that completed with X509_V_OK under
-         * SSL_VERIFY_PEER is one whose chain and host OpenSSL validated */
+         * SSL_VERIFY_PEER is one whose chain and host OpenSSL validated - and (7c) in the stapled
+         * case one whose client callback judged the staple good (a flow that never ran would pass
+         * for a fast one) */
         SSL *s, *c;
-        if (ossl_pair(o, &s, &c, NULL) != 0 || ossl_handshake(s, c) != 0 || ossl.SSL_get_verify_result(c) != OSSL_X509_V_OK) {
-            fprintf(stderr, "bench: tls: %s did not validate the chain: its row is left out\n", ossl_name);
+        long judged = ossl_stapled.judged;
+        if (ossl_pair(o, &s, &c, NULL) != 0 || ossl_handshake(s, c) != 0 || ossl.SSL_get_verify_result(c) != OSSL_X509_V_OK
+            || (config->staple && ossl_stapled.judged != judged + 1)) {
+            fprintf(stderr, "bench: tls: %s did not validate the chain%s: its row is left out\n", ossl_name,
+                    config->staple ? " or judge its staple" : "");
             o->server = o->client = NULL;
             return NULL;
         }

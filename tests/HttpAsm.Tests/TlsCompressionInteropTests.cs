@@ -16,11 +16,12 @@ namespace HttpAsm.Tests;
 public sealed class TlsCompressionInteropTests
 {
     /// <summary>OpenSSL 3.5.9's binary (HTTPASM_OPENSSL35), or the test skipped - failed with
-    /// HTTPASM_REQUIRE_OPENSSL35=1, so a run meant to cover the interop cannot pass without it.</summary>
+    /// HTTPASM_REQUIRE_OPENSSL35=1, so a run meant to cover the interop cannot pass without it.
+    /// Internal since 7c: <see cref="TlsStaplingInteropTests"/>' 3.5.9 rows take it the same way.</summary>
     /// <returns>Its path.</returns>
     /// <exception cref="Xunit.Sdk.SkipException">It is not built, and skipping is allowed.</exception>
     /// <exception cref="Xunit.Sdk.FailException">It is not built, and HTTPASM_REQUIRE_OPENSSL35=1.</exception>
-    private static string OpenSsl()
+    internal static string OpenSsl()
     {
         Platform.RequireLinuxX64();
         string? openssl = Environment.GetEnvironmentVariable("HTTPASM_OPENSSL35");

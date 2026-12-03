@@ -42,6 +42,8 @@ extern ha_tls_now                           ; tls/engine.asm
 ; The validation's room: tls/engine.inc's VS_* layout (client_init and server_init carve it, the
 ; first canonicalizes the reference into its frame with that layout). Its invariants:
     times -(VS_REFERENCE != VS_KIND + 1) db 0       ; (the hash runs over the kind, then the octets)
+    times -(VS_STAPLES != VS_LENGTH + 2) db 0       ; (7c) the spare octet after the length's word,
+    times -(VS_KIND != VS_STAPLES + 1) db 0         ; before the kind: outside the hash
     times -(VS_HASH < VS_REFERENCE + 256) db 0
     times -(VS_RESULT < VS_HASH + 32) db 0
     times -(VS_CERTS < VS_RESULT + httpasm_chain_result_size) db 0
@@ -101,8 +103,9 @@ section .text
 ; -----------------------------------------------------------------------------
 ; ha_tls_verify_room: rdi = n, the certificates a list may hold to be validated (1 to
 ;   HTTPASM_CHAIN_MAX: callers bound it) -> rax = the validation room's octets for it: VS_CERTS,
-;   the two arrays (16 n octets) and httpasm_chain_work(n), rounded up to 64 (the spans carved
-;   after it keep their alignment). Clobbers rax, rcx, rdx, rdi and the flags.
+;   the four arrays (32 n octets: the certificates' pointers and lengths, and - 7c - the stapled
+;   responses', at most one an entry) and httpasm_chain_work(n), rounded up to 64 (the spans
+;   carved after it keep their alignment). Clobbers rax, rcx, rdx, rdi and the flags.
 ; -----------------------------------------------------------------------------
 global ha_tls_verify_room:function hidden (ha_tls_verify_room.end - ha_tls_verify_room)
 align 16
@@ -110,7 +113,8 @@ ha_tls_verify_room:
     push    rdi                             ; (one push: rsp 16-aligned at the call)
     call    httpasm_chain_work              ; (n <= HTTPASM_CHAIN_MAX: a size, never SIZE_MAX)
     pop     rdx
-    shl     rdx, 4                          ; the arrays: a pointer and a length a certificate
+    shl     rdx, 5                          ; the arrays: a pointer and a length a certificate,
+                                            ; and a staple's pointer and length an entry (7c)
     lea     rax, [rax + rdx + VS_CERTS + 63]
     and     rax, -64
     ret
@@ -128,9 +132,10 @@ ha_tls_verify_room:
 ;   and - 6g - STRICT; DEPTH asks a field no configuration has), policies
 ;   httpasm_chain_verify would refuse (a length without them, a pointer without a length, or
 ;   anything but OBJECT IDENTIFIERs: ha_chain_policies), (7a) revocation flags other than
-;   HTTPASM_REVOCATION_END_ENTITY and _SOFT or without a CRL store, reserved6 set - or, without a
-;   trust store, any of those fields set (crls among them): they would do nothing, and a caller
-;   who set them meant the engine to validate. Clobbers the caller-saved registers; rbx kept.
+;   HTTPASM_REVOCATION_END_ENTITY and _SOFT, or beside neither a CRL store nor (7c)
+;   HTTPASM_TLS_STATUS_REQUEST, reserved6 set - or, without a trust store, any of those fields set
+;   (crls among them) or (7c) HTTPASM_TLS_STATUS_REQUEST: they would do nothing, and a caller who
+;   set them meant the engine to validate. Clobbers the caller-saved registers; rbx kept.
 ; -----------------------------------------------------------------------------
 global ha_tls_config_verify:function hidden (ha_tls_config_verify.end - ha_tls_config_verify)
 align 16
@@ -149,20 +154,25 @@ ha_tls_config_verify:
     or      rax, [rbx + httpasm_tls13_server_config.policies_length]
     or      rax, [rbx + httpasm_tls13_server_config.crls]
     jnz     .refused
+    ; (7c) asking for the peer's staples needs the validation that judges them
+    test    dword [rbx + httpasm_tls13_server_config.flags], HTTPASM_TLS_STATUS_REQUEST
+    jnz     .refused
     xor     eax, eax
     jmp     .out
 .store:
     cmp     qword [rbx + httpasm_tls13_server_config.time], 0
     je      .refused                        ; no clock to judge validity by
-    ; (7a) revocation: its flags HTTPASM_REVOCATION_* alone, and only beside a CRL store (flags
-    ; without one would judge nothing)
+    ; (7a) revocation: its flags HTTPASM_REVOCATION_* alone, and only beside what they govern - a
+    ; CRL store, or (7c) the peer's staples asked for (flags beside neither would judge nothing)
     mov     eax, [rbx + httpasm_tls13_server_config.revocation]
     test    eax, ~(HTTPASM_REVOCATION_END_ENTITY | HTTPASM_REVOCATION_SOFT)
     jnz     .refused
     test    eax, eax
     jz      .roles
     cmp     qword [rbx + httpasm_tls13_server_config.crls], 0
-    je      .refused
+    jne     .roles
+    test    dword [rbx + httpasm_tls13_server_config.flags], HTTPASM_TLS_STATUS_REQUEST
+    jz      .refused
 .roles:
     test    r12d, r12d
     jnz     .flags
@@ -342,10 +352,17 @@ ha_tls_verify_init:
 ;   certificate's read, whatever else is wrong with it (a chain that also has no path to an
 ;   anchor answered unknown_ca before); one whose first certificate does not read is
 ;   bad_certificate, as the path's MALFORMED was. Clobbers the caller-saved registers; rbx kept.
+;   (7c) Every entry's stapled response (status_request: TS_ASKED, ha_tls_peer_leaf's policy) is
+;   kept in the room's staples' arrays (VS_STAPLES of them, the leaf's first) and judged with the
+;   CRLs - evidence for whichever certificate its CertID names (7b's rules); the end entity's own
+;   staple (TS_PEER_LEAF) must be the response whose word its status took (the path result's
+;   ocsp: 0) - RFC 6066 8's "satisfactory" - or the handshake ends bad_certificate_status_response,
+;   as it does for an end entity left undetermined with its staple.
 ; Frame: the stack arguments of httpasm_chain_verify (work, work_size), httpasm_path_options,
 ;   (6g) the end entity read for its name, and (7a) the httpasm_revocation the options point at
-;   when the configuration has a CRL store (each path's certificates judged by it: a revoked one
-;   is certificate_revoked, one of undetermined status certificate_unknown unless soft).
+;   when the configuration has a CRL store - (7c) or asks for staples (HTTPASM_TLS_STATUS_REQUEST)
+;   - (each path's certificates judged by it: a revoked one is certificate_revoked, one of
+;   undetermined status certificate_unknown unless soft).
 ; -----------------------------------------------------------------------------
 VP_ARGS         equ 0                       ; [0] the work room, [8] its octets
 VP_OPTIONS      equ 16                      ; httpasm_path_options (48)
@@ -387,13 +404,19 @@ ha_tls_peer_validate:
     mov     eax, -HTTPASM_TLS_ALERT_CERTIFICATE_UNKNOWN
     cmp     r14, rbp
     ja      .out                            ; more certificates than this connection validates
-    ; the arrays: each CertificateEntry's cert_data (a uint24 length, the DER) and its
-    ; extensions passed over (a uint16 length) - the list was read whole when it came
-    ; (httpasm_tls13_certificate_read), so the walk stays inside it
+    ; the arrays: each CertificateEntry's cert_data (a uint24 length, the DER) and (7c) its
+    ; extensions walked for a stapled response (a status_request's CertificateStatus: its
+    ; OCSPResponse after the extension's header, status_type and uint24 length - xc_status
+    ; checked its shape, ha_tls_peer_leaf that we asked) - the list was read whole when it came
+    ; (httpasm_tls13_certificate_read: each block walked, no type twice), so the walk stays
+    ; inside it, and the staples, one an entry at most, fit their VS_MAX arrays (the bound above)
     mov     rsi, [rbx + httpasm_tls13_connection.peer]
     mov     r8d, [r13 + VS_MAX]
     lea     rdi, [r13 + VS_CERTS]           ; the pointers
     lea     r9, [rdi + r8 * 8]              ; the lengths
+    lea     r10, [r9 + r8 * 8]              ; (7c) the staples' pointers
+    lea     r11, [r10 + r8 * 8]             ; and their lengths
+    xor     r15d, r15d                      ; the staples kept (the leaf's first, when it has one)
     xor     ecx, ecx
 .entry:
     movzx   eax, byte [rsi]
@@ -407,10 +430,28 @@ ha_tls_peer_validate:
     lea     rsi, [rdx + rax]                ; past cert_data: the extensions' uint16 length
     movzx   eax, word [rsi]
     xchg    al, ah
-    lea     rsi, [rsi + rax + 2]
+    lea     rdx, [rsi + rax + 2]            ; the block's end
+    add     rsi, 2
+.extension:
+    cmp     rsi, rdx
+    jae     .entry_done
+    movzx   eax, word [rsi + 2]
+    xchg    al, ah                          ; the extension's data octets
+    cmp     word [rsi], 0x0500              ; status_request (5, big-endian)
+    jne     .extension_next
+    lea     r8, [rsi + 8]                   ; its OCSPResponse
+    mov     [r10 + r15 * 8], r8
+    lea     r8, [rax - 4]                   ; its octets: the data less status_type and length
+    mov     [r11 + r15 * 8], r8
+    inc     r15d
+.extension_next:
+    lea     rsi, [rsi + rax + 4]
+    jmp     .extension
+.entry_done:
     inc     ecx
     cmp     ecx, r14d
     jb      .entry
+    mov     [r13 + VS_STAPLES], r15b        ; (at most VS_MAX: 64)
     ; (6g) a server's chain: its end entity must name the server this client meant to reach -
     ; judged first, on the list's first certificate (TLS 1.3's end entity, the first of every
     ; path the search builds), before any path is searched or signature verified: OpenSSL's
@@ -482,33 +523,52 @@ ha_tls_peer_validate:
     mov     [rsp + VP_OPTIONS + httpasm_path_options.depth], rax    ; (depth and reserved0: no
                                                                     ; HTTPASM_PATH_DEPTH here)
     times -(httpasm_path_options.reserved0 != httpasm_path_options.depth + 4) db 0
-    ; (7a) revocation: with the configuration's CRL store, each path's certificates judged by it
-    ; under its flags (the block lives in this frame for the search's length)
+    ; (7a) revocation: with the configuration's CRL store - (7c) or with stapling asked
+    ; (HTTPASM_TLS_STATUS_REQUEST: the CRLs may then be none) - each path's certificates judged
+    ; under its flags, by the CRLs and the peer's stapled responses (the block lives in this
+    ; frame for the search's length)
     mov     [rsp + VP_OPTIONS + httpasm_path_options.revocation], rax
     mov     rcx, [r12 + httpasm_tls13_server_config.crls]
     test    rcx, rcx
+    jnz     .revocation
+    test    dword [r12 + httpasm_tls13_server_config.flags], HTTPASM_TLS_STATUS_REQUEST
     jz      .work
+.revocation:
     mov     [rsp + VP_REVOCATION + httpasm_revocation.crls], rcx
     mov     ecx, [r12 + httpasm_tls13_server_config.revocation]
     mov     [rsp + VP_REVOCATION + httpasm_revocation.flags], ecx
     mov     [rsp + VP_REVOCATION + httpasm_revocation.reserved0], eax
-    ; no OCSP responses (7b: the stapled one is 7c's) and the reserved qwords: the six qwords from
-    ; .ocsp to the block's end, zero (the assertion keeps the stores covering them exactly)
+    ; the OCSP fields and the reserved qwords: the six qwords from .ocsp to the block's end,
+    ; zero (the assertion keeps the stores covering them exactly) - then (7c) the staples the
+    ; walk kept, when there are any (a count of none leaves the arrays unnamed: 7b's rule)
     times -(httpasm_revocation.ocsp + 48 != httpasm_revocation_size) db 0
 %assign k 0
 %rep 6
     mov     [rsp + VP_REVOCATION + httpasm_revocation.ocsp + k], rax
 %assign k k + 8
 %endrep
+    movzx   ecx, byte [r13 + VS_STAPLES]
+    test    ecx, ecx
+    jz      .unstapled
+    mov     [rsp + VP_REVOCATION + httpasm_revocation.ocsp_count], rcx
+    mov     edx, [r13 + VS_MAX]
+    shl     rdx, 4
+    lea     rcx, [r13 + VS_CERTS + rdx]     ; the staples' pointers, after the certificates'
+    mov     [rsp + VP_REVOCATION + httpasm_revocation.ocsp], rcx    ; arrays
+    shr     rdx, 1                          ; (8 VS_MAX: one array's octets)
+    add     rcx, rdx                        ; their lengths
+    mov     [rsp + VP_REVOCATION + httpasm_revocation.ocsp_lengths], rcx
+.unstapled:
     lea     rcx, [rsp + VP_REVOCATION]
     mov     [rsp + VP_OPTIONS + httpasm_path_options.revocation], rcx
 .work:
-    ; the work room after the arrays, httpasm_chain_work(VS_MAX) octets
+    ; the work room after the arrays (the certificates' and, 7c, the staples': 32 octets an
+    ; entry), httpasm_chain_work(VS_MAX) octets
     mov     edi, [r13 + VS_MAX]
     call    httpasm_chain_work
     mov     [rsp + VP_ARGS + 8], rax
     mov     eax, [r13 + VS_MAX]
-    shl     rax, 4
+    shl     rax, 5
     lea     r15, [r13 + VS_CERTS + rax]
     mov     [rsp + VP_ARGS], r15
     ; httpasm_chain_verify(result, store, certificates, lengths, count, options, work, size)
@@ -525,13 +585,26 @@ ha_tls_peer_validate:
     cmp     eax, -1
     jne     .internal                       ; (-2: never - the room and the arguments are this
                                             ; file's own, the policies judged at init)
-    ; no valid path: the alert for its reason
+    ; no valid path: the alert for its reason - (7c) the end entity's status undetermined where
+    ; its entry stapled a response means that response was not satisfactory (RFC 6066 8: abort
+    ; with bad_certificate_status_response); a CA's undetermined status - stapled or not - or
+    ; an unstapled end entity's is the table's certificate_unknown (6066's alert concerns the
+    ; response the server sends for its own certificate)
     mov     eax, [r13 + VS_RESULT + httpasm_chain_result.path + httpasm_path_result.error]
     cmp     eax, HTTPASM_PATH_ERROR_REVOCATION_UNKNOWN
     ja      .internal                       ; (an error this table does not know: never)
+    jb      .alert
+    test    byte [rbx + httpasm_tls13_connection.staple], TS_PEER_LEAF
+    jz      .alert
+    cmp     dword [r13 + VS_RESULT + httpasm_chain_result.path + httpasm_path_result.index], 0
+    je      .unsatisfactory                 ; (index 0: the received list's end entity)
+.alert:
     lea     rcx, [vp_alerts]
     movzx   eax, byte [rcx + rax]
     neg     eax
+    jmp     .out
+.unsatisfactory:
+    mov     eax, -HTTPASM_TLS_ALERT_BAD_CERTIFICATE_STATUS_RESPONSE
     jmp     .out
 .valid:
     ; the end entity's key must be one that may sign (RFC 9846 4.5.1.2: "the digitalSignature
@@ -549,6 +622,21 @@ ha_tls_peer_validate:
     jz      .out
     ; (a client's name was judged before the search: .named)
 .verified:
+    ; (7c) the peer's leaf stapled a response (TS_PEER_LEAF: the staples' first): RFC 6066 8's
+    ; "satisfactory" - it must be the response whose word the end entity's status took (the
+    ; path result's ocsp, 0); one that does not read, is not authentic or current, speaks of
+    ; another certificate, says unknown (-1), or is outranked by another entry's (1 on) is
+    ; bad_certificate_status_response, whatever the CRLs said. An end entity whose status was
+    ; not asked (-2: exempt - RFC 9608 4 - or the anchor's own certificate) leaves its staple
+    ; nobody's question.
+    test    byte [rbx + httpasm_tls13_connection.staple], TS_PEER_LEAF
+    jz      .satisfied
+    mov     eax, [r13 + VS_RESULT + httpasm_chain_result.path + httpasm_path_result.ocsp]
+    test    eax, eax
+    jz      .satisfied                      ; its word taken
+    cmp     eax, -2
+    jne     .unsatisfactory                 ; judged, and not by it
+.satisfied:
     mov     byte [rbx + httpasm_tls13_connection.verified], 1
     xor     eax, eax
     jmp     .out

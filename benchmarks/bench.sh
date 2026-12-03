@@ -194,6 +194,14 @@ on_linux "b=$build; r='$repo'; t=\$r/tests/.tools; lib=\$r/src/HttpAsm/bin/$conf
     openssl verify -CAfile \$k/root.crt -untrusted \$k/ca.crt -purpose sslserver \$k/leaf.crt >/dev/null &&
     touch \$k/chain.done || exit 1
   fi
+  # (M3 step 7c) the stapled handshake's response: the CA's good OCSP answer about the leaf (a
+  # SHA-256 CertID, the responder by its key hash, no nonce, no certificates), made afresh every
+  # run - current for a day from now, as both clients judge it by the real clock. (The serial is
+  # hex digits alone: unquoted, as on_linux's string takes no double quotes.)
+  printf 'V\t351231235959Z\t\t%s\tunknown\t/CN=localhost\n' \$(openssl x509 -in \$k/leaf.crt -noout -serial | cut -d= -f2) > \$k/ocsp.index &&
+  openssl ocsp -sha256 -issuer \$k/ca.crt -cert \$k/leaf.crt -no_nonce -reqout \$k/ocsp.req >/dev/null 2>&1 &&
+  openssl ocsp -index \$k/ocsp.index -rsigner \$k/ca.crt -rkey \$k/ca.key -CA \$k/ca.crt -reqin \$k/ocsp.req \
+    -respout \$k/staple.der -ndays 1 -resp_no_certs -resp_key_id >/dev/null 2>&1 || exit 1
   export BENCH_TLS_DIR=\$k
   # the rivals' PKCS #12 cases read the committed fixtures (M3 step 5)
   export BENCH_PKCS12_DIR=\$r/tests/HttpAsm.Tests/data/pkcs12

@@ -352,7 +352,7 @@ internal static class Pki
                     set.Add(new AsnReader(element, AsnEncodingRules.DER).ReadObjectIdentifier());
                 }
 
-                return new Verdict(status, result.Error, result.Index, [.. set], (result.Flags & 1) != 0, result.Reason);
+                return new Verdict(status, result.Error, result.Index, [.. set], (result.Flags & 1) != 0, result.Reason, result.Ocsp);
             }
         }
         finally
@@ -497,7 +497,7 @@ internal static class Pki
                 }
 
                 return new Built(status, result.Path.Error, result.Path.Index, order, anchorIndex, (int)result.Validations,
-                    [.. set], (result.Path.Flags & 1) != 0, result.Path.Reason);
+                    [.. set], (result.Path.Flags & 1) != 0, result.Path.Reason, result.Path.Ocsp);
             }
         }
         finally
@@ -640,12 +640,14 @@ internal sealed record Cert(byte[] Der, ECDsa Key, X500DistinguishedName Name) :
 /// <param name="Policies">The user-constrained policy set's OIDs, dotted.</param>
 /// <param name="AnyPolicy">Whether the set is every policy (HTTPASM_PATH_ANY_POLICY).</param>
 /// <param name="Reason">(M3 7a) result.reason: REVOKED's CRLReason, REVOCATION_UNKNOWN's WHY_*, else 0.</param>
-internal sealed record Verdict(int Status, int Error, int Index, string[] Policies, bool AnyPolicy, uint Reason = 0)
+/// <param name="Ocsp">(M3 7c) result.ocsp: the index of the OCSP response whose word the end entity's status took, -1
+/// for none (the default: a verdict written by hand for a validation without responses).</param>
+internal sealed record Verdict(int Status, int Error, int Index, string[] Policies, bool AnyPolicy, uint Reason = 0, int Ocsp = -1)
 {
     /// <summary>A short form for assertion messages.</summary>
-    /// <returns>The status, error, index and reason, and the set.</returns>
+    /// <returns>The status, error, index, reason and response taken, and the set.</returns>
     public override string ToString() =>
-        $"status {Status}, error {Error}, index {Index}, reason {Reason}, policies [{string.Join(", ", Policies)}]{(AnyPolicy ? " + any" : "")}";
+        $"status {Status}, error {Error}, index {Index}, reason {Reason}, ocsp {Ocsp}, policies [{string.Join(", ", Policies)}]{(AnyPolicy ? " + any" : "")}";
 }
 
 /// <summary>A path building's answer (httpasm_chain_verify), as plain values.</summary>
@@ -659,8 +661,10 @@ internal sealed record Verdict(int Status, int Error, int Index, string[] Polici
 /// <param name="Policies">On 0: the user-constrained policy set's OIDs, dotted.</param>
 /// <param name="AnyPolicy">Whether the set is every policy (HTTPASM_PATH_ANY_POLICY).</param>
 /// <param name="Reason">(M3 7a) result.path.reason: REVOKED's CRLReason, REVOCATION_UNKNOWN's WHY_*, else 0.</param>
+/// <param name="Ocsp">(M3 7c) result.path.ocsp: the valid path's end entity's deciding OCSP response, -1 for none (and
+/// for a chain without a valid path).</param>
 internal sealed record Built(int Status, int Error, int Index, int[] Order, int Anchor, int Validations, string[] Policies, bool AnyPolicy,
-    uint Reason = 0)
+    uint Reason = 0, int Ocsp = -1)
 {
     /// <summary>The path, as the received indices from the end entity up (status 0): what most checks compare.</summary>
     /// <value>"0 2 1", say; empty when no path was found.</value>

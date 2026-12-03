@@ -440,9 +440,11 @@ public sealed unsafe class OcspTests
         }
     }
 
-    /// <summary>A nonce's extnValue of another shape, a nonce twice, and a critical nonce (understood: read).</summary>
+    /// <summary>A nonce's extnValue of another shape, a nonce twice, and a critical nonce (understood: read). The raw
+    /// octets case is the ambiguity RFC 6066 8 settles (7c): the nonce is a DER OCTET STRING inside the extnValue's
+    /// OCTET STRING, so a nonce written bare, as some RFC 2560 implementations wrote it, is no nonce.</summary>
     [Fact]
-    [Requirement("RFC9654-2.1-1")]
+    [Requirement("RFC9654-2.1-1", "RFC6066-8-p9")]
     public void RefusesANonceOfAnotherShape()
     {
         Platform.RequireLinuxX64();
@@ -1043,6 +1045,8 @@ public sealed unsafe class OcspTests
     [InlineData("SHA1", 1u, 0)]
     [InlineData("SHA1", 1u, 32)]
     [Requirement("RFC9919-3.1.1-3", "RFC9919-3.1.1-4", "RFC9919-3.1.1-5", "RFC9919-3.1.1-6", "RFC9919-3.1.1-7#1",
+        // RFC 6066 8's nonce encoding (7c): the expected octets wrap the nonce's OCTET STRING in the extnValue's
+        "RFC6066-8-p9",
         "RFC9919-3.1.1-7#2", "RFC9919-3.1.2-1#1", "RFC9919-3.1.2-2#2", "RFC9654-2.1-2", "RFC6960-4.1.1-p2",
         "RFC6960-4.1.1-p3#1", "RFC6960-4.1.1-p5", "RFC6960-B.1-p7", "RFC6960-B.1-p8#1", "RFC6960-B.1-p10",
         // the choices the request makes, proven by its octets: no acceptable-responses or preferred-algorithms

@@ -137,6 +137,7 @@ extern ha_tls_ech_confirm
 extern ha_tls_compress_offer                ; (4g: tls/compression.asm)
 extern ha_tls_compress_listed
 extern ha_tls_compress_choose
+extern ha_tls_config_variant                ; (7c: tls/config.asm - the variants' places)
 extern ha_tls_compress_take
 extern ha_tls_verify_room                   ; (6f: tls/verify.asm)
 extern ha_tls_verify_reference
@@ -566,6 +567,12 @@ httpasm_tls13_client_init:
     or      eax, TF_DC_ASKED                ; (4f3: our hellos offer delegated_credential)
 .role:
     mov     [rbx + httpasm_tls13_connection.flags], eax
+    ; (7c) our hellos ask for the server's staples (status_request): TS_ASKED for the connection's
+    ; life - a CertificateEntry may then carry one (the byte zeroed above otherwise)
+    test    dword [r12 + httpasm_tls13_client_config.flags], HTTPASM_TLS_STATUS_REQUEST
+    jz      .staples_unasked
+    mov     byte [rbx + httpasm_tls13_connection.staple], TS_ASKED
+.staples_unasked:
     ; the server_name (4f), kept for the hellos (a second repeats it) and the caller, with its hash
     mov     rsi, [rsp + CI_OPTIONS]
     test    rsi, rsi
@@ -1036,6 +1043,11 @@ ha_tls_client_hello:
     jz      .no_offer_room
     add     r13, TE_DC_OFFER_LENGTH
 .no_offer_room:
+    ; 7c: status_request when we ask for the server's staples
+    test    byte [rbx + httpasm_tls13_connection.staple], TS_ASKED
+    jz      .no_status_room
+    add     r13, TE_STATUS_OFFER_LENGTH
+.no_status_room:
     ; 4g: compress_certificate (ha_tls_compress_offer) when we take a compressed Certificate: its
     ; header, the list's length octet, two octets an algorithm (no POPCNT: the baseline tier has none)
     mov     eax, [r12 + httpasm_tls13_client_config.compression]
@@ -1317,10 +1329,21 @@ ha_tls_client_hello:
     ; delegated_credential (RFC 9345 4.1.1-1; 4f3) when we take a server's credential: the
     ; schemes we take one's CertificateVerify under (ha_tls_dc_offer)
     test    dword [rbx + httpasm_tls13_connection.flags], TF_DC_ASKED
-    jz      .post_auth
+    jz      .status_offer
     lea     rsi, [rel ha_tls_dc_offer]
     mov     ecx, TE_DC_OFFER_LENGTH
     rep     movsb
+.status_offer:
+    ; status_request (RFC 6066 8; 7c) when we judge a server's staples: a CertificateStatusRequest
+    ; naming ocsp, with no responder named (the server's own, by prior arrangement: RFC 6066 8's
+    ; zero-length list) and no request_extensions (no nonce: a stapled response is fetched before
+    ; our hello, so it could carry none of ours - RFC 9919 5's client ignores one it did not ask for)
+    test    byte [rbx + httpasm_tls13_connection.staple], TS_ASKED
+    jz      .post_auth
+    mov     dword [rdi], 0x05000500         ; 00 05 00 05: status_request, 5 octets of data
+    mov     dword [rdi + 4], 0x00000001     ; 01 00 00 00: ocsp, responder_id_list<0>, request_
+    mov     byte [rdi + 8], 0               ; 00             extensions<0>
+    add     rdi, TE_STATUS_OFFER_LENGTH
 .post_auth:
     ; post_handshake_auth (4.3.6), empty, when we answer post-handshake requests
     test    dword [rbx + httpasm_tls13_connection.flags], TF_POST_AUTH
@@ -2121,6 +2144,7 @@ ha_tls_client_message:
     jne     .illegal                        ; the handshake's is empty (4.4.2-4.2.1#2)
     call    .choose_scheme
     call    .choose_credential              ; (4f3)
+    call    .choose_staple                  ; (7c)
     call    .compress_peer                  ; (4g)
     or      dword [rbx + httpasm_tls13_connection.flags], TF_ASKED
     call    .add
@@ -2413,6 +2437,7 @@ ha_tls_client_message:
     jnz     .ignored
     call    .choose_scheme
     call    .choose_credential              ; (4f3)
+    call    .choose_staple                  ; (7c)
     call    .compress_peer                  ; (4g: an empty context's answer may go compressed)
     ; the exchange's transcript (4.4): ClientHello .. our Finished, kept aside, + the request
     lea     rdi, [rbx + httpasm_tls13_connection.auth_base]
@@ -2844,6 +2869,37 @@ ha_tls_client_message:
     add     rsp, 8
     ret
 
+; .choose_staple: (7c, RFC 9846 4.5.1.1-3) for the CertificateRequest at CL_BLOCK: our stapled twin
+; when the request carries status_request (xc_status: empty) and our configuration made one (our
+; chain's responses given at init) - TS_OWN set; otherwise TS_OWN clear (the client "opts to send":
+; never unasked). Each request chooses anew. A leaf: clobbers rax.
+.choose_staple:
+    and     byte [rbx + httpasm_tls13_connection.staple], ~TS_OWN
+    bt      qword [rbp + CL_BLOCK_PRESENT], HTTPASM_TLS_EXT_STATUS_REQUEST
+    jnc     .staple_done
+    mov     rax, [rbx + httpasm_tls13_connection.config]
+    cmp     qword [rax + httpasm_tls13_client_config.stapled], 0
+    je      .staple_done                    ; asked, and nothing of ours to staple
+    or      byte [rbx + httpasm_tls13_connection.staple], TS_OWN
+.staple_done:
+    ret
+
+; .own_variant: (4f3, 7c) rbx = the connection -> rax = our Certificate message's offset from the
+; configuration's .certificate and rdx = its octets - variant TF_OWN_DC + 2 TS_OWN
+; (ha_tls_config_variant: the plain message, the credential's, or their stapled twins; each flag
+; set only for what init made) - and rdi = the configuration. A leaf (a tail call into the
+; helper): clobbers rax, rcx, rdx, rdi, r8, r9.
+.own_variant:
+    xor     eax, eax
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_OWN_DC
+    setnz   al
+    test    byte [rbx + httpasm_tls13_connection.staple], TS_OWN
+    jz      .own_variant_known
+    add     eax, 2
+.own_variant_known:
+    mov     rdi, [rbx + httpasm_tls13_connection.config]
+    jmp     ha_tls_config_variant           ; (its ret returns to our caller)
+
 ; .compress_peer: (4g) the CertificateRequest at CL_BLOCK: the algorithms its compress_certificate
 ; lists that we know into .peer_compress (0 without the extension: our answer then goes as it
 ; is). Called from the body; ha_tls_compress_listed is a leaf (no alignment needed). Clobbers
@@ -2949,13 +3005,10 @@ ha_tls_client_message:
 .plain_answer:
     ; the configuration's message: header, its empty context's octet, then its certificate_list
     ; (from octet 5); ours carries the request's context instead - (4f3) with TF_OWN_DC the
-    ; second message, our leaf's entry carrying our credential
-    mov     rax, [rbx + httpasm_tls13_connection.config]
-    mov     rcx, [rax + httpasm_tls13_client_config.certificate_length]
-    test    dword [rbx + httpasm_tls13_connection.flags], TF_OWN_DC
-    jz      .own_length
-    add     rcx, [rax + httpasm_tls13_client_config.dc_length]
-    add     rcx, 4
+    ; second message, our leaf's entry carrying our credential; (7c) with TS_OWN their stapled
+    ; twin (.own_variant)
+    call    .own_variant                    ; -> rdx = its octets
+    mov     rcx, rdx
 .own_length:
     lea     rax, [rcx + r15 - 4]            ; the body's octets with the context
     bswap   eax
@@ -2975,14 +3028,9 @@ ha_tls_client_message:
     test    eax, eax
     jnz     .authenticated
 .our_list:
-    mov     rax, [rbx + httpasm_tls13_connection.config]
-    mov     rsi, [rax + httpasm_tls13_client_config.certificate]
-    mov     rdx, [rax + httpasm_tls13_client_config.certificate_length]
-    test    dword [rbx + httpasm_tls13_connection.flags], TF_OWN_DC
-    jz      .plain_list
-    add     rsi, rdx                        ; (4f3: the credential's message, after the first)
-    add     rdx, [rax + httpasm_tls13_client_config.dc_length]
-    add     rdx, 4
+    call    .own_variant                    ; -> rax = its offset, rdx = its octets, rdi = the
+    mov     rsi, [rdi + httpasm_tls13_client_config.certificate]    ; configuration
+    add     rsi, rax                        ; (4f3, 7c: the variant's message)
 .plain_list:
     add     rsi, 5
     sub     rdx, 5

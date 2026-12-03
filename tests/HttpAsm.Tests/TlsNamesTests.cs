@@ -649,7 +649,8 @@ public sealed unsafe class TlsNamesTests
     /// The protocol lists both configurations refuse (-1): no list but a length, a list but no
     /// length, under 2 octets, an empty name anywhere, a name running past the list, more than
     /// 65,535 octets; a client's list so long its ClientHello would not fit one record. Reserved
-    /// fields set are refused too (a later library's settings this one would not honor).
+    /// fields set are refused too (a later library's settings this one would not honor), and (7c)
+    /// staples without their lengths (the half of a setting) - init never reads the pointer then.
     /// </summary>
     [Fact]
     [Requirement("RFC7301-3.1-p6#1")]
@@ -704,7 +705,7 @@ public sealed unsafe class TlsNamesTests
 
         foreach ((string what, ConfigSetter edit) in new (string, ConfigSetter)[]
         {
-            ("reserved4", c => c->Reserved4 = 1UL << 63),
+            ("(7c) staples without their lengths", c => c->Ocsp = (byte**)8),
             ("ech_keys without a count", c => c->EchKeys = (TlsEchKey*)8),
         })
         {

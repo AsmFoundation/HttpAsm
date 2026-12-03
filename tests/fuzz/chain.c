@@ -27,6 +27,8 @@
  *     cut there) or under DEPTH (a path past it), index -1 - the count itself is 1 to
  *     HTTPASM_CHAIN_MAX; an index from -1 to the count; no anchor, no order, no length; at most
  *     HTTPASM_CHAIN_SIGNATURES validations;
+ *   - (7c) either way the path result's ocsp -2: no revocation is asked here, so no end entity's
+ *     status is judged;
  *   - every tier's answer the same (status, error, index, validations, the path and its anchor);
  *   - the list's order irrelevant to whether a path exists: with the certificates after the
  *     first reversed, a search that found a path finds one (or stops at a bound: WORK), and one
@@ -126,6 +128,8 @@ static int search(answer *a, const httpasm_trust_store *store, const uint8_t *co
     int status = httpasm_chain_verify(&result, store, list, sizes, count, options, work, room);
     FUZZ_CHECK(status == 0 || status == -1, "answer %d", status);
     FUZZ_CHECK(result.validations <= HTTPASM_CHAIN_SIGNATURES, "%u validations", result.validations);
+    /* (7c) no revocation asked here: the end entity's word is never judged, path or none */
+    FUZZ_CHECK(result.path.ocsp == -2, "ocsp %d without revocation", result.path.ocsp);
     memset(a, 0, sizeof *a);
     a->status = status;
     a->error = result.path.error;

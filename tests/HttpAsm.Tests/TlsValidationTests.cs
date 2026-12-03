@@ -377,7 +377,7 @@ public sealed unsafe class TlsValidationTests
     /// takes (httpasm_path_options' four and M3 6g's STRICT: DEPTH, 32, asks a field no
     /// configuration has, and 64 is no flag); policies that are not OBJECT IDENTIFIERs, a pointer
     /// without octets, octets without a pointer; and any of those fields without a store.
-    /// Accepted, the memory grows by the room exactly - 360 + 16 n + httpasm_chain_work(n)
+    /// Accepted, the memory grows by the room exactly - 360 + 32 n + httpasm_chain_work(n)
     /// rounded to 64, for n the bound (16 by default, 1, 64) - every flag it takes together is
     /// taken, and a server with _POST alone takes a store.
     /// </summary>
@@ -1016,8 +1016,9 @@ public sealed unsafe class TlsValidationTests
 
     /// <summary>The validation room's octets for a bound (tls/verify.asm's ha_tls_verify_room).</summary>
     /// <param name="n">The bound.</param>
-    /// <returns>360 + 16 n + httpasm_chain_work(n), rounded up to 64.</returns>
-    private static ulong Room(int n) => (360 + (16 * (ulong)n) + Native.ChainWork((nuint)n) + 63) & ~63ul;
+    /// <returns>360 + 32 n + httpasm_chain_work(n), rounded up to 64: the certificates' pointers and lengths and
+    /// (M3 7c) the stapled responses', 16 octets each an entry.</returns>
+    private static ulong Room(int n) => (360 + (32 * (ulong)n) + Native.ChainWork((nuint)n) + 63) & ~63ul;
 }
 
 /// <summary>
@@ -1174,10 +1175,12 @@ internal sealed unsafe class ValidationPki
     /// <param name="noOptions">Gives client_init NULL options.</param>
     /// <param name="flags">The configuration's flags (<see cref="TlsEngine.ClientEch"/> with <paramref name="echConfigs"/>).</param>
     /// <param name="echConfigs">The options' ECHConfigList, or null.</param>
+    /// <param name="certificateExtra">(M3 7c) The init buffer's octets past our Certificate message's: our stapled
+    /// twin's (<see cref="TlsStaplingTests"/>); too few and init refuses the configuration (-3).</param>
     /// <returns>The client.</returns>
     public TlsClientHarness Client(NativeTrust? trust, TlsClock clock, string? serverName, string? identity = null, uint chainMax = 0,
         Cert? key = null, byte[][]? chain = null, byte[]? session = null, ClientConfigSetter? configureMore = null, ClientOptionsSetter? edit = null,
-        ClientConfigSetter? beforeStart = null, bool noOptions = false, uint flags = 0, byte[]? echConfigs = null)
+        ClientConfigSetter? beforeStart = null, bool noOptions = false, uint flags = 0, byte[]? echConfigs = null, int certificateExtra = 0)
     {
         using NativeOctets? reference = identity is null ? null : new NativeOctets(Encoding.UTF8.GetBytes(identity));
         ClientOptionsSetter? options = null;
@@ -1196,7 +1199,7 @@ internal sealed unsafe class ValidationPki
         }
 
         return new TlsClientHarness(key?.Key.ExportPkcs8PrivateKey(), chain, serverName: noOptions ? null : serverName, optionsSetter: options,
-            session: session, beforeStart: beforeStart, flags: flags, echConfigs: echConfigs, configure: c =>
+            session: session, beforeStart: beforeStart, flags: flags, echConfigs: echConfigs, certificateExtra: certificateExtra, configure: c =>
             {
                 c->Time = &TlsClock.Read;
                 c->TimeContext = clock.Cell;

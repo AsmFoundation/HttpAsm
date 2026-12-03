@@ -85,7 +85,16 @@ struc ha_rv
                                     ;   the CRLs are searched for a listing alone (a permanent
                                     ;   revocation an authentic CRL states still revokes), their
                                     ;   coverage not needed
-    .reserved_rv:   resd 1
+    .ocsp_word:     resd 1          ; (7c) out: 1 + the index in .ocsp of the response whose word
+                                    ;   the status took - an authentic revocation, or the newest
+                                    ;   current authentic hold or good -, 0 when none did (no
+                                    ;   response named it, the newest said unknown and the CRLs
+                                    ;   decided, or a CRL's listing overruled a good), all ones
+                                    ;   when it is exempt (RFC 9608 4: not judged): path.asm's
+                                    ;   httpasm_path_result.ocsp for the end entity (that minus
+                                    ;   1: -2 for the exempt), how an engine knows a stapled
+                                    ;   response was the one that answered (RFC 6066 8's
+                                    ;   "satisfactory")
 endstruc
 
 ; The context's "in" fields run from its start to .status: a nested check (a delegated OCSP
