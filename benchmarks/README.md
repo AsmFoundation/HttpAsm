@@ -58,7 +58,15 @@ round, in one process pinned to one CPU, in a new random order each round. Four 
   (a CA's certs-only ".p7c", what an AIA's caIssuers may hold - built by the runner around the
   revocation fixtures' CA and root, as `openssl crl2pkcs7 -nocrl` writes one - read into its
   certificates, each read whole as DER and pointed at: OpenSSL's `d2i_PKCS7`, every certificate
-  decoded into an `X509` it allocates, then `PKCS7_free`).
+  decoded into an `X509` it allocates, then `PKCS7_free`); and the online verification
+  (`chain_verify_online`, the second part's second half): `tests/native/online_pki.h`'s Ed25519 PKI
+  (a root, a CA and a leaf whose authority information access and distribution points name a server
+  thread of the runner on loopback), verified once a first verification filled the object's cache -
+  its two CRLs cached (an object made with NO_OCSP: one search, the cache's store its more_crls) and
+  its two OCSP responses cached (NO_CRLS: a response joins a search once its certificate's status is
+  the verdict - a search a certificate and a last one) - beside `chain_verify` with the same CRLs or
+  responses given, the baseline, and for the CRL rows OpenSSL's `X509_verify_cert` with both CRLs in
+  its store; each batch checks the objects fetched nothing (a fetch would time the network).
 - **`tls`** (M2 step 6g): whole TLS 1.3 handshakes (X25519 or X25519MLKEM768 with an ECDSA
   P-256 key, X25519 with RSA-2048, a resumption, and since M3 step 6f a P-256 leaf sent with
   its CA under a P-384 root, as received and validated by both clients for its name - since 7c
@@ -261,6 +269,31 @@ LIB_B=/path/to/before ROUNDS=5 benchmarks/tls.sh 10   # the A/B: the tree agains
 ```
 
 ## Results
+
+**2026-12-03: the online verification (M3 step 7d, the second part's second half).**
+`rivals/chain_verify` and `rivals/chain_verify_online` over `tests/native/online_pki.h`'s Ed25519 PKI
+(new rows): [leaf, CA] with every certificate's status judged hard - by its two CRLs or its two OCSP
+responses given (`httpasm_chain_verify`, a store or a stapled list of the caller's), or by the same
+CRLs or responses in an online object's cache, which a first verification filled
+(`httpasm_chain_verify_online`; each batch checks nothing was fetched). OpenSSL beside the CRL rows:
+`X509_verify_cert` with both CRLs in its store (CRL_CHECK_ALL), the leaf and the CA decoded each call.
+41 rounds; the 3.5.9 rows a run of their own (ours within 1% of the 3.0.13 run's).
+
+| Case | ours (best) | v1 | OpenSSL 3.5.9 | OpenSSL 3.0.13 | paired |
+|---|---:|---:|---:|---:|---|
+| chain_verify: the online PKI's chain, its two CRLs given | 181 us | 196 us | 609 us | 802 us | 3.4x 3.5.9, 4.4x 3.0.13 |
+| chain_verify_online: its two CRLs in the cache (NO_OCSP) | 181 us | 197 us | 610 us | 802 us | 3.4x, 4.4x |
+| chain_verify: its two OCSP responses given | 184 us | 201 us | - | - | - |
+| chain_verify_online: its two OCSP responses in the cache (NO_CRLS) | 374 us | 409 us | - | - | 0.49x the given |
+
+CRLs in the cache cost what CRLs given do (181.4 us against 181.0: the read lock, the state, the list
+copied - under half a microsecond on a search of four Ed25519 verifications). Responses in the cache
+cost twice the pair given: a response joins a search only once its certificate's status is the
+verdict, so the search runs three times (the CA's status, the leaf's, the last) - what the next
+change takes on. `bench.sh ab 25018ab4` (main before this step: three processes, a verdict only when
+all three give it) on `rivals/path_validate/*`, `rivals/chain_verify/*` and `tls/handshake/*chain*`:
+no difference at the best tier or at v1 on any row (0.996x to 1.008x across the processes) - the
+outer library's new code moved nothing under them.
 
 **2026-12-03: certs-only CMS, two CRL stores, the kept path (M3 step 7d, the second part's first
 half).** `rivals/pkcs7_certificates` (new): a CA's certs-only ".p7c" - built by the runner around

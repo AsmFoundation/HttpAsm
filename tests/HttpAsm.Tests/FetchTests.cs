@@ -263,7 +263,7 @@ public sealed unsafe class FetchTests
         Assert.Equal((uint)Unsafe.SizeOf<FetchOptions>(), Native.StructSize(73));
         Assert.Equal(32u, Native.StructSize(74));
         Assert.Equal((uint)Unsafe.SizeOf<FetchResult>(), Native.StructSize(74));
-        Assert.Equal(0u, Native.StructSize(75));
+        // (the table's end, 0 past its last id, is OnlineTests' to check since 7d's online structs, 75 and 76)
     }
 
     // ---- a GET and its target -----------------------------------------------------------------------------------

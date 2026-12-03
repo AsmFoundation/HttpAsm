@@ -34,7 +34,12 @@
  * growing under httpasm_client_limit's bound and deadline: its polls), one of an empty path with a
  * query too long for the fetch's frame (its target on the heap), one through getaddrinfo
  * ("localhost": the resolver's own allocations and system calls), and an OCSP request as GET and
- * as POST.
+ * as POST. And the online verification (7d's second part), against the same server serving
+ * online_pki.h's PKI: an object whose verification asks both responders (each response kept),
+ * answers again from its cache, and fetches the CA from caIssuers; and one with NO_OCSP whose
+ * verification fetches both CRLs into the cache's store (its room allocated, the second CRL added
+ * in place) - every allocation behind them failed in turn: the object's, a fetched body's, the
+ * entries' array's growth, the store's room.
  *
  *   1. Allocation failures. This program defines malloc, calloc and realloc (they interpose on
  *      the C library's for the whole process, libhttpasm.so included) and counts the calls; the
@@ -105,6 +110,7 @@
 #include <unistd.h>
 
 #include "httpasm.h"
+#include "online_pki.h"
 #include "revocation.h"
 
 /* ---- 1. The allocator: glibc's own entry points, with a countdown. */
@@ -134,10 +140,11 @@ static long main_fail_at = -1;
 static _Atomic long other_allocations;
 
 /* STEPS: the scenario steps the site tables have room for (step 0 is before the first; a step
- * past the last would share its row, and its sites would be named alike). The scenario takes 20:
+ * past the last would share its row, and its sites would be named alike). The scenario takes 21:
  * its server's create and start, its ten raw connections, the client's, the fetches (M3 step
- * 7d), its stop and destroy; the HTTPS server's create and start, its client, its HTTP/2 and its
- * cleartext connections, its stop and destroy; the trust and CRL stores' loads. */
+ * 7d), the online verification (7d's second part), its stop and destroy; the HTTPS server's
+ * create and start, its client, its HTTP/2 and its cleartext connections, its stop and destroy;
+ * the trust and CRL stores' loads. */
 #define STEPS 24
 
 /* step: the scenario's step, moved on by its own thread alone (step_enter) and only once the
@@ -424,17 +431,25 @@ static int target_is(const httpasm_request *r, const char *path)
  * connection's 16 KiB output (HTTP/1.1), and past one HTTP/2 frame (CONTINUATION follows). */
 static uint8_t large_value[64000];
 
+/* The online verification's PKI (online_pki.h), made for the cleartext server's port once it
+ * listens (cleartext_steps), served by handler; 0 before. Static: making it allocates nothing. */
+static on_pki online_pki;
+
 /* handler: "/echo" answers the body it got, "/big" big_body, "/large-head" "ok" under a 64 KB
  * field, "/defer" and "/defer-big" defer and answer from a thread of their own, small or
  * big_body (inline when no thread can be made: under injection pthread_create fails, and a
- * deferred exchange nobody answers would hold its connection until the stop); anything else
- * "ok". */
+ * deferred exchange nobody answers would hold its connection until the stop); the online PKI's
+ * routes (online_pki.h: its certificates, CRLs and responses); anything else "ok". */
 static void handler(void *context, httpasm_exchange *exchange)
 {
     (void)context;
     const httpasm_request *r = httpasm_exchange_request(exchange);
     void *(*later)(void *) = target_is(r, "/defer") ? answer_later : target_is(r, "/defer-big") ? answer_big_later : NULL;
-    if (target_is(r, "/echo")) {
+    size_t online_length = 0;
+    const uint8_t *online_body = online_pki.port != 0 ? on_pki_route(&online_pki, r->target, r->target_length, &online_length) : NULL;
+    if (online_body != NULL) {
+        httpasm_exchange_respond(exchange, 200, NULL, 0, online_body, online_length);
+    } else if (target_is(r, "/echo")) {
         size_t length = 0;
         const uint8_t *body = httpasm_exchange_body(exchange, &length);
         httpasm_exchange_respond(exchange, 200, NULL, 0, body, length);
@@ -832,6 +847,62 @@ static int fetch_steps(uint16_t port)
     return 0;
 }
 
+/* online_steps: the online verification (this file's header) against the cleartext server, whose
+ * handler serves online_pki: an object asking the responders - [leaf, CA] judged hard, then again
+ * from its cache, then [leaf] alone with no revocation (the CA fetched from caIssuers) - and one
+ * with NO_OCSP fetching both CRLs. The rooms are static (an allocation failed in the scenario must
+ * be the library's). Returns 0 when every verification was valid, -1 at the first that was not or
+ * an object that could not be made (an injected failure's report: a fetch's body or the store's
+ * room missing leaves a status undetermined - REVOCATION_UNKNOWN, a -1). */
+static int online_steps(void)
+{
+    static uint8_t store_room[16384], work[1 << 20];
+    httpasm_trust_store store;
+    if (httpasm_trust_store_init(&store, store_room, sizeof store_room) != 0
+        || httpasm_trust_store_add(&store, online_pki.root, online_pki.root_length) < 0)
+        return -1;
+    size_t room = httpasm_online_work(2);
+    if (room > sizeof work)
+        return -1;
+    const uint8_t *chain[2] = { online_pki.leaf, online_pki.ca };
+    size_t lengths[2] = { online_pki.leaf_length, online_pki.ca_length };
+    httpasm_revocation hard;
+    memset(&hard, 0, sizeof hard);
+    httpasm_path_options options;
+    memset(&options, 0, sizeof options);
+    options.time = ON_TIME;
+    options.revocation = &hard;
+    httpasm_path_options plain = options;
+    plain.revocation = NULL;
+    httpasm_chain_result result;
+    for (uint32_t flags = 0; flags <= HTTPASM_ONLINE_NO_OCSP; flags += HTTPASM_ONLINE_NO_OCSP) {
+        /* Two fetches a verification (each object's two answers) of half a second each: under a lasting
+         * failure (accept4's EMFILE: connected, never answered) the step must end within the child's
+         * 20 s with the fetches' and the connections' own waits before it - one second at most here,
+         * where loopback answers in milliseconds. */
+        httpasm_online_options settings;
+        memset(&settings, 0, sizeof settings);
+        settings.fetch.flags = HTTPASM_FETCH_ALLOW_LOOPBACK;
+        settings.fetch.timeout_ms = 500;
+        settings.fetch.total_ms = 500;
+        settings.max_fetches = 2;
+        settings.flags = flags;
+        int error = 0;
+        httpasm_online *online = httpasm_online_create(&settings, &error);
+        if (online == NULL)
+            return -1;
+        int status = httpasm_chain_verify_online(&result, online, &store, chain, lengths, 2, &options, work, room);
+        if (status == 0 && flags == 0)
+            status = httpasm_chain_verify_online(&result, online, &store, chain, lengths, 2, &options, work, room);
+        if (status == 0 && flags == 0)
+            status = httpasm_chain_verify_online(&result, online, &store, chain, lengths, 1, &plain, work, room);
+        httpasm_online_destroy(online);
+        if (status != 0)
+            return -1;
+    }
+    return 0;
+}
+
 /* client_get_padded: a GET of "/" whose head carries a 5,000-octet field: past the client's
  * 4 KiB head buffer, which grows to write it. Returns httpasm_client_send's result. */
 static int client_get_padded(httpasm_client *c)
@@ -926,6 +997,14 @@ static int cleartext_steps(void)
     step_enter("the fetches");
     if (fetch_steps(port) != 0 && result == 0)
         result = 12;
+    /* (entered whatever came before, so the steps after keep their numbers - the other threads'
+     * allocations are named by step; run only while the server answered every step before it:
+     * under a failure that keeps the server from answering - accept4's EMFILE, lasting - each
+     * fetch would wait its whole time, and the scenario's waits already near the child's 20 s) */
+    step_enter("the online verification");
+    on_pki_make(&online_pki, port);
+    if (result == 0 && online_steps() != 0)
+        result = 13;
     step_enter("the server's stop and destroy");
     httpasm_server_stop(s);
     httpasm_server_destroy(s);
@@ -1169,9 +1248,9 @@ static int trust_steps(void)
 
 /* scenario: both halves, cleartext then HTTPS (HTTPS first when scenario_https_first is set),
  * then the trust stores' step (first when scenario_trust_first is set), from step 0. Returns 0
- * when all went whole, else the first failure code (1-4 and 12 the cleartext steps' - 12 the
- * fetches' -, 5-8 the HTTPS steps', 9-11 the trust and CRL stores'), as cleartext_steps,
- * https_steps and trust_steps report them. */
+ * when all went whole, else the first failure code (1-4, 12 and 13 the cleartext steps' - 12 the
+ * fetches', 13 the online verification's -, 5-8 the HTTPS steps', 9-11 the trust and CRL
+ * stores'), as cleartext_steps, https_steps and trust_steps report them. */
 static int scenario(void)
 {
     step_reset();
@@ -1206,8 +1285,8 @@ static int fail_syscall(int nr, int err)
 
 /* outcomes[k]: how many children ended with scenario() returning k (0: the whole scenario,
  * 1-4: the cleartext step whose API reported the failure, 5-8: the HTTPS step's, 9-10: the trust
- * stores' load and load_system, 11: the CRL store's load, 12: a fetch, 100: the
- * filter could not be installed) - the evidence that the injected failures reach the library
+ * stores' load and load_system, 11: the CRL store's load, 12: a fetch, 13: an online
+ * verification, 100: the filter could not be installed) - the evidence that the injected failures reach the library
  * rather than passing unnoticed. SCENARIO_PARTIAL (99) is never counted: judge fails it. */
 static long outcomes[101];
 
@@ -2241,10 +2320,10 @@ int main(int argc, char **argv)
 
     printf("faults: the children's scenarios: %ld whole, %ld refused at create, %ld at start, %ld at the client's connect, "
            "%ld at its send; HTTPS: %ld at create, %ld at start, %ld at the client's TLS connect, %ld at its send; trust "
-           "stores: %ld at load, %ld at load_system; CRL stores: %ld at load; fetches: %ld; %ld without a filter; the most "
-           "CPU a child used: %.2f s (the limit is %.1f s)\n",
+           "stores: %ld at load, %ld at load_system; CRL stores: %ld at load; fetches: %ld; online verifications: %ld; %ld "
+           "without a filter; the most CPU a child used: %.2f s (the limit is %.1f s)\n",
            outcomes[0], outcomes[1], outcomes[2], outcomes[3], outcomes[4], outcomes[5], outcomes[6], outcomes[7], outcomes[8],
-           outcomes[9], outcomes[10], outcomes[11], outcomes[12], outcomes[100], child_cpu_most, CHILD_CPU_LIMIT);
+           outcomes[9], outcomes[10], outcomes[11], outcomes[12], outcomes[13], outcomes[100], child_cpu_most, CHILD_CPU_LIMIT);
 
     int exhausted = exhaustion(0, "epoll", 0) + exhaustion(HTTPASM_SERVER_URING, "io_uring", 0)
                     + exhaustion(0, "epoll, 50 ms idle", 50) + exhaustion(HTTPASM_SERVER_URING, "io_uring, 50 ms idle", 50)

@@ -128,6 +128,8 @@ struct_sizes:
     dd httpasm_url_size                             ; 72-74: fetching (M3 step 7d)
     dd httpasm_fetch_options_size
     dd httpasm_fetch_result_size
+    dd httpasm_online_options_size                  ; 75-76: online verification (M3 step 7d)
+    dd httpasm_online_stats_size
 STRUCT_SIZES equ ($ - struct_sizes) / 4
 
 section .text

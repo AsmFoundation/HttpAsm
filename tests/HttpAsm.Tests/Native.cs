@@ -2850,6 +2850,50 @@ internal static unsafe partial class Native
     internal static partial long OcspFetch(FetchOptions* options, byte* uri, nuint length, byte* request, nuint requestLength, byte* output,
         nuint capacity, FetchResult* result);
 
+    /// <summary>httpasm_online *httpasm_online_create(options, int *error) (M3 step 7d): an online object, its cache
+    /// empty (malloc'd: <see cref="OnlineDestroy"/> frees it).</summary>
+    /// <param name="options">The settings, or null for the defaults.</param>
+    /// <param name="error">Receives -EINVAL (a reserved field, an unknown flag, max_body past max_octets) or -ENOMEM
+    /// when the answer is null; may be null.</param>
+    /// <returns>The object, or 0.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_online_create")]
+    internal static partial nint OnlineCreate(OnlineOptions* options, int* error);
+
+    /// <summary>void httpasm_online_destroy(online): frees the object and its cache. Footgun: no verification may be
+    /// running on it.</summary>
+    /// <param name="online">The object, or 0 (nothing done).</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_online_destroy")]
+    internal static partial void OnlineDestroy(nint online);
+
+    /// <summary>void httpasm_online_stats_get(online, stats): the cache's entries, octets, fetches and drops now.</summary>
+    /// <param name="online">The object.</param>
+    /// <param name="stats">Receives the numbers.</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_online_stats_get")]
+    internal static partial void OnlineStatsGet(nint online, OnlineStats* stats);
+
+    /// <summary>size_t httpasm_online_work(count): the work room a verification over count certificates needs.</summary>
+    /// <param name="count">The certificates received.</param>
+    /// <returns>Its octets, or SIZE_MAX for 0 or past HTTPASM_CHAIN_MAX.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_online_work")]
+    internal static partial nuint OnlineWork(nuint count);
+
+    /// <summary>int httpasm_chain_verify_online(result, online, store, certificates, lengths, count, options, work,
+    /// work_size): httpasm_chain_verify with the online object's cache consulted and, while the verdict is one a fetch
+    /// could change, fetching (blocking).</summary>
+    /// <param name="result">Receives the last search's verdict and path.</param>
+    /// <param name="online">The online object.</param>
+    /// <param name="store">The trust store.</param>
+    /// <param name="certificates">The received certificates' DER, the end entity first.</param>
+    /// <param name="lengths">Their octets.</param>
+    /// <param name="count">How many.</param>
+    /// <param name="options">The path options (revocation's more_crls must be null).</param>
+    /// <param name="work">The work room (any alignment).</param>
+    /// <param name="workSize">Its octets: <see cref="OnlineWork"/>(count) at least.</param>
+    /// <returns>0 valid, -1 not (result says why), -2 refused.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_chain_verify_online")]
+    internal static partial int ChainVerifyOnline(ChainResult* result, nint online, TrustStore* store, byte** certificates, nuint* lengths,
+        nuint count, PathOptions* options, byte* work, nuint workSize);
+
     /// <summary>httpasm_client *httpasm_client_connect_tls(address, port, timeout_ms, config,
     /// options, int *error) (HTTPS, M2 step 5): the connect, then the whole TLS 1.3 handshake.</summary>
     /// <param name="address">IPv4, network byte order.</param>

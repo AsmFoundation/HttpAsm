@@ -411,4 +411,50 @@ extern httpasm_fetch_address_allowed ; int (uint32_t address, uint32_t flags): 1
 extern httpasm_fetch                ; int64_t (options, uri, length, out, capacity, result)
 extern httpasm_ocsp_fetch           ; int64_t (options, uri, length, request, request_length, out, capacity, result)
 
+; -----------------------------------------------------------------------------
+; Online verification (M3 step 7d, online.asm; httpasm.h has the rules)
+; -----------------------------------------------------------------------------
+; httpasm_online_options: the online object's settings (64 octets). Zero fields take the defaults.
+struc httpasm_online_options
+    .fetch:             resb httpasm_fetch_options_size ; every fetch's (resolver, timeouts, policy)
+    .max_octets:        resq 1  ; the cache's bodies, at most; 0: HTTPASM_ONLINE_MAX_OCTETS
+    .max_body:          resd 1  ; one fetched CRL, at most; 0: HTTPASM_ONLINE_MAX_BODY
+    .max_fetches:       resd 1  ; one verification's fetches, at most; 0: HTTPASM_ONLINE_MAX_FETCHES
+    .flags:             resd 1  ; HTTPASM_ONLINE_*
+    .reserved:          resd 3  ; 0
+endstruc
+
+; httpasm_online_stats: what the cache holds and has done (56 octets)
+struc httpasm_online_stats
+    .entries:           resq 1
+    .octets:            resq 1
+    .fetches:           resq 1
+    .dropped:           resq 1
+    .searches:          resq 1
+    .crls:              resq 1
+    .room:              resq 1
+endstruc
+
+HTTPASM_ONLINE_NO_OCSP          equ 0x0001  ; never ask a responder
+HTTPASM_ONLINE_NO_CRLS          equ 0x0002  ; never fetch a CRL
+HTTPASM_ONLINE_NO_ISSUERS       equ 0x0004  ; never fetch a missing issuer
+HTTPASM_ONLINE_CACHED           equ 0x0008  ; never fetch: the cache alone
+HTTPASM_ONLINE_MAX_OCTETS       equ 64 << 20
+HTTPASM_ONLINE_MAX_BODY         equ 16 << 20
+HTTPASM_ONLINE_MAX_FETCHES      equ 4
+HTTPASM_ONLINE_SMALL_MAX        equ 65536   ; an OCSP response's or a caIssuers body's octets, at most
+HTTPASM_ONLINE_ISSUERS          equ 4       ; certificates one verification may add to its list
+HTTPASM_ONLINE_CERTIFICATE_MAX  equ 16384   ; each one's octets, at most
+
+extern httpasm_online_create        ; httpasm_online * (options, int *error)
+extern httpasm_online_destroy       ; void (online)
+extern httpasm_online_stats_get     ; void (online, stats)
+extern httpasm_online_work          ; size_t (count)
+extern httpasm_chain_verify_online  ; int (result, online, store, certificates, lengths, count, options, work, work_size)
+extern httpasm_ocsp_request_write   ; int64_t (out, capacity, certificate, issuer, hash, nonce, nonce_length) (7b: core)
+extern httpasm_ocsp_response_read   ; int (response, der, length) (7b: core)
+extern httpasm_ocsp_cursor_init     ; void (cursor, response) (7b: core)
+extern httpasm_ocsp_next            ; int (cursor, single) (7b: core)
+extern httpasm_crl_store_record     ; const httpasm_crl_record * (store, i) (7a: core)
+
 %endif

@@ -3538,6 +3538,59 @@ internal struct FetchResult
     public uint Reserved;
 }
 
+/// <summary>httpasm_online_options (httpasm.h, M3 step 7d): an online object's settings, 64 octets (struct id 75).
+/// Zero fields take the defaults (64 MiB of bodies, 16 MiB a CRL, 4 fetches a verification).</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct OnlineOptions
+{
+    /// <summary>Every fetch's options (the resolver, the timeouts, the address policy).</summary>
+    public FetchOptions Fetch;
+
+    /// <summary>The cache's bodies' octets, at most (0: 64 MiB).</summary>
+    public ulong MaxOctets;
+
+    /// <summary>A fetched CRL's octets, at most (0: 16 MiB; past MaxOctets: -EINVAL).</summary>
+    public uint MaxBody;
+
+    /// <summary>One verification's fetches, at most (0: 4).</summary>
+    public uint MaxFetches;
+
+    /// <summary>HTTPASM_ONLINE_* bits (others: -EINVAL).</summary>
+    public uint Flags;
+
+    /// <summary>0 (else -EINVAL).</summary>
+    public fixed uint Reserved[3];
+}
+
+/// <summary>httpasm_online_stats (httpasm.h, M3 step 7d): what an online object's cache holds and has done, 56
+/// octets (struct id 76).</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct OnlineStats
+{
+    /// <summary>The entries held (CRLs, OCSP responses, caIssuers bodies).</summary>
+    public ulong Entries;
+
+    /// <summary>Their bodies' octets.</summary>
+    public ulong Octets;
+
+    /// <summary>The fetches made by every verification so far.</summary>
+    public ulong Fetches;
+
+    /// <summary>The entries dropped (deciding nothing, replaced, or past the octets' bound).</summary>
+    public ulong Dropped;
+
+    /// <summary>The searches (httpasm_chain_verify calls) every verification made so far: what a verification cost.</summary>
+    public ulong Searches;
+
+    /// <summary>The CRLs in the cache's store - one a CRL entry, never one more (a CRL no entry lists would still be
+    /// consulted, and would refuse its own DER fetched again).</summary>
+    public ulong Crls;
+
+    /// <summary>The store's room in octets, malloc'd when the store was last rebuilt: twice what its CRLs needed then
+    /// (httpasm_crl_store_room), 1 MiB at least - later CRLs added in place; 0 with no CRL.</summary>
+    public ulong Room;
+}
+
 /// <summary>httpasm_pkcs12 (httpasm.h, M3 step 5): httpasm_pkcs12_load's room, arrays, policy and report, 88
 /// octets. The room must be 3 x the file's length at least: the certificates' DER, then two work areas the
 /// library wipes before it returns.</summary>

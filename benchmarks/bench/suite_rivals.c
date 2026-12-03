@@ -7191,6 +7191,262 @@ static void p7_add(void)
         openssl ? p7_rivals : NULL, openssl ? 1 : 0);
 }
 
+/* ---- the online verification (M3 step 7d): httpasm_chain_verify_online over tests/native/online_pki.h's PKI - an
+ * Ed25519 root, CA and leaf (one key, the fuzzers' fixed seed) whose authority information access and CRL distribution
+ * points name a server thread of this process on loopback - once its object's cache holds what the chain needs: what
+ * a verification costs after the first one fetched. The cases, every certificate's status judged hard:
+ *   - chain_verify of [leaf, CA] with the PKI's two CRLs given (a store of the caller's) - the baseline;
+ *   - chain_verify_online over an object made with NO_OCSP whose cache holds the two CRLs (one verification fetched
+ *     them first): one search, the cache's store its more_crls, under the object's read lock;
+ *   - chain_verify with the two OCSP responses given (the root's about the CA, the CA's about the leaf);
+ *   - chain_verify_online over an object made with NO_CRLS whose cache holds the two responses: a response joins a
+ *     search only once its certificate's status is the verdict (its request built for the issuer the kept path names,
+ *     its SHA-256 the key), so this takes a search a certificate and a last one - three.
+ * OpenSSL: X509_verify_cert of the chain with both CRLs in its store (CRL_CHECK | CRL_CHECK_ALL), the leaf and the CA
+ * decoded each call, beside the two CRL rows. online_pki.h signs the PKI by calling the library by name: the two
+ * macros below point those names at the first build's table while it is included. */
+static const bench_build *ol_maker;                     /* the build whose Ed25519 signs the PKI (ol_add's) */
+#define httpasm_ed25519_private_key_init ol_maker->api.httpasm_ed25519_private_key_init
+#define httpasm_ed25519_sign ol_maker->api.httpasm_ed25519_sign
+#include "../../tests/native/online_pki.h"
+#undef httpasm_ed25519_private_key_init
+#undef httpasm_ed25519_sign
+
+/* The variants (each case's data). */
+enum { OL_CRLS_GIVEN = 0, OL_CRLS_CACHED = 1, OL_RESPONSES_GIVEN = 2, OL_RESPONSES_CACHED = 3 };
+static const int ol_variants[4] = { OL_CRLS_GIVEN, OL_CRLS_CACHED, OL_RESPONSES_GIVEN, OL_RESPONSES_CACHED };
+
+static on_pki ol_pki;                                   /* the PKI, made for the server's port */
+static on_server ol_server;                             /* its server (a detached thread for the run) */
+static void *ol_openssl_store;                          /* OpenSSL's: the root and both CRLs, CRL_CHECK_ALL */
+
+typedef httpasm_online *(*ol_create_fn)(const httpasm_online_options *options, int *error);
+typedef void (*ol_stats_fn)(httpasm_online *online, httpasm_online_stats *stats);
+typedef size_t (*ol_work_fn)(size_t count);
+typedef int (*ol_verify_fn)(httpasm_chain_result *result, httpasm_online *online, const httpasm_trust_store *store,
+                            const uint8_t *const *certificates, const size_t *lengths, size_t count,
+                            const httpasm_path_options *options, void *work, size_t work_size);
+
+/* One build's online functions (found by name), its two filled objects, the baseline's stores and blocks, the rooms.
+ * The objects live for the run (their caches are the rows' state); nothing here is freed. */
+typedef struct {
+    ol_verify_fn verify;
+    ol_stats_fn stats;
+    httpasm_online *crls_cached, *responses_cached;    /* NO_OCSP's and NO_CRLS's */
+    uint64_t crls_fetches, responses_fetches;           /* each one's fetches once filled: no batch may add any */
+    httpasm_trust_store trust;                          /* the root */
+    httpasm_crl_store crls;                             /* both CRLs: the baseline's */
+    httpasm_revocation given_crls, given_responses;     /* the baseline's blocks */
+    httpasm_revocation cached;                          /* the online rows': empty (the cache's beside it) */
+    const uint8_t *responses[2];
+    size_t response_lengths[2];
+    httpasm_path_options options[4];                    /* each variant's */
+    const uint8_t *list[2];                             /* [leaf, CA] */
+    size_t lengths[2];
+    uint8_t *chain_work, *online_work;
+    size_t chain_room, online_room;
+} ol_state;
+
+/* ol_run: one verification of the variant on the build; returns its answer (0: valid). */
+static int ol_run(const bench_build *b, ol_state *s, int variant)
+{
+    httpasm_chain_result result;
+    switch (variant) {
+    case OL_CRLS_CACHED:
+        return s->verify(&result, s->crls_cached, &s->trust, s->list, s->lengths, 2, &s->options[variant], s->online_work, s->online_room);
+    case OL_RESPONSES_CACHED:
+        return s->verify(&result, s->responses_cached, &s->trust, s->list, s->lengths, 2, &s->options[variant], s->online_work,
+                         s->online_room);
+    default:
+        return b->api.httpasm_chain_verify(&result, &s->trust, s->list, s->lengths, 2, &s->options[variant], s->chain_work, s->chain_room);
+    }
+}
+
+/* ol_init: bench_state's init for a build - its online functions found by name (a build before them refuses: no
+ * rows), the root in a trust store, both CRLs in a store, the two objects made and filled by one verification each
+ * (fetching from the server); every variant must answer valid (the tree's build aborts the run otherwise). */
+static int ol_init(const bench_build *b, void *memory, size_t size)
+{
+    (void)size;
+    ol_state *s = (ol_state *)memory;
+    ol_create_fn create = (ol_create_fn)dlsym(b->handle, "httpasm_online_create");
+    ol_work_fn work = (ol_work_fn)dlsym(b->handle, "httpasm_online_work");
+    rv_room_fn room = (rv_room_fn)dlsym(b->handle, "httpasm_crl_store_room");
+    rv_init_fn init = (rv_init_fn)dlsym(b->handle, "httpasm_crl_store_init");
+    rv_add_fn crl_add = (rv_add_fn)dlsym(b->handle, "httpasm_crl_store_add");
+    s->verify = (ol_verify_fn)dlsym(b->handle, "httpasm_chain_verify_online");
+    s->stats = (ol_stats_fn)dlsym(b->handle, "httpasm_online_stats_get");
+    if (create == NULL || work == NULL || room == NULL || init == NULL || crl_add == NULL || s->verify == NULL || s->stats == NULL)
+        return 1;                                       /* a build before step 7d's online verification */
+    size_t trust_size = b->api.httpasm_trust_store_room(1, ol_pki.root_length);
+    size_t der = ol_pki.root_crl_length + ol_pki.ca_crl_length;
+    size_t crl_size = room(2, der / 20, der);           /* (an entry is 20 octets at least: der / 20 bounds them) */
+    void *trust_room = malloc(trust_size);
+    void *crl_room = malloc(crl_size);
+    s->chain_room = b->api.httpasm_chain_work(2);
+    s->online_room = work(2);
+    s->chain_work = malloc(s->chain_room);
+    s->online_work = malloc(s->online_room);
+    if (trust_room == NULL || crl_room == NULL || s->chain_work == NULL || s->online_work == NULL
+        || b->api.httpasm_trust_store_init(&s->trust, trust_room, trust_size) != 0
+        || b->api.httpasm_trust_store_add(&s->trust, ol_pki.root, ol_pki.root_length) != 1 || init(&s->crls, crl_room, crl_size) != 0
+        || crl_add(&s->crls, ol_pki.root_crl, ol_pki.root_crl_length) != 1 || crl_add(&s->crls, ol_pki.ca_crl, ol_pki.ca_crl_length) != 1)
+        return 1;
+    s->list[0] = ol_pki.leaf;
+    s->list[1] = ol_pki.ca;
+    s->lengths[0] = ol_pki.leaf_length;
+    s->lengths[1] = ol_pki.ca_length;
+    memset(&s->given_crls, 0, sizeof s->given_crls);
+    s->given_crls.crls = &s->crls;
+    s->responses[0] = ol_pki.leaf_ocsp;
+    s->responses[1] = ol_pki.ca_ocsp;
+    s->response_lengths[0] = ol_pki.leaf_ocsp_length;
+    s->response_lengths[1] = ol_pki.ca_ocsp_length;
+    memset(&s->given_responses, 0, sizeof s->given_responses);
+    s->given_responses.ocsp = s->responses;
+    s->given_responses.ocsp_lengths = s->response_lengths;
+    s->given_responses.ocsp_count = 2;
+    memset(&s->cached, 0, sizeof s->cached);
+    const httpasm_revocation *blocks[4] = { &s->given_crls, &s->cached, &s->given_responses, &s->cached };
+    for (int v = 0; v < 4; v++) {
+        memset(&s->options[v], 0, sizeof s->options[v]);
+        s->options[v].time = pv_time;                   /* (ON_TIME: inside every object's validity) */
+        s->options[v].revocation = blocks[v];
+    }
+    /* the two objects, each filled by one verification - a fetch for each certificate's status */
+    httpasm_online_options settings;
+    memset(&settings, 0, sizeof settings);
+    settings.fetch.flags = HTTPASM_FETCH_ALLOW_LOOPBACK;
+    settings.fetch.timeout_ms = 5000;
+    settings.fetch.total_ms = 10000;
+    settings.flags = HTTPASM_ONLINE_NO_OCSP;
+    s->crls_cached = create(&settings, NULL);
+    settings.flags = HTTPASM_ONLINE_NO_CRLS;
+    s->responses_cached = create(&settings, NULL);
+    if (s->crls_cached == NULL || s->responses_cached == NULL)
+        return 1;
+    int valid = 1;
+    for (int v = 0; v < 4; v++)
+        valid &= ol_run(b, s, v) == 0;
+    httpasm_online_stats stats;
+    s->stats(s->crls_cached, &stats);
+    s->crls_fetches = stats.fetches;
+    valid &= stats.entries == 2 && stats.fetches == 2;
+    s->stats(s->responses_cached, &stats);
+    s->responses_fetches = stats.fetches;
+    valid &= stats.entries == 2 && stats.fetches == 2;
+    if (!valid) {
+        fprintf(stderr, "bench: rivals: online: build %s does not verify the online PKI (or did not cache its two answers)\n", b->name);
+        if (b == bench_first_build())
+            abort();                                    /* the tree's rows would time a refusal or a fetch */
+        return 1;
+    }
+    return 0;
+}
+
+/* bench_chain_online: see bench.h. */
+void bench_chain_online(const bench_build *b, const bench_case *c, long calls)
+{
+    ol_state *s = (ol_state *)bench_state(b, &ol_pki, sizeof(ol_state), ol_init);
+    if (s == NULL)
+        return;
+    int variant = *(const int *)c->data;
+    int status = 0;
+    for (long i = 0; i < calls; i++)
+        status |= ol_run(b, s, variant);
+    httpasm_online_stats crls, responses;
+    s->stats(s->crls_cached, &crls);
+    s->stats(s->responses_cached, &responses);
+    if (status != 0 || crls.fetches != s->crls_fetches || responses.fetches != s->responses_fetches) {
+        fprintf(stderr, "bench: rivals: online: build %s answered %d, or fetched in a batch (%llu, %llu)\n", b->name, status,
+                (unsigned long long)crls.fetches, (unsigned long long)responses.fetches);
+        abort();
+    }
+    bench_sink = (size_t)calls;
+}
+
+/* openssl_chain_online: X509_verify_cert over the online PKI's [leaf, CA] with both CRLs consulted for every
+ * certificate (the store's flags), the leaf and the CA decoded each call, `calls` times. */
+static void openssl_chain_online(const bench_build *b, const bench_case *c, long calls)
+{
+    (void)b;
+    (void)c;
+    int verified = 1;
+    for (long i = 0; i < calls; i++) {
+        const unsigned char *p = ol_pki.leaf, *q = ol_pki.ca;
+        void *leaf = openssl_pv_d2i(NULL, &p, (long)ol_pki.leaf_length);
+        void *ca = openssl_pv_d2i(NULL, &q, (long)ol_pki.ca_length);
+        void *untrusted = openssl_pv_sk_new();
+        openssl_pv_sk_push(untrusted, ca);
+        void *ctx = openssl_pv_ctx_new();
+        openssl_pv_ctx_init(ctx, ol_openssl_store, leaf, untrusted);
+        openssl_pv_set_time(ctx, 0, pv_time);
+        verified &= openssl_pv_verify(ctx) == 1;
+        openssl_pv_ctx_free(ctx);
+        openssl_pv_sk_free(untrusted);
+        openssl_pv_x509_free(ca);
+        openssl_pv_x509_free(leaf);
+    }
+    if (!verified) {
+        fprintf(stderr, "bench: rivals: online: OpenSSL does not verify the online PKI with its CRLs\n");
+        abort();
+    }
+    bench_sink = (size_t)calls;
+}
+
+static const bench_rival ol_rivals[] = { { "openssl", openssl_chain_online } };
+
+/* ol_add: the online cases - the server started and the PKI made for its port (signed by the first build), OpenSSL
+ * beside the CRL rows when pv_add and rv_add loaded its functions and it verifies the chain with the CRLs. */
+static void ol_add(void)
+{
+    ol_maker = bench_first_build();
+    if (ol_maker == NULL || on_serve_start(&ol_server, &ol_pki) != 0) {
+        fprintf(stderr, "bench: rivals: online: no build, or no loopback server: no online cases\n");
+        return;
+    }
+    int openssl = openssl_pv_d2i != NULL && openssl_pv_store_new != NULL && openssl_rv_d2i_crl != NULL && openssl_rv_add_crl != NULL
+        && openssl_rv_set_flags != NULL;                /* (pv_add and rv_add loaded these) */
+    if (openssl) {
+        const unsigned char *p = ol_pki.root, *r = ol_pki.root_crl, *a = ol_pki.ca_crl;
+        void *root = openssl_pv_d2i(NULL, &p, (long)ol_pki.root_length);
+        void *root_crl = openssl_rv_d2i_crl(NULL, &r, (long)ol_pki.root_crl_length);
+        void *ca_crl = openssl_rv_d2i_crl(NULL, &a, (long)ol_pki.ca_crl_length);
+        ol_openssl_store = openssl_pv_store_new();
+        openssl = root != NULL && root_crl != NULL && ca_crl != NULL && ol_openssl_store != NULL
+            && openssl_pv_add_cert(ol_openssl_store, root) == 1 && openssl_rv_add_crl(ol_openssl_store, root_crl) == 1
+            && openssl_rv_add_crl(ol_openssl_store, ca_crl) == 1
+            && openssl_rv_set_flags(ol_openssl_store, 0x4 | 0x8) == 1;  /* X509_V_FLAG_CRL_CHECK | X509_V_FLAG_CRL_CHECK_ALL */
+    }
+    if (openssl) {
+        /* OpenSSL must verify the chain with its CRLs, or its rows would time a refusal */
+        const unsigned char *p = ol_pki.leaf, *q = ol_pki.ca;
+        void *leaf = openssl_pv_d2i(NULL, &p, (long)ol_pki.leaf_length);
+        void *ca = openssl_pv_d2i(NULL, &q, (long)ol_pki.ca_length);
+        void *untrusted = openssl_pv_sk_new();
+        openssl_pv_sk_push(untrusted, ca);
+        void *ctx = openssl_pv_ctx_new();
+        openssl_pv_ctx_init(ctx, ol_openssl_store, leaf, untrusted);
+        openssl_pv_set_time(ctx, 0, pv_time);
+        openssl = openssl_pv_verify(ctx) == 1;
+        openssl_pv_ctx_free(ctx);
+        openssl_pv_sk_free(untrusted);
+        openssl_pv_x509_free(ca);
+        openssl_pv_x509_free(leaf);
+        if (!openssl)
+            fprintf(stderr, "bench: rivals: online: OpenSSL does not verify the online PKI with its CRLs: no OpenSSL rows\n");
+    }
+    size_t octets = ol_pki.leaf_length + ol_pki.ca_length;
+    add("chain_verify", "the online PKI's Ed25519 chain, its two CRLs given", &ol_variants[OL_CRLS_GIVEN], octets, bench_chain_online,
+        openssl ? ol_rivals : NULL, openssl ? 1 : 0);
+    add("chain_verify_online", "the same chain, its two CRLs in the cache (NO_OCSP)", &ol_variants[OL_CRLS_CACHED], octets,
+        bench_chain_online, openssl ? ol_rivals : NULL, openssl ? 1 : 0);
+    add("chain_verify", "the online PKI's Ed25519 chain, its two OCSP responses given", &ol_variants[OL_RESPONSES_GIVEN], octets,
+        bench_chain_online, NULL, 0);
+    add("chain_verify_online", "the same chain, its two OCSP responses in the cache (NO_CRLS)", &ol_variants[OL_RESPONSES_CACHED], octets,
+        bench_chain_online, NULL, 0);
+}
+
 /* add: registers one rivals case. name, input, data, length: as bench_case's (the octets are the
  * length); run: HttpAsm's batch; rivals, count: the rivals beside it. */
 static void add(const char *name, const char *input, const void *data, size_t length, bench_batch run, const bench_rival *rivals,
@@ -7295,6 +7551,7 @@ void bench_suite_rivals(void)
     oc_add();                               /* M3 step 7b: OCSP - a response read, a path judged by responses */
     fe_add();                               /* M3 step 7d: a URI read, a fetch on loopback */
     p7_add();                               /* M3 step 7d: a certs-only .p7c read (rv_add read its certificates) */
+    ol_add();                               /* M3 step 7d: the online verification, its cache filled first */
     id_add();                               /* M3 step 6e: its leaf's service identity (pv_add read the leaf) */
     lb_add();                               /* M3 step 6g: x509-limbo's suite, when BENCH_LIMBO names it */
     int pbkdf2 = openssl_load_pbkdf2() == 0;

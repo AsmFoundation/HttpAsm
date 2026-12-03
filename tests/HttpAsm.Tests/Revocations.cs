@@ -451,6 +451,30 @@ internal static class Revocations
             w.PopSequence();
         }), false);
 
+    /// <summary>authorityInfoAccess (1.3.6.1.5.5.7.1.1, RFC 5280 4.2.2.1), not critical: id-ad-ocsp descriptions for the
+    /// OCSP responders, then id-ad-caIssuers ones, each location a uniformResourceIdentifier - what the online
+    /// verification (M3 step 7d) asks and fetches.</summary>
+    /// <param name="ocsp">The responders' URIs, in order.</param>
+    /// <param name="caIssuers">The caIssuers' URIs, in order.</param>
+    /// <returns>The certificate extension.</returns>
+    internal static X509Extension AuthorityInfoAccess(IReadOnlyList<string> ocsp, IReadOnlyList<string> caIssuers) =>
+        new("1.3.6.1.5.5.7.1.1", Pki.Der(w =>
+        {
+            w.PushSequence();
+            foreach ((string method, IReadOnlyList<string> uris) in new[] { ("1.3.6.1.5.5.7.48.1", ocsp), ("1.3.6.1.5.5.7.48.2", caIssuers) })
+            {
+                foreach (string uri in uris)
+                {
+                    w.PushSequence();
+                    w.WriteObjectIdentifier(method);
+                    Gn.Uri(uri).Write(w);
+                    w.PopSequence();
+                }
+            }
+
+            w.PopSequence();
+        }), false);
+
     /// <summary>noRevAvail (2.5.29.56, RFC 9608): no revocation information is published for the certificate.</summary>
     /// <returns>The certificate extension (NULL, not critical).</returns>
     internal static X509Extension NoRevAvail() => new("2.5.29.56", [0x05, 0x00], false);

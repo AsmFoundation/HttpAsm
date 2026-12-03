@@ -460,6 +460,15 @@ void bench_fetch(const bench_build *b, const bench_case *c, long calls);
  * (the case's data: a CA's .p7c holding the revocation fixtures' CA and root), room for both, `calls` times. */
 void bench_pkcs7_certificates(const bench_build *b, const bench_case *c, long calls);
 
+/* bench_chain_online (M3 step 7d): the rivals suite's online verification cases over tests/native/online_pki.h's
+ * PKI (an Ed25519 [leaf, CA] under its root, served by a loopback thread), `calls` times - the case's data says
+ * which: httpasm_chain_verify with the two CRLs given (0) or the two OCSP responses given (2), or
+ * httpasm_chain_verify_online over an object whose cache a first verification filled with the CRLs (1, NO_OCSP)
+ * or the responses (3, NO_CRLS). The online functions are found by name in the build - one without them has no
+ * rows (suite_rivals.c). Footgun: a batch that fetched (the cache missed) would time the network: each batch
+ * checks the object's fetches are still the filling verification's. */
+void bench_chain_online(const bench_build *b, const bench_case *c, long calls);
+
 /* bench_identity_host: httpasm_identity_host of the case's host over BENCH_PATH_DIR's ECDSA leaf's
  * extensions, read once in the build's own slot (each call walks the subjectAltName), `calls` times
  * (suite_rivals.c). */

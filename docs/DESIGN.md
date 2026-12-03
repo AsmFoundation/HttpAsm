@@ -5006,8 +5006,9 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
           processes disagreeing); the validated cases have no row for b209437f, whose
           configurations end 40 octets sooner (benchmarks/README.md).
       - **7d: fetching** (first part done 2026-12-03: the transport; the second part's first
-        half - two CRL stores, the path a verdict concerns, certs-only CMS - done 2026-12-03; the
-        cache, the online verification and the engines' hook follow). What certificates name, fetched by the library
+        half - two CRL stores, the path a verdict concerns, certs-only CMS - done 2026-12-03; its
+        second half - the cache and the online verification - done 2026-12-03; the engines' hook
+        follows). What certificates name, fetched by the library
         itself - a CRL distribution point's CRL, an AIA's OCSP responder and caIssuers - under a
         policy for what may be reached and bounds on what it costs.
         - **CRL files** (trust.asm, `httpasm_crl_store_load` / `_free`): the trust store loader's
@@ -5250,6 +5251,115 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
             validated, validated and stapled - no difference at the best tier or at v1 (0.973x to
             1.046x across the processes): the walk across two stores and the kept path cost
             nothing measurable.
+        - **The online verification** (the second part's second half, done 2026-12-03):
+          `httpasm_chain_verify_online` over an online object (online.asm, outer library:
+          `httpasm_online_create` / `_destroy` / `_stats_get`, `httpasm_online_work`; struct ids 75,
+          76). httpasm_chain_verify answers from what it is given; this one, while the verdict is one
+          a fetch could change, fetches that and searches again - REVOCATION_UNKNOWN at a
+          certificate: its OCSP responder first (the request built for the issuer the kept path
+          names - 7d2a's - a SHA-256 CertID, no nonce), then its distribution points' CRLs (each
+          fullName's http URIs, then freshestCRL's); UNTRUSTED at a certificate (the deepest dead
+          branch's top): its caIssuers' certificates (one DER certificate or a certs-only message:
+          7d2a's reader), copied into the work room and added to the list (HTTPASM_ONLINE_ISSUERS,
+          4, at most; 16 KiB each) - until the verdict stands, nothing is left to try (each key
+          tried once a verification, 64 keys at most) or max_fetches is spent.
+          - **The cache**: a reader-writer lock (searches read it, adds write it, no lock is held
+            while fetching); entries keyed by SHA-256 - of the OCSP request, or of the kind's octet
+            and the URI (one URI named as a caIssuers and as a distribution point is two keys) -
+            each with its expiry and fetch order; the CRLs in one httpasm_crl_store the object
+            owns, every verification's more_crls (7d2a's second store), added in place while its
+            room holds them, else rebuilt into a room twice their size (1 MiB at least) with the
+            live CRLs added again in their order, so rv_rank's "added later" keeps its meaning (the
+            records renumbered only once every one is in); a store left with no CRL keeps no room.
+            Fresh means fresh at the verification's own time (options->time: deterministic tests,
+            and a verification about another moment judges the cache as of that moment); expiry
+            is a CRL's nextUpdate, the responses' earliest nextUpdate (a response without one is
+            never kept: RFC 9919 5), a day for a caIssuers body - each capped by Cache-Control's
+            max-age (RFC 9919 7.1); a stale entry is fetched again with no-cache (7.2). Past
+            max_octets the entries fetched longest ago go first; a CRL leaving rebuilds the store,
+            so no CRL stays consulted that no entry lists. A CRL in the store is consulted until
+            its own nextUpdate: its entry's max-age governs only fetching it again when its URI is
+            needed (the header's footgun).
+          - **The trial**: the fetches are plain http, and anyone on the path can answer them. A
+            forged answer cannot make a verdict wrong (path validation verifies every signature)
+            but, kept as fresh, it would shut the genuine one out of the cache for every
+            verification for as long as it claimed. So the entry a verification took for a
+            certificate - fetched or found in the cache - is dropped when the search after it is
+            still the same verdict at the same certificate: it decided nothing (forged,
+            unauthorized, out of scope, "unknown").
+          - **Soft**: the searches judge hard - an undetermined status is what a fetch is for - and
+            one more judges soft only when the last verdict is REVOCATION_UNKNOWN. Stricter than
+            httpasm_chain_verify under SOFT, which judges every path soft: a determined failure
+            (the first path to reach an anchor REVOKED) stands even beside a path whose status is
+            only undetermined - the header's footgun.
+          - **Lifetimes**: a CRL or a response is read under the read lock only (the result keeps
+            an index, path.ocsp, never a pointer: past the caller's ocsp_count it names one the
+            cache held); a fetched issuer is copied into the work room (a valid path's policy set
+            points into its certificates). The work room: httpasm_chain_work for count + 4, the
+            state (64-aligned inside it) and four 16 KiB copies.
+          - **What it says it did** (httpasm_online_stats, 56 octets): entries, their octets,
+            fetches, dropped, searches (each one httpasm_chain_verify: a verification's cost),
+            the store's CRLs and its room (malloc'd beside the bodies, not bounded by max_octets).
+          - **Decisions**: OCSP first (RFC 9919 4.1), one responder's answer judged per
+            certificate (a refused or stale one: the CRLs next, the other responders not asked -
+            they answer for the same CA alike); http alone (https, ldap: passed over, no fetch
+            counted); a request past 512 octets - a serial number far past RFC 5280's 20 - asks no
+            responder; a body too large for the cache serves the verification (an issuer's copy)
+            and is not kept; a refusal is httpasm_chain_verify's own (asked with no room, so the
+            result has its shape exactly), and a count of 0 or past 64 is its LENGTH before
+            anything else is read - a room claimed as SIZE_MAX included.
+          - **Proof**: `OnlineTests` (44, against a loopback responder the test PKI's certificates
+            name: the responders asked and their answers kept, the CRLs when they fail, the trial
+            dropping a forged response and a forged CRL, a missing issuer from caIssuers as DER and
+            as a message, the bounds and flags, soft only at the end and stricter than
+            httpasm_chain_verify's, the caller's refusals - a NULL each, a room one octet short, a
+            stapled count of 2^40 over arrays of one -, expiry and no-cache, max-age on responses
+            and CRLs, eviction past max_octets (an exact fit kept), the store rebuilt around the
+            CRLs that stay and renumbered, rebuilt larger when full (its room checked against
+            httpasm_crl_store_room), 40 entries, 64 verifications on 8 threads at once, the
+            AIA's and distribution points' grammar, each request's CertID decoded from the GET,
+            a 600-octet serial's request past its room); the natives - registers (every argument
+            register and the callee-saved ones across each entry point), faults (78 children's
+            online verifications through every allocation's and system call's failure: 0 children
+            that did not end), stack (14,552 octets at best: a fetched CRL added to the store,
+            httpasm_crl_store_add under this function's frames; 3,698 sized runs); mutation
+            testing (86: 81 caught, 5 equivalent - an expired response judged too (a verification's
+            keys were taken fresh at its own time, which does not move), an unsuccessful response
+            and one without nextUpdate kept (the reader refuses responseBytes after an error
+            status; a missing nextUpdate reads 0, stale at once), a relative name read as a
+            fullName (no GeneralName starts 0x30), the message cap of four removed (the state's
+            layout makes the overread land on pointers past 16 KiB and on the list's own
+            certificates); 20 survived the first round - each with its test now: the canary as
+            large as any room, the URI's kind, the CertID, a day's life, the store's CRLs and room,
+            an exact fit, 40 entries, renumbering, max-age on a CRL); fuzzing (`online`, new: each
+            fetch answered by the PKI or by the input's next body, the answers checked - 0 or -1
+            with a path error, the fetches and the octets within their bounds, the store's CRLs
+            within the entries and a room exactly while it holds one, and a second verification
+            with every answer genuine valid: nothing the first kept shut the genuine out - 4
+            million inputs in 2,435 s and 228,000 more after the store's oracles were added, no
+            finding but a "slow unit" of 12 s early in each run, an artifact: the input runs in 20
+            ms alone, and a run of 20,000 inputs that reported one took 13.7 s by the monotonic
+            clock; the corpus merged: 162 inputs); the coverage gate (passed on its first run: 8,100
+            of 8,141 blocks and 20,232 of 20,658 edges, each of the 467 unrun markers listed -
+            online.asm 155 of 159 blocks and 341 of 366 edges, its 29 unrun listed with their
+            reasons: glibc's rwlock init, ov_drop_pending's race, the readers' checks the extension
+            reader and path validation made first, the sizes no process holds, a slot that cannot
+            be short once an entry left); the full suite (3,707 tests at v1, v2 and v3 on epoll and
+            at v3 on io_uring, all passing).
+          - **Found on the way**: a responder's URI went to the fetch unread - an https or ldap one
+            counted a fetch (now read first, as the distribution points' are); a refused first CRL
+            left the store an empty room of 1 MiB (now freed); the request-past-its-room branch,
+            thought unreachable, is a long serial's.
+          - **Benchmarks** (`rivals/chain_verify` and `rivals/chain_verify_online` over online_pki.h's
+            Ed25519 PKI, new; benchmarks/README.md has the table): [leaf, CA], every status judged
+            hard, in 181 us with its two CRLs given and in 181 us with them in the cache (the read
+            lock, the state and the list: under half a microsecond more) - OpenSSL's
+            X509_verify_cert with the same CRLs 802 us (3.0.13) and 609 us (3.5.9): 4.4x and 3.4x;
+            with its two OCSP responses given 184 us, in the cache 374 us - a response joins a search
+            only once its certificate's status is the verdict, three searches (the next change takes
+            the cache's responses before the first). `bench.sh ab 25018ab4` (three processes):
+            path_validate, chain_verify and the validated handshakes no different at either tier
+            (0.996x to 1.008x).
    8. **Certificate Transparency.** SCTs from the certificate, the TLS extension and OCSP
       (RFC 6962; RFC 9162's version 2 read), their signatures checked against a supplied log
       list, and a policy (how many, from which logs, by the certificate's lifetime).

@@ -94,10 +94,10 @@ case "$name" in
     mapfile -t refs < <(codec_objects "$name" "$work/refs" clang "${refcflags[@]}")
     includes=(-I "$(codec_include "$name" "$work/refs")")
     ;;
-  server|client|server_tls|client_tls|fetch|crl_load)
+  server|client|server_tls|client_tls|fetch|crl_load|online)
     # The whole library, not only cpu_abi.o: the drivers (server.c), the client (client.c), the
-    # fetcher over it and the CRL file loader (fetch.c, crl_load.c: M3 step 7d) are what these
-    # fuzzers are for. The SDK's
+    # fetcher over it and the CRL file loader (fetch.c, crl_load.c: M3 step 7d), the online
+    # verification over the fetcher (online.c: 7d's second part) are what these fuzzers are for. The SDK's
     # libc stubs (asm/stubs/) stay out: the real libc is linked. The HTTPS twins (M2 step 5:
     # server.c and client.c compiled with FUZZ_TLS) take their cleartext twin's seeds and
     # dictionary: the inputs are the same plaintext, the first octet's two more bits aside.

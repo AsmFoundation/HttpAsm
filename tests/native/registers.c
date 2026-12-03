@@ -8,13 +8,17 @@
  * like), so the step 7d mutation run's f23b - the frame's bound one octet too far, a 256-octet query built into 256
  * octets of room plus the saved r15's lowest octet - passed every class.
  *
- * kept_call (below, in assembly) calls a function with up to eight integer arguments after loading sentinels into
+ * kept_call (below, in assembly) calls a function with up to nine integer arguments after loading sentinels into
  * rbx, rbp and r12-r15 (DF clear, as the ABI has every call made), and answers which came back otherwise: a bit each
  * for rbx, rbp, r12, r13, r14, r15, rsp, and DF set on return. Each call below is judged on both: its answer, and
  * every bit 0.
  *
- * The calls need no network: each fetch's target is built before its address is judged, and 127.0.0.1 without
- * HTTPASM_FETCH_ALLOW_LOOPBACK is refused (-HTTPASM_ERROR_FETCH_REFUSED) before any connect.
+ * The fetches' calls need no network: each fetch's target is built before its address is judged, and 127.0.0.1
+ * without HTTPASM_FETCH_ALLOW_LOOPBACK is refused (-HTTPASM_ERROR_FETCH_REFUSED) before any connect. The online
+ * verification's (7d's second part: httpasm_online_*, httpasm_chain_verify_online - nine arguments, three on the
+ * stack) fetch for real, from online_pki.h's responder on a thread of this process: every response asked, every CRL
+ * fetched and added to the cache's store, a missing issuer fetched and copied - the deep calls behind the entry
+ * point all run under kept_call's sentinels.
  *
  * Usage: registers
  * Exit status: 0 when every call kept every register; 1 with the failing calls listed.
@@ -27,13 +31,14 @@
 #include <string.h>
 
 #include "httpasm.h"
+#include "online_pki.h"
 
 /* The trampoline's state: where it writes the changed registers' bits, and the stack pointer to compare. Globals,
  * not statics: the assembly names them (hidden: the executable's own, reached rip-relative). */
 __attribute__((visibility("hidden"))) uint64_t *kept_changed;
 __attribute__((visibility("hidden"))) uint64_t kept_rsp;
 
-/* kept_call(fn, args, changed): calls fn(args[0], ..., args[7]) - six in registers, two on the stack - with
+/* kept_call(fn, args, changed): calls fn(args[0], ..., args[8]) - six in registers, three on the stack - with
  * sentinels in rbx, rbp, r12-r15 and rsp 16-aligned at the call, then writes to *changed a bit for each register
  * that came back otherwise (1 rbx, 2 rbp, 4 r12, 8 r13, 16 r14, 32 r15, 64 rsp, 128 DF set), puts the stack pointer
  * and DF right again (so a failing callee still returns here), and returns fn's rax. Not reentrant (the globals). */
@@ -55,7 +60,9 @@ __asm__(
     "    mov     [rip + kept_rsp], rsp\n"
     "    mov     rax, rdi\n"
     "    mov     r10, rsi\n"
-    "    push    qword ptr [r10 + 56]\n"        /* the stack arguments: the eighth, then the seventh */
+    "    sub     rsp, 8\n"                      /* a pad: four slots keep rsp 16-aligned at the call */
+    "    push    qword ptr [r10 + 64]\n"        /* the stack arguments: the ninth, the eighth, the seventh */
+    "    push    qword ptr [r10 + 56]\n"
     "    push    qword ptr [r10 + 48]\n"
     "    mov     rdi, [r10]\n"
     "    mov     rsi, [r10 + 8]\n"
@@ -70,7 +77,7 @@ __asm__(
     "    movabs  r14, 0x5e5e5e5e5e5e5e5e\n"
     "    movabs  r15, 0x6f6f6f6f6f6f6f6f\n"
     "    call    rax\n"
-    "    add     rsp, 16\n"
+    "    add     rsp, 32\n"
     "    xor     r11d, r11d\n"
     "    movabs  r10, 0x1b1b1b1b1b1b1b1b\n"
     "    cmp     rbx, r10\n"
@@ -126,9 +133,9 @@ static int failures;
 /* check: one call through kept_call, its answer and its registers judged; prints a failure.
  *   what      the call's name.
  *   fn        the entry point.
- *   args      its eight arguments (the unused ones anything).
+ *   args      its nine arguments (the unused ones anything: arrays of fewer are zero-filled to nine).
  *   expected  its answer. */
-static void check(const char *what, const void *fn, const uint64_t args[8], int64_t expected)
+static void check(const char *what, const void *fn, const uint64_t args[9], int64_t expected)
 {
     uint64_t changed = 0;
     int64_t got = kept_call(fn, args, &changed);
@@ -153,6 +160,93 @@ static size_t uri_with_target(char *out, size_t n)
     return at + n - 1;
 }
 
+/* kept: one call through kept_call whose answer is not a constant (a pointer, a void call's leftover) - its
+ * registers judged alone. Returns the answer (*failed raised when a register came back otherwise). */
+static int64_t kept(const char *what, const void *fn, const uint64_t args[9], int *failed)
+{
+    uint64_t changed = 0;
+    int64_t got = kept_call(fn, args, &changed);
+    if (changed != 0) {
+        printf("registers: FAILED: %s changed bits 0x%llx\n", what, (unsigned long long)changed);
+        (*failed)++;
+    }
+    return got;
+}
+
+/* online_calls: the online verification's entry points under kept_call, against online_pki.h's responder: the
+ * object's create; a verification of [leaf, CA] judged hard for both (each responder asked - the CA's request built
+ * for the anchor, the leaf's for the CA -, each response kept); the same from the cache; [leaf] alone with no
+ * revocation (the CA fetched from caIssuers, copied, the path through it); with NO_OCSP, both CRLs fetched and added
+ * to the cache's store (the second in place); the stats, the work room and the destroy. Returns the failures. */
+static int online_calls(void)
+{
+    static on_pki pki;
+    static on_server server;
+    static uint8_t store_room[16384], work[1 << 20];
+    int failed = 0;
+    if (on_serve_start(&server, &pki) != 0) {
+        printf("registers: FAILED: the online responder could not start\n");
+        return 1;
+    }
+    httpasm_trust_store store;
+    if (httpasm_trust_store_init(&store, store_room, sizeof store_room) != 0 || httpasm_trust_store_add(&store, pki.root, pki.root_length) < 0) {
+        printf("registers: FAILED: the online fixtures' root was not taken\n");
+        return 1;
+    }
+    size_t room = httpasm_online_work(2);
+    if (room > sizeof work) {
+        printf("registers: FAILED: httpasm_online_work(2) is %zu octets, past the test's room\n", room);
+        return 1;
+    }
+    const uint8_t *chain[2] = { pki.leaf, pki.ca };
+    size_t lengths[2] = { pki.leaf_length, pki.ca_length };
+    httpasm_revocation hard;
+    memset(&hard, 0, sizeof hard);
+    httpasm_path_options options;
+    memset(&options, 0, sizeof options);
+    options.time = ON_TIME;
+    options.revocation = &hard;
+    httpasm_path_options plain = options;
+    plain.revocation = NULL;
+    httpasm_chain_result result;
+    for (uint32_t flags = 0; flags <= HTTPASM_ONLINE_NO_OCSP; flags += HTTPASM_ONLINE_NO_OCSP) {
+        httpasm_online_options settings;
+        memset(&settings, 0, sizeof settings);
+        settings.fetch.flags = HTTPASM_FETCH_ALLOW_LOOPBACK;
+        settings.fetch.timeout_ms = 2000;
+        settings.fetch.total_ms = 5000;
+        settings.flags = flags;
+        int error = 0;
+        uint64_t create_args[9] = { (uint64_t)&settings, (uint64_t)&error };
+        httpasm_online *online = (httpasm_online *)kept("httpasm_online_create", (const void *)httpasm_online_create, create_args, &failed);
+        if (online == NULL) {
+            printf("registers: FAILED: httpasm_online_create answered NULL (%d)\n", error);
+            return failed + 1;
+        }
+        uint64_t verify_args[9] = { (uint64_t)&result, (uint64_t)online, (uint64_t)&store, (uint64_t)chain, (uint64_t)lengths, 2,
+                                    (uint64_t)&options, (uint64_t)work, room };
+        check(flags ? "httpasm_chain_verify_online, NO_OCSP (both CRLs fetched)" : "httpasm_chain_verify_online (both responders asked)",
+              (const void *)httpasm_chain_verify_online, verify_args, 0);
+        check("httpasm_chain_verify_online, from the cache", (const void *)httpasm_chain_verify_online, verify_args, 0);
+        uint64_t issuer_args[9] = { (uint64_t)&result, (uint64_t)online, (uint64_t)&store, (uint64_t)chain, (uint64_t)lengths, 1,
+                                    (uint64_t)&plain, (uint64_t)work, room };
+        check("httpasm_chain_verify_online, the CA fetched from caIssuers", (const void *)httpasm_chain_verify_online, issuer_args, 0);
+        httpasm_online_stats stats;
+        uint64_t stats_args[9] = { (uint64_t)online, (uint64_t)&stats };
+        kept("httpasm_online_stats_get", (const void *)httpasm_online_stats_get, stats_args, &failed);
+        if (stats.entries != 3 || stats.fetches != 3) {
+            printf("registers: FAILED: the online cache holds %llu entries after %llu fetches (3 and 3 expected)\n",
+                   (unsigned long long)stats.entries, (unsigned long long)stats.fetches);
+            failed++;
+        }
+        uint64_t work_args[9] = { 2 };
+        check("httpasm_online_work", (const void *)httpasm_online_work, work_args, (int64_t)room);
+        uint64_t destroy_args[9] = { (uint64_t)online };
+        kept("httpasm_online_destroy", (const void *)httpasm_online_destroy, destroy_args, &failed);
+    }
+    return failed;
+}
+
 int main(void)
 {
     static char uri[1024];
@@ -166,7 +260,7 @@ int main(void)
      * (the heap's) */
     for (size_t n = 254; n <= 257; n++) {
         size_t length = uri_with_target(uri, n);
-        uint64_t args[8] = { (uint64_t)&options, (uint64_t)uri, length, (uint64_t)room, sizeof room, (uint64_t)&result, 0, 0 };
+        uint64_t args[9] = { (uint64_t)&options, (uint64_t)uri, length, (uint64_t)room, sizeof room, (uint64_t)&result, 0, 0 };
         char what[64];
         snprintf(what, sizeof what, "httpasm_fetch, a %zu-octet query target", n);
         check(what, (const void *)httpasm_fetch, args, refused);
@@ -180,7 +274,7 @@ int main(void)
         int at = sprintf(uri, "http://127.0.0.1:1/");
         memset(uri + at, 'p', path);
         size_t length = (size_t)at + path;
-        uint64_t args[8] = { (uint64_t)&options, (uint64_t)uri, length, (uint64_t)request, sizeof request,
+        uint64_t args[9] = { (uint64_t)&options, (uint64_t)uri, length, (uint64_t)request, sizeof request,
                              (uint64_t)room, sizeof room, (uint64_t)&result };
         char what[64];
         snprintf(what, sizeof what, "httpasm_ocsp_fetch, a %zu-octet path", path);
@@ -190,18 +284,20 @@ int main(void)
     /* httpasm_url_read, httpasm_fetch_address_allowed, httpasm_resolve (getaddrinfo's "localhost") */
     httpasm_url url;
     size_t length = uri_with_target(uri, 255);
-    uint64_t read_args[8] = { (uint64_t)&url, (uint64_t)uri, length, 0, 0, 0, 0, 0 };
+    uint64_t read_args[9] = { (uint64_t)&url, (uint64_t)uri, length, 0, 0, 0, 0, 0 };
     check("httpasm_url_read", (const void *)httpasm_url_read, read_args, 0);
-    uint64_t allowed_args[8] = { htonl(0x08080808), 0, 0, 0, 0, 0, 0, 0 };
+    uint64_t allowed_args[9] = { htonl(0x08080808), 0, 0, 0, 0, 0, 0, 0 };
     check("httpasm_fetch_address_allowed", (const void *)httpasm_fetch_address_allowed, allowed_args, 1);
     uint32_t addresses[8];
-    uint64_t resolve_args[8] = { 0, (uint64_t)"localhost", (uint64_t)addresses, 8, 0, 0, 0, 0 };
+    uint64_t resolve_args[9] = { 0, (uint64_t)"localhost", (uint64_t)addresses, 8, 0, 0, 0, 0 };
     uint64_t changed = 0;
     int64_t n = kept_call((const void *)httpasm_resolve, resolve_args, &changed);
     if (n < 1 || changed != 0) {
         printf("registers: FAILED: httpasm_resolve answered %lld, changed bits 0x%llx\n", (long long)n, (unsigned long long)changed);
         failures++;
     }
+
+    failures += online_calls();
 
     printf("registers: %s\n", failures == 0 ? "every call kept rbx, rbp, r12-r15, rsp and DF" : "FAILED");
     return failures == 0 ? 0 : 1;

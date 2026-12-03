@@ -66,6 +66,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/wait.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -74,6 +75,7 @@
 #include "delegation.h"                  /* (4f3: the delegated credential's fixtures) */
 #include "revocation.h"                  /* (M3 7a: an Ed25519 root, its leaf and its CRL) */
 #include "ocsp.h"                        /* (M3 7b: another root, leaf and CRL, and a delegated responder's response) */
+#include "online_pki.h"                  /* (M3 7d: the online verification's PKI and its responder) */
 
 #define PAGE 4096
 #define SENTINEL (64 * 1024)                /* below the guard: where a frame that stepped over it lands */
@@ -2104,6 +2106,93 @@ static int prepare_ocsp(void)
     return 0;
 }
 
+/* M3 step 7d's online verification (online_pki.h's PKI, served by a responder in a process of its
+ * own): an object made with NO_OCSP verifies [leaf, CA] judged hard, so both CRLs are fetched and
+ * added to its cache's store - the first through the store's rebuild into a new room, the second in
+ * place: httpasm_crl_store_add's frames (its issuer's canonical form) under the online
+ * verification's, the deepest it stacks - then the object is destroyed. Each run makes its own
+ * object, so every sized run fetches and adds as the measured one did. */
+static on_pki st_pki;
+static httpasm_trust_store st_trust;
+static uint8_t st_trust_room[8192] __attribute__((aligned(64)));
+static uint8_t st_online_work[1 << 20] __attribute__((aligned(64)));
+
+static void run_chain_verify_online(void)
+{
+    httpasm_online_options settings;
+    memset(&settings, 0, sizeof settings);
+    settings.fetch.flags = HTTPASM_FETCH_ALLOW_LOOPBACK;
+    settings.fetch.timeout_ms = 2000;
+    settings.fetch.total_ms = 5000;
+    settings.flags = HTTPASM_ONLINE_NO_OCSP;
+    httpasm_online *online = httpasm_online_create(&settings, NULL);
+    if (online == NULL) {
+        result = -9;
+        out_n = 0;
+        return;
+    }
+    httpasm_revocation hard;
+    memset(&hard, 0, sizeof hard);
+    httpasm_path_options options;
+    memset(&options, 0, sizeof options);
+    options.time = ON_TIME;
+    options.revocation = &hard;
+    const uint8_t *chain[2] = { st_pki.leaf, st_pki.ca };
+    size_t lengths[2] = { st_pki.leaf_length, st_pki.ca_length };
+    httpasm_chain_result r;
+    result = httpasm_chain_verify_online(&r, online, &st_trust, chain, lengths, 2, &options, st_online_work, httpasm_online_work(2));
+    httpasm_online_destroy(online);
+    out_n = 0;
+}
+
+/* prepare_online: once, the responder: a listening socket on 127.0.0.1, the PKI made for its port,
+ * and a forked process accepting on it for good (a thread would not be copied into the sized runs'
+ * children, which fetch too; PR_SET_PDEATHSIG ends it with this process). Then, each tier, the
+ * root in a trust store, and one verification on the main stack, which must be valid. Returns 0,
+ * or 1 (printed). */
+static int prepare_online(void)
+{
+    static int started;
+    if (!started) {
+        int listener = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        struct sockaddr_in at = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+        socklen_t size = sizeof at;
+        if (listener < 0 || bind(listener, (struct sockaddr *)&at, sizeof at) != 0 || listen(listener, 64) != 0
+            || getsockname(listener, (struct sockaddr *)&at, &size) != 0) {
+            fprintf(stderr, "stack: the online responder's socket\n");
+            return 1;
+        }
+        on_pki_make(&st_pki, ntohs(at.sin_port));
+        pid_t pid = fork();
+        if (pid < 0) {
+            fprintf(stderr, "stack: the online responder's fork\n");
+            return 1;
+        }
+        if (pid == 0) {
+            prctl(PR_SET_PDEATHSIG, SIGKILL);
+            static on_server server;
+            server.listener = listener;
+            server.pki = &st_pki;
+            server.port = ntohs(at.sin_port);
+            on_serve_loop(&server);
+            _exit(0);
+        }
+        close(listener);
+        started = 1;
+    }
+    if (httpasm_trust_store_init(&st_trust, st_trust_room, sizeof st_trust_room) != 0
+        || httpasm_trust_store_add(&st_trust, st_pki.root, st_pki.root_length) != 1) {
+        fprintf(stderr, "stack: the online fixtures' root was not taken\n");
+        return 1;
+    }
+    run_chain_verify_online();
+    if (result != 0) {
+        fprintf(stderr, "stack: the online verification answered %ld\n", result);
+        return 1;
+    }
+    return 0;
+}
+
 static const stack_call calls[] = {
     { "mlkem512 keypair", run_mk512_keypair }, { "mlkem512 encaps", run_mk512_encaps },
     { "mlkem512 decaps", run_mk512_decaps }, { "mlkem768 keypair", run_mk768_keypair },
@@ -2172,6 +2261,7 @@ static const stack_call calls[] = {
     { "chain_verify with revocation (7a: the search, the validation and the CRL's check under it)", run_chain_revocation },
     { "path_validate with OCSP (7b: rv_responder - name_equal, the nested CRL check - under it)", run_path_ocsp },
     { "chain_verify with OCSP (7b: the search, the validation and the response's judgment under it)", run_chain_ocsp },
+    { "chain_verify_online (7d: both CRLs fetched and added to the cache's store - crl_store_add under it)", run_chain_verify_online },
 };
 
 /* ---- running a call on a stack of our own ---- */
@@ -2572,7 +2662,7 @@ static int prepare(void)
     if (prepare_tls() != 0 || prepare_tls_client() != 0 || prepare_tls_names() != 0   /* (after prepare_tls: they use
                                                                                           the key it loads) */
         || prepare_dc() != 0 || prepare_hpke() != 0 || prepare_ech() != 0 || prepare_cc() != 0 || prepare_path() != 0
-        || prepare_chain() != 0 || prepare_revocation() != 0 || prepare_ocsp() != 0)
+        || prepare_chain() != 0 || prepare_revocation() != 0 || prepare_ocsp() != 0 || prepare_online() != 0)
         return 1;
     return prepare_tls_resume();
 }
