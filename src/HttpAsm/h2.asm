@@ -226,6 +226,41 @@ h2_connection_error:
     ret
 
 ; -----------------------------------------------------------------------------
+; ha_h2_renegotiation: (M3 step 9d) the TLS layer refused a renegotiation on a connection whose
+; ALPN chose h2 (tls.asm: a TLS 1.2 ClientHello after the handshake, which the engine answered
+; with its warning no_renegotiation). RFC 9113 9.2.1 makes it a connection error of type
+; PROTOCOL_ERROR: once HTTP/2 began (the client's preface came: conn.h2), GOAWAY with it and the
+; last stream the peer opened, input ignored from now on and the connection closing once the
+; output is sent (h2_connection_error: once per connection - an earlier connection error's
+; GOAWAY stands); before it began nothing may precede the server's SETTINGS (RFC 9113 3.4), so
+; the connection closes with nothing said in HTTP/2 (C_CLOSE_AFTER: ha_tls_flush sends the
+; warning, then close_notify, then the FIN). Requests already read wait no more: the closing
+; connection answers none (C_CLOSE_AFTER stops ha_conn_process).
+;   In: rdi = conn (with its TLS layer). Clobbers every caller-saved register.
+; -----------------------------------------------------------------------------
+global ha_h2_renegotiation:function hidden (ha_h2_renegotiation.end - ha_h2_renegotiation)
+align 16
+ha_h2_renegotiation:
+    push    rbx
+    push    r12
+    sub     rsp, 8                          ; two pushes + 8: aligned for the call below
+    mov     rbx, rdi
+    mov     r12, [rbx + conn.h2]
+    test    r12, r12
+    jz      .unspoken
+    mov     edi, H2_PROTOCOL_ERROR
+    call    h2_connection_error             ; (its C_CLOSE_AFTER closes the connection after it)
+    jmp     .out
+.unspoken:
+    or      dword [rbx + conn.flags], C_CLOSE_AFTER
+.out:
+    add     rsp, 8
+    pop     r12
+    pop     rbx
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
 ; h2_goaway_frame: appends a GOAWAY (RFC 9113 6.8) with a last stream id and an error code, and
 ; no debug data (RFC9113-6.8-21#1 allows some; this side has nothing to say in it). Used by the
 ; closing paths that are not connection errors: the goodbye before a close, a graceful stop's

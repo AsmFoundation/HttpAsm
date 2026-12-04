@@ -24,7 +24,7 @@ internal sealed class Tls12TestClient : IDisposable
     public ushort[] Suites { get; set; } = [0xC02B, 0xC02F, 0xC02C, 0xC030, 0xCCA9, 0xCCA8];
 
     /// <summary>supported_groups, in order (null: the extension left out).</summary>
-    public ushort[]? Groups { get; set; } = [TlsEngine.X25519, TlsEngine.Secp256r1, TlsEngine.Secp384r1];
+    public ushort[]? Groups { get; set; } = [TlsEngine.X25519, TlsEngine.Secp256r1, TlsEngine.Secp384r1, TlsEngine.Secp521r1];
 
     /// <summary>ec_point_formats' list (null: the extension left out; RFC 8422 5.1.2: uncompressed, 0, must be in it).</summary>
     public byte[]? PointFormats { get; set; } = [0];
@@ -81,6 +81,13 @@ internal sealed class Tls12TestClient : IDisposable
 
     /// <summary>Extensions added after the standard ones (type, data).</summary>
     public List<(ushort Type, byte[] Data)> Extra { get; } = [];
+
+    /// <summary>
+    /// When set, the ClientHello's extensions go in the reverse of the order this client builds them in (M3 step 9d: RFC
+    /// 5246 7.4.1.4 lets them "appear in any order"), <see cref="Extra"/>'s first. The transcript is the reversed hello's,
+    /// so a server that reads them in any order completes the handshake with it.
+    /// </summary>
+    public bool ReverseExtensions { get; set; }
 
     /// <summary>The master secret of the session offered (by <see cref="SessionId"/> or <see cref="SessionTicket"/>), for
     /// an abbreviated handshake; null: a full one expected.</summary>
@@ -141,6 +148,10 @@ internal sealed class Tls12TestClient : IDisposable
 
     /// <summary>The suite the server chose.</summary>
     public ushort Suite { get; private set; }
+
+    /// <summary>The ServerHello's compression method (M3 step 9d: RFC 9325 3.3 - null, 0, whatever the hello
+    /// offered).</summary>
+    public byte ServerCompression { get; private set; }
 
     /// <summary>The ServerHello's extensions, in order.</summary>
     public List<(ushort Type, byte[] Data)> ServerExtensions { get; } = [];
@@ -289,7 +300,12 @@ internal sealed class Tls12TestClient : IDisposable
             e.Add((type, data));
         }
 
-        ushort[] suites = [.. Suites, .. RenegotiationScsv ? new ushort[] { 0x00FF } : [], .. FallbackScsv ? new ushort[] { 0x5600 } : []];
+        if (ReverseExtensions)
+        {
+            e.Reverse();                            // (the order is the test's; the octets are the same)
+        }
+
+        ushort[] suites =[.. Suites, .. RenegotiationScsv ? new ushort[] { 0x00FF } : [], .. FallbackScsv ? new ushort[] { 0x5600 } : []];
         byte[] body = [.. TlsTestClient.U16(LegacyVersion), .. ClientRandom, .. TlsTestClient.V8(SessionId),
             .. TlsTestClient.V16([.. suites.SelectMany(TlsTestClient.U16)]), .. TlsTestClient.V8(CompressionMethods),
             .. TlsTestClient.V16([.. e.SelectMany(x => (byte[])[.. TlsTestClient.U16(x.Item1), .. TlsTestClient.V16(x.Item2)])])];
@@ -451,7 +467,8 @@ internal sealed class Tls12TestClient : IDisposable
         ServerSessionId = body[35..(35 + body[34])];
         int at = 35 + body[34];
         Suite = (ushort)(body[at] << 8 | body[at + 1]);
-        at += 3;                                    // (and the compression method)
+        ServerCompression = body[at + 2];
+        at += 3;
         if (at < body.Length)
         {
             int end = at + 2 + (body[at] << 8 | body[at + 1]);

@@ -18,13 +18,15 @@ public sealed class RegistryTests(ITestOutputHelper output)
     /// (RFC 7468), the private key formats (RFC 5958, 5915, 8410) and the public keys' identifiers
     /// (RFC 5480, 4055), and RFC 5280, whose certificate structure step 3 reads (the rest is M3's).
     /// RFC 8448, TLS 1.3's example handshake traces (pinned for step 4), has no BCP 14 keyword
-    /// either: its traces are the key schedule's and the record layer's test data.
+    /// either: its traces are the key schedule's and the record layer's test data. M3 step 9d
+    /// adds the TLS 1.2 documents (<see cref="Tls12Documents"/>); step 10, the rest of M3's.
     /// </summary>
     private static readonly string[] Documents =
         ["RFC9110", "RFC9111", "RFC9112", "RFC9113", "RFC7541", "RFC9846", "RFC10024", "RFC9963", "RFC8449", "RFC7301", "RFC6066",
          "RFC7919", "RFC9849", "RFC9180", "RFC9149", "RFC9850", "RFC9345", "RFC8879", "RFC7748", "RFC8032", "RFC8439", "RFC5869",
          "RFC8017", "X690", "RFC7468", "RFC5958", "RFC5915", "RFC5480", "RFC8410", "RFC4055", "RFC5280",
-         "RFC9000", "RFC9001", "RFC9002", "RFC9114", "RFC9204"];
+         "RFC9000", "RFC9001", "RFC9002", "RFC9114", "RFC9204",
+         "RFC5246", "RFC7627", "RFC8422", "RFC5288", "RFC5289", "RFC5746", "RFC7685", "RFC9325", "RFC8996", "RFC9852", "RFC10015", "RFC9155"];
 
     /// <summary>A typo in a [Requirement] would claim a proof of nothing: every id must be a row.</summary>
     [Fact]
@@ -107,6 +109,25 @@ public sealed class RegistryTests(ITestOutputHelper output)
     }
 
     /// <summary>
+    /// M3's TLS 1.2 documents (M3 step 9d): RFC 5246 with RFC 7627's extended master secret, RFC 8422's ECC, RFC
+    /// 5288's and 5289's AES-GCM suites, RFC 5746's renegotiation_info, RFC 7685's padding, BCP 195 (RFC 9325, 8996),
+    /// RFC 9852, RFC 10015 and RFC 9155. RFC 7905 (the ChaCha20-Poly1305 suites) and RFC 9851 have no BCP 14 keyword
+    /// and so no rows. Step 10's gate takes these with the rest of M3's documents.
+    /// </summary>
+    private static readonly string[] Tls12Documents =
+        ["RFC5246", "RFC7627", "RFC8422", "RFC5288", "RFC5289", "RFC5746", "RFC7685", "RFC9325", "RFC8996", "RFC9852", "RFC10015", "RFC9155"];
+
+    /// <summary>
+    /// The TLS 1.2 documents' gate (M3 step 9d), as M2's: every row of <see cref="Tls12Documents"/> is proven by a test
+    /// that names it, or deferred in specs/deferred-m3.tsv with a milestone (M5's full client, M6's certificate selection)
+    /// or a kind (option, design, spec, app) and a reason, the same staleness rules holding - a rule naming a proven
+    /// row, or deferring none, fails it. Footgun: the staleness rules read the whole file, so a rule step 10 adds for
+    /// another M3 document fails this gate until step 10's own gate, over every M3 document, replaces it.
+    /// </summary>
+    [Fact]
+    public void AccountsForEveryTls12Row() => AccountFor(Tls12Documents, "deferred-m3.tsv");
+
+    /// <summary>
     /// A milestone's accounting: each row of the documents proven by a test or matched by a rule
     /// of the deferral file (the first that matches speaks for it); the per-document report to
     /// the test output; and the gate's three failures - rules naming an exact id a test proves,
@@ -151,8 +172,8 @@ public sealed class RegistryTests(ITestOutputHelper output)
 }
 
 /// <summary>
-/// One rule of specs/deferred.tsv (M1) or specs/deferred-m2.tsv (M2): rows it matches are not
-/// proven in that milestone, for the reason it gives. Columns: match (an id, or a glob with *
+/// One rule of specs/deferred.tsv (M1), specs/deferred-m2.tsv (M2) or specs/deferred-m3.tsv (M3): rows it matches are
+/// not proven in that milestone, for the reason it gives. Columns: match (an id, or a glob with *
 /// over ids), actor (empty: any), keyword (empty: any), milestone (where the work belongs, or
 /// the kind of reason: option, design, spec, app), reason.
 /// </summary>
@@ -172,7 +193,7 @@ internal sealed record Deferral(string Match, string Actor, string Keyword, stri
         && (Keyword.Length == 0 || Keyword == row.Keyword);
 
     /// <summary>Reads a deferral file of specs/ (copied next to the tests: deferred.tsv for M1,
-    /// deferred-m2.tsv for M2); lines starting with # are comments.</summary>
+    /// deferred-m2.tsv for M2, deferred-m3.tsv for M3); lines starting with # are comments.</summary>
     /// <param name="file">The file's name.</param>
     /// <returns>The rules.</returns>
     /// <exception cref="InvalidDataException">A rule does not have five columns, or has an empty reason.</exception>

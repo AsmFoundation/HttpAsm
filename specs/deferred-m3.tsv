@@ -1,0 +1,144 @@
+# deferred-m3.tsv - the requirement rows milestone 3 does not prove, and why.
+#
+# RegistryTests.AccountsForEveryTls12Row is the gate of M3's TLS 1.2 documents (docs/DESIGN.md, M3 step 9d):
+# every row of RFC 5246, 7627, 8422, 5288, 5289, 5746, 7685, 9325, 8996, 9852, 10015 and 9155 in
+# requirements.tsv is either named by a test ([Requirement]) or matched by a rule here (RFC 7905 and
+# 9851 have no rows). Step 10 widens it to every M3 document. The rules' semantics are deferred.tsv's:
+# the first match wins, so narrow rules come before broad ones; stale rules fail the gate (an exact id
+# a test proves; a rule that is the first match of no unproven row).
+#
+# Columns (tab-separated): match (a row id, or a glob with * over ids), actor (empty: any),
+# keyword (empty: any), milestone (where the work belongs), reason.
+#
+# Milestones and kinds as in deferred.tsv: M4 (QUIC and HTTP/3), M5 (the .NET interfaces: the full
+# HttpClient handler), M6 (what "complete" is decided to include - here certificate selection among
+# several chains, which RFC 9846's own rows in deferred-m2.tsv await too), option (a MAY/OPTIONAL or a
+# mechanism this library does not take; the reason says what it does instead), design (met by
+# construction, nothing a test could observe), spec (addressed to specification authors), app (the
+# caller's).
+#
+# match	actor	keyword	milestone	reason
+# ---- RFC 5246 (TLS 1.2)
+RFC5246-1.2-*			spec	section 1.2 lists the changes from TLS 1.1 (alerts, the SSL 2.0 hello's status); each change's own rows are proven or accounted for where it lives (E.2: no SSL 2.0 hello is taken or sent)
+RFC5246-5-*			spec	addressed to the specifications of new cipher suites (their MAC constructions and PRFs)
+RFC5246-6-p3#1			design	the engines write RFC 5246 6's four record types alone, 20 to 23 (tls/engine.asm: ha_tls_out_plain and ha_tls_out_record take no other), and no extension negotiates another
+RFC5246-6.2.1-p9#1			design	a handshake, alert or ChangeCipherSpec record is written only around its content - a message, the alert's two octets, the ChangeCipherSpec's one - never empty
+RFC5246-6.2.1-p9#2			option	the engines send no empty application data record (a send of no octets queues nothing); one received is taken and counted among the records that bring nothing (TE_IGNORED_MAX: tests/fuzz/tls12_post.c's model)
+RFC5246-6.2.1-p10#1			design	records of the types the first handshake allows come in any order it allows (alerts between handshake records; Tls12ClientTests.TakesTheFlightInAnyRecords); application data before the Finished is refused (7.4.9) and no later handshake is taken (renegotiation refused), so nothing else interleaves
+RFC5246-6.2.1-p10#2			design	a connection's records are written to its one output in the order they are sealed (the sequence numbers'), and the drivers send that output as it is
+RFC5246-6.2.1-p10#3			option	no handshake follows the first on a connection: renegotiation is refused both ways (Tls12ClientTests.IgnoresOrRefusesHelloRequests, Tls12ServerRulesTests.RefusesRenegotiationAndTakesWarnings)
+RFC5246-6.2.2-*			option	compression is null alone (RFC 9325 3.3: Tls12ServerRulesTests.NegotiatesTls12WhenTheHelloOffersIt): TLSCompressed is TLSPlaintext, nothing to decompress or bound apart
+RFC5246-6.2.3.2-*			option	no CBC suite is built (RFC 9325 4.2: none without encrypt_then_mac; RFC 9113 Appendix A prohibits them under HTTP/2): AEAD records alone (6.2.3.3)
+RFC5246-6.2.3.3-p9			spec	addressed to AEAD algorithm definitions; the two built expand a record by their 16-octet tags, TLS 1.2's AES-GCM by its 8-octet explicit nonce besides
+RFC5246-7.1-p5#2			design	a description of the window in which data may follow a ChangeCipherSpec before the receiver acts on it; ours turns its read key on at the ChangeCipherSpec and takes the records after it as they come
+RFC5246-7.2.1-p5			option	taken by the C client, which says close_notify and closes its socket without waiting for the server's (ct_hangup); the server driver lingers for the peer's end (HA_LINGER_MS) without requiring its close_notify
+RFC5246-7.2.2-p2#2			design	every alert the engines send for an error is fatal (7.2.2-p2#3: Tls12ServerTests.Refused, Tls12ClientRulesTests.RefusesWhatAServerMayNotSend); their warnings are close_notify and no_renegotiation, at the levels 7.2 gives them
+RFC5246-7.2.2-p3			design	a no_renegotiation received is a warning the connection goes on after (counted with the warnings: Tls12ServerRulesTests.RefusesRenegotiationAndTakesWarnings); our sides never ask to renegotiate, so none answers a request of ours
+RFC5246-7.2.2-p6			option	bad_record_mac for CBC's padding: no CBC suite is built; an AEAD record that does not open is bad_record_mac (Tls12EngineTests.RefusesRecordsThatDoNotOpen)
+RFC5246-7.2.2-p7			design	decryption_failed_RESERVED (21) is no alert the engines send: their alerts are httpasm.h's HTTPASM_TLS_ALERT_* codes
+RFC5246-7.2.2-p11			design	no_certificate_RESERVED (41) is no alert the engines send (a client that declines sends an empty Certificate: 7.4.6)
+RFC5246-7.2.2-p22			design	export_restriction_RESERVED (60) is no alert the engines send (no export suite is built)
+RFC5246-7.3-p11			spec	describes RFC 5246's own key exchanges' secrets; ours are RFC 8422 5.10's ECDHE secrets (the x-coordinate, 32 to 66 octets) taken by RFC 7627 4's extended master secret
+RFC5246-7.4.1.1-p2			option	our server never sends a HelloRequest: renegotiation is refused (RFC 5746 4.4; RFC 9113 9.2.1 forbids it under HTTP/2)
+RFC5246-7.4.1.1-p*	server		design	no HelloRequest is ever sent, at the connection's start or after
+RFC5246-7.4.1.2-p8			option	session ids are not implemented (M3 step 9b: RFC 5077's tickets alone); a client's id is echoed only beside the ticket that resumes (Tls12ResumptionTests.IssuesAndResumesTickets)
+RFC5246-7.4.1.2-p10			design	the server's session_id is empty, or the client's own echoed when its ticket resumes: nothing of ours is ever in it
+RFC5246-7.4.1.2-p21#1			design	null is the only compression method and every hello offers it (TlsClientTests.SendsItsClientHello), so a resumption's hello carries its session's
+RFC5246-7.4.1.4-p11			design	a resumption's hello is the full handshake's with the ticket in session_ticket: tls/client.asm builds one hello either way
+RFC5246-7.4.1.4.1-p11#1			option	our hellos always send signature_algorithms (TlsClientTests.SendsItsClientHello)
+RFC5246-7.4.2-p9#2			app	the chain is the caller's, sent in its configuration's order; our validating clients build their path from what came, whatever its order (M3 step 6d's path building)
+RFC5246-7.4.2-p9#3			app	the caller's chain may leave its root out: the engine sends what the configuration lists
+RFC5246-7.4.2-p13			design	certificates are X.509v3 alone: no certificate type is negotiated (RFC 7250's raw public keys and RFC 6091's OpenPGP keys are not implemented), and M3's validation reads X.509 (RFC 5280)
+RFC5246-7.4.2-p16#*			option	the RSA key exchange (RSA, RSA_PSK) is not built (RFC 10015 4: Tls12ServerRulesTests.RefusesTheHellosItMust)
+RFC5246-7.4.2-p17#*			design	the leaf's keyUsage is held to digitalSignature whatever its key's algorithm (tls/verify.asm reads the bit, not the key): proven for TLS 1.2's ECDHE_ECDSA leaves both ways (Tls12EngineTests.HoldsALeafToItsKeyUsage); the tests' PKI makes no RSA leaf
+RFC5246-7.4.2-p18			option	DSA is not built (DHE_DSS's suites refused: Tls12ServerRulesTests.RefusesTheHellosItMust; RFC 9155 retires DSA's SHA-1)
+RFC5246-7.4.2-p19			option	static DH (DH_DSS, DH_RSA) is not built (RFC 10015 2)
+RFC5246-7.4.2-p20			option	static ECDH (ECDH_ECDSA, ECDH_RSA) is not built (RFC 10015 2 and 5.2)
+RFC5246-7.4.2-p23#1			M6	a configuration holds one chain: choosing among chains by the client's signature_algorithms is certificate selection, which RFC 9846's rows await too (deferred-m2.tsv: 4.3.4, 4.3.5, 4.5.1.2-7#1); with one chain the server sends it, as RFC 9846 4.4.2.2 has a server that cannot provide a chain signed under the client's algorithms do (OpenSSL's default, BoringSSL)
+RFC5246-7.4.2-p23#2			design	the validation verifies each signature under its issuer's key whatever the subject's key holds (M3 step 6a: every scheme it verifies)
+RFC5246-7.4.2-p23#3			option	fixed DH certificates are not built
+RFC5246-7.4.2-p24			M6	as 7.4.2-p23#1: one chain per configuration, sent as it is; holding it to the client's lists is certificate selection's
+RFC5246-7.4.3-p7			spec	addressed to the specifications of other key exchanges (RFC 8422 5.4 defines ECDHE's ServerKeyExchange)
+RFC5246-7.4.4-p13			option	fixed DH client certificates are not built (RFC 10015 2: a request of the fixed types alone is declined - Tls12ClientTests.DeclinesWhatItCannotAnswer)
+RFC5246-7.4.6-p11			option	DSA client certificates are not built (dss_sign is never answered)
+RFC5246-7.4.6-p12#2			design	TLS 1.2 tells a client no curve of the server's (no supported_groups comes from a server): our client offers its configured key, and our server takes P-256, P-384 and P-521 client keys (Tls12ClientAuthTests.AuthenticatesEveryKindOfClientKey) in uncompressed form (RFC 8422 5.1.2)
+RFC5246-7.4.6-p13			option	fixed DH client certificates are not built
+RFC5246-7.4.6-p14#*			option	fixed ECDH client certificates are not built (RFC 10015 2)
+RFC5246-7.4.6-p15			M6	our client holds one chain: choosing by the request's certificate_authorities is certificate selection's (as RFC 9846 4.3.4's rows, deferred with M2's)
+RFC5246-7.4.6-p16			M6	likewise: choosing among chains by the request's signature algorithms; with one chain the client sends it
+RFC5246-7.4.7-p5#*			option	fixed DH client authentication is not built
+RFC5246-7.4.7.1-*			option	the RSA key exchange is not built (RFC 10015 4: MUST NOT): no encrypted premaster secret is ever made or opened
+RFC5246-7.4.7.2-p5			option	fixed DH (an implicit Yc) is not built
+RFC5246-7.4.9-p9#2			spec	addressed to cipher suites that define another PRF
+RFC5246-7.4.9-p10#1			spec	addressed to future cipher suites
+RFC5246-9-p1			option	an application profile specifies otherwise, as section 9 allows: HTTP/2's TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 (RFC 9113 9.2.2: HttpsTls12Tests.ServesHttp2UnderTheSuiteHttp2Requires); RFC 9325 4.2.1 and RFC 10015 4 retire TLS_RSA_WITH_AES_128_CBC_SHA (refused: Tls12ServerRulesTests.RefusesTheHellosItMust)
+RFC5246-E.1-p7			option	a resuming hello offers TLS 1.3 beside its TLS 1.2 session: a server upgraded since answers in TLS 1.3 (RFC 9325 3.1.1's preference), the downgrade sentinel guarding the rest (Tls12ClientRulesTests.CatchesADowngradeOfItsOwnServer)
+RFC5246-E.2-p2			design	our clients send no SSL 2.0 CLIENT-HELLO: every hello is a TLS record (TlsClientTests.SendsItsClientHello)
+RFC5246-E.2-p3			option	SSL 2.0's CLIENT-HELLO is not accepted: refused unexpected_message at its first octet (Tls12ServerRulesTests.RefusesAnSsl2Hello)
+RFC5246-E.2-*			option	SSL 2.0 compatibility is not implemented (RFC 9325 3.1.1: SSL 2.0 is never negotiated)
+RFC5246-E.3-*			option	SSL 2.0 is not implemented
+RFC5246-F.1.1.3-p5			design	every key share is drawn for its own handshake (ECDHE; FFDHE in TLS 1.3) and never reused (Tls12ServerTests.FailsAtEachDraw)
+RFC5246-F.1.1.3-*			option	no DHE suite is built in TLS 1.2 (RFC 10015 3); TLS 1.3's FFDHE groups are RFC 7919's, the peer's value checked
+# ---- RFC 7627 (the extended master secret, required both ways)
+RFC7627-5.2-p5#2			design	our server never continues without the extension: it refuses such a hello (5.2-p5#1: Tls12ServerRulesTests.RefusesTheHellosItMust)
+RFC7627-5.2-p7			design	neither side continues a full handshake without the extension (the server refuses: 5.2-p5#1; the client aborts: 5.2-p6, Tls12ClientRulesTests.RefusesWhatAServerMayNotSend), and the legacy master secret is not built
+RFC7627-5.3-p1#*			design	every session our clients hold used the extended master secret (none is made without it), so no other is ever offered
+RFC7627-5.3-p5#*			design	every ticket our server issues is of a session that used the extended master secret (sealed or stored after such a handshake alone)
+RFC7627-5.3-p7			design	no session without the extension exists to be resumed, and a hello without it is refused (5.2-p5#1)
+RFC7627-5.3-p10			design	as 5.3-p1: no session of ours lacks the extension
+RFC7627-5.4-p3#1			design	no handshake's verify_data reaches the application: the engines expose none (no tls-unique channel binding)
+RFC7627-5.4-p4#1			option	the MUST beside it is taken instead: such abbreviated handshakes are aborted (5.4-p4#2)
+RFC7627-6.2-p1			design	the session hash is the suite's PRF hash, SHA-256 or SHA-384 (the six AEAD suites'), never MD5 or SHA-1 (Tls12RecordTests.MatchesNistsExtendedMasterSecretVectors)
+RFC7627-6.4-p2#2			option	SSL 3.0 is not supported (refused: 6.4-p2#1)
+# ---- RFC 8422 (ECC for TLS 1.2)
+RFC8422-2-p7			option	ECDH_anon is not built (no anonymous suite: Tls12ServerRulesTests.RefusesTheHellosItMust)
+RFC8422-2.3-*			option	ECDH_anon is not built
+RFC8422-5.3-p4			app	the certificates are the caller's; the validation reads EC public keys by RFC 5480 (M2's KeyTests, M3's X.509)
+RFC8422-5.4-p13			design	EdDSA keys only sign: ECDHE's points are X25519's and X448's u-coordinates or the NIST curves' (5.4), never an Ed25519 or Ed448 key
+RFC8422-5.9-p1#1			app	the certificates are the caller's (RFC 3279's successors, RFC 5480 and 5758, are what the validation reads)
+RFC8422-5.9-p1#2			app	likewise for EdDSA's certificates (RFC 8410: M2's KeyTests)
+RFC8422-5.9-p1#3			design	the curves built are FIPS 186-4's (P-256, P-384, P-521) and RFC 7748's and 8032's (X25519, X448, Ed25519, Ed448)
+RFC8422-6-p4#1			option	of the four: the two GCM suites are built (Tls12ServerTests.ShakesHandsInEverySuiteOfEveryKey), the two CBC ones not (RFC 9325 4.2: CBC SHOULD NOT be used; RFC 9113 Appendix A prohibits them under HTTP/2)
+# ---- RFC 5288, 5289 (the AES-GCM suites)
+RFC5288-6.2-p1#2			design	one processor seals under a key, the connection's own: its sequence number is the nonce_explicit (6.2-p1#1)
+RFC5288-6.2-p2			design	no FixedDistinct field: one processor per key
+RFC5289-3.1-p4			option	section 3.1's CBC suites with HMAC-SHA-256 and -384 are not built; section 3.2's GCM suites are (Tls12RecordTests)
+# ---- RFC 5746 (renegotiation_info without renegotiation)
+RFC5746-3.5-*			option	our client never renegotiates (a HelloRequest is answered no_renegotiation: Tls12ClientTests.IgnoresOrRefusesHelloRequests), so no renegotiating hello is ever sent
+RFC5746-3.7-*			option	our server never renegotiates: a renegotiating ClientHello is refused with no_renegotiation (Tls12ServerRulesTests.RefusesRenegotiationAndTakesWarnings)
+RFC5746-4.2-*			option	as 3.5: our client refuses every renegotiation, whatever the server
+RFC5746-4.4-*			option	as 3.7: our server refuses every renegotiation
+RFC5746-4.5-*			option	SSL 3.0 is not supported
+RFC5746-5-p3			option	renegotiation is never enabled, so no switch turns it on (RFC 9113 9.2.1 forbids it under HTTP/2; RFC 7627 5.4)
+# ---- RFC 7685 (the padding extension)
+RFC7685-3-*	client		option	our clients send no padding extension: RFC 7685 answers TLS 1.2-era servers' trouble with hellos of 256 to 511 octets; ours are TLS 1.3's (ECH pads its inner hello its own way, RFC 9849 6.1.3); a server of ours never echoes one (3-p6: Tls12ServerRulesTests.AnswersOnlyWhatTheHelloAsks)
+RFC7685-3-p1			option	as 3-p5: our clients send no padding extension
+# ---- RFC 8996 (TLS 1.0 and 1.1 deprecated)
+RFC8996-6-*			spec	updates to RFC 7525's text, which RFC 9325 3.1.1 restates (its rows are proven); DTLS is not implemented
+# ---- RFC 9852 (new protocols must require TLS 1.3)
+RFC9852-4-4#1			app	the minimum version is the caller's: HTTPASM_TLS_TLS13_ONLY, or TLS 1.2 and 1.3 (nothing below TLS 1.2 is ever offered: 4-4#2)
+RFC9852-*			spec	addressed to new protocols' specifications, and to RFC 9325's text
+# ---- RFC 10015 (obsolete key exchanges in TLS 1.2)
+RFC10015-2-3#2			design	our server asks for signing certificates alone (rsa_sign, ecdsa_sign: Tls12ClientAuthTests.AuthenticatesEveryKindOfClientKey) and verifies the client's CertificateVerify under its certified key: a fixed DH certificate cannot sign one, so none is ever accepted
+RFC10015-table-*			spec	a table summing up sections 2 to 4, whose rows are proven
+# ---- RFC 9325 (BCP 195)
+RFC9325-3.1.1-2.6.2			design	the document's TLS 1.2 rows are each proven by a test or accounted for here
+RFC9325-3.1.1-2.7.1#*			spec	addressed to the designers of new protocols
+RFC9325-3.1.2-*			option	DTLS is not implemented (M4's QUIC carries TLS 1.3 itself: RFC 9001)
+RFC9325-3.2-2.1#*			design	HTTPS here is TLS from the first octet (its own port: RFC 9110 4.2.2): no dynamic upgrade to TLS (RFC 2817) is implemented, so no plaintext ever precedes it
+RFC9325-3.2-2.2#1			M5	HSTS (RFC 6797) keeps a policy across requests and redirects: the full client's (M5's HttpClient handler); the server sends a caller's Strict-Transport-Security field as it sends any field
+RFC9325-3.2-2.2#2			app	whether a server sends Strict-Transport-Security is its application's (a response field)
+RFC9325-3.4-4.2#*			app	the ticket keys are the caller's to change (httpasm_tls13_ticket_keys_add): the engine keeps the current and the previous and overwrites an older one, whose tickets then get a full handshake (TlsResumptionTests.RotatesItsTicketKeys, TlsTicketTests.AddsRotatesAndDropsTicketKeys)
+RFC9325-3.4-6#3			option	the server answers every resumption with a key_share (psk_dhe_ke alone: 3.4-6#2)
+RFC9325-3.6-1			spec	advice to multiplexed protocols; ours, HTTP/2, keeps RFC 9113 9.2.3 (M2's rows)
+RFC9325-3.9-*			app	the deployment's: its services' configurations
+RFC9325-3.10-4			app	0-RTT is the caller's: off unless a configuration sets max_early_data, and the HTTP server marks requests that came in it for the handler (HTTPASM_REQUEST_EARLY_DATA, RFC 8470)
+RFC9325-4.2.1-1#3			option	the library's suite order puts AES-128-GCM first (TLS 1.3's list, as BoringSSL and Go order theirs): 128 bits is RFC 9325 4.1's floor, and AES-128-GCM seals a record about 12% faster (benchmarks/README.md); a configuration's own list puts AES-256-GCM first (Tls12ServerRulesTests.ChoosesInItsOrder)
+RFC9325-4.5-2			option	no DHE suite is built in TLS 1.2 (RFC 10015 3); TLS 1.3's FFDHE groups are 2048 bits and up (RFC 7919)
+RFC9325-4.5-6#1			app	the server's key is the caller's: RFC 9325's 2048-bit floor is the deployment's (the engine signs with the RSA key it is given, 1024 bits up: TlsConfigTests); our validating clients refuse an RSA key under 2048 bits anywhere in a path (PathProfileTests.RefusesRsaKeysUnderTwoThousandFortyEightBits)
+RFC9325-4.5-6#2			app	a certificate's hash is its issuer's choice; the validation verifies SHA-256, -384 and -512 and refuses SHA-1 and MD5 (4.5-6#3: CertificateVerifyTests.RefusesWhatItDoesNotVerify)
+RFC9325-7.1-4			app	the reference identity is the caller's (the client options' server name: RFC 9525 6.2)
+RFC9325-7.4-4.1#*			design	FFDHE keys (TLS 1.3's alone) are drawn per handshake: never static, never reused
+RFC9325-7.4-4.2			design	ECDH keys are drawn per handshake and never reused (Tls12ServerTests.FailsAtEachDraw), and the NIST curves' points are checked on their curve (RFC 8422 5.11: Tls12ServerRulesTests.RefusesKeyExchangesItMust)
+RFC9325-7.5-3#2			app	must-staple (RFC 7633) is the CA's and the operator's choice of certificate
+RFC9325-A-*			spec	appendix A lists the differences from RFC 7525; each is proven or accounted for at its section's rows

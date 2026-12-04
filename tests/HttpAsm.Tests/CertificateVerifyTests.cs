@@ -313,7 +313,7 @@ public sealed unsafe class CertificateVerifyTests
     /// recognizer's two compares each meet an identifier they turn away), and identifiers no one assigned.
     /// </summary>
     [Fact]
-    [Requirement("RFC9155-1-1", "RFC4055-3.1-p10")]
+    [Requirement("RFC9155-1-1", "RFC4055-3.1-p10", "RFC9325-4.5-6#3")]
     public void RefusesWhatItDoesNotVerify()
     {
         Platform.RequireLinuxX64();

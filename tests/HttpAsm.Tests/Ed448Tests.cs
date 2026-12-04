@@ -55,6 +55,7 @@ public sealed unsafe partial class Ed448Tests
     /// as is the signature under another context (an added one, or the context dropped).
     /// </summary>
     [Fact]
+    [Requirement("RFC8422-5.10-p5#1")]
     public void PassesRfc8032sVectors()
     {
         Platform.RequireLinuxX64();

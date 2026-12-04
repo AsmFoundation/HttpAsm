@@ -186,7 +186,9 @@ public sealed unsafe class TlsResumptionTests
     [MemberData(nameof(Suites))]
     [Requirement("RFC9846-4.7.1-1", "RFC9846-4.7.1-2#1", "RFC9846-4.7.1-2#4", "RFC9846-4.7.1-9.4.1", "RFC9846-2.2-5", "RFC9846-4.3.9-1",
         "RFC9846-4.3.9-2#1", "RFC9846-4.3.9-5.4.1", "RFC9846-4.3.11-8#1", "RFC9846-C.4-1#2", "RFC9846-C.4-1#3", "RFC9846-4.3.11-11#1",
-        "RFC9846-4.7.1-7")]
+        "RFC9846-4.7.1-7",
+        // (M3 step 9d) forward secrecy in resumption: our client sends a key_share, our server takes psk_dhe_ke alone
+        "RFC9325-3.4-6#1", "RFC9325-3.4-6#2")]
     public void ResumesInEverySuite(ushort suite)
     {
         Platform.RequireLinuxX64();

@@ -51,6 +51,7 @@ public sealed unsafe partial class Ed25519Tests
     /// signature refused.
     /// </summary>
     [Fact]
+    [Requirement("RFC8422-5.10-p5#1")]
     public void PassesRfc8032sVectors()
     {
         Platform.RequireLinuxX64();

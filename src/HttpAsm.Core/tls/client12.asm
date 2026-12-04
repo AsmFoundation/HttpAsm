@@ -244,7 +244,10 @@ ha_tls12_client_hello:
     ; type the table does not know (count: every present one is a known one)
     ; (a 64-bit mask: renegotiation_info is index 37 - every OR below takes rcx whole, as an OR
     ; into ecx would zero the high half and with it that bit)
-    mov     rcx, (1 << HTTPASM_TLS_EXT_EXTENDED_MASTER_SECRET) | (1 << HTTPASM_TLS_EXT_RENEGOTIATION_INFO) | (1 << HTTPASM_TLS_EXT_EC_POINT_FORMATS) | (1 << HTTPASM_TLS_EXT_SESSION_TICKET) | (1 << HTTPASM_TLS_EXT_RECORD_SIZE_LIMIT)
+    ; (supported_groups too, M3 step 9d: every hello of ours lists it - a server answering with it
+    ; answers what we sent; no TLS 1.2 document defines it there, servers in the wild send it, and
+    ; it is tolerated, unused, as BoringSSL does - tls/extensions.asm judges its syntax)
+    mov     rcx, (1 << HTTPASM_TLS_EXT_EXTENDED_MASTER_SECRET) | (1 << HTTPASM_TLS_EXT_RENEGOTIATION_INFO) | (1 << HTTPASM_TLS_EXT_EC_POINT_FORMATS) | (1 << HTTPASM_TLS_EXT_SESSION_TICKET) | (1 << HTTPASM_TLS_EXT_RECORD_SIZE_LIMIT) | (1 << HTTPASM_TLS_EXT_SUPPORTED_GROUPS)
     cmp     byte [rbx + httpasm_tls13_connection.server_name], 0
     je      .sent_name
     or      rcx, 1 << HTTPASM_TLS_EXT_SERVER_NAME
@@ -616,6 +619,11 @@ ha_tls12_client_message:
     xor     eax, eax
     cmp     dword [rbx + httpasm_tls13_connection.state], TS_CONNECTED
     jne     .answer
+    ; (M3 step 9d) after our close_notify nothing more of ours goes - it said "the sender will not
+    ; send any more messages" (RFC 9846 6.1; RFC 5246 7.2.1): the request is refused unanswered,
+    ; reported all the same (as TLS 1.3's KeyUpdate request after our close is owed, never sent)
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_CLOSED
+    jnz     .renegotiation_refused
     mov     word [rbp + M2_MESSAGE], (HTTPASM_TLS_ALERT_NO_RENEGOTIATION << 8) | 1   ; warning
     mov     esi, HTTPASM_TLS_CONTENT_ALERT
     lea     rdx, [rbp + M2_MESSAGE]
@@ -623,6 +631,7 @@ ha_tls12_client_message:
     xor     r8d, r8d
     call    ha_tls_out_record               ; (no room: the warning is dropped, the request
                                             ;  refused all the same)
+.renegotiation_refused:
     mov     eax, TM_RENEGOTIATION           ; (the caller learns of it: NONE's flag - an HTTP/2
     jmp     .answer                         ;  client ends the connection on it, RFC 9113 9.2.1)
 
@@ -937,6 +946,32 @@ ha_tls12_client_message:
     cmp     eax, HTTPASM_KEY_RSA_PSS
     ja      .unsupported_certificate        ; (another key under an RSA suite)
 .kind_known:
+    ; (M3 step 9d) an ECDSA leaf's curve among the groups our hello listed: the server's key
+    ; "MUST ... use a curve ... supported by the client" (RFC 8422 2.1), which TLS 1.2 says by
+    ; supported_groups alone - its schemes bind no curve - so a key on a curve we did not list is
+    ; refused illegal_parameter (as BoringSSL's BAD_ECC_CERT); RSA and EdDSA keys hold no curve
+    mov     ecx, HTTPASM_TLS_GROUP_SECP256R1
+    cmp     eax, HTTPASM_KEY_P256
+    je      .leaf_curve
+    mov     ecx, HTTPASM_TLS_GROUP_SECP384R1
+    cmp     eax, HTTPASM_KEY_P384
+    je      .leaf_curve
+    mov     ecx, HTTPASM_TLS_GROUP_SECP521R1
+    cmp     eax, HTTPASM_KEY_P521
+    jne     .curve_known
+.leaf_curve:
+    mov     rsi, [rbx + httpasm_tls13_connection.config]
+    mov     edx, [rsi + httpasm_tls13_client_config.group_count]
+    lea     rsi, [rsi + httpasm_tls13_client_config.groups]
+.leaf_curve_next:
+    test    edx, edx
+    jz      .illegal                        ; (not one of ours: our hello never listed it)
+    cmp     [rsi], cx
+    je      .curve_known
+    add     rsi, 2
+    dec     edx
+    jmp     .leaf_curve_next
+.curve_known:
     ; the signature over client_random, server_random and the parameters, three parts
     lea     rax, [rbx + httpasm_tls13_connection.client_random]
     mov     [rbp + M2_PARTS], rax
@@ -1276,7 +1311,10 @@ ha_tls12_client_message:
     test    byte [rbx + httpasm_tls13_connection.tls12], T2_TICKET
     cmovnz  ecx, edx
     mov     [rbx + httpasm_tls13_connection.state], ecx
-    xor     eax, eax
+    ; (M3 step 9d) the ServerHelloDone ends the server's flight, so it ends its record: what the
+    ; server sends next answers our flight, which it cannot have read yet - octets after it are a
+    ; flight sent too soon (TM_BOUNDARY: unexpected_message, as BoringSSL's EXCESS_HANDSHAKE_DATA)
+    mov     eax, TM_BOUNDARY
     jmp     .answer
 .flight_internal:
     mov     eax, -HTTPASM_TLS_ALERT_INTERNAL_ERROR
@@ -1385,7 +1423,11 @@ ha_tls12_client_message:
     mov     dword [rbx + httpasm_tls13_connection.tickets_pending], 1
 .connected:
     mov     dword [rbx + httpasm_tls13_connection.state], TS_CONNECTED
-    mov     eax, TM_CONNECTED
+    ; (M3 step 9d) the server's Finished ends the handshake, so it ends its record (TM_BOUNDARY):
+    ; nothing handshake may follow it there - a HelloRequest packed with it, say, which RFC 5246
+    ; 7.4.1.1 would have the client take as a renegotiation request on a connection that has not
+    ; reported its handshake yet (unexpected_message, as BoringSSL)
+    mov     eax, TM_CONNECTED | TM_BOUNDARY
     jmp     .answer
 
 .unexpected:

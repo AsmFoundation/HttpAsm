@@ -675,6 +675,12 @@ ha_tls_server_message:
     mov     rsi, r12
     mov     rdx, r13
     call    ha_tls12_server_hello
+    ; (M3 step 9d) a TLS 1.2 hello ends its record (TM_BOUNDARY), as the first TLS 1.3 one does:
+    ; the client's next flight answers ours, which it cannot have read yet - octets after the hello
+    ; are a flight sent too soon (unexpected_message, as BoringSSL's EXCESS_HANDSHAKE_DATA)
+    test    eax, eax
+    jnz     .answer
+    mov     eax, TM_BOUNDARY
     jmp     .answer
 
 .first_hello:

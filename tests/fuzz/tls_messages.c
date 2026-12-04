@@ -5,7 +5,8 @@
  *
  * The input: octet 0 picks the reader (a ClientHello, a ServerHello, an EncryptedExtensions
  * block, a CertificateRequest, a Certificate, a CertificateVerify, a NewSessionTicket, a
- * KeyUpdate, or the extension walk alone under the message bit octet 1 picks), the rest is the
+ * KeyUpdate, or the extension walk alone under the message bit octet 1 picks - TLS 1.3's seven
+ * messages and (M3 step 9d) a TLS 1.2 ServerHello's, HTTPASM_TLS_IN_SH12), the rest is the
  * body. For every input, at every CPU tier (fuzz.h), it requires:
  *   - an answer the reader may give: 0 (a KeyUpdate's 0 or 1, a Certificate's count of entries)
  *     or minus decode_error, illegal_parameter, or missing_extension (a CertificateRequest's);
@@ -22,14 +23,22 @@
 #include "fuzz.h"
 
 /* The model's table: each known type and the messages it may be in (RFC 9846 4.3, the IANA
- * registry's TLS 1.3 column, TLS 1.2's extensions in a ClientHello only), by index. */
+ * registry's TLS 1.3 column, TLS 1.2's extensions in a ClientHello only), by index - and (M3 step
+ * 9d) the TLS 1.2 ServerHello's column, 128 (HTTPASM_TLS_IN_SH12): what TLS 1.2's documents let a
+ * server answer with - server_name, max_fragment_length and status_request (RFC 6066), use_srtp
+ * (5764), heartbeat (6520), ALPN (7301), signed_certificate_timestamp (6962), the certificate
+ * types (7250), encrypt_then_mac (7366), extended_master_secret (7627), record_size_limit (8449),
+ * session_ticket (5077), renegotiation_info (5746), ec_point_formats (8422) - and supported_groups,
+ * which no document puts there but servers send (tolerated); none of TLS 1.3's own. */
+#define SH12 128
 static const struct { uint16_t type; uint8_t allowed; } known[HTTPASM_TLS_EXTENSIONS] = {
-    { 0, 1 | 4 | 16 }, { 1, 1 | 4 }, { 5, 1 | 16 | 8 }, { 10, 1 | 4 }, { 11, 1 }, { 13, 1 | 16 }, { 14, 1 | 4 },
-    { 15, 1 | 4 }, { 16, 1 | 4 }, { 18, 1 | 16 | 8 }, { 19, 1 | 4 }, { 20, 1 | 4 }, { 21, 1 }, { 22, 1 }, { 23, 1 },
-    { 27, 1 | 16 }, { 28, 1 | 4 }, { 34, 1 | 16 | 8 }, { 35, 1 }, { 39, 1 | 4 }, { 41, 1 | 2 }, { 42, 1 | 4 | 32 },
+    { 0, 1 | 4 | 16 | SH12 }, { 1, 1 | 4 | SH12 }, { 5, 1 | 16 | 8 | SH12 }, { 10, 1 | 4 | SH12 }, { 11, 1 | SH12 },
+    { 13, 1 | 16 }, { 14, 1 | 4 | SH12 }, { 15, 1 | 4 | SH12 }, { 16, 1 | 4 | SH12 }, { 18, 1 | 16 | 8 | SH12 },
+    { 19, 1 | 4 | SH12 }, { 20, 1 | 4 | SH12 }, { 21, 1 }, { 22, 1 | SH12 }, { 23, 1 | SH12 },
+    { 27, 1 | 16 }, { 28, 1 | 4 | SH12 }, { 34, 1 | 16 | 8 }, { 35, 1 | SH12 }, { 39, 1 | 4 }, { 41, 1 | 2 }, { 42, 1 | 4 | 32 },
     { 43, 1 | 2 | 64 }, { 44, 1 | 64 }, { 45, 1 }, { 47, 1 | 16 }, { 48, 16 }, { 49, 1 }, { 50, 1 | 16 },
     { 51, 1 | 2 | 64 }, { 52, 1 | 16 | 8 }, { 55, 1 | 4 }, { 56, 1 | 4 }, { 57, 1 | 4 }, { 58, 1 | 4 },
-    { 0xFD00, 1 }, { 0xFE0D, 1 | 64 | 4 }, { 0xFF01, 1 },
+    { 0xFD00, 1 }, { 0xFE0D, 1 | 64 | 4 }, { 0xFF01, 1 | SH12 },
 };
 
 static uint8_t seen[65536 / 8];
@@ -94,7 +103,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t n)
     if (n > FUZZ_MAX || n < 2)
         return 0;
     int reader = data[0] % 9;
-    int bit = 1 << (data[1] % 7);
+    /* the walk alone's message: TLS 1.3's seven and (M3 step 9d) the TLS 1.2 ServerHello's */
+    int bit = 1 << (data[1] % 8);
     const uint8_t *body = data + 1;
     size_t length = n - 1;
     int64_t first = 0;

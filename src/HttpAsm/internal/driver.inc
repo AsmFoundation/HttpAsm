@@ -339,20 +339,27 @@ endstruc
 ; .tout is a separate buffer of four whole records (.tout_bulk), back to the block's own once
 ; everything went.
 ; -----------------------------------------------------------------------------
-TLS_IN_SIZE         equ 17408   ; ciphertext read: one whole record at the most (2^14 + 256 + 5)
-                                ; and part of the next
+TLS_IN_SIZE         equ 19456   ; ciphertext read: one whole record at the most and part of the
+                                ; next - (M3 step 9) TLS 1.2's framing takes 2^14 + 2048 octets of
+                                ; fragment (RFC 5246 6.2.3; TLS 1.3's 2^14 + 256), so such a record
+                                ; must fit whole to be judged (record_overflow once opened): a
+                                ; smaller tin would wait for room that never comes
 TLS_OUT_SIZE        equ 17408   ; ciphertext to send: a whole record at a time at least
 TLS_ALIGN           equ 64
-; TLS_RECORD_MAX: the largest record the driver seals, one of 2^14 octets of data (header, data,
-; type, tag); TLS_OUT_BULK: .tout while a large answer waits - four of them, so a send takes
+    times -(TLS_IN_SIZE < HTTPASM_TLS_RECORD_HEADER + HTTPASM_TLS12_CIPHERTEXT_MAX) db 0
+; TLS_RECORD_MAX: the largest record the driver seals, one of 2^14 octets of data with either
+; version's overhead at its larger (header, data, and TLS 1.2's explicit nonce of AES-GCM - 8 -
+; and tag, more than TLS 1.3's type octet and tag: M3 step 9); TLS_OUT_BULK: .tout while a large
+; answer waits - four of them, so a send takes
 ; 64 KiB at a time (M2 step 6g, measured: a 64 KiB .tout with whole records cost 21% less CPU a
 ; MiB than 17 KiB with records cut to the engine's span, every round of five - a MiB in 16
 ; sends instead of 60 gave about half of that, alone 1.117, and whole records the rest; the
 ; engine's span one record larger instead gave nothing measurable). Allocated only for that
 ; answer and freed after it, so idle connections and small answers keep the 17 KiB of the
 ; block alone.
-TLS_RECORD_MAX      equ HTTPASM_TLS_RECORD_HEADER + 16384 + 1 + HTTPASM_TLS_TAG
+TLS_RECORD_MAX      equ HTTPASM_TLS_RECORD_HEADER + 16384 + HTTPASM_TLS12_EXPLICIT_NONCE + HTTPASM_TLS_TAG
 TLS_OUT_BULK        equ 4 * TLS_RECORD_MAX
+    times -(TLS_OUT_SIZE < TLS_RECORD_MAX) db 0     ; (the block's tout holds a whole record)
 
 struc tlsc
     .engine:            resb httpasm_tls13_connection_size  ; first: TLS_ALIGN-aligned
@@ -562,6 +569,8 @@ extern ha_h2_free           ; (rdi = conn): frees the HTTP/2 state; deferred str
 extern ha_h2_goodbye        ; (rdi = conn): GOAWAY(NO_ERROR) and one best-effort send, before a close
 extern ha_h2_notice         ; (rdi = conn) -> eax 1 if closed: a graceful stop's GOAWAY(2^31 - 1), flushed
 extern ha_h2_sweep          ; (rdi = conn): every stream judged on its own progress; stuck ones 408 or reset
+extern ha_h2_renegotiation  ; (rdi = conn): (M3 step 9d) a TLS renegotiation came - RFC 9113 9.2.1's connection
+                            ;   error: GOAWAY(PROTOCOL_ERROR), or a close with nothing said before HTTP/2 began
 extern ha_check_fields      ; (rdi = fields, esi = count, edx = HA_CHECK_*) -> eax 0 or HTTPASM_ERROR_*
 extern ha_status_reason     ; (edi = status) -> rax = its reason phrase, edx = its length (0: none)
 extern ha_tls_open          ; (rdi = conn) -> eax 0, -ENOMEM, -EINVAL: its TLS layer (HTTPS, tls.asm)

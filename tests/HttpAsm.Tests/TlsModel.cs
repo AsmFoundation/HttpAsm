@@ -712,7 +712,10 @@ internal static class TlsModel
             message = retry ? 64 : 2;
         }
 
-        int least = type == 1 ? 7 : 6;
+        // a ServerHello's block: extensions<6..2^16-1> (RFC 9846 4.2.3). A ClientHello's: RFC 9846 4.2.2's <7..> binds a
+        // hello that offers TLS 1.3, and one shorter cannot (supported_versions naming 0x0304 takes 7 octets alone), so
+        // it is a TLS 1.2 hello, whose block is RFC 5246 7.4.1.2's <0..2^16-1> (M3 step 9d)
+        int least = type == 1 ? 0 : 6;
         if (b.Length - at < 2 || U16(b, at) != b.Length - at - 2 || U16(b, at) < least)
         {
             return Fail(DecodeError);

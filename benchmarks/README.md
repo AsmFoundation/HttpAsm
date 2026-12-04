@@ -72,7 +72,9 @@ round, in one process pinned to one CPU, in a new random order each round. Four 
   its CA under a P-384 root, as received and validated by both clients for its name - since 7c
   also with the leaf's OCSP response stapled by both servers and judged by both clients, the
   response `bench.sh` makes afresh each run) and 64 KiB
-  of records each way under each suite, the library's client and server talking through memory,
+  of records each way under each suite - and since M3 step 9d the same over TLS 1.2 (a full
+  handshake with an ECDSA P-256 or an RSA-2048 key, a resumption, the three ECDHE_ECDSA suites'
+  records), both sides held to TLS 1.2 -, the library's client and server talking through memory,
   beside OpenSSL's libssl doing the same through memory BIOs - the protocol's work alone, no
   socket. It needs `BENCH_TLS_DIR`'s keys and the chain, which `bench.sh` makes. `HTTPASM_BENCH_OPENSSL=3.5.9` races
   `openssl.sh`'s shared build of the pinned OpenSSL 3.5.9 instead of the machine's 3.0.13 (3.0
@@ -269,6 +271,28 @@ LIB_B=/path/to/before ROUNDS=5 benchmarks/tls.sh 10   # the A/B: the tree agains
 ```
 
 ## Results
+
+**2026-12-04: TLS 1.2 against OpenSSL, in process (M3 step 9d).** `tls/handshake/TLS 1.2, *` and
+`tls/records/TLS_ECDHE_ECDSA_*` (new rows: both sides HTTPASM_TLS_TLS12_ONLY, OpenSSL's contexts held to
+TLS 1.2 with the same suite and group), 41 rounds, against the machine's OpenSSL 3.0.13 and the pinned 3.5.9;
+a handshake is both sides' whole work, a resumption the abbreviated handshake with its renewed ticket (no
+ECDHE: TLS 1.2 resumes on the master secret alone), a records case 64 KiB in 16 KiB records:
+
+| Case | v3 | v1 | OpenSSL 3.5.9 | OpenSSL 3.0.13 | |
+|---|---:|---:|---:|---:|---|
+| handshake, X25519, ECDSA P-256 | 182 us | 238 us | 461 us | 626 us | 2.5x 3.5.9 |
+| handshake, X25519, RSA-2048 | 691 us | 1,493 us | 1,046 us | 1,211 us | 1.51x 3.5.9 |
+| resumption, X25519 | 23.5 us | 50.2 us | 105 us | 112 us | 4.5x 3.5.9 |
+| records, AES-128-GCM | 17.4 us (3.75 octets/ns) | 962 us | 31.6 us | 32.3 us | 1.81x 3.5.9 |
+| records, AES-256-GCM | 19.6 us (3.34) | 1,138 us | 35.7 us | 36.1 us | 1.82x 3.5.9 |
+| records, ChaCha20-Poly1305 | 74.0 us (0.89) | 134 us | 84.8 us | 85.4 us | 1.15x 3.5.9 |
+
+The same run corrected TLS 1.3's resumption row (above, 2026-12-01: its rival had never resumed).
+`bench.sh ab 946bc8c8 --suite tls` (9b and 9c's commit) over three processes found no difference in
+any of the 34 TLS 1.3 and 1.2 rows at either tier - the conformance fixes of 9d cost nothing - and
+`tls.sh` with `LIB_B` that build's library, three rounds ([2243](results/2026-12-04-2243-tls.md)): CPU
+per request of the build before over this one's 1.017 (handshakes), 1.001 (HTTP/1.1), 1.046 (HTTP/2),
+1.010 (1 MiB bulk), no round of HTTP/2 below 1.03 - the driver's TLS 1.2 changes nothing dearer.
 
 **2026-12-04: Certificate Transparency's judgment (M3 step 8a).** `rivals/ct_check/*` (new rows), 41
 rounds: `tests/native/transparency.h`'s Let's Encrypt end entity from its DER to the verdict, against
@@ -998,11 +1022,16 @@ server in 16 KiB records and opened by the client:
 | handshake, X25519, ECDSA P-256 | 191 us | 296 us | 577 us | 756 us | 3.0x 3.5.9 |
 | handshake, X25519MLKEM768, ECDSA P-256 | 227 us | 465 us | 732 us | - | 3.2x 3.5.9 |
 | handshake, X25519, RSA-2048 | 707 us | 1,583 us | 1,213 us | 1,457 us | 1.71x 3.5.9 |
-| resumption, X25519 | 114 us | 200 us | 569 us | 740 us | 5.0x 3.5.9 |
+| resumption, X25519 | 114 us | 200 us | 326 us | 377 us | 2.9x 3.5.9 |
 | records, AES-128-GCM | 19.1 us (3.50 octets/ns) | 984 us | 32.8 us | 34.0 us | 1.72x 3.5.9 |
 | records, AES-256-GCM | 21.7 us (3.09) | 1,160 us | 37.3 us | 39.6 us | 1.72x 3.5.9 |
 | records, ChaCha20-Poly1305 | 76.5 us (0.88) | 137 us | 89.6 us | 90.4 us | 1.17x 3.5.9 |
 | records, AES-128-GCM, the configuration's memory alone | 25.4 us (2.64) | 1,026 us | 32.9 us | 34.0 us | 1.29x 3.5.9 |
+
+(Corrected 2026-12-04, M3 step 9d: the resumption row's rival never resumed - `suite_tls.c` freed
+each OpenSSL connection without `SSL_set_shutdown`'s flags, which marks its session not
+resumable, so 569 and 740 us were full handshakes; with the flags set and the session's reuse
+checked before the row is timed, OpenSSL resumes in 326 and 377 us. The published 5.0x was 2.9x.)
 
 The suite's first run had OpenSSL 1.84x faster at records (62.7 us against 34.0), though the
 AEADs alone race ahead of OpenSSL's (`rivals/aes_128_gcm_seal`, and the open cases below).

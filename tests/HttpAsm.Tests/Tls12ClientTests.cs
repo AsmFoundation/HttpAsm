@@ -160,7 +160,9 @@ public sealed class Tls12ClientTests
     [Theory]
     [MemberData(nameof(KindsAndSuites))]
     [Requirement("RFC5246-7.4.9-p4", "RFC7627-4-p8", "RFC8422-2.1-p1", "RFC8422-2.1-p2", "RFC8422-2.2-p1", "RFC8422-5.10-p6",
-        "RFC5246-7.4.3-p19#1", "RFC5246-7.4.1.3-p8", "RFC5246-6.2.1-p1#1", "RFC5246-7.1-p3", "RFC5246-7.1-p5#1", "RFC9846-E-3#4")]
+        "RFC5246-7.4.3-p19#1", "RFC5246-7.4.1.3-p8", "RFC5246-6.2.1-p1#1", "RFC5246-7.1-p3", "RFC5246-7.1-p5#1", "RFC9846-E-3#4",
+        // (M3 step 9d) RFC 8422 6's GCM suites among ours, each ECDHE (forward secrecy)
+        "RFC8422-6-p4#2", "RFC9325-4.1-2.7.1#1")]
     public void ShakesHandsInEverySuiteOfEveryKey(string kind, ushort suite, ushort scheme)
     {
         Platform.RequireLinuxX64();
@@ -194,7 +196,9 @@ public sealed class Tls12ClientTests
     /// <param name="group">The group.</param>
     [Theory]
     [MemberData(nameof(EcdheGroups))]
-    [Requirement("RFC8422-5.10-p1", "RFC8422-5.10-p3", "RFC8422-5.10-p6", "RFC8422-5.1-p12#2", "RFC5246-7.4.2-p21#2")]
+    [Requirement("RFC8422-5.10-p1", "RFC8422-5.10-p3", "RFC8422-5.10-p6", "RFC8422-5.1-p12#2", "RFC5246-7.4.2-p21#2",
+        // (M3 step 9d) uncompressed points on every curve; P-256 and X25519 among the groups
+        "RFC8422-5.1.2-p2#1", "RFC9325-4.2.1-3#2")]
     public void ExchangesInEveryGroup(ushort group)
     {
         Platform.RequireLinuxX64();
@@ -241,6 +245,56 @@ public sealed class Tls12ClientTests
         Complete(client, server);
         Assert.Equal((uint)scheme, client.Negotiated().Scheme);
         Converse(client, server);
+    }
+
+    /// <summary>
+    /// (M3 step 9d) RFC 5246 4.7: an RSASSA-PKCS1-v1_5 signature's DigestInfo "MUST be DER-encoded", its hash's parameters
+    /// NULL, "but implementations MUST accept both without parameters and with NULL parameters". The server's
+    /// ServerKeyExchange under rsa_pkcs1_sha256, -384 or -512, signed over each DigestInfo: the NULL parameters (.NET's own
+    /// signature, and the same octets written by hand) and none at all - each verified, the handshake connected under the
+    /// scheme. Any other encoding is refused decrypt_error (51): parameters that are not NULL (an empty OCTET STRING), the
+    /// outer length in BER's long form (not DER), the digest under another hash's identifier - the verification compares
+    /// the two fixed encodings whole, parsing nothing out of the signature. (TLS 1.3's legacy code points keep the NULL
+    /// form alone, RFC 9963 4.2: RsaTests' Wycheproof MissingNull case holds httpasm_rsa_verify_pkcs1 to it.)
+    /// </summary>
+    /// <param name="scheme">rsa_pkcs1_sha256, -384 or -512.</param>
+    [Theory]
+    [InlineData((ushort)0x0401)]
+    [InlineData((ushort)0x0501)]
+    [InlineData((ushort)0x0601)]
+    [Requirement("RFC5246-4.7-p5#1", "RFC5246-4.7-p5#3")]
+    public void TakesEitherDigestInfoForm(ushort scheme)
+    {
+        Platform.RequireLinuxX64();
+        int length = (scheme >> 8) switch { 4 => 32, 5 => 48, _ => 64 };
+        byte arc = (byte)((scheme >> 8) - 3);                           // id-sha256's last arc 1, -384's 2, -512's 3
+        byte[] Algorithm(byte last, byte[] parameters) =>
+            [0x30, (byte)(11 + parameters.Length), 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, last, .. parameters];
+        byte[] Prefix(byte[] algorithm) => [0x30, (byte)(algorithm.Length + 2 + length), .. algorithm, 0x04, (byte)length];
+        byte[] withNull = Prefix(Algorithm(arc, [0x05, 0x00]));
+        foreach ((string what, (ushort, Func<byte[], byte[]>) signer, bool taken) in new (string, (ushort, Func<byte[], byte[]>), bool)[]
+        {
+            ("the NULL parameters, .NET's signature", Tls12TestServer.SignerFor("rsa2048", scheme), true),
+            ("the NULL parameters", Tls12TestServer.Pkcs1SignerWith("rsa2048", scheme, withNull), true),
+            ("no parameters", Tls12TestServer.Pkcs1SignerWith("rsa2048", scheme, Prefix(Algorithm(arc, []))), true),
+            ("an empty OCTET STRING for parameters", Tls12TestServer.Pkcs1SignerWith("rsa2048", scheme, Prefix(Algorithm(arc, [0x04, 0x00]))), false),
+            ("the outer length in BER's long form", Tls12TestServer.Pkcs1SignerWith("rsa2048", scheme, [0x30, 0x81, .. withNull[1..]]), false),
+            ("another hash's identifier", Tls12TestServer.Pkcs1SignerWith("rsa2048", scheme, Prefix(Algorithm((byte)(arc % 3 + 1), [0x05, 0x00]))), false),
+        })
+        {
+            using TlsClientHarness client = Client();
+            using var server = new Tls12TestServer("rsa2048") { Signer = signer };
+            if (taken)
+            {
+                Complete(client, server);
+                Assert.True(client.Negotiated().Scheme == scheme, what);
+                continue;
+            }
+
+            server.Take(client.TakeOutput());
+            uint? alert = Alert(client.ReceiveAll(server.Flight()));
+            Assert.True(alert == 51, $"{what}: alert {alert}");
+        }
     }
 
     /// <summary>
@@ -296,7 +350,7 @@ public sealed class Tls12ClientTests
     /// 3: the name was used), taken.
     /// </summary>
     [Fact]
-    [Requirement("RFC7301-3.1-p7#2", "RFC7301-3.1-p7#3", "RFC7301-3.2-p3#1", "RFC6066-3-p13#3")]
+    [Requirement("RFC7301-3.1-p7#2", "RFC7301-3.1-p7#3", "RFC7301-3.2-p3#1", "RFC6066-3-p13#3", "RFC9325-3.7-1", "RFC9325-3.8-1")]
     public unsafe void NegotiatesAProtocolAndANameInTls12()
     {
         Platform.RequireLinuxX64();
@@ -532,7 +586,9 @@ public sealed class Tls12ClientTests
     [MemberData(nameof(OurKeys))]
     [Requirement("RFC5246-7.3-p12", "RFC5246-7.4.4-p11", "RFC5246-7.4.4-p12#1", "RFC5246-7.4.4-p12#2", "RFC5246-7.4.8-p6#1",
         "RFC5246-7.4.8-p6#2", "RFC5246-7.4.8-p2", "RFC5246-7.4.7-p2#1", "RFC8422-3.1-p1", "RFC9155-5-1#1", "RFC5246-7.4.4-p9", "RFC5246-7.4.6-p10",
-        "RFC5246-7.4.6-p12#1")]
+        "RFC5246-7.4.6-p12#1",
+        // (M3 step 9d) our certificate fits the request: an ECDSA or EdDSA-capable key for ecdsa_sign
+        "RFC8422-5.6-p4", "RFC5246-7.4.6-p5")]
     public void AuthenticatesWithEveryKind(string kind, ushort[] schemes, ushort suite, ushort scheme)
     {
         Platform.RequireLinuxX64();
@@ -559,6 +615,9 @@ public sealed class Tls12ClientTests
         { "SHA-512 alone (no transcript of ours runs under it)", "p256", [1, 64], [0x0603] },
         { "rsae for an RSASSA-PSS key", "rsa-pss", [1, 64], [0x0804, 0x0401] },
         { "PKCS#1 v1.5 for an RSASSA-PSS key", "rsa-pss", [1], [0x0401, 0x0501] },
+        // (M3 step 9d) the fixed Diffie-Hellman types alone - rsa_fixed_dh, dss_fixed_dh, rsa_fixed_ecdh, ecdsa_fixed_ecdh:
+        // no certificate of ours carries DH parameters (RFC 10015 2: clients SHOULD NOT use them)
+        { "the fixed (EC)DH types alone", "p256", [3, 4, 65, 66], [0x0403, 0x0804] },
     };
 
     /// <summary>
@@ -572,7 +631,9 @@ public sealed class Tls12ClientTests
     /// <param name="schemes">Its schemes.</param>
     [Theory]
     [MemberData(nameof(Declines))]
-    [Requirement("RFC5246-1.2-p12", "RFC5246-7.4.6-p2#1", "RFC5246-7.4.2-p10", "RFC8422-3-p4#1", "RFC5246-7.3-p12")]
+    [Requirement("RFC5246-1.2-p12", "RFC5246-7.4.6-p2#1", "RFC5246-7.4.2-p10", "RFC8422-3-p4#1", "RFC5246-7.3-p12",
+        // (M3 step 9d) the ClientKeyExchange as ever, no CertificateVerify; no fixed DH certificate ever offered
+        "RFC8422-3-p4#2", "RFC10015-2-3#1")]
     public void DeclinesWhatItCannotAnswer(string what, string? kind, byte[] types, ushort[] schemes)
     {
         Platform.RequireLinuxX64();
@@ -590,10 +651,13 @@ public sealed class Tls12ClientTests
     /// Finished messages still verify, and nothing reports it; after it, each is answered by a warning
     /// no_renegotiation (RFC 5746 4.2: we never renegotiate), sealed, and reported (NONE's
     /// HTTPASM_TLS_EVENT_RENEGOTIATION, for a protocol that makes it an error), and the connection carries on; a
-    /// HelloRequest with a body is decode_error.
+    /// HelloRequest with a body is decode_error. After our own close_notify (M3 step 9d) one is reported and answered by
+    /// nothing: close_notify promised that nothing more of ours goes.
     /// </summary>
     [Fact]
-    [Requirement("RFC5246-7.4.1.1-p5", "RFC5246-7.4.1.1-p9", "RFC5746-4.2-p2#2", "RFC5246-7.4-p4#2")]
+    [Requirement("RFC5246-7.4.1.1-p5", "RFC5246-7.4.1.1-p9", "RFC5746-4.2-p2#2", "RFC5246-7.4-p4#2",
+        // (M3 step 9d) renegotiation refused whatever the server: RFC 5746 4.2's recommendation, RFC 7627 5.4's rule
+        "RFC5746-4.2-p2#1", "RFC7627-5.4-p3#2")]
     public void IgnoresOrRefusesHelloRequests()
     {
         Platform.RequireLinuxX64();
@@ -624,6 +688,21 @@ public sealed class Tls12ClientTests
         breaking.Take(broken.TakeOutput());
         TlsServerHarness.Received bad = broken.Receive(breaking.HelloRequest([1]));
         Assert.True(bad.Answer == -1 && bad.Event.Alert == 50, $"answer {bad.Answer}, alert {bad.Event.Alert}");
+
+        // (M3 step 9d) after our close_notify nothing more of ours goes (RFC 9846 6.1, RFC 5246 7.2.1: "the sender will
+        // not send any more messages"): a HelloRequest then is refused unanswered - reported, no warning queued - and the
+        // server's data is still read
+        using TlsClientHarness closing = Client();
+        using var closed = new Tls12TestServer("p256");
+        Complete(closing, closed);
+        Assert.Equal(0, closing.Close());
+        closed.Take(closing.TakeOutput());
+        Assert.Equal((1, 0), closed.Alerts[^1]);
+        TlsServerHarness.Received late = closing.Receive(closed.HelloRequest());
+        Assert.True(late.Answer > 0 && late.Event.Kind == TlsEngine.EventNone && late.Event.Flags == TlsEngine.EventRenegotiation,
+            $"a HelloRequest after our close: {late.Answer} {late.Event.Kind} {late.Event.Flags} {late.Event.Alert}");
+        Assert.Empty(closing.TakeOutput());
+        Assert.Equal(TlsEngine.EventData, closing.Receive(closed.SealData([7])).Event.Kind);
     }
 
     /// <summary>
@@ -656,6 +735,79 @@ public sealed class Tls12ClientTests
         Assert.True(r.Answer == -1 && r.Event.Alert == 10, $"answer {r.Answer}, alert {r.Event.Alert}");
         server.Take(client.TakeOutput());
         Assert.Equal((2, 10), server.Alerts[^1]);
+    }
+
+    /// <summary>
+    /// (M3 step 9d; BoGo SendSNIWarningAlert) A warning-level alert before the ServerHello, while no version is settled
+    /// and our hello offered TLS 1.2: the server may be TLS 1.2's, and one that does not recognize the name may continue
+    /// the handshake (RFC 6066 3), its warning-level unrecognized_name - only NOT RECOMMENDED there - sent before its
+    /// ServerHello. The engine takes it as TLS 1.2 takes a warning: a record that brings nothing, reported as nothing
+    /// (NONE, no flags), answered by nothing, never in the transcript - so both Finished messages still verify - and the
+    /// handshake goes on, to TLS 1.2 or to TLS 1.3 alike (the version settles after it). A fatal-level one there is the
+    /// server's failure, reported as the peer's and answered by nothing; a flood of warnings ends as any run of records
+    /// that bring nothing (TE_IGNORED_MAX, 32): the 33rd is unexpected_message. Where TLS 1.3's rule holds instead (every
+    /// alert an error) is <see cref="Tls12ClientRulesTests.RefusesAWarningAlertSpeakingTls13"/>.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC6066-3-p7#2", "RFC6066-3-p7#3")]
+    public void TakesAWarningAlertBeforeTheServerHello()
+    {
+        Platform.RequireLinuxX64();
+        byte[] warning = TlsTestClient.Plain(21, [1, 112]);                // warning (1), unrecognized_name (112)
+
+        // a TLS 1.2 server: the warning, then its whole handshake - connected, the data both ways
+        using (TlsClientHarness client = Client())
+        using (var server = new Tls12TestServer("p256"))
+        {
+            server.Take(client.TakeOutput());
+            List<TlsServerHarness.Received> answers = client.ReceiveAll([.. warning, .. server.Flight()]);
+            Assert.True(answers.All(a => a.Answer > 0), $"TLS 1.2, the server's flight: alert {Alert(answers)}");
+            Assert.True(answers[0].Event.Kind == TlsEngine.EventNone && answers[0].Event.Flags == 0,
+                $"the warning: kind {answers[0].Event.Kind}, flags {answers[0].Event.Flags}");
+            server.Take(client.TakeOutput());
+            Assert.True(server.ClientFinished, $"our Finished did not verify (wrong: {server.ClientFinishedWrong})");
+            answers.AddRange(client.ReceiveAll(server.Finish()));
+            Assert.True(Connected(answers) is not null, $"TLS 1.2, the server's end: alert {Alert(answers)}");
+            Assert.Empty(server.Alerts);                                    // (nothing answered the warning)
+            Converse(client, server);
+        }
+
+        // a TLS 1.3 server: the warning, then its ServerHello and flight - the version settled after the warning
+        using (var server = new TlsTestServer())
+        using (var client = new TlsClientHarness(groups: [TlsEngine.X25519], shareCount: 1))
+        {
+            Assert.Equal(0, client.InitAnswer);
+            List<TlsServerHarness.Received> answers = client.ReceiveAll([.. warning, .. server.Answer(client.TakeOutput())]);
+            Assert.True(answers.All(a => a.Answer > 0) && Connected(answers) is not null, $"TLS 1.3: alert {Alert(answers)}");
+            server.Take(client.TakeOutput());
+            Assert.True(server.ClientFinished, "TLS 1.3: our Finished did not verify");
+            Assert.Empty(server.Alerts);
+        }
+
+        // a fatal-level unrecognized_name: the server's failure, answered by nothing
+        using (TlsClientHarness client = Client())
+        {
+            client.TakeOutput();
+            TlsServerHarness.Received r = client.Receive(TlsTestClient.Plain(21, [2, 112]));
+            Assert.True(r.Answer == -1 && r.Event.Alert == 112 && (r.Event.Flags & TlsEngine.EventPeer) != 0,
+                $"fatal: answer {r.Answer}, alert {r.Event.Alert}, flags {r.Event.Flags}");
+            Assert.Empty(client.TakeOutput());
+        }
+
+        // a flood: 32 warnings taken, the 33rd in a row unexpected_message
+        using (TlsClientHarness client = Client())
+        {
+            client.TakeOutput();
+            for (int i = 0; i < 32; i++)
+            {
+                TlsServerHarness.Received taken = client.Receive(warning);
+                Assert.True(taken.Answer > 0 && taken.Event.Kind == TlsEngine.EventNone, $"warning {i}: answer {taken.Answer}, alert {taken.Event.Alert}");
+            }
+
+            TlsServerHarness.Received r = client.Receive(warning);
+            Assert.True(r.Answer == -1 && r.Event.Alert == 10 && (r.Event.Flags & TlsEngine.EventPeer) == 0,
+                $"the 33rd: answer {r.Answer}, alert {r.Event.Alert}, flags {r.Event.Flags}");
+        }
     }
 
     /// <summary>
@@ -759,6 +911,34 @@ public sealed class Tls12ClientTests
     }
 
     /// <summary>
+    /// (M3 step 9d) supported_groups in a TLS 1.2 ServerHello - which no TLS 1.2 document defines there, and servers in
+    /// the wild send all the same (BoringSSL tolerates it for them, BoGo's SupportedCurves-ServerHello-TLS12) - is
+    /// tolerated: its syntax judged (a NamedGroupList: a list whose length is not its data's rest is decode_error), its
+    /// groups unused, the handshake completing as without it. Our hello sent the extension, so it is no unrequested one
+    /// (RFC 5246 7.4.1.4's unsupported_extension).
+    /// </summary>
+    [Fact]
+    public void ToleratesTheServersSupportedGroups()
+    {
+        Platform.RequireLinuxX64();
+        using (TlsClientHarness client = Client())
+        using (var server = new Tls12TestServer("p256"))
+        {
+            server.Extra.Add((10, [0, 4, 0, 0x1D, 0, 0x17]));
+            Complete(client, server);
+            Converse(client, server);
+        }
+
+        using (TlsClientHarness client = Client())
+        using (var server = new Tls12TestServer("p256"))
+        {
+            server.Extra.Add((10, [0, 5, 0, 0x1D, 0, 0x17]));
+            server.Take(client.TakeOutput());
+            Assert.Equal(50u, Alert(client.ReceiveAll(server.Flight())));
+        }
+    }
+
+    /// <summary>
     /// A warning that finds no room is dropped, the record that asked for it refused all the same: with our output full
     /// of data no one took, a HelloRequest after the handshake is answered by nothing (no warning no_renegotiation
     /// queued, the output as it was) and the connection carries on; once the data is taken, the next one is warned.
@@ -825,8 +1005,9 @@ public sealed class Tls12ClientTests
             Converse(client, server);
         }
 
-        // (x25519 alone: the default shares' private parts - ML-KEM's - would not fit a max_message of 3,000)
-        using var small = new TlsClientHarness(maxMessage: 3000, groups: [TlsEngine.X25519]);
+        // (x25519 shared alone: the default shares' private parts - ML-KEM's - would not fit a max_message of 3,000;
+        // P-256 listed after it, the server's certificate's curve - RFC 8422 2.1)
+        using var small = new TlsClientHarness(maxMessage: 3000, groups: [TlsEngine.X25519, TlsEngine.Secp256r1], shareCount: 1);
         Assert.Equal(0, small.InitAnswer);
         using var near = new Tls12TestServer("p256") { SessionTicket = true, Ticket = RandomNumberGenerator.GetBytes(2900) };
         Assert.Equal(0u, Connected(Complete(small, near)));

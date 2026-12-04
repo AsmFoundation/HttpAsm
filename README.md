@@ -146,7 +146,8 @@ has every run, its method and the candidates it rejected.
 
 Cleartext: four workers each, 2026-11-27. HTTPS: one worker each, TLS 1.3 with X25519, ECDSA
 P-256 and AES-128-GCM, 2026-12-01. In one process, the TLS engine does 3.0x OpenSSL 3.5.9's
-handshakes, 5.0x its resumptions and 1.72x its AES-128-GCM records.
+handshakes, 2.9x its resumptions and 1.72x its AES-128-GCM records; over TLS 1.2, 2.5x its
+handshakes and 4.5x its resumptions (2026-12-04).
 
 ## Quick start
 

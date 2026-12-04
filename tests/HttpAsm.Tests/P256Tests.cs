@@ -41,6 +41,7 @@ public sealed unsafe partial class P256Tests
     /// verified, since a deterministic k is still a valid one.
     /// </summary>
     [Fact]
+    [Requirement("RFC9325-4.2-7#2")]
     public void MatchesRfc6979sVectors()
     {
         Platform.RequireLinuxX64();
@@ -107,6 +108,7 @@ public sealed unsafe partial class P256Tests
     /// <see cref="Digests.Sha224"/>).
     /// </summary>
     [Fact]
+    [Requirement("RFC8422-5.10-p4#1")]
     public void PassesNistsEcdsaVectors()
     {
         Platform.RequireLinuxX64();

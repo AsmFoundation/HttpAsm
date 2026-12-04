@@ -46,10 +46,10 @@ public sealed class HttpsClientTests
     }
 
     /// <summary>The client's saved session through httpasm_client_session: asked with no room
-    /// (minus its length), then copied into exactly that room.</summary>
+    /// (minus its length), then copied into exactly that room (M3 step 9d's TLS 1.2 tests share it).</summary>
     /// <param name="client">The client.</param>
     /// <returns>The session, or null when there is none.</returns>
-    private static unsafe byte[]? Session(AsmClient client)
+    internal static unsafe byte[]? Session(AsmClient client)
     {
         long needed = Native.ClientSession(client.Handle, null, 0);
         if (needed == 0)
@@ -79,6 +79,72 @@ public sealed class HttpsClientTests
         Assert.True(client is not null, $"httpasm_client_connect_tls: {error}");
         Assert.Equal(0, error);
         return client;
+    }
+
+    /// <summary>
+    /// (M3 step 9d) The C client forgets the session of a connection a fatal alert ended over TLS 1.3 as over TLS 1.2
+    /// (RFC 9846 6: the PSKs of a failed connection's tickets "SHOULD be discarded if possible";
+    /// HttpsTls12Tests.TheCClientForgetsTheSessionOfAFailedConnection holds TLS 1.2 to RFC 5246 7.2's MUST): the TLS 1.3
+    /// model as the server (<see cref="TlsTestServer"/> over a socket) answers the first request with a NewSessionTicket
+    /// and the answer - httpasm_client_session then holds the session the ticket made - and the second with its fatal
+    /// internal_error: that send fails with the server's alert, and httpasm_client_session answers 0 from then on.
+    /// </summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    [Requirement("RFC9846-6-3#4")]
+    public async Task ForgetsTheSessionOfAFailedConnection()
+    {
+        Platform.RequireLinuxX64();
+        byte[] answer = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        using var model = new TlsTestServer();
+        Task serving = Task.Run(() =>
+        {
+            using Socket socket = listener.AcceptSocket();
+            socket.ReceiveTimeout = 10_000;
+            socket.Send(model.Answer(HttpsTls12Tests.ReadRecord(socket)));     // the hello: one record
+            while (!model.ClientFinished)
+            {
+                model.Take(HttpsTls12Tests.ReadRecord(socket));
+            }
+
+            while (model.Data.Count == 0)
+            {
+                model.Take(HttpsTls12Tests.ReadRecord(socket));
+            }
+
+            socket.Send([.. model.Ticket([]), .. model.Seal(23, answer)]);     // a ticket with the first answer
+            int first = model.Data.Count;
+            while (model.Data.Count == first)
+            {
+                model.Take(HttpsTls12Tests.ReadRecord(socket));
+            }
+
+            socket.Send(model.Seal(21, [2, 80]));                               // fatal internal_error for the second
+            try
+            {
+                while (true)
+                {
+                    model.Take(HttpsTls12Tests.ReadRecord(socket));
+                }
+            }
+            catch (Exception e) when (e is EndOfStreamException or SocketException)
+            {
+                // the client's end, a FIN or a reset
+            }
+        }, TestContext.Current.CancellationToken);
+        using (var settings = new HttpsClientConfig(Http11))
+        using (AsmClient client = Connect(((IPEndPoint)listener.LocalEndpoint).Port, settings))
+        {
+            ClientResult first = client.Send("GET", "/");
+            Assert.True(first.Result == 0, $"the first request: {first.Result}");
+            Assert.NotNull(Session(client));
+            Assert.Equal(-(TlsAlert + TlsPeer + 80), client.Send("GET", "/").Result);
+            Assert.Null(Session(client));
+        }
+
+        await serving.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
     }
 
     /// <summary>

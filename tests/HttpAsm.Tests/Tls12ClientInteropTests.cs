@@ -41,7 +41,7 @@ public sealed class Tls12ClientInteropTests
     /// <param name="suite">The suite.</param>
     [Theory]
     [MemberData(nameof(SslStreamServers))]
-    [Requirement("RFC5246-7.4.9-p4", "RFC7627-5.2-p2", "RFC8422-2.1-p1", "RFC8422-2.2-p1")]
+    [Requirement("RFC5246-7.4.9-p4", "RFC7627-5.2-p2", "RFC8422-2.1-p1", "RFC8422-2.2-p1", "RFC7627-5.1-p3", "RFC9325-3.1.1-2.5.1")]
     public void ConnectsToSslStreamInTls12(string kind, TlsCipherSuite suite)
     {
         Platform.RequireLinuxX64();
@@ -89,9 +89,10 @@ public sealed class Tls12ClientInteropTests
         Assert.Equal(ours.Certificate, seenByServer);
     }
 
-    /// <summary>The openssl binaries a run has: the PATH's (3.0 in the WSL image), and 3.5.9 when built.</summary>
+    /// <summary>The openssl binaries a run has: the PATH's (3.0 in the WSL image), and 3.5.9 when built (also the server
+    /// side's, <see cref="Tls12InteropTests"/>'s s_client runs).</summary>
     /// <returns>Their paths.</returns>
-    private static IEnumerable<string> OpenSsls() =>
+    internal static IEnumerable<string> OpenSsls() =>
         new[] { "openssl", Environment.GetEnvironmentVariable("HTTPASM_OPENSSL35") }.OfType<string>().Where(o => o.Length > 0 && (o == "openssl" || File.Exists(o))).Distinct();
 
     /// <summary>
@@ -137,7 +138,9 @@ public sealed class Tls12ClientInteropTests
     [InlineData("p521", (ushort)0x0403)]
     [InlineData("ed25519", (ushort)0x0807)]
     [InlineData("ed448", (ushort)0x0808)]
-    [Requirement("RFC5246-7.4.3-p19#1", "RFC8422-5.10-p6")]
+    [Requirement("RFC5246-7.4.3-p19#1", "RFC8422-5.10-p6",
+        // (M3 step 9d) EdDSA as RFC 8032 computes it, Ed448 under the empty context: OpenSSL's signatures verify
+        "RFC8422-5.10-p5#1", "RFC8422-5.10-p5#2")]
     public void VerifiesEveryKindOfOpenSslKeyInTls12(string kind, ushort scheme)
     {
         Platform.RequireLinuxX64();

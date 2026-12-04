@@ -11,7 +11,8 @@
  * (M3 step 9c) With tls12 set before tc_prepare the same world speaks TLS 1.2: the server HTTPASM_TLS_TLS12_ONLY asking
  * for the client's certificate (its SCT list then in the ServerHello), the client authenticating with the end entity's
  * own key and chain (its CertificateVerify under P-256), each side drawing from its own counter (the client's draws
- * apart from the server's, so a replay of the client alone draws as the recording did). The recording is the whole
+ * apart from the server's, so a replay of the client alone draws as the recording did); the client lists P-256 after
+ * x25519 (9d: the server's ECDSA key's curve, which a TLS 1.2 hello must name - RFC 8422 2.1). The recording is the whole
  * exchange: the server's flight and, after the client's answer, its ChangeCipherSpec and Finished (flight holds both);
  * the client's hello and answer are kept too (hello, answer), for tc_server's replay of the server's side.
  */
@@ -212,6 +213,12 @@ static int tc_prepare(tc_world *w)
         w->client_config.random_context = &w->client_draws;
         w->server_config.random_context = &w->server_draws;
         w->server_draws = 0;
+        /* (M3 step 9d) P-256 among the client's groups beside x25519: TLS 1.2 names the curves a client takes by
+           supported_groups alone - its signature schemes bind none - so a server whose ECDSA key's curve the hello
+           does not list refuses it with handshake_failure (RFC 8422 2.1, server12.asm's .key_curve). x25519 stays
+           the key exchange's: the server's one group, the client's first (share_count 1: TLS 1.3's shares only) */
+        w->client_config.groups[1] = HTTPASM_TLS_GROUP_SECP256R1;
+        w->client_config.group_count = 2;
         client_failed = httpasm_tls13_client_config_init(&w->client_config, chain, lengths, 2, w->client_certificate,
                                                          sizeof w->client_certificate) != 0;
     } else {

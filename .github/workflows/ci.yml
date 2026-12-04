@@ -60,12 +60,14 @@
 #      a pinned commit) against tests/bogo/shim.c, the engine driven through the C ABI: every
 #      test that runs must pass; what the engine lacks answers "unimplemented" (skipped), and
 #      tests/bogo/config.json disables the rest of what differs, each with its reason (RFC 9846's
-#      own rules where BoringSSL's differ, features of M3 and later).
+#      own rules where BoringSSL's differ, features of M3 and later; since M3 step 9d TLS 1.2's
+#      tests run too - about 1,080 pass - and the entries say where RFC 5246 and its successors
+#      differ from BoringSSL).
 #   3c. tests/tlsfuzzer/run.sh (M2 step 6d): tlsfuzzer and tlslite-ng at pinned commits, in a
-#      venv of pinned packages, against tests/interop/serve.c (httpasm-serve) in the twelve
-#      configurations of tests/tlsfuzzer/httpasm.json: 59 script runs, about 20,000 probes;
-#      every script must pass, its expected failures (-x) and exclusions (-e) each explained in
-#      the configuration.
+#      venv of pinned packages, against tests/interop/serve.c (httpasm-serve) in the sixteen
+#      configurations of tests/tlsfuzzer/httpasm.json (M3 step 9d added TLS 1.2's four): 86
+#      script runs, about 46,000 probes; every script must pass, its expected failures (-x) and
+#      exclusions (-e) each explained in the configuration.
 #   3d. tests/interop/run.sh (M2 step 6e): our server (httpasm-serve) and client (httpasm-peer)
 #      against curl, OpenSSL 3.0 and 3.5.9, GnuTLS, BoringSSL's bssl, rustls's examples, nginx,
 #      h2o, and Chromium and Firefox through Playwright: every case must pass, and with
@@ -123,7 +125,10 @@ jobs:
     # (6 minutes here, its scripts one at a time: about as long on the runner, plus the venv's
     # packages): 85. M2 step 6e adds interop (2 minutes of cases; the first run builds bssl and
     # rustls's examples and fetches Playwright's browsers, minutes more, cached after): 100.
-    timeout-minutes: 100
+    # 2026-12-04: the runs took 68 to 71 minutes; M3 step 9d adds TLS 1.2 to BoGo (1,079 tests
+    # pass where 658 did) and tlsfuzzer (86 script runs where 59 were: 18 minutes on this desktop
+    # where 6 were) and the tls12_post fuzzer: 120.
+    timeout-minutes: 120
     env:
       HTTPASM_REQUIRE_LINUX: "1"
       DOTNET_NOLOGO: "1"
@@ -201,15 +206,15 @@ jobs:
         # tests/bogo/run.sh fetches BoringSSL's source at its pinned commit (the runner alone, a Go
         # test package; nothing of BoringSSL's C is built), compiles the runner with the Go
         # toolchain its go.mod names (GOTOOLCHAIN=auto fetches it) and runs its 8,000 cases:
-        # the shim answers "unimplemented" for what the engine lacks (TLS 1.2 and older, DTLS,
+        # the shim answers "unimplemented" for what the engine lacks (TLS 1.1 and older, DTLS,
         # QUIC: skipped, counted), and a failure among the rest fails the step
         run: bash tests/bogo/run.sh Release
 
-      - name: tlsfuzzer - its TLS 1.3 scripts against httpasm-serve (every script passes; httpasm.json's expected failures and exclusions each say why)
+      - name: tlsfuzzer - its TLS 1.3 and TLS 1.2 scripts against httpasm-serve (every script passes; httpasm.json's expected failures and exclusions each say why)
         # tests/tlsfuzzer/run.sh builds tests/interop/serve.c against the Release library, fetches
         # tlsfuzzer and tlslite-ng at their pinned commits, makes a venv of the pinned packages
         # (ecdsa; brotli, zstandard and zstd; kyber-py) and runs tlsfuzzer's scripts_retention.py
-        # over the twelve server configurations: a script that fails fails the step
+        # over the sixteen server configurations: a script that fails fails the step
         run: bash tests/tlsfuzzer/run.sh Release
 
       - name: Interop peers - the system's (GnuTLS, nginx, h2o; ninja for BoringSSL's bssl)

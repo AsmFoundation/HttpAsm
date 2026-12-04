@@ -19,7 +19,15 @@
  *   tls/records/<suite>     64 KiB of application data sealed by the server in records of 16
  *                           KiB and opened by the client, on a connection made once:
  *                           TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384,
- *                           TLS_CHACHA20_POLY1305_SHA256 (octets per ns: the throughput).
+ *                           TLS_CHACHA20_POLY1305_SHA256 (octets per ns: the throughput);
+ *   (M3 step 9d) TLS 1.2's: tls/handshake/TLS 1.2, ... - a full handshake with an ECDSA P-256 key
+ *                           and with an RSA-2048 key (ECDHE over X25519, AES-128-GCM, the
+ *                           extended master secret; the ticket inside the handshake), and a
+ *                           resumption by that ticket (the abbreviated handshake) - and
+ *                           tls/records/TLS_ECDHE_ECDSA_WITH_<AEAD>: the three AEADs' records.
+ *                           Both clients offer TLS 1.3 and 1.2 (a client meeting a TLS 1.2
+ *                           server: its TLS 1.3 share made, unused); both servers speak TLS 1.2
+ *                           alone; each side's version checked once before its row is timed.
  * Outside the validated case neither client judges the server's certificate (OpenSSL's runs
  * with SSL_VERIFY_NONE; our engine without a trust store), so both do the same work. In the
  * validated case both do all of it: our client with a trust store holding the root and the
@@ -94,7 +102,15 @@
  *   validate 1 (6f): both clients validate the server's chain against BENCH_TLS_DIR's root.crt for
  *            "localhost" (the key must be "chain": the only one a root vouches for);
  *   staple   1 (7c): both servers staple staple.der to the leaf's entry, and both validating
- *            clients ask for it and judge it, the end entity alone, hard (validate must be 1). */
+ *            clients ask for it and judge it, the end entity alone, hard (validate must be 1);
+ *   tls12    1 (M3 step 9d): TLS 1.2 - both clients offer TLS 1.3 and 1.2 (as a client meeting a
+ *            TLS 1.2 server does: its TLS 1.3 share made and unused), both servers speak TLS 1.2
+ *            alone (ours HTTPASM_TLS_TLS12_ONLY; OpenSSL's maximum version TLS 1.2, ossl_suite12 its
+ *            one suite); ours negotiates suite's TLS 1.2 twin for the key's kind, so ossl_suite12
+ *            names that twin; and both clients list group2 too (P-256: RFC 8422 2.1 - an ECDSA
+ *            certificate's curve must be one the client lists, which both servers check), its share
+ *            not made (share_count 1);
+ *   group2   tls12's second listed group (0: none), ossl_group then naming both. */
 typedef struct tls_config {
     const char *label;
     uint16_t group;
@@ -106,34 +122,54 @@ typedef struct tls_config {
     int minimum;
     int validate;
     int staple;
+    int tls12;
+    const char *ossl_suite12;
+    uint16_t group2;
 } tls_config;
 
 static const tls_config handshake_configs[] = {
-    { "X25519, ECDSA P-256", HTTPASM_TLS_GROUP_X25519, "X25519", "p256", 0, 0x1301, "TLS_AES_128_GCM_SHA256", 0, 0, 0 },
+    { "X25519, ECDSA P-256", HTTPASM_TLS_GROUP_X25519, "X25519", "p256", 0, 0x1301, "TLS_AES_128_GCM_SHA256", 0, 0, 0, 0, NULL, 0 },
     { "X25519MLKEM768, ECDSA P-256", HTTPASM_TLS_GROUP_X25519MLKEM768, "X25519MLKEM768", "p256", 0, 0x1301,
-      "TLS_AES_128_GCM_SHA256", 0, 0, 0 },
-    { "X25519, RSA-2048", HTTPASM_TLS_GROUP_X25519, "X25519", "rsa2048", 0, 0x1301, "TLS_AES_128_GCM_SHA256", 0, 0, 0 },
-    { "resumption, X25519", HTTPASM_TLS_GROUP_X25519, "X25519", "p256", 1, 0x1301, "TLS_AES_128_GCM_SHA256", 0, 0, 0 },
+      "TLS_AES_128_GCM_SHA256", 0, 0, 0, 0, NULL, 0 },
+    { "X25519, RSA-2048", HTTPASM_TLS_GROUP_X25519, "X25519", "rsa2048", 0, 0x1301, "TLS_AES_128_GCM_SHA256", 0, 0, 0, 0, NULL, 0 },
+    { "resumption, X25519", HTTPASM_TLS_GROUP_X25519, "X25519", "p256", 1, 0x1301, "TLS_AES_128_GCM_SHA256", 0, 0, 0, 0, NULL, 0 },
     /* (6f) the same chain twice: as received, then validated - the rows' difference is the
      * validation (the CA's certificate on the wire is in both) */
-    { "X25519, ECDSA P-256 chain", HTTPASM_TLS_GROUP_X25519, "X25519", "chain", 0, 0x1301, "TLS_AES_128_GCM_SHA256", 0, 0, 0 },
+    { "X25519, ECDSA P-256 chain", HTTPASM_TLS_GROUP_X25519, "X25519", "chain", 0, 0x1301, "TLS_AES_128_GCM_SHA256", 0, 0, 0, 0, NULL, 0 },
     { "X25519, ECDSA P-256 chain, validated", HTTPASM_TLS_GROUP_X25519, "X25519", "chain", 0, 0x1301,
-      "TLS_AES_128_GCM_SHA256", 0, 1, 0 },
+      "TLS_AES_128_GCM_SHA256", 0, 1, 0, 0, NULL, 0 },
     /* (7c) and validated with the leaf's response stapled and judged: the rows' difference from the
      * one above is the staple - its octets on the wire, and the response's judgment */
     { "X25519, ECDSA P-256 chain, validated, stapled", HTTPASM_TLS_GROUP_X25519, "X25519", "chain", 0, 0x1301,
-      "TLS_AES_128_GCM_SHA256", 0, 1, 1 },
+      "TLS_AES_128_GCM_SHA256", 0, 1, 1, 0, NULL, 0 },
+    /* (M3 step 9d) TLS 1.2: a full handshake with each kind of key (its ticket inside it), and a
+     * resumption by that ticket - the abbreviated handshake (ours renews the ticket in it, as
+     * 9b decided; OpenSSL's sends none while the ticket's key is current: ours does that work more) */
+    { "TLS 1.2, X25519, ECDSA P-256", HTTPASM_TLS_GROUP_X25519, "X25519:P-256", "p256", 0, 0x1301, "TLS_AES_128_GCM_SHA256", 0,
+      0, 0, 1, "ECDHE-ECDSA-AES128-GCM-SHA256", HTTPASM_TLS_GROUP_SECP256R1 },
+    { "TLS 1.2, X25519, RSA-2048", HTTPASM_TLS_GROUP_X25519, "X25519:P-256", "rsa2048", 0, 0x1301, "TLS_AES_128_GCM_SHA256", 0,
+      0, 0, 1, "ECDHE-RSA-AES128-GCM-SHA256", HTTPASM_TLS_GROUP_SECP256R1 },
+    { "TLS 1.2 resumption, X25519", HTTPASM_TLS_GROUP_X25519, "X25519:P-256", "p256", 1, 0x1301, "TLS_AES_128_GCM_SHA256", 0, 0,
+      0, 1, "ECDHE-ECDSA-AES128-GCM-SHA256", HTTPASM_TLS_GROUP_SECP256R1 },
 };
 
 static const tls_config record_configs[] = {
-    { "TLS_AES_128_GCM_SHA256", HTTPASM_TLS_GROUP_X25519, "X25519", "p256", 0, 0x1301, "TLS_AES_128_GCM_SHA256", 0, 0, 0 },
-    { "TLS_AES_256_GCM_SHA384", HTTPASM_TLS_GROUP_X25519, "X25519", "p256", 0, 0x1302, "TLS_AES_256_GCM_SHA384", 0, 0, 0 },
+    { "TLS_AES_128_GCM_SHA256", HTTPASM_TLS_GROUP_X25519, "X25519", "p256", 0, 0x1301, "TLS_AES_128_GCM_SHA256", 0, 0, 0, 0, NULL, 0 },
+    { "TLS_AES_256_GCM_SHA384", HTTPASM_TLS_GROUP_X25519, "X25519", "p256", 0, 0x1302, "TLS_AES_256_GCM_SHA384", 0, 0, 0, 0, NULL, 0 },
     { "TLS_CHACHA20_POLY1305_SHA256", HTTPASM_TLS_GROUP_X25519, "X25519", "p256", 0, 0x1303,
-      "TLS_CHACHA20_POLY1305_SHA256", 0, 0, 0 },
+      "TLS_CHACHA20_POLY1305_SHA256", 0, 0, 0, 0, NULL, 0 },
     /* the configuration's memory alone, as src/HttpAsm/tls.asm gives a connection's engine: the
      * record size the HTTPS driver sends with (the cost of records cut to the flight's span) */
     { "TLS_AES_128_GCM_SHA256, minimum memory", HTTPASM_TLS_GROUP_X25519, "X25519", "p256", 0, 0x1301,
-      "TLS_AES_128_GCM_SHA256", 1, 0, 0 },
+      "TLS_AES_128_GCM_SHA256", 1, 0, 0, 0, NULL, 0 },
+    /* (M3 step 9d) TLS 1.2's records under each AEAD (an ECDSA key: the ECDHE_ECDSA twins) - RFC
+     * 5288's explicit nonce and RFC 7905's IV, 5246 6.2.3.3's additional data */
+    { "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256", HTTPASM_TLS_GROUP_X25519, "X25519:P-256", "p256", 0, 0x1301,
+      "TLS_AES_128_GCM_SHA256", 0, 0, 0, 1, "ECDHE-ECDSA-AES128-GCM-SHA256", HTTPASM_TLS_GROUP_SECP256R1 },
+    { "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384", HTTPASM_TLS_GROUP_X25519, "X25519:P-256", "p256", 0, 0x1302,
+      "TLS_AES_256_GCM_SHA384", 0, 0, 0, 1, "ECDHE-ECDSA-AES256-GCM-SHA384", HTTPASM_TLS_GROUP_SECP256R1 },
+    { "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256", HTTPASM_TLS_GROUP_X25519, "X25519:P-256", "p256", 0, 0x1303,
+      "TLS_CHACHA20_POLY1305_SHA256", 0, 0, 0, 1, "ECDHE-ECDSA-CHACHA20-POLY1305", HTTPASM_TLS_GROUP_SECP256R1 },
 };
 
 /* The handshake and record configurations together: the rival's states, one per config. */
@@ -213,7 +249,9 @@ static const tls_config *ours_pending;
  * record failed or did not come whole.
  *   b  the build; s  the state (its wire buffer); from, to  the two connections;
  *   connected  set to 1 when `to` reports CONNECTED; tickets  += the TICKET events' tickets
- *   (a client's), may be NULL. */
+ *   (a client's), may be NULL - and (M3 step 9d) a TLS 1.2 client's one ticket, which comes inside
+ *   the handshake: CONNECTED's HTTPASM_TLS_EVENT_SESSION, its session at index 0 until the next
+ *   receive (saved for a resumption case as a TICKET's is). */
 static int pump(const bench_build *b, ours_state *s, httpasm_tls13_connection *from, httpasm_tls13_connection *to,
                 int *connected, int *tickets)
 {
@@ -237,7 +275,12 @@ static int pump(const bench_build *b, ours_state *s, httpasm_tls13_connection *f
             *connected = 1;
         if (e.kind == HTTPASM_TLS_EVENT_TICKET && tickets != NULL)
             *tickets += (int)e.length;
-        if (e.kind == HTTPASM_TLS_EVENT_TICKET && s->config->resume && s->session_length == 0) {
+        /* (9d) a TLS 1.2 session: the ticket the handshake carried, saved before the next receive
+         * moves index 0 on (a build before 9b sets no such flag: its TLS 1.2 cases have no row) */
+        int session = e.kind == HTTPASM_TLS_EVENT_CONNECTED && (e.flags & HTTPASM_TLS_EVENT_SESSION) != 0;
+        if (session && tickets != NULL)
+            *tickets += 1;
+        if ((e.kind == HTTPASM_TLS_EVENT_TICKET || session) && s->config->resume && s->session_length == 0) {
             int64_t m = b->api.httpasm_tls13_session_save(to, 0, s->session, sizeof s->session);
             if (m > 0)
                 s->session_length = (size_t)m;
@@ -317,6 +360,11 @@ static int ours_init(const bench_build *b, void *memory, size_t size)
     s->server.suite_count = 1;
     s->server.tickets = 2;
     s->server.ticket_keys = &s->tickets;
+    /* (9d) a TLS 1.2 case: the server speaks TLS 1.2 alone (its one ticket goes inside the
+     * handshake: tickets' count is TLS 1.3's); a build without the flag refuses it in config_init,
+     * and the case has no row for it */
+    if (s->config->tls12)
+        s->server.flags |= HTTPASM_TLS_TLS12_ONLY;
     if (s->config->staple) {
         /* (7c) the leaf's response, stapled to a client that asks (init reads it, checks it is a
          * successful OCSPResponse and builds the stapled twin: the -3 below sizes the buffer for
@@ -351,6 +399,12 @@ static int ours_init(const bench_build *b, void *memory, size_t size)
     s->client.time = b->api.httpasm_tls_time;
     s->client.groups[0] = s->config->group;
     s->client.group_count = 1;
+    if (s->config->group2 != 0) {
+        /* (9d) listed, not shared: the server's ECDSA key's curve among the client's groups (RFC
+         * 8422 2.1), its ECDHE still the first group's */
+        s->client.groups[1] = s->config->group2;
+        s->client.group_count = 2;
+    }
     s->client.share_count = 1;
     s->client.suites[0] = s->config->suite;
     s->client.suite_count = 1;
@@ -396,6 +450,24 @@ static int ours_init(const bench_build *b, void *memory, size_t size)
         return -1;
     memset(s->s, 0, sizeof *s->s);
     memset(s->c, 0, sizeof *s->c);
+    /* (9d) a TLS 1.2 case's version, once: both engines report 0x0303 after a handshake (a server
+     * that negotiated TLS 1.3 after all would time the wrong protocol); a build without
+     * httpasm_tls13_version (before 9b) has no row - found by name, as the validated case's calls */
+    if (s->config->tls12) {
+        int (*version)(const httpasm_tls13_connection *);
+        *(void **)&version = dlsym(b->handle, "httpasm_tls13_version");
+        if (version == NULL || ours_handshake(b, s, 0, 1) != 0)
+            return -1;
+        int server_version = version(s->s), client_version = version(s->c);
+        b->api.httpasm_tls13_wipe(s->s);
+        b->api.httpasm_tls13_wipe(s->c);
+        s->session_length = 0;                  /* (a resumption's session is the block below's) */
+        if (server_version != 0x0303 || client_version != 0x0303) {
+            fprintf(stderr, "bench: tls: the build negotiated %04x/%04x, not TLS 1.2: the case has no row for it\n", server_version,
+                    client_version);
+            return -1;
+        }
+    }
     /* a resumption's session: one full handshake's first ticket (pump saves it); then one
      * resumption, kept to see that the session was taken (a full handshake would cost more and
      * pass for one) */
@@ -502,11 +574,13 @@ static struct {
     SSL_CTX *(*SSL_CTX_new)(const SSL_METHOD *);
     long (*SSL_CTX_ctrl)(SSL_CTX *, int, long, void *);
     int (*SSL_CTX_set_ciphersuites)(SSL_CTX *, const char *);
+    int (*SSL_CTX_set_cipher_list)(SSL_CTX *, const char *);  /* (9d) TLS 1.2's suites */
     int (*SSL_CTX_use_certificate_chain_file)(SSL_CTX *, const char *);
     int (*SSL_CTX_use_PrivateKey_file)(SSL_CTX *, const char *, int);
     void (*SSL_CTX_set_verify)(SSL_CTX *, int, void *);
     SSL *(*SSL_new)(SSL_CTX *);
     void (*SSL_free)(SSL *);
+    void (*SSL_set_shutdown)(SSL *, int);               /* (9d) ossl_free_pair: the session kept */
     void (*SSL_set_connect_state)(SSL *);
     void (*SSL_set_accept_state)(SSL *);
     void (*SSL_set_bio)(SSL *, BIO *, BIO *);
@@ -516,6 +590,7 @@ static struct {
     int (*SSL_set_session)(SSL *, SSL_SESSION *);
     SSL_SESSION *(*SSL_get1_session)(SSL *);
     int (*SSL_session_reused)(const SSL *);
+    int (*SSL_version)(const SSL *);                    /* (9d) a TLS 1.2 case's version, checked once */
     int (*SSL_CTX_load_verify_locations)(SSL_CTX *, const char *, const char *);  /* (6f) the root */
     int (*SSL_set1_host)(SSL *, const char *);          /* (6f) the name the leaf must hold */
     long (*SSL_get_verify_result)(const SSL *);         /* (6f) X509_V_OK: the chain validated */
@@ -550,6 +625,7 @@ static struct {
 #define OSSL_CTRL_SET_GROUPS_LIST 92
 #define OSSL_CTRL_SET_MIN_PROTO_VERSION 123
 #define OSSL_CTRL_SET_MAX_PROTO_VERSION 124
+#define OSSL_TLS1_2_VERSION 0x0303
 #define OSSL_TLS1_3_VERSION 0x0304
 #define OSSL_FILETYPE_PEM 1
 #define OSSL_VERIFY_NONE 0
@@ -563,6 +639,9 @@ static struct {
 #define OSSL_CTRL_GET_TLSEXT_STATUS_REQ_OCSP_RESP 70
 #define OSSL_CTRL_SET_TLSEXT_STATUS_REQ_OCSP_RESP 71
 #define OSSL_TLSEXT_STATUSTYPE_ocsp 1
+/* (9d) SSL_set_shutdown's flags (ssl.h): both set, a connection counts as cleanly closed */
+#define OSSL_SENT_SHUTDOWN 1
+#define OSSL_RECEIVED_SHUTDOWN 2
 #define OSSL_TLSEXT_ERR_OK 0
 #define OSSL_TLSEXT_ERR_ALERT_FATAL 2
 #define OSSL_OCSP_RESPONSE_STATUS_SUCCESSFUL 0
@@ -594,11 +673,13 @@ static int ossl_load(void)
     OSSL_FIND(ssl, SSL_CTX_new)
     OSSL_FIND(ssl, SSL_CTX_ctrl)
     OSSL_FIND(ssl, SSL_CTX_set_ciphersuites)
+    OSSL_FIND(ssl, SSL_CTX_set_cipher_list)
     OSSL_FIND(ssl, SSL_CTX_use_certificate_chain_file)
     OSSL_FIND(ssl, SSL_CTX_use_PrivateKey_file)
     OSSL_FIND(ssl, SSL_CTX_set_verify)
     OSSL_FIND(ssl, SSL_new)
     OSSL_FIND(ssl, SSL_free)
+    OSSL_FIND(ssl, SSL_set_shutdown)
     OSSL_FIND(ssl, SSL_set_connect_state)
     OSSL_FIND(ssl, SSL_set_accept_state)
     OSSL_FIND(ssl, SSL_set_bio)
@@ -608,6 +689,7 @@ static int ossl_load(void)
     OSSL_FIND(ssl, SSL_set_session)
     OSSL_FIND(ssl, SSL_get1_session)
     OSSL_FIND(ssl, SSL_session_reused)
+    OSSL_FIND(ssl, SSL_version)
     OSSL_FIND(ssl, SSL_CTX_load_verify_locations)
     OSSL_FIND(ssl, SSL_set1_host)
     OSSL_FIND(ssl, SSL_get_verify_result)
@@ -725,6 +807,24 @@ static int ossl_staple_client(SSL *s, void *arg)
     return good;
 }
 
+/* ossl_free_pair: both SSLs freed as after a clean close - their shutdown flags set first, no
+ * close_notify written (SSL_set_shutdown only sets the flags: no work a row would time). Without
+ * them SSL_free takes the connection for a broken one and marks its session not resumable
+ * (ssl_clear_bad_session -> SSL_CTX_remove_session): the client's session was never offered
+ * again, and before M3 step 9d the resumption row timed OpenSSL's full handshakes (found then: the
+ * second hello carried no pre_shared_key, in 3.0.13 and 3.5.9 alike; with the flags both resume).
+ * Either may be NULL (SSL_free takes NULL).
+ *   s, c  the server's and the client's SSL. */
+static void ossl_free_pair(SSL *s, SSL *c)
+{
+    if (s != NULL)
+        ossl.SSL_set_shutdown(s, OSSL_SENT_SHUTDOWN | OSSL_RECEIVED_SHUTDOWN);
+    if (c != NULL)
+        ossl.SSL_set_shutdown(c, OSSL_SENT_SHUTDOWN | OSSL_RECEIVED_SHUTDOWN);
+    ossl.SSL_free(s);
+    ossl.SSL_free(c);
+}
+
 /* ossl_pair: a server and a client SSL joined by two memory BIOs (each SSL owns a reference to
  * both: SSL_free frees them), the client given `session` when not NULL, and in a validated case
  * the host its chain must name (SSL_set1_host: OpenSSL checks it during the handshake, as our
@@ -795,11 +895,18 @@ static ossl_state *ossl_state_of(const bench_case *c)
         return NULL;
     SSL_CTX *both[2] = { server, client };
     for (int i = 0; i < 2; i++) {
-        if (ossl.SSL_CTX_ctrl(both[i], OSSL_CTRL_SET_MIN_PROTO_VERSION, OSSL_TLS1_3_VERSION, NULL) != 1
-            || ossl.SSL_CTX_ctrl(both[i], OSSL_CTRL_SET_MAX_PROTO_VERSION, OSSL_TLS1_3_VERSION, NULL) != 1
+        /* (9d) a TLS 1.2 case: the client offers TLS 1.3 and 1.2 (as ours does), the server
+         * speaks TLS 1.2 alone, ossl_suite12 the one TLS 1.2 suite on both sides (OpenSSL's
+         * extended master secret and renegotiation_info are on by default, as ours require) */
+        long min = config->tls12 ? OSSL_TLS1_2_VERSION : OSSL_TLS1_3_VERSION;
+        long max = config->tls12 && both[i] == server ? OSSL_TLS1_2_VERSION : OSSL_TLS1_3_VERSION;
+        if (ossl.SSL_CTX_ctrl(both[i], OSSL_CTRL_SET_MIN_PROTO_VERSION, min, NULL) != 1
+            || ossl.SSL_CTX_ctrl(both[i], OSSL_CTRL_SET_MAX_PROTO_VERSION, max, NULL) != 1
             || ossl.SSL_CTX_ctrl(both[i], OSSL_CTRL_SET_GROUPS_LIST, 0, (void *)config->ossl_group) != 1
-            || ossl.SSL_CTX_set_ciphersuites(both[i], config->ossl_suite) != 1) {
-            fprintf(stderr, "bench: tls: %s refuses %s or %s: its row is left out\n", ossl_name, config->ossl_group, config->ossl_suite);
+            || ossl.SSL_CTX_set_ciphersuites(both[i], config->ossl_suite) != 1
+            || (config->tls12 && ossl.SSL_CTX_set_cipher_list(both[i], config->ossl_suite12) != 1)) {
+            fprintf(stderr, "bench: tls: %s refuses %s or %s: its row is left out\n", ossl_name, config->ossl_group,
+                    config->tls12 ? config->ossl_suite12 : config->ossl_suite);
             return NULL;
         }
     }
@@ -853,18 +960,39 @@ static ossl_state *ossl_state_of(const bench_case *c)
             o->server = o->client = NULL;
             return NULL;
         }
-        ossl.SSL_free(s);
-        ossl.SSL_free(c);
+        ossl_free_pair(s, c);
+    }
+    if (config->tls12) {
+        /* (9d) the version once, before any batch: both sides on TLS 1.2 (a pair that met on TLS
+         * 1.3 after all would time the wrong protocol) */
+        SSL *s, *c;
+        int fine = ossl_pair(o, &s, &c, NULL) == 0 && ossl_handshake(s, c) == 0 && ossl.SSL_version(c) == OSSL_TLS1_2_VERSION
+                   && ossl.SSL_version(s) == OSSL_TLS1_2_VERSION;
+        ossl_free_pair(s, c);
+        if (!fine) {
+            fprintf(stderr, "bench: tls: %s did not negotiate TLS 1.2 for %s: its row is left out\n", ossl_name, config->label);
+            o->server = o->client = NULL;
+            return NULL;
+        }
     }
     if (config->resume) {
         SSL *s, *c;
         if (ossl_pair(o, &s, &c, NULL) != 0 || ossl_handshake(s, c) != 0)
             return NULL;
         o->session = ossl.SSL_get1_session(c);
-        ossl.SSL_free(s);
-        ossl.SSL_free(c);
+        ossl_free_pair(s, c);
         if (o->session == NULL)
             return NULL;
+        /* (9d) the session taken once, before any batch, as ours is checked: a client that falls
+         * back to a full handshake each time would pass for a slow resumption (the batch counts only
+         * resumed handshakes, but times them all) */
+        int reused = ossl_pair(o, &s, &c, o->session) == 0 && ossl_handshake(s, c) == 0 && ossl.SSL_session_reused(c) == 1;
+        ossl_free_pair(s, c);
+        if (!reused) {
+            fprintf(stderr, "bench: tls: %s did not resume its session for %s: its row is left out\n", ossl_name, config->label);
+            o->server = o->client = NULL;
+            return NULL;
+        }
     }
     o->refused = 0;
     return o;
@@ -886,8 +1014,7 @@ static void ossl_handshakes(const bench_build *b, const bench_case *c, long call
         /* a resumption counts only when the session was taken (a full handshake would cost more
          * and pass for one) */
         total += (size_t)(ossl_handshake(s, cl) == 0 && (!config->resume || ossl.SSL_session_reused(cl) == 1));
-        ossl.SSL_free(s);
-        ossl.SSL_free(cl);
+        ossl_free_pair(s, cl);
     }
     bench_sink = total;
 }

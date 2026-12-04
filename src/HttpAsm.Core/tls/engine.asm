@@ -38,7 +38,10 @@
 ;     and the configuration's max_early_data (4e);
 ;   - an alert: close_notify after the handshake ends the peer's side (EVENT_CLOSED; what follows
 ;     is ignored, 6.1); before it, it is a failure; user_canceled is a warning; every other
-;     alert, unknown ones too, ends the connection (6: error alerts, whatever their level).
+;     alert, unknown ones too, ends the connection (6: error alerts, whatever their level) -
+;     except (M3 step 9) a warning-level one where TLS 1.2's levels hold: TLS 1.2 negotiated, or
+;     a client before its ServerHello whose hello offered 1.2 with no retry behind it (RFC 6066
+;     3's unrecognized_name warning comes there): taken among the records that bring nothing.
 ;
 ; Constant time: the secrets (traffic secrets, keys) only pass through the key schedule and the
 ; record layer, constant time in them; this file branches on lengths, types and states, all
@@ -1524,7 +1527,22 @@ httpasm_tls13_receive:
     ; a server's unrecognized_name before its ServerHello, ...): taken among the records that
     ; bring nothing (TE_IGNORED_MAX in a row); TLS 1.3's are all errors whatever their level (9846 6)
     test    byte [rbx + httpasm_tls13_connection.tls12], T2_ON
+    jnz     .warning_level
+    ; (9d) before the ServerHello the version is not settled: a client whose hello offered TLS
+    ; 1.2 (T2_OFFERED) with no retry behind it (a HelloRetryRequest settled 1.3) may be talking
+    ; to a TLS 1.2 server, whose warning-level unrecognized_name comes exactly here - a server
+    ; that does not know the name may continue the handshake (RFC 6066 3), and the warning it
+    ; sends first is only NOT RECOMMENDED there, so servers do send it before their ServerHello
+    ; (BoringSSL and OpenSSL take one while no version is settled; BoGo SendSNIWarningAlert).
+    ; The same rule as a HelloRequest there (tls/client.asm's .hello_request). Without TLS 1.2
+    ; offered, or once a version is settled as 1.3, TLS 1.3's rule stands: an error alert
+    cmp     dword [rbx + httpasm_tls13_connection.state], TC_WAIT_SH
+    jne     .peer_failed
+    test    byte [rbx + httpasm_tls13_connection.tls12], T2_OFFERED
     jz      .peer_failed
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_RETRIED
+    jnz     .peer_failed
+.warning_level:
     cmp     byte [rsi], 1
     je      .nothing
 .peer_failed:

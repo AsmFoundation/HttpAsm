@@ -246,7 +246,10 @@ public sealed unsafe class Tls12RecordTests
     /// <param name="suite">The suite.</param>
     [Theory]
     [MemberData(nameof(Suites))]
-    [Requirement("RFC5246-6.2.3.3-p4#1", "RFC5246-6.1-p22", "RFC5246-6.1-p26#2", "RFC5288-3-p3", "RFC5288-3-p7#1", "RFC5288-3-p7#2", "RFC5246-6.2.1-p7")]
+    [Requirement("RFC5246-6.2.3.3-p4#1", "RFC5246-6.1-p22", "RFC5246-6.1-p26#2", "RFC5288-3-p3", "RFC5288-3-p7#1", "RFC5288-3-p7#2", "RFC5246-6.2.1-p7",
+        // (M3 step 9d) AES-GCM's nonce_explicit the record's 64-bit sequence number (the model's default, octet for octet):
+        // distinct under a key, as RFC 9325 7.2.1 recommends
+        "RFC5288-6.2-p1#1", "RFC9325-7.2.1-3")]
     public void SealsWhatTheModelSeals(int suite)
     {
         Platform.RequireLinuxX64();

@@ -1,8 +1,9 @@
 /*
  * serve.c - httpasm-serve: HttpAsm's server as a program, for what drives a server from outside
  * (docs/DESIGN.md M2 step 6): tlsfuzzer's scripts, interop with curl and browsers, and the
- * benchmarks against nginx and h2o. One process serving HTTP/1.1 and HTTP/2 over TLS 1.3 (or in
- * the clear without a certificate) on one port until SIGINT or SIGTERM:
+ * benchmarks against nginx and h2o. One process serving HTTP/1.1 and HTTP/2 over TLS 1.3 and (M3
+ * step 9) TLS 1.2 - the library's default, both offered - (or in the clear without a certificate)
+ * on one port until SIGINT or SIGTERM:
  *
  *   GET /             a small page naming the connection (protocol, TLS suite, group, scheme,
  *                     whether it resumed or came in 0-RTT): what a person in a browser checks;
@@ -38,7 +39,7 @@
  *   --max-message N    the largest handshake message taken (default the engine's 16,384: a
  *                      bound against memory exhaustion; tlsfuzzer's large-hello scripts send
  *                      64 KiB and more)
- *   --echo on          no HTTP: a raw TLS 1.3 echo server on the engine itself (one connection
+ *   --echo on          no HTTP: a raw TLS echo server (1.3 and 1.2) on the engine itself (one connection
  *                      at a time, every read written back, until close_notify) - what
  *                      tlsfuzzer's length and record scripts expect of a server (as its own
  *                      tlslite server's echo mode); client authentication, groups, suites,
@@ -426,7 +427,7 @@ static int run_echo(uint32_t address, const httpasm_tls13_server_config *config)
         fprintf(stderr, "httpasm-serve: cannot listen: %s\n", strerror(errno));
         return 1;
     }
-    printf("httpasm-serve: listening on %s:%u (TLS 1.3, echo)\n", opt.bind, ntohs(a.sin_port));
+    printf("httpasm-serve: listening on %s:%u (TLS 1.3 and 1.2, echo)\n", opt.bind, ntohs(a.sin_port));
     fflush(stdout);
     while (!stopping) {
         int fd = accept4(listener, NULL, NULL, SOCK_CLOEXEC);
@@ -674,7 +675,7 @@ int main(int argc, char **argv)
         httpasm_server_destroy(s);
         return 1;
     }
-    printf("httpasm-serve: listening on %s:%u (%s, %s)\n", opt.bind, httpasm_server_port(s), opt.cert != NULL ? "TLS 1.3" : "cleartext",
+    printf("httpasm-serve: listening on %s:%u (%s, %s)\n", opt.bind, httpasm_server_port(s), opt.cert != NULL ? "TLS 1.3 and 1.2" : "cleartext",
            httpasm_server_io(s) == HTTPASM_SERVER_IO_NONE ? "?" : opt.uring ? "io_uring asked" : "epoll");
     fflush(stdout);
     while (!stopping)

@@ -3765,6 +3765,9 @@ int64_t httpasm_pkcs7_certificates(const uint8_t *in, size_t length, const uint8
 #define HTTPASM_TLS_ALERT_INTERNAL_ERROR          80
 #define HTTPASM_TLS_ALERT_INAPPROPRIATE_FALLBACK  86
 #define HTTPASM_TLS_ALERT_USER_CANCELED           90
+#define HTTPASM_TLS_ALERT_NO_RENEGOTIATION        100   /* (M3 step 9, RFC 5246 7.2.2) TLS 1.2's, always a warning: the
+                                                           engine's answer to a renegotiation request (it never
+                                                           renegotiates; RFC 5746 4.2, 4.4) - none after our close_notify */
 #define HTTPASM_TLS_ALERT_MISSING_EXTENSION       109
 #define HTTPASM_TLS_ALERT_UNSUPPORTED_EXTENSION   110
 #define HTTPASM_TLS_ALERT_UNRECOGNIZED_NAME       112
@@ -5544,7 +5547,12 @@ uint32_t httpasm_tls13_compression(const httpasm_tls13_connection *c, uint32_t *
  * 0 when there is no such ticket (index past the count, no TICKET event - or SESSION flag - since
  * the last call, a server connection); or minus the octets it needs when capacity is too small
  * (nothing written). Footgun: the session holds the PSK, a secret - keep it as you keep keys, use
- * each ticket once where you can (RFC 9846 C.4), and wipe it. */
+ * each ticket once where you can (RFC 9846 C.4), and wipe it. Footgun (M3 step 9d): a session
+ * saved from a connection that later ends in a fatal alert - httpasm_tls13_receive's -1, our
+ * alert or the peer's - must be dropped: a TLS 1.2 connection so ended "MUST NOT be resumed"
+ * (RFC 5246 7.2, 7.2.2), and a TLS 1.3 one's ticket PSKs "SHOULD be discarded" (RFC 9846 6).
+ * The engine forgets its own copy at the failure; the caller's is the caller's to drop
+ * (httpasm_client_session's client does). A close without an alert keeps it (RFC 5246 7.2.1). */
 int64_t httpasm_tls13_session_save(const httpasm_tls13_connection *c, size_t index, uint8_t *out,
                                    size_t capacity);
 
@@ -6202,7 +6210,8 @@ const httpasm_tls13_connection *httpasm_exchange_tls(const httpasm_exchange *exc
 
 /* ------------------------------------------------------------------------------------------
  * The client (Linux): one blocking HTTP/1.1 connection, requests answered in order, in the
- * clear (httpasm_client_connect) or over TLS 1.3 (httpasm_client_connect_tls). Not thread-safe:
+ * clear (httpasm_client_connect) or over TLS (httpasm_client_connect_tls: TLS 1.3, or 1.2 to a server
+ * that speaks no more). Not thread-safe:
  * one thread at a time per client.
  * ------------------------------------------------------------------------------------------ */
 
@@ -6269,9 +6278,13 @@ void httpasm_client_close(httpasm_client *client);
  * trust (a URI from a certificate: httpasm_fetch sets both) wants them. */
 void httpasm_client_limit(httpasm_client *client, size_t max_response, uint32_t total_ms);
 
-/* HTTPS (M2 step 5): httpasm_client_connect, then a TLS 1.3 handshake, complete before it
- * returns; every request and response after it travels in records, with httpasm_client_send and
- * httpasm_client_close as on cleartext.
+/* HTTPS (M2 step 5): httpasm_client_connect, then a TLS 1.3 handshake - or (M3 step 9d) a TLS
+ * 1.2 one with a server that speaks no more (the hello offers 1.2 beside 1.3 unless config is
+ * HTTPASM_TLS_TLS13_ONLY; httpasm_tls13_version on httpasm_client_tls tells which) - complete
+ * before it returns; every request and response after it travels in records (a TLS 1.2 record's
+ * 2^14 + 2048 octets of fragment read whole, judged when complete), with httpasm_client_send and
+ * httpasm_client_close as on cleartext. A TLS 1.2 server's renegotiation request (HelloRequest)
+ * is refused with a warning, the connection going on (RFC 5746 4.4).
  * config: initialized by httpasm_tls13_client_config_init (its memory set), kept by pointer -
  * it must outlive the client and stay as init made it. options (NULL: none): server_name (send
  * it: servers choose their certificate by it), a session to resume (httpasm_client_session's,
@@ -6322,11 +6335,20 @@ const httpasm_tls13_connection *httpasm_client_tls(const httpasm_client *client)
 
 /* The newest session the server's tickets (NewSessionTicket) gave this connection, saved as it
  * came - the next httpasm_client_connect_tls's options.session: returns the octets copied into
- * session; 0 when there is none (none came yet: tickets follow the handshake, with or before
- * the first response; or none ever: a configuration without a clock saves none, a cleartext or
- * NULL client has none); or minus the octets needed when capacity is too small, nothing copied
- * (session may be NULL then). Footgun: a session holds the resumption secret - keep it as a
- * secret (memory others cannot read; wiped when done). */
+ * session; 0 when there is none (none came yet: TLS 1.3's tickets follow the handshake, with or
+ * before the first response; or none ever: a configuration without a clock saves none, a server
+ * that sends none, a cleartext or NULL client has none); or minus the octets needed when
+ * capacity is too small, nothing copied (session may be NULL then). (M3 step 9d) Over TLS 1.2
+ * the server's ticket comes inside the handshake (RFC 5077: before its Finished), so the session
+ * is here as soon as httpasm_client_connect_tls returns, and an abbreviated handshake's renewed
+ * ticket replaces it; offered again, a TLS 1.2 session resumes TLS 1.2 alone (a configuration of
+ * HTTPASM_TLS_TLS13_ONLY or one offering ECH drops it: a full handshake). A connection a fatal
+ * alert ends - the server's, or ours on what it sent - forgets its session there (zeroed and
+ * freed: 0 from then on), either version (RFC 5246 7.2: such a session "MUST NOT be resumed";
+ * RFC 9846 6: its ticket PSKs "SHOULD be discarded"); the server's close_notify, or a close
+ * without one, keeps it. Footgun: a session holds the resumption secret - keep it as a secret
+ * (memory others cannot read; wiped when done); one copied out before a later failure is yours
+ * to drop. */
 int64_t httpasm_client_session(const httpasm_client *client, uint8_t *session, size_t capacity);
 
 /* ------------------------------------------------------------------------------------------

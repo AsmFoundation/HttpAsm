@@ -780,6 +780,57 @@ internal sealed class Tls12TestServer : IDisposable
         }
     }
 
+    /// <summary>
+    /// (M3 step 9d) An RSASSA-PKCS1-v1_5 signer whose DigestInfo the test writes, for an RSA credential: the content's
+    /// digest under the scheme's hash put after <paramref name="prefix"/> (a DigestInfo's octets up to the digest - its
+    /// NULL parameters there or not, or any other encoding), padded as RFC 8017 9.2 pads it (00 01 FF..FF 00 T) and raised
+    /// to the private exponent by <see cref="System.Numerics.BigInteger"/> - the raw operation .NET's RSA does not offer,
+    /// so the encodings .NET never makes can be signed. Slow (no CRT) and not constant time: test keys only.
+    /// </summary>
+    /// <param name="kind">An RSA credential's kind ("rsa2048").</param>
+    /// <param name="scheme">rsa_pkcs1_sha256, -384 or -512 (0x0401, 0x0501, 0x0601): the digest's hash.</param>
+    /// <param name="prefix">The octets the digest follows.</param>
+    /// <returns>The scheme and its signer.</returns>
+    /// <exception cref="ArgumentException">The prefix and digest leave no room for RFC 8017's eight padding
+    /// octets.</exception>
+    public static (ushort Scheme, Func<byte[], byte[]> Sign) Pkcs1SignerWith(string kind, ushort scheme, byte[] prefix)
+    {
+        byte[] key = Tls12ServerTests.Credential(kind).Key;
+        byte[] pkcs8 = key;
+        if (key.Length > 0 && key[0] == (byte)'-')
+        {
+            string text = System.Text.Encoding.ASCII.GetString(key);
+            PemFields pem = PemEncoding.Find(text);
+            pkcs8 = Convert.FromBase64String(text[pem.Base64Data]);
+        }
+
+        using RSA rsa = RSA.Create();
+        rsa.ImportPkcs8PrivateKey(pkcs8, out _);
+        RSAParameters p = rsa.ExportParameters(includePrivateParameters: true);
+        var n = new System.Numerics.BigInteger(p.Modulus, isUnsigned: true, isBigEndian: true);
+        var d = new System.Numerics.BigInteger(p.D, isUnsigned: true, isBigEndian: true);
+        int k = p.Modulus!.Length;
+        Func<byte[], byte[]> digest = (scheme >> 8) switch { 4 => SHA256.HashData, 5 => SHA384.HashData, _ => SHA512.HashData };
+        return (scheme, content =>
+        {
+            byte[] t = [.. prefix, .. digest(content)];
+            if (t.Length + 11 > k)
+            {
+                throw new ArgumentException($"a DigestInfo of {t.Length} octets leaves no padding in {k}", nameof(prefix));
+            }
+
+            byte[] em = new byte[k];                // 00 01 FF..FF 00 T: the 00 before T stays as allocated
+            em[1] = 1;
+            em.AsSpan(2, k - t.Length - 3).Fill(0xFF);
+            t.CopyTo(em, k - t.Length);
+            byte[] s = System.Numerics.BigInteger.ModPow(new System.Numerics.BigInteger(em, isUnsigned: true, isBigEndian: true), d, n)
+                .ToByteArray(isUnsigned: true, isBigEndian: true);
+            byte[] signature = new byte[k];         // I2OSP: the leading zeros the integer drops put back
+            s.CopyTo(signature, k - s.Length);
+            return signature;
+        });
+    }
+
     /// <summary>Frees the share's key.</summary>
     public void Dispose() => share?.Dispose();
 }

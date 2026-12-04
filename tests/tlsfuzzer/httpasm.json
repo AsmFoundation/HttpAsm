@@ -14,7 +14,7 @@
       {
         "name": "test-tls13-0rtt-garbage.py",
         "arguments": ["-e", "handshake with invalid 0-RTT and unknown version (downgrade to TLS 1.2)"],
-        "comment": "TLS 1.3 only: no TLS 1.2 to fall back to"
+        "comment": "its one TLS 1.2 probe offers TLS 1.2 suites of CBC alone (ECDHE_RSA and DHE_RSA with AES-128-CBC, or RSA's; no option changes them): our TLS 1.2 is ECDHE with AEAD suites (docs/DESIGN.md step 9), so no suite in common, handshake_failure, before the early data the probe is about"
       },
       {
         "name": "test-tls13-ccs.py"
@@ -152,8 +152,8 @@
       },
       {
         "name": "test-tls13-session-resumption.py",
-        "arguments": ["--client-pke", "psk_dhe_ke", "-e", "sanity - TLS 1.2", "-e", "use TLS 1.2 ticket in TLS 1.3"],
-        "comment": "psk_dhe_ke is the only mode our tickets carry (a key exchange beside every PSK); TLS 1.2 is not served"
+        "arguments": ["--client-pke", "psk_dhe_ke", "--tls1.2-cipher", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", "-M"],
+        "comment": "psk_dhe_ke is the only mode our tickets carry (a key exchange beside every PSK); the TLS 1.2 probes over ECDHE_RSA with AES-128-GCM and the extended master secret, which our TLS 1.2 requires (RFC 7627 5.3)"
       },
       {
         "name": "test-tls13-symetric-ciphers.py",
@@ -552,16 +552,8 @@
       },
       {
         "name": "test-tls13-version-negotiation.py",
-        "arguments": [
-          "SSL 3.0 in supported version",
-          "tls 1.8 only",
-          "tls 1.3 negotiation with SSL 3.0 in record layer",
-          "tls 1.3 negotiation with SSL 3.1 in record layer",
-          "tls 1.3 negotiation with SSL 3.2 in record layer",
-          "tls 1.3 negotiation with SSL 3.3 in record layer",
-          "SSL 2.0 ClientHello with TLS 1.3 version and TLS 1.3 only ciphersuites"
-        ],
-        "comment": "its TLS 1.3 probes only: the other 261 expect a TLS 1.2 ServerHello (fallbacks from drafts and from legacy_version values), which a TLS 1.3-only server answers with protocol_version"
+        "arguments": ["-d", "-C", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", "-M", "-e", "fallback from TLS 1.8 to 1.1"],
+        "comment": "every probe, the fallbacks to TLS 1.2 (from drafts and from legacy_version values) over ECDHE_RSA with AES-128-GCM and the extended master secret, which our TLS 1.2 requires (RFC 7627 5.3); 'fallback from TLS 1.8 to 1.1' wants a TLS 1.1 ServerHello, which RFC 8996 forbids: protocol_version (RFC 9846 4.2.1: no version acceptable)"
       },
       {
         "name": "test-tls13-zero-content-type.py"
@@ -656,7 +648,7 @@
       {
         "name": "test-tls13-certificate-compression.py",
         "arguments": ["-e", "sending extension in TLS-1.2"],
-        "comment": "TLS 1.2 is not served"
+        "comment": "its TLS 1.2 probe offers TLS 1.2 suites of CBC alone: --tls1.2-cipher is read but not registered with getopt at the pinned commit, and -C is registered but not read - so no suite in common with our ECDHE AEAD suites (docs/DESIGN.md step 9), handshake_failure"
       }
     ]
   },
@@ -953,6 +945,200 @@
       {
         "name": "test-tls13-keyupdate-from-server.py",
         "arguments": ["-n", "0"]
+      }
+    ]
+  },
+  {
+    "server_command": [
+      "{command}",
+      "--port", "4433",
+      "--cert", "tests/serverX509Cert.pem",
+      "--key", "tests/serverX509Key.pem"
+    ],
+    "comment": "(M3 step 9d) TLS 1.2: the RSA certificate, the library's defaults - the TLS 1.2 scripts that can be pointed at an ECDHE AEAD suite (-C) with the extended master secret (-M); tests/tlsfuzzer/run.sh's header lists the rest and why",
+    "server_hostname": "localhost",
+    "server_port": 4433,
+    "common_arguments": ["-n", "0"],
+    "tests": [
+      {
+        "name": "test-aes-gcm-nonces.py",
+        "arguments": ["-d", "-M", "aes-128-gcm cipher", "aes-256-gcm cipher"],
+        "comment": "its two GCM probes alone, with -d's ECDHE lists (whose AES-128-GCM and AES-256-GCM suites we serve): its sanity probe's -d suites are CBC's, and -C fills the AES-256-GCM list only for a CCM suite (aes256CcmSuites at the pinned commit) - the monotonicity checks still see both probes' nonces"
+      },
+      {
+        "name": "test-ccs.py",
+        "arguments": ["-C", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", "-M"],
+        "comment": "ECDHE_RSA with AES-128-GCM and the extended master secret (-C, -M): our TLS 1.2 is ECDHE with AEAD suites and requires the extended master secret (docs/DESIGN.md step 9; RFC 7627 5.3)"
+      },
+      {
+        "name": "test-connection-abort.py",
+        "arguments": ["-C", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", "-M"],
+        "comment": "ECDHE_RSA with AES-128-GCM and the extended master secret (-C, -M): our TLS 1.2 is ECDHE with AEAD suites and requires the extended master secret (docs/DESIGN.md step 9; RFC 7627 5.3)"
+      },
+      {
+        "name": "test-conversation.py",
+        "arguments": ["-C", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", "-M"],
+        "comment": "ECDHE_RSA with AES-128-GCM and the extended master secret (-C, -M): our TLS 1.2 is ECDHE with AEAD suites and requires the extended master secret (docs/DESIGN.md step 9; RFC 7627 5.3)"
+      },
+      {
+        "name": "test-conversation.py",
+        "arguments": ["-C", "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384", "-M"],
+        "comment": "the same over AES-256-GCM (the SHA-384 PRF)"
+      },
+      {
+        "name": "test-conversation.py",
+        "arguments": ["-C", "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256", "-M"],
+        "comment": "the same over ChaCha20-Poly1305 (RFC 7905)"
+      },
+      {
+        "name": "test-cve-2004-0079.py",
+        "arguments": ["-C", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", "-M"],
+        "comment": "ECDHE_RSA with AES-128-GCM and the extended master secret (-C, -M): our TLS 1.2 is ECDHE with AEAD suites and requires the extended master secret (docs/DESIGN.md step 9; RFC 7627 5.3)"
+      },
+      {
+        "name": "test-cve-2016-7054.py",
+        "arguments": ["-C", "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256", "-M"],
+        "comment": "its ChaCha20-Poly1305 suite (RFC 7905) and the extended master secret"
+      },
+      {
+        "name": "test-early-application-data.py",
+        "arguments": ["-C", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", "-M"],
+        "comment": "ECDHE_RSA with AES-128-GCM and the extended master secret (-C, -M): our TLS 1.2 is ECDHE with AEAD suites and requires the extended master secret (docs/DESIGN.md step 9; RFC 7627 5.3)"
+      },
+      {
+        "name": "test-ecdhe-rsa-key-exchange-with-bad-messages.py",
+        "arguments": ["-C", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", "-M"],
+        "comment": "ECDHE_RSA with AES-128-GCM and the extended master secret (-C, -M): our TLS 1.2 is ECDHE with AEAD suites and requires the extended master secret (docs/DESIGN.md step 9; RFC 7627 5.3)"
+      },
+      {
+        "name": "test-fuzzed-ciphertext.py",
+        "arguments": ["-C", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", "-M"],
+        "comment": "ECDHE_RSA with AES-128-GCM and the extended master secret (-C, -M): our TLS 1.2 is ECDHE with AEAD suites and requires the extended master secret (docs/DESIGN.md step 9; RFC 7627 5.3); not over ChaCha20-Poly1305: its positions assume GCM's 8-octet explicit nonce, and run past ChaCha's shorter records (IndexError in the script)"
+      },
+      {
+        "name": "test-hello-request-by-client.py",
+        "arguments": ["-C", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", "-M"],
+        "comment": "ECDHE_RSA with AES-128-GCM and the extended master secret (-C, -M): our TLS 1.2 is ECDHE with AEAD suites and requires the extended master secret (docs/DESIGN.md step 9; RFC 7627 5.3)"
+      },
+      {
+        "name": "test-interleaved-CKE-with-CCS.py",
+        "arguments": ["-C", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", "-M"],
+        "comment": "ECDHE_RSA with AES-128-GCM and the extended master secret (-C, -M): our TLS 1.2 is ECDHE with AEAD suites and requires the extended master secret (docs/DESIGN.md step 9; RFC 7627 5.3)"
+      },
+      {
+        "name": "test-invalid-client-hello-w-record-overflow.py",
+        "arguments": ["-C", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", "-M"],
+        "comment": "ECDHE_RSA with AES-128-GCM and the extended master secret (-C, -M): our TLS 1.2 is ECDHE with AEAD suites and requires the extended master secret (docs/DESIGN.md step 9; RFC 7627 5.3)"
+      },
+      {
+        "name": "test-invalid-compression-methods.py",
+        "arguments": ["-C", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", "-M"],
+        "comment": "ECDHE_RSA with AES-128-GCM and the extended master secret (-C, -M): our TLS 1.2 is ECDHE with AEAD suites and requires the extended master secret (docs/DESIGN.md step 9; RFC 7627 5.3)"
+      },
+      {
+        "name": "test-invalid-content-type.py",
+        "arguments": ["-C", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", "-M"],
+        "comment": "ECDHE_RSA with AES-128-GCM and the extended master secret (-C, -M): our TLS 1.2 is ECDHE with AEAD suites and requires the extended master secret (docs/DESIGN.md step 9; RFC 7627 5.3)"
+      },
+      {
+        "name": "test-no-mlkem-in-old-tls.py",
+        "arguments": ["-C", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", "-M"],
+        "comment": "ECDHE_RSA with AES-128-GCM and the extended master secret (-C, -M): our TLS 1.2 is ECDHE with AEAD suites and requires the extended master secret (docs/DESIGN.md step 9; RFC 7627 5.3)"
+      },
+      {
+        "name": "test-version-numbers.py",
+        "arguments": ["-C", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", "-M"],
+        "comment": "ECDHE_RSA with AES-128-GCM and the extended master secret (-C, -M): our TLS 1.2 is ECDHE with AEAD suites and requires the extended master secret (docs/DESIGN.md step 9; RFC 7627 5.3)"
+      },
+      {
+        "name": "test-zero-length-data.py",
+        "arguments": ["-C", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", "-M"],
+        "comment": "ECDHE_RSA with AES-128-GCM and the extended master secret (-C, -M): our TLS 1.2 is ECDHE with AEAD suites and requires the extended master secret (docs/DESIGN.md step 9; RFC 7627 5.3)"
+      }
+    ]
+  },
+  {
+    "server_command": [
+      "{command}",
+      "--port", "4433",
+      "--cert", "tests/serverX509Cert.pem",
+      "--key", "tests/serverX509Key.pem",
+      "--max-message", "131396"
+    ],
+    "comment": "(M3 step 9d) TLS 1.2, max_message 131,396: the scripts whose hellos pass 16 KiB",
+    "server_hostname": "localhost",
+    "server_port": 4433,
+    "common_arguments": ["-n", "0"],
+    "tests": [
+      {
+        "name": "test-cve-2016-6309.py",
+        "arguments": ["-C", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", "-M"],
+        "comment": "ECDHE_RSA with AES-128-GCM and the extended master secret (-C, -M): our TLS 1.2 is ECDHE with AEAD suites and requires the extended master secret (docs/DESIGN.md step 9; RFC 7627 5.3); its hellos pass 16 KiB"
+      },
+      {
+        "name": "test-record-layer-fragmentation.py",
+        "arguments": ["-C", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", "-M"],
+        "comment": "ECDHE_RSA with AES-128-GCM and the extended master secret (-C, -M): our TLS 1.2 is ECDHE with AEAD suites and requires the extended master secret (docs/DESIGN.md step 9; RFC 7627 5.3); its hellos pass 16 KiB"
+      },
+      {
+        "name": "test-truncating-of-client-hello.py",
+        "arguments": ["-C", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", "-M", "-x", "huge pad: 131584 of \"0\" byte padding", "-X", "illegal_parameter", "-x", "max pad: 16777017 of \"0\" byte padding", "-X", "illegal_parameter"],
+        "comment": "ECDHE_RSA with AES-128-GCM and the extended master secret (-C, -M): our TLS 1.2 is ECDHE with AEAD suites and requires the extended master secret (docs/DESIGN.md step 9; RFC 7627 5.3); a hello past max_message (131,396) is refused at its header, before it is gathered: illegal_parameter, as OpenSSL and BoringSSL answer a message past their bounds (within the bound a truncated hello is decode_error: those probes pass)"
+      }
+    ]
+  },
+  {
+    "server_command": [
+      "{command}",
+      "--port", "4433",
+      "--cert", "tests/serverX509Cert.pem",
+      "--key", "tests/serverX509Key.pem",
+      "--echo", "on"
+    ],
+    "comment": "(M3 step 9d) TLS 1.2, the echo server: the scripts that measure what comes back",
+    "server_hostname": "localhost",
+    "server_port": 4433,
+    "common_arguments": ["-n", "0"],
+    "tests": [
+      {
+        "name": "test-lengths.py",
+        "arguments": ["-C", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", "-M"],
+        "comment": "ECDHE_RSA with AES-128-GCM and the extended master secret (-C, -M): our TLS 1.2 is ECDHE with AEAD suites and requires the extended master secret (docs/DESIGN.md step 9; RFC 7627 5.3); each length echoed back"
+      }
+    ]
+  },
+  {
+    "server_command": [
+      "{command}",
+      "--port", "4433",
+      "--cert", "tests/serverX509Cert.pem",
+      "--key", "tests/serverX509Key.pem",
+      "--client-auth", "request"
+    ],
+    "comment": "(M3 step 9d) TLS 1.2, a client's certificate requested: the CertificateRequest, Certificate and CertificateVerify scripts",
+    "server_hostname": "localhost",
+    "server_port": 4433,
+    "common_arguments": ["-n", "0"],
+    "tests": [
+      {
+        "name": "test-certificate-malformed.py",
+        "arguments": ["-C", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", "-M", "-k", "tests/clientX509Key.pem", "-c", "tests/clientX509Cert.pem"],
+        "comment": "ECDHE_RSA with AES-128-GCM and the extended master secret (-C, -M): our TLS 1.2 is ECDHE with AEAD suites and requires the extended master secret (docs/DESIGN.md step 9; RFC 7627 5.3); tlsfuzzer's client certificate"
+      },
+      {
+        "name": "test-certificate-request.py",
+        "arguments": ["-C", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", "-M", "-k", "tests/clientX509Key.pem", "-c", "tests/clientX509Cert.pem", "-s", "ecdsa_secp256r1_sha256 ecdsa_secp384r1_sha384 rsa_pss_rsae_sha256 rsa_pss_rsae_sha384 rsa_pss_pss_sha256 rsa_pss_pss_sha384 rsa_pkcs1_sha256 rsa_pkcs1_sha384"],
+        "comment": "ECDHE_RSA with AES-128-GCM and the extended master secret (-C, -M): our TLS 1.2 is ECDHE with AEAD suites and requires the extended master secret (docs/DESIGN.md step 9; RFC 7627 5.3); -s: our CertificateRequest's list - SHA-256 and SHA-384 schemes alone, no EdDSA (docs/DESIGN.md step 9b: a TLS 1.2 CertificateVerify signs a hash the engine keeps under those two only), in our order"
+      },
+      {
+        "name": "test-certificate-verify.py",
+        "arguments": ["-C", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", "-M", "-k", "tests/clientX509Key.pem", "-c", "tests/clientX509Cert.pem"],
+        "comment": "ECDHE_RSA with AES-128-GCM and the extended master secret (-C, -M): our TLS 1.2 is ECDHE with AEAD suites and requires the extended master secret (docs/DESIGN.md step 9; RFC 7627 5.3); tlsfuzzer's client certificate"
+      },
+      {
+        "name": "test-certificate-verify-malformed.py",
+        "arguments": ["-C", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", "-M", "-k", "tests/clientX509Key.pem", "-c", "tests/clientX509Cert.pem"],
+        "comment": "ECDHE_RSA with AES-128-GCM and the extended master secret (-C, -M): our TLS 1.2 is ECDHE with AEAD suites and requires the extended master secret (docs/DESIGN.md step 9; RFC 7627 5.3); tlsfuzzer's client certificate"
       }
     ]
   }

@@ -92,9 +92,11 @@ httpasm_tls_message:
 ;   handshake header), into hello (pointers into the body):
 ;     ClientHello (4.2.2): legacy_version, random, legacy_session_id<0..32>,
 ;       cipher_suites<2..2^16-2> (pairs), legacy_compression_methods<1..2^8-1>, and an extension
-;       block or none (a ClientHello of TLS 1.2 or older may have none; "extensions<7..>" when
-;       there is one); a ClientHello that offers TLS 1.3 (0x0304 in supported_versions) must
-;       carry the one compression method 0 (illegal_parameter otherwise).
+;       block or none (a ClientHello of TLS 1.2 or older may have none; one of any length - TLS
+;       1.3's "extensions<7..>" is met by every hello that offers it, as supported_versions
+;       naming 0x0304 alone takes 7 octets, and a shorter block is a TLS 1.2 hello's, RFC 5246's
+;       <0..2^16-1>: M3 step 9d); a ClientHello that offers TLS 1.3 (0x0304 in supported_versions)
+;       must carry the one compression method 0 (illegal_parameter otherwise).
 ;     ServerHello (4.2.3): legacy_version, random, legacy_session_id_echo<0..32>, cipher_suite,
 ;       legacy_compression_method (0, else illegal_parameter), extensions; a random of
 ;       SHA-256("HelloRetryRequest") makes it a HelloRetryRequest (hello->retry = 1), whose
@@ -172,7 +174,12 @@ httpasm_tls13_hello_read:
     cmp     r12, r13
     je      .good                           ; no extension block: a ClientHello of TLS 1.2 or older
     mov     r14d, HTTPASM_TLS_IN_CH
-    mov     r15d, 7                         ; extensions<7..2^16-1> (4.2.2)
+    ; the block's least length: 4.2.2's extensions<7..2^16-1> binds a hello that offers TLS 1.3,
+    ; and a block under 7 octets cannot - supported_versions naming 0x0304 alone takes 7 - so such
+    ; a hello is TLS 1.2's, which 4.2.1 has a TLS 1.2 server negotiate by RFC 5246, whose
+    ; extensions<0..2^16-1> (7.4.1.2) it keeps: read, and refused for what it lacks (M3 step 9d -
+    ; an empty block was decode_error where its missing extended_master_secret is handshake_failure)
+    xor     r15d, r15d
     call    .extensions
     test    eax, eax
     jnz     .done

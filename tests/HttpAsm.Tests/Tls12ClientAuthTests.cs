@@ -191,6 +191,53 @@ public sealed unsafe class Tls12ClientAuthTests
     }
 
     /// <summary>
+    /// (M3 step 9d) RFC 5246 4.7 on the server's side: a client's CertificateVerify under rsa_pkcs1_sha256 or -384 (the
+    /// request's PKCS#1 v1.5 schemes) whose DigestInfo carries no parameters is taken, as one with NULL parameters is
+    /// ("implementations MUST accept both without parameters and with NULL parameters"): the connection completes, the
+    /// server's Finished verifying; one whose parameters are an empty OCTET STRING - neither form - is refused
+    /// decrypt_error (51). Each signature made raw over the DigestInfo the row writes
+    /// (<see cref="Tls12TestServer.Pkcs1SignerWith"/>).
+    /// </summary>
+    /// <param name="scheme">rsa_pkcs1_sha256 or rsa_pkcs1_sha384.</param>
+    [Theory]
+    [InlineData((ushort)0x0401)]
+    [InlineData((ushort)0x0501)]
+    [Requirement("RFC5246-4.7-p5#3")]
+    public void TakesEitherDigestInfoForm(ushort scheme)
+    {
+        Platform.RequireLinuxX64();
+        int length = scheme >> 8 == 4 ? 32 : 48;
+        byte arc = (byte)((scheme >> 8) - 3);                           // id-sha256's last arc 1, -384's 2
+        foreach ((string what, byte[] parameters, uint alert) in new (string, byte[], uint)[]
+        {
+            ("no parameters", [], 0),
+            ("the NULL parameters", [0x05, 0x00], 0),
+            ("an empty OCTET STRING for parameters", [0x04, 0x00], 51),
+        })
+        {
+            byte[] algorithm = [0x30, (byte)(11 + parameters.Length), 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, arc, .. parameters];
+            byte[] prefix = [0x30, (byte)(algorithm.Length + 2 + length), .. algorithm, 0x04, (byte)length];
+            using TlsServerHarness server = Tls12ServerTests.Server("p256", flags: TlsEngine.ClientAuthRequire);
+            using var client = new Tls12TestClient
+            {
+                ClientChain = [Tls12ServerTests.Credential("rsa2048").Certificate],
+                ClientKey = Tls12TestServer.Pkcs1SignerWith("rsa2048", scheme, prefix),
+            };
+            Open(server, client);
+            TlsServerHarness.Received last = FlightAnswer(server, client);
+            if (alert != 0)
+            {
+                Assert.True(last.Answer == -1 && last.Event.Alert == alert, $"{what}: answer {last.Answer}, alert {last.Event.Alert}");
+                continue;
+            }
+
+            Assert.True(last.Answer > 0 && last.Event.Kind == TlsEngine.EventConnected, $"{what}: answer {last.Answer}, alert {last.Event.Alert}");
+            client.Take(server.TakeOutput());
+            Assert.True(client.ServerFinished, what);
+        }
+    }
+
+    /// <summary>
     /// A client that declines - an empty Certificate (RFC 5246 7.4.6: it MUST send one), then its ClientKeyExchange, no
     /// CertificateVerify - is taken under HTTPASM_TLS_CLIENT_AUTH_REQUEST: the connection completes, its chain empty (0
     /// entries); under HTTPASM_TLS_CLIENT_AUTH_REQUIRE it is handshake_failure (7.4.6's fatal alert: TLS 1.2 has no

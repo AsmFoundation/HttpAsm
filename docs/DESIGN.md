@@ -5903,6 +5903,177 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
         fuzzers (tls_server, tls_client and tls_messages with TLS 1.2's messages; tls_post with a
         TLS 1.2 connection), the benchmarks (handshakes and records against OpenSSL), and the
         registry rows of the TLS 1.2 documents (step 10's gate counts them).
+        - **Done 2026-12-04, the protocols (9d's first part)**: the driver's TLS layer
+          (src/HttpAsm/tls.asm) takes TLS 1.2 as TLS 1.2 frames it. tin holds a record at TLS
+          1.2's framing bound (TLS_IN_SIZE 19,456: 2^14 + 2048 octets of fragment, RFC 5246
+          6.2.3), which must come whole to be judged - a tin sized for TLS 1.3's records waited
+          forever for room. tls_fill measures a record by the larger overhead (TLS_RECORD_MAX:
+          TLS 1.2's explicit nonce and tag), so a TLS 1.2 record carries its 2^14 octets whole -
+          measured by TLS 1.3's, each was cut 7 octets short and every answer's last 7 octets
+          waited forever (any answer over TLS 1.2 stalled). A write key at AES-GCM's record bound
+          (TLS 1.2 cannot rekey: RFC 9325 4.4) closes the connection - close_notify, the
+          plaintext left dropped, the FIN - instead of stalling. A renegotiation the engine
+          refused (HTTPASM_TLS_EVENT_RENEGOTIATION, 9b's flag) is HTTP/2's connection error (RFC
+          9113 9.2.1: GOAWAY with PROTOCOL_ERROR, h2.asm's ha_h2_renegotiation; before the
+          client's preface a close with nothing said, nothing coming before the server's
+          SETTINGS) and nothing more under HTTP/1.1 (RFC 5746 4.4). The C client
+          (src/HttpAsm/client.asm) reads TLS 1.2's records whole as the server does and saves a
+          TLS 1.2 session at CONNECTED (its ticket comes inside the handshake:
+          HTTPASM_TLS_EVENT_SESSION), so httpasm_client_session holds it once the connect
+          returns. specs/deferred.tsv accounts for RFC 9113 9.2.1, 9.2.2 and Appendix A:
+          proven by HttpsTls12Tests (TLS below 1.2 refused, no compression, renegotiation a
+          connection error, ECDHE of 224 bits or more, no prohibited suite, every allowed suite
+          serving HTTP/2, TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 over P-256), each other row with
+          its reason (the MAYs no connection reaches; our clients offering no DHE and never
+          renegotiating).
+          - **Decisions**: the GCM bound closes rather than waits (a TLS 1.2 key cannot be
+            renewed: nothing else would ever send the rest; an answer cut short shows by its
+            Content-Length or its chunked end); close_notify then, as any close (the cut answer
+            is the HTTP layer's to read, not a truncation TLS hides); a renegotiation before
+            HTTP/2's preface closes without a GOAWAY (RFC 9113 3.4: the server's SETTINGS must
+            come first).
+          - **Proof** (the first part): HttpsTls12Tests (16, on epoll and io_uring); mutation (18
+            mutants over tls.asm, h2.asm, driver.inc, client.asm and the flag's three files: 15
+            caught, d12 - tin sized for TLS 1.3's records - refused by the build's own static
+            assert, two equivalent: a close on -1 before CONNECTED, where the server driver has no
+            plaintext to send, and records read on after the renegotiation's connection error,
+            which H2F_CLOSING ignores and C_CLOSE_AFTER closes); the whole suite with the second
+            part's (below).
+          - **Benchmarks**: benchmarks/tls.sh against 946bc8c8's build (9b and 9c), three rounds beside nginx
+            1.24 and h2o 2.2.5 (benchmarks/results/2026-12-04-2243-tls.md; TLS 1.3, X25519, ECDSA P-256 - the
+            driver's TLS 1.2 changes sit on paths every connection crosses): the CPU per request of the build before
+            over this one's, round by round - handshakes 1.034, 1.017, 1.004; HTTP/1.1 1.001, 1.035, 0.999; HTTP/2
+            1.059, 1.030, 1.046; 1 MiB bulk 1.015, 1.010, 0.996 - nothing dearer, HTTP/2 cheaper in every round. Beside
+            the rivals the same report: 81.9 µs a handshake (nginx 285.0, h2o 317.5: 3.48x less than nginx), 10.43 µs
+            an HTTP/1.1 request (19.69, 18.41), 1.69 µs an HTTP/2 request (6.81, 2.15), 382.7 µs a MiB (719.0, 574.4).
+        - **Done 2026-12-04, the conformance (9d's second part)**: BoGo's TLS 1.2 tests run
+          through the shim (tests/bogo/shim.c now offers and serves TLS 1.2: -max-version, the TLS
+          1.2 suites as their TLS 1.3 twins, a TLS 1.2 handshake's session at CONNECTED counted as
+          a ticket, a TLS 1.0 or 1.1 server's refusal of our hello answered as unimplemented, and
+          application data after its own close_notify refused as BoringSSL's SSL_shutdown does):
+          1,079 pass, none fails, 6,862 skipped (DTLS, QUIC, what the engine does not build), with
+          config.json's 95 new entries (116 tests, three globs) each giving its reason - the RSA
+          key exchange and CBC (RFC 10015, 9325 4.2), session ids (9b's decision), the extended
+          master secret required (RFC 7627 5.3), SHA-1 (RFC 9155), TLS 1.0 and 1.1 (RFC 8996),
+          our TLS 1.2 CertificateVerify under SHA-256 and SHA-384 alone, no_renegotiation a
+          warning (RFC 5246 7.2.2), a HelloRequest inside the handshake ignored (7.4.1.1), BoGo's
+          own JDK 11 sentinel, and the TLS 1.3 entries' reasons where the TLS 1.2 test is their
+          twin. What BoGo, tlsfuzzer and the new fuzzer's model found, now fixed in the engine:
+          - a warning-level alert before the ServerHello, while our hello offered TLS 1.2 and no
+            retry settled 1.3, is taken as TLS 1.2 takes one (a server's unrecognized_name, which
+            RFC 6066 3 lets it send before continuing; tls/engine.asm's comment said so, its code
+            held TLS 1.3's rule there) - TLS 1.3 alone, ECH, a retry or a TLS 1.3 ServerHello keep
+            the error rule;
+          - an ECDSA key's curve must be among the peer's supported_groups both ways (RFC 8422
+            2.1, 5.3: handshake_failure at the server, illegal_parameter at the client's
+            ServerKeyExchange) - RSA and EdDSA keys hold no curve;
+          - TLS_FALLBACK_SCSV is taken by a server of TLS 1.2 alone (RFC 7507 3: its highest is
+            then the hello's);
+          - a TLS 1.2 ClientHello, the client's Finished, the ServerHelloDone and the server's
+            Finished each end their record (octets after them unexpected_message, as BoringSSL's
+            EXCESS_HANDSHAKE_DATA);
+          - supported_groups in a TLS 1.2 ServerHello is tolerated (no document puts it there;
+            servers send it, BoringSSL takes it) - its syntax still judged;
+          - a ClientHello's extension block shorter than TLS 1.3's 7 octets is read as the TLS 1.2
+            hello it is (RFC 5246 7.4.1.2's extensions<0..2^16-1>; RFC 9846 4.2.1 has a TLS 1.2
+            server negotiate it by 5246) - TLS 1.3's syntax answered decode_error where its missing
+            extended master secret is handshake_failure (tlsfuzzer's export-cipher probes);
+          - after our own close_notify a renegotiation request is refused unanswered (it promised
+            "the sender will not send any more messages": RFC 9846 6.1, 5246 7.2.1) - the warning
+            no_renegotiation went after it (found writing tls12_post's model).
+          tlsfuzzer: its TLS 1.2 scripts run where their options point them at what our TLS 1.2
+          serves (-C an ECDHE AEAD suite, -M the extended master secret): 27 script runs in four
+          new configurations (the defaults, max_message 131,396, the echo server, a client's
+          certificate requested), the TLS 1.3 scripts' TLS 1.2 probes in theirs; the rest listed in
+          tests/tlsfuzzer/run.sh's header with why (no -M, CBC suites alone, the RSA key exchange,
+          FFDHE, SSL and TLS 1.0-1.1, renegotiation, three script bugs at the pinned commit). Interop:
+          OpenSSL's s_client -tls1_2, 3.0.13 and 3.5.9, against our server in each ECDHE group and
+          under each signature scheme (Tls12InteropTests), beside 9c's s_server runs. Fuzzers:
+          tls_messages' model gains the TLS 1.2 ServerHello's column (HTTPASM_TLS_IN_SH12, the
+          walk's eighth message), and the new tls12_post fuzzes a TLS 1.2 connection after its
+          handshake - records sealed under its real keys (the key log's master secret, the
+          ServerHello's random, httpasm_tls12_record_keys), a model that predicts every record's
+          event exactly (TLS 1.2's rules leave nothing open), the receiver's output opened and
+          held to it (tls_post is TLS 1.3's). The benchmarks' rival (benchmarks/bench/suite_tls.c):
+          TLS 1.2 cases, and OpenSSL's resumption that never resumed - its SSL freed without the
+          shutdown flags marks the session not resumable, so the row timed full handshakes (the
+          published 5.0x was against those) - now with them set, and the session's reuse checked
+          once before a row is timed.
+          - **Decisions**: the engine's TLS 1.2 rules hold where BoringSSL differs and RFC 5246
+            or a current document says otherwise or lets either be (BoGo's reasons); a TLS 1.2
+            script that cannot be pointed at an AEAD suite with the extended master secret is not
+            run, not patched (the pins stay upstream's).
+          - **Proof**: BoGo 1,079 pass, none fails (the final library); tlsfuzzer 86 of 86 scripts (46,088 cases, none
+            failing: 45,637 pass, 62 expected failures, 389 skipped by the scripts' own options); OpenSSL interop each
+            way under each group and scheme; mutation - 31 mutants over the engine's conformance fixes (make-9dx.py:
+            the fallback under TLS12_ONLY, the key's curve both ways, each record boundary, supported_groups
+            tolerated, the pre-ServerHello warning, the extension block's minimum, the renegotiation request after our
+            close_notify), all caught - x07 and x15 (every key checked as P-521, the default test groups listing it)
+            only once the X25519-only rows came; fuzzing - tls12_post 15 minutes (10,518,395 inputs, no failure: 117
+            inputs kept, 3,626 features, 275 coverage edges), tls_messages, tls_client and tls_server merged again after
+            the model's SH12 column and the campaigns (184, 358 and 248 inputs; tls_server's reaching 6,740 features);
+            the whole suite (4,388 tests) at v1, v2 and v3 on epoll and v3 on io_uring.
+          - **Benchmarks**: `bench.sh ab 946bc8c8 --suite tls` over three processes: no difference in any of the 34
+            rows (TLS 1.3's and 1.2's handshakes and records, best and v1), one "not proven" (ECDHE_ECDSA
+            ChaCha20's records at best: 0.991x, 1.002x, 0.997x - the processes on either side of 1) - the conformance
+            fixes cost nothing measurable. The rival, corrected (OpenSSL's sessions now resumed), and TLS 1.2's rows
+            first measured, against OpenSSL 3.0.13 and the pinned 3.5.9: TLS 1.2 handshakes - X25519 with ECDSA
+            P-256 181.8 µs (625.7: 3.44x; 461.4: 2.54x), X25519 with RSA-2048 690.7 µs (1,210.7: 1.75x; 1,046.1:
+            1.51x), resumption 23.5 µs (112.3: 4.78x; 105.0: 4.46x); TLS 1.3's resumption 112.2 µs against
+            377.3 (3.36x) and 326.1 (2.89x) - the published 5.0x had timed OpenSSL's full handshakes; TLS 1.2's
+            records (64 KiB in 16 KiB records) - AES-128-GCM 17.4 µs (32.3: 1.85x; 31.6: 1.81x), AES-256-GCM 19.6 µs (36.1: 1.84x;
+            35.7: 1.82x), ChaCha20-Poly1305 74.0 µs (85.4: 1.15x; 84.8: 1.15x).
+        - **Done 2026-12-04, the registry (9d's third part)**: the TLS 1.2 documents' 498 rows accounted for,
+          RegistryTests.AccountsForEveryTls12Row their gate (step 10's widens it to every M3 document): 274 proven
+          by tests that name them (142 before), 224 deferred in specs/deferred-m3.tsv with a reason each - option 106
+          (what is not built: CBC, the RSA key exchange, static and ephemeral finite-field DH, DSA, SSL 2.0 and 3.0,
+          session ids, renegotiation, padding), spec 50 (to specification authors, summaries of other sections),
+          design 45 (met by construction: the record types written, the keys drawn per handshake, the sessions that
+          all used the extended master secret), app 18 (the caller's: its chain, its ticket keys' rotation, its
+          2048-bit RSA key, HSTS's header, 0-RTT), M6 4 (choosing among chains by the peer's lists: certificate
+          selection, which RFC 9846's M2 rows await too) and M5 1 (HSTS's policy: the full client's). The rows read
+          closely found three departures, now fixed:
+          - RFC 5246 4.7: TLS 1.2's RSASSA-PKCS1-v1_5 verification "MUST accept both without parameters and with
+            NULL parameters" in the DigestInfo; it took the NULL form alone. ha_rsa_verify_pkcs1_either
+            (crypto/rsa.asm) compares the second fixed encoding when the first differs - nothing parsed, the public
+            operation done once - for TLS 1.2's digitally-signed alone (tls/sign.asm): httpasm_rsa_verify_pkcs1 keeps
+            RFC 8017's NULL form (Wycheproof's MissingNull refused) for certificates, OCSP and TLS 1.3's legacy code
+            points (RFC 9963 4.2).
+          - RFC 5246 7.2 and 7.2.2: "any connection terminated with a fatal alert MUST NOT be resumed". The engine
+            forgot its copy at the failure already; the C client kept the session it saved, so a later connect could
+            resume it. Now ct_record's failure path drops it (zeroed, freed: httpasm_client_session answers 0), for
+            TLS 1.3's tickets too (RFC 9846 6: their PSKs "SHOULD be discarded"); a close without an alert keeps it
+            (7.2.1). httpasm.h tells the engine's own callers the same of the sessions they save.
+          - RFC 5246 7.2.1: "The other party MUST respond with a close_notify alert of its own and close down the
+            connection immediately, discarding any pending writes". The server driver took TLS 1.2's close_notify
+            as TLS 1.3's half-close, answering the requests read before it. Now under TLS 1.2 ha_tls_read queues our
+            close_notify at once, drops the plaintext not yet sealed (TC_CLOSING) and stops the HTTP layers
+            (C_CLOSE_AFTER): the requests read before it never reach the handler. TLS 1.3 keeps its half-close (RFC
+            9846 6.1 names the change).
+          New tests where no test spoke for a row: the hello refusals widened (SSL 3.0; every suite family RFC 9325
+          4.1 and RFC 10015 retire, offered alone; curves under 224 bits), suites passed over wherever they stand,
+          the ServerHello answering only what the hello asked (padding, truncated_hmac and the rest ignored and never
+          echoed; extensions in reverse order), SSL 2.0's CLIENT-HELLO refused, a name the SNI callback does not serve
+          refused unrecognized_name over TLS 1.2, our PKCS#1 v1.5 signatures carrying the NULL parameters, both
+          DigestInfo forms taken both ways, the leaf held to its keyUsage over TLS 1.2 both ways, TLS 1.3 preferred,
+          the C client forgetting a failed connection's session, the server answering TLS 1.2's close_notify at once.
+          - **Decisions**: a deviation from a SHOULD stays where its reason holds and the caller can choose otherwise
+            (AES-128-GCM first in the library's order, faster at RFC 9325's 128-bit floor; a configuration's list
+            puts AES-256-GCM first); the server's 2048-bit RSA floor is the deployment's (our validating clients
+            enforce it); certificate selection among chains waits with RFC 9846's own rows.
+          - **Proof**: the whole suite at v1, v2 and v3 on epoll and v3 on io_uring (4,388 tests, then the last ones
+            added: Tls12 and HTTPS classes again); BoGo 1,079 pass, none fails, and tlsfuzzer 86 of 86 script runs
+            (43,317 cases, none failing: the scripts' random samples differ from run to run) on the final library -
+            the close_notify answered at once broke no script's ending; the registry gates - M1's, M2's (RFC 9846 6-3#4 now proven by the C client's TLS 1.3 test,
+            HttpsClientTests.ForgetsTheSessionOfAFailedConnection: its deferral gone) and TLS 1.2's; mutation - 16
+            mutants over the three fixes (make-9dy.py), 14 caught - one by its crash (a session's length kept past
+            its free), one by the timeout (both DigestInfo forms failing in a loop), y06 (TLS 1.3's close_notify
+            answered at once too) only once AnswersCloseNotifyAtOnce gained its TLS 1.3 control with the request and
+            the close_notify in one write (the wire test's two writes left it to timing), the C client's forgetting
+            caught by the TLS 1.3 test alone as well - and two that cannot be told apart: y04 (the session freed
+            without its octets zeroed: unobservable once freed, the block malloc's) and y08 (TC_CLOSING unset at the
+            close_notify: the engine takes no plaintext after our own close_notify, and tls_fill then sets the flag
+            itself).
    10. **Proof.** The registry gate for M3's documents; x509-limbo (validation) and Wycheproof
       (the new primitives); BoGo's and tlsfuzzer's TLS 1.2 tests; interop - Windows' SChannel on
       claude-desktops, and the M2 peers over TLS 1.2; a fuzzing campaign over the DER, X.509,

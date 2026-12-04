@@ -15,10 +15,18 @@
  *     before (a client offers the ticket it saved; a server keeps its ticket keys in-process);
  *   - it exits 0 on success, 1 on failure with the reason on stderr (the runner matches it loosely:
  *     run.sh passes -loose-errors), and 89 - "unimplemented" - for any flag it does not know or a
- *     feature the engine does not have (TLS 1.2 is M3's, DTLS and QUIC are not here yet, OCSP
- *     stapling, SCTs, GREASE of RFC 8701, ...): the runner skips such a test (-allow-unimplemented)
- *     instead of failing it. tests/bogo/config.json disables the tests a flag cannot tell apart
- *     (those whose runner side alone asks for TLS 1.2, say), each with its reason.
+ *     feature the engine does not have (TLS 1.1 and older - RFC 8996 -, a client held to TLS 1.2,
+ *     DTLS and QUIC, GREASE of RFC 8701, BoringSSL's cipher rules, ...): the runner skips such a
+ *     test (-allow-unimplemented) instead of failing it. tests/bogo/config.json disables the tests
+ *     a flag cannot tell apart (those whose runner side alone asks for TLS 1.1, say), and those
+ *     whose expectations are BoringSSL's choices where ours differ, each with its reason.
+ *
+ * TLS 1.2 (M3 step 9d): the engine speaks it beside TLS 1.3 unless a flag holds it to one -
+ * -min-version 0x0304 and -no-tls12 make HTTPASM_TLS_TLS13_ONLY, a server's -max-version 0x0303
+ * and -no-tls13 HTTPASM_TLS_TLS12_ONLY; -expect-version checks httpasm_tls13_version. A TLS 1.2
+ * client's session comes with CONNECTED (HTTPASM_TLS_EVENT_SESSION: its ticket came inside the
+ * handshake); a renegotiation the engine refused (HTTPASM_TLS_EVENT_RENEGOTIATION, its warning
+ * sent) fails the connection, as BoringSSL's default (renegotiation never) does.
  *
  * Flags take the -on-initial-, -on-resume- and -on-retry- prefixes (the first connection, the
  * resumptions, a client's 1-RTT retry after its 0-RTT was rejected); an unprefixed flag applies to
@@ -28,7 +36,8 @@
  * buffer and handed to httpasm_tls13_receive a whole record at a time, the output written back
  * whole after every call, application data copied out of the event before the next call (it lives
  * in the input). What the engine does not report directly is read off the wire: whether a
- * HelloRetryRequest went (-expect-hrr): the first ServerHello's random against RFC 9846 4.1.3's.
+ * HelloRetryRequest went (-expect-hrr): the first ServerHello's random against RFC 9846 4.1.3's;
+ * which versions a peer's ClientHello offers (one of TLS 1.1 or older alone: unimplemented).
  *
  * Usage: started by the runner (tests/bogo/run.sh), never by hand; built by run.sh against the
  * Release library (RPATH to it, as tests/native/build.sh's programs).
@@ -181,6 +190,10 @@ struct config {
     int port, ipv6, server, resume_count;
     long long shim_id;
     int min_version, max_version, expect_version;
+    /* (M3 step 9d) TLS 1.2: -no-tls13 / -no-tls12 (see version_flags), -cipher (TLS 1.2's suites:
+     * our names alone, see cipher_twins), -expect-cipher (the suite's code, either version's) */
+    int no_tls13, no_tls12, expect_cipher;
+    const char *cipher;
     /* credentials (PEM files) */
     const char *cert_file, *key_file, *trust_cert, *expect_peer_cert_file;
     int require_any_client_certificate, verify_peer;
@@ -303,20 +316,25 @@ static const struct flag flags[] = {
     { "-implicit-handshake", NOOP, 0 },
     { "-handshake-twice", NOOP, 0 },
     { "-no-op-extra-handshake", NOOP, 0 },
-    { "-no-tls12", NOOP, 0 },
     { "-no-tls11", NOOP, 0 },
     { "-no-tls1", NOOP, 0 },
     { "-expect-extended-master-secret", NOOP, 0 },
+    /* (M3 step 9d) TLS 1.2's renegotiation_info is required both ways (RFC 5746: a peer without it
+     * is refused), so every TLS 1.2 connection is "secure renegotiation"; TLS 1.3 has none to ask */
+    { "-expect-secure-renegotiation", NOOP, 0 },
+    { "-no-tls13", BOOL, F(no_tls13) },
+    { "-no-tls12", BOOL, F(no_tls12) },
+    { "-cipher", STRING, F(cipher) },
+    { "-expect-cipher", INT, F(expect_cipher) },
     { "-use-old-client-cert-callback", NOOP, 0 },
     { "-expect-no-ech-name-override", NOOP, 0 },
-    { "-cipher", NOOP_PARAM, 0 },             /* TLS 1.2's cipher string: nothing in TLS 1.3 */
-    /* what the engine does not have: TLS 1.2 and older, DTLS, QUIC (M3, M4, ...), stapled OCSP and
-     * SCTs (M3), RFC 8701 GREASE and extension permutation, Channel ID, NPN, ALPS, SRTP, the
+    /* what the engine does not have: TLS 1.1 and older (RFC 8996), DTLS, QUIC (M4, ...), the client's
+     * fallback signal (RFC 7507: our client never falls back), stapled OCSP and SCTs as BoringSSL's
+     * flags give them, RFC 8701 GREASE and extension permutation, Channel ID, NPN, ALPS, SRTP, the
      * BoringSSL-only callbacks and hints, split handshakes, compliance policies, PSKs of TLS 1.2,
      * certificate selection among several credentials, raw public keys, PAKEs */
     { "-dtls", UNIMPL, 0 },
     { "-quic", UNIMPL, 0 },
-    { "-no-tls13", UNIMPL, 0 },
     { "-fallback-scsv", UNIMPL, 0 },
     { "-enable-grease", UNIMPL, 0 },
     { "-permute-extensions", UNIMPL, 0 },
@@ -344,7 +362,6 @@ static const struct flag flags[] = {
     { "-renegotiate-ignore", UNIMPL, 0 },
     { "-renegotiate-explicit", UNIMPL, 0 },
     { "-expect-total-renegotiations", UNIMPL_PARAM, 0 },
-    { "-expect-secure-renegotiation", UNIMPL, 0 },
     { "-expect-no-secure-renegotiation", UNIMPL, 0 },
     { "-handshaker-path", UNIMPL_PARAM, 0 },
     { "-handshake-hints", UNIMPL, 0 },
@@ -402,7 +419,6 @@ static const struct flag flags[] = {
     { "-peek-then-read", UNIMPL, 0 },
     { "-expect-cipher-aes", UNIMPL_PARAM, 0 },
     { "-expect-cipher-no-aes", UNIMPL_PARAM, 0 },
-    { "-expect-cipher", UNIMPL_PARAM, 0 },
     { "-cbc-record-splitting", UNIMPL, 0 },
     { "-partial-write", UNIMPL, 0 },
     { "-mtu", UNIMPL_PARAM, 0 },
@@ -538,16 +554,100 @@ static int parse_flags(int argc, char **argv, struct config *initial, struct con
     return 0;
 }
 
+/* ---- TLS 1.2 (M3 step 9d): the versions a configuration speaks, the suites a cipher string names. */
+
+/* version_max: the highest version a configuration may speak - -max-version, lowered to TLS 1.2
+ * by -no-tls13 (0x0304 when neither says). */
+static int version_max(const struct config *c)
+{
+    int max = c->max_version != 0 ? c->max_version : 0x0304;
+    if (c->no_tls13 && max > 0x0303)
+        max = 0x0303;
+    return max;
+}
+
+/* version_flags: the configuration flags that hold the engine to a configuration's versions -
+ * HTTPASM_TLS_TLS13_ONLY when TLS 1.2 is out (-min-version 0x0304, -no-tls12), a server's
+ * HTTPASM_TLS_TLS12_ONLY when TLS 1.3 is (-max-version 0x0303, -no-tls13); 0 for both versions.
+ * check_supported refused what neither can give (a client held to TLS 1.2, no version left). */
+static uint32_t version_flags(const struct config *c)
+{
+    if (c->min_version >= 0x0304 || c->no_tls12)
+        return HTTPASM_TLS_TLS13_ONLY;
+    if (c->server && version_max(c) == 0x0303)
+        return HTTPASM_TLS_TLS12_ONLY;
+    return 0;
+}
+
+/* The engine's TLS 1.2 suites by the names BoringSSL's cipher strings give them (IANA's and
+ * OpenSSL's), each with its TLS 1.3 twin: the suite of the configuration's TLS 1.3 list that
+ * brings it (a TLS 1.3 suite's AEAD and hash make two TLS 1.2 suites, ECDHE_ECDSA's and
+ * ECDHE_RSA's: the key's kind chooses between them). */
+static const struct {
+    const char *iana, *openssl;
+    uint16_t twin;
+} tls12_suites[] = {
+    { "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256", "ECDHE-ECDSA-AES128-GCM-SHA256", 0x1301 },
+    { "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", "ECDHE-RSA-AES128-GCM-SHA256", 0x1301 },
+    { "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384", "ECDHE-ECDSA-AES256-GCM-SHA384", 0x1302 },
+    { "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384", "ECDHE-RSA-AES256-GCM-SHA384", 0x1302 },
+    { "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256", "ECDHE-ECDSA-CHACHA20-POLY1305", 0x1303 },
+    { "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256", "ECDHE-RSA-CHACHA20-POLY1305", 0x1303 },
+};
+
+/* cipher_twins: the TLS 1.3 suites a cipher string's TLS 1.2 suites come from, in its order and
+ * without repeats - when the string is a plain colon-separated list of the engine's own TLS 1.2
+ * suites' names. BoringSSL's rule language (ALL, !AES, [a|b], 3DES) is not mapped, nor are the
+ * suites the engine lacks: the string is then no such list. Footgun: a twin allows both its TLS
+ * 1.2 suites (ECDHE_ECDSA's and ECDHE_RSA's), of which the key's kind takes one.
+ * Returns their count (each in twins[0..3)), or 0 when the string is no such list.
+ *   cipher  the -cipher string; twins  three entries. */
+static int cipher_twins(const char *cipher, uint16_t twins[3])
+{
+    int count = 0;
+    const char *at = cipher;
+    while (*at != '\0') {
+        size_t n = strcspn(at, ":");
+        uint16_t twin = 0;
+        for (size_t i = 0; i < sizeof tls12_suites / sizeof tls12_suites[0]; i++)
+            if ((strlen(tls12_suites[i].iana) == n && strncmp(at, tls12_suites[i].iana, n) == 0)
+                || (strlen(tls12_suites[i].openssl) == n && strncmp(at, tls12_suites[i].openssl, n) == 0))
+                twin = tls12_suites[i].twin;
+        if (twin == 0)
+            return 0;                       /* a rule, or a suite the engine lacks */
+        int seen = 0;
+        for (int i = 0; i < count; i++)
+            seen |= twins[i] == twin;
+        if (!seen)
+            twins[count++] = twin;
+        at += n;
+        if (*at == ':')
+            at++;
+    }
+    return count;
+}
+
 /* check_supported: what one configuration asks that the engine has no way to give: the program
- * ends with 89. A TLS version range without TLS 1.3 (0x0304) is M3's (TLS 1.2), DTLS's or older. */
+ * ends with 89. Versions: TLS 1.3 and (M3 step 9) TLS 1.2, each alone or both - not TLS 1.1 or
+ * older (RFC 8996), nor a client held to TLS 1.2 (the engine's client offers TLS 1.3 whenever it
+ * offers 1.2: init refuses HTTPASM_TLS_TLS12_ONLY on a client's configuration). */
 static void check_supported(const struct config *c)
 {
-    if (c->max_version != 0 && c->max_version < 0x0304)
-        unimplemented("-max-version %#x: TLS 1.3 alone until M3", c->max_version);
+    int max = version_max(c);
+    if (max < 0x0303)
+        unimplemented("-max-version %#x: TLS 1.1 and older are not implemented (RFC 8996)", max);
+    if (max == 0x0303 && version_flags(c) == HTTPASM_TLS_TLS13_ONLY)
+        unimplemented("no version left: TLS 1.2 at most and TLS 1.3 at least");
+    if (max == 0x0303 && !c->server)
+        unimplemented("a client held to TLS 1.2: the engine's client offers TLS 1.3 beside it");
     if (c->min_version > 0x0304)
         unimplemented("-min-version %#x", c->min_version);
-    if (c->expect_version != 0 && c->expect_version != 0x0304)
-        unimplemented("-expect-version %#x: TLS 1.3 alone until M3", c->expect_version);
+    if (c->expect_version != 0 && c->expect_version != 0x0303 && c->expect_version != 0x0304)
+        unimplemented("-expect-version %#x: TLS 1.1 and older are not implemented (RFC 8996)", c->expect_version);
+    uint16_t twins[3];
+    if (c->cipher != NULL && version_flags(c) != HTTPASM_TLS_TLS13_ONLY && cipher_twins(c->cipher, twins) == 0)
+        unimplemented("-cipher %s: BoringSSL's cipher rules are not mapped (a list of the engine's own TLS 1.2 suites' "
+                      "names is)", c->cipher);
     if (c->verify_prefs.set)
         unimplemented("-verify-prefs: the engine verifies its fixed list of 11 schemes");
     if (c->expect_peer_signature_algorithm != 0 && c->server)
@@ -617,16 +717,33 @@ static void check_signing_prefs(const struct config *c, uint64_t schemes)
 {
     if (!c->signing_prefs.set)
         return;
-    for (int bit = 0; bit < 11; bit++) {
-        if (!(schemes >> bit & 1))
-            continue;
+    uint16_t makes[11 + 6];
+    int count = 0;
+    for (int bit = 0; bit < 11; bit++)
+        if (schemes >> bit & 1)
+            makes[count++] = scheme_of_bit[bit];
+    /* (M3 step 9d) where TLS 1.2 may be spoken, an EC key also signs ECDSA under the other two
+     * hashes (TLS 1.2's scheme binds no curve) and an rsaEncryption key PKCS#1 v1.5 under three:
+     * the list must hold those too, or it restricts the engine's TLS 1.2 choice */
+    if (!(version_flags(c) & HTTPASM_TLS_TLS13_ONLY)) {
+        if (schemes & (7u << 6)) {
+            makes[count++] = 0x0403;
+            makes[count++] = 0x0503;
+            makes[count++] = 0x0603;
+        }
+        if (schemes & 7u) {
+            makes[count++] = 0x0401;
+            makes[count++] = 0x0501;
+            makes[count++] = 0x0601;
+        }
+    }
+    for (int k = 0; k < count; k++) {
         int listed = 0;
         for (int i = 0; i < c->signing_prefs.count; i++)
-            if (c->signing_prefs.values[i] == scheme_of_bit[bit])
+            if (c->signing_prefs.values[i] == makes[k])
                 listed = 1;
         if (!listed)
-            unimplemented("-signing-prefs without %#06x, which the key makes: the engine cannot restrict its schemes",
-                          scheme_of_bit[bit]);
+            unimplemented("-signing-prefs without %#06x, which the key makes: the engine cannot restrict its schemes", makes[k]);
     }
 }
 
@@ -680,7 +797,10 @@ struct link {
     int connected, closed, eof;         /* CONNECTED came; the peer's close_notify; its FIN */
     uint32_t connected_flags;           /* CONNECTED's flags */
     int early_data;                     /* a server's: EARLY_DATA came (0-RTT accepted) */
-    int tickets;                        /* a client's: TICKET events */
+    int tickets;                        /* a client's: TICKET events, and (M3 step 9) TLS 1.2
+                                           handshakes' sessions (CONNECTED's SESSION) */
+    int tls13_only;                     /* a client's hello offered TLS 1.3 alone (HTTPASM_TLS_TLS13_ONLY):
+                                           a protocol_version refusal is then the test's own */
     uint8_t session[16384];             /* a client's: the last ticket's session */
     int64_t session_length;
     int first_server_hello_seen, hrr;   /* the first ServerHello judged; it was a retry */
@@ -705,11 +825,13 @@ static void note_server_hello(struct link *l, const uint8_t *record, size_t leng
     l->hrr = memcmp(record + 5 + 4 + 2, hrr_random, 32) == 0;
 }
 
-/* offers_tls13: whether a whole ClientHello message offers TLS 1.3 - its supported_versions
- * naming 0x0304 (RFC 9846 4.2.1: without the extension a hello offers TLS 1.2 or older). Returns
- * 1 or 0; -1 for a message that is no ClientHello (left to the engine).
- *   message, length  the message, its 4-octet header first (length: 4 + its body's at least). */
-static int offers_tls13(const uint8_t *message, size_t length)
+/* offers_version: whether a whole ClientHello message offers a version - its supported_versions
+ * naming it, or without the extension its legacy_version at it or above (RFC 9846 4.2.1: a hello
+ * without the extension offers TLS 1.2 or older, never 1.3). Returns 1 or 0; -1 for a message
+ * that is no ClientHello (left to the engine).
+ *   message, length  the message, its 4-octet header first (length: 4 + its body's at least);
+ *   version  0x0304 or 0x0303. */
+static int offers_version(const uint8_t *message, size_t length, unsigned version)
 {
     if (length < 4 || message[0] != 1)
         return -1;
@@ -717,43 +839,49 @@ static int offers_tls13(const uint8_t *message, size_t length)
     size_t n = (size_t)message[1] << 16 | (size_t)message[2] << 8 | message[3];
     if (4 + n > length)
         return -1;
+    if (n < 2)
+        return 0;
+    /* without supported_versions the legacy_version names the highest version offered, never
+     * TLS 1.3 (4.2.1) */
+    int legacy = version != 0x0304 && ((unsigned)body[0] << 8 | body[1]) >= version;
     size_t at = 2 + 32;                     /* legacy_version, random */
     if (at + 1 > n)
-        return 0;
+        return legacy;
     at += 1 + body[at];                     /* legacy_session_id */
     if (at + 2 > n)
-        return 0;
+        return legacy;
     at += 2 + ((size_t)body[at] << 8 | body[at + 1]);   /* cipher_suites */
     if (at + 1 > n)
-        return 0;
+        return legacy;
     at += 1 + body[at];                     /* legacy_compression_methods */
     if (at + 2 > n)
-        return 0;                           /* no extensions: an old version's hello */
+        return legacy;                      /* no extensions: an old version's hello */
     size_t end = at + 2 + ((size_t)body[at] << 8 | body[at + 1]);
     if (end > n)
-        return 0;
+        return legacy;
     for (at += 2; at + 4 <= end;) {
         unsigned type = (unsigned)body[at] << 8 | body[at + 1];
         size_t size = (size_t)body[at + 2] << 8 | body[at + 3];
         if (at + 4 + size > end)
-            return 0;
+            return legacy;
         if (type == 43 && size >= 1) {
+            /* supported_versions: the list alone says (the legacy_version no longer counts) */
             for (size_t i = 1; i + 1 < size + 1 && i + 1 <= body[at + 4]; i += 2)
-                if (body[at + 4 + i] == 3 && body[at + 4 + i + 1] == 4)
+                if (((unsigned)body[at + 4 + i] << 8 | body[at + 4 + i + 1]) == version)
                     return 1;
             return 0;
         }
         at += 4 + size;
     }
-    return 0;
+    return legacy;
 }
 
 /* judge_first: gathers the peer's first handshake message from its plaintext records - BoGo's
  * SplitHandshakeRecords cuts it into many - and judges it once whole enough. A client's: the
  * server's first ServerHello, a retry when its random is RFC 9846 4.1.3's (its first 38 octets
- * suffice). A server's: the first ClientHello, whole; one that offers no TLS 1.3 means the test
- * is one of TLS 1.2 or older - M3's - and the program ends unimplemented. A message past
- * FIRST_MAX is not judged (the engine's own rules then speak).
+ * suffice). A server's: the first ClientHello, whole; one that offers neither TLS 1.3 nor 1.2
+ * means the test is one of TLS 1.1 or older (RFC 8996: not implemented), and the program ends
+ * unimplemented. A message past FIRST_MAX is not judged (the engine's own rules then speak).
  *   l  the link; content, length  one plaintext handshake record's content, in order. */
 static void judge_first(struct link *l, const uint8_t *content, size_t length)
 {
@@ -777,8 +905,8 @@ static void judge_first(struct link *l, const uint8_t *content, size_t length)
     if (l->first_length < whole)
         return;
     l->first_done = 1;
-    if (offers_tls13(l->first, l->first_length) == 0)
-        unimplemented("the peer's ClientHello offers no TLS 1.3 (TLS 1.2 and older are M3's)");
+    if (offers_version(l->first, l->first_length, 0x0304) == 0 && offers_version(l->first, l->first_length, 0x0303) == 0)
+        unimplemented("the peer's ClientHello offers neither TLS 1.3 nor 1.2 (TLS 1.1 and older: RFC 8996)");
 }
 
 /* flush: writes the engine's whole output to the socket (a server's records judged for its
@@ -845,10 +973,11 @@ static int pump(struct link *l)
             l->alert = e.alert;
             l->alert_ours = !(e.flags & HTTPASM_TLS_EVENT_PEER);
             flush(l);                       /* our alert goes before the close */
-            /* a server refusing our TLS 1.3 hello with protocol_version wants an older version:
-             * the test is one of TLS 1.2 or older, M3's */
-            if (!l->server && !l->alert_ours && e.alert == 70 && !l->first_server_hello_seen)
-                unimplemented("the peer refused our TLS 1.3 ClientHello (protocol_version): TLS 1.2 and older are M3's");
+            /* a server refusing with protocol_version a hello of ours that offered TLS 1.2 (no
+             * TLS13_ONLY) wants an older version: the test is one of TLS 1.1 or older (RFC 8996).
+             * A TLS 1.3-only hello's refusal is the test's own failure */
+            if (!l->server && !l->alert_ours && e.alert == 70 && !l->first_server_hello_seen && !l->tls13_only)
+                unimplemented("the peer refused our hello (protocol_version): TLS 1.1 and older are not implemented");
             return fail("the connection failed: %s alert %u", l->alert_ours ? "our" : "the peer's", e.alert);
         }
         if (n > 0) {
@@ -857,6 +986,22 @@ static int pump(struct link *l)
             case HTTPASM_TLS_EVENT_CONNECTED:
                 l->connected = 1;
                 l->connected_flags = e.flags;
+                /* (M3 step 9) a TLS 1.2 handshake's session: its ticket came inside the handshake
+                 * (HTTPASM_TLS_EVENT_SESSION; index 0 until the next receive), counted and kept as
+                 * a TLS 1.3 TICKET event's newest */
+                if (e.flags & HTTPASM_TLS_EVENT_SESSION) {
+                    l->tickets += 1;
+                    l->session_length = httpasm_tls13_session_save(l->tls, 0, l->session, sizeof l->session);
+                }
+                break;
+            case HTTPASM_TLS_EVENT_NONE:
+                /* (M3 step 9) a renegotiation the engine refused (its warning no_renegotiation
+                 * queued): BoringSSL's default (renegotiation never) fails the connection there,
+                 * after its own warning - so does the shim, the warning sent first */
+                if (e.flags & HTTPASM_TLS_EVENT_RENEGOTIATION) {
+                    flush(l);
+                    return fail("NO_RENEGOTIATION: the peer asked to renegotiate");
+                }
                 break;
             case HTTPASM_TLS_EVENT_DATA:
                 if (keep_data(l, e.data, e.length) != 0)
@@ -1019,7 +1164,16 @@ static int check_connected(struct link *l, const struct config *c, int is_resume
     uint32_t suite = 0, group = 0, scheme = 0;
     httpasm_tls13_negotiated(l->tls, &suite, &group, &scheme);
     int resumed = (l->connected_flags & HTTPASM_TLS_EVENT_RESUMED) != 0;
-    if (c->expect_curve_id != 0 && (uint32_t)c->expect_curve_id != group)
+    /* (M3 step 9d) the version and the suite, either version's (TLS 1.2's suites by their own
+     * codes: 0xC02B, 0xCCA8, ...) */
+    int version = httpasm_tls13_version(l->tls);
+    if (c->expect_version != 0 && version != c->expect_version)
+        return fail("version %#x, not the %#x expected", version, c->expect_version);
+    if (c->expect_cipher != 0 && (uint32_t)c->expect_cipher != suite)
+        return fail("suite %#x, not the %#x expected", suite, c->expect_cipher);
+    /* (a resumed TLS 1.2 connection exchanged no key: the engine reports group 0, where BoringSSL
+     * reports the session's - judged on the full handshakes alone, as the scheme below) */
+    if (c->expect_curve_id != 0 && (uint32_t)c->expect_curve_id != group && !(resumed && version == 0x0303))
         return fail("group %#x, not the %#x expected", group, c->expect_curve_id);
     /* (the engine reports the CertificateVerify's scheme; a resumption has none, where BoringSSL
      * reports the session's: judged on the full handshakes alone) */
@@ -1171,6 +1325,18 @@ static void fill_lists(const struct config *c, uint16_t *groups, uint32_t *group
             suites[i] = (uint16_t)c->ciphers.values[i];
         *suite_count = (uint32_t)c->ciphers.count;
     }
+    /* (M3 step 9d) -cipher names TLS 1.2's suites, which the engine derives from its TLS 1.3
+     * list: their twins become the list - for TLS 1.2 alone, or when no -tls13-ciphers speaks for
+     * TLS 1.3 (BoringSSL's -cipher leaves TLS 1.3's suites alone: a test that negotiates TLS 1.3
+     * under it sees ours cut to the twins; check_supported refused a string that is no list) */
+    uint16_t twins[3];
+    int count;
+    if (c->cipher != NULL && version_flags(c) != HTTPASM_TLS_TLS13_ONLY && (count = cipher_twins(c->cipher, twins)) > 0
+        && (!c->ciphers.set || version_flags(c) == HTTPASM_TLS_TLS12_ONLY)) {
+        for (int i = 0; i < count; i++)
+            suites[i] = twins[i];
+        *suite_count = (uint32_t)count;
+    }
 }
 
 /* alpn_list: a ProtocolNameList's contents from a protocol name (-select-alpn): its length
@@ -1208,6 +1374,7 @@ static int start_server(struct link *l, const struct config *c, const struct cre
      * HelloRetryRequest when the client shared another (the runner's -expect-hrr tests count on
      * it); the engine's default takes a shared group to save the round trip */
     config->flags |= HTTPASM_TLS_SERVER_GROUP_ORDER;
+    config->flags |= version_flags(c);      /* (M3 step 9d: TLS 1.3 alone, TLS 1.2 alone, or both) */
     if (c->require_any_client_certificate)
         config->flags |= HTTPASM_TLS_CLIENT_AUTH_REQUIRE;
     else if (c->verify_peer)
@@ -1288,7 +1455,8 @@ static int start_client(struct link *l, const struct config *c, const struct cre
     /* shim_time is held between readings and moved only by -resumption-delay: exact milliseconds,
      * so a ticket's age goes as the readings' difference (the runner checks it to the
      * millisecond: TLS13-TestValidTicketAge-Client); a floored real clock would take 1 ms off */
-    config->flags = HTTPASM_TLS_CLIENT_EXACT_CLOCK;
+    config->flags = HTTPASM_TLS_CLIENT_EXACT_CLOCK | version_flags(c);     /* (TLS13_ONLY at most: check_supported) */
+    l->tls13_only = (version_flags(c) & HTTPASM_TLS_TLS13_ONLY) != 0;
     config->max_message = c->max_cert_list > 0 ? (uint32_t)c->max_cert_list : MESSAGE_DEFAULT;
     fill_lists(c, config->groups, &config->group_count, config->suites, &config->suite_count);
     if (c->key_shares.set) {
@@ -1308,6 +1476,8 @@ static int start_client(struct link *l, const struct config *c, const struct cre
     }
     if (c->ech_config_list.data != NULL || c->enable_ech_grease)
         config->flags |= HTTPASM_TLS_CLIENT_ECH;
+    if (c->ech_config_list.data != NULL)
+        l->tls13_only = 1;                  /* (a hello offering ECH offers TLS 1.3 alone: RFC 9849 6.1) */
     size_t count = cred->key != NULL ? cred->count : 0;
     int r = httpasm_tls13_client_config_init(config, cred->certificates, cred->lengths, count, NULL, 0);
     uint8_t *buffer = NULL;
@@ -1372,6 +1542,14 @@ static int start_client(struct link *l, const struct config *c, const struct cre
  *   initial write already went as early data. */
 static int exchange(struct link *l, const struct config *c, int initial_written)
 {
+    /* (M3 step 9d) what a TLS 1.2 connection refuses (httpasm.h's TLS 1.2 section): RFC 5705's
+     * exporter is not implemented, and TLS 1.2 has no KeyUpdate - the test cannot run here */
+    if (httpasm_tls13_version(l->tls) == 0x0303) {
+        if (c->export_keying_material > 0)
+            unimplemented("-export-keying-material over TLS 1.2: RFC 5705's exporter is not implemented");
+        if (c->key_update || c->key_update_before_read)
+            unimplemented("-key-update over TLS 1.2: TLS 1.2 has no KeyUpdate");
+    }
     if (c->export_keying_material > 0) {
         uint8_t *out = malloc((size_t)c->export_keying_material);
         if (out == NULL)
@@ -1429,14 +1607,25 @@ static int exchange(struct link *l, const struct config *c, int initial_written)
         if (flush(l) != 0)
             return -1;
         if (c->check_close_notify) {
+            /* BoringSSL's second SSL_shutdown reads until the peer's close_notify and fails
+             * with APPLICATION_DATA_ON_SHUTDOWN on any application data it meets on the way
+             * (Shutdown-Shim-ApplicationData): the caller asked to close, so data the peer
+             * still sends is refused rather than dropped. Empty records and warning alerts
+             * leave nothing in the buffer and pass (Shutdown-Shim). Data already buffered
+             * before our close_notify counts too: SSL_shutdown never returned it either. */
             while (!l->closed) {
+                if (l->data_end > l->data_start)
+                    return fail("APPLICATION_DATA_ON_SHUTDOWN: %zu octets of application data while waiting for the "
+                                "peer's close_notify", (size_t)(l->data_end - l->data_start));
                 int r = pump(l);
                 if (r < 0)
                     return -1;
                 if (r > 0)
                     return fail("the peer's FIN came without its close_notify");
-                l->data_start = l->data_end;    /* (data after our close_notify is dropped) */
             }
+            if (l->data_end > l->data_start)
+                return fail("APPLICATION_DATA_ON_SHUTDOWN: %zu octets of application data came with the peer's "
+                            "close_notify", (size_t)(l->data_end - l->data_start));
         }
     }
     return 0;
@@ -1602,10 +1791,17 @@ static int run_link(struct link *l, const struct config *c, const struct config 
         return -1;
     if (!c->server) {
         /* BoringSSL's client expects a ticket in TLS 1.3 unless told otherwise (those its own
-         * shutdown read past not counted) */
-        int expect_session = !c->expect_no_session && !c->shim_shuts_down;
-        if (expect_session != (l->tickets_at_shutdown > 0))
-            return fail(l->tickets_at_shutdown > 0 ? "a ticket came, none expected" : "no ticket came");
+         * shutdown read past not counted). (M3 step 9d) A TLS 1.2 resumption the server did not
+         * renew keeps the session it resumed - BoringSSL's client holds it as its session, the
+         * same ticket good for the next resumption - so it counts as one, session_kept unchanged */
+        int tls12 = httpasm_tls13_version(l->tls) == 0x0303;
+        /* (TLS 1.2's ticket comes inside the handshake: a shim that shuts down first has it all the
+         * same, where a TLS 1.3 one's shutdown reads past the tickets after the handshake) */
+        int expect_session = !c->expect_no_session && (tls12 || !c->shim_shuts_down);
+        int resumed12 = tls12 && (l->connected_flags & HTTPASM_TLS_EVENT_RESUMED) != 0;
+        int have_session = l->tickets_at_shutdown > 0 || (resumed12 && l->tickets == 0);
+        if (expect_session != have_session)
+            return fail(have_session ? "a ticket came, none expected" : "no ticket came");
         if (l->tickets > 0) {
             if (l->session_length <= 0)
                 return fail("the ticket's session did not save (%lld)", (long long)l->session_length);

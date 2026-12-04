@@ -54,6 +54,7 @@ extern httpasm_sha512_init                  ; (ha_tls_hash_parts: SHA-512's runn
 extern httpasm_sha512_final                 ; init and final and the shared update are the core's)
 extern httpasm_rsa_verify_pss
 extern httpasm_rsa_verify_pkcs1             ; (4f2: RFC 9963's legacy client signatures)
+extern ha_rsa_verify_pkcs1_either           ; (M3 step 9d: TLS 1.2's, either DigestInfo form)
 extern httpasm_p256_verify
 extern httpasm_p384_verify
 extern httpasm_p521_verify
@@ -1251,7 +1252,20 @@ ha_tls_verify_parts:
 .tls12_pkcs1:
     cmp     r15d, HTTPASM_KEY_RSA
     jne     .illegal                        ; (an RSASSA-PSS key makes PSS alone: RFC 4055)
-    jmp     .pkcs1_hashed
+    ; (M3 step 9d) TLS 1.2's digitally-signed takes the DigestInfo with its NULL parameters or
+    ; without them (RFC 5246 4.7: "implementations MUST accept both"): each a fixed encoding
+    ; compared whole (crypto/rsa.asm). TLS 1.3's legacy code points above keep NULL's alone
+    ; (RFC 9963 4.2: any other encoding is rejected)
+    lea     rdx, [rsp + VP_DIGEST]
+    call    .digest                         ; (ebp: the hash)
+    mov     rdi, [rbx + VJ_KEY]             ; verify_pkcs1_either(key, hash, digest, s, n)
+    add     rdi, httpasm_public_key.rsa
+    mov     esi, ebp
+    lea     rdx, [rsp + VP_DIGEST]
+    mov     rcx, r12
+    mov     r8, r13
+    call    ha_rsa_verify_pkcs1_either
+    jmp     .verdict
 
 .p256:
     cmp     r15d, HTTPASM_KEY_P256

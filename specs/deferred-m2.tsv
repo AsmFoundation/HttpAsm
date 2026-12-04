@@ -324,4 +324,3 @@ RFC9846-F.5-7#1			design	0-RTT is only sent with HTTPASM_TLS_RESUME_EARLY_DATA i
 RFC9846-F.5-7#2			design	rejected 0-RTT is never resent by the library: the client's caller is told (EARLY_REJECTED) and resends what it chooses
 RFC9846-F.5.1-2			option	no early exporter interface is offered
 RFC9846-7.5-4#2			option	no early exporter interface is offered: httpasm_tls13_exporter exports from the exporter_master_secret alone, once connected (F.5.1: an early exporter's output would be replayable)
-RFC9846-6-3#4			design	a client's tickets live from the call whose record brought them to its next call (TlsClientPskTests.TakesTicketsOfEveryShape), and a failure forgets them at once with its secrets (tls/engine.asm ha_tls_forget: TlsServerEdgeTests.ForgetsTheSecretsOfAFailedConnection)

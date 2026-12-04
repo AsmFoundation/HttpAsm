@@ -138,6 +138,7 @@ public sealed class Tls12InteropTests
     /// <param name="suiteName">The suite forced.</param>
     [Theory]
     [MemberData(nameof(KindsAndSuites))]
+    [Requirement("RFC7627-5.1-p3", "RFC9325-3.1.1-2.5.1", "RFC9325-3.5-6")]
     public void ShakesHandsWithOpenSsl(string kind, string suiteName)
     {
         Platform.RequireLinuxX64();
@@ -178,6 +179,75 @@ public sealed class Tls12InteropTests
         Assert.Equal(payload, run.Echoed);
         Assert.Equal([client.RawData], run.PeerChain);
         Assert.ThrowsAny<Exception>(() => Handshake(TlsInteropTests.Make("p256"), null, null, payload, TlsEngine.ClientAuthRequire));
+    }
+
+    /// <summary>
+    /// (M3 step 9d) openssl s_client -tls1_2 offering each ECDHE group alone (-groups), 3.0 and 3.5.9, against an RSA key
+    /// (which binds no curve: the group offered is the one taken): the engine's ServerKeyExchange names it, OpenSSL's
+    /// ClientKeyExchange share in it is taken, the line comes back - and s_client's summary and the engine's account
+    /// agree on the version and the group.
+    /// </summary>
+    /// <param name="name">s_client's name of the group.</param>
+    /// <param name="group">Its NamedGroup.</param>
+    /// <param name="summary">What s_client's "Server Temp Key" line begins with.</param>
+    [Theory]
+    [InlineData("X25519", TlsEngine.X25519, "X25519")]
+    [InlineData("X448", TlsEngine.X448, "X448")]
+    [InlineData("P-256", TlsEngine.Secp256r1, "ECDH, prime256v1")]
+    [InlineData("P-384", TlsEngine.Secp384r1, "ECDH, secp384r1")]
+    [InlineData("P-521", TlsEngine.Secp521r1, "ECDH, secp521r1")]
+    [Requirement("RFC8422-5.1-p14", "RFC8422-5.1-p15", "RFC9325-4.2.1-3#2")]
+    public void TakesEveryGroupOpenSslsClientOffers(string name, ushort group, string summary)
+    {
+        Platform.RequireLinuxX64();
+        foreach (string openssl in Tls12ClientInteropTests.OpenSsls())
+        {
+            TlsOpenSslCliTests.SClientRun run = TlsOpenSslCliTests.SClient(TlsOpenSslCliTests.Make("rsa"), $"-groups {name}",
+                ["hello over TLS 1.2\n"], openssl: openssl, version: "-tls1_2");
+            Assert.True(run.Out.Contains("hello over TLS 1.2", StringComparison.Ordinal), $"{openssl}: no echo: {run.Err}");
+            Assert.True(run.Err.Contains("Protocol version: TLSv1.2", StringComparison.Ordinal), $"{openssl}: {run.Err}");
+            // (3.0 prints "Server Temp Key", 3.5 "Peer Temp Key")
+            Assert.True(run.Err.Contains($"Server Temp Key: {summary}", StringComparison.Ordinal)
+                || run.Err.Contains($"Peer Temp Key: {summary}", StringComparison.Ordinal), $"{openssl}: {run.Err}");
+            Assert.True(run.Negotiated.Progress == 2 && run.Negotiated.Group == group, $"{openssl}: group {run.Negotiated.Group:X4}");
+        }
+    }
+
+    /// <summary>
+    /// (M3 step 9d) openssl s_client -tls1_2 offering one signature scheme (-sigalgs, TLS 1.2's hash and signature
+    /// pairs), 3.0 and 3.5.9, with a key openssl made of the kind it needs: the engine signs its ServerKeyExchange under
+    /// that scheme and OpenSSL verifies it - RSA under RSASSA-PSS (rsae) and PKCS#1 v1.5 at SHA-256, 384 and 512,
+    /// RSASSA-PSS (pss), ECDSA on each curve under its own hash and P-384's under SHA-256 (TLS 1.2 binds no curve to the
+    /// hash: RFC 5246 7.4.1.4.1), Ed25519 and Ed448 (RFC 8422 5.10's TLS 1.2 code points).
+    /// </summary>
+    /// <param name="kind">The key's kind (TlsOpenSslCliTests.Make's).</param>
+    /// <param name="sigalg">s_client's name of the scheme.</param>
+    /// <param name="scheme">Its SignatureScheme.</param>
+    [Theory]
+    [InlineData("rsa", "RSA-PSS+SHA256", (ushort)0x0804)]
+    [InlineData("rsa", "RSA-PSS+SHA384", (ushort)0x0805)]
+    [InlineData("rsa", "RSA+SHA256", (ushort)0x0401)]
+    [InlineData("rsa", "RSA+SHA384", (ushort)0x0501)]
+    [InlineData("rsa", "RSA+SHA512", (ushort)0x0601)]
+    [InlineData("rsa-pss", "rsa_pss_pss_sha256", (ushort)0x0809)]
+    [InlineData("p256", "ECDSA+SHA256", (ushort)0x0403)]
+    [InlineData("p384", "ECDSA+SHA384", (ushort)0x0503)]
+    [InlineData("p384", "ECDSA+SHA256", (ushort)0x0403)]
+    [InlineData("p521", "ECDSA+SHA512", (ushort)0x0603)]
+    [InlineData("ed25519", "ed25519", (ushort)0x0807)]
+    [InlineData("ed448", "ed448", (ushort)0x0808)]
+    [Requirement("RFC5246-7.4.3-p19#2", "RFC5246-7.4.3-p20#1", "RFC5246-7.4.3-p20#2")]
+    public void SignsWithEverySchemeOpenSslsClientOffers(string kind, string sigalg, ushort scheme)
+    {
+        Platform.RequireLinuxX64();
+        foreach (string openssl in Tls12ClientInteropTests.OpenSsls())
+        {
+            TlsOpenSslCliTests.SClientRun run = TlsOpenSslCliTests.SClient(TlsOpenSslCliTests.Make(kind), $"-sigalgs {sigalg}",
+                ["signed over TLS 1.2\n"], openssl: openssl, version: "-tls1_2");
+            Assert.True(run.Out.Contains("signed over TLS 1.2", StringComparison.Ordinal), $"{openssl} {kind} {sigalg}: no echo: {run.Err}");
+            Assert.True(run.Err.Contains("Protocol version: TLSv1.2", StringComparison.Ordinal), $"{openssl}: {run.Err}");
+            Assert.True(run.Negotiated.Progress == 2 && run.Negotiated.Scheme == scheme, $"{openssl} {kind} {sigalg}: scheme {run.Negotiated.Scheme:X4}");
+        }
     }
 
     /// <summary>A self-signed client certificate of a kind, with its private key (.NET's: SslStream sends it).</summary>

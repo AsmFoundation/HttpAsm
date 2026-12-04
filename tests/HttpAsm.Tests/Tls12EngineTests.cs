@@ -173,7 +173,7 @@ public sealed class Tls12EngineTests
     /// the client (bad_certificate: RFC 9325 3.7's SHOULD, RFC 9525 6.6).
     /// </summary>
     [Fact]
-    [Requirement("RFC9325-3.7-5")]
+    [Requirement("RFC9325-3.7-5", "RFC5246-7.4.5-p5", "RFC5246-7.4.2-p9#1")]
     public void ValidatesBetweenTheEngines()
     {
         Platform.RequireLinuxX64();
@@ -195,6 +195,83 @@ public sealed class Tls12EngineTests
             TlsPump.Seen seen = TlsPump.Run(client, server);
             Assert.True(seen.ClientAlert == 42 && seen.ServerAlert == 42, $"client {seen.ClientAlert}, server saw {seen.ServerAlert}");
         }
+    }
+
+    /// <summary>
+    /// (M3 step 9d) A validated peer's leaf is held to its key's use in TLS 1.2 as in TLS 1.3 (RFC 5246 7.4.2: under
+    /// ECDHE_ECDSA "the certificate MUST allow the key to be used for signing"; RFC 9846 4.5.1.2's alert): a server
+    /// certificate whose keyUsage is keyAgreement alone - no digitalSignature - is refused by a validating TLS 1.2 client
+    /// unsupported_certificate (43), which the server receives; a client certificate of that keyUsage likewise by a
+    /// validating server that requires one; a leaf whose keyUsage allows digitalSignature connects VERIFIED both ways.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC5246-7.4.2-p21#1")]
+    public void HoldsALeafToItsKeyUsage()
+    {
+        Platform.RequireLinuxX64();
+        var world = new ValidationPki();
+        using var clock = new TlsClock(world.Now);
+        using var trust = new NativeTrust(world.Root.Der);
+        foreach ((string what, System.Security.Cryptography.X509Certificates.X509KeyUsageFlags usage, uint? alert) in
+            new (string, System.Security.Cryptography.X509Certificates.X509KeyUsageFlags, uint?)[]
+        {
+            ("keyAgreement alone", System.Security.Cryptography.X509Certificates.X509KeyUsageFlags.KeyAgreement, 43),
+            ("digitalSignature", System.Security.Cryptography.X509Certificates.X509KeyUsageFlags.DigitalSignature, null),
+        })
+        {
+            // the server's leaf, judged by our validating client
+            using Cert leaf = world.Ca.IssueLeaf("CN=www.example.com", world.Names, Pki.ExtendedKeyUsage(ValidationPki.ServerAuth), Pki.KeyUsage(usage));
+            using (TlsServerHarness server = world.Server([leaf.Der, world.Ca.Der], leaf, flags: TlsEngine.Tls12Only))
+            using (TlsClientHarness client = world.Client(trust, clock, "www.example.com"))
+            {
+                TlsPump.Seen seen = TlsPump.Run(client, server);
+                Assert.True(alert is null
+                    ? seen.ClientConnected is { } c && (c & TlsEngine.EventVerified) != 0 && client.Version() == 0x0303
+                    : seen.ClientAlert == alert && seen.ServerAlert == alert,
+                    $"the server's leaf, {what}: client {seen.ClientConnected} (alert {seen.ClientAlert}), server saw {seen.ServerAlert}");
+            }
+
+            // the client's leaf, judged by our validating server
+            using Cert mine = world.Ca.IssueLeaf("CN=client", Pki.ExtendedKeyUsage(ValidationPki.ClientAuth), Pki.KeyUsage(usage));
+            using (TlsServerHarness server = world.Server(world.ServerChain, flags: TlsEngine.Tls12Only | TlsEngine.ClientAuthRequire, trust: trust, clock: clock))
+            using (TlsClientHarness client = world.Client(null, clock, "www.example.com", key: mine, chain: [mine.Der, world.Ca.Der]))
+            {
+                TlsPump.Seen seen = TlsPump.Run(client, server);
+                Assert.True(alert is null
+                    ? seen.ServerConnected is { } s && (s & TlsEngine.EventVerified) != 0 && server.Version() == 0x0303
+                    : seen.ServerAlert == alert && seen.ClientAlert == alert,
+                    $"the client's leaf, {what}: server {seen.ServerConnected} (alert {seen.ServerAlert}), client saw {seen.ClientAlert}");
+            }
+        }
+    }
+
+    /// <summary>
+    /// (M3 step 9d) TLS 1.3 is preferred whenever offered (RFC 9325 3.1.1: implementations "SHOULD support TLS 1.3 ... and,
+    /// if implemented, MUST prefer to negotiate TLS 1.3 over earlier versions"): a server of both versions answers a
+    /// hello whose supported_versions names 1.2 before 1.3 in TLS 1.3 - the server's preference, not the client's order
+    /// (httpasm_tls13_version 0x0304 at the hello, which carries a suite of each version and an empty key_share, RFC 9846
+    /// 4.2.8's request for a HelloRetryRequest, which answers it) - and our client, which offers both by default, and our
+    /// server connect in TLS 1.3.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9325-3.1.1-2.6.1#1", "RFC9325-3.1.1-2.6.1#2")]
+    public void PrefersTls13()
+    {
+        Platform.RequireLinuxX64();
+        using (TlsServerHarness server = Tls12ServerTests.Server())
+        using (var client = new Tls12TestClient { Versions = [0x0303, 0x0304], Suites = [0xC02B, 0x1301] })
+        {
+            client.Extra.Add((51, [0, 0]));                                 // key_share: no share yet
+            TlsServerHarness.Received r = server.Receive(client.Hello());
+            Assert.True(r.Answer > 0, $"the hello: alert {r.Event.Alert}");
+            Assert.Equal(0x0304, server.Version());
+        }
+
+        TlsInteropTests.Credential c = Tls12ServerTests.Credential("p256");
+        using var both = new TlsServerHarness(c.Key, [c.Certificate]);
+        using var ours = new TlsClientHarness();
+        Connect(ours, both);
+        Assert.Equal((0x0304, 0x0304), (ours.Version(), both.Version()));
     }
 
     /// <summary>
@@ -263,7 +340,9 @@ public sealed class Tls12EngineTests
     /// HTTPASM_TLS_TLS12_ONLY's own rules: a hello offering 1.3 beside 1.2 is answered in 1.2 with a random of no
     /// sentinel (neither DOWNGRD value: this server speaks no TLS 1.3, which the sentinel speaks for - RFC 9846 4.2.3's
     /// rule is a TLS 1.3 server's), all 32 of its octets drawn (the server's first draw); a hello of 1.3 alone gets
-    /// protocol_version; init refuses the flag beside TLS13_ONLY, beside ECH keys, and on a client's configuration.
+    /// protocol_version; a hello with TLS_FALLBACK_SCSV is taken (RFC 7507 3: TLS 1.2 is this server's highest, so no
+    /// fallback from it - M3 step 9d, from BoGo's FallbackSCSV-VersionMatch-TLS12); init refuses the flag beside
+    /// TLS13_ONLY, beside ECH keys, and on a client's configuration.
     /// </summary>
     [Fact]
     [Requirement("RFC9846-4.2.3-8", "RFC9846-4.2.3-9")]
@@ -284,6 +363,15 @@ public sealed class Tls12EngineTests
         using (var client = new Tls12TestClient { Versions = [0x0304] })
         {
             Tls12ServerTests.Refused(server, client, server.Receive(client.Hello()), 70, "TLS 1.3 alone");
+        }
+
+        // (M3 step 9d) TLS_FALLBACK_SCSV is no fallback from this server's best: TLS 1.2 is its highest version (RFC
+        // 7507 3: inappropriate_fallback only when the server's highest is above the hello's) - the handshake completes
+        using (TlsServerHarness server = Server())
+        using (var client = new Tls12TestClient { FallbackScsv = true })
+        {
+            Tls12ServerTests.Complete(server, client);
+            Assert.Equal(0x0303, server.Version());
         }
 
         using (TlsServerHarness both = Tls12ServerTests.Server(flags: TlsEngine.Tls12Only | TlsEngine.Tls13Only))
@@ -311,7 +399,7 @@ public sealed class Tls12EngineTests
     /// (bad_record_mac).
     /// </summary>
     [Fact]
-    [Requirement("RFC5246-6.2.3.3-p13", "RFC5246-6.2.3-p5", "RFC5246-6.2.1-p7")]
+    [Requirement("RFC5246-6.2.3.3-p13", "RFC5246-6.2.3-p5", "RFC5246-6.2.1-p7", "RFC9325-4.4-4#2")]
     public void RefusesRecordsThatDoNotOpen()
     {
         Platform.RequireLinuxX64();

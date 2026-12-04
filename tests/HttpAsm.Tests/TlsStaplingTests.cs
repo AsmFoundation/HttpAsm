@@ -222,7 +222,10 @@ public sealed unsafe class TlsStaplingTests
     [InlineData("forged", Unsatisfactory)]
     [InlineData("another certificate's", Unsatisfactory)]
     [InlineData("none", CertificateUnknown)]
-    [Requirement("RFC6066-8-p17", "RFC6066-8-p15", "RFC6066-8-p10#1", "RFC6066-8-p2#1")]
+    [Requirement("RFC6066-8-p17", "RFC6066-8-p15", "RFC6066-8-p10#1", "RFC6066-8-p2#1",
+        // (M3 step 9d) a revoked certificate distrusted over TLS 1.2 (RFC 9325 7.5's strategy: OCSP, stapled or fetched,
+        // and CRLs - this the stapled one)
+        "RFC9325-7.5-2.1")]
     public void JudgesTheServersStapleOverTls12(string staple, uint alert)
     {
         Platform.RequireLinuxX64();

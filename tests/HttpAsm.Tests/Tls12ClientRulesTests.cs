@@ -239,7 +239,11 @@ public sealed class Tls12ClientRulesTests
         "RFC5746-3.4-p5#1", "RFC5746-3.4-p5#2", "RFC5746-4.1-p2", "RFC9325-3.5-4#2", "RFC8422-5.2-p11", "RFC9155-4-1#2",
         "RFC5288-4-p1#4", "RFC5246-E.1-p4", "RFC9846-E.5-4", "RFC9325-3.1.3-1", "RFC5246-7.4.1.4-p10#2",
         "RFC5246-7.4.3-p19#1", "RFC5246-7.4.3-p20#1", "RFC5246-7.4.9-p4", "RFC5246-7.4-p4#1", "RFC8422-5.3-p6#2", "RFC5246-7.4.2-p14",
-        "RFC9846-4.2.3-4.8.1", "RFC5246-7.2.2-p2#1", "RFC8449-4-p10#2")]
+        "RFC9846-4.2.3-4.8.1", "RFC5246-7.2.2-p2#1", "RFC8449-4-p10#2",
+        // (M3 step 9d) the handshake aborted where the server withholds what our hello asked for (the extended master
+        // secret, renegotiation_info's answer), 7.4.1.4's rules held for every extension beside renegotiation_info, the
+        // server's parameters checked before our flight, and every refusal's alert fatal
+        "RFC5246-7.4.1.2-p23#1", "RFC5746-3.6-p8", "RFC5246-7.4.5-p5", "RFC5246-7.2.2-p2#3")]
     public void RefusesWhatAServerMayNotSend(string name)
     {
         Platform.RequireLinuxX64();
@@ -297,7 +301,7 @@ public sealed class Tls12ClientRulesTests
     /// last), a Certificate where its ticket or ChangeCipherSpec should come (unexpected_message).
     /// </summary>
     [Fact]
-    [Requirement("RFC7627-5.3-p11", "RFC5246-7.4.9-p4")]
+    [Requirement("RFC7627-5.3-p11", "RFC5246-7.4.9-p4", "RFC7627-5.4-p4#2")]
     public void RefusesABrokenResumption()
     {
         Platform.RequireLinuxX64();
@@ -464,6 +468,81 @@ public sealed class Tls12ClientRulesTests
     }
 
     /// <summary>
+    /// (M3 step 9d) An ECDSA leaf on a curve our hello did not list is refused illegal_parameter (RFC 8422 2.1, 5.3: the
+    /// server's key must be on a curve the client supports, which TLS 1.2 says by supported_groups alone - its schemes
+    /// bind no curve), on the record that completes the ServerKeyExchange, whose check reads the leaf: each NIST curve's
+    /// leaf against a list of the other groups (X25519 shared, so the key exchange itself could proceed). Listing the
+    /// leaf's curve too - anywhere in the list - it connects, on each curve.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC8422-5.3-p11#1")]
+    public void RefusesALeafOnACurveItDidNotList()
+    {
+        Platform.RequireLinuxX64();
+        foreach ((string kind, ushort[] groups) in new (string, ushort[])[]
+        {
+            ("p256", [TlsEngine.X25519, TlsEngine.Secp384r1]),
+            ("p384", [TlsEngine.X25519, TlsEngine.Secp256r1, TlsEngine.Secp521r1]),
+            ("p521", [TlsEngine.X25519, TlsEngine.Secp256r1, TlsEngine.Secp384r1]),
+        })
+        {
+            using TlsClientHarness client = Tls12ClientTests.Client(groups: groups);
+            using var server = new Tls12TestServer(kind) { RecordSize = 1 };
+            server.Take(client.TakeOutput());
+            byte[] flight = server.Flight();
+            List<TlsServerHarness.Received> answers = client.ReceiveAll(flight);
+            Assert.True(Tls12ClientTests.Alert(answers) == 47u, $"{kind}: alert {Tls12ClientTests.Alert(answers)}");
+            Assert.Equal(MessageEnds(flight)[2], answers.Count);            // ServerHello, Certificate, ServerKeyExchange
+        }
+
+        // (the leaf's curve listed: first, in the middle, last; and a leaf that holds no curve - RSA, RSASSA-PSS,
+        // EdDSA - asks none of our list: X25519 alone, no NIST curve, connects)
+        foreach ((string kind, ushort[] groups) in new (string, ushort[])[]
+        {
+            ("p256", [TlsEngine.X25519, TlsEngine.Secp384r1, TlsEngine.Secp256r1]),
+            ("p384", [TlsEngine.Secp384r1, TlsEngine.X25519]),
+            ("p521", [TlsEngine.X25519, TlsEngine.Secp521r1, TlsEngine.Secp256r1]),
+            ("rsa2048", [TlsEngine.X25519]),
+            ("rsa-pss", [TlsEngine.X25519]),
+            ("ed25519", [TlsEngine.X25519]),
+            ("ed448", [TlsEngine.X25519]),
+        })
+        {
+            using TlsClientHarness client = Tls12ClientTests.Client(groups: groups);
+            using var server = new Tls12TestServer(kind);
+            Tls12ClientTests.Complete(client, server);
+        }
+    }
+
+    /// <summary>
+    /// (M3 step 9d) The ServerHelloDone ends the server's flight and the server's Finished its handshake, so each ends its
+    /// record: handshake octets after either there are refused unexpected_message (as BoringSSL's EXCESS_HANDSHAKE_DATA) -
+    /// a NewSessionTicket's header begun after the ServerHelloDone, a HelloRequest packed after the Finished.
+    /// </summary>
+    [Fact]
+    public void RefusesHandshakeDataPastTheServersFlight()
+    {
+        Platform.RequireLinuxX64();
+        using (TlsClientHarness client = Tls12ClientTests.Client())
+        using (var server = new Tls12TestServer("p256") { Edit = m => m[0] == 14 ? [.. m, 4, 0, 0] : m })
+        {
+            server.Take(client.TakeOutput());
+            Assert.Equal(10u, Tls12ClientTests.Alert(client.ReceiveAll(server.Flight())));
+        }
+
+        using (TlsClientHarness client = Tls12ClientTests.Client())
+        using (var server = new Tls12TestServer("p256"))
+        {
+            server.Take(client.TakeOutput());
+            List<TlsServerHarness.Received> answers = client.ReceiveAll(server.Flight());
+            Assert.True(answers.All(a => a.Answer > 0), $"the flight: alert {Tls12ClientTests.Alert(answers)}");
+            server.Take(client.TakeOutput());
+            server.Edit = m => m[0] == 20 ? [.. m, 0, 0, 0, 0] : m;         // a HelloRequest in the Finished's record
+            Assert.Equal(10u, Tls12ClientTests.Alert(client.ReceiveAll(server.Finish())));
+        }
+    }
+
+    /// <summary>
     /// An extension our hello did not send is refused at the ServerHello itself (RFC 5246 7.4.1.4: unsupported_extension),
     /// not later: signed_certificate_timestamp, when our configuration judges no SCTs (no CT logs: our hello asked for
     /// none), with the flight in records of one octet each - the hello fails on the record that completes the
@@ -552,6 +631,66 @@ public sealed class Tls12ClientRulesTests
         Assert.NotEmpty(client.TakeOutput());                               // (the second hello)
         TlsServerHarness.Received after = client.Receive(helloRequest);
         Assert.True(after.Answer == -1 && after.Event.Alert == 10, $"after a retry: answer {after.Answer}, alert {after.Event.Alert}");
+    }
+
+    /// <summary>
+    /// (M3 step 9d) A warning-level alert is TLS 1.2's to take, and only while TLS 1.2 is possible: before the
+    /// ServerHello a client that offered TLS 1.2 takes one (<see cref="Tls12ClientTests.TakesAWarningAlertBeforeTheServerHello"/>),
+    /// but one speaking TLS 1.3 alone - its configuration's HTTPASM_TLS_TLS13_ONLY, a hello offering ECH (RFC 9849 6.1:
+    /// no TLS 1.2 beside it), a HelloRetryRequest that settled TLS 1.3 (RFC 9846 4.1.4) - or a TLS 1.3 ServerHello taken
+    /// holds every alert but close_notify and user_canceled an error alert whatever its level (RFC 9846 6): the
+    /// connection fails on the peer's alert, answered by nothing.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9846-6-4#2")]
+    public void RefusesAWarningAlertSpeakingTls13()
+    {
+        Platform.RequireLinuxX64();
+        byte[] warning = TlsTestClient.Plain(21, [1, 112]);                // warning (1), unrecognized_name (112)
+        void Refused(TlsClientHarness client, string what)
+        {
+            TlsServerHarness.Received r = client.Receive(warning);
+            Assert.True(r.Answer == -1 && r.Event.Alert == 112 && (r.Event.Flags & TlsEngine.EventPeer) != 0,
+                $"{what}: answer {r.Answer}, alert {r.Event.Alert}, flags {r.Event.Flags}");
+            Assert.Empty(client.TakeOutput());                              // (a peer's alert is answered by nothing)
+        }
+
+        using (TlsClientHarness alone = Tls12ClientTests.Client(flags: TlsEngine.Tls13Only))
+        {
+            alone.TakeOutput();
+            Refused(alone, "TLS 1.3 alone");
+        }
+
+        using (var ech = new TlsClientHarness(flags: TlsEngine.ClientEch, serverName: "secret.example", echConfigs: EchReference.List([EchKey.Make().Config])))
+        {
+            Assert.Equal(0, ech.InitAnswer);
+            ech.TakeOutput();
+            Refused(ech, "ECH offered");
+        }
+
+        // a retry for secp256r1 (offered, not shared): the second hello goes, then the warning instead of the ServerHello
+        using (var server = new TlsTestServer { Retry = true, RetryGroup = TlsEngine.Secp256r1 })
+        using (var client = new TlsClientHarness(groups: [TlsEngine.X25519, TlsEngine.Secp256r1], shareCount: 1))
+        {
+            Assert.Equal(0, client.InitAnswer);
+            List<TlsServerHarness.Received> answers = client.ReceiveAll(server.Answer(client.TakeOutput()));
+            Assert.True(answers.All(a => a.Answer > 0), $"the retry: alert {Tls12ClientTests.Alert(answers)}");
+            Assert.NotEmpty(client.TakeOutput());                           // (the second hello)
+            Refused(client, "after a retry");
+        }
+
+        // a TLS 1.3 ServerHello taken (its record alone): the version settled, the warning after it is an error alert
+        using (var server = new TlsTestServer())
+        using (var client = new TlsClientHarness(groups: [TlsEngine.X25519], shareCount: 1))
+        {
+            Assert.Equal(0, client.InitAnswer);
+            byte[] flight = server.Answer(client.TakeOutput());
+            int serverHello = 5 + (flight[3] << 8 | flight[4]);
+            Assert.Equal(22, flight[0]);
+            TlsServerHarness.Received hello = client.Receive(flight[..serverHello]);
+            Assert.True(hello.Answer > 0, $"the ServerHello: alert {hello.Event.Alert}");
+            Refused(client, "after a TLS 1.3 ServerHello");
+        }
     }
 
     /// <summary>

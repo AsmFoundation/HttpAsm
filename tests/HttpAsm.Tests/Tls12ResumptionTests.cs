@@ -125,7 +125,10 @@ public sealed unsafe class Tls12ResumptionTests
     /// <param name="suite">The suite.</param>
     [Theory]
     [MemberData(nameof(Suites))]
-    [Requirement("RFC5246-7.3-p20#1", "RFC7627-5.3-p8", "RFC6066-3-p14#4", "RFC6066-1.1-p16")]
+    [Requirement("RFC5246-7.3-p20#1", "RFC7627-5.3-p8", "RFC6066-3-p14#4", "RFC6066-1.1-p16",
+        // (M3 step 9d) the ticket sealed (opened only under the key: authenticated and encrypted, ChaCha20-Poly1305 under
+        // a 256-bit key of its own), data after the abbreviated handshake
+        "RFC9325-3.4-3", "RFC9325-3.4-4.1", "RFC5246-7.3-p20#2")]
     public void IssuesAndResumesTickets(ushort suite)
     {
         Platform.RequireLinuxX64();
@@ -193,7 +196,7 @@ public sealed unsafe class Tls12ResumptionTests
     /// this server's rule for every hello (RFC 9325 3.5's) answers handshake_failure before any ticket is opened.
     /// </summary>
     [Fact]
-    [Requirement("RFC7627-5.3-p6")]
+    [Requirement("RFC7627-5.3-p6", "RFC7627-5.4-p4#2")]
     public void AbortsAResumptionWithoutTheExtendedMasterSecret()
     {
         Platform.RequireLinuxX64();
@@ -228,7 +231,7 @@ public sealed unsafe class Tls12ResumptionTests
     /// no ticket: a full handshake, no ticket announced.
     /// </summary>
     [Fact]
-    [Requirement("RFC6066-3-p14#3")]
+    [Requirement("RFC6066-3-p14#3", "RFC9325-3.4-3")]
     public void PassesOverTicketsItMustNot()
     {
         Platform.RequireLinuxX64();
@@ -653,7 +656,7 @@ public sealed unsafe class Tls12ResumptionTests
     /// second left.
     /// </summary>
     [Fact]
-    [Requirement("RFC9846-4.7.1-15")]
+    [Requirement("RFC9846-4.7.1-15", "RFC9325-3.4-4.3", "RFC9325-3.4-4.4")]
     public void BoundsAResumptionChainToSevenDays()
     {
         Platform.RequireLinuxX64();

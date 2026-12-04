@@ -3,7 +3,9 @@
 ; (sha256WithRSAEncryption and its kin: RSASSA-PKCS1-v1_5) and for CertificateVerify
 ; (rsa_pss_rsae_sha256/384/512: RSASSA-PSS with MGF1). Verification: the C ABI's
 ; httpasm_rsa_public_key_init, httpasm_rsa_verify_pkcs1 and httpasm_rsa_verify_pss, for moduli
-; of 1024 to 8192 bits and public exponents up to 2^64 - 1. Signing (its own section below, in
+; of 1024 to 8192 bits and public exponents up to 2^64 - 1 (and, M3 step 9d, the internal
+; ha_rsa_verify_pkcs1_either: TLS 1.2's verification, which takes the DigestInfo without its NULL
+; parameters too - RFC 5246 4.7). Signing (its own section below, in
 ; constant time): httpasm_rsa_private_key_init, httpasm_rsa_sign_pkcs1 and httpasm_rsa_sign_pss,
 ; by CRT with primes of up to 4096 bits.
 ;
@@ -50,6 +52,12 @@ rsa_prefix_sha224:  db 0x30, 0x2d, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x0
 rsa_prefix_sha256:  db 0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20
 rsa_prefix_sha384:  db 0x30, 0x41, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02, 0x05, 0x00, 0x04, 0x30
 rsa_prefix_sha512:  db 0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03, 0x05, 0x00, 0x04, 0x40
+; (M3 step 9d) The same prefixes without the NULL parameters (05 00 gone, both SEQUENCE lengths two
+; less): the second form RFC 5246 4.7 has TLS 1.2 take ("implementations MUST accept both without
+; parameters and with NULL parameters"), for its three hashes alone (RFC 9155 retires SHA-1's).
+rsa_absent_sha256:  db 0x30, 0x2f, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x04, 0x20
+rsa_absent_sha384:  db 0x30, 0x3f, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02, 0x04, 0x30
+rsa_absent_sha512:  db 0x30, 0x4f, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03, 0x04, 0x40
 
 section .text
 
@@ -766,6 +774,10 @@ RV_SIG      equ 6360                        ; the signature
 RV_SIGLEN   equ 6368                        ; its length
 RV_HASHID   equ 6376                        ; HTTPASM_HASH_*
 RV_SLEN     equ 6384                        ; PSS: the salt's length
+RV_EITHER   equ RV_SLEN                     ; PKCS#1 (M3 step 9d; PSS's slot, unused there): 1
+                                            ; while the DigestInfo without NULL may still be
+                                            ; tried (TLS 1.2's verify), 0 for NULL's alone, 2
+                                            ; once both forms were compared
 RV_MUL      equ 6392                        ; the product's version (its address)
 RV_SQR      equ 6400                        ; the square's
 RV_REDC     equ 6408                        ; the reduction's
@@ -842,6 +854,28 @@ rsa_hash_info:
 .sha512:
     mov         eax, 64
     lea         rdx, [rel rsa_prefix_sha512]
+    ret
+
+; -----------------------------------------------------------------------------
+; rsa_hash_info_absent (M3 step 9d): esi = HTTPASM_HASH_* -> rdx = its DigestInfo prefix without
+; the NULL parameters, rcx = that prefix's length (17); rcx = 0 for a hash TLS 1.2 never signs
+; with (SHA-1, SHA-224, an unknown id: the NULL form alone stands for them). Keeps the rest but
+; the flags.
+; -----------------------------------------------------------------------------
+align 16
+rsa_hash_info_absent:
+    mov         ecx, 17
+    lea         rdx, [rel rsa_absent_sha256]
+    cmp         esi, HTTPASM_HASH_SHA256
+    je          .out
+    lea         rdx, [rel rsa_absent_sha384]
+    cmp         esi, HTTPASM_HASH_SHA384
+    je          .out
+    lea         rdx, [rel rsa_absent_sha512]
+    cmp         esi, HTTPASM_HASH_SHA512
+    je          .out
+    xor         ecx, ecx                    ; none: the caller refuses
+.out:
     ret
 
 ; -----------------------------------------------------------------------------
@@ -1266,16 +1300,40 @@ httpasm_rsa_public_key_init:
 ; -----------------------------------------------------------------------------
 ; int httpasm_rsa_verify_pkcs1(const httpasm_rsa_public_key *key, int hash, const uint8_t *digest,
 ;                              const uint8_t *signature, size_t signature_length)
+;   RSASSA-PKCS1-v1_5's verification (RFC 8017 8.2.2): the expected EM encoded and compared
+;   whole, its DigestInfo with the NULL parameters alone (B.1's exception for EMSA-PKCS1-v1_5:
+;   Wycheproof's MissingNull refused) - certificates, OCSP and CRLs, TLS 1.3's legacy code points
+;   (RFC 9963 4.2). 0 when it verifies, -1 otherwise.
 ; -----------------------------------------------------------------------------
 global httpasm_rsa_verify_pkcs1:function (httpasm_rsa_verify_pkcs1.end - httpasm_rsa_verify_pkcs1)
 align 16
 httpasm_rsa_verify_pkcs1:
-    RV_ENTER
+    xor         r9d, r9d                    ; the NULL form alone
+    jmp         ha_rsa_verify_pkcs1_either.body
+.end:
+
+; -----------------------------------------------------------------------------
+; int ha_rsa_verify_pkcs1_either(key, hash, digest, signature, signature_length) (M3 step 9d):
+;   httpasm_rsa_verify_pkcs1 for TLS 1.2's digitally-signed (tls/sign.asm), which takes the
+;   DigestInfo without its NULL parameters too: "implementations MUST accept both without
+;   parameters and with NULL parameters" (RFC 5246 4.7). The NULL form is compared first; only
+;   when it differs is the EM encoded again with the shorter prefix and compared whole - two fixed
+;   encodings, nothing parsed out of the signature (lax parsing is where PKCS#1 v1.5 forgeries
+;   live), the public operation done once. SHA-256, -384 and -512 have the second form; for any
+;   other hash the NULL form alone stands. 0 when either verifies, -1 otherwise.
+; -----------------------------------------------------------------------------
+global ha_rsa_verify_pkcs1_either:function hidden (ha_rsa_verify_pkcs1_either.end - ha_rsa_verify_pkcs1_either)
+align 16
+ha_rsa_verify_pkcs1_either:
+    mov         r9d, 1                      ; the form without NULL may be tried
+.body:
+    RV_ENTER                                ; (keeps r9)
     mov         [rbp + RV_KEY], rdi
     mov         [rbp + RV_HASHID], rsi
     mov         [rbp + RV_DIGEST], rdx
     mov         [rbp + RV_SIG], rcx
     mov         [rbp + RV_SIGLEN], r8
+    mov         [rbp + RV_EITHER], r9
     call        rsa_hash_info
     test        eax, eax
     jz          .invalid                    ; an unknown hash
@@ -1285,6 +1343,7 @@ httpasm_rsa_verify_pkcs1:
     call        rsa_begin
     test        eax, eax
     jnz         .invalid
+.encode:
     ; the expected EM: 00 01 FF..FF 00 prefix digest, tLen = prefix + digest, at least 8 FF
     ; (RFC 8017 9.2 step 3: emLen >= tLen + 11)
     mov         rbx, [rbp + RV_KBYTES]
@@ -1314,7 +1373,20 @@ httpasm_rsa_verify_pkcs1:
     lea         rdi, [rbp + RV_EM]
     mov         rcx, rbx
     repe        cmpsb
-    jne         .invalid
+    je          .valid
+    ; (M3 step 9d) TLS 1.2's second form, once: the same EM with the prefix two octets shorter
+    ; (two more FF), rsa_begin's m kept
+    cmp         qword [rbp + RV_EITHER], 1
+    jne         .invalid                    ; 0: the NULL form alone; 2: both compared
+    mov         qword [rbp + RV_EITHER], 2
+    mov         esi, [rbp + RV_HASHID]
+    call        rsa_hash_info_absent
+    test        ecx, ecx
+    jz          .invalid                    ; no second form for this hash
+    mov         r13, rdx
+    mov         r14, rcx
+    jmp         .encode
+.valid:
     xor         eax, eax
     jmp         .done
 .invalid:

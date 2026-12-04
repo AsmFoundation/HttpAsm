@@ -1306,7 +1306,8 @@ httpasm_client_connect_tls:
     jne     .handshake                      ; a message taken: the next record
 .read:
     ; a wait for more (tin's room holds a record whole: the engine refuses a longer one at its
-    ; header, so a partial record never fills tin)
+    ; header - TLS 1.3's past 2^14 + 256, TLS 1.2's past 2^14 + 2048, and TLS_IN_SIZE holds the
+    ; larger (M3 step 9) - so a partial record never fills tin)
     mov     edi, [rbx + client.fd]
     mov     rsi, [r12 + tlsc.tin]
     add     rsi, [r12 + tlsc.tin_len]
@@ -1423,8 +1424,10 @@ httpasm_client_tls:
 ;   (httpasm_tls13_session_save's octets: the next connect's options.session): the octets
 ;   copied; 0 when there is none (none came yet - tickets follow the handshake, with or before
 ;   the first response - or never: a configuration without a clock saves none, a cleartext or
-;   NULL client has none); or -(the octets needed) when capacity is too small, nothing copied
-;   (session may be NULL then). A session holds the resumption secret: keep it as one.
+;   NULL client has none - or none any more: M3 step 9d, a connection a fatal alert ended,
+;   ours or the server's, forgot its session, RFC 5246 7.2); or -(the octets needed) when
+;   capacity is too small, nothing copied (session may be NULL then). A session holds the
+;   resumption secret: keep it as one.
 ; -----------------------------------------------------------------------------
 global httpasm_client_session:function (httpasm_client_session.end - httpasm_client_session)
 align 16
@@ -1454,9 +1457,11 @@ httpasm_client_session:
 ;   move tin's octets, which that plaintext lies in.
 ;   In: rbx = client, r12 = its tlsc; called with rsp 16-aligned. Out: eax = the event's kind
 ;   (DATA: tlsc.pt and pt_len set; CLOSED: TC_PEER_CLOSED set; TICKET: the newest of the
-;   record's tickets saved as the client's session), -1 when tin holds no whole record (the
-;   partial one moved to tin's start), or -2 when the connection failed (TC_FAILED set, our
-;   alert - when it is ours - queued; rdx = the error code, -(HTTPASM_ERROR_TLS_ALERT + alert
+;   record's tickets saved as the client's session; CONNECTED with HTTPASM_TLS_EVENT_SESSION -
+;   M3 step 9, a TLS 1.2 handshake's ticket - its session saved likewise), -1 when tin holds no
+;   whole record (the partial one moved to tin's start), or -2 when the connection failed
+;   (TC_FAILED set, our alert - when it is ours - queued, the saved session forgotten: M3 step
+;   9d, ct_drop_session; rdx = the error code, -(HTTPASM_ERROR_TLS_ALERT + alert
 ;   [+ HTTPASM_ERROR_TLS_PEER])). Clobbers every caller-saved register.
 ; -----------------------------------------------------------------------------
 align 16
@@ -1481,7 +1486,20 @@ ct_record:
     cmp     eax, HTTPASM_TLS_EVENT_CLOSED
     je      .closed
     cmp     eax, HTTPASM_TLS_EVENT_TICKET
-    jne     .out                            ; NONE, CONNECTED, AUTHENTICATED: as they are
+    je      .ticket
+    cmp     eax, HTTPASM_TLS_EVENT_CONNECTED
+    jne     .out                            ; NONE, AUTHENTICATED: as they are
+    ; (M3 step 9) a TLS 1.2 connection's session: its NewSessionTicket came inside the handshake
+    ; and is reported with CONNECTED (HTTPASM_TLS_EVENT_SESSION, the length 1: index 0) - the
+    ; engine's only until its next call, as a ticket's, so saved now
+    test    dword [rsp + httpasm_tls13_event.flags], HTTPASM_TLS_EVENT_SESSION
+    jz      .connected
+    xor     esi, esi
+    call    ct_save_session
+.connected:
+    mov     eax, HTTPASM_TLS_EVENT_CONNECTED
+    jmp     .out
+.ticket:
     ; the newest of the record's tickets: the engine's only until its next call, so saved now
     mov     rsi, [rsp + httpasm_tls13_event.length]
     dec     rsi
@@ -1499,6 +1517,16 @@ ct_record:
     jmp     .out
 .failed:
     or      dword [r12 + tlsc.flags], TC_FAILED
+    ; (M3 step 9d) a connection ended by a fatal alert, ours or the server's, is never resumed:
+    ; the session saved from it - a TLS 1.2 handshake's at CONNECTED, a TLS 1.3 ticket that came
+    ; before the failure - is forgotten now (RFC 5246 7.2: "the session identifier MUST be
+    ; invalidated", 7.2.2: "any connection terminated with a fatal alert MUST NOT be resumed";
+    ; RFC 9846 6: a failed connection's ticket PSKs "SHOULD be discarded if possible"), so
+    ; httpasm_client_session answers 0 from here on. The engine forgot its own copy already
+    ; (ha_tls_forget); a close without an alert keeps the session (RFC 5246 7.2.1: a connection
+    ; not closed properly no longer stops its session's resumption). The event stays at [rsp]:
+    ; the call's frame lies below it
+    call    ct_drop_session
     mov     edx, [rsp + httpasm_tls13_event.alert]
     add     edx, HTTPASM_ERROR_TLS_ALERT
     lea     ecx, [rdx + HTTPASM_ERROR_TLS_PEER]
@@ -1575,6 +1603,30 @@ ct_save_session:
     pop     r15
     pop     r14
     pop     r13
+    ret
+
+; -----------------------------------------------------------------------------
+; ct_drop_session: the client's saved session forgotten (M3 step 9d) - its octets zeroed (they
+;   hold the resumption PSK: a secret) before free sees them, and the client left with none, so
+;   httpasm_client_session answers 0 and no later connect can be handed it from this client.
+;   A session the caller copied out before is the caller's to drop (httpasm.h says so).
+;   In: rbx = client; called with rsp 16-aligned. Clobbers every caller-saved register.
+; -----------------------------------------------------------------------------
+align 16
+ct_drop_session:
+    mov     rdi, [rbx + client.session]
+    test    rdi, rdi
+    jz      .none                           ; nothing saved (or forgotten already)
+    mov     rcx, [rbx + client.session_length]
+    xor     eax, eax
+    rep     stosb                           ; the secret gone before free sees the block
+    mov     rdi, [rbx + client.session]
+    sub     rsp, 8                          ; (the return address and 8: aligned for free)
+    call    free wrt ..plt
+    add     rsp, 8
+    mov     qword [rbx + client.session], 0
+    mov     qword [rbx + client.session_length], 0
+.none:
     ret
 
 ; -----------------------------------------------------------------------------
@@ -1769,7 +1821,9 @@ ct_receive:
     jmp     .out
 .read:
     ; a wait for more (tin's room holds a record whole: the engine refuses a longer one at its
-    ; header, so a partial record never fills tin); under a deadline, poll's for the time left
+    ; header - TLS 1.3's past 2^14 + 256, TLS 1.2's past 2^14 + 2048, and TLS_IN_SIZE holds the
+    ; larger (M3 step 9) - so a partial record never fills tin); under a deadline, poll's for the
+    ; time left
     mov     edi, POLLIN
     call    client_wait
     test    rax, rax

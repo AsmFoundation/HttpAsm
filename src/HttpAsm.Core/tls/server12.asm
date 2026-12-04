@@ -208,11 +208,18 @@ ha_tls12_server_hello:
     dec     ecx
     jmp     .compression
 .compressed:
-    ; TLS_FALLBACK_SCSV (RFC 7507 3): a client's retry at a version below its best - and our best
-    ; is TLS 1.3, above this hello's: inappropriate_fallback
+    ; TLS_FALLBACK_SCSV (RFC 7507 3): a client's retry at a version below its best -
+    ; inappropriate_fallback when "the highest protocol version supported by the server is higher
+    ; than the version indicated by the client": TLS 1.3, ours - unless the configuration speaks
+    ; TLS 1.2 alone (HTTPASM_TLS_TLS12_ONLY: our highest is this hello's 1.2, and the fallback is
+    ; no downgrade of ours; M3 step 9d, from BoGo's FallbackSCSV-VersionMatch-TLS12)
+    mov     rax, [rbx + httpasm_tls13_connection.config]
+    test    dword [rax + httpasm_tls13_server_config.flags], HTTPASM_TLS_TLS12_ONLY
+    jnz     .fallback_known
     mov     edx, 0x5600
     call    .offered
     jc      .fallback
+.fallback_known:
     ; renegotiation (RFC 5746 3.6): renegotiation_info whose renegotiated_connection is empty -
     ; the one octet 0 - or TLS_EMPTY_RENEGOTIATION_INFO_SCSV; another value is an attack's
     ; (handshake_failure); either is answered by ours
@@ -322,6 +329,26 @@ ha_tls12_server_hello:
     call    .find_pair
     jnc     .group_next
     mov     [rbx + httpasm_tls13_connection.group], dx
+    ; (M3 step 9d) an ECDSA key's own curve among the client's groups: ECDHE_ECDSA's certificate
+    ; "MUST contain an ECDSA- or EdDSA-capable public key ... [on] a curve and point format
+    ; supported by the client" (RFC 8422 2.1), which TLS 1.2 says by supported_groups alone - its
+    ; schemes bind no curve. Our key's group named in the list, else no suite of ours can be
+    ; completed (handshake_failure, as BoringSSL's WRONG_CURVE); RSA and EdDSA keys hold no curve
+    mov     eax, [rbp + SH2_KIND]
+    mov     edx, HTTPASM_TLS_GROUP_SECP256R1
+    cmp     eax, HTTPASM_KEY_P256
+    je      .key_curve
+    mov     edx, HTTPASM_TLS_GROUP_SECP384R1
+    cmp     eax, HTTPASM_KEY_P384
+    je      .key_curve
+    mov     edx, HTTPASM_TLS_GROUP_SECP521R1
+    cmp     eax, HTTPASM_KEY_P521
+    jne     .points
+.key_curve:
+    mov     rsi, r14
+    mov     ecx, r15d
+    call    .find_pair
+    jnc     .handshake_failure
 .points:
     ; ec_point_formats (RFC 8422 5.1.2): when sent, a list of one format at least - its length
     ; octet the data's rest (decode_error: the table knows the extension, the reader does not look
@@ -1492,7 +1519,10 @@ ha_tls12_server_message:
     or      dword [rbx + httpasm_tls13_connection.flags], TF_SENT_FINISHED
 .resumed:
     mov     dword [rbx + httpasm_tls13_connection.state], TS_CONNECTED
-    mov     eax, TM_CONNECTED
+    ; (M3 step 9d) the client's Finished ends its flight and the handshake, so it ends its record
+    ; (TM_BOUNDARY): handshake octets after it are a message no state takes (unexpected_message, as
+    ; BoringSSL's EXCESS_HANDSHAKE_DATA)
+    mov     eax, TM_CONNECTED | TM_BOUNDARY
     jmp     .answer
 
 .connected:
@@ -1506,6 +1536,11 @@ ha_tls12_server_message:
     inc     dword [rbx + httpasm_tls13_connection.ignored]
     cmp     dword [rbx + httpasm_tls13_connection.ignored], TE_IGNORED_MAX
     ja      .unexpected
+    ; (M3 step 9d) after our close_notify nothing more of ours goes - it said "the sender will not
+    ; send any more messages" (RFC 9846 6.1; RFC 5246 7.2.1): the hello is refused unanswered,
+    ; reported all the same (as TLS 1.3's KeyUpdate request after our close is owed, never sent)
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_CLOSED
+    jnz     .renegotiation_refused
     mov     word [rbp + SM2_MESSAGE], (HTTPASM_TLS_ALERT_NO_RENEGOTIATION << 8) | 1   ; warning
     mov     esi, HTTPASM_TLS_CONTENT_ALERT
     lea     rdx, [rbp + SM2_MESSAGE]
@@ -1513,6 +1548,7 @@ ha_tls12_server_message:
     xor     r8d, r8d
     call    ha_tls_out_record               ; (no room: the warning is dropped, the hello refused
                                             ;  all the same)
+.renegotiation_refused:
     mov     eax, TM_RENEGOTIATION           ; (the caller learns of it: NONE's flag - HTTP/2 ends
     jmp     .answer                         ;  the connection on it, RFC 9113 9.2.1)
 

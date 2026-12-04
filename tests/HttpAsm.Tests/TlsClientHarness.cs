@@ -621,10 +621,17 @@ internal sealed unsafe class TlsClientHarness : IDisposable
 
     /// <summary>
     /// The peer's record key's next sequence number (<see cref="TlsServerHarness.ReadSequenceOffset"/>):
-    /// the records opened under the server's current key. White-box and read only: a server's
-    /// KeyUpdate shows as this count starting over (step 5's tests), which no event reports.
+    /// the records opened under the server's current key. White-box: a server's KeyUpdate shows as
+    /// this count starting over (step 5's tests), which no event reports; and (M3 step 9d) set to
+    /// match a server whose write sequence a test moved to AES-GCM's record bound.
     /// </summary>
-    public ulong ReadSequence => *(ulong*)((byte*)connection + TlsServerHarness.ReadSequenceOffset);
+    /// <remarks>Footgun: set while the server keeps its own count, every record after it fails
+    /// bad_record_mac until both agree - set it only between records, to the server's next.</remarks>
+    public ulong ReadSequence
+    {
+        get => *(ulong*)((byte*)connection + TlsServerHarness.ReadSequenceOffset);
+        set => *(ulong*)((byte*)connection + TlsServerHarness.ReadSequenceOffset) = value;
+    }
 
     /// <summary>Changes the live configuration of a started connection (the C header forbids
     /// it; the engine must stay inside its memory all the same).</summary>

@@ -321,6 +321,7 @@ extern httpasm_tls13_close           ; int (connection): 0, -1
 extern httpasm_tls13_key_update      ; int (connection, request): 0, -1
 extern httpasm_tls13_request_certificate ; int (connection): 0, -1 (post-handshake authentication)
 extern httpasm_tls13_negotiated      ; int (connection, *suite, *group, *scheme): 0, 1, 2, -1
+extern httpasm_tls13_version         ; int (connection): 0x0304, 0x0303 (M3 step 9), 0 before settled
 extern httpasm_tls13_peer_certificates ; int (connection, *list, *length): entries, -1 before the client's Certificate
 extern httpasm_tls13_peer_verified   ; int (connection, httpasm_chain_result *): 0 not validated,
                                      ;   1 validated here (its result), 2 resumed from a validated handshake (6f)

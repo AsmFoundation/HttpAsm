@@ -831,12 +831,15 @@ public sealed unsafe class TlsMessageTests
     /// record_size_limit below 64, a key_share group twice, a binder count other than the
     /// identities' (illegal_parameter), an EncryptedExtensions ALPN of two names (decode_error),
     /// a CertificateRequest without signature_algorithms (missing_extension), a KeyUpdate other
-    /// than 0 or 1 (illegal_parameter); and unknown types, GREASE among them, passed over.
+    /// than 0 or 1 (illegal_parameter); and unknown types, GREASE among them, passed over. (M3
+    /// step 9d) A ClientHello's block shorter than TLS 1.3's 7 octets - which no hello offering
+    /// TLS 1.3 can be - is a TLS 1.2 hello's and reads (RFC 5246 7.4.1.2: a server MUST accept a
+    /// hello with or without the extensions field, of exactly its format, else decode_error).
     /// </summary>
     [Fact]
     [Requirement("RFC9846-4.3-6#2", "RFC9846-4.3-10", "RFC9846-4.3-13#3", "RFC9846-4.3.11-11#2", "RFC9846-4.2.2-7.10.1#2",
         "RFC9846-4.2.3-4.10.1#2", "RFC9846-4.3.8-10#4", "RFC9846-4.4.2-4.4.1#1", "RFC9846-4.7.3-3.2.1", "RFC9846-4.2.2-7.12.1",
-        "RFC8449-4-p10#2", "RFC9846-6-5#1")]
+        "RFC8449-4-p10#2", "RFC9846-6-5#1", "RFC5246-7.4.1.2-p23#2", "RFC5246-7.4.1.2-p23#3", "RFC5246-7.4.1.2-p23#4")]
     public void RefusesWhatTheRulesForbid()
     {
         Platform.RequireLinuxX64();
@@ -865,6 +868,13 @@ public sealed unsafe class TlsMessageTests
         Assert.Equal(-47, Agree(ClientHello([0], versions, E(51, 0, 10, 0, 29, 0, 1, 7, 0, 29, 0, 1, 8)), 1, "a key_share group twice"));
         Assert.Equal(-50, Agree(ClientHello([0], E(43, 2, 3, 4, 0)), 1, "trailing data in supported_versions"));
         Assert.Equal(-50, Agree(ClientHello([0], [0, 43, 0, 4, 2, 3, 4]), 1, "an extension past its block"));
+        // (M3 step 9d) a block under 7 octets cannot offer TLS 1.3 (supported_versions naming 0x0304 takes 7): a TLS 1.2
+        // hello's, RFC 5246 7.4.1.2's extensions<0..2^16-1> - an empty block, extended_master_secret alone (4 octets),
+        // and an unknown extension of 2 octets (6) read; 3 octets are no extension's header (decode_error)
+        Assert.Equal(0, Agree(ClientHello([0]), 1, "an empty block"));
+        Assert.Equal(0, Agree(ClientHello([0], E(23)), 1, "extended_master_secret alone"));
+        Assert.Equal(0, Agree(ClientHello([0], E(0x1A1A, 0, 0)), 1, "six octets of an unknown extension"));
+        Assert.Equal(-50, Agree(ClientHello([0], [0, 23, 0]), 1, "three octets: no extension's header"));
         Assert.Equal(-47, Agree(ServerHello(1, E(43, 3, 4)), 2, "a ServerHello's compression method 1"));
         Assert.Equal(-47, Agree(ServerHello(0, E(43, 3, 4), E(42)), 2, "early_data in a ServerHello"));
         Assert.Equal(-47, Agree(ServerHello(0, E(43, 3, 4), E(23)), 2, "extended_master_secret in a TLS 1.3 ServerHello"));

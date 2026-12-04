@@ -45,6 +45,9 @@
     <None Include="../../specs/deferred.tsv" Link="specs/deferred.tsv" CopyToOutputDirectory="PreserveNewest" />
     <!-- And what M2 does not prove (RegistryTests.AccountsForEveryM2Row). -->
     <None Include="../../specs/deferred-m2.tsv" Link="specs/deferred-m2.tsv" CopyToOutputDirectory="PreserveNewest" />
+    <!-- And what M3 does not prove: its TLS 1.2 documents' rows so far (RegistryTests.AccountsForEveryTls12Row, M3 step
+         9d; step 10 adds the rest of M3's documents). -->
+    <None Include="../../specs/deferred-m3.tsv" Link="specs/deferred-m3.tsv" CopyToOutputDirectory="PreserveNewest" />
     <!-- RFC 7541 itself: the HPACK tests read Appendix C's examples from the pinned file. -->
     <None Include="../../specs/rfc/rfc7541.txt" Link="specs/rfc/rfc7541.txt" CopyToOutputDirectory="PreserveNewest" />
     <!-- RFC 8439 itself: the ChaCha20-Poly1305 tests read its test vectors (section 2.8.2 and

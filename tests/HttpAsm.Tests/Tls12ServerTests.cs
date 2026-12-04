@@ -165,7 +165,10 @@ public sealed class Tls12ServerTests
     [Requirement("RFC5246-7.4.9-p4", "RFC7627-4-p8", "RFC5288-3-p7#2", "RFC7627-5.2-p3", "RFC6066-3-p13#2", "RFC6066-3-p13#3",
         "RFC8422-2.1-p1", "RFC8422-2.1-p2", "RFC8422-2.2-p1", "RFC8422-5.10-p6", "RFC9846-4.2.3-4.4.1#1", "RFC9846-4.2.3-8",
         "RFC9846-4.2.3-9", "RFC9846-4.3.1-4#5", "RFC9846-4.3.1-5#1", "RFC9846-4.3.1-5#2", "RFC9846-4.3.3-9", "RFC9846-9.3-2",
-        "RFC9846-E-3#4", "RFC9846-E.5-1")]
+        "RFC9846-E-3#4", "RFC9846-E.5-1",
+        // (M3 step 9d) RFC 9325 4.2's recommended four among the six, each ECDHE (forward secrecy); the Certificate sent
+        // under every one of them; P-256's ECDSA keys among the kinds
+        "RFC9325-4.2-1", "RFC9325-4.1-2.7.1#1", "RFC5246-7.4.2-p2", "RFC9325-4.2-7#1")]
     public void ShakesHandsInEverySuiteOfEveryKey(string kind, ushort suite, ushort scheme)
     {
         Platform.RequireLinuxX64();

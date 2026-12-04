@@ -384,8 +384,10 @@ public sealed class TlsClientInteropTests
         /// tests/interop/openssl/build.sh's 3.5.9 with certificate compression.</param>
         /// <param name="version">Its version option (M3 step 9: "-tls1_2" for TLS 1.2 alone).</param>
         /// <exception cref="TimeoutException">It did not start listening: no ACCEPT within 20
-        /// seconds, an exit for another reason than a port taken, or five ports taken in a
-        /// row.</exception>
+        /// seconds after printing something, an exit for another reason than a port taken, or five
+        /// starts in a row that found their port taken or stalled silent.</exception>
+        /// <remarks>Footgun: a start that stays silent is retried, so a machine on which s_server
+        /// cannot start at all costs five 20-second waits (100 seconds) before the exception.</remarks>
         public SServer(TlsInteropTests.Credential credential, string arguments, byte[]? trust = null, string openssl = "openssl", string version = "-tls1_3")
         {
             directory = Directory.CreateTempSubdirectory("httpasm-sserver-").FullName;
@@ -404,7 +406,12 @@ public sealed class TlsClientInteropTests
             // then fails its bind ("Address already in use") and exits at once (the coverage gate's
             // run of 2026-12-01 met it). So the wait for each start ends when s_server accepts or
             // exits, and a port found taken is replaced by a new one, five times at most; any other
-            // failure is reported with everything s_server printed.
+            // failure is reported with everything s_server printed. A start that printed nothing in
+            // the 20 seconds and still runs is tried again the same way (killed first: it may hold
+            // its port): the coverage gate's run of 2026-12-04 met one under its instrumented,
+            // loaded suite - silent, where every other start takes milliseconds - and the same
+            // tests then passed alone. A start that printed something and stalls is no such stall:
+            // it is reported at once.
             for (int attempt = 1; ; attempt++)
             {
                 using (var probe = new TcpListener(IPAddress.Loopback, 0))
@@ -439,7 +446,10 @@ public sealed class TlsClientInteropTests
                     process.WaitForExit();          // (without a timeout: every printed line is in)
                 }
 
-                if (attempt == 5 || !process.HasExited || !Printed.Contains("Address already in use"))
+                // (a port taken: s_server exited saying so; a silent stall: it runs and printed nothing)
+                bool portTaken = process.HasExited && Printed.Contains("Address already in use");
+                bool silentStall = !process.HasExited && Printed.Length == 0;
+                if (attempt == 5 || !(portTaken || silentStall))
                 {
                     // A constructor that throws gets no Dispose: the process (it may still run, and
                     // hold its port) and the credential's files go here.
@@ -454,7 +464,13 @@ public sealed class TlsClientInteropTests
                     throw new TimeoutException($"s_server did not accept: {log}");
                 }
 
-                process.Dispose();                  // the port was taken: a new one, a clean log
+                if (!process.HasExited)
+                {
+                    process.Kill();                 // (the silent stall's: it may hold its port)
+                    process.WaitForExit();
+                }
+
+                process.Dispose();                  // the port was taken, or the start stalled: a new one, a clean log
                 lock (printed)
                 {
                     printed.Clear();
@@ -572,7 +588,9 @@ public sealed class TlsClientInteropTests
     [InlineData("ffdhe4096", (ushort)0x0102)]
     [InlineData("ffdhe6144", (ushort)0x0103)]
     [InlineData("ffdhe8192", (ushort)0x0104)]
-    [Requirement("RFC9846-4.3.8.1-3", "RFC9846-4.3.8.2-5", "RFC9846-4.7.1-2#2")]
+    [Requirement("RFC9846-4.3.8.1-3", "RFC9846-4.3.8.2-5", "RFC9846-4.7.1-2#2",
+        // (M3 step 9d) FFDHE in TLS 1.3, where RFC 10015 leaves it (2048 bits and up: RFC 7919's groups)
+        "RFC10015-3-1#3")]
     public void ConnectsToOpenSslInEveryGroup(string name, ushort group)
     {
         Platform.RequireLinuxX64();

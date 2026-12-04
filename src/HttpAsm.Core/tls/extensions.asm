@@ -10,8 +10,9 @@
 ; table extended with the extensions of the IANA registry's TLS 1.3 column the library meets and
 ; with TLS 1.2's own, which a TLS 1.3 ClientHello carries for servers of either version and which
 ; therefore stand in a ClientHello only - and (M3 step 9) a TLS 1.2 ServerHello's column
-; (HTTPASM_TLS_IN_SH12: what TLS 1.2's documents let a server answer with; TLS 1.3's own there,
-; key_share and the rest, illegal_parameter); pre_shared_key last in a ClientHello (4.3.11:
+; (HTTPASM_TLS_IN_SH12: what TLS 1.2's documents let a server answer with, and supported_groups,
+; which servers send though no document defines it there - tolerated, unused; TLS 1.3's own
+; there, key_share and the rest, illegal_parameter); pre_shared_key last in a ClientHello (4.3.11:
 ; illegal_parameter). Types the table does not know are counted and passed over: a ClientHello
 ; may carry anything (GREASE among them), and whether an answer may is the engine's to judge
 ; (an extension it did not offer: unsupported_extension).
@@ -55,7 +56,9 @@ et_allowed:
     db T_CH|T_EE|T_CR|T_SH12 ; 0 server_name
     db T_CH|T_EE|T_SH12      ; 1 max_fragment_length
     db T_CH|T_CR|T_CT|T_SH12 ; 2 status_request
-    db T_CH|T_EE             ; 3 supported_groups
+    db T_CH|T_EE|T_SH12      ; 3 supported_groups (a TLS 1.2 ServerHello's: undefined there, sent by
+                             ;  servers in the wild - tolerated as BoringSSL does, its syntax judged,
+                             ;  its contents unused: M3 step 9d)
     db T_CH|T_SH12           ; 4 ec_point_formats (TLS 1.2)
     db T_CH|T_CR             ; 5 signature_algorithms
     db T_CH|T_EE|T_SH12      ; 6 use_srtp

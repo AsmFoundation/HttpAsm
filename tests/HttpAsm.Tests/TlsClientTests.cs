@@ -184,7 +184,14 @@ public sealed class TlsClientTests
         "RFC9846-9.2-4.2.1", "RFC9846-9.2-4.3.1", "RFC9846-9.2-4.4.1", "RFC9846-5.1-9#1", "RFC9846-5.1-8.4.1#2")]
     [Requirement("RFC7627-5.2-p2", "RFC5746-3.4-p2#1", "RFC8422-4-p2#1", "RFC8422-5.1-p12#1", "RFC8422-5.1.2-p5",
         "RFC9325-4.2.1-3#3", "RFC9325-3.5-4#1", "RFC9325-4.2.1-1#1", "RFC9325-4.5-6#4", "RFC9155-2-1#1", "RFC9155-2-1#2",
-        "RFC8996-4-3#1", "RFC8996-5-2#1", "RFC5288-4-p1#2", "RFC5246-7.4.1.4.1-p17")]
+        "RFC8996-4-3#1", "RFC8996-5-2#1", "RFC5288-4-p1#2", "RFC5246-7.4.1.4.1-p17",
+        // (M3 step 9d) the hello's TLS 1.2 side, field by field: the record version, the client_version, null compression
+        // alone, the extensions it asks with (groups and point formats beside the ECC suites, the schemes - never
+        // anonymous -, renegotiation_info without the SCSV), no suite of a key exchange RFC 10015 retires, nothing below
+        // TLS 1.2
+        "RFC5246-E.1-p10", "RFC5246-7.4.1.2-p17", "RFC5246-7.4.1.2-p21#3", "RFC5246-7.4.1.2-p22", "RFC8422-5.1-p3", "RFC8422-5.1.2-p2#3",
+        "RFC9325-4.2.1-3#1", "RFC5246-7.4.1.4.1-p9", "RFC5246-7.4.1.4.1-p11#2", "RFC5746-3.4-p2#2", "RFC10015-2-1#1", "RFC10015-2-2#1",
+        "RFC10015-3-1#1", "RFC10015-4-1#1", "RFC9852-4-4#2")]
     public unsafe void SendsItsClientHello(bool postAuth)
     {
         Platform.RequireLinuxX64();

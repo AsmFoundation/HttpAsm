@@ -1,6 +1,9 @@
 ; =============================================================================
-; tls.asm - HTTPS on the driver (M2 step 5): each connection's TLS 1.3 layer between its socket
-; and the HTTP layers, on both backends, when the server's options carry a TLS configuration.
+; tls.asm - HTTPS on the driver (M2 step 5): each connection's TLS layer between its socket and
+; the HTTP layers, on both backends, when the server's options carry a TLS configuration - TLS
+; 1.3, or (M3 step 9) TLS 1.2 when the peer speaks no more: the engine negotiates the version, and
+; this layer is the same for both but for a TLS 1.2 record's larger overhead and bound
+; (driver.inc's TLS_RECORD_MAX and TLS_IN_SIZE) and a TLS 1.2 key's end (tls_fill).
 ;
 ; The HTTP layers do not change: they parse plaintext in rbuf and write plaintext into wbuf, as on
 ; cleartext. Only the socket's side of the buffers changes (driver.inc's struc tlsc):
@@ -158,14 +161,16 @@ tls_choose:
 ;   the last record (tlsc.pt), then the records tin holds, one at a time (httpasm_tls13_receive,
 ;   opened in place), until the input is full, tin holds no whole record (the partial one moves
 ;   to tin's start), or the engine reports the peer's close_notify or a failure (TC_PEER_CLOSED,
-;   TC_FAILED: the alert is in its output). The handshake's records go to the engine, its
+;   TC_FAILED: the alert is in its output), or (M3 step 9d) a refused renegotiation on an HTTP/2
+;   connection (ha_h2_renegotiation: RFC 9113 9.2.1's connection error, C_CLOSE_AFTER). The
+;   handshake's records go to the engine, its
 ;   flights to its output (ha_tls_flush sends them); CONNECTED, or early data first, chooses the
 ;   protocol (tls_choose). Plaintext that came in 0-RTT data moves tlsc.early_end to the input's
 ;   end. A record whose plaintext would pass the input's room is taken whole all the same: its
 ;   rest waits in tlsc.pt (in tin, which is not compacted while it does).
 ;   In: rdi = conn (with its TLS layer). Out: eax = 1 when something moved (octets copied, the
-;   protocol chosen, the peer's end, a failure), 0 when nothing could. Clobbers the caller-saved
-;   registers. Keeps rbx, rbp, r12-r15.
+;   protocol chosen, the peer's end, a failure, a renegotiation's connection error), 0 when
+;   nothing could. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 R_EVENT         equ 0                       ; httpasm_tls13_event (32)
 R_MOVED         equ 32
@@ -234,8 +239,19 @@ ha_tls_read:
     je      .connected
     cmp     eax, HTTPASM_TLS_EVENT_CLOSED
     je      .closed
-    jmp     .record                         ; NONE: a handshake message, a KeyUpdate, ...;
-                                            ; AUTHENTICATED (no request is made here)
+    ; NONE: a handshake message, a KeyUpdate, ...; AUTHENTICATED (no request is made here). (M3
+    ; step 9d) A renegotiation the engine refused (a TLS 1.2 ClientHello after the handshake: its
+    ; warning no_renegotiation queued) is HTTP/2's connection error (RFC 9113 9.2.1: PROTOCOL_ERROR):
+    ; the GOAWAY, or a silent close before HTTP/2 began, and no record after it is read. Under
+    ; HTTP/1.1 the warning was all (RFC 5746 4.4: the connection goes on)
+    test    dword [rsp + R_EVENT + httpasm_tls13_event.flags], HTTPASM_TLS_EVENT_RENEGOTIATION
+    jz      .record
+    test    dword [r12 + tlsc.flags], TC_H2
+    jz      .record
+    mov     rdi, rbx
+    call    ha_h2_renegotiation             ; (C_CLOSE_AFTER either way: ha_conn_process answers
+    mov     dword [rsp + R_MOVED], 1        ;  nothing more, the flush closes)
+    jmp     .done
 .early:
     or      dword [r12 + tlsc.flags], TC_EARLY
 .data:
@@ -258,6 +274,21 @@ ha_tls_read:
 .closed:
     or      dword [r12 + tlsc.flags], TC_PEER_CLOSED
     mov     dword [rsp + R_MOVED], 1
+    ; (M3 step 9d) TLS 1.2's close_notify is answered at once: "The other party MUST respond
+    ; with a close_notify alert of its own and close down the connection immediately, discarding
+    ; any pending writes" (RFC 5246 7.2.1). Ours queued now, TC_CLOSING drops the plaintext not
+    ; sealed yet (ha_tls_flush's .plain_done: answers to requests read before the close_notify
+    ; included) and C_CLOSE_AFTER stops ha_conn_process and closes once ours went. TLS 1.3
+    ; keeps its half-close: a close_notify ends the peer's direction alone (RFC 9846 6.1, which
+    ; names this change from TLS 1.2), so the requests read before it are still answered
+    mov     rdi, r12
+    call    httpasm_tls13_version
+    cmp     eax, 0x0303
+    jne     .done
+    mov     rdi, r12
+    call    httpasm_tls13_close             ; (-1 when ours went already: nothing more goes)
+    or      dword [r12 + tlsc.flags], TC_CLOSING
+    or      dword [rbx + conn.flags], C_CLOSE_AFTER
     jmp     .done
 .failed:
     or      dword [r12 + tlsc.flags], TC_FAILED
@@ -299,7 +330,10 @@ ha_tls_read:
 ;   next fill seals it whole) - until tout is full, both are empty, or the engine takes no more
 ;   plaintext (before our Finished, after our close_notify, after a failure: then the plaintext
 ;   waits, or is dropped by ha_tls_flush). An answer larger than the block's tout, met with tout
-;   empty, makes tout a bulk buffer of four records first (tls_bulk).
+;   empty, makes tout a bulk buffer of four records first (tls_bulk). (M3 step 9) A connected
+;   connection whose engine takes no more for good - TLS 1.2's write key at AES-GCM's record
+;   bound - is closed here: its close_notify queued, TC_CLOSING and C_CLOSE_AFTER set, so the
+;   plaintext left is dropped and the connection ends instead of waiting forever.
 ;   In: rbx = conn, r12 = its tlsc; called from a frame aligned at 16. Clobbers the
 ;   caller-saved registers.
 ; -----------------------------------------------------------------------------
@@ -347,11 +381,14 @@ tls_fill:
     mov     rdx, [rbx + conn.wlen]
     sub     rdx, [rbx + conn.wsent]
 .whole:
-    ; one whole record (2^14 octets of data at most), sealed only when it fits whole
+    ; one whole record (2^14 octets of data at most), sealed only when it fits whole - measured
+    ; with either version's overhead at its larger (TLS_RECORD_MAX's: TLS 1.2's explicit nonce
+    ; outweighs TLS 1.3's type octet), so a TLS 1.2 record is never cut short by 7 octets into
+    ; one of 2^14 - 7 and one of 7; TLS 1.3's leaves those 7 unused
     mov     ecx, 16384
     cmp     rdx, rcx
     cmovb   rcx, rdx
-    add     rcx, HTTPASM_TLS_RECORD_HEADER + 1 + HTTPASM_TLS_TAG    ; the record's octets
+    add     rcx, TLS_RECORD_MAX - 16384     ; the record's octets
     mov     r8, [r12 + tlsc.tout_capacity]
     sub     r8, [r12 + tlsc.tout_len]       ; tout's room
     cmp     r8, rcx
@@ -372,8 +409,30 @@ tls_fill:
     add     [r12 + tlsc.tout_len], rax
     jmp     .move
 .sealed_none:
-    ; nothing sealed. A KeyUpdate the call queued in the engine's output (one owed to the peer,
-    ; or due at AES-GCM's record limit: RFC 9846 4.7.3, 5.5) goes before the records - .move
+    ; nothing sealed. (M3 step 9) -1 from a connected connection is for good: TLS 1.2's write key
+    ; at its last record but one (AES-GCM's 2^24.5 records, RFC 9325 4.4 - TLS 1.2 changes keys by
+    ; renegotiation alone, which the engine refuses). The connection closes: its close_notify
+    ; queued (the key's last record), TC_CLOSING drops the plaintext that can no longer go
+    ; (ha_tls_flush's .plain_done) and C_CLOSE_AFTER ends the connection once it went. Before the
+    ; handshake completes -1 means not yet (a TLS 1.2 client's request waits for the server's
+    ; Finished): the plaintext waits, as below
+    test    rax, rax
+    jz      .sealed_room
+    mov     rdi, r12
+    xor     esi, esi
+    xor     edx, edx
+    xor     ecx, ecx
+    call    httpasm_tls13_negotiated        ; (the progress alone: 2 once connected)
+    cmp     eax, 2
+    jne     .sealed_room
+    mov     rdi, r12
+    call    httpasm_tls13_close             ; (-1 only when it cannot: nothing goes either way)
+    or      dword [r12 + tlsc.flags], TC_CLOSING
+    or      dword [rbx + conn.flags], C_CLOSE_AFTER
+    jmp     .move
+.sealed_room:
+    ; A KeyUpdate the call queued in the engine's output (one owed to the peer, or due at
+    ; AES-GCM's record limit: RFC 9846 4.7.3, 5.5) goes before the records - .move
     ; copies it, then the plaintext is sealed under the new key; left there, the plaintext would
     ; wait behind it with nothing to flush either (the connection stalled). With the output empty:
     ; not one octet fits, or the engine takes no more (failed, closed: the flags caught that
