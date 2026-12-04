@@ -3121,7 +3121,8 @@ static void ct_ech(const char *tier)
 typedef struct ct_tls12_scenario {
     const char *name;
     uint16_t suite;                             /* the server's one TLS 1.3 suite: its TLS 1.2 twins the offer */
-    uint16_t group;                             /* both sides' one group (ECDHE) */
+    uint16_t group;                             /* both sides' ECDHE group (the client lists an ECDSA server key's
+                                                   curve after it: RFC 8422 2.1, ct_tls12_run) */
     int server_key;                             /* CK_* */
     int client_key;                             /* CK_* for the server's request, CT_NONE: none (declined) */
     uint32_t flags;                             /* the server's, beside TLS12_ONLY: client authentication's */
@@ -3162,6 +3163,15 @@ static void ct_tls12_run(const ct_tls12_scenario *s, int server_secret, const ch
     ct_client_config.groups[0] = s->group;
     ct_client_config.group_count = 1;
     ct_client_config.share_count = 1;
+    /* (M3 step 9d) an ECDSA server key's curve among the client's groups, after the scenario's: TLS 1.2 names the
+       curves a client takes by supported_groups alone - its signature schemes bind none - so a server whose key's
+       curve the hello does not list refuses it with handshake_failure (RFC 8422 2.1, server12.asm's .key_curve). The
+       ECDHE group stays the scenario's: the server's one group, the client's first (share_count 1: TLS 1.3's alone) */
+    uint16_t curve = s->server_key == CK_P256 ? HTTPASM_TLS_GROUP_SECP256R1
+                   : s->server_key == CK_P384 ? HTTPASM_TLS_GROUP_SECP384R1
+                   : s->server_key == CK_P521 ? HTTPASM_TLS_GROUP_SECP521R1 : 0;
+    if (curve != 0 && curve != s->group)
+        ct_client_config.groups[ct_client_config.group_count++] = curve;
     const uint8_t *client_chain[1] = { NULL };
     size_t client_lengths[1] = { 0 }, client_count = 0;
     if (s->client_key != CT_NONE) {
