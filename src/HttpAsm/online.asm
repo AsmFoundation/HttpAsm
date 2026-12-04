@@ -34,7 +34,12 @@
 ;
 ; Why issuers are copied: a valid path's policy set points into its certificates, and the result
 ; must outlive the read lock and any eviction; the CRLs and responses are read under the lock only
-; (the result keeps an index into the responses, path.ocsp, never a pointer).
+; (the result keeps an index into the responses, path.ocsp, never a pointer). (7d3b) So a server's
+; staple (httpasm_online_staple) is copied inside the search that decided, under its lock: by the
+; time the verification returns, another thread's add may have evicted the entry.
+;
+; (7d3a) httpasm_online_verify is the verification in a TLS configuration's search shape
+; (httpasm_chain_verify_fn: the object first), so the engines fetch what their verdict lacks.
 ;
 ; Fresh means fresh at the verification's own time (options->time), so a verification about another
 ; moment than now judges the cache as of that moment - and tests are deterministic.
@@ -60,6 +65,8 @@ ONLINE_FETCH_FLAGS  equ HTTPASM_FETCH_ALLOW_LOOPBACK | HTTPASM_FETCH_ALLOW_PRIVA
 ONLINE_TRIED        equ 64              ; keys one verification tries, at most
 ONLINE_DAY          equ 86400           ; a caIssuers entry's life when the response gave no max-age
 ONLINE_ROOM_MIN     equ 1 << 20         ; the CRL store's room, at least (adds in place, no rebuild)
+EMSGSIZE            equ 90              ; (7d3b) a staple longer than the caller's room (client.asm
+                                        ; defines its own, for its responses)
 ONLINE_REQUEST_MAX  equ 512             ; an OCSP request's octets, at most (RFC 9919's: about 100;
                                         ; a longer one - a serial far past 20 octets - asks no responder)
 
@@ -147,8 +154,20 @@ struc ov
     .ocsp_lengths:  resq HTTPASM_REVOCATION_OCSP_MAX
     .ocsp_key:      resb 32 * HTTPASM_REVOCATION_OCSP_MAX ; the cache's responses taken, by key
     .tried_key:     resb 32 * ONLINE_TRIED          ; every key tried
+    .staple:        resq 1              ; (7d3b) httpasm_online_staple's request (os), or 0 - last, so
+                                        ; no field before it moved
 endstruc
 OV_SIZE             equ (ov_size + 63) & -64
+
+; (7d3b) httpasm_online_staple's request, in its frame: where the staple goes, and what came of it.
+struc os
+    .out:           resq 1              ; the caller's room (NULL only with a capacity of 0)
+    .capacity:      resq 1              ; its octets
+    .length:        resq 1              ; out: the response's octets copied; 0 while none of the
+                                        ; cache's decided the end entity's status; -EMSGSIZE when it
+                                        ; is longer than the capacity (nothing copied)
+    .expires:       resq 1              ; out: with a response, its entry's last fresh second
+endstruc
 ; the work room past the searches' (aligned up to 64 inside it) and the state: the issuers' copies
 ONLINE_COPIES       equ HTTPASM_ONLINE_ISSUERS * HTTPASM_ONLINE_CERTIFICATE_MAX
 ONLINE_EXTRA        equ 63 + OV_SIZE + ONLINE_COPIES
@@ -376,25 +395,34 @@ httpasm_online_work:
 ;     size_t count, const httpasm_path_options *options, void *work, size_t work_size)
 ;   The passes and the fetches between them (this file's header). Returns as httpasm_chain_verify;
 ;   the result is the last pass's. A refusal is httpasm_chain_verify's own (asked with no room, so
-;   that the result has its shape exactly).
-; Frame: one slot (the list's limit while the room is measured), then the six pushes, the return
-;   address and the three stack arguments.
+;   that the result has its shape exactly). (7d3b) .verify is httpasm_online_staple's way in, rax
+;   its staple request (os): the search that answers 0 copies the response that decided the end
+;   entity's status while it holds the cache's lock (ov_pass, ov_staple_copy); the function's own
+;   entry asks none (rax 0). Exits before the state is made (a refusal, a list's LENGTH) leave the
+;   request as its caller made it.
+; Frame: a slot (the list's limit while the room is measured) and (7d3b) the staple request, then
+;   the six pushes, the return address and the three stack arguments.
 ; -----------------------------------------------------------------------------
 CO_LIMIT            equ 0                   ; the list's most, across httpasm_chain_work
-CO_OPTIONS          equ 8 + 48 + 8          ; options (past the slot, 6 pushes, the return address)
+CO_STAPLE           equ 8                   ; (7d3b) the staple request (os), or 0
+CO_FRAME            equ 24                  ; (6 pushes and 24: rsp 16-aligned at the calls)
+CO_OPTIONS          equ CO_FRAME + 48 + 8   ; options (past the frame, 6 pushes, the return address)
 CO_WORK             equ CO_OPTIONS + 8
 CO_SIZE             equ CO_OPTIONS + 16
 
 global httpasm_chain_verify_online:function (httpasm_chain_verify_online.end - httpasm_chain_verify_online)
 align 16
 httpasm_chain_verify_online:
+    xor     eax, eax                        ; (7d3b) no staple asked
+.verify:                                    ; (httpasm_online_staple's way in: rax its request)
     push    rbx
     push    rbp
     push    r12
     push    r13
     push    r14
     push    r15
-    sub     rsp, 8                          ; (6 pushes and 8: rsp 16-aligned at the calls)
+    sub     rsp, CO_FRAME
+    mov     [rsp + CO_STAPLE], rax
     mov     eax, -2
     test    rdi, rdi
     jz      .return                         ; no result: -2, nothing written (as httpasm_chain_verify)
@@ -466,6 +494,8 @@ httpasm_chain_verify_online:
     mov     [rdx + ov.store], r13
     mov     [rdx + ov.count], rbx
     mov     [rdx + ov.n], rbx
+    mov     rax, [rsp + CO_STAPLE]
+    mov     [rdx + ov.staple], rax          ; (7d3b: 0 unless httpasm_online_staple asked)
     mov     r14, rdx                        ; the state, until rbx holds it
     ; the list: the caller's certificates first
     xor     ecx, ecx
@@ -620,7 +650,7 @@ httpasm_chain_verify_online:
     call    httpasm_chain_verify
     add     rsp, 16
 .return:
-    add     rsp, 8
+    add     rsp, CO_FRAME
     pop     r15
     pop     r14
     pop     r13
@@ -644,6 +674,99 @@ align 16
 httpasm_online_verify:
     xchg    rdi, rsi
     jmp     httpasm_chain_verify_online
+.end:
+
+; -----------------------------------------------------------------------------
+; int64_t httpasm_online_staple(httpasm_online *online, httpasm_chain_result *result,
+;     const httpasm_trust_store *store, const uint8_t *const *certificates, const size_t *lengths,
+;     size_t count, int64_t time, uint8_t *out, size_t capacity, int64_t *expires, void *work,
+;     size_t work_size)
+;   (7d3b) A server's staple: its chain judged as httpasm_chain_verify_online judges it, at time,
+;   the end entity's status alone and hard (HTTPASM_REVOCATION_END_ENTITY; no purpose, flags,
+;   policies or responses of a caller's), and the response that decided that status copied into
+;   out by the search that decided (ov_staple_copy, under the cache's lock) -> rax = its octets;
+;   -1 when there is nothing to staple (the chain not valid - result says why - or valid with no
+;   response of the cache's deciding: path.error 0 then); -2 refused (result NULL, out NULL with a
+;   capacity, or the verification's own refusals); -EMSGSIZE when the response is longer than
+;   capacity (nothing copied). With a response, *expires (expires not NULL) is its entry's expiry;
+;   untouched otherwise.
+; Frame: the request (os), the options and the revocation block they point at, 8 octets of
+;   padding; the verification's three stack arguments pushed below it at the call.
+; -----------------------------------------------------------------------------
+ST_REQUEST          equ 0                                       ; the request (os, 32)
+ST_OPTIONS          equ ST_REQUEST + os_size                    ; httpasm_path_options (48)
+ST_BLOCK            equ ST_OPTIONS + httpasm_path_options_size  ; httpasm_revocation (64)
+ST_FRAME            equ ST_BLOCK + httpasm_revocation_size + 8  ; (no push: 8 mod 16 aligns the calls)
+ST_ARGS             equ ST_FRAME + 8                            ; the stack arguments: time, out,
+                                                                ; capacity, expires, work, work_size
+    times -(ST_FRAME % 16 != 8) db 0
+    times -(httpasm_path_options_size + httpasm_revocation_size != 7 * 16) db 0 ; (zeroed by seven 16s:
+                                            ; a literal %rep - the coverage build preprocesses alone)
+
+global httpasm_online_staple:function (httpasm_online_staple.end - httpasm_online_staple)
+align 16
+httpasm_online_staple:
+    sub     rsp, ST_FRAME
+    mov     rax, -2                         ; (a NULL result is the verification's own -2: nothing written)
+    mov     r10, [rsp + ST_ARGS + 8]        ; out
+    mov     r11, [rsp + ST_ARGS + 16]       ; capacity
+    test    r10, r10
+    jnz     .request
+    test    r11, r11
+    jnz     .out                            ; a NULL room with a capacity: refused before anything is asked
+.request:
+    mov     [rsp + ST_REQUEST + os.out], r10
+    mov     [rsp + ST_REQUEST + os.capacity], r11
+    xor     eax, eax
+    mov     [rsp + ST_REQUEST + os.length], rax
+    mov     [rsp + ST_REQUEST + os.expires], rax
+    ; the options and their block, zeroed - no flags, purpose, policies or depth; no CRLs, no
+    ; responses, no more_crls (the cache's goes there) - then the time, and the end entity's status
+    ; alone, judged hard (a staple is a response that decided it, or nothing)
+    pxor    xmm0, xmm0
+%assign k 0
+%rep 7                                      ; (the options' 48 and the block's 64: asserted above)
+    movdqu  [rsp + ST_OPTIONS + k], xmm0
+%assign k k + 16
+%endrep
+    mov     rax, [rsp + ST_ARGS]            ; time
+    mov     [rsp + ST_OPTIONS + httpasm_path_options.time], rax
+    lea     rax, [rsp + ST_BLOCK]
+    mov     [rsp + ST_OPTIONS + httpasm_path_options.revocation], rax
+    mov     dword [rsp + ST_BLOCK + httpasm_revocation.flags], HTTPASM_REVOCATION_END_ENTITY
+    ; the verification, by its staple's way in (rax the request): (result, online, store,
+    ; certificates, lengths, count), and options, work, work_size on the stack - pushed over 8
+    ; octets of padding (rsp 16-aligned at the call), each memory operand read before its push
+    ; moves rsp
+    sub     rsp, 8
+    push    qword [rsp + 8 + ST_ARGS + 40]  ; work_size
+    push    qword [rsp + 16 + ST_ARGS + 32] ; work
+    lea     rax, [rsp + 24 + ST_OPTIONS]
+    push    rax                             ; options
+    xchg    rdi, rsi                        ; (the result first, then the object)
+    lea     rax, [rsp + 32 + ST_REQUEST]
+    call    httpasm_chain_verify_online.verify
+    add     rsp, 32
+    test    eax, eax
+    jnz     .verdict                        ; -1 and -2 as they are
+    mov     rax, [rsp + ST_REQUEST + os.length]
+    test    rax, rax
+    jz      .nothing                        ; valid, and no response of the cache's decided
+    js      .out                            ; -EMSGSIZE
+    mov     rcx, [rsp + ST_ARGS + 24]       ; expires
+    test    rcx, rcx
+    jz      .out
+    mov     rdx, [rsp + ST_REQUEST + os.expires]
+    mov     [rcx], rdx
+    jmp     .out
+.nothing:
+    mov     rax, -1
+    jmp     .out
+.verdict:
+    movsxd  rax, eax
+.out:
+    add     rsp, ST_FRAME
+    ret
 .end:
 
 ; =============================================================================
@@ -709,8 +832,75 @@ ov_pass:
     call    httpasm_chain_verify
     add     rsp, 16
     mov     r13d, eax
+    ; (7d3b) a staple asked, and a search that answered 0 (a valid chain: always the last pass) -
+    ; the response that decided the end entity's status is copied now, while this lock keeps its
+    ; body: no add or drop (the write lock's) can come between the list built above and the copy
+    test    eax, eax
+    jnz     .unlock                         ; (a -1's path.ocsp is -2 today - chain.asm reports a
+                                            ; kept verdict's error, index and reason alone - so
+                                            ; ov_staple_copy would copy nothing; this keeps it so)
+    cmp     qword [rbx + ov.staple], 0
+    je      .unlock
+    call    ov_staple_copy
+.unlock:
     OL_UNLOCK r12
     mov     eax, r13d
+    pop     r14
+    pop     r13
+    pop     r12
+    ret
+
+; -----------------------------------------------------------------------------
+; ov_staple_copy: (7d3b; under ov_pass's read lock, after a search that answered 0) the response
+;   whose word the end entity's status took - result.path.ocsp, past the caller's responses: one
+;   the cache holds, its body valid while the lock is - copied into the staple request's room when
+;   it fits (os.length its octets; -EMSGSIZE, nothing copied, when it does not), and its entry's
+;   expiry: the keys walked again in ov_pass's order (nothing changes under the lock, so the same
+;   entries are found in the same order), the (index - stapled)-th found one's. A status no
+;   response decided (path.ocsp -1 or -2), or one of the caller's responses (httpasm_online_staple
+;   gives none), leaves os.length 0. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+ov_staple_copy:
+    push    r12
+    push    r13
+    push    r14                             ; (3 pushes: rsp 16-aligned at the calls)
+    mov     r13, [rbx + ov.staple]
+    mov     rcx, [rbx + ov.result]
+    movsxd  r12, dword [rcx + httpasm_chain_result.path + httpasm_path_result.ocsp]
+    mov     eax, [rbx + ov.stapled]
+    sub     r12, rax                        ; its place among the cache's responses found
+    jl      .out                            ; (-1, -2, or a caller's: nothing of the cache's)
+    lea     rdx, [r12 + rax]                ; (its index in the list judged, again)
+    mov     rcx, [rbx + ov.ocsp_lengths + rdx * 8]
+    cmp     rcx, [r13 + os.capacity]
+    ja      .long
+    mov     [r13 + os.length], rcx
+    mov     rsi, [rbx + ov.ocsp + rdx * 8]
+    mov     rdi, [r13 + os.out]
+    rep     movsb                           ; (a NULL room has no capacity: .long took it)
+    xor     r14d, r14d                      ; the key at hand
+.key:
+    cmp     r14d, [rbx + ov.ocsp_keys]
+    jae     .out                            ; (never: the response is one of the keys' entries)
+    mov     rdi, [rbx + ov.online]
+    mov     esi, OK_OCSP
+    mov     edx, r14d
+    shl     edx, 5
+    lea     rdx, [rbx + ov.ocsp_key + rdx]
+    mov     rcx, [rbx + ov.time]
+    call    ol_find
+    inc     r14d
+    test    rax, rax
+    jz      .key                            ; (not found: not in the list judged either)
+    sub     r12, 1
+    jnc     .key                            ; (a response found before it)
+    mov     rcx, [rax + oe.expires]
+    mov     [r13 + os.expires], rcx
+    jmp     .out
+.long:
+    mov     qword [r13 + os.length], -EMSGSIZE
+.out:
     pop     r14
     pop     r13
     pop     r12

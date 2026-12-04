@@ -20,7 +20,10 @@
  *   - a second verification on the same object, every request answered by the PKI now: valid when revocation and the
  *     issuer could be fetched (no NO_OCSP with NO_CRLS, no NO_ISSUERS case), an answer of 0 or -1 otherwise - the
  *     first verification's answers left no entry that shuts a genuine one out (a forged answer kept as fresh would);
- *   - with every request answered by the PKI and nothing forbidden, the first verification valid too.
+ *   - with every request answered by the PKI and nothing forbidden, the first verification valid too;
+ *   - (7d3b) the leaf's staple from the same object (httpasm_online_staple): -1, or a response someone served - the
+ *     PKI's, or one of the input's bodies - copied whole, its expiry not before the staple's time, and -EMSGSIZE for a
+ *     room one octet short of it (never -2).
  */
 #include "fuzz.h"
 
@@ -148,6 +151,46 @@ static int verify(httpasm_online *online, unsigned control, httpasm_chain_result
     return status;
 }
 
+/* staple: (7d3b) the leaf's staple from online, every answer genuine now - checked: -1 (nothing to staple: the chain
+ * not valid, or no response decided the leaf - a CRL the cache holds may have), or a response's octets copied whole
+ * that someone served: the PKI's genuine one about the leaf, or one of the input's bodies (only an authentic response
+ * decides, and an input's can be one by carrying the genuine signed data with its unsigned parts changed), its expiry
+ * not before the staple's time; then a room one octet short of it is -EMSGSIZE. Never -2: the arguments are
+ * well-formed, and the room (128 KiB) holds any body an input can carry.
+ *   online  the object; input, n  the whole input (its bodies from octet 3). */
+static void staple(httpasm_online *online, const uint8_t *input, size_t n)
+{
+    static httpasm_trust_store store;
+    static uint8_t store_room[16384];
+    static uint8_t work[1 << 20];
+    static uint8_t out[1 << 17];
+    FUZZ_CHECK(httpasm_trust_store_init(&store, store_room, sizeof store_room) == 0
+                   && httpasm_trust_store_add(&store, pki.root, pki.root_length) == 1,
+               "the staple's root");
+    const uint8_t *chain[2] = { pki.leaf, pki.ca };
+    size_t lengths[2] = { pki.leaf_length, pki.ca_length };
+    size_t room = httpasm_online_work(2);
+    httpasm_chain_result result;
+    int64_t expires = 0;
+    int64_t octets = httpasm_online_staple(online, &result, &store, chain, lengths, 2, ON_TIME, out, sizeof out, &expires, work, room);
+    FUZZ_CHECK(octets == -1 || (octets > 0 && (size_t)octets <= sizeof out), "staple %lld", (long long)octets);
+    if (octets <= 0)
+        return;
+    FUZZ_CHECK(expires >= ON_TIME, "a staple fresh until %lld only", (long long)expires);
+    int served = (size_t)octets == pki.leaf_ocsp_length && memcmp(out, pki.leaf_ocsp, pki.leaf_ocsp_length) == 0;
+    for (size_t at = 3; !served && at + 2 <= n;) {
+        size_t length = (size_t)input[at] << 8 | input[at + 1];
+        if (length > n - at - 2)
+            length = n - at - 2;
+        served = (size_t)octets == length && memcmp(out, input + at + 2, length) == 0;
+        at += 2 + length;
+    }
+    FUZZ_CHECK(served, "a staple of %lld octets no one served", (long long)octets);
+    int64_t shorter = httpasm_online_staple(online, &result, &store, chain, lengths, 2, ON_TIME, out, (size_t)octets - 1, NULL,
+                                            work, room);
+    FUZZ_CHECK(shorter == -EMSGSIZE, "a room one octet short: %lld", (long long)shorter);
+}
+
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t n)
 {
     if (n < 3 || n > FUZZ_MAX)
@@ -205,6 +248,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t n)
                (unsigned long long)stats.crls, (unsigned long long)stats.room);
     if (!forbidden && settings.max_fetches == 4)
         FUZZ_CHECK(second == 0, "a genuine second verification, the verdict %d at %d", result.path.error, result.path.index);
+    staple(online, data, n);
     httpasm_online_destroy(online);
     return 0;
 }

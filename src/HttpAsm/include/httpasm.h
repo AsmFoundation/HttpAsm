@@ -6055,9 +6055,9 @@ size_t httpasm_online_work(size_t count);
  * it the moment the call returns). Blocking while it fetches. Needs about 20.5 KiB of stack:
  * httpasm_trust_store_query's 20 KiB under this function's frames when it looks for the anchors
  * of a certificate's issuer name before the first search (a long name's canonical form; the
- * fixtures' short ones take 14,088 octets there - tests/native/stack), httpasm_crl_store_add's 14
- * KiB when a fetched CRL joins the store (14,552 measured), httpasm_chain_verify's 12.5 KiB in its
- * searches. */
+ * fixtures' short ones take 14,104 octets there - tests/native/stack), httpasm_crl_store_add's 14
+ * KiB when a fetched CRL joins the store (14,568 measured; 16 more since 7d3b's staple slot in
+ * this function's frame), httpasm_chain_verify's 12.5 KiB in its searches. */
 int httpasm_chain_verify_online(httpasm_chain_result *result, httpasm_online *online,
                                 const httpasm_trust_store *store, const uint8_t *const *certificates,
                                 const size_t *lengths, size_t count,
@@ -6071,6 +6071,36 @@ int httpasm_online_verify(void *online, httpasm_chain_result *result,
                           const httpasm_trust_store *store, const uint8_t *const *certificates,
                           const size_t *lengths, size_t count, const httpasm_path_options *options,
                           void *work, size_t work_size);
+
+/* (7d3b) The OCSP response a server staples for its own certificate (RFC 6066 8, as RFC 9846
+ * 4.5.1.1 carries it in the end entity's CertificateEntry: a configuration's ocsp[0], 7c): its
+ * chain - the end entity first, as it sends it - judged through the online object at time, the end
+ * entity's status alone and hard (HTTPASM_REVOCATION_END_ENTITY), so its responder is asked (the
+ * cache's fresh answer first; the CRLs only when the object fetches them and no response decides),
+ * and the OCSPResponse whose word that status took copied into out by the search that decided,
+ * under the cache's lock: the copy is the caller's whatever the cache does next. store holds the
+ * anchor the chain must reach - the server's root, or its issuer alone (the end entity's status is
+ * judged under an anchor's certificate as under a received issuer's). No purpose, flags or
+ * policies are asked of the chain: the staple concerns its status, not its role.
+ * Returns the response's octets; -1 when there is nothing to staple - the chain is not valid
+ * (result->path says why: REVOKED, the responder says so - not a certificate to serve;
+ * REVOCATION_UNKNOWN, no responder answered; UNTRUSTED ...) or it is valid and no response decided
+ * the end entity's status (a CRL did, or it is exempt: RFC 9608's noRevAvail; result->path.error 0
+ * then); -2 refused as httpasm_chain_verify_online refuses (result NULL: nothing written), or out
+ * NULL with a capacity; -EMSGSIZE when the response is longer than capacity (nothing copied: a
+ * room of HTTPASM_TLS_STAPLE_MAX octets always holds one a configuration takes). With a response,
+ * *expires (when expires is not NULL) is the second the cache stops serving it fresh - its
+ * nextUpdate, or sooner under the responder's max-age (RFC 9919 7.1): call again by then.
+ * Footgun: a staple is only as fresh as the configuration holding it - a server initializes a new
+ * configuration with the new response (7c copies it at init) before the old one's nextUpdate, as
+ * for a new certificate; a client ends the handshake bad_certificate_status_response on a stale
+ * one. Blocking while it fetches; work_size httpasm_online_work(count) at least; its stack is
+ * httpasm_chain_verify_online's and a 152-octet frame (14,216 octets measured with the fixtures'
+ * PKI, the leaf's response fetched: tests/native/stack). */
+int64_t httpasm_online_staple(httpasm_online *online, httpasm_chain_result *result,
+                              const httpasm_trust_store *store, const uint8_t *const *certificates,
+                              const size_t *lengths, size_t count, int64_t time, uint8_t *out,
+                              size_t capacity, int64_t *expires, void *work, size_t work_size);
 
 #ifdef __cplusplus
 }

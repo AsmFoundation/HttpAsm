@@ -39,7 +39,8 @@
  * stacks), and 7d's online verification (both CRLs fetched and added to the cache's store; both
  * responses taken from the cache before the first search), and 7d3's engines' search (a validating
  * server receiving a client's flight whose chain httpasm_online_verify judges: the online
- * verification's deepest frames under the engine's) - at v1 and at the best tier:
+ * verification's deepest frames under the engine's), and 7d3b's staple (a server's leaf's response
+ * fetched, then copied from the cache) - at v1 and at the best tier:
  *   - its depth is measured: run on a painted 128 KiB stack, the lowest octet it changed;
  *   - it runs again, in a forked child, on stacks too small for that depth (from 64 octets short
  *     down to 1 KiB, every 1000 octets: the guard page sits at every kind of place in the frame),
@@ -2183,6 +2184,39 @@ static void run_chain_verify_online_cached(void)
     out_n = 0;
 }
 
+/* (7d3b) A server's staple: an object made with NO_CRLS staples the leaf of [leaf, CA] twice - the first fetches the
+ * leaf's response (httpasm_ocsp_fetch's frames under the verification's, under httpasm_online_staple's), the second
+ * copies it from the cache before its first search - then the object is destroyed. result: the second's octets (the
+ * leaf's response), or the first's answer when it was none. */
+static uint8_t st_staple[4096];
+
+static void run_online_staple(void)
+{
+    httpasm_online_options settings;
+    memset(&settings, 0, sizeof settings);
+    settings.fetch.flags = HTTPASM_FETCH_ALLOW_LOOPBACK;
+    settings.fetch.timeout_ms = 2000;
+    settings.fetch.total_ms = 5000;
+    settings.flags = HTTPASM_ONLINE_NO_CRLS;
+    httpasm_online *online = httpasm_online_create(&settings, NULL);
+    if (online == NULL) {
+        result = -9;
+        out_n = 0;
+        return;
+    }
+    const uint8_t *chain[2] = { st_pki.leaf, st_pki.ca };
+    size_t lengths[2] = { st_pki.leaf_length, st_pki.ca_length };
+    httpasm_chain_result r;
+    int64_t expires = 0;
+    result = (long)httpasm_online_staple(online, &r, &st_trust, chain, lengths, 2, ON_TIME, st_staple, sizeof st_staple, &expires,
+                                         st_online_work, httpasm_online_work(2));
+    if (result > 0)
+        result = (long)httpasm_online_staple(online, &r, &st_trust, chain, lengths, 2, ON_TIME, st_staple, sizeof st_staple,
+                                             &expires, st_online_work, httpasm_online_work(2));
+    httpasm_online_destroy(online);
+    out_n = 0;
+}
+
 /* prepare_online: once, the responder: a listening socket on 127.0.0.1, the PKI made for its port,
  * and a forked process accepting on it for good (a thread would not be copied into the sized runs'
  * children, which fetch too; PR_SET_PDEATHSIG ends it with this process). Then, each tier, the
@@ -2228,6 +2262,11 @@ static int prepare_online(void)
     run_chain_verify_online_cached();
     if (crls != 0 || result != 0) {
         fprintf(stderr, "stack: the online verifications answered %ld (CRLs), %ld (responses, cached)\n", crls, result);
+        return 1;
+    }
+    run_online_staple();
+    if (result != (long)st_pki.leaf_ocsp_length) {
+        fprintf(stderr, "stack: the staple answered %ld (the leaf's response is %zu octets)\n", result, st_pki.leaf_ocsp_length);
         return 1;
     }
     return 0;
@@ -2467,6 +2506,8 @@ static const stack_call calls[] = {
       run_chain_verify_online_cached },
     { "tls13 server: a client's chain judged by httpasm_online_verify (7d3: both CRLs fetched and added under the engine's frames)",
       run_tls13_server_online },
+    { "online_staple (7d3b: the leaf's response fetched, then copied from the cache under the verification's lock)",
+      run_online_staple },
 };
 
 /* ---- running a call on a stack of our own ---- */

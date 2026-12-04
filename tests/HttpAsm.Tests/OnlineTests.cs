@@ -196,7 +196,8 @@ public sealed unsafe class OnlineTests
     /// <summary>
     /// httpasm_chain_verify_online over received certificates under the PKI's root, at <see cref="Pki.Now"/> (or the
     /// time given), with revocation judged hard for every certificate unless told otherwise, the stapled responses
-    /// given, a work room of httpasm_online_work's size (or the size given).
+    /// given, a work room of httpasm_online_work's size (or the size given) filled with 0xA5 first - nothing the
+    /// verification did not write may be read there.
     /// </summary>
     /// <param name="online">The object.</param>
     /// <param name="p">The PKI (its root the anchor).</param>
@@ -216,6 +217,9 @@ public sealed unsafe class OnlineTests
         var lengths = new nuint[received.Length];
         nuint size = workSize ?? Native.OnlineWork((nuint)received.Length);
         void* work = NativeMemory.AlignedAlloc(size == nuint.MaxValue || size == 0 ? 1 : size, 64);
+        // (7d3b) the room filled with 0xA5 first: the verification must read nothing in it it did not write (a fresh
+        // allocation's zeros would hide a read of an index it never set)
+        NativeMemory.Fill(work, size == nuint.MaxValue || size == 0 ? 1 : size, 0xA5);
         using NativeOcsp? ocsp = stapled is null ? null : new NativeOcsp(stapled);
         try
         {
@@ -2155,6 +2159,279 @@ public sealed unsafe class OnlineTests
             Assert.True(seen.ClientConnected == TlsEngine.EventVerified, $"room {room}: client {seen.ClientConnected} / alert {seen.ClientAlert}");
             Assert.Equal(((nint)0x5A5A, (nuint)2, Pki.Now, 2u, 0ul, true, room == 0 ? Native.ChainWork(16) : room), seenBySearch);
         }
+    }
+
+    // ---- a server's staple from the online object (M3 step 7d3b) ---------------------------------------------------
+
+    /// <summary>-EMSGSIZE: a staple longer than the room given.</summary>
+    private const long Emsgsize = -90;
+
+    /// <summary>A staple's outcome as plain values.</summary>
+    /// <param name="Answer">httpasm_online_staple's answer: the octets, -1, -2 or -EMSGSIZE.</param>
+    /// <param name="Error">result.path.error.</param>
+    /// <param name="Ocsp">result.path.ocsp.</param>
+    /// <param name="Expires">*expires (-7 when it was not written).</param>
+    /// <param name="Octets">The octets copied (empty without a response).</param>
+    private sealed record Stapled(long Answer, int Error, int Ocsp, long Expires, byte[] Octets);
+
+    /// <summary>
+    /// httpasm_online_staple over received certificates under an anchor (the PKI's root unless told otherwise), at
+    /// <see cref="Pki.Now"/> (or the time given), into a room of the capacity given - 64 octets of 0xC3 past it must stay
+    /// untouched - with a work room of httpasm_online_work's size (or the size given), filled with 0xA5 first (an index
+    /// the verification never set would read those octets, not a fresh allocation's zeros).
+    /// </summary>
+    /// <param name="online">The object.</param>
+    /// <param name="p">The PKI.</param>
+    /// <param name="received">The server's chain, its end entity first.</param>
+    /// <param name="capacity">The room's octets.</param>
+    /// <param name="anchor">The store's one certificate instead of the root (the CA: the issuer alone).</param>
+    /// <param name="time">The staple's time.</param>
+    /// <param name="noOut">Passes a null room (its capacity as given).</param>
+    /// <param name="noResult">Passes a null result.</param>
+    /// <param name="noExpires">Passes a null expires.</param>
+    /// <param name="workSize">The work room's octets instead of httpasm_online_work's.</param>
+    /// <returns>The outcome.</returns>
+    private static Stapled Staple(Online online, OnlinePki p, byte[][] received, nuint capacity = 4096, byte[]? anchor = null,
+        long? time = null, bool noOut = false, bool noResult = false, bool noExpires = false, nuint? workSize = null)
+    {
+        byte[] root = anchor ?? p.Root.Der;
+        nuint room = Native.TrustStoreRoom(1, (nuint)root.Length);
+        void* storeRoom = NativeMemory.Alloc(room);
+        var copies = new byte*[received.Length];
+        var lengths = new nuint[received.Length];
+        nuint size = workSize ?? Native.OnlineWork((nuint)received.Length);
+        void* work = NativeMemory.AlignedAlloc(size == nuint.MaxValue || size == 0 ? 1 : size, 64);
+        // (7d3b) the room filled with 0xA5 first: the verification must read nothing in it it did not write (a fresh
+        // allocation's zeros would hide a read of an index it never set)
+        NativeMemory.Fill(work, size == nuint.MaxValue || size == 0 ? 1 : size, 0xA5);
+        byte* output = (byte*)NativeMemory.Alloc(capacity + 64);
+        new Span<byte>(output, (int)capacity + 64).Fill(0xC3);
+        try
+        {
+            TrustStore store;
+            Assert.Equal(0, Native.TrustStoreInit(&store, storeRoom, room));
+            fixed (byte* a = root)
+            {
+                Assert.True(Native.TrustStoreAdd(&store, a, (nuint)root.Length) >= 0);
+            }
+
+            for (int i = 0; i < received.Length; i++)
+            {
+                copies[i] = (byte*)NativeMemory.Alloc((nuint)received[i].Length);
+                received[i].CopyTo(new Span<byte>(copies[i], received[i].Length));
+                lengths[i] = (nuint)received[i].Length;
+            }
+
+            ChainResult result = default;
+            long expires = -7;
+            fixed (byte** certificates = copies)
+            fixed (nuint* sizes = lengths)
+            {
+                long answer = Native.OnlineStaple(online.Handle, noResult ? null : &result, &store, certificates, sizes, (nuint)received.Length,
+                    time ?? Pki.Now, noOut ? null : output, capacity, noExpires ? null : &expires, (byte*)work, size);
+                Assert.True(new ReadOnlySpan<byte>(output + capacity, 64).IndexOfAnyExcept((byte)0xC3) < 0, "a write past the room's capacity");
+                byte[] octets = answer > 0 ? new ReadOnlySpan<byte>(output, (int)answer).ToArray() : [];
+                if (answer <= 0)
+                {
+                    Assert.True(new ReadOnlySpan<byte>(output, (int)capacity).IndexOfAnyExcept((byte)0xC3) < 0, $"{answer}: the room written");
+                }
+
+                return new Stapled(answer, result.Path.Error, result.Path.Ocsp, expires, octets);
+            }
+        }
+        finally
+        {
+            foreach (byte* copy in copies)
+            {
+                NativeMemory.Free(copy);
+            }
+
+            NativeMemory.Free(output);
+            NativeMemory.AlignedFree(work);
+            NativeMemory.Free(storeRoom);
+        }
+    }
+
+    /// <summary>
+    /// A server's staple (httpasm_online_staple): its chain judged at the time given, the end entity's status alone - its
+    /// responder asked once, the CA's never - and the response copied whole (the responder's octets exactly), *expires its
+    /// nextUpdate; the next call takes the same staple from the cache (nothing fetched), and so does one whose store holds
+    /// the CA alone (a server's store of its issuer). Fed to a server configuration (7c's ocsp), the staple serves a
+    /// validating client asking for staples: VERIFIED, the leaf's status the staple's word (path.ocsp 0).
+    /// </summary>
+    [Fact]
+    public void StaplesTheEndEntitysResponse()
+    {
+        Platform.RequireLinuxX64();
+        using var p = ServingPki();
+        byte[] response = Response(p.Ca, Single(p.Leaf, p.Ca));
+        p.Serve("/ocsp/leaf", response);
+        using var online = new Online(NoCrls);
+        Stapled first = Staple(online, p, [p.Leaf.Der, p.Ca.Der]);
+        Assert.True(first.Answer == response.Length && first.Error == 0 && first.Ocsp == 0, first.ToString());
+        Assert.Equal(response, first.Octets);
+        Assert.Equal(Revocations.NextUpdate.ToUnixTimeSeconds(), first.Expires);
+        Assert.Equal(response, Staple(online, p, [p.Leaf.Der, p.Ca.Der]).Octets);
+        Assert.Equal(response, Staple(online, p, [p.Leaf.Der, p.Ca.Der], anchor: p.Ca.Der).Octets);
+        Assert.Equal((1, 0), (p.Hits("/ocsp/leaf"), p.Hits("/ocsp/ca")));
+
+        using var clock = new TlsClock((ulong)Pki.Now * 1000);
+        using var trust = new NativeTrust(p.Root.Der);
+        byte[][] chain = [p.Leaf.Der, p.Ca.Der];
+        using var staples = new NativeStaples([first.Octets, null]);
+        using TlsServerHarness server = new(p.Leaf.Key.ExportPkcs8PrivateKey(), chain,
+            certificateExtra: TlsStaplingTests.Extra(chain, staples.Responses), configure: c => staples.Set(c));
+        using TlsClientHarness client = new(serverName: "www.example.com", flags: TlsEngine.StatusRequest, configure: c =>
+        {
+            c->Time = &TlsClock.Read;
+            c->TimeContext = clock.Cell;
+            c->Trust = trust.Store;
+            c->Revocation = EndEntity;
+        });
+        TlsPump.Seen seen = TlsPump.Run(client, server);
+        Assert.True(seen.ClientConnected == TlsEngine.EventVerified, $"client {seen.ClientConnected} / alert {seen.ClientAlert}");
+        (int answer, ChainResult result) = client.Verified();
+        Assert.Equal((1, 0), (answer, result.Path.Ocsp));
+    }
+
+    /// <summary>
+    /// What httpasm_online_staple does not staple (-1, nothing written in the room): a leaf its responder states revoked
+    /// (REVOKED: the chain is not valid - not a certificate to serve); a responder that fails (500: REVOCATION_UNKNOWN, no
+    /// response decided); an object that fetches CRLs alone (NO_OCSP: the CA's CRL decides the leaf - valid, no error, and
+    /// nothing of a responder's to staple); a chain under no anchor of the store (UNTRUSTED).
+    /// </summary>
+    [Fact]
+    public void StaplesNothingItCannotStandBy()
+    {
+        Platform.RequireLinuxX64();
+        using var p = ServingPki();
+        p.Serve("/ocsp/leaf", Response(p.Ca, Single(p.Leaf, p.Ca, StatusRevoked, 1)));
+        using (var online = new Online(NoCrls))
+        {
+            Stapled revoked = Staple(online, p, [p.Leaf.Der, p.Ca.Der]);
+            Assert.True(revoked is { Answer: -1, Error: Revoked, Expires: -7 }, revoked.ToString());
+        }
+
+        p.Fail("/ocsp/");
+        using (var online = new Online(NoCrls))
+        {
+            Stapled down = Staple(online, p, [p.Leaf.Der, p.Ca.Der]);
+            Assert.True(down is { Answer: -1, Error: Unknown }, down.ToString());
+        }
+
+        using (var crls = new Online(NoOcsp))
+        {
+            Stapled decided = Staple(crls, p, [p.Leaf.Der, p.Ca.Der]);
+            Assert.True(decided is { Answer: -1, Error: 0, Ocsp: -1 }, decided.ToString());
+            Assert.True(p.Hits("/ca.crl") >= 1, "the CA's CRL was not fetched");
+        }
+
+        using (var online = new Online(NoCrls))
+        using (Cert other = Pki.Root("CN=Online Other Root"))
+        {
+            Stapled untrusted = Staple(online, p, [p.Leaf.Der, p.Ca.Der], anchor: other.Der);
+            Assert.True(untrusted is { Answer: -1, Error: Untrusted }, untrusted.ToString());
+        }
+    }
+
+    /// <summary>
+    /// The room: a staple one octet longer than the room is -EMSGSIZE, nothing written past or in it; a room of its exact
+    /// size takes it; a null room with no capacity is -EMSGSIZE (the response exists), with a capacity -2 - refused before
+    /// anything is asked; a null expires is allowed; under the responder's max-age (60 s) *expires is the staple's time plus
+    /// 60, earlier than the nextUpdate.
+    /// </summary>
+    [Fact]
+    public void KeepsTheStapleWithinItsRoom()
+    {
+        Platform.RequireLinuxX64();
+        using var p = ServingPki();
+        byte[] response = Response(p.Ca, Single(p.Leaf, p.Ca));
+        p.Serve("/ocsp/leaf", FetchResponder.Reply.Ok(response, "Cache-Control: max-age=60"));
+        using var online = new Online(NoCrls);
+        Stapled shorter = Staple(online, p, [p.Leaf.Der, p.Ca.Der], capacity: (nuint)response.Length - 1);
+        Assert.True(shorter is { Answer: Emsgsize, Error: 0, Expires: -7 }, shorter.ToString());
+        Stapled exact = Staple(online, p, [p.Leaf.Der, p.Ca.Der], capacity: (nuint)response.Length, noExpires: true);
+        Assert.Equal(response, exact.Octets);
+        Assert.Equal(Emsgsize, Staple(online, p, [p.Leaf.Der, p.Ca.Der], capacity: 0, noOut: true).Answer);
+        int before = p.Responder.Requests.Count;
+        Assert.Equal(-2, Staple(online, p, [p.Leaf.Der, p.Ca.Der], capacity: 16, noOut: true).Answer);
+        Assert.Equal(before, p.Responder.Requests.Count);
+        Assert.Equal(Pki.Now + 60, Staple(online, p, [p.Leaf.Der, p.Ca.Der]).Expires);
+        Assert.Equal(1, p.Hits("/ocsp/leaf"));
+    }
+
+    /// <summary>
+    /// The staple's expiry is the deciding response's entry's, wherever it stands among the cache's: with the CA's response
+    /// cached first (a verification of the CA alone asked for it; its max-age 600 s) and the leaf's fetched by the staple
+    /// itself, the responses judged are [the CA's, the leaf's] - the staple is the leaf's (index 1), *expires its nextUpdate,
+    /// not the CA's entry's 600 s; the next staple takes both from the cache before its first search, the leaf's first
+    /// (the speculation's order: [the leaf's, the CA's]) - index 0, the same octets and expiry.
+    /// </summary>
+    [Fact]
+    public void TakesTheExpiryOfTheResponseThatDecided()
+    {
+        Platform.RequireLinuxX64();
+        using var p = ServingPki();
+        byte[] leafResponse = Response(p.Ca, Single(p.Leaf, p.Ca));
+        p.Serve("/ocsp/leaf", leafResponse);
+        p.Serve("/ocsp/ca", FetchResponder.Reply.Ok(Response(p.Root, Single(p.Ca, p.Root)), "Cache-Control: max-age=600"));
+        using var online = new Online(NoCrls);
+        Assert.Equal(0, Verify(online, p, [p.Ca.Der]).Status);
+        Assert.Equal((0, 1), (p.Hits("/ocsp/leaf"), p.Hits("/ocsp/ca")));
+        foreach ((int index, string what) in new[] { (1, "fetched after the CA's"), (0, "from the cache, the leaf's first") })
+        {
+            Stapled staple = Staple(online, p, [p.Leaf.Der, p.Ca.Der]);
+            Assert.True(staple.Answer == leafResponse.Length && staple.Ocsp == index, $"{what}: {staple}");
+            Assert.Equal(leafResponse, staple.Octets);
+            Assert.Equal(Revocations.NextUpdate.ToUnixTimeSeconds(), staple.Expires);
+        }
+
+        Assert.Equal((1, 1), (p.Hits("/ocsp/leaf"), p.Hits("/ocsp/ca")));
+    }
+
+    /// <summary>
+    /// The staple's expiry past a key whose entry left the cache: the CA's response cached first, the object's max_octets
+    /// room for one response alone - the staple takes the CA's key before its first search, then fetches the leaf's, whose
+    /// add evicts the CA's (the oldest); the next search finds the leaf's alone (index 0), and the walk for its expiry passes
+    /// over the CA's key that finds nothing - the leaf's entry's nextUpdate, the octets the leaf's.
+    /// </summary>
+    [Fact]
+    public void FindsTheExpiryPastAnEvictedResponse()
+    {
+        Platform.RequireLinuxX64();
+        using var p = ServingPki();
+        byte[] leafResponse = Response(p.Ca, Single(p.Leaf, p.Ca));
+        byte[] caResponse = Response(p.Root, Single(p.Ca, p.Root));
+        p.Serve("/ocsp/leaf", leafResponse);
+        p.Serve("/ocsp/ca", caResponse);
+        uint bound = (uint)Math.Max(leafResponse.Length, caResponse.Length);
+        using var online = new Online(NoCrls, maxOctets: bound, maxBody: bound);
+        Assert.Equal(0, Verify(online, p, [p.Ca.Der]).Status);
+        Assert.Equal(1ul, online.Stats.Entries);
+        Stapled staple = Staple(online, p, [p.Leaf.Der, p.Ca.Der]);
+        Assert.True(staple.Answer == leafResponse.Length && staple.Ocsp == 0, staple.ToString());
+        Assert.Equal(leafResponse, staple.Octets);
+        Assert.Equal(Revocations.NextUpdate.ToUnixTimeSeconds(), staple.Expires);
+        Assert.Equal((1ul, 1ul), (online.Stats.Entries, online.Stats.Dropped));
+    }
+
+    /// <summary>
+    /// What httpasm_online_staple is owed, refused as httpasm_chain_verify_online refuses it (-2): a null result (nothing
+    /// written), a work room one octet short (the result's WORK verdict), a null object; a count of 0 is the list's own
+    /// failure (-1, LENGTH), nothing fetched.
+    /// </summary>
+    [Fact]
+    public void RefusesWhatTheStapleIsOwed()
+    {
+        Platform.RequireLinuxX64();
+        using var p = ServingPki();
+        using var online = new Online(NoCrls);
+        Assert.Equal(-2, Staple(online, p, [p.Leaf.Der, p.Ca.Der], noResult: true).Answer);
+        Stapled small = Staple(online, p, [p.Leaf.Der, p.Ca.Der], workSize: Native.OnlineWork(2) - 1);
+        Assert.True(small is { Answer: -2, Error: Work }, small.ToString());
+        Stapled none = Staple(online, p, [], workSize: 4096);
+        Assert.True(none is { Answer: -1, Error: Length }, none.ToString());
+        Assert.Empty(p.Responder.Requests);
     }
 
     /// <summary>

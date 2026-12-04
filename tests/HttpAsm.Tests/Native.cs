@@ -2894,6 +2894,28 @@ internal static unsafe partial class Native
     internal static partial int ChainVerifyOnline(ChainResult* result, nint online, TrustStore* store, byte** certificates, nuint* lengths,
         nuint count, PathOptions* options, byte* work, nuint workSize);
 
+    /// <summary>int64_t httpasm_online_staple(online, result, store, certificates, lengths, count, time, out, capacity,
+    /// expires, work, work_size) (M3 step 7d3b): a server's staple - its chain judged through the online object, the end
+    /// entity's status alone and hard, and the OCSP response that decided it copied into out under the cache's lock
+    /// (blocking while it fetches).</summary>
+    /// <param name="online">The online object.</param>
+    /// <param name="result">Receives the verification's verdict and path (null: refused).</param>
+    /// <param name="store">The trust store: the server's root, or its issuer alone.</param>
+    /// <param name="certificates">The server's chain's DER, the end entity first.</param>
+    /// <param name="lengths">Their octets.</param>
+    /// <param name="count">How many.</param>
+    /// <param name="time">The staple's time (seconds since 1970).</param>
+    /// <param name="output">Receives the response (null only with a capacity of 0).</param>
+    /// <param name="capacity">Its room.</param>
+    /// <param name="expires">Receives the response's entry's last fresh second, or null.</param>
+    /// <param name="work">The work room (any alignment).</param>
+    /// <param name="workSize">Its octets: <see cref="OnlineWork"/>(count) at least.</param>
+    /// <returns>The response's octets; -1 nothing to staple (result says why, or path.error 0: no response decided);
+    /// -2 refused; -EMSGSIZE (-90) past capacity.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_online_staple")]
+    internal static partial long OnlineStaple(nint online, ChainResult* result, TrustStore* store, byte** certificates, nuint* lengths,
+        nuint count, long time, byte* output, nuint capacity, long* expires, byte* work, nuint workSize);
+
     /// <summary>httpasm_client *httpasm_client_connect_tls(address, port, timeout_ms, config,
     /// options, int *error) (HTTPS, M2 step 5): the connect, then the whole TLS 1.3 handshake.</summary>
     /// <param name="address">IPv4, network byte order.</param>

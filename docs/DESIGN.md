@@ -5008,8 +5008,8 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
       - **7d: fetching** (first part done 2026-12-03: the transport; the second part's first
         half - two CRL stores, the path a verdict concerns, certs-only CMS - done 2026-12-03; its
         second half - the cache and the online verification - done 2026-12-03; the engines' search
-        - 7d3a - done 2026-12-03; a server's staple from the online object - 7d3b - follows). What
-        certificates name, fetched by the library
+        - 7d3a - done 2026-12-03; a server's staple from the online object - 7d3b - done
+        2026-12-04: step 7 complete). What certificates name, fetched by the library
         itself - a CRL distribution point's CRL, an AIA's OCSP responder and caIssuers - under a
         policy for what may be reached and bounds on what it costs.
         - **CRL files** (trust.asm, `httpasm_crl_store_load` / `_free`): the trust store loader's
@@ -5468,6 +5468,48 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
             chain - as received, validated, validated and stapled - and the online verification's
             rows (its CRLs, its responses in the cache) no different at the best tier or at v1
             (0.991x to 1.005x): a configuration without a search costs what it cost.
+        - **A server's staple** (7d3b, done 2026-12-04): `httpasm_online_staple` (outer library) -
+          the OCSP response a server staples for its own certificate (RFC 6066 8; a configuration's
+          ocsp[0], 7c), fetched through the online object. Its chain is judged by
+          httpasm_chain_verify_online at the time given, the end entity's status alone and hard
+          (END_ENTITY; no purpose, flags or policies: the staple concerns the status, not the
+          role), so the leaf's responder is asked - the cache's fresh answer first - and the
+          response whose word that status took is copied into the caller's room by the search that
+          decided, under the cache's read lock (ov_pass's ov_staple_copy): once the verification
+          returns, another thread's add may evict the entry, and a copy made then could read freed
+          memory. Its expiry comes with it - the entry's: nextUpdate, or sooner under the
+          responder's max-age - the moment to ask again.
+          - **Decisions**: the store may hold the server's root or its issuer alone (the end
+            entity's status is judged under an anchor's certificate as under a received
+            issuer's); -1 for nothing to staple - a chain not valid (REVOKED: not a certificate to
+            serve) or valid with no response deciding (a CRL did, or noRevAvail) - and -EMSGSIZE for
+            a room too small, nothing copied; the refresh is the server's (a new configuration with
+            the new response before the old one's nextUpdate: the header's footgun). The state's
+            staple request is its last field (no field before it moved); the verification's frame
+            grew 16 octets for it (the header's stack figures now 14,568 and 14,104).
+          - **Proof**: OnlineTests (the staple fetched once - the leaf's responder asked, the CA's
+            never - and copied whole, its expiry the nextUpdate; from the cache next time and under
+            the issuer alone as the anchor; served by a configuration to a validating client asking
+            for staples: VERIFIED, path.ocsp 0; nothing for a revoked leaf, a failing responder, an
+            object of CRLs alone or an untrusted chain, the room untouched; the room's bounds - one
+            octet short -EMSGSIZE, the exact size, a NULL room without and with a capacity (the
+            latter -2 before any request), max-age's expiry; the refusals; the expiry of the
+            deciding response wherever it stands among the cache's, and past a key whose entry an
+            add evicted - every work room filled with 0xA5 first, the verification's included: it
+            reads nothing it did not write); the natives - registers (kept_call widened to twelve
+            arguments, six on the stack: the staple from the cache, its octets and expiry checked),
+            stack (14,216 octets: the leaf's response fetched, then copied); the online fuzzer's
+            new oracle (each input's object staples the leaf - -1, or a response someone served
+            copied whole, its expiry, -EMSGSIZE one octet short: 400,000 inputs, no finding, its
+            counters 85 -> 91); mutation testing (17: 16 caught, 1 equivalent - a copy after a
+            search that answered -1, whose path.ocsp chain.asm leaves -2; the index's bound survived
+            the first round only because the tests' rooms were fresh zeros: filled with 0xA5 now);
+            the coverage gate (8,129 of 8,170 blocks and 20,313 of 20,742 edges, each of the 470
+            unrun markers listed - online.asm 177 of 181 and 398 of 426, its one new unrun the walk's
+            "the keys ran out", listed; its first run lost a faults child that hung 20 s under the
+            scenario where shutdown fails, in a step that does not call it - not seen again in three
+            runs - and with it 17 markers of other files); the full suite (3,723 tests at v1, v2 and
+            v3 on epoll and at v3 on io_uring, all passing).
    8. **Certificate Transparency.** SCTs from the certificate, the TLS extension and OCSP
       (RFC 6962; RFC 9162's version 2 read), their signatures checked against a supplied log
       list, and a policy (how many, from which logs, by the certificate's lifetime).
