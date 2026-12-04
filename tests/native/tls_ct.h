@@ -8,6 +8,12 @@
  * caller's receive (stack.c's measured call, registers.c's kept_call) - and requires the handshake complete, the chain
  * validated and both SCTs judged compliant (an RSA log's verification and a P-256 log's under the engine's validation:
  * the deepest frames CT stacks in a handshake).
+ * (M3 step 9c) With tls12 set before tc_prepare the same world speaks TLS 1.2: the server HTTPASM_TLS_TLS12_ONLY asking
+ * for the client's certificate (its SCT list then in the ServerHello), the client authenticating with the end entity's
+ * own key and chain (its CertificateVerify under P-256), each side drawing from its own counter (the client's draws
+ * apart from the server's, so a replay of the client alone draws as the recording did). The recording is the whole
+ * exchange: the server's flight and, after the client's answer, its ChangeCipherSpec and Finished (flight holds both);
+ * the client's hello and answer are kept too (hello, answer), for tc_server's replay of the server's side.
  */
 #ifndef HTTPASM_TESTS_TLS_CT_H
 #define HTTPASM_TESTS_TLS_CT_H
@@ -33,6 +39,11 @@ typedef struct tc_world {
     uint8_t copy[8192];                         /* a fresh copy each run: records are opened in place */
     size_t flight_n;
     httpasm_tls13_connection client, server;
+    int tls12;                                  /* (M3 step 9c) the TLS 1.2 world: set before tc_prepare */
+    uint64_t client_draws, server_draws;        /* (TLS 1.2) each side's own counter (the configurations' contexts) */
+    uint8_t client_certificate[4096];           /* (TLS 1.2) the client's Certificate message (the end entity's chain) */
+    uint8_t hello[4096], answer[4096];          /* (TLS 1.2) the client's hello and its answer to the flight, recorded */
+    size_t hello_n, answer_n;
 } tc_world;
 
 /* The receive a run goes through: httpasm_tls13_receive's shape. */
@@ -44,12 +55,13 @@ typedef void (*tc_after_fn)(httpasm_tls13_connection *c);
 static uint64_t tc_counter;
 
 /* tc_draw: the engines' random source, a counter's octets (reset to 0 before each client init: the same draws).
- *   context  unused; out, n  where the octets go. Returns 0. */
+ *   context  the counter (M3 step 9c: a side's own, the TLS 1.2 world's), or NULL for the shared tc_counter;
+ *   out, n  where the octets go. Returns 0. */
 static int tc_draw(void *context, uint8_t *out, size_t n)
 {
-    (void)context;
+    uint64_t *counter = context != NULL ? (uint64_t *)context : &tc_counter;
     for (size_t i = 0; i < n; i++)
-        out[i] = (uint8_t)((++tc_counter * 0x9E3779B97F4A7C15ull) >> 56);
+        out[i] = (uint8_t)((++*counter * 0x9E3779B97F4A7C15ull) >> 56);
     return 0;
 }
 
@@ -82,6 +94,7 @@ static long tc_client(tc_world *w, tc_receive_fn receive, tc_after_fn after)
     httpasm_tls13_client_options options = tc_options();
     const uint8_t *queued;
     tc_counter = 0;
+    w->client_draws = 0;                        /* (the TLS 1.2 world's own counter) */
     if (httpasm_tls13_client_init(&w->client, &w->client_config, w->client_memory, w->client_config.memory, &options) != 0)
         return -2;
     httpasm_tls13_output_done(&w->client, httpasm_tls13_output(&w->client, &queued));
@@ -109,6 +122,46 @@ static long tc_client(tc_world *w, tc_receive_fn receive, tc_after_fn after)
         after(&w->client);
     httpasm_tls13_wipe(&w->client);
     return result;
+}
+
+/* tc_exchange12: (M3 step 9c) the TLS 1.2 world's exchange after the server's flight, both connections still live - the
+ * client (its hello sent) takes the flight and answers (Certificate, ClientKeyExchange, CertificateVerify,
+ * ChangeCipherSpec, Finished: recorded in answer), the server takes the answer and ends (ChangeCipherSpec, Finished:
+ * appended to flight). The client draws from its own counter, so the recording is what a replay of the client draws.
+ * Returns 0, or 1 when anything failed or did not fit. */
+static int tc_exchange12(tc_world *w)
+{
+    const uint8_t *queued;
+    memcpy(w->copy, w->flight, w->flight_n);     /* (records are opened in place: the flight kept as recorded) */
+    for (size_t at = 0; at < w->flight_n;) {
+        httpasm_tls13_event e;
+        int64_t r = httpasm_tls13_receive(&w->client, w->copy + at, w->flight_n - at, &e);
+        if (r <= 0)
+            return 1;
+        at += (size_t)r;
+    }
+    w->answer_n = httpasm_tls13_output(&w->client, &queued);
+    if (w->answer_n == 0 || w->answer_n > sizeof w->answer || w->answer_n > sizeof w->copy)
+        return 1;
+    memcpy(w->answer, queued, w->answer_n);
+    httpasm_tls13_output_done(&w->client, w->answer_n);
+    memcpy(w->copy, w->answer, w->answer_n);
+    int connected = 0;
+    for (size_t at = 0; at < w->answer_n;) {
+        httpasm_tls13_event e;
+        int64_t r = httpasm_tls13_receive(&w->server, w->copy + at, w->answer_n - at, &e);
+        if (r <= 0)
+            return 1;
+        at += (size_t)r;
+        connected |= e.kind == HTTPASM_TLS_EVENT_CONNECTED;
+    }
+    size_t end_n = httpasm_tls13_output(&w->server, &queued);
+    if (!connected || end_n == 0 || w->flight_n + end_n > sizeof w->flight)
+        return 1;
+    memcpy(w->flight + w->flight_n, queued, end_n);
+    w->flight_n += end_n;
+    httpasm_tls13_output_done(&w->server, end_n);
+    return 0;
 }
 
 /* tc_prepare: the key, the store, the logs, both configurations; then the handshake once - the client's hello, the
@@ -150,7 +203,21 @@ static int tc_prepare(tc_world *w)
     w->server_config.group_count = 1;
     w->server_config.scts = tt_scts;
     w->server_config.scts_length = sizeof tt_scts;
-    if (httpasm_tls13_client_config_init(&w->client_config, NULL, NULL, 0, NULL, 0) != 0
+    int client_failed;
+    if (w->tls12) {
+        /* (M3 step 9c) TLS 1.2: the server speaks it alone and asks for the client's certificate; the client
+           authenticates with the end entity's key and chain; each side draws from its own counter */
+        w->server_config.flags = HTTPASM_TLS_TLS12_ONLY | HTTPASM_TLS_CLIENT_AUTH_REQUEST;
+        w->client_config.key = &w->key;
+        w->client_config.random_context = &w->client_draws;
+        w->server_config.random_context = &w->server_draws;
+        w->server_draws = 0;
+        client_failed = httpasm_tls13_client_config_init(&w->client_config, chain, lengths, 2, w->client_certificate,
+                                                         sizeof w->client_certificate) != 0;
+    } else {
+        client_failed = httpasm_tls13_client_config_init(&w->client_config, NULL, NULL, 0, NULL, 0) != 0;
+    }
+    if (client_failed
         || w->client_config.memory > sizeof w->client_memory
         || httpasm_tls13_server_config_init(&w->server_config, chain, lengths, 2, w->server_certificate, sizeof w->server_certificate) != 0
         || w->server_config.memory > sizeof w->server_memory)
@@ -160,16 +227,20 @@ static int tc_prepare(tc_world *w)
     httpasm_tls13_client_options options = tc_options();
     const uint8_t *queued;
     tc_counter = 0;
+    w->client_draws = 0;
     if (httpasm_tls13_client_init(&w->client, &w->client_config, w->client_memory, w->client_config.memory, &options) != 0)
         return 1;
     size_t hello_n = httpasm_tls13_output(&w->client, &queued);
-    if (hello_n == 0 || hello_n > sizeof w->copy) {
+    if (hello_n == 0 || hello_n > sizeof w->copy || hello_n > sizeof w->hello) {
         httpasm_tls13_wipe(&w->client);
         return 1;
     }
     memcpy(w->copy, queued, hello_n);
+    memcpy(w->hello, queued, hello_n);
+    w->hello_n = hello_n;
     httpasm_tls13_output_done(&w->client, hello_n);
-    httpasm_tls13_wipe(&w->client);
+    if (!w->tls12)
+        httpasm_tls13_wipe(&w->client);         /* (TLS 1.2's client lives on: it answers the flight below) */
     int failed = httpasm_tls13_server_init(&w->server, &w->server_config, w->server_memory, w->server_config.memory) != 0;
     size_t at = 0;
     while (!failed && at < hello_n) {
@@ -181,13 +252,53 @@ static int tc_prepare(tc_world *w)
     if (!failed) {
         w->flight_n = httpasm_tls13_output(&w->server, &queued);
         failed = w->flight_n == 0 || w->flight_n > sizeof w->flight;
-        if (!failed)
+        if (!failed) {
             memcpy(w->flight, queued, w->flight_n);
+            httpasm_tls13_output_done(&w->server, w->flight_n);
+        }
     }
+    if (!failed && w->tls12)
+        failed = tc_exchange12(w);
     httpasm_tls13_wipe(&w->server);
+    httpasm_tls13_wipe(&w->client);             /* (wiping a wiped connection is harmless: zeros again) */
     if (failed)
         return 1;
     return tc_client(w, httpasm_tls13_receive, NULL) > 0 ? 0 : 1;
+}
+
+/* tc_server: (M3 step 9c, the TLS 1.2 world) the server's side anew - init (its counter at 0), the recorded hello, then
+ * the client's recorded answer, through receive (stack.c's measured call): its frames over the client's
+ * ClientKeyExchange (X25519) and CertificateVerify (P-256's verification), its own flight (P-256's signing, the SCT
+ * list in the ServerHello) before them. Returns the answer's octets taken when the server connected; -2 when init was
+ * refused, -3 when the octets ran out before it connected, -4 when they ended in a cut record, -(1000 + alert) when it
+ * failed. */
+static long tc_server(tc_world *w, tc_receive_fn receive)
+{
+    w->server_draws = 0;
+    if (httpasm_tls13_server_init(&w->server, &w->server_config, w->server_memory, w->server_config.memory) != 0)
+        return -2;
+    long result = -3;
+    for (int part = 0; part < 2 && result == -3; part++) {
+        const uint8_t *octets = part == 0 ? w->hello : w->answer;
+        size_t n = part == 0 ? w->hello_n : w->answer_n;
+        memcpy(w->copy, octets, n);             /* (records are opened in place: a fresh copy) */
+        size_t at = 0;
+        while (at < n) {
+            httpasm_tls13_event e;
+            int64_t r = receive(&w->server, w->copy + at, n - at, &e);
+            if (r <= 0) {
+                result = r < 0 ? -1000 - (long)e.alert : -4;
+                break;
+            }
+            at += (size_t)r;
+            if (e.kind == HTTPASM_TLS_EVENT_CONNECTED)
+                result = (long)at;
+        }
+        const uint8_t *queued;
+        httpasm_tls13_output_done(&w->server, httpasm_tls13_output(&w->server, &queued));
+    }
+    httpasm_tls13_wipe(&w->server);
+    return result;
 }
 
 #endif

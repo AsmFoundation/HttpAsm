@@ -20,6 +20,9 @@
 ;   CLIENT_TRAFFIC_SECRET_0          both, at the server's Finished
 ;   SERVER_TRAFFIC_SECRET_0          both, at the server's Finished
 ;   EXPORTER_SECRET                  both, at the server's Finished
+;   CLIENT_RANDOM                    (M3 step 9) TLS 1.2's master secret, 48 octets whatever the
+;                                    suite's hash: a server's at the ClientKeyExchange, a client's
+;                                    as it sends it (9850 2.1's TLS 1.2 label)
 ; EARLY_EXPORTER_SECRET is never logged: the engine makes no early exporter secret. A KeyUpdate's
 ; secrets have no label (RFC 9850 names generation 0 alone). With ECH (4f, later) the random is the
 ; inner hello's when ECH was accepted (9850 2.1), and ECH_SECRET and ECH_CONFIG use the outer's.
@@ -44,16 +47,19 @@ kl_server_hs:   db "SERVER_HANDSHAKE_TRAFFIC_SECRET", 0
 kl_client_ap:   db "CLIENT_TRAFFIC_SECRET_0", 0
 kl_server_ap:   db "SERVER_TRAFFIC_SECRET_0", 0
 kl_exporter:    db "EXPORTER_SECRET", 0
+kl_random:      db "CLIENT_RANDOM", 0
 align 4
 kl_labels:      dd kl_early - kl_base, kl_client_hs - kl_base, kl_server_hs - kl_base
                 dd kl_client_ap - kl_base, kl_server_ap - kl_base, kl_exporter - kl_base
+                dd kl_random - kl_base
 KL_LABELS       equ ($ - kl_labels) / 4
     times -(KL_LABELS != KL_COUNT) db 0              ; (one label per KL_* index)
 
 section .text
 
 ; -----------------------------------------------------------------------------
-; ha_tls_keylog: rbx = a connection, esi = a KL_* label, rdx = the secret (.hash_length octets):
+; ha_tls_keylog: rbx = a connection, esi = a KL_* label, rdx = the secret (.hash_length octets;
+;   KL_CLIENT_RANDOM's 48, TLS 1.2's master secret: M3 step 9):
 ;   the configuration's keylog(context, label, client_random, secret, length) called when there
 ;   is one (a build with HTTPASM_NO_KEYLOG has none: its inits refuse it, and this returns at
 ;   once). The client random is .client_random (the client's own; a server's copy of the
@@ -75,12 +81,15 @@ ha_tls_keylog:
     lea     rcx, [rel kl_labels]
     mov     esi, esi
     mov     rax, rdx                        ; (the secret, the fourth argument)
+    movzx   r8d, byte [rbx + httpasm_tls13_connection.hash_length]
+    mov     r9d, HTTPASM_TLS12_MASTER
+    cmp     esi, KL_CLIENT_RANDOM
+    cmove   r8d, r9d                        ; (M3 step 9) TLS 1.2's master secret: 48 octets
     mov     esi, [rcx + rsi * 4]            ; the label's offset
     lea     rcx, [rel kl_base]
     add     rsi, rcx                        ; its string
     lea     rdx, [rbx + httpasm_tls13_connection.client_random]
     mov     rcx, rax
-    movzx   r8d, byte [rbx + httpasm_tls13_connection.hash_length]
     call    r10
     add     rsp, 8
 .done:

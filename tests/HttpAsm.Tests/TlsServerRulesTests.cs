@@ -166,8 +166,10 @@ public sealed class TlsServerRulesTests
 
     /// <summary>
     /// The ClientHellos the server refuses, each by the alert RFC 9846 names: a legacy_version
-    /// other than 0x0303, no TLS 1.3 among the versions, or no supported_versions
-    /// (protocol_version: 4.2.2, and 4.2.1 until M3 speaks 1.2); no
+    /// other than 0x0303 beside TLS 1.3, or no version the server speaks (protocol_version: 4.2.2,
+    /// RFC 8996); a hello offering TLS 1.2 and not 1.3 - supported_versions naming 0x0303 alone,
+    /// or none - is TLS 1.2's since M3 step 9 (Tls12ServerRulesTests has its rules), refused here
+    /// for its TLS 1.3 suites (handshake_failure); no
     /// suite in common, no scheme the key makes, no group in common (handshake_failure, 4.2.1);
     /// signature_algorithms, supported_groups or key_share missing without a PSK
     /// (missing_extension, 9.2); a share for a group the client does not list (illegal_parameter,
@@ -233,10 +235,15 @@ public sealed class TlsServerRulesTests
             ("SecP384r1MLKEM1024 short", Share(TlsEngine.Secp384r1MlKem1024, [.. p384, .. ek1024[..^1]]), 47),
             ("SecP384r1MLKEM1024's P-384 half off the curve", Share(TlsEngine.Secp384r1MlKem1024, [.. p384Off, .. ek1024]), 47),
             ("SecP384r1MLKEM1024's ML-KEM half: the modulus check", Share(TlsEngine.Secp384r1MlKem1024, [.. p384, .. badEk1024]), 47),
-            ("no supported_versions", c => c.Omit.Add(43), 70),
+            // (M3 step 9) a hello offering TLS 1.2 and not 1.3 - by supported_versions, or without it - is TLS 1.2's
+            // (tls/server12.asm), refused here because its suites are TLS 1.3's alone; versions below TLS 1.2 alone
+            // are protocol_version (RFC 8996), as a legacy_version other than 0x0303 beside TLS 1.3 is (4.2.2)
+            ("no supported_versions: TLS 1.2's hello, TLS 1.3's suites", c => c.Omit.Add(43), 40),
             ("legacy_version 0x0301", c => c.LegacyVersion = 0x0301, 70),
             ("legacy_version 0x0304", c => c.LegacyVersion = 0x0304, 70),
-            ("TLS 1.2 only", c => c.Versions = [0x0303], 70),
+            ("TLS 1.2 alone: TLS 1.3's suites", c => c.Versions = [0x0303], 40),
+            ("TLS 1.1 alone", c => c.Versions = [0x0302], 70),
+            ("TLS 1.0 and 1.1", c => c.Versions = [0x0301, 0x0302], 70),
             ("no suite in common", c => c.Suites = [0x1304, 0x1305], 40),
             ("no scheme the key makes", c => c.SignatureAlgorithms = [0x0401, 0x0804, 0x0807], 40),
             ("no group in common", c => { c.Groups = [0x0200]; c.ShareGroups = []; }, 40),
@@ -268,25 +275,29 @@ public sealed class TlsServerRulesTests
     /// server's only group; the client shared x25519), a second hello with another session id
     /// (of another length, or of the same length with another octet), without the suite the
     /// retry chose, with two shares, with a share of another group, or offering early data is
-    /// refused (illegal_parameter); the second hello as it should be is taken. The retry itself
-    /// names the group, the suite and the session id it echoes.
+    /// refused (illegal_parameter); (M3 step 9) one of TLS 1.2 - supported_versions naming 0x0303
+    /// alone, or none - is protocol_version: the retry settled TLS 1.3 (4.1.4), and the server
+    /// does not change versions within a connection. The second hello as it should be is taken.
+    /// The retry itself names the group, the suite and the session id it echoes.
     /// </summary>
     [Fact]
     [Requirement("RFC9846-4.2.4-6#2", "RFC9846-4.2.2-1#2")]
     public void HoldsTheSecondHelloToTheRetry()
     {
         Platform.RequireLinuxX64();
-        var cases = new (string What, Action<TlsTestClient>? Break)[]
+        var cases = new (string What, Action<TlsTestClient>? Break, uint Alert)[]
         {
-            ("as it should be", null),
-            ("another session id", c => c.SessionId = [9, 9, 9]),
-            ("another session id of the same length", c => c.SessionId = [1, 2, 3, 5]),
-            ("the suite dropped", c => c.Suites = [0x1302]),
-            ("two shares", c => c.RetryShareGroups = [TlsEngine.Secp256r1, TlsEngine.X25519]),
-            ("another group's share", c => c.RetryShareGroups = [TlsEngine.X25519]),
-            ("early data offered", c => c.Extra.Add((42, []))),
+            ("as it should be", null, 0),
+            ("another session id", c => c.SessionId = [9, 9, 9], 47),
+            ("another session id of the same length", c => c.SessionId = [1, 2, 3, 5], 47),
+            ("the suite dropped", c => c.Suites = [0x1302], 47),
+            ("two shares", c => c.RetryShareGroups = [TlsEngine.Secp256r1, TlsEngine.X25519], 47),
+            ("another group's share", c => c.RetryShareGroups = [TlsEngine.X25519], 47),
+            ("early data offered", c => c.Extra.Add((42, [])), 47),
+            ("TLS 1.2 alone in supported_versions", c => c.Versions = [0x0303], 70),
+            ("no supported_versions", c => c.Omit.Add(43), 70),
         };
-        foreach ((string what, Action<TlsTestClient>? breakIt) in cases)
+        foreach ((string what, Action<TlsTestClient>? breakIt, uint alert) in cases)
         {
             using var server = new TlsServerHarness(P256.Key, [P256.Certificate], groups: [TlsEngine.Secp256r1]);
             using var client = new TlsTestClient { Groups = [TlsEngine.X25519, TlsEngine.Secp256r1], ShareGroups = [TlsEngine.X25519], SessionId = [1, 2, 3, 4] };
@@ -307,7 +318,7 @@ public sealed class TlsServerRulesTests
             }
             else
             {
-                Refused(server, client, r, 47, what);
+                Refused(server, client, r, alert, what);
             }
         }
     }

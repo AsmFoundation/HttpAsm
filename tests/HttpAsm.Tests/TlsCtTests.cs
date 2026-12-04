@@ -191,6 +191,106 @@ public sealed unsafe class TlsCtTests
     }
 
     /// <summary>
+    /// (M3 step 9c) The same judgment over TLS 1.2 (<see cref="Tls12TestServer"/>): the TLS extension's SCT list comes
+    /// in the ServerHello (RFC 6962 3.3.1: "in the ServerHello", TLS 1.2's place for it), the staple's in RFC 6066 8's
+    /// CertificateStatus, the certificate's own in the certificate - each source judged as TLS 1.3's are (the
+    /// ServerHello's list put in the leaf's entry, where the judgment reads it), the same verdicts, counts, sources and
+    /// reasons; a compliant chain connects VERIFIED, one that does not comply ends the handshake certificate_unknown,
+    /// which the server sees, unless judged softly.
+    /// </summary>
+    /// <param name="source">The case (<see cref="Source(string)"/>).</param>
+    /// <param name="soft">Whether the client judges softly.</param>
+    [Theory]
+    [MemberData(nameof(EachSource))]
+    [Requirement("RFC6962-3-p2#4", "RFC6962-3.3-p10#1", "RFC6962-3.3.1-p2")]
+    public void JudgesTheServersSctsOverTls12(string source, bool soft)
+    {
+        Platform.RequireLinuxX64();
+        SourceCase c = Source(source);
+        using var clock = new TlsClock(World.Now);
+        using var trust = new NativeTrust(World.Root.Der);
+        using NativeLogs logs = Logs(c.OneOperator);
+        uint flags = (soft ? TlsEngine.CtSoft : 0) | (c.Stapled is null ? 0 : TlsEngine.StatusRequest);
+        using TlsClientHarness client = CtClient(clock, trust, logs, flags);
+        Assert.Equal(0, client.InitAnswer);
+        using var server = new Tls12TestServer("p256")
+        {
+            Chain = [c.Leaf.Der, World.Ca.Der],
+            Signer = (0x0403, content => c.Leaf.Key.SignData(content, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence)),
+            Scts = c.Delivered,
+            StatusRequest = c.Stapled is not null,
+            Staple = c.Stapled is null ? null : Staple(c.Leaf, c.Stapled),
+        };
+        server.Take(client.TakeOutput());
+        Assert.Empty(server.ClientExtension(18) ?? throw new InvalidDataException("no signed_certificate_timestamp in our hello"));
+        List<TlsServerHarness.Received> answers = client.ReceiveAll(server.Flight());
+        bool passes = c.Verdict == Compliant || soft;
+        if (passes)
+        {
+            Assert.True(answers.All(a => a.Answer > 0), $"{source}: alert {Tls12ClientTests.Alert(answers)}");
+            server.Take(client.TakeOutput());
+            answers.AddRange(client.ReceiveAll(server.Finish()));
+            Assert.True(Tls12ClientTests.Connected(answers) == TlsEngine.EventVerified, $"{source}: connected {Tls12ClientTests.Connected(answers)}");
+            Assert.Equal(1, client.Verified().Answer);
+        }
+        else
+        {
+            Assert.True(Tls12ClientTests.Alert(answers) == CertificateUnknown, $"{source}: alert {Tls12ClientTests.Alert(answers)}");
+            server.Take(client.TakeOutput());
+            Assert.Contains(((byte)2, (byte)CertificateUnknown), server.Alerts);
+            Assert.Equal(0, client.Verified().Answer);
+        }
+
+        (int answer, CtResult r) = client.Ct();
+        Assert.True(answer == 1, $"{source}: peer_ct {answer}");
+        Assert.True((r.Verdict, r.Count, r.Embedded, r.Delivered, r.Needed) == (c.Verdict, c.Count, c.EmbeddedCount, c.DeliveredCount, 2u),
+            $"{source}: verdict {r.Verdict}, count {r.Count}, embedded {r.Embedded}, delivered {r.Delivered}, needed {r.Needed}");
+        for (int i = 0; i < 32; i++)
+        {
+            (byte source1, byte why) = i < c.Sources.Length ? (c.Sources[i], c.Whys[i]) : ((byte)0, (byte)0);
+            Assert.True(r.Source[i] == source1 && r.Why[i] == why, $"{source}: record {i} - source {r.Source[i]}, why {r.Why[i]}");
+        }
+    }
+
+    /// <summary>
+    /// (M3 step 9c) A TLS 1.2 ServerHello's SCT list - asked for: our client judges SCTs - is framed as a certificate
+    /// entry's is (RFC 6962 3.3: a SignedCertificateTimestampList of one SCT at least, each of one octet at least, the
+    /// list's length its data's rest) and refused at the ServerHello itself when it is not (decode_error), not taken as an
+    /// ask's mere presence: with the flight in records of one octet each, on the record that completes the ServerHello,
+    /// never later at the Certificate, where the list joins the leaf's entry and the entry's own framing would refuse it -
+    /// a list one octet past its data, a list of nothing, an SCT of no octets, a length with no list after it.
+    /// </summary>
+    /// <exception cref="InvalidDataException">Our hello asked for no SCTs (the test fails with it).</exception>
+    [Fact]
+    [Requirement("RFC6962-3.3-p3#1")]
+    public void RefusesAMalformedSctListAtATls12ServerHello()
+    {
+        Platform.RequireLinuxX64();
+        foreach ((string what, byte[] list) in new (string, byte[])[]
+        {
+            ("a list one octet past its data", [0, 5, 0, 2, 0xAB, 0xCD]),
+            ("a list of nothing", [0, 0]),
+            ("an SCT of no octets", [0, 2, 0, 0]),
+            ("a length with no list after it", [0, 1]),
+        })
+        {
+            using var clock = new TlsClock(World.Now);
+            using var trust = new NativeTrust(World.Root.Der);
+            using NativeLogs logs = Logs();
+            using TlsClientHarness client = CtClient(clock, trust, logs);
+            Assert.Equal(0, client.InitAnswer);
+            using var server = new Tls12TestServer("p256") { Scts = list, RecordSize = 1 };
+            server.Take(client.TakeOutput());
+            Assert.Empty(server.ClientExtension(18) ?? throw new InvalidDataException($"{what}: no signed_certificate_timestamp in our hello"));
+            byte[] flight = server.Flight();
+            List<TlsServerHarness.Received> answers = client.ReceiveAll(flight);
+            Assert.True(Tls12ClientTests.Alert(answers) == 50, $"{what}: alert {Tls12ClientTests.Alert(answers)}");
+            // (the failure answered the ServerHello's last record: the hello's own framing check, not the entry's)
+            Assert.True(Tls12ClientRulesTests.MessageEnds(flight)[0] == answers.Count, $"{what}: refused after {answers.Count} records");
+        }
+    }
+
+    /// <summary>
     /// Our client asks for the server's SCTs as RFC 6962 3.3.1 has it - signed_certificate_timestamp with empty
     /// extension_data in its ClientHello - when it judges them (ct_logs), and only then; init sizes the hello with the
     /// offer's 4 octets: the longest protocol list a client's hello still sends in one record is 4 octets shorter with
@@ -1432,6 +1532,85 @@ public sealed unsafe class TlsCtTests
             Assert.Equal(2, answer);
             Assert.Equal(default, result);
             Assert.True(client.Sessions.Count > 0 && (State(client.Sessions[0]) & TlsEngine.TicketCt) != 0, "the flag carried on");
+        }
+
+        foreach ((string what, byte[] ticket, Cert leaf, uint flags, uint verdict) in new[]
+        {
+            ("unjudged", unjudged, ClientEmbeddedLeaf, 0u, Compliant),
+            ("wanting", wanting, ClientPlainLeaf, TlsEngine.CtSoft, NoScts),
+        })
+        {
+            using TlsServerHarness server = Server(logs, flags);
+            using TlsClientHarness client = Client(leaf, ticket);
+            Assert.True(TlsPump.Run(client, server).ServerConnected == TlsEngine.EventVerified, $"{what}: not passed over");
+            (int answer, CtResult result) = server.Ct();
+            Assert.True(answer == 1 && result.Verdict == verdict, $"{what}: {answer} {result.Verdict}");
+        }
+
+        using (TlsServerHarness server = Server(null))
+        using (TlsClientHarness client = Client(ClientPlainLeaf, wanting))
+        {
+            Assert.Equal(TlsEngine.EventResumed | TlsEngine.EventVerified, TlsPump.Run(client, server).ServerConnected);
+            Assert.Equal(0, server.Ct().Answer);
+        }
+    }
+
+    /// <summary>
+    /// (M3 step 9b) <see cref="ResumesOnlyTicketsWhoseSctsComplied"/> over TLS 1.2 (a server of TLS 1.2 alone,
+    /// HTTPASM_TLS_TLS12_ONLY, and our client): the TLS 1.2 server's ticket (HTTPASM_TLS_TICKET_TLS12) carries the
+    /// compliant verdict on the client's chain - its SCTs embedded, the TLS source a TLS 1.2 Certificate has no place
+    /// for - beside CLIENT_AUTH and VERIFIED; a server with logs grants the abbreviated handshake to that ticket alone
+    /// (RESUMED and VERIFIED, peer_ct 2, the renewed ticket carrying the flag on) and judges the unjudged and the
+    /// wanting ones' chains anew in a full handshake; a server without logs resumes the wanting one.
+    /// </summary>
+    [Fact]
+    public void ResumesOnlyTicketsWhoseSctsCompliedOverTls12()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new TlsTickets();
+        world.Client.Now = World.Now;
+        world.Server.Now = World.Now;
+        using var trust = new NativeTrust(World.Root.Der);
+        using NativeLogs logs = Logs();
+
+        TlsServerHarness Server(NativeLogs? l, uint flags = 0) =>
+            World.Server(World.ServerChain, flags: TlsEngine.ClientAuthRequire | TlsEngine.Tls12Only | flags, trust: trust, configureMore: c =>
+            {
+                world.ServerSettings(resumed: 1)(c);
+                SetLogs(c, l);
+            });
+
+        TlsClientHarness Client(Cert leaf, byte[]? session = null) =>
+            World.Client(null, world.Client, "www.example.com", key: leaf, chain: [leaf.Der, World.Ca.Der], session: session,
+                configureMore: world.ClientSettings());
+
+        byte State(byte[] session) => TlsResumptionTests.OpenTicket(TlsSession.TicketOf(session), world.Added[^1].Secret)[1];
+
+        byte[] Ticket(NativeLogs? l, uint flags, Cert leaf)
+        {
+            using TlsServerHarness server = Server(l, flags);
+            using TlsClientHarness client = Client(leaf);
+            Assert.Equal(TlsEngine.EventVerified, TlsPump.Run(client, server).ServerConnected);
+            Assert.Equal(0x0303, server.Version());
+            Assert.True(client.Sessions.Count > 0, "no ticket");
+            return client.Sessions[0];
+        }
+
+        const byte Authenticated = TlsEngine.TicketClientAuth | TlsEngine.TicketVerified;
+        byte[] judged = Ticket(logs, 0, ClientEmbeddedLeaf), unjudged = Ticket(null, 0, ClientEmbeddedLeaf),
+            wanting = Ticket(logs, TlsEngine.CtSoft, ClientPlainLeaf);
+        Assert.Equal(TlsEngine.TicketTls12 | Authenticated | TlsEngine.TicketCt, State(judged) & (TlsEngine.TicketTls12 | Authenticated | TlsEngine.TicketCt));
+        Assert.Equal(TlsEngine.TicketTls12 | Authenticated, State(unjudged) & (TlsEngine.TicketTls12 | Authenticated | TlsEngine.TicketCt));
+        Assert.Equal(TlsEngine.TicketTls12 | Authenticated, State(wanting) & (TlsEngine.TicketTls12 | Authenticated | TlsEngine.TicketCt));
+
+        using (TlsServerHarness server = Server(logs))
+        using (TlsClientHarness client = Client(ClientEmbeddedLeaf, judged))
+        {
+            Assert.Equal(TlsEngine.EventResumed | TlsEngine.EventVerified, TlsPump.Run(client, server).ServerConnected);
+            (int answer, CtResult result) = server.Ct();
+            Assert.Equal(2, answer);
+            Assert.Equal(default, result);
+            Assert.True(client.Sessions.Count > 0 && (State(client.Sessions[^1]) & TlsEngine.TicketCt) != 0, "the flag carried on");
         }
 
         foreach ((string what, byte[] ticket, Cert leaf, uint flags, uint verdict) in new[]

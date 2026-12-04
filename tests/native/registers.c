@@ -25,7 +25,8 @@
  * take the hash the first call left in the frame the second reuses. (8b) Certificate Transparency in the engines
  * (tls_ct.h): a validating client with logs receiving a server's flight, each record's httpasm_tls13_receive under
  * kept_call - the chain validated, then the leaf entry's two SCTs judged (an RSA log's and a P-256 log's verification
- * under ha_tls_peer_validate's frame) - and httpasm_tls13_peer_ct after, with a result and without.
+ * under ha_tls_peer_validate's frame) - and httpasm_tls13_peer_ct after, with a result and without. (M3 step 9c) The
+ * same world in TLS 1.2 (tls_ct.h's tls12): the client's whole side and the server's, each receive under kept_call.
  *
  * Usage: registers
  * Exit status: 0 when every call kept every register; 1 with the failing calls listed.
@@ -385,6 +386,32 @@ static int tls_ct_calls(void)
     return tc_failed;
 }
 
+/* tls12_calls: (M3 step 9c) tls_ct.h's TLS 1.2 world - the client's side (the server's flight and end, our validation,
+ * CT, our Certificate, ClientKeyExchange, CertificateVerify, ChangeCipherSpec and Finished: tls/client12.asm, whose
+ * CertificateStatus move runs std and cld) and the server's (the hello and the client's answer: tls/server12.asm),
+ * every receive under kept_call, peer_ct after the client's. Returns the failures. */
+static int tls12_calls(void)
+{
+    static tc_world world;
+    world.tls12 = 1;
+    if (tc_prepare(&world) != 0) {
+        printf("registers: FAILED: the TLS 1.2 handshake's world was refused, or its first run did not comply\n");
+        return 1;
+    }
+    tc_failed = 0;
+    long taken = tc_client(&world, tc_kept_receive, tc_kept_after);
+    if (taken <= 0) {
+        printf("registers: FAILED: the TLS 1.2 client under kept_call answered %ld\n", taken);
+        tc_failed++;
+    }
+    taken = tc_server(&world, tc_kept_receive);
+    if (taken <= 0) {
+        printf("registers: FAILED: the TLS 1.2 server under kept_call answered %ld\n", taken);
+        tc_failed++;
+    }
+    return tc_failed;
+}
+
 int main(void)
 {
     static char uri[1024];
@@ -438,6 +465,7 @@ int main(void)
     failures += online_calls();
     failures += ct_calls();
     failures += tls_ct_calls();
+    failures += tls12_calls();
 
     printf("registers: %s\n", failures == 0 ? "every call kept rbx, rbp, r12-r15, rsp and DF" : "FAILED");
     return failures == 0 ? 0 : 1;

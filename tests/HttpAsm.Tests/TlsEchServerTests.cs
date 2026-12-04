@@ -227,6 +227,53 @@ public sealed unsafe class TlsEchServerTests
     }
 
     /// <summary>
+    /// (M3 step 9) A server with ECH keys that negotiates TLS 1.2 performs no ECH: a TLS 1.2 hello carrying an outer
+    /// encrypted_client_hello for a config it does not hold (another config_id) is answered in TLS 1.2 - its
+    /// ServerHello's random ending in RFC 9846 4.2.3's DOWNGRD\x01, never RFC 9849 7.2's acceptance confirmation, which
+    /// is TLS 1.3's (7.2-5: "MUST NOT perform this operation if it negotiated TLS 1.2 or below"), no
+    /// encrypted_client_hello in it (TLS 1.2's ServerHello has none to carry) - and the handshake completes as any
+    /// TLS 1.2 one.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9849-7.2-5")]
+    public void ConfirmsNothingInTls12()
+    {
+        Platform.RequireLinuxX64();
+        EchKey key = EchKey.Make(configId: 7);
+        using EchKeyRing ring = EchKeyRing.Of(key);
+        using TlsServerHarness server = Server(ring);
+        Assert.Equal(0, server.ConfigAnswer);
+        using var client = new Tls12TestClient();
+        // ECHClientHello { outer (0), HKDF-SHA256 with AES-128-GCM, config_id 8 (not the server's), enc, payload }
+        byte[] outer = [0, 0, 1, 0, 1, 8, .. TlsTestClient.V16(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32)),
+            .. TlsTestClient.V16(System.Security.Cryptography.RandomNumberGenerator.GetBytes(100))];
+        client.Extra.Add((0xFE0D, outer));
+        Tls12ServerTests.Complete(server, client);
+        Assert.Equal(0x0303, server.Version());
+        Assert.Equal("DOWNGRD\u0001"u8.ToArray(), client.ServerRandom[24..]);
+        Assert.DoesNotContain(client.ServerExtensions, x => x.Type == 0xFE0D);
+    }
+
+    /// <summary>
+    /// (M3 step 9) An ECH whose inner hello offers TLS 1.2 alone (supported_versions 0x0303, which a client offering
+    /// ECH must never send: RFC 9849 6.1-3.1.1, ECH being TLS 1.3's) is refused illegal_parameter where the inner hello
+    /// is opened (7.1's check of its versions), before anything is accepted: with TLS 1.2 on by default since M3 step
+    /// 9, no TLS 1.2 handshake follows an ECH this server opened.
+    /// </summary>
+    [Fact]
+    public void RefusesTls12BehindAnAcceptedEch()
+    {
+        Platform.RequireLinuxX64();
+        EchKey key = EchKey.Make();
+        using EchKeyRing ring = EchKeyRing.Of(key);
+        using TlsServerHarness server = Server(ring);
+        using TlsTestClient client = Client(key);
+        client.Versions = [0x0303];
+        TlsServerHarness.Received r = server.Receive(client.Hello());
+        Assert.True(r.Answer == -1 && r.Event.Alert == 47, $"answer {r.Answer}, alert {r.Event.Alert}");
+    }
+
+    /// <summary>
     /// A server without ECH keys plays no ECH role: an outer hello's extension is ignored (the
     /// outer hello answered, no retry_configs - it has none to send - and the state "none"), and
     /// so is an inner hello's, which a server with keys refuses (the next test). A server with

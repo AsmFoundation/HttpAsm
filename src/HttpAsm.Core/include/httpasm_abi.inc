@@ -1592,6 +1592,8 @@ HTTPASM_TLS_ALERT_PROTOCOL_VERSION      equ 70
 HTTPASM_TLS_ALERT_INSUFFICIENT_SECURITY equ 71
 HTTPASM_TLS_ALERT_INTERNAL_ERROR        equ 80
 HTTPASM_TLS_ALERT_INAPPROPRIATE_FALLBACK equ 86
+HTTPASM_TLS_ALERT_NO_RENEGOTIATION      equ 100     ; (M3 step 9, RFC 5246 7.2.2) a warning: TLS 1.2's
+                                                    ; refused renegotiation
 HTTPASM_TLS_ALERT_USER_CANCELED         equ 90
 HTTPASM_TLS_ALERT_MISSING_EXTENSION     equ 109
 HTTPASM_TLS_ALERT_UNSUPPORTED_EXTENSION equ 110
@@ -1640,6 +1642,11 @@ HTTPASM_TLS_FINISHED            equ 20
 HTTPASM_TLS_KEY_UPDATE          equ 24
 HTTPASM_TLS_COMPRESSED_CERTIFICATE equ 25   ; (4g, RFC 8879 4) a Certificate compressed
 HTTPASM_TLS_MESSAGE_HASH        equ 254
+HTTPASM_TLS_HELLO_REQUEST       equ 0       ; (M3 step 9) TLS 1.2's own (RFC 5246 7.4; RFC 6066 8's
+HTTPASM_TLS_SERVER_KEY_EXCHANGE equ 12      ; CertificateStatus): never in a TLS 1.3 handshake
+HTTPASM_TLS_SERVER_HELLO_DONE   equ 14
+HTTPASM_TLS_CLIENT_KEY_EXCHANGE equ 16
+HTTPASM_TLS_CERTIFICATE_STATUS  equ 22
 
 HTTPASM_TLS_IN_CH       equ 1       ; ClientHello
 HTTPASM_TLS_IN_SH       equ 2       ; ServerHello
@@ -1648,6 +1655,9 @@ HTTPASM_TLS_IN_CT       equ 8       ; Certificate (an entry's extensions)
 HTTPASM_TLS_IN_CR       equ 16      ; CertificateRequest
 HTTPASM_TLS_IN_NST      equ 32      ; NewSessionTicket
 HTTPASM_TLS_IN_HRR      equ 64      ; HelloRetryRequest
+HTTPASM_TLS_IN_SH12     equ 128     ; (M3 step 9) a TLS 1.2 ServerHello: the extensions TLS 1.2's
+                                    ; documents let a server answer with (RFC 5246 7.4.1.4: each one
+                                    ; the client sent - the engine's own check)
 
 HTTPASM_TLS_EXT_SERVER_NAME             equ 0       ; type 0 (RFC 6066)
 HTTPASM_TLS_EXT_MAX_FRAGMENT_LENGTH     equ 1       ; 1 (RFC 6066)
@@ -1755,6 +1765,9 @@ HTTPASM_TLS_SCHEME_RSA_PSS_PSS_SHA512 equ 0x080B
 HTTPASM_TLS_SCHEME_RSA_PKCS1_SHA256_LEGACY equ 0x0420   ; RFC 9963: a client's CertificateVerify
 HTTPASM_TLS_SCHEME_RSA_PKCS1_SHA384_LEGACY equ 0x0520   ; only, and only from a server that
 HTTPASM_TLS_SCHEME_RSA_PKCS1_SHA512_LEGACY equ 0x0620   ; offers them (HTTPASM_TLS_LEGACY_PKCS1)
+HTTPASM_TLS_SCHEME_RSA_PKCS1_SHA256 equ 0x0401  ; (M3 step 9) TLS 1.2's own: RSASSA-PKCS1-v1_5
+HTTPASM_TLS_SCHEME_RSA_PKCS1_SHA384 equ 0x0501  ; signatures (RFC 5246 7.4.1.4.1), never in TLS 1.3
+HTTPASM_TLS_SCHEME_RSA_PKCS1_SHA512 equ 0x0601  ; (RFC 9846 4.2.3: legacy algorithms)
 HTTPASM_TLS_SCHEME_BIT_RSA_PSS_RSAE_SHA256 equ 0
 HTTPASM_TLS_SCHEME_BIT_RSA_PSS_RSAE_SHA384 equ 1
 HTTPASM_TLS_SCHEME_BIT_RSA_PSS_RSAE_SHA512 equ 2
@@ -1815,6 +1828,15 @@ HTTPASM_TLS_STATUS_REQUEST      equ 2048    ; ask the peer for its certificates'
 HTTPASM_TLS_CT_SOFT             equ 4096    ; (8b) a peer's chain whose SCTs do not comply is
                                             ; recorded (httpasm_tls13_peer_ct), not refused; needs
                                             ; ct_logs
+HTTPASM_TLS_TLS13_ONLY          equ 8192    ; (M3 step 9) TLS 1.3 alone: a server answers a hello that
+                                            ; offers TLS 1.2 and not 1.3 protocol_version, a client
+                                            ; offers TLS 1.3 alone (TLS 1.2 is on by default: BCP 195's
+                                            ; RFC 9325 3.1.1 MUST support it)
+HTTPASM_TLS_TLS12_ONLY          equ 16384   ; (M3 step 9) a server's: TLS 1.2 alone - a hello offering
+                                            ; 1.2 is answered in 1.2 even beside 1.3 (no downgrade
+                                            ; sentinel: no TLS 1.3 server speaks), one offering 1.3
+                                            ; alone protocol_version; not with TLS13_ONLY or ECH keys
+                                            ; (ECH is TLS 1.3's); a client's init refuses it
 
 ; OCSP stapling (M3 step 7c)
 HTTPASM_TLS_STAPLE_MAX          equ 65527   ; a stapled OCSPResponse's octets at most: its
@@ -1921,6 +1943,20 @@ HTTPASM_TLS_EVENT_EARLY_REJECTED equ 8      ; CONNECTED's flags: 0-RTT was offer
 HTTPASM_TLS_EVENT_VERIFIED      equ 16      ; (6f) CONNECTED's and AUTHENTICATED's flags: the engine
                                             ; validated the peer's chain (here, or in the handshake
                                             ; behind the session or ticket resumed)
+HTTPASM_TLS_EVENT_SESSION       equ 32      ; (M3 step 9) CONNECTED's flags: a TLS 1.2 client's
+                                            ; handshake left a session - the server's
+                                            ; NewSessionTicket, which came inside the handshake (TLS
+                                            ; 1.3's come after it, as TICKET events): .length is 1
+                                            ; (a TICKET event's count), the session
+HTTPASM_TLS_EVENT_RENEGOTIATION equ 64      ; (M3 step 9) NONE's flags: the record asked a connected
+                                            ; TLS 1.2 connection to renegotiate (a server's
+                                            ; ClientHello, a client's HelloRequest) and the engine
+                                            ; refused - its warning no_renegotiation queued, the
+                                            ; connection going on (RFC 5746 4.4); a protocol to
+                                            ; which renegotiation is an error ends it (HTTP/2: RFC
+                                            ; 9113 9.2.1, a connection error PROTOCOL_ERROR)
+                                            ; httpasm_tls13_session_save(c, 0, ...) writes until the
+                                            ; next receive call
 
 ; Tickets and resumption (4e; RFC 9846 4.7.1, 4.3.11, 8)
 HTTPASM_TLS_TICKET_VERSION      equ 2       ; httpasm_tls13_ticket_state.version (2: 4f's state,
@@ -1935,6 +1971,12 @@ HTTPASM_TLS_TICKET_VERIFIED     equ 4       ; (6f) the engine validated the peer
 HTTPASM_TLS_TICKET_CT           equ 8       ; (8b) the engine judged the peer's SCTs compliant behind
                                             ; it (with VERIFIED): a configuration with ct_logs
                                             ; resumes only so
+HTTPASM_TLS_TICKET_TLS12        equ 16      ; (M3 step 9) a TLS 1.2 session's state (RFC 5077's
+                                            ; ticket): .psk its master secret (48 octets), .suite its
+                                            ; TLS 1.2 suite, .age_add and .max_early_data 0. Resumed
+                                            ; by TLS 1.2 alone, and a TLS 1.3 PSK never takes it (nor
+                                            ; TLS 1.2 a state without it: no session crosses
+                                            ; versions, RFC 9846 E.1)
 HTTPASM_TLS_IDENTITY_MAX        equ 1024    ; a ticket_store identity's octets at most
 HTTPASM_TLS_TICKET_LIFETIME_DEFAULT equ 7200    ; seconds (OpenSSL's): 0 in the configuration
 HTTPASM_TLS_TICKET_LIFETIME_MAX equ 604800  ; seven days (4.7.1: no ticket lives longer)
@@ -2242,7 +2284,9 @@ struc httpasm_tls13_event
     .alert:             resd 1      ; FAILED: the alert's description
     .data:              resq 1      ; DATA: the plaintext, inside the caller's input
     .length:            resq 1
-    .flags:             resd 1      ; FAILED: HTTPASM_TLS_EVENT_PEER when the peer sent it
+    .flags:             resd 1      ; FAILED: HTTPASM_TLS_EVENT_PEER when the peer sent it;
+                                    ; CONNECTED: _RESUMED, _EARLY_*, _VERIFIED, _SESSION;
+                                    ; AUTHENTICATED: _VERIFIED; NONE: _RENEGOTIATION (M3 step 9)
     .reserved:          resd 1
 endstruc
 
@@ -2260,7 +2304,7 @@ struc httpasm_tls13_pending
     .reserved:          resd 1
 endstruc
 
-; httpasm_tls13_connection: one connection's state (3880 octets, struct size id 33), in the
+; httpasm_tls13_connection: one connection's state (3984 octets, struct size id 33), in the
 ; caller's memory; opaque to callers (the C header gives its size only). Its secrets and keys
 ; are secret: wipe it when done (httpasm_tls13_wipe). The same fields serve both roles; where a
 ; client uses one differently, its comment says so (the client's: 4d).
@@ -2276,11 +2320,14 @@ struc httpasm_tls13_connection
     .hash:              resb 1      ; HTTPASM_HASH_SHA256 or _SHA384: the suite's
     .hash_length:       resb 1      ; 32 or 48
     .session_id_length: resb 1
-    .reserved0:         resb 1
+    .tls12:             resb 1      ; (M3 step 9) T2_* bits (tls/engine.inc): TLS 1.2 negotiated, and
+                                    ; its state beside .flags (whose 32 bits are all taken)
     .peer_limit:        resw 1      ; the peer's record_size_limit (RFC 8449), 2^14 + 1 at most; 0: none
     .own_scheme:        resw 1      ; the client's: its CertificateVerify's scheme, chosen when the
                                     ; server's CertificateRequest came (0: it declines)
-    .reserved1:         resb 2
+    .sct_length:        resw 1      ; (M3 step 9) a TLS 1.2 client's: the ServerHello's SCT list's
+                                    ; octets, kept at the peer-chain span's end until the
+                                    ; Certificate puts it in the leaf's entry (0: none)
     .session_id:        resb 32     ; the client's legacy_session_id (echoed; the second hello repeats it)
     .skipped:           resq 1      ; octets of rejected early data dropped (4.3.10)
     .message:           resq 1      ; the reassembly span: its start
@@ -2384,6 +2431,13 @@ struc httpasm_tls13_connection
     .staple:            resb 1      ; (7c) TS_* bits (tls/engine.inc): what was asked and stapled -
                                     ; the connection's 32 flag bits are all taken
     .reserved6:         resb 6
+    ; (M3 step 9) TLS 1.2: the ServerHello's random - the key block's seed and the
+    ; ServerKeyExchange's signed content beside .client_random (RFC 5246 6.3, 7.4.3) - and a
+    ; server's ECDHE private parts from its ServerKeyExchange to the client's ClientKeyExchange
+    ; (tls/kex.asm's client-side layout: the scalar, 66 octets at most - P-521's), wiped there and
+    ; by ha_tls_forget
+    .server_random:     resb 32
+    .kex_private:       resb 72
 endstruc
 
 ; -----------------------------------------------------------------------------

@@ -3988,6 +3988,10 @@ int httpasm_tls12_record_keys(int suite, const uint8_t master[HTTPASM_TLS12_MAST
 #define HTTPASM_TLS_IN_CR  16                   /* CertificateRequest */
 #define HTTPASM_TLS_IN_NST 32                   /* NewSessionTicket */
 #define HTTPASM_TLS_IN_HRR 64                   /* HelloRetryRequest */
+#define HTTPASM_TLS_IN_SH12 128                 /* (M3 step 9) a TLS 1.2 ServerHello: the
+                                                 * extensions TLS 1.2's documents let a server
+                                                 * answer with (TLS 1.3's own there, key_share
+                                                 * and the rest: illegal_parameter) */
 
 /* The extensions the library knows, by index into httpasm_tls_extensions (the type in each
  * comment). TLS 1.2's own are known so that a TLS 1.3 answer carrying one is refused (they
@@ -4273,6 +4277,72 @@ int httpasm_tls13_key_update_read(const uint8_t *body, size_t length);
                                              * recorded (httpasm_tls13_peer_ct), not refused - the
                                              * handshake goes on: a deployment measuring CT before
                                              * it enforces it. Needs ct_logs (init's -1) */
+#define HTTPASM_TLS_TLS13_ONLY         8192 /* both configurations' flags (M3 step 9): TLS 1.3
+                                             * alone. Without it a server also speaks TLS 1.2 to a
+                                             * hello that offers 1.2 and not 1.3, and a client's
+                                             * hello offers 1.2 beside 1.3 (see "TLS 1.2" below);
+                                             * with it such a hello gets protocol_version (RFC
+                                             * 9846 4.2.1), a client's hello is TLS 1.3's alone
+                                             * and refuses a TLS 1.2 answer (protocol_version), a
+                                             * TLS 1.2 session is not offered (-2), and
+                                             * output_min holds no TLS 1.2 flight */
+#define HTTPASM_TLS_TLS12_ONLY        16384 /* a server configuration's flag (M3 step 9): TLS 1.2
+                                             * alone - a hello offering 1.2 is answered in 1.2 even
+                                             * beside 1.3, its ServerHello's random all drawn (no
+                                             * DOWNGRD sentinel: RFC 9846 4.2.3's is a TLS 1.3
+                                             * server's, and this one speaks none), a hello
+                                             * offering 1.3 alone gets protocol_version. Footgun:
+                                             * clients lose TLS 1.3's protections (the encrypted
+                                             * handshake, its downgrade check) with such a server -
+                                             * for peers that must have TLS 1.2. Init refuses it
+                                             * beside TLS13_ONLY or ECH keys (ECH is TLS 1.3's),
+                                             * and on a client's configuration (-1) */
+
+/* TLS 1.2 (M3 step 9; RFC 5246 with RFC 7627, 8422, 5746, 5077, 6066, 6962, 7301, 8449): the
+ * httpasm_tls13_* calls serve both versions - one engine, the names kept. A server negotiates
+ * TLS 1.3 whenever a hello offers it, TLS 1.2 when it offers that and not 1.3 (supported_versions
+ * naming 0x0303, or none and a legacy_version of 0x0303 or more), protocol_version below (RFC
+ * 8996); httpasm_tls13_version says which. Its TLS 1.2 is ECDHE (the configuration's X25519, X448
+ * and NIST curves, in its order) with the AEADs of its TLS 1.3 suites (AES-128-GCM-SHA256,
+ * AES-256-GCM-SHA384, ChaCha20-Poly1305 as ECDHE_ECDSA's for an EC or EdDSA key, ECDHE_RSA's for
+ * an RSA one), the extended master secret required (RFC 7627 5.3, 9325 3.5: handshake_failure
+ * without), renegotiation refused (a warning no_renegotiation; renegotiation_info answered),
+ * signature_algorithms required (RFC 9155: no SHA-1), its ServerHello's random ending DOWNGRD\x01
+ * (RFC 9846 4.1.3). The configuration's staple goes in a CertificateStatus, its SCTs in the
+ * ServerHello; client authentication asks with TLS 1.2's CertificateRequest (ECDSA, RSASSA-PSS
+ * and PKCS#1 v1.5 under SHA-256 and SHA-384: no EdDSA client keys, whose signature covers the
+ * handshake's messages themselves), the client's chain kept and validated as TLS 1.3's (an empty
+ * Certificate under _REQUIRE is handshake_failure: TLS 1.2 has no certificate_required).
+ * Resumption is by RFC 5077 tickets alone - sealed under ticket_keys or kept by the store, their
+ * states HTTPASM_TLS_TICKET_TLS12 - never by session id (a ServerHello of ours carries none).
+ * Refused on a TLS 1.2 connection (-1): httpasm_tls13_key_update (no rekeying without
+ * renegotiation: an AES-GCM key closes the connection at its 2^24.5th record),
+ * httpasm_tls13_exporter (RFC 5705 is not implemented), httpasm_tls13_request_certificate. Not in
+ * TLS 1.2: certificate compression, delegated credentials, ECH, 0-RTT. The key log writes
+ * CLIENT_RANDOM lines (the master secret) for it.
+ * A client (M3 step 9c) offers TLS 1.2 beside 1.3 unless its configuration has
+ * HTTPASM_TLS_TLS13_ONLY or it offers ECH (an ECH handshake is TLS 1.3's: RFC 9849 7.1): its hello
+ * adds each configured TLS 1.3 suite's two TLS 1.2 twins (ECDHE_RSA's, then ECDHE_ECDSA's - with
+ * the library's order TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 first, RFC 9325 4.2.1),
+ * supported_versions' 0x0303, rsa_pkcs1_sha256/384/512 after the 11 schemes, ec_point_formats
+ * (uncompressed), extended_master_secret, an empty renegotiation_info and session_ticket. A TLS 1.2
+ * ServerHello is held to RFC 9846 4.2.3's downgrade sentinels (illegal_parameter: TLS 1.3 was
+ * taken out of our hello on its way), refused after a HelloRetryRequest (4.1.4) and when the
+ * hello offered 0-RTT (E.3: protocol_version), must answer extended_master_secret and
+ * renegotiation_info (handshake_failure) and may name only extensions we sent
+ * (unsupported_extension); a server's record_size_limit past 2^14 is read as 2^14 (RFC 8449 4).
+ * The server's chain is judged as TLS 1.3's - validated with a trust store, its staple from a
+ * CertificateStatus, its SCTs from the ServerHello too - its ServerKeyExchange verified under
+ * TLS 1.2's meaning of the scheme (ECDSA's hash by the code whatever the curve; PKCS#1 v1.5) by a
+ * leaf key of the suite's kind (unsupported_certificate). Asked for a certificate, the client
+ * sends its chain and a CertificateVerify under the request's first scheme its key makes with
+ * SHA-256 or SHA-384, or an empty Certificate (no key, an EdDSA key, no such scheme or type: the
+ * server decides). The session a NewSessionTicket makes is CONNECTED's HTTPASM_TLS_EVENT_SESSION
+ * (httpasm_tls13_session_save's index 0; HTTPASM_TLS_TICKET_TLS12 in its flags), resumed by
+ * giving it to client_init: an abbreviated handshake when the server echoes our session id
+ * (RFC 5077 3.4), a full one otherwise. A HelloRequest is ignored during the handshake and
+ * answered no_renegotiation (a warning) after it; application data goes only once both Finished
+ * messages verified (no False Start: httpasm_tls13_send answers -1 before). */
 
 /* Delegated credentials (RFC 9345; 4f3): a short-lived key a certificate's owner delegates TLS
  * authentication to - a front end serving with a key that expires within days, the certificate's
@@ -4395,6 +4465,23 @@ int64_t httpasm_tls_ech_config_make(uint8_t *out, size_t capacity,
                                          * the session or ticket resumed (httpasm_tls13_peer_verified).
                                          * Absent: no store, or a client that declined to send a
                                          * certificate (a server's REQUEST) */
+#define HTTPASM_TLS_EVENT_SESSION   32  /* (M3 step 9) CONNECTED's flags: a TLS 1.2 client's
+                                         * handshake left a session - the server's
+                                         * NewSessionTicket, which TLS 1.2 sends inside the
+                                         * handshake (TLS 1.3's come after it, as TICKET events);
+                                         * .length is 1, as a TICKET event's counts its tickets:
+                                         * httpasm_tls13_session_save(c, 0, ...) writes it until
+                                         * the next receive call */
+#define HTTPASM_TLS_EVENT_RENEGOTIATION 64  /* (M3 step 9) NONE's flags: the record asked a
+                                         * connected TLS 1.2 connection to renegotiate (a
+                                         * server's ClientHello, a client's HelloRequest) and the
+                                         * engine refused - its warning no_renegotiation queued,
+                                         * the connection going on (RFC 5746 4.4). A protocol to
+                                         * which renegotiation is an error ends the connection on
+                                         * it: HTTP/2 (RFC 9113 9.2.1: a connection error of type
+                                         * PROTOCOL_ERROR; the server does). A flood ends the
+                                         * connection unexpected_message all the same (the
+                                         * records that bring nothing are bounded) */
 
 #define HTTPASM_TLS_MESSAGE_DEFAULT 16384   /* the largest handshake message gathered by default */
 
@@ -4470,6 +4557,14 @@ int httpasm_tls13_ticket_keys_add(httpasm_tls13_ticket_keys *keys, const uint8_t
                                              * VERIFIED; carried through resumptions): a
                                              * configuration with ct_logs resumes a ticket with a
                                              * certificate behind it only so */
+#define HTTPASM_TLS_TICKET_TLS12       16   /* (M3 step 9) a TLS 1.2 session's state (RFC 5077's
+                                             * ticket, sealed under the same keys or kept by the
+                                             * same store): psk its master secret (48 octets),
+                                             * suite its TLS 1.2 suite, age_add and max_early_data
+                                             * 0. Resumed by TLS 1.2 alone - a TLS 1.3 server
+                                             * passes it over as a PSK, and a TLS 1.2 one passes
+                                             * over a state without it (RFC 9846 E.1). A store
+                                             * sees both kinds: keep them apart by this flag */
 #define HTTPASM_TLS_IDENTITY_MAX       1024 /* a ticket_store's identity, octets at most */
 #define HTTPASM_TLS_TICKETS_MAX        8    /* tickets after one handshake, at most */
 #define HTTPASM_TLS_SESSION_HEADER     218  /* a client's session: these octets, then its ticket
@@ -4971,15 +5066,17 @@ typedef struct httpasm_tls13_event {
     const uint8_t *data;                /* DATA: the plaintext, inside the input (valid while it is) */
     size_t length;
     uint32_t flags;                     /* FAILED: HTTPASM_TLS_EVENT_PEER when the peer sent the
-                                           alert; CONNECTED: _RESUMED, _EARLY_*, _VERIFIED;
-                                           AUTHENTICATED: _VERIFIED */
+                                           alert; CONNECTED: _RESUMED, _EARLY_*, _VERIFIED, (M3
+                                           step 9) _SESSION; AUTHENTICATED: _VERIFIED; NONE: (M3
+                                           step 9) _RENEGOTIATION */
     uint32_t reserved;
 } httpasm_tls13_event;
 
-/* One connection's state (3880 octets), opaque; its secrets are secret: httpasm_tls13_wipe it.
- * Best 16-aligned (its record keys are then 16-aligned inside it). */
+/* One connection's state (3984 octets: M3 step 9 added TLS 1.2's server random and a server's
+ * ECDHE private parts), opaque; its secrets are secret: httpasm_tls13_wipe it. Best 16-aligned
+ * (its record keys are then 16-aligned inside it). */
 typedef struct httpasm_tls13_connection {
-    uint64_t opaque[485];
+    uint64_t opaque[498];
 } httpasm_tls13_connection;
 
 /* Checks a server's configuration and fills its "out" fields: the Certificate message built from
@@ -5107,7 +5204,12 @@ int httpasm_tls13_client_config_init(httpasm_tls13_client_config *config,
  * stretch it - no clock to judge it by, no configured suite of its hash, got under another
  * server_name, or - 6f, with a trust store - one whose handshake the engine did not validate, or
  * validated for another reference identity, or - 8b, with ct_logs - whose server's SCTs it did not
- * judge compliant: nothing written; start without it); -1 when the random source failed, or (4f5)
+ * judge compliant, or - M3 step 9 - a TLS 1.2 session (HTTPASM_TLS_TICKET_TLS12) on a
+ * configuration of HTTPASM_TLS_TLS13_ONLY, beside ech_configs (RFC 9849 6.1: no TLS 1.2 session
+ * is offered with ECH), or whose TLS 1.2 suite's AEAD no configured suite has: nothing written;
+ * start without it). (M3 step 9) A TLS 1.2 session goes in session_ticket (RFC 5077 3.4) - no
+ * TLS 1.3 PSK, no 0-RTT whatever the flags - and resumes only with a TLS 1.2 server; -1 when the
+ * random source failed, or (4f5)
  * when the chosen config's public key is one HPKE's Encap refuses (an X25519 or X448 key making
  * the all-zero shared secret, a NIST curve point off its curve: RFC 9180 7.1.4 - the config reads,
  * its key's value is found out only by sealing; no hello goes that could not hide its name), or
@@ -5163,7 +5265,11 @@ void httpasm_tls13_output_done(httpasm_tls13_connection *c, size_t n);
  * before the key's 2^24.5 records run out (RFC 9846 5.5). A
  * client offering 0-RTT (4e) may send before the handshake completes: early data, up to its
  * session's allowance (0 once it is spent), until the server's EncryptedExtensions rejects it
- * or its Finished closes it (-1 then until our Finished). */
+ * or its Finished closes it (-1 then until our Finished). (M3 step 9) A TLS 1.2 connection sends
+ * once connected - both Finished messages verified (RFC 5246 7.3: -1 before, a resumed server's
+ * after its own Finished included; no False Start) - and cannot rekey: under AES-GCM the write
+ * key's last record but one ends its data, a call that then takes nothing answering -1 (close
+ * the connection: the close_notify still fits). */
 int64_t httpasm_tls13_send(httpasm_tls13_connection *c, const uint8_t *data, size_t length);
 
 /* httpasm_tls13_send's work with the records sealed straight into the caller's
@@ -5193,7 +5299,9 @@ int httpasm_tls13_close(httpasm_tls13_connection *c);
  * our last update_requested with a KeyUpdate of its own, a request goes as update_not_requested
  * (our keys still move). A connection sends 2^48 - 1 KeyUpdates at most (4.7.3's epoch limit; the
  * peer's update_requested is ignored past it). Returns 0, or -1 before the handshake completed,
- * after a failure or close_notify, when the output is full, or once the epoch is spent. */
+ * after a failure or close_notify, when the output is full, once the epoch is spent, or (M3 step
+ * 9) on a TLS 1.2 connection (no KeyUpdate in TLS 1.2: rekeying is a renegotiation, which the
+ * engine never does). */
 int httpasm_tls13_key_update(httpasm_tls13_connection *c, int request);
 
 /* Post-handshake authentication (RFC 9846 4.7.2), a server's: queues a CertificateRequest (16
@@ -5206,8 +5314,9 @@ int httpasm_tls13_key_update(httpasm_tls13_connection *c, int request);
  * completed, a failure or our close_notify, a client that did not offer post_handshake_auth, a
  * connection started without client authentication configured (HTTPASM_TLS_CLIENT_AUTH_REQUEST,
  * _REQUIRE, or _POST to ask only after the handshake: its chain would have no span),
- * a request already outstanding, the random source failing, the output full, or a client
- * connection (a client answers requests; it does not make them). */
+ * a request already outstanding, the random source failing, the output full, a client
+ * connection (a client answers requests; it does not make them), or (M3 step 9) a TLS 1.2
+ * connection (its only such request is a renegotiation, which the engine never makes). */
 int httpasm_tls13_request_certificate(httpasm_tls13_connection *c);
 
 /* What the handshake chose: the suite, the group and the signature scheme (0 for those not
@@ -5216,9 +5325,19 @@ int httpasm_tls13_request_certificate(httpasm_tls13_connection *c);
  * too). Returns the connection's state's progress: 0 before a ServerHello (a server's until it
  * sent its ServerHello or a HelloRetryRequest; a client's until the server's ServerHello came,
  * even after a HelloRetryRequest, whose suite and group it reports), 1 while the handshake goes
- * on, 2 once connected, -1 after a failure. */
+ * on, 2 once connected, -1 after a failure. (M3 step 9) Under TLS 1.2 the suite is TLS 1.2's
+ * (0xC02B, 0xCCA8, ...), the group the ServerKeyExchange's, the scheme its signature's
+ * SignatureAndHashAlgorithm (ECDSA's 0x0403 on any curve: TLS 1.2 binds none); a resumed TLS 1.2
+ * connection exchanged and signed nothing - group and scheme 0. */
 int httpasm_tls13_negotiated(const httpasm_tls13_connection *c, uint32_t *suite, uint32_t *group,
                              uint32_t *scheme);
+
+/* (M3 step 9) The protocol version the handshake negotiated: 0x0304 (TLS 1.3) or 0x0303 (TLS
+ * 1.2), once settled - a server's at the ClientHello it answered, a client's at the server's
+ * ServerHello (a HelloRetryRequest settles TLS 1.3); 0 before, and after a failure that came
+ * first. The httpasm_tls13_* calls serve both versions; what TLS 1.2 lacks they refuse (see "TLS
+ * 1.2" above). A leaf: no side effects. */
+int httpasm_tls13_version(const httpasm_tls13_connection *c);
 
 /* The peer's certificate_list as it sent it (each CertificateEntry: cert_data, extensions; the
  * leaf first; walk it with httpasm_tls13_certificate_entry): a server's client's, a client's
@@ -5418,10 +5537,14 @@ uint32_t httpasm_tls13_compression(const httpasm_tls13_connection *c, uint32_t *
  * 6f - whether the engine validated that server's chain and the hash of the reference identity it
  * held it to, and - 8b - whether it judged that chain's SCTs compliant, here or behind the session
  * this connection resumed) then the ticket, into out[0..capacity), for httpasm_tls13_client_init
- * to resume with. Returns its octets; 0 when there is no such ticket (index past the count, no
- * TICKET event since the last call, a server connection); or minus the octets it needs when
- * capacity is too small (nothing written). Footgun: the session holds the PSK, a secret - keep it
- * as you keep keys, use each ticket once where you can (RFC 9846 C.4), and wipe it. */
+ * to resume with. (M3 step 9) A TLS 1.2 connection's session is the one its NewSessionTicket made,
+ * index 0 after a CONNECTED event with HTTPASM_TLS_EVENT_SESSION (until the next receive call):
+ * HTTPASM_TLS_TICKET_TLS12 in its flags, its PSK the 48-octet master secret, no 0-RTT, a
+ * ticket_lifetime_hint of 0 ("unspecified", RFC 5077 3.3) kept as seven days. Returns its octets;
+ * 0 when there is no such ticket (index past the count, no TICKET event - or SESSION flag - since
+ * the last call, a server connection); or minus the octets it needs when capacity is too small
+ * (nothing written). Footgun: the session holds the PSK, a secret - keep it as you keep keys, use
+ * each ticket once where you can (RFC 9846 C.4), and wipe it. */
 int64_t httpasm_tls13_session_save(const httpasm_tls13_connection *c, size_t index, uint8_t *out,
                                    size_t capacity);
 
@@ -5471,7 +5594,8 @@ int httpasm_tls13_ech(const httpasm_tls13_connection *c, const uint8_t **retry, 
  * connection forgets the secret, RFC 9846 6); no context (NULL, 0) and an empty one give the
  * same value; no early exporter is offered (0-RTT's would be replayable: F.5.1). Returns 0, or
  * -1 before the handshake completed, after a failure, for a label of 0 or more than 249
- * octets, or a length past 255 Hash.length octets - nothing written then. */
+ * octets, a length past 255 Hash.length octets, or (M3 step 9) on a TLS 1.2 connection (RFC
+ * 5705's exporter is not implemented) - nothing written then. */
 int httpasm_tls13_exporter(const httpasm_tls13_connection *c, const uint8_t *label, size_t label_length,
                            const uint8_t *context, size_t context_length, uint8_t *out, size_t length);
 

@@ -9,7 +9,9 @@
 ; knows only in the messages it names (anywhere else: illegal_parameter, the MUST of 4.3), the
 ; table extended with the extensions of the IANA registry's TLS 1.3 column the library meets and
 ; with TLS 1.2's own, which a TLS 1.3 ClientHello carries for servers of either version and which
-; therefore stand in a ClientHello only; pre_shared_key last in a ClientHello (4.3.11:
+; therefore stand in a ClientHello only - and (M3 step 9) a TLS 1.2 ServerHello's column
+; (HTTPASM_TLS_IN_SH12: what TLS 1.2's documents let a server answer with; TLS 1.3's own there,
+; key_share and the rest, illegal_parameter); pre_shared_key last in a ClientHello (4.3.11:
 ; illegal_parameter). Types the table does not know are counted and passed over: a ClientHello
 ; may carry anything (GREASE among them), and whether an answer may is the engine's to judge
 ; (an extension it did not offer: unsupported_extension).
@@ -46,26 +48,29 @@ T_CT equ HTTPASM_TLS_IN_CT
 T_CR equ HTTPASM_TLS_IN_CR
 T_NST equ HTTPASM_TLS_IN_NST
 T_HRR equ HTTPASM_TLS_IN_HRR
+T_SH12 equ HTTPASM_TLS_IN_SH12              ; (M3 step 9) a TLS 1.2 ServerHello: what TLS 1.2's
+                                            ; documents let a server answer (RFC 6066, 5246, 7301,
+                                            ; 6962, 7627, 8449, 5077, 5746, 7366, 5764, 6520, 7250)
 et_allowed:
-    db T_CH|T_EE|T_CR        ; 0 server_name
-    db T_CH|T_EE             ; 1 max_fragment_length
-    db T_CH|T_CR|T_CT        ; 2 status_request
+    db T_CH|T_EE|T_CR|T_SH12 ; 0 server_name
+    db T_CH|T_EE|T_SH12      ; 1 max_fragment_length
+    db T_CH|T_CR|T_CT|T_SH12 ; 2 status_request
     db T_CH|T_EE             ; 3 supported_groups
-    db T_CH                  ; 4 ec_point_formats (TLS 1.2)
+    db T_CH|T_SH12           ; 4 ec_point_formats (TLS 1.2)
     db T_CH|T_CR             ; 5 signature_algorithms
-    db T_CH|T_EE             ; 6 use_srtp
-    db T_CH|T_EE             ; 7 heartbeat
-    db T_CH|T_EE             ; 8 application_layer_protocol_negotiation
-    db T_CH|T_CR|T_CT        ; 9 signed_certificate_timestamp
-    db T_CH|T_EE             ; 10 client_certificate_type
-    db T_CH|T_EE             ; 11 server_certificate_type
+    db T_CH|T_EE|T_SH12      ; 6 use_srtp
+    db T_CH|T_EE|T_SH12      ; 7 heartbeat
+    db T_CH|T_EE|T_SH12      ; 8 application_layer_protocol_negotiation
+    db T_CH|T_CR|T_CT|T_SH12 ; 9 signed_certificate_timestamp
+    db T_CH|T_EE|T_SH12      ; 10 client_certificate_type
+    db T_CH|T_EE|T_SH12      ; 11 server_certificate_type
     db T_CH                  ; 12 padding
-    db T_CH                  ; 13 encrypt_then_mac (TLS 1.2)
-    db T_CH                  ; 14 extended_master_secret (TLS 1.2)
+    db T_CH|T_SH12           ; 13 encrypt_then_mac (TLS 1.2)
+    db T_CH|T_SH12           ; 14 extended_master_secret (TLS 1.2)
     db T_CH|T_CR             ; 15 compress_certificate
-    db T_CH|T_EE             ; 16 record_size_limit
+    db T_CH|T_EE|T_SH12      ; 16 record_size_limit
     db T_CH|T_CR|T_CT        ; 17 delegated_credential
-    db T_CH                  ; 18 session_ticket (TLS 1.2)
+    db T_CH|T_SH12           ; 18 session_ticket (TLS 1.2)
     db T_CH|T_EE             ; 19 supported_ekt_ciphers
     db T_CH|T_SH             ; 20 pre_shared_key
     db T_CH|T_EE|T_NST       ; 21 early_data
@@ -84,7 +89,7 @@ et_allowed:
     db T_CH|T_EE             ; 34 ticket_request
     db T_CH                  ; 35 ech_outer_extensions
     db T_CH|T_HRR|T_EE       ; 36 encrypted_client_hello
-    db T_CH                  ; 37 renegotiation_info (TLS 1.2)
+    db T_CH|T_SH12           ; 37 renegotiation_info (TLS 1.2)
 
 section .text
 
@@ -326,8 +331,9 @@ xc_empty:
 ; TLS's, an SCT's insides CT's).
 align 16
 xc_sct:
-    cmp     ebp, HTTPASM_TLS_IN_CT
-    jne     xc_good                         ; (an ask: its presence alone)
+    test    ebp, HTTPASM_TLS_IN_CT | HTTPASM_TLS_IN_SH12
+    jz      xc_good                         ; (an ask: its presence alone; M3 step 9: a TLS 1.2
+                                            ; ServerHello's carries the list, as an entry's does)
     cmp     rdx, 3
     jb      xc_decode                       ; (no length, or no item after it)
     XC_U16  ecx, rsi
@@ -364,6 +370,9 @@ align 16
 xc_status:
     cmp     ebp, HTTPASM_TLS_IN_CR
     je      xc_empty
+    cmp     ebp, HTTPASM_TLS_IN_SH12
+    je      xc_empty                        ; (M3 step 9) a TLS 1.2 ServerHello's: empty (RFC 6066
+                                            ; 8: the status itself comes in CertificateStatus)
     test    rdx, rdx
     jz      xc_decode                       ; not even a status_type
     cmp     ebp, HTTPASM_TLS_IN_CT
@@ -499,11 +508,11 @@ xc_alpn:
     inc     r8d
     jmp     .name
 .counted:
-    cmp     ebp, HTTPASM_TLS_IN_EE
-    jne     xc_good
+    test    ebp, HTTPASM_TLS_IN_EE | HTTPASM_TLS_IN_SH12
+    jz      xc_good
     cmp     r8d, 1
-    jne     xc_decode                       ; the server's answer: exactly one
-    jmp     xc_good
+    jne     xc_decode                       ; the server's answer (EncryptedExtensions', or M3
+    jmp     xc_good                         ; step 9's TLS 1.2 ServerHello's): exactly one
 
 ; xc_compression (RFC 8879 3): CertificateCompressionAlgorithm algorithms<2..2^8-2>: pairs, one
 ; at least.

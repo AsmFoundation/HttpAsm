@@ -152,17 +152,26 @@ public sealed class TlsClientTests
     /// The ClientHello, read by the library's own reader and walked field by field: one plaintext
     /// handshake record of legacy_record_version 0x0301 (RFC 9846 5.1's SHOULD for an initial
     /// hello: old servers read it as the client's highest version); legacy_version 0x0303; the random and the 32-octet legacy_session_id
-    /// the first two draws (32 and 32 octets: the documented order); our suites in order;
-    /// compression null alone; supported_versions TLS 1.3 alone; supported_groups our list (the
+    /// the first two draws (32 and 32 octets: the documented order); our suites in order, then (M3
+    /// step 9: TLS 1.2 offered beside 1.3) each one's two TLS 1.2 twins of the same AEAD and PRF
+    /// hash, ECDHE_RSA's before ECDHE_ECDSA's - TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 the first
+    /// TLS 1.2 proposal (RFC 9325 4.2.1) and every one an ECDHE AEAD suite (RFC 9325 4.2's
+    /// recommended four and RFC 7905's two; no RC4, CBC, static RSA or anything under 128 bits);
+    /// compression null alone; supported_versions TLS 1.3 then 1.2 (nothing older: RFC 8996);
+    /// supported_groups our list (the
     /// ECDHE, hybrid and FFDHE groups in one extension, in the library's order of preference: RFC
     /// 7919 3, 6.1);
     /// key_share one entry per configured share in the list's order, each its group's length,
     /// its private parts drawn after the session id (ML-KEM's 64-octet seed then X25519's 32 for
-    /// X25519MLKEM768; 32 for x25519); signature_algorithms the 11 schemes; post_handshake_auth
-    /// only when configured; psk_key_exchange_modes always, psk_dhe_ke alone (4e: a server sends
-    /// tickets only to a client that lists a mode, and the engine resumes in that one). The
-    /// record_size_limit, server_name and ALPN extensions are absent (M2 step 4f). The connection
-    /// is before its ServerHello (progress 0).
+    /// X25519MLKEM768; 32 for x25519); signature_algorithms the 11 schemes, then TLS 1.2's
+    /// rsa_pkcs1_sha256/384/512 (SHA-256 among them, no MD5 or SHA-1: RFC 9155 2); after
+    /// record_size_limit, TLS 1.2's own extensions - ec_point_formats listing uncompressed alone
+    /// (RFC 8422 5.1.2's octets, RFC 9325 4.2.1), extended_master_secret (RFC 7627 5.2: every
+    /// hello), an empty renegotiation_info (RFC 5746 3.4, RFC 9325 3.5), an empty session_ticket
+    /// asking for a ticket (RFC 5077 3.2); post_handshake_auth only when configured;
+    /// psk_key_exchange_modes always, psk_dhe_ke alone (4e: a server sends tickets only to a
+    /// client that lists a mode, and the engine resumes in that one). The server_name and ALPN
+    /// extensions are absent (M2 step 4f). The connection is before its ServerHello (progress 0).
     /// </summary>
     /// <param name="postAuth">Whether post_handshake_auth is configured.</param>
     [Theory]
@@ -173,6 +182,9 @@ public sealed class TlsClientTests
         "RFC7919-3-p2#2", "RFC7919-6.1-p1", "RFC9846-4.2.2-7.6.1#2", "RFC9846-4.2.2-7.6.1#4", "RFC9846-4.3.1-2#2",
         "RFC9846-4.3.3-1#2", "RFC9846-4.3.3-2#2", "RFC9846-4.3.8-8#3", "RFC9846-4.3.8-10#1", "RFC9846-9.2-3", "RFC9846-9.2-4.1.1",
         "RFC9846-9.2-4.2.1", "RFC9846-9.2-4.3.1", "RFC9846-9.2-4.4.1", "RFC9846-5.1-9#1", "RFC9846-5.1-8.4.1#2")]
+    [Requirement("RFC7627-5.2-p2", "RFC5746-3.4-p2#1", "RFC8422-4-p2#1", "RFC8422-5.1-p12#1", "RFC8422-5.1.2-p5",
+        "RFC9325-4.2.1-3#3", "RFC9325-3.5-4#1", "RFC9325-4.2.1-1#1", "RFC9325-4.5-6#4", "RFC9155-2-1#1", "RFC9155-2-1#2",
+        "RFC8996-4-3#1", "RFC8996-5-2#1", "RFC5288-4-p1#2", "RFC5246-7.4.1.4.1-p17")]
     public unsafe void SendsItsClientHello(bool postAuth)
     {
         Platform.RequireLinuxX64();
@@ -195,14 +207,24 @@ public sealed class TlsClientTests
 
         Assert.Equal(0x0303, hello.LegacyVersion);
         Assert.Equal(32, hello.SessionIdLength);
-        Assert.Equal(6u, hello.CipherSuitesLength);
+        // the three TLS 1.3 suites, then each one's TLS 1.2 twins (M3 step 9), ECDHE_RSA's first
+        Assert.Equal(18u, hello.CipherSuitesLength);
+        int suitesAt = 4 + 2 + 32 + 1 + 32;
+        Assert.Equal([0x1301, 0x1302, 0x1303, 0xC02F, 0xC02B, 0xC030, 0xC02C, 0xCCA8, 0xCCA9],
+            Enumerable.Range(0, 9).Select(i => BinaryPrimitives.ReadUInt16BigEndian(message.AsSpan(suitesAt + 2 + 2 * i))).ToArray());
         var extensions = Extensions(message);
         // (4f: record_size_limit after signature_algorithms, 2^14 + 1; no server_name without the
-        // options' name, no ALPN without the configuration's list)
-        Assert.Equal([43, 10, 51, 13, 28, .. (postAuth ? new ushort[] { 49 } : []), 45], extensions.Select(e => e.Type).ToArray());
+        // options' name, no ALPN without the configuration's list; M3 step 9: TLS 1.2's
+        // ec_point_formats, extended_master_secret, renegotiation_info and session_ticket after it)
+        Assert.Equal([43, 10, 51, 13, 28, 11, 23, 0xFF01, 35, .. (postAuth ? new ushort[] { 49 } : []), 45],
+            extensions.Select(e => e.Type).ToArray());
         Assert.Equal([0x40, 0x01], extensions[4].Data);
+        Assert.Equal([1, 0], extensions[5].Data);                       // uncompressed alone
+        Assert.Empty(extensions[6].Data);
+        Assert.Equal([0], extensions[7].Data);                          // renegotiated_connection empty
+        Assert.Empty(extensions[8].Data);                               // asking for a ticket
         Assert.Equal([1, 1], extensions[^1].Data);
-        Assert.Equal([2, 0x03, 0x04], extensions[0].Data);
+        Assert.Equal([4, 0x03, 0x04, 0x03, 0x03], extensions[0].Data);
         byte[] groups = [.. extensions[1].Data.Skip(2)];
         Assert.Equal(LibraryGroups, Enumerable.Range(0, groups.Length / 2).Select(i => BinaryPrimitives.ReadUInt16BigEndian(groups.AsSpan(2 * i))).ToArray());
         // key_share: X25519MLKEM768 (ek 1184 + X25519 32) then x25519 (32)
@@ -214,11 +236,40 @@ public sealed class TlsClientTests
         Assert.Equal(32, BinaryPrimitives.ReadUInt16BigEndian(shares.AsSpan(8 + 1216)));
         Assert.Equal(2 + 4 + 1216 + 4 + 32, shares.Length);
         byte[] schemes = [.. extensions[3].Data.Skip(2)];
-        Assert.Equal(OfferedSchemes, Enumerable.Range(0, schemes.Length / 2).Select(i => BinaryPrimitives.ReadUInt16BigEndian(schemes.AsSpan(2 * i))).ToArray());
+        Assert.Equal([.. OfferedSchemes, 0x0401, 0x0501, 0x0601],
+            Enumerable.Range(0, schemes.Length / 2).Select(i => BinaryPrimitives.ReadUInt16BigEndian(schemes.AsSpan(2 * i))).ToArray());
         if (postAuth)
         {
-            Assert.Empty(extensions[5].Data);
+            Assert.Empty(extensions[9].Data);
         }
+    }
+
+    /// <summary>
+    /// (M3 step 9) A configuration of HTTPASM_TLS_TLS13_ONLY speaks TLS 1.3 alone: its hello is M2's - the three
+    /// suites without TLS 1.2 twins, supported_versions TLS 1.3 alone, the 11 schemes without TLS 1.2's PKCS#1 v1.5
+    /// ones, none of TLS 1.2's extensions (ec_point_formats, extended_master_secret, renegotiation_info,
+    /// session_ticket: RFC 8422 4's MUST NOT without an ECC suite offered).
+    /// </summary>
+    [Fact]
+    [Requirement("RFC8422-4-p3")]
+    public unsafe void SpeaksTls13AloneWhenConfiguredSo()
+    {
+        Platform.RequireLinuxX64();
+        using var client = new TlsClientHarness(flags: TlsEngine.Tls13Only);
+        Assert.Equal(0, client.InitAnswer);
+        byte[] message = client.TakeOutput()[5..];
+        TlsHello hello;
+        fixed (byte* m = message)
+        {
+            Assert.Equal(0, Native.Tls13HelloRead(&hello, 1, m + 4, (nuint)(message.Length - 4)));
+        }
+
+        Assert.Equal(6u, hello.CipherSuitesLength);
+        var extensions = Extensions(message);
+        Assert.Equal([43, 10, 51, 13, 28, 45], extensions.Select(e => e.Type).ToArray());
+        Assert.Equal([2, 0x03, 0x04], extensions[0].Data);
+        byte[] schemes = [.. extensions[3].Data.Skip(2)];
+        Assert.Equal(OfferedSchemes, Enumerable.Range(0, schemes.Length / 2).Select(i => BinaryPrimitives.ReadUInt16BigEndian(schemes.AsSpan(2 * i))).ToArray());
     }
 
     /// <summary>A ClientHello's extensions, in their order.</summary>

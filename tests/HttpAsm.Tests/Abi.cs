@@ -2716,8 +2716,46 @@ internal unsafe struct TlsEvent
 /// KeyUpdate epoch, octet 3,856; 6f: the validation room's pointer, 3,864, and its verdict, 3,872).</summary>
 internal unsafe struct TlsConnection
 {
-    /// <summary>The state (its secrets included: httpasm_tls13_wipe it).</summary>
-    public fixed ulong Opaque[485];
+    /// <summary>The state (its secrets included: httpasm_tls13_wipe it): 3,984 octets since M3 step 9.</summary>
+    public fixed ulong Opaque[498];
+}
+
+/// <summary>
+/// Offsets of the httpasm_tls13_connection fields the white-box tests of what the engine forgets read (RFC 9846 6;
+/// the TLS 1.2 key exchange's private parts). The C header keeps the connection opaque: httpasm_abi.inc's struc is the
+/// source, and a layout change there must move these too - a stale offset reads other octets, which those tests then
+/// judge wrongly (the connection's size, which <see cref="TlsConnection"/> pins, changes with most such edits).
+/// </summary>
+internal static class TlsConnectionLayout
+{
+    /// <summary>.secret: the handshake secret, then the master secret (48 octets; .client_handshake, .client_secret,
+    /// .server_secret, .exporter and .resumption follow it, 48 each).</summary>
+    public const int Secret = 344;
+
+    /// <summary>.client_handshake: a TLS 1.2 client keeps the server's ECDHE point here (its length octet first) from
+    /// the ServerKeyExchange to its ClientKeyExchange - public, not a secret.</summary>
+    public const int ClientHandshake = 392;
+
+    /// <summary>.peer: the peer-chain span's pointer, .peer_capacity's 8 octets after it.</summary>
+    public const int Peer = 2752;
+
+    /// <summary>.client_random (32 octets).</summary>
+    public const int ClientRandom = 3008;
+
+    /// <summary>.psk: a client's session PSK (48 octets) from client_init to the ServerHello's handling - a TLS 1.2
+    /// session's master secret moves to .secret when it resumes, and the field is wiped either way.</summary>
+    public const int Psk = 3040;
+
+    /// <summary>.server_random (32 octets; M3 step 9).</summary>
+    public const int ServerRandom = 3880;
+
+    /// <summary>.kex_private: a TLS 1.2 ECDHE share's private parts (72 octets, the connection's last) - a server's
+    /// from its ServerKeyExchange to the client's ClientKeyExchange, a client's while it makes its ClientKeyExchange;
+    /// zeros otherwise.</summary>
+    public const int KexPrivate = 3912;
+
+    /// <summary>.kex_private's octets.</summary>
+    public const int KexPrivateLength = 72;
 }
 
 /// <summary>The engine's constants (httpasm.h): NamedGroups, SignatureSchemes, their bits, the
@@ -2816,6 +2854,15 @@ internal static class TlsEngine
     /// CT policy is recorded (httpasm_tls13_peer_ct), not refused; needs ct_logs.</summary>
     public const uint CtSoft = 4096;
 
+    /// <summary>HTTPASM_TLS_TLS13_ONLY (M3 step 9): both configurations' flag - TLS 1.3 alone: a server answers a hello
+    /// that offers TLS 1.2 and not 1.3 protocol_version, a client offers 1.3 alone.</summary>
+    public const uint Tls13Only = 8192;
+
+    /// <summary>HTTPASM_TLS_TLS12_ONLY (M3 step 9): a server configuration's flag - TLS 1.2 alone: a hello offering 1.2
+    /// answered in 1.2 even beside 1.3 (no downgrade sentinel), one offering 1.3 alone protocol_version; refused beside
+    /// TLS13_ONLY, beside ECH keys, and on a client's configuration.</summary>
+    public const uint Tls12Only = 16384;
+
     /// <summary>HTTPASM_TLS_STAPLE_MAX (7c): a stapled OCSPResponse's octets at most (its status_request within a
     /// CertificateEntry's extensions&lt;0..2^16-1&gt;).</summary>
     public const int StapleMax = 65527;
@@ -2873,6 +2920,11 @@ internal static class TlsEngine
     /// compliant - here or behind the session or ticket resumed; a configuration with ct_logs resumes only so (a client's
     /// init answers -2 for a session without it; a server passes such a ticket over).</summary>
     public const byte TicketCt = 8;
+
+    /// <summary>HTTPASM_TLS_TICKET_TLS12 (M3 step 9): a TLS 1.2 session's state (RFC 5077's ticket) - its PSK the master
+    /// secret (48 octets), its suite TLS 1.2's. Resumed by TLS 1.2 alone: a TLS 1.3 server passes it over as a PSK, and a
+    /// TLS 1.2 one passes over a state without it.</summary>
+    public const byte TicketTls12 = 16;
 
     /// <summary>HTTPASM_TLS_CHAIN_DEFAULT (6f): a configuration's chain_max when 0.</summary>
     public const int ChainDefault = 16;
@@ -2938,6 +2990,17 @@ internal static class TlsEngine
     /// <summary>HTTPASM_TLS_EVENT_VERIFIED (6f): CONNECTED's and AUTHENTICATED's flag, the engine
     /// validated the peer's chain (here, or behind the session or ticket resumed).</summary>
     public const uint EventVerified = 16;
+
+    /// <summary>HTTPASM_TLS_EVENT_SESSION (M3 step 9): a TLS 1.2 client's CONNECTED flag - the server's
+    /// NewSessionTicket made a session, which httpasm_tls13_session_save's index 0 writes until the next receive
+    /// call (the event's length is then 1). TLS 1.3's tickets come as TICKET events instead.</summary>
+    public const uint EventSession = 32;
+
+    /// <summary>HTTPASM_TLS_EVENT_RENEGOTIATION (M3 step 9): NONE's flag - the record asked a connected TLS 1.2
+    /// connection to renegotiate (a server's ClientHello, a client's HelloRequest) and the engine refused it with its
+    /// warning no_renegotiation; the connection goes on unless the protocol over it makes that an error (HTTP/2: RFC
+    /// 9113 9.2.1's PROTOCOL_ERROR, which the server's driver raises).</summary>
+    public const uint EventRenegotiation = 64;
 
     /// <summary>HTTPASM_TLS_COMPRESSED_CERTIFICATE (RFC 8879 4): the handshake message a
     /// compressed Certificate travels in.</summary>

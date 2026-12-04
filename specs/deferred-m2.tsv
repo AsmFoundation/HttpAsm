@@ -21,10 +21,8 @@ RFC6066-5-*			option	client_certificate_url: not implemented (a server fetching 
 RFC6066-6-*			option	trusted_ca_keys: not implemented (TLS 1.3's certificate_authorities is the mechanism M3's certificate selection may use); never offered, ignored when received
 RFC6066-7-*			option	truncated_hmac: TLS 1.3 protects records with AEADs only (RFC 9846 E.5 forbids it); never offered, ignored when received
 RFC6066-8-p10#*			option	a server staples the response its configuration holds, the same to every client that asks (fetched ahead, as OpenSSL's and Go's servers staple): the client's responder_id_list and request_extensions are read (their framing checked: decode_error) and not used - choosing a responder per client would be a query inside the handshake (TlsStaplingTests.AnswersAnOcspStatusRequestAlone)
-RFC6066-8-p11			M3	TLS 1.2's CertificateStatus message, announced by an empty status_request in the ServerHello, comes with M3 step 9 (TLS 1.2); TLS 1.3 carries the status in the leaf's CertificateEntry (RFC 9846 4.5.1.1), which TlsStaplingTests proves
 RFC6066-10.1-*			spec	the pkipath MIME registration describes a format for client_certificate_url, which this library does not implement
 RFC6066-11.3-*			option	client_certificate_url is not implemented
-RFC6066-1.1-p16			M3	resuming a TLS 1.2 session (by session ID) comes with M3; a TLS 1.3 resumption is a PSK handshake whose ServerHello carries what RFC 9846 4.1.3 lists
 RFC6066-3-p9#1			spec	addressed to specifications of new NameTypes
 RFC6066-3-p15#*			app	names negotiated at the application layer (an upgrade to TLS) are the application's
 RFC6066-9-p1			design	every TLS 1.3 hello is an extended hello: the alerts RFC 6066 adds are only ever sent to a peer that sent extensions
@@ -148,8 +146,6 @@ RFC7468-8-*			option	PKCS #7 ("PKCS7") is not read or written: chains are read a
 RFC7468-9-*			option	CMS ("CMS" blocks) is not read or written as PEM (M3's PKCS #12 reads the CMS structures inside .pfx files)
 RFC7468-12-p1			option	attribute certificates are not read
 # ---- RFC 9345 (delegated credentials, M2 step 4f3)
-RFC9345-4.1.1-4#3			M3	TLS 1.2 comes with M3: M2 negotiates TLS 1.3 alone, so no handshake below it carries the extension
-RFC9345-4.1.2-2#3			M3	TLS 1.2 comes with M3: M2 negotiates TLS 1.3 alone, so no handshake below it carries the extension
 RFC9345-4.1.1-5#4			option	the client ignores a credential on an entry past the leaf's (4.1.1-5#3, TlsDelegatedTests.RefusesServerCredentialsItMustNot) rather than aborting
 RFC9345-4.1.2-3#4			option	the server ignores a credential on an entry past the leaf's (4.1.2-3#3, TlsDelegatedTests.RefusesClientCredentialsItMustNot) rather than aborting
 RFC9345-7.1-2			app	the credential key's storage and its protection (file system controls, hardware modules) are the caller's: a configuration only points at the key its caller loaded
@@ -178,19 +174,16 @@ RFC9180-9.7.1-3#*			app	detecting lost messages and discarding the context are t
 # ---- RFC 9849 (Encrypted Client Hello, M2 step 4f5): a shared-mode server and a client; configurations are their operator's
 RFC9849-4.1-2#*			app	config_ids are the operator's (httpasm_tls_ech_config_make takes one); a server holding keys that share one tries each (TlsEchServerTests)
 RFC9849-4.2-3			spec	addressed to specifications of future ECHConfig information
-RFC9849-6.1-3.2.1			M3	TLS 1.2 and its sessions come with M3: M2's client offers TLS 1.3 alone, so no TLS 1.2 session exists to offer
 RFC9849-6.1.1-4#1			option	configuration identifiers are never ignored (10.4-2, TlsEchClientTests.IsAcceptedUnderEverySuite): config_id is the chosen config's, never random
 RFC9849-6.1.3-2			app	application profiles are the caller's (its ALPN list is the one the inner hello carries); the library pads EncodedClientHelloInner as 6.1.3 recommends (6.1.3-3, 6.1.3-5: the name to maximum_name_length, the whole to a multiple of 32)
-RFC9849-6.1.6-2#3			M3	TLS 1.2 comes with M3 (and False Start, RFC 7918, is not implemented): M2 negotiates TLS 1.3 alone
 RFC9849-6.1.6-7			app	whether a connection was made from retry configs is the caller's to know: the library hands the retry configs over (httpasm_tls13_ech) and the caller decides what a second round means
-RFC9849-6.1.7-4#2			design	the client fails the connection with ech_required once the server's Finished verifies (6.1.6), so no NewSessionTicket - which only follows the client's Finished (RFC 9846 4.6.1) - is ever read; session IDs are TLS 1.2's (M3)
+RFC9849-6.1.7-4#2			design	the client fails the connection with ech_required once the server's Finished verifies (6.1.6), so no NewSessionTicket - which only follows the client's Finished (RFC 9846 4.6.1) - is ever read; session IDs are TLS 1.2's, and a client offering ECH offers TLS 1.3 alone (M3 step 9: Tls12ClientRulesTests.SpeaksTls13AloneOfferingEch)
 RFC9849-6.1.8-*			app	what a client persists from a rejection, and for which connections, is the caller's: the library keeps nothing across connections but what the caller hands it
 RFC9849-6.2.1-2.2.1#2			option	each GREASE hello draws its AEAD afresh (TlsEchClientTests.GreasesEveryAead): the selection is held only within its connection (a second hello repeats the first's), never across connections
 RFC9849-6.2.2-2#*			app	the ECHConfigs a server publishes are its operator's (httpasm_tls_ech_config_make takes any extensions); extraneous GREASE configs are the operator's to publish
 RFC9849-7-4#*			option	split mode is not implemented: the server is shared mode, client-facing and backend in one engine (an inner hello off the network is illegal_parameter: 7-5, TlsEchServerTests)
 RFC9849-7.1-4#1			option	trial decryption (7.1's second method) is not implemented: config_ids are matched, the first method, which implementations MUST use unless configured otherwise
 RFC9849-7.1-14.2.1#2			app	the retry ECHConfigList is the operator's (ech_retry): the server sends it as given, configs of several versions included
-RFC9849-7.2-5			M3	TLS 1.2 comes with M3: an inner hello offering TLS 1.2 or older is refused (7.1's rules, TlsEchServerTests), so the server confirms in TLS 1.3 alone
 RFC9849-8.1-1#2			app	which keys a server holds (up to 16, each config with its private key) and for how long is its operator's
 RFC9849-8.1.1-3#*			app	retrying is the caller's: the library never falls back to a cleartext hello by itself (a rejection or a failure is reported, and the caller's configuration decides the next connection)
 RFC9849-8.1.1-4			app	certificates for the public name are the operator's to provision
@@ -219,37 +212,24 @@ RFC7919-A-p6			spec	addressed to specifications of new FFDHE groups
 RFC9846-1-6			spec	addressed to application protocols' specifications (HTTP's are RFC 9110 and RFC 9113, M1's)
 RFC9846-1.2-2.5.1			spec	an entry of the changes since RFC 8446: the requirement itself is 5.5's, proven there
 RFC9846-2.2-6			option	externally established PSKs are not implemented: the engines take resumption PSKs alone (tickets, 4e)
-RFC9846-4.2.2-4#*			M3	TLS 1.2 comes with M3, which renegotiates nothing (renegotiation_info without renegotiation)
-RFC9846-4.2.2-7.6.1#1			M3	a pre-TLS 1.3 session ID comes with M3's TLS 1.2
+RFC9846-4.2.2-7.6.1#1			design	(M3 step 9) the engine resumes TLS 1.2 by RFC 5077 tickets alone: no session ID a TLS 1.2 server set is ever kept, so there is none to put here; a hello offering a TLS 1.2 session carries the random session id RFC 5077 3.4 has a ticket's client send (Tls12ClientTests.ResumesItsSession)
 RFC9846-4.2.2-7.6.1#5			option	the client always uses middlebox compatibility mode (E.4): its legacy_session_id is 32 drawn octets (4.2.2-7.6.1#2, TlsClientTests.SendsItsClientHello), never empty
-RFC9846-4.2.2-7.10.1#3			M3	a TLS 1.2 ClientHello's compression methods come with M3
-RFC9846-4.2.2-8#*			M3	a hello negotiating a version before TLS 1.3 comes with M3
 RFC9846-4.2.2-9			option	the client goes on without what a server does not supply (ALPN, record_size_limit, ticket_request's answer): its caller reads what was negotiated
-RFC9846-4.2.3-4.4.1#1			M3	the downgrade sentinel is written when TLS 1.2 is negotiated, M3's
-RFC9846-4.2.3-8			M3	the downgrade sentinel is written when TLS 1.2 is negotiated, M3's
-RFC9846-4.2.3-9			M3	the downgrade sentinel is written when TLS 1.2 is negotiated, M3's
-RFC9846-4.2.3-11			M3	the downgrade sentinel is written when TLS 1.2 is negotiated, M3's
-RFC9846-4.2.3-13#*			M3	checking the downgrade sentinel comes with M3's TLS 1.2: M2's client refuses a ServerHello of TLS 1.2 or older outright (protocol_version: TlsClientRulesTests.RefusesWhatAServerMayNotSend), so no downgrade completes
-RFC9846-4.2.3-15			M3	renegotiation is TLS 1.2's (M3), which renegotiates nothing
+RFC9846-4.2.3-11			design	the engine never negotiates TLS 1.1 or below (RFC 8996: protocol_version), so no ServerHello of its carries the TLS 1.1 sentinel; its TLS 1.2 ServerHellos carry DOWNGRD\x01 (Tls12ServerTests.ShakesHandsInEverySuiteOfEveryKey)
+RFC9846-4.2.3-13#2			design	(M3 step 9) a ServerHello of TLS 1.1 or below is refused protocol_version before its random matters (RFC 8996: Tls12ClientRulesTests.RefusesWhatAServerMayNotSend, server_version 0x0302 and older); both sentinels are checked on every TLS 1.2 ServerHello (13#1, #3)
+RFC9846-4.2.3-15			design	(M3 step 9) the engine never renegotiates - a HelloRequest after the handshake is answered no_renegotiation (Tls12ClientTests.IgnoresOrRefusesHelloRequests), a renegotiation's ClientHello refused - so no renegotiation's ServerHello exists
 RFC9846-4.3-6#1			design	every extension_data the engines write is its structure exactly; the tests' own readers (TlsTestClient, TlsTestServer, EchReference) and OpenSSL, Go and .NET read each one whole
-RFC9846-4.3.1-3#1			M3	TLS 1.2 is negotiated by M3: without supported_versions M2's server answers protocol_version (TlsServerRulesTests.RefusesTheHellosItMust)
-RFC9846-4.3.1-4#5			M3	TLS 1.2 support is M3's
-RFC9846-4.3.1-5#1			M3	a ServerHello of TLS 1.2 is M3's
-RFC9846-4.3.1-5#2			M3	a ServerHello of TLS 1.2 is M3's
 RFC9846-4.3.2-4#1			option	the server sends no cookie: it keeps its state across a HelloRetryRequest
 RFC9846-4.3.2-4#3			design	a cookie lives in its connection's state alone (TlsClientRulesTests.RetriesWithACookie); a session (httpasm_tls13_session_save, what crosses connections) holds none
 RFC9846-4.3.2-5			option	the server keeps its state across a HelloRetryRequest (no stateless mode); the change_cipher_spec records there are dropped all the same (E.4: TlsServerTests.ReproducesRfc8448sCompatibilityMode)
-RFC9846-4.3.3-2#1			M3	signature_algorithms_cert in TLS 1.2 comes with M3
+RFC9846-4.3.3-2#1			M3	signature_algorithms_cert's use, in TLS 1.2 as in 1.3, is choosing among chains: the engines hold one chain a configuration (no selection), as RFC9846-9.2-1's row says; neither version's hello of ours sends it (4.3.3-2#2)
 RFC9846-4.3.3-7.2.1			option	the RSASSA-PKCS1-v1_5 schemes are not listed in signature_algorithms (the 11 schemes: TlsClientTests.SendsItsClientHello); certificate signatures' are M3's validation
 RFC9846-4.3.3-7.12.1#1			option	the SHA-1 schemes are never listed
 RFC9846-4.3.3-7.12.1#3			option	the SHA-1 schemes are never listed
 RFC9846-4.3.3-7.12.1#4			app	the chain a server sends is its operator's configuration; choosing among chains (and avoiding SHA-1 signed ones) comes with M3's certificate selection
 RFC9846-4.3.3-8			M3	the certification path's signatures are M3's validation
-RFC9846-4.3.3-9			M3	TLS 1.2 is M3's
-RFC9846-4.3.3-10.1.1			M3	TLS 1.2 ClientHellos are M3's
+RFC9846-4.3.3-10.1.1			design	RFC 9155 2-1#1 has TLS 1.2 clients include signature_algorithms (no SHA-1 default remains): a TLS 1.2 hello without it is refused handshake_failure (Tls12ServerRulesTests.RefusesTheHellosItMust)
 RFC9846-4.3.3-10.2.1#*			design	the engines' schemes are TLS 1.3's 11 (and RFC 9963's legacy ones): no MD5, SHA-224 or DSA scheme exists to offer or negotiate (id-sha224 in PSS parameters is refused: KeyTests)
-RFC9846-4.3.3-10.3.1			M3	TLS 1.2 is M3's
-RFC9846-4.3.3-10.4.1			M3	TLS 1.2 is M3's
 RFC9846-4.3.4-*			M3	certificate_authorities guides certificate selection and comes with M3's trust store
 RFC9846-4.3.5-1			option	the server sends no oid_filters
 RFC9846-4.3.5-3.2.1#5			option	the server sends no oid_filters
@@ -307,12 +287,11 @@ RFC9846-7.5-5#*			spec	addressed to specifications of exporter uses
 RFC9846-9.1-2.2.1#1			M3	rsa_pss_rsae_sha256 and ecdsa_secp256r1_sha256 sign and verify CertificateVerify (TlsClientTests.VerifiesEveryKindOfServerKey, AuthenticatesWithEveryKindOfKey); rsa_pkcs1_sha256 is for certificate signatures, which M3's validation verifies
 RFC9846-9.2-1			M3	signature_algorithms_cert's use (choosing a chain) comes with M3's certificate selection; the other mandatory extensions are implemented and proven under their sections
 RFC9846-9.3-1			spec	an introduction to 9.3's invariants, each proven or deferred as its own row
-RFC9846-9.3-2			M3	older parameters (TLS 1.2) are M3's
 RFC9846-9.3-3			spec	an introduction to 9.3's rules for extensible fields, each its own row
 RFC9846-9.3-4.3.1#*			M6	a terminating middlebox (a TLS proxy) is a role M6 decides
 RFC9846-9.3-4.4.1#*			M6	a forwarding middlebox is a role M6 decides
 RFC9846-9.3-4.4.2			M6	a forwarding middlebox is a role M6 decides
-RFC9846-B-1			design	the engines send no TLS 1.2 or older message
+RFC9846-B-1			design	a TLS 1.3 connection sends none of the legacy messages and code points; TLS 1.2's own (HelloRequest's answer, ServerKeyExchange, ServerHelloDone, ClientKeyExchange, ChangeCipherSpec as a message) go only on a TLS 1.2 connection (M3 step 9), as that version's
 RFC9846-B.3.1.4-2			design	the engines offer and negotiate only TLS 1.3's code points (the 11 schemes, the groups, the suites)
 RFC9846-C.1-1			app	the random source is the caller's (httpasm_tls_random is the library's: getrandom)
 RFC9846-C.2-1			app	key sizes are the caller's keys' (the library refuses RSA under 1024 bits and past 8192: RsaTests.RefusesKeysOutsideItsLimits)
@@ -323,20 +302,13 @@ RFC9846-C.5-3			app	an application using TLS without certificate authentication 
 RFC9846-E-3#1			design	the engines ignore a TLSPlaintext's legacy_record_version
 RFC9846-E-3#2			design	a TLSCiphertext's legacy_record_version is authenticated as the additional data (a changed one fails the tag: TlsRecordTests) and not checked otherwise
 RFC9846-E-3#3			option	a TLSCiphertext's legacy_record_version is not checked beyond the tag (E-3#1: record versions are ignored)
-RFC9846-E-3#4			M3	TLS 1.0 to 1.2 record versions are M3's
 RFC9846-E-4			M3	certification path validation is M3's
-RFC9846-E-5			M3	an implementation with TLS 1.2 beside 1.3 is M3's (whose TLS 1.2 requires extended master secret)
-RFC9846-E.1-1			M3	a ticket's version matters once TLS 1.2 exists (M3); M2's sessions are all TLS 1.3
-RFC9846-E.1-2			M3	knowing whether a server supports TLS 1.3 matters once the client speaks TLS 1.2 (M3); M2's client speaks TLS 1.3 alone
+RFC9846-E-5			design	every TLS 1.2 connection here uses the extended master secret (required both ways: Tls12ServerRulesTests.RefusesTheHellosItMust), as every TLS 1.3 one hashes its transcript - no connection without it exists for an API to tell apart
 RFC9846-E.1-4			app	retrying with older versions would be the caller's; the library never falls back by itself
-RFC9846-E.2-*			M3	negotiating TLS 1.2 with a TLS 1.2 client is M3's; M2's server refuses a hello without TLS 1.3 (protocol_version)
-RFC9846-E.3-2#1			M3	a ServerHello of TLS 1.2 is refused outright by M2's client (protocol_version), 0-RTT or not; TLS 1.2 is M3's
-RFC9846-E.3-2#2			M3	TLS 1.2 is M3's
+RFC9846-E.3-2#2			app	the engine keeps nothing between connections: a connection failed for 0-RTT and TLS 1.2 (Tls12ClientRulesTests.FailsTls12AfterOffering0Rtt) is the caller's to retry, and nothing in the engine turns TLS 1.3 off for the retry
 RFC9846-E.3-3			app	a multi-server deployment's rollout is its operator's
-RFC9846-E.5-1			M3	M3's TLS 1.2 is ECDHE with AEADs alone
 RFC9846-E.5-2			design	no RC4 cipher suite exists in the engines
 RFC9846-E.5-3			design	the engines' ciphers are AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305 (128 bits and more)
-RFC9846-E.5-4			design	the engines negotiate TLS 1.3 alone (M3 adds TLS 1.2, never older)
 RFC9846-E.5-5#*			design	no SSL 2.0 CLIENT-HELLO is sent or taken (a record of type 0x80 is refused at its first octet: TlsServerRulesTests.RefusesTheRecordsItMust)
 RFC9846-E.5-6#*			design	the hellos carry 0x0303 (TlsClientTests.SendsItsClientHello, TlsServerTests.ReproducesRfc8448sSimpleHandshake) and others are refused (4.2.2, 4.2.3: TlsServerRulesTests.RefusesTheHellosItMust, TlsClientRulesTests.RefusesWhatAServerMayNotSend)
 RFC9846-E.5-7#1			design	the engines' records carry 0x0301 (the initial ClientHello) or 0x0303

@@ -39,8 +39,10 @@ default rel
 
 extern ha_tls_draw
 extern ha_tls_transcript_hash
+extern ha_tls_transcript_digest             ; (M3 step 9: a TLS 1.2 CertificateVerify's content)
 extern httpasm_sha512
 extern httpasm_rsa_sign_pss
+extern httpasm_rsa_sign_pkcs1               ; (M3 step 9: TLS 1.2's rsa_pkcs1_* signatures)
 extern httpasm_p256_sign
 extern httpasm_p384_sign
 extern httpasm_p521_sign
@@ -149,10 +151,45 @@ ha_tls_request_legacy:
     db 0x08, 0x04, 0x08, 0x05, 0x08, 0x06, 0x08, 0x09, 0x08, 0x0A, 0x08, 0x0B
     db 0x04, 0x20, 0x05, 0x20, 0x06, 0x20
 .end:
+; (M3 step 9) TLS 1.2's CertificateRequest (RFC 5246 7.4.4), whole, which tls/server12.asm puts in
+; its flight when the configuration asks for the client's certificate:
+;   certificate_types       rsa_sign (1) and ecdsa_sign (64): the key kinds whose schemes follow
+;                           (RFC 8422 5.5's ecdsa_sign also names EdDSA keys - none of whose
+;                           schemes is listed, below)
+;   supported_signature_algorithms  the TLS 1.2 SignatureAndHashAlgorithms ha_tls_verify takes in a
+;                           client's CertificateVerify, ECDSA first (smaller, faster to verify),
+;                           RSASSA-PKCS1-v1_5 last (a client that makes PSS should pick that):
+;                           ECDSA-SHA256 and -SHA384 (0x0403, 0x0503: TLS 1.2 binds no curve to
+;                           them), rsa_pss_rsae_sha256/384, rsa_pss_pss_sha256/384,
+;                           rsa_pkcs1_sha256/384. Only SHA-256 and SHA-384: the CertificateVerify
+;                           signs every handshake message so far (7.4.8), which the engine keeps
+;                           as running hashes - .transcript and .auth_base, those two
+;                           (T2_TWO_HASHES) - not as octets; so no SHA-512 scheme, and no EdDSA
+;                           (pure EdDSA signs the messages themselves, not a digest of them); and
+;                           no SHA-1 or MD5 (RFC 9155)
+;   certificate_authorities none (5246 7.4.4: the client may then send any certificate of the
+;                           types; a trust store judges it after)
+; The client's scheme must be one of these: ha_tls_verify reads the list here, so the request and
+; the check cannot disagree.
+global ha_tls12_request:data hidden (ha_tls12_request.end - ha_tls12_request)
+ha_tls12_request:
+    db HTTPASM_TLS_CERTIFICATE_REQUEST, 0, 0, TE12_REQUEST_LENGTH - 4
+    db 2, 1, 64                             ; certificate_types: rsa_sign, ecdsa_sign
+    db 0, TE12_REQUEST_SCHEMES * 2          ; supported_signature_algorithms: 8
+.schemes:
+    db 0x04, 0x03, 0x05, 0x03               ; ecdsa_sha256, ecdsa_sha384
+    db 0x08, 0x04, 0x08, 0x05               ; rsa_pss_rsae_sha256, _sha384
+    db 0x08, 0x09, 0x08, 0x0A               ; rsa_pss_pss_sha256, _sha384
+    db 0x04, 0x01, 0x05, 0x01               ; rsa_pkcs1_sha256, _sha384
+.schemes_end:
+    db 0, 0                                 ; certificate_authorities: none
+.end:
 ; static checks (a TIMES of -1 stops the assembly; of 0 emits nothing): the messages are the
 ; TE_REQUEST_LENGTH and TE_REQUEST_LEGACY_LENGTH octets tls/server.asm puts, the legacy one
 ; the other's 11 schemes and 3 more, and both frames below stay under a page's probe distance,
 ; so one subtraction takes them (HA_STACK_DOWN's rule: 4032)
+    times -((ha_tls12_request.end - ha_tls12_request) != TE12_REQUEST_LENGTH) db 0
+    times -((ha_tls12_request.schemes_end - ha_tls12_request.schemes) != TE12_REQUEST_SCHEMES * 2) db 0
     times -((ha_tls_request.end - ha_tls_request) != TE_REQUEST_LENGTH) db 0
     times -((ha_tls_request.schemes - ha_tls_request) != TE_REQUEST_SCHEMES) db 0   ; (4f3's reader)
     times -((ha_tls_request_legacy.end - ha_tls_request_legacy) != TE_REQUEST_LEGACY_LENGTH) db 0
@@ -239,6 +276,10 @@ ha_tls_sign:
 ;                                     length drawn, ECDSA, the raw r || s re-encoded as DER's
 ;                                     ECDSA-Sig-Value (r and s declassified: the signature)
 ;     ed25519, ed448                  pure EdDSA over the parts (Ed448's context empty)
+;   (M3 step 9) A scheme with HA_TLS12 set takes TLS 1.2's meaning (engine.inc): ECDSA's hash
+;   the code's high octet's and its curve the key's (the hedge and r and s the curve's scalar's
+;   octets), rsa_pkcs1_sha256/384/512 RSASSA-PKCS1-v1_5 (an rsaEncryption key's: RFC 4055 keeps
+;   a PSS key to PSS); and a job of no parts signs the digest its parts' pointer holds.
 ;   A scheme the key does not make is the caller's to have refused (ha_tls_key_schemes): an
 ;   unknown one answers internal_error. The key is secret (the signers are constant time in it);
 ;   the draws are, until the signature publishes what they made. The frame's copies (digest,
@@ -259,6 +300,9 @@ ha_tls_sign_parts:
     mov     r12, [rbx + SJ_OUT]
     mov     r13, [rbx + SJ_KEY]
     mov     eax, [rbx + SJ_SCHEME]
+    test    eax, HA_TLS12
+    jnz     .tls12                          ; (M3 step 9) TLS 1.2's meaning of the code
+.dispatch:
     cmp     eax, HTTPASM_TLS_SCHEME_ED25519
     je      .ed25519
     cmp     eax, HTTPASM_TLS_SCHEME_ED448
@@ -289,6 +333,83 @@ ha_tls_sign_parts:
     cmp     eax, HTTPASM_TLS_SCHEME_RSA_PSS_PSS_SHA512
     je      .pss
     jmp     .internal                       ; (never: the scheme came from the key's own)
+
+.tls12:
+    ; (M3 step 9, RFC 5246 7.4.1.4.1) a SignatureAndHashAlgorithm: its low octet the signature (3
+    ; ECDSA, 1 RSASSA-PKCS1-v1_5), its high octet the hash (4 SHA-256, 5 SHA-384, 6 SHA-512);
+    ; RSASSA-PSS and EdDSA are TLS 1.3's codes with TLS 1.3's work (RFC 9846 4.2.3), so any other
+    ; low octet goes to the dispatch above
+    and     eax, 0xFFFF
+    movzx   ecx, al
+    cmp     ecx, 3
+    je      .tls12_hash
+    cmp     ecx, 1
+    jne     .dispatch
+.tls12_hash:
+    movzx   edx, ah
+    sub     edx, 4
+    cmp     edx, 2
+    ja      .internal                       ; (never: the caller chose one of the key's schemes)
+    lea     ebp, [rdx + HTTPASM_HASH_SHA256] ; SHA-256, -384, -512 (consecutive codes)
+    shl     edx, 4
+    lea     r14d, [rdx + 32]                ; the digest's octets: 32, 48, 64
+    lea     rdx, [rsp + SG_DIGEST]
+    call    .digest
+    mov     eax, [r13 + httpasm_private_key.kind]
+    cmp     byte [rbx + SJ_SCHEME], 1
+    je      .tls12_pkcs1
+    ; ECDSA: the curve the key's, its scalar's octets the hedge's and r's and s's; the digest
+    ; whatever its length (httpasm_p*_sign take its leftmost bits: FIPS 186-5 6.4.1)
+    mov     r15d, 32
+    cmp     eax, HTTPASM_KEY_P256
+    je      .tls12_curve
+    mov     r15d, 48
+    cmp     eax, HTTPASM_KEY_P384
+    je      .tls12_curve
+    mov     r15d, 66
+    cmp     eax, HTTPASM_KEY_P521
+    jne     .internal                       ; (never: an ECDSA scheme is an EC key's alone)
+.tls12_curve:
+    lea     rdi, [rsp + SG_RANDOM]
+    mov     esi, r15d
+    call    .draw
+    test    eax, eax
+    jnz     .answer
+    lea     rdi, [rsp + SG_RAW]             ; sign(raw, scalar, digest, its octets, hedge)
+    lea     rsi, [r13 + httpasm_private_key.secret]
+    lea     rdx, [rsp + SG_DIGEST]
+    mov     ecx, r14d
+    lea     r8, [rsp + SG_RANDOM]
+    cmp     r15d, 48
+    je      .tls12_p384
+    ja      .tls12_p521
+    call    httpasm_p256_sign
+    jmp     .ecdsa
+.tls12_p384:
+    call    httpasm_p384_sign
+    jmp     .ecdsa
+.tls12_p521:
+    call    httpasm_p521_sign
+    jmp     .ecdsa
+.tls12_pkcs1:
+    ; RSASSA-PKCS1-v1_5 (RFC 8017 8.2.1) - an rsaEncryption key's alone (an RSASSA-PSS key makes
+    ; PSS signatures only: RFC 4055 3.1) - the modulus' octets long
+    cmp     eax, HTTPASM_KEY_RSA
+    jne     .internal                       ; (never: the caller chose one of the key's schemes)
+    mov     eax, [r13 + httpasm_private_key.bits]
+    add     eax, 7
+    shr     eax, 3
+    mov     r14d, eax                       ; the signature's octets: the modulus'
+    lea     rdi, [r13 + httpasm_private_key.secret]   ; sign_pkcs1(key, hash, digest, out, n)
+    mov     esi, ebp
+    lea     rdx, [rsp + SG_DIGEST]
+    mov     rcx, r12
+    mov     r8d, r14d
+    call    httpasm_rsa_sign_pkcs1
+    test    eax, eax
+    jnz     .internal
+    mov     eax, r14d
+    jmp     .answer
 
 .pss:
     ; ebp = the hash, r15 = its octets (the salt's too)
@@ -414,6 +535,10 @@ ha_tls_sign_parts:
     jmp     .answer
 
 .ed25519:
+    ; (M3 step 9) pure EdDSA signs the content itself, never a digest of it: a job of no parts
+    ; (HA_TLS12's digest form) would sign the empty string - refused, not misread
+    cmp     dword [rbx + SJ_COUNT], 0
+    je      .internal
     mov     rdi, r12                        ; sign(out, key, parts, count)
     lea     rsi, [r13 + httpasm_private_key.secret]
     mov     rdx, [rbx + SJ_PARTS]
@@ -423,6 +548,8 @@ ha_tls_sign_parts:
     jmp     .answer
 
 .ed448:
+    cmp     dword [rbx + SJ_COUNT], 0       ; (no digest form: as Ed25519's)
+    je      .internal
     mov     rdi, r12                        ; sign(out, key, parts, count, no context)
     lea     rsi, [r13 + httpasm_private_key.secret]
     mov     rdx, [rbx + SJ_PARTS]
@@ -454,15 +581,25 @@ ha_tls_sign_parts:
     pop     rbx
     ret
 
-; .digest: rdx = out, ebp = HTTPASM_HASH_SHA256/384/512: the hash of the job's parts (rbx).
-; (Called from the aligned body, it jumps on: ha_tls_hash_parts is entered as if called from
-; there.)
+; .digest: rdx = out, ebp = HTTPASM_HASH_SHA256/384/512: the hash of the job's parts (rbx); a job
+; of no parts (M3 step 9: engine.inc's HA_TLS12 note) gives the digest itself, copied. (Called
+; from the aligned body, it jumps on: ha_tls_hash_parts is entered as if called from there.)
 .digest:
     mov     rdi, [rbx + SJ_PARTS]
     mov     esi, [rbx + SJ_COUNT]
+    test    esi, esi
+    jz      .digest_given
     mov     rcx, rdx
     mov     edx, ebp
     jmp     ha_tls_hash_parts
+.digest_given:
+    mov     rsi, rdi                        ; the digest made by the caller: its hash's octets
+    mov     rdi, rdx
+    lea     ecx, [rbp - HTTPASM_HASH_SHA256]
+    shl     ecx, 4
+    add     ecx, 32                         ; 32, 48, 64
+    rep     movsb
+    ret
 
 ; .draw: rdi = out, esi = octets: out filled from the job's random source -> rax = 0, or
 ; -HTTPASM_TLS_ALERT_INTERNAL_ERROR (the whole of rax) when the source failed (ha_tls_draw's
@@ -793,6 +930,16 @@ ha_tls_peer_leaf:
 ;   otherwise). All of it is public - the peer's key and signature, the transcript's hash - so
 ;   nothing is wiped and nothing needs constant time. Clobbers the caller-saved registers; rbx
 ;   kept.
+;   (M3 step 9) On a TLS 1.2 connection (.tls12's T2_ON: a server's, verifying the client's
+;   CertificateVerify of RFC 5246 7.4.8, whose body has TLS 1.3's shape - a SignatureAndHash-
+;   Algorithm and the signature) the scheme must be one ha_tls12_request listed
+;   (illegal_parameter otherwise), and what was signed is every handshake message before this
+;   one: the transcript's digest under the scheme's own hash (ha_tls_transcript_digest - the
+;   suite's, or the other one T2_TWO_HASHES runs; internal_error when neither runs it, which a
+;   server that asked never meets), verified as a digest (no parts) under TLS 1.2's meaning of
+;   the code (HA_TLS12: ECDSA on the leaf's own curve, RSASSA-PKCS1-v1_5 for an rsaEncryption
+;   key). The leaf comes from .peer as TLS 1.3's does (tls/server12.asm keeps TLS 1.2's chain
+;   there in TLS 1.3's entry form); no delegated credential exists in TLS 1.2.
 ; -----------------------------------------------------------------------------
 global ha_tls_verify:function hidden (ha_tls_verify.end - ha_tls_verify)
 align 16
@@ -810,9 +957,14 @@ ha_tls_verify:
     jnz     .done                           ; decode_error
     ; the scheme: one our CertificateRequest listed (the list as the request carries it: a
     ; server's configured with HTTPASM_TLS_LEGACY_PKCS1 sent the legacy one, 4f2; a client
-    ; judges a server's against our signature_algorithms, the 11 alone)
+    ; judges a server's against our signature_algorithms, the 11 alone; M3 step 9: a TLS 1.2
+    ; server's, ha_tls12_request's 8)
     mov     eax, [rsp + VF_SCHEME]
     xchg    al, ah                          ; big-endian, as the list stores it
+    lea     rsi, [rel ha_tls12_request.schemes]
+    mov     ecx, TE12_REQUEST_SCHEMES
+    test    byte [rbx + httpasm_tls13_connection.tls12], T2_ON
+    jnz     .offered
     lea     rsi, [rel ha_tls_request.schemes]
     mov     ecx, (ha_tls_request.end - ha_tls_request.schemes) / 2
     test    dword [rbx + httpasm_tls13_connection.flags], TF_CLIENT
@@ -872,6 +1024,8 @@ ha_tls_verify:
     call    httpasm_public_key_read
     test    eax, eax
     js      .internal                       ; (never, likewise: the check read the credential's)
+    test    byte [rbx + httpasm_tls13_connection.tls12], T2_ON
+    jnz     .content12
     ; what the peer signed: a client's context string to a server, a server's to a client
     lea     rdi, [rsp + VF_CONTENT]
     mov     al, 0x20
@@ -904,6 +1058,37 @@ ha_tls_verify:
     add     rsp, VF_FRAME
     pop     rbp
     ret
+.content12:
+    ; (M3 step 9, RFC 5246 7.4.8) TLS 1.2's content: every handshake message before this one,
+    ; hashed under the scheme's own hash - SHA-384 for ha_tls12_request's 0x0503, 0x0501 and
+    ; rsa_pss_*_sha384, SHA-256 for the rest of its list (the scheme is one of its 8: checked
+    ; above) - as the transcript has run it; the job then verifies that digest (no parts) under
+    ; TLS 1.2's meaning of the code
+    mov     eax, [rsp + VF_SCHEME]
+    mov     esi, HTTPASM_HASH_SHA384
+    cmp     ah, 5
+    je      .hash12                         ; (0x0501, 0x0503)
+    cmp     eax, HTTPASM_TLS_SCHEME_RSA_PSS_RSAE_SHA384
+    je      .hash12
+    cmp     eax, HTTPASM_TLS_SCHEME_RSA_PSS_PSS_SHA384
+    je      .hash12
+    mov     esi, HTTPASM_HASH_SHA256
+.hash12:
+    lea     rdi, [rsp + VF_CONTENT]
+    call    ha_tls_transcript_digest
+    test    eax, eax
+    jz      .internal                       ; (never: a server asks only with both hashes running)
+    lea     rax, [rsp + VF_CONTENT]
+    mov     [rsp + VF_JOB + VJ_PARTS], rax  ; (no parts: the pointer is the digest itself)
+    mov     dword [rsp + VF_JOB + VJ_COUNT], 0
+    lea     rax, [rsp + VF_KEY]
+    mov     [rsp + VF_JOB + VJ_KEY], rax
+    mov     eax, [rsp + VF_SCHEME]
+    or      eax, HA_TLS12
+    mov     [rsp + VF_JOB + VJ_SCHEME], eax
+    lea     rdi, [rsp + VF_JOB]
+    call    ha_tls_verify_parts
+    jmp     .done
 .illegal:
     mov     eax, -HTTPASM_TLS_ALERT_ILLEGAL_PARAMETER
     jmp     .done
@@ -922,6 +1107,11 @@ ha_tls_verify:
 ;                        scheme this engine does not verify;
 ;     decrypt_error      the signature does not verify (4.5.2-19), counting an ECDSA signature
 ;                        whose DER is not strict (.der_raw) and an EdDSA one of the wrong length.
+;   (M3 step 9) A scheme with HA_TLS12 set takes TLS 1.2's meaning (engine.inc): ECDSA under the
+;   code's hash with the key's own curve (illegal_parameter for a key of no EC kind), rsa_pkcs1_*
+;   RSASSA-PKCS1-v1_5 for an rsaEncryption key, illegal_parameter for a hash other than SHA-256,
+;   -384 and -512 (RFC 9155: no SHA-1, no MD5); a job of no parts verifies over the digest its
+;   parts' pointer holds.
 ;   Whether the scheme was one the peer could use (our lists) is the caller's check. The parts'
 ;   concatenation is verified, never built: ECDSA and the RSA schemes over their hash
 ;   (ha_tls_hash_parts), EdDSA over the parts themselves (the _parts entries). All of it is
@@ -945,6 +1135,9 @@ ha_tls_verify_parts:
     mov     r13, [rbx + VJ_SIGNATURE_LENGTH]
     ; the scheme against the key's kind, then the verification
     mov     eax, [rbx + VJ_SCHEME]
+    test    eax, HA_TLS12
+    jnz     .tls12                          ; (M3 step 9) TLS 1.2's meaning of the code
+.dispatch:
     cmp     eax, HTTPASM_TLS_SCHEME_ED25519
     je      .ed25519
     cmp     eax, HTTPASM_TLS_SCHEME_ED448
@@ -1013,6 +1206,7 @@ ha_tls_verify_parts:
     jne     .illegal
     shr     eax, 8                          ; 4, 5, 6
     lea     ebp, [rax - 4 + HTTPASM_HASH_SHA256]   ; SHA-256, -384, -512 (consecutive codes)
+.pkcs1_hashed:
     lea     rdx, [rsp + VP_DIGEST]
     call    .digest                         ; (ebp: the hash)
     mov     rdi, [rbx + VJ_KEY]             ; verify_pkcs1(key, hash, digest, s, n)
@@ -1023,6 +1217,41 @@ ha_tls_verify_parts:
     mov     r8, r13
     call    httpasm_rsa_verify_pkcs1
     jmp     .verdict
+
+.tls12:
+    ; (M3 step 9, RFC 5246 7.4.1.4.1) a SignatureAndHashAlgorithm: the low octet the signature (3
+    ; ECDSA, 1 RSASSA-PKCS1-v1_5), the high one the hash (4 SHA-256, 5 SHA-384, 6 SHA-512 - no
+    ; other: RFC 9155 retires SHA-1 and MD5, and SHA-224 is no hash this engine verifies under);
+    ; RSASSA-PSS and EdDSA are TLS 1.3's codes with TLS 1.3's work (RFC 9846 4.2.3). ECDSA's curve
+    ; is the key's, whatever hash the code names (TLS 1.2 binds none to it)
+    and     eax, 0xFFFF
+    movzx   ecx, al
+    cmp     ecx, 3
+    je      .tls12_hash
+    cmp     ecx, 1
+    jne     .dispatch
+.tls12_hash:
+    movzx   edx, ah
+    sub     edx, 4
+    cmp     edx, 2
+    ja      .illegal
+    lea     ebp, [rdx + HTTPASM_HASH_SHA256] ; SHA-256, -384, -512 (consecutive codes)
+    cmp     ecx, 1
+    je      .tls12_pkcs1
+    mov     r14d, 32                        ; the scalars' octets, by the key's curve
+    cmp     r15d, HTTPASM_KEY_P256
+    je      .ecdsa
+    mov     r14d, 48
+    cmp     r15d, HTTPASM_KEY_P384
+    je      .ecdsa
+    mov     r14d, 66
+    cmp     r15d, HTTPASM_KEY_P521
+    je      .ecdsa
+    jmp     .illegal                        ; ECDSA named for a key of another kind
+.tls12_pkcs1:
+    cmp     r15d, HTTPASM_KEY_RSA
+    jne     .illegal                        ; (an RSASSA-PSS key makes PSS alone: RFC 4055)
+    jmp     .pkcs1_hashed
 
 .p256:
     cmp     r15d, HTTPASM_KEY_P256
@@ -1076,6 +1305,10 @@ ha_tls_verify_parts:
 .ed25519:
     cmp     r15d, HTTPASM_KEY_ED25519
     jne     .illegal
+    ; (M3 step 9) pure EdDSA verifies over the content itself, never a digest: a job of no parts
+    ; (HA_TLS12's digest form) names a scheme this form cannot verify
+    cmp     dword [rbx + VJ_COUNT], 0
+    je      .illegal
     cmp     r13, 64
     jne     .decrypt                        ; (not a signature of this scheme: it does not verify)
     mov     rdi, [rbx + VJ_KEY]             ; verify(key, parts, count, signature)
@@ -1088,6 +1321,8 @@ ha_tls_verify_parts:
 .ed448:
     cmp     r15d, HTTPASM_KEY_ED448
     jne     .illegal
+    cmp     dword [rbx + VJ_COUNT], 0       ; (no digest form: as Ed25519's)
+    je      .illegal
     cmp     r13, 114
     jne     .decrypt
     mov     rdi, [rbx + VJ_KEY]             ; verify(key, parts, count, no context, s)
@@ -1119,15 +1354,25 @@ ha_tls_verify_parts:
     mov     eax, -HTTPASM_TLS_ALERT_DECRYPT_ERROR
     jmp     .done
 
-; .digest: rdx = out, ebp = HTTPASM_HASH_SHA256/384/512: the hash of the job's parts (rbx).
-; (Called from the aligned body, it jumps on: ha_tls_hash_parts is entered as if called from
-; there.)
+; .digest: rdx = out, ebp = HTTPASM_HASH_SHA256/384/512: the hash of the job's parts (rbx); a job
+; of no parts (M3 step 9: engine.inc's HA_TLS12 note) gives the digest itself, copied. (Called
+; from the aligned body, it jumps on: ha_tls_hash_parts is entered as if called from there.)
 .digest:
     mov     rdi, [rbx + VJ_PARTS]
     mov     esi, [rbx + VJ_COUNT]
+    test    esi, esi
+    jz      .digest_given
     mov     rcx, rdx
     mov     edx, ebp
     jmp     ha_tls_hash_parts
+.digest_given:
+    mov     rsi, rdi                        ; the digest made by the caller: its hash's octets
+    mov     rdi, rdx
+    lea     ecx, [rbp - HTTPASM_HASH_SHA256]
+    shl     ecx, 4
+    add     ecx, 32                         ; 32, 48, 64
+    rep     movsb
+    ret
 
 ; .der_raw: r12 = the signature, r13 = its octets, r14d = the curve's scalar octets: DER's
 ; ECDSA-Sig-Value { r INTEGER, s INTEGER } (RFC 3279 2.2.3) read strictly into r || s at VP_RAW

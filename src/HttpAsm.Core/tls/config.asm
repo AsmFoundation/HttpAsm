@@ -227,9 +227,18 @@ httpasm_tls13_server_config_init:
     test    eax, eax
     jnz     .done
     ; ---- the flags: only the ones the engine knows (a caller asking for a behavior this
-    ; library lacks is told so, not served without it)
-    test    dword [rbx + httpasm_tls13_server_config.flags], ~(HTTPASM_TLS_CLIENT_AUTH_REQUEST | HTTPASM_TLS_CLIENT_AUTH_REQUIRE | HTTPASM_TLS_SERVER_GROUP_ORDER | HTTPASM_TLS_LEGACY_PKCS1 | HTTPASM_TLS_DELEGATED_CREDENTIALS | HTTPASM_TLS_CLIENT_AUTH_POST | HTTPASM_TLS_STATUS_REQUEST | HTTPASM_TLS_CT_SOFT)
+    ; library lacks is told so, not served without it; M3 step 9: TLS13_ONLY, TLS 1.2 refused -
+    ; or TLS12_ONLY, TLS 1.3 passed over: never both, and never beside ECH keys, which are TLS
+    ; 1.3's alone - a server that cannot speak it could only reject every ECH offer)
+    test    dword [rbx + httpasm_tls13_server_config.flags], ~(HTTPASM_TLS_CLIENT_AUTH_REQUEST | HTTPASM_TLS_CLIENT_AUTH_REQUIRE | HTTPASM_TLS_SERVER_GROUP_ORDER | HTTPASM_TLS_LEGACY_PKCS1 | HTTPASM_TLS_DELEGATED_CREDENTIALS | HTTPASM_TLS_CLIENT_AUTH_POST | HTTPASM_TLS_STATUS_REQUEST | HTTPASM_TLS_CT_SOFT | HTTPASM_TLS_TLS13_ONLY | HTTPASM_TLS_TLS12_ONLY)
     jnz     .refused
+    test    dword [rbx + httpasm_tls13_server_config.flags], HTTPASM_TLS_TLS12_ONLY
+    jz      .versions_known
+    test    dword [rbx + httpasm_tls13_server_config.flags], HTTPASM_TLS_TLS13_ONLY
+    jnz     .refused
+    cmp     qword [rbx + httpasm_tls13_server_config.ech_key_count], 0
+    jne     .refused
+.versions_known:
     ; (4f3) taking a client's credential needs a clock to judge its expiry by
     test    dword [rbx + httpasm_tls13_server_config.flags], HTTPASM_TLS_DELEGATED_CREDENTIALS
     jz      .flags_set
@@ -438,6 +447,31 @@ httpasm_tls13_server_config_init:
     add     eax, TE_ALERT_RESERVE + 27
     cmp     rax, r10
     cmovb   rax, r10
+    ; (M3 step 9) TLS 1.2's peaks, unless the configuration speaks TLS 1.3 alone - each with the
+    ; alert reserve, by tls/server12.asm's own measures (tls/engine.inc's TE12_*): a full flight
+    ; (the ServerHello with our SCT list, the Certificate - its TLS 1.2 form no longer than the
+    ; plain message -, the CertificateStatus within .stapled, the ServerKeyExchange, a
+    ; CertificateRequest and ServerHelloDone; a record header a 2^14 octets), an abbreviated one,
+    ; and a full one's last flight (the ticket, our ChangeCipherSpec and Finished)
+    test    dword [rbx + httpasm_tls13_server_config.flags], HTTPASM_TLS_TLS13_ONLY
+    jnz     .tls12_sized
+    mov     rcx, [rbx + httpasm_tls13_server_config.certificate_length]
+    add     rcx, [rbx + httpasm_tls13_server_config.stapled]
+    add     rcx, [rbx + httpasm_tls13_server_config.scts_length]
+    add     rcx, TE12_HELLO + TE12_EXCHANGE + TE12_REQUEST_ROOM
+    mov     rdx, rcx
+    shr     rdx, 14
+    lea     rdx, [rdx * 4 + rdx + HTTPASM_TLS_RECORD_HEADER]
+    lea     rcx, [rcx + rdx + TE_ALERT_RESERVE]
+    cmp     rax, rcx
+    cmovb   rax, rcx
+    mov     ecx, TE12_RESUMED_FLIGHT + TE_ALERT_RESERVE
+    cmp     rax, rcx
+    cmovb   rax, rcx
+    mov     ecx, TE12_TAIL + TE_ALERT_RESERVE
+    cmp     rax, rcx
+    cmovb   rax, rcx
+.tls12_sized:
     add     rax, 63
     and     rax, -64
     mov     [rbx + httpasm_tls13_server_config.output_min], rax
@@ -527,8 +561,8 @@ httpasm_tls13_client_config_init:
     call    ha_tls_config_lists
     test    eax, eax
     jnz     .done
-    test    dword [rbx + httpasm_tls13_client_config.flags], ~(HTTPASM_TLS_CLIENT_POST_AUTH | HTTPASM_TLS_CLIENT_TICKET_REQUEST | HTTPASM_TLS_CLIENT_DELEGATED_CREDENTIALS | HTTPASM_TLS_CLIENT_ECH | HTTPASM_TLS_CLIENT_EXACT_CLOCK | HTTPASM_TLS_STATUS_REQUEST | HTTPASM_TLS_CT_SOFT)
-    jnz     .refused
+    test    dword [rbx + httpasm_tls13_client_config.flags], ~(HTTPASM_TLS_CLIENT_POST_AUTH | HTTPASM_TLS_CLIENT_TICKET_REQUEST | HTTPASM_TLS_CLIENT_DELEGATED_CREDENTIALS | HTTPASM_TLS_CLIENT_ECH | HTTPASM_TLS_CLIENT_EXACT_CLOCK | HTTPASM_TLS_STATUS_REQUEST | HTTPASM_TLS_CT_SOFT | HTTPASM_TLS_TLS13_ONLY)
+    jnz     .refused                        ; (M3 step 9: TLS13_ONLY, TLS 1.2 not offered)
     ; (4f3) taking a server's credential needs a clock to judge its expiry by
     test    dword [rbx + httpasm_tls13_client_config.flags], HTTPASM_TLS_CLIENT_DELEGATED_CREDENTIALS
     jz      .flags_set
@@ -722,6 +756,16 @@ httpasm_tls13_client_config_init:
     je      .compress_sized
     add     rax, TE_COMPRESS_OFFER_MAX
 .compress_sized:
+    ; (M3 step 9) TLS 1.2 offered beside 1.3 (no TLS13_ONLY; ECH, which drops it, makes the hello
+    ; no larger for it): its suites (two twins a suite of ours), supported_versions' second
+    ; version, ec_point_formats, extended_master_secret, renegotiation_info, session_ticket's head
+    ; and three more schemes (tls/client.asm's measure: 27 octets and the twins) - a TLS 1.2
+    ; session's ticket goes where a TLS 1.3 one's PSK would (counted above, the larger)
+    test    dword [rbx + httpasm_tls13_client_config.flags], HTTPASM_TLS_TLS13_ONLY
+    jnz     .tls12_hello_sized
+    mov     ecx, [rbx + httpasm_tls13_client_config.suite_count]
+    lea     rax, [rax + rcx * 4 + 27]
+.tls12_hello_sized:
     ; the second hello's shares: one of the largest, or the first's again (a cookie-only retry),
     ; the larger, with the cookie's extension (4 + 2 + TE_COOKIE_MAX); it is larger than the first
     ; hello's whatever its shares

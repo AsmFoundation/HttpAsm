@@ -26,8 +26,13 @@
  * callback and the switch. 4f5's: configuration [1] holds an ECH key (X25519, its config and retry
  * list), so a hello's encrypted_client_hello is judged - its syntax, an inner one from the
  * network refused, an outer one opened by no key (random octets do not open: tests/fuzz/ech.c
- * seals inputs that do) rejected with retry configs. For every input, at every CPU tier, it
- * requires:
+ * seals inputs that do) rejected with retry configs. (M3 step 9b) A hello offering TLS 1.2 and not
+ * 1.3 takes the server down tls/server12.asm's path: the seeds' tls12-* streams
+ * (Tls12ServerTests.WritesTheFuzzersSeeds) carry such hellos in each shape its negotiation branches
+ * on, then a ClientKeyExchange of a valid share, ChangeCipherSpec and a Finished no input can make
+ * right - the server's whole TLS 1.2 flight, its exchange and its check of the client's flight
+ * under the fuzzer (its own ChangeCipherSpec, after a Finished that verifies, stays out of reach).
+ * For every input, at every CPU tier, it requires:
  *   - each call's answer one receive may give: the octets of one record (no more than given), 0
  *     only when no record is whole and with no event, -1 with EVENT_FAILED; the events only
  *     those a client that cannot key may cause (NONE, CLOSED; and EARLY_DATA, the prefix's own

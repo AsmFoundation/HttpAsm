@@ -17,7 +17,13 @@
  * of a resuming client. 4f5: configuration [0] keeps the ECH span, and the hash's top bits make
  * a client that offers no session offer ECH (to a fuzz config: the hostile server's answers then
  * settle it - its ServerHello's or retry's confirmation, retry configs in EncryptedExtensions) or
- * send GREASE (6.2: a retry's and EncryptedExtensions' extension read and ignored). For every
+ * send GREASE (6.2: a retry's and EncryptedExtensions' extension read and ignored). (M3 step 9c)
+ * A ServerHello without supported_versions takes a client offering TLS 1.2 down tls/client12.asm's
+ * path: the seeds' tls12-* flights (Tls12ClientTests.WritesTheFuzzersSeeds) are signed over the
+ * counter's client random - the same for both configurations: its draws 1..32 - so the fuzzer
+ * starts past the ServerKeyExchange's signature, at the client's own flight (ClientKeyExchange,
+ * a CertificateVerify when asked, ChangeCipherSpec, Finished) and what may follow it; the
+ * server's Finished stays out of its reach (it needs the master secret). For every
  * input, at every CPU tier, it requires:
  *   - the ClientHello queued by init, the same at every tier;
  *   - each call's answer one receive may give: the octets of one record (no more than given), 0
@@ -190,13 +196,18 @@ static void take(size_t t)
 
 /* check_records: the output a sequence of whole records a client may send: the initial
  * ClientHello first, in records of legacy_record_version 0x0301 (RFC 9846 5.1's SHOULD), and
- * every record after it 0x0303 (a second hello's too: 5.1's MUST).
+ * every record after it 0x0303 (a second hello's too: 5.1's MUST; M3 step 9c: a TLS 1.2 flight's
+ * too, RFC 5246 6.2.1's negotiated version). An alert is plaintext - two octets, level fatal - or,
+ * after a change_cipher_spec of ours, TLS 1.2's sealed one (its type outside the AEAD: 18 octets
+ * under ChaCha20-Poly1305, 26 under AES-GCM's explicit nonce); TLS 1.3 seals its alerts as
+ * application_data, so a type-21 record of those lengths is TLS 1.2's alone.
  *   o, n  the output. */
 static void check_records(const uint8_t *o, size_t n)
 {
     size_t at = 0;
     size_t hello_left = 0;                      /* the initial hello's octets its next records carry */
     int first = 1;
+    int changed = 0;                            /* a change_cipher_spec of ours went (TLS 1.2's keys on after it) */
     while (at < n) {
         FUZZ_CHECK(n - at >= 5, "a record header cut at %zu", at);
         unsigned type = o[at], length = (unsigned)o[at + 3] << 8 | o[at + 4];
@@ -217,9 +228,12 @@ static void check_records(const uint8_t *o, size_t n)
         FUZZ_CHECK(length <= (type == 23 ? 16384u + 256 : 16384u) && length > 0, "a record of %u octets", length);
         FUZZ_CHECK(n - at - 5 >= length, "a record cut");
         if (type == 21)
-            FUZZ_CHECK(length == 2 && o[at + 5] == 2, "a plaintext alert of %u octets, level %u", length, o[at + 5]);
-        if (type == 20)
+            FUZZ_CHECK((length == 2 && o[at + 5] == 2) || (changed && (length == 18 || length == 26)),
+                       "an alert of %u octets, level %u", length, o[at + 5]);
+        if (type == 20) {
             FUZZ_CHECK(length == 1 && o[at + 5] == 1, "a change_cipher_spec");
+            changed = 1;
+        }
         at += 5 + length;
     }
 }

@@ -357,9 +357,10 @@ internal sealed unsafe class TicketStore : IDisposable
 }
 
 /// <summary>
-/// A client session's fields (httpasm_tls13_session_save's layout: tls/client.asm's CS_* offsets,
-/// native order) read and written by tests: white-box, so a test can check what was saved and
-/// forge what client_init must refuse.
+/// A client session's fields (httpasm_tls13_session_save's layout: tls/engine.inc's CS_* offsets -
+/// tls/client.asm's until M3 step 9 shared them with tls/client12.asm - native order) read and
+/// written by tests: white-box, so a test can check what was saved and forge what client_init must
+/// refuse.
 /// </summary>
 internal static class TlsSession
 {

@@ -2396,6 +2396,12 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_tls13_negotiated")]
     internal static partial int Tls13Negotiated(TlsConnection* connection, uint* suite, uint* group, uint* scheme);
 
+    /// <summary>int httpasm_tls13_version(c) (M3 step 9): the version negotiated.</summary>
+    /// <param name="connection">The connection.</param>
+    /// <returns>0x0304 (TLS 1.3), 0x0303 (TLS 1.2), or 0 before it is settled.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_tls13_version")]
+    internal static partial int Tls13Version(TlsConnection* connection);
+
     /// <summary>int httpasm_tls13_request_certificate(connection): queues a post-handshake
     /// CertificateRequest (RFC 9846 4.7.2) under the current application key; the client's answer
     /// then comes through <see cref="Tls13Receive"/> and ends with EVENT_AUTHENTICATED. One

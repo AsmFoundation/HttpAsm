@@ -596,6 +596,10 @@ internal sealed unsafe class TlsServerHarness : IDisposable
     /// <returns>The progress.</returns>
     public int Progress() => Native.Tls13Negotiated(connection, null, null, null);
 
+    /// <summary>httpasm_tls13_version (M3 step 9): 0x0304, 0x0303, or 0 before the version is settled.</summary>
+    /// <returns>The answer.</returns>
+    public int Version() => Native.Tls13Version(connection);
+
     /// <summary>httpasm_tls13_peer_certificates: the client's certificate_list as the connection
     /// keeps it.</summary>
     /// <returns>The answer (the entries, or -1) and the list's octets (empty before the

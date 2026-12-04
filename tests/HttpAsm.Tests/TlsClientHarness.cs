@@ -325,6 +325,17 @@ internal sealed unsafe class TlsClientHarness : IDisposable
                 }
             }
         }
+        else if (e.Kind == TlsEngine.EventConnected && (e.Flags & TlsEngine.EventSession) != 0)
+        {
+            // (M3 step 9) a TLS 1.2 connection's session: its NewSessionTicket came inside the
+            // handshake, so CONNECTED says so (its length 1), and index 0 holds it until the next
+            // receive call - saved now, as for a TICKET event
+            byte[]? saved = SessionSave(0);
+            if (saved is not null)
+            {
+                Sessions.Add(saved);
+            }
+        }
 
         return new TlsServerHarness.Received(answer, e, data);
     }
@@ -502,6 +513,10 @@ internal sealed unsafe class TlsClientHarness : IDisposable
     /// <summary>httpasm_tls13_negotiated's progress alone (every out pointer NULL).</summary>
     /// <returns>0 before the ServerHello, 1 during the handshake, 2 connected, -1 failed.</returns>
     public int Progress() => Native.Tls13Negotiated(connection, null, null, null);
+
+    /// <summary>httpasm_tls13_version (M3 step 9): 0x0304, 0x0303, or 0 before the version is settled.</summary>
+    /// <returns>The answer.</returns>
+    public int Version() => Native.Tls13Version(connection);
 
     /// <summary>httpasm_tls13_negotiated.</summary>
     /// <returns>The progress and what was chosen (the scheme: the server's CertificateVerify's).</returns>
@@ -691,6 +706,21 @@ internal sealed unsafe class TlsClientHarness : IDisposable
     /// <summary>The connection's memory as it is: every span client_init laid out in it.</summary>
     /// <returns>A copy of the memory's octets.</returns>
     public byte[] MemoryOctets() => new ReadOnlySpan<byte>(memory, checked((int)memorySize)).ToArray();
+
+    /// <summary>
+    /// The peer-chain span's octets as they are (white-box: the connection's .peer and .peer_capacity, at
+    /// <see cref="TlsConnectionLayout.Peer"/>), for the tests of what a client forgets: the span holds its hello's
+    /// shares' private parts until the ServerHello, then the server's chain, a TLS 1.2 ticket after it, and zeros past
+    /// those once the private parts are wiped.
+    /// </summary>
+    /// <returns>A copy of the span's octets (empty when the connection has none: never started, or wiped).</returns>
+    public byte[] PeerSpanOctets()
+    {
+        // (the pointer and its capacity read where client_init put them; a wiped connection's are zero)
+        byte* peer = *(byte**)((byte*)connection + TlsConnectionLayout.Peer);
+        nuint capacity = *(nuint*)((byte*)connection + TlsConnectionLayout.Peer + 8);
+        return peer == null ? [] : new ReadOnlySpan<byte>(peer, checked((int)capacity)).ToArray();
+    }
 
     /// <summary>
     /// httpasm_tls13_wipe now, then the connection's and the memory's octets as the wipe left

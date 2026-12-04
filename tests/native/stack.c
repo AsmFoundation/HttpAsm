@@ -43,7 +43,10 @@
  * fetched, then copied from the cache), and 8a's Certificate Transparency check (a real end entity's
  * embedded SCTs and an RSA log's TLS SCT, verified as parts), and 8b's in the engines (a validating client
  * receiving a server's flight whose leaf entry carries an RSA log's and a P-256 log's SCTs - tls_ct.h: the
- * check's frames under the engine's validation, under its message frame) - at v1 and at the best tier:
+ * check's frames under the engine's validation, under its message frame), and M3 step 9's TLS 1.2 (9a's key block and
+ * a 16 KiB record; 9c's handshakes in tls_ct.h's TLS 1.2 world - the client's flight above the validation, CT and P-256's
+ * signing under tls/client12.asm's message frame, the server's above P-256's signing and the CertificateVerify's
+ * verification under tls/server12.asm's) - at v1 and at the best tier:
  *   - its depth is measured: run on a painted 128 KiB stack, the lowest octet it changed;
  *   - it runs again, in a forked child, on stacks too small for that depth (from 64 octets short
  *     down to 1 KiB, every 1000 octets: the guard page sits at every kind of place in the frame),
@@ -2354,6 +2357,45 @@ static int prepare_tls12(void)
     return 0;
 }
 
+/* (M3 step 9c) TLS 1.2's engines in a handshake: tls_ct.h's TLS 1.2 world (tls12 set) - the server
+ * HTTPASM_TLS_TLS12_ONLY asking for the client's certificate, its SCT list in the ServerHello; the client validating
+ * its chain and judging the SCTs, then answering with the end entity's own chain and a P-256 CertificateVerify. Two
+ * calls: the client's side (tc_client: the recorded flight through the client's - tls/client12.asm's message frame
+ * above the validation, CT's RSA and P-256 verifications, X25519, the PRF and P-256's signing) and the server's
+ * (tc_server: the recorded hello and answer through tls/server12.asm's frames above P-256's signing, X25519 and the
+ * CertificateVerify's verification). result: their answers - the octets taken when each connected. */
+static tc_world st_tc12;
+
+static void run_tls12_client_handshake(void)
+{
+    result = tc_client(&st_tc12, httpasm_tls13_receive, NULL);
+    out_n = 0;
+}
+
+static void run_tls12_server_handshake(void)
+{
+    result = tc_server(&st_tc12, httpasm_tls13_receive);
+    out_n = 0;
+}
+
+/* prepare_tls12_handshake: the TLS 1.2 world made each tier (tc_prepare with tls12: the exchange recorded and the
+ * client's side replayed, which must comply), and the server's side replayed once on the main stack, which must
+ * connect. Returns 0, or 1 (printed). */
+static int prepare_tls12_handshake(void)
+{
+    st_tc12.tls12 = 1;
+    if (tc_prepare(&st_tc12) != 0) {
+        fprintf(stderr, "stack: the TLS 1.2 handshake's world was refused, or its client did not complete and comply\n");
+        return 1;
+    }
+    run_tls12_server_handshake();
+    if (result <= 0) {
+        fprintf(stderr, "stack: the TLS 1.2 server's replay answered %ld\n", result);
+        return 1;
+    }
+    return 0;
+}
+
 /* prepare_online: once, the responder: a listening socket on 127.0.0.1, the PKI made for its port,
  * and a forked process accepting on it for good (a thread would not be copied into the sized runs'
  * children, which fetch too; PR_SET_PDEATHSIG ends it with this process). Then, each tier, the
@@ -2651,6 +2693,10 @@ static const stack_call calls[] = {
       run_tls13_client_ct },
     { "tls12_record_keys (9a: the AES-256-GCM key block under SHA-384's PRF, both keys' AES schedules)", run_tls12_record_keys },
     { "tls12 seal and open (9a: a 16 KiB record under AES-256-GCM)", run_tls12_seal_open },
+    { "tls12 client: a server's flight through its own (9c: validation, CT, X25519, the PRF, P-256 signing)",
+      run_tls12_client_handshake },
+    { "tls12 server: a hello and the client's answer (9c: P-256 signing, X25519, the CertificateVerify verified)",
+      run_tls12_server_handshake },
 };
 
 /* ---- running a call on a stack of our own ---- */
@@ -3053,7 +3099,8 @@ static int prepare(void)
         || prepare_dc() != 0 || prepare_hpke() != 0 || prepare_ech() != 0 || prepare_cc() != 0 || prepare_path() != 0
         || prepare_chain() != 0 || prepare_revocation() != 0 || prepare_ocsp() != 0 || prepare_online() != 0
         || prepare_tls_online() != 0                    /* (after prepare_online: its responder and PKI) */
-        || prepare_ct() != 0 || prepare_tls_ct() != 0 || prepare_tls12() != 0)
+        || prepare_ct() != 0 || prepare_tls_ct() != 0 || prepare_tls12() != 0
+        || prepare_tls12_handshake() != 0)
         return 1;
     return prepare_tls_resume();
 }

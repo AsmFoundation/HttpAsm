@@ -226,6 +226,52 @@ public sealed unsafe class TlsConfigTests
     }
 
     /// <summary>
+    /// (M3 step 9) output_min holds TLS 1.2's flights too, by tls/server12.asm's own measures (tls/engine.inc's TE12_*,
+    /// written out here): the full flight - a ServerHello at its longest (343 octets but its session id and SCT list),
+    /// the Certificate (TLS 1.2's form no longer than the plain message), a ServerKeyExchange at its longest (1,169:
+    /// P-521's point, an RSA-8192 signature), a CertificateRequest's room (64), a record header a 2^14 octets -, an
+    /// abbreviated handshake's (1,465) and a full one's last flight (1,090: the ticket, ChangeCipherSpec, Finished),
+    /// each with the alert reserve (64). A configuration whose TLS 1.3 peaks are small (X25519 alone, an Ed25519 key:
+    /// TLS 1.3's rule as FillsWhatAConnectionNeeds recomputes it) grows to TLS 1.2's; with HTTPASM_TLS_TLS13_ONLY it
+    /// keeps TLS 1.3's alone; memory adds max_message to either.
+    /// </summary>
+    [Fact]
+    public void SizesTheOutputForTls12Flights()
+    {
+        Platform.RequireLinuxX64();
+        TlsInteropTests.Credential ed = TlsOpenSslCliTests.Make("ed25519");
+        using var key = new LoadedKey(ed.Key);
+        static void X25519Alone(TlsServerConfig* c)
+        {
+            c->Groups[0] = TlsEngine.X25519;
+            c->GroupCount = 1;
+        }
+
+        Assert.Equal(0, Init(key.Key, [ed.Certificate], X25519Alone, 4000, out TlsServerConfig both, out _));
+        Assert.Equal(0, Init(key.Key, [ed.Certificate], c =>
+        {
+            X25519Alone(c);
+            c->Flags = TlsEngine.Tls13Only;
+        }, 4000, out TlsServerConfig only, out _));
+        long certificate = (long)both.CertificateLength;
+        // TLS 1.3's peaks: the flight at 63-octet records with Ed25519's 64-octet signature and X25519's 32-octet
+        // share, the retry, the ServerHello, the reserve and a KeyUpdate; two sealed tickets (266 octets each)
+        long plain = certificate + (4 + 2 + 80 + 7 + 255) + (4 + 1 + 2 + 80) + (64 + 8) + (4 + 48);
+        long flight13 = plain + (22 * ((plain + 62) / 63)) + 32 + 93 + 6 + 95 + 6 + 64 + 27;
+        long tickets13 = (2 * (266 + (22 * ((266 + 62) / 63)))) + 64 + 27;
+        long peak13 = Math.Max(flight13, tickets13);
+        // TLS 1.2's
+        long full = certificate + 343 + 1169 + 64;
+        full += (5 * (full >> 14)) + 5 + 64;
+        long peak12 = Math.Max(full, Math.Max(1465 + 64, 1090 + 64));
+        Assert.True(peak12 > peak13, $"TLS 1.2 {peak12}, TLS 1.3 {peak13}");     // (the case's point: TLS 1.2 sizes it)
+        long outputMin = (Math.Max(peak13, peak12) + 63) & ~63L;
+        Assert.Equal((nuint)outputMin, both.OutputMin);
+        Assert.Equal((nuint)((outputMin + 16384 + 15) & ~15L), both.Memory);
+        Assert.Equal((nuint)((peak13 + 63) & ~63L), only.OutputMin);
+    }
+
+    /// <summary>
     /// The schemes each key kind makes (RFC 9846 4.3.3): an RSA key of 2048 bits all three
     /// rsa_pss_rsae ones, one of 1024 bits not SHA-512's (its encoding needs 2 hLen + 2 = 130
     /// octets: emLen is 128); an RSASSA-PSS key without parameters the three rsa_pss_pss ones,

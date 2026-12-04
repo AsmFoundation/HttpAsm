@@ -71,9 +71,10 @@ public sealed class TlsClientRulesTests
     }
 
     /// <summary>A certificate whose key no CertificateVerify can be checked against (X25519,
-    /// RFC 8410), signed by a P-256 issuer.</summary>
+    /// RFC 8410), signed by a P-256 issuer (M3 step 9: a TLS 1.2 ServerKeyExchange's neither -
+    /// Tls12ClientRulesTests use it too).</summary>
     /// <returns>Its DER.</returns>
-    private static byte[] X25519Leaf()
+    internal static byte[] X25519Leaf()
     {
         using ECDsa issuer = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         var x25519 = new System.Security.Cryptography.X509Certificates.PublicKey(new Oid("1.3.101.110"), null, new AsnEncodedData(RandomNumberGenerator.GetBytes(32)));
@@ -89,12 +90,17 @@ public sealed class TlsClientRulesTests
     [
         // the ServerHello (4.2.3, 4.3.1, 4.3.8)
         ("legacy_version 0x0302", s => s.LegacyVersion = 0x0302, 70),
-        ("no supported_versions (TLS 1.2)", s => s.SupportedVersion = null, 70),
+        // (M3 step 9) with TLS 1.2 offered beside 1.3, a hello without supported_versions is TLS
+        // 1.2's (tls/client12.asm's to read), and this script's suite, TLS_AES_128_GCM_SHA256, is
+        // none our hello offered for TLS 1.2: illegal_parameter (RFC 5246 7.4.1.3). A client
+        // speaking TLS 1.3 alone still refuses the version (RefusesOlderVersionsSpeakingTls13Alone)
+        ("no supported_versions (TLS 1.2's hello, a TLS 1.3 suite)", s => s.SupportedVersion = null, 47),
         // (M2 step 6c, RFC 9846 E.1) an older version's hello as such a server sends it: the
         // version is judged before the TLS 1.3 rules, which refuse its extensions or its missing
-        // block with other alerts (BoGo's MinimumVersion-Client tests met decode_error)
+        // block with other alerts (BoGo's MinimumVersion-Client tests met decode_error) - TLS 1.2's
+        // read as TLS 1.2's (M3 step 9: its TLS 1.3 suite refused), TLS 1.0's refused outright
         ("a TLS 1.2 ServerHello: renegotiation_info and ec_point_formats, no supported_versions", s =>
-            { s.SupportedVersion = null; s.HelloExtra.Add((0xFF01, [0])); s.HelloExtra.Add((11, [1, 0])); }, 70),
+            { s.SupportedVersion = null; s.HelloExtra.Add((0xFF01, [0])); s.HelloExtra.Add((11, [1, 0])); }, 47),
         ("a TLS 1.0 ServerHello without an extensions block", s => { s.LegacyVersion = 0x0301; s.OmitHelloExtensions = true; }, 70),
         ("supported_versions 0x0303", s => s.SupportedVersion = 0x0303, 47),
         ("supported_versions a draft's 0x7F1C", s => s.SupportedVersion = 0x7F1C, 47),
@@ -120,7 +126,13 @@ public sealed class TlsClientRulesTests
         // encrypted_client_hello (its 8-octet confirmation) passes the reader, which lets a retry
         // carry it (RFC 9849), and is refused by our own list: we offered no ECH (4f's)
         ("a retry with encrypted_client_hello", s => { s.Retry = true; s.RetryGroup = TlsEngine.Secp256r1; s.RetryExtra.Add((0xFE0D, new byte[8])); }, 110),
-        ("a retry without supported_versions", s => { s.Retry = true; s.RetryGroup = TlsEngine.Secp256r1; s.RetryVersion = null; }, 70),
+        // (M3 step 9) a retry without supported_versions is no retry: TLS 1.2's hello (its random
+        // the retry's value means nothing there), whose TLS 1.3 suite our TLS 1.2 offer lacks
+        ("a retry without supported_versions", s => { s.Retry = true; s.RetryGroup = TlsEngine.Secp256r1; s.RetryVersion = null; }, 47),
+        // (M3 step 9) a retry settled TLS 1.3 (RFC 9846 4.1.4: the ServerHello after it keeps the
+        // version), so a TLS 1.2 ServerHello after one is refused as a version not acceptable
+        ("a TLS 1.2 ServerHello after a retry", s =>
+            { s.Retry = true; s.RetryGroup = TlsEngine.Secp256r1; s.Group = TlsEngine.Secp256r1; s.SupportedVersion = null; }, 70),
         ("a cookie of 4,097 octets", s => { s.Retry = true; s.RetryGroup = TlsEngine.Secp256r1; s.RetryCookie = new byte[4097]; }, 80),
         ("a second retry", s => { s.Retry = true; s.RetryGroup = TlsEngine.Secp256r1; s.RetryTwice = true; }, 10),
         ("a ServerHello after a retry in another group", s => { s.Retry = true; s.RetryGroup = TlsEngine.Secp256r1; }, 47),
@@ -210,6 +222,40 @@ public sealed class TlsClientRulesTests
             int ccs = taken.IndexOf(20);
             Assert.True(ccs >= 0 && ccs < taken.IndexOf(23), $"{name}: a protected record before our change_cipher_spec ({string.Join(", ", taken)})");
         }
+    }
+
+    /// <summary>The older versions' hellos a client that speaks TLS 1.3 alone refuses (name, knob).</summary>
+    private static readonly (string Name, Action<TlsTestServer> Knob)[] OlderVersions =
+    [
+        ("no supported_versions (TLS 1.2)", s => s.SupportedVersion = null),
+        ("a TLS 1.2 ServerHello: renegotiation_info and ec_point_formats, no supported_versions", s =>
+            { s.SupportedVersion = null; s.HelloExtra.Add((0xFF01, [0])); s.HelloExtra.Add((11, [1, 0])); }),
+        ("a retry without supported_versions", s => { s.Retry = true; s.RetryGroup = TlsEngine.Secp256r1; s.RetryVersion = null; }),
+        ("legacy_version 0x0302", s => s.LegacyVersion = 0x0302),
+    ];
+
+    /// <summary>The older versions' names, the theory's data.</summary>
+    /// <returns>The names.</returns>
+    public static TheoryData<string> OlderVersionNames() => [.. OlderVersions.Select(v => v.Name)];
+
+    /// <summary>
+    /// (M3 step 9) A client configured with HTTPASM_TLS_TLS13_ONLY - its hello offering TLS 1.3 alone - refuses every
+    /// hello of an older version with protocol_version (RFC 9846 E.1: a version it does not support), as M2's client
+    /// refused them all: no TLS 1.2 path is taken for it.
+    /// </summary>
+    /// <param name="name">The hello (its knob in <see cref="OlderVersions"/>).</param>
+    [Theory]
+    [MemberData(nameof(OlderVersionNames))]
+    [Requirement("RFC9846-E.1-3", "RFC5246-E.1-p4")]
+    public void RefusesOlderVersionsSpeakingTls13Alone(string name)
+    {
+        Platform.RequireLinuxX64();
+        (_, Action<TlsTestServer> knob) = OlderVersions.Single(v => v.Name == name);
+        using Outcome run = Run(knob, TlsEngine.Tls13Only);
+        Assert.False(run.Connected, name);
+        Assert.Equal(70u, run.Alert);
+        Assert.Contains((byte)70, run.Server.Alerts);
+        Assert.Equal(0, run.Client.Version());
     }
 
     /// <summary>

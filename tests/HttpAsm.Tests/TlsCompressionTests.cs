@@ -539,9 +539,11 @@ public sealed unsafe class TlsCompressionTests
     }
 
     /// <summary>
-    /// RFC 8879 3-1: with TLS 1.2 negotiated the extension is ignored - a hello offering TLS 1.2
-    /// alone with compress_certificate gets this TLS 1.3 server's protocol_version, the extension
-    /// changing nothing (M3 brings TLS 1.2; until then no 1.2 handshake reaches the extension).
+    /// RFC 8879 3-1: with TLS 1.2 negotiated the extension is ignored - a TLS 1.2 hello (M3 step 9:
+    /// tls/server12.asm) offering compress_certificate, to a server that compresses in every
+    /// algorithm, gets its Certificate as it is (TLS 1.2's message, type 11; no
+    /// CompressedCertificate), the handshake completing, and httpasm_tls13_compression reporting
+    /// nothing sent or received compressed.
     /// </summary>
     [Fact]
     [Requirement("RFC8879-3-1")]
@@ -551,10 +553,14 @@ public sealed unsafe class TlsCompressionTests
         (byte[] key, List<byte[]> chain) = CertificateCompression.Chain();
         using var server = new TlsServerHarness(key, chain, groups: X25519, configure: CertificateCompression.Server(TlsEngine.CompressAll),
             certificateExtra: CertificateCompression.Room(chain, TlsEngine.CompressAll));
-        using var client = new TlsTestClient { Suites = [0x1301], SignatureAlgorithms = [0x0403], Versions = [0x0303] };
+        using var client = new Tls12TestClient();
         client.Extra.Add((27, CertificateCompression.Offer(3, 2, 1)));
-        TlsServerHarness.Received r = server.Receive(client.Hello());
-        Assert.True(r.Answer == -1 && r.Event.Alert == 70, $"{r.Answer}/{r.Event.Alert}");
+        Tls12ServerTests.Complete(server, client);
+        Assert.Equal(0x0303, server.Version());
+        Assert.Equal(chain, client.ServerChain);
+        Assert.DoesNotContain(client.ServerMessages, m => m[0] == 25);
+        (_, uint sent, uint received) = server.Compression();
+        Assert.Equal((0u, 0u), (sent, received));
     }
 
     // ---- the client receiving ------------------------------------------------------------------

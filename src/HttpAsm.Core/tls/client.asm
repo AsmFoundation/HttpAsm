@@ -8,7 +8,10 @@
 ; (4.7.2: answered). Records, KeyUpdate, application data and close_notify are tls/engine.asm's,
 ; shared with the server.
 ;
-; What we offer (docs/DESIGN.md M2 4d): TLS 1.3 alone (supported_versions; TLS 1.2 is M3's), the
+; What we offer (docs/DESIGN.md M2 4d): TLS 1.3 (supported_versions) - and since M3 step 9 TLS
+; 1.2 beside it (T2_OFFERED: no HTTPASM_TLS_TLS13_ONLY, no ECH offered), with its suites (each of
+; ours' ECDHE twins), ec_point_formats, extended_master_secret, renegotiation_info, session_ticket
+; and rsa_pkcs1_* after our schemes; its ServerHello is tls/client12.asm's -, the
 ; configuration's suites and groups in its order, key shares for its first share_count groups,
 ; the 11 signature schemes the engine verifies (tls/sign.asm's ha_tls_request list: what we
 ; offer and what ha_tls_verify accepts are one list), post_handshake_auth when configured, and a
@@ -28,9 +31,9 @@
 ; listing an algorithm goes compressed (.authenticate).
 ;
 ; What we hold the server to:
-;   - the ServerHello (4.2.3, 4.3.1, 4.3.8): supported_versions present (else protocol_version:
-;     TLS 1.2 and older are M3's - found by a loose walk before any other rule, so an older
-;     version's hello meets E.1's protocol_version whatever else it holds) and 0x0304
+;   - the ServerHello (4.2.3, 4.3.1, 4.3.8): supported_versions present (else - found by a loose
+;     walk before any other rule - TLS 1.2's or an older version's: tls/client12.asm's when we
+;     offered TLS 1.2 and no retry settled 1.3, E.1's protocol_version otherwise) and 0x0304
 ;     (illegal_parameter), checked first (4.3.1-6#1);
 ;     legacy_version 0x0303 (protocol_version, 4.2.3-4.2.1#2); our legacy_session_id echoed, a
 ;     suite we offered (illegal_parameter); supported_versions and key_share and nothing else
@@ -143,41 +146,10 @@ extern ha_tls_verify_room                   ; (6f: tls/verify.asm)
 extern ha_tls_verify_reference
 extern ha_tls_verify_init
 extern ha_tls_peer_validate
+extern ha_tls12_client_hello                ; (M3 step 9: tls/client12.asm - a TLS 1.2 ServerHello)
+extern ha_tls12_client_message              ; (M3 step 9: its HelloRequest rule, before the ServerHello)
 
-; A session (4e): what httpasm_tls13_session_save writes and httpasm_tls13_client_init takes,
-; HTTPASM_TLS_SESSION_HEADER octets and the ticket. Opaque to the caller (the C header gives its
-; length and its rule: it holds a secret); its fields in native order.
-CS_VERSION      equ 0                               ; HTTPASM_TLS_SESSION_VERSION
-CS_FLAGS        equ 1                               ; HTTPASM_TLS_TICKET_EARLY_DATA when 0-RTT is allowed
-CS_SUITE        equ 2                               ; the suite of the connection that got the ticket
-CS_LIFETIME     equ 4                               ; ticket_lifetime (s)
-CS_AGE_ADD      equ 8                               ; ticket_age_add
-CS_EARLY        equ 12                              ; max_early_data_size
-CS_RECEIVED     equ 16                              ; when the ticket came (our clock, ms)
-CS_PSK_LENGTH   equ 24                              ; the PSK's octets (the suite's hash's)
-CS_LIMIT        equ 26                              ; (4f) the server's record_size_limit on the
-                                                    ; connection that got the ticket (0: none):
-                                                    ; its 0-RTT records' bound (RFC 8449 4: records
-                                                    ; go under the limits of the handshake that
-                                                    ; made their keys)
-CS_PSK          equ 32                              ; the PSK (48 octets of room)
-CS_LEAF         equ 80                              ; SHA-256 of the server's leaf certificate
-CS_AUTHENTICATED equ 112                            ; when the full handshake behind it authenticated
-                                                    ; the server (our clock, ms: 4.7.1-15)
-CS_SERVER_NAME  equ 120                             ; (4f) SHA-256 of the server_name it was got
-                                                    ; under, lowered (zeros: none): resumed under
-                                                    ; that name alone (4.7.1-5, 4.3.11-6)
-CS_ALPN         equ 152                             ; (4f) SHA-256 of the protocol negotiated
-                                                    ; (zeros: none): 0-RTT under it alone (4.3.10)
-CS_IDENTITY     equ 184                             ; (6f) SHA-256 of the reference identity the
-                                                    ; engine validated the server's chain for
-                                                    ; (VS_HASH; zeros: no validation - CS_FLAGS'
-                                                    ; HTTPASM_TLS_TICKET_VERIFIED clear): a
-                                                    ; validating connection resumes under it alone
-CS_TICKET_LENGTH equ 216                            ; the ticket's octets
-CS_TICKET       equ 218                             ; the ticket: our PSK identity
-    times -(CS_TICKET != HTTPASM_TLS_SESSION_HEADER) db 0
-    times -(CS_ALPN != CS_SERVER_NAME + 32) db 0    ; (copied from the connection's two as one)
+; A session's fields (CS_*): tls/engine.inc (M3 step 9: tls/client12.asm reads them too).
 
 ; ha_tls_client_hello's modes: which shares the hello carries
 CH_FIRST        equ 0                               ; the first hello's, each drawn
@@ -250,6 +222,16 @@ cl_ccs:         db 1                                ; change_cipher_spec's one o
 cl_c_e:         db "c e traffic"                    ; (4e: our early traffic secret, 7.1)
 cl_resumption:  db "resumption"                     ; (4.7.1: a ticket's PSK)
 cl_versions:    db 0x00, 0x2B, 0x00, 0x03, 0x02, 0x03, 0x04   ; supported_versions: TLS 1.3
+; (M3 step 9) supported_versions with TLS 1.2 offered beside 1.3 (T2_OFFERED): 1.3 first, our best
+cl_versions12:  db 0x00, 0x2B, 0x00, 0x05, 0x04, 0x03, 0x04, 0x03, 0x03
+; (M3 step 9) each TLS 1.3 suite's TLS 1.2 twins, big-endian, by the suite's code less 0x1301 (the
+; same AEAD and PRF hash): its ECDHE_RSA suite, then its ECDHE_ECDSA one (RFC 5289, 7905) - so
+; with the library's order TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 is our first TLS 1.2 proposal, as
+; RFC 9325 4.2.1 has clients make it (a server takes the suites of its own key's kind whatever
+; the order between kinds)
+cl_twins:       db 0xC0, 0x2F, 0xC0, 0x2B   ; TLS_AES_128_GCM_SHA256
+                db 0xC0, 0x30, 0xC0, 0x2C   ; TLS_AES_256_GCM_SHA384
+                db 0xCC, 0xA8, 0xCC, 0xA9   ; TLS_CHACHA20_POLY1305_SHA256
 
 ; the frame stays under a page's probe distance, so one subtraction takes it (HA_STACK_DOWN's
 ; rule: 4032)
@@ -535,6 +517,14 @@ httpasm_tls13_client_init:
     call    .session_check                  ; -> eax = 0, or -2
     test    eax, eax
     jnz     .done
+    ; (M3 step 9) a TLS 1.2 session is offered without ECH alone (RFC 9849 6.1-3.2.1: a hello
+    ; offering ECH "MUST NOT offer to resume any session for TLS 1.2 and below")
+    mov     eax, -2
+    test    byte [rbp + CS_FLAGS], HTTPASM_TLS_TICKET_TLS12
+    jz      .session_version_known
+    cmp     qword [rsp + CI_ECH_CONFIG], 0
+    jne     .done
+.session_version_known:
     ; got under this very server_name (4f: 4.7.1-5; a name's case does not count; no name
     ; matches only a session got without one)
     lea     rsi, [rbp + CS_SERVER_NAME]
@@ -580,6 +570,14 @@ httpasm_tls13_client_init:
     or      eax, TF_DC_ASKED                ; (4f3: our hellos offer delegated_credential)
 .role:
     mov     [rbx + httpasm_tls13_connection.flags], eax
+    ; (M3 step 9) TLS 1.2 offered beside 1.3, unless the configuration speaks 1.3 alone or ECH is
+    ; offered (an ECH handshake is TLS 1.3's: RFC 9849 7.1 - GREASE offers nothing, so 1.2 stays)
+    test    dword [r12 + httpasm_tls13_client_config.flags], HTTPASM_TLS_TLS13_ONLY
+    jnz     .versions_set
+    cmp     qword [rsp + CI_ECH_CONFIG], 0
+    jne     .versions_set
+    or      byte [rbx + httpasm_tls13_connection.tls12], T2_OFFERED
+.versions_set:
     ; (7c) our hellos ask for the server's staples (status_request): TS_ASKED for the connection's
     ; life - a CertificateEntry may then carry one (the byte zeroed above otherwise)
     test    dword [r12 + httpasm_tls13_client_config.flags], HTTPASM_TLS_STATUS_REQUEST
@@ -611,11 +609,20 @@ httpasm_tls13_client_init:
     test    rbp, rbp
     jz      .spans
     ; the session kept (its ticket names our PSK in every hello), its PSK copied, its facts for
-    ; httpasm_tls13_resumed; 0-RTT when asked for and the session allows it with a suite we offer
+    ; httpasm_tls13_resumed; 0-RTT when asked for and the session allows it with a suite we offer.
+    ; (M3 step 9) A TLS 1.2 session's ticket goes in session_ticket instead (T2_SESSION: RFC 5077
+    ; 3.4), its master secret in .psk until the ServerHello says whether it resumed; no PSK
+    ; extension (no TLS 1.3 server takes it: RFC 9846 E.1) and no 0-RTT (TLS 1.2 has none)
     mov     [rbx + httpasm_tls13_connection.session], rbp
     mov     rax, [rsp + CI_SESSION_LENGTH]
     mov     [rbx + httpasm_tls13_connection.session_length], rax
-    or      dword [rbx + httpasm_tls13_connection.flags], TF_OFFER_PSK
+    mov     eax, TF_OFFER_PSK
+    test    byte [rbp + CS_FLAGS], HTTPASM_TLS_TICKET_TLS12
+    jz      .session_offered
+    or      byte [rbx + httpasm_tls13_connection.tls12], T2_SESSION
+    xor     eax, eax
+.session_offered:
+    or      dword [rbx + httpasm_tls13_connection.flags], eax
     lea     rdi, [rbx + httpasm_tls13_connection.psk]
     lea     rsi, [rbp + CS_PSK]
     movzx   ecx, byte [rbp + CS_PSK_LENGTH]
@@ -721,6 +728,17 @@ httpasm_tls13_client_init:
     ; ServerHello's echo is compared with this copy, not the hello's; the random source's octets
     ; are secret to a constant-time check until the engine says otherwise)
     HA_DECLASSIFY_MEM rbx + httpasm_tls13_connection.session_id, 32
+%ifdef HTTPASM_CT
+    ; (M3 step 9) the client random too, when TLS 1.2 is offered: it goes out in the hello's clear
+    ; text, and a TLS 1.2 ServerKeyExchange's signature - verified over our copy, which is no
+    ; constant-time work: its inputs are public - covers it. Not with ECH offered (T2_OFFERED
+    ; clear then): the inner hello's random stays the secret it is. (Only the constant-time build
+    ; carries the test: the macro is empty elsewhere, and so would the branch be.)
+    test    byte [rbx + httpasm_tls13_connection.tls12], T2_OFFERED
+    jz      .random_kept
+    HA_DECLASSIFY_MEM rbx + httpasm_tls13_connection.client_random, 32
+.random_kept:
+%endif
     xor     esi, esi                        ; no cookie
     xor     edx, edx
     mov     ecx, CH_FIRST
@@ -825,8 +843,10 @@ httpasm_tls13_client_init:
 ; seven days (4.7.1: a client MUST NOT use a ticket longer, whatever its lifetime said), and the
 ; full handshake behind it no more than seven days ago (4.7.1-15: a chain of resumptions does not
 ; stretch one authentication of the server further); a time "ahead" of the clock - the clock set
-; back - counts as now. Called from the body (rsp 8 below 16-aligned: realigned for the clock's
-; call); keeps the callee-saved registers.
+; back - counts as now. (M3 step 9) A TLS 1.2 session (HTTPASM_TLS_TICKET_TLS12): a 48-octet
+; master secret, one of TLS 1.2's six suites whose AEAD the configuration lists (.check12), a
+; configuration that still offers TLS 1.2; its clock's checks the same. Called from the body (rsp
+; 8 below 16-aligned: realigned for the clock's call); keeps the callee-saved registers.
 .session_check:
     cmp     rdx, HTTPASM_TLS_SESSION_HEADER + 1
     jb      .unusable
@@ -841,6 +861,8 @@ httpasm_tls13_client_init:
     cmp     rax, rdx
     jne     .unusable
     movzx   eax, word [rsi + CS_SUITE]
+    test    byte [rsi + CS_FLAGS], HTTPASM_TLS_TICKET_TLS12
+    jnz     .check12
     mov     ecx, 32
     cmp     eax, HTTPASM_TLS_AES_128_GCM_SHA256
     je      .check_psk
@@ -867,6 +889,7 @@ httpasm_tls13_client_init:
     inc     edx
     cmp     r8d, ecx
     jne     .check_suite
+.check_clock:
     ; its age, by our clock
     mov     rax, [r12 + httpasm_tls13_client_config.time]
     test    rax, rax
@@ -897,6 +920,39 @@ httpasm_tls13_client_init:
     ja      .unusable
     xor     eax, eax
     ret
+.check12:
+    ; (M3 step 9) a TLS 1.2 session (HTTPASM_TLS_TICKET_TLS12, RFC 5077's ticket): its master
+    ; secret's 48 octets, one of the six suites whose AEAD our configuration still lists (its TLS
+    ; 1.3 twin: we offer TLS 1.2's suites as twins of our own), TLS 1.2 still ours to offer (no
+    ; HTTPASM_TLS_TLS13_ONLY); then the clock's checks as TLS 1.3's (eax: its suite)
+    test    dword [r12 + httpasm_tls13_client_config.flags], HTTPASM_TLS_TLS13_ONLY
+    jnz     .unusable
+    cmp     byte [rsi + CS_PSK_LENGTH], 48
+    jne     .unusable
+    mov     edx, HTTPASM_TLS_AES_128_GCM_SHA256
+    cmp     eax, HTTPASM_TLS_ECDHE_ECDSA_AES_128_GCM_SHA256
+    je      .check12_twin
+    cmp     eax, HTTPASM_TLS_ECDHE_RSA_AES_128_GCM_SHA256
+    je      .check12_twin
+    mov     edx, HTTPASM_TLS_AES_256_GCM_SHA384
+    cmp     eax, HTTPASM_TLS_ECDHE_ECDSA_AES_256_GCM_SHA384
+    je      .check12_twin
+    cmp     eax, HTTPASM_TLS_ECDHE_RSA_AES_256_GCM_SHA384
+    je      .check12_twin
+    mov     edx, HTTPASM_TLS_CHACHA20_POLY1305_SHA256
+    cmp     eax, HTTPASM_TLS_ECDHE_ECDSA_CHACHA20_POLY1305_SHA256
+    je      .check12_twin
+    cmp     eax, HTTPASM_TLS_ECDHE_RSA_CHACHA20_POLY1305_SHA256
+    jne     .unusable                       ; none of the six
+.check12_twin:
+    xor     ecx, ecx
+.check12_suite:
+    cmp     ecx, [r12 + httpasm_tls13_client_config.suite_count]
+    jae     .unusable                       ; its AEAD no longer ours: not offered
+    cmp     dx, [r12 + httpasm_tls13_client_config.suites + rcx * 2]
+    je      .check_clock
+    inc     ecx
+    jmp     .check12_suite
 .unusable:
     mov     eax, -2
     ret
@@ -1117,6 +1173,20 @@ ha_tls_client_hello:
     jz      .no_inner_room
     add     r13, 5
 .no_inner_room:
+    ; (M3 step 9) TLS 1.2 offered (T2_OFFERED): its suites (two a TLS 1.3 suite of ours: the AEAD's
+    ; ECDHE_ECDSA and ECDHE_RSA twins), supported_versions' second version (2), ec_point_formats
+    ; (6), extended_master_secret (4), renegotiation_info (5), session_ticket (4, and a TLS 1.2
+    ; session's ticket) and signature_algorithms' three PKCS#1 v1.5 schemes (6)
+    test    byte [rbx + httpasm_tls13_connection.tls12], T2_OFFERED
+    jz      .no_tls12_room
+    mov     eax, [r12 + httpasm_tls13_client_config.suite_count]
+    lea     r13, [r13 + rax * 4 + 2 + 6 + 4 + 5 + 4 + 6]
+    test    byte [rbx + httpasm_tls13_connection.tls12], T2_SESSION
+    jz      .no_tls12_room
+    mov     rax, [rbx + httpasm_tls13_connection.session]
+    movzx   eax, word [rax + CS_TICKET_LENGTH]
+    add     r13, rax
+.no_tls12_room:
     cmp     r14d, CH_RETRY
     jne     .first_room
     movzx   edi, word [rbx + httpasm_tls13_connection.group]
@@ -1188,9 +1258,15 @@ ha_tls_client_hello:
     lea     rsi, [rbx + httpasm_tls13_connection.session_id]
     mov     ecx, 32
     rep     movsb
-    ; cipher_suites, our order
+    ; cipher_suites, our order - (M3 step 9) with TLS 1.2 offered, each TLS 1.3 suite's TLS 1.2
+    ; twins after them all (ECDHE_RSA's, then ECDHE_ECDSA's: cl_twins), in the same order
     mov     ecx, [r12 + httpasm_tls13_client_config.suite_count]
     lea     eax, [rcx * 2]
+    test    byte [rbx + httpasm_tls13_connection.tls12], T2_OFFERED
+    jz      .suites_counted
+    lea     eax, [rcx + rcx * 2]            ; (three a suite: its own and two twins - two octets
+    add     eax, eax                        ;  each; no scale of 6 in an address)
+.suites_counted:
     xchg    al, ah
     mov     [rdi], ax
     add     rdi, 2
@@ -1203,6 +1279,20 @@ ha_tls_client_hello:
     inc     edx
     cmp     edx, ecx
     jb      .suite
+    test    byte [rbx + httpasm_tls13_connection.tls12], T2_OFFERED
+    jz      .suites_done
+    xor     edx, edx
+.twin:
+    movzx   eax, word [r12 + httpasm_tls13_client_config.suites + rdx * 2]
+    sub     eax, HTTPASM_TLS_AES_128_GCM_SHA256 ; 0, 1, 2 (init holds the list to the three)
+    lea     rsi, [rel cl_twins]
+    mov     eax, [rsi + rax * 4]
+    mov     [rdi], eax                      ; the two twins, big-endian as stored
+    add     rdi, 4
+    inc     edx
+    cmp     edx, ecx
+    jb      .twin
+.suites_done:
     mov     word [rdi], 0x0001              ; legacy_compression_methods: null alone (01 00)
     add     rdi, 2
     mov     r15, rdi                        ; the extensions' length, set at the end
@@ -1235,9 +1325,14 @@ ha_tls_client_hello:
     mov     byte [rdi + 4], 1               ; inner
     add     rdi, 5
 .versions_listed:
-    ; supported_versions: TLS 1.3 alone (until M3)
+    ; supported_versions: TLS 1.3, and (M3 step 9, T2_OFFERED) TLS 1.2 after it
     lea     rsi, [rel cl_versions]
     mov     ecx, 7
+    test    byte [rbx + httpasm_tls13_connection.tls12], T2_OFFERED
+    jz      .versions_copy
+    lea     rsi, [rel cl_versions12]
+    mov     ecx, 9
+.versions_copy:
     rep     movsb
     ; supported_groups, our order
     mov     ecx, [r12 + httpasm_tls13_client_config.group_count]
@@ -1314,13 +1409,29 @@ ha_tls_client_hello:
     mov     [rdi + 2], cx
     mov     rdi, r13
     ; signature_algorithms: the 11 schemes the engine verifies, as our CertificateRequest lists
-    ; them (ha_tls_request: ha_tls_verify checks a server's scheme against the same octets)
+    ; them (ha_tls_request: ha_tls_verify checks a server's scheme against the same octets) -
+    ; (M3 step 9) with TLS 1.2 offered, rsa_pkcs1_sha256/384/512 after them (TLS 1.2's own
+    ; codes, which RFC 9846 4.2.3 lets a TLS 1.3 hello carry for older servers; a TLS 1.3
+    ; server's CertificateVerify is still held to the 11)
+    test    byte [rbx + httpasm_tls13_connection.tls12], T2_OFFERED
+    jnz     .schemes12
     mov     dword [rdi], 0x18000D00         ; 00 0d 00 18
     mov     word [rdi + 4], 0x1600          ; 00 16: 11 schemes
+    jmp     .schemes_head
+.schemes12:
+    mov     dword [rdi], 0x1E000D00         ; 00 0d 00 1e
+    mov     word [rdi + 4], 0x1C00          ; 00 1c: 14 schemes
+.schemes_head:
     add     rdi, 6
     lea     rsi, [rel ha_tls_request + TE_REQUEST_LENGTH - 22]
     mov     ecx, 22
     rep     movsb
+    test    byte [rbx + httpasm_tls13_connection.tls12], T2_OFFERED
+    jz      .schemes_done
+    mov     dword [rdi], 0x01050104         ; 04 01 05 01
+    mov     word [rdi + 4], 0x0106          ; 06 01
+    add     rdi, 6
+.schemes_done:
     ; application_layer_protocol_negotiation (RFC 7301 3.1; 4f): the configuration's list, our
     ; order of preference (the server chooses by its own)
     mov     rsi, [r12 + httpasm_tls13_client_config.alpn]
@@ -1338,10 +1449,37 @@ ha_tls_client_hello:
     rep     movsb
 .limit:
     ; record_size_limit (RFC 8449 4; 4f): 2^14 + 1, the most TLS 1.3 allows - we take whole
-    ; records, and advertising it lets a server state its own limit (4's SHOULD)
+    ; records, and advertising it lets a server state its own limit (4's SHOULD; a TLS 1.2 server
+    ; reads more than its 2^14 as 2^14: 4-p6#2, it MUST NOT enforce the bound)
     mov     dword [rdi], 0x02001C00         ; 00 1c 00 02
     mov     word [rdi + 4], 0x0140          ; 40 01
     add     rdi, 6
+    ; (M3 step 9) TLS 1.2's own, offered beside 1.3: ec_point_formats - uncompressed alone (RFC
+    ; 8422 5.1.2) -, extended_master_secret (RFC 7627 5.2: every hello of ours), renegotiation_info
+    ; empty (RFC 5746 3.4: an initial handshake's), session_ticket - empty to ask for a ticket (RFC
+    ; 5077 3.2), or a TLS 1.2 session's ticket to resume it (3.4)
+    test    byte [rbx + httpasm_tls13_connection.tls12], T2_OFFERED
+    jz      .tls12_offered
+    mov     dword [rdi], 0x02000B00         ; 00 0b 00 02
+    mov     word [rdi + 4], 0x0001          ; 01 00
+    mov     dword [rdi + 6], 0x00001700     ; 00 17 00 00
+    mov     dword [rdi + 10], 0x010001FF    ; ff 01 00 01
+    mov     byte [rdi + 14], 0              ; 00
+    mov     word [rdi + 15], 0x2300         ; 00 23
+    add     rdi, 17
+    xor     ecx, ecx
+    test    byte [rbx + httpasm_tls13_connection.tls12], T2_SESSION
+    jz      .ticket_length
+    mov     rsi, [rbx + httpasm_tls13_connection.session]
+    movzx   ecx, word [rsi + CS_TICKET_LENGTH]
+    add     rsi, CS_TICKET
+.ticket_length:
+    mov     eax, ecx
+    xchg    al, ah
+    mov     [rdi], ax
+    add     rdi, 2
+    rep     movsb                           ; (no ticket: nothing)
+.tls12_offered:
     ; compress_certificate (RFC 8879 3; 4g) when the configuration takes compressed certificates:
     ; its algorithms, our order (tls/compression.asm)
     mov     esi, [r12 + httpasm_tls13_client_config.compression]
@@ -1641,6 +1779,8 @@ ha_tls_client_message:
     cmp     ecx, TC_WAIT_SH
     jne     .unexpected                     ; (never: a client is in one of these, FAILED
                                             ; does not call in)
+    test    eax, eax
+    jz      .hello_request                  ; (M3 step 9: HelloRequest, 0 - TLS 1.2's)
     cmp     eax, HTTPASM_TLS_SERVER_HELLO
     jne     .unexpected
 
@@ -1659,7 +1799,7 @@ ha_tls_client_message:
     add     edx, 35 + 3                     ; past the session id, the suite, the compression
     cmp     rdx, rcx
     ja      .sh_rules                       ; cut short
-    je      .protocol_version               ; no extensions at all: TLS 1.2 or older chose
+    je      .older                          ; no extensions at all: TLS 1.2 or older chose
     lea     rax, [rdx + 2]
     cmp     rax, rcx
     ja      .sh_rules
@@ -1671,7 +1811,7 @@ ha_tls_client_message:
     jne     .sh_rules                       ; not the rest of the body
 .sh_walk:
     cmp     rdx, rcx
-    je      .protocol_version               ; walked them all: no supported_versions
+    je      .older                          ; walked them all: no supported_versions
     lea     rax, [rdx + 4]
     cmp     rax, rcx
     ja      .sh_rules
@@ -2602,6 +2742,39 @@ ha_tls_client_message:
 .missing:
     mov     eax, -HTTPASM_TLS_ALERT_MISSING_EXTENSION
     jmp     .answer
+.older:
+    ; (M3 step 9) a ServerHello of TLS 1.2 or older (no supported_versions): tls/client12.asm's when
+    ; our first hello offered TLS 1.2 (T2_OFFERED) - a retry settled TLS 1.3 (RFC 9846 4.1.4: the
+    ; ServerHello after a HelloRetryRequest keeps its version), so after one it is refused too;
+    ; and a hello that offered 0-RTT (TF_EARLY_OFFERED: its early data may already be out) fails
+    ; the connection on a TLS 1.2 answer (RFC 9846 E.3: a client that attempts 0-RTT MUST fail a
+    ; connection whose ServerHello is TLS 1.2's or older - protocol_version)
+    test    byte [rbx + httpasm_tls13_connection.tls12], T2_OFFERED
+    jz      .protocol_version
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_RETRIED
+    jnz     .protocol_version
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_EARLY_OFFERED
+    jnz     .protocol_version
+    mov     rsi, r12
+    mov     rdx, r13
+    call    ha_tls12_client_hello           ; -> eax = TM_* flags, or minus an alert
+    jmp     .answer
+.hello_request:
+    ; (M3 step 9) a HelloRequest before the ServerHello: with TLS 1.2 offered (T2_OFFERED) and no
+    ; retry behind us (a retry settled TLS 1.3), the server may be TLS 1.2's, whose HelloRequest
+    ; "can be sent at any time" and is ignored by a client in the middle of a handshake (RFC 5246
+    ; 7.4, 7.4.1.1 - as OpenSSL's client ignores one before its ServerHello): tls/client12.asm's
+    ; rule - an empty body (decode_error otherwise), never in the transcript, counted among the
+    ; records that bring nothing. Without TLS 1.2 offered, a type TLS 1.3 reserves (RFC 9846 B):
+    ; unexpected_message
+    test    byte [rbx + httpasm_tls13_connection.tls12], T2_OFFERED
+    jz      .unexpected
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_RETRIED
+    jnz     .unexpected
+    mov     rsi, r12
+    mov     rdx, r13
+    call    ha_tls12_client_message         ; -> eax = 0, or minus an alert
+    jmp     .answer
 .protocol_version:
     mov     eax, -HTTPASM_TLS_ALERT_PROTOCOL_VERSION
     jmp     .answer
@@ -3286,7 +3459,10 @@ ha_tls_client_message:
 ;   flags when the engine validated the server's chain - here or behind the session resumed -
 ;   and the reference identity's hash; 8b: HTTPASM_TLS_TICKET_CT beside it when the engine judged
 ;   that chain's SCTs compliant, likewise) - then the ticket, into out[0..capacity),
-;   for httpasm_tls13_client_init to resume with. Returns its octets; 0 when there is no such
+;   for httpasm_tls13_client_init to resume with. (M3 step 9) A TLS 1.2 connection's: the session
+;   the server's NewSessionTicket made (the CONNECTED event's HTTPASM_TLS_EVENT_SESSION, index 0),
+;   HTTPASM_TLS_TICKET_TLS12 in its flags, its PSK the 48-octet master secret, no 0-RTT. Returns
+;   its octets; 0 when there is no such
 ;   ticket (index past the count, no TICKET event since the last call, a server connection); or
 ;   minus the octets it needs when capacity is too small (nothing written). The session holds the
 ;   PSK, a secret: the caller keeps it as it keeps keys, and wipes it. A leaf: clobbers rax, rcx,
@@ -3329,6 +3505,12 @@ httpasm_tls13_session_save:
 .ct_compliant:
     or      al, HTTPASM_TLS_TICKET_CT
 .flags_set:
+    ; (M3 step 9) a TLS 1.2 connection's session: HTTPASM_TLS_TICKET_TLS12 - resumed by TLS 1.2's
+    ; session_ticket alone, its PSK the master secret
+    test    byte [rdi + httpasm_tls13_connection.tls12], T2_ON
+    jz      .version_flagged
+    or      al, HTTPASM_TLS_TICKET_TLS12
+.version_flagged:
     mov     [rdx + CS_FLAGS], al
     movzx   eax, word [rdi + httpasm_tls13_connection.suite]
     mov     [rdx + CS_SUITE], ax
@@ -3343,6 +3525,10 @@ httpasm_tls13_session_save:
     xor     eax, eax
     mov     [rdx + CS_PSK_LENGTH], rax      ; (its octet, the limit and the rest: zero)
     movzx   eax, byte [rdi + httpasm_tls13_connection.hash_length]
+    test    byte [rdi + httpasm_tls13_connection.tls12], T2_ON
+    jz      .psk_sized
+    mov     eax, 48                         ; (M3 step 9: TLS 1.2's master secret, whatever the hash)
+.psk_sized:
     mov     [rdx + CS_PSK_LENGTH], al
     movzx   eax, word [rdi + httpasm_tls13_connection.peer_limit]
     mov     [rdx + CS_LIMIT], ax            ; (4f: the server's limit, 0-RTT's bound)

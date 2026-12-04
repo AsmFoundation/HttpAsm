@@ -57,6 +57,11 @@ extern httpasm_tls13_export                  ; (M2 step 6: httpasm_tls13_exporte
 extern httpasm_tls13_key_update_read
 extern ha_tls_server_message
 extern ha_tls_client_message
+extern httpasm_tls12_record_length          ; (M3 step 9: TLS 1.2's records, tls/record12.asm)
+extern httpasm_tls12_open
+extern httpasm_tls12_seal
+extern ha_tls12_server_message              ; (tls/server12.asm)
+extern ha_tls12_client_message              ; (tls/client12.asm)
 
 section .rodata
 te_ccs:         db 1                ; change_cipher_spec's one octet (ha_tls_fail's, a client's)
@@ -122,12 +127,33 @@ ha_tls_now:
 ;   ha_tls_transcript_add    rsi = octets, rdx = their count: appended
 ;   ha_tls_transcript_hash   rdi = out: the hash so far, .hash_length octets (a copy of the
 ;                            running context finalized: the transcript goes on)
+;   ha_tls_transcript_digest rdi = out, esi = HTTPASM_HASH_SHA256 or _SHA384: the hash so far
+;                            under that hash (M3 step 9: a TLS 1.2 CertificateVerify's), eax =
+;                            its octets, or 0 when the transcript does not run under it
 ; Each takes rbx = the connection and clobbers the caller-saved registers.
+; (M3 step 9) With the .tls12 byte's T2_TWO_HASHES, init and add run a second transcript in
+; .auth_base under the other of the two hashes (SHA-384 beside a SHA-256 suite's, SHA-256 beside a
+; SHA-384 one's): a TLS 1.2 server that asks for the client's certificate runs both from the
+; ClientHello on, since the client's CertificateVerify may sign under either (RFC 5246 7.4.8) and
+; the handshake's messages are not kept to hash again. Every caller of add gets both for free; the
+; bit is never set on a TLS 1.3 connection (whose .auth_base has its own uses), so TLS 1.3 pays one
+; byte test per message.
 ; -----------------------------------------------------------------------------
 global ha_tls_transcript_init:function hidden (ha_tls_transcript_init.end - ha_tls_transcript_init)
 align 16
 ha_tls_transcript_init:
     sub     rsp, 8
+    test    byte [rbx + httpasm_tls13_connection.tls12], T2_TWO_HASHES
+    jz      .one
+    ; (M3 step 9) the other hash's transcript, empty, in .auth_base
+    lea     rdi, [rbx + httpasm_tls13_connection.auth_base]
+    cmp     byte [rbx + httpasm_tls13_connection.hash], HTTPASM_HASH_SHA384
+    je      .other256
+    call    httpasm_sha384_init
+    jmp     .one
+.other256:
+    call    httpasm_sha256_init
+.one:
     lea     rdi, [rbx + httpasm_tls13_connection.transcript]
     cmp     byte [rbx + httpasm_tls13_connection.hash], HTTPASM_HASH_SHA384
     je      .sha384
@@ -143,6 +169,8 @@ ha_tls_transcript_init:
 global ha_tls_transcript_add:function hidden (ha_tls_transcript_add.end - ha_tls_transcript_add)
 align 16
 ha_tls_transcript_add:
+    test    byte [rbx + httpasm_tls13_connection.tls12], T2_TWO_HASHES
+    jnz     .both
     sub     rsp, 8
     lea     rdi, [rbx + httpasm_tls13_connection.transcript]
     cmp     byte [rbx + httpasm_tls13_connection.hash], HTTPASM_HASH_SHA384
@@ -153,6 +181,84 @@ ha_tls_transcript_add:
 .sha384:
     call    httpasm_sha512_update           ; (SHA-384's update is SHA-512's)
     add     rsp, 8
+    ret
+.both:
+    ; (M3 step 9) T2_TWO_HASHES: the octets into the suite's transcript, then into the other
+    ; hash's in .auth_base (the octets kept over the first update: the callee may clobber rsi, rdx)
+    push    r12
+    push    r13
+    sub     rsp, 8                          ; (two pushes + 8: rsp 16-aligned at the calls)
+    mov     r12, rsi
+    mov     r13, rdx
+    lea     rdi, [rbx + httpasm_tls13_connection.transcript]
+    cmp     byte [rbx + httpasm_tls13_connection.hash], HTTPASM_HASH_SHA384
+    je      .both384
+    call    httpasm_sha256_update           ; the suite's: SHA-256
+    lea     rdi, [rbx + httpasm_tls13_connection.auth_base]
+    mov     rsi, r12
+    mov     rdx, r13
+    call    httpasm_sha512_update           ; the other: SHA-384
+    jmp     .both_done
+.both384:
+    call    httpasm_sha512_update           ; the suite's: SHA-384
+    lea     rdi, [rbx + httpasm_tls13_connection.auth_base]
+    mov     rsi, r12
+    mov     rdx, r13
+    call    httpasm_sha256_update           ; the other: SHA-256
+.both_done:
+    add     rsp, 8
+    pop     r13
+    pop     r12
+    ret
+.end:
+
+global ha_tls_transcript_digest:function hidden (ha_tls_transcript_digest.end - ha_tls_transcript_digest)
+align 16
+ha_tls_transcript_digest:
+    ; the suite's own hash: the transcript's snapshot as ha_tls_transcript_hash makes it
+    movzx   eax, byte [rbx + httpasm_tls13_connection.hash]
+    cmp     esi, eax
+    jne     .other
+    sub     rsp, 8                          ; (rsp 16-aligned at the call)
+    call    ha_tls_transcript_hash
+    add     rsp, 8
+    movzx   eax, byte [rbx + httpasm_tls13_connection.hash_length]
+    ret
+.other:
+    ; the other one, when T2_TWO_HASHES runs it in .auth_base: a copy finalized (the transcript
+    ; goes on); 0 otherwise - a hash nobody ran over these messages, the caller's refusal
+    xor     eax, eax
+    test    byte [rbx + httpasm_tls13_connection.tls12], T2_TWO_HASHES
+    jz      .none
+    cmp     esi, HTTPASM_HASH_SHA256
+    je      .copy
+    cmp     esi, HTTPASM_HASH_SHA384
+    jne     .none                           ; (SHA-512 and the rest: no transcript of theirs)
+.copy:
+    push    r12
+    push    r13
+    sub     rsp, httpasm_sha512_ctx_size + 8    ; a copy of the context (two pushes + this: aligned)
+    mov     r12, rdi
+    mov     r13d, esi
+    lea     rsi, [rbx + httpasm_tls13_connection.auth_base]
+    mov     rdi, rsp
+    mov     ecx, httpasm_sha512_ctx_size / 8
+    rep     movsq
+    mov     rdi, rsp
+    mov     rsi, r12
+    cmp     r13d, HTTPASM_HASH_SHA384
+    je      .final384
+    call    httpasm_sha256_final
+    mov     eax, 32
+    jmp     .copied
+.final384:
+    call    httpasm_sha384_final
+    mov     eax, 48
+.copied:
+    add     rsp, httpasm_sha512_ctx_size + 8    ; (a transcript's hash is public: no wipe)
+    pop     r13
+    pop     r12
+.none:
     ret
 .end:
 
@@ -268,10 +374,11 @@ ha_tls_out_plain:
 
 ; -----------------------------------------------------------------------------
 ; ha_tls_out_split: rbx = the connection, rdx = a handshake message (a ClientHello: 4f5's outer
-;   hello, or a GREASE one, may pass 2^14 octets), rcx = its octets -> eax = 0 with it queued as
-;   plaintext handshake records of 2^14 octets each and one of the rest (RFC 9846 5.1: a
-;   handshake message may span records; the initial hello's records 0x0301, a second hello's
-;   0x0303), or -HTTPASM_TLS_ALERT_INTERNAL_ERROR when the output
+;   hello, or a GREASE one, may pass 2^14 octets; M3 step 9: a TLS 1.2 server's whole plaintext
+;   flight, or a TLS 1.2 client's, its messages one after the other), rcx = its octets -> eax = 0
+;   with it queued as plaintext handshake records of 2^14 octets each and one of the rest (RFC
+;   9846 5.1: a handshake message may span records; the initial hello's records 0x0301, a second
+;   hello's and TLS 1.2's flights 0x0303), or -HTTPASM_TLS_ALERT_INTERNAL_ERROR when the output
 ;   cannot hold them (the caller measured the room for the message and a header per 2^14 octets:
 ;   never then). A message built in place, where the output's next record's content goes, stays
 ;   there: before each record past the first, the rest moves 5 octets up (backward: the move
@@ -309,8 +416,15 @@ ha_tls_out_split:
     ; (M2 step 6) an initial ClientHello's records carry legacy_record_version 0x0301, as RFC
     ; 9846 5.1 recommends for old servers that read it as the client's highest version; a second
     ; hello's, after a HelloRetryRequest (TF_RETRIED: set before it is built), keep 0x0303 (a
-    ; MUST there). The record just queued ends at the output's end.
+    ; MUST there). (M3 step 9) A server's flight split here (TLS 1.2's, its messages in plaintext
+    ; records) keeps 0x0303: the version it negotiated (RFC 5246 6.2.1); so does a TLS 1.2
+    ; client's flight after the ServerHello (T2_ON: Certificate, ClientKeyExchange,
+    ; CertificateVerify). The record just queued ends at the output's end.
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_CLIENT
+    jz      .versioned
     test    dword [rbx + httpasm_tls13_connection.flags], TF_RETRIED
+    jnz     .versioned
+    test    byte [rbx + httpasm_tls13_connection.tls12], T2_ON
     jnz     .versioned
     mov     rdi, [rbx + httpasm_tls13_connection.output]
     add     rdi, [rbx + httpasm_tls13_connection.output_end]
@@ -332,9 +446,11 @@ ha_tls_out_split:
 ; ha_tls_out_record: rbx = the connection, esi = the content type, rdx = the content, rcx = its
 ;   octets (a few: an alert, a KeyUpdate, a post-handshake CertificateRequest), r8d = 1 when the
 ;   alert reserve may be used: one record, sealed under .write once TF_WRITE_KEY is set (6.2:
-;   alerts are protected once keys are in use), plaintext before. -> eax = 0, or nonzero when it
-;   does not fit or the key refuses (its record limit, or a content over the peer's
-;   record_size_limit). Nothing is queued then.
+;   alerts are protected once keys are in use), plaintext before - TLS 1.2's record under a TLS
+;   1.2 connection (M3 step 9: httpasm_tls12_seal, the content type outside; our Finished and
+;   alerts after our ChangeCipherSpec). -> eax = 0, or nonzero when it does not fit or the key
+;   refuses (its record limit, or a content over the peer's record_size_limit). Nothing is
+;   queued then.
 ; -----------------------------------------------------------------------------
 global ha_tls_out_record:function hidden (ha_tls_out_record.end - ha_tls_out_record)
 align 16
@@ -351,6 +467,8 @@ ha_tls_out_record:
     mov     r14, rcx
     mov     edx, r8d
     call    ha_tls_out_free
+    test    byte [rbx + httpasm_tls13_connection.tls12], T2_ON
+    jnz     .tls12
     lea     r15, [r14 + HTTPASM_TLS_RECORD_HEADER + 1 + HTTPASM_TLS_TAG]
     cmp     rax, r15
     jb      .refused
@@ -363,11 +481,27 @@ ha_tls_out_record:
     mov     r9, [rbx + httpasm_tls13_connection.output]
     add     r9, [rbx + httpasm_tls13_connection.output_end]
     call    httpasm_tls13_seal
+.sealed:
     test    rax, rax
     js      .refused
     add     [rbx + httpasm_tls13_connection.output_end], rax
     xor     eax, eax
     jmp     .done
+.tls12:
+    ; (M3 step 9) TLS 1.2's record (tls/record12.asm): the type outside, AES-GCM's explicit nonce
+    ; (counted for either AEAD: 8 octets more than ChaCha20-Poly1305 needs, never less)
+    lea     r15, [r14 + HTTPASM_TLS_RECORD_HEADER + HTTPASM_TLS12_EXPLICIT_NONCE + HTTPASM_TLS_TAG]
+    cmp     rax, r15
+    jb      .refused
+    lea     rdi, [rbx + httpasm_tls13_connection.write]   ; seal(key, type, content, length, out, capacity)
+    mov     esi, r12d
+    mov     rdx, r13
+    mov     rcx, r14
+    mov     r8, [rbx + httpasm_tls13_connection.output]
+    add     r8, [rbx + httpasm_tls13_connection.output_end]
+    mov     r9, r15
+    call    httpasm_tls12_seal
+    jmp     .sealed
 .refused:
     mov     eax, -1
 .done:
@@ -678,9 +812,11 @@ ha_tls_fail:
 ;   of session tickets SHOULD go too), rather than whenever the caller wipes the connection.
 ;   Gone: the key schedule's secrets (.secret through .resumption: handshake or master secret,
 ;   the traffic secrets, exporter and resumption secrets), both record keys (an alert of ours is
-;   sealed and queued before this runs), a client's session PSK, the tickets it kept for sessions
-;   (none can be saved from a failed connection), the ECH span's HPKE context, and a client's
-;   shares' private parts (its peer span, until the server's Certificate puts the chain there).
+;   sealed and queued before this runs), a client's session PSK (a TLS 1.2 session's master
+;   secret, M3 step 9), a TLS 1.2 server's ECDHE private parts (.kex_private), the tickets it
+;   kept for sessions (none can be saved from a failed connection), the ECH span's HPKE context,
+;   and a client's shares' private parts (its peer span, until the server's Certificate puts the
+;   chain there).
 ;   Kept: what the caller may still read - the state and alert, the queued output, the peer's
 ;   chain, a rejected ECH's retry configs. Every call answers the failure from now on, so nothing
 ;   reads what went. (M2 step 6: before it, a failed connection kept its keys until the wipe.)
@@ -698,6 +834,9 @@ ha_tls_forget:
     rep     stosb
     lea     rdi, [rbx + httpasm_tls13_connection.psk]
     mov     ecx, 48
+    rep     stosb
+    lea     rdi, [rbx + httpasm_tls13_connection.kex_private]   ; (M3 step 9) a TLS 1.2 server's
+    mov     ecx, 72                                             ; ECDHE private parts
     rep     stosb
     mov     [rbx + httpasm_tls13_connection.tickets_pending], eax
     lea     rdi, [rbx + httpasm_tls13_connection.tickets]
@@ -809,6 +948,15 @@ ha_tls_key_update_send:
 ; -----------------------------------------------------------------------------
 align 16
 ha_tls_message:
+    ; (M3 step 9) TLS 1.2: every message is its role's, before the handshake completes and after
+    ; (tls/server12.asm refuses a renegotiation's ClientHello; no KeyUpdate exists in TLS 1.2, nor
+    ; post-handshake authentication: whatever else comes is unexpected_message there)
+    test    byte [rbx + httpasm_tls13_connection.tls12], T2_ON
+    jz      .tls13
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_CLIENT
+    jz      ha_tls12_server_message         ; (a tail call)
+    jmp     ha_tls12_client_message         ; (a tail call: M3 step 9c)
+.tls13:
     cmp     dword [rbx + httpasm_tls13_connection.state], TS_CONNECTED
     je      .post
     mov     dword [rbx + httpasm_tls13_connection.ignored], 0  ; a handshake message is progress
@@ -1071,7 +1219,18 @@ httpasm_tls13_receive:
 .typed:
     mov     rdi, r12
     mov     rsi, r13
+    ; (M3 step 9) a TLS 1.2 peer's protected records keep their own type and are framed by TLS
+    ; 1.2's bound, 2^14 + 2048 octets of any type (RFC 5246 6.2.3; httpasm_tls12_open holds the
+    ; plaintext to 2^14); before its keys, TLS 1.3's framing is TLS 1.2's plaintext rule (6.2.1)
+    test    byte [rbx + httpasm_tls13_connection.tls12], T2_ON
+    jz      .frame13
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_READ_KEY
+    jz      .frame13
+    call    httpasm_tls12_record_length
+    jmp     .framed
+.frame13:
     call    httpasm_tls_record_length
+.framed:
     test    rax, rax
     jz      .done                           ; not whole yet (rax 0)
     js      .alert_answer                   ; record_overflow
@@ -1103,6 +1262,8 @@ httpasm_tls13_receive:
     jz      .unexpected                     ; no handshake record is empty (5.1)
     jmp     .handshake
 .protected:
+    test    byte [rbx + httpasm_tls13_connection.tls12], T2_ON
+    jnz     .open12
     cmp     eax, HTTPASM_TLS_CONTENT_ALERT
     jne     .open
     ; a plaintext alert under the peer's keys: a peer that failed before it had its keys, until
@@ -1141,6 +1302,32 @@ httpasm_tls13_receive:
     jne     .unexpected                     ; a protected change_cipher_spec, or another type (5)
     test    rdx, rdx
     jz      .unexpected
+    jmp     .handshake
+.open12:
+    ; (M3 step 9) TLS 1.2 under the peer's key (its ChangeCipherSpec came): every record keeps its
+    ; type outside (RFC 5246 6.2.3.3), the additional data covering it - an alert, a handshake
+    ; message (Finished, or a renegotiation's hello) or application data. A type below the alert's
+    ; never comes here - the first octet's check refused all but 20 to 23, and 20 went to .ccs -
+    ; so this compare is a guard on that dispatch, not a path (tests/coverage/unreachable.tsv)
+    cmp     eax, HTTPASM_TLS_CONTENT_ALERT
+    jb      .unexpected
+    lea     rdi, [rbx + httpasm_tls13_connection.read]
+    mov     rsi, r12
+    mov     rdx, r13
+    lea     rcx, [rsp + 8]                  ; (the plaintext's place)
+    call    httpasm_tls12_open
+    test    rax, rax
+    js      .alert_answer                   ; (no early data to skip in TLS 1.2: any refusal ends it)
+    mov     rsi, [rsp + 8]
+    mov     rdx, rax                        ; the plaintext's octets
+    movzx   eax, byte [r12]
+    cmp     eax, HTTPASM_TLS_CONTENT_APPLICATION_DATA
+    je      .data
+    HA_DECLASSIFY_MEM rsi, rdx              ; (public by design: the peer's alert or message)
+    cmp     eax, HTTPASM_TLS_CONTENT_ALERT
+    je      .alert
+    test    rdx, rdx
+    jz      .unexpected                     ; (an empty handshake record: RFC 5246 6.2.1)
     jmp     .handshake
 .open_failed:
     ; rejected early data: records the handshake key cannot open are dropped, up to a bound
@@ -1207,6 +1394,8 @@ httpasm_tls13_receive:
     mov     [r14 + httpasm_tls13_event.length], rdx
     jmp     .consumed
 .ccs:
+    test    byte [rbx + httpasm_tls13_connection.tls12], T2_ON
+    jnz     .ccs12
     ; change_cipher_spec (Appendix E.4): plaintext, the one octet 0x01, after the first
     ; ClientHello and before the peer's Finished, between messages; dropped
     cmp     dword [rbx + httpasm_tls13_connection.state], TS_START
@@ -1224,12 +1413,44 @@ httpasm_tls13_receive:
     cmp     dword [rbx + httpasm_tls13_connection.ignored], TE_IGNORED_MAX
     ja      .unexpected
     jmp     .consumed
+.ccs12:
+    ; (M3 step 9) TLS 1.2's ChangeCipherSpec (RFC 5246 7.1): the one octet 1, plaintext, between
+    ; messages, where the role waits for it (a server after the client's ClientKeyExchange or
+    ; CertificateVerify, a client after the server's last message before it): the peer's records
+    ; are protected from the next one on, under the key the role made (.read). Anywhere else -
+    ; a second one, one before the keys, one inside a message - unexpected_message (7.1: "if the
+    ; ChangeCipherSpec message is received before the client key exchange..., unexpected_message")
+    cmp     r13, HTTPASM_TLS_RECORD_HEADER + 1
+    jne     .unexpected
+    cmp     byte [r12 + HTTPASM_TLS_RECORD_HEADER], 1
+    jne     .unexpected
+    cmp     qword [rbx + httpasm_tls13_connection.message_length], 0
+    jne     .unexpected
+    mov     eax, [rbx + httpasm_tls13_connection.state]
+    mov     ecx, TS12_WAIT_FINISHED
+    cmp     eax, TS12_WAIT_CCS
+    je      .ccs12_on
+    mov     ecx, TC12_WAIT_FINISHED
+    cmp     eax, TC12_WAIT_CCS
+    jne     .unexpected
+.ccs12_on:
+    mov     [rbx + httpasm_tls13_connection.state], ecx
+    or      dword [rbx + httpasm_tls13_connection.flags], TF_READ_KEY
+    mov     dword [rbx + httpasm_tls13_connection.ignored], 0   ; (progress)
+    jmp     .consumed
 .handshake:
     ; (after our close_notify the peer's messages are still read: a KeyUpdate keeps its side's
     ; key moving, 6.1 closes one direction only)
     call    ha_tls_handshake
     test    eax, eax
     js      .alert_answer
+    ; (M3 step 9) a TLS 1.2 renegotiation request refused (its warning queued: the connection goes
+    ; on) is NONE's flag, for a caller to whom a renegotiation is an error of its own (HTTP/2: RFC
+    ; 9113 9.2.1); it comes after the handshake alone, so no other TM_* bit comes beside it
+    test    eax, TM_RENEGOTIATION
+    jz      .renegotiation_known
+    or      dword [r14 + httpasm_tls13_event.flags], HTTPASM_TLS_EVENT_RENEGOTIATION
+.renegotiation_known:
     test    eax, TM_AUTHENTICATED
     jnz     .authenticated
     test    eax, TM_TICKET
@@ -1256,6 +1477,16 @@ httpasm_tls13_receive:
     or      ecx, HTTPASM_TLS_EVENT_VERIFIED ; (6f) the peer's chain validated: here, or behind
                                             ; the session or ticket resumed
 .verified_known:
+    ; (M3 step 9) a TLS 1.2 client's session, the server's NewSessionTicket kept since it came
+    ; inside the handshake (tls/client12.asm made it pending as the server's Finished verified
+    ; it): SESSION, the length 1 as a TICKET event counts. Never set otherwise - this call's
+    ; start cleared what an earlier call left pending
+    mov     eax, [rbx + httpasm_tls13_connection.tickets_pending]
+    test    eax, eax
+    jz      .session_known
+    or      ecx, HTTPASM_TLS_EVENT_SESSION
+    mov     [r14 + httpasm_tls13_event.length], rax
+.session_known:
     mov     [r14 + httpasm_tls13_event.flags], ecx
     jmp     .consumed
 .ticket:
@@ -1289,6 +1520,13 @@ httpasm_tls13_receive:
     jz      .close_notify
     cmp     eax, HTTPASM_TLS_ALERT_USER_CANCELED
     je      .nothing                        ; a warning: close_notify follows it (6.1)
+    ; (M3 step 9) TLS 1.2: an alert of level warning (1) is one (RFC 5246 7.2.2: no_renegotiation,
+    ; a server's unrecognized_name before its ServerHello, ...): taken among the records that
+    ; bring nothing (TE_IGNORED_MAX in a row); TLS 1.3's are all errors whatever their level (9846 6)
+    test    byte [rbx + httpasm_tls13_connection.tls12], T2_ON
+    jz      .peer_failed
+    cmp     byte [rsi], 1
+    je      .nothing
 .peer_failed:
     ; any other alert, unknown ones too, is an error alert whatever its level (6)
     mov     dword [rbx + httpasm_tls13_connection.state], TS_FAILED
@@ -1385,8 +1623,13 @@ httpasm_tls13_output_done:
 ;   and the output could not take when the request was read goes first (4.7.3; it goes at once
 ;   otherwise: ha_tls_message's .key_update); data sealed ends the requests' shared answer
 ;   (TFB_UPDATE_ANSWERED). Under AES-GCM a KeyUpdate of ours goes before the write key's 2^24.5
-;   records run out (5.5), so the key never refuses. ha_tls_send_data's work with no caller
-;   buffer. Clobbers the caller-saved registers.
+;   records run out (5.5), so the key never refuses. (M3 step 9) A TLS 1.2 connection sends only
+;   once connected (both Finished messages verified: -1 before, a resumed server's included) and
+;   has no KeyUpdate: its records are TLS 1.2's (httpasm_tls12_seal, plaintext of up to the write
+;   key's limit), and under AES-GCM the key's last record but one ends the data - a call that can
+;   take nothing more for that reason answers -1 (close the connection: its close_notify still
+;   fits).
+;   ha_tls_send_data's work with no caller buffer. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 global httpasm_tls13_send:function (httpasm_tls13_send.end - httpasm_tls13_send)
 align 16
@@ -1456,6 +1699,15 @@ ha_tls_send_data:
     je      .done
     test    dword [rbx + httpasm_tls13_connection.flags], TF_CLOSED
     jnz     .done
+    ; (M3 step 9) TLS 1.2 sends once the handshake is complete - both Finished messages verified
+    ; (RFC 5246 7.3: "Application data MUST NOT be sent prior to the completion of the first
+    ; handshake"). A resumed server's Finished goes before the client's, so ours alone does not
+    ; settle it as TLS 1.3's 0.5-RTT data would; and no False Start (RFC 7918) for a client
+    test    byte [rbx + httpasm_tls13_connection.tls12], T2_ON
+    jz      .finished
+    cmp     dword [rbx + httpasm_tls13_connection.state], TS_CONNECTED
+    jne     .done
+.finished:
     test    dword [rbx + httpasm_tls13_connection.flags], TF_SENT_FINISHED
     jnz     .sending
     test    dword [rbx + httpasm_tls13_connection.flags], TF_EARLY_WRITE
@@ -1479,6 +1731,8 @@ ha_tls_send_data:
 .next:
     cmp     r14, r13
     jae     .taken
+    test    byte [rbx + httpasm_tls13_connection.tls12], T2_ON
+    jnz     .next12
     cmp     word [rbx + httpasm_tls13_connection.suite], HTTPASM_TLS_CHACHA20_POLY1305_SHA256
     je      .room
     cmp     qword [rbx + httpasm_tls13_connection.write + httpasm_tls13_record_key.sequence], HTTPASM_TLS_GCM_RECORDS - 2
@@ -1546,6 +1800,7 @@ ha_tls_send_data:
     call    httpasm_tls13_seal
     test    rax, rax
     js      .taken                          ; (unreachable: sizes measured, the limit kept)
+.placed:
     cmp     qword [rsp + SD_OUT], 0
     je      .queued
     mov     rcx, [rsp + SD_WRITTEN]
@@ -1559,6 +1814,62 @@ ha_tls_send_data:
     ; TFB_UPDATE_ANSWERED, covers only the requests read while we sent none)
     btr     dword [rbx + httpasm_tls13_connection.flags], TFB_UPDATE_ANSWERED
     jmp     .next
+.next12:
+    ; (M3 step 9) TLS 1.2: no KeyUpdate exists (rekeying is a renegotiation, refused), so under
+    ; AES-GCM the write key's last record but one ends the data (RFC 9325 4.4's 2^24.5 records
+    ; under one key; the last kept for our close_notify): past it nothing more is taken, and a
+    ; call that took nothing answers -1 - the connection must be closed. ChaCha20-Poly1305's
+    ; sequence numbers outlast any connection.
+    cmp     word [rbx + httpasm_tls13_connection.suite], HTTPASM_TLS_ECDHE_ECDSA_CHACHA20_POLY1305_SHA256
+    je      .room12
+    cmp     word [rbx + httpasm_tls13_connection.suite], HTTPASM_TLS_ECDHE_RSA_CHACHA20_POLY1305_SHA256
+    je      .room12
+    cmp     qword [rbx + httpasm_tls13_connection.write + httpasm_tls13_record_key.sequence], HTTPASM_TLS_GCM_RECORDS - 1
+    jb      .room12
+    test    r14, r14
+    jnz     .taken
+    mov     rax, -1
+    jmp     .done
+.room12:
+    cmp     qword [rsp + SD_OUT], 0
+    jne     .room12_caller
+    xor     edx, edx
+    call    ha_tls_out_free                 ; the output's free octets (its reserve kept)
+    jmp     .room12_known
+.room12_caller:
+    mov     rax, [rsp + SD_CAPACITY]
+    mov     rcx, [rsp + SD_WRITTEN]
+    sub     rax, [rcx]                      ; the caller's buffer's octets left
+.room12_known:
+    sub     rax, HTTPASM_TLS_RECORD_HEADER + HTTPASM_TLS12_EXPLICIT_NONCE + HTTPASM_TLS_TAG
+    jbe     .taken                          ; not even a one-octet record fits
+    mov     r15, r13
+    sub     r15, r14                        ; what is left
+    cmp     r15, rax
+    cmova   r15, rax                        ; what fits
+    mov     ecx, [rbx + httpasm_tls13_connection.write + httpasm_tls13_record_key.limit]
+    cmp     r15, rcx
+    cmova   r15, rcx                        ; one record's plaintext at most (TLS 1.2's limit
+                                            ; counts no type octet: RFC 8449 4)
+    lea     rdi, [rbx + httpasm_tls13_connection.write]   ; seal(key, type, content, length, out, capacity)
+    mov     esi, HTTPASM_TLS_CONTENT_APPLICATION_DATA
+    lea     rdx, [r12 + r14]
+    mov     rcx, r15
+    lea     r9, [r15 + HTTPASM_TLS_RECORD_HEADER + HTTPASM_TLS12_EXPLICIT_NONCE + HTTPASM_TLS_TAG]
+    mov     r8, [rsp + SD_OUT]
+    test    r8, r8
+    jz      .into_output12
+    mov     rax, [rsp + SD_WRITTEN]
+    add     r8, [rax]                       ; past the records written so far
+    jmp     .seal12
+.into_output12:
+    mov     r8, [rbx + httpasm_tls13_connection.output]
+    add     r8, [rbx + httpasm_tls13_connection.output_end]
+.seal12:
+    call    httpasm_tls12_seal
+    test    rax, rax
+    js      .taken                          ; (unreachable: sizes measured, the limit kept)
+    jmp     .placed
 .taken:
     mov     rax, r14
 .done:
@@ -1612,7 +1923,9 @@ httpasm_tls13_close:
 ;   Queues our KeyUpdate (request nonzero: update_requested, unless our last request is still
 ;   unanswered: ha_tls_key_update_send) and moves to our next write key. Returns 0, or -1 before
 ;   the handshake completed, after a failure or our close_notify, when the record does not fit,
-;   or once 2^48 - 1 updates went (4.7.3's epoch). Clobbers the caller-saved registers.
+;   once 2^48 - 1 updates went (4.7.3's epoch), or on a TLS 1.2 connection (M3 step 9: TLS 1.2
+;   has no KeyUpdate - its keys change by renegotiation alone, which the engine refuses).
+;   Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 global httpasm_tls13_key_update:function (httpasm_tls13_key_update.end - httpasm_tls13_key_update)
 align 16
@@ -1624,6 +1937,8 @@ httpasm_tls13_key_update:
     jne     .done
     test    dword [rbx + httpasm_tls13_connection.flags], TF_CLOSED
     jnz     .done
+    test    byte [rbx + httpasm_tls13_connection.tls12], T2_ON
+    jnz     .done                           ; (M3 step 9: no KeyUpdate in TLS 1.2)
     xor     eax, eax
     test    esi, esi
     setnz   al
@@ -1680,6 +1995,28 @@ httpasm_tls13_negotiated:
     ret
 .start:
     xor     eax, eax                        ; TS_START: no answer sent yet
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; int httpasm_tls13_version(const httpasm_tls13_connection *c)
+;   (M3 step 9) The protocol version the handshake negotiated: 0x0304 (TLS 1.3) or 0x0303 (TLS
+;   1.2), once settled - a server's at the ClientHello it answered, a client's at the server's
+;   ServerHello (a HelloRetryRequest settles TLS 1.3); 0 before, and after a failure that came
+;   first. The httpasm_tls13_* calls serve both versions (one engine); what TLS 1.2 lacks they
+;   refuse (KeyUpdate, the exporter, post-handshake authentication: -1). A leaf: clobbers rax, rcx.
+; -----------------------------------------------------------------------------
+global httpasm_tls13_version:function (httpasm_tls13_version.end - httpasm_tls13_version)
+align 16
+httpasm_tls13_version:
+    mov     eax, 0x0303
+    test    byte [rdi + httpasm_tls13_connection.tls12], T2_ON
+    jnz     .done
+    xor     eax, eax
+    cmp     word [rdi + httpasm_tls13_connection.suite], 0
+    je      .done                           ; nothing negotiated yet (or a failure before it)
+    mov     eax, 0x0304                     ; (a TLS 1.3 suite: TLS 1.3's code points alone)
+.done:
     ret
 .end:
 
@@ -1772,14 +2109,17 @@ httpasm_tls13_resumed:
 ;   early exporter for this one (there is no early exporter: F.5.1) - and through its close; a
 ;   failed connection forgot the secret (6), and answers -1. httpasm_tls13_export does the work:
 ;   its rules on the label (1 to 249 octets) and the length (255 Hash.length at most) are this
-;   call's. Returns 0, or -1 (nothing written: export checks before it writes). Clobbers the
-;   caller-saved registers.
+;   call's. A TLS 1.2 connection (M3 step 9) has no exporter_master_secret - RFC 5705's TLS 1.2
+;   exporter is not among the engine's documents - and answers -1. Returns 0, or -1 (nothing
+;   written: export checks before it writes). Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 global httpasm_tls13_exporter:function (httpasm_tls13_exporter.end - httpasm_tls13_exporter)
 align 16
 httpasm_tls13_exporter:
     cmp     dword [rdi + httpasm_tls13_connection.state], TS_CONNECTED
     jne     .refused                        ; (FAILED, or the handshake still going)
+    test    byte [rdi + httpasm_tls13_connection.tls12], T2_ON
+    jnz     .refused                        ; (M3 step 9: no TLS 1.2 exporter)
     ; export(hash, exporter_secret, label, label_length, context, context_length, out, length):
     ; six arguments move up one register, out and length go to the stack
     mov     rax, [rsp + 8]                  ; length, our seventh argument

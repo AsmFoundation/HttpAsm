@@ -166,7 +166,7 @@ public sealed class TlsClientInteropTests
     /// Linux wants a key it can hand OpenSSL), and the certificate's DER.</summary>
     /// <param name="kind">"rsa2048", "p256", "p384" or "p521".</param>
     /// <returns>The certificate with its key.</returns>
-    private static X509Certificate2 ServerCertificate(string kind)
+    internal static X509Certificate2 ServerCertificate(string kind)
     {
         DateTimeOffset now = DateTimeOffset.UtcNow;
         if (kind == "rsa2048")
@@ -267,10 +267,14 @@ public sealed class TlsClientInteropTests
     /// <param name="negotiated">The client's account once it ended.</param>
     /// <param name="peer">The chain the client kept.</param>
     /// <param name="ours">Our key and certificate for client authentication, or null.</param>
+    /// <param name="protocols">The versions SslStream speaks (M3 step 9: TLS 1.2 alone for the TLS 1.2 client's
+    /// tests).</param>
+    /// <param name="after">Reads the client once the server is done, before it is disposed (M3 step 9: its version),
+    /// or null.</param>
     /// <returns>The server thread's failure (null when it completed) and the line it read.</returns>
-    private static (Exception? Failure, byte[] Got) SslStreamServer(X509Certificate2 certificate, TlsCipherSuite? suite, Action<byte[]>? clientCertificate,
+    internal static (Exception? Failure, byte[] Got) SslStreamServer(X509Certificate2 certificate, TlsCipherSuite? suite, Action<byte[]>? clientCertificate,
         Action<SocketClient> drive, out (int Progress, uint Suite, uint Group, uint Scheme) negotiated, out List<byte[]> peer,
-        TlsInteropTests.Credential? ours = null)
+        TlsInteropTests.Credential? ours = null, SslProtocols protocols = SslProtocols.Tls13, Action<TlsClientHarness>? after = null)
     {
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
@@ -294,7 +298,7 @@ public sealed class TlsClientInteropTests
                 var options = new SslServerAuthenticationOptions
                 {
                     ServerCertificate = certificate,
-                    EnabledSslProtocols = SslProtocols.Tls13,
+                    EnabledSslProtocols = protocols,
                     ClientCertificateRequired = clientCertificate is not null,
                 };
                 if (suite is { } one && !OperatingSystem.IsWindows())
@@ -347,11 +351,13 @@ public sealed class TlsClientInteropTests
 
         negotiated = client.Negotiated();
         peer = client.PeerChain();
+        after?.Invoke(client);
         return (failure, got);
     }
 
     /// <summary>
-    /// openssl s_server, run for one connection (-naccept 1, TLS 1.3 only) with a credential
+    /// openssl s_server, run for one connection (-naccept 1, TLS 1.3 only - or, M3 step 9, the
+    /// version its maker names: TLS 1.2 alone for the TLS 1.2 client's tests) with a credential
     /// openssl made, its output read line by line as it comes; commands go to its standard input
     /// (a line: data for the client, or a command letter alone: "k", "K", "c").
     /// </summary>
@@ -376,10 +382,11 @@ public sealed class TlsClientInteropTests
         /// or null.</param>
         /// <param name="openssl">The openssl binary: the PATH's (3.0 in the WSL image), or (4g)
         /// tests/interop/openssl/build.sh's 3.5.9 with certificate compression.</param>
+        /// <param name="version">Its version option (M3 step 9: "-tls1_2" for TLS 1.2 alone).</param>
         /// <exception cref="TimeoutException">It did not start listening: no ACCEPT within 20
         /// seconds, an exit for another reason than a port taken, or five ports taken in a
         /// row.</exception>
-        public SServer(TlsInteropTests.Credential credential, string arguments, byte[]? trust = null, string openssl = "openssl")
+        public SServer(TlsInteropTests.Credential credential, string arguments, byte[]? trust = null, string openssl = "openssl", string version = "-tls1_3")
         {
             directory = Directory.CreateTempSubdirectory("httpasm-sserver-").FullName;
             File.WriteAllBytes(Path.Combine(directory, "key.pem"), credential.Key);
@@ -408,7 +415,7 @@ public sealed class TlsClientInteropTests
                 }
 
                 var start = new ProcessStartInfo(openssl,
-                    $"s_server -accept 127.0.0.1:{Port} -naccept 1 -tls1_3 -cert cert.der -certform DER -key key.pem {anchor} {arguments}")
+                    $"s_server -accept 127.0.0.1:{Port} -naccept 1 {version} -cert cert.der -certform DER -key key.pem {anchor} {arguments}")
                 {
                     WorkingDirectory = directory,
                     RedirectStandardInput = true,

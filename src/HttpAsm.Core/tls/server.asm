@@ -101,6 +101,7 @@ extern ha_tls_compress_listed
 extern ha_tls_compress_choose
 extern ha_tls_config_variant                ; (7c: tls/config.asm - the variants' places)
 extern ha_tls_compress_take
+extern ha_tls12_server_hello              ; (M3 step 9: tls/server12.asm)
 
 ; The frame (rbp-based: the local subroutines below are leaves but .put, which realigns)
 SV_HELLO        equ 0                               ; the ClientHello read (httpasm_tls13_hello)
@@ -332,7 +333,10 @@ httpasm_tls13_server_init:
 ;   completed, the connection failed or our close_notify sent, the client not having offered
 ;   post_handshake_auth (4.3.6-1#1), no peer-chain span (client authentication not configured
 ;   when the connection started), a request already outstanding (one at a time), the random
-;   source failing, no room in the output (drain it and call again), or a client's connection.
+;   source failing, no room in the output (drain it and call again), a client's connection, or
+;   a TLS 1.2 one (M3 step 9: TLS 1.2 has no post-handshake authentication - only a
+;   renegotiation, which the engine refuses; a TLS 1.2 hello's post_handshake_auth is never
+;   taken, so TF_POST_AUTH is clear there).
 ;   With HTTPASM_TLS_LEGACY_PKCS1 (4f2) the request lists RFC 9963's code points too, as the
 ;   handshake's does; with HTTPASM_TLS_DELEGATED_CREDENTIALS (4f3) it carries delegated_credential
 ;   (ha_tls_dc_offer: RFC 9345 4.1.2-1#1's SHALL); with .compression (4g) compress_certificate
@@ -572,19 +576,54 @@ ha_tls_server_message:
     call    .ech
     test    eax, eax
     jnz     .answer
-    ; legacy_version 0x0303 (4.2.2: a server receiving another value MUST abort with
-    ; protocol_version; TLS 1.2 and older clients, M3's, send it too), then TLS 1.3 offered
-    ; (4.3.1): the one version spoken until M3
-    cmp     word [rbp + SV_HELLO + httpasm_tls13_hello.legacy_version], 0x0303
-    jne     .protocol_version
+    ; ---- the version (M3 step 9): TLS 1.3 whenever the hello offers it (supported_versions
+    ; naming 0x0304: RFC 9325 3.1.1's preference, 4.2.2's legacy_version 0x0303 with it); TLS 1.2
+    ; when it offers that and not 1.3 - supported_versions naming 0x0303, or none and a
+    ; legacy_version of 0x0303 or more (RFC 9846 4.2.1: without the extension a server that speaks
+    ; TLS 1.2 negotiates it "even if ClientHello.legacy_version is 0x0304 or later") - unless the
+    ; configuration speaks TLS 1.3 alone; anything older protocol_version (RFC 8996: TLS 1.0 and
+    ; 1.1 MUST NOT be negotiated). A second hello (after our HelloRetryRequest) is TLS 1.3's alone.
+    ; A configuration of TLS 1.2 alone (HTTPASM_TLS_TLS12_ONLY) passes 1.3 over: the hello's 1.2
+    ; when it offers it, protocol_version when it offers 1.3 alone.
     bt      qword [rbp + SV_PRESENT], HTTPASM_TLS_EXT_SUPPORTED_VERSIONS
-    jnc     .protocol_version
+    jnc     .version_legacy
     mov     rsi, [rbp + SV_DATA + HTTPASM_TLS_EXT_SUPPORTED_VERSIONS * 8]
     movzx   ecx, byte [rsi]                 ; the list's octets (its syntax checked: pairs)
     inc     rsi
     mov     edx, 0x0304
     call    .find_pair
-    jnc     .protocol_version
+    jnc     .version_not_13
+    mov     rax, [rbx + httpasm_tls13_connection.config]
+    test    dword [rax + httpasm_tls13_server_config.flags], HTTPASM_TLS_TLS12_ONLY
+    jz      .version_13
+.version_not_13:
+    cmp     dword [rbx + httpasm_tls13_connection.state], TS_WAIT_CH2
+    je      .protocol_version
+    mov     rsi, [rbp + SV_DATA + HTTPASM_TLS_EXT_SUPPORTED_VERSIONS * 8]
+    movzx   ecx, byte [rsi]
+    inc     rsi
+    mov     edx, 0x0303
+    call    .find_pair
+    jnc     .protocol_version               ; neither: older versions alone
+    jmp     .version_12
+.version_legacy:
+    cmp     dword [rbx + httpasm_tls13_connection.state], TS_WAIT_CH2
+    je      .protocol_version
+    cmp     word [rbp + SV_HELLO + httpasm_tls13_hello.legacy_version], 0x0303
+    jb      .protocol_version               ; TLS 1.1 or older (RFC 8996)
+.version_12:
+    ; TLS 1.2: refused by a configuration of TLS 1.3 alone, and inside ECH (RFC 9849 7.1: the
+    ; inner hello is TLS 1.3's: an accepted one offering 1.2 alone is no hello a client sends)
+    mov     rax, [rbx + httpasm_tls13_connection.config]
+    test    dword [rax + httpasm_tls13_server_config.flags], HTTPASM_TLS_TLS13_ONLY
+    jnz     .protocol_version
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_ECH_ACCEPTED
+    jnz     .illegal
+    or      byte [rbx + httpasm_tls13_connection.tls12], T2_ON
+    jmp     .modes_known                    ; (pre_shared_key is TLS 1.3's: not looked at)
+.version_13:
+    cmp     word [rbp + SV_HELLO + httpasm_tls13_hello.legacy_version], 0x0303
+    jne     .protocol_version               ; (4.2.2: a TLS 1.3 hello's legacy_version is 0x0303)
     ; a PSK offered without psk_key_exchange_modes: the server MUST abort (4.3.9-2#2), whatever
     ; it would have done with the PSK
     bt      qword [rbp + SV_PRESENT], HTTPASM_TLS_EXT_PRE_SHARED_KEY
@@ -628,7 +667,17 @@ ha_tls_server_message:
     call    .sni
     test    eax, eax
     jnz     .answer
+    ; (M3 step 9) a TLS 1.2 hello: its negotiation and our flight are tls/server12.asm's, over the
+    ; hello as read here (the server name kept and the SNI callback's configuration chosen above)
+    test    byte [rbx + httpasm_tls13_connection.tls12], T2_ON
+    jz      .first_hello
+    lea     rdi, [rbp + SV_HELLO]
+    mov     rsi, r12
+    mov     rdx, r13
+    call    ha_tls12_server_hello
+    jmp     .answer
 
+.first_hello:
     ; ---- the first ClientHello: the suite, by our order among the client's (the configuration
     ; the SNI callback chose from here on)
     mov     r8, [rbx + httpasm_tls13_connection.config]
@@ -2217,6 +2266,11 @@ ha_tls_server_message:
     test    eax, eax
     jnz     .psk_skip
 .psk_opened:
+    ; (M3 step 9) a TLS 1.2 session's state (RFC 5077's ticket, under the same keys or store) is no
+    ; TLS 1.3 PSK: its .psk is a master secret and its suite TLS 1.2's (RFC 9846 E.1: no session
+    ; crosses versions) - passed over as any identity not ours
+    test    byte [rbp + SV_TICKET + httpasm_tls13_ticket_state.flags], HTTPASM_TLS_TICKET_TLS12
+    jnz     .psk_skip
     ; of the suite's hash (4.3.11: a PSK is bound to its hash; the suite was chosen first)
     movzx   eax, word [rbp + SV_TICKET + httpasm_tls13_ticket_state.suite]
     mov     ecx, HTTPASM_HASH_SHA256

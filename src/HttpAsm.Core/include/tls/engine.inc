@@ -35,6 +35,22 @@ TC_WAIT_CERT_CR     equ 18      ; a CertificateRequest or the server's Certifica
 TC_WAIT_CERT        equ 19      ; a CertificateRequest came: the server's Certificate next
 TC_WAIT_CV          equ 20      ; the server's CertificateVerify next
 TC_WAIT_FINISHED    equ 21      ; the server's Finished next
+; (M3 step 9) TLS 1.2's places (RFC 5246 7.3, Figures 1 and 2), the server's from 8 (after
+; WAIT_EOED), the client's from 24 (after TC_WAIT_FINISHED); equality only, as TLS 1.3's. The
+; ChangeCipherSpec states wait for a record, not a message: tls/engine.asm's receive takes it there.
+TS12_WAIT_CERT      equ 8       ; our CertificateRequest went: the client's Certificate next
+TS12_WAIT_CKE       equ 9       ; its ClientKeyExchange next
+TS12_WAIT_CV        equ 10      ; its CertificateVerify next (its Certificate carried certificates)
+TS12_WAIT_CCS       equ 11      ; its ChangeCipherSpec next (our read key made, not yet on)
+TS12_WAIT_FINISHED  equ 12      ; its Finished next, under its key
+TC12_WAIT_CERT      equ 24      ; a full handshake's ServerHello taken: the server's Certificate next
+TC12_WAIT_STATUS    equ 25      ; its CertificateStatus next (the ServerHello answered our status_request)
+TC12_WAIT_SKE       equ 26      ; its ServerKeyExchange next
+TC12_WAIT_DONE      equ 27      ; a CertificateRequest or ServerHelloDone next
+TC12_WAIT_DONE_ONLY equ 28      ; ServerHelloDone next (a CertificateRequest came)
+TC12_WAIT_TICKET    equ 29      ; its NewSessionTicket next (its ServerHello answered our session_ticket)
+TC12_WAIT_CCS       equ 30      ; its ChangeCipherSpec next
+TC12_WAIT_FINISHED  equ 31      ; its Finished next, under its key
 
 ; httpasm_tls13_connection.flags
 TF_CLIENT           equ 0x0001  ; the client's side (4d); clear: the server's
@@ -106,6 +122,78 @@ TFB_UPDATE_ANSWERED equ 31          ; (M2 step 6d) the bit, for bt/bts/btr (a 32
                                     ; (4.7.3: requests met while silent get a single update), until
                                     ; httpasm_tls13_send seals data again
 TF_UPDATE_ANSWERED  equ 1 << TFB_UPDATE_ANSWERED
+
+; (M3 step 9) The connection's .tls12 byte: TLS 1.2's state beside the 32 flag bits (all taken)
+T2_ON               equ 1       ; TLS 1.2 negotiated: a server's at the ClientHello, a client's at the
+                                ; ServerHello (0: TLS 1.3, or nothing negotiated yet)
+T2_TICKET           equ 2       ; a NewSessionTicket goes (a server's: the hello's session_ticket
+                                ; answered in our ServerHello) or comes (a client's: the
+                                ; ServerHello answered ours) before the ChangeCipherSpec (RFC 5077
+                                ; 3.3: owed once announced - an empty ticket when none is made).
+                                ; (The abbreviated handshake, RFC 5246 7.3's Figure 2, is
+                                ; .flags' TF_RESUMED, as TLS 1.3's: the event's RESUMED and
+                                ; httpasm_tls13_resumed read it for both versions.)
+T2_STATUS           equ 4       ; a client's: the ServerHello answered our status_request - a
+                                ; CertificateStatus may follow the Certificate (RFC 6066 8-p15: or
+                                ; not), the chain judged once its staple came or did not
+T2_PEER_CERTIFIED   equ 8       ; a server's: the client's Certificate carried certificates (its
+                                ; CertificateVerify is owed)
+T2_TWO_HASHES       equ 16      ; the transcript runs under both SHA-256 and SHA-384 - .transcript the
+                                ; suite's PRF hash, .auth_base the other (TLS 1.2 has no
+                                ; post-handshake authentication to use it): a TLS 1.2
+                                ; CertificateVerify signs every handshake message under its own
+                                ; scheme's hash (RFC 5246 7.4.8), which either may be.
+                                ; tls/engine.asm's ha_tls_transcript_init and _add run both while
+                                ; it is set (ha_tls_transcript_digest reads either); its setter
+                                ; clears it once the CertificateVerify is past or will not come
+                                ; (each message then costs one hash, not two)
+T2_OFFERED          equ 32      ; a client's: our hellos offer TLS 1.2 beside 1.3 (client_init: no
+                                ; HTTPASM_TLS_TLS13_ONLY, no ECH offered - an ECH handshake is TLS
+                                ; 1.3's, RFC 9849 7.1): TLS 1.2's suites and extensions in them,
+                                ; and a ServerHello of TLS 1.2 taken (tls/client12.asm)
+T2_SESSION          equ 64      ; a client's: the session offered is a TLS 1.2 one (its ticket in
+                                ; session_ticket, RFC 5077 3.4; its master secret in .psk): a
+                                ; ServerHello echoing our session id resumes it
+
+; -----------------------------------------------------------------------------
+; A session (4e): what httpasm_tls13_session_save writes and httpasm_tls13_client_init takes,
+; HTTPASM_TLS_SESSION_HEADER octets and the ticket. Opaque to the caller (the C header gives its
+; length and its rule: it holds a secret); its fields in native order. (M3 step 9: here, not in
+; tls/client.asm, since tls/client12.asm reads a TLS 1.2 session's suite too.) A TLS 1.2 session
+; (CS_FLAGS' HTTPASM_TLS_TICKET_TLS12) keeps the same fields: its PSK the master secret (48), no
+; age_add or early data.
+; -----------------------------------------------------------------------------
+CS_VERSION      equ 0                               ; HTTPASM_TLS_SESSION_VERSION
+CS_FLAGS        equ 1                               ; HTTPASM_TLS_TICKET_EARLY_DATA when 0-RTT is allowed
+CS_SUITE        equ 2                               ; the suite of the connection that got the ticket
+CS_LIFETIME     equ 4                               ; ticket_lifetime (s)
+CS_AGE_ADD      equ 8                               ; ticket_age_add
+CS_EARLY        equ 12                              ; max_early_data_size
+CS_RECEIVED     equ 16                              ; when the ticket came (our clock, ms)
+CS_PSK_LENGTH   equ 24                              ; the PSK's octets (the suite's hash's)
+CS_LIMIT        equ 26                              ; (4f) the server's record_size_limit on the
+                                                    ; connection that got the ticket (0: none):
+                                                    ; its 0-RTT records' bound (RFC 8449 4: records
+                                                    ; go under the limits of the handshake that
+                                                    ; made their keys)
+CS_PSK          equ 32                              ; the PSK (48 octets of room)
+CS_LEAF         equ 80                              ; SHA-256 of the server's leaf certificate
+CS_AUTHENTICATED equ 112                            ; when the full handshake behind it authenticated
+                                                    ; the server (our clock, ms: 4.7.1-15)
+CS_SERVER_NAME  equ 120                             ; (4f) SHA-256 of the server_name it was got
+                                                    ; under, lowered (zeros: none): resumed under
+                                                    ; that name alone (4.7.1-5, 4.3.11-6)
+CS_ALPN         equ 152                             ; (4f) SHA-256 of the protocol negotiated
+                                                    ; (zeros: none): 0-RTT under it alone (4.3.10)
+CS_IDENTITY     equ 184                             ; (6f) SHA-256 of the reference identity the
+                                                    ; engine validated the server's chain for
+                                                    ; (VS_HASH; zeros: no validation - CS_FLAGS'
+                                                    ; HTTPASM_TLS_TICKET_VERIFIED clear): a
+                                                    ; validating connection resumes under it alone
+CS_TICKET_LENGTH equ 216                            ; the ticket's octets
+CS_TICKET       equ 218                             ; the ticket: our PSK identity
+    times -(CS_TICKET != HTTPASM_TLS_SESSION_HEADER) db 0
+    times -(CS_ALPN != CS_SERVER_NAME + 32) db 0    ; (copied from the connection's two as one)
 
 ; -----------------------------------------------------------------------------
 ; The ECH span (a connection's .ech: a server's when its configuration holds ECH keys, a client's
@@ -291,6 +379,19 @@ SJ_RANDOM           equ 32      ; int (*)(void *context, uint8_t *out, size_t le
 SJ_RANDOM_CONTEXT   equ 40      ; its first argument
 SJ_SIZE             equ 48
 
+; (M3 step 9) TLS 1.2's meaning of a scheme, for both jobs: a job's SJ_SCHEME / VJ_SCHEME with
+; HA_TLS12 set names a SignatureAndHashAlgorithm (RFC 5246 7.4.1.4.1; RFC 9846 4.2.3 maps TLS 1.3's
+; codes onto it) - ECDSA's hash by the scheme's high octet (4 SHA-256, 5 SHA-384, 6 SHA-512) and its
+; curve by the key (TLS 1.2 binds no curve to the code: a P-384 key signs ecdsa_secp256r1_sha256's
+; SHA-256 digest), rsa_pkcs1_sha256/384/512 (0x0401, 0x0501, 0x0601) RSASSA-PKCS1-v1_5, every other
+; code as TLS 1.3's (RSASSA-PSS, EdDSA). And a job whose count (SJ_COUNT, VJ_COUNT) is 0 signs or
+; verifies a digest already made: its parts' pointer is that digest, of the scheme's hash's length
+; - a TLS 1.2 CertificateVerify, whose content is every handshake message so far (7.4.8), signed
+; over the running transcript of that hash. EdDSA never takes a digest (pure EdDSA reads the content
+; twice): a count of 0 is the RSA and ECDSA schemes' alone - an EdDSA job of no parts is refused
+; (signing: internal_error; verifying: illegal_parameter), never read as the empty string.
+HA_TLS12            equ 0x10000
+
 ; A verification job (tls/sign.asm's ha_tls_verify_parts: rdi), in the caller's memory; all of it
 ; public
 VJ_KEY              equ 0       ; the public key (an httpasm_public_key httpasm_public_key_read filled)
@@ -308,7 +409,8 @@ KL_SERVER_HS        equ 2       ; SERVER_HANDSHAKE_TRAFFIC_SECRET
 KL_CLIENT_AP        equ 3       ; CLIENT_TRAFFIC_SECRET_0
 KL_SERVER_AP        equ 4       ; SERVER_TRAFFIC_SECRET_0
 KL_EXPORTER         equ 5       ; EXPORTER_SECRET
-KL_COUNT            equ 6
+KL_CLIENT_RANDOM    equ 6       ; (M3 step 9) CLIENT_RANDOM: TLS 1.2's master secret (48 octets)
+KL_COUNT            equ 7
 
 ; The engine's bounds
 TE_IGNORED_MAX      equ 32      ; records that bring nothing (change_cipher_spec, empty data,
@@ -333,6 +435,38 @@ TE_REQUEST_LENGTH   equ 35      ; our CertificateRequest's octets, header includ
                                 ; ha_tls_request: an empty context, 11 signature schemes)
 TE_REQUEST_LEGACY_LENGTH equ TE_REQUEST_LENGTH + 6  ; (4f2) ha_tls_request_legacy's: RFC 9963's
                                 ; three legacy schemes after the 11
+TE12_REQUEST_LENGTH equ 27      ; (M3 step 9) our TLS 1.2 CertificateRequest's octets, header
+                                ; included (tls/sign.asm's ha_tls12_request: two certificate types,
+                                ; 8 SignatureAndHashAlgorithms, no authorities)
+TE12_REQUEST_SCHEMES equ 8      ; its SignatureAndHashAlgorithms: every scheme a TLS 1.2 client's
+                                ; CertificateVerify may use with us (ha_tls_verify reads them there)
+TE12_TICKET_ROOM    equ 10 + HTTPASM_TLS_IDENTITY_MAX   ; (M3 step 9) a TLS 1.2 NewSessionTicket at
+                                ; its longest (RFC 5077 3.3: the header, ticket_lifetime_hint,
+                                ; the ticket's length, then a store's identity - a sealed ticket's
+                                ; HTTPASM_TLS_TICKET_LENGTH within it): tls/server12.asm's
+                                ; ha_tls12_ticket_message writes into this much
+; (M3 step 9) A TLS 1.2 server's flights at their longest: tls/server12.asm measures the output's
+; room by these, and tls/config.asm's output_min holds each (with the alert reserve), so a caller
+; that takes what is queued never meets less
+TE12_HELLO          equ 4 + 2 + 32 + 1 + 2 + 1 + 2 + 5 + 4 + 6 + 4 + 4 + 6 + 4 + (4 + 2 + 256) + 4
+                                ; our ServerHello but its session id and SCT list: the fixed
+                                ; fields, then every extension - renegotiation_info,
+                                ; extended_master_secret, ec_point_formats, server_name,
+                                ; status_request, record_size_limit, session_ticket, ALPN (one name,
+                                ; 255 octets at most), signed_certificate_timestamp's header
+TE12_EXCHANGE       equ 4 + 4 + 133 + 4 + 1024  ; a ServerKeyExchange: P-521's point, an RSA-8192
+                                ; signature (the bound whatever the key: one measure, two users)
+TE12_REQUEST_ROOM   equ 64      ; a CertificateRequest (TE12_REQUEST_LENGTH) and ServerHelloDone
+TE12_RESUMED_FLIGHT equ TE12_HELLO + 32 + TE12_TICKET_ROOM + HTTPASM_TLS_RECORD_HEADER \
+                        + HTTPASM_TLS_RECORD_HEADER + 1 + HTTPASM_TLS_RECORD_HEADER + 8 + 16 + 16
+                                ; an abbreviated handshake's flight: the ServerHello with a session
+                                ; id (32 at most) and a renewed NewSessionTicket in one record (under
+                                ; 2^14), our ChangeCipherSpec's record, our Finished's (its header,
+                                ; explicit nonce, verify_data and its own header, tag)
+TE12_TAIL           equ HTTPASM_TLS_RECORD_HEADER + TE12_TICKET_ROOM + HTTPASM_TLS_RECORD_HEADER + 1 \
+                        + HTTPASM_TLS_RECORD_HEADER + 8 + 16 + 16
+                                ; a full handshake's last flight: the NewSessionTicket's record,
+                                ; our ChangeCipherSpec's, our Finished's
 TE_COOKIE_MAX       equ 4096    ; a HelloRetryRequest's cookie a client echoes, at most (our
                                 ; bound, which the output span is sized for: a longer one fails
                                 ; the handshake with internal_error; OpenSSL's are a few hundred)
@@ -430,6 +564,10 @@ TM_CONNECTED        equ 2       ; the handshake completed with this message
 TM_AUTHENTICATED    equ 4       ; a post-handshake authentication completed with this message
 TM_TICKET           equ 8       ; a client's: a NewSessionTicket came, kept in .tickets for the
                                 ; TICKET event (whose length is the count .tickets_pending holds)
+TM_RENEGOTIATION    equ 16      ; (M3 step 9) a TLS 1.2 renegotiation request refused - a server's
+                                ; ClientHello, a client's HelloRequest, after the handshake - its
+                                ; warning no_renegotiation queued: NONE's
+                                ; HTTPASM_TLS_EVENT_RENEGOTIATION
 
 ; httpasm_tls13_connection.auth_state: post-handshake authentication (4.7.2), the server's
 TA_NONE             equ 0       ; no request outstanding

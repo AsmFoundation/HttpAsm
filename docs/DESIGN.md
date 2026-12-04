@@ -5771,11 +5771,131 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
         Finished), tickets (NewSessionTicket before its ChangeCipherSpec), the abbreviated
         handshake for a session id or a ticket, the validation of a client's chain (6f's, 7c's,
         8b's: the TLS source an absent extension here), renegotiation refused.
+        - **Done 2026-12-04** (with 9c, one commit: the engine's paths are both roles'; Core:
+          tls/server12.asm, and TLS 1.2's paths in tls/engine.asm, server.asm, sign.asm, config.asm,
+          extensions.asm, keylog.asm): the version from the hello - supported_versions naming 0x0304
+          is TLS 1.3, 0x0303 without it (or a hello of legacy_version 0x0303 without the extension)
+          TLS 1.2, older versions alone protocol_version (RFC 8996); TLS 1.2 refused under
+          HTTPASM_TLS_TLS13_ONLY (protocol_version) and in a second hello (a retry settled 1.3).
+          ha_tls12_server_hello: null compression among the offers, TLS_FALLBACK_SCSV
+          (inappropriate_fallback: RFC 7507), renegotiation_info empty or its SCSV
+          (handshake_failure for a named connection), extended_master_secret required
+          (handshake_failure), a ticket judged, the suite by our TLS 1.3 list's AEADs as our key's
+          twin, the ECDHE group in our order (supported_groups required), ec_point_formats
+          (uncompressed among them), the scheme in the client's order among what our key makes in
+          TLS 1.2's terms (signature_algorithms required: RFC 9155), the protocol, the staple and
+          SCTs, the request; then one plaintext flight - ServerHello (DOWNGRD\x01 at its random's
+          end; renegotiation_info, extended_master_secret, ec_point_formats, server_name, ALPN,
+          status_request, the SCT list, record_size_limit at 2^14, session_ticket as owed),
+          Certificate (TLS 1.2's form of the plain message), CertificateStatus (the stapled
+          variant's response), ServerKeyExchange (signed over both randoms and the parameters),
+          CertificateRequest (rsa_sign and ecdsa_sign; the 8 SHA-256 and SHA-384 schemes a client's
+          CertificateVerify may use with us), ServerHelloDone. ha_tls12_server_message: the
+          client's Certificate (kept in TLS 1.3's entry form in the peer-chain span, so the
+          engine's leaf, chain and CT judgment read it as TLS 1.3's; an empty one declines -
+          handshake_failure under REQUIRE), ClientKeyExchange (the group's own checks of the
+          point; the extended master secret, both record keys, the key log's CLIENT_RANDOM line;
+          our private parts wiped whatever the outcome), CertificateVerify (over the handshake's
+          messages under its scheme's hash), Finished (12 octets, compared in constant time), then
+          the ticket, our ChangeCipherSpec and Finished; after the handshake a ClientHello is
+          answered by a warning no_renegotiation (counted) and reported - NONE's
+          HTTPASM_TLS_EVENT_RENEGOTIATION, for a protocol to which a renegotiation is an error
+          (HTTP/2: RFC 9113 9.2.1; 9d's driver) - anything else is unexpected_message.
+          The abbreviated handshake: ServerHello echoing the session id, a renewed ticket,
+          ChangeCipherSpec and Finished first, then the client's. Tickets as RFC 5077 has them:
+          announced in the ServerHello, the NewSessionTicket before our ChangeCipherSpec - the
+          session's state (HTTPASM_TLS_TICKET_TLS12, the master secret in the PSK's place) sealed
+          under the configuration's keys, or kept by its store (whose identity wins, as TLS 1.3's);
+          taken back when it is ours, a TLS 1.2 session's, of a suite the hello offers and an AEAD
+          we still list, under the hello's server_name, within its lifetime and its chain's seven
+          days, its client certificate validated (and its SCTs judged) when the configuration
+          validates, one there when the configuration requires one. The engine: TLS 1.2's records
+          once a key is on (httpasm_tls12_open and _seal: the type outside the AEAD; framing to
+          2^14 + 2048), ChangeCipherSpec as the message that turns the peer's key on where the role
+          waits for it (else unexpected_message), warning alerts taken as records that bring
+          nothing, two transcripts while a CertificateVerify may sign under either hash
+          (T2_TWO_HASHES: the messages are not kept to hash again), data sent only once both
+          Finished messages verified (RFC 5246 7.3: a resumed server's Finished goes first),
+          AES-GCM's last record but one ending the data (no rekeying without renegotiation), and
+          KeyUpdate, the exporter and post-handshake authentication refused (-1);
+          httpasm_tls13_version answers 0x0303.
+          - **Decisions**: no session ids (the plan said both): a cache keyed by an id the client
+            names is server state the ticket store already keeps by its identity, so our full
+            handshakes' ServerHellos carry no id and RFC 5077's tickets alone resume (a hello's id
+            alone resumes nothing: 5077 3.4's full handshake). The CertificateRequest lists SHA-256
+            and SHA-384 schemes alone and no EdDSA: a TLS 1.2 CertificateVerify signs a hash of
+            the messages, which the engine has under those two hashes only (both run from the
+            ClientHello while a client may answer), and PureEdDSA would need the messages
+            themselves. A client's warning alerts are taken (TLS 1.2's levels mean something,
+            unlike TLS 1.3's), counted with the other records that bring nothing.
       - **9c, the client**: both versions offered; a TLS 1.2 ServerHello taken (the sentinel
         checked), the server's flight - its chain validated with its staple and SCTs, its key
         exchange's signature verified under a scheme we offered, its curve one of ours - our
         flight, the server's tickets and Finished; sessions offered to TLS 1.2; a HelloRequest
         ignored.
+        - **Done 2026-12-04** (with 9b; Core: tls/client12.asm, and tls/client.asm's offer): every
+          hello offers TLS 1.2 beside 1.3 - each TLS 1.3 suite's two twins after the TLS 1.3 suites
+          (ECDHE_RSA first, RFC 9325 4.2.1's order), supported_versions 0x0304 and 0x0303,
+          ec_point_formats (uncompressed), extended_master_secret, renegotiation_info (empty),
+          session_ticket (empty, or a TLS 1.2 session's ticket), signature_algorithms' 11 and
+          rsa_pkcs1_sha256/384/512 - unless the configuration speaks 1.3 alone
+          (HTTPASM_TLS_TLS13_ONLY) or the hello offers ECH (RFC 9849 6.1; GREASE is no offer). A
+          ServerHello without supported_versions is TLS 1.2's (ha_tls12_client_hello): 0x0303,
+          neither downgrade sentinel (illegal_parameter: RFC 9846 4.2.3), a twin of ours, null
+          compression, every extension one we sent (unsupported_extension), extended_master_secret
+          and renegotiation_info required (handshake_failure), the point formats, the protocol,
+          record_size_limit (2^14 at most: TLS 1.2 counts no type octet), a session resumed by our
+          id echoed under its own suite; refused after a retry (it settled 1.3) and after offering
+          0-RTT (protocol_version: 9846 E.3). ha_tls12_client_message: the server's Certificate
+          (kept in TLS 1.3's entry form, the ServerHello's SCT list in the leaf's entry and a
+          CertificateStatus put in as the leaf's status_request - so TLS 1.3's leaf, chain, staple
+          and CT judgment apply unchanged), CertificateStatus (optional though announced: RFC 6066
+          8), ServerKeyExchange (named_curve, an ECDHE group of ours, the point's length, a scheme
+          we offered, verified over both randoms and the parameters by the leaf's key - of the
+          suite's kind, else unsupported_certificate), CertificateRequest (our scheme the first of
+          its list our key makes under SHA-256 or SHA-384, our type among its; else we decline:
+          an empty Certificate), ServerHelloDone, our flight (Certificate, ClientKeyExchange,
+          CertificateVerify, ChangeCipherSpec, Finished; our share's private parts and the
+          pre-master secret wiped at once), the ticket, the server's Finished - CONNECTED, with
+          SESSION (HTTPASM_TLS_EVENT_SESSION) when its ticket made one; the abbreviated handshake
+          (the server's ChangeCipherSpec and Finished first, then ours); a HelloRequest ignored
+          inside the handshake (before the ServerHello too, while TLS 1.2 is possible) and
+          refused after it by a warning no_renegotiation (reported as the server's refusal is:
+          HTTPASM_TLS_EVENT_RENEGOTIATION). A TLS 1.2 session
+          (HTTPASM_TLS_TICKET_TLS12: the master secret its 48-octet PSK) is offered to TLS 1.2
+          alone - in session_ticket, no PSK extension, no 0-RTT - under a configuration that still
+          offers its suite's AEAD and TLS 1.2, never beside ECH (-2: 9849 6.1).
+          HTTPASM_TLS_TLS12_ONLY, a server's: TLS 1.2 alone - no sentinel, all 32 random octets
+          drawn - refused beside TLS13_ONLY, beside ECH keys and on a client; it lets both engines
+          meet in TLS 1.2 (the tests' engine-to-engine handshakes).
+          - **Decisions**: TLS 1.2 offered by default (BCP 195); the server's chain carried in TLS
+            1.3's form rather than judged by a second reader (one judgment of the staple, the SCTs
+            and the chain for both versions); no False Start (RFC 7918: our data waits for the
+            server's Finished); our CertificateVerify never EdDSA (as the server's request); a
+            ticket kept in the peer-chain span's tail after the chain (no room, or past 4,096
+            octets: dropped - a ticket is an offer).
+          - **Proof** (9b and 9c): the whole suite at v3 on epoll and io_uring (4,326 cases), and
+            CI's every tier and backend. Mutation: 293 mutants over the nine files, 260 caught in
+            the batch; of the 33 survivors, 15 are equivalent - a guard its dispatch makes
+            unreachable (a protected ChangeCipherSpec, TLS 1.2 behind an accepted ECH: both in
+            tests/coverage/unreachable.tsv) or a refusal another check makes with the same alert at
+            the same message (13) - 2 were caught by a class outside their batch's filter
+            (TlsCtTests, rerun), and 16 by tests written for them, each rerun against its mutant
+            (among them: no engine-level test had sent a TLS 1.2 record that does not open, a
+            malformed SCT list in a TLS 1.2 ServerHello was refused only at the Certificate, the
+            client's hello room was measured loosely). Fuzzing: tls_client and tls_server 15
+            minutes each with the TLS 1.2 seeds (3,945,636 and 1,521,383 inputs, no finding). The
+            coverage gate: every TLS 1.2 marker run or listed, 54 entries with their reasons.
+          - **Benchmarks**: `bench.sh ab 1726d45b --suite tls` (three processes, a verdict only when
+            all agree): every TLS 1.3 handshake row (X25519 and X25519MLKEM768 with P-256, RSA-2048,
+            resumption, the chain plain, validated and stapled) and every record row no difference,
+            at best and at v1 - the client's hello, longer by TLS 1.2's twins and five extensions,
+            costs nothing measurable. `tls/records/TLS_AES_128_GCM_SHA256, minimum memory` at best
+            1.116x faster (1.112x, 1.141x, 1.116x: proven), not by the record path: that
+            configuration (X25519 alone, a P-256 key) has small TLS 1.3 peaks, so its output_min
+            grew to hold TLS 1.2's flights (TlsConfigTests.SizesTheOutputForTls12Flights), and the
+            larger output span seals larger records - its connections' memory grew by as much
+            (HTTPASM_TLS_TLS13_ONLY keeps TLS 1.3's measure).
       - **9d, proof and the protocols over it**: the HTTPS server and client over TLS 1.2 (HTTP/2
         under RFC 9113 9.2: TLS 1.2 with SNI, no compression or renegotiation, AEAD with ECDHE
         only - true by construction, shown), the key log, interop with OpenSSL 3.0.13 and 3.5.9

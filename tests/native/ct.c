@@ -55,7 +55,11 @@
  * client handshake whose two configurations compress in every algorithm - each init running the
  * encoders under a configuration with a secret key, each Certificate sent compressed and the
  * other side decoding it, then post-handshake requests carrying compress_certificate - nothing in
- * it secret: the certificates are public, the peer's messages declassified as they arrive).
+ * it secret: the certificates are public, the peer's messages declassified as they arrive); and
+ * TLS 1.2 (ct_tls12, M3 step 9c: both engines against each other, the server TLS 1.2 alone, five
+ * scenarios each run twice - the client's secrets marked, then the server's - over every ECDHE
+ * group, each suite, RSA, RSASSA-PSS, ECDSA and EdDSA server keys, client authentication with
+ * P-256, P-384 and RSA keys and declined, application data and close_notify both ways).
  *
  * Outside valgrind the client requests do nothing and the run proves nothing: the program then
  * says so and exits 2. Usage: valgrind --error-exitcode=1 ct (tests/ct/run.sh).
@@ -2231,6 +2235,9 @@ static uint8_t ct_wire[CT_TLS_BUFFER];          /* one side's output, in flight 
 static httpasm_tls13_connection ct_client_connection, ct_peer;
 static unsigned ct_peer_draws;
 static int ct_forge_next;                       /* the server's next output: its last octet flipped */
+static int ct_server_secret;                    /* (M3 step 9c) the server's secrets are the ones under test (ct_tls12's
+                                                   second pass): its output is marked public before the client - then
+                                                   the side holding nothing secret - takes it, as the client's is */
 
 /* ct_peer_draw: the server's random source here: fill's octets, unmarked (the server's secrets are
  * not under test in these handshakes).
@@ -2319,6 +2326,8 @@ static void ct_pair_pump(ct_events *client_ev, ct_events *server_ev)
         }
         n = httpasm_tls13_output(&ct_peer, &queued);
         if (n > 0 && n <= sizeof ct_wire) {
+            if (ct_server_secret)
+                public(queued, n);              /* (M3 step 9c: on the wire, as the client's output above) */
             memcpy(ct_wire, queued, n);
             httpasm_tls13_output_done(&ct_peer, n);
             if (ct_forge_next) {
@@ -3098,6 +3107,148 @@ static void ct_ech(const char *tier)
  * for the engine under test, and from their DER files unmarked for the client engine's server;
  * made public and zeroed again after the last.
  *   tier  the tier's name, for the messages. */
+/* ---- (M3 step 9c) TLS 1.2 under the check -------------------------------------------------------
+ * Both engines against each other in TLS 1.2, the server HTTPASM_TLS_TLS12_ONLY: each scenario twice - first the
+ * client's secrets marked (it draws from ct_draw, its key the secret one engine() loaded from its PEM; the server's
+ * public: ct_peer_draw, ct_peer_keys), then the server's (it draws from ct_draw with its secret key; the client
+ * public). Each run: the handshake - the ServerKeyExchange's ECDHE share and signature, the client's ClientKeyExchange
+ * (its private parts wiped as soon as used), the pre-master and extended master secrets (RFC 7627's PRF), both record
+ * keys, the client's CertificateVerify over the dual transcript when asked, both Finished messages checked as an OR of
+ * XORs - then application data each way (the side under test's secret) and close_notify each way. What TLS 1.2
+ * publishes by design, beside what TLS 1.3's paths do: each Finished's verdict (tls/client12.asm, tls/server12.asm),
+ * the messages each side sends once built (its ClientKeyExchange's point, its signatures), and with TLS 1.2 offered
+ * the client random (tls/client.asm: the hello's clear text, which the ServerKeyExchange's signature covers). */
+typedef struct ct_tls12_scenario {
+    const char *name;
+    uint16_t suite;                             /* the server's one TLS 1.3 suite: its TLS 1.2 twins the offer */
+    uint16_t group;                             /* both sides' one group (ECDHE) */
+    int server_key;                             /* CK_* */
+    int client_key;                             /* CK_* for the server's request, CT_NONE: none (declined) */
+    uint32_t flags;                             /* the server's, beside TLS12_ONLY: client authentication's */
+} ct_tls12_scenario;
+
+static const ct_tls12_scenario ct_tls12_scenarios[] = {
+    { "TLS 1.2: x25519, AES-128-GCM, ECDSA P-256, a P-256 client", HTTPASM_TLS_AES_128_GCM_SHA256, HTTPASM_TLS_GROUP_X25519,
+      CK_P256, CK_P256, HTTPASM_TLS_CLIENT_AUTH_REQUEST },
+    { "TLS 1.2: secp384r1, AES-256-GCM (SHA-384's PRF), RSA, an RSA client required", HTTPASM_TLS_AES_256_GCM_SHA384,
+      HTTPASM_TLS_GROUP_SECP384R1, CK_RSA, CK_RSA, HTTPASM_TLS_CLIENT_AUTH_REQUIRE },
+    { "TLS 1.2: x448, ChaCha20-Poly1305, Ed25519, a request declined", HTTPASM_TLS_CHACHA20_POLY1305_SHA256,
+      HTTPASM_TLS_GROUP_X448, CK_ED25519, CT_NONE, HTTPASM_TLS_CLIENT_AUTH_REQUEST },
+    { "TLS 1.2: secp521r1, AES-128-GCM, RSA-PSS (id-RSASSA-PSS), a P-384 client", HTTPASM_TLS_AES_128_GCM_SHA256,
+      HTTPASM_TLS_GROUP_SECP521R1, CK_RSA_PSS, CK_P384, HTTPASM_TLS_CLIENT_AUTH_REQUEST },
+    { "TLS 1.2: secp256r1, AES-256-GCM, Ed448, no request", HTTPASM_TLS_AES_256_GCM_SHA384, HTTPASM_TLS_GROUP_SECP256R1,
+      CK_ED448, CT_NONE, 0 },
+};
+
+/* ct_tls12_run: one scenario, one side's secrets under the check.
+ *   s  the scenario; server_secret  0: the client's secrets, 1: the server's; tier  for the messages. */
+static void ct_tls12_run(const ct_tls12_scenario *s, int server_secret, const char *tier)
+{
+    char what[240];
+    const char *side = server_secret ? "the server's secrets" : "the client's secrets";
+    snprintf(what, sizeof what, "%s, %s: the configurations", s->name, side);
+    memset(&ct_peer_config, 0, sizeof ct_peer_config);
+    ct_peer_config.key = server_secret ? &ct_server_keys[s->server_key] : &ct_peer_keys[s->server_key];
+    ct_peer_config.random = server_secret ? ct_draw : ct_peer_draw;
+    ct_peer_config.flags = HTTPASM_TLS_TLS12_ONLY | s->flags;
+    ct_peer_config.suites[0] = s->suite;
+    ct_peer_config.suite_count = 1;
+    ct_peer_config.groups[0] = s->group;
+    ct_peer_config.group_count = 1;
+    const uint8_t *chain[1] = { ct_keys[s->server_key].certificate };
+    size_t lengths[1] = { ct_keys[s->server_key].certificate_length };
+    memset(&ct_client_config, 0, sizeof ct_client_config);
+    ct_client_config.random = server_secret ? ct_peer_draw : ct_draw;
+    ct_client_config.groups[0] = s->group;
+    ct_client_config.group_count = 1;
+    ct_client_config.share_count = 1;
+    const uint8_t *client_chain[1] = { NULL };
+    size_t client_lengths[1] = { 0 }, client_count = 0;
+    if (s->client_key != CT_NONE) {
+        ct_client_config.key = server_secret ? &ct_peer_keys[s->client_key] : &ct_server_keys[s->client_key];
+        client_chain[0] = ct_keys[s->client_key].certificate;
+        client_lengths[0] = ct_keys[s->client_key].certificate_length;
+        client_count = 1;
+    }
+    if (httpasm_tls13_server_config_init(&ct_peer_config, chain, lengths, 1, ct_peer_certificate_message,
+                                         sizeof ct_peer_certificate_message) != 0
+        || ct_peer_config.memory > sizeof ct_peer_memory
+        || httpasm_tls13_client_config_init(&ct_client_config, client_chain, client_lengths, client_count,
+                                            ct_client_certificate_message, sizeof ct_client_certificate_message) != 0
+        || ct_client_config.memory > sizeof ct_client_memory
+        || httpasm_tls13_server_init(&ct_peer, &ct_peer_config, ct_peer_memory, ct_peer_config.memory) != 0) {
+        expect(0, what, tier);
+        return;
+    }
+    snprintf(what, sizeof what, "%s, %s: init", s->name, side);
+    if (httpasm_tls13_client_init(&ct_client_connection, &ct_client_config, ct_client_memory, ct_client_config.memory, NULL) != 0) {
+        expect(0, what, tier);
+        httpasm_tls13_wipe(&ct_peer);
+        return;
+    }
+    ct_server_secret = server_secret;
+    ct_events cev, sev;
+    ct_pair_pump(&cev, &sev);
+    /* the TLS 1.2 suite: the TLS 1.3 suite's twin of the server key's kind (ECDHE_RSA for RSA keys) */
+    int rsa = s->server_key == CK_RSA || s->server_key == CK_RSA_PSS;
+    uint32_t twin = s->suite == HTTPASM_TLS_AES_128_GCM_SHA256 ? (rsa ? 0xC02F : 0xC02B)
+                  : s->suite == HTTPASM_TLS_AES_256_GCM_SHA384 ? (rsa ? 0xC030 : 0xC02C) : (rsa ? 0xCCA8 : 0xCCA9);
+    uint32_t suite = 0, group = 0;
+    snprintf(what, sizeof what, "%s, %s: the handshake (client %#x alert %u, server %#x alert %u)", s->name, side, cev.kinds,
+             cev.alert, sev.kinds, sev.alert);
+    int connected = (cev.kinds & 1u << HTTPASM_TLS_EVENT_CONNECTED) && (sev.kinds & 1u << HTTPASM_TLS_EVENT_CONNECTED);
+    expect(connected && httpasm_tls13_version(&ct_client_connection) == 0x0303 && httpasm_tls13_version(&ct_peer) == 0x0303
+           && httpasm_tls13_negotiated(&ct_client_connection, &suite, &group, NULL) == 2 && suite == twin && group == s->group,
+           what, tier);
+    if (connected) {
+        int expected_count = (s->flags & (HTTPASM_TLS_CLIENT_AUTH_REQUEST | HTTPASM_TLS_CLIENT_AUTH_REQUIRE)) == 0 ? -1
+                           : s->client_key == CT_NONE ? 0 : 1;
+        snprintf(what, sizeof what, "%s, %s: the chains", s->name, side);
+        expect(httpasm_tls13_peer_certificates(&ct_client_connection, NULL, NULL) == 1
+               && httpasm_tls13_peer_certificates(&ct_peer, NULL, NULL) == expected_count, what, tier);
+
+        /* application data each way, the side under test's secret */
+        static uint8_t data[300], back[200];
+        fill(data, sizeof data, 1300);
+        fill(back, sizeof back, 1301);
+        snprintf(what, sizeof what, "%s, %s: application data", s->name, side);
+        if (!server_secret)
+            secret(data, sizeof data);
+        expect(httpasm_tls13_send(&ct_client_connection, data, sizeof data) == (int64_t)sizeof data, what, tier);
+        public(data, sizeof data);
+        ct_pair_pump(&cev, &sev);
+        expect(sev.data_length == sizeof data && memcmp(sev.data, data, sizeof data) == 0, what, tier);
+        if (server_secret)
+            secret(back, sizeof back);
+        expect(httpasm_tls13_send(&ct_peer, back, sizeof back) == (int64_t)sizeof back, what, tier);
+        public(back, sizeof back);
+        ct_pair_pump(&cev, &sev);
+        expect(cev.data_length == sizeof back && memcmp(cev.data, back, sizeof back) == 0, what, tier);
+
+        /* close_notify each way */
+        snprintf(what, sizeof what, "%s, %s: close_notify", s->name, side);
+        expect(httpasm_tls13_close(&ct_client_connection) == 0, what, tier);
+        ct_pair_pump(&cev, &sev);
+        expect(sev.kinds & 1u << HTTPASM_TLS_EVENT_CLOSED, what, tier);
+        expect(httpasm_tls13_close(&ct_peer) == 0, what, tier);
+        ct_pair_pump(&cev, &sev);
+        expect(cev.kinds & 1u << HTTPASM_TLS_EVENT_CLOSED, what, tier);
+    }
+    ct_server_secret = 0;
+    httpasm_tls13_wipe(&ct_client_connection);
+    httpasm_tls13_wipe(&ct_peer);
+}
+
+/* ct_tls12: every TLS 1.2 scenario, the client's secrets under the check, then the server's.
+ *   tier  for the messages. */
+static void ct_tls12(const char *tier)
+{
+    for (size_t s = 0; s < sizeof ct_tls12_scenarios / sizeof ct_tls12_scenarios[0]; s++) {
+        ct_tls12_run(&ct_tls12_scenarios[s], 0, tier);
+        ct_tls12_run(&ct_tls12_scenarios[s], 1, tier);
+    }
+}
+
 static void engine(const char *tier)
 {
     static char text[4096];
@@ -3118,6 +3269,7 @@ static void engine(const char *tier)
     ct_resumption(tier);
     ct_delegated(tier);
     ct_ech(tier);
+    ct_tls12(tier);                             /* (M3 step 9c) */
     for (int k = 0; k < CK_COUNT; k++) {
         public(&ct_server_keys[k], sizeof ct_server_keys[k]);
         memset(&ct_server_keys[k], 0, sizeof ct_server_keys[k]);

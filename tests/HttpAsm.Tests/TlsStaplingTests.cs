@@ -202,6 +202,168 @@ public sealed unsafe class TlsStaplingTests
     }
 
     /// <summary>
+    /// (M3 step 9c) The same judgment over TLS 1.2, where the staple comes in RFC 6066 8's own CertificateStatus message
+    /// after the server's Certificate (its ServerHello answering our status_request; <see cref="Tls12TestServer"/>):
+    /// the leaf's good response completes the handshake VERIFIED, kept as sent in the leaf's entry
+    /// (httpasm_tls13_peer_staples finds it as TLS 1.3's), the CA's none; revoked and hold end it certificate_revoked,
+    /// an unsatisfactory response bad_certificate_status_response (RFC 6066 8: the client MUST check it and abort);
+    /// no CertificateStatus at all - a ServerKeyExchange right after the Certificate, which 8 lets a server send - is a
+    /// leaf without a staple, judged hard as TLS 1.3's (certificate_unknown).
+    /// </summary>
+    /// <param name="staple">The case ("none": no CertificateStatus).</param>
+    /// <param name="alert">The alert the client ends with, 0 when the handshake completes.</param>
+    /// <exception cref="ArgumentOutOfRangeException">A case this test does not know (a typo in its data).</exception>
+    [Theory]
+    [InlineData("good", 0u)]
+    [InlineData("revoked", CertificateRevoked)]
+    [InlineData("hold", CertificateRevoked)]
+    [InlineData("unknown", Unsatisfactory)]
+    [InlineData("stale", Unsatisfactory)]
+    [InlineData("forged", Unsatisfactory)]
+    [InlineData("another certificate's", Unsatisfactory)]
+    [InlineData("none", CertificateUnknown)]
+    [Requirement("RFC6066-8-p17", "RFC6066-8-p15", "RFC6066-8-p10#1", "RFC6066-8-p2#1")]
+    public void JudgesTheServersStapleOverTls12(string staple, uint alert)
+    {
+        Platform.RequireLinuxX64();
+        using var clock = new TlsClock(World.Now);
+        using var trust = new NativeTrust(World.Root.Der);
+        OcspSingleSpec single = Single(World.ServerLeaf, World.Ca);
+        byte[]? response = staple switch
+        {
+            "good" => LeafGood(),
+            "revoked" => Response(World.Ca, Single(World.ServerLeaf, World.Ca, StatusRevoked, 1)),
+            "hold" => Response(World.Ca, Single(World.ServerLeaf, World.Ca, StatusRevoked, 6)),
+            "unknown" => Response(World.Ca, Single(World.ServerLeaf, World.Ca, StatusUnknown)),
+            "stale" => Response(World.Ca, single with { ThisUpdate = Early.AddDays(-7), NextUpdate = Early }),
+            "forged" => OcspFactory.Make(Shape(World.Ca, single) with { Key = World.OtherRoot.Key }),
+            "another certificate's" => Response(World.Ca, Single(World.ClientLeaf, World.Ca)),
+            "none" => null,
+            _ => throw new ArgumentOutOfRangeException(nameof(staple)),
+        };
+        using TlsClientHarness client = AskingClient(clock, trust);
+        Assert.Equal(0, client.InitAnswer);
+        using var server = Tls12Server(response);
+        server.Take(client.TakeOutput());
+        List<TlsServerHarness.Received> answers = client.ReceiveAll(server.Flight());
+        if (alert != 0)
+        {
+            Assert.True(Tls12ClientTests.Alert(answers) == alert, $"{staple}: alert {Tls12ClientTests.Alert(answers)}, expected {alert}");
+            server.Take(client.TakeOutput());
+            Assert.Contains(((byte)2, (byte)alert), server.Alerts);
+            Assert.Equal(0, client.Verified().Answer);
+            return;
+        }
+
+        Assert.True(answers.All(a => a.Answer > 0), $"{staple}: alert {Tls12ClientTests.Alert(answers)}");
+        server.Take(client.TakeOutput());
+        Assert.Equal(TlsEngine.EventVerified, Tls12ClientTests.Connected(client.ReceiveAll(server.Finish())));
+        Assert.Equal(1, client.Verified().Answer);
+        List<byte[]?> came = client.PeerStaples();
+        Assert.Equal(2, came.Count);
+        Assert.Equal(response, came[0]);
+        Assert.Null(came[1]);
+    }
+
+    /// <summary>
+    /// (M3 step 9c) A TLS 1.2 CertificateStatus held to RFC 6066 8's syntax before anything is judged: status_type
+    /// ocsp alone (we asked for it alone: illegal_parameter), an OCSPResponse of an octet at least filling the body
+    /// (decode_error: empty, cut short, an octet past it, a length field cut); one after a ServerHello that did not
+    /// answer status_request is out of place (unexpected_message, for a client judging softly: see the case), and so is
+    /// a ServerHelloDone where an announced status's CertificateStatus, or the ServerKeyExchange, must come.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC6066-8-p10#1")]
+    public void HoldsATls12CertificateStatusToItsSyntax()
+    {
+        Platform.RequireLinuxX64();
+        using var clock = new TlsClock(World.Now);
+        using var trust = new NativeTrust(World.Root.Der);
+        byte[] good = LeafGood();
+        static Func<byte[], byte[]?> OnStatus(Func<byte[], byte[]> edit) => m => m[0] == 22 ? edit(m) : m;
+        // (the last case judges softly: hard, the leaf - unstapled once the ServerHello did not answer - would end the
+        // handshake certificate_unknown at its Certificate, before the CertificateStatus came)
+        foreach ((string what, Action<Tls12TestServer> knob, uint alert, uint revocation) in new (string, Action<Tls12TestServer>, uint, uint)[]
+        {
+            ("status_type 2", s => s.StatusType = 2, 47, EndEntity),
+            ("an empty response", s => s.Staple = [], 50, EndEntity),
+            ("an octet past the response", s => s.Edit = OnStatus(m => TlsTestClient.Message(22, [.. m[4..], 0])), 50, EndEntity),
+            ("the response cut short", s => s.Edit = OnStatus(m => TlsTestClient.Message(22, m[4..^1])), 50, EndEntity),
+            ("a length field cut", s => s.Edit = OnStatus(_ => TlsTestClient.Message(22, [1, 0, 0])), 50, EndEntity),
+            ("not announced", s => s.StatusRequest = false, 10, EndEntity | Soft),
+            // (announced: a CertificateStatus or the ServerKeyExchange must follow the Certificate - not its
+            // ServerHelloDone)
+            ("a ServerHelloDone after the Certificate", s => { s.Staple = null; s.Edit = m => m[0] == 12 ? null : m; }, 10, EndEntity),
+        })
+        {
+            using TlsClientHarness client = AskingClient(clock, trust, revocation);
+            using var server = Tls12Server(good);
+            knob(server);
+            server.Take(client.TakeOutput());
+            uint? got = Tls12ClientTests.Alert(client.ReceiveAll(server.Flight()));
+            Assert.True(got == alert, $"{what}: alert {got}, expected {alert}");
+            server.Take(client.TakeOutput());
+            Assert.Contains(((byte)2, (byte)alert), server.Alerts);
+        }
+    }
+
+    /// <summary>
+    /// (M3 step 9c) An announced status that never comes, judged softly over TLS 1.2: the ServerKeyExchange right after
+    /// the Certificate (RFC 6066 8-p15 lets a server send no CertificateStatus), the chain validated without a staple -
+    /// soft judgment takes the undetermined status - and the handshake completes VERIFIED.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC6066-8-p15")]
+    public void TakesNoStapleSoftlyOverTls12()
+    {
+        Platform.RequireLinuxX64();
+        using var clock = new TlsClock(World.Now);
+        using var trust = new NativeTrust(World.Root.Der);
+        using TlsClientHarness client = AskingClient(clock, trust, EndEntity | Soft);
+        using var server = Tls12Server(null);
+        server.Take(client.TakeOutput());
+        List<TlsServerHarness.Received> answers = client.ReceiveAll(server.Flight());
+        Assert.True(answers.All(a => a.Answer > 0), $"alert {Tls12ClientTests.Alert(answers)}");
+        server.Take(client.TakeOutput());
+        Assert.Equal(TlsEngine.EventVerified, Tls12ClientTests.Connected(client.ReceiveAll(server.Finish())));
+        Assert.Equal(1, client.Verified().Answer);
+    }
+
+    /// <summary>
+    /// (M3 step 9c) A TLS 1.2 CertificateStatus that cannot join the chain kept in the peer-chain span (the leaf's
+    /// entry takes it as TLS 1.3's status_request: the span is max_message's 16,384 octets): a chain of about 12,000
+    /// octets in TLS 1.3's entry form, then a response of 6,000 - each message within max_message, the two together
+    /// past it - refused illegal_parameter, as a message over max_message is.
+    /// </summary>
+    [Fact]
+    public void RefusesAStatusPastThePeerSpan()
+    {
+        Platform.RequireLinuxX64();
+        using var clock = new TlsClock(World.Now);
+        using var trust = new NativeTrust(World.Root.Der);
+        using TlsClientHarness client = AskingClient(clock, trust);
+        int form = World.ServerChain.Sum(c => c.Length + 5);               // (each entry: its uint24 length, DER, 2)
+        int copies = (12_000 - form) / (World.Ca.Der.Length + 5);
+        using var server = Tls12Server(RandomNumberGenerator.GetBytes(6000));
+        server.Chain = [.. World.ServerChain, .. Enumerable.Repeat(World.Ca.Der, copies)];
+        server.Take(client.TakeOutput());
+        Assert.Equal(47u, Tls12ClientTests.Alert(client.ReceiveAll(server.Flight())));
+    }
+
+    /// <summary>A TLS 1.2 server of the tests' own sending the server's chain, signing its ServerKeyExchange with the
+    /// leaf's P-256 key (ecdsa_secp256r1_sha256), answering status_request and stapling a response (null: no
+    /// CertificateStatus).</summary>
+    /// <param name="response">The leaf's response, or null.</param>
+    /// <returns>The server.</returns>
+    private static Tls12TestServer Tls12Server(byte[]? response) => new("p256")
+    {
+        Chain = World.ServerChain,
+        Signer = (0x0403, content => World.ServerLeaf.Key.SignData(content, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence)),
+        StatusRequest = true,
+        Staple = response,
+    };
+
+    /// <summary>
     /// A client that asked and got no staple (a server MAY send none: RFC 6066 8) judges by what else it has: nothing,
     /// hard - certificate_unknown (a status undetermined, no staple to blame: RFC 6066 11.6's "abort the handshake", the
     /// client not querying a responder itself); soft - VERIFIED; covering CRLs - VERIFIED.
