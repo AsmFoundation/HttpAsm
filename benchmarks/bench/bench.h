@@ -469,6 +469,12 @@ void bench_pkcs7_certificates(const bench_build *b, const bench_case *c, long ca
  * checks the object's fetches are still the filling verification's. */
 void bench_chain_online(const bench_build *b, const bench_case *c, long calls);
 
+/* bench_ct_check (M3 step 8a): httpasm_ct_check of tests/native/transparency.h's end entity against its logs at the
+ * time it was captured, the default policy, `calls` times - the case's data says which: its two embedded SCTs alone
+ * (0), or with the RSA test log's SCT delivered by TLS (1). Both must comply (an abort otherwise: a row timing a
+ * refusal would be meaningless). httpasm_ct_check is found by name in the build - one before step 8a has no rows. */
+void bench_ct_check(const bench_build *b, const bench_case *c, long calls);
+
 /* bench_identity_host: httpasm_identity_host of the case's host over BENCH_PATH_DIR's ECDSA leaf's
  * extensions, read once in the build's own slot (each call walks the subjectAltName), `calls` times
  * (suite_rivals.c). */

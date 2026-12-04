@@ -122,7 +122,7 @@ public sealed unsafe class OcspTests
         Platform.RequireLinuxX64();
         Assert.Equal(160u, Native.StructSize(69));
         Assert.Equal((uint)Unsafe.SizeOf<OcspResponse>(), Native.StructSize(69));
-        Assert.Equal(96u, Native.StructSize(70));
+        Assert.Equal(112u, Native.StructSize(70));                          // (8a: the SCT list's two fields)
         Assert.Equal((uint)Unsafe.SizeOf<OcspSingle>(), Native.StructSize(70));
         Assert.Equal(16u, Native.StructSize(71));
         Assert.Equal((uint)Unsafe.SizeOf<OcspCursor>(), Native.StructSize(71));

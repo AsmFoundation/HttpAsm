@@ -3414,7 +3414,7 @@ internal unsafe struct OcspResponse
     public uint Reserved;
 }
 
-/// <summary>httpasm_ocsp_single (httpasm.h, M3 step 7b): one SingleResponse, 96 octets.</summary>
+/// <summary>httpasm_ocsp_single (httpasm.h, M3 step 7b): one SingleResponse, 112 octets (8a's SCT list included).</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal unsafe struct OcspSingle
 {
@@ -3463,6 +3463,13 @@ internal unsafe struct OcspSingle
 
     /// <summary>Of them, critical: this single response is not to be used.</summary>
     public uint UnknownCritical;
+
+    /// <summary>(M3 step 8a) RFC 6962 3.3's SCT list extension (1.3.6.1.4.1.11129.2.4.5, not counted in
+    /// <see cref="Unknown"/>): its SignedCertificateTimestampList's TLS encoding, or null.</summary>
+    public byte* SctList;
+
+    /// <summary>Its octets.</summary>
+    public nuint SctListLength;
 }
 
 /// <summary>httpasm_ocsp_cursor (httpasm.h, M3 step 7b): a walk over a response's single responses, 16
@@ -3475,6 +3482,189 @@ internal unsafe struct OcspCursor
 
     /// <summary>The responses' end.</summary>
     public byte* End;
+}
+
+/// <summary>httpasm_sct (httpasm.h, M3 step 8a): an SCT as httpasm_sct_next read it, 48 octets - pointers into the
+/// list read, which must stay pinned while they are used.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct Sct
+{
+    /// <summary>v1: the log's 32-octet id; v2: its LogID (the OID's contents).</summary>
+    public byte* LogId;
+
+    /// <summary>Milliseconds since 1970.</summary>
+    public ulong Timestamp;
+
+    /// <summary>The extensions' octets (the signed entry carries them again).</summary>
+    public byte* Extensions;
+
+    /// <summary>The signature's octets.</summary>
+    public byte* Signature;
+
+    /// <summary>The LogID's octets (32 for v1).</summary>
+    public ushort LogIdLength;
+
+    /// <summary>The extensions' octets.</summary>
+    public ushort ExtensionsLength;
+
+    /// <summary>The signature's octets.</summary>
+    public ushort SignatureLength;
+
+    /// <summary>v1: hash &lt;&lt; 8 | signature (0x0403 ECDSA, 0x0401 RSA, SHA-256 both); v2: 0.</summary>
+    public ushort Algorithm;
+
+    /// <summary>HTTPASM_SCT_V1 (1), _V2 (2).</summary>
+    public byte Version;
+
+    /// <summary>v2: 1 for precert_sct_v2.</summary>
+    public byte Precert;
+
+    /// <summary>Reserved (written 0).</summary>
+    public fixed byte Reserved[6];
+}
+
+/// <summary>httpasm_sct_cursor (httpasm.h, M3 step 8a): a walk over an SCT list, 16 octets.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct SctCursor
+{
+    /// <summary>The next item's 2-octet length.</summary>
+    public byte* Next;
+
+    /// <summary>The list's end.</summary>
+    public byte* End;
+}
+
+/// <summary>httpasm_ct_log (httpasm.h, M3 step 8a): a log a client trusts, 2,344 octets - the "in" fields its log
+/// list gives, the id and the key httpasm_ct_log_init fills. Footgun: <see cref="Oid"/> is kept by pointer (the key is
+/// read only at init).</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct CtLog
+{
+    /// <summary>In: its SubjectPublicKeyInfo DER.</summary>
+    public byte* Key;
+
+    /// <summary>In: its octets.</summary>
+    public nuint KeyLength;
+
+    /// <summary>In: a v2 log's LogID (the OID's contents), or null for a v1 log.</summary>
+    public byte* Oid;
+
+    /// <summary>In: its octets (2 to 127; 0 with null).</summary>
+    public nuint OidLength;
+
+    /// <summary>In: its operator (the policy counts distinct ones).</summary>
+    public uint Operator;
+
+    /// <summary>In: HTTPASM_CT_LOG_* now.</summary>
+    public uint State;
+
+    /// <summary>In: since when, seconds since 1970 - 0 to 9,223,372,036,854,775 (its milliseconds fit a long);
+    /// httpasm_ct_log_init refuses others, since a retirement whose milliseconds wrap would let every SCT count.</summary>
+    public long StateSince;
+
+    /// <summary>In: the notAfter interval [from, until) its certificates must fall in; 0 and 0: any.</summary>
+    public long AcceptsFrom;
+
+    /// <summary>In: the interval's end, exclusive.</summary>
+    public long AcceptsUntil;
+
+    /// <summary>Out: SHA-256 of the key - a v1 SCT's log id.</summary>
+    public fixed byte Id[32];
+
+    /// <summary>Out: the key read (httpasm_public_key, 2,248 octets).</summary>
+    public PublicKey PublicKey;
+}
+
+/// <summary>httpasm_ct_input (httpasm.h, M3 step 8a): what httpasm_ct_check judges, 80 octets.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct CtInput
+{
+    /// <summary>The end entity's DER.</summary>
+    public byte* Certificate;
+
+    /// <summary>Its octets.</summary>
+    public nuint CertificateLength;
+
+    /// <summary>Its issuer's SubjectPublicKeyInfo DER (a precert entry hashes it), or null.</summary>
+    public byte* IssuerKey;
+
+    /// <summary>Its octets.</summary>
+    public nuint IssuerKeyLength;
+
+    /// <summary>The TLS extension's SignedCertificateTimestampList, or null.</summary>
+    public byte* Tls;
+
+    /// <summary>Its octets.</summary>
+    public nuint TlsLength;
+
+    /// <summary>The staple's single response's list, or null.</summary>
+    public byte* Ocsp;
+
+    /// <summary>Its octets.</summary>
+    public nuint OcspLength;
+
+    /// <summary>Now, seconds since 1970 - 0 to 9,223,372,036,854,775 (its milliseconds fit a long); refused
+    /// otherwise, since a time whose milliseconds wrap would put no SCT in the future.</summary>
+    public long Time;
+
+    /// <summary>Reserved: zero.</summary>
+    public ulong Reserved;
+}
+
+/// <summary>httpasm_ct_policy (httpasm.h, M3 step 8a): how many valid SCTs from how many operators, 16 octets; zeros
+/// are the defaults (180 days; 2 and 3 of the certificate's own; 2 delivered; 2 operators).</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct CtPolicy
+{
+    /// <summary>A lifetime of at most this many days is short (0: 180).</summary>
+    public uint ShortDays;
+
+    /// <summary>The certificate's own SCTs a short-lived one needs (0: 2).</summary>
+    public byte ShortCount;
+
+    /// <summary>A longer-lived one (0: 3).</summary>
+    public byte LongCount;
+
+    /// <summary>Delivered SCTs (0: 2).</summary>
+    public byte DeliveredCount;
+
+    /// <summary>Distinct operators (0: 2).</summary>
+    public byte Operators;
+
+    /// <summary>HTTPASM_CT_ANY_LOG (1): no SCT need come from a log current now.</summary>
+    public uint Flags;
+
+    /// <summary>Reserved: zero.</summary>
+    public uint Reserved;
+}
+
+/// <summary>httpasm_ct_result (httpasm.h, M3 step 8a): httpasm_ct_check's answer, 88 octets.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct CtResult
+{
+    /// <summary>HTTPASM_CT_*: 0 compliant, 1 no SCTs, 2 too few, 3 operators, 4 not current.</summary>
+    public uint Verdict;
+
+    /// <summary>SCTs judged and recorded (32 at most).</summary>
+    public uint Count;
+
+    /// <summary>Distinct logs with a valid SCT of the certificate's own.</summary>
+    public uint Embedded;
+
+    /// <summary>Distinct logs with a valid TLS or OCSP SCT.</summary>
+    public uint Delivered;
+
+    /// <summary>The certificate's own SCTs its lifetime asks.</summary>
+    public uint Needed;
+
+    /// <summary>Distinct operators behind the rule the verdict reports.</summary>
+    public uint Operators;
+
+    /// <summary>Each recorded SCT's source (1 embedded, 2 TLS, 3 OCSP).</summary>
+    public fixed byte Source[32];
+
+    /// <summary>Its verdict (HTTPASM_SCT_*).</summary>
+    public fixed byte Why[32];
 }
 
 /// <summary>httpasm_url (httpasm.h, M3 step 7d): an http URI as httpasm_url_read found it, 32 octets. The

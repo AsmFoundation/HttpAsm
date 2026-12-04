@@ -1,0 +1,29 @@
+# transparency.dict - what asn1/ct.asm compares against (libFuzzer cannot see it in NASM code) and what
+# tests/fuzz/transparency.c's choices hang on: the extnIDs a precertificate leaves out (RFC 6962's SCT
+# list, RFC 9162's Transparency Information) as whole OBJECT IDENTIFIER elements and as contents; an SCT
+# list item's first octets (a v1 SCT's version 0, the TransItem types x509_sct_v2 and precert_sct_v2,
+# another TransItem: an inclusion proof); the v1 algorithms (ECDSA and RSASSA-PKCS1-v1_5 with SHA-256,
+# ECDSA with SHA-384: not judged); the harness's version 2 logs' LogIDs (H3, H4); a critical BOOLEAN;
+# the [3]'s tag; DER's long length forms; a list's and an item's lengths at their edges.
+"\x06\x0a\x2b\x06\x01\x04\x01\xd6\x79\x02\x04\x02"
+"\x2b\x06\x01\x04\x01\xd6\x79\x02\x04\x02"
+"\x06\x03\x2b\x65\x4b"
+"\x2b\x65\x4b"
+"\x00"
+"\x01\x02"
+"\x01\x03"
+"\x01\x06"
+"\x04\x03"
+"\x04\x01"
+"\x05\x03"
+"\x2b\x06\x01\x04\x01\xd6\x79\x63\x03"
+"\x2b\x06\x01\x04\x01\xd6\x79\x63\x04"
+"\x09\x2b\x06\x01\x04\x01\xd6\x79\x63\x03"
+"\x01\x01\xff"
+"\xa3"
+"\x81"
+"\x82"
+"\x83"
+"\x00\x2f"
+"\xff\xff"
+"\x00\x00"

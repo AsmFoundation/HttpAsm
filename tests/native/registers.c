@@ -20,6 +20,9 @@
  * fetched and added to the cache's store, a missing issuer fetched and copied - the deep calls behind the entry
  * point all run under kept_call's sentinels. (7d3) httpasm_online_verify, the engines' search, from the cache; (7d3b)
  * httpasm_online_staple - twelve arguments, six on the stack - copying the leaf's response under the cache's lock.
+ * (8a) Certificate Transparency's entry points over transparency.h's fixtures (ct_calls) - and, as only a native
+ * program can arrange, one SCT judged twice at the same depth: with the issuer's key, then without it, which must not
+ * take the hash the first call left in the frame the second reuses.
  *
  * Usage: registers
  * Exit status: 0 when every call kept every register; 1 with the failing calls listed.
@@ -33,6 +36,7 @@
 
 #include "httpasm.h"
 #include "online_pki.h"
+#include "transparency.h"
 
 /* The trampoline's state: where it writes the changed registers' bits, and the stack pointer to compare. Globals,
  * not statics: the assembly names them (hidden: the executable's own, reached rip-relative). */
@@ -276,6 +280,65 @@ static int online_calls(void)
     return failed;
 }
 
+/* ct_calls: (M3 step 8a) Certificate Transparency's entry points over transparency.h's fixtures - three logs initialized
+ * (the Let's Encrypt end entity's two P-256 logs, the RSA-2048 test log), the end entity's own SCT list walked, one of its
+ * SCTs verified (its precertificate's TBSCertificate rebuilt as parts, ECDSA under them) and verified again at once
+ * without the issuer's key (SIGNATURE: the first call's hash, left in the frame, is no key), then the whole check: the
+ * two embedded SCTs, and again with the RSA log's TLS SCT (RSA's verification under the same frames). Returns the
+ * failures. */
+static int ct_calls(void)
+{
+    static httpasm_ct_log logs[3];
+    int failed = 0;
+    memset(logs, 0, sizeof logs);
+    const uint8_t *keys[3] = { tr_log_a, tr_log_b, tr_rsa_log };
+    size_t lengths[3] = { sizeof tr_log_a, sizeof tr_log_b, sizeof tr_rsa_log };
+    for (int i = 0; i < 3; i++) {
+        logs[i].key = keys[i];
+        logs[i].key_length = lengths[i];
+        logs[i].operator_id = (uint32_t)i + 1;
+        logs[i].state = HTTPASM_CT_LOG_USABLE;
+        uint64_t init_args[KEPT_ARGS] = { (uint64_t)&logs[i] };
+        check("httpasm_ct_log_init", (const void *)httpasm_ct_log_init, init_args, 0);
+    }
+    httpasm_ct_input input;
+    memset(&input, 0, sizeof input);
+    input.certificate = tr_leaf;
+    input.certificate_length = sizeof tr_leaf;
+    input.issuer_key = tr_issuer;
+    input.issuer_key_length = sizeof tr_issuer;
+    input.time = TR_TIME;
+    httpasm_sct_cursor cursor;
+    httpasm_sct sct;
+    uint64_t list_args[KEPT_ARGS] = { (uint64_t)&cursor, (uint64_t)tr_own, sizeof tr_own };
+    check("httpasm_sct_list_init", (const void *)httpasm_sct_list_init, list_args, 0);
+    uint64_t next_args[KEPT_ARGS] = { (uint64_t)&cursor, (uint64_t)&sct };
+    check("httpasm_sct_next", (const void *)httpasm_sct_next, next_args, 1);
+    const httpasm_ct_log *found = NULL;
+    uint64_t verify_args[KEPT_ARGS] = { (uint64_t)&sct, HTTPASM_SCT_EMBEDDED, (uint64_t)&input, (uint64_t)logs, 3, (uint64_t)&found };
+    check("httpasm_sct_verify (an embedded SCT: the precertificate rebuilt)", (const void *)httpasm_sct_verify, verify_args, HTTPASM_SCT_VALID);
+    /* the same SCT at once without the issuer's key, through the same trampoline - so at the same depth, over the frame
+     * the call before left, the issuer key's hash it made still there: SIGNATURE (a precert entry cannot be rebuilt
+     * without the key), never VALID from a stale hash */
+    input.issuer_key = NULL;
+    input.issuer_key_length = 0;
+    check("httpasm_sct_verify (the same SCT, no issuer key: the hash a call before left is no key)", (const void *)httpasm_sct_verify,
+          verify_args, HTTPASM_SCT_SIGNATURE);
+    input.issuer_key = tr_issuer;
+    input.issuer_key_length = sizeof tr_issuer;
+    httpasm_ct_result result;
+    uint64_t check_args[KEPT_ARGS] = { (uint64_t)&result, (uint64_t)&input, (uint64_t)logs, 3, 0 };
+    check("httpasm_ct_check (the end entity's own SCTs)", (const void *)httpasm_ct_check, check_args, 0);
+    input.tls = tr_rsa_tls;
+    input.tls_length = sizeof tr_rsa_tls;
+    check("httpasm_ct_check (and the RSA log's TLS SCT)", (const void *)httpasm_ct_check, check_args, 0);
+    if (result.count != 3 || result.why[2] != HTTPASM_SCT_VALID || result.source[2] != HTTPASM_SCT_TLS) {
+        printf("registers: FAILED: httpasm_ct_check recorded %u SCTs, the third's verdict %u\n", result.count, result.why[2]);
+        failed++;
+    }
+    return failed;
+}
+
 int main(void)
 {
     static char uri[1024];
@@ -327,6 +390,7 @@ int main(void)
     }
 
     failures += online_calls();
+    failures += ct_calls();
 
     printf("registers: %s\n", failures == 0 ? "every call kept rbx, rbp, r12-r15, rsp and DF" : "FAILED");
     return failures == 0 ? 0 : 1;

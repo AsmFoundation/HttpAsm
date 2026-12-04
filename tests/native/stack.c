@@ -40,7 +40,8 @@
  * responses taken from the cache before the first search), and 7d3's engines' search (a validating
  * server receiving a client's flight whose chain httpasm_online_verify judges: the online
  * verification's deepest frames under the engine's), and 7d3b's staple (a server's leaf's response
- * fetched, then copied from the cache) - at v1 and at the best tier:
+ * fetched, then copied from the cache), and 8a's Certificate Transparency check (a real end entity's
+ * embedded SCTs and an RSA log's TLS SCT, verified as parts) - at v1 and at the best tier:
  *   - its depth is measured: run on a painted 128 KiB stack, the lowest octet it changed;
  *   - it runs again, in a forked child, on stacks too small for that depth (from 64 octets short
  *     down to 1 KiB, every 1000 octets: the guard page sits at every kind of place in the frame),
@@ -80,6 +81,7 @@
 #include "revocation.h"                  /* (M3 7a: an Ed25519 root, its leaf and its CRL) */
 #include "ocsp.h"                        /* (M3 7b: another root, leaf and CRL, and a delegated responder's response) */
 #include "online_pki.h"                  /* (M3 7d: the online verification's PKI and its responder) */
+#include "transparency.h"                /* (M3 8a: a real end entity's SCTs, its logs, an RSA test log) */
 
 #define PAGE 4096
 #define SENTINEL (64 * 1024)                /* below the guard: where a frame that stepped over it lands */
@@ -2217,6 +2219,55 @@ static void run_online_staple(void)
     out_n = 0;
 }
 
+/* (M3 step 8a) Certificate Transparency's check over transparency.h's fixtures: the Let's Encrypt end entity's two
+ * embedded SCTs (its precertificate's TBSCertificate rebuilt as parts, ECDSA P-256 under the judgment's frames) and the
+ * RSA-2048 test log's TLS SCT (RSA's verification under the same frames) - httpasm_ct_check's deepest. The logs are
+ * initialized once (prepare_ct); result: the check's answer, which must be 0 with three SCTs judged valid. */
+static httpasm_ct_log st_ct_logs[3];
+static httpasm_ct_input st_ct_input;
+
+static void run_ct_check(void)
+{
+    httpasm_ct_result r;
+    result = httpasm_ct_check(&r, &st_ct_input, st_ct_logs, 3, NULL);
+    if (result == 0 && (r.count != 3 || r.why[0] != HTTPASM_SCT_VALID || r.why[1] != HTTPASM_SCT_VALID || r.why[2] != HTTPASM_SCT_VALID))
+        result = -9;
+    out_n = 0;
+}
+
+/* prepare_ct: the three logs (the end entity's two, the RSA test log) initialized and the input made; then the check on
+ * the main stack, which must comply. Returns 0, or 1 (printed). */
+static int prepare_ct(void)
+{
+    const uint8_t *keys[3] = { tr_log_a, tr_log_b, tr_rsa_log };
+    size_t lengths[3] = { sizeof tr_log_a, sizeof tr_log_b, sizeof tr_rsa_log };
+    memset(st_ct_logs, 0, sizeof st_ct_logs);
+    for (int i = 0; i < 3; i++) {
+        st_ct_logs[i].key = keys[i];
+        st_ct_logs[i].key_length = lengths[i];
+        st_ct_logs[i].operator_id = (uint32_t)i + 1;
+        st_ct_logs[i].state = HTTPASM_CT_LOG_USABLE;
+        if (httpasm_ct_log_init(&st_ct_logs[i]) != 0) {
+            fprintf(stderr, "stack: the CT fixtures' log %d was refused\n", i);
+            return 1;
+        }
+    }
+    memset(&st_ct_input, 0, sizeof st_ct_input);
+    st_ct_input.certificate = tr_leaf;
+    st_ct_input.certificate_length = sizeof tr_leaf;
+    st_ct_input.issuer_key = tr_issuer;
+    st_ct_input.issuer_key_length = sizeof tr_issuer;
+    st_ct_input.tls = tr_rsa_tls;
+    st_ct_input.tls_length = sizeof tr_rsa_tls;
+    st_ct_input.time = TR_TIME;
+    run_ct_check();
+    if (result != 0) {
+        fprintf(stderr, "stack: the CT check answered %ld\n", result);
+        return 1;
+    }
+    return 0;
+}
+
 /* prepare_online: once, the responder: a listening socket on 127.0.0.1, the PKI made for its port,
  * and a forked process accepting on it for good (a thread would not be copied into the sized runs'
  * children, which fetch too; PR_SET_PDEATHSIG ends it with this process). Then, each tier, the
@@ -2508,6 +2559,8 @@ static const stack_call calls[] = {
       run_tls13_server_online },
     { "online_staple (7d3b: the leaf's response fetched, then copied from the cache under the verification's lock)",
       run_online_staple },
+    { "ct_check (8a: a real end entity's two embedded SCTs - its precertificate rebuilt - and an RSA log's TLS SCT)",
+      run_ct_check },
 };
 
 /* ---- running a call on a stack of our own ---- */
@@ -2909,7 +2962,8 @@ static int prepare(void)
                                                                                           the key it loads) */
         || prepare_dc() != 0 || prepare_hpke() != 0 || prepare_ech() != 0 || prepare_cc() != 0 || prepare_path() != 0
         || prepare_chain() != 0 || prepare_revocation() != 0 || prepare_ocsp() != 0 || prepare_online() != 0
-        || prepare_tls_online() != 0)                   /* (after prepare_online: its responder and PKI) */
+        || prepare_tls_online() != 0                    /* (after prepare_online: its responder and PKI) */
+        || prepare_ct() != 0)
         return 1;
     return prepare_tls_resume();
 }

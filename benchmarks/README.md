@@ -270,6 +270,32 @@ LIB_B=/path/to/before ROUNDS=5 benchmarks/tls.sh 10   # the A/B: the tree agains
 
 ## Results
 
+**2026-12-04: Certificate Transparency's judgment (M3 step 8a).** `rivals/ct_check/*` (new rows), 41
+rounds: `tests/native/transparency.h`'s Let's Encrypt end entity from its DER to the verdict, against
+its two logs (Cloudflare Nimbus2027's and DigiCert Sphinx2027h1's, P-256) and the header's RSA-2048 test
+log at the time it was captured, the default policy: compliant. Ours: `httpasm_ct_check` - the
+certificate and its extensions read, each SCT's log found by its id, the entry it stands for rebuilt as
+parts (the precertificate's TBSCertificate re-encoded around the SCT list it leaves out) and its
+signature verified, the policy counted. OpenSSL: `d2i_X509`, its SCT list by `X509_get_ext_d2i`, a
+`CT_POLICY_EVAL_CTX` given the certificate, the issuer (an X509 holding the issuer's key), a store of the
+three logs and the time, then `SCT_LIST_validate` - what its client does per handshake with CT on; the
+TLS case decodes the TLS list too (`o2i_SCT_LIST`, each SCT's source the TLS extension) and validates it.
+Each OpenSSL version in a run of its own (ours within 1.3% between them).
+
+| Case | ours (best) | v1 | OpenSSL 3.5.9 | OpenSSL 3.0.13 | paired |
+|---|---:|---:|---:|---:|---|
+| ct_check: the end entity's two embedded SCTs (P-256) | 112 us | 121 us | 447 us | 1.51 ms | 3.98x 3.5.9, 13.2x 3.0.13 |
+| ct_check: and an RSA-2048 log's SCT by TLS (three signatures) | 130 us | 163 us | 539 us | 1.91 ms | 4.13x, 14.5x |
+
+Ours is its signatures: two P-256 verifications are 115 us by the certificate-signature rows below
+(57.5 us each), and the check of both SCTs is 112 us - the entries rebuilt as parts (no copy of the
+certificate), the reads and the policy sit inside that row's own run-to-run spread; the RSA SCT adds 18
+us (17.1 us by those rows). OpenSSL spends past its own verifications (3.5.9's P-256: 89.6 us) about 134
+us an SCT with 3.5.9 and 630 us with 3.0.13 - its precertificate made by duplicating the certificate,
+deleting the extension and re-encoding the TBSCertificate, an SCT_CTX and a digest-verify context set up
+for each SCT. The best tier's lead over v1 (paired): 1.08x with two P-256 SCTs (SHA-256's SHA-NI over the
+1 KiB entries; P-256 itself is within the noise of v1), 1.25x with the RSA one (v3's Montgomery loops).
+
 **2026-12-03: the cache's answers before the first search (M3 step 7d).** `bench.sh ab 600c8312` (the
 online verification's commit: three processes, a verdict only when all three give it) on the online
 rows: `chain_verify_online` with its two OCSP responses in the cache 2.00x faster at the best tier and

@@ -5512,7 +5512,72 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
             v3 on epoll and at v3 on io_uring, all passing).
    8. **Certificate Transparency.** SCTs from the certificate, the TLS extension and OCSP
       (RFC 6962; RFC 9162's version 2 read), their signatures checked against a supplied log
-      list, and a policy (how many, from which logs, by the certificate's lifetime).
+      list, and a policy (how many, from which logs, by the certificate's lifetime). In three
+      parts (planned 2026-12-04):
+      - **8a, the judgment** (Core: asn1/ct.asm): a SignedCertificateTimestampList walked
+        (RFC 6962 3.3: SerializedSCT<1..2^16-1> each) and each SCT read - v1's (version 0, the
+        log's 32-octet id, the timestamp in ms, its extensions, the digitally-signed's hash and
+        signature algorithms and signature) and v2's TransItems (RFC 9162 4.5: x509_sct_v2 and
+        precert_sct_v2 - the log id an OID, read; judged only when its log is a v2 log of the
+        list); each verified by its log's key (an SPKI: P-256 or RSA of 2,048 bits at least
+        under SHA-256 for v1, Ed25519 too for v2) over the signed structure rebuilt - an
+        x509_entry over the end entity's DER, a precert_entry over the issuer's SPKI hash and the
+        end entity's TBSCertificate re-encoded without its SCT list extension (the [3] wrapper
+        dropped when it was the only one); a timestamp past the time given is refused (6962
+        5.2). The log list is the caller's (an array: each log's SPKI, operator, state - usable,
+        qualified, read-only, retired since a moment, pending, rejected - and the notAfter
+        interval it accepts), its ids computed at init and searched in its order; the policy's numbers
+        (Chrome's and Apple's by default: embedded SCTs 2 for a lifetime of 180 days or less and
+        3 above it, delivered ones 2, from two operators at least, one from a log usable now)
+        are fields a caller may change. The verdict: compliant or not, and each SCT's why.
+        - **The judgment** (8a, done 2026-12-04): asn1/ct.asm (Core) - httpasm_sct_list_init and
+          httpasm_sct_next (one walk for both lists: an item's first octet 0 a v1 SCT, 01 02 and 01 03
+          the v2 TransItems, anything else passed over), httpasm_ct_log_init, httpasm_sct_verify (one
+          SCT: its log, algorithm, timestamp, its log's state and notAfter interval, then its
+          signature) and httpasm_ct_check (every source, then the policy); asn1/ocsp.asm keeps a single
+          response's SCT list (1.3.6.1.4.1.11129.2.4.5: httpasm_ocsp_single.sct_list, 112 octets now).
+          - **Decisions**: the entry an SCT stands for is never built - its octets are parts (the
+            certificate's own as they lie; only the entry's head, the re-encoded DER lengths of the
+            TBSCertificate, its [3] and its Extensions, and the extensions' length written in the
+            frame) fed to tls/sign.asm's ha_tls_verify_parts: no allocation, no copy of a certificate
+            per SCT (9,280 octets of stack, measured); a v1 RSA log verified under RFC 9963's
+            rsa_pkcs1_sha256_legacy code point, a v2 log under its key's kind; logs searched in the
+            caller's order, the first of an id, a v1 SCT never finding a v2 log; at most HTTPASM_CT_MAX
+            (32) records, nothing read past them (a peer's lists cannot make a client verify more than
+            32 signatures); CT data are public: nothing constant time. Refused, not judged (found while
+            writing the fuzzer's model, before anything shipped): a time before 1970 or past
+            (2^63 - 1) / 1000 seconds - its milliseconds, compared unsigned with an SCT's timestamp,
+            would wrap and put no SCT in the future - and a log's state_since out of that range (a
+            retired log's SCTs would all count); and httpasm_sct_next writes the SCT only for a 1, as
+            its contract said (it wrote some fields before checking the last lengths).
+          - **Proof**: CtTests (31: the twenty public chains' SCTs against Chrome's list as captured,
+            each failing flipped, as a TLS SCT and before its stamp; the walk's every malformed shape
+            against a guard page, the SCT untouched; the log inits and their refusals; each entry kind
+            rebuilt and verified - v1 x509 by TLS and OCSP from P-256 and RSA logs, v1 precert with the
+            SCT list first, in the middle, last and alone, v2 x509 and precert from P-256 and Ed25519
+            logs; the three rewritten lengths and the certificate's own [3] at 127, 128, 255, 256,
+            65,535 and 65,536 octets; the log found by its whole name; the cheap verdicts at their
+            edges; the policy's rules; the staple's SCT list; the cap; certificates of 2^24 - 1 and 2^24
+            octets; the refusals); the natives - registers (every entry point, and one SCT judged twice
+            at one depth, with the issuer's key and without it: never VALID from the hash the first call
+            left in the frame), stack (9,280 octets); the fuzzer tests/fuzz/transparency.c (new: a model
+            of its own - the walk, the entries, the precertificate's re-encoding, the judgment through
+            httpasm_signature_verify's X.509 route, the policy - the harness four logs signing over
+            entries it builds, on fixture, raw and constructed certificates whose paddings cross every
+            DER length size: 1,500,000 inputs, no finding; 449 inputs merged); mutation testing (87,
+            then the first round's 8 survivors with their tests: all caught but one equivalent, a v1 log
+            searched by OID that its zero oid_length passes over first); the coverage gate (8,230 of 8,271 blocks and 20,584 of 21,016 edges, each of the 473 unrun markers listed - ct.asm 100 of 100 blocks and 257 of 260 edges, its three unrun CT_RECORD's room check where the walk checked first; ocsp.asm's os_extensions mode 0, which no caller asks any more, listed);
+            the full suite (3,756 tests at v1, v2 and v3 on epoll and at v3 on io_uring, all passing).
+          - **Benchmarks**: rivals/ct_check (new rows): the Let's Encrypt end entity from its DER to the verdict - two embedded P-256 SCTs in 112 us (3.98x OpenSSL 3.5.9's d2i_X509 and SCT_LIST_validate, 13.2x 3.0.13's), with an RSA log's TLS SCT 130 us (4.13x, 14.5x): ours costs its two verifications, OpenSSL about 134 us more an SCT (3.0.13: 630) for the precertificate it re-encodes and the contexts it sets up
+      - **8b, the client** (both engines' validation, tls/verify.asm): a configuration's log list
+        and policy make the client offer signed_certificate_timestamp (18) and take it in the end
+        entity's CertificateEntry (RFC 9846 4.5.1, 4.5.1.1), and judge, once the path is valid, the SCTs
+        of all three sources - the certificate's extension, the entry's, and the staple's single
+        response (1.3.6.1.4.1.11129.2.4.5: the OCSP reader keeps it) - against the policy; a
+        chain that does not comply ends the handshake certificate_unknown.
+      - **8c, the server**: a configuration's SignedCertificateTimestampList sent in the end
+        entity's CertificateEntry to a client that offered the extension (RFC 6962 3.3.1: only to
+        those), spliced into the variant the handshake sends rather than made as more variants.
    9. **TLS 1.2.** Server and client on the same engine (RFC 5246 with 7627's extended master
       secret required, 8422's ECDHE - X25519, X448, P-256, P-384, P-521 - and AEAD suites alone:
       5288, 5289, 7905; 5746's renegotiation_info and no renegotiation; 9325's recommendations,

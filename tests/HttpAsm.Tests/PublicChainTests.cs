@@ -192,7 +192,7 @@ public sealed unsafe class PublicChainTests
     /// </summary>
     /// <returns>The rows by name.</returns>
     /// <exception cref="InvalidDataException">A line without its four fields, or a name twice.</exception>
-    private static Dictionary<string, (string Host, long Captured, string OpenSsl)> Rows()
+    internal static Dictionary<string, (string Host, long Captured, string OpenSsl)> Rows()
     {
         var rows = new Dictionary<string, (string, long, string)>(StringComparer.Ordinal);
         foreach (string line in File.ReadLines(Path.Combine(AppContext.BaseDirectory, "data", "chains", "chains.tsv")))
@@ -217,7 +217,7 @@ public sealed unsafe class PublicChainTests
     /// <param name="file">The file under data/chains.</param>
     /// <returns>Each certificate's DER.</returns>
     /// <exception cref="InvalidDataException">The file holds no certificate.</exception>
-    private static byte[][] Blocks(string file)
+    internal static byte[][] Blocks(string file)
     {
         const string Begin = "-----BEGIN CERTIFICATE-----", End = "-----END CERTIFICATE-----";
         string text = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "data", "chains", file));

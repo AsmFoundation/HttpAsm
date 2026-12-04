@@ -7447,6 +7447,288 @@ static void ol_add(void)
         bench_chain_online, NULL, 0);
 }
 
+/* ---- Certificate Transparency (M3 step 8a): httpasm_ct_check over tests/native/transparency.h's end entity - Let's
+ * Encrypt's, its two embedded SCTs (Cloudflare Nimbus2027's and DigiCert Sphinx2027h1's: P-256) - judged against those
+ * logs and the header's RSA-2048 test log at the time it was captured, the policy's defaults: compliant. Each call
+ * starts from the certificate's DER: it is read with its extensions, each SCT's log found by its id, the entry it stands
+ * for rebuilt as parts (the precertificate's TBSCertificate re-encoded around the SCT list it leaves out) and its
+ * signature verified, the policy counted. The cases:
+ *   - ct_check: the two embedded SCTs (two P-256 verifications);
+ *   - ct_check with the RSA log's SCT delivered by TLS too (an x509 entry over the whole certificate: and one RSA-2048
+ *     verification).
+ * OpenSSL's (crypto/ct): the certificate decoded (d2i_X509) and its SCT list (X509_get_ext_d2i of ct_precert_scts), a
+ * CT_POLICY_EVAL_CTX given the certificate, the issuer (an X509 holding only the issuer's key: OpenSSL hashes its
+ * SubjectPublicKeyInfo for the precertificate's entry), the store of the three logs and the time, then SCT_LIST_validate
+ * - what its client does per handshake with CT on (ssl_validate_ct), its policy callback aside; the TLS case decodes the
+ * TLS list too (o2i_SCT_LIST, each SCT's source set to the TLS extension, as its client does) and validates it.
+ * OpenSSL's store has no call that adds a log: the three logs are written in its log list's format to a file under
+ * /tmp, loaded once (CTLOG_STORE_load_file) and the file removed. httpasm_ct_check and httpasm_ct_log_init are found by
+ * name in each build (one before step 8a has no rows). */
+#include "../../tests/native/transparency.h"
+
+typedef int (*ct_log_init_fn)(httpasm_ct_log *log);
+typedef int (*ct_check_fn)(httpasm_ct_result *result, const httpasm_ct_input *input, const httpasm_ct_log *logs, size_t count,
+                           const httpasm_ct_policy *policy);
+
+/* The variants (each case's data). */
+enum { CT_EMBEDDED = 0, CT_WITH_TLS = 1 };
+static const int ct_variants[2] = { CT_EMBEDDED, CT_WITH_TLS };
+
+/* One build's check (found by name) and the three logs it initialized (A, B, the RSA log). */
+typedef struct {
+    ct_check_fn check;
+    httpasm_ct_log logs[3];
+} ct_state;
+
+/* ct_run: one check of the variant; returns its answer (0: compliant). */
+static int ct_run(const ct_state *s, int variant)
+{
+    httpasm_ct_result result;
+    httpasm_ct_input input;
+    memset(&input, 0, sizeof input);
+    input.certificate = tr_leaf;
+    input.certificate_length = sizeof tr_leaf;
+    input.issuer_key = tr_issuer;
+    input.issuer_key_length = sizeof tr_issuer;
+    input.time = TR_TIME;
+    if (variant == CT_WITH_TLS) {
+        input.tls = tr_rsa_tls;
+        input.tls_length = sizeof tr_rsa_tls;
+    }
+    return s->check(&result, &input, s->logs, 3, NULL);
+}
+
+/* ct_init: bench_state's init for a build - its functions found by name (a build before step 8a refuses: no rows), the
+ * three logs initialized (operators 1, 2, 3, usable); both variants must comply (the tree's build aborts the run
+ * otherwise: its rows would time a refusal). */
+static int ct_init(const bench_build *b, void *memory, size_t size)
+{
+    (void)size;
+    ct_state *s = (ct_state *)memory;
+    ct_log_init_fn init = (ct_log_init_fn)dlsym(b->handle, "httpasm_ct_log_init");
+    s->check = (ct_check_fn)dlsym(b->handle, "httpasm_ct_check");
+    if (init == NULL || s->check == NULL)
+        return 1;                                       /* a build before step 8a */
+    const uint8_t *keys[3] = { tr_log_a, tr_log_b, tr_rsa_log };
+    const size_t lengths[3] = { sizeof tr_log_a, sizeof tr_log_b, sizeof tr_rsa_log };
+    int failed = 0;
+    for (int i = 0; i < 3; i++) {
+        memset(&s->logs[i], 0, sizeof s->logs[i]);
+        s->logs[i].key = keys[i];
+        s->logs[i].key_length = lengths[i];
+        s->logs[i].operator_id = (uint32_t)i + 1;
+        s->logs[i].state = HTTPASM_CT_LOG_USABLE;
+        failed |= init(&s->logs[i]) != 0;
+    }
+    for (int v = 0; v < 2 && !failed; v++)
+        failed |= ct_run(s, v) != 0;
+    if (failed) {
+        fprintf(stderr, "bench: rivals: ct: build %s does not find the end entity compliant\n", b->name);
+        if (b == bench_first_build())
+            abort();
+        return 1;
+    }
+    return 0;
+}
+
+/* bench_ct_check: see bench.h. */
+void bench_ct_check(const bench_build *b, const bench_case *c, long calls)
+{
+    int variant = *(const int *)c->data;
+    const ct_state *s = (const ct_state *)bench_state(b, ct_variants, sizeof(ct_state), ct_init);
+    if (s == NULL)
+        return;
+    int any = 0;
+    for (long i = 0; i < calls; i++)
+        any |= ct_run(s, variant);
+    if (any != 0) {
+        fprintf(stderr, "bench: rivals: ct: build %s found the end entity not compliant\n", b->name);
+        abort();
+    }
+    bench_sink = (size_t)calls;
+}
+
+/* OpenSSL's CT functions (libcrypto.so.3), and what its rows share: the logs' store, the issuer as an X509, the NID of
+ * the precertificate SCT list extension. */
+typedef void *(*ossl_d2i_fn)(void **out, const unsigned char **in, long length);
+typedef void (*ossl_free_fn)(void *object);
+typedef void *(*ossl_new_fn)(void);
+typedef int (*ossl_set_pubkey_fn)(void *x509, void *pkey);
+typedef void *(*ossl_ext_d2i_fn)(const void *x509, int nid, int *critical, int *index);
+typedef int (*ossl_txt2nid_fn)(const char *text);
+typedef int (*ossl_store_load_fn)(void *store, const char *file);
+typedef int (*ossl_set1_fn)(void *ctx, void *x509);
+typedef void (*ossl_set_store_fn)(void *ctx, void *store);
+typedef void (*ossl_set_time_fn)(void *ctx, uint64_t milliseconds);
+typedef int (*ossl_validate_fn)(const void *scts, void *ctx);
+typedef void *(*ossl_o2i_list_fn)(void **out, const unsigned char **in, size_t length);
+typedef int (*ossl_sk_num_fn)(const void *stack);
+typedef void *(*ossl_sk_value_fn)(const void *stack, int index);
+typedef int (*ossl_sct_set_source_fn)(void *sct, int source);
+
+static struct {
+    ossl_d2i_fn d2i_x509;
+    ossl_free_fn x509_free, sct_list_free, policy_free;
+    ossl_ext_d2i_fn ext_d2i;
+    ossl_new_fn policy_new;
+    ossl_set1_fn set1_cert, set1_issuer;
+    ossl_set_store_fn set_store;
+    ossl_set_time_fn set_time;
+    ossl_validate_fn validate;
+    ossl_o2i_list_fn o2i_list;
+    ossl_sk_num_fn sk_num;
+    ossl_sk_value_fn sk_value;
+    ossl_sct_set_source_fn set_source;
+    int nid;                                            /* ct_precert_scts: 1.3.6.1.4.1.11129.2.4.2 */
+    void *store;                                        /* the three logs */
+    void *issuer;                                       /* an X509 holding tr_issuer's key */
+} ct_ossl;
+
+/* ct_base64: data's base64 (RFC 4648 4, padded) at out, NUL-terminated (out: 4 * ceil(n / 3) + 1 octets). */
+static void ct_base64(char *out, const uint8_t *data, size_t n)
+{
+    static const char digits[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t k = 0;
+    for (size_t i = 0; i < n; i += 3) {
+        uint32_t v = (uint32_t)data[i] << 16 | (i + 1 < n ? (uint32_t)data[i + 1] << 8 : 0) | (i + 2 < n ? data[i + 2] : 0);
+        out[k++] = digits[v >> 18];
+        out[k++] = digits[(v >> 12) & 63];
+        out[k++] = i + 1 < n ? digits[(v >> 6) & 63] : '=';
+        out[k++] = i + 2 < n ? digits[v & 63] : '=';
+    }
+    out[k] = '\0';
+}
+
+/* ct_openssl_once: OpenSSL's validation of the variant's lists from the certificate's DER, once (see the section's
+ * comment). Returns 1 when every SCT validated, else 0. */
+static int ct_openssl_once(int variant)
+{
+    const unsigned char *in = tr_leaf;
+    void *x509 = ct_ossl.d2i_x509(NULL, &in, (long)sizeof tr_leaf);
+    void *scts = x509 != NULL ? ct_ossl.ext_d2i(x509, ct_ossl.nid, NULL, NULL) : NULL;
+    void *ctx = ct_ossl.policy_new();
+    int all = scts != NULL && ctx != NULL && ct_ossl.set1_cert(ctx, x509) == 1 && ct_ossl.set1_issuer(ctx, ct_ossl.issuer) == 1;
+    if (all) {
+        ct_ossl.set_store(ctx, ct_ossl.store);
+        ct_ossl.set_time(ctx, (uint64_t)TR_TIME * 1000u);
+        all = ct_ossl.validate(scts, ctx) == 1;
+        if (variant == CT_WITH_TLS) {
+            const unsigned char *list = tr_rsa_tls;
+            void *tls = ct_ossl.o2i_list(NULL, &list, sizeof tr_rsa_tls);
+            for (int k = 0; tls != NULL && k < ct_ossl.sk_num(tls); k++)
+                ct_ossl.set_source(ct_ossl.sk_value(tls, k), 1);    /* SCT_SOURCE_TLS_EXTENSION (ct.h's sct_source_t:
+                                                                       1; 2 is the X.509 extension's, a precert
+                                                                       entry): an x509 entry */
+            all &= tls != NULL && ct_ossl.validate(tls, ctx) == 1;
+            ct_ossl.sct_list_free(tls);
+        }
+    }
+    ct_ossl.policy_free(ctx);                           /* (each free takes NULL: nothing) */
+    ct_ossl.sct_list_free(scts);
+    ct_ossl.x509_free(x509);
+    return all;
+}
+
+/* openssl_ct_check: ct_openssl_once of the case's variant, `calls` times; a refusal aborts (ct_add probed both). */
+static void openssl_ct_check(const bench_build *b, const bench_case *c, long calls)
+{
+    (void)b;
+    int variant = *(const int *)c->data, all = 1;
+    for (long i = 0; i < calls; i++)
+        all &= ct_openssl_once(variant);
+    if (!all) {
+        fprintf(stderr, "bench: rivals: ct: OpenSSL did not validate the SCTs\n");
+        abort();
+    }
+    bench_sink = (size_t)calls;
+}
+
+static const bench_rival ct_rivals[] = { { "openssl", openssl_ct_check } };
+
+/* ct_openssl: OpenSSL's CT functions found, its store loaded with the three logs, the issuer made; 0, or -1 (the reason
+ * on stderr: the rows run without OpenSSL). */
+static int ct_openssl(void)
+{
+    void *crypto = openssl_load() == 0 ? dlopen("libcrypto.so.3", RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD) : NULL;
+    if (crypto == NULL)
+        return -1;
+    ossl_d2i_fn d2i_pubkey = (ossl_d2i_fn)dlsym(crypto, "d2i_PUBKEY");
+    ossl_free_fn pkey_free = (ossl_free_fn)dlsym(crypto, "EVP_PKEY_free");
+    ossl_new_fn x509_new = (ossl_new_fn)dlsym(crypto, "X509_new"), store_new = (ossl_new_fn)dlsym(crypto, "CTLOG_STORE_new");
+    ossl_set_pubkey_fn set_pubkey = (ossl_set_pubkey_fn)dlsym(crypto, "X509_set_pubkey");
+    ossl_txt2nid_fn txt2nid = (ossl_txt2nid_fn)dlsym(crypto, "OBJ_txt2nid");
+    ossl_store_load_fn store_load = (ossl_store_load_fn)dlsym(crypto, "CTLOG_STORE_load_file");
+    ct_ossl.d2i_x509 = (ossl_d2i_fn)dlsym(crypto, "d2i_X509");
+    ct_ossl.x509_free = (ossl_free_fn)dlsym(crypto, "X509_free");
+    ct_ossl.sct_list_free = (ossl_free_fn)dlsym(crypto, "SCT_LIST_free");
+    ct_ossl.policy_free = (ossl_free_fn)dlsym(crypto, "CT_POLICY_EVAL_CTX_free");
+    ct_ossl.ext_d2i = (ossl_ext_d2i_fn)dlsym(crypto, "X509_get_ext_d2i");
+    ct_ossl.policy_new = (ossl_new_fn)dlsym(crypto, "CT_POLICY_EVAL_CTX_new");
+    ct_ossl.set1_cert = (ossl_set1_fn)dlsym(crypto, "CT_POLICY_EVAL_CTX_set1_cert");
+    ct_ossl.set1_issuer = (ossl_set1_fn)dlsym(crypto, "CT_POLICY_EVAL_CTX_set1_issuer");
+    ct_ossl.set_store = (ossl_set_store_fn)dlsym(crypto, "CT_POLICY_EVAL_CTX_set_shared_CTLOG_STORE");
+    ct_ossl.set_time = (ossl_set_time_fn)dlsym(crypto, "CT_POLICY_EVAL_CTX_set_time");
+    ct_ossl.validate = (ossl_validate_fn)dlsym(crypto, "SCT_LIST_validate");
+    ct_ossl.o2i_list = (ossl_o2i_list_fn)dlsym(crypto, "o2i_SCT_LIST");
+    ct_ossl.sk_num = (ossl_sk_num_fn)dlsym(crypto, "OPENSSL_sk_num");
+    ct_ossl.sk_value = (ossl_sk_value_fn)dlsym(crypto, "OPENSSL_sk_value");
+    ct_ossl.set_source = (ossl_sct_set_source_fn)dlsym(crypto, "SCT_set_source");
+    if (d2i_pubkey == NULL || pkey_free == NULL || x509_new == NULL || store_new == NULL || set_pubkey == NULL || txt2nid == NULL
+        || store_load == NULL || ct_ossl.d2i_x509 == NULL || ct_ossl.x509_free == NULL || ct_ossl.sct_list_free == NULL
+        || ct_ossl.policy_free == NULL || ct_ossl.ext_d2i == NULL || ct_ossl.policy_new == NULL || ct_ossl.set1_cert == NULL
+        || ct_ossl.set1_issuer == NULL || ct_ossl.set_store == NULL || ct_ossl.set_time == NULL || ct_ossl.validate == NULL
+        || ct_ossl.o2i_list == NULL || ct_ossl.sk_num == NULL || ct_ossl.sk_value == NULL || ct_ossl.set_source == NULL) {
+        fprintf(stderr, "bench: rivals: ct: libcrypto.so.3 lacks a CT function: no OpenSSL row\n");
+        return -1;
+    }
+    ct_ossl.nid = txt2nid("1.3.6.1.4.1.11129.2.4.2");
+    /* the issuer: an X509 holding its key alone (all OpenSSL takes of it for a precertificate's entry) */
+    const unsigned char *in = tr_issuer;
+    void *pkey = d2i_pubkey(NULL, &in, (long)sizeof tr_issuer);
+    ct_ossl.issuer = x509_new();
+    int ready = ct_ossl.nid > 0 && pkey != NULL && ct_ossl.issuer != NULL && set_pubkey(ct_ossl.issuer, pkey) == 1;
+    pkey_free(pkey);                                    /* (X509_set_pubkey kept its own reference) */
+    /* the store: the three logs in OpenSSL's log list format, loaded from a file of this process's */
+    char path[64], key[512];
+    snprintf(path, sizeof path, "/tmp/httpasm-bench-ct-%ld.cnf", (long)getpid());
+    FILE *f = ready ? fopen(path, "w") : NULL;
+    if (f != NULL) {
+        const uint8_t *keys[3] = { tr_log_a, tr_log_b, tr_rsa_log };
+        const size_t lengths[3] = { sizeof tr_log_a, sizeof tr_log_b, sizeof tr_rsa_log };
+        fputs("enabled_logs = a,b,rsa\n", f);
+        for (int i = 0; i < 3; i++) {
+            ct_base64(key, keys[i], lengths[i]);
+            fprintf(f, "\n[%s]\ndescription = %s\nkey = %s\n", i == 0 ? "a" : i == 1 ? "b" : "rsa", i == 0 ? "a" : i == 1 ? "b" : "rsa", key);
+        }
+        ready = fclose(f) == 0;
+        ct_ossl.store = ready ? store_new() : NULL;
+        ready = ct_ossl.store != NULL && store_load(ct_ossl.store, path) == 1;
+        remove(path);
+    } else {
+        ready = 0;
+    }
+    if (!ready) {
+        fprintf(stderr, "bench: rivals: ct: OpenSSL's issuer or log store could not be made: no OpenSSL row\n");
+        return -1;
+    }
+    return 0;
+}
+
+/* ct_add: the two CT cases - OpenSSL beside them when its CT functions load and it validates both variants' SCTs (or
+ * its rows would time a refusal). */
+static void ct_add(void)
+{
+    int openssl = ct_openssl() == 0;
+    if (openssl && !(ct_openssl_once(CT_EMBEDDED) && ct_openssl_once(CT_WITH_TLS))) {
+        fprintf(stderr, "bench: rivals: ct: OpenSSL does not validate the end entity's SCTs: no OpenSSL row\n");
+        openssl = 0;
+    }
+    add("ct_check", "Let's Encrypt's end entity: its two embedded SCTs (P-256), the default policy", &ct_variants[CT_EMBEDDED],
+        sizeof tr_leaf, bench_ct_check, openssl ? ct_rivals : NULL, openssl ? 1 : 0);
+    add("ct_check", "the same, and an RSA-2048 log's SCT by TLS (three signatures)", &ct_variants[CT_WITH_TLS], sizeof tr_leaf,
+        bench_ct_check, openssl ? ct_rivals : NULL, openssl ? 1 : 0);
+}
+
 /* add: registers one rivals case. name, input, data, length: as bench_case's (the octets are the
  * length); run: HttpAsm's batch; rivals, count: the rivals beside it. */
 static void add(const char *name, const char *input, const void *data, size_t length, bench_batch run, const bench_rival *rivals,
@@ -7552,6 +7834,7 @@ void bench_suite_rivals(void)
     fe_add();                               /* M3 step 7d: a URI read, a fetch on loopback */
     p7_add();                               /* M3 step 7d: a certs-only .p7c read (rv_add read its certificates) */
     ol_add();                               /* M3 step 7d: the online verification, its cache filled first */
+    ct_add();                               /* M3 step 8a: Certificate Transparency, an end entity's SCTs judged */
     id_add();                               /* M3 step 6e: its leaf's service identity (pv_add read the leaf) */
     lb_add();                               /* M3 step 6g: x509-limbo's suite, when BENCH_LIMBO names it */
     int pbkdf2 = openssl_load_pbkdf2() == 0;

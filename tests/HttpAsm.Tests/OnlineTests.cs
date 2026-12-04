@@ -263,8 +263,8 @@ public sealed unsafe class OnlineTests
     }
 
     /// <summary>
-    /// The ABI: httpasm_online_options and httpasm_online_stats registered (struct ids 75, 76: 64 and 56 octets, the
-    /// table's last: 77 is 0); the
+    /// The ABI: httpasm_online_options and httpasm_online_stats registered (struct ids 75, 76: 64 and 56 octets; the table
+    /// goes on with M3 step 8a's structs, whose class checks it and the table's end); the
     /// work room the searches' for the list's longest (count and HTTPASM_ONLINE_ISSUERS, HTTPASM_CHAIN_MAX at most) and
     /// one fixed part beside (the state and four 16 KiB issuers' copies); SIZE_MAX for 0 and past 64.
     /// </summary>
@@ -276,7 +276,6 @@ public sealed unsafe class OnlineTests
         Assert.Equal(64u, Native.StructSize(75));
         Assert.Equal((uint)sizeof(OnlineStats), Native.StructSize(76));
         Assert.Equal(56u, Native.StructSize(76));
-        Assert.Equal(0u, Native.StructSize(77));                         // the table's end
         Assert.Equal(nuint.MaxValue, Native.OnlineWork(0));
         Assert.Equal(nuint.MaxValue, Native.OnlineWork(65));
         nuint fixedPart = Native.OnlineWork(1) - Native.ChainWork(5);

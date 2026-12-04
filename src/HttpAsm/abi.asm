@@ -130,6 +130,12 @@ struct_sizes:
     dd httpasm_fetch_result_size
     dd httpasm_online_options_size                  ; 75-76: online verification (M3 step 7d)
     dd httpasm_online_stats_size
+    dd httpasm_sct_size                             ; 77-82: Certificate Transparency (M3 step 8a)
+    dd httpasm_sct_cursor_size
+    dd httpasm_ct_log_size
+    dd httpasm_ct_input_size
+    dd httpasm_ct_policy_size
+    dd httpasm_ct_result_size
 STRUCT_SIZES equ ($ - struct_sizes) / 4
 
 section .text

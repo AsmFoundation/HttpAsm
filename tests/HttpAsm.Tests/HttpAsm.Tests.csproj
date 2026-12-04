@@ -102,6 +102,9 @@
          for their issuers and OpenSSL 3.5.9's verdicts (M3 step 6g), which PublicChainTests
          validates under the default rules and RFC 5280's profile. -->
     <None Include="data/chains/*.pem;data/chains/*.tsv" CopyToOutputDirectory="PreserveNewest" />
+    <!-- Chrome's CT log list as of 2026-12-03 (all_logs_list.json v3, version 99.0, every log and tiled log with its
+         key, operator, state and interval: M3 step 8a), which CtTests judges the public chains' SCTs against. -->
+    <None Include="data/ct/*.tsv" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>

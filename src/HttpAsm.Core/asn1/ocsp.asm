@@ -49,7 +49,8 @@
 ; 7, as a CRL entry's) } | unknown [2] IMPLICIT NULL, thisUpdate, nextUpdate [0] EXPLICIT OPTIONAL,
 ; singleExtensions [1] EXPLICIT OPTIONAL (every identifier counted: the archive cutoff, CRL
 ; references and CRL entry extensions 6960 4.4 lets a responder add change no status a validation
-; takes).
+; takes - but for RFC 6962 3.3's SCT list, 1.3.6.1.4.1.11129.2.4.5, kept for Certificate
+; Transparency: M3 step 8a).
 ;
 ; httpasm_ocsp_request_write(out, capacity, certificate, issuer, hash, nonce, nonce_length) writes
 ; the request RFC 9919 3.1 profiles - one Request, unsigned, no requestorName, no
@@ -155,6 +156,9 @@ OS_SHA256_ID_LEN equ $ - os_sha256_id
 ; extnID id-pkix-ocsp-nonce, whole
 os_nonce_oid:   db 0x06, 0x09, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01, OS_ARC_NONCE
 OS_NONCE_OID_LEN equ $ - os_nonce_oid
+; (M3 step 8a) RFC 6962 3.3's SCT list in a single response, 1.3.6.1.4.1.11129.2.4.5: its extnID's contents
+os_sct_oid:     db 0x2B, 0x06, 0x01, 0x04, 0x01, 0xD6, 0x79, 0x02, 0x04, 0x05
+OS_SCT_OID_LEN  equ $ - os_sct_oid
 
 section .text
 
@@ -173,7 +177,9 @@ OX_UNKNOWN      equ 0                       ; (dword) extensions of other identi
 OX_CRITICAL     equ 4                       ; (dword) of them, critical
 OX_NONCE        equ 8                       ; the nonce's octets, or 0
 OX_NONCE_LENGTH equ 16
-OX_SIZE         equ 24
+OX_SCT          equ 24                      ; (8a) the SCT list's TLS encoding, or 0
+OX_SCT_LENGTH   equ 32
+OX_SIZE         equ 40
 
 XF_E1           equ 0                       ; the Extensions SEQUENCE; an Extension
 XF_E2           equ 32                      ; its extnID
@@ -190,13 +196,15 @@ align 16
 os_extensions:
     OS_PROLOGUE XF_FRAME
     mov     rbx, rdx                        ; the block
-    mov     r14d, ecx                       ; the nonce recognized
+    mov     r14d, ecx                       ; what is recognized: 1 the nonce, 2 the SCT list
     mov     r12, rdi
     mov     r13, rsi
     xor     eax, eax
     mov     [rbx + OX_UNKNOWN], rax         ; (both counts)
     mov     [rbx + OX_NONCE], rax
     mov     [rbx + OX_NONCE_LENGTH], rax
+    mov     [rbx + OX_SCT], rax
+    mov     [rbx + OX_SCT_LENGTH], rax
     ; one SEQUENCE, the [n]'s whole contents, SIZE (1..MAX)
     OS_READ [rbp + XF_E1], r12, r13
     cmp     dword [rbp + XF_E1 + httpasm_asn1.tag], HTTPASM_ASN1_SEQUENCE
@@ -242,9 +250,10 @@ os_extensions:
     add     r12, [rbp + XF_E3 + httpasm_asn1.length]
     cmp     r12, r13
     jne     .bad                            ; nothing after extnValue
-    ; the nonce, where it is recognized: id-pkix-ocsp-nonce
-    test    r14d, r14d
-    jz      .unknown
+    ; the nonce, where it is recognized: id-pkix-ocsp-nonce (or, 8a, the SCT list)
+    cmp     r14d, 1
+    jb      .unknown                        ; (0: nothing is recognized)
+    ja      .sct                            ; (2: a single response's)
     OS_ARC  rbp + XF_E2, OS_ARC_NONCE
     jne     .unknown
     cmp     qword [rbx + OX_NONCE], 0
@@ -267,6 +276,34 @@ os_extensions:
     mov     [rbx + OX_NONCE_LENGTH], rax
     mov     rax, [rbp + XF_E4 + httpasm_asn1.content]
     mov     [rbx + OX_NONCE], rax
+    mov     r12, [rbp + XF_NEXT]
+    jmp     .extension
+.sct:
+    ; (8a) 1.3.6.1.4.1.11129.2.4.5, its contents compared whole: the SCT list - a
+    ; SignedCertificateTimestampList ::= OCTET STRING (6962 3.3), extnValue's whole contents - kept,
+    ; its TLS encoding read where it is judged (httpasm_sct_list_init); once only
+    cmp     qword [rbp + XF_E2 + httpasm_asn1.content_length], OS_SCT_OID_LEN
+    jne     .unknown
+    mov     rsi, [rbp + XF_E2 + httpasm_asn1.content]
+    lea     rdi, [os_sct_oid]
+    mov     ecx, OS_SCT_OID_LEN
+    repe    cmpsb
+    jne     .unknown
+    cmp     qword [rbx + OX_SCT], 0
+    jne     .bad                            ; the list twice (its pointer is never 0 once read)
+    mov     r12, [rbp + XF_E3 + httpasm_asn1.content]
+    mov     r13, [rbp + XF_E3 + httpasm_asn1.content_length]
+    add     r13, r12
+    OS_READ [rbp + XF_E4], r12, r13
+    cmp     dword [rbp + XF_E4 + httpasm_asn1.tag], HTTPASM_ASN1_OCTET_STRING
+    jne     .bad
+    add     r12, [rbp + XF_E4 + httpasm_asn1.length]
+    cmp     r12, r13
+    jne     .bad                            ; nothing after the OCTET STRING
+    mov     rax, [rbp + XF_E4 + httpasm_asn1.content]
+    mov     [rbx + OX_SCT], rax
+    mov     rax, [rbp + XF_E4 + httpasm_asn1.content_length]
+    mov     [rbx + OX_SCT_LENGTH], rax
     mov     r12, [rbp + XF_NEXT]
     jmp     .extension
 .unknown:
@@ -334,10 +371,10 @@ os_single:
     mov     rbx, rdi                        ; the single response
     mov     r12, rsi
     mov     r13, rdx
-    ; written whole first, so a refused one leaves no field of an earlier one behind: six stores
+    ; written whole first, so a refused one leaves no field of an earlier one behind: seven stores
     ; (the CRL entry's reason: rep stosq's microcoded start, paid once a single response a walk);
     ; the assertion keeps the stores covering the struct exactly
-    times -(httpasm_ocsp_single_size != 96) db 0
+    times -(httpasm_ocsp_single_size != 112) db 0
     pxor    xmm0, xmm0
     movdqu  [rbx], xmm0
     movdqu  [rbx + 16], xmm0
@@ -345,6 +382,7 @@ os_single:
     movdqu  [rbx + 48], xmm0
     movdqu  [rbx + 64], xmm0
     movdqu  [rbx + 80], xmm0
+    movdqu  [rbx + 96], xmm0
     OS_READ [rbp + SG_E1], r12, r13
     cmp     dword [rbp + SG_E1 + httpasm_asn1.tag], HTTPASM_ASN1_SEQUENCE
     jne     .bad
@@ -510,10 +548,14 @@ os_single:
     mov     rsi, [rbp + SG_E2 + httpasm_asn1.content_length]
     add     rsi, rdi
     lea     rdx, [rbp + SG_X]
-    xor     ecx, ecx                        ; no identifier recognized
+    mov     ecx, 2                          ; (8a) the SCT list recognized, no other identifier
     call    os_extensions
     test    eax, eax
     jnz     .bad
+    mov     rax, [rbp + SG_X + OX_SCT]
+    mov     [rbx + httpasm_ocsp_single.sct_list], rax
+    mov     rax, [rbp + SG_X + OX_SCT_LENGTH]
+    mov     [rbx + httpasm_ocsp_single.sct_list_length], rax
     mov     eax, [rbp + SG_X + OX_UNKNOWN]
     mov     [rbx + httpasm_ocsp_single.unknown], eax
     mov     eax, [rbp + SG_X + OX_CRITICAL]

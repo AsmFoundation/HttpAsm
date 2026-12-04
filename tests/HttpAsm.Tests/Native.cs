@@ -2894,6 +2894,51 @@ internal static unsafe partial class Native
     internal static partial int ChainVerifyOnline(ChainResult* result, nint online, TrustStore* store, byte** certificates, nuint* lengths,
         nuint count, PathOptions* options, byte* work, nuint workSize);
 
+    /// <summary>int httpasm_sct_list_init(cursor, list, length) (M3 step 8a): a walk over a SignedCertificateTimestampList
+    /// or a TransItemList.</summary>
+    /// <param name="cursor">Receives the walk.</param>
+    /// <param name="list">The list's TLS encoding, its 2-octet length first.</param>
+    /// <param name="length">Its octets.</param>
+    /// <returns>0, or -1 when the length is not the octets' after it, or none follow.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_sct_list_init")]
+    internal static partial int SctListInit(SctCursor* cursor, byte* list, nuint length);
+
+    /// <summary>int httpasm_sct_next(cursor, sct): the list's next item.</summary>
+    /// <param name="cursor">The walk.</param>
+    /// <param name="sct">Receives the SCT (written only for a 1).</param>
+    /// <returns>1 an SCT, 0 the end, 2 an item of another kind (passed over), -1 malformed (the walk stops).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_sct_next")]
+    internal static partial int SctNext(SctCursor* cursor, Sct* sct);
+
+    /// <summary>int httpasm_ct_log_init(log): the key read and hashed into the id.</summary>
+    /// <param name="log">The log, its "in" fields set.</param>
+    /// <returns>0, or -1 (a key that does not read or is no log's, a bad oid length, state, state_since or
+    /// interval).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_ct_log_init")]
+    internal static partial int CtLogInit(CtLog* log);
+
+    /// <summary>int httpasm_sct_verify(sct, source, input, logs, count, log): one SCT judged.</summary>
+    /// <param name="sct">The SCT.</param>
+    /// <param name="source">HTTPASM_SCT_EMBEDDED (1), _TLS (2), _OCSP (3).</param>
+    /// <param name="input">The certificate, its issuer's key, the time.</param>
+    /// <param name="logs">The logs.</param>
+    /// <param name="count">Their count.</param>
+    /// <param name="log">Receives the log found (null: none), or null.</param>
+    /// <returns>HTTPASM_SCT_*, or -1 refused (a missing argument, a bad source, logs null with a count, a time out of
+    /// [0, 9,223,372,036,854,775], a certificate that does not read).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_sct_verify")]
+    internal static partial int SctVerify(Sct* sct, int source, CtInput* input, CtLog* logs, nuint count, CtLog** log);
+
+    /// <summary>int httpasm_ct_check(result, input, logs, count, policy): every source's SCTs judged, then the policy.</summary>
+    /// <param name="result">Receives the verdict and the records.</param>
+    /// <param name="input">The certificate and the delivered lists.</param>
+    /// <param name="logs">The logs.</param>
+    /// <param name="count">Their count.</param>
+    /// <param name="policy">The policy, or null for the defaults.</param>
+    /// <returns>0 compliant, -1 not, -2 refused (the result then untouched).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_ct_check")]
+    internal static partial int CtCheck(CtResult* result, CtInput* input, CtLog* logs, nuint count, CtPolicy* policy);
+
     /// <summary>int64_t httpasm_online_staple(online, result, store, certificates, lengths, count, time, out, capacity,
     /// expires, work, work_size) (M3 step 7d3b): a server's staple - its chain judged through the online object, the end
     /// entity's status alone and hard, and the OCSP response that decided it copied into out under the cache's lock

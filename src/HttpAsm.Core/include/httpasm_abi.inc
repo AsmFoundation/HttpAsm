@@ -1119,6 +1119,8 @@ struc httpasm_ocsp_single
     .flags:                         resd 1  ; HTTPASM_OCSP_NEXT_UPDATE, _REASON
     .unknown:                       resd 1
     .unknown_critical:              resd 1
+    .sct_list:                      resq 1  ; (8a) the SCT list extension's TLS encoding, or 0
+    .sct_list_length:               resq 1
 endstruc
 
 struc httpasm_ocsp_cursor
@@ -1235,6 +1237,102 @@ struc httpasm_public_key
     .reserved:          resd 3
     .point:             resb 136    ; a curve's 04 || x || y, or an Edwards key
     .rsa:               resb httpasm_rsa_public_key_size    ; RSA: the key prepared
+endstruc
+
+; Certificate Transparency (M3 step 8a: RFC 6962; RFC 9162's version 2 read). httpasm.h documents
+; each field.
+HTTPASM_SCT_V1                      equ 1       ; httpasm_sct.version: RFC 6962's
+HTTPASM_SCT_V2                      equ 2       ; RFC 9162's x509_sct_v2 / precert_sct_v2
+HTTPASM_CT_LOG_PENDING              equ 0       ; httpasm_ct_log.state
+HTTPASM_CT_LOG_QUALIFIED            equ 1
+HTTPASM_CT_LOG_USABLE               equ 2
+HTTPASM_CT_LOG_READONLY             equ 3
+HTTPASM_CT_LOG_RETIRED              equ 4
+HTTPASM_CT_LOG_REJECTED             equ 5
+HTTPASM_SCT_EMBEDDED                equ 1       ; an SCT's source: the certificate's own (precert)
+HTTPASM_SCT_TLS                     equ 2       ; the TLS extension (x509)
+HTTPASM_SCT_OCSP                    equ 3       ; the staple's single response (x509)
+HTTPASM_SCT_VALID                   equ 0       ; an SCT's verdict (httpasm_sct_verify)
+HTTPASM_SCT_UNKNOWN_LOG             equ 1
+HTTPASM_SCT_UNSUPPORTED             equ 2
+HTTPASM_SCT_FUTURE                  equ 3
+HTTPASM_SCT_LOG_STATE               equ 4
+HTTPASM_SCT_INTERVAL                equ 5
+HTTPASM_SCT_SIGNATURE               equ 6
+HTTPASM_SCT_MALFORMED               equ 7
+HTTPASM_CT_ANY_LOG                  equ 1       ; httpasm_ct_policy.flags
+HTTPASM_CT_COMPLIANT                equ 0       ; httpasm_ct_result.verdict
+HTTPASM_CT_NO_SCTS                  equ 1
+HTTPASM_CT_TOO_FEW                  equ 2
+HTTPASM_CT_OPERATORS                equ 3
+HTTPASM_CT_NOT_CURRENT              equ 4
+HTTPASM_CT_MAX                      equ 32      ; SCTs httpasm_ct_check records, at most
+
+struc httpasm_sct                           ; (48 octets, struct id 77)
+    .log_id:                        resq 1  ; v1: 32 octets; v2: the LogID OID's contents
+    .timestamp:                     resq 1  ; ms since 1970
+    .extensions:                    resq 1
+    .signature:                     resq 1
+    .log_id_length:                 resw 1
+    .extensions_length:             resw 1
+    .signature_length:              resw 1
+    .algorithm:                     resw 1  ; v1: hash << 8 | signature; v2: 0
+    .version:                       resb 1  ; HTTPASM_SCT_V1, _V2
+    .precert:                       resb 1  ; v2: 1 for precert_sct_v2
+    .reserved:                      resb 6
+endstruc
+
+struc httpasm_sct_cursor                    ; (16 octets, struct id 78)
+    .next:                          resq 1
+    .end:                           resq 1
+endstruc
+
+struc httpasm_ct_log                        ; (2,344 octets, struct id 79)
+    .key:                           resq 1  ; in: SubjectPublicKeyInfo DER
+    .key_length:                    resq 1
+    .oid:                           resq 1  ; in: a v2 log's LogID, or 0 for a v1 log
+    .oid_length:                    resq 1
+    .operator:                      resd 1  ; in
+    .state:                         resd 1  ; in: HTTPASM_CT_LOG_*
+    .state_since:                   resq 1  ; in: seconds, 0 to 9,223,372,036,854,775
+    .accepts_from:                  resq 1  ; in: the notAfter interval [from, until), seconds
+    .accepts_until:                 resq 1
+    .id:                            resb 32 ; out: SHA-256 of key
+    .public_key:                    resb httpasm_public_key_size    ; out: key read
+endstruc
+
+struc httpasm_ct_input                      ; (80 octets, struct id 80)
+    .certificate:                   resq 1
+    .certificate_length:            resq 1
+    .issuer_key:                    resq 1  ; the issuer's SubjectPublicKeyInfo DER
+    .issuer_key_length:             resq 1
+    .tls:                           resq 1  ; the TLS extension's list, or 0
+    .tls_length:                    resq 1
+    .ocsp:                          resq 1  ; the staple's list, or 0
+    .ocsp_length:                   resq 1
+    .time:                          resq 1  ; seconds since 1970, 0 to 9,223,372,036,854,775
+    .reserved:                      resq 1
+endstruc
+
+struc httpasm_ct_policy                     ; (16 octets, struct id 81)
+    .short_days:                    resd 1  ; 0: 180
+    .short_count:                   resb 1  ; 0: 2
+    .long_count:                    resb 1  ; 0: 3
+    .delivered_count:               resb 1  ; 0: 2
+    .operators:                     resb 1  ; 0: 2
+    .flags:                         resd 1  ; HTTPASM_CT_ANY_LOG
+    .reserved:                      resd 1
+endstruc
+
+struc httpasm_ct_result                     ; (88 octets, struct id 82)
+    .verdict:                       resd 1  ; HTTPASM_CT_*
+    .count:                         resd 1
+    .embedded:                      resd 1
+    .delivered:                     resd 1
+    .needed:                        resd 1
+    .operators:                     resd 1
+    .source:                        resb HTTPASM_CT_MAX
+    .why:                           resb HTTPASM_CT_MAX
 endstruc
 
 ; httpasm_private_key.kind (and httpasm_private_key_load's answer)
