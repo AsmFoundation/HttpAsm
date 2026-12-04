@@ -2016,6 +2016,79 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_tls13_open")]
     internal static partial long Tls13Open(Tls13RecordKey* key, byte* record, nuint length, byte* contentType);
 
+    /// <summary>int64_t httpasm_tls12_record_length(in, length) (M3 step 9a): a TLS 1.2 record's framing, every type
+    /// bound by 2^14 + 2048 (RFC 5246 6.2.3).</summary>
+    /// <param name="input">The octets read.</param>
+    /// <param name="length">Their count.</param>
+    /// <returns>The first record's length, 0 for more octets, or -22 (record_overflow).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_tls12_record_length")]
+    internal static partial long Tls12RecordLength(byte* input, nuint length);
+
+    /// <summary>int httpasm_tls12_record_key_init(key, suite, write_key, write_iv): a TLS 1.2 record key from the key
+    /// block's parts.</summary>
+    /// <param name="key">The key to make (all zeros when refused).</param>
+    /// <param name="suite">One of the six TLS 1.2 suites (0xC02B, 0xC02F, 0xC02C, 0xC030, 0xCCA9, 0xCCA8).</param>
+    /// <param name="writeKey">16 octets (AES-128-GCM) or 32.</param>
+    /// <param name="writeIv">4 octets of salt (AES-GCM) or 12 (ChaCha20-Poly1305).</param>
+    /// <returns>0, or -1 for any other suite.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_tls12_record_key_init")]
+    internal static partial int Tls12RecordKeyInit(Tls13RecordKey* key, int suite, byte* writeKey, byte* writeIv);
+
+    /// <summary>int64_t httpasm_tls12_seal(key, content_type, content, length, out, capacity): one TLS 1.2 record.</summary>
+    /// <param name="key">The writer's key; its sequence number advances.</param>
+    /// <param name="contentType">The record's type (1 to 255).</param>
+    /// <param name="content">The content: where the record carries it (out + 5, + 8 under AES-GCM), or not overlapping
+    /// out.</param>
+    /// <param name="length">Its octets.</param>
+    /// <param name="output">Receives the record.</param>
+    /// <param name="capacity">Its room.</param>
+    /// <returns>The record's length, -1 for a refused argument, -2 when the key is spent (the connection must end).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_tls12_seal")]
+    internal static partial long Tls12Seal(Tls13RecordKey* key, int contentType, byte* content, nuint length, byte* output, nuint capacity);
+
+    /// <summary>int64_t httpasm_tls12_open(key, record, length, content): one TLS 1.2 record opened in place.</summary>
+    /// <param name="key">The reader's key; its sequence number advances.</param>
+    /// <param name="record">The record, decrypted in place.</param>
+    /// <param name="length">Its whole length.</param>
+    /// <param name="content">Receives the plaintext's address (on success only).</param>
+    /// <returns>The plaintext's length, or minus an alert.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_tls12_open")]
+    internal static partial long Tls12Open(Tls13RecordKey* key, byte* record, nuint length, byte** content);
+
+    /// <summary>int httpasm_tls12_master_secret(hash, premaster, premaster_length, session_hash, master): RFC 7627's
+    /// extended master secret.</summary>
+    /// <param name="hash">HTTPASM_HASH_SHA256 or _SHA384.</param>
+    /// <param name="premaster">The pre-master secret.</param>
+    /// <param name="premasterLength">Its octets.</param>
+    /// <param name="sessionHash">The session hash (the hash's length).</param>
+    /// <param name="master">Receives 48 octets.</param>
+    /// <returns>0, or -1 for any other hash.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_tls12_master_secret")]
+    internal static partial int Tls12MasterSecret(int hash, byte* premaster, nuint premasterLength, byte* sessionHash, byte* master);
+
+    /// <summary>int httpasm_tls12_finished(hash, master, server, transcript_hash, verify_data): RFC 5246 7.4.9.</summary>
+    /// <param name="hash">HTTPASM_HASH_SHA256 or _SHA384.</param>
+    /// <param name="master">The master secret (48 octets).</param>
+    /// <param name="server">Nonzero for "server finished", 0 for "client finished".</param>
+    /// <param name="transcriptHash">The handshake's hash before the Finished.</param>
+    /// <param name="verifyData">Receives 12 octets.</param>
+    /// <returns>0, or -1 for any other hash.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_tls12_finished")]
+    internal static partial int Tls12Finished(int hash, byte* master, int server, byte* transcriptHash, byte* verifyData);
+
+    /// <summary>int httpasm_tls12_record_keys(suite, master, client_random, server_random, client, server): the key block
+    /// (RFC 5246 6.3) and both directions' keys.</summary>
+    /// <param name="suite">One of the six TLS 1.2 suites.</param>
+    /// <param name="master">The master secret (48 octets).</param>
+    /// <param name="clientRandom">ClientHello.random (32).</param>
+    /// <param name="serverRandom">ServerHello.random (32).</param>
+    /// <param name="client">Receives the client's write key.</param>
+    /// <param name="server">Receives the server's.</param>
+    /// <returns>0, or -1 for any other suite (both keys then zeros).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_tls12_record_keys")]
+    internal static partial int Tls12RecordKeys(int suite, byte* master, byte* clientRandom, byte* serverRandom, Tls13RecordKey* client,
+        Tls13RecordKey* server);
+
     /// <summary>int64_t httpasm_tls_message(in, length, type, body_length).</summary>
     /// <param name="input">Handshake octets.</param>
     /// <param name="length">Their count.</param>

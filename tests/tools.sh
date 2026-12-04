@@ -205,6 +205,14 @@ if [ ! -f "$tools/cavp/tls/tls.rsp" ] || [ "$tools/cavp/tls.zip" -nt "$tools/cav
   unzip -q -o "$tools/cavp/tls.zip" -d "$tools/cavp/tls"
   touch "$tools/cavp/tls/tls.rsp"
 fi
+#   M3 step 9a: NIST's ACVP vectors for TLS 1.2's key derivation with the extended master secret
+#   (RFC 7627), usnistgov/ACVP-Server at commit f94e88b (2023-06-09): internalProjection.json's
+#   sample groups - SHA2-256, SHA2-384 and SHA2-512, key blocks of 512 and 1,024 bits - each test's
+#   pre-master secret, session hash and randoms with the master secret and the key block;
+#   Tls12RecordTests reads the SHA2-256 and SHA2-384 groups (the engine's two PRF hashes).
+acvp=https://raw.githubusercontent.com/usnistgov/ACVP-Server/f94e88b0e5672f0b0d44bdbbfe683ef1be2d5b42/gen-val/json-files
+mkdir -p "$tools/acvp"
+fetch acvp/tls12_kdf_rfc7627.json "$acvp/TLS-v1.2-KDF-RFC7627/internalProjection.json"   1e07e391505f5ffd8ae3a2f533f56ba516e5a73ee39f8fcc51b7b408fe88a016
 #   TDESAVS's response files (M3 step 2: 3DES decryption for older PKCS #12 files): KAT_TDES.zip's
 #   known answers (the CBC ones: inverse and permutation operations, substitution tables, varying
 #   key and text), tdesmmt.zip's multi-block messages and tdesmct.zip's Monte Carlo files, under

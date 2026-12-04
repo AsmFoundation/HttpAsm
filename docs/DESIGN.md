@@ -5673,7 +5673,116 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
       5288, 5289, 7905; 5746's renegotiation_info and no renegotiation; 9325's recommendations,
       8996's floor, 9155's hashes, 10015's deprecations, 7685's padding); TLS 1.3 preferred,
       downgrade protection (RFC 9846's sentinel in the random); resumption by tickets and by
-      session id; OCSP stapling and SCTs; RFC 9113 9.2's rules for HTTP/2 over it.
+      session id; OCSP stapling and SCTs; RFC 9113 9.2's rules for HTTP/2 over it. In four parts
+      (planned 2026-12-04):
+      - **Decisions** (the plan's; each part's record says what held):
+        - On by default, both roles (BCP 195: "Implementations MUST support TLS 1.2", and a server
+          that refused it would turn away every client without TLS 1.3); HTTPASM_TLS_TLS13_ONLY in
+          either configuration's flags refuses it (protocol_version, as M2 answered). TLS 1.3 is
+          preferred whenever both offer it (9325 3.1.1-2.6.1#2).
+        - The suites follow the configuration's TLS 1.3 list: each AEAD there (AES-128-GCM,
+          AES-256-GCM, ChaCha20-Poly1305, in that list's order) stands for its two ECDHE suites
+          (5289's and 7905's): ECDHE_ECDSA (an EC or EdDSA key: RFC 8422 5.1.2) and ECDHE_RSA (an
+          RSA key). A server chooses by its key's kind; a client offers both, the AEADs in its
+          order. Nothing else: no CBC, no RSA or finite-field key exchange (RFC 10015), no NULL, no
+          suite under 128 bits (9325 4.1), no SHA-1 or MD5 signature (RFC 9155).
+        - The groups: the configuration's list less the hybrids (TLS 1.3's alone): X25519, X448,
+          secp256r1, secp384r1, secp521r1 in ServerKeyExchange's ECParameters (named_curve);
+          ec_point_formats uncompressed alone (8422 5.1.2, 9325 4.2.1).
+        - The signature schemes: TLS 1.3's code points as TLS 1.2's SignatureAndHashAlgorithm
+          (RFC 9846 4.2.3's compatibility; 8422 adds ed25519 and ed448), rsa_pkcs1_sha256/384/512
+          among them (TLS 1.2's own, not RFC 9963's legacy points); never SHA-1.
+        - extended_master_secret required both ways (RFC 7627 5.3's SHOULD abort, which 9325 3.5
+          raises: handshake_failure); renegotiation_info empty in both hellos, a renegotiation
+          refused (no_renegotiation, a warning: RFC 5746 4.2's choice; a HelloRequest ignored).
+        - The downgrade sentinel: a server that also speaks TLS 1.3 writes DOWNGRD\x01 into its
+          random's last 8 octets when it negotiates TLS 1.2; a client that offered 1.3 and gets 1.2
+          with it ends the handshake illegal_parameter (RFC 9846 4.1.3).
+        - Resumption: tickets sealed as TLS 1.3's are (the same keys; the state's TLS 1.2 flag and
+          the master secret in its PSK's place) and session ids through the configuration's ticket
+          store (its callbacks keyed by the session id); a client's session from TLS 1.2 is offered
+          to TLS 1.2 alone (RFC 9846 E.1, RFC 9849 6.1-3.2.1 forbids it under ECH).
+        - Stapling and SCTs as TLS 1.2 has them: the server's status_request empty in its
+          ServerHello and the leaf's response in a CertificateStatus message after its Certificate
+          (RFC 6066 8), its SCT list in the ServerHello's signed_certificate_timestamp; the
+          client's judgment as in TLS 1.3 (7c's, 8b's).
+        - Not in TLS 1.2: certificate compression (RFC 8879 is TLS 1.3's), delegated credentials
+          (RFC 9345 4.1.1-4#3), ECH's inner hello (TLS 1.3 alone: 9849 7.1), post-handshake
+          authentication (renegotiation's, refused), exporters (RFC 5705 is not among M3's
+          documents: refused), 0-RTT, KeyUpdate. A record limit of 2^24.5 records under one key
+          (RFC 9325 4.4-6): reached, the connection closes - TLS 1.2 cannot rekey without
+          renegotiation.
+        - API: the httpasm_tls13_* calls serve both versions (their names stay: the engine is one);
+          httpasm_tls13_version answers the version negotiated; the key log writes CLIENT_RANDOM
+          lines (RFC 9850's TLS 1.2 label) with the master secret.
+      - **9a, the record layer and the key schedule** (Core): a TLS 1.2 record key - AES-GCM's
+        implicit 4-octet salt with the explicit 8-octet nonce each record carries (5288 3: our
+        sequence number), ChaCha20-Poly1305's 12-octet IV xored with the sequence (7905 2) - and
+        sealing and opening with 5246 6.2.3.3's additional data (the sequence, the type, the
+        version, the plaintext's length); the master secret by 7627 4 (the session hash through
+        ClientKeyExchange), the key block (5246 6.3), Finished's verify_data (5246 7.4.9). Known
+        answers from an implementation apart from ours (the tests' own, over .NET's AEADs and an
+        HMAC PRF of their own), every tier.
+        - **Done 2026-12-04** (Core: tls/record12.asm, tls/schedule12.asm):
+          httpasm_tls12_record_length (2^14 + 2048 octets of any type, 5246 6.2.3),
+          httpasm_tls12_record_key_init, httpasm_tls12_seal and httpasm_tls12_open (in place, the
+          plaintext's address given back; the type and version outside the AEAD, in its additional
+          data as the record has them), httpasm_tls12_master_secret (7627 4), httpasm_tls12_finished
+          (7.4.9) and httpasm_tls12_record_keys (6.3: both directions' keys from one key block, the
+          block wiped) - the six suites' shapes in one table (ha_tls12_suite, which the key block's
+          cut reads too). The key is TLS 1.3's structure: .iv AES-GCM's salt or ChaCha20-Poly1305's
+          IV, .limit the plaintext's octets (2^14, and RFC 8449 4's TLS 1.2 count for a peer's
+          record_size_limit). TLS 1.2 cannot rekey without renegotiation, so AES-GCM's 2^24.5th
+          record (RFC 9325 4.4) and ChaCha20-Poly1305's last sequence number end what a key seals
+          (-2: the engine ends the connection there).
+          - **Decisions**: AES-GCM's explicit nonce is the sequence number (5288 3's MAY: a key
+            never repeats one), and a peer's own explicit nonces are taken as they come; the
+            framing bound stands whatever limit a caller sets (a fragment past 2^14 + 2048 is
+            record_overflow, never opened), as the sealer's 2^14 does; RFC 5246 8.1's master secret
+            over the randoms is not offered - the engine requires the extended one both ways.
+          - **Proof**: NIST's ACVP vectors for RFC 7627 (TLS-v1.2-KDF-RFC7627, usnistgov/ACVP-Server
+            f94e88b, pinned by tests/tools.sh: its SHA2-256 and SHA2-384 groups - every master secret
+            octet for octet, and each suite's keys, made from it and the randoms, sealing what .NET
+            seals under the vector's own key block); Tls12RecordTests (46: RFC 5288's and 7905's
+            records written out over .NET's AesGcm and ChaCha20Poly1305 against the library's both
+            ways for every suite - types, contents to 2^14, sequence numbers to each AEAD's last;
+            built in place; a peer's own explicit nonces; every change the tag covers refused
+            bad_record_mac with the plaintext zeroed and the sequence unmoved; every framing and
+            limit refusal; Finished's and the extended master secret's PRF against the C# model;
+            what the schedule refuses; the key's layout); the new fuzzer tls12_record (its model's
+            framing, wire records opened, sealed records opened back, one octet forged, the same at
+            every tier: 15,053,343 inputs, no finding; its corpus 36 inputs, 795 features); the
+            natives (stack: httpasm_tls12_record_keys 3,008 octets deep, a 16 KiB record sealed and
+            opened 632; and a new residue check - none of the key block's octets left on the stack
+            at v1 and the best tier, a control that leaves 32 of them seen); mutation testing (78:
+            73 caught at once; then a header of four octets at a guard page, an AES-GCM IV given in a
+            12-octet buffer, a key of no suite with its limit set, and a fragment past 2^14 + 2048
+            under a caller's raised limit, each with a test of its own, and the key block left on
+            the stack, which only the native residue check sees - all 78 caught); the full suite
+            (3,860 tests at v1, v2 and v3 on epoll and at v3 on io_uring, all passing).
+          - **Benchmarks**: none of their own - no existing path changed (A/B moot), and a TLS 1.2
+            record's cost is its AEAD's (rivals/aes_gcm and chacha20_poly1305 already measure them
+            against OpenSSL); TLS 1.2's records and handshakes are measured through the engines in
+            9d.
+      - **9b, the server**: version selection, the ServerHello (sentinel, extensions), Certificate,
+        CertificateStatus, ServerKeyExchange (signed over both randoms and the parameters),
+        CertificateRequest (the 1.2 shape), ServerHelloDone, the client's flight (Certificate,
+        ClientKeyExchange, CertificateVerify over the handshake's messages, ChangeCipherSpec,
+        Finished), tickets (NewSessionTicket before its ChangeCipherSpec), the abbreviated
+        handshake for a session id or a ticket, the validation of a client's chain (6f's, 7c's,
+        8b's: the TLS source an absent extension here), renegotiation refused.
+      - **9c, the client**: both versions offered; a TLS 1.2 ServerHello taken (the sentinel
+        checked), the server's flight - its chain validated with its staple and SCTs, its key
+        exchange's signature verified under a scheme we offered, its curve one of ours - our
+        flight, the server's tickets and Finished; sessions offered to TLS 1.2; a HelloRequest
+        ignored.
+      - **9d, proof and the protocols over it**: the HTTPS server and client over TLS 1.2 (HTTP/2
+        under RFC 9113 9.2: TLS 1.2 with SNI, no compression or renegotiation, AEAD with ECDHE
+        only - true by construction, shown), the key log, interop with OpenSSL 3.0.13 and 3.5.9
+        each way, BoGo's TLS 1.2 tests through the shim (M2's), tlsfuzzer's TLS 1.2 scripts, the
+        fuzzers (tls_server, tls_client and tls_messages with TLS 1.2's messages; tls_post with a
+        TLS 1.2 connection), the benchmarks (handshakes and records against OpenSSL), and the
+        registry rows of the TLS 1.2 documents (step 10's gate counts them).
    10. **Proof.** The registry gate for M3's documents; x509-limbo (validation) and Wycheproof
       (the new primitives); BoGo's and tlsfuzzer's TLS 1.2 tests; interop - Windows' SChannel on
       claude-desktops, and the M2 peers over TLS 1.2; a fuzzing campaign over the DER, X.509,

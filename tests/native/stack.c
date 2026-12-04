@@ -2295,6 +2295,65 @@ static int prepare_tls_ct(void)
     return 0;
 }
 
+/* (M3 step 9a) TLS 1.2's key schedule and records: both record keys of the AES-256-GCM suite from a master secret (the
+ * key block, 72 octets, under SHA-384's PRF: the PRF's frames under httpasm_tls12_record_keys'), a 16 KiB record sealed
+ * under the client's key and opened under a copy of it. result: 0 when the keys were made and the record opened back
+ * to its 16,384 octets. The key block is also the residue check's pattern (below): t12_block, made by the PRF itself
+ * in prepare_tls12. */
+static uint8_t t12_master[48], t12_client_random[32], t12_server_random[32], t12_block[72];
+static httpasm_tls13_record_key t12_client, t12_server, t12_reader;
+static uint8_t t12_content[16384], t12_record[16384 + 64];
+
+static void run_tls12_record_keys(void)
+{
+    result = httpasm_tls12_record_keys(HTTPASM_TLS_ECDHE_RSA_AES_256_GCM_SHA384, t12_master, t12_client_random,
+                                       t12_server_random, &t12_client, &t12_server);
+    out_n = 0;
+}
+
+static void run_tls12_seal_open(void)
+{
+    t12_client.sequence = 0;
+    t12_reader = t12_client;
+    int64_t n = httpasm_tls12_seal(&t12_client, HTTPASM_TLS_CONTENT_APPLICATION_DATA, t12_content, sizeof t12_content,
+                                   t12_record, sizeof t12_record);
+    uint8_t *plain = NULL;
+    result = n < 0 ? n : httpasm_tls12_open(&t12_reader, t12_record, (size_t)n, &plain);
+    result = result == (long)sizeof t12_content && plain != NULL && memcmp(plain, t12_content, sizeof t12_content) == 0 ? 0 : -9;
+    out_n = 0;
+}
+
+/* prepare_tls12: the master secret and randoms (counting octets), the key block made by the PRF itself (RFC 5246 6.3:
+ * PRF(master, "key expansion", server_random + client_random), 72 octets), then both calls on the main stack, which must
+ * succeed. Returns 0, or 1 (printed). */
+static int prepare_tls12(void)
+{
+    uint8_t seed[64];
+    for (int i = 0; i < 48; i++)
+        t12_master[i] = (uint8_t)(0x90 + i);
+    for (int i = 0; i < 32; i++) {
+        t12_client_random[i] = (uint8_t)(0x10 + i);
+        t12_server_random[i] = (uint8_t)(0x30 + i);
+        seed[i] = t12_server_random[i];
+        seed[32 + i] = t12_client_random[i];
+    }
+    for (size_t i = 0; i < sizeof t12_content; i++)
+        t12_content[i] = (uint8_t)(i * 7);
+    httpasm_tls12_prf_sha384(t12_master, sizeof t12_master, (const uint8_t *)"key expansion", 13, seed, sizeof seed,
+                             t12_block, sizeof t12_block);
+    run_tls12_record_keys();
+    if (result != 0) {
+        fprintf(stderr, "stack: httpasm_tls12_record_keys answered %ld\n", result);
+        return 1;
+    }
+    run_tls12_seal_open();
+    if (result != 0) {
+        fprintf(stderr, "stack: a TLS 1.2 record did not open back to its content\n");
+        return 1;
+    }
+    return 0;
+}
+
 /* prepare_online: once, the responder: a listening socket on 127.0.0.1, the PKI made for its port,
  * and a forked process accepting on it for good (a thread would not be copied into the sized runs'
  * children, which fetch too; PR_SET_PDEATHSIG ends it with this process). Then, each tier, the
@@ -2590,6 +2649,8 @@ static const stack_call calls[] = {
       run_ct_check },
     { "tls13 client: a server's flight, its chain validated and its SCTs judged (8b: an RSA log's and a P-256 log's in the leaf's entry)",
       run_tls13_client_ct },
+    { "tls12_record_keys (9a: the AES-256-GCM key block under SHA-384's PRF, both keys' AES schedules)", run_tls12_record_keys },
+    { "tls12 seal and open (9a: a 16 KiB record under AES-256-GCM)", run_tls12_seal_open },
 };
 
 /* ---- running a call on a stack of our own ---- */
@@ -2992,7 +3053,7 @@ static int prepare(void)
         || prepare_dc() != 0 || prepare_hpke() != 0 || prepare_ech() != 0 || prepare_cc() != 0 || prepare_path() != 0
         || prepare_chain() != 0 || prepare_revocation() != 0 || prepare_ocsp() != 0 || prepare_online() != 0
         || prepare_tls_online() != 0                    /* (after prepare_online: its responder and PKI) */
-        || prepare_ct() != 0 || prepare_tls_ct() != 0)
+        || prepare_ct() != 0 || prepare_tls_ct() != 0 || prepare_tls12() != 0)
         return 1;
     return prepare_tls_resume();
 }
@@ -3117,6 +3178,85 @@ static int residue_check(const uint64_t *caps, const char *const *names, int cou
     return 0;
 }
 
+/* (M3 step 9a) What TLS 1.2's key schedule leaves: httpasm_tls12_record_keys makes the key block - both directions'
+ * write keys and IVs - in its frame and wipes it before it returns. Run on a painted stack at v1 and the best tier, it
+ * must leave no eight consecutive octets of the key block (t12_block: the PRF's own output for the same inputs) anywhere
+ * in the stack it used - 2^-64 a place by chance. A control that copies 32 of them into a frame of its own must be
+ * seen, or a clean run proves nothing. */
+static void block_control(void)
+{
+    volatile uint8_t staged[32];
+    for (size_t i = 0; i < sizeof staged; i++)
+        staged[i] = t12_block[20 + i];
+    result = staged[0];
+    out_n = 0;
+}
+
+/* block_found: runs the current call on a painted DEEP-octet stack and looks through the octets from the lowest it
+ * changed to the top for eight consecutive octets of t12_block. *at: the offset below the top where they were.
+ * Returns 1 when found, 0 when not, -1 on a setup error (printed). */
+static int block_found(size_t *at)
+{
+    uint8_t *stack = mmap(NULL, DEEP, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (stack == MAP_FAILED) {
+        perror("stack: mmap");
+        return -1;
+    }
+    memset(stack, PAINT, DEEP);
+    int found = -1;
+    if (run_on(stack, DEEP) == 0) {
+        size_t low = 0;
+        while (low < DEEP && stack[low] == PAINT)
+            low++;
+        found = 0;
+        for (size_t i = low; i + 8 <= DEEP && !found; i++) {
+            for (size_t k = 0; k + 8 <= sizeof t12_block; k++) {
+                if (memcmp(stack + i, t12_block + k, 8) == 0) {
+                    found = 1;
+                    *at = DEEP - i;
+                    break;
+                }
+            }
+        }
+    }
+    munmap(stack, DEEP);
+    return found;
+}
+
+/* block_check: the control, then httpasm_tls12_record_keys at each tier (see above). Returns 0 when the control was
+ * seen and no tier left eight octets of the key block; 1 otherwise (printed); 2 on a setup error. */
+static int block_check(const uint64_t *caps, const char *const *names, int count)
+{
+    size_t at = 0;
+    current = block_control;
+    int found = block_found(&at);
+    if (found < 0)
+        return 2;
+    if (!found) {
+        fprintf(stderr, "stack: the key block control's 32 octets were not seen: the check sees nothing\n");
+        return 1;
+    }
+    printf("stack: the key block control (32 of its octets left in a frame) was seen %zu octets below the top\n", at);
+    for (int t = 0; t < count; t++) {
+        httpasm_cpu_limit(caps[t]);
+        current = run_tls12_record_keys;
+        found = block_found(&at);
+        if (found < 0)
+            return 2;
+        if (result != 0 || found) {
+            fprintf(stderr, "stack: httpasm_tls12_record_keys at %s: %ld, %s\n", names[t], result,
+                    found ? "the key block left on its stack" : "the keys were refused");
+            if (found)
+                fprintf(stderr, "stack: (eight of its octets in a row %zu octets below the top)\n", at);
+            return 1;
+        }
+        printf("stack: httpasm_tls12_record_keys at %-4s: none of the key block's %zu octets left on the stack\n", names[t],
+               sizeof t12_block);
+    }
+    httpasm_cpu_limit(HTTPASM_CPU_ALL);
+    return 0;
+}
+
 int main(void)
 {
     static const struct {
@@ -3161,8 +3301,12 @@ int main(void)
     httpasm_cpu_limit(HTTPASM_CPU_ALL);
     printf("stack: %d sized runs, every one as required\n", checks);
 
-    /* What the PEM reader leaves (prepare made key_rsa_pem; the tiers' caps and names in order). */
+    /* What the PEM reader leaves (prepare made key_rsa_pem; the tiers' caps and names in order), then (9a) what TLS
+       1.2's key schedule leaves (prepare made t12_block). */
     const uint64_t residue_caps[2] = { tiers[0].cap, tiers[1].cap };
     const char *const residue_names[2] = { tiers[0].name, tiers[1].name };
-    return residue_check(residue_caps, residue_names, 2);
+    int residue = residue_check(residue_caps, residue_names, 2);
+    if (residue != 0)
+        return residue;
+    return block_check(residue_caps, residue_names, 2);
 }

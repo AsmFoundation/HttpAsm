@@ -920,6 +920,38 @@ internal static class Abi
     /// <summary>HTTPASM_TLS_CHACHA20_POLY1305_SHA256.</summary>
     public const int TlsChaCha20Poly1305Sha256 = 0x1303;
 
+    /// <summary>HTTPASM_TLS_ECDHE_ECDSA_AES_128_GCM_SHA256 (M3 step 9: RFC 5289; an EC or EdDSA certificate's).</summary>
+    public const int TlsEcdheEcdsaAes128GcmSha256 = 0xC02B;
+
+    /// <summary>HTTPASM_TLS_ECDHE_RSA_AES_128_GCM_SHA256 (an RSA certificate's).</summary>
+    public const int TlsEcdheRsaAes128GcmSha256 = 0xC02F;
+
+    /// <summary>HTTPASM_TLS_ECDHE_ECDSA_AES_256_GCM_SHA384 (PRF SHA-384).</summary>
+    public const int TlsEcdheEcdsaAes256GcmSha384 = 0xC02C;
+
+    /// <summary>HTTPASM_TLS_ECDHE_RSA_AES_256_GCM_SHA384 (PRF SHA-384).</summary>
+    public const int TlsEcdheRsaAes256GcmSha384 = 0xC030;
+
+    /// <summary>HTTPASM_TLS_ECDHE_ECDSA_CHACHA20_POLY1305_SHA256 (RFC 7905).</summary>
+    public const int TlsEcdheEcdsaChaCha20Poly1305Sha256 = 0xCCA9;
+
+    /// <summary>HTTPASM_TLS_ECDHE_RSA_CHACHA20_POLY1305_SHA256.</summary>
+    public const int TlsEcdheRsaChaCha20Poly1305Sha256 = 0xCCA8;
+
+    /// <summary>HTTPASM_TLS12_CIPHERTEXT_MAX: 2^14 + 2048, a TLS 1.2 record's fragment at most (RFC 5246 6.2.3).</summary>
+    public const int Tls12CiphertextMax = 18432;
+
+    /// <summary>HTTPASM_TLS12_EXPLICIT_NONCE: AES-GCM's nonce_explicit in each TLS 1.2 record (RFC 5288 3).</summary>
+    public const int Tls12ExplicitNonce = 8;
+
+    /// <summary>HTTPASM_TLS_PLAINTEXT_MAX: 2^14, a record's content at most (TLS 1.2's plaintext, RFC 5246 6.2.1; TLS
+    /// 1.3's content, RFC 9846 5.1).</summary>
+    public const int TlsPlaintextMax = 16384;
+
+    /// <summary>HTTPASM_TLS_GCM_RECORDS: floor(2^24.5), AES-GCM's records under one key (RFC 9846 5.5; RFC 9325 4.4 for
+    /// TLS 1.2, whose key is the connection's last).</summary>
+    public const int TlsGcmRecords = 23726566;
+
     /// <summary>HTTPASM_TLS_CONTENT_ALERT.</summary>
     public const int TlsAlert = 21;
 

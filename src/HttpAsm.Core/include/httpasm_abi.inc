@@ -1558,6 +1558,15 @@ endstruc
 HTTPASM_TLS_AES_128_GCM_SHA256          equ 0x1301
 HTTPASM_TLS_AES_256_GCM_SHA384          equ 0x1302
 HTTPASM_TLS_CHACHA20_POLY1305_SHA256    equ 0x1303
+; (M3 step 9) TLS 1.2's suites (tls/record12.asm): ECDHE with each of TLS 1.3's AEADs, one suite
+; per certificate kind - ECDSA (an EC or EdDSA key: RFC 8422 5.1.2) and RSA. Their records share
+; httpasm_tls13_record_key's layout; tls/record12.asm's header has their shapes.
+HTTPASM_TLS_ECDHE_ECDSA_AES_128_GCM_SHA256       equ 0xC02B  ; RFC 5289
+HTTPASM_TLS_ECDHE_RSA_AES_128_GCM_SHA256         equ 0xC02F
+HTTPASM_TLS_ECDHE_ECDSA_AES_256_GCM_SHA384       equ 0xC02C
+HTTPASM_TLS_ECDHE_RSA_AES_256_GCM_SHA384         equ 0xC030
+HTTPASM_TLS_ECDHE_ECDSA_CHACHA20_POLY1305_SHA256 equ 0xCCA9  ; RFC 7905
+HTTPASM_TLS_ECDHE_RSA_CHACHA20_POLY1305_SHA256   equ 0xCCA8
 
 HTTPASM_TLS_CONTENT_CHANGE_CIPHER_SPEC  equ 20      ; record content types (RFC 9846 5.1)
 HTTPASM_TLS_CONTENT_ALERT               equ 21
@@ -1601,6 +1610,11 @@ HTTPASM_TLS_INNER_MAX           equ 16385           ; TLSInnerPlaintext: the con
 HTTPASM_TLS_CIPHERTEXT_MAX      equ 16640           ; 2^14 + 256: a protected record's fragment (5.2)
 HTTPASM_TLS_TAG                 equ 16              ; every suite's AEAD tag
 HTTPASM_TLS_GCM_RECORDS         equ 23726566        ; floor(2^24.5): AES-GCM's records under one key (5.5)
+HTTPASM_TLS12_CIPHERTEXT_MAX    equ 18432           ; (M3 step 9) 2^14 + 2048: a TLS 1.2 record's
+                                                    ; fragment at most (RFC 5246 6.2.3)
+HTTPASM_TLS12_EXPLICIT_NONCE    equ 8               ; AES-GCM's nonce_explicit, in each record (RFC 5288 3)
+HTTPASM_TLS12_MASTER            equ 48              ; the master secret's octets (RFC 5246 8.1)
+HTTPASM_TLS12_VERIFY_DATA       equ 12              ; a Finished's verify_data (7.4.9)
 
 struc httpasm_tls13_record_key
     .suite:             resd 1      ; HTTPASM_TLS_*: the cipher suite

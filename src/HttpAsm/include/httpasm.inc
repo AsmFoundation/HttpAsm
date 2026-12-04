@@ -279,6 +279,13 @@ extern httpasm_tls_record_length    ; int64_t (in, length): the record's length,
 extern httpasm_tls13_record_key_init ; int (httpasm_tls13_record_key *key, suite, traffic_secret): 0, -1
 extern httpasm_tls13_seal           ; int64_t (key, content_type, content, length, padding, out, capacity): the record's length, -1, -2
 extern httpasm_tls13_open           ; int64_t (key, record, length, uint8_t *content_type): the content's length, or -alert
+extern httpasm_tls12_record_length  ; int64_t (in, length): a TLS 1.2 record's length, 0 for more, -record_overflow past 2^14 + 2048 (M3 step 9a)
+extern httpasm_tls12_record_key_init ; int (key, suite, write_key, write_iv): 0, -1
+extern httpasm_tls12_seal           ; int64_t (key, content_type, content, length, out, capacity): the record's length, -1, -2
+extern httpasm_tls12_open           ; int64_t (key, record, length, uint8_t **content): the plaintext's length, or -alert
+extern httpasm_tls12_master_secret  ; int (hash, premaster, premaster_length, session_hash, master): 0, -1 (RFC 7627)
+extern httpasm_tls12_finished       ; int (hash, master, server, transcript_hash, verify_data): 0, -1
+extern httpasm_tls12_record_keys    ; int (suite, master, client_random, server_random, client, server): 0, -1
 extern httpasm_tls_message          ; int64_t (in, length, uint32_t *type, size_t *body_length): the message's length, 0 for more
 extern httpasm_tls_extensions_read  ; int (httpasm_tls_extensions *ext, message bit, block, length): 0, -alert
 extern httpasm_tls13_hello_read     ; int (httpasm_tls13_hello *hello, type 1 or 2, body, length): 0, -alert, -1

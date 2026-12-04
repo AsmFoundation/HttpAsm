@@ -3870,6 +3870,99 @@ int64_t httpasm_tls13_seal(httpasm_tls13_record_key *key, int content_type,
 int64_t httpasm_tls13_open(httpasm_tls13_record_key *key, uint8_t *record, size_t length,
                            uint8_t *content_type);
 
+/* ------------------------------------------------------------------------------------------
+ * TLS 1.2's record layer and key schedule (M3 step 9a; RFC 5246 6.2.3.3, 6.3, 7.4.9, RFC 7627 4,
+ * RFC 5288 3, RFC 7905 2) under the six suites the engine speaks: ECDHE with each of TLS 1.3's
+ * AEADs, one suite per certificate kind. A TLS 1.2 record key is httpasm_tls13_record_key: .suite
+ * the TLS 1.2 code, .iv AES-GCM's 4-octet salt (the rest zero) or ChaCha20-Poly1305's 12-octet IV,
+ * .limit the plaintext's octets at most (2^14; RFC 8449 4 counts a TLS 1.2 record_size_limit so),
+ * .sequence the next record's number. TLS 1.2 cannot rekey (the engine refuses renegotiation): a
+ * key's last record ends its connection.
+ * ------------------------------------------------------------------------------------------ */
+
+#define HTTPASM_TLS_ECDHE_ECDSA_AES_128_GCM_SHA256       0xC02B  /* RFC 5289: PRF SHA-256 */
+#define HTTPASM_TLS_ECDHE_RSA_AES_128_GCM_SHA256         0xC02F
+#define HTTPASM_TLS_ECDHE_ECDSA_AES_256_GCM_SHA384       0xC02C  /* PRF SHA-384 */
+#define HTTPASM_TLS_ECDHE_RSA_AES_256_GCM_SHA384         0xC030
+#define HTTPASM_TLS_ECDHE_ECDSA_CHACHA20_POLY1305_SHA256 0xCCA9  /* RFC 7905: PRF SHA-256 */
+#define HTTPASM_TLS_ECDHE_RSA_CHACHA20_POLY1305_SHA256   0xCCA8
+
+#define HTTPASM_TLS12_CIPHERTEXT_MAX 18432  /* 2^14 + 2048: a TLS 1.2 record's fragment at most (6.2.3) */
+#define HTTPASM_TLS12_EXPLICIT_NONCE 8      /* AES-GCM's nonce_explicit in each record (RFC 5288 3) */
+#define HTTPASM_TLS12_MASTER         48     /* the master secret's octets (8.1) */
+#define HTTPASM_TLS12_VERIFY_DATA    12     /* a Finished's verify_data (7.4.9) */
+
+/* The TLS 1.2 record at the start of in[0..length): its whole length when all of it is there; 0
+ * when more octets are needed; or -HTTPASM_TLS_ALERT_RECORD_OVERFLOW for a fragment over 2^14 +
+ * 2048 octets, a protected record's bound of any type (6.2.3; httpasm_tls12_open holds the
+ * plaintext to 2^14). A plaintext record is bound tighter, 2^14 (6.2.1): httpasm_tls_record_length's
+ * rule for handshake and alert records, which a receiver applies before the keys are on. The
+ * type and version are not judged here. */
+int64_t httpasm_tls12_record_length(const uint8_t *in, size_t length);
+
+/* A TLS 1.2 record key under suite (one of the six) from the key block's parts: write_key (16
+ * octets for AES-128-GCM, 32 otherwise) and write_iv (4 octets of salt under AES-GCM, 12 under
+ * ChaCha20-Poly1305); sequence 0, limit 2^14. Returns 0, or -1 for any other suite - a TLS 1.3
+ * suite's code among them (the key then all zeros, which seal and open refuse). Usually made by
+ * httpasm_tls12_record_keys. */
+int httpasm_tls12_record_key_init(httpasm_tls13_record_key *key, int suite, const uint8_t *write_key,
+                                  const uint8_t *write_iv);
+
+/* Seals one TLS 1.2 record into out[0..capacity): the header (content_type, 0x0303, the
+ * fragment's length), under AES-GCM the explicit nonce - the key's sequence number, big-endian,
+ * so a key never repeats one - then the content sealed under the additional data of 6.2.3.3
+ * (sequence number, type, version, length) and the tag; the sequence number advances. content
+ * may lie where the record carries it (out + 5, + 8 more under AES-GCM: built in place) or must
+ * not overlap out. Returns the record's length (5 + 8 under AES-GCM + length + 16); -1 (nothing
+ * written) for content_type 0 or over 255, content over key->limit or 2^14 octets, a record over
+ * capacity, or a key no suite made; -2 when the key has sealed every record its AEAD may - AES-
+ * GCM's floor(2^24.5) (RFC 9325 4.4), ChaCha20-Poly1305's sequence numbers (6.1: they do not wrap)
+ * - and the connection must end. */
+int64_t httpasm_tls12_seal(httpasm_tls13_record_key *key, int content_type, const uint8_t *content,
+                           size_t length, uint8_t *out, size_t capacity);
+
+/* Opens one TLS 1.2 record, record[0..length) as httpasm_tls12_record_length framed it, in place:
+ * *content is then the plaintext (record + 5, + 8 under AES-GCM), its type record[0], and the
+ * sequence number advances. Returns the plaintext's length; or minus the alert to end the
+ * connection with: DECODE_ERROR (length under 5, or the header's length is not length - 5),
+ * RECORD_OVERFLOW (a fragment over 2^14 + 2048, or a plaintext over key->limit), BAD_RECORD_MAC
+ * (a fragment too short for the nonce and tag, or a tag that does not verify: the ciphertext's
+ * place then zeros), INTERNAL_ERROR (a key no suite made, or a sequence number that would
+ * wrap). The type and version are not judged here - the version's two octets enter the
+ * additional data as the record has them, so a record whose version was changed does not
+ * verify. *content is written on success only and must not be NULL. */
+int64_t httpasm_tls12_open(httpasm_tls13_record_key *key, uint8_t *record, size_t length,
+                           uint8_t **content);
+
+/* The extended master secret (RFC 7627 4): master[0..48) = PRF(pre_master_secret, "extended
+ * master secret", session_hash) under hash's PRF - HTTPASM_HASH_SHA256 (session_hash 32 octets)
+ * or HTTPASM_HASH_SHA384 (48: the AES-256-GCM suites). The session hash is the handshake's
+ * transcript through ClientKeyExchange, hashed by the suite's PRF hash (RFC 7627 3). The engine
+ * requires the extension both ways, so RFC 5246 8.1's master secret over the randoms is not
+ * offered. master must not overlap session_hash; it may overlap premaster. Returns 0, or -1 for
+ * any other hash (nothing written). */
+int httpasm_tls12_master_secret(int hash, const uint8_t *premaster, size_t premaster_length,
+                                const uint8_t *session_hash, uint8_t master[HTTPASM_TLS12_MASTER]);
+
+/* A Finished message's verify_data (RFC 5246 7.4.9): verify_data[0..12) = PRF(master_secret,
+ * "server finished" when server is not 0, else "client finished", transcript_hash), the hash of
+ * the handshake's messages before this Finished (hash: HTTPASM_HASH_SHA256 or _SHA384, the
+ * suite's). Compare what was received with these octets in constant time. verify_data must not
+ * overlap transcript_hash. Returns 0, or -1 for any other hash (nothing written). */
+int httpasm_tls12_finished(int hash, const uint8_t master[HTTPASM_TLS12_MASTER], int server,
+                           const uint8_t *transcript_hash, uint8_t verify_data[HTTPASM_TLS12_VERIFY_DATA]);
+
+/* Both directions' record keys (RFC 5246 6.3): the key block = PRF(master_secret, "key
+ * expansion", server_random + client_random) under the suite's PRF, cut into client_write_key,
+ * server_write_key, client_write_IV and server_write_IV (no MAC keys: 6.2.3.3), each pair made a
+ * key by httpasm_tls12_record_key_init - *client the client's records (a server reads with it),
+ * *server the server's. The keys must not overlap each other or the inputs. Returns 0, or -1 for
+ * any other suite (both keys then all zeros). The key block is wiped; the keys are secrets: wipe
+ * them when done. */
+int httpasm_tls12_record_keys(int suite, const uint8_t master[HTTPASM_TLS12_MASTER],
+                              const uint8_t client_random[32], const uint8_t server_random[32],
+                              httpasm_tls13_record_key *client, httpasm_tls13_record_key *server);
+
 /* The handshake messages (RFC 9846 4): read strictly and in place (pointers into the octets
  * given, valid while they are). Each reader answers 0 or minus the alert the handshake must end
  * with; what needs the other side's messages (a suite that was not offered, an extension that

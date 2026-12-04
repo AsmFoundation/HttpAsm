@@ -164,7 +164,7 @@ public sealed unsafe class Tls12PrfTests
     /// <param name="labelSeed">label || seed.</param>
     /// <param name="length">The octets wanted.</param>
     /// <returns>The first length octets.</returns>
-    private static byte[] ModelPrf(string hash, byte[] secret, byte[] labelSeed, int length)
+    internal static byte[] ModelPrf(string hash, byte[] secret, byte[] labelSeed, int length)
     {
         Func<byte[], byte[], byte[]> hmac = hash == "SHA-256" ? HMACSHA256.HashData : HMACSHA384.HashData;
         var output = new List<byte>(length + 48);
