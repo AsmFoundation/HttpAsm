@@ -1854,7 +1854,7 @@ internal static class TlsExtension
 }
 
 /// <summary>
-/// httpasm_tls13_server_config (httpasm.h): a TLS 1.3 server's settings, 464 octets, shared by its
+/// httpasm_tls13_server_config (httpasm.h): a TLS 1.3 server's settings, 552 octets, shared by its
 /// connections. The test fills the "in" fields (the key, the random source, the lists, the flags,
 /// max_message, and for resumption the clock, the ticket keys or store, the replay filter and the
 /// ticket counts) and httpasm_tls13_server_config_init fills the rest; the structure must stay
@@ -2016,9 +2016,9 @@ internal unsafe struct TlsServerConfig
     /// null: none.</summary>
     public byte* Compressed;
 
-    /// <summary>Out: each message's octets, [variant * 3 + algorithm - 1] (variant 0 the
-    /// Certificate message's, 1 the credential's, 2 and 3 their stapled twins: 7c); 0: not made.</summary>
-    public fixed uint CompressedLengths[12];
+    /// <summary>Out: each message's octets, [variant * 3 + algorithm - 1] (a variant's bits: 1 the credential's, 4f3; 2
+    /// stapled, 7c; 4 with our SCTs, 8c - 0 the plain Certificate message's); 0: not made.</summary>
+    public fixed uint CompressedLengths[24];
 
     /// <summary>Out (7c): the octets the stapled variants add to their twins (each response's status_request: 8 and
     /// its octets); 0: none made. The stapled messages follow the others in the buffer.</summary>
@@ -2071,10 +2071,29 @@ internal unsafe struct TlsServerConfig
     /// <summary>In (7d3): the octets the search's work room needs for chain_max certificates (0: httpasm_chain_work's;
     /// at most HTTPASM_TLS_VERIFY_ROOM_MAX, 16 MiB); the connection's memory counts the larger.</summary>
     public nuint VerifyRoom;
+
+    /// <summary>In (8b): the CT logs (each httpasm_ct_log_init made) a client's chain's SCTs are judged against once its path
+    /// is valid, or null: CT not judged. Needs the trust store; our CertificateRequests then carry
+    /// signed_certificate_timestamp. They must outlive the configuration's connections.</summary>
+    public CtLog* CtLogs;
+
+    /// <summary>In (8b): their count (0 with null; init refuses one without the other).</summary>
+    public nuint CtLogCount;
+
+    /// <summary>In (8b): the policy httpasm_ct_check applies, or null: its defaults (its reserved field zero).</summary>
+    public CtPolicy* CtPolicy;
+
+    /// <summary>In (8c): our SignedCertificateTimestampList (its TLS encoding: a 2-octet length, then each SCT with its
+    /// own), sent in our leaf's CertificateEntry to a peer that offers signed_certificate_timestamp, or null; init copies
+    /// it into the SCT twins (variants 4-7) and checks its shape (-2 otherwise).</summary>
+    public byte* Scts;
+
+    /// <summary>In (8c): its octets (3 to 65,537; 0 with null).</summary>
+    public nuint SctsLength;
 }
 
 /// <summary>
-/// httpasm_tls13_client_config (httpasm.h): a TLS 1.3 client's settings, 464 octets, laid out as
+/// httpasm_tls13_client_config (httpasm.h): a TLS 1.3 client's settings, 552 octets, laid out as
 /// <see cref="TlsServerConfig"/> for every field both have (the library asserts the offsets,
 /// the clock's included). The caller fills the "in" fields and httpasm_tls13_client_config_init
 /// fills the rest; like the server's, it must stay where it was initialized while connections
@@ -2199,8 +2218,8 @@ internal unsafe struct TlsClientConfig
     /// null: none.</summary>
     public byte* Compressed;
 
-    /// <summary>Out: their octets (twelve: four variants, 7c's stapled twins among them).</summary>
-    public fixed uint CompressedLengths[12];
+    /// <summary>Out: their octets (twenty-four: eight variants, 7c's stapled twins and 8c's SCT twins among them).</summary>
+    public fixed uint CompressedLengths[24];
 
     /// <summary>Out (7c): as the server configuration's.</summary>
     public ulong Stapled;
@@ -2247,6 +2266,23 @@ internal unsafe struct TlsClientConfig
 
     /// <summary>In (7d3): as the server configuration's.</summary>
     public nuint VerifyRoom;
+
+    /// <summary>In (8b): the CT logs a server's chain's SCTs are judged against (the certificate's own, the TLS
+    /// extension's - our ClientHello offers it - and the staple's), or null; as the server configuration's.</summary>
+    public CtLog* CtLogs;
+
+    /// <summary>In (8b): their count.</summary>
+    public nuint CtLogCount;
+
+    /// <summary>In (8b): as the server configuration's.</summary>
+    public CtPolicy* CtPolicy;
+
+    /// <summary>In (8c): our SCTs, sent when a server's CertificateRequest carries signed_certificate_timestamp; null
+    /// without a key and chain (init refuses one).</summary>
+    public byte* Scts;
+
+    /// <summary>In (8c): their octets.</summary>
+    public nuint SctsLength;
 }
 
 /// <summary>
@@ -2744,6 +2780,10 @@ internal static class TlsEngine
     /// what it staples; needs the trust store.</summary>
     public const uint StatusRequest = 2048;
 
+    /// <summary>HTTPASM_TLS_CT_SOFT (M3 8b): both configurations' flag - a peer's chain whose SCTs do not comply with the
+    /// CT policy is recorded (httpasm_tls13_peer_ct), not refused; needs ct_logs.</summary>
+    public const uint CtSoft = 4096;
+
     /// <summary>HTTPASM_TLS_STAPLE_MAX (7c): a stapled OCSPResponse's octets at most (its status_request within a
     /// CertificateEntry's extensions&lt;0..2^16-1&gt;).</summary>
     public const int StapleMax = 65527;
@@ -2796,6 +2836,11 @@ internal static class TlsEngine
     /// ticket, the client's (with <see cref="TicketClientAuth"/>); a client's session, the server's
     /// for its identity hash.</summary>
     public const byte TicketVerified = 4;
+
+    /// <summary>HTTPASM_TLS_TICKET_CT (M3 8b): beside <see cref="TicketVerified"/>, the engine judged that chain's SCTs
+    /// compliant - here or behind the session or ticket resumed; a configuration with ct_logs resumes only so (a client's
+    /// init answers -2 for a session without it; a server passes such a ticket over).</summary>
+    public const byte TicketCt = 8;
 
     /// <summary>HTTPASM_TLS_CHAIN_DEFAULT (6f): a configuration's chain_max when 0.</summary>
     public const int ChainDefault = 16;

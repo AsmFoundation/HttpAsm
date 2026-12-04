@@ -149,9 +149,10 @@ ES_CLIENT       equ ES_AREAS                                    ; a client's: + 
 ; -----------------------------------------------------------------------------
 ; The validation's room (6f: a connection's .verify, tls/verify.asm's), in the connection's memory
 ; after its other spans: the bound it was sized for, the reference identity in its canonical form
-; and that form's SHA-256 (what a client's session binds), the last httpasm_chain_result, the
-; chain's pointer and length arrays, (7c) the stapled OCSP responses' pointer and length arrays,
-; then httpasm_chain_work(VS_MAX)'s room for the search.
+; and that form's SHA-256 (what a client's session binds), the last httpasm_chain_result, (8b) the
+; last Certificate Transparency result and the leaf entry's SCT list, the chain's pointer and
+; length arrays, (7c) the stapled OCSP responses' pointer and length arrays, then
+; httpasm_chain_work(VS_MAX)'s room for the search.
 ; VS_LENGTH .. VS_RESULT is the reference area: ha_tls_verify_reference fills one in client_init's
 ; frame, before anything is written, and ha_tls_verify_init copies it into the room.
 ; -----------------------------------------------------------------------------
@@ -164,7 +165,11 @@ VS_KIND         equ 7       ; (byte) its kind: 0 none, 1 a DNS name (ASCII lette
 VS_REFERENCE    equ 8       ; its octets (256 octets of room: a name is 253 at most)
 VS_HASH         equ 264     ; SHA-256 over VS_KIND and the octets: what a session binds
 VS_RESULT       equ 296     ; httpasm_chain_result (64): the last validation's answer
-VS_CERTS        equ 360     ; [VS_MAX] the received certificates' pointers, then [VS_MAX] their
+VS_CT           equ 360     ; (8b) httpasm_ct_result (88): the last CT judgment's (TS_CT_JUDGED)
+VS_SCT          equ 448     ; (8b) the peer's leaf entry's signed_certificate_timestamp data (a
+                            ; SignedCertificateTimestampList, xc_sct checked its shape), or 0
+VS_SCT_LENGTH   equ 456     ; its octets
+VS_CERTS        equ 464     ; [VS_MAX] the received certificates' pointers, then [VS_MAX] their
                             ; lengths, then (7c) [VS_MAX] the stapled OCSP responses' pointers
                             ; and [VS_MAX] their lengths (at VS_CERTS + 16 VS_MAX: at most one
                             ; an entry, the leaf's first), then httpasm_chain_work(VS_MAX)'s room
@@ -175,7 +180,8 @@ VS_STAPLES      equ 6       ; (7c, byte) the stapled responses the arrays hold (
                             ; ha_tls_peer_leaf writes it before anything reads it, every
                             ; Certificate (the reference's hash runs from VS_KIND: not over it)
 
-; The connection's .staple byte (7c: its 32 flag bits are all taken): OCSP stapling's state.
+; The connection's .staple byte (7c: its 32 flag bits are all taken): OCSP stapling's state and
+; (8b, 8c) Certificate Transparency's.
 TS_ASKED        equ 1       ; we asked for the peer's staples: our ClientHello offered
                             ; status_request (a client), our CertificateRequest carried it (a
                             ; server) - a CertificateEntry may then carry one
@@ -184,6 +190,15 @@ TS_OWN          equ 2       ; we staple: the peer asked and our configuration ha
                             ; client: the request carried status_request)
 TS_PEER_LEAF    equ 4       ; the peer's leaf entry carried a staple (VS_STAPLES' first): RFC
                             ; 6066 8's "satisfactory" is then asked of it
+TS_CT_ASKED     equ 8       ; (8b) we asked for the peer's SCTs: our ClientHello offered
+                            ; signed_certificate_timestamp (a client), our CertificateRequest
+                            ; carried it (a server) - a CertificateEntry may then carry one
+TS_CT_OWN       equ 16      ; (8c) we send our SCTs: the peer asked and our configuration has a
+                            ; list - the SCT twin of the variant (ha_tls_config_variant's bit 2)
+TS_CT_JUDGED    equ 32      ; (8b) the peer's last validated chain had its SCTs judged: VS_CT
+                            ; holds the result (cleared as each validation starts)
+TS_CT_COMPLIANT equ 64      ; (8b) ...and they complied (httpasm_ct_check's 0): what a session or
+                            ; ticket records (HTTPASM_TLS_TICKET_CT); cleared with TS_CT_JUDGED
 
 ; -----------------------------------------------------------------------------
 ; The fields ha_tls_ech_config_read fills (EC_*: a frame's or a structure's octets, 96).
@@ -236,6 +251,9 @@ TE_STATUS_ASK_LENGTH equ 4
 ; CertificateStatusRequest naming ocsp with an empty responder_id_list and no request_extensions
 ; (RFC 6066 8): 00 05 00 05 01 00 00 00 00
 TE_STATUS_OFFER_LENGTH equ 9
+; (8b) the ask for the peer's SCTs: signed_certificate_timestamp, empty - a client's ClientHello's
+; (RFC 6962 3.3.1), a server's CertificateRequest's (RFC 9846 4.3.2): 00 12 00 00
+TE_SCT_OFFER_LENGTH equ 4
 
 ; A DelegatedCredential's fields (tls/delegated.asm's ha_tls_dc_read fills them)
 DR_VALID            equ 0       ; valid_time (uint32)

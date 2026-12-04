@@ -47,6 +47,11 @@ extern httpasm_certificate_read             ; asn1/x509.asm
 extern httpasm_public_key_read              ; asn1/x509.asm
 extern httpasm_certificate_extensions       ; asn1/x509ext.asm
 extern ha_tls_verify_parts                  ; tls/sign.asm
+extern httpasm_ocsp_response_read           ; asn1/ocsp.asm (8b: ha_ct_staple_list's)
+extern httpasm_ocsp_cursor_init
+extern httpasm_ocsp_next
+extern ha_ocsp_digest
+extern ha_key_bits
 
 CT_TLS_MAX          equ (1 << 24) - 1       ; an opaque<1..2^24-1>'s most: a certificate past it
                                             ; cannot be an ASN.1Cert or a TBSCertificate of an entry
@@ -1349,3 +1354,106 @@ ct_verdict:
 .not_current:
     mov     eax, HTTPASM_CT_NOT_CURRENT
     ret
+
+; -----------------------------------------------------------------------------
+; ha_ct_staple_list (8b): rdi = a stapled OCSPResponse's DER, rsi = its octets, rdx = the end entity
+;   (an httpasm_certificate, read), rcx = its issuer's SubjectPublicKeyInfo DER, r8 = its octets ->
+;   rax = the SCT list (RFC 6962 3.3: a single response's 1.3.6.1.4.1.11129.2.4.5 extension, which
+;   the OCSP reader keeps) of the first single response about the end entity that carries one, rdx
+;   = its octets; rax = rdx = 0 when the response does not read or is no successful one, the
+;   issuer's key is no SubjectPublicKeyInfo, or no single response with a list names the
+;   certificate. A single response names it by serialNumber (the certificate's serial's octets) and
+;   issuerKeyHash (the hash, under the single's own algorithm, of the issuer key's bits): one
+;   issuer key and one serial are one certificate. issuerNameHash is not compared - a CertID may
+;   hash the issuer certificate's own subject, whose encoding can differ from the certificate's
+;   issuer field (asn1/revocation.asm's matcher takes either), and the key binds the issuer
+;   anyway. The SCTs found ask no trust in the response: each is its log's word, signed over the
+;   certificate, which httpasm_ct_check verifies - so an unjudged staple's list is as good as a
+;   judged one's. For tls/verify.asm (hidden). Clobbers the caller-saved registers.
+; Frame: the response read, its cursor, a single response, a digest (64 octets: SHA-512's).
+; -----------------------------------------------------------------------------
+SL_RESPONSE     equ 0
+SL_CURSOR       equ (SL_RESPONSE + httpasm_ocsp_response_size + 15) & -16
+SL_SINGLE       equ (SL_CURSOR + httpasm_ocsp_cursor_size + 15) & -16
+SL_DIGEST       equ (SL_SINGLE + httpasm_ocsp_single_size + 15) & -16
+SL_FRAME        equ (SL_DIGEST + 64 + 15) & -16 ; (five pushes + it: rsp 16-aligned at the calls)
+    times -(SL_FRAME % 16 != 0) db 0
+
+global ha_ct_staple_list:function hidden (ha_ct_staple_list.end - ha_ct_staple_list)
+align 16
+ha_ct_staple_list:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, SL_FRAME
+    mov     rbx, rdx                        ; the end entity
+    mov     r14, rdi                        ; the response
+    mov     r15, rsi                        ; its octets
+    ; the issuer key's bits: what an issuerKeyHash hashes
+    mov     rdi, rcx
+    mov     rsi, r8
+    call    ha_key_bits                     ; -> rax, rdx (0, 0: no SubjectPublicKeyInfo)
+    mov     r12, rax
+    mov     r13, rdx
+    test    rax, rax
+    jz      .none
+    ; the response read, a successful one, its single responses walked
+    lea     rdi, [rsp + SL_RESPONSE]
+    mov     rsi, r14
+    mov     rdx, r15
+    call    httpasm_ocsp_response_read
+    test    eax, eax
+    jnz     .none
+    cmp     dword [rsp + SL_RESPONSE + httpasm_ocsp_response.status], HTTPASM_OCSP_SUCCESSFUL
+    jne     .none                           ; (an error status: no single response in it)
+    lea     rdi, [rsp + SL_CURSOR]
+    lea     rsi, [rsp + SL_RESPONSE]
+    call    httpasm_ocsp_cursor_init
+.single:
+    lea     rdi, [rsp + SL_CURSOR]
+    lea     rsi, [rsp + SL_SINGLE]
+    call    httpasm_ocsp_next               ; -> 1 a single response, 0 the end, -1 malformed
+    cmp     eax, 1
+    jne     .none
+    cmp     qword [rsp + SL_SINGLE + httpasm_ocsp_single.sct_list], 0
+    je      .single                         ; no list in it
+    ; its serialNumber: the certificate's
+    mov     rcx, [rbx + httpasm_certificate.serial_length]
+    cmp     rcx, [rsp + SL_SINGLE + httpasm_ocsp_single.serial_length]
+    jne     .single
+    mov     rsi, [rbx + httpasm_certificate.serial]
+    mov     rdi, [rsp + SL_SINGLE + httpasm_ocsp_single.serial]
+    repe    cmpsb                           ; (an INTEGER has one octet at least)
+    jne     .single
+    ; its issuerKeyHash: the issuer key's bits under the single's algorithm
+    mov     edi, [rsp + SL_SINGLE + httpasm_ocsp_single.hash]
+    mov     rsi, r12
+    mov     rdx, r13
+    lea     rcx, [rsp + SL_DIGEST]
+    call    ha_ocsp_digest                  ; -> eax its octets (0: a hash the library does not make)
+    test    eax, eax
+    jz      .single
+    cmp     rax, [rsp + SL_SINGLE + httpasm_ocsp_single.key_hash_length]
+    jne     .single
+    mov     ecx, eax
+    lea     rsi, [rsp + SL_DIGEST]
+    mov     rdi, [rsp + SL_SINGLE + httpasm_ocsp_single.key_hash]
+    repe    cmpsb
+    jne     .single
+    mov     rax, [rsp + SL_SINGLE + httpasm_ocsp_single.sct_list]
+    mov     rdx, [rsp + SL_SINGLE + httpasm_ocsp_single.sct_list_length]
+    jmp     .out
+.none:
+    xor     eax, eax
+    xor     edx, edx
+.out:
+    add     rsp, SL_FRAME
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+.end:

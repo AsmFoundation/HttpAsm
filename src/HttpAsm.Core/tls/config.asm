@@ -86,10 +86,11 @@ CF_FRAME        equ CF_RESPONSE + httpasm_ocsp_response_size    ; (the return ad
 CF_EXTENSIONS   equ 80                              ; EncryptedExtensions' and CertificateRequest's
                                                     ; room each (4c4, 4f; 4g's compress_certificate
                                                     ; in a request: TE_COMPRESS_OFFER_MAX; 7c's
-                                                    ; status_request: TE_STATUS_ASK_LENGTH), ALPN's
-                                                    ; name besides (a ClientHello's 4f extensions
-                                                    ; are counted whole)
-    times -(TE_REQUEST_LEGACY_LENGTH + TE_DC_OFFER_LENGTH + TE_STATUS_ASK_LENGTH + TE_COMPRESS_OFFER_MAX > 4 + 1 + 2 + CF_EXTENSIONS) db 0
+                                                    ; status_request: TE_STATUS_ASK_LENGTH; 8b's
+                                                    ; signed_certificate_timestamp:
+                                                    ; TE_SCT_OFFER_LENGTH), ALPN's name besides (a
+                                                    ; ClientHello's 4f extensions are counted whole)
+    times -(TE_REQUEST_LEGACY_LENGTH + TE_DC_OFFER_LENGTH + TE_STATUS_ASK_LENGTH + TE_SCT_OFFER_LENGTH + TE_COMPRESS_OFFER_MAX > 4 + 1 + 2 + CF_EXTENSIONS) db 0
                                                     ; (the largest request we make fits its room)
 CF_CONTEXT      equ 255                             ; a post-handshake request's context at most
                                                     ; (certificate_request_context<0..2^8-1>)
@@ -160,6 +161,11 @@ CF_SUITES       equ ($ - cf_suites) / 2
     CF_SAME verify                                  ; (7d3: tls/verify.asm calls either role's
     CF_SAME verify_context                          ; search, and sizes its room)
     CF_SAME verify_room
+    CF_SAME ct_logs                                 ; (8b: tls/verify.asm judges either role's
+    CF_SAME ct_log_count                            ; peer's SCTs by them)
+    CF_SAME ct_policy
+    CF_SAME scts                                    ; (8c: the chain's builder sends either
+    CF_SAME scts_length                             ; role's own)
     times -(httpasm_tls13_client_config_size != httpasm_tls13_server_config_size) db 0
 
 section .text
@@ -222,7 +228,7 @@ httpasm_tls13_server_config_init:
     jnz     .done
     ; ---- the flags: only the ones the engine knows (a caller asking for a behavior this
     ; library lacks is told so, not served without it)
-    test    dword [rbx + httpasm_tls13_server_config.flags], ~(HTTPASM_TLS_CLIENT_AUTH_REQUEST | HTTPASM_TLS_CLIENT_AUTH_REQUIRE | HTTPASM_TLS_SERVER_GROUP_ORDER | HTTPASM_TLS_LEGACY_PKCS1 | HTTPASM_TLS_DELEGATED_CREDENTIALS | HTTPASM_TLS_CLIENT_AUTH_POST | HTTPASM_TLS_STATUS_REQUEST)
+    test    dword [rbx + httpasm_tls13_server_config.flags], ~(HTTPASM_TLS_CLIENT_AUTH_REQUEST | HTTPASM_TLS_CLIENT_AUTH_REQUIRE | HTTPASM_TLS_SERVER_GROUP_ORDER | HTTPASM_TLS_LEGACY_PKCS1 | HTTPASM_TLS_DELEGATED_CREDENTIALS | HTTPASM_TLS_CLIENT_AUTH_POST | HTTPASM_TLS_STATUS_REQUEST | HTTPASM_TLS_CT_SOFT)
     jnz     .refused
     ; (4f3) taking a client's credential needs a clock to judge its expiry by
     test    dword [rbx + httpasm_tls13_server_config.flags], HTTPASM_TLS_DELEGATED_CREDENTIALS
@@ -367,7 +373,9 @@ httpasm_tls13_server_config_init:
     ; the flight's plaintext: EncryptedExtensions (4f: with ALPN's one name, 255 octets at most,
     ; and its 7 octets of framing), CertificateRequest, Certificate (4f3: the credential's, the
     ; larger: its extension's 4 octets and the credential besides; 7c: its stapled twin, larger
-    ; still by .stapled - 0 without responses), CertificateVerify, Finished
+    ; still by .stapled - 0 without responses; 8c: its SCT twin, larger still by the list's
+    ; extension - 4 octets and the list, checked by ha_tls_config_chain before this), CertificateVerify,
+    ; Finished
     mov     rax, [rbx + httpasm_tls13_server_config.certificate_length]
     cmp     qword [rbx + httpasm_tls13_server_config.dc], 0
     je      .certificate_sized
@@ -375,6 +383,11 @@ httpasm_tls13_server_config_init:
     add     rax, 4
 .certificate_sized:
     add     rax, [rbx + httpasm_tls13_server_config.stapled]
+    cmp     qword [rbx + httpasm_tls13_server_config.scts], 0
+    je      .scts_sized
+    add     rax, [rbx + httpasm_tls13_server_config.scts_length]
+    add     rax, 4
+.scts_sized:
     add     rax, 4 + 2 + CF_EXTENSIONS + 7 + 255    ; EncryptedExtensions
     cmp     qword [rbx + httpasm_tls13_server_config.ech_key_count], 0
     je      .ee_sized
@@ -514,7 +527,7 @@ httpasm_tls13_client_config_init:
     call    ha_tls_config_lists
     test    eax, eax
     jnz     .done
-    test    dword [rbx + httpasm_tls13_client_config.flags], ~(HTTPASM_TLS_CLIENT_POST_AUTH | HTTPASM_TLS_CLIENT_TICKET_REQUEST | HTTPASM_TLS_CLIENT_DELEGATED_CREDENTIALS | HTTPASM_TLS_CLIENT_ECH | HTTPASM_TLS_CLIENT_EXACT_CLOCK | HTTPASM_TLS_STATUS_REQUEST)
+    test    dword [rbx + httpasm_tls13_client_config.flags], ~(HTTPASM_TLS_CLIENT_POST_AUTH | HTTPASM_TLS_CLIENT_TICKET_REQUEST | HTTPASM_TLS_CLIENT_DELEGATED_CREDENTIALS | HTTPASM_TLS_CLIENT_ECH | HTTPASM_TLS_CLIENT_EXACT_CLOCK | HTTPASM_TLS_STATUS_REQUEST | HTTPASM_TLS_CT_SOFT)
     jnz     .refused
     ; (4f3) taking a server's credential needs a clock to judge its expiry by
     test    dword [rbx + httpasm_tls13_client_config.flags], HTTPASM_TLS_CLIENT_DELEGATED_CREDENTIALS
@@ -592,6 +605,9 @@ httpasm_tls13_client_config_init:
     jne     .refused                        ; (4f3) a credential needs the leaf that delegates it
     cmp     qword [rbx + httpasm_tls13_client_config.ocsp], 0
     jne     .refused                        ; (7c) staples need the chain they speak of
+    mov     rax, [rbx + httpasm_tls13_client_config.scts]
+    or      rax, [rbx + httpasm_tls13_client_config.scts_length]
+    jnz     .refused                        ; (8c) so do SCTs (or a length without its list)
     xor     eax, eax
     mov     [rbx + httpasm_tls13_client_config.dc_expiry], rax
     mov     [rbx + httpasm_tls13_client_config.dc_schemes], rax
@@ -604,9 +620,14 @@ httpasm_tls13_client_config_init:
     mov     [rbx + httpasm_tls13_client_config.compressed_lengths + 8], rax   ; algorithms still
     mov     [rbx + httpasm_tls13_client_config.compressed_lengths + 16], rax  ; take a server's;
     mov     [rbx + httpasm_tls13_client_config.compressed_lengths + 24], rax  ; 7c: twelve
-    mov     [rbx + httpasm_tls13_client_config.compressed_lengths + 32], rax  ; uint32s)
-    mov     [rbx + httpasm_tls13_client_config.compressed_lengths + 40], rax
-    times -(HTTPASM_TLS_COMPRESSED_MESSAGES != 12) db 0   ; (the six stores above cover them)
+    mov     [rbx + httpasm_tls13_client_config.compressed_lengths + 32], rax  ; uint32s;
+    mov     [rbx + httpasm_tls13_client_config.compressed_lengths + 40], rax  ; 8c: twenty-four)
+%assign k 48
+%rep 6
+    mov     [rbx + httpasm_tls13_client_config.compressed_lengths + k], rax
+%assign k k + 8
+%endrep
+    times -(HTTPASM_TLS_COMPRESSED_MESSAGES != 24) db 0   ; (the twelve stores above cover them)
 .sized:
     call    .sizes                          ; -> eax = 0, or -1: a hello past one record
     test    eax, eax
@@ -667,7 +688,8 @@ httpasm_tls13_client_config_init:
     ; pre_shared_key with a session's ticket of TE_SESSION_TICKET_MAX and its binder (63 and the
     ; ticket: 4e), 4f's server_name with the longest name (9 + 253), record_size_limit (6) and
     ; ALPN with the configuration's list (6 + the list, when there is one), 4f3's
-    ; delegated_credential, 7c's status_request and 4g's compress_certificate when configured
+    ; delegated_credential, 7c's status_request, 8b's signed_certificate_timestamp and 4g's
+    ; compress_certificate when configured
     mov     eax, [rbx + httpasm_tls13_client_config.suite_count]
     mov     ecx, [rbx + httpasm_tls13_client_config.group_count]
     lea     rax, [rax * 2 + HTTPASM_TLS_RECORD_HEADER + 4 + 2 + 32 + 1 + 32 + 2 + 2 + 2]
@@ -689,6 +711,11 @@ httpasm_tls13_client_config_init:
     jz      .status_sized
     add     rax, TE_STATUS_OFFER_LENGTH
 .status_sized:
+    ; (8b) signed_certificate_timestamp, empty, when we judge a server's SCTs
+    cmp     qword [rbx + httpasm_tls13_client_config.ct_logs], 0
+    je      .sct_sized
+    add     rax, TE_SCT_OFFER_LENGTH
+.sct_sized:
     ; 4g's compress_certificate (tls/compression.asm's ha_tls_compress_offer), when we take a
     ; server's Certificate compressed
     cmp     dword [rbx + httpasm_tls13_client_config.compression], 0
@@ -743,6 +770,11 @@ httpasm_tls13_client_config_init:
 .credential_sized:
     add     rax, [rbx + httpasm_tls13_client_config.stapled]     ; (7c: its stapled twin, larger
                                                                  ; still; 0 without responses)
+    cmp     qword [rbx + httpasm_tls13_client_config.scts], 0
+    je      .client_scts_sized
+    add     rax, [rbx + httpasm_tls13_client_config.scts_length]  ; (8c: its SCT twin, larger still
+    add     rax, 4                                                ; by the list's extension)
+.client_scts_sized:
     add     rax, CF_CONTEXT
     xor     r9d, r9d
     mov     rsi, [rbx + httpasm_tls13_client_config.key]
@@ -1101,14 +1133,20 @@ ha_tls_config_lists:
 ;   responses (.ocsp, one per certificate or 0), the stapled twins after them - each entry's
 ;   extensions carrying its response's status_request, the credential's twin's leaf the
 ;   credential's extension first (.stapled: the octets they add; ha_tls_config_variant has the
-;   layout); then (4g) the CompressedCertificate messages after them (tls/compression.asm's
-;   ha_tls_compress_chain: .compressed, .compressed_lengths) -> eax = 0; -2 for a certificate
+;   layout); (8c) with our SCT list (.scts), the SCT twins of each variant made after them -
+;   variants 4 to 7, each its twin's entries with signed_certificate_timestamp carrying the list
+;   last in the leaf's extensions; then (4g) the CompressedCertificate messages after them
+;   (tls/compression.asm's ha_tls_compress_chain: .compressed, .compressed_lengths) -> eax = 0;
+;   -2 for a certificate
 ;   that does not parse or is over 2^24 - 1 octets, a message body over a uint24 (the others'
 ;   included), a leaf whose key is not the configuration's, or (7c) a staple not to send: a
 ;   length without its response, a response of no octets or past HTTPASM_TLS_STAPLE_MAX, the
 ;   leaf's beside a credential past the entry's extensions<0..2^16-1>, or one that does not read
 ;   as a successful OCSPResponse (httpasm_ocsp_response_read: a client must refuse what does
-;   not); -3 when the buffer is too small for the messages and the
+;   not), or (8c) an SCT list not to send - a length without its list, under 3 or past 65,537
+;   octets, a length other than its octets', a SerializedSCT empty or past it, or the leaf's
+;   extensions past a uint16 beside the credential and the leaf's staple; -3 when the buffer is
+;   too small for the messages and the
 ;   compressed ones' room - each enabled algorithm's encoder bound for each message, as
 ;   ha_tls_compress_room counts it (config->certificate_length then holds the octets needed, the
 ;   buffer untouched: the encoders' bounds, so a buffer of that many always does). Calls the
@@ -1247,6 +1285,81 @@ ha_tls_config_chain:
     ja      .bad_chain
     add     [rsp + CF_ROOM], rax
 .unstapled:
+    ; ---- (8c) our SCT list, sent as it is: a SignedCertificateTimestampList's shape - 3 to
+    ; 65,537 octets, its 2-octet length the octets after it, each SerializedSCT one octet at least
+    ; and within it (RFC 6962 3.3: a peer's xc_sct ends the handshake decode_error over another) -
+    ; then the leaf's extensions where they are most, beside the credential's extension and the
+    ; leaf's staple, within a uint16; each SCT twin's body within a uint24 and its octets in the
+    ; room (the twin of each variant made, 0 to 3)
+    mov     rsi, [rbx + httpasm_tls13_server_config.scts]
+    mov     rdx, [rbx + httpasm_tls13_server_config.scts_length]
+    test    rsi, rsi
+    jnz     .scts_given
+    test    rdx, rdx
+    jnz     .bad_chain                      ; a length without its list
+    jmp     .scts_done
+.scts_given:
+    lea     rax, [rdx - 3]
+    cmp     rax, 65537 - 3
+    ja      .bad_chain                      ; under 3 octets (the sub wraps), or past the most
+    movzx   eax, word [rsi]
+    xchg    al, ah                          ; the list's octets
+    add     rax, 2
+    cmp     rax, rdx
+    jne     .bad_chain
+    lea     r8, [rsi + rdx]                 ; its end
+    add     rsi, 2
+.sct_item:
+    cmp     rsi, r8
+    jae     .sct_items_read
+    mov     rax, r8
+    sub     rax, rsi                        ; the list's octets left
+    cmp     rax, 2
+    jb      .bad_chain
+    movzx   ecx, word [rsi]
+    xchg    cl, ch                          ; the item's octets
+    test    ecx, ecx
+    jz      .bad_chain                      ; SerializedSCT<1..2^16-1>
+    sub     rax, 2
+    cmp     rcx, rax
+    ja      .bad_chain                      ; past the list
+    lea     rsi, [rsi + rcx + 2]
+    jmp     .sct_item
+.sct_items_read:
+    lea     rax, [rdx + 4]                  ; the list's extension
+    cmp     qword [rbx + httpasm_tls13_server_config.dc], 0
+    je      .sct_beside_staple
+    add     rax, [rbx + httpasm_tls13_server_config.dc_length]
+    add     rax, 4                          ; and the credential's
+.sct_beside_staple:
+    mov     rcx, [rbx + httpasm_tls13_server_config.ocsp]
+    test    rcx, rcx
+    jz      .sct_leaf_sized
+    cmp     qword [rcx], 0
+    je      .sct_leaf_sized                 ; (the leaf has no response of its own)
+    mov     rcx, [rbx + httpasm_tls13_server_config.ocsp_lengths]
+    add     rax, [rcx]
+    add     rax, 8                          ; and its status_request
+.sct_leaf_sized:
+    cmp     rax, 0xFFFF
+    ja      .bad_chain                      ; the leaf's extensions<0..2^16-1>
+    xor     r15d, r15d                      ; the variant each twin doubles (0 to 3)
+.sct_twin_room:
+    mov     eax, r15d
+    or      eax, 4
+    mov     rdi, rbx
+    call    ha_tls_config_variant           ; -> rdx = the twin's octets (0: not made)
+    test    rdx, rdx
+    jz      .sct_twin_next
+    lea     rcx, [rdx - 4]
+    cmp     rcx, 0x00FFFFFF
+    ja      .bad_chain                      ; its body over a uint24
+    add     [rsp + CF_ROOM], rdx
+.sct_twin_next:
+    inc     r15d
+    cmp     r15d, 4
+    jb      .sct_twin_room
+.scts_done:
     ; (4g) and the CompressedCertificate messages' room after them: each enabled algorithm's
     ; encoder bound for each variant made (ha_tls_config_variant's: 0 without compression)
     call    ha_tls_compress_room
@@ -1330,15 +1443,28 @@ ha_tls_config_chain:
     rep     movsb
 .built:
     ; ---- (7c) the stapled twins right after them (rdi: there) - variant 2, and with a
-    ; credential variant 3: ha_tls_config_variant's layout
+    ; credential variant 3: ha_tls_config_variant's layout (none without responses: on to the SCT
+    ; twins, which a configuration may have without them)
     cmp     qword [rbx + httpasm_tls13_server_config.stapled], 0
-    je      .compress
+    je      .sct_twins
     xor     ecx, ecx
     call    .stapled_message
     cmp     qword [rbx + httpasm_tls13_server_config.dc], 0
-    je      .compress
+    je      .sct_twins
     mov     ecx, 1
     call    .stapled_message
+.sct_twins:
+    ; ---- (8c) the SCT twins after them (rdi: there) - variants 4 to 7, each of a variant made:
+    ; ha_tls_config_variant's layout
+    cmp     qword [rbx + httpasm_tls13_server_config.scts], 0
+    je      .compress
+    mov     r15d, 4
+.sct_twin:
+    mov     ecx, r15d
+    call    .sct_message                    ; (nothing for a variant not made)
+    inc     r15d
+    cmp     r15d, 8
+    jb      .sct_twin
 .compress:
     ; (4g) the CompressedCertificate messages right after the last message (rdi: there), in the
     ; room just checked
@@ -1460,55 +1586,191 @@ ha_tls_config_chain:
     cmp     r8, r14
     jb      .sm_entry
     ret
+
+; .sct_message (8c): rdi = where, ecx = a variant 4 to 7 (ha_tls_config_variant's bits: 1 the
+; credential's, 2 stapled, 4 the SCT list), r12/r13/r14 = the chain, its lengths, its count -> the
+; SCT twin written there (rdi past it), or nothing when the variant is not made (its octets 0):
+; its header, the empty context, the list's length, then each entry - cert_data as the plain
+; message's, and its extensions: on the leaf delegated_credential (34) first with bit 1, as
+; variant 1's; a response's status_request (5) where the certificate has one with bit 2, as
+; .stapled_message writes it; and on the leaf signed_certificate_timestamp (18) last, carrying the
+; list as it was given (RFC 6962 3.3.1; in TLS 1.3 the end entity's CertificateEntry: RFC 9846
+; 4.5.1.1). The sizes are the ones the room's pass checked. Called from the body (rsp 8 off
+; 16-aligned: the push realigns the helper's call); rbx and r12-r14 read: clobbers rax, rcx, rdx,
+; rsi, r8-r11.
+.sct_message:
+    mov     r11d, ecx                       ; the variant (the helper clobbers rcx, r8, r9)
+    push    rdi
+    mov     eax, ecx
+    mov     rdi, rbx
+    call    ha_tls_config_variant           ; -> rdx = its octets (0: not made)
+    pop     rdi
+    test    rdx, rdx
+    jz      .scm_done
+    lea     eax, [rdx - 4]                  ; the body
+    bswap   eax
+    mov     al, HTTPASM_TLS_CERTIFICATE     ; (bswap put the uint24 in octets 1-3: octet 0 the type)
+    mov     [rdi], eax
+    mov     byte [rdi + 4], 0               ; certificate_request_context: empty (4.5.1)
+    lea     eax, [rdx - 8]                  ; certificate_list: the body less the context's octet
+    bswap   eax                             ; and its own three
+    shr     eax, 8
+    mov     [rdi + 5], ax
+    shr     eax, 16
+    mov     [rdi + 7], al
+    add     rdi, 8
+    xor     r8d, r8d                        ; the certificate
+.scm_entry:
+    mov     rcx, [r13 + r8 * 8]             ; cert_data: its uint24 length, then its DER
+    mov     edx, ecx
+    bswap   edx
+    shr     edx, 8
+    mov     [rdi], dx
+    shr     edx, 16
+    mov     [rdi + 2], dl
+    add     rdi, 3
+    mov     rsi, [r12 + r8 * 8]
+    rep     movsb
+    ; its extensions' octets: a response's status_request (bit 2, where it has one); on the leaf
+    ; the credential's (bit 1) and the SCT list's
+    xor     eax, eax
+    xor     r9d, r9d                        ; the response (0: none, or not stapled)
+    test    r11d, 2
+    jz      .scm_leaf_octets
+    mov     rcx, [rbx + httpasm_tls13_server_config.ocsp]   ; (a stapled twin: given at init)
+    mov     r9, [rcx + r8 * 8]
+    test    r9, r9
+    jz      .scm_leaf_octets
+    mov     rcx, [rbx + httpasm_tls13_server_config.ocsp_lengths]
+    mov     r10, [rcx + r8 * 8]             ; its octets
+    lea     eax, [r10 + 8]
+.scm_leaf_octets:
+    test    r8, r8
+    jnz     .scm_extensions
+    mov     rcx, [rbx + httpasm_tls13_server_config.scts_length]
+    lea     eax, [rax + rcx + 4]
+    test    r11d, 1
+    jz      .scm_extensions
+    mov     rcx, [rbx + httpasm_tls13_server_config.dc_length]
+    lea     eax, [rax + rcx + 4]
+.scm_extensions:
+    xchg    al, ah
+    mov     [rdi], ax                       ; extensions<0..2^16-1>: their octets
+    add     rdi, 2
+    test    r8, r8
+    jnz     .scm_staple
+    test    r11d, 1
+    jz      .scm_staple
+    mov     word [rdi], 0x2200              ; delegated_credential (34, big-endian)
+    mov     rcx, [rbx + httpasm_tls13_server_config.dc_length]
+    mov     eax, ecx
+    xchg    al, ah
+    mov     [rdi + 2], ax
+    add     rdi, 4
+    mov     rsi, [rbx + httpasm_tls13_server_config.dc]
+    rep     movsb
+.scm_staple:
+    test    r9, r9
+    jz      .scm_sct
+    mov     word [rdi], 0x0500              ; status_request (5, big-endian)
+    lea     eax, [r10 + 4]                  ; its data: status_type, the uint24 length, the response
+    xchg    al, ah
+    mov     [rdi + 2], ax
+    mov     byte [rdi + 4], 1               ; CertificateStatusType ocsp (RFC 6066 8)
+    mov     edx, r10d
+    bswap   edx
+    shr     edx, 8
+    mov     [rdi + 5], dx                   ; OCSPResponse<1..2^24-1>: its length
+    shr     edx, 16
+    mov     [rdi + 7], dl
+    add     rdi, 8
+    mov     rsi, r9
+    mov     rcx, r10
+    rep     movsb
+.scm_sct:
+    test    r8, r8
+    jnz     .scm_next
+    mov     word [rdi], 0x1200              ; signed_certificate_timestamp (18, big-endian)
+    mov     rcx, [rbx + httpasm_tls13_server_config.scts_length]
+    mov     eax, ecx
+    xchg    al, ah
+    mov     [rdi + 2], ax                   ; its data: the list whole (2 + its octets: 65,537 at
+    add     rdi, 4                          ; most - in the uint16 only below: 65,535 checked)
+    mov     rsi, [rbx + httpasm_tls13_server_config.scts]
+    rep     movsb
+.scm_next:
+    inc     r8
+    cmp     r8, r14
+    jb      .scm_entry
+.scm_done:
+    ret
 .end:
 
 ; -----------------------------------------------------------------------------
-; ha_tls_config_variant (7c): rdi = a configuration (either role's) whose .certificate_length,
-;   credential (.dc, .dc_length) and .stapled are set, eax = a variant - 0 the Certificate message,
-;   1 the credential's (4f3), 2 the Certificate message's stapled twin, 3 the credential's (7c)
-;   -> rax = its place in the buffer, as an offset from .certificate, and rdx = its octets; rdx
-;   = 0 (rax meaningless) for a variant the configuration has not made: no chain (a client
-;   without a key: .certificate_length 0), no credential (1, 3), no response (2, 3). The layout
-;   ha_tls_config_chain writes: the messages in variant order, each made one where the last made
-;   one ends. Needs no .certificate: the room's pass measures with it. (rdi, not rbx: the engines
-;   call it with rbx the connection.) A leaf: clobbers rax, rcx, rdx, r8, r9; rdi kept.
+; ha_tls_config_variant (7c; 8c): rdi = a configuration (either role's) whose .certificate_length,
+;   credential (.dc, .dc_length), .stapled and SCT list (.scts, .scts_length) are set, eax = a
+;   variant 0 to 7 - its bits: 1 the credential's message (4f3), 2 stapled (7c), 4 with our SCT
+;   list in the leaf's entry (8c); 0 the plain Certificate message -> rax = its place in the
+;   buffer, as an offset from .certificate, and rdx = its octets; rdx = 0 (rax meaningless) for a
+;   variant the configuration has not made: no chain (a client without a key: .certificate_length
+;   0), or a bit set without what it carries (no credential, no response, no SCT list). A
+;   variant's octets are the plain message's and what each of its bits adds (the credential's
+;   extension: 4 and .dc_length; the staples: .stapled; the SCT list's extension: 4 and
+;   .scts_length) - each added to an entry's extensions block, whose length field the plain
+;   message already has. The layout ha_tls_config_chain writes: the variants made in variant
+;   order, each where the last made one ends (so a variant's place is the sum of the octets of the
+;   made ones before it). Needs no .certificate: the room's pass measures with it. (rdi, not rbx:
+;   the engines call it with rbx the connection.) A leaf: clobbers rax, rcx, rdx, r8, r9; rdi kept.
 ; -----------------------------------------------------------------------------
 global ha_tls_config_variant:function hidden (ha_tls_config_variant.end - ha_tls_config_variant)
 align 16
 ha_tls_config_variant:
-    mov     rdx, [rdi + httpasm_tls13_server_config.certificate_length]   ; variant 0's octets
-    test    rdx, rdx
-    jz      .none                           ; no chain: no message at all
-    xor     ecx, ecx                        ; variant 1's octets (0: no credential)
-    cmp     qword [rdi + httpasm_tls13_server_config.dc], 0
-    je      .measured
-    lea     rcx, [rdx + 4]
-    add     rcx, [rdi + httpasm_tls13_server_config.dc_length]
-.measured:
-    mov     r8d, eax                        ; the variant
-    xor     eax, eax                        ; 0: at the start
-    test    r8d, r8d
-    jz      .done
-    mov     rax, rdx                        ; past variant 0
-    cmp     r8d, 1
-    jne     .stapled
-    mov     rdx, rcx                        ; 1: the credential's (0 without one)
-    ret
-.stapled:
-    mov     r9, [rdi + httpasm_tls13_server_config.stapled]
-    test    r9, r9
-    jz      .none                           ; no response: neither twin
-    add     rax, rcx                        ; past variant 1 (0 octets without a credential)
-    add     rdx, r9                         ; 2: variant 0's octets and the staples'
-    cmp     r8d, 2
-    je      .done
-    test    rcx, rcx
-    jz      .none                           ; 3 needs the credential
-    add     rax, rdx                        ; past variant 2
-    lea     rdx, [rcx + r9]                 ; 3: variant 1's octets and the staples'
+    xor     edx, edx
+    cmp     qword [rdi + httpasm_tls13_server_config.certificate_length], 0
+    je      .done                           ; no chain: no message at all
+    mov     r8d, eax                        ; the variant asked for
+    xor     eax, eax                        ; its place: the octets of the made ones before it
+    xor     r9d, r9d                        ; a variant before it
+.before:
+    cmp     r9d, r8d
+    jae     .own
+    call    .octets                         ; -> rdx: variant r9d's octets (0: not made)
+    add     rax, rdx
+    inc     r9d
+    jmp     .before
+.own:
+    mov     r9d, r8d                        ; its own octets (0: not made), by the same reckoning
+    jmp     .octets                         ; (its ret returns to our caller)
 .done:
     ret
-.none:
+
+; .octets: rdi = the configuration, r9d = a variant (its bits as above) -> rdx = its octets, or 0
+; when a bit asks for what the configuration does not have. rax and r8 kept. Clobbers rcx.
+.octets:
+    mov     rdx, [rdi + httpasm_tls13_server_config.certificate_length]
+    test    r9d, 1
+    jz      .octets_stapled
+    cmp     qword [rdi + httpasm_tls13_server_config.dc], 0
+    je      .octets_none                    ; the credential's message needs one
+    mov     rcx, [rdi + httpasm_tls13_server_config.dc_length]
+    lea     rdx, [rdx + rcx + 4]            ; delegated_credential: its header and the credential
+.octets_stapled:
+    test    r9d, 2
+    jz      .octets_scts
+    mov     rcx, [rdi + httpasm_tls13_server_config.stapled]
+    test    rcx, rcx
+    jz      .octets_none                    ; a stapled twin needs a response
+    add     rdx, rcx                        ; every entry's status_request
+.octets_scts:
+    test    r9d, 4
+    jz      .octets_done
+    cmp     qword [rdi + httpasm_tls13_server_config.scts], 0
+    je      .octets_none                    ; an SCT twin needs the list
+    mov     rcx, [rdi + httpasm_tls13_server_config.scts_length]
+    lea     rdx, [rdx + rcx + 4]            ; signed_certificate_timestamp: its header and the list
+.octets_done:
+    ret
+.octets_none:
     xor     edx, edx
     ret
 .end:

@@ -583,7 +583,7 @@ public sealed unsafe class TlsStaplingTests
     /// at least, a name of its own), then one name of the rest.</summary>
     /// <param name="octets">The list's octets (2 at least).</param>
     /// <returns>The list.</returns>
-    private static byte[] ProtocolList(int octets)
+    internal static byte[] ProtocolList(int octets)
     {
         var list = new List<byte>();
         int left = octets;
@@ -858,7 +858,7 @@ public sealed unsafe class TlsStaplingTests
     /// </summary>
     /// <param name="octets">The DER's octets (70,000 to 2^24 - 1).</param>
     /// <returns>The certificate's DER.</returns>
-    private static byte[] CertificateOf(int octets)
+    internal static byte[] CertificateOf(int octets)
     {
         using RSA rsa = RSA.Create(2048);
         byte[] Make(int value)
@@ -1074,7 +1074,7 @@ public sealed unsafe class TlsStaplingTests
     /// <param name="output">The client's first output.</param>
     /// <param name="type">The extension's type.</param>
     /// <returns>Its data, or null.</returns>
-    private static byte[]? HelloExtension(byte[] output, int type)
+    internal static byte[]? HelloExtension(byte[] output, int type)
     {
         int at = 5 + 4 + 2 + 32;                             // the record's header, the message's, version, random
         at += 1 + output[at];                                // legacy_session_id

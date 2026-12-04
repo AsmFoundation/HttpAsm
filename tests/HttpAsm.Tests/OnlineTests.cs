@@ -2052,9 +2052,9 @@ public sealed unsafe class OnlineTests
             Assert.True(refused.ConfigAnswer == -1, $"{what}: {refused.ConfigAnswer}");
         }
 
-        // the connection's memory counts the search's room: 360 + 32 chain_max + the larger of httpasm_chain_work(chain_max) and
-        // verify_room, rounded up to 64
-        static ulong Room(nuint search) => (360 + (32 * 16ul) + (ulong)search + 63) & ~63ul;
+        // the connection's memory counts the search's room: 464 + 32 chain_max + the larger of httpasm_chain_work(chain_max) and
+        // verify_room, rounded up to 64 (464: the room's head, 8b's CT result and SCT list among it)
+        static ulong Room(nuint search) => (464 + (32 * 16ul) + (ulong)search + 63) & ~63ul;
         using (TlsClientHarness plain = new(serverName: "www.example.com", flags: TlsEngine.StatusRequest, configure: c =>
         {
             c->Time = &TlsClock.Read;

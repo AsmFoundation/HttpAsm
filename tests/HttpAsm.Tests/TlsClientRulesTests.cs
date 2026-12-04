@@ -151,6 +151,11 @@ public sealed class TlsClientRulesTests
         ("an empty Certificate", s => s.Chain = [], 50),
         ("an entry with status_request", s => s.LeafExtensions = [0, 5, 0, 5, 1, 0, 0, 1, 0x30], 110),
         ("an entry with an empty status_request", s => s.LeafExtensions = [0, 5, 0, 0], 50),
+        // (M3 8b) an SCT list in the leaf's entry, our hello never having offered signed_certificate_timestamp (RFC 6962
+        // 3.3.1: only to clients that indicated support) - well-formed (one SCT of one octet), and empty, whose syntax
+        // is judged first
+        ("an entry with an SCT list we never asked for", s => s.LeafExtensions = [0, 18, 0, 5, 0, 3, 0, 1, 0xAA], 110),
+        ("an entry with an empty SCT list", s => s.LeafExtensions = [0, 18, 0, 0], 50),
         ("a cert_data that is no certificate", s => s.Chain = [[0x30, 0x03, 0x02, 0x01, 0x01]], 42),
         ("a leaf with an X25519 key", s => s.Chain = [X25519Leaf()], 43),
         ("a CertificateVerify under rsa_pkcs1_sha256", s => s.VerifyScheme = 0x0401, 47),

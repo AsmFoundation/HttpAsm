@@ -398,6 +398,17 @@ internal sealed unsafe class TlsServerHarness : IDisposable
         return (answer, result);
     }
 
+    /// <summary>httpasm_tls13_peer_ct (M3 8b): the CT verdict on the client's chain, the result filled with 0xA5 first so
+    /// an octet the call left unwritten shows.</summary>
+    /// <returns>Its answer and the result.</returns>
+    public (int Answer, CtResult Result) Ct()
+    {
+        CtResult result;
+        new Span<byte>(&result, sizeof(CtResult)).Fill(0xA5);
+        int answer = Native.Tls13PeerCt(connection, &result);
+        return (answer, result);
+    }
+
     /// <summary>httpasm_tls13_server_name (4f): the server_name the client's hello carried.</summary>
     /// <returns>It, as ASCII, or null when none.</returns>
     /// <exception cref="InvalidOperationException">The answer and the pointer disagree.</exception>

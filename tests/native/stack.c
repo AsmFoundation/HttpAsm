@@ -41,7 +41,9 @@
  * server receiving a client's flight whose chain httpasm_online_verify judges: the online
  * verification's deepest frames under the engine's), and 7d3b's staple (a server's leaf's response
  * fetched, then copied from the cache), and 8a's Certificate Transparency check (a real end entity's
- * embedded SCTs and an RSA log's TLS SCT, verified as parts) - at v1 and at the best tier:
+ * embedded SCTs and an RSA log's TLS SCT, verified as parts), and 8b's in the engines (a validating client
+ * receiving a server's flight whose leaf entry carries an RSA log's and a P-256 log's SCTs - tls_ct.h: the
+ * check's frames under the engine's validation, under its message frame) - at v1 and at the best tier:
  *   - its depth is measured: run on a painted 128 KiB stack, the lowest octet it changed;
  *   - it runs again, in a forked child, on stacks too small for that depth (from 64 octets short
  *     down to 1 KiB, every 1000 octets: the guard page sits at every kind of place in the frame),
@@ -82,6 +84,7 @@
 #include "ocsp.h"                        /* (M3 7b: another root, leaf and CRL, and a delegated responder's response) */
 #include "online_pki.h"                  /* (M3 7d: the online verification's PKI and its responder) */
 #include "transparency.h"                /* (M3 8a: a real end entity's SCTs, its logs, an RSA test log) */
+#include "tls_ct.h"                      /* (M3 8b: a client judging a server's SCTs in a handshake) */
 
 #define PAGE 4096
 #define SENTINEL (64 * 1024)                /* below the guard: where a frame that stepped over it lands */
@@ -476,7 +479,8 @@ static int prepare_tls(void)
     c += 3;
     uint8_t *list = c;
     static const uint8_t entry[] = { 0, 0, 3, 0x30, 0x01, 0x00,   /* cert_data, 3 octets */
-                                     0, 4, 0, 18, 0, 0 };        /* signed_certificate_timestamp */
+                                     0, 9, 0, 18, 0, 5,          /* signed_certificate_timestamp: a list */
+                                     0, 3, 0, 1, 0xAA };         /* (M3 8b: one SCT at least, of one octet) */
     memcpy(c, entry, sizeof entry), c += sizeof entry;
     list_length[0] = 0, put_u16(list_length + 1, (size_t)(c - list));
     tls_cert_n = (size_t)(c - tls_cert);
@@ -2268,6 +2272,29 @@ static int prepare_ct(void)
     return 0;
 }
 
+/* (M3 step 8b) Certificate Transparency in the engines: tls_ct.h's client receiving its server's recorded flight - the
+ * chain validated (the fixtures' root its store), then the leaf entry's two SCTs judged against the client's ct_logs (an
+ * RSA-2048 log's verification and a P-256 log's under ha_tls_peer_validate's frame, under the client's message frame).
+ * result: tc_client's - the flight's octets when the handshake completed with both SCTs valid and the chain compliant. */
+static tc_world st_tc;
+
+static void run_tls13_client_ct(void)
+{
+    result = tc_client(&st_tc, httpasm_tls13_receive, NULL);
+    out_n = 0;
+}
+
+/* prepare_tls_ct: the world made (tc_prepare: the configurations, the recorded flight, a first run that must comply),
+ * each tier. Returns 0, or 1 (printed). */
+static int prepare_tls_ct(void)
+{
+    if (tc_prepare(&st_tc) != 0) {
+        fprintf(stderr, "stack: the CT handshake's world was refused, or its first run did not comply\n");
+        return 1;
+    }
+    return 0;
+}
+
 /* prepare_online: once, the responder: a listening socket on 127.0.0.1, the PKI made for its port,
  * and a forked process accepting on it for good (a thread would not be copied into the sized runs'
  * children, which fetch too; PR_SET_PDEATHSIG ends it with this process). Then, each tier, the
@@ -2561,6 +2588,8 @@ static const stack_call calls[] = {
       run_online_staple },
     { "ct_check (8a: a real end entity's two embedded SCTs - its precertificate rebuilt - and an RSA log's TLS SCT)",
       run_ct_check },
+    { "tls13 client: a server's flight, its chain validated and its SCTs judged (8b: an RSA log's and a P-256 log's in the leaf's entry)",
+      run_tls13_client_ct },
 };
 
 /* ---- running a call on a stack of our own ---- */
@@ -2963,7 +2992,7 @@ static int prepare(void)
         || prepare_dc() != 0 || prepare_hpke() != 0 || prepare_ech() != 0 || prepare_cc() != 0 || prepare_path() != 0
         || prepare_chain() != 0 || prepare_revocation() != 0 || prepare_ocsp() != 0 || prepare_online() != 0
         || prepare_tls_online() != 0                    /* (after prepare_online: its responder and PKI) */
-        || prepare_ct() != 0)
+        || prepare_ct() != 0 || prepare_tls_ct() != 0)
         return 1;
     return prepare_tls_resume();
 }

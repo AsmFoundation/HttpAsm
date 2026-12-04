@@ -236,7 +236,10 @@ public sealed unsafe class TlsClientAuthTests
         var cases = new (string What, Func<TlsTestClient> Make, uint Alert)[]
         {
             ("another context", () => { TlsTestClient c = ClientWith("p256"); c.AnswerContext = [1]; return c; }, 47),
-            ("an extension in the leaf's entry", () => { TlsTestClient c = ClientWith("p256"); c.LeafExtensions = [0, 18, 0, 0]; return c; }, 110),
+            // (8b) an SCT list the request never asked for (well-formed: one SCT of one octet) - unsupported_extension; and
+            // an empty one, which no entry may carry - decode_error first (its syntax is judged before what was asked)
+            ("an extension in the leaf's entry", () => { TlsTestClient c = ClientWith("p256"); c.LeafExtensions = [0, 18, 0, 5, 0, 3, 0, 1, 0xAA]; return c; }, 110),
+            ("an empty SCT list in the leaf's entry", () => { TlsTestClient c = ClientWith("p256"); c.LeafExtensions = [0, 18, 0, 0]; return c; }, 50),
             ("a leaf that is no certificate", () => new TlsTestClient { ClientChain = [[0x30, 0x03, 0x02, 0x01, 0x01]], ClientKey = TlsTestClient.ClientSigner("p256", Client("p256").Key) }, 42),
             ("a second that is no certificate", () => ClientWith("p256", new byte[] { 0x30, 0x00 }), 42),
             ("a leaf with an X25519 key", () => new TlsTestClient { ClientChain = [x25519Leaf.RawData], ClientKey = TlsTestClient.ClientSigner("p256", Client("p256").Key) }, 43),

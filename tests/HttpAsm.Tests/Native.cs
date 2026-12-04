@@ -2353,6 +2353,17 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_tls13_peer_verified")]
     internal static partial int Tls13PeerVerified(TlsConnection* connection, ChainResult* result);
 
+    /// <summary>int httpasm_tls13_peer_ct(connection, result) (8b): the Certificate Transparency verdict on the peer's
+    /// chain - its SCTs judged by the configuration's logs and policy once its path was valid.</summary>
+    /// <param name="connection">The connection.</param>
+    /// <param name="result">Receives httpasm_ct_check's result when this connection judged (zeros otherwise), or
+    /// null.</param>
+    /// <returns>0 not judged, 1 judged by this connection (compliant or not: a handshake its failure ended answers 1
+    /// too), 2 resumed from a session or ticket whose SCTs were judged compliant (HTTPASM_TLS_TICKET_CT), the result
+    /// zeroed.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_tls13_peer_ct")]
+    internal static partial int Tls13PeerCt(TlsConnection* connection, CtResult* result);
+
     /// <summary>size_t httpasm_tls13_peer_delegated(connection, &amp;dc) (4f3): the delegated
     /// credential the peer authenticated with.</summary>
     /// <param name="connection">The connection.</param>

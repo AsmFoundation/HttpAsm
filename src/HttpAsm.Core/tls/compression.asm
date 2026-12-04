@@ -80,8 +80,8 @@ section .text
 ; ha_tls_compress_room: rbx = a configuration (either role's; .compression checked by
 ;   ha_tls_config_names) whose .certificate_length, credential and (7c) .stapled are set ->
 ;   rax = the octets the CompressedCertificate messages may need in the caller's buffer: for each
-;   variant made (ha_tls_config_variant's: the Certificate message, the credential's, and -
-;   7c - their stapled twins) and each algorithm .compression enables,
+;   variant made (ha_tls_config_variant's: the Certificate message, the credential's, - 7c - their
+;   stapled twins and - 8c - the SCT twins of the four) and each algorithm .compression enables,
 ;   HTTPASM_TLS_COMPRESSED_HEAD and the algorithm's encoder bound over the message's body (its
 ;   octets after the 4-octet header) - what ha_tls_compress_chain is then sure to find; 0 when
 ;   .compression is 0. Every body is within a uint24 (ha_tls_config_chain's checks first), so
@@ -125,8 +125,8 @@ ha_tls_compress_room:
     call    httpasm_zstd_compress_bound
     lea     r12, [r12 + rax + HTTPASM_TLS_COMPRESSED_HEAD]
 .measured:
-    inc     r15d                            ; the next variant (four: 4f3's and 7c's)
-    cmp     r15d, 4
+    inc     r15d                            ; the next variant (eight: 4f3's, 7c's and 8c's)
+    cmp     r15d, 8
     jb      .message
 .done:
     mov     rax, r12
@@ -140,11 +140,12 @@ ha_tls_compress_room:
 
 ; -----------------------------------------------------------------------------
 ; ha_tls_compress_chain: rbx = a configuration whose Certificate message - and, with a credential,
-;   the credential's right after it, and (7c) with responses their stapled twins - ha_tls_config_
-;   chain just built, rdi = the caller's buffer right after them, with ha_tls_compress_room's
-;   octets of room there -> .compressed and .compressed_lengths filled. For each variant made
-;   (slot / 3: 0 the Certificate message's slots 0-2, 1 the credential's 3-5, 2 and 3 their
-;   stapled twins' 6-8 and 9-11 - ha_tls_config_variant's places) and each algorithm .compression
+;   the credential's right after it, (7c) with responses their stapled twins, and (8c) with an SCT
+;   list the SCT twins of the four - ha_tls_config_chain just built, rdi = the caller's buffer right
+;   after them, with ha_tls_compress_room's octets of room there -> .compressed and
+;   .compressed_lengths filled. For each variant made (slot / 3: 0 the Certificate message's slots
+;   0-2, 1 the credential's 3-5, 2 and 3 their stapled twins' 6-8 and 9-11, 4 to 7 the SCT twins'
+;   12-23 - ha_tls_config_variant's places) and each algorithm .compression
 ;   enables (slot mod 3: zlib, brotli, zstd), a
 ;   CompressedCertificate (RFC 8879 4: type 25 and its uint24 length, the algorithm,
 ;   uncompressed_length - the body's octets - and compressed_certificate_message, the body
@@ -166,13 +167,18 @@ ha_tls_compress_chain:
     push    r15                             ; (five pushes: rsp 16-aligned at the calls)
     xor     eax, eax
     mov     [rbx + httpasm_tls13_server_config.compressed], rax
-    mov     [rbx + httpasm_tls13_server_config.compressed_lengths], rax       ; (twelve uint32s:
-    mov     [rbx + httpasm_tls13_server_config.compressed_lengths + 8], rax   ; none made yet)
-    mov     [rbx + httpasm_tls13_server_config.compressed_lengths + 16], rax
-    mov     [rbx + httpasm_tls13_server_config.compressed_lengths + 24], rax
+    mov     [rbx + httpasm_tls13_server_config.compressed_lengths], rax       ; (twenty-four
+    mov     [rbx + httpasm_tls13_server_config.compressed_lengths + 8], rax   ; uint32s - 8c's
+    mov     [rbx + httpasm_tls13_server_config.compressed_lengths + 16], rax  ; twins among them:
+    mov     [rbx + httpasm_tls13_server_config.compressed_lengths + 24], rax  ; none made yet)
     mov     [rbx + httpasm_tls13_server_config.compressed_lengths + 32], rax
     mov     [rbx + httpasm_tls13_server_config.compressed_lengths + 40], rax
-    times -(HTTPASM_TLS_COMPRESSED_MESSAGES != 12) db 0   ; (the six stores cover them)
+%assign k 48
+%rep 6
+    mov     [rbx + httpasm_tls13_server_config.compressed_lengths + k], rax
+%assign k k + 8
+%endrep
+    times -(HTTPASM_TLS_COMPRESSED_MESSAGES != 24) db 0   ; (the twelve stores cover them)
     cmp     dword [rbx + httpasm_tls13_server_config.compression], 0
     je      .done
     cmp     qword [rbx + httpasm_tls13_server_config.certificate], 0
@@ -333,7 +339,7 @@ ha_tls_compress_listed:
 ; -----------------------------------------------------------------------------
 ; ha_tls_compress_choose: rbx = a connection about to send its Certificate for an empty
 ;   certificate_request_context (TF_OWN_DC: the credential's message, 4f3; .staple's TS_OWN: the
-;   stapled twin, 7c - variant 2 or 3) -> rsi = the
+;   stapled twin, 7c - variant 2 or 3; .staple's TS_CT_OWN: the SCT twin, 8c - variant + 4) -> rsi = the
 ;   CompressedCertificate to send in its place and rdx = its octets; or rdx = 0: the Certificate
 ;   goes as it is (the peer listed nothing we made, or we made nothing). The choice: among the
 ;   algorithms the peer listed (.peer_compress) and the configuration enables, the smallest
@@ -355,8 +361,12 @@ ha_tls_compress_choose:
     mov     r11d, 3
 .stapled:
     test    byte [rbx + httpasm_tls13_connection.staple], TS_OWN
-    jz      .first
+    jz      .sct
     add     r11d, 6                         ; (7c) the stapled twin's slots: variant + 2
+.sct:
+    test    byte [rbx + httpasm_tls13_connection.staple], TS_CT_OWN
+    jz      .first
+    add     r11d, 12                        ; (8c) the SCT twin's slots: variant + 4
 .first:
     mov     ecx, 3                          ; zstd, brotli, zlib: a tie keeps the earlier
 .candidate:

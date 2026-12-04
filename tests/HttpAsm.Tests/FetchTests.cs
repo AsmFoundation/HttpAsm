@@ -837,16 +837,18 @@ public sealed unsafe class FetchTests
     }
 
     /// <summary>A port nobody listens on fails with the connect's error (-ECONNREFUSED), the address and port tried
-    /// in the result.</summary>
+    /// in the result. The port is held for the test's length by a socket bound to it that never listens - the kernel
+    /// refuses a connect there, and no test running beside this one can take the port in between (a port merely freed
+    /// was once taken by a parallel test's server, whose reset made the error ECONNRESET: the coverage gate's run of
+    /// 2026-12-04).</summary>
     [Fact]
     public void ReportsTheConnectsError()
     {
         Platform.RequireLinuxX64();
-        int port;
-        using (var gone = new FetchResponder(_ => FetchResponder.Reply.Silence))
-        {
-            port = gone.Port;
-        }
+        using var held = new System.Net.Sockets.Socket(System.Net.Sockets.AddressFamily.InterNetwork, System.Net.Sockets.SocketType.Stream,
+            System.Net.Sockets.ProtocolType.Tcp);
+        held.Bind(new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, 0));
+        int port = ((System.Net.IPEndPoint)held.LocalEndPoint!).Port;
 
         Fetched f = Get($"http://127.0.0.1:{port}/", Local());
         Assert.Equal(Econnrefused, f.Code);

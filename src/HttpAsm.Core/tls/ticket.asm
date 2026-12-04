@@ -501,6 +501,16 @@ ha_tls_tickets_send:
     cmp     byte [rbx + httpasm_tls13_connection.verified], 0
     je      .authenticated
     or      byte [rsp + TT_STATE + httpasm_tls13_ticket_state.flags], HTTPASM_TLS_TICKET_VERIFIED
+    ; (8b) and whether it judged that chain's SCTs compliant - in this handshake (TS_CT_COMPLIANT),
+    ; or behind the ticket it resumed (its flags' CT): a configuration with ct_logs resumes only so
+    test    byte [rbx + httpasm_tls13_connection.staple], TS_CT_COMPLIANT
+    jnz     .ct_compliant
+    cmp     byte [rbx + httpasm_tls13_connection.verified], 2
+    jne     .authenticated
+    test    byte [rbx + httpasm_tls13_connection.resumed_flags], HTTPASM_TLS_TICKET_CT
+    jz      .authenticated
+.ct_compliant:
+    or      byte [rsp + TT_STATE + httpasm_tls13_ticket_state.flags], HTTPASM_TLS_TICKET_CT
 .authenticated:
     ; ---- ticket_age_add, fresh for each ticket (4.7.1), drawn first
     lea     rdi, [rsp + TT_STATE + httpasm_tls13_ticket_state.age_add]

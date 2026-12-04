@@ -206,6 +206,7 @@ public sealed unsafe class CtTests
     /// retired log's SCTs would then all count), while 0 and that last second itself are taken.
     /// </summary>
     [Fact]
+    [Requirement("RFC6962-2.1.4-p1")]
     public void InitializesTheLogs()
     {
         Platform.RequireLinuxX64();
@@ -319,6 +320,7 @@ public sealed unsafe class CtTests
     /// the log does not sign with (ECDSA claimed for the RSA log), an algorithm no log uses (SHA-384).
     /// </summary>
     [Fact]
+    [Requirement("RFC6962-3.3-p4")]
     public void RebuildsEachEntry()
     {
         Platform.RequireLinuxX64();
@@ -570,6 +572,7 @@ public sealed unsafe class CtTests
     /// second inside, valid; at its end, outside).
     /// </summary>
     [Fact]
+    [Requirement("RFC6962-5.2-p2")]
     public void JudgesTheLogsStateAndInterval()
     {
         Platform.RequireLinuxX64();

@@ -550,6 +550,13 @@ httpasm_tls13_client_init:
     je      .fresh
     test    byte [rbp + CS_FLAGS], HTTPASM_TLS_TICKET_VERIFIED
     jz      .done
+    ; (8b) and with CT logs, only one whose server's SCTs the engine judged compliant: a resumption
+    ; sends no chain to judge, so the session's verdict is all there is (httpasm_tls13_peer_ct's 2)
+    cmp     qword [r12 + httpasm_tls13_client_config.ct_logs], 0
+    je      .ct_session
+    test    byte [rbp + CS_FLAGS], HTTPASM_TLS_TICKET_CT
+    jz      .done
+.ct_session:
     lea     rsi, [rbp + CS_IDENTITY]
     lea     rdi, [rsp + CI_REFERENCE + VS_HASH]
     mov     ecx, 32
@@ -579,6 +586,12 @@ httpasm_tls13_client_init:
     jz      .staples_unasked
     mov     byte [rbx + httpasm_tls13_connection.staple], TS_ASKED
 .staples_unasked:
+    ; (8b) and for its SCTs (signed_certificate_timestamp: RFC 6962 3.3.1) when we judge them -
+    ; TS_CT_ASKED for the connection's life: its CertificateEntries may then carry a list
+    cmp     qword [r12 + httpasm_tls13_client_config.ct_logs], 0
+    je      .scts_unasked
+    or      byte [rbx + httpasm_tls13_connection.staple], TS_CT_ASKED
+.scts_unasked:
     ; the server_name (4f), kept for the hellos (a second repeats it) and the caller, with its hash
     mov     rsi, [rsp + CI_OPTIONS]
     test    rsi, rsi
@@ -1054,6 +1067,11 @@ ha_tls_client_hello:
     jz      .no_status_room
     add     r13, TE_STATUS_OFFER_LENGTH
 .no_status_room:
+    ; 8b: signed_certificate_timestamp when we judge the server's SCTs
+    test    byte [rbx + httpasm_tls13_connection.staple], TS_CT_ASKED
+    jz      .no_sct_room
+    add     r13, TE_SCT_OFFER_LENGTH
+.no_sct_room:
     ; 4g: compress_certificate (ha_tls_compress_offer) when we take a compressed Certificate: its
     ; header, the list's length octet, two octets an algorithm (no POPCNT: the baseline tier has none)
     mov     eax, [r12 + httpasm_tls13_client_config.compression]
@@ -1345,11 +1363,20 @@ ha_tls_client_hello:
     ; zero-length list) and no request_extensions (no nonce: a stapled response is fetched before
     ; our hello, so it could carry none of ours - RFC 9919 5's client ignores one it did not ask for)
     test    byte [rbx + httpasm_tls13_connection.staple], TS_ASKED
-    jz      .post_auth
+    jz      .sct_offer
     mov     dword [rdi], 0x05000500         ; 00 05 00 05: status_request, 5 octets of data
     mov     dword [rdi + 4], 0x00000001     ; 01 00 00 00: ocsp, responder_id_list<0>, request_
     mov     byte [rdi + 8], 0               ; 00             extensions<0>
     add     rdi, TE_STATUS_OFFER_LENGTH
+.sct_offer:
+    ; signed_certificate_timestamp (RFC 6962 3.3.1; 8b) when we judge the server's SCTs: the
+    ; extension's type with empty data - its 3.3.1 "SHOULD send a ClientHello extension with the
+    ; appropriate type and empty extension_data" (a second hello after a retry repeats it, as
+    ; every hello of ours: a resumption's too, 3.3.1's SHOULD)
+    test    byte [rbx + httpasm_tls13_connection.staple], TS_CT_ASKED
+    jz      .post_auth
+    mov     dword [rdi], 0x00001200         ; 00 12 00 00
+    add     rdi, TE_SCT_OFFER_LENGTH
 .post_auth:
     ; post_handshake_auth (4.3.6), empty, when we answer post-handshake requests
     test    dword [rbx + httpasm_tls13_connection.flags], TF_POST_AUTH
@@ -2878,9 +2905,11 @@ ha_tls_client_message:
 ; .choose_staple: (7c, RFC 9846 4.5.1.1-3) for the CertificateRequest at CL_BLOCK: our stapled twin
 ; when the request carries status_request (xc_status: empty) and our configuration made one (our
 ; chain's responses given at init) - TS_OWN set; otherwise TS_OWN clear (the client "opts to send":
-; never unasked). Each request chooses anew. A leaf: clobbers rax.
+; never unasked). (8c) Likewise our SCT twin: TS_CT_OWN when the request carries
+; signed_certificate_timestamp (xc_sct: empty) and our configuration has an SCT list - RFC 6962
+; 3.3.1's rule, only to a peer that asked. Each request chooses anew. A leaf: clobbers rax.
 .choose_staple:
-    and     byte [rbx + httpasm_tls13_connection.staple], ~TS_OWN
+    and     byte [rbx + httpasm_tls13_connection.staple], ~(TS_OWN | TS_CT_OWN)
     bt      qword [rbp + CL_BLOCK_PRESENT], HTTPASM_TLS_EXT_STATUS_REQUEST
     jnc     .staple_done
     mov     rax, [rbx + httpasm_tls13_connection.config]
@@ -2888,20 +2917,31 @@ ha_tls_client_message:
     je      .staple_done                    ; asked, and nothing of ours to staple
     or      byte [rbx + httpasm_tls13_connection.staple], TS_OWN
 .staple_done:
+    bt      qword [rbp + CL_BLOCK_PRESENT], HTTPASM_TLS_EXT_SCT
+    jnc     .sct_done
+    mov     rax, [rbx + httpasm_tls13_connection.config]
+    cmp     qword [rax + httpasm_tls13_client_config.scts], 0
+    je      .sct_done                       ; asked, and no list of ours
+    or      byte [rbx + httpasm_tls13_connection.staple], TS_CT_OWN
+.sct_done:
     ret
 
-; .own_variant: (4f3, 7c) rbx = the connection -> rax = our Certificate message's offset from the
-; configuration's .certificate and rdx = its octets - variant TF_OWN_DC + 2 TS_OWN
-; (ha_tls_config_variant: the plain message, the credential's, or their stapled twins; each flag
-; set only for what init made) - and rdi = the configuration. A leaf (a tail call into the
-; helper): clobbers rax, rcx, rdx, rdi, r8, r9.
+; .own_variant: (4f3, 7c, 8c) rbx = the connection -> rax = our Certificate message's offset from
+; the configuration's .certificate and rdx = its octets - variant TF_OWN_DC + 2 TS_OWN + 4
+; TS_CT_OWN (ha_tls_config_variant: the plain message, the credential's, their stapled twins, and
+; the SCT twins of the four; each flag set only for what init made) - and rdi = the
+; configuration. A leaf (a tail call into the helper): clobbers rax, rcx, rdx, rdi, r8, r9.
 .own_variant:
     xor     eax, eax
     test    dword [rbx + httpasm_tls13_connection.flags], TF_OWN_DC
     setnz   al
     test    byte [rbx + httpasm_tls13_connection.staple], TS_OWN
-    jz      .own_variant_known
+    jz      .own_variant_sct
     add     eax, 2
+.own_variant_sct:
+    test    byte [rbx + httpasm_tls13_connection.staple], TS_CT_OWN
+    jz      .own_variant_known
+    add     eax, 4
 .own_variant_known:
     mov     rdi, [rbx + httpasm_tls13_connection.config]
     jmp     ha_tls_config_variant           ; (its ret returns to our caller)
@@ -3012,7 +3052,7 @@ ha_tls_client_message:
     ; the configuration's message: header, its empty context's octet, then its certificate_list
     ; (from octet 5); ours carries the request's context instead - (4f3) with TF_OWN_DC the
     ; second message, our leaf's entry carrying our credential; (7c) with TS_OWN their stapled
-    ; twin (.own_variant)
+    ; twin; (8c) with TS_CT_OWN its SCT twin (.own_variant)
     call    .own_variant                    ; -> rdx = its octets
     mov     rcx, rdx
 .own_length:
@@ -3244,7 +3284,8 @@ ha_tls_client_message:
 ;   connection's, or the session it resumed carried), and 4f's server_name and protocol hashes
 ;   and the server's record_size_limit, and 6f's validation (HTTPASM_TLS_TICKET_VERIFIED in the
 ;   flags when the engine validated the server's chain - here or behind the session resumed -
-;   and the reference identity's hash) - then the ticket, into out[0..capacity),
+;   and the reference identity's hash; 8b: HTTPASM_TLS_TICKET_CT beside it when the engine judged
+;   that chain's SCTs compliant, likewise) - then the ticket, into out[0..capacity),
 ;   for httpasm_tls13_client_init to resume with. Returns its octets; 0 when there is no such
 ;   ticket (index past the count, no TICKET event since the last call, a server connection); or
 ;   minus the octets it needs when capacity is too small (nothing written). The session holds the
@@ -3277,6 +3318,16 @@ httpasm_tls13_session_save:
     cmp     byte [rdi + httpasm_tls13_connection.verified], 0
     je      .flags_set
     or      al, HTTPASM_TLS_TICKET_VERIFIED ; (6f) the engine validated the server's chain
+    ; (8b) and judged its SCTs compliant - here (TS_CT_COMPLIANT), or behind the session resumed
+    ; (verified 2, its flags' CT): a configuration with ct_logs resumes only so
+    test    byte [rdi + httpasm_tls13_connection.staple], TS_CT_COMPLIANT
+    jnz     .ct_compliant
+    cmp     byte [rdi + httpasm_tls13_connection.verified], 2
+    jne     .flags_set
+    test    byte [rdi + httpasm_tls13_connection.resumed_flags], HTTPASM_TLS_TICKET_CT
+    jz      .flags_set
+.ct_compliant:
+    or      al, HTTPASM_TLS_TICKET_CT
 .flags_set:
     mov     [rdx + CS_FLAGS], al
     movzx   eax, word [rdi + httpasm_tls13_connection.suite]

@@ -1798,6 +1798,9 @@ HTTPASM_TLS_STATUS_REQUEST      equ 2048    ; ask the peer for its certificates'
                                             ; CertificateRequests carry it empty; the responses the
                                             ; peer staples in its CertificateEntries are judged in
                                             ; the validation (the trust store required), CRLs or none
+HTTPASM_TLS_CT_SOFT             equ 4096    ; (8b) a peer's chain whose SCTs do not comply is
+                                            ; recorded (httpasm_tls13_peer_ct), not refused; needs
+                                            ; ct_logs
 
 ; OCSP stapling (M3 step 7c)
 HTTPASM_TLS_STAPLE_MAX          equ 65527   ; a stapled OCSPResponse's octets at most: its
@@ -1915,6 +1918,9 @@ HTTPASM_TLS_TICKET_CLIENT_AUTH  equ 2       ; the client authenticated: .client_
 HTTPASM_TLS_TICKET_VERIFIED     equ 4       ; (6f) the engine validated the peer's chain: a server's
                                             ; ticket, the client's (with CLIENT_AUTH); a client's
                                             ; session (its CS_FLAGS), the server's for CS_IDENTITY
+HTTPASM_TLS_TICKET_CT           equ 8       ; (8b) the engine judged the peer's SCTs compliant behind
+                                            ; it (with VERIFIED): a configuration with ct_logs
+                                            ; resumes only so
 HTTPASM_TLS_IDENTITY_MAX        equ 1024    ; a ticket_store identity's octets at most
 HTTPASM_TLS_TICKET_LIFETIME_DEFAULT equ 7200    ; seconds (OpenSSL's): 0 in the configuration
 HTTPASM_TLS_TICKET_LIFETIME_MAX equ 604800  ; seven days (4.7.1: no ticket lives longer)
@@ -1937,16 +1943,16 @@ HTTPASM_TLS_COMPRESS_ZLIB       equ 1 << 1  ; zlib (1): RFC 1950
 HTTPASM_TLS_COMPRESS_BROTLI     equ 1 << 2  ; brotli (2): RFC 7932
 HTTPASM_TLS_COMPRESS_ZSTD       equ 1 << 3  ; zstd (3): RFC 8878
 HTTPASM_TLS_COMPRESS_ALL        equ HTTPASM_TLS_COMPRESS_ZLIB | HTTPASM_TLS_COMPRESS_BROTLI | HTTPASM_TLS_COMPRESS_ZSTD
-HTTPASM_TLS_COMPRESSED_MESSAGES equ 12      ; four variants (the Certificate message, the
-                                            ; credential's - 4f3 -, and each stapled - 7c) x three
-                                            ; algorithms
+HTTPASM_TLS_COMPRESSED_MESSAGES equ 24      ; eight variants (the Certificate message, the
+                                            ; credential's - 4f3 -, each stapled - 7c - and each of
+                                            ; the four with our SCTs - 8c) x three algorithms
 HTTPASM_TLS_COMPRESSED_HEAD     equ 12      ; a CompressedCertificate's octets before the
                                             ; compressed data: the message's header (4),
                                             ; algorithm (2), uncompressed_length (3), the data's
                                             ; uint24 length (3)
 
 ; httpasm_tls13_server_config: a server's settings, shared by its connections and read-only while
-; they run (464 octets, struct size id 31). The caller fills the "in" fields and calls
+; they run (552 octets, struct size id 31). The caller fills the "in" fields and calls
 ; httpasm_tls13_server_config_init, which fills the rest.
 struc httpasm_tls13_server_config
     .key:               resq 1      ; in: the private key (httpasm_private_key_load), kept by pointer
@@ -2020,11 +2026,10 @@ struc httpasm_tls13_server_config
                                     ; buffer after the Certificate message(s); the others follow it
                                     ; in .compressed_lengths' order; 0: none made
     .compressed_lengths: resd HTTPASM_TLS_COMPRESSED_MESSAGES   ; out: each message's octets, header
-                                    ; included, [variant * 3 + algorithm - 1] (variant 0: the
-                                    ; Certificate message's; 1: the credential's, 4f3; 2 and 3:
-                                    ; their stapled twins, 7c); 0: not made (the algorithm not
-                                    ; enabled, no such variant, or not smaller than the message
-                                    ; it compresses)
+                                    ; included, [variant * 3 + algorithm - 1] (a variant's bits:
+                                    ; 1 the credential's, 4f3; 2 stapled, 7c; 4 with our SCTs,
+                                    ; 8c); 0: not made (the algorithm not enabled, no such
+                                    ; variant, or not smaller than the message it compresses)
     .stapled:           resq 1      ; (7c) out: the octets the stapled variants add to their
                                     ; twins - each entry's status_request (8 octets of header,
                                     ; type and length, and its response) -, 0: none made (no
@@ -2060,10 +2065,18 @@ struc httpasm_tls13_server_config
     .verify_context:    resq 1      ; in: its first argument
     .verify_room:       resq 1      ; in: the octets its work room needs for chain_max certificates
                                     ; (0: httpasm_chain_work's), HTTPASM_TLS_VERIFY_ROOM_MAX at most
+    ; (8b) Certificate Transparency: the peer's chain's SCTs judged once its path is valid
+    .ct_logs:           resq 1      ; in: const httpasm_ct_log *: the logs, or 0 (needs the trust store)
+    .ct_log_count:      resq 1      ; in: their count (0 with 0)
+    .ct_policy:         resq 1      ; in: const httpasm_ct_policy *, or 0: its defaults
+    ; (8c) our own SCTs, sent in our leaf's CertificateEntry to a peer that asks
+    .scts:              resq 1      ; in: a SignedCertificateTimestampList's TLS encoding, or 0 -
+                                    ; copied into the SCT twins at init (variants 4 to 7)
+    .scts_length:       resq 1      ; in: its octets (3 to 65,537; 0 with 0)
 endstruc
 
 ; httpasm_tls13_client_config: a client's settings, shared by its connections and read-only while
-; they run (464 octets, struct size id 34). Every field up to .memory sits where the server
+; they run (552 octets, struct size id 34). Every field up to .memory sits where the server
 ; configuration's does and means the same for a client (the engine's shared routines read
 ; either: the random source, the key, the lists, max_message, the Certificate message, the sizes;
 ; tls/config.asm asserts the offsets), and so do the clock, the key log, the protocols and
@@ -2135,6 +2148,11 @@ struc httpasm_tls13_client_config
     .verify:            resq 1      ; (7d3) in: as the server configuration's
     .verify_context:    resq 1      ; in: its first argument
     .verify_room:       resq 1      ; in: as the server configuration's
+    .ct_logs:           resq 1      ; (8b) in: the logs a server's chain's SCTs are judged against
+    .ct_log_count:      resq 1      ; in: their count
+    .ct_policy:         resq 1      ; in: the policy, or 0
+    .scts:              resq 1      ; (8c) in: our SCTs, sent when a CertificateRequest asks
+    .scts_length:       resq 1      ; in: their octets
 endstruc
 
 ; httpasm_tls13_client_options: what one client connection offers beyond its configuration (80

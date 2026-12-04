@@ -317,6 +317,8 @@ extern httpasm_tls13_negotiated      ; int (connection, *suite, *group, *scheme)
 extern httpasm_tls13_peer_certificates ; int (connection, *list, *length): entries, -1 before the client's Certificate
 extern httpasm_tls13_peer_verified   ; int (connection, httpasm_chain_result *): 0 not validated,
                                      ;   1 validated here (its result), 2 resumed from a validated handshake (6f)
+extern httpasm_tls13_peer_ct         ; int (connection, httpasm_ct_result *): 0 not judged, 1 judged
+                                     ;   here (its result), 2 resumed, judged compliant behind it (8b)
 extern httpasm_tls13_wipe            ; void (connection)
 extern httpasm_token_length         ; size_t (const uint8_t *p, size_t n)
 extern httpasm_field_value_scan     ; size_t (const uint8_t *p, size_t n)

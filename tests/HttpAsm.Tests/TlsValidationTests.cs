@@ -377,7 +377,7 @@ public sealed unsafe class TlsValidationTests
     /// takes (httpasm_path_options' four and M3 6g's STRICT: DEPTH, 32, asks a field no
     /// configuration has, and 64 is no flag); policies that are not OBJECT IDENTIFIERs, a pointer
     /// without octets, octets without a pointer; and any of those fields without a store.
-    /// Accepted, the memory grows by the room exactly - 360 + 32 n + httpasm_chain_work(n)
+    /// Accepted, the memory grows by the room exactly - 464 + 32 n + httpasm_chain_work(n)
     /// rounded to 64, for n the bound (16 by default, 1, 64) - every flag it takes together is
     /// taken, and a server with _POST alone takes a store.
     /// </summary>
@@ -1199,9 +1199,10 @@ public sealed unsafe class TlsValidationTests
 
     /// <summary>The validation room's octets for a bound (tls/verify.asm's ha_tls_verify_room).</summary>
     /// <param name="n">The bound.</param>
-    /// <returns>360 + 32 n + httpasm_chain_work(n), rounded up to 64: the certificates' pointers and lengths and
-    /// (M3 7c) the stapled responses', 16 octets each an entry.</returns>
-    private static ulong Room(int n) => (360 + (32 * (ulong)n) + Native.ChainWork((nuint)n) + 63) & ~63ul;
+    /// <returns>464 + 32 n + httpasm_chain_work(n), rounded up to 64: the head (the reference, its hash, the chain's
+    /// result and - M3 8b - the CT judgment's result and the leaf entry's SCT list), the certificates' pointers and
+    /// lengths and (M3 7c) the stapled responses', 16 octets each an entry.</returns>
+    private static ulong Room(int n) => (464 + (32 * (ulong)n) + Native.ChainWork((nuint)n) + 63) & ~63ul;
 }
 
 /// <summary>

@@ -57,7 +57,10 @@
  * no row for it. Nor have the validated cases for a build before 7c: its configurations end 40
  * octets sooner (7c grew compressed_lengths in place and added ocsp and ocsp_lengths), so it reads
  * the trust store's field where this file's layout keeps zeros, and its client validates nothing -
- * the once-checked verdict leaves that row out - and its init refuses the stapled case's flag.
+ * the once-checked verdict leaves that row out - and its init refuses the stapled case's flag. So
+ * for a build before M3 step 8b, whose compressed_lengths are twelve, not twenty-four: the fields
+ * after them sit 48 octets sooner there (the trust store's among them), and a validated case is the
+ * current tree's alone; the cases that set none of those fields compare across the change.
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>

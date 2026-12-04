@@ -309,7 +309,9 @@ public sealed unsafe class TlsMessageTests
     /// the end, the list cut inside the first entry's uint24 length, inside its cert_data, inside
     /// its extensions' length and inside its extensions, and an entry with a cert_data of no
     /// octets are each decode_error; an entry carrying signed_certificate_timestamp (a
-    /// Certificate's) reads, one carrying key_share (no Certificate's) is illegal_parameter.
+    /// Certificate's) reads, one carrying key_share (no Certificate's) is illegal_parameter. (M3
+    /// 8b) An entry's SCT list is held to its shape: empty, half an SCT's length after one, or an
+    /// SCT running past the list - each decode_error, the last two at the guard page's edge.
     /// </summary>
     [Fact]
     public void JudgesTheCertificateEntryItIsPointedAt()
@@ -340,9 +342,17 @@ public sealed unsafe class TlsMessageTests
             Assert.True(Entry(list[..cut], 0) == -50, $"cut at {cut}");
         }
 
-        byte[] sct = [.. list[..extensionsAt], 0, 4, 0, 18, 0, 0];
+        // (8b) signed_certificate_timestamp: an entry's list - one SCT of one octet (its insides CT's to judge) - reads;
+        // an empty list does not (SignedCertificateTimestampList<1..2^16-1>)
+        byte[] sct = [.. list[..extensionsAt], 0, 9, 0, 18, 0, 5, 0, 3, 0, 1, 0xAA];
         Assert.Equal(sct.Length, Entry(sct, 0));
         Assert.Equal(-50, Entry(sct[..^1], 0));                              // inside the extensions
+        Assert.Equal(-50, Entry([.. list[..extensionsAt], 0, 4, 0, 18, 0, 0], 0));
+        // the list's last octets against the guard page: half an SCT's length after one, and an SCT whose length runs past
+        // the list - decode_error, nothing read past the extension (a reader that took the half length, or stepped past the
+        // list, would read the guard page and fault)
+        Assert.Equal(-50, Entry([.. list[..extensionsAt], 0, 10, 0, 18, 0, 6, 0, 4, 0, 1, 0xAA, 0], 0));
+        Assert.Equal(-50, Entry([.. list[..extensionsAt], 0, 9, 0, 18, 0, 5, 0, 3, 0, 5, 0xAA], 0));
         Assert.Equal(-47, Entry([.. list[..extensionsAt], 0, 4, 0, 51, 0, 0], 0));
         Assert.Equal(-50, Entry([0, 0, 0, 0, 0], 0));                        // cert_data<1..2^24-1>
     }

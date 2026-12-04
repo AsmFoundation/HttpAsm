@@ -5577,7 +5577,97 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
         chain that does not comply ends the handshake certificate_unknown.
       - **8c, the server**: a configuration's SignedCertificateTimestampList sent in the end
         entity's CertificateEntry to a client that offered the extension (RFC 6962 3.3.1: only to
-        those), spliced into the variant the handshake sends rather than made as more variants.
+        those), as SCT twins of the variants init makes (the plan said spliced into the variant
+        sent: a CompressedCertificate is made at init and cannot be spliced, and Chrome offers
+        both).
+        - **In the engines** (8b and 8c, done 2026-12-04): both configurations (552 octets, CF_SAME's
+          layout) take ct_logs, ct_log_count and ct_policy - the logs (each httpasm_ct_log_init's) and
+          the policy a peer's chain's SCTs are judged by, a trust store needed beside them - and scts,
+          scts_length - our own list; HTTPASM_TLS_CT_SOFT records a chain that does not comply instead
+          of refusing it; httpasm_tls13_peer_ct reports the verdict (0 none, 1 judged here, 2 resumed
+          from a session or ticket judged compliant). A client with logs offers signed_certificate_timestamp,
+          empty, in every ClientHello (a retry's, a resumption's, ECH's inner and outer); a server with
+          logs asks in its CertificateRequests, the handshake's and a post-handshake one's (RFC 9846's
+          table puts the extension in CR). An entry may carry a list only when asked
+          (unsupported_extension), on any entry, the leaf's alone read; its shape is TLS's (xc_sct:
+          a 2-octet length the data's rest, one SerializedSCT at least, each of one octet at least and
+          within it - decode_error), the SCTs inside CT's. Once the path is valid and its staple
+          satisfactory, tls/verify.asm judges the end entity's SCTs from RFC 6962 3.3's three sources -
+          the certificate's own list, the entry's, and the single response about it in its staple
+          (asn1/ct.asm's ha_ct_staple_list: the first that names the certificate's serial and its
+          issuer key's hash under the single's own algorithm and carries a list) - by httpasm_ct_check
+          at the validation's time, the result kept in the validation room (VS_CT; the room's head
+          464 octets now) for peer_ct; a chain that does not comply ends the handshake
+          certificate_unknown. A server's SCT twins - each variant made (the plain message, the
+          credential's, their stapled twins) again with the list's extension last in the leaf's
+          entry, variants 4 to 7 of ha_tls_config_variant, compressed in each algorithm (24 slots) -
+          go to a hello that offered the extension, chosen per hello as the staple is; a client's go
+          to a request that asked. Sessions and tickets carry HTTPASM_TLS_TICKET_CT beside VERIFIED
+          when the engine judged the peer's SCTs compliant (here, or behind the one resumed): a
+          configuration with logs offers or takes only such.
+          - **Decisions**: twins, not a splice (above); the issuer's key for a precertificate's SCTs
+            is the path's - the received certificate after the end entity in its order, or the
+            anchor's for a path of one - and a configuration's own search's answer is taken only where
+            the engine can vouch for it (the order inside the work room with an index among the
+            received certificates, the anchor one of the store's on its boundary): otherwise no key,
+            and the embedded SCTs answer SIGNATURE - the judgment fails closed (a search that fetched
+            the issuer gives no key: the footgun is documented); a ClientHello's and a request's
+            extension is the ask alone (3.3.1 SHOULDs it empty: any data taken), an entry's held to
+            the list's shape; a session or ticket records compliance alone, not the verdict's
+            detail, so under CT_SOFT one whose SCTs did not comply resumes under no configuration
+            with logs (its next handshake is full, and judged again); peer_ct's 2 means "compliant
+            behind it". RFC 9162's TLS carriage (transparency_info, TransItemLists of version 2) is
+            not built: no client, server or log deployed speaks it (6962's extension carries v1 SCTs,
+            which every log issues); step 10's gate defers its rows with that reason.
+          - **Found by the new tests, before anything shipped**: the SCT twins went unwritten when a
+            configuration had no staples (the chain builder jumped from the stapled twins' place
+            straight to compression, so the server sent the buffer's old octets: unexpected_message);
+            a server whose only CertificateRequest extension beyond signature_algorithms was the SCT
+            ask sent the request without it; output_min left the SCT twin out of the flight's
+            octets; a resumed connection answered peer_ct 2 though no compliant verdict stood behind
+            it (TICKET_CT added); a post-handshake decline left the last verdict standing (cleared now,
+            as peer_verified's).
+          - **Proof**: TlsCtTests (40: each source and all three at once, each way a chain fails,
+            softly and not; the asks; what a server sends per hello and after a retry; what a client
+            reads - the leaf's list alone, the list's shapes; the eight variants' octets, compressed
+            and taken, and an init into exactly the room it measured; init's refusals and bounds -
+            65,531 octets of list alone, less beside a staple or a credential, a twin past a uint24;
+            a client's SCTs, its staple's, post-handshake answers; resumption both ways; the
+            issuer's key from the anchor; every answer of a search the engine cannot vouch for, an
+            earlier answer's entry among them; the staple's list of the end entity alone, and of a
+            staple that reads alone), TlsCtInteropTests (14: OpenSSL 3.0.13 and 3.5.9's s_client -ct
+            validating our SCTs from each source - and naming a forged one invalid, an unknown log's
+            unknown - our client judging s_server's -serverinfo and -status_file SCTs, s_client
+            taking our request's ask), the rules tables' rows; the natives - registers (a client's
+            handshake judging an RSA log's and a P-256 log's SCTs, each receive under kept_call, and
+            peer_ct), stack (that handshake, 14,864 octets deep); the fuzzers - tls_post's
+            validating server now judging softly (every AUTHENTICATED's peer_ct, the template's
+            verdict, the same at every tier), tls_messages' entries reaching xc_sct (5,634,522
+            inputs of tls_post and 131,913,219 of tls_messages, no finding; the corpora merged after
+            it - tls_post's to 521 inputs, 226 new and 203 replaced, its features 5,057 to 5,308;
+            tls_messages' to 185, 18 new and 11 replaced, 801 to 822); mutation testing (77: the
+            judgment's every branch and bound, the asks, the twins and their builder's checks, the
+            sessions and tickets, the compressed twins; the first round's 8 survivors with new tests -
+            an index past this answer's list over an earlier answer's entry still in the arrays,
+            an order straddling the room's end, fake anchors at the store's top and one slot below
+            its anchors, two one-octet over-reads of an entry's list at a guard page, the
+            credential's octets in the list's bound, the compressed room measured exactly against a
+            guard page - all 77 caught); the coverage gate (8,289 of 8,331 blocks and 20,796 of
+            21,232 edges, each of the 478 unrun markers listed - ct.asm 104 of 104 blocks and 276 of
+            280 edges, verify.asm 63 of 63 and 185 of 192; its first run found nine reachable
+            branches no test reached (six tests reach them now) and two races (a freed port a
+            parallel test took, now held by a bound socket; a line written to an s_client that had
+            ended), its second the one stale entry the new staple search made (ha_ocsp_digest's fall
+            past SHA-512, now reached by an MD5 CertID)); the full suite (3,813 tests at v1, v2 and
+            v3 on epoll and at v3 on io_uring, all passing).
+          - **Benchmarks**: `bench.sh ab 75039a6a` (8a; three processes): the handshakes - X25519
+            and X25519MLKEM768 over ECDSA P-256, X25519 over RSA-2048, a resumption, X25519 over the
+            ECDSA chain as received - no different at the best tier or at v1 in any process (0.994x
+            to 1.003x): a configuration without logs or SCTs costs what it cost. The validated rows
+            are this tree's alone (a build before 8b keeps the fields after compressed_lengths 48
+            octets sooner, so its state is refused): the chain validated in 466 us and validated and
+            stapled in 521 us median at best, 3.56x and 4.74x OpenSSL 3.0.13's; what the judgment
+            itself costs is 8a's rivals/ct_check rows.
    9. **TLS 1.2.** Server and client on the same engine (RFC 5246 with 7627's extended master
       secret required, 8422's ECDHE - X25519, X448, P-256, P-384, P-521 - and AEAD suites alone:
       5288, 5289, 7905; 5746's renegotiation_info and no renegotiation; 9325's recommendations,

@@ -236,6 +236,7 @@ ha_tls_check_extensions:
     XC_CHECK HTTPASM_TLS_EXT_COMPRESS_CERTIFICATE, xc_compression
     XC_CHECK HTTPASM_TLS_EXT_RECORD_SIZE_LIMIT, xc_record_size_limit
     XC_CHECK HTTPASM_TLS_EXT_DELEGATED_CREDENTIAL, xc_delegated
+    XC_CHECK HTTPASM_TLS_EXT_SCT, xc_sct                    ; (8b)
     XC_CHECK HTTPASM_TLS_EXT_PRE_SHARED_KEY, xc_pre_shared_key
     XC_CHECK HTTPASM_TLS_EXT_EARLY_DATA, xc_early_data
     XC_CHECK HTTPASM_TLS_EXT_SUPPORTED_VERSIONS, xc_versions
@@ -314,6 +315,41 @@ xc_empty:
     test    rdx, rdx
     jnz     xc_decode
     jmp     xc_good
+
+; xc_sct (8b: RFC 6962 3.3.1, in TLS 1.3 RFC 9846 4.5.1.1): a ClientHello's and a
+; CertificateRequest's signed_certificate_timestamp - the ask, its presence alone: 3.3.1 says a
+; client SHOULD send it with empty data, not MUST, and nothing in it is read, so any data is taken
+; as it came; a CertificateEntry's - a SignedCertificateTimestampList: its 2-octet length the
+; data's rest, one SerializedSCT at least, each one octet at least and within it (decode_error
+; otherwise: 3.3's <1..2^16-1> bounds). The SCTs inside are the validation's to read and judge
+; (httpasm_ct_check: an SCT it does not read is recorded MALFORMED there - the list's framing is
+; TLS's, an SCT's insides CT's).
+align 16
+xc_sct:
+    cmp     ebp, HTTPASM_TLS_IN_CT
+    jne     xc_good                         ; (an ask: its presence alone)
+    cmp     rdx, 3
+    jb      xc_decode                       ; (no length, or no item after it)
+    XC_U16  ecx, rsi
+    add     rsi, 2
+    sub     rdx, 2
+    cmp     rcx, rdx
+    jne     xc_decode                       ; the list's length: the data's rest exactly
+.item:
+    test    rdx, rdx
+    jz      xc_good
+    cmp     rdx, 2
+    jb      xc_decode                       ; half an item's length
+    XC_U16  ecx, rsi
+    test    ecx, ecx
+    jz      xc_decode                       ; SerializedSCT<1..2^16-1>
+    add     rsi, 2
+    sub     rdx, 2
+    cmp     rcx, rdx
+    ja      xc_decode                       ; past the list
+    add     rsi, rcx
+    sub     rdx, rcx
+    jmp     .item
 
 ; xc_status (7c: RFC 6066 8, in TLS 1.3 RFC 9846 4.5.1.1): a ClientHello's CertificateStatusRequest
 ; - status_type, then for ocsp (1) an OCSPStatusRequest: responder_id_list<0..2^16-1> of

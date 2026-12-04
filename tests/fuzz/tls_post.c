@@ -19,7 +19,9 @@
  * staples are judged with its chain, every certificate hard: the template's good, a fuzzed one's
  * syntax reaching tls/extensions.asm's checks and its octets the stapled path's judgment); both
  * with a key log; a counter as the random source, a fixed clock) handshake in memory once per CPU
- * tier and suite, and both
+ * tier and suite - (8b) suite 0's server also judging a validated answer's SCTs, softly (HTTPASM_TLS_CT_SOFT: the
+ * model's outcomes stand), against one log, its requests carrying signed_certificate_timestamp, and the client holding
+ * an SCT list naming that log (a signature no key made), which its answers carry when asked - and both
  * connections, their memories and the counter are saved: each input starts from that state,
  * restored by copy (a handshake per input would take nearly all the time). The key log hands the
  * harness each side's application traffic secret (both sides log it; setup checks they agree and
@@ -69,6 +71,9 @@
  *     receiver must hold: a receiver that moves its read key anywhere but a KeyUpdate at a
  *     record's end fails this), nor internal_error (the memory holds what a connection queues) -
  *     a peer's alert may name either;
+ *   - (8b) every AUTHENTICATED's peer_ct: 1 exactly when suite 0 validated the answer's chain (its SCTs judged), 0
+ *     for a declined answer (the last verdict cleared, as peer_verified's) and at the other suites; the template's
+ *     answer at suite 0 its one SCT judged SIGNATURE (NO_SCTS); the same verdict at every tier;
  *   - the templates whole (mode 2): a client takes both tickets and the data, a server that asked
  *     reports AUTHENTICATED.
  * And for every input, at every CPU tier:
@@ -216,10 +221,25 @@ static httpasm_tls13_server_config server_configs[SUITES];
    sent the fuzz certificate itself, an end entity trusted as itself) */
 static httpasm_trust_store store;
 static uint8_t store_room[16384];
+/* (8b) suite 0's CT log - a P-256 key's SubjectPublicKeyInfo (tests/native/transparency_tls.h's tt_log_p256: the
+   private key is no one's here) - and the client's SCT list: one v1 SCT naming that log (its id the key's SHA-256, made
+   at setup), stamped a day before the clock, no extensions, ECDSA P-256 under SHA-256, a 70-octet DER signature no key
+   made: the engine finds the log and judges the signature (SIGNATURE) when the template's answer carries the list, and
+   an input rewriting the template reaches its octets */
+static const uint8_t ct_log_key[91] = {
+    0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
+    0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04, 0x1f, 0x80, 0x6a, 0xae, 0x8f,
+    0x6e, 0x44, 0x18, 0x4f, 0x73, 0x31, 0xc1, 0x85, 0x02, 0x59, 0xfd, 0x2d, 0xcd, 0xac, 0x73, 0xb3,
+    0x7f, 0x94, 0x5f, 0x74, 0xc2, 0x4e, 0xca, 0xb9, 0x77, 0x84, 0x3c, 0xa6, 0xc4, 0x7b, 0x60, 0x28,
+    0xde, 0x77, 0x89, 0x96, 0x5c, 0xd8, 0x99, 0xa6, 0x58, 0xed, 0x9f, 0x7d, 0x91, 0x18, 0x9d, 0xe9,
+    0x64, 0x39, 0xf2, 0x1d, 0x4f, 0x38, 0x19, 0xa9, 0xcf, 0x03, 0x60,
+};
+static httpasm_ct_log ct_log;
+static uint8_t ct_list[2 + 2 + 117];
 static httpasm_tls13_client_config client_config;
-/* the Certificate messages (the client's: [leaf, CA] and (7c) its stapled twin, within 2,048
-   octets - setup's init would refuse a buffer short of them) */
-static uint8_t server_messages[SUITES][1024], client_message[2048];
+/* the Certificate messages (the client's: [leaf, CA], (7c) its stapled twin and (8c) the SCT twins of both, within
+   8,192 octets - setup's init would refuse a buffer short of them) */
+static uint8_t server_messages[SUITES][1024], client_message[8192];
 /* the live connections, [suite][role]: each input restores one; a connection's own address stays
  * the one its handshake ran at (its memory's pointers too) */
 static httpasm_tls13_connection conns[SUITES][2] __attribute__((aligned(64)));
@@ -518,6 +538,31 @@ static void setup(void)
     static const size_t staple_lengths[2] = { sizeof staple_der, 0 };
     client_config.ocsp = staples;
     client_config.ocsp_lengths = staple_lengths;
+    /* (8b) the client's SCT list (above), sent in its leaf's entry to a request that asks (8c: the SCT twins) */
+    uint8_t *sct = ct_list;
+    sct[0] = 0, sct[1] = 2 + 117;               /* the list's octets: one item */
+    sct[2] = 0, sct[3] = 117;                   /* the SerializedSCT's */
+    sct[4] = 0;                                 /* v1 */
+    httpasm_sha256(ct_log_key, sizeof ct_log_key, sct + 5);     /* the log's id */
+    uint64_t stamp = 1798761600000ull - 86400000ull;            /* a day before fuzz_clock */
+    for (int i = 0; i < 8; i++)
+        sct[37 + i] = (uint8_t)(stamp >> (56 - 8 * i));
+    sct[45] = 0, sct[46] = 0;                   /* no extensions */
+    sct[47] = 4, sct[48] = 3;                   /* ecdsa with sha256 */
+    sct[49] = 0, sct[50] = 70;                  /* the signature: SEQUENCE { INTEGER, INTEGER } of 32 octets each */
+    sct[51] = 0x30, sct[52] = 0x44, sct[53] = 0x02, sct[54] = 0x20;
+    memset(sct + 55, 0x11, 32);
+    sct[87] = 0x02, sct[88] = 0x20;
+    memset(sct + 89, 0x22, 32);
+    client_config.scts = ct_list;
+    client_config.scts_length = sizeof ct_list;
+    memset(&ct_log, 0, sizeof ct_log);
+    ct_log.key = ct_log_key;
+    ct_log.key_length = sizeof ct_log_key;
+    ct_log.operator_id = 1;
+    ct_log.state = HTTPASM_CT_LOG_USABLE;
+    if (httpasm_ct_log_init(&ct_log) != 0)
+        abort();
     if (httpasm_tls13_client_config_init(&client_config, client_chain, client_lengths, 2, client_message, sizeof client_message) != 0)
         abort();
     /* (6f) suite 0's server validates (its fuzzed chains reach tls/verify.asm); the others hand
@@ -533,8 +578,11 @@ static void setup(void)
         config->time = fuzz_clock;
         /* (7c) suite 0's validating server asks for the client's staple and judges it (hard, every
            certificate: the template's good staple makes its answer VERIFIED) */
-        config->flags = HTTPASM_TLS_CLIENT_AUTH_POST | (s == 0 ? HTTPASM_TLS_STATUS_REQUEST : 0);
+        config->flags = HTTPASM_TLS_CLIENT_AUTH_POST | (s == 0 ? HTTPASM_TLS_STATUS_REQUEST | HTTPASM_TLS_CT_SOFT : 0);
         config->trust = s == 0 ? &store : NULL;
+        /* (8b) and judges a validated answer's SCTs, softly, against the one log */
+        config->ct_logs = s == 0 ? &ct_log : NULL;
+        config->ct_log_count = s == 0 ? 1 : 0;
         config->groups[0] = HTTPASM_TLS_GROUP_X25519;
         config->group_count = 1;
         config->suites[0] = suite_codes[s];
@@ -705,6 +753,8 @@ static size_t calls[FUZZ_TIERS];
 static uint8_t output[FUZZ_TIERS][OUTPUT_MAX];
 static size_t output_n[FUZZ_TIERS];
 static uint64_t trips[FUZZ_TIERS];      /* the round trips' sessions and answers, hashed */
+static int ct_answers[FUZZ_TIERS];      /* (8b) the last AUTHENTICATED's peer_ct, -1 for none */
+static httpasm_ct_result ct_results[FUZZ_TIERS];    /* and its result */
 
 /* take: the receiver's queued output appended to the tier's and taken off the connection.
  *   t  the tier; c  the receiver. */
@@ -930,6 +980,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t n)
         calls[t] = 0;
         output_n[t] = 0;
         trips[t] = 0xcbf29ce484222325u;
+        ct_answers[t] = -1;
+        memset(&ct_results[t], 0, sizeof ct_results[t]);
         if (asked)
             FUZZ_CHECK(httpasm_tls13_request_certificate(c) == 0, "request_certificate");
         if (close_first)
@@ -1045,6 +1097,12 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t n)
                         FUZZ_CHECK(judged == 0 || (s == 0 && count > 0), "validated without a store (suite %d) or a chain (%d)", s, count);
                         authenticated = 1;
                         verified = judged == 1;
+                        /* (8b) the SCTs judged exactly when suite 0 validated a chain (softly: the verdict recorded,
+                           the event's flags the path's); a declined answer clears the last verdict, as
+                           peer_verified's */
+                        ct_answers[t] = httpasm_tls13_peer_ct(c, &ct_results[t]);
+                        FUZZ_CHECK(ct_answers[t] == (judged == 1 && s == 0 ? 1 : 0), "AUTHENTICATED: peer_ct %d, peer_verified %d, suite %d",
+                                   ct_answers[t], judged, s);
                         break;
                     }
                     default:
@@ -1058,6 +1116,12 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t n)
                     else
                         FUZZ_CHECK(authenticated && (s != 0 || verified), "the template's answer: AUTHENTICATED %d, validated %d",
                                    authenticated, verified);
+                    /* (8b) suite 0: the answer's one SCT judged - its log found, its signature no key made */
+                    if (role != ROLE_CLIENT && s == 0)
+                        FUZZ_CHECK(ct_answers[t] == 1 && ct_results[t].count == 1 && ct_results[t].source[0] == HTTPASM_SCT_TLS
+                                       && ct_results[t].why[0] == HTTPASM_SCT_SIGNATURE && ct_results[t].verdict == HTTPASM_CT_NO_SCTS,
+                                   "the template's SCT: answer %d, count %u, why %u, verdict %u", ct_answers[t], ct_results[t].count,
+                                   ct_results[t].why[0], ct_results[t].verdict);
                 }
                 at += (size_t)r;
                 next++;
@@ -1082,6 +1146,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t n)
                        "tier %zu answered otherwise", t);
             FUZZ_CHECK(output_n[t] == output_n[0] && memcmp(output[t], output[0], output_n[0]) == 0, "tier %zu sent other octets", t);
             FUZZ_CHECK(trips[t] == trips[0], "tier %zu's round trips differ", t);
+            FUZZ_CHECK(ct_answers[t] == ct_answers[0] && memcmp(&ct_results[t], &ct_results[0], sizeof ct_results[0]) == 0,
+                       "tier %zu's CT verdict differs", t);
         }
     }
     httpasm_cpu_limit(HTTPASM_CPU_ALL);

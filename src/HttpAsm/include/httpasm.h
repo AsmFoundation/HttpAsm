@@ -4175,6 +4175,11 @@ int httpasm_tls13_key_update_read(const uint8_t *body, size_t length);
                                              * staples its leaf's response alone, so without CRLs
                                              * for the CAs set HTTPASM_REVOCATION_END_ENTITY, or
                                              * every handshake ends certificate_unknown */
+#define HTTPASM_TLS_CT_SOFT            4096 /* both configurations' flags (M3 step 8b): a peer's
+                                             * chain whose SCTs do not comply with ct_policy is
+                                             * recorded (httpasm_tls13_peer_ct), not refused - the
+                                             * handshake goes on: a deployment measuring CT before
+                                             * it enforces it. Needs ct_logs (init's -1) */
 
 /* Delegated credentials (RFC 9345; 4f3): a short-lived key a certificate's owner delegates TLS
  * authentication to - a front end serving with a key that expires within days, the certificate's
@@ -4313,9 +4318,10 @@ int64_t httpasm_tls_ech_config_make(uint8_t *out, size_t capacity,
 #define HTTPASM_TLS_COMPRESS_BROTLI  (1u << 2)  /* brotli (2): RFC 7932 */
 #define HTTPASM_TLS_COMPRESS_ZSTD    (1u << 3)  /* zstd (3): RFC 8878 */
 #define HTTPASM_TLS_COMPRESS_ALL     (HTTPASM_TLS_COMPRESS_ZLIB | HTTPASM_TLS_COMPRESS_BROTLI | HTTPASM_TLS_COMPRESS_ZSTD)
-#define HTTPASM_TLS_COMPRESSED_MESSAGES 12      /* compressed_lengths' entries: 4 variants x 3 (the
-                                                   Certificate message, the credential's, and each
-                                                   stapled: 7c) */
+#define HTTPASM_TLS_COMPRESSED_MESSAGES 24      /* compressed_lengths' entries: 8 variants x 3 (the
+                                                   Certificate message, the credential's, each
+                                                   stapled - 7c - and each of the four with our
+                                                   SCTs: 8c) */
 #define HTTPASM_TLS_COMPRESSED_HEAD  12         /* a CompressedCertificate's octets before its data */
 
 /* The random source the engine draws from: fills out[0..length) and returns 0, or nonzero when
@@ -4366,6 +4372,11 @@ int httpasm_tls13_ticket_keys_add(httpasm_tls13_ticket_keys *keys, const uint8_t
                                              * the issuing configuration's trust store (with
                                              * CLIENT_AUTH): a configuration with a store resumes
                                              * a ticket with a certificate behind it only so */
+#define HTTPASM_TLS_TICKET_CT          8    /* (8b) the engine judged that chain's SCTs compliant
+                                             * under the issuing configuration's ct_logs (with
+                                             * VERIFIED; carried through resumptions): a
+                                             * configuration with ct_logs resumes a ticket with a
+                                             * certificate behind it only so */
 #define HTTPASM_TLS_IDENTITY_MAX       1024 /* a ticket_store's identity, octets at most */
 #define HTTPASM_TLS_TICKETS_MAX        8    /* tickets after one handshake, at most */
 #define HTTPASM_TLS_SESSION_HEADER     218  /* a client's session: these octets, then its ticket
@@ -4529,7 +4540,7 @@ typedef struct httpasm_tls_delegation {
 int64_t httpasm_tls_delegated_credential_make(uint8_t *out, size_t capacity,
                                               const httpasm_tls_delegation *delegation);
 
-/* A server's settings (464 octets), shared by its connections and read-only while they run. The
+/* A server's settings (552 octets), shared by its connections and read-only while they run. The
  * caller sets the "in" fields, then httpasm_tls13_server_config_init sets the rest. Resumption
  * (4e): with ticket_keys (or a ticket store) and a clock, tickets go out after every handshake
  * of a client that offered psk_dhe_ke, and the PSKs they carry are taken back (psk_dhe_ke only:
@@ -4615,11 +4626,11 @@ typedef struct httpasm_tls13_server_config {
                                            others follow it in compressed_lengths' order; NULL:
                                            none made */
     uint32_t compressed_lengths[HTTPASM_TLS_COMPRESSED_MESSAGES];   /* out: each message's
-                                           octets, [variant * 3 + algorithm - 1] (variant 0 the
-                                           Certificate message's, 1 the credential's, 2 and 3
-                                           their stapled twins: 7c); 0: not made (not enabled,
-                                           no credential or response, or not smaller than the
-                                           message it compresses) */
+                                           octets, [variant * 3 + algorithm - 1] (a variant's bits:
+                                           1 the credential's, 4f3; 2 stapled, 7c; 4 with our SCTs,
+                                           8c - 0 the plain Certificate message's); 0: not made
+                                           (not enabled, no credential, response or SCT list, or
+                                           not smaller than the message it compresses) */
     uint64_t stapled;                   /* out (7c): the octets the stapled variants add to
                                            their twins (each response's status_request: 8 +
                                            its octets), 0: none made - the stapled messages
@@ -4635,8 +4646,8 @@ typedef struct httpasm_tls13_server_config {
                                            HTTPASM_TLS_CHAIN_DEFAULT): a longer list ends the
                                            handshake, certificate_unknown. A connection's memory
                                            grows with it: init's memory counts the validation's
-                                           room, 360 + 32 chain_max + httpasm_chain_work(chain_max)
-                                           octets rounded up to 64 (101,632 at the default) */
+                                           room, 464 + 32 chain_max + httpasm_chain_work(chain_max)
+                                           octets rounded up to 64 (101,888 at the default) */
     uint32_t verify_flags;              /* in: the validation's HTTPASM_PATH_EXPLICIT_POLICY,
                                            _INHIBIT_MAPPING, _INHIBIT_ANY_POLICY,
                                            _ANCHOR_AS_GIVEN and (6g) _STRICT
@@ -4683,9 +4694,38 @@ typedef struct httpasm_tls13_server_config {
                                            verification's: httpasm_online_work(chain_max)); the
                                            connection's memory counts the larger. At most
                                            HTTPASM_TLS_VERIFY_ROOM_MAX (init's -1); 0 without verify */
+    /* (8b) Certificate Transparency: a client's chain's SCTs judged once its path is valid ("The
+       engines' validation" below) */
+    const httpasm_ct_log *ct_logs;      /* in: the logs a client's chain's SCTs are judged against
+                                           (each initialized by httpasm_ct_log_init), or NULL: CT
+                                           is not judged. Needs the trust store (init's -1
+                                           otherwise); our CertificateRequests then carry
+                                           signed_certificate_timestamp, empty (RFC 9846 4.3.2
+                                           allows it there). Read-only while connections run;
+                                           they must outlive them (a log's oid, by pointer, too) */
+    size_t ct_log_count;                /* in: their count (0 with NULL; a count without logs:
+                                           init's -1) */
+    const httpasm_ct_policy *ct_policy; /* in: the policy httpasm_ct_check applies, or NULL: its
+                                           defaults (Chrome's and Apple's numbers); its reserved
+                                           field zero (init's -1). Kept by pointer */
+    /* (8c) our own SCTs, sent in our leaf's CertificateEntry to a client whose ClientHello offers
+       signed_certificate_timestamp (RFC 6962 3.3.1: only to those) */
+    const uint8_t *scts;                /* in: a SignedCertificateTimestampList (RFC 6962 3.3's
+                                           TLS encoding: a 2-octet length, then each
+                                           SerializedSCT with its own), or NULL: none sent. Its
+                                           shape must hold - the list's length its octets', every
+                                           item one octet at least (init's -2) -; the SCTs
+                                           themselves are the logs' word, a client's to judge.
+                                           init copies the list into the messages (the SCT twins:
+                                           ha_tls_config_variant's 4 to 7), nothing kept by
+                                           pointer. Footgun: an SCT does not expire, but a log
+                                           does - a client counts a retired log's SCTs only when
+                                           stamped before its retirement: a server refreshes its
+                                           list with a new configuration */
+    size_t scts_length;                 /* in: its octets (3 to 65,537; 0 with NULL) */
 } httpasm_tls13_server_config;
 
-/* A client's settings (464 octets), shared by its connections and read-only while they run;
+/* A client's settings (552 octets), shared by its connections and read-only while they run;
  * the server configuration's layout for every field both have. The caller sets the "in" fields,
  * then httpasm_tls13_client_config_init sets the rest. What a client offers: TLS 1.3 alone (TLS
  * 1.2 is M3's), the suites and groups in this order, key shares for the first share_count
@@ -4766,8 +4806,8 @@ typedef struct httpasm_tls13_client_config {
                                            HTTPASM_TLS_CHAIN_DEFAULT): a longer list ends the
                                            handshake, certificate_unknown. A connection's memory
                                            grows with it: init's memory counts the validation's
-                                           room, 360 + 32 chain_max + httpasm_chain_work(chain_max)
-                                           octets rounded up to 64 (101,632 at the default) */
+                                           room, 464 + 32 chain_max + httpasm_chain_work(chain_max)
+                                           octets rounded up to 64 (101,888 at the default) */
     uint32_t verify_flags;              /* in: as the server configuration's */
     const uint8_t *policies;            /* in: as the server configuration's */
     size_t policies_length;             /* in: its octets (0 with NULL) */
@@ -4783,6 +4823,18 @@ typedef struct httpasm_tls13_client_config {
     httpasm_chain_verify_fn verify;     /* in (7d3): as the server configuration's */
     void *verify_context;               /* in: its first argument */
     size_t verify_room;                 /* in: as the server configuration's */
+    const httpasm_ct_log *ct_logs;      /* in (8b): the logs a server's chain's SCTs are judged
+                                           against - the certificate's own, the TLS extension's (our
+                                           ClientHello offers signed_certificate_timestamp) and its
+                                           staple's - or NULL: CT is not judged; as the server
+                                           configuration's */
+    size_t ct_log_count;                /* in: their count */
+    const httpasm_ct_policy *ct_policy; /* in: as the server configuration's */
+    const uint8_t *scts;                /* in (8c): our SCTs, sent when a server's
+                                           CertificateRequest carries signed_certificate_timestamp,
+                                           as the server configuration's; NULL without a key and
+                                           chain (init's -1 otherwise) */
+    size_t scts_length;                 /* in: their octets */
 } httpasm_tls13_client_config;
 
 /* What one client connection offers beyond its configuration (80 octets; 4f, 6f),
@@ -4850,16 +4902,23 @@ typedef struct httpasm_tls13_connection {
  * authentication's flags or without a clock, chain_max past HTTPASM_CHAIN_MAX, a verify_flags
  * bit not one of httpasm_path_options' four, policies that are not OBJECT IDENTIFIERs (or a
  * length without them), or any of those fields set without a store, (7c) ocsp without
- * ocsp_lengths or the reverse, or HTTPASM_TLS_STATUS_REQUEST without a store; -2 for a
+ * ocsp_lengths or the reverse, or HTTPASM_TLS_STATUS_REQUEST without a store, (8b) ct_logs
+ * without ct_log_count or the reverse, a ct_policy whose reserved field is set, a ct_policy or
+ * HTTPASM_TLS_CT_SOFT without ct_logs, or ct_logs or _CT_SOFT without a store; -2 for a
  * certificate that does not parse or a leaf whose key is not
  * config->key's, or (7c) a staple init will not send: not a successful OCSPResponse, of no
  * octets or past HTTPASM_TLS_STAPLE_MAX, a length without its response, the leaf's beside a
  * delegated credential past its entry's 65,535 octets of extensions, or a stapled message past
- * 2^24 - 1 octets; -3 when buffer is too small (config->certificate_length then holds the octets
- * needed: with compression, the CompressedCertificate messages' room by their encoders' bounds -
- * more than they end up taking, so call once with a NULL buffer and 0 capacity to learn it; with
- * staples (7c), the stapled twins - the plain message, and the credential's, again with each
- * response's status_request - and their compressed messages too).
+ * 2^24 - 1 octets, or (8c) an SCT list init will not send: a length without its list, under 3
+ * or past 65,537 octets, a list length other than the octets after it, a SerializedSCT empty or
+ * past the list, the leaf's extensions past 65,535 octets with it (beside the credential's and
+ * the leaf's staple, where there are those: 65,531 octets of list at most alone), or an SCT twin
+ * past 2^24 - 1 octets; -3 when buffer is too small (config->certificate_length then holds the
+ * octets needed: with compression, the CompressedCertificate messages' room by their encoders'
+ * bounds - more than they end up taking, so call once with a NULL buffer and 0 capacity to learn
+ * it; with staples (7c), the stapled twins - the plain message, and the credential's, again with
+ * each response's status_request - with an SCT list (8c), the SCT twins of each message made -
+ * again with the list in the leaf's entry - and their compressed messages too).
  * With compression (4g) init runs the encoders: about 88 KiB of stack. */
 int httpasm_tls13_server_config_init(httpasm_tls13_server_config *config,
                                      const uint8_t *const *chain, const size_t *lengths,
@@ -4896,12 +4955,13 @@ int httpasm_tls13_server_init(httpasm_tls13_connection *c, const httpasm_tls13_s
  * verify_flags bit not one of httpasm_path_options' four, policies that are not OBJECT
  * IDENTIFIERs (or a length without them), or any of those fields set without a store, (7c)
  * staples without a key and chain, ocsp without ocsp_lengths or the reverse, or
- * HTTPASM_TLS_STATUS_REQUEST without a store; -2 for a certificate that does not parse or a leaf
- * whose key is not config->key's, or (7c) a staple init will not send (as the server
- * configuration's); -3 when buffer is too small (config->certificate_length then holds the
- * octets needed, with compression and a key the compressed messages' room too, with staples the
- * stapled twins'). With compression and a key (4g) init runs the encoders: about 88 KiB of
- * stack. */
+ * HTTPASM_TLS_STATUS_REQUEST without a store, (8b) CT's fields apart as the server
+ * configuration's, or (8c) scts or scts_length without a key and chain; -2 for a certificate
+ * that does not parse or a leaf whose key is not config->key's, or (7c) a staple or (8c) an SCT
+ * list init will not send (as the server configuration's); -3 when buffer is too small
+ * (config->certificate_length then holds the octets needed, with compression and a key the
+ * compressed messages' room too, with staples the stapled twins', with an SCT list the SCT
+ * twins'). With compression and a key (4g) init runs the encoders: about 88 KiB of stack. */
 int httpasm_tls13_client_config_init(httpasm_tls13_client_config *config,
                                      const uint8_t *const *chain, const size_t *lengths,
                                      size_t count, uint8_t *buffer, size_t capacity);
@@ -4953,7 +5013,8 @@ int httpasm_tls13_client_config_init(httpasm_tls13_client_config *config,
  * days past the full handshake that authenticated the server - a chain of resumptions does not
  * stretch it - no clock to judge it by, no configured suite of its hash, got under another
  * server_name, or - 6f, with a trust store - one whose handshake the engine did not validate, or
- * validated for another reference identity: nothing written; start without it); -1 when the random source failed, or (4f5)
+ * validated for another reference identity, or - 8b, with ct_logs - whose server's SCTs it did not
+ * judge compliant: nothing written; start without it); -1 when the random source failed, or (4f5)
  * when the chosen config's public key is one HPKE's Encap refuses (an X25519 or X448 key making
  * the all-zero shared secret, a NIST curve point off its curve: RFC 9180 7.1.4 - the config reads,
  * its key's value is found out only by sealing; no hello goes that could not hide its name), or
@@ -5140,7 +5201,27 @@ int httpasm_tls13_peer_certificates(const httpasm_tls13_connection *c, const uin
  *                            itself: an anchor is trusted as given, its revocation the store's)
  *                            leaves its staple unjudged, whatever it says; a CA's staple that
  *                            fails is certificate_unknown's, not this alert's
+ *   certificate_unknown      (8b) a valid path's end entity whose SCTs do not comply with the
+ *                            CT policy (RFC 6962 3: "TLS clients MUST reject certificates that do
+ *                            not have a valid SCT"; not under HTTPASM_TLS_CT_SOFT)
  *   internal_error           the clock not readable then
+ * (8b) Certificate Transparency: with ct_logs, once the path is valid (and its staple
+ * satisfactory) the engine judges the end entity's SCTs from RFC 6962 3.3's three sources - the
+ * certificate's own extension, the signed_certificate_timestamp extension of its CertificateEntry
+ * (a client's ClientHello offers it, a server's CertificateRequests carry it empty: an entry may
+ * carry one only when asked, unsupported_extension otherwise; the leaf's alone is read) and the
+ * single response about it in the OCSP response stapled with it (its SCT list extension, found
+ * by the certificate's serial and its issuer key's hash; the SCTs are the logs' word, which
+ * httpasm_ct_check verifies, whatever the response's own standing) - by httpasm_ct_check against
+ * ct_logs and ct_policy at the clock's
+ * time, the precertificate's issuer key the path's (the certificate that issued the end entity,
+ * received or the anchor). A chain that does not comply ends the handshake certificate_unknown
+ * (above), unless HTTPASM_TLS_CT_SOFT; either way httpasm_tls13_peer_ct gives the verdict and
+ * each SCT's. Resumption carries a compliant verdict over (HTTPASM_TLS_TICKET_CT): a client with
+ * ct_logs offers only a session whose server's SCTs the engine judged compliant (init's -2
+ * otherwise), a server with ct_logs takes a ticket with a client certificate behind it only so.
+ * Footgun: under HTTPASM_TLS_CT_SOFT a session or ticket whose SCTs did not comply resumes under
+ * no configuration with ct_logs - its next handshake is full, and judged anew.
  * A peer that stapled nothing when asked (RFC 6066 8 lets a server send none) is judged by the
  * CRLs alone. Footgun: must-staple (RFC 7633's TLS Feature extension) is not read - a client that
  * wants every server's status known sets HTTPASM_REVOCATION_END_ENTITY without _SOFT (a staple
@@ -5157,8 +5238,8 @@ int httpasm_tls13_peer_certificates(const httpasm_tls13_connection *c, const uin
  * AUTHENTICATED's, after a post-handshake exchange - carry HTTPASM_TLS_EVENT_VERIFIED when the
  * peer's chain was validated.
  * The room: a connection validates in its own memory - with a store, the configuration's memory
- * grows by 360 + 32 chain_max + httpasm_chain_work(chain_max) octets rounded up to 64 (101,632
- * at HTTPASM_TLS_CHAIN_DEFAULT; 146,176 at HTTPASM_CHAIN_MAX) - verify_room in place of
+ * grows by 464 + 32 chain_max + httpasm_chain_work(chain_max) octets rounded up to 64 (101,888
+ * at HTTPASM_TLS_CHAIN_DEFAULT; 146,432 at HTTPASM_CHAIN_MAX) - verify_room in place of
  * httpasm_chain_work(chain_max) when that is larger: nothing is allocated, and no validation can
  * fail for want of memory. The time is the clock's, in seconds.
  * The search (7d3): a configuration's verify, when set, searches in httpasm_chain_verify's place -
@@ -5210,6 +5291,17 @@ int httpasm_tls13_peer_certificates(const httpasm_tls13_connection *c, const uin
  * engine validated - *result zeroed: no path was built here. */
 int httpasm_tls13_peer_verified(const httpasm_tls13_connection *c, httpasm_chain_result *result);
 
+/* (8b) The Certificate Transparency verdict on the peer's chain: 0 when none was made (no
+ * ct_logs, no validation yet, one that failed before the SCTs were judged, or - a server's - a
+ * post-handshake answer that declined); 1 when this connection's last validation judged them,
+ * *result (when result is not NULL) httpasm_ct_check's - compliant or not: without
+ * HTTPASM_TLS_CT_SOFT a chain that did not comply ended the handshake, so a connected one
+ * complied; 2 when the connection resumed a session (a client) or ticket (a server) whose SCTs the
+ * engine judged compliant (HTTPASM_TLS_TICKET_CT: a configuration with ct_logs resumes only such),
+ * *result zeroed: nothing was judged here, and a session keeps no verdict's detail. A leaf: no
+ * stack to speak of. */
+int httpasm_tls13_peer_ct(const httpasm_tls13_connection *c, httpasm_ct_result *result);
+
 /* The delegated credential the peer authenticated with (4f3, RFC 9345: its CertificateVerify was
  * made by the credential's key, which its leaf's key had signed, both checked): *dc = the
  * DelegatedCredential's octets, inside the chain httpasm_tls13_peer_certificates reports (dc may
@@ -5231,7 +5323,8 @@ uint32_t httpasm_tls13_compression(const httpasm_tls13_connection *c, uint32_t *
  * suite, the ticket's lifetime, age_add and 0-RTT allowance, when it came, its PSK, the server
  * leaf certificate's SHA-256, when the full handshake behind it authenticated the server, and -
  * 6f - whether the engine validated that server's chain and the hash of the reference identity it
- * held it to) then the ticket, into out[0..capacity), for httpasm_tls13_client_init
+ * held it to, and - 8b - whether it judged that chain's SCTs compliant, here or behind the session
+ * this connection resumed) then the ticket, into out[0..capacity), for httpasm_tls13_client_init
  * to resume with. Returns its octets; 0 when there is no such ticket (index past the count, no
  * TICKET event since the last call, a server connection); or minus the octets it needs when
  * capacity is too small (nothing written). Footgun: the session holds the PSK, a secret - keep it

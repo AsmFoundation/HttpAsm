@@ -38,6 +38,8 @@ extern httpasm_identity_ip
 extern httpasm_identity_host
 extern httpasm_ip_parse
 extern ha_tls_now                           ; tls/engine.asm
+extern httpasm_ct_check                     ; asn1/ct.asm (8b: the peer's SCTs judged)
+extern ha_ct_staple_list
 
 ; The validation's room: tls/engine.inc's VS_* layout (client_init and server_init carve it, the
 ; first canonicalizes the reference into its frame with that layout). Its invariants:
@@ -48,6 +50,11 @@ extern ha_tls_now                           ; tls/engine.asm
     times -(VS_RESULT < VS_HASH + 32) db 0
     times -(VS_CERTS < VS_RESULT + httpasm_chain_result_size) db 0
     times -(httpasm_chain_result_size != 64) db 0   ; (httpasm_tls13_peer_verified copies 8 qwords)
+    times -(VS_CT != VS_RESULT + httpasm_chain_result_size) db 0     ; (8b) the CT result next,
+    times -(VS_SCT != VS_CT + httpasm_ct_result_size) db 0           ; then the leaf entry's list,
+    times -(VS_SCT_LENGTH != VS_SCT + 8) db 0                        ; then the arrays
+    times -(VS_CERTS != VS_SCT_LENGTH + 8) db 0
+    times -((VS_CT % 8) + (VS_SCT % 8) != 0) db 0
     times -((VS_RESULT % 8) + (VS_CERTS % 8) != 0) db 0
 
 KIND_NAME       equ 1       ; VS_KIND: a DNS name
@@ -162,10 +169,12 @@ ha_tls_search_room:
 ;   anything but OBJECT IDENTIFIERs: ha_chain_policies), (7a) revocation flags other than
 ;   HTTPASM_REVOCATION_END_ENTITY and _SOFT, or beside neither a CRL store nor (7c)
 ;   HTTPASM_TLS_STATUS_REQUEST, reserved6 set, (7d3) a verify_context or verify_room without a
-;   verify, a verify_room past HTTPASM_TLS_VERIFY_ROOM_MAX - or, without a trust store, any of those
-;   fields set (crls and verify among them) or (7c) HTTPASM_TLS_STATUS_REQUEST: they would do
-;   nothing, and a caller who set them meant the engine to validate. Clobbers the caller-saved
-;   registers; rbx kept.
+;   verify, a verify_room past HTTPASM_TLS_VERIFY_ROOM_MAX, (8b) CT logs without their count or a
+;   count without logs, a CT policy whose reserved field is set (httpasm_ct_check would refuse
+;   every handshake's: internal_error), a policy or HTTPASM_TLS_CT_SOFT without logs - or, without
+;   a trust store, any of those fields set (crls, verify and ct_logs among them) or (7c)
+;   HTTPASM_TLS_STATUS_REQUEST or (8b) HTTPASM_TLS_CT_SOFT: they would do nothing, and a caller who
+;   set them meant the engine to validate. Clobbers the caller-saved registers; rbx kept.
 ; -----------------------------------------------------------------------------
 global ha_tls_config_verify:function hidden (ha_tls_config_verify.end - ha_tls_config_verify)
 align 16
@@ -186,15 +195,44 @@ ha_tls_config_verify:
     or      rax, [rbx + httpasm_tls13_server_config.verify]          ; (7d3)
     or      rax, [rbx + httpasm_tls13_server_config.verify_context]
     or      rax, [rbx + httpasm_tls13_server_config.verify_room]
+    or      rax, [rbx + httpasm_tls13_server_config.ct_logs]         ; (8b)
+    or      rax, [rbx + httpasm_tls13_server_config.ct_log_count]
+    or      rax, [rbx + httpasm_tls13_server_config.ct_policy]
     jnz     .refused
-    ; (7c) asking for the peer's staples needs the validation that judges them
-    test    dword [rbx + httpasm_tls13_server_config.flags], HTTPASM_TLS_STATUS_REQUEST
+    ; (7c) asking for the peer's staples needs the validation that judges them; (8b) so does
+    ; judging its SCTs softly
+    test    dword [rbx + httpasm_tls13_server_config.flags], HTTPASM_TLS_STATUS_REQUEST | HTTPASM_TLS_CT_SOFT
     jnz     .refused
     xor     eax, eax
     jmp     .out
 .store:
     cmp     qword [rbx + httpasm_tls13_server_config.time], 0
     je      .refused                        ; no clock to judge validity by
+    ; (8b) Certificate Transparency: the logs with their count, or neither (a count without logs
+    ; would read nothing; logs without a count judge none); the policy's reserved field zero; a
+    ; policy and HTTPASM_TLS_CT_SOFT only beside logs (alone they would govern nothing)
+    mov     rax, [rbx + httpasm_tls13_server_config.ct_logs]
+    mov     rcx, [rbx + httpasm_tls13_server_config.ct_log_count]
+    test    rax, rax
+    setnz   dl
+    test    rcx, rcx
+    setnz   cl
+    cmp     dl, cl
+    jne     .refused
+    test    rax, rax
+    jnz     .ct_policy
+    cmp     qword [rbx + httpasm_tls13_server_config.ct_policy], 0
+    jne     .refused
+    test    dword [rbx + httpasm_tls13_server_config.flags], HTTPASM_TLS_CT_SOFT
+    jnz     .refused
+    jmp     .ct_checked
+.ct_policy:
+    mov     rax, [rbx + httpasm_tls13_server_config.ct_policy]
+    test    rax, rax
+    jz      .ct_checked                     ; (NULL: httpasm_ct_check's defaults)
+    cmp     dword [rax + httpasm_ct_policy.reserved], 0
+    jne     .refused
+.ct_checked:
     ; (7a) revocation: its flags HTTPASM_REVOCATION_* alone, and only beside what they govern - a
     ; CRL store, or (7c) the peer's staples asked for (flags beside neither would judge nothing)
     mov     eax, [rbx + httpasm_tls13_server_config.revocation]
@@ -408,19 +446,28 @@ ha_tls_verify_init:
 ;   staple (TS_PEER_LEAF) must be the response whose word its status took (the path result's
 ;   ocsp: 0) - RFC 6066 8's "satisfactory" - or the handshake ends bad_certificate_status_response,
 ;   as it does for an end entity left undetermined with its staple.
+;   (8b) With the configuration's CT logs, once the path is valid and the staple satisfactory: the
+;   end entity's SCTs judged (httpasm_ct_check, the result in the room's VS_CT, TS_CT_JUDGED) -
+;   the certificate's own, its entry's signed_certificate_timestamp (the walk keeps the leaf's in
+;   VS_SCT) and its staple's single response's (ha_ct_staple_list) - against the logs and the
+;   policy at the validation's time, the precertificate's issuer key the path's; a chain that does
+;   not comply ends the handshake certificate_unknown, unless HTTPASM_TLS_CT_SOFT.
 ; Frame: the stack arguments of httpasm_chain_verify (work, work_size), httpasm_path_options,
 ;   (6g) the end entity read for its name - (7d3) or, a server's, read after a configuration's
 ;   search answered 0 - and (7a) the httpasm_revocation the options point at
 ;   when the configuration has a CRL store - (7c) or asks for staples (HTTPASM_TLS_STATUS_REQUEST)
 ;   - (each path's certificates judged by it: a revoked one is certificate_revoked, one of
-;   undetermined status certificate_unknown unless soft).
+;   undetermined status certificate_unknown unless soft), (8b) the path's issuer read for its key
+;   and the httpasm_ct_input of the CT judgment.
 ; -----------------------------------------------------------------------------
 VP_ARGS         equ 0                       ; [0] the work room, [8] its octets
 VP_OPTIONS      equ 16                      ; httpasm_path_options (48)
 VP_CERT         equ VP_OPTIONS + httpasm_path_options_size  ; (6g) httpasm_certificate
 VP_EXT          equ VP_CERT + ((httpasm_certificate_size + 15) & ~15)   ; its httpasm_x509_extensions
 VP_REVOCATION   equ VP_EXT + ((httpasm_x509_extensions_size + 15) & ~15) ; (7a) httpasm_revocation
-VP_FRAME        equ (VP_REVOCATION + httpasm_revocation_size + 15) & ~15 ; (5 pushes + it: aligned at the calls)
+VP_ISSUER       equ VP_REVOCATION + ((httpasm_revocation_size + 15) & ~15)  ; (8b) the path's issuer, read
+VP_CT           equ VP_ISSUER + ((httpasm_certificate_size + 15) & ~15)     ; (8b) httpasm_ct_input
+VP_FRAME        equ (VP_CT + httpasm_ct_input_size + 15) & ~15 ; (5 pushes + it: aligned at the calls)
     times -(VP_FRAME % 16 != 0) db 0
     times -(httpasm_revocation_size != 64) db 0     ; (its six reserved qwords zeroed: .options)
 
@@ -434,6 +481,7 @@ ha_tls_peer_validate:
     push    r15
     sub     rsp, VP_FRAME
     mov     byte [rbx + httpasm_tls13_connection.verified], 0
+    and     byte [rbx + httpasm_tls13_connection.staple], ~(TS_CT_JUDGED | TS_CT_COMPLIANT) ; (8b: anew)
     mov     r12, [rbx + httpasm_tls13_connection.config]
     xor     eax, eax
     cmp     qword [r12 + httpasm_tls13_server_config.trust], 0
@@ -469,6 +517,8 @@ ha_tls_peer_validate:
     lea     r11, [r10 + r8 * 8]             ; and their lengths
     xor     r15d, r15d                      ; the staples kept (the leaf's first, when it has one)
     xor     ecx, ecx
+    mov     [r13 + VS_SCT], rcx             ; (8b) the leaf entry's SCT list: none until one comes
+    mov     [r13 + VS_SCT_LENGTH], rcx
 .entry:
     movzx   eax, byte [rsi]
     shl     eax, 16
@@ -489,12 +539,23 @@ ha_tls_peer_validate:
     movzx   eax, word [rsi + 2]
     xchg    al, ah                          ; the extension's data octets
     cmp     word [rsi], 0x0500              ; status_request (5, big-endian)
-    jne     .extension_next
+    jne     .extension_sct
     lea     r8, [rsi + 8]                   ; its OCSPResponse
     mov     [r10 + r15 * 8], r8
     lea     r8, [rax - 4]                   ; its octets: the data less status_type and length
     mov     [r11 + r15 * 8], r8
     inc     r15d
+.extension_sct:
+    ; (8b) signed_certificate_timestamp (18, big-endian) in the leaf's entry: its list (xc_sct
+    ; checked its shape; ha_tls_peer_leaf that we asked) - the end entity's TLS source; another
+    ; entry's is not read (RFC 6962's SCTs are the end entity's)
+    cmp     word [rsi], 0x1200
+    jne     .extension_next
+    test    ecx, ecx
+    jnz     .extension_next
+    lea     r8, [rsi + 4]
+    mov     [r13 + VS_SCT], r8
+    mov     [r13 + VS_SCT_LENGTH], rax
 .extension_next:
     lea     rsi, [rsi + rax + 4]
     jmp     .extension
@@ -723,6 +784,142 @@ ha_tls_peer_validate:
     cmp     eax, -2
     jne     .unsatisfactory                 ; judged, and not by it
 .satisfied:
+    ; ---- (8b) Certificate Transparency: with the configuration's logs, the end entity's SCTs
+    ; judged now - its path valid, its staple satisfactory (RFC 6962 3: "TLS clients MUST reject
+    ; certificates that do not have a valid SCT for the end-entity certificate"; 3.3's three
+    ; sources, 3.3-p10's "all three mechanisms")
+    cmp     qword [r12 + httpasm_tls13_server_config.ct_logs], 0
+    je      .ct_done
+    ; the end entity read: a client's was, for its name (VP_CERT); a server's is now - the
+    ; staple's single response is found by its serial (httpasm_ct_check reads it again itself)
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_CLIENT
+    jnz     .ct_leaf_read
+    lea     rdi, [rsp + VP_CERT]
+    mov     rsi, [r13 + VS_CERTS]           ; certificates[0]
+    mov     eax, [r13 + VS_MAX]
+    mov     rdx, [r13 + VS_CERTS + rax * 8] ; lengths[0] (the lengths follow the VS_MAX pointers)
+    call    httpasm_certificate_read
+    test    eax, eax
+    jnz     .unread                         ; (never: the path holds it)
+.ct_leaf_read:
+    ; the issuer's key, for the precertificate's entry: the path's - the certificate after the end
+    ; entity in its order (a received one, read for its key), or the anchor when the path is the
+    ; end entity alone. Both are the search's answer: checked first, the order inside the work
+    ; room with an index among the received certificates, the anchor among the store's anchors -
+    ; a configuration's own search (7d3) fills them, and an issuer it fetched names an index past
+    ; the peer's list. Without a key the certificate's own SCTs answer SIGNATURE: the judgment
+    ; fails closed, never on a pointer it cannot vouch for
+    xor     eax, eax
+    mov     [rsp + VP_CT + httpasm_ct_input.issuer_key], rax
+    mov     [rsp + VP_CT + httpasm_ct_input.issuer_key_length], rax
+    mov     eax, [r13 + VS_RESULT + httpasm_chain_result.length]
+    cmp     eax, 1
+    jb      .ct_input                       ; (never on a valid path: one certificate at least)
+    je      .ct_anchor
+    mov     rcx, [r13 + VS_RESULT + httpasm_chain_result.order]
+    mov     rdx, rcx
+    sub     rdx, r15                        ; its offset in the work room
+    jb      .ct_input                       ; (below the room)
+    mov     rax, [rsp + VP_ARGS + 8]        ; the room's octets
+    sub     rax, 8
+    jb      .ct_input
+    cmp     rdx, rax
+    ja      .ct_input                       ; (no two indices before the room's end)
+    mov     eax, [rcx + 4]                  ; order[1]: the end entity's issuer
+    cmp     rax, r14
+    jae     .ct_input                       ; a certificate the search found, not the peer's
+    lea     rdi, [rsp + VP_ISSUER]
+    mov     rsi, [r13 + VS_CERTS + rax * 8]
+    mov     edx, [r13 + VS_MAX]
+    lea     rdx, [r13 + VS_CERTS + rdx * 8] ; the lengths
+    mov     rdx, [rdx + rax * 8]
+    call    httpasm_certificate_read
+    test    eax, eax
+    jnz     .ct_input                       ; (never: the path holds it)
+    lea     rcx, [rsp + VP_ISSUER]
+    jmp     .ct_issuer_key
+.ct_anchor:
+    ; the anchor: within the store's anchors - [top - count x their size, top), on a boundary
+    mov     rcx, [r13 + VS_RESULT + httpasm_chain_result.anchor]
+    mov     r8, [r12 + httpasm_tls13_server_config.trust]
+    mov     rax, [r8 + httpasm_trust_store.top]
+    sub     rax, rcx                        ; top - anchor
+    jbe     .ct_input                       ; (at or above the top)
+    mov     edx, [r8 + httpasm_trust_store.count]
+    imul    rdx, rdx, httpasm_trust_anchor_size
+    cmp     rax, rdx
+    ja      .ct_input                       ; (below the last anchor)
+    xor     edx, edx
+    mov     r9d, httpasm_trust_anchor_size
+    div     r9
+    test    rdx, rdx
+    jnz     .ct_input                       ; (inside an anchor, not at one)
+    add     rcx, httpasm_trust_anchor.certificate   ; its parts, read when it was added
+.ct_issuer_key:
+    mov     rax, [rcx + httpasm_certificate.spki]
+    mov     [rsp + VP_CT + httpasm_ct_input.issuer_key], rax
+    mov     rax, [rcx + httpasm_certificate.spki_length]
+    mov     [rsp + VP_CT + httpasm_ct_input.issuer_key_length], rax
+.ct_input:
+    ; the rest of the input: the end entity's DER, its entry's SCT list (the TLS extension: xc_sct
+    ; checked its shape), the validation's time; the staple's list below
+    mov     rax, [r13 + VS_CERTS]
+    mov     [rsp + VP_CT + httpasm_ct_input.certificate], rax
+    mov     eax, [r13 + VS_MAX]
+    mov     rax, [r13 + VS_CERTS + rax * 8]
+    mov     [rsp + VP_CT + httpasm_ct_input.certificate_length], rax
+    mov     rax, [r13 + VS_SCT]
+    mov     [rsp + VP_CT + httpasm_ct_input.tls], rax
+    mov     rax, [r13 + VS_SCT_LENGTH]
+    mov     [rsp + VP_CT + httpasm_ct_input.tls_length], rax
+    xor     eax, eax
+    mov     [rsp + VP_CT + httpasm_ct_input.ocsp], rax
+    mov     [rsp + VP_CT + httpasm_ct_input.ocsp_length], rax
+    mov     [rsp + VP_CT + httpasm_ct_input.reserved], rax
+    mov     rax, [rsp + VP_OPTIONS + httpasm_path_options.time]
+    mov     [rsp + VP_CT + httpasm_ct_input.time], rax
+    ; the staple's list: the leaf's entry's response (the staples' first), its single response
+    ; about the end entity (ha_ct_staple_list: by serial and the issuer key's hash - so a key is
+    ; needed); the SCTs in it are the logs' word, which httpasm_ct_check verifies
+    test    byte [rbx + httpasm_tls13_connection.staple], TS_PEER_LEAF
+    jz      .ct_check
+    cmp     qword [rsp + VP_CT + httpasm_ct_input.issuer_key], 0
+    je      .ct_check
+    mov     eax, [r13 + VS_MAX]
+    shl     rax, 3                          ; (one array's octets)
+    mov     rdi, [r13 + VS_CERTS + rax * 2] ; the staples' pointers: the leaf's the first
+    lea     rcx, [rax + rax * 2]
+    mov     rsi, [r13 + VS_CERTS + rcx]     ; their lengths
+    lea     rdx, [rsp + VP_CERT]            ; the end entity, read
+    mov     rcx, [rsp + VP_CT + httpasm_ct_input.issuer_key]
+    mov     r8, [rsp + VP_CT + httpasm_ct_input.issuer_key_length]
+    call    ha_ct_staple_list               ; -> rax, rdx: the list (0: none)
+    mov     [rsp + VP_CT + httpasm_ct_input.ocsp], rax
+    mov     [rsp + VP_CT + httpasm_ct_input.ocsp_length], rdx
+.ct_check:
+    ; httpasm_ct_check(result, input, logs, count, policy), the result kept in the room
+    ; (httpasm_tls13_peer_ct's): 0 compliant; -1 not - certificate_unknown, or recorded under
+    ; HTTPASM_TLS_CT_SOFT
+    lea     rdi, [r13 + VS_CT]
+    lea     rsi, [rsp + VP_CT]
+    mov     rdx, [r12 + httpasm_tls13_server_config.ct_logs]
+    mov     rcx, [r12 + httpasm_tls13_server_config.ct_log_count]
+    mov     r8, [r12 + httpasm_tls13_server_config.ct_policy]
+    call    httpasm_ct_check
+    cmp     eax, -2
+    je      .internal                       ; (never: the end entity reads, the time is the
+                                            ; clock's, the policy's reserved field init checked)
+    or      byte [rbx + httpasm_tls13_connection.staple], TS_CT_JUDGED
+    test    eax, eax
+    jnz     .ct_failed
+    or      byte [rbx + httpasm_tls13_connection.staple], TS_CT_COMPLIANT  ; (what a session or
+    jmp     .ct_done                                                    ; ticket records: TICKET_CT)
+.ct_failed:
+    test    dword [r12 + httpasm_tls13_server_config.flags], HTTPASM_TLS_CT_SOFT
+    jnz     .ct_done                        ; recorded: the handshake goes on
+    mov     eax, -HTTPASM_TLS_ALERT_CERTIFICATE_UNKNOWN
+    jmp     .out
+.ct_done:
     mov     byte [rbx + httpasm_tls13_connection.verified], 1
     xor     eax, eax
     jmp     .out
@@ -804,3 +1001,55 @@ httpasm_tls13_peer_verified:
 .done:
     ret
 .end:
+
+; -----------------------------------------------------------------------------
+; int httpasm_tls13_peer_ct(const httpasm_tls13_connection *c, httpasm_ct_result *result)
+;   (8b) The Certificate Transparency verdict on the peer's chain: 1 when the connection's last
+;   validation judged its SCTs (TS_CT_JUDGED - compliant or not: a handshake their failure ended
+;   answers 1 too, its result saying why), *result the room's VS_CT; 2 when the connection resumed
+;   (verified 2) a session or ticket whose SCTs the engine judged compliant (its flags'
+;   HTTPASM_TLS_TICKET_CT) with ct_logs in its configuration - nothing judged here: *result
+;   zeroed; else 0, *result zeroed. result may be NULL. A leaf: clobbers rax, rcx, rdx.
+; -----------------------------------------------------------------------------
+global httpasm_tls13_peer_ct:function (httpasm_tls13_peer_ct.end - httpasm_tls13_peer_ct)
+align 16
+httpasm_tls13_peer_ct:
+    xor     eax, eax
+    xor     edx, edx                        ; (zeros, unless there is a result to copy)
+    test    byte [rdi + httpasm_tls13_connection.staple], TS_CT_JUDGED
+    jnz     .judged                         ; (set only in a validation: the room exists)
+    cmp     byte [rdi + httpasm_tls13_connection.verified], 2
+    jne     .zeros
+    test    byte [rdi + httpasm_tls13_connection.resumed_flags], HTTPASM_TLS_TICKET_CT
+    jz      .zeros                          ; (resumed, its SCTs never judged compliant)
+    mov     rcx, [rdi + httpasm_tls13_connection.config]
+    cmp     qword [rcx + httpasm_tls13_server_config.ct_logs], 0
+    je      .zeros
+    mov     eax, 2                          ; resumed: judged compliant behind it
+    jmp     .zeros
+.judged:
+    mov     eax, 1
+    test    rsi, rsi
+    jz      .done
+    mov     rcx, [rdi + httpasm_tls13_connection.verify]
+    add     rcx, VS_CT
+%assign k 0
+%rep 11                                     ; (httpasm_ct_result_size / 8: a literal, since the
+                                            ; coverage build preprocesses alone; asserted below)
+    mov     rdx, [rcx + k]
+    mov     [rsi + k], rdx
+%assign k k + 8
+%endrep
+    ret
+.zeros:
+    test    rsi, rsi
+    jz      .done
+%assign k 0
+%rep 11
+    mov     [rsi + k], rdx
+%assign k k + 8
+%endrep
+.done:
+    ret
+.end:
+    times -(httpasm_ct_result_size != 88) db 0      ; (eleven qwords)

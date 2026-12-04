@@ -403,9 +403,25 @@ internal sealed unsafe class TlsClientHarness : IDisposable
         return (answer, result);
     }
 
+    /// <summary>httpasm_tls13_peer_ct (M3 8b): the CT verdict on the server's chain, the result filled with 0xA5 first so
+    /// an octet the call left unwritten shows.</summary>
+    /// <returns>Its answer (0 not judged, 1 judged here, 2 resumed from a session whose SCTs were judged compliant) and
+    /// the result.</returns>
+    public (int Answer, CtResult Result) Ct()
+    {
+        CtResult result;
+        new Span<byte>(&result, sizeof(CtResult)).Fill(0xA5);
+        int answer = Native.Tls13PeerCt(connection, &result);
+        return (answer, result);
+    }
+
     /// <summary>httpasm_tls13_peer_verified with a NULL result (the C header allows it).</summary>
     /// <returns>Its answer.</returns>
     public int VerifiedAlone() => Native.Tls13PeerVerified(connection, null);
+
+    /// <summary>httpasm_tls13_peer_ct with a NULL result (the C header allows it).</summary>
+    /// <returns>Its answer.</returns>
+    public int CtAlone() => Native.Tls13PeerCt(connection, null);
 
     /// <summary>httpasm_tls13_server_name (4f): the server_name this client sent.</summary>
     /// <returns>It, as ASCII, or null when none (the call's NULL pointer and 0 checked to agree).</returns>

@@ -102,6 +102,7 @@ internal static class TlsModel
             {
                 0 => ServerName(d, message),
                 2 => StatusRequest(d, message),
+                9 => message == 8 ? SctList(d) : 0,
                 3 or 5 or 28 => Pairs16(d),
                 8 => Alpn(d, message),
                 15 => Compression(d),
@@ -258,6 +259,40 @@ internal static class TlsModel
     /// <param name="d">The data.</param>
     /// <returns>0 or decode_error.</returns>
     private static int Compression(ReadOnlySpan<byte> d) => Vector8Pairs(d);
+
+    /// <summary>
+    /// (M3 8b) signed_certificate_timestamp (RFC 6962 3.3.1; RFC 9846 4.5.1.1) in a CertificateEntry: a
+    /// SignedCertificateTimestampList - its 2-octet length the data's rest, one SerializedSCT at least, each one octet
+    /// at least and within it; decode_error otherwise. A ClientHello's and a CertificateRequest's are the ask: any data
+    /// taken (3.3.1 SHOULDs it empty; nothing in it is read), so the dispatch answers 0 for them.
+    /// </summary>
+    /// <param name="d">The data.</param>
+    /// <returns>0 or minus an alert.</returns>
+    private static int SctList(ReadOnlySpan<byte> d)
+    {
+        if (d.Length < 3 || U16(d, 0) != d.Length - 2)
+        {
+            return DecodeError;
+        }
+
+        for (int at = 2; at < d.Length;)
+        {
+            if (d.Length - at < 2)
+            {
+                return DecodeError;
+            }
+
+            int n = U16(d, at);
+            if (n == 0 || n > d.Length - at - 2)
+            {
+                return DecodeError;
+            }
+
+            at += 2 + n;
+        }
+
+        return 0;
+    }
 
     /// <summary>
     /// (M3 7c) status_request (RFC 6066 8; RFC 9846 4.5.1.1): a CertificateRequest's empty; a

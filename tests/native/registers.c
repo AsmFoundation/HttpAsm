@@ -22,7 +22,10 @@
  * httpasm_online_staple - twelve arguments, six on the stack - copying the leaf's response under the cache's lock.
  * (8a) Certificate Transparency's entry points over transparency.h's fixtures (ct_calls) - and, as only a native
  * program can arrange, one SCT judged twice at the same depth: with the issuer's key, then without it, which must not
- * take the hash the first call left in the frame the second reuses.
+ * take the hash the first call left in the frame the second reuses. (8b) Certificate Transparency in the engines
+ * (tls_ct.h): a validating client with logs receiving a server's flight, each record's httpasm_tls13_receive under
+ * kept_call - the chain validated, then the leaf entry's two SCTs judged (an RSA log's and a P-256 log's verification
+ * under ha_tls_peer_validate's frame) - and httpasm_tls13_peer_ct after, with a result and without.
  *
  * Usage: registers
  * Exit status: 0 when every call kept every register; 1 with the failing calls listed.
@@ -37,6 +40,7 @@
 #include "httpasm.h"
 #include "online_pki.h"
 #include "transparency.h"
+#include "tls_ct.h"
 
 /* The trampoline's state: where it writes the changed registers' bits, and the stack pointer to compare. Globals,
  * not statics: the assembly names them (hidden: the executable's own, reached rip-relative). */
@@ -339,6 +343,48 @@ static int ct_calls(void)
     return failed;
 }
 
+/* tls_ct_calls' count of receives that changed a register (kept's *failed). */
+static int tc_failed;
+
+/* tc_kept_receive: httpasm_tls13_receive under kept_call (tls_ct.h's receive), its registers judged.
+ *   c, in, length, event  receive's arguments. Returns its answer. */
+static int64_t tc_kept_receive(httpasm_tls13_connection *c, uint8_t *in, size_t length, httpasm_tls13_event *event)
+{
+    uint64_t args[KEPT_ARGS] = { (uint64_t)c, (uint64_t)in, length, (uint64_t)event };
+    return kept("httpasm_tls13_receive (a server's flight: its chain validated, its SCTs judged)", (const void *)httpasm_tls13_receive,
+                args, &tc_failed);
+}
+
+/* tc_kept_after: httpasm_tls13_peer_ct under kept_call on the completed connection - 1 (judged here), with a result and
+ * with NULL.
+ *   c  the client's connection. */
+static void tc_kept_after(httpasm_tls13_connection *c)
+{
+    httpasm_ct_result r;
+    uint64_t args[KEPT_ARGS] = { (uint64_t)c, (uint64_t)&r };
+    check("httpasm_tls13_peer_ct", (const void *)httpasm_tls13_peer_ct, args, 1);
+    uint64_t bare[KEPT_ARGS] = { (uint64_t)c, 0 };
+    check("httpasm_tls13_peer_ct (no result)", (const void *)httpasm_tls13_peer_ct, bare, 1);
+}
+
+/* tls_ct_calls: (M3 step 8b) the client's side of tls_ct.h's handshake, every receive under kept_call, peer_ct after.
+ * Returns the failures. */
+static int tls_ct_calls(void)
+{
+    static tc_world world;
+    if (tc_prepare(&world) != 0) {
+        printf("registers: FAILED: the CT handshake's world was refused, or its first run did not comply\n");
+        return 1;
+    }
+    tc_failed = 0;
+    long taken = tc_client(&world, tc_kept_receive, tc_kept_after);
+    if (taken <= 0) {
+        printf("registers: FAILED: the CT handshake under kept_call answered %ld\n", taken);
+        tc_failed++;
+    }
+    return tc_failed;
+}
+
 int main(void)
 {
     static char uri[1024];
@@ -391,6 +437,7 @@ int main(void)
 
     failures += online_calls();
     failures += ct_calls();
+    failures += tls_ct_calls();
 
     printf("registers: %s\n", failures == 0 ? "every call kept rbx, rbp, r12-r15, rsp and DF" : "FAILED");
     return failures == 0 ? 0 : 1;
