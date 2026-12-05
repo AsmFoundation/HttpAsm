@@ -2,12 +2,16 @@
  * peer.c - httpasm-peer: HttpAsm's TLS 1.3 client, the engine itself over a socket, as a program
  * (docs/DESIGN.md M2 step 6e): what interop with other servers drives - OpenSSL's, GnuTLS's,
  * BoringSSL's and rustls's test servers, nginx, h2o. httpasm-serve (serve.c) is its server
- * counterpart. One connection: the handshake under the options, then the request (an HTTP/1.1
+ * counterpart. Its hello offers TLS 1.2 beside 1.3 (the library's default since M3 step 9c), so a
+ * server held to TLS 1.2 is answered in TLS 1.2: version= says which was spoken (M3 step 10c's
+ * cases hold each server peer to TLS 1.2 that way - the client has no TLS 1.2-only configuration).
+ * One connection: the handshake under the options, then the request (an HTTP/1.1
  * GET by default) and everything the server sends until its close_notify, its FIN, a failure, or
  * a quiet spell; then our close_notify. What happened goes to standard output as KEY=VALUE lines,
  * for a script to check:
  *
- *   connected=1 suite=0x1301 group=0x11ec scheme=0x0804 resumed=0|1|2 early=none|accepted|rejected
+ *   connected=1 version=0x0304|0x0303 (M3 step 10c) suite=0x1301 group=0x11ec scheme=0x0804
+ *   resumed=0|1|2 early=none|accepted|rejected
  *   alpn=h2 tickets=N received=N end=notify|fin|quiet|failed alert=N alert_from=peer|ours
  *   send_failed=0|1 (the socket refused our request: the reading went on) ech=none|accepted|rejected
  *   peer_certificates=N verified=0|1|2 first_line=HTTP/1.1 200 OK
@@ -27,7 +31,8 @@
  *                       declined without one)
  *   --compression L     certificate compression offered: zlib, brotli, zstd (comma-separated)
  *   --session-in FILE   a session (httpasm_tls13_session_save's octets) to resume
- *   --session-out FILE  the newest session the server's tickets give, saved
+ *   --session-out FILE  the newest session the server's tickets give, saved (TLS 1.2's - M3 step
+ *                       10c - the one its NewSessionTicket inside the handshake makes)
  *   --early TEXT        0-RTT data, sent with the session (--session-in); C escapes \r \n \\
  *   --request TEXT      what is sent after the handshake (C escapes \r \n \\; "none": nothing);
  *                       default "GET / HTTP/1.1\r\nHost: NAME\r\nConnection: close\r\n\r\n"
@@ -249,6 +254,27 @@ static int send_data(httpasm_tls13_connection *c, int fd, const uint8_t *p, size
         n -= (size_t)took;
     }
     return 0;
+}
+
+/* save_session: the connection's session at index (httpasm_tls13_session_save's) written to
+ * --session-out, replacing what the file held: a TLS 1.3 ticket's, or (M3 step 10c) TLS 1.2's, which
+ * comes with CONNECTED. Nothing is written without --session-out, or when the engine has no session
+ * at that index (the file then keeps what an earlier ticket saved). The copy on the stack is wiped:
+ * a session holds its PSK (TLS 1.2's: the master secret) - this is a test peer, but the habit stands.
+ *   c  the connection, right after the event that made the session (it is valid until the next
+ *      receive call); index  the session's index - a TICKET event's length - 1, or 0 for TLS 1.2. */
+static void save_session(const httpasm_tls13_connection *c, size_t index)
+{
+    if (opt.session_out == NULL)
+        return;
+    uint8_t saved[8192];
+    int64_t m = httpasm_tls13_session_save(c, index, saved, sizeof saved);
+    FILE *f = m > 0 ? fopen(opt.session_out, "wb") : NULL;
+    if (f != NULL) {
+        fwrite(saved, 1, (size_t)m, f);
+        fclose(f);
+    }
+    memset(saved, 0, sizeof saved);
 }
 
 int main(int argc, char **argv)
@@ -475,6 +501,13 @@ int main(int argc, char **argv)
             if (e.kind == HTTPASM_TLS_EVENT_CONNECTED) {
                 connected = 1;
                 connected_flags = e.flags;
+                /* (M3 step 10c) TLS 1.2's ticket comes inside the handshake, before the server's Finished
+                   (RFC 5077 3.3): its session is CONNECTED's (HTTPASM_TLS_EVENT_SESSION, index 0 until the
+                   next receive call), counted and saved as a TLS 1.3 ticket's are */
+                if ((e.flags & HTTPASM_TLS_EVENT_SESSION) != 0) {
+                    tickets += 1;
+                    save_session(c, 0);
+                }
             } else if (e.kind == HTTPASM_TLS_EVENT_DATA) {
                 received += e.length;
                 for (size_t k = 0; k < e.length && first_line_length < sizeof first_line - 1; k++) {
@@ -486,17 +519,7 @@ int main(int argc, char **argv)
                 }
             } else if (e.kind == HTTPASM_TLS_EVENT_TICKET) {
                 tickets += (int)e.length;
-                if (opt.session_out != NULL) {
-                    /* the newest ticket's session, saved now (valid until the next receive) */
-                    uint8_t saved[8192];
-                    int64_t m = httpasm_tls13_session_save(c, e.length - 1, saved, sizeof saved);
-                    FILE *f = m > 0 ? fopen(opt.session_out, "wb") : NULL;
-                    if (f != NULL) {
-                        fwrite(saved, 1, (size_t)m, f);
-                        fclose(f);
-                    }
-                    memset(saved, 0, sizeof saved);
-                }
+                save_session(c, e.length - 1);  /* the newest ticket's session, saved now (valid until the next receive) */
             } else if (e.kind == HTTPASM_TLS_EVENT_CLOSED) {
                 ending = "notify";
                 break;
@@ -551,8 +574,9 @@ int main(int argc, char **argv)
     httpasm_tls13_negotiated(c, &suite, &group, &scheme);
     const uint8_t *protocol = NULL;
     size_t protocol_length = httpasm_tls13_alpn(c, &protocol);
-    printf("connected=%d\nsuite=0x%04x\ngroup=0x%04x\nscheme=0x%04x\nresumed=%d\n", connected, suite, group, scheme,
-           httpasm_tls13_resumed(c, NULL));
+    /* (M3 step 10c) the version spoken: 0x0303 against a server held to TLS 1.2, 0x0304 otherwise; 0 before it settled */
+    printf("connected=%d\nversion=0x%04x\nsuite=0x%04x\ngroup=0x%04x\nscheme=0x%04x\nresumed=%d\n", connected,
+           (unsigned)httpasm_tls13_version(c), suite, group, scheme, httpasm_tls13_resumed(c, NULL));
     printf("early=%s\n", (connected_flags & HTTPASM_TLS_EVENT_EARLY_ACCEPTED) != 0   ? "accepted"
                          : (connected_flags & HTTPASM_TLS_EVENT_EARLY_REJECTED) != 0 ? "rejected"
                                                                                      : "none");

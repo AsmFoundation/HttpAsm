@@ -5,8 +5,9 @@
  * step 9) TLS 1.2 - the library's default, both offered - (or in the clear without a certificate)
  * on one port until SIGINT or SIGTERM:
  *
- *   GET /             a small page naming the connection (protocol, TLS suite, group, scheme,
- *                     whether it resumed or came in 0-RTT): what a person in a browser checks;
+ *   GET /             a small page naming the connection (protocol, TLS version - "over TLS 1.2" or
+ *                     "over TLS 1.3" (M3 step 10c) -, suite, group, scheme, whether it resumed or
+ *                     came in 0-RTT): what a person in a browser checks;
  *   GET /bytes/N      N octets of 'x' (16 MiB at most): throughput;
  *   POST /echo        the body back;
  *   anything else     the small page.
@@ -55,6 +56,13 @@
  *   --ech-list FILE    retry_configs - the files `bssl generate-ech` writes (-out-ech-config,
  *                      -out-private-key, -out-ech-config-list); the page then says whether the
  *                      connection's ECH was accepted
+ *   --versions V       (M3 step 10c) the TLS versions spoken: both (default - TLS 1.3, and TLS 1.2
+ *                      to a hello that offers no more, its ServerHello's random ending in RFC 9846
+ *                      4.1.3's DOWNGRD sentinel), 1.3 (HTTPASM_TLS_TLS13_ONLY: a TLS 1.2 hello
+ *                      refused with protocol_version), or 1.2 (HTTPASM_TLS_TLS12_ONLY: TLS 1.2 even
+ *                      to a hello offering 1.3, with no sentinel - a 1.3-capable client checks that,
+ *                      which is what the interop cases held to it prove; a hello offering 1.3
+ *                      alone refused with protocol_version). Init refuses 1.2 beside --ech-config
  *
  * It prints "httpasm-serve: listening on ADDR:PORT ..." once it serves, then waits for a signal.
  * Exit status: 0 after a clean stop; 2 for a bad option or file; 1 when the server would not
@@ -102,6 +110,7 @@ static struct {
     int key_update;
     const char *ech_config, *ech_key, *ech_list;
     const char *client_trust;           /* (6f) the anchors clients' chains are validated against */
+    uint32_t version_flags;             /* (10c) --versions: 0 (both), HTTPASM_TLS_TLS13_ONLY or _TLS12_ONLY */
 } opt = { .port = 4433, .bind = "127.0.0.1", .alpn = "h2,http/1.1", .tickets = 2 };
 
 /* usage: the bad option's message and exit 2.
@@ -110,6 +119,18 @@ static void usage(const char *what)
 {
     fprintf(stderr, "httpasm-serve: %s (see the options in tests/interop/serve.c)\n", what);
     exit(2);
+}
+
+/* speaks: (M3 step 10c) the TLS versions the configuration speaks, as --versions chose them, for the
+ * listening line - which tests/interop/run.sh reads for "listening" and the port alone (tlsfuzzer's
+ * runner waits on the port itself), so these words may change without breaking a script; a person
+ * reads which versions the server serves.
+ * Returns a constant string. */
+static const char *speaks(void)
+{
+    return opt.version_flags == HTTPASM_TLS_TLS12_ONLY   ? "TLS 1.2"
+           : opt.version_flags == HTTPASM_TLS_TLS13_ONLY ? "TLS 1.3"
+                                                         : "TLS 1.3 and 1.2";
 }
 
 /* numbers: a comma-separated list of numbers (decimal or 0x hex) into out.
@@ -278,10 +299,13 @@ static void handler(void *context, httpasm_exchange *exchange)
         int resumed = httpasm_tls13_resumed(tls, NULL);
         int ech = httpasm_tls13_ech(tls, NULL, NULL);
         int verified = httpasm_tls13_peer_verified(tls, NULL);
+        /* (M3 step 10c) the version the connection speaks: TLS 1.2 when the hello offered no more (M3 step 9), so
+           the interop cases held to TLS 1.2 can tell it from TLS 1.3 by the page alone */
+        const char *tls_version = httpasm_tls13_version(tls) == 0x0303 ? "1.2" : "1.3";
         len = snprintf(page, sizeof page,
-                       "<!doctype html><title>HttpAsm</title><h1>HttpAsm</h1><p>%s over TLS 1.3: suite 0x%04x, group 0x%04x, "
+                       "<!doctype html><title>HttpAsm</title><h1>HttpAsm</h1><p>%s over TLS %s: suite 0x%04x, group 0x%04x, "
                        "scheme 0x%04x%s%s%s%s.</p>\n",
-                       version, suite, group, scheme, resumed > 0 ? ", resumed" : "",
+                       version, tls_version, suite, group, scheme, resumed > 0 ? ", resumed" : "",
                        (r->flags & HTTPASM_REQUEST_EARLY_DATA) ? ", this request in 0-RTT" : "",
                        ech == HTTPASM_TLS_ECH_ACCEPTED ? ", ECH accepted" : ech == HTTPASM_TLS_ECH_REJECTED ? ", ECH rejected" : "",
                        verified != 0 ? ", client verified" : "");
@@ -427,7 +451,7 @@ static int run_echo(uint32_t address, const httpasm_tls13_server_config *config)
         fprintf(stderr, "httpasm-serve: cannot listen: %s\n", strerror(errno));
         return 1;
     }
-    printf("httpasm-serve: listening on %s:%u (TLS 1.3 and 1.2, echo)\n", opt.bind, ntohs(a.sin_port));
+    printf("httpasm-serve: listening on %s:%u (%s, echo)\n", opt.bind, ntohs(a.sin_port), speaks());
     fflush(stdout);
     while (!stopping) {
         int fd = accept4(listener, NULL, NULL, SOCK_CLOEXEC);
@@ -536,6 +560,13 @@ int main(int argc, char **argv)
             opt.ech_list = value;
         else if (strcmp(name, "--key-update") == 0)
             opt.key_update = strcmp(value, "on") == 0;
+        else if (strcmp(name, "--versions") == 0)
+            /* (10c) an unknown value is a usage error, never "both": a case meant to hold the server to one
+               version must not pass by speaking both */
+            opt.version_flags = strcmp(value, "1.2") == 0    ? HTTPASM_TLS_TLS12_ONLY
+                                : strcmp(value, "1.3") == 0  ? HTTPASM_TLS_TLS13_ONLY
+                                : strcmp(value, "both") == 0 ? 0
+                                                             : (usage("--versions both|1.3|1.2"), 0);
         else
             usage("an unknown option");
     }
@@ -573,7 +604,7 @@ int main(int argc, char **argv)
         memcpy(config.suites, opt.suites, sizeof opt.suites);
         config.suite_count = opt.suite_count;
         config.flags = opt.auth_flags | (opt.group_order ? HTTPASM_TLS_SERVER_GROUP_ORDER : 0)
-                       | (opt.legacy_pkcs1 ? HTTPASM_TLS_LEGACY_PKCS1 : 0);
+                       | (opt.legacy_pkcs1 ? HTTPASM_TLS_LEGACY_PKCS1 : 0) | opt.version_flags;
         config.alpn_length = alpn_list(opt.alpn, alpn);
         config.alpn = config.alpn_length != 0 ? alpn : NULL;
         config.compression = opt.compression;
@@ -675,7 +706,7 @@ int main(int argc, char **argv)
         httpasm_server_destroy(s);
         return 1;
     }
-    printf("httpasm-serve: listening on %s:%u (%s, %s)\n", opt.bind, httpasm_server_port(s), opt.cert != NULL ? "TLS 1.3 and 1.2" : "cleartext",
+    printf("httpasm-serve: listening on %s:%u (%s, %s)\n", opt.bind, httpasm_server_port(s), opt.cert != NULL ? speaks() : "cleartext",
            httpasm_server_io(s) == HTTPASM_SERVER_IO_NONE ? "?" : opt.uring ? "io_uring asked" : "epoll");
     fflush(stdout);
     while (!stopping)

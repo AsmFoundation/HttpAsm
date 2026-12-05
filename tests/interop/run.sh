@@ -20,6 +20,25 @@
 # (unknown_ca) with its own alert; httpasm-serve --client-trust validates s_client's
 # certificate (its page says "client verified") and refuses a server-purpose one
 # (unsupported_certificate).
+# And (M3 step 10c) TLS 1.2, both ways, in each peer's tls12_* function: the clients held to TLS
+# 1.2 by their own options (curl --tls-max 1.2, s_client -tls1_2, gnutls-cli's priority, bssl
+# -max-version, rustls's --protover 1.2, Firefox's security.tls.version.max) against
+# httpasm-serve offering both - its ServerHello's random then ending in RFC 9846 4.1.3's DOWNGRD
+# sentinel, which a client held to 1.2 does not check - and the 1.3-capable clients (curl,
+# s_client, gnutls-cli, bssl, rustls, Chromium - which no switch holds to 1.2 - and Firefox)
+# against httpasm-serve held to TLS 1.2 (--versions 1.2: no sentinel, which each of them checks),
+# a client held to TLS 1.3 refused by it (protocol_version); the servers held to TLS 1.2 (s_server
+# -tls1_2, gnutls-serv's priority, bssl -max-version, rustls's --protover 1.2, nginx's
+# ssl_protocols, h2o through OpenSSL's MaxProtocol - its own max-version does not hold it)
+# against httpasm-peer, which offers both. What TLS 1.2 changes is checked: its suites (ECDHE
+# with AES-GCM or ChaCha20-Poly1305, ECDSA's for EC and Ed25519 keys - RFC 8422 - and RSA's),
+# its curves, resumption by RFC 5077 tickets (a resumed page names no group or scheme),
+# client authentication through its CertificateRequest, the validation, HTTP/2 over it (RFC
+# 9113 9.2) - and its refusals: the extended master secret required both ways (RFC 7627, 9325
+# 3.5: OpenSSL 3.5.9's -no_ems, GnuTLS's %NO_SESSION_HASH), the suites RFC 9325 4.1 and 4.2
+# retire (static RSA, DHE, CBC), renegotiation refused with a warning no_renegotiation beside RFC
+# 5746's renegotiation_info, an empty client certificate under required client authentication
+# (handshake_failure: TLS 1.2 has no certificate_required).
 #
 # The peers: the system's (curl, openssl, gnutls-bin, nginx, h2o: apt) are used as they are; the
 # others are built here, pinned, into the cache: BoringSSL's bssl from the BoGo pin's source
@@ -28,10 +47,24 @@
 # their libraries). A peer that is not there is skipped and counted - unless
 # HTTPASM_REQUIRE_INTEROP=1 (CI), when a missing peer fails the run.
 #
+# And (M3 step 10c) Windows' SChannel - the peer "schannel", named only when asked for (not in
+# the default list: it needs Windows): run in WSL on Windows, the cases start Windows programs
+# through WSL's interop - Windows' own curl.exe (its TLS is SChannel's) and .NET's SslStream
+# (tests/interop/schannel.cs, run by dotnet.exe; SslStream is SChannel's on Windows) - which reach
+# httpasm-serve because WSL forwards Windows' loopback to its listeners. Our client meets
+# SChannel's server through a relay: in NAT mode WSL reaches Windows only at the host's
+# virtual-network address, where Windows' firewall would ask a person before a listener of ours
+# took a connection, so SChannel's server connects out to a socat in WSL that joins it to
+# httpasm-peer's connection (TLS does not care which side opened the TCP connection).
+#
 # Usage: tests/interop/run.sh [Release|Debug] [PEER...]   (PEER: curl openssl gnutls bssl rustls
-#   browsers nginx h2o; default all). Output: ~/.cache/httpasm/interop/ (the programs, the test
-#   PKI, each case's log in logs/). Exit status: 0 when no case failed (and, with
-#   HTTPASM_REQUIRE_INTEROP=1, none was skipped). Runs on Linux (natively, or in WSL).
+#   browsers nginx h2o, default all; and schannel, only when named). HTTPASM_INTEROP_TLS (M3 step
+#   10c) names the versions whose cases run: "1.3 1.2" (default), "1.3" (each peer's peer_*
+#   function) or "1.2" (its tls12_*). HTTPASM_DOTNET_EXE: the schannel cases' dotnet.exe (default
+#   /mnt/c/Program Files/dotnet/dotnet.exe). Output: ~/.cache/httpasm/interop/ (the programs, the
+#   test PKI, each case's log in logs/). Exit status: 0 when no case failed (and, with
+#   HTTPASM_REQUIRE_INTEROP=1, none was skipped). Runs on Linux (natively, or in WSL; schannel in
+#   WSL alone).
 # =============================================================================
 set -uo pipefail
 
@@ -52,6 +85,13 @@ work="$cache/interop"
 lib="$here/src/HttpAsm/bin/$config/libc/linux-x64"
 [ -f "$lib/libhttpasm.so" ] || { echo "run.sh: $lib/libhttpasm.so is missing: build $config first" >&2; exit 2; }
 require="${HTTPASM_REQUIRE_INTEROP:-0}"
+# (10c) the versions whose cases run; anything but 1.3 and 1.2 in it is a usage error (a typo must
+# not run no case and pass)
+tls_versions="${HTTPASM_INTEROP_TLS:-1.3 1.2}"
+for v in $tls_versions; do
+  case "$v" in 1.3|1.2) ;; *) echo "run.sh: HTTPASM_INTEROP_TLS takes 1.3 and 1.2, not $v" >&2; exit 2 ;; esac
+done
+[ -n "${tls_versions// /}" ] || { echo "run.sh: HTTPASM_INTEROP_TLS names no version" >&2; exit 2; }
 mkdir -p "$work/logs"
 rm -f "$work"/logs/*
 
@@ -141,6 +181,39 @@ stop_serve() {
 # page_has NAME TEXT FILE: a case passing when FILE (a page httpasm-serve sent) holds TEXT.
 page_has() { grep -q -- "$2" "$3"; result "$1" $? "the page did not say \"$2\": $(head -c 300 "$3" | tr '\n' ' ')"; }
 
+# get_request: (10c) the HTTP/1.1 request the command-line clients send on standard input (s_client,
+# gnutls-cli, bssl client): GET /, Connection: close so the server ends the exchange.
+get_request() { printf 'GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n'; }
+
+# held_request: (10c) get_request, the input then held open a second - for gnutls-cli over TLS 1.2,
+# which sends close_notify at its input's end: TLS 1.2 has no half-close, so httpasm-serve answers a
+# close_notify with its own at once and drops the requests it has not answered (RFC 5246 7.2.1, M3
+# step 9d), and a request read together with the close_notify gets no page (seen on gnutls-cli -r's
+# second connection, 2026-12-05). bssl client half-closes TCP instead (no close_notify); s_client
+# -quiet and curl wait for the answer.
+held_request() { get_request; sleep 1; }
+
+# curl_page NAME TEXT CURL-ARGS...: (10c) one curl request whose page must hold TEXT. The page file
+# is removed first: curl's -o writes nothing when the request fails, and an earlier case's page
+# left there could pass this one (a suite's case on the default page naming the same suite). curl's
+# own error goes to the case's log (-sS: no progress meter, the error shown).
+curl_page() {
+  local name="$1" text="$2" out="$work/curl.out"
+  shift 2
+  rm -f "$out"
+  curl -sSk "$@" -o "$out" 2>"$(logname "$name")"
+  [ -f "$out" ] || : > "$out"
+  page_has "$name" "$text" "$out"
+}
+
+# refused NAME LOG PATTERN: (10c) a case passing when a connection that had to be refused was: LOG
+# (the client's output) holds no page httpasm-serve sent ("over TLS") and matches PATTERN (an
+# extended regular expression: the client's words for the alert).
+refused() {
+  ! grep -q "over TLS" "$2" && grep -qE -- "$3" "$2"
+  result "$1" $? "$(tail -c 300 "$2" | tr '\n' ' ')"
+}
+
 # ---- a server peer of ours to talk to: a process on a free port, stopped after its cases
 peer_pid=""
 
@@ -202,11 +275,11 @@ peer_curl() {
   command -v curl >/dev/null || { skip curl "curl is not installed"; return; }
   start_serve --cert "$pki/rsa.crt" --key "$pki/rsa.key"
   [ -n "$serve_port" ] || { result "curl: httpasm-serve started" 1; return; }
-  local url="https://localhost:$serve_port" out="$work/curl.out"
-  curl -sk --tlsv1.3 --http1.1 "$url/" -o "$out" 2>"$(logname curl-h1)"
-  page_has "curl: HTTP/1.1 over TLS 1.3" "HTTP/1.1 over TLS 1.3" "$out"
-  curl -sk --tlsv1.3 --http2 "$url/" -o "$out" 2>"$(logname curl-h2)"
-  page_has "curl: HTTP/2 over TLS 1.3 (ALPN h2)" "HTTP/2 over TLS 1.3" "$out"
+  local url="https://localhost:$serve_port"
+  # (10c: through curl_page, which removes the last page first - the suite cases below once
+  # could pass on this page, which names the library's first suite)
+  curl_page "curl: HTTP/1.1 over TLS 1.3" "HTTP/1.1 over TLS 1.3" --tlsv1.3 --http1.1 "$url/"
+  curl_page "curl: HTTP/2 over TLS 1.3 (ALPN h2)" "HTTP/2 over TLS 1.3" --tlsv1.3 --http2 "$url/"
   local size
   size="$(curl -sk --http2 "$url/bytes/1000000" -o /dev/null -w '%{size_download}' 2>/dev/null)"
   [ "$size" = 1000000 ]; result "curl: 1 MB over HTTP/2" $? "got $size octets"
@@ -216,15 +289,58 @@ peer_curl() {
   local suite hex
   for suite in TLS_AES_128_GCM_SHA256:0x1301 TLS_AES_256_GCM_SHA384:0x1302 TLS_CHACHA20_POLY1305_SHA256:0x1303; do
     hex="${suite#*:}"
-    curl -sk --tlsv1.3 --tls13-ciphers "${suite%%:*}" "$url/" -o "$out" 2>/dev/null
-    page_has "curl: suite ${suite%%:*}" "suite $hex" "$out"
+    curl_page "curl: suite ${suite%%:*}" "suite $hex" --tlsv1.3 --tls13-ciphers "${suite%%:*}" "$url/"
   done
   local group
   for group in X25519:0x001d X448:0x001e P-256:0x0017 P-384:0x0018 P-521:0x0019 ffdhe2048:0x0100 ffdhe3072:0x0101 \
                ffdhe4096:0x0102 ffdhe6144:0x0103 ffdhe8192:0x0104; do
-    curl -sk --tlsv1.3 --curves "${group%%:*}" "$url/" -o "$out" 2>/dev/null
-    page_has "curl: group ${group%%:*}" "group ${group#*:}" "$out"
+    curl_page "curl: group ${group%%:*}" "group ${group#*:}" --tlsv1.3 --curves "${group%%:*}" "$url/"
   done
+  stop_serve
+}
+
+# tls12_curl: (M3 step 10c) curl held to TLS 1.2 (--tlsv1.2 --tls-max 1.2) against httpasm-serve
+# offering both - HTTP/1.1 and HTTP/2 for each key kind, the kind's three TLS 1.2 suites, each
+# curve - then curl offering both against httpasm-serve held to TLS 1.2 (its OpenSSL, a TLS 1.3
+# client, refuses a ServerHello whose random ends in the downgrade sentinel), and curl held to TLS
+# 1.3 refused by it (protocol_version: its OpenSSL's "tlsv1 alert protocol version").
+tls12_curl() {
+  command -v curl >/dev/null || { skip "curl (TLS 1.2)" "curl is not installed"; return; }
+  local kind url suites suite group
+  for kind in rsa ecdsa; do
+    start_serve --cert "$pki/$kind.crt" --key "$pki/$kind.key"
+    [ -n "$serve_port" ] || { result "curl: TLS 1.2 - httpasm-serve started ($kind certificate)" 1; return; }
+    url="https://localhost:$serve_port"
+    curl_page "curl: TLS 1.2 - HTTP/1.1 ($kind certificate)" "HTTP/1.1 over TLS 1.2" --tlsv1.2 --tls-max 1.2 --http1.1 "$url/"
+    curl_page "curl: TLS 1.2 - HTTP/2 ($kind certificate, ALPN h2)" "HTTP/2 over TLS 1.2" --tlsv1.2 --tls-max 1.2 --http2 "$url/"
+    # the suites of the key's kind: ECDHE_RSA's for RSA, ECDHE_ECDSA's for EC (the page names
+    # TLS 1.2's code)
+    suites="ECDHE-ECDSA-AES128-GCM-SHA256:0xc02b ECDHE-ECDSA-AES256-GCM-SHA384:0xc02c ECDHE-ECDSA-CHACHA20-POLY1305:0xcca9"
+    [ "$kind" = rsa ] && suites="ECDHE-RSA-AES128-GCM-SHA256:0xc02f ECDHE-RSA-AES256-GCM-SHA384:0xc030 ECDHE-RSA-CHACHA20-POLY1305:0xcca8"
+    for suite in $suites; do
+      curl_page "curl: TLS 1.2 - suite ${suite%%:*}" "over TLS 1.2: suite ${suite#*:}," --tlsv1.2 --tls-max 1.2 \
+        --ciphers "${suite%%:*}" "$url/"
+    done
+    stop_serve
+  done
+  start_serve --cert "$pki/rsa.crt" --key "$pki/rsa.key"
+  url="https://localhost:$serve_port"
+  for group in X25519:0x001d X448:0x001e P-256:0x0017 P-384:0x0018 P-521:0x0019; do
+    curl_page "curl: TLS 1.2 - curve ${group%%:*}" "over TLS 1.2: suite 0x[0-9a-f]*, group ${group#*:}," \
+      --tlsv1.2 --tls-max 1.2 --curves "${group%%:*}" "$url/"
+  done
+  stop_serve
+  start_serve --cert "$pki/rsa.crt" --key "$pki/rsa.key" --versions 1.2
+  url="https://localhost:$serve_port"
+  curl_page "curl: offering TLS 1.3 and 1.2 to httpasm-serve held to TLS 1.2 (no downgrade sentinel)" "HTTP/2 over TLS 1.2" \
+    --http2 "$url/"
+  local log
+  log="$(logname "curl-tls12-only-tls13-refused")"
+  rm -f "$work/curl.out"
+  curl -sSk --tlsv1.3 "$url/" -o "$work/curl.out" 2>"$log"
+  # a page, which must not come, appended where refused() looks for one
+  [ -f "$work/curl.out" ] && cat "$work/curl.out" >> "$log"
+  refused "curl: held to TLS 1.3, refused by httpasm-serve held to TLS 1.2 (protocol_version)" "$log" "alert protocol version"
   stop_serve
 }
 
@@ -345,6 +461,195 @@ openssl_with() {
   stop_peer
 }
 
+# tls12_openssl: (M3 step 10c) openssl_tls12 for each OpenSSL there is (openssl_versions).
+tls12_openssl() {
+  local entry tag bin env_lib
+  for entry in $(openssl_versions); do
+    tag="${entry%%:*}"; bin="${entry#*:}"; env_lib=""
+    [ "$tag" != system ] && env_lib="LD_LIBRARY_PATH=$cache/openssl-3.5.9/prefix/lib64:$cache/openssl-3.5.9/prefix/lib"
+    openssl_tls12 "$tag" "$bin" "$env_lib"
+  done
+}
+
+# openssl_sclient TAG BINARY ENV LOG ARGS...: (10c) s_client to httpasm-serve (127.0.0.1, server name
+# localhost) with ARGS, get_request on its input, everything it printed in LOG.
+openssl_sclient() {
+  local tag="$1" bin="$2" env_lib="$3" log="$4"
+  shift 4
+  get_request | env $env_lib "$bin" s_client -connect "127.0.0.1:$serve_port" -servername localhost "$@" > "$log" 2>&1
+}
+
+# openssl_tls12 TAG BINARY ENV: (M3 step 10c) one OpenSSL over TLS 1.2, both ways - ENV its
+# LD_LIBRARY_PATH assignment, "" for the system's.
+#   s_client held to TLS 1.2 (-tls1_2) -> httpasm-serve offering both: each key kind (Ed25519
+#     under ECDHE_ECDSA's suites, RFC 8422), each curve, a resumption by ticket; client
+#     authentication - an ECDSA and an RSA certificate validated, a server-purpose one refused
+#     (unsupported_certificate) and none refused (handshake_failure); the refusals - the suites RFC
+#     9325 retires (static RSA, DHE, CBC: no suite shared, handshake_failure), a hello without the
+#     extended master secret (-no_ems, 3.5.9's: handshake_failure, RFC 7627 5.3, 9325 3.5), a
+#     renegotiation (a warning no_renegotiation, renegotiation_info answered: "Secure
+#     Renegotiation IS supported"); and s_client offering both, then held to TLS 1.3, against
+#     httpasm-serve held to TLS 1.2 (no sentinel; protocol_version).
+#   httpasm-peer -> s_server held to TLS 1.2 (-tls1_2): each key kind, its chain validated (for
+#     localhost and 127.0.0.1) and refused (another name: bad_certificate; no anchor held:
+#     unknown_ca); each suite and curve; client authentication with an ECDSA and an RSA
+#     certificate, and without one under -Verify (s_server's handshake_failure); a resumption by
+#     ticket; a server without the extended master secret refused (3.5.9's -no_ems: ours,
+#     handshake_failure).
+openssl_tls12() {
+  local tag="$1" bin="$2" env_lib="$3" log port kind expect g
+  for kind in rsa ecdsa ed25519; do
+    start_serve --cert "$pki/$kind.crt" --key "$pki/$kind.key" --alpn http/1.1
+    log="$(logname "openssl-$tag-tls12-sclient-$kind")"
+    openssl_sclient "$tag" "$bin" "$env_lib" "$log" -tls1_2 -alpn http/1.1 -quiet
+    case "$kind" in
+      rsa) expect="HTTP/1.1 over TLS 1.2: suite 0xc02f," ;;
+      ecdsa) expect="HTTP/1.1 over TLS 1.2: suite 0xc02b," ;;
+      ed25519) expect="HTTP/1.1 over TLS 1.2: suite 0xc02b, group 0x[0-9a-f]*, scheme 0x0807" ;;  # Ed25519's own scheme
+    esac
+    page_has "openssl $tag: TLS 1.2 - s_client to httpasm-serve ($kind certificate)" "$expect" "$log"
+    stop_serve
+  done
+  start_serve --cert "$pki/rsa.crt" --key "$pki/rsa.key" --alpn http/1.1
+  for g in X25519:0x001d X448:0x001e P-256:0x0017 P-384:0x0018 P-521:0x0019; do
+    log="$(logname "openssl-$tag-tls12-group-${g%%:*}")"
+    openssl_sclient "$tag" "$bin" "$env_lib" "$log" -tls1_2 -groups "${g%%:*}" -quiet
+    page_has "openssl $tag: TLS 1.2 - s_client curve ${g%%:*}" "over TLS 1.2: suite 0xc02f, group ${g#*:}," "$log"
+  done
+  log="$(logname "openssl-$tag-tls12-resume")"
+  rm -f "$work/sess12.pem"
+  openssl_sclient "$tag" "$bin" "$env_lib" "$log" -tls1_2 -sess_out "$work/sess12.pem" -quiet
+  openssl_sclient "$tag" "$bin" "$env_lib" "$log.2" -tls1_2 -sess_in "$work/sess12.pem" -quiet
+  cat "$log.2" >> "$log" && rm -f "$log.2"
+  # (a resumed TLS 1.2 connection exchanged and signed nothing: no group, no scheme)
+  page_has "openssl $tag: TLS 1.2 - s_client resumes with httpasm-serve's ticket (RFC 5077)" \
+    "over TLS 1.2: suite 0xc02f, group 0x0000, scheme 0x0000, resumed" "$log"
+  log="$(logname "openssl-$tag-tls12-retired-suites")"
+  openssl_sclient "$tag" "$bin" "$env_lib" "$log" -tls1_2 -cipher AES128-GCM-SHA256:DHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-SHA256:ECDHE-RSA-AES128-SHA -quiet
+  refused "openssl $tag: TLS 1.2 - httpasm-serve refuses static RSA, DHE and CBC suites (handshake_failure)" "$log" \
+    "alert number 40|handshake failure"
+  if [ "$tag" != system ]; then
+    # (-no_ems is 3.5.9's: the system's 3.0 has no such option)
+    log="$(logname "openssl-$tag-tls12-no-ems")"
+    openssl_sclient "$tag" "$bin" "$env_lib" "$log" -tls1_2 -no_ems -quiet
+    refused "openssl $tag: TLS 1.2 - httpasm-serve refuses a hello without the extended master secret (handshake_failure)" \
+      "$log" "alert number 40|handshake failure"
+  fi
+  stop_serve
+  # renegotiation on the echo server: the line before it, then "R" on a line of its own (s_client's
+  # command - so not -quiet, whose -ign_eof turns the commands off), a second apart (the two in one
+  # read would be sent as data); -state prints the alert's level. s_client ends the connection
+  # itself after our warning (OpenSSL takes a refused renegotiation of its own as fatal).
+  start_serve --cert "$pki/rsa.crt" --key "$pki/rsa.key" --echo on
+  log="$(logname "openssl-$tag-tls12-renegotiation")"
+  { printf 'before the renegotiation\n'; sleep 1; printf 'R\n'; sleep 1; } \
+    | timeout 20 env $env_lib "$bin" s_client -connect "127.0.0.1:$serve_port" -servername localhost -tls1_2 -state > "$log" 2>&1
+  grep -q "Secure Renegotiation IS supported" "$log" && grep -q "before the renegotiation" "$log" \
+    && grep -q "alert read:warning:no renegotiation" "$log"
+  result "openssl $tag: TLS 1.2 - httpasm-serve refuses s_client's renegotiation with a warning (renegotiation_info answered)" $? \
+    "$(grep -E "Renegotiation|RENEGOTIAT|alert" "$log" | head -5 | tr '\n' ' ')"
+  stop_serve
+  # client authentication over TLS 1.2: TLS 1.2's CertificateRequest, the chain validated
+  start_serve --cert "$pki/ecdsa.crt" --key "$pki/ecdsa.key" --alpn http/1.1 --client-auth require --client-trust "$pki/ca.crt"
+  for kind in client-ecdsa client-rsa; do
+    log="$(logname "openssl-$tag-tls12-sclient-$kind")"
+    openssl_sclient "$tag" "$bin" "$env_lib" "$log" -tls1_2 -alpn http/1.1 -cert "$pki/$kind.leaf" -key "$pki/$kind.key" -quiet
+    page_has "openssl $tag: TLS 1.2 - httpasm-serve validates s_client's ${kind#client-} certificate" "over TLS 1.2: .*client verified" "$log"
+  done
+  log="$(logname "openssl-$tag-tls12-sclient-foreign")"
+  openssl_sclient "$tag" "$bin" "$env_lib" "$log" -tls1_2 -alpn http/1.1 -cert "$pki/ecdsa.leaf" -key "$pki/ecdsa.key" -quiet
+  refused "openssl $tag: TLS 1.2 - httpasm-serve refuses s_client's server-purpose certificate (unsupported_certificate)" "$log" \
+    "alert number 43|unsupported certificate"
+  log="$(logname "openssl-$tag-tls12-sclient-none")"
+  openssl_sclient "$tag" "$bin" "$env_lib" "$log" -tls1_2 -alpn http/1.1 -quiet
+  refused "openssl $tag: TLS 1.2 - httpasm-serve refuses s_client's empty certificate (handshake_failure)" "$log" \
+    "alert number 40|handshake failure"
+  stop_serve
+  # httpasm-serve held to TLS 1.2: s_client offering both (OpenSSL, a TLS 1.3 client, checks the
+  # ServerHello's random for the sentinel), then held to TLS 1.3 (protocol_version)
+  start_serve --cert "$pki/rsa.crt" --key "$pki/rsa.key" --alpn http/1.1 --versions 1.2
+  log="$(logname "openssl-$tag-tls12-only")"
+  openssl_sclient "$tag" "$bin" "$env_lib" "$log" -alpn http/1.1 -quiet
+  page_has "openssl $tag: s_client offering TLS 1.3 and 1.2 to httpasm-serve held to TLS 1.2 (no downgrade sentinel)" \
+    "HTTP/1.1 over TLS 1.2" "$log"
+  log="$(logname "openssl-$tag-tls12-only-tls13")"
+  openssl_sclient "$tag" "$bin" "$env_lib" "$log" -tls1_3 -quiet
+  refused "openssl $tag: s_client held to TLS 1.3, refused by httpasm-serve held to TLS 1.2 (protocol_version)" "$log" \
+    "alert number 70|protocol version"
+  stop_serve
+
+  # httpasm-peer -> s_server held to TLS 1.2
+  for kind in rsa ecdsa ed25519; do
+    port="$(free_port)"
+    env $env_lib "$bin" s_server -accept "$port" -cert "$pki/$kind.crt" -key "$pki/$kind.key" -tls1_2 -www -quiet \
+      > "$(logname "openssl-$tag-tls12-sserver-$kind.server")" 2>&1 &
+    peer_pid=$!
+    wait_port "$port"
+    case "$kind" in
+      rsa) expect="suite=0xc02f" ;;
+      ecdsa) expect="suite=0xc02b scheme=0x0403" ;;
+      ed25519) expect="suite=0xc02b scheme=0x0807" ;;
+    esac
+    peer_case "openssl $tag: TLS 1.2 - httpasm-peer to s_server ($kind certificate)" "connected=1 version=0x0303 $expect" --port "$port"
+    peer_case "openssl $tag: TLS 1.2 - httpasm-peer validates s_server's $kind chain" "connected=1 version=0x0303 verified=1" \
+      --port "$port" --trust "$pki/ca.crt"
+    peer_case "openssl $tag: TLS 1.2 - httpasm-peer validates s_server's $kind chain for 127.0.0.1" \
+      "connected=1 version=0x0303 verified=1" --port "$port" --trust "$pki/ca.crt" --server-name none --identity 127.0.0.1
+    if [ "$kind" = rsa ]; then
+      # each suite (a TLS 1.3 suite offered brings its two TLS 1.2 twins; RSA's is taken) and curve
+      local s
+      for s in 0x1301:0xc02f 0x1302:0xc030 0x1303:0xcca8; do
+        peer_case "openssl $tag: TLS 1.2 - httpasm-peer to s_server, suite ${s#*:}" "connected=1 version=0x0303 suite=${s#*:}" \
+          --port "$port" --suites "${s%%:*}"
+      done
+      for g in 0x1d:0x001d 0x1e:0x001e 0x17:0x0017 0x18:0x0018 0x19:0x0019; do
+        peer_case "openssl $tag: TLS 1.2 - httpasm-peer to s_server, curve ${g#*:}" "connected=1 version=0x0303 group=${g#*:}" \
+          --port "$port" --groups "${g%%:*}" --shares 1
+      done
+    fi
+    if [ "$kind" = ecdsa ]; then
+      peer_fails "openssl $tag: TLS 1.2 - httpasm-peer refuses s_server's chain for another name" \
+        "connected=0 alert=42 alert_from=ours" --port "$port" --trust "$pki/ca.crt" --server-name other.example
+      peer_fails "openssl $tag: TLS 1.2 - httpasm-peer refuses s_server's chain under no anchor it holds" \
+        "connected=0 alert=48 alert_from=ours" --port "$port" --trust "$pki/client-ecdsa.leaf"
+    fi
+    stop_peer
+  done
+  # client authentication (-Verify 1: a certificate required) and a resumption by ticket
+  port="$(free_port)"
+  env $env_lib "$bin" s_server -accept "$port" -cert "$pki/rsa.crt" -key "$pki/rsa.key" -tls1_2 -www -quiet \
+    -Verify 1 -CAfile "$pki/ca.crt" > "$(logname "openssl-$tag-tls12-sserver-auth.server")" 2>&1 &
+  peer_pid=$!
+  wait_port "$port"
+  rm -f "$work/peer-session12.bin"
+  peer_case "openssl $tag: TLS 1.2 - httpasm-peer authenticates to s_server -Verify (ECDSA client certificate)" \
+    "connected=1 version=0x0303" --port "$port" --cert "$pki/client-ecdsa.crt" --key "$pki/client-ecdsa.key" \
+    --session-out "$work/peer-session12.bin"
+  if [ -s "$work/peer-session12.bin" ]; then
+    peer_case "openssl $tag: TLS 1.2 - httpasm-peer resumes with s_server's ticket (RFC 5077)" "connected=1 version=0x0303 resumed=2" \
+      --port "$port" --cert "$pki/client-ecdsa.crt" --key "$pki/client-ecdsa.key" --session-in "$work/peer-session12.bin"
+  else
+    result "openssl $tag: TLS 1.2 - httpasm-peer got a session from s_server's ticket" 1
+  fi
+  peer_case "openssl $tag: TLS 1.2 - httpasm-peer authenticates to s_server -Verify (RSA client certificate)" \
+    "connected=1 version=0x0303" --port "$port" --cert "$pki/client-rsa.crt" --key "$pki/client-rsa.key"
+  # (no certificate: our empty Certificate, which s_server -Verify refuses - TLS 1.2's
+  # handshake_failure, not TLS 1.3's certificate_required)
+  peer_fails "openssl $tag: TLS 1.2 - s_server -Verify refuses httpasm-peer's empty certificate (handshake_failure)" \
+    "connected=0 alert=40 alert_from=peer" --port "$port"
+  stop_peer
+  if [ "$tag" != system ]; then
+    port="$(free_port)"
+    env $env_lib "$bin" s_server -accept "$port" -cert "$pki/rsa.crt" -key "$pki/rsa.key" -tls1_2 -no_ems -www -quiet \
+      > "$(logname "openssl-$tag-tls12-sserver-no-ems.server")" 2>&1 &
+    peer_pid=$!
+    wait_port "$port"
+    peer_fails "openssl $tag: TLS 1.2 - httpasm-peer refuses a server without the extended master secret (handshake_failure)" \
+      "connected=0 alert=40 alert_from=ours" --port "$port"
+    stop_peer
+  fi
+}
+
 # ===== GnuTLS: gnutls-cli against httpasm-serve, httpasm-peer against gnutls-serv
 peer_gnutls() {
   command -v gnutls-cli >/dev/null && command -v gnutls-serv >/dev/null || { skip gnutls "gnutls-bin is not installed"; return; }
@@ -421,6 +726,113 @@ peer_gnutls() {
   stop_peer
 }
 
+# tls12_gnutls: (M3 step 10c) GnuTLS over TLS 1.2, both ways (its priority NORMAL with TLS 1.2
+# alone).
+#   gnutls-cli -> httpasm-serve offering both: each curve and suite, a resumption by ticket (-r),
+#     client authentication (RSA, validated), a hello without the extended master secret refused
+#     (%NO_SESSION_HASH: handshake_failure), renegotiation refused with a warning - and
+#     gnutls-cli's default priority (TLS 1.3 first) against httpasm-serve held to TLS 1.2 (GnuTLS
+#     checks the sentinel too).
+#   httpasm-peer -> gnutls-serv held to TLS 1.2: each curve and suite, a ticket and its
+#     resumption, its certificate request declined and answered (RSA), the chain validated, and a
+#     server without the extended master secret refused (ours, handshake_failure).
+tls12_gnutls() {
+  command -v gnutls-cli >/dev/null && command -v gnutls-serv >/dev/null || { skip "gnutls (TLS 1.2)" "gnutls-bin is not installed"; return; }
+  local log g s port base12="NORMAL:-VERS-ALL:+VERS-TLS1.2"
+  start_serve --cert "$pki/rsa.crt" --key "$pki/rsa.key" --alpn http/1.1
+  for g in X25519:0x001d X448:0x001e SECP256R1:0x0017 SECP384R1:0x0018 SECP521R1:0x0019; do
+    log="$(logname "gnutls-tls12-cli-group-${g%%:*}")"
+    held_request | gnutls-cli --insecure --port "$serve_port" --priority "$base12:-GROUP-ALL:+GROUP-${g%%:*}" localhost > "$log" 2>&1
+    page_has "gnutls: TLS 1.2 - gnutls-cli curve ${g%%:*}" "over TLS 1.2: suite 0x[0-9a-f]*, group ${g#*:}," "$log"
+  done
+  for s in AES-128-GCM:0xc02f AES-256-GCM:0xc030 CHACHA20-POLY1305:0xcca8; do
+    log="$(logname "gnutls-tls12-cli-suite-${s%%:*}")"
+    held_request | gnutls-cli --insecure --port "$serve_port" --priority "$base12:-CIPHER-ALL:+${s%%:*}" localhost > "$log" 2>&1
+    page_has "gnutls: TLS 1.2 - gnutls-cli suite ${s%%:*}" "over TLS 1.2: suite ${s#*:}," "$log"
+  done
+  log="$(logname "gnutls-tls12-cli-resume")"
+  # (the request on the second, resumed connection: -r's first only handshakes)
+  held_request | gnutls-cli --insecure --port "$serve_port" --priority "$base12" -r localhost > "$log" 2>&1
+  grep -q "This is a resumed session" "$log" && grep -q "over TLS 1.2: suite 0xc02f, group 0x0000, scheme 0x0000, resumed" "$log"
+  result "gnutls: TLS 1.2 - gnutls-cli resumes with httpasm-serve's ticket (-r)" $? "$(grep -i -E "resum|over TLS" "$log" | head -3 | tr '\n' ' ')"
+  log="$(logname "gnutls-tls12-cli-no-ems")"
+  get_request | gnutls-cli --insecure --port "$serve_port" --priority "$base12:%NO_SESSION_HASH" localhost > "$log" 2>&1
+  refused "gnutls: TLS 1.2 - httpasm-serve refuses a hello without the extended master secret (handshake_failure)" "$log" \
+    "Received alert \[40\]"
+  stop_serve
+  start_serve --cert "$pki/rsa.crt" --key "$pki/rsa.key" --alpn http/1.1 --client-auth require --client-trust "$pki/ca.crt"
+  log="$(logname "gnutls-tls12-cli-client-auth")"
+  held_request | gnutls-cli --insecure --port "$serve_port" --priority "$base12" \
+    --x509certfile "$pki/client-rsa.crt" --x509keyfile "$pki/client-rsa.key" localhost > "$log" 2>&1
+  page_has "gnutls: TLS 1.2 - httpasm-serve validates gnutls-cli's RSA certificate" "over TLS 1.2: .*client verified" "$log"
+  stop_serve
+  # renegotiation on the echo server (--inline-commands' ^renegotiate^, a second after the first
+  # line so its echo is read first - GnuTLS takes application data amid a handshake as an error).
+  # Our refusal is a warning no_renegotiation, which GnuTLS takes as such: it resets the handshake
+  # and gnutls-cli, retrying every non-fatal error, renegotiates again on the same connection -
+  # each refused alike - until GnuTLS's own epochs run out (16, its "internal error"). Two warnings
+  # at least prove the connection outlived a refusal; the output bounded in case a GnuTLS has no
+  # such limit.
+  start_serve --cert "$pki/rsa.crt" --key "$pki/rsa.key" --echo on
+  log="$(logname "gnutls-tls12-cli-renegotiation")"
+  { printf 'before the renegotiation\n'; sleep 1; printf '^renegotiate^\n'; sleep 2; } \
+    | timeout 20 gnutls-cli --insecure --port "$serve_port" --priority "$base12" --inline-commands localhost 2>&1 | head -n 400 > "$log"
+  # (every alert received the warning: no other, fatal or not, among them)
+  local refusals
+  refusals="$(grep -c "Received alert \[100\]" "$log")"
+  [ "$refusals" -ge 2 ] && [ "$(grep -c "Received alert" "$log")" = "$refusals" ] && grep -q "before the renegotiation" "$log"
+  result "gnutls: TLS 1.2 - httpasm-serve refuses gnutls-cli's renegotiations with a warning, the connection kept" $? \
+    "$(grep -E "alert|before" "$log" | head -4 | tr '\n' ' ')"
+  stop_serve
+  # httpasm-serve held to TLS 1.2: gnutls-cli's default priority, TLS 1.3 first
+  start_serve --cert "$pki/rsa.crt" --key "$pki/rsa.key" --alpn http/1.1 --versions 1.2
+  log="$(logname "gnutls-tls12-only")"
+  held_request | gnutls-cli --insecure --port "$serve_port" localhost > "$log" 2>&1
+  page_has "gnutls: gnutls-cli offering TLS 1.3 and 1.2 to httpasm-serve held to TLS 1.2 (no downgrade sentinel)" \
+    "HTTP/1.1 over TLS 1.2" "$log"
+  stop_serve
+
+  # httpasm-peer -> gnutls-serv held to TLS 1.2
+  port="$(free_port)"
+  gnutls-serv --http --port "$port" --priority "$base12" --x509certfile "$pki/rsa.crt" --x509keyfile "$pki/rsa.key" \
+    > "$(logname gnutls-tls12-serv.server)" 2>&1 &
+  peer_pid=$!
+  wait_port "$port"
+  for g in 0x1d:0x001d 0x1e:0x001e 0x17:0x0017 0x18:0x0018 0x19:0x0019; do
+    peer_case "gnutls: TLS 1.2 - httpasm-peer to gnutls-serv, curve ${g#*:}" "connected=1 version=0x0303 group=${g#*:}" \
+      --port "$port" --groups "${g%%:*}" --shares 1
+  done
+  for s in 0x1301:0xc02f 0x1302:0xc030 0x1303:0xcca8; do
+    peer_case "gnutls: TLS 1.2 - httpasm-peer to gnutls-serv, suite ${s#*:}" "connected=1 version=0x0303 suite=${s#*:}" \
+      --port "$port" --suites "${s%%:*}"
+  done
+  rm -f "$work/peer-session12.bin"
+  peer_case "gnutls: TLS 1.2 - httpasm-peer gets gnutls-serv's ticket" "connected=1 version=0x0303" --port "$port" \
+    --session-out "$work/peer-session12.bin"
+  if [ -s "$work/peer-session12.bin" ]; then
+    peer_case "gnutls: TLS 1.2 - httpasm-peer resumes with it (RFC 5077)" "connected=1 version=0x0303 resumed=2" --port "$port" \
+      --session-in "$work/peer-session12.bin"
+  else
+    result "gnutls: TLS 1.2 - httpasm-peer got a session from gnutls-serv's ticket" 1
+  fi
+  peer_case "gnutls: TLS 1.2 - httpasm-peer declines gnutls-serv's certificate request" "connected=1 version=0x0303" --port "$port"
+  peer_case "gnutls: TLS 1.2 - httpasm-peer authenticates to gnutls-serv (RSA)" "connected=1 version=0x0303" --port "$port" \
+    --cert "$pki/client-rsa.crt" --key "$pki/client-rsa.key"
+  peer_case "gnutls: TLS 1.2 - httpasm-peer authenticates to gnutls-serv (ECDSA)" "connected=1 version=0x0303" --port "$port" \
+    --cert "$pki/client-ecdsa.crt" --key "$pki/client-ecdsa.key"
+  peer_case "gnutls: TLS 1.2 - httpasm-peer validates gnutls-serv's chain" "connected=1 version=0x0303 verified=1" --port "$port" \
+    --trust "$pki/ca.crt"
+  stop_peer
+  port="$(free_port)"
+  gnutls-serv --http --port "$port" --priority "$base12:%NO_SESSION_HASH" --x509certfile "$pki/rsa.crt" --x509keyfile "$pki/rsa.key" \
+    > "$(logname gnutls-tls12-serv-no-ems.server)" 2>&1 &
+  peer_pid=$!
+  wait_port "$port"
+  peer_fails "gnutls: TLS 1.2 - httpasm-peer refuses a server without the extended master secret (handshake_failure)" \
+    "connected=0 alert=40 alert_from=ours" --port "$port"
+  stop_peer
+}
+
 # ===== BoringSSL's bssl, built from the BoGo pin's source (cmake, ninja; tests/bogo/run.sh
 # fetches it, so does this)
 bssl_build() {
@@ -492,6 +904,61 @@ peer_bssl() {
   wait_port "$port"
   peer_case "bssl: httpasm-peer's ECH accepted by bssl server" "connected=1 ech=accepted" --port "$port" --ech-configs "$ech/list"
   stop_peer
+}
+
+# tls12_bssl: (M3 step 10c) BoringSSL's bssl over TLS 1.2, both ways: bssl client held to TLS 1.2
+# (-max-version) against httpasm-serve offering both - its curves, a resumption (-test-resumption:
+# two connections, the second offering the first's ticket) - and offering both against
+# httpasm-serve held to TLS 1.2 (BoringSSL, a TLS 1.3 client, refuses the downgrade sentinel);
+# httpasm-peer against bssl server held to TLS 1.2 - each key kind (Ed25519 too), its chain
+# validated, a ticket and its resumption. Skipped when bssl cannot be built.
+tls12_bssl() {
+  local bssl
+  bssl="$(bssl_build)" || { skip "bssl (TLS 1.2)" "bssl could not be built (cmake, ninja, go)"; return; }
+  local log g port kind expect
+  start_serve --cert "$pki/rsa.crt" --key "$pki/rsa.key" --alpn http/1.1
+  for g in X25519:0x001d P-256:0x0017 P-384:0x0018 P-521:0x0019; do
+    log="$(logname "bssl-tls12-client-${g%%:*}")"
+    get_request | timeout 10 "$bssl" client -connect "127.0.0.1:$serve_port" -server-name localhost -max-version tls1.2 \
+      -curves "${g%%:*}" > "$log" 2>&1
+    page_has "bssl: TLS 1.2 - client curve ${g%%:*}" "over TLS 1.2: suite 0x[0-9a-f]*, group ${g#*:}," "$log"
+  done
+  log="$(logname "bssl-tls12-client-resumption")"
+  get_request | timeout 10 "$bssl" client -connect "127.0.0.1:$serve_port" -server-name localhost -max-version tls1.2 \
+    -test-resumption > "$log" 2>&1
+  grep -q "Resumed session: yes" "$log" && grep -q "over TLS 1.2: suite 0xc02f, group 0x0000, scheme 0x0000, resumed" "$log"
+  result "bssl: TLS 1.2 - client resumes with httpasm-serve's ticket (-test-resumption)" $? \
+    "$(grep -E "Resumed|over TLS" "$log" | head -3 | tr '\n' ' ')"
+  stop_serve
+  start_serve --cert "$pki/ecdsa.crt" --key "$pki/ecdsa.key" --alpn http/1.1 --versions 1.2
+  log="$(logname "bssl-tls12-only")"
+  get_request | timeout 10 "$bssl" client -connect "127.0.0.1:$serve_port" -server-name localhost > "$log" 2>&1
+  page_has "bssl: client offering TLS 1.3 and 1.2 to httpasm-serve held to TLS 1.2 (no downgrade sentinel)" \
+    "HTTP/1.1 over TLS 1.2: suite 0xc02b," "$log"
+  stop_serve
+  # (-loop: bssl server takes one connection and exits without it - wait_port's probe is one)
+  for kind in rsa ecdsa ed25519; do
+    port="$(free_port)"
+    timeout 60 "$bssl" server -accept "$port" -cert "$pki/$kind.crt" -key "$pki/$kind.key" -max-version tls1.2 -www -loop \
+      > "$(logname "bssl-tls12-server-$kind.server")" 2>&1 &
+    peer_pid=$!
+    wait_port "$port"
+    case "$kind" in
+      rsa) expect="suite=0xc02f" ;;
+      ecdsa) expect="suite=0xc02b scheme=0x0403" ;;
+      ed25519) expect="suite=0xc02b scheme=0x0807" ;;
+    esac
+    rm -f "$work/peer-session12.bin"
+    peer_case "bssl: TLS 1.2 - httpasm-peer validates bssl server's $kind chain" "connected=1 version=0x0303 $expect verified=1" \
+      --port "$port" --trust "$pki/ca.crt" --session-out "$work/peer-session12.bin"
+    if [ -s "$work/peer-session12.bin" ]; then
+      peer_case "bssl: TLS 1.2 - httpasm-peer resumes with bssl server's ticket ($kind)" "connected=1 version=0x0303 resumed=2" \
+        --port "$port" --session-in "$work/peer-session12.bin"
+    else
+      result "bssl: TLS 1.2 - httpasm-peer got a session from bssl server's ticket ($kind)" 1
+    fi
+    stop_peer
+  done
 }
 
 # ===== rustls's examples at the pin (cargo)
@@ -570,8 +1037,97 @@ peer_rustls() {
   stop_peer
 }
 
+# tls12_rustls: (M3 step 10c) rustls's examples over TLS 1.2, both ways: tlsclient-mio held to TLS
+# 1.2 (--protover 1.2) against httpasm-serve offering both - each suite of each key kind, its key
+# exchanges, client authentication (ECDSA) - and offering both against httpasm-serve held to TLS
+# 1.2 (rustls, a TLS 1.3 client, refuses the downgrade sentinel); httpasm-peer against
+# tlsserver-mio held to TLS 1.2 - each key kind (Ed25519 too), its chain validated, its tickets
+# (--tickets: its session cache alone would resume by session id, which our client never offers)
+# and their resumption, client authentication required. tlsclient-mio's --http sends HTTP/1.0,
+# so its pages say "HTTP/1.0 over TLS 1.2"; the address is given, not localhost (see peer_rustls).
+tls12_rustls() {
+  local bin
+  bin="$(rustls_build)" || { skip "rustls (TLS 1.2)" "rustls's examples could not be built (cargo)"; return; }
+  local log host=127.0.0.1 kind s k port expect
+  for kind in rsa ecdsa; do
+    start_serve --cert "$pki/$kind.crt" --key "$pki/$kind.key" --alpn http/1.1
+    local suites="TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256:0xc02b TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384:0xc02c TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256:0xcca9"
+    [ "$kind" = rsa ] && suites="TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256:0xc02f TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384:0xc030 TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256:0xcca8"
+    for s in $suites; do
+      log="$(logname "rustls-tls12-client-${s%%:*}")"
+      timeout 20 "$bin/tlsclient-mio" --http --port "$serve_port" --protover 1.2 --suite "${s%%:*}" --insecure "$host" > "$log" 2>&1
+      page_has "rustls: TLS 1.2 - tlsclient-mio suite ${s%%:*}" "over TLS 1.2: suite ${s#*:}," "$log"
+    done
+    stop_serve
+  done
+  start_serve --cert "$pki/rsa.crt" --key "$pki/rsa.key" --alpn http/1.1
+  for k in X25519:0x001d secp256r1:0x0017 secp384r1:0x0018; do
+    log="$(logname "rustls-tls12-client-${k%%:*}")"
+    timeout 20 "$bin/tlsclient-mio" --http --port "$serve_port" --protover 1.2 --key-exchange "${k%%:*}" --insecure "$host" > "$log" 2>&1
+    page_has "rustls: TLS 1.2 - tlsclient-mio key exchange ${k%%:*}" "over TLS 1.2: suite 0x[0-9a-f]*, group ${k#*:}," "$log"
+  done
+  stop_serve
+  start_serve --cert "$pki/rsa.crt" --key "$pki/rsa.key" --alpn http/1.1 --client-auth require --client-trust "$pki/ca.crt"
+  log="$(logname rustls-tls12-client-auth)"
+  timeout 20 "$bin/tlsclient-mio" --http --port "$serve_port" --protover 1.2 --insecure --auth-key "$pki/client-ecdsa.key" \
+    --auth-certs "$pki/client-ecdsa.crt" "$host" > "$log" 2>&1
+  page_has "rustls: TLS 1.2 - httpasm-serve validates tlsclient-mio's ECDSA certificate" "over TLS 1.2: .*client verified" "$log"
+  stop_serve
+  start_serve --cert "$pki/ecdsa.crt" --key "$pki/ecdsa.key" --alpn http/1.1 --versions 1.2
+  log="$(logname rustls-tls12-only)"
+  timeout 20 "$bin/tlsclient-mio" --http --port "$serve_port" --insecure "$host" > "$log" 2>&1
+  page_has "rustls: tlsclient-mio offering TLS 1.3 and 1.2 to httpasm-serve held to TLS 1.2 (no downgrade sentinel)" \
+    "over TLS 1.2: suite 0xc02b," "$log"
+  stop_serve
+  for kind in rsa ecdsa ed25519; do
+    port="$(free_port)"
+    timeout 60 "$bin/tlsserver-mio" --port "$port" --certs "$pki/$kind.crt" --key "$pki/$kind.key" --protover 1.2 --tickets http \
+      > "$(logname "rustls-tls12-server-$kind.server")" 2>&1 &
+    peer_pid=$!
+    wait_port "$port"
+    case "$kind" in
+      rsa) expect="suite=0xc02f" ;;
+      ecdsa) expect="suite=0xc02b scheme=0x0403" ;;
+      ed25519) expect="suite=0xc02b scheme=0x0807" ;;
+    esac
+    rm -f "$work/peer-session12.bin"
+    peer_case "rustls: TLS 1.2 - httpasm-peer validates tlsserver-mio's $kind chain" "connected=1 version=0x0303 $expect verified=1" \
+      --port "$port" --trust "$pki/ca.crt" --session-out "$work/peer-session12.bin"
+    if [ -s "$work/peer-session12.bin" ]; then
+      peer_case "rustls: TLS 1.2 - httpasm-peer resumes with tlsserver-mio's ticket ($kind)" "connected=1 version=0x0303 resumed=2" \
+        --port "$port" --session-in "$work/peer-session12.bin"
+    else
+      result "rustls: TLS 1.2 - httpasm-peer got a session from tlsserver-mio's ticket ($kind)" 1
+    fi
+    stop_peer
+  done
+  port="$(free_port)"
+  timeout 60 "$bin/tlsserver-mio" --port "$port" --certs "$pki/rsa.crt" --key "$pki/rsa.key" --protover 1.2 \
+    --auth "$pki/ca.crt" --require-auth http > "$(logname rustls-tls12-server-auth.server)" 2>&1 &
+  peer_pid=$!
+  wait_port "$port"
+  peer_case "rustls: TLS 1.2 - httpasm-peer authenticates to tlsserver-mio --require-auth (ECDSA)" "connected=1 version=0x0303" \
+    --port "$port" --cert "$pki/client-ecdsa.crt" --key "$pki/client-ecdsa.key"
+  peer_case "rustls: TLS 1.2 - httpasm-peer authenticates to tlsserver-mio --require-auth (RSA)" "connected=1 version=0x0303" \
+    --port "$port" --cert "$pki/client-rsa.crt" --key "$pki/client-rsa.key"
+  stop_peer
+}
+
 # ===== the browsers' engines through Playwright: Chromium (BoringSSL) and Firefox (NSS)
-peer_browsers() {
+
+# playwright_ready's outcome, kept for the run: "" (not tried yet), ready, or failed.
+playwright_state=""
+
+# playwright_ready NAME: (10c: taken out of peer_browsers, which tls12_browsers shares it with)
+# Playwright's venv at the pin with its Chromium and Firefox builds, installed when missing - once
+# per run: the outcome is kept, so the second peer asking neither installs again nor runs
+# `playwright install` (with its system libraries' apt step) twice. Returns 1, NAME skipped, when
+# they cannot be installed.
+playwright_ready() {
+  case "$playwright_state" in
+    ready) return 0 ;;
+    failed) skip "$1" "Playwright or its browsers could not be installed (see $(logname playwright-install))"; return 1 ;;
+  esac
   local venv="$cache/playwright-venv"
   # the browser builds from Microsoft's download host, its downloader resolving IPv4 first (in WSL,
   # which has no IPv6 route out, node's download stalled at 0% on every host while curl fetched
@@ -583,10 +1139,16 @@ peer_browsers() {
   if [ ! -x "$venv/bin/python" ] || ! "$venv/bin/pip" show playwright 2>/dev/null | grep -qx "Version: $playwright_version"; then
     { [ -x "$venv/bin/python" ] || python3 -m venv "$venv"; } >/dev/null 2>&1 \
       && "$venv/bin/pip" install -q "playwright==$playwright_version" >/dev/null 2>&1 \
-      || { skip browsers "Playwright could not be installed"; return; }
+      || { playwright_state=failed; skip "$1" "Playwright could not be installed"; return 1; }
   fi
   "$venv/bin/python" -m playwright install "${deps[@]}" chromium firefox > "$(logname playwright-install)" 2>&1 \
-    || { skip browsers "Playwright's browsers could not be installed"; return; }
+    || { playwright_state=failed; skip "$1" "Playwright's browsers could not be installed"; return 1; }
+  playwright_state=ready
+}
+
+peer_browsers() {
+  playwright_ready browsers || return
+  local venv="$cache/playwright-venv"
   start_serve --cert "$pki/ecdsa.crt" --key "$pki/ecdsa.key"
   local browser log
   for browser in chromium firefox; do
@@ -594,6 +1156,31 @@ peer_browsers() {
     timeout 120 "$venv/bin/python" "$here/tests/interop/browser.py" "$browser" "https://localhost:$serve_port/" > "$log" 2>&1
     page_has "browsers: $browser loads httpasm-serve's page over HTTP/2" "HTTP/2 over TLS 1.3" "$log"
   done
+  stop_serve
+}
+
+# tls12_browsers: (M3 step 10c) the browsers' engines over TLS 1.2, HTTP/2 on it (RFC 9113 9.2):
+# Chromium and Firefox offering both against httpasm-serve held to TLS 1.2, each key kind - its
+# ServerHello without the downgrade sentinel, which both check (BoringSSL and NSS as TLS 1.3
+# clients) - and Firefox held to TLS 1.2 (browser.py's tls12: security.tls.version.max 3) against
+# httpasm-serve offering both. No switch holds Chromium to TLS 1.2 (its --ssl-version-max is gone:
+# Playwright 1.56's Chromium given it spoke TLS 1.3, 2026-12-05).
+tls12_browsers() {
+  playwright_ready "browsers (TLS 1.2)" || return
+  local venv="$cache/playwright-venv" browser kind log
+  for kind in ecdsa rsa; do
+    start_serve --cert "$pki/$kind.crt" --key "$pki/$kind.key" --versions 1.2
+    for browser in chromium firefox; do
+      log="$(logname "browser-tls12-$browser-$kind")"
+      timeout 120 "$venv/bin/python" "$here/tests/interop/browser.py" "$browser" "https://localhost:$serve_port/" > "$log" 2>&1
+      page_has "browsers: $browser loads httpasm-serve held to TLS 1.2 over HTTP/2 ($kind certificate)" "HTTP/2 over TLS 1.2" "$log"
+    done
+    stop_serve
+  done
+  start_serve --cert "$pki/ecdsa.crt" --key "$pki/ecdsa.key"
+  log="$(logname browser-tls12-firefox-held)"
+  timeout 120 "$venv/bin/python" "$here/tests/interop/browser.py" firefox "https://localhost:$serve_port/" tls12 > "$log" 2>&1
+  page_has "browsers: firefox held to TLS 1.2 loads httpasm-serve's page over HTTP/2" "HTTP/2 over TLS 1.2: suite 0xc02b," "$log"
   stop_serve
 }
 
@@ -637,6 +1224,54 @@ CONF
   stop_peer
 }
 
+# tls12_nginx: (M3 step 10c) nginx held to TLS 1.2 (ssl_protocols TLSv1.2; its ECDSA certificate,
+# HTTP/2 on the listener - nginx 1.24's "listen ... http2", its "http2 on" being 1.25's) as a
+# server to httpasm-peer: a GET, the chain validated, a ticket and its resumption, ALPN choosing h2.
+tls12_nginx() {
+  command -v nginx >/dev/null || { skip "nginx (TLS 1.2)" "nginx is not installed"; return; }
+  local port d="$work/nginx"
+  port="$(free_port)"
+  mkdir -p "$d/tmp"
+  cat > "$d/nginx12.conf" <<CONF
+daemon off;
+master_process off;
+worker_processes 1;
+pid $d/nginx12.pid;
+error_log $d/error12.log;
+events { worker_connections 64; }
+http {
+  access_log off;
+  client_body_temp_path $d/tmp/body; proxy_temp_path $d/tmp/proxy; fastcgi_temp_path $d/tmp/fastcgi;
+  uwsgi_temp_path $d/tmp/uwsgi; scgi_temp_path $d/tmp/scgi;
+  server {
+    listen 127.0.0.1:$port ssl http2;
+    ssl_certificate $pki/ecdsa.crt;
+    ssl_certificate_key $pki/ecdsa.key;
+    ssl_protocols TLSv1.2;
+    ssl_session_tickets on;
+    location / { return 200 "nginx\n"; }
+  }
+}
+CONF
+  nginx -c "$d/nginx12.conf" > "$(logname nginx-tls12.server)" 2>&1 &
+  peer_pid=$!
+  wait_port "$port" || { result "nginx: TLS 1.2 - started" 1 "$(tail -c 300 "$(logname nginx-tls12.server)") $(tail -c 300 "$d/error12.log" 2>/dev/null)"; stop_peer; return; }
+  rm -f "$work/peer-session12.bin"
+  peer_case "nginx: TLS 1.2 - httpasm-peer GET" "connected=1 version=0x0303 suite=0xc02b first_line=HTTP/1.1~200~OK" --port "$port" \
+    --session-out "$work/peer-session12.bin"
+  peer_case "nginx: TLS 1.2 - httpasm-peer validates nginx's chain" "connected=1 version=0x0303 verified=1 first_line=HTTP/1.1~200~OK" \
+    --port "$port" --trust "$pki/ca.crt"
+  if [ -s "$work/peer-session12.bin" ]; then
+    peer_case "nginx: TLS 1.2 - httpasm-peer resumes with nginx's ticket" "connected=1 version=0x0303 resumed=2 first_line=HTTP/1.1~200~OK" \
+      --port "$port" --session-in "$work/peer-session12.bin"
+  else
+    result "nginx: TLS 1.2 - httpasm-peer got a session from nginx's ticket" 1
+  fi
+  peer_case "nginx: TLS 1.2 - httpasm-peer offering h2 and http/1.1 (nginx chooses h2)" "connected=1 version=0x0303 alpn=h2" \
+    --port "$port" --alpn h2,http/1.1 --request none
+  stop_peer
+}
+
 # peer_h2o: h2o (its own configuration in $work/h2o, a static file) as a server to httpasm-peer:
 # HTTP/1.1 over TLS 1.3, and ALPN where h2o chooses h2.
 peer_h2o() {
@@ -671,13 +1306,300 @@ CONF
   stop_peer
 }
 
+# tls12_h2o: (M3 step 10c) h2o held to TLS 1.2 as a server to httpasm-peer: a GET, the chain
+# validated, a ticket and its resumption, ALPN choosing h2. h2o 2.2.5's own max-version (and
+# maximum-version) left it speaking TLS 1.3 (2026-12-05), so OpenSSL holds it: OPENSSL_CONF names
+# a configuration whose system_default section sets MaxProtocol, which every SSL_CTX the process
+# makes takes (OpenSSL 1.1.0+ loads the configuration by default).
+tls12_h2o() {
+  command -v h2o >/dev/null || { skip "h2o (TLS 1.2)" "h2o is not installed"; return; }
+  local port d="$work/h2o"
+  port="$(free_port)"
+  mkdir -p "$d/www"
+  echo "h2o" > "$d/www/index.html"
+  cat > "$d/tls12.cnf" <<'CNF'
+openssl_conf = default_conf
+[default_conf]
+ssl_conf = ssl_sect
+[ssl_sect]
+system_default = system_default_sect
+[system_default_sect]
+MaxProtocol = TLSv1.2
+CNF
+  cat > "$d/h2o12.conf" <<CONF
+listen:
+  host: 127.0.0.1
+  port: $port
+  ssl:
+    certificate-file: $pki/rsa.crt
+    key-file: $pki/rsa.key
+pid-file: $d/h2o12.pid
+error-log: $d/error12.log
+hosts:
+  default:
+    paths:
+      /:
+        file.dir: $d/www
+CONF
+  OPENSSL_CONF="$d/tls12.cnf" h2o -c "$d/h2o12.conf" > "$(logname h2o-tls12.server)" 2>&1 &
+  peer_pid=$!
+  wait_port "$port" || { result "h2o: TLS 1.2 - started" 1 "$(tail -c 300 "$d/error12.log" 2>/dev/null)"; stop_peer; return; }
+  rm -f "$work/peer-session12.bin"
+  peer_case "h2o: TLS 1.2 - httpasm-peer GET" "connected=1 version=0x0303 suite=0xc02f first_line=HTTP/1.1~200~OK" --port "$port" \
+    --session-out "$work/peer-session12.bin"
+  peer_case "h2o: TLS 1.2 - httpasm-peer validates h2o's chain" "connected=1 version=0x0303 verified=1 first_line=HTTP/1.1~200~OK" \
+    --port "$port" --trust "$pki/ca.crt"
+  if [ -s "$work/peer-session12.bin" ]; then
+    peer_case "h2o: TLS 1.2 - httpasm-peer resumes with h2o's ticket" "connected=1 version=0x0303 resumed=2 first_line=HTTP/1.1~200~OK" \
+      --port "$port" --session-in "$work/peer-session12.bin"
+  else
+    result "h2o: TLS 1.2 - httpasm-peer got a session from h2o's ticket" 1
+  fi
+  peer_case "h2o: TLS 1.2 - httpasm-peer offering h2 and http/1.1 (h2o chooses h2)" "connected=1 version=0x0303 alpn=h2" \
+    --port "$port" --alpn h2,http/1.1 --request none
+  stop_peer
+}
+
+# ===== (M3 step 10c) Windows' SChannel, from WSL through its interop: curl.exe and .NET's SslStream
+# (tests/interop/schannel.cs) - only when the peer "schannel" is named
+
+# The Windows side's programs, set by schannel_tools: dotnet.exe, Windows' own curl.exe (its TLS is
+# SChannel's, where Git's or another curl.exe would bring its own), schannel.cs's Windows path.
+dotnet_exe=""; curl_exe=""; schannel_cs=""
+
+# schannel_tools: sets the Windows side's programs. Returns 1 when this is not WSL on Windows with
+# its interop (no wslpath, dotnet.exe or curl.exe), or the relay's tools are missing (socat, ss).
+schannel_tools() {
+  dotnet_exe="${HTTPASM_DOTNET_EXE:-/mnt/c/Program Files/dotnet/dotnet.exe}"
+  curl_exe="/mnt/c/Windows/System32/curl.exe"
+  [ -x "$dotnet_exe" ] && [ -x "$curl_exe" ] && command -v wslpath >/dev/null && command -v socat >/dev/null \
+    && command -v ss >/dev/null || return 1
+  schannel_cs="$(wslpath -w "$here/tests/interop/schannel.cs")"
+}
+
+# winpath FILE: FILE's path for a Windows program (\\wsl.localhost\... for WSL's own file system).
+winpath() { wslpath -w "$1"; }
+
+# schannel LOG ARGS...: schannel.cs on Windows (dotnet.exe through WSL's interop) with ARGS, its
+# output - carriage returns dropped - in LOG. Run again once, its first output kept in LOG above
+# the second's, when it found nothing listening within its 15 s: WSL's forwarding of Windows'
+# loopback missed a new listener once in 80 cases (2026-12-05), the next attempt reaching it - the
+# environment's, not a TLS outcome. Returns its (last) exit status (0 exchanged, 1 failed).
+schannel() {
+  local log="$1"
+  shift
+  "$dotnet_exe" run --file "$schannel_cs" -- "$@" 2>&1 | tr -d '\r' > "$log"
+  local status="${PIPESTATUS[0]}"
+  if grep -q "^error=TimeoutException: nothing listened" "$log"; then
+    echo "(run.sh: WSL's forwarding not there yet: once more)" >> "$log"
+    "$dotnet_exe" run --file "$schannel_cs" -- "$@" 2>&1 | tr -d '\r' >> "$log"
+    status="${PIPESTATUS[0]}"
+  fi
+  return "$status"
+}
+
+# schannel_client NAME TEXT ARGS...: schannel.cs's client mode against the running httpasm-serve
+# (ARGS after the port: the versions, then its options); passes when it exits 0 and its output (the
+# protocol=, cipher= and verified= lines, then the pages) holds TEXT.
+schannel_client() {
+  local name="$1" text="$2" log
+  shift 2
+  log="$(logname "$name")"
+  schannel "$log" client "$serve_port" "$@"
+  local status=$?
+  grep -q -- "$text" "$log" && [ "$status" = 0 ]
+  result "$name" $? "exit $status: $(tr '\n' ' ' < "$log" | head -c 400)"
+}
+
+# wait_listen PORT [SECONDS]: until something listens on 127.0.0.1:PORT (SECONDS at most, default
+# 10), seen in the socket table - not by connecting, which the relay would take as its one
+# connection (wait_port's probe). Returns 0 when it does.
+wait_listen() {
+  local i
+  for i in $(seq 1 $(( ${2:-10} * 20 ))); do
+    ss -Hltn "sport = :$1" | grep -q . && return 0
+    sleep 0.05
+  done
+  return 1
+}
+
+# schannel_server NAME EXPECT WINDOWS VERSIONS KIND [SERVER-OPTION...] -- PEER-ARGS...: httpasm-peer
+# against SChannel's server, one connection. A socat relay listens on a free port; schannel.cs's
+# server mode (VERSIONS, the test PKI's KIND chain and key, the options) connects to it from
+# Windows, then the relay listens on a second port, where httpasm-peer connects with PEER-ARGS (its
+# port added). Two verdicts: ours (EXPECT, its KEY=VALUE lines: peer_case, or peer_fails when
+# EXPECT holds connected=0 or status=1 - a connection that must fail) and SChannel's account
+# (WINDOWS: its KEY=VALUE lines, space-separated, "~" for a space; status=1 among them when
+# schannel.cs must fail - a refusal - else it must exit 0).
+schannel_server() {
+  local name="$1" expect="$2" windows="$3" versions="$4" kind="$5"
+  shift 5
+  local options=()
+  while [ $# -gt 0 ] && [ "$1" != -- ]; do options+=("$1"); shift; done
+  [ "${1:-}" = -- ] && shift
+  local first second relay windows_pid log kv
+  first="$(free_port)"; second="$(free_port)"
+  socat "TCP-LISTEN:$first,bind=127.0.0.1,reuseaddr" "TCP-LISTEN:$second,bind=127.0.0.1,reuseaddr" \
+    > "$(logname "$name.relay")" 2>&1 &
+  relay=$!
+  wait_listen "$first" || { result "$name" 1 "the relay never listened"; kill "$relay" 2>/dev/null; return; }
+  log="$(logname "$name.windows")"
+  schannel "$log" server "$first" "$versions" "$(winpath "$pki/$kind.crt")" "$(winpath "$pki/$kind.key")" "${options[@]}" &
+  windows_pid=$!
+  # (the relay listens on the second port once SChannel's connection reached the first: up to
+  # schannel()'s two attempts of 15 s, and dotnet.exe's start before each)
+  if wait_listen "$second" 40; then
+    # (a refusal - ours or SChannel's - ends the connection: httpasm-peer must exit 1 then. A
+    # client certificate the server refuses comes back as SChannel's alert after the handshake,
+    # in both versions - .NET judges the client's chain once SChannel completed the handshake
+    # (2026-12-05: TLS 1.2's Finished came first, then alert 48) - so httpasm-peer may say
+    # connected=1, with no data, which peer_fails takes as a failure too)
+    local fails=0 our=()
+    for kv in $expect; do
+      case "$kv" in
+        status=1) fails=1 ;;
+        connected=0) fails=1; our+=("$kv") ;;
+        *) our+=("$kv") ;;
+      esac
+    done
+    if [ "$fails" = 1 ]; then
+      peer_fails "$name" "${our[*]}" --port "$second" "$@"
+    else
+      peer_case "$name" "${our[*]}" --port "$second" "$@"
+    fi
+  else
+    result "$name" 1 "SChannel's server never reached the relay: $(tr '\n' ' ' < "$log" | head -c 300)"
+  fi
+  # (SChannel's server ends with its connection; the relay's end ends it otherwise)
+  kill "$relay" 2>/dev/null
+  wait "$relay" 2>/dev/null
+  wait "$windows_pid"
+  local status=$? want=0
+  for kv in $windows; do
+    [ "$kv" = status=1 ] && { want=1; continue; }
+    kv="${kv//\~/ }"
+    grep -qx -- "$kv" "$log" || { result "$name (SChannel's account)" 1 "no $kv in: $(tr '\n' ' ' < "$log" | head -c 400)"; return; }
+  done
+  [ "$status" = "$want" ]
+  result "$name (SChannel's account)" $? "exit $status (wanted $want): $(tr '\n' ' ' < "$log" | head -c 400)"
+}
+
+# peer_schannel: TLS 1.3 with SChannel - Windows' curl.exe and SslStream against httpasm-serve (each
+# key kind, the chain validated by Windows' chain engine, a resumption from SChannel's session
+# cache, client certificates validated by ours), and httpasm-peer against SslStream's server
+# (each key kind, its chain validated by ours, ours validated by SChannel's).
+peer_schannel() {
+  schannel_tools || { skip schannel "not WSL on Windows with its interop (dotnet.exe, curl.exe, wslpath), or no socat or ss"; return; }
+  local kind log ca
+  ca="$(winpath "$pki/ca.crt")"
+  for kind in rsa ecdsa; do
+    start_serve --cert "$pki/$kind.crt" --key "$pki/$kind.key" --alpn http/1.1
+    log="$(logname "schannel-curl-$kind")"
+    # (--retry-connrefused: WSL's forwarding of a listener it just saw takes a moment)
+    "$curl_exe" -sSk --tlsv1.3 --retry 5 --retry-connrefused --retry-delay 1 "https://localhost:$serve_port/" 2>&1 | tr -d '\r' > "$log"
+    page_has "schannel: curl.exe to httpasm-serve over TLS 1.3 ($kind certificate)" "HTTP/1.1 over TLS 1.3" "$log"
+    schannel_client "schannel: SslStream to httpasm-serve over TLS 1.3 ($kind), its chain validated by Windows" \
+      "^verified=1" 1.3 --trust "$ca"
+    stop_serve
+  done
+  start_serve --cert "$pki/rsa.crt" --key "$pki/rsa.key" --alpn http/1.1
+  schannel_client "schannel: SslStream resumes with httpasm-serve's TLS 1.3 ticket" \
+    "over TLS 1.3: suite 0x[0-9a-f]*, group 0x[0-9a-f]*, scheme 0x[0-9a-f]*, resumed" 1.3 --resume
+  schannel_client "schannel: SslStream offering TLS 1.3 and 1.2 speaks TLS 1.3" "^protocol=Tls13" both
+  # the control: Windows' validation is no formality - under an anchor that did not issue the chain
+  # (a client's leaf) it refuses, and the handshake with it
+  log="$(logname "schannel-foreign-anchor")"
+  schannel "$log" client "$serve_port" 1.3 --trust "$(winpath "$pki/client-ecdsa.leaf")"
+  refused "schannel: Windows refuses httpasm-serve's chain under an anchor that did not issue it (the control)" "$log" \
+    "error=.*RemoteCertificateValidationCallback"
+  stop_serve
+  start_serve --cert "$pki/ecdsa.crt" --key "$pki/ecdsa.key" --alpn http/1.1 --client-auth require --client-trust "$pki/ca.crt"
+  for kind in client-ecdsa client-rsa; do
+    schannel_client "schannel: httpasm-serve validates SslStream's ${kind#client-} certificate over TLS 1.3" \
+      "over TLS 1.3: .*client verified" 1.3 --cert "$(winpath "$pki/$kind.leaf")" --key "$(winpath "$pki/$kind.key")"
+  done
+  stop_serve
+  for kind in rsa ecdsa; do
+    schannel_server "schannel: httpasm-peer to SslStream's server over TLS 1.3 ($kind), its chain validated" \
+      "connected=1 version=0x0304 verified=1 first_line=HTTP/1.1~200~OK" "protocol=Tls13 client_certificate=none" 1.3 "$kind" \
+      -- --trust "$pki/ca.crt"
+  done
+  schannel_server "schannel: SslStream's server validates httpasm-peer's certificate over TLS 1.3" \
+    "connected=1 version=0x0304 first_line=HTTP/1.1~200~OK" "protocol=Tls13 client_verified=1" 1.3 rsa \
+    --client-auth --client-trust "$ca" -- --cert "$pki/client-ecdsa.crt" --key "$pki/client-ecdsa.key"
+  schannel_server "schannel: httpasm-peer to SslStream's server offering TLS 1.3 and 1.2 speaks TLS 1.3" \
+    "connected=1 version=0x0304" "protocol=Tls13" both rsa --
+  # the refusals, both ways: ours of SChannel's chain under an anchor that did not issue it
+  # (unknown_ca), SChannel's of our server-purpose certificate offered as a client's
+  schannel_server "schannel: httpasm-peer refuses SslStream's chain under no anchor it holds over TLS 1.3" \
+    "connected=0 alert=48 alert_from=ours" "status=1" 1.3 rsa -- --trust "$pki/client-ecdsa.leaf"
+  schannel_server "schannel: SslStream's server refuses httpasm-peer's server-purpose certificate over TLS 1.3" \
+    "status=1 alert_from=peer" "status=1" 1.3 rsa --client-auth --client-trust "$ca" -- --cert "$pki/ecdsa.crt" --key "$pki/ecdsa.key"
+}
+
+# tls12_schannel: TLS 1.2 with SChannel - curl.exe and SslStream held to TLS 1.2 against
+# httpasm-serve (each key kind, the chain validated by Windows, a resumption by ticket, client
+# certificates), SslStream offering both against httpasm-serve held to TLS 1.2 (SChannel, a TLS 1.3
+# client, checks the downgrade sentinel) and held to TLS 1.3 refused by it (SChannel's
+# SEC_E_UNSUPPORTED_FUNCTION, "The function requested is not supported", for protocol_version);
+# httpasm-peer against SslStream's server held to TLS 1.2 (each key kind, both chains validated).
+tls12_schannel() {
+  schannel_tools || { skip "schannel (TLS 1.2)" "not WSL on Windows with its interop (dotnet.exe, curl.exe, wslpath), or no socat or ss"; return; }
+  local kind log ca expect
+  ca="$(winpath "$pki/ca.crt")"
+  for kind in rsa ecdsa; do
+    start_serve --cert "$pki/$kind.crt" --key "$pki/$kind.key" --alpn http/1.1
+    log="$(logname "schannel-tls12-curl-$kind")"
+    "$curl_exe" -sSk --tlsv1.2 --tls-max 1.2 --retry 5 --retry-connrefused --retry-delay 1 "https://localhost:$serve_port/" 2>&1 \
+      | tr -d '\r' > "$log"
+    page_has "schannel: TLS 1.2 - curl.exe to httpasm-serve ($kind certificate)" "HTTP/1.1 over TLS 1.2" "$log"
+    expect="over TLS 1.2: suite 0xc02b,"
+    [ "$kind" = rsa ] && expect="over TLS 1.2: suite 0xc02f,"
+    schannel_client "schannel: TLS 1.2 - SslStream to httpasm-serve ($kind), its chain validated by Windows" "$expect" \
+      1.2 --trust "$ca"
+    stop_serve
+  done
+  start_serve --cert "$pki/rsa.crt" --key "$pki/rsa.key" --alpn http/1.1
+  schannel_client "schannel: TLS 1.2 - SslStream resumes with httpasm-serve's ticket (RFC 5077)" \
+    "over TLS 1.2: suite 0xc02f, group 0x0000, scheme 0x0000, resumed" 1.2 --resume
+  stop_serve
+  start_serve --cert "$pki/ecdsa.crt" --key "$pki/ecdsa.key" --alpn http/1.1 --client-auth require --client-trust "$pki/ca.crt"
+  for kind in client-ecdsa client-rsa; do
+    schannel_client "schannel: TLS 1.2 - httpasm-serve validates SslStream's ${kind#client-} certificate" \
+      "over TLS 1.2: .*client verified" 1.2 --cert "$(winpath "$pki/$kind.leaf")" --key "$(winpath "$pki/$kind.key")"
+  done
+  stop_serve
+  start_serve --cert "$pki/rsa.crt" --key "$pki/rsa.key" --alpn http/1.1 --versions 1.2
+  schannel_client "schannel: SslStream offering TLS 1.3 and 1.2 to httpasm-serve held to TLS 1.2 (no downgrade sentinel)" \
+    "HTTP/1.1 over TLS 1.2" both
+  log="$(logname "schannel-tls12-only-tls13")"
+  schannel "$log" client "$serve_port" 1.3
+  refused "schannel: SslStream held to TLS 1.3, refused by httpasm-serve held to TLS 1.2 (protocol_version)" "$log" \
+    "error=.*The function requested is not supported"
+  stop_serve
+  for kind in rsa ecdsa; do
+    schannel_server "schannel: TLS 1.2 - httpasm-peer to SslStream's server ($kind), its chain validated" \
+      "connected=1 version=0x0303 verified=1 first_line=HTTP/1.1~200~OK" "protocol=Tls12 client_certificate=none" 1.2 "$kind" \
+      -- --trust "$pki/ca.crt"
+  done
+  schannel_server "schannel: TLS 1.2 - SslStream's server validates httpasm-peer's certificate" \
+    "connected=1 version=0x0303 first_line=HTTP/1.1~200~OK" "protocol=Tls12 client_verified=1" 1.2 rsa \
+    --client-auth --client-trust "$ca" -- --cert "$pki/client-ecdsa.crt" --key "$pki/client-ecdsa.key"
+  schannel_server "schannel: TLS 1.2 - httpasm-peer refuses SslStream's chain under no anchor it holds" \
+    "connected=0 alert=48 alert_from=ours" "status=1" 1.2 rsa -- --trust "$pki/client-ecdsa.leaf"
+  schannel_server "schannel: TLS 1.2 - SslStream's server refuses httpasm-peer's server-purpose certificate" \
+    "status=1 alert_from=peer" "status=1" 1.2 rsa --client-auth --client-trust "$ca" -- --cert "$pki/ecdsa.crt" --key "$pki/ecdsa.key"
+}
+
 for p in "${peers[@]}"; do
   case "$p" in
-    curl|openssl|gnutls|bssl|rustls|browsers|nginx|h2o) "peer_$p" ;;
+    curl|openssl|gnutls|bssl|rustls|browsers|nginx|h2o|schannel) ;;
     *) echo "run.sh: unknown peer $p" >&2; exit 2 ;;
   esac
-  stop_serve
-  stop_peer
+  # (10c) each peer's TLS 1.3 cases, then its TLS 1.2 cases, as HTTPASM_INTEROP_TLS names them -
+  # the second set runs even when the first returned early: each does its own peer's checks
+  case " $tls_versions " in *" 1.3 "*) "peer_$p"; stop_serve; stop_peer ;; esac
+  case " $tls_versions " in *" 1.2 "*) "tls12_$p"; stop_serve; stop_peer ;; esac
 done
 
 echo "interop: $pass passed, $fail failed, $skipped skipped (logs: $work/logs)"

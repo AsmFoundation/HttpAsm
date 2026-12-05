@@ -6143,6 +6143,58 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
           ending in '@' passed on empty, not refused) beyond telling apart: it reads the octet after
           the base, in a certificate always the next element's tag, never '.', and so admits nothing
           either; the uri fuzzer 29.9 million runs clean; constant time unchanged (0 errors).
+      - **Done 2026-12-05, 10b**: the vectors. Every one of the 62 Wycheproof files tests/tools.sh pins
+        (C2SP/wycheproof 65ca494) is read by a test - 39 by name, 23 through their family's theory:
+        PBKDF2's five PRFs (Pbkdf2Tests.PassesWycheproofsPbkdf2Tests), PBES2's fifteen PRF and
+        key-size pairs (DecryptsWycheproofsPbes2Tests), HMAC over SHA-224, SHA-512/224 and
+        SHA-512/256 (Sha2TruncatedTests.PassesWycheproofsHmacTests). M3's primitives among them:
+        PBKDF2 and PBES2 (20 files), HMAC and HKDF over SHA-1, AES-CBC with PKCS #5's padding, and
+        RSA's PKCS #1 v1.5 (5 files) and PSS (5) and ECDSA in DER (6) under X.509's
+        AlgorithmIdentifiers (CertificateVerifyTests). x509-limbo's 9,807 cases on the library as 10a
+        left it (LimboTests.AgreesWithLimboOrSaysWhy): each agrees with limbo or is one of
+        data/limbo/deviations.tsv's 29, its verdict unmoved; 10e runs it again on the final library
+        with the OpenSSL differential.
+      - **Done 2026-12-05, 10c**: interop over TLS 1.2, both ways, and Windows' SChannel. Each M2 peer's
+        tls12_* function in tests/interop/run.sh (HTTPASM_INTEROP_TLS picks the versions): the clients
+        held to TLS 1.2 by their own options against httpasm-serve offering both (its ServerHello's
+        random then ending in the DOWNGRD sentinel, which a client held to 1.2 does not check), the
+        1.3-capable ones - curl, s_client, gnutls-cli, bssl, rustls, Chromium (no switch holds it to
+        1.2 any more: Playwright 1.56's ignores --ssl-version-max) and Firefox - against httpasm-serve
+        held to TLS 1.2 (serve.c's new --versions 1.2: HTTPASM_TLS_TLS12_ONLY, no sentinel, which
+        each of them checks), and one held to TLS 1.3 refused by it (protocol_version); the servers
+        held to TLS 1.2 - s_server, gnutls-serv, bssl server, tlsserver-mio, nginx, and h2o through
+        OpenSSL's MaxProtocol (h2o 2.2.5's own max-version left it on TLS 1.3) - against
+        httpasm-peer, which offers both (peer.c now saves TLS 1.2's session, which comes with
+        CONNECTED). The cases check what TLS 1.2 changes: its suites by key kind (Ed25519 under
+        ECDHE_ECDSA's, RFC 8422), its curves, resumption by RFC 5077 tickets both ways, client
+        authentication through its CertificateRequest (an empty certificate refused with
+        handshake_failure both ways), the validation both ways, HTTP/2 over it (curl, nginx, h2o, the
+        browsers); and its refusals: the extended master secret required both ways (OpenSSL 3.5.9's
+        -no_ems, GnuTLS's %NO_SESSION_HASH: handshake_failure), the suites RFC 9325 retires (static
+        RSA, DHE, CBC), renegotiation refused with a warning beside renegotiation_info (OpenSSL's R:
+        "Secure Renegotiation IS supported", then the warning, which OpenSSL takes as fatal by its own
+        policy; GnuTLS takes it as a warning and renegotiates again on the same connection until its
+        16 epochs run out). Windows' SChannel is the opt-in peer "schannel" (it needs WSL on Windows):
+        Windows' own curl.exe and .NET's SslStream (tests/interop/schannel.cs, run by dotnet.exe
+        through WSL's interop) against httpasm-serve - WSL forwards Windows' loopback to it - and
+        httpasm-peer against SslStream's server, which connects out to a socat relay in WSL (WSL in
+        NAT mode reaches Windows only at an address Windows' firewall guards with a question to a
+        person): TLS 1.3 and 1.2, RSA and ECDSA keys, each chain validated by the other side's
+        engine (Windows' chain engine under the test CA alone), resumption both versions, client
+        certificates both ways, SslStream offering both against httpasm-serve held to TLS 1.2 (no
+        sentinel: SChannel checks it), held to TLS 1.3 refused; and the controls - Windows refusing
+        our chain under an anchor that did not issue it, ours refusing SChannel's (unknown_ca), and
+        SChannel refusing our server-purpose certificate offered as a client's (alert 48 after its
+        Finished: .NET judges the client's chain once SChannel completed the handshake). The plan
+        named a claude desktop for SChannel; a desktop cannot reach WSL's loopback (M2 found them
+        unreachable as well), and this PC's Windows 11 is the same SChannel, its programs console
+        ones on loopback alone. What the cases found was the harnesses': gnutls-cli sends
+        close_notify at its input's end, and over TLS 1.2 our server answers one at once and drops
+        the requests it has not answered (RFC 5246 7.2.1, step 9d), so its input is held open a
+        second; a curl that failed could pass on an earlier case's page (run.sh's curl_page removes
+        it first, the TLS 1.3 cases' too); WSL's forwarding missed a new listener once in 80 cases
+        (schannel.cs's connect retried once more). Proof: 357 cases - every default peer over TLS
+        1.3 and 1.2, and SChannel's 40 - pass, none skipped; the SChannel set three times over.
 
 **After M3, in order:**
 - **M4:** QUIC + HTTP/3 + QPACK (RFC 9000, 9001, 9002, 9114, 9204), and server push, built
