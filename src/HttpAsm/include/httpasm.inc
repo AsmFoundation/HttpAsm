@@ -226,6 +226,7 @@ extern httpasm_certificate_extension ; int (certificate, oid, oid_length, const 
 extern httpasm_x500_prepare         ; int64_t (out, capacity, uint32_t type, value, length): RFC 4518's prepared UTF-8, -1 Undefined, -2 short (M3 step 4a)
 extern httpasm_name_equal           ; int (a, a_length, b, b_length): 1 the Names match (RFC 5280 7.1), 0 not, -1 not a Name
 extern httpasm_name_canonical       ; int64_t (out, capacity, name, length): the canonical Name's octets, -1 not a Name, -2 short (HTTPASM_NAME_VALUE_MAX per value)
+extern httpasm_uri_equal            ; int (a, a_length, b, b_length): 1 the same URI as RFC 5280 7.4 prepares URIs, 0 not (M3 step 10a)
 extern httpasm_certificate_extensions ; int (httpasm_x509_extensions *x, const httpasm_certificate *c): 0, -1 a rule broken (M3 step 4b)
 extern httpasm_general_name_read    ; int64_t (name, in, length, uint32_t flags): the GeneralName's length, -1
 extern httpasm_general_subtree_read ; int64_t (base, in, length): the GeneralSubtree's length, -1 (minimum, maximum refused)

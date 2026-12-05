@@ -1101,7 +1101,7 @@ public sealed unsafe class FetchTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    [Requirement("RFC9919-6-1#1", "RFC6960-A.2-p1#2")]
+    [Requirement("RFC9919-6-1#1", "RFC6960-A.2-p1#2", "RFC6960-A.2-p1#3")]
     public void AsksOpenSslsResponder(bool post)
     {
         Platform.RequireLinuxX64();

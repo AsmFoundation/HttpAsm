@@ -354,7 +354,8 @@ public sealed class TlsClientTests
     /// <param name="scheme">The scheme the server must sign with.</param>
     [Theory]
     [MemberData(nameof(ServerKeys))]
-    [Requirement("RFC9846-4.5.2-14", "RFC9846-4.5.2-16#1", "RFC9846-4.5.2-17", "RFC9846-9.1-2.1.1#1", "RFC9846-9.1-2.1.1#2")]
+    [Requirement("RFC9846-4.5.2-14", "RFC9846-4.5.2-16#1", "RFC9846-4.5.2-17", "RFC9846-9.1-2.1.1#1", "RFC9846-9.1-2.1.1#2",
+        "RFC9846-9.1-2.2.1#1")]
     public void VerifiesEveryKindOfServerKey(string kind, ushort suite, ushort scheme)
     {
         Platform.RequireLinuxX64();

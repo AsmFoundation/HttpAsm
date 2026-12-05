@@ -1399,6 +1399,17 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_name_equal")]
     internal static partial int NameEqual(byte* a, nuint aLength, byte* b, nuint bLength);
 
+    /// <summary>int httpasm_uri_equal(const uint8_t *a, size_t a_length, const uint8_t *b, size_t b_length)
+    /// (M3 step 10a): RFC 5280 7.4's comparison - the URIs normalized part by part (case, percent-encoding,
+    /// dot segments, the default ports of http, https, ftp and ldap), a URI without a scheme octet for octet.</summary>
+    /// <param name="a">One URI's octets (NULL with a length of 0: an empty URI).</param>
+    /// <param name="aLength">Its octets.</param>
+    /// <param name="b">The other's.</param>
+    /// <param name="bLength">Its octets.</param>
+    /// <returns>1 when they are the same URI, 0 when not.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_uri_equal")]
+    internal static partial int UriEqual(byte* a, nuint aLength, byte* b, nuint bLength);
+
     /// <summary>int64_t httpasm_name_canonical(uint8_t *out, size_t capacity, const uint8_t *name, size_t length)
     /// (M3 step 4a): the Name's canonical form.</summary>
     /// <param name="output">Its buffer.</param>

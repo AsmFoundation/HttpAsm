@@ -688,7 +688,9 @@ public sealed unsafe class Asn1Tests(ITestOutputHelper output)
     /// <summary>
     /// OBJECT IDENTIFIER (8.19): primitive (8.19.1), one subidentifier at least (8.19.3), each in
     /// the fewest octets (no leading 0x80) and the last ended (bit 8 clear) (8.19.2); rsaEncryption
-    /// and id-ecPublicKey, the arcs over 2^32 that the rules allow, and their broken forms.
+    /// and id-ecPublicKey, the arcs over 2^32 that the rules allow, and their broken forms; and (M3
+    /// step 10a) RFC 5280 B's floor for implementations - an OID of 20 arcs, each but the first two
+    /// 2^28 - 1 (77 octets; 193 characters in dotted form, past B's 100).
     /// </summary>
     /// <param name="value">The contents in hex.</param>
     /// <param name="valid">Whether they are an object identifier's.</param>
@@ -706,7 +708,8 @@ public sealed unsafe class Asn1Tests(ITestOutputHelper output)
     [InlineData("2A86", false)]
     [InlineData("2A864886F70D0101", true)]
     [InlineData("2A864886F70D0181", false)]
-    [Requirement("X690-8.19.1", "X690-8.19.2", "X690-8.19.3")]
+    [InlineData("2AFFFFFF7FFFFFFF7FFFFFFF7FFFFFFF7FFFFFFF7FFFFFFF7FFFFFFF7FFFFFFF7FFFFFFF7FFFFFFF7FFFFFFF7FFFFFFF7FFFFFFF7FFFFFFF7FFFFFFF7FFFFFFF7FFFFFFF7FFFFFFF7FFFFFFF7F", true)]
+    [Requirement("X690-8.19.1", "X690-8.19.2", "X690-8.19.3", "RFC5280-B-p15#1", "RFC5280-B-p15#2", "RFC5280-B-p15#3")]
     public void ReadsObjectIdentifiers(string value, bool valid)
     {
         Platform.RequireLinuxX64();
@@ -781,7 +784,7 @@ public sealed unsafe class Asn1Tests(ITestOutputHelper output)
     /// position every octet value), and the string reads exactly when the set has that octet.
     /// </summary>
     [Fact]
-    [Requirement("X690-8.23.3")]
+    [Requirement("X690-8.23.3", "RFC5280-B-p6#2")]
     public void ReadsEachStringTypesCharactersAtEveryLengthAndPosition()
     {
         Platform.RequireLinuxX64();
@@ -1028,7 +1031,7 @@ public sealed unsafe class Asn1Tests(ITestOutputHelper output)
     [InlineData("920722135960Z", false)]
     [InlineData("92072213210AZ", false)]
     [InlineData("920722132100z", false)]
-    [Requirement("X690-11.8.1", "X690-11.8.2", "X690-11.8.3", "X690-8.25")]
+    [Requirement("X690-11.8.1", "X690-11.8.2", "X690-11.8.3", "X690-8.25", "RFC5280-4.1.2.5.1-p2#1", "RFC5280-4.1.2.5.1-p2#2")]
     public void ReadsUtcTimesInDerForm(string time, bool valid)
     {
         Platform.RequireLinuxX64();
@@ -1065,7 +1068,8 @@ public sealed unsafe class Asn1Tests(ITestOutputHelper output)
     [InlineData("19920100000000Z", false)]
     [InlineData("19920101236000Z", false)]
     [InlineData("19920101235960Z", false)]
-    [Requirement("X690-11.7.1", "X690-11.7.2", "X690-11.7.3", "X690-11.7.4", "X690-11.7.5", "X690-8.25")]
+    [Requirement("X690-11.7.1", "X690-11.7.2", "X690-11.7.3", "X690-11.7.4", "X690-11.7.5", "X690-8.25", "RFC5280-4.1.2.5.2-p2#1",
+        "RFC5280-4.1.2.5.2-p2#2")]
     public void ReadsGeneralizedTimesInDerForm(string time, bool valid)
     {
         Platform.RequireLinuxX64();

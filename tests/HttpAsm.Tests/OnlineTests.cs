@@ -391,6 +391,7 @@ public sealed unsafe class OnlineTests
     /// entity's word the cache's response (path.ocsp past the caller's none).
     /// </summary>
     [Fact]
+    [Requirement("RFC9919-4.1-1#1", "RFC9919-4.1-1#2", "RFC9919-7.1-1")]
     public void AsksTheRespondersAndKeepsTheirAnswers()
     {
         Platform.RequireLinuxX64();
@@ -410,6 +411,30 @@ public sealed unsafe class OnlineTests
         Assert.Equal(2ul, online.Stats.Fetches);
         Assert.Equal(4ul, online.Stats.Searches);                       // (the cache's answers taken before one search)
         Assert.Equal(0, second.Ocsp);                                   // (the leaf's, taken first)
+    }
+
+    /// <summary>
+    /// (M3 step 10a) RFC 9919 4.2: a certificate's signature is verified before its status is asked of anyone. The
+    /// leaf's signature broken (its last octet changed: the certificate still reads), the verdict is the signature's
+    /// (HTTPASM_PATH_ERROR_SIGNATURE, the leaf named) and nothing is asked about the leaf - neither its responder nor
+    /// its CRL. Path validation judges from the anchor down, each certificate's signature before its status: the
+    /// first search ends at the CA's status (its signature verified), which is fetched and kept - one fetch, one
+    /// entry - and the second ends at the leaf's signature, before its status: two searches, nothing more.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9919-4.2-1#1", "RFC9919-4.2-1#2")]
+    public void AsksNoResponderForAChainItCannotVerify()
+    {
+        Platform.RequireLinuxX64();
+        using var p = new OnlinePki();
+        using var online = new Online();
+        byte[] leaf = (byte[])p.Leaf.Der.Clone();
+        leaf[^1] ^= 0x01;
+        Answer answer = Verify(online, p, [leaf, p.Ca.Der]);
+        Assert.True(answer is { Status: -1, Error: 4, Index: 0 }, answer.ToString());       // HTTPASM_PATH_ERROR_SIGNATURE
+        Assert.Equal((0, 0, 1), (p.Hits("/ocsp/leaf"), p.Hits("/ca.crl"), p.Hits("/ocsp/ca")));
+        Assert.True((online.Stats.Entries, online.Stats.Fetches, online.Stats.Searches) == (1, 1, 2),
+            $"{online.Stats.Entries} entries, {online.Stats.Fetches} fetches, {online.Stats.Searches} searches");
     }
 
     /// <summary>
@@ -481,6 +506,7 @@ public sealed unsafe class OnlineTests
     /// kept, the verdict valid; a revoked leaf the CA's CRL lists is REVOKED (its reason the entry's).
     /// </summary>
     [Fact]
+    [Requirement("RFC5280-4.2.1.13-p5#1", "RFC9919-4.1-2#2")]
     public void FallsBackToTheCrlsWhenTheRespondersFail()
     {
         Platform.RequireLinuxX64();
@@ -548,6 +574,7 @@ public sealed unsafe class OnlineTests
     /// again.
     /// </summary>
     [Fact]
+    [Requirement("RFC5280-4.2.2.1-p14#1", "RFC5280-4.2.2.1-p14#2")]
     public void FetchesAMissingIssuer()
     {
         Platform.RequireLinuxX64();
@@ -895,6 +922,7 @@ public sealed unsafe class OnlineTests
     /// and each certificate's own serial.
     /// </summary>
     [Fact]
+    [Requirement("RFC9919-5-3#1")]
     public void NamesEachCertificateUnderItsIssuer()
     {
         Platform.RequireLinuxX64();
@@ -998,6 +1026,7 @@ public sealed unsafe class OnlineTests
     /// already"; the same DER fetched again changes nothing.
     /// </summary>
     [Fact]
+    [Requirement("RFC9919-7.1-2#2", "RFC9919-8.5-1#2")]
     public void HonorsTheResponsesMaxAge()
     {
         Platform.RequireLinuxX64();
@@ -1592,6 +1621,7 @@ public sealed unsafe class OnlineTests
     /// fetched.
     /// </summary>
     [Fact]
+    [Requirement("RFC9919-4.1-1#1", "RFC9919-4.1-1#2")]
     public void ReadsTheAuthorityInformationAccess()
     {
         Platform.RequireLinuxX64();

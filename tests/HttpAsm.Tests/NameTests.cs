@@ -36,9 +36,9 @@ public sealed unsafe class NameTests
     /// one, byte for byte, Undefined where the oracle's is.
     /// </summary>
     [Fact]
-    [Requirement("RFC5280-7.1-p2#1", "RFC5280-7.1-p2#2", "RFC5280-7.1-p3", "RFC5280-7.1-p6", "RFC4518-2-p1",
-        "RFC3454-3-p1#1", "RFC3454-3-p2", "RFC3454-4-p6", "RFC3454-4-p7", "RFC3454-5-p1#1", "RFC3454-5-p3",
-        "RFC3454-5-p4", "RFC3454-1-p28", "RFC3454-7-p2#1", "RFC3454-7-p13", "RFC3454-2-p6")]
+    [Requirement("RFC5280-7.1-p2#1", "RFC5280-7.1-p2#2", "RFC5280-7.1-p3", "RFC5280-7.1-p6", "RFC4518-2-p1", "RFC3454-3-p1#1",
+        "RFC3454-3-p2", "RFC3454-4-p6", "RFC3454-4-p7", "RFC3454-5-p1#1", "RFC3454-5-p3", "RFC3454-5-p4", "RFC3454-1-p28",
+        "RFC3454-7-p2#1", "RFC3454-7-p13", "RFC3454-2-p6", "RFC3454-7-p4#2", "RFC3454-7-p6", "RFC3454-7-p16#1", "RFC3454-9-p4")]
     public void PreparesEveryCodePointAsTheOracle()
     {
         Platform.RequireLinuxX64();

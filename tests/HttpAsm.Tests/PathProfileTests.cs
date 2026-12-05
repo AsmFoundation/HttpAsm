@@ -230,7 +230,7 @@ public sealed class PathProfileTests
     /// the baseline each refusal below breaks one rule of.
     /// </summary>
     [Fact]
-    [Requirement("RFC5280-4.2.1.1-p2#1", "RFC5280-4.2.1.2-p2#1")]
+    [Requirement("RFC5280-4.2.1.1-p2#1", "RFC5280-4.2.1.2-p2#1", "RFC5280-4.2.1.1-p2#2")]
     public void ValidatesAChainThatKeepsTheProfile()
     {
         Platform.RequireLinuxX64();
@@ -256,8 +256,10 @@ public sealed class PathProfileTests
     /// at all, and a dNSName base of no octets (every name).
     /// </summary>
     [Fact]
-    [Requirement("RFC5280-4.2.1.1-p2#1", "RFC5280-4.2.1.2-p2#1", "RFC5280-4.2.1.9-p4#1", "RFC5280-4.2.1.9-p5", "RFC5280-4.2.1.9-p2#1",
-        "RFC5280-4.2.1.10-p1#1", "RFC5280-4.2.1.10-p3#1")]
+    [Requirement("RFC5280-4.2.1.1-p2#1", "RFC5280-4.2.1.2-p2#1", "RFC5280-4.2.1.9-p4#1", "RFC5280-4.2.1.9-p5",
+        "RFC5280-4.2.1.9-p2#1", "RFC5280-4.2.1.10-p1#1", "RFC5280-4.2.1.10-p3#1", "RFC5280-4.2.1.1-p5", "RFC5280-4.2.1.2-p10",
+        "RFC5280-4.2.1.3-p2#1", "RFC5280-4.2.1.3-p11", "RFC5280-4.2.1.8-p1", "RFC5280-4.2.1.9-p4#2", "RFC5280-4.2.1.11-p6",
+        "RFC5280-4.2.1.14-p2", "RFC5280-4.2.1.15-p1", "RFC5280-4.2.2.1-p1", "RFC5280-4.2.2.2-p1")]
     public void HoldsEachCertificateToTheProfile()
     {
         Platform.RequireLinuxX64();
@@ -359,7 +361,8 @@ public sealed class PathProfileTests
     /// is read (the rule apart from 4.2.1.6's: a CA's subject is populated, whatever else names it).
     /// </summary>
     [Fact]
-    [Requirement("RFC5280-4.1.2.6-p1#2", "RFC5280-4.2.1.6-p3#3", "RFC5280-4.1.2.4-p1")]
+    [Requirement("RFC5280-4.1.2.6-p1#2", "RFC5280-4.2.1.6-p3#3", "RFC5280-4.1.2.4-p1", "RFC5280-4.1.2.6-p1#1",
+        "RFC5280-4.1.2.6-p1#5", "RFC5280-4.2.1.6-p3#2")]
     public void HoldsTheNamesToTheProfile()
     {
         Platform.RequireLinuxX64();
@@ -404,7 +407,8 @@ public sealed class PathProfileTests
     /// certificate users SHOULD be prepared to handle such certificates gracefully).
     /// </summary>
     [Fact]
-    [Requirement("RFC5280-4.1.2.2-p1#1", "RFC5280-4.1.2.2-p2#1", "RFC5280-4.1.2.2-p2#2")]
+    [Requirement("RFC5280-4.1.2.2-p1#1", "RFC5280-4.1.2.2-p2#1", "RFC5280-4.1.2.2-p2#2", "RFC5280-4.1.2.2-p1#3",
+        "RFC5280-4.1.2.2-p3", "RFC5280-B-p1#1", "RFC5280-B-p1#2", "RFC5280-B-p2#1", "RFC5280-B-p2#2")]
     public void HoldsTheSerialNumberToTheProfile()
     {
         Platform.RequireLinuxX64();

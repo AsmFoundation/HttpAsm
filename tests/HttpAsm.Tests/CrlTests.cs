@@ -55,7 +55,7 @@ public sealed unsafe class CrlTests
     /// </summary>
     [Fact]
     [Requirement("RFC5280-5.1-p3#1", "RFC5280-5.1-p3#2", "RFC5280-5.1.2.1-p1#1", "RFC5280-5.1.2.3-p1#1", "RFC5280-5.1.2.4-p2#3",
-        "RFC5280-5.1.2.5-p3#3", "RFC5280-5.2.3-p4#1")]
+        "RFC5280-5.1.2.5-p3#3", "RFC5280-5.2.3-p4#1", "RFC5280-A.1-p78#1", "RFC5280-A.1-p78#2")]
     public void ReadsWhatDotNetBuilds()
     {
         Platform.RequireLinuxX64();
@@ -118,7 +118,8 @@ public sealed unsafe class CrlTests
     [Fact]
     [Requirement("RFC5280-5.1-p3#3", "RFC5280-5.1-p3#4", "RFC5280-5.1-p3#6", "RFC5280-5.1-p3#7", "RFC5280-5.1.2.4-p3#1",
         "RFC5280-5.1.2.4-p3#2", "RFC5280-5.1.2.5-p4#1", "RFC5280-5.1.2.5-p4#2", "RFC5280-5.1.2.6-p1#2", "RFC5280-5.3.2-p2#1",
-        "RFC5280-5.3.2-p2#2", "RFC5280-5.2-p1", "RFC5280-5.3-p1")]
+        "RFC5280-5.3.2-p2#2", "RFC5280-5.2-p1", "RFC5280-5.3-p1", "RFC5280-A.1-p78#3", "RFC5280-A.1-p78#4", "RFC5280-A.1-p78#6",
+        "RFC5280-A.1-p78#7")]
     public void ReadsEveryShape()
     {
         Platform.RequireLinuxX64();
@@ -184,7 +185,7 @@ public sealed unsafe class CrlTests
     /// </summary>
     [Fact]
     [Requirement("RFC5280-5.1-p3#5", "RFC5280-5.1-p3#8", "RFC5280-5.1.1.2-p2", "RFC5280-5.1.2.1-p1#2", "RFC5280-5.1.2.2-p2",
-        "RFC5280-5.1.2.3-p1#1", "RFC5280-5.1.2.3-p1#2", "RFC5280-5.1.2.6-p1#1")]
+        "RFC5280-5.1.2.3-p1#1", "RFC5280-5.1.2.3-p1#2", "RFC5280-5.1.2.6-p1#1", "RFC5280-A.1-p78#5", "RFC5280-A.1-p78#8")]
     public void RefusesWhatTheProfileRefuses()
     {
         Platform.RequireLinuxX64();
@@ -249,7 +250,8 @@ public sealed unsafe class CrlTests
     /// </summary>
     [Fact]
     [Requirement("RFC5280-5.2-p1", "RFC5280-5.2.5-p9#1", "RFC5280-5.2.5-p9#2", "RFC5280-5.2.5-p11#1", "RFC5280-5.2.5-p11#2",
-        "RFC5280-5.2.6-p1#2", "RFC5280-5.2.6-p2", "RFC5280-5.2.7-p3#1", "RFC5280-5.2.7-p3#2")]
+        "RFC5280-5.2.6-p1#2", "RFC5280-5.2.6-p2", "RFC5280-5.2.7-p3#1", "RFC5280-5.2.7-p3#2", "RFC5280-A.2-p91#1",
+        "RFC5280-A.2-p91#2")]
     public void ReadsAndChecksTheCrlsExtensions()
     {
         Platform.RequireLinuxX64();

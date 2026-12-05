@@ -256,6 +256,8 @@ public sealed unsafe class DerWriterTests
     /// before it or after 9999 is refused.
     /// </summary>
     [Fact]
+    [Requirement("RFC5280-4.1.2.5-p2#1", "RFC5280-4.1.2.5-p2#2", "RFC5280-4.1.2.5.1-p2#1", "RFC5280-4.1.2.5.1-p2#2",
+        "RFC5280-4.1.2.5.2-p2#1", "RFC5280-4.1.2.5.2-p2#2")]
     public void WritesTimesAsRfc5280Chooses()
     {
         Platform.RequireLinuxX64();

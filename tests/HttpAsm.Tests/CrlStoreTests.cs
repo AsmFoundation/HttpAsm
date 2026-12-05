@@ -136,7 +136,8 @@ public sealed unsafe class CrlStoreTests
     [InlineData("critical unknown entry")]
     [InlineData("attribute certificates")]
     [InlineData("twice")]
-    [Requirement("RFC5280-5.2-p1", "RFC5280-5.3-p1", "RFC5280-5.2.3-p1#1", "RFC5280-5.2.3-p1#2", "RFC5280-5.1.2.5-p2#1")]
+    [Requirement("RFC5280-5.2-p1", "RFC5280-5.3-p1", "RFC5280-5.2.3-p1#1", "RFC5280-5.2.3-p1#2", "RFC5280-5.1.2.5-p2#1",
+        "RFC5280-5.2.5-p8#4")]
     public void RefusesWhatCannotBeUsed(string which)
     {
         Platform.RequireLinuxX64();
@@ -186,7 +187,7 @@ public sealed unsafe class CrlStoreTests
     /// process v1 complete CRLs), flagged HTTPASM_CRL_RECORD_PROFILE (CRLs issued are v2: STRICT does not consult it).
     /// </summary>
     [Fact]
-    [Requirement("RFC5280-5-p10#2")]
+    [Requirement("RFC5280-5-p10#2", "RFC5280-5-p10#1")]
     public void TakesVersionOneCrls()
     {
         Platform.RequireLinuxX64();
@@ -200,8 +201,9 @@ public sealed unsafe class CrlStoreTests
     /// The tolerable MUSTs of RFC 5280 5 - a CRL that breaks one is held, flagged HTTPASM_CRL_RECORD_PROFILE (only
     /// HTTPASM_PATH_STRICT passes it over): no authorityKeyIdentifier, or a critical one (5.2.1); a cRLNumber past 20
     /// octets (5.2.3); a deltaCRLIndicator or issuingDistributionPoint not critical (5.2.4, 5.2.5); a freshestCRL
-    /// critical (5.2.6); an entry's certificateIssuer not critical, its reasonCode or invalidityDate critical (5.3);
-    /// removeFromCRL in a complete CRL (5.3.1) - and a conforming CRL, complete or delta, unflagged.
+    /// critical (5.2.6); (10a) an authorityInfoAccess critical (5.2.7); an entry's certificateIssuer not critical, its
+    /// reasonCode or invalidityDate critical (5.3); removeFromCRL in a complete CRL (5.3.1) - and a conforming CRL,
+    /// complete or delta (or with an authorityInfoAccess not critical), unflagged.
     /// </summary>
     /// <param name="which">The rule broken, or "none".</param>
     /// <param name="flags">The record's flags expected: 1 delta, 2 profile.</param>
@@ -216,13 +218,16 @@ public sealed unsafe class CrlStoreTests
     [InlineData("delta not critical", 3u)]
     [InlineData("idp not critical", 2u)]
     [InlineData("freshest critical", 2u)]
+    [InlineData("aia", 0u)]
+    [InlineData("aia critical", 2u)]
     [InlineData("certificate issuer not critical", 2u)]
     [InlineData("critical reason", 2u)]
     [InlineData("critical invalidity", 2u)]
     [InlineData("remove in complete", 2u)]
     [InlineData("remove in delta", 1u)]
     [Requirement("RFC5280-5.2.1-p2#1", "RFC5280-5.2.3-p4#1", "RFC5280-5.2.3-p4#2", "RFC5280-5.2.4-p3", "RFC5280-5.2.6-p1#1",
-        "RFC5280-5.3.3-p5")]
+        "RFC5280-5.3.3-p5", "RFC5280-5-p10#1", "RFC5280-5.2-p2", "RFC5280-5.2.1-p2#2", "RFC5280-5.2.7-p2", "RFC5280-B-p3#1",
+        "RFC5280-B-p3#2")]
     public void FlagsWhatBreaksTheProfile(string which, uint flags)
     {
         Platform.RequireLinuxX64();
@@ -240,9 +245,22 @@ public sealed unsafe class CrlStoreTests
             w.PopSequence();
             w.PopSequence();
         });
+        // (M3 step 10a) authorityInfoAccess (5.2.7): one caIssuers AccessDescription, well formed - so only its
+        // criticality counts
+        byte[] aia = Pki.Der(w =>
+        {
+            w.PushSequence();
+            w.PushSequence();
+            w.WriteObjectIdentifier("1.3.6.1.5.5.7.48.2");
+            Gn.Uri("http://example.com/ca.cer").Write(w);
+            w.PopSequence();
+            w.PopSequence();
+        });
         byte[] crl = which switch
         {
             "none" => Crl(Issuer, [Entry([0x05], 1)]),
+            "aia" => Crl(Issuer, extensions: [new("1.3.6.1.5.5.7.1.1", false, aia)]),
+            "aia critical" => Crl(Issuer, extensions: [new("1.3.6.1.5.5.7.1.1", true, aia)]),
             "delta" => Crl(Issuer, number: 2, extensions: [Delta(1)]),
             "no aki" => Crl(Issuer, aki: false),
             "critical aki" => Crl(Issuer, aki: false, extensions: [AuthorityKeyId(KeyId(Issuer), critical: true)]),
@@ -468,10 +486,12 @@ public sealed unsafe class CrlStoreTests
 
     /// <summary>
     /// A PEM bundle: every X509 CRL block added, CRLs refused counted in skipped (-1, -3), CRLs held passed over,
-    /// other labels ignored; a malformed block, or a room that runs out, leaves the store as it was before the call -
-    /// all or nothing.
+    /// other labels ignored - "CERTIFICATE", and (10a) "CRL", the label RFC 7468 6 has generators never write and
+    /// parsers not take for "X509 CRL"; a malformed block, or a room that runs out, leaves the store as it was before
+    /// the call - all or nothing.
     /// </summary>
     [Fact]
+    [Requirement("RFC7468-6-p1", "RFC7468-6-p4#3")]
     public void AddsPemBundlesAllOrNothing()
     {
         Platform.RequireLinuxX64();
@@ -479,8 +499,11 @@ public sealed unsafe class CrlStoreTests
         byte[] a = Crl(Issuer, number: 11);
         byte[] b = Crl(other, [Entry([0x09], 1)]);
         byte[] refused = Crl(Issuer, number: null);
-        string text = Pem("X509 CRL", a) + Pem("CERTIFICATE", other.Der) + Pem("X509 CRL", refused) + Pem("X509 CRL", b) +
-            Pem("X509 CRL", a);
+        // (M3 step 10a) a good CRL under the label RFC 7468 6 forbids generators, "CRL": no "X509 CRL", so passed over
+        // as any other label (6: parsers SHOULD NOT treat it as equivalent) - neither added nor counted as skipped
+        byte[] legacy = Crl(other, number: 21);
+        string text = Pem("X509 CRL", a) + Pem("CERTIFICATE", other.Der) + Pem("X509 CRL", refused) + Pem("CRL", legacy) +
+            Pem("X509 CRL", b) + Pem("X509 CRL", a);
         nuint room = Native.CrlStoreRoom(3, 1, (nuint)(a.Length + b.Length + refused.Length));
         void* memory = NativeMemory.AllocZeroed(room);
         try

@@ -1110,7 +1110,7 @@ public sealed unsafe class Pkcs12Tests
     /// unencrypted key loads whatever the password.
     /// </summary>
     [Fact]
-    [Requirement("RFC8018-A.2-p4")]
+    [Requirement("RFC8018-A.2-p4", "RFC5958-2-p1#1")]
     public void DecryptsEncryptedPrivateKeys()
     {
         Platform.RequireLinuxX64();

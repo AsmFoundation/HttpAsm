@@ -4556,8 +4556,8 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
           into a third key slot; any other signer is WHY_ISSUER: its own path is not this one) and
           then only indirect CRLs; each covering the certificate - the issuing distribution point's
           name meeting the point's by RFC 5280 7's comparisons (directoryNames by 7.1; dNSNames and
-          hosts without regard to case; a URI's scheme and host without regard to case and the rest
-          exactly, 7.4; a mailbox's local part exactly, 7.5; nameRelativeToCRLIssuer completed under
+          hosts without regard to case; URIs as 7.4 prepares them - M3 step 10a's httpasm_uri_equal:
+          case, percent-encoding, dot segments, default ports -; a mailbox's local part exactly, 7.5; nameRelativeToCRLIssuer completed under
           its CRL issuer), onlyContainsUserCerts and onlyContainsCACerts against cA, the reasons of
           onlySomeReasons and the point's, something not yet covered (6.3.3 (e)); RFC 10007: the
           issuer's v3 certificate carries keyUsage with cRLSign (an anchor as given is a name and a
@@ -6024,7 +6024,7 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
             records (64 KiB in 16 KiB records) - AES-128-GCM 17.4 µs (32.3: 1.85x; 31.6: 1.81x), AES-256-GCM 19.6 µs (36.1: 1.84x;
             35.7: 1.82x), ChaCha20-Poly1305 74.0 µs (85.4: 1.15x; 84.8: 1.15x).
         - **Done 2026-12-04, the registry (9d's third part)**: the TLS 1.2 documents' 498 rows accounted for,
-          RegistryTests.AccountsForEveryTls12Row their gate (step 10's widens it to every M3 document): 274 proven
+          RegistryTests.AccountsForEveryTls12Row their gate (step 10a's AccountsForEveryM3Row replaced it): 274 proven
           by tests that name them (142 before), 224 deferred in specs/deferred-m3.tsv with a reason each - option 106
           (what is not built: CBC, the RSA key exchange, static and ephemeral finite-field DH, DSA, SSL 2.0 and 3.0,
           session ids, renegotiation, padding), spec 50 (to specification authors, summaries of other sections),
@@ -6075,10 +6075,74 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
             close_notify: the engine takes no plaintext after our own close_notify, and tls_fill then sets the flag
             itself).
    10. **Proof.** The registry gate for M3's documents; x509-limbo (validation) and Wycheproof
-      (the new primitives); BoGo's and tlsfuzzer's TLS 1.2 tests; interop - Windows' SChannel on
-      claude-desktops, and the M2 peers over TLS 1.2; a fuzzing campaign over the DER, X.509,
-      PKCS#12, OCSP and CRL parsers; validation differential against OpenSSL (`openssl verify`
-      on the same chains, every verdict difference triaged).
+      (the new primitives); BoGo's and tlsfuzzer's TLS 1.2 tests (step 9d's); interop - Windows'
+      SChannel on claude-desktops, and the M2 peers over TLS 1.2; a fuzzing campaign over the DER,
+      X.509, PKCS#12, OCSP and CRL parsers; validation differential against OpenSSL (`openssl
+      verify` on the same chains, every verdict difference triaged). In five parts, each committed
+      behind its gates:
+      - **10a, the registry gate for M3's documents**: RegistryTests.AccountsForEveryM3Row over
+        every document documents.json assigns to M3 (it replaces step 9d's gate of the TLS 1.2
+        documents alone, whose staleness check reads the whole deferral file); tags on the tests that
+        prove the rows (each test's assertions read, a citation in its comment never taken for proof),
+        new tests where a MUST implemented had none, deferrals with their reasons; and the 30 rules of
+        deferred-m2.tsv that named M3 resolved - proven now, or deferred again for M3's own reason.
+      - **10b, the vectors**: every Wycheproof file pinned for M3's primitives used by a test (PBKDF2,
+        PBES2, HMAC-SHA1, AES-CBC, RSA PKCS #1 and PSS, ECDSA); x509-limbo on the final library.
+      - **10c, interop**: the M2 peers over TLS 1.2 (tests/interop/run.sh), both directions;
+        Windows' SChannel on a claude desktop (curl.exe and SslStream against our server, our client
+        against SslStream's), TLS 1.3 and 1.2.
+      - **10d, the parsers' fuzzing campaign**: DER, X.509, PKCS #12, OCSP and CRL fuzzers, a long
+        run each, corpora merged.
+      - **10e, the differential**: openssl verify on the same chains as the engine's validation
+        (6g's harness), every verdict difference triaged, on the final library.
+      - **Done 2026-12-05, 10a**: the gate over 31 documents' 1,695 rows - 834 proven by tests that name
+        them (560 outside TLS 1.2, of which 175 named in this step), 861 deferred in specs/deferred-m3.tsv
+        with a reason each: option 425 (what is not built or not taken: OCSP responders, CT logs and CT
+        v2, LDAP and FTP fetches, x400Address and ediPartyName's insides, SRV-IDs and URI-IDs, signed
+        OCSP requests, keys of RSAES-OAEP, id-ecDH and id-ecMQV - besides TLS 1.2's), app 274 (a
+        certificate's, CRL's or response's issuer's rules - this library issues none of them - and the
+        caller's: its clock, its nonces, its user interface), spec 88, design 69, M6 4 and M5 1. RFC 5280's
+        532 rows: 298 proven (180 before), 162 its issuers', 61 options, 10 by design, 1 to specification
+        authors. Two rows read closely were departures, now fixed:
+        - RFC 5280 7.4: URIs "MUST" be prepared by RFC 3987's syntax-based and scheme-based normalizations
+          before they are compared; revocation's distribution point names folded the scheme's and host's
+          case alone. asn1/uri.asm's httpasm_uri_equal (public: callers comparing a certificate's URIs
+          get the same) prepares each part as it compares it, nothing copied: percent-encoding normalized
+          ("%7E" is "~", "%2f" is "%2F" and never a '/'), dot segments removed from a path from "/" (RFC
+          3986 5.2.4 read backwards, segment against segment: "%2E%2E" a ".." too), and for http, https,
+          ftp and ldap the default port of an empty or absent one, a port compared as a number, an empty
+          path "/" - none of that for another scheme. UriTests holds it to 82 written pairs, both ways, and
+          to 40,000 random pairs against a C# model of RFC 3986's own algorithms (Appendix B's regular
+          expression, 5.2.4 forwards over a list), every URI at a guard page; a new fuzzer, tests/fuzz/uri.c,
+          holds it on three URIs an input makes - every answer 0 or 1, the relation reflexive, symmetric
+          and transitive, octet-equal URIs equal, and equality kept through a scheme's case flipped and an
+          unreserved character of the query or fragment percent-encoded - each URI at its own guard page.
+        - RFC 9598 6: an SmtpUTF8Mailbox "MUST" be held to rfc822Name name constraints by its domain;
+          path validation refused it under them as a form it could not compare. Now its domain - after
+          its last '@', A-labels and NR-LDH labels - meets each rfc822Name base's (the base's local part
+          stripped, as 9598's setup strips both): a base from "." its suffix, another that domain alone,
+          ASCII case ignored, no character a wildcard (9598 5); a mailbox without '@' or whose domain is
+          no such name (a U-label 9598 3 forbids there) refuses the path, as an rfc822Name that is no
+          mailbox does (PathTests.HoldsSmtpUtf8MailboxesToRfc822Constraints).
+        New tests where a row had none: every certificate version with its OPTIONAL fields present and
+        absent (CertificateTests.ReadsEveryVersion), subjectUniqueID in a v1 certificate refused, a CRL
+        whose authorityInfoAccess is critical flagged against the profile (5.2.7), a 20-arc OID of
+        2^28 - 1 arcs read (RFC 5280 B), the keys of RSAES-OAEP, id-ecDH and id-ecMQV refused, a "CRL"
+        PEM block passed over (RFC 7468 6), and no responder asked about a certificate whose signature
+        does not verify (RFC 9919 4.2: OnlineTests.AsksNoResponderForAChainItCannotVerify). In
+        deferred-m2.tsv, 7 rules went (their rows proven now: PKCS #1's signature and digest OIDs, the
+        hash parameters' NULL, RFC 5958's encrypted keys by PKCS #12's loader, RFC 9846's path
+        signatures and mandatory algorithms, TLS 1.2's validation as TLS 1.3's) and 23 were deferred
+        again - M6 for certificate selection, a kind for the rest (no key writer, no OAEP key, the CAs'
+        keyUsage bits) - so no rule names M3.
+        - **Proof**: the whole suite at v1, v2 and v3 on epoll and v3 on io_uring (4,481 tests, none
+          failing), the registry gates among them; the coverage gate - uri.asm's every block and edge
+          runs, one entry more (pv_names' re-read of an SmtpUTF8Mailbox's UTF8String, which
+          httpasm_general_name_read read under DER before) and rv_uri_equal's gone; mutation - 36
+          mutants over uri.asm and the SmtpUTF8Mailbox code, 35 caught (one by its crash), s02 (a base
+          ending in '@' passed on empty, not refused) beyond telling apart: it reads the octet after
+          the base, in a certificate always the next element's tag, never '.', and so admits nothing
+          either; the uri fuzzer 29.9 million runs clean; constant time unchanged (0 errors).
 
 **After M3, in order:**
 - **M4:** QUIC + HTTP/3 + QPACK (RFC 9000, 9001, 9002, 9114, 9204), and server push, built

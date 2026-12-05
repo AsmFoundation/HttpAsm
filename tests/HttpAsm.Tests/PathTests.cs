@@ -251,7 +251,7 @@ public sealed unsafe class PathTests
     /// basicConstraints, must say cA (index count) - unless the anchor is given as its name and key.
     /// </summary>
     [Fact]
-    [Requirement("RFC5280-6.1.3-p2", "RFC5280-6.1.4-p28", "RFC5280-6.2-p2#1")]
+    [Requirement("RFC5280-6.1.3-p2", "RFC5280-6.1.4-p28", "RFC5280-6.2-p2#1", "RFC5280-4.2.1.9-p2#2")]
     public void RequiresCasToBeCas()
     {
         Platform.RequireLinuxX64();
@@ -287,7 +287,7 @@ public sealed unsafe class PathTests
     /// pathLenConstraint counts from the anchor (unless given as name and key).
     /// </summary>
     [Fact]
-    [Requirement("RFC5280-6.1.3-p2", "RFC5280-6.2-p2#2")]
+    [Requirement("RFC5280-6.1.3-p2", "RFC5280-6.2-p2#2", "RFC5280-6.2-p2#3")]
     public void CountsPathLengths()
     {
         Platform.RequireLinuxX64();
@@ -326,7 +326,7 @@ public sealed unsafe class PathTests
     /// rule; the anchor's keyUsage too (index count), unless given as name and key.
     /// </summary>
     [Fact]
-    [Requirement("RFC5280-6.1.3-p2", "RFC5280-6.2-p2#1")]
+    [Requirement("RFC5280-6.1.3-p2", "RFC5280-6.2-p2#1", "RFC5280-4.2.1.3-p15#1")]
     public void RequiresKeyCertSign()
     {
         Platform.RequireLinuxX64();
@@ -380,7 +380,7 @@ public sealed unsafe class PathTests
     /// unless it is given as name and key.
     /// </summary>
     [Fact]
-    [Requirement("RFC5280-6.1-p14", "RFC5280-6.2-p2#4")]
+    [Requirement("RFC5280-6.1-p14", "RFC5280-6.2-p2#4", "RFC5280-4.2-p1#3", "RFC5280-4.2.1.12-p7#1")]
     public void ChecksThePurpose()
     {
         Platform.RequireLinuxX64();
@@ -524,7 +524,8 @@ public sealed unsafe class PathTests
     /// two refuses).
     /// </summary>
     [Fact]
-    [Requirement("RFC5280-4.2.1.10-p1#1", "RFC5280-4.2.1.10-p1#2", "RFC5280-6.1.2-p11", "RFC5280-4.2.1.10-p4#2")]
+    [Requirement("RFC5280-4.2.1.10-p1#1", "RFC5280-4.2.1.10-p1#2", "RFC5280-6.1.2-p11", "RFC5280-4.2.1.10-p4#2",
+        "RFC5280-4.2.1.6-p11", "RFC5280-7.2-p7#2", "RFC9549-2.3-3.3#2", "RFC5280-A.2-p53#2")]
     public void HoldsDnsNamesToTheirSubtrees()
     {
         Platform.RequireLinuxX64();
@@ -571,7 +572,7 @@ public sealed unsafe class PathTests
     /// 6g: no subtree can say where it lies).
     /// </summary>
     [Fact]
-    [Requirement("RFC5280-4.2.1.10-p1#2")]
+    [Requirement("RFC5280-4.2.1.10-p1#2", "RFC5280-A.2-p53#1")]
     public void HoldsWildcardsToTheExcludedNamesTheyMayStandFor()
     {
         Platform.RequireLinuxX64();
@@ -608,7 +609,7 @@ public sealed unsafe class PathTests
     /// held (4.2.1.10's MUST); with one, they are not.
     /// </summary>
     [Fact]
-    [Requirement("RFC5280-4.2.1.10-p7", "RFC5280-4.2.1.10-p9", "RFC5280-4.2.1.10-p4#2")]
+    [Requirement("RFC5280-4.2.1.10-p7", "RFC5280-4.2.1.10-p9", "RFC5280-4.2.1.10-p4#2", "RFC9549-2.2-3", "RFC9549-2.2-5")]
     public void HoldsMailboxesToTheirSubtrees()
     {
         Platform.RequireLinuxX64();
@@ -742,9 +743,10 @@ public sealed unsafe class PathTests
     /// <summary>
     /// A name of a form a CA constrains that the library cannot compare refuses the path
     /// (HTTPASM_PATH_ERROR_NAME_FORM: 4.2.1.10 has the application process the constraint or
-    /// reject the certificate): registeredID, x400Address, an otherName under otherName
-    /// constraints, and RFC 9598's SmtpUTF8Mailbox under rfc822Name constraints. A name of such a
-    /// form under constraints of other forms alone is not held.
+    /// reject the certificate): registeredID, x400Address, and an otherName under otherName
+    /// constraints - RFC 9598's SmtpUTF8Mailbox among them. (M3 step 10a: an SmtpUTF8Mailbox under
+    /// rfc822Name constraints is compared now, by its domain: <see cref="HoldsSmtpUtf8MailboxesToRfc822Constraints"/>.)
+    /// A name of such a form under constraints of other forms alone is not held.
     /// </summary>
     [Fact]
     [Requirement("RFC5280-4.2.1.10-p4#3", "RFC5280-4.2.1.10-p10#2", "RFC5280-4.2-p1#1")]
@@ -759,13 +761,73 @@ public sealed unsafe class PathTests
             Constrained(root, Pki.NameConstraints(null, [Gn.X400()]), "CN=leaf", Pki.SubjectAltName(Gn.X400())));
         Assert.Equal((-1, NameForm, 0),
             Constrained(root, Pki.NameConstraints([Gn.Other(Upn, "a")]), "CN=leaf", Pki.SubjectAltName(Gn.Other(Upn, "b"))));
-        Assert.Equal((-1, NameForm, 0), Constrained(root, Pki.NameConstraints([Gn.Email("example.com")]), "CN=leaf",
+        Assert.Equal((-1, NameForm, 0), Constrained(root, Pki.NameConstraints([Gn.Other(Smtp, "user@example.com")]), "CN=leaf",
             Pki.SubjectAltName(Gn.Other(Smtp, "user@example.com"))));
         // forms not constrained: not held
         Assert.Equal((0, None, -1), Constrained(root, Pki.NameConstraints([Gn.Email("example.com")]), "CN=leaf",
             Pki.SubjectAltName(Gn.Other(Upn, "user@example.com"), Gn.Registered("1.2.3.4"))));
         Assert.Equal((0, None, -1), Constrained(root, Pki.NameConstraints([Gn.Dns("example.com")]), "CN=leaf",
             Pki.SubjectAltName(Gn.Other(Smtp, "user@elsewhere.test"), Gn.Dns("example.com"))));
+    }
+
+    /// <summary>
+    /// (M3 step 10a) RFC 9598 6: an SmtpUTF8Mailbox is held to the rfc822Name constraints by its domain - the octets
+    /// after its last '@', its UTF-8 local part no part of it. A host base admits that domain alone (ASCII case
+    /// ignored), a base from "." the domains below it, a mailbox base its domain (the local part stripped, as 9598's
+    /// setup strips both sides'), a base of no octets every mailbox; an excluded base refuses what it admits. No
+    /// character is a wildcard: a "*" base admits only "*". A mailbox the comparison cannot place - no '@', or a
+    /// domain that is no A-label or NR-LDH name (a U-label, which 9598 3 forbids there) - refuses the path
+    /// (HTTPASM_PATH_ERROR_NAME), as an rfc822Name that is no mailbox does; under constraints of no form it has, it is
+    /// not held.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9598-6-3#1", "RFC9598-6-3#2", "RFC9598-5-10#1")]
+    public void HoldsSmtpUtf8MailboxesToRfc822Constraints()
+    {
+        Platform.RequireLinuxX64();
+        using Cert root = Pki.Root("CN=Root");
+        const string Smtp = "1.3.6.1.5.5.7.8.9";
+        (string Base, bool Excluded, string Mailbox, bool Valid)[] cases =
+        [
+            ("example.com", false, "ü@example.com", true),
+            ("example.com", false, "ü@EXAMPLE.Com", true),
+            ("EXAMPLE.com", false, "ü@example.com", true),
+            ("example.com", false, "ü@mail.example.com", false),
+            ("example.com", false, "ü@elsewhere.test", false),
+            (".example.com", false, "ü@mail.example.com", true),
+            (".example.com", false, "ü@a.b.EXAMPLE.com", true),
+            (".example.com", false, "ü@example.com", false),
+            (".example.com", false, "ü@badexample.com", false),
+            ("user@example.com", false, "ü@example.com", true),
+            ("user@example.com", false, "ü@other.test", false),
+            ("user@", false, "ü@example.com", false),
+            ("", false, "ü@anything.test", true),
+            ("*.example.com", false, "ü@a.example.com", false),
+            ("example.com", true, "ü@example.com", false),
+            ("example.com", true, "ü@other.test", true),
+            (".example.com", true, "ü@mail.example.com", false),
+            (".example.com", true, "ü@example.com", true),
+            (".com", false, "ü@xn--exmple-cua.com", true),
+            (".com", false, "ü@exämple.com", false),
+            (".com", false, "üexample.com", false),
+            (".com", false, "@example.com", false),
+            (".com", false, "ü@", false),
+            (".com", false, "ü@[192.0.2.1]", false),
+            (".com", false, "ü@*.example.com", false),
+        ];
+        foreach ((string b, bool excluded, string mailbox, bool valid) in cases)
+        {
+            X509Extension constraints = excluded ? Pki.NameConstraints(null, [Gn.Email(b)]) : Pki.NameConstraints([Gn.Email(b)]);
+            var expected = valid ? (0, None, -1) : (-1, NameError, 0);
+            Assert.True(expected == Constrained(root, constraints, "CN=leaf", Pki.SubjectAltName(Gn.Other(Smtp, mailbox))),
+                $"{(excluded ? "excluded" : "permitted")} \"{b}\" against \"{mailbox}\"");
+        }
+
+        // beside an rfc822Name the same constraints hold both: one outside fails the path
+        Assert.Equal((-1, NameError, 0), Constrained(root, Pki.NameConstraints([Gn.Email("example.com")]), "CN=leaf",
+            Pki.SubjectAltName(Gn.Email("user@example.com"), Gn.Other(Smtp, "ü@other.test"))));
+        Assert.Equal((0, None, -1), Constrained(root, Pki.NameConstraints([Gn.Email("example.com")]), "CN=leaf",
+            Pki.SubjectAltName(Gn.Email("user@example.com"), Gn.Other(Smtp, "ü@example.com"))));
     }
 
     /// <summary>

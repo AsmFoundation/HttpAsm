@@ -173,7 +173,7 @@ public sealed class Tls12EngineTests
     /// the client (bad_certificate: RFC 9325 3.7's SHOULD, RFC 9525 6.6).
     /// </summary>
     [Fact]
-    [Requirement("RFC9325-3.7-5", "RFC5246-7.4.5-p5", "RFC5246-7.4.2-p9#1")]
+    [Requirement("RFC9325-3.7-5", "RFC5246-7.4.5-p5", "RFC5246-7.4.2-p9#1", "RFC9846-E-4")]
     public void ValidatesBetweenTheEngines()
     {
         Platform.RequireLinuxX64();

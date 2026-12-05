@@ -138,8 +138,8 @@ public sealed unsafe class OcspTests
     /// </summary>
     [Fact]
     [Requirement("RFC6960-4.2.1-p2", "RFC6960-4.2.1-p8#2", "RFC6960-4.2.1-p9", "RFC6960-4.2.1-p10", "RFC6960-4.2.1-p12",
-        "RFC6960-4.2.1-p15#1", "RFC6960-4.2.1-p17", "RFC6960-B.1-p12", "RFC6960-B.1-p15", "RFC6960-B.1-p16",
-        "RFC6960-B.1-p18#1", "RFC6960-B.1-p20", "RFC9919-3.2.1-3", "RFC9919-3.2.1-5#2")]
+        "RFC6960-4.2.1-p15#1", "RFC6960-4.2.1-p17", "RFC6960-B.1-p12", "RFC6960-B.1-p15", "RFC6960-B.1-p16", "RFC6960-B.1-p18#1",
+        "RFC6960-B.1-p20", "RFC9919-3.2.1-3", "RFC9919-3.2.1-5#2", "RFC6960-B.2-p21")]
     public void ReadsAResponseWhole()
     {
         Platform.RequireLinuxX64();
@@ -387,7 +387,7 @@ public sealed unsafe class OcspTests
     /// the responder's), two certificates counted - each read whole: an element that is no certificate, or [0] holding
     /// two SEQUENCEs, is refused.</summary>
     [Fact]
-    [Requirement("RFC6960-4.2.1-p11#2", "RFC6960-4.2.1-p11#3")]
+    [Requirement("RFC6960-4.2.1-p11#2", "RFC6960-4.2.1-p11#3", "RFC6960-B.2-p20")]
     public void ReadsTheCertificates()
     {
         Platform.RequireLinuxX64();
@@ -487,7 +487,7 @@ public sealed unsafe class OcspTests
     /// empty, no FALSE written out, the last field.
     /// </summary>
     [Fact]
-    [Requirement("RFC6960-4.2.1-p15#2", "RFC6960-B.1-p18#2")]
+    [Requirement("RFC6960-4.2.1-p15#2", "RFC6960-B.1-p18#2", "RFC6960-B.2-p24#2")]
     public void CountsSingleExtensions()
     {
         Platform.RequireLinuxX64();
@@ -614,7 +614,7 @@ public sealed unsafe class OcspTests
     /// <summary>nextUpdate [0] EXPLICIT holds one GeneralizedTime exactly; its absence reads with the flag clear (RFC
     /// 9919 5 rejects such a response: path validation's).</summary>
     [Fact]
-    [Requirement("RFC9919-3.2.4-2.4.1")]
+    [Requirement("RFC9919-3.2.4-2.4.1", "RFC6960-B.2-p24#1")]
     public void ReadsNextUpdate()
     {
         Platform.RequireLinuxX64();
@@ -1043,15 +1043,13 @@ public sealed unsafe class OcspTests
     [InlineData("SHA256", 3u, 128)]
     [InlineData("SHA1", 1u, 0)]
     [InlineData("SHA1", 1u, 32)]
-    [Requirement("RFC9919-3.1.1-3", "RFC9919-3.1.1-4", "RFC9919-3.1.1-5", "RFC9919-3.1.1-6", "RFC9919-3.1.1-7#1",
-        // RFC 6066 8's nonce encoding (7c): the expected octets wrap the nonce's OCTET STRING in the extnValue's
-        "RFC6066-8-p9",
-        "RFC9919-3.1.1-7#2", "RFC9919-3.1.2-1#1", "RFC9919-3.1.2-2#2", "RFC9654-2.1-2", "RFC6960-4.1.1-p2",
-        "RFC6960-4.1.1-p3#1", "RFC6960-4.1.1-p5", "RFC6960-B.1-p7", "RFC6960-B.1-p8#1", "RFC6960-B.1-p10",
-        // the choices the request makes, proven by its octets: no acceptable-responses or preferred-algorithms
-        // extension (so none to support or accept), never signed (so no requestorName owed)
-        "RFC6960-4.4.3-p1#1", "RFC6960-4.4.7.1-p1", "RFC6960-4.4.7.1-p9#1", "RFC6960-4.4.7.1-p9#2", "RFC6960-5.1.1-p3#1",
-        "RFC6960-5.1.1-p3#2", "RFC9919-3.1.2-2#1")]
+    [Requirement("RFC9919-3.1.1-3", "RFC9919-3.1.1-4", "RFC9919-3.1.1-5", "RFC9919-3.1.1-6", "RFC9919-3.1.1-7#1", "RFC6066-8-p9",
+        "RFC9919-3.1.1-7#2", "RFC9919-3.1.2-1#1", "RFC9919-3.1.2-2#2", "RFC9654-2.1-2", "RFC6960-4.1.1-p2", "RFC6960-4.1.1-p3#1",
+        "RFC6960-4.1.1-p5", "RFC6960-B.1-p7", "RFC6960-B.1-p8#1", "RFC6960-B.1-p10", "RFC6960-4.4.3-p1#1", "RFC6960-4.4.7.1-p1",
+        "RFC6960-4.4.7.1-p9#1", "RFC6960-4.4.7.1-p9#2", "RFC6960-5.1.1-p3#1", "RFC6960-5.1.1-p3#2", "RFC9919-3.1.2-2#1",
+        "RFC6960-4.1.1-p3#2", "RFC6960-4.1.1-p3#3", "RFC6960-4.1.1-p12", "RFC6960-4.1.1-p14", "RFC6960-4.1.1-p17",
+        "RFC6960-4.1.2-p2#1", "RFC6960-4.1.2-p2#2", "RFC6960-B.1-p8#2", "RFC6960-B.2-p9", "RFC6960-B.2-p10#1", "RFC6960-B.2-p10#2",
+        "RFC6960-B.2-p13", "RFC8017-C-p29#2", "RFC8017-B.1-p12", "RFC4055-6-p22#2")]
     public void WritesTheRequestRfc9919Profiles(string hash, uint code, int nonceLength)
     {
         Platform.RequireLinuxX64();

@@ -32,8 +32,9 @@ public sealed unsafe class CertificateVerifyTests
     /// changed, and with one bit of its signature changed.
     /// </summary>
     [Fact]
-    [Requirement("RFC8017-A.2.4-p1#2", "RFC8017-A.2.3-p3", "RFC8017-C-p14#1", "RFC8017-C-p15#1", "RFC8017-C-p19#1", "RFC4055-3.1-p1#1",
-        "RFC4055-3.1-p1#2", "RFC4055-5-p14#1", "RFC4055-6-p14", "RFC4055-6-p16#1", "RFC4055-6-p18#1", "RFC4055-3.2-p3#1")]
+    [Requirement("RFC8017-A.2.4-p1#2", "RFC8017-A.2.3-p3", "RFC8017-C-p14#1", "RFC8017-C-p15#1", "RFC8017-C-p19#1",
+        "RFC4055-3.1-p1#1", "RFC4055-3.1-p1#2", "RFC4055-5-p14#1", "RFC4055-6-p14", "RFC4055-6-p16#1", "RFC4055-6-p18#1",
+        "RFC4055-3.2-p3#1", "RFC5280-1-p6", "RFC5280-4.1.1.2-p3", "RFC5280-A.1-p80", "RFC8017-A.2.4-p1#1", "RFC9846-9.1-2.2.1#1")]
     public void VerifiesWhatDotNetSigns()
     {
         Platform.RequireLinuxX64();
@@ -93,7 +94,7 @@ public sealed unsafe class CertificateVerifyTests
     /// bit of its TBS or its signature changed, and with a signature one octet short.
     /// </summary>
     [Fact]
-    [Requirement("RFC8410-6-p3", "RFC8410-3-p7")]
+    [Requirement("RFC8410-6-p3", "RFC8410-3-p7", "RFC5280-4.1.1.2-p1", "RFC5280-4.1.2.3-p2#2")]
     public void VerifiesEdwardsSignatures()
     {
         Platform.RequireLinuxX64();
@@ -383,7 +384,7 @@ public sealed unsafe class CertificateVerifyTests
     /// </summary>
     [Fact]
     [Requirement("RFC8017-C-p14#2", "RFC8017-C-p15#2", "RFC8017-C-p19#2", "RFC4055-6-p16#2", "RFC4055-6-p18#2", "RFC4055-3.1-p1#2",
-        "RFC4055-5-p14#1", "RFC8410-6-p3", "RFC9846-4.3.3-7.10.1#3")]
+        "RFC4055-5-p14#1", "RFC8410-6-p3", "RFC9846-4.3.3-7.10.1#3", "RFC8017-C-p29#2", "RFC4055-6-p22#2")]
     public void RefusesMalformedAlgorithmsAndSignatures()
     {
         Platform.RequireLinuxX64();

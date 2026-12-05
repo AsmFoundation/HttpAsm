@@ -81,6 +81,7 @@ extern httpasm_distribution_point_read      ; asn1/x509ext.asm
 extern httpasm_general_name_read
 extern httpasm_name_canonical               ; asn1/x500.asm
 extern httpasm_name_equal
+extern httpasm_uri_equal                    ; asn1/uri.asm (M3 step 10a: RFC 5280 7.4's URIs)
 extern httpasm_signature_verify             ; asn1/certsig.asm
 extern ha_signature_verify_given            ; (over the digest the store made: 7a's lever)
 extern httpasm_public_key_read              ; asn1/x509.asm
@@ -1338,9 +1339,11 @@ rv_name_at:
 ; rv_gn_equal: rdi = a GeneralName, rsi = another -> eax 1 when they name the same thing by RFC
 ;   5280 7's comparisons, else 0: of one form; directoryNames by 7.1 (httpasm_name_equal);
 ;   dNSNames without regard to ASCII case (7.2); rfc822Names' local parts exactly and their
-;   hosts without regard to case (7.5); URIs' schemes and hosts without regard to case and the
-;   rest exactly (7.4: rv_uri_equal); otherNames' type and value octets; the other forms their
-;   octets. Clobbers the caller-saved registers.
+;   hosts without regard to case (7.5); URIs as 7.4 prepares them - the scheme's and host's case,
+;   percent-encoding, dot segments and the default ports of http, https, ftp and ldap
+;   normalized (asn1/uri.asm's httpasm_uri_equal, M3 step 10a: before it, the case alone);
+;   otherNames' type and value octets; the other forms their octets. Clobbers the caller-saved
+;   registers.
 ; -----------------------------------------------------------------------------
 align 16
 rv_gn_equal:
@@ -1404,7 +1407,7 @@ rv_gn_equal:
     jmp     .out
 .uri:
     mov     rcx, [r9 + httpasm_general_name.value_length]
-    call    rv_uri_equal
+    call    httpasm_uri_equal               ; (rdi/rsi, rdx/rcx: the two URIs, as it takes them)
 .out:
     add     rsp, 8
     ret
@@ -1463,137 +1466,6 @@ rv_mail_equal:
     je      rv_caseless                     ; (exactly through the '@', the host caseless)
     dec     r8
     jmp     .find
-
-; -----------------------------------------------------------------------------
-; rv_uri_equal: rdi/rsi = a URI, rdx/rcx = another -> eax 1 when the same by RFC 5280 7.4: the
-;   scheme (to the first ':') and the host without regard to case, everything else exactly. The
-;   host is the authority's ("//" after the scheme, to '/', '?', '#' or the end) after its last
-;   '@', to a port's ':' - or an IP literal's ']'. The ranges come from the first URI: two equal
-;   ones have the same, and characters that delimit them are no letters, so a URI of another
-;   shape differs from the first exactly where a delimiter stands. Clobbers rcx, r8-r11 and the
-;   flags.
-; -----------------------------------------------------------------------------
-align 16
-rv_uri_equal:
-    push    r12
-    push    r13
-    push    r14                             ; (three pushes: no call below)
-    xor     eax, eax
-    cmp     rsi, rcx
-    jne     .out
-    ; the scheme: to the first ':'
-    xor     r12d, r12d
-.scheme:
-    cmp     r12, rsi
-    jae     .exact_all                      ; no ':' - no scheme: every octet exactly
-    cmp     byte [rdi + r12], ':'
-    je      .scheme_end
-    inc     r12
-    jmp     .scheme
-.scheme_end:
-    ; the host's range [r13, r14): empty without an authority
-    lea     r13, [r12 + 1]
-    mov     r14, r13
-    lea     rax, [r12 + 3]
-    cmp     rax, rsi
-    ja      .ranges
-    cmp     byte [rdi + r12 + 1], '/'
-    jne     .ranges
-    cmp     byte [rdi + r12 + 2], '/'
-    jne     .ranges
-    mov     r13, rax                        ; the authority's start
-    mov     r14, rax
-.authority:
-    cmp     r14, rsi
-    jae     .authority_end
-    movzx   eax, byte [rdi + r14]
-    cmp     al, '/'
-    je      .authority_end
-    cmp     al, '?'
-    je      .authority_end
-    cmp     al, '#'
-    je      .authority_end
-    cmp     al, '@'
-    jne     .authority_next
-    lea     r13, [r14 + 1]                  ; the host starts after the last '@'
-.authority_next:
-    inc     r14
-    jmp     .authority
-.authority_end:
-    mov     r8, r13                         ; the host's end: an IP literal's ']', else a ':'
-    cmp     r8, r14
-    jae     .host_end
-    cmp     byte [rdi + r8], '['
-    je      .literal
-.port:
-    cmp     r8, r14
-    jae     .host_end
-    cmp     byte [rdi + r8], ':'
-    je      .host_end
-    inc     r8
-    jmp     .port
-.literal:
-    cmp     r8, r14
-    jae     .host_end
-    cmp     byte [rdi + r8], ']'
-    je      .literal_end
-    inc     r8
-    jmp     .literal
-.literal_end:
-    inc     r8                              ; (the ']' with the host)
-.host_end:
-    mov     r14, r8
-.ranges:
-    ; [0, scheme end) caseless, [scheme end, host start) exactly, [host, host end) caseless,
-    ; the rest exactly
-    xor     r11d, r11d
-.octet:
-    cmp     r11, rsi
-    jae     .yes
-    movzx   eax, byte [rdi + r11]
-    movzx   ecx, byte [rdx + r11]
-    cmp     r11, r12
-    jb      .fold                           ; the scheme
-    cmp     r11, r13
-    jb      .compare
-    cmp     r11, r14
-    jae     .compare
-.fold:
-    lea     r8d, [rax - 'A']
-    cmp     r8d, 'Z' - 'A'
-    ja      .b_fold
-    or      eax, 0x20
-.b_fold:
-    lea     r8d, [rcx - 'A']
-    cmp     r8d, 'Z' - 'A'
-    ja      .compare
-    or      ecx, 0x20
-.compare:
-    cmp     eax, ecx
-    jne     .no
-    inc     r11
-    jmp     .octet
-.exact_all:
-    mov     rcx, rsi
-    test    rcx, rcx
-    jz      .yes
-    push    rsi
-    push    rdi
-    mov     rsi, rdx
-    repe    cmpsb
-    pop     rdi
-    pop     rsi
-    jne     .no
-.yes:
-    mov     eax, 1
-    jmp     .out
-.no:
-    xor     eax, eax
-.out:
-    pop     r14
-    pop     r13
-    pop     r12
-    ret
 
 ; -----------------------------------------------------------------------------
 ; rv_expand: rdi = room (RV_CANON_MAX octets), rsi = a Name's DER (a CRL issuer's), rdx = its

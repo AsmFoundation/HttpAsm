@@ -451,6 +451,7 @@ public sealed unsafe class RsaTests
     /// prefix tables are the RFC's, octet for octet (all nine of the note's entries are read).
     /// </summary>
     [Fact]
+    [Requirement("RFC8017-A.2.4-p5", "RFC8017-B.1-p12")]
     public void MatchesRfc8017sDigestInfoPrefixes()
     {
         Platform.RequireLinuxX64();

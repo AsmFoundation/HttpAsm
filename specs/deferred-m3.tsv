@@ -1,11 +1,13 @@
 # deferred-m3.tsv - the requirement rows milestone 3 does not prove, and why.
 #
-# RegistryTests.AccountsForEveryTls12Row is the gate of M3's TLS 1.2 documents (docs/DESIGN.md, M3 step 9d):
-# every row of RFC 5246, 7627, 8422, 5288, 5289, 5746, 7685, 9325, 8996, 9852, 10015 and 9155 in
-# requirements.tsv is either named by a test ([Requirement]) or matched by a rule here (RFC 7905 and
-# 9851 have no rows). Step 10 widens it to every M3 document. The rules' semantics are deferred.tsv's:
-# the first match wins, so narrow rules come before broad ones; stale rules fail the gate (an exact id
-# a test proves; a rule that is the first match of no unproven row).
+# RegistryTests.AccountsForEveryM3Row is the gate of M3's documents (docs/DESIGN.md, M3 steps 9d and 10a):
+# every row of every document specs/documents.json assigns to M3 - the TLS 1.2 documents (step 9d's,
+# first below), RFC 5280 with its updates (RFC 6818, 9549, 9598, 9608, 9618, 9925, 10007) and LDAP
+# StringPrep (RFC 4518, 3454), RFC 9525's service identity, PKCS #12 with PKCS #5 and RFC 9879,
+# OCSP (RFC 6960, 9654, 9919) and Certificate Transparency (RFC 6962, 9162) - is either named by a
+# test ([Requirement]) or matched by a rule here. The rules' semantics are deferred.tsv's: the first
+# match wins, so narrow rules come before broad ones; stale rules fail the gate (an exact id a test
+# proves; a rule that is the first match of no unproven row).
 #
 # Columns (tab-separated): match (a row id, or a glob with * over ids), actor (empty: any),
 # keyword (empty: any), milestone (where the work belongs), reason.
@@ -15,7 +17,8 @@
 # several chains, which RFC 9846's own rows in deferred-m2.tsv await too), option (a MAY/OPTIONAL or a
 # mechanism this library does not take; the reason says what it does instead), design (met by
 # construction, nothing a test could observe), spec (addressed to specification authors), app (the
-# caller's).
+# caller's - or, for a certificate's or a CRL's content, its issuer's: this library issues no
+# certificates, CRLs or OCSP responses, runs no CT log, and writes no keys).
 #
 # match	actor	keyword	milestone	reason
 # ---- RFC 5246 (TLS 1.2)
@@ -142,3 +145,325 @@ RFC9325-7.4-4.1#*			design	FFDHE keys (TLS 1.3's alone) are drawn per handshake:
 RFC9325-7.4-4.2			design	ECDH keys are drawn per handshake and never reused (Tls12ServerTests.FailsAtEachDraw), and the NIST curves' points are checked on their curve (RFC 8422 5.11: Tls12ServerRulesTests.RefusesKeyExchangesItMust)
 RFC9325-7.5-3#2			app	must-staple (RFC 7633) is the CA's and the operator's choice of certificate
 RFC9325-A-*			spec	appendix A lists the differences from RFC 7525; each is proven or accounted for at its section's rows
+# ---- RFC 5280, sections 1 to 4.1 (M3 step 10a)
+RFC5280-3.3-p2			app	addressed to CRL issuers (how long an entry stays listed); this library reads CRLs and issues none - a listing in any authentic CRL of the certificate's scope revokes, current or not (httpasm.h: HTTPASM_PATH_ERROR_REVOKED)
+RFC5280-4.1.2.1-p1#*			app	a CA's choice of version for the fields it writes; the reader takes v1, v2 and v3 with whatever fields each may carry (CertificateTests.ReadsEveryVersion)
+RFC5280-4.1.2.2-p1#2			app	addressed to CAs (a serial unique per issuer); a relying party names a certificate by issuer and serial, as CRL entries (5.3.3) and OCSP CertIDs (RFC 6960 4.1.1) do
+RFC5280-4.1.2.4-p10#*			app	addressed to CAs (DirectoryString's encodings in what they issue); names compare across PrintableString, UTF8String, TeletexString, BMPString and UniversalString (7.1: NameTests.MatchesNamesAsRfc5280Has, ChainsCertificatesDotNetMakes)
+RFC5280-4.1.2.5-p5			app	a CA's choice for a certificate without a well-defined expiration; httpasm_der_time writes 99991231235959Z as GeneralizedTime (DerWriterTests.WritesTimesAsRfc5280Chooses) and the reader takes it as any other time
+RFC5280-4.1.2.5-p6			app	the issuer's duty when it stops keeping status information (no valid path after it); a relying party sees only the status it is given
+RFC5280-4.1.2.6-p1#3			app	addressed to CRL issuers' certificates (a subject that names their CRLs' issuer); a store's CRLs are found by their issuer's name, so a CRL issuer named otherwise has CRLs no path reaches
+RFC5280-4.1.2.6-p1#4			app	a CA's choice of where it names a subject (an empty subject when the subjectAltName alone names it); a validator cannot see that a name is the only one - an empty subject is taken beside a critical subjectAltName (PathProfileTests.HoldsTheNamesToTheProfile)
+RFC5280-4.1.2.6-p2#2			app	addressed to CAs (one distinguished name per subject entity)
+RFC5280-4.1.2.6-p2#3			app	addressed to CAs (several certificates for one subject)
+RFC5280-4.1.2.6-p4			app	addressed to CAs (DirectoryString's encodings in what they issue); names compare across the string types (7.1: NameTests.MatchesNamesAsRfc5280Has)
+RFC5280-4.1.2.6-p5#*			app	addressed to CAs (a CA's subject written as its certificates' issuer); a name written in another string type or case still chains (NameTests.ChainsCertificatesDotNetMakes)
+RFC5280-4.1.2.6-p6			app	addressed to CRL issuers (a subject written as their CRLs' issuer); names compare by 7.1, whatever the string types (NameTests.MatchesNamesAsRfc5280Has)
+RFC5280-4.1.2.6-p7#*			app	addressed to CAs (the legacy string types for new subjects); the reader prepares TeletexString, BMPString and UniversalString values as the others (NameTests.WritesRfc4518sExamples, PreparesRandomValuesAsTheOracle)
+RFC5280-4.1.2.6-p9			app	addressed to certificate generators (an email address as rfc822Name); the library generates no certificates, and holds a legacy emailAddress in a subject to name constraints (PathTests.HoldsMailboxesToTheirSubtrees)
+RFC5280-4.1.2.8-p1#3			app	addressed to CAs (no unique identifiers); the reader parses them where they are (4.1.2.8-p1#4: CertificateTests.ReadsUniqueIdentifiers)
+# ---- RFC 5280 4.2 to 4.2.2 (M3 step 10a)
+RFC5280-4.2-p3#*			app	addressed to CAs (the extensions they support); the library reads every extension section 4.2 defines (CertificateExtensionsTests.ReadsEveryExtensionsContent)
+RFC5280-4.2.1.1-p3#*			app	addressed to CAs (how a key identifier is derived); path building uses whatever identifiers the certificates carry (ChainTests.SortsReceivedCandidatesByKeyIdentifiers)
+RFC5280-4.2.1.2-p2#2			app	addressed to CAs (a CA's subjectKeyIdentifier as its certificates' authorityKeyIdentifier); path building tries the candidates whose identifiers agree first and the others after them (ChainTests.SortsReceivedCandidatesByKeyIdentifiers, SortsAnchorsByKeyIdentifiers): identifiers are hints for building
+RFC5280-4.2.1.2-p3			app	addressed to CAs (how a subject key identifier is derived)
+RFC5280-4.2.1.2-p7			app	addressed to CAs (a subjectKeyIdentifier in end entity certificates); none is required of an end entity, under the profile too (PathProfileTests.ValidatesAChainThatKeepsTheProfile)
+RFC5280-4.2.1.2-p8			app	addressed to CAs (how a subject key identifier is derived)
+RFC5280-4.2.1.2-p9			app	addressed to CAs (keeping an established identifier)
+RFC5280-4.2.1.3-p2#2			app	a SHOULD to CAs (keyUsage critical); a keyUsage that is not critical is processed alike
+RFC5280-4.2.1.3-p15#2			app	addressed to CAs (the bits of a key that signs certificates and CRLs alone)
+RFC5280-4.2.1.3-p15#3			app	addressed to CAs (a key that signs other objects too); digitalSignature beside keyCertSign is taken
+RFC5280-4.2.1.4-p7			app	addressed to CAs (where a CPS pointer goes)
+RFC5280-4.2.1.4-p8			app	addressed to CAs (noticeRef); the reader takes it (CertificateExtensionsTests.ReadsEveryExtensionsContent)
+RFC5280-4.2.1.4-p9			app	addressed to CAs (a notice's languages)
+RFC5280-4.2.1.4-p10#*			app	addressed to CAs (explicitText's encoding and characters); the reader takes every DisplayText (CertificateExtensionsTests.ReadsEveryExtensionsContent) and interprets none
+RFC5280-4.2.1.4-p11#*			app	displaying a user notice is the application's: the library reads certificatePolicies' qualifiers and gives the validated policy set, never text to show
+RFC5280-4.2.1.5-p3#1			app	addressed to CAs (issuerDomainPolicy also asserted); the policy graph maps what is asserted and mapped (PathTests.FollowsPolicyMappings)
+RFC5280-4.2.1.5-p5#2			app	a SHOULD to CAs (policyMappings critical); either is processed by RFC 9618's graph
+RFC5280-4.2.1.6-p1#2			app	addressed to CAs (identities bound in subjectAltName); a server's identity is read from subjectAltName alone (RFC 9525 6.1: no CN-ID)
+RFC5280-4.2.1.6-p1#3			app	a CA's option (a DNS name as domainComponent attributes); the reader compares domainComponent as 7.3 has it (NameTests.MatchesNamesAsRfc5280Has), and names no service by it (RFC 9525)
+RFC5280-4.2.1.6-p2			app	addressed to CAs (verifying every part of a subjectAltName)
+RFC5280-4.2.1.6-p3#1			app	a CA's choice of where it names a subject (an empty subject when an alternative name is the only identity); a validator cannot see that a name is the only one
+RFC5280-4.2.1.6-p3#4			app	a SHOULD to CAs (subjectAltName not critical beside a non-empty subject); a critical one is taken there (x509-limbo's webpki::san::san-critical-with-nonempty-subject, data/limbo/deviations.tsv)
+RFC5280-4.2.1.6-p6#1			app	addressed to CAs (a domain name as dNSName); the identity check reads dNSName entries (RFC 9525 6.3)
+RFC5280-4.2.1.6-p6#4			app	addressed to CAs (mail addresses as rfc822Name)
+RFC5280-4.2.1.6-p7#*			app	addressed to CAs (a URI's form in subjectAltName); a URI whose host cannot be found is a name constraints' unknown form (PathTests.RefusesFormsItCannotCompare)
+RFC5280-4.2.1.6-p9#*			app	addressed to CAs (a distinguished name per subject entity)
+RFC5280-4.2.1.6-p13			app	addressed to applications that define name types of their own (otherName's semantics); the library reads otherName entries and matches none of them (RFC 9525's identifiers are dNSName, iPAddress, uniformResourceIdentifier)
+RFC5280-4.2.1.7-p2			app	a SHOULD to CAs (issuerAltName not critical); the reader takes it either way (CertificateExtensionsTests.ReadsEveryExtensionsContent)
+RFC5280-4.2.1.9-p4#3			app	a CA's option (basicConstraints' criticality in a CA that signs no certificates); a certificate that issues nothing owes no basicConstraints
+RFC5280-4.2.1.9-p4#4			app	a CA's option (basicConstraints in an end entity, either criticality); the reader takes both
+RFC5280-4.2.1.10-p3#2			app	a SHOULD NOT to CAs (constraints on x400Address, ediPartyName, registeredID); such a constraint refuses a path whose names include that form (PathTests.RefusesFormsItCannotCompare)
+RFC5280-4.2.1.10-p11#*			app	addressed to CAs (directoryName restrictions stated as the names are encoded); the library compares by 7.1 (PathTests.HoldsDirectoryNamesToTheirSubtrees), so an encoding that differs still matches
+RFC5280-4.2.1.12-p5			spec	addressed to those who assign key purpose OIDs (IANA, X.660)
+RFC5280-4.2.1.12-p6			app	the issuer's option (extKeyUsage critical or not); the purpose is checked alike either way (PathTests.ChecksThePurpose; x509-limbo's webpki::eku::ee-critical-eku)
+RFC5280-4.2.1.12-p7#2			option	the library does not require an extKeyUsage: one that is absent passes any purpose asked (PathTests.ChecksThePurpose), as RFC 5280 6 and OpenSSL, Go and the browsers have it
+RFC5280-4.2.1.12-p8#1			app	a SHOULD NOT to CAs (critical with anyExtendedKeyUsage)
+RFC5280-4.2.1.12-p8#2			option	anyExtendedKeyUsage passes any purpose asked (PathTests.ChecksThePurpose), as OpenSSL and Go take it
+RFC5280-4.2.1.13-p1			app	a SHOULD to CAs (cRLDistributionPoints not critical); the reader takes either
+RFC5280-4.2.1.13-p2#*			app	addressed to CAs (cRLIssuer present when another issues the CRLs, absent otherwise); revocation follows what the point names
+RFC5280-4.2.1.13-p5#2			app	addressed to those who publish CRLs (one DER CRL at the URI); the fetch keeps only a body the CRL store takes (OnlineTests.KeepsOnlyCrlsTheStoreTakes)
+RFC5280-4.2.1.13-p5#3			app	addressed to the HTTP servers that publish CRLs (application/pkix-crl); the library's server sends what the application gives
+RFC5280-4.2.1.13-p5#4			option	LDAP is not spoken: an ldap distribution point is passed over (OnlineTests.FetchesHttpUrisAlone)
+RFC5280-4.2.1.13-p5#5			option	LDAP is not spoken: an ldap distribution point is passed over (OnlineTests.FetchesHttpUrisAlone)
+RFC5280-4.2.1.13-p5#6			option	LDAP is not spoken: an ldap distribution point is passed over (OnlineTests.FetchesHttpUrisAlone)
+RFC5280-4.2.1.13-p5#7			app	a SHOULD to CAs (an LDAP or HTTP URI among the points); the fetch takes the http ones (OnlineTests.FetchesHttpUrisAlone)
+RFC5280-4.2.1.13-p6#1			app	a SHOULD NOT to CAs (nameRelativeToCRLIssuer); revocation still completes such a name under its CRL issuer to match scopes
+RFC5280-4.2.1.13-p7#*			app	addressed to CRL issuers and CAs (a point without reasons covers all of them); revocation counts a point without reasons as every reason (6.3.3)
+RFC5280-4.2.1.13-p8#*			app	addressed to CAs (cRLIssuer written as the CRL's issuer); names are compared by 7.1, whatever their encoding (NameTests.MatchesNamesAsRfc5280Has)
+RFC5280-4.2.2.1-p12#*			option	LDAP is not spoken: an ldap caIssuers is passed over (OnlineTests.FetchesHttpUrisAlone, ReadsTheAuthorityInformationAccess)
+RFC5280-4.2.2.1-p13#*			app	addressed to CAs and publishers (what a caIssuers URI points to); the fetch takes both forms (OnlineTests.FetchesAMissingIssuer)
+RFC5280-4.2.2.1-p15#1			app	addressed to the HTTP servers that publish certificates (their media types); the library's server sends what the application gives
+RFC5280-4.2.2.1-p15#2			app	addressed to the HTTP servers that publish certificates (their media types); the library's server sends what the application gives
+RFC5280-4.2.2.1-p15#3			option	FTP is not spoken (http alone: OnlineTests.FetchesHttpUrisAlone)
+RFC5280-4.2.2.1-p15#4			option	FTP is not spoken (http alone: OnlineTests.FetchesHttpUrisAlone)
+RFC5280-4.2.2.1-p17			app	a SHOULD to CAs (an HTTP or LDAP caIssuers)
+RFC5280-4.2.2.2-p9#*			option	LDAP is not spoken, and subjectInfoAccess is not fetched (path building goes upward, by caIssuers)
+RFC5280-4.2.2.2-p11#*			app	addressed to CAs and publishers (what a subjectInfoAccess URI points to); the library does not fetch through subjectInfoAccess
+RFC5280-4.2.2.2-p12#*			option	subjectInfoAccess is not fetched (a caRepository lists what a CA issued; path building goes upward, by caIssuers, whose fetch takes both forms: OnlineTests.FetchesAMissingIssuer)
+RFC5280-4.2.2.2-p13#1			app	addressed to the HTTP servers that publish certificates (their media types)
+RFC5280-4.2.2.2-p13#2			app	addressed to the HTTP servers that publish certificates (their media types)
+RFC5280-4.2.2.2-p13#3			option	FTP is not spoken
+RFC5280-4.2.2.2-p13#4			option	FTP is not spoken
+RFC5280-4.2.2.2-p15			app	a SHOULD to CAs (an HTTP or LDAP caRepository)
+RFC5280-4.2.2.2-p16#*			app	addressed to CAs (how timestamping services are located)
+# ---- RFC 5280 5 (CRLs) (M3 step 10a)
+RFC5280-5-p6			app	a CRL issuer's option (an indirect CRL that covers its own certificates too); an indirect CRL is taken for the certificates its scope names (RevocationTests.AuthenticatesIndirectCrlsOfThePath)
+RFC5280-5-p7#1			app	a CRL issuer's option (delta CRLs); the library applies them (RevocationTests.AppliesDeltaCrls)
+RFC5280-5.1.1.2-p1			design	a CRL's signature is verified by the same httpasm_signature_verify as a certificate's, so the algorithms it takes beyond RFC 3279's and 4055's (Ed25519, Ed448) are proven there (CertificateVerifyTests.VerifiesEdwardsSignatures)
+RFC5280-5.1.1.3-p2#1			app	a CRL issuer's option (one key for certificates and CRLs)
+RFC5280-5.1.1.3-p2#2			app	a CRL issuer's option (separate keys)
+RFC5280-5.1.1.3-p2#4			option	a CRL is authenticated by the key of its issuer's certificate in the path (or a CA's above it, for an indirect CRL); a separate CRL-signing key under the CA's name is not searched for - its CRLs are passed over (RevocationTests.PassesOverACrlItsIssuerDidNotSign)
+RFC5280-5.1.2.4-p2#*			app	addressed to CRL issuers (thisUpdate's encoding); the reader takes either time type (DER's forms: Asn1Tests)
+RFC5280-5.1.2.5-p1			app	addressed to CRL issuers (nextUpdate never earlier); the newest current CRL decides (RevocationTests.TakesTheNewestCurrentCrlsHold)
+RFC5280-5.1.2.5-p2#2			app	the syntax's OPTIONAL beside 5.1.2.5's MUST; a CRL without nextUpdate is refused (5.1.2.5-p2#1: CrlStoreTests.RefusesWhatCannotBeUsed)
+RFC5280-5.1.2.5-p3#*			app	addressed to CRL issuers (nextUpdate's encoding); the reader takes either time type
+RFC5280-5.2.2-p1#*			app	addressed to CRL issuers (issuerAltName for such identities); the issuer's alternative names are met as distribution point names (RevocationTests.MeetsTheIssuersAlternativeNames)
+RFC5280-5.2.2-p2			app	a SHOULD to CRL issuers (issuerAltName not critical); the reader takes it either way
+RFC5280-5.2.3-p2#*			app	addressed to CRL issuers (one numbering sequence; a delta and a complete CRL issued together alike); the numbers decide which CRL a delta updates (RevocationTests.ComparesCrlNumbersAsNumbers)
+RFC5280-5.2.3-p3#*			app	addressed to CRL issuers (a new number for every CRL of a scope)
+RFC5280-5.2.4-p2			app	addressed to CRL issuers (a delta's base published as a complete CRL); a delta without its complete CRL decides nothing (RevocationTests.TakesNoCompleteCrlForADelta)
+RFC5280-5.2.4-p14#*			app	addressed to CRL issuers (what a delta lists)
+RFC5280-5.2.4-p20			app	addressed to CRL issuers (a released hold listed removeFromCRL); the library releases a hold where a delta says so (RevocationTests.AppliesDeltaCrls)
+RFC5280-5.2.4-p21			app	a CRL issuer's option (removeFromCRL for an expired certificate)
+RFC5280-5.2.4-p22			app	addressed to CRL issuers (a revocation kept on every delta until a complete CRL carries it)
+RFC5280-5.2.4-p23#2			option	the library applies a current delta to a complete CRL it holds (RevocationTests.AppliesDeltaCrls); it constructs no complete CRL of its own from earlier ones
+RFC5280-5.2.5-p1			design	addressed to implementations without issuingDistributionPoint; the library processes it (its scope: RevocationTests.MeetsPointNamesByRfc5280Seven, HoldsTheUserAndCaScopes, LimitsCoverageToThePointsReasons)
+RFC5280-5.2.5-p4			app	addressed to CRL issuers (a reason for every entry of an onlySomeReasons CRL)
+RFC5280-5.2.5-p5#*			app	addressed to CRL issuers (the distribution point names a CRL carries); the library meets names by RFC 5280 7's comparisons (RevocationTests.MeetsPointNamesByRfc5280Seven)
+RFC5280-5.2.5-p6			app	addressed to CRL issuers (a CRL without a distribution point lists every revoked certificate of its scope)
+RFC5280-5.2.5-p7#1			app	addressed to CRL issuers (indirectCRL FALSE for their own certificates alone)
+RFC5280-5.2.5-p8#3			app	addressed to CRL issuers (no v1 or v2 certificates in a scope of user or CA certificates)
+RFC5280-5.2.7-p3#3			app	a SHOULD to CRL issuers (an HTTP or LDAP location)
+RFC5280-5.2.7-p4#*			app	addressed to CRL issuers and publishers (what a CRL's authorityInfoAccess points to)
+RFC5280-5.2.7-p5#*			option	a CRL's authorityInfoAccess is not fetched: its signer's certificate is one of the path's (6.3.3 (f): the certificate's issuer, or a CA above it for an indirect CRL)
+RFC5280-5.2.7-p6#1			app	addressed to the HTTP servers that publish certificates (their media types)
+RFC5280-5.2.7-p6#2			app	addressed to the HTTP servers that publish certificates (their media types)
+RFC5280-5.2.7-p6#3			option	FTP is not spoken
+RFC5280-5.2.7-p6#4			option	FTP is not spoken
+RFC5280-5.2.7-p7			option	directoryName locations (a directory's attributes) are not used: a CRL's authorityInfoAccess is not fetched
+RFC5280-5.2.7-p8#*			option	LDAP is not spoken, and a CRL's authorityInfoAccess is not fetched
+RFC5280-5.3-p3			app	a SHOULD to CRL issuers (reason codes and invalidity dates); the library reports an entry's reason (httpasm_path_result.reason: RevocationTests.RevokesTheListedEndEntity)
+RFC5280-5.3.1-p1			app	a SHOULD to CRL issuers (no unspecified reasonCode)
+RFC5280-5.3.2-p1			app	a SHOULD NOT to CRL issuers (revocation dates); a listing revokes whatever its revocationDate (x509-limbo's revocation-date cases: httpasm.h, HTTPASM_PATH_ERROR_REVOKED)
+RFC5280-5.3.3-p4#2			app	addressed to CRL issuers (certificateIssuer written as the certificate's issuer); an entry's certificate issuer is matched by its canonical form (7.1), whatever the encoding
+# ---- RFC 5280 6 to 8 (M3 step 10a)
+RFC5280-6.1-p1#2			design	the library implements every extension 6.1 processes, none omitted: name constraints, policies, policy mappings, policyConstraints, inhibitAnyPolicy (PathTests.HoldsEveryCasConstraintsBelowIt, FollowsPolicyMappings, RequiresExplicitPolicyWhereAsked, InhibitsAnyPolicyWhereAsked)
+RFC5280-6.1-p1#3			design	the library implements every extension 6.1 processes, so no step is omitted (see RFC5280-6.1-p1#2's)
+RFC5280-7.2-p2#*			app	IDNs reach certificates as A-labels: a dNSName, a URI and an rfc822Name are IA5Strings, which the reader holds to ASCII, so a U-label cannot be in one; converting a reference identity's U-labels is the caller's (httpasm.h: the identity functions take A-labels; RFC 9525 6.3)
+RFC5280-7.2-p3#*			app	IDNA's ToASCII on a stored string: the conversion is the CA's and the caller's (see RFC5280-7.2-p2's); the library compares A-labels as ASCII
+RFC5280-7.2-p9#*			app	IDNA's ToASCII on a stored string: the conversion is the CA's and the caller's (see RFC5280-7.2-p2's)
+RFC5280-7.2-p13			design	names are compared where they are, never copied into a buffer of a fixed size: an A-label's length costs nothing (a dNSName to its DER length; RFC 9525's reference identity to 253 octets)
+RFC5280-7.3-p1#*			app	domainComponent values are IA5Strings: an IDN's label in a distinguished name is its A-label already (the CA's conversion); the comparison takes them as 7.3 has (NameTests.MatchesNamesAsRfc5280Has)
+RFC5280-7.4-p2			design	a uniformResourceIdentifier is an IA5String, which the reader holds to ASCII: no IRI reaches a comparison (mapping IRIs to URIs, RFC 3987 3.1, is the CA's)
+RFC5280-7.4-p5			design	as RFC5280-7.4-p2's: an IA5String URI holds no ireg-name to convert
+RFC5280-7.4-p7			design	as RFC5280-7.4-p2's: an IA5String URI's host is ASCII, its IDN labels A-labels already
+RFC5280-7.5-p1			app	rfc822Names are IA5Strings: an address's IDN host is its A-labels already (the CA's conversion); mailbox comparison is 7.5's (RevocationTests.MeetsPointNamesByRfc5280Seven, PathTests.HoldsMailboxesToTheirSubtrees)
+RFC5280-7.5-p2			app	as RFC5280-7.5-p1's
+RFC5280-8-p5			app	addressed to CAs (revoking a compromised CA's certificates)
+RFC5280-8-p6			app	addressed to CAs (key backup)
+RFC5280-8-p7			app	addressed to CAs (CRLs with critical extensions); a CRL with a critical extension the library does not process is refused (CrlStoreTests.RefusesWhatCannotBeUsed)
+RFC5280-8-p11			app	addressed to CAs (weak signatures); the library verifies no SHA-1 or MD5 signature (CertificateVerifyTests.RefusesWhatItDoesNotVerify)
+RFC5280-8-p13			app	addressed to CAs (subject and issuer encoded alike); names chain by 7.1 whatever their encodings (NameTests.ChainsCertificatesDotNetMakes)
+RFC5280-8-p14#*			app	addressed to CAs (name constraints' encodings and permittedSubtrees); constraints compare by 7.1 (PathTests.HoldsDirectoryNamesToTheirSubtrees)
+RFC5280-8-p16#1			app	addressed to CAs and CRL issuers (names that do not collide)
+RFC5280-8-p20#1			app	a SHOULD NOT to CAs (https URIs in extensions)
+RFC5280-8-p20#2			app	addressed to CAs (an https URI's server validated without it)
+RFC5280-8-p20#3			option	https URIs are not fetched (http alone: OnlineTests.FetchesHttpUrisAlone), so no validation recurses through one
+RFC5280-8-p21			app	a CA's option (self-issued certificates for changes in its operation); a self-issued certificate counts no path length (PathTests.CountsPathLengths)
+# ---- RFC 5280 appendices (the ASN.1 modules repeat sections 4 and 5's rules) (M3 step 10a)
+RFC5280-A.1-p82#*			option	x400Address (ORAddress) is not interpreted: the GeneralName is kept as its octets, and a CA constraining that form refuses the paths that carry it (PathTests.RefusesFormsItCannotCompare)
+RFC5280-A.1-p83#*			option	ORAddress's attributes are not interpreted (see RFC5280-A.1-p82's)
+RFC5280-A.1-p92#*			option	ORAddress's personal name is not interpreted (see RFC5280-A.1-p82's)
+RFC5280-A.1-p109#*			option	ORAddress's Teletex personal name is not interpreted (see RFC5280-A.1-p82's)
+RFC5280-A.1-p131#*			option	ORAddress's postal address is not interpreted (see RFC5280-A.1-p82's)
+RFC5280-A.1-p141#*			option	ORAddress's PDS parameters are not interpreted (see RFC5280-A.1-p82's)
+RFC5280-A.1-p143			option	ORAddress's network address is not interpreted (see RFC5280-A.1-p82's)
+RFC5280-A.1-p144#*			option	ORAddress's presentation address is not interpreted (see RFC5280-A.1-p82's)
+RFC5280-A.1-p150			option	ORAddress's domain-defined attributes are not interpreted (see RFC5280-A.1-p82's)
+RFC5280-A.2-p19#*			option	privateKeyUsagePeriod (A.2's module keeps it; section 4.2's profile does not) is an extension the library does not know: counted as unknown, refusing its certificate only when critical
+RFC5280-A.2-p26			design	the library recognizes no policy qualifier beyond id-qt-cps and id-qt-unotice: any other is counted (unknown_qualifiers) and refuses a critical policies extension (CertificateExtensionsTests.RefusesWhatTheProfileRefuses)
+RFC5280-A.2-p43			option	ediPartyName is not interpreted: kept as its octets, a CA constraining that form refuses the paths that carry it (PathTests.RefusesFormsItCannotCompare)
+RFC5280-A.2-p55			design	GeneralSubtree's minimum (DEFAULT 0) and maximum (OPTIONAL) are ones 4.2.1.10's profile leaves out - minimum 0, maximum absent: the reader refuses either written (CertificateExtensionsTests.RefusesWhatTheProfileRefuses)
+RFC5280-B-p6#1			app	addressed to CAs (a string type that holds '@' and '_'); the reader holds each string type to its characters
+RFC5280-B-p8			app	addressed to encoders of named bit lists (the CA's keyUsage, reasons); the reader takes trailing zero bits too, as certificates in use carry them (CertificateExtensionsTests.ReadsEveryExtensionsContent)
+RFC5280-B-p15#4			app	a SHOULD NOT to CAs (OIDs past B's bounds)
+RFC5280-B-p15#5			app	a SHOULD NOT to CRL issuers (OIDs past B's bounds)
+# ---- RFC 6818, 4518, 3454 (RFC 5280's updates; LDAP StringPrep and stringprep) (M3 step 10a)
+RFC6818-3-p2#*			app	addressed to CAs (explicitText's encoding and characters); the reader takes every DisplayText (CertificateExtensionsTests.ReadsEveryExtensionsContent) and interprets none
+RFC6818-3-p4#*			app	addressed to CAs (explicitText's encoding and characters); the reader takes every DisplayText and interprets none
+RFC6818-5-p3#*			app	domainComponent values are IA5Strings: an IDN label in a distinguished name is its A-label already (the CA's ToASCII); the comparison takes them as RFC 5280 7.3 has
+RFC6818-5-p5#*			app	as RFC6818-5-p3's (ToASCII with UseSTD3ASCIIRules, the CA's)
+RFC6818-6-p2			app	addressed to CAs (revoking a compromised CA's certificates)
+RFC4518-2.1-p5			app	a CA's choice of string type (TeletexString NOT RECOMMENDED); the reader prepares TeletexString values as ISO 8859-1 (NameTests.WritesRfc4518sExamples)
+RFC3454-1-p15			spec	addressed to stringprep profiles' authors (RFC 4518 for X.500 names)
+RFC3454-1-p17			spec	addressed to stringprep profiles' authors (what a profile includes: RFC 4518 2)
+RFC3454-1-p26			spec	addressed to stringprep profiles' authors (the repertoire: RFC 4518's Unicode 3.2)
+RFC3454-1-p29			spec	addressed to stringprep profiles' authors (IANA registration)
+RFC3454-3-p1#*			spec	addressed to profiles (their mapping table: RFC 4518 2.2 takes B.2 with its own additions)
+RFC3454-3-p3			spec	addressed to profiles (what a mapping may do)
+RFC3454-3-p12			spec	addressed to profiles (case folding by B.2 or B.3: RFC 4518 2.2 takes B.2, as httpasm_x500_prepare does)
+RFC3454-3-p13#*			spec	addressed to profiles that make their own case-folding tables (RFC 4518 uses B.2's)
+RFC3454-4-p4			spec	addressed to profiles (RFC 4518 2.3 normalizes: NFKC)
+RFC3454-5-p1#2			spec	addressed to profiles (which C tables they prohibit: RFC 4518 2.4's)
+RFC3454-5-p6			spec	addressed to profiles (prohibiting more)
+RFC3454-6-p2			spec	addressed to profiles; RFC 4518 2.5 ignores bidirectional text, as httpasm_x500_prepare does
+RFC3454-6-p5			spec	addressed to profiles that specify bidirectional handling; RFC 4518's does not (2.5)
+RFC3454-6-p6			spec	addressed to profiles that specify bidirectional handling; RFC 4518's does not (2.5)
+RFC3454-6-p7			spec	addressed to profiles that specify bidirectional handling; RFC 4518's does not (2.5)
+RFC3454-6-p8#*			spec	addressed to profiles that specify bidirectional handling; RFC 4518's does not (2.5)
+RFC3454-7-p2#2			design	RFC 5280 7.1 compares stored strings on both sides (certificates' and CRLs' names): no query is prepared, so unassigned code points are refused wherever they are
+RFC3454-7-p3			spec	addressed to profiles (versions of a profile)
+RFC3454-7-p4#1			spec	addressed to profiles (the list of unassigned code points: RFC 4518's is Unicode 3.2's)
+RFC3454-7-p12#*			spec	addressed to profiles' later versions (categories never moved)
+RFC3454-7-p14#*			design	addressed to applications that prepare queries; RFC 5280 7.1 compares stored strings alone (see RFC3454-7-p2#2's)
+RFC3454-7-p16#2			design	queries may hold unassigned code points; no query is prepared here (see RFC3454-7-p2#2's)
+RFC3454-10-p1#*			spec	addressed to the IETF's process for profiles (consensus, IESG review)
+# ---- RFC 9549 and 9598 (internationalized names and mail addresses) (M3 step 10a)
+RFC9549-2.3-3.4			app	addressed to implementations with a user interface (display IDNs as Unicode); the library shows no names
+RFC9549-2.4-3#*			app	domainComponent values are IA5Strings: an IDN label in a distinguished name is its A-label already (the CA's conversion)
+RFC9549-2.4-5			app	as RFC9549-2.4-3's (U-labels to A-labels: the CA's)
+RFC9549-2.5-3.2			app	rfc822Names are IA5Strings: an address's IDN host is its A-labels already (the CA's conversion); the caller's reference names are A-labels (httpasm.h: the identity functions)
+RFC9549-2.5-3.6			app	addressed to implementations with a user interface (display as Unicode); the library shows no names
+RFC9549-2.5-3.8#*			app	addressed to certificate generators (SmtpUTF8Mailbox for a non-ASCII local part, no BOM, RFC 6530's local part)
+RFC9549-2.5-3.11			app	addressed to implementations with a user interface (display as Unicode); the library shows no names
+RFC9549-3-2			app	a SHOULD to CAs (IDNA2008-valid IDNs)
+RFC9598-3-4#*			app	addressed to CAs (SmtpUTF8Mailbox's domain stored as lowercase A-labels and NR-LDH labels)
+RFC9598-3-5#*			app	addressed to CAs (SmtpUTF8Mailbox only for a non-ASCII local part)
+RFC9598-3-6			app	addressed to CAs (no BOM)
+RFC9598-4-1			app	addressed to CAs (IDNA2008 domains in every mail address)
+RFC9598-5-3			design	SmtpUTF8Mailbox values are compared octet for octet where the library compares two of them (a distribution point's otherName): their domains are stored as lowercase A-labels (3-4) and the local part is never transformed
+RFC9598-5-5			design	as RFC9598-5-3's (the setup's conversions are the stored forms already)
+RFC9598-5-7#*			design	as RFC9598-5-3's (the local part compared untransformed)
+RFC9598-5-10#2			app	addressed to CAs (several addresses as several names)
+RFC9598-6-2			app	a SHOULD NOT to CAs (rfc822Name constraints with a local part); for SmtpUTF8Mailbox such a constraint's domain alone counts (6's setup)
+RFC9598-6-4#*			app	addressed to CAs that constrain mail addresses (rfc822Name constraints alone, IDNA2008 A-labels)
+RFC9598-8-2.1.1#*			app	addressed to CAs (LDH labels, A-labels in mail addresses)
+# ---- RFC 9608, 9618, 9925, 10007, 9654 (M3 step 10a)
+RFC9608-2-3#*			app	addressed to CAs (noRevAvail where no revocation information is published, not critical); a critical noRevAvail is read and processed alike
+RFC9608-6-2			app	addressed to CA policies (noRevAvail only where appropriate)
+RFC9618-5.1-3.1			app	the application's option (further limits on valid paths)
+RFC9618-5.1-5.1			app	the application's option (further limits on valid paths)
+RFC9618-6-1			design	addressed to implementations that cannot switch to the policy graph; the library builds RFC 9618's graph, bounded (PathTests.BoundsTheGraphWhereverItGrows)
+RFC9618-6.4-2#1			app	a SHOULD NOT to CAs (policy mappings)
+RFC9618-6.4-2#2			option	no setting forbids policyMappings in the caller's CAs: mappings are processed by RFC 9618's graph within its bounds (PathTests.FollowsPolicyMappings, BoundsTheGraphWhereverItGrows)
+RFC9618-6.5-1			design	addressed to implementations without policy validation; the library validates policies (PathTests.GathersThePoliciesOfAPath)
+RFC9925-3.2-*			app	addressed to senders of unsigned certificates (their issuer field); the library reads them (CertificateExtensionsTests.ReadsRfc9925sUnsignedCertificates) and makes none
+RFC9925-3.3-*			app	addressed to senders of unsigned certificates (their extensions); the library makes none
+RFC9925-4-4			option	id-alg-unsigned is recognized and verifies nothing - httpasm_certificate_verify answers -1 under any key (CertificateVerifyTests.ChecksCertificatesAsTheirIssuersSigned): 4's requirements met by recognition rather than by treating the algorithm as unknown
+RFC10007-5-2			app	addressed to CAs (keyUsage in CRL issuers' certificates)
+RFC10007-5-3			app	addressed to PKIs' policy authorities (naming)
+RFC9654-2.1-3#*			option	addressed to OCSP responders: the library is no responder
+RFC9654-2.1-4			option	addressed to OCSP responders: the library is no responder
+RFC9654-2.1-5			app	a nonce is the caller's (httpasm_ocsp_request_write writes the one it is given); the online object's requests carry none (RFC 9919 3.1's deterministic request, the cache's key)
+# ---- RFC 9525 (service identity) (M3 step 10a)
+RFC9525-2-8#*			spec	addressed to protocol specifications (HTTPS's is RFC 9110 4.3.4: DNS-ID and IP-ID)
+RFC9525-3-*			spec	addressed to technologies' specifications (which identifier types they use)
+RFC9525-4.1-*			app	addressed to CAs and services (the identifiers a certificate carries); a certificate without a subjectAltName names no service (IdentityTests.NeverUsesTheCommonName)
+RFC9525-5-*			app	addressed to service providers (the certificates they request)
+RFC9525-6.1.1-5			design	the reference identity is the caller's server_name or identity alone (httpasm_tls13_client_options); nothing the peer or a resolver says becomes one
+RFC9525-6.1.1-8.*			option	URI-IDs and SRV-IDs are not built: HTTPS's reference identities are DNS-IDs and IP-IDs (RFC 9110 4.3.4)
+RFC9525-6.2-1			design	the identity functions return at the first presented identifier that matches (httpasm.h: httpasm_identity_dns, _ip)
+RFC9525-6.2-4#3			option	an application service type belongs to SRV-IDs and URI-IDs, which are not built (HTTPS: DNS-ID and IP-ID)
+RFC9525-6.5-*			option	SRV-IDs and URI-IDs are not built (HTTPS: DNS-ID and IP-ID)
+RFC9525-6.6-3#2			option	no setting disables the check: a validating client must name its reference identity (TlsValidationTests.RefusesOptionsThatNameNoReference)
+RFC9525-6.6-4#*			app	addressed to clients a human drives (informing the user, an advanced override)
+RFC9525-6.6-5#*			app	the application's (accepting a certificate for later connections, pinning)
+RFC9525-7.2-1#*			option	URI-IDs are not built (HTTPS: DNS-ID and IP-ID)
+RFC9525-7.6-2#1			design	the client constructs one reference identity of one type (a DNS-ID or an IP-ID), never several
+RFC9525-7.6-2#2			app	the application's local policy (agreements with CAs)
+RFC9525-7.6-2#3			app	the application's local policy (constraints on every form)
+# ---- RFC 6960 (OCSP), 9919 (its lightweight profile) (M3 step 10a)
+RFC6960-2.1-p5			option	addressed to OCSP responders: the library is no responder (it writes requests and judges responses)
+RFC6960-2.2-p23			option	addressed to OCSP responders: the library is no responder
+RFC6960-2.2-p29			option	addressed to OCSP responders: the library is no responder
+RFC6960-2.5-p1#*			option	addressed to OCSP responders (pre-produced responses): the library is no responder
+RFC6960-2.7-p1			option	addressed to OCSP responders: the library is no responder
+RFC6960-3.1-p1			app	addressed to CAs (the authority information access extension); the client reads it (OnlineTests.ReadsTheAuthorityInformationAccess)
+RFC6960-3.1-p2			app	addressed to CAs with an OCSP service (an id-ad-ocsp URI)
+RFC6960-4.1.2-p2#3			spec	addressed to the RFCs that define further extensions
+RFC6960-4.1.2-p3#1			option	requests are never signed (OcspTests.WritesTheRequestRfc9919Profiles: no optionalSignature)
+RFC6960-4.1.2-p3#2			option	requests are never signed, so no requestorName is owed
+RFC6960-4.1.2-p3#3			option	requests are never signed, so no certificates go with a signature
+RFC6960-4.2.1-p8#1			option	addressed to OCSP responders: the library is no responder
+RFC6960-4.2.2.2-p5#1			app	a SHOULD to CAs (a delegation issued under the key that signed the certificate); path validation counts a delegated responder only when that very key issued it (httpasm.h: OCSP's authorized responders)
+RFC6960-4.2.2.2-p8#2			option	no OCSP signing authority is configured locally: a response counts when the issuer's key or a delegate it issued signed it (4.2.2.2's two ways)
+RFC6960-4.2.2.2.1-p2#1			app	a SHOULD to CAs (id-pkix-ocsp-nocheck not critical); the reader takes it either way
+RFC6960-4.4.2-p3#*			option	CrlID single extensions are not interpreted: counted among the single extensions the library does not read (OcspTests.CountsSingleExtensions)
+RFC6960-4.4.3-p1#2			option	requests name no acceptable response types: id-pkix-ocsp-basic is the one type every responder answers (4.2.1) and the only one the reader takes (OcspTests.RefusesAnotherResponseType)
+RFC6960-4.4.3-p4#1			option	addressed to OCSP responders: the library is no responder
+RFC6960-4.4.4-*			option	addressed to OCSP responders (archive cutoff): the reader counts the extension among those it does not interpret
+RFC6960-4.4.6-p3			option	requests carry no ServiceLocator (OcspTests.WritesTheRequestRfc9919Profiles)
+RFC6960-4.4.7.1-p*			option	requests name no preferred signature algorithms (OcspTests.WritesTheRequestRfc9919Profiles)
+RFC6960-4.4.7.2.*			option	addressed to OCSP responders (choosing a signature algorithm): the library is no responder
+RFC6960-4.4.8-*			option	addressed to OCSP responders (the extended revoked definition): the reader counts the extension among the response extensions it does not interpret
+RFC6960-5.1*			option	addressed to OCSP responders (their signing algorithms): the library is no responder, and verifies no SHA-1 or MD5 signature on a response (httpasm.h: HTTPASM_REVOCATION_WHY_ALGORITHM)
+RFC6960-A.1-p1#3			option	OCSP goes over http alone (OnlineTests.FetchesHttpUrisAlone): an https responder is passed over
+RFC6960-A.2-p1#1			option	addressed to OCSP responders (Content-Length): the library is no responder; its fetch reads any framing (FetchTests.ReadsTheBodyWhateverItsFraming)
+RFC6960-B.1-p9			option	requests are never signed (no Signature, no certs)
+RFC6960-B.1-p25#*			option	CrlID single extensions are not interpreted (see RFC6960-4.4.2-p3's)
+RFC6960-B.1-p27			option	requests name no preferred signature algorithms
+RFC6960-B.2-p11			option	requests are never signed (no Signature, no certs)
+RFC6960-B.2-p31#*			option	CrlID single extensions are not interpreted (see RFC6960-4.4.2-p3's)
+RFC6960-B.2-p33			option	requests name no preferred signature algorithms
+RFC9919-3.1.2-1#2			option	addressed to OCSP responders: the library is no responder
+RFC9919-3.1.2-2#3			option	addressed to OCSP responders: the library is no responder
+RFC9919-3.2.1-*			option	addressed to OCSP responders (the responses they generate): the library is no responder
+RFC9919-3.2.2-3#*			app	addressed to CAs (a responder's certificate: no AIA or CRLDP, short-lived)
+RFC9919-3.2.2-5			option	addressed to OCSP responders (byName): the library is no responder; the reader takes both (OcspTests.ReadsBothResponderIds)
+RFC9919-3.2.2-6			option	addressed to OCSP responders (byKey): the library is no responder; the reader takes both (OcspTests.ReadsBothResponderIds)
+RFC9919-3.2.3-*			option	addressed to OCSP responders: the library is no responder
+RFC9919-3.2.4-1			option	addressed to OCSP responders (pre-produced responses' times): the library is no responder
+RFC9919-5-2			app	the clock is the caller's (httpasm_path_options.time; the TLS configurations' time callback)
+RFC9919-5-3#3			app	a nonce is the caller's to send and to check (httpasm_ocsp_request_write takes it; path validation never looks at a response's nonce: httpasm.h); the online object sends none
+RFC9919-5-3#4			app	as RFC9919-5-3#3's: responses are judged on time alone (thisUpdate, nextUpdate)
+RFC9919-7.1-2#1			option	the responder's choice (max-age); the client honors it (OnlineTests.HonorsTheResponsesMaxAge)
+RFC9919-7.1-2#3			option	addressed to OCSP responders (refreshing before max-age): the library is no responder
+RFC9919-7.2-1			option	addressed to OCSP responders (HTTP header fields for proxies): the library is no responder
+RFC9919-table-1			option	addressed to OCSP responders (ETag): the library is no responder
+RFC9919-7.2-3			option	addressed to OCSP responders (no no-cache on authoritative responses): the library is no responder
+RFC9919-7.2-4			option	addressed to OCSP responders: the library is no responder
+RFC9919-8.1-3#*			app	a nonce is the caller's to send and to check (see RFC9919-5-3#3's); the online object sends none
+RFC9919-8.4-1			option	addressed to OCSP responders (denial of service): the library is no responder
+# ---- RFC 6962 (CT v1) and 9162 (CT v2) (M3 step 10a)
+RFC6962-3-*			option	addressed to logs (issuing SCTs, merging, sharing): the library runs no log - it judges the SCTs others obtained (asn1/ct.asm, M3 step 8)
+RFC6962-3.1-*			option	addressed to logs and to submitters of chains: the library runs no log and submits nothing
+RFC6962-3.5-*			option	addressed to logs (signed tree heads): the library runs no log
+RFC6962-4.1-*			option	addressed to clients of a log's add-chain API: the library submits nothing to logs
+RFC6962-4.6-*			option	addressed to logs and to clients of the get-entries API (monitors): the library is neither
+RFC9162-2.2-*			option	addressed to logs (their signature algorithms): the library runs no log
+RFC9162-3-*			option	addressed to submitters and logs: the library submits nothing and runs no log
+RFC9162-3.*			option	addressed to submitters and logs: the library submits nothing and runs no log
+RFC9162-4-*			option	addressed to logs (their parameters): the library runs no log
+RFC9162-4.*			option	CT v2's log structures and log behavior: the library runs no log, and CT v2's TransItems are not read (M3 step 8a: no deployed log issues them; certificates carry RFC 6962's v1 SCTs)
+RFC9162-5-*			option	addressed to logs' clients and front ends (the log API): the library talks to no log
+RFC9162-5.*			option	addressed to logs' clients and front ends (the log API): the library talks to no log
+RFC9162-6-*			option	CT v2's transparency_info TLS extension is not built (M3 step 8a): servers send RFC 6962's v1 SCTs (signed_certificate_timestamp, step 8c)
+RFC9162-6.*			option	CT v2's transparency_info TLS extension is not built (see RFC9162-6-*'s)
+RFC9162-7.*			option	CT v2's Transparency Information X.509 extension (1.3.101.75) is not read - counted as an extension the library does not know, refusing its certificate only when critical; including it is the CA's
+RFC9162-8.1.1-2#2			design	the client never offers transparency_info, so one in a resumed server's messages is an unsolicited extension, which the engines refuse (unsupported_extension)
+RFC9162-8.1.*			option	CT v2's client side is not built: the client judges RFC 6962's v1 SCTs from its three sources (M3 steps 8a and 8b: TlsCtTests); inclusion proofs and STHs are not fetched
+RFC9162-8.2-*			option	addressed to monitors: the library is none
+RFC9162-9-*			option	addressed to logs (deprecating an algorithm): the library runs no log
+RFC9162-10.2.5-*			spec	addressed to IANA's registry of log IDs
+RFC9162-11.3-*			option	addressed to logs (mitigating a risk): the library runs no log

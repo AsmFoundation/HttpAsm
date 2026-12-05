@@ -93,6 +93,9 @@ PV_KEY_CERT_SIGN    equ 1 << 5              ; keyUsage's keyCertSign (bit 5: RFC
 PV_RSA_MIN          equ 2048                ; (6g) the fewest bits an RSA key of a path may have
 PV_SERIAL_MAX       equ 20                  ; (6g) a serialNumber's octets at most (4.1.2.2)
 PV_LOCAL_MAX        equ 64                  ; (6g) a mailbox's local part at most (RFC 5321 4.5.3.1.1)
+PV_SMTP             equ 0x100               ; (10a) a mode above the forms' numbers: with
+                                            ; HTTPASM_GN_RFC822, an SmtpUTF8Mailbox's domain held
+                                            ; to the rfc822Name bases (RFC 9598 6: pv_smtp_match)
 PSF_ISSUES          equ 1                   ; (6g) pv_strict: the certificate issues (a CA of the path, the anchor)
 PSF_SELF_ISSUED     equ 2                   ; its issuer and subject the same name (6.1's self-issued)
 PSF_ANCHOR          equ 4                   ; the anchor's own: its serialNumber and authorityKeyIdentifier not judged
@@ -1407,11 +1410,13 @@ pv_names_all:
 ;   subject as a directoryName when it is not empty (4.2.1.10), its subject's emailAddress
 ;   attributes as rfc822Names when it has no subjectAltName, and each of its subjectAltName's
 ;   names. A form the CA constrains (in either subtree list) that cannot be compared
-;   (x400Address, ediPartyName, registeredID, an otherName - RFC 9598's SmtpUTF8Mailbox under
-;   rfc822Name constraints too) refuses the path: 4.2.1.10 has a validator that cannot process
-;   a constraint reject such a name. A URI without a domain host under URI constraints refuses
-;   it as well (HTTPASM_PATH_ERROR_NAME: 4.2.1.10's MUST). rbx = W. Clobbers the caller-saved
-;   registers.
+;   (x400Address, ediPartyName, registeredID, an otherName under otherName constraints) refuses
+;   the path: 4.2.1.10 has a validator that cannot process a constraint reject such a name. (M3
+;   step 10a) RFC 9598's SmtpUTF8Mailbox is held to the rfc822Name constraints by its domain (9598
+;   6: pv_smtp_match) - before 10a it refused the path as a form not compared. A URI without a
+;   domain host under URI constraints refuses it as well (HTTPASM_PATH_ERROR_NAME: 4.2.1.10's
+;   MUST), and so does an SmtpUTF8Mailbox whose domain is no A-label or NR-LDH name. rbx = W.
+;   Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 NC_NAME         equ 0                       ; httpasm_general_name (40)
 NC_ELEMENT      equ 40                      ; httpasm_asn1 (32)
@@ -1601,7 +1606,7 @@ pv_names:
     jmp     .form                           ; x400Address, ediPartyName, registeredID
 .other:
     ; an otherName: under otherName constraints, never comparable here; RFC 9598's
-    ; SmtpUTF8Mailbox is a mailbox rfc822Name constraints govern too (9598 6), not compared here
+    ; SmtpUTF8Mailbox is a mailbox rfc822Name constraints govern too (9598 6)
     test    ecx, 1 << HTTPASM_GN_OTHER
     jnz     .form
     test    ecx, 1 << HTTPASM_GN_RFC822
@@ -1612,8 +1617,49 @@ pv_names:
     mov     ecx, 8
     call    pv_oid_eq
     test    eax, eax
-    jz      .alt
-    jmp     .form
+    jz      .alt                            ; another otherName: no rfc822Name base holds it
+    ; (M3 step 10a) RFC 9598 6: the mailbox held to the rfc822Name bases by its domain - the
+    ; UTF8String's octets after its last '@', which 9598 3 has in A-labels and NR-LDH labels
+    ; (ASCII), its local part (UTF-8) no part of it. A mailbox without '@' or a local part, or
+    ; whose domain is no such name (a U-label 9598 3 forbids there, an address literal), cannot
+    ; be placed under them: it refuses the path, as an rfc822Name that is no mailbox does
+    lea     rdi, [rsp + NC_ELEMENT]
+    mov     rsi, [rsp + NC_NAME + httpasm_general_name.value]
+    mov     rdx, [rsp + NC_NAME + httpasm_general_name.value_length]
+    mov     ecx, HTTPASM_ASN1_DER
+    call    httpasm_asn1_read               ; the UTF8String (httpasm_general_name_read checked it)
+    test    eax, eax
+    jnz     .work
+    mov     rsi, [rsp + NC_ELEMENT + httpasm_asn1.content]
+    mov     rdx, [rsp + NC_ELEMENT + httpasm_asn1.content_length]
+    mov     rcx, rdx
+.smtp_at:
+    test    rcx, rcx
+    jz      .name                           ; no '@': no mailbox
+    dec     rcx
+    cmp     byte [rsi + rcx], '@'
+    jne     .smtp_at
+    test    rcx, rcx
+    jz      .name                           ; no local part before it
+    lea     rsi, [rsi + rcx + 1]            ; the domain
+    sub     rdx, rcx
+    dec     rdx
+    jz      .name                           ; none after it
+    push    rsi
+    push    rdx                             ; (2 pushes: the frame stays aligned at the call)
+    mov     rdi, rsi
+    mov     rsi, rdx
+    xor     edx, edx                        ; no wildcard in a mailbox's domain
+    call    ha_identity_name                ; -> 0 a name in preferred syntax, -1 not
+    pop     rdx
+    pop     rsi
+    test    eax, eax
+    jnz     .name
+    mov     edi, HTTPASM_GN_RFC822 | PV_SMTP
+    call    .check
+    test    eax, eax
+    jnz     .out
+    jmp     .alt
 .directory:
     mov     rdi, [rbx + PW_CANON_A]
     mov     esi, PV_CANON_MAX
@@ -1825,7 +1871,10 @@ pv_name_count:
 ; pv_name_check: edi = a name's form, rsi = its value, rdx = its length, rcx = the CA's
 ;   extensions, r8d / r9d = the forms its permitted / excluded subtrees name -> eax 0,
 ;   HTTPASM_PATH_ERROR_NAME (outside every permitted subtree of its form, or inside an excluded
-;   one) or _WORK. rbx = W. Clobbers the caller-saved registers.
+;   one) or _WORK. (10a) edi may carry PV_SMTP above HTTPASM_GN_RFC822: an SmtpUTF8Mailbox's
+;   domain against the rfc822Name subtrees - bt below takes the form's bit modulo 32, so the
+;   mode leaves it the rfc822Name bit, and pv_subtrees_match and pv_match read the mode on.
+;   rbx = W. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 align 16
 pv_name_check:
@@ -1881,7 +1930,8 @@ pv_name_check:
     ret
 
 ; -----------------------------------------------------------------------------
-; pv_subtrees_match: rdi = GeneralSubtrees' contents, rsi = their length, edx = a form, rcx =
+; pv_subtrees_match: rdi = GeneralSubtrees' contents, rsi = their length, edx = a form (10a:
+;   with PV_SMTP's mode, an rfc822Name base's form for an SmtpUTF8Mailbox's domain), rcx =
 ;   a name of that form, r8 = its length, r9d = 1 for an excluded list (0: permitted) -> eax 1
 ;   when a base of that form admits the name (for an excluded list: or, for a wildcard dNSName,
 ;   may stand for the base - pv_dns_match), 0 when none does, -1 past PV_COMPARES_MAX
@@ -1917,7 +1967,9 @@ pv_subtrees_match:
     jle     .bad                            ; (httpasm_certificate_extensions read each one)
     add     r12, rax
     sub     r13, rax
-    cmp     [rsp + SM_BASE + httpasm_general_name.kind], ebp
+    mov     eax, ebp
+    and     eax, 0xFF                       ; (10a) the form, PV_SMTP's mode left out
+    cmp     [rsp + SM_BASE + httpasm_general_name.kind], eax
     jne     .next
     inc     qword [rbx + PW_COMPARES]
     cmp     qword [rbx + PW_COMPARES], PV_COMPARES_MAX
@@ -1952,7 +2004,9 @@ pv_subtrees_match:
 ; pv_match: edi = a form, rsi/rdx = a name of it, rcx/r8 = a base of it, r9d = 1 when the base
 ;   is an excluded one -> eax 1 when the base admits the name, 0 when not, -1 when a base's
 ;   canonical form cannot be made. Each matcher takes (rdi = name, rsi = its length, rdx =
-;   base, rcx = its length; r9d passed through - only pv_dns_match reads it).
+;   base, rcx = its length; r9d passed through - only pv_dns_match reads it). (10a) The form
+;   HTTPASM_GN_RFC822 with PV_SMTP is an SmtpUTF8Mailbox's domain against an rfc822Name base
+;   (pv_smtp_match).
 ; -----------------------------------------------------------------------------
 align 16
 pv_match:
@@ -1961,6 +2015,8 @@ pv_match:
     mov     rsi, rdx
     mov     rdx, rcx
     mov     rcx, r8
+    cmp     eax, HTTPASM_GN_RFC822 | PV_SMTP
+    je      pv_smtp_match
     cmp     eax, HTTPASM_GN_DNS
     je      pv_dns_match
     cmp     eax, HTTPASM_GN_RFC822
@@ -2160,6 +2216,52 @@ pv_mail_match:
     cmp     rsi, rcx
     jbe     .no
     jmp     pv_ends_with                    ; a domain below the base
+.no:
+    xor     eax, eax
+.out:
+    ret
+
+; -----------------------------------------------------------------------------
+; pv_smtp_match: (M3 step 10a) rdi/rsi = an SmtpUTF8Mailbox's domain (pv_names took it after the
+;   mailbox's last '@'), rdx/rcx = an rfc822Name base -> eax 1 when the base admits it as RFC
+;   9598 6 compares them, else 0. The base's local part and '@' are stripped too (a mailbox base
+;   names its domain here: 9598 deprecates local parts in constraints, and an SmtpUTF8Mailbox's
+;   UTF-8 local part could never equal an rfc822Name's ASCII one); a base domain with a leading
+;   "." admits the domains that end with it (that "." included), another base that domain
+;   alone - both ignoring ASCII case, as 9598's setup lowercases A-labels and NR-LDH labels
+;   before comparing octet for octet; a base of no octets admits every mailbox (as pv_mail_match
+;   reads one), and a base that is a local part with nothing after its '@' admits none. No
+;   character is a wildcard (9598 5): a '*' compares as itself. Clobbers rcx, rdx, rdi, rsi,
+;   r8-r10 and the flags.
+; -----------------------------------------------------------------------------
+align 16
+pv_smtp_match:
+    mov     eax, 1
+    test    rcx, rcx
+    jz      .out                            ; no octets: every mailbox
+    mov     r8, rcx
+.at:
+    dec     r8
+    cmp     byte [rdx + r8], '@'
+    je      .strip
+    test    r8, r8
+    jnz     .at
+    jmp     .domain                         ; no '@': the base is a domain already
+.strip:
+    lea     rdx, [rdx + r8 + 1]             ; the base's domain: after its last '@'
+    sub     rcx, r8
+    dec     rcx
+    jz      .no                             ; nothing after it: no domain to admit
+.domain:
+    cmp     byte [rdx], '.'
+    je      .below
+    cmp     rsi, rcx
+    jne     .no
+    jmp     pv_ends_with                    ; that domain, whole
+.below:
+    cmp     rsi, rcx
+    jbe     .no
+    jmp     pv_ends_with                    ; a domain below it: its suffix, the "." included
 .no:
     xor     eax, eax
 .out:

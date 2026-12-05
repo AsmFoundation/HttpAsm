@@ -779,7 +779,7 @@ public sealed unsafe class ChainTests
     /// the original anchor is a certificate of the path like any: ALGORITHM, at its index.
     /// </summary>
     [Fact]
-    [Requirement("RFC9846-4.5.1.2-7#2")]
+    [Requirement("RFC9846-4.5.1.2-7#2", "RFC9846-4.3.3-8")]
     public void TakesTheAnchorsOwnCertificateUnverified()
     {
         Platform.RequireLinuxX64();

@@ -116,7 +116,8 @@ public sealed unsafe class TlsValidationTests
     [InlineData("longer than chain_max", CertificateUnknown)]
     [InlineData("untrusted, another name", BadCertificate)]
     [InlineData("extensions that do not read", BadCertificate)]
-    [Requirement("RFC9846-4.5.1.3-4#1", "RFC9846-4.5.1.3-4#2", "RFC9525-6.6-3#1", "RFC9846-4.5.1.2-2.2.1#2")]
+    [Requirement("RFC9846-4.5.1.3-4#1", "RFC9846-4.5.1.3-4#2", "RFC9525-6.6-3#1", "RFC9846-4.5.1.2-2.2.1#2",
+        "RFC5280-4.2.1.12-p9#1", "RFC5280-4.2.1.12-p9#2", "RFC5280-4.2.1.12-p9#3", "RFC9525-6.6-2")]
     public void EndsTheHandshakeWithEachReasonsAlert(string reason, uint alert)
     {
         Platform.RequireLinuxX64();
@@ -299,7 +300,8 @@ public sealed unsafe class TlsValidationTests
     [InlineData("a.b.api.example.com", null, BadCertificate)]
     [InlineData("192.0.2.2", null, BadCertificate)]
     [InlineData("other.example.com", "www.example.com", BadCertificate)]
-    [Requirement("RFC9525-6.1.1-1#1", "RFC9525-6.2-3.2", "RFC9110-4.3.4-2#2")]
+    [Requirement("RFC9525-6.1.1-1#1", "RFC9525-6.2-3.2", "RFC9110-4.3.4-2#2", "RFC5280-6.2-p2#3", "RFC9525-6.1.1-1#2",
+        "RFC9525-6.1.1-7")]
     public void HoldsTheServerToTheReferenceIdentity(string identity, string? serverName, uint alert)
     {
         Platform.RequireLinuxX64();
@@ -333,6 +335,7 @@ public sealed unsafe class TlsValidationTests
     /// store set where init sized no room - is refused with -1.
     /// </summary>
     [Fact]
+    [Requirement("RFC9525-6.6-3#3")]
     public void RefusesOptionsThatNameNoReference()
     {
         Platform.RequireLinuxX64();

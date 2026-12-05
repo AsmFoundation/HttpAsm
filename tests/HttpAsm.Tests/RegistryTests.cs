@@ -19,14 +19,16 @@ public sealed class RegistryTests(ITestOutputHelper output)
     /// (RFC 5480, 4055), and RFC 5280, whose certificate structure step 3 reads (the rest is M3's).
     /// RFC 8448, TLS 1.3's example handshake traces (pinned for step 4), has no BCP 14 keyword
     /// either: its traces are the key schedule's and the record layer's test data. M3 step 9d
-    /// adds the TLS 1.2 documents (<see cref="Tls12Documents"/>); step 10, the rest of M3's.
+    /// added the TLS 1.2 documents; step 10a, the rest of M3's (<see cref="M3Documents"/>).
     /// </summary>
     private static readonly string[] Documents =
         ["RFC9110", "RFC9111", "RFC9112", "RFC9113", "RFC7541", "RFC9846", "RFC10024", "RFC9963", "RFC8449", "RFC7301", "RFC6066",
          "RFC7919", "RFC9849", "RFC9180", "RFC9149", "RFC9850", "RFC9345", "RFC8879", "RFC7748", "RFC8032", "RFC8439", "RFC5869",
          "RFC8017", "X690", "RFC7468", "RFC5958", "RFC5915", "RFC5480", "RFC8410", "RFC4055", "RFC5280",
          "RFC9000", "RFC9001", "RFC9002", "RFC9114", "RFC9204",
-         "RFC5246", "RFC7627", "RFC8422", "RFC5288", "RFC5289", "RFC5746", "RFC7685", "RFC9325", "RFC8996", "RFC9852", "RFC10015", "RFC9155"];
+         "RFC5246", "RFC7627", "RFC8422", "RFC5288", "RFC5289", "RFC5746", "RFC7685", "RFC9325", "RFC8996", "RFC9852", "RFC10015", "RFC9155",
+         "RFC6818", "RFC9549", "RFC9598", "RFC9608", "RFC9618", "RFC9925", "RFC10007", "RFC4518", "RFC3454", "RFC9525", "RFC7292",
+         "RFC8018", "RFC9879", "RFC6960", "RFC9654", "RFC9919", "RFC6962", "RFC9162"];
 
     /// <summary>A typo in a [Requirement] would claim a proof of nothing: every id must be a row.</summary>
     [Fact]
@@ -109,23 +111,37 @@ public sealed class RegistryTests(ITestOutputHelper output)
     }
 
     /// <summary>
-    /// M3's TLS 1.2 documents (M3 step 9d): RFC 5246 with RFC 7627's extended master secret, RFC 8422's ECC, RFC
-    /// 5288's and 5289's AES-GCM suites, RFC 5746's renegotiation_info, RFC 7685's padding, BCP 195 (RFC 9325, 8996),
-    /// RFC 9852, RFC 10015 and RFC 9155. RFC 7905 (the ChaCha20-Poly1305 suites) and RFC 9851 have no BCP 14 keyword
-    /// and so no rows. Step 10's gate takes these with the rest of M3's documents.
+    /// The documents milestone 3 must account for, row by row (docs/DESIGN.md, M3 steps 9d and 10a): the TLS 1.2
+    /// documents - RFC 5246 with RFC 7627's extended master secret, RFC 8422's ECC, RFC 5288's and 5289's AES-GCM
+    /// suites, RFC 5746's renegotiation_info, RFC 7685's padding, BCP 195 (RFC 9325, 8996), RFC 9852, RFC 10015 and
+    /// RFC 9155 -; RFC 5280 with its updates (RFC 6818, 9549, 9598, 9608, 9618, 9925, 10007) and the LDAP StringPrep
+    /// its names are compared by (RFC 4518, 3454); RFC 9525's service identity; PKCS #12 (RFC 7292) with PKCS #5 (RFC
+    /// 8018) and RFC 9879's PBMAC1; OCSP (RFC 6960, 9654, 9919); Certificate Transparency (RFC 6962, 9162). M3's
+    /// documents without a BCP 14 keyword give no rows and are left out - RFC 7905 (the ChaCha20-Poly1305 suites), RFC
+    /// 9851, RFC 2268 (RC2) and the Unicode 3.2 data files: their proof is their own test data, as NIST's standards'
+    /// is their vectors.
     /// </summary>
-    private static readonly string[] Tls12Documents =
-        ["RFC5246", "RFC7627", "RFC8422", "RFC5288", "RFC5289", "RFC5746", "RFC7685", "RFC9325", "RFC8996", "RFC9852", "RFC10015", "RFC9155"];
+    private static readonly string[] M3Documents =
+        ["RFC5246", "RFC7627", "RFC8422", "RFC5288", "RFC5289", "RFC5746", "RFC7685", "RFC9325", "RFC8996", "RFC9852", "RFC10015", "RFC9155",
+         "RFC5280", "RFC6818", "RFC9549", "RFC9598", "RFC9608", "RFC9618", "RFC9925", "RFC10007", "RFC4518", "RFC3454", "RFC9525",
+         "RFC7292", "RFC8018", "RFC9879", "RFC6960", "RFC9654", "RFC9919", "RFC6962", "RFC9162"];
 
     /// <summary>
-    /// The TLS 1.2 documents' gate (M3 step 9d), as M2's: every row of <see cref="Tls12Documents"/> is proven by a test
-    /// that names it, or deferred in specs/deferred-m3.tsv with a milestone (M5's full client, M6's certificate selection)
-    /// or a kind (option, design, spec, app) and a reason, the same staleness rules holding - a rule naming a proven
-    /// row, or deferring none, fails it. Footgun: the staleness rules read the whole file, so a rule step 10 adds for
-    /// another M3 document fails this gate until step 10's own gate, over every M3 document, replaces it.
+    /// M3's gate (step 10a), as M2's: every row of <see cref="M3Documents"/> is proven by a test that names it, or
+    /// deferred in specs/deferred-m3.tsv with a milestone (M5's full client, M6's certificate selection) or a kind
+    /// (option, design, spec, app) and a reason, the same staleness rules holding - a rule naming a proven row, or
+    /// deferring none, fails it; and every row the registry assigns to M3 belongs to one of the documents named here,
+    /// so a document pinned for M3 later cannot slip past the gate. It replaced step 9d's gate of the TLS 1.2 documents
+    /// alone, whose staleness check, reading the whole file, could not stand beside the rules of the others.
     /// </summary>
     [Fact]
-    public void AccountsForEveryTls12Row() => AccountFor(Tls12Documents, "deferred-m3.tsv");
+    public void AccountsForEveryM3Row()
+    {
+        string[] outside = Registry.Rows.Values.Where(r => r.Milestone == "M3" && !M3Documents.Contains(r.Document))
+            .Select(r => r.Document).Distinct().ToArray();
+        Assert.True(outside.Length == 0, "M3 rows of documents the gate does not name: " + string.Join(", ", outside));
+        AccountFor(M3Documents, "deferred-m3.tsv");
+    }
 
     /// <summary>
     /// A milestone's accounting: each row of the documents proven by a test or matched by a rule

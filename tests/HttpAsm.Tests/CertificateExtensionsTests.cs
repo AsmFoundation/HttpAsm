@@ -64,7 +64,7 @@ public sealed unsafe class CertificateExtensionsTests
     /// </summary>
     [Fact]
     [Requirement("RFC5280-4.2-p4", "RFC5280-4.2-p5", "RFC5280-4.2.1.1-p7#1", "RFC5280-4.2.1.9-p7", "RFC5280-4.2.1.6-p5#1",
-        "RFC5280-4.2.1.6-p5#2", "RFC5280-4.2.1.6-p5#3")]
+        "RFC5280-4.2.1.6-p5#2", "RFC5280-4.2.1.6-p5#3", "RFC5280-4.2.1.6-p1#1", "RFC5280-4.2.1.6-p10")]
     public void ReadsWhatDotNetWrites()
     {
         Platform.RequireLinuxX64();
@@ -138,10 +138,13 @@ public sealed unsafe class CertificateExtensionsTests
     /// DelegationUsage and ocsp-nocheck as NULLs.
     /// </summary>
     [Fact]
-    [Requirement("RFC5280-4.2.1.1-p7#2", "RFC5280-4.2.1.1-p7#3", "RFC5280-4.2.1.4-p12", "RFC5280-4.2.1.4-p16", "RFC5280-4.2.1.4-p24#1",
-        "RFC5280-4.2.1.4-p24#2", "RFC5280-4.2.1.6-p19", "RFC5280-4.2.1.7-p1", "RFC5280-4.2.1.10-p12#1", "RFC5280-4.2.1.10-p12#2",
-        "RFC5280-4.2.1.10-p12#3", "RFC5280-4.2.1.10-p16#1", "RFC5280-4.2.1.10-p16#2", "RFC5280-4.2.1.10-p17", "RFC5280-4.2.1.11-p8#1",
-        "RFC5280-4.2.1.11-p8#2", "RFC5280-4.2.1.13-p11#1", "RFC5280-4.2.1.13-p11#2", "RFC5280-4.2.1.13-p11#3")]
+    [Requirement("RFC5280-4.2.1.1-p7#2", "RFC5280-4.2.1.1-p7#3", "RFC5280-4.2.1.4-p12", "RFC5280-4.2.1.4-p16",
+        "RFC5280-4.2.1.4-p24#1", "RFC5280-4.2.1.4-p24#2", "RFC5280-4.2.1.6-p19", "RFC5280-4.2.1.7-p1", "RFC5280-4.2.1.10-p12#1",
+        "RFC5280-4.2.1.10-p12#2", "RFC5280-4.2.1.10-p12#3", "RFC5280-4.2.1.10-p16#1", "RFC5280-4.2.1.10-p16#2",
+        "RFC5280-4.2.1.10-p17", "RFC5280-4.2.1.11-p8#1", "RFC5280-4.2.1.11-p8#2", "RFC5280-4.2.1.13-p11#1",
+        "RFC5280-4.2.1.13-p11#2", "RFC5280-4.2.1.13-p11#3", "RFC5280-4.2.1.1-p1", "RFC5280-4.2.1.4-p1#1", "RFC5280-A.2-p10#1",
+        "RFC5280-A.2-p10#2", "RFC5280-A.2-p10#3", "RFC5280-A.2-p24", "RFC5280-A.2-p31#1", "RFC5280-A.2-p31#2", "RFC5280-A.2-p51",
+        "RFC5280-A.2-p59#1", "RFC5280-A.2-p59#2", "RFC5280-A.2-p64#1", "RFC5280-A.2-p64#2", "RFC5280-A.2-p64#3")]
     public void ReadsEveryExtensionsContent()
     {
         Platform.RequireLinuxX64();
@@ -396,10 +399,11 @@ public sealed unsafe class CertificateExtensionsTests
     /// profile does not name; an extension's critical FALSE written out.
     /// </summary>
     [Fact]
-    [Requirement("RFC5280-4.2.1.3-p17", "RFC5280-4.2.1.4-p1#2", "RFC5280-4.2.1.4-p3#1", "RFC5280-4.2.1.4-p3#2", "RFC5280-4.2.1.4-p4",
-        "RFC5280-4.2.1.5-p3#2", "RFC5280-4.2.1.6-p12#1", "RFC5280-4.2.1.9-p3", "RFC5280-4.2.1.10-p3#3", "RFC5280-4.2.1.10-p3#4",
-        "RFC5280-4.2.1.10-p5#1", "RFC5280-4.2.1.10-p5#2", "RFC5280-4.2.1.10-p5#3", "RFC5280-4.2.1.11-p5#1", "RFC5280-4.2.1.11-p5#2",
-        "RFC5280-4.2.1.13-p2#1", "RFC5280-4.2.1.13-p2#2", "RFC5280-4.2.1.13-p6#2")]
+    [Requirement("RFC5280-4.2.1.3-p17", "RFC5280-4.2.1.4-p1#2", "RFC5280-4.2.1.4-p3#1", "RFC5280-4.2.1.4-p3#2",
+        "RFC5280-4.2.1.4-p4", "RFC5280-4.2.1.5-p3#2", "RFC5280-4.2.1.6-p12#1", "RFC5280-4.2.1.9-p3", "RFC5280-4.2.1.10-p3#3",
+        "RFC5280-4.2.1.10-p3#4", "RFC5280-4.2.1.10-p5#1", "RFC5280-4.2.1.10-p5#2", "RFC5280-4.2.1.10-p5#3",
+        "RFC5280-4.2.1.11-p5#1", "RFC5280-4.2.1.11-p5#2", "RFC5280-4.2.1.13-p2#1", "RFC5280-4.2.1.13-p2#2",
+        "RFC5280-4.2.1.13-p6#2", "RFC5280-A.2-p10#4", "RFC5280-B-p21")]
     public void RefusesWhatTheProfileRefuses()
     {
         Platform.RequireLinuxX64();
@@ -963,7 +967,8 @@ public sealed unsafe class CertificateExtensionsTests
     /// authorityInfoAccess the certificate is invalid (-1); with caIssuers alone it reads.
     /// </summary>
     [Fact]
-    [Requirement("RFC9608-3-3", "RFC9608-3-1#1", "RFC9608-3-1#2", "RFC9608-3-2.1.1", "RFC9608-3-2.2.1", "RFC9608-3-2.3.1", "RFC9608-3-2.4.1")]
+    [Requirement("RFC9608-3-3", "RFC9608-3-1#1", "RFC9608-3-1#2", "RFC9608-3-2.1.1", "RFC9608-3-2.2.1", "RFC9608-3-2.3.1",
+        "RFC9608-3-2.4.1", "RFC9608-2-2")]
     public void HoldsRfc9608sRules()
     {
         Platform.RequireLinuxX64();

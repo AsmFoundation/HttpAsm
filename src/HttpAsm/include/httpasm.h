@@ -1811,6 +1811,24 @@ int httpasm_name_equal(const uint8_t *a, size_t a_length, const uint8_t *b, size
  * 7 KiB of stack (touched a page at a time). */
 int64_t httpasm_name_canonical(uint8_t *out, size_t capacity, const uint8_t *name, size_t length);
 
+/* (M3 step 10a) Two URIs compared as RFC 5280 7.4 has a certificate's URIs compared - what
+ * revocation meets a CRL's issuing distribution point by. 7.4 prepares URIs with RFC 3987's
+ * syntax-based and scheme-based normalizations, and each part is compared so prepared (nothing
+ * copied): the scheme without regard to ASCII case; the authority in both or in neither - its
+ * userinfo exactly, its host without regard to ASCII case, its port for http, https, ftp and
+ * ldap a number whose default (80, 443, 21, 389) an empty or absent port means, for other
+ * schemes its octets; the path - an empty one "/" for those four schemes with an authority - from
+ * "/" with its dot segments removed (RFC 3986 5.2.4), else whole; the query and the fragment in
+ * both or in neither, exactly. Everything compared percent-normalized: "%XX" of an unreserved
+ * character is that character ("%7E" is "~", "%2E%2E" a ".." segment), any other "%XX" its
+ * octet whatever its hex digits' case ("%2f" is "%2F", never a '/'). A URI without an RFC 3986
+ * scheme (no ':', or characters before it a scheme cannot hold) is compared octet for octet. IDNs
+ * are compared as they are: a certificate's URI is an IA5String (ASCII), its IDN labels A-labels
+ * already. Returns 1 when the two are the same URI, 0 when not. A pointer may be NULL with a
+ * length of 0 (an empty URI, equal to an empty one alone). Nothing past either URI is read; URIs
+ * are public, so none of it is constant time. */
+int httpasm_uri_equal(const uint8_t *a, size_t a_length, const uint8_t *b, size_t b_length);
+
 /* ------------------------------------------------------------------------------------------
  * Certificate extensions (RFC 5280 4.2; M3 step 4b): every extension the profile defines read
  * and checked for its syntax, and the readers of the structures inside them, which path
@@ -2896,8 +2914,8 @@ typedef struct httpasm_revocation {
  * certificate's issuer, or the cRLIssuer of an indirect CRL - which the library authenticates
  * only when it is the anchor or a CA of the path above the certificate) whose scope covers it -
  * the issuing distribution point's name meeting the point's (RFC 5280 7's comparisons:
- * directoryNames by 7.1, dNSNames and hosts without regard to case, a URI's scheme and host
- * without regard to case and the rest exactly, nameRelativeToCRLIssuer completed under its CRL
+ * directoryNames by 7.1, dNSNames and hosts without regard to case, URIs as 7.4 prepares them
+ * (httpasm_uri_equal, M3 step 10a), nameRelativeToCRLIssuer completed under its CRL
  * issuer), onlyContainsUserCerts and onlyContainsCACerts against basicConstraints' cA, the
  * reasons of onlySomeReasons and the point - each adding reasons not yet covered (6.3.3 (e)),
  * its issuer certified for cRLSign (RFC 10007: a v3 issuer certificate must have keyUsage with

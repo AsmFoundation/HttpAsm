@@ -162,7 +162,7 @@ public sealed unsafe class CertificateTests
     [InlineData("p384")]
     [InlineData("p521")]
     [Requirement("RFC5280-4.1.2.1-p2#2", "RFC5280-4.1.2.5-p2#3", "RFC5280-4.1.2.5.1-p3", "RFC5280-4.1.2.5.1-p4", "RFC7468-5.1-p1",
-        "X690-8.13", "X690-8.14.3")]
+        "X690-8.13", "X690-8.14.3", "RFC5280-4.1.2.5.1-p2#3")]
     public void ReadsCertificatesAsDotNetDoes(string algorithm)
     {
         Platform.RequireLinuxX64();
@@ -412,7 +412,8 @@ public sealed unsafe class CertificateTests
     /// outer shape (not a SEQUENCE, empty, a trailing octet or element, the algorithm or the key
     /// missing, unreadable, or of another type, the key's BIT STRING with unused bits), the
     /// algorithm's (not a SEQUENCE, its identifier not an OBJECT IDENTIFIER, three elements,
-    /// unknown, X25519), RSA's (rsaEncryption's parameters absent or not NULL, RSAPublicKey of
+    /// unknown, X25519, and - 10a - id-RSAES-OAEP, id-ecDH and id-ecMQV: keys limited to what the
+    /// library never does with a certified key), RSA's (rsaEncryption's parameters absent or not NULL, RSAPublicKey of
     /// the wrong shape, a number negative (its first octet's bit 8 set: X.690 8.3.3's two's
     /// complement, which DER's fewest octets still allow), unreadable or of another type, numbers
     /// the preparation refuses: an even modulus or exponent, an exponent of 1 or over 2^64 - 1, a
@@ -464,6 +465,11 @@ public sealed unsafe class CertificateTests
             ["the algorithm of three elements"] = Der(0x30, Der(0x30, OidEc, OidP256, Null), bits),
             ["an unknown algorithm"] = Spki(Der(0x30, [0x06, 0x03, 0x2A, 0x03, 0x04]), point),
             ["an X25519 key"] = Spki(Der(0x30, OidX25519), Ed25519Public),
+            // (M3 step 10a) keys of algorithms the library uses for nothing: RSAES-OAEP's (RFC 4055 1.2: a key
+            // limited to encryption), and id-ecDH's and id-ecMQV's (RFC 5480 2.1.2: EC keys limited to key agreement)
+            ["an id-RSAES-OAEP key"] = Spki(Der(0x30, [0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x07]), RsaKeyDer(n, e)),
+            ["an id-ecDH key"] = Spki(Der(0x30, [0x06, 0x05, 0x2B, 0x81, 0x04, 0x01, 0x0C], OidP256), point),
+            ["an id-ecMQV key"] = Spki(Der(0x30, [0x06, 0x05, 0x2B, 0x81, 0x04, 0x01, 0x0D], OidP256), point),
             ["rsaEncryption without parameters"] = Spki(Der(0x30, OidRsa), RsaKeyDer(n, e)),
             ["rsaEncryption's parameters not NULL"] = Spki(Der(0x30, OidRsa, Der(0x04, [])), RsaKeyDer(n, e)),
             ["RSAPublicKey not a SEQUENCE"] = Spki(rsaAlg, Der(0x31, Integer(n), Integer(e))),
@@ -568,7 +574,7 @@ public sealed unsafe class CertificateTests
     /// a v3 one with both before its extensions, each read with its version and fields in place.
     /// </summary>
     [Fact]
-    [Requirement("RFC5280-4.1.2.8-p1#1", "RFC5280-4.1.2.8-p1#4")]
+    [Requirement("RFC5280-4.1.2.8-p1#1", "RFC5280-4.1.2.8-p1#4", "RFC5280-4.1.2-p1")]
     public void ReadsUniqueIdentifiers()
     {
         Platform.RequireLinuxX64();
@@ -580,6 +586,36 @@ public sealed unsafe class CertificateTests
             ReadCertificate r = Read(der);
             Assert.Equal((0, change.StartsWith("v2", StringComparison.Ordinal) ? 2u : 3u), (r.Status, r.Version));
             Assert.Equal(change.StartsWith("v2", StringComparison.Ordinal) ? -1 : 1, Math.Sign(r.Fields["extensions"].Offset));
+            Assert.Equal(Abi.KeyP256, ReadKey(Field(der, r, "spki")).Kind);
+        }
+    }
+
+    /// <summary>
+    /// (M3 step 10a) Every version, with each OPTIONAL field the TBSCertificate's grammar (RFC 5280 4.1) lets it carry,
+    /// present and absent: a v1 certificate (no version element: DER leaves the DEFAULT out; no unique identifiers,
+    /// no extensions), v2 ones with issuerUniqueID alone, subjectUniqueID alone and both (no extensions: v3 only),
+    /// and v3 ones without unique identifiers and with both - each read (4.1.2.1: implementations SHOULD accept any
+    /// version), its version as written, its extensions present exactly in v3, its public key in place.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC5280-4.1-p3#1", "RFC5280-4.1-p3#3", "RFC5280-4.1-p3#5", "RFC5280-4.1.2.1-p2#1", "RFC5280-A.1-p68#1",
+        "RFC5280-A.1-p68#3", "RFC5280-A.1-p68#5")]
+    public void ReadsEveryVersion()
+    {
+        Platform.RequireLinuxX64();
+        using ECDsa ec = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        byte[] good = SelfSigned(ec, DateTimeOffset.UnixEpoch.AddYears(56), DateTimeOffset.UnixEpoch.AddYears(57), true);
+        (string Change, uint Version)[] shapes =
+        [
+            ("v1", 1), ("v2 with the issuer's unique id", 2), ("v2 with the subject's unique id", 2), ("v2 with both unique ids", 2),
+            ("", 3), ("v3 with both unique ids", 3),        // ("": the certificate as .NET made it)
+        ];
+        foreach ((string change, uint version) in shapes)
+        {
+            byte[] der = change.Length == 0 ? good : Rewrite(good, change);
+            ReadCertificate r = Read(der);
+            Assert.True((0, version) == (r.Status, r.Version), $"\"{change}\": status {r.Status}, version {r.Version}");
+            Assert.Equal(version == 3 ? 1 : -1, Math.Sign(r.Fields["extensions"].Offset));
             Assert.Equal(Abi.KeyP256, ReadKey(Field(der, r, "spki")).Kind);
         }
     }
@@ -667,6 +703,7 @@ public sealed unsafe class CertificateTests
     [InlineData("fractional seconds")]
     [InlineData("time not a time")]
     [InlineData("unique id in v1")]
+    [InlineData("subject unique id in v1")]
     [InlineData("not a SEQUENCE")]
     [InlineData("TBS not a SEQUENCE")]
     [InlineData("TBS does not read")]
@@ -730,7 +767,9 @@ public sealed unsafe class CertificateTests
     [InlineData("unique id with unused bits set")]
     [InlineData("unique id empty")]
     [Requirement("RFC5280-4.1.1.2-p5", "RFC5280-4.1.2.1-p1#1", "RFC5280-4.1.2.5.2-p2#3", "RFC5280-4.1.2.8-p1#2",
-        "RFC5280-4.1.2.9-p1", "X690-11.5", "X690-11.6", "X690-8.9.2", "X690-8.9.3")]
+        "RFC5280-4.1.2.9-p1", "X690-11.5", "X690-11.6", "X690-8.9.2", "X690-8.9.3", "RFC5280-4.1-p3#2", "RFC5280-4.1-p3#6",
+        "RFC5280-4.1.2.3-p2#1", "RFC5280-4.1.2.6-p2#1", "RFC5280-4.1-p3#4", "RFC5280-A.1-p68#2", "RFC5280-A.1-p68#4",
+        "RFC5280-A.1-p68#6")]
     public void RefusesCertificatesThatBreakARule(string change)
     {
         Platform.RequireLinuxX64();
@@ -893,8 +932,20 @@ public sealed unsafe class CertificateTests
                 parts.RemoveAt(7);
                 parts.Add(subjectId);
                 break;
+            case "v2 with the issuer's unique id":
+                // (M3 step 10a) the other unique identifier alone: subjectUniqueID is OPTIONAL too
+                parts[0] = Seq(0xA0, [0x02, 0x01, 0x01]);
+                parts.RemoveAt(7);
+                parts.Add(issuerId);
+                break;
             case "v3 with both unique ids": parts.InsertRange(7, [issuerId, subjectId]); break;
             case "v1": parts.RemoveAt(7); parts.RemoveAt(0); break;
+            case "subject unique id in v1":
+                // (M3 step 10a) subjectUniqueID's own "If present, version MUST be v2 or v3" (4.1)
+                parts.RemoveAt(parts.Count - 1);
+                parts.RemoveAt(0);
+                parts.Add(subjectId);
+                break;
             default: throw new ArgumentException($"no change named {change}", nameof(change));
         }
 

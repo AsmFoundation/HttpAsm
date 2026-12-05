@@ -37,6 +37,7 @@ public sealed unsafe class LimboTests
     /// verdict moved. The message names every difference (up to 60) with the library's reason.
     /// </summary>
     [Fact]
+    [Requirement("RFC5280-1-p5", "RFC5280-6-p2")]
     public void AgreesWithLimboOrSaysWhy()
     {
         Platform.RequireLinuxX64();

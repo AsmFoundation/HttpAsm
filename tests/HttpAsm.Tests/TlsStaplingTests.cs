@@ -133,7 +133,7 @@ public sealed unsafe class TlsStaplingTests
     [InlineData("not yet valid", Unsatisfactory)]
     [InlineData("forged", Unsatisfactory)]
     [InlineData("another certificate's", Unsatisfactory)]
-    [Requirement("RFC6066-8-p17", "RFC9846-4.5.1.1-1", "RFC6066-8-p10#1", "RFC6066-8-p2#1", "RFC6066-8-p2#2")]
+    [Requirement("RFC6066-8-p17", "RFC9846-4.5.1.1-1", "RFC6066-8-p10#1", "RFC6066-8-p2#1", "RFC6066-8-p2#2", "RFC9919-7.3-7")]
     public void JudgesTheServersStaple(string staple, uint alert)
     {
         Platform.RequireLinuxX64();
@@ -443,7 +443,7 @@ public sealed unsafe class TlsStaplingTests
     /// server with no responses gets none, as above.
     /// </summary>
     [Fact]
-    [Requirement("RFC6066-8-p16")]
+    [Requirement("RFC6066-8-p16", "RFC9919-7.3-7", "RFC9849-10.7-2#2")]
     public void StaplesForAClientThatAsks()
     {
         Platform.RequireLinuxX64();

@@ -1,0 +1,1 @@
+&http://crl.example.com/a/./b/../ca.crl(http://crl.example.com/a/%2E%2E/a/ca.crlhttp://crl.example.com/a/ca.crl

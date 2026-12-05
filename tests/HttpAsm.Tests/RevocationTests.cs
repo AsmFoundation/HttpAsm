@@ -92,7 +92,7 @@ public sealed class RevocationTests
     [InlineData(4)]
     [InlineData(10)]
     [InlineData(null)]
-    [Requirement("RFC5280-6.3-p1")]
+    [Requirement("RFC5280-6.3-p1", "RFC5280-5.1.1.3-p2#3")]
     public void RevokesTheListedEndEntity(int? reason)
     {
         using var h = new Hierarchy();
@@ -190,7 +190,7 @@ public sealed class RevocationTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    [Requirement("RFC10007-4-5.1")]
+    [Requirement("RFC10007-4-5.1", "RFC5280-4.2.1.3-p15#1")]
     public void RefusesCrlsOfAKeyNotCertifiedForThem(bool noKeyUsage)
     {
         X509Extension[] ca = noKeyUsage
@@ -361,7 +361,7 @@ public sealed class RevocationTests
     /// cRLIssuer that is neither a CA of the path nor the anchor cannot be authenticated (WHY_ISSUER).
     /// </summary>
     [Fact]
-    [Requirement("RFC5280-6.3.3-p25")]
+    [Requirement("RFC5280-6.3.3-p25", "RFC5280-8-p16#2", "RFC10007-3-3.1", "RFC10007-4-3.1")]
     public void AuthenticatesIndirectCrlsOfThePath()
     {
         Gn[] root = [Gn.Directory("CN=Revocation Root")];
@@ -389,7 +389,7 @@ public sealed class RevocationTests
     /// authority key, signed by another key - is passed over, the complete CRL's answer standing.
     /// </summary>
     [Fact]
-    [Requirement("RFC5280-5.2.4-p23#1", "RFC5280-5.2.4-p7")]
+    [Requirement("RFC5280-5.2.4-p23#1", "RFC5280-5.2.4-p7", "RFC5280-5.2.4-p4#4")]
     public void AppliesDeltaCrls()
     {
         using var h = new Hierarchy();
@@ -1164,6 +1164,7 @@ public sealed class RevocationTests
     /// identifiers alike - another authorityCertIssuer or serial and it does not.
     /// </summary>
     [Fact]
+    [Requirement("RFC5280-5-p7#2", "RFC5280-5.2.4-p4#1", "RFC5280-5.2.4-p4#2", "RFC5280-5.2.4-p4#3", "RFC5280-5.2.6-p3")]
     public void HoldsDeltasToTheCompleteCrlsScope()
     {
         int first = KeyCompromise | CaCompromise;

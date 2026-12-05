@@ -22,7 +22,7 @@ public sealed unsafe class IdentityTests
     /// </summary>
     [Fact]
     [Requirement("RFC9525-6.2-3.1", "RFC9525-6.2-4#1", "RFC9525-6.3-2#1", "RFC9525-6.3-2#2", "RFC9525-6.3-3#2", "RFC9525-6.3-3#3",
-        "RFC9110-4.3.4-2#1")]
+        "RFC9110-4.3.4-2#1", "RFC5280-7.2-p7#1", "RFC9549-2.3-3.3#1")]
     public void MatchesDnsNamesLabelByLabel()
     {
         Platform.RequireLinuxX64();
@@ -265,7 +265,7 @@ public sealed unsafe class IdentityTests
     /// neither a name nor an address is -1.
     /// </summary>
     [Fact]
-    [Requirement("RFC9110-4.3.4-2#2")]
+    [Requirement("RFC9110-4.3.4-2#2", "RFC9525-6.1.1-7")]
     public void ChoosesTheIdentityByTheHost()
     {
         Platform.RequireLinuxX64();
