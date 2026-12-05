@@ -14,7 +14,11 @@
  * syntax - the schemes, the key, the times, the signature. For every input, at every CPU tier, it
  * requires:
  *   - each init's answer 0 or -1 (a credential never makes another), the same at every tier, and
- *     never both roles taking one credential (the delegation signs one role's context);
+ *     never both roles taking one credential (the delegation signs one role's context) - once init
+ *     had the room it asked for: a first call gets 2,048 octets, as a caller sizing for a usual
+ *     chain would, and a credential whose messages need more answers -3 with certificate_length
+ *     past that (an honest -3), then the call again in exactly that room answers (httpasm.h's
+ *     two-call protocol; M3 step 10d's campaign reached a 1,342-octet credential that needs it);
  *   - an accepted credential parsing by the model (the RFC's struct, every length whole), its
  *     scheme one the credential may use (ecdsa_*, ed25519, ed448, rsa_pss_pss_*: never rsae) and
  *     the configuration's .dc_schemes its two schemes, .dc_expiry the leaf's notBefore plus its
@@ -30,8 +34,32 @@ static httpasm_private_key leaf_key, dc_key;
 static uint8_t valid[2][512];                       /* [0] the server's credential, [1] the client's */
 static size_t valid_n[2];
 static uint8_t credential[FUZZ_MAX];                /* the input's credential (a copy: placed below) */
-static uint8_t certificates[FUZZ_TIERS][2][2048];
+static uint8_t certificates[FUZZ_TIERS][2][2048];   /* each init's first room, a usual caller's guess */
 static int answers[FUZZ_TIERS][2];
+
+/* grown: the room init's second call gets after -3 (M3 step 10d: the campaign's 30 minutes reached a
+ * 1,342-octet credential, whose two Certificate messages need more than 2,048 octets) - exactly the
+ * certificate_length init asked for, grown as inputs need it and kept for the next. */
+static uint8_t *grown;
+static size_t grown_room;
+
+/* room_for: init's documented protocol after -3 (httpasm.h: "config->certificate_length then holds
+ * the octets needed") - the need must pass the capacity refused (an honest -3), and the room comes
+ * back exactly that large, so the second call proves init fits in what it asked for.
+ *   needed  certificate_length after -3; refused  the capacity that call had.
+ *   Returns the room (grown's); aborts through FUZZ_CHECK on a dishonest -3, or when no memory. */
+static uint8_t *room_for(size_t needed, size_t refused)
+{
+    FUZZ_CHECK(needed > refused, "-3 asking for %zu octets when %zu were given", needed, refused);
+    if (needed > grown_room) {
+        free(grown);
+        grown = malloc(needed);
+        if (grown == NULL)
+            abort();
+        grown_room = needed;
+    }
+    return grown;
+}
 
 /* fuzz_dc_clock: the configurations' clock (the fixtures' time: an hour past the leaf's notBefore). */
 static uint64_t fuzz_dc_clock(void *context)
@@ -163,6 +191,12 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t n)
                 server.dc_length = length;
                 server.dc_key = &dc_key;
                 answers[t][0] = httpasm_tls13_server_config_init(&server, chain, lengths, 1, certificates[t][0], sizeof certificates[t][0]);
+                if (answers[t][0] == -3) {
+                    /* (10d) too large for the first room: called again in the room it asked for, whose
+                       answer stands (the same configuration, as httpasm.h's two-call protocol has it) */
+                    size_t needed = server.certificate_length;
+                    answers[t][0] = httpasm_tls13_server_config_init(&server, chain, lengths, 1, room_for(needed, sizeof certificates[t][0]), needed);
+                }
                 if (answers[t][0] == 0)
                     accepted_holds(server.certificate, server.certificate_length, server.dc_expiry, server.dc_schemes, in, length);
             } else {
@@ -173,6 +207,11 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t n)
                 client.dc_length = length;
                 client.dc_key = &dc_key;
                 answers[t][1] = httpasm_tls13_client_config_init(&client, chain, lengths, 1, certificates[t][1], sizeof certificates[t][1]);
+                if (answers[t][1] == -3) {
+                    /* (10d) as the server's: the room it asked for, then its answer */
+                    size_t needed = client.certificate_length;
+                    answers[t][1] = httpasm_tls13_client_config_init(&client, chain, lengths, 1, room_for(needed, sizeof certificates[t][1]), needed);
+                }
                 if (answers[t][1] == 0)
                     accepted_holds(client.certificate, client.certificate_length, client.dc_expiry, client.dc_schemes, in, length);
             }
