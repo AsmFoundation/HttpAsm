@@ -17,8 +17,12 @@
  * checks that sealing it again gives the ticket back). Two ECHConfigs made by the library
  * (X25519, then P-256) form the valid ECHConfigList.
  *
+ * (M3 step 9) A third server, the sealed one held to TLS 1.2 (HTTPASM_TLS_TLS12_ONLY, the same
+ * ticket keys), gives a valid TLS 1.2 session too: mode 0's second set of valid octets.
+ *
  * The input: the fuzz hash's low two bits pick the mode, its next bit whether the input stands
- * whole or is written over the valid octets from an offset the hash picks (cut to their length):
+ * whole or is written over the valid octets from an offset the hash picks (cut to their length;
+ * mode 0's octets the TLS 1.3 session, or the TLS 1.2 one when the hash's bit 5 is set):
  *   0, a session: client_init with the input as options.session (the hash's next bits: a
  *     server_name, "fuzz.example", or none; HTTPASM_TLS_RESUME_EARLY_DATA or not). A model
  *     written apart from the assembly (tls/client.asm's .session_check and the name match, from
@@ -34,7 +38,12 @@
  *     its binder the one RFC 9846 4.3.11.2 makes from the session's PSK under its suite's hash
  *     over the hello cut after the identities (httpasm_tls13_binder, computed here); early_data
  *     offered, and change_cipher_spec after the hello, exactly when the flag was given and the
- *     session allows 0-RTT (its flag, an allowance, no protocol: this client offers none);
+ *     session allows 0-RTT (its flag, an allowance, no protocol: this client offers none); its
+ *     session_ticket empty. (M3 step 9) A TLS 1.2 session - HTTPASM_TLS_TICKET_TLS12 in its flags -
+ *     is held to TLS 1.2's rules instead (a 48-octet master secret, one of the six TLS 1.2 suites
+ *     whose twin the client offers, TLS 1.2 still offered; the same clock and name), and a taken
+ *     one's hello carries its ticket in session_ticket exactly (RFC 5077 3.4), no pre_shared_key
+ *     (RFC 9846 E.1), no early_data and no change_cipher_spec (TLS 1.2 has no 0-RTT);
  *   1, an ECHConfigList: client_init on an ECH configuration with the input as
  *     options.ech_configs (the next bit: HTTPASM_TLS_GREASE_ECH or not). A model of RFC 9849 4's
  *     syntax and tls/ech.asm's reading rules says whether the list reads: -3 exactly when it does
@@ -49,7 +58,8 @@
  *     ticket under the server's own ticket key (the valid ticket's name and salt), offered by the
  *     client in the valid session's place; 3, a store's state: the store's take hands the input's
  *     state back for the valid session's identity. A model of tls/server.asm's .psk rules says
- *     whether the state is one to resume (version 2, of the chosen suite's hash - SHA-256: the
+ *     whether the state is one to resume (version 2, no TLS 1.2 session's - its flag, M3 step 9:
+ *     passed over as a PSK, RFC 9846 E.1 -, of the chosen suite's hash - SHA-256: the
  *     client's and server's first suite -, issued under the hello's server_name - none: zeros -,
  *     no older than its lifetime by the server's clock, its full handshake within seven days),
  *     and the binder settles the rest: resumed exactly when the model takes it and its PSK is the
@@ -123,10 +133,13 @@ _Static_assert(CS_TICKET_LENGTH + 2 == HTTPASM_TLS_SESSION_HEADER, "tls/client.a
 
 static httpasm_private_key key;
 static httpasm_tls13_server_config sealed_server, store_server;
+/* (M3 step 9) the sealed server's twin held to TLS 1.2 (HTTPASM_TLS_TLS12_ONLY, the same ticket
+   keys): its handshake gives mode 0 a valid TLS 1.2 session to write inputs over */
+static httpasm_tls13_server_config tls12_server;
 static httpasm_tls13_client_config plain_client, ech_client;
-static uint8_t sealed_message[1024], store_message[1024];   /* the servers' Certificate messages */
+static uint8_t sealed_message[1024], store_message[1024], tls12_message[1024];   /* the servers' Certificate messages */
 static httpasm_tls13_ticket_keys ticket_keys;
-static uint8_t *sealed_memory, *store_memory, *plain_memory, *ech_memory;
+static uint8_t *sealed_memory, *store_memory, *tls12_memory, *plain_memory, *ech_memory;
 static httpasm_tls13_connection client, server;
 static uint64_t counter;
 
@@ -135,6 +148,9 @@ static uint64_t counter;
  * "fuzz.example", a named session's server_name hash. */
 static uint8_t sealed_session[SESSION_MAX], store_session[SESSION_MAX];
 static size_t sealed_session_n, store_session_n;
+/* (M3 step 9) the TLS 1.2 session tls12_server's ticket made (HTTPASM_TLS_TICKET_TLS12 in its flags) */
+static uint8_t tls12_session[SESSION_MAX];
+static size_t tls12_session_n;
 static httpasm_tls13_ticket_state sealed_state, store_state;
 static uint8_t ech_list[2 + 2 * 256];
 static size_t ech_list_n;
@@ -233,7 +249,9 @@ static void ticket_seal(const httpasm_tls13_ticket_state *state, const uint8_t *
 }
 
 /* setup_pump: one side's whole output fed to the other during setup; a client's first ticket
- * saved into session.
+ * saved into session - a TLS 1.3 ticket's (its TICKET event), or (M3 step 9) TLS 1.2's, whose
+ * ticket came inside the handshake and whose session is CONNECTED's (HTTPASM_TLS_EVENT_SESSION:
+ * index 0 until the next receive call).
  *   from, to  the connections; session, n  where a ticket's session goes (NULL: none wanted).
  *   Aborts when the receiver fails (setup's traffic is the library's own). */
 static void setup_pump(httpasm_tls13_connection *from, httpasm_tls13_connection *to, uint8_t *session, size_t *n)
@@ -250,7 +268,9 @@ static void setup_pump(httpasm_tls13_connection *from, httpasm_tls13_connection 
         int64_t r = httpasm_tls13_receive(to, wire + at, m - at, &e);
         if (r <= 0)
             abort();
-        if (e.kind == HTTPASM_TLS_EVENT_TICKET && session != NULL && *n == 0) {
+        if ((e.kind == HTTPASM_TLS_EVENT_TICKET
+             || (e.kind == HTTPASM_TLS_EVENT_CONNECTED && (e.flags & HTTPASM_TLS_EVENT_SESSION) != 0))
+            && session != NULL && *n == 0) {
             int64_t saved = httpasm_tls13_session_save(to, 0, session, SESSION_MAX);
             if (saved <= 0)
                 abort();
@@ -279,6 +299,10 @@ static void session_from(const httpasm_tls13_server_config *config, uint8_t *mem
         abort();
 }
 
+/* (the models below, which setup holds its own TLS 1.2 session to) */
+static int tls12_suite(uint32_t suite);
+static int model_session(const uint8_t *s, size_t n, const uint8_t name_hash[32]);
+
 /* setup: the key, the configurations, their memories, the valid sessions and states, the ECH
  * list, once. Aborts on any refusal (the fuzzer would test nothing). */
 static void setup(void)
@@ -288,21 +312,25 @@ static void setup(void)
         abort();
     const uint8_t *chain[1] = { cert_der };
     size_t lengths[1] = { sizeof cert_der };
-    httpasm_tls13_server_config *servers[2] = { &sealed_server, &store_server };
-    uint8_t *messages[2] = { sealed_message, store_message };
-    for (int i = 0; i < 2; i++) {
+    /* (tls12_server, the third: the sealed server held to TLS 1.2 - its Ed25519 key under
+       ECDHE_ECDSA's suites, RFC 8422) */
+    httpasm_tls13_server_config *servers[3] = { &sealed_server, &store_server, &tls12_server };
+    uint8_t *messages[3] = { sealed_message, store_message, tls12_message };
+    for (int i = 0; i < 3; i++) {
         servers[i]->key = &key;
         servers[i]->random = draw;
         servers[i]->time = fuzz_clock;
         servers[i]->groups[0] = HTTPASM_TLS_GROUP_X25519;
         servers[i]->group_count = 1;
         servers[i]->tickets = 1;
-        if (i == 0) {
+        if (i != 1) {
             servers[i]->ticket_keys = &ticket_keys;
         } else {
             servers[i]->ticket_store = store_keep;
             servers[i]->ticket_take = store_take;
         }
+        if (i == 2)
+            servers[i]->flags = HTTPASM_TLS_TLS12_ONLY;
         if (httpasm_tls13_server_config_init(servers[i], chain, lengths, 1, messages[i], 1024) != 0)
             abort();
     }
@@ -319,6 +347,7 @@ static void setup(void)
     }
     sealed_memory = guarded(sealed_server.memory);
     store_memory = guarded(store_server.memory);
+    tls12_memory = guarded(tls12_server.memory);
     plain_memory = guarded(plain_client.memory);
     ech_memory = guarded(ech_client.memory);
     counter = 0;
@@ -340,6 +369,14 @@ static void setup(void)
     /* the store server's: the state its store kept, handed back unchanged by default */
     session_from(&store_server, store_memory, store_session, &store_session_n);
     if (store_session_n != HTTPASM_TLS_SESSION_HEADER + STORE_IDENTITY)
+        abort();
+    /* (M3 step 9) the TLS 1.2 server's: a TLS 1.2 session (its flag, a 48-octet master secret, a
+       TLS 1.2 suite) whose ticket the same keys sealed - one the plain client must take, or mode 0's
+       second base would test refusals alone */
+    session_from(&tls12_server, tls12_memory, tls12_session, &tls12_session_n);
+    if (tls12_session_n != HTTPASM_TLS_SESSION_HEADER + HTTPASM_TLS_TICKET_LENGTH
+        || (tls12_session[CS_FLAGS] & HTTPASM_TLS_TICKET_TLS12) == 0 || tls12_session[CS_PSK_LENGTH] != 48
+        || !tls12_suite(le16(tls12_session + CS_SUITE)) || !model_session(tls12_session, tls12_session_n, (const uint8_t[32]){ 0 }))
         abort();
     /* the ECH list: an X25519 config, then a P-256 one (fuzz keys) */
     static const uint8_t x25519_sk[32] = {
@@ -373,8 +410,24 @@ static void setup(void)
 
 /* ---- The models (written from the rules the assembly's headers state, apart from it). */
 
+/* tls12_suite: (M3 step 9) whether a suite is one of TLS 1.2's six this library speaks (ECDHE_ECDSA's
+ * and ECDHE_RSA's with AES-128-GCM-SHA256, AES-256-GCM-SHA384 and ChaCha20-Poly1305) - each the twin
+ * of a TLS 1.3 suite of the same AEAD, which the client offers it beside.
+ *   suite  the code. Returns 1 or 0. */
+static int tls12_suite(uint32_t suite)
+{
+    return suite == HTTPASM_TLS_ECDHE_ECDSA_AES_128_GCM_SHA256 || suite == HTTPASM_TLS_ECDHE_RSA_AES_128_GCM_SHA256
+           || suite == HTTPASM_TLS_ECDHE_ECDSA_AES_256_GCM_SHA384 || suite == HTTPASM_TLS_ECDHE_RSA_AES_256_GCM_SHA384
+           || suite == HTTPASM_TLS_ECDHE_ECDSA_CHACHA20_POLY1305_SHA256 || suite == HTTPASM_TLS_ECDHE_RSA_CHACHA20_POLY1305_SHA256;
+}
+
 /* model_session: whether client_init takes a session (tls/client.asm's .session_check, then the
- * server_name match).
+ * server_name match). (M3 step 9) A TLS 1.2 session (HTTPASM_TLS_TICKET_TLS12 in its flags) is held
+ * to TLS 1.2's rules instead of a TLS 1.3 PSK's: its master secret's 48 octets and one of the six
+ * suites whose TLS 1.3 twin the client offers - the plain client offers all three TLS 1.3 suites, so
+ * any of the six - and TLS 1.2 still the client's to offer (the plain client has no
+ * HTTPASM_TLS_TLS13_ONLY; nor ECH, which would refuse every TLS 1.2 session); the clock's and the
+ * name's rules are the same for both.
  *   s, n  the session; name_hash  the options' server_name's hash (zeros: none). Returns 1 or 0. */
 static int model_session(const uint8_t *s, size_t n, const uint8_t name_hash[32])
 {
@@ -386,11 +439,16 @@ static int model_session(const uint8_t *s, size_t n, const uint8_t name_hash[32]
     if (ticket == 0 || HTTPASM_TLS_SESSION_HEADER + ticket != n)
         return 0;
     uint32_t suite = le16(s + CS_SUITE);
-    unsigned hash_length = suite == HTTPASM_TLS_AES_128_GCM_SHA256 || suite == HTTPASM_TLS_CHACHA20_POLY1305_SHA256 ? 32
-                         : suite == HTTPASM_TLS_AES_256_GCM_SHA384                                          ? 48
-                                                                                                             : 0;
-    if (hash_length == 0 || s[CS_PSK_LENGTH] != hash_length)
-        return 0;
+    if (s[CS_FLAGS] & HTTPASM_TLS_TICKET_TLS12) {
+        if (!tls12_suite(suite) || s[CS_PSK_LENGTH] != 48)
+            return 0;
+    } else {
+        unsigned hash_length = suite == HTTPASM_TLS_AES_128_GCM_SHA256 || suite == HTTPASM_TLS_CHACHA20_POLY1305_SHA256 ? 32
+                             : suite == HTTPASM_TLS_AES_256_GCM_SHA384                                          ? 48
+                                                                                                                 : 0;
+        if (hash_length == 0 || s[CS_PSK_LENGTH] != hash_length)
+            return 0;
+    }
     /* (a configured suite of its hash: the plain client offers all three, so both hashes) */
     uint64_t now = fuzz_clock(NULL), authenticated = le64(s + CS_AUTHENTICATED), received = le64(s + CS_RECEIVED);
     if (now >= authenticated && now - authenticated > (uint64_t)LIFETIME_MAX * 1000)
@@ -576,16 +634,21 @@ static int model_list(const uint8_t *p, size_t n, size_t room, ech_model *first)
     return 0;
 }
 
-/* model_ticket: whether the server takes a ticket's state (tls/server.asm's .psk: version 2, of
- * the connection's hash - SHA-384 for AES-256-GCM-SHA384's suite, SHA-256 for any other value -,
- * issued under the hello's server_name, no older than its lifetime, its chain within seven days;
- * a client certificate not required here). The binder is the PSK's to settle.
+/* model_ticket: whether the server takes a ticket's state (tls/server.asm's .psk: version 2, no
+ * TLS 1.2 session's - M3 step 9: a state with HTTPASM_TLS_TICKET_TLS12, RFC 5077's ticket under the
+ * same keys or store, is no TLS 1.3 PSK, RFC 9846 E.1 - of the connection's hash - SHA-384 for
+ * AES-256-GCM-SHA384's suite, SHA-256 for any other value -, issued under the hello's server_name,
+ * no older than its lifetime, its chain within seven days; a client certificate not required here,
+ * and neither server has a trust store or CT logs, whose VERIFIED and CT rules come next in .psk).
+ * The binder is the PSK's to settle.
  *   s  the state; hash  the connection's (HTTPASM_HASH_*). Returns 1 or 0. */
 static int model_ticket(const httpasm_tls13_ticket_state *s, int hash)
 {
     static const uint8_t zeros[32];
     uint64_t now = fuzz_clock(NULL);
     if (s->version != HTTPASM_TLS_TICKET_VERSION)
+        return 0;
+    if (s->flags & HTTPASM_TLS_TICKET_TLS12)
         return 0;
     if ((s->suite == HTTPASM_TLS_AES_256_GCM_SHA384 ? HTTPASM_HASH_SHA384 : HTTPASM_HASH_SHA256) != hash)
         return 0;
@@ -704,11 +767,26 @@ static void run_session(size_t t, const uint8_t *blob, size_t n, int named, int 
     seen_n[t] = q;
     int ccs;
     size_t h = hello_of(out, q, hello, &ccs);
-    /* pre_shared_key: last, one identity (the session's ticket), its age, its binder */
     size_t length;
     int last;
-    const uint8_t *psk = extension_of(hello, h, 41, &length, &last);
     size_t ticket = n - HTTPASM_TLS_SESSION_HEADER;
+    /* (M3 step 9) session_ticket (35), in every hello that offers TLS 1.2 (the plain client's do):
+     * a TLS 1.2 session's ticket exactly (RFC 5077 3.4), else empty - a TLS 1.3 session's ticket
+     * never goes there */
+    const uint8_t *st = extension_of(hello, h, 35, &length, &last);
+    if (blob[CS_FLAGS] & HTTPASM_TLS_TICKET_TLS12) {
+        FUZZ_CHECK(st != NULL && length == ticket && memcmp(st, blob + CS_TICKET, ticket) == 0,
+                   "a TLS 1.2 session's %zu-octet ticket is not session_ticket's", ticket);
+        /* no pre_shared_key (no TLS 1.3 server takes a TLS 1.2 session: RFC 9846 E.1), and no
+         * early_data or change_cipher_spec whatever the flag asked (TLS 1.2 has no 0-RTT) */
+        FUZZ_CHECK(extension_of(hello, h, 41, &length, &last) == NULL, "a TLS 1.2 session offered as a PSK");
+        FUZZ_CHECK(extension_of(hello, h, 42, &length, &last) == NULL && !ccs, "0-RTT offered with a TLS 1.2 session");
+        httpasm_tls13_wipe(&client);
+        return;
+    }
+    FUZZ_CHECK(st != NULL && length == 0, "a TLS 1.3 session's hello with session_ticket of %zu octets", st != NULL ? length : 0);
+    /* pre_shared_key: last, one identity (the session's ticket), its age, its binder */
+    const uint8_t *psk = extension_of(hello, h, 41, &length, &last);
     FUZZ_CHECK(psk != NULL && last, "a taken session, no pre_shared_key last");
     FUZZ_CHECK(length >= 2 && ((size_t)psk[0] << 8 | psk[1]) == 2 + ticket + 4 && length >= 2 + 2 + ticket + 4 + 2 + 1,
                "the identities of a %zu-octet ticket", ticket);
@@ -854,10 +932,14 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t n)
     uint64_t hash = fuzz_hash(data, n);
     unsigned mode = (unsigned)hash & 3;
     int whole = (int)(hash >> 2) & 1;
-    /* the octets the input makes: itself, or the mode's valid octets with it written over them */
-    const uint8_t *base = mode == 0 ? sealed_session : mode == 1 ? ech_list : mode == 2 ? (const uint8_t *)&sealed_state
-                                                                                        : (const uint8_t *)&store_state;
-    size_t base_n = mode == 0 ? sealed_session_n : mode == 1 ? ech_list_n : TICKET_STATE;
+    /* the octets the input makes: itself, or the mode's valid octets with it written over them -
+       (M3 step 9) mode 0's the TLS 1.3 session, or the TLS 1.2 one when the hash's bit 5 is set */
+    int tls12 = mode == 0 && ((hash >> 5) & 1) != 0;
+    const uint8_t *base = mode == 0 ? (tls12 ? tls12_session : sealed_session)
+                          : mode == 1 ? ech_list
+                          : mode == 2 ? (const uint8_t *)&sealed_state
+                                      : (const uint8_t *)&store_state;
+    size_t base_n = mode == 0 ? (tls12 ? tls12_session_n : sealed_session_n) : mode == 1 ? ech_list_n : TICKET_STATE;
     size_t length;
     if (whole && mode < 2) {
         memcpy(built, data, n);
