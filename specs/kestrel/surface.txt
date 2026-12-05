@@ -1,0 +1,136 @@
+== socket transport options: Microsoft.AspNetCore.Server.Kestrel.Transport.Sockets.SocketTransportOptions
+   public   Int32 Backlog
+   public   Func`2 CreateBoundListenSocket
+   public   Int32 IOQueueCount
+   public   Nullable`1 MaxReadBufferSize
+   public   Nullable`1 MaxWriteBufferSize
+   public   Boolean NoDelay
+   public   Boolean UnsafePreferInlineScheduling
+   public   Boolean WaitForDataBeforeAllocatingBuffer
+== KestrelServerOptions (declared, all visibilities): Microsoft.AspNetCore.Server.Kestrel.Core.KestrelServerOptions
+   public   Boolean AddServerHeader
+   public   Boolean AllowAlternateSchemes
+   internal Boolean AllowFragmentInRequestTarget
+   public   Boolean AllowHostHeaderOverride
+   public   Boolean AllowResponseHeaderCompression
+   public   Boolean AllowSynchronousIO
+   public   IServiceProvider ApplicationServices
+   internal List`1 CodeBackedListenOptions
+   internal List`1 ConfigurationBackedListenOptions
+   public   KestrelConfigurationLoader ConfigurationLoader
+   internal X509Certificate2 DevelopmentCertificate
+   internal Boolean DisableHttp1LineFeedTerminators
+   public   Boolean DisableStringReuse
+   public   Boolean EnableAltSvc
+   internal Boolean EnableWebTransportAndH3Datagrams
+   private  Action`1 EndpointDefaults
+   internal Boolean FinOnError
+   private  Action`1 HttpsDefaults
+   internal Boolean IsDevelopmentCertificateLoaded
+   public   KestrelServerLimits Limits
+   internal List`1 OptionsInUse
+   public   Func`2 RequestHeaderEncodingSelector
+   public   Func`2 ResponseHeaderEncodingSelector
+   internal X509Certificate2 TestOverrideDefaultCertificate
+== KestrelServerLimits: Microsoft.AspNetCore.Server.Kestrel.Core.KestrelServerLimits
+   public   Http2Limits Http2
+   public   Http3Limits Http3
+   public   TimeSpan KeepAliveTimeout
+   public   Nullable`1 MaxConcurrentConnections
+   public   Nullable`1 MaxConcurrentUpgradedConnections
+   public   Nullable`1 MaxRequestBodySize
+   public   Nullable`1 MaxRequestBufferSize
+   public   Int32 MaxRequestHeaderCount
+   public   Int32 MaxRequestHeadersTotalSize
+   public   Int32 MaxRequestLineSize
+   public   Nullable`1 MaxResponseBufferSize
+   public   MinDataRate MinRequestBodyDataRate
+   public   MinDataRate MinResponseDataRate
+   public   TimeSpan RequestHeadersTimeout
+== interfaces of Microsoft.AspNetCore.Server.Kestrel.Core.Internal.Http.Http1Connection: 
+   IBadRequestExceptionFeature
+   IEndpointFeature
+   IEnumerable
+   IEnumerable`1
+   IFeatureCollection
+   IHttpBodyControlFeature
+   IHttpConnectionFeature
+   IHttpExtendedConnectFeature
+   IHttpMaxRequestBodySizeFeature
+   IHttpMinRequestBodyDataRateFeature
+   IHttpMinResponseDataRateFeature
+   IHttpOutputAborter
+   IHttpRequestBodyDetectionFeature
+   IHttpRequestFeature
+   IHttpRequestIdentifierFeature
+   IHttpRequestLifetimeFeature
+   IHttpRequestTrailersFeature
+   IHttpResponseBodyFeature
+   IHttpResponseControl
+   IHttpResponseFeature
+   IHttpUpgradeFeature
+   IHttpWebTransportFeature
+   IPersistentStateFeature
+   IRequestBodyPipeFeature
+   IRequestProcessor
+   IRouteValuesFeature
+== interfaces of Microsoft.AspNetCore.Server.Kestrel.Core.Internal.Http2.Http2Stream: 
+   IBadRequestExceptionFeature
+   IDisposable
+   IEndpointFeature
+   IEnumerable
+   IEnumerable`1
+   IFeatureCollection
+   IHttp2StreamIdFeature
+   IHttpBodyControlFeature
+   IHttpConnectionFeature
+   IHttpExtendedConnectFeature
+   IHttpMaxRequestBodySizeFeature
+   IHttpMinRequestBodyDataRateFeature
+   IHttpRequestBodyDetectionFeature
+   IHttpRequestFeature
+   IHttpRequestIdentifierFeature
+   IHttpRequestLifetimeFeature
+   IHttpRequestTrailersFeature
+   IHttpResetFeature
+   IHttpResponseBodyFeature
+   IHttpResponseControl
+   IHttpResponseFeature
+   IHttpResponseTrailersFeature
+   IHttpUpgradeFeature
+   IHttpWebTransportFeature
+   IPersistentStateFeature
+   IPooledStream
+   IRequestBodyPipeFeature
+   IRouteValuesFeature
+   IThreadPoolWorkItem
+== interfaces of Microsoft.AspNetCore.Server.Kestrel.Core.Internal.Http.HttpProtocol: 
+   IBadRequestExceptionFeature
+   IEndpointFeature
+   IEnumerable
+   IEnumerable`1
+   IFeatureCollection
+   IHttpBodyControlFeature
+   IHttpConnectionFeature
+   IHttpExtendedConnectFeature
+   IHttpMaxRequestBodySizeFeature
+   IHttpRequestBodyDetectionFeature
+   IHttpRequestFeature
+   IHttpRequestIdentifierFeature
+   IHttpRequestLifetimeFeature
+   IHttpRequestTrailersFeature
+   IHttpResponseBodyFeature
+   IHttpResponseControl
+   IHttpResponseFeature
+   IHttpUpgradeFeature
+   IHttpWebTransportFeature
+   IRequestBodyPipeFeature
+   IRouteValuesFeature
+== IHostContextContainer: Microsoft.AspNetCore.Hosting.Server.Abstractions.IHostContextContainer`1 (public)
+== RateLimiterOptions.RejectionStatusCode default: 503
+== IOQueue: Microsoft.AspNetCore.Server.Kestrel.Transport.Sockets.Internal.IOQueue
+   field ConcurrentQueue`1 _workItems
+   field Int32 _doingWork
+   interfaces: IThreadPoolWorkItem
+== default IOQueueCount: 16 (ProcessorCount 32)
+== runtime: .NET 11.0.0

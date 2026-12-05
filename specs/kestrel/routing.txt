@@ -1,0 +1,3 @@
+EndpointRoutingMiddleware log methods: ExecutedEndpoint, ExecutingEndpoint, FallbackMatch, MatchFailure, MatchingSkipped, MatchSkipped, MatchSuccess, MaxRequestBodySizeDisabled, MaxRequestBodySizeSet, RequestSizeFeatureIsReadOnly, RequestSizeFeatureNotFound, RequestSizeLimitMetadataNotFound, ShortCircuitedEndpoint
+request /a with endpoint preset to HTTP: GET /b: answered "endpoint b"
+runtime: .NET 11.0.0

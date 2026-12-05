@@ -1,0 +1,186 @@
+== KestrelServerOptions (Microsoft.AspNetCore.Server.Kestrel.Core.KestrelServerOptions)
+   rw Boolean                      AddServerHeader = True
+   rw Boolean                      AllowAlternateSchemes = False
+   rw Boolean                      AllowHostHeaderOverride = False
+   rw Boolean                      AllowResponseHeaderCompression = True
+   rw Boolean                      AllowSynchronousIO = False
+   rw IServiceProvider             ApplicationServices = null
+   rw KestrelConfigurationLoader   ConfigurationLoader = null
+   rw Boolean                      DisableStringReuse = False
+   rw Boolean                      EnableAltSvc = False [Obsolete]
+   r  KestrelServerLimits          Limits = Microsoft.AspNetCore.Server.Kestrel.Core.KestrelServerLimits
+   rw Func`2                       RequestHeaderEncodingSelector = System.Func`2[System.String,System.Text.Encoding]
+   rw Func`2                       ResponseHeaderEncodingSelector = System.Func`2[System.String,System.Text.Encoding]
+== KestrelServerLimits (Microsoft.AspNetCore.Server.Kestrel.Core.KestrelServerLimits)
+   r  Http2Limits                  Http2 = Microsoft.AspNetCore.Server.Kestrel.Core.Http2Limits
+   r  Http3Limits                  Http3 = Microsoft.AspNetCore.Server.Kestrel.Core.Http3Limits
+   rw TimeSpan                     KeepAliveTimeout = 00:02:10
+   rw Nullable`1                   MaxConcurrentConnections = null
+   rw Nullable`1                   MaxConcurrentUpgradedConnections = null
+   rw Nullable`1                   MaxRequestBodySize = 30000000
+   rw Nullable`1                   MaxRequestBufferSize = 1048576
+   rw Int32                        MaxRequestHeaderCount = 100
+   rw Int32                        MaxRequestHeadersTotalSize = 32768
+   rw Int32                        MaxRequestLineSize = 8192
+   rw Nullable`1                   MaxResponseBufferSize = 65536
+   rw MinDataRate                  MinRequestBodyDataRate = Bytes per second: 240, Grace Period: 00:00:05
+   rw MinDataRate                  MinResponseDataRate = Bytes per second: 240, Grace Period: 00:00:05
+   rw TimeSpan                     RequestHeadersTimeout = 00:00:30
+== Http2Limits (Microsoft.AspNetCore.Server.Kestrel.Core.Http2Limits)
+   rw Int32                        HeaderTableSize = 4096
+   rw Int32                        InitialConnectionWindowSize = 1048576
+   rw Int32                        InitialStreamWindowSize = 786432
+   rw TimeSpan                     KeepAlivePingDelay = infinite
+   rw TimeSpan                     KeepAlivePingTimeout = 00:00:20
+   rw Int32                        MaxFrameSize = 16384
+   rw Int32                        MaxRequestHeaderFieldSize = 32768
+   rw Int32                        MaxStreamsPerConnection = 100
+== Http3Limits (Microsoft.AspNetCore.Server.Kestrel.Core.Http3Limits)
+   rw Int32                        MaxRequestHeaderFieldSize = 32768
+== SocketTransportOptions (Microsoft.AspNetCore.Server.Kestrel.Transport.Sockets.SocketTransportOptions)
+   rw Int32                        Backlog = 512
+   rw Func`2                       CreateBoundListenSocket = System.Func`2[System.Net.EndPoint,System.Net.Sockets.Socket]
+   rw Int32                        IOQueueCount = 16
+   rw Nullable`1                   MaxReadBufferSize = 1048576
+   rw Nullable`1                   MaxWriteBufferSize = 65536
+   rw Boolean                      NoDelay = True
+   rw Boolean                      UnsafePreferInlineScheduling = False
+   rw Boolean                      WaitForDataBeforeAllocatingBuffer = True
+== HttpsConnectionAdapterOptions (Microsoft.AspNetCore.Server.Kestrel.Https.HttpsConnectionAdapterOptions)
+   rw Boolean                      CheckCertificateRevocation = False
+   rw ClientCertificateMode        ClientCertificateMode = NoCertificate
+   rw Func`4                       ClientCertificateValidation = null
+   rw TimeSpan                     HandshakeTimeout = 00:00:10
+   rw Action`2                     OnAuthenticate = null
+   rw X509Certificate2             ServerCertificate = null
+   rw X509Certificate2Collection   ServerCertificateChain = null
+   rw Func`3                       ServerCertificateSelector = null
+   rw SslProtocols                 SslProtocols = None
+   rw Action`2                     TlsClientHelloBytesCallback = null [Obsolete]
+== QuicTransportOptions (Microsoft.AspNetCore.Server.Kestrel.Transport.Quic.QuicTransportOptions)
+   rw Int32                        Backlog = 512
+   rw Int64                        DefaultCloseErrorCode = 0
+   rw Int64                        DefaultStreamErrorCode = 0
+   rw Int32                        MaxBidirectionalStreamCount = 100
+   rw Nullable`1                   MaxReadBufferSize = 1048576
+   rw Int32                        MaxUnidirectionalStreamCount = 10
+   rw Nullable`1                   MaxWriteBufferSize = 65536
+== NamedPipeTransportOptions (Microsoft.AspNetCore.Server.Kestrel.Transport.NamedPipes.NamedPipeTransportOptions)
+   rw Func`2                       CreateNamedPipeServerStream = System.Func`2[Microsoft.AspNetCore.Server.Kestrel.Transport.NamedPipes.CreateNamedPipeServerStreamContext,System.IO.Pipes.NamedPipeServerStream]
+   rw Boolean                      CurrentUserOnly = True
+   rw Int32                        ListenerQueueCount = 16
+   rw Nullable`1                   MaxReadBufferSize = 1048576
+   rw Nullable`1                   MaxWriteBufferSize = 65536
+   rw PipeSecurity                 PipeSecurity = null
+== KestrelServerOptions methods: Microsoft.AspNetCore.Server.Kestrel.Core.KestrelServerOptions
+   Configure()
+   Configure(IConfiguration config)
+   Configure(IConfiguration config, Boolean reloadOnChange)
+   ConfigureEndpointDefaults(Action`1 configureOptions)
+   ConfigureHttpsDefaults(Action`1 configureOptions)
+   Listen(IPAddress address, Int32 port)
+   Listen(IPAddress address, Int32 port, Action`1 configure)
+   Listen(IPEndPoint endPoint)
+   Listen(EndPoint endPoint)
+   Listen(IPEndPoint endPoint, Action`1 configure)
+   Listen(EndPoint endPoint, Action`1 configure)
+   ListenAnyIP(Int32 port)
+   ListenAnyIP(Int32 port, Action`1 configure)
+   ListenHandle(UInt64 handle)
+   ListenHandle(UInt64 handle, Action`1 configure)
+   ListenLocalhost(Int32 port)
+   ListenLocalhost(Int32 port, Action`1 configure)
+   ListenNamedPipe(String pipeName)
+   ListenNamedPipe(String pipeName, Action`1 configure)
+   ListenUnixSocket(String socketPath)
+   ListenUnixSocket(String socketPath, Action`1 configure)
+== ListenOptions methods: Microsoft.AspNetCore.Server.Kestrel.Core.ListenOptions
+   Build()
+   ToString()
+   Use(Func`2 middleware)
+== ListenOptions properties
+   r  IServiceProvider             ApplicationServices
+   rw Boolean                      DisableAltSvcHeader
+   r  EndPoint                     EndPoint
+   r  UInt64                       FileHandle
+   r  IPEndPoint                   IPEndPoint
+   r  KestrelServerOptions         KestrelServerOptions
+   r  String                       PipeName
+   rw HttpProtocols                Protocols
+   r  String                       SocketPath
+== KestrelConfigurationLoader methods: Microsoft.AspNetCore.Server.Kestrel.KestrelConfigurationLoader
+   AnyIPEndpoint(Int32 port)
+   AnyIPEndpoint(Int32 port, Action`1 configure)
+   Endpoint(String name, Action`1 configureOptions)
+   Endpoint(IPAddress address, Int32 port)
+   Endpoint(IPAddress address, Int32 port, Action`1 configure)
+   Endpoint(IPEndPoint endPoint)
+   Endpoint(IPEndPoint endPoint, Action`1 configure)
+   HandleEndpoint(UInt64 handle)
+   HandleEndpoint(UInt64 handle, Action`1 configure)
+   Load()
+   LocalhostEndpoint(Int32 port)
+   LocalhostEndpoint(Int32 port, Action`1 configure)
+   NamedPipeEndpoint(String pipeName)
+   NamedPipeEndpoint(String pipeName, Action`1 configure)
+   UnixSocketEndpoint(String socketPath)
+   UnixSocketEndpoint(String socketPath, Action`1 configure)
+== hosting extensions: Microsoft.AspNetCore.Hosting.WebHostBuilderKestrelExtensions
+   ConfigureKestrel(IWebHostBuilder hostBuilder, Action`1 options)
+   ConfigureKestrel(IWebHostBuilder hostBuilder, Action`2 configureOptions)
+   UseKestrel(IWebHostBuilder hostBuilder)
+   UseKestrel(IWebHostBuilder hostBuilder, Action`1 options)
+   UseKestrel(IWebHostBuilder hostBuilder, Action`2 configureOptions)
+   UseKestrelCore(IWebHostBuilder hostBuilder)
+   UseKestrelHttpsConfiguration(IWebHostBuilder hostBuilder)
+== extensions in Microsoft.AspNetCore.Server.Kestrel: Microsoft.AspNetCore.Hosting.WebHostBuilderKestrelExtensions
+   ConfigureKestrel(IWebHostBuilder hostBuilder, Action`1 options)
+   ConfigureKestrel(IWebHostBuilder hostBuilder, Action`2 configureOptions)
+   UseKestrel(IWebHostBuilder hostBuilder)
+   UseKestrel(IWebHostBuilder hostBuilder, Action`1 options)
+   UseKestrel(IWebHostBuilder hostBuilder, Action`2 configureOptions)
+   UseKestrelCore(IWebHostBuilder hostBuilder)
+   UseKestrelHttpsConfiguration(IWebHostBuilder hostBuilder)
+== extensions in Microsoft.AspNetCore.Server.Kestrel.Core: Microsoft.AspNetCore.Hosting.KestrelServerOptionsSystemdExtensions
+   UseSystemd(KestrelServerOptions options)
+   UseSystemd(KestrelServerOptions options, Action`1 configure)
+== extensions in Microsoft.AspNetCore.Server.Kestrel.Core: Microsoft.AspNetCore.Hosting.ListenOptionsConnectionLoggingExtensions
+   UseConnectionLogging(ListenOptions listenOptions)
+   UseConnectionLogging(ListenOptions listenOptions, String loggerName)
+== extensions in Microsoft.AspNetCore.Server.Kestrel.Core: Microsoft.AspNetCore.Hosting.ListenOptionsHttpsExtensions
+   UseHttps(ListenOptions listenOptions)
+   UseHttps(ListenOptions listenOptions, String fileName)
+   UseHttps(ListenOptions listenOptions, String fileName, String password)
+   UseHttps(ListenOptions listenOptions, String fileName, String password, Action`1 configureOptions)
+   UseHttps(ListenOptions listenOptions, StoreName storeName, String subject)
+   UseHttps(ListenOptions listenOptions, StoreName storeName, String subject, Boolean allowInvalid)
+   UseHttps(ListenOptions listenOptions, StoreName storeName, String subject, Boolean allowInvalid, StoreLocation location)
+   UseHttps(ListenOptions listenOptions, StoreName storeName, String subject, Boolean allowInvalid, StoreLocation location, Action`1 configureOptions)
+   UseHttps(ListenOptions listenOptions, X509Certificate2 serverCertificate)
+   UseHttps(ListenOptions listenOptions, X509Certificate2 serverCertificate, Action`1 configureOptions)
+   UseHttps(ListenOptions listenOptions, Action`1 configureOptions)
+   UseHttps(ListenOptions listenOptions, HttpsConnectionAdapterOptions httpsOptions)
+   UseHttps(ListenOptions listenOptions, ServerOptionsSelectionCallback serverOptionsSelectionCallback, Object state)
+   UseHttps(ListenOptions listenOptions, ServerOptionsSelectionCallback serverOptionsSelectionCallback, Object state, TimeSpan handshakeTimeout)
+   UseHttps(ListenOptions listenOptions, TlsHandshakeCallbackOptions callbackOptions)
+   UseTlsClientHelloListener(ListenOptions listenOptions, Action`2 tlsClientHelloBytesCallback, Nullable`1 timeout)
+== extensions in Microsoft.AspNetCore.Server.Kestrel.Transport.NamedPipes: Microsoft.AspNetCore.Hosting.WebHostBuilderNamedPipeExtensions
+   UseNamedPipes(IWebHostBuilder hostBuilder)
+   UseNamedPipes(IWebHostBuilder hostBuilder, Action`1 configureOptions)
+== extensions in Microsoft.AspNetCore.Server.Kestrel.Transport.Quic: Microsoft.AspNetCore.Hosting.WebHostBuilderQuicExtensions
+   UseQuic(IWebHostBuilder hostBuilder)
+   UseQuic(IWebHostBuilder hostBuilder, Action`1 configureOptions)
+== extensions in Microsoft.AspNetCore.Server.Kestrel.Transport.Sockets: Microsoft.AspNetCore.Hosting.WebHostBuilderSocketExtensions
+   UseSockets(IWebHostBuilder hostBuilder)
+   UseSockets(IWebHostBuilder hostBuilder, Action`1 configureOptions)
+== enum HttpProtocols: None, Http1, Http2, Http1AndHttp2, Http3, Http1AndHttp2AndHttp3
+== enum ClientCertificateMode: NoCertificate, AllowCertificate, RequireCertificate, DelayCertificate
+== configuration keys (string constants on internal configuration types)
+   Microsoft.AspNetCore.Server.Kestrel.Core.Internal.ConfigurationReader: ProtocolsKey="Protocols", CertificatesKey="Certificates", CertificateKey="Certificate", SslProtocolsKey="SslProtocols", EndpointDefaultsKey="EndpointDefaults", EndpointsKey="Endpoints", UrlKey="Url", ClientCertificateModeKey="ClientCertificateMode", SniKey="Sni"
+== exported types
+   Microsoft.AspNetCore.Server.Kestrel: WebHostBuilderKestrelExtensions
+   Microsoft.AspNetCore.Server.Kestrel.Core: BadHttpRequestException, CertificateLoader, ClientCertificateMode, EndpointConfiguration, Http2Limits, Http3Limits, HttpMethod, HttpParser`1, HttpProtocols, HttpScheme, HttpsConnectionAdapterOptions, HttpVersion, HttpVersionAndMethod, IConnectionTimeoutFeature, IDecrementConcurrentConnectionCountFeature, IHttp2StreamIdFeature, IHttpHeadersHandler, IHttpMinRequestBodyDataRateFeature, IHttpMinResponseDataRateFeature, IHttpRequestLineHandler, ISslStreamFeature, ITlsApplicationProtocolFeature, KestrelConfigurationLoader, KestrelServer, KestrelServerLimits, KestrelServerOptions, KestrelServerOptionsSystemdExtensions, ListenOptions, ListenOptionsConnectionLoggingExtensions, ListenOptionsHttpsExtensions, MinDataRate, TargetOffsetPathLength, TlsHandshakeCallbackContext, TlsHandshakeCallbackOptions
+   Microsoft.AspNetCore.Server.Kestrel.Transport.NamedPipes: CreateNamedPipeServerStreamContext, NamedPipeTransportOptions, WebHostBuilderNamedPipeExtensions
+   Microsoft.AspNetCore.Server.Kestrel.Transport.Quic: QuicTransportOptions, WebHostBuilderQuicExtensions
+   Microsoft.AspNetCore.Server.Kestrel.Transport.Sockets: SocketConnectionContextFactory, SocketConnectionFactoryOptions, SocketTransportFactory, SocketTransportOptions, WebHostBuilderSocketExtensions
+== runtime: .NET 11.0.0

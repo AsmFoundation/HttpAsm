@@ -9,11 +9,13 @@ This file is the single plan: the decisions, the architecture and the milestones
 decisions are made. Evidence (measurements, test reports) lives next to the code that produced
 it.
 
-**Status (2026-12-02):** in development. M1 is complete, and so are phase H (M1's code hardened
-and accelerated) and M2 (crypto and TLS 1.3: the engine both ways, HTTPS on both backends, and
+**Status (2026-12-05):** in development. M1 is complete, and so are phase H (M1's code hardened
+and accelerated), M2 (crypto and TLS 1.3: the engine both ways, HTTPS on both backends, and
 its proof - the registry gate, RFC 8448's traces, BoGo, tlsfuzzer, interop, the fuzzing
-campaign, the benchmarks against OpenSSL, nginx and h2o; section 7). Next, to full completion:
-M3 (TLS 1.2 and certificates). Working on Linux x64:
+campaign, the benchmarks against OpenSSL, nginx and h2o) and M3 (TLS 1.2 and certificates;
+section 7). By the owner's order the work pauses before M4. The ASP.NET Core server that
+replaces Kestrel (`HttpAsm.AspNetCore.Kestrel`, M5's server) is designed, not built (section 7,
+"M5's server, pulled forward"). Working on Linux x64:
 - the server: HTTP/1.1 and HTTP/2 (h2c with prior knowledge, h2spec 146/146) on one port,
   per-core workers on epoll (io_uring on request; epoll measured as cheap or cheaper),
   handlers that answer at once or later from any thread;
@@ -59,6 +61,10 @@ The owner's decisions, from the brainstorm of 2026-11-21 to 2026-11-23:
 | 2026-11-25 | **Next: harden and accelerate everything built so far, then M2 and M3 to full completion.** Every requirement is tested from every angle, security included; extreme single-thread performance through CPU acceleration (SIMD: SSE, AVX2, AVX-512, and the AES, carry-less multiply and SHA instructions), chosen at run time, with a complete fallback (section 7, phase H). |
 | 2026-11-26 | **TLS extensions in M2/M3, beyond RFC 9846's own:** Encrypted Client Hello (RFC 9849, with HPKE, RFC 9180), ticket requests (RFC 9149), SSLKEYLOGFILE output (RFC 9850), certificate compression (RFC 8879: zlib, brotli and zstd), delegated credentials (RFC 9345). |
 | 2026-11-26 | **Revocation and transparency, the fullest option:** stapled OCSP and supplied CRLs, fetching by the library (CRL distribution points, OCSP, missing intermediates through AIA), and Certificate Transparency (SCTs checked against a supplied log list and policy). |
+| 2026-12-05 | **An ASP.NET Core server that replaces Kestrel entirely, mimicking it** (`src/HttpAsm.AspNetCore.Kestrel`; designed in a brainstorm, section 7, "M5's server, pulled forward"), with **three execution models:** **Singlethread** (the handler and every `await` on the asm worker that read the request), **SinglethreadDecoupled** (the workers do the network side, .NET's thread pool runs the app) and **Inlined** (inline on the worker until the first `await`, then the thread pool, as under Kestrel). |
+| 2026-12-05 | **Refusing load, in assembly before .NET sees the request:** a count of requests in flight; past it, HTTP/1.1 is answered 503 (the default) or 429 with Retry-After, and an HTTP/2 stream is reset with REFUSED_STREAM. A **route registry** in the workers gives each route its model, limit and **priority lane**, answers fixed routes without .NET, and hands .NET its endpoint already matched. |
+| 2026-12-05 | **SinglethreadDecoupled's hand-off is decided by measurement:** ConcurrentQueue pumps, the thread pool directly, native rings, a bounded `Channel<T>`, and a SemaphoreSlim coupled with an `Interlocked` count and a ConcurrentQueue "with large prefill", delivered per request or in batches per loop turn, built behind one interface and kept by paired rounds against Kestrel. |
+| 2026-12-05 | **Kestrel's settings, mirrored:** HttpAsm's own options class, not sealed, with Kestrel's names and defaults, reading the same "Kestrel" configuration keys and honouring the public settings made through `ConfigureKestrel`; no Kestrel internal member is read. **Where HttpAsm cannot serve** (another OS or CPU, connection middleware, named pipes...), the start fails everywhere with an error naming the fix. |
 
 Documents that moved since the decisions above (RFC Editor, read 2026-11-25):
 - **TLS 1.3 is RFC 9846** (July 2026). It obsoletes RFC 8446, so by the "current documents
@@ -6258,3 +6264,110 @@ owner's order the work pauses here; M4 (QUIC, HTTP/3, QPACK) is next when they d
 
 Other platforms (Windows, macOS, ARM64), Python's ASGI and the benchmarking suite follow once
 the protocols are complete.
+
+**M5's server, pulled forward: `HttpAsm.AspNetCore.Kestrel`** (designed 2026-12-05 in a brainstorm
+with the owner, three rounds of picks; nothing built). An ASP.NET Core `IServer` that replaces
+Kestrel entirely, mimicking it: an ASP.NET Core app, its settings and its appsettings.json, served
+by HttpAsm's workers. The project is `src/HttpAsm.AspNetCore.Kestrel`. The alias package the owner
+asked for, `Microsoft.AspNetCore.Server.Kestrel.HttpAsm` (a project with no code that depends on
+it), cannot be published on nuget.org: `Microsoft.*` is Microsoft's reserved prefix, and a push
+under a reserved prefix is refused ("409 The package ID is reserved"; NuGet's documentation, "Package
+ID prefix reservation"). The owner left its name open.
+
+1. **Three execution models** (the owner's picks; the third was proposed in the brainstorm):
+   - **Singlethread:** the handler starts inline on the asm worker that read the request, and every
+     `await` resumes on that worker through a per-worker `SynchronizationContext` (section 3, "Async
+     answers"). The best locality; a handler that blocks stalls every connection of its worker, and
+     blocking on a task whose continuation was posted to the same worker (`.Result`) deadlocks.
+   - **SinglethreadDecoupled:** the workers do the network side (TLS, parsing, framing, refusals) and
+     never run app code; .NET's thread pool runs the app, as under Kestrel, and each answer is posted
+     back to its worker.
+   - **Inlined:** inline on the worker with no `SynchronizationContext`. A request that never awaits
+     is answered there with no thread switch; after an `await` the rest runs on the thread pool, as
+     under Kestrel, and the answer is posted back. Kestrel's nearest is its socket transport's
+     `UnsafePreferInlineScheduling`, for everything or nothing. Endpoints known to block go to the
+     pool before they start (`.OffloadToThreadPool()`), and a watchdog names routes that hold a worker.
+2. **Refusing load, in assembly before .NET sees the request:** a count of requests in flight (an
+   `Interlocked` counter, not `ConcurrentQueue.Count`, which computes a snapshot). Past the limit,
+   HTTP/1.1 is answered 503 (the default: RFC 9110 15.6.4's temporary overload) or 429 (RFC 6585 4:
+   one client asking too much) with Retry-After, and an HTTP/2 stream is reset with REFUSED_STREAM
+   (RFC 9113 8.7: not processed, so clients may retry it, even a POST), with
+   SETTINGS_MAX_CONCURRENT_STREAMS lowered while the overload lasts.
+3. **A route registry in the workers** (the owner's "event registry", in this reading): at start, .NET
+   registers the app's routes with every worker, each with its model, its limit and a priority lane
+   (high lanes run first and low lanes are refused first, with a share kept for the low lane, as
+   HAProxy's priority classes do). Fixed routes are answered in assembly, and .NET receives the
+   endpoint already matched. Checked on ASP.NET Core 11.0.0: a request for `/a` whose endpoint the
+   server had set to `/b`'s was answered by `/b`'s handler, because the routing middleware skips its
+   matching when an endpoint is already set. Literal routes first, simple `{parameter}` segments
+   next; constrained, host-bound and dynamic routes stay with .NET's routing.
+4. **SinglethreadDecoupled's hand-off, decided by measurement** (the owner: build the rivals, keep the
+   fastest; a combination may win). Behind one internal interface:
+   - ConcurrentQueue pumps: Kestrel's own `IOQueue` shape (a `ConcurrentQueue`, an `Interlocked`
+     flag, an `IThreadPoolWorkItem`); a request then passes two queues, since .NET 11's pool queues
+     in a `ConcurrentQueue<object>` of its own;
+   - the thread pool directly: the pooled request context is the `IThreadPoolWorkItem`, as Kestrel's
+     `Http2Stream` is;
+   - native rings: the worker writes a bounded ring in native memory and never runs .NET code, so a
+     GC pause no longer stops accepting, handshakes, parsing or refusals; the ring's fill level is the
+     count, and each side wakes the other only when that side sleeps;
+   - a bounded `Channel<T>`: full means refused, and N consumers set how many requests run at once;
+   - a SemaphoreSlim coupled with an `Interlocked` count and a ConcurrentQueue "with large prefill"
+     (the owner's words; read as pre-sized at start, so that a burst never allocates a segment - to
+     be confirmed when it is built).
+
+   Each is delivered per request or in **batches per loop turn** (a turn's events cross into .NET in
+   one call). The way back matters as much: today an answer from another thread `malloc`s a
+   completion and writes the worker's eventfd for every answer, awake or not. That path was never
+   measured, and every decoupled request takes it.
+5. **Kestrel's settings, mirrored** (the owner's picks): HttpAsm's own options class, not sealed, with
+   Kestrel's names and defaults, reading the same "Kestrel" configuration keys (Endpoints,
+   EndpointDefaults, Certificates, Certificate, Url, Protocols, SslProtocols, ClientCertificateMode,
+   Sni: every key ASP.NET Core 11's reader knows), and honouring the public settings made through
+   `ConfigureKestrel` (limits, switches). No internal member of Kestrel is read. Inheriting
+   `KestrelServerOptions` (not sealed, a public constructor) would need about eight of them, because
+   none of its members are virtual and its endpoint lists and each listener's HTTPS settings are
+   internal; so endpoints set through `ConfigureKestrel` do not carry over, and endpoints go on
+   `UseHttpAsm` or in appsettings.json. A test is to compare the mirror with Kestrel's public members
+   on every supported version.
+6. **Where HttpAsm cannot serve, the start fails everywhere, naming the fix** (the owner's pick):
+   another OS or CPU than Linux x64, connection middleware (`ListenOptions.Use`,
+   `UseConnectionLogging`), named pipes, HTTP/3 until M4, asynchronous TLS callbacks until P4.
+   `ISslStreamFeature`, `IConnectionSocketFeature` and `IConnectionTransportFeature` are absent at
+   run time.
+
+**The gap, setting by setting.** Kestrel was read from ASP.NET Core 11.0.0 by reflection and from a
+running Kestrel on HTTP/1.1, h2c and HTTPS: 20 request features on HTTP/1.1 and 22 on HTTP/2, 10
+connection features and 4 more over TLS, 9 metrics, 10 EventSource counters and 10 log categories
+(the scripts and their output are in `specs/kestrel/`). HttpAsm already has the core: HTTP/1.1 with
+pipelining and 100-continue, HTTP/2 over ALPN and h2c, the head limits, request trailers, and the TLS
+that Kestrel's HTTPS options need (certificates, SNI, the four client-certificate modes, TLS 1.2 and
+1.3, revocation; Kestrel's Delay mode renegotiates on TLS 1.2, which HttpAsm refuses). What the
+server's C ABI lacks: a handler gets the whole request, buffered (`max_body`, 1 MiB by default;
+Kestrel's MaxRequestBodySize is 30,000,000), and answers with one whole response. In order:
+
+- **P0, measure:** Kestrel's share of a request (Kestrel against TestServer, the same app), and the
+  hand-off rivals on a minimal server.
+- **P1, apps with whole bodies:** the three models, the refusals and the route registry; several
+  listeners per server with IPv6 (a server has one IPv4 address and one port today), a protocol set
+  per listener, the local address and a connection id, the Server field, HTTPS from certificates and
+  files, the configuration reader, and every feature that needs no streaming.
+- **P2, streaming:** request bodies as they arrive and answers in parts, with back-pressure
+  (MaxRequestBufferSize, MaxResponseBufferSize) and 100-continue on the first read; answer trailers
+  (gRPC); SendFileAsync; RequestAborted and close events; HTTP/2 resets both ways; per-request body
+  size and data rates.
+- **P3, upgrades:** HTTP/1.1 Upgrade and HTTP/2 extended CONNECT (WebSockets, SignalR), and
+  MaxConcurrentUpgradedConnections.
+- **P4, parity:** Unix sockets and adopted descriptors (systemd); the HTTP/2 settings at run time
+  (fixed today: 100 streams, a 256 KiB stream window, a 16 MiB connection window; Kestrel's defaults
+  are 100, 768 KiB and 1 MiB) and keep-alive PINGs; keep-alive, head and handshake timeouts apart (one
+  60 s window today; Kestrel's 2 min 10 s, 30 s and 10 s); MaxConcurrentConnections; the listen
+  backlog (4096, fixed; Kestrel's 512); certificate reload; asynchronous TLS callbacks; the ClientHello
+  listener (new in ASP.NET Core 11); the `Microsoft.AspNetCore.Server.Kestrel` meter's 9 instruments,
+  its EventSource and its log categories, under the same names.
+- **With M4:** HTTP/3, QUIC's options, Alt-Svc, WebTransport.
+
+HttpAsm keeps refusing bare LF line endings for now (RFC 9112 2.2 allows either; Kestrel 11 accepts
+and counts them), to revisit in P4. Open: the alias package's name; the .NET target frameworks;
+whether the C ABI's .NET bindings get a package of their own (M5's `HttpClient` handler needs them
+too).

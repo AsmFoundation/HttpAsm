@@ -1,0 +1,57 @@
+== KestrelServerOptions: sealed=False, public constructors=1, all constructors: public()
+   virtual members: none
+   non-public property Boolean AllowFragmentInRequestTarget
+   non-public property List`1 CodeBackedListenOptions
+   non-public property List`1 ConfigurationBackedListenOptions
+   non-public property X509Certificate2 DevelopmentCertificate
+   non-public property Boolean DisableHttp1LineFeedTerminators
+   non-public property Boolean EnableWebTransportAndH3Datagrams
+   non-public property Action`1 EndpointDefaults
+   non-public property Boolean FinOnError
+   non-public property Action`1 HttpsDefaults
+   non-public property Boolean IsDevelopmentCertificateLoaded
+   non-public property List`1 OptionsInUse
+   non-public property X509Certificate2 TestOverrideDefaultCertificate
+   field private/internal Nullable`1 _allowFragmentInRequestTarget
+   field private/internal Nullable`1 _disableHttp1LineFeedTerminators
+   field private/internal Nullable`1 _enableWebTransportAndH3Datagrams
+   field private/internal Func`2 _requestHeaderEncodingSelector
+   field private/internal Func`2 _responseHeaderEncodingSelector
+== ListenOptions: sealed=False, public constructors=0, all constructors: internal(EndPoint); internal(String); internal(UInt64); internal(UInt64, FileHandleType)
+   virtual members: GetDisplayName, ToString, BindAsync
+   non-public property EndpointConfig EndpointConfig
+   non-public property TlsHandshakeCallbackOptions HttpsCallbackOptions
+   non-public property HttpsConnectionAdapterOptions HttpsOptions
+   non-public property Boolean IsTls
+   non-public property Boolean ProtocolsSetExplicitly
+   non-public property String Scheme
+   field private/internal List`1 _middleware
+   field private/internal List`1 _multiplexedMiddleware
+   field private/internal HttpProtocols _protocols
+== KestrelServerLimits: sealed=False, public constructors=1, all constructors: public()
+   virtual members: none
+   field private/internal TimeSpan _keepAliveTimeout
+   field private/internal Nullable`1 _maxConcurrentConnections
+   field private/internal Nullable`1 _maxConcurrentUpgradedConnections
+   field private/internal Nullable`1 _maxRequestBodySize
+   field private/internal Nullable`1 _maxRequestBufferSize
+   field private/internal Int32 _maxRequestHeaderCount
+   field private/internal Int32 _maxRequestHeadersTotalSize
+   field private/internal Int32 _maxRequestLineSize
+   field private/internal Nullable`1 _maxResponseBufferSize
+   field private/internal TimeSpan _requestHeadersTimeout
+== Http2Limits: sealed=False, public constructors=1, all constructors: public()
+   virtual members: none
+   field private/internal Int32 _headerTableSize
+   field private/internal Int32 _initialConnectionWindowSize
+   field private/internal Int32 _initialStreamWindowSize
+   field private/internal TimeSpan _keepAlivePingDelay
+   field private/internal TimeSpan _keepAlivePingTimeout
+   field private/internal Int32 _maxFrameSize
+   field private/internal Int32 _maxRequestHeaderFieldSize
+   field private/internal Int32 _maxStreamsPerConnection
+== HttpsConnectionAdapterOptions: sealed=False, public constructors=1, all constructors: public()
+   virtual members: none
+   non-public property Boolean HasServerCertificateOrSelector
+   field private/internal TimeSpan _handshakeTimeout
+runtime: .NET 11.0.0

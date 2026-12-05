@@ -1,0 +1,11 @@
+ThreadPoolWorkQueue: System.Threading.ThreadPoolWorkQueue
+   Boolean _loggingEnabled
+   ConcurrentQueue<Object> workItems
+   ConcurrentQueue<Object> highPriorityWorkItems
+   ConcurrentQueue<Object> lowPriorityWorkItems
+   ConcurrentQueue`1[] _assignableWorkItemQueues
+   LowLevelLock _queueAssignmentLock
+   Int32[] _assignedWorkItemQueueThreadCounts
+   static Boolean s_prioritizationExperiment
+   static Int32 s_assignableWorkItemQueueCount
+runtime: .NET 11.0.0

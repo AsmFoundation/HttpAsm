@@ -1,0 +1,37 @@
+== addresses: http://127.0.0.1:52605, http://127.0.0.1:52606, https://127.0.0.1:52607
+   http://127.0.0.1:52605 HTTP/1.1 -> 200 as HTTP/1.1
+   http://127.0.0.1:52606 HTTP/2.0 -> 200 as HTTP/2.0
+   https://127.0.0.1:52607 HTTP/1.1 -> 200 as HTTP/1.1
+   https://127.0.0.1:52607 HTTP/2.0 -> 200 as HTTP/2.0
+== features, HTTP/1.1 over http: enumerated 20, found by lookup 28
+   enumerated: IBadRequestExceptionFeature, IEndpointFeature, IHttpBodyControlFeature, IHttpConnectionFeature, IHttpExtendedConnectFeature, IHttpMaxRequestBodySizeFeature, IHttpMinRequestBodyDataRateFeature, IHttpMinResponseDataRateFeature, IHttpRequestBodyDetectionFeature, IHttpRequestFeature, IHttpRequestIdentifierFeature, IHttpRequestLifetimeFeature, IHttpRequestTrailersFeature, IHttpResponseBodyFeature, IHttpResponseFeature, IHttpUpgradeFeature, IHttpWebTransportFeature, IPersistentStateFeature, IRequestBodyPipeFeature, IRouteValuesFeature
+   lookup only (the connection's): IConnectionCompleteFeature, IConnectionEndPointFeature, IConnectionHeartbeatFeature, IConnectionIdFeature, IConnectionItemsFeature, IConnectionLifetimeFeature, IConnectionLifetimeNotificationFeature, IConnectionSocketFeature, IConnectionTransportFeature, IMemoryPoolFeature
+== features, HTTP/1.1 over https: enumerated 20, found by lookup 32
+   enumerated: IBadRequestExceptionFeature, IEndpointFeature, IHttpBodyControlFeature, IHttpConnectionFeature, IHttpExtendedConnectFeature, IHttpMaxRequestBodySizeFeature, IHttpMinRequestBodyDataRateFeature, IHttpMinResponseDataRateFeature, IHttpRequestBodyDetectionFeature, IHttpRequestFeature, IHttpRequestIdentifierFeature, IHttpRequestLifetimeFeature, IHttpRequestTrailersFeature, IHttpResponseBodyFeature, IHttpResponseFeature, IHttpUpgradeFeature, IHttpWebTransportFeature, IPersistentStateFeature, IRequestBodyPipeFeature, IRouteValuesFeature
+   lookup only (the connection's): IConnectionCompleteFeature, IConnectionEndPointFeature, IConnectionHeartbeatFeature, IConnectionIdFeature, IConnectionItemsFeature, IConnectionLifetimeFeature, IConnectionLifetimeNotificationFeature, IConnectionSocketFeature, IConnectionTransportFeature, IMemoryPoolFeature, ISslStreamFeature, ITlsApplicationProtocolFeature, ITlsConnectionFeature, ITlsHandshakeFeature
+== features, HTTP/2 over http: enumerated 22, found by lookup 30
+   enumerated: IBadRequestExceptionFeature, IEndpointFeature, IHttp2StreamIdFeature, IHttpBodyControlFeature, IHttpConnectionFeature, IHttpExtendedConnectFeature, IHttpMaxRequestBodySizeFeature, IHttpMinRequestBodyDataRateFeature, IHttpRequestBodyDetectionFeature, IHttpRequestFeature, IHttpRequestIdentifierFeature, IHttpRequestLifetimeFeature, IHttpRequestTrailersFeature, IHttpResetFeature, IHttpResponseBodyFeature, IHttpResponseFeature, IHttpResponseTrailersFeature, IHttpUpgradeFeature, IHttpWebTransportFeature, IPersistentStateFeature, IRequestBodyPipeFeature, IRouteValuesFeature
+   lookup only (the connection's): IConnectionCompleteFeature, IConnectionEndPointFeature, IConnectionHeartbeatFeature, IConnectionIdFeature, IConnectionItemsFeature, IConnectionLifetimeFeature, IConnectionLifetimeNotificationFeature, IConnectionSocketFeature, IConnectionTransportFeature, IMemoryPoolFeature
+== features, HTTP/2 over https: enumerated 22, found by lookup 34
+   enumerated: IBadRequestExceptionFeature, IEndpointFeature, IHttp2StreamIdFeature, IHttpBodyControlFeature, IHttpConnectionFeature, IHttpExtendedConnectFeature, IHttpMaxRequestBodySizeFeature, IHttpMinRequestBodyDataRateFeature, IHttpRequestBodyDetectionFeature, IHttpRequestFeature, IHttpRequestIdentifierFeature, IHttpRequestLifetimeFeature, IHttpRequestTrailersFeature, IHttpResetFeature, IHttpResponseBodyFeature, IHttpResponseFeature, IHttpResponseTrailersFeature, IHttpUpgradeFeature, IHttpWebTransportFeature, IPersistentStateFeature, IRequestBodyPipeFeature, IRouteValuesFeature
+   lookup only (the connection's): IConnectionCompleteFeature, IConnectionEndPointFeature, IConnectionHeartbeatFeature, IConnectionIdFeature, IConnectionItemsFeature, IConnectionLifetimeFeature, IConnectionLifetimeNotificationFeature, IConnectionSocketFeature, IConnectionTransportFeature, IMemoryPoolFeature, ISslStreamFeature, ITlsApplicationProtocolFeature, ITlsConnectionFeature, ITlsHandshakeFeature
+== metrics
+   Microsoft.AspNetCore.Hosting: http.server.active_requests (UpDownCounter, unit {request})
+   Microsoft.AspNetCore.Hosting: http.server.request.duration (Histogram, unit s)
+   Microsoft.AspNetCore.MemoryPool: aspnetcore.memory_pool.allocated (Counter, unit By)
+   Microsoft.AspNetCore.MemoryPool: aspnetcore.memory_pool.evicted (Counter, unit By)
+   Microsoft.AspNetCore.MemoryPool: aspnetcore.memory_pool.pooled (UpDownCounter, unit By)
+   Microsoft.AspNetCore.MemoryPool: aspnetcore.memory_pool.rented (Counter, unit By)
+   Microsoft.AspNetCore.Server.Kestrel: kestrel.active_connections (UpDownCounter, unit {connection})
+   Microsoft.AspNetCore.Server.Kestrel: kestrel.active_tls_handshakes (UpDownCounter, unit {handshake})
+   Microsoft.AspNetCore.Server.Kestrel: kestrel.bare_line_feed_requests (Counter, unit {request})
+   Microsoft.AspNetCore.Server.Kestrel: kestrel.connection.duration (Histogram, unit s)
+   Microsoft.AspNetCore.Server.Kestrel: kestrel.queued_connections (UpDownCounter, unit {connection})
+   Microsoft.AspNetCore.Server.Kestrel: kestrel.queued_requests (UpDownCounter, unit {request})
+   Microsoft.AspNetCore.Server.Kestrel: kestrel.rejected_connections (Counter, unit {connection})
+   Microsoft.AspNetCore.Server.Kestrel: kestrel.tls_handshake.duration (Histogram, unit s)
+   Microsoft.AspNetCore.Server.Kestrel: kestrel.upgraded_connections (UpDownCounter, unit {connection})
+== Kestrel EventSource counters: connection-queue-length, connections-per-second, current-connections, current-tls-handshakes, current-upgraded-requests, failed-tls-handshakes, request-queue-length, tls-handshakes-per-second, total-connections, total-tls-handshakes
+== Kestrel EventSource events: Configuration, ConnectionRejected, ConnectionStart, ConnectionStop, RequestStart, RequestStop, TlsHandshakeFailed, TlsHandshakeStart, TlsHandshakeStop
+== Kestrel log categories: Microsoft.AspNetCore.Server.Kestrel, Microsoft.AspNetCore.Server.Kestrel.BadRequests, Microsoft.AspNetCore.Server.Kestrel.Connections, Microsoft.AspNetCore.Server.Kestrel.Core.Internal.CertificatePathWatcher, Microsoft.AspNetCore.Server.Kestrel.Core.Internal.PinnedBlockMemoryPoolFactory, Microsoft.AspNetCore.Server.Kestrel.Core.KestrelServer, Microsoft.AspNetCore.Server.Kestrel.Http2, Microsoft.AspNetCore.Server.Kestrel.Http3, Microsoft.AspNetCore.Server.Kestrel.Https.Internal.HttpsConnectionMiddleware, Microsoft.AspNetCore.Server.Kestrel.Transport.Sockets
+== runtime: .NET 11.0.0
