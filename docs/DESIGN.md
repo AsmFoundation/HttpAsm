@@ -831,7 +831,7 @@ tier the CPU has, after step 4's last change): h1_request 85.2 million inputs, h
 million: clean, once the campaign's one finding (the client's trailer refusals, above) was fixed.
 CI's 30-second campaigns found the other (the HPACK encoder's names, above) the same day.
 
-**M2: crypto in assembly + TLS 1.3 (RFC 9846)**:
+**M2: crypto in assembly + TLS 1.3 (RFC 9846)** (complete, 2026-12-01):
 1. *Documents:*
    - re-pin RFC 9846 in place of RFC 8446;
    - TLS: RFC 10024, 9963, 8449, 7301, 6066, 7919, 9849 with 9180, 9149, 9850, 9345;
@@ -3387,7 +3387,7 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
        most of them whole, then a small answer in one record: the bulk buffer freed between), on
        both backends.
 
-**M3: TLS 1.2 + certificates**:
+**M3: TLS 1.2 + certificates** (complete, 2026-12-05):
 1. *Documents:*
    - certificates: RFC 5280 with its updates; X.680 and X.690 (ITU-T); RFC 5480, 4055,
      8410, 9525, 5958, 7468; RFC 7292 with 9579 and 9879; RFC 8018;
@@ -6195,6 +6195,58 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
         it first, the TLS 1.3 cases' too); WSL's forwarding missed a new listener once in 80 cases
         (schannel.cs's connect retried once more). Proof: 357 cases - every default peer over TLS
         1.3 and 1.2, and SChannel's 40 - pass, none skipped; the SChannel set three times over.
+      - **Done 2026-12-05, 10d**: the parsers' fuzzing campaign. 24 fuzzers 30 minutes each, twelve at a
+        time (tests/fuzz/run.sh built the Fuzz configuration once, then tests/fuzz/one.sh ran each:
+        run.sh rebuilds it from clean on every call, so two run.sh calls at once would trample each
+        other's objects): DER (asn1), X.509 (x509, x509ext, x500, certsig, pem, key, identity),
+        PKCS #12 (pkcs12, pkcs7), OCSP (ocsp, ocsp_path, online, fetch, url), CRLs (crl, crl_load,
+        revocation), and what reads them (path, chain, store, transparency, uri, delegated) - 1.36
+        billion inputs at every CPU tier in the 23 that ran their time, from pkcs12's 3.3 million
+        to url's 177 million. And the TLS fuzzers step 9 had not touched, whose models might still
+        predate TLS 1.2 - client_tls, server_tls, tls_post, ech, 15 minutes each (14.7 million) -
+        after CI's 30 s found tls_session's. Two findings, both in harnesses' models, none in the
+        library:
+        - tls_session (CI run 47446356641): a ticket state flagged HTTPASM_TLS_TICKET_TLS12 taken
+          by the model for a TLS 1.3 PSK - the engine passes it over (RFC 9846 E.1), as step 9 made
+          it and Tls12ResumptionTests prove; the model, M2's, knew no TLS 1.2. Its models now hold
+          TLS 1.2's rules both ways (a TLS 1.2 session's 48-octet master secret, its six suites,
+          its ticket in session_ticket and no PSK or 0-RTT in the hello), and mode 0 fuzzes a real
+          TLS 1.2 session too: a third server held to TLS 1.2 gives one at setup (2e0e37d1).
+        - delegated (the campaign, at 917,315 inputs): a 1,342-octet credential whose two
+          Certificate messages outgrow the 2,048 octets the harness gave init, which answered -3
+          as httpasm.h documents; the harness now follows the two-call protocol - the need must
+          pass the capacity refused, and the call again in exactly that room is judged (6f35ecb0).
+        Each finding is a seed now. The 29 corpora merged after it (tests/fuzz/run.sh merge): 9,426
+        inputs, 2,723 of them new and 2,342 gone (what they reached, the new reach too); the coverage
+        gate ran again on them (CI's replays every corpus against its invariants).
+      - **Done 2026-12-05, 10e**: the differential on the final library (as 10a left it: 10b-10d changed
+        tests, harnesses and corpora alone). tests/limbo/openssl.py, run again with OpenSSL 3.5.9 over
+        limbo's 9,807 cases (41 s on 8 threads), wrote data/limbo/openssl-3.5.9.tsv byte for byte as
+        committed (942 SUCCESS, 8,865 FAILURE). LimboTests on the library (and WritesTheDifferences'
+        record): 9,778 cases agree with limbo and 29 are deviations.tsv's, each verdict unmoved;
+        against OpenSSL 9,579 agree and 228 differ - 223 where OpenSSL deviates from limbo and the
+        library does not (6g's 221: hostname-like common names held to DNS constraints and taken
+        for names, path building without backtracking, SHA-1 intermediates, the profile and CA/B
+        Forum rules -x509_strict leaves out, notAfter as exclusive, a self-issued certificate's
+        depth; and the two CRLs 7a met, one without cRLNumber and one listing a serial twice, which
+        OpenSSL takes), and 5 of the library's own deviations where OpenSSL sides with limbo: the
+        three ML-DSA chains (no ML-DSA verification: RFC 9881's certificates), a nameConstraints
+        not critical refused under RFC 5280's profile (4.2.1.10's MUST; limbo lists the case as
+        conflicting with its RFC 5280 twin), a CA's certificate taken as a path's end entity (RFC
+        5280 allows it; the CA/Browser Forum's rule is the BRs'). 6g's 13 CRL deviations agree
+        since 7a. No difference is unexplained (AgreesWithOpenSslWhereLimboSidesWithIt passes).
+
+**M3 is complete (2026-12-05):** its proof (item 5 above) holds. The registry gate for M3's
+documents (10a: 1,695 rows of 31 documents, 834 proven by the tests that name them and 861
+deferred, each with its reason - RegistryTests.AccountsForEveryM3Row); x509-limbo (9,807 cases,
+each agreeing or one of 29 documented deviations) and Wycheproof (all 62 pinned files read) on the
+final library (10b); BoGo's and tlsfuzzer's TLS 1.2 tests (9d: BoGo 1,079 passing and none failing,
+tlsfuzzer's 86 script runs); interop with Windows' SChannel and the M2 peers over TLS 1.2 both ways
+(10c: 357 cases); the parsers' fuzzing campaign (10d: 1.36 billion inputs, two harnesses' models
+brought up to date, no defect in the library); the differential against OpenSSL (10e: 228
+differences, each OpenSSL's own deviation from limbo or one of the library's documented ones).
+Every step of CI passes on it before main moves (the project's rule: ci-tiers first). By the
+owner's order the work pauses here; M4 (QUIC, HTTP/3, QPACK) is next when they decide.
 
 **After M3, in order:**
 - **M4:** QUIC + HTTP/3 + QPACK (RFC 9000, 9001, 9002, 9114, 9204), and server push, built
