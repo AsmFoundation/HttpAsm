@@ -59,7 +59,10 @@
  * TLS 1.2 (ct_tls12, M3 step 9c: both engines against each other, the server TLS 1.2 alone, five
  * scenarios each run twice - the client's secrets marked, then the server's - over every ECDHE
  * group, each suite, RSA, RSASSA-PSS, ECDSA and EdDSA server keys, client authentication with
- * P-256, P-384 and RSA keys and declined, application data and close_notify both ways).
+ * P-256, P-384 and RSA keys and declined, application data and close_notify both ways); and
+ * QUIC's packet protection (quic(), M4 step 2: keys and their next generation from a secret
+ * traffic secret, header protection masks, packets sealed with secret payloads, unprotected and
+ * opened, a forged one refused, stateless reset tokens and address tokens under secret keys).
  *
  * Outside valgrind the client requests do nothing and the run proves nothing: the program then
  * says so and exits 2. Usage: valgrind --error-exitcode=1 ct (tests/ct/run.sh).
@@ -3387,6 +3390,8 @@ static void hpke(const char *tier)
 
 /* checks: every primitive at every tier valgrind's CPU offers (a tier whose features equal the
  * one before is skipped: valgrind's CPU tops out below it). */
+static void quic(const char *tier);         /* QUIC's packet protection: defined below */
+
 static void *checks(void *unused)
 {
     (void)unused;
@@ -3420,9 +3425,104 @@ static void *checks(void *unused)
         keys(names[t]);
         pkcs12(names[t]);
         tls13(names[t]);
+        quic(names[t]);
         engine(names[t]);
     }
     return NULL;
+}
+
+/* ---- QUIC's packet protection (quic/quic_protect.asm, M4 step 2) -------------------------------
+ * A traffic secret of each suite and version marked secret: the keys made from it and its next
+ * generation (HKDF-Expand-Label), header protection masks a burst and one at a time over public
+ * samples (they come off the wire), packets of every packet-number length sealed with secret
+ * payloads, unprotected - the mask is secret, so the first octet's unmasked bits and the number's
+ * length and value are, and nothing may branch on them until httpasm_quic_unprotect's
+ * declassified header length (the residual quic/quic_protect.asm's header records) - opened, and
+ * a forged one refused (the verdict alone public); stateless reset tokens made under a secret
+ * static key and compared, equal and one bit off (the verdict public by design); address tokens
+ * sealed with secret content under a secret key and opened, a forged one refused. */
+static void quic(const char *tier)
+{
+    static const int suites[] = { HTTPASM_TLS_AES_128_GCM_SHA256, HTTPASM_TLS_AES_256_GCM_SHA384,
+                                  HTTPASM_TLS_CHACHA20_POLY1305_SHA256 };
+    static httpasm_quic_key key, next;
+    static uint8_t traffic[48], next_secret[48], samples[16 * 20], masks[5 * 20], payload[100], packet[160];
+    for (size_t s = 0; s < 3; s++) {
+        for (unsigned v = 0; v < 2; v++) {
+            uint32_t version = v ? HTTPASM_QUIC_V2 : HTTPASM_QUIC_V1;
+            size_t n = suites[s] == HTTPASM_TLS_AES_256_GCM_SHA384 ? 48 : 32;
+            fill(traffic, n, 900 + (unsigned)s * 2 + v);
+            secret(traffic, n);
+            expect(httpasm_quic_key_init(&key, version, suites[s], traffic) == 0, "quic_key_init", tier);
+            expect(httpasm_quic_key_update(&key, traffic, next_secret, &next) == 0, "quic_key_update", tier);
+            fill(samples, sizeof samples, 910 + (unsigned)s);
+            /* bursts whose counts reach every path of every version: AES-NI's partial and whole
+             * passes of eight; ChaCha20's horizontal pair alone (1, 2), vertical steps of four or
+             * eight whole and partial (3, 5, 6, 9, 11, 20), and the one or two left after them for
+             * the pair (5, 6, 9, 10) */
+            static const size_t counts[] = { 1, 2, 3, 5, 6, 9, 10, 11, 20 };
+            for (size_t c = 0; c < sizeof counts / sizeof counts[0]; c++) {
+                httpasm_quic_hp_masks(&key, samples, 16, counts[c], masks);
+                public(masks, sizeof masks);
+            }
+            httpasm_quic_hp_mask(&key, samples, masks);
+            public(masks, sizeof masks);
+            for (size_t pn_length = 1; pn_length <= 4; pn_length++) {
+                size_t header = 9 + pn_length, total = header + sizeof payload + 16;
+                uint64_t full = 1000 + pn_length;
+                memset(packet, 0, sizeof packet);
+                packet[0] = (uint8_t)(0x40 | (pn_length - 1));
+                for (size_t k = 0; k < pn_length; k++)          /* the number's low octets, big-endian */
+                    packet[9 + k] = (uint8_t)(full >> (8 * (pn_length - 1 - k)));
+                fill(payload, sizeof payload, 920 + (unsigned)pn_length);
+                secret(payload, sizeof payload);
+                memcpy(packet + header, payload, sizeof payload);
+                expect(httpasm_quic_seal(&next, packet, header, sizeof payload, full) == (int64_t)total, "quic_seal", tier);
+                public(packet, sizeof packet);              /* it goes on the wire */
+                uint64_t pn = 0;
+                int64_t hl = httpasm_quic_unprotect(&next, packet, total, 9, 999, &pn);
+                expect(hl == (int64_t)header, "quic_unprotect", tier);
+                /* pn stays as unprotect left it - derived from the secret mask - through both opens,
+                 * which use it as the nonce's data only */
+                expect(httpasm_quic_open(&next, packet, (size_t)hl, total, pn) == (int64_t)sizeof payload, "quic_open", tier);
+                public(packet, sizeof packet);
+                packet[header + 3] ^= 1;                    /* forged: the verdict alone is public */
+                expect(httpasm_quic_open(&next, packet, (size_t)hl, total, pn) == -1, "quic_open (forged)", tier);
+                public(packet, sizeof packet);
+                public(&pn, sizeof pn);
+                expect(pn == full, "quic_unprotect (the packet number)", tier);
+            }
+            public(&key, sizeof key);
+            public(&next, sizeof next);
+            public(next_secret, sizeof next_secret);
+        }
+    }
+    static uint8_t reset_key[32], cid[8] = { 1, 2, 3, 4, 5, 6, 7, 8 }, token[16], other[16];
+    fill(reset_key, sizeof reset_key, 930);
+    secret(reset_key, sizeof reset_key);
+    httpasm_quic_reset_token(reset_key, sizeof reset_key, cid, sizeof cid, token);
+    memcpy(other, token, sizeof other);
+    expect(httpasm_quic_reset_token_equal(token, other) == 1, "quic_reset_token_equal (equal)", tier);
+    other[15] ^= 0x80;
+    expect(httpasm_quic_reset_token_equal(token, other) == 0, "quic_reset_token_equal (one bit off)", tier);
+    public(token, sizeof token);
+    public(other, sizeof other);
+    static httpasm_aes_gcm_key token_key;
+    static uint8_t key16[16], nonce[12] = { 7 }, address[18] = { 10, 0, 0, 1 }, content[24], sealed[64];
+    fill(key16, sizeof key16, 931);
+    fill(content, sizeof content, 932);
+    secret(key16, sizeof key16);
+    secret(content, sizeof content);
+    expect(httpasm_aes_gcm_init(&token_key, key16, sizeof key16) == 0, "aes_gcm_init (token key)", tier);
+    expect(httpasm_quic_token_seal(&token_key, nonce, address, sizeof address, content, sizeof content, sealed, sizeof sealed)
+           == 52, "quic_token_seal", tier);
+    public(sealed, sizeof sealed);
+    expect(httpasm_quic_token_open(&token_key, address, sizeof address, sealed, 52) == 24, "quic_token_open", tier);
+    public(sealed, sizeof sealed);
+    sealed[30] ^= 1;
+    expect(httpasm_quic_token_open(&token_key, address, sizeof address, sealed, 52) == -1, "quic_token_open (forged)", tier);
+    public(sealed, sizeof sealed);
+    public(&token_key, sizeof token_key);
 }
 
 /* control: the negative control (ct --control): a branch on a secret octet, which memcheck must

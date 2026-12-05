@@ -36,7 +36,8 @@ public sealed unsafe class CtTests
 
     /// <summary>
     /// The ABI: httpasm_sct, httpasm_sct_cursor, httpasm_ct_log, httpasm_ct_input, httpasm_ct_policy and httpasm_ct_result
-    /// registered as struct ids 77 to 82 (48, 16, 2,344, 80, 16 and 88 octets), the table's last: 83 is 0.
+    /// registered as struct ids 77 to 82 (48, 16, 2,344, 80, 16 and 88 octets). The table's end is the last id's test's
+    /// to check (QuicProtectTests.StructureMatchesTheLibrary since M4 step 2 added id 83).
     /// </summary>
     [Fact]
     public void StructuresMatchTheLibrary()
@@ -47,7 +48,6 @@ public sealed unsafe class CtTests
         Assert.Equal(((uint)sizeof(Sct), (uint)sizeof(SctCursor), (uint)sizeof(CtLog), (uint)sizeof(CtInput), (uint)sizeof(CtPolicy),
             (uint)sizeof(CtResult)), (Native.StructSize(77), Native.StructSize(78), Native.StructSize(79), Native.StructSize(80),
             Native.StructSize(81), Native.StructSize(82)));
-        Assert.Equal(0u, Native.StructSize(83));
     }
 
     /// <summary>The public chains' names.</summary>

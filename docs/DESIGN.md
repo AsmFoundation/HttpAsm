@@ -6340,9 +6340,77 @@ and the approved architecture review of that day, section 1):
       5,379 rows in all, M4's 1,386 across 19 documents (RFC 9000 545, 9114 260, 9001 127, 8899
       87, 9002 85, 9368 52, 9204 48, 7838 38, 9438 25, 9221 23, 9959 19, 5756 17, 9369 16, 9295
       10, 9931 9, 9406 9, 9287 9, 8999 5, 8813 2).
-   2. **Protection:** varints, packet numbers, v1 and v2 keys, header protection (AES and
-      ChaCha20) one at a time and batched, Retry integrity tags, stateless reset tokens,
-      address-validation tokens; RFC 9001's and RFC 9369's Appendix A byte for byte.
+   2. **Protection** (done 2026-12-06). `quic/quic_wire.asm`: variable-length integers (RFC 9000
+      16: `httpasm_quic_varint_read`, `_size`, `_write`) and packet numbers - `httpasm_quic_pn_length`
+      (17.1's "more than twice as large a range": the difference's bit length + 1, which A.2's
+      sample rounds differently when the difference is a power of two; the whole number before
+      any acknowledgment) and `httpasm_quic_pn_decode` (A.3, branch-free). `quic/quic_protect.asm`:
+      the Initial secrets of v1 and v2 (`httpasm_quic_initial_secrets`); a level's keys from a TLS
+      secret per version and suite (`httpasm_quic_key_init`: the AEAD key, the IV and the header
+      protection key in one `httpasm_quic_key`, 1,568 octets, struct id 83); the key update
+      (`_key_update`: the hp key kept, RFC9001-6-5; the forged count carried across keys); header
+      protection one sample and a burst at a time (`_hp_mask`, `_hp_masks`); sealing in place
+      (`_seal`: the AEAD, then header protection over all four octets after the number's start under
+      a length mask, RFC9001-9.5-2; -2 at AES-GCM's 2^23 packets, RFC 9001 6.6); removing header
+      protection with the number recovered (`_unprotect`) and opening (`_open`, failures counted for
+      the integrity limit); the Retry Integrity Tag (`_retry_tag`, `_retry_verify`, compared in
+      constant time); stateless reset tokens (`_reset_token`: HMAC-SHA-256 of the CID under a static
+      key, its first 16 octets; `_reset_token_equal`, constant time); address-validation tokens
+      (`_token_seal`, `_token_open`: AES-GCM with the client's address as the associated data, so a
+      token proves itself only from where it was given).
+      - **One rule past A.3** (found by the fuzzer): at largest = 2^62 - 1, the space's last
+        number, A.3's pseudocode can answer 2^62 or more, which no packet number is (RFC 9000
+        12.3); such an answer steps down a window, to the one number in reach that can exist. A.3's
+        own "candidate < 2^62 - win" guard is then redundant, and kept so the code reads as A.3.
+      - **RFC 9001 9.5's residual:** removing header protection and recovering the packet number
+        take no branch and no address from the mask, the number's length or its value; the header
+        length they return then sets the AEAD's lengths, so `_open`'s time follows the number's
+        length at the AEAD's block granularity (RFC9001-9.5-1 asks for none). Declassified there
+        for the constant-time check and recorded in the source's header: a length-oblivious open
+        is designed and measured against this one at step 10.
+      - **Two levers** (`benchmarks/README.md`, 2026-12-06), found when the first forms lost to
+        OpenSSL on single masks and on every ChaCha20 mask: AES-NI's masks with no frame (eight
+        samples straight into registers: one mask 74 to 14.3 ns, OpenSSL 17.0); ChaCha20's masks
+        one block per packet in `ha_chacha20_masks`, beside M2's cipher - vertical steps of eight
+        (AVX2) or four (SSE) whose lanes are different packets, and the last one or two as two
+        horizontal blocks side by side, their diagonals lined up off the dependency chain (one mask
+        214 to 135 ns, OpenSSL 139; eight 1,390 to 210, OpenSSL 1,118). `CC4_STEP` and `CC8_STEP`
+        were split into their rounds and their output for it, M2's machine code byte for byte as it
+        was.
+      - *Proven by* `QuicWireTests` (13: RFC 9000 Appendix A's examples read from the pinned XML's
+        prose; every length's boundaries; reads ending at a guard page; C# models on random values;
+        the answers documented outside 17.1's rule; the top of the number space) and
+        `QuicProtectTests` (19, and the explicit one that writes the fuzzer's seeds: RFC 9001's
+        and RFC 9369's Appendix A byte for byte both ways - the keys, the client's and the
+        server's Initial packets, the Retry, the ChaCha20 short header packet and its key
+        update; a C# model on .NET's HKDF, AES, AesGcm and ChaCha20Poly1305 for
+        random packets of every header form, packet-number length, suite and version; bursts of
+        every count to 20 and of 24, 25, 40, 64 and 65 against single masks and the model; every
+        octet altered; the AEAD limits; every refusal - no sample, no room for the tag, an unknown
+        version or suite, a key update from a key the library could not have made, Retries past
+        their limits, a refused Retry right after a valid one; reset and address tokens); the
+        coverage gate (every block and edge of `quic_wire.asm`, `quic_protect.asm` and
+        `chacha20_poly1305.asm`, the new mask routines included, none listed); mutation testing (57
+        mutants: 55 caught - two only once tests for a packet with no room for its tag and for a
+        stale tag slot were written - and two equivalent: A.3's own 2^62 guard, which the
+        step-down makes redundant, and the too-high test's candidate >= win, which differs from >
+        win only at candidate == win, where the test's other half never holds);
+        `tests/native/tiers.c` (every tier against v1: 6,000 random bursts and packets,
+        the last sample's end against a guard page; 300 under SDE as Sapphire Rapids);
+        `tests/native/ct.c` (every function with its secrets marked, bursts reaching every mask
+        path, at v1, v2 and v3: no secret reached a branch, an address or a system call);
+        `tests/native/stack.c` (the Retry tag 7,776 octets deep at v1 and 5,688 at the best tier;
+        a burst of masks with its key's making 2,528 and 1,576 under AES, 1,704 and 1,600 under
+        ChaCha20: every smaller stack faults in its guard); `tests/fuzz/quic_protect.c` (new:
+        varints at every offset, unprotect and open of arbitrary packets at every tier against
+        v1, seal round trips: 18.9 million inputs in 10 minutes, then 14.3 million in 5 after the
+        levers, no finding; the one finding of the first fixed and kept as a seed; 62 inputs kept
+        as the corpus, all 111 with the seeds replayed by `tests/fuzz/replay.sh`).
+      - Against OpenSSL 3.5.9 doing the same work as QUIC stacks on libcrypto do, one core: AES-128
+        masks 1.19x for one packet, 7.4x for 8, 8.2x for 64; AES-128-GCM packets sealed 1.77x and
+        opened 1.55x at 50 octets, 1.70x and 1.54x at 1,200 (237 ns, 5.06 octets/ns); ChaCha20
+        masks 1.03x, 5.3x and 5.6x; ChaCha20-Poly1305 packets 1.49x and 1.54x at 50 octets, 1.25x
+        and 1.23x at 1,200.
    3. **TLS's QUIC mode,** both roles: levels, secrets, transport parameters, 0-RTT.
    4. **The transport:** (a) packets, frames, transport parameters, the handshake, Retry,
       Version Negotiation, v2 with compatible negotiation, stateless resets; (b) streams, flow

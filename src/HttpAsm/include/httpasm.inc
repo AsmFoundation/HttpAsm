@@ -351,6 +351,25 @@ extern httpasm_hpack_table_size     ; uint32_t (table, uint32_t *max_size)
 extern httpasm_hpack_entry          ; int (table, index, field)
 extern httpasm_h2_request           ; int (fields, count, request)
 extern httpasm_h2_trailers          ; int (fields, count)
+extern httpasm_quic_varint_read     ; int64_t (in, length, uint64_t *value): octets taken, 0 short
+extern httpasm_quic_varint_size     ; size_t (value): 1, 2, 4, 8, or 0 past 2^62 - 1
+extern httpasm_quic_varint_write    ; size_t (out, capacity, value): octets written, 0 refused
+extern httpasm_quic_pn_length       ; size_t (full, int64_t largest_acked): 1 to 4
+extern httpasm_quic_pn_decode       ; uint64_t (int64_t largest, truncated, octets)
+extern httpasm_quic_initial_secrets ; int (version, dcid, dcid_length, client[32], server[32])
+extern httpasm_quic_key_init        ; int (key, version, suite, secret)
+extern httpasm_quic_key_update      ; int (current, secret, next_secret, next)
+extern httpasm_quic_hp_mask         ; void (key, sample[16], mask[5])
+extern httpasm_quic_hp_masks        ; void (key, samples, stride, count, masks)
+extern httpasm_quic_seal            ; int64_t (key, packet, header_length, payload_length, pn): length, -1, -2
+extern httpasm_quic_unprotect       ; int64_t (key, packet, length, pn_offset, largest, uint64_t *pn): header length, -1
+extern httpasm_quic_open            ; int64_t (key, packet, header_length, length, pn): payload length, -1
+extern httpasm_quic_retry_tag       ; int (version, odcid, odcid_length, retry, length, tag[16])
+extern httpasm_quic_retry_verify    ; int (version, odcid, odcid_length, retry, length): 0, -1
+extern httpasm_quic_reset_token     ; void (key, key_length, cid, cid_length, token[16])
+extern httpasm_quic_reset_token_equal ; int (a[16], b[16]): 1 equal, 0 not
+extern httpasm_quic_token_seal      ; int64_t (key, nonce[12], address, address_length, content, content_length, out, capacity)
+extern httpasm_quic_token_open      ; int64_t (key, address, address_length, token, length): content length, -1
 extern httpasm_server_create        ; httpasm_server * (options, int *error)
 extern httpasm_server_start         ; int (server)
 extern httpasm_server_port          ; uint16_t (server)

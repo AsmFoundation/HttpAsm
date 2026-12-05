@@ -3653,6 +3653,119 @@ static int hpack_tiers(long randoms)
     return 0;
 }
 
+/* ---- QUIC's header protection (quic/quic_protect.asm, M4 step 2) ------------------------------
+ * httpasm_quic_hp_masks takes eight samples a pass: AES-NI's rounds side by side (v2 and up when
+ * the CPU has AES-NI), or v1's bitsliced cipher; ChaCha20's suite goes through httpasm_chacha20's
+ * own tiers. The proof: random keys of every suite and both versions, bursts of 0 to 40 samples
+ * at random strides whose last sample ends against the guard page, every tier's masks equal to
+ * v1's - and whole packets sealed, unprotected and opened at every tier, octet for octet v1's. */
+
+/* quic_secret: a random secret of the suite hash's length into s; returns that length. */
+static size_t quic_secret(int suite, uint8_t s[48])
+{
+    size_t n = suite == HTTPASM_TLS_AES_256_GCM_SHA384 ? 48 : 32;
+    for (size_t k = 0; k < n; k++)
+        s[k] = (uint8_t)rng();
+    return n;
+}
+
+/* quic_tiers: the masks and the packets at every tier against v1's. */
+static int quic_tiers(long randoms)
+{
+    static const int suites[] = { HTTPASM_TLS_AES_128_GCM_SHA256, HTTPASM_TLS_AES_256_GCM_SHA384,
+                                  HTTPASM_TLS_CHACHA20_POLY1305_SHA256 };
+    static const uint32_t versions[] = { HTTPASM_QUIC_V1, HTTPASM_QUIC_V2 };
+    static httpasm_quic_key key;            /* static: 1,568 octets, made once per input */
+    long checked = 0;
+    for (long i = 0; i < randoms; i++) {
+        int suite = suites[rng() % 3];
+        uint32_t version = versions[rng() % 2];
+        uint8_t secret[48];
+        quic_secret(suite, secret);
+        httpasm_cpu_limit(caps[0]);
+        if (httpasm_quic_key_init(&key, version, suite, secret) != 0) {
+            fprintf(stderr, "httpasm_quic_key_init refused suite %#x version %#x\n", suite, version);
+            return 1;
+        }
+        /* a burst: count samples at a stride, the last one's end against the guard page */
+        size_t count = (size_t)(rng() % 41);
+        size_t stride = 16 + (size_t)(rng() % 1300);
+        size_t span = count == 0 ? 16 : (count - 1) * stride + 16;
+        if (span > 5 * PAGE)
+            count = 1, span = 16;
+        uint8_t *samples = page_end - span;
+        for (size_t k = 0; k < span; k++)
+            samples[k] = (uint8_t)rng();
+        uint8_t expected[41 * 5], masks[41 * 5];
+        httpasm_quic_hp_masks(&key, samples, stride, count, expected);
+        for (size_t t = 1; t < TIERS; t++) {
+            uint64_t features = httpasm_cpu_limit(caps[t]);
+            memset(masks, 0xA5, sizeof masks);
+            httpasm_quic_hp_masks(&key, samples, stride, count, masks);
+            for (size_t m = 0; m < count; m++) {
+                uint8_t one[5];
+                httpasm_quic_hp_mask(&key, samples + m * stride, one);
+                if (memcmp(one, expected + 5 * m, 5) != 0) {
+                    fprintf(stderr, "httpasm_quic_hp_mask at %s (features %#llx), suite %#x: sample %zu differs from v1\n",
+                            cap_names[t], (unsigned long long)features, suite, m);
+                    dump("sample", samples + m * stride, 16);
+                    return 1;
+                }
+            }
+            if (memcmp(masks, expected, 5 * count) != 0 || masks[5 * count] != 0xA5) {
+                fprintf(stderr, "httpasm_quic_hp_masks at %s (features %#llx), suite %#x: %zu samples at stride %zu differ from v1\n",
+                        cap_names[t], (unsigned long long)features, suite, count, stride);
+                return 1;
+            }
+            checked++;
+        }
+        /* a packet: short or long header, a 1- to 4-octet number, sealed at v1, then at each
+         * tier sealed again (the same octets), unprotected and opened back */
+        size_t pn_length = 1 + (size_t)(rng() % 4);
+        size_t before = 1 + (size_t)(rng() % 30);
+        size_t header_length = before + pn_length;
+        size_t payload = (size_t)(rng() % 600) + (pn_length < 4 ? 4 - pn_length : 0);
+        size_t total = header_length + payload + 16;
+        uint8_t plain[700], sealed_v1[700], work[700];
+        for (size_t k = 0; k < header_length + payload; k++)
+            plain[k] = (uint8_t)rng();
+        plain[0] = (uint8_t)((rng() % 2 ? 0xC0 : 0x40) | (plain[0] & 0x3C) | (pn_length - 1));
+        uint64_t pn = rng() >> 34;
+        for (size_t k = 0; k < pn_length; k++)
+            plain[before + k] = (uint8_t)(pn >> (8 * (pn_length - 1 - k)));
+        httpasm_cpu_limit(caps[0]);
+        memcpy(sealed_v1, plain, header_length + payload);
+        key.sealed = 0;
+        if (httpasm_quic_seal(&key, sealed_v1, header_length, payload, pn) != (int64_t)total) {
+            fprintf(stderr, "httpasm_quic_seal at v1 refused a %zu-octet packet\n", total);
+            return 1;
+        }
+        for (size_t t = 1; t < TIERS; t++) {
+            uint64_t features = httpasm_cpu_limit(caps[t]);
+            memcpy(work, plain, header_length + payload);
+            if (httpasm_quic_seal(&key, work, header_length, payload, pn) != (int64_t)total
+                || memcmp(work, sealed_v1, total) != 0) {
+                fprintf(stderr, "httpasm_quic_seal at %s (features %#llx), suite %#x: the packet differs from v1's\n",
+                        cap_names[t], (unsigned long long)features, suite);
+                return 1;
+            }
+            uint64_t recovered = 0;
+            int64_t hl = httpasm_quic_unprotect(&key, work, total, before, (int64_t)pn - 1, &recovered);
+            int64_t pl = hl > 0 ? httpasm_quic_open(&key, work, (size_t)hl, total, recovered) : -1;
+            if (hl != (int64_t)header_length || recovered != pn || pl != (int64_t)payload
+                || memcmp(work, plain, header_length + payload) != 0) {
+                fprintf(stderr, "httpasm_quic_unprotect/open at %s (features %#llx), suite %#x: header %lld, pn %llu, payload %lld\n",
+                        cap_names[t], (unsigned long long)features, suite, (long long)hl, (unsigned long long)recovered, (long long)pl);
+                return 1;
+            }
+            checked++;
+        }
+    }
+    explicit_bzero(&key, sizeof key);
+    printf("httpasm_quic_hp_masks, _seal, _unprotect, _open: %ld bursts and packets at tiers above v1, every one equal to v1's\n", checked);
+    return 0;
+}
+
 /* main: sets up the guard page, prints the tiers this CPU (or SDE) gives, and runs every
  * routine's comparison. Returns 0, 1 on a mismatch, or 2 on a usage or setup error. */
 int main(int argc, char **argv)
@@ -3742,6 +3855,8 @@ int main(int argc, char **argv)
         failed = ffdhe_tiers(randoms / 4000);
     if (!failed)
         failed = hpack_tiers(randoms / 4);
+    if (!failed)
+        failed = quic_tiers(randoms / 200);
 
     httpasm_cpu_limit(HTTPASM_CPU_ALL);
     (void)start_features;

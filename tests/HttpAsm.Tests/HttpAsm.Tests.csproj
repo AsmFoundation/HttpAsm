@@ -77,6 +77,12 @@
     <None Include="../../specs/rfc/rfc3454.txt" Link="specs/rfc/rfc3454.txt" CopyToOutputDirectory="PreserveNewest" />
     <!-- RFC 9879 itself: Pkcs12Tests read Appendix A's six PBMAC1 files from it (M3 step 5). -->
     <None Include="../../specs/rfc/rfc9879.xml" Link="specs/rfc/rfc9879.xml" CopyToOutputDirectory="PreserveNewest" />
+    <!-- QUIC's own documents (M4 step 2): QuicWireTests read RFC 9000 Appendix A's examples, and
+         QuicProtectTests RFC 9001's and RFC 9369's Appendix A (keys, Initial packets, Retry, a
+         ChaCha20 short header packet), from the pinned XML (QuicVectors.cs). -->
+    <None Include="../../specs/rfc/rfc9000.xml" Link="specs/rfc/rfc9000.xml" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../../specs/rfc/rfc9001.xml" Link="specs/rfc/rfc9001.xml" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../../specs/rfc/rfc9369.xml" Link="specs/rfc/rfc9369.xml" CopyToOutputDirectory="PreserveNewest" />
     <!-- The PKCS #12 and PKCS #8 files OpenSSL, Windows and Java wrote (data/pkcs12/make-*: run
          once, committed), which Pkcs12Tests open. -->
     <None Include="data/pkcs12/*.p12;data/pkcs12/*.pfx;data/pkcs12/*.crt;data/pkcs12/*.pem;data/pkcs12/*.der" CopyToOutputDirectory="PreserveNewest" />

@@ -1627,6 +1627,25 @@ struc httpasm_tls13_record_key
     .aead:              resb httpasm_aes_gcm_key_size   ; the AES-GCM key, or ChaCha20-Poly1305's 32 octets
 endstruc
 
+; QUIC (M4 step 2): the two versions (RFC 9000's 1, RFC 9369's 2) and one direction's packet
+; protection at one encryption level (RFC 9001 5): the AEAD's key and IV and the header
+; protection key, made from a TLS secret under a version's labels (quic/quic_protect.asm).
+HTTPASM_QUIC_V1                 equ 0x00000001      ; QUIC version 1 (RFC 9000 15)
+HTTPASM_QUIC_V2                 equ 0x6b3343cf      ; QUIC version 2 (RFC 9369 3.1)
+HTTPASM_QUIC_SAMPLE             equ 16              ; header protection's sample (RFC 9001 5.4.2)
+HTTPASM_QUIC_MASK               equ 5               ; a mask's octets: the first octet's, four of the number
+
+struc httpasm_quic_key
+    .suite:             resd 1      ; HTTPASM_TLS_*: the AEAD and its hash
+    .version:           resd 1      ; HTTPASM_QUIC_V1 or _V2: the labels that made it (a key update's too)
+    .sealed:            resq 1      ; packets sealed under this key (AES-GCM: 2^23 at most, RFC 9001 6.6)
+    .forged:            resq 1      ; packets that failed to open, carried across key updates
+    .iv:                resb 12     ; the AEAD's IV (RFC 9001 5.1: "quic iv")
+    .reserved:          resb 12     ; to 48: the AEAD key 16-aligned in an aligned key
+    .aead:              resb httpasm_aes_gcm_key_size   ; AES-GCM's key, or ChaCha20-Poly1305's 32 octets
+    .hp:                resb httpasm_aes_key_size       ; AES's key, or ChaCha20's 32 octets ("quic hp")
+endstruc
+
 ; The handshake messages (RFC 9846 4): their types, the messages an extension may appear in (the
 ; columns of 4.3's table, as bits), and the extensions the library knows, by index into
 ; httpasm_tls_extensions (tls/extensions.asm's table maps each type to its index).

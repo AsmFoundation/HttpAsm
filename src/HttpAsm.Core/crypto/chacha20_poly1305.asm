@@ -232,11 +232,14 @@ C8_FRAME    equ (C8_END + 63) & -64
   %endrep
 %endmacro
 
-; CC4_STEP v, mode, poly: four blocks of keystream from the counters in C4_IN's word 12, then the
-; counters advanced by four (in C4_IN and C4_STATE). mode as CC4_PUT's. poly 1: Poly1305 hashes
-; blocks of its backlog between the quarter rounds (P_SLOT, mul: v1 and v2 do not assume BMI2).
+; CC4_ROUNDS v, poly: ChaCha20's twenty rounds (RFC 8439 2.3) on the four blocks whose input
+; state is C4_IN, each word's four lanes in one XMM register. After it, words 0-7 are in
+; xmm0-xmm7, words 8 and 9 in xmm8 and xmm9, words 10 and 11 in C4_SLOT + 32 and + 48, words
+; 12-15 in xmm10-xmm13 - the input not yet added back. poly 1: Poly1305 hashes blocks of its
+; backlog between the quarter rounds (P_SLOT, mul). CC4_STEP's first half; ha_chacha20_masks
+; (QUIC's header protection, M4) takes the rounds alone, its lanes four different blocks.
 ; Clobbers ecx, xmm0-xmm15, the flags, and with poly rax, rdx, rsi, rdi, r11, r12, r8-r10.
-%macro CC4_STEP 3
+%macro CC4_ROUNDS 2
     movdqa      xmm0, [rsp + C4_IN + 0 * 16]
     movdqa      xmm1, [rsp + C4_IN + 1 * 16]
     movdqa      xmm2, [rsp + C4_IN + 2 * 16]
@@ -258,7 +261,7 @@ C8_FRAME    equ (C8_END + 63) & -64
     mov         ecx, 10
 %%double:
     CC4_QR2     %1, xmm0, xmm4, xmm8, xmm10, xmm1, xmm5, xmm9, xmm11     ; columns 0 and 1
-  %if %3
+  %if %2
     P_SLOT      0
   %endif
     movdqa      [rsp + C4_SLOT + 0], xmm8   ; x8, x9 out; x10, x11 in
@@ -267,7 +270,7 @@ C8_FRAME    equ (C8_END + 63) & -64
     movdqa      xmm9, [rsp + C4_SLOT + 48]
     CC4_QR2     %1, xmm2, xmm6, xmm8, xmm12, xmm3, xmm7, xmm9, xmm13     ; columns 2 and 3
     CC4_QR2     %1, xmm0, xmm5, xmm8, xmm13, xmm1, xmm6, xmm9, xmm10     ; diagonals 0 5 10 15
-  %if %3                                                                ; and 1 6 11 12
+  %if %2                                                                ; and 1 6 11 12
     P_SLOT      0
   %endif
     movdqa      [rsp + C4_SLOT + 32], xmm8  ; x10, x11 out; x8, x9 in
@@ -277,6 +280,14 @@ C8_FRAME    equ (C8_END + 63) & -64
     CC4_QR2     %1, xmm2, xmm7, xmm8, xmm11, xmm3, xmm4, xmm9, xmm12     ; diagonals 2 7 8 13
     dec         ecx                                                     ; and 3 4 9 14
     jnz         %%double
+%endmacro
+
+; CC4_STEP v, mode, poly: four blocks of keystream from the counters in C4_IN's word 12, then the
+; counters advanced by four (in C4_IN and C4_STATE). mode as CC4_PUT's. poly 1: Poly1305 hashes
+; blocks of its backlog between the quarter rounds (P_SLOT, mul: v1 and v2 do not assume BMI2).
+; Clobbers ecx, xmm0-xmm15, the flags, and with poly rax, rdx, rsi, rdi, r11, r12, r8-r10.
+%macro CC4_STEP 3
+    CC4_ROUNDS  %1, %3
     ; The input added back (RFC 8439 2.3), word group by word group, each group transposed into
     ; the four blocks' rows and put out.
     paddd       xmm0, [rsp + C4_IN + 0 * 16]
@@ -467,12 +478,13 @@ C8_FRAME    equ (C8_END + 63) & -64
   %endrep
 %endmacro
 
-; CC8_STEP mode, poly: eight blocks of keystream from the counters in C8_IN's word 12, then the
-; counters advanced by eight. mode 0: xored from r13 + rbx into r14 + rbx (512 octets); mode 1:
-; into C8_KEY. poly 1: Poly1305 (mulx) hashes blocks of its backlog after each pair of quarter
-; rounds (P_SLOT: up to 40 blocks a step). Clobbers ecx, ymm0-ymm15, the flags, and with poly
-; rax, rdx, rsi, rdi, r11, r12, r8-r10.
-%macro CC8_STEP 2
+; CC8_ROUNDS poly: ChaCha20's twenty rounds on the eight blocks whose input state is C8_IN, each
+; word's eight lanes in one YMM register. After it, words 0-7 are in ymm0-ymm7, words 8 and 9 in
+; ymm8 and ymm9, words 10 and 11 in C8_SLOT + 64 and + 96, words 12-15 in ymm10-ymm13 - the
+; input not yet added back. poly 1: Poly1305 (mulx) hashes blocks of its backlog after each pair
+; of quarter rounds (P_SLOT). CC8_STEP's first half; ha_chacha20_masks takes the rounds alone.
+; Clobbers ecx, ymm0-ymm15, the flags, and with poly rax, rdx, rsi, rdi, r11, r12, r8-r10.
+%macro CC8_ROUNDS 1
     vmovdqu     ymm0, [rsp + C8_IN + 0 * 32]
     vmovdqu     ymm1, [rsp + C8_IN + 1 * 32]
     vmovdqu     ymm2, [rsp + C8_IN + 2 * 32]
@@ -494,7 +506,7 @@ C8_FRAME    equ (C8_END + 63) & -64
     mov         ecx, 10
 %%double:
     CC8_QR2     ymm0, ymm4, ymm8, ymm10, ymm1, ymm5, ymm9, ymm11     ; columns 0 and 1
-  %if %2
+  %if %1
     P_SLOT      1
   %endif
     vmovdqu     [rsp + C8_SLOT + 0], ymm8   ; x8, x9 out; x10, x11 in
@@ -502,11 +514,11 @@ C8_FRAME    equ (C8_END + 63) & -64
     vmovdqu     ymm8, [rsp + C8_SLOT + 64]
     vmovdqu     ymm9, [rsp + C8_SLOT + 96]
     CC8_QR2     ymm2, ymm6, ymm8, ymm12, ymm3, ymm7, ymm9, ymm13     ; columns 2 and 3
-  %if %2
+  %if %1
     P_SLOT      1
   %endif
     CC8_QR2     ymm0, ymm5, ymm8, ymm13, ymm1, ymm6, ymm9, ymm10     ; diagonals 0 5 10 15
-  %if %2                                                            ; and 1 6 11 12
+  %if %1                                                            ; and 1 6 11 12
     P_SLOT      1
   %endif
     vmovdqu     [rsp + C8_SLOT + 64], ymm8  ; x10, x11 out; x8, x9 in
@@ -514,11 +526,20 @@ C8_FRAME    equ (C8_END + 63) & -64
     vmovdqu     ymm8, [rsp + C8_SLOT + 0]
     vmovdqu     ymm9, [rsp + C8_SLOT + 32]
     CC8_QR2     ymm2, ymm7, ymm8, ymm11, ymm3, ymm4, ymm9, ymm12     ; diagonals 2 7 8 13
-  %if %2                                                            ; and 3 4 9 14
+  %if %1                                                            ; and 3 4 9 14
     P_SLOT      1
   %endif
     dec         ecx
     jnz         %%double
+%endmacro
+
+; CC8_STEP mode, poly: eight blocks of keystream from the counters in C8_IN's word 12, then the
+; counters advanced by eight. mode 0: xored from r13 + rbx into r14 + rbx (512 octets); mode 1:
+; into C8_KEY. poly 1: Poly1305 (mulx) hashes blocks of its backlog after each pair of quarter
+; rounds (P_SLOT: up to 40 blocks a step). Clobbers ecx, ymm0-ymm15, the flags, and with poly
+; rax, rdx, rsi, rdi, r11, r12, r8-r10.
+%macro CC8_STEP 2
+    CC8_ROUNDS  %2
     ; The input added back; x8, x9 to their slots and x12-x15 to C8_W, freeing ymm8-ymm15 for
     ; the transposes. Octets 0-31 of the eight blocks from words 0-7, then 32-63 from 8-15.
     vpaddd      ymm8, ymm8, [rsp + C8_IN + 8 * 32]
@@ -1504,5 +1525,321 @@ httpasm_chacha20_poly1305_open:
     ret
 .refused:
     mov         eax, -1
+    ret
+.end:
+
+; =============================================================================
+; QUIC's header protection masks under ChaCha20 (M4 step 2). RFC 9001 5.4.4: a packet's mask is
+; the first five octets of ChaCha20's block for counter = its sample's first four octets
+; (little-endian) and nonce = the other twelve, under the header protection key - one block per
+; packet, each from its own counter and nonce. The vertical layouts above take that unchanged,
+; their lanes four or eight packets' blocks (words 12-15 differing lane by lane, where the
+; stream cipher's lanes differ only in the counter), and only words 0 and 1 of each block are
+; kept. These routines sit after everything else in this file so that adding them moved none of
+; the cipher's and the AEAD's code (their machine code was compared byte for byte).
+;
+; What it buys, measured against httpasm_chacha20 called once a sample (benchmarks/README.md,
+; M4 step 2): that call made two blocks in the horizontal layout for five octets and wiped a
+; driver's frame. Here one or two samples take two horizontal blocks side by side, each its own
+; sample's, and three or more take vertical steps of four (SSE) or eight (AVX2).
+; =============================================================================
+
+; CC_MASKS_OUT base, lanes: the masks of a vertical step's blocks, whose words 0 (lane j at rsp +
+; base + 4 j) and 1 (at rsp + base + 4 lanes + 4 j) the frame holds with the input added: block
+; j's word 0, then the low octet of its word 1 - its first five keystream octets - to r15 + 5 j,
+; for each lane j that held a record (min(r14, lanes) of them). Then r12 advances `lanes`
+; strides, r14 drops by the masks written and r15 is past them. lanes: 4 or 8 (an address
+; scale). Clobbers eax, ecx, edx, the flags.
+%macro CC_MASKS_OUT 2
+    mov         ecx, %2
+    cmp         r14, rcx
+    cmovb       rcx, r14                    ; the lanes that held a record (r14 is public)
+    xor         edx, edx
+%%one:
+    mov         eax, [rsp + %1 + 4 * rdx]
+    mov         [r15], eax
+    mov         al, [rsp + %1 + 4 * %2 + 4 * rdx]
+    mov         [r15 + 4], al
+    add         r15, 5
+    inc         edx
+    cmp         edx, ecx
+    jb          %%one
+    sub         r14, rcx
+    lea         r12, [r12 + %2 * r13]       ; (past the last record only when r14 is now 0,
+                                            ; and then never read)
+%endmacro
+
+; -----------------------------------------------------------------------------
+; cc_masks4_vN (v = 1, 2): ha_chacha20_masks's vertical path on SSE - four records a step while
+; more than two remain (a step of three leaves its fourth lane's block unused), leaving none,
+; one or two for the horizontal pair.
+;   In: rbx = the key (32 octets), r12 = the next record, r13 = the stride, r14 = the records
+;   left (3 or more), r15 = the next mask. Out: r12, r14 and r15 past the records done.
+;   Clobbers rax, rcx, rdx, xmm0-xmm15, the flags. Frame: C4's layout (CC4_ROUNDS reads it),
+;   64-aligned below rbp; C4_IN (the key, in all four lanes), C4_SLOT (two words mid-round) and
+;   the words kept at C4_KEY are wiped before it returns.
+; -----------------------------------------------------------------------------
+%macro CC_MASKS4_ROUTINE 1
+align 16
+cc_masks4_v%1:
+    push        rbp
+    mov         rbp, rsp
+    and         rsp, -64
+    sub         rsp, C4_FRAME
+    ; Words 0-11 once for every step, each in all four lanes: sigma, then the key's eight words.
+  %assign w 0
+  %rep 4
+    movd        xmm0, [rel cc_sigma + 4 * w]
+    pshufd      xmm0, xmm0, 0
+    movdqa      [rsp + C4_IN + 16 * w], xmm0
+    %assign w w + 1
+  %endrep
+  %rep 8
+    movd        xmm0, [rbx + 4 * (w - 4)]
+    pshufd      xmm0, xmm0, 0
+    movdqa      [rsp + C4_IN + 16 * w], xmm0
+    %assign w w + 1
+  %endrep
+.step:
+    ; Words 12-15: record j's four words in lane j - its rows transposed into columns. Records
+    ; 0-2 exist (more than two remain); record 3 only when four do: no octet past the last
+    ; record is read, and an absent lane's block (its record zeros) is computed and dropped.
+    movdqu      xmm0, [r12]
+    lea         rax, [r12 + r13]
+    movdqu      xmm1, [rax]
+    movdqu      xmm2, [rax + r13]
+    pxor        xmm3, xmm3
+    cmp         r14, 4
+    jb          .three
+    lea         rax, [rax + 2 * r13]
+    movdqu      xmm3, [rax]
+.three:
+    CC4_TRANSPOSE xmm0, xmm1, xmm2, xmm3, xmm4, xmm5
+    movdqa      [rsp + C4_IN + 12 * 16], xmm0
+    movdqa      [rsp + C4_IN + 13 * 16], xmm1
+    movdqa      [rsp + C4_IN + 14 * 16], xmm4
+    movdqa      [rsp + C4_IN + 15 * 16], xmm3
+    CC4_ROUNDS  %1, 0
+    paddd       xmm0, [rsp + C4_IN + 0 * 16]    ; words 0 and 1 with the input added back
+    paddd       xmm1, [rsp + C4_IN + 1 * 16]    ; (RFC 8439 2.3): the masks' octets
+    movdqa      [rsp + C4_KEY], xmm0
+    movdqa      [rsp + C4_KEY + 16], xmm1
+    CC_MASKS_OUT C4_KEY, 4
+    cmp         r14, 2
+    ja          .step
+    CC_WIPE_RANGE C4_IN, C4_KEY + 32
+    mov         rsp, rbp
+    pop         rbp
+    ret
+%endmacro
+
+CC_MASKS4_ROUTINE 1
+CC_MASKS4_ROUTINE 2
+
+; -----------------------------------------------------------------------------
+; cc_masks8_v3: cc_masks4's work with AVX2, eight records a step while more than two remain (a
+; step of three to seven leaves its other lanes' blocks unused). A step of eight costs about
+; what one of four does on SSE (the vector units take 256 bits a cycle as they take 128), so
+; the masks cost half as much each.
+;   In, out: as cc_masks4_vN's. Frame: C8's layout; C8_IN, C8_SLOT and the words kept at C8_KEY
+;   are wiped (C8_W, which only CC8_STEP's output half writes, is never touched here). Ends with
+;   vzeroupper, the YMM upper halves clean for the caller's legacy SSE.
+; -----------------------------------------------------------------------------
+align 16
+cc_masks8_v3:
+    push        rbp
+    mov         rbp, rsp
+    and         rsp, -64
+    sub         rsp, C8_FRAME
+  %assign w 0
+  %rep 4
+    vpbroadcastd ymm0, [rel cc_sigma + 4 * w]
+    vmovdqu     [rsp + C8_IN + 32 * w], ymm0
+    %assign w w + 1
+  %endrep
+  %rep 8
+    vpbroadcastd ymm0, [rbx + 4 * (w - 4)]
+    vmovdqu     [rsp + C8_IN + 32 * w], ymm0
+    %assign w w + 1
+  %endrep
+.step:
+    ; Records 0-7 as rows a = 0 | 4, b = 1 | 5, c = 2 | 6, d = 3 | 7 (low | high 128-bit lane),
+    ; whose transpose within each 128-bit lane (CC8_TRANSPOSE) puts record j's words in lane j
+    ; of words 12-15. Records 0-2 exist; each further one only while that many remain. A VEX
+    ; load of 128 bits zeroes the upper half, so absent lanes hold zeros.
+    vmovdqu     xmm0, [r12]
+    lea         rax, [r12 + r13]
+    vmovdqu     xmm1, [rax]
+    add         rax, r13
+    vmovdqu     xmm2, [rax]
+    vpxor       xmm3, xmm3, xmm3
+    cmp         r14, 4
+    jb          .loaded
+    add         rax, r13
+    vmovdqu     xmm3, [rax]
+    cmp         r14, 5
+    jb          .loaded
+    add         rax, r13
+    vinserti128 ymm0, ymm0, [rax], 1
+    cmp         r14, 6
+    jb          .loaded
+    add         rax, r13
+    vinserti128 ymm1, ymm1, [rax], 1
+    cmp         r14, 7
+    jb          .loaded
+    add         rax, r13
+    vinserti128 ymm2, ymm2, [rax], 1
+    cmp         r14, 8
+    jb          .loaded
+    add         rax, r13
+    vinserti128 ymm3, ymm3, [rax], 1
+.loaded:
+    CC8_TRANSPOSE ymm0, ymm1, ymm2, ymm3, ymm4, ymm5, ymm6, ymm7
+    vmovdqu     [rsp + C8_IN + 12 * 32], ymm0
+    vmovdqu     [rsp + C8_IN + 13 * 32], ymm1
+    vmovdqu     [rsp + C8_IN + 14 * 32], ymm2
+    vmovdqu     [rsp + C8_IN + 15 * 32], ymm3
+    CC8_ROUNDS  0
+    vpaddd      ymm0, ymm0, [rsp + C8_IN + 0 * 32]
+    vpaddd      ymm1, ymm1, [rsp + C8_IN + 1 * 32]
+    vmovdqu     [rsp + C8_KEY], ymm0
+    vmovdqu     [rsp + C8_KEY + 32], ymm1
+    CC_MASKS_OUT C8_KEY, 8
+    cmp         r14, 2
+    ja          .step
+    vzeroupper                              ; legacy SSE from here on (the wipe, the caller)
+    CC_WIPE_RANGE C8_IN, C8_W
+    CC_WIPE_RANGE C8_KEY, C8_KEY + 64
+    mov         rsp, rbp
+    pop         rbp
+    ret
+
+; -----------------------------------------------------------------------------
+; cc_hzm_vN (v = 1, 2): ha_chacha20_masks's last one or two blocks in the horizontal layout,
+; side by side as cc_hz2_vN's two are, but each from its own record (cc_hz2's second block is
+; the first's counter + 1). One block's chain of dependent instructions sets the time - shorter
+; than a vertical step's, which the vector units' throughput sets - so two masks, or one, cost
+; less this way than a step whose other lanes go unused.
+;   The diagonals are lined up by turning rows 0, 2 and 3 (right by 1, left by 1, by 2), not
+;   cc_hz2's rows 1-3: row 1 (b) is the last row a half round finishes (its rotation by 7), and
+;   the next half round starts with a += b, so a shuffle of row 1 would add its latency to the
+;   chain twenty times a block; rows 0, 2 and 3 finish earlier (a at the half round's seventh
+;   step, d at its ninth, c at its tenth), and their shuffles complete while b's rotations run.
+;   Lane j then holds b_j with a_(j-1), c_(j+1), d_(j+2): RFC 8439 2.2's diagonals (0 5 10 15,
+;   1 6 11 12, 2 7 8 13, 3 4 9 14), each in the lane of its b word.
+;   In: rdi = the key (32 octets), rsi = record A, rdx = record B (16 octets each: the counter,
+;   little-endian, then the nonce; B may be A). Out: rax = block A's keystream octets 0-7
+;   (little-endian: its word 0, then its word 1), rdx = block B's. Clobbers ecx, xmm0-xmm9, the
+;   flags. Legacy SSE: a v3 caller runs vzeroupper first. The caller clears the registers.
+; -----------------------------------------------------------------------------
+%macro CC_HZM_ROUTINE 1
+align 16
+cc_hzm_v%1:
+    movdqa      xmm0, [rel cc_sigma]        ; block A's rows: sigma, the key, its record
+    movdqu      xmm1, [rdi]
+    movdqu      xmm2, [rdi + 16]
+    movdqu      xmm3, [rsi]
+    movdqa      xmm4, xmm0                  ; block B's: the same, but its own record
+    movdqa      xmm5, xmm1
+    movdqa      xmm6, xmm2
+    movdqu      xmm7, [rdx]
+    mov         ecx, 10
+.double:
+    CC_HZ_QR2   %1
+    pshufd      xmm0, xmm0, 0x93            ; row 0 right by 1 (lane j: a_(j-1)), row 2 left
+    pshufd      xmm4, xmm4, 0x93            ; by 1 (c_(j+1)), row 3 by 2 (d_(j+2)); row 1 stays:
+    pshufd      xmm2, xmm2, 0x39            ; the diagonals line up as columns, and no shuffle
+    pshufd      xmm6, xmm6, 0x39            ; waits on row 1's last rotation
+    pshufd      xmm3, xmm3, 0x4E
+    pshufd      xmm7, xmm7, 0x4E
+    CC_HZ_QR2   %1
+    pshufd      xmm0, xmm0, 0x39            ; and back
+    pshufd      xmm4, xmm4, 0x39
+    pshufd      xmm2, xmm2, 0x93
+    pshufd      xmm6, xmm6, 0x93
+    pshufd      xmm3, xmm3, 0x4E
+    pshufd      xmm7, xmm7, 0x4E
+    dec         ecx
+    jnz         .double
+    paddd       xmm0, [rel cc_sigma]        ; row 0 with the input added: octets 0-15
+    paddd       xmm4, [rel cc_sigma]
+    movq        rax, xmm0
+    movq        rdx, xmm4
+    ret
+%endmacro
+
+CC_HZM_ROUTINE 1
+CC_HZM_ROUTINE 2
+
+; -----------------------------------------------------------------------------
+; ha_chacha20_masks: the first five octets of ChaCha20's block (RFC 8439 2.3) for each of
+; `count` records - a record being 16 octets: the block counter, little-endian, then the nonce -
+; at records + i * stride, into masks[5 i .. 5 i + 5): QUIC's header protection masks under
+; ChaCha20 (RFC 9001 5.4.4, the record a packet's sample), for httpasm_quic_hp_masks.
+;   Three or more records: vertical steps of four (v1 SSE2, v2 SSSE3) or eight (v3 AVX2) while
+;   more than two remain; the last one or two (or a count of one or two): cc_hzm, two
+;   horizontal blocks at once. No branch or address depends on a record's content or the key:
+;   only on count and the stride, which are public.
+;   In: rdi = the key (32 octets), rsi = the records, rdx = the stride, rcx = count, r8 = masks
+;   (5 * count octets, overlapping no record). Keeps rbx, rbp, r12-r15 (the C ABI's). Every
+;   vector register is cleared before it returns (they held the key and the rounds); the
+;   vertical steps' frames are wiped.
+; -----------------------------------------------------------------------------
+global ha_chacha20_masks:function hidden (ha_chacha20_masks.end - ha_chacha20_masks)
+align 16
+ha_chacha20_masks:
+    push        rbx
+    push        r12
+    push        r13
+    push        r14
+    push        r15                         ; five pushes: rsp aligned for the calls
+    mov         rbx, rdi
+    mov         r12, rsi
+    mov         r13, rdx
+    mov         r14, rcx
+    mov         r15, r8
+    cmp         r14, 2
+    jbe         .pairs                      ; one or two (or none): the horizontal pair alone
+    HA_CPU_PICK1 HTTPASM_CPU_V3, .v3
+    HA_CPU_PICK1 HTTPASM_CPU_V2, .v2
+    call        cc_masks4_v1
+    jmp         .pairs
+.v3:
+    call        cc_masks8_v3                ; (ends with vzeroupper)
+    jmp         .pairs
+.v2:
+    call        cc_masks4_v2
+.pairs:
+    test        r14, r14
+    jz          .clear
+    mov         rdi, rbx
+    mov         rsi, r12
+    mov         rdx, r12                    ; one left: B repeats A, reading nothing past it
+    cmp         r14, 1
+    je          .one
+    lea         rdx, [r12 + r13]
+.one:
+    HA_CPU_PICK1 HTTPASM_CPU_V2, .hz2
+    call        cc_hzm_v1
+    jmp         .store
+.hz2:
+    call        cc_hzm_v2
+.store:
+    mov         [r15], eax                  ; A's word 0, then its word 1's low octet
+    shr         rax, 32
+    mov         [r15 + 4], al
+    cmp         r14, 1
+    je          .clear
+    mov         [r15 + 5], edx              ; B's
+    shr         rdx, 32
+    mov         [r15 + 9], dl
+.clear:
+    CC_CLEAR_XMM                            ; (legacy SSE: the upper halves are clean - the
+                                            ; v3 step ends with vzeroupper)
+    pop         r15
+    pop         r14
+    pop         r13
+    pop         r12
+    pop         rbx
     ret
 .end:

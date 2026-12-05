@@ -293,7 +293,9 @@ uint32_t httpasm_abi_version(void);
  * 64 httpasm_chain_result, 65 httpasm_crl_record, 66 httpasm_crl_store, 67 httpasm_crl_query,
  * 68 httpasm_revocation, 69 httpasm_ocsp_response, 70 httpasm_ocsp_single, 71 httpasm_ocsp_cursor,
  * 72 httpasm_url, 73 httpasm_fetch_options, 74 httpasm_fetch_result, 75 httpasm_online_options,
- * 76 httpasm_online_stats; 0 for any other value. */
+ * 76 httpasm_online_stats, 77 httpasm_sct, 78 httpasm_sct_cursor, 79 httpasm_ct_log,
+ * 80 httpasm_ct_input, 81 httpasm_ct_policy, 82 httpasm_ct_result, 83 httpasm_quic_key;
+ * 0 for any other value. */
 uint32_t httpasm_struct_size(uint32_t which);
 
 /* ------------------------------------------------------------------------------------------
@@ -6073,6 +6075,197 @@ int httpasm_h2_request(httpasm_field *fields, uint32_t count, httpasm_request *r
 /* Checks a request's trailer section: no pseudo-field, valid names and values. Flags each
  * record HTTPASM_FIELD_FLAG_TRAILER. 0, or -HTTPASM_ERROR_H2_PSEUDO / -FIELD_NAME / -FIELD_VALUE. */
 int httpasm_h2_trailers(httpasm_field *fields, uint32_t count);
+
+/* ------------------------------------------------------------------------------------------
+ * QUIC's integers and packet protection (M4 step 2; docs/DESIGN.md, M4): the variable-length
+ * integers every frame uses (RFC 9000 16), packet numbers on the wire (RFC 9000 17.1, A.2, A.3),
+ * and the protection of packets (RFC 9001 5, 6; QUIC version 2's constants, RFC 9369 3.3):
+ * the keys a version derives from a TLS secret, header protection one packet or a burst at a
+ * time, sealing and opening in place, the key update, the Retry integrity tag, and the tokens a
+ * server hands out (stateless reset tokens, address-validation tokens). The QUIC transport is
+ * built on these; they are usable alone (tests, another stack's own transport).
+ * ------------------------------------------------------------------------------------------ */
+
+#define HTTPASM_QUIC_V1     0x00000001u     /* QUIC version 1 (RFC 9000) */
+#define HTTPASM_QUIC_V2     0x6b3343cfu     /* QUIC version 2 (RFC 9369) */
+#define HTTPASM_QUIC_SAMPLE 16              /* header protection's sample (RFC 9001 5.4.2) */
+#define HTTPASM_QUIC_MASK   5               /* a mask's octets: the first octet's, then four for
+                                             * the packet number */
+
+/* The variable-length integer at in[0..length) (RFC 9000 16): *value gets it, and the return is
+ * the octets it took - 1, 2, 4 or 8, as its first octet's two high bits say. Any of the four
+ * lengths is accepted for any value (16: values "do not need to be encoded on the minimum
+ * number of bytes"; a frame type must be, which the frame parser checks from the length).
+ * Returns 0, *value untouched, when in[0..length) ends before the encoding does. */
+int64_t httpasm_quic_varint_read(const uint8_t *in, size_t length, uint64_t *value);
+
+/* The octets of value's shortest encoding: 1 (up to 63), 2 (16,383), 4 (2^30 - 1) or 8
+ * (2^62 - 1); 0 past 2^62 - 1, which no encoding holds. */
+size_t httpasm_quic_varint_size(uint64_t value);
+
+/* Writes value's shortest encoding to out[0..capacity) and returns its octets; 0 (nothing
+ * written) past 2^62 - 1 or when it does not fit. */
+size_t httpasm_quic_varint_write(uint8_t *out, size_t capacity, uint64_t value);
+
+/* How many octets (1 to 4) to send packet number `full` with, given the largest number the peer
+ * acknowledged in its space (-1: none yet): the whole number while nothing is acknowledged
+ * (RFC 9000 17.1: "not to be truncated"), else enough for "more than twice as large a range as
+ * the difference" (17.1's MUST: one octet more than Appendix A.2's sample gives when the
+ * difference is a power of two). 4 at most; full must exceed largest_acked. */
+size_t httpasm_quic_pn_length(uint64_t full, int64_t largest_acked);
+
+/* The full packet number from the `octets` (1 to 4) a packet carried, `truncated`, given the
+ * largest number processed in its space (-1: none): RFC 9000 A.3, the candidate closest to
+ * largest + 1, within 0 .. 2^62 - 1. Branch-free. One rule past A.3's sample: at the space's very
+ * top (largest 2^62 - 1) A.3 can answer 2^62 or more, which no packet number is (RFC 9000 12.3);
+ * such an answer steps down a window. */
+uint64_t httpasm_quic_pn_decode(int64_t largest, uint64_t truncated, size_t octets);
+
+/* One direction's packet protection at one encryption level (1,568 octets): the suite, the
+ * version whose labels made it, the counts of packets sealed (the AES suites may seal 2^23 under
+ * one key: RFC 9001 6.6) and of packets that failed to open (carried across key updates: the
+ * integrity limit counts every key of a connection), the AEAD's IV, its key, and the header
+ * protection key. Its octets are secret: wipe it when done (explicit_bzero). Best 16-aligned. */
+typedef struct httpasm_quic_key {
+    uint32_t suite;                     /* HTTPASM_TLS_AES_128_GCM_SHA256, _AES_256_GCM_SHA384 or
+                                           _CHACHA20_POLY1305_SHA256 */
+    uint32_t version;                   /* HTTPASM_QUIC_V1 or _V2 */
+    uint64_t sealed;
+    uint64_t forged;
+    uint8_t iv[12];
+    uint8_t reserved[12];
+    union {
+        httpasm_aes_gcm_key gcm;
+        uint8_t chacha20[32];
+    } aead;
+    union {
+        httpasm_aes_key aes;
+        uint8_t chacha20[32];
+    } hp;
+} httpasm_quic_key;
+
+/* The Initial packets' secrets (RFC 9001 5.2; RFC 9369 3.3.1): HKDF-Extract under the version's
+ * salt over the client's first Destination Connection ID, then "client in" and "server in"
+ * (SHA-256), 32 octets each - for httpasm_quic_key_init with AES-128-GCM-SHA256. Returns 0, or
+ * -1 (nothing written) for a version other than 1 or 2 or a CID over 20 octets. */
+int httpasm_quic_initial_secrets(uint32_t version, const uint8_t *dcid, size_t dcid_length,
+                                 uint8_t client[32], uint8_t server[32]);
+
+/* A packet protection key from a TLS secret (the suite hash's length: 32 octets, or 48 for
+ * AES-256-GCM-SHA384) under `version`'s labels (RFC 9001 5.1: "quic key", "quic iv", "quic hp";
+ * v2's "quicv2 ..."): the AEAD key and IV and the header protection key, made ready; both
+ * counts 0. Returns 0, or -1 for an unknown version or suite (the key then all zeros). */
+int httpasm_quic_key_init(httpasm_quic_key *key, uint32_t version, int suite,
+                          const uint8_t *secret);
+
+/* The key update (RFC 9001 6.1): next_secret = HKDF-Expand-Label(secret, "quic ku" - or
+ * "quicv2 ku" -, "", Hash.length), next made from it with current's header protection key
+ * copied unchanged (RFC 9001 6: it is never updated), its sealed count 0 and current's forged
+ * count carried on. secret is current's; next_secret receives Hash.length octets. Returns 0, or
+ * -1 (nothing written) for an unknown suite or version in current. RFC 9001 9.5: make the next
+ * keys before they are needed, so their making does not show when an update arrives. */
+int httpasm_quic_key_update(const httpasm_quic_key *current, const uint8_t *secret,
+                            uint8_t *next_secret, httpasm_quic_key *next);
+
+/* One packet's header protection mask (RFC 9001 5.4) from its 16-octet sample: AES-ECB of the
+ * sample (AES suites), or ChaCha20 keyed by it (counter = its first four octets little-endian,
+ * nonce = the other twelve) over five zeros. */
+void httpasm_quic_hp_mask(const httpasm_quic_key *key, const uint8_t sample[HTTPASM_QUIC_SAMPLE],
+                          uint8_t mask[HTTPASM_QUIC_MASK]);
+
+/* The masks of `count` packets whose samples are at samples + i * stride (a GSO burst's packets
+ * share one stride), into masks[5 * i .. 5 * i + 5): the same as count single calls, several
+ * samples a pass through the cipher's rounds side by side - eight under AES, eight (AVX2) or four
+ * under ChaCha20 - so a burst costs far less than its packets one at a time. Footgun: masks
+ * must not overlap the samples (a later pass would read a sample an earlier one overwrote). */
+void httpasm_quic_hp_masks(const httpasm_quic_key *key, const uint8_t *samples, size_t stride,
+                           size_t count, uint8_t *masks);
+
+/* Protects a packet in place (RFC 9001 5.3, 5.4). packet[0..header_length) is its header,
+ * unprotected, the packet number's octets last (their count in the first octet's low two bits);
+ * the payload, packet[header_length .. + payload_length), is encrypted in place with the header
+ * as associated data and pn (the full number) in the nonce, the 16-octet tag written after it;
+ * then the header protection mask covers the first octet's low four bits (long header) or five
+ * (short) and the number's octets, with no time that depends on the number's length (RFC 9001
+ * 9.5). Returns the packet's length (header + payload + 16); -1 (nothing changed) when the
+ * header cannot hold the number, or the number's and payload's octets together are fewer than
+ * 4 (no sample: pad the payload, RFC 9001 5.4.2); -2 when an AES-GCM key sealed its 2^23
+ * packets (RFC 9001 6.6: update the key first). */
+int64_t httpasm_quic_seal(httpasm_quic_key *key, uint8_t *packet, size_t header_length,
+                          size_t payload_length, uint64_t pn);
+
+/* Removes header protection in place from the packet at packet[0..length) - a long header
+ * packet as its Length framed it, or a short header packet (the datagram's rest) - whose packet
+ * number starts at pn_offset, and recovers the number given `largest`, the largest one
+ * processed in its space (-1: none; RFC 9000 A.3): *pn gets it, the first octet and the
+ * number's octets are written back unmasked, and the header's length is returned, for
+ * httpasm_quic_open. No branch or address depends on the mask, the number's length or its value
+ * (RFC 9001 9.5); the AEAD's work in httpasm_quic_open follows the length then, at its 16-octet
+ * block granularity (docs/DESIGN.md, M4 step 2, records this residual). Returns -1 (nothing
+ * changed) when the packet is too short for the sample (RFC 9001 5.4.2: drop it). The header
+ * protection key does not change with key updates, so a short header's Key Phase bit, read
+ * after this, picks the key for httpasm_quic_open. Footgun: decide that a packet is a duplicate
+ * only after it opened (RFC 9001 9.5), never from *pn alone. */
+int64_t httpasm_quic_unprotect(const httpasm_quic_key *key, uint8_t *packet, size_t length,
+                               size_t pn_offset, int64_t largest, uint64_t *pn);
+
+/* Removes packet protection in place (RFC 9001 5.3) from packet[0..length), its header
+ * packet[0..header_length) unprotected by httpasm_quic_unprotect, which gave pn: the AEAD opens
+ * packet[header_length .. length - 16) with the header as associated data and the tag in the
+ * last 16 octets. Returns the payload's length (the plaintext at packet + header_length); -1
+ * when there is no room for the tag or it does not verify - the payload's octets are then zeros
+ * and key->forged grows (RFC 9001 6.6: a connection whose forged packets reach 2^52 under the
+ * AES suites, or 2^36 under ChaCha20-Poly1305, across its keys, closes with AEAD_LIMIT_REACHED). */
+int64_t httpasm_quic_open(httpasm_quic_key *key, uint8_t *packet, size_t header_length,
+                          size_t length, uint64_t pn);
+
+/* The Retry Integrity Tag (RFC 9001 5.8; RFC 9369 3.3.3) for a Retry packet retry[0..length)
+ * (everything but the tag) answering a client whose first Destination Connection ID was odcid:
+ * AES-128-GCM under the version's published key and nonce over the Retry Pseudo-Packet (ODCID
+ * Length, ODCID, the packet), no plaintext. Returns 0, or -1 (nothing written) for a version
+ * other than 1 or 2, an ODCID over 20 octets, or a pseudo-packet over 4,096 octets (1 + the
+ * ODCID's length + length: a packet of at most 4,075 octets with a 20-octet ODCID, 4,095 with
+ * an empty one; real Retries carry a token of tens of octets). */
+int httpasm_quic_retry_tag(uint32_t version, const uint8_t *odcid, size_t odcid_length,
+                           const uint8_t *retry, size_t length, uint8_t tag[16]);
+
+/* Whether the Retry packet retry[0..length), its tag the last 16 octets, carries the right tag
+ * for odcid (RFC 9001 5.8: a client discards one that does not). Returns 0 when it does, -1 when
+ * it does not or for what httpasm_quic_retry_tag refuses; the tags are compared in constant
+ * time. Footgun: a client checks it against the DCID of its own first Initial, not anything the
+ * Retry says. */
+int httpasm_quic_retry_verify(uint32_t version, const uint8_t *odcid, size_t odcid_length,
+                              const uint8_t *retry, size_t length);
+
+/* The stateless reset token of connection ID cid (RFC 9000 10.3.2): the first 16 octets of
+ * HMAC-SHA-256 over the CID under the server's static key - so any instance holding the key can
+ * make it again for a connection it lost. The key should be 32 random octets kept secret, the
+ * same on every instance that shares the connections. */
+void httpasm_quic_reset_token(const uint8_t *key, size_t key_length, const uint8_t *cid,
+                              size_t cid_length, uint8_t token[16]);
+
+/* 1 when the two 16-octet tokens are equal, else 0, in the same time whatever they hold (RFC
+ * 9000 10.3.1's check of a datagram's last 16 octets against the peer's reset tokens). */
+int httpasm_quic_reset_token_equal(const uint8_t a[16], const uint8_t b[16]);
+
+/* An address-validation token (RFC 9000 8.1.3, 8.1.4: a Retry's, or a NEW_TOKEN frame's) into
+ * out[0..capacity): the nonce, content encrypted under the server's token key with the client's
+ * address as associated data (the token then proves nothing from another address), the tag.
+ * The nonce must never repeat under one key (a counter, or 12 random octets). What content
+ * says - when the token was made, a Retry's original DCID - is the transport's. Returns the
+ * token's length, 12 + content_length + 16; -1 (nothing written) when it does not fit. out must
+ * not overlap the inputs. */
+int64_t httpasm_quic_token_seal(const httpasm_aes_gcm_key *key, const uint8_t nonce[12],
+                                const uint8_t *address, size_t address_length,
+                                const uint8_t *content, size_t content_length, uint8_t *out,
+                                size_t capacity);
+
+/* Opens a token httpasm_quic_token_seal made, presented from `address`, in place: its content is
+ * then at token + 12. Returns the content's length; -1 when the token is shorter than its nonce
+ * and tag or does not verify (another address, another key, altered), its content's octets then
+ * zeros. */
+int64_t httpasm_quic_token_open(const httpasm_aes_gcm_key *key, const uint8_t *address,
+                                size_t address_length, uint8_t *token, size_t length);
 
 /* ------------------------------------------------------------------------------------------
  * The server (Linux): one worker thread per core, each with its own listening socket

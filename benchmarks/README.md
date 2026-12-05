@@ -272,6 +272,57 @@ LIB_B=/path/to/before ROUNDS=5 benchmarks/tls.sh 10   # the A/B: the tree agains
 
 ## Results
 
+**2026-12-06: QUIC's packet protection (M4 step 2).** `quic/*` (the new suite, `suite_quic.c`), 41
+rounds, one thread pinned to one core, against the pinned OpenSSL 3.5.9 doing the same work the way QUIC
+stacks on libcrypto do (ngtcp2's and quiche's callbacks: one EVP call a packet for the header protection
+mask, an EVP AEAD a packet), each rival's output checked octet for octet against ours before its row is
+timed. A mask case is n packets of a GSO burst (samples 1,252 octets apart): ours one
+`httpasm_quic_hp_masks` call; a seal is a 1-RTT packet (8-octet DCID, 2-octet packet number) sealed from
+its plaintext - the AEAD, then the header protection; an open is `httpasm_quic_unprotect` and
+`httpasm_quic_open`. The host's Windows side was at 30-34% of its CPUs (other sessions' work); every A/A
+control within 0.5%:
+
+| Case | v3 | v1 | OpenSSL 3.5.9 | |
+|---|---:|---:|---:|---|
+| AES-128 mask, 1 packet | 14.3 ns | 561 ns | 17.0 ns | 1.19x |
+| AES-128 masks, 8 packets | 18.0 ns | 566 ns | 134 ns | 7.4x |
+| AES-128 masks, 64 packets | 128 ns | 3,877 ns | 1,051 ns | 8.2x |
+| seal, AES-128-GCM, 50 octets | 116 ns | 1,515 ns | 205 ns | 1.77x |
+| open, AES-128-GCM, 50 octets | 115 ns | 1,513 ns | 174 ns | 1.55x |
+| seal, AES-128-GCM, 1,200 octets | 237 ns (5.06 octets/ns) | 9,752 ns | 403 ns | 1.70x |
+| open, AES-128-GCM, 1,200 octets | 246 ns (4.87) | 9,739 ns | 381 ns | 1.54x |
+| ChaCha20 mask, 1 packet | 135 ns | 157 ns | 139 ns | 1.03x |
+| ChaCha20 masks, 8 packets | 210 ns | 469 ns | 1,118 ns | 5.3x |
+| ChaCha20 masks, 64 packets | 1,597 ns | 3,712 ns | 8,938 ns | 5.6x |
+| seal, ChaCha20-Poly1305, 50 octets | 355 ns | 398 ns | 527 ns | 1.49x |
+| open, ChaCha20-Poly1305, 50 octets | 365 ns | 410 ns | 559 ns | 1.54x |
+| seal, ChaCha20-Poly1305, 1,200 octets | 1,129 ns (1.06) | 1,651 ns | 1,384 ns | 1.25x |
+| open, ChaCha20-Poly1305, 1,200 octets | 1,147 ns (1.05) | 1,681 ns | 1,413 ns | 1.23x |
+
+(The last column is the paired ratio of the two against v1, OpenSSL's over ours; v2 equals v3 on the
+masks and the AES-NI seal, v3 being VAES's AES-GCM and AVX2's ChaCha20.)
+
+Two levers, found by this suite's first run the same night: the first forms lost to OpenSSL on single
+masks and on every ChaCha20 mask.
+- *AES with AES-NI, frameless* (`qp_masks_ni`): the first form gathered the samples into a 2,056-octet
+  frame (v1's bitsliced cipher reads blocks from memory) and wiped all of it on each call - 74 ns for one
+  mask, 76 for eight, 212 for 64, against OpenSSL's 17, 132 and 1,050. Eight samples loaded straight
+  into registers from their stride, the round keys applied to all eight, no frame: 14.3, 18.0 and 128 ns.
+  A pass takes about one block's latency (ten dependent aesenc), so one sample costs what eight do.
+- *ChaCha20, one block per packet* (`ha_chacha20_masks` in `crypto/chacha20_poly1305.asm`): the first
+  form called `httpasm_chacha20` once a sample - two horizontal blocks made for five octets, a driver's
+  frame aligned and wiped: 214 ns for one mask, 1,390 for eight, 10.7 us for 64, against OpenSSL's 139,
+  1,109 and 8,887. Now the vertical layouts' lanes are different packets (words 12-15 per lane): steps of
+  eight (AVX2) or four (SSE) for three or more, and the last one or two as two horizontal blocks side by
+  side, each its own sample's: 141.5, 210 and 1,593 ns. The pair's diagonals were then lined up by turning
+  rows 0, 2 and 3 instead of cc_hz2's rows 1-3: row 1 finishes each half round last (its rotation by 7)
+  and the next starts with a += b, so its shuffle sat on the chain twenty times a block - 141.5 to 135.0
+  ns (v1 164.7 to 156.9), the 20 cycles the dependency count predicts at this machine's 2.9 GHz. M2's
+  `cc_hz2` (TLS's short ChaCha20 records) has the same shuffle on its chain: a candidate lever, not
+  measured here. The split of `CC4_STEP` and `CC8_STEP` into their rounds and their output left M2's
+  ChaCha20 and AEAD machine code byte for byte as it was (the old object's `.text` an identical prefix of
+  the new, `.rodata` identical, every symbol at its old offset).
+
 **2026-12-04: TLS 1.2 against OpenSSL, in process (M3 step 9d).** `tls/handshake/TLS 1.2, *` and
 `tls/records/TLS_ECDHE_ECDSA_*` (new rows: both sides HTTPASM_TLS_TLS12_ONLY, OpenSSL's contexts held to
 TLS 1.2 with the same suite and group), 41 rounds, against the machine's OpenSSL 3.0.13 and the pinned 3.5.9;

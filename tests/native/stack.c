@@ -46,7 +46,9 @@
  * check's frames under the engine's validation, under its message frame), and M3 step 9's TLS 1.2 (9a's key block and
  * a 16 KiB record; 9c's handshakes in tls_ct.h's TLS 1.2 world - the client's flight above the validation, CT and P-256's
  * signing under tls/client12.asm's message frame, the server's above P-256's signing and the CertificateVerify's
- * verification under tls/server12.asm's) - at v1 and at the best tier:
+ * verification under tls/server12.asm's), and M4 step 2's QUIC Retry Integrity Tag (a 5 KiB frame, AES-GCM under it)
+ * and bursts of header protection masks (AES: v1's expanded keys above the bitsliced cipher, AES-NI's with no frame;
+ * ChaCha20: a vertical step's 64-aligned frame, then the horizontal pair) - at v1 and at the best tier:
  *   - its depth is measured: run on a painted 128 KiB stack, the lowest octet it changed;
  *   - it runs again, in a forked child, on stacks too small for that depth (from 64 octets short
  *     down to 1 KiB, every 1000 octets: the guard page sits at every kind of place in the frame),
@@ -1723,6 +1725,32 @@ static void run_cc_zstd_decompress(void) { result = httpasm_zstd_decompress(out,
 static uint8_t des_key[24], des_iv[8], des_in[1032];
 static void run_des_ede3_cbc_decrypt(void) { result = httpasm_des_ede3_cbc_decrypt(des_key, des_iv, des_in, sizeof des_in, out); out_n = sizeof des_in; }
 
+/* M4 step 2: QUIC's Retry Integrity Tag (quic/quic_protect.asm's qp_retry_gcm: a 5 KiB frame - the
+ * GCM key and a 4 KiB pseudo-packet - taken a page at a time by HA_STACK_DOWN, AES-GCM's init and
+ * seal below it) over a Retry of 600 octets; and a burst of 24 header protection masks (v1's 2 KiB
+ * of expanded round keys, the bitsliced cipher's spill under them; AES-NI's eight lanes at the
+ * best tier), the key made in the run from a zero secret. */
+static uint8_t quic_retry[600] = { 0xf0, 0, 0, 0, 1, 8 };
+static const uint8_t quic_odcid[8] = { 0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08 };
+static httpasm_quic_key quic_key;
+static uint8_t quic_secret[32], quic_samples[16 * 24];
+static void run_quic_retry_tag(void) { result = httpasm_quic_retry_tag(HTTPASM_QUIC_V1, quic_odcid, sizeof quic_odcid, quic_retry, sizeof quic_retry, out); out_n = 16; }
+static void run_quic_hp_masks(void)
+{
+    result = httpasm_quic_key_init(&quic_key, HTTPASM_QUIC_V1, HTTPASM_TLS_AES_128_GCM_SHA256, quic_secret);
+    httpasm_quic_hp_masks(&quic_key, quic_samples, 16, 24, out);
+    out_n = 24 * 5;
+}
+/* run_quic_hp_masks_chacha20: 18 samples - two vertical steps of eight (v3) or four of four (v1,
+ * v2), each in its 64-aligned frame, then the horizontal pair for the last two: every path of
+ * ha_chacha20_masks under the one call. */
+static void run_quic_hp_masks_chacha20(void)
+{
+    result = httpasm_quic_key_init(&quic_key, HTTPASM_QUIC_V1, HTTPASM_TLS_CHACHA20_POLY1305_SHA256, quic_secret);
+    httpasm_quic_hp_masks(&quic_key, quic_samples, 16, 18, out);
+    out_n = 18 * 5;
+}
+
 static httpasm_tls13_client_config cc_client_config;
 static httpasm_tls13_server_config cc_server_config, cc_all_config;
 static uint8_t cc_client_certificate[4096], cc_server_certificate[4096], cc_all_certificate[4096];
@@ -2672,6 +2700,10 @@ static const stack_call calls[] = {
     { "tls13 client: a flight whose Certificate came Brotli-compressed, through its own compressed one", run_cc_client_flight },
     { "tls13 server: the client's Brotli-compressed Certificate (its decoder under the server's frame)", run_cc_server_answer },
     { "des_ede3_cbc_decrypt (40 KiB: the round planes of three keys)", run_des_ede3_cbc_decrypt },
+    { "quic_retry_tag (M4 step 2: a 5 KiB frame, AES-GCM's init and seal under it)", run_quic_retry_tag },
+    { "quic_hp_masks (M4 step 2: v1's expanded keys above the bitsliced cipher; AES-NI's has no frame)", run_quic_hp_masks },
+    { "quic_hp_masks, ChaCha20 (M4 step 2: a vertical step's 64-aligned frame, then the horizontal pair)",
+      run_quic_hp_masks_chacha20 },
     { "path_validate (6c: a self-signed path, name_equal and Ed25519 under it)", run_path_validate },
     { "chain_verify (6d: the end entity trusted as itself, path_validate under the search)", run_chain_verify },
     { "crl_store_add (7a: the CRL read and indexed, its issuer's canonical form under cs_place's frame)", run_crl_store_add },

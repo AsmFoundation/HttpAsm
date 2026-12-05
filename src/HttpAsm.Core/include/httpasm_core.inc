@@ -101,6 +101,9 @@ extern httpasm_sha512_256
 extern ha_aes_ct_encrypt8   ; v1 AES of eight blocks: keys rdi (expanded), esi rounds, rdx in, rcx
                             ; out (crypto/aes.asm); keeps rdi, rsi, rdx, rcx, rbx, rbp, r12-r15
 extern ha_aes_ct_expand     ; v1's round keys from key rdi to rsi ((rounds + 1) * 128 octets)
+extern ha_chacha20_masks    ; QUIC's ChaCha20 header protection masks (M4): key rdi, records rsi
+                            ; at stride rdx, count rcx, masks r8 (crypto/chacha20_poly1305.asm);
+                            ; keeps rbx, rbp, r12-r15
 extern httpasm_aes_init     ; the C ABI's AES (crypto/aes.asm), for AES-GCM (crypto/gcm.asm)
 extern httpasm_aes_encrypt_block
 extern httpasm_sha384_init  ; the C ABI's SHA-384 (crypto/sha512.asm), for the core's HMAC and

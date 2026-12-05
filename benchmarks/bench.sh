@@ -14,7 +14,7 @@
 #   bench.sh mca ROUTINE [MODEL...]      llvm-mca's prediction for each version's loops of
 #                                        httpasm_ROUTINE (benchmarks/bench/mca.sh)
 #
-# The bench options (bench.c's header lists them all): --suite tiers|parsers|rivals|tls|all,
+# The bench options (bench.c's header lists them all): --suite tiers|parsers|rivals|tls|quic|all,
 # --filter GLOB over "suite/name/input", --quick, --rounds N, --sample-us N, --json PATH,
 # --meta KEY=VALUE, --list. Examples:
 #   bench.sh --quick --filter 'tiers/field_value_scan/*'

@@ -3,7 +3,7 @@
  * benchmarks/README.md the method and how to read a report).
  *
  * Usage: bench [options]
- *   --suite NAME        tiers, parsers, rivals, tls, or all (default all)
+ *   --suite NAME        tiers, parsers, rivals, tls, quic, or all (default all)
  *   --filter GLOB       only the cases whose "suite/name/input" matches (fnmatch), e.g.
  *                       'tiers/field_value_scan/64*' or '*browser*'
  *   --rounds N          rounds per case (default 41; --quick: 11)
@@ -828,7 +828,7 @@ static int selected(const bench_case *c)
 /* usage: the usage line on stderr; returns 2 (the usage error's exit status). */
 static int usage(void)
 {
-    fprintf(stderr, "usage: bench [--suite tiers|parsers|rivals|tls|all] [--filter GLOB] [--rounds N] [--sample-us N] [--quick]\n"
+    fprintf(stderr, "usage: bench [--suite tiers|parsers|rivals|tls|quic|all] [--filter GLOB] [--rounds N] [--sample-us N] [--quick]\n"
                     "             [--build NAME=PATH]... [--only-builds] [--seed N] [--cpu N] [--json PATH]\n"
                     "             [--meta KEY=VALUE]... [--list] [--icount SDE64 [--sde-cpu MODEL] [--calls N]]\n"
                     "       (--once CONTENDER --calls N: --icount's child, between SDE's marks)\n");
@@ -921,6 +921,7 @@ int main(int argc, char **argv)
     bench_suite_parsers();
     bench_suite_rivals();
     bench_suite_tls();
+    bench_suite_quic();
     if (opt.list) {
         for (size_t i = 0; i < case_count; i++) {
             if (selected(&cases[i]))

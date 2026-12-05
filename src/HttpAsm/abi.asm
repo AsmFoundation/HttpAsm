@@ -136,6 +136,7 @@ struct_sizes:
     dd httpasm_ct_input_size
     dd httpasm_ct_policy_size
     dd httpasm_ct_result_size
+    dd httpasm_quic_key_size                        ; 83: QUIC's packet protection (M4 step 2)
 STRUCT_SIZES equ ($ - struct_sizes) / 4
 
 section .text

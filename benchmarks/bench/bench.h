@@ -161,7 +161,12 @@
     X(httpasm_path_validate)        \
     X(httpasm_chain_work)           \
     X(httpasm_chain_verify)         \
-    X(httpasm_identity_host)
+    X(httpasm_identity_host)        \
+    X(httpasm_quic_key_init)        \
+    X(httpasm_quic_hp_masks)        \
+    X(httpasm_quic_seal)            \
+    X(httpasm_quic_unprotect)       \
+    X(httpasm_quic_open)
 
 #define BENCH_API_FIELD(name) __typeof__(&name) name;
 
@@ -775,5 +780,6 @@ void bench_suite_tiers(void);
 void bench_suite_parsers(void);
 void bench_suite_rivals(void);
 void bench_suite_tls(void);
+void bench_suite_quic(void);                /* suite_quic.c (M4 step 2): QUIC's packet protection */
 
 #endif
