@@ -13,7 +13,8 @@ it.
 and accelerated), M2 (crypto and TLS 1.3: the engine both ways, HTTPS on both backends, and
 its proof - the registry gate, RFC 8448's traces, BoGo, tlsfuzzer, interop, the fuzzing
 campaign, the benchmarks against OpenSSL, nginx and h2o) and M3 (TLS 1.2 and certificates;
-section 7). By the owner's order the work pauses before M4. The ASP.NET Core server that
+section 7). M4 (QUIC, HTTP/3, QPACK and server push) is in progress since 2026-12-05, to full
+completion and then a pause, as M3 ran (section 7, M4). The ASP.NET Core server that
 replaces Kestrel (`HttpAsm.AspNetCore.Kestrel`, M5's server) is designed, not built (section 7,
 "M5's server, pulled forward"). Working on Linux x64:
 - the server: HTTP/1.1 and HTTP/2 (h2c with prior knowledge, h2spec 146/146) on one port,
@@ -65,6 +66,12 @@ The owner's decisions, from the brainstorm of 2026-11-21 to 2026-11-23:
 | 2026-12-05 | **Refusing load, in assembly before .NET sees the request:** a count of requests in flight; past it, HTTP/1.1 is answered 503 (the default) or 429 with Retry-After, and an HTTP/2 stream is reset with REFUSED_STREAM. A **route registry** in the workers gives each route its model, limit and **priority lane**, answers fixed routes without .NET, and hands .NET its endpoint already matched. |
 | 2026-12-05 | **SinglethreadDecoupled's hand-off is decided by measurement:** ConcurrentQueue pumps, the thread pool directly, native rings, a bounded `Channel<T>`, and a SemaphoreSlim coupled with an `Interlocked` count and a ConcurrentQueue "with large prefill", delivered per request or in batches per loop turn, built behind one interface and kept by paired rounds against Kestrel. |
 | 2026-12-05 | **Kestrel's settings, mirrored:** HttpAsm's own options class, not sealed, with Kestrel's names and defaults, reading the same "Kestrel" configuration keys and honouring the public settings made through `ConfigureKestrel`; no Kestrel internal member is read. **Where HttpAsm cannot serve** (another OS or CPU, connection middleware, named pipes...), the start fails everywhere with an error naming the fix. |
+| 2026-12-05 | **M4 next, the way M3 was done** (the owner: "Given how we did M3, lets continue to M4"): to full completion, every requirement tested from every angle, then a pause. |
+| 2026-12-05 | **M4's QUIC extensions:** QUIC version 2 (RFC 9369) with compatible version negotiation (RFC 9368), greasing the QUIC bit (RFC 9287), unreliable datagrams (RFC 9221). Not in M4: multipath (RFC 10069, November 2026) and HTTP/3's extensions (priorities RFC 9218, ORIGIN RFC 9412, WebSocket over HTTP/3 RFC 9220, HTTP datagrams RFC 9297), which stay with M6's question. |
+| 2026-12-05 | **Congestion control: every RFC algorithm** - NewReno (RFC 9002), CUBIC (RFC 9438), HyStart++ (RFC 9406) and Careful Resume (RFC 9959) - with pacing and ECN; **the default is the one that measures best**. BBR, an Internet-Draft, is not built (the official-documents rule). |
+| 2026-12-05 | **The datapath: the kernel's UDP, batched** (GSO and GRO, packet protection a burst at a time, pacing, ECN, DPLPMTUD), **then AF_XDP as M4's last step**: an opt-in path that needs root, measured on the worker's NIC. The flagship goal: HTTP/3 at or below HTTP/2 over TLS's CPU per octet. |
+| 2026-12-05 | **Datagrams find their worker by connection ID:** our CIDs name the worker that owns the connection, and a classic BPF program on the SO_REUSEPORT group steers by them (unprivileged; eBPF would need root); a stray goes to its owner through a per-worker ring. |
+| 2026-12-05 | **M4's architecture approved** in a design review of six pages (the stack, the transport, TLS inside QUIC, recovery and congestion control, the datapath, HTTP/3 with push and the client): section 7, M4. |
 
 Documents that moved since the decisions above (RFC Editor, read 2026-11-25):
 - **TLS 1.3 is RFC 9846** (July 2026). It obsoletes RFC 8446, so by the "current documents
@@ -84,12 +91,13 @@ Open, not decided yet:
 - **Where "complete" ends.** The same documents define proxies, gateways and caches (all of
   RFC 9111). Standards-track extensions sit around them: WebSocket on all three versions,
   MASQUE (CONNECT-UDP, CONNECT-IP), datagrams, priorities, Alt-Svc, ORIGIN and 103 Early Hints.
-- **The flagship goal.** Proposed:
-  - HTTP/3 without QUIC's CPU tax ("QUIC is not Quick Enough over Fast Internet", WWW '24, found
-    up to 45.2% less throughput than HTTP/2 on fast links);
-  - with "every requirement traced" as the assurance story.
+- **The flagship goal** (decided for M4 on 2026-12-05, above): HTTP/3 without QUIC's CPU tax
+  ("QUIC is not Quick Enough over Fast Internet", WWW '24, found up to 45.2% less throughput than
+  HTTP/2 on fast links), measured as HTTP/3's CPU per octet against our own HTTP/2 over TLS; with
+  "every requirement traced" as the assurance story.
 - **Offloads:** whether the fastest measured path wins even when it isn't our assembly (kTLS,
-  NIC TLS offload). Proposed: yes, with our code the default and the fallback.
+  NIC TLS offload). Proposed: yes, with our code the default and the fallback. (M4's AF_XDP path,
+  decided 2026-12-05, is our own code; kTLS and NIC TLS offload stay open.)
 - **Client and server both** is assumed from "complete". M1 builds both directions of the
   HTTP/1.1 codec.
 
@@ -224,7 +232,9 @@ stays only if the difference is within noise.
 - **`specs/documents.json`** pins the official files by SHA-256: the prepped RFCXML v3 for RFCs
   from 2019 on, the text for older ones.
   - Today: RFC 9110, 9111, 9112, 9113, 7541, 6585, 9000, 9001, 9002, 9114 and 9204 (M1, M4,
-    open), and M2's 22 (2026-11-27): TLS 1.3 itself, RFC 9846, in place of RFC 8446, which it
+    open), M3's 31 (section 7), M4's 14 added at its step 1 (2026-12-05: RFC 8999, 9368, 9369,
+    9287, 9221, 8899, 9438, 9406, 9959, 7838, and the catch-ups 9931, 5756, 8813, 9295), and
+    M2's 22 (2026-11-27): TLS 1.3 itself, RFC 9846, in place of RFC 8446, which it
     obsoleted in July 2026; RFC 10024, 9963, 8449, 7301, 6066, 7919, 9849, 9180, 9149, 9850 and
     9345; certificate compression, RFC 8879, with its codecs' formats, RFC 1950, 1951, 7932 and
     8878; and RFC 7748, 8032, 8439, 5869 and 8017.
@@ -6254,9 +6264,107 @@ differences, each OpenSSL's own deviation from limbo or one of the library's doc
 Every step of CI passes on it before main moves (the project's rule: ci-tiers first). By the
 owner's order the work pauses here; M4 (QUIC, HTTP/3, QPACK) is next when they decide.
 
+**M4: QUIC + HTTP/3 + QPACK, and server push** (in progress since 2026-12-05; the owner's picks
+and the approved architecture review of that day, section 1):
+1. *Documents:*
+   - QUIC: RFC 9000, 9001 and 9002 (pinned since M1), RFC 8999 (the version-independent
+     properties, as updated by RFC 9368), QUIC version 2 (RFC 9369) with compatible version
+     negotiation (RFC 9368), greasing the QUIC bit (RFC 9287), DATAGRAM frames (RFC 9221),
+     DPLPMTUD (RFC 8899, which RFC 9000 14.3 names);
+   - congestion control beyond RFC 9002's own: CUBIC (RFC 9438), HyStart++ (RFC 9406), Careful
+     Resume (RFC 9959, May 2026);
+   - HTTP/3: RFC 9114 and QPACK, RFC 9204 (pinned since M1), and Alt-Svc (RFC 7838), how a
+     client learns that a server speaks HTTP/3 (RFC 9114 3.1.1);
+   - caught up at step 1, read from the RFC Editor's index (updated_by) for every pinned
+     document: RFC 9931 (March 2026, an update to RFC 9112 that M1 never pinned), and three
+     clarifications of M2's certificate-algorithm documents: RFC 5756 (for RFC 4055), RFC 8813
+     (for RFC 5480) and RFC 9295 (for RFC 8410). Their rows join M4's gate.
+   - Not pinned: RFC 3168 and 8311 (ECN for IP and TCP; RFC 9000 13.4 restates what a QUIC
+     endpoint does), RFC 8085 (UDP's general guidelines), RFC 9308 and 9312 (informational, no
+     BCP 14 keyword), RFC 10055 (October 2026, setting ECN on UDP sockets per platform:
+     informational with no keyword, the datapath's reference), RFC 9841 and 9659 (Shared
+     Brotli; zstd's window in HTTP content coding: neither is what RFC 8879 compresses with).
+2. *Architecture* (the design review the owner approved on 2026-12-05):
+   - **Where it lives.** The core (sans-I/O) gains the QUIC transport (`quic/quic_*.asm`:
+     packets, frames, transport parameters, the connection, streams, connection IDs, paths,
+     recovery, the four congestion controllers, the pacer, tokens, versions, datagrams, packet
+     protection), TLS 1.3's QUIC mode (`tls/tls_quic.asm`), QPACK (`qpack/qpack.asm`) and
+     HTTP/3's frames and request rules (`h3/`). The library gains the UDP datapath (`udp.asm`),
+     the QUIC driver (`quic_driver.asm`: the CID table, stateless replies), a timer heap
+     (`timers.asm`), the HTTP/3 engine (`h3.asm` beside `h2.asm`), server push in both engines,
+     HTTP/3 in the client, and AF_XDP last (`xdp.asm`). File names stay unique across folders
+     (AsmSdk flattens objects by name: a second `path.asm` would collide with M3's).
+   - **The transport's shape:** datagrams in (`httpasm_quic_receive`, opened in place), a burst
+     of equal-sized packets out (`httpasm_quic_send`, one GSO send), one deadline per connection
+     (`httpasm_quic_deadline`); events for stream data (in place), streams opened, resets,
+     acknowledged octets, datagrams, paths, tokens, sessions and the close. The core never
+     allocates: a connection's memory is sized by its configuration. Data received in order is
+     handed over inside the datagram; out-of-order data waits in a bounded reassembly area,
+     and past it the packet is dropped for the peer to retransmit (RFC 9000 2.2). Data to send
+     stays in the caller's buffer until acknowledged, read by the AEAD straight into the
+     datagram: each octet touched once.
+   - **TLS inside QUIC (RFC 9001):** M2's engine without records - handshake messages per
+     encryption level in CRYPTO frames, secrets handed to QUIC per level, the
+     `quic_transport_parameters` extension, no ChangeCipherSpec, empty legacy_session_id, no
+     EndOfEarlyData or KeyUpdate message, ALPN required, alerts as CRYPTO_ERROR. Packet
+     protection per version (v1's and v2's salts, labels, Retry keys and type codes), header
+     protection and the AEADs a burst at a time: N packets sealed in one interleaved pass, N
+     header-protection masks in one pipelined pass.
+   - **Recovery and congestion control:** RFC 9002 per packet number space (sent packets in a
+     ring, retransmission by frame); NewReno, CUBIC, HyStart++ and Careful Resume behind one
+     interface; pacing at 1.25 x window / smoothed RTT through the timer heap; ECN with
+     validation; DPLPMTUD per path. A deterministic network simulator (virtual clock, a seed:
+     loss, reordering, duplication, corruption, bandwidth, NAT rebinding, MTU black holes) tests
+     it all and measures the controllers; the default is the best across the grid of bandwidth,
+     round trip, loss and competing traffic.
+   - **The datapath:** a UDP socket per worker and address family beside its TCP listener, on the
+     same port; our 8-octet CIDs carry the worker hidden by a per-start secret odd multiplier
+     (RFC 9000 9.5: no observer may link a connection's CIDs), and a classic BPF program on each
+     SO_REUSEPORT group maps them back to the worker; a client's first packets go by the
+     kernel's hash; strays through a per-worker ring. recvmmsg with UDP_GRO and the ECN and
+     local-address cmsgs; sendmsg with UDP_SEGMENT; epoll or io_uring by measurement. QUIC's
+     timers in a per-worker min-heap on a microsecond clock, waited on with epoll_pwait2 or an
+     io_uring timeout. IPv6 for both listeners (the options' IPv4-only address is a hard break).
+   - **HTTP/3:** the engine beside HTTP/2's, requests through the same handler and exchange
+     (`version = 30`), HTTP/2's request rules shared as one include; QPACK's static table
+     generated from RFC 9204 Appendix A, its Huffman code and integers HPACK's; Alt-Svc on
+     HTTP/1.1 and HTTP/2 answers; server push for both versions through
+     `httpasm_exchange_push`; the client: `httpasm_client_connect_quic` and concurrent requests.
+3. *Steps* (in this order, each with its tests, fuzzers where it parses, the coverage gate, CI on
+   a temporary branch before main; the standing order holds: every requirement tested from
+   every angle, security included, every CPU tier with a complete constant-time fallback,
+   single-thread performance measured against the rivals):
+   1. **The documents** (done 2026-12-05): the 14 of item 1 pinned, fetched and extracted, so
+      every test of M4 names its rows from the start. `specs.cs fetch` first checked the 78
+      documents already pinned (all unchanged); the registry gained 321 rows and changed none:
+      5,379 rows in all, M4's 1,386 across 19 documents (RFC 9000 545, 9114 260, 9001 127, 8899
+      87, 9002 85, 9368 52, 9204 48, 7838 38, 9438 25, 9221 23, 9959 19, 5756 17, 9369 16, 9295
+      10, 9931 9, 9406 9, 9287 9, 8999 5, 8813 2).
+   2. **Protection:** varints, packet numbers, v1 and v2 keys, header protection (AES and
+      ChaCha20) one at a time and batched, Retry integrity tags, stateless reset tokens,
+      address-validation tokens; RFC 9001's and RFC 9369's Appendix A byte for byte.
+   3. **TLS's QUIC mode,** both roles: levels, secrets, transport parameters, 0-RTT.
+   4. **The transport:** (a) packets, frames, transport parameters, the handshake, Retry,
+      Version Negotiation, v2 with compatible negotiation, stateless resets; (b) streams, flow
+      control, datagrams, the greased bit; (c) paths: validation, migration, the preferred
+      address, NAT rebinding, DPLPMTUD; (d) idle timeout, closing, draining, key update.
+   5. **Recovery and congestion control,** the simulator, and the default measured.
+   6. **The datapath:** UDP sockets, the BPF steering, GRO and GSO, the cmsgs, the timer heap,
+      IPv6, both backends.
+   7. **HTTP/3:** QPACK, HTTP/3's frames and rules, the engine, Alt-Svc.
+   8. **Server push,** HTTP/2 and HTTP/3.
+   9. **The client:** QUIC and HTTP/3 in the C ABI client - concurrent requests, resumption,
+      0-RTT.
+   10. **The flagship:** the batched paths measured and tuned against our HTTP/2 over TLS.
+   11. **AF_XDP:** the opt-in path, measured on the worker's NIC.
+   12. **Proof:** the registry gate (`specs/deferred-m4.tsv`); the QUIC interop runner's 18
+       stacks in both roles; h3spec; Chromium and Firefox; curl; OpenSSL 3.5's QUIC; the fuzzing
+       campaign; the benchmarks against quiche, ngtcp2, msquic, OpenSSL, nginx and h2o. Then the
+       pause.
+
 **After M3, in order:**
 - **M4:** QUIC + HTTP/3 + QPACK (RFC 9000, 9001, 9002, 9114, 9204), and server push, built
-  once for HTTP/2 and HTTP/3 with the stream logic they share (section 4).
+  once for HTTP/2 and HTTP/3 with the stream logic they share (section 4): in progress, above.
 - **M5:** the .NET standard interfaces (ASP.NET Core `IServer`, an `HttpClient` handler). The
   handler is the full client: HTTP/2, redirects, credentials, retries, pipelining; M1's C ABI
   client is one blocking HTTP/1.1 connection.
