@@ -455,6 +455,38 @@ public sealed unsafe class ZlibTests
         }
     }
 
+    /// <summary>
+    /// A stored block both cut short and larger than the room gets the answer of the end a decoder copying octet by
+    /// octet meets first, as zlib's does: -1 (cut) when the room holds every octet the input still has, -2 when the room
+    /// ends inside them (CI's fuzzing on ci-m4 found the library answering -1 for both, 2026-12-06). Each cut of a
+    /// 1,000-octet block behind a first stored block of 10, at capacities around the octets there are; and the fuzzer's
+    /// own shape - LEN 1,863, 463 octets there, a room of 84 - is -2.
+    /// </summary>
+    [Fact]
+    public void MeetsTheFirstEndOfACutStoredBlock()
+    {
+        Platform.RequireLinuxX64();
+        byte[] first = RandomNumberGenerator.GetBytes(10), block = RandomNumberGenerator.GetBytes(1000);
+        byte[] whole = DeflateCraft.Zlib(new DeflateCraft().Stored(first, false).Stored(block, true).ToArray(), [.. first, .. block]);
+        int blockAt = whole.Length - 4 - block.Length;                  // the block's octets (the Adler-32's 4 after them)
+        foreach (int kept in new[] { 0, 1, 2, 63, 500, 999 })
+        {
+            byte[] cut = whole[..(blockAt + kept)];
+            Assert.Null(Reference(cut));                                    // zlib refuses it too
+            for (int capacity = Math.Max(0, 10 + kept - 3); capacity <= 10 + kept + 3; capacity++)
+            {
+                // under 10 the first block does not fit (-2), as any capacity under the 10 + kept octets there are
+                long want = 10 + kept <= capacity ? -1 : -2;
+                Assert.True(Decompress(cut, capacity, out _) == want, $"{kept} octets kept, capacity {capacity}");
+            }
+        }
+
+        byte[] text = RandomNumberGenerator.GetBytes(1863);
+        byte[] finding = DeflateCraft.Zlib(new DeflateCraft().Stored(text, true).ToArray(), text)[..(2 + 5 + 463)];
+        Assert.Equal(-2, Decompress(finding, 84, out _));
+        Assert.Equal(-1, Decompress(finding, 463, out _));
+    }
+
     /// <summary>Compresses with the library.</summary>
     /// <param name="data">The octets.</param>
     /// <param name="capacity">The output's capacity (null: the stored form's bound).</param>

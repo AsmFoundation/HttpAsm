@@ -148,13 +148,22 @@ ha_inflate:
     cmp     eax, ecx
     jne     .malformed
     add     r14, 4
+    ; Which end comes first decides the answer, as for a decoder that copies octet by octet
+    ; (zlib's): LEN past the input is a cut stream (-1) only when the room holds every octet the
+    ; input still has - when the room ends before them, it ran out first (-2). Checking the input
+    ; alone first answered -1 for a block both cut short and too large (CI's fuzzing on ci-m4,
+    ; 2026-12-06: LEN 1,863, 463 octets left, room 84).
     mov     rax, r15
-    sub     rax, r14
+    sub     rax, r14                        ; the input left
+    mov     rdx, r13
+    sub     rdx, r12                        ; the room left
     cmp     rcx, rax
-    ja      .malformed                      ; past the input
-    mov     rax, r13
-    sub     rax, r12
-    cmp     rcx, rax
+    jbe     .stored_held                    ; the input holds the block
+    cmp     rax, rdx
+    ja      .full                           ; the room ends inside the octets there are
+    jmp     .malformed                      ; the input ends first: cut short
+.stored_held:
+    cmp     rcx, rdx
     ja      .full
     mov     rdi, r12
     mov     rsi, r14
