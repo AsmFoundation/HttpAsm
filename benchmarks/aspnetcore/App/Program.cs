@@ -8,10 +8,12 @@
 //          No server and no network: the app driven in-process (AloneServer), one request after
 //          another on one thread, for a warm-up and then <seconds>. Prints one line:
 //          "<requests> <CPU µs per request> <the first answer, as status | content type | body>".
-//        aspnetcore-bench httpasm <minimal|raw> <port> <inlined|decoupled> [threadpool|pumps|channel|semaphore|batch|ring|ringpool]
+//        aspnetcore-bench httpasm <minimal|raw> <port> <inlined|decoupled> [ring|ringpool]
 //          HttpAsm's server (src/HttpAsm.AspNetCore.Kestrel) on 127.0.0.1:<port>, HTTP/1.1 and h2c on
-//          the one port, one worker per CPU the process may use; decoupled runs SinglethreadDecoupled
-//          with the named hand-off rival (threadpool by default). Runs until SIGTERM.
+//          the one port, one worker per CPU the process may use; decoupled runs SinglethreadDecoupled,
+//          its worker's taker running each request (ring, the default) or the thread pool
+//          (ringpool: OffloadToThreadPool). P0 measured more hand-offs and deleted them (README.md).
+//          Runs until SIGTERM.
 //
 // The apps:
 //   minimal  minimal APIs with routing: GET / -> "Hello, World!", GET /json -> {"message":...},
@@ -30,7 +32,7 @@ if (args.Length < 2 || args[0] is not ("kestrel" or "alone" or "httpasm") || arg
 {
     Console.Error.WriteLine("usage: aspnetcore-bench kestrel <minimal|raw> <h1 port> <h2c port>");
     Console.Error.WriteLine("       aspnetcore-bench alone <minimal|raw> <path> <seconds>");
-    Console.Error.WriteLine("       aspnetcore-bench httpasm <minimal|raw> <port> <inlined|decoupled> [threadpool|pumps|channel|semaphore|batch|ring|ringpool]");
+    Console.Error.WriteLine("       aspnetcore-bench httpasm <minimal|raw> <port> <inlined|decoupled> [ring|ringpool]");
     return 2;
 }
 string server = args[0], appKind = args[1];
@@ -57,22 +59,13 @@ else if (server == "httpasm")
         Console.Error.WriteLine("aspnetcore-bench httpasm: a port and a model (inlined, decoupled) needed");
         return 2;
     }
-    string handOff = args.Length > 4 ? args[4] : "threadpool";
+    string runner = args.Length > 4 ? args[4] : "ring";
     builder.WebHost.UseHttpAsm(o =>
     {
         o.Listen(IPAddress.Loopback, port);
         o.ExecutionModel = args[3] == "inlined" ? HttpAsmExecutionModel.Inlined : HttpAsmExecutionModel.SinglethreadDecoupled;
-        // The rival is internal to the server (InternalsVisibleTo): P0 measures them, then keeps one.
-        o.HandOff = handOff switch
-        {
-            "pumps" => HandOffKind.Pumps,
-            "channel" => HandOffKind.Channel,
-            "semaphore" => HandOffKind.Semaphore,
-            "batch" => HandOffKind.Batch,
-            "ring" => HandOffKind.Ring,
-            "ringpool" => HandOffKind.RingPool,
-            _ => HandOffKind.ThreadPool,
-        };
+        // SinglethreadDecoupled's two runners (the owner's pick of 2026-12-06): the taker, or the pool.
+        o.OffloadToThreadPool = runner == "ringpool";
     });
 }
 else

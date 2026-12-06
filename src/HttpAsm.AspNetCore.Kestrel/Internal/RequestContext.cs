@@ -12,21 +12,6 @@ using Microsoft.Extensions.Primitives;
 namespace HttpAsm.AspNetCore.Kestrel.Internal;
 
 /// <summary>
-/// What a hand-off rival carries to .NET's threads: one request, runnable from any thread.
-/// </summary>
-internal interface IRequestWork : IThreadPoolWorkItem
-{
-    /// <summary>
-    /// Runs the request to its end on the calling thread (and on the threads its awaits resume on).
-    /// </summary>
-    /// <returns>A task that completes once the answer was handed to the worker; it never faults.</returns>
-    Task RunAsync();
-
-    /// <summary>Answers the request with the refusal (503 or 429) without running the app, and releases it.</summary>
-    void Refuse();
-}
-
-/// <summary>
 /// One request on its way through the app: the features ASP.NET Core reads it and writes its answer
 /// through, over the worker's memory, and the work item that runs it. Pooled: the dispatcher rents
 /// one per request and takes it back once the answer is handed over.
@@ -43,7 +28,7 @@ internal interface IRequestWork : IThreadPoolWorkItem
 /// </remarks>
 internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHttpRequestFeature, IHttpResponseFeature,
     IHttpResponseBodyFeature, IHttpRequestBodyDetectionFeature, IHttpBodyControlFeature, IHttpRequestLifetimeFeature,
-    IEndpointFeature, IRouteValuesFeature, IHostContextContainer<TContext>, IRequestWork
+    IEndpointFeature, IRouteValuesFeature, IHostContextContainer<TContext>, IThreadPoolWorkItem
     where TContext : notnull
 {
     /// <summary>The fields the library writes itself (httpasm_exchange_respond adds Date, Content-Length or
@@ -125,9 +110,10 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
     /// <summary>
     /// Inlined: runs the app on the worker, inside the handler. A request that completes without
     /// awaiting is answered here; one that awaits is deferred (we are still in the handler, the only
-    /// place the library allows it) and finished from the thread its await resumes on. The Ring
-    /// rival runs requests the same way on its taker thread, where the library deferred the exchange
-    /// already (so nothing is deferred here: <see cref="InlineState.OnWorker"/> is false there).
+    /// place the library allows it) and finished from the thread its await resumes on.
+    /// SinglethreadDecoupled runs requests the same way on its worker's taker thread, where the
+    /// library deferred the exchange already (so nothing is deferred here: <see cref="InlineState.OnWorker"/>
+    /// is false there).
     /// </summary>
     /// <remarks>
     /// The app runs inside <see cref="ExecutionContext.Run"/> with the worker's own clean context, so
@@ -164,25 +150,9 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
         processing.ConfigureAwait(false).GetAwaiter().UnsafeOnCompleted(_finishLater);
     }
 
-    /// <summary>The thread pool's entry (the ThreadPool and Pumps rivals): runs the request.</summary>
+    /// <summary>The thread pool's entry (SinglethreadDecoupled with
+    /// <see cref="HttpAsmServerOptions.OffloadToThreadPool"/>): runs the request.</summary>
     void IThreadPoolWorkItem.Execute() => Start();
-
-    /// <summary>
-    /// The consumers' entry (the Channel and Semaphore rivals): runs the request and completes once
-    /// the answer was handed over.
-    /// </summary>
-    /// <returns>A task that never faults.</returns>
-    public Task RunAsync()
-    {
-        Task processing = StartApplication();
-        if (processing.IsCompleted)
-        {
-            Finish(processing);
-            return Task.CompletedTask;
-        }
-        // The await lives outside this class: C# allows no await in an unsafe context.
-        return AsyncFinish.WhenDone(processing, static (state, task) => ((RequestContext<TContext>)state).Finish(task), this);
-    }
 
     /// <summary>Resumes a request whose app task completed asynchronously (the cached continuation).</summary>
     private void FinishPending()
@@ -254,13 +224,6 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
         {
             _dispatcher.Logger.LogError(e, "Disposing hosting's context threw.");
         }
-        _dispatcher.Release(this);
-    }
-
-    /// <summary>Refuses this request (the hand-off was full): 503 or 429 with Retry-After, then released.</summary>
-    public void Refuse()
-    {
-        _dispatcher.RespondRefusal(_exchange);
         _dispatcher.Release(this);
     }
 
@@ -867,34 +830,6 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
 }
 
 /// <summary>
-/// The awaiting half of <see cref="RequestContext{TContext}.RunAsync"/>, in a class of its own because
-/// C# allows no <c>await</c> inside an unsafe type.
-/// </summary>
-internal static class AsyncFinish
-{
-    /// <summary>
-    /// Waits for the app's task, faulted or not, then calls <paramref name="finish"/> with it.
-    /// </summary>
-    /// <param name="processing">The app's task.</param>
-    /// <param name="finish">Ends the request (reads the task's fault itself).</param>
-    /// <param name="state">The request, passed to <paramref name="finish"/>.</param>
-    /// <returns>A task that completes once <paramref name="finish"/> returned; it never faults, since
-    /// finish catches everything.</returns>
-    public static async Task WhenDone(Task processing, Action<object, Task> finish, object state)
-    {
-        try
-        {
-            await processing.ConfigureAwait(false);
-        }
-        catch
-        {
-            // The request's end reads the fault from the task itself.
-        }
-        finish(state, processing);
-    }
-}
-
-/// <summary>
 /// Per-thread facts the inline models need: whether the calling thread is an assembly worker, and
 /// the clean execution context each inline request runs in.
 /// </summary>
@@ -923,7 +858,7 @@ internal static class InlineState
     }
 
     /// <summary>
-    /// Readies a ring's taker thread (P0's Ring rival) for inline requests: they run inside its clean
+    /// Readies a ring's taker thread (SinglethreadDecoupled) for its requests: they run inside its clean
     /// context, as on a worker, but it stays no worker (<see cref="OnWorker"/> false) - its exchanges
     /// were deferred by the library already, and nothing on it may call httpasm_exchange_defer.
     /// </summary>

@@ -1356,11 +1356,11 @@ ha_conn_process:
     call    ha_set_interest                 ; stop reading until the response comes
     jmp     .out
 .collect:
-    ; Batch or ring delivery (server.asm's header): the worker defers the exchange itself, as a
-    ; handler's httpasm_exchange_defer would, and the turn's end hands it over with the turn's
-    ; others. The connection counts the deferral before ha_collect, whose full list is delivered
-    ; at once: an answer given then (the batch handler's, a full ring's refusal) is only posted,
-    ; and taken by the turn's end, when the connection already waits for it.
+    ; Ring delivery (server.asm's header): the worker defers the exchange itself, as a handler's
+    ; httpasm_exchange_defer would, and the turn's end publishes it with the turn's others. The
+    ; connection counts the deferral before ha_collect, whose full list is published at once: an
+    ; answer given then (a full ring's refusal) is only posted, and taken by the turn's end, when
+    ; the connection already waits for it.
     mov     dword [r14 + exchange.state], X_DEFERRED
     or      dword [rbx + conn.flags], C_DEFERRED
     inc     dword [rbx + conn.deferred]

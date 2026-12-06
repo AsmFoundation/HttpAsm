@@ -8,9 +8,14 @@ namespace HttpAsm.AspNetCore.Kestrel;
 public enum HttpAsmExecutionModel
 {
     /// <summary>
-    /// The workers do the network side and never run app code: every request goes to .NET's
-    /// thread pool, as under Kestrel, and its answer is posted back to its worker. The safe
-    /// default: a handler that blocks costs a pool thread, exactly as it does on Kestrel.
+    /// The workers do the network side and never call .NET: each publishes its requests into its own
+    /// ring, and a single .NET thread per worker (its taker) runs each request until its first
+    /// <c>await</c> - the rest resumes on the thread pool - and its answer is posted back to the
+    /// worker. The default, and the cheapest decoupled way P0 measured (3.07x Kestrel's CPU on
+    /// HTTP/1.1, one core). Footgun: synchronous work before the first <c>await</c> holds that
+    /// worker's taker, so its requests wait in the ring and, once it is full, are refused; an app that
+    /// blocks sets <see cref="HttpAsmServerOptions.OffloadToThreadPool"/>, and every request then runs
+    /// on the thread pool as under Kestrel (2.57x).
     /// </summary>
     SinglethreadDecoupled = 0,
 
@@ -28,7 +33,7 @@ public enum HttpAsmExecutionModel
     /// a per-worker <see cref="SynchronizationContext"/>: the best locality, no lock on connection
     /// state. Footguns: a handler that blocks stalls every connection of its worker, and blocking on
     /// a task whose continuation was posted to the same worker (<c>.Result</c>, <c>.Wait()</c>)
-    /// deadlocks it. Not available yet: it needs the workers to run posted work (P0's native part).
+    /// deadlocks it. Not available yet: it needs the workers to run posted work (a library step to come).
     /// </summary>
     Singlethread = 2,
 }

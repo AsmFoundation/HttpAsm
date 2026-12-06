@@ -89,14 +89,14 @@ internal struct HttpAsmH1Limits
     public uint Reserved;
 }
 
-/// <summary>The server's settings (httpasm_server_options, 88 octets); a zero field takes its default.</summary>
+/// <summary>The server's settings (httpasm_server_options, 80 octets); a zero field takes its default.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal unsafe struct NativeServerOptions
 {
-    /// <summary>The handler, called on a worker for each complete request. Exactly one of this,
-    /// <see cref="BatchHandler"/> and <see cref="RingSlots"/> is set, or create says -EINVAL.</summary>
+    /// <summary>The handler, called on a worker for each complete request (Inlined). Exactly one of
+    /// this and <see cref="RingSlots"/> is set, or create says -EINVAL.</summary>
     public delegate* unmanaged[Cdecl]<void*, nint, void> Handler;
-    /// <summary>Passed to the handler (or the batch handler): a <see cref="GCHandle"/> to the server's dispatcher.</summary>
+    /// <summary>Passed to the handler: a <see cref="GCHandle"/> to the server's dispatcher.</summary>
     public void* Context;
     /// <summary>Request bodies past this get 413; default 1 MiB.</summary>
     public ulong MaxBody;
@@ -119,17 +119,11 @@ internal unsafe struct NativeServerOptions
     /// <summary>HTTPS: a TLS 1.3 server configuration, or null for cleartext.</summary>
     public void* Tls;
     /// <summary>
-    /// (P0's batch rival) Called on a worker once per turn of its loop with the turn's requests, every
-    /// one deferred by the worker already: hand them on and return (the worker's connections wait
-    /// meanwhile). The array lives during the call only; each exchange until it is answered.
-    /// </summary>
-    public delegate* unmanaged[Cdecl]<void*, nint*, uint, void> BatchHandler;
-    /// <summary>
-    /// (P0's ring rivals) A power of two from 16 to 65536: each worker publishes its turn's deferred
+    /// SinglethreadDecoupled: a power of two from 16 to 65536 - each worker publishes its turn's deferred
     /// requests into a ring of this many slots, taken by one thread per worker with <see cref="Native.RingTake"/>.
     /// </summary>
     public uint RingSlots;
-    /// <summary>A full ring's answer: 0 for 503, or 400-599.</summary>
+    /// <summary>A full ring's HTTP/1.1 answer: 0 for 503, or 400-599 (HTTP/2 gets REFUSED_STREAM).</summary>
     public ushort RefusalStatus;
     /// <summary>The full ring's answer's Retry-After in seconds; 0 sends none.</summary>
     public ushort RefusalRetryAfter;
@@ -216,7 +210,7 @@ internal static unsafe partial class Native
     internal static partial uint ServerWorkers(nint server);
 
     /// <summary>
-    /// (P0's ring rivals) Takes up to <paramref name="max"/> deferred exchanges from a worker's ring,
+    /// SinglethreadDecoupled: takes up to <paramref name="max"/> deferred exchanges from a worker's ring,
     /// waiting while it is empty. One thread per ring. Footgun: it blocks in the kernel, so it is a
     /// normal P/Invoke (never [SuppressGCTransition]): a GC must not wait for it.
     /// </summary>

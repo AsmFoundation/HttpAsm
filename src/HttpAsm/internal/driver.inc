@@ -137,11 +137,10 @@ struc server
     .pad:               resd 1  ; keeps .limits 8-octet aligned (copied as two qwords)
     .limits:            resb httpasm_h1_limits_size
     .tls:               resq 1  ; HTTPS: the options' TLS server configuration, or 0 (tls.asm)
-    ; How complete requests reach the caller (the ASP.NET Core server's P0, docs/DESIGN.md
-    ; section 7): one handler call each (HA_DELIVER_HANDLER), or, deferred by the worker itself,
-    ; the turn's requests at once - one batch_handler call (HA_DELIVER_BATCH) or published into the
-    ; worker's ring for httpasm_ring_take (HA_DELIVER_RING).
-    .batch_handler:     resq 1
+    ; How complete requests reach the caller: one handler call each (HA_DELIVER_HANDLER), or,
+    ; deferred by the worker itself, the turn's requests published together into the worker's
+    ; ring for httpasm_ring_take (HA_DELIVER_RING; the ASP.NET Core server's SinglethreadDecoupled,
+    ; docs/DESIGN.md section 7).
     .delivery:          resd 1  ; HA_DELIVER_*
     .ring_slots:        resd 1  ; a power of two: each worker's ring (HA_DELIVER_RING)
     .refusal_status:    resd 1  ; a full ring's answer: 503 (the default) or the options' 400-599
@@ -149,9 +148,8 @@ struc server
 endstruc
 
 HA_DELIVER_HANDLER  equ 0       ; options.handler, once per request (M1's contract)
-HA_DELIVER_BATCH    equ 1       ; options.batch_handler, once per turn with its requests
-HA_DELIVER_RING     equ 2       ; each worker's ring (options.ring_slots), taken by httpasm_ring_take
-HA_BATCH_MAX        equ 64      ; requests a turn's list holds; a full list is delivered at once
+HA_DELIVER_RING     equ 1       ; each worker's ring (options.ring_slots), taken by httpasm_ring_take
+HA_BATCH_MAX        equ 64      ; requests a turn's list holds; a full list is published at once
 
 ; -----------------------------------------------------------------------------
 ; A worker's ring (HA_DELIVER_RING): its worker publishes deferred exchanges, one thread takes
@@ -328,8 +326,8 @@ struc worker
     .sleeping:          resq 1  ; 1 (low dword) while the worker waits or is about to: a thread that
                                 ; posts a completion rings the eventfd only then (ha_notify_worker);
                                 ; a busy worker takes its queue at the end of every turn instead
-    .batch:             resq 1  ; HA_DELIVER_BATCH and _RING: the turn's deferred exchanges
-                                ; (HA_BATCH_MAX pointers), delivered at the turn's end
+    .batch:             resq 1  ; HA_DELIVER_RING: the turn's deferred exchanges (HA_BATCH_MAX
+                                ; pointers), published into the ring at the turn's end
     .batch_count:       resq 1  ; how many (low dword)
     .ring:              resq 1  ; HA_DELIVER_RING: this worker's ring (struc ring), else 0
     .lru_head:          resq 1  ; the connection whose deadline comes first
@@ -596,8 +594,8 @@ extern ha_conn_respond      ; (rdi = conn, esi = status, rdx = fields, ecx = cou
 extern ha_lru_touch         ; (rdi = conn): the deadline moves to now + idle, to the list's tail
 extern ha_conn_expire       ; (rdi = conn) -> eax 1 kept (a new window), 0 to close: its deadline passed
 extern ha_set_interest      ; (rdi = conn): the events waited for follow the connection's flags
-extern ha_collect           ; (rdi = worker, rsi = exchange, deferred): batch or ring delivery - it joins
-                            ;   the turn's list (server.asm), delivered at once when the list is full
+extern ha_collect           ; (rdi = worker, rsi = exchange, deferred): ring delivery - it joins the
+                            ;   turn's list (server.asm), published at once when the list is full
 extern ha_interest_mask     ; (rdi = conn) -> esi: those events (EPOLL* = POLL*); clobbers ecx
 extern ha_uring_open        ; (rdi = worker) -> eax 0 or -errno: the worker's ring (uring.asm)
 extern ha_uring_close       ; (rdi = worker): unmaps and closes the ring; .uring becomes 0

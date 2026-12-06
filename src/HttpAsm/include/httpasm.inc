@@ -28,8 +28,7 @@ struc httpasm_server_options
     .min_data_rate:     resd 1  ; octets a second a transfer keeps to outlive idle_timeout_ms; default 240
     .reserved:          resd 1
     .tls:               resq 1  ; HTTPS (M2 step 5): const httpasm_tls13_server_config *, or 0 for cleartext
-    ; How requests reach the caller (httpasm.h): exactly one of .handler, .batch_handler and .ring_slots.
-    .batch_handler:     resq 1  ; void (*)(void *context, httpasm_exchange *const *exchanges, uint32_t count)
+    ; How requests reach the caller (httpasm.h): exactly one of .handler and .ring_slots.
     .ring_slots:        resd 1  ; a power of two, 16 to 65536: each worker's ring (httpasm_ring_take)
     .refusal_status:    resw 1  ; a full ring's HTTP/1.1 answer: 0 = 503, or 400-599 (HTTP/2: REFUSED_STREAM)
     .refusal_retry_after: resw 1 ; its Retry-After in seconds; 0: none

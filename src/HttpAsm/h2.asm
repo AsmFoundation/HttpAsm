@@ -2524,8 +2524,8 @@ h2_body_ended:
 
 ; -----------------------------------------------------------------------------
 ; h2_dispatch: a whole request goes to the handler, as an exchange with the stream's request,
-; body and trailers (under batch or ring delivery it is deferred at once and joins the turn's
-; list instead: ha_collect). A deferral counts on the connection (it stays allocated while any
+; body and trailers (under ring delivery it is deferred at once and joins the turn's list
+; instead: ha_collect). A deferral counts on the connection (it stays allocated while any
 ; is outstanding); a handler that returns without an answer gets 500 for its stream only.
 ;   In: rbx = conn, r12 = h2, rdi = stream. Clobbers every caller-saved register.
 ; -----------------------------------------------------------------------------
@@ -2592,10 +2592,10 @@ h2_dispatch:
     inc     dword [rbx + conn.deferred]
     jmp     .out
 .collect:
-    ; Batch or ring delivery (server.asm's header): deferred by the worker itself, as a
-    ; handler's httpasm_exchange_defer would, and handed over at the turn's end with the turn's
-    ; others. The stream and the connection count the deferral first: ha_collect delivers a
-    ; full list at once, and an answer given then is only posted, for the turn's end to take.
+    ; Ring delivery (server.asm's header): deferred by the worker itself, as a handler's
+    ; httpasm_exchange_defer would, and published at the turn's end with the turn's others. The
+    ; stream and the connection count the deferral first: ha_collect publishes a full list at
+    ; once, and an answer given then is only posted, for the turn's end to take.
     mov     dword [r14 + exchange.state], X_DEFERRED
     or      dword [r13 + h2stream.flags], HSF_DISPATCHED | HSF_DEFERRED
     inc     dword [rbx + conn.deferred]

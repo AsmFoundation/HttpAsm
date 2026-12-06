@@ -845,12 +845,12 @@ internal static class ServerIo
     public const uint Mixed = 3;
 }
 
-/// <summary>httpasm_server_options (httpasm.h): 88 octets; zero fields take their defaults.</summary>
+/// <summary>httpasm_server_options (httpasm.h): 80 octets; zero fields take their defaults.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal struct ServerOptions
 {
-    /// <summary>void (*)(void *context, httpasm_exchange *exchange): one of <see cref="Handler"/>,
-    /// <see cref="BatchHandler"/> and <see cref="RingSlots"/>, exactly.</summary>
+    /// <summary>void (*)(void *context, httpasm_exchange *exchange): one of <see cref="Handler"/> and
+    /// <see cref="RingSlots"/>, exactly.</summary>
     public nint Handler;
 
     /// <summary>Passed to the handler.</summary>
@@ -887,17 +887,13 @@ internal struct ServerOptions
     /// under it (initialized, outliving the server); 0 for cleartext.</summary>
     public nint Tls;
 
-    /// <summary>(The ASP.NET Core server's P0 rivals) void (*)(void *context, httpasm_exchange *const
-    /// *exchanges, uint32_t count): each worker turn's requests at once, every one already deferred
-    /// (answer each with httpasm_exchange_respond, from any thread).</summary>
-    public nint BatchHandler;
-
-    /// <summary>(P0) A power of two from 16 to 65536: each worker publishes its turn's deferred
-    /// requests into a ring of this many slots, taken with httpasm_ring_take by one thread per
-    /// worker.</summary>
+    /// <summary>Ring delivery: a power of two from 16 to 65536 - each worker publishes its turn's
+    /// deferred requests into a ring of this many slots, taken with httpasm_ring_take by one thread
+    /// per worker.</summary>
     public uint RingSlots;
 
-    /// <summary>A full ring's answer: 0 for 503, or 400-599 (429 for Too Many Requests).</summary>
+    /// <summary>A full ring's HTTP/1.1 answer: 0 for 503, or 400-599 (429 for Too Many Requests);
+    /// HTTP/2 gets REFUSED_STREAM whatever it says.</summary>
     public ushort RefusalStatus;
 
     /// <summary>The full ring's answer's Retry-After, in seconds; 0 sends none.</summary>

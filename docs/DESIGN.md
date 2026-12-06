@@ -15,8 +15,10 @@ its proof - the registry gate, RFC 8448's traces, BoGo, tlsfuzzer, interop, the 
 campaign, the benchmarks against OpenSSL, nginx and h2o) and M3 (TLS 1.2 and certificates;
 section 7). M4 (QUIC, HTTP/3, QPACK and server push) is in progress since 2026-12-05, to full
 completion and then a pause, as M3 ran (section 7, M4). The ASP.NET Core server that
-replaces Kestrel (`HttpAsm.AspNetCore.Kestrel`, M5's server) is designed, not built (section 7,
-"M5's server, pulled forward"). Working on Linux x64:
+replaces Kestrel (`HttpAsm.AspNetCore.Kestrel`, M5's server) has its P0 done (section 7, "M5's
+server, pulled forward"): built for whole bodies, measured on one core (Inlined and
+SinglethreadDecoupled's rings 2.7-3.2x cheaper than Kestrel on HTTP/1.1), the owner's pick kept.
+Working on Linux x64:
 - the server: HTTP/1.1 and HTTP/2 (h2c with prior knowledge, h2spec 146/146) on one port,
   per-core workers on epoll (io_uring on request; epoll measured as cheap or cheaper),
   handlers that answer at once or later from any thread;
@@ -65,6 +67,7 @@ The owner's decisions, from the brainstorm of 2026-11-21 to 2026-11-23:
 | 2026-12-05 | **An ASP.NET Core server that replaces Kestrel entirely, mimicking it** (`src/HttpAsm.AspNetCore.Kestrel`; designed in a brainstorm, section 7, "M5's server, pulled forward"), with **three execution models:** **Singlethread** (the handler and every `await` on the asm worker that read the request), **SinglethreadDecoupled** (the workers do the network side, .NET's thread pool runs the app) and **Inlined** (inline on the worker until the first `await`, then the thread pool, as under Kestrel). |
 | 2026-12-05 | **Refusing load, in assembly before .NET sees the request:** a count of requests in flight; past it, HTTP/1.1 is answered 503 (the default) or 429 with Retry-After, and an HTTP/2 stream is reset with REFUSED_STREAM. A **route registry** in the workers gives each route its model, limit and **priority lane**, answers fixed routes without .NET, and hands .NET its endpoint already matched. |
 | 2026-12-05 | **SinglethreadDecoupled's hand-off is decided by measurement:** ConcurrentQueue pumps, the thread pool directly, native rings, a bounded `Channel<T>`, and a SemaphoreSlim coupled with an `Interlocked` count and a ConcurrentQueue "with large prefill", delivered per request or in batches per loop turn, built behind one interface and kept by paired rounds against Kestrel. |
+| 2026-12-06 | **SinglethreadDecoupled runs on the native rings** (P0's measurements, section 7): each worker publishes its turn's requests into its own ring and never calls .NET, and **its taker thread runs each request until its first `await` by default**, the thread pool (Kestrel's semantics) when the app asks for it (`OffloadToThreadPool`, per route once the route registry comes); **Inlined stays beside it**. The per-request .NET hand-offs and batch delivery are deleted. Overload is refused with `httpasm_exchange_refuse`: HTTP/1.1 503 or 429 with Retry-After, HTTP/2 REFUSED_STREAM. |
 | 2026-12-05 | **Kestrel's settings, mirrored:** HttpAsm's own options class, not sealed, with Kestrel's names and defaults, reading the same "Kestrel" configuration keys and honouring the public settings made through `ConfigureKestrel`; no Kestrel internal member is read. **Where HttpAsm cannot serve** (another OS or CPU, connection middleware, named pipes...), the start fails everywhere with an error naming the fix. |
 | 2026-12-05 | **M4 next, the way M3 was done** (the owner: "Given how we did M3, lets continue to M4"): to full completion, every requirement tested from every angle, then a pause. |
 | 2026-12-05 | **M4's QUIC extensions:** QUIC version 2 (RFC 9369) with compatible version negotiation (RFC 9368), greasing the QUIC bit (RFC 9287), unreliable datagrams (RFC 9221). Not in M4: multipath (RFC 10069, November 2026) and HTTP/3's extensions (priorities RFC 9218, ORIGIN RFC 9412, WebSocket over HTTP/3 RFC 9220, HTTP datagrams RFC 9297), which stay with M6's question. |
@@ -6543,7 +6546,8 @@ Other platforms (Windows, macOS, ARM64), Python's ASGI and the benchmarking suit
 the protocols are complete.
 
 **M5's server, pulled forward: `HttpAsm.AspNetCore.Kestrel`** (designed 2026-12-05 in a brainstorm
-with the owner, three rounds of picks; nothing built). An ASP.NET Core `IServer` that replaces
+with the owner, three rounds of picks; P0 built and measured the same night, and the owner kept its
+winner on 2026-12-06 - below). An ASP.NET Core `IServer` that replaces
 Kestrel entirely, mimicking it: an ASP.NET Core app, its settings and its appsettings.json, served
 by HttpAsm's workers. The project is `src/HttpAsm.AspNetCore.Kestrel`. The alias package the owner
 asked for, `Microsoft.AspNetCore.Server.Kestrel.HttpAsm` (a project with no code that depends on
@@ -6558,7 +6562,9 @@ ID prefix reservation"). The owner left its name open.
      blocking on a task whose continuation was posted to the same worker (`.Result`) deadlocks.
    - **SinglethreadDecoupled:** the workers do the network side (TLS, parsing, framing, refusals) and
      never run app code; .NET's thread pool runs the app, as under Kestrel, and each answer is posted
-     back to its worker.
+     back to its worker. P0 changed how (2026-12-06, below): each worker's ring, and a single .NET
+     thread per worker - its taker - running each request until its first `await`; the thread pool
+     on request (`OffloadToThreadPool`).
    - **Inlined:** inline on the worker with no `SynchronizationContext`. A request that never awaits
      is answered there with no thread switch; after an `await` the rest runs on the thread pool, as
      under Kestrel, and the answer is posted back. Kestrel's nearest is its socket transport's
@@ -6684,6 +6690,16 @@ the same app):
   HTTP/2 stream with REFUSED_STREAM (RFC 9113 8.7: the client may retry it). The caller vouches that
   nothing acted on the request; the server refuses before the app runs, and a full ring before .NET
   sees the request.
+- **The owner's pick** (2026-12-06, from these numbers): **both rings, the taker by default** -
+  SinglethreadDecoupled runs on the rings, its worker's taker running each request until its first
+  `await` (the cheapest decoupled way on HTTP/1.1, `/json` and h2), and `OffloadToThreadPool` hands
+  every request to the thread pool instead (Kestrel's semantics, for apps that block before their
+  first `await`: a blocked request then holds a pool thread, not its worker's taker; per route once
+  the route registry comes in P1) - **and Inlined beside it**, the cheapest on h2 and pipelining.
+  Deleted: the four per-request .NET hand-offs and batch delivery, with the library's
+  `batch_handler` (the options are 80 octets). Their code is commit 81a416b3, the one the reports
+  measured. Open from the numbers: pipelined HTTP/1.1 under SinglethreadDecoupled (0.41x Kestrel)
+  waits for parse-ahead - several requests of one connection in flight at once, answered in order.
 
 HttpAsm keeps refusing bare LF line endings for now (RFC 9112 2.2 allows either; Kestrel 11 accepts
 and counts them), to revisit in P4. Open: the alias package's name; the .NET target frameworks;

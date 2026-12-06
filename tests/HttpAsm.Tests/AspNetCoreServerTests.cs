@@ -14,7 +14,7 @@ namespace HttpAsm.Tests;
 /// <summary>
 /// HttpAsm.AspNetCore.Kestrel end to end (docs/DESIGN.md, section 7, "M5's server, pulled
 /// forward"): real ASP.NET Core apps served by libhttpasm.so's workers in this process, through each
-/// execution model and each of SinglethreadDecoupled's hand-off rivals, checked with HttpClient and
+/// execution model (Inlined; SinglethreadDecoupled on its taker or the pool), checked with HttpClient and
 /// with <see cref="RawConnection"/> where a client library would rewrite what is sent.
 /// </summary>
 /// <remarks>
@@ -26,9 +26,10 @@ namespace HttpAsm.Tests;
 [Collection(nameof(SerialCollection))]
 public sealed class AspNetCoreServerTests
 {
-    /// <summary>Every way P0 runs an app: Inlined, and SinglethreadDecoupled with each rival - the .NET
-    /// hand-offs behind the per-request handler, and the native ones (batch, ring, ringpool).</summary>
-    public static TheoryData<string> Models => new() { "inlined", "threadpool", "pumps", "channel", "semaphore", "batch", "ring", "ringpool" };
+    /// <summary>Every way the server runs an app: Inlined on the workers, and SinglethreadDecoupled with
+    /// its worker's taker running the request ("ring") or the thread pool ("ringpool":
+    /// OffloadToThreadPool) - the owner's pick of 2026-12-06 after P0's measurements.</summary>
+    public static TheoryData<string> Models => new() { "inlined", "ring", "ringpool" };
 
     /// <summary>The running test's cancellation, passed to every call that takes one (xUnit1051).</summary>
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
@@ -37,7 +38,7 @@ public sealed class AspNetCoreServerTests
     /// A minimal-API GET over HTTP/1.1: 200, the body, the framework's text/plain, a length, the
     /// library's Date and the server's Server field - the same answer in every model.
     /// </summary>
-    /// <param name="model">The model (or hand-off rival).</param>
+    /// <param name="model">The model: "inlined", "ring" (the taker runs it) or "ringpool" (the thread pool does).</param>
     /// <returns>The test.</returns>
     [Theory]
     [MemberData(nameof(Models))]
@@ -55,7 +56,7 @@ public sealed class AspNetCoreServerTests
     }
 
     /// <summary>The same app over h2c (HTTP/2 with prior knowledge), which the server speaks on the same port.</summary>
-    /// <param name="model">The model (or hand-off rival).</param>
+    /// <param name="model">The model: "inlined", "ring" (the taker runs it) or "ringpool" (the thread pool does).</param>
     /// <returns>The test.</returns>
     [Theory]
     [MemberData(nameof(Models))]
@@ -71,9 +72,9 @@ public sealed class AspNetCoreServerTests
 
     /// <summary>
     /// An endpoint that really awaits: Inlined defers the exchange in the handler and answers from the
-    /// thread the await resumes on; the decoupled rivals answer from theirs.
+    /// thread the await resumes on, and SinglethreadDecoupled answers from it too.
     /// </summary>
-    /// <param name="model">The model (or hand-off rival).</param>
+    /// <param name="model">The model: "inlined", "ring" (the taker runs it) or "ringpool" (the thread pool does).</param>
     /// <returns>The test.</returns>
     [Theory]
     [MemberData(nameof(Models))]
@@ -89,7 +90,7 @@ public sealed class AspNetCoreServerTests
     }
 
     /// <summary>A request body reaches the app whole (100 KiB, read before the app runs) and is echoed back.</summary>
-    /// <param name="model">The model (or hand-off rival).</param>
+    /// <param name="model">The model: "inlined", "ring" (the taker runs it) or "ringpool" (the thread pool does).</param>
     /// <returns>The test.</returns>
     [Theory]
     [MemberData(nameof(Models))]
@@ -116,7 +117,7 @@ public sealed class AspNetCoreServerTests
     {
         Platform.RequireLinuxX64();
         int calls = 0;
-        await using var host = await AppHost.StartAsync("threadpool", app => app.MapPost("/", () => Interlocked.Increment(ref calls)),
+        await using var host = await AppHost.StartAsync("ringpool", app => app.MapPost("/", () => Interlocked.Increment(ref calls)),
             options => options.MaxRequestBodySize = 1000);
         using HttpResponseMessage response = await host.Client.PostAsync("/", new ByteArrayContent(new byte[2000]), Ct);
         Assert.Equal(HttpStatusCode.RequestEntityTooLarge, response.StatusCode);
@@ -173,7 +174,7 @@ public sealed class AspNetCoreServerTests
     }
 
     /// <summary>An app that throws before its answer starts gets a 500 with nothing else, in every model.</summary>
-    /// <param name="model">The model (or hand-off rival).</param>
+    /// <param name="model">The model: "inlined", "ring" (the taker runs it) or "ringpool" (the thread pool does).</param>
     /// <returns>The test.</returns>
     [Theory]
     [MemberData(nameof(Models))]
@@ -199,7 +200,7 @@ public sealed class AspNetCoreServerTests
     {
         Platform.RequireLinuxX64();
         var completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        await using var host = await AppHost.StartAsync("threadpool", app => app.Run(context =>
+        await using var host = await AppHost.StartAsync("ringpool", app => app.Run(context =>
         {
             context.Response.OnStarting(() =>
             {
@@ -220,16 +221,15 @@ public sealed class AspNetCoreServerTests
 
     /// <summary>
     /// Past MaxRequestsInFlight the request is refused before the app sees it, with the configured status
-    /// and Retry-After; once the request in flight is answered, the next one is served again. Through
-    /// the per-request handler, and through the native rivals, whose requests come deferred already.
+    /// and Retry-After; once the request in flight is answered, the next one is served again. Inside the
+    /// library's handler (Inlined), and on a ring's taker, whose requests come deferred already.
     /// </summary>
-    /// <param name="model">The hand-off rival.</param>
+    /// <param name="model">The model: "inlined", "ring" or "ringpool".</param>
     /// <param name="status">The refusal's status: 503 (the default) or 429.</param>
     /// <returns>The test.</returns>
     [Theory]
-    [InlineData("threadpool", 503)]
-    [InlineData("threadpool", 429)]
-    [InlineData("batch", 429)]
+    [InlineData("inlined", 503)]
+    [InlineData("inlined", 429)]
     [InlineData("ring", 503)]
     [InlineData("ringpool", 429)]
     public async Task RefusesPastTheAdmissionLimit(string model, int status)
@@ -263,13 +263,13 @@ public sealed class AspNetCoreServerTests
     /// Over HTTP/2 the admission refuses with a REFUSED_STREAM reset (RFC 9113 8.7: unprocessed, so the
     /// client may retry), not a status (the owner's pick): with one request held in flight at a limit of
     /// one, the next stream is reset; once the first is answered, a new stream is served. Inside the
-    /// handler (Inlined), behind it (ThreadPool) and on a ring's taker (Ring).
+    /// handler (Inlined) and on a ring's taker, which runs the request or hands it to the pool.
     /// </summary>
-    /// <param name="model">The model or rival.</param>
+    /// <param name="model">The model: "inlined", "ring" or "ringpool".</param>
     /// <returns>The test.</returns>
     [Theory]
     [InlineData("inlined")]
-    [InlineData("threadpool")]
+    [InlineData("ringpool")]
     [InlineData("ring")]
     public async Task RefusesHttp2StreamsPastTheAdmissionLimit(string model)
     {
@@ -301,7 +301,7 @@ public sealed class AspNetCoreServerTests
     }
 
     /// <summary>
-    /// The Ring rival's full ring is refused by the worker itself, before .NET sees the request: a
+    /// SinglethreadDecoupled's full ring is refused by the worker itself, before .NET sees the request: a
     /// request that blocks holds the one taker and the ring's 16 slots fill behind it; then an HTTP/2
     /// stream is reset with REFUSED_STREAM (the client may retry it), and an HTTP/1.1 request gets the
     /// admission's 429 with Retry-After 30. Once released, every request the ring held is served.
@@ -436,7 +436,7 @@ public sealed class AspNetCoreServerTests
         /// <summary>
         /// Builds and starts an app on HttpAsm's server.
         /// </summary>
-        /// <param name="model">"inlined", or a hand-off rival's name for SinglethreadDecoupled.</param>
+        /// <param name="model">"inlined"; else SinglethreadDecoupled, "ringpool" with OffloadToThreadPool.</param>
         /// <param name="map">Adds the app's endpoints or middleware.</param>
         /// <param name="configure">Further server settings, or null.</param>
         /// <returns>The started app.</returns>
@@ -450,16 +450,7 @@ public sealed class AspNetCoreServerTests
                 options.Listen(IPAddress.Loopback, 0);
                 options.Workers = 2;
                 options.ExecutionModel = model == "inlined" ? HttpAsmExecutionModel.Inlined : HttpAsmExecutionModel.SinglethreadDecoupled;
-                options.HandOff = model switch
-                {
-                    "pumps" => HandOffKind.Pumps,
-                    "channel" => HandOffKind.Channel,
-                    "semaphore" => HandOffKind.Semaphore,
-                    "batch" => HandOffKind.Batch,
-                    "ring" => HandOffKind.Ring,
-                    "ringpool" => HandOffKind.RingPool,
-                    _ => HandOffKind.ThreadPool,
-                };
+                options.OffloadToThreadPool = model == "ringpool";
                 configure?.Invoke(options);
             });
             WebApplication app = builder.Build();

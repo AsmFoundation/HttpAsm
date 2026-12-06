@@ -7,16 +7,15 @@ using Microsoft.Extensions.ObjectPool;
 namespace HttpAsm.AspNetCore.Kestrel.Internal;
 
 /// <summary>
-/// How libhttpasm.so hands complete requests over (httpasm_server_options): the P0 rivals that change
-/// the library's side, not only .NET's (docs/DESIGN.md, section 7).
+/// How libhttpasm.so hands complete requests over (httpasm_server_options), by execution model
+/// (docs/DESIGN.md, section 7: P0 measured the ways, and these are the ones kept).
 /// </summary>
 internal enum NativeDelivery
 {
-    /// <summary>One handler call per request, on its worker (the library's default contract).</summary>
+    /// <summary>One handler call per request, on its worker: Inlined runs the app there.</summary>
     Handler,
-    /// <summary>One batch_handler call per worker turn, every request already deferred.</summary>
-    Batch,
-    /// <summary>Each worker's ring, taken by one .NET thread per worker; the worker never calls .NET.</summary>
+    /// <summary>Each worker's ring, taken by one .NET thread per worker; the worker never calls .NET:
+    /// SinglethreadDecoupled.</summary>
     Ring,
 }
 
@@ -27,24 +26,16 @@ internal enum NativeDelivery
 internal abstract unsafe class Dispatcher
 {
     /// <summary>
-    /// Takes one request from the worker that read it. Runs on the worker, inside the library's
-    /// handler: this is the only place an exchange can be deferred.
+    /// Inlined: takes one request from the worker that read it and runs it there. Runs on the worker,
+    /// inside the library's handler: this is the only place an exchange can be deferred.
     /// </summary>
     /// <param name="exchange">The exchange the handler was given.</param>
     public abstract void OnRequest(nint exchange);
 
-    /// <summary>
-    /// Takes a worker's turn of requests (batch delivery), each deferred by the worker already. Runs on
-    /// the worker, whose connections wait until it returns: only hands the requests on.
-    /// </summary>
-    /// <param name="exchanges">The turn's exchanges; the array lives during the call only.</param>
-    /// <param name="count">How many.</param>
-    public abstract void OnBatch(nint* exchanges, uint count);
-
     /// <summary>Requests received and not yet answered (counted always: the server waits on it before freeing).</summary>
     public abstract int InFlight { get; }
 
-    /// <summary>How the library must hand requests to this dispatcher, from the options' rival.</summary>
+    /// <summary>How the library must hand requests to this dispatcher, from the execution model.</summary>
     public abstract NativeDelivery Delivery { get; }
 
     /// <summary>The status a refusal carries: the admission option's, 503 unless it is 400-599.</summary>
@@ -71,8 +62,9 @@ internal abstract unsafe class Dispatcher
 }
 
 /// <summary>
-/// The server's dispatcher for one app: the admission count, the pool of request contexts, the
-/// execution model, and for SinglethreadDecoupled the hand-off that carries requests to .NET's threads.
+/// The server's dispatcher for one app: the admission count, the pool of request contexts, and the
+/// execution model - Inlined on the workers, or SinglethreadDecoupled's takers, one per worker's ring,
+/// which run each request themselves or queue it to the thread pool (OffloadToThreadPool).
 /// </summary>
 /// <typeparam name="TContext">Hosting's per-request context type.</typeparam>
 internal sealed unsafe class Dispatcher<TContext> : Dispatcher where TContext : notnull
@@ -85,16 +77,14 @@ internal sealed unsafe class Dispatcher<TContext> : Dispatcher where TContext : 
     internal readonly ILogger Logger;
     /// <summary>The request contexts, rented per request and returned once answered.</summary>
     private readonly DefaultObjectPool<RequestContext<TContext>> _pool;
-    /// <summary>SinglethreadDecoupled's .NET hand-off behind the per-request handler; null for the inline
-    /// models and for the native rivals (batch and ring delivery hand requests over themselves).</summary>
-    private readonly HandOff? _handOff;
     /// <summary>The admission limit, or int.MaxValue for none.</summary>
     private readonly int _limit;
     /// <summary>Requests received and not yet answered.</summary>
     private int _inFlight;
-    /// <summary>How the library hands requests over (the native rivals; Handler for the rest).</summary>
+    /// <summary>How the library hands requests over: Handler for Inlined, Ring for SinglethreadDecoupled.</summary>
     private readonly NativeDelivery _delivery;
-    /// <summary>Ring delivery: whether a taker runs each request itself (Ring) or queues it to the pool (RingPool).</summary>
+    /// <summary>Ring delivery: whether a taker runs each request itself (the default) or queues it to the
+    /// thread pool (<see cref="HttpAsmServerOptions.OffloadToThreadPool"/>).</summary>
     private readonly bool _takerRuns;
     /// <summary>Ring delivery: the taker threads, one per worker (empty otherwise).</summary>
     private Thread[] _takers = Array.Empty<Thread>();
@@ -120,21 +110,10 @@ internal sealed unsafe class Dispatcher<TContext> : Dispatcher where TContext : 
         _limit = options.Admission.MaxRequestsInFlight ?? int.MaxValue;
         if (options.ExecutionModel == HttpAsmExecutionModel.SinglethreadDecoupled)
         {
-            // The native rivals change what the library does; the others are .NET hand-offs behind
-            // the per-request handler.
-            switch (options.HandOff)
-            {
-                case HandOffKind.Batch:
-                    _delivery = NativeDelivery.Batch;
-                    break;
-                case HandOffKind.Ring or HandOffKind.RingPool:
-                    _delivery = NativeDelivery.Ring;
-                    _takerRuns = options.HandOff == HandOffKind.Ring;
-                    break;
-                default:
-                    _handOff = HandOff.Create(options);
-                    break;
-            }
+            // The rings (P0's measured winner): the worker never calls .NET, and the taker runs each
+            // request unless the app asked for Kestrel's thread pool.
+            _delivery = NativeDelivery.Ring;
+            _takerRuns = !options.OffloadToThreadPool;
         }
     }
 
@@ -151,24 +130,6 @@ internal sealed unsafe class Dispatcher<TContext> : Dispatcher where TContext : 
     public override ushort RefusalRetryAfterSeconds => Options.Admission.RetryAfter is TimeSpan after
         ? (ushort)Math.Clamp(Math.Ceiling(after.TotalSeconds), 0, ushort.MaxValue)
         : (ushort)0;
-
-    /// <inheritdoc/>
-    public override void OnBatch(nint* exchanges, uint count)
-    {
-        for (uint i = 0; i < count; i++)
-        {
-            nint exchange = exchanges[i];
-            try
-            {
-                Admit(exchange, runHere: false);
-            }
-            catch
-            {
-                // Never into the worker's assembly: this request gets a 500, the turn's others go on.
-                Native.ExchangeRespond(exchange, 500, null, 0, null, 0);
-            }
-        }
-    }
 
     /// <inheritdoc/>
     public override void StartTakers(nint server)
@@ -211,7 +172,7 @@ internal sealed unsafe class Dispatcher<TContext> : Dispatcher where TContext : 
     /// <param name="worker">The worker whose ring this thread takes from.</param>
     private void Take(nint server, uint worker)
     {
-        // Requests run inline here (Ring) inside the thread's clean context, as on a worker.
+        // Requests run here (unless offloaded) inside the thread's clean context, as on a worker.
         InlineState.EnterTaker();
         nint* taken = stackalloc nint[TakeMax];
         while (true)
@@ -236,12 +197,12 @@ internal sealed unsafe class Dispatcher<TContext> : Dispatcher where TContext : 
     }
 
     /// <summary>
-    /// A request the library deferred itself (batch or ring delivery): counted in, or refused when
-    /// over the admission limit; else bound to a pooled context and run here or queued to the pool.
+    /// A request the library deferred itself (ring delivery): counted in, or refused when over the
+    /// admission limit; else bound to a pooled context and run here or queued to the pool.
     /// </summary>
     /// <param name="exchange">The exchange, deferred: its answer is posted from whichever thread gives it.</param>
-    /// <param name="runHere">Whether to run the app on this thread until its first await (a ring's taker,
-    /// Ring); false queues it to the thread pool.</param>
+    /// <param name="runHere">Whether to run the app on this thread (the ring's taker) until its first
+    /// await; false queues it to the thread pool (<see cref="HttpAsmServerOptions.OffloadToThreadPool"/>).</param>
     private void Admit(nint exchange, bool runHere)
     {
         if (Interlocked.Increment(ref _inFlight) > _limit)
@@ -271,16 +232,7 @@ internal sealed unsafe class Dispatcher<TContext> : Dispatcher where TContext : 
         }
         RequestContext<TContext> context = _pool.Get();
         context.Bind(exchange);
-        if (_handOff is null)
-        {
-            context.RunInlined();
-            return;
-        }
-        // Decoupled: the answer comes from another thread, so the library must know before any other
-        // thread can touch the exchange.
-        Native.ExchangeDefer(exchange);
-        if (!_handOff.TryHandOff(context))
-            context.Refuse();
+        context.RunInlined();
     }
 
     /// <summary>

@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -8,14 +7,14 @@ using static HttpAsm.Tests.H2Connection;
 namespace HttpAsm.Tests;
 
 /// <summary>
-/// Batch and ring delivery (httpasm.h: <c>batch_handler</c>, <c>ring_slots</c>,
-/// <c>httpasm_ring_take</c>), the native rivals the ASP.NET Core server's P0 measures against a
-/// handler call per request (docs/DESIGN.md section 7): the worker defers every request itself
-/// and hands the turn's requests over together at the turn's end. These tests hold the contract
-/// whichever rival wins: what create accepts, that a turn's requests arrive in one call (a full
-/// list at once), that answers given inside the call leave in the same turn, that a ring's taker
-/// waits, times out, is woken, and hears the stop, and that a full ring refuses with the
-/// options' status and Retry-After.
+/// Ring delivery (httpasm.h: <c>ring_slots</c>, <c>httpasm_ring_take</c>), the ASP.NET Core server's
+/// SinglethreadDecoupled (docs/DESIGN.md section 7; its P0 measured it against .NET's queues and a
+/// batch call per turn, which were deleted): the worker defers every request itself and publishes
+/// the turn's requests together into its ring at the turn's end, never calling the caller. These
+/// tests hold the contract: what create accepts, that every request arrives deferred and in order (a
+/// full list published at once), that a ring's taker waits, times out, is woken, and hears the stop,
+/// and that a full ring refuses - HTTP/2 with REFUSED_STREAM, HTTP/1.1 with the options' status and
+/// Retry-After.
 /// </summary>
 public sealed unsafe class DeliveryTests
 {
@@ -25,43 +24,35 @@ public sealed unsafe class DeliveryTests
     /// <summary>-ECANCELED: httpasm_ring_take on a stopped server's empty ring.</summary>
     private const int Ecanceled = -125;
 
-    /// <summary>HA_BATCH_MAX (driver.inc): the requests a worker's turn list holds before it is
-    /// delivered at once.</summary>
-    private const int BatchMax = 64;
-
     /// <summary>
-    /// create takes exactly one way to deliver - a handler, a batch handler or ring slots - and
-    /// ring slots that are a power of two from 16 to 65536, and a refusal status of 0 or
-    /// 400-599; anything else is -EINVAL with no server.
+    /// create takes exactly one way to deliver - a handler or ring slots - and ring slots that are
+    /// a power of two from 16 to 65536, and a refusal status of 0 or 400-599; anything else is
+    /// -EINVAL with no server.
     /// </summary>
     /// <param name="handler">Whether a handler is given.</param>
-    /// <param name="batch">Whether a batch handler is given.</param>
     /// <param name="slots">The ring's slots (0: no ring).</param>
     /// <param name="refusal">The refusal status.</param>
     /// <param name="accepted">Whether create accepts the options.</param>
     [Theory]
-    [InlineData(true, true, 0u, 0, false)]
-    [InlineData(true, false, 16u, 0, false)]
-    [InlineData(false, true, 16u, 0, false)]
-    [InlineData(true, true, 16u, 0, false)]
-    [InlineData(false, false, 8u, 0, false)]
-    [InlineData(false, false, 24u, 0, false)]
-    [InlineData(false, false, 131072u, 0, false)]
-    [InlineData(false, false, 16u, 200, false)]
-    [InlineData(false, false, 16u, 399, false)]
-    [InlineData(false, false, 16u, 600, false)]
-    [InlineData(false, true, 0u, 0, true)]
-    [InlineData(false, false, 16u, 0, true)]
-    [InlineData(false, false, 16u, 429, true)]
-    [InlineData(false, false, 16u, 599, true)]
-    [InlineData(false, false, 65536u, 400, true)]
-    public void CreateTakesExactlyOneDelivery(bool handler, bool batch, uint slots, int refusal, bool accepted)
+    [InlineData(true, 16u, 0, false)]
+    [InlineData(false, 0u, 0, false)]
+    [InlineData(false, 8u, 0, false)]
+    [InlineData(false, 24u, 0, false)]
+    [InlineData(false, 131072u, 0, false)]
+    [InlineData(false, 16u, 200, false)]
+    [InlineData(false, 16u, 399, false)]
+    [InlineData(false, 16u, 600, false)]
+    [InlineData(true, 0u, 0, true)]
+    [InlineData(false, 16u, 0, true)]
+    [InlineData(false, 16u, 429, true)]
+    [InlineData(false, 16u, 599, true)]
+    [InlineData(false, 65536u, 400, true)]
+    public void CreateTakesExactlyOneDelivery(bool handler, uint slots, int refusal, bool accepted)
     {
         Platform.RequireLinuxX64();
         var options = new ServerOptions
         {
             Handler = handler ? DeliveryServer.NoHandler : 0,
-            BatchHandler = batch ? DeliveryServer.BatchEntry : 0,
             RingSlots = slots,
             RefusalStatus = (ushort)refusal,
             Workers = 1,
@@ -90,58 +81,39 @@ public sealed unsafe class DeliveryTests
     }
 
     /// <summary>
-    /// Ten HTTP/2 requests read in one turn reach the batch handler in one call, each deferred
-    /// already (httpasm_exchange_defer says -EINVAL), and are answered later from this thread.
+    /// Every request comes out of the ring deferred already (httpasm_exchange_defer says -EINVAL),
+    /// in the order it was read, and is answered from this thread: the 100 HTTP/2 streams a client
+    /// may open at once (SETTINGS_MAX_CONCURRENT_STREAMS), sent in one segment and read in one turn
+    /// - more than a turn's list holds (64), so its first 64 are published at once, mid-turn, and
+    /// the rest at the turn's end.
     /// </summary>
     [Fact]
-    public void HandsTheBatchHandlerATurnsRequestsAtOnce()
+    public void PublishesEveryRequestDeferredInOrder()
     {
         Platform.RequireLinuxX64();
-        var batches = new ConcurrentQueue<nint[]>();
-        using var server = DeliveryServer.Batched(batches.Enqueue);
+        using var server = DeliveryServer.Ringed(128);
         using var c = new H2Connection(server.Port);
 
         // One send: one segment, read in one turn (H2Connection.SendFrames). The blocks are built
         // in order and all sent, as the encoder's table needs.
-        c.SendFrames([.. Enumerable.Range(0, 10).Select(i => (Headers, EndHeaders | EndStream, 1 + 2 * i, c.RequestBlock("GET", $"/{i}")))]);
-
-        Assert.True(SpinWait.SpinUntil(() => batches.Sum(b => b.Length) == 10, TimeSpan.FromSeconds(10)), "the requests never came");
-        Assert.Equal([10], batches.Select(b => b.Length));
-        foreach (nint pointer in batches.SelectMany(b => b))
-        {
-            var x = new Exchange(pointer);
-            Assert.Equal(Einval, x.Defer());                // deferred by the worker already
-            Assert.Equal(0, x.Respond(200, x.Target));
-        }
-
-        for (int i = 0; i < 10; i++)
-        {
-            Assert.Equal($"/{i}", Encoding.UTF8.GetString(c.ReadResponse(1 + 2 * i).Body));
-        }
-
-        Assert.Equal(0, server.HandlerFailures);
-    }
-
-    /// <summary>
-    /// A turn's list holds HA_BATCH_MAX requests: the 100 an HTTP/2 client may open at once
-    /// (SETTINGS_MAX_CONCURRENT_STREAMS), read in one turn, come as a full list delivered at once
-    /// and the rest at the turn's end - every one answered.
-    /// </summary>
-    [Fact]
-    public void DeliversAFullListAtOnce()
-    {
-        Platform.RequireLinuxX64();
-        var batches = new ConcurrentQueue<nint[]>();
-        using var server = DeliveryServer.Batched(batches.Enqueue);
-        using var c = new H2Connection(server.Port);
-
         c.SendFrames([.. Enumerable.Range(0, 100).Select(i => (Headers, EndHeaders | EndStream, 1 + 2 * i, c.RequestBlock("GET", $"/{i}")))]);
 
-        Assert.True(SpinWait.SpinUntil(() => batches.Sum(b => b.Length) == 100, TimeSpan.FromSeconds(10)), "the requests never came");
-        Assert.Equal([BatchMax, 100 - BatchMax], batches.Select(b => b.Length));
-        foreach (nint pointer in batches.SelectMany(b => b))
+        nint[] taken = new nint[128];
+        int count = 0;
+        var clock = Stopwatch.StartNew();
+        while (count < 100 && clock.Elapsed < TimeSpan.FromSeconds(10))
         {
-            var x = new Exchange(pointer);
+            int n = server.Take(0, taken.AsSpan(count), 1000);
+            Assert.True(n >= 0, $"httpasm_ring_take: {n}");
+            count += n;
+        }
+
+        Assert.Equal(100, count);
+        for (int i = 0; i < 100; i++)
+        {
+            var x = new Exchange(taken[i]);
+            Assert.Equal($"/{i}", x.Target);
+            Assert.Equal(Einval, x.Defer());                // deferred by the worker already
             Assert.Equal(0, x.Respond(200, x.Target));
         }
 
@@ -149,40 +121,6 @@ public sealed unsafe class DeliveryTests
         {
             Assert.Equal($"/{i}", Encoding.UTF8.GetString(c.ReadResponse(1 + 2 * i).Body));
         }
-    }
-
-    /// <summary>
-    /// Answers the batch handler gives inside its call leave in the same turn, and each one
-    /// resumes its connection, whose pipelined next request is collected and delivered in that
-    /// turn too (worker_main's .events_done goes round again): five pipelined HTTP/1.1 requests,
-    /// one call each, answered in order.
-    /// </summary>
-    [Fact]
-    public void DeliversPipelinedRequestsTheAnswersResumed()
-    {
-        Platform.RequireLinuxX64();
-        var sizes = new ConcurrentQueue<int>();
-        using var server = DeliveryServer.Batched(batch =>
-        {
-            sizes.Enqueue(batch.Length);
-            foreach (nint pointer in batch)
-            {
-                var x = new Exchange(pointer);
-                x.Respond(200, "answer " + x.Target);       // inside the call: posted, taken this turn
-            }
-        });
-        using var c = new RawConnection(server.Port);
-
-        c.Send(string.Concat(Enumerable.Range(0, 5).Select(i => $"GET /{i} HTTP/1.1\r\nHost: t\r\n\r\n")));
-
-        for (int i = 0; i < 5; i++)
-        {
-            Assert.Equal($"answer /{i}", c.ReadResponse().Text);
-        }
-
-        // HTTP/1.1 answers in order, so a connection's requests come one a call.
-        Assert.Equal([1, 1, 1, 1, 1], sizes.ToArray());
-        Assert.Equal(0, server.HandlerFailures);
     }
 
     /// <summary>
@@ -219,9 +157,11 @@ public sealed unsafe class DeliveryTests
     /// A ring with no room refuses at once and never hands the request over: of twenty HTTP/2
     /// streams read in one turn, the ring takes the first sixteen and the last four are reset with
     /// REFUSED_STREAM (RFC 9113 8.7: unprocessed, the client may retry them); with the ring full,
-    /// an HTTP/1.1 request gets the options' refusal - 429 and Retry-After 120 here - with its
-    /// connection kept for the next. A take of four from sixteen takes four (no more than asked),
-    /// and every request taken is answered as usual.
+    /// two pipelined HTTP/1.1 requests get the options' refusal - 429 and Retry-After 120 here -
+    /// one after the other in the same turn of the worker: the first's refusal, posted, is taken at
+    /// the turn's end and resumes the connection, whose second request is then read, collected and
+    /// refused before the turn ends (worker_main's .events_done going round again). A take of four
+    /// from sixteen takes four (no more than asked), and every request taken is answered as usual.
     /// </summary>
     [Fact]
     public void RefusesWhatTheRingHasNoRoomFor()
@@ -263,9 +203,9 @@ public sealed unsafe class DeliveryTests
             (Ping, 0, 0, new byte[8])]);
         c.Expect(Ping);
         using var h1 = new RawConnection(server.Port);
+        h1.Send("GET /late HTTP/1.1\r\nHost: t\r\n\r\nGET /later HTTP/1.1\r\nHost: t\r\n\r\n");
         for (int round = 0; round < 2; round++)
         {
-            h1.Send("GET /late HTTP/1.1\r\nHost: t\r\n\r\n");
             RawResponse refused = h1.ReadResponse();
             Assert.Equal(429, refused.Status);
             Assert.Equal("120", refused.Field("Retry-After"));
@@ -324,21 +264,19 @@ public sealed unsafe class DeliveryTests
     }
 
     /// <summary>
-    /// httpasm_ring_take's arguments: -EINVAL for no server, a server without ring delivery
-    /// (batch or handler), a worker past the count, no array, or no room; on an empty ring, 0 at
-    /// once with no wait asked and 0 after the wait's time otherwise.
+    /// httpasm_ring_take's arguments: -EINVAL for no server, a server without ring delivery (a
+    /// handler's), a worker past the count, no array, or no room; on an empty ring, 0 at once with
+    /// no wait asked and 0 after the wait's time otherwise.
     /// </summary>
     [Fact]
     public void TakesOnlyWhatItMayAndWaitsItsTime()
     {
         Platform.RequireLinuxX64();
         using var ringed = DeliveryServer.Ringed(16);
-        using var batched = DeliveryServer.Batched(_ => { });
         using var plain = new TestServer(x => x.Respond(200));
         nint* one = stackalloc nint[1];
 
         Assert.Equal(Einval, Native.RingTake(0, 0, one, 1, 0));
-        Assert.Equal(Einval, Native.RingTake(batched.Pointer, 0, one, 1, 0));
         Assert.Equal(Einval, Native.RingTake(plain.Pointer, 0, one, 1, 0));
         Assert.Equal(Einval, Native.RingTake(ringed.Pointer, 1, one, 1, 0));  // one worker: 0 only
         Assert.Equal(Einval, Native.RingTake(ringed.Pointer, 0, null, 1, 0));
@@ -378,45 +316,34 @@ public sealed unsafe class DeliveryTests
 }
 
 /// <summary>
-/// A server in this test process whose requests come by batch or ring delivery (httpasm.h:
-/// <c>batch_handler</c>, <c>ring_slots</c>), on 127.0.0.1 and a port the kernel chooses; asks for
-/// io_uring in an io_uring run, as <see cref="TestServer"/> does, so both backends are proven.
+/// A server in this test process whose requests come by ring delivery (httpasm.h: <c>ring_slots</c>),
+/// on 127.0.0.1 and a port the kernel chooses; asks for io_uring in an io_uring run, as
+/// <see cref="TestServer"/> does, so both backends are proven.
 /// </summary>
 internal sealed unsafe class DeliveryServer : IDisposable
 {
     /// <summary>127.0.0.1 in network byte order.</summary>
     public const uint Loopback = 0x0100007F;
 
-    /// <summary>Keeps this object reachable from the native context pointer (batch delivery).</summary>
-    private GCHandle self;
-
     /// <summary>The native server.</summary>
     private nint server;
-
-    /// <summary>The managed batch handler (batch delivery), or null.</summary>
-    private readonly Action<nint[]>? onBatch;
 
     /// <summary>The last answer of the taker's <see cref="Native.RingTake"/> (ring delivery):
     /// -ECANCELED once it heard the stop.</summary>
     private int lastTake;
 
     /// <summary>Creates and starts a server.</summary>
-    /// <param name="options">The options, with the delivery set; the context and the rest are
-    /// filled here.</param>
-    /// <param name="onBatch">The batch handler, for batch delivery.</param>
+    /// <param name="options">The options, with the ring set; the address and the backend are
+    /// filled here (no context: the worker never calls back).</param>
     /// <exception cref="InvalidOperationException">The server could not be created or started.</exception>
-    private DeliveryServer(ServerOptions options, Action<nint[]>? onBatch)
+    private DeliveryServer(ServerOptions options)
     {
-        this.onBatch = onBatch;
-        self = GCHandle.Alloc(this);
-        options.Context = GCHandle.ToIntPtr(self);
         options.BindAddress = Loopback;
         options.Flags = TestServer.UringRun ? (ushort)ServerIo.AskUring : (ushort)0;
         int error = 0;
         server = Native.ServerCreate(&options, &error);
         if (server == 0)
         {
-            self.Free();
             throw new InvalidOperationException($"httpasm_server_create: {error}");
         }
 
@@ -424,15 +351,11 @@ internal sealed unsafe class DeliveryServer : IDisposable
         if (started != 0)
         {
             Native.ServerDestroy(server);
-            self.Free();
             throw new InvalidOperationException($"httpasm_server_start: {started}");
         }
 
         Port = Native.ServerPort(server);
     }
-
-    /// <summary>OnBatch as the options' batch_handler.</summary>
-    public static nint BatchEntry => (nint)(delegate* unmanaged[Cdecl]<nint, nint*, uint, void>)&OnBatch;
 
     /// <summary>A handler that is never called (for create's argument checks only).</summary>
     public static nint NoHandler => (nint)(delegate* unmanaged[Cdecl]<nint, nint, void>)&Unused;
@@ -443,19 +366,8 @@ internal sealed unsafe class DeliveryServer : IDisposable
     /// <summary>The native server, for tests that call the C ABI themselves.</summary>
     public nint Pointer => server;
 
-    /// <summary>How many batches the managed handler threw on (their requests answered 500).</summary>
-    public int HandlerFailures;
-
     /// <summary>The last answer of the taker's take: -ECANCELED once it heard the stop.</summary>
     public int LastTake => Volatile.Read(ref lastTake);
-
-    /// <summary>A server with batch delivery and one worker unless asked otherwise.</summary>
-    /// <param name="onBatch">Called on the worker with each turn's requests, every one deferred;
-    /// answer each (any thread, any time).</param>
-    /// <param name="workers">Worker threads.</param>
-    /// <returns>The running server.</returns>
-    public static DeliveryServer Batched(Action<nint[]> onBatch, uint workers = 1) =>
-        new(new ServerOptions { BatchHandler = BatchEntry, Workers = workers }, onBatch);
 
     /// <summary>A server with ring delivery and one worker unless asked otherwise.</summary>
     /// <param name="slots">Each ring's slots (a power of two from 16 to 65536).</param>
@@ -464,7 +376,7 @@ internal sealed unsafe class DeliveryServer : IDisposable
     /// <param name="retryAfter">Its Retry-After, in seconds (0: none).</param>
     /// <returns>The running server.</returns>
     public static DeliveryServer Ringed(uint slots, uint workers = 1, ushort refusalStatus = 0, ushort retryAfter = 0) =>
-        new(new ServerOptions { RingSlots = slots, Workers = workers, RefusalStatus = refusalStatus, RefusalRetryAfter = retryAfter }, null);
+        new(new ServerOptions { RingSlots = slots, Workers = workers, RefusalStatus = refusalStatus, RefusalRetryAfter = retryAfter });
 
     /// <summary>Takes from a worker's ring (httpasm_ring_take), as its one taker.</summary>
     /// <param name="worker">The worker.</param>
@@ -525,38 +437,6 @@ internal sealed unsafe class DeliveryServer : IDisposable
         {
             Native.ServerDestroy(server);
             server = 0;
-            self.Free();
-        }
-    }
-
-    /// <summary>The native batch handler: finds this server and runs the managed one.</summary>
-    /// <param name="context">The GCHandle.</param>
-    /// <param name="exchanges">The turn's exchanges, valid during the call.</param>
-    /// <param name="count">How many.</param>
-    /// <remarks>An exception must never unwind into the worker's assembly: it is caught, and every
-    /// exchange of the batch answered 500 (one the handler answered already says -EINVAL, and
-    /// keeps its answer).</remarks>
-    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-    private static void OnBatch(nint context, nint* exchanges, uint count)
-    {
-        var server = (DeliveryServer)GCHandle.FromIntPtr(context).Target!;
-        nint[] batch = new nint[count];
-        for (int i = 0; i < count; i++)
-        {
-            batch[i] = exchanges[i];                        // the array lives during the call only
-        }
-
-        try
-        {
-            server.onBatch!(batch);
-        }
-        catch (Exception)
-        {
-            Interlocked.Increment(ref server.HandlerFailures);
-            foreach (nint exchange in batch)
-            {
-                Native.ExchangeRespond(exchange, 500, null, 0, null, 0);
-            }
         }
     }
 

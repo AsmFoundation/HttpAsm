@@ -22,9 +22,9 @@
 #   kestrel-<app>     Kestrel serving the app (benchmarks/aspnetcore/App): minimal (minimal APIs
 #                     with routing: GET / as a string result, GET /json) or raw (one middleware).
 #   aspnet-<model>-<app>  HttpAsm's ASP.NET Core server serving the same app: inlined (the Inlined
-#                     model), or SinglethreadDecoupled with a hand-off rival: threadpool, pumps,
-#                     channel, semaphore (behind the per-request handler), or batch, ring,
-#                     ringpool (the library's batch and ring delivery; README.md, "The rivals").
+#                     model), ring (SinglethreadDecoupled, its worker's taker running the app) or
+#                     ringpool (SinglethreadDecoupled with OffloadToThreadPool). P0's other hand-offs
+#                     were measured and deleted (README.md, "The models").
 #   alone-<app>       the app driven in-process with no server and no network (AloneServer): its
 #                     own CPU per request, the floor every server pays.
 # Kestrel's share of a request = kestrel-X - alone-X. The best HttpAsm's server can do = httpasm +
@@ -69,13 +69,8 @@ all_servers=(
   "kestrel-raw:18192:18193:kestrel raw 18192 18193"
   "aspnet-inlined-minimal:18200:18200:httpasm minimal 18200 inlined"
   "aspnet-inlined-raw:18201:18201:httpasm raw 18201 inlined"
-  "aspnet-threadpool-minimal:18202:18202:httpasm minimal 18202 decoupled threadpool"
-  "aspnet-threadpool-raw:18203:18203:httpasm raw 18203 decoupled threadpool"
-  "aspnet-pumps-minimal:18204:18204:httpasm minimal 18204 decoupled pumps"
-  "aspnet-channel-minimal:18205:18205:httpasm minimal 18205 decoupled channel"
-  "aspnet-semaphore-minimal:18206:18206:httpasm minimal 18206 decoupled semaphore"
-  "aspnet-batch-minimal:18207:18207:httpasm minimal 18207 decoupled batch"
   "aspnet-ring-minimal:18208:18208:httpasm minimal 18208 decoupled ring"
+  "aspnet-ring-raw:18210:18210:httpasm raw 18210 decoupled ring"
   "aspnet-ringpool-minimal:18209:18209:httpasm minimal 18209 decoupled ringpool"
 )
 servers=()

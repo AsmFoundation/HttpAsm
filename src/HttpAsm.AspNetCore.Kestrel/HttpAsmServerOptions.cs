@@ -16,7 +16,7 @@ public class HttpAsmServerOptions
 
     /// <summary>
     /// Where the app's code runs for each request; <see cref="HttpAsmExecutionModel.SinglethreadDecoupled"/>
-    /// by default, the one that behaves as Kestrel does.
+    /// by default, which never runs app code on an assembly worker.
     /// </summary>
     public HttpAsmExecutionModel ExecutionModel { get; set; } = HttpAsmExecutionModel.SinglethreadDecoupled;
 
@@ -75,30 +75,45 @@ public class HttpAsmServerOptions
     internal IReadOnlyList<IPEndPoint> ListenEndpoints => _listen;
 
     /// <summary>
-    /// Which of SinglethreadDecoupled's hand-off rivals carries requests to .NET's threads (P0: the
-    /// owner's "measure, keep the fastest"); the losers are deleted once measured.
+    /// <see cref="HttpAsmExecutionModel.SinglethreadDecoupled"/>: run every request on .NET's thread
+    /// pool, as Kestrel does, instead of on its worker's taker thread (false, the default). For apps
+    /// that block before their first <c>await</c>: a blocked request then holds one pool thread, and
+    /// the pool grows, instead of holding its worker's taker. It costs CPU: P0 measured 2.57x
+    /// Kestrel's CPU per request on HTTP/1.1 against the taker's 3.07x (one core). Routes will choose
+    /// it one by one once the route registry comes (P1); Inlined ignores it.
     /// </summary>
-    internal HandOffKind HandOff { get; set; } = HandOffKind.ThreadPool;
+    public bool OffloadToThreadPool { get; set; }
 
     /// <summary>
-    /// How many consumer loops the Channel and SemaphoreSlim rivals run (how many requests run at
-    /// once with them); 0 means one per CPU.
+    /// <see cref="HttpAsmExecutionModel.SinglethreadDecoupled"/>: each worker's ring, in requests -
+    /// how many a worker holds for its taker before it refuses the next itself, with
+    /// <see cref="HttpAsmAdmissionOptions.RejectionStatusCode"/> and
+    /// <see cref="HttpAsmAdmissionOptions.RetryAfter"/> over HTTP/1.1 and REFUSED_STREAM over HTTP/2,
+    /// before .NET sees it. A power of two from 16 to 65536; 4096 by default (32 KiB a worker).
     /// </summary>
-    internal int Consumers { get; set; }
+    /// <exception cref="ArgumentOutOfRangeException">The value set is not a power of two from 16 to 65536.</exception>
+    public int RingSlots
+    {
+        get => _ringSlots;
+        set
+        {
+            // The library indexes a slot by masking the position (no division per request), so the
+            // ring must be a power of two; it refuses anything else at start, where the cause would
+            // be further from the setting than here.
+            if (value < 16 || value > 65536 || (value & (value - 1)) != 0)
+                throw new ArgumentOutOfRangeException(nameof(value), value, "RingSlots must be a power of two from 16 to 65536.");
+            _ringSlots = value;
+        }
+    }
 
-    /// <summary>
-    /// Each worker's ring for the Ring and RingPool rivals: a power of two from 16 to 65536 (the
-    /// library refuses anything else at start). A request that finds its worker's ring full is
-    /// refused by the worker itself, with <see cref="HttpAsmAdmissionOptions.RejectionStatusCode"/>
-    /// and <see cref="HttpAsmAdmissionOptions.RetryAfter"/>, before .NET sees it.
-    /// </summary>
-    internal int RingSlots { get; set; } = 4096;
+    /// <summary>The value behind <see cref="RingSlots"/>.</summary>
+    private int _ringSlots = 4096;
 }
 
 /// <summary>
 /// How the server refuses requests it cannot take now, decided in assembly's thread before .NET runs
 /// anything for them (docs/DESIGN.md, section 7: HTTP/1.1 is answered 503 or 429 with Retry-After,
-/// HTTP/2 streams are reset with REFUSED_STREAM once the library can reset streams).
+/// HTTP/2 streams are reset with REFUSED_STREAM, so clients may retry them: httpasm_exchange_refuse).
 /// </summary>
 public sealed class HttpAsmAdmissionOptions
 {
@@ -110,38 +125,11 @@ public sealed class HttpAsmAdmissionOptions
 
     /// <summary>
     /// The status a refused HTTP/1.1 request gets: 503 by default (RFC 9110 15.6.4: the server is
-    /// overloaded), or 429 (RFC 6585 4: this client asked too much).
+    /// overloaded), or 429 (RFC 6585 4: this client asked too much); explained by its reason phrase.
+    /// HTTP/2 refuses with REFUSED_STREAM instead, whatever this says.
     /// </summary>
     public int RejectionStatusCode { get; set; } = 503;
 
     /// <summary>The Retry-After a refusal carries, in whole seconds; null sends none. One second by default.</summary>
     public TimeSpan? RetryAfter { get; set; } = TimeSpan.FromSeconds(1);
-}
-
-/// <summary>SinglethreadDecoupled's hand-off rivals, measured against each other in P0.</summary>
-internal enum HandOffKind
-{
-    /// <summary>Each request is queued straight to .NET's thread pool, the request object being the work item.</summary>
-    ThreadPool,
-    /// <summary>The owner's ConcurrentQueue per worker with a pump on the thread pool (Kestrel's IOQueue shape).</summary>
-    Pumps,
-    /// <summary>A bounded Channel; a fixed number of consumers run the requests.</summary>
-    Channel,
-    /// <summary>The owner's SemaphoreSlim coupled with an Interlocked count and a pre-sized ConcurrentQueue.</summary>
-    Semaphore,
-    /// <summary>
-    /// "Batches per loop turn" (native): the worker defers each request itself and calls .NET once
-    /// per turn with all of them, which are queued to the thread pool - one transition into .NET and
-    /// no defer call per request.
-    /// </summary>
-    Batch,
-    /// <summary>
-    /// "Event driven with buffered" (native rings): the worker publishes each turn's requests into its
-    /// own ring and never calls .NET; one dedicated .NET thread per worker takes them and runs each
-    /// inline until its first await (the rest resumes on the pool). A request that blocks holds up
-    /// its worker's ring (never the worker's I/O).
-    /// </summary>
-    Ring,
-    /// <summary>The native rings, with the taker queueing each request to the thread pool instead of running it.</summary>
-    RingPool,
 }

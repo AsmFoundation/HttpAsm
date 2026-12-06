@@ -90,13 +90,10 @@ public class HttpAsmServer : IServer
         _handle = GCHandle.Alloc(dispatcher);
         _dispatcher = dispatcher;
         NativeServerOptions settings = default;
-        // How the library hands requests over: exactly one of the three (P0's native rivals pick the
-        // last two; the library refuses a server with none or two).
+        // How the library hands requests over: a handler (Inlined) or the rings (SinglethreadDecoupled);
+        // the library refuses a server with neither or both.
         switch (dispatcher.Delivery)
         {
-            case NativeDelivery.Batch:
-                settings.BatchHandler = &OnBatch;
-                break;
             case NativeDelivery.Ring:
                 settings.RingSlots = (uint)_options.RingSlots;
                 // A full ring is refused by the worker itself, with the admission's answer.
@@ -252,30 +249,6 @@ public class HttpAsmServer : IServer
         catch
         {
             Native.ExchangeRespond(exchange, 500, null, 0, null, 0);
-        }
-    }
-
-    /// <summary>
-    /// The native batch handler (P0's Batch rival): libhttpasm.so calls it on a worker once per turn
-    /// of its loop with the turn's requests, each deferred already. The dispatcher catches per
-    /// request; anything thrown past it answers every request of the turn 500 here, so nothing
-    /// crosses back into assembly (an answered one refuses the second answer, and its memory is
-    /// still valid: the worker frees nothing while it is in this call).
-    /// </summary>
-    /// <param name="context">The dispatcher's <see cref="GCHandle"/>.</param>
-    /// <param name="exchanges">The turn's exchanges, valid during the call (each until answered).</param>
-    /// <param name="count">How many.</param>
-    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-    private static unsafe void OnBatch(void* context, nint* exchanges, uint count)
-    {
-        try
-        {
-            ((Dispatcher)GCHandle.FromIntPtr((nint)context).Target!).OnBatch(exchanges, count);
-        }
-        catch
-        {
-            for (uint i = 0; i < count; i++)
-                Native.ExchangeRespond(exchanges[i], 500, null, 0, null, 0);
         }
     }
 }

@@ -6409,20 +6409,10 @@ typedef struct httpasm_exchange httpasm_exchange;   /* one request and its respo
  * connection. */
 typedef void (*httpasm_handler)(void *context, httpasm_exchange *exchange);
 
-/* (The ASP.NET Core server's P0, docs/DESIGN.md section 7: delivery rivals, measured; the
- * losers will be removed.) Instead of a handler per request: the worker defers each complete
- * request itself and, at the end of each turn of its loop (after the events one wait returned)
- * or when HA_BATCH_MAX (64) have gathered, calls this once with them - one call for many
- * requests. Every exchange is deferred already: answer each later, from any thread (this one
- * included), with httpasm_exchange_respond. Runs on the worker, whose connections wait
- * meanwhile: hand the exchanges on and return. exchanges[0..count) lives during the call only;
- * each exchange until it is answered. */
-typedef void (*httpasm_batch_handler)(void *context, httpasm_exchange *const *exchanges, uint32_t count);
-
-/* The server's settings (88 octets). A zero field takes its default. */
+/* The server's settings (80 octets). A zero field takes its default. */
 typedef struct httpasm_server_options {
-    httpasm_handler handler;    /* one of handler, batch_handler and ring_slots, exactly */
-    void *context;              /* passed to the handler (or the batch handler) */
+    httpasm_handler handler;    /* one of handler and ring_slots, exactly */
+    void *context;              /* passed to the handler */
     uint64_t max_body;          /* request bodies past this get 413; default 1 MiB */
     uint32_t workers;           /* worker threads; default: the CPUs this process may run on */
     uint32_t idle_timeout_ms;   /* a connection idle, or a request head not complete, this long
@@ -6448,12 +6438,13 @@ typedef struct httpasm_server_options {
      * A handshake counts as a request head against idle_timeout_ms (slowloris), and a TLS
      * failure closes the connection after its alert. */
     const httpasm_tls13_server_config *tls;
-    /* (P0, see httpasm_batch_handler) The turn's requests at once, already deferred. */
-    httpasm_batch_handler batch_handler;
-    /* (P0) A power of two from 16 to 65536: every request is deferred by its worker and, at the
-     * end of the turn, published into the worker's ring of this many slots, for one thread per
-     * worker to take with httpasm_ring_take; the worker never calls the caller. A request that
-     * finds its worker's ring full is refused at once (httpasm_exchange_refuse: HTTP/1.1 with
+    /* Ring delivery, instead of a handler (the ASP.NET Core server's SinglethreadDecoupled,
+     * measured in its P0: docs/DESIGN.md section 7): a power of two from 16 to 65536. Every
+     * request is deferred by its worker and, at the end of the worker's turn (at once when 64 have
+     * gathered), published into the worker's ring of this many slots, for one thread per worker
+     * to take with httpasm_ring_take; the worker never calls the caller, so nothing the caller
+     * does (a GC, a blocked thread) holds up accepting, handshakes, parsing or refusals. A request
+     * that finds its worker's ring full is refused at once (httpasm_exchange_refuse: HTTP/1.1 with
      * refusal_status and refusal_retry_after, HTTP/2 with REFUSED_STREAM), never reaching the
      * caller. */
     uint32_t ring_slots;
@@ -6462,7 +6453,7 @@ typedef struct httpasm_server_options {
     uint16_t refusal_retry_after; /* its Retry-After field, in seconds; 0: none */
 } httpasm_server_options;
 
-/* (P0, ring_slots) Takes up to max exchanges from worker's ring into out, waiting while the ring
+/* (ring_slots) Takes up to max exchanges from worker's ring into out, waiting while the ring
  * is empty: up to timeout_ms milliseconds (0: not at all; -1: until one comes). Each exchange is
  * deferred: answer it from any thread. One thread per ring may take (the ring has one consumer).
  * Returns how many were taken (0: the time ran out), -ECANCELED once the server stopped and the
