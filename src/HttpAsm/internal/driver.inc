@@ -27,6 +27,7 @@ SYS_bind            equ 49
 SYS_listen          equ 50
 SYS_getsockname     equ 51
 SYS_setsockopt      equ 54
+SYS_futex           equ 202 ; a ring's taker waits on its futex word (httpasm_ring_take)
 SYS_sched_getaffinity equ 204
 SYS_epoll_wait      equ 232
 SYS_epoll_ctl       equ 233
@@ -64,6 +65,11 @@ ENOMEM              equ 12
 ENFILE              equ 23      ; the system's descriptor table is full
 EMFILE              equ 24      ; this process's descriptor limit (RLIMIT_NOFILE) is reached
 ENOBUFS             equ 105
+ECANCELED           equ 125     ; httpasm_ring_take: the server stopped and the ring is empty
+; futex(2) operations on process-private memory (the rings are never shared across processes,
+; and the private kind skips the kernel's lookup of the mapping's inode).
+FUTEX_WAIT_PRIVATE  equ 128     ; FUTEX_WAIT | FUTEX_PRIVATE_FLAG
+FUTEX_WAKE_PRIVATE  equ 129     ; FUTEX_WAKE | FUTEX_PRIVATE_FLAG
 CLOCK_REALTIME         equ 0
 CLOCK_REALTIME_COARSE  equ 5
 CLOCK_MONOTONIC_COARSE equ 6
@@ -131,6 +137,46 @@ struc server
     .pad:               resd 1  ; keeps .limits 8-octet aligned (copied as two qwords)
     .limits:            resb httpasm_h1_limits_size
     .tls:               resq 1  ; HTTPS: the options' TLS server configuration, or 0 (tls.asm)
+    ; How complete requests reach the caller (the ASP.NET Core server's P0, docs/DESIGN.md
+    ; section 7): one handler call each (HA_DELIVER_HANDLER), or, deferred by the worker itself,
+    ; the turn's requests at once - one batch_handler call (HA_DELIVER_BATCH) or published into the
+    ; worker's ring for httpasm_ring_take (HA_DELIVER_RING).
+    .batch_handler:     resq 1
+    .delivery:          resd 1  ; HA_DELIVER_*
+    .ring_slots:        resd 1  ; a power of two: each worker's ring (HA_DELIVER_RING)
+    .refusal_status:    resd 1  ; a full ring's answer: 503 (the default) or the options' 400-599
+    .refusal_retry:     resd 1  ; its Retry-After in seconds; 0: none
+endstruc
+
+HA_DELIVER_HANDLER  equ 0       ; options.handler, once per request (M1's contract)
+HA_DELIVER_BATCH    equ 1       ; options.batch_handler, once per turn with its requests
+HA_DELIVER_RING     equ 2       ; each worker's ring (options.ring_slots), taken by httpasm_ring_take
+HA_BATCH_MAX        equ 64      ; requests a turn's list holds; a full list is delivered at once
+
+; -----------------------------------------------------------------------------
+; A worker's ring (HA_DELIVER_RING): its worker publishes deferred exchanges, one thread takes
+; them (httpasm_ring_take). Single producer, single consumer, so neither side locks: the
+; producer reads .head to see room, writes slots and then .tail; the consumer reads .tail,
+; copies slots and then writes .head. .head sits on a cache line of its own (the consumer's
+; stores never disturb the producer's line). Waking follows the workers' own protocol
+; (ha_notify_worker), on a futex word of its own (.signal): the consumer announces its sleep
+; with an xchg, reads .signal, and looks at .tail and .closed once more before it waits on
+; .signal as read; the producer publishes .tail with an xchg and, only if .sleeping is set,
+; changes .signal and wakes it - so a publish between the consumer's look and its wait makes
+; the wait return at once (httpasm_ring_take proves it). .tail itself cannot be the futex word:
+; the stop must change the word too, without touching the ring's positions.
+; -----------------------------------------------------------------------------
+struc ring
+    .head:              resq 1  ; the consumer's next slot (written by the consumer only)
+    .pad0:              resb 56
+    .tail:              resq 1  ; the producer's next slot (written by the producer only)
+    .sleeping:          resd 1  ; 1 while the consumer waits or is about to
+    .signal:            resd 1  ; the futex word: changed by a publish the consumer may sleep through, and by the stop
+    .closed:            resd 1  ; 1 once the server stopped: an empty ring then answers -ECANCELED
+    .pad1:              resb 44
+    .mask:              resq 1  ; slots - 1 (written once, by httpasm_server_create)
+    .pad2:              resb 56
+    .slots:                     ; httpasm_exchange *[slots] follow, from the 4th cache line
 endstruc
 
 ; -----------------------------------------------------------------------------
@@ -279,6 +325,13 @@ struc worker
     .server:            resq 1
     .thread:            resq 1  ; pthread_t
     .queue:             resq 1  ; completions posted by other threads (a lock-free stack)
+    .sleeping:          resq 1  ; 1 (low dword) while the worker waits or is about to: a thread that
+                                ; posts a completion rings the eventfd only then (ha_notify_worker);
+                                ; a busy worker takes its queue at the end of every turn instead
+    .batch:             resq 1  ; HA_DELIVER_BATCH and _RING: the turn's deferred exchanges
+                                ; (HA_BATCH_MAX pointers), delivered at the turn's end
+    .batch_count:       resq 1  ; how many (low dword)
+    .ring:              resq 1  ; HA_DELIVER_RING: this worker's ring (struc ring), else 0
     .lru_head:          resq 1  ; the connection whose deadline comes first
     .lru_tail:          resq 1
     .conn_count:        resq 1
@@ -403,7 +456,7 @@ struc completion
     .body:              resq 1  ; HTTP/2: the body, in this block
     .body_length:       resq 1
     .close:             resd 1  ; HTTP/1.1: the response closes the connection
-    .status:            resd 1  ; HTTP/2: the status
+    .status:            resd 1  ; HTTP/2: the status; 0: httpasm_exchange_refuse's REFUSED_STREAM
     .field_count:       resd 1
     .pad:               resd 1
 endstruc
@@ -543,6 +596,8 @@ extern ha_conn_respond      ; (rdi = conn, esi = status, rdx = fields, ecx = cou
 extern ha_lru_touch         ; (rdi = conn): the deadline moves to now + idle, to the list's tail
 extern ha_conn_expire       ; (rdi = conn) -> eax 1 kept (a new window), 0 to close: its deadline passed
 extern ha_set_interest      ; (rdi = conn): the events waited for follow the connection's flags
+extern ha_collect           ; (rdi = worker, rsi = exchange, deferred): batch or ring delivery - it joins
+                            ;   the turn's list (server.asm), delivered at once when the list is full
 extern ha_interest_mask     ; (rdi = conn) -> esi: those events (EPOLL* = POLL*); clobbers ecx
 extern ha_uring_open        ; (rdi = worker) -> eax 0 or -errno: the worker's ring (uring.asm)
 extern ha_uring_close       ; (rdi = worker): unmaps and closes the ring; .uring becomes 0

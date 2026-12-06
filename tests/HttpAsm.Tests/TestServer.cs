@@ -97,6 +97,14 @@ internal sealed unsafe class Exchange
     /// <returns>0, or -EINVAL outside the handler.</returns>
     public int Defer() => Native.ExchangeDefer(pointer);
 
+    /// <summary>Refuses the request unprocessed (httpasm_exchange_refuse): HTTP/1.1 gets the status
+    /// and Retry-After, HTTP/2 a REFUSED_STREAM reset. Inside the handler, or after <see cref="Defer"/>
+    /// from any thread; once, as an answer.</summary>
+    /// <param name="status">400-599.</param>
+    /// <param name="retryAfter">Retry-After in seconds; 0: none.</param>
+    /// <returns>0, or the library's negative error.</returns>
+    public int Refuse(int status, uint retryAfter = 0) => Native.ExchangeRefuse(pointer, (ushort)status, retryAfter);
+
     /// <summary>
     /// The native exchange, for a test that calls the C ABI itself (a NULL argument, say).
     /// </summary>
@@ -208,6 +216,11 @@ internal sealed unsafe class TestServer : IDisposable
 
     /// <summary>The port the server listens on.</summary>
     public int Port { get; }
+
+    /// <summary>The native server, for a test that calls the C ABI on it itself (an argument a
+    /// handler-delivery server must refuse, say).</summary>
+    /// <remarks>Valid until <see cref="Dispose"/>; a test must not use it after that.</remarks>
+    public nint Pointer => server;
 
     /// <summary>What its workers use now: <see cref="ServerIo.Uring"/>, <see cref="ServerIo.Epoll"/>,
     /// <see cref="ServerIo.Mixed"/> (the kernel refused some workers' rings), or

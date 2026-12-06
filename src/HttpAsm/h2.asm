@@ -2524,8 +2524,9 @@ h2_body_ended:
 
 ; -----------------------------------------------------------------------------
 ; h2_dispatch: a whole request goes to the handler, as an exchange with the stream's request,
-; body and trailers. A deferral counts on the connection (it stays allocated while any is
-; outstanding); a handler that returns without an answer gets 500 for its stream only.
+; body and trailers (under batch or ring delivery it is deferred at once and joins the turn's
+; list instead: ha_collect). A deferral counts on the connection (it stays allocated while any
+; is outstanding); a handler that returns without an answer gets 500 for its stream only.
 ;   In: rbx = conn, r12 = h2, rdi = stream. Clobbers every caller-saved register.
 ; -----------------------------------------------------------------------------
 align 16
@@ -2555,10 +2556,12 @@ h2_dispatch:
     mov     [r14 + exchange.trailers], rax
     mov     eax, [r13 + h2stream.trailer_count]
     mov     [r14 + exchange.trailer_count], eax
-    mov     dword [r14 + exchange.state], X_IN_HANDLER
-    or      dword [r13 + h2stream.flags], HSF_DISPATCHED | HSF_IN_HANDLER
     mov     r15, [rbx + conn.worker]
     mov     r15, [r15 + worker.server]
+    cmp     dword [r15 + server.delivery], HA_DELIVER_HANDLER
+    jne     .collect
+    mov     dword [r14 + exchange.state], X_IN_HANDLER
+    or      dword [r13 + h2stream.flags], HSF_DISPATCHED | HSF_IN_HANDLER
     mov     rdi, [r15 + server.context]
     mov     rsi, r14
     call    [r15 + server.handler]
@@ -2587,6 +2590,18 @@ h2_dispatch:
     and     dword [r13 + h2stream.flags], ~HSF_IN_HANDLER
     or      dword [r13 + h2stream.flags], HSF_DEFERRED
     inc     dword [rbx + conn.deferred]
+    jmp     .out
+.collect:
+    ; Batch or ring delivery (server.asm's header): deferred by the worker itself, as a
+    ; handler's httpasm_exchange_defer would, and handed over at the turn's end with the turn's
+    ; others. The stream and the connection count the deferral first: ha_collect delivers a
+    ; full list at once, and an answer given then is only posted, for the turn's end to take.
+    mov     dword [r14 + exchange.state], X_DEFERRED
+    or      dword [r13 + h2stream.flags], HSF_DISPATCHED | HSF_DEFERRED
+    inc     dword [rbx + conn.deferred]
+    mov     rdi, [rbx + conn.worker]
+    mov     rsi, r14
+    call    ha_collect
 .out:
     pop     r15
     pop     r14
@@ -3265,6 +3280,8 @@ h2_stream_done:
 ; -----------------------------------------------------------------------------
 ; ha_h2_completion: a deferred stream's answer, posted by another thread, on the worker. A
 ; stream detached meanwhile (reset, or its connection closed) is freed and the answer dropped.
+; A completion with status 0 is httpasm_exchange_refuse's: the stream is reset with
+; REFUSED_STREAM instead of answered.
 ;   In: rdi = conn, rsi = the completion (fields and body inside it). The caller frees the
 ;   completion and adjusts conn.deferred. Clobbers every caller-saved register.
 ; -----------------------------------------------------------------------------
@@ -3285,6 +3302,8 @@ ha_h2_completion:
 .live:
     and     dword [r13 + h2stream.flags], ~HSF_DEFERRED
     mov     dword [r13 + h2stream.exchange + exchange.state], X_RESPONDED
+    cmp     dword [r12 + completion.status], 0
+    je      .refused                        ; httpasm_exchange_refuse's: no answer has status 0
     sub     rsp, 16
     mov     rax, [r12 + completion.body_length]
     mov     [rsp], rax
@@ -3298,11 +3317,17 @@ ha_h2_completion:
     add     rsp, 16
     test    eax, eax
     jz      .out
-    mov     r12, [rbx + conn.h2]            ; no memory for it: the stream is reset
+    mov     esi, H2_INTERNAL_ERROR          ; no memory for it: the stream is reset
+    jmp     .reset
+.refused:
+    ; Refused unprocessed (overload): RST_STREAM(REFUSED_STREAM), which tells the client no
+    ; part of the request was acted on, so it may send it again (RFC 9113 8.7).
+    mov     esi, H2_REFUSED_STREAM
+.reset:
+    mov     r12, [rbx + conn.h2]
     test    r12, r12
     jz      .out
     mov     edi, [r13 + h2stream.id]
-    mov     esi, H2_INTERNAL_ERROR
     call    h2_stream_error
 .out:
     pop     r13

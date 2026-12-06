@@ -1324,6 +1324,8 @@ ha_conn_process:
     lea     rax, [rbx + conn.request]
     mov     [r14 + exchange.request], rax
     mov     qword [r14 + exchange.stream], 0
+    cmp     dword [r13 + server.delivery], HA_DELIVER_HANDLER
+    jne     .collect
     mov     dword [r14 + exchange.state], X_IN_HANDLER
     mov     rdi, [r13 + server.context]
     mov     rsi, r14
@@ -1352,6 +1354,21 @@ ha_conn_process:
     inc     dword [rbx + conn.deferred]
     mov     rdi, rbx
     call    ha_set_interest                 ; stop reading until the response comes
+    jmp     .out
+.collect:
+    ; Batch or ring delivery (server.asm's header): the worker defers the exchange itself, as a
+    ; handler's httpasm_exchange_defer would, and the turn's end hands it over with the turn's
+    ; others. The connection counts the deferral before ha_collect, whose full list is delivered
+    ; at once: an answer given then (the batch handler's, a full ring's refusal) is only posted,
+    ; and taken by the turn's end, when the connection already waits for it.
+    mov     dword [r14 + exchange.state], X_DEFERRED
+    or      dword [rbx + conn.flags], C_DEFERRED
+    inc     dword [rbx + conn.deferred]
+    mov     rdi, rbx
+    call    ha_set_interest                 ; stop reading until the response comes
+    mov     rdi, [rbx + conn.worker]
+    mov     rsi, r14
+    call    ha_collect
     jmp     .out
 
 .h2:

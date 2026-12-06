@@ -5,14 +5,15 @@
 ; At once: the response is written straight into the connection's output buffer, on the
 ; worker's thread. Later: the caller's thread serializes the response itself (the writer is
 ; pure: no worker state is touched), posts it to the connection's worker on a lock-free stack,
-; and rings the worker's eventfd. The worker appends the octets and resumes the connection.
+; and rings the worker's eventfd if the worker sleeps (ha_notify_worker; a busy worker takes its
+; stack at the end of its turn). The worker appends the octets and resumes the connection.
 ; Pipelined requests behind a deferred one wait for it: responses leave in request order.
 ; =============================================================================
 default rel
 %include "httpasm.inc"
 %include "internal/driver.inc"
 
-extern ha_wake_worker
+extern ha_notify_worker
 
 section .text
 
@@ -262,14 +263,15 @@ httpasm_exchange_respond:
     test    dword [rsp + httpasm_response.flags], HTTPASM_RESPONSE_CLOSE
     setnz   cl
     mov     [r13 + completion.close], ecx
-    ; Post it: push onto the worker's lock-free stack, then ring the worker.
+    ; Post it: push onto the worker's lock-free stack, then ring the worker if it sleeps (the
+    ; locked push orders the flag's load after it: ha_notify_worker says why that loses no wake).
     mov     rdi, [rax + conn.worker]
 .push:
     mov     rax, [rdi + worker.queue]
     mov     [r13 + completion.next], rax
     lock cmpxchg [rdi + worker.queue], r13
     jnz     .push
-    call    ha_wake_worker
+    call    ha_notify_worker
     xor     eax, eax
     jmp     .out
 .refused:
@@ -380,7 +382,7 @@ httpasm_exchange_respond:
     mov     [r13 + completion.next], rax
     lock cmpxchg [rdi + worker.queue], r13
     jnz     .h2_push
-    call    ha_wake_worker
+    call    ha_notify_worker                ; rings only a sleeping worker, as HTTP/1.1's push
     xor     eax, eax
     jmp     .out
 .h2_refused:
@@ -400,3 +402,156 @@ httpasm_exchange_respond:
     pop     rbx
     ret
 .end:
+
+; -----------------------------------------------------------------------------
+; int httpasm_exchange_refuse(httpasm_exchange *exchange, uint16_t status, uint32_t retry_after)
+;   Refuses the request unprocessed, the way its version refuses (the owner's pick for overload,
+;   docs/DESIGN.md section 7): HTTP/1.1 answers status (400-599: 503 for an overloaded server, RFC
+;   9110 15.6.4; 429 for a client asking too much, RFC 6585 4), explained as the server's own
+;   refusals are - its reason phrase as text/plain (RFC9110-15.5-1#1, 15.6-1#1, RFC6585-4-p2#1)
+;   - and, when retry_after is not 0, Retry-After: retry_after seconds (RFC 9110 10.2.3); HTTP/2
+;   resets the stream with REFUSED_STREAM (RFC 9113 8.7: not processed, so the client may retry
+;   it, a POST included), whatever the status - a status would tell the client it was handled.
+;   Inside the handler or after httpasm_exchange_defer, from any thread; once, as an answer is.
+;   HTTP/2's reset is posted, inside the handler too (the stream's state is the worker's: it
+;   resets the stream at its turn's end, ha_h2_completion reading status 0 as the refusal), so a
+;   handler that refuses returns as one that deferred and was answered.
+;   Returns 0; -EINVAL when the status is not 400-599, or the exchange was answered already or
+;   never deferred outside its handler; -ENOMEM (nothing sent: it may be refused or answered again).
+;   The caller vouches that nothing acted on the request: RFC 9113 8.7-5 lets a server say a
+;   stream was not processed only when it can guarantee it (the client may send it again), and
+;   only the caller knows (httpasm.h's footgun). The library's own caller - a full ring
+;   (server.asm's deliver_refuse) - refuses before anything saw the request.
+; -----------------------------------------------------------------------------
+XR_FIELDS   equ 0       ; httpasm_field[2] (64): Content-Type when the status has a phrase, Retry-After
+XR_DIGITS   equ 64      ; Retry-After's value: up to 10 digits (a uint32_t), ending at XR_DIGITS + 10
+XR_STATE    equ 76      ; HTTP/2: the state the claim found, restored if no memory is left
+XR_FRAME    equ 80      ; entered at 8 past 16, one push: 80 more leaves rsp aligned for the calls
+
+global httpasm_exchange_refuse:function (httpasm_exchange_refuse.end - httpasm_exchange_refuse)
+align 16
+httpasm_exchange_refuse:
+    push    rbx
+    sub     rsp, XR_FRAME
+    mov     rbx, rdi                        ; the exchange
+    movzx   esi, si                         ; a uint16_t: the register's upper bits are not the caller's promise
+    lea     eax, [rsi - 400]
+    cmp     eax, 200
+    jae     .invalid                        ; not a client or server error: no refusal
+    cmp     qword [rbx + exchange.stream], 0
+    jne     .h2
+    ; HTTP/1.1: an ordinary answer, so httpasm_exchange_respond decides the rest (now or posted,
+    ; the states, HEAD's missing body, the framing). The registers carry it across the leaf
+    ; ha_status_reason (rax, rcx, rdx only): esi the status, r8 and r9 the phrase, r11d the delay.
+    mov     r11d, edx                       ; retry_after
+    mov     edi, esi
+    call    ha_status_reason                ; rax = the phrase (valid even when empty), edx = its length
+    mov     r8, rax                         ; the body: the phrase
+    mov     r9d, edx
+    xor     ecx, ecx                        ; the fields so far
+    test    r9d, r9d
+    jz      .no_reason                      ; a status with no registered phrase: nothing to explain
+    lea     rax, [rel s_content_type]
+    mov     [rsp + XR_FIELDS + httpasm_field.name], rax
+    lea     rax, [rel s_text_plain]
+    mov     [rsp + XR_FIELDS + httpasm_field.value], rax
+    mov     dword [rsp + XR_FIELDS + httpasm_field.name_length], 12
+    mov     dword [rsp + XR_FIELDS + httpasm_field.value_length], 10
+    mov     dword [rsp + XR_FIELDS + httpasm_field.id], 0       ; id and flags: none
+    mov     dword [rsp + XR_FIELDS + httpasm_field.reserved], 0
+    mov     ecx, 1
+.no_reason:
+    test    r11d, r11d
+    jz      .answer
+    ; The seconds in decimal, written backwards from the digits' end (div uses eax and edx).
+    mov     eax, r11d
+    lea     r10, [rsp + XR_DIGITS + 10]
+    mov     r11d, 10
+.digit:
+    xor     edx, edx
+    div     r11d
+    add     dl, '0'
+    dec     r10
+    mov     [r10], dl
+    test    eax, eax
+    jnz     .digit
+    mov     eax, ecx
+    shl     eax, 5                          ; its record: after the Content-Type's, if there is one
+    lea     rdi, [rsp + XR_FIELDS + rax]
+    lea     rax, [rel s_retry_after]
+    mov     [rdi + httpasm_field.name], rax
+    mov     [rdi + httpasm_field.value], r10
+    mov     dword [rdi + httpasm_field.name_length], 11
+    lea     rax, [rsp + XR_DIGITS + 10]
+    sub     rax, r10
+    mov     [rdi + httpasm_field.value_length], eax
+    mov     dword [rdi + httpasm_field.id], 0
+    mov     dword [rdi + httpasm_field.reserved], 0
+    inc     ecx
+.answer:
+    mov     rdi, rbx
+    lea     rdx, [rsp + XR_FIELDS]          ; the fields (read up to ecx)
+    call    httpasm_exchange_respond        ; esi, ecx, r8, r9 as set; its answer is this function's
+    jmp     .out
+
+.h2:
+    ; Claimed first, as an answer is, so a refusal cannot race another thread's answer: from
+    ; X_DEFERRED (any thread) or X_IN_HANDLER (only the handler's own thread holds that state).
+    mov     eax, X_DEFERRED
+    mov     ecx, X_POSTED
+    lock cmpxchg [rbx + exchange.state], ecx
+    jz      .claimed                        ; eax = X_DEFERRED, the state found
+    cmp     eax, X_IN_HANDLER
+    jne     .invalid                        ; answered already, or not deferred outside its handler
+    mov     dword [rbx + exchange.state], X_POSTED
+.claimed:
+    mov     [rsp + XR_STATE], eax
+    mov     edi, completion_size
+    call    malloc wrt ..plt
+    test    rax, rax
+    jz      .no_memory
+    ; The refusal's completion: status 0 (no answer has it), nothing else to carry.
+    mov     rcx, [rbx + exchange.conn]
+    mov     [rax + completion.conn], rcx
+    mov     rcx, [rbx + exchange.stream]
+    mov     [rax + completion.stream], rcx
+    xor     ecx, ecx
+    mov     [rax + completion.length], rcx
+    mov     [rax + completion.fields], rcx
+    mov     [rax + completion.body], rcx
+    mov     [rax + completion.body_length], rcx
+    mov     [rax + completion.close], ecx
+    mov     [rax + completion.status], ecx
+    mov     [rax + completion.field_count], ecx
+    mov     rdx, rax
+    mov     rcx, [rbx + exchange.conn]
+    mov     rdi, [rcx + conn.worker]
+.push:
+    ; Posted as every answer is: onto the worker's lock-free stack, ringing it only if it sleeps.
+    mov     rax, [rdi + worker.queue]
+    mov     [rdx + completion.next], rax
+    lock cmpxchg [rdi + worker.queue], rdx
+    jnz     .push
+    call    ha_notify_worker
+    xor     eax, eax
+    jmp     .out
+.no_memory:
+    ; Nothing was posted: the exchange goes back to the state the claim found (the handler can
+    ; still answer it, or refuse it again).
+    mov     eax, [rsp + XR_STATE]
+    mov     [rbx + exchange.state], eax
+    mov     eax, -ENOMEM
+    jmp     .out
+.invalid:
+    mov     eax, -EINVAL
+.out:
+    add     rsp, XR_FRAME
+    pop     rbx
+    ret
+.end:
+
+section .rodata
+; An HTTP/1.1 refusal's fields (httpasm_exchange_refuse), spelled as connection.asm's own refusals.
+s_content_type: db "Content-Type"
+s_text_plain:   db "text/plain"
+s_retry_after:  db "Retry-After"

@@ -28,6 +28,11 @@ struc httpasm_server_options
     .min_data_rate:     resd 1  ; octets a second a transfer keeps to outlive idle_timeout_ms; default 240
     .reserved:          resd 1
     .tls:               resq 1  ; HTTPS (M2 step 5): const httpasm_tls13_server_config *, or 0 for cleartext
+    ; How requests reach the caller (httpasm.h): exactly one of .handler, .batch_handler and .ring_slots.
+    .batch_handler:     resq 1  ; void (*)(void *context, httpasm_exchange *const *exchanges, uint32_t count)
+    .ring_slots:        resd 1  ; a power of two, 16 to 65536: each worker's ring (httpasm_ring_take)
+    .refusal_status:    resw 1  ; a full ring's HTTP/1.1 answer: 0 = 503, or 400-599 (HTTP/2: REFUSED_STREAM)
+    .refusal_retry_after: resw 1 ; its Retry-After in seconds; 0: none
 endstruc
 
 ; httpasm_server_options.flags
@@ -385,11 +390,14 @@ extern httpasm_server_port          ; uint16_t (server)
 extern httpasm_server_io            ; uint32_t (server): HTTPASM_SERVER_IO_*
 extern httpasm_server_stop          ; void (server)
 extern httpasm_server_destroy       ; void (server)
+extern httpasm_server_workers       ; uint32_t (server): the workers (one ring each under ring delivery)
+extern httpasm_ring_take            ; int (server, worker, exchanges, max, timeout_ms): ring delivery's taker
 extern httpasm_exchange_request     ; const httpasm_request * (exchange)
 extern httpasm_exchange_body        ; const uint8_t * (exchange, size_t *length)
 extern httpasm_exchange_trailers    ; const httpasm_field * (exchange, uint32_t *count)
 extern httpasm_exchange_defer       ; int (exchange)
 extern httpasm_exchange_respond     ; int (exchange, status, fields, count, body, length)
+extern httpasm_exchange_refuse      ; int (exchange, status, retry_after): 4xx/5xx (HTTP/1.1), REFUSED_STREAM (HTTP/2)
 extern httpasm_exchange_tls         ; const httpasm_tls13_connection * (exchange): HTTPS's state, or 0
 extern httpasm_client_connect       ; httpasm_client * (address, port, timeout_ms, int *error)
 extern httpasm_client_send          ; int (client, request, body, length, response)

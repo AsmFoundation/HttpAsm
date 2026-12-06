@@ -3126,6 +3126,26 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_server_destroy")]
     internal static partial void ServerDestroy(nint server);
 
+    /// <summary>uint32_t httpasm_server_workers(server): how many workers (each with its ring under
+    /// ring delivery), fixed at create.</summary>
+    /// <param name="server">The server.</param>
+    /// <returns>The count, at least 1.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_server_workers")]
+    internal static partial uint ServerWorkers(nint server);
+
+    /// <summary>int httpasm_ring_take(server, worker, out, max, timeout_ms) (the ASP.NET Core server's
+    /// P0 rivals): up to <paramref name="max"/> deferred exchanges from a worker's ring, waiting while
+    /// it is empty. A blocking call: a normal P/Invoke, so a GC never waits for it.</summary>
+    /// <param name="server">The server (ring delivery).</param>
+    /// <param name="worker">The ring's worker, from 0.</param>
+    /// <param name="exchanges">Receives the exchanges.</param>
+    /// <param name="max">The room in <paramref name="exchanges"/>.</param>
+    /// <param name="timeoutMs">How long to wait: 0 not at all, below 0 until one comes.</param>
+    /// <returns>How many it took; 0 when the time ran out; -125 (ECANCELED) once the server stopped
+    /// and the ring is empty; -22 (EINVAL) for arguments it refuses.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_ring_take")]
+    internal static partial int RingTake(nint server, uint worker, nint* exchanges, uint max, int timeoutMs);
+
     /// <summary>const httpasm_request *httpasm_exchange_request(exchange).</summary>
     /// <param name="exchange">The exchange.</param>
     /// <returns>The request.</returns>
@@ -3162,6 +3182,15 @@ internal static unsafe partial class Native
     /// <returns>0 or a negative error.</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_exchange_respond")]
     internal static partial int ExchangeRespond(nint exchange, ushort status, HttpField* fields, uint count, byte* body, nuint length);
+
+    /// <summary>int httpasm_exchange_refuse(exchange, status, retry_after): HTTP/1.1 answers the status
+    /// with no content (and Retry-After when not 0), HTTP/2 resets the stream with REFUSED_STREAM.</summary>
+    /// <param name="exchange">The exchange.</param>
+    /// <param name="status">400-599.</param>
+    /// <param name="retryAfter">Retry-After in seconds; 0: none.</param>
+    /// <returns>0; -EINVAL for a status outside 400-599 or an exchange not answerable; -ENOMEM.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_exchange_refuse")]
+    internal static partial int ExchangeRefuse(nint exchange, ushort status, uint retryAfter);
 
     /// <summary>const httpasm_tls13_connection *httpasm_exchange_tls(const httpasm_exchange
     /// *exchange): HTTPS's state of the exchange's connection, or NULL on cleartext.</summary>

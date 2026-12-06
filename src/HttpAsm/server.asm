@@ -19,6 +19,13 @@
 ; connection code (connection.asm): only the waiting, and who issues the receives and sends,
 ; differ.
 ;
+; Delivery: by default each complete request is one call of the options' handler, on its
+; worker. With a batch_handler or ring_slots instead (rivals the ASP.NET Core server's P0
+; measures, docs/DESIGN.md section 7; the losers go), the worker defers each request itself
+; and hands the turn's requests over together at the turn's end (ha_collect, ha_deliver): one
+; batch_handler call, or a publish into the worker's ring, from which one caller thread per
+; worker takes them (httpasm_ring_take).
+;
 ; Stopping: httpasm_server_stop sets the server's stop flag and wakes every worker through its
 ; eventfd. A worker then closes its listener (shut first, so that no copy of its descriptor a
 ; forked child holds keeps it listening: begin_stop) and the connections that are between
@@ -99,10 +106,11 @@ cpu_count:
 
 ; -----------------------------------------------------------------------------
 ; httpasm_server *httpasm_server_create(const httpasm_server_options *options, int *error)
-;   A server with these options, not started. NULL on failure with *error = -errno (EINVAL: no
-;   handler, or a TLS configuration init has not filled - its memory 0; ENOMEM; EMFILE/ENFILE:
-;   no descriptor for a worker's eventfd). error may be NULL. See httpasm.h for the options'
-;   defaults.
+;   A server with these options, not started. NULL on failure with *error = -errno (EINVAL: not
+;   exactly one of handler, batch_handler and ring_slots, ring_slots not a power of two from 16
+;   to 65536, refusal_status neither 0 nor 400-599, or a TLS configuration init has not filled -
+;   its memory 0; ENOMEM; EMFILE/ENFILE: no descriptor for a worker's eventfd). error may be
+;   NULL. See httpasm.h for the options' defaults.
 ; -----------------------------------------------------------------------------
 global httpasm_server_create:function (httpasm_server_create.end - httpasm_server_create)
 align 16
@@ -115,8 +123,42 @@ httpasm_server_create:
     mov     eax, -EINVAL
     test    r12, r12
     jz      .fail
+    ; How requests reach the caller: exactly one way (httpasm.h). Two would leave it unsaid which
+    ; one a request takes, and none would leave every request unanswered.
+    xor     ecx, ecx                        ; the ways the options give
     cmp     qword [r12 + httpasm_server_options.handler], 0
-    je      .fail
+    je      .no_handler
+    inc     ecx
+.no_handler:
+    cmp     qword [r12 + httpasm_server_options.batch_handler], 0
+    je      .no_batch
+    inc     ecx
+.no_batch:
+    mov     edx, [r12 + httpasm_server_options.ring_slots]
+    test    edx, edx
+    jz      .no_ring
+    inc     ecx
+    ; A power of two (a slot's index is the position masked: no division per request), from 16
+    ; (room for a turn's worth on a quiet worker) to 65536 (512 KiB of slots a worker).
+    cmp     edx, 16
+    jb      .fail
+    cmp     edx, 65536
+    ja      .fail
+    lea     r8d, [rdx - 1]
+    test    edx, r8d
+    jnz     .fail
+.no_ring:
+    cmp     ecx, 1
+    jne     .fail
+    ; A full ring's answer: 0 (503) or a client or server error the caller picked (429, ...).
+    ; Anything else would tell the client the request succeeded or moved, unanswered.
+    movzx   ecx, word [r12 + httpasm_server_options.refusal_status]
+    test    ecx, ecx
+    jz      .refusal_checked
+    sub     ecx, 400
+    cmp     ecx, 200
+    jae     .fail
+.refusal_checked:
     ; HTTPS: a configuration httpasm_tls13_server_config_init filled (it sizes a connection's
     ; memory; each connection's httpasm_tls13_server_init checks the rest against it again)
     mov     rcx, [r12 + httpasm_server_options.tls]
@@ -162,6 +204,27 @@ httpasm_server_create:
     mov     [rbx + server.limits + 8], rax
     mov     rax, [r12 + httpasm_server_options.tls]
     mov     [rbx + server.tls], rax         ; kept by pointer: it outlives the server (httpasm.h)
+    ; The delivery (checked above: exactly one way given), and a full ring's answer.
+    mov     rax, [r12 + httpasm_server_options.batch_handler]
+    mov     [rbx + server.batch_handler], rax
+    mov     ecx, HA_DELIVER_BATCH
+    test    rax, rax
+    jnz     .delivery_known
+    mov     ecx, HA_DELIVER_RING
+    cmp     dword [r12 + httpasm_server_options.ring_slots], 0
+    jne     .delivery_known
+    mov     ecx, HA_DELIVER_HANDLER
+.delivery_known:
+    mov     [rbx + server.delivery], ecx
+    mov     eax, [r12 + httpasm_server_options.ring_slots]
+    mov     [rbx + server.ring_slots], eax
+    movzx   eax, word [r12 + httpasm_server_options.refusal_status]
+    mov     ecx, 503
+    test    eax, eax
+    cmovz   eax, ecx
+    mov     [rbx + server.refusal_status], eax
+    movzx   eax, word [r12 + httpasm_server_options.refusal_retry_after]
+    mov     [rbx + server.refusal_retry], eax
     mov     eax, [r12 + httpasm_server_options.workers]
     test    eax, eax
     jnz     .count_set
@@ -211,6 +274,57 @@ httpasm_server_create:
     mov     eax, r12d
     jmp     .fail
 .created:
+    ; Batch and ring delivery: each worker's list of the turn's requests (HA_BATCH_MAX
+    ; pointers, ha_collect), and under ring delivery its ring - three cache lines of positions
+    ; and flags, then the slots - 64-octet aligned, so that no other memory shares its lines.
+    cmp     dword [rbx + server.delivery], HA_DELIVER_HANDLER
+    je      .made
+    xor     r12d, r12d                      ; the worker
+.lists:
+    cmp     r12d, [rbx + server.worker_count]
+    jae     .made
+    mov     edi, HA_BATCH_MAX
+    mov     esi, 8
+    call    calloc wrt ..plt
+    test    rax, rax
+    jz      .lists_failed
+    imul    rcx, r12, worker_size
+    add     rcx, [rbx + server.workers]
+    mov     [rcx + worker.batch], rax
+    cmp     dword [rbx + server.delivery], HA_DELIVER_RING
+    jne     .next_list
+    sub     rsp, 16                         ; posix_memalign's answer (16: rsp stays aligned)
+    mov     rdi, rsp
+    mov     esi, 64
+    mov     edx, [rbx + server.ring_slots]
+    lea     rdx, [ring_size + rdx*8]
+    call    posix_memalign wrt ..plt
+    mov     rcx, [rsp]                      ; the ring (unset when it failed: not used then)
+    add     rsp, 16
+    test    eax, eax
+    jnz     .lists_failed                   ; ENOMEM: the alignment, a power of two, is valid
+    ; Empty and open; the slots need no clearing (a slot is read only after its publish).
+    xor     eax, eax
+    mov     [rcx + ring.head], rax
+    mov     [rcx + ring.tail], rax
+    mov     [rcx + ring.sleeping], eax
+    mov     [rcx + ring.signal], eax
+    mov     [rcx + ring.closed], eax
+    mov     eax, [rbx + server.ring_slots]
+    dec     eax
+    mov     [rcx + ring.mask], rax
+    imul    rdx, r12, worker_size
+    add     rdx, [rbx + server.workers]
+    mov     [rdx + worker.ring], rcx
+.next_list:
+    inc     r12d
+    jmp     .lists
+.lists_failed:
+    mov     rdi, rbx
+    call    free_server                     ; frees the lists and rings made so far, and the rest
+    mov     eax, -ENOMEM
+    jmp     .fail
+.made:
     mov     rax, rbx
     jmp     .out
 .no_memory_free:
@@ -250,6 +364,13 @@ worker_open:
     mov     dword [rbx + worker.stopping], 0
     mov     qword [rbx + worker.stop_deadline], 0
     mov     qword [rbx + worker.accept_resume], 0   ; a new listener is watched from the start
+    ; Ring delivery: a ring a stop closed opens again (its taker of this run waits instead of
+    ; hearing -ECANCELED). What the last run's taker left in it stays, to be taken.
+    mov     rax, [rbx + worker.ring]
+    test    rax, rax
+    jz      .ring_open
+    mov     dword [rax + ring.closed], 0
+.ring_open:
     ; io_uring only when the options ask for it; a kernel without it (or a seccomp profile
     ; refusing it, or a user past RLIMIT_MEMLOCK where the kernel charges rings to it) leaves
     ; the worker on epoll,
@@ -398,8 +519,9 @@ close_worker:
     ret
 
 ; -----------------------------------------------------------------------------
-; free_server: closes every worker's eventfd and frees the workers and the server. The server
-; must not run, and no completion may wait on a queue (drain_queues).
+; free_server: closes every worker's eventfd and frees the workers (their HTTP/2 scratch, and
+; batch and ring delivery's lists and rings) and the server. The server must not run, no
+; completion may wait on a queue (drain_queues), and no thread may be in httpasm_ring_take.
 ;   In: rdi = server (its workers array may be NULL). Clobbers every caller-saved register.
 ; -----------------------------------------------------------------------------
 align 16
@@ -431,6 +553,13 @@ free_server:
     call    free wrt ..plt
     imul    rcx, r13, worker_size
     mov     rdi, [r12 + rcx + worker.h2_out]
+    call    free wrt ..plt
+    ; Batch and ring delivery's list and ring (0 under handler delivery, or not made yet).
+    imul    rcx, r13, worker_size
+    mov     rdi, [r12 + rcx + worker.batch]
+    call    free wrt ..plt
+    imul    rcx, r13, worker_size
+    mov     rdi, [r12 + rcx + worker.ring]
     call    free wrt ..plt
 .next:
     inc     r13d
@@ -615,6 +744,298 @@ ha_wake_worker:
 .end:
 
 ; -----------------------------------------------------------------------------
+; notify_worker: after a completion was pushed on a worker's queue, rings its eventfd only if
+; the worker sleeps or is about to (worker.sleeping); a busy worker takes the queue at the end
+; of its turn without being woken (worker_main), so a busy server makes no system call per
+; answer. The pair cannot lose a wake: the push is a locked instruction (a full barrier) before
+; this load, and the worker's announcement is an xchg (a full barrier) before its last look at
+; the queue - either the worker sees the completion, or this sees it about to sleep.
+;   In: rdi = worker, after the push. Clobbers caller-saved registers.
+; -----------------------------------------------------------------------------
+global ha_notify_worker:function hidden (ha_notify_worker.end - ha_notify_worker)
+ha_notify_worker:
+    cmp     dword [rdi + worker.sleeping], 0
+    jne     ha_wake_worker
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; uint32_t httpasm_server_workers(const httpasm_server *server)
+;   How many workers the server has - fixed at create, so a ring delivery's caller starts one
+;   taker per worker (httpasm_ring_take's worker runs from 0 to this, less 1).
+; -----------------------------------------------------------------------------
+global httpasm_server_workers:function (httpasm_server_workers.end - httpasm_server_workers)
+align 16
+httpasm_server_workers:
+    mov     eax, [rdi + server.worker_count]
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_collect: batch or ring delivery (the ASP.NET Core server's P0, docs/DESIGN.md section 7) -
+; a complete request its worker deferred itself joins the turn's list; the turn's end hands the
+; list over (worker_main's .events_done). A full list goes at once (HTTP/2 can complete up to
+; HA_H2_MAX_STREAMS requests in one read, more than the list holds).
+;   In: rdi = worker, rsi = exchange (X_DEFERRED; its connection already counts the deferral).
+;   Clobbers every caller-saved register when the list is delivered (rax, rcx otherwise); keeps
+;   rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+global ha_collect:function hidden (ha_collect.end - ha_collect)
+align 16
+ha_collect:
+    mov     eax, [rdi + worker.batch_count]
+    mov     rcx, [rdi + worker.batch]
+    mov     [rcx + rax*8], rsi
+    inc     eax
+    mov     [rdi + worker.batch_count], eax
+    cmp     eax, HA_BATCH_MAX
+    jae     ha_deliver                      ; full: delivered now (a tail call, rdi = worker)
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_deliver: hands the turn's deferred requests (worker.batch) to the caller and empties the
+; list: one batch_handler call with all of them (HA_DELIVER_BATCH), or published into the
+; worker's ring for its taker (HA_DELIVER_RING), whose wake costs a system call only while the
+; taker sleeps. A request the ring has no room for is answered at once with the options'
+; refusal (deliver_refuse) and never reaches the caller: the worker never waits for its taker.
+;   In: rdi = worker, its list not empty. Clobbers every caller-saved register; keeps rbx, rbp,
+;   r12-r15.
+; -----------------------------------------------------------------------------
+align 16
+ha_deliver:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15                             ; five pushes: rsp is 16-byte aligned for the calls
+    mov     rbx, rdi
+    mov     r12, [rbx + worker.server]
+    mov     r13d, [rbx + worker.batch_count]
+    ; Emptied before the hand-over: nothing the batch handler can do adds to the list (an
+    ; answer only posts to the queue; requests are parsed by this worker's loop alone), and
+    ; the list is this worker's to fill again afterwards.
+    mov     dword [rbx + worker.batch_count], 0
+    cmp     dword [r12 + server.delivery], HA_DELIVER_RING
+    je      .ring
+    mov     rdi, [r12 + server.context]
+    mov     rsi, [rbx + worker.batch]
+    mov     edx, r13d
+    call    [r12 + server.batch_handler]
+    jmp     .out
+.ring:
+    mov     r14, [rbx + worker.ring]
+    mov     rax, [r14 + ring.tail]          ; this thread alone writes it
+    mov     rcx, rax
+    sub     rcx, [r14 + ring.head]          ; the slots still taken (the taker frees them later)
+    mov     rdx, [r14 + ring.mask]
+    lea     r15, [rdx + 1]
+    sub     r15, rcx                        ; the slots free
+    cmp     r15, r13
+    jbe     .room                           ; r13's upper half is 0 (a dword load filled it)
+    mov     r15, r13                        ; all of the list fits
+.room:
+    mov     rsi, [rbx + worker.batch]
+    xor     ecx, ecx
+.copy:
+    cmp     rcx, r15
+    jae     .copied
+    lea     r8, [rax + rcx]
+    and     r8, rdx
+    mov     r9, [rsi + rcx*8]
+    mov     [r14 + ring.slots + r8*8], r9
+    inc     rcx
+    jmp     .copy
+.copied:
+    test    r15, r15
+    jz      .refuse                         ; full: nothing published, nobody to wake
+    add     rax, r15
+    ; Publish. The xchg is a full barrier: the taker cannot see the new tail before the slots
+    ; (x86 keeps stores in order anyway), and - what the barrier is for - the look at .sleeping
+    ; below cannot happen before the tail's store. A taker that announced its sleep before this
+    ; store is seen sleeping here; one that announces after it sees the tail (httpasm_ring_take).
+    xchg    [r14 + ring.tail], rax
+    cmp     dword [r14 + ring.sleeping], 0
+    je      .refuse
+    lock inc dword [r14 + ring.signal]      ; the word changes first: a wait about to start returns
+    lea     rdi, [r14 + ring.signal]
+    mov     esi, FUTEX_WAKE_PRIVATE
+    mov     edx, 1
+    mov     eax, SYS_futex
+    syscall
+.refuse:
+    ; The requests past the ring's room, in the list's order.
+    cmp     r15, r13
+    jae     .out
+    mov     rax, [rbx + worker.batch]
+    mov     rdi, r12
+    mov     rsi, [rax + r15*8]
+    call    deliver_refuse
+    inc     r15
+    jmp     .refuse
+.out:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; -----------------------------------------------------------------------------
+; deliver_refuse: refuses a request its worker's ring had no room for, the way its version
+; refuses (httpasm_exchange_refuse): HTTP/1.1 answers the options' refusal_status (503 by
+; default) with their Retry-After; HTTP/2 resets the stream with REFUSED_STREAM. The exchange is
+; deferred, so the refusal is posted like any answer, and this worker's turn sends it
+; (worker_main's .events_done). Its result is not looked at: the status was checked at create
+; (400-599) and the exchange is deferred and unanswered, so only memory can fail (-ENOMEM), and
+; then nothing more can be done for the request - its connection waits until its idle deadline.
+;   In: rdi = server, rsi = exchange. Clobbers every caller-saved register.
+; -----------------------------------------------------------------------------
+align 16
+deliver_refuse:
+    mov     rax, rdi
+    mov     rdi, rsi
+    mov     esi, [rax + server.refusal_status]
+    mov     edx, [rax + server.refusal_retry]
+    jmp     httpasm_exchange_refuse         ; a tail call
+
+; -----------------------------------------------------------------------------
+; int httpasm_ring_take(httpasm_server *server, uint32_t worker, httpasm_exchange **out,
+;                       uint32_t max, int32_t timeout_ms)
+;   Ring delivery: up to max exchanges from the worker's ring into out, waiting while it is
+;   empty - timeout_ms milliseconds, 0 not at all, below 0 until one comes. Returns how many it
+;   took, 0 when the time ran out, -ECANCELED once the server stopped and the ring is empty, or
+;   -EINVAL (no ring delivery, a worker past the count, no out, max 0). One thread per ring.
+;   No wake is lost: the taker announces its sleep (an xchg: a full barrier), reads the futex
+;   word, and looks at .tail and .closed once more before waiting on the word as read. If that
+;   look misses a publish, the publish's xchg came after it, so its look at .sleeping saw the
+;   announcement and it changes the word (ha_deliver) - after this read, so the wait returns at
+;   once or the wake that follows finds it. The stop changes the word after .closed alike.
+;   The deadline is CLOCK_MONOTONIC_COARSE's (a few milliseconds coarse); a wake for nothing
+;   (a signal, a stale publish's) waits again for what is left of it.
+; -----------------------------------------------------------------------------
+RT_TIMESPEC equ 0       ; struct timespec: what is left of the wait (16)
+RT_DEADLINE equ 16      ; the deadline, monotonic milliseconds
+RT_FRAME    equ 24      ; six pushes and 24: rsp aligned for monotonic_ms
+
+global httpasm_ring_take:function (httpasm_ring_take.end - httpasm_ring_take)
+align 16
+httpasm_ring_take:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, RT_FRAME
+    mov     eax, -EINVAL
+    test    rdi, rdi
+    jz      .out
+    cmp     dword [rdi + server.delivery], HA_DELIVER_RING
+    jne     .out
+    mov     esi, esi                        ; a uint32_t: the register's upper half is not the caller's promise
+    cmp     esi, [rdi + server.worker_count]
+    jae     .out
+    test    rdx, rdx
+    jz      .out
+    test    ecx, ecx
+    jz      .out
+    mov     r12, rdx                        ; out
+    mov     r13d, ecx                       ; max
+    mov     ebp, r8d                        ; timeout_ms
+    imul    rax, rsi, worker_size
+    add     rax, [rdi + server.workers]
+    mov     rbx, [rax + worker.ring]
+    test    ebp, ebp
+    jle     .look                           ; no wait, or no deadline
+    call    monotonic_ms
+    movsxd  rcx, ebp
+    add     rax, rcx
+    mov     [rsp + RT_DEADLINE], rax
+.look:
+    mov     r14, [rbx + ring.head]          ; this thread alone writes it
+    mov     rax, [rbx + ring.tail]
+    sub     rax, r14                        ; the exchanges waiting
+    jnz     .take
+    cmp     dword [rbx + ring.closed], 0
+    jne     .cancelled                      ; stopped, and everything taken
+    test    ebp, ebp
+    jz      .none                           ; no wait asked
+    mov     eax, 1
+    xchg    eax, [rbx + ring.sleeping]      ; the announcement (see above)
+    mov     r15d, [rbx + ring.signal]       ; the word, read before the last look
+    mov     rax, [rbx + ring.tail]
+    sub     rax, r14
+    jnz     .awake_take
+    cmp     dword [rbx + ring.closed], 0
+    jne     .awake_cancelled
+    xor     r10d, r10d                      ; no timeout (NULL)
+    test    ebp, ebp
+    js      .wait
+    call    monotonic_ms
+    mov     rcx, [rsp + RT_DEADLINE]
+    sub     rcx, rax                        ; milliseconds left
+    jle     .timed_out
+    mov     rax, rcx
+    xor     edx, edx
+    mov     ecx, 1000
+    div     rcx
+    mov     [rsp + RT_TIMESPEC], rax        ; seconds
+    imul    rdx, rdx, 1000000
+    mov     [rsp + RT_TIMESPEC + 8], rdx    ; nanoseconds
+    lea     r10, [rsp + RT_TIMESPEC]
+.wait:
+    lea     rdi, [rbx + ring.signal]
+    mov     esi, FUTEX_WAIT_PRIVATE
+    mov     edx, r15d
+    mov     eax, SYS_futex
+    syscall                                 ; 0 woken; -EAGAIN the word changed; -ETIMEDOUT; -EINTR
+    mov     dword [rbx + ring.sleeping], 0  ; awake: publishes stop waking until the next announcement
+    jmp     .look                           ; whatever ended the wait: the ring and the deadline decide
+.awake_take:
+    mov     dword [rbx + ring.sleeping], 0
+.take:
+    mov     ecx, r13d
+    cmp     rax, rcx
+    jbe     .count
+    mov     rax, rcx                        ; no more than max
+.count:
+    mov     rdx, [rbx + ring.mask]
+    xor     ecx, ecx
+.copy:
+    lea     r8, [r14 + rcx]
+    and     r8, rdx
+    mov     r9, [rbx + ring.slots + r8*8]
+    mov     [r12 + rcx*8], r9
+    inc     rcx
+    cmp     rcx, rax
+    jb      .copy
+    ; The slots are free again: a plain store, which x86 keeps after the loads above, so the
+    ; worker cannot fill a slot before it was read.
+    add     r14, rax
+    mov     [rbx + ring.head], r14
+    jmp     .out                            ; eax: how many (at most 65536)
+.awake_cancelled:
+    mov     dword [rbx + ring.sleeping], 0
+.cancelled:
+    mov     eax, -ECANCELED
+    jmp     .out
+.timed_out:
+    mov     dword [rbx + ring.sleeping], 0
+.none:
+    xor     eax, eax
+.out:
+    add     rsp, RT_FRAME
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
 ; uint16_t httpasm_server_port(const httpasm_server *server)
 ;   The port the server listens on: the one asked for, or the one the kernel chose for port 0
 ;   (known once started).
@@ -671,7 +1092,8 @@ httpasm_server_io:
 ;   Stops accepting, lets in-flight exchanges finish for up to HA_STOP_GRACE_MS, closes every
 ;   connection, and returns when every worker thread has exited. A deferred exchange still
 ;   unanswered after the grace period must not be answered afterwards. Stopping a server that
-;   is not running does nothing. The server can be started again.
+;   is not running does nothing. The server can be started again. Under ring delivery each ring
+;   then closes: its taker takes what is left and hears -ECANCELED (httpasm_ring_take).
 ; -----------------------------------------------------------------------------
 global httpasm_server_stop:function (httpasm_server_stop.end - httpasm_server_stop)
 align 16
@@ -697,13 +1119,37 @@ httpasm_server_stop:
     xor     r13d, r13d
 .join:
     cmp     r13d, [rbx + server.worker_count]
-    jae     .closed_start
+    jae     .rings_start
     imul    rcx, r13, worker_size
     mov     rdi, [r12 + rcx + worker.thread]
     xor     esi, esi
     call    pthread_join wrt ..plt
     inc     r13d
     jmp     .join
+.rings_start:
+    ; Ring delivery: the workers are gone, so nothing more is published - only now (not when the
+    ; stop began: requests finishing in the grace are still published). Each ring closes and
+    ; its taker wakes: it takes what is left, then hears -ECANCELED. The futex word changes
+    ; after the flag, so a taker between its last look and its wait cannot sleep through it
+    ; (httpasm_ring_take).
+    xor     r13d, r13d
+.ring:
+    cmp     r13d, [rbx + server.worker_count]
+    jae     .closed_start
+    imul    rcx, r13, worker_size
+    mov     rdi, [r12 + rcx + worker.ring]
+    test    rdi, rdi
+    jz      .next_ring                      ; handler or batch delivery: no ring
+    mov     dword [rdi + ring.closed], 1
+    lock inc dword [rdi + ring.signal]
+    add     rdi, ring.signal
+    mov     esi, FUTEX_WAKE_PRIVATE
+    mov     edx, 0x7FFFFFFF                 ; every waiter (one, by the contract)
+    mov     eax, SYS_futex
+    syscall
+.next_ring:
+    inc     r13d
+    jmp     .ring
 .closed_start:
     xor     r13d, r13d
 .close:
@@ -1369,6 +1815,16 @@ worker_main:
     je      .timeout_ok
     mov     edx, 0x7FFFFFFF
 .timeout_ok:
+    ; Wake only when asleep (ha_notify_worker): announce the sleep first - xchg is a full
+    ; barrier, so the look at the queue below cannot happen before the store - then look at the
+    ; answers' stack once more. One posted meanwhile turns the wait into a poll that returns at
+    ; once (its poster may have seen the flag clear and rung nothing); the turn's end takes it.
+    mov     eax, 1
+    xchg    eax, [rbx + worker.sleeping]
+    cmp     qword [rbx + worker.queue], 0
+    je      .sleep
+    xor     edx, edx
+.sleep:
     cmp     dword [rbx + worker.uring], 0
     jne     .uring_wait
     mov     edi, [rbx + worker.epfd]
@@ -1382,6 +1838,9 @@ worker_main:
     jns     .woken
     xor     ebp, ebp                        ; EINTR: no events
 .woken:
+    ; Awake: posters stop ringing until the next announcement (one that saw the flag still set
+    ; rang the eventfd once more, which only makes a later wait return at once).
+    mov     dword [rbx + worker.sleeping], 0
     call    refresh_clock
     xor     r15d, r15d
 .event:
@@ -1444,8 +1903,9 @@ worker_main:
     ; that the deferred answers are due: they are taken after all of the batch's completions,
     ; so no buffer moves between an operation and the handling of its completion.
     mov     rdi, rbx
-    mov     rsi, rdx                        ; the timeout: ms, or -1 for none
+    mov     rsi, rdx                        ; the timeout: ms, or -1 for none (0: answers wait)
     call    ha_uring_enter
+    mov     dword [rbx + worker.sleeping], 0    ; awake: as after epoll_wait
     call    refresh_clock
 .completion:
     mov     rdi, rbx
@@ -1503,6 +1963,25 @@ worker_main:
     call    begin_stop
 
 .events_done:
+    ; Batch and ring delivery: the turn's deferred requests go to the caller together (one
+    ; batch_handler call, or one publish into the ring), before the queue is taken, so answers
+    ; given inside the batch handler, and the ring's refusals, leave in this turn.
+    cmp     dword [rbx + worker.batch_count], 0
+    je      .delivered
+    mov     rdi, rbx
+    call    ha_deliver
+.delivered:
+    ; Answers posted while this worker was busy: their posters rang nothing (ha_notify_worker
+    ; saw the worker awake), so every turn takes the queue here.
+    cmp     qword [rbx + worker.queue], 0
+    je      .answers_taken
+    call    handle_completions
+    ; The answers resumed their connections, and requests pipelined behind them (HTTP/1.1) were
+    ; parsed and collected meanwhile: those go in this turn too. (The worker's exit needs no
+    ; such step: every connection is closed by then, so its last answers only release zombies.)
+    cmp     dword [rbx + worker.batch_count], 0
+    jne     .events_done
+.answers_taken:
     ; A resting listener (pause_accept) whose pause is over is watched again; its backlog is
     ; reported by the next wait.
     mov     rax, [rbx + worker.accept_resume]

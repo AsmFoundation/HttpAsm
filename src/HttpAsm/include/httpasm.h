@@ -6409,10 +6409,20 @@ typedef struct httpasm_exchange httpasm_exchange;   /* one request and its respo
  * connection. */
 typedef void (*httpasm_handler)(void *context, httpasm_exchange *exchange);
 
-/* The server's settings (72 octets). A zero field takes its default. */
+/* (The ASP.NET Core server's P0, docs/DESIGN.md section 7: delivery rivals, measured; the
+ * losers will be removed.) Instead of a handler per request: the worker defers each complete
+ * request itself and, at the end of each turn of its loop (after the events one wait returned)
+ * or when HA_BATCH_MAX (64) have gathered, calls this once with them - one call for many
+ * requests. Every exchange is deferred already: answer each later, from any thread (this one
+ * included), with httpasm_exchange_respond. Runs on the worker, whose connections wait
+ * meanwhile: hand the exchanges on and return. exchanges[0..count) lives during the call only;
+ * each exchange until it is answered. */
+typedef void (*httpasm_batch_handler)(void *context, httpasm_exchange *const *exchanges, uint32_t count);
+
+/* The server's settings (88 octets). A zero field takes its default. */
 typedef struct httpasm_server_options {
-    httpasm_handler handler;    /* required */
-    void *context;              /* passed to the handler */
+    httpasm_handler handler;    /* one of handler, batch_handler and ring_slots, exactly */
+    void *context;              /* passed to the handler (or the batch handler) */
     uint64_t max_body;          /* request bodies past this get 413; default 1 MiB */
     uint32_t workers;           /* worker threads; default: the CPUs this process may run on */
     uint32_t idle_timeout_ms;   /* a connection idle, or a request head not complete, this long
@@ -6438,7 +6448,32 @@ typedef struct httpasm_server_options {
      * A handshake counts as a request head against idle_timeout_ms (slowloris), and a TLS
      * failure closes the connection after its alert. */
     const httpasm_tls13_server_config *tls;
+    /* (P0, see httpasm_batch_handler) The turn's requests at once, already deferred. */
+    httpasm_batch_handler batch_handler;
+    /* (P0) A power of two from 16 to 65536: every request is deferred by its worker and, at the
+     * end of the turn, published into the worker's ring of this many slots, for one thread per
+     * worker to take with httpasm_ring_take; the worker never calls the caller. A request that
+     * finds its worker's ring full is refused at once (httpasm_exchange_refuse: HTTP/1.1 with
+     * refusal_status and refusal_retry_after, HTTP/2 with REFUSED_STREAM), never reaching the
+     * caller. */
+    uint32_t ring_slots;
+    uint16_t refusal_status;    /* a full ring's HTTP/1.1 answer: 0 = 503 (RFC 9110 15.6.4), or
+                                   400-599 (429: RFC 6585 4) */
+    uint16_t refusal_retry_after; /* its Retry-After field, in seconds; 0: none */
 } httpasm_server_options;
+
+/* (P0, ring_slots) Takes up to max exchanges from worker's ring into out, waiting while the ring
+ * is empty: up to timeout_ms milliseconds (0: not at all; -1: until one comes). Each exchange is
+ * deferred: answer it from any thread. One thread per ring may take (the ring has one consumer).
+ * Returns how many were taken (0: the time ran out), -ECANCELED once the server stopped and the
+ * ring is empty (its taker can end), or -EINVAL (no ring delivery, a worker past the count, no
+ * out, max 0). Footgun: the wait is in the kernel - a .NET caller makes it a normal P/Invoke
+ * (never SuppressGCTransition), so a GC does not wait for it. */
+int httpasm_ring_take(httpasm_server *server, uint32_t worker, httpasm_exchange **out, uint32_t max,
+                      int32_t timeout_ms);
+
+/* How many workers the server has (each with its ring under ring delivery). */
+uint32_t httpasm_server_workers(const httpasm_server *server);
 
 /* Timeouts. idle_timeout_ms is a window, judged when it ends:
  * - A connection with nothing in progress closes: HTTP/1.1 between requests or within a request
@@ -6533,6 +6568,19 @@ int httpasm_exchange_defer(httpasm_exchange *exchange);
 int httpasm_exchange_respond(httpasm_exchange *exchange, uint16_t status,
                              const httpasm_field *fields, uint32_t count, const uint8_t *body,
                              size_t length);
+
+/* Refuses the request unprocessed (overload), the way its version refuses: HTTP/1.1 answers status
+ * (400-599: 503 for an overloaded server, RFC 9110 15.6.4; 429 for a client asking too much, RFC
+ * 6585 4) with no content and, when retry_after is not 0, Retry-After: retry_after seconds; HTTP/2
+ * resets the stream with REFUSED_STREAM (RFC 9113 8.7: not processed, so the client may retry it,
+ * a POST included), whatever the status. In the handler, or after httpasm_exchange_defer from any
+ * thread; once, as an answer. HTTP/2's reset happens at the worker's turn's end, inside the
+ * handler too. 0; -EINVAL when the status is not 400-599, or the exchange was answered already or
+ * never deferred outside its handler; -ENOMEM (nothing sent: refuse or answer again). Footgun: only
+ * for a request nothing acted on - RFC 9113 8.7 forbids saying a stream was not processed unless
+ * that is guaranteed, and the client may send it again; once the application touched the request,
+ * answer 503 with httpasm_exchange_respond instead. */
+int httpasm_exchange_refuse(httpasm_exchange *exchange, uint16_t status, uint32_t retry_after);
 
 /* HTTPS (M2 step 5): the TLS state of the exchange's connection, or NULL on a cleartext
  * connection - for the handler to read what the handshake established: the client's

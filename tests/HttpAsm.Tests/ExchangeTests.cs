@@ -214,6 +214,155 @@ public sealed unsafe class ExchangeTests
     }
 
     /// <summary>
+    /// An answer posted while its worker is busy rings nothing (ha_notify_worker sees the worker
+    /// awake) and is taken at the end of the worker's turn: on a one-worker server, request B's
+    /// handler - running on the worker, so the worker is awake - answers request A, deferred
+    /// earlier, then B itself. A's client gets its answer though no eventfd rang for it. Over
+    /// HTTP/1.1 and over HTTP/2: each version posts its answers from its own code.
+    /// </summary>
+    /// <param name="http2">Whether A comes over HTTP/2 (B always over HTTP/1.1).</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TakesAnswersPostedWhileTheWorkerIsBusy(bool http2)
+    {
+        Platform.RequireLinuxX64();
+        Exchange? deferred = null;
+        int answerOfA = int.MinValue;
+        using var server = new TestServer(x =>
+        {
+            Exchange? first = Volatile.Read(ref deferred);
+            if (first is null)
+            {
+                x.Defer();
+                Volatile.Write(ref deferred, x);
+                return;
+            }
+            // On the worker's own thread: the worker is awake, so this post rings no eventfd.
+            answerOfA = first.Respond(200, "A");
+            x.Respond(200, "B");
+        }, workers: 1);
+
+        using var a = http2 ? null : new RawConnection(server.Port);
+        using var h2 = http2 ? new H2Connection(server.Port) : null;
+        if (http2)
+            h2!.SendRequest(1);
+        else
+            a!.Send("GET /a HTTP/1.1\r\nHost: t\r\n\r\n");
+        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref deferred) is not null, TimeSpan.FromSeconds(10)), "A was never deferred");
+        using var b = new RawConnection(server.Port);
+        b.Send("GET /b HTTP/1.1\r\nHost: t\r\n\r\n");
+
+        Assert.Equal("B", b.ReadResponse().Text);
+        Assert.Equal("A", http2 ? Encoding.UTF8.GetString(h2!.ReadResponse(1).Body) : a!.ReadResponse().Text);
+        Assert.Equal(0, answerOfA);
+    }
+
+    /// <summary>
+    /// httpasm_exchange_refuse over HTTP/1.1: the status, explained as the server's own refusals are
+    /// (its reason phrase as text/plain), with Retry-After when asked (120: several digits), inside the
+    /// handler and after a defer from another thread, and the connection serves the next request. A
+    /// status outside 400-599 is -EINVAL and leaves the exchange answerable; refusing an answered one
+    /// is -EINVAL.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9110-15.6-1#1", "RFC6585-4-p2#1", "RFC6585-4-p2#2", "RFC9110-15.6.4-1")]
+    public void RefusesOverHttp1()
+    {
+        Platform.RequireLinuxX64();
+        var results = new ConcurrentQueue<(string, int)>();
+        using var server = new TestServer(x =>
+        {
+            switch (x.Target)
+            {
+                case "/now":
+                    results.Enqueue(("200", x.Refuse(200)));
+                    results.Enqueue(("600", x.Refuse(600)));
+                    results.Enqueue(("now", x.Refuse(503)));
+                    results.Enqueue(("twice", x.Refuse(503)));
+                    break;
+                case "/later":
+                    x.Defer();
+                    _ = Task.Run(() => results.Enqueue(("later", x.Refuse(429, 120))));
+                    break;
+                case "/unregistered":
+                    results.Enqueue(("499", x.Refuse(499)));    // no registered phrase: nothing to explain
+                    break;
+                default:
+                    x.Respond(200, "next");
+                    break;
+            }
+        });
+        using var c = new RawConnection(server.Port);
+
+        c.Send("GET /now HTTP/1.1\r\nHost: t\r\n\r\n");
+        RawResponse now = c.ReadResponse();
+        Assert.Equal(503, now.Status);
+        Assert.Null(now.Field("Retry-After"));
+        Assert.Equal("text/plain", now.Field("Content-Type"));
+        Assert.Equal("Service Unavailable", now.Text);
+        c.Send("GET /later HTTP/1.1\r\nHost: t\r\n\r\n");
+        RawResponse later = c.ReadResponse();
+        Assert.Equal(429, later.Status);
+        Assert.Equal("120", later.Field("Retry-After"));
+        Assert.Equal("Too Many Requests", later.Text);
+        // The later refusal reaches the client before its thread queues the result: wait for it, so
+        // the next request's result cannot come first.
+        Assert.True(SpinWait.SpinUntil(() => results.Count == 5, TimeSpan.FromSeconds(10)), $"{results.Count} results");
+        c.Send("GET /unregistered HTTP/1.1\r\nHost: t\r\n\r\n");
+        RawResponse unregistered = c.ReadResponse();
+        Assert.Equal(499, unregistered.Status);
+        Assert.Null(unregistered.Field("Content-Type"));
+        Assert.Equal("0", unregistered.Field("Content-Length"));
+        c.Send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+        Assert.Equal("next", c.ReadResponse().Text);       // the connection serves on
+
+        // The 499's result was queued in its handler, before its answer left.
+        Assert.Equal([("200", Einval), ("600", Einval), ("now", 0), ("twice", Einval), ("later", 0), ("499", 0)], results.ToArray());
+    }
+
+    /// <summary>
+    /// httpasm_exchange_refuse over HTTP/2: the stream is reset with REFUSED_STREAM (RFC 9113 8.7:
+    /// unprocessed, so the client may retry it) and no status is sent, whatever the status asked -
+    /// inside the handler (posted all the same, the worker resetting it at its turn's end; a second
+    /// refusal there is -EINVAL) and after a defer from another thread; the connection serves the
+    /// next stream.
+    /// </summary>
+    [Fact]
+    public void RefusesHttp2StreamsWithRefusedStream()
+    {
+        Platform.RequireLinuxX64();
+        var results = new ConcurrentQueue<int>();
+        using var server = new TestServer(x =>
+        {
+            if (x.Target == "/now")
+            {
+                results.Enqueue(x.Refuse(503));
+                results.Enqueue(x.Refuse(503));             // posted already: -EINVAL
+            }
+            else if (x.Target == "/later")
+            {
+                x.Defer();
+                _ = Task.Run(() => results.Enqueue(x.Refuse(429, 7)));
+            }
+            else
+            {
+                x.Respond(200, "next");
+            }
+        });
+        using var c = new H2Connection(server.Port);
+
+        c.SendRequest(1, path: "/now");
+        Assert.Equal(H2Connection.RefusedStream, c.ExpectReset(1));
+        c.SendRequest(3, path: "/later");
+        Assert.Equal(H2Connection.RefusedStream, c.ExpectReset(3));
+        c.SendRequest(5);
+        Assert.Equal("next", Encoding.UTF8.GetString(c.ReadResponse(5).Body));
+        Assert.True(SpinWait.SpinUntil(() => results.Count == 3, TimeSpan.FromSeconds(10)), $"{results.Count} results");
+        Assert.Equal([0, Einval, 0], results.ToArray());
+    }
+
+    /// <summary>
     /// A deferred answer that comes after its client reset the connection is taken (0: it was
     /// posted) and dropped by the worker with the connection, whose memory waited for it. Over
     /// HTTP/2 the connection waits for every deferred stream's answer. The server serves the
