@@ -337,6 +337,7 @@ extern httpasm_tls13_quic_output_done ; void (connection, n)
 extern httpasm_tls13_quic_secret      ; int (connection, level, write, secret[48], *suite): octets, 0, -1
 extern httpasm_tls13_quic_discard     ; void (connection, level)
 extern httpasm_tls13_quic_params      ; int (connection, *params, *length): 0, -1 before they came
+extern httpasm_tls13_quic_version     ; int (connection, version): 0, -1 for a record connection
 extern httpasm_tls13_peer_verified   ; int (connection, httpasm_chain_result *): 0 not validated,
                                      ;   1 validated here (its result), 2 resumed from a validated handshake (6f)
 extern httpasm_tls13_peer_ct         ; int (connection, httpasm_ct_result *): 0 not judged, 1 judged
@@ -388,9 +389,23 @@ extern httpasm_quic_frame_write     ; int64_t (frame, out, capacity): octets, -1
 extern httpasm_quic_params_read     ; int (in, length, from_server, params): 0, -TRANSPORT_PARAMETER_ERROR
 extern httpasm_quic_params_write    ; int64_t (params, server, out, capacity): octets, -1
 extern httpasm_quic_header          ; int (datagram, size, cid_length, view): 0, -1 drop
-extern httpasm_quic_version_negotiation ; int64_t (received, versions, count, random, out, capacity): octets, -1
+extern httpasm_quic_version_negotiation ; int64_t (received, size, versions, count, random, out, capacity): octets, -1
 extern httpasm_quic_retry           ; int64_t (received, scid, scid_length, token, token_length, out, capacity): octets, -1
 extern httpasm_quic_stateless_reset ; int64_t (token[16], received, random, context, out, capacity): octets, -1
+extern httpasm_quic_config_init     ; int (config): 0, -1 (fills config->memory)
+extern httpasm_quic_connect         ; int (c, config, memory, length, path, tls, now): 0, -1
+extern httpasm_quic_accept          ; int (c, config, memory, length, datagram, size, path, now): 0, -1, -2
+extern httpasm_quic_receive         ; int64_t (c, datagram, size, path, ecn, now, events, capacity): events, -1
+extern httpasm_quic_send            ; int64_t (c, out, capacity, now, burst): octets, -1
+extern httpasm_quic_deadline        ; uint64_t (c): the next timer, UINT64_MAX none
+extern httpasm_quic_expire          ; int64_t (c, now, events, capacity): events, -1
+extern httpasm_quic_close           ; int (c, error, application, reason, length): 0, -1
+extern httpasm_quic_state           ; int (c): HTTPASM_QUIC_STATE_*
+extern httpasm_quic_scid            ; size_t (c, const uint8_t **cid): its octets
+extern httpasm_quic_session_save    ; int64_t (c, index, out, capacity): octets, -1
+extern httpasm_quic_send_retry      ; int64_t (config, received, path, now, out, capacity): octets, -1
+extern httpasm_quic_set_token       ; int (c, token, length): 0, -1
+extern httpasm_quic_wipe            ; void (c)
 extern httpasm_server_create        ; httpasm_server * (options, int *error)
 extern httpasm_server_start         ; int (server)
 extern httpasm_server_port          ; uint16_t (server)

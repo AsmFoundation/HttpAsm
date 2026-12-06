@@ -334,7 +334,8 @@ public sealed unsafe class TlsQuicTests
             Assert.Equal(0xFFFFFFFFu, s.MaxEarlyData);
             byte[] context = new byte[16];
             new ReadOnlySpan<byte>(s.QuicContext, 16).CopyTo(context);
-            Assert.Equal(SHA256.HashData(world.Context)[..16], context);
+            // (4a-2) the context's hash in the first 12 octets, the QUIC version in the last 4 (unset here: 0)
+            Assert.Equal([.. SHA256.HashData(world.Context)[..12], 0, 0, 0, 0], context);
         }
 
         using var book = new KeyLogBook();
@@ -1349,6 +1350,47 @@ public sealed unsafe class TlsQuicTests
     }
 
     /// <summary>
+    /// (M4 step 4a-2) A QUIC ticket resumes only under the QUIC version that issued it (RFC9369-5-2: a server MUST NOT
+    /// accept a session ticket from another version): a server running version 1 (httpasm_tls13_quic_version) seals the
+    /// version into its tickets' quic_context after the context's 12 octets; a version 2 server passes such a ticket over
+    /// - a full handshake, the 0-RTT offered with it rejected (EARLY_REJECTED, not RESUMED) - and a version 1 server
+    /// resumes it with its 0-RTT. A record connection refuses the call.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9369-5-2")]
+    public void ResumesATicketUnderItsOwnQuicVersionAlone()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        byte[] session;
+        using (TlsServerHarness server = world.Server(maxEarlyData: 16384))
+        using (TlsClientHarness client = world.Client())
+        {
+            Assert.Equal(0, Native.Tls13QuicVersion(server.ConnectionPointer, 1));
+            QuicPump.Seen seen = QuicPump.Run(client, server);
+            Assert.True(seen.ClientConnected == 0 && seen.ServerConnected == 0, seen.Why);
+            session = client.Sessions[0];
+            TicketState state = MemoryMarshal.Read<TicketState>(TlsResumptionTests.OpenTicket(TlsSession.TicketOf(session), world.Tickets.Added[^1].Secret));
+            byte[] context = new byte[16];
+            new ReadOnlySpan<byte>(state.QuicContext, 16).CopyTo(context);
+            Assert.Equal([.. SHA256.HashData(world.Context)[..12], 0, 0, 0, 1], context);
+        }
+
+        foreach ((uint version, uint expected) in new[]
+            { (0x6b3343cfu, TlsEngine.EventEarlyRejected), (1u, TlsEngine.EventResumed | TlsEngine.EventEarlyAccepted) })
+        {
+            using TlsServerHarness server = world.Server(maxEarlyData: 16384);
+            using TlsClientHarness client = world.Client(session: session, early: true);
+            Assert.Equal(0, Native.Tls13QuicVersion(server.ConnectionPointer, version));
+            QuicPump.Seen seen = QuicPump.Run(client, server);
+            Assert.True(seen.ClientConnected == expected && seen.ServerConnected == expected, $"version {version:x}: {seen.Why}");
+        }
+
+        using var record = new TlsServerHarness(QuicWorld.P256.Key, [QuicWorld.P256.Certificate]);
+        Assert.Equal(-1, Native.Tls13QuicVersion(record.ConnectionPointer, 1));
+    }
+
+    /// <summary>
     /// No early-data context at all (NULL and 0) is the empty one: a ticket of a server started without one carries
     /// SHA-256 of nothing, and a server whose context is zero octets takes its 0-RTT.
     /// </summary>
@@ -1367,7 +1409,7 @@ public sealed unsafe class TlsQuicTests
             TicketState state = MemoryMarshal.Read<TicketState>(TlsResumptionTests.OpenTicket(TlsSession.TicketOf(session), world.Tickets.Added[^1].Secret));
             byte[] context = new byte[16];
             new ReadOnlySpan<byte>(state.QuicContext, 16).CopyTo(context);
-            Assert.Equal(SHA256.HashData([])[..16], context);
+            Assert.Equal([.. SHA256.HashData([])[..12], 0, 0, 0, 0], context);
         }
 
         using (TlsServerHarness server = world.Server(maxEarlyData: 16384, context: []))

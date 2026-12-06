@@ -265,6 +265,14 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_tls13_quic_params")]
     internal static partial int Tls13QuicParams(TlsConnection* connection, byte** parameters, nuint* length);
 
+    /// <summary>int httpasm_tls13_quic_version(c, version) (M4 step 4a-2): the QUIC version a QUIC connection runs, which
+    /// a server's tickets carry and resume under alone (RFC 9369 5).</summary>
+    /// <param name="connection">The connection.</param>
+    /// <param name="version">The version.</param>
+    /// <returns>0, or -1 for a record connection.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_tls13_quic_version")]
+    internal static partial int Tls13QuicVersion(TlsConnection* connection, uint version);
+
     /// <summary>
     /// int64_t httpasm_quic_frame_read(in, length, level, frame) (M4 step 4a): one frame of a packet's payload, judged
     /// for its encoding and for the packet type it came in.
@@ -313,8 +321,9 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_quic_header")]
     internal static partial int QuicHeader(byte* datagram, nuint size, nuint cidLength, QuicHeaderView* view);
 
-    /// <summary>int64_t httpasm_quic_version_negotiation(received, versions, count, random, out, capacity).</summary>
-    /// <param name="received">The view of a client's packet in an unknown version.</param>
+    /// <summary>int64_t httpasm_quic_version_negotiation(received, size, versions, count, random, out, capacity).</summary>
+    /// <param name="received">The view of a client datagram's first packet, in a version the server does not accept.</param>
+    /// <param name="size">The datagram's octets (1,200 at least).</param>
     /// <param name="versions">The versions offered, host order.</param>
     /// <param name="count">How many (1 to 256).</param>
     /// <param name="random">The unused bits' and the reserved version's randomness.</param>
@@ -322,7 +331,7 @@ internal static unsafe partial class Native
     /// <param name="capacity">The room in output.</param>
     /// <returns>Its octets, or -1 (nothing to send).</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_quic_version_negotiation")]
-    internal static partial long QuicVersionNegotiation(QuicHeaderView* received, uint* versions, nuint count, uint random,
+    internal static partial long QuicVersionNegotiation(QuicHeaderView* received, nuint size, uint* versions, nuint count, uint random,
         byte* output, nuint capacity);
 
     /// <summary>int64_t httpasm_quic_retry(received, scid, scid_length, token, token_length, out, capacity).</summary>
@@ -349,6 +358,276 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_quic_stateless_reset")]
     internal static partial long QuicStatelessReset(byte* token, nuint received, delegate* unmanaged<void*, byte*, nuint, int> random,
         void* context, byte* output, nuint capacity);
+
+    /// <summary>int httpasm_quic_config_init(config) (M4 step 4a-2): checks a configuration, normalizes it in place (the
+    /// defaults filled) and fills its Memory.</summary>
+    /// <param name="config">The configuration.</param>
+    /// <returns>0, or -1 for what httpasm.h lists as refused.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_quic_config_init")]
+    internal static partial int QuicConfigInit(QuicConfig* config);
+
+    /// <summary>int httpasm_quic_connect(c, config, memory, length, path, tls, now): a client connection started, its first
+    /// flight queued.</summary>
+    /// <param name="connection">The connection's HTTPASM_QUIC_CONNECTION_SIZE octets (16-aligned).</param>
+    /// <param name="config">An initialized client configuration, kept by pointer while the connection lives.</param>
+    /// <param name="memory">The connection's memory (config->memory octets at least), kept likewise.</param>
+    /// <param name="length">Its octets.</param>
+    /// <param name="path">The path (copied).</param>
+    /// <param name="tls">TLS's client options, or null.</param>
+    /// <param name="now">Now, microseconds.</param>
+    /// <returns>0, or -1 (nothing started).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_quic_connect")]
+    internal static partial int QuicConnect(byte* connection, QuicConfig* config, byte* memory, nuint length, QuicPath* path,
+        TlsClientOptions* tls, ulong now);
+
+    /// <summary>int httpasm_quic_accept(c, config, memory, length, datagram, size, path, now): a server connection from a
+    /// client's first datagram, which it then takes.</summary>
+    /// <param name="connection">The connection's octets (16-aligned).</param>
+    /// <param name="config">An initialized server configuration, kept by pointer while the connection lives.</param>
+    /// <param name="memory">The connection's memory, kept likewise.</param>
+    /// <param name="length">Its octets.</param>
+    /// <param name="datagram">The datagram (its packets opened in place).</param>
+    /// <param name="size">Its octets.</param>
+    /// <param name="path">The path it came on (copied).</param>
+    /// <param name="now">Now, microseconds.</param>
+    /// <returns>0 (under way), -1 (no connection: drop it, or answer with Version Negotiation or a Retry), -2 (started
+    /// and already closing).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_quic_accept")]
+    internal static partial int QuicAccept(byte* connection, QuicConfig* config, byte* memory, nuint length, byte* datagram,
+        nuint size, QuicPath* path, ulong now);
+
+    /// <summary>int64_t httpasm_quic_receive(c, datagram, size, path, ecn, now, events, capacity).</summary>
+    /// <param name="connection">The connection.</param>
+    /// <param name="datagram">The datagram (opened in place: events may point into it).</param>
+    /// <param name="size">Its octets.</param>
+    /// <param name="path">The path it came on.</param>
+    /// <param name="ecn">Its ECN codepoint.</param>
+    /// <param name="now">Now, microseconds.</param>
+    /// <param name="events">Receives the events.</param>
+    /// <param name="capacity">Their room (HTTPASM_QUIC_EVENTS_MIN at least).</param>
+    /// <returns>The events written, or -1 when the connection is closed.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_quic_receive")]
+    internal static partial long QuicReceive(byte* connection, byte* datagram, nuint size, QuicPath* path, uint ecn, ulong now,
+        QuicEvent* events, nuint capacity);
+
+    /// <summary>int64_t httpasm_quic_send(c, out, capacity, now, burst).</summary>
+    /// <param name="connection">The connection.</param>
+    /// <param name="output">Receives the burst's datagrams, back to back.</param>
+    /// <param name="capacity">The room (1,200 octets a datagram).</param>
+    /// <param name="now">Now, microseconds.</param>
+    /// <param name="burst">Receives how the octets split into datagrams (null: not described).</param>
+    /// <returns>The octets written (0: nothing due), or -1 when closed.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_quic_send")]
+    internal static partial long QuicSend(byte* connection, byte* output, nuint capacity, ulong now, QuicBurst* burst);
+
+    /// <summary>uint64_t httpasm_quic_deadline(c).</summary>
+    /// <param name="connection">The connection.</param>
+    /// <returns>When httpasm_quic_expire is next due, or ulong.MaxValue for never.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_quic_deadline")]
+    internal static partial ulong QuicDeadline(byte* connection);
+
+    /// <summary>int64_t httpasm_quic_expire(c, now, events, capacity).</summary>
+    /// <param name="connection">The connection.</param>
+    /// <param name="now">Now, microseconds.</param>
+    /// <param name="events">Receives the events.</param>
+    /// <param name="capacity">Their room.</param>
+    /// <returns>The events written, or -1 when closed.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_quic_expire")]
+    internal static partial long QuicExpire(byte* connection, ulong now, QuicEvent* events, nuint capacity);
+
+    /// <summary>int httpasm_quic_close(c, error, application, reason, length).</summary>
+    /// <param name="connection">The connection.</param>
+    /// <param name="error">The error code (below 2^62).</param>
+    /// <param name="application">Non-zero: an application's error.</param>
+    /// <param name="reason">The reason phrase, or null.</param>
+    /// <param name="length">Its octets (512 kept at most).</param>
+    /// <returns>0, or -1 when closing or closed already or for an error of 2^62 or more.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_quic_close")]
+    internal static partial int QuicClose(byte* connection, ulong error, int application, byte* reason, nuint length);
+
+    /// <summary>int httpasm_quic_state(c).</summary>
+    /// <param name="connection">The connection.</param>
+    /// <returns>HTTPASM_QUIC_STATE_*.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_quic_state")]
+    internal static partial int QuicState(byte* connection);
+
+    /// <summary>size_t httpasm_quic_scid(c, &amp;cid).</summary>
+    /// <param name="connection">The connection.</param>
+    /// <param name="cid">Receives a pointer to our connection ID (inside the connection).</param>
+    /// <returns>Its octets.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_quic_scid")]
+    internal static partial nuint QuicScid(byte* connection, byte** cid);
+
+    /// <summary>int64_t httpasm_quic_session_save(c, index, out, capacity).</summary>
+    /// <param name="connection">A client's connection.</param>
+    /// <param name="index">The ticket's index, below a SESSION event's count.</param>
+    /// <param name="output">Receives the session.</param>
+    /// <param name="capacity">The room.</param>
+    /// <returns>Its octets, or -1 (no such ticket, a server's connection, no room).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_quic_session_save")]
+    internal static partial long QuicSessionSave(byte* connection, nuint index, byte* output, nuint capacity);
+
+    /// <summary>int64_t httpasm_quic_send_retry(config, received, path, now, out, capacity).</summary>
+    /// <param name="config">A server's initialized configuration with a token key.</param>
+    /// <param name="received">The client's first packet's header.</param>
+    /// <param name="path">The path the datagram came on.</param>
+    /// <param name="now">Now, microseconds.</param>
+    /// <param name="output">Receives the Retry.</param>
+    /// <param name="capacity">The room.</param>
+    /// <returns>Its octets, or -1 (send nothing).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_quic_send_retry")]
+    internal static partial long QuicSendRetry(QuicConfig* config, QuicHeaderView* received, QuicPath* path, ulong now,
+        byte* output, nuint capacity);
+
+    /// <summary>int httpasm_quic_set_token(c, token, length).</summary>
+    /// <param name="connection">A client's connection that has not sent yet.</param>
+    /// <param name="token">A NEW_TOKEN's token.</param>
+    /// <param name="length">Its octets (1,024 at most).</param>
+    /// <returns>0, or -1.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_quic_set_token")]
+    internal static partial int QuicSetToken(byte* connection, byte* token, nuint length);
+
+    /// <summary>void httpasm_quic_wipe(c): its secrets wiped, the connection left closed.</summary>
+    /// <param name="connection">The connection.</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_quic_wipe")]
+    internal static partial void QuicWipe(byte* connection);
+}
+
+/// <summary>httpasm_quic_address (httpasm.h, M4 step 4a-2), 24 octets: the family (2 AF_INET, 10 AF_INET6), the port in
+/// host order, the IPv6 scope, the octets in network order (IPv4's in the first four).</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct QuicAddress
+{
+    /// <summary>2 (AF_INET) or 10 (AF_INET6).</summary>
+    public ushort Family;
+
+    /// <summary>The port, host order.</summary>
+    public ushort Port;
+
+    /// <summary>The IPv6 scope.</summary>
+    public uint ScopeId;
+
+    /// <summary>The address, network order.</summary>
+    public fixed byte Address[16];
+}
+
+/// <summary>httpasm_quic_path (httpasm.h, M4 step 4a-2), 48 octets: the local and the remote address.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct QuicPath
+{
+    /// <summary>Ours.</summary>
+    public QuicAddress Local;
+
+    /// <summary>The peer's.</summary>
+    public QuicAddress Remote;
+}
+
+/// <summary>httpasm_quic_config (httpasm.h, M4 step 4a-2), 384 octets: what a role's connections share, kept by pointer
+/// while they live.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct QuicConfig
+{
+    /// <summary>HTTPASM_QUIC_CF_*.</summary>
+    public uint Flags;
+
+    /// <summary>Our connection IDs' octets, 1-20 (0: 8).</summary>
+    public uint CidLength;
+
+    /// <summary>A server's TLS configuration (HTTPASM_TLS_QUIC), initialized.</summary>
+    public TlsServerConfig* TlsServer;
+
+    /// <summary>A client's.</summary>
+    public TlsClientConfig* TlsClient;
+
+    /// <summary>Our transport parameters (the connection adds its IDs, version_information and a server's reset
+    /// token).</summary>
+    public QuicParams Params;
+
+    /// <summary>Our versions in preference order, 0-ended.</summary>
+    public fixed uint Versions[4];
+
+    /// <summary>A client's first flight's version (0: 1).</summary>
+    public uint Version;
+
+    /// <summary>Unused.</summary>
+    public uint Reserved0;
+
+    /// <summary>The random source (an httpasm_tls_random_fn).</summary>
+    public delegate* unmanaged<void*, byte*, nuint, int> Random;
+
+    /// <summary>Its context.</summary>
+    public void* RandomContext;
+
+    /// <summary>A server's 32-octet stateless reset key.</summary>
+    public byte* ResetKey;
+
+    /// <summary>A server's address token key, or null.</summary>
+    public AesGcmKey* TokenKey;
+
+    /// <summary>A NEW_TOKEN token's life, microseconds (0: a day).</summary>
+    public ulong TokenLifetime;
+
+    /// <summary>A Retry token's life, microseconds (0: 10 s).</summary>
+    public ulong RetryLifetime;
+
+    /// <summary>Out-of-order CRYPTO octets kept per level (0: 4,096).</summary>
+    public uint CryptoRoom;
+
+    /// <summary>Unused.</summary>
+    public uint Reserved1;
+
+    /// <summary>Out: a connection's memory, octets.</summary>
+    public ulong Memory;
+}
+
+/// <summary>httpasm_quic_event (httpasm.h, M4 step 4a-2), 40 octets.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct QuicEvent
+{
+    /// <summary>HTTPASM_QUIC_EVENT_*.</summary>
+    public uint Kind;
+
+    /// <summary>HTTPASM_QUIC_EF_*.</summary>
+    public uint Flags;
+
+    /// <summary>The first value (CONNECTED's version, CLOSED's error, SESSION's count).</summary>
+    public ulong A;
+
+    /// <summary>The second (CLOSED's frame type).</summary>
+    public ulong B;
+
+    /// <summary>The octets (the protocol, the peer's reason, a token): into the connection or the datagram.</summary>
+    public byte* Data;
+
+    /// <summary>Their count.</summary>
+    public ulong Length;
+}
+
+/// <summary>httpasm_quic_burst (httpasm.h, M4 step 4a-2), 48 octets: how httpasm_quic_send's octets split into
+/// datagrams.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct QuicBurst
+{
+    /// <summary>Each datagram's octets (UDP_SEGMENT), the last one's perhaps fewer.</summary>
+    public ulong Size;
+
+    /// <summary>The datagrams.</summary>
+    public ulong Count;
+
+    /// <summary>The octets in all.</summary>
+    public ulong Length;
+
+    /// <summary>The ECN codepoint (0 until step 5).</summary>
+    public uint Ecn;
+
+    /// <summary>Unused.</summary>
+    public uint Reserved;
+
+    /// <summary>The path to send on (the connection's).</summary>
+    public QuicPath* Path;
+
+    /// <summary>The earliest time to send, microseconds.</summary>
+    public ulong Release;
 }
 
 /// <summary>

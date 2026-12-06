@@ -50,8 +50,10 @@ httpasm_abi_version:
 ;   74 httpasm_fetch_result, 75 httpasm_online_options, 76 httpasm_online_stats (7d),
 ;   77 httpasm_sct, 78 httpasm_sct_cursor, 79 httpasm_ct_log, 80 httpasm_ct_input,
 ;   81 httpasm_ct_policy, 82 httpasm_ct_result (M3 step 8a), 83 httpasm_quic_key (M4 step 2),
-;   84 httpasm_quic_frame, 85 httpasm_quic_params, 86 httpasm_quic_header_view (M4 step 4a); 0 for
-;   anything else.
+;   84 httpasm_quic_frame, 85 httpasm_quic_params, 86 httpasm_quic_header_view (M4 step 4a),
+;   87 httpasm_quic_address, 88 httpasm_quic_path, 89 httpasm_quic_config, 90 httpasm_quic_event,
+;   91 httpasm_quic_burst, 92 httpasm_quic_connection (opaque: HTTPASM_QUIC_CONNECTION_SIZE, which
+;   the core checks against its layout) (M4 step 4a-2); 0 for anything else.
 ;   In: edi. Out: eax. Clobbers rcx and the flags.
 ; -----------------------------------------------------------------------------
 section .rodata
@@ -144,6 +146,12 @@ struct_sizes:
     dd httpasm_quic_frame_size                      ; 84-86: QUIC's codecs (M4 step 4a)
     dd httpasm_quic_params_size
     dd httpasm_quic_header_view_size
+    dd httpasm_quic_address_size                    ; 87-92: the QUIC connection (M4 step 4a-2)
+    dd httpasm_quic_path_size
+    dd httpasm_quic_config_size
+    dd httpasm_quic_event_size
+    dd httpasm_quic_burst_size
+    dd HTTPASM_QUIC_CONNECTION_SIZE
 STRUCT_SIZES equ ($ - struct_sizes) / 4
 
 section .text

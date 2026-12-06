@@ -279,3 +279,25 @@ httpasm_tls13_quic_params:
 .done:
     ret
 .end:
+
+; -----------------------------------------------------------------------------
+; int httpasm_tls13_quic_version(httpasm_tls13_connection *c, uint32_t version)
+;   (M4 step 4a-2) The QUIC version a QUIC connection runs (RFC 9369 5): a server's tickets carry
+;   it, and a QUIC ticket resumes only under the version that issued it (RFC9369-5-2: a server
+;   MUST NOT accept a ticket from another version) - set before the ClientHello is taken, after a
+;   compatible negotiation's switch (RFC 9368 2.3). Unset, it is 0: tickets of 0 resume under 0
+;   alone. A client's is kept and used for nothing (the client checks a session's version
+;   itself, RFC9369-5-1). Returns 0, or -1 for a record connection. A leaf: clobbers rax, rcx.
+; -----------------------------------------------------------------------------
+global httpasm_tls13_quic_version:function (httpasm_tls13_quic_version.end - httpasm_tls13_quic_version)
+align 16
+httpasm_tls13_quic_version:
+    mov     rcx, [rdi + httpasm_tls13_connection.quic]
+    mov     eax, -1
+    test    rcx, rcx
+    jz      .done
+    mov     [rcx + QS_VERSION], esi
+    xor     eax, eax
+.done:
+    ret
+.end:

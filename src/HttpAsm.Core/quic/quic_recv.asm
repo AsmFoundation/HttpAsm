@@ -1,0 +1,1030 @@
+; =============================================================================
+; quic/quic_recv.asm - the QUIC connection's receive path (M4 step 4a-2; RFC 9000 5.2, 6, 7.2,
+; 10.2, 10.3.1, 12, 13, 17, 19; RFC 9001 5; RFC 9368; RFC 9369 4).
+;
+; A datagram is walked packet by packet (12.2): each packet's header read (httpasm_quic_header),
+; its Destination ID matched to ours - later packets with another than the first's are ignored
+; (12.2-4#3) -, then by kind: a Version Negotiation or a Retry for a client (their rules below),
+; an unknown version ignored, and a frame-carrying packet checked, opened in place and taken
+; (ha_quic_packet). A packet that cannot be opened is dropped and the walk goes on (12.2-5#3);
+; one whose key is not there yet is held (RFC 9001 4.1.4: SHOULD buffer; HA_QUIC_HELD slots) and
+; taken after a later datagram brings the key (ha_quic_release); when no packet of the datagram
+; opened, its last 16 octets are compared with the peer's stateless reset token, in constant time
+; (10.3.1).
+;
+; Before opening (what is dropped without a word - 5.2, 17.2): a version other than the
+; connection's (5.2.1-3), except a client's switch to the version a server's first Initial carries
+; when it offered it (RFC 9368 2.3, RFC 9369 4.1) and a server's original-version Initials while
+; KS_INITIAL_OLD_RX lasts (RFC9369-4.1-7#2); a cleared QUIC bit unless we advertised
+; grease_quic_bit (17.2-3.4.1; RFC9287-3-2); a 0-RTT packet at a client; a server's Initial with a
+; token (17.2.2-4.2.1#2: discarded); a long header from the server whose Source ID is not the one
+; its first Initial gave (7.2-7); a discarded space. (Keys not there yet: held, above.)
+; After opening: reserved bits set are PROTOCOL_VIOLATION (17.2-8.2.1#2, 17.3.1-4.8.1#2); a
+; duplicate is dropped (12.3-11, judged only now).
+; =============================================================================
+default rel
+%include "httpasm_core.inc"
+%include "quic/conn.inc"
+
+extern httpasm_quic_header
+extern httpasm_quic_unprotect
+extern httpasm_quic_open
+extern httpasm_quic_retry_verify
+extern httpasm_quic_reset_token_equal
+extern httpasm_quic_frame_read
+extern httpasm_tls13_wipe
+extern httpasm_tls13_quic_client_init
+extern ha_quic_initial_keys
+extern ha_quic_crypto_in
+extern ha_quic_ack_in
+extern ha_quic_seen
+extern ha_quic_received
+extern ha_quic_discard
+extern ha_quic_fail
+extern ha_quic_drain
+extern ha_quic_event
+extern ha_quic_random
+extern ha_quic_params_encode
+extern ha_quic_pump
+
+section .rodata
+; A level's packet number space: Initial 0, 0-RTT (Application) 2, Handshake 1, 1-RTT 2.
+qr_level_space:
+    db  QS_INITIAL, QS_APPLICATION, QS_HANDSHAKE, QS_APPLICATION
+
+section .text
+
+; -----------------------------------------------------------------------------
+; int64_t httpasm_quic_receive(httpasm_quic_connection *c, uint8_t *datagram, size_t size,
+;                              const httpasm_quic_path *path, uint32_t ecn, uint64_t now,
+;                              httpasm_quic_event *events, size_t capacity)
+;   Takes one datagram (httpasm.h). Returns the events written, or -1 when closed.
+; -----------------------------------------------------------------------------
+global httpasm_quic_receive:function (httpasm_quic_receive.end - httpasm_quic_receive)
+align 16
+httpasm_quic_receive:
+    push    rbx
+    mov     rbx, rdi
+    mov     rax, -1
+    cmp     dword [rbx + ha_quic_conn.state], QC_CLOSED
+    je      .done
+    mov     [rbx + ha_quic_conn.now], r9
+    mov     rdi, rsi
+    mov     rsi, rdx
+    mov     rdx, rcx
+    mov     rcx, [rsp + 8 + 8]              ; events (the seventh)
+    mov     r8, [rsp + 8 + 16]              ; capacity (the eighth)
+    call    ha_quic_datagram
+    mov     rax, [rbx + ha_quic_conn.event_count]
+.done:
+    pop     rbx
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_quic_datagram - one datagram taken (the file's header).
+;   In: rbx the connection, rdi the datagram, rsi its octets, rdx the path, rcx the events (0:
+;   none), r8 their room. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+global ha_quic_datagram:function hidden (ha_quic_datagram.end - ha_quic_datagram)
+align 16
+ha_quic_datagram:
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    push    rbp
+    sub     rsp, httpasm_quic_header_view_size + 24 + 16 ; the view; [V] the first DCID, its octets,
+                                                        ; 1 when a packet opened
+    mov     [rbx + ha_quic_conn.events], rcx
+    mov     [rbx + ha_quic_conn.event_capacity], r8
+    mov     qword [rbx + ha_quic_conn.event_count], 0
+    mov     r12, rdi                        ; the datagram
+    mov     r13, rsi                        ; its octets
+    mov     eax, [rbx + ha_quic_conn.state]
+    cmp     eax, QC_DRAINING
+    jae     .done                           ; draining or closed: nothing taken (10.2.2)
+    ; A server counts what an unvalidated client sent (8.1-4#2), closing included (10.2.1-7).
+    test    dword [rbx + ha_quic_conn.flags], QF_SERVER
+    jz      .walk
+    add     [rbx + ha_quic_conn.received_octets], r13
+.walk:
+    cmp     eax, QC_CLOSING
+    jne     .packets
+    ; Closing: our CONNECTION_CLOSE answers what comes (10.2.1), within the amplification limit
+    ; httpasm_quic_send keeps - at the 1st, 2nd, 4th, 8th ... datagram, so a peer that keeps
+    ; sending meets fewer and fewer answers (10.2.1-3: SHOULD limit the rate); a peer's
+    ; CONNECTION_CLOSE takes us to draining (10.2.2-3), so the packets are still opened for it.
+    inc     dword [rbx + ha_quic_conn.closing_count]
+    mov     eax, [rbx + ha_quic_conn.closing_count]
+    lea     ecx, [rax - 1]
+    test    eax, ecx
+    jnz     .packets                        ; not a power of two: no answer to this one
+    or      dword [rbx + ha_quic_conn.flags], QF_CLOSE_OWED
+.packets:
+    xor     r14d, r14d                      ; the walk's offset
+    mov     qword [rsp + httpasm_quic_header_view_size + 16], 0     ; nothing opened yet
+.packet:
+    cmp     r14, r13
+    jae     .walked
+    lea     rdi, [r12 + r14]
+    mov     rsi, r13
+    sub     rsi, r14
+    mov     rax, [rbx + ha_quic_conn.config]
+    mov     edx, [rax + httpasm_quic_config.cid_length]
+    mov     rcx, rsp
+    call    httpasm_quic_header
+    test    eax, eax
+    jnz     .walked                         ; this packet and what follows it dropped
+    ; The first packet's Destination ID is the datagram's: later ones must carry it (12.2-4#3).
+    mov     rsi, [rsp + httpasm_quic_header_view.dcid]
+    movzx   ecx, byte [rsp + httpasm_quic_header_view.dcid_length]
+    test    r14, r14
+    jnz     .same_id
+    mov     [rsp + httpasm_quic_header_view_size], rsi
+    mov     [rsp + httpasm_quic_header_view_size + 8], rcx
+    call    .ours                           ; addressed to us at all?
+    jne     .walked
+    jmp     .kind
+.same_id:
+    cmp     rcx, [rsp + httpasm_quic_header_view_size + 8]
+    jne     .walked
+    mov     rdi, [rsp + httpasm_quic_header_view_size]
+    repe    cmpsb
+    jne     .walked
+.kind:
+    movzx   eax, byte [rsp + httpasm_quic_header_view.type]
+    test    eax, eax
+    jnz     .kind_other
+    ; A server discards an Initial carried in a datagram under 1,200 octets (14.1-4#1) - a client
+    ; pads every datagram with one to that (14.1-1#1) - and goes on with the datagram's other
+    ; packets (12.2-5#3).
+    test    dword [rbx + ha_quic_conn.flags], QF_SERVER
+    jz      .frames
+    cmp     r13, HTTPASM_QUIC_MIN_DATAGRAM
+    jb      .next
+    jmp     .frames
+.kind_other:
+    cmp     eax, HTTPASM_QUIC_PACKET_1RTT
+    jbe     .frames
+    cmp     eax, HTTPASM_QUIC_PACKET_RETRY
+    je      .retry
+    cmp     eax, HTTPASM_QUIC_PACKET_VERSION_NEGOTIATION
+    je      .negotiation
+    jmp     .walked                         ; an unknown version's packet: ignored
+.frames:
+    lea     rdi, [r12 + r14]
+    mov     rsi, rsp
+    call    ha_quic_packet
+    test    eax, eax
+    js      .failed
+    jz      .next                           ; dropped
+    mov     qword [rsp + httpasm_quic_header_view_size + 16], 1
+    cmp     dword [rbx + ha_quic_conn.state], QC_DRAINING
+    jae     .walked                         ; the peer closed: nothing more is taken
+.next:
+    add     r14, [rsp + httpasm_quic_header_view.length]
+    jmp     .packet
+.retry:
+    lea     rdi, [r12 + r14]
+    mov     rsi, rsp
+    call    ha_quic_retry_in
+    jmp     .walked                         ; (a Retry ends its datagram)
+.negotiation:
+    test    r14, r14
+    jnz     .walked                         ; (only ever a datagram's first and only packet)
+    lea     rdi, [r12 + r14]
+    mov     rsi, rsp
+    call    ha_quic_vn_in
+    jmp     .walked
+.failed:
+    neg     eax
+    mov     esi, eax
+    mov     edx, [rbx + ha_quic_conn.failed_frame]
+    call    ha_quic_fail
+    jmp     .done
+.walked:
+    ; The held packets whose keys this datagram brought (RFC 9001 4.1.4), taken now.
+    cmp     dword [rbx + ha_quic_conn.held_count], 0
+    je      .reset
+    cmp     dword [rbx + ha_quic_conn.state], QC_DRAINING
+    jae     .reset
+    call    ha_quic_release
+    test    eax, eax
+    js      .failed
+.reset:
+    ; A datagram none of whose packets opened may be a stateless reset (10.3.1-2#2): its last 16
+    ; octets against the peer's token, in constant time (10.3.1-4).
+    cmp     qword [rsp + httpasm_quic_header_view_size + 16], 0
+    jne     .done
+    test    dword [rbx + ha_quic_conn.flags], QF_PEER_TOKEN
+    jz      .done
+    cmp     r13, HTTPASM_QUIC_RESET_MIN
+    jb      .done
+    lea     rdi, [r12 + r13 - 16]
+    lea     rsi, [rbx + ha_quic_conn.reset_token]
+    call    httpasm_quic_reset_token_equal
+    test    eax, eax
+    jz      .done
+    xor     esi, esi
+    xor     edx, edx
+    mov     ecx, HTTPASM_QUIC_EF_RESET | HTTPASM_QUIC_EF_PEER
+    xor     r8d, r8d
+    xor     r9d, r9d
+    call    ha_quic_drain                   ; draining: nothing more is sent (10.3.1-5)
+.done:
+    add     rsp, httpasm_quic_header_view_size + 24 + 16
+    pop     rbp
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    ret
+
+; .ours: ZF set when the first packet's Destination ID (rsi, rcx octets) is one of ours: our ID,
+; or - a server's, for a client's Initial and 0-RTT packets, which carry it until our Initial
+; arrives (7.2) - the client's original Destination ID, or after a Retry the Retry's ID.
+.ours:
+    cmp     cl, [rbx + ha_quic_conn.scid_length]
+    jne     .ours_original
+    push    rsi
+    push    rcx
+    lea     rdi, [rbx + ha_quic_conn.scid]
+    repe    cmpsb
+    pop     rcx
+    pop     rsi
+    je      .ours_done
+.ours_original:
+    test    dword [rbx + ha_quic_conn.flags], QF_SERVER
+    jz      .ours_not
+    cmp     byte [rsp + 8 + httpasm_quic_header_view.type], HTTPASM_QUIC_PACKET_0RTT
+    ja      .ours_not                       ; (Initial 0, 0-RTT 1 only)
+    lea     rdi, [rbx + ha_quic_conn.rscid]
+    cmp     cl, [rbx + ha_quic_conn.rscid_length]
+    jne     .ours_odcid
+    test    dword [rbx + ha_quic_conn.flags], QF_RETRIED
+    jz      .ours_odcid
+    push    rsi
+    push    rcx
+    repe    cmpsb
+    pop     rcx
+    pop     rsi
+    je      .ours_done
+.ours_odcid:
+    cmp     cl, [rbx + ha_quic_conn.odcid_length]
+    jne     .ours_not
+    lea     rdi, [rbx + ha_quic_conn.odcid]
+    repe    cmpsb
+    ret
+.ours_not:
+    cmp     esp, 0                          ; (clears ZF: esp is never 0)
+.ours_done:
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_quic_packet - one frame-carrying packet (the file's header): checked, opened in place, its
+; frames taken, its number recorded.
+;   In: rbx the connection, rdi the packet, rsi its header view. Out: eax 1 taken, 0 dropped, or
+;   -error (.failed_frame the frame type that caused it). Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+global ha_quic_packet:function hidden (ha_quic_packet.end - ha_quic_packet)
+align 16
+ha_quic_packet:
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    push    rbp
+    sub     rsp, 32                         ; [rsp] the packet number, [rsp+8] the header's octets,
+                                            ; [rsp+16] a client's candidate version (0: none)
+    mov     r12, rdi                        ; the packet
+    mov     r13, rsi                        ; its view
+    movzx   r14d, byte [r13 + httpasm_quic_header_view.type]   ; its level
+    lea     rax, [rel qr_level_space]
+    movzx   r15d, byte [rax + r14]          ; its space
+    mov     dword [rbx + ha_quic_conn.failed_frame], 0
+    mov     qword [rsp + 16], 0
+    ; The QUIC bit: cleared only when we advertised grease_quic_bit (RFC9287-3-2).
+    test    byte [r13 + httpasm_quic_header_view.first], 0x40
+    jnz     .bit
+    mov     rax, [rbx + ha_quic_conn.config]
+    test    dword [rax + httpasm_quic_config.flags], HTTPASM_QUIC_CF_GREASE_BIT
+    jz      .dropped
+.bit:
+    ; Which key opens it.
+    mov     rbp, [rbx + ha_quic_conn.keys_rx + r14 * 8]
+    cmp     r14d, HTTPASM_QUIC_APPLICATION
+    je      .key_chosen
+    ; A long header: the version.
+    mov     eax, [r13 + httpasm_quic_header_view.version]
+    cmp     eax, [rbx + ha_quic_conn.version]
+    je      .version_ok
+    cmp     r14d, HTTPASM_QUIC_EARLY
+    jne     .other_version
+    cmp     eax, [rbx + ha_quic_conn.original_version]
+    je      .version_ok                     ; 0-RTT stays in the original version (RFC9369-4.1-9)
+.other_version:
+    test    dword [rbx + ha_quic_conn.flags], QF_SERVER
+    jnz     .server_version
+    ; A client: the version a server's first Initial carries, when it offered it (RFC 9368 2.3).
+    test    dword [rbx + ha_quic_conn.flags], QF_RECEIVED
+    jnz     .dropped
+    test    r14d, r14d
+    jnz     .dropped                        ; (only an Initial tells it)
+    call    .offered
+    jne     .dropped
+    ; A candidate read key under it, in the slot a client never uses otherwise: the switch is
+    ; made only once the packet opened with it (.commit) - Initial keys are anyone's to make, so
+    ; a packet that does not open must change nothing.
+    mov     [rsp + 16], eax                 ; the candidate version
+    mov     esi, eax
+    lea     rdx, [rbx + ha_quic_conn.dcid]
+    movzx   ecx, byte [rbx + ha_quic_conn.dcid_length]
+    QKEY    r8, KS_INITIAL_OLD_RX
+    xor     r9d, r9d
+    call    ha_quic_initial_keys
+    test    eax, eax
+    jnz     .failed
+    QKEY    rbp, KS_INITIAL_OLD_RX
+    jmp     .version_ok
+.server_version:
+    ; A server switched by compatible negotiation: the client's Initials in its first version,
+    ; under the original version's read key, until a Handshake packet of the new one comes.
+    test    r14d, r14d
+    jnz     .dropped                        ; Handshake packets must be the new version's (4.1-8#2)
+    test    dword [rbx + ha_quic_conn.flags], QF_OLD_INITIAL
+    jz      .dropped
+    cmp     eax, [rbx + ha_quic_conn.original_version]
+    jne     .dropped
+    QKEY    rbp, KS_INITIAL_OLD_RX
+.version_ok:
+    ; Rules by role and kind.
+    test    dword [rbx + ha_quic_conn.flags], QF_SERVER
+    jnz     .key_chosen
+    cmp     r14d, HTTPASM_QUIC_EARLY
+    je      .dropped                        ; a client takes no 0-RTT
+    test    r14d, r14d
+    jnz     .scid
+    cmp     qword [r13 + httpasm_quic_header_view.token_length], 0
+    jne     .dropped                        ; a server's Initial with a token (17.2.2-4.2.1#2)
+.scid:
+    ; A client: the server's Source ID - its first Initial's sets it (7.2-8#1); after that every
+    ; long header must carry the same (7.2-7).
+    test    dword [rbx + ha_quic_conn.flags], QF_RECEIVED
+    jz      .key_chosen
+    movzx   ecx, byte [r13 + httpasm_quic_header_view.scid_length]
+    cmp     cl, [rbx + ha_quic_conn.iscid_length]
+    jne     .dropped
+    mov     rsi, [r13 + httpasm_quic_header_view.scid]
+    lea     rdi, [rbx + ha_quic_conn.iscid]
+    repe    cmpsb
+    jne     .dropped
+.key_chosen:
+    test    rbp, rbp
+    jz      .hold                           ; no key yet: held for it (RFC 9001 4.1.4)
+    imul    eax, r15d, ha_quic_space_size
+    lea     rax, [rbx + ha_quic_conn.spaces + rax]
+    test    dword [rax + ha_quic_space.flags], SF_DISCARDED
+    jnz     .dropped
+    ; Header protection off, then the AEAD (RFC 9001 5.3, 5.4).
+    mov     rdi, rbp
+    mov     rsi, r12
+    mov     rdx, [r13 + httpasm_quic_header_view.length]
+    mov     rcx, [r13 + httpasm_quic_header_view.pn_offset]
+    mov     r8, [rax + ha_quic_space.largest_received]
+    mov     r9, rsp
+    call    httpasm_quic_unprotect
+    test    rax, rax
+    js      .dropped
+    mov     [rsp + 8], rax                  ; the header's octets
+    mov     rdi, rbp
+    mov     rsi, r12
+    mov     rdx, rax
+    mov     rcx, [r13 + httpasm_quic_header_view.length]
+    mov     r8, [rsp]
+    call    httpasm_quic_open
+    test    rax, rax
+    js      .dropped
+    mov     rbp, rax                        ; the payload's octets (at r12 + header)
+    ; Reserved bits, unprotected now: 0 (17.2-8.2.1#2, 17.3.1-4.8.1#2).
+    movzx   eax, byte [r12]
+    mov     ecx, 0x0C                       ; a long header's
+    cmp     r14d, HTTPASM_QUIC_APPLICATION
+    jne     .reserved
+    mov     ecx, 0x18                       ; a short header's
+.reserved:
+    test    eax, ecx
+    jnz     .violation
+    ; A duplicate goes (12.3-11#1), judged only now (12.3-11#2).
+    mov     esi, r15d
+    mov     rdx, [rsp]
+    call    ha_quic_seen
+    test    eax, eax
+    jnz     .dropped
+    ; A client's first packet from the server: its Source ID becomes our Destination (7.2-8#1).
+    test    dword [rbx + ha_quic_conn.flags], QF_SERVER
+    jnz     .server_rules
+    test    dword [rbx + ha_quic_conn.flags], QF_RECEIVED
+    jnz     .take
+    or      dword [rbx + ha_quic_conn.flags], QF_RECEIVED
+    mov     eax, [rsp + 16]
+    test    eax, eax
+    jz      .first_ids
+    ; The switch the server's Initial asked for, committed now that it opened (RFC 9368 2.3): the
+    ; version, the candidate read key, a write key under it - from our current Destination ID,
+    ; before the server's Source ID replaces it (Initial keys come from the client's ID).
+    mov     [rbx + ha_quic_conn.version], eax
+    or      dword [rbx + ha_quic_conn.flags], QF_SWITCHED
+    QKEY    rsi, KS_INITIAL_OLD_RX
+    QKEY    rdi, KS_INITIAL_RX
+    mov     ecx, httpasm_quic_key_size
+    rep     movsb
+    QKEY    rdi, KS_INITIAL_OLD_RX
+    xor     eax, eax
+    mov     ecx, httpasm_quic_key_size
+    rep     stosb                           ; (the candidate's slot wiped)
+    mov     esi, [rbx + ha_quic_conn.version]
+    lea     rdx, [rbx + ha_quic_conn.dcid]
+    movzx   ecx, byte [rbx + ha_quic_conn.dcid_length]
+    xor     r8d, r8d
+    QKEY    r9, KS_INITIAL_TX
+    call    ha_quic_initial_keys
+    test    eax, eax
+    jnz     .failed
+.first_ids:
+    movzx   ecx, byte [r13 + httpasm_quic_header_view.scid_length]
+    mov     [rbx + ha_quic_conn.dcid_length], cl
+    mov     [rbx + ha_quic_conn.iscid_length], cl
+    mov     rsi, [r13 + httpasm_quic_header_view.scid]
+    lea     rdi, [rbx + ha_quic_conn.dcid]
+    push    rsi
+    push    rcx
+    rep     movsb
+    pop     rcx
+    pop     rsi
+    lea     rdi, [rbx + ha_quic_conn.iscid]
+    rep     movsb
+    jmp     .take
+.server_rules:
+    ; A server's first Handshake packet: the address validated (8.1) and the Initial keys gone
+    ; (RFC 9001 4.9.1) - the original version's read key with them (RFC9369-4.1-7#2).
+    cmp     r14d, HTTPASM_QUIC_HANDSHAKE
+    jne     .take
+    or      dword [rbx + ha_quic_conn.flags], QF_VALIDATED
+    mov     esi, QS_INITIAL
+    call    ha_quic_discard
+.take:
+    mov     rdi, r12
+    add     rdi, [rsp + 8]                  ; the payload
+    mov     rsi, rbp
+    mov     edx, r14d
+    mov     ecx, r15d
+    call    ha_quic_frames
+    test    eax, eax
+    js      .out
+    mov     ecx, eax                        ; ack-eliciting
+    mov     esi, r15d
+    mov     rdx, [rsp]
+    call    ha_quic_received
+    mov     eax, 1
+.out:
+    add     rsp, 32
+    pop     rbp
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    ret
+.dropped:
+    xor     eax, eax
+    jmp     .out
+.violation:
+    mov     eax, -HTTPASM_QUIC_PROTOCOL_VIOLATION
+    jmp     .out
+.failed:
+    jmp     .out
+.hold:
+    ; No key for its level yet (RFC 9001 4.1.4: SHOULD buffer - a handshake must not wait for
+    ; recovery because a ServerHello a large key share split across datagrams came after the
+    ; Handshake packet behind it): kept whole in a free slot for ha_quic_release, which takes it
+    ; once a later datagram brings the key. Not held, but dropped (recovery resends it), when its
+    ; key can no longer come - its space discarded, or 0-RTT a server's TLS declined when it took
+    ; the hello - when it is longer than a slot, or when every slot is taken.
+    imul    eax, r15d, ha_quic_space_size
+    test    dword [rbx + ha_quic_conn.spaces + rax + ha_quic_space.flags], SF_DISCARDED
+    jnz     .dropped
+    cmp     r14d, HTTPASM_QUIC_EARLY
+    jne     .hold_room
+    test    dword [rbx + ha_quic_conn.flags], QF_HELLO_TAKEN
+    jnz     .dropped
+.hold_room:
+    mov     rcx, [r13 + httpasm_quic_header_view.length]
+    cmp     rcx, HA_QUIC_HELD_SLOT - 8
+    ja      .dropped
+    cmp     dword [rbx + ha_quic_conn.held_count], HA_QUIC_HELD
+    jae     .dropped
+    mov     rdi, [rbx + ha_quic_conn.held]
+.hold_slot:
+    cmp     qword [rdi], 0
+    je      .hold_free
+    add     rdi, HA_QUIC_HELD_SLOT
+    jmp     .hold_slot                      ; (a free one exists: the count is below the slots)
+.hold_free:
+    mov     [rdi], rcx
+    add     rdi, 8
+    mov     rsi, r12
+    rep     movsb
+    inc     dword [rbx + ha_quic_conn.held_count]
+    jmp     .dropped                        ; (not taken now: 0, as a dropped packet)
+
+; .offered: ZF set when eax is one of the configuration's versions. Keeps eax.
+.offered:
+    mov     rcx, [rbx + ha_quic_conn.config]
+    xor     edx, edx
+.offered_next:
+    cmp     edx, HTTPASM_QUIC_VERSIONS_MAX
+    jae     .offered_not
+    cmp     [rcx + httpasm_quic_config.versions + rdx * 4], eax
+    je      .offered_done
+    inc     edx
+    jmp     .offered_next
+.offered_not:
+    cmp     esp, 0
+.offered_done:
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_quic_release - the held packets whose keys came (RFC 9001 4.1.4; ha_quic_packet's .hold):
+; each taken as if it arrived now and its slot freed, whatever ha_quic_packet answers; the passes
+; repeat while one is taken, since a held Handshake packet's CRYPTO can bring the 1-RTT key a held
+; 1-RTT packet waits for. One whose key can no longer come is freed unopened: its space discarded,
+; or 0-RTT a server's TLS declined (it took the hello and gave no early key).
+;   In: rbx the connection. Out: eax 0, or -error (a held packet's failure, .failed_frame set:
+;   the caller closes). Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+global ha_quic_release:function hidden (ha_quic_release.end - ha_quic_release)
+align 16
+ha_quic_release:
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    push    rbp
+    sub     rsp, httpasm_quic_header_view_size + 8   ; the held packet's header view (16-aligned)
+.pass:
+    xor     r15d, r15d                      ; taken this pass
+    mov     r12, [rbx + ha_quic_conn.held]
+    xor     r13d, r13d                      ; the slot's index
+.slot:
+    cmp     r13d, HA_QUIC_HELD
+    jae     .passed
+    mov     r14, [r12]                      ; its packet's octets (0: free)
+    test    r14, r14
+    jz      .next
+    lea     rdi, [r12 + 8]
+    mov     rsi, r14
+    mov     rax, [rbx + ha_quic_conn.config]
+    mov     edx, [rax + httpasm_quic_config.cid_length]
+    mov     rcx, rsp
+    call    httpasm_quic_header
+    test    eax, eax
+    jnz     .free                           ; (it read when it was held: cannot happen)
+    movzx   eax, byte [rsp + httpasm_quic_header_view.type]     ; its level
+    cmp     qword [rbx + ha_quic_conn.keys_rx + rax * 8], 0
+    jne     .take
+    ; Still no key: kept, unless it can no longer come.
+    lea     rcx, [rel qr_level_space]
+    movzx   ecx, byte [rcx + rax]
+    imul    ecx, ecx, ha_quic_space_size
+    test    dword [rbx + ha_quic_conn.spaces + rcx + ha_quic_space.flags], SF_DISCARDED
+    jnz     .free
+    cmp     eax, HTTPASM_QUIC_EARLY
+    jne     .next
+    test    dword [rbx + ha_quic_conn.flags], QF_HELLO_TAKEN
+    jnz     .free
+    jmp     .next
+.take:
+    lea     rdi, [r12 + 8]
+    mov     rsi, rsp
+    call    ha_quic_packet                  ; (with its key there it is never held again)
+    mov     qword [r12], 0
+    dec     dword [rbx + ha_quic_conn.held_count]
+    test    eax, eax
+    js      .out                            ; a failure: the caller closes
+    or      r15d, eax                       ; 1 taken, 0 dropped
+    jmp     .next
+.free:
+    mov     qword [r12], 0
+    dec     dword [rbx + ha_quic_conn.held_count]
+.next:
+    add     r12, HA_QUIC_HELD_SLOT
+    inc     r13d
+    jmp     .slot
+.passed:
+    test    r15d, r15d
+    jz      .done                           ; nothing taken: nothing new to open with
+    cmp     dword [rbx + ha_quic_conn.held_count], 0
+    jne     .pass
+.done:
+    xor     eax, eax
+.out:
+    add     rsp, httpasm_quic_header_view_size + 8
+    pop     rbp
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_quic_frames - a packet's payload, frame by frame (RFC 9000 12.4, 19): each read for the
+; packet's level (httpasm_quic_frame_read judges its encoding and where it may appear) and acted
+; on - PADDING nothing; PING ack-eliciting; ACK to ha_quic_ack_in; CRYPTO to ha_quic_crypto_in;
+; NEW_TOKEN a client's event (a server's PROTOCOL_VIOLATION, 19.7-7#2); CONNECTION_CLOSE the drain
+; (10.2.2), taking nothing after it; HANDSHAKE_DONE a client's confirmation - its Handshake keys
+; gone (RFC 9001 4.1.2, 4.9.2) - (a server's PROTOCOL_VIOLATION, 19.20-4#2); DATAGRAM without our
+; max_datagram_frame_size PROTOCOL_VIOLATION (RFC9221-3-3#3); the frames of 4b-4d taken as
+; ack-eliciting until they come. A payload with no frame is PROTOCOL_VIOLATION (12.4-3#3).
+;   In: rbx the connection, rdi the payload, rsi its octets, edx the level, ecx the space.
+;   Out: eax 1 ack-eliciting, 0 not, or -error with .failed_frame set. Clobbers the caller-saved
+;   registers.
+; -----------------------------------------------------------------------------
+global ha_quic_frames:function hidden (ha_quic_frames.end - ha_quic_frames)
+align 16
+ha_quic_frames:
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    push    rbp
+    sub     rsp, httpasm_quic_frame_size + 16
+    mov     r12, rdi                        ; the cursor
+    lea     r13, [rdi + rsi]                ; the end
+    mov     r14d, edx                       ; the level
+    mov     r15d, ecx                       ; the space
+    xor     ebp, ebp                        ; ack-eliciting
+    test    rsi, rsi
+    jz      .violation                      ; no frame at all (12.4-3#3)
+.frame:
+    cmp     r12, r13
+    jae     .done
+    mov     rdi, r12
+    mov     rsi, r13
+    sub     rsi, r12
+    mov     edx, r14d
+    mov     rcx, rsp
+    call    httpasm_quic_frame_read
+    test    rax, rax
+    js      .read_error
+    add     r12, rax
+    mov     rax, [rsp + httpasm_quic_frame.type]
+    cmp     dword [rbx + ha_quic_conn.state], QC_CLOSING
+    jb      .open
+    ; Closing: a peer's CONNECTION_CLOSE alone is acted on (RFC9000-10.2.1-4#2: the keys are kept
+    ; to read one; 10.2.2-3: it takes us to draining); everything else is let be.
+    cmp     rax, HTTPASM_QUIC_FRAME_CONNECTION_CLOSE
+    je      .close
+    cmp     rax, HTTPASM_QUIC_FRAME_APPLICATION_CLOSE
+    je      .close
+    jmp     .frame
+.open:
+    cmp     rax, HTTPASM_QUIC_FRAME_PADDING
+    je      .frame
+    cmp     rax, HTTPASM_QUIC_FRAME_ACK_ECN
+    jbe     .ack_or_ping
+    cmp     rax, HTTPASM_QUIC_FRAME_CRYPTO
+    je      .crypto
+    cmp     rax, HTTPASM_QUIC_FRAME_NEW_TOKEN
+    je      .token
+    cmp     rax, HTTPASM_QUIC_FRAME_CONNECTION_CLOSE
+    je      .close
+    cmp     rax, HTTPASM_QUIC_FRAME_APPLICATION_CLOSE
+    je      .close
+    cmp     rax, HTTPASM_QUIC_FRAME_HANDSHAKE_DONE
+    je      .done_frame
+    cmp     rax, HTTPASM_QUIC_FRAME_DATAGRAM
+    jb      .later
+    ; DATAGRAM: only when we advertised a size for it (RFC9221-3-3#3).
+    mov     rcx, [rbx + ha_quic_conn.config]
+    cmp     qword [rcx + httpasm_quic_config.params + httpasm_quic_params.max_datagram_frame_size], 0
+    je      .frame_violation
+.later:
+    mov     ebp, 1                          ; (4b-4d's frames: ack-eliciting until they come)
+    jmp     .frame
+.ack_or_ping:
+    cmp     rax, HTTPASM_QUIC_FRAME_PING
+    jne     .ack
+    mov     ebp, 1
+    jmp     .frame
+.ack:
+    mov     esi, r15d
+    mov     rdx, rsp
+    call    ha_quic_ack_in
+    test    eax, eax
+    jnz     .failed
+    jmp     .frame
+.crypto:
+    mov     ebp, 1
+    mov     esi, r15d
+    mov     rdx, rsp
+    call    ha_quic_crypto_in
+    test    eax, eax
+    jnz     .failed
+    cmp     dword [rbx + ha_quic_conn.state], QC_CLOSING
+    jae     .done                           ; (TLS's failure closed it meanwhile)
+    jmp     .frame
+.token:
+    mov     ebp, 1
+    test    dword [rbx + ha_quic_conn.flags], QF_SERVER
+    jnz     .frame_violation                ; a server takes no NEW_TOKEN (19.7-7#2)
+    mov     esi, HTTPASM_QUIC_EVENT_NEW_TOKEN
+    xor     edx, edx
+    xor     ecx, ecx
+    xor     r8d, r8d
+    mov     r9, [rsp + httpasm_quic_frame.data]
+    push    qword [rsp + httpasm_quic_frame.length]
+    call    ha_quic_event
+    add     rsp, 8
+    jmp     .frame
+.close:
+    ; The peer closed: draining (10.2.2), CLOSED with its error, frame type and reason.
+    mov     ecx, HTTPASM_QUIC_EF_PEER
+    cmp     rax, HTTPASM_QUIC_FRAME_APPLICATION_CLOSE
+    jne     .close_flags
+    or      ecx, HTTPASM_QUIC_EF_APPLICATION
+.close_flags:
+    mov     rsi, [rsp + httpasm_quic_frame.v1]
+    mov     rdx, [rsp + httpasm_quic_frame.v2]
+    mov     r8, [rsp + httpasm_quic_frame.data]
+    mov     r9, [rsp + httpasm_quic_frame.length]
+    call    ha_quic_drain
+    jmp     .done
+.done_frame:
+    mov     ebp, 1
+    test    dword [rbx + ha_quic_conn.flags], QF_SERVER
+    jnz     .frame_violation                ; a server takes no HANDSHAKE_DONE (19.20-4#2)
+    test    dword [rbx + ha_quic_conn.flags], QF_CONFIRMED
+    jnz     .frame
+    or      dword [rbx + ha_quic_conn.flags], QF_CONFIRMED
+    mov     esi, QS_HANDSHAKE
+    call    ha_quic_discard                 ; (RFC 9001 4.9.2)
+    jmp     .frame
+.done:
+    mov     eax, ebp
+.out:
+    add     rsp, httpasm_quic_frame_size + 16
+    pop     rbp
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    ret
+.read_error:
+    mov     ecx, [rsp + httpasm_quic_frame.type]
+    mov     [rbx + ha_quic_conn.failed_frame], ecx
+    jmp     .out                            ; (its -error)
+.frame_violation:
+    mov     rcx, [rsp + httpasm_quic_frame.type]
+    mov     [rbx + ha_quic_conn.failed_frame], ecx
+.violation:
+    mov     eax, -HTTPASM_QUIC_PROTOCOL_VIOLATION
+    jmp     .out
+.failed:
+    mov     rcx, [rsp + httpasm_quic_frame.type]
+    mov     [rbx + ha_quic_conn.failed_frame], ecx
+    jmp     .out
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_quic_retry_in - a Retry for a client (RFC 9000 17.2.5.2, 8.1.2): taken once per attempt and
+; only before any packet from the server (17.2.5.2-1), its tag verified over our original
+; Destination ID (17.2.5.2-2#1; RFC 9001 5.8), its token not empty (17.2.5.2-2#2), its Source ID
+; not our first Destination ID (17.2.5.1-2#2), its version ours (RFC9369-4.1-2#1: a Retry keeps
+; the original version) - else discarded silently. Taken: its Source ID becomes our Destination
+; (17.2.5.1-2#3) and the Retry ID 7.3 checks, its token what our Initials carry, the Initial keys
+; made again from that ID (RFC 9001 5.2), and our Initial stream sent again from its start - the
+; same ClientHello (17.2.5.3-2#1) - with packet numbers going on (17.2.5.3-4#1).
+;   In: rbx the connection, rdi the packet (the datagram's rest), rsi its header view. Clobbers the
+;   caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+ha_quic_retry_in:
+    push    r12
+    push    r13
+    sub     rsp, 8
+    mov     r12, rdi
+    mov     r13, rsi
+    test    dword [rbx + ha_quic_conn.flags], QF_SERVER | QF_RETRIED | QF_RECEIVED
+    jnz     .discarded
+    mov     eax, [r13 + httpasm_quic_header_view.version]
+    cmp     eax, [rbx + ha_quic_conn.version]
+    jne     .discarded
+    mov     rcx, [r13 + httpasm_quic_header_view.token_length]
+    test    rcx, rcx
+    jz      .discarded
+    cmp     rcx, HTTPASM_QUIC_TOKEN_MAX
+    ja      .discarded                      ; (more than we keep)
+    movzx   ecx, byte [r13 + httpasm_quic_header_view.scid_length]
+    cmp     cl, [rbx + ha_quic_conn.odcid_length]
+    jne     .new_id
+    mov     rsi, [r13 + httpasm_quic_header_view.scid]
+    lea     rdi, [rbx + ha_quic_conn.odcid]
+    repe    cmpsb
+    je      .discarded                      ; the same as our first Destination ID
+.new_id:
+    mov     edi, [r13 + httpasm_quic_header_view.version]
+    lea     rsi, [rbx + ha_quic_conn.odcid]
+    movzx   edx, byte [rbx + ha_quic_conn.odcid_length]
+    mov     rcx, r12
+    mov     r8, [r13 + httpasm_quic_header_view.length]
+    call    httpasm_quic_retry_verify
+    test    eax, eax
+    jnz     .discarded
+    ; Taken.
+    or      dword [rbx + ha_quic_conn.flags], QF_RETRIED
+    movzx   ecx, byte [r13 + httpasm_quic_header_view.scid_length]
+    mov     [rbx + ha_quic_conn.dcid_length], cl
+    mov     [rbx + ha_quic_conn.rscid_length], cl
+    mov     rsi, [r13 + httpasm_quic_header_view.scid]
+    lea     rdi, [rbx + ha_quic_conn.dcid]
+    push    rsi
+    push    rcx
+    rep     movsb
+    pop     rcx
+    pop     rsi
+    lea     rdi, [rbx + ha_quic_conn.rscid]
+    rep     movsb
+    mov     rcx, [r13 + httpasm_quic_header_view.token_length]
+    mov     [rbx + ha_quic_conn.token_length], rcx
+    mov     rsi, [r13 + httpasm_quic_header_view.token]
+    mov     rdi, [rbx + ha_quic_conn.token]
+    rep     movsb
+    mov     esi, [rbx + ha_quic_conn.version]
+    lea     rdx, [rbx + ha_quic_conn.dcid]
+    movzx   ecx, byte [rbx + ha_quic_conn.dcid_length]
+    QKEY    r8, KS_INITIAL_RX
+    QKEY    r9, KS_INITIAL_TX
+    call    ha_quic_initial_keys
+    mov     qword [rbx + ha_quic_conn.crypto + QS_INITIAL * ha_quic_crypto_size + ha_quic_crypto.send_next], 0
+.discarded:
+    add     rsp, 8
+    pop     r13
+    pop     r12
+    ret
+
+; -----------------------------------------------------------------------------
+; ha_quic_vn_in - a Version Negotiation for a client (RFC 9000 6.2; RFC 9368 2.1, 4; RFC 8999 6):
+; discarded after any other packet from the server or a Version Negotiation acted on (6.2-2#2,
+; RFC9368-4-2#2), when its IDs are not ours swapped (8999 6), when it lists no version or a cut one
+; (RFC8999-6-5), and when it lists the version we chose (6.2-2#3, RFC9368-4-2#1: a downgrade's
+; mark). Else the first of our versions it lists is taken (RFC9368-2.1-3#3): a new first flight in
+; it - TLS started again, its ClientHello's parameters naming the new version, new Initial keys
+; from a new Destination ID - QF_NEGOTIATED for the checks 4-8 and 4-9 make once the server's
+; parameters come; none of ours: the attempt ends (2.1-3#2), CLOSED with EF_REFUSED.
+;   In: rbx the connection, rdi the packet, rsi its header view. Clobbers the caller-saved
+;   registers.
+; -----------------------------------------------------------------------------
+align 16
+ha_quic_vn_in:
+    push    r12
+    push    r13
+    push    r14
+    test    dword [rbx + ha_quic_conn.flags], QF_SERVER | QF_RECEIVED | QF_NEGOTIATED
+    jnz     .discarded
+    mov     r12, rdi
+    mov     r13, rsi
+    ; Its Source ID must be our first Destination ID (its Destination ID, ours, matched already).
+    movzx   ecx, byte [r13 + httpasm_quic_header_view.scid_length]
+    cmp     cl, [rbx + ha_quic_conn.odcid_length]
+    jne     .discarded
+    mov     rsi, [r13 + httpasm_quic_header_view.scid]
+    lea     rdi, [rbx + ha_quic_conn.odcid]
+    repe    cmpsb
+    jne     .discarded
+    ; The Supported Versions: after the Source ID, four octets each, at least one.
+    mov     rsi, [r13 + httpasm_quic_header_view.scid]
+    movzx   eax, byte [r13 + httpasm_quic_header_view.scid_length]
+    add     rsi, rax                        ; the list
+    mov     rcx, r12
+    add     rcx, [r13 + httpasm_quic_header_view.length]
+    sub     rcx, rsi                        ; its octets
+    jz      .discarded
+    test    ecx, 3
+    jnz     .discarded
+    shr     rcx, 2
+    mov     r14, rsi
+    ; The version we chose listed: discarded.
+    mov     eax, [rbx + ha_quic_conn.original_version]
+    bswap   eax
+    mov     rdx, rcx
+    mov     rdi, rsi
+.chosen:
+    cmp     [rdi], eax
+    je      .discarded
+    add     rdi, 4
+    dec     rdx
+    jnz     .chosen
+    ; Our first version it lists.
+    mov     r8, [rbx + ha_quic_conn.config]
+    xor     r9d, r9d
+.ours:
+    cmp     r9d, HTTPASM_QUIC_VERSIONS_MAX
+    jae     .refused
+    mov     eax, [r8 + httpasm_quic_config.versions + r9 * 4]
+    test    eax, eax
+    jz      .refused
+    bswap   eax
+    mov     rdx, rcx
+    mov     rdi, r14
+.theirs:
+    cmp     [rdi], eax
+    je      .found
+    add     rdi, 4
+    dec     rdx
+    jnz     .theirs
+    inc     r9d
+    jmp     .ours
+.found:
+    bswap   eax
+    mov     [rbx + ha_quic_conn.version], eax
+    or      dword [rbx + ha_quic_conn.flags], QF_NEGOTIATED
+    call    ha_quic_restart
+    test    eax, eax
+    jz      .discarded
+    mov     esi, HTTPASM_QUIC_INTERNAL_ERROR
+    xor     edx, edx
+    call    ha_quic_fail
+    jmp     .discarded
+.refused:
+    mov     esi, HTTPASM_QUIC_VERSION_NEGOTIATION_ERROR
+    xor     edx, edx
+    mov     ecx, HTTPASM_QUIC_EF_REFUSED
+    xor     r8d, r8d
+    xor     r9d, r9d
+    call    ha_quic_drain                   ; (nothing to send: the server speaks none of ours)
+.discarded:
+    pop     r14
+    pop     r13
+    pop     r12
+    ret
+
+; -----------------------------------------------------------------------------
+; ha_quic_restart - a client's new first flight after a Version Negotiation (RFC9368-2.1-3#3):
+; a new Destination ID drawn (8 octets, unpredictable: 7.2-3), Initial keys from it under the new
+; version, our parameters encoded naming it, TLS started again (its first hello forgotten) and its
+; new ClientHello in a fresh Initial stream.
+;   In: rbx the connection (.version the new version). Out: eax 0 or -error. Clobbers the
+;   caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+ha_quic_restart:
+    sub     rsp, 8
+    lea     rsi, [rbx + ha_quic_conn.dcid]
+    mov     edx, 8
+    call    ha_quic_random
+    test    eax, eax
+    jnz     .out
+    mov     byte [rbx + ha_quic_conn.dcid_length], 8
+    mov     byte [rbx + ha_quic_conn.odcid_length], 8
+    mov     rax, [rbx + ha_quic_conn.dcid]
+    mov     [rbx + ha_quic_conn.odcid], rax
+    mov     esi, [rbx + ha_quic_conn.version]
+    lea     rdx, [rbx + ha_quic_conn.dcid]
+    mov     ecx, 8
+    QKEY    r8, KS_INITIAL_RX
+    QKEY    r9, KS_INITIAL_TX
+    call    ha_quic_initial_keys
+    test    eax, eax
+    jnz     .out
+    call    ha_quic_params_encode
+    test    eax, eax
+    jnz     .out
+    lea     rdi, [rbx + ha_quic_conn.tls]
+    call    httpasm_tls13_wipe
+    lea     rax, [rbx + ha_quic_conn.crypto + QS_INITIAL * ha_quic_crypto_size]
+    mov     qword [rax + ha_quic_crypto.send_length], 0
+    mov     qword [rax + ha_quic_crypto.send_next], 0
+    mov     qword [rbx + ha_quic_conn.keys_tx + HTTPASM_QUIC_EARLY * 8], 0
+    mov     rax, [rbx + ha_quic_conn.config]
+    lea     rdi, [rbx + ha_quic_conn.tls]
+    mov     rsi, [rax + httpasm_quic_config.tls_client]
+    mov     rdx, [rbx + ha_quic_conn.memory]
+    mov     rcx, [rsi + httpasm_tls13_client_config.memory]
+    xor     r8d, r8d                        ; (no session: a new connection, RFC9368-6-4)
+    mov     r9, [rbx + ha_quic_conn.params]
+    sub     rsp, 8
+    push    qword [rbx + ha_quic_conn.params_length]
+    call    httpasm_tls13_quic_client_init
+    add     rsp, 16
+    test    eax, eax
+    jnz     .internal
+    call    ha_quic_pump
+.out:
+    add     rsp, 8
+    ret
+.internal:
+    mov     eax, -HTTPASM_QUIC_INTERNAL_ERROR
+    jmp     .out

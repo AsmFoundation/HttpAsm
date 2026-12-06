@@ -213,9 +213,10 @@ public sealed unsafe class QuicPacketTests
     /// A Version Negotiation packet for a client's packet in an unknown version: the first octet's form bit and 0x40 set
     /// (17.2.1-5#2) and its other bits from random, Version 0 (17.2.1-6), the client's SCID as the DCID and its DCID as the
     /// SCID (17.2.1-7, RFC 8999 6-7), every offered version in network order (RFC9368-2.1-1#1) and a reserved one,
-    /// 0x?a?a?a?a (RFC9368-2.1-1#2, RFC 9000 6.3); it reads back as a Version Negotiation. Refused: for a Version
-    /// Negotiation (6.1-1), for a version spoken here, for a datagram under 1,200 octets (5.2.2-1#3), with no version or
-    /// more than 256, without room.
+    /// 0x?a?a?a?a (RFC9368-2.1-1#2, RFC 9000 6.3); it reads back as a Version Negotiation. (4a-2) A version 1 Initial
+    /// to a server offering version 2 alone is answered too. Refused: for a Version Negotiation (6.1-1), for a version
+    /// offered, for a packet that starts no connection (a Handshake packet), for a datagram under 1,200 octets
+    /// (5.2.2-1#3), with no version or more than 256, without room.
     /// </summary>
     [Fact]
     [Requirement("RFC9000-17.2.1-5#2", "RFC9000-17.2.1-6", "RFC9000-17.2.1-7#1", "RFC9000-17.2.1-7#2", "RFC8999-6-7#1", "RFC8999-6-7#2",
@@ -233,7 +234,7 @@ public sealed unsafe class QuicPacketTests
         uint[] offered = [1, V2];
         foreach (uint random in new uint[] { 0, 0xffffffff, 0x12345678 })
         {
-            byte[] vn = VersionNegotiation(received, offered, random, 512);
+            byte[] vn = VersionNegotiation(received, datagram.Length, offered, random, 512);
             Assert.Equal(0xc0 | (int)(random & 0x3f), vn[0]);
             Assert.Equal(0u, BinaryPrimitives.ReadUInt32BigEndian(vn.AsSpan(1)));
             Assert.Equal(Convert.ToHexString([(byte)scid.Length, .. scid, (byte)dcid.Length, .. dcid]),
@@ -251,30 +252,37 @@ public sealed unsafe class QuicPacketTests
         }
 
         GC.KeepAlive(pinned);
-        Assert.Equal(-1, VersionNegotiationRaw(received, offered, 0, 512, count: 0));
-        Assert.Equal(-1, VersionNegotiationRaw(received, new uint[257], 0, 4096, count: 257));
+        Assert.Equal(-1, VersionNegotiationRaw(received, 1200, offered, 0, 512, count: 0));
+        Assert.Equal(-1, VersionNegotiationRaw(received, 1200, new uint[257], 0, 4096, count: 257));
         uint[] many = [.. Enumerable.Range(1, 256).Select(i => (uint)i)];
-        Assert.Equal(5 + 2 + scid.Length + dcid.Length + 4 * 257, VersionNegotiationRaw(received, many, 0, 4096, count: 256));
+        Assert.Equal(5 + 2 + scid.Length + dcid.Length + 4 * 257, VersionNegotiationRaw(received, 1200, many, 0, 4096, count: 256));
         int size = 5 + 2 + scid.Length + dcid.Length + 12;
         for (int capacity = 0; capacity < size; capacity++)
         {
-            Assert.Equal(-1, VersionNegotiationRaw(received, offered, 0, capacity, count: 2));
+            Assert.Equal(-1, VersionNegotiationRaw(received, 1200, offered, 0, capacity, count: 2));
         }
 
-        Assert.Equal(size, VersionNegotiationRaw(received, offered, 0, size, count: 2));
+        Assert.Equal(size, VersionNegotiationRaw(received, 1200, offered, 0, size, count: 2));
 
-        // Not for a small datagram, a Version Negotiation, or a version spoken here.
-        (_, QuicHeaderView small, byte[] p1) = Header(datagram.AsSpan(0, 1199).ToArray(), 8);
-        Assert.Equal(-1, VersionNegotiationRaw(small, offered, 0, 512, count: 2));
-        byte[] vnPacket = VersionNegotiation(received, offered, 7, 512);
+        // Not for a small datagram, a Version Negotiation, a version offered, or a packet that starts no connection.
+        Assert.Equal(-1, VersionNegotiationRaw(received, 1199, offered, 0, 512, count: 2));
+        Assert.Equal(-1, VersionNegotiationRaw(received, 1200, [0x1a2a3a4a, 1], 0, 512, count: 2));
+        byte[] vnPacket = VersionNegotiation(received, 1200, offered, 7, 512);
         (_, QuicHeaderView vnView, byte[] p2) = Header([.. vnPacket, .. new byte[1300]], 8);
-        Assert.Equal(-1, VersionNegotiationRaw(vnView, offered, 0, 512, count: 2));
-        byte[] spoken = [.. Long(1, 0, dcid.AsSpan(0, 20).ToArray(), scid, [], 1180)];
-        (_, QuicHeaderView spokenView, byte[] p3) = Header(spoken, 8);
-        Assert.Equal(-1, VersionNegotiationRaw(spokenView, offered, 0, 512, count: 2));
-        GC.KeepAlive(p1);
+        Assert.Equal(-1, VersionNegotiationRaw(vnView, 1300 + vnPacket.Length, offered, 0, 512, count: 2));
+        byte[] v1Initial = [.. Long(1, 0, dcid.AsSpan(0, 20).ToArray(), scid, [], 1180)];
+        (_, QuicHeaderView initialView, byte[] p3) = Header(v1Initial, 8);
+        Assert.Equal(0, initialView.Type);
+        Assert.Equal(-1, VersionNegotiationRaw(initialView, v1Initial.Length, offered, 0, 512, count: 2));
+        byte[] answer = VersionNegotiation(initialView, v1Initial.Length, [V2], 7, 512);
+        Assert.Equal(V2, BinaryPrimitives.ReadUInt32BigEndian(answer.AsSpan(5 + 2 + scid.Length + 20)));
+        byte[] v1Handshake = [.. Long(1, 2, dcid.AsSpan(0, 20).ToArray(), scid, [], 1180)];
+        (_, QuicHeaderView handshakeView, byte[] p4) = Header(v1Handshake, 8);
+        Assert.Equal(2, handshakeView.Type);
+        Assert.Equal(-1, VersionNegotiationRaw(handshakeView, v1Handshake.Length, [V2], 0, 512, count: 1));
         GC.KeepAlive(p2);
         GC.KeepAlive(p3);
+        GC.KeepAlive(p4);
     }
 
     /// <summary>
@@ -483,17 +491,18 @@ public sealed unsafe class QuicPacketTests
 
     /// <summary>Builds a Version Negotiation packet, asserting it succeeds.</summary>
     /// <param name="received">The client packet's view.</param>
+    /// <param name="size">Its datagram's octets.</param>
     /// <param name="versions">The versions offered.</param>
     /// <param name="random">The randomness.</param>
     /// <param name="capacity">The room.</param>
     /// <returns>The packet.</returns>
-    private static byte[] VersionNegotiation(QuicHeaderView received, uint[] versions, uint random, int capacity)
+    private static byte[] VersionNegotiation(QuicHeaderView received, int size, uint[] versions, uint random, int capacity)
     {
         byte[] output = new byte[capacity];
         fixed (uint* v = versions)
         fixed (byte* o = output)
         {
-            long written = Native.QuicVersionNegotiation(&received, v, (nuint)versions.Length, random, o, (nuint)capacity);
+            long written = Native.QuicVersionNegotiation(&received, (nuint)size, v, (nuint)versions.Length, random, o, (nuint)capacity);
             Assert.True(written > 0, $"version negotiation {written}");
             return output.AsSpan(0, (int)written).ToArray();
         }
@@ -501,18 +510,19 @@ public sealed unsafe class QuicPacketTests
 
     /// <summary>Builds a Version Negotiation packet into exactly capacity octets against a guard page.</summary>
     /// <param name="received">The client packet's view.</param>
+    /// <param name="size">Its datagram's octets.</param>
     /// <param name="versions">The versions offered.</param>
     /// <param name="random">The randomness.</param>
     /// <param name="capacity">The room.</param>
     /// <param name="count">How many versions to pass.</param>
     /// <returns>The builder's answer.</returns>
-    private static long VersionNegotiationRaw(QuicHeaderView received, uint[] versions, uint random, int capacity, int count)
+    private static long VersionNegotiationRaw(QuicHeaderView received, int size, uint[] versions, uint random, int capacity, int count)
     {
         using GuardedBuffer guarded = new();
         byte* output = guarded.AtPageEnd(new byte[Math.Min(capacity, GuardedBuffer.PageSize)]);
         fixed (uint* v = versions)
         {
-            return Native.QuicVersionNegotiation(&received, v, (nuint)count, random, output, (nuint)capacity);
+            return Native.QuicVersionNegotiation(&received, (nuint)size, v, (nuint)count, random, output, (nuint)capacity);
         }
     }
 

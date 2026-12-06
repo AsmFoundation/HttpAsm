@@ -472,13 +472,18 @@ ha_tls_tickets_send:
     or      byte [rsp + TT_STATE + httpasm_tls13_ticket_state.flags], HTTPASM_TLS_TICKET_EARLY_DATA
 .allowance:
     ; (M4 step 3) issued over QUIC: the state says so, with the early-data context's hash - its
-    ; 0-RTT is taken back only on QUIC under the same context (tls/server.asm's .early)
+    ; 0-RTT is taken back only on QUIC under the same context (tls/server.asm's .early) - in the
+    ; first 12 octets, and (M4 step 4a-2) the QUIC version the connection runs in the last 4, big-
+    ; endian: the ticket resumes only under that version (RFC9369-5-2, tls/server.asm's PSK walk)
     mov     rax, [rbx + httpasm_tls13_connection.quic]
     test    rax, rax
     jz      .transport_marked
     or      byte [rsp + TT_STATE + httpasm_tls13_ticket_state.flags], HTTPASM_TLS_TICKET_QUIC
     movdqu  xmm0, [rax + QS_CONTEXT]
     movdqu  [rsp + TT_STATE + httpasm_tls13_ticket_state.quic_context], xmm0
+    mov     ecx, [rax + QS_VERSION]
+    bswap   ecx
+    mov     [rsp + TT_STATE + httpasm_tls13_ticket_state.quic_context + 12], ecx
 .transport_marked:
     ; the client's authentication behind the PSK: a resumed handshake carries its ticket's over;
     ; a full one with a client certificate records its leaf's hash (the chain stays behind:

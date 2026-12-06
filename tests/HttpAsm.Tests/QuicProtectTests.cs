@@ -18,13 +18,13 @@ namespace HttpAsm.Tests;
 public sealed unsafe class QuicProtectTests
 {
     /// <summary>TLS_AES_128_GCM_SHA256.</summary>
-    private const int Aes128 = 0x1301;
+    internal const int Aes128 = 0x1301;
 
     /// <summary>TLS_AES_256_GCM_SHA384.</summary>
-    private const int Aes256 = 0x1302;
+    internal const int Aes256 = 0x1302;
 
     /// <summary>TLS_CHACHA20_POLY1305_SHA256.</summary>
-    private const int ChaCha = 0x1303;
+    internal const int ChaCha = 0x1303;
 
     /// <summary>QUIC version 2's number (RFC 9369 3.1).</summary>
     private const uint V2 = 0x6b3343cf;
@@ -927,7 +927,7 @@ public sealed unsafe class QuicProtectTests
     /// <param name="hp">The header protection key.</param>
     /// <param name="sample">16 octets.</param>
     /// <returns>5 octets.</returns>
-    private static byte[] ModelMask(int suite, byte[] hp, byte[] sample)
+    internal static byte[] ModelMask(int suite, byte[] hp, byte[] sample)
     {
         if (suite == ChaCha)
         {
@@ -998,7 +998,7 @@ public sealed unsafe class QuicProtectTests
     /// <param name="suite">The suite: its hash and key length.</param>
     /// <param name="secret">The secret.</param>
     /// <returns>The three.</returns>
-    private static (byte[] Key, byte[] Iv, byte[] Hp) ModelKeys(uint version, int suite, byte[] secret)
+    internal static (byte[] Key, byte[] Iv, byte[] Hp) ModelKeys(uint version, int suite, byte[] secret)
     {
         string prefix = version == 1 ? "quic " : "quicv2 ";
         int keyLength = suite == Aes128 ? 16 : 32;
@@ -1012,7 +1012,7 @@ public sealed unsafe class QuicProtectTests
     /// <param name="label">The label without "tls13 ".</param>
     /// <param name="length">The output's length.</param>
     /// <returns>The output.</returns>
-    private static byte[] ExpandLabel(int suite, byte[] secret, string label, int length)
+    internal static byte[] ExpandLabel(int suite, byte[] secret, string label, int length)
     {
         byte[] full = Encoding.ASCII.GetBytes("tls13 " + label);
         byte[] info = new byte[2 + 1 + full.Length + 1];

@@ -236,20 +236,31 @@ static void fuzz_headers(const uint8_t *in, size_t size, size_t cid_length)
         if (at == 0) {
             /* The packets a server sends with no connection, built from this one. */
             uint8_t *out = fuzz_out(2048);
-            if (v.type == HTTPASM_QUIC_PACKET_UNKNOWN) {
-                uint32_t versions[2] = { HTTPASM_QUIC_V1, HTTPASM_QUIC_V2 };
-                int64_t n = httpasm_quic_version_negotiation(&v, versions, 2, (uint32_t)fuzz_hash(in, size), out, 2048);
-                if (size < 1200) {
-                    FUZZ_CHECK(n == -1, "a Version Negotiation for a %zu-octet datagram", size);
-                } else {
-                    FUZZ_CHECK(n == (int64_t)(7 + v.dcid_length + v.scid_length + 12), "Version Negotiation of %lld", (long long)n);
-                    httpasm_quic_header_view back;
-                    FUZZ_CHECK(httpasm_quic_header(out, (size_t)n, cid_length, &back) == 0 &&
-                               back.type == HTTPASM_QUIC_PACKET_VERSION_NEGOTIATION && back.dcid_length == v.scid_length &&
-                               back.scid_length == v.dcid_length && memcmp(back.dcid, v.scid, v.scid_length) == 0 &&
-                               memcmp(back.scid, v.dcid, v.dcid_length) == 0, "Version Negotiation read back");
-                }
-            } else if (v.type == HTTPASM_QUIC_PACKET_INITIAL || v.type == HTTPASM_QUIC_PACKET_0RTT) {
+            /* Version Negotiation (4a-2's rule): answered for a datagram of 1,200 octets whose first packet starts a
+             * connection - any long header of an unknown version, an Initial or 0-RTT packet of 1 or 2 - in a version
+             * not offered; here an unknown version against both, and 1 or 2 against the other one alone. */
+            uint32_t versions[2] = { HTTPASM_QUIC_V1, HTTPASM_QUIC_V2 };
+            uint32_t other = v.version == HTTPASM_QUIC_V1 ? HTTPASM_QUIC_V2 : HTTPASM_QUIC_V1;
+            int unknown = v.type == HTTPASM_QUIC_PACKET_UNKNOWN;
+            int starts = unknown || v.type == HTTPASM_QUIC_PACKET_INITIAL || v.type == HTTPASM_QUIC_PACKET_0RTT;
+            size_t count = unknown ? 2 : 1;
+            int64_t n = httpasm_quic_version_negotiation(&v, size, unknown ? versions : &other, count,
+                                                         (uint32_t)fuzz_hash(in, size), out, 2048);
+            if (size < 1200 || !starts) {
+                FUZZ_CHECK(n == -1, "a Version Negotiation for a %zu-octet datagram of kind %d", size, (int)v.type);
+            } else {
+                FUZZ_CHECK(n == (int64_t)(7 + v.dcid_length + v.scid_length + 4 * (count + 1)), "Version Negotiation of %lld",
+                           (long long)n);
+                httpasm_quic_header_view back;
+                FUZZ_CHECK(httpasm_quic_header(out, (size_t)n, cid_length, &back) == 0 &&
+                           back.type == HTTPASM_QUIC_PACKET_VERSION_NEGOTIATION && back.dcid_length == v.scid_length &&
+                           back.scid_length == v.dcid_length && memcmp(back.dcid, v.scid, v.scid_length) == 0 &&
+                           memcmp(back.scid, v.dcid, v.dcid_length) == 0, "Version Negotiation read back");
+            }
+            if (!unknown)
+                FUZZ_CHECK(httpasm_quic_version_negotiation(&v, size, versions, 2, 0, out, 2048) == -1,
+                           "a Version Negotiation for a version offered");
+            if (v.type == HTTPASM_QUIC_PACKET_INITIAL || v.type == HTTPASM_QUIC_PACKET_0RTT) {
                 uint8_t scid[8] = { 0x5c, 1, 2, 3, 4, 5, 6, 7 };
                 if (v.dcid_length == 8 && memcmp(v.dcid, scid, 8) == 0)
                     scid[7] ^= 0xff;

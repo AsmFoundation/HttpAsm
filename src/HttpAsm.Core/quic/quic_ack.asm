@@ -1,0 +1,640 @@
+; =============================================================================
+; quic/quic_ack.asm - the QUIC connection's acknowledgments (M4 step 4a-2; RFC 9000 13.2, 12.3,
+; 19.3; RFC 9002 5): what we received, kept as ranges per packet number space, and written as ACK
+; frames; what the peer acknowledged of ours, checked against what we sent and turned into RTT
+; samples; the sent packets' records, which recovery (step 5) will walk for loss.
+;
+; Received ranges: [smallest, largest] pairs, the highest first, at most HA_QUIC_RANGES a space.
+; A packet number already in a range - or below the space's floor, where ranges dropped for room
+; took what was known (RFC9000-12.3-11#1: discard unless certain it is new) - is a duplicate,
+; judged only after the packet opened (12.3-11#2). The largest number opened is kept apart and
+; always (13.2.3-6: packet numbers are recovered from it).
+;
+; When an ACK is owed (13.2.1): at once for an ack-eliciting Initial or Handshake packet
+; (13.2.1-2), for a second ack-eliciting 1-RTT one (13.2.2-4), and for one that arrives out of order
+; or after a gap (13.2.1-7); else within our max_ack_delay (13.2.1-2, the space's .ack_deadline).
+; ACK Delay reports the time since the largest one arrived, in units of 2 to our
+; ack_delay_exponent (13.2.5).
+; =============================================================================
+default rel
+%include "httpasm_core.inc"
+%include "quic/conn.inc"
+
+extern ha_quic_varint_put
+
+
+section .rodata
+; A sent record is 32 octets (the ring's shifts by 5 below count on it): either difference
+; negative stops the build ("TIMES value is negative"), equal emits nothing.
+    times ha_quic_record_size - 32 db 0
+    times 32 - ha_quic_record_size db 0
+
+section .text
+
+; -----------------------------------------------------------------------------
+; ha_quic_seen - whether a packet number was opened before in a space (12.3-11).
+;   In: rbx the connection, esi the space, rdx the packet number. Out: eax 1 seen (or below the
+;   floor: not certain it is new), 0 new. Clobbers rcx, rdx, r8, r9.
+; -----------------------------------------------------------------------------
+global ha_quic_seen:function hidden (ha_quic_seen.end - ha_quic_seen)
+align 16
+ha_quic_seen:
+    imul    eax, esi, ha_quic_space_size
+    lea     r8, [rbx + ha_quic_conn.spaces + rax]
+    mov     eax, 1
+    cmp     rdx, [r8 + ha_quic_space.floor]
+    jb      .done
+    mov     r9, [r8 + ha_quic_space.ranges]
+    mov     ecx, [r8 + ha_quic_space.range_count]
+.range:
+    test    ecx, ecx
+    jz      .new
+    cmp     rdx, [r9 + 8]                   ; past this range's largest: past every lower one too
+    ja      .new
+    cmp     rdx, [r9]
+    jae     .done                           ; inside it
+    add     r9, 16
+    dec     ecx
+    jmp     .range
+.new:
+    xor     eax, eax
+.done:
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_quic_received - a packet opened and taken: its number into the space's ranges, the largest
+; and its time kept, and the ACK it owes scheduled (13.2.1).
+;   In: rbx the connection, esi the space, rdx the packet number (new: ha_quic_seen answered 0),
+;   ecx 1 when it was ack-eliciting. The ranges merge where they touch; when full, the lowest range
+;   is dropped and the floor raised past it. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+global ha_quic_received:function hidden (ha_quic_received.end - ha_quic_received)
+align 16
+ha_quic_received:
+    push    r12
+    push    r13
+    push    r14
+    imul    eax, esi, ha_quic_space_size
+    lea     r12, [rbx + ha_quic_conn.spaces + rax]
+    mov     r13, rdx                        ; the number
+    mov     r14d, ecx                       ; ack-eliciting
+    mov     r11d, esi                       ; the space
+    or      dword [r12 + ha_quic_space.flags], SF_NEW
+    ; Out of order, or after a gap: an ACK at once (13.2.1-7) when it is ack-eliciting.
+    mov     rax, [r12 + ha_quic_space.largest_received]
+    test    r14d, r14d
+    jz      .largest
+    test    rax, rax
+    js      .largest                        ; the first one
+    lea     rcx, [rax + 1]
+    cmp     r13, rcx
+    je      .largest
+    or      dword [r12 + ha_quic_space.flags], SF_ACK_NOW
+.largest:
+    cmp     r13, rax
+    jle     .ranges                         ; (signed: -1 is "none")
+    mov     [r12 + ha_quic_space.largest_received], r13
+    mov     rax, [rbx + ha_quic_conn.now]
+    mov     [r12 + ha_quic_space.received_time], rax
+.ranges:
+    mov     r8, [r12 + ha_quic_space.ranges]
+    mov     ecx, [r12 + ha_quic_space.range_count]
+    xor     edx, edx                        ; the index
+.find:
+    cmp     edx, ecx
+    jae     .append
+    mov     r9, rdx
+    shl     r9, 4
+    add     r9, r8                          ; this range
+    mov     rax, [r9 + 8]                   ; its largest
+    inc     rax
+    cmp     r13, rax
+    ja      .insert                         ; above it, not touching: a new range before it
+    je      .grow_up                        ; just above: it grows up
+    mov     rax, [r9]                       ; its smallest
+    dec     rax
+    cmp     r13, rax
+    je      .grow_down                      ; just below: it grows down
+    jb      .next                           ; further below
+    jmp     .schedule                       ; inside (a duplicate the caller should not send)
+.next:
+    inc     edx
+    jmp     .find
+.grow_up:
+    mov     [r9 + 8], r13
+    ; It may now touch the range above (index - 1).
+    test    edx, edx
+    jz      .schedule
+    mov     rax, [r9 - 16]                  ; the range above's smallest
+    dec     rax
+    cmp     rax, r13
+    jne     .schedule
+    mov     rax, [r9]
+    mov     [r9 - 16], rax                  ; merged: the one above takes this one's smallest
+    jmp     .remove
+.grow_down:
+    mov     [r9], r13
+    ; It may now touch the range below (index + 1).
+    lea     eax, [edx + 1]
+    cmp     eax, ecx
+    jae     .schedule
+    mov     rax, [r9 + 16 + 8]              ; the range below's largest
+    inc     rax
+    cmp     rax, r13
+    jne     .schedule
+    mov     rax, [r9 + 16]
+    mov     [r9], rax                       ; merged: this one takes the lower one's smallest
+    add     r9, 16                          ; (the lower one goes)
+    inc     edx
+.remove:
+    ; The range at index edx (r9) goes: those below it move up one.
+    mov     rdi, r9
+    lea     rsi, [r9 + 16]
+    mov     eax, ecx
+    sub     eax, edx
+    dec     eax
+    shl     eax, 4
+    mov     ecx, eax
+    rep     movsb
+    dec     dword [r12 + ha_quic_space.range_count]
+    jmp     .schedule
+.insert:
+    ; A new range at index edx: those from it down move down one (the lowest dropped when full).
+    cmp     ecx, [r12 + ha_quic_space.range_capacity]
+    jb      .room
+    call    .drop_lowest
+    mov     ecx, [r12 + ha_quic_space.range_count]
+    cmp     edx, ecx
+    ja      .schedule                       ; (the new one was the lowest: dropped with them)
+.room:
+    mov     eax, ecx
+    sub     eax, edx                        ; ranges to move
+    shl     eax, 4                          ; their octets
+    mov     rsi, rcx
+    shl     rsi, 4
+    add     rsi, r8                         ; the end of the used ranges
+    lea     rdi, [rsi + 16 - 1]             ; (copied from the last octet down: they overlap)
+    dec     rsi
+    mov     ecx, eax
+    std
+    rep     movsb
+    cld
+    mov     r9, rdx
+    shl     r9, 4
+    add     r9, r8
+    mov     [r9], r13
+    mov     [r9 + 8], r13
+    inc     dword [r12 + ha_quic_space.range_count]
+    jmp     .schedule
+.append:
+    ; Below every range: a new lowest one (none to make when full: it would be dropped first).
+    cmp     ecx, [r12 + ha_quic_space.range_capacity]
+    jae     .full_low
+    mov     r9, rcx
+    shl     r9, 4
+    add     r9, r8
+    mov     [r9], r13
+    mov     [r9 + 8], r13
+    inc     dword [r12 + ha_quic_space.range_count]
+    jmp     .schedule
+.full_low:
+    lea     rax, [r13 + 1]                  ; nothing kept of it: the floor rises past it
+    cmp     rax, [r12 + ha_quic_space.floor]
+    jbe     .schedule
+    mov     [r12 + ha_quic_space.floor], rax
+.schedule:
+    test    r14d, r14d
+    jz      .done
+    inc     dword [r12 + ha_quic_space.ack_eliciting]
+    cmp     r11d, QS_APPLICATION
+    jne     .now                            ; Initial and Handshake: at once (13.2.1-2)
+    cmp     dword [r12 + ha_quic_space.ack_eliciting], 2
+    jae     .now                            ; a second one (13.2.2-4)
+    cmp     qword [r12 + ha_quic_space.ack_deadline], 0
+    jne     .done
+    ; Within our max_ack_delay (milliseconds, our parameters): the deadline in microseconds.
+    mov     rax, [rbx + ha_quic_conn.config]
+    imul    rax, [rax + httpasm_quic_config.params + httpasm_quic_params.max_ack_delay], 1000
+    add     rax, [rbx + ha_quic_conn.now]
+    mov     [r12 + ha_quic_space.ack_deadline], rax
+    jmp     .done
+.now:
+    or      dword [r12 + ha_quic_space.flags], SF_ACK_NOW
+.done:
+    pop     r14
+    pop     r13
+    pop     r12
+    ret
+
+; .drop_lowest: the lowest range dropped (the floor raised past it). Keeps rdx, r8, r13.
+.drop_lowest:
+    mov     eax, [r12 + ha_quic_space.range_count]
+    dec     eax
+    mov     [r12 + ha_quic_space.range_count], eax
+    shl     rax, 4
+    mov     rax, [r8 + rax + 8]             ; its largest
+    inc     rax
+    cmp     rax, [r12 + ha_quic_space.floor]
+    jbe     .dropped
+    mov     [r12 + ha_quic_space.floor], rax
+.dropped:
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_quic_ack_write - an ACK frame (0x02) for a space at the cursor: Largest Acknowledged the
+; highest range's largest, ACK Delay the time since it came in units of 2^ack_delay_exponent
+; microseconds (ours; 0 in Initial and Handshake packets, whose delay the peer ignores: RFC 9002
+; 5.3), as many ranges as fit (the highest first: 13.2.3-7's "containing the largest received
+; packet number" always). Clears what was owed: SF_ACK_NOW, SF_NEW, the count and the deadline.
+;   In: rbx the connection, esi the space, rdi the cursor, r13 the room's end. Out: rdi past the
+;   frame and CF clear; CF set (nothing written) when the space has no range or not even the first
+;   fits. Clobbers rax, rcx, rdx, rsi, r8-r11.
+; -----------------------------------------------------------------------------
+global ha_quic_ack_write:function hidden (ha_quic_ack_write.end - ha_quic_ack_write)
+align 16
+ha_quic_ack_write:
+    push    r12
+    push    r14
+    push    r15
+    imul    eax, esi, ha_quic_space_size
+    lea     r12, [rbx + ha_quic_conn.spaces + rax]
+    mov     r14, rdi                        ; the frame's start (to undo)
+    mov     r15d, esi
+    mov     ecx, [r12 + ha_quic_space.range_count]
+    test    ecx, ecx
+    jz      .none
+    cmp     rdi, r13
+    jae     .none
+    mov     byte [rdi], HTTPASM_QUIC_FRAME_ACK
+    inc     rdi
+    mov     r8, [r12 + ha_quic_space.ranges]
+    mov     rax, [r8 + 8]                   ; Largest Acknowledged
+    call    ha_quic_varint_put
+    jc      .none
+    xor     eax, eax                        ; ACK Delay
+    cmp     r15d, QS_APPLICATION
+    jne     .delay
+    mov     rax, [rbx + ha_quic_conn.now]
+    sub     rax, [r12 + ha_quic_space.received_time]
+    jae     .scaled
+    xor     eax, eax                        ; (a clock that went back: no delay)
+.scaled:
+    mov     rcx, [rbx + ha_quic_conn.config]
+    mov     rcx, [rcx + httpasm_quic_config.params + httpasm_quic_params.ack_delay_exponent]
+    shr     rax, cl
+.delay:
+    call    ha_quic_varint_put
+    jc      .none
+    ; The ranges that fit: their count first, so how many fit is settled before it is written:
+    ; each range after the first takes its Gap and its Length, at most 16 octets; with fewer
+    ; octets left, fewer ranges.
+    mov     r9d, [r12 + ha_quic_space.range_count]
+    dec     r9d                             ; ranges after the first
+    mov     rax, r13
+    sub     rax, rdi
+    sub     rax, 9 + 8                      ; the count's and the first range's octets at most
+    jbe     .first_only
+    shr     rax, 4
+    cmp     r9, rax
+    jbe     .count
+    mov     r9, rax
+    jmp     .count
+.first_only:
+    xor     r9d, r9d
+.count:
+    mov     rax, r9
+    call    ha_quic_varint_put
+    jc      .none
+    mov     r8, [r12 + ha_quic_space.ranges]
+    mov     rax, [r8 + 8]
+    sub     rax, [r8]                       ; First ACK Range
+    call    ha_quic_varint_put
+    jc      .none
+    mov     r10, [r8]                       ; the smallest so far
+.range:
+    test    r9, r9
+    jz      .written
+    add     r8, 16
+    mov     rax, r10
+    sub     rax, [r8 + 8]
+    sub     rax, 2                          ; Gap: smallest - next largest - 2
+    call    ha_quic_varint_put
+    jc      .none
+    mov     rax, [r8 + 8]
+    sub     rax, [r8]                       ; ACK Range Length
+    call    ha_quic_varint_put
+    jc      .none
+    mov     r10, [r8]
+    dec     r9
+    jmp     .range
+.written:
+    and     dword [r12 + ha_quic_space.flags], ~(SF_ACK_NOW | SF_NEW)
+    mov     dword [r12 + ha_quic_space.ack_eliciting], 0
+    mov     qword [r12 + ha_quic_space.ack_deadline], 0
+    clc
+.out:
+    pop     r15
+    pop     r14
+    pop     r12
+    ret
+.none:
+    mov     rdi, r14
+    stc
+    jmp     .out
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_quic_ack_in - an ACK frame received in a space: each of our packets it names is released, the
+; largest acknowledged moves up, and when that largest is newly acknowledged and was ack-eliciting,
+; an RTT sample is taken (RFC 9002 5.1, 5.3).
+;   In: rbx the connection, esi the space, rdx the frame (v1 Largest Acknowledged, v2 ACK Delay, v3
+;   the count, v4 First ACK Range, data/length the ranges - httpasm_quic_frame_read checked them).
+;   Out: eax 0, or -HTTPASM_QUIC_PROTOCOL_VIOLATION for an acknowledgment of a packet number we
+;   never sent (RFC9000-13.1-3: above the largest we sent). Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+global ha_quic_ack_in:function hidden (ha_quic_ack_in.end - ha_quic_ack_in)
+align 16
+ha_quic_ack_in:
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    push    rbp
+    imul    eax, esi, ha_quic_space_size
+    lea     r12, [rbx + ha_quic_conn.spaces + rax]
+    mov     r13, rdx                        ; the frame
+    mov     r14, [r13 + httpasm_quic_frame.v1]      ; Largest Acknowledged
+    mov     rax, [r12 + ha_quic_space.largest_sent]
+    test    rax, rax
+    js      .violation                      ; nothing sent in this space
+    cmp     r14, rax
+    ja      .violation                      ; above anything we sent
+    xor     ebp, ebp                        ; 1: the largest is newly acknowledged
+    mov     rax, [r12 + ha_quic_space.largest_acked]
+    test    rax, rax
+    js      .newly
+    cmp     r14, rax
+    jbe     .release
+.newly:
+    mov     [r12 + ha_quic_space.largest_acked], r14
+    mov     ebp, 1
+.release:
+    ; Each record whose number lies in a range of the frame is released; the largest's, when
+    ; ack-eliciting and newly acknowledged, gives the sample. Records are in sending order (the
+    ; ring), ranges the highest first: each record is checked against the ranges (few of each).
+    mov     ecx, [r12 + ha_quic_space.sent_count]
+    xor     r15d, r15d                      ; the record's position from the oldest
+.record:
+    cmp     r15d, [r12 + ha_quic_space.sent_count]
+    jae     .compact
+    mov     eax, [r12 + ha_quic_space.sent_head]
+    add     eax, r15d
+    xor     edx, edx
+    div     dword [r12 + ha_quic_space.sent_capacity]
+    mov     rax, rdx
+    shl     rax, 5                          ; (32 octets a record)
+    add     rax, [r12 + ha_quic_space.sent]
+    mov     r8, rax                         ; the record
+    test    word [r8 + ha_quic_record.flags], QR_ACKED
+    jnz     .next_record                    ; released already
+    mov     rdx, [r8 + ha_quic_record.pn]
+    call    .acked                          ; CF set: in a range
+    jnc     .next_record
+    cmp     rdx, r14
+    jne     .released
+    test    ebp, ebp
+    jz      .released
+    test    word [r8 + ha_quic_record.flags], QR_ACK_ELICITING
+    jz      .released
+    mov     rax, [rbx + ha_quic_conn.now]
+    sub     rax, [r8 + ha_quic_record.time]
+    jae     .sample
+    xor     eax, eax
+.sample:
+    mov     rdx, [r13 + httpasm_quic_frame.v2]     ; the peer's ACK Delay (its units)
+    push    r8
+    call    ha_quic_rtt
+    pop     r8
+.released:
+    or      word [r8 + ha_quic_record.flags], QR_ACKED
+.next_record:
+    inc     r15d
+    jmp     .record
+.compact:
+    ; Released records at the head leave the ring (holes behind a lost packet wait for step 5).
+    mov     ecx, [r12 + ha_quic_space.sent_count]
+    test    ecx, ecx
+    jz      .ok
+    mov     eax, [r12 + ha_quic_space.sent_head]
+    shl     rax, 5
+    add     rax, [r12 + ha_quic_space.sent]
+    test    word [rax + ha_quic_record.flags], QR_ACKED
+    jz      .ok
+    mov     eax, [r12 + ha_quic_space.sent_head]
+    inc     eax
+    xor     edx, edx
+    div     dword [r12 + ha_quic_space.sent_capacity]
+    mov     [r12 + ha_quic_space.sent_head], edx
+    dec     dword [r12 + ha_quic_space.sent_count]
+    jmp     .compact
+.ok:
+    xor     eax, eax
+.out:
+    pop     rbp
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    ret
+.violation:
+    mov     eax, -HTTPASM_QUIC_PROTOCOL_VIOLATION
+    jmp     .out
+
+; .acked: CF set when packet number rdx lies in a range of the frame (r13). Keeps rdx, r8, r13,
+; r14; clobbers rax, rcx, r9, r10, r11.
+.acked:
+    mov     r9, [r13 + httpasm_quic_frame.v1]          ; this range's largest
+    mov     r10, r9
+    sub     r10, [r13 + httpasm_quic_frame.v4]         ; its smallest
+    mov     r11, [r13 + httpasm_quic_frame.data]       ; the further ranges' cursor
+    mov     rcx, [r13 + httpasm_quic_frame.v3]         ; how many
+.acked_range:
+    cmp     rdx, r9
+    ja      .not_acked                      ; above this range (the ranges only go down)
+    cmp     rdx, r10
+    jae     .yes
+    test    rcx, rcx
+    jz      .not_acked
+    push    rdx
+    push    rcx
+    call    .take                           ; Gap
+    mov     r9, r10
+    sub     r9, rax
+    sub     r9, 2                           ; the next range's largest
+    call    .take                           ; ACK Range Length
+    mov     r10, r9
+    sub     r10, rax
+    pop     rcx
+    pop     rdx
+    dec     rcx
+    jmp     .acked_range
+.yes:
+    stc
+    ret
+.not_acked:
+    clc
+    ret
+
+; .take: rax = the varint at r11 (read without a bound: httpasm_quic_frame_read checked every one
+; of the frame's ranges), r11 past it. Clobbers rcx, rdx.
+.take:
+    movzx   eax, byte [r11]
+    mov     ecx, eax
+    shr     ecx, 6
+    mov     edx, 1
+    shl     edx, cl
+    cmp     ecx, 1
+    jb      .take1
+    je      .take2
+    cmp     ecx, 2
+    je      .take4
+    mov     rax, [r11]
+    bswap   rax
+    shl     rax, 2
+    shr     rax, 2
+    jmp     .taken
+.take4:
+    mov     eax, [r11]
+    bswap   eax
+    and     eax, 0x3FFFFFFF
+    jmp     .taken
+.take2:
+    movzx   eax, word [r11]
+    rol     ax, 8
+    and     eax, 0x3FFF
+    jmp     .taken
+.take1:
+    and     eax, 0x3F
+.taken:
+    add     r11, rdx
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_quic_rtt - an RTT sample (RFC 9002 5.1-5.3): latest_rtt the time since the newly acknowledged
+; largest was sent; min_rtt its least; smoothed_rtt and rttvar from it - the first sample sets
+; them (5.3: smoothed = latest, rttvar = latest / 2), later ones blend in the latest less the
+; peer's ACK Delay when that leaves at least min_rtt (the delay capped at its max_ack_delay once
+; the handshake is confirmed), 7/8 and 3/4 weights.
+;   In: rbx the connection, rax the latest RTT (us), rdx the peer's ACK Delay field (scaled by its
+;   ack_delay_exponent here). Clobbers rax, rcx, rdx, rsi, rdi.
+; -----------------------------------------------------------------------------
+global ha_quic_rtt:function hidden (ha_quic_rtt.end - ha_quic_rtt)
+align 16
+ha_quic_rtt:
+    mov     [rbx + ha_quic_conn.latest_rtt], rax
+    mov     rsi, rax                        ; latest
+    cmp     qword [rbx + ha_quic_conn.rtt_flags], 0
+    jne     .later
+    mov     [rbx + ha_quic_conn.min_rtt], rsi
+    mov     [rbx + ha_quic_conn.smoothed_rtt], rsi
+    shr     rax, 1
+    mov     [rbx + ha_quic_conn.rttvar], rax
+    mov     qword [rbx + ha_quic_conn.rtt_flags], 1
+    ret
+.later:
+    cmp     rsi, [rbx + ha_quic_conn.min_rtt]
+    jae     .delay
+    mov     [rbx + ha_quic_conn.min_rtt], rsi
+.delay:
+    ; ack_delay = the field << the peer's exponent, capped at its max_ack_delay once confirmed.
+    mov     rcx, [rbx + ha_quic_conn.peer + httpasm_quic_params.ack_delay_exponent]
+    cmp     rcx, 20
+    jbe     .exponent
+    mov     ecx, 3
+.exponent:
+    shl     rdx, cl
+    test    dword [rbx + ha_quic_conn.flags], QF_CONFIRMED
+    jz      .adjust
+    imul    rax, [rbx + ha_quic_conn.peer + httpasm_quic_params.max_ack_delay], 1000
+    cmp     rdx, rax
+    jbe     .adjust
+    mov     rdx, rax
+.adjust:
+    mov     rax, rsi                        ; adjusted = latest - ack_delay, if >= min_rtt
+    sub     rax, rdx
+    jb      .unadjusted
+    cmp     rax, [rbx + ha_quic_conn.min_rtt]
+    jae     .blend
+.unadjusted:
+    mov     rax, rsi
+.blend:
+    ; rttvar = 3/4 rttvar + 1/4 |smoothed - adjusted|; smoothed = 7/8 smoothed + 1/8 adjusted
+    mov     rdi, [rbx + ha_quic_conn.smoothed_rtt]
+    mov     rcx, rdi
+    sub     rcx, rax
+    jae     .abs
+    neg     rcx
+.abs:
+    mov     rdx, [rbx + ha_quic_conn.rttvar]
+    lea     rdx, [rdx + rdx * 2]
+    add     rdx, rcx
+    shr     rdx, 2
+    mov     [rbx + ha_quic_conn.rttvar], rdx
+    lea     rdx, [rdi * 8]
+    sub     rdx, rdi
+    add     rdx, rax
+    shr     rdx, 3
+    mov     [rbx + ha_quic_conn.smoothed_rtt], rdx
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_quic_sent - a packet we sent recorded in its space's ring (the oldest dropped when full:
+; recovery in step 5 sizes the ring by what may be in flight).
+;   In: rbx the connection, esi the space, rdx the packet number, ecx its octets, r8d its QR_*
+;   flags, r9 its CRYPTO octets' offset (QR_CRYPTO), r10d their count. Also moves .largest_sent
+;   up. Clobbers rax, rcx, rdx, rsi, r11.
+; -----------------------------------------------------------------------------
+global ha_quic_sent:function hidden (ha_quic_sent.end - ha_quic_sent)
+align 16
+ha_quic_sent:
+    push    r12
+    push    r13
+    imul    eax, esi, ha_quic_space_size
+    lea     r12, [rbx + ha_quic_conn.spaces + rax]
+    mov     [r12 + ha_quic_space.largest_sent], rdx
+    mov     r13, rdx                        ; the packet number
+    mov     esi, ecx                        ; its octets
+    mov     eax, [r12 + ha_quic_space.sent_count]
+    cmp     eax, [r12 + ha_quic_space.sent_capacity]
+    jb      .room
+    mov     eax, [r12 + ha_quic_space.sent_head]    ; full: the oldest goes
+    inc     eax
+    xor     edx, edx
+    div     dword [r12 + ha_quic_space.sent_capacity]
+    mov     [r12 + ha_quic_space.sent_head], edx
+    dec     dword [r12 + ha_quic_space.sent_count]
+.room:
+    mov     eax, [r12 + ha_quic_space.sent_head]
+    add     eax, [r12 + ha_quic_space.sent_count]
+    xor     edx, edx
+    div     dword [r12 + ha_quic_space.sent_capacity]
+    mov     r11, rdx
+    shl     r11, 5                          ; (32 octets a record)
+    add     r11, [r12 + ha_quic_space.sent]
+    mov     [r11 + ha_quic_record.pn], r13
+    mov     rax, [rbx + ha_quic_conn.now]
+    mov     [r11 + ha_quic_record.time], rax
+    mov     [r11 + ha_quic_record.crypto_offset], r9
+    mov     [r11 + ha_quic_record.crypto_length], r10w
+    mov     [r11 + ha_quic_record.size], si
+    mov     [r11 + ha_quic_record.flags], r8w
+    mov     word [r11 + ha_quic_record.reserved], 0
+    inc     dword [r12 + ha_quic_space.sent_count]
+    pop     r13
+    pop     r12
+    ret
+.end:

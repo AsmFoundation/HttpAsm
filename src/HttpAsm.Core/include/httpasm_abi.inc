@@ -1846,6 +1846,110 @@ struc httpasm_quic_header_view
     .pn_offset:         resq 1      ; the packet number's offset (Initial, 0-RTT, Handshake, 1-RTT)
 endstruc
 
+; The QUIC connection (M4 step 4a-2; quic/quic_conn.asm, quic_send.asm, quic_ack.asm,
+; quic_crypto.asm): sans-I/O as the TLS engine is - datagrams in (httpasm_quic_receive, opened in
+; place), packets out (httpasm_quic_send), one deadline; memory, randomness and time the caller's.
+HTTPASM_QUIC_CF_SERVER          equ 0x0001  ; config.flags: the server's role (else the client's)
+HTTPASM_QUIC_CF_GREASE_BIT      equ 0x0002  ; advertise grease_quic_bit (RFC 9287) and, once the
+                                            ; peer advertised it too, send the QUIC bit greased
+HTTPASM_QUIC_CF_KNOWN           equ 0x0003
+HTTPASM_QUIC_VERSIONS_MAX       equ 4       ; config.versions' entries
+HTTPASM_QUIC_DEFAULT_CID        equ 8       ; our connection IDs' octets when config.cid_length is 0
+HTTPASM_QUIC_CRYPTO_ROOM_MIN    equ 4096    ; out-of-order CRYPTO octets kept per level at least (7.5)
+HTTPASM_QUIC_TOKEN_MAX          equ 1024    ; a token a client keeps and sends, octets at most
+HTTPASM_QUIC_MIN_DATAGRAM       equ 1200    ; the smallest maximum datagram size (14)
+
+; An address: its family (2 AF_INET, 10 AF_INET6), port (host order), IPv6 scope, and octets
+; (network order; IPv4's in the first four). 24 octets.
+struc httpasm_quic_address
+    .family:            resw 1
+    .port:              resw 1
+    .scope_id:          resd 1
+    .address:           resb 16
+endstruc
+
+; A path: the local and the remote address a datagram used (48 octets).
+struc httpasm_quic_path
+    .local:             resb httpasm_quic_address_size
+    .remote:            resb httpasm_quic_address_size
+endstruc
+
+; A connection's configuration, shared by every connection made from it (kept by pointer while
+; they live). httpasm_quic_config_init checks it and fills .memory.
+struc httpasm_quic_config
+    .flags:             resd 1      ; in: HTTPASM_QUIC_CF_*
+    .cid_length:        resd 1      ; in: our connection IDs' octets, 1-20 (0: 8)
+    .tls_server:        resq 1      ; in (server): an initialized httpasm_tls13_server_config with
+                                    ; HTTPASM_TLS_QUIC
+    .tls_client:        resq 1      ; in (client): an httpasm_tls13_client_config with it
+    .params:            resb httpasm_quic_params_size   ; in: our transport parameters; the
+                                    ; connection adds its own IDs, version_information and, for
+                                    ; a server, its stateless reset token and the Retry's IDs
+    .versions:          resd HTTPASM_QUIC_VERSIONS_MAX  ; in: versions in our preference (0 ends
+                                    ; the list; all 0: v1 alone) - a server's accepted ones, a
+                                    ; client's available ones
+    .version:           resd 1      ; in (client): its first flight's version (0: v1, the oldest:
+                                    ; RFC 9368 2.5); must be among .versions
+    .reserved0:         resd 1
+    .random:            resq 1      ; in: httpasm_tls_random_fn: IDs, tokens' nonces, the greased
+                                    ; QUIC bit's seed
+    .random_context:    resq 1
+    .reset_key:         resq 1      ; in (server): 32 octets, its stateless reset tokens' static key
+    .token_key:         resq 1      ; in (server): an httpasm_aes_gcm_key for address tokens (Retry
+                                    ; and NEW_TOKEN), or 0 (no NEW_TOKEN sent, Retry tokens refused)
+    .token_lifetime:    resq 1      ; in (server): microseconds a NEW_TOKEN token stays good (0: one day)
+    .retry_lifetime:    resq 1      ; in (server): microseconds a Retry token stays good (0: 10 s)
+    .crypto_room:       resd 1      ; in: out-of-order CRYPTO octets kept per level (0: 4,096)
+    .reserved1:         resd 1
+    .memory:            resq 1      ; out: the octets a connection's memory needs
+endstruc
+
+; An event httpasm_quic_receive (and _expire) reports (40 octets).
+HTTPASM_QUIC_EVENT_CONNECTED    equ 1       ; the handshake completed: data/length the protocol
+                                            ; (ALPN), a the version, flags HTTPASM_QUIC_EF_*
+HTTPASM_QUIC_EVENT_CLOSED       equ 2       ; the connection ended: a the error code, b the frame
+                                            ; type, data/length the peer's reason (inside the
+                                            ; datagram: valid while it is), flags _EF_*
+HTTPASM_QUIC_EVENT_NEW_TOKEN    equ 3       ; a client's: a server's NEW_TOKEN (data/length), for
+                                            ; its next connection to the same server
+HTTPASM_QUIC_EVENT_SESSION      equ 4       ; a client's: tickets came (a of them): each
+                                            ; httpasm_quic_session_save's
+HTTPASM_QUIC_EVENTS_MIN         equ 4       ; events a call can give at most: each kind once (a later
+                                            ; SESSION or NEW_TOKEN replaces the call's earlier one)
+HTTPASM_QUIC_EF_RESUMED         equ 0x0001  ; CONNECTED: the session resumed
+HTTPASM_QUIC_EF_EARLY           equ 0x0002  ; CONNECTED: 0-RTT accepted
+HTTPASM_QUIC_EF_APPLICATION     equ 0x0001  ; CLOSED: an application's error (else a transport's)
+HTTPASM_QUIC_EF_PEER            equ 0x0002  ; CLOSED: the peer closed it (its CONNECTION_CLOSE)
+HTTPASM_QUIC_EF_RESET           equ 0x0004  ; CLOSED: a stateless reset ended it
+HTTPASM_QUIC_EF_REFUSED         equ 0x0008  ; CLOSED: (client) no version in common, or a Retry or
+                                            ; Version Negotiation it may not accept
+
+struc httpasm_quic_event
+    .kind:              resd 1
+    .flags:             resd 1
+    .a:                 resq 1
+    .b:                 resq 1
+    .data:              resq 1
+    .length:            resq 1
+endstruc
+
+; What httpasm_quic_send wrote (48 octets): .count datagrams of .size octets each - the last one
+; possibly shorter - .length in all, for one sendmsg with UDP_SEGMENT = .size.
+struc httpasm_quic_burst
+    .size:              resq 1
+    .count:             resq 1
+    .length:            resq 1
+    .ecn:               resd 1      ; the ECN codepoint to send with (0 Not-ECT until ECN: step 5)
+    .reserved:          resd 1
+    .path:              resq 1      ; the path to send on (the connection's)
+    .release:           resq 1      ; the earliest time (us) to send it: the pacer's (step 5; now)
+endstruc
+
+; A connection's octets (httpasm_quic_connection, opaque to callers): quic/quic_conn.asm stops
+; the build unless its layout (include/quic/conn.inc's ha_quic_conn) is exactly this size, and
+; httpasm_struct_size(92) reports it, so httpasm.h's HTTPASM_QUIC_CONNECTION_SIZE is checked too.
+HTTPASM_QUIC_CONNECTION_SIZE    equ 5424
+
 ; The handshake messages (RFC 9846 4): their types, the messages an extension may appear in (the
 ; columns of 4.3's table, as bits), and the extensions the library knows, by index into
 ; httpasm_tls_extensions (tls/extensions.asm's table maps each type to its index).
@@ -2223,10 +2327,11 @@ HTTPASM_TLS_TICKET_TLS12        equ 16      ; (M3 step 9) a TLS 1.2 session's st
                                             ; TLS 1.2 a state without it: no session crosses
                                             ; versions, RFC 9846 E.1)
 HTTPASM_TLS_TICKET_QUIC         equ 32      ; (M4 step 3) issued over QUIC: .quic_context its early-
-                                            ; data context's hash. 0-RTT crosses no transport: a QUIC
-                                            ; server takes early data with such a state alone, a TLS
-                                            ; one never (resumption alone may cross: the PSK is no
-                                            ; transport's)
+                                            ; data context's hash and (4a-2) the QUIC version. It
+                                            ; resumes on QUIC under that version alone (RFC9369-5-2).
+                                            ; 0-RTT crosses no transport: a QUIC server takes early
+                                            ; data with such a state alone, a TLS one never
+                                            ; (resumption alone may cross: the PSK is no transport's)
 HTTPASM_TLS_IDENTITY_MAX        equ 1024    ; a ticket_store identity's octets at most
 HTTPASM_TLS_TICKET_LIFETIME_DEFAULT equ 7200    ; seconds (OpenSSL's): 0 in the configuration
 HTTPASM_TLS_TICKET_LIFETIME_MAX equ 604800  ; seven days (4.7.1: no ticket lives longer)
@@ -2514,10 +2619,12 @@ struc httpasm_tls13_ticket_state
                                     ; (RFC 6066 3: a server MUST NOT resume under another)
     .alpn:              resb 32     ; (4f) SHA-256 of the protocol negotiated (zeros: none): 0-RTT
                                     ; only under the same one (RFC 9846 4.3.10)
-    .quic_context:      resb 16     ; (M4 step 3) HTTPASM_TLS_TICKET_QUIC: the first 16 octets of
+    .quic_context:      resb 16     ; (M4 step 3) HTTPASM_TLS_TICKET_QUIC: the first 12 octets of
                                     ; SHA-256 over the issuing server's early-data context (what
-                                    ; its 0-RTT relies on: RFC 9001 4.6.2); zero otherwise. 0-RTT
-                                    ; only under the same one (a mismatch is the server's changed
+                                    ; its 0-RTT relies on: RFC 9001 4.6.2), then (4a-2) the QUIC
+                                    ; version it ran, big-endian; zero otherwise. Resumed on QUIC
+                                    ; under that version alone (RFC9369-5-2); 0-RTT only under the
+                                    ; same context too (a mismatch is the server's changed
                                     ; settings, never an attack's lever: the server's own input)
     .psk:               resb 48     ; the PSK, the suite's hash's length used
 endstruc

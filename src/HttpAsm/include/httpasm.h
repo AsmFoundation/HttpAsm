@@ -295,7 +295,9 @@ uint32_t httpasm_abi_version(void);
  * 72 httpasm_url, 73 httpasm_fetch_options, 74 httpasm_fetch_result, 75 httpasm_online_options,
  * 76 httpasm_online_stats, 77 httpasm_sct, 78 httpasm_sct_cursor, 79 httpasm_ct_log,
  * 80 httpasm_ct_input, 81 httpasm_ct_policy, 82 httpasm_ct_result, 83 httpasm_quic_key,
- * 84 httpasm_quic_frame, 85 httpasm_quic_params, 86 httpasm_quic_header_view;
+ * 84 httpasm_quic_frame, 85 httpasm_quic_params, 86 httpasm_quic_header_view,
+ * 87 httpasm_quic_address, 88 httpasm_quic_path, 89 httpasm_quic_config, 90 httpasm_quic_event,
+ * 91 httpasm_quic_burst, 92 httpasm_quic_connection (HTTPASM_QUIC_CONNECTION_SIZE);
  * 0 for any other value. */
 uint32_t httpasm_struct_size(uint32_t which);
 
@@ -4603,10 +4605,12 @@ int httpasm_tls13_ticket_keys_add(httpasm_tls13_ticket_keys *keys, const uint8_t
                                              * over a state without it (RFC 9846 E.1). A store
                                              * sees both kinds: keep them apart by this flag */
 #define HTTPASM_TLS_TICKET_QUIC        32   /* (M4 step 3) issued over QUIC: quic_context holds its
-                                             * server's early-data context's hash. Its 0-RTT is
-                                             * taken back on QUIC under the same context alone,
-                                             * and a TCP server takes no 0-RTT with it (resumption
-                                             * alone may cross transports: the PSK is neither's) */
+                                             * server's early-data context's hash and the QUIC
+                                             * version. It resumes on QUIC under that version
+                                             * alone (RFC 9369 5), its 0-RTT under the same
+                                             * context too; a TCP server takes no 0-RTT with it
+                                             * (resumption alone crosses transports: the PSK is
+                                             * neither's) */
 #define HTTPASM_TLS_IDENTITY_MAX       1024 /* a ticket_store's identity, octets at most */
 #define HTTPASM_TLS_TICKETS_MAX        8    /* tickets after one handshake, at most */
 #define HTTPASM_TLS_SESSION_HEADER     218  /* a client's session: these octets, then its ticket
@@ -4636,11 +4640,12 @@ typedef struct httpasm_tls13_ticket_state {
     uint8_t alpn[32];                   /* SHA-256 of the protocol negotiated (zeros: none): its
                                            0-RTT is taken under that protocol alone (RFC 9846
                                            4.3.10) */
-    uint8_t quic_context[16];           /* (M4 step 3) HTTPASM_TLS_TICKET_QUIC: the first 16
+    uint8_t quic_context[16];           /* (M4 step 3) HTTPASM_TLS_TICKET_QUIC: the first 12
                                            octets of SHA-256 over the issuing server's early-data
-                                           context (httpasm_tls13_quic_server_init); zero
-                                           otherwise. Its 0-RTT is taken back on QUIC, under the
-                                           same context, alone */
+                                           context (httpasm_tls13_quic_server_init), then the QUIC
+                                           version it ran (httpasm_tls13_quic_version), big-endian;
+                                           zero otherwise. It resumes on QUIC under that version
+                                           alone, its 0-RTT under the same context too */
     uint8_t psk[48];                    /* the PSK: the suite's hash's length used */
 } httpasm_tls13_ticket_state;
 
@@ -5502,6 +5507,14 @@ void httpasm_tls13_quic_discard(httpasm_tls13_connection *c, int level);
  * client takes a server's as authenticated once the handshake completes (RFC 9001 4.1.3). */
 int httpasm_tls13_quic_params(const httpasm_tls13_connection *c, const uint8_t **params,
                               size_t *length);
+
+/* The QUIC version the connection runs (RFC 9369 5): a server's tickets carry it, and a QUIC
+ * ticket resumes only under the version that issued it - a server MUST NOT accept one from
+ * another version (RFC 9369 5). Set it before the ClientHello is taken, after a compatible
+ * negotiation's switch; unset it is 0, and tickets issued under 0 resume under 0 alone. A
+ * client's is kept and used for nothing (a client checks a session's version itself). Returns 0,
+ * or -1 for a record connection. */
+int httpasm_tls13_quic_version(httpasm_tls13_connection *c, uint32_t version);
 
 /* ------------------------------------------------------------------------------------------
  * The engines' validation (M3 step 6f): a configuration with a trust store (.trust) makes the
@@ -6630,14 +6643,17 @@ typedef struct httpasm_quic_header_view {
 int httpasm_quic_header(const uint8_t *datagram, size_t size, size_t cid_length,
                         httpasm_quic_header_view *view);
 
-/* A Version Negotiation packet (RFC 9000 17.2.1; RFC 9368 2.1) answering `received`, an unknown
- * version's long header, into out[0..capacity): the IDs swapped, versions[0..count) in network
- * order and one reserved version (0x?a?a?a?a) from random, which also fills the first octet's
- * unused bits (0x40 kept set). Returns its octets; -1 when received is not an unknown version's
- * packet (never for a Version Negotiation: RFC 9000 6.1), its datagram (received->length) is under
- * 1,200 octets (5.2.2: such packets are dropped), count is 0 or over 256, or it does not fit. One per
- * datagram at most (17.2.1). */
-int64_t httpasm_quic_version_negotiation(const httpasm_quic_header_view *received,
+/* A Version Negotiation packet (RFC 9000 17.2.1; RFC 9368 2.1) answering `received`, the first
+ * packet of a client's datagram of `size` octets in a version this server does not accept (one
+ * the library does not speak, or version 1 or 2 left out of versions), into out[0..capacity): the
+ * IDs swapped, versions[0..count) in network order and one reserved version (0x?a?a?a?a) from
+ * random, which also fills the first octet's unused bits (0x40 kept set). Returns its octets; -1
+ * when size is under 1,200 octets (5.2.2: such datagrams are dropped), received starts no
+ * connection (a Version Negotiation - never one for one: RFC 9000 6.1 -, a Retry, a Handshake or a
+ * short header packet; an Initial or 0-RTT packet of versions 1 and 2 and any long header of
+ * another version do), its version is among versions (acceptable: nothing to negotiate), count is
+ * 0 or over 256, or it does not fit. One per datagram at most (17.2.1). */
+int64_t httpasm_quic_version_negotiation(const httpasm_quic_header_view *received, size_t size,
                                          const uint32_t *versions, size_t count, uint32_t random,
                                          uint8_t *out, size_t capacity);
 
@@ -6661,6 +6677,217 @@ int64_t httpasm_quic_retry(const httpasm_quic_header_view *received, const uint8
 int64_t httpasm_quic_stateless_reset(const uint8_t token[16], size_t received,
                                      httpasm_tls_random_fn random, void *context, uint8_t *out,
                                      size_t capacity);
+
+/* ------------------------------------------------------------------------------------------
+ * The QUIC connection (M4 step 4a-2; docs/DESIGN.md, M4): RFC 9000's transport over TLS 1.3's
+ * QUIC mode, sans-I/O as the TLS engine is - the caller reads datagrams and hands each to
+ * httpasm_quic_receive (opened in place), asks httpasm_quic_send for packets to send, and calls
+ * httpasm_quic_expire when httpasm_quic_deadline's time comes. Memory, randomness and time are
+ * the caller's: a connection's memory is sized by its configuration (config->memory) and never
+ * grows; times are microseconds on one monotonic clock. Versions 1 and 2 (RFC 9369) with
+ * compatible negotiation between them (RFC 9368), Retry, Version Negotiation, stateless resets,
+ * the greased QUIC bit (RFC 9287). 4a-2 carries the handshake: streams, paths, the idle timeout
+ * and key updates come with 4b-4d, retransmission with step 5.
+ * ------------------------------------------------------------------------------------------ */
+#define HTTPASM_QUIC_CF_SERVER       0x0001  /* config.flags: the server's role */
+#define HTTPASM_QUIC_CF_GREASE_BIT   0x0002  /* advertise grease_quic_bit (RFC 9287); grease our
+                                              * QUIC bit once the peer advertised it too */
+#define HTTPASM_QUIC_VERSIONS_MAX    4
+#define HTTPASM_QUIC_TOKEN_MAX       1024    /* a token a client keeps, octets at most */
+
+/* An address (24 octets): family 2 (AF_INET) or 10 (AF_INET6), port in host order, the octets
+ * in network order (IPv4's in the first four). Address tokens are bound to the remote one. */
+typedef struct httpasm_quic_address {
+    uint16_t family;
+    uint16_t port;
+    uint32_t scope_id;
+    uint8_t address[16];
+} httpasm_quic_address;
+
+/* A path (48 octets): the addresses a datagram came in on or goes out on. */
+typedef struct httpasm_quic_path {
+    httpasm_quic_address local;
+    httpasm_quic_address remote;
+} httpasm_quic_path;
+
+/* A configuration, shared by every connection made from it and kept by pointer while they live. */
+typedef struct httpasm_quic_config {
+    uint32_t flags;                     /* HTTPASM_QUIC_CF_* */
+    uint32_t cid_length;                /* our connection IDs' octets, 1-20 (0: 8) */
+    const httpasm_tls13_server_config *tls_server;  /* a server's (HTTPASM_TLS_QUIC), initialized */
+    const httpasm_tls13_client_config *tls_client;  /* a client's (HTTPASM_TLS_QUIC), initialized */
+    httpasm_quic_params params;         /* our transport parameters: the connection adds its IDs,
+                                           version_information and (a server) its reset token */
+    uint32_t versions[HTTPASM_QUIC_VERSIONS_MAX];   /* our preference, 0-ended (all 0: v1 alone):
+                                           a server's accepted versions, a client's available */
+    uint32_t version;                   /* a client's first flight's (0: version 1, the oldest -
+                                           RFC 9368 2.5); one of versions */
+    uint32_t reserved0;
+    httpasm_tls_random_fn random;       /* connection IDs, tokens' nonces */
+    void *random_context;
+    const uint8_t *reset_key;           /* a server's: 32 octets, its stateless reset tokens' key */
+    const httpasm_aes_gcm_key *token_key;   /* a server's: address tokens (Retry, NEW_TOKEN), or NULL */
+    uint64_t token_lifetime;            /* a NEW_TOKEN token's life, us (0: a day) */
+    uint64_t retry_lifetime;            /* a Retry token's life, us (0: 10 seconds) */
+    uint32_t crypto_room;               /* out-of-order CRYPTO octets kept per level (0: 4,096) */
+    uint32_t reserved1;
+    uint64_t memory;                    /* out: a connection's memory, octets */
+} httpasm_quic_config;
+
+#define HTTPASM_QUIC_EVENT_CONNECTED 1   /* the handshake completed: data/length the protocol, a
+                                          * the version, flags _EF_RESUMED / _EF_EARLY */
+#define HTTPASM_QUIC_EVENT_CLOSED    2   /* the connection ended: a the error, b the frame type,
+                                          * data/length the peer's reason (in the datagram: valid
+                                          * while it is), flags _EF_APPLICATION / _PEER / _RESET /
+                                          * _REFUSED */
+#define HTTPASM_QUIC_EVENT_NEW_TOKEN 3   /* a client's: a token (data/length) for its next
+                                          * connection to this server */
+#define HTTPASM_QUIC_EVENT_SESSION   4   /* a client's: tickets came (a of them): each one's
+                                          * httpasm_quic_session_save */
+#define HTTPASM_QUIC_EVENTS_MIN      4   /* the most events one call gives: each kind once, a
+                                          * later SESSION or NEW_TOKEN replacing the call's earlier
+                                          * one; a smaller array loses the last ones */
+#define HTTPASM_QUIC_EF_RESUMED      0x0001
+#define HTTPASM_QUIC_EF_EARLY        0x0002
+#define HTTPASM_QUIC_EF_APPLICATION  0x0001
+#define HTTPASM_QUIC_EF_PEER         0x0002
+#define HTTPASM_QUIC_EF_RESET        0x0004
+#define HTTPASM_QUIC_EF_REFUSED      0x0008
+
+typedef struct httpasm_quic_event {
+    uint32_t kind;
+    uint32_t flags;
+    uint64_t a, b;
+    const uint8_t *data;
+    uint64_t length;
+} httpasm_quic_event;
+
+/* What httpasm_quic_send wrote (48 octets): count datagrams of size octets each, the last one
+ * possibly shorter, length in all - one sendmsg with UDP_SEGMENT = size. */
+typedef struct httpasm_quic_burst {
+    uint64_t size;
+    uint64_t count;
+    uint64_t length;
+    uint32_t ecn;                       /* the ECN codepoint (0 until step 5) */
+    uint32_t reserved;
+    const httpasm_quic_path *path;      /* where to send it */
+    uint64_t release;                   /* the earliest time to send it (the pacer's: step 5) */
+} httpasm_quic_burst;
+
+#define HTTPASM_QUIC_CONNECTION_SIZE 5424
+/* A connection (5,424 octets), opaque; best 16-aligned. Its secrets are secret: httpasm_quic_wipe. */
+typedef struct httpasm_quic_connection {
+    uint64_t opaque[HTTPASM_QUIC_CONNECTION_SIZE / 8];
+} httpasm_quic_connection;
+
+#define HTTPASM_QUIC_STATE_HANDSHAKE 0
+#define HTTPASM_QUIC_STATE_CONNECTED 1
+#define HTTPASM_QUIC_STATE_CLOSING   2   /* we closed: our CONNECTION_CLOSE answers (10.2.1) */
+#define HTTPASM_QUIC_STATE_DRAINING  3   /* the peer closed: nothing is sent (10.2.2) */
+#define HTTPASM_QUIC_STATE_CLOSED    4
+
+/* Checks a configuration and fills config->memory, normalizing it in place: cid_length 0 becomes 8,
+ * an all-zero version list version 1 alone, a client's version 0 version 1, crypto_room 0 4,096
+ * (any other the next power of two), and the parameters absent from params - not sent, so the
+ * peer assumes their defaults - take the defaults' values for the connection's own use
+ * (max_udp_payload_size 65527, ack_delay_exponent 3, max_ack_delay 25, active_connection_id_limit
+ * 2). Returns 0; -1 for a role without its TLS
+ * configuration (or with the other's), a TLS configuration without HTTPASM_TLS_QUIC, an
+ * unknown flag, a connection ID length past 20, no random source, versions other than 1 and 2 or
+ * a first version not among them, a server without its reset key, a crypto_room under 4,096, or
+ * parameters httpasm_quic_params_write would refuse from this role. */
+int httpasm_quic_config_init(httpasm_quic_config *config);
+
+/* Starts a client connection in memory[0..length) (config->memory octets at least) towards the
+ * path's remote address: its connection IDs drawn, its first flight - the ClientHello in an
+ * Initial, padded to 1,200 octets - queued for httpasm_quic_send. tls: TLS's client options
+ * (server_name, a session httpasm_quic_session_save wrote, HTTPASM_TLS_RESUME_EARLY_DATA, ECH ...),
+ * or NULL. Returns 0, or -1 (nothing started): a server configuration, too little memory, or what
+ * httpasm_tls13_quic_client_init refuses. */
+int httpasm_quic_connect(httpasm_quic_connection *c, const httpasm_quic_config *config,
+                         uint8_t *memory, size_t length, const httpasm_quic_path *path,
+                         const httpasm_tls13_client_options *tls, uint64_t now);
+
+/* Starts a server connection from a client's first datagram (its first packet an Initial in a
+ * version of config->versions, the datagram 1,200 octets at least: RFC 9000 14.1), then takes the
+ * datagram as httpasm_quic_receive would (its events are not reported: a close shows as the
+ * answer). A token in it is checked (config->token_key): a Retry's validates the address and
+ * names the original connection IDs (an invalid one closes with INVALID_TOKEN, 8.1.2); a
+ * NEW_TOKEN's validates the address. Returns 0 (the handshake under way: httpasm_quic_send next),
+ * -1 (no connection: not such a first datagram - drop it, or answer it with
+ * httpasm_quic_version_negotiation / httpasm_quic_send_retry), or -2 (started and already
+ * closing: send what httpasm_quic_send gives, then wipe it). */
+int httpasm_quic_accept(httpasm_quic_connection *c, const httpasm_quic_config *config,
+                        uint8_t *memory, size_t length, const uint8_t *datagram, size_t size,
+                        const httpasm_quic_path *path, uint64_t now);
+
+/* Takes one datagram (GRO's segments one call each) that came on path with ECN codepoint ecn,
+ * opening its packets in place, and reports what happened in events[0..capacity) - give
+ * HTTPASM_QUIC_EVENTS_MIN at least: a smaller array loses what does not fit. An event's data
+ * points into the datagram (a reason, a token) or the connection (the protocol): copy what must
+ * outlive the buffer. Returns the events written; -1 when the connection is closed. */
+int64_t httpasm_quic_receive(httpasm_quic_connection *c, uint8_t *datagram, size_t size,
+                             const httpasm_quic_path *path, uint32_t ecn, uint64_t now,
+                             httpasm_quic_event *events, size_t capacity);
+
+/* Writes the packets due now into out[0..capacity) as a burst of equal-sized datagrams (*burst
+ * says how). Returns the octets written, 0 when nothing is due (the server's amplification limit
+ * included, RFC 9000 8.1), -1 when closed. capacity: 1,200 octets at least for one datagram. */
+int64_t httpasm_quic_send(httpasm_quic_connection *c, uint8_t *out, size_t capacity, uint64_t now,
+                          httpasm_quic_burst *burst);
+
+/* The time the connection next needs httpasm_quic_expire (an ACK owed, the close's end), or
+ * UINT64_MAX for none. */
+uint64_t httpasm_quic_deadline(const httpasm_quic_connection *c);
+
+/* Runs the timers due at now; reports events as httpasm_quic_receive does. */
+int64_t httpasm_quic_expire(httpasm_quic_connection *c, uint64_t now, httpasm_quic_event *events,
+                            size_t capacity);
+
+/* Closes the connection with an error (application non-zero: an application's, CONNECTION_CLOSE
+ * 0x1d; else a transport's, 0x1c) and a reason (NULL: none; at most 512 octets kept, a longer one
+ * cut before the UTF-8 character the cut would split): its CONNECTION_CLOSE goes out with the
+ * next httpasm_quic_send - before the handshake is confirmed in every packet type it can send, an
+ * application's turned into APPLICATION_ERROR without its reason in Initial and Handshake packets
+ * (RFC 9000 10.2.3) - and again for each packet that comes while it closes, then it closes. A
+ * reason that does not fit a packet's room is left out of it. Returns 0, or -1 when already
+ * closing or closed, or for an error of 2^62 or more (no variable-length integer holds it). */
+int httpasm_quic_close(httpasm_quic_connection *c, uint64_t error, int application,
+                       const uint8_t *reason, size_t length);
+
+/* The connection's state (HTTPASM_QUIC_STATE_*). */
+int httpasm_quic_state(const httpasm_quic_connection *c);
+
+/* Our current connection ID (what the peer addresses): *cid and its octets. */
+size_t httpasm_quic_scid(const httpasm_quic_connection *c, const uint8_t **cid);
+
+/* A client's: the session of ticket `index` (of a SESSION event's count) with the server's
+ * transport parameters and version - what 0-RTT must remember (RFC 9000 7.4.1) - into
+ * out[0..capacity), for a later httpasm_quic_connect's tls->session. The tickets are TLS's
+ * pending ones (httpasm_tls13_session_save): kept until the connection takes more CRYPTO data,
+ * so save each when its SESSION event comes. Returns its octets; -1 for no such ticket, a server
+ * connection, or no room. Footgun: the session holds a PSK, a secret: keep it as you keep keys. */
+int64_t httpasm_quic_session_save(const httpasm_quic_connection *c, size_t index, uint8_t *out,
+                                  size_t capacity);
+
+/* A server's stateless Retry (RFC 9000 8.1.2, 17.2.5) for a client's first datagram whose
+ * header is `received`, on path, at now: a fresh connection ID of config->cid_length octets and a
+ * token sealed under config->token_key (the address, the time, the client's original IDs), the
+ * Retry built (httpasm_quic_retry) into out[0..capacity). Returns its octets, or -1 (send
+ * nothing): no token key, not an Initial, or no room. */
+int64_t httpasm_quic_send_retry(const httpasm_quic_config *config,
+                                const httpasm_quic_header_view *received,
+                                const httpasm_quic_path *path, uint64_t now, uint8_t *out,
+                                size_t capacity);
+
+/* A client's: the token its Initial packets carry - a NEW_TOKEN event's from an earlier
+ * connection to the same server (RFC 9000 8.1.3), which lets that server skip a Retry - copied in;
+ * before the connection's first httpasm_quic_send. Returns 0, or -1 for a server's connection, a
+ * token longer than HTTPASM_QUIC_TOKEN_MAX (1,024) octets, or a connection that sent already. */
+int httpasm_quic_set_token(httpasm_quic_connection *c, const uint8_t *token, size_t length);
+
+/* Wipes the connection's secrets (its keys, TLS's, the memory's) and leaves it closed. */
+void httpasm_quic_wipe(httpasm_quic_connection *c);
 
 /* ------------------------------------------------------------------------------------------
  * The server (Linux): one worker thread per core, each with its own listening socket

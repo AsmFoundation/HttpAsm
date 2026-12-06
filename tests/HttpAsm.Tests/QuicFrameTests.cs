@@ -15,7 +15,7 @@ public sealed unsafe class QuicFrameTests
 
     /// <summary>
     /// The ABI: httpasm_quic_frame, httpasm_quic_params and httpasm_quic_header_view registered as struct ids 84 to 86 (80,
-    /// 272 and 56 octets, the C# mirrors' sizes), the table's last: 87 is 0.
+    /// 272 and 56 octets, the C# mirrors' sizes). (The table's end moved on with 4a-2's ids: QuicConnTests checks it.)
     /// </summary>
     [Fact]
     public void StructuresMatchTheLibrary()
@@ -24,7 +24,6 @@ public sealed unsafe class QuicFrameTests
         Assert.Equal((80u, 272u, 56u), (Native.StructSize(84), Native.StructSize(85), Native.StructSize(86)));
         Assert.Equal(((uint)sizeof(QuicFrame), (uint)sizeof(QuicParams), (uint)sizeof(QuicHeaderView)),
             (Native.StructSize(84), Native.StructSize(85), Native.StructSize(86)));
-        Assert.Equal(0u, Native.StructSize(87));
     }
 
     /// <summary>

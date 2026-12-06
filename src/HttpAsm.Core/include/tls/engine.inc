@@ -418,7 +418,7 @@ KL_COUNT            equ 7
 ; roles install, by level and direction, until the caller takes and discards them; the levels
 ; CRYPTO data is read and written at; our transport parameters' place; the peer's copied (their
 ; message's octets do not outlive the call that read them: the reassembly span is reused by the
-; next message); a server's early-data context's hash.
+; next message); a server's early-data context's hash; the QUIC version tickets are bound to.
 QS_SECRETS          equ 0       ; [level 1..3][read, write]: 48 octets each, at
                                 ; (level - 1) * 96 + write * 48 (a 32-octet hash's secret first)
 QS_SUITES           equ QS_SECRETS + 3 * 96     ; their suites, a word each in the same order
@@ -433,6 +433,10 @@ QS_INPUT            equ QS_HAVE + 4     ; (byte) the level of the CRYPTO data be
                                         ; PROTOCOL_VIOLATION when it moved QS_READ past this level
                                         ; (RFC 9001 4.1.3), unexpected_message when it did not (a
                                         ; ClientHello answered by a HelloRetryRequest: TLS's rule)
+QS_VERSION          equ QS_HAVE + 8     ; (dword) (M4 step 4a-2) the QUIC version the connection runs
+                                        ; (httpasm_tls13_quic_version; 0 until set): a server's
+                                        ; tickets carry it, and a QUIC ticket resumes only under the
+                                        ; version that issued it (RFC9369-5-2)
 QS_PARAMS           equ QS_HAVE + 12    ; (qword, 8-aligned) our transport parameters (the caller's)
 QS_PARAMS_LENGTH    equ QS_PARAMS + 8   ; their octets
 QS_PEER_LENGTH      equ QS_PARAMS + 16  ; the peer's parameters' octets (QF_PEER: they came)
@@ -440,6 +444,7 @@ QS_CONTEXT          equ QS_PARAMS + 24  ; (16) a server's early-data context: SH
 QS_PEER             equ QS_CONTEXT + 16 ; the peer's parameters (HTTPASM_TLS_QUIC_PARAMS_MAX)
 QS_SIZE             equ (QS_PEER + HTTPASM_TLS_QUIC_PARAMS_MAX + 15) & -16
     times -(QS_PARAMS % 8 != 0) db 0    ; (the qwords aligned)
+    times -(QS_VERSION % 4 != 0 || QS_VERSION < QS_INPUT + 1) db 0  ; (its own aligned dword)
     times -(QS_WRITE != QS_READ + 1) db 0   ; (ha_tls_quic_install indexes QS_READ by direction)
 QF_PEER             equ 1       ; the peer's transport parameters came (copied at QS_PEER)
 

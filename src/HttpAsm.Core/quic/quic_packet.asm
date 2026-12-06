@@ -218,41 +218,63 @@ httpasm_quic_header:
 .end:
 
 ; -----------------------------------------------------------------------------
-; int64_t httpasm_quic_version_negotiation(const httpasm_quic_header_view *received,
+; int64_t httpasm_quic_version_negotiation(const httpasm_quic_header_view *received, size_t size,
 ;                                          const uint32_t *versions, size_t count,
 ;                                          uint32_t random, uint8_t *out, size_t capacity)
 ;   A Version Negotiation packet (RFC 9000 17.2.1; RFC 9368 2.1) answering the packet `received`
-;   (httpasm_quic_header's view of a client's first packet in a version this server does not
-;   speak) into out[0..capacity): the first octet 0x80 | 0x40 | random's low six bits (the
-;   unused bits arbitrary, 0x40 set as 17.2.1-5#2 advises for multiplexing), Version 0
-;   (17.2.1-6), the client's Source Connection ID as the Destination (17.2.1-7#1) and its
+;   (httpasm_quic_header's view of the first packet of a client's datagram of `size` octets, in a
+;   version this server does not accept - one the library does not speak, or version 1 or 2 left
+;   out of the server's own list) into out[0..capacity): the first octet 0x80 | 0x40 | random's
+;   low six bits (the unused bits arbitrary, 0x40 set as 17.2.1-5#2 advises for multiplexing),
+;   Version 0 (17.2.1-6), the client's Source Connection ID as the Destination (17.2.1-7#1) and its
 ;   Destination as the Source (17.2.1-7#2), then versions[0..count) - the versions offered, host
 ;   order in, network order out - and one reserved version 0x?a?a?a?a made from random (RFC 9000
 ;   6.3; RFC9368-2.1-1#2) so clients keep ignoring versions they do not know. Returns its octets;
-;   -1 (nothing to send) when `received` is not an unknown version's long header - never a
-;   Version Negotiation for a Version Negotiation (6.1), nor for a version spoken here - or its
-;   datagram (received->length, the datagram's rest) is under 1,200 octets (5.2.2: "Servers MUST
-;   drop smaller packets that specify unsupported versions"), or count is 0 or over 256, or it
-;   does not fit.
-;   One per datagram at most (17.2.1-12): the caller's to keep. out must not overlap the received
-;   datagram. Callee-saved registers kept.
+;   -1 (nothing to send) when size is under 1,200 octets (5.2.2: "Servers MUST drop smaller
+;   packets that specify unsupported versions"), `received` is no packet that starts a connection
+;   - a Version Negotiation (6.1: never one for one), a Retry, a Handshake or a short header packet;
+;   an Initial or 0-RTT packet of versions 1 and 2, any long header of another version - its
+;   version is among `versions` (acceptable: nothing to negotiate, 6.1), count is 0 or over 256,
+;   or it does not fit. One per datagram at most (17.2.1-12): the caller's to keep. out must not
+;   overlap the received datagram. Callee-saved registers kept.
 ; -----------------------------------------------------------------------------
 global httpasm_quic_version_negotiation:function (httpasm_quic_version_negotiation.end - httpasm_quic_version_negotiation)
 align 16
 httpasm_quic_version_negotiation:
+    mov     r10, [rsp + 8]                  ; capacity (the seventh argument)
     push    rbx
     push    r12
     mov     rbx, rdi                        ; received
+    cmp     rsi, HTTPASM_QUIC_MIN_INITIAL
+    jb      .refused                        ; (5.2.2: a smaller datagram is dropped)
+    ; What starts a connection: an Initial or a 0-RTT packet of the versions read whole, or any
+    ; long header of a version read only to its invariants.
+    movzx   eax, byte [rbx + httpasm_quic_header_view.type]
+    cmp     eax, HTTPASM_QUIC_PACKET_UNKNOWN
+    je      .starts
+    cmp     eax, HTTPASM_QUIC_PACKET_0RTT
+    ja      .refused                        ; a Handshake, short header, Retry or Version Negotiation
+.starts:
+    mov     rsi, rdx                        ; versions
+    mov     rdx, rcx                        ; count
+    mov     ecx, r8d                        ; random
+    mov     r8, r9                          ; out
+    mov     r9, r10                         ; capacity
     lea     r10, [r8 + r9]                  ; out's end
     mov     r11, r8                         ; out
-    cmp     byte [rbx + httpasm_quic_header_view.type], HTTPASM_QUIC_PACKET_UNKNOWN
-    jne     .refused
-    cmp     qword [rbx + httpasm_quic_header_view.length], HTTPASM_QUIC_MIN_INITIAL
-    jb      .refused
     test    rdx, rdx
     jz      .refused
     cmp     rdx, 256
     ja      .refused                        ; (no deployment offers more; and count * 4 stays small)
+    ; Its version among the offered ones: acceptable, nothing to negotiate (6.1).
+    mov     eax, [rbx + httpasm_quic_header_view.version]
+    xor     r12d, r12d
+.acceptable:
+    cmp     [rsi + r12 * 4], eax
+    je      .refused
+    inc     r12
+    cmp     r12, rdx
+    jb      .acceptable
     ; first + version + two length octets + both IDs + (count + 1) versions
     movzx   eax, byte [rbx + httpasm_quic_header_view.dcid_length]
     movzx   r12d, byte [rbx + httpasm_quic_header_view.scid_length]

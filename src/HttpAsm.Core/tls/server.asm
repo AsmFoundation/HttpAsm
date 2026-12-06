@@ -2498,6 +2498,20 @@ ha_tls_server_message:
     ; crosses versions) - passed over as any identity not ours
     test    byte [rbp + SV_TICKET + httpasm_tls13_ticket_state.flags], HTTPASM_TLS_TICKET_TLS12
     jnz     .psk_skip
+    ; (M4 step 4a-2) a QUIC ticket resumes on QUIC only under the QUIC version that issued it
+    ; (RFC9369-5-2: a server MUST NOT accept one from another version): its quic_context's last
+    ; four octets against the version the connection runs (httpasm_tls13_quic_version). On TCP, or
+    ; a TCP ticket on QUIC, no version binds it (resumption alone crosses transports: step 3)
+    mov     rax, [rbx + httpasm_tls13_connection.quic]
+    test    rax, rax
+    jz      .psk_version
+    test    byte [rbp + SV_TICKET + httpasm_tls13_ticket_state.flags], HTTPASM_TLS_TICKET_QUIC
+    jz      .psk_version
+    mov     ecx, [rax + QS_VERSION]
+    bswap   ecx
+    cmp     ecx, [rbp + SV_TICKET + httpasm_tls13_ticket_state.quic_context + 12]
+    jne     .psk_skip
+.psk_version:
     ; of the suite's hash (4.3.11: a PSK is bound to its hash; the suite was chosen first)
     movzx   eax, word [rbp + SV_TICKET + httpasm_tls13_ticket_state.suite]
     mov     ecx, HTTPASM_HASH_SHA256
@@ -2706,7 +2720,8 @@ ha_tls_server_message:
     movdqu  xmm1, [rdx + QS_CONTEXT]
     pcmpeqb xmm0, xmm1
     pmovmskb ecx, xmm0
-    cmp     ecx, 0xFFFF
+    and     ecx, 0x0FFF                     ; the hash's 12 octets (the version, last, matched in
+    cmp     ecx, 0x0FFF                     ; the PSK walk)
     jne     .early_no                       ; another context: the server's settings changed
     jmp     .early_transport
 .early_tcp:
