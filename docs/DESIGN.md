@@ -6697,8 +6697,9 @@ the same app):
   first `await`: a blocked request then holds a pool thread, not its worker's taker; per route once
   the route registry comes in P1) - **and Inlined beside it**, the cheapest on h2 and pipelining.
   Deleted: the four per-request .NET hand-offs and batch delivery, with the library's
-  `batch_handler` (the options are 80 octets). Their code is commit 81a416b3, the one the reports
-  measured. Open from the numbers: pipelined HTTP/1.1 under SinglethreadDecoupled (0.41x Kestrel)
+  `batch_handler` (the options are 80 octets). Their code is commit 82fe3e19, the one the reports
+  measured (rebased since onto M4's first steps, which change no path the reports measure). Open
+  from the numbers: pipelined HTTP/1.1 under SinglethreadDecoupled (0.41x Kestrel)
   waits for parse-ahead - several requests of one connection in flight at once, answered in order.
 
 HttpAsm keeps refusing bare LF line endings for now (RFC 9112 2.2 allows either; Kestrel 11 accepts

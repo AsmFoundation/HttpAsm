@@ -24,7 +24,7 @@ time per request read from `/proc`.
 P0 measured more ways to hand a request from a worker to .NET, behind one switch, and the owner kept
 the rings (2026-12-06, "Both, taker by default", and Inlined beside them). The ones deleted, with the
 reports that measured them (`benchmarks/results/2026-12-05-2250-aspnetcore.md` and `-2341-`; their code
-is commit 81a416b3): the per-request handler deferring each exchange to .NET's thread pool directly,
+is commit 82fe3e19): the per-request handler deferring each exchange to .NET's thread pool directly,
 through a `ConcurrentQueue` per worker drained by a pump (Kestrel's IOQueue shape), through a bounded
 `Channel<T>` with a fixed set of consumers, or through the owner's `SemaphoreSlim` with an
 `Interlocked` count and a pre-sized `ConcurrentQueue` - four ways within each other's noise, 1.1-1.3x
