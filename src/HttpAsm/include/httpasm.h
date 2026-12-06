@@ -6354,8 +6354,9 @@ int64_t httpasm_quic_unprotect(const httpasm_quic_key *key, uint8_t *packet, siz
  * packet[header_length .. length - 16) with the header as associated data and the tag in the
  * last 16 octets. Returns the payload's length (the plaintext at packet + header_length); -1
  * when there is no room for the tag or it does not verify - the payload's octets are then zeros
- * and key->forged grows (RFC 9001 6.6: a connection whose forged packets reach 2^52 under the
- * AES suites, or 2^36 under ChaCha20-Poly1305, across its keys, closes with AEAD_LIMIT_REACHED). */
+ * and key->forged grows (RFC 9001 6.6: a connection whose forged packets pass 2^52 under the
+ * AES suites, or 2^36 under ChaCha20-Poly1305, across its keys, closes with AEAD_LIMIT_REACHED - a
+ * connection counts them itself, every key together). */
 int64_t httpasm_quic_open(httpasm_quic_key *key, uint8_t *packet, size_t header_length,
                           size_t length, uint64_t pn);
 
@@ -6894,6 +6895,8 @@ typedef struct httpasm_quic_config {
 #define HTTPASM_QUIC_EF_FAILED       0x0040  /* (4c) PATH_VALIDATED */
 #define HTTPASM_QUIC_EF_REVERTED     0x0080  /* (4c) MIGRATED */
 #define HTTPASM_QUIC_EF_PREFERRED    0x0100  /* (4c) MIGRATED */
+#define HTTPASM_QUIC_EF_IDLE         0x0200  /* (4d) CLOSED: the idle timeout ended it silently -
+                                              * nothing was sent, a and b are 0 (RFC 9000 10.1) */
 
 typedef struct httpasm_quic_event {
     uint32_t kind;
@@ -6918,8 +6921,8 @@ typedef struct httpasm_quic_burst {
     uint64_t release;                   /* the earliest time to send it (the pacer's: step 5) */
 } httpasm_quic_burst;
 
-#define HTTPASM_QUIC_CONNECTION_SIZE 8088
-/* A connection (8,088 octets), opaque; best 16-aligned. Its secrets are secret: httpasm_quic_wipe. */
+#define HTTPASM_QUIC_CONNECTION_SIZE 8352
+/* A connection (8,352 octets), opaque; best 16-aligned. Its secrets are secret: httpasm_quic_wipe. */
 typedef struct httpasm_quic_connection {
     uint64_t opaque[HTTPASM_QUIC_CONNECTION_SIZE / 8];
 } httpasm_quic_connection;
@@ -6997,18 +7000,30 @@ int64_t httpasm_quic_receive(httpasm_quic_connection *c, uint8_t *datagram, size
  * DPLPMTUD probe and the active path's data are bursts of their own). Returns the octets written,
  * 0 when nothing is due (an amplification limit included, RFC 9000 8.1, 9.3.1), -1 when closed.
  * capacity: 1,200 octets at least for one datagram; the active path's datagrams are its PLPMTU
- * (httpasm_quic_max_datagram) when capacity holds that. */
+ * (httpasm_quic_max_datagram) when capacity holds that. (4d) Before sealing anything it keeps AES-GCM's
+ * confidentiality limit (RFC 9001 6.6): it updates the keys as the limit nears, and when no update
+ * can go in time it closes the connection with AEAD_LIMIT_REACHED, its CONNECTION_CLOSE in this
+ * burst - the last 64 packets under an AES-GCM key are a CONNECTION_CLOSE's alone, so data waits
+ * there rather than spend them, however many packets one call seals. Footgun: this call has no
+ * events array, so that close's CLOSED event comes with the next
+ * httpasm_quic_receive or _expire - httpasm_quic_deadline answers 0 until it is told. */
 int64_t httpasm_quic_send(httpasm_quic_connection *c, uint8_t *out, size_t capacity, uint64_t now,
                           httpasm_quic_burst *burst);
 
 /* The time the connection next needs httpasm_quic_expire (an ACK owed, (4c) a path's validation or
- * DPLPMTUD timer, the close's end), 0 while events wait that an earlier call's array had no room
- * for, or UINT64_MAX for none. An ACK an expire made due is no timer: the next httpasm_quic_send
- * takes it (and while the active path waits for an ID of the peer's, nothing can be sent there). */
+ * DPLPMTUD timer, (4d) the idle timeout's end or the previous key generation's, the close's end), 0
+ * while events wait that an earlier call's array had no room for, or UINT64_MAX for none. An ACK an
+ * expire made due is no timer: the next httpasm_quic_send takes it (and while the active path waits
+ * for an ID of the peer's, nothing can be sent there). */
 uint64_t httpasm_quic_deadline(const httpasm_quic_connection *c);
 
 /* Runs the timers due at now and gives the events that waited; reports events as
- * httpasm_quic_receive does. */
+ * httpasm_quic_receive does. (4d) The idle timeout (RFC 9000 10.1): the smaller of the two sides'
+ * non-zero max_idle_timeout (ours alone until the peer's parameters come; none when both are 0),
+ * never under three PTOs (10.1-4), counted from the last packet taken or the first ack-eliciting
+ * packet sent after it (10.1-2); when it runs out the connection ends at once and silently - nothing
+ * is sent - with CLOSED and HTTPASM_QUIC_EF_IDLE, and is closed (wipe it). Footgun: an idle
+ * application keeps a connection only by sending (httpasm_quic_ping), never by calling more often. */
 int64_t httpasm_quic_expire(httpasm_quic_connection *c, uint64_t now, httpasm_quic_event *events,
                             size_t capacity);
 
@@ -7144,6 +7159,24 @@ int httpasm_quic_migrate(httpasm_quic_connection *c, const httpasm_quic_path *pa
 /* (4c) The largest datagram the active path carries now: DPLPMTUD's PLPMTU (RFC 8899 4.4), 1,200
  * octets until a probe raises it, config.mtu less the IP and UDP headers at most. */
 size_t httpasm_quic_max_datagram(const httpasm_quic_connection *c);
+
+/* (4d) Our key update (RFC 9001 6): from the next packet on, 1-RTT packets go under the next
+ * generation of keys, its Key Phase bit flipped; the peer answers in kind, and the connection reads
+ * both generations for three PTOs. The connection updates by itself before AES-GCM's 2^23 packets
+ * under one key (6.6), and follows the peer's updates; a call is for an application that wants fresh
+ * keys sooner. now is the caller's clock. Returns 0, or -1: not connected, the handshake not
+ * confirmed (6.1-5#1), and - after an update - no packet of the new generation acknowledged yet
+ * (6.1-5#2), within three PTOs of the acknowledgment that confirmed it (6.5-6), or the previous
+ * generation still read (one update in flight at a time); the first update needs the confirmation
+ * alone. Footgun: the refusals are timing, not failure: try again after a few round trips. */
+int httpasm_quic_update_keys(httpasm_quic_connection *c, uint64_t now);
+
+/* (4d) A PING in the next 1-RTT packet (RFC 9000 10.1.1, 10.1.2): ack-eliciting, so the peer's
+ * acknowledgment shows it is still there, and both idle timers start again - how an application
+ * keeps a quiet connection (send one well within the idle timeout: a PING sent close to its end may
+ * arrive after the peer's timer ran out, 10.1.2). Not resent when lost: ask again. Returns 0, or -1
+ * when not connected (closing, closed, or the handshake not complete). */
+int httpasm_quic_ping(httpasm_quic_connection *c);
 
 /* Wipes the connection's secrets (its keys, TLS's, the memory's) and leaves it closed. */
 void httpasm_quic_wipe(httpasm_quic_connection *c);

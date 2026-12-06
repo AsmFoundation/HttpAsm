@@ -1068,8 +1068,11 @@ public sealed unsafe class QuicConnPathTests
 
     /// <summary>
     /// AES-GCM's confidentiality limit (RFC 9001 6.6: 2^23 packets under one key): a client whose 1-RTT key has sealed
-    /// 2^23 packets (white-box, the count checked first to be what the handshake left) sends nothing more under it, an ACK
-    /// owed or not (until 4d's key update replaces the key); one packet short of it, one more goes, and then nothing.
+    /// 2^23 packets (white-box, the count checked first to be what the handshake left) seals nothing more under it. Since
+    /// M4 step 4d the ACK it owes still goes, under the next generation's key: the key update (6.6-4#3: started from
+    /// 2^23 - 2^16 on; QuicKeyUpdateTests) put that key in the write slot before anything was sealed - Key Phase 1, the
+    /// slot's count that key's own, 1 -, and the packets after go under it too (its count 2), the read side still the
+    /// server's first generation until the server answers.
     /// </summary>
     [Fact]
     [Requirement("RFC9001-6.6-4#1", "RFC9001-6.6-4#2")]
@@ -1083,14 +1086,14 @@ public sealed unsafe class QuicConnPathTests
         QuicKey* key = *(QuicKey**)(link.Client.Connection + KeysTxOffset + (3 * 8));
         Assert.Equal(0x1301u, key->Suite);                              // the layout's guard: AES-128-GCM
         Assert.InRange(key->Sealed, 1UL, 16UL);
+        Assert.Equal(0, QuicKeys.WritePhase(link.Client));
         key->Sealed = 1UL << 23;
         link.Client.Receive(ToClient(link, 5, 0x01), link.Now);         // an ACK owed at once
-        Assert.Empty(link.Client.Send(link.Now));
-        key->Sealed = (1UL << 23) - 1;
         Assert.Single(link.Client.Send(link.Now));
-        Assert.Equal(1UL << 23, key->Sealed);
+        Assert.Equal((1, 0, 1UL), (QuicKeys.WritePhase(link.Client), QuicKeys.ReadPhase(link.Client), key->Sealed));
         link.Client.Receive(ToClient(link, 7, 0x01), link.Now);
-        Assert.Empty(link.Client.Send(link.Now));
+        Assert.Single(link.Client.Send(link.Now));
+        Assert.Equal(2UL, key->Sealed);
     }
 
     /// <summary>

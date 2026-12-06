@@ -36,6 +36,7 @@ extern ha_quic_connected
 extern ha_quic_ticket
 extern ha_quic_hello_taken
 extern ha_quic_peer_params
+extern ha_quic_ku_install
 
 section .rodata
 align 4
@@ -246,6 +247,16 @@ ha_quic_pump:
     test    r15d, r15d
     cmovnz  rax, rcx
     mov     [rax], rdi                      ; installed
+    ; (4d) A 1-RTT key: its secret kept for the key updates - TLS discards its own with the
+    ; handshake - and the next generation made from it at once, before any packet can ask for it
+    ; (RFC 9001 6.3-1, 9.5-3; quic/quic_rekey.asm).
+    cmp     r14d, HTTPASM_QUIC_APPLICATION
+    jne     .next_row
+    mov     esi, r15d
+    lea     rdx, [rsp + 24]
+    call    ha_quic_ku_install
+    test    eax, eax
+    jnz     .internal
 .next_row:
     inc     r13d
     jmp     .row

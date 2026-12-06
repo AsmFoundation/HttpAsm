@@ -1995,6 +1995,8 @@ HTTPASM_QUIC_EF_REVERTED        equ 0x0080  ; (4c) MIGRATED: back to the last va
                                             ; one having failed to validate (RFC 9000 9.3.2)
 HTTPASM_QUIC_EF_PREFERRED       equ 0x0100  ; (4c) MIGRATED: a client moved to the server's
                                             ; preferred address (RFC 9000 9.6)
+HTTPASM_QUIC_EF_IDLE            equ 0x0200  ; (4d) CLOSED: the idle timeout ended it, silently -
+                                            ; nothing sent, error 0 (RFC 9000 10.1)
                                             ; (MIGRATED's _EF_PEER, 0x0002: the peer's address changed
                                             ; - its migration, or a NAT rebinding)
 
@@ -2023,7 +2025,7 @@ endstruc
 ; A connection's octets (httpasm_quic_connection, opaque to callers): quic/quic_conn.asm stops
 ; the build unless its layout (include/quic/conn.inc's ha_quic_conn) is exactly this size, and
 ; httpasm_struct_size(92) reports it, so httpasm.h's HTTPASM_QUIC_CONNECTION_SIZE is checked too.
-HTTPASM_QUIC_CONNECTION_SIZE    equ 8088
+HTTPASM_QUIC_CONNECTION_SIZE    equ 8352
 
 ; The handshake messages (RFC 9846 4): their types, the messages an extension may appear in (the
 ; columns of 4.3's table, as bits), and the extensions the library knows, by index into

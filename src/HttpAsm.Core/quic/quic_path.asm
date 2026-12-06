@@ -572,8 +572,11 @@ ha_quic_path_id:
 ; -----------------------------------------------------------------------------
 ; ha_quic_pto - the current PTO without backoff (RFC 9002 6.2.1): smoothed_rtt + max(4 rttvar, 1 ms) +
 ; the peer's max_ack_delay - from kInitialRtt (333 ms, half that its variance) before any sample.
+; (4d: the key update's and the idle timeout's three PTOs are timed by it too - quic_rekey.asm,
+; quic_conn.asm.)
 ;   In: rbx the connection. Out: rax, microseconds. Clobbers rcx.
 ; -----------------------------------------------------------------------------
+global ha_quic_pto:function hidden (ha_quic_pto.end - ha_quic_pto)
 align 16
 ha_quic_pto:
     mov     rax, 333000
@@ -592,6 +595,7 @@ ha_quic_pto:
     imul    rcx, [rbx + ha_quic_conn.peer + httpasm_quic_params.max_ack_delay], 1000
     add     rax, rcx
     ret
+.end:
 
 ; -----------------------------------------------------------------------------
 ; ha_quic_path_validate - a validation of a slot's path started (8.2.1): 8 unpredictable octets

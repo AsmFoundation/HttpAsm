@@ -74,9 +74,12 @@ extern ha_quic_path_dest
 extern ha_quic_path_label
 extern ha_quic_pmtu_due
 extern ha_quic_pmtu_sent
+extern ha_quic_ku_limit
 
-QS_GCM_LIMIT        equ 1 << 23     ; AES-GCM's confidentiality limit, packets (RFC 9001 6.6; the
-                                    ; seal's own QP_GCM_LIMIT)
+QS_GCM_LIMIT        equ HA_QUIC_GCM_LIMIT   ; AES-GCM's confidentiality limit, packets (RFC 9001 6.6;
+                                    ; the seal's own QP_GCM_LIMIT)
+QS_DATA_LIMIT       equ HA_QUIC_GCM_LIMIT - HA_QUIC_CLOSE_RESERVE   ; (4d) where everything but a
+                                    ; CONNECTION_CLOSE stops (conn.inc: the close's reserve)
 HA_QUIC_PACKET_RESERVE equ 96       ; the room an earlier packet of a datagram leaves for each later
                                     ; one: the longest Handshake header (53: both IDs at 20 octets,
                                     ; a 4-octet number), an ACK's first octets and the tag
@@ -147,6 +150,12 @@ httpasm_quic_send:
     cmp     dword [rbx + ha_quic_conn.state], QC_CLOSED
     je      .out
     mov     [rbx + ha_quic_conn.now], rcx
+    ; (4d) This call has no events array: the last call's, which the caller may have reused, is not
+    ; written - an event made here (a failure's CLOSED: ha_quic_fail) is owed to the next call instead.
+    xor     eax, eax
+    mov     [rbx + ha_quic_conn.events], rax
+    mov     [rbx + ha_quic_conn.event_capacity], rax
+    mov     [rbx + ha_quic_conn.event_count], rax
     movzx   eax, byte [rbx + ha_quic_conn.active]
     mov     [rsp + 8], rax
     mov     qword [rsp], HTTPASM_QUIC_MIN_DATAGRAM
@@ -156,6 +165,10 @@ httpasm_quic_send:
     ; it fewer: nothing writes past the room it is given, and that room never passes the caller's.
     cmp     r13, HTTPASM_QUIC_MIN_DATAGRAM
     jb      .told
+    ; (4d) AES-GCM's confidentiality limit, before anything is sealed: our key update as it nears,
+    ; or AEAD_LIMIT_REACHED when none can go in time (quic/quic_rekey.asm; RFC 9001 6.6-4) - the
+    ; close then goes in this very call.
+    call    ha_quic_ku_limit
     ; (4c) Another path's answers and challenge first: probing frames alone, their own burst - none
     ; while closing (the CONNECTION_CLOSE goes on the active path alone).
     cmp     dword [rbx + ha_quic_conn.state], QC_CLOSING
@@ -361,8 +374,11 @@ ha_quic_probe_out:
     jz      .none
     cmp     dword [rax + httpasm_quic_key.suite], HTTPASM_TLS_CHACHA20_POLY1305_SHA256
     je      .write
-    cmp     qword [rax + httpasm_quic_key.sealed], QS_GCM_LIMIT
-    jae     .none
+    ; (Unreachable since 4d - tests/coverage/unreachable.tsv: this call's ha_quic_ku_limit updated the
+    ; key or closed the connection first - so which limit stands here is for the reading: a mutant that
+    ; puts the confidentiality limit itself here survives as equivalent.)
+    cmp     qword [rax + httpasm_quic_key.sealed], QS_DATA_LIMIT
+    jae     .none                           ; (4d) a probe is no close: the reserve is not its
 .write:
     lea     rcx, [rbx + ha_quic_conn.spaces + QS_APPLICATION * ha_quic_space_size]
     mov     eax, [rcx + ha_quic_space.sent_count]
@@ -415,10 +431,18 @@ ha_quic_wants:
     test    dword [rbx + ha_quic_conn.flags], QF_SERVER
     jnz     .done                           ; (a server never writes with it: RFC 9001 5.6)
 .keyed:
-    ; A key AES-GCM may seal no more packets under (RFC 9001 6.6) sends nothing (the file's header).
+    ; A key AES-GCM may seal no more packets under (RFC 9001 6.6) sends nothing (the file's header);
+    ; (4d) and short of that, the close's reserve is a CONNECTION_CLOSE's alone: anything else stops
+    ; at QS_DATA_LIMIT, so a call that seals many packets past quic_rekey.asm's KU_CLOSE - which the
+    ; next call's ha_quic_ku_limit judges - leaves its close the packets it needs.
     cmp     dword [r8 + httpasm_quic_key.suite], HTTPASM_TLS_CHACHA20_POLY1305_SHA256
     je      .usable
-    cmp     qword [r8 + httpasm_quic_key.sealed], QS_GCM_LIMIT
+    mov     r9, QS_DATA_LIMIT
+    test    dword [rbx + ha_quic_conn.flags], QF_CLOSE_OWED
+    jz      .limited
+    mov     r9, QS_GCM_LIMIT                ; a close may take the reserve, to the limit itself
+.limited:
+    cmp     [r8 + httpasm_quic_key.sealed], r9
     jae     .done
 .usable:
     imul    r8d, esi, ha_quic_space_size
@@ -445,6 +469,9 @@ ha_quic_wants:
     jne     .ack
     test    dword [rbx + ha_quic_conn.flags], QF_DONE_OWED
     jnz     .eliciting
+    test    dword [rbx + ha_quic_conn.flags], QF_PING_OWED
+    jnz     .eliciting                      ; (4d) httpasm_quic_ping's (asked only once connected:
+                                            ; the 1-RTT key is there, not a 0-RTT one alone)
     mov     ecx, [rbx + ha_quic_conn.flags]
     and     ecx, QF_TOKEN_OWED | QF_CONFIRMED
     cmp     ecx, QF_TOKEN_OWED | QF_CONFIRMED
@@ -752,7 +779,12 @@ ha_quic_packet_out:
     add     rdi, 2
     jmp     .number
 .short:
-    mov     eax, 0x40                       ; the QUIC Bit (greased below); Spin and Key Phase 0
+    ; The QUIC Bit (greased below), the Spin bit 0, (4d) the Key Phase of the write generation in
+    ; use (RFC 9000 17.3.1, RFC 9001 6: the bit, header-protected, is what tells the peer an update
+    ; happened), the number's length.
+    movzx   eax, byte [rbx + ha_quic_conn.tx_phase]
+    shl     eax, 2
+    or      eax, 0x40
     mov     rcx, [rsp + PO_PN_LENGTH]
     lea     eax, [rax + rcx - 1]
     call    .grease
@@ -802,13 +834,25 @@ ha_quic_packet_out:
     or      qword [rsp + PO_FLAGS], QR_ACK_ELICITING | QR_IN_FLIGHT
 .done_owed:
     test    dword [rbx + ha_quic_conn.flags], QF_DONE_OWED
-    jz      .new_token
+    jz      .ping
     cmp     rdi, r13
     jae     .crypto                         ; (owed still: the next packet)
     mov     byte [rdi], HTTPASM_QUIC_FRAME_HANDSHAKE_DONE
     inc     rdi
     and     dword [rbx + ha_quic_conn.flags], ~QF_DONE_OWED
     or      qword [rsp + PO_FLAGS], QR_DONE | QR_ACK_ELICITING | QR_IN_FLIGHT
+.ping:
+    ; (4d) The PING httpasm_quic_ping asked for (RFC 9000 10.1.1, 10.1.2): ack-eliciting, so the
+    ; peer's acknowledgment shows it is there and both idle timers start again. Not recorded for a
+    ; resend: a lost one is the caller's to ask again.
+    test    dword [rbx + ha_quic_conn.flags], QF_PING_OWED
+    jz      .new_token
+    cmp     rdi, r13
+    jae     .crypto                         ; (owed still: the next packet)
+    mov     byte [rdi], HTTPASM_QUIC_FRAME_PING
+    inc     rdi
+    and     dword [rbx + ha_quic_conn.flags], ~QF_PING_OWED
+    or      qword [rsp + PO_FLAGS], QR_ACK_ELICITING | QR_IN_FLIGHT
 .new_token:
     mov     eax, [rbx + ha_quic_conn.flags]
     and     eax, QF_TOKEN_OWED | QF_CONFIRMED
@@ -1050,6 +1094,17 @@ ha_quic_packet_out:
     mov     r11, [rsp + PO_FRAMES]
     call    ha_quic_sent
     inc     qword [r14 + ha_quic_space.next_pn]
+    ; (4d) The first ack-eliciting packet sent since the last packet taken starts the idle timer
+    ; again (RFC 9000 10.1-2); the ones after it do not, so a peer that stopped answering still
+    ; times out however much we send.
+    test    qword [rsp + PO_FLAGS], QR_ACK_ELICITING
+    jz      .idle_kept
+    test    dword [rbx + ha_quic_conn.flags], QF_ELICITED
+    jnz     .idle_kept
+    or      dword [rbx + ha_quic_conn.flags], QF_ELICITED
+    mov     rax, [rbx + ha_quic_conn.now]
+    mov     [rbx + ha_quic_conn.idle_from], rax
+.idle_kept:
     ; (4c) DPLPMTUD: a probe is in flight now; any other ack-eliciting 1-RTT packet is data, which
     ; lets the next probe go (an idle connection probes nothing: RFC8899-4.3-6#1).
     test    dword [rsp + PO_MODE], PM_PROBE

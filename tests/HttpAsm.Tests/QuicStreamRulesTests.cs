@@ -417,7 +417,8 @@ public sealed unsafe class QuicStreamRulesTests
         (byte[] secret, int suite) = link.SealedUnder(false, 3)!.Value;
         ulong pn = FirstPn + forged++;
         byte[] packet = QuicWire.Short(QuicApi.V1, link.Client.Scid, pn, Convert.FromHexString(Stream(37, 0, 300)), suite, secret);
-        Assert.Empty(link.Client.Receive(packet, link.Now, capacity: QuicApi.EventsReserve));
+        Assert.Empty(link.Client.Receive(packet, link.Now + 7, capacity: QuicApi.EventsReserve));
+        Assert.Equal(link.Now + 7, QuicKeys.IdleFrom(link.Client));     // (4d) the peer is alive: the idle timer restarts
         link.Client.Expire(link.Now + 1_000_000);
         Assert.DoesNotContain(link.Client.Events, e => e.Kind == QuicApi.EventStream && e.A == 37 && e.Length > 0 && e.B == 0
             && e.Length == 300);

@@ -17,7 +17,7 @@ internal static class QuicApi
     public const uint CfPreferred = 0x0004;
 
     /// <summary>HTTPASM_QUIC_CONNECTION_SIZE: a connection's octets.</summary>
-    public const int ConnectionSize = 8088;
+    public const int ConnectionSize = 8352;
 
     /// <summary>HTTPASM_QUIC_IDS_MAX (4c): the most connection IDs each side holds of the other's.</summary>
     public const int IdsMax = 8;
@@ -49,6 +49,9 @@ internal static class QuicApi
 
     /// <summary>HTTPASM_QUIC_EF_PREFERRED (MIGRATED, 4c): a client moved to the server's preferred address.</summary>
     public const uint EfPreferred = 0x0100;
+
+    /// <summary>HTTPASM_QUIC_EF_IDLE (CLOSED, 4d): the idle timeout ended the connection silently (RFC 9000 10.1).</summary>
+    public const uint EfIdle = 0x0200;
 
     /// <summary>HTTPASM_QUIC_EVENTS_MIN: the smallest event array that delivers stream data (M4 step 4b: the reserve and
     /// four more).</summary>
@@ -632,6 +635,35 @@ internal sealed unsafe class QuicEndpoint : IDisposable
     /// <returns>The next deadline, or ulong.MaxValue.</returns>
     public ulong Deadline() => Native.QuicDeadline(connection);
 
+    /// <summary>
+    /// The connection's deadline as a driver that waits for timers should see it (M4 step 4d): the idle timeout's end - or
+    /// any time at or past it - is no timer to wait for, since waiting for it is what ends a quiet connection; it reads as
+    /// none. The idle end is read from the connection (conn.inc's .idle_from and .idle_timeout, white-box): the timer's start
+    /// plus the timeout, which the library raises to three PTOs - so a deadline past this end and before the library's is
+    /// taken for the idle one too, which only a test with a timeout under three PTOs could meet (such a test runs its own
+    /// clock). <see cref="QuicLink.Run"/> and <see cref="QuicPaths.Drive"/> wait by it.
+    /// </summary>
+    /// <returns>The next deadline a driver should wait for, or ulong.MaxValue.</returns>
+    public ulong TimerDeadline()
+    {
+        ulong deadline = Deadline();
+        ulong timeout = *(ulong*)(connection + IdleTimeoutAt);
+        if (timeout == 0)
+        {
+            return deadline;
+        }
+
+        ulong end = *(ulong*)(connection + IdleFromAt) + timeout;
+        return deadline >= end ? ulong.MaxValue : deadline;
+    }
+
+    /// <summary>conn.inc's .idle_from (4d): the idle timer's start, microseconds. Kept in step with the layout by the
+    /// connection's size, which QuicConnTests checks.</summary>
+    private const int IdleFromAt = 8320;
+
+    /// <summary>conn.inc's .idle_timeout (4d): the effective max_idle_timeout in microseconds (0: none).</summary>
+    private const int IdleTimeoutAt = 8328;
+
     /// <summary>httpasm_quic_expire.</summary>
     /// <param name="now">Now, microseconds.</param>
     /// <returns>The events it reported.</returns>
@@ -761,6 +793,15 @@ internal sealed unsafe class QuicEndpoint : IDisposable
 
     /// <summary>httpasm_quic_max_datagram (4c): the active path's PLPMTU.</summary>
     public int MaxDatagram => (int)Native.QuicMaxDatagram(connection);
+
+    /// <summary>httpasm_quic_update_keys (4d): our key update (RFC 9001 6.1).</summary>
+    /// <param name="now">Now, microseconds (compared with the earliest time an update may go: 6.5-6).</param>
+    /// <returns>Its answer: 0, or -1 while an update may not go.</returns>
+    public int UpdateKeys(ulong now) => Native.QuicUpdateKeys(connection, now);
+
+    /// <summary>httpasm_quic_ping (4d): a PING owed in the next 1-RTT packet (RFC 9000 10.1.1, 10.1.2).</summary>
+    /// <returns>Its answer: 0, or -1 when not connected.</returns>
+    public int Ping() => Native.QuicPing(connection);
 
     /// <summary>The datagrams of every burst due now: httpasm_quic_send called until it answers nothing (4c: another
     /// path's answers, a DPLPMTUD probe and the active path's data are bursts of their own), each with its path.</summary>
@@ -967,8 +1008,9 @@ internal sealed class QuicLink : IDisposable
 
     /// <summary>
     /// Runs the exchange: each round the client's datagrams cross, then the server's; a round where nothing crossed
-    /// moves the clock to the earliest deadline (within <paramref name="horizon"/>) and runs the timers due. Stops after
-    /// <paramref name="rounds"/>, or when nothing is due and no timer is set.
+    /// moves the clock to the earliest deadline (within <paramref name="horizon"/>) and runs the timers due - the idle
+    /// timeout's end no deadline to wait for (4d: <see cref="QuicEndpoint.TimerDeadline"/>). Stops after
+    /// <paramref name="rounds"/>, or when nothing is due and no timer but the idle timeout is set.
     /// </summary>
     /// <param name="rounds">The most rounds.</param>
     /// <param name="horizon">How far past now a deadline may be to be waited for, microseconds.</param>
@@ -1001,7 +1043,7 @@ internal sealed class QuicLink : IDisposable
                 continue;
             }
 
-            ulong next = Math.Min(Client.Deadline(), Server?.Deadline() ?? ulong.MaxValue);
+            ulong next = Math.Min(Client.TimerDeadline(), Server?.TimerDeadline() ?? ulong.MaxValue);
             if (next == ulong.MaxValue || next > Now + horizon)
             {
                 return;
@@ -1415,9 +1457,12 @@ internal static class QuicWire
     /// <param name="version">The version (its labels).</param>
     /// <param name="suite">The suite.</param>
     /// <param name="secret">The traffic secret.</param>
+    /// <param name="hpSecret">The secret whose header protection key masks it (null: <paramref name="secret"/>'s) - a key
+    /// update's later generations keep the first generation's (RFC 9001 6: it is never updated), so a packet of one is
+    /// sealed with its own secret and masked with the first's (M4 step 4d).</param>
     /// <returns>The protected packet.</returns>
     /// <exception cref="ArgumentException">The payload and number together are under 4 octets: no sample.</exception>
-    public static byte[] Seal(byte[] header, byte[] payload, ulong pn, uint version, int suite, byte[] secret)
+    public static byte[] Seal(byte[] header, byte[] payload, ulong pn, uint version, int suite, byte[] secret, byte[]? hpSecret = null)
     {
         int pnLength = (header[0] & 3) + 1;
         if (pnLength + payload.Length < 4)
@@ -1426,6 +1471,11 @@ internal static class QuicWire
         }
 
         (byte[] key, byte[] iv, byte[] hp) = QuicProtectTests.ModelKeys(version, suite, secret);
+        if (hpSecret is not null)
+        {
+            hp = QuicProtectTests.ModelKeys(version, suite, hpSecret).Hp;
+        }
+
         byte[] nonce = (byte[])iv.Clone();
         for (int i = 0; i < 8; i++)
         {
@@ -1509,11 +1559,13 @@ internal static class QuicWire
     /// <param name="payload">The frames.</param>
     /// <param name="suite">The suite.</param>
     /// <param name="secret">The traffic secret.</param>
-    /// <param name="bits">Bits XORed into the first octet before protection (0x18 the reserved bits).</param>
+    /// <param name="bits">Bits XORed into the first octet before protection (0x18 the reserved bits; 0x04 the Key Phase).</param>
     /// <param name="pnLength">The packet number's octets, 1 to 4.</param>
+    /// <param name="hpSecret">The secret whose header protection key masks it (null: <paramref name="secret"/>'s): a
+    /// later key generation's packet passes the first generation's (<see cref="Seal"/>).</param>
     /// <returns>The protected packet.</returns>
     public static byte[] Short(uint version, byte[] dcid, ulong pn, byte[] payload, int suite, byte[] secret, byte bits = 0,
-        int pnLength = 2)
+        int pnLength = 2, byte[]? hpSecret = null)
     {
         List<byte> h = [(byte)((0x40 | (pnLength - 1)) ^ bits), .. dcid];
         for (int i = pnLength - 1; i >= 0; i--)
@@ -1521,8 +1573,39 @@ internal static class QuicWire
             h.Add((byte)(pn >> (8 * i)));
         }
 
-        return Seal([.. h], payload, pn, version, suite, secret);
+        return Seal([.. h], payload, pn, version, suite, secret, hpSecret);
     }
+
+    /// <summary>The key update's next secret (RFC 9001 6.1): HKDF-Expand-Label(secret, "quic ku" - "quicv2 ku" under
+    /// version 2 -, "", the hash's length), by the tests' own HKDF (M4 step 4d).</summary>
+    /// <param name="version">The version (its label).</param>
+    /// <param name="suite">The suite (its hash).</param>
+    /// <param name="secret">The current generation's secret.</param>
+    /// <returns>The next generation's.</returns>
+    public static byte[] NextSecret(uint version, int suite, byte[] secret) =>
+        QuicProtectTests.ExpandLabel(suite, secret, version == QuicApi.V2 ? "quicv2 ku" : "quic ku", secret.Length);
+
+    /// <summary>A 1-RTT secret's generation <paramref name="generation"/> (0: the secret itself): the next secret taken that
+    /// many times (M4 step 4d).</summary>
+    /// <param name="version">The version.</param>
+    /// <param name="suite">The suite.</param>
+    /// <param name="secret">The first generation's secret (the one TLS made).</param>
+    /// <param name="generation">The generation wanted.</param>
+    /// <returns>Its secret.</returns>
+    public static byte[] Generation(uint version, int suite, byte[] secret, int generation)
+    {
+        byte[] s = secret;
+        for (int g = 0; g < generation; g++)
+        {
+            s = NextSecret(version, suite, s);
+        }
+
+        return s;
+    }
+
+    /// <summary>How many key generations <see cref="Read"/> tries on a 1-RTT packet before calling it unopened: more than
+    /// any test makes (each update needs round trips and three PTOs).</summary>
+    public const int Generations = 8;
 
     /// <summary>
     /// The packet number ranges an ACK frame acknowledges (RFC 9000 19.3.1), highest first: its first range below Largest
@@ -1586,9 +1669,11 @@ internal static class QuicWire
     /// <param name="suite">The suite.</param>
     /// <param name="secret">The traffic secret.</param>
     /// <param name="largest">The largest number seen in its space, -1 for none.</param>
+    /// <param name="hpSecret">The secret whose header protection key unmasks it (null: <paramref name="secret"/>'s): a
+    /// later key generation's packet is masked with the first generation's key (M4 step 4d).</param>
     /// <returns>The first octet, the number and its octets, the payload; or null.</returns>
     public static (byte First, ulong Pn, int PnLength, byte[] Payload)? Open(ReadOnlySpan<byte> packet, int pnOffset, uint version,
-        int suite, byte[] secret, long largest)
+        int suite, byte[] secret, long largest, byte[]? hpSecret = null)
     {
         if (pnOffset + 4 + 16 > packet.Length)
         {
@@ -1596,6 +1681,11 @@ internal static class QuicWire
         }
 
         (byte[] key, byte[] iv, byte[] hp) = QuicProtectTests.ModelKeys(version, suite, secret);
+        if (hpSecret is not null)
+        {
+            hp = QuicProtectTests.ModelKeys(version, suite, hpSecret).Hp;
+        }
+
         byte[] p = packet.ToArray();
         byte[] mask = QuicProtectTests.ModelMask(suite, hp, p.AsSpan(pnOffset + 4, 16).ToArray());
         byte first = (byte)(p[0] ^ (mask[0] & ((p[0] & 0x80) != 0 ? 0x0F : 0x1F)));
@@ -1690,7 +1780,20 @@ internal static class QuicWire
             }
             else if (link?.SealedUnder(fromClient, h.Type) is { } k)
             {
-                opened = Open(datagram.AsSpan(at, h.Length), h.PnOffset, version, k.Suite, k.Secret, seen);
+                // (4d) A 1-RTT packet of any key generation: each tried in turn (the AEAD tells which), the header masked with
+                // the first generation's key throughout (RFC 9001 6) - and the generation that opens it must be the one its
+                // Key Phase bit names (the generation's low bit). A side that sealed under a generation its bit does not name
+                // reads here as a packet that does not open, as at a real peer, which picks the key by that bit (the interop
+                // with OpenSSL 3.5.9 is where a wrong generation shows otherwise); a Handshake packet tries generation 0 alone.
+                for (int g = 0; opened is null && (g == 0 || h.Type == 3) && g < Generations; g++)
+                {
+                    opened = Open(datagram.AsSpan(at, h.Length), h.PnOffset, version, k.Suite,
+                        g == 0 ? k.Secret : Generation(version, k.Suite, k.Secret, g), seen, k.Secret);
+                    if (opened is { } candidate && h.Type == 3 && ((candidate.First >> 2) & 1) != (g & 1))
+                    {
+                        opened = null;
+                    }
+                }
             }
 
             if (opened is not { } o)

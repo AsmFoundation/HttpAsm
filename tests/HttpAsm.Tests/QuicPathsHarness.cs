@@ -111,7 +111,7 @@ internal static unsafe class QuicPaths
     /// The link run as a driver runs it: each round every burst each side has (httpasm_quic_send called until it answers 0 -
     /// another path's answers, a DPLPMTUD probe and the active path's data are bursts of their own) crosses, the client's
     /// first; a round where nothing went moves the clock to the earliest deadline (within <paramref name="horizon"/>) and runs
-    /// the timers due. <see cref="QuicLink.Run"/> sends one burst a round, which holds an active path's data a round behind
+    /// the timers due - the idle timeout's end no deadline to wait for (4d: <see cref="QuicEndpoint.TimerDeadline"/>). <see cref="QuicLink.Run"/> sends one burst a round, which holds an active path's data a round behind
     /// another path's: the amplification limit a test judges is the one a whole call meets.
     /// </summary>
     /// <param name="link">The link.</param>
@@ -148,7 +148,7 @@ internal static unsafe class QuicPaths
                 continue;
             }
 
-            ulong next = Math.Min(link.Client.Deadline(), link.Server?.Deadline() ?? ulong.MaxValue);
+            ulong next = Math.Min(link.Client.TimerDeadline(), link.Server?.TimerDeadline() ?? ulong.MaxValue);
             if (next == ulong.MaxValue || next > link.Now + horizon)
             {
                 return;

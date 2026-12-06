@@ -165,6 +165,59 @@ public sealed unsafe class QuicConnRulesTests
         }
     }
 
+    /// <summary>
+    /// A 1-RTT packet's reserved bits, unprotected, must be 0 (RFC 9000 17.3.1): every short header packet either side
+    /// sent through the handshake and after carried them 0 (17.3.1-4.8.1#1, read back from the wire); a client's packet
+    /// forged under its real 1-RTT key with them set opens and closes the server with PROTOCOL_VIOLATION
+    /// (17.3.1-4.8.1#2).
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9000-17.3.1-4.8.1#1", "RFC9000-17.3.1-4.8.1#2")]
+    public void ClosesOnReservedBitsInAShortHeader()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using QuicSide server = QuicPaths.Side(world, true);
+        using QuicSide client = QuicPaths.Side(world, false);
+        using QuicLink link = QuicPaths.Connected(client, server);
+        List<(bool FromClient, QuicPath Path, int Datagram, QuicWire.Packet Packet)> sent =
+            [.. QuicPaths.Packets(link).Where(p => p.Packet.Header.Type == 3)];
+        Assert.Contains(sent, p => p.FromClient);
+        Assert.Contains(sent, p => !p.FromClient);
+        Assert.All(sent, p => Assert.Equal(0, p.Packet.First & 0x18));
+        (byte[] secret, int suite) = link.SealedUnder(true, 3)!.Value;
+        QuicEndpoint s = link.Server!;
+        s.Receive(QuicWire.Short(QuicApi.V1, s.Scid, 400, Padded(0x01), suite, secret, bits: 0x18), link.Now);
+        QuicSeen closed = Assert.Single(s.Events, v => v.Kind == QuicApi.EventClosed);
+        Assert.Equal(ProtocolViolation, closed.A);
+    }
+
+    /// <summary>
+    /// A 1-RTT packet with the QUIC bit at 0 is taken only by a side that advertised grease_quic_bit (RFC 9287 3; RFC 9000
+    /// 17.3.1-4.4.1: otherwise it is no valid packet of this version, and is discarded): a client's packet forged with the
+    /// bit cleared, carrying a STREAM frame, delivers its octets to a server that advertised it and nothing to one that did
+    /// not - which stays connected, the packet dropped unread.
+    /// </summary>
+    /// <param name="advertised">The server advertised grease_quic_bit.</param>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    [Requirement("RFC9000-17.3.1-4.4.1")]
+    public void TakesAClearedQuicBitInAShortHeaderOnlyWhenItAdvertisedIt(bool advertised)
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using QuicSide server = QuicPaths.Side(world, true, flags: advertised ? QuicApi.CfGreaseBit : 0);
+        using QuicSide client = QuicPaths.Side(world, false);
+        using QuicLink link = QuicPaths.Connected(client, server);
+        (byte[] secret, int suite) = link.SealedUnder(true, 3)!.Value;
+        QuicEndpoint s = link.Server!;
+        s.Receive(QuicWire.Short(QuicApi.V1, s.Scid, 400, Padded(0x0b, 0x00, 0x03, (byte)'b', (byte)'i', (byte)'t'), suite,
+            secret, bits: 0x40), link.Now);
+        Assert.Equal(advertised ? "bit"u8.ToArray() : Array.Empty<byte>(), s.Delivered(0).Data);
+        Assert.Equal(QuicApi.StateConnected, s.State);
+    }
+
     /// <summary>A server's Initial carries no token (RFC 9000 17.2.2: a client MUST discard one that does, or close):
     /// the client discards it - a CONNECTION_CLOSE inside changes nothing.</summary>
     [Fact]
@@ -796,7 +849,7 @@ public sealed unsafe class QuicConnRulesTests
         Assert.True(link.Client.State == QuicApi.StateConnected, link.Describe());
         (byte[] secret, int suite) = link.SealedUnder(false, 3)!.Value;
         ulong now = link.Now;
-        Assert.Equal(ulong.MaxValue, link.Client.Deadline());
+        Assert.Equal(ulong.MaxValue, link.Client.TimerDeadline());      // (4d: no timer but the idle timeout's)
         // the server's 1-RTT numbers go on from its last (0, the HANDSHAKE_DONE packet's): a gap would be acknowledged at
         // once (13.2.1-7)
         link.Client.Receive(QuicWire.Short(QuicApi.V1, link.Client.Scid, 1, Padded(0x01), suite, secret), now);
@@ -804,7 +857,7 @@ public sealed unsafe class QuicConnRulesTests
         Assert.Equal(now + 25_000, link.Client.Deadline());
         link.Client.Receive(QuicWire.Short(QuicApi.V1, link.Client.Scid, 2, Padded(0x01), suite, secret), now + 1000);
         Assert.Single(link.Client.Send(now + 1000));
-        Assert.Equal(ulong.MaxValue, link.Client.Deadline());
+        Assert.Equal(ulong.MaxValue, link.Client.TimerDeadline());
         link.Client.Receive(QuicWire.Short(QuicApi.V1, link.Client.Scid, 3, Padded(0x01), suite, secret), now + 2000);
         Assert.Empty(link.Client.Send(now + 2000));
         link.Client.Expire(now + 2000 + 25_000);

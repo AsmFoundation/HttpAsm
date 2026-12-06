@@ -178,8 +178,10 @@ public sealed unsafe class QuicPathEdgeTests
     }
 
     /// <summary>A closing server makes no path for a new address (RFC 9000 10.2: only the CONNECTION_CLOSE goes, on the
-    /// path it has).</summary>
+    /// path it has) - what comes from that unvalidated address is discarded, one of the two ways 10.2.1-7 allows (the
+    /// other, the limit on a known unvalidated address: QuicCloseTests).</summary>
     [Fact]
+    [Requirement("RFC9000-10.2.1-7")]
     public void TakesNoNewPathWhileClosing()
     {
         Platform.RequireLinuxX64();

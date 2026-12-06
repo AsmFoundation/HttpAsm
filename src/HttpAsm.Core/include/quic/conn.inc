@@ -50,6 +50,12 @@ QF_HELLO_TAKEN      equ 0x00020000  ; a server: the first ClientHello given to T
 QF_OLD_INITIAL      equ 0x00040000  ; a server: KS_INITIAL_OLD_RX in use (original-version Initials)
 QF_SWITCHED         equ 0x00080000  ; the version changed by compatible negotiation
 QF_NO_MIGRATION     equ 0x00100000  ; (4c) the peer sent disable_active_migration (RFC 9000 9-3)
+QF_ELICITED         equ 0x00200000  ; (4d) an ack-eliciting packet went since the last packet taken:
+                                    ; the next one does not restart the idle timer (RFC 9000 10.1-2)
+QF_PING_OWED        equ 0x00400000  ; (4d) httpasm_quic_ping asked: a PING in the next 1-RTT packet
+QF_CLOSED_OWED      equ 0x00800000  ; (4d) a failure in a call with no events array (httpasm_quic_send:
+                                    ; AES-GCM's limit with no update possible) owes the CLOSED event to
+                                    ; the next call's report pass (httpasm_quic_deadline answers 0 till then)
 
 ; Packet number spaces (.spaces[]): Initial, Handshake, Application (0-RTT and 1-RTT share it).
 QS_INITIAL          equ 0
@@ -618,7 +624,69 @@ struc ha_quic_conn
     .pad4c:             resb 7
     .rx_size:           resq 1      ; the datagram being taken: its octets (a new path's first count)
     .rx_addr:           resq 1      ; and the caller's path it came on (a new slot copies it)
+    ; ---- 4d: the key update (RFC 9001 6, quic/quic_rekey.asm) and the idle timeout (RFC 9000 10.1) ----
+    .secret_rx:         resb 48     ; the current read generation's 1-RTT secret (the suite hash's
+                                    ; octets, 32 or 48), kept as TLS handed it over - TLS discards its
+                                    ; own with the handshake, and every next generation derives from
+                                    ; it (RFC 9001 6.1). Secret: wiped with the connection
+    .secret_tx:         resb 48     ; the current write generation's
+    .next_secret_rx:    resb 48     ; KS_NEXT_RX's secret, made with it, ahead of any need (9.5-3)
+    .next_secret_tx:    resb 48     ; KS_NEXT_TX's
+    .rx_first_pn:       resq 1      ; the number of the packet that opened the current read generation
+                                    ; (0 for the first): a packet of the other phase below it is the
+                                    ; previous generation's, at or above it the next one's (RFC 9001
+                                    ; 6.5) - the peer's numbers only grow, so every packet it sent
+                                    ; under an older generation lies below it
+    .tx_first_pn:       resq 1      ; the first 1-RTT number sent under the current write generation:
+                                    ; an acknowledgment of it or later lets our next update go
+                                    ; (6.1-5#2); one that an ACK the previous read generation opened
+                                    ; names went under newer keys than that ACK (6.2-4)
+    .ack_sent_next:     resq 1      ; one past the largest 1-RTT number an ACK frame of ours named (0:
+                                    ; none): a peer's update before any named the packet that began its
+                                    ; current generation is one of the consecutive kind (6.2-3)
+    .previous_until:    resq 1      ; when KS_PREVIOUS_RX is wiped: three PTOs after the update that
+                                    ; made it the previous (6.5-7) - meaningful under KU_PREVIOUS
+    .update_at:         resq 1      ; the earliest time our next update may go: three PTOs after the
+                                    ; acknowledgment that confirmed the last one (6.5-6)
+    .idle_from:         resq 1      ; the idle timer's start (RFC 9000 10.1-2: the last packet taken,
+                                    ; or the first ack-eliciting packet sent after it)
+    .idle_timeout:      resq 1      ; the effective max_idle_timeout in microseconds: the smaller of
+                                    ; ours and the peer's that are non-zero (0: none) - raised to three
+                                    ; PTOs where it is used (10.1-4)
+    .forged_total:      resq 1      ; packets that failed to open, every key of the connection
+                                    ; together (RFC 9001 6.6-6: the integrity limit counts them all)
+    .rx_phase:          resb 1      ; the current read generation's key phase (0 or 1)
+    .tx_phase:          resb 1      ; the current write generation's
+    .ku_flags:          resb 1      ; KU_*
+    .rx_key:            resb 1      ; the packet being taken: the read key that opened it (RK_*)
+    .pad4d:             resb 4
 endstruc
 HA_PATH_NEWS        equ 0x80000000  ; .path_news: MIGRATED waits to be told
+
+; (4d) .ku_flags:
+KU_PREVIOUS         equ 0x01        ; KS_PREVIOUS_RX holds the generation before (until .previous_until)
+KU_TX_ACKED         equ 0x02        ; a packet sent under the current write generation was acknowledged:
+                                    ; our next update may go (RFC 9001 6.1-5#2) - set from the start for the
+                                    ; first generation, as 6.1-5#2 binds subsequent updates alone
+KU_RX_UPDATED       equ 0x04        ; the current read generation came by an update (generation 1 on): a
+                                    ; peer's update before we acknowledged the packet that began it is one of
+                                    ; the consecutive kind (6.2-3) - the first update follows none
+; (4d) .rx_key: which read key opened the packet being taken - an ACK in one the previous generation
+; opened may not acknowledge what the current one protected (RFC 9001 6.2-4).
+RK_CURRENT          equ 0
+RK_PREVIOUS         equ 1
+RK_NEXT             equ 2           ; the next generation's: the peer's update (promoted as it opened)
+; (4d) AES-GCM's confidentiality limit (RFC 9001 6.6: 2^23 packets under one key), and the packets short
+; of it kept for a CONNECTION_CLOSE alone: quic_send.asm seals nothing else past the reserve's start, so
+; that a connection no update can save still has the packets its AEAD_LIMIT_REACHED close needs
+; (quic_rekey.asm's KU_CLOSE) however many packets one httpasm_quic_send call seals before the next call
+; judges the limit.
+HA_QUIC_GCM_LIMIT       equ 1 << 23
+HA_QUIC_CLOSE_RESERVE   equ 64
+RK_STALE            equ 3           ; the next generation's too, tried for a packet of the old phase numbered
+                                    ; below the current generation's first once the previous generation is
+                                    ; gone: one open as in every other case (RFC 9001 6.3-1, 9.5-1); a peer
+                                    ; that keeps 6.4-2#1 never makes it open, so one that does is
+                                    ; KEY_UPDATE_ERROR (quic_recv.asm)
 
 %endif

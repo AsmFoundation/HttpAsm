@@ -24,12 +24,15 @@ public sealed unsafe class QuicPmtuTests
     /// <param name="client">The client's (null: one of <paramref name="mtu"/>).</param>
     /// <param name="at">The client's first path (null: IPv4).</param>
     /// <param name="delay">The network's one-way delay, microseconds (0: the link's 10 ms).</param>
+    /// <param name="idle">The sides this makes announce the harness's idle timeout (30 s); false: none - for a test that
+    /// waits out DPLPMTUD's 600-second raise timer, or leaves the link quiet for longer than 30 seconds (M4 step 4d: the
+    /// idle timeout would end the connection first).</param>
     /// <returns>The link, run until quiet, and the configurations to dispose after it.</returns>
     private static (QuicLink Link, QuicSide Client, QuicSide Server) Linked(QuicWorld world, uint mtu, int pathMtu = 0,
-        QuicSide? server = null, QuicSide? client = null, QuicPath? at = null, ulong delay = 0)
+        QuicSide? server = null, QuicSide? client = null, QuicPath? at = null, ulong delay = 0, bool idle = true)
     {
-        QuicSide s = server ?? QuicPaths.Side(world, true, mtu: mtu);
-        QuicSide c = client ?? QuicPaths.Side(world, false, mtu: mtu);
+        QuicSide s = server ?? QuicPaths.Side(world, true, mtu: mtu, more: idle ? null : NoIdle);
+        QuicSide c = client ?? QuicPaths.Side(world, false, mtu: mtu, more: idle ? null : NoIdle);
         var link = new QuicLink(c, s, at: at) { PathMtu = pathMtu };
         if (delay != 0)
         {
@@ -39,6 +42,15 @@ public sealed unsafe class QuicPmtuTests
         link.Run();
         Assert.True(link.Client.State == QuicApi.StateConnected && link.Server?.State == QuicApi.StateConnected, link.Describe());
         return (link, c, s);
+    }
+
+    /// <summary>A configuration that announces no max_idle_timeout (M4 step 4d: RFC 9000 10.1 - neither side then times
+    /// out): what <see cref="Linked"/> makes for its tests that leave a link quiet past the harness's 30 seconds.</summary>
+    /// <param name="c">The configuration.</param>
+    private static void NoIdle(QuicConfig* c)
+    {
+        c->Params.MaxIdleTimeout = 0;
+        c->Params.Present &= ~(1UL << 0x01);
     }
 
     /// <summary>A configuration that takes DATAGRAM frames (RFC 9221) of any size, of a link MTU.</summary>
@@ -237,7 +249,8 @@ public sealed unsafe class QuicPmtuTests
     /// <summary>
     /// A range of exactly a step (20 octets) is still probed - under a step ends a search: a link MTU of 1,270 (MAX_PLPMTU
     /// 1,242) on a path of 1,200 loses 1,242, then 1,221 (20 octets left above 1,200), then 1,211 - three in a row, the
-    /// search's end - and the PMTU_RAISE_TIMER, 600 s on, is the connection's one timer once the link is quiet.
+    /// search's end - and the PMTU_RAISE_TIMER, 600 s on, is the connection's one timer once the link is quiet (its sides
+    /// announce no idle timeout, which would be another).
     /// </summary>
     [Fact]
     [Requirement("RFC8899-5.1.1-2.2.1#1")]
@@ -245,7 +258,7 @@ public sealed unsafe class QuicPmtuTests
     {
         Platform.RequireLinuxX64();
         using var world = new QuicWorld();
-        (QuicLink link, QuicSide client, QuicSide server) = Linked(world, 1270, pathMtu: 1200);
+        (QuicLink link, QuicSide client, QuicSide server) = Linked(world, 1270, pathMtu: 1200, idle: false);
         using (client)
         using (server)
         using (link)
@@ -289,8 +302,9 @@ public sealed unsafe class QuicPmtuTests
 
     /// <summary>
     /// An idle connection probes nothing (RFC 8899 4.3-6#1, 5.1.1-2.4.2): after the first probe is lost and its timer runs
-    /// out, no data has gone since, so the search waits with no timer of its own (the deadline is none, and a send call sends
-    /// nothing); data resuming lets the next probe go (4.3-6#2) - in the same call, after the data, a datagram of its own.
+    /// out, no data has gone since, so the search waits with no timer of its own (no deadline but the idle timeout's, and a
+    /// send call sends nothing); data resuming lets the next probe go (4.3-6#2) - in the same call, after the data, a
+    /// datagram of its own.
     /// </summary>
     [Fact]
     [Requirement("RFC8899-4.3-6#1", "RFC8899-4.3-6#2", "RFC8899-5.1.1-2.4.2", "RFC8899-5.1.1-2.6.2")]
@@ -306,7 +320,7 @@ public sealed unsafe class QuicPmtuTests
             QuicEndpoint c = link.Client;
             Assert.Equal([1472], Probes(link, true).Select(p => p.Size));
             Assert.Equal(Searching, Pmtu(c).State);
-            Assert.Equal(ulong.MaxValue, c.Deadline());
+            Assert.Equal(ulong.MaxValue, c.TimerDeadline());            // (4d: the idle timeout's is no search's)
             c.Expire(link.Now + 5_000_000);                             // nothing due, nothing in flight: nothing moves
             Assert.Equal(Searching, Pmtu(c).State);
             Assert.Empty(c.SendAll(link.Now + 5_000_000));
@@ -331,7 +345,7 @@ public sealed unsafe class QuicPmtuTests
     {
         Platform.RequireLinuxX64();
         using var world = new QuicWorld();
-        (QuicLink link, QuicSide client, QuicSide server) = Linked(world, 1500, pathMtu: 1350);
+        (QuicLink link, QuicSide client, QuicSide server) = Linked(world, 1500, pathMtu: 1350, idle: false);
         using (client)
         using (server)
         using (link)
@@ -480,7 +494,7 @@ public sealed unsafe class QuicPmtuTests
     /// A search that ended on a path stays ended there: the client found 1,336 on its path (a raise timer 600 s on), moved
     /// to a new one whose validation never answered (its datagrams lost), and went back (MIGRATED, EF_REVERTED) - the path
     /// back keeps its PLPMTU and its ended search, so 30 s later, data flowing, no probe goes (the next search is the raise
-    /// timer's).
+    /// timer's). (Its sides announce no idle timeout: 30 quiet seconds would end the connection first.)
     /// </summary>
     [Fact]
     [Requirement("RFC8899-3-5.6")]
@@ -488,7 +502,7 @@ public sealed unsafe class QuicPmtuTests
     {
         Platform.RequireLinuxX64();
         using var world = new QuicWorld();
-        (QuicLink link, QuicSide client, QuicSide server) = Linked(world, 1500, pathMtu: 1350);
+        (QuicLink link, QuicSide client, QuicSide server) = Linked(world, 1500, pathMtu: 1350, idle: false);
         using (client)
         using (server)
         using (link)
@@ -908,11 +922,12 @@ public sealed unsafe class QuicPmtuTests
         }
     }
 
-    /// <summary>A key at AES-GCM's limit (RFC 9001 6.6: 2^23 packets) seals no probe either: the probe due waits (until
-    /// 4d's key update replaces the key).</summary>
+    /// <summary>A key at AES-GCM's limit (RFC 9001 6.6: 2^23 packets) holds no probe back (M4 step 4d): before anything
+    /// is sealed the connection updates its keys (6.6-4#3) - the key slot holds the next generation, which seals the probe
+    /// due as its first packet - so nothing more goes under the key that reached the limit (6.6-4#2).</summary>
     [Fact]
-    [Requirement("RFC9001-6.6-4#1")]
-    public void ProbesNothingPastTheAesGcmLimit()
+    [Requirement("RFC9001-6.6-4#1", "RFC9001-6.6-4#2", "RFC9001-6.6-4#3")]
+    public void ProbesPastTheAesGcmLimitUnderTheNextKey()
     {
         Platform.RequireLinuxX64();
         using var world = new QuicWorld();
@@ -927,7 +942,10 @@ public sealed unsafe class QuicPmtuTests
             QuicKey* key = *(QuicKey**)(c.Connection + 4720 + (3 * 8));
             Assert.Equal(0x1301u, key->Suite);                          // the layout's guard: AES-128-GCM
             key->Sealed = 1UL << 23;
-            Assert.Empty(c.SendAll(link.Now));
+            List<(byte[] Datagram, QuicPath Path)> sent = c.SendAll(link.Now);
+            Assert.Equal([1336], sent.Select(x => x.Datagram.Length));  // the probe alone
+            Assert.Equal(1UL, key->Sealed);                             // the next generation's first packet
+            Assert.Equal(1, QuicKeys.WritePhase(c));
         }
     }
 }

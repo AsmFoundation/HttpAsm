@@ -63,7 +63,10 @@
  * QUIC's packet protection (quic(), M4 step 2: keys and their next generation from a secret
  * traffic secret, header protection masks, packets sealed with secret payloads, unprotected and
  * opened, a forged one refused, stateless reset tokens and address tokens under secret keys; M4 step
- * 4c's worker steering: a stateless Retry's new ID drawn under the secret multiplier's inverse);
+ * 4c's worker steering: a stateless Retry's new ID drawn under the secret multiplier's inverse; M4 step
+ * 4d's key update chained as a connection chains it - generation 2 made from the next secret the
+ * first update wrote, a packet sealed and opened under it - the connection's own key update code
+ * (quic/quic_rekey.asm) touching its secrets only to copy them and to hand them to this update);
  * and TLS 1.3's QUIC mode (ct_quic_tls, M4 step 3: both engines through httpasm_tls13_quic_*, every
  * draw and the server's key secret - a full handshake with its tickets, a 0-RTT resumption
  * accepted, a HelloRetryRequest, a level discarded, a forged Finished - each level's secrets
@@ -3771,8 +3774,8 @@ static void quic(const char *tier)
 {
     static const int suites[] = { HTTPASM_TLS_AES_128_GCM_SHA256, HTTPASM_TLS_AES_256_GCM_SHA384,
                                   HTTPASM_TLS_CHACHA20_POLY1305_SHA256 };
-    static httpasm_quic_key key, next;
-    static uint8_t traffic[48], next_secret[48], samples[16 * 20], masks[5 * 20], payload[100], packet[160];
+    static httpasm_quic_key key, next, third;
+    static uint8_t traffic[48], next_secret[48], third_secret[48], samples[16 * 20], masks[5 * 20], payload[100], packet[160];
     for (size_t s = 0; s < 3; s++) {
         for (unsigned v = 0; v < 2; v++) {
             uint32_t version = v ? HTTPASM_QUIC_V2 : HTTPASM_QUIC_V1;
@@ -3781,6 +3784,9 @@ static void quic(const char *tier)
             secret(traffic, n);
             expect(httpasm_quic_key_init(&key, version, suites[s], traffic) == 0, "quic_key_init", tier);
             expect(httpasm_quic_key_update(&key, traffic, next_secret, &next) == 0, "quic_key_update", tier);
+            /* (4d) the generation after, from the next secret the update above wrote (ha_quic_ku_next's chain) */
+            expect(httpasm_quic_key_update(&next, next_secret, third_secret, &third) == 0, "quic_key_update (generation 2)",
+                   tier);
             fill(samples, sizeof samples, 910 + (unsigned)s);
             /* bursts whose counts reach every path of every version: AES-NI's partial and whole
              * passes of eight; ChaCha20's horizontal pair alone (1, 2), vertical steps of four or
@@ -3818,9 +3824,32 @@ static void quic(const char *tier)
                 public(&pn, sizeof pn);
                 expect(pn == full, "quic_unprotect (the packet number)", tier);
             }
+            /* (4d) a packet under generation 2: sealed with a secret payload, unprotected and opened */
+            {
+                size_t header = 9 + 4, total = header + sizeof payload + 16;
+                memset(packet, 0, sizeof packet);
+                packet[0] = 0x40 | 3;
+                for (size_t k = 0; k < 4; k++)
+                    packet[9 + k] = (uint8_t)(2000u >> (8 * (3 - k)));
+                fill(payload, sizeof payload, 925);
+                secret(payload, sizeof payload);
+                memcpy(packet + header, payload, sizeof payload);
+                expect(httpasm_quic_seal(&third, packet, header, sizeof payload, 2000) == (int64_t)total, "quic_seal (generation 2)",
+                       tier);
+                public(packet, sizeof packet);
+                uint64_t pn = 0;
+                int64_t hl = httpasm_quic_unprotect(&third, packet, total, 9, 1999, &pn);
+                expect(hl == (int64_t)header, "quic_unprotect (generation 2)", tier);
+                expect(httpasm_quic_open(&third, packet, (size_t)hl, total, pn) == (int64_t)sizeof payload, "quic_open (generation 2)",
+                       tier);
+                public(packet, sizeof packet);
+                public(&pn, sizeof pn);
+            }
             public(&key, sizeof key);
             public(&next, sizeof next);
+            public(&third, sizeof third);
             public(next_secret, sizeof next_secret);
+            public(third_secret, sizeof third_secret);
         }
     }
     static uint8_t reset_key[32], cid[8] = { 1, 2, 3, 4, 5, 6, 7, 8 }, token[16], other[16];

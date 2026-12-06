@@ -566,6 +566,21 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_quic_max_datagram")]
     internal static partial nuint QuicMaxDatagram(byte* connection);
 
+    /// <summary>int httpasm_quic_update_keys(c, now) (4d): our key update (RFC 9001 6) - refused (-1) until the handshake
+    /// is confirmed, a packet of the current generation was acknowledged and three PTOs passed since, and while the
+    /// previous generation is still read.</summary>
+    /// <param name="connection">The connection.</param>
+    /// <param name="now">Now, microseconds: compared with the earliest time the update may go.</param>
+    /// <returns>0, or -1.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_quic_update_keys")]
+    internal static partial int QuicUpdateKeys(byte* connection, ulong now);
+
+    /// <summary>int httpasm_quic_ping(c) (4d): a PING owed in the next 1-RTT packet (RFC 9000 10.1.1, 10.1.2).</summary>
+    /// <param name="connection">The connection.</param>
+    /// <returns>0, or -1 when not connected.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_quic_ping")]
+    internal static partial int QuicPing(byte* connection);
+
     /// <summary>void httpasm_quic_wipe(c): its secrets wiped, the connection left closed.</summary>
     /// <param name="connection">The connection.</param>
     [LibraryImport(Library, EntryPoint = "httpasm_quic_wipe")]

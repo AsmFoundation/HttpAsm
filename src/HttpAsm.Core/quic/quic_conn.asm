@@ -60,6 +60,9 @@ extern ha_quic_paths_key
 extern ha_quic_paths_expire
 extern ha_quic_paths_deadline
 extern ha_quic_pmtu_start
+extern ha_quic_pto
+extern ha_quic_ku_deadline
+extern ha_quic_ku_expire
 
 QT_FRAME            equ 128         ; ha_quic_token_in's frame: the address (20) at 0, the token (83) at 32
 QS_SESSION_MAGIC    equ 0x314E5351  ; "QSN1" as a little-endian dword: a QUIC session's trailer
@@ -716,6 +719,13 @@ ha_quic_setup:
     ; (4c) The path it starts on, slot 0 and active (nothing drawn: the IDs come next).
     mov     rsi, r15
     call    ha_quic_paths_setup
+    ; (4d) The idle timer from the start: our max_idle_timeout alone until the peer's parameters
+    ; come (RFC 9000 10.1) - a handshake that stalls ends the same way.
+    mov     rax, [r12 + httpasm_quic_config.params + httpasm_quic_params.max_idle_timeout]
+    call    ha_quic_idle_us
+    mov     [rbx + ha_quic_conn.idle_timeout], rax
+    mov     rax, [rbx + ha_quic_conn.now]
+    mov     [rbx + ha_quic_conn.idle_from], rax
     mov     dword [rbx + ha_quic_conn.state], QC_HANDSHAKE
     xor     eax, eax
 .done:
@@ -1635,8 +1645,10 @@ ha_quic_event:
 
 ; -----------------------------------------------------------------------------
 ; ha_quic_fail - the connection closed by an error we found (RFC 9000 10.2, 11): CLOSING, our
-; CONNECTION_CLOSE owed with the error and frame type, the CLOSED event given. Only the first
-; failure counts (a connection closing or closed keeps its first error).
+; CONNECTION_CLOSE owed with the error and frame type, the CLOSED event given - or, (4d) in a call
+; with no events array (httpasm_quic_send, which clears it: an AES-GCM limit's close), owed to the
+; next call's report pass (QF_CLOSED_OWED; ha_quic_closed_told). Only the first failure counts (a
+; connection closing or closed keeps its first error).
 ;   In: rbx the connection, esi the error code (a transport error, or CRYPTO_ERROR + an alert), edx
 ;   the frame type that caused it (0: none). Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
@@ -1652,6 +1664,11 @@ ha_quic_fail:
     mov     qword [rbx + ha_quic_conn.reason_length], 0 ; (our failures give no reason)
     or      dword [rbx + ha_quic_conn.flags], QF_CLOSE_OWED
     call    ha_quic_close_deadline
+    cmp     qword [rbx + ha_quic_conn.event_capacity], 0
+    jne     .tell
+    or      dword [rbx + ha_quic_conn.flags], QF_CLOSED_OWED
+    jmp     .done
+.tell:
     mov     rcx, [rbx + ha_quic_conn.error]
     mov     r8, [rbx + ha_quic_conn.error_frame]
     mov     esi, HTTPASM_QUIC_EVENT_CLOSED
@@ -1661,6 +1678,37 @@ ha_quic_fail:
     call    ha_quic_event
     add     rsp, 8
 .done:
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_quic_closed_told - (4d) the CLOSED event a failure in httpasm_quic_send owes (ha_quic_fail had no
+; array to give it in), given now by the report pass: the connection's error and frame type, no flags
+; or reason (our failures give none), the debt cleared - unless the array has no room left (a CLOSED
+; fits the reserve of every array of HTTPASM_QUIC_EVENTS_MIN, so only a smaller one), when it stays
+; owed.
+;   In: rbx the connection (the call's array set). Out: CF set when it stays owed. Clobbers the
+;   caller-saved registers.
+; -----------------------------------------------------------------------------
+global ha_quic_closed_told:function hidden (ha_quic_closed_told.end - ha_quic_closed_told)
+align 16
+ha_quic_closed_told:
+    mov     rax, [rbx + ha_quic_conn.event_count]
+    cmp     rax, [rbx + ha_quic_conn.event_capacity]
+    jae     .full
+    and     dword [rbx + ha_quic_conn.flags], ~QF_CLOSED_OWED
+    mov     rcx, [rbx + ha_quic_conn.error]
+    mov     r8, [rbx + ha_quic_conn.error_frame]
+    mov     esi, HTTPASM_QUIC_EVENT_CLOSED
+    xor     edx, edx
+    xor     r9d, r9d
+    push    0                               ; length (the seventh)
+    call    ha_quic_event
+    add     rsp, 8
+    clc
+    ret
+.full:
+    stc
     ret
 .end:
 
@@ -2160,6 +2208,20 @@ ha_quic_peer_params:
     jz      .grease_done
     or      dword [rbx + ha_quic_conn.flags], QF_GREASE
 .grease_done:
+    ; (4d) The idle timeout both announced: the smaller of the non-zero ones (RFC 9000 10.1) - ours
+    ; stays when the peer's is 0, the peer's is taken when ours is.
+    mov     rax, [r12 + httpasm_quic_params.max_idle_timeout]
+    call    ha_quic_idle_us
+    test    rax, rax
+    jz      .idle_done
+    mov     rcx, [rbx + ha_quic_conn.idle_timeout]
+    test    rcx, rcx
+    jz      .idle_peer
+    cmp     rax, rcx
+    jae     .idle_done
+.idle_peer:
+    mov     [rbx + ha_quic_conn.idle_timeout], rax
+.idle_done:
     or      dword [rbx + ha_quic_conn.flags], QF_PEER_PARAMS
     call    ha_quic_peer_limits             ; (4b) what we may send, open and how large a DATAGRAM
     xor     eax, eax
@@ -2283,8 +2345,9 @@ httpasm_quic_set_token:
 ;   The earliest of: an ACK owed in the Application space (its max_ack_delay; one an expire made due
 ;   is none: the next send takes it), (4c) a path's timer -
 ;   a PATH_CHALLENGE to send again, a validation's end, a DPLPMTUD probe's PROBE_TIMER or the
-;   PMTU_RAISE_TIMER -, the closing or draining state's end; 0 (4b) while events wait to be told;
-;   UINT64_MAX for none (or closed).
+;   PMTU_RAISE_TIMER -, (4d) the idle timeout's end and the previous read generation's (the key
+;   update's), the closing or draining state's end; 0 (4b) while events wait to be told; UINT64_MAX
+;   for none (or closed).
 ; -----------------------------------------------------------------------------
 global httpasm_quic_deadline:function (httpasm_quic_deadline.end - httpasm_quic_deadline)
 align 16
@@ -2306,6 +2369,17 @@ httpasm_quic_deadline:
 .ack:
     ; (4c) The paths' timers first: validations and DPLPMTUD (UINT64_MAX for none).
     call    ha_quic_paths_deadline
+    ; (4d) The previous read generation's end, and the idle timeout's (which reads the connection
+    ; through rbx, the caller's: kept around it).
+    call    ha_quic_ku_deadline
+    push    rbx
+    push    rax
+    mov     rbx, rdi
+    call    ha_quic_idle_end
+    pop     rcx
+    cmp     rax, rcx
+    cmova   rax, rcx                        ; the earlier
+    pop     rbx
     mov     rcx, [rdi + ha_quic_conn.spaces + QS_APPLICATION * ha_quic_space_size + ha_quic_space.ack_deadline]
     test    rcx, rcx
     jz      .done
@@ -2323,11 +2397,13 @@ httpasm_quic_deadline:
 ; -----------------------------------------------------------------------------
 ; int64_t httpasm_quic_expire(httpasm_quic_connection *c, uint64_t now,
 ;                             httpasm_quic_event *events, size_t capacity)
-;   The timers due at now: an owed ACK becomes due at once (httpasm_quic_send sends it); (4c) the
-;   paths' timers (ha_quic_paths_expire); a closing or draining state that has run its three PTOs
-;   ends, CLOSED (its event given when a close we made has not told it - a peer's close told it
-;   already); (4b) then the report pass, which tells what an earlier call's array had no room for.
-;   Returns the events written; -1 when closed.
+;   The timers due at now: (4d) the idle timeout's end first - the connection ends silently,
+;   CLOSED told with EF_IDLE (RFC 9000 10.1) -, an owed ACK becomes due at once (httpasm_quic_send
+;   sends it); (4c) the paths' timers (ha_quic_paths_expire); (4d) the previous read generation
+;   wiped after its three PTOs; a closing or draining state that has run its three PTOs ends,
+;   CLOSED (its event given when a close we made has not told it - a peer's close told it already);
+;   (4b) then the report pass, which tells what an earlier call's array had no room for. Returns the
+;   events written; -1 when closed.
 ; -----------------------------------------------------------------------------
 global httpasm_quic_expire:function (httpasm_quic_expire.end - httpasm_quic_expire)
 align 16
@@ -2350,6 +2426,15 @@ httpasm_quic_expire:
     and     dword [rbx + ha_quic_conn.flags], ~QF_CLOSE_OWED
     jmp     .count
 .ack:
+    ; (4d) The idle timeout ran out: the connection ends at once, silently (RFC 9000 10.1).
+    call    ha_quic_idle_end                ; (rsi, the time, kept: it clobbers rcx alone)
+    cmp     [rbx + ha_quic_conn.now], rax
+    jb      .awake
+    call    ha_quic_idle_close
+    jmp     .count
+.awake:
+    ; (4d) The previous read generation's three PTOs (quic_rekey.asm).
+    call    ha_quic_ku_expire               ; (rsi kept: it clobbers rax, rcx, rdi)
     lea     rcx, [rbx + ha_quic_conn.spaces + QS_APPLICATION * ha_quic_space_size]
     mov     rax, [rcx + ha_quic_space.ack_deadline]
     test    rax, rax
@@ -2373,6 +2458,87 @@ httpasm_quic_expire:
     mov     rax, [rbx + ha_quic_conn.event_count]
 .done:
     pop     rbx
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_quic_idle_us - a max_idle_timeout (milliseconds) in microseconds, held at 2^50 ms: a transport
+; parameter may say up to 2^62 - 1, and the product must not wrap (2^50 ms is 35,000 years - no
+; timeout in practice, so nothing is lost by the cap).
+;   In: rax the milliseconds. Out: rax the microseconds. Clobbers rcx.
+; -----------------------------------------------------------------------------
+align 16
+ha_quic_idle_us:
+    mov     rcx, 1 << 50
+    cmp     rax, rcx
+    cmova   rax, rcx
+    imul    rax, rax, 1000
+    ret
+
+; -----------------------------------------------------------------------------
+; ha_quic_idle_end - when the idle timeout ends the connection (RFC 9000 10.1): the timer's start (the
+; last packet taken, or the first ack-eliciting packet sent after it: 10.1-2) plus the effective
+; timeout - the smaller of ours and the peer's non-zero max_idle_timeout - raised to three PTOs as
+; they stand now (10.1-4: a timeout shorter than that would end connections a loss recovery could
+; still save; the PTO moves, so it is taken here rather than once); UINT64_MAX with no timeout.
+;   In: rbx the connection. Out: rax the time. Clobbers rcx.
+; -----------------------------------------------------------------------------
+global ha_quic_idle_end:function hidden (ha_quic_idle_end.end - ha_quic_idle_end)
+align 16
+ha_quic_idle_end:
+    mov     rax, [rbx + ha_quic_conn.idle_timeout]
+    test    rax, rax
+    jz      .none
+    push    rax
+    call    ha_quic_pto                     ; (clobbers rcx alone)
+    lea     rcx, [rax + rax * 2]
+    pop     rax
+    cmp     rax, rcx
+    cmovb   rax, rcx                        ; three PTOs at least (10.1-4)
+    add     rax, [rbx + ha_quic_conn.idle_from]
+    ret
+.none:
+    mov     rax, -1
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_quic_idle_close - the idle timeout's end (RFC 9000 10.1: "silently closed and its state
+; discarded"): CLOSED at once - no CONNECTION_CLOSE, no closing or draining period - and the CLOSED
+; event, EF_IDLE, error 0 and frame type 0. The connection's memory is the caller's to wipe then.
+;   In: rbx the connection. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+ha_quic_idle_close:
+    mov     dword [rbx + ha_quic_conn.state], QC_CLOSED
+    ; (The flags cleared next leave no debt standing on a closed connection; no caller could see one -
+    ; every call refuses a closed connection before it reads a flag: an equivalent mutant.)
+    and     dword [rbx + ha_quic_conn.flags], ~(QF_CLOSE_OWED | QF_PING_OWED)
+    mov     esi, HTTPASM_QUIC_EVENT_CLOSED
+    mov     edx, HTTPASM_QUIC_EF_IDLE
+    xor     ecx, ecx                        ; no error
+    xor     r8d, r8d                        ; no frame type
+    xor     r9d, r9d                        ; no reason
+    push    0                               ; its octets (the seventh; rsp 16-aligned at the call)
+    call    ha_quic_event
+    add     rsp, 8
+    ret
+
+; -----------------------------------------------------------------------------
+; int httpasm_quic_ping(httpasm_quic_connection *c)
+;   A PING owed in the next 1-RTT packet (httpasm.h; RFC 9000 10.1.1, 10.1.2). Returns 0, or -1 when
+;   not connected (the handshake not complete, closing, or closed).
+; -----------------------------------------------------------------------------
+global httpasm_quic_ping:function (httpasm_quic_ping.end - httpasm_quic_ping)
+align 16
+httpasm_quic_ping:
+    cmp     dword [rdi + ha_quic_conn.state], QC_CONNECTED
+    jne     .refused
+    or      dword [rdi + ha_quic_conn.flags], QF_PING_OWED
+    xor     eax, eax
+    ret
+.refused:
+    mov     eax, -1
     ret
 .end:
 

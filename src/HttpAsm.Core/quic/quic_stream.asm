@@ -46,6 +46,7 @@ extern ha_quic_ids_report
 extern ha_quic_ids_pending
 extern ha_quic_paths_report
 extern ha_quic_paths_pending
+extern ha_quic_closed_told
 
 ; The stream's layout is what the index arithmetic shifts by (8: 256 octets a slot), and a chunk's
 ; (5: 32 octets); either changed without the shifts would corrupt every lookup.
@@ -1566,13 +1567,18 @@ ha_quic_datagram_in:
 ; order, its STREAM_RESET, STOP_SENDING and ACKED - every stream fully told leaving the list (and
 ; perhaps its slot); then (4c) the paths' MIGRATED and PATH_VALIDATED (quic_path.asm) and the IDs'
 ; RETIRED_ID and NEW_ID, new IDs issued as they are told (quic_cid.asm). Stops at the first event
-; that finds no room: the rest waits. Nothing once the connection closes (CLOSED told it all).
+; that finds no room: the rest waits. Nothing once the connection closes (CLOSED told it all) - but
+; (4d) a CLOSED that a httpasm_quic_send's failure owes is told first, closing or not.
 ;   In: rbx the connection (the call's array set). Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 global ha_quic_report:function hidden (ha_quic_report.end - ha_quic_report)
 align 16
 ha_quic_report:
     push    r12
+    test    dword [rbx + ha_quic_conn.flags], QF_CLOSED_OWED
+    jz      .open
+    call    ha_quic_closed_told             ; (quic_conn.asm; rsp 16-aligned: one push after the call)
+.open:
     cmp     dword [rbx + ha_quic_conn.state], QC_CLOSING
     jae     .done
     test    dword [rbx + ha_quic_conn.conn_news], CN_STREAMS
@@ -1687,13 +1693,16 @@ ha_quic_report:
 .end:
 
 ; -----------------------------------------------------------------------------
-; ha_quic_pending - whether anything waits to be told (httpasm_quic_deadline answers 0 then).
+; ha_quic_pending - whether anything waits to be told (httpasm_quic_deadline answers 0 then): (4d) a
+; CLOSED a httpasm_quic_send's failure owes, closing or not; else, while open, the news.
 ;   In: rdi the connection. Out: eax 1 or 0. Clobbers nothing else.
 ; -----------------------------------------------------------------------------
 global ha_quic_pending:function hidden (ha_quic_pending.end - ha_quic_pending)
 align 16
 ha_quic_pending:
     xor     eax, eax
+    test    dword [rdi + ha_quic_conn.flags], QF_CLOSED_OWED
+    jnz     .yes
     cmp     dword [rdi + ha_quic_conn.state], QC_CLOSING
     jae     .done
     cmp     dword [rdi + ha_quic_conn.news_head], 0

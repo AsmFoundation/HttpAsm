@@ -536,10 +536,12 @@ public sealed unsafe class QuicConnTests
     /// An application's close after the handshake (RFC 9000 10.2): the client's CONNECTION_CLOSE 0x1d carries the error and
     /// the reason in a 1-RTT packet (10.2.3-1#1: confirmed); the server reports CLOSED with them (PEER, APPLICATION) and
     /// drains, sending nothing (10.2.2-1); the closing client answers what still comes at a falling rate - the 1st, 2nd and
-    /// 4th datagram, not the 3rd (10.2.1-3) - and both end CLOSED at their deadlines, three PTOs on (10.2-5).
+    /// 4th datagram, not the 3rd (10.2.1-3) - and both end CLOSED at their deadlines, three PTOs on (10.2-5), their state
+    /// over: every call refuses (10.2-7#1).
     /// </summary>
     [Fact]
-    [Requirement("RFC9000-10.2.3-1#1", "RFC9000-10.2.2-1", "RFC9000-10.2-5", "RFC9000-10.2.1-3", "RFC9000-10.2.2-2#2")]
+    [Requirement("RFC9000-10.2.3-1#1", "RFC9000-10.2.2-1", "RFC9000-10.2-5", "RFC9000-10.2.1-3", "RFC9000-10.2.2-2#2",
+        "RFC9000-10.2-7#1")]
     public void ClosesWithAnApplicationError()
     {
         Platform.RequireLinuxX64();

@@ -37,6 +37,15 @@
 ; quic_cid.asm, PATH_CHALLENGE and PATH_RESPONSE to quic_path.asm; after a 1-RTT packet's frames,
 ; whether it carried a non-probing frame (9.1: anything but PADDING, PATH_CHALLENGE, PATH_RESPONSE
 ; and NEW_CONNECTION_ID) decides the moves of ha_quic_path_packet.
+;
+; (4d) A 1-RTT packet's Key Phase bit picks its read key - current, previous or next generation
+; (quic_rekey.asm's header), chosen without a branch - one key tried, and one open whatever the bits
+; say: a packet of the old phase below the current generation's first, its previous generation gone,
+; is tried under the next keys rather than dropped unopened (RFC 9001 6.3-1), and one that opens
+; there is KEY_UPDATE_ERROR (6.4-2#1). A packet the next generation opened moves the read side on before its
+; frames are taken (ha_quic_ku_read). Every failed open counts toward the integrity limit across the
+; connection's keys (ha_quic_ku_forged: AEAD_LIMIT_REACHED past it). Every packet taken starts the
+; idle timer again (RFC 9000 10.1-2).
 ; =============================================================================
 default rel
 %include "httpasm_core.inc"
@@ -58,6 +67,8 @@ extern ha_quic_discard
 extern ha_quic_fail
 extern ha_quic_drain
 extern ha_quic_event
+extern ha_quic_ku_read
+extern ha_quic_ku_forged
 extern ha_quic_random
 extern ha_quic_params_encode
 extern ha_quic_pump
@@ -440,14 +451,63 @@ ha_quic_packet:
     test    rax, rax
     js      .dropped
     mov     [rsp + 8], rax                  ; the header's octets
+    ; (4d) A 1-RTT packet's read key by its Key Phase bit, unmasked now (RFC 9001 6.5; header
+    ; protection never changes with an update, so the current key's took it off): the current
+    ; generation's when the bit is its phase; else, numbered below the current generation's first
+    ; packet, the previous generation's while it is kept (RK_PREVIOUS); else the next one's, made
+    ; ahead (quic/quic_rekey.asm: RK_NEXT). One key tried, as a failed open zeroes the payload - and
+    ; one open whatever the bits say: below the first packet with the previous generation gone
+    ; (6.5-7: three PTOs after the current one began), the next generation's key is tried all the
+    ; same (RK_STALE) rather than the packet dropped unopened, since the open a dropped packet skipped
+    ; is what would time it apart. Such a late packet was sealed under the previous keys, so its open
+    ; fails and it counts as a forgery (6.6-6#1); one that opens is the peer's next keys on a number
+    ; below a packet of older ones, which 6.4-2#1 forbids it (.take: KEY_UPDATE_ERROR). The choice is
+    ; branch-free (cmov alone): the Key Phase bit and the number are what header protection hid, so
+    ; the time a packet takes tells an attacker who flips its protected bits nothing of the bit, of
+    ; where the current generation began, or of whether the previous one is still kept (RFC 9001
+    ; 6.3-1) - nothing added to the AEAD length's residual quic_protect.asm's header records.
+    ; Checked as the source assembles: the choice below computes RK_STALE - 2 * (ku_flags &
+    ; KU_PREVIOUS) as RK_PREVIOUS - a TIMES of -1 refuses to assemble when that does not hold (a
+    ; TIMES, not an %if: an %if over equ symbols keeps the source from being preprocessed alone, and
+    ; the coverage build then assembles it without its markers - tests/coverage/instrument.cs).
+    times -(RK_STALE - 2 != RK_PREVIOUS) db 0
+    times -(KU_PREVIOUS != 1) db 0
+    mov     byte [rbx + ha_quic_conn.rx_key], RK_CURRENT
+    cmp     r14d, HTTPASM_QUIC_APPLICATION
+    jne     .keyed                          ; (the level is the header's form and type: public)
+    xor     ecx, ecx
+    mov     rax, [rsp]
+    cmp     rax, [rbx + ha_quic_conn.rx_first_pn]
+    setb    cl                              ; below the current generation's first packet
+    movzx   edx, byte [rbx + ha_quic_conn.ku_flags]
+    and     edx, KU_PREVIOUS                ; 1 while the previous generation is kept
+    mov     r8d, RK_STALE
+    sub     r8d, edx
+    sub     r8d, edx                        ; below: RK_PREVIOUS while kept, else RK_STALE
+    mov     r9d, RK_NEXT
+    test    ecx, ecx
+    cmovnz  r9d, r8d                        ; another phase's choice
+    QKEY    r10, KS_NEXT_RX
+    QKEY    r11, KS_PREVIOUS_RX
+    cmp     r9d, RK_PREVIOUS
+    cmove   r10, r11                        ; its key
+    movzx   eax, byte [r12]
+    shr     eax, 2
+    and     eax, 1                          ; the Key Phase bit (RFC 9000 17.3.1)
+    cmp     al, [rbx + ha_quic_conn.rx_phase]
+    cmovne  rbp, r10                        ; the current generation's phase keeps its key
+    mov     eax, RK_CURRENT                 ; (mov leaves the flags: the cmp's still choose)
+    cmovne  eax, r9d
+    mov     [rbx + ha_quic_conn.rx_key], al
+.keyed:
     mov     rdi, rbp
     mov     rsi, r12
-    mov     rdx, rax
+    mov     rdx, [rsp + 8]
     mov     rcx, [r13 + httpasm_quic_header_view.length]
     mov     r8, [rsp]
     call    httpasm_quic_open
     test    rax, rax
-    js      .dropped
+    js      .forged
     mov     rbp, rax                        ; the payload's octets (at r12 + header)
     ; Reserved bits, unprotected now: 0 (17.2-8.2.1#2, 17.3.1-4.8.1#2).
     movzx   eax, byte [r12]
@@ -535,6 +595,17 @@ ha_quic_packet:
     mov     esi, QS_INITIAL
     call    ha_quic_discard
 .take:
+    ; (4d) Opened under the next read generation: the peer's key update, or its answer to ours - the
+    ; read side moves on (and, the peer's, the write side) before the frames are taken, so nothing
+    ; they make us send goes under the old keys (RFC 9001 6.2-2; quic/quic_rekey.asm).
+    cmp     byte [rbx + ha_quic_conn.rx_key], RK_NEXT
+    jb      .frames                         ; the current or the previous generation's
+    ja      .newer_below
+    mov     rdx, [rsp]
+    call    ha_quic_ku_read
+    test    eax, eax
+    js      .out
+.frames:
     mov     rdi, r12
     add     rdi, [rsp + 8]                  ; the payload
     mov     rsi, rbp
@@ -566,6 +637,12 @@ ha_quic_packet:
     mov     esi, r15d
     mov     rdx, [rsp]
     call    ha_quic_received
+.alive:
+    ; (4d) A packet taken: the idle timer starts again (RFC 9000 10.1-2), and so will the next
+    ; ack-eliciting packet we send - the first after this one alone.
+    mov     rax, [rbx + ha_quic_conn.now]
+    mov     [rbx + ha_quic_conn.idle_from], rax
+    and     dword [rbx + ha_quic_conn.flags], ~QF_ELICITED
     mov     eax, 1
 .out:
     add     rsp, 32
@@ -578,13 +655,29 @@ ha_quic_packet:
 .dropped:
     xor     eax, eax
     jmp     .out
+.forged:
+    ; (4d) Counted across the connection's keys: past the AEAD's integrity limit the connection ends
+    ; with AEAD_LIMIT_REACHED (RFC 9001 6.6-6#2; quic/quic_rekey.asm); else the packet is dropped.
+    mov     rdi, rbp
+    call    ha_quic_ku_forged
+    test    eax, eax
+    jnz     .out
+    jmp     .dropped
 .unrecorded:
     ; Opened (so the datagram counts it), its frames before the one that found no room acted on,
-    ; its number kept out of the ranges: the peer, never told, sends its frames again.
-    mov     eax, 1
-    jmp     .out
+    ; its number kept out of the ranges: the peer, never told, sends its frames again. The peer is
+    ; alive all the same: the idle timer starts again.
+    jmp     .alive
 .violation:
     mov     eax, -HTTPASM_QUIC_PROTOCOL_VIOLATION
+    jmp     .out
+.newer_below:
+    ; (4d) Opened under the next generation's keys though numbered below the first packet of the
+    ; current one (.stale above): newer keys on a lower number than a packet of older keys, which
+    ; RFC 9001 6.4-2#1 forbids the sender - KEY_UPDATE_ERROR, as 6.4-2#2 has for the mirror case
+    ; (older keys opening a number above a packet of newer ones). Nothing of the packet is taken,
+    ; and no generation moves.
+    mov     eax, -HTTPASM_QUIC_KEY_UPDATE_ERROR
     jmp     .out
 .failed:
     jmp     .out

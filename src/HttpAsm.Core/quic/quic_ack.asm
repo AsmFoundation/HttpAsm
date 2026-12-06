@@ -26,6 +26,7 @@ extern ha_quic_varint_put
 extern ha_quic_frames_acked
 extern ha_quic_sframes_release
 extern ha_quic_pmtu_acked
+extern ha_quic_ku_acked
 
 
 section .rodata
@@ -338,6 +339,23 @@ ha_quic_ack_write:
     and     dword [r12 + ha_quic_space.flags], ~(SF_ACK_NOW | SF_NEW)
     mov     dword [r12 + ha_quic_space.ack_eliciting], 0
     mov     qword [r12 + ha_quic_space.ack_deadline], 0
+    ; (4d) The largest 1-RTT number an ACK of ours named: a peer's key update before one named its
+    ; current generation is the consecutive kind (RFC 9001 6.2-3; quic/quic_rekey.asm). The ranges
+    ; are the space's highest first, so the first range's largest is the frame's. (Mutation testing:
+    ; the Application space alone is the rule's meaning - Handshake numbers are not the 1-RTT ones
+    ; 6.2-3 compares - and it differs only for a peer updating twice on its first few 1-RTT packets,
+    ; numbered under the largest Handshake one we acknowledged (rare). And the "only upward" test
+    ; below decides nothing: the ranges keep the largest number received, so a frame's largest never
+    ; goes down - an equivalent mutant.)
+    cmp     r15d, QS_APPLICATION
+    jne     .acked_told
+    mov     r8, [r12 + ha_quic_space.ranges]
+    mov     rax, [r8 + 8]
+    inc     rax
+    cmp     rax, [rbx + ha_quic_conn.ack_sent_next]
+    jbe     .acked_told
+    mov     [rbx + ha_quic_conn.ack_sent_next], rax
+.acked_told:
     clc
 .out:
     pop     r15
@@ -450,6 +468,18 @@ ha_quic_ack_in:
     or      word [r8 + ha_quic_record.flags], QR_ACKED
     cmp     ebp, QS_APPLICATION
     jne     .next_record
+    ; (4d) The key update's bookkeeping (quic/quic_rekey.asm): an acknowledgment of the current
+    ; write generation lets our next update go (RFC 9001 6.1-5#2, 6.5-6); one an ACK carried under
+    ; the previous read generation names is KEY_UPDATE_ERROR (6.2-4). 0-RTT packets went under no
+    ; 1-RTT generation: left out - for the meaning; letting them in would change nothing (they are
+    ; acknowledged before any update, or numbered below .tx_first_pn after one: an equivalent mutant).
+    test    word [r8 + ha_quic_record.flags], QR_EARLY
+    jnz     .probe
+    mov     rdx, [r8 + ha_quic_record.pn]
+    call    ha_quic_ku_acked                ; (r8 kept: it clobbers rax and rcx alone)
+    test    eax, eax
+    jnz     .out
+.probe:
     ; (4c) A DPLPMTUD probe acknowledged: its path carries its size (RFC 8899 5.2).
     test    word [r8 + ha_quic_record.flags], QR_PROBE
     jz      .frames

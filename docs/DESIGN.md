@@ -6802,6 +6802,110 @@ and the approved architecture review of that day, section 1):
           steered ID drawn under the secret multiplier's inverse, memcheck clean at v1, v2 and v3 - its first run found
           the Retry comparing the new ID with the client's original one, a branch on an ID, which is public by design:
           declassified where it is made (`HA_DECLASSIFY_MEM`, nothing outside the ConstantTime build).
+      - **4d, the idle timeout, closing and draining, the key update** (done 2026-12-06). Each side updates its 1-RTT
+        keys on request, before AES-GCM's confidentiality limit, and as the peer's update asks - both directions moving
+        together, the next generation made ahead and the one before kept three PTOs -, counts every failed open toward
+        the integrity limit, keeps the closing and draining periods whole, and ends a connection the idle timeout ran
+        out on silently.
+        - *The API* (`httpasm.h`): `httpasm_quic_update_keys(c, now)` (our update: 0, or -1 before confirmation (RFC
+          9001 6.1-5#1), with the current generation unacknowledged (6.1-5#2), within three PTOs of the acknowledgment
+          that confirmed the last (6.5-6), while the previous read generation is kept - one update in flight -, and when
+          not connected); `httpasm_quic_ping(c)` (a PING owed in the next 1-RTT packet: RFC 9000 10.1.1, 10.1.2);
+          `HTTPASM_QUIC_EF_IDLE` on CLOSED (the idle timeout's silent close: no error, no frame type);
+          `httpasm_quic_expire` runs the idle timeout and the previous generation's end, `httpasm_quic_deadline` names
+          them; `httpasm_quic_send` has no events array and says so - a close it makes (the AEAD limit) is CLOSED owed
+          to the next call, the deadline 0 until told; a connection 8,352 octets.
+        - *The files*: `quic/quic_rekey.asm` - the generations (each direction's current key with its secret, the next
+          one made ahead from it, the read side's previous one kept three PTOs: 6.1-8, 6.5-7, 9.5-3), the peer's update
+          followed (the read side moves on, and when the peer began it the write side too, before the packet's frames
+          are taken: 6.2-2), our update and when it may go, our generation's acknowledgment (6.1-5#2, 6.5-6), the checks
+          RFC 9001's MAYs offer, both taken (a peer's second update before any ACK of ours named the packet that began
+          its first: 6.2-3; an ACK under the previous read keys naming a packet of our current write generation: 6.2-4 -
+          KEY_UPDATE_ERROR each), AES-GCM's confidentiality limit (our update from 2^23 - 2^16 packets on, the MUST of
+          6.6-4#3 before 6.5-6's wait and a kept previous generation dropped first; with none possible,
+          AEAD_LIMIT_REACHED at 2^23 - 64: 6.6-4#4, #5) and the integrity limit across every key (2^52 failed opens
+          under AES-GCM, 2^36 under ChaCha20-Poly1305: 6.6-6). 4d's parts of `quic_recv.asm` (the read key chosen by the
+          Key Phase bit and the number without a branch - one open whatever the bits say: below the current generation's
+          first packet with the previous generation gone, the next key all the same, and one that opens there is
+          KEY_UPDATE_ERROR, 6.4-2#1; the idle timer restarted by every packet taken; each failed open counted),
+          `quic_send.asm` (the Key Phase bit; PING; the idle timer restarted by the first ack-eliciting packet after one
+          taken; the limit judged before anything is sealed; the last 64 packets under an AES-GCM key a
+          CONNECTION_CLOSE's alone; the events array cleared), `quic_ack.asm` (the largest number an ACK of ours named;
+          our generation's acknowledgment and 6.2-4), `quic_conn.asm` (the idle timeout; PING; a deferred CLOSED),
+          `quic_stream.asm` (the report pass tells it first), `quic_crypto.asm` (the 1-RTT secrets kept as the keys are
+          installed: TLS discards its own).
+        - *The idle timeout as built* (RFC 9000 10.1): the smaller of the two sides' non-zero max_idle_timeout (ours
+          alone until the peer's parameters come; none when both are 0; held at 2^50 milliseconds, so the microseconds
+          never wrap), raised to three PTOs at each use (10.1-4: the PTO moves); restarted by every packet taken and by
+          the first ack-eliciting packet sent after one (10.1-2); at its end the connection is CLOSED at once - no
+          CONNECTION_CLOSE, no closing or draining period - and CLOSED told with EF_IDLE. A handshake that never answers
+          ends the same way.
+        - *Closing and draining* (what 4a-2 left): the rows the code kept already, named by tests - a close before
+          confirmation in every packet type a side can write (10.2.3-1#2, 10.2.3-2.1, 10.2.3-2.3), a closing server's
+          answers to an address it has not validated held to three times what came (10.2.1-7) and a new address's
+          datagrams discarded, both periods kept whole (10.2-5, 10.2-6#2), a fatal error told in a CONNECTION_CLOSE
+          (10.3-2), a stateless reset whatever its first octet says (10.3-15#2) but never in a datagram one of whose
+          packets opened (10.3.1-2#1), the short header's QUIC bit and reserved bits (17.3.1-4.4.1, 4.8.1).
+        - *Decided, not taken* (the step 12 registry gate records each): ending the closing or draining state early
+          (10.2-6#1: the library owns no socket); identifying a closing connection's packets without opening them and
+          dropping keys while closing (10.2.1-4#1, 10.2.1-5#1 - 10.2.1-4#2 taken instead, so 10.2.1-5#2 binds nothing);
+          a CONNECTION_CLOSE sent back before draining (10.2.2-2#1); discarding errors in unauthenticated packets rather
+          than closing (10.2.3-5: whoever can forge such a packet can forge an Initial CONNECTION_CLOSE, which must be
+          acted on); generating keys during packet processing or deferring the next ones (RFC 9001 6.3-2, 6.3-3,
+          6.5-5#2: the next generation is made ahead at once); higher limits for small packets (6.6-8). Left to their
+          steps: stateless resets after a connection is gone and in answer to long headers, and the reset key's
+          connection IDs (10.2-7#2, 10.3-16, 10.3.2-4, 10.3.2-5: step 6's datapath answers stray datagrams); guidance on
+          deferring the idle timeout (10.1.2-3: HTTP/3, step 7); 13.2.1's acknowledgment generation (step 5, with ECN's
+          CE marks: 13.2.1-9); RFC 9001 9.5's residual - the open's time following the header's length, step 2's record
+          - stays for step 10's length-oblivious open (4d's key choice adds nothing to it: no branch).
+        - *Found on the way* (each with the test or check that showed it): a packet of the old Key Phase numbered below
+          the current generation's first, its previous generation gone, was dropped without an open - every other case
+          costs one AEAD open, so the time told the bit and where the generation began (RFC 9001 6.3-1): it is now tried
+          under the next key, KEY_UPDATE_ERROR if that opens (6.4-2#1), and the key chosen with cmov alone
+          (RefusesNewerKeysBelowTheCurrentGeneration, FollowsThePeersUpdateAndReadsAroundIt's forgery count); the
+          confidentiality limit was judged once a send call while data could seal on to the limit itself, so a large
+          call could spend the 64 packets a connection no update can save keeps for its AEAD_LIMIT_REACHED close - data
+          now stops at the reserve (KeepsTheLastPacketsForTheClose: 17 packets of data sealed in one call before); a
+          close made inside httpasm_quic_send (the AEAD limit), which has no events array, wrote its CLOSED into the
+          array of the call before - send now clears it and the CLOSED is owed to the next call (mutant SE10 crashed the
+          tests); an `%if` over equ symbols in quic_recv.asm made the coverage build assemble it without its markers
+          (the report's "1 source not instrumented", and every listed entry of the file read as stale) - a TIMES check
+          now; the tests' wire reader took any generation that opened a 1-RTT packet, so a write side that kept its
+          secret from the update before could pass - it takes only the generation the Key Phase bit names (mutant RK18,
+          caught since). The interop showed OpenSSL 3.5.9's SSL_key_update starting an update while its own receive side
+          is still in the PTO after the peer's last one, during which it takes the other Key Phase for the old
+          generation (ssl/quic/quic_record_rx.c's UPDATING state; its spontaneous updates wait three PTOs, the requested
+          ones only for the last one's acknowledgment): our answer, sent at once as 6.2-2 has it, failed to open there
+          and was lost, and until step 5 nothing sends it again - the interop's key update cases space their updates 250
+          ms apart (step 5's recovery is to carry such losses). And 4c's CI run failed in the coverage gate alone: the
+          step's coverage loop had not replayed the fuzzers' corpora, which the merged corpus made reach nine markers
+          listed rare or (one wrongly) unreachable, and it missed a client refusal 4c added (22a28bcc); 4d's loop
+          replays the QUIC fuzzers' corpora against the Coverage objects.
+        - *Proven by* `QuicKeyUpdateTests` (21 cases), `QuicIdleTests` (12), `QuicCloseTests` (8) and three short header
+          rules in `QuicConnRulesTests`, at every tier - each packet read back from the wire by the tests' own HKDF and
+          model, or forged under the peer's real secrets of the generation a test names - the QUIC classes 650 cases. 70
+          of the 99 rows in 4d's sections (RFC 9000 10.1-10.3, 13.2.1, 17.3.1; RFC 9001 6, 9.5) named by tests, the
+          other 29 decided above. Coverage: every block and edge of `quic_rekey.asm` and of 4d's parts of the others run
+          or listed in `tests/coverage/unreachable.tsv` (9 entries: 8 proofs, each a call that cannot fail or a limit
+          4d's own update keeps out of reach; 1 rare, a PING with no room after its ACK), the QUIC fuzzers' corpora
+          replayed. Mutation testing (104 mutants): 98 caught - 13 of them only once the tests the first run asked for
+          were written (a key update under SHA-384, read back; the consecutive-update check at its edge; the previous
+          generation's end and the deadline naming it; our next update's time from the first acknowledgment alone; one
+          update in flight; the previous key wiped; no update while closing; the stale route's own error; the idle timer
+          restarted by a packet whose data found no room; the timer started before anything is sent) -, 5 equivalent,
+          each documented in the source (a generation already dropped; a probe's limit 4d made unreachable; the largest
+          number an ACK names, which never goes down; 0-RTT records, always below the first update; the idle close's
+          flags), 1 rare (the Application space's check on our ACKs' largest number: a peer updating twice on its first
+          few 1-RTT packets). `tests/fuzz/quic_conn.c` extended: either role's key update, PING, 31 seconds of silence
+          and silence until the deadline as the application's acts, the forged peer's 1-RTT packets under a later key
+          generation with its Key Phase bit, the idle CLOSED's form and no connection closed before CLOSED was told as
+          new checks; 652,724 inputs in ten minutes, no finding, the corpus merged to 414 inputs. Interop (`quicossl`),
+          10 of 10 against OpenSSL 3.5.9's QUIC: its client updating twice and our server once mid-transfer, and our
+          client twice and its server once, the 3 MiB echoed whole. `tests/native/stack.c`: a server taking a client's
+          key update (the next generation made for both directions inside one receive), 13,992 octets deep at v1 and
+          25,568 at the best tier. `tests/native/ct.c`: the key update chained to generation 2 and a packet sealed and
+          opened under it, memcheck clean at v1, v2 and v3 (the connection's own key update code only copies its secrets
+          and hands them to that update).
    5. **Recovery and congestion control,** the simulator, and the default measured.
    6. **The datapath:** UDP sockets, the BPF steering, GRO and GSO, the cmsgs, the timer heap,
       IPv6, both backends.
