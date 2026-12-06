@@ -354,12 +354,16 @@ httpasm_quic_config_init:
     ja      .refused                        ; (no handshake needs more; a size the walk can hold)
     call    ha_quic_pow2
     mov     [r12 + httpasm_quic_config.crypto_room], eax
-    ; Our parameters must be what we may send as this role.
+    ; Our parameters must be what we may send as this role, within the room every later write of
+    ; them has: a server's accept encodes them as its 0-RTT context's start, in
+    ; HTTPASM_TLS_QUIC_PARAMS_MAX less the version list the context ends with (4 octets a
+    ; version). Judged by the full 2,048 instead, parameters of 2,033 to 2,048 octets (a long
+    ; version_information of the caller's) passed here and failed every accept.
     lea     rdi, [r12 + httpasm_quic_config.params]
     mov     esi, [r12 + httpasm_quic_config.flags]
     and     esi, HTTPASM_QUIC_CF_SERVER
     mov     rdx, rsp
-    mov     ecx, HTTPASM_TLS_QUIC_PARAMS_MAX
+    mov     ecx, HTTPASM_TLS_QUIC_PARAMS_MAX - 4 * HTTPASM_QUIC_VERSIONS_MAX
     call    httpasm_quic_params_write
     test    rax, rax
     js      .refused

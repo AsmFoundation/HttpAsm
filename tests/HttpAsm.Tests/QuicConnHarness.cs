@@ -180,10 +180,14 @@ internal sealed unsafe class QuicSide : IDisposable
     /// <param name="credential">A server's key and certificate (null: P-256).</param>
     /// <param name="chain">Certificates a server sends after its leaf (null: none): a long chain makes a first flight
     /// larger than the amplification limit lets out at once (the client checks no chain in these tests).</param>
+    /// <param name="serverTls">Changes a server's TLS configuration after the world's settings, before its init (its
+    /// suites, tickets, ticket keys or store, largest message); null: none.</param>
+    /// <param name="clientTls">Changes a client's TLS configuration likewise; null: none.</param>
     /// <exception cref="InvalidOperationException">The server's key does not load.</exception>
     public QuicSide(QuicWorld world, bool server, uint flags = 0, uint cidLength = 0, uint[]? versions = null, uint version = 0,
         bool tokenKey = true, QuicParams? parameters = null, RandomScript? random = null, uint tlsFlags = 0, uint maxEarlyData = 0,
-        QuicConfigSetter? configure = null, TlsInteropTests.Credential? credential = null, IReadOnlyList<byte[]>? chain = null)
+        QuicConfigSetter? configure = null, TlsInteropTests.Credential? credential = null, IReadOnlyList<byte[]>? chain = null,
+        ConfigSetter? serverTls = null, ClientConfigSetter? clientTls = null)
     {
         Server = server;
         Random = random ?? new RandomScript();
@@ -210,6 +214,7 @@ internal sealed unsafe class QuicSide : IDisposable
             world.Tickets.ServerSettings(maxEarlyData)(TlsServer);
             TlsServer->Alpn = world.Alpn.Pointer;
             TlsServer->AlpnLength = (uint)world.Alpn.Length;
+            serverTls?.Invoke(TlsServer);
             List<byte[]> certificates = [credential.Certificate, .. chain ?? []];
             int total = 8 + certificates.Sum(c => c.Length + 5);
             certificate = (byte*)NativeMemory.AllocZeroed((nuint)total);
@@ -242,6 +247,7 @@ internal sealed unsafe class QuicSide : IDisposable
             world.Tickets.ClientSettings()(TlsClient);
             TlsClient->Alpn = world.Alpn.Pointer;
             TlsClient->AlpnLength = (uint)world.Alpn.Length;
+            clientTls?.Invoke(TlsClient);
             certificate = (byte*)NativeMemory.AllocZeroed(8);
             TlsAnswer = TlsClientHarness.InitConfig(TlsClient, [], certificate, 8);
         }
@@ -952,7 +958,10 @@ internal sealed unsafe class ForgedServer : IDisposable
     /// <summary>Starts the raw TLS server with the parameters given.</summary>
     /// <param name="world">The world (protocols, resumption).</param>
     /// <param name="parameters">The transport parameters it sends, encoded (TlsQuic.Parameters).</param>
-    public ForgedServer(QuicWorld world, byte[] parameters) => Tls = world.Server(parameters: parameters);
+    /// <param name="chain">Certificates it sends after its leaf (null: none): a long chain makes a Handshake flight a
+    /// test can cut into many CRYPTO frames (the client checks no chain in these tests).</param>
+    public ForgedServer(QuicWorld world, byte[] parameters, IReadOnlyList<byte[]>? chain = null) =>
+        Tls = world.Server(parameters: parameters, chain: chain);
 
     /// <summary>The flight's pieces as the last <see cref="Answer"/> took them: the ServerHello's octets, the Handshake
     /// level's (EncryptedExtensions to Finished), and the Handshake secrets (the raw server's write and read) with their

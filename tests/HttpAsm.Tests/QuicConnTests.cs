@@ -142,11 +142,12 @@ public sealed unsafe class QuicConnTests
     }
 
     /// <summary>The server's stateless Retry (httpasm_quic_send_retry) for a client datagram whose Initial carries no
-    /// token: a datagram with one goes to accept.</summary>
+    /// token: a datagram with one goes to accept. Shared with the other connection tests (a link's <see
+    /// cref="QuicLink.Gate"/>).</summary>
     /// <param name="link">The link (the server's configuration, the clock).</param>
     /// <param name="datagram">The client's datagram.</param>
     /// <returns>The Retry, or null to accept.</returns>
-    private static byte[]? RetryGate(QuicLink link, byte[] datagram)
+    internal static byte[]? RetryGate(QuicLink link, byte[] datagram)
     {
         fixed (byte* d = datagram)
         {

@@ -147,7 +147,12 @@ HA_QUIC_RANGES      equ 32          ; received ranges kept per space
 HA_QUIC_SENT_INITIAL equ 16         ; sent records: Initial
 HA_QUIC_SENT_HANDSHAKE equ 32       ; Handshake
 HA_QUIC_SENT_APPLICATION equ 256    ; Application
-HA_QUIC_TICKET_ROOM equ 4096        ; 1-RTT CRYPTO octets kept to send (a server's tickets)
+HA_QUIC_TICKET_ROOM equ HTTPASM_TLS_TICKETS_MAX * (4 + 4 + 4 + 2 + 2 + HTTPASM_TLS_IDENTITY_MAX + 2 + 8)
+                                    ; 1-RTT CRYPTO octets kept to send: a server's tickets, the most a
+                                    ; handshake gives (8), each NewSessionTicket at its largest - its
+                                    ; header, lifetime, age_add, one-octet nonce, a ticket store's
+                                    ; 1,024-octet identity, early_data - so no store's tickets overflow
+                                    ; it (4,096 did: INTERNAL_ERROR after the handshake)
 HA_QUIC_HELD        equ 4           ; packets held for keys not there yet (RFC 9001 4.1.4: SHOULD
                                     ; buffer): a Handshake packet behind a ServerHello a large key
                                     ; share split across datagrams, 1-RTT before the handshake ends

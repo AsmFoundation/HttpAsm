@@ -6795,7 +6795,9 @@ typedef struct httpasm_quic_connection {
  * configuration (or with the other's), a TLS configuration without HTTPASM_TLS_QUIC, an
  * unknown flag, a connection ID length past 20, no random source, versions other than 1 and 2 or
  * a first version not among them, a server without its reset key, a crypto_room under 4,096, or
- * parameters httpasm_quic_params_write would refuse from this role. */
+ * parameters httpasm_quic_params_write would refuse from this role or that do not encode within
+ * HTTPASM_TLS_QUIC_PARAMS_MAX less 4 octets per HTTPASM_QUIC_VERSIONS_MAX (2,032: a server's 0-RTT
+ * context is its parameters, then its version list). */
 int httpasm_quic_config_init(httpasm_quic_config *config);
 
 /* Starts a client connection in memory[0..length) (config->memory octets at least) towards the
