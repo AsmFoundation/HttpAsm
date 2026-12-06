@@ -1,0 +1,37 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    HttpAsm.AspNetCore.Kestrel: an ASP.NET Core server (IServer) that replaces Kestrel, serving any
+    ASP.NET Core app from HttpAsm's assembly workers (docs/DESIGN.md, section 7, "M5's server,
+    pulled forward"). Linux x64 only, like libhttpasm.so: elsewhere the server refuses to start,
+    naming the fix (the owner's "refuse everywhere", 2026-12-05).
+    Not released: no package is pushed until the owner decides.
+  -->
+  <PropertyGroup>
+    <!-- net10.0: what CI installs and what WSL's ~/.dotnet holds; the open item of the target
+         frameworks (DESIGN.md) is decided when a release comes. -->
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <!-- The server reads requests in place from the workers' memory and answers through pointers. -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RootNamespace>HttpAsm.AspNetCore.Kestrel</RootNamespace>
+    <!-- Every public member documented: with TreatWarningsAsErrors (Directory.Build.props), a
+         missing comment fails the build. -->
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <PackageId>HttpAsm.AspNetCore.Kestrel</PackageId>
+    <Description>A drop-in replacement for Kestrel, ASP.NET Core's server: HTTP/1.1, HTTP/2 and TLS in x86-64 assembly (HttpAsm), Linux x64.</Description>
+    <PackageTags>kestrel;aspnetcore;server;http2;tls;assembly</PackageTags>
+  </PropertyGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- libhttpasm.so, delivered by AsmFoundation.Sdk to runtimes/linux-x64/native/. -->
+    <ProjectReference Include="../HttpAsm/HttpAsm.asmproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- The measurements pick hand-off rivals and models through internal members (P0). -->
+    <InternalsVisibleTo Include="aspnetcore-bench" />
+    <InternalsVisibleTo Include="HttpAsm.Tests" />
+  </ItemGroup>
+</Project>

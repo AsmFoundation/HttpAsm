@@ -1,0 +1,327 @@
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+
+namespace HttpAsm.AspNetCore.Kestrel.Interop;
+
+/// <summary>
+/// One field line as libhttpasm.so hands it over and takes it back (httpasm.h's httpasm_field, 32
+/// octets): pointers into the request's or the caller's memory, not NUL-terminated.
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct HttpAsmField
+{
+    /// <summary>The name's octets.</summary>
+    public byte* Name;
+    /// <summary>The value's octets.</summary>
+    public byte* Value;
+    /// <summary>The name's length.</summary>
+    public uint NameLength;
+    /// <summary>The value's length.</summary>
+    public uint ValueLength;
+    /// <summary>The field's HTTPASM_FIELD_* id (httpasm_fields.h), 0 for a field it does not know.</summary>
+    public ushort Id;
+    /// <summary>HTTPASM_FIELD_FLAG_* (a trailer, never indexed, not indexed).</summary>
+    public ushort Flags;
+    /// <summary>Zero.</summary>
+    public uint Reserved;
+}
+
+/// <summary>
+/// One request's head as every HTTP version presents it (httpasm.h's httpasm_request, 96 octets).
+/// Its pointers stay valid until the request's exchange is answered.
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct HttpAsmRequest
+{
+    /// <summary>The method's octets.</summary>
+    public byte* Method;
+    /// <summary>The request-target (HTTP/1.1) or :path (HTTP/2).</summary>
+    public byte* Target;
+    /// <summary>Host's value, an absolute- or authority-form target's authority, or :authority; null if none.</summary>
+    public byte* Authority;
+    /// <summary>An absolute-form target's scheme, or :scheme; null if none.</summary>
+    public byte* Scheme;
+    /// <summary>The request's fields, <see cref="FieldCount"/> of them.</summary>
+    public HttpAsmField* Fields;
+    /// <summary>The body's length, with HTTPASM_REQUEST_CONTENT_LENGTH.</summary>
+    public ulong ContentLength;
+    /// <summary>The method's length.</summary>
+    public uint MethodLength;
+    /// <summary>The target's length.</summary>
+    public uint TargetLength;
+    /// <summary>The authority's length.</summary>
+    public uint AuthorityLength;
+    /// <summary>The scheme's length.</summary>
+    public uint SchemeLength;
+    /// <summary>How many fields.</summary>
+    public uint FieldCount;
+    /// <summary>HTTPASM_REQUEST_* flags.</summary>
+    public uint Flags;
+    /// <summary>HTTP/1.x: the head's octets.</summary>
+    public uint HeadLength;
+    /// <summary>HTTPASM_METHOD_*, 0 for any other method.</summary>
+    public ushort MethodId;
+    /// <summary>10, 11 or 20.</summary>
+    public byte Version;
+    /// <summary>HTTPASM_TARGET_*.</summary>
+    public byte TargetForm;
+    /// <summary>HTTPASM_ERROR_* when parsing failed, else 0.</summary>
+    public ushort Error;
+    /// <summary>Zero.</summary>
+    public ushort Reserved0;
+    /// <summary>Zero.</summary>
+    public uint Reserved1;
+    /// <summary>Zero.</summary>
+    public ulong Reserved2;
+}
+
+/// <summary>What one HTTP/1.1 head may take (httpasm_h1_limits, 16 octets); a zero takes its default.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct HttpAsmH1Limits
+{
+    /// <summary>The head's octets; default 65536 (431 beyond).</summary>
+    public uint MaxHead;
+    /// <summary>The request-target's octets; default 8192 (414 beyond).</summary>
+    public uint MaxTarget;
+    /// <summary>Field lines; default 128 (431 beyond).</summary>
+    public uint MaxFields;
+    /// <summary>Zero.</summary>
+    public uint Reserved;
+}
+
+/// <summary>The server's settings (httpasm_server_options, 88 octets); a zero field takes its default.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct NativeServerOptions
+{
+    /// <summary>The handler, called on a worker for each complete request. Exactly one of this,
+    /// <see cref="BatchHandler"/> and <see cref="RingSlots"/> is set, or create says -EINVAL.</summary>
+    public delegate* unmanaged[Cdecl]<void*, nint, void> Handler;
+    /// <summary>Passed to the handler (or the batch handler): a <see cref="GCHandle"/> to the server's dispatcher.</summary>
+    public void* Context;
+    /// <summary>Request bodies past this get 413; default 1 MiB.</summary>
+    public ulong MaxBody;
+    /// <summary>Worker threads; default: the CPUs the process may run on.</summary>
+    public uint Workers;
+    /// <summary>The idle window in milliseconds; default 60000.</summary>
+    public uint IdleTimeoutMs;
+    /// <summary>IPv4 address, network byte order; 0 is 0.0.0.0.</summary>
+    public uint BindAddress;
+    /// <summary>The port; 0 lets the kernel choose.</summary>
+    public ushort Port;
+    /// <summary>HTTPASM_SERVER_* flags.</summary>
+    public ushort Flags;
+    /// <summary>The heads' limits.</summary>
+    public HttpAsmH1Limits Limits;
+    /// <summary>Octets a second a transfer must keep; default 240.</summary>
+    public uint MinDataRate;
+    /// <summary>Zero.</summary>
+    public uint Reserved;
+    /// <summary>HTTPS: a TLS 1.3 server configuration, or null for cleartext.</summary>
+    public void* Tls;
+    /// <summary>
+    /// (P0's batch rival) Called on a worker once per turn of its loop with the turn's requests, every
+    /// one deferred by the worker already: hand them on and return (the worker's connections wait
+    /// meanwhile). The array lives during the call only; each exchange until it is answered.
+    /// </summary>
+    public delegate* unmanaged[Cdecl]<void*, nint*, uint, void> BatchHandler;
+    /// <summary>
+    /// (P0's ring rivals) A power of two from 16 to 65536: each worker publishes its turn's deferred
+    /// requests into a ring of this many slots, taken by one thread per worker with <see cref="Native.RingTake"/>.
+    /// </summary>
+    public uint RingSlots;
+    /// <summary>A full ring's answer: 0 for 503, or 400-599.</summary>
+    public ushort RefusalStatus;
+    /// <summary>The full ring's answer's Retry-After in seconds; 0 sends none.</summary>
+    public ushort RefusalRetryAfter;
+}
+
+/// <summary>
+/// libhttpasm.so's C ABI, as far as the server uses it (httpasm.h). Every function here is
+/// documented there; the comments say only what matters to the managed side.
+/// </summary>
+/// <remarks>
+/// Getters that only read a field ([SuppressGCTransition]) skip the transition into preemptive
+/// mode: they cannot block or call back, so a GC never waits on them.
+/// </remarks>
+internal static unsafe partial class Native
+{
+    /// <summary>The library's name for the loader: libhttpasm.so, from runtimes/linux-x64/native/.</summary>
+    private const string Library = "httpasm";
+
+    /// <summary>The C ABI version this assembly was written against (httpasm_abi_version(), HTTPASM_ABI_VERSION:
+    /// 0 before the first release, when any change may break the ABI).</summary>
+    internal const uint AbiVersion = 0;
+
+    /// <summary>httpasm_struct_size's ids of the structures mirrored above.</summary>
+    internal const uint StructField = 1, StructRequest = 2, StructServerOptions = 7;
+
+    /// <summary>HTTPASM_REQUEST_* flags the server reads.</summary>
+    internal const uint RequestKeepAlive = 0x0001, RequestContentLength = 0x0002, RequestChunked = 0x0004,
+                        RequestEarlyData = 0x0100;
+
+    /// <summary>The C ABI's version; a binding written for another refuses to run.</summary>
+    /// <returns>The version of the loaded library.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_abi_version")]
+    [SuppressGCTransition]
+    internal static partial uint AbiVersionOfLibrary();
+
+    /// <summary>The size of one of the ABI's structures, to check these mirrors against.</summary>
+    /// <param name="which">The structure's id.</param>
+    /// <returns>Its size in octets, or 0 for an unknown id.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_struct_size")]
+    [SuppressGCTransition]
+    internal static partial uint StructSize(uint which);
+
+    /// <summary>A server with these options, not started.</summary>
+    /// <param name="options">The options; copied.</param>
+    /// <param name="error">-errno on failure.</param>
+    /// <returns>The server, or null.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_server_create")]
+    internal static partial nint ServerCreate(NativeServerOptions* options, int* error);
+
+    /// <summary>Opens the listeners and starts the workers.</summary>
+    /// <param name="server">The server.</param>
+    /// <returns>0, or -errno.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_server_start")]
+    internal static partial int ServerStart(nint server);
+
+    /// <summary>The port the server listens on (the kernel's choice for port 0).</summary>
+    /// <param name="server">The server.</param>
+    /// <returns>The port.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_server_port")]
+    [SuppressGCTransition]
+    internal static partial ushort ServerPort(nint server);
+
+    /// <summary>
+    /// Stops accepting, lets exchanges in flight finish for up to 5 seconds, closes every
+    /// connection and returns when every worker has exited. Blocks: never call it on a worker.
+    /// </summary>
+    /// <param name="server">The server.</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_server_stop")]
+    internal static partial void ServerStop(nint server);
+
+    /// <summary>
+    /// Frees the server. Footgun: every deferred exchange must be answered first; an answer after
+    /// this uses freed memory.
+    /// </summary>
+    /// <param name="server">The server.</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_server_destroy")]
+    internal static partial void ServerDestroy(nint server);
+
+    /// <summary>How many workers the server has (fixed at create): one ring taker each under ring delivery.</summary>
+    /// <param name="server">The server.</param>
+    /// <returns>The count, at least 1.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_server_workers")]
+    [SuppressGCTransition]
+    internal static partial uint ServerWorkers(nint server);
+
+    /// <summary>
+    /// (P0's ring rivals) Takes up to <paramref name="max"/> deferred exchanges from a worker's ring,
+    /// waiting while it is empty. One thread per ring. Footgun: it blocks in the kernel, so it is a
+    /// normal P/Invoke (never [SuppressGCTransition]): a GC must not wait for it.
+    /// </summary>
+    /// <param name="server">The server (ring delivery).</param>
+    /// <param name="worker">The ring's worker, 0 to <see cref="ServerWorkers"/> less 1.</param>
+    /// <param name="exchanges">Receives the exchanges.</param>
+    /// <param name="max">The room in <paramref name="exchanges"/>.</param>
+    /// <param name="timeoutMs">0: no wait; below 0: until one comes; else milliseconds.</param>
+    /// <returns>How many it took; 0 when the time ran out; -ECANCELED (-125) once the server stopped and
+    /// the ring is empty (the taker ends); -EINVAL (-22) for refused arguments.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_ring_take")]
+    internal static partial int RingTake(nint server, uint worker, nint* exchanges, uint max, int timeoutMs);
+
+    /// <summary>The exchange's request; valid until the exchange is answered.</summary>
+    /// <param name="exchange">The exchange.</param>
+    /// <returns>The request.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_exchange_request")]
+    [SuppressGCTransition]
+    internal static partial HttpAsmRequest* ExchangeRequest(nint exchange);
+
+    /// <summary>The request's body, decoded; valid until the exchange is answered.</summary>
+    /// <param name="exchange">The exchange.</param>
+    /// <param name="length">Its length.</param>
+    /// <returns>Its octets (any pointer when the length is 0).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_exchange_body")]
+    [SuppressGCTransition]
+    internal static partial byte* ExchangeBody(nint exchange, nuint* length);
+
+    /// <summary>The trailer fields of a chunked request (count 0 when none).</summary>
+    /// <param name="exchange">The exchange.</param>
+    /// <param name="count">How many.</param>
+    /// <returns>The fields.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_exchange_trailers")]
+    [SuppressGCTransition]
+    internal static partial HttpAsmField* ExchangeTrailers(nint exchange, uint* count);
+
+    /// <summary>
+    /// In the handler: the answer comes later, from any thread. Outside the handler: -EINVAL.
+    /// </summary>
+    /// <param name="exchange">The exchange.</param>
+    /// <returns>0, or -EINVAL outside the handler.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_exchange_defer")]
+    [SuppressGCTransition]
+    internal static partial int ExchangeDefer(nint exchange);
+
+    /// <summary>
+    /// Answers the exchange: status, fields (the library adds Date, Content-Length or chunked and
+    /// Connection) and body, copied before it returns. From another thread it serializes the
+    /// answer, posts it to the worker and wakes the worker (a system call).
+    /// </summary>
+    /// <param name="exchange">The exchange; invalid once answered.</param>
+    /// <param name="status">100-599.</param>
+    /// <param name="fields">The fields.</param>
+    /// <param name="count">How many.</param>
+    /// <param name="body">The body's octets.</param>
+    /// <param name="length">Its length.</param>
+    /// <returns>0; -(0x3000 + HTTPASM_ERROR_*) for a refused status or field (nothing sent: answer
+    /// again); -EINVAL when already answered; -ENOMEM.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_exchange_respond")]
+    internal static partial int ExchangeRespond(nint exchange, ushort status, HttpAsmField* fields, uint count,
+                                                byte* body, nuint length);
+
+    /// <summary>
+    /// Refuses the request unprocessed, the way its version refuses (the owner's pick for overload):
+    /// HTTP/1.1 answers <paramref name="status"/> with no content and a Retry-After when
+    /// <paramref name="retryAfter"/> is not 0; HTTP/2 resets the stream with REFUSED_STREAM, which
+    /// lets the client retry it. Inside the handler or after a defer, from any thread; once, as an answer.
+    /// Footgun: only before the app saw the request (RFC 9113 8.7: a stream may be called unprocessed
+    /// only when that is guaranteed, since the client may send it again).
+    /// </summary>
+    /// <param name="exchange">The exchange; invalid once refused.</param>
+    /// <param name="status">400-599 (503 or 429).</param>
+    /// <param name="retryAfter">Retry-After in seconds; 0 sends none.</param>
+    /// <returns>0; -EINVAL for a status outside 400-599 or an exchange already answered; -ENOMEM.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_exchange_refuse")]
+    internal static partial int ExchangeRefuse(nint exchange, ushort status, uint retryAfter);
+
+    /// <summary>The TLS state of the exchange's connection, or null on a cleartext one.</summary>
+    /// <param name="exchange">The exchange.</param>
+    /// <returns>The connection's TLS state.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_exchange_tls")]
+    [SuppressGCTransition]
+    internal static partial nint ExchangeTls(nint exchange);
+
+    /// <summary>
+    /// Checks that the loaded library is the one these bindings were written for, as .NET checks a
+    /// native library's architecture: the ABI's version and the size of every mirrored structure.
+    /// </summary>
+    /// <exception cref="BadImageFormatException">The library is another version or its structures differ.</exception>
+    /// <exception cref="DllNotFoundException">libhttpasm.so is not next to the app (runtimes/linux-x64/native).</exception>
+    internal static void CheckAbi()
+    {
+        uint version = AbiVersionOfLibrary();
+        if (version != AbiVersion)
+            throw new BadImageFormatException($"libhttpasm.so's C ABI is version {version}; HttpAsm.AspNetCore.Kestrel was built for {AbiVersion}");
+        Check(StructField, sizeof(HttpAsmField), nameof(HttpAsmField));
+        Check(StructRequest, sizeof(HttpAsmRequest), nameof(HttpAsmRequest));
+        Check(StructServerOptions, sizeof(NativeServerOptions), nameof(NativeServerOptions));
+
+        // One structure: the library's size against this mirror's.
+        static void Check(uint id, int managed, string name)
+        {
+            uint native = StructSize(id);
+            if (native != (uint)managed)
+                throw new BadImageFormatException($"libhttpasm.so's {name} is {native} octets; this binding's is {managed}");
+        }
+    }
+}

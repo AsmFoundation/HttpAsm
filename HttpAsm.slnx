@@ -3,6 +3,10 @@
   <Folder Name="/src/">
     <Project Path="src/HttpAsm.Core/HttpAsm.Core.asmproj" Type="13B669BE-BB05-4DDF-9536-439F39A36129" />
     <Project Path="src/HttpAsm/HttpAsm.asmproj" Type="13B669BE-BB05-4DDF-9536-439F39A36129" />
+    <Project Path="src/HttpAsm.AspNetCore.Kestrel/HttpAsm.AspNetCore.Kestrel.csproj" />
+  </Folder>
+  <Folder Name="/benchmarks/">
+    <Project Path="benchmarks/aspnetcore/App/App.csproj" />
   </Folder>
   <Folder Name="/samples/">
     <Project Path="samples/Hello/Hello.asmproj" Type="13B669BE-BB05-4DDF-9536-439F39A36129" />

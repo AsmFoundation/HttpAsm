@@ -6590,13 +6590,13 @@ ID prefix reservation"). The owner left its name open.
      count, and each side wakes the other only when that side sleeps;
    - a bounded `Channel<T>`: full means refused, and N consumers set how many requests run at once;
    - a SemaphoreSlim coupled with an `Interlocked` count and a ConcurrentQueue "with large prefill"
-     (the owner's words; read as pre-sized at start, so that a burst never allocates a segment - to
-     be confirmed when it is built).
+     (the owner's words; built as read: pre-sized at start - a `ConcurrentQueue` made from 65,536
+     placeholders keeps that first segment - so a burst never allocates one).
 
    Each is delivered per request or in **batches per loop turn** (a turn's events cross into .NET in
-   one call). The way back matters as much: today an answer from another thread `malloc`s a
-   completion and writes the worker's eventfd for every answer, awake or not. That path was never
-   measured, and every decoupled request takes it.
+   one call). The way back matters as much: until P0 an answer from another thread `malloc`ed a
+   completion and wrote the worker's eventfd for every answer, awake or not; since P0 it rings only
+   a sleeping worker (P0's measurements, below).
 5. **Kestrel's settings, mirrored** (the owner's picks): HttpAsm's own options class, not sealed, with
    Kestrel's names and defaults, reading the same "Kestrel" configuration keys (Endpoints,
    EndpointDefaults, Certificates, Certificate, Url, Protocols, SslProtocols, ClientCertificateMode,
@@ -6643,6 +6643,47 @@ Kestrel's MaxRequestBodySize is 30,000,000), and answers with one whole response
   listener (new in ASP.NET Core 11); the `Microsoft.AspNetCore.Server.Kestrel` meter's 9 instruments,
   its EventSource and its log categories, under the same names.
 - **With M4:** HTTP/3, QUIC's options, Alt-Svc, WebTransport.
+
+**P0's measurements** (2026-12-05; `benchmarks/aspnetcore/`, whose README says how: the server on one
+core, five interleaved rounds of 10 s, CPU per request from `/proc`, paired ratios against Kestrel on
+the same app):
+
+- **Kestrel's share of a request** (`benchmarks/results/2026-12-05-2225-aspnetcore.md`): the app
+  driven in-process with no server costs 0.32 µs a request (`minimal`: routing and a string result);
+  Kestrel serving it costs 24.2 µs on HTTP/1.1, 2.8 pipelined and 4.2 on h2, so 88-99% of its CPU
+  is the server's. HttpAsm's network side (`samples/Hello`) plus the app alone is 3.4-4.0x cheaper:
+  the ceiling of any HttpAsm server.
+- **The models and the .NET hand-offs** (`benchmarks/results/2026-12-05-2250-aspnetcore.md`; Kestrel's
+  CPU per request over HttpAsm's server's, paired, `minimal`): Inlined 3.40x on HTTP/1.1, 2.51x on
+  h2, 2.28x on `/json`, 0.98x pipelined (16 requests a connection, which Kestrel's connection loop
+  also runs back to back). SinglethreadDecoupled behind the per-request handler, with any of the four
+  .NET hand-offs (the thread pool, pumps, `Channel<T>`, the SemaphoreSlim): 1.14-1.25x on HTTP/1.1,
+  0.74-0.78x on h2, 0.09-0.11x pipelined, the four within each other's noise. The hand-off's shape
+  does not matter; its round trip does - the defer, a pool thread woken on the server's one core,
+  the answer posted back with an eventfd write and the worker woken: 12-15 µs a request above
+  Inlined. Pipelining shows it worst, because HTTP/1.1 answers in order and each pipelined request
+  waits for its predecessor's round trip.
+- **Native rivals, built to cut that round trip:** an answer posted while its worker is busy rings
+  no eventfd (the worker announces its sleep with an `xchg` and looks at its queue once more; the
+  poster rings only a sleeping worker, and takes the queue at its turn's end otherwise); **batch
+  delivery** (`batch_handler`: the worker defers every request itself and calls the caller once per
+  turn with all of them); **ring delivery** (`ring_slots`: each worker publishes its turn's requests
+  into a single-producer ring and never calls the caller; one thread per worker takes them with
+  `httpasm_ring_take`, waiting on a futex that the worker wakes only while the taker sleeps; a full
+  ring refuses at once). Measured (`benchmarks/results/2026-12-05-2341-aspnetcore.md`; Kestrel's CPU
+  per request over each rival's, paired; HTTP/1.1, `/json`, h2, pipelined): **rings with the taker
+  running the app until its first await** 3.07x, 3.20x, 0.88x, 0.41x; **rings with the pool running
+  it** 2.57x, 2.63x, 0.76x, 0.36x; Inlined 2.67x, 3.09x, 1.69x, 0.97x; the per-request thread pool
+  1.12x, 1.27x, 0.56x, 0.10x; batch delivery 1.19x, 1.18x, 0.51x, 0.12x (one transition a turn, but
+  still a pool thread woken a request). The worker that never calls .NET is the win: on HTTP/1.1 the
+  rings beat even Inlined. Pipelining stays one request a connection at a time for every decoupled
+  rival (HTTP/1.1 answers in order). On the plain native path (`samples/Hello`, the tree's library
+  against the one before these changes, interleaved): 1.01x, 1.02x and 0.98x - no cost measurable.
+- **Refusing, as the owner picked:** `httpasm_exchange_refuse` answers HTTP/1.1 with 503 (or 429)
+  and Retry-After, explained by its reason phrase as every refusal of the library is, and resets an
+  HTTP/2 stream with REFUSED_STREAM (RFC 9113 8.7: the client may retry it). The caller vouches that
+  nothing acted on the request; the server refuses before the app runs, and a full ring before .NET
+  sees the request.
 
 HttpAsm keeps refusing bare LF line endings for now (RFC 9112 2.2 allows either; Kestrel 11 accepts
 and counts them), to revisit in P4. Open: the alias package's name; the .NET target frameworks;

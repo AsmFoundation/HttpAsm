@@ -1,0 +1,481 @@
+using System.Net;
+using System.Text;
+using HttpAsm.AspNetCore.Kestrel;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+
+namespace HttpAsm.Tests;
+
+/// <summary>
+/// HttpAsm.AspNetCore.Kestrel end to end (docs/DESIGN.md, section 7, "M5's server, pulled
+/// forward"): real ASP.NET Core apps served by libhttpasm.so's workers in this process, through each
+/// execution model and each of SinglethreadDecoupled's hand-off rivals, checked with HttpClient and
+/// with <see cref="RawConnection"/> where a client library would rewrite what is sent.
+/// </summary>
+/// <remarks>
+/// Run alone (<see cref="SerialCollection"/>): each test builds and starts an ASP.NET Core app, and over a
+/// hundred of them beside the parallel classes took enough CPU (JIT, start-up) to starve timing tests -
+/// ServerTests.ClosesIdleConnections, whose client keeps a 300 ms idle window open with a request every
+/// 150 ms, failed twice in six suites of the coverage run of 2026-12-06 and never in 30 runs alone.
+/// </remarks>
+[Collection(nameof(SerialCollection))]
+public sealed class AspNetCoreServerTests
+{
+    /// <summary>Every way P0 runs an app: Inlined, and SinglethreadDecoupled with each rival - the .NET
+    /// hand-offs behind the per-request handler, and the native ones (batch, ring, ringpool).</summary>
+    public static TheoryData<string> Models => new() { "inlined", "threadpool", "pumps", "channel", "semaphore", "batch", "ring", "ringpool" };
+
+    /// <summary>The running test's cancellation, passed to every call that takes one (xUnit1051).</summary>
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    /// <summary>
+    /// A minimal-API GET over HTTP/1.1: 200, the body, the framework's text/plain, a length, the
+    /// library's Date and the server's Server field - the same answer in every model.
+    /// </summary>
+    /// <param name="model">The model (or hand-off rival).</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [MemberData(nameof(Models))]
+    public async Task ServesAMinimalApi(string model)
+    {
+        Platform.RequireLinuxX64();
+        await using var host = await AppHost.StartAsync(model, app => app.MapGet("/", () => "Hello, World!"));
+        using HttpResponseMessage response = await host.Client.GetAsync("/", Ct);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("Hello, World!", await response.Content.ReadAsStringAsync(Ct));
+        Assert.Equal("text/plain; charset=utf-8", response.Content.Headers.ContentType?.ToString());
+        Assert.Equal(13, response.Content.Headers.ContentLength);
+        Assert.NotNull(response.Headers.Date);
+        Assert.Equal("HttpAsm", response.Headers.Server.ToString());
+    }
+
+    /// <summary>The same app over h2c (HTTP/2 with prior knowledge), which the server speaks on the same port.</summary>
+    /// <param name="model">The model (or hand-off rival).</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [MemberData(nameof(Models))]
+    public async Task ServesHttp2(string model)
+    {
+        Platform.RequireLinuxX64();
+        await using var host = await AppHost.StartAsync(model, app => app.MapGet("/", () => "Hello, World!"));
+        using var request = new HttpRequestMessage(HttpMethod.Get, "/") { Version = HttpVersion.Version20, VersionPolicy = HttpVersionPolicy.RequestVersionExact };
+        using HttpResponseMessage response = await host.Client.SendAsync(request, Ct);
+        Assert.Equal(HttpVersion.Version20, response.Version);
+        Assert.Equal("Hello, World!", await response.Content.ReadAsStringAsync(Ct));
+    }
+
+    /// <summary>
+    /// An endpoint that really awaits: Inlined defers the exchange in the handler and answers from the
+    /// thread the await resumes on; the decoupled rivals answer from theirs.
+    /// </summary>
+    /// <param name="model">The model (or hand-off rival).</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [MemberData(nameof(Models))]
+    public async Task AnswersAfterAnAwait(string model)
+    {
+        Platform.RequireLinuxX64();
+        await using var host = await AppHost.StartAsync(model, app => app.MapGet("/later", async () =>
+        {
+            await Task.Delay(20);
+            return "later";
+        }));
+        Assert.Equal("later", await host.Client.GetStringAsync("/later", Ct));
+    }
+
+    /// <summary>A request body reaches the app whole (100 KiB, read before the app runs) and is echoed back.</summary>
+    /// <param name="model">The model (or hand-off rival).</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [MemberData(nameof(Models))]
+    public async Task EchoesTheRequestBody(string model)
+    {
+        Platform.RequireLinuxX64();
+        await using var host = await AppHost.StartAsync(model, app => app.MapPost("/echo", async (Microsoft.AspNetCore.Http.HttpRequest request) =>
+        {
+            using var copy = new MemoryStream();
+            await request.Body.CopyToAsync(copy, Ct);
+            return Results.Bytes(copy.ToArray(), "application/octet-stream");
+        }));
+        byte[] body = new byte[100 * 1024];
+        new Random(5).NextBytes(body);
+        using HttpResponseMessage response = await host.Client.PostAsync("/echo", new ByteArrayContent(body), Ct);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(body, await response.Content.ReadAsByteArrayAsync(Ct));
+    }
+
+    /// <summary>A body past MaxRequestBodySize is answered 413 by the library; the app never runs.</summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task RefusesABodyPastTheLimit()
+    {
+        Platform.RequireLinuxX64();
+        int calls = 0;
+        await using var host = await AppHost.StartAsync("threadpool", app => app.MapPost("/", () => Interlocked.Increment(ref calls)),
+            options => options.MaxRequestBodySize = 1000);
+        using HttpResponseMessage response = await host.Client.PostAsync("/", new ByteArrayContent(new byte[2000]), Ct);
+        Assert.Equal(HttpStatusCode.RequestEntityTooLarge, response.StatusCode);
+        Assert.Equal(0, calls);
+    }
+
+    /// <summary>
+    /// The target as ASP.NET Core reads it: escapes decoded but "%2F", dot segments removed, UTF-8
+    /// read, the query raw. Sent on a raw socket: HttpClient would normalize the target first.
+    /// </summary>
+    /// <param name="target">What the client sends.</param>
+    /// <param name="expected">Request.Path and Request.QueryString as the app sees them, joined by '|'.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData("/", "/|")]
+    [InlineData("/a%20b", "/a b|")]
+    [InlineData("/a%2Fb", "/a%2Fb|")]
+    [InlineData("/a/./b/../c?x=%20", "/a/c|?x=%20")]
+    [InlineData("/caf%C3%A9", "/café|")]
+    [InlineData("/a/..", "/|")]
+    public async Task DecodesTheTarget(string target, string expected)
+    {
+        Platform.RequireLinuxX64();
+        await using var host = await AppHost.StartAsync("inlined", app => app.Run(context =>
+            context.Response.WriteAsync(context.Request.Path.Value + "|" + context.Request.QueryString.Value)));
+        using var connection = new RawConnection(host.Port);
+        connection.Send($"GET {target} HTTP/1.1\r\nHost: test\r\n\r\n");
+        RawResponse response = connection.ReadResponse();
+        Assert.Equal(200, response.Status);
+        Assert.Equal(expected, response.Text);
+    }
+
+    /// <summary>
+    /// Request fields reach the app and the app's fields leave: a value read back, and a field with two
+    /// values sent as two lines (as Kestrel sends each value of a repeated field).
+    /// </summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task PassesFieldsBothWays()
+    {
+        Platform.RequireLinuxX64();
+        await using var host = await AppHost.StartAsync("inlined", app => app.Run(context =>
+        {
+            context.Response.Headers["X-Echo"] = context.Request.Headers["X-Test"];
+            context.Response.Headers.Append("X-Two", "one");
+            context.Response.Headers.Append("X-Two", "two");
+            return Task.CompletedTask;
+        }));
+        using var connection = new RawConnection(host.Port);
+        connection.Send("GET / HTTP/1.1\r\nHost: test\r\nX-Test: abc\r\n\r\n");
+        RawResponse response = connection.ReadResponse();
+        Assert.Equal("abc", response.Field("X-Echo"));
+        Assert.Equal(new[] { "one", "two" }, response.Fields.Where(f => f.Name == "X-Two").Select(f => f.Value));
+    }
+
+    /// <summary>An app that throws before its answer starts gets a 500 with nothing else, in every model.</summary>
+    /// <param name="model">The model (or hand-off rival).</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [MemberData(nameof(Models))]
+    public async Task AnswersAThrowingApp500(string model)
+    {
+        Platform.RequireLinuxX64();
+        await using var host = await AppHost.StartAsync(model, app => app.Run(FailingApp));
+        using HttpResponseMessage response = await host.Client.GetAsync("/", Ct);
+        Assert.Equal(HttpStatusCode.InternalServerError, response.StatusCode);
+        Assert.Empty(await response.Content.ReadAsByteArrayAsync(Ct));
+    }
+
+    /// <summary>An app that fails synchronously, before writing anything.</summary>
+    /// <param name="context">Unused.</param>
+    /// <returns>Never returns.</returns>
+    /// <exception cref="InvalidOperationException">Always: the failure the server must turn into a 500.</exception>
+    private static Task FailingApp(HttpContext context) => throw new InvalidOperationException("the app's own failure");
+
+    /// <summary>OnStarting runs before the answer leaves (its field is in it); OnCompleted runs after.</summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task RunsTheAnswersCallbacks()
+    {
+        Platform.RequireLinuxX64();
+        var completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var host = await AppHost.StartAsync("threadpool", app => app.Run(context =>
+        {
+            context.Response.OnStarting(() =>
+            {
+                context.Response.Headers["X-Started"] = "yes";
+                return Task.CompletedTask;
+            });
+            context.Response.OnCompleted(() =>
+            {
+                completed.SetResult();
+                return Task.CompletedTask;
+            });
+            return context.Response.WriteAsync("body");
+        }));
+        using HttpResponseMessage response = await host.Client.GetAsync("/", Ct);
+        Assert.Equal("yes", response.Headers.GetValues("X-Started").Single());
+        await completed.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct);
+    }
+
+    /// <summary>
+    /// Past MaxRequestsInFlight the request is refused before the app sees it, with the configured status
+    /// and Retry-After; once the request in flight is answered, the next one is served again. Through
+    /// the per-request handler, and through the native rivals, whose requests come deferred already.
+    /// </summary>
+    /// <param name="model">The hand-off rival.</param>
+    /// <param name="status">The refusal's status: 503 (the default) or 429.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData("threadpool", 503)]
+    [InlineData("threadpool", 429)]
+    [InlineData("batch", 429)]
+    [InlineData("ring", 503)]
+    [InlineData("ringpool", 429)]
+    public async Task RefusesPastTheAdmissionLimit(string model, int status)
+    {
+        Platform.RequireLinuxX64();
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var host = await AppHost.StartAsync(model, app => app.MapGet("/", async () =>
+        {
+            entered.TrySetResult();
+            await release.Task;
+            return "served";
+        }), options =>
+        {
+            options.Admission.MaxRequestsInFlight = 1;
+            options.Admission.RejectionStatusCode = status;
+        });
+        Task<string> first = host.Client.GetStringAsync("/", Ct);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct);
+        using (HttpResponseMessage refused = await host.Client.GetAsync("/", Ct))
+        {
+            Assert.Equal(status, (int)refused.StatusCode);
+            Assert.Equal("1", refused.Headers.GetValues("Retry-After").Single());
+        }
+        release.SetResult();
+        Assert.Equal("served", await first.WaitAsync(TimeSpan.FromSeconds(10), Ct));
+        Assert.Equal("served", await host.Client.GetStringAsync("/", Ct));
+    }
+
+    /// <summary>
+    /// Over HTTP/2 the admission refuses with a REFUSED_STREAM reset (RFC 9113 8.7: unprocessed, so the
+    /// client may retry), not a status (the owner's pick): with one request held in flight at a limit of
+    /// one, the next stream is reset; once the first is answered, a new stream is served. Inside the
+    /// handler (Inlined), behind it (ThreadPool) and on a ring's taker (Ring).
+    /// </summary>
+    /// <param name="model">The model or rival.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData("inlined")]
+    [InlineData("threadpool")]
+    [InlineData("ring")]
+    public async Task RefusesHttp2StreamsPastTheAdmissionLimit(string model)
+    {
+        Platform.RequireLinuxX64();
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var host = await AppHost.StartAsync(model, app => app.MapGet("/", async () =>
+        {
+            entered.TrySetResult();
+            await release.Task;
+            return "served";
+        }), options => options.Admission.MaxRequestsInFlight = 1);
+        try
+        {
+            using var c = new H2Connection(host.Port);
+            c.SendRequest(1);
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct);
+            c.SendRequest(3);
+            Assert.Equal(H2Connection.RefusedStream, c.ExpectReset(3));     // nothing else is sent before it
+            release.SetResult();
+            Assert.Equal("served", Encoding.UTF8.GetString(c.ReadResponse(1).Body));
+            c.SendRequest(5);
+            Assert.Equal("served", Encoding.UTF8.GetString(c.ReadResponse(5).Body));
+        }
+        finally
+        {
+            release.TrySetResult();             // a failing test must not leave its request held at dispose
+        }
+    }
+
+    /// <summary>
+    /// The Ring rival's full ring is refused by the worker itself, before .NET sees the request: a
+    /// request that blocks holds the one taker and the ring's 16 slots fill behind it; then an HTTP/2
+    /// stream is reset with REFUSED_STREAM (the client may retry it), and an HTTP/1.1 request gets the
+    /// admission's 429 with Retry-After 30. Once released, every request the ring held is served.
+    /// </summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task RefusesWhatTheRingCannotHold()
+    {
+        Platform.RequireLinuxX64();
+        using var release = new ManualResetEventSlim();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var host = await AppHost.StartAsync("ring", app => app.Run(context =>
+        {
+            if (context.Request.Path == "/block")
+            {
+                entered.TrySetResult();
+                release.Wait();                 // on the taker: its ring fills behind this request
+            }
+            return context.Response.WriteAsync("served");
+        }), options =>
+        {
+            options.Workers = 1;
+            options.RingSlots = 16;
+            options.Admission.RejectionStatusCode = 429;
+            options.Admission.RetryAfter = TimeSpan.FromSeconds(30);
+        });
+        try
+        {
+            using var c = new H2Connection(host.Port);
+            c.SendRequest(1, path: "/block");
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct);
+            // Sixteen more fill the ring behind the held taker. The PING after them, in the same send,
+            // orders what follows: its ACK means they were read in that turn of the worker, which
+            // publishes them before it reads anything sent after the ACK.
+            c.SendFrames([.. Enumerable.Range(1, 16).Select(i =>
+                (H2Connection.Headers, H2Connection.EndHeaders | H2Connection.EndStream, 1 + 2 * i, c.RequestBlock("GET", "/"))),
+                (H2Connection.Ping, 0, 0, new byte[8])]);
+            c.Expect(H2Connection.Ping);
+            c.SendRequest(1 + 2 * 17);
+            Assert.Equal(H2Connection.RefusedStream, c.ExpectReset(1 + 2 * 17));
+            using (var h1 = new RawConnection(host.Port))
+            {
+                h1.Send("GET / HTTP/1.1\r\nHost: test\r\n\r\n");
+                RawResponse refused = h1.ReadResponse();
+                Assert.Equal(429, refused.Status);
+                Assert.Equal("30", refused.Field("Retry-After"));
+            }
+            release.Set();
+            for (int i = 0; i <= 16; i++)
+                Assert.Equal("served", Encoding.UTF8.GetString(c.ReadResponse(1 + 2 * i).Body));
+        }
+        finally
+        {
+            release.Set();                      // a failing test must not leave the taker held at dispose
+        }
+    }
+
+    /// <summary>
+    /// The fields the library writes itself (Content-Length, Date, Connection) come out once, whatever
+    /// the app set: an app's copy is dropped, not sent beside the library's.
+    /// </summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task SendsTheLibrarysFieldsOnce()
+    {
+        Platform.RequireLinuxX64();
+        await using var host = await AppHost.StartAsync("inlined", app => app.Run(context =>
+        {
+            context.Response.ContentLength = 4;
+            context.Response.Headers.Date = "Thu, 01 Jan 1970 00:00:00 GMT";
+            context.Response.Headers.Connection = "keep-alive";
+            return context.Response.WriteAsync("body");
+        }));
+        using var connection = new RawConnection(host.Port);
+        connection.Send("GET / HTTP/1.1\r\nHost: test\r\n\r\n");
+        RawResponse response = connection.ReadResponse();
+        Assert.Equal("4", response.Field("Content-Length"));
+        Assert.NotEqual("Thu, 01 Jan 1970 00:00:00 GMT", response.Field("Date"));
+        Assert.Equal("body", response.Text);
+    }
+
+    /// <summary>A HEAD is answered without a body (the library leaves it out).</summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task AnswersHeadWithoutABody()
+    {
+        Platform.RequireLinuxX64();
+        await using var host = await AppHost.StartAsync("inlined", app => app.Run(context => context.Response.WriteAsync("body")));
+        using var connection = new RawConnection(host.Port);
+        connection.Send("HEAD / HTTP/1.1\r\nHost: test\r\n\r\n");
+        RawResponse response = connection.ReadResponse(head: true);
+        Assert.Equal(200, response.Status);
+        Assert.Empty(response.Body);
+    }
+
+    /// <summary>Listening on port 0, the server reports the port the kernel chose to hosting.</summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task ReportsTheBoundPort()
+    {
+        Platform.RequireLinuxX64();
+        await using var host = await AppHost.StartAsync("inlined", app => app.MapGet("/", () => "ok"));
+        Assert.NotEqual(0, host.Port);
+        Assert.Equal("ok", await host.Client.GetStringAsync("/", Ct));
+    }
+
+    /// <summary>
+    /// One app on HttpAsm's server for a test: started on 127.0.0.1 with a free port and two workers,
+    /// with an HttpClient on its address; disposing stops and frees it.
+    /// </summary>
+    private sealed class AppHost : IAsyncDisposable
+    {
+        /// <summary>The running app.</summary>
+        private readonly WebApplication _app;
+
+        /// <summary>A started app's handle.</summary>
+        /// <param name="app">The app.</param>
+        /// <param name="port">The port it listens on.</param>
+        private AppHost(WebApplication app, int port)
+        {
+            _app = app;
+            Port = port;
+            Client = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
+        }
+
+        /// <summary>The port the server listens on.</summary>
+        public int Port { get; }
+
+        /// <summary>A client for the app's address.</summary>
+        public HttpClient Client { get; }
+
+        /// <summary>
+        /// Builds and starts an app on HttpAsm's server.
+        /// </summary>
+        /// <param name="model">"inlined", or a hand-off rival's name for SinglethreadDecoupled.</param>
+        /// <param name="map">Adds the app's endpoints or middleware.</param>
+        /// <param name="configure">Further server settings, or null.</param>
+        /// <returns>The started app.</returns>
+        /// <exception cref="Exception">Whatever starting the app throws.</exception>
+        public static async Task<AppHost> StartAsync(string model, Action<WebApplication> map, Action<HttpAsmServerOptions>? configure = null)
+        {
+            WebApplicationBuilder builder = WebApplication.CreateSlimBuilder();
+            builder.Logging.ClearProviders();
+            builder.WebHost.UseHttpAsm(options =>
+            {
+                options.Listen(IPAddress.Loopback, 0);
+                options.Workers = 2;
+                options.ExecutionModel = model == "inlined" ? HttpAsmExecutionModel.Inlined : HttpAsmExecutionModel.SinglethreadDecoupled;
+                options.HandOff = model switch
+                {
+                    "pumps" => HandOffKind.Pumps,
+                    "channel" => HandOffKind.Channel,
+                    "semaphore" => HandOffKind.Semaphore,
+                    "batch" => HandOffKind.Batch,
+                    "ring" => HandOffKind.Ring,
+                    "ringpool" => HandOffKind.RingPool,
+                    _ => HandOffKind.ThreadPool,
+                };
+                configure?.Invoke(options);
+            });
+            WebApplication app = builder.Build();
+            map(app);
+            await app.StartAsync(Ct);
+            string address = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single();
+            return new AppHost(app, new Uri(address).Port);
+        }
+
+        /// <summary>Stops the app and frees the server.</summary>
+        /// <returns>The stop.</returns>
+        public async ValueTask DisposeAsync()
+        {
+            Client.Dispose();
+            await _app.StopAsync();
+            await _app.DisposeAsync();
+        }
+    }
+}

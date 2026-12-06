@@ -1,0 +1,281 @@
+using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using HttpAsm.AspNetCore.Kestrel.Interop;
+using HttpAsm.AspNetCore.Kestrel.Internal;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+
+namespace HttpAsm.AspNetCore.Kestrel;
+
+/// <summary>
+/// An ASP.NET Core server that replaces Kestrel: libhttpasm.so's assembly workers own the
+/// connections (TLS, HTTP/1.1 and HTTP/2 parsing and framing, refusals), and the app runs where
+/// <see cref="HttpAsmServerOptions.ExecutionModel"/> says. Registered by <c>UseHttpAsm()</c>.
+/// </summary>
+/// <remarks>
+/// <para>Linux x64 only: elsewhere <see cref="StartAsync{TContext}"/> refuses to start, naming the fix
+/// (the owner's "refuse everywhere", 2026-12-05).</para>
+/// <para>P0's scope: one IPv4 cleartext endpoint per server, request bodies read whole before the app
+/// runs (up to <see cref="HttpAsmServerOptions.MaxRequestBodySize"/>), whole answers. P1 brings
+/// several listeners, IPv6 and HTTPS; P2 streaming; P3 upgrades (docs/DESIGN.md, section 7).</para>
+/// </remarks>
+public class HttpAsmServer : IServer
+{
+    /// <summary>The server's settings.</summary>
+    private readonly HttpAsmServerOptions _options;
+    /// <summary>Where the server logs.</summary>
+    private readonly ILogger _logger;
+    /// <summary>The addresses hosting asked for (--urls), replaced by the bound one once started.</summary>
+    private readonly ServerAddressesFeature _addresses = new();
+    /// <summary>The native server; 0 before start and after dispose.</summary>
+    private nint _server;
+    /// <summary>The dispatcher the native handler reaches through <see cref="_handle"/>.</summary>
+    private Dispatcher? _dispatcher;
+    /// <summary>Keeps the dispatcher alive and addressable from assembly while the server lives.</summary>
+    private GCHandle _handle;
+
+    /// <summary>A server with these settings, not started (hosting makes it).</summary>
+    /// <param name="options">The settings.</param>
+    /// <param name="loggerFactory">Where the server logs.</param>
+    /// <exception cref="ArgumentNullException">An argument is null.</exception>
+    public HttpAsmServer(IOptions<HttpAsmServerOptions> options, ILoggerFactory loggerFactory)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(loggerFactory);
+        _options = options.Value;
+        _logger = loggerFactory.CreateLogger("HttpAsm.AspNetCore.Kestrel");
+        Features.Set<IServerAddressesFeature>(_addresses);
+    }
+
+    /// <summary>The server's features: its addresses (<see cref="IServerAddressesFeature"/>).</summary>
+    public IFeatureCollection Features { get; } = new FeatureCollection();
+
+    /// <summary>
+    /// Starts serving the app: checks the platform and the library, binds the endpoint, starts the
+    /// workers, and reports the bound address to hosting.
+    /// </summary>
+    /// <typeparam name="TContext">Hosting's per-request context type.</typeparam>
+    /// <param name="application">The app, wrapped by hosting.</param>
+    /// <param name="cancellationToken">Unused: starting does not wait on anything cancellable.</param>
+    /// <returns>A completed task once the workers listen.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="application"/> is null.</exception>
+    /// <exception cref="PlatformNotSupportedException">Not Linux x64.</exception>
+    /// <exception cref="BadImageFormatException">libhttpasm.so is another ABI version.</exception>
+    /// <exception cref="NotSupportedException">An endpoint or setting P0 cannot serve yet (the message names it).</exception>
+    /// <exception cref="IOException">The native server could not be made or bound (the errno's text: an address in use, ...).</exception>
+    /// <exception cref="InvalidOperationException">The server was started already.</exception>
+    public unsafe Task StartAsync<TContext>(IHttpApplication<TContext> application, CancellationToken cancellationToken)
+        where TContext : notnull
+    {
+        ArgumentNullException.ThrowIfNull(application);
+        if (_server != 0)
+            throw new InvalidOperationException("The server has already started.");
+        if (!OperatingSystem.IsLinux() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
+            throw new PlatformNotSupportedException(
+                $"HttpAsm.AspNetCore.Kestrel runs on Linux x64 only; this process is {RuntimeInformation.OSDescription} {RuntimeInformation.ProcessArchitecture}. " +
+                "Run the app on Linux x64 (WSL, a container), or serve it with Kestrel here (UseKestrel).");
+        Native.CheckAbi();
+        IPEndPoint endpoint = ResolveEndpoint();
+        if (_options.MaxRequestBodySize <= 0)
+            throw new NotSupportedException("HttpAsmServerOptions.MaxRequestBodySize must be positive: request bodies are read whole until streaming comes (P2).");
+
+        var dispatcher = new Dispatcher<TContext>(application, _options, _logger);
+        _handle = GCHandle.Alloc(dispatcher);
+        _dispatcher = dispatcher;
+        NativeServerOptions settings = default;
+        // How the library hands requests over: exactly one of the three (P0's native rivals pick the
+        // last two; the library refuses a server with none or two).
+        switch (dispatcher.Delivery)
+        {
+            case NativeDelivery.Batch:
+                settings.BatchHandler = &OnBatch;
+                break;
+            case NativeDelivery.Ring:
+                settings.RingSlots = (uint)_options.RingSlots;
+                // A full ring is refused by the worker itself, with the admission's answer.
+                settings.RefusalStatus = (ushort)dispatcher.RefusalStatus;
+                settings.RefusalRetryAfter = dispatcher.RefusalRetryAfterSeconds;
+                break;
+            default:
+                settings.Handler = &OnRequest;
+                break;
+        }
+        settings.Context = (void*)GCHandle.ToIntPtr(_handle);
+        settings.MaxBody = (ulong)_options.MaxRequestBodySize;
+        settings.Workers = (uint)Math.Max(0, _options.Workers);
+        // The library takes the IPv4 address in network order: the octets as they are in memory.
+        settings.BindAddress = BitConverter.ToUInt32(endpoint.Address.GetAddressBytes());
+        settings.Port = (ushort)endpoint.Port;
+
+        int error = 0;
+        nint server = Native.ServerCreate(&settings, &error);
+        if (server == 0)
+        {
+            _handle.Free();
+            throw new IOException($"HttpAsm could not make its server: {Errno(-error)}");
+        }
+        int started = Native.ServerStart(server);
+        if (started < 0)
+        {
+            Native.ServerDestroy(server);
+            _handle.Free();
+            throw new IOException($"Failed to bind to address http://{endpoint}: {Errno(-started)}");
+        }
+        _server = server;
+        // Ring delivery: the requests wait in the rings until their takers run (after the start, so
+        // that a restarted ring is open before its taker looks).
+        if (dispatcher.Delivery == NativeDelivery.Ring)
+            dispatcher.StartTakers(server);
+        ushort port = Native.ServerPort(server);
+        _addresses.Addresses.Clear();
+        _addresses.Addresses.Add($"http://{endpoint.Address}:{port}");
+        _logger.LogInformation("Now listening on: http://{Address}:{Port} ({Model}, {Workers} workers)",
+            endpoint.Address, port, _options.ExecutionModel, _options.Workers > 0 ? _options.Workers : Environment.ProcessorCount);
+        return Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// Stops accepting and lets requests in flight finish (the library waits up to 5 seconds), on a
+    /// thread-pool thread: the native stop blocks until every worker has exited.
+    /// </summary>
+    /// <param name="cancellationToken">Not honoured yet: the library's drain is fixed at 5 seconds
+    /// (honouring the host's token is P4's).</param>
+    /// <returns>The stop.</returns>
+    public Task StopAsync(CancellationToken cancellationToken)
+    {
+        nint server = _server;
+        return server == 0 ? Task.CompletedTask : Task.Run(() => Native.ServerStop(server), CancellationToken.None);
+    }
+
+    /// <summary>
+    /// Stops the server if it runs and frees it - once every request in flight was answered. An
+    /// answer after the free would write freed memory, so a server whose app never finishes a
+    /// request within 5 seconds is left allocated (and logged) instead. Under ring delivery the
+    /// takers end first (the stop closed their rings; they take what was left): a taker waiting in
+    /// the library reads its ring, which the free releases.
+    /// </summary>
+    public void Dispose()
+    {
+        nint server = _server;
+        if (server == 0)
+            return;
+        _server = 0;
+        Native.ServerStop(server);
+        if (!_dispatcher!.JoinTakers(TimeSpan.FromSeconds(5)))
+        {
+            _logger.LogError("A ring's taker was still running 5 seconds after the stop: the native server is left allocated so it cannot read freed memory.");
+            return;
+        }
+        var clock = Stopwatch.StartNew();
+        while (_dispatcher.InFlight > 0 && clock.Elapsed < TimeSpan.FromSeconds(5))
+            Thread.Sleep(10);
+        if (_dispatcher.InFlight > 0)
+        {
+            _logger.LogError("{Count} requests were still running 5 seconds after the stop: the native server is left allocated so their answers cannot write freed memory.",
+                _dispatcher.InFlight);
+            return;
+        }
+        Native.ServerDestroy(server);
+        _handle.Free();
+        GC.SuppressFinalize(this);
+    }
+
+    /// <summary>
+    /// The endpoint to serve: the one set in code (Listen), else the one hosting asked for (--urls,
+    /// ASPNETCORE_URLS), else Kestrel's default, http://localhost:5000. P0 serves exactly one IPv4
+    /// cleartext endpoint.
+    /// </summary>
+    /// <returns>The endpoint.</returns>
+    /// <exception cref="NotSupportedException">Several endpoints, HTTPS, IPv6 or a Unix socket (P1).</exception>
+    private IPEndPoint ResolveEndpoint()
+    {
+        IReadOnlyList<IPEndPoint> code = _options.ListenEndpoints;
+        if (code.Count > 0)
+        {
+            if (_addresses.Addresses.Count > 0 && !_addresses.PreferHostingUrls)
+                _logger.LogWarning("Overriding address(es) '{Addresses}'. Binding to endpoints defined via Listen instead.",
+                    string.Join(", ", _addresses.Addresses));
+            if (code.Count > 1)
+                throw new NotSupportedException($"HttpAsm serves one endpoint per server so far ({code.Count} were set): several listeners come with P1.");
+            return code[0];
+        }
+        string url = _addresses.Addresses.Count switch
+        {
+            0 => "http://localhost:5000",
+            1 => _addresses.Addresses.First(),
+            _ => throw new NotSupportedException($"HttpAsm serves one endpoint per server so far ({string.Join(", ", _addresses.Addresses)}): several listeners come with P1."),
+        };
+        BindingAddress address = BindingAddress.Parse(url);
+        if (address.IsUnixPipe)
+            throw new NotSupportedException($"HttpAsm does not listen on Unix sockets yet ({url}): they come with P4.");
+        if (!string.Equals(address.Scheme, "http", StringComparison.OrdinalIgnoreCase))
+            throw new NotSupportedException($"HttpAsm serves cleartext HTTP so far ({url}): HTTPS endpoints come with P1.");
+        IPAddress ip = address.Host switch
+        {
+            "localhost" => IPAddress.Loopback,
+            "*" or "+" => IPAddress.Any,
+            _ when IPAddress.TryParse(address.Host, out IPAddress? parsed) => parsed,
+            _ => throw new NotSupportedException($"HttpAsm binds IP addresses, not host names ({url})."),
+        };
+        if (ip.AddressFamily != AddressFamily.InterNetwork)
+            throw new NotSupportedException($"HttpAsm serves IPv4 endpoints so far ({url}): IPv6 comes with P1.");
+        return new IPEndPoint(ip, address.Port);
+    }
+
+    /// <summary>An errno's name for a message.</summary>
+    /// <param name="errno">The positive errno.</param>
+    /// <returns>Its text (Marshal's), with the number.</returns>
+    private static string Errno(int errno) => $"{Marshal.GetPInvokeErrorMessage(errno)} (errno {errno})";
+
+    /// <summary>
+    /// The native handler: libhttpasm.so calls it on a worker for each complete request, with the
+    /// dispatcher's handle as its context. No exception may cross back into assembly, so anything
+    /// thrown here answers 500 (harmless if the request was answered already: the library refuses a
+    /// second answer).
+    /// </summary>
+    /// <param name="context">The dispatcher's <see cref="GCHandle"/>.</param>
+    /// <param name="exchange">The request's exchange.</param>
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static unsafe void OnRequest(void* context, nint exchange)
+    {
+        try
+        {
+            ((Dispatcher)GCHandle.FromIntPtr((nint)context).Target!).OnRequest(exchange);
+        }
+        catch
+        {
+            Native.ExchangeRespond(exchange, 500, null, 0, null, 0);
+        }
+    }
+
+    /// <summary>
+    /// The native batch handler (P0's Batch rival): libhttpasm.so calls it on a worker once per turn
+    /// of its loop with the turn's requests, each deferred already. The dispatcher catches per
+    /// request; anything thrown past it answers every request of the turn 500 here, so nothing
+    /// crosses back into assembly (an answered one refuses the second answer, and its memory is
+    /// still valid: the worker frees nothing while it is in this call).
+    /// </summary>
+    /// <param name="context">The dispatcher's <see cref="GCHandle"/>.</param>
+    /// <param name="exchanges">The turn's exchanges, valid during the call (each until answered).</param>
+    /// <param name="count">How many.</param>
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static unsafe void OnBatch(void* context, nint* exchanges, uint count)
+    {
+        try
+        {
+            ((Dispatcher)GCHandle.FromIntPtr((nint)context).Target!).OnBatch(exchanges, count);
+        }
+        catch
+        {
+            for (uint i = 0; i < count; i++)
+                Native.ExchangeRespond(exchanges[i], 500, null, 0, null, 0);
+        }
+    }
+}

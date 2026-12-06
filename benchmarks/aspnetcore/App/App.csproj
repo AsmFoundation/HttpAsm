@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <!--
+    The ASP.NET Core app the ASP.NET Core server's measurements run (benchmarks/aspnetcore/README.md,
+    docs/DESIGN.md section 7, "M5's server, pulled forward"): one app, served by Kestrel over loopback
+    sockets, or driven in-process with no server at all (the app's own cost), and later by HttpAsm's
+    server, so the CPU each one spends per request can be told apart. Built on the host (Windows or
+    Linux), run on Linux (benchmarks/aspnetcore/aspnetcore.sh, in WSL on the owner's PC).
+  -->
+  <PropertyGroup>
+    <!-- net10.0: what CI installs and what WSL's ~/.dotnet holds (ASP.NET Core 10.0.3, 2026-12-05). -->
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <!-- No ICU on the measuring machine's side, and none needed: every string here is ASCII. -->
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <IsPackable>false</IsPackable>
+    <AssemblyName>aspnetcore-bench</AssemblyName>
+    <RootNamespace>HttpAsm.Benchmarks.AspNetCore</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- HttpAsm's server, the third way to serve the app (its internals are visible to this
+         assembly, so the measurements can pick the hand-off rivals). -->
+    <ProjectReference Include="../../../src/HttpAsm.AspNetCore.Kestrel/HttpAsm.AspNetCore.Kestrel.csproj" />
+  </ItemGroup>
+</Project>

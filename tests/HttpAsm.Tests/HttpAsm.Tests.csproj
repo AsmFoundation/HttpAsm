@@ -35,6 +35,9 @@
   <ItemGroup>
     <!-- libhttpasm.so, delivered by AsmFoundation.Sdk to runtimes/linux-x64/native/. -->
     <ProjectReference Include="../../src/HttpAsm/HttpAsm.asmproj" />
+    <!-- The ASP.NET Core server (AspNetCoreServerTests); its internals are visible here, so the tests
+         can run every hand-off rival. -->
+    <ProjectReference Include="../../src/HttpAsm.AspNetCore.Kestrel/HttpAsm.AspNetCore.Kestrel.csproj" />
   </ItemGroup>
 
   <ItemGroup>
