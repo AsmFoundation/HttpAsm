@@ -549,12 +549,19 @@ ha_quic_rtt:
     jae     .delay
     mov     [rbx + ha_quic_conn.min_rtt], rsi
 .delay:
-    ; ack_delay = the field << the peer's exponent, capped at its max_ack_delay once confirmed.
-    mov     rcx, [rbx + ha_quic_conn.peer + httpasm_quic_params.ack_delay_exponent]
-    cmp     rcx, 20
-    jbe     .exponent
-    mov     ecx, 3
+    ; ack_delay = the field << the peer's exponent - its default, 3, until the peer's parameters
+    ; are read (18.2: an absent ack_delay_exponent is 3; .peer is zero before) - capped at its
+    ; max_ack_delay once confirmed. The field is held to 2^40 first (12 days: any delay that long
+    ; leaves less than min_rtt, so it is never subtracted) so the shift by 20 at most cannot wrap.
+    mov     ecx, HTTPASM_QUIC_TP_DEFAULT_ACK_EXPONENT
+    test    dword [rbx + ha_quic_conn.flags], QF_PEER_PARAMS
+    jz      .exponent
+    mov     rcx, [rbx + ha_quic_conn.peer + httpasm_quic_params.ack_delay_exponent] ; (20 at most:
+                                            ; httpasm_quic_params_read refused more)
 .exponent:
+    mov     rax, 1 << 40
+    cmp     rdx, rax
+    cmova   rdx, rax
     shl     rdx, cl
     test    dword [rbx + ha_quic_conn.flags], QF_CONFIRMED
     jz      .adjust

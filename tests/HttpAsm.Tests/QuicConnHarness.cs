@@ -138,6 +138,10 @@ internal sealed unsafe class QuicSide : IDisposable
     /// <summary>The address token key's 16 octets (empty without one).</summary>
     public byte[] TokenKeyOctets { get; } = [];
 
+    /// <summary>The address token key as the configuration points at it (null without one): what a test seals crafted
+    /// tokens under (httpasm_quic_token_seal), to reach every rule a server judges a token by.</summary>
+    public AesGcmKey* TokenKey => tokenKey;
+
     /// <summary>
     /// Our transport parameters by default: an idle timeout, flow control a handshake test never meets, three
     /// unidirectional streams - the values a real HTTP/3 endpoint sends; the four that have defaults are left absent.
@@ -930,6 +934,93 @@ internal sealed class QuicLink : IDisposable
 }
 
 /// <summary>
+/// A QUIC server forged from the step 3 TLS harness (M4 step 4a-2), so a test chooses every transport parameter a client
+/// judges: the client's first datagrams opened with the tests' own Initial keys, their ClientHello given to a raw TLS
+/// server (<see cref="TlsServerHarness"/> in QUIC mode, its parameters the test's), and its flight - the ServerHello in an
+/// Initial packet, EncryptedExtensions to Finished in a Handshake packet, under keys from the client's ID and the raw
+/// server's own secrets - coalesced in one datagram back. The client completes its TLS handshake on it and then judges
+/// the parameters (ha_quic_peer_params).
+/// </summary>
+internal sealed unsafe class ForgedServer : IDisposable
+{
+    /// <summary>The forged server's Source Connection ID.</summary>
+    public static readonly byte[] Id = [0xf5, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07];
+
+    /// <summary>The raw TLS server.</summary>
+    public TlsServerHarness Tls { get; }
+
+    /// <summary>Starts the raw TLS server with the parameters given.</summary>
+    /// <param name="world">The world (protocols, resumption).</param>
+    /// <param name="parameters">The transport parameters it sends, encoded (TlsQuic.Parameters).</param>
+    public ForgedServer(QuicWorld world, byte[] parameters) => Tls = world.Server(parameters: parameters);
+
+    /// <summary>The flight's pieces as the last <see cref="Answer"/> took them: the ServerHello's octets, the Handshake
+    /// level's (EncryptedExtensions to Finished), and the Handshake secrets (the raw server's write and read) with their
+    /// suite - what a test builds its own packets from (split, reordered, acknowledged).</summary>
+    public (byte[] Initial, byte[] Handshake, byte[] WriteSecret, byte[] ReadSecret, int Suite) Last { get; private set; }
+
+    /// <summary>
+    /// The server's answer to a client's first flight: the ClientHello read back from the client's Initial packets (the
+    /// tests' keys from <paramref name="dcid"/>), given to the raw TLS server, and its flight sealed into an Initial and a
+    /// Handshake packet coalesced in one datagram to the client's ID.
+    /// </summary>
+    /// <param name="flight">The client's datagrams.</param>
+    /// <param name="dcid">The Destination ID the client's Initials carry (their keys' input).</param>
+    /// <param name="clientId">The client's Source ID (the forged packets' Destination).</param>
+    /// <param name="version">The version to answer in.</param>
+    /// <returns>The datagram.</returns>
+    /// <exception cref="InvalidOperationException">The raw server did not take the hello, or gave no flight.</exception>
+    public byte[] Answer(List<byte[]> flight, byte[] dcid, byte[] clientId, uint version = QuicApi.V1)
+    {
+        var track = new QuicWire.Track();
+        var hello = new SortedDictionary<ulong, byte[]>();
+        foreach (byte[] d in flight)
+        {
+            foreach (QuicWire.Packet p in QuicWire.Read(d, true, null, [dcid], Id.Length, track))
+            {
+                foreach (QuicModel.Frame f in p.Frames.Where(f => f.Type == 0x06))
+                {
+                    hello[f.V1] = f.Data!;
+                }
+            }
+        }
+
+        byte[] octets = [.. hello.Values.SelectMany(v => v)];
+        TlsServerHarness.Received received = Tls.QuicReceive(0, octets);
+        if (received.Answer < 0)
+        {
+            throw new InvalidOperationException($"the raw server refused the hello ({received.Answer})");
+        }
+
+        List<(int Level, byte[] Octets)> chunks = TlsQuic.Take(Tls.ConnectionPointer);
+        byte[] initial = [.. chunks.Where(c => c.Level == 0).SelectMany(c => c.Octets)];
+        byte[] handshake = [.. chunks.Where(c => c.Level == 2).SelectMany(c => c.Octets)];
+        if (initial.Length == 0 || handshake.Length == 0)
+        {
+            throw new InvalidOperationException("the raw server gave no flight");
+        }
+
+        (int answer, byte[] secret, uint suite) = TlsQuic.Secret(Tls.ConnectionPointer, 2, 1);
+        (int readAnswer, byte[] read, _) = TlsQuic.Secret(Tls.ConnectionPointer, 2, 0);
+        if (answer <= 0 || readAnswer <= 0)
+        {
+            throw new InvalidOperationException("no Handshake secret");
+        }
+
+        Last = (initial, handshake, secret[..answer], read[..readAnswer], (int)suite);
+
+        static byte[] Crypto(byte[] data) => [0x06, 0x00, .. TlsQuic.Varint((ulong)data.Length), .. data];
+        byte[] first = QuicWire.Long(0, version, clientId, Id, [], 0, Crypto(initial), QuicProtectTests.Aes128,
+            QuicWire.InitialSecrets(version, dcid).Server);
+        byte[] second = QuicWire.Long(2, version, clientId, Id, [], 0, Crypto(handshake), (int)suite, secret[..answer]);
+        return [.. first, .. second];
+    }
+
+    /// <summary>Wipes and frees the raw server.</summary>
+    public void Dispose() => Tls.Dispose();
+}
+
+/// <summary>
 /// The tests' own reading of QUIC datagrams (M4 step 4a-2), independent of the library's receive path: headers by
 /// <see cref="QuicModel.ReadHeader"/>, Initial secrets by .NET's HKDF (RFC 9001 5.2, RFC 9369 3.3.1), header protection
 /// and the AEAD by the step 2 model (<see cref="QuicProtectTests"/>'s helpers over .NET's AES, AesGcm and
@@ -1050,12 +1141,13 @@ internal static class QuicWire
     /// <param name="secret">The traffic secret.</param>
     /// <param name="bits">Bits XORed into the first octet before protection (0x0C the reserved bits, 0x40 the QUIC
     /// bit): a forged header's faults.</param>
+    /// <param name="pnLength">The packet number's octets, 1 to 4 (its low octets sent).</param>
     /// <returns>The protected packet.</returns>
     public static byte[] Long(int kind, uint version, byte[] dcid, byte[] scid, byte[] token, ulong pn, byte[] payload,
-        int suite, byte[] secret, byte bits = 0)
+        int suite, byte[] secret, byte bits = 0, int pnLength = 2)
     {
         int typeBits = version == QuicApi.V1 ? kind : (kind + 1) & 3;
-        List<byte> h = [(byte)((0xC1 | (typeBits << 4)) ^ bits)];
+        List<byte> h = [(byte)((0xC0 | (typeBits << 4) | (pnLength - 1)) ^ bits)];
         h.AddRange([(byte)(version >> 24), (byte)(version >> 16), (byte)(version >> 8), (byte)version]);
         h.Add((byte)dcid.Length);
         h.AddRange(dcid);
@@ -1067,8 +1159,12 @@ internal static class QuicWire
             h.AddRange(token);
         }
 
-        QuicModel.PutVarint(h, (ulong)(2 + payload.Length + 16), 2);
-        h.AddRange([(byte)(pn >> 8), (byte)pn]);
+        QuicModel.PutVarint(h, (ulong)(pnLength + payload.Length + 16), 2);
+        for (int i = pnLength - 1; i >= 0; i--)
+        {
+            h.Add((byte)(pn >> (8 * i)));
+        }
+
         return Seal([.. h], payload, pn, version, suite, secret);
     }
 
@@ -1081,11 +1177,18 @@ internal static class QuicWire
     /// <param name="suite">The suite.</param>
     /// <param name="secret">The traffic secret.</param>
     /// <param name="bits">Bits XORed into the first octet before protection (0x18 the reserved bits).</param>
+    /// <param name="pnLength">The packet number's octets, 1 to 4.</param>
     /// <returns>The protected packet.</returns>
-    public static byte[] Short(uint version, byte[] dcid, ulong pn, byte[] payload, int suite, byte[] secret, byte bits = 0)
+    public static byte[] Short(uint version, byte[] dcid, ulong pn, byte[] payload, int suite, byte[] secret, byte bits = 0,
+        int pnLength = 2)
     {
-        byte[] h = [(byte)(0x41 ^ bits), .. dcid, (byte)(pn >> 8), (byte)pn];
-        return Seal(h, payload, pn, version, suite, secret);
+        List<byte> h = [(byte)((0x40 | (pnLength - 1)) ^ bits), .. dcid];
+        for (int i = pnLength - 1; i >= 0; i--)
+        {
+            h.Add((byte)(pn >> (8 * i)));
+        }
+
+        return Seal([.. h], payload, pn, version, suite, secret);
     }
 
     /// <summary>RFC 9000 A.3's packet number decoding.</summary>

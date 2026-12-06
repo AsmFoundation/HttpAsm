@@ -6809,7 +6809,9 @@ int httpasm_quic_connect(httpasm_quic_connection *c, const httpasm_quic_config *
                          const httpasm_tls13_client_options *tls, uint64_t now);
 
 /* Starts a server connection from a client's first datagram (its first packet an Initial in a
- * version of config->versions, the datagram 1,200 octets at least: RFC 9000 14.1), then takes the
+ * version of config->versions, the datagram 1,200 octets at least: RFC 9000 14.1, its Destination
+ * ID 8 octets at least - RFC 9000 7.2 - unless a Retry of this server gave a shorter one, which the
+ * Initial's valid Retry token then names), then takes the
  * datagram as httpasm_quic_receive would (its events are not reported: a close shows as the
  * answer). A token in it is checked (config->token_key): a Retry's validates the address and
  * names the original connection IDs (an invalid one closes with INVALID_TOKEN, 8.1.2); a
@@ -6874,7 +6876,9 @@ int64_t httpasm_quic_session_save(const httpasm_quic_connection *c, size_t index
  * header is `received`, on path, at now: a fresh connection ID of config->cid_length octets and a
  * token sealed under config->token_key (the address, the time, the client's original IDs), the
  * Retry built (httpasm_quic_retry) into out[0..capacity). Returns its octets, or -1 (send
- * nothing): no token key, not an Initial, or no room. */
+ * nothing): a client's configuration, no token key, not an Initial, a Destination ID under 8
+ * octets (no client's first Initial: RFC 9000 7.2) or past 20, no path, a random source that
+ * fails, or no room. */
 int64_t httpasm_quic_send_retry(const httpasm_quic_config *config,
                                 const httpasm_quic_header_view *received,
                                 const httpasm_quic_path *path, uint64_t now, uint8_t *out,

@@ -646,7 +646,8 @@ ha_quic_release:
 ; NEW_TOKEN a client's event (a server's PROTOCOL_VIOLATION, 19.7-7#2); CONNECTION_CLOSE the drain
 ; (10.2.2), taking nothing after it; HANDSHAKE_DONE a client's confirmation - its Handshake keys
 ; gone (RFC 9001 4.1.2, 4.9.2) - (a server's PROTOCOL_VIOLATION, 19.20-4#2); DATAGRAM without our
-; max_datagram_frame_size PROTOCOL_VIOLATION (RFC9221-3-3#3); the frames of 4b-4d taken as
+; max_datagram_frame_size, or larger than it, PROTOCOL_VIOLATION (RFC9221-3-3#3, 3-3#4); the frames
+; of 4b-4d taken as
 ; ack-eliciting until they come. A payload with no frame is PROTOCOL_VIOLATION (12.4-3#3).
 ;   In: rbx the connection, rdi the payload, rsi its octets, edx the level, ecx the space.
 ;   Out: eax 1 ack-eliciting, 0 not, or -error with .failed_frame set. Clobbers the caller-saved
@@ -680,6 +681,7 @@ ha_quic_frames:
     test    rax, rax
     js      .read_error
     add     r12, rax
+    mov     [rsp + httpasm_quic_frame_size], rax    ; the frame's octets (a DATAGRAM's bound)
     mov     rax, [rsp + httpasm_quic_frame.type]
     cmp     dword [rbx + ha_quic_conn.state], QC_CLOSING
     jb      .open
@@ -707,10 +709,14 @@ ha_quic_frames:
     je      .done_frame
     cmp     rax, HTTPASM_QUIC_FRAME_DATAGRAM
     jb      .later
-    ; DATAGRAM: only when we advertised a size for it (RFC9221-3-3#3).
+    ; DATAGRAM: only when we advertised a size for it (RFC9221-3-3#3), and no larger than that size -
+    ; the frame whole: type, length and data (RFC 9221 3; 3-3#4).
     mov     rcx, [rbx + ha_quic_conn.config]
-    cmp     qword [rcx + httpasm_quic_config.params + httpasm_quic_params.max_datagram_frame_size], 0
-    je      .frame_violation
+    mov     rcx, [rcx + httpasm_quic_config.params + httpasm_quic_params.max_datagram_frame_size]
+    test    rcx, rcx
+    jz      .frame_violation
+    cmp     [rsp + httpasm_quic_frame_size], rcx
+    ja      .frame_violation
 .later:
     mov     ebp, 1                          ; (4b-4d's frames: ack-eliciting until they come)
     jmp     .frame

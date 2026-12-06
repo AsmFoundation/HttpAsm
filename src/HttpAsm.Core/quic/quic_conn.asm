@@ -778,7 +778,8 @@ ha_quic_session_split:
 ;   A server connection from a client's first datagram (httpasm.h). The first packet must be an
 ;   Initial in a version the configuration accepts, in a datagram of 1,200 octets or more
 ;   (RFC9000-14.1-4#1: smaller ones are discarded), its Destination Connection ID of 8 octets or
-;   more (7.2-3); else -1, nothing kept. Its token, when there is one, is opened (ha_quic_token_in).
+;   more (7.2-3) - or a shorter one our Retry gave, which its valid Retry token names; else -1,
+;   nothing kept. Its token, when there is one, is opened (ha_quic_token_in).
 ;   Then our ID drawn and its reset token made, the Initial keys from the packet's Destination
 ;   Connection ID, our parameters encoded, TLS started (the early-data context: the configuration's
 ;   own parameters and version list, stable across its connections), and the datagram taken as
@@ -813,8 +814,13 @@ httpasm_quic_accept:
     jnz     .refused_early
     cmp     byte [rsp + httpasm_quic_header_view.type], HTTPASM_QUIC_PACKET_INITIAL
     jne     .refused_early
+    ; The client's own first Destination ID is 8 octets at least (7.2-3#1); a shorter one can only be
+    ; the ID our Retry gave it (our cid_length), which its token must name (checked below).
     cmp     byte [rsp + httpasm_quic_header_view.dcid_length], 8
-    jb      .refused_early
+    jae     .id_length
+    cmp     qword [rsp + httpasm_quic_header_view.token_length], 0
+    je      .refused_early
+.id_length:
     mov     eax, [rsp + httpasm_quic_header_view.version]
     xor     ecx, ecx
 .accepted:
@@ -861,6 +867,15 @@ httpasm_quic_accept:
     mov     rdi, rsp
     call    ha_quic_token_in
     mov     [rsp + httpasm_quic_header_view_size], eax  ; (its answer: 0, or -INVALID_TOKEN)
+    ; A Destination ID under 8 octets stands only as our Retry's own, named by its token; an invalid
+    ; Retry token is answered below (INVALID_TOKEN), anything else is no connection.
+    test    eax, eax
+    jnz     .id_checked
+    cmp     byte [rsp + httpasm_quic_header_view.dcid_length], 8
+    jae     .id_checked
+    test    dword [rbx + ha_quic_conn.flags], QF_RETRIED
+    jz      .refused
+.id_checked:
     ; Our ID and its stateless reset token.
     mov     eax, [r12 + httpasm_quic_config.cid_length]
     mov     [rbx + ha_quic_conn.scid_length], al
@@ -1195,7 +1210,10 @@ ha_quic_token_make:
 ;                                 size_t capacity)
 ;   A server's stateless Retry (httpasm.h): a fresh ID of config->cid_length octets, a token (kind
 ;   1, the packet's version, now, the client's original Destination ID and our new ID) sealed with
-;   the client's address and port, the Retry built around them. Returns its octets or -1.
+;   the client's address and port, the Retry built around them. Returns its octets, or -1 for a
+;   client configuration, no token key, a received packet that is no Initial or whose Destination ID
+;   is under 8 octets (7.2-3#1: no client's first Initial; accept refuses it too) or past 20, no
+;   path, a random source that fails, or no room.
 ; -----------------------------------------------------------------------------
 global httpasm_quic_send_retry:function (httpasm_quic_send_retry.end - httpasm_quic_send_retry)
 align 16
@@ -1221,6 +1239,8 @@ httpasm_quic_send_retry:
     cmp     byte [r13 + httpasm_quic_header_view.type], HTTPASM_QUIC_PACKET_INITIAL
     jne     .refused
     movzx   eax, byte [r13 + httpasm_quic_header_view.dcid_length]
+    cmp     eax, 8
+    jb      .refused                        ; no client's first Initial (7.2-3#1): accept refuses it too
     cmp     eax, HTTPASM_QUIC_CID_MAX
     ja      .refused
     test    r14, r14
