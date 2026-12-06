@@ -275,7 +275,7 @@ static void fuzz_headers(const uint8_t *in, size_t size, size_t cid_length)
             uint8_t reset_token[16];
             memset(reset_token, 0x6b, sizeof reset_token);
             uint64_t state = fuzz_hash(in, size);
-            int64_t n = httpasm_quic_stateless_reset(reset_token, size, counter_random, &state, out, 2048);
+            n = httpasm_quic_stateless_reset(reset_token, size, counter_random, &state, out, 2048);
             if (size <= 21) {
                 FUZZ_CHECK(n == -1, "a reset for %zu octets", size);
             } else {
