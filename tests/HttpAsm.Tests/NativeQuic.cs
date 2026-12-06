@@ -264,6 +264,269 @@ internal static unsafe partial class Native
     /// <returns>0, or -1 before they came or on a record connection.</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_tls13_quic_params")]
     internal static partial int Tls13QuicParams(TlsConnection* connection, byte** parameters, nuint* length);
+
+    /// <summary>
+    /// int64_t httpasm_quic_frame_read(in, length, level, frame) (M4 step 4a): one frame of a packet's payload, judged
+    /// for its encoding and for the packet type it came in.
+    /// </summary>
+    /// <param name="input">The payload's rest.</param>
+    /// <param name="length">Its octets.</param>
+    /// <param name="level">The packet's encryption level: 0 Initial, 1 0-RTT, 2 Handshake, 3 1-RTT.</param>
+    /// <param name="frame">Receives the view; its octets fields point into <paramref name="input"/>.</param>
+    /// <returns>The frame's octets, 0 at the payload's end, or -PROTOCOL_VIOLATION / -FRAME_ENCODING_ERROR.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_quic_frame_read")]
+    internal static partial long QuicFrameRead(byte* input, nuint length, int level, QuicFrame* frame);
+
+    /// <summary>int64_t httpasm_quic_frame_write(frame, out, capacity): the inverse of the reader.</summary>
+    /// <param name="frame">The frame to write.</param>
+    /// <param name="output">Receives it.</param>
+    /// <param name="capacity">The room in output.</param>
+    /// <returns>The octets written, or -1 (no room, an unknown type, an integer past 2^62 - 1, a length the frame's rule
+    /// refuses).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_quic_frame_write")]
+    internal static partial long QuicFrameWrite(QuicFrame* frame, byte* output, nuint capacity);
+
+    /// <summary>int httpasm_quic_params_read(in, length, from_server, params): transport parameters into values.</summary>
+    /// <param name="input">The quic_transport_parameters extension's contents.</param>
+    /// <param name="length">Their octets.</param>
+    /// <param name="fromServer">Non-zero when a server sent them (a client reads them).</param>
+    /// <param name="parameters">Receives the values; its available_versions points into <paramref name="input"/>.</param>
+    /// <returns>0, or -TRANSPORT_PARAMETER_ERROR.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_quic_params_read")]
+    internal static partial int QuicParamsRead(byte* input, nuint length, int fromServer, QuicParams* parameters);
+
+    /// <summary>int64_t httpasm_quic_params_write(params, server, out, capacity): the present parameters, encoded.</summary>
+    /// <param name="parameters">The values and the present bits.</param>
+    /// <param name="server">Non-zero when a server sends them.</param>
+    /// <param name="output">Receives the encoding.</param>
+    /// <param name="capacity">The room in output.</param>
+    /// <returns>The octets, or -1 (no room, or what the reader would refuse from this sender).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_quic_params_write")]
+    internal static partial long QuicParamsWrite(QuicParams* parameters, int server, byte* output, nuint capacity);
+
+    /// <summary>int httpasm_quic_header(datagram, size, cid_length, view): the unprotected header of a packet.</summary>
+    /// <param name="datagram">The packet's first octet (a datagram, or the rest after coalesced packets).</param>
+    /// <param name="size">The octets from there to the datagram's end.</param>
+    /// <param name="cidLength">Our connection IDs' length (a short header does not carry it).</param>
+    /// <param name="view">Receives the fields; its pointers point into <paramref name="datagram"/>.</param>
+    /// <returns>0, or -1 (drop it).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_quic_header")]
+    internal static partial int QuicHeader(byte* datagram, nuint size, nuint cidLength, QuicHeaderView* view);
+
+    /// <summary>int64_t httpasm_quic_version_negotiation(received, versions, count, random, out, capacity).</summary>
+    /// <param name="received">The view of a client's packet in an unknown version.</param>
+    /// <param name="versions">The versions offered, host order.</param>
+    /// <param name="count">How many (1 to 256).</param>
+    /// <param name="random">The unused bits' and the reserved version's randomness.</param>
+    /// <param name="output">Receives the packet.</param>
+    /// <param name="capacity">The room in output.</param>
+    /// <returns>Its octets, or -1 (nothing to send).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_quic_version_negotiation")]
+    internal static partial long QuicVersionNegotiation(QuicHeaderView* received, uint* versions, nuint count, uint random,
+        byte* output, nuint capacity);
+
+    /// <summary>int64_t httpasm_quic_retry(received, scid, scid_length, token, token_length, out, capacity).</summary>
+    /// <param name="received">The view of the client's Initial or 0-RTT packet.</param>
+    /// <param name="scid">The connection ID the client addresses next.</param>
+    /// <param name="scidLength">Its octets, 20 at most.</param>
+    /// <param name="token">The address-validation token.</param>
+    /// <param name="tokenLength">Its octets, 1 at least.</param>
+    /// <param name="output">Receives the packet.</param>
+    /// <param name="capacity">The room in output.</param>
+    /// <returns>Its octets, or -1 (nothing to send).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_quic_retry")]
+    internal static partial long QuicRetry(QuicHeaderView* received, byte* scid, nuint scidLength, byte* token, nuint tokenLength,
+        byte* output, nuint capacity);
+
+    /// <summary>int64_t httpasm_quic_stateless_reset(token[16], received, random, context, out, capacity).</summary>
+    /// <param name="token">The stateless reset token of the connection ID the datagram was addressed to.</param>
+    /// <param name="received">The octets of the datagram answered.</param>
+    /// <param name="random">The random source (an httpasm_tls_random_fn).</param>
+    /// <param name="context">Its context.</param>
+    /// <param name="output">Receives the reset.</param>
+    /// <param name="capacity">The room in output.</param>
+    /// <returns>Its octets, or -1 (send nothing).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_quic_stateless_reset")]
+    internal static partial long QuicStatelessReset(byte* token, nuint received, delegate* unmanaged<void*, byte*, nuint, int> random,
+        void* context, byte* output, nuint capacity);
+}
+
+/// <summary>
+/// httpasm_quic_frame (httpasm.h, M4 step 4a): one frame as httpasm_quic_frame_read found it, 80 octets. Which field holds
+/// what depends on the type (the header's table): integers in V1..V4, the octets field in Data/Length, ACK_ECN's counts
+/// in Ecn.
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct QuicFrame
+{
+    /// <summary>The type as read (STREAM with its OFF/LEN/FIN bits, ACK or ACK_ECN...).</summary>
+    public ulong Type;
+
+    /// <summary>The first integer field.</summary>
+    public ulong V1;
+
+    /// <summary>The second integer field.</summary>
+    public ulong V2;
+
+    /// <summary>The third integer field.</summary>
+    public ulong V3;
+
+    /// <summary>The fourth integer field.</summary>
+    public ulong V4;
+
+    /// <summary>The octets field, into the payload read (null when the frame has none).</summary>
+    public byte* Data;
+
+    /// <summary>The octets field's length.</summary>
+    public ulong Length;
+
+    /// <summary>ACK_ECN's ECT(0), ECT(1) and ECN-CE counts.</summary>
+    public fixed ulong Ecn[3];
+}
+
+/// <summary>
+/// httpasm_quic_params (httpasm.h, M4 step 4a): the transport parameters as values, 272 octets; <see cref="Present"/>'s
+/// bit n for identifier n up to 0x20, bit 33 for grease_quic_bit.
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct QuicParams
+{
+    /// <summary>max_idle_timeout (0x01), milliseconds.</summary>
+    public ulong MaxIdleTimeout;
+
+    /// <summary>max_udp_payload_size (0x03).</summary>
+    public ulong MaxUdpPayloadSize;
+
+    /// <summary>initial_max_data (0x04).</summary>
+    public ulong InitialMaxData;
+
+    /// <summary>initial_max_stream_data_bidi_local (0x05).</summary>
+    public ulong InitialMaxStreamDataBidiLocal;
+
+    /// <summary>initial_max_stream_data_bidi_remote (0x06).</summary>
+    public ulong InitialMaxStreamDataBidiRemote;
+
+    /// <summary>initial_max_stream_data_uni (0x07).</summary>
+    public ulong InitialMaxStreamDataUni;
+
+    /// <summary>initial_max_streams_bidi (0x08).</summary>
+    public ulong InitialMaxStreamsBidi;
+
+    /// <summary>initial_max_streams_uni (0x09).</summary>
+    public ulong InitialMaxStreamsUni;
+
+    /// <summary>ack_delay_exponent (0x0a).</summary>
+    public ulong AckDelayExponent;
+
+    /// <summary>max_ack_delay (0x0b), milliseconds.</summary>
+    public ulong MaxAckDelay;
+
+    /// <summary>active_connection_id_limit (0x0e).</summary>
+    public ulong ActiveConnectionIdLimit;
+
+    /// <summary>max_datagram_frame_size (0x20).</summary>
+    public ulong MaxDatagramFrameSize;
+
+    /// <summary>The parameters that came (read) or go (written).</summary>
+    public ulong Present;
+
+    /// <summary>Written only: a reserved parameter's identifier (31N + 27), 0 for none.</summary>
+    public ulong ReservedId;
+
+    /// <summary>version_information's Available Versions, 4-octet network-order words.</summary>
+    public byte* AvailableVersions;
+
+    /// <summary>How many.</summary>
+    public uint AvailableCount;
+
+    /// <summary>version_information's Chosen Version.</summary>
+    public uint ChosenVersion;
+
+    /// <summary>original_destination_connection_id's octets.</summary>
+    public byte OriginalDcidLength;
+
+    /// <summary>initial_source_connection_id's octets.</summary>
+    public byte InitialScidLength;
+
+    /// <summary>retry_source_connection_id's octets.</summary>
+    public byte RetryScidLength;
+
+    /// <summary>preferred_address's connection ID's octets.</summary>
+    public byte PreferredCidLength;
+
+    /// <summary>preferred_address's IPv4 port, host order.</summary>
+    public ushort PreferredIpv4Port;
+
+    /// <summary>preferred_address's IPv6 port, host order.</summary>
+    public ushort PreferredIpv6Port;
+
+    /// <summary>original_destination_connection_id (0x00).</summary>
+    public fixed byte OriginalDcid[20];
+
+    /// <summary>initial_source_connection_id (0x0f).</summary>
+    public fixed byte InitialScid[20];
+
+    /// <summary>retry_source_connection_id (0x10).</summary>
+    public fixed byte RetryScid[20];
+
+    /// <summary>stateless_reset_token (0x02).</summary>
+    public fixed byte StatelessResetToken[16];
+
+    /// <summary>preferred_address's IPv4 address, network order.</summary>
+    public fixed byte PreferredIpv4[4];
+
+    /// <summary>preferred_address's IPv6 address.</summary>
+    public fixed byte PreferredIpv6[16];
+
+    /// <summary>preferred_address's connection ID.</summary>
+    public fixed byte PreferredCid[20];
+
+    /// <summary>preferred_address's stateless reset token.</summary>
+    public fixed byte PreferredToken[16];
+
+    /// <summary>To a multiple of 8.</summary>
+    public fixed byte Padding[4];
+}
+
+/// <summary>
+/// httpasm_quic_header_view (httpasm.h, M4 step 4a): a packet's unprotected header fields, 56 octets; its pointers into
+/// the datagram read.
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct QuicHeaderView
+{
+    /// <summary>A long header's Version (0: Version Negotiation); 0 for a short header.</summary>
+    public uint Version;
+
+    /// <summary>HTTPASM_QUIC_PACKET_*: 0 Initial, 1 0-RTT, 2 Handshake, 3 1-RTT, 4 Retry, 5 Version Negotiation, 6 unknown.</summary>
+    public byte Type;
+
+    /// <summary>The first octet as received.</summary>
+    public byte First;
+
+    /// <summary>The Destination Connection ID's octets.</summary>
+    public byte DcidLength;
+
+    /// <summary>The Source Connection ID's octets (0 for a short header).</summary>
+    public byte ScidLength;
+
+    /// <summary>The Destination Connection ID.</summary>
+    public byte* Dcid;
+
+    /// <summary>The Source Connection ID.</summary>
+    public byte* Scid;
+
+    /// <summary>An Initial's or a Retry's token (null when none).</summary>
+    public byte* Token;
+
+    /// <summary>Its octets.</summary>
+    public ulong TokenLength;
+
+    /// <summary>This packet's octets in the datagram.</summary>
+    public ulong Length;
+
+    /// <summary>The packet number's offset.</summary>
+    public ulong PnOffset;
 }
 
 /// <summary>

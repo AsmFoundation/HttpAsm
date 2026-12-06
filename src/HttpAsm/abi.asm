@@ -47,7 +47,11 @@ httpasm_abi_version:
 ;   6c), 64 httpasm_chain_result (M3 step 6d), 65 httpasm_crl_record, 66 httpasm_crl_store,
 ;   67 httpasm_crl_query, 68 httpasm_revocation (M3 step 7a), 69 httpasm_ocsp_response,
 ;   70 httpasm_ocsp_single, 71 httpasm_ocsp_cursor (7b), 72 httpasm_url, 73 httpasm_fetch_options,
-;   74 httpasm_fetch_result (7d); 0 for anything else.
+;   74 httpasm_fetch_result, 75 httpasm_online_options, 76 httpasm_online_stats (7d),
+;   77 httpasm_sct, 78 httpasm_sct_cursor, 79 httpasm_ct_log, 80 httpasm_ct_input,
+;   81 httpasm_ct_policy, 82 httpasm_ct_result (M3 step 8a), 83 httpasm_quic_key (M4 step 2),
+;   84 httpasm_quic_frame, 85 httpasm_quic_params, 86 httpasm_quic_header_view (M4 step 4a); 0 for
+;   anything else.
 ;   In: edi. Out: eax. Clobbers rcx and the flags.
 ; -----------------------------------------------------------------------------
 section .rodata
@@ -137,6 +141,9 @@ struct_sizes:
     dd httpasm_ct_policy_size
     dd httpasm_ct_result_size
     dd httpasm_quic_key_size                        ; 83: QUIC's packet protection (M4 step 2)
+    dd httpasm_quic_frame_size                      ; 84-86: QUIC's codecs (M4 step 4a)
+    dd httpasm_quic_params_size
+    dd httpasm_quic_header_view_size
 STRUCT_SIZES equ ($ - struct_sizes) / 4
 
 section .text

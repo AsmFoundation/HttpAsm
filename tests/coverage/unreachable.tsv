@@ -596,3 +596,5 @@ src/HttpAsm/server.asm	taken	httpasm_ring_take	jnz .awake_take	race: a publish b
 src/HttpAsm/server.asm	block	httpasm_ring_take	.awake_take	race: reached only through jnz .awake_take (above)
 src/HttpAsm/server.asm	taken	httpasm_ring_take	jne .awake_cancelled	race: the stop closing the ring between the taker's announcement and its last look
 src/HttpAsm/server.asm	block	httpasm_ring_take	.awake_cancelled	race: reached only through jne .awake_cancelled (above)
+# ---- M4 step 4a: QUIC's codecs (the varint writer's guard)
+src/HttpAsm.Core/quic/quic_frame.asm	taken	ha_quic_varint_put	jb .refused	unreachable: a cursor already past the end (rdi > r13): every caller keeps rdi within r13 - httpasm_quic_frame_write writes its type octet only below r13 and every later field through this routine (which never moves rdi past r13) or after a room check (.copy, NEW_CONNECTION_ID's length octet), and httpasm_quic_params_write writes values only after .put_header measured their room; the guard keeps a later caller's mistake from becoming a write past the end

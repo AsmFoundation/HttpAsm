@@ -39,7 +39,8 @@ public sealed unsafe class QuicProtectTests
 
     /// <summary>
     /// The ABI: httpasm_quic_key registered as struct id 83 (1,568 octets, the C# mirror's
-    /// size), the table's last: 84 is 0.
+    /// size). The table's end is QuicFrameTests.StructuresMatchTheLibrary's to check since M4
+    /// step 4a added ids 84 to 86.
     /// </summary>
     [Fact]
     public void StructureMatchesTheLibrary()
@@ -47,7 +48,6 @@ public sealed unsafe class QuicProtectTests
         Platform.RequireLinuxX64();
         Assert.Equal(1568u, Native.StructSize(83));
         Assert.Equal((uint)sizeof(QuicKey), Native.StructSize(83));
-        Assert.Equal(0u, Native.StructSize(84));
     }
 
     /// <summary>

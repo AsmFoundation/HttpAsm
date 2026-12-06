@@ -6519,7 +6519,69 @@ and the approved architecture review of that day, section 1):
    4. **The transport:** (a) packets, frames, transport parameters, the handshake, Retry,
       Version Negotiation, v2 with compatible negotiation, stateless resets; (b) streams, flow
       control, datagrams, the greased bit; (c) paths: validation, migration, the preferred
-      address, NAT rebinding, DPLPMTUD; (d) idle timeout, closing, draining, key update.
+      address, NAT rebinding, DPLPMTUD; (d) idle timeout, closing, draining, key update. Built
+      in sub-steps, each its own commit and CI run: 4a-1 the codecs, 4a-2 the connection's
+      handshake, then (b), (c), (d).
+      - **4a-1, the codecs** (done 2026-12-06). Stateless, usable alone (a datapath routing
+        datagrams, tests, another stack), and what the connection reads and writes through:
+        - *Frames* (`quic/quic_frame.asm`): `httpasm_quic_frame_read(in, length, level, frame)`
+          reads one frame of a payload into a view (`httpasm_quic_frame`, 80 octets: the type,
+          its integers v1..v4 in the frame's order, its octets field pointing into the packet,
+          ACK_ECN's counts; a PADDING run is one view) and judges what a frame itself can be
+          judged for: the packet type's permission (Table 3 and 12.5, from the type alone, before
+          the fields; 0-RTT refusing RETIRE_CONNECTION_ID too, 12.5-3's MAY - quiche, ngtcp2 and
+          msquic do), the type's one-octet encoding (12.4-18's MAY: a known type in more octets is
+          PROTOCOL_VIOLATION; an unknown one FRAME_ENCODING_ERROR in any length, 12.4-16's MUST),
+          and section 19's own rules (ACK ranges at or above packet 0 - a Range Count the payload
+          cannot hold refused at once -, CRYPTO and STREAM within 2^62 - 1, NEW_TOKEN not empty,
+          stream counts within 2^60, NEW_CONNECTION_ID's 1-20 octets and retire point), all
+          FRAME_ENCODING_ERROR where 19 offers a choice of codes. Who may send what is the
+          connection's. `httpasm_quic_frame_write` is the inverse, integers in their shortest
+          encodings.
+        - *Transport parameters* (`quic/quic_params.asm`): `httpasm_quic_params_read(in, length,
+          from_server, params)` into `httpasm_quic_params` (272 octets: the integers with their
+          defaults, a present bit per parameter, the connection IDs, the reset token, the preferred
+          address, version_information's chosen version and its Available Versions left in the
+          input), every rule of 7.4 and 18.2 (a repeat, a server-only parameter from a client,
+          each bound, each length), RFC 9287's empty grease_quic_bit, and RFC 9368 4's parse
+          failures, each TRANSPORT_PARAMETER_ERROR; unknown parameters skipped.
+          `httpasm_quic_params_write` sends what the present bits say, refusing anything the
+          reader would refuse from that sender, and a reserved parameter (31N + 27) on request.
+        - *Headers and the stateless packets* (`quic/quic_packet.asm`): `httpasm_quic_header`
+          reads a packet's unprotected fields into `httpasm_quic_header_view` (56 octets) -
+          versions 1 and 2 whole (RFC 9369's type bits mapped onto one numbering, the four
+          frame-carrying kinds numbered as their encryption levels), any other version to RFC
+          8999's invariants (IDs up to 255 octets, so a server can answer it), each packet's
+          length so the coalesced ones are walked. `httpasm_quic_version_negotiation` (unknown
+          versions alone, datagrams of 1,200 octets or more: 5.2.2's MUST; a reserved version
+          offered too), `httpasm_quic_retry` (RFC 9001 A.4's and RFC 9369 A.4's Retries octet for
+          octet: the four unused bits set as the examples set them), `httpasm_quic_stateless_reset`
+          (always smaller than what it answers, one octet smaller up to 43, a random size above).
+        - *Found on the way:* writing the fuzzer's invariants showed the header reader answering a
+          long header for a connection-ID length over 20 while refusing a short one (the model
+          refused both): it refuses every packet now. Mutation testing found two length checks
+          that `.octets` repeated for every octets field: removed.
+        - *Proven by* `QuicFrameTests`, `QuicParamsTests` and `QuicPacketTests` (39 cases, at
+          every tier) against `QuicModel`, an independent C# reading of the three codecs written
+          from the RFCs' text: RFC 9001's and RFC 9369's Appendix A payloads and packets read and
+          rebuilt; every frame type and parameter with random values in randomly longer encodings
+          than needed; the permission matrix; every frame cut at every length; each rule at its
+          boundary (the varint's length boundaries among them); 20,000 mutated payloads, 20,000
+          mutated parameter sets and 20,000 headers judged alike by the library and the model;
+          every input against a guard page. `tests/fuzz/quic_codec.c` (new: frames read, written
+          back and read back; parameters likewise; headers walked across coalesced packets, and
+          the three stateless packets built from what was read and read back; 86 million inputs,
+          no finding, 332 kept as its corpus);
+          coverage (every block and edge of the three files but one guard of the varint writer,
+          listed with its proof); mutation testing (119 mutants: 116 caught - four after tests
+          written for the gaps they showed: the varint value 64, exactly 256 offered versions, a
+          20-octet Retry SCID, a random source failing only its first draw - two equivalent,
+          documented in the source: the four-octet varint's mask, whose bit 30 the prefix already
+          clears, and the Initial token's bound, a token reaching the datagram's end leaving no
+          room for the Length whose read then drops it; one retired with the redundant check it
+          mutated); `tests/native/stack.c` (the Retry builder 7,920 octets deep at v1, 5,832 at the
+          best tier). The codecs are measured inside the transport's packet processing at step 10,
+          against the rivals' whole stacks.
    5. **Recovery and congestion control,** the simulator, and the default measured.
    6. **The datapath:** UDP sockets, the BPF steering, GRO and GSO, the cmsgs, the timer heap,
       IPv6, both backends.

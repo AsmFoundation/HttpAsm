@@ -383,6 +383,14 @@ extern httpasm_quic_reset_token     ; void (key, key_length, cid, cid_length, to
 extern httpasm_quic_reset_token_equal ; int (a[16], b[16]): 1 equal, 0 not
 extern httpasm_quic_token_seal      ; int64_t (key, nonce[12], address, address_length, content, content_length, out, capacity)
 extern httpasm_quic_token_open      ; int64_t (key, address, address_length, token, length): content length, -1
+extern httpasm_quic_frame_read      ; int64_t (in, length, level, frame): octets, 0 none, -error
+extern httpasm_quic_frame_write     ; int64_t (frame, out, capacity): octets, -1
+extern httpasm_quic_params_read     ; int (in, length, from_server, params): 0, -TRANSPORT_PARAMETER_ERROR
+extern httpasm_quic_params_write    ; int64_t (params, server, out, capacity): octets, -1
+extern httpasm_quic_header          ; int (datagram, size, cid_length, view): 0, -1 drop
+extern httpasm_quic_version_negotiation ; int64_t (received, versions, count, random, out, capacity): octets, -1
+extern httpasm_quic_retry           ; int64_t (received, scid, scid_length, token, token_length, out, capacity): octets, -1
+extern httpasm_quic_stateless_reset ; int64_t (token[16], received, random, context, out, capacity): octets, -1
 extern httpasm_server_create        ; httpasm_server * (options, int *error)
 extern httpasm_server_start         ; int (server)
 extern httpasm_server_port          ; uint16_t (server)

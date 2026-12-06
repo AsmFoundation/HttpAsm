@@ -50,8 +50,8 @@
  * and bursts of header protection masks (AES: v1's expanded keys above the bitsliced cipher, AES-NI's with no frame;
  * ChaCha20: a vertical step's 64-aligned frame, then the horizontal pair), and M4 step 3's TLS QUIC mode (a QUIC
  * server's init and a QUIC hello through its flight; a QUIC client's init and the server's chunks by level through its
- * Finished: httpasm_tls13_quic_receive's frame above the role message frames, ML-KEM-768 and Ed25519 under them) - at v1
- * and at the best tier:
+ * Finished: httpasm_tls13_quic_receive's frame above the role message frames, ML-KEM-768 and Ed25519 under them), and
+ * M4 step 4a's Retry builder (httpasm_quic_retry's frame above the Retry tag's 5 KiB) - at v1 and at the best tier:
  *   - its depth is measured: run on a painted 128 KiB stack, the lowest octet it changed;
  *   - it runs again, in a forked child, on stacks too small for that depth (from 64 octets short
  *     down to 1 KiB, every 1000 octets: the guard page sits at every kind of place in the frame),
@@ -1738,6 +1738,21 @@ static const uint8_t quic_odcid[8] = { 0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57,
 static httpasm_quic_key quic_key;
 static uint8_t quic_secret[32], quic_samples[16 * 24];
 static void run_quic_retry_tag(void) { result = httpasm_quic_retry_tag(HTTPASM_QUIC_V1, quic_odcid, sizeof quic_odcid, quic_retry, sizeof quic_retry, out); out_n = 16; }
+
+/* M4 step 4a: a Retry built by httpasm_quic_retry (quic/quic_packet.asm: five registers and 16 octets
+ * above quic_retry_tag's frame) for a client's 1,200-octet Initial read by httpasm_quic_header (its
+ * DCID the RFCs' 0x8394c8f03e515708, no SCID, no token, Length 1,182), with a 560-octet token. */
+static uint8_t quic_initial[1200] = { 0xc0, 0, 0, 0, 1, 8, 0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08, 0, 0, 0x44, 0x9e };
+static uint8_t quic_token[560];
+static void run_quic_retry(void)
+{
+    static const uint8_t scid[8] = { 0xf0, 0x67, 0xa5, 0x50, 0x2a, 0x42, 0x62, 0xb5 };
+    httpasm_quic_header_view v;
+    result = httpasm_quic_header(quic_initial, sizeof quic_initial, 8, &v);
+    if (result == 0)
+        result = httpasm_quic_retry(&v, scid, sizeof scid, quic_token, sizeof quic_token, out, sizeof out);
+    out_n = result > 0 ? (size_t)result : 0;
+}
 static void run_quic_hp_masks(void)
 {
     result = httpasm_quic_key_init(&quic_key, HTTPASM_QUIC_V1, HTTPASM_TLS_AES_128_GCM_SHA256, quic_secret);
@@ -2855,6 +2870,7 @@ static const stack_call calls[] = {
     { "tls13 server: the client's Brotli-compressed Certificate (its decoder under the server's frame)", run_cc_server_answer },
     { "des_ede3_cbc_decrypt (40 KiB: the round planes of three keys)", run_des_ede3_cbc_decrypt },
     { "quic_retry_tag (M4 step 2: a 5 KiB frame, AES-GCM's init and seal under it)", run_quic_retry_tag },
+    { "quic_retry (M4 step 4a: its frame above quic_retry_tag's, the Initial's header read first)", run_quic_retry },
     { "quic_hp_masks (M4 step 2: v1's expanded keys above the bitsliced cipher; AES-NI's has no frame)", run_quic_hp_masks },
     { "quic_hp_masks, ChaCha20 (M4 step 2: a vertical step's 64-aligned frame, then the horizontal pair)",
       run_quic_hp_masks_chacha20 },

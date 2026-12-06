@@ -1646,6 +1646,206 @@ struc httpasm_quic_key
     .hp:                resb httpasm_aes_key_size       ; AES's key, or ChaCha20's 32 octets ("quic hp")
 endstruc
 
+; QUIC's frames (M4 step 4; RFC 9000 12.4, 19; RFC 9221 4): the types, by their one-octet
+; encodings (RFC9000-12.4-18#1: every type the library knows takes one octet). STREAM's low three
+; bits and the pairs ACK / ACK_ECN, MAX_STREAMS, STREAMS_BLOCKED, CONNECTION_CLOSE and DATAGRAM
+; carry flags in the type itself.
+HTTPASM_QUIC_FRAME_PADDING      equ 0x00
+HTTPASM_QUIC_FRAME_PING         equ 0x01
+HTTPASM_QUIC_FRAME_ACK          equ 0x02
+HTTPASM_QUIC_FRAME_ACK_ECN      equ 0x03    ; ACK with the three ECN counts
+HTTPASM_QUIC_FRAME_RESET_STREAM equ 0x04
+HTTPASM_QUIC_FRAME_STOP_SENDING equ 0x05
+HTTPASM_QUIC_FRAME_CRYPTO       equ 0x06
+HTTPASM_QUIC_FRAME_NEW_TOKEN    equ 0x07
+HTTPASM_QUIC_FRAME_STREAM       equ 0x08    ; 0x08-0x0f: | OFF, | LEN, | FIN
+HTTPASM_QUIC_STREAM_OFF         equ 0x04    ; STREAM: an Offset field (else offset 0)
+HTTPASM_QUIC_STREAM_LEN         equ 0x02    ; STREAM: a Length field (else the packet's rest)
+HTTPASM_QUIC_STREAM_FIN         equ 0x01    ; STREAM: the stream's last octet
+HTTPASM_QUIC_FRAME_MAX_DATA     equ 0x10
+HTTPASM_QUIC_FRAME_MAX_STREAM_DATA equ 0x11
+HTTPASM_QUIC_FRAME_MAX_STREAMS_BIDI equ 0x12
+HTTPASM_QUIC_FRAME_MAX_STREAMS_UNI equ 0x13
+HTTPASM_QUIC_FRAME_DATA_BLOCKED equ 0x14
+HTTPASM_QUIC_FRAME_STREAM_DATA_BLOCKED equ 0x15
+HTTPASM_QUIC_FRAME_STREAMS_BLOCKED_BIDI equ 0x16
+HTTPASM_QUIC_FRAME_STREAMS_BLOCKED_UNI equ 0x17
+HTTPASM_QUIC_FRAME_NEW_CONNECTION_ID equ 0x18
+HTTPASM_QUIC_FRAME_RETIRE_CONNECTION_ID equ 0x19
+HTTPASM_QUIC_FRAME_PATH_CHALLENGE equ 0x1a
+HTTPASM_QUIC_FRAME_PATH_RESPONSE equ 0x1b
+HTTPASM_QUIC_FRAME_CONNECTION_CLOSE equ 0x1c ; a transport error (any packet type)
+HTTPASM_QUIC_FRAME_APPLICATION_CLOSE equ 0x1d ; an application's error (0-RTT and 1-RTT only)
+HTTPASM_QUIC_FRAME_HANDSHAKE_DONE equ 0x1e
+HTTPASM_QUIC_FRAME_DATAGRAM     equ 0x30    ; RFC 9221: the packet's rest; 0x31 with a Length
+HTTPASM_QUIC_FRAME_DATAGRAM_LEN equ 0x31
+HTTPASM_QUIC_STREAMS_MAX        equ 0x1000000000000000  ; 2^60: MAX_STREAMS' and STREAMS_BLOCKED's
+                                            ; bound (RFC9000-19.11-5.2.1, 19.14-6.2.1)
+HTTPASM_QUIC_VARINT_MAX         equ 0x3fffffffffffffff  ; 2^62 - 1: an offset plus a length at most
+                                            ; (RFC9000-19.6-7, 19.8-9)
+HTTPASM_QUIC_CID_MAX            equ 20      ; a connection ID's octets at most in version 1 and 2
+
+; QUIC's transport error codes (RFC 9000 20.1; RFC 9368 10.2), the ones the TLS QUIC mode reports
+; among them (HTTPASM_QUIC_PROTOCOL_VIOLATION, _TRANSPORT_PARAMETER_ERROR, _CRYPTO_ERROR, below).
+; The frame and transport-parameter readers answer -code.
+HTTPASM_QUIC_NO_ERROR           equ 0x00
+HTTPASM_QUIC_INTERNAL_ERROR     equ 0x01
+HTTPASM_QUIC_CONNECTION_REFUSED equ 0x02
+HTTPASM_QUIC_FLOW_CONTROL_ERROR equ 0x03
+HTTPASM_QUIC_STREAM_LIMIT_ERROR equ 0x04
+HTTPASM_QUIC_STREAM_STATE_ERROR equ 0x05
+HTTPASM_QUIC_FINAL_SIZE_ERROR   equ 0x06
+HTTPASM_QUIC_FRAME_ENCODING_ERROR equ 0x07
+HTTPASM_QUIC_CONNECTION_ID_LIMIT_ERROR equ 0x09
+HTTPASM_QUIC_INVALID_TOKEN      equ 0x0b
+HTTPASM_QUIC_APPLICATION_ERROR  equ 0x0c
+HTTPASM_QUIC_CRYPTO_BUFFER_EXCEEDED equ 0x0d
+HTTPASM_QUIC_KEY_UPDATE_ERROR   equ 0x0e
+HTTPASM_QUIC_AEAD_LIMIT_REACHED equ 0x0f
+HTTPASM_QUIC_NO_VIABLE_PATH     equ 0x10
+HTTPASM_QUIC_VERSION_NEGOTIATION_ERROR equ 0x11 ; RFC 9368 10.2
+
+; One frame as httpasm_quic_frame_read found it (80 octets). The integer fields are v1..v4 in the
+; frame's own order; the octets field (data, a token, a reason, a connection ID, a path's data,
+; ACK's raw ranges) is data/length, pointing into the packet read:
+;   PADDING              v1 the run's octets (every 0x00 from the first: one view for the run)
+;   PING, HANDSHAKE_DONE (none)
+;   ACK, ACK_ECN         v1 Largest Acknowledged, v2 ACK Delay (as sent), v3 ACK Range Count,
+;                        v4 First ACK Range; data/length the Gap / ACK Range Length pairs;
+;                        ecn[0..2] ECT0, ECT1, ECN-CE (ACK_ECN)
+;   RESET_STREAM         v1 stream, v2 application error, v3 final size
+;   STOP_SENDING         v1 stream, v2 application error
+;   CRYPTO               v1 offset; data/length
+;   NEW_TOKEN            data/length the token
+;   STREAM               v1 stream, v2 offset (0 without OFF); data/length; the type's FIN bit
+;   MAX_DATA, DATA_BLOCKED, MAX_STREAMS_*, STREAMS_BLOCKED_*, RETIRE_CONNECTION_ID   v1
+;   MAX_STREAM_DATA, STREAM_DATA_BLOCKED   v1 stream, v2 the limit
+;   NEW_CONNECTION_ID    v1 sequence, v2 retire prior to; data/length the connection ID, its
+;                        stateless reset token the 16 octets right after it (data + length)
+;   PATH_CHALLENGE, PATH_RESPONSE   data/length its 8 octets
+;   CONNECTION_CLOSE     v1 error code, v2 frame type; data/length the reason
+;   APPLICATION_CLOSE    v1 error code; data/length the reason
+;   DATAGRAM(_LEN)       data/length
+struc httpasm_quic_frame
+    .type:              resq 1      ; the type as read (STREAM with its three bits, ACK or ACK_ECN...)
+    .v1:                resq 1
+    .v2:                resq 1
+    .v3:                resq 1
+    .v4:                resq 1
+    .data:              resq 1      ; the octets field, in the packet read (NULL when it has none)
+    .length:            resq 1
+    .ecn:               resq 3      ; ACK_ECN's counts: ECT(0), ECT(1), ECN-CE
+endstruc
+
+; QUIC's transport parameters (M4 step 4; RFC 9000 7.4, 18; RFC 9368 3's version_information;
+; RFC 9221 3's max_datagram_frame_size; RFC 9287 3's grease_quic_bit): their identifiers, and the
+; bits of httpasm_quic_params.present - bit n for identifier n up to 0x20, bit 33 for
+; grease_quic_bit (0x2ab2).
+HTTPASM_QUIC_TP_ORIGINAL_DCID   equ 0x00    ; original_destination_connection_id (server only)
+HTTPASM_QUIC_TP_MAX_IDLE_TIMEOUT equ 0x01
+HTTPASM_QUIC_TP_RESET_TOKEN     equ 0x02    ; stateless_reset_token (server only)
+HTTPASM_QUIC_TP_MAX_UDP_PAYLOAD equ 0x03    ; max_udp_payload_size
+HTTPASM_QUIC_TP_MAX_DATA        equ 0x04    ; initial_max_data
+HTTPASM_QUIC_TP_BIDI_LOCAL      equ 0x05    ; initial_max_stream_data_bidi_local
+HTTPASM_QUIC_TP_BIDI_REMOTE     equ 0x06    ; initial_max_stream_data_bidi_remote
+HTTPASM_QUIC_TP_UNI             equ 0x07    ; initial_max_stream_data_uni
+HTTPASM_QUIC_TP_STREAMS_BIDI    equ 0x08    ; initial_max_streams_bidi
+HTTPASM_QUIC_TP_STREAMS_UNI     equ 0x09    ; initial_max_streams_uni
+HTTPASM_QUIC_TP_ACK_DELAY_EXPONENT equ 0x0a
+HTTPASM_QUIC_TP_MAX_ACK_DELAY   equ 0x0b
+HTTPASM_QUIC_TP_DISABLE_MIGRATION equ 0x0c  ; disable_active_migration (empty)
+HTTPASM_QUIC_TP_PREFERRED_ADDRESS equ 0x0d  ; (server only)
+HTTPASM_QUIC_TP_CID_LIMIT       equ 0x0e    ; active_connection_id_limit
+HTTPASM_QUIC_TP_INITIAL_SCID    equ 0x0f    ; initial_source_connection_id
+HTTPASM_QUIC_TP_RETRY_SCID      equ 0x10    ; retry_source_connection_id (server only)
+HTTPASM_QUIC_TP_VERSION_INFORMATION equ 0x11 ; RFC 9368 3
+HTTPASM_QUIC_TP_MAX_DATAGRAM    equ 0x20    ; max_datagram_frame_size (RFC 9221 3)
+HTTPASM_QUIC_TP_GREASE_QUIC_BIT equ 0x2ab2  ; RFC 9287 3 (empty); its present bit is 33
+HTTPASM_QUIC_TP_GREASE_BIT      equ 33
+HTTPASM_QUIC_TP_SERVER_ONLY     equ (1 << 0x00) | (1 << 0x02) | (1 << 0x0d) | (1 << 0x10)
+HTTPASM_QUIC_TP_DEFAULT_MAX_UDP equ 65527   ; max_udp_payload_size when absent (18.2)
+HTTPASM_QUIC_TP_MIN_UDP         equ 1200    ; below it, invalid (18.2)
+HTTPASM_QUIC_TP_DEFAULT_ACK_EXPONENT equ 3
+HTTPASM_QUIC_TP_MAX_ACK_EXPONENT equ 20     ; above it, invalid
+HTTPASM_QUIC_TP_DEFAULT_ACK_DELAY equ 25    ; milliseconds
+HTTPASM_QUIC_TP_ACK_DELAY_LIMIT equ 16384   ; 2^14: max_ack_delay at or above it, invalid
+HTTPASM_QUIC_TP_DEFAULT_CID_LIMIT equ 2     ; active_connection_id_limit when absent; below it, invalid
+
+; The transport parameters as values (272 octets): what httpasm_quic_params_read found (absent
+; integers at their defaults, .present saying which came) and what httpasm_quic_params_write
+; sends (each parameter whose .present bit is set). version_information's Available Versions
+; stay as 4-octet network-order words, both ways: read, .available_versions points into the
+; input; written, at the caller's array.
+struc httpasm_quic_params
+    .max_idle_timeout:  resq 1      ; 0x01, milliseconds (0: none)
+    .max_udp_payload_size: resq 1   ; 0x03 (default 65527; at least 1200)
+    .initial_max_data:  resq 1      ; 0x04
+    .initial_max_stream_data_bidi_local: resq 1     ; 0x05
+    .initial_max_stream_data_bidi_remote: resq 1    ; 0x06
+    .initial_max_stream_data_uni: resq 1            ; 0x07
+    .initial_max_streams_bidi: resq 1               ; 0x08 (at most 2^60)
+    .initial_max_streams_uni: resq 1                ; 0x09 (at most 2^60)
+    .ack_delay_exponent: resq 1     ; 0x0a (default 3; at most 20)
+    .max_ack_delay:     resq 1      ; 0x0b, milliseconds (default 25; under 2^14)
+    .active_connection_id_limit: resq 1             ; 0x0e (default 2; at least 2)
+    .max_datagram_frame_size: resq 1                ; 0x20 (0: no DATAGRAM frames)
+    .present:           resq 1      ; bit n: parameter n came / goes (bit 33: grease_quic_bit)
+    .reserved_id:       resq 1      ; write only: a reserved parameter (31 * N + 27) sent empty
+                                    ; after the others (RFC 9000 18.1), 0 for none
+    .available_versions: resq 1     ; version_information's Available Versions (4 octets each,
+                                    ; network order)
+    .available_count:   resd 1      ; how many
+    .chosen_version:    resd 1      ; version_information's Chosen Version
+    .original_dcid_length: resb 1   ; 0x00's octets (0-20)
+    .initial_scid_length: resb 1    ; 0x0f's
+    .retry_scid_length: resb 1      ; 0x10's
+    .preferred_cid_length: resb 1   ; 0x0d's connection ID's (1-20)
+    .preferred_ipv4_port: resw 1    ; 0x0d's, host order
+    .preferred_ipv6_port: resw 1
+    .original_dcid:     resb 20
+    .initial_scid:      resb 20
+    .retry_scid:        resb 20
+    .stateless_reset_token: resb 16 ; 0x02
+    .preferred_ipv4:    resb 4      ; 0x0d's addresses, network order
+    .preferred_ipv6:    resb 16
+    .preferred_cid:     resb 20
+    .preferred_token:   resb 16     ; the preferred connection ID's stateless reset token
+    .padding:           resb 4      ; to a multiple of 8
+endstruc
+
+; QUIC's packets (M4 step 4; RFC 9000 17; RFC 9369 3.2; RFC 8999 5): the kinds httpasm_quic_header
+; tells apart. The four that carry frames are numbered as their encryption levels
+; (HTTPASM_QUIC_INITIAL .. _APPLICATION), so a packet's kind picks its keys and its frames' rules.
+HTTPASM_QUIC_PACKET_INITIAL     equ 0
+HTTPASM_QUIC_PACKET_0RTT        equ 1
+HTTPASM_QUIC_PACKET_HANDSHAKE   equ 2
+HTTPASM_QUIC_PACKET_1RTT        equ 3       ; a short header
+HTTPASM_QUIC_PACKET_RETRY       equ 4
+HTTPASM_QUIC_PACKET_VERSION_NEGOTIATION equ 5
+HTTPASM_QUIC_PACKET_UNKNOWN     equ 6       ; a long header of a version the library does not speak:
+                                            ; RFC 8999's invariant fields alone
+HTTPASM_QUIC_MIN_INITIAL        equ 1200    ; a datagram carrying an Initial, octets at least (14.1)
+HTTPASM_QUIC_RESET_MIN          equ 21      ; a stateless reset, octets at least (10.3)
+HTTPASM_QUIC_TAG                equ 16      ; the AEAD's tag, and a Retry's integrity tag
+
+; A packet's header as httpasm_quic_header read it (56 octets), unprotected fields only: the
+; first octet's low bits and the packet number stay under header protection.
+struc httpasm_quic_header_view
+    .version:           resd 1      ; a long header's Version (0 in a Version Negotiation); 0 short
+    .type:              resb 1      ; HTTPASM_QUIC_PACKET_*
+    .first:             resb 1      ; the first octet as received (its fixed bit included)
+    .dcid_length:       resb 1
+    .scid_length:       resb 1      ; 0 for a short header
+    .dcid:              resq 1      ; into the datagram
+    .scid:              resq 1
+    .token:             resq 1      ; an Initial's token, or a Retry's (NULL for the others)
+    .token_length:      resq 1
+    .length:            resq 1      ; this packet's octets in the datagram (the rest of it for a
+                                    ; short header, a Retry, a Version Negotiation or an unknown
+                                    ; version): the next coalesced packet starts there
+    .pn_offset:         resq 1      ; the packet number's offset (Initial, 0-RTT, Handshake, 1-RTT)
+endstruc
+
 ; The handshake messages (RFC 9846 4): their types, the messages an extension may appear in (the
 ; columns of 4.3's table, as bits), and the extensions the library knows, by index into
 ; httpasm_tls_extensions (tls/extensions.asm's table maps each type to its index).
