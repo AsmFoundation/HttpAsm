@@ -230,8 +230,18 @@ httpasm_tls13_server_config_init:
     ; library lacks is told so, not served without it; M3 step 9: TLS13_ONLY, TLS 1.2 refused -
     ; or TLS12_ONLY, TLS 1.3 passed over: never both, and never beside ECH keys, which are TLS
     ; 1.3's alone - a server that cannot speak it could only reject every ECH offer)
-    test    dword [rbx + httpasm_tls13_server_config.flags], ~(HTTPASM_TLS_CLIENT_AUTH_REQUEST | HTTPASM_TLS_CLIENT_AUTH_REQUIRE | HTTPASM_TLS_SERVER_GROUP_ORDER | HTTPASM_TLS_LEGACY_PKCS1 | HTTPASM_TLS_DELEGATED_CREDENTIALS | HTTPASM_TLS_CLIENT_AUTH_POST | HTTPASM_TLS_STATUS_REQUEST | HTTPASM_TLS_CT_SOFT | HTTPASM_TLS_TLS13_ONLY | HTTPASM_TLS_TLS12_ONLY)
+    test    dword [rbx + httpasm_tls13_server_config.flags], ~(HTTPASM_TLS_CLIENT_AUTH_REQUEST | HTTPASM_TLS_CLIENT_AUTH_REQUIRE | HTTPASM_TLS_SERVER_GROUP_ORDER | HTTPASM_TLS_LEGACY_PKCS1 | HTTPASM_TLS_DELEGATED_CREDENTIALS | HTTPASM_TLS_CLIENT_AUTH_POST | HTTPASM_TLS_STATUS_REQUEST | HTTPASM_TLS_CT_SOFT | HTTPASM_TLS_TLS13_ONLY | HTTPASM_TLS_TLS12_ONLY | HTTPASM_TLS_QUIC)
     jnz     .refused
+    ; (M4 step 3) QUIC: TLS 1.3 alone (RFC 9001 4.2: never TLS12_ONLY), protocols required (8.1:
+    ; ALPN is how QUIC agrees on its application), and no post-handshake authentication (4.4-5:
+    ; a server MUST NOT use it - CLIENT_AUTH_POST asks for nothing else)
+    test    dword [rbx + httpasm_tls13_server_config.flags], HTTPASM_TLS_QUIC
+    jz      .quic_known
+    test    dword [rbx + httpasm_tls13_server_config.flags], HTTPASM_TLS_TLS12_ONLY | HTTPASM_TLS_CLIENT_AUTH_POST
+    jnz     .refused
+    cmp     qword [rbx + httpasm_tls13_server_config.alpn], 0
+    je      .refused
+.quic_known:
     test    dword [rbx + httpasm_tls13_server_config.flags], HTTPASM_TLS_TLS12_ONLY
     jz      .versions_known
     test    dword [rbx + httpasm_tls13_server_config.flags], HTTPASM_TLS_TLS13_ONLY
@@ -403,6 +413,10 @@ httpasm_tls13_server_config_init:
     add     rax, 4                          ; (4f5) encrypted_client_hello's retry configs
     add     rax, [rbx + httpasm_tls13_server_config.ech_retry_length]
 .ee_sized:
+    test    dword [rbx + httpasm_tls13_server_config.flags], HTTPASM_TLS_QUIC
+    jz      .ee_transported
+    add     rax, 4 + HTTPASM_TLS_QUIC_PARAMS_MAX    ; (M4 step 3) our transport parameters at most
+.ee_transported:
     add     rax, 4 + 1 + 2 + CF_EXTENSIONS  ; CertificateRequest
     lea     rax, [rax + r9 + 4 + 2 + 2]     ; CertificateVerify
     add     rax, 4 + 48                     ; Finished
@@ -493,6 +507,11 @@ httpasm_tls13_server_config_init:
     je      .ech_sized
     lea     rax, [rax + rcx * 2 + ES_SERVER]
 .ech_sized:
+    ; (M4 step 3) a QUIC configuration's connections carry the QUIC span (tls/engine.inc's QS_*)
+    test    dword [rbx + httpasm_tls13_server_config.flags], HTTPASM_TLS_QUIC
+    jz      .quic_sized
+    add     rax, QS_SIZE
+.quic_sized:
     add     rax, 15
     and     rax, -16
     mov     [rbx + httpasm_tls13_server_config.memory], rax
@@ -561,8 +580,17 @@ httpasm_tls13_client_config_init:
     call    ha_tls_config_lists
     test    eax, eax
     jnz     .done
-    test    dword [rbx + httpasm_tls13_client_config.flags], ~(HTTPASM_TLS_CLIENT_POST_AUTH | HTTPASM_TLS_CLIENT_TICKET_REQUEST | HTTPASM_TLS_CLIENT_DELEGATED_CREDENTIALS | HTTPASM_TLS_CLIENT_ECH | HTTPASM_TLS_CLIENT_EXACT_CLOCK | HTTPASM_TLS_STATUS_REQUEST | HTTPASM_TLS_CT_SOFT | HTTPASM_TLS_TLS13_ONLY)
+    test    dword [rbx + httpasm_tls13_client_config.flags], ~(HTTPASM_TLS_CLIENT_POST_AUTH | HTTPASM_TLS_CLIENT_TICKET_REQUEST | HTTPASM_TLS_CLIENT_DELEGATED_CREDENTIALS | HTTPASM_TLS_CLIENT_ECH | HTTPASM_TLS_CLIENT_EXACT_CLOCK | HTTPASM_TLS_STATUS_REQUEST | HTTPASM_TLS_CT_SOFT | HTTPASM_TLS_TLS13_ONLY | HTTPASM_TLS_QUIC)
     jnz     .refused                        ; (M3 step 9: TLS13_ONLY, TLS 1.2 not offered)
+    ; (M4 step 3) QUIC: protocols required (RFC 9001 8.1), and no post_handshake_auth offered
+    ; (4.4-5: no QUIC server may ask, and a client treats a request as PROTOCOL_VIOLATION)
+    test    dword [rbx + httpasm_tls13_client_config.flags], HTTPASM_TLS_QUIC
+    jz      .quic_known
+    test    dword [rbx + httpasm_tls13_client_config.flags], HTTPASM_TLS_CLIENT_POST_AUTH
+    jnz     .refused
+    cmp     qword [rbx + httpasm_tls13_client_config.alpn], 0
+    je      .refused
+.quic_known:
     ; (4f3) taking a server's credential needs a clock to judge its expiry by
     test    dword [rbx + httpasm_tls13_client_config.flags], HTTPASM_TLS_CLIENT_DELEGATED_CREDENTIALS
     jz      .flags_set
@@ -761,11 +789,17 @@ httpasm_tls13_client_config_init:
     ; version, ec_point_formats, extended_master_secret, renegotiation_info, session_ticket's head
     ; and three more schemes (tls/client.asm's measure: 27 octets and the twins) - a TLS 1.2
     ; session's ticket goes where a TLS 1.3 one's PSK would (counted above, the larger)
-    test    dword [rbx + httpasm_tls13_client_config.flags], HTTPASM_TLS_TLS13_ONLY
+    test    dword [rbx + httpasm_tls13_client_config.flags], HTTPASM_TLS_TLS13_ONLY | HTTPASM_TLS_QUIC
     jnz     .tls12_hello_sized
     mov     ecx, [rbx + httpasm_tls13_client_config.suite_count]
     lea     rax, [rax + rcx * 4 + 27]
 .tls12_hello_sized:
+    ; (M4 step 3) QUIC's transport parameters at most (their extension in record_size_limit's
+    ; place, which stays counted above: a measure, not a layout)
+    test    dword [rbx + httpasm_tls13_client_config.flags], HTTPASM_TLS_QUIC
+    jz      .transport_sized
+    add     rax, 4 + HTTPASM_TLS_QUIC_PARAMS_MAX
+.transport_sized:
     ; the second hello's shares: one of the largest, or the first's again (a cookie-only retry),
     ; the larger, with the cookie's extension (4 + 2 + TE_COOKIE_MAX); it is larger than the first
     ; hello's whatever its shares
@@ -794,8 +828,14 @@ httpasm_tls13_client_config_init:
     add     rax, rcx
     jmp     .hello_sized
 .ech_sized:
-    ; one record holds it (its content, the message, 2^14 octets at most)
-    cmp     rax, HTTPASM_TLS_RECORD_HEADER + HTTPASM_TLS_PLAINTEXT_MAX
+    ; one record holds it (its content, the message, 2^14 octets at most) - (M4 step 3) on QUIC
+    ; one chunk (TE_QUIC_HELLO_MAX: CRYPTO data has no record to fit, ha_tls_out_split's QUIC rule)
+    mov     ecx, HTTPASM_TLS_RECORD_HEADER + HTTPASM_TLS_PLAINTEXT_MAX
+    test    dword [rbx + httpasm_tls13_client_config.flags], HTTPASM_TLS_QUIC
+    jz      .hello_bound
+    mov     ecx, HTTPASM_TLS_RECORD_HEADER + TE_QUIC_HELLO_MAX
+.hello_bound:
+    cmp     rax, rcx
     ja      .too_long
 .hello_sized:
     add     rax, 6                          ; (+ change_cipher_spec's record)
@@ -860,6 +900,11 @@ httpasm_tls13_client_config_init:
     lea     rax, [rax + rcx * 2 + ES_CLIENT]
     add     rax, rcx
 .memory_summed:
+    ; (M4 step 3) a QUIC configuration's connections carry the QUIC span (tls/engine.inc's QS_*)
+    test    dword [rbx + httpasm_tls13_client_config.flags], HTTPASM_TLS_QUIC
+    jz      .quic_summed
+    add     rax, QS_SIZE
+.quic_summed:
     add     rax, 15
     and     rax, -16
     mov     [rbx + httpasm_tls13_client_config.memory], rax

@@ -272,6 +272,30 @@ LIB_B=/path/to/before ROUNDS=5 benchmarks/tls.sh 10   # the A/B: the tree agains
 
 ## Results
 
+**2026-12-06: TLS 1.3's QUIC mode (M4 step 3).** `tls/quic_handshake/*` (new in `suite_tls.c`), 41 rounds,
+one thread pinned to one core: a whole QUIC handshake, client and server, as QUIC stacks drive TLS - our
+`httpasm_tls13_quic_*` against the pinned OpenSSL 3.5.9's interface for third-party QUIC stacks
+(`SSL_set_quic_tls_cbs`), each pair through memory: CRYPTO data handed over by level, every secret taken out
+as it comes (ours by `httpasm_tls13_quic_secret` after each call, OpenSSL's by its yield callback), 26
+octets of transport parameters each way, ALPN h3, the client taking the server's two tickets. The same
+choices on both sides (the case's one group, AES-128-GCM, the P-256 key, no validation):
+
+| Case | best | v1 | OpenSSL 3.5.9 | |
+|---|---:|---:|---:|---|
+| X25519, ECDSA P-256 | 179 us | 236 us | 508 us | 2.83x |
+| X25519MLKEM768, ECDSA P-256 | 217 us | 411 us | 676 us | 3.11x |
+| resumption, X25519 | 105 us | 157 us | 318 us | 3.03x |
+
+`bench.sh ab 15c8408a --suite tls` (step 2's commit; three processes, a verdict only when all three give
+it): every TCP case of the `tls` suite - the TLS 1.3 and TLS 1.2 handshakes, the resumptions, the
+validated and stapled chains, the records of TLS 1.3's three suites and TLS 1.2's three, and the
+minimum-memory records - at the best tier and v1, no difference on 29 of the 34 rows: the QUIC checks
+step 3 put at the entries of the record calls and of the output routines cost nothing over TCP. Five
+rows were left undecided by their processes, none of them slower in all three: the X25519 RSA-2048
+handshake at v1 (0.998x, 1.011x and 1.000x), the TLS 1.3 resumption at the best tier (0.998x, 1.005x
+and 0.999x), and at the best tier the records of AES-256-GCM (1.006x, 1.006x and 1.011x), of TLS 1.2's
+ECDHE-ECDSA AES-128-GCM (1.008x, 1.007x and 0.994x) and of its AES-256-GCM (0.992x, 0.999x and 0.982x).
+
 **2026-12-06: QUIC's packet protection (M4 step 2).** `quic/*` (the new suite, `suite_quic.c`), 41
 rounds, one thread pinned to one core, against the pinned OpenSSL 3.5.9 doing the same work the way QUIC
 stacks on libcrypto do (ngtcp2's and quiche's callbacks: one EVP call a packet for the header protection

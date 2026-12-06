@@ -1856,6 +1856,32 @@ HTTPASM_TLS_TLS12_ONLY          equ 16384   ; (M3 step 9) a server's: TLS 1.2 al
                                             ; sentinel: no TLS 1.3 server speaks), one offering 1.3
                                             ; alone protocol_version; not with TLS13_ONLY or ECH keys
                                             ; (ECH is TLS 1.3's); a client's init refuses it
+HTTPASM_TLS_QUIC                equ 32768   ; (M4 step 3, RFC 9001) the configuration starts QUIC
+                                            ; connections alone (httpasm_tls13_quic_*_init; the
+                                            ; record calls refuse them): TLS 1.3 alone (RFC 9001
+                                            ; 4.2: not with TLS12_ONLY), protocols required (8.1:
+                                            ; config_init's -1 without), the QUIC span counted in
+                                            ; .memory, our transport parameters' room in
+                                            ; .output_min. With ECH, a client's outer hello keeps
+                                            ; the inner's protocols and transport parameters (RFC
+                                            ; 9849 10.5: values independent of the true server - a
+                                            ; QUIC server answering the outer hello requires both)
+
+; QUIC's encryption levels (RFC 9001 4.1.3; M4 step 3): the TLS QUIC mode's levels of CRYPTO data
+; and of the secrets it hands over (httpasm_tls13_quic_receive, _output, _secret, _discard)
+HTTPASM_QUIC_INITIAL            equ 0       ; Initial packets: the hellos (keys from the DCID, not TLS)
+HTTPASM_QUIC_EARLY              equ 1       ; 0-RTT packets: no CRYPTO data, a secret alone
+HTTPASM_QUIC_HANDSHAKE          equ 2       ; Handshake packets
+HTTPASM_QUIC_APPLICATION        equ 3       ; 1-RTT packets (tickets after the handshake)
+HTTPASM_QUIC_LEVELS             equ 4
+
+; QUIC's transport error codes the TLS QUIC mode reports (RFC 9000 20.1; RFC 9001 4.8): a failed
+; QUIC connection's event names the code to close with in its alert field
+HTTPASM_QUIC_PROTOCOL_VIOLATION equ 0x0a    ; a QUIC rule broken (RFC 9001 4.1.3, 4.4, 4.6.1, 8.4)
+HTTPASM_QUIC_TRANSPORT_PARAMETER_ERROR equ 0x08 ; the peer's transport parameters past our room
+HTTPASM_QUIC_CRYPTO_ERROR       equ 0x100   ; + a TLS alert's description: the handshake's failure
+HTTPASM_TLS_QUIC_PARAMS_MAX     equ 2048    ; a peer's transport parameters, octets at most (ours
+                                            ; too): a QUIC connection's span copies the peer's
 
 ; OCSP stapling (M3 step 7c)
 HTTPASM_TLS_STAPLE_MAX          equ 65527   ; a stapled OCSPResponse's octets at most: its
@@ -1996,6 +2022,11 @@ HTTPASM_TLS_TICKET_TLS12        equ 16      ; (M3 step 9) a TLS 1.2 session's st
                                             ; by TLS 1.2 alone, and a TLS 1.3 PSK never takes it (nor
                                             ; TLS 1.2 a state without it: no session crosses
                                             ; versions, RFC 9846 E.1)
+HTTPASM_TLS_TICKET_QUIC         equ 32      ; (M4 step 3) issued over QUIC: .quic_context its early-
+                                            ; data context's hash. 0-RTT crosses no transport: a QUIC
+                                            ; server takes early data with such a state alone, a TLS
+                                            ; one never (resumption alone may cross: the PSK is no
+                                            ; transport's)
 HTTPASM_TLS_IDENTITY_MAX        equ 1024    ; a ticket_store identity's octets at most
 HTTPASM_TLS_TICKET_LIFETIME_DEFAULT equ 7200    ; seconds (OpenSSL's): 0 in the configuration
 HTTPASM_TLS_TICKET_LIFETIME_MAX equ 604800  ; seven days (4.7.1: no ticket lives longer)
@@ -2283,7 +2314,11 @@ struc httpasm_tls13_ticket_state
                                     ; (RFC 6066 3: a server MUST NOT resume under another)
     .alpn:              resb 32     ; (4f) SHA-256 of the protocol negotiated (zeros: none): 0-RTT
                                     ; only under the same one (RFC 9846 4.3.10)
-    .reserved:          resb 16     ; zero
+    .quic_context:      resb 16     ; (M4 step 3) HTTPASM_TLS_TICKET_QUIC: the first 16 octets of
+                                    ; SHA-256 over the issuing server's early-data context (what
+                                    ; its 0-RTT relies on: RFC 9001 4.6.2); zero otherwise. 0-RTT
+                                    ; only under the same one (a mismatch is the server's changed
+                                    ; settings, never an attack's lever: the server's own input)
     .psk:               resb 48     ; the PSK, the suite's hash's length used
 endstruc
 
@@ -2457,6 +2492,10 @@ struc httpasm_tls13_connection
     ; by ha_tls_forget
     .server_random:     resb 32
     .kex_private:       resb 72
+    .quic:              resq 1      ; (M4 step 3) the QUIC span (tls/engine.inc's QS_* layout) of a
+                                    ; connection httpasm_tls13_quic_*_init started, in its memory
+                                    ; after the validation's room; 0: a record connection. Every
+                                    ; routine whose behaviour QUIC changes tests it
 endstruc
 
 ; -----------------------------------------------------------------------------

@@ -180,6 +180,90 @@ internal static unsafe partial class Native
     /// <returns>The content's length (at token + 12), or -1.</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_quic_token_open")]
     internal static partial long QuicTokenOpen(AesGcmKey* key, byte* address, nuint addressLength, byte* token, nuint length);
+
+    /// <summary>
+    /// int httpasm_tls13_quic_server_init(c, config, memory, length, params, params_length, context, context_length)
+    /// (M4 step 3): a QUIC server connection started on a configuration with HTTPASM_TLS_QUIC.
+    /// </summary>
+    /// <param name="connection">The connection to start.</param>
+    /// <param name="config">An initialized server configuration with <see cref="TlsEngine.Quic"/> (kept by pointer).</param>
+    /// <param name="memory">The connection's spans (kept until it is wiped).</param>
+    /// <param name="length">Their octets: config->memory at least.</param>
+    /// <param name="parameters">Our transport parameters, kept by pointer until the server's flight is built.</param>
+    /// <param name="parametersLength">Their octets, <see cref="TlsEngine.QuicParamsMax"/> at most.</param>
+    /// <param name="context">The early-data context whose hash every ticket carries (may be null with 0).</param>
+    /// <param name="contextLength">Its octets.</param>
+    /// <returns>0, or -1 (nothing written): another configuration, too many parameters, a length without its pointer,
+    /// or what httpasm_tls13_server_init refuses.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_tls13_quic_server_init")]
+    internal static partial int Tls13QuicServerInit(TlsConnection* connection, TlsServerConfig* config, byte* memory, nuint length,
+        byte* parameters, nuint parametersLength, byte* context, nuint contextLength);
+
+    /// <summary>
+    /// int httpasm_tls13_quic_client_init(c, config, memory, length, options, params, params_length) (M4 step 3): a QUIC
+    /// client connection started, its ClientHello queued at the Initial level.
+    /// </summary>
+    /// <param name="connection">The connection to start.</param>
+    /// <param name="config">An initialized client configuration with <see cref="TlsEngine.Quic"/> (kept by pointer).</param>
+    /// <param name="memory">The connection's spans (kept until it is wiped).</param>
+    /// <param name="length">Their octets: config->memory at least.</param>
+    /// <param name="options">The options, or null (httpasm_tls13_client_init's).</param>
+    /// <param name="parameters">Our transport parameters, kept by pointer until the ServerHello.</param>
+    /// <param name="parametersLength">Their octets, <see cref="TlsEngine.QuicParamsMax"/> at most.</param>
+    /// <returns>httpasm_tls13_client_init's answers; -1 also for another configuration, too many parameters, or a length
+    /// without its pointer.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_tls13_quic_client_init")]
+    internal static partial int Tls13QuicClientInit(TlsConnection* connection, TlsClientConfig* config, byte* memory, nuint length,
+        TlsClientOptions* options, byte* parameters, nuint parametersLength);
+
+    /// <summary>int64_t httpasm_tls13_quic_receive(c, level, data, length, event): the peer's CRYPTO data at a level.</summary>
+    /// <param name="connection">The connection.</param>
+    /// <param name="level">HTTPASM_QUIC_* (<see cref="TlsEngine.QuicInitial"/>...).</param>
+    /// <param name="data">The next octets of that level's stream (may be written: messages are read in place).</param>
+    /// <param name="length">Their octets.</param>
+    /// <param name="tlsEvent">Receives the event.</param>
+    /// <returns>length, or -1 (failed: the event's alert is the QUIC error to close with).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_tls13_quic_receive")]
+    internal static partial long Tls13QuicReceive(TlsConnection* connection, int level, byte* data, nuint length, TlsEvent* tlsEvent);
+
+    /// <summary>size_t httpasm_tls13_quic_output(c, &amp;level, &amp;out): the first queued chunk.</summary>
+    /// <param name="connection">The connection.</param>
+    /// <param name="level">Receives its level (-1 with nothing queued).</param>
+    /// <param name="output">Receives its octets (null with nothing queued).</param>
+    /// <returns>Its octets, 0 when nothing is queued or on a record connection.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_tls13_quic_output")]
+    internal static partial nuint Tls13QuicOutput(TlsConnection* connection, int* level, byte** output);
+
+    /// <summary>void httpasm_tls13_quic_output_done(c, n): n octets taken off the first chunk.</summary>
+    /// <param name="connection">The connection.</param>
+    /// <param name="n">The octets taken (past the chunk's: the chunk whole).</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_tls13_quic_output_done")]
+    internal static partial void Tls13QuicOutputDone(TlsConnection* connection, nuint n);
+
+    /// <summary>int httpasm_tls13_quic_secret(c, level, write, secret[48], &amp;suite): a level's secret.</summary>
+    /// <param name="connection">The connection.</param>
+    /// <param name="level">EARLY, HANDSHAKE or APPLICATION.</param>
+    /// <param name="write">0 the peer's direction, 1 ours.</param>
+    /// <param name="secret">Receives 48 octets when the secret is there.</param>
+    /// <param name="suite">Receives the cipher suite (may be null).</param>
+    /// <returns>The secret's octets (32 or 48), 0 when it is not there, -1 for a level or direction out of range or a
+    /// record connection.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_tls13_quic_secret")]
+    internal static partial int Tls13QuicSecret(TlsConnection* connection, int level, int write, byte* secret, uint* suite);
+
+    /// <summary>void httpasm_tls13_quic_discard(c, level): a level's secrets forgotten, both directions.</summary>
+    /// <param name="connection">The connection.</param>
+    /// <param name="level">EARLY, HANDSHAKE or APPLICATION (anything else: nothing).</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_tls13_quic_discard")]
+    internal static partial void Tls13QuicDiscard(TlsConnection* connection, int level);
+
+    /// <summary>int httpasm_tls13_quic_params(c, &amp;params, &amp;length): the peer's transport parameters.</summary>
+    /// <param name="connection">The connection.</param>
+    /// <param name="parameters">Receives a pointer to the copy (may be null).</param>
+    /// <param name="length">Receives its octets (may be null).</param>
+    /// <returns>0, or -1 before they came or on a record connection.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_tls13_quic_params")]
+    internal static partial int Tls13QuicParams(TlsConnection* connection, byte** parameters, nuint* length);
 }
 
 /// <summary>

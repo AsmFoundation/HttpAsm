@@ -461,9 +461,25 @@ ha_tls_tickets_send:
     mov     ecx, [rax + httpasm_tls13_server_config.max_early_data]
     test    ecx, ecx
     jz      .allowance
+    ; (M4 step 3) a QUIC ticket's allowance is 0xffffffff whatever ours (RFC 9001 4.6.1-2#1:
+    ; "Servers MUST NOT send the early_data extension with a max_early_data_size field set to any
+    ; value other than 0xffffffff": QUIC bounds 0-RTT by its flow control, not TLS)
+    cmp     qword [rbx + httpasm_tls13_connection.quic], 0
+    je      .allowance_set
+    mov     ecx, 0xFFFFFFFF
+.allowance_set:
     mov     [rsp + TT_STATE + httpasm_tls13_ticket_state.max_early_data], ecx
     or      byte [rsp + TT_STATE + httpasm_tls13_ticket_state.flags], HTTPASM_TLS_TICKET_EARLY_DATA
 .allowance:
+    ; (M4 step 3) issued over QUIC: the state says so, with the early-data context's hash - its
+    ; 0-RTT is taken back only on QUIC under the same context (tls/server.asm's .early)
+    mov     rax, [rbx + httpasm_tls13_connection.quic]
+    test    rax, rax
+    jz      .transport_marked
+    or      byte [rsp + TT_STATE + httpasm_tls13_ticket_state.flags], HTTPASM_TLS_TICKET_QUIC
+    movdqu  xmm0, [rax + QS_CONTEXT]
+    movdqu  [rsp + TT_STATE + httpasm_tls13_ticket_state.quic_context], xmm0
+.transport_marked:
     ; the client's authentication behind the PSK: a resumed handshake carries its ticket's over;
     ; a full one with a client certificate records its leaf's hash (the chain stays behind:
     ; httpasm_tls13_resumed reports the hash)

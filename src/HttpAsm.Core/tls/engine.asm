@@ -333,10 +333,18 @@ ha_tls_out_free:
 ;   anywhere else (copied). -> eax = 0, or -HTTPASM_TLS_ALERT_INTERNAL_ERROR when it does not
 ;   fit. A caller building in place takes the room first (ha_tls_out_free), which also moves the
 ;   queued octets, so this call's own measure moves nothing.
+;   (M4 step 3) A QUIC connection's plaintext handshake messages - its hellos, a server's
+;   HelloRetryRequest and ServerHello - are the Initial level's CRYPTO data: one chunk each
+;   (ha_tls_quic_chunk, up to TE_QUIC_HELLO_MAX octets); an alert or a change_cipher_spec is
+;   never sent on QUIC (RFC 9001 4.8: alerts become CONNECTION_CLOSE; 8.4: no middlebox
+;   compatibility) and is dropped here, answered as queued (eax 0), so a role's path that would
+;   send one goes on as if it went.
 ; -----------------------------------------------------------------------------
 global ha_tls_out_plain:function hidden (ha_tls_out_plain.end - ha_tls_out_plain)
 align 16
 ha_tls_out_plain:
+    cmp     qword [rbx + httpasm_tls13_connection.quic], 0
+    jne     .quic
     push    r12
     push    r13
     push    r14
@@ -373,6 +381,68 @@ ha_tls_out_plain:
     pop     r13
     pop     r12
     ret
+.quic:
+    xor     eax, eax
+    cmp     esi, HTTPASM_TLS_CONTENT_HANDSHAKE
+    jne     .dropped                        ; an alert, a change_cipher_spec: never sent on QUIC
+    xor     esi, esi                        ; HTTPASM_QUIC_INITIAL: the hellos' level
+    jmp     ha_tls_quic_chunk               ; (a tail call: rdx, rcx, r8d as given)
+.dropped:
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_tls_quic_chunk: rbx = a QUIC connection, esi = the level (HTTPASM_QUIC_*), rdx = handshake
+;   octets, rcx = their count (TE_QUIC_HELLO_MAX at most), r8d = 1 when the alert reserve may be
+;   used -> eax = 0 with one chunk queued at the output's end (TE_QUIC_CHUNK's layout: the level
+;   where a record's type goes, 0x0303, the octets big-endian, then the octets - left in place
+;   when the caller built them where the chunk's content goes, copied otherwise), or
+;   -HTTPASM_TLS_ALERT_INTERNAL_ERROR when it does not fit or is longer than a chunk's length
+;   field holds (nothing queued). The counterpart of ha_tls_out_plain for QUIC (M4 step 3): the
+;   role's messages go out unprotected - QUIC protects the packets that carry them (RFC 9001
+;   4.1.3) - and httpasm_tls13_quic_output hands each chunk to the caller with its level.
+;   Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+global ha_tls_quic_chunk:function hidden (ha_tls_quic_chunk.end - ha_tls_quic_chunk)
+align 16
+ha_tls_quic_chunk:
+    push    r12
+    push    r13
+    push    r14                             ; (three pushes: rsp 16-aligned at the call)
+    mov     r12d, esi                       ; the level
+    mov     r13, rdx                        ; the octets
+    mov     r14, rcx                        ; their count
+    mov     eax, -HTTPASM_TLS_ALERT_INTERNAL_ERROR
+    cmp     r14, TE_QUIC_HELLO_MAX
+    ja      .done                           ; (no message the configurations allow comes near it)
+    mov     edx, r8d
+    call    ha_tls_out_free                 ; (moves what the caller took; rax = the room)
+    lea     rcx, [r14 + HTTPASM_TLS_RECORD_HEADER]
+    cmp     rax, rcx
+    mov     eax, -HTTPASM_TLS_ALERT_INTERNAL_ERROR
+    jb      .done
+    mov     rdi, [rbx + httpasm_tls13_connection.output]
+    add     rdi, [rbx + httpasm_tls13_connection.output_end]
+    mov     [rdi], r12b                     ; the level, in a record type's place
+    mov     word [rdi + 1], 0x0303
+    mov     eax, r14d
+    xchg    al, ah                          ; the octets, big-endian
+    mov     [rdi + 3], ax
+    add     rdi, HTTPASM_TLS_RECORD_HEADER
+    cmp     rdi, r13
+    je      .placed                         ; built where it goes
+    mov     rsi, r13
+    mov     rcx, r14
+    rep     movsb
+.placed:
+    lea     rax, [r14 + HTTPASM_TLS_RECORD_HEADER]
+    add     [rbx + httpasm_tls13_connection.output_end], rax
+    xor     eax, eax
+.done:
+    pop     r14
+    pop     r13
+    pop     r12
+    ret
 .end:
 
 ; -----------------------------------------------------------------------------
@@ -387,6 +457,9 @@ ha_tls_out_plain:
 ;   there: before each record past the first, the rest moves 5 octets up (backward: the move
 ;   overlaps) for that record's header; one elsewhere is copied. Clobbers the caller-saved
 ;   registers.
+;   (M4 step 3) A QUIC connection's hello is one chunk at the Initial level, whatever its length
+;   up to TE_QUIC_HELLO_MAX (CRYPTO data has no record bound to cut at: RFC 9001 4.3 lets a
+;   ClientHello span packets, which is QUIC's cutting, not ours); a longer one, internal_error.
 ; -----------------------------------------------------------------------------
 global ha_tls_out_split:function hidden (ha_tls_out_split.end - ha_tls_out_split)
 align 16
@@ -396,6 +469,8 @@ ha_tls_out_split:
     push    r14                             ; (three pushes: rsp 16-aligned at the calls)
     mov     r12, rdx                        ; the next record's content
     mov     r13, rcx                        ; the octets left
+    cmp     qword [rbx + httpasm_tls13_connection.quic], 0
+    jne     .quic
 .next:
     mov     r14, r13
     cmp     r14, HTTPASM_TLS_PLAINTEXT_MAX
@@ -438,6 +513,12 @@ ha_tls_out_split:
     jz      .done
     lea     r12, [r12 + r14 + HTTPASM_TLS_RECORD_HEADER]   ; the rest, where it moved
     jmp     .next
+.quic:
+    xor     esi, esi                        ; HTTPASM_QUIC_INITIAL
+    mov     rdx, r12
+    mov     rcx, r13
+    xor     r8d, r8d
+    call    ha_tls_quic_chunk               ; (its length checked there: -INTERNAL_ERROR past one)
 .done:
     pop     r14
     pop     r13
@@ -454,10 +535,18 @@ ha_tls_out_split:
 ;   alerts after our ChangeCipherSpec). -> eax = 0, or nonzero when it does not fit or the key
 ;   refuses (its record limit, or a content over the peer's record_size_limit). Nothing is
 ;   queued then.
+;   (M4 step 3) Never a QUIC connection's: every caller is refused on QUIC before it (an alert:
+;   ha_tls_fail's QUIC rule; a KeyUpdate, close_notify, a post-handshake request or 0-RTT's
+;   EndOfEarlyData: QUIC has none; TLS 1.2: QUIC has none) - QUIC's handshake bytes go as chunks
+;   through ha_tls_out_plain and the flight. A guard refuses a QUIC connection all the same (-1,
+;   nothing queued): its TF_WRITE_KEY says a QUIC secret is installed, not a record key, and a
+;   record sealed under .write would put garbage among the chunks (tests/coverage/unreachable.tsv).
 ; -----------------------------------------------------------------------------
 global ha_tls_out_record:function hidden (ha_tls_out_record.end - ha_tls_out_record)
 align 16
 ha_tls_out_record:
+    cmp     qword [rbx + httpasm_tls13_connection.quic], 0
+    jne     .quic                           ; (unreachable: the header's guard)
     test    dword [rbx + httpasm_tls13_connection.flags], TF_WRITE_KEY
     jz      ha_tls_out_plain
     push    r12
@@ -514,6 +603,9 @@ ha_tls_out_record:
     pop     r13
     pop     r12
     ret
+.quic:
+    mov     eax, -1                         ; (the guard: refused, nothing queued)
+    ret
 .end:
 
 ; -----------------------------------------------------------------------------
@@ -527,6 +619,9 @@ ha_tls_out_record:
 ;   two of HTTPASM_TLS_GCM_RECORDS that httpasm_tls13_send keeps (a KeyUpdate needs one), our
 ;   KeyUpdate (update_not_requested) goes first, its record in the room counted. Clobbers the
 ;   caller-saved registers.
+;   (M4 step 3) Never a QUIC connection's: its one caller, httpasm_tls13_request_certificate,
+;   refuses QUIC (RFC 9001 4.4-5#1). A guard refuses one all the same (-1, nothing queued), as
+;   ha_tls_out_record's does (tests/coverage/unreachable.tsv).
 ; -----------------------------------------------------------------------------
 OH_NEEDED       equ 0                       ; the output the records need
 OH_UPDATE       equ 8                       ; 1: our KeyUpdate first
@@ -535,6 +630,8 @@ OH_CHUNK        equ 16                      ; the record being queued: its conte
 global ha_tls_out_handshake:function hidden (ha_tls_out_handshake.end - ha_tls_out_handshake)
 align 16
 ha_tls_out_handshake:
+    cmp     qword [rbx + httpasm_tls13_connection.quic], 0
+    jne     .quic                           ; (unreachable: the header's guard)
     push    r12
     push    r13
     push    r14
@@ -601,6 +698,9 @@ ha_tls_out_handshake:
     pop     r13
     pop     r12
     ret
+.quic:
+    mov     eax, -1                         ; (the guard: refused, nothing queued)
+    ret
 .end:
 
 ; -----------------------------------------------------------------------------
@@ -616,6 +716,10 @@ ha_tls_out_handshake:
 ; The open record's content is .flight octets at .output + .output_end + 5. A failure drops an
 ; open record (ha_tls_fail): what is past .output_end is never sent. Each takes rbx and
 ; clobbers the caller-saved registers.
+; (M4 step 3) On a QUIC connection the records are chunks at the write level (TE_QUIC_CHUNK
+; octets of content each, where a record holds the write key's limit less its type octet), and
+; "sealing" one writes its header alone: the content stays as built, unprotected (RFC 9001
+; 4.1.3: QUIC protects the packets).
 ; -----------------------------------------------------------------------------
 global ha_tls_flight_begin:function hidden (ha_tls_flight_begin.end - ha_tls_flight_begin)
 align 16
@@ -636,7 +740,8 @@ ha_tls_flight_put:
 .next:
     test    r13, r13
     jz      .done
-    mov     r14d, [rbx + httpasm_tls13_connection.write + httpasm_tls13_record_key.limit]
+    call    .limit                          ; -> eax = a record's limit (QUIC: a chunk's + 1)
+    mov     r14d, eax
     dec     r14                             ; one record's content at most
     sub     r14, [rbx + httpasm_tls13_connection.flight]
     cmp     r14, r13
@@ -658,7 +763,7 @@ ha_tls_flight_put:
     add     r12, r14
     sub     r13, r14
     add     [rbx + httpasm_tls13_connection.flight], r14
-    mov     eax, [rbx + httpasm_tls13_connection.write + httpasm_tls13_record_key.limit]
+    call    .limit
     dec     eax
     cmp     [rbx + httpasm_tls13_connection.flight], rax
     jb      .next                           ; room left in it: the next octets go there too
@@ -676,6 +781,16 @@ ha_tls_flight_put:
 .no_room:
     mov     eax, -HTTPASM_TLS_ALERT_INTERNAL_ERROR
     jmp     .out
+; .limit: eax = what a record of ours may hold, its type octet included - the write key's limit
+; (2^14 + 1, or the peer's record_size_limit), or on a QUIC connection a chunk's content + 1 (no
+; key, no type octet: TE_QUIC_CHUNK). A leaf: eax alone.
+.limit:
+    mov     eax, TE_QUIC_CHUNK + 1
+    cmp     qword [rbx + httpasm_tls13_connection.quic], 0
+    jne     .limit_known
+    mov     eax, [rbx + httpasm_tls13_connection.write + httpasm_tls13_record_key.limit]
+.limit_known:
+    ret
 .end:
 
 global ha_tls_flight_end:function hidden (ha_tls_flight_end.end - ha_tls_flight_end)
@@ -689,9 +804,13 @@ ha_tls_flight_end:
 
 ; ha_tls_flight_seal: the open record (.flight octets of content at .output_end + 5) sealed in
 ; place under .write as a handshake record -> eax = 0, or -INTERNAL_ERROR when the key refuses
-; (its record limit, which no handshake reaches).
+; (its record limit, which no handshake reaches). (M4 step 3) A QUIC connection's: the chunk's
+; header written before its content (the write level, 0x0303, the octets), nothing sealed.
 align 16
 ha_tls_flight_seal:
+    mov     rax, [rbx + httpasm_tls13_connection.quic]
+    test    rax, rax
+    jnz     .quic
     sub     rsp, 24                         ; [rsp]: seal's 7th argument (8 + 24: aligned)
     mov     r9, [rbx + httpasm_tls13_connection.output]
     add     r9, [rbx + httpasm_tls13_connection.output_end]
@@ -715,6 +834,21 @@ ha_tls_flight_seal:
     mov     eax, -HTTPASM_TLS_ALERT_INTERNAL_ERROR
     add     rsp, 24
     ret
+.quic:
+    mov     rdi, [rbx + httpasm_tls13_connection.output]
+    add     rdi, [rbx + httpasm_tls13_connection.output_end]
+    movzx   ecx, byte [rax + QS_WRITE]
+    mov     [rdi], cl                       ; the level, in a record type's place
+    mov     word [rdi + 1], 0x0303
+    mov     rax, [rbx + httpasm_tls13_connection.flight]   ; (TE_QUIC_CHUNK at most: 16 bits)
+    mov     ecx, eax
+    xchg    cl, ch
+    mov     [rdi + 3], cx
+    add     rax, HTTPASM_TLS_RECORD_HEADER
+    add     [rbx + httpasm_tls13_connection.output_end], rax
+    mov     qword [rbx + httpasm_tls13_connection.flight], 0
+    xor     eax, eax
+    ret
 
 ; -----------------------------------------------------------------------------
 ; ha_tls_set_read / ha_tls_set_write: rbx = the connection, rsi = a traffic secret
@@ -723,10 +857,17 @@ ha_tls_flight_seal:
 ;   peer's record_size_limit (RFC 8449 4: TLSInnerPlaintext's octets at most, protected records
 ;   only), so each later key (the application's, a KeyUpdate's) keeps it. Clobbers the
 ;   caller-saved registers.
+;   (M4 step 3) edx = the QUIC level the secret opens (HTTPASM_QUIC_EARLY, _HANDSHAKE,
+;   _APPLICATION): on a QUIC connection no record key is made - ha_tls_quic_install keeps the
+;   secret for that level and direction for httpasm_tls13_quic_secret, and the level becomes the
+;   one CRYPTO data is read at (set_read) or our handshake bytes go at (set_write). A record
+;   connection ignores edx.
 ; -----------------------------------------------------------------------------
 global ha_tls_set_read:function hidden (ha_tls_set_read.end - ha_tls_set_read)
 align 16
 ha_tls_set_read:
+    cmp     qword [rbx + httpasm_tls13_connection.quic], 0
+    jne     .quic
     sub     rsp, 8
     mov     rdx, rsi                        ; record_key_init(key, suite, secret)
     movzx   esi, word [rbx + httpasm_tls13_connection.suite]
@@ -735,11 +876,16 @@ ha_tls_set_read:
     or      dword [rbx + httpasm_tls13_connection.flags], TF_READ_KEY
     add     rsp, 8
     ret
+.quic:
+    xor     ecx, ecx                        ; the peer's direction
+    jmp     ha_tls_quic_install             ; (a tail call)
 .end:
 
 global ha_tls_set_write:function hidden (ha_tls_set_write.end - ha_tls_set_write)
 align 16
 ha_tls_set_write:
+    cmp     qword [rbx + httpasm_tls13_connection.quic], 0
+    jne     .quic
     sub     rsp, 8
     mov     rdx, rsi
     movzx   esi, word [rbx + httpasm_tls13_connection.suite]
@@ -752,6 +898,55 @@ ha_tls_set_write:
     mov     [rbx + httpasm_tls13_connection.write + httpasm_tls13_record_key.limit], eax
 .unlimited:
     add     rsp, 8
+    ret
+.quic:
+    mov     ecx, 1                          ; our direction
+    jmp     ha_tls_quic_install             ; (a tail call)
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_tls_quic_install: rbx = a QUIC connection, rsi = a traffic secret (.hash_length octets),
+;   edx = its level (HTTPASM_QUIC_EARLY .. _APPLICATION), ecx = 0 the peer's, 1 ours: the secret
+;   kept in the QUIC span's slot for that level and direction (QS_SECRETS: (level - 1) * 96 +
+;   direction * 48; the slot's rest zeroed), with the suite it is the key of (.suite: the
+;   session's for 0-RTT, which ha_tls_client_early sets for the early secret's making), its
+;   QS_HAVE bit set, and the level the direction's current one (QS_READ, QS_WRITE: CRYPTO data
+;   read and written at it from now; RFC 9001 4.1.3-4.1.4). TF_READ_KEY or TF_WRITE_KEY set as a
+;   record key's would be: the roles read them as "the keys are in use". The secret is copied
+;   whole, with no branch on it; the caller wipes its own copy as it does. A secret installed
+;   again at its level (a client's handshake key after its EncryptedExtensions or Finished,
+;   which a record client installs then and QUIC's at the ServerHello) is the same secret:
+;   rewritten, nothing else changes. A level outside 1..3 is the caller's bug and never comes:
+;   every call site names its own. Clobbers rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11.
+; -----------------------------------------------------------------------------
+global ha_tls_quic_install:function hidden (ha_tls_quic_install.end - ha_tls_quic_install)
+align 16
+ha_tls_quic_install:
+    mov     r8, [rbx + httpasm_tls13_connection.quic]
+    mov     r11d, ecx                       ; the direction
+    lea     r9d, [rdx - 1]
+    lea     r9d, [r9 * 2 + r11]             ; the slot's index: (level - 1) * 2 + direction
+    imul    eax, r9d, 48
+    lea     rdi, [r8 + QS_SECRETS + rax]
+    movzx   r10d, byte [rbx + httpasm_tls13_connection.hash_length]
+    mov     ecx, r10d
+    rep     movsb                           ; the secret
+    mov     ecx, 48
+    sub     ecx, r10d
+    xor     eax, eax
+    rep     stosb                           ; the slot's rest (a SHA-256 secret's 16)
+    movzx   eax, word [rbx + httpasm_tls13_connection.suite]
+    mov     [r8 + QS_SUITES + r9 * 2], ax
+    mov     ecx, r9d
+    mov     eax, 1
+    shl     eax, cl
+    or      [r8 + QS_HAVE], al
+    mov     [r8 + QS_READ + r11], dl        ; QS_READ or QS_WRITE (it follows QS_READ)
+    mov     eax, TF_READ_KEY
+    mov     ecx, TF_WRITE_KEY
+    test    r11d, r11d
+    cmovnz  eax, ecx
+    or      [rbx + httpasm_tls13_connection.flags], eax
     ret
 .end:
 
@@ -770,6 +965,13 @@ ha_tls_set_write:
 ;   one (M2 step 6f: the tls_post fuzzer found the alert sealed after it); the failure is the
 ;   caller's to see (the event, the state) all the same. A connection already failed stays as it
 ;   was (its first alert is the one reported). Clobbers the caller-saved registers.
+;   (M4 step 3) A QUIC connection sends no alert (RFC 9001 4.8: QUIC carries the error in its
+;   CONNECTION_CLOSE, which httpasm_tls13_quic_receive's event names): esi may then also be one
+;   of TE_QUIC's transport errors, kept in .alert as given. Nor does anything it had queued go:
+;   the output is emptied, so httpasm_tls13_quic_output answers nothing from the failure on - a
+;   hello or a flight made before the failure was found (a server's, for a ClientHello with
+;   octets after it) would only reach a peer QUIC is about to close the connection on. (The
+;   first QUIC tests found such a flight still queued after the failure.)
 ; -----------------------------------------------------------------------------
 align 16
 ha_tls_fail:
@@ -779,6 +981,8 @@ ha_tls_fail:
     mov     dword [rbx + httpasm_tls13_connection.state], TS_FAILED
     mov     [rbx + httpasm_tls13_connection.alert], esi
     mov     qword [rbx + httpasm_tls13_connection.flight], 0
+    cmp     qword [rbx + httpasm_tls13_connection.quic], 0
+    jne     .quic                           ; QUIC: no alert goes, the event carries the error
     test    dword [rbx + httpasm_tls13_connection.flags], TF_CLOSED
     jnz     .forget                         ; our close_notify went: no message after it (6.1)
     mov     byte [rsp], 2                   ; AlertLevel fatal
@@ -807,6 +1011,13 @@ ha_tls_fail:
     add     rsp, 24
 .already:
     ret
+.quic:
+    ; (M4 step 3) QUIC: everything queued dropped, the span starting over at its front (what
+    ; httpasm_tls13_quic_output_done leaves when all is taken)
+    xor     eax, eax
+    mov     [rbx + httpasm_tls13_connection.output_start], rax
+    mov     [rbx + httpasm_tls13_connection.output_end], rax
+    jmp     .forget
 
 ; -----------------------------------------------------------------------------
 ; ha_tls_forget: rbx = a connection that just failed (by our alert, the peer's, or client_init's
@@ -823,6 +1034,9 @@ ha_tls_fail:
 ;   Kept: what the caller may still read - the state and alert, the queued output, the peer's
 ;   chain, a rejected ECH's retry configs. Every call answers the failure from now on, so nothing
 ;   reads what went. (M2 step 6: before it, a failed connection kept its keys until the wipe.)
+;   (M4 step 3) A QUIC connection's span loses its secrets and their suites too (QS_SECRETS up
+;   to QS_HAVE, the bits with them): httpasm_tls13_quic_secret answers 0 after a failure; the
+;   transport parameters, public, stay.
 ;   A leaf: clobbers rax, rcx, rdi.
 ; -----------------------------------------------------------------------------
 global ha_tls_forget:function hidden (ha_tls_forget.end - ha_tls_forget)
@@ -835,6 +1049,12 @@ ha_tls_forget:
     lea     rdi, [rbx + httpasm_tls13_connection.read]
     mov     ecx, httpasm_tls13_connection.write + httpasm_tls13_record_key_size - httpasm_tls13_connection.read
     rep     stosb
+    mov     rdi, [rbx + httpasm_tls13_connection.quic]
+    test    rdi, rdi
+    jz      .quicless
+    mov     ecx, QS_HAVE + 1                ; the secrets, their suites, the bits that held them
+    rep     stosb
+.quicless:
     lea     rdi, [rbx + httpasm_tls13_connection.psk]
     mov     ecx, 48
     rep     stosb
@@ -974,6 +1194,11 @@ ha_tls_message:
     mov     dword [rbx + httpasm_tls13_connection.ignored], 0  ; (an answer's message is progress)
     jmp     ha_tls_server_message           ; (a tail call: CONNECTED's messages, 4.7.2)
 .key_update:
+    ; (M4 step 3) QUIC has no TLS KeyUpdate (RFC 9001 6: "Endpoints MUST treat the receipt of a
+    ; TLS KeyUpdate message as a connection error of type 0x010a, equivalent to a fatal TLS alert
+    ; of unexpected_message"): QUIC's key phase bit updates the keys (quic/quic_protect.asm)
+    cmp     qword [rbx + httpasm_tls13_connection.quic], 0
+    jne     .unexpected
     ; inside the client's answer to our request a KeyUpdate is a message of another type, which
     ; may not come between its Certificate, CertificateVerify and Finished (4.7.2-1#5)
     cmp     dword [rbx + httpasm_tls13_connection.auth_state], TA_CV
@@ -1063,6 +1288,11 @@ ha_tls_message:
 ;   checked for whole ones too, so a message's fate does not depend on the peer's record cuts).
 ;   Nothing may follow, in the same record, a message that must end its record (TM_BOUNDARY:
 ;   5.1's key change). Clobbers the caller-saved registers.
+;   (M4 step 3) A QUIC connection's "record" is one call's CRYPTO data at one level: the same
+;   rule is RFC 9001 4.1.3's "When TLS provides keys for a higher encryption level, if there is
+;   data from a previous encryption level that TLS has not consumed, this MUST be treated as a
+;   connection error of type PROTOCOL_VIOLATION" - the octets after the message that moved the
+;   level on are such data (TE_QUIC_VIOLATION, not unexpected_message).
 ; -----------------------------------------------------------------------------
 align 16
 ha_tls_handshake:
@@ -1078,7 +1308,7 @@ ha_tls_handshake:
     test    r13, r13
     jz      .flags
     test    r14d, TM_BOUNDARY
-    jnz     .unexpected                     ; octets after a key change, in its record (5.1)
+    jnz     .boundary                       ; octets after a key change, in its record (5.1)
     mov     rbp, [rbx + httpasm_tls13_connection.message_length]
     test    rbp, rbp
     jnz     .gather
@@ -1168,6 +1398,15 @@ ha_tls_handshake:
 .too_long:
     mov     eax, -HTTPASM_TLS_ALERT_ILLEGAL_PARAMETER   ; (OpenSSL's and BoringSSL's answer to an
     jmp     .done                                       ; excessive message size)
+.boundary:
+    mov     rax, [rbx + httpasm_tls13_connection.quic]
+    test    rax, rax
+    jz      .unexpected
+    movzx   ecx, byte [rax + QS_READ]
+    cmp     cl, [rax + QS_INPUT]
+    je      .unexpected                     ; the level stayed (a retry's hello): TLS's rule
+    mov     eax, -TE_QUIC_VIOLATION         ; QUIC: data left at a level the keys moved past
+    jmp     .done
 .unexpected:
     mov     eax, -HTTPASM_TLS_ALERT_UNEXPECTED_MESSAGE
     jmp     .done
@@ -1206,6 +1445,10 @@ httpasm_tls13_receive:
     mov     dword [rbx + httpasm_tls13_connection.tickets_pending], 0
     cmp     dword [rbx + httpasm_tls13_connection.state], TS_FAILED
     je      .failed
+    ; (M4 step 3) a QUIC connection reads no records - its CRYPTO data comes through
+    ; httpasm_tls13_quic_receive: this call is the caller's bug, and fails it (internal_error)
+    cmp     qword [rbx + httpasm_tls13_connection.quic], 0
+    jne     .internal
     ; An unknown content type is refused at its first octet (5.1: unexpected_message), not once
     ; the length its header announces is all here: a peer that does not speak TLS - an HTTP
     ; request in the clear on an HTTPS port, whose "GET /" reads as a length of 8,239 - learns
@@ -1561,6 +1804,9 @@ httpasm_tls13_receive:
 .decode:
     mov     esi, HTTPASM_TLS_ALERT_DECODE_ERROR
     jmp     .fail
+.internal:
+    mov     esi, HTTPASM_TLS_ALERT_INTERNAL_ERROR
+    jmp     .fail
 .unexpected:
     mov     esi, HTTPASM_TLS_ALERT_UNEXPECTED_MESSAGE
     jmp     .fail
@@ -1572,6 +1818,15 @@ httpasm_tls13_receive:
 .failed:
     mov     dword [r14 + httpasm_tls13_event.kind], HTTPASM_TLS_EVENT_FAILED
     mov     eax, [rbx + httpasm_tls13_connection.alert]
+    ; (M4 step 3) a QUIC connection's event names the transport error to close with (RFC 9001
+    ; 4.8): CRYPTO_ERROR + the alert, or a TE_QUIC error's own code (PROTOCOL_VIOLATION, ...)
+    cmp     qword [rbx + httpasm_tls13_connection.quic], 0
+    je      .alert_named
+    lea     ecx, [rax + HTTPASM_QUIC_CRYPTO_ERROR]
+    test    eax, TE_QUIC
+    cmovz   eax, ecx
+    movzx   eax, ax                         ; (a TE_QUIC error's mark gone; an alert's sum < 2^16)
+.alert_named:
     mov     [r14 + httpasm_tls13_event.alert], eax
     test    dword [rbx + httpasm_tls13_connection.flags], TF_PEER_ALERT
     jz      .ours
@@ -1590,6 +1845,71 @@ httpasm_tls13_receive:
     pop     rbp
     pop     rbx
     ret
+.end:
+
+; -----------------------------------------------------------------------------
+; int64_t httpasm_tls13_quic_receive(httpasm_tls13_connection *c, int level, uint8_t *data,
+;                                    size_t length, httpasm_tls13_event *event)
+;   (M4 step 3, RFC 9001 4.1.3) CRYPTO data of a QUIC connection: data[0..length), the next
+;   octets of the peer's stream at `level`, in order (QUIC reassembles the frames and holds data
+;   of a level TLS does not read yet). It must be the level TLS reads now - Initial until the
+;   ServerHello (a client) or the ClientHello (a server), Handshake until the peer's Finished,
+;   1-RTT after (tickets) - or the call is PROTOCOL_VIOLATION: data of an older level is past
+;   what that level carried (4.1.3-10.2), of a newer one QUIC should have held. The octets go
+;   through the record engine's reassembly as a handshake record's would (a message across calls
+;   gathered in the span; whole ones read in place, so data is the caller's and may be written),
+;   each complete message to the role, and octets left after one that moved the level on are
+;   PROTOCOL_VIOLATION (ha_tls_handshake's boundary, 4.1.3-10.3). Returns length, all consumed,
+;   with *event as httpasm_tls13_receive's - NONE, CONNECTED (with its flags), TICKET - or -1:
+;   the connection failed, *event FAILED with .alert the QUIC error to close with: CRYPTO_ERROR
+;   (0x0100) + the alert, or PROTOCOL_VIOLATION (0x0a), TRANSPORT_PARAMETER_ERROR (0x08). No
+;   alert is ever queued (4.8), and the output is emptied (ha_tls_fail's QUIC rule: CONNECTION_CLOSE
+;   alone goes). After a failure every call answers it again; length 0 consumes
+;   nothing (0, NONE). A record connection given to this call fails, internal_error. After each
+;   call, the caller takes what is queued (httpasm_tls13_quic_output) and the secrets that came
+;   (httpasm_tls13_quic_secret).
+;   The body is httpasm_tls13_receive's: this entry's frame is that function's (the same six
+;   pushes and 24 octets), so its handshake path and its event tail - the CONNECTED, TICKET and
+;   FAILED events - are this call's too, by a jump into them. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+global httpasm_tls13_quic_receive:function (httpasm_tls13_quic_receive.end - httpasm_tls13_quic_receive)
+align 16
+httpasm_tls13_quic_receive:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 24                         ; (httpasm_tls13_receive's frame, to share its tail)
+    mov     rbx, rdi
+    mov     ebp, esi                        ; the level
+    mov     r12, rdx                        ; the data
+    mov     r13, rcx                        ; its octets: what the tail answers as consumed
+    mov     r14, r8                         ; the event
+    xor     eax, eax
+    mov     [r14], rax                      ; NONE, until the data says otherwise
+    mov     [r14 + 8], rax
+    mov     [r14 + 16], rax
+    mov     [r14 + 24], rax
+    mov     dword [rbx + httpasm_tls13_connection.tickets_pending], 0
+    cmp     dword [rbx + httpasm_tls13_connection.state], TS_FAILED
+    je      httpasm_tls13_receive.failed
+    mov     rax, [rbx + httpasm_tls13_connection.quic]
+    test    rax, rax
+    jz      httpasm_tls13_receive.internal ; a record connection: the caller's bug
+    test    r13, r13
+    jz      httpasm_tls13_receive.consumed  ; nothing given, nothing taken
+    movzx   ecx, byte [rax + QS_READ]
+    cmp     ebp, ecx
+    jne     .level
+    mov     [rax + QS_INPUT], cl            ; (ha_tls_handshake's boundary compares with it)
+    mov     rsi, r12
+    mov     rdx, r13
+    jmp     httpasm_tls13_receive.handshake
+.level:
+    mov     esi, TE_QUIC_VIOLATION          ; data at a level TLS does not read now (4.1.3)
+    jmp     httpasm_tls13_receive.fail
 .end:
 
 ; -----------------------------------------------------------------------------
@@ -1685,7 +2005,8 @@ httpasm_tls13_send_to:
 ;   output) and httpasm_tls13_send_to (rcx = the caller's buffer, r8 = its capacity, r9 = the
 ;   octets written so far, *r9, which it advances). rdi = the connection, rsi = the data, rdx =
 ;   its octets -> rax = the octets taken, or -1 (the two functions' headers: what each refuses,
-;   what goes first). In the caller's buffer the records go only while the output is empty, and
+;   what goes first; and, M4 step 3, a QUIC connection, which carries no TLS application data:
+;   RFC 9001 4.1.3). In the caller's buffer the records go only while the output is empty, and
 ;   a KeyUpdate this call queues into the output ends the call there (it must go before them).
 ;   Frame: seal's 7th argument at SD_ARG (it must sit at [rsp] at the call), the caller's
 ;   buffer, capacity and written at SD_OUT, SD_CAPACITY, SD_WRITTEN; five pushes + SD_FRAME keep
@@ -1717,6 +2038,10 @@ ha_tls_send_data:
     je      .done
     test    dword [rbx + httpasm_tls13_connection.flags], TF_CLOSED
     jnz     .done
+    ; (M4 step 3) QUIC carries no TLS application data (RFC 9001 4.1.3: "it is an error if they
+    ; are received from the TLS stack"): its STREAM frames carry the application's
+    cmp     qword [rbx + httpasm_tls13_connection.quic], 0
+    jne     .done
     ; (M3 step 9) TLS 1.2 sends once the handshake is complete - both Finished messages verified
     ; (RFC 5246 7.3: "Application data MUST NOT be sent prior to the completion of the first
     ; handshake"). A resumed server's Finished goes before the client's, so ours alone does not
@@ -1904,7 +2229,8 @@ ha_tls_send_data:
 ; int httpasm_tls13_close(httpasm_tls13_connection *c)
 ;   Queues close_notify (6.1; AlertLevel warning, as implementations send it): we send nothing
 ;   more; the peer may go on. Returns 0, or -1 when the connection failed, was closed already, or
-;   the record does not fit. Clobbers the caller-saved registers.
+;   the record does not fit, or (M4 step 3) on a QUIC connection, which closes by QUIC's
+;   CONNECTION_CLOSE and never by an alert (RFC 9001 4.8). Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 global httpasm_tls13_close:function (httpasm_tls13_close.end - httpasm_tls13_close)
 align 16
@@ -1915,6 +2241,8 @@ httpasm_tls13_close:
     mov     eax, -1
     cmp     dword [rbx + httpasm_tls13_connection.state], TS_FAILED
     je      .done
+    cmp     qword [rbx + httpasm_tls13_connection.quic], 0
+    jne     .done
     test    dword [rbx + httpasm_tls13_connection.flags], TF_CLOSED
     jnz     .done
     mov     word [rsp], 0x0001              ; warning (1), close_notify (0)
@@ -1942,7 +2270,9 @@ httpasm_tls13_close:
 ;   unanswered: ha_tls_key_update_send) and moves to our next write key. Returns 0, or -1 before
 ;   the handshake completed, after a failure or our close_notify, when the record does not fit,
 ;   once 2^48 - 1 updates went (4.7.3's epoch), or on a TLS 1.2 connection (M3 step 9: TLS 1.2
-;   has no KeyUpdate - its keys change by renegotiation alone, which the engine refuses).
+;   has no KeyUpdate - its keys change by renegotiation alone, which the engine refuses), or on a
+;   QUIC connection (M4 step 3, RFC 9001 6: "Endpoints MUST NOT send a TLS KeyUpdate message";
+;   QUIC's key phase does it: httpasm_quic_key_update).
 ;   Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 global httpasm_tls13_key_update:function (httpasm_tls13_key_update.end - httpasm_tls13_key_update)
@@ -1952,6 +2282,8 @@ httpasm_tls13_key_update:
     mov     rbx, rdi
     mov     eax, -1
     cmp     dword [rbx + httpasm_tls13_connection.state], TS_CONNECTED
+    jne     .done
+    cmp     qword [rbx + httpasm_tls13_connection.quic], 0
     jne     .done
     test    dword [rbx + httpasm_tls13_connection.flags], TF_CLOSED
     jnz     .done
@@ -2165,7 +2497,10 @@ httpasm_tls13_exporter:
 ;   (the peer chain too: what a client sent is the connection's to forget with it). The ECH span
 ;   (4f5) among the spans: its HPKE context holds the key schedule's secrets and its areas the
 ;   inner hello (the true server name, the PSK's identity) - M2 step 6 found the wipe passing it
-;   over. A leaf: clobbers rax, rcx, rdi, rsi.
+;   over. (M4 step 3) The QUIC span too, all QS_SIZE octets: its secrets by level (QUIC keeps
+;   none of TLS's once it discards a level, but a caller may wipe before), our transport
+;   parameters' place and the peer's parameters - the first test of a wiped QUIC connection
+;   found it passed over. A leaf: clobbers rax, rcx, rdi, rsi.
 ; -----------------------------------------------------------------------------
 global httpasm_tls13_wipe:function (httpasm_tls13_wipe.end - httpasm_tls13_wipe)
 align 16
@@ -2188,7 +2523,7 @@ httpasm_tls13_wipe:
     ; head and two, each area .ech_capacity octets (the configuration's max_message)
     mov     rdi, [rsi + httpasm_tls13_connection.ech]
     test    rdi, rdi
-    jz      .output
+    jz      .quic
     mov     rcx, [rsi + httpasm_tls13_connection.ech_capacity]
     test    dword [rsi + httpasm_tls13_connection.flags], TF_CLIENT
     jz      .ech_server
@@ -2197,6 +2532,13 @@ httpasm_tls13_wipe:
 .ech_server:
     lea     rcx, [rcx * 2 + ES_SERVER]
 .ech_wipe:
+    rep     stosb
+.quic:
+    ; (M4 step 3) the QUIC span, its size fixed (tls/engine.inc's QS_SIZE)
+    mov     rdi, [rsi + httpasm_tls13_connection.quic]
+    test    rdi, rdi
+    jz      .output
+    mov     ecx, QS_SIZE
     rep     stosb
 .output:
     mov     rdi, [rsi + httpasm_tls13_connection.output]

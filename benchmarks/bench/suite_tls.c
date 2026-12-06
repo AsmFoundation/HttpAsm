@@ -28,6 +28,12 @@
  *                           Both clients offer TLS 1.3 and 1.2 (a client meeting a TLS 1.2
  *                           server: its TLS 1.3 share made, unused); both servers speak TLS 1.2
  *                           alone; each side's version checked once before its row is timed.
+ *   (M4 step 3) tls/quic_handshake/<config>  TLS 1.3's QUIC mode: our QUIC client and server
+ *                           (httpasm_tls13_quic_*) against OpenSSL 3.5's interface for QUIC
+ *                           stacks (SSL_set_quic_tls_cbs), CRYPTO data handed over by level,
+ *                           every secret taken out as it comes, both sides' transport parameters
+ *                           carried, ALPN h3, the tickets taken: X25519 and X25519MLKEM768 with the
+ *                           P-256 key, and a resumption (the section's header, below).
  * Outside the validated case neither client judges the server's certificate (OpenSSL's runs
  * with SSL_VERIFY_NONE; our engine without a trust store), so both do the same work. In the
  * validated case both do all of it: our client with a trust store holding the root and the
@@ -650,6 +656,10 @@ static struct {
 /* The rival's row name ("OpenSSL 3.0.13"). */
 static char ossl_name[64];
 
+/* (M4 step 3) libssl's handle, kept for the QUIC rows' calls (3.5's, looked up apart: a libssl
+ * without them still races the other rows). */
+static void *ossl_ssl_handle;
+
 /* ossl_load: libssl.so.3 and every function above, once. Returns 0, or -1 (the reason on stderr)
  * when the machine has no OpenSSL 3: the cases then run without this rival. */
 static int ossl_load(void)
@@ -664,6 +674,7 @@ static int ossl_load(void)
         fprintf(stderr, "bench: tls: no libssl.so.3 (%s): the cases run without OpenSSL\n", dlerror());
         return -1;
     }
+    ossl_ssl_handle = ssl;
 #define OSSL_FIND(lib, name)                                                                 \
     if ((*(void **)&ossl.name = dlsym(lib, #name)) == NULL) {                                \
         fprintf(stderr, "bench: tls: libssl.so.3 lacks %s: the cases run without OpenSSL\n", #name); \
@@ -1049,6 +1060,504 @@ static void ossl_records(const bench_build *b, const bench_case *c, long calls)
     bench_sink = total;
 }
 
+/* ---- (M4 step 3) TLS 1.3's QUIC mode: whole handshakes as QUIC stacks drive them.
+ * tls/quic_handshake/<config>: our QUIC client and server (httpasm_tls13_quic_*) against OpenSSL 3.5's interface for
+ * third-party QUIC stacks (SSL_set_quic_tls_cbs), each pair talking through memory: each side's CRYPTO data handed to
+ * the other at its level, every secret taken out as it comes (ours by httpasm_tls13_quic_secret after each call, as a
+ * transport installs keys; OpenSSL's yield_secret callback copies each), both sides' transport parameters (the same
+ * 26 octets each way) carried and copied, ALPN h3 negotiated, then the client taking the server's two tickets - the
+ * TLS work a QUIC handshake costs, without QUIC's packets. The configurations: X25519 and X25519MLKEM768 with the
+ * ECDSA P-256 key, and a resumption (a ticket's PSK with X25519). A build without the QUIC calls (before M4 step 3)
+ * has no row; a libssl without SSL_set_quic_tls_cbs (before 3.5) leaves the rival out. */
+typedef struct quic_tls_config {
+    const char *label;
+    uint16_t group;
+    const char *ossl_group;
+    int resume;
+} quic_tls_config;
+
+static const quic_tls_config quic_configs[] = {
+    { "X25519, ECDSA P-256", HTTPASM_TLS_GROUP_X25519, "X25519", 0 },
+    { "X25519MLKEM768, ECDSA P-256", HTTPASM_TLS_GROUP_X25519MLKEM768, "X25519MLKEM768", 0 },
+    { "resumption, X25519", HTTPASM_TLS_GROUP_X25519, "X25519", 1 },
+};
+#define QUIC_CONFIGS (sizeof quic_configs / sizeof quic_configs[0])
+
+/* The transport parameters both sides send (opaque to TLS; a client's and a server's of RFC 9000 18's usual size),
+ * and the protocol (QUIC requires one: RFC 9001 8.1). */
+static const uint8_t quic_params[26] = { 0x04, 0x04, 0x80, 0x10, 0x00, 0x00, 0x05, 0x04, 0x80, 0x04, 0x00, 0x00,
+                                         0x08, 0x02, 0x40, 0x64, 0x0f, 0x08, 1, 2, 3, 4, 5, 6, 7, 8 };
+static const uint8_t quic_h3[] = { 2, 'h', '3' };
+
+/* The QUIC calls of a build, found by name (a build before M4 step 3 has none). */
+typedef int (*quic_server_init_fn)(httpasm_tls13_connection *, const httpasm_tls13_server_config *, uint8_t *, size_t,
+                                   const uint8_t *, size_t, const uint8_t *, size_t);
+typedef int (*quic_client_init_fn)(httpasm_tls13_connection *, const httpasm_tls13_client_config *, uint8_t *, size_t,
+                                   const httpasm_tls13_client_options *, const uint8_t *, size_t);
+typedef int64_t (*quic_receive_fn)(httpasm_tls13_connection *, int, uint8_t *, size_t, httpasm_tls13_event *);
+typedef size_t (*quic_output_fn)(const httpasm_tls13_connection *, int *, const uint8_t **);
+typedef void (*quic_output_done_fn)(httpasm_tls13_connection *, size_t);
+typedef int (*quic_secret_fn)(const httpasm_tls13_connection *, int, int, uint8_t *, uint32_t *);
+
+/* quic_state: one build's QUIC client and server for one case (made by that build's functions), kept across batches. */
+typedef struct quic_state {
+    const quic_tls_config *config;
+    httpasm_private_key *key;
+    httpasm_tls13_server_config server;
+    httpasm_tls13_client_config client;
+    httpasm_tls13_ticket_keys tickets;
+    uint8_t *certificate_buffer;
+    httpasm_tls13_connection *s, *c;
+    uint8_t *s_memory, *c_memory;
+    uint8_t session[4096];
+    size_t session_length;
+    uint8_t chunk[65536];                   /* a chunk in flight, copied (the receiver reads it in place) */
+    uint8_t secrets[2][48];                 /* where each side's secrets are taken to (a transport's keys' input) */
+    quic_server_init_fn server_init;
+    quic_client_init_fn client_init;
+    quic_receive_fn receive;
+    quic_output_fn output;
+    quic_output_done_fn output_done;
+    quic_secret_fn secret;
+} quic_state;
+
+/* The case being prepared (quic_init's input). */
+static const quic_tls_config *quic_pending;
+
+/* quic_take_secrets: the secrets a side's connection made since the last look, taken out as a transport takes them
+ * (the slots in *taken: bit (level - 1) * 2 + write). */
+static void quic_take_secrets(quic_state *s, httpasm_tls13_connection *c, int side, unsigned *taken)
+{
+    for (int level = HTTPASM_QUIC_EARLY; level <= HTTPASM_QUIC_APPLICATION; level++) {
+        for (int write = 0; write <= 1; write++) {
+            unsigned bit = 1u << ((level - 1) * 2 + write);
+            if ((*taken & bit) == 0 && s->secret(c, level, write, s->secrets[side], NULL) > 0)
+                *taken |= bit;
+        }
+    }
+}
+
+/* quic_move: every chunk `from` queued, given to `to` at its level, one call a chunk, its secrets taken after each; a
+ * resumption case's session saved from the first TICKET event (the build's own session_save). Returns 0, or -1 when a
+ * call failed. */
+static int quic_move(const bench_build *b, quic_state *s, httpasm_tls13_connection *from, httpasm_tls13_connection *to, int to_side,
+                     unsigned *taken, int *connected, int *tickets)
+{
+    int level;
+    const uint8_t *out;
+    size_t n;
+    while ((n = s->output(from, &level, &out)) > 0) {
+        if (n > sizeof s->chunk)
+            return -1;
+        memcpy(s->chunk, out, n);
+        s->output_done(from, n);
+        httpasm_tls13_event e;
+        if (s->receive(to, level, s->chunk, n, &e) != (int64_t)n)
+            return -1;
+        quic_take_secrets(s, to, to_side, taken);
+        if (e.kind == HTTPASM_TLS_EVENT_CONNECTED)
+            *connected = 1;
+        if (e.kind == HTTPASM_TLS_EVENT_TICKET && tickets != NULL) {
+            *tickets += (int)e.length;
+            if (s->config->resume && s->session_length == 0) {
+                int64_t m = b->api.httpasm_tls13_session_save(to, 0, s->session, sizeof s->session);
+                if (m > 0)
+                    s->session_length = (size_t)m;
+            }
+        }
+    }
+    return 0;
+}
+
+/* quic_handshake: one whole QUIC handshake of the state's two engines, the client taking the server's tickets, both
+ * wiped after. Returns 0, or -1. When `resumed_out` is not NULL it gets httpasm_tls13_resumed's answer first. */
+static int quic_handshake(const bench_build *b, quic_state *s, int resume, int *resumed_out)
+{
+    if (s->server_init(s->s, &s->server, s->s_memory, s->server.memory, quic_params, sizeof quic_params, quic_h3, sizeof quic_h3) != 0)
+        return -1;
+    httpasm_tls13_client_options options;
+    memset(&options, 0, sizeof options);
+    options.server_name = "localhost";
+    options.server_name_length = 9;
+    if (resume) {
+        options.session = s->session;
+        options.session_length = s->session_length;
+    }
+    if (s->client_init(s->c, &s->client, s->c_memory, s->client.memory, &options, quic_params, sizeof quic_params) != 0) {
+        b->api.httpasm_tls13_wipe(s->s);
+        return -1;
+    }
+    unsigned s_taken = 0, c_taken = 0;
+    quic_take_secrets(s, s->c, 1, &c_taken);    /* (a 0-RTT secret at init: none in these cases) */
+    int s_done = 0, c_done = 0, tickets = 0, failed = 0;
+    for (int round = 0; round < 6 && !(s_done && c_done && tickets > 0) && !failed; round++)
+        failed = quic_move(b, s, s->c, s->s, 0, &s_taken, &s_done, NULL) != 0 || quic_move(b, s, s->s, s->c, 1, &c_taken, &c_done, &tickets) != 0;
+    if (resumed_out != NULL)
+        *resumed_out = b->api.httpasm_tls13_resumed(s->c, NULL);
+    b->api.httpasm_tls13_wipe(s->s);
+    b->api.httpasm_tls13_wipe(s->c);
+    return failed || !s_done || !c_done || tickets == 0 ? -1 : 0;
+}
+
+/* quic_init: a bench_state_init - the build's QUIC calls, the key and certificate, the QUIC configurations (the
+ * case's one group, AES-128-GCM, ALPN h3, two tickets, the ticket key), the memory, and for a resumption the session a
+ * full handshake leaves, checked resumed once. Returns 0, or -1 (no row for this build). */
+static int quic_init(const bench_build *b, void *memory, size_t size)
+{
+    (void)size;
+    quic_state *s = memory;
+    s->config = quic_pending;
+    *(void **)&s->server_init = dlsym(b->handle, "httpasm_tls13_quic_server_init");
+    *(void **)&s->client_init = dlsym(b->handle, "httpasm_tls13_quic_client_init");
+    *(void **)&s->receive = dlsym(b->handle, "httpasm_tls13_quic_receive");
+    *(void **)&s->output = dlsym(b->handle, "httpasm_tls13_quic_output");
+    *(void **)&s->output_done = dlsym(b->handle, "httpasm_tls13_quic_output_done");
+    *(void **)&s->secret = dlsym(b->handle, "httpasm_tls13_quic_secret");
+    if (s->server_init == NULL || s->client_init == NULL || s->receive == NULL || s->output == NULL || s->output_done == NULL
+        || s->secret == NULL) {
+        fprintf(stderr, "bench: tls: build %s has no QUIC mode: the quic_handshake cases have no row for it\n", b->name);
+        return -1;
+    }
+    char path[512];
+    size_t key_length, chain_length;
+    snprintf(path, sizeof path, "%s/p256.key", tls_dir);
+    uint8_t *key_text = read_file(path, &key_length);
+    snprintf(path, sizeof path, "%s/p256.crt", tls_dir);
+    uint8_t *chain_text = read_file(path, &chain_length);
+    s->key = aligned_alloc(64, (sizeof *s->key + 63) / 64 * 64);
+    if (key_text == NULL || chain_text == NULL || s->key == NULL || b->api.httpasm_private_key_load(s->key, key_text, key_length) <= 0)
+        return -1;
+    const uint8_t *certificates[4];
+    size_t lengths[4], count = 0, capacity = 0;
+    b->api.httpasm_pem_certificates(chain_text, chain_length, NULL, &capacity, NULL, NULL, &count);
+    uint8_t *der = malloc(capacity == 0 ? 1 : capacity);
+    count = 4;
+    if (der == NULL || b->api.httpasm_pem_certificates(chain_text, chain_length, der, &capacity, certificates, lengths, &count) != 0)
+        return -1;
+    uint8_t name[16], secret[32];
+    if (b->api.httpasm_tls_random(NULL, name, sizeof name) != 0 || b->api.httpasm_tls_random(NULL, secret, sizeof secret) != 0
+        || b->api.httpasm_tls13_ticket_keys_add(&s->tickets, name, secret) != 0)
+        return -1;
+    s->server.key = s->key;
+    s->server.random = b->api.httpasm_tls_random;
+    s->server.time = b->api.httpasm_tls_time;
+    s->server.groups[0] = s->config->group;
+    s->server.group_count = 1;
+    s->server.suites[0] = 0x1301;
+    s->server.suite_count = 1;
+    s->server.tickets = 2;
+    s->server.ticket_keys = &s->tickets;
+    s->server.flags = HTTPASM_TLS_QUIC;
+    s->server.alpn = quic_h3;
+    s->server.alpn_length = sizeof quic_h3;
+    int r = b->api.httpasm_tls13_server_config_init(&s->server, certificates, lengths, count, NULL, 0);
+    if (r == -3) {
+        s->certificate_buffer = malloc(s->server.certificate_length);
+        r = s->certificate_buffer == NULL ? -1
+                                          : b->api.httpasm_tls13_server_config_init(&s->server, certificates, lengths, count,
+                                                                                     s->certificate_buffer, s->server.certificate_length);
+    }
+    s->client.random = b->api.httpasm_tls_random;
+    s->client.time = b->api.httpasm_tls_time;
+    s->client.groups[0] = s->config->group;
+    s->client.group_count = 1;
+    s->client.share_count = 1;
+    s->client.suites[0] = 0x1301;
+    s->client.suite_count = 1;
+    s->client.flags = HTTPASM_TLS_QUIC;
+    s->client.alpn = quic_h3;
+    s->client.alpn_length = sizeof quic_h3;
+    if (r != 0 || b->api.httpasm_tls13_client_config_init(&s->client, NULL, NULL, 0, NULL, 0) != 0)
+        return -1;
+    s->s = aligned_alloc(64, (sizeof *s->s + 63) / 64 * 64);
+    s->c = aligned_alloc(64, (sizeof *s->c + 63) / 64 * 64);
+    s->s_memory = malloc(s->server.memory);
+    s->c_memory = malloc(s->client.memory);
+    if (s->s == NULL || s->c == NULL || s->s_memory == NULL || s->c_memory == NULL)
+        return -1;
+    memset(s->s, 0, sizeof *s->s);
+    memset(s->c, 0, sizeof *s->c);
+    if (s->config->resume) {
+        /* the session a full handshake leaves, then one resumption checked: a full handshake would pass for a slow
+         * resumption */
+        int resumed = 0;
+        if (quic_handshake(b, s, 0, NULL) != 0 || s->session_length == 0 || quic_handshake(b, s, 1, &resumed) != 0 || resumed <= 0) {
+            fprintf(stderr, "bench: tls: the build's QUIC client did not resume: the case has no row for it\n");
+            return -1;
+        }
+    }
+    free(key_text);
+    free(chain_text);
+    return 0;
+}
+
+/* bench_tls_quic_handshake: `calls` whole QUIC handshakes (bench_batch). */
+static void bench_tls_quic_handshake(const bench_build *b, const bench_case *c, long calls)
+{
+    quic_pending = c->state;
+    quic_state *s = bench_state(b, c, sizeof(quic_state), quic_init);
+    if (s == NULL)
+        return;
+    size_t total = 0;
+    for (long i = 0; i < calls; i++)
+        total += (size_t)(quic_handshake(b, s, s->config->resume, NULL) == 0);
+    bench_sink = total;
+}
+
+/* OpenSSL 3.5's QUIC TLS calls (no headers: the dispatch table's layout is core.h's struct ossl_dispatch_st, its ids
+ * core_dispatch.h's). */
+typedef struct ossl_dispatch {
+    int function_id;
+    void (*function)(void);
+} ossl_dispatch;
+#define OSSL_QUIC_CRYPTO_SEND 2001
+#define OSSL_QUIC_CRYPTO_RECV_RCD 2002
+#define OSSL_QUIC_CRYPTO_RELEASE_RCD 2003
+#define OSSL_QUIC_YIELD_SECRET 2004
+#define OSSL_QUIC_GOT_TRANSPORT_PARAMS 2005
+#define OSSL_QUIC_ALERT 2006
+#define OSSL_CTRL_SET_TLSEXT_HOSTNAME 55
+#define OSSL_TLSEXT_NAMETYPE_host_name 0
+
+static struct {
+    int (*SSL_set_quic_tls_cbs)(SSL *, const ossl_dispatch *, void *);
+    int (*SSL_set_quic_tls_transport_params)(SSL *, const unsigned char *, size_t);
+    int (*SSL_set_alpn_protos)(SSL *, const unsigned char *, unsigned int);
+    void (*SSL_CTX_set_alpn_select_cb)(SSL_CTX *, int (*)(SSL *, const unsigned char **, unsigned char *, const unsigned char *,
+                                                            unsigned int, void *), void *);
+    int (*SSL_is_init_finished)(const SSL *);
+    int (*SSL_read_ex)(SSL *, void *, size_t, size_t *);
+} ossl_quic;
+
+/* One OpenSSL side of a QUIC handshake: its SSL, the streams it has received by level, the levels its last secrets
+ * name, and where its yielded secrets and the peer's parameters are copied (what a stack takes). */
+typedef struct ossl_quic_side {
+    SSL *ssl;
+    struct ossl_quic_side *peer;
+    uint8_t in[4][16384];
+    size_t in_length[4];
+    int read_level, write_level, given_level;
+    uint8_t secrets[48];
+    uint8_t params[64];
+    int alert;
+} ossl_quic_side;
+
+/* ossl_quic_send: crypto_send - its data at its write level, appended to the peer's stream of that level. */
+static int ossl_quic_send(SSL *s, const unsigned char *buf, size_t length, size_t *consumed, void *arg)
+{
+    (void)s;
+    ossl_quic_side *me = arg, *to = me->peer;
+    if (to->in_length[me->write_level] + length > sizeof to->in[0])
+        return 0;
+    memcpy(to->in[me->write_level] + to->in_length[me->write_level], buf, length);
+    to->in_length[me->write_level] += length;
+    *consumed = length;
+    return 1;
+}
+
+/* ossl_quic_receive: crypto_recv_rcd - what it has at the level it reads (0 octets: it waits). */
+static int ossl_quic_receive(SSL *s, const unsigned char **buf, size_t *bytes, void *arg)
+{
+    (void)s;
+    ossl_quic_side *me = arg;
+    me->given_level = me->read_level;
+    *buf = me->in[me->read_level];
+    *bytes = me->in_length[me->read_level];
+    return 1;
+}
+
+/* ossl_quic_release: crypto_release_rcd - the octets given taken off the level they were given at. */
+static int ossl_quic_release(SSL *s, size_t bytes, void *arg)
+{
+    (void)s;
+    ossl_quic_side *me = arg;
+    size_t *length = &me->in_length[me->given_level];
+    memmove(me->in[me->given_level], me->in[me->given_level] + bytes, *length - bytes);
+    *length -= bytes;
+    return 1;
+}
+
+/* ossl_quic_secret: yield_secret - copied out, its level the direction's current one. */
+static int ossl_quic_secret(SSL *s, uint32_t level, int direction, const unsigned char *secret, size_t length, void *arg)
+{
+    (void)s;
+    ossl_quic_side *me = arg;
+    memcpy(me->secrets, secret, length < 48 ? length : 48);
+    if (direction == 1)
+        me->write_level = (int)level;
+    else
+        me->read_level = (int)level;
+    return 1;
+}
+
+/* ossl_quic_params: got_transport_params - copied out. */
+static int ossl_quic_params(SSL *s, const unsigned char *params, size_t length, void *arg)
+{
+    (void)s;
+    ossl_quic_side *me = arg;
+    memcpy(me->params, params, length < sizeof me->params ? length : sizeof me->params);
+    return 1;
+}
+
+/* ossl_quic_alert: an alert it would send (the handshake then fails the case's check). */
+static int ossl_quic_alert(SSL *s, unsigned char code, void *arg)
+{
+    (void)s;
+    ((ossl_quic_side *)arg)->alert = code == 0 ? 256 : code;
+    return 1;
+}
+
+static const ossl_dispatch ossl_quic_dispatch[] = {
+    { OSSL_QUIC_CRYPTO_SEND, (void (*)(void))ossl_quic_send },
+    { OSSL_QUIC_CRYPTO_RECV_RCD, (void (*)(void))ossl_quic_receive },
+    { OSSL_QUIC_CRYPTO_RELEASE_RCD, (void (*)(void))ossl_quic_release },
+    { OSSL_QUIC_YIELD_SECRET, (void (*)(void))ossl_quic_secret },
+    { OSSL_QUIC_GOT_TRANSPORT_PARAMS, (void (*)(void))ossl_quic_params },
+    { OSSL_QUIC_ALERT, (void (*)(void))ossl_quic_alert },
+    { 0, NULL },
+};
+
+/* ossl_quic_select: the server's ALPN choice, h3 (offered: the client lists it alone). */
+static int ossl_quic_select(SSL *s, const unsigned char **out, unsigned char *out_length, const unsigned char *in, unsigned int in_length,
+                            void *arg)
+{
+    (void)s;
+    (void)arg;
+    if (in_length < 3 || in[0] != 2)
+        return OSSL_TLSEXT_ERR_ALERT_FATAL;
+    *out = in + 1;
+    *out_length = 2;
+    return OSSL_TLSEXT_ERR_OK;
+}
+
+/* The rival's QUIC states: its two contexts per case (TLS 1.3, the case's group, AES-128-GCM, the P-256 key, h3 chosen)
+ * and a resumption's session; the two sides' buffers. */
+typedef struct ossl_quic_state {
+    SSL_CTX *server, *client;
+    SSL_SESSION *session;
+    int refused;
+} ossl_quic_state;
+static ossl_quic_state ossl_quic_states[QUIC_CONFIGS];
+static ossl_quic_side ossl_quic_sides[2];
+
+/* ossl_quic_handshake: one whole QUIC handshake of OpenSSL's two sides (the client offering `session` when not NULL),
+ * the client then taking the server's tickets (SSL_read_ex of no octets, as the interface asks after the handshake),
+ * both freed as cleanly closed. Returns 1 when both completed with no alert (and, resuming, the session taken), else
+ * 0; `session_out` gets the client's session when not NULL. */
+static int ossl_quic_handshake(ossl_quic_state *o, SSL_SESSION *session, SSL_SESSION **session_out)
+{
+    ossl_quic_side *s = &ossl_quic_sides[0], *c = &ossl_quic_sides[1];
+    memset(s, 0, sizeof *s);
+    memset(c, 0, sizeof *c);
+    s->peer = c;
+    c->peer = s;
+    s->ssl = ossl.SSL_new(o->server);
+    c->ssl = ossl.SSL_new(o->client);
+    int fine = s->ssl != NULL && c->ssl != NULL;
+    if (fine) {
+        ossl.SSL_set_accept_state(s->ssl);
+        ossl.SSL_set_connect_state(c->ssl);
+        (void)ossl.SSL_ctrl(c->ssl, OSSL_CTRL_SET_TLSEXT_HOSTNAME, OSSL_TLSEXT_NAMETYPE_host_name, (void *)"localhost");
+        fine = ossl_quic.SSL_set_alpn_protos(c->ssl, quic_h3, sizeof quic_h3) == 0
+               && (session == NULL || ossl.SSL_set_session(c->ssl, session) == 1)
+               && ossl_quic.SSL_set_quic_tls_cbs(s->ssl, ossl_quic_dispatch, s) == 1
+               && ossl_quic.SSL_set_quic_tls_cbs(c->ssl, ossl_quic_dispatch, c) == 1
+               && ossl_quic.SSL_set_quic_tls_transport_params(s->ssl, quic_params, sizeof quic_params) == 1
+               && ossl_quic.SSL_set_quic_tls_transport_params(c->ssl, quic_params, sizeof quic_params) == 1;
+    }
+    for (int round = 0; fine && round < 8 && !(ossl_quic.SSL_is_init_finished(s->ssl) && ossl_quic.SSL_is_init_finished(c->ssl)); round++) {
+        if (!ossl_quic.SSL_is_init_finished(c->ssl))
+            (void)ossl.SSL_do_handshake(c->ssl);
+        if (!ossl_quic.SSL_is_init_finished(s->ssl))
+            (void)ossl.SSL_do_handshake(s->ssl);
+    }
+    fine = fine && ossl_quic.SSL_is_init_finished(s->ssl) && ossl_quic.SSL_is_init_finished(c->ssl) && s->alert == 0 && c->alert == 0;
+    if (fine) {
+        uint8_t none[1];
+        size_t n;
+        (void)ossl_quic.SSL_read_ex(c->ssl, none, 0, &n);  /* the tickets */
+        fine = session == NULL || ossl.SSL_session_reused(c->ssl) == 1;
+        if (session_out != NULL)
+            *session_out = ossl.SSL_get1_session(c->ssl);
+    }
+    ossl_free_pair(s->ssl, c->ssl);
+    return fine;
+}
+
+/* ossl_quic_state_of: the rival's state for a QUIC case (its contexts, a resumption's session from one handshake, the
+ * session checked taken once). Returns it, or NULL (the row left out, said once). */
+static ossl_quic_state *ossl_quic_state_of(const bench_case *c)
+{
+    const quic_tls_config *config = c->state;
+    ossl_quic_state *o = &ossl_quic_states[config - quic_configs];
+    if (o->server != NULL)
+        return o;
+    if (o->refused)
+        return NULL;
+    o->refused = 1;
+    if (ossl_ssl_handle == NULL)
+        return NULL;
+    *(void **)&ossl_quic.SSL_set_quic_tls_cbs = dlsym(ossl_ssl_handle, "SSL_set_quic_tls_cbs");
+    *(void **)&ossl_quic.SSL_set_quic_tls_transport_params = dlsym(ossl_ssl_handle, "SSL_set_quic_tls_transport_params");
+    *(void **)&ossl_quic.SSL_set_alpn_protos = dlsym(ossl_ssl_handle, "SSL_set_alpn_protos");
+    *(void **)&ossl_quic.SSL_CTX_set_alpn_select_cb = dlsym(ossl_ssl_handle, "SSL_CTX_set_alpn_select_cb");
+    *(void **)&ossl_quic.SSL_is_init_finished = dlsym(ossl_ssl_handle, "SSL_is_init_finished");
+    *(void **)&ossl_quic.SSL_read_ex = dlsym(ossl_ssl_handle, "SSL_read_ex");
+    if (ossl_quic.SSL_set_quic_tls_cbs == NULL || ossl_quic.SSL_set_quic_tls_transport_params == NULL || ossl_quic.SSL_set_alpn_protos == NULL
+        || ossl_quic.SSL_CTX_set_alpn_select_cb == NULL || ossl_quic.SSL_is_init_finished == NULL || ossl_quic.SSL_read_ex == NULL) {
+        fprintf(stderr, "bench: tls: %s has no interface for QUIC stacks (SSL_set_quic_tls_cbs: 3.5's): the quic_handshake rows race nothing\n",
+                ossl_name);
+        return NULL;
+    }
+    char cert[512], key[512];
+    snprintf(cert, sizeof cert, "%s/p256.crt", tls_dir);
+    snprintf(key, sizeof key, "%s/p256.key", tls_dir);
+    SSL_CTX *server = ossl.SSL_CTX_new(ossl.TLS_method()), *client = ossl.SSL_CTX_new(ossl.TLS_method());
+    if (server == NULL || client == NULL)
+        return NULL;
+    SSL_CTX *both[2] = { server, client };
+    for (int i = 0; i < 2; i++) {
+        if (ossl.SSL_CTX_ctrl(both[i], OSSL_CTRL_SET_MIN_PROTO_VERSION, OSSL_TLS1_3_VERSION, NULL) != 1
+            || ossl.SSL_CTX_ctrl(both[i], OSSL_CTRL_SET_GROUPS_LIST, 0, (void *)config->ossl_group) != 1
+            || ossl.SSL_CTX_set_ciphersuites(both[i], "TLS_AES_128_GCM_SHA256") != 1) {
+            fprintf(stderr, "bench: tls: %s refuses %s: its QUIC row is left out\n", ossl_name, config->ossl_group);
+            return NULL;
+        }
+    }
+    if (ossl.SSL_CTX_use_certificate_chain_file(server, cert) != 1 || ossl.SSL_CTX_use_PrivateKey_file(server, key, OSSL_FILETYPE_PEM) != 1)
+        return NULL;
+    ossl.SSL_CTX_set_verify(client, OSSL_VERIFY_NONE, NULL);
+    ossl_quic.SSL_CTX_set_alpn_select_cb(server, ossl_quic_select, NULL);
+    o->server = server;
+    o->client = client;
+    if (!ossl_quic_handshake(o, NULL, config->resume ? &o->session : NULL)
+        || (config->resume && (o->session == NULL || !ossl_quic_handshake(o, o->session, NULL)))) {
+        fprintf(stderr, "bench: tls: %s did not complete the QUIC handshake%s: its row is left out\n", ossl_name,
+                config->resume ? " or resume" : "");
+        o->server = o->client = NULL;
+        return NULL;
+    }
+    o->refused = 0;
+    return o;
+}
+
+/* ossl_quic_handshakes: `calls` whole QUIC handshakes by OpenSSL (a bench_rival's batch). */
+static void ossl_quic_handshakes(const bench_build *b, const bench_case *c, long calls)
+{
+    (void)b;
+    ossl_quic_state *o = ossl_quic_state_of(c);
+    if (o == NULL)
+        return;
+    size_t total = 0;
+    for (long i = 0; i < calls; i++)
+        total += (size_t)ossl_quic_handshake(o, o->session, NULL);
+    bench_sink = total;
+}
+
+static bench_rival quic_handshake_rivals[] = {
+    { ossl_name, ossl_quic_handshakes },
+};
+
 static bench_rival handshake_rivals[] = {
     { ossl_name, ossl_handshakes },
 };
@@ -1084,6 +1593,16 @@ void bench_suite_tls(void)
                          bench_tls_records, BENCH_TIERS_BEST_V1, NULL, 0, 0 };      /* (calls 0: the runner chooses) */
         if (rival && ossl_state_of(&c) != NULL) {
             c.rivals = record_rivals;
+            c.rival_count = 1;
+        }
+        bench_add(&c);
+    }
+    /* (M4 step 3) QUIC mode's handshakes, the rival probed as above (3.5's interface, or no rival) */
+    for (size_t i = 0; i < QUIC_CONFIGS; i++) {
+        bench_case c = { "tls", "quic_handshake", quic_configs[i].label, NULL, 0, 0, (void *)&quic_configs[i],
+                         bench_tls_quic_handshake, BENCH_TIERS_BEST_V1, NULL, 0, 0 };
+        if (rival && ossl_quic_state_of(&c) != NULL) {
+            c.rivals = quic_handshake_rivals;
             c.rival_count = 1;
         }
         bench_add(&c);

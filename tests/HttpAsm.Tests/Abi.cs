@@ -2660,8 +2660,9 @@ internal unsafe struct TicketState
     /// <summary>(4f) SHA-256 of the protocol negotiated (zeros: none): 0-RTT under it alone.</summary>
     public fixed byte Alpn[32];
 
-    /// <summary>Zero.</summary>
-    public fixed byte Reserved[16];
+    /// <summary>(M4 step 3) A QUIC ticket's (HTTPASM_TLS_TICKET_QUIC): SHA-256's first 16 octets over the issuing
+    /// server's early-data context; zero for a ticket issued over TCP.</summary>
+    public fixed byte QuicContext[16];
 
     /// <summary>The PSK, the suite's hash's length used.</summary>
     public fixed byte Psk[48];
@@ -2712,12 +2713,14 @@ internal unsafe struct TlsEvent
     public uint Reserved;
 }
 
-/// <summary>httpasm_tls13_connection (httpasm.h): one connection's state, 3,880 octets, opaque (M2 step 6: the
-/// KeyUpdate epoch, octet 3,856; 6f: the validation room's pointer, 3,864, and its verdict, 3,872).</summary>
+/// <summary>httpasm_tls13_connection (httpasm.h): one connection's state, 3,992 octets, opaque (M2 step 6: the
+/// KeyUpdate epoch, octet 3,856; 6f: the validation room's pointer, 3,864, and its verdict, 3,872; M4 step 3: the QUIC
+/// span's pointer, octet 3,984).</summary>
 internal unsafe struct TlsConnection
 {
-    /// <summary>The state (its secrets included: httpasm_tls13_wipe it): 3,984 octets since M3 step 9.</summary>
-    public fixed ulong Opaque[498];
+    /// <summary>The state (its secrets included: httpasm_tls13_wipe it): 3,992 octets since M4 step 3 (its last
+    /// qword the QUIC span's pointer, 0 for a record connection), 3,984 from M3 step 9.</summary>
+    public fixed ulong Opaque[499];
 }
 
 /// <summary>
@@ -2986,6 +2989,41 @@ internal static class TlsEngine
 
     /// <summary>HTTPASM_TLS_EVENT_EARLY_REJECTED: CONNECTED's flag, 0-RTT offered and rejected.</summary>
     public const uint EventEarlyRejected = 8;
+
+    /// <summary>HTTPASM_TLS_QUIC (M4 step 3): either configuration's flag - its connections are QUIC's (started by
+    /// httpasm_tls13_quic_*_init, their handshake bytes by level); TLS 1.3 alone, protocols required.</summary>
+    public const uint Quic = 32768;
+
+    /// <summary>HTTPASM_TLS_TICKET_QUIC (M4 step 3): a ticket state's flag, issued over QUIC (its quic_context the
+    /// server's early-data context's hash; its 0-RTT taken back over QUIC under the same context alone).</summary>
+    public const byte TicketQuic = 32;
+
+    /// <summary>HTTPASM_QUIC_INITIAL: the Initial encryption level (RFC 9001 4.1.3), the hellos'.</summary>
+    public const int QuicInitial = 0;
+
+    /// <summary>HTTPASM_QUIC_EARLY: 0-RTT's level (a secret alone, no CRYPTO data).</summary>
+    public const int QuicEarly = 1;
+
+    /// <summary>HTTPASM_QUIC_HANDSHAKE.</summary>
+    public const int QuicHandshake = 2;
+
+    /// <summary>HTTPASM_QUIC_APPLICATION: 1-RTT's level (tickets after the handshake).</summary>
+    public const int QuicApplication = 3;
+
+    /// <summary>HTTPASM_QUIC_PROTOCOL_VIOLATION (RFC 9000 20.1): a failed QUIC connection's event.alert.</summary>
+    public const uint QuicProtocolViolation = 0x0a;
+
+    /// <summary>HTTPASM_QUIC_TRANSPORT_PARAMETER_ERROR (RFC 9000 20.1): the peer's parameters past our room.</summary>
+    public const uint QuicTransportParameterError = 0x08;
+
+    /// <summary>HTTPASM_QUIC_CRYPTO_ERROR (RFC 9001 4.8): 0x0100 plus a TLS alert.</summary>
+    public const uint QuicCryptoError = 0x100;
+
+    /// <summary>HTTPASM_TLS_QUIC_PARAMS_MAX: transport parameters, octets at most (ours and the peer's).</summary>
+    public const int QuicParamsMax = 2048;
+
+    /// <summary>quic_transport_parameters' extension type (RFC 9001 8.2).</summary>
+    public const ushort ExtensionQuicTransportParameters = 0x0039;
 
     /// <summary>HTTPASM_TLS_EVENT_VERIFIED (6f): CONNECTED's and AUTHENTICATED's flag, the engine
     /// validated the peer's chain (here, or behind the session or ticket resumed).</summary>

@@ -4320,6 +4320,19 @@ int httpasm_tls13_key_update_read(const uint8_t *body, size_t length);
                                              * for peers that must have TLS 1.2. Init refuses it
                                              * beside TLS13_ONLY or ECH keys (ECH is TLS 1.3's),
                                              * and on a client's configuration (-1) */
+#define HTTPASM_TLS_QUIC              32768 /* (M4 step 3, RFC 9001) either configuration's flag:
+                                             * its connections are QUIC's - started by
+                                             * httpasm_tls13_quic_server_init or _client_init (the
+                                             * record inits refuse such a configuration, and the
+                                             * QUIC ones any other: -1), their handshake bytes by
+                                             * level through httpasm_tls13_quic_receive and
+                                             * _output ("TLS 1.3's QUIC mode" below). TLS 1.3 alone
+                                             * (RFC 9001 4.2); protocols required (8.1); init
+                                             * refuses it beside TLS12_ONLY, CLIENT_AUTH_POST or
+                                             * CLIENT_POST_AUTH (4.4: no post-handshake
+                                             * authentication on QUIC), or without .alpn (-1);
+                                             * .memory counts the QUIC span (2,400 octets) and
+                                             * .output_min our transport parameters' room */
 
 /* TLS 1.2 (M3 step 9; RFC 5246 with RFC 7627, 8422, 5746, 5077, 6066, 6962, 7301, 8449): the
  * httpasm_tls13_* calls serve both versions - one engine, the names kept. A server negotiates
@@ -4588,6 +4601,11 @@ int httpasm_tls13_ticket_keys_add(httpasm_tls13_ticket_keys *keys, const uint8_t
                                              * passes it over as a PSK, and a TLS 1.2 one passes
                                              * over a state without it (RFC 9846 E.1). A store
                                              * sees both kinds: keep them apart by this flag */
+#define HTTPASM_TLS_TICKET_QUIC        32   /* (M4 step 3) issued over QUIC: quic_context holds its
+                                             * server's early-data context's hash. Its 0-RTT is
+                                             * taken back on QUIC under the same context alone,
+                                             * and a TCP server takes no 0-RTT with it (resumption
+                                             * alone may cross transports: the PSK is neither's) */
 #define HTTPASM_TLS_IDENTITY_MAX       1024 /* a ticket_store's identity, octets at most */
 #define HTTPASM_TLS_TICKETS_MAX        8    /* tickets after one handshake, at most */
 #define HTTPASM_TLS_SESSION_HEADER     218  /* a client's session: these octets, then its ticket
@@ -4617,7 +4635,11 @@ typedef struct httpasm_tls13_ticket_state {
     uint8_t alpn[32];                   /* SHA-256 of the protocol negotiated (zeros: none): its
                                            0-RTT is taken under that protocol alone (RFC 9846
                                            4.3.10) */
-    uint8_t reserved[16];               /* zero */
+    uint8_t quic_context[16];           /* (M4 step 3) HTTPASM_TLS_TICKET_QUIC: the first 16
+                                           octets of SHA-256 over the issuing server's early-data
+                                           context (httpasm_tls13_quic_server_init); zero
+                                           otherwise. Its 0-RTT is taken back on QUIC, under the
+                                           same context, alone */
     uint8_t psk[48];                    /* the PSK: the suite's hash's length used */
 } httpasm_tls13_ticket_state;
 
@@ -5095,11 +5117,11 @@ typedef struct httpasm_tls13_event {
     uint32_t reserved;
 } httpasm_tls13_event;
 
-/* One connection's state (3984 octets: M3 step 9 added TLS 1.2's server random and a server's
- * ECDHE private parts), opaque; its secrets are secret: httpasm_tls13_wipe it. Best 16-aligned
- * (its record keys are then 16-aligned inside it). */
+/* One connection's state (3992 octets: M3 step 9 added TLS 1.2's server random and a server's
+ * ECDHE private parts, M4 step 3 its QUIC span's place), opaque; its secrets are secret:
+ * httpasm_tls13_wipe it. Best 16-aligned (its record keys are then 16-aligned inside it). */
 typedef struct httpasm_tls13_connection {
-    uint64_t opaque[498];
+    uint64_t opaque[499];
 } httpasm_tls13_connection;
 
 /* Checks a server's configuration and fills its "out" fields: the Certificate message built from
@@ -5375,6 +5397,110 @@ int httpasm_tls13_version(const httpasm_tls13_connection *c);
  * and httpasm_tls13_client_init). */
 int httpasm_tls13_peer_certificates(const httpasm_tls13_connection *c, const uint8_t **list,
                                     size_t *length);
+
+/* ------------------------------------------------------------------------------------------
+ * TLS 1.3's QUIC mode (M4 step 3; RFC 9001 4, 8): the engine's handshake for a QUIC transport.
+ * QUIC carries the handshake messages in CRYPTO frames, one byte stream per encryption level,
+ * and protects packets itself: no records, no record protection. A QUIC connection
+ * (httpasm_tls13_quic_*_init, on a configuration with HTTPASM_TLS_QUIC) takes the peer's
+ * handshake bytes level by level (httpasm_tls13_quic_receive), hands ours over level by level
+ * (_output, _output_done) and the secrets each level opens (_secret), carries the transport
+ * parameters both ways (the inits' params, _params), and leaves out what QUIC removes: no
+ * change_cipher_spec, an empty legacy_session_id, no EndOfEarlyData, no KeyUpdate, no
+ * post-handshake authentication, no alerts (a failure's event names the QUIC error to close
+ * with). Everything else - suites, groups, certificates, resumption, 0-RTT, ECH, validation -
+ * is the engine's as on TCP. The record calls (httpasm_tls13_receive, _send, _send_to, _close,
+ * _key_update, _request_certificate) refuse a QUIC connection, and the QUIC calls a record one.
+ * ------------------------------------------------------------------------------------------ */
+#define HTTPASM_QUIC_INITIAL          0     /* encryption levels (RFC 9001 4.1.3): Initial (the
+                                             * hellos; its keys are QUIC's own, from the first DCID) */
+#define HTTPASM_QUIC_EARLY            1     /* 0-RTT: a secret alone, no CRYPTO data */
+#define HTTPASM_QUIC_HANDSHAKE        2
+#define HTTPASM_QUIC_APPLICATION      3     /* 1-RTT (tickets after the handshake) */
+#define HTTPASM_QUIC_PROTOCOL_VIOLATION 0x0a  /* a failed QUIC connection's event.alert: this */
+#define HTTPASM_QUIC_TRANSPORT_PARAMETER_ERROR 0x08  /* or this (the peer's parameters past our
+                                             * room), or CRYPTO_ERROR + the TLS alert: */
+#define HTTPASM_QUIC_CRYPTO_ERROR     0x100 /* 0x0100-0x01ff (RFC 9001 4.8) */
+#define HTTPASM_TLS_QUIC_PARAMS_MAX   2048  /* transport parameters, octets at most: ours (the
+                                             * inits refuse more) and the peer's (more:
+                                             * TRANSPORT_PARAMETER_ERROR) */
+
+/* Starts a QUIC server connection as httpasm_tls13_server_init starts a record one, on a
+ * configuration with HTTPASM_TLS_QUIC. params[0..params_length): our transport parameters (RFC
+ * 9000 18, encoded by the caller), sent in EncryptedExtensions - kept by pointer: they must stay
+ * until the handshake's flight is built (the ClientHello's receive, or after a HelloRetryRequest
+ * the second hello's). context[0..context_length): the early-data context - what this server's
+ * 0-RTT relies on (its transport parameters' limits, RFC 9000 7.4.1; its application's settings)
+ * in any encoding kept stable - whose hash every ticket it issues carries: 0-RTT is accepted only
+ * with a ticket of the same context (RFC 9001 4.6.2). Returns 0, or -1 (nothing written): another
+ * configuration, more than HTTPASM_TLS_QUIC_PARAMS_MAX octets of parameters, a length without its
+ * pointer, or what httpasm_tls13_server_init refuses. */
+int httpasm_tls13_quic_server_init(httpasm_tls13_connection *c,
+                                   const httpasm_tls13_server_config *config, uint8_t *memory,
+                                   size_t length, const uint8_t *params, size_t params_length,
+                                   const uint8_t *context, size_t context_length);
+
+/* Starts a QUIC client connection as httpasm_tls13_client_init starts a record one (the same
+ * options and answers), on a configuration with HTTPASM_TLS_QUIC, its ClientHello queued at the
+ * Initial level (httpasm_tls13_quic_output): TLS 1.3 alone, no legacy_session_id (so none drawn:
+ * the client random, then the shares'), no record_size_limit, our transport parameters
+ * params[0..params_length) - kept by pointer until the ServerHello (a second hello repeats them).
+ * With 0-RTT offered, its secret is there at once (httpasm_tls13_quic_secret: EARLY, write, the
+ * session's suite) and no change_cipher_spec goes. Returns as httpasm_tls13_client_init does;
+ * -1 also for another configuration, more than HTTPASM_TLS_QUIC_PARAMS_MAX octets, or a length
+ * without its pointer. */
+int httpasm_tls13_quic_client_init(httpasm_tls13_connection *c,
+                                   const httpasm_tls13_client_config *config, uint8_t *memory,
+                                   size_t length, const httpasm_tls13_client_options *options,
+                                   const uint8_t *params, size_t params_length);
+
+/* The peer's CRYPTO data at `level`, the next data[0..length) of that level's stream in order
+ * (QUIC reassembles its frames and holds data of a level TLS does not read yet). The level must
+ * be the one TLS reads now - Initial until the hello that answers ours, Handshake until the
+ * peer's Finished, 1-RTT after - or the connection fails PROTOCOL_VIOLATION (RFC 9001 4.1.3); so
+ * it does when octets follow, in the same call, the message that moved the level on. data is the
+ * caller's and may be written (messages are read in place). Returns length with *event as
+ * httpasm_tls13_receive's (NONE, CONNECTED with its flags, TICKET), or -1: failed, event.kind
+ * FAILED and event.alert the QUIC transport error to close with (CRYPTO_ERROR + the alert,
+ * PROTOCOL_VIOLATION, TRANSPORT_PARAMETER_ERROR) - no alert is ever queued (4.8), and what was
+ * queued before the failure is dropped (QUIC closes the connection: CONNECTION_CLOSE alone goes),
+ * every secret forgotten. length 0 takes nothing. After each call take what is queued (_output)
+ * and the secrets that came (_secret). Footgun: httpasm_tls13_output is the record connection's -
+ * on a QUIC one it answers the chunks' raw octets, headers and all: take them through _output. */
+int64_t httpasm_tls13_quic_receive(httpasm_tls13_connection *c, int level, uint8_t *data,
+                                   size_t length, httpasm_tls13_event *event);
+
+/* Our next handshake octets: the first queued chunk's, *level its level and *out its octets, and
+ * their count; 0 when nothing is queued or on a record connection (*level -1, *out NULL). They
+ * stay until _output_done; chunks come in the order made, the level never going down within a
+ * flight. Copy them into that level's CRYPTO stream: QUIC keeps them until acknowledged.
+ * level and out must not be NULL. */
+size_t httpasm_tls13_quic_output(const httpasm_tls13_connection *c, int *level, const uint8_t **out);
+
+/* Takes n octets off the first queued chunk (n past its count: the chunk whole, no more). */
+void httpasm_tls13_quic_output_done(httpasm_tls13_connection *c, size_t n);
+
+/* A level's secret (RFC 9001 4.1.4), `write` 0 for the peer's direction, 1 for ours: when the
+ * handshake made it, secret[0..48) gets it (its octets: 32 under SHA-256 suites, 48 under
+ * SHA-384) and *suite (may be NULL) the cipher suite - what httpasm_quic_key_init takes. Returns
+ * the octets, 0 when not there (not yet made, discarded, or the connection failed), -1 for a
+ * level outside EARLY..APPLICATION, a direction other than 0 and 1, or a record connection. The
+ * Initial level's secrets are QUIC's (httpasm_quic_initial_secrets). Footgun: QUIC's key updates
+ * derive from the 1-RTT secrets (httpasm_quic_key_update): take them before discarding them, and
+ * keep them as secret as keys. */
+int httpasm_tls13_quic_secret(const httpasm_tls13_connection *c, int level, int write,
+                              uint8_t secret[48], uint32_t *suite);
+
+/* Forgets a level's secrets, both directions (RFC 9001 4.9: when QUIC discards that level's
+ * keys); the handshake goes on with its own copies. Nothing for another level or connection. */
+void httpasm_tls13_quic_discard(httpasm_tls13_connection *c, int level);
+
+/* The peer's transport parameters as its ClientHello or EncryptedExtensions carried them
+ * (copied): *params and *length (either may be NULL), valid until the wipe. Returns 0, or -1
+ * before they came or on a record connection. Validating them (RFC 9000 7.3, 18.2) is QUIC's; a
+ * client takes a server's as authenticated once the handshake completes (RFC 9001 4.1.3). */
+int httpasm_tls13_quic_params(const httpasm_tls13_connection *c, const uint8_t **params,
+                              size_t *length);
 
 /* ------------------------------------------------------------------------------------------
  * The engines' validation (M3 step 6f): a configuration with a trust store (.trust) makes the

@@ -822,6 +822,43 @@ public sealed unsafe class TlsResumptionTests
     }
 
     /// <summary>
+    /// (M4 step 3's find) The server's ticket_request in EncryptedExtensions is taken beside the other extensions a
+    /// client offered: with a server name and protocols too, the handshake completes with the count the request asked.
+    /// The client's mask of what may come was 64 bits wide but built with 32-bit ORs after ticket_request's bit 34,
+    /// which a server name or protocols zeroed: the server's answer to our own request was then refused as
+    /// unsupported_extension.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9149-3-3")]
+    public void TakesTicketRequestsAnswerBesideANameAndProtocols()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new TlsTickets();
+        using var alpn = new NativeOctets(Protocols.List("h2"));
+        foreach ((string? name, bool protocols) in ((string?, bool)[])[("localhost", false), (null, true), ("localhost", true)])
+        {
+            using TlsServerHarness server = Server(c =>
+            {
+                world.ServerSettings()(c);
+                c->Alpn = alpn.Pointer;
+                c->AlpnLength = (uint)alpn.Length;
+            });
+            using var client = new TlsClientHarness(groups: X25519, flags: TlsEngine.ClientTicketRequest, serverName: name, configure: c =>
+            {
+                world.ClientSettings(true, 1, 0)(c);
+                if (protocols)
+                {
+                    c->Alpn = alpn.Pointer;
+                    c->AlpnLength = (uint)alpn.Length;
+                }
+            });
+            TlsPump.Seen seen = TlsPump.Run(client, server);
+            Assert.True(seen.ClientConnected is not null && seen.ServerConnected is not null, $"{name} {protocols}: alerts {seen.ClientAlert}/{seen.ServerAlert}");
+            Assert.Single(client.Sessions);
+        }
+    }
+
+    /// <summary>
     /// 0-RTT accepted: a ticket with an allowance of 16,384 octets resumed with
     /// HTTPASM_TLS_RESUME_EARLY_DATA queues the hello and change_cipher_spec, and then send seals
     /// early data under the early key (the session's suite), round after round as the output

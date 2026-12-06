@@ -324,6 +324,15 @@ extern httpasm_tls13_request_certificate ; int (connection): 0, -1 (post-handsha
 extern httpasm_tls13_negotiated      ; int (connection, *suite, *group, *scheme): 0, 1, 2, -1
 extern httpasm_tls13_version         ; int (connection): 0x0304, 0x0303 (M3 step 9), 0 before settled
 extern httpasm_tls13_peer_certificates ; int (connection, *list, *length): entries, -1 before the client's Certificate
+; TLS 1.3's QUIC mode (M4 step 3; httpasm.h: "TLS 1.3's QUIC mode")
+extern httpasm_tls13_quic_server_init ; int (connection, config, memory, length, params, n, context, n): 0, -1
+extern httpasm_tls13_quic_client_init ; int (connection, config, memory, length, options, params, n): as client_init
+extern httpasm_tls13_quic_receive     ; int64_t (connection, level, data, length, event): length, or -1 (failed)
+extern httpasm_tls13_quic_output      ; size_t (connection, *level, *out): the first chunk's octets, 0: none
+extern httpasm_tls13_quic_output_done ; void (connection, n)
+extern httpasm_tls13_quic_secret      ; int (connection, level, write, secret[48], *suite): octets, 0, -1
+extern httpasm_tls13_quic_discard     ; void (connection, level)
+extern httpasm_tls13_quic_params      ; int (connection, *params, *length): 0, -1 before they came
 extern httpasm_tls13_peer_verified   ; int (connection, httpasm_chain_result *): 0 not validated,
                                      ;   1 validated here (its result), 2 resumed from a validated handshake (6f)
 extern httpasm_tls13_peer_ct         ; int (connection, httpasm_ct_result *): 0 not judged, 1 judged

@@ -17,7 +17,7 @@ public sealed unsafe class TlsServerTests
     /// httpasm_tls13_connection, httpasm_tls13_client_config, 4e's ticket keys, ticket state and
     /// replay filter header, 4f's client options, 4f3's delegation and 4f5's ECH key and config
     /// parameters have the library's sizes - 552 (4g's compression fields, 6f's validation fields, 7a's
-    /// revocation, 7c's stapling and 7d3's search fields included), 32, 3,984 (M3 step 9's TLS 1.2 fields too), 552 (8b and 8c's CT fields too), 112, 192, 64, 80, 96, 32 and 80 octets - under struct ids
+    /// revocation, 7c's stapling and 7d3's search fields included), 32, 3,992 (M3 step 9's TLS 1.2 fields too, M4 step 3's QUIC span pointer), 552 (8b and 8c's CT fields too), 112, 192, 64, 80, 96, 32 and 80 octets - under struct ids
     /// 31 to 39, 42 and 43 (40 and
     /// 41 are HpkeTests'), the registry's last: id 44 answers 0. A copy of the wrong size would make
     /// the library write past the tests' memory (the connection's zeroing runs to the size it
@@ -29,7 +29,7 @@ public sealed unsafe class TlsServerTests
         Platform.RequireLinuxX64();
         Assert.Equal(552, sizeof(TlsServerConfig));                        // (8b, 8c: the CT fields, 24 compressed lengths)
         Assert.Equal(32, sizeof(TlsEvent));
-        Assert.Equal(3984, sizeof(TlsConnection));                       // (M3 step 9: TLS 1.2's server random, a server's ECDHE private parts)
+        Assert.Equal(3992, sizeof(TlsConnection));                       // (M3 step 9: TLS 1.2's server random, a server's ECDHE private parts; M4 step 3: the QUIC span's place)
         Assert.Equal(552, sizeof(TlsClientConfig));
         Assert.Equal(112, sizeof(TicketKeys));
         Assert.Equal(192, sizeof(TicketState));

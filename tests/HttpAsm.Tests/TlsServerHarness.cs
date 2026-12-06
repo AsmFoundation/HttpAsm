@@ -146,6 +146,13 @@ internal sealed unsafe class TlsServerHarness : IDisposable
     /// them).</summary>
     private bool started;
 
+    /// <summary>(M4 step 3) Our transport parameters' native copy, a QUIC connection's (null for a record one): kept for
+    /// the harness's life, since the connection reads them by pointer when it builds its flight.</summary>
+    private readonly NativeOctets? quicParams;
+
+    /// <summary>(M4 step 3) The early-data context's native copy (null: none given), read during init alone.</summary>
+    private readonly NativeOctets? quicContext;
+
     /// <summary>The random source the engine draws from.</summary>
     public RandomScript Random { get; }
 
@@ -181,11 +188,18 @@ internal sealed unsafe class TlsServerHarness : IDisposable
     /// <param name="certificateExtra">Octets of the init's buffer past the Certificate message's
     /// (4f3: a delegated credential's second message, the first's octets, its extension's 4 and
     /// the credential's: init answers -3 without them). 0: the message's exactly.</param>
+    /// <param name="quicParams">(M4 step 3) Our transport parameters: given, the connection is a QUIC one, started by
+    /// httpasm_tls13_quic_server_init (the configuration then needs <see cref="TlsEngine.Quic"/> in
+    /// <paramref name="flags"/> and protocols), the parameters copied into native memory kept for the harness's life
+    /// (the connection reads them by pointer when it builds its flight). Null: a record connection.</param>
+    /// <param name="quicContext">(M4 step 3) The QUIC connection's early-data context, copied for the init call (null:
+    /// none, a NULL pointer and 0). Ignored without <paramref name="quicParams"/>.</param>
     /// <exception cref="InvalidOperationException">The key does not load, or the configuration
     /// is accepted but the connection does not start.</exception>
     public TlsServerHarness(byte[] keyFile, IReadOnlyList<byte[]> chain, RandomScript? random = null, ushort[]? groups = null,
         ushort[]? suites = null, uint flags = 0, uint maxMessage = 0, ConfigSetter? beforeStart = null, bool libraryRandom = false,
-        ConfigSetter? configure = null, nuint memoryLength = 0, int certificateExtra = 0)
+        ConfigSetter? configure = null, nuint memoryLength = 0, int certificateExtra = 0, byte[]? quicParams = null,
+        byte[]? quicContext = null)
     {
         Random = random ?? new RandomScript();
         source = GCHandle.Alloc(Random);
@@ -260,7 +274,20 @@ internal sealed unsafe class TlsServerHarness : IDisposable
         beforeStart?.Invoke(config);
         memory = (byte*)NativeMemory.AllocZeroed(size);
         memorySize = size;
-        started = Native.Tls13ServerInit(connection, config, memory, size) == 0;
+        if (quicParams is not null)
+        {
+            // (M4 step 3) a QUIC connection: the parameters' copy outlives the call (kept by pointer until the
+            // flight), the context's need not (hashed during init) but is kept beside it for one Dispose
+            this.quicParams = new NativeOctets(quicParams);
+            this.quicContext = quicContext is null ? null : new NativeOctets(quicContext);
+            started = Native.Tls13QuicServerInit(connection, config, memory, size, this.quicParams.Pointer, (nuint)this.quicParams.Length,
+                this.quicContext is null ? null : this.quicContext.Pointer, (nuint)(this.quicContext?.Length ?? 0)) == 0;
+        }
+        else
+        {
+            started = Native.Tls13ServerInit(connection, config, memory, size) == 0;
+        }
+
         if (!started)
         {
             Dispose();
@@ -765,9 +792,51 @@ internal sealed unsafe class TlsServerHarness : IDisposable
         }
 
         NativeMemory.Free(key);
+        // (M4 step 3) the parameters freed only now: the wiped connection no longer points at them
+        quicParams?.Dispose();
+        quicContext?.Dispose();
         if (source.IsAllocated)
         {
             source.Free();
         }
     }
+
+    /// <summary>
+    /// (M4 step 3) httpasm_tls13_quic_receive once: the octets copied into the native input buffer (the engine reads
+    /// messages in place and may write there), given at a level.
+    /// </summary>
+    /// <param name="level">The encryption level (<see cref="TlsEngine.QuicInitial"/>...).</param>
+    /// <param name="octets">The next CRYPTO data of that level's stream.</param>
+    /// <returns>Its answer (the data empty: QUIC carries no application data through TLS).</returns>
+    /// <exception cref="ArgumentException">More octets than the input buffer holds.</exception>
+    public Received QuicReceive(int level, ReadOnlySpan<byte> octets)
+    {
+        if (octets.Length > InputSize)
+        {
+            throw new ArgumentException("too long for the input buffer", nameof(octets));
+        }
+
+        octets.CopyTo(new Span<byte>(input, octets.Length));
+        TlsEvent e;
+        long answer = Native.Tls13QuicReceive(connection, level, input, (nuint)octets.Length, &e);
+        return new Received(answer, e, []);
+    }
+
+    /// <summary>(M4 step 3) Every chunk queued (<see cref="TlsQuic.Take"/>).</summary>
+    /// <returns>The chunks in order, each its level and octets.</returns>
+    public List<(int Level, byte[] Octets)> QuicTake() => TlsQuic.Take(connection);
+
+    /// <summary>(M4 step 3) A level's secret (<see cref="TlsQuic.Secret"/>).</summary>
+    /// <param name="level">EARLY, HANDSHAKE or APPLICATION.</param>
+    /// <param name="write">0 the client's direction, 1 ours.</param>
+    /// <returns>The answer, the 48 octets written (0xA5 where nothing was), and the suite.</returns>
+    public (int Answer, byte[] Secret, uint Suite) QuicSecret(int level, int write) => TlsQuic.Secret(connection, level, write);
+
+    /// <summary>(M4 step 3) httpasm_tls13_quic_discard.</summary>
+    /// <param name="level">The level whose secrets are forgotten.</param>
+    public void QuicDiscard(int level) => Native.Tls13QuicDiscard(connection, level);
+
+    /// <summary>(M4 step 3) The client's transport parameters (<see cref="TlsQuic.PeerParams"/>).</summary>
+    /// <returns>The answer and the parameters (null before they came).</returns>
+    public (int Answer, byte[]? Params) QuicParams() => TlsQuic.PeerParams(connection);
 }

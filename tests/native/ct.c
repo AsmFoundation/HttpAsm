@@ -62,7 +62,11 @@
  * P-256, P-384 and RSA keys and declined, application data and close_notify both ways); and
  * QUIC's packet protection (quic(), M4 step 2: keys and their next generation from a secret
  * traffic secret, header protection masks, packets sealed with secret payloads, unprotected and
- * opened, a forged one refused, stateless reset tokens and address tokens under secret keys).
+ * opened, a forged one refused, stateless reset tokens and address tokens under secret keys);
+ * and TLS 1.3's QUIC mode (ct_quic_tls, M4 step 3: both engines through httpasm_tls13_quic_*, every
+ * draw and the server's key secret - a full handshake with its tickets, a 0-RTT resumption
+ * accepted, a HelloRetryRequest, a level discarded, a forged Finished - each level's secrets
+ * handed over by httpasm_tls13_quic_secret and compared only once published).
  *
  * Outside valgrind the client requests do nothing and the run proves nothing: the program then
  * says so and exits 2. Usage: valgrind --error-exitcode=1 ct (tests/ct/run.sh).
@@ -3262,6 +3266,263 @@ static void ct_tls12(const char *tier)
     }
 }
 
+/* ---- TLS 1.3's QUIC mode (M4 step 3) under the check ------------------------------------------
+ * Both engines in QUIC mode (httpasm_tls13_quic_*), their CRYPTO data moved by level - each side's
+ * chunks published as they leave (handshake messages are public: on the wire inside QUIC's
+ * packets), given to the peer once it reads that level - every draw secret (ct_draw) and the
+ * server's Ed25519 key loaded secret: a full handshake (tickets sealed under the secret ticket
+ * key), a 0-RTT resumption accepted (the early secret handed over at the client's init and at
+ * the server's acceptance), a HelloRetryRequest, a level discarded, and a forged Finished. Each
+ * level's secrets are taken through httpasm_tls13_quic_secret - the install copying them into the
+ * QUIC span and the call copying them out must not branch on them or address memory by them -
+ * and compared across the two sides only after being published. */
+static httpasm_tls13_server_config ct_quic_server;
+static httpasm_tls13_client_config ct_quic_client;
+static httpasm_tls13_connection ct_quic_peer, ct_quic_me;
+static uint8_t ct_quic_streams[2][4][CT_TLS_BUFFER];  /* [0] to the server, [1] to the client; by level */
+static size_t ct_quic_lengths[2][4];
+static uint8_t ct_quic_certificate[2048];
+static const uint8_t ct_quic_params[] = { 0x04, 0x04, 0x80, 0x10, 0x00, 0x00, 0x0f, 0x02, 'c', 't' };
+static const uint8_t ct_h3[] = { 2, 'h', '3' };
+
+/* ct_quic_level: the level a connection reads, as a transport learns it from its read secrets
+ * (whose answers - their lengths, the suite's - are public; the octets copied are left unread).
+ *   c  the connection. Returns HTTPASM_QUIC_INITIAL, _HANDSHAKE or _APPLICATION. */
+static int ct_quic_level(httpasm_tls13_connection *c)
+{
+    uint8_t s[48];
+    if (httpasm_tls13_quic_secret(c, HTTPASM_QUIC_APPLICATION, 0, s, NULL) > 0)
+        return HTTPASM_QUIC_APPLICATION;
+    if (httpasm_tls13_quic_secret(c, HTTPASM_QUIC_HANDSHAKE, 0, s, NULL) > 0)
+        return HTTPASM_QUIC_HANDSHAKE;
+    return HTTPASM_QUIC_INITIAL;
+}
+
+/* ct_quic_feed: a connection given what its peer sent at the levels it reads, one call a level
+ * (copied to ct_wire: read in place); its events kept in ev, a TICKET's sessions saved.
+ *   c  the receiver; side  its inbox (0 the server's, 1 the client's); ev  its events. Returns
+ *   whether anything was given. */
+static int ct_quic_feed(httpasm_tls13_connection *c, int side, ct_events *ev)
+{
+    int given = 0;
+    for (int level = 0; level < 4; level++) {
+        size_t n = ct_quic_lengths[side][level];
+        if (n == 0)
+            continue;
+        if (level > ct_quic_level(c))
+            break;                              /* held until it reads that level (RFC 9001 4.1.3) */
+        memcpy(ct_wire, ct_quic_streams[side][level], n);
+        ct_quic_lengths[side][level] = 0;
+        given = 1;
+        httpasm_tls13_event e;
+        int64_t r = httpasm_tls13_quic_receive(c, level, ct_wire, n, &e);
+        ev->kinds |= 1u << e.kind;
+        if (r < 0) {
+            ev->alert = e.alert;
+            return given;
+        }
+        if (e.kind == HTTPASM_TLS_EVENT_CONNECTED)
+            ev->connected = e.flags;
+        if (e.kind == HTTPASM_TLS_EVENT_TICKET)
+            ct_keep_tickets(c, e.length);
+        level = -1;                             /* (the level read may have moved: from the lowest again) */
+    }
+    return given;
+}
+
+/* ct_quic_take: a connection's chunks, published (on the wire) and appended to its peer's inbox by
+ * level; the server's last octet of its Handshake data flipped once when forge is set (its
+ * Finished's verify_data).
+ *   c  the sender; side  the receiver's inbox; forge  flip that octet. Returns whether anything
+ *   was taken. */
+static int ct_quic_take(httpasm_tls13_connection *c, int side, int *forge)
+{
+    int taken = 0;
+    for (;;) {
+        int level;
+        const uint8_t *out;
+        size_t n = httpasm_tls13_quic_output(c, &level, &out);
+        if (n == 0)
+            break;
+        public(out, n);
+        if (level >= 0 && level < 4 && ct_quic_lengths[side][level] + n <= CT_TLS_BUFFER) {
+            memcpy(ct_quic_streams[side][level] + ct_quic_lengths[side][level], out, n);
+            ct_quic_lengths[side][level] += n;
+        }
+        httpasm_tls13_quic_output_done(c, n);
+        taken = 1;
+    }
+    if (*forge && ct_quic_lengths[side][HTTPASM_QUIC_HANDSHAKE] > 0) {
+        ct_quic_streams[side][HTTPASM_QUIC_HANDSHAKE][ct_quic_lengths[side][HTTPASM_QUIC_HANDSHAKE] - 1] ^= 1;
+        *forge = 0;
+    }
+    return taken;
+}
+
+/* ct_quic_pair: both QUIC sides configured and started - the server with the secret Ed25519 key,
+ * ct_draw, the ticket keys, the replay filter, 0-RTT allowed, its one group; the client with
+ * ct_draw and the clock, two groups and one share, a session when given.
+ *   server_group  the server's group; session, length  a session (NULL: none); flags
+ *   client_init's. Returns 0, or 1 when anything was refused. */
+static int ct_quic_pair(uint16_t server_group, const uint8_t *session, size_t length, uint32_t flags)
+{
+    memset(&ct_quic_server, 0, sizeof ct_quic_server);
+    ct_quic_server.key = &ct_server_keys[CK_ED25519];
+    ct_quic_server.random = ct_draw;
+    ct_quic_server.groups[0] = server_group;
+    ct_quic_server.group_count = 1;
+    ct_quic_server.time = ct_clock;
+    ct_quic_server.ticket_keys = &ct_ticket_keys;
+    ct_quic_server.replay = (httpasm_tls13_replay *)ct_replay_memory;
+    ct_quic_server.max_early_data = 4096;
+    ct_quic_server.flags = HTTPASM_TLS_QUIC;
+    ct_quic_server.alpn = ct_h3;
+    ct_quic_server.alpn_length = sizeof ct_h3;
+    const uint8_t *chain[1] = { ct_keys[CK_ED25519].certificate };
+    size_t lengths[1] = { ct_keys[CK_ED25519].certificate_length };
+    memset(&ct_quic_client, 0, sizeof ct_quic_client);
+    ct_quic_client.random = ct_draw;
+    ct_quic_client.time = ct_clock;
+    ct_quic_client.suites[0] = HTTPASM_TLS_AES_128_GCM_SHA256;
+    ct_quic_client.suite_count = 1;
+    ct_quic_client.groups[0] = HTTPASM_TLS_GROUP_X25519;
+    ct_quic_client.groups[1] = HTTPASM_TLS_GROUP_SECP256R1;
+    ct_quic_client.group_count = 2;
+    ct_quic_client.share_count = 1;
+    ct_quic_client.flags = HTTPASM_TLS_QUIC;
+    ct_quic_client.alpn = ct_h3;
+    ct_quic_client.alpn_length = sizeof ct_h3;
+    memset(ct_quic_lengths, 0, sizeof ct_quic_lengths);
+    if (httpasm_tls13_server_config_init(&ct_quic_server, chain, lengths, 1, ct_quic_certificate, sizeof ct_quic_certificate) != 0
+        || ct_quic_server.memory > sizeof ct_peer_memory
+        || httpasm_tls13_client_config_init(&ct_quic_client, NULL, NULL, 0, NULL, 0) != 0
+        || ct_quic_client.memory > sizeof ct_client_memory
+        || httpasm_tls13_quic_server_init(&ct_quic_peer, &ct_quic_server, ct_peer_memory, ct_quic_server.memory, ct_quic_params,
+                                          sizeof ct_quic_params, ct_h3, sizeof ct_h3) != 0)
+        return 1;
+    if (httpasm_tls13_quic_client_init(&ct_quic_me, &ct_quic_client, ct_client_memory, ct_quic_client.memory,
+                                       &(httpasm_tls13_client_options){ .session = session, .session_length = length, .flags = flags },
+                                       ct_quic_params, sizeof ct_quic_params) != 0) {
+        httpasm_tls13_wipe(&ct_quic_peer);
+        return 1;
+    }
+    return 0;
+}
+
+/* ct_quic_pump: the two sides' chunks moved until neither moves (32 rounds at most).
+ *   cev, sev  zeroed, then each side's events; forge  the server's Finished flipped once. */
+static void ct_quic_pump(ct_events *cev, ct_events *sev, int forge)
+{
+    memset(cev, 0, sizeof *cev);
+    memset(sev, 0, sizeof *sev);
+    for (int round = 0; round < 32; round++) {
+        int moved = ct_quic_take(&ct_quic_me, 0, &(int){ 0 });
+        moved |= ct_quic_feed(&ct_quic_peer, 0, sev);
+        moved |= ct_quic_take(&ct_quic_peer, 1, &forge);
+        moved |= ct_quic_feed(&ct_quic_me, 1, cev);
+        if (!moved)
+            break;
+    }
+}
+
+/* ct_quic_agree: a level's secrets equal across the sides (the client's write the server's read,
+ * and the reverse), each published before the comparison.
+ *   level  the level; both  whether both directions are made (0-RTT's goes one way). */
+static int ct_quic_agree(int level, int both)
+{
+    int agree = 1;
+    for (int write = both ? 0 : 1; write <= 1; write++) {
+        uint8_t mine[48], theirs[48];
+        int n = httpasm_tls13_quic_secret(&ct_quic_me, level, write, mine, NULL);
+        int m = httpasm_tls13_quic_secret(&ct_quic_peer, level, 1 - write, theirs, NULL);
+        public(mine, sizeof mine);
+        public(theirs, sizeof theirs);
+        agree &= n > 0 && n == m && memcmp(mine, theirs, (size_t)n) == 0;
+    }
+    return agree;
+}
+
+/* ct_quic_tls: this section's scenarios at a tier (the engine()'s keys loaded), each outcome
+ * checked, both connections wiped after each; the ticket key and the sessions published and
+ * zeroed at the end.
+ *   tier  its name, for the messages. */
+static void ct_quic_tls(const char *tier)
+{
+    char what[160];
+    uint8_t name[16], key[32];
+    fill(name, sizeof name, 7100);
+    fill(key, sizeof key, 7101);
+    secret(key, sizeof key);
+    memset(&ct_ticket_keys, 0, sizeof ct_ticket_keys);
+    expect(httpasm_tls13_ticket_keys_add(&ct_ticket_keys, name, key) == 0, "M4 step 3: the ticket key", tier);
+    expect(httpasm_tls13_replay_init((httpasm_tls13_replay *)ct_replay_memory, sizeof ct_replay_memory, 10000,
+                                     ct_clock(NULL) - 20000) == 0, "M4 step 3: the replay filter", tier);
+    ct_session_count = 0;
+    ct_events cev, sev;
+
+    snprintf(what, sizeof what, "M4 step 3: a QUIC full handshake, its secrets and tickets");
+    if (ct_quic_pair(HTTPASM_TLS_GROUP_X25519, NULL, 0, 0) != 0) {
+        expect(0, what, tier);
+        return;
+    }
+    ct_quic_pump(&cev, &sev, 0);
+    expect(cev.connected == 0 && (cev.kinds & 1u << HTTPASM_TLS_EVENT_CONNECTED) && (sev.kinds & 1u << HTTPASM_TLS_EVENT_CONNECTED)
+           && ct_session_count == 2 && ct_quic_agree(HTTPASM_QUIC_HANDSHAKE, 1) && ct_quic_agree(HTTPASM_QUIC_APPLICATION, 1),
+           what, tier);
+    /* a level discarded: its two slots wiped, the next level's kept */
+    httpasm_tls13_quic_discard(&ct_quic_me, HTTPASM_QUIC_HANDSHAKE);
+    uint8_t gone[48];
+    expect(httpasm_tls13_quic_secret(&ct_quic_me, HTTPASM_QUIC_HANDSHAKE, 1, gone, NULL) == 0
+           && ct_quic_agree(HTTPASM_QUIC_APPLICATION, 1), "M4 step 3: a QUIC level discarded", tier);
+    httpasm_tls13_wipe(&ct_quic_me);
+    httpasm_tls13_wipe(&ct_quic_peer);
+    if (ct_session_count < 2)
+        return;
+
+    snprintf(what, sizeof what, "M4 step 3: a QUIC resumption with 0-RTT accepted");
+    if (ct_quic_pair(HTTPASM_TLS_GROUP_X25519, ct_sessions[0], ct_session_lengths[0], HTTPASM_TLS_RESUME_EARLY_DATA) != 0) {
+        expect(0, what, tier);
+        return;
+    }
+    ct_quic_pump(&cev, &sev, 0);
+    expect(cev.connected == (HTTPASM_TLS_EVENT_RESUMED | HTTPASM_TLS_EVENT_EARLY_ACCEPTED)
+           && sev.connected == (HTTPASM_TLS_EVENT_RESUMED | HTTPASM_TLS_EVENT_EARLY_ACCEPTED)
+           && ct_quic_agree(HTTPASM_QUIC_EARLY, 0) && ct_quic_agree(HTTPASM_QUIC_HANDSHAKE, 1)
+           && ct_quic_agree(HTTPASM_QUIC_APPLICATION, 1), what, tier);
+    httpasm_tls13_wipe(&ct_quic_me);
+    httpasm_tls13_wipe(&ct_quic_peer);
+
+    snprintf(what, sizeof what, "M4 step 3: a QUIC handshake after a HelloRetryRequest");
+    if (ct_quic_pair(HTTPASM_TLS_GROUP_SECP256R1, NULL, 0, 0) != 0) {
+        expect(0, what, tier);
+        return;
+    }
+    ct_quic_pump(&cev, &sev, 0);
+    expect((cev.kinds & 1u << HTTPASM_TLS_EVENT_CONNECTED) && (sev.kinds & 1u << HTTPASM_TLS_EVENT_CONNECTED)
+           && ct_quic_agree(HTTPASM_QUIC_APPLICATION, 1), what, tier);
+    httpasm_tls13_wipe(&ct_quic_me);
+    httpasm_tls13_wipe(&ct_quic_peer);
+
+    /* the server's Finished forged: decrypt_error as CRYPTO_ERROR 0x0133 (the verdict public by
+       design), every secret forgotten */
+    snprintf(what, sizeof what, "M4 step 3: a QUIC Finished forged");
+    if (ct_quic_pair(HTTPASM_TLS_GROUP_X25519, NULL, 0, 0) != 0) {
+        expect(0, what, tier);
+        return;
+    }
+    ct_quic_pump(&cev, &sev, 1);
+    expect((cev.kinds & 1u << HTTPASM_TLS_EVENT_FAILED) && cev.alert == HTTPASM_QUIC_CRYPTO_ERROR + HTTPASM_TLS_ALERT_DECRYPT_ERROR
+           && httpasm_tls13_quic_secret(&ct_quic_me, HTTPASM_QUIC_HANDSHAKE, 1, gone, NULL) == 0, what, tier);
+    httpasm_tls13_wipe(&ct_quic_me);
+    httpasm_tls13_wipe(&ct_quic_peer);
+
+    public(&ct_ticket_keys, sizeof ct_ticket_keys);
+    memset(&ct_ticket_keys, 0, sizeof ct_ticket_keys);
+    public(key, sizeof key);
+    public(ct_sessions, sizeof ct_sessions);
+    memset(ct_sessions, 0, sizeof ct_sessions);
+}
+
 static void engine(const char *tier)
 {
     static char text[4096];
@@ -3283,6 +3544,7 @@ static void engine(const char *tier)
     ct_delegated(tier);
     ct_ech(tier);
     ct_tls12(tier);                             /* (M3 step 9c) */
+    ct_quic_tls(tier);                          /* (M4 step 3) */
     for (int k = 0; k < CK_COUNT; k++) {
         public(&ct_server_keys[k], sizeof ct_server_keys[k]);
         memset(&ct_server_keys[k], 0, sizeof ct_server_keys[k]);

@@ -70,6 +70,11 @@ internal sealed unsafe class TlsClientHarness : IDisposable
     /// draw), so Dispose wipes it and its spans.</summary>
     private bool written;
 
+    /// <summary>(M4 step 3) Our transport parameters' native copy, a QUIC connection's (null for a record one): kept for
+    /// the harness's life, since the connection reads them by pointer until the ServerHello (a second hello repeats
+    /// them).</summary>
+    private readonly NativeOctets? quicParams;
+
     /// <summary>The random source the engine draws from.</summary>
     public RandomScript Random { get; }
 
@@ -128,12 +133,17 @@ internal sealed unsafe class TlsClientHarness : IDisposable
     /// (the C header says the list need not outlive the call: a connection that kept a pointer
     /// into it would read the garbage and fail its tests). The configuration needs
     /// <see cref="TlsEngine.ClientEch"/> in <paramref name="flags"/>.</param>
+    /// <param name="quicParams">(M4 step 3) Our transport parameters: given, the connection is a QUIC one, started by
+    /// httpasm_tls13_quic_client_init (the configuration then needs <see cref="TlsEngine.Quic"/> in
+    /// <paramref name="flags"/> and protocols; <see cref="InitAnswer"/> is that call's), the parameters copied into
+    /// native memory kept for the harness's life (read by pointer until the ServerHello). Null: a record
+    /// connection.</param>
     /// <exception cref="InvalidOperationException">The key does not load.</exception>
     public TlsClientHarness(byte[]? keyFile = null, IReadOnlyList<byte[]>? chain = null, RandomScript? random = null,
         ushort[]? groups = null, ushort[]? suites = null, uint flags = 0, uint maxMessage = 0, uint shareCount = 0,
         ClientConfigSetter? beforeStart = null, bool libraryRandom = false, bool forceChain = false, nuint memoryLength = 0,
         ClientConfigSetter? configure = null, byte[]? session = null, uint resumeFlags = 0, string? serverName = null,
-        ClientOptionsSetter? optionsSetter = null, int certificateExtra = 0, byte[]? echConfigs = null)
+        ClientOptionsSetter? optionsSetter = null, int certificateExtra = 0, byte[]? echConfigs = null, byte[]? quicParams = null)
     {
         chain ??= [];
         Random = random ?? new RandomScript();
@@ -250,7 +260,18 @@ internal sealed unsafe class TlsClientHarness : IDisposable
             optionsSetter?.Invoke(options);
         }
 
-        InitAnswer = Native.Tls13ClientInit(connection, config, memory, size, options);
+        if (quicParams is not null)
+        {
+            // (M4 step 3) a QUIC connection: the parameters' copy outlives the call (a second hello repeats them)
+            this.quicParams = new NativeOctets(quicParams);
+            InitAnswer = Native.Tls13QuicClientInit(connection, config, memory, size, options, this.quicParams.Pointer,
+                (nuint)this.quicParams.Length);
+        }
+        else
+        {
+            InitAnswer = Native.Tls13ClientInit(connection, config, memory, size, options);
+        }
+
         if (ech is not null)
         {
             // the list is the caller's for the call alone: overwritten and freed now, so a
@@ -769,11 +790,69 @@ internal sealed unsafe class TlsClientHarness : IDisposable
             NativeMemory.Free(key);
         }
 
+        // (M4 step 3) freed only now: the wiped connection no longer points at them
+        quicParams?.Dispose();
         if (source.IsAllocated)
         {
             source.Free();
         }
     }
+
+    /// <summary>(M4 step 3) The connection itself, for the QUIC tests' direct calls (a refusal's arguments). Footgun:
+    /// it is freed with this harness.</summary>
+    internal TlsConnection* ConnectionPointer => connection;
+
+    /// <summary>
+    /// (M4 step 3) httpasm_tls13_quic_receive once: the octets copied into the native input buffer, given at a level.
+    /// A TICKET event's sessions are saved at once into <see cref="Sessions"/>, as <see cref="Receive"/> saves them:
+    /// they are valid until the next receive call alone.
+    /// </summary>
+    /// <param name="level">The encryption level (<see cref="TlsEngine.QuicInitial"/>...).</param>
+    /// <param name="octets">The next CRYPTO data of that level's stream.</param>
+    /// <returns>Its answer.</returns>
+    /// <exception cref="ArgumentException">More octets than the input buffer holds.</exception>
+    public TlsServerHarness.Received QuicReceive(int level, ReadOnlySpan<byte> octets)
+    {
+        if (octets.Length > InputSize)
+        {
+            throw new ArgumentException("too long for the input buffer", nameof(octets));
+        }
+
+        octets.CopyTo(new Span<byte>(input, octets.Length));
+        TlsEvent e;
+        long answer = Native.Tls13QuicReceive(connection, level, input, (nuint)octets.Length, &e);
+        if (e.Kind == TlsEngine.EventTicket)
+        {
+            for (nuint i = 0; i < e.Length; i++)
+            {
+                byte[]? saved = SessionSave(i);
+                if (saved is not null)
+                {
+                    Sessions.Add(saved);
+                }
+            }
+        }
+
+        return new TlsServerHarness.Received(answer, e, []);
+    }
+
+    /// <summary>(M4 step 3) Every chunk queued (<see cref="TlsQuic.Take"/>).</summary>
+    /// <returns>The chunks in order, each its level and octets.</returns>
+    public List<(int Level, byte[] Octets)> QuicTake() => TlsQuic.Take(connection);
+
+    /// <summary>(M4 step 3) A level's secret (<see cref="TlsQuic.Secret"/>).</summary>
+    /// <param name="level">EARLY, HANDSHAKE or APPLICATION.</param>
+    /// <param name="write">0 the server's direction, 1 ours.</param>
+    /// <returns>The answer, the 48 octets written (0xA5 where nothing was), and the suite.</returns>
+    public (int Answer, byte[] Secret, uint Suite) QuicSecret(int level, int write) => TlsQuic.Secret(connection, level, write);
+
+    /// <summary>(M4 step 3) httpasm_tls13_quic_discard.</summary>
+    /// <param name="level">The level whose secrets are forgotten.</param>
+    public void QuicDiscard(int level) => Native.Tls13QuicDiscard(connection, level);
+
+    /// <summary>(M4 step 3) The server's transport parameters (<see cref="TlsQuic.PeerParams"/>).</summary>
+    /// <returns>The answer and the parameters (null before they came).</returns>
+    public (int Answer, byte[]? Params) QuicParams() => TlsQuic.PeerParams(connection);
 }
 
 /// <summary>

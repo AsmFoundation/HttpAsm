@@ -6411,7 +6411,108 @@ and the approved architecture review of that day, section 1):
         opened 1.55x at 50 octets, 1.70x and 1.54x at 1,200 (237 ns, 5.06 octets/ns); ChaCha20
         masks 1.03x, 5.3x and 5.6x; ChaCha20-Poly1305 packets 1.49x and 1.54x at 50 octets, 1.25x
         and 1.23x at 1,200.
-   3. **TLS's QUIC mode,** both roles: levels, secrets, transport parameters, 0-RTT.
+   3. **TLS's QUIC mode,** both roles: levels, secrets, transport parameters, 0-RTT (done
+      2026-12-06). M2's engine behind RFC 9001 4.1's interface, its roles' code kept: the
+      engine's few output and key routines change behaviour in QUIC mode, and the roles add what
+      QUIC changes in the handshake. As built:
+      - **The mode.** A configuration flag of either role, `HTTPASM_TLS_QUIC`: TLS 1.3 alone (4.2:
+        TLS 1.2 is never offered nor answered), protocols required (8.1: config_init's -1 without
+        any), and in each connection's memory a QUIC span (`.quic`, as ECH's `.ech`: the secrets by
+        level and direction with their suites, the levels in use, our transport parameters' place,
+        the peer's copied, the server's early-data context's hash). The connection grows by the
+        span's pointer (3,992 octets). The record calls refuse a QUIC connection and the QUIC calls
+        a record one (internal_error).
+      - **Init.** `httpasm_tls13_quic_server_init(c, config, memory, length, params, params_length,
+        context, context_length)` and `httpasm_tls13_quic_client_init(c, config, memory, length,
+        options, params, params_length)`: our transport parameters (RFC 9000 18), kept by pointer
+        until the handshake completes (a client's second hello after a HelloRetryRequest repeats
+        them); a server's early-data context, whose hash its tickets carry.
+      - **I/O by encryption level** (4.1.3; levels 0 Initial, 1 0-RTT, 2 Handshake, 3 1-RTT).
+        `httpasm_tls13_quic_receive(c, level, data, length, event)` takes CRYPTO data, in order, at
+        the current receiving level, through the engine's reassembly (a message across calls
+        gathered in the span, one event a call as `httpasm_tls13_receive`'s); data at another
+        level, or left over in a call after a message that moved the level on, is PROTOCOL_VIOLATION
+        (4.1.3-10.2, -10.3: the record layer's "a key change ends its record", 5.1). Our handshake
+        bytes go out through `httpasm_tls13_quic_output(c, &level, &out)` and `_output_done(c, n)`,
+        level by level in order: the flights are built in place as before, each "record" a 5-octet
+        chunk header (the level, its octets) and the messages unprotected (QUIC protects the
+        packets that carry them).
+      - **Secrets** (4.1.4). Each one the role installs is kept for its level and direction, with
+        its suite, for `httpasm_tls13_quic_secret(c, level, write, secret, &suite)`; 0-RTT's (a
+        client's at init, a server's when it accepts), Handshake's both at the ServerHello - a
+        client's write key at once, even while its 0-RTT flows, since QUIC acknowledges Handshake
+        packets before it sends its Finished (4.1.4's last paragraph) - and 1-RTT's.
+        `httpasm_tls13_quic_discard(c, level)` wipes a level's (4.9).
+      - **Transport parameters** (8.2). Ours in the ClientHello or EncryptedExtensions, the peer's
+        copied for `httpasm_tls13_quic_params(c, &params, &length)` (HTTPASM_TLS_QUIC_PARAMS_MAX
+        octets at most: past it, TRANSPORT_PARAMETER_ERROR); their absence missing_extension (0x016d).
+        Over TCP the extension is refused, unsupported_extension (8.2-7#2): a server reading it in a
+        ClientHello (a client never offers it, so an EncryptedExtensions carrying it is unsolicited
+        as before).
+      - **What QUIC removes** (8.3, 8.4, 6, 4.4): no change_cipher_spec; an empty legacy_session_id
+        (a server reading a non-empty one: PROTOCOL_VIOLATION); no EndOfEarlyData, nor its entry in
+        the transcript; no KeyUpdate (received: unexpected_message, 0x010a); no post-handshake
+        CertificateRequest (`httpasm_tls13_request_certificate` refuses; a client receiving one:
+        PROTOCOL_VIOLATION); a ticket's max_early_data_size 0xffffffff (a client reading another:
+        PROTOCOL_VIOLATION); ALPN negotiated or no_application_protocol (0x0178), both roles; no
+        record_size_limit offered. Alerts are never sent: a failure's event names the QUIC error
+        to close with - CRYPTO_ERROR (0x0100 + the alert) or PROTOCOL_VIOLATION (4.8).
+      - **0-RTT** (4.6). A server accepts it only with a ticket issued over QUIC
+        (HTTPASM_TLS_TICKET_QUIC) under the same early-data context, whose SHA-256's first 16 octets
+        the ticket state's reserved octets now hold: the context is where the server puts what 0-RTT
+        relies on - its transport parameters' limits and its application settings (RFC 9000 7.4.1,
+        RFC 9001 4.6.2-4.6.3). The ticket's format and length do not change.
+      - **Guards and measures.** `ha_tls_out_record` and `ha_tls_out_handshake` refuse a QUIC
+        connection (-1, nothing queued) though no caller reaches them on QUIC (their entries in
+        `tests/coverage/unreachable.tsv` give the proofs): a QUIC connection's TF_WRITE_KEY marks a
+        QUIC secret, not a record key. config_init counts the span (2,400 octets) in the memory and
+        the parameters' extension at its largest in output_min (a server's by TCP's flight measure,
+        records of 63 octets and all: a few hundred octets more than QUIC's chunks need).
+      - **Found on the way:** a fault of M2's client, from step 4e: its mask of what an
+        EncryptedExtensions may carry is 64 bits wide (ticket_request is bit 34), but the server
+        name's, the protocols' and early_data's bits went in by 32-bit ORs, which zero a register's
+        high half - so a server's answer to our own ticket_request was refused as
+        unsupported_extension whenever we also offered a server name or protocols. QUIC's
+        parameters (bit 33) met it at once; every OR is 64 bits wide now, and TlsResumptionTests'
+        TakesTicketRequestsAnswerBesideANameAndProtocols fails on the old code. Two of the mode's
+        own: the wipe passed the QUIC span over, and a failed QUIC connection kept a flight it had
+        queued before the failure was found (now dropped: CONNECTION_CLOSE alone goes).
+      - **Proven by** `TlsQuicTests` (at every tier: the hellos and flights at their levels, whole
+        messages and nothing else at each; each level's secrets equal across and the key log's; the
+        parameters both ways from none to the most we take; slices of every size from one octet;
+        HelloRetryRequest; client authentication; 0-RTT accepted under the same context, refused
+        under another, for a forged ticket of the same context not issued over QUIC, from a TCP
+        ticket and over TCP; ECH accepted with ALPN and the parameters in the outer hello, and
+        rejected; a large flight in chunks; every refusal of this list, each failure's QUIC error
+        with nothing queued and every secret forgotten - searched for in the span itself, after a
+        discard too; the record and QUIC calls kept apart; an output that lies, every capacity
+        under the flight's walked; the configurations' measures); OpenSSL 3.5.9's interface for
+        QUIC stacks as the peer in both roles (`tests/interop/quictls.c`, the peer "quictls" of
+        `tests/interop/run.sh`: 17 cases - each suite and kind of group, a HelloRetryRequest,
+        client authentication and 0-RTT each way, post-handshake authentication offered by
+        OpenSSL's client and not used, two refusals - every secret OpenSSL yielded equal to ours);
+        `tests/fuzz/tls_quic.c` (new: both roles after eight prefixes of a recorded handshake, the
+        peer's CRYPTO data by level, "the recorded peer's next chunk" a one-octet segment that
+        reaches past any Finished; 2.72 million inputs over two 10-minute runs, no finding, 120
+        kept as its corpus); the coverage gate (every block and edge of the
+        step's lines but four guards' six markers, listed with their proofs); mutation testing (82
+        mutants: 79 caught - two after the tests for a forged non-QUIC ticket and for the
+        configurations' measures were written - and three equivalent: a discarded level's suites,
+        read only under its bits; a slot's tail, which no slot ever needs zeroed again, every slot
+        taking secrets of one length; and request_certificate's QUIC check, refused one level down
+        by ha_tls_out_handshake's guard - the interop's post-handshake case shows both layers);
+        `tests/native/ct.c` (both engines in QUIC mode under memcheck - a full handshake with its
+        tickets, a 0-RTT resumption, a HelloRetryRequest, a discard, a forged Finished - every draw
+        and the server's key secret undefined: none reached a branch, an address or a system call,
+        at v1, v2 and v3); `tests/native/stack.c` (a QUIC server's init and
+        hello through its flight, 12,712 octets deep at v1 and 24,288 at the best tier; the client
+        through its Finished, 14,656 and 23,776: every smaller stack faults in its guard).
+      - **Measured** (`benchmarks/README.md`, 2026-12-06), one core against OpenSSL 3.5.9's QUIC
+        TLS, whole handshakes both sides: X25519 with P-256 2.83x (179 against 508 us),
+        X25519MLKEM768 3.11x, a resumption 3.03x. The record paths the mode touched (a QUIC check
+        at the entries of the record calls and of the output routines): no difference over TCP,
+        three processes against step 2 (`bench.sh ab 15c8408a --suite tls`: 29 of the 34 rows,
+        handshakes and records at the best tier and v1; the other five undecided, 0.982x to 1.011x).
    4. **The transport:** (a) packets, frames, transport parameters, the handshake, Retry,
       Version Negotiation, v2 with compatible negotiation, stateless resets; (b) streams, flow
       control, datagrams, the greased bit; (c) paths: validation, migration, the preferred

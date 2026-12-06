@@ -1689,14 +1689,22 @@ ha_tls_ech_outer:
 
 ; .outer_skips: edx = an extension type as it lies (big-endian octets) -> ZF set when the outer
 ; hello does not copy it from the inner: server_name, encrypted_client_hello (both its own),
-; ALPN (sensitive: 10.5), pre_shared_key and early_data (its own, after ours). A leaf: flags only.
+; ALPN (sensitive: 10.5), pre_shared_key and early_data (its own, after ours). (M4 step 3) A QUIC
+; connection's outer hello keeps ALPN: a QUIC server answering the outer hello - ECH rejected -
+; requires a protocol (RFC 9001 8.1), and a QUIC application's (h3) is the same for every server
+; it reaches, so it says nothing of the inner one (RFC 9849 10.5: values independent of the true
+; server MAY go in the outer hello); the transport parameters are copied as any other extension.
+; A leaf: flags only.
 .outer_skips:
     test    edx, edx                        ; 00 00: server_name
     jz      .skip_known
     cmp     edx, 0x0DFE                     ; fe 0d
     je      .skip_known
     cmp     edx, 0x1000                     ; 00 10: ALPN
-    je      .skip_known
+    jne     .not_protocols
+    cmp     qword [rbx + httpasm_tls13_connection.quic], 0   ; ZF: skipped on TCP, kept on QUIC
+    ret
+.not_protocols:
     cmp     edx, 0x2900                     ; 00 29: pre_shared_key
     je      .skip_known
     cmp     edx, 0x2A00                     ; 00 2a: early_data

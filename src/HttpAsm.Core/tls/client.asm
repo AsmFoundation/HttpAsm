@@ -138,6 +138,8 @@ extern ha_tls_ech_grease
 extern ha_tls_ech_outer
 extern ha_tls_ech_confirm
 extern ha_tls_compress_offer                ; (4g: tls/compression.asm)
+extern ha_tls_quic_params_put               ; (M4 step 3: tls/tls_quic.asm)
+extern ha_tls_quic_params_take
 extern ha_tls_compress_listed
 extern ha_tls_compress_choose
 extern ha_tls_config_variant                ; (7c: tls/config.asm - the variants' places)
@@ -186,6 +188,7 @@ CL_BLOCK        equ CL_HELLO                        ; another message's extensio
 CL_BLOCK_PRESENT equ CL_BLOCK + httpasm_tls_extensions.present
 CL_BLOCK_COUNT  equ CL_BLOCK + httpasm_tls_extensions.count
 CL_BLOCK_DATA   equ CL_BLOCK + httpasm_tls_extensions.data
+CL_BLOCK_LENGTHS equ CL_BLOCK + httpasm_tls_extensions.length   ; (M4 step 3: QUIC's parameters)
 CL_HASH         equ (CL_HELLO + httpasm_tls13_hello_size + 15) / 16 * 16   ; a transcript hash (48)
 CL_EARLY        equ CL_HASH + 48                    ; the early secret
 CL_DERIVED      equ CL_EARLY + 48                   ; Derive-Secret(., "derived", "")
@@ -297,13 +300,73 @@ CI_BOUND        equ CI_ROOM + 8                     ; its bound: the configurati
 CI_REFERENCE    equ CI_BOUND + 8                    ; the reference area (tls/engine.inc's VS_*
                                                     ; offsets up to VS_RESULT): the identity,
                                                     ; canonical, and its hash
-CI_FRAME        equ ((CI_REFERENCE + VS_RESULT + 15) & -16) + 8 ; (six pushes + this: rsp
+CI_QUIC_PARAMS  equ CI_REFERENCE + VS_RESULT        ; (M4 step 3) our transport parameters
+CI_QUIC_LENGTH  equ CI_QUIC_PARAMS + 8              ; their octets; -1: a record connection
+CI_FRAME        equ ((CI_QUIC_LENGTH + 8 + 15) & -16) + 8   ; (six pushes + this: rsp
                                                     ; 16-aligned at the calls)
     times -(CI_FRAME % 16 != 8) db 0
+    times -(CI_QUIC_PARAMS % 8 != 0) db 0
 
 global httpasm_tls13_client_init:function (httpasm_tls13_client_init.end - httpasm_tls13_client_init)
 align 16
 httpasm_tls13_client_init:
+    ; (M4 step 3) a QUIC configuration starts QUIC connections alone: httpasm_tls13_quic_client_init
+    mov     eax, -1
+    test    dword [rsi + httpasm_tls13_client_config.flags], HTTPASM_TLS_QUIC
+    jnz     .refused
+    xor     r9d, r9d
+    mov     r10, -1                         ; a record connection
+    jmp     ha_tls_client_start
+.refused:
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; int httpasm_tls13_quic_client_init(httpasm_tls13_connection *c,
+;                                    const httpasm_tls13_client_config *config, uint8_t *memory,
+;                                    size_t length, const httpasm_tls13_client_options *options,
+;                                    const uint8_t *params, size_t params_length)
+;   (M4 step 3, RFC 9001) Starts a QUIC client connection as httpasm_tls13_client_init starts a
+;   record one - the same options, draws and answers - on a configuration with HTTPASM_TLS_QUIC
+;   (-1 on any other, nothing written), its memory holding the QUIC span too (config->memory
+;   counts it). params[0..params_length) are our transport parameters (RFC 9000 18, encoded by
+;   the caller), sent in the ClientHello's quic_transport_parameters (RFC 9001 8.2) and again in
+;   a second hello after a HelloRetryRequest: kept by pointer, they must stay as given until the
+;   ServerHello (-1 for more than HTTPASM_TLS_QUIC_PARAMS_MAX octets, or a length without its
+;   pointer). The hello goes into the output as an Initial-level chunk (httpasm_tls13_quic_output)
+;   with an empty legacy_session_id (RFC 9001 8.4: no compatibility mode - so no 32 octets drawn
+;   for it: the draws are init's but that), TLS 1.3 alone (4.2), no record_size_limit; with 0-RTT
+;   offered, no change_cipher_spec, and the 0-RTT secret is httpasm_tls13_quic_secret's at once
+;   (level HTTPASM_QUIC_EARLY, write, the session's suite: RFC 9001 4.1.4). The server's CRYPTO
+;   data then goes to httpasm_tls13_quic_receive, level by level.
+;   Footgun: the configuration's protocols are required (RFC 9001 8.1; config_init refuses a QUIC
+;   configuration without them), and a server that chooses none fails the handshake
+;   (no_application_protocol, 0x0178).
+; -----------------------------------------------------------------------------
+global httpasm_tls13_quic_client_init:function (httpasm_tls13_quic_client_init.end - httpasm_tls13_quic_client_init)
+align 16
+httpasm_tls13_quic_client_init:
+    mov     eax, -1
+    test    dword [rsi + httpasm_tls13_client_config.flags], HTTPASM_TLS_QUIC
+    jz      .refused
+    mov     r10, [rsp + 8]                  ; params_length (the seventh argument)
+    cmp     r10, HTTPASM_TLS_QUIC_PARAMS_MAX
+    ja      .refused
+    test    r9, r9
+    jnz     ha_tls_client_start             ; (r9: the parameters)
+    test    r10, r10
+    jz      ha_tls_client_start             ; none at all: an empty extension (QUIC's to judge)
+.refused:
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_tls_client_start: httpasm_tls13_client_init's body (its header above says what it does),
+;   for both modes: rdi .. r8 as the C functions take them, r9 = our transport parameters and
+;   r10 = their octets on a QUIC connection, or r10 = -1 on a record one. Returns as they do.
+; -----------------------------------------------------------------------------
+align 16
+ha_tls_client_start:
     push    rbx
     push    r12
     push    r13
@@ -316,6 +379,8 @@ httpasm_tls13_client_init:
     mov     r13, rdx                        ; memory
     mov     r14, rcx                        ; its length
     mov     [rsp + CI_OPTIONS], r8
+    mov     [rsp + CI_QUIC_PARAMS], r9
+    mov     [rsp + CI_QUIC_LENGTH], r10
     xor     ebp, ebp                        ; the session (0: none)
     mov     qword [rsp + CI_SESSION_LENGTH], 0
     mov     qword [rsp + CI_FLAGS], 0
@@ -393,6 +458,10 @@ httpasm_tls13_client_init:
     add     rcx, r15
 .spans_summed:
     add     rcx, [rsp + CI_ROOM]
+    cmp     qword [rsp + CI_QUIC_LENGTH], -1
+    je      .quic_summed
+    add     rcx, QS_SIZE                    ; (M4 step 3) the QUIC span
+.quic_summed:
     add     rcx, [r12 + httpasm_tls13_client_config.output_min]
     jc      .done
     cmp     r14, rcx
@@ -571,8 +640,9 @@ httpasm_tls13_client_init:
 .role:
     mov     [rbx + httpasm_tls13_connection.flags], eax
     ; (M3 step 9) TLS 1.2 offered beside 1.3, unless the configuration speaks 1.3 alone or ECH is
-    ; offered (an ECH handshake is TLS 1.3's: RFC 9849 7.1 - GREASE offers nothing, so 1.2 stays)
-    test    dword [r12 + httpasm_tls13_client_config.flags], HTTPASM_TLS_TLS13_ONLY
+    ; offered (an ECH handshake is TLS 1.3's: RFC 9849 7.1 - GREASE offers nothing, so 1.2 stays),
+    ; or (M4 step 3) on QUIC (RFC 9001 4.2-3#1: "Clients MUST NOT offer TLS versions older than 1.3")
+    test    dword [r12 + httpasm_tls13_client_config.flags], HTTPASM_TLS_TLS13_ONLY | HTTPASM_TLS_QUIC
     jnz     .versions_set
     cmp     qword [rsp + CI_ECH_CONFIG], 0
     jne     .versions_set
@@ -706,6 +776,23 @@ httpasm_tls13_client_init:
     sub     r14, rax
     call    ha_tls_verify_init              ; (a leaf: rax, rcx, rsi, rdi)
 .output_span:
+    ; (M4 step 3) a QUIC connection's span before the output's: zeroed (no secrets, the Initial
+    ; level read and written, no peer parameters), our transport parameters' place kept
+    mov     rax, [rsp + CI_QUIC_LENGTH]
+    cmp     rax, -1
+    je      .quic_spanned
+    mov     [rbx + httpasm_tls13_connection.quic], r13
+    mov     rdi, r13
+    xor     eax, eax
+    mov     ecx, QS_SIZE / 8
+    rep     stosq
+    mov     rax, [rsp + CI_QUIC_PARAMS]
+    mov     [r13 + QS_PARAMS], rax
+    mov     rax, [rsp + CI_QUIC_LENGTH]
+    mov     [r13 + QS_PARAMS_LENGTH], rax
+    add     r13, QS_SIZE
+    sub     r14, QS_SIZE
+.quic_spanned:
     mov     [rbx + httpasm_tls13_connection.output], r13
     sub     r14, r15
     sub     r14, r15
@@ -718,6 +805,11 @@ httpasm_tls13_client_init:
     call    ha_tls_draw
     test    rax, rax
     jnz     .failed
+    ; (M4 step 3) QUIC's legacy_session_id is empty (RFC 9001 8.4-2#1): nothing drawn for it, the
+    ; length left 0 (the connection was zeroed), so the hellos send none and the ServerHello's echo
+    ; must be empty too
+    cmp     qword [rbx + httpasm_tls13_connection.quic], 0
+    jne     .session_id_drawn
     mov     byte [rbx + httpasm_tls13_connection.session_id_length], 32
     lea     rdi, [rbx + httpasm_tls13_connection.session_id]
     mov     esi, 32
@@ -728,6 +820,7 @@ httpasm_tls13_client_init:
     ; ServerHello's echo is compared with this copy, not the hello's; the random source's octets
     ; are secret to a constant-time check until the engine says otherwise)
     HA_DECLASSIFY_MEM rbx + httpasm_tls13_connection.session_id, 32
+.session_id_drawn:
 %ifdef HTTPASM_CT
     ; (M3 step 9) the client random too, when TLS 1.2 is offered: it goes out in the hello's clear
     ; text, and a TLS 1.2 ServerKeyExchange's signature - verified over our copy, which is no
@@ -1031,7 +1124,11 @@ ha_tls_client_early:
     lea     r8, [rsp + CE_HASH]
     lea     r9, [rsp + CE_TRAFFIC]
     call    httpasm_tls13_derive_secret
-    ; change_cipher_spec first, in the clear; then the early key writes
+    ; change_cipher_spec first, in the clear; then the early key writes. (M4 step 3) QUIC sends
+    ; none (RFC 9001 8.4: ha_tls_out_plain drops it) and keeps the secret for 0-RTT's packets
+    ; (level HTTPASM_QUIC_EARLY, under the session's suite set above: RFC 9001 4.1.4 - "after
+    ; providing a QUIC client with the first handshake bytes, the TLS stack might signal the
+    ; change to 0-RTT keys")
     mov     esi, HTTPASM_TLS_CONTENT_CHANGE_CIPHER_SPEC
     lea     rdx, [rel cl_ccs]
     mov     ecx, 1
@@ -1042,6 +1139,7 @@ ha_tls_client_early:
     jnz     .done
     or      dword [rbx + httpasm_tls13_connection.flags], TF_CCS_SENT
     lea     rsi, [rsp + CE_TRAFFIC]
+    mov     edx, HTTPASM_QUIC_EARLY
     call    ha_tls_set_write
     or      dword [rbx + httpasm_tls13_connection.flags], TF_EARLY_WRITE
     mov     esi, KL_EARLY                   ; (4f: the key log, when one is installed; under the
@@ -1094,15 +1192,26 @@ ha_tls_client_hello:
     ; tls/config.asm's client .sizes), the lists, the shares, the cookie's extension
     mov     eax, [r12 + httpasm_tls13_client_config.suite_count]
     mov     ecx, [r12 + httpasm_tls13_client_config.group_count]
-    lea     rax, [rax * 2 + 4 + 2 + 32 + 1 + 32 + 2 + 2 + 2]
+    lea     rax, [rax * 2 + 4 + 2 + 32 + 1 + 2 + 2 + 2]
     lea     r13, [rax + rcx * 2 + 7 + 6 + 6 + 28]
+    movzx   eax, byte [rbx + httpasm_tls13_connection.session_id_length]
+    add     r13, rax                        ; the legacy_session_id: 32 octets, QUIC's none
     test    dword [rbx + httpasm_tls13_connection.flags], TF_POST_AUTH
     jz      .no_post
     add     r13, 4
 .no_post:
-    ; 4f: record_size_limit (6) always; server_name (9 and the name) when the options gave one;
-    ; ALPN (6 and the list) when the configuration offers protocols
+    ; 4f: record_size_limit (6) always - (M4 step 3) on TCP: QUIC has no records, and its
+    ; transport parameters instead (4 and ours, RFC 9001 8.2); server_name (9 and the name) when
+    ; the options gave one; ALPN (6 and the list) when the configuration offers protocols
+    mov     rax, [rbx + httpasm_tls13_connection.quic]
+    test    rax, rax
+    jz      .limit_room
+    mov     rax, [rax + QS_PARAMS_LENGTH]
+    lea     r13, [r13 + rax + 4]
+    jmp     .limit_roomed
+.limit_room:
     add     r13, 6
+.limit_roomed:
     movzx   eax, byte [rbx + httpasm_tls13_connection.server_name]
     test    eax, eax
     jz      .no_name_room
@@ -1253,11 +1362,11 @@ ha_tls_client_hello:
     lea     rsi, [rbx + httpasm_tls13_connection.client_random]
     mov     ecx, 32
     rep     movsb
-    mov     byte [rdi], 32                  ; legacy_session_id
-    inc     rdi
-    lea     rsi, [rbx + httpasm_tls13_connection.session_id]
-    mov     ecx, 32
-    rep     movsb
+    movzx   ecx, byte [rbx + httpasm_tls13_connection.session_id_length]
+    mov     [rdi], cl                       ; legacy_session_id: 32 drawn octets (middlebox
+    inc     rdi                             ; compatibility), or (M4 step 3) QUIC's empty one
+    lea     rsi, [rbx + httpasm_tls13_connection.session_id]   ; (RFC 9001 8.4-2#1: a client MUST
+    rep     movsb                                              ; NOT request compatibility mode)
     ; cipher_suites, our order - (M3 step 9) with TLS 1.2 offered, each TLS 1.3 suite's TLS 1.2
     ; twins after them all (ECDHE_RSA's, then ECDHE_ECDSA's: cl_twins), in the same order
     mov     ecx, [r12 + httpasm_tls13_client_config.suite_count]
@@ -1450,10 +1559,19 @@ ha_tls_client_hello:
 .limit:
     ; record_size_limit (RFC 8449 4; 4f): 2^14 + 1, the most TLS 1.3 allows - we take whole
     ; records, and advertising it lets a server state its own limit (4's SHOULD; a TLS 1.2 server
-    ; reads more than its 2^14 as 2^14: 4-p6#2, it MUST NOT enforce the bound)
+    ; reads more than its 2^14 as 2^14: 4-p6#2, it MUST NOT enforce the bound). (M4 step 3) A QUIC
+    ; hello carries no limit - QUIC has no records - but our transport parameters in their place
+    ; (RFC 9001 8.2: "Endpoints MUST send the quic_transport_parameters extension")
+    mov     rax, [rbx + httpasm_tls13_connection.quic]
+    test    rax, rax
+    jnz     .transport_parameters
     mov     dword [rdi], 0x02001C00         ; 00 1c 00 02
     mov     word [rdi + 4], 0x0140          ; 40 01
     add     rdi, 6
+    jmp     .limit_done
+.transport_parameters:
+    call    ha_tls_quic_params_put          ; rdi = past it (rax = the span; a leaf)
+.limit_done:
     ; (M3 step 9) TLS 1.2's own, offered beside 1.3: ec_point_formats - uncompressed alone (RFC
     ; 8422 5.1.2) -, extended_master_secret (RFC 7627 5.2: every hello of ours), renegotiation_info
     ; empty (RFC 5746 3.4: an initial handshake's), session_ticket - empty to ask for a ticket (RFC
@@ -1841,13 +1959,14 @@ ha_tls_client_message:
     jne     .illegal                        ; a version we did not offer (4.3.1-6#4)
     cmp     word [rbp + CL_HELLO + httpasm_tls13_hello.legacy_version], 0x0303
     jne     .protocol_version               ; (4.2.3-4.2.1#2)
-    ; our legacy_session_id echoed (4.2.3-4.6.1)
-    cmp     byte [rbp + CL_HELLO + httpasm_tls13_hello.session_id_length], 32
+    ; our legacy_session_id echoed (4.2.3-4.6.1): its 32 octets, or (M4 step 3) QUIC's empty one
+    ; - a QUIC server echoing anything else is illegal_parameter as any wrong echo
+    movzx   ecx, byte [rbx + httpasm_tls13_connection.session_id_length]
+    cmp     [rbp + CL_HELLO + httpasm_tls13_hello.session_id_length], cl
     jne     .illegal
     mov     rsi, [rbp + CL_HELLO + httpasm_tls13_hello.session_id]
     lea     rdi, [rbx + httpasm_tls13_connection.session_id]
-    mov     ecx, 32
-    repe    cmpsb
+    repe    cmpsb                           ; (no octets: ZF still the length compare's)
     jne     .illegal
     ; a suite we offered (4.2.3-4.8.1, 4.2.4-6#1); after a retry, the retry's (4.2.4-6#3)
     movzx   edx, word [rbp + CL_HELLO + httpasm_tls13_hello.cipher_suite]
@@ -2012,12 +2131,21 @@ ha_tls_client_message:
     lea     rdx, [rbx + httpasm_tls13_connection.server_secret]
     call    ha_tls_keylog
     lea     rsi, [rbx + httpasm_tls13_connection.server_secret]
+    mov     edx, HTTPASM_QUIC_HANDSHAKE
     call    ha_tls_set_read
     ; our handshake key writes from here (an alert goes protected, 6.2) - unless our early data
-    ; still flows (4e): its key stays until EncryptedExtensions says whether the server takes it
+    ; still flows (4e): its key stays until EncryptedExtensions says whether the server takes it.
+    ; (M4 step 3) A QUIC client's handshake secret is handed over at once, 0-RTT or not: QUIC
+    ; acknowledges the server's Handshake packets before our Finished goes (RFC 9001 4.1.4: "a
+    ; client might need to acknowledge Handshake packets before it is ready to send CRYPTO frames
+    ; at that encryption level"), and its 0-RTT packets keep their own key meanwhile
+    cmp     qword [rbx + httpasm_tls13_connection.quic], 0
+    jne     .write_handshake
     test    dword [rbx + httpasm_tls13_connection.flags], TF_EARLY_WRITE
     jnz     .write_kept
+.write_handshake:
     lea     rsi, [rbx + httpasm_tls13_connection.client_handshake]
+    mov     edx, HTTPASM_QUIC_HANDSHAKE
     call    ha_tls_set_write
 .write_kept:
     mov     dword [rbx + httpasm_tls13_connection.state], TC_WAIT_EE
@@ -2153,12 +2281,22 @@ ha_tls_client_message:
     ; 0-RTT (not after a retry), ticket_request when we sent one (RFC 9149 3: its expected_count,
     ; the server's information); 4f's record_size_limit (we always send ours), server_name (its
     ; empty acknowledgment, the reader's check) when we named the server, and the protocol when
-    ; we offered protocols
+    ; we offered protocols. (M4 step 3) A QUIC hello offers no record_size_limit but our
+    ; transport parameters: the server's quic_transport_parameters in its place (RFC 9001 8.2).
+    ; The mask is 64 bits wide and every addition below keeps it so (rdx, never edx): a 32-bit
+    ; write zero-extends, and so dropped bit 34 (ticket_request) whenever a server name or the
+    ; protocols were offered after it - a server's answer to our ticket_request then refused as
+    ; unsupported_extension - until M4 step 3's tests found it through bit 33
     mov     rax, [rbp + CL_BLOCK_PRESENT]
     mov     edx, (1 << HTTPASM_TLS_EXT_SUPPORTED_GROUPS) | (1 << HTTPASM_TLS_EXT_RECORD_SIZE_LIMIT)
+    cmp     qword [rbx + httpasm_tls13_connection.quic], 0
+    je      .ee_transport_known
+    mov     edx, 1 << HTTPASM_TLS_EXT_SUPPORTED_GROUPS
+    bts     rdx, HTTPASM_TLS_EXT_QUIC_TRANSPORT_PARAMETERS  ; (bit 33: past an immediate's reach)
+.ee_transport_known:
     test    dword [rbx + httpasm_tls13_connection.flags], TF_EARLY_WRITE
     jz      .ee_request
-    or      edx, 1 << HTTPASM_TLS_EXT_EARLY_DATA
+    or      rdx, 1 << HTTPASM_TLS_EXT_EARLY_DATA
 .ee_request:
     mov     rcx, [rbx + httpasm_tls13_connection.config]
     test    dword [rcx + httpasm_tls13_client_config.flags], HTTPASM_TLS_CLIENT_TICKET_REQUEST
@@ -2167,11 +2305,11 @@ ha_tls_client_message:
 .ee_named:
     cmp     byte [rbx + httpasm_tls13_connection.server_name], 0
     je      .ee_protocols
-    or      edx, 1 << HTTPASM_TLS_EXT_SERVER_NAME
+    or      rdx, 1 << HTTPASM_TLS_EXT_SERVER_NAME
 .ee_protocols:
     cmp     qword [rcx + httpasm_tls13_client_config.alpn], 0
     je      .ee_ech
-    or      edx, 1 << HTTPASM_TLS_EXT_ALPN
+    or      rdx, 1 << HTTPASM_TLS_EXT_ALPN
 .ee_ech:
     ; (4f5) encrypted_client_hello's retry_configs when the outer hello is the handshake's (6.1.6)
     ; or to our GREASE (6.2.1): the reader checked the list's syntax (decode_error); with ECH
@@ -2198,8 +2336,25 @@ ha_tls_client_message:
     adc     ecx, 0
     bt      rax, HTTPASM_TLS_EXT_ENCRYPTED_CLIENT_HELLO
     adc     ecx, 0
+    bt      rax, HTTPASM_TLS_EXT_QUIC_TRANSPORT_PARAMETERS
+    adc     ecx, 0
     cmp     [rbp + CL_BLOCK_COUNT], ecx
     jne     .unsupported_extension          ; an unknown type: none we offered
+    ; (M4 step 3) a QUIC server's transport parameters, required (RFC 9001 8.2-5: "endpoints that
+    ; receive ... EncryptedExtensions messages without the quic_transport_parameters extension
+    ; MUST close the connection with an error of type 0x016d"), copied for the caller
+    ; (httpasm_tls13_quic_params: authenticated once the handshake completes, 4.1.3)
+    cmp     qword [rbx + httpasm_tls13_connection.quic], 0
+    je      .ee_transported
+    bt      rax, HTTPASM_TLS_EXT_QUIC_TRANSPORT_PARAMETERS
+    jnc     .missing
+    mov     rsi, [rbp + CL_BLOCK_DATA + HTTPASM_TLS_EXT_QUIC_TRANSPORT_PARAMETERS * 8]
+    movzx   edx, word [rbp + CL_BLOCK_LENGTHS + HTTPASM_TLS_EXT_QUIC_TRANSPORT_PARAMETERS * 2]
+    call    ha_tls_quic_params_take         ; (a leaf: rax, rcx, rsi, rdi)
+    test    eax, eax
+    jnz     .answer                         ; past our room: TRANSPORT_PARAMETER_ERROR
+    mov     rax, [rbp + CL_BLOCK_PRESENT]
+.ee_transported:
     ; (4f5) the retry configs kept in area I (the inner hello there is done with) when our real
     ; ECH was rejected: httpasm_tls13_ech hands them on; GREASE's are read and dropped (6.2.1-4)
     bt      rax, HTTPASM_TLS_EXT_ENCRYPTED_CLIENT_HELLO
@@ -2243,7 +2398,7 @@ ha_tls_client_message:
     ; (illegal_parameter: a server may not choose what we did not offer), kept as our list's
     ; entry with its hash
     bt      qword [rbp + CL_BLOCK_PRESENT], HTTPASM_TLS_EXT_ALPN
-    jnc     .ee_early
+    jnc     .ee_no_protocol
     mov     rsi, [rbp + CL_BLOCK_DATA + HTTPASM_TLS_EXT_ALPN * 8]
     add     rsi, 2                          ; the one name, its length octet first
     mov     rcx, [rbx + httpasm_tls13_connection.config]
@@ -2256,6 +2411,12 @@ ha_tls_client_message:
     lea     rdi, [rbx + httpasm_tls13_connection.alpn_hash]
     mov     rsi, rax
     call    ha_tls_alpn_hash
+    jmp     .ee_early
+.ee_no_protocol:
+    ; (M4 step 3) QUIC requires one (RFC 9001 8.1-2: "QUIC clients MUST use error 0x0178 to
+    ; terminate a connection when ALPN negotiation fails"): a server that chose none fails it
+    cmp     qword [rbx + httpasm_tls13_connection.quic], 0
+    jne     .no_protocol
 .ee_early:
     mov     rax, [rbp + CL_BLOCK_PRESENT]
     ; 0-RTT's answer (4.3.10): early_data takes our early data - only with our PSK taken under
@@ -2285,7 +2446,8 @@ ha_tls_client_message:
 .early_rejected:
     and     dword [rbx + httpasm_tls13_connection.flags], ~TF_EARLY_WRITE
     lea     rsi, [rbx + httpasm_tls13_connection.client_handshake]
-    call    ha_tls_set_write
+    mov     edx, HTTPASM_QUIC_HANDSHAKE     ; (QUIC: installed at the ServerHello already - the
+    call    ha_tls_set_write                ;  same secret again; its 0-RTT packets are QUIC's to stop)
 .ee_done:
     call    .add
     ; a resumed handshake has the server's Finished next (4.4: no certificate behind a PSK)
@@ -2520,11 +2682,17 @@ ha_tls_client_message:
     lea     rdx, [rbx + httpasm_tls13_connection.exporter]
     call    ha_tls_keylog
     lea     rsi, [rbx + httpasm_tls13_connection.server_secret]
+    mov     edx, HTTPASM_QUIC_APPLICATION
     call    ha_tls_set_read                 ; the server's records from here: its application key
     ; ---- 0-RTT accepted (4e): EndOfEarlyData (4.6) closes our early data, under the early key,
-    ; into the transcript (our Finished covers it); then our handshake key writes
+    ; into the transcript (our Finished covers it); then our handshake key writes. (M4 step 3)
+    ; Not on QUIC (RFC 9001 8.3-2#1: "Clients MUST NOT send the EndOfEarlyData message"): no
+    ; message, nothing in the transcript - the server's Finished check and ours both run over the
+    ; handshake without it - and our handshake secret was handed over at the ServerHello
     test    dword [rbx + httpasm_tls13_connection.flags], TF_EARLY_ACCEPTED
     jz      .our_flight
+    cmp     qword [rbx + httpasm_tls13_connection.quic], 0
+    jne     .early_ended
     mov     dword [rbp + CL_MESSAGE], HTTPASM_TLS_END_OF_EARLY_DATA   ; 05 00 00 00: no body
     lea     rsi, [rbp + CL_MESSAGE]
     mov     edx, 4
@@ -2538,7 +2706,11 @@ ha_tls_client_message:
     jnz     .internal                       ; (no room for it: the caller left output untaken)
     and     dword [rbx + httpasm_tls13_connection.flags], ~TF_EARLY_WRITE
     lea     rsi, [rbx + httpasm_tls13_connection.client_handshake]
+    mov     edx, HTTPASM_QUIC_HANDSHAKE
     call    ha_tls_set_write
+    jmp     .our_flight
+.early_ended:
+    and     dword [rbx + httpasm_tls13_connection.flags], ~TF_EARLY_WRITE
 .our_flight:
     ; ---- our flight: change_cipher_spec (once, E.4: already out when we offered 0-RTT), then
     ; under our handshake key our Certificate and CertificateVerify when asked, and our Finished
@@ -2563,6 +2735,7 @@ ha_tls_client_message:
     jnz     .answer
     ; our application key; the resumption secret over ClientHello .. our Finished (4e's tickets)
     lea     rsi, [rbx + httpasm_tls13_connection.client_secret]
+    mov     edx, HTTPASM_QUIC_APPLICATION
     call    ha_tls_set_write
     or      dword [rbx + httpasm_tls13_connection.flags], TF_SENT_FINISHED
     ; (M2 step 6) ECH rejected: our flight is queued, and the alert goes after it under the key
@@ -2589,11 +2762,15 @@ ha_tls_client_message:
 
 .post:
     ; ---- after the handshake (KeyUpdate is tls/engine.asm's): a NewSessionTicket, or a
-    ; post-handshake CertificateRequest when we offered post_handshake_auth
+    ; post-handshake CertificateRequest when we offered post_handshake_auth - never on QUIC (M4
+    ; step 3, RFC 9001 4.4-5: "clients MUST treat receipt of such messages as a connection error
+    ; of type PROTOCOL_VIOLATION")
     cmp     eax, HTTPASM_TLS_NEW_SESSION_TICKET
     je      .ticket
     cmp     eax, HTTPASM_TLS_CERTIFICATE_REQUEST
     jne     .unexpected
+    cmp     qword [rbx + httpasm_tls13_connection.quic], 0
+    jne     .violation
     test    dword [rbx + httpasm_tls13_connection.flags], TF_POST_AUTH
     jz      .unexpected                     ; not offered (4.3.6-1#1 is the server's MUST NOT)
     lea     rdi, [rbp + CL_BLOCK]
@@ -2700,6 +2877,13 @@ ha_tls_client_message:
     mov     rsi, [rbp + CL_BLOCK_DATA + HTTPASM_TLS_EXT_EARLY_DATA * 8]
     mov     eax, [rsi]                      ; max_early_data_size (the reader's check: 4 octets)
     bswap   eax
+    ; (M4 step 3) on QUIC 0xffffffff alone (RFC 9001 4.6.1-2: "A client MUST treat receipt of a
+    ; NewSessionTicket that contains an early_data extension with any other value as a
+    ; connection error of type PROTOCOL_VIOLATION")
+    cmp     qword [rbx + httpasm_tls13_connection.quic], 0
+    je      .ticket_early
+    cmp     eax, 0xFFFFFFFF
+    jne     .violation
 .ticket_early:
     mov     [r14 + httpasm_tls13_pending.early], eax
     ; its PSK: HKDF-Expand-Label(resumption_secret, "resumption", ticket_nonce, Hash.length)
@@ -2741,6 +2925,12 @@ ha_tls_client_message:
     jmp     .answer
 .missing:
     mov     eax, -HTTPASM_TLS_ALERT_MISSING_EXTENSION
+    jmp     .answer
+.no_protocol:
+    mov     eax, -HTTPASM_TLS_ALERT_NO_APPLICATION_PROTOCOL
+    jmp     .answer
+.violation:
+    mov     eax, -TE_QUIC_VIOLATION         ; (M4 step 3) a QUIC rule: PROTOCOL_VIOLATION
     jmp     .answer
 .older:
     ; (M3 step 9) a ServerHello of TLS 1.2 or older (no supported_versions): tls/client12.asm's when

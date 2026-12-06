@@ -812,7 +812,7 @@ public sealed unsafe class TlsNamesTests
         TicketState state = store.Stored[0];
         Assert.Equal(name, new ReadOnlySpan<byte>(state.ServerName, 32).ToArray());
         Assert.Equal(protocol, new ReadOnlySpan<byte>(state.Alpn, 32).ToArray());
-        Assert.Equal(new byte[16], new ReadOnlySpan<byte>(state.Reserved, 16).ToArray());
+        Assert.Equal(new byte[16], new ReadOnlySpan<byte>(state.QuicContext, 16).ToArray());   // (a TCP ticket's: zero)
         byte[] session = client.Sessions[0];
         Assert.Equal(name, session[TlsSession.ServerName..(TlsSession.ServerName + 32)]);
         Assert.Equal(protocol, session[TlsSession.Alpn..(TlsSession.Alpn + 32)]);

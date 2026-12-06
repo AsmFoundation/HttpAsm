@@ -48,7 +48,10 @@
  * signing under tls/client12.asm's message frame, the server's above P-256's signing and the CertificateVerify's
  * verification under tls/server12.asm's), and M4 step 2's QUIC Retry Integrity Tag (a 5 KiB frame, AES-GCM under it)
  * and bursts of header protection masks (AES: v1's expanded keys above the bitsliced cipher, AES-NI's with no frame;
- * ChaCha20: a vertical step's 64-aligned frame, then the horizontal pair) - at v1 and at the best tier:
+ * ChaCha20: a vertical step's 64-aligned frame, then the horizontal pair), and M4 step 3's TLS QUIC mode (a QUIC
+ * server's init and a QUIC hello through its flight; a QUIC client's init and the server's chunks by level through its
+ * Finished: httpasm_tls13_quic_receive's frame above the role message frames, ML-KEM-768 and Ed25519 under them) - at v1
+ * and at the best tier:
  *   - its depth is measured: run on a painted 128 KiB stack, the lowest octet it changed;
  *   - it runs again, in a forked child, on stacks too small for that depth (from 64 octets short
  *     down to 1 KiB, every 1000 octets: the guard page sits at every kind of place in the frame),
@@ -2354,6 +2357,157 @@ static void run_tls12_seal_open(void)
     out_n = 0;
 }
 
+/* TLS 1.3's QUIC mode (M4 step 3): the engines' frames under httpasm_tls13_quic_receive - its entry shares
+ * httpasm_tls13_receive's frame, then the same role message frames above ML-KEM-768 and Ed25519 - and the QUIC
+ * server's init (httpasm_tls13_quic_server_init's frame above SHA-256 of the early-data context). The library's
+ * default client in QUIC mode (X25519MLKEM768's and x25519's shares, ALPN h3) and a QUIC server with prepare_tls's
+ * Ed25519 key: the client's hello recorded once (its counter at 0), the server's flight for it recorded once (its
+ * counter at 1,000); each run replays one side with its counter reset to the same value, so every stack's run writes
+ * the same output. */
+static httpasm_tls13_server_config tls_quic_server_config;
+static httpasm_tls13_client_config tls_quic_client_config;
+static uint8_t tls_quic_server_certificate[400], tls_quic_memory[64 * 1024];
+static uint8_t tls_quic_hello[4096], tls_quic_flight[4096], tls_quic_copy[4096];
+static size_t tls_quic_hello_n, tls_quic_flight_n;
+static int tls_quic_flight_levels[8];               /* each recorded chunk's level, its length in tls_quic_lengths */
+static size_t tls_quic_lengths[8], tls_quic_chunks;
+static const uint8_t tls_quic_h3[] = { 2, 'h', '3' };
+static const uint8_t tls_quic_params[] = { 0x04, 0x04, 0x80, 0x10, 0x00, 0x00, 0x0f, 0x02, 's', 't' };
+
+/* tls_quic_take: every chunk a connection queued, appended to out (each chunk's level and length kept when levels is
+ * not NULL), taken off. Returns the octets, or 0 past the room. */
+static size_t tls_quic_take(httpasm_tls13_connection *c, uint8_t *out, size_t room, int *levels, size_t *lengths, size_t *count)
+{
+    size_t n = 0;
+    for (;;) {
+        int level;
+        const uint8_t *queued;
+        size_t k = httpasm_tls13_quic_output(c, &level, &queued);
+        if (k == 0)
+            return n;
+        if (n + k > room)
+            return 0;
+        memcpy(out + n, queued, k);
+        if (levels != NULL && *count < 8) {
+            levels[*count] = level;
+            lengths[(*count)++] = k;
+        }
+        n += k;
+        httpasm_tls13_quic_output_done(c, k);
+    }
+}
+
+/* run_tls13_quic_server: a QUIC server started (its counter at 1,000), the recorded QUIC hello received at Initial,
+ * its flight copied out (result: receive's answer; -2 when the start was refused), the connection wiped. */
+static void run_tls13_quic_server(void)
+{
+    httpasm_tls13_event e;
+    tls_counter = 1000;
+    if (httpasm_tls13_quic_server_init(&tls_connection, &tls_quic_server_config, tls_quic_memory, tls_quic_server_config.memory,
+                                       tls_quic_params, sizeof tls_quic_params, tls_quic_h3, sizeof tls_quic_h3) != 0) {
+        result = -2;
+        out_n = 0;
+        return;
+    }
+    memcpy(tls_quic_copy, tls_quic_hello, tls_quic_hello_n);
+    result = httpasm_tls13_quic_receive(&tls_connection, HTTPASM_QUIC_INITIAL, tls_quic_copy, tls_quic_hello_n, &e);
+    out_n = tls_quic_take(&tls_connection, out, sizeof out, NULL, NULL, NULL);
+    httpasm_tls13_wipe(&tls_connection);
+}
+
+/* run_tls13_quic_client: a QUIC client started (its counter at 0: the recorded hello again), the server's recorded
+ * chunks received at their levels through its own Finished, which is copied out. result: 1 when it connected, -2 when
+ * init was refused, -(1000 + its QUIC error) when it failed, 0 when the chunks ran out first. */
+static void run_tls13_quic_client(void)
+{
+    httpasm_tls13_event e;
+    tls_counter = 0;
+    out_n = 0;
+    if (httpasm_tls13_quic_client_init(&tls_client, &tls_quic_client_config, tls_client_memory, tls_quic_client_config.memory,
+                                       NULL, tls_quic_params, sizeof tls_quic_params) != 0) {
+        result = -2;
+        return;
+    }
+    tls_quic_take(&tls_client, out, sizeof out, NULL, NULL, NULL);          /* the hello: sent */
+    memcpy(tls_quic_copy, tls_quic_flight, tls_quic_flight_n);
+    result = 0;
+    size_t at = 0;
+    for (size_t i = 0; i < tls_quic_chunks; i++) {
+        int64_t r = httpasm_tls13_quic_receive(&tls_client, tls_quic_flight_levels[i], tls_quic_copy + at, tls_quic_lengths[i], &e);
+        at += tls_quic_lengths[i];
+        if (r < 0) {
+            result = -1000 - (long)e.alert;
+            break;
+        }
+        if (e.kind == HTTPASM_TLS_EVENT_CONNECTED)
+            result = 1;
+    }
+    out_n = tls_quic_take(&tls_client, out, sizeof out, NULL, NULL, NULL);
+    httpasm_tls13_wipe(&tls_client);
+}
+
+/* prepare_tls_quic: the QUIC configurations, the client's hello and the server's flight recorded, and the proof that
+ * both runs close (the server answers the hello with a flight; the client connects on it). Runs after prepare_tls
+ * (its key) and prepare_tls_client (its memory's size checks). Returns 0, or 1 with the reason printed. */
+static int prepare_tls_quic(void)
+{
+    const uint8_t *chain[1] = { tls_cert_der };
+    size_t lengths[1] = { sizeof tls_cert_der };
+    memset(&tls_quic_server_config, 0, sizeof tls_quic_server_config);
+    tls_quic_server_config.key = &tls_key;
+    tls_quic_server_config.random = tls_draw;
+    tls_quic_server_config.flags = HTTPASM_TLS_QUIC;
+    tls_quic_server_config.alpn = tls_quic_h3;
+    tls_quic_server_config.alpn_length = sizeof tls_quic_h3;
+    memset(&tls_quic_client_config, 0, sizeof tls_quic_client_config);
+    tls_quic_client_config.random = tls_draw;
+    tls_quic_client_config.flags = HTTPASM_TLS_QUIC;
+    tls_quic_client_config.alpn = tls_quic_h3;
+    tls_quic_client_config.alpn_length = sizeof tls_quic_h3;
+    if (httpasm_tls13_server_config_init(&tls_quic_server_config, chain, lengths, 1, tls_quic_server_certificate,
+                                         sizeof tls_quic_server_certificate) != 0
+        || tls_quic_server_config.memory > sizeof tls_quic_memory
+        || httpasm_tls13_client_config_init(&tls_quic_client_config, NULL, NULL, 0, NULL, 0) != 0
+        || tls_quic_client_config.memory > sizeof tls_client_memory) {
+        fprintf(stderr, "stack: the QUIC configurations were refused\n");
+        return 1;
+    }
+    tls_counter = 0;
+    static httpasm_tls13_connection client, server;
+    if (httpasm_tls13_quic_client_init(&client, &tls_quic_client_config, tls_client_memory, tls_quic_client_config.memory, NULL,
+                                       tls_quic_params, sizeof tls_quic_params) != 0) {
+        fprintf(stderr, "stack: the QUIC client refused to start\n");
+        return 1;
+    }
+    tls_quic_hello_n = tls_quic_take(&client, tls_quic_hello, sizeof tls_quic_hello, NULL, NULL, NULL);
+    httpasm_tls13_wipe(&client);
+    run_tls13_quic_server();                    /* the reference run: the flight it writes is the one recorded */
+    if (result != (long)tls_quic_hello_n || out_n < 1200) {
+        fprintf(stderr, "stack: the QUIC server refused its hello (%ld, %zu octets out)\n", result, out_n);
+        return 1;
+    }
+    /* the flight again with its chunks' levels (the run above copied the octets alone) */
+    tls_counter = 1000;
+    memcpy(tls_quic_copy, tls_quic_hello, tls_quic_hello_n);
+    httpasm_tls13_event e;
+    tls_quic_chunks = 0;
+    if (httpasm_tls13_quic_server_init(&server, &tls_quic_server_config, tls_quic_memory, tls_quic_server_config.memory,
+                                       tls_quic_params, sizeof tls_quic_params, tls_quic_h3, sizeof tls_quic_h3) != 0
+        || httpasm_tls13_quic_receive(&server, HTTPASM_QUIC_INITIAL, tls_quic_copy, tls_quic_hello_n, &e) != (int64_t)tls_quic_hello_n) {
+        fprintf(stderr, "stack: the QUIC server's second run was refused\n");
+        return 1;
+    }
+    tls_quic_flight_n = tls_quic_take(&server, tls_quic_flight, sizeof tls_quic_flight, tls_quic_flight_levels, tls_quic_lengths,
+                                      &tls_quic_chunks);
+    httpasm_tls13_wipe(&server);
+    run_tls13_quic_client();
+    if (result != 1 || out_n == 0) {
+        fprintf(stderr, "stack: the QUIC client did not connect on the server's flight (%ld, %zu octets out)\n", result, out_n);
+        return 1;
+    }
+    return 0;
+}
+
 /* prepare_tls12: the master secret and randoms (counting octets), the key block made by the PRF itself (RFC 5246 6.3:
  * PRF(master, "key expansion", server_random + client_random), 72 octets), then both calls on the main stack, which must
  * succeed. Returns 0, or 1 (printed). */
@@ -2729,6 +2883,10 @@ static const stack_call calls[] = {
       run_tls12_client_handshake },
     { "tls12 server: a hello and the client's answer (9c: P-256 signing, X25519, the CertificateVerify verified)",
       run_tls12_server_handshake },
+    { "tls13 QUIC server: init and a QUIC hello through the flight (M4 step 3: the context's SHA-256, X25519MLKEM768, Ed25519)",
+      run_tls13_quic_server },
+    { "tls13 QUIC client: init and the server's chunks by level through its Finished (M4 step 3: ML-KEM-768, Ed25519 verify)",
+      run_tls13_quic_client },
 };
 
 /* ---- running a call on a stack of our own ---- */
@@ -3132,7 +3290,8 @@ static int prepare(void)
         || prepare_chain() != 0 || prepare_revocation() != 0 || prepare_ocsp() != 0 || prepare_online() != 0
         || prepare_tls_online() != 0                    /* (after prepare_online: its responder and PKI) */
         || prepare_ct() != 0 || prepare_tls_ct() != 0 || prepare_tls12() != 0
-        || prepare_tls12_handshake() != 0)
+        || prepare_tls12_handshake() != 0
+        || prepare_tls_quic() != 0)                     /* (M4 step 3: after prepare_tls and prepare_tls_client) */
         return 1;
     return prepare_tls_resume();
 }

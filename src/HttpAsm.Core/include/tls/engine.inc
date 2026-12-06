@@ -412,6 +412,55 @@ KL_EXPORTER         equ 5       ; EXPORTER_SECRET
 KL_CLIENT_RANDOM    equ 6       ; (M3 step 9) CLIENT_RANDOM: TLS 1.2's master secret (48 octets)
 KL_COUNT            equ 7
 
+; (M4 step 3) The QUIC span: a QUIC connection's (.quic), carved from its memory after the
+; validation's room by httpasm_tls13_quic_server_init / _client_init (tls/server.asm,
+; tls/client.asm), zeroed there. What QUIC needs beyond the record engine's state: the secrets the
+; roles install, by level and direction, until the caller takes and discards them; the levels
+; CRYPTO data is read and written at; our transport parameters' place; the peer's copied (their
+; message's octets do not outlive the call that read them: the reassembly span is reused by the
+; next message); a server's early-data context's hash.
+QS_SECRETS          equ 0       ; [level 1..3][read, write]: 48 octets each, at
+                                ; (level - 1) * 96 + write * 48 (a 32-octet hash's secret first)
+QS_SUITES           equ QS_SECRETS + 3 * 96     ; their suites, a word each in the same order
+                                ; (0-RTT's is the session's: it is made before the ServerHello)
+QS_HAVE             equ QS_SUITES + 12  ; (byte) bit (level - 1) * 2 + write: that secret is held
+QS_READ             equ QS_HAVE + 1     ; (byte) the level the peer's CRYPTO data is read at
+QS_WRITE            equ QS_HAVE + 2     ; (byte) the level our handshake bytes go out at
+QS_FLAGS            equ QS_HAVE + 3     ; (byte) QF_*
+QS_INPUT            equ QS_HAVE + 4     ; (byte) the level of the CRYPTO data being read (set by
+                                        ; httpasm_tls13_quic_receive): a message that ends its
+                                        ; "record" (TM_BOUNDARY) with octets after it is
+                                        ; PROTOCOL_VIOLATION when it moved QS_READ past this level
+                                        ; (RFC 9001 4.1.3), unexpected_message when it did not (a
+                                        ; ClientHello answered by a HelloRetryRequest: TLS's rule)
+QS_PARAMS           equ QS_HAVE + 12    ; (qword, 8-aligned) our transport parameters (the caller's)
+QS_PARAMS_LENGTH    equ QS_PARAMS + 8   ; their octets
+QS_PEER_LENGTH      equ QS_PARAMS + 16  ; the peer's parameters' octets (QF_PEER: they came)
+QS_CONTEXT          equ QS_PARAMS + 24  ; (16) a server's early-data context: SHA-256's first 16
+QS_PEER             equ QS_CONTEXT + 16 ; the peer's parameters (HTTPASM_TLS_QUIC_PARAMS_MAX)
+QS_SIZE             equ (QS_PEER + HTTPASM_TLS_QUIC_PARAMS_MAX + 15) & -16
+    times -(QS_PARAMS % 8 != 0) db 0    ; (the qwords aligned)
+    times -(QS_WRITE != QS_READ + 1) db 0   ; (ha_tls_quic_install indexes QS_READ by direction)
+QF_PEER             equ 1       ; the peer's transport parameters came (copied at QS_PEER)
+
+; (M4 step 3) A QUIC connection's output: each "record" a chunk of handshake octets at one level,
+; unprotected (QUIC protects the packets that carry them): the record header's place holds the
+; level where the content type goes, 0x0303 after it (as written: never read), and the content's
+; octets, big-endian - so the flights, the hellos and every queued message keep the record
+; engine's layout, and ha_tls_client_early still finds the queued hello 5 octets in.
+TE_QUIC_CHUNK       equ 16384   ; a flight's chunk content at most (any size up to 2^16 - 1 would
+                                ; do: QUIC cuts CRYPTO data into frames its own way)
+TE_QUIC_HELLO_MAX   equ 65535   ; a hello's or a message's single chunk at most (the length field's)
+
+; (M4 step 3) A QUIC connection's failures that are no TLS alert (RFC 9001 4.8: "a QUIC endpoint
+; MUST treat any alert from TLS as fatal", but some rules are QUIC's own, PROTOCOL_VIOLATION's):
+; the roles answer minus one of these as they answer minus an alert, .alert keeps it, and a QUIC
+; event reports alert & 0xffff for these and HTTPASM_QUIC_CRYPTO_ERROR + the alert otherwise. A
+; record connection never meets them.
+TE_QUIC             equ 0x10000                 ; the mark: the low 16 bits are a transport error
+TE_QUIC_VIOLATION   equ TE_QUIC | HTTPASM_QUIC_PROTOCOL_VIOLATION
+TE_QUIC_PARAMETERS  equ TE_QUIC | HTTPASM_QUIC_TRANSPORT_PARAMETER_ERROR
+
 ; The engine's bounds
 TE_IGNORED_MAX      equ 32      ; records that bring nothing (change_cipher_spec, empty data,
                                 ; KeyUpdate, user_canceled) taken in a row at most: then
@@ -493,8 +542,16 @@ TE_SESSION_TICKET_MAX equ 4096  ; a ticket a client keeps, at most (4e): a large
 ;     ha_tls_flight_put        rsi = octets, rdx = their count: appended to the flight (records
 ;                              sealed as they fill) -> eax = 0, or -INTERNAL_ERROR (no room)
 ;     ha_tls_flight_end        seals the flight's last record -> eax = 0 or -INTERNAL_ERROR
-;     ha_tls_set_read          rsi = a traffic secret: .read under the suite, TF_READ_KEY
-;     ha_tls_set_write         rsi = a traffic secret: .write likewise, TF_WRITE_KEY
+;     ha_tls_set_read          rsi = a traffic secret, edx = the QUIC level it opens
+;                              (HTTPASM_QUIC_EARLY, _HANDSHAKE, _APPLICATION): .read under the
+;                              suite, TF_READ_KEY; (M4 step 3) a QUIC connection's kept in its
+;                              span for that level instead (the level ignored otherwise)
+;     ha_tls_set_write         rsi = a traffic secret, edx = its QUIC level: .write likewise,
+;                              TF_WRITE_KEY (QUIC: the span; our handshake bytes at that level)
+;   (M4 step 3) On a QUIC connection the output routines (ha_tls_out_plain, _out_split,
+;   _out_record, _out_handshake, the flight) queue chunks of handshake octets (TE_QUIC_CHUNK's
+;   layout) instead of records - the hellos at the Initial level, the rest at the write level -
+;   and drop alerts and change_cipher_spec, which QUIC never sends (RFC 9001 4.8, 8.4).
 ;     ha_tls_key_update_send   esi = request_update: our KeyUpdate sealed, then our next write
 ;                              key (7.2) -> eax = 0, or -1 when it did not fit (nothing changed)
 ;   tls/server.asm:
