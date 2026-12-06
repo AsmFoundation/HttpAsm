@@ -102,6 +102,34 @@ public sealed unsafe partial class QuicStreamEdgeTests
         return carried;
     }
 
+    /// <summary>(M4 step 5a) Every datagram the client has to send now, burst after burst until a call sends nothing: a
+    /// burst ends at its first datagram shorter than the rest, so what one loss sends again may take more than one call.</summary>
+    /// <param name="link">The link.</param>
+    /// <returns>The datagrams, in order.</returns>
+    private static List<byte[]> Drain(QuicLink link) => [.. link.Client.SendAll(link.Now).Select(x => x.Datagram)];
+
+    /// <summary>(M4 step 5a) STREAM frames' ranges as spans, adjacent ones joined: the octets of a lost frame may go again in
+    /// more than one frame - the packet that carries them may carry an ACK too, which leaves less room than the first time.</summary>
+    /// <param name="frames">The frames (as <see cref="Carried"/> reads them), in any order.</param>
+    /// <returns>The spans, ascending.</returns>
+    private static List<(ulong Offset, ulong End)> Spans(IEnumerable<(ulong Pn, ulong Offset, ulong End, bool Fin)> frames)
+    {
+        List<(ulong Offset, ulong End)> spans = [];
+        foreach ((ulong _, ulong offset, ulong end, bool _) in frames.OrderBy(f => f.Offset))
+        {
+            if (spans.Count > 0 && spans[^1].End == offset)
+            {
+                spans[^1] = (spans[^1].Offset, end);
+            }
+            else
+            {
+                spans.Add((offset, end));
+            }
+        }
+
+        return spans;
+    }
+
     /// <summary>The count of the client's last ACKED event for a stream (0 when none came).</summary>
     /// <param name="link">The link.</param>
     /// <param name="stream">The stream.</param>
@@ -113,13 +141,20 @@ public sealed unsafe partial class QuicStreamEdgeTests
     }
 
     /// <summary>
-    /// Acknowledgments out of order: the client's 8,000 octets go in packets 0-6 (by the burst's order, each one STREAM
-    /// frame) and the forged server acknowledges 3, then 1 (a range placed below it), 5 (above it), 2 (joining 1 and 3 into
-    /// one), 0 (the prefix moves over 0-3: ACKED tells their octets), 6 (joining 5 above the prefix: no ACKED at all, the
-    /// count told last unchanged), then the rest (ACKED with the FIN). Nothing is told while the prefix stands; each step
-    /// tells exactly the prefix; the caller's buffers come back as it moves.
+    /// Acknowledgments out of order, as a lossy network makes them (M4 step 5a: an acknowledgment that names packets three
+    /// numbers or more past an unacknowledged one declares it lost - RFC 9002 6.1.1 - and a late ACK of a packet declared
+    /// lost changes nothing, so the holes are filled by what is sent again): the client's 8,000 octets go in packets 0-6
+    /// (by the burst's order, each one STREAM frame). The forged server, missing 0 and 2, acknowledges 1 and 3 - two
+    /// ranges above the prefix, packet 0 declared lost (3 past it); nothing told -, then 1, 3, 5 and 6 - 5 and 6 one range
+    /// above them, packet 2 declared lost too (6 past it), packet 4 not (two short, and no time passed); nothing told.
+    /// Packets 0 and 2's octets go again - exactly theirs, never packet 1's acknowledged between them. The first comes
+    /// acknowledged with packet 4, late: the prefix moves over packets 0 and 1's octets (ACKED tells exactly that, packet
+    /// 2's still missing), and 4 joins 3 and 5-6 into one range above it; then packet 2's octets, and the prefix takes
+    /// every octet (ACKED with the FIN). Nothing is told while the prefix stands; each step tells exactly the prefix; once
+    /// all is acknowledged nothing more goes.
     /// </summary>
     [Fact]
+    [Requirement("RFC9002-6.1.1-1#1", "RFC9000-13.3-6")]
     public void FollowsAcknowledgmentsThatComeOutOfOrder()
     {
         Platform.RequireLinuxX64();
@@ -130,26 +165,34 @@ public sealed unsafe partial class QuicStreamEdgeTests
         Assert.Equal(0, link.Client.OpenStream());
         Assert.Equal(0, link.Client.Write(0, new byte[8000], fin: true));
         List<(ulong Pn, ulong Offset, ulong End, bool Fin)> sent = Carried(link, link.Client.Send(link.Now), 0);
-        Assert.True(sent.Count >= 7 && sent[^1].Fin && sent[^1].End == 8000, string.Join(";", sent));
-        Forge(link, Ack(sent[3].Pn));
+        Assert.True(sent.Count == 7 && sent[^1].Fin && sent[^1].End == 8000, string.Join(";", sent));
+        Forge(link, Ack(sent[1].Pn, sent[3].Pn));
         Assert.Equal((0UL, false), Acked(link, 0));
-        Forge(link, Ack(sent[1].Pn));
-        Forge(link, Ack(sent[5].Pn));
-        Forge(link, Ack(sent[2].Pn));
+        Forge(link, Ack(sent[1].Pn, sent[3].Pn, sent[5].Pn, sent[6].Pn));
         Assert.Equal((0UL, false), Acked(link, 0));
-        Forge(link, Ack(sent[0].Pn));
-        Assert.Equal((sent[3].End, false), Acked(link, 0));
-        Assert.DoesNotContain(Forge(link, Ack(sent[6].Pn)), e => e.Kind == QuicApi.EventAcked);
-        Forge(link, Ack([.. sent.Skip(4).Select(s => s.Pn)]));
+        List<(ulong Pn, ulong Offset, ulong End, bool Fin)> again = Carried(link, Drain(link), 0);
+        Assert.Equal([(sent[0].Offset, sent[0].End), (sent[2].Offset, sent[2].End)], Spans(again));
+        ulong[] zero = [.. again.Where(a => a.End <= sent[0].End).Select(a => a.Pn)];
+        ulong[] two = [.. again.Where(a => a.Offset >= sent[2].Offset).Select(a => a.Pn)];
+        ulong[] others = [sent[1].Pn, sent[3].Pn, sent[4].Pn, sent[5].Pn, sent[6].Pn];
+        Forge(link, Ack([.. others, .. zero]));
+        Assert.Equal((sent[1].End, false), Acked(link, 0));
+        Forge(link, Ack([.. others, .. zero, .. two]));
         Assert.Equal((8000UL, true), Acked(link, 0));
+        Assert.Empty(Drain(link));
     }
 
     /// <summary>
-    /// A full set of ranges never stalls a stream: eleven packets of a stream acknowledged odd ones first - five ranges above
-    /// the prefix, one more than the four a stream keeps, so the last is let go - then the even ones; with nothing left in
-    /// flight every octet sent counts acknowledged, and ACKED tells all 12,000 with the FIN.
+    /// A full set of ranges never stalls a stream (M4 step 5a: made by losses, as a network makes it): eleven packets of a
+    /// stream, the forged server receiving the odd ones - five ranges above the prefix, one more than the four a stream
+    /// keeps, so the fifth (packet 9's) is let go; packets 0, 2, 4 and 6 declared lost (RFC 9002 6.1.1), packet 8 not (one
+    /// short of the threshold). Their octets go again - each piece bounded by the ranges known acknowledged, so packets 1,
+    /// 3 and 5's octets are not sent again - and one acknowledgment then names everything received: the prefix moves up to
+    /// packet 9's octets, which no range recorded, and stops there - but with nothing left in flight and nothing to send
+    /// again every octet sent was acknowledged, so the stream settles: ACKED tells all 12,000 with the FIN.
     /// </summary>
     [Fact]
+    [Requirement("RFC9000-13.3-6")]
     public void HealsAFullSetOfRangesOnceNothingIsInFlight()
     {
         Platform.RequireLinuxX64();
@@ -160,17 +203,15 @@ public sealed unsafe partial class QuicStreamEdgeTests
         Assert.Equal(0, link.Client.OpenStream());
         Assert.Equal(0, link.Client.Write(0, new byte[12_000], fin: true));
         List<(ulong Pn, ulong Offset, ulong End, bool Fin)> sent = Carried(link, link.Client.Send(link.Now), 0);
-        Assert.True(sent.Count >= 10, string.Join(";", sent));
-        foreach (int i in new[] { 1, 3, 5, 7, 9 })
-        {
-            Forge(link, Ack(sent[i].Pn));
-        }
-
+        Assert.True(sent.Count == 11 && sent[^1].Fin, string.Join(";", sent));
+        ulong[] odd = [.. new[] { 1, 3, 5, 7, 9 }.Select(i => sent[i].Pn)];
+        Forge(link, Ack(odd));
         Assert.Equal((0UL, false), Acked(link, 0));
-        Forge(link, Ack(sent[0].Pn));
-        Assert.Equal((sent[1].End, false), Acked(link, 0));
-        Forge(link, Ack([.. sent.Select(s => s.Pn)]));
+        List<(ulong Pn, ulong Offset, ulong End, bool Fin)> again = Carried(link, Drain(link), 0);
+        Assert.Equal(new[] { 0, 2, 4, 6 }.Select(i => (sent[i].Offset, sent[i].End)), Spans(again));
+        Forge(link, Ack([.. sent.Select(s => s.Pn), .. again.Select(a => a.Pn)]));
         Assert.Equal((12_000UL, true), Acked(link, 0));
+        Assert.Empty(Drain(link));
     }
 
     /// <summary>
@@ -619,9 +660,12 @@ public sealed unsafe partial class QuicStreamEdgeTests
 
     /// <summary>
     /// The FIN's packet acknowledged before its data's: the client's 4,000 octets with the FIN go in packets 0-3; the
-    /// forged server acknowledges 3 (the FIN and the last octets: nothing told - the count did not move), then 2 (joined
-    /// to 3 from below), then 0 (ACKED tells packet 0's octets, without EF_FIN: the FIN is acknowledged but not every
-    /// octet), then 1 (ACKED tells all 4,000 with EF_FIN).
+    /// forged server acknowledges 3 (the FIN and the last octets: nothing told - the count did not move; M4 step 5a: packet
+    /// 0, three numbers short, declared lost), then 2 (joined to 3 from below). Packet 0's octets go again; their
+    /// acknowledgment moves the prefix over them alone (ACKED tells packet 0's octets, without EF_FIN: the FIN is
+    /// acknowledged but not every octet) and declares packet 1 lost (the new packet is three past it); packet 1's octets go
+    /// again, and their acknowledgment completes the stream (ACKED tells all 4,000 with EF_FIN) - the FIN, acknowledged
+    /// already, never goes again.
     /// </summary>
     [Fact]
     public void AcknowledgesTheFinBeforeItsData()
@@ -637,10 +681,17 @@ public sealed unsafe partial class QuicStreamEdgeTests
         Assert.True(sent.Count == 4 && sent[3].Fin, string.Join(";", sent));
         Forge(link, Ack(sent[3].Pn));
         Assert.DoesNotContain(link.Client.Events, e => e.Kind == QuicApi.EventAcked);
-        Forge(link, Ack(sent[2].Pn));
-        Forge(link, Ack(sent[0].Pn));
+        Forge(link, Ack(sent[2].Pn, sent[3].Pn));
+        Assert.DoesNotContain(link.Client.Events, e => e.Kind == QuicApi.EventAcked);
+        List<(ulong Pn, ulong Offset, ulong End, bool Fin)> first = Carried(link, Drain(link), 0);
+        Assert.Equal([(sent[0].Offset, sent[0].End)], Spans(first));
+        Assert.DoesNotContain(first, f => f.Fin);
+        Forge(link, Ack([sent[2].Pn, sent[3].Pn, .. first.Select(f => f.Pn)]));
         Assert.Equal((sent[0].End, false), Acked(link, 0));
-        Forge(link, Ack(sent[1].Pn));
+        List<(ulong Pn, ulong Offset, ulong End, bool Fin)> second = Carried(link, Drain(link), 0);
+        Assert.Equal([(sent[1].Offset, sent[1].End)], Spans(second));
+        Assert.DoesNotContain(second, f => f.Fin);
+        Forge(link, Ack([sent[2].Pn, sent[3].Pn, .. first.Select(f => f.Pn), .. second.Select(f => f.Pn)]));
         Assert.Equal((4000UL, true), Acked(link, 0));
     }
 

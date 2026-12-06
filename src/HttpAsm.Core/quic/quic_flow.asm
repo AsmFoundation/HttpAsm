@@ -11,8 +11,9 @@
 ; robin: a frame for the stream at a list's head, then that stream to the list's end while it has
 ; more. A frame is written whole or not at all (its octets measured, or the cursor rolled back), and
 ; each gets a frame record (ha_quic_sframe) in a ring the packet's own record points into: what the
-; peer's acknowledgment of the packet releases (ha_quic_frames_acked) and, from step 5, what its loss
-; sends again. A full ring stops the packet's frames (its records leave as packets are acknowledged).
+; peer's acknowledgment of the packet releases (ha_quic_frames_acked) and (5a) what its loss - or a PTO
+; that reclaims it - owes again (ha_quic_frames_lost, by RFC 9000 13.3's rule for each kind). A full ring
+; stops the packet's frames (its records leave as packets are acknowledged or lost).
 ;
 ; Stream data is copied from the caller's buffers - the stream's segment ring, referenced since the
 ; write - into the packet, which the AEAD then seals in place (an out-of-place seal straight from the
@@ -23,9 +24,15 @@
 ;
 ; Acknowledgment (ha_quic_stream_acked): a STREAM frame's range joins the stream's acknowledged
 ; prefix or its small set of ranges above it; the stream's frames in flight are counted, and when none
-; is left every octet sent is acknowledged - so a full range set never stalls a stream, it only waits
-; to release. The caller's segments wholly below the prefix are released and ACKED told; the FIN and
-; every octet acknowledged end the sending part.
+; is left and nothing waits to be sent again every octet sent is acknowledged - so a full range set
+; never stalls a stream, it only waits to release. The caller's segments wholly below the prefix are
+; released and ACKED told; the FIN and every octet acknowledged end the sending part.
+;
+; (5a) Loss (ha_quic_stream_lost): a lost STREAM frame's octets not acknowledged since join the stream's
+; recovery window (conn.inc's .rec_next/.rec_end, msquic's way: two offsets, so one loss sends exactly
+; its range again and two far apart what lies between); a lost FIN not acknowledged is owed again. The
+; window goes before any new octet (RFC 9000 13.3-4), skipping what the prefix and the range set say
+; arrived meanwhile, and asks no flow control credit: only octets past .send_next are new (4.1).
 ;
 ; 0-RTT (a client's, RFC 9000 7.4.1, RFC 9001 4.6): the limits it sends under are the remembered
 ; parameters (ha_quic_early_limits) until the server's arrive; accepted, the server's new ones must
@@ -47,8 +54,10 @@ extern httpasm_quic_params_read
 extern ha_quic_ids_wants
 extern ha_quic_ids_out
 extern ha_quic_ids_acked
+extern ha_quic_ids_lost
+extern ha_quic_loss_forget
 
-HF_SHIFT_STREAM     equ 8                   ; (256 octets a stream: quic_stream.asm's check)
+HF_SHIFT_STREAM     equ HA_QUIC_STREAM_SHIFT ; (512 octets a stream since M4 step 5a: conn.inc, quic_stream.asm's check)
 HF_SFRAME_MASK      equ HA_QUIC_SFRAMES - 1
 
 ; The ring's records are 24 octets: an index i's record at sframes + i * 24.
@@ -62,8 +71,9 @@ section .text
 
 ; -----------------------------------------------------------------------------
 ; ha_quic_sendable - the stream into its urgency's send list when it has something it may send now:
-; octets below the peer's limit, or its FIN after its last octet. One with octets waiting at its
-; limit owes STREAM_DATA_BLOCKED instead (once per limit value) and stays out until MAX_STREAM_DATA.
+; (5a) octets to send again, octets below the peer's limit, or its FIN after its last octet. One with
+; octets waiting at its limit owes STREAM_DATA_BLOCKED instead (once per limit value) and stays out
+; until MAX_STREAM_DATA.
 ;   In: rbx the connection, r12 the stream. Clobbers rax, rcx, rdx.
 ; -----------------------------------------------------------------------------
 global ha_quic_sendable:function hidden (ha_quic_sendable.end - ha_quic_sendable)
@@ -72,6 +82,11 @@ ha_quic_sendable:
     mov     eax, [r12 + ha_quic_stream.state]
     test    eax, SS_SEND_DONE | SS_RESET_OUT | SS_LISTED_SEND
     jnz     .done
+    ; (5a) Octets to send again (its recovery window): they ask neither its limit nor the connection's
+    ; credit - they were counted when first sent.
+    mov     rcx, [r12 + ha_quic_stream.rec_next]
+    cmp     rcx, [r12 + ha_quic_stream.rec_end]
+    jb      .list
     mov     rcx, [r12 + ha_quic_stream.send_next]
     cmp     rcx, [r12 + ha_quic_stream.send_end]
     jb      .octets
@@ -161,6 +176,10 @@ ha_quic_flow_wants:
     dec     r8d
     shl     r8, HF_SHIFT_STREAM
     add     r8, [rbx + ha_quic_conn.streams]
+    ; (5a) Octets to send again ask no credit.
+    mov     r9, [r8 + ha_quic_stream.rec_next]
+    cmp     r9, [r8 + ha_quic_stream.rec_end]
+    jb      .yes
     mov     r9, [r8 + ha_quic_stream.send_next]
     cmp     r9, [r8 + ha_quic_stream.send_end]
     je      .yes                            ; (listed with no octet left: its FIN)
@@ -671,15 +690,35 @@ ha_quic_flow_out:
     inc     eax
     ret
 
-; .stream_frame: one STREAM frame for r12 (19.8): as many octets as its limit, the connection's
-; credit and the packet allow, from its next offset, with the FIN when they are its last; its Length
-; always present (two octets: a frame is at most 16,383 octets of data), its Offset when not 0.
+; .stream_frame: one STREAM frame for r12 (19.8): (5a) octets of its recovery window first - sent
+; again before anything new (RFC 9000 13.3-4), as many as the packet allows, asking no credit -; else as
+; many new octets as its limit, the connection's credit and the packet allow, from its next offset; the
+; FIN with them when they are its last; its Length always present (two octets: a frame is at most
+; 16,383 octets of data), its Offset when not 0.
 ; Out: eax 0 sent, more left; 1 nothing left to send (FIN sent, or reset); 2 the packet is full; 3
 ; waiting (its limit: STREAM_DATA_BLOCKED owed and the stream out of the list as 1; the connection's:
 ; DATA_BLOCKED owed). Clobbers the caller-saved registers, rbp, r15.
 .stream_frame:
     test    dword [r12 + ha_quic_stream.state], SS_RESET_OUT | SS_SEND_DONE
     jnz     .nothing_left
+    call    .window
+    jnc     .resend
+    ; A window that held only octets acknowledged meanwhile, emptied by that: with none of the stream's
+    ; frames left in flight either, every octet sent is acknowledged, though a full range set may have
+    ; kept some of those acknowledgments from the prefix - settled as an acknowledgment settles it
+    ; (ha_quic_stream_acked, an empty range at the prefix), then the stream judged again (it may be done).
+    test    eax, eax
+    jz      .new_octets
+    cmp     dword [r12 + ha_quic_stream.inflight], 0
+    jne     .new_octets
+    push    rdi
+    mov     rdx, [r12 + ha_quic_stream.send_acked]
+    xor     ecx, ecx
+    xor     r8d, r8d
+    call    ha_quic_stream_acked
+    pop     rdi
+    jmp     .stream_frame
+.new_octets:
     mov     rbp, [r12 + ha_quic_stream.send_end]
     mov     rax, [r12 + ha_quic_stream.send_limit]
     cmp     rbp, rax
@@ -844,6 +883,153 @@ ha_quic_flow_out:
     mov     eax, 2
     ret
 
+; .resend: (5a) a STREAM frame of the recovery window's next octets - rdx their offset, rax where they end
+; (.window's) - as many as the packet allows, with the FIN when they reach the last octet written and the
+; FIN is owed (written, not sent: a FIN lost with the stream's last octets goes with them again). No credit
+; is asked: these octets were counted when first sent. Recorded as any STREAM frame (its loss sends it
+; again in turn); the window's start moves past them. Out (as .stream_frame): 0 more left, 1 nothing
+; left, 2 the packet is full, 3 waiting.
+.resend:
+    mov     r15, rdx                        ; the octets' offset
+    mov     rbp, rax
+    sub     rbp, rdx                        ; their count (at least one: .window's)
+    call    .ring
+    jc      .full
+    ; The header's octets: type, ID, Offset (when not 0), Length (2).
+    mov     r8, [r12 + ha_quic_stream.id]
+    mov     rax, r8
+    call    .size
+    mov     r9d, eax
+    test    r15, r15
+    jz      .resend_sized
+    mov     rax, r15
+    call    .size
+    add     r9d, eax
+.resend_sized:
+    add     r9d, 1 + 2
+    mov     rax, r13
+    sub     rax, rdi
+    sub     rax, r9
+    jle     .full                           ; not one octet fits after the header
+    cmp     rbp, rax
+    jbe     .resend_fits
+    mov     rbp, rax
+.resend_fits:
+    cmp     rbp, 16383
+    jbe     .resend_length
+    mov     ebp, 16383
+.resend_length:
+    xor     r10d, r10d
+    mov     eax, [r12 + ha_quic_stream.state]
+    and     eax, SS_FIN_OUT | SS_FIN_SENT
+    cmp     eax, SS_FIN_OUT
+    jne     .resend_write
+    lea     rax, [r15 + rbp]
+    cmp     rax, [r12 + ha_quic_stream.send_end]
+    jne     .resend_write
+    mov     r10d, 1
+.resend_write:
+    mov     eax, HTTPASM_QUIC_FRAME_STREAM | 0x02   ; LEN always
+    test    r15, r15
+    jz      .resend_typed
+    or      eax, 0x04                       ; OFF
+.resend_typed:
+    or      eax, r10d                       ; FIN
+    mov     [rdi], al
+    inc     rdi
+    mov     rax, r8
+    push    r10
+    call    ha_quic_varint_put              ; (measured above: it fits)
+    test    r15, r15
+    jz      .resend_offset
+    mov     rax, r15
+    call    ha_quic_varint_put
+.resend_offset:
+    pop     r10
+    mov     eax, ebp
+    or      eax, 0x4000
+    xchg    al, ah
+    mov     [rdi], ax
+    add     rdi, 2
+    push    r10
+    mov     rdx, r15
+    call    .copy_at
+    pop     r10
+    mov     rsi, [r12 + ha_quic_stream.id]
+    mov     rdx, r15
+    mov     ecx, ebp
+    mov     r8d, SK_STREAM
+    mov     r9d, r10d                       ; (SKF_FIN is 1)
+    push    r10
+    call    ha_quic_sframe_add
+    pop     r10
+    inc     qword [rsp + 8 + 8]
+    lea     rax, [r15 + rbp]
+    mov     [r12 + ha_quic_stream.rec_next], rax
+    inc     dword [r12 + ha_quic_stream.inflight]
+    test    r10d, r10d
+    jz      .resent
+    or      dword [r12 + ha_quic_stream.state], SS_FIN_SENT
+.resent:
+    ; More of the window, or what .more finds (new octets, a FIN, a limit reached).
+    mov     rax, [r12 + ha_quic_stream.rec_next]
+    cmp     rax, [r12 + ha_quic_stream.rec_end]
+    jae     .more
+    xor     eax, eax
+    ret
+
+; .window: (5a) the recovery window's next octets not acknowledged: rdx their offset - the window's
+; start moved past the prefix and past any acknowledged range above it that holds it - and rax their end:
+; the window's, or where the next acknowledged range above them starts; .rec_next moved to rdx; CF clear.
+; CF set when the window has nothing left to send: eax 1 when it held something on entry (all of it
+; acknowledged meanwhile: the window is emptied, .rec_next at .rec_end), 0 when it was empty already.
+; Clobbers rcx, rsi.
+.window:
+    mov     rdx, [r12 + ha_quic_stream.rec_next]
+    mov     rax, [r12 + ha_quic_stream.rec_end]
+    cmp     rdx, rax
+    jae     .window_none
+    cmp     rdx, [r12 + ha_quic_stream.send_acked]
+    jae     .window_pairs
+    mov     rdx, [r12 + ha_quic_stream.send_acked]
+.window_pairs:
+    ; The acknowledged pairs above the prefix, ascending and none touching another: one that holds rdx
+    ; moves it to the pair's end; the first that starts past it bounds the octets.
+    lea     rsi, [r12 + ha_quic_stream.acks]
+    mov     ecx, [r12 + ha_quic_stream.ack_count]
+.window_pair:
+    test    ecx, ecx
+    jz      .window_bounded
+    cmp     rdx, [rsi]
+    jb      .window_after
+    cmp     rdx, [rsi + 8]
+    jae     .window_next
+    mov     rdx, [rsi + 8]
+.window_next:
+    add     rsi, 16
+    dec     ecx
+    jmp     .window_pair
+.window_after:
+    cmp     rax, [rsi]
+    jbe     .window_bounded
+    mov     rax, [rsi]
+.window_bounded:
+    cmp     rdx, [r12 + ha_quic_stream.rec_end]
+    jae     .window_emptied
+    mov     [r12 + ha_quic_stream.rec_next], rdx
+    clc
+    ret
+.window_emptied:
+    mov     rax, [r12 + ha_quic_stream.rec_end]
+    mov     [r12 + ha_quic_stream.rec_next], rax
+    mov     eax, 1
+    stc
+    ret
+.window_none:
+    xor     eax, eax
+    stc
+    ret
+
 ; .size: eax = rax's varint octets (1, 2, 4, 8). Clobbers nothing else.
 .size:
     cmp     rax, 63
@@ -864,13 +1050,16 @@ ha_quic_flow_out:
     mov     eax, 1
     ret
 
-; .copy: rbp octets of r12's segments from its .send_next to rdi, rdi past them. Clobbers rax, rcx,
-; rdx, rsi, r8-r11.
+; .copy: rbp octets of r12's segments from its .send_next to rdi, rdi past them; (5a) .copy_at from the
+; stream offset rdx instead (the recovery window's octets: below .send_next, at or above the prefix, so
+; still in the kept segments). Clobbers rax, rcx, rdx, rsi, r8-r11.
 .copy:
+    mov     rdx, [r12 + ha_quic_stream.send_next]
+.copy_at:
     mov     r8, rbp                         ; left to copy
     test    r8, r8
     jz      .copied
-    mov     r9, [r12 + ha_quic_stream.send_next]
+    mov     r9, rdx
     sub     r9, [r12 + ha_quic_stream.send_base]    ; the offset into the kept segments
     mov     r10d, [r12 + ha_quic_stream.seg_head]
     mov     r11d, [rbx + ha_quic_conn.segment_slots]
@@ -929,8 +1118,8 @@ ha_quic_sframes_release:
 ; ha_quic_frames_acked - a released Application packet's frames (its record's QR_FRAMES): a STREAM
 ; frame's range acknowledged on its stream (if the stream still is); our RESET_STREAM acknowledged
 ; ends the stream's sending part (3.1: "Reset Recvd"); (4c) our RETIRE_CONNECTION_ID acknowledged
-; lets the peer's ID be forgotten. The rest acknowledged asks nothing until step 5 (a lost one is
-; sent again; an acknowledged one need not be).
+; lets the peer's ID be forgotten. The rest acknowledged asks nothing: an acknowledged frame need not
+; be sent again, and (5a) a lost one is owed again by ha_quic_frames_lost.
 ;   In: rbx the connection, r8 the packet's record. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 global ha_quic_frames_acked:function hidden (ha_quic_frames_acked.end - ha_quic_frames_acked)
@@ -1136,9 +1325,13 @@ ha_quic_stream_acked:
     inc     edx
     jmp     .move_down
 .settled:
-    ; Nothing in flight: every octet sent was acknowledged (losses come with step 5).
+    ; Nothing in flight and nothing waiting to be sent again: every octet sent was acknowledged (a frame
+    ; declared lost left the count, its octets in the recovery window until sent again - 5a).
     cmp     dword [r12 + ha_quic_stream.inflight], 0
     jne     .release
+    mov     rax, [r12 + ha_quic_stream.rec_next]
+    cmp     rax, [r12 + ha_quic_stream.rec_end]
+    jb      .release
     mov     rax, [r12 + ha_quic_stream.send_next]
     mov     [r12 + ha_quic_stream.send_acked], rax
     mov     dword [r12 + ha_quic_stream.ack_count], 0
@@ -1187,6 +1380,246 @@ ha_quic_stream_acked:
     or      dword [r12 + ha_quic_stream.state], SS_SEND_DONE
 .done:
     pop     r8
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_quic_frames_lost - (5a) a lost or PTO-reclaimed Application packet's frames (its record's QR_FRAMES),
+; by the mode quic_loss.asm gives: FL_COUNT - the packet left flight (declared lost), so its STREAM frames
+; leave their streams' in-flight counts; FL_QUEUE - what it carried is owed again (a loss the packet was
+; not reclaimed before, or a PTO's reclaim, which leaves the packet in flight and the counts as they are).
+; Each frame owed again by RFC 9000 13.3's rule for its kind - never the frame as it was, always what it
+; should say now:
+;   STREAM - its octets not acknowledged into the stream's recovery window, its FIN owed again
+;     (ha_quic_stream_lost);
+;   RESET_STREAM - owed again while the reset is not acknowledged (13.3-3.4: its content never changes:
+;     the error and the final size are the stream's, fixed by the reset);
+;   STOP_SENDING - owed again while the stream is stopped and its receiving part has not ended: no final
+;     size yet (the peer has neither finished nor reset it - 3.5) and no RESET_STREAM came;
+;   MAX_STREAM_DATA, MAX_DATA, MAX_STREAMS - owed again when the lost value is still the latest sent
+;     (13.3-3.7, 3.10: a later frame carries a newer one), not once the stream's size is known or it was
+;     stopped or reset (13.3-3.8); the frame sent is the value as it stands then;
+;   STREAM_DATA_BLOCKED, DATA_BLOCKED, STREAMS_BLOCKED - owed again only while still blocked at the lost
+;     frame's limit (13.3-3.13: "only while the sender is blocked");
+;   NEW_CONNECTION_ID, RETIRE_CONNECTION_ID - quic_cid.asm's ha_quic_ids_lost;
+;   DATAGRAM - nothing (RFC 9221 5.2: never sent again).
+; A frame of a stream that ended is moot (its ID no longer found).
+;   In: rbx the connection, r8 the packet's record, r9d the mode (FL_COUNT, FL_QUEUE or both). Clobbers
+;   the caller-saved registers.
+; -----------------------------------------------------------------------------
+global ha_quic_frames_lost:function hidden (ha_quic_frames_lost.end - ha_quic_frames_lost)
+align 16
+ha_quic_frames_lost:
+    test    word [r8 + ha_quic_record.flags], QR_FRAMES
+    jz      .none
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 8
+    mov     [rsp], r9d                      ; the mode
+    mov     r13d, [r8 + ha_quic_record.frames]
+    mov     r14d, [r8 + ha_quic_record.frame_count]
+.frame:
+    test    r14d, r14d
+    jz      .done
+    SFRAME  r15, r13
+    movzx   eax, byte [r15 + ha_quic_sframe.kind]
+    cmp     eax, SK_STREAM
+    je      .stream_kind
+    test    dword [rsp], FL_QUEUE
+    jz      .next                           ; nothing owed again: only STREAM frames' counts move
+    cmp     eax, SK_MAX_DATA
+    je      .max_data
+    cmp     eax, SK_MAX_STREAMS
+    je      .max_streams
+    cmp     eax, SK_DATA_BLOCKED
+    je      .data_blocked
+    cmp     eax, SK_STREAMS_BLOCKED
+    je      .streams_blocked
+    cmp     eax, SK_NEW_ID
+    je      .ids
+    cmp     eax, SK_RETIRE_ID
+    je      .ids
+    cmp     eax, SK_DATAGRAM
+    je      .next
+    ; The other stream kinds: RESET_STREAM, STOP_SENDING, MAX_STREAM_DATA, STREAM_DATA_BLOCKED.
+    mov     rsi, [r15 + ha_quic_sframe.id]
+    call    ha_quic_stream_find
+    test    rax, rax
+    jz      .next                           ; the stream ended: the frame is moot
+    mov     r12, rax
+    movzx   eax, byte [r15 + ha_quic_sframe.kind]
+    cmp     eax, SK_RESET
+    je      .reset
+    cmp     eax, SK_STOP
+    je      .stop
+    cmp     eax, SK_MAX_STREAM_DATA
+    je      .max_stream_data
+    ; STREAM_DATA_BLOCKED: while the stream still waits at that limit (not raised, not reset).
+    test    dword [r12 + ha_quic_stream.state], SS_RESET_OUT
+    jnz     .next
+    mov     rax, [r15 + ha_quic_sframe.value]
+    cmp     rax, [r12 + ha_quic_stream.send_limit]
+    jne     .next                           ; raised since: not blocked at it
+    cmp     [r12 + ha_quic_stream.send_next], rax
+    jb      .next
+    mov     al, SO_BLOCKED
+    call    ha_quic_owe
+    jmp     .next
+.stream_kind:
+    mov     rsi, [r15 + ha_quic_sframe.id]
+    call    ha_quic_stream_find
+    test    rax, rax
+    jz      .next                           ; the stream ended: nothing in flight to count, nothing owed
+    mov     r12, rax
+    mov     rdx, [r15 + ha_quic_sframe.value]
+    mov     ecx, [r15 + ha_quic_sframe.length]
+    movzx   r8d, byte [r15 + ha_quic_sframe.flags]
+    mov     r9d, [rsp]
+    call    ha_quic_stream_lost
+    jmp     .next
+.reset:
+    mov     eax, [r12 + ha_quic_stream.state]
+    test    eax, SS_RESET_OUT
+    jz      .next
+    test    eax, SS_SEND_DONE
+    jnz     .next                           ; acknowledged in another packet
+    mov     al, SO_RESET
+    call    ha_quic_owe
+    jmp     .next
+.stop:
+    mov     eax, [r12 + ha_quic_stream.state]
+    test    eax, SS_STOPPED
+    jz      .next
+    test    eax, SS_RECV_DONE | SS_RESET_IN | SS_FINAL
+    jnz     .next                           ; the peer's sending is over: nothing to stop
+    mov     al, SO_STOP
+    call    ha_quic_owe
+    jmp     .next
+.max_stream_data:
+    ; (The writer judges this again - flow_out's .max_stream_data drops an owed MAX_STREAM_DATA its stream's
+    ; state made moot - so mutation testing's FL21, owing it regardless, sends nothing more: kept here so a
+    ; moot frame is not owed at all.)
+    test    dword [r12 + ha_quic_stream.state], SS_FINAL | SS_STOPPED | SS_RESET_IN
+    jnz     .next                           ; moot (13.3-3.8)
+    mov     rax, [r15 + ha_quic_sframe.value]
+    cmp     rax, [r12 + ha_quic_stream.recv_limit]
+    jne     .next                           ; a newer one went since
+    mov     al, SO_MAX_DATA
+    call    ha_quic_owe
+    jmp     .next
+.max_data:
+    mov     rax, [r15 + ha_quic_sframe.value]
+    cmp     rax, [rbx + ha_quic_conn.recv_limit]
+    jne     .next
+    or      dword [rbx + ha_quic_conn.conn_owed], CO_MAX_DATA
+    jmp     .next
+.max_streams:
+    mov     rcx, [r15 + ha_quic_sframe.id]          ; the kind: 0 bidi, 1 uni
+    mov     rax, [r15 + ha_quic_sframe.value]
+    cmp     rax, [rbx + ha_quic_conn.peer_limit + rcx * 8]
+    jne     .next
+    mov     eax, CO_MAX_STREAMS_BIDI
+    shl     eax, cl                         ; (CO_MAX_STREAMS_UNI is the next bit)
+    or      [rbx + ha_quic_conn.conn_owed], eax
+    jmp     .next
+.data_blocked:
+    mov     rax, [r15 + ha_quic_sframe.value]
+    cmp     rax, [rbx + ha_quic_conn.send_limit]
+    jne     .next                           ; raised since
+    cmp     [rbx + ha_quic_conn.send_total], rax
+    jb      .next
+    or      dword [rbx + ha_quic_conn.conn_owed], CO_DATA_BLOCKED
+    jmp     .next
+.streams_blocked:
+    mov     rcx, [r15 + ha_quic_sframe.id]
+    mov     rax, [r15 + ha_quic_sframe.value]
+    cmp     rax, [rbx + ha_quic_conn.local_limit + rcx * 8]
+    jne     .next                           ; raised since
+    cmp     [rbx + ha_quic_conn.local_opened + rcx * 8], rax
+    jb      .next
+    mov     eax, CO_BLOCKED_BIDI
+    shl     eax, cl                         ; (CO_BLOCKED_UNI is the next bit)
+    or      [rbx + ha_quic_conn.conn_owed], eax
+    jmp     .next
+.ids:
+    mov     rsi, [r15 + ha_quic_sframe.id]
+    mov     r8d, eax
+    call    ha_quic_ids_lost
+.next:
+    inc     r13d
+    and     r13d, HF_SFRAME_MASK
+    dec     r14d
+    jmp     .frame
+.done:
+    add     rsp, 8
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+.none:
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_quic_stream_lost - (5a) a STREAM frame of the stream, by the mode (ha_quic_frames_lost's): FL_COUNT -
+; its packet left flight, so the frame leaves the stream's in-flight count (which then counts exactly the
+; frames in packets neither acknowledged nor lost: settling, in ha_quic_stream_acked and .stream_frame,
+; leans on that - a PTO's reclaim must not count a frame off, or a stream would settle while the reclaimed
+; packet's own frames, and others, were still unacknowledged); FL_QUEUE - unless the sending part is reset
+; or finished, its FIN, not acknowledged, owed again, its octets not acknowledged since into the recovery
+; window (widened to take them), and the stream back in its send list.
+;   In: rbx the connection, r12 the stream, rdx the frame's offset, ecx its octets, r8d SKF_FIN, r9d the
+;   mode. Clobbers rax, rcx, rdx.
+; -----------------------------------------------------------------------------
+global ha_quic_stream_lost:function hidden (ha_quic_stream_lost.end - ha_quic_stream_lost)
+align 16
+ha_quic_stream_lost:
+    test    r9d, FL_COUNT
+    jz      .counted
+    cmp     dword [r12 + ha_quic_stream.inflight], 0
+    je      .counted
+    dec     dword [r12 + ha_quic_stream.inflight]
+.counted:
+    test    r9d, FL_QUEUE
+    jz      .done
+    test    dword [r12 + ha_quic_stream.state], SS_RESET_OUT | SS_SEND_DONE
+    jnz     .done
+    test    r8d, r8d
+    jz      .octets
+    test    dword [r12 + ha_quic_stream.state], SS_FIN_ACKED
+    jnz     .octets
+    and     dword [r12 + ha_quic_stream.state], ~SS_FIN_SENT
+.octets:
+    lea     rax, [rdx + rcx]                ; the range's end
+    ; (Mutation testing's FL31 - the start not moved up to the prefix - and FL32 - a range all below it
+    ; taken into the window anyway - send nothing more: .window moves the window's start past the prefix
+    ; before any octet goes, and a window of acknowledged octets alone is emptied at the stream's next turn,
+    ; settling it as an acknowledgment would. Kept so the window holds what is owed alone.)
+    cmp     rdx, [r12 + ha_quic_stream.send_acked]
+    jae     .start
+    mov     rdx, [r12 + ha_quic_stream.send_acked]
+.start:
+    cmp     rdx, rax
+    jae     .listed                         ; nothing of it unacknowledged (or a FIN alone)
+    mov     rcx, [r12 + ha_quic_stream.rec_next]
+    cmp     rcx, [r12 + ha_quic_stream.rec_end]
+    jb      .widen
+    mov     [r12 + ha_quic_stream.rec_next], rdx
+    mov     [r12 + ha_quic_stream.rec_end], rax
+    jmp     .listed
+.widen:
+    cmp     rdx, rcx
+    jae     .widen_end
+    mov     [r12 + ha_quic_stream.rec_next], rdx
+.widen_end:
+    cmp     rax, [r12 + ha_quic_stream.rec_end]
+    jbe     .listed
+    mov     [r12 + ha_quic_stream.rec_end], rax
+.listed:
+    jmp     ha_quic_sendable                ; (back in its send list for the window or the FIN)
+.done:
     ret
 .end:
 
@@ -1364,8 +1797,9 @@ ha_quic_early_check:
 ; ha_quic_early_rejected - a client whose 0-RTT the server refused (RFC 9001 4.6.2): every stream
 ; reset - the table, the pool, the lists, the counters and the DATAGRAM queue as at the start, the
 ; caller's buffers released with them (CONNECTED's EF_REJECTED tells it) -, the 0-RTT packets'
-; records discarded (RFC 9002 6.4) with their frames, and the Application packet numbers sent so far
-; marked 0-RTT (.early_end: an acknowledgment of one is a PROTOCOL_VIOLATION, RFC 9001 4.6.2-2#2);
+; records discarded (RFC 9002 6.4: 5a's ha_quic_loss_forget takes them out of the bytes in flight and
+; the Application space's recovery state) with their frames, and the Application packet numbers sent so
+; far marked 0-RTT (.early_end: an acknowledgment of one is a PROTOCOL_VIOLATION, RFC 9001 4.6.2-2#2);
 ; then the server's limits.
 ;   In: rbx the connection (.peer read). Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
@@ -1373,6 +1807,8 @@ global ha_quic_early_rejected:function hidden (ha_quic_early_rejected.end - ha_q
 align 16
 ha_quic_early_rejected:
     sub     rsp, 8
+    mov     esi, QS_APPLICATION
+    call    ha_quic_loss_forget             ; (5a; it empties the ring too: the zeroing below repeats it)
     lea     rcx, [rbx + ha_quic_conn.spaces + QS_APPLICATION * ha_quic_space_size]
     mov     rax, [rcx + ha_quic_space.next_pn]
     mov     [rbx + ha_quic_conn.early_end], rax

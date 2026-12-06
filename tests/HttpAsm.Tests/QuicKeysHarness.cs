@@ -5,7 +5,7 @@ namespace HttpAsm.Tests;
 /// <summary>
 /// White-box reads of a connection's key update and idle timer state (M4 step 4d; include/quic/conn.inc's tail, from
 /// .rx_first_pn on): what the tests of RFC 9001 6 and RFC 9000 10.1 check beside what goes on the wire. The offsets follow
-/// conn.inc's layout, which the connection's size pins (QuicConnTests checks HTTPASM_QUIC_CONNECTION_SIZE, 8,352): a field
+/// conn.inc's layout, which the connection's size pins (QuicConnTests checks HTTPASM_QUIC_CONNECTION_SIZE, 8,488): a field
 /// added before them moves the size, and the tests that read them fail loudly rather than read the wrong octets.
 /// </summary>
 internal static unsafe class QuicKeys

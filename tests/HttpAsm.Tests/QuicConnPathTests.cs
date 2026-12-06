@@ -213,14 +213,21 @@ public sealed unsafe class QuicConnPathTests
     /// arrives before its packet was sent by the caller's clock (a clock that went back: a sample of 0, never a wrapped
     /// one); after the handshake a sample under min_rtt (min_rtt falls) whose delay passes the sample itself (not
     /// subtracted) - in one case a delay field of 2^61 + 1, held to 2^40 before its shift (unheld it would wrap to 8
-    /// microseconds and be subtracted); and an acknowledgment of a packet that was not ack-eliciting (no sample, 5.1).
+    /// microseconds and be subtracted); and an acknowledgment of a packet that was not ack-eliciting (no sample, 5.1-7).
+    /// (M4 step 5a) And "uncapped": the second sample 129 ms with an ACK Delay of 28 ms - past the 25 ms any peer's
+    /// max_ack_delay defaults to - subtracted whole, since before the handshake is confirmed the peer's max_ack_delay
+    /// is ignored (5.3-3, 5.3-7.2: capped it would be 25 ms, or nothing at all from the parameters not read yet); the
+    /// model never caps, min_rtt only ever falls (5.2-6#2: never refreshed upward).
     /// </summary>
-    /// <param name="order">"in order" (0 then 1), "reversed" (1 then 0), or "clock back" (0 acknowledged before t0).</param>
+    /// <param name="order">"in order" (0 then 1), "reversed" (1 then 0), "clock back" (0 acknowledged before t0), or
+    /// "uncapped" (0 then 1, 1's delay past max_ack_delay).</param>
     [Theory]
     [InlineData("in order")]
     [InlineData("reversed")]
     [InlineData("clock back")]
-    [Requirement("RFC9002-5.3-7.4", "RFC9002-5.2-2#1", "RFC9002-5.2-2#2")]
+    [InlineData("uncapped")]
+    [Requirement("RFC9002-5.3-7.4", "RFC9002-5.2-2#1", "RFC9002-5.2-2#2", "RFC9002-5.1-7", "RFC9002-5.2-6#2",
+        "RFC9002-5.3-3", "RFC9002-5.3-7.2")]
     public void TakesRttSamplesFromForgedAcknowledgments(string order)
     {
         Platform.RequireLinuxX64();
@@ -238,6 +245,11 @@ public sealed unsafe class QuicConnPathTests
         {
             endpoint.Receive(Initial(0, [0x02, 0x00, 0x00, 0x00, 0x00]), t0 + 100_000);
             endpoint.Receive(Initial(1, [0x02, 0x01, 0x4E, 0xA6, 0x00, 0x00]), t0 + 120_000);    // delay 3,750 x 8 us
+        }
+        else if (order == "uncapped")
+        {
+            endpoint.Receive(Initial(0, [0x02, 0x00, 0x00, 0x00, 0x00]), t0 + 100_000);
+            endpoint.Receive(Initial(1, [0x02, 0x01, 0x4D, 0xAC, 0x00, 0x00]), t0 + 129_000);    // delay 3,500 x 8 us
         }
         else if (order == "clock back")
         {
@@ -281,6 +293,11 @@ public sealed unsafe class QuicConnPathTests
             case "in order":
                 model.Sample(100_000, 0);
                 model.Sample(120_000, 3750);
+                model.Sample(5000, 10_000);
+                break;
+            case "uncapped":
+                model.Sample(100_000, 0);
+                model.Sample(129_000, 3500);                    // 28 ms off whole: not capped before confirmation
                 model.Sample(5000, 10_000);
                 break;
             case "reversed":
@@ -943,7 +960,7 @@ public sealed unsafe class QuicConnPathTests
     /// CONNECTION_CLOSEs are not acted on). The client's Handshake ACK acknowledges the 32 ranges, and neither 50 nor 40.
     /// </summary>
     [Fact]
-    [Requirement("RFC9000-13.2.3-6", "RFC9000-12.3-11#1")]
+    [Requirement("RFC9000-13.2.3-6", "RFC9000-12.3-11#1", "RFC9000-13.2.3-5")]
     public void KeepsAFloorUnderFullRanges()
     {
         Platform.RequireLinuxX64();
@@ -978,9 +995,12 @@ public sealed unsafe class QuicConnPathTests
     }
 
     /// <summary>
-    /// The sent records' ring (ha_quic_sent; 16 for Initial packets until recovery sizes it in step 5): a client that
-    /// answers 17 forged Initial PINGs, each with an ACK in an Initial of its own (13.2.1: an Initial at once), sends past
-    /// the ring - its oldest records go - and every answer still goes out, each acknowledging its PING.
+    /// The sent records' ring (ha_quic_sent; 16 for Initial packets): a client that answers 17 forged Initial PINGs, each
+    /// with an ACK in an Initial of its own (13.2.1: an Initial at once), sends past the ring - its oldest records go - and
+    /// every answer still goes out first in its call, each acknowledging its PING. (M4 step 5a) A record pushed out before
+    /// anything released it is taken for lost - one no ring holds could never be acknowledged or declared lost later - so
+    /// once the ring is full the ClientHello's packets, the oldest, go first and their CRYPTO octets are sent again from
+    /// offset 0, after the answers that pushed them out (the forged server never acknowledged them).
     /// </summary>
     [Fact]
     [Requirement("RFC9000-13.2.1-2")]
@@ -993,15 +1013,27 @@ public sealed unsafe class QuicConnPathTests
         using var forged = new Forged(world, client, t);
         QuicEndpoint endpoint = forged.Endpoint;
         byte[] clientInitial = QuicWire.InitialSecrets(QuicApi.V1, forged.Odcid).Client;
+        List<ulong> resent = [];
         for (ulong pn = 0; pn < 17; pn++)
         {
             endpoint.Receive(forged.Initial(pn, [0x01, .. new byte[20]]), t + pn);
-            byte[] answer = Assert.Single(endpoint.Send(t + pn));
-            (byte[] packet, QuicModel.Header h) = Packets(answer, ForgedServer.Id.Length)[0];
+            List<byte[]> sent = endpoint.Send(t + pn);
+            Assert.NotEmpty(sent);
+            (byte[] packet, QuicModel.Header h) = Packets(sent[0], ForgedServer.Id.Length)[0];
             Assert.Equal(0, h.Type);
             QuicModel.Frame ack = Frames(packet, h, 0, QuicProtectTests.Aes128, clientInitial).Frames.First(f => f.Type == 0x02);
             Assert.Equal(pn, ack.V1);
+            foreach (byte[] d in sent.Skip(1))
+            {
+                (byte[] more, QuicModel.Header mh) = Packets(d, ForgedServer.Id.Length)[0];
+                Assert.Equal(0, mh.Type);
+                resent.AddRange(Frames(more, mh, 0, QuicProtectTests.Aes128, clientInitial).Frames.Where(f => f.Type == 0x06)
+                    .Select(f => f.V1));
+            }
         }
+
+        Assert.NotEmpty(resent);
+        Assert.Equal(0UL, resent[0]);
     }
 
     /// <summary>

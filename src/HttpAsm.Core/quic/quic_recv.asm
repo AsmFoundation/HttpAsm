@@ -64,6 +64,8 @@ extern ha_quic_ack_in
 extern ha_quic_seen
 extern ha_quic_received
 extern ha_quic_discard
+extern ha_quic_loss_forget
+extern ha_quic_loss_timer
 extern ha_quic_fail
 extern ha_quic_drain
 extern ha_quic_event
@@ -129,7 +131,30 @@ httpasm_quic_receive:
     mov     rdx, rcx
     mov     rcx, [rsp + 8 + 8]              ; events (the seventh)
     mov     r8, [rsp + 8 + 16]              ; capacity (the eighth)
+    ; (5a) A server its amplification limit may hold from arming its PTO (RFC 9002 6.2.2.1-1): its active
+    ; path not validated as the datagram comes - judged before it, since the datagram may validate the
+    ; path (a Handshake packet does: RFC 9000 8.1) and so lift the limit it came under.
+    xor     eax, eax
+    test    dword [rbx + ha_quic_conn.flags], QF_SERVER
+    jz      .unheld
+    QPATH   r11
+    test    dword [r11 + ha_quic_pth.flags], PF_VALIDATED
+    setz    al
+.unheld:
+    sub     rsp, 16                         ; (16-aligned for the call, as before)
+    mov     [rsp], rax
     call    ha_quic_datagram
+    mov     rax, [rsp]
+    add     rsp, 16
+    ; (5a) Such a server may send again now that the client's datagram counted or validated its address
+    ; (A.6's OnDatagramReceived): its timer armed anew - a time already past is the caller's next
+    ; deadline, due at once. Closing, no timer is the loss detector's.
+    test    eax, eax
+    jz      .reported
+    cmp     dword [rbx + ha_quic_conn.state], QC_CLOSING
+    jae     .reported
+    call    ha_quic_loss_timer
+.reported:
     call    ha_quic_report                  ; (4b) what waits to be told, into the slots left
     mov     rax, [rbx + ha_quic_conn.event_count]
 .done:
@@ -1117,7 +1142,9 @@ ha_quic_frames:
 ; the original version) - else discarded silently. Taken: its Source ID becomes our Destination
 ; (17.2.5.1-2#3) and the Retry ID 7.3 checks, its token what our Initials carry, the Initial keys
 ; made again from that ID (RFC 9001 5.2), and our Initial stream sent again from its start - the
-; same ClientHello (17.2.5.3-2#1) - with packet numbers going on (17.2.5.3-4#1).
+; same ClientHello (17.2.5.3-2#1) - with packet numbers going on (17.2.5.3-4#1); (5a) recovery starts
+; over in the Initial space (RFC 9002 6.3: the packets the Retry answered will never be acknowledged,
+; and their timers go).
 ;   In: rbx the connection, rdi the packet (the datagram's rest), rsi its header view. Clobbers the
 ;   caller-saved registers.
 ; -----------------------------------------------------------------------------
@@ -1180,6 +1207,8 @@ ha_quic_retry_in:
     QKEY    r9, KS_INITIAL_TX
     call    ha_quic_initial_keys
     mov     qword [rbx + ha_quic_conn.crypto + QS_INITIAL * ha_quic_crypto_size + ha_quic_crypto.send_next], 0
+    mov     esi, QS_INITIAL
+    call    ha_quic_loss_forget
 .discarded:
     add     rsp, 8
     pop     r13
@@ -1286,7 +1315,8 @@ ha_quic_vn_in:
 ; ha_quic_restart - a client's new first flight after a Version Negotiation (RFC9368-2.1-3#3):
 ; a new Destination ID drawn (8 octets, unpredictable: 7.2-3), Initial keys from it under the new
 ; version, our parameters encoded naming it, TLS started again (its first hello forgotten) and its
-; new ClientHello in a fresh Initial stream.
+; new ClientHello in a fresh Initial stream; (5a) recovery started over in the Initial space (RFC 9002
+; 6.3: the first flight's packets will never be acknowledged).
 ;   In: rbx the connection (.version the new version). Out: eax 0 or -error. Clobbers the
 ;   caller-saved registers.
 ; -----------------------------------------------------------------------------
@@ -1319,6 +1349,8 @@ ha_quic_restart:
     mov     qword [rax + ha_quic_crypto.send_length], 0
     mov     qword [rax + ha_quic_crypto.send_next], 0
     mov     qword [rbx + ha_quic_conn.keys_tx + HTTPASM_QUIC_EARLY * 8], 0
+    mov     esi, QS_INITIAL
+    call    ha_quic_loss_forget             ; (its CRYPTO window too: the new stream starts at 0)
     mov     rax, [rbx + ha_quic_conn.config]
     lea     rdi, [rbx + ha_quic_conn.tls]
     mov     rsi, [rax + httpasm_quic_config.tls_client]

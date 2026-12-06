@@ -528,7 +528,9 @@ public sealed unsafe partial class QuicStreamEdgeTests
     /// <summary>
     /// The acknowledged prefix moves at once when a range at it comes while the set above it is full: twelve packets of
     /// stream 0, the forged server acknowledging 2, 4, 6 and 8 (four ranges above the prefix, separated by gaps: the set
-    /// is full), then 0 - the prefix moves over packet 0's octets (ACKED tells them) without a place in the set.
+    /// is full - and, M4 step 5a, packets 0, 1, 3 and 5 declared lost on the way, three numbers or more short of the
+    /// largest: RFC 9002 6.1.1), then the first packet that carries their octets again, offset 0 on - the prefix moves
+    /// over its octets (ACKED tells them) without a place in the set.
     /// </summary>
     [Fact]
     public void MovesThePrefixWhileItsRangesAreFull()
@@ -548,8 +550,10 @@ public sealed unsafe partial class QuicStreamEdgeTests
         }
 
         Assert.Equal((0UL, false), Acked(link, 0));
-        Forge(link, Ack(sent[0].Pn));
-        Assert.Equal((sent[0].End, false), Acked(link, 0));
+        List<(ulong Pn, ulong Offset, ulong End, bool Fin)> again = Carried(link, link.Client.Send(link.Now), 0);
+        Assert.Equal(0UL, again[0].Offset);
+        Forge(link, Ack(again[0].Pn));
+        Assert.Equal((again[0].End, false), Acked(link, 0));
     }
 
     /// <summary>

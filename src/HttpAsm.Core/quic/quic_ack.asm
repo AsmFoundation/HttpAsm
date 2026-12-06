@@ -2,9 +2,10 @@
 ; quic/quic_ack.asm - the QUIC connection's acknowledgments (M4 step 4a-2; RFC 9000 13.2, 12.3,
 ; 19.3; RFC 9002 5): what we received, kept as ranges per packet number space, and written as ACK
 ; frames; what the peer acknowledged of ours, checked against what we sent and turned into RTT
-; samples; the sent packets' records, which recovery (step 5) will walk for loss - and (4b) the
-; Application packets' frame records (quic_flow.asm), released with their packet: what each carried
-; of the streams acknowledged when it is, and the ring's head moved on when its record leaves.
+; samples; the sent packets' records, which (5a) quic/quic_loss.asm walks for loss after each ACK frame
+; that newly acknowledged something - and (4b) the Application packets' frame records (quic_flow.asm),
+; released with their packet: what each carried of the streams acknowledged when it is, and the ring's
+; head moved on when its record leaves.
 ;
 ; Received ranges: [smallest, largest] pairs, the highest first, at most HA_QUIC_RANGES a space.
 ; A packet number already in a range - or below the space's floor, where ranges dropped for room
@@ -27,6 +28,10 @@ extern ha_quic_frames_acked
 extern ha_quic_sframes_release
 extern ha_quic_pmtu_acked
 extern ha_quic_ku_acked
+extern ha_quic_record_release
+extern ha_quic_record_lost
+extern ha_quic_loss_acked
+extern ha_quic_loss_sent
 
 
 section .rodata
@@ -374,7 +379,10 @@ ha_quic_ack_write:
 ; Largest Acknowledged is newly acknowledged and was ack-eliciting, an RTT sample is taken (RFC 9002
 ; 5.1, 5.3, A.7) - an ACK of an older number arriving after a newer one's included. (4b) A released
 ; Application packet's frames are acknowledged on their streams (ha_quic_frames_acked), and its frame
-; records leave their ring when its record leaves the head of its own.
+; records leave their ring when its record leaves the head of its own. (5a) A released record leaves the
+; bytes in flight (ha_quic_record_release); a frame that newly acknowledged anything then runs the rest
+; of A.7's OnAckReceived (ha_quic_loss_acked: the space's losses detected, the PTO's backoff reset, the
+; timer armed) - before the ring is compacted, so the records it declares lost leave with the rest.
 ;   In: rbx the connection, esi the space, rdx the frame (v1 Largest Acknowledged, v2 ACK Delay, v3
 ;   the count, v4 First ACK Range, data/length the ranges - httpasm_quic_frame_read checked them).
 ;   Out: eax 0, or -HTTPASM_QUIC_PROTOCOL_VIOLATION for an acknowledgment of a packet number we
@@ -390,6 +398,8 @@ ha_quic_ack_in:
     push    r14
     push    r15
     push    rbp
+    sub     rsp, 16                         ; [rsp] (5a) 1 once a record was newly acknowledged
+    mov     qword [rsp], 0
     mov     ebp, esi                        ; the space
     imul    eax, esi, ha_quic_space_size
     lea     r12, [rbx + ha_quic_conn.spaces + rax]
@@ -426,7 +436,7 @@ ha_quic_ack_in:
     xor     r15d, r15d                      ; the record's position from the oldest
 .record:
     cmp     r15d, [r12 + ha_quic_space.sent_count]
-    jae     .compact
+    jae     .recovery
     mov     eax, [r12 + ha_quic_space.sent_head]
     add     eax, r15d
     xor     edx, edx
@@ -465,7 +475,17 @@ ha_quic_ack_in:
     call    ha_quic_rtt
     pop     r8
 .released:
-    or      word [r8 + ha_quic_record.flags], QR_ACKED
+    ; (5a) Released: out of the bytes in flight and its space's ack-eliciting count; the frame newly
+    ; acknowledged something, so recovery runs after the walk. A HANDSHAKE_DONE acknowledged is owed
+    ; no more, whatever copy of it a loss or a PTO queued meanwhile (RFC 9000 13.3-3.16).
+    mov     esi, ebp
+    call    ha_quic_record_release          ; (rax and rcx alone: r8 kept)
+    mov     qword [rsp], 1
+    test    word [r8 + ha_quic_record.flags], QR_DONE
+    jz      .done_kept
+    or      dword [rbx + ha_quic_conn.flags], QF_DONE_ACKED
+    and     dword [rbx + ha_quic_conn.flags], ~QF_DONE_OWED
+.done_kept:
     cmp     ebp, QS_APPLICATION
     jne     .next_record
     ; (4d) The key update's bookkeeping (quic/quic_rekey.asm): an acknowledgment of the current
@@ -489,13 +509,22 @@ ha_quic_ack_in:
 .next_record:
     inc     r15d
     jmp     .record
+.recovery:
+    ; (5a) The rest of RFC 9002 A.7's OnAckReceived, when something was newly acknowledged (A.7 returns
+    ; early otherwise): losses, the backoff, the timer (quic/quic_loss.asm).
+    cmp     qword [rsp], 0
+    je      .compact
+    mov     esi, ebp
+    call    ha_quic_loss_acked
 .compact:
-    ; Released records at the head leave the ring (holes behind a lost packet wait for step 5) - and
-    ; so does a packet that elicited nothing once a later one is acknowledged: its peer owes it no
-    ; acknowledgment of its own (RFC 9000 13.2.1), may never send one, and it carries nothing to
-    ; release or resend. (Until M4 step 4b's frame records such a record could only age out of a
-    ; ring that drops its oldest; the Application ring keeps every record, and an ACK-only packet of
-    ; the handshake left at its head held every later record - and the frame records - forever.)
+    ; Released records at the head leave the ring (5a: a lost one is released, so a hole behind a lost
+    ; packet goes once loss detection declares it) - and so does a packet that elicited nothing once a
+    ; later one is acknowledged: its peer owes it no acknowledgment of its own (RFC 9000 13.2.1), may
+    ; never send one, and it carries nothing to release or resend - released on its way out (a padded
+    ; one is in flight: 5a's count of the bytes in flight lets it go then). (Until M4 step 4b's frame
+    ; records such a record could only age out of a ring that drops its oldest; the Application ring
+    ; keeps every record, and an ACK-only packet of the handshake left at its head held every later
+    ; record - and the frame records - forever.)
     mov     ecx, [r12 + ha_quic_space.sent_count]
     test    ecx, ecx
     jz      .ok
@@ -509,6 +538,10 @@ ha_quic_ack_in:
     mov     rcx, [rax + ha_quic_record.pn]
     cmp     rcx, [r12 + ha_quic_space.largest_acked]
     jae     .ok                             ; nothing after it acknowledged yet
+    mov     r8, rax
+    mov     esi, ebp
+    call    ha_quic_record_release          ; (rax and rcx alone: r8 kept)
+    mov     rax, r8
 .released_head:
     test    word [rax + ha_quic_record.flags], QR_FRAMES
     jz      .leave
@@ -525,6 +558,7 @@ ha_quic_ack_in:
 .ok:
     xor     eax, eax
 .out:
+    add     rsp, 16
     pop     rbp
     pop     r15
     pop     r14
@@ -704,34 +738,51 @@ ha_quic_rtt:
 
 ; -----------------------------------------------------------------------------
 ; ha_quic_sent - a packet we sent recorded in its space's ring. Initial and Handshake rings drop
-; their oldest when full (recovery in step 5 sizes them by what may be in flight); the Application
-; ring never does - its records point at frame records whose acknowledgment releases the caller's
-; buffers - so ha_quic_flow_wants sends nothing ack-eliciting there while it is full, and an ACK-only
-; packet (nothing to release, nothing to resend) goes unrecorded then.
+; their oldest when full - (5a) declared lost first when nothing released it yet (ha_quic_record_lost:
+; what it carried goes again and it leaves the bytes in flight - a record no ring holds could be
+; neither acknowledged nor lost later); the Application ring never does - its records point at frame
+; records whose acknowledgment releases the caller's buffers - so ha_quic_flow_wants sends nothing
+; ack-eliciting there while it is full, and an ACK-only packet (nothing to release, nothing to resend)
+; goes unrecorded then, outside recovery's counts. (5a) A recorded packet enters recovery's counts and
+; may arm the loss detection timer (quic_loss.asm's ha_quic_loss_sent: RFC 9002 A.5).
 ;   In: rbx the connection, esi the space, rdx the packet number, ecx its octets, r8d its QR_*
 ;   flags in the low 16 bits and (4c) its path slot in bits 16-23, r9 its CRYPTO octets' offset
 ;   (QR_CRYPTO), r10d their count, r11 (4b, QR_FRAMES) its first frame record's index in the low
 ;   half and their count in the high half. Also moves .largest_sent up; (4c) the record keeps the
-;   path generation it went under. Clobbers rax, rcx, rdx, rsi, r11.
+;   path generation it went under. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 global ha_quic_sent:function hidden (ha_quic_sent.end - ha_quic_sent)
 align 16
 ha_quic_sent:
     push    r12
     push    r13
-    push    r11                             ; its frame records (the record's .frames, .frame_count)
+    push    r14
+    push    r15
+    sub     rsp, 40                         ; the inputs a loss in the full ring would clobber: [rsp]
+                                            ; the frame records, [rsp+8] the CRYPTO octets' offset,
+                                            ; [rsp+16] their count, [rsp+24] the flags and slot
+    mov     [rsp], r11
+    mov     [rsp + 8], r9
+    mov     [rsp + 16], r10
+    mov     [rsp + 24], r8
+    mov     r15d, esi                       ; the space
     imul    eax, esi, ha_quic_space_size
     lea     r12, [rbx + ha_quic_conn.spaces + rax]
     mov     [r12 + ha_quic_space.largest_sent], rdx
     mov     r13, rdx                        ; the packet number
-    mov     esi, ecx                        ; its octets
+    mov     r14d, ecx                       ; its octets
     mov     eax, [r12 + ha_quic_space.sent_count]
     cmp     eax, [r12 + ha_quic_space.sent_capacity]
     jb      .room
-    lea     rax, [rbx + ha_quic_conn.spaces + QS_APPLICATION * ha_quic_space_size]
-    cmp     r12, rax
+    cmp     r15d, QS_APPLICATION
     je      .unrecorded                     ; the Application ring keeps every record it has
-    mov     eax, [r12 + ha_quic_space.sent_head]    ; full: the oldest goes
+    ; Full: the oldest goes - (5a) taken for lost unless released already.
+    mov     r8d, [r12 + ha_quic_space.sent_head]
+    shl     r8, HA_QUIC_RECORD_SHIFT
+    add     r8, [r12 + ha_quic_space.sent]
+    mov     esi, r15d
+    call    ha_quic_record_lost
+    mov     eax, [r12 + ha_quic_space.sent_head]
     inc     eax
     xor     edx, edx
     div     dword [r12 + ha_quic_space.sent_capacity]
@@ -748,10 +799,13 @@ ha_quic_sent:
     mov     [r11 + ha_quic_record.pn], r13
     mov     rax, [rbx + ha_quic_conn.now]
     mov     [r11 + ha_quic_record.time], rax
-    mov     [r11 + ha_quic_record.crypto_offset], r9
-    mov     [r11 + ha_quic_record.crypto_length], r10w
-    mov     [r11 + ha_quic_record.size], si
-    mov     [r11 + ha_quic_record.flags], r8w
+    mov     rax, [rsp + 8]
+    mov     [r11 + ha_quic_record.crypto_offset], rax
+    mov     rax, [rsp + 16]
+    mov     [r11 + ha_quic_record.crypto_length], ax
+    mov     [r11 + ha_quic_record.size], r14w
+    mov     rax, [rsp + 24]
+    mov     [r11 + ha_quic_record.flags], ax
     mov     eax, [rbx + ha_quic_conn.path_gen]
     mov     [r11 + ha_quic_record.gen], ax
     mov     rax, [rsp]                      ; the frame records: index low, count high
@@ -762,12 +816,18 @@ ha_quic_sent:
     mov     [r11 + ha_quic_record.slot], rax    ; (.slot and .pad's seven octets)
     mov     [r11 + ha_quic_record.reserved2], rax
     mov     [r11 + ha_quic_record.reserved2 + 8], rax
-    mov     eax, r8d
+    mov     rax, [rsp + 24]
     shr     eax, 16
     mov     [r11 + ha_quic_record.slot], al
     inc     dword [r12 + ha_quic_space.sent_count]
+    ; (5a) Recovery's counts, and the timer an in-flight packet moves (RFC 9002 A.5).
+    mov     esi, r15d
+    mov     r8, r11
+    call    ha_quic_loss_sent
 .unrecorded:
-    add     rsp, 8
+    add     rsp, 40
+    pop     r15
+    pop     r14
     pop     r13
     pop     r12
     ret

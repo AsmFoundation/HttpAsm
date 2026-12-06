@@ -18,6 +18,12 @@ internal sealed class RandomScript
     /// <summary>Whether a draw past the script gets random octets (true) or is refused.</summary>
     public bool Fallback { get; init; } = true;
 
+    /// <summary>(M4 step 5a) The fallback's octets from this generator instead of the system's (null: the system's): a
+    /// connection drawn from it is the same in every run - key shares, randoms, IDs, and so the sizes a hedged ECDSA
+    /// signature's DER encoding takes - which a test that loses datagrams by their order needs, or the packets its pattern
+    /// hits move from run to run. Footgun: never for anything secret; two sides need two generators of different seeds.</summary>
+    public Random? Seeded { get; init; }
+
     /// <summary>When set, every draw is refused (the source failed): the engine must answer
     /// internal_error.</summary>
     public bool Broken { get; set; }
@@ -78,7 +84,15 @@ internal sealed class RandomScript
             return false;
         }
 
-        RandomNumberGenerator.Fill(output);
+        if (Seeded is { } generator)
+        {
+            generator.NextBytes(output);                // (a run that repeats itself: see Seeded)
+        }
+        else
+        {
+            RandomNumberGenerator.Fill(output);
+        }
+
         return true;
     }
 }

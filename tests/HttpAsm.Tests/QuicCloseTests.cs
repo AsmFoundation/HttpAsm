@@ -7,7 +7,8 @@ namespace HttpAsm.Tests;
 /// <summary>
 /// The closing, draining and stateless reset rules that M4 step 4d names (RFC 9000 10.2, 10.3) beside the ones 4a-2 and 4c
 /// proved (QuicConnTests, QuicConnRulesTests, QuicConnFrameTests, QuicPathEdgeTests): the CONNECTION_CLOSE in every packet
-/// type a side can write before the handshake is confirmed (10.2.3), each role; a closing server's answers to an address it
+/// type a side can write before the handshake is confirmed (10.2.3), each role, and (since step 5a) in 1-RTT alone once it
+/// is, by a client confirmed early that still holds its Initial key; a closing server's answers to an address it
 /// has not validated held to three times what came from it (10.2.1-7); the closing and draining periods kept whole
 /// (10.2-6#2); a fatal error told in a CONNECTION_CLOSE (10.3-2); and a datagram taken as a stateless reset whatever its
 /// first octet says (10.3-15#2), but never one of whose packets opened (10.3.1-2#1).
@@ -112,6 +113,59 @@ public sealed unsafe class QuicCloseTests
         Assert.Equal(QuicApi.StateDraining, link.Server.State);
         QuicSeen closed = Assert.Single(link.Server.Events, v => v.Kind == QuicApi.EventClosed);
         Assert.Equal((QuicApi.EfPeer, 0x0cUL), (closed.Flags, closed.A));
+    }
+
+    /// <summary>
+    /// A client confirmed before it sent any Handshake packet still holds its Initial key - RFC 9001 4.9.1 discards it with
+    /// the first Handshake packet sent, and the forged server's HANDSHAKE_DONE came right after its flight, before the
+    /// client's Finished could go - and closes in one 1-RTT packet all the same (RFC 9000 10.2.3-1#1: once the handshake is
+    /// confirmed, every CONNECTION_CLOSE goes in 1-RTT; the Handshake key went with the confirmation, RFC 9001 4.9.2), the
+    /// application's error whole, as 0x1d. (A server that confirms before it could have the client's Finished breaks RFC
+    /// 9001 4.1.2; the client cannot tell, and keeps the rule. M4 step 5a's coverage gate asked for the case: no
+    /// deterministic test reached ha_quic_wants' refusal of an Initial space a confirmed connection still holds.)
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9000-10.2.3-1#1")]
+    public void ClosesIn1RttAloneOnceConfirmedWithItsInitialKeyHeld()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using var side = new QuicSide(world, false);
+        using var endpoint = QuicEndpoint.Connect(side, 1_000_000);
+        List<byte[]> flight = endpoint.Send(1_000_000);
+        byte[] odcid = QuicModel.ReadHeader(flight[0], 8)!.Dcid;
+        using var server = new ForgedServer(world, TlsQuic.Parameters((0x00, odcid), (0x0f, ForgedServer.Id),
+            (0x01, TlsQuic.Varint(30_000)), (0x04, TlsQuic.Varint(1 << 20))));
+        endpoint.Receive(server.Answer(flight, odcid, endpoint.Scid), 1_030_000);
+        Assert.Equal(QuicApi.StateConnected, endpoint.State);
+        (byte[] secret, int suite) = server.ApplicationSecret();
+        endpoint.Receive(QuicWire.Short(QuicApi.V1, endpoint.Scid, 0, [0x1e, .. new byte[31]], suite, secret), 1_031_000);
+        Assert.Equal(QuicApi.StateConnected, endpoint.State);
+        Assert.False(QuicLoss.Discarded(endpoint, QuicLoss.Initial));      // no Handshake packet sent: the key held
+        Assert.True(QuicLoss.Discarded(endpoint, QuicLoss.Handshake));     // confirmed (RFC 9001 4.9.2)
+        Assert.Equal(0, endpoint.Close(0x99, true, "bye"u8.ToArray()));
+
+        // One datagram, one 1-RTT packet - an Initial would come first in it, under a long header - carrying the close.
+        byte[] datagram = Assert.Single(endpoint.Send(1_032_000));
+        Assert.Equal(0, datagram[0] & 0x80);
+        (byte[] write, int writeSuite) = endpoint.Secret(3, true)!.Value;
+        QuicModel.Header header = QuicModel.ReadHeader(datagram, ForgedServer.Id.Length)!;
+        var opened = QuicWire.Open(datagram, header.PnOffset, QuicApi.V1, writeSuite, write, -1);
+        Assert.NotNull(opened);
+        List<QuicModel.Frame> frames = [];
+        byte[] payload = opened.Value.Payload;
+        for (int at = 0; at < payload.Length;)
+        {
+            long n = QuicModel.ReadFrame(payload.AsSpan(at), 3, out QuicModel.Frame? frame);
+            Assert.True(n > 0);
+            at += (int)n;
+            frames.Add(frame!);
+        }
+
+        QuicModel.Frame close = Assert.Single(frames, f => f.Type is 0x1c or 0x1d);
+        Assert.Equal((0x1dUL, 0x99UL), ((ulong)close.Type, close.V1));
+        Assert.Equal("bye"u8.ToArray(), close.Data);
+        Assert.Equal(QuicApi.StateClosing, endpoint.State);
     }
 
     /// <summary>

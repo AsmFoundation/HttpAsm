@@ -41,6 +41,7 @@ extern httpasm_tls13_wipe
 extern ha_quic_initial_keys
 extern ha_quic_pump
 extern ha_quic_discard
+extern ha_quic_loss_expire
 extern ha_quic_datagram
 extern ha_quic_streams_setup
 extern ha_quic_peer_limits
@@ -271,7 +272,7 @@ ha_quic_layout:
     mov     [rbx + ha_quic_conn.slot_count], r8d
 .slots:
     mov     rax, r8
-    shl     rax, 8                          ; (256 octets a slot)
+    shl     rax, HA_QUIC_STREAM_SHIFT       ; (512 octets a slot since 5a: conn.inc)
     add     r14, rax
     mov     eax, [r12 + httpasm_quic_config.segments]
     shl     rax, 4                          ; (16 octets a segment)
@@ -2346,8 +2347,8 @@ httpasm_quic_set_token:
 ;   is none: the next send takes it), (4c) a path's timer -
 ;   a PATH_CHALLENGE to send again, a validation's end, a DPLPMTUD probe's PROBE_TIMER or the
 ;   PMTU_RAISE_TIMER -, (4d) the idle timeout's end and the previous read generation's (the key
-;   update's), the closing or draining state's end; 0 (4b) while events wait to be told; UINT64_MAX
-;   for none (or closed).
+;   update's), (5a) the loss detection timer (a loss by time or the PTO: quic_loss.asm), the closing
+;   or draining state's end; 0 (4b) while events wait to be told; UINT64_MAX for none (or closed).
 ; -----------------------------------------------------------------------------
 global httpasm_quic_deadline:function (httpasm_quic_deadline.end - httpasm_quic_deadline)
 align 16
@@ -2380,6 +2381,13 @@ httpasm_quic_deadline:
     cmp     rax, rcx
     cmova   rax, rcx                        ; the earlier
     pop     rbx
+    ; (5a) The loss detection timer, as quic_loss.asm last armed it (0: none).
+    mov     rcx, [rdi + ha_quic_conn.loss_timer]
+    test    rcx, rcx
+    jz      .lossless
+    cmp     rcx, rax
+    cmovb   rax, rcx
+.lossless:
     mov     rcx, [rdi + ha_quic_conn.spaces + QS_APPLICATION * ha_quic_space_size + ha_quic_space.ack_deadline]
     test    rcx, rcx
     jz      .done
@@ -2398,9 +2406,11 @@ httpasm_quic_deadline:
 ; int64_t httpasm_quic_expire(httpasm_quic_connection *c, uint64_t now,
 ;                             httpasm_quic_event *events, size_t capacity)
 ;   The timers due at now: (4d) the idle timeout's end first - the connection ends silently,
-;   CLOSED told with EF_IDLE (RFC 9000 10.1) -, an owed ACK becomes due at once (httpasm_quic_send
-;   sends it); (4c) the paths' timers (ha_quic_paths_expire); (4d) the previous read generation
-;   wiped after its three PTOs; a closing or draining state that has run its three PTOs ends,
+;   CLOSED told with EF_IDLE (RFC 9000 10.1) -, (4d) the previous read generation wiped after its
+;   three PTOs, (5a) the loss detection timer (losses declared by time, or the PTO's probes owed:
+;   quic_loss.asm's ha_quic_loss_expire), an owed ACK becomes due at once (httpasm_quic_send sends
+;   it); (4c) the paths' timers (ha_quic_paths_expire); a closing or draining state that has run its
+;   three PTOs ends,
 ;   CLOSED (its event given when a close we made has not told it - a peer's close told it already);
 ;   (4b) then the report pass, which tells what an earlier call's array had no room for. Returns the
 ;   events written; -1 when closed.
@@ -2435,6 +2445,15 @@ httpasm_quic_expire:
 .awake:
     ; (4d) The previous read generation's three PTOs (quic_rekey.asm).
     call    ha_quic_ku_expire               ; (rsi kept: it clobbers rax, rcx, rdi)
+    ; (5a) The loss detection timer, when due: its losses or its probes (quic_loss.asm).
+    mov     rax, [rbx + ha_quic_conn.loss_timer]
+    test    rax, rax
+    jz      .acks
+    cmp     rsi, rax
+    jb      .acks
+    call    ha_quic_loss_expire
+    mov     rsi, [rbx + ha_quic_conn.now]   ; (the time again: the run clobbered it)
+.acks:
     lea     rcx, [rbx + ha_quic_conn.spaces + QS_APPLICATION * ha_quic_space_size]
     mov     rax, [rcx + ha_quic_space.ack_deadline]
     test    rax, rax

@@ -1,0 +1,296 @@
+// Licensed to the AsmFoundation under the Apache License, Version 2.0.
+
+namespace HttpAsm.Tests;
+
+/// <summary>
+/// What goes again when a packet is lost (M4 step 5a; RFC 9000 13.3, quic_flow.asm's ha_quic_frames_lost): never the packet,
+/// each frame by its own rule - stream data before anything new, RESET_STREAM unchanged, the newest credit, a BLOCKED frame
+/// only while still blocked, HANDSHAKE_DONE until acknowledged, a fresh NEW_TOKEN, connection IDs, tickets - and a DATAGRAM
+/// never. The losses are the network's: a datagram dropped on a link whose real peer's acknowledgments then declare it
+/// lost, or the PTO reclaims what it carried.
+/// </summary>
+public sealed unsafe partial class QuicRecoveryTests
+{
+    /// <summary>A link driven to quiet, the first datagram of one side's that carries a frame of a type lost on the way
+    /// (with every other datagram of its burst); the rest crosses.</summary>
+    /// <param name="link">The link.</param>
+    /// <param name="fromClient">The side whose datagram is lost: the client's.</param>
+    /// <param name="type">The frame type that marks it.</param>
+    /// <param name="also">More frame types that mark it too (any one of them).</param>
+    /// <returns>Whether such a datagram came and was lost.</returns>
+    private static bool LoseFirst(QuicLink link, bool fromClient, ulong type, params ulong[] also)
+    {
+        ulong? burst = null;
+        QuicPaths.Drive(link, deliver: (client, d, p) =>
+        {
+            if (burst is { } at)
+            {
+                return at != link.Now || client != fromClient;
+            }
+
+            if (client != fromClient || !Read(link, client, [d]).Any(x => x.Frames.Any(f => f.Type == type || also.Contains(f.Type))))
+            {
+                return true;
+            }
+
+            burst = link.Now;
+            return false;
+        });
+        return burst is not null;
+    }
+
+    /// <summary>
+    /// A RESET_STREAM goes again unchanged (RFC 9000 13.3-3.4: "The content of a RESET_STREAM frame MUST NOT change when it
+    /// is sent again"): the client resets a stream it sent data on, and the packet with its RESET_STREAM is lost; the frame
+    /// goes again with the same stream, error and final size - and no octet of the reset stream goes again - and once
+    /// acknowledged, never again.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9000-13.3-3.4")]
+    public void SendsAResetAgainUnchanged()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        (QuicLink link, QuicSide server, QuicSide client) = Connected(world);
+        using (server)
+        using (client)
+        using (link)
+        {
+            QuicEndpoint c = link.Client;
+            long s = c.OpenStream();
+            Assert.Equal(0, c.Write((ulong)s, new byte[3000]));
+            QuicPaths.Drive(link);
+            int mark = link.Wire.Count;
+            Assert.Equal(0, c.ResetStream((ulong)s, 77));
+            Assert.True(LoseFirst(link, true, 0x04));
+            List<QuicModel.Frame> resets = [.. QuicPaths.FramesOf(link, true, 0x04, mark).Select(f => f.Frame)];
+            Assert.True(resets.Count >= 2, link.Describe());
+            Assert.All(resets, r => Assert.Equal(((ulong)s, 77UL, 3000UL), (r.V1, r.V2, r.V3)));
+            Assert.DoesNotContain(QuicPaths.Packets(link, mark), p => p.FromClient && p.Packet.Frames.Any(f => f.Type is >= 0x08 and <= 0x0f));
+            Assert.Contains(link.Server!.Events, e => e.Kind == QuicApi.EventStreamReset && e.A == (ulong)s);
+            int settled = link.Wire.Count;
+            link.Now += 10_000_000;
+            QuicPaths.Drive(link);
+            Assert.Empty(QuicPaths.FramesOf(link, true, 0x04, settled));
+            QuicLoss.AssertCounts(c);
+        }
+    }
+
+    /// <summary>
+    /// The newest credit goes again (RFC 9000 13.3: a lost MAX_STREAM_DATA or MAX_DATA is sent again with the value it
+    /// should carry now, never the old one; 13.3-3.8: none once the stream's size is known): the client's stream window is
+    /// 4,000 octets and its connection's 8,000, the server writes 40,000 on a stream, and the client consumes as data comes -
+    /// each window half-used owes new credit. The first packet with a MAX_STREAM_DATA (or with a MAX_DATA) is lost - the
+    /// server, held at the limit it had, cannot send what would make the client owe more; the credit goes again and every
+    /// octet arrives; the values the client sent never go down; and once the FIN came no MAX_STREAM_DATA goes.
+    /// </summary>
+    /// <param name="lost">The frame type whose first packet is lost: 0x11 MAX_STREAM_DATA, 0x10 MAX_DATA.</param>
+    [Theory]
+    [InlineData(0x11UL)]
+    [InlineData(0x10UL)]
+    [Requirement("RFC9000-13.3-3.8")]
+    public void SendsTheNewestCreditAgain(ulong lost)
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using QuicSide server = QuicPaths.Side(world, true);
+        using QuicSide client = QuicPaths.Side(world, false, more: c =>
+        {
+            c->Params.InitialMaxStreamDataBidiRemote = 4000;
+            c->Params.InitialMaxData = 8000;
+        });
+        (QuicLink link, _, _) = Connected(world, server, client);
+        using (link)
+        {
+            long s = link.Server!.OpenStream();
+            byte[] data = [.. Enumerable.Range(0, 40_000).Select(i => (byte)(i * 7))];
+            Assert.Equal(0, link.Server.Write((ulong)s, data, fin: true));
+            int mark = link.Wire.Count;
+            Assert.True(LoseFirst(link, true, lost));
+            QuicPaths.Drive(link);
+            (byte[] got, bool fin) = link.Client.Delivered((ulong)s);
+            Assert.True(fin && got.AsSpan().SequenceEqual(data), $"{got.Length} of {data.Length}, fin {fin}");
+            List<ulong> streamCredit = [.. QuicPaths.FramesOf(link, true, 0x11, mark).Where(f => f.Frame.V1 == (ulong)s).Select(f => f.Frame.V2)];
+            List<ulong> connectionCredit = [.. QuicPaths.FramesOf(link, true, 0x10, mark).Select(f => f.Frame.V1)];
+            Assert.True(streamCredit.Count >= 2 && connectionCredit.Count >= 2, link.Describe());
+            Assert.Equal(streamCredit.Order(), streamCredit);
+            Assert.Equal(connectionCredit.Order(), connectionCredit);
+            // (every server datagram crossed: the FIN reached the client in the first one that carried it)
+            int finAt = QuicPaths.Packets(link, mark).First(p => !p.FromClient
+                && p.Packet.Frames.Any(f => f.Type is >= 0x08 and <= 0x0f && (f.Type & 1) != 0 && f.V1 == (ulong)s)).Datagram;
+            Assert.DoesNotContain(QuicPaths.Packets(link, finAt + 1), p => p.FromClient
+                && p.Packet.Frames.Any(f => f.Type == 0x11 && f.V1 == (ulong)s));
+            QuicLoss.AssertCounts(link.Client);
+        }
+    }
+
+    /// <summary>
+    /// A BLOCKED frame goes again only while still blocked (RFC 9000 13.3: "only while the sender is blocked on the limit for
+    /// that scope"), in each of its three scopes - the server consumes nothing and raises no limit: a stream the server lets
+    /// take 3,000 octets, of which the client writes 5,000 (STREAM_DATA_BLOCKED at 3,000); a connection allowed 3,000 octets,
+    /// the same write (DATA_BLOCKED at 3,000); one bidirectional stream allowed, a second asked for (STREAMS_BLOCKED at 1).
+    /// The packet that first tells it is lost; the frame goes again at the same limit, the client still blocked - and stops
+    /// once it is acknowledged.
+    /// </summary>
+    /// <param name="scope">"stream", "connection" or "streams".</param>
+    [Theory]
+    [InlineData("stream")]
+    [InlineData("connection")]
+    [InlineData("streams")]
+    public void SendsABlockedFrameAgainWhileBlocked(string scope)
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using QuicSide server = QuicPaths.Side(world, true, more: c =>
+        {
+            switch (scope)
+            {
+                case "stream":
+                    c->Params.InitialMaxStreamDataBidiRemote = 3000;
+                    break;
+                case "connection":
+                    c->Params.InitialMaxData = 3000;
+                    break;
+                default:
+                    c->Params.InitialMaxStreamsBidi = 1;
+                    break;
+            }
+        });
+        using QuicSide client = QuicPaths.Side(world, false);
+        using var link = new QuicLink(client, server);
+        link.Run();
+        Assert.Equal(QuicApi.StateConnected, link.Client.State);
+        long s = link.Client.OpenStream();
+        Assert.True(s >= 0);
+        (ulong type, ulong limit) = scope switch
+        {
+            "stream" => (0x15UL, 3000UL),
+            "connection" => (0x14UL, 3000UL),
+            _ => (0x16UL, 1UL),
+        };
+        if (scope == "streams")
+        {
+            Assert.Equal(-1, link.Client.OpenStream());            // the second: STREAMS_BLOCKED owed
+        }
+        else
+        {
+            Assert.Equal(0, link.Client.Write((ulong)s, new byte[5000], fin: true));
+        }
+
+        int mark = link.Wire.Count;
+        Assert.True(LoseFirst(link, true, type));
+        List<QuicModel.Frame> blocked = [.. QuicPaths.FramesOf(link, true, type, mark).Select(f => f.Frame)];
+        Assert.True(blocked.Count >= 2, link.Describe());
+        Assert.All(blocked, b => Assert.Equal(limit, type == 0x15 ? b.V2 : b.V1));
+        int settled = link.Wire.Count;
+        link.Now += 10_000_000;
+        QuicPaths.Drive(link);
+        Assert.Empty(QuicPaths.FramesOf(link, true, type, settled));
+        QuicLoss.AssertCounts(link.Client);
+    }
+
+    /// <summary>
+    /// What the handshake's confirmation brings goes again when it is lost (RFC 9000 13.3): the server's first 1-RTT
+    /// datagram - HANDSHAKE_DONE, a NEW_TOKEN, the session tickets in CRYPTO, its NEW_CONNECTION_IDs - is lost. HANDSHAKE_DONE
+    /// goes again until acknowledged and not after (13.3-3.16); a NEW_TOKEN goes again (a fresh one); the tickets' CRYPTO
+    /// octets go again from the same offsets; the same connection IDs go again by their sequence numbers. The client ends
+    /// confirmed (its Handshake space forgotten), with a token, its sessions and the server's IDs told.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9000-13.3-3.16")]
+    public void SendsTheConfirmationsFramesAgain()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using QuicSide server = QuicPaths.Side(world, true);
+        using QuicSide client = QuicPaths.Side(world, false);
+        using var link = new QuicLink(client, server);
+        Assert.True(LoseFirst(link, false, 0x1e));
+        Assert.True(link.Client.State == QuicApi.StateConnected && link.Server!.State == QuicApi.StateConnected, link.Describe());
+        List<(QuicModel.Frame Frame, QuicPath Path, byte[] Dcid)> done = QuicPaths.FramesOf(link, false, 0x1e);
+        Assert.True(done.Count >= 2, link.Describe());
+        Assert.True(QuicPaths.FramesOf(link, false, 0x07).Count >= 2, link.Describe());
+        // ... and not after the client's first acknowledgment of a packet that carried it (13.3-3.16: "until it is
+        // acknowledged" - the server takes each datagram as it crosses, so it knew before its next send)
+        List<(bool FromClient, QuicPath Path, int Datagram, QuicWire.Packet Packet)> all = QuicPaths.Packets(link);
+        HashSet<ulong> carriers = [.. all.Where(p => !p.FromClient && p.Packet.Frames.Any(f => f.Type == 0x1e)).Select(p => p.Packet.Pn)];
+        int acknowledged = all.First(p => p.FromClient && p.Packet.Header.Type == 3 && p.Packet.Frames.Any(f => f.Type is 0x02 or 0x03
+            && QuicWire.AckRanges(f).Any(r => carriers.Any(n => n >= r.Low && n <= r.High)))).Datagram;
+        Assert.DoesNotContain(all, p => !p.FromClient && p.Datagram > acknowledged && p.Packet.Frames.Any(f => f.Type == 0x1e));
+        List<ulong> ids = [.. QuicPaths.FramesOf(link, false, 0x18).Select(f => f.Frame.V1)];
+        Assert.All(ids.Distinct(), n => Assert.True(ids.Count(i => i == n) >= 2, $"{n}: {string.Join(",", ids)}"));
+        List<ulong> tickets = [.. QuicPaths.Packets(link).Where(p => !p.FromClient && p.Packet.Header.Type == 3)
+            .SelectMany(p => p.Packet.Frames.Where(f => f.Type == 0x06).Select(f => f.V1))];
+        Assert.All(tickets.Distinct(), o => Assert.True(tickets.Count(t => t == o) >= 2, $"{o}: {string.Join(",", tickets)}"));
+        Assert.Empty(QuicLoss.Records(link.Client, QuicLoss.Handshake));
+        Assert.Contains(link.Client.Events, e => e.Kind == QuicApi.EventNewToken);
+        Assert.Contains(link.Client.Events, e => e.Kind == QuicApi.EventSession);
+        int settled = link.Wire.Count;
+        link.Now += 10_000_000;
+        QuicPaths.Drive(link);
+        Assert.Empty(QuicPaths.FramesOf(link, false, 0x1e, settled));
+        QuicLoss.AssertCounts(link.Client);
+        QuicLoss.AssertCounts(link.Server);
+    }
+
+    /// <summary>
+    /// A DATAGRAM is never sent again (RFC 9221 5.2: DATAGRAM frames are not retransmitted on loss): both sides take DATAGRAM
+    /// frames; the client's one datagram is lost, and however long the link runs no second copy goes and the server is told
+    /// none - though the packet's loss was detected (the PTO's probe went, a PING, nothing to carry again).
+    /// </summary>
+    [Fact]
+    public void NeverSendsADatagramAgain()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        static void Datagrams(QuicConfig* c)
+        {
+            c->Params.MaxDatagramFrameSize = 1200;
+            c->Params.Present |= 1UL << 0x20;
+        }
+
+        using QuicSide server = QuicPaths.Side(world, true, more: Datagrams);
+        using QuicSide client = QuicPaths.Side(world, false, more: Datagrams);
+        using var link = new QuicLink(client, server);
+        link.Run();
+        Assert.Equal(QuicApi.StateConnected, link.Client.State);
+        int mark = link.Wire.Count;
+        Assert.True(link.Client.SendDatagram([1, 2, 3, 4]) >= 0);
+        Assert.True(LoseFirst(link, true, 0x30, 0x31));
+        Assert.Single(QuicPaths.FramesOf(link, true, 0x31, mark).Concat(QuicPaths.FramesOf(link, true, 0x30, mark)));
+        Assert.DoesNotContain(link.Server!.Events, e => e.Kind == QuicApi.EventDatagram);
+        Assert.NotEmpty(QuicPaths.FramesOf(link, true, 0x01, mark));
+        QuicLoss.AssertCounts(link.Client);
+    }
+
+    /// <summary>
+    /// Data sent again goes before new data (RFC 9000 13.3-4): six packets of a stream; the forged server's acknowledgment
+    /// of the fourth declares the first lost; the caller writes 3,000 octets more meanwhile - and the client's next packets
+    /// carry the first packet's octets before any of the new ones.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9000-13.3-4")]
+    public void SendsDataAgainBeforeNewData()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        (QuicLink link, QuicSide server, QuicSide client) = Connected(world);
+        using (server)
+        using (client)
+        using (link)
+        {
+            QuicEndpoint c = link.Client;
+            Assert.Equal(0, c.OpenStream());
+            Assert.Equal(0, c.Write(0, new byte[6000]));
+            List<(ulong Pn, ulong Offset, ulong End, bool Fin)> sent = Carried(link, Drain(link), 0);
+            ulong end = sent[^1].End;
+            link.Now += 10_000;
+            Forge(link, Ack(sent[3].Pn));
+            Assert.Equal(0, c.Write(0, new byte[3000]));
+            List<(ulong Pn, ulong Offset, ulong End, bool Fin)> next = Carried(link, Drain(link), 0);
+            int firstNew = next.FindIndex(f => f.Offset >= end);
+            Assert.True(firstNew > 0, string.Join(";", next));
+            Assert.Equal([(sent[0].Offset, sent[0].End)], Spans(next.Take(firstNew)));
+        }
+    }
+}

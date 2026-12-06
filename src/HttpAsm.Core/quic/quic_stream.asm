@@ -4,9 +4,10 @@
 ; side - the frames we owe, the schedule, the frame records and what their acknowledgment releases -
 ; is quic/quic_flow.asm.
 ;
-; The table: every stream the connection knows has a slot (ha_quic_stream, 256 octets) in the
-; caller's memory - the peer's bidirectional streams (as many as our initial_max_streams_bidi), its
-; unidirectional ones (initial_max_streams_uni) and ours (config.streams) - found by ID through an
+; The table: every stream the connection knows has a slot (ha_quic_stream, 512 octets since M4 step
+; 5a's recovery window: conn.inc) in the caller's memory - the peer's bidirectional streams (as
+; many as our initial_max_streams_bidi), its unidirectional ones (initial_max_streams_uni) and ours
+; (config.streams) - found by ID through an
 ; open-addressed index (dwords of slot + 1, at least twice the slots, linear probing, deletion by
 ; backward shift so no tombstone ever slows a lookup). A peer's stream named for the first time
 ; opens every lower one of its type with it (RFC 9000 3.2-6), each into a slot of its own: so an ID
@@ -48,11 +49,12 @@ extern ha_quic_paths_report
 extern ha_quic_paths_pending
 extern ha_quic_closed_told
 
-; The stream's layout is what the index arithmetic shifts by (8: 256 octets a slot), and a chunk's
-; (5: 32 octets); either changed without the shifts would corrupt every lookup.
+; The stream's layout is what the index arithmetic shifts by (HA_QUIC_STREAM_SHIFT, 9: 512 octets a slot
+; since 5a's recovery window), and a chunk's (5: 32 octets); either changed without the shifts would
+; corrupt every lookup.
 section .rodata
-    times ha_quic_stream_size - 256 db 0
-    times 256 - ha_quic_stream_size db 0
+    times ha_quic_stream_size - (1 << HA_QUIC_STREAM_SHIFT) db 0
+    times (1 << HA_QUIC_STREAM_SHIFT) - ha_quic_stream_size db 0
     times ha_quic_chunk_size - 32 db 0
     times 32 - ha_quic_chunk_size db 0
 
@@ -60,7 +62,7 @@ HQ_HASH_K           equ 0x9E3779B97F4A7C15  ; the index's multiplier (2^64 / the
                                             ; of one type step by 4, which it spreads across the
                                             ; product's bits the index takes its home from (from
                                             ; .hash_shift up: ha_quic_layout chooses them by size)
-HQ_STREAM_SHIFT     equ 8
+HQ_STREAM_SHIFT     equ HA_QUIC_STREAM_SHIFT    ; (conn.inc: the memory walk shares it)
 HQ_CHUNK_SHIFT      equ 5
 HQ_BLOCK_SHIFT      equ 8                   ; HTTPASM_QUIC_POOL_BLOCK (256)
 HQ_MAX_FRAME_DATAGRAM equ HTTPASM_QUIC_MIN_DATAGRAM - (1 + HTTPASM_QUIC_CID_MAX + 4) - HTTPASM_QUIC_TAG
@@ -1401,7 +1403,8 @@ ha_quic_reset_in:
 ; -----------------------------------------------------------------------------
 ; ha_quic_reset_out - our side of a stream abandoned (RFC 9000 3.1, 19.4): nothing more of it is
 ; sent, its final size what was sent; every buffer written to it the caller's again at once (no
-; ACKED follows); RESET_STREAM owed with the error.
+; ACKED follows); (5a) nothing of it sent again either - its recovery window emptied (the octets it
+; named were the caller's buffers, given back here); RESET_STREAM owed with the error.
 ;   In: rbx the connection, r12 the stream, rsi the error. Clobbers rax, rcx, rdx.
 ; -----------------------------------------------------------------------------
 global ha_quic_reset_out:function hidden (ha_quic_reset_out.end - ha_quic_reset_out)
@@ -1413,6 +1416,13 @@ ha_quic_reset_out:
     mov     rax, [r12 + ha_quic_stream.send_next]
     mov     [r12 + ha_quic_stream.send_end], rax
     mov     [r12 + ha_quic_stream.send_base], rax
+    ; (5a) Its recovery window emptied: nothing of a reset stream goes again. Every reader of the window
+    ; takes the reset first - .stream_frame and ha_quic_sendable test SS_RESET_OUT before it, and
+    ; ha_quic_flow_wants's walk answers yes for a listed reset stream whatever the window says (its send_next
+    ; at its send_end) - so mutation testing's ST1, leaving it, sends nothing more: kept for the window's
+    ; meaning, owed octets alone.
+    mov     [r12 + ha_quic_stream.rec_next], rax
+    mov     [r12 + ha_quic_stream.rec_end], rax
     and     byte [r12 + ha_quic_stream.news], ~SN_ACKED
     and     byte [r12 + ha_quic_stream.owed], ~SO_BLOCKED
     mov     al, SO_RESET

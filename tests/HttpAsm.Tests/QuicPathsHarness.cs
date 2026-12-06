@@ -393,6 +393,15 @@ internal static unsafe class QuicPaths
     /// <returns>The number.</returns>
     public static ulong NextPn(QuicEndpoint e) => *(ulong*)(e.Connection + ApplicationNextPnAt);
 
+    /// <summary>
+    /// (M4 step 5a) The Application space's largest packet number taken (conn.inc's ha_quic_space.largest_received, the
+    /// space's fourth quadword): what tells a packet dropped unseen from one taken without visible effect - a test that once
+    /// read "nothing sent after it" as "not taken" cannot since recovery, whose PTO probes may be due at any send.
+    /// </summary>
+    /// <param name="e">The connection.</param>
+    /// <returns>The number (ulong.MaxValue: none).</returns>
+    public static ulong LargestReceived(QuicEndpoint e) => *(ulong*)(e.Connection + ApplicationNextPnAt + 24);
+
     /// <summary>Every packet on the link's wire from datagram <paramref name="from"/> on, opened with the tests' reader,
     /// with its direction, the path its datagram went on and the datagram's index.</summary>
     /// <param name="link">The link.</param>

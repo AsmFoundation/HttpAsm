@@ -60,8 +60,10 @@
  * connected server taking its client's stream datagrams from another port - a NAT rebinding: the move, the new path's
  * validation and the old path's poke, each challenge drawn, then a datagram on each path), and M4 step 4d's key update
  * (a connected server taking a client's stream datagrams under the next key generation - the open under the next read
- * key, the generation after made for both directions, the write side following - and answering under its new key) - at
- * v1 and at the best tier:
+ * key, the generation after made for both directions, the write side following - and answering under its new key), and
+ * M4 step 5a's recovery (a connected client whose first stream packet was lost taking the server's acknowledgments of
+ * the later ones - the loss declared inside the receive, its frames queued again by kind down to the stream's recovery
+ * window - then sending those octets again) - at v1 and at the best tier:
  *   - its depth is measured: run on a painted 128 KiB stack, the lowest octet it changed;
  *   - it runs again, in a forked child, on stacks too small for that depth (from 64 octets short
  *     down to 1 KiB, every 1000 octets: the guard page sits at every kind of place in the frame),
@@ -2557,6 +2559,10 @@ static uint8_t quic_request[3000], quic_response[1500];
  * stream datagrams once, confirmed on them, it updated its keys. */
 static uint8_t quic_done[QUIC_DATAGRAMS][QUIC_DATAGRAM], quic_updated[QUIC_DATAGRAMS][QUIC_DATAGRAM];
 static size_t quic_done_n[QUIC_DATAGRAMS], quic_updated_n[QUIC_DATAGRAMS], quic_done_count, quic_updated_count;
+/* (5a) The client's datagrams of a 6,000-octet stream write once connected, and the server's answer to all of them but
+ * the first (its packet lost on the way): acknowledgments of the later packets, three past the lost one and more. */
+static uint8_t quic_lossy[QUIC_DATAGRAMS][QUIC_DATAGRAM], quic_lossy_acks[QUIC_DATAGRAMS][QUIC_DATAGRAM];
+static size_t quic_lossy_n[QUIC_DATAGRAMS], quic_lossy_acks_n[QUIC_DATAGRAMS], quic_lossy_count, quic_lossy_acks_count;
 
 /* quic_params: (4b) both roles' transport parameters - an idle timeout, flow control, 100 bidirectional and 3
  * unidirectional streams, DATAGRAM frames of up to 1,200 octets (the fuzzer's and the tests' usual ones). */
@@ -2802,6 +2808,48 @@ static void run_quic_client_streams(void)
     httpasm_quic_wipe(&quic_connection);
 }
 
+/* quic_lossy_write: (5a) a client's stream 0 opened and 6,000 octets written with the FIN - quic_request twice, the
+ * library holding the caller's octets until they are acknowledged - as the recording and the run both make them.
+ * Returns 0, or -1 when a call refused. */
+static int quic_lossy_write(void)
+{
+    if (httpasm_quic_stream_open(&quic_connection, 0) != 0
+        || httpasm_quic_stream_write(&quic_connection, 0, quic_request, sizeof quic_request, 0) != 0
+        || httpasm_quic_stream_write(&quic_connection, 0, quic_request, sizeof quic_request, 1) != 0)
+        return -1;
+    return 0;
+}
+
+/* run_quic_client_lost: (5a) a client connection brought to connected on the recorded server flight (its Finished
+ * sent), its 6,000-octet write sent (quic_lossy's datagrams), then taking the server's recorded acknowledgments of all
+ * but the first: RFC 9002 6.1.1 declares the first packet lost inside that receive - its record released, its STREAM
+ * frame's octets into the stream's recovery window, the stream back in its send list - and the client sends them
+ * again. result: the datagrams sent again; -2 when connect refused, -3 when the write was refused. */
+static void run_quic_client_lost(void)
+{
+    tls_counter = 0;
+    out_n = 0;
+    httpasm_tls13_client_options options = { .server_name = "localhost", .server_name_length = 9 };
+    if (httpasm_quic_connect(&quic_connection, &quic_client_config, quic_memory, quic_client_config.memory, &quic_path, &options,
+                             1000) != 0) {
+        result = -2;
+        return;
+    }
+    quic_drain(&quic_connection, 1000, NULL, NULL, NULL);
+    quic_take(quic_from_server, quic_from_server_n, quic_from_server_count, 0, 3000);
+    quic_drain(&quic_connection, 3000, NULL, NULL, NULL);   /* its Finished */
+    if (quic_lossy_write() != 0) {
+        result = -3;
+        httpasm_quic_wipe(&quic_connection);
+        return;
+    }
+    quic_drain(&quic_connection, 3000, NULL, NULL, NULL);   /* quic_lossy's datagrams: the first one lost */
+    quic_take(quic_lossy_acks, quic_lossy_acks_n, quic_lossy_acks_count, 0, 7000);
+    out_n = 0;
+    result = (long)quic_drain(&quic_connection, 7000, NULL, NULL, NULL);
+    httpasm_quic_wipe(&quic_connection);
+}
+
 /* prepare_quic: the QUIC configurations over step 3's TLS ones (prepare_tls_quic's), the client's first flight and the
  * server's answer recorded, and the proof that both runs close (the server answers; the client connects); (4b) the
  * client's Finished and stream datagrams recorded, and the proof that both stream runs send. Returns 0, or 1 with the
@@ -2811,6 +2859,7 @@ static int prepare_quic(void)
     quic_from_client_count = quic_from_server_count = 0;    /* (prepared again at each tier: recorded afresh) */
     quic_finished_count = quic_streams_count = 0;
     quic_done_count = quic_updated_count = 0;                /* (4d) */
+    quic_lossy_count = quic_lossy_acks_count = 0;            /* (5a) */
     memset(&quic_server_config, 0, sizeof quic_server_config);
     quic_server_config.flags = HTTPASM_QUIC_CF_SERVER;
     quic_server_config.tls_server = &tls_quic_server_config;
@@ -2953,6 +3002,50 @@ static int prepare_quic(void)
     if (result <= 0) {
         fprintf(stderr, "stack: the QUIC server's updated run sent nothing (%ld; -3: the update's packets not opened)\n",
                 result);
+        return 1;
+    }
+    /* (5a) the client's 6,000-octet write recorded the way run_quic_client_lost makes it (its counter at 0: the same
+     * flight); the server, connected on the recorded handshake, taking all its datagrams but the first and its answer
+     * recorded - acknowledgments past the lost packet; the proof that the client's run sends the lost octets again */
+    tls_counter = 0;
+    httpasm_tls13_client_options fourth = { .server_name = "localhost", .server_name_length = 9 };
+    if (httpasm_quic_connect(&quic_connection, &quic_client_config, quic_memory, quic_client_config.memory, &quic_path,
+                             &fourth, 1000) != 0) {
+        fprintf(stderr, "stack: the QUIC client refused to connect (5a's recording)\n");
+        return 1;
+    }
+    out_n = 0;
+    quic_drain(&quic_connection, 1000, NULL, NULL, NULL);
+    quic_take(quic_from_server, quic_from_server_n, quic_from_server_count, 0, 3000);
+    quic_drain(&quic_connection, 3000, NULL, NULL, NULL);   /* its Finished */
+    if (quic_lossy_write() != 0) {
+        fprintf(stderr, "stack: the QUIC client's 6,000-octet write was refused\n");
+        httpasm_quic_wipe(&quic_connection);
+        return 1;
+    }
+    quic_drain(&quic_connection, 3000, quic_lossy, quic_lossy_n, &quic_lossy_count);
+    httpasm_quic_wipe(&quic_connection);
+    tls_counter = 1000;
+    memcpy(quic_datagram, quic_from_client[0], quic_from_client_n[0]);
+    if (quic_lossy_count < 5
+        || httpasm_quic_accept(&quic_connection, &quic_server_config, quic_memory, quic_server_config.memory, quic_datagram,
+                               quic_from_client_n[0], &quic_path, 2000) != 0) {
+        fprintf(stderr, "stack: the QUIC client's write took %zu datagrams (5 at least: the lost one, three past it and "
+                "the last), or the server refused its first (5a's recording)\n", quic_lossy_count);
+        return 1;
+    }
+    quic_take(quic_from_client + 1, quic_from_client_n + 1, quic_from_client_count - 1, 0, 2000);
+    quic_drain(&quic_connection, 2000, NULL, NULL, NULL);
+    quic_take(quic_finished, quic_finished_n, quic_finished_count, 0, 4000);
+    quic_drain(&quic_connection, 4000, NULL, NULL, NULL);
+    quic_take(quic_lossy + 1, quic_lossy_n + 1, quic_lossy_count - 1, 0, 5000);
+    out_n = 0;
+    quic_drain(&quic_connection, 5000, quic_lossy_acks, quic_lossy_acks_n, &quic_lossy_acks_count);
+    httpasm_quic_wipe(&quic_connection);
+    run_quic_client_lost();
+    if (quic_lossy_acks_count == 0 || result <= 0) {
+        fprintf(stderr, "stack: the QUIC server answered the lossy write with %zu datagrams, the client sent %ld again\n",
+                quic_lossy_acks_count, result);
         return 1;
     }
     return 0;
@@ -3350,6 +3443,8 @@ static const stack_call calls[] = {
       run_quic_server_moved },
     { "quic server: a client's key update taken, both generations made, its stream answered (M4 step 4d: ku_read, ku_write)",
       run_quic_server_updated },
+    { "quic client: acknowledgments past a lost packet, its octets queued again and sent (M4 step 5a: detection, frames_lost)",
+      run_quic_client_lost },
 };
 
 /* ---- running a call on a stack of our own ---- */

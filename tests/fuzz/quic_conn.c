@@ -2,7 +2,8 @@
  * quic_conn.c - fuzzes the QUIC connection (M4 step 4a-2: quic/quic_conn.asm, quic_recv.asm, quic_send.asm,
  * quic_ack.asm, quic_crypto.asm; step 4b: quic_stream.asm, quic_flow.asm - streams, flow control, DATAGRAM frames;
  * step 4c: quic_cid.asm, quic_path.asm - connection IDs, paths, migration, DPLPMTUD; step 4d: quic_rekey.asm - the key
- * update both ways, the idle timeout, PING), both roles, fed datagrams as a network hands them over (httpasm_quic_accept, httpasm_quic_receive) - a hostile peer's
+ * update both ways, the idle timeout, PING; step 5a: quic_loss.asm - loss detection, the probe timeout, what lost and
+ * probed packets carried sent again), both roles, fed datagrams as a network hands them over (httpasm_quic_accept, httpasm_quic_receive) - a hostile peer's
  * datagrams, raw or sealed under the peer's real keys, after any prefix of a real connection between our client and our
  * server - each followed by the connection's own send and timers, its events taken by an application (below).
  *
@@ -27,7 +28,10 @@
  *                     segment, if sealed too); (4c) with h & 0x20 a 1-RTT packet goes to the newest ID the connection
  *                     told (NEW_ID) instead of its handshake ID;
  *   h >= 0xC0         the recorded peer's next datagram (no octets of its own), so a mutation's one octet goes on
- *                     through the real handshake's states.
+ *                     through the real handshake's states; (5a) with h & 0x20 that datagram is lost on the way - taken
+ *                     off the recording and never delivered - so the connection sees the peer's later datagrams across
+ *                     the gap (their acknowledgments past its packets the lost one acknowledged, their CRYPTO past a
+ *                     hole) and its recovery runs: losses declared, probe timeouts, frames sent again.
  * (4c) Each datagram comes on the path h's bits 3-4 name, of the role's four: its first path; the peer's other port (a
  * NAT rebinding); a server's: an IPv6 address of the client's, a client's: its own other port (where it probes and
  * moves); the first path with no local address (family 0, matching any).
@@ -66,6 +70,10 @@
  *     each once; PATH_VALIDATED and MIGRATED carrying a path, PATH_VALIDATED's flags EF_FAILED at most, a server's
  *     MIGRATED the peer's move (EF_PEER) or its revert (EF_REVERTED), a client's its own, a revert or the preferred
  *     address's; httpasm_quic_probe and _migrate answering 0 or -1;
+ *   - (5a) after every call, recovery's counts exactly what its records say (white-box, as the C# tests' QuicLossHarness:
+ *     conn.inc's offsets, the build failing when HTTPASM_QUIC_CONNECTION_SIZE moves): the bytes in flight the in-flight
+ *     records not released, each space's ack-eliciting count its ack-eliciting records not released but DPLPMTUD probes
+ *     and another path's probing packets - whatever order acknowledgments, losses, probe timeouts and discards come in;
  *   - (4d) httpasm_quic_update_keys answering 0 or -1; httpasm_quic_ping 0 exactly when the connection is connected,
  *     else -1; a CLOSED with EF_IDLE carrying that flag alone, no error and no frame type, the connection closed by
  *     then (an idle timeout ends it at once: no closing or draining); a connection closed only once CLOSED was told
@@ -720,10 +728,59 @@ static void id_path_rules(struct life *l, int server, const httpasm_quic_event *
     }
 }
 
-/* observe: one call's events and the state after it, checked and hashed.
+/* (5a) The connection's recovery state, white-box: conn.inc's offsets as the C# tests' QuicLossHarness reads them - the
+ * packet number spaces (104 octets each) with their sent records' rings (64-octet records: the packet's octets at 26,
+ * its QR_* flags at 28), the bytes in flight and each space's ack-eliciting count in conn.inc's 5a tail - and the QR_*
+ * flags the counts follow. A field added before them moves the connection's size, which the assertion below pins: the
+ * build then stops here rather than read the wrong octets. */
+enum { CONN_SPACES = 4160, SPACE_SIZE = 104, SPACE_SENT = 72, SPACE_HEAD = 80, SPACE_COUNT = 84, SPACE_CAPACITY = 88,
+       RECORD_OCTETS = 64, RECORD_SIZE = 26, RECORD_FLAGS = 28, CONN_BYTES_IN_FLIGHT = 8448, CONN_ELICITING = 8464,
+       QR_ACK_ELICITING = 0x0001, QR_IN_FLIGHT = 0x0002, QR_PROBE = 0x0080, QR_ALTERNATE = 0x0400, QR_ACKED = 0x8000 };
+_Static_assert(HTTPASM_QUIC_CONNECTION_SIZE == 8488, "conn.inc's layout moved: update recovery_rules' offsets");
+
+/* recovery_rules: (5a) recovery's counts against the records they count, after a call returned: the bytes in flight
+ * exactly the octets of the in-flight records not released, and each space's ack-eliciting count exactly its
+ * ack-eliciting records not released, DPLPMTUD probes (QR_PROBE) and another path's probing packets (QR_ALTERNATE) left
+ * out as quic_loss.asm leaves them - every way a record leaves flight (acknowledged, lost, pushed out of a full ring,
+ * forgotten with its space) going through ha_quic_record_release once. Read through memcpy: the connection's memory is
+ * the library's, its fields at offsets no C struct here declares. Hashes nothing: the counts follow from what the
+ * outputs already hash. */
+static void recovery_rules(void)
+{
+    const uint8_t *c = (const uint8_t *)&under_test;
+    uint64_t in_flight = 0, kept_bytes;
+    for (int s = 0; s < 3; s++) {
+        const uint8_t *space = c + CONN_SPACES + s * SPACE_SIZE;
+        const uint8_t *ring;
+        uint32_t head, count, capacity, eliciting = 0, kept;
+        memcpy(&ring, space + SPACE_SENT, sizeof ring);
+        memcpy(&head, space + SPACE_HEAD, 4);
+        memcpy(&count, space + SPACE_COUNT, 4);
+        memcpy(&capacity, space + SPACE_CAPACITY, 4);
+        FUZZ_CHECK(count == 0 || (ring != NULL && count <= capacity), "space %d: %u records in a ring of %u", s, count, capacity);
+        for (uint32_t i = 0; i < count && ring != NULL && capacity != 0; i++) {
+            const uint8_t *r = ring + (size_t)((head + i) % capacity) * RECORD_OCTETS;
+            uint16_t size, flags;
+            memcpy(&size, r + RECORD_SIZE, 2);
+            memcpy(&flags, r + RECORD_FLAGS, 2);
+            if ((flags & (QR_IN_FLIGHT | QR_ACKED)) == QR_IN_FLIGHT)
+                in_flight += size;
+            if ((flags & (QR_ACK_ELICITING | QR_ACKED | QR_PROBE | QR_ALTERNATE)) == QR_ACK_ELICITING)
+                eliciting++;
+        }
+        memcpy(&kept, c + CONN_ELICITING + 4 * s, 4);
+        FUZZ_CHECK(kept == eliciting, "space %d counts %u ack-eliciting packets in flight, its records %u", s, kept, eliciting);
+    }
+    memcpy(&kept_bytes, c + CONN_BYTES_IN_FLIGHT, 8);
+    FUZZ_CHECK(kept_bytes == in_flight, "%llu bytes in flight counted, its records %llu", (unsigned long long)kept_bytes,
+               (unsigned long long)in_flight);
+}
+
+/* observe: one call's events and the state after it, checked and hashed; (5a) recovery's counts checked too.
  *   l  the life; server  the role; answer  the call's; events  its events; capacity  the array's size. */
 static void observe(struct life *l, int server, int64_t answer, const httpasm_quic_event *events, int capacity)
 {
+    recovery_rules();
     int state = httpasm_quic_state(&under_test);
     FUZZ_CHECK(state >= HTTPASM_QUIC_STATE_HANDSHAKE && state <= HTTPASM_QUIC_STATE_CLOSED, "state %d", state);
     FUZZ_CHECK(state >= l->state, "the state went back from %d to %d", l->state, state);
@@ -775,6 +832,7 @@ static void turn(struct life *l, int server, uint64_t time, int capacity)
         int closed = httpasm_quic_state(&under_test) == HTTPASM_QUIC_STATE_CLOSED;
         int64_t sent = httpasm_quic_send(&under_test, out, OUT_ROOM, time, &burst);
         FUZZ_CHECK(closed ? sent == -1 : sent >= 0, "send answered %lld (closed: %d)", (long long)sent, closed);
+        recovery_rules();                           /* (5a) each packet recorded and counted, or neither */
         l->hash = mix(l->hash, &sent, 8);
         if (sent <= 0)
             break;
@@ -998,6 +1056,8 @@ static uint64_t run(const uint8_t *data, size_t size)
             if (next >= count)
                 continue;
             const struct datagram *d = &recorded[list[next++]];
+            if (h & 0x20)
+                continue;                           /* (5a) lost on the way: the recording moves on without it */
             memcpy(datagram, d->octets, d->length);
             n = d->length;
         } else if (h >= 0x80) {

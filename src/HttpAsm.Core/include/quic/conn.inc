@@ -56,6 +56,9 @@ QF_PING_OWED        equ 0x00400000  ; (4d) httpasm_quic_ping asked: a PING in th
 QF_CLOSED_OWED      equ 0x00800000  ; (4d) a failure in a call with no events array (httpasm_quic_send:
                                     ; AES-GCM's limit with no update possible) owes the CLOSED event to
                                     ; the next call's report pass (httpasm_quic_deadline answers 0 till then)
+QF_DONE_ACKED       equ 0x01000000  ; (5a) a server: a packet with HANDSHAKE_DONE was acknowledged - a copy
+                                    ; declared lost or reclaimed by a PTO later owes none again (RFC 9000
+                                    ; 13.3-3.16: sent again "until it is acknowledged", and no further)
 
 ; Packet number spaces (.spaces[]): Initial, Handshake, Application (0-RTT and 1-RTT share it).
 QS_INITIAL          equ 0
@@ -94,8 +97,8 @@ struc ha_quic_space
                                     ; full took what was known of them (RFC9000-12.3-11#1)
 endstruc
 
-; One sent packet's record (64 octets: HA_QUIC_RECORD_SHIFT): what recovery (step 5) will need of
-; it, and (4b) the frame records of the stream, control and DATAGRAM frames it carried.
+; One sent packet's record (64 octets: HA_QUIC_RECORD_SHIFT): what recovery (5a, quic/quic_loss.asm)
+; needs of it, and (4b) the frame records of the stream, control and DATAGRAM frames it carried.
 QR_ACK_ELICITING    equ 0x0001
 QR_IN_FLIGHT        equ 0x0002
 QR_CRYPTO           equ 0x0004      ; it carried CRYPTO octets [.crypto_offset, + .crypto_length)
@@ -106,8 +109,28 @@ QR_FRAMES           equ 0x0040      ; (4b) .frame_count frame records from .fram
 QR_PROBE            equ 0x0080      ; (4c) a DPLPMTUD probe of .size octets on path slot .slot: its
                                     ; acknowledgment raises that path's PLPMTU (RFC 8899 5.2); its
                                     ; loss is no sign of congestion (RFC9000-14.4-2: step 5)
-QR_ACKED            equ 0x8000      ; the peer acknowledged it: released (it leaves the ring when it
-                                    ; reaches the head)
+QR_LOST             equ 0x0100      ; (5a) declared lost (RFC 9002 6.1), set beside QR_ACKED: released
+                                    ; like an acknowledged one - out of the bytes in flight, what it
+                                    ; carried queued again -, so a late ACK naming it finds it released
+                                    ; already and changes nothing (its frames went again: RFC 9002 allows
+                                    ; the spurious retransmission rather than tracking acknowledged frames)
+QR_RECLAIMED        equ 0x0200      ; (5a) a PTO queued what it carried again without releasing it (RFC
+                                    ; 9002 6.2.4: probes carry data sent before): still in flight, never
+                                    ; reclaimed twice, and its later loss queues nothing more - the probe
+                                    ; that carried its frames has a record of its own whose loss does
+QR_ALTERNATE        equ 0x0400      ; (5a) a packet of probing frames alone on a path other than the active
+                                    ; one (quic_send.asm's PM_ALTERNATE): in flight, but outside the PTO's
+                                    ; count - its PATH_CHALLENGE goes again on path validation's own timer
+                                    ; (RFC 9000 8.2.1-3, 8.2.4), a PATH_RESPONSE never goes again (8.2.2-4),
+                                    ; and a PTO probe on the active path could answer for neither
+QR_ACKED            equ 0x8000      ; released: the peer acknowledged it, (5a) it was declared lost, or the
+                                    ; ring dropped it (it leaves the ring when it reaches the head)
+
+; (5a) What a lost or reclaimed record's frames do (quic_flow.asm's ha_quic_frames_lost, r9d): a loss of a
+; record not reclaimed before does both; a PTO's reclaim queues alone (the packet stays in flight); the
+; loss of a record reclaimed before counts alone (its content went in the probe already).
+FL_COUNT            equ 1           ; the packet left flight: its STREAM frames leave their streams' counts
+FL_QUEUE            equ 2           ; what it carried is owed again
 HA_QUIC_RECORD_SHIFT equ 6
 struc ha_quic_record
     .pn:                resq 1
@@ -185,7 +208,7 @@ HA_QUIC_SFRAMES     equ 512         ; frame records (a power of two)
 HA_QUIC_HASH_LOW_BITS equ 13        ; the ID index takes its home from the product's bits 32 and up
                                     ; up to 2^13 entries, from its top bits above (.hash_shift)
 
-; One stream (256 octets).
+; One stream (512 octets since M4 step 5a: HA_QUIC_STREAM_SHIFT; 256 before its recovery window).
 struc ha_quic_stream
     .id:                resq 1      ; its ID; free slots keep their last
     .state:             resd 1      ; SS_*
@@ -223,7 +246,17 @@ struc ha_quic_stream
     .reset_code:        resq 1      ; our RESET_STREAM's error
     .peer_stop:         resq 1      ; the peer's STOP_SENDING error (SN_STOP)
     .told_acked:        resq 1      ; the count the last ACKED event gave
+    ; (5a) The recovery window (msquic's way): octets [.rec_next, .rec_end) were sent and some of them
+    ; lost - sent again before any new octet past .send_next, skipping what .send_acked and .acks say
+    ; arrived. One loss resends exactly its range; two far apart resend what lies between (spurious,
+    ; bounded by the window). Flow control is not touched: only octets past .send_next are new. An
+    ; empty window has .rec_next == .rec_end.
+    .rec_next:          resq 1
+    .rec_end:           resq 1
+    .pad5a:             resb 512 - 256 - 16     ; (the slot is 512 octets: HA_QUIC_STREAM_SHIFT)
 endstruc
+HA_QUIC_STREAM_SHIFT equ 9          ; a stream slot's octets, as a shift (quic_stream.asm's checks hold
+                                    ; ha_quic_stream_size to it): every slot index multiplies by it
 
 ; One held chunk of stream data (32 octets), owning block i of the pool (chunk i): HTTPASM_QUIC_POOL_BLOCK
 ; octets, so a frame held takes as many blocks as its octets need (a 1,167-octet frame five, 1,280
@@ -660,6 +693,32 @@ struc ha_quic_conn
     .ku_flags:          resb 1      ; KU_*
     .rx_key:            resb 1      ; the packet being taken: the read key that opened it (RK_*)
     .pad4d:             resb 4
+    ; ---- (5a) recovery (quic/quic_loss.asm; RFC 9002 6, A): per packet number space as arrays of three
+    ; (Initial, Handshake, Application - QS_*), beside ha_quic_space rather than in it, so the space's
+    ; layout - which tests read white-box - stays as 4a-2 made it, and so do the CRYPTO streams'.
+    .loss_time:         resq 3      ; per space: when the earliest record short of its loss would be
+                                    ; lost by time (6.1.2: its send time + the loss delay); 0: none
+    .eliciting_time:    resq 3      ; per space: the last ack-eliciting packet's send time (the PTO's
+                                    ; base: 6.2.1); meaningful while .eliciting_count is not 0
+    .crypto_rec_next:   resq 3      ; per space: the CRYPTO stream's recovery window [next, end) - octets
+    .crypto_rec_end:    resq 3      ; declared lost or reclaimed by a PTO, sent again before anything new
+                                    ; (RFC 9000 13.3-4); empty when next >= end. Nothing tracks which of
+                                    ; them were acknowledged meanwhile: a handshake's flight is small and
+                                    ; one loss sends exactly its range again, two far apart what lies
+                                    ; between (spurious, bounded by the flight)
+    .bytes_in_flight:   resq 1      ; octets of in-flight records not yet released (acknowledged, lost or
+                                    ; their space discarded): congestion control's (5b)
+    .loss_timer:        resq 1      ; the loss detection timer as RFC 9002 A.8's SetLossDetectionTimer
+                                    ; last armed it - a loss by time or the PTO -, kept rather than
+                                    ; recomputed at each deadline because the client's anti-deadlock PTO
+                                    ; counts from when it was armed (A.8: now + the period); 0: none
+    .eliciting_count:   resd 3      ; per space: ack-eliciting records in flight, not yet released
+    .pto_count:         resd 1      ; the PTO's backoff: probes timed out in a row (6.2.1)
+    .probes:            resb 3      ; per space: ack-eliciting probe packets a PTO owes there (6.2.4: two
+                                    ; in the space whose PTO ran out, one in each other space with
+                                    ; ack-eliciting packets in flight - 6.2.4-2 -, one for a client's
+                                    ; anti-deadlock PTO - 6.2.2.1)
+    .pad5a:             resb 5
 endstruc
 HA_PATH_NEWS        equ 0x80000000  ; .path_news: MIGRATED waits to be told
 

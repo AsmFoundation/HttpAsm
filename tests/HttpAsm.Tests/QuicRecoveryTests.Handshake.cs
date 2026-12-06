@@ -1,0 +1,439 @@
+// Licensed to the AsmFoundation under the Apache License, Version 2.0.
+
+namespace HttpAsm.Tests;
+
+/// <summary>
+/// Loss recovery during the handshake (M4 step 5a; RFC 9002 6.2.1-6.2.4, 6.4): probes in every space with packets in flight,
+/// the PTO's first period from kInitialRtt, the client's anti-deadlock PTO in both its forms, a server its amplification
+/// limit holds arming none until a datagram lifts it, the spaces whose keys go forgotten with their timers and backoff,
+/// every flight of the handshake lost once and recovered - and a whole connection over a lossy link.
+/// </summary>
+public sealed unsafe partial class QuicRecoveryTests
+{
+    /// <summary>A certificate chain long enough that the server's first flight passes the amplification limit of the client's
+    /// first datagrams on its own: the P-256 leaf repeated (the client checks no chain in these tests).</summary>
+    /// <returns>The certificates after the leaf.</returns>
+    private static byte[][] LongChain()
+    {
+        byte[] leaf = QuicWorld.P256.Certificate;
+        return Enumerable.Repeat(leaf, (9000 / leaf.Length) + 1).ToArray();
+    }
+
+    /// <summary>The packets of datagrams a side sent, opened with the tests' reader once the link captured both sides'
+    /// secrets as they stand.</summary>
+    /// <param name="link">The link.</param>
+    /// <param name="fromClient">The client sent them.</param>
+    /// <param name="datagrams">The datagrams.</param>
+    /// <param name="cidLength">The receiver's connection ID length (the short header's Destination ID).</param>
+    /// <returns>The packets, in order.</returns>
+    private static List<QuicWire.Packet> Read(QuicLink link, bool fromClient, IEnumerable<byte[]> datagrams, int cidLength = 8)
+    {
+        link.Capture();
+        var track = new QuicWire.Track();
+        return [.. datagrams.SelectMany(d => QuicWire.Read(d, fromClient, link, link.InitialIds, cidLength, track))];
+    }
+
+    /// <summary>
+    /// The PTO across spaces (RFC 9002 6.2.1, 6.2.4): the server's first flight, an Initial and a Handshake packet sent
+    /// together, is lost. With no RTT sample yet its period comes from kInitialRtt, 333 ms, and half that as its variance
+    /// (6.2.2-1#2: 333 + 4 x 166.5 = 999 ms); the timer is the earlier of the two spaces' (6.2.1-6), the Application
+    /// space's - nothing in it - out of it. At expiry the Initial space, whose PTO it was, owes two probes and the
+    /// Handshake space one (6.2.4-2: ack-eliciting packets from the other spaces with packets in flight), each carrying its
+    /// space's CRYPTO octets again from offset 0; the backoff is 1. Delivered, the probes complete the handshake.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9002-6.2.1-6", "RFC9002-6.2.4-2", "RFC9002-6.2.2-1#2")]
+    public void ProbesEverySpaceWithPacketsInFlight()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using QuicSide server = QuicPaths.Side(world, true);
+        using QuicSide client = QuicPaths.Side(world, false);
+        using var link = new QuicLink(client, server);
+        foreach ((byte[] d, QuicPath p) in link.Client.SendAll(link.Now))
+        {
+            link.Cross(true, d, p);
+        }
+
+        QuicEndpoint s = link.Server!;
+        ulong sentAt = link.Now;
+        Assert.NotEmpty(s.SendAll(link.Now));                       // the flight, lost
+        Assert.True(QuicLoss.ElicitingCount(s, QuicLoss.Initial) > 0 && QuicLoss.ElicitingCount(s, QuicLoss.Handshake) > 0);
+        Assert.Equal(999_000UL, Period(s, QuicLoss.Initial, 0));
+        Assert.Equal(sentAt + 999_000, QuicLoss.Timer(s));
+        link.Now = QuicLoss.Timer(s);
+        s.Expire(link.Now);
+        Assert.Equal(1u, QuicLoss.PtoCount(s));
+        Assert.Equal((2, 1, 0), (QuicLoss.Probes(s, QuicLoss.Initial), QuicLoss.Probes(s, QuicLoss.Handshake),
+            QuicLoss.Probes(s, QuicLoss.Application)));
+        List<(byte[] Datagram, QuicPath Path)> probes = s.SendAll(link.Now);
+        List<QuicWire.Packet> packets = Read(link, false, probes.Select(x => x.Datagram));
+        Assert.Contains(packets, p => p.Header.Type == 0 && p.Frames.Any(f => f.Type == 0x06 && f.V1 == 0));
+        Assert.Contains(packets, p => p.Header.Type == 2 && p.Frames.Any(f => f.Type == 0x06 && f.V1 == 0));
+        Assert.Equal((0, 0), (QuicLoss.Probes(s, QuicLoss.Initial), QuicLoss.Probes(s, QuicLoss.Handshake)));
+        foreach ((byte[] d, QuicPath p) in probes)
+        {
+            link.Cross(false, d, p);
+        }
+
+        link.Run();
+        Assert.True(link.Client.State == QuicApi.StateConnected && s.State == QuicApi.StateConnected, link.Describe());
+        QuicLoss.AssertCounts(link.Client);
+        QuicLoss.AssertCounts(s);
+    }
+
+    /// <summary>
+    /// The client's anti-deadlock PTO with Handshake keys (RFC 9002 6.2.2.1): the client's first flight is lost once, so its
+    /// PTO runs out (backoff 1) and its probe brings the ClientHello again; the server's flight - a long chain - passes three
+    /// times what came, so it sends exactly that much and stops, and arms no PTO while it can send nothing (6.2.2.1-1). Only
+    /// the flight's first two datagrams reach the client (the ServerHello, which acknowledges its Initials, and the Handshake
+    /// flight's start), and the client's acknowledgments are lost too - among them its first Handshake packet, whose sending
+    /// discarded its Initial keys and with them its backoff (6.2.2-3). The client has nothing ack-eliciting in flight now,
+    /// yet - unsure the server validated its address, no Handshake packet of its acknowledged - it keeps a PTO armed from
+    /// its last send (6.2.2.1-3#1). At expiry it sends a Handshake packet, ack-eliciting - a PING, nothing else to carry
+    /// (6.2.2.1-3#2). That datagram reaches the server and lifts its limit (a Handshake packet validates the client's
+    /// address), the server's PTO is armed again (A.6: judged from the limit the datagram came under), and the handshake
+    /// completes.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9002-6.2.2.1-1", "RFC9002-6.2.2.1-3#1", "RFC9002-6.2.2.1-3#2")]
+    public void BreaksTheDeadlockWithAHandshakeProbe()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using var server = new QuicSide(world, true, chain: LongChain());
+        // (the client's CRYPTO ring room for the long chain's flight: its lost middle comes after its end, which a
+        // 4,096-octet ring cannot hold out of order - RFC 9000 7.5's CRYPTO_BUFFER_EXCEEDED, as a real client of a small
+        // room would close)
+        using var client = new QuicSide(world, false, configure: c => c->CryptoRoom = 1 << 14);
+        using var link = new QuicLink(client, server);
+        QuicEndpoint c = link.Client;
+        foreach ((byte[] d, QuicPath p) in c.SendAll(link.Now))
+        {
+            QuicPaths.Lose(link, true, d, p);                       // the first flight, lost
+        }
+
+        link.Now = QuicLoss.Timer(c);
+        c.Expire(link.Now);
+        Assert.Equal(1u, QuicLoss.PtoCount(c));
+        foreach ((byte[] d, QuicPath p) in c.SendAll(link.Now))
+        {
+            link.Cross(true, d, p);                                 // the probes: the ClientHello again
+        }
+
+        QuicEndpoint s = link.Server!;
+        List<(byte[] Datagram, QuicPath Path)> limited = s.SendAll(link.Now);
+        Assert.True(limited.Count > 1, link.Describe());
+        Assert.Empty(s.SendAll(link.Now));                          // the amplification limit reached
+        int received = link.Wire.Where(w => w.FromClient).Skip(2).Sum(w => w.Datagram.Length);   // (the probes: the
+        Assert.Equal(3 * received, limited.Sum(x => x.Datagram.Length));                         // first flight was lost)
+        Assert.True(QuicLoss.ElicitingCount(s, QuicLoss.Initial) + QuicLoss.ElicitingCount(s, QuicLoss.Handshake) > 0);
+        Assert.Equal(0UL, QuicLoss.Timer(s));                       // 6.2.2.1-1: nothing could be sent, no PTO
+        link.Cross(false, limited[0].Datagram, limited[0].Path);    // the first two datagrams alone arrive (the
+        link.Cross(false, limited[1].Datagram, limited[1].Path);    // ServerHello, its ML-KEM share, takes two)
+        link.Now += 2 * link.Delay;
+        ulong answered = link.Now;
+        foreach ((byte[] d, QuicPath p) in c.SendAll(link.Now))
+        {
+            QuicPaths.Lose(link, true, d, p);                       // its acknowledgments, lost
+        }
+
+        Assert.Equal((0u, 0u, 0u), (QuicLoss.ElicitingCount(c, QuicLoss.Initial), QuicLoss.ElicitingCount(c, QuicLoss.Handshake),
+            QuicLoss.ElicitingCount(c, QuicLoss.Application)));
+        Assert.Empty(QuicLoss.Records(c, QuicLoss.Initial));        // its Initial keys gone with its first Handshake packet
+        Assert.Equal(0u, QuicLoss.PtoCount(c));
+        Assert.Equal(answered + Period(c, QuicLoss.Handshake, 0), QuicLoss.Timer(c));
+        link.Now = QuicLoss.Timer(c);
+        c.Expire(link.Now);
+        Assert.Equal((0, 1), (QuicLoss.Probes(c, QuicLoss.Initial), QuicLoss.Probes(c, QuicLoss.Handshake)));
+        List<(byte[] Datagram, QuicPath Path)> probe = c.SendAll(link.Now);
+        List<QuicWire.Packet> packets = Read(link, true, probe.Select(x => x.Datagram));
+        Assert.Contains(packets, p => p.Header.Type == 2 && p.Frames.Any(f => f.Type == 0x01));
+        foreach ((byte[] d, QuicPath p) in probe)
+        {
+            link.Cross(true, d, p);
+        }
+
+        Assert.NotEqual(0UL, QuicLoss.Timer(s));                    // A.6: armed again once a datagram came
+        link.Run();
+        Assert.True(c.State == QuicApi.StateConnected && s.State == QuicApi.StateConnected, link.Describe());
+        Assert.Equal(0u, QuicLoss.PtoCount(c));
+        QuicLoss.AssertCounts(c);
+        QuicLoss.AssertCounts(s);
+    }
+
+    /// <summary>
+    /// The client's anti-deadlock PTO without Handshake keys (RFC 9002 6.2.2.1-3#3), and the backoff it keeps (A.7): the
+    /// client's first flight goes unanswered once, so its PTO runs out (backoff 1) and its probes bring the ClientHello again.
+    /// A forged server's Initial then only acknowledges the client's Initials - no ServerHello -, which leaves the client
+    /// nothing ack-eliciting in flight and no Handshake key: its backoff stays 1 (A.7: reset only once the server validated
+    /// its address, which an Initial's acknowledgment does not show) and its PTO is armed from that moment at twice the
+    /// period the acknowledgment's sample gives. At expiry it sends an Initial packet, ack-eliciting (a PING), in a datagram
+    /// of 1,200 octets at least - to earn the server more of its amplification allowance - so the padding it sends to do
+    /// so never goes without a frame that elicits an acknowledgment (RFC 9000 13.2.7-1).
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9002-6.2.2.1-3#1", "RFC9002-6.2.2.1-3#3", "RFC9000-13.2.7-1")]
+    public void BreaksTheDeadlockWithAPaddedInitial()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using QuicSide client = QuicPaths.Side(world, false);
+        ulong t = 1_000_000_000;
+        using QuicEndpoint c = QuicEndpoint.Connect(client, t);
+        List<byte[]> flight = c.Send(t);
+        byte[] odcid = QuicModel.ReadHeader(flight[0], 8)!.Dcid;
+        ulong probed = QuicLoss.Timer(c);
+        c.Expire(probed);
+        Assert.Equal(1u, QuicLoss.PtoCount(c));
+        flight.AddRange(c.SendAll(probed).Select(x => x.Datagram));
+        var track = new QuicWire.Track();
+        ulong[] pns = [.. flight.SelectMany(d => QuicWire.Read(d, true, null, [odcid], 8, track)).Select(p => p.Pn)];
+        byte[] ack = [.. Ack(pns), .. new byte[20]];
+        byte[] packet = QuicWire.Long(0, QuicApi.V1, c.Scid, ForgedServer.Id, [], 0, ack, QuicProtectTests.Aes128,
+            QuicWire.InitialSecrets(QuicApi.V1, odcid).Server);
+        ulong at = probed + 20_000;
+        c.Receive(packet, at);
+        Assert.Equal(0u, QuicLoss.ElicitingCount(c, QuicLoss.Initial));
+        Assert.Equal(1u, QuicLoss.PtoCount(c));
+        Assert.Equal(at + (2 * Period(c, QuicLoss.Initial, 0)), QuicLoss.Timer(c));
+        c.Expire(QuicLoss.Timer(c));
+        Assert.Equal(2u, QuicLoss.PtoCount(c));
+        Assert.Equal(1, QuicLoss.Probes(c, QuicLoss.Initial));
+        List<byte[]> probe = c.Send(QuicLoss.Timer(c));
+        byte[] datagram = Assert.Single(probe);
+        Assert.True(datagram.Length >= 1200, $"{datagram.Length}");
+        QuicWire.Packet initial = Assert.Single(QuicWire.Read(datagram, true, null, [odcid], 8, track));
+        Assert.Equal(0, initial.Header.Type);
+        Assert.Contains(initial.Frames, f => f.Type == 0x01);
+    }
+
+    /// <summary>
+    /// The Application space has no PTO until the handshake is confirmed (RFC 9002 6.2.1-7: the peer may not yet have the
+    /// keys to acknowledge it): a resuming client sends 0-RTT data of a stream with its first flight; on a link of 20 ms
+    /// delays the server's flight - which acknowledges no 0-RTT packet yet (the Application space's acknowledgment may wait
+    /// up to max_ack_delay) - comes 40 ms on, and the client sends its Finished. The 0-RTT packets' PTO, their send time
+    /// plus the period and the peer's max_ack_delay, would come 15 ms before the Finished's; the timer is the Finished's -
+    /// the Handshake space's - all the same.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9002-6.2.1-7")]
+    public void LeavesTheApplicationSpaceOutUntilConfirmed()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using var server = new QuicSide(world, true, maxEarlyData: 16384);
+        using var client = new QuicSide(world, false);
+        byte[] session;
+        ulong later;
+        using (var first = new QuicLink(client, server))
+        {
+            first.Run();
+            Assert.True(first.Client.State == QuicApi.StateConnected, first.Describe());
+            session = first.Client.SaveSession(0)!;
+            world.Tickets.Server.Now += 1000;
+            world.Tickets.Client.Now += 1000;
+            later = first.Now + 1_000_000;
+        }
+
+        using var link = new QuicLink(client, server, now: later, session: session, early: true) { Delay = 20_000 };
+        QuicEndpoint c = link.Client;
+        foreach ((byte[] d, QuicPath p) in c.SendAll(link.Now))
+        {
+            link.Cross(true, d, p);                                 // the ClientHello
+        }
+
+        // the 0-RTT data in a packet of its own: one ack-eliciting packet, whose acknowledgment may wait (two would be
+        // acknowledged at once - RFC 9000 13.2.2-4 - in the server's flight)
+        Assert.Equal(0, c.OpenStream());
+        Assert.Equal(0, c.Write(0, new byte[100], fin: true));
+        ulong early = link.Now;
+        foreach ((byte[] d, QuicPath p) in c.SendAll(link.Now))
+        {
+            link.Cross(true, d, p);
+        }
+
+        uint flying = QuicLoss.ElicitingCount(c, QuicLoss.Application);
+        Assert.Equal(1u, flying);
+        link.Now += link.Delay;
+        foreach ((byte[] d, QuicPath p) in link.Server!.SendAll(link.Now))
+        {
+            link.Cross(false, d, p);
+        }
+
+        link.Now += link.Delay;
+        ulong finished = link.Now;
+        Assert.NotEmpty(c.SendAll(link.Now));
+        Assert.Equal(flying, QuicLoss.ElicitingCount(c, QuicLoss.Application));    // the 0-RTT packets alone, unacknowledged
+        Assert.Equal(early, QuicLoss.ElicitingTime(c, QuicLoss.Application));
+        Assert.True(QuicLoss.ElicitingCount(c, QuicLoss.Handshake) > 0);
+        ulong mad = server.Config->Params.MaxAckDelay;
+        Assert.True(QuicLoss.ElicitingTime(c, QuicLoss.Application) + Period(c, QuicLoss.Application, mad)
+            < finished + Period(c, QuicLoss.Handshake, 0));
+        Assert.Equal(finished + Period(c, QuicLoss.Handshake, 0), QuicLoss.Timer(c));
+    }
+
+    /// <summary>
+    /// A space whose keys go leaves recovery (RFC 9002 6.4, 6.2.2-3): the server's datagrams are lost until the client's PTO
+    /// has run out, so the client's backoff stands at 1 or more when its first Handshake packet goes; with it the client's
+    /// Initial keys go (RFC 9001 4.9.1) - and with them its Initial records, loss time, PTO base, probes and CRYPTO window,
+    /// out of the bytes in flight, and the backoff back to 0 (discarded keys are progress). Once both sides are connected and
+    /// quiet neither holds anything of its Initial or Handshake space, and the counts agree with what is left.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9002-6.4-1#1", "RFC9002-6.2.2-3")]
+    public void ForgetsTheSpacesItDiscards()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using QuicSide server = QuicPaths.Side(world, true);
+        using QuicSide client = QuicPaths.Side(world, false);
+        using var link = new QuicLink(client, server);
+        uint backoff = 0;
+        bool checkedDiscard = false;
+        QuicPaths.Drive(link, deliver: (fromClient, d, p) =>
+        {
+            QuicEndpoint c = link.Client;
+            if (!fromClient && backoff == 0 && QuicLoss.PtoCount(c) == 0)
+            {
+                return false;                                       // the server's datagrams, till the client's PTO ran out
+            }
+
+            if (fromClient && !checkedDiscard && Read(link, true, [d]).Any(x => x.Header.Type == 2))
+            {
+                // the client's first Handshake packet went: its Initial space forgotten, the backoff reset
+                checkedDiscard = true;
+                Assert.True(backoff >= 1, $"{backoff}");
+                Assert.Equal(0u, QuicLoss.PtoCount(c));
+                Assert.Empty(QuicLoss.Records(c, QuicLoss.Initial));
+                Assert.Equal((0UL, 0UL, 0u, 0), (QuicLoss.LossTime(c, QuicLoss.Initial), QuicLoss.ElicitingTime(c, QuicLoss.Initial),
+                    QuicLoss.ElicitingCount(c, QuicLoss.Initial), QuicLoss.Probes(c, QuicLoss.Initial)));
+                QuicLoss.AssertCounts(c);
+            }
+
+            backoff = Math.Max(backoff, QuicLoss.PtoCount(c));
+            return true;
+        });
+        Assert.True(checkedDiscard, link.Describe());
+        Assert.True(link.Client.State == QuicApi.StateConnected && link.Server!.State == QuicApi.StateConnected, link.Describe());
+        foreach (QuicEndpoint e in new[] { link.Client, link.Server! })
+        {
+            foreach (int space in new[] { QuicLoss.Initial, QuicLoss.Handshake })
+            {
+                Assert.Empty(QuicLoss.Records(e, space));
+                Assert.Equal((0UL, 0UL, 0u, 0), (QuicLoss.LossTime(e, space), QuicLoss.ElicitingTime(e, space),
+                    QuicLoss.ElicitingCount(e, space), QuicLoss.Probes(e, space)));
+                (ulong next, ulong end) = QuicLoss.CryptoWindow(e, space);
+                Assert.Equal((0UL, 0UL), (next, end));
+            }
+
+            QuicLoss.AssertCounts(e);
+        }
+    }
+
+    /// <summary>
+    /// Every flight of the handshake lost once is recovered (RFC 9002 6.2.4; RFC 9000 13.3): the client's first flight, the
+    /// server's, the client's Finished, the server's HANDSHAKE_DONE - sent again until acknowledged (13.3-3.16). In each case
+    /// the handshake completes and is confirmed (the client's Handshake space forgotten: HANDSHAKE_DONE came), and a stream
+    /// carries data both ways after.
+    /// </summary>
+    /// <param name="what">The flight lost.</param>
+    [Theory]
+    [InlineData("the client's first flight")]
+    [InlineData("the server's first flight")]
+    [InlineData("the client's Finished")]
+    [InlineData("HANDSHAKE_DONE")]
+    [Requirement("RFC9000-13.3-3.16")]
+    public void RecoversEveryLostFlightOfTheHandshake(string what)
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        // (seeded draws: the flights packetized the same every run - CompletesOverALossyLink's note)
+        using QuicSide server = QuicPaths.Side(world, true, random: new RandomScript { Seeded = new Random(1000) });
+        using QuicSide client = QuicPaths.Side(world, false, random: new RandomScript { Seeded = new Random(1001) });
+        using var link = new QuicLink(client, server) { ServerConsumes = true };
+        link.Client.AutoConsume = true;
+        int lostCount = 0;
+        ulong? burst = null;                                        // the clock of the burst being lost
+        QuicPaths.Drive(link, deliver: (fromClient, d, p) =>
+        {
+            if (burst is { } at && at != link.Now)
+            {
+                return true;                                        // the burst that held it went: the rest crosses
+            }
+
+            List<QuicWire.Packet> packets = Read(link, fromClient, [d]);
+            bool hit = what switch
+            {
+                "the client's first flight" => fromClient && packets.Any(x => x.Header.Type == 0 && x.Frames.Any(f => f.Type == 0x06)),
+                "the server's first flight" => !fromClient && packets.Any(x => x.Frames.Any(f => f.Type == 0x06)),
+                "the client's Finished" => fromClient && packets.Any(x => x.Header.Type == 2 && x.Frames.Any(f => f.Type == 0x06)),
+                _ => !fromClient && packets.Any(x => x.Frames.Any(f => f.Type == 0x1e)),
+            };
+            if (!hit && burst is null)
+            {
+                return true;
+            }
+
+            burst = link.Now;                                       // every datagram of that burst is lost with it
+            lostCount++;
+            return false;
+        });
+        Assert.True(lostCount > 0, link.Describe());
+        Assert.True(link.Client.State == QuicApi.StateConnected && link.Server!.State == QuicApi.StateConnected, link.Describe());
+        Assert.Empty(QuicLoss.Records(link.Client, QuicLoss.Handshake));
+        Assert.Equal(0u, QuicLoss.ElicitingCount(link.Client, QuicLoss.Handshake));
+        long stream = link.Client.OpenStream();
+        byte[] data = [.. Enumerable.Range(0, 5000).Select(i => (byte)i)];
+        Assert.Equal(0, link.Client.Write((ulong)stream, data, fin: true));
+        QuicPaths.Drive(link);
+        (byte[] got, bool fin) = link.Server.Delivered((ulong)stream);
+        Assert.True(fin && got.AsSpan().SequenceEqual(data), $"{got.Length} of {data.Length}, fin {fin}");
+        QuicLoss.AssertCounts(link.Client);
+        QuicLoss.AssertCounts(link.Server);
+    }
+
+    /// <summary>
+    /// A whole connection over a lossy link (RFC 9002 6; RFC 9000 13.3): every datagram either way lost at a rate, by a seed -
+    /// the handshake, then 64 KB each way on a stream of each side with the FIN - completes with every octet delivered in
+    /// order and nothing more; at the end, both sides' counts agree with their records.
+    /// </summary>
+    /// <param name="seed">The loss pattern's seed.</param>
+    /// <param name="percent">The loss rate, percent of datagrams.</param>
+    [Theory]
+    [InlineData(1, 5)]
+    [InlineData(2, 10)]
+    [InlineData(3, 20)]
+    [InlineData(4, 30)]
+    [InlineData(5, 40)]
+    public void CompletesOverALossyLink(int seed, int percent)
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        // (both sides drawing from seeded generators: the same packets every run, so the seed's pattern loses the same
+        // ones - drawn from the system, a signature's length moves the flight's packets and the pattern with them)
+        using QuicSide server = QuicPaths.Side(world, true, more: c => c->Params.MaxIdleTimeout = 600_000,
+            random: new RandomScript { Seeded = new Random((seed * 2) + 1000) });
+        using QuicSide client = QuicPaths.Side(world, false, more: c => c->Params.MaxIdleTimeout = 600_000,
+            random: new RandomScript { Seeded = new Random((seed * 2) + 1001) });
+        using var link = new QuicLink(client, server) { ServerConsumes = true };
+        link.Client.AutoConsume = true;
+        var random = new Random(seed);
+        bool Deliver(bool fromClient, byte[] d, QuicPath p) => random.Next(100) >= percent;
+        QuicPaths.Drive(link, rounds: 400, horizon: 120_000_000, deliver: Deliver);
+        Assert.True(link.Client.State == QuicApi.StateConnected && link.Server!.State == QuicApi.StateConnected, link.Describe());
+        byte[] up = new byte[64 * 1024], down = new byte[64 * 1024];
+        new Random(seed + 100).NextBytes(up);
+        new Random(seed + 200).NextBytes(down);
+        long mine = link.Client.OpenStream(), theirs = link.Server.OpenStream();
+        Assert.Equal(0, link.Client.Write((ulong)mine, up, fin: true));
+        Assert.Equal(0, link.Server.Write((ulong)theirs, down, fin: true));
+        QuicPaths.Drive(link, rounds: 4000, horizon: 120_000_000, deliver: Deliver);
+        (byte[] got, bool fin) = link.Server.Delivered((ulong)mine);
+        Assert.True(fin && got.AsSpan().SequenceEqual(up), $"{got.Length} of {up.Length}, fin {fin}");
+        (got, fin) = link.Client.Delivered((ulong)theirs);
+        Assert.True(fin && got.AsSpan().SequenceEqual(down), $"{got.Length} of {down.Length}, fin {fin}");
+        QuicLoss.AssertCounts(link.Client);
+        QuicLoss.AssertCounts(link.Server);
+    }
+}

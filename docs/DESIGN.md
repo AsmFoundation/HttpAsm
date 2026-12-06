@@ -6906,7 +6906,141 @@ and the approved architecture review of that day, section 1):
           25,568 at the best tier. `tests/native/ct.c`: the key update chained to generation 2 and a packet sealed and
           opened under it, memcheck clean at v1, v2 and v3 (the connection's own key update code only copies its secrets
           and hands them to that update).
-   5. **Recovery and congestion control,** the simulator, and the default measured.
+   5. **Recovery and congestion control,** the simulator, and the default measured. Built in sub-steps, each its own
+      commit and CI run, as 4's: 5a recovery - loss detection, the probe timeout, retransmission by frame (RFC 9002 5-6
+      and its appendix A; RFC 9000 13.3), with the acknowledgments we send named beside it (RFC 9000 13.2); 5b the
+      controller interface, NewReno, pacing, ECN and persistent congestion (RFC 9002 7, RFC 9000 13.4); 5c CUBIC (RFC
+      9438) and HyStart++ (RFC 9406); 5d Careful Resume (RFC 9959); 5e the simulator and the default measured.
+      - **5a, recovery** (done 2026-12-06). Both roles declare packets lost by RFC 9002's two thresholds, probe on a
+        timeout that doubles, send again what a lost or probed packet carried - frame by frame, each kind by its own
+        rule - and forget the packets of a space whose keys go. Nothing waits on a congestion window yet (5b).
+        - *The API* (`httpasm.h`): no new call. `httpasm_quic_deadline` names the loss detection timer too (a loss by
+          time, or the probe timeout - a client's anti-deadlock one included), `httpasm_quic_expire` runs it, and
+          `httpasm_quic_send` sends what is owed again before anything new and the probes a timeout owes; a connection
+          8,488 octets (conn.inc's 5a tail); a stream's slot 512 octets (its recovery window: `config.memory` 256 octets
+          more a stream).
+        - *The files*: `quic/quic_loss.asm` - RFC 9002 appendix A routine by routine over 4a-2's sent records
+          (OnPacketSent, OnAckReceived's end, DetectAndRemoveLostPackets, SetLossDetectionTimer, GetPtoTimeAndSpace,
+          GetLossTimeAndSpace - A.8's pseudo-code takes a later space's unset time for an earlier one's: the earliest
+          set one is what it means -, OnLossDetectionTimeout, OnPacketNumberSpaceDiscarded,
+          PeerCompletedAddressValidation); one release path for every way a record leaves flight (acknowledged, lost,
+          pushed out of a full ring, forgotten), so the bytes in flight and each space's ack-eliciting count stay exact
+          whatever order things come in; the timer kept rather than recomputed at each deadline (A.8's anti-deadlock
+          timeout counts from when it was armed); a backed-off period held at 2^62 microseconds, and a time past the
+          clock's end none. 5a's parts of `quic_ack.asm` (each newly acknowledged record released through that path; the
+          loss pass after an ACK frame that newly acknowledged something; a full Initial or Handshake ring's oldest
+          record taken for lost - no ring would hold it again; a HANDSHAKE_DONE acknowledged), `quic_flow.asm`
+          (`ha_quic_frames_lost`, each frame kind's rule; a stream's recovery window - two offsets, msquic's way - sent
+          before anything new, past what was acknowledged since, asking no flow-control credit; a FIN owed again while
+          unacknowledged), `quic_cid.asm` (`ha_quic_ids_lost`), `quic_send.asm` (CRYPTO's recovery window before new
+          CRYPTO; a probe with nothing to carry a PING; probes counted down per ack-eliciting packet, DPLPMTUD's and
+          another path's probing packets aside; a server's timer judged again once its datagrams are counted against the
+          amplification limit), `quic_stream.asm` (the 512-octet slot; a reset stream's window emptied),
+          `quic_crypto.asm` (a discarded space forgotten), `quic_recv.asm` (a Retry, a Version Negotiation and a refused
+          0-RTT start recovery over; a server's timer armed again by a datagram that may lift its limit),
+          `quic_conn.asm` (the timer in the deadline and the expiry).
+        - *Recovery as built*: kPacketThreshold 3; kTimeThreshold 9/8 of the larger of the latest and smoothed RTT
+          (kInitialRtt, 333 ms, before any sample), never under kGranularity, 1 ms; the PTO period smoothed + max(4
+          rttvar, 1 ms), the peer's max_ack_delay in the Application space alone, doubled per timeout in a row; armed
+          over the spaces with ack-eliciting packets in flight - the Application space once the handshake is confirmed
+          -, none for a server at its amplification limit, and a client's anti-deadlock timeout with nothing in flight
+          while it is unsure the server validated its address (no Handshake packet of its acknowledged, not confirmed);
+          the backoff reset by an acknowledgment that newly acknowledges (a client's Initial one aside: A.7) and by keys
+          discarded. At expiry two probes go in the space whose timeout ran out and one in each other space with packets
+          in flight, each reclaiming the oldest packets not reclaimed yet - their content queued again, the packets left
+          in flight (6.2-3: a timeout declares nothing lost); a probe with nothing to carry is a PING, a client's
+          anti-deadlock probe a Handshake PING or a padded Initial. DPLPMTUD probes and another path's probing packets
+          are in flight but outside the PTO's count (ngtcp2's way for the first: RFC 8899's PROBE_TIMER decides their
+          fate; path validation times its own challenges).
+        - *Retransmission by frame* (RFC 9000 13.3): CRYPTO octets into their space's recovery window, STREAM octets
+          into their stream's (not once the sending part is reset or done; its FIN owed again unless acknowledged);
+          RESET_STREAM unchanged until acknowledged; STOP_SENDING while the stream is stopped and its receiving part not
+          over; MAX_STREAM_DATA, MAX_DATA and MAX_STREAMS when the lost value is still the newest (MAX_STREAM_DATA not
+          once the size is known, the stream stopped or reset), the frame carrying the value as it stands; the BLOCKED
+          frames while still blocked at that limit; NEW_CONNECTION_ID while the ID is ours and not retired;
+          RETIRE_CONNECTION_ID until acknowledged; HANDSHAKE_DONE until a copy is acknowledged; NEW_TOKEN with a fresh
+          token; never DATAGRAM, PING, PADDING, ACK, PATH_CHALLENGE, PATH_RESPONSE or CONNECTION_CLOSE. A reclaimed
+          packet's later loss moves the streams' in-flight counts alone (the probe holds its content); a late
+          acknowledgment of a packet declared lost is taken for nothing (its content went again: the spurious resend RFC
+          9002 allows).
+        - *The acknowledgments we send* (RFC 9000 13.2: 4a-2's rules, named with recovery): an ack-eliciting packet in
+          order within our max_ack_delay, alone in an ACK-only packet once; out of order or after a gap, or a second
+          ack-eliciting one, at once; several taken before a send in one frame, the newest its Largest Acknowledged;
+          with other frames whenever there are any; never a packet of its own for packets that elicit nothing, which are
+          still acknowledged at least once; each ACK in its own space, 0-RTT's in 1-RTT packets; ACK Delay the delay we
+          control. And the RTT samples we take (RFC 9002 5): only from an ACK frame whose Largest Acknowledged is newly
+          acknowledged and was ack-eliciting; the peer's max_ack_delay ignored until the handshake is confirmed.
+        - *Decided, not taken* (the step 12 registry gate records each): RFC 9000 13.2.1-5#2 (an ACK goes with outgoing
+          frames for packets that elicit nothing too: 13.2-2's SHOULD instead); 13.2.3-3 (acknowledged ranges kept: they
+          are bounded, the lowest dropped into the floor - 12.3-11 - when the set fills); 13.2.3-4 (as many ranges as
+          fit); 13.2.5-2#2 and RFC 9002 5.3-8 (a packet held for its keys - 4a-2's four slots - is taken in the call
+          that brought them, its arrival time not kept: its ACK Delay and the sample its ACK gives count from then;
+          keeping the time would mean taking it under a clock that went back, which every timer it arms reads); RFC 9002
+          5.2-6#1, 5.3-4, 5.3-7.1, 6.1-5, 6.1.2-8 (no adaptive thresholds), 6.2.2-1#1 (5d's Careful Resume keeps what a
+          resumption knows), 6.2.2-2#1 (6.2.2-2#2 met: samples come from ACK frames alone), 6.2.3-2, 6.2.4-4#1 and #3 (a
+          probe carries the oldest unacknowledged packets' content first - 13.3-4's priority - and new data after it
+          while room is left), 6.2.4-6, 6.3-3#1 and #2. Left to 5b: RFC 9000 13.3-7 and 13.2.1-9, RFC 9002 5.2-5, and
+          the rest of 7 and of RFC 9000 13.4.
+        - *Found on the way* (each with the test or check that showed it): DPLPMTUD probes and another path's probing
+          packets first armed the PTO - an idle connection whose probe its size lost was probed for nothing, and a path
+          validation's challenge sent again counted for the active path (the first build's twenty failing tests:
+          QR_PROBE and QR_ALTERNATE now keep out of the count); a server's datagram is counted against the amplification
+          limit after its packets are recorded, so the timer the records armed outlived the limit - judged again once
+          the datagrams are counted (BreaksTheDeadlockWithAHandshakeProbe); the receive path judged the server's path
+          after the datagram, when a Handshake packet had validated it already - now before (the same test); two of 4c's
+          tests (IgnoresAnswersForAPathItLeft, the late answer after the search ended) kept passing for another reason
+          once 5a declared their probes lost before the answers came - reworked so the answers come while the probes are
+          in flight (a forged PATH_RESPONSE; a server silent from the search's last probe on), and the path-gone, epoch
+          and search-ended checks are run again; a stream's turn in a packet is one STREAM frame, so with a PLPMTU past
+          16 KB a packet carries at most 16,383 octets of one stream (SendsDataAgainInFramesTheLengthCanSay; the
+          datapath's step to judge); a record of an ACK-only packet, which the ring drops once a later number is
+          acknowledged (4a-2), can leave a loss time behind it - the detection runs before the compaction - for one
+          timer run that declares nothing (SendsADueAcknowledgmentBesideALossTimer; 5b, which counts in-flight losses,
+          decides such records' fate); the lossy tests' coverage moved from run to run - a hedged ECDSA signature's DER
+          length moves the server's flight, and the loss pattern with it - so they draw from seeded generators now
+          (`RandomScript.Seeded`: four markers had flipped between two coverage runs of the same tree), and a branch
+          that only some runs had reached - a confirmed connection's close refusing an Initial space it still holds
+          (`ha_quic_wants`) - has a deterministic test now
+          (`QuicCloseTests.ClosesIn1RttAloneOnceConfirmedWithItsInitialKeyHeld`: a client confirmed by a forged server
+          before its Finished went). Mutation testing's first run asked for the tests below.
+        - *Proven by* `QuicRecoveryTests` (85 cases: thresholds, timers and backoff; the handshake's spaces and the
+          anti-deadlock timeout; every frame kind lost and sent again, and every rule that makes one moot; a lossy link
+          carrying 64 KB each way under five seeds; the acknowledgments we send; the edges mutation found), and 4b's and
+          4c's tests restated where 5a changed what they saw, at every tier - each packet read back from the wire by the
+          tests' own reader, or forged under the peer's real keys, the counts recovery keeps checked against its records
+          whenever a call returns. 64 of the 86 rows in 5a's sections (RFC 9002 5-6, RFC 9000 13.2-13.3) named by tests,
+          the other 22 decided above. Coverage: every block and edge of `quic_loss.asm` and of 5a's parts of the others
+          run or listed in `tests/coverage/unreachable.tsv` (`quic_loss.asm`: 62 of its 63 blocks and 125 of its 128
+          edges run, the rest listed; 5a's section of the list 11 entries, 8 proofs that no input reaches the branch and
+          3 rare), and the test app's three runs at v1, v2 and v3, each drawing its own randoms, reaching the same
+          markers; eight entries of earlier steps dropped - 5a's paths reaching seven, the quic_conn corpus merged in 5a
+          the eighth (a NEW_CONNECTION_ID's room check) - and one restated (a RETIRE_CONNECTION_ID's room). Mutation
+          testing (152 mutants): 127 caught by the first run; of the 25 left, 18 caught once the tests they asked for
+          were written (a reclaimed packet's later loss owing nothing; HANDSHAKE_DONE acknowledged before its probe; the
+          anti-deadlock timer stopped by an acknowledgment of packet 0; the PTO's base after a later acknowledgment; a
+          discarded space's loss time; an ACK-only record leaving flight as the ring drops it; another path's challenge
+          beside a timeout's probes; lost octets kept owed when the rest is acknowledged; the only MAX_DATA sent again;
+          a BLOCKED frame for a new limit not doubled; the timer armed when a datagram lifts a server's limit; an ACK
+          made due beside a loss timer; a lost copy of an acknowledged retirement; a wrapped backoff under 2^62; the
+          earlier of two spaces' loss times; the probes a Retry forgets; CRYPTO's window widened downward), 5 equivalent
+          and 2 rare, each documented in the source (the writer's own moot check for MAX_STREAM_DATA; the window's start
+          moved past the prefix by its reader, twice; a reset stream's window, which no reader takes; a packet that
+          elicits nothing in a probing space; the PING with no room; an ID retired in the call that loses its
+          NEW_CONNECTION_ID, with the events array full). `tests/fuzz/quic_conn.c` extended: a recorded peer's datagram
+          lost on the way as an act of its own, so the connection meets the peer's later datagrams across the gap and
+          recovers, and after every call recovery's counts checked against its records - the bytes in flight, each
+          space's ack-eliciting packets - white-box, the build stopping if the connection's layout moves; two lossy
+          openings as seeds; 657,471 inputs in ten minutes, no finding, the corpus merged to 471 inputs. Interop
+          (`quicossl`), 10 of 10 against OpenSSL 3.5.9's QUIC, its key update cases unspaced now: the 250 ms 4d put
+          between updates are gone, recovery sending again whatever OpenSSL's early update makes it drop.
+          `tests/native/stack.c`: a client taking acknowledgments past its lost first stream packet - the loss declared
+          inside the receive, its frames queued again down to the stream's recovery window - and sending those octets
+          again, 15,728 octets deep at v1 and 24,736 at the best tier (under 4b's and 4a-2's deepest).
+          `tests/native/ct.c` unchanged - recovery handles no secret: its records hold numbers, sizes and times, and
+          what it sends again goes through 4a-2's sealing - and memcheck clean over it at v1, v2 and v3, the negative
+          control's secret branch reported as it must be. No benchmark row covers 5a's code: the quic suite times packet
+          protection, which 5a leaves as it was (`quic_protect.asm` and `quic_wire.asm` untouched); the connection's
+          paths are measured with the controllers in 5e's simulator and whole in step 10.
    6. **The datapath:** UDP sockets, the BPF steering, GRO and GSO, the cmsgs, the timer heap,
       IPv6, both backends.
    7. **HTTP/3:** QPACK, HTTP/3's frames and rules, the engine, Alt-Svc.

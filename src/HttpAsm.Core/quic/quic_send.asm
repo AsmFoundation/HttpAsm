@@ -50,6 +50,13 @@
 ; and a datagram that holds one is expanded to 1,200 octets within the limit. The caller calls
 ; httpasm_quic_send again until it answers 0. Each packet's record names its path slot and the path
 ; generation it went under (RTT samples: 9.4-1).
+;
+; (5a) Recovery (quic/quic_loss.asm): CRYPTO octets declared lost or reclaimed by a PTO - the space's
+; recovery window - go before any new CRYPTO octet (RFC 9000 13.3-4); a space that owes PTO probes
+; (RFC 9002 6.2.4) has something due, and a packet of it that carries nothing ack-eliciting otherwise
+; gets a PING (6.2.4-5), every probe being ack-eliciting (6.2.4-1#3); each ack-eliciting packet a space
+; sends counts one of its probes off. Probes are owed by a count, not built here: what they carry is
+; what the space has due, the reclaimed content first.
 ; =============================================================================
 default rel
 %include "httpasm_core.inc"
@@ -75,6 +82,7 @@ extern ha_quic_path_label
 extern ha_quic_pmtu_due
 extern ha_quic_pmtu_sent
 extern ha_quic_ku_limit
+extern ha_quic_loss_timer
 
 QS_GCM_LIMIT        equ HA_QUIC_GCM_LIMIT   ; AES-GCM's confidentiality limit, packets (RFC 9001 6.6;
                                     ; the seal's own QP_GCM_LIMIT)
@@ -244,6 +252,20 @@ httpasm_quic_send:
     mov     r15d, 1
     mov     [rsp], rax
 .told:
+    ; (5a) A server not yet sure of the client's address: its loss detection timer was armed as each packet
+    ; was recorded, before ha_quic_path_sent counted the packet's datagram against the amplification
+    ; allowance (a datagram counts once it is whole) - judged again now, so an allowance spent disarms the
+    ; PTO (RFC 9002 6.2.2.1-1: nothing could be sent at its expiry) until a datagram from the client
+    ; lifts it (httpasm_quic_receive arms it again).
+    test    r15, r15
+    jz      .burst                          ; (nothing went: nothing changed)
+    test    dword [rbx + ha_quic_conn.flags], QF_SERVER
+    jz      .burst
+    QPATH   rax
+    test    dword [rax + ha_quic_pth.flags], PF_VALIDATED
+    jnz     .burst
+    call    ha_quic_loss_timer
+.burst:
     test    rbp, rbp
     jz      .written
     ; The burst: its segment size the first datagram's (every one but the last is full).
@@ -411,7 +433,8 @@ ha_quic_probe_out:
 ; ha_quic_wants - whether a packet number space has something to send now.
 ;   In: rbx the connection, esi the space. Out: eax 1 or 0; edx 1 when what is due is
 ;   ack-eliciting (CRYPTO, HANDSHAKE_DONE, NEW_TOKEN; (4b) stream and control frames; (4c) the
-;   active path's PATH_RESPONSE or PATH_CHALLENGE), else 0. Clobbers rcx, rdi, r8, r9.
+;   active path's PATH_RESPONSE or PATH_CHALLENGE; (5a) CRYPTO octets to send again, a probe owed),
+;   else 0. Clobbers rcx, rdi, r8, r9.
 ; -----------------------------------------------------------------------------
 align 16
 ha_quic_wants:
@@ -461,6 +484,12 @@ ha_quic_wants:
 .open:
     cmp     dword [rbx + ha_quic_conn.state], QC_CLOSING
     jae     .done                           ; closing, its close sent: nothing until a packet comes
+    ; (5a) CRYPTO octets to send again, and a probe a PTO owes here (quic_loss.asm).
+    mov     rax, [rbx + ha_quic_conn.crypto_rec_next + rsi * 8]
+    cmp     rax, [rbx + ha_quic_conn.crypto_rec_end + rsi * 8]
+    jb      .eliciting
+    cmp     byte [rbx + ha_quic_conn.probes + rsi], 0
+    jne     .eliciting
     imul    ecx, esi, ha_quic_crypto_size
     mov     rax, [rbx + ha_quic_conn.crypto + rcx + ha_quic_crypto.send_next]
     cmp     rax, [rbx + ha_quic_conn.crypto + rcx + ha_quic_crypto.send_length]
@@ -880,15 +909,22 @@ ha_quic_packet_out:
     rep     movsb
     or      qword [rsp + PO_FLAGS], QR_TOKEN | QR_ACK_ELICITING | QR_IN_FLIGHT
 .crypto:
-    ; CRYPTO (19.6): what TLS queued that was never sent, as much as fits - its offset, a 2-octet
-    ; length, the octets. The room is exact, so a packet with more to carry than room ends at its
-    ; room's end.
+    ; CRYPTO (19.6): (5a) the space's recovery window first - octets declared lost or reclaimed by a
+    ; PTO, sent again before anything new (RFC 9000 13.3-4) -, else what TLS queued that was never sent;
+    ; as much as fits - its offset, a 2-octet length, the octets. The room is exact, so a packet with
+    ; more to carry than room ends at its room's end.
     imul    eax, [rsp + PO_SPACE], ha_quic_crypto_size
     lea     r8, [rbx + ha_quic_conn.crypto + rax]
+    mov     r9, [rsp + PO_SPACE]
+    mov     rax, [rbx + ha_quic_conn.crypto_rec_next + r9 * 8]
+    mov     rcx, [rbx + ha_quic_conn.crypto_rec_end + r9 * 8]
+    sub     rcx, rax                        ; octets to send again
+    ja      .crypto_room
     mov     rax, [r8 + ha_quic_crypto.send_next]
     mov     rcx, [r8 + ha_quic_crypto.send_length]
     sub     rcx, rax                        ; never sent
     jz      .flow
+.crypto_room:
     mov     rdx, r13
     sub     rdx, rdi
     sub     rdx, 1 + 2 + 1                  ; the type, the length, the offset's first octet
@@ -926,23 +962,51 @@ ha_quic_packet_out:
     mov     rsi, [r8 + ha_quic_crypto.send] ; (r8 kept: the writer clobbers rcx and rdx alone)
     add     rsi, [rsp + PO_CRYPTO_OFFSET]
     rep     movsb
+    ; What the frame took moves on: the window's start for octets below what was ever sent (the
+    ; window's), else the next new offset.
     mov     rax, [rsp + PO_CRYPTO_LENGTH]
+    mov     rcx, [rsp + PO_CRYPTO_OFFSET]
+    cmp     rcx, [r8 + ha_quic_crypto.send_next]
+    jb      .crypto_resent
     add     [r8 + ha_quic_crypto.send_next], rax
+    jmp     .crypto_taken
+.crypto_resent:
+    mov     rcx, [rsp + PO_SPACE]
+    add     [rbx + ha_quic_conn.crypto_rec_next + rcx * 8], rax
+.crypto_taken:
     or      qword [rsp + PO_FLAGS], QR_CRYPTO | QR_ACK_ELICITING | QR_IN_FLIGHT
 .flow:
     ; (4b) The Application space's frames of quic_flow.asm, each recorded: control frames, DATAGRAM
     ; frames, stream data (0-RTT and 1-RTT packets; Initial and Handshake ones carry none).
     cmp     ebp, HTTPASM_QUIC_HANDSHAKE
-    je      .padding
+    je      .pto_ping
     cmp     ebp, HTTPASM_QUIC_INITIAL
-    je      .padding
+    je      .pto_ping
     call    ha_quic_flow_out                ; (rdi the cursor, r13 the end: rdi moves on)
     test    eax, eax
-    jz      .padding
+    jz      .pto_ping
     shl     rax, 32
     or      rax, rdx
     mov     [rsp + PO_FRAMES], rax
     or      qword [rsp + PO_FLAGS], QR_FRAMES | QR_ACK_ELICITING | QR_IN_FLIGHT
+.pto_ping:
+    ; (5a) A probe owed in the space (RFC 9002 6.2.4) must be ack-eliciting (6.2.4-1#3): a packet that
+    ; carries nothing ack-eliciting otherwise - no data to send again or new, the probe's "nothing to
+    ; send" case (6.2.4-5) - carries a PING. One the room cannot take leaves the probe owed for the
+    ; next packet.
+    test    qword [rsp + PO_FLAGS], QR_ACK_ELICITING
+    jnz     .padding
+    mov     rax, [rsp + PO_SPACE]
+    cmp     byte [rbx + ha_quic_conn.probes + rax], 0
+    je      .padding
+    ; (Mutation testing's SE8 - no room check, the PING written at the room's end - survives on a rare path
+    ; alone: the frames before it ending on the room's last octet with a probe owed - the coverage list's jae
+    ; .padding entry.)
+    cmp     rdi, r13
+    jae     .padding
+    mov     byte [rdi], HTTPASM_QUIC_FRAME_PING
+    inc     rdi
+    or      qword [rsp + PO_FLAGS], QR_ACK_ELICITING | QR_IN_FLIGHT
     jmp     .padding
 .probe:
     ; (4c) A DPLPMTUD probe: PING and PADDING to its size alone (14.4: what a larger packet carries is
@@ -958,7 +1022,7 @@ ha_quic_packet_out:
     call    ha_quic_path_frames
     test    eax, eax
     jz      .nothing
-    or      qword [rsp + PO_FLAGS], QR_ACK_ELICITING | QR_IN_FLIGHT
+    or      qword [rsp + PO_FLAGS], QR_ACK_ELICITING | QR_IN_FLIGHT | QR_ALTERNATE   ; ((5a) outside the PTO)
     jmp     .padding
 .close:
     ; CONNECTION_CLOSE (19.19): a transport's, 0x1c, with its frame type and reason; an
@@ -1094,6 +1158,21 @@ ha_quic_packet_out:
     mov     r11, [rsp + PO_FRAMES]
     call    ha_quic_sent
     inc     qword [r14 + ha_quic_space.next_pn]
+    ; (5a) An ack-eliciting packet of a space that owes PTO probes is one of them (RFC 9002 6.2.4) -
+    ; recorded or not (an Application packet the full ring left unrecorded still went). DPLPMTUD's
+    ; probes and another path's probing packets answer to timers of their own, not to a PTO.
+    ; (A space that owes probes writes no packet that elicits nothing - .pto_ping adds a PING to it - but one
+    ; whose frames took its room to the last octet, the rare path above: only there could this test, which
+    ; mutation testing's SE11 removes, tell a packet from a probe.)
+    test    qword [rsp + PO_FLAGS], QR_ACK_ELICITING
+    jz      .probed
+    test    dword [rsp + PO_MODE], PM_PROBE | PM_ALTERNATE
+    jnz     .probed
+    mov     rax, [rsp + PO_SPACE]
+    cmp     byte [rbx + ha_quic_conn.probes + rax], 0
+    je      .probed
+    dec     byte [rbx + ha_quic_conn.probes + rax]
+.probed:
     ; (4d) The first ack-eliciting packet sent since the last packet taken starts the idle timer
     ; again (RFC 9000 10.1-2); the ones after it do not, so a peer that stopped answering still
     ; times out however much we send.

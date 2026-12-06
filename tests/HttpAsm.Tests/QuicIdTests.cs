@@ -267,11 +267,18 @@ public sealed unsafe class QuicIdTests
         Assert.Equal(3UL, fresh.A);
         int mark = link.Wire.Count;
         link.Run();
-        Assert.Equal([3UL], QuicPaths.FramesOf(link, false, 0x18, mark).Select(f => f.Frame.V1));
+        // The replacement's frame, and only it. (Since M4 step 5a it may go more than once: the forged packet's number,
+        // 300, is one the real client never sent, so the server's acknowledgment of it closes the client (RFC 9000 13.1-3),
+        // which acknowledges nothing after - and the server's PTO sends the unacknowledged frame again, as it should.)
+        List<ulong> issued = [.. QuicPaths.FramesOf(link, false, 0x18, mark).Select(f => f.Frame.V1)];
+        Assert.NotEmpty(issued);
+        Assert.All(issued, n => Assert.Equal(3UL, n));
 
-        // the retired ID routes nothing now; retiring it again is nothing
+        // the retired ID routes nothing now - the packet sent to it not taken (5a: read from the largest number taken, as
+        // the server's probes may be due at any send) -; retiring it again is nothing
+        ulong largest = QuicPaths.LargestReceived(link.Server);
         link.Server.Receive(ToServer(link, 301, [0x01], one.Data), link.Now);
-        Assert.Empty(link.Server.Send(link.Now + 100_000));
+        Assert.Equal(largest, QuicPaths.LargestReceived(link.Server));
         Assert.DoesNotContain(link.Server.Receive(ToServer(link, 302, Rcid(1)), link.Now), v => v.Kind == QuicApi.EventRetiredId);
         Assert.Equal(QuicApi.StateConnected, link.Server.State);
 

@@ -1025,6 +1025,63 @@ ha_quic_ids_acked:
 .end:
 
 ; -----------------------------------------------------------------------------
+; ha_quic_ids_lost - (5a) a NEW_CONNECTION_ID or RETIRE_CONNECTION_ID whose packet was declared lost or
+; reclaimed by a PTO (quic_flow.asm's ha_quic_frames_lost), owed again (RFC 9000 13.3: "New connection
+; IDs are sent in NEW_CONNECTION_ID frames and retransmitted if the packet containing them is lost";
+; "Retired connection IDs are sent in RETIRE_CONNECTION_ID frames and retransmitted if the packet
+; containing them is lost"): our ID while it is ours and the peer has not retired it (an entry gone, or
+; OI_RETIRED, means the peer had it and let it go - nothing to send); the retirement while it is not
+; acknowledged (PI_RETIRING: the entry is forgotten once one is - ha_quic_ids_acked). The frame sent again
+; is the same: our ID's entry and the retired number do not change.
+;   In: rbx the connection, rsi the sequence number, r8d the kind (SK_NEW_ID or SK_RETIRE_ID). Clobbers
+;   rax, rcx.
+; -----------------------------------------------------------------------------
+global ha_quic_ids_lost:function hidden (ha_quic_ids_lost.end - ha_quic_ids_lost)
+align 16
+ha_quic_ids_lost:
+    cmp     r8d, SK_NEW_ID
+    jne     .retired
+    lea     rax, [rbx + ha_quic_conn.our_ids]
+    mov     ecx, HA_QUIC_OUR_IDS
+.ours:
+    test    byte [rax + ha_quic_ourid.flags], OI_USED
+    jz      .ours_next
+    cmp     rsi, [rax + ha_quic_ourid.seq]
+    jne     .ours_next
+    ; (OI_RETIRED lives within the call that took the RETIRE_CONNECTION_ID alone: that call's report pass
+    ; writes the entry's flags whole as OI_SPENT, so an OI_OWED set beside it - mutation testing's CI2 -
+    ; reaches a writer only when the RETIRED_ID event found the array full and waits: a rare path.)
+    test    byte [rax + ha_quic_ourid.flags], OI_RETIRED
+    jnz     .done                           ; the peer retired it: it had it
+    or      byte [rax + ha_quic_ourid.flags], OI_OWED
+    ret
+.ours_next:
+    add     rax, HA_QUIC_ID_SIZE
+    dec     ecx
+    jnz     .ours
+    ret
+.retired:
+    lea     rax, [rbx + ha_quic_conn.peer_ids]
+    mov     ecx, HA_QUIC_PEER_IDS
+.theirs:
+    test    byte [rax + ha_quic_peerid.flags], PI_RETIRING
+    jz      .theirs_next
+    cmp     rsi, [rax + ha_quic_peerid.seq]
+    jne     .theirs_next
+    mov     cl, [rax + ha_quic_peerid.flags]
+    and     cl, ~PI_RETIRING
+    or      cl, PI_RETIRE
+    mov     [rax + ha_quic_peerid.flags], cl
+    ret
+.theirs_next:
+    add     rax, HA_QUIC_ID_SIZE
+    dec     ecx
+    jnz     .theirs
+.done:
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
 ; ha_quic_reset_match - whether a datagram that opened no packet ends in a stateless reset token of
 ; the peer's (10.3.1): the tokens of its IDs we sent with and did not retire alone (10.3.1-3), each
 ; compared in constant time (httpasm_quic_reset_token_equal: 10.3.1-4), every one of them whatever

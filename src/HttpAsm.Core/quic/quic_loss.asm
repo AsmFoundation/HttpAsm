@@ -1,0 +1,701 @@
+; =============================================================================
+; quic/quic_loss.asm - the QUIC connection's loss recovery (M4 step 5a; RFC 9002 5-6 and its
+; appendix A, RFC 9000 13.3): which of our packets are lost, the probe timeout, and what a lost or
+; probed packet carried sent again.
+;
+; The model is RFC 9002 appendix A's, routine by routine, over the records 4a-2 keeps of every packet
+; sent (quic_ack.asm's rings, one per packet number space, in sending order) and the per-space state
+; conn.inc's 5a tail holds beside them:
+;   - sent (A.5): an in-flight record counts in .bytes_in_flight, an ack-eliciting one in its space's
+;     .eliciting_count, its send time the space's PTO base (.eliciting_time);
+;   - released (acknowledged, declared lost, or forgotten with its space): every way a record leaves
+;     flight goes through ha_quic_record_release, which marks it QR_ACKED and takes it out of both
+;     counts once - so they stay exact whatever order acknowledgments, losses and discards come in;
+;   - lost (6.1, A.10): after an ACK frame that newly acknowledged something, each record not released
+;     at or below the largest acknowledged is lost when three later numbers were acknowledged
+;     (kPacketThreshold) or it was sent 9/8 of an RTT ago (kTimeThreshold, at least kGranularity);
+;     the others leave the space's .loss_time at the earliest moment one would be;
+;   - the timer (A.8): one per connection, .loss_timer - the earliest loss time, else the probe
+;     timeout over the spaces with ack-eliciting packets in flight (the Application space once the
+;     handshake is confirmed), none for a server at its amplification limit, and a client's
+;     anti-deadlock PTO with nothing in flight while it is unsure the server validated its address.
+;     It is armed where A.8 arms it - a packet in flight sent, an ACK that newly acknowledged, the
+;     timer's own run, a space discarded, a datagram that may lift a server's limit - and kept, rather
+;     than recomputed at each deadline, because the anti-deadlock PTO counts from the moment it was
+;     armed (A.8: now + the period);
+;   - the timer's run (A.9): a loss time due declares that space's losses; else the PTO ran out: the
+;     backoff doubles, and probes are owed - two in the space whose PTO ran out, one in each other
+;     space with ack-eliciting packets in flight - each carrying what the space's oldest unreleased
+;     packets carried, queued again without declaring them lost (6.2-3); quic_send.asm turns a probe
+;     owed with nothing to carry into a PING.
+;
+; Retransmission is by frame (RFC 9000 13.3), never by packet: a lost or reclaimed record's CRYPTO
+; octets join its space's recovery window (conn.inc's .crypto_rec_next/_end, sent before new CRYPTO
+; octets), HANDSHAKE_DONE and NEW_TOKEN are owed again, and its frame records go to quic_flow.asm's
+; ha_quic_frames_lost, which owes each kind again by its own rule (13.3's list: stream data into the
+; stream's recovery window; the newest MAX_* value; a BLOCKED frame while still blocked at that
+; limit; RESET_STREAM and STOP_SENDING while they matter; connection IDs through quic_cid.asm) - and
+; never ACK, PADDING, PING, PATH_CHALLENGE or PATH_RESPONSE (their own timers), DATAGRAM (RFC 9221 5.2)
+; or CONNECTION_CLOSE.
+;
+; Persistent congestion (7.6) and everything a lost packet tells the congestion controller are 5b's,
+; with the controllers: 5a detects losses and sends again, and nothing it does is held back by a
+; congestion window yet.
+; =============================================================================
+default rel
+%include "httpasm_core.inc"
+%include "quic/conn.inc"
+
+extern ha_quic_path_room
+extern ha_quic_frames_lost
+
+QL_PACKET_THRESHOLD equ 3                   ; kPacketThreshold (RFC 9002 6.1.1-1#1: never less than 3)
+QL_GRANULARITY      equ 1000                ; kGranularity, microseconds (6.1.2-6#2: 1 ms)
+QL_INITIAL_RTT      equ 333000              ; kInitialRtt, microseconds (6.2.2-1#2: 333 ms)
+QL_PTO_PROBES       equ 2                   ; probes in the space whose PTO ran out (6.2.4-1#2: up to two
+                                            ; datagrams, so one loss cannot make the next PTO expire too)
+QL_PERIOD_MAX       equ 1 << 62             ; a backed-off period saturates here rather than wrap
+
+section .text
+
+; -----------------------------------------------------------------------------
+; ha_quic_loss_sent - a packet just recorded (RFC 9002 A.5's OnPacketSent): an in-flight one counts in
+; the bytes in flight; an ack-eliciting one in its space's count, its send time the space's PTO base
+; (6.2.1); then the timer is armed again - an in-flight packet moves it (the PTO's base, or a client's
+; anti-deadlock timer, which nothing in flight armed). A packet not in flight (an ACK alone, unpadded)
+; moves nothing: A.5 arms the timer for in-flight packets alone.
+;   A DPLPMTUD probe (QR_PROBE) is in flight - it takes the path's capacity like any packet (RFC 9000
+;   14.4) - but does not count toward the PTO, as ngtcp2 keeps its probes from PTO's count: RFC 8899's
+;   PROBE_TIMER decides a probe's fate (4c's quic_path.asm), its loss says only "too large", and a
+;   probe that its size lost on an idle connection would otherwise bring PTO probes the connection never
+;   needed (an idle connection probes nothing: RFC8899-4.3-6#1). Another path's probing packet
+;   (QR_ALTERNATE) neither: path validation times its own challenges (RFC 9000 8.2.1-3, 8.2.4), and a
+;   PTO probe on the active path could answer for nothing lost on another. ha_quic_record_release counts
+;   alike.
+;   In: rbx the connection, esi its space (rsi zero-extended: a 32-bit write made it), r8 its record.
+;   Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+global ha_quic_loss_sent:function hidden (ha_quic_loss_sent.end - ha_quic_loss_sent)
+align 16
+ha_quic_loss_sent:
+    movzx   eax, word [r8 + ha_quic_record.flags]
+    test    eax, QR_IN_FLIGHT
+    jz      .done
+    movzx   ecx, word [r8 + ha_quic_record.size]
+    add     [rbx + ha_quic_conn.bytes_in_flight], rcx
+    ; (Every ack-eliciting packet is in flight - RFC 9002 2 - and quic_send.asm sets both flags together,
+    ; so the count is taken inside the in-flight branch.)
+    and     eax, QR_ACK_ELICITING | QR_PROBE | QR_ALTERNATE
+    cmp     eax, QR_ACK_ELICITING
+    jne     .armed                          ; not ack-eliciting, a DPLPMTUD probe, or another path's
+    inc     dword [rbx + ha_quic_conn.eliciting_count + rsi * 4]
+    mov     rcx, [rbx + ha_quic_conn.now]
+    mov     [rbx + ha_quic_conn.eliciting_time + rsi * 8], rcx
+.armed:
+    jmp     ha_quic_loss_timer
+.done:
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_quic_record_release - a record released: acknowledged (quic_ack.asm), declared lost
+; (ha_quic_record_lost), or forgotten with its space (ha_quic_loss_forget). Marked QR_ACKED and taken out
+; of the bytes in flight and its space's ack-eliciting count (a DPLPMTUD probe was never in that count:
+; ha_quic_loss_sent) - every way a record leaves flight comes through here, once (one released already
+; is left as it is), which is what keeps both counts exact whatever order acknowledgments, losses and
+; discards come in.
+;   In: rbx the connection, esi its space (rsi zero-extended), r8 the record. Clobbers rax, rcx.
+; -----------------------------------------------------------------------------
+global ha_quic_record_release:function hidden (ha_quic_record_release.end - ha_quic_record_release)
+align 16
+ha_quic_record_release:
+    movzx   eax, word [r8 + ha_quic_record.flags]
+    test    eax, QR_ACKED
+    jnz     .done
+    or      word [r8 + ha_quic_record.flags], QR_ACKED
+    test    eax, QR_IN_FLIGHT
+    jz      .done
+    movzx   ecx, word [r8 + ha_quic_record.size]
+    sub     [rbx + ha_quic_conn.bytes_in_flight], rcx
+    and     eax, QR_ACK_ELICITING | QR_PROBE | QR_ALTERNATE
+    cmp     eax, QR_ACK_ELICITING
+    jne     .done
+    dec     dword [rbx + ha_quic_conn.eliciting_count + rsi * 4]
+.done:
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_quic_record_lost - a record declared lost: by ha_quic_loss_detect (RFC 9002 6.1), or (quic_ack.asm's
+; ha_quic_sent) pushed out of a full Initial or Handshake ring before anything released it - a record
+; no ring holds could be neither acknowledged nor lost later, so it is taken for lost then. Released
+; (QR_LOST beside QR_ACKED: a late ACK naming it finds it released and changes nothing); its STREAM frames
+; leave their streams' in-flight counts (FL_COUNT); and - unless a PTO reclaimed it already
+; (QR_RECLAIMED: the probe that carried its content has a record of its own, whose loss sends it again)
+; - what it carried is queued again (FL_QUEUE). One released already is left as it is.
+;   In: rbx the connection, esi its space (rsi zero-extended), r8 the record. Clobbers the caller-saved
+;   registers.
+; -----------------------------------------------------------------------------
+global ha_quic_record_lost:function hidden (ha_quic_record_lost.end - ha_quic_record_lost)
+align 16
+ha_quic_record_lost:
+    test    word [r8 + ha_quic_record.flags], QR_ACKED
+    jnz     .done
+    call    ha_quic_record_release          ; (rax and rcx alone: esi and r8 kept)
+    or      word [r8 + ha_quic_record.flags], QR_LOST
+    mov     edx, FL_COUNT | FL_QUEUE
+    test    word [r8 + ha_quic_record.flags], QR_RECLAIMED
+    jz      .mode
+    mov     edx, FL_COUNT                   ; (its content went in a probe already)
+.mode:
+    jmp     ql_requeue
+.done:
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ql_requeue - a record's packet's content by the mode (conn.inc's FL_*), the record itself untouched
+; (released by the loss that called, or left in flight by a PTO's reclaim). FL_QUEUE: what it carried owed
+; again (RFC 9000 13.3) - its CRYPTO octets into its space's recovery window, widened to take them (so one
+; loss sends exactly its range again, two far apart what lies between); HANDSHAKE_DONE owed again unless a
+; copy was acknowledged (13.3-3.16); NEW_TOKEN owed again (a fresh token is made). Either mode: its frame
+; records to quic_flow.asm's ha_quic_frames_lost (FL_COUNT moves the streams' in-flight counts there). A
+; record of a space whose keys went holds nothing to send: ha_quic_loss_forget emptied its ring.
+;   In: rbx the connection, esi its space (rsi zero-extended), r8 the record, edx the mode. Clobbers the
+;   caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+ql_requeue:
+    push    r12
+    push    r13
+    push    r14
+    mov     r12, r8
+    mov     r13d, esi
+    mov     r14d, edx
+    test    r14d, FL_QUEUE
+    jz      .frames
+    test    word [r12 + ha_quic_record.flags], QR_CRYPTO
+    jz      .done_frame
+    mov     rdx, [r12 + ha_quic_record.crypto_offset]
+    movzx   ecx, word [r12 + ha_quic_record.crypto_length]
+    add     rcx, rdx                        ; the range's end
+    mov     rax, [rbx + ha_quic_conn.crypto_rec_next + r13 * 8]
+    cmp     rax, [rbx + ha_quic_conn.crypto_rec_end + r13 * 8]
+    jb      .widen
+    ; An empty window becomes the range.
+    mov     [rbx + ha_quic_conn.crypto_rec_next + r13 * 8], rdx
+    mov     [rbx + ha_quic_conn.crypto_rec_end + r13 * 8], rcx
+    jmp     .done_frame
+.widen:
+    cmp     rdx, rax
+    jae     .widen_end
+    mov     [rbx + ha_quic_conn.crypto_rec_next + r13 * 8], rdx
+.widen_end:
+    cmp     rcx, [rbx + ha_quic_conn.crypto_rec_end + r13 * 8]
+    jbe     .done_frame
+    mov     [rbx + ha_quic_conn.crypto_rec_end + r13 * 8], rcx
+.done_frame:
+    test    word [r12 + ha_quic_record.flags], QR_DONE
+    jz      .token
+    test    dword [rbx + ha_quic_conn.flags], QF_DONE_ACKED
+    jnz     .token                          ; acknowledged in another packet: no more of it
+    or      dword [rbx + ha_quic_conn.flags], QF_DONE_OWED
+.token:
+    test    word [r12 + ha_quic_record.flags], QR_TOKEN
+    jz      .frames
+    or      dword [rbx + ha_quic_conn.flags], QF_TOKEN_OWED
+.frames:
+    mov     r8, r12
+    mov     r9d, r14d
+    call    ha_quic_frames_lost             ; (nothing unless QR_FRAMES)
+    pop     r14
+    pop     r13
+    pop     r12
+    ret
+
+; -----------------------------------------------------------------------------
+; ha_quic_loss_acked - the end of RFC 9002 A.7's OnAckReceived, after an ACK frame that newly
+; acknowledged packets of a space (quic_ack.asm calls it then alone: A.7 returns early when nothing was
+; newly acknowledged): the space's losses detected (A.10), the PTO's backoff reset - unless a client is
+; not yet sure the server validated its address (A.7: an acknowledgment of its Initial alone keeps the
+; backoff, so a server its amplification limit holds is still probed at the growing period) -, and the
+; timer armed again.
+;   In: rbx the connection, esi the space. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+global ha_quic_loss_acked:function hidden (ha_quic_loss_acked.end - ha_quic_loss_acked)
+align 16
+ha_quic_loss_acked:
+    sub     rsp, 8
+    call    ha_quic_loss_detect
+    call    ha_quic_peer_validated
+    test    eax, eax
+    jz      .kept
+    mov     dword [rbx + ha_quic_conn.pto_count], 0
+.kept:
+    add     rsp, 8
+    jmp     ha_quic_loss_timer
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_quic_peer_validated - RFC 9002 A.8's PeerCompletedAddressValidation: a server, always (a client
+; validates the server's address implicitly); a client once an ACK of one of its Handshake packets came
+; (the server opened it, so it validated the client's address: RFC 9000 8.1) or the handshake is
+; confirmed. Until then a client arms its PTO with nothing in flight (6.2.2.1-3#1) and keeps its backoff
+; when an acknowledgment comes (A.7).
+;   In: rbx the connection. Out: eax 1 or 0. Clobbers nothing else.
+; -----------------------------------------------------------------------------
+align 16
+ha_quic_peer_validated:
+    mov     eax, 1
+    test    dword [rbx + ha_quic_conn.flags], QF_SERVER | QF_CONFIRMED
+    jnz     .done
+    cmp     qword [rbx + ha_quic_conn.spaces + QS_HANDSHAKE * ha_quic_space_size + ha_quic_space.largest_acked], 0
+    jge     .done                           ; (-1: none acknowledged)
+    xor     eax, eax
+.done:
+    ret
+
+; -----------------------------------------------------------------------------
+; ha_quic_loss_detect - RFC 9002 6.1 / A.10's DetectAndRemoveLostPackets for a space: every record not
+; released, numbered at or below the space's largest acknowledged, is lost when the largest is three
+; numbers or more past it (kPacketThreshold, 6.1.1) or it was sent a loss delay ago or more - 9/8 of the
+; larger of the latest and the smoothed RTT (kInitialRtt as the smoothed RTT before any sample, the
+; latest 0: A.4), never under kGranularity (6.1.2) -; each other one sets the space's loss time to when it
+; would be (6.1.2-3: the earliest such). Records above the largest acknowledged are the PTO's (6.2-3:
+; it declares nothing lost). The space's loss time is cleared first: what is left short of its loss sets
+; it again.
+;   In: rbx the connection, esi the space. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+global ha_quic_loss_detect:function hidden (ha_quic_loss_detect.end - ha_quic_loss_detect)
+align 16
+ha_quic_loss_detect:
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    push    rbp
+    sub     rsp, 16                         ; [rsp] the loss delay
+    mov     ebp, esi
+    imul    eax, esi, ha_quic_space_size
+    lea     r12, [rbx + ha_quic_conn.spaces + rax]
+    mov     qword [rbx + ha_quic_conn.loss_time + rbp * 8], 0
+    mov     r13, [r12 + ha_quic_space.largest_acked]
+    test    r13, r13
+    js      .done                           ; nothing acknowledged in the space yet (-1)
+    ; The loss delay.
+    mov     rax, QL_INITIAL_RTT
+    cmp     qword [rbx + ha_quic_conn.rtt_flags], 0
+    je      .delay
+    mov     rax, [rbx + ha_quic_conn.smoothed_rtt]
+    mov     rcx, [rbx + ha_quic_conn.latest_rtt]
+    cmp     rcx, rax
+    cmova   rax, rcx
+.delay:
+    mov     rcx, rax
+    shr     rcx, 3
+    add     rax, rcx                        ; x 9/8 (kTimeThreshold)
+    mov     ecx, QL_GRANULARITY
+    cmp     rax, rcx
+    cmovb   rax, rcx
+    mov     [rsp], rax
+    xor     r15d, r15d                      ; the next record's position from the oldest
+.record:
+    cmp     r15d, [r12 + ha_quic_space.sent_count]
+    jae     .done
+    mov     eax, [r12 + ha_quic_space.sent_head]
+    add     eax, r15d
+    xor     edx, edx
+    div     dword [r12 + ha_quic_space.sent_capacity]
+    mov     r14, rdx
+    shl     r14, HA_QUIC_RECORD_SHIFT
+    add     r14, [r12 + ha_quic_space.sent]
+    inc     r15d
+    test    word [r14 + ha_quic_record.flags], QR_ACKED
+    jnz     .record                         ; released already
+    mov     rax, [r14 + ha_quic_record.pn]
+    cmp     rax, r13
+    ja      .done                           ; past the largest acknowledged: so is every later record
+                                            ; (the ring is in sending order, numbers ascending)
+    mov     rcx, r13
+    sub     rcx, rax
+    cmp     rcx, QL_PACKET_THRESHOLD
+    jae     .lost                           ; three numbers or more past it acknowledged
+    mov     rax, [r14 + ha_quic_record.time]
+    add     rax, [rsp]                      ; when time declares it lost
+    cmp     rax, [rbx + ha_quic_conn.now]
+    jbe     .lost
+    mov     rcx, [rbx + ha_quic_conn.loss_time + rbp * 8]
+    test    rcx, rcx
+    jz      .loss_time
+    cmp     rax, rcx
+    jae     .record
+.loss_time:
+    mov     [rbx + ha_quic_conn.loss_time + rbp * 8], rax
+    jmp     .record
+.lost:
+    mov     esi, ebp
+    mov     r8, r14
+    call    ha_quic_record_lost
+    jmp     .record
+.done:
+    add     rsp, 16
+    pop     rbp
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ql_earliest_loss - RFC 9002 A.8's GetLossTimeAndSpace: the earliest of the spaces' loss times that are
+; set. (A.8's pseudo-code would take a later space's unset time - 0 - for an earlier one: the time it
+; means is the earliest set one.)
+;   In: rbx the connection. Out: rax the time (0: none), edx its space. Clobbers rcx, r8.
+; -----------------------------------------------------------------------------
+align 16
+ql_earliest_loss:
+    xor     eax, eax
+    xor     edx, edx
+    xor     ecx, ecx
+.space:
+    mov     r8, [rbx + ha_quic_conn.loss_time + rcx * 8]
+    test    r8, r8
+    jz      .next
+    test    rax, rax
+    jz      .take
+    cmp     r8, rax
+    jae     .next
+.take:
+    mov     rax, r8
+    mov     edx, ecx
+.next:
+    inc     ecx
+    cmp     ecx, QS_COUNT
+    jb      .space
+    ret
+
+; -----------------------------------------------------------------------------
+; ql_period - a space's probe timeout period with its backoff (RFC 9002 6.2.1, A.8): (smoothed_rtt +
+; max(4 rttvar, kGranularity)) x 2^pto_count - from kInitialRtt and half that as its variance before any
+; sample (6.2.2, A.4) -, with the peer's max_ack_delay x 2^pto_count added in the Application space alone
+; (6.2.1: Initial and Handshake packets are acknowledged at once, never delayed on purpose). Held at
+; 2^62 microseconds: with no idle timeout to end a connection whose peer went, the backoff keeps
+; doubling, and the period must not wrap (a time past it reads as none: ha_quic_pto_time).
+;   In: rbx the connection, esi the space. Out: rax microseconds. Clobbers rcx, rdx, r9.
+; -----------------------------------------------------------------------------
+align 16
+ql_period:
+    mov     rax, QL_INITIAL_RTT
+    mov     ecx, QL_INITIAL_RTT / 2
+    cmp     qword [rbx + ha_quic_conn.rtt_flags], 0
+    je      .variance
+    mov     rax, [rbx + ha_quic_conn.smoothed_rtt]
+    mov     rcx, [rbx + ha_quic_conn.rttvar]
+.variance:
+    shl     rcx, 2
+    cmp     rcx, QL_GRANULARITY
+    jae     .sum
+    mov     ecx, QL_GRANULARITY
+.sum:
+    add     rax, rcx
+    cmp     esi, QS_APPLICATION
+    jne     .backoff
+    imul    rcx, [rbx + ha_quic_conn.peer + httpasm_quic_params.max_ack_delay], 1000   ; (2^14 ms at
+    add     rax, rcx                        ; most: httpasm_quic_params_read refused more)
+.backoff:
+    ; The period doubled pto_count times: shifted, and the shift undone to see that nothing fell off
+    ; the top (x86's shift flags tell nothing of a shift by more than one).
+    mov     ecx, [rbx + ha_quic_conn.pto_count]
+    cmp     ecx, 62
+    jae     .saturated
+    mov     rdx, rax
+    shl     rax, cl
+    mov     r9, rax
+    shr     r9, cl
+    cmp     r9, rdx
+    jne     .saturated
+    mov     rdx, QL_PERIOD_MAX
+    cmp     rax, rdx
+    ja      .saturated
+    ret
+.saturated:
+    mov     rax, QL_PERIOD_MAX
+    ret
+
+; -----------------------------------------------------------------------------
+; ha_quic_pto_time - RFC 9002 A.8's GetPtoTimeAndSpace: with nothing ack-eliciting in flight (a client's
+; anti-deadlock PTO: ha_quic_loss_timer asks then alone), now + the period, in the Handshake space when
+; the Handshake write key is there and else the Initial (6.2.2.1-3#2/#3); else the earliest of each
+; space's last ack-eliciting send time + its period, over the spaces with ack-eliciting packets in flight
+; - the Application space only once the handshake is confirmed (6.2.1-7: before that the peer may not
+; have the keys to acknowledge it, and A.8 stops at it then, so the earlier spaces' time stands).
+;   In: rbx the connection. Out: rax the time (UINT64_MAX: none), edx the space. Clobbers rcx, rsi,
+;   rdi, r8, r9.
+; -----------------------------------------------------------------------------
+global ha_quic_pto_time:function hidden (ha_quic_pto_time.end - ha_quic_pto_time)
+align 16
+ha_quic_pto_time:
+    mov     eax, [rbx + ha_quic_conn.eliciting_count + QS_INITIAL * 4]
+    or      eax, [rbx + ha_quic_conn.eliciting_count + QS_HANDSHAKE * 4]
+    or      eax, [rbx + ha_quic_conn.eliciting_count + QS_APPLICATION * 4]
+    jnz     .spaces
+    mov     esi, QS_HANDSHAKE
+    cmp     qword [rbx + ha_quic_conn.keys_tx + HTTPASM_QUIC_HANDSHAKE * 8], 0
+    jne     .deadlock
+    mov     esi, QS_INITIAL
+.deadlock:
+    push    rsi
+    call    ql_period
+    pop     rdx
+    add     rax, [rbx + ha_quic_conn.now]
+    jnc     .done
+    mov     rax, -1                         ; (past the clock's range: none)
+.done:
+    ret
+.spaces:
+    mov     rdi, -1                         ; the earliest so far
+    xor     r8d, r8d                        ; its space
+    xor     esi, esi
+.space:
+    cmp     dword [rbx + ha_quic_conn.eliciting_count + rsi * 4], 0
+    je      .next
+    cmp     esi, QS_APPLICATION
+    jne     .timed
+    test    dword [rbx + ha_quic_conn.flags], QF_CONFIRMED
+    jz      .found                          ; (the Application space is the last: stop there)
+.timed:
+    call    ql_period                       ; (rsi, rdi, r8 kept)
+    add     rax, [rbx + ha_quic_conn.eliciting_time + rsi * 8]
+    jnc     .compare
+    mov     rax, -1
+.compare:
+    cmp     rax, rdi
+    jae     .next
+    mov     rdi, rax
+    mov     r8d, esi
+.next:
+    inc     esi
+    cmp     esi, QS_COUNT
+    jb      .space
+.found:
+    mov     rax, rdi
+    mov     edx, r8d
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_quic_loss_timer - RFC 9002 A.8's SetLossDetectionTimer, into .loss_timer (httpasm_quic_deadline's):
+; the earliest loss time when one is set (6.2.1-12: no PTO then); else none for a server at its
+; amplification limit - it could send no probe (6.2.2.1-1); a datagram from the client sets the timer
+; again (httpasm_quic_receive) -; none with nothing ack-eliciting in flight unless a client is unsure the
+; server validated its address (6.2.2.1-3#1: the server may be the one its limit blocks, waiting for the
+; client); else the PTO's time (none when it lies past the clock's range).
+;   In: rbx the connection. Clobbers rax, rcx, rdx, rsi, rdi, r8, r9.
+; -----------------------------------------------------------------------------
+global ha_quic_loss_timer:function hidden (ha_quic_loss_timer.end - ha_quic_loss_timer)
+align 16
+ha_quic_loss_timer:
+    call    ql_earliest_loss
+    test    rax, rax
+    jnz     .armed
+    test    dword [rbx + ha_quic_conn.flags], QF_SERVER
+    jz      .flight
+    movzx   edi, byte [rbx + ha_quic_conn.active]
+    call    ha_quic_path_room               ; (rcx alone)
+    test    rax, rax
+    jz      .none                           ; the limit reached: nothing could be sent
+.flight:
+    mov     eax, [rbx + ha_quic_conn.eliciting_count + QS_INITIAL * 4]
+    or      eax, [rbx + ha_quic_conn.eliciting_count + QS_HANDSHAKE * 4]
+    or      eax, [rbx + ha_quic_conn.eliciting_count + QS_APPLICATION * 4]
+    jnz     .pto
+    call    ha_quic_peer_validated
+    test    eax, eax
+    jnz     .none                           ; nothing to detect lost, and no deadlock to break
+.pto:
+    call    ha_quic_pto_time
+    cmp     rax, -1
+    je      .none
+.armed:
+    mov     [rbx + ha_quic_conn.loss_timer], rax
+    ret
+.none:
+    mov     qword [rbx + ha_quic_conn.loss_timer], 0
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_quic_loss_expire - RFC 9002 A.9's OnLossDetectionTimeout, the timer due (httpasm_quic_expire): a loss
+; time due declares that space's losses (6.1.2), the backoff as it was; else the PTO ran out (6.2): with
+; nothing ack-eliciting in flight, a client's anti-deadlock probe - one ack-eliciting packet, a Handshake
+; one when it holds the Handshake write key, else an Initial, which its datagrams always pad to 1,200
+; octets (6.2.2.1-3#2, #3) -; else two probes in the space whose PTO ran out and one in every other space
+; with ack-eliciting packets in flight (6.2.4-1, 6.2.4-2), each space's oldest unreleased packets'
+; content queued again to fill them (ql_reclaim: they stay in flight - a PTO declares nothing lost,
+; 6.2-3); a probe left with nothing to carry is a PING (quic_send.asm: 6.2.4-5). Then the backoff
+; doubles (6.2.1-9) and the timer is armed again. Probes are owed as counts (.probes): quic_send.asm
+; sends them before anything else of their space and counts each ack-eliciting packet off.
+;   In: rbx the connection. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+global ha_quic_loss_expire:function hidden (ha_quic_loss_expire.end - ha_quic_loss_expire)
+align 16
+ha_quic_loss_expire:
+    push    r12
+    push    r13
+    push    r14
+    call    ql_earliest_loss
+    test    rax, rax
+    jz      .pto
+    mov     esi, edx
+    call    ha_quic_loss_detect
+    jmp     .armed
+.pto:
+    mov     eax, [rbx + ha_quic_conn.eliciting_count + QS_INITIAL * 4]
+    or      eax, [rbx + ha_quic_conn.eliciting_count + QS_HANDSHAKE * 4]
+    or      eax, [rbx + ha_quic_conn.eliciting_count + QS_APPLICATION * 4]
+    jnz     .probes
+    mov     esi, QS_HANDSHAKE
+    cmp     qword [rbx + ha_quic_conn.keys_tx + HTTPASM_QUIC_HANDSHAKE * 8], 0
+    jne     .deadlock
+    mov     esi, QS_INITIAL
+.deadlock:
+    mov     byte [rbx + ha_quic_conn.probes + rsi], 1
+    jmp     .backoff
+.probes:
+    call    ha_quic_pto_time
+    mov     r12d, edx                       ; the space whose PTO ran out
+    xor     r13d, r13d                      ; each space in turn
+.space:
+    cmp     dword [rbx + ha_quic_conn.eliciting_count + r13 * 4], 0
+    je      .space_next
+    mov     r14d, 1
+    cmp     r13d, r12d
+    jne     .owed
+    mov     r14d, QL_PTO_PROBES
+.owed:
+    cmp     [rbx + ha_quic_conn.probes + r13], r14b
+    jae     .reclaim                        ; (as many owed already, from a PTO not yet answered)
+    mov     [rbx + ha_quic_conn.probes + r13], r14b
+.reclaim:
+    mov     esi, r13d
+    mov     ecx, r14d
+    call    ql_reclaim
+.space_next:
+    inc     r13d
+    cmp     r13d, QS_COUNT
+    jb      .space
+.backoff:
+    inc     dword [rbx + ha_quic_conn.pto_count]
+.armed:
+    pop     r14
+    pop     r13
+    pop     r12
+    jmp     ha_quic_loss_timer
+.end:
+
+; -----------------------------------------------------------------------------
+; ql_reclaim - a PTO's probes carry data sent before (RFC 9002 6.2.4-4#2, as msquic sends the oldest
+; packets' frames again): what the space's oldest ecx unreleased ack-eliciting records carried, queued
+; again (ql_requeue), each marked QR_RECLAIMED - never reclaimed twice, and its later loss queues nothing
+; more (the probe that carried it holds it now). The records stay in flight: a PTO declares nothing lost
+; (6.2-3). DPLPMTUD probes and another path's probing packets are passed over: a PING and PADDING, or
+; path frames that go again on their own timers - nothing to carry again.
+;   In: rbx the connection, esi the space, ecx how many. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+ql_reclaim:
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    push    rbp
+    mov     ebp, esi
+    mov     r13d, ecx                       ; left to reclaim
+    imul    eax, esi, ha_quic_space_size
+    lea     r12, [rbx + ha_quic_conn.spaces + rax]
+    xor     r15d, r15d                      ; the next record's position from the oldest
+.record:
+    test    r13d, r13d
+    jz      .done
+    cmp     r15d, [r12 + ha_quic_space.sent_count]
+    jae     .done
+    mov     eax, [r12 + ha_quic_space.sent_head]
+    add     eax, r15d
+    xor     edx, edx
+    div     dword [r12 + ha_quic_space.sent_capacity]
+    mov     r14, rdx
+    shl     r14, HA_QUIC_RECORD_SHIFT
+    add     r14, [r12 + ha_quic_space.sent]
+    inc     r15d
+    movzx   eax, word [r14 + ha_quic_record.flags]
+    test    eax, QR_ACKED | QR_RECLAIMED | QR_PROBE | QR_ALTERNATE
+    jnz     .record
+    test    eax, QR_ACK_ELICITING
+    jz      .record
+    or      word [r14 + ha_quic_record.flags], QR_RECLAIMED
+    mov     esi, ebp
+    mov     r8, r14
+    mov     edx, FL_QUEUE                   ; (still in flight: no count moves)
+    call    ql_requeue
+    dec     r13d
+    jmp     .record
+.done:
+    pop     rbp
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    ret
+
+; -----------------------------------------------------------------------------
+; ha_quic_loss_forget - a space's recovery state discarded (RFC 9002 6.4, A.11's
+; OnPacketNumberSpaceDiscarded): each record not released taken out of the bytes in flight and the
+; counts, the ring emptied, the space's loss time, PTO base, probes and CRYPTO window gone, the backoff
+; reset (6.2.2-3: discarded keys are progress), the timer armed again. Its callers: Initial and
+; Handshake keys discarded (quic_crypto.asm); a client's Initial space when a Retry or a Version
+; Negotiation starts its first flight again (6.3: those packets will never be acknowledged, and recovery
+; starts over); the Application space when the server refused 0-RTT (6.4-1#2: the 0-RTT packets leave
+; the bytes in flight). The Application ring's frame records are its caller's to drop
+; (ha_quic_early_rejected empties their ring right after).
+;   In: rbx the connection, esi the space. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+global ha_quic_loss_forget:function hidden (ha_quic_loss_forget.end - ha_quic_loss_forget)
+align 16
+ha_quic_loss_forget:
+    push    r12
+    push    r13
+    push    r15
+    mov     r13d, esi
+    imul    eax, esi, ha_quic_space_size
+    lea     r12, [rbx + ha_quic_conn.spaces + rax]
+    xor     r15d, r15d                      ; the next record's position from the oldest
+.record:
+    cmp     r15d, [r12 + ha_quic_space.sent_count]
+    jae     .emptied
+    mov     eax, [r12 + ha_quic_space.sent_head]
+    add     eax, r15d
+    xor     edx, edx
+    div     dword [r12 + ha_quic_space.sent_capacity]
+    mov     r8, rdx
+    shl     r8, HA_QUIC_RECORD_SHIFT
+    add     r8, [r12 + ha_quic_space.sent]
+    inc     r15d
+    mov     esi, r13d
+    call    ha_quic_record_release          ; (one released already: nothing)
+    jmp     .record
+.emptied:
+    xor     eax, eax
+    mov     [r12 + ha_quic_space.sent_head], eax
+    mov     [r12 + ha_quic_space.sent_count], eax
+    mov     [rbx + ha_quic_conn.loss_time + r13 * 8], rax
+    mov     [rbx + ha_quic_conn.eliciting_time + r13 * 8], rax
+    mov     [rbx + ha_quic_conn.crypto_rec_next + r13 * 8], rax
+    mov     [rbx + ha_quic_conn.crypto_rec_end + r13 * 8], rax
+    mov     [rbx + ha_quic_conn.probes + r13], al
+    mov     [rbx + ha_quic_conn.pto_count], eax
+    pop     r15
+    pop     r13
+    pop     r12
+    jmp     ha_quic_loss_timer
+.end:

@@ -162,7 +162,7 @@ public sealed unsafe class QuicStreamRulesTests
     /// (RFC9000-3.2-6), so a frame on stream 5 later is that stream's first event (EF_OPENED).
     /// </summary>
     [Fact]
-    [Requirement("RFC9000-4.1-9", "RFC9000-4.6-4", "RFC9000-19.11-6", "RFC9000-3.2-6")]
+    [Requirement("RFC9000-4.1-9", "RFC9000-4.6-4", "RFC9000-19.11-6", "RFC9000-3.2-6", "RFC9000-13.3-5")]
     public void IgnoresLimitsThatDoNotGrowAndOpensLowerStreams()
     {
         Platform.RequireLinuxX64();

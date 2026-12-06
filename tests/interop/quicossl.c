@@ -30,13 +30,14 @@
  * so a peer's second update after our acknowledgment is taken (6.2-3's KEY_UPDATE_ERROR is for updates in a row only).
  * A case passes when every update was taken and the 3 MiB still came back whole: neither side could read the other's
  * packets past an update it did not follow. The updates go in a fixed order (OpenSSL's, ours, OpenSSL's - or ours,
- * OpenSSL's, ours), each 250 ms at least after the last one taken, and the transfer is paced (8 KiB a turn, 2 ms a turn)
- * so that there is time for them: OpenSSL's SSL_key_update starts an update as soon as its last one was acknowledged,
- * without the three PTOs its spontaneous updates wait (RFC 9001 6.5-6's SHOULD), even while its receive side is still
- * in the PTO after the peer's last update during which it takes a packet of the other Key Phase for the old generation
+ * OpenSSL's, ours), each as soon as the one before was taken, and the transfer is paced (8 KiB a turn, 2 ms a turn) so
+ * that they fall within it. OpenSSL's SSL_key_update starts an update as soon as its last one was acknowledged, without
+ * the three PTOs its spontaneous updates wait (RFC 9001 6.5-6's SHOULD), even while its receive side is still in the
+ * PTO after the peer's last update during which it takes a packet of the other Key Phase for the old generation
  * (ssl/quic/quic_record_rx.c's UPDATING state) - so the packets a peer sends at once under the new keys, as 6.2-2 has
- * it, fail to open there and are lost. This case's first run, unspaced, stalled on exactly that: our side sends nothing
- * again until step 5's recovery, which is to drop the spacing and carry such losses.
+ * it, fail to open there and are lost. (M4 step 5a) Our recovery carries those losses - declared lost, or reclaimed by
+ * a probe timeout, what they held goes again - which the transfer completing shows. (4d spaced the updates 250 ms
+ * apart: this case's first run, unspaced, stalled on exactly that loss, nothing being sent again before 5a.)
  *
  * Each case pairs one of our connections with one OpenSSL QUIC object and moves datagrams between them as a network
  * would: what OpenSSL writes into its end of the pair is read from ours and given to our connection (httpasm_quic_accept
@@ -619,9 +620,9 @@ static void their_server(const char *name, const httpasm_quic_config *config, ui
 }
 
 /* (4b) The stream cases' time limit, from the handshake's end: a transfer that has not finished by then failed. (4d)
- * The key update cases' spacing between updates (microseconds), and their pace: a turn's octets written (or read, by
- * OpenSSL's server) and its pause (nanoseconds) - the file's header. */
-enum { STREAM_SECONDS = 20, UPDATE_SPACING = 250000, PACED_CHUNK = 8192, PACED_PAUSE = 2000000 };
+ * The key update cases' pace: a turn's octets written (or read, by OpenSSL's server) and its pause (nanoseconds) - the
+ * file's header ((5a) their updates unspaced). */
+enum { STREAM_SECONDS = 20, PACED_CHUNK = 8192, PACED_PAUSE = 2000000 };
 
 /* stream_verdict: a stream case's verdict from what came back. Returns NULL (passed) or why not.
  *   o  ours; got, length  the octets the requester collected; fin  its FIN came; theirs_failed  OpenSSL refused a call. */
@@ -661,8 +662,8 @@ static void record_4c(const struct ours *o)
  * followed it (MIGRATED with EF_PEER alone) and validated the new address (PATH_VALIDATED, no failure: OpenSSL answered
  * the PATH_CHALLENGE, RFC 9000 8.2.2); (4d) with updates set, OpenSSL's client asks for a key update once a quarter of
  * the request went, our server makes one from half on, OpenSSL's client asks again from three quarters on - in that
- * order, each tried at every turn until it is taken and 250 ms at least after the last one taken, the request written
- * 8 KiB a turn with a 2 ms pause - and the case also requires all three taken (the file's header). */
+ * order, each tried at every turn until it is taken ((5a) unspaced: recovery carries what an update loses), the
+ * request written 8 KiB a turn with a 2 ms pause - and the case also requires all three taken (the file's header). */
 static void their_client_stream(const char *name, int rebind, int updates)
 {
     struct ours o;
@@ -712,29 +713,26 @@ static void their_client_stream(const char *name, int rebind, int updates)
         SSL_set_mode(st, SSL_MODE_ENABLE_PARTIAL_WRITE);
     uint64_t until = now_us() + STREAM_SECONDS * 1000000ull;
     int theirs_updated = 0, ours_updated = 0;       /* (4d) the key updates taken */
-    uint64_t last_update = 0;                       /* (4d) when the last one was taken (0: none yet) */
     while (st != NULL && failed == NULL && !finished && !o.closed && now_us() < until) {
         size_t n = 0;
         /* (4c) the NAT's rebinding, mid-transfer: OpenSSL's datagrams come from another port from here on */
         if (rebind && o.rx_path == NULL && written >= REQUEST_LENGTH / 2)
             o.rx_path = &rebound_path;
-        /* (4d) the key updates, in order and spaced (the file's header): OpenSSL's from a quarter of the request, ours
-         * from half, OpenSSL's again from three quarters - a refused one tried again next turn (an error left on
+        /* (4d) the key updates, in order (the file's header; (5a) unspaced): OpenSSL's from a quarter of the request,
+         * ours from half, OpenSSL's again from three quarters - a refused one tried again next turn (an error left on
          * OpenSSL's queue would read as SSL_ERROR_SSL below) */
-        if (updates && (last_update == 0 || now_us() - last_update >= UPDATE_SPACING)) {
+        if (updates) {
             int theirs_due = (theirs_updated == 0 && written >= REQUEST_LENGTH / 4)
                              || (theirs_updated == 1 && ours_updated && written >= REQUEST_LENGTH / 4 * 3);
             if (theirs_due) {
                 if (SSL_key_update(s, SSL_KEY_UPDATE_REQUESTED) == 1) {
                     theirs_updated++;
-                    last_update = now_us();
                 } else {
                     ERR_clear_error();
                 }
             } else if (theirs_updated == 1 && !ours_updated && written >= REQUEST_LENGTH / 2
                        && httpasm_quic_update_keys(o.c, now_us()) == 0) {
                 ours_updated = 1;
-                last_update = now_us();
             }
         }
         if (written < REQUEST_LENGTH) {
@@ -790,9 +788,9 @@ static void their_client_stream(const char *name, int rebind, int updates)
  * disable_active_migration (RFC 9000 9-3#1: no new local address toward the handshake's) - and the case also requires
  * that no try was taken and no path event told; (4d) with updates set, our client makes a key update once OpenSSL's
  * server has read a quarter of the request, OpenSSL's server asks for one from half on, our client makes another from
- * three quarters on - in that order, each tried at every turn until it is taken and 250 ms at least after the last one
- * taken, OpenSSL's server reading 8 KiB a turn with a 2 ms pause - and the case also requires all three taken (the
- * file's header). */
+ * three quarters on - in that order, each tried at every turn until it is taken ((5a) unspaced: recovery carries what
+ * an update loses), OpenSSL's server reading 8 KiB a turn with a 2 ms pause - and the case also requires all three
+ * taken (the file's header). */
 static void their_server_stream(const char *name, int try_move, int updates)
 {
     struct ours o;
@@ -846,25 +844,22 @@ static void their_server_stream(const char *name, int try_move, int updates)
     SSL *st = NULL;
     uint64_t until = now_us() + STREAM_SECONDS * 1000000ull;
     int theirs_updated = 0, ours_updated = 0;       /* (4d) the key updates taken */
-    uint64_t last_update = 0;                       /* (4d) when the last one was taken (0: none yet) */
     while (handshake == NULL && failed == NULL && !o.refused && !o.fin && !o.closed && now_us() < until) {
         SSL_handle_events(listener);
         SSL_handle_events(s);
-        /* (4d) the key updates, in order and spaced (the file's header): ours from a quarter of what OpenSSL's server
-         * read, OpenSSL's from half, ours again from three quarters - a refused one tried again next turn (OpenSSL's
-         * error cleared off its queue) */
-        if (updates && (last_update == 0 || now_us() - last_update >= UPDATE_SPACING)) {
+        /* (4d) the key updates, in order (the file's header; (5a) unspaced): ours from a quarter of what OpenSSL's
+         * server read, OpenSSL's from half, ours again from three quarters - a refused one tried again next turn
+         * (OpenSSL's error cleared off its queue) */
+        if (updates) {
             int ours_due = (ours_updated == 0 && read >= REQUEST_LENGTH / 4)
                            || (ours_updated == 1 && theirs_updated && read >= REQUEST_LENGTH / 4 * 3);
             if (ours_due) {
                 if (httpasm_quic_update_keys(o.c, now_us()) == 0) {
                     ours_updated++;
-                    last_update = now_us();
                 }
             } else if (ours_updated == 1 && !theirs_updated && read >= REQUEST_LENGTH / 2) {
                 if (SSL_key_update(s, SSL_KEY_UPDATE_REQUESTED) == 1) {
                     theirs_updated = 1;
-                    last_update = now_us();
                 } else {
                     ERR_clear_error();
                 }

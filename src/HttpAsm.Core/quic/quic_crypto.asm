@@ -32,6 +32,7 @@ extern httpasm_tls13_quic_output
 extern httpasm_tls13_quic_output_done
 extern httpasm_tls13_quic_secret
 extern httpasm_tls13_quic_discard
+extern ha_quic_loss_forget
 extern ha_quic_connected
 extern ha_quic_ticket
 extern ha_quic_hello_taken
@@ -552,7 +553,9 @@ ha_quic_crypto_in:
 ; ha_quic_discard - a packet number space's keys discarded (RFC 9001 4.9): its read and write keys
 ; wiped and forgotten (an Initial space's original-version read key too), TLS told to forget its
 ; secrets for the level, the space marked SF_DISCARDED - nothing more is sent or taken in it, and
-; the acknowledgments it owed go with it.
+; the acknowledgments it owed go with it; (5a) and its recovery state (RFC 9002 6.4: its packets out
+; of the bytes in flight, its timers reset, the PTO's backoff too - quic_loss.asm's
+; ha_quic_loss_forget).
 ;   In: rbx the connection, esi the space (QS_INITIAL or QS_HANDSHAKE). Clobbers the caller-saved
 ;   registers.
 ; -----------------------------------------------------------------------------
@@ -572,6 +575,7 @@ ha_quic_discard:
     and     dword [r13 + ha_quic_space.flags], ~SF_ACK_NOW
     mov     dword [r13 + ha_quic_space.ack_eliciting], 0
     mov     qword [r13 + ha_quic_space.ack_deadline], 0
+    call    ha_quic_loss_forget             ; (5a; esi the space still)
     mov     rdi, [rbx + ha_quic_conn.keys_rx + r12 * 8]
     call    .wipe
     mov     qword [rbx + ha_quic_conn.keys_rx + r12 * 8], 0

@@ -530,9 +530,11 @@ public sealed unsafe class QuicPmtuTests
     /// does not go. The first probe, 1,472 octets, was lost and its PROBE_TIMER ran out as the link was made, so the next,
     /// 1,336, is due once data goes (an idle sender probes nothing): data fills every record in datagrams of the PLPMTU,
     /// 1,200 - no probe among them, each call having data to send - and the call that finds the records full, the probe
-    /// its one candidate, sends nothing; two seconds on, still nothing. An acknowledgment of everything frees the records
-    /// and the data goes again. (The lost first probe, the oldest record, holds the ring's head until loss detection
-    /// declares it lost - step 5 - so only an acknowledgment that names it frees the ring here: the path is then taken to
+    /// its one candidate, sends nothing; two seconds on, still no probe (M4 step 5a: the PTO ran out meanwhile, so its own
+    /// probes go - small, ack-eliciting, never held back by the full ring, RFC 9002 6.2.4 - but a DPLPMTUD probe needs a
+    /// record). An acknowledgment of everything frees the records and the data goes again. (The lost first probe, the
+    /// oldest record, holds the ring's head until loss detection declares it lost - which needs an acknowledgment of later
+    /// packets, and none came - so only an acknowledgment that names it frees the ring here: the path is then taken to
     /// carry its 1,472 octets, as a late answer is.)
     /// </summary>
     [Fact]
@@ -563,7 +565,8 @@ public sealed unsafe class QuicPmtuTests
             link.Now += 2_000_000;
             c.Expire(link.Now);
             Assert.Equal(Searching, Pmtu(c).State);
-            Assert.Empty(c.Send(link.Now));                                 // the probe still due: no record for it
+            // the probe still due, no record for it: the PTO's probes alone go (5a), none larger than the PLPMTU
+            Assert.All(c.Send(link.Now), d => Assert.True(d.Length <= 1200, $"{d.Length} octets: a probe with no record of its own"));
 
             Assert.True(probe < QuicPaths.NextPn(c) - 1);
             c.Receive(QuicPaths.ToClient(link, 900, QuicPaths.Ack(QuicPaths.NextPn(c) - 1)), link.Now);
@@ -769,11 +772,17 @@ public sealed unsafe class QuicPmtuTests
         }
     }
 
-    /// <summary>An answer to a probe that came after the search ended (its last probe's timer ran out, MAX_PROBES) still
-    /// raises the PLPMTU: the path carried that size after all.</summary>
+    /// <summary>
+    /// An answer to a probe that came after the search ended (its last probe's timer ran out, MAX_PROBES) and after recovery
+    /// declared the probe lost (M4 step 5a: the data that kept flowing was acknowledged past it - RFC 9002 6.1 - and its record
+    /// left the ring) names a packet nothing holds any more: it raises nothing, and is taken for no other probe's (RFC8899-3-5.5:
+    /// delayed feedback never misleads the search) - the PLPMTU stays the size the search proved. (Until 5a no record left
+    /// the ring unacknowledged, and this answer raised the PLPMTU; an answer while the probe's record is still held raises
+    /// it as before - TakesLateAnswersToProbes, and TakesAnAnswerAfterTheSearchEnded once the search ended.)
+    /// </summary>
     [Fact]
     [Requirement("RFC8899-3-5.5")]
-    public void TakesAnAnswerAfterTheSearchEnded()
+    public void IgnoresAnAnswerToAProbeDeclaredLost()
     {
         Platform.RequireLinuxX64();
         using var world = new QuicWorld();
@@ -787,6 +796,85 @@ public sealed unsafe class QuicPmtuTests
             (int datagram, int size) = Probes(link, true)[^1];
             Assert.Equal(1353, size);
             c.Receive(QuicPaths.ToClient(link, 900, AckOne(PnOf(link, datagram))), link.Now);
+            Assert.Equal((Complete, 1336u), (Pmtu(c).State, Pmtu(c).Mtu));
+            Assert.Equal(1336, c.MaxDatagram);
+        }
+    }
+
+    /// <summary>
+    /// An answer to a probe that comes after the search ended (MAX_PROBES: its last probe's timer ran out) while recovery
+    /// still holds the probe in flight raises the PLPMTU (RFC 8899 3-5.5: the path carried that size after all) and starts
+    /// nothing: the search stays ended. The link chatters until the search's last probe went; from that round on nothing
+    /// of the server's reaches the client - no acknowledgment past the probe, so recovery declares it lost by neither
+    /// threshold (M4 step 5a: detection needs one) - and the client's timers run until the probe's timer ends the search.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC8899-3-5.5")]
+    public void TakesAnAnswerAfterTheSearchEnded()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        (QuicLink link, QuicSide client, QuicSide server) = Linked(world, 1500, pathMtu: 1350);
+        using (client)
+        using (server)
+        using (link)
+        {
+            QuicEndpoint c = link.Client, s = link.Server!;
+            long mine = c.OpenStream(), theirs = s.OpenStream();
+            bool last = false;
+            for (int r = 0; r < 2000 && !last; r++)
+            {
+                // Chatter's round, but the server's datagrams lost from the round the search's last probe went on
+                Assert.Equal(0, c.Write((ulong)mine, new byte[16]));
+                Assert.Equal(0, s.Write((ulong)theirs, new byte[16]));
+                foreach ((byte[] d, QuicPath p) in c.SendAll(link.Now))
+                {
+                    link.Cross(true, d, p);
+                }
+
+                link.Capture();
+                last = Probes(link, true).Any(x => x.Size == 1353);
+                link.Now += link.Delay;
+                foreach ((byte[] d, QuicPath p) in s.SendAll(link.Now))
+                {
+                    if (last)
+                    {
+                        QuicPaths.Lose(link, false, d, p);
+                    }
+                    else
+                    {
+                        link.Cross(false, d, p);
+                    }
+                }
+
+                link.Capture();
+                link.Now += link.Delay;
+                if (!last && c.Deadline() <= link.Now)
+                {
+                    c.Expire(link.Now);
+                }
+
+                if (!last && s.Deadline() <= link.Now)
+                {
+                    s.Expire(link.Now);
+                }
+            }
+
+            Assert.True(last, link.Describe());
+            ulong probe = PnOf(link, Probes(link, true).Single(x => x.Size == 1353).Datagram);
+            for (int i = 0; i < 64 && Pmtu(c).State != Complete; i++)
+            {
+                link.Now = Math.Max(link.Now, c.Deadline());
+                c.Expire(link.Now);
+                foreach ((byte[] d, QuicPath p) in c.SendAll(link.Now))
+                {
+                    QuicPaths.Lose(link, true, d, p);
+                }
+            }
+
+            Assert.Equal((Complete, 1336u), (Pmtu(c).State, Pmtu(c).Mtu));
+            Assert.Equal(0, QuicLoss.Record(c, QuicLoss.Application, probe)!.Value.Flags & QuicLoss.Released);   // (in flight)
+            c.Receive(QuicPaths.ToClient(link, 900, AckOne(probe)), link.Now);
             Assert.Equal((Complete, 1353u), (Pmtu(c).State, Pmtu(c).Mtu));
             Assert.Equal(1353, c.MaxDatagram);
         }
@@ -795,11 +883,18 @@ public sealed unsafe class QuicPmtuTests
     /// <summary>
     /// A probe proves its own path's size alone: its answer after the client moved and let the path go raises nothing,
     /// and nor does an answer once the slot holds another path (its epoch moved on: a probe of the slot's former path is
-    /// told apart).
+    /// told apart). The search's next probe goes on the client's first path and is lost there; the client moves, its
+    /// challenge answered by a PATH_RESPONSE forged from the server - the move confirmed, the path it left let go - with no
+    /// acknowledgment of anything on the way: (M4 step 5a) one past the probe would have recovery declare it lost first,
+    /// its record released, and its answer then reaches no probe check at all (IgnoresAnAnswerToAProbeDeclaredLost). The
+    /// probe's answer comes with the slot free, or after a probe of another path took it.
     /// </summary>
-    [Fact]
+    /// <param name="reused">The slot holds another path when the answer comes.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     [Requirement("RFC9000-14.2-5")]
-    public void IgnoresAnswersForAPathItLeft()
+    public void IgnoresAnswersForAPathItLeft(bool reused)
     {
         Platform.RequireLinuxX64();
         using var world = new QuicWorld();
@@ -809,7 +904,6 @@ public sealed unsafe class QuicPmtuTests
         using (link)
         {
             QuicEndpoint c = link.Client;
-            ulong first = PnOf(link, Probes(link, true).Single().Datagram);
             Assert.Equal(0, c.Write((ulong)c.OpenStream(), [1, 2, 3], fin: true));
             foreach ((byte[] d, QuicPath p) in c.SendAll(link.Now))
             {
@@ -820,24 +914,43 @@ public sealed unsafe class QuicPmtuTests
             Assert.Equal(second, PnOf(link, Probes(link, true).Last().Datagram));    // the search's next probe, lost too
             int left = QuicPaths.SlotOf(c, QuicLink.ClientPath);
             int epoch = QuicPaths.EpochOf(c, left);
-            Assert.Equal(0, c.Migrate(QuicPaths.Path(QuicPaths.ClientElsewhere, QuicPaths.ServerAddress), link.Now));
-            QuicPaths.Drive(link);
+            QuicPath moved = QuicPaths.Path(QuicPaths.ClientElsewhere, QuicPaths.ServerAddress);
+            Assert.Equal(0, c.Migrate(moved, link.Now));
+            int mark = link.Wire.Count;
+            foreach ((byte[] d, QuicPath p) in c.SendAll(link.Now))
+            {
+                QuicPaths.Lose(link, true, d, p);
+            }
+
+            byte[] asked = QuicPaths.FramesOf(link, true, 0x1a, mark).Last(x => QuicPaths.Same(x.Path.Local, moved.Local)).Frame.Data!;
+            byte[] id = QuicPaths.LiveId(c);
+            c.Receive(QuicPaths.ToClient(link, 900, [0x1b, .. asked], id), link.Now, moved);
+            c.Expire(link.Now);
+            foreach ((byte[] d, QuicPath p) in c.SendAll(link.Now))
+            {
+                QuicPaths.Lose(link, true, d, p);
+            }
+
             Assert.Equal(-1, QuicPaths.SlotOf(c, QuicLink.ClientPath));
             Assert.Equal(0u, QuicPaths.PathFlags(c, left));                         // the path left: its slot free
+            Assert.Equal(0, QuicLoss.Record(c, QuicLoss.Application, second)!.Value.Flags & QuicLoss.Released);  // (in flight)
             int mtu = c.MaxDatagram;
-            byte[] id = QuicPaths.LiveId(c);
+            if (reused)
+            {
+                QuicPath probe = QuicPaths.Path(QuicPaths.ClientOtherPort, QuicPaths.ServerAddress);
+                Assert.Equal(0, c.Probe(probe, link.Now));
+                Assert.Equal(left, QuicPaths.SlotOf(c, probe));                     // the slot taken by another path,
+                Assert.NotEqual(epoch, QuicPaths.EpochOf(c, left));                 // its epoch moved on
+            }
 
-            // (each answer comes on the active path: Receive's default once the client moved)
-            c.Receive(QuicPaths.ToClient(link, 900, AckOne(second), id), link.Now);
+            // (the answer comes on the active path: Receive's default once the client moved)
+            c.Receive(QuicPaths.ToClient(link, 901, AckOne(second), id), link.Now);
+            Assert.Equal(QuicLoss.Released, QuicLoss.Record(c, QuicLoss.Application, second)!.Value.Flags & QuicLoss.Released);
             Assert.Equal(mtu, c.MaxDatagram);
-            QuicPath probe = QuicPaths.Path(QuicPaths.ClientOtherPort, QuicPaths.ServerAddress);
-            Assert.Equal(0, c.Probe(probe, link.Now));
-            int slot = QuicPaths.SlotOf(c, probe);
-            Assert.Equal(left, slot);                                               // the slot taken by another path,
-            Assert.NotEqual(epoch, QuicPaths.EpochOf(c, slot));                     // its epoch moved on
-            c.Receive(QuicPaths.ToClient(link, 901, AckOne(first), id), link.Now);
-            Assert.Equal(1200u, QuicPaths.Pmtu(c, slot).Mtu);
-            Assert.Equal(mtu, c.MaxDatagram);
+            if (reused)
+            {
+                Assert.Equal(1200u, QuicPaths.Pmtu(c, left).Mtu);
+            }
         }
     }
 

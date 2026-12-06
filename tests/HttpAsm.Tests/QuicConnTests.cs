@@ -116,11 +116,12 @@ public sealed unsafe class QuicConnTests
     }
 
     /// <summary>The server's stateless Version Negotiation for a client datagram whose first packet is in a version the
-    /// server does not accept (RFC 9000 6.1): its versions, in its preference.</summary>
+    /// server does not accept (RFC 9000 6.1): its versions, in its preference. Shared with the other connection tests (a
+    /// link's <see cref="QuicLink.Gate"/>; M4 step 5a's recovery tests start a client over with it).</summary>
     /// <param name="datagram">The client's datagram.</param>
     /// <param name="versions">The server's versions.</param>
     /// <returns>The Version Negotiation, or null when the packet's version is one of them (accept it).</returns>
-    private static byte[]? VersionGate(byte[] datagram, params uint[] versions)
+    internal static byte[]? VersionGate(byte[] datagram, params uint[] versions)
     {
         fixed (byte* d = datagram)
         {

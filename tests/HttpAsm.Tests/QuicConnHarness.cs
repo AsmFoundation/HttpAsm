@@ -17,7 +17,7 @@ internal static class QuicApi
     public const uint CfPreferred = 0x0004;
 
     /// <summary>HTTPASM_QUIC_CONNECTION_SIZE: a connection's octets.</summary>
-    public const int ConnectionSize = 8352;
+    public const int ConnectionSize = 8488;
 
     /// <summary>HTTPASM_QUIC_IDS_MAX (4c): the most connection IDs each side holds of the other's.</summary>
     public const int IdsMax = 8;

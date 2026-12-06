@@ -6689,8 +6689,12 @@ int64_t httpasm_quic_stateless_reset(const uint8_t token[16], size_t received,
  * compatible negotiation between them (RFC 9368), Retry, Version Negotiation, stateless resets,
  * the greased QUIC bit (RFC 9287); (4b) streams with flow control and priorities (RFC 9000 2-4),
  * DATAGRAM frames (RFC 9221); (4c) connection IDs, paths, migration and DPLPMTUD (RFC 9000 5.1,
- * 8.2, 9, 14; RFC 8899). The idle timeout and key updates come with 4d, retransmission with step
- * 5: until then a lost packet's frames are never sent again.
+ * 8.2, 9, 14; RFC 8899); (4d) the idle timeout and key updates (RFC 9000 10.1, RFC 9001 6); (5a)
+ * loss recovery (RFC 9002 5-6): a packet is lost three numbers past the largest acknowledged or 9/8
+ * of an RTT after it was sent, the probe timeout covers the rest - and what a lost packet carried
+ * is sent again frame by frame (RFC 9000 13.3), stream data before new data, a DATAGRAM never.
+ * Congestion control (RFC 9002 7 and its successors) comes with step 5b: until then nothing waits
+ * on a congestion window.
  *
  * Connection IDs (4c): ours are drawn from the random source - with config.steer, the first four
  * octets name config.worker to a classic BPF program on the server's SO_REUSEPORT group (f = M' x
@@ -6912,17 +6916,17 @@ typedef struct httpasm_quic_burst {
     uint64_t size;
     uint64_t count;
     uint64_t length;
-    uint32_t ecn;                       /* the ECN codepoint (0 until step 5) */
+    uint32_t ecn;                       /* the ECN codepoint (0 until step 5b) */
     uint32_t flow_label;                /* (4c) an IPv6 path's flow label (RFC 9000 9.7; 20 bits,
                                            never 0): keyed per connection over the path's peer ID,
                                            so a new path's is unrelated. 0 on IPv4 */
     const httpasm_quic_path *path;      /* where to send it: from path->local to path->remote (the
                                            connection's: valid until its next call) */
-    uint64_t release;                   /* the earliest time to send it (the pacer's: step 5) */
+    uint64_t release;                   /* the earliest time to send it (the pacer's: step 5b) */
 } httpasm_quic_burst;
 
-#define HTTPASM_QUIC_CONNECTION_SIZE 8352
-/* A connection (8,352 octets), opaque; best 16-aligned. Its secrets are secret: httpasm_quic_wipe. */
+#define HTTPASM_QUIC_CONNECTION_SIZE 8488
+/* A connection (8,488 octets), opaque; best 16-aligned. Its secrets are secret: httpasm_quic_wipe. */
 typedef struct httpasm_quic_connection {
     uint64_t opaque[HTTPASM_QUIC_CONNECTION_SIZE / 8];
 } httpasm_quic_connection;
@@ -7006,15 +7010,21 @@ int64_t httpasm_quic_receive(httpasm_quic_connection *c, uint8_t *datagram, size
  * burst - the last 64 packets under an AES-GCM key are a CONNECTION_CLOSE's alone, so data waits
  * there rather than spend them, however many packets one call seals. Footgun: this call has no
  * events array, so that close's CLOSED event comes with the next
- * httpasm_quic_receive or _expire - httpasm_quic_deadline answers 0 until it is told. */
+ * httpasm_quic_receive or _expire - httpasm_quic_deadline answers 0 until it is told. (5a) What is
+ * owed again goes first in its space: CRYPTO octets and stream data declared lost (or reclaimed by a
+ * probe timeout) before new ones, and a space that owes probe timeout probes sends them - its own
+ * content, or a PING when it has none - ack-eliciting, within the amplification limit like any
+ * packet. */
 int64_t httpasm_quic_send(httpasm_quic_connection *c, uint8_t *out, size_t capacity, uint64_t now,
                           httpasm_quic_burst *burst);
 
 /* The time the connection next needs httpasm_quic_expire (an ACK owed, (4c) a path's validation or
- * DPLPMTUD timer, (4d) the idle timeout's end or the previous key generation's, the close's end), 0
- * while events wait that an earlier call's array had no room for, or UINT64_MAX for none. An ACK an
- * expire made due is no timer: the next httpasm_quic_send takes it (and while the active path waits
- * for an ID of the peer's, nothing can be sent there). */
+ * DPLPMTUD timer, (4d) the idle timeout's end or the previous key generation's, (5a) the loss
+ * detection timer - a loss by time, or the probe timeout -, the close's end), 0 while events wait
+ * that an earlier call's array had no room for, or UINT64_MAX for none. An ACK an expire made due is
+ * no timer: the next httpasm_quic_send takes it (and while the active path waits for an ID of the
+ * peer's, nothing can be sent there). (5a) A time in the past is due at once - a server whose
+ * amplification limit a datagram just lifted may find its probe timeout passed already. */
 uint64_t httpasm_quic_deadline(const httpasm_quic_connection *c);
 
 /* Runs the timers due at now and gives the events that waited; reports events as
@@ -7023,7 +7033,12 @@ uint64_t httpasm_quic_deadline(const httpasm_quic_connection *c);
  * never under three PTOs (10.1-4), counted from the last packet taken or the first ack-eliciting
  * packet sent after it (10.1-2); when it runs out the connection ends at once and silently - nothing
  * is sent - with CLOSED and HTTPASM_QUIC_EF_IDLE, and is closed (wipe it). Footgun: an idle
- * application keeps a connection only by sending (httpasm_quic_ping), never by calling more often. */
+ * application keeps a connection only by sending (httpasm_quic_ping), never by calling more often.
+ * (5a) The loss detection timer (RFC 9002 6): packets declared lost by time are sent again; a probe
+ * timeout owes probes - two in the space whose timeout ran out, one in each other space with packets
+ * in flight, each carrying the oldest unacknowledged packets' content - and doubles the next period,
+ * until an acknowledgment comes (a client keeps the doubling until it knows the server validated its
+ * address). The probes go with the next httpasm_quic_send: call it after this. */
 int64_t httpasm_quic_expire(httpasm_quic_connection *c, uint64_t now, httpasm_quic_event *events,
                             size_t capacity);
 
