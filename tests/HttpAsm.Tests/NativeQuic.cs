@@ -544,6 +544,28 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_quic_datagram_send")]
     internal static partial long QuicDatagramSend(byte* connection, byte* data, nuint length);
 
+    /// <summary>int httpasm_quic_probe(c, path, now) (4c): a client validates a path without moving to it.</summary>
+    /// <param name="connection">The connection.</param>
+    /// <param name="path">The path (copied).</param>
+    /// <param name="now">Now, microseconds: the validation's timers start from it.</param>
+    /// <returns>0, or -1.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_quic_probe")]
+    internal static partial int QuicProbe(byte* connection, QuicPath* path, ulong now);
+
+    /// <summary>int httpasm_quic_migrate(c, path, now) (4c): a client moves to a path.</summary>
+    /// <param name="connection">The connection.</param>
+    /// <param name="path">The path (copied).</param>
+    /// <param name="now">Now, microseconds: a validation it starts is timed from it.</param>
+    /// <returns>0, or -1.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_quic_migrate")]
+    internal static partial int QuicMigrate(byte* connection, QuicPath* path, ulong now);
+
+    /// <summary>size_t httpasm_quic_max_datagram(c) (4c): the active path's PLPMTU.</summary>
+    /// <param name="connection">The connection.</param>
+    /// <returns>The octets.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_quic_max_datagram")]
+    internal static partial nuint QuicMaxDatagram(byte* connection);
+
     /// <summary>void httpasm_quic_wipe(c): its secrets wiped, the connection left closed.</summary>
     /// <param name="connection">The connection.</param>
     [LibraryImport(Library, EntryPoint = "httpasm_quic_wipe")]
@@ -579,8 +601,8 @@ internal struct QuicPath
     public QuicAddress Remote;
 }
 
-/// <summary>httpasm_quic_config (httpasm.h, M4 step 4a-2; 4b's stream fields), 400 octets: what a role's connections share, kept by pointer
-/// while they live.</summary>
+/// <summary>httpasm_quic_config (httpasm.h, M4 step 4a-2; 4b's stream fields; 4c's IDs, MTU and steering), 416 octets:
+/// what a role's connections share, kept by pointer while they live.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal unsafe struct QuicConfig
 {
@@ -606,8 +628,8 @@ internal unsafe struct QuicConfig
     /// <summary>A client's first flight's version (0: 1).</summary>
     public uint Version;
 
-    /// <summary>Unused.</summary>
-    public uint Reserved0;
+    /// <summary>(4c) Our connection IDs the peer may use at once (0: 4; 8 at most, and the peer's limit).</summary>
+    public uint Ids;
 
     /// <summary>The random source (an httpasm_tls_random_fn).</summary>
     public delegate* unmanaged<void*, byte*, nuint, int> Random;
@@ -642,11 +664,26 @@ internal unsafe struct QuicConfig
     /// <summary>(4b) The DATAGRAM queue's octets (0: 4,096 when the parameters take DATAGRAM frames, else none).</summary>
     public uint DatagramRoom;
 
-    /// <summary>Unused.</summary>
-    public uint Reserved1;
+    /// <summary>(4c) The local link's MTU, IP octets (0: 1,500; 1,228 keeps IPv4 datagrams at 1,200).</summary>
+    public uint Mtu;
 
     /// <summary>Out: a connection's memory, octets.</summary>
     public ulong Memory;
+
+    /// <summary>(4c) Worker steering's secret odd multiplier M (0: none).</summary>
+    public uint Steer;
+
+    /// <summary>(4c) S: an ID names worker (f x M) mod 2^32 >> S.</summary>
+    public ushort SteerShift;
+
+    /// <summary>(4c) This configuration's worker.</summary>
+    public ushort Worker;
+
+    /// <summary>Out (4c): M's inverse mod 2^32.</summary>
+    public uint SteerInverse;
+
+    /// <summary>Unused.</summary>
+    public uint Reserved2;
 }
 
 /// <summary>httpasm_quic_event (httpasm.h, M4 step 4a-2), 40 octets.</summary>
@@ -689,10 +726,10 @@ internal unsafe struct QuicBurst
     /// <summary>The ECN codepoint (0 until step 5).</summary>
     public uint Ecn;
 
-    /// <summary>Unused.</summary>
-    public uint Reserved;
+    /// <summary>(4c) An IPv6 path's flow label (0 on IPv4).</summary>
+    public uint FlowLabel;
 
-    /// <summary>The path to send on (the connection's).</summary>
+    /// <summary>The path to send on (one of the connection's).</summary>
     public QuicPath* Path;
 
     /// <summary>The earliest time to send, microseconds.</summary>

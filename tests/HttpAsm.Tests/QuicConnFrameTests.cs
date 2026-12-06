@@ -104,9 +104,11 @@ public sealed unsafe class QuicConnFrameTests
     /// <summary>
     /// Every frame but PADDING, ACK and CONNECTION_CLOSE is ack-eliciting: each one in a 1-RTT packet leaves the client
     /// connected with an acknowledgment owed by its max_ack_delay - 4b's stream and flow control frames, named here on
-    /// the server's first bidirectional stream (1), which they may open (RFC 9000 3.2), and the frames 4c acts on
-    /// (connection IDs, paths), read whole and taken as ack-eliciting until then. (Until 4b the stream frames named stream
-    /// 0, the client's own: now a STREAM_STATE_ERROR while it is not opened - QuicStreamTests.)
+    /// the server's first bidirectional stream (1), which they may open (RFC 9000 3.2), and 4c's: a NEW_CONNECTION_ID the
+    /// client may hold (its sequence 1, within the limit of 2), a PATH_CHALLENGE (answered) and a PATH_RESPONSE that
+    /// answers nothing (ignored). (Until 4b the stream frames named stream 0, the client's own: now a STREAM_STATE_ERROR
+    /// while it is not opened - QuicStreamTests. Until 4c a RETIRE_CONNECTION_ID of sequence 0 was here too: retiring
+    /// the ID its own packet is sent to is a PROTOCOL_VIOLATION now - QuicIdTests.)
     /// </summary>
     /// <param name="frame">The frame, hex.</param>
     [Theory]
@@ -120,7 +122,6 @@ public sealed unsafe class QuicConnFrameTests
     [InlineData("150101")]
     [InlineData("1601")]
     [InlineData("1801000400000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
-    [InlineData("1900")]
     [InlineData("1a0102030405060708")]
     [InlineData("1b0102030405060708")]
     public void TakesLaterFramesAsAckEliciting(string frame)

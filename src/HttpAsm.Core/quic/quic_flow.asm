@@ -44,6 +44,9 @@ extern ha_quic_settle
 extern ha_quic_stream_find
 extern ha_quic_streams_setup
 extern httpasm_quic_params_read
+extern ha_quic_ids_wants
+extern ha_quic_ids_out
+extern ha_quic_ids_acked
 
 HF_SHIFT_STREAM     equ 8                   ; (256 octets a stream: quic_stream.asm's check)
 HF_SFRAME_MASK      equ HA_QUIC_SFRAMES - 1
@@ -136,6 +139,11 @@ ha_quic_flow_wants:
     jne     .yes
     cmp     dword [rbx + ha_quic_conn.dgram_queued], 0
     jne     .yes
+    push    rdx
+    call    ha_quic_ids_wants               ; (4c) NEW_ / RETIRE_CONNECTION_ID owed
+    pop     rdx
+    test    eax, eax
+    jnz     .yes
     ; A stream: with the connection's credit any listed one can send; without it, only one whose
     ; FIN alone is left (no octet asks credit), and one whose octets wait on the credit says so.
     mov     rdx, [rbx + ha_quic_conn.send_limit]
@@ -177,10 +185,12 @@ ha_quic_flow_wants:
 .end:
 
 ; -----------------------------------------------------------------------------
-; ha_quic_sframe_add - a frame record at the ring's end (the caller checked its room).
+; ha_quic_sframe_add - a frame record at the ring's end (the caller checked its room); (4c)
+; quic_cid.asm's NEW_ / RETIRE_CONNECTION_ID records too.
 ;   In: rbx the connection, rsi the ID (or kind index), rdx the value, ecx the length, r8d the kind,
 ;   r9d the flags. Clobbers rax, r10.
 ; -----------------------------------------------------------------------------
+global ha_quic_sframe_add:function hidden (ha_quic_sframe_add.end - ha_quic_sframe_add)
 align 16
 ha_quic_sframe_add:
     mov     eax, [rbx + ha_quic_conn.sframe_head]
@@ -195,6 +205,7 @@ ha_quic_sframe_add:
     mov     word [rax + ha_quic_sframe.pad], 0
     inc     dword [rbx + ha_quic_conn.sframe_count]
     ret
+.end:
 
 ; -----------------------------------------------------------------------------
 ; ha_quic_flow_out - a 0-RTT or 1-RTT packet's frames of ours (the file's header), from the cursor to
@@ -225,6 +236,10 @@ ha_quic_flow_out:
     mov     eax, [rcx + ha_quic_space.sent_count]
     cmp     eax, [rcx + ha_quic_space.sent_capacity]
     jae     .done
+    ; ---- (4c) The connection IDs' frames owed: NEW_CONNECTION_ID, RETIRE_CONNECTION_ID (their
+    ; records first in the packet's run).
+    call    ha_quic_ids_out
+    add     [rsp + 8], rax
     ; ---- The connection's control frames.
     test    dword [rbx + ha_quic_conn.conn_owed], CO_MAX_DATA
     jz      .max_streams
@@ -467,6 +482,18 @@ ha_quic_flow_out:
     mov     ecx, 1
 .datagram_sized:
     lea     rcx, [rcx + rbp + 1]
+    ; (4c) Larger than a 1-RTT packet of the active path holds at its longest packet number - queued
+    ; for a larger PLPMTU, which a migration left behind: dropped (RFC 9221 5: a DATAGRAM is never sent
+    ; in parts, and the sender may drop one it cannot send), so the queue behind it moves on. The bound
+    ; holds in every packet whatever its number's length: one kept past it would fit some packets and
+    ; wait forever for others, holding the queue up behind it.
+    QPATH   r8
+    mov     r8d, [r8 + ha_quic_pth.mtu]
+    movzx   r9d, byte [rbx + ha_quic_conn.dcid_length]
+    sub     r8, r9
+    sub     r8, 1 + 4 + HTTPASM_QUIC_TAG    ; a short header's first octet, its longest number, the tag
+    cmp     rcx, r8
+    ja      .datagram_drop
     cmp     rcx, rax
     ja      .streams                        ; not in this packet
     mov     byte [rdi], HTTPASM_QUIC_FRAME_DATAGRAM_LEN
@@ -501,6 +528,18 @@ ha_quic_flow_out:
     mov     ecx, ebp
     mov     r8d, SK_DATAGRAM
     call    .record_length
+    jmp     .datagram
+.datagram_drop:
+    lea     eax, [rbp + 2]                  ; its length field and payload leave the queue
+    mov     ecx, [rbx + ha_quic_conn.dgram_head]
+    add     ecx, eax
+    cmp     ecx, [rbx + ha_quic_conn.dgram_room]
+    jb      .dropped_head
+    sub     ecx, [rbx + ha_quic_conn.dgram_room]
+.dropped_head:
+    mov     [rbx + ha_quic_conn.dgram_head], ecx
+    sub     [rbx + ha_quic_conn.dgram_used], eax
+    dec     dword [rbx + ha_quic_conn.dgram_queued]
     jmp     .datagram
 
 .streams:
@@ -889,8 +928,9 @@ ha_quic_sframes_release:
 ; -----------------------------------------------------------------------------
 ; ha_quic_frames_acked - a released Application packet's frames (its record's QR_FRAMES): a STREAM
 ; frame's range acknowledged on its stream (if the stream still is); our RESET_STREAM acknowledged
-; ends the stream's sending part (3.1: "Reset Recvd"). The rest acknowledged asks nothing until
-; step 5 (a lost one is sent again; an acknowledged one need not be).
+; ends the stream's sending part (3.1: "Reset Recvd"); (4c) our RETIRE_CONNECTION_ID acknowledged
+; lets the peer's ID be forgotten. The rest acknowledged asks nothing until step 5 (a lost one is
+; sent again; an acknowledged one need not be).
 ;   In: rbx the connection, r8 the packet's record. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 global ha_quic_frames_acked:function hidden (ha_quic_frames_acked.end - ha_quic_frames_acked)
@@ -912,6 +952,8 @@ ha_quic_frames_acked:
     movzx   eax, byte [r15 + ha_quic_sframe.kind]
     cmp     eax, SK_STREAM
     je      .stream
+    cmp     eax, SK_RETIRE_ID
+    je      .retired
     cmp     eax, SK_RESET
     jne     .next
     mov     rsi, [r15 + ha_quic_sframe.id]
@@ -934,6 +976,11 @@ ha_quic_frames_acked:
     mov     ecx, [r15 + ha_quic_sframe.length]
     movzx   r8d, byte [r15 + ha_quic_sframe.flags]
     call    ha_quic_stream_acked
+    jmp     .next
+.retired:
+    ; (4c) Our RETIRE_CONNECTION_ID acknowledged: the peer's ID is forgotten.
+    mov     rsi, [r15 + ha_quic_sframe.id]
+    call    ha_quic_ids_acked
 .next:
     inc     r13d
     and     r13d, HF_SFRAME_MASK

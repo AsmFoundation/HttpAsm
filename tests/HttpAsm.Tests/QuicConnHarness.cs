@@ -13,8 +13,42 @@ internal static class QuicApi
     /// <summary>HTTPASM_QUIC_CF_GREASE_BIT: advertise grease_quic_bit, and grease our QUIC bit once the peer did too.</summary>
     public const uint CfGreaseBit = 0x0002;
 
+    /// <summary>HTTPASM_QUIC_CF_PREFERRED (4c): a client follows the server's preferred_address.</summary>
+    public const uint CfPreferred = 0x0004;
+
     /// <summary>HTTPASM_QUIC_CONNECTION_SIZE: a connection's octets.</summary>
-    public const int ConnectionSize = 5848;
+    public const int ConnectionSize = 8088;
+
+    /// <summary>HTTPASM_QUIC_IDS_MAX (4c): the most connection IDs each side holds of the other's.</summary>
+    public const int IdsMax = 8;
+
+    /// <summary>HTTPASM_QUIC_PATHS (4c): the paths a connection keeps at once.</summary>
+    public const int Paths = 4;
+
+    /// <summary>HTTPASM_QUIC_MTU_MIN (4c): the link MTU that carries a 1,200-octet datagram in IPv4 - what the tests'
+    /// configurations take unless a test sets another, so DPLPMTUD searches nothing on their IPv4 paths.</summary>
+    public const uint MtuMin = 1228;
+
+    /// <summary>HTTPASM_QUIC_EVENT_NEW_ID (4c): an ID of ours the peer may address now; A its sequence number.</summary>
+    public const uint EventNewId = 11;
+
+    /// <summary>HTTPASM_QUIC_EVENT_RETIRED_ID (4c): the peer retired an ID of ours; A its sequence number.</summary>
+    public const uint EventRetiredId = 12;
+
+    /// <summary>HTTPASM_QUIC_EVENT_PATH_VALIDATED (4c): a path answered (EF_FAILED: did not); the data the path.</summary>
+    public const uint EventPathValidated = 13;
+
+    /// <summary>HTTPASM_QUIC_EVENT_MIGRATED (4c): the active path changed; the data the new one.</summary>
+    public const uint EventMigrated = 14;
+
+    /// <summary>HTTPASM_QUIC_EF_FAILED (PATH_VALIDATED, 4c).</summary>
+    public const uint EfFailed = 0x0040;
+
+    /// <summary>HTTPASM_QUIC_EF_REVERTED (MIGRATED, 4c): back to the last validated path.</summary>
+    public const uint EfReverted = 0x0080;
+
+    /// <summary>HTTPASM_QUIC_EF_PREFERRED (MIGRATED, 4c): a client moved to the server's preferred address.</summary>
+    public const uint EfPreferred = 0x0100;
 
     /// <summary>HTTPASM_QUIC_EVENTS_MIN: the smallest event array that delivers stream data (M4 step 4b: the reserve and
     /// four more).</summary>
@@ -309,6 +343,12 @@ internal sealed unsafe class QuicSide : IDisposable
         Config->Version = version;
         Config->Random = &TlsServerHarness.Draw;
         Config->RandomContext = (void*)GCHandle.ToIntPtr(source);
+        // (4c) The smallest link MTU: the tests' IPv4 paths keep 1,200-octet datagrams (no DPLPMTUD search) unless a
+        // test configures a larger one - as the datagram sizes 4a and 4b judge assume. And one connection ID: no
+        // NEW_CONNECTION_ID after the handshake, so the packet numbers 4a and 4b forge around stay free (the library's
+        // default is 4; 4c's tests configure theirs).
+        Config->Mtu = QuicApi.MtuMin;
+        Config->Ids = 1;
         configure?.Invoke(Config);
         Answer = Native.QuicConfigInit(Config);
     }
@@ -402,6 +442,9 @@ internal sealed unsafe class QuicEndpoint : IDisposable
 
     /// <summary>The last burst httpasm_quic_send described.</summary>
     public QuicBurst LastBurst { get; private set; }
+
+    /// <summary>(4c) The path the last burst went on, copied (the burst points into the connection).</summary>
+    public QuicPath LastPath { get; private set; }
 
     /// <summary>The connection, for the white-box reads a test makes (its TLS connection is its first member).</summary>
     public byte* Connection => connection;
@@ -513,17 +556,25 @@ internal sealed unsafe class QuicEndpoint : IDisposable
         started = StartAnswer != -1;
     }
 
+    /// <summary>(4c) The events' room a receive or expire gives when its caller names none (at most
+    /// <see cref="EventCapacity"/>): a test that judges what waits for room - the IDs told before their frames go - sets
+    /// it for every call the link makes.</summary>
+    public int Capacity { get; set; } = EventCapacity;
+
     /// <summary>httpasm_quic_receive over a native copy of the datagram (opened in place; the events' octets copied
     /// before the copy is freed).</summary>
     /// <param name="datagram">The datagram.</param>
     /// <param name="now">Now, microseconds.</param>
-    /// <param name="from">The path it came on (null: the connection's).</param>
-    /// <param name="capacity">The events' room (at most <see cref="EventCapacity"/>).</param>
+    /// <param name="from">The path it came on (null: the connection's active path now - the one it started on until a move;
+    /// (4c) after a migration the path it moved to, so a datagram forged without a path arrives where the connection is,
+    /// not from an address a client left, which RFC 9000 9-6 drops unseen).</param>
+    /// <param name="capacity">The events' room (at most <see cref="EventCapacity"/>; 0: <see cref="Capacity"/>).</param>
     /// <returns>The events it reported.</returns>
-    public List<QuicSeen> Receive(byte[] datagram, ulong now, QuicPath? from = null, int capacity = EventCapacity)
+    public List<QuicSeen> Receive(byte[] datagram, ulong now, QuicPath? from = null, int capacity = 0)
     {
+        capacity = capacity == 0 ? Capacity : capacity;
         byte* d = (byte*)NativeMemory.Alloc((nuint)Math.Max(1, datagram.Length));
-        QuicPath p = from ?? *path;
+        QuicPath p = from ?? QuicPaths.SlotPath(this, QuicPaths.ActiveSlot(this));
         try
         {
             datagram.CopyTo(new Span<byte>(d, datagram.Length));
@@ -560,6 +611,13 @@ internal sealed unsafe class QuicEndpoint : IDisposable
             throw new InvalidOperationException($"the burst ({burst.Count} x {burst.Size}, {burst.Length}) disagrees with {SendAnswer}");
         }
 
+        if (burst.Path is null)
+        {
+            throw new InvalidOperationException("the burst names no path");
+        }
+
+        LastPath = *burst.Path;
+
         for (ulong i = 0, at = 0; i < burst.Count; i++)
         {
             ulong size = Math.Min(burst.Size, burst.Length - at);
@@ -577,7 +635,7 @@ internal sealed unsafe class QuicEndpoint : IDisposable
     /// <summary>httpasm_quic_expire.</summary>
     /// <param name="now">Now, microseconds.</param>
     /// <returns>The events it reported.</returns>
-    public List<QuicSeen> Expire(ulong now) => Collect(Native.QuicExpire(connection, now, events, EventCapacity));
+    public List<QuicSeen> Expire(ulong now) => Collect(Native.QuicExpire(connection, now, events, (nuint)Capacity));
 
     /// <summary>httpasm_quic_expire with an array of a chosen size (4b: what waits is told as the room allows).</summary>
     /// <param name="now">Now, microseconds.</param>
@@ -687,6 +745,45 @@ internal sealed unsafe class QuicEndpoint : IDisposable
         {
             return Native.QuicDatagramSend(connection, data.Length == 0 ? (byte*)1 : d, (nuint)data.Length);
         }
+    }
+
+    /// <summary>httpasm_quic_probe (4c): a client validates a path without moving.</summary>
+    /// <param name="at">The path.</param>
+    /// <param name="now">Now, microseconds (the validation's timers start from it).</param>
+    /// <returns>Its answer.</returns>
+    public int Probe(QuicPath at, ulong now) => Native.QuicProbe(connection, &at, now);
+
+    /// <summary>httpasm_quic_migrate (4c): a client moves to a path.</summary>
+    /// <param name="at">The path.</param>
+    /// <param name="now">Now, microseconds (a validation it starts is timed from it).</param>
+    /// <returns>Its answer.</returns>
+    public int Migrate(QuicPath at, ulong now) => Native.QuicMigrate(connection, &at, now);
+
+    /// <summary>httpasm_quic_max_datagram (4c): the active path's PLPMTU.</summary>
+    public int MaxDatagram => (int)Native.QuicMaxDatagram(connection);
+
+    /// <summary>The datagrams of every burst due now: httpasm_quic_send called until it answers nothing (4c: another
+    /// path's answers, a DPLPMTUD probe and the active path's data are bursts of their own), each with its path.</summary>
+    /// <param name="now">Now, microseconds.</param>
+    /// <param name="calls">The most calls (a guard against a sender that never stops).</param>
+    /// <returns>The datagrams with the path each went on.</returns>
+    /// <exception cref="InvalidOperationException">The sender still had bursts after <paramref name="calls"/> calls, or a
+    /// burst disagreed with the octets written.</exception>
+    public List<(byte[] Datagram, QuicPath Path)> SendAll(ulong now, int calls = 64)
+    {
+        List<(byte[], QuicPath)> all = [];
+        for (int i = 0; i < calls; i++)
+        {
+            List<byte[]> burst = Send(now);
+            if (burst.Count == 0)
+            {
+                return all;
+            }
+
+            all.AddRange(burst.Select(d => (d, LastPath)));
+        }
+
+        throw new InvalidOperationException($"httpasm_quic_send still sent after {calls} calls");
     }
 
     /// <summary>
@@ -816,6 +913,9 @@ internal sealed class QuicLink : IDisposable
     /// <summary>Every datagram as its sender wrote it, in order.</summary>
     public List<(bool FromClient, byte[] Datagram)> Wire { get; } = [];
 
+    /// <summary>(4c) The path each datagram of <see cref="Wire"/> went on, as its sender's burst named it (the same index).</summary>
+    public List<QuicPath> WirePaths { get; } = [];
+
     /// <summary>Changes a datagram in flight (null: dropped); null: none.</summary>
     public Func<bool, byte[], byte[]?>? Tamper { get; set; }
 
@@ -827,6 +927,18 @@ internal sealed class QuicLink : IDisposable
     /// Version Negotiation, a Retry) instead of accepting, or null to accept. Null: accept everything.</summary>
     public Func<byte[], byte[]?>? Gate { get; set; }
 
+    /// <summary>(4c) A NAT in front of the client: the address the server sees for each address the client sends from
+    /// (null: none). Its answers are remembered, so the server's datagrams to a mapped address reach the client's real
+    /// one; change it mid-test to rebind.</summary>
+    public Func<QuicAddress, QuicAddress>? Nat { get; set; }
+
+    /// <summary>(4c) The largest UDP payload the network carries both ways (0: any): a larger datagram is lost, as on a
+    /// path whose MTU is smaller - what DPLPMTUD finds.</summary>
+    public int PathMtu { get; set; }
+
+    /// <summary>(4c) The NAT's mappings seen so far: the address the server sees, to the client's real one.</summary>
+    private readonly Dictionary<(ushort Family, ushort Port, ulong Low, ulong High), QuicAddress> natBack = [];
+
     /// <summary>Each side's TLS secrets as they appeared: (client's, level, write) to the secret and its suite.</summary>
     public Dictionary<(bool Client, int Level, bool Write), (byte[] Secret, int Suite)> Secrets { get; } = [];
 
@@ -836,13 +948,16 @@ internal sealed class QuicLink : IDisposable
     /// <param name="now">The clock's start (0: a time far from zero, so no deadline is mistaken for none).</param>
     /// <param name="session">A session for the client to offer, or null.</param>
     /// <param name="early">Offer 0-RTT with it.</param>
+    /// <param name="at">(4c) The client's first path - its local address and the server's (null:
+    /// <see cref="ClientPath"/>); the server's comes from the client's bursts, so an IPv6 path gives both sides IPv6.</param>
     /// <exception cref="InvalidOperationException">The client did not start.</exception>
-    public QuicLink(QuicSide clientSide, QuicSide serverSide, ulong now = 0, byte[]? session = null, bool early = false)
+    public QuicLink(QuicSide clientSide, QuicSide serverSide, ulong now = 0, byte[]? session = null, bool early = false,
+        QuicPath? at = null)
     {
         ClientSide = clientSide;
         ServerSide = serverSide;
         Now = now != 0 ? now : 1_000_000_000;
-        Client = QuicEndpoint.Connect(clientSide, Now, session: session, early: early);
+        Client = QuicEndpoint.Connect(clientSide, Now, at: at, session: session, early: early);
         if (Client.StartAnswer != 0)
         {
             Client.Dispose();
@@ -865,7 +980,7 @@ internal sealed class QuicLink : IDisposable
             foreach (byte[] d in Client.Send(Now))
             {
                 moved = true;
-                Cross(true, d);
+                Cross(true, d, Client.LastPath);
             }
 
             Capture();
@@ -875,7 +990,7 @@ internal sealed class QuicLink : IDisposable
                 foreach (byte[] d in Server.Send(Now))
                 {
                     moved = true;
-                    Cross(false, d);
+                    Cross(false, d, Server.LastPath);
                 }
             }
 
@@ -907,27 +1022,41 @@ internal sealed class QuicLink : IDisposable
         }
     }
 
-    /// <summary>One datagram across: kept as sent, tampered with, then the receiver's (or the server's gate and accept).</summary>
+    /// <summary>One datagram across on the sides' first paths (the client's 192.0.2.1:50000 to the server's
+    /// 198.51.100.7:443): what a test that forges or replays a datagram means.</summary>
     /// <param name="fromClient">The client sent it.</param>
     /// <param name="datagram">The datagram.</param>
-    public void Cross(bool fromClient, byte[] datagram)
+    public void Cross(bool fromClient, byte[] datagram) => Cross(fromClient, datagram, fromClient ? ClientPath : ServerPath);
+
+    /// <summary>
+    /// One datagram across: kept as sent, tampered with, dropped when larger than <see cref="PathMtu"/>, then given to the
+    /// receiver on the path it arrives on (4c) - the client's source address through <see cref="Nat"/> as the server sees
+    /// it, the server's datagram to a mapped address back to the client's real one - or the server's gate and accept.
+    /// </summary>
+    /// <param name="fromClient">The client sent it.</param>
+    /// <param name="datagram">The datagram.</param>
+    /// <param name="sent">The path its sender's burst named (local: where it left from; remote: where it goes).</param>
+    public void Cross(bool fromClient, byte[] datagram, QuicPath sent)
     {
         Wire.Add((fromClient, datagram));
+        WirePaths.Add(sent);
         byte[]? d = Tamper is null ? datagram : Tamper(fromClient, datagram);
-        if (d is null)
+        if (d is null || (PathMtu != 0 && d.Length > PathMtu))
         {
             return;
         }
 
         if (!fromClient)
         {
-            Client.Receive(d, Now + Delay);
+            QuicPath at = new() { Local = Unmapped(sent.Remote), Remote = sent.Local };
+            Client.Receive(d, Now + Delay, at);
             return;
         }
 
+        QuicPath arrived = new() { Local = sent.Remote, Remote = Mapped(sent.Local) };
         if (Server is not null)
         {
-            Server.Receive(d, Now + Delay);
+            Server.Receive(d, Now + Delay, arrived);
             return;
         }
 
@@ -935,6 +1064,7 @@ internal sealed class QuicLink : IDisposable
         if (answer is not null)
         {
             Wire.Add((false, answer));
+            WirePaths.Add(ServerPath);
             byte[]? a = Tamper is null ? answer : Tamper(false, answer);
             if (a is not null)
             {
@@ -944,7 +1074,7 @@ internal sealed class QuicLink : IDisposable
             return;
         }
 
-        QuicEndpoint server = QuicEndpoint.Accept(ServerSide, d, Now + Delay);
+        QuicEndpoint server = QuicEndpoint.Accept(ServerSide, d, Now + Delay, arrived);
         server.AutoConsume = ServerConsumes;
         Accepted.Add(server);
         if (server.StartAnswer != -1)
@@ -952,6 +1082,34 @@ internal sealed class QuicLink : IDisposable
             Server = server;
         }
     }
+
+    /// <summary>The address the server sees for one the client sent from: <see cref="Nat"/>'s, remembered for the way
+    /// back.</summary>
+    /// <param name="real">The client's address.</param>
+    /// <returns>What the server sees.</returns>
+    private QuicAddress Mapped(QuicAddress real)
+    {
+        if (Nat is null)
+        {
+            return real;
+        }
+
+        QuicAddress seen = Nat(real);
+        natBack[Key(seen)] = real;
+        return seen;
+    }
+
+    /// <summary>The client's real address behind one the server sends to (itself when the NAT never made it).</summary>
+    /// <param name="seen">The address the server sends to.</param>
+    /// <returns>The client's.</returns>
+    private QuicAddress Unmapped(QuicAddress seen) => natBack.TryGetValue(Key(seen), out QuicAddress real) ? real : seen;
+
+    /// <summary>An address as a dictionary key.</summary>
+    /// <param name="a">The address.</param>
+    /// <returns>Its family, port and octets.</returns>
+    private static unsafe (ushort, ushort, ulong, ulong) Key(QuicAddress a) =>
+        (a.Family, a.Port, BinaryPrimitives.ReadUInt64LittleEndian(new ReadOnlySpan<byte>(a.Address, 8)),
+            BinaryPrimitives.ReadUInt64LittleEndian(new ReadOnlySpan<byte>(a.Address + 8, 8)));
 
     /// <summary>Records both sides' TLS secrets that are there now (0-RTT, Handshake, 1-RTT; each direction).</summary>
     public void Capture()
@@ -1130,10 +1288,13 @@ internal sealed unsafe class ForgedServer : IDisposable
     /// <param name="dcid">The Destination ID the client's Initials carry (their keys' input).</param>
     /// <param name="clientId">The client's Source ID (the forged packets' Destination).</param>
     /// <param name="version">The version to answer in.</param>
+    /// <param name="scid">(4c) The Source ID its packets carry (null: <see cref="Id"/>; empty: a server of zero-length IDs -
+    /// its parameters' initial_source_connection_id must say the same).</param>
     /// <returns>The datagram.</returns>
     /// <exception cref="InvalidOperationException">The raw server did not take the hello, or gave no flight.</exception>
-    public byte[] Answer(List<byte[]> flight, byte[] dcid, byte[] clientId, uint version = QuicApi.V1)
+    public byte[] Answer(List<byte[]> flight, byte[] dcid, byte[] clientId, uint version = QuicApi.V1, byte[]? scid = null)
     {
+        scid ??= Id;
         var track = new QuicWire.Track();
         var hello = new SortedDictionary<ulong, byte[]>();
         foreach (byte[] d in flight)
@@ -1172,10 +1333,20 @@ internal sealed unsafe class ForgedServer : IDisposable
         Last = (initial, handshake, secret[..answer], read[..readAnswer], (int)suite);
 
         static byte[] Crypto(byte[] data) => [0x06, 0x00, .. TlsQuic.Varint((ulong)data.Length), .. data];
-        byte[] first = QuicWire.Long(0, version, clientId, Id, [], 0, Crypto(initial), QuicProtectTests.Aes128,
+        byte[] first = QuicWire.Long(0, version, clientId, scid, [], 0, Crypto(initial), QuicProtectTests.Aes128,
             QuicWire.InitialSecrets(version, dcid).Server);
-        byte[] second = QuicWire.Long(2, version, clientId, Id, [], 0, Crypto(handshake), (int)suite, secret[..answer]);
+        byte[] second = QuicWire.Long(2, version, clientId, scid, [], 0, Crypto(handshake), (int)suite, secret[..answer]);
         return [.. first, .. second];
+    }
+
+    /// <summary>(4c) The raw server's 1-RTT write secret and its suite, once its flight is made: what a test seals the
+    /// forged server's 1-RTT packets under.</summary>
+    /// <returns>The secret and suite.</returns>
+    /// <exception cref="InvalidOperationException">The raw server has no 1-RTT secret yet.</exception>
+    public (byte[] Secret, int Suite) ApplicationSecret()
+    {
+        (int answer, byte[] secret, uint suite) = TlsQuic.Secret(Tls.ConnectionPointer, 3, 1);
+        return answer > 0 ? (secret[..answer], (int)suite) : throw new InvalidOperationException("no 1-RTT secret");
     }
 
     /// <summary>Wipes and frees the raw server.</summary>

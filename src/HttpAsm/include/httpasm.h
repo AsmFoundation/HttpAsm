@@ -6687,8 +6687,29 @@ int64_t httpasm_quic_stateless_reset(const uint8_t token[16], size_t received,
  * grows; times are microseconds on one monotonic clock. Versions 1 and 2 (RFC 9369) with
  * compatible negotiation between them (RFC 9368), Retry, Version Negotiation, stateless resets,
  * the greased QUIC bit (RFC 9287); (4b) streams with flow control and priorities (RFC 9000 2-4),
- * DATAGRAM frames (RFC 9221). Paths, the idle timeout and key updates come with 4c-4d,
- * retransmission with step 5: until then a lost packet's frames are never sent again.
+ * DATAGRAM frames (RFC 9221); (4c) connection IDs, paths, migration and DPLPMTUD (RFC 9000 5.1,
+ * 8.2, 9, 14; RFC 8899). The idle timeout and key updates come with 4d, retransmission with step
+ * 5: until then a lost packet's frames are never sent again.
+ *
+ * Connection IDs (4c): ours are drawn from the random source - with config.steer, the first four
+ * octets name config.worker to a classic BPF program on the server's SO_REUSEPORT group (f = M' x
+ * ((worker << S) | random) mod 2^32; (f x M) mod 2^32 >> S = worker), each connection's IDs
+ * unrelated to an observer without M - and issued once the handshake gives 1-RTT keys, up to
+ * config.ids and the peer's active_connection_id_limit. A server's driver routes by them: each
+ * comes as a NEW_ID event before any frame gives it to the peer (sequence 0, the handshake's, is
+ * httpasm_quic_scid's; until CONNECTED the client also addresses its original Destination ID, which
+ * the driver routed the first datagram by), and goes as a RETIRED_ID event when the peer retires
+ * it. The peer's IDs are held as RFC 9000 19.15 says, a new one per path (9.5).
+ *
+ * Paths (4c): each datagram names the path it came on (httpasm_quic_receive's path: the local
+ * address it arrived at - family 0 when unknown, which matches any - and the address it came from);
+ * each burst names the path it goes on. One path carries the connection at a time (no multipath);
+ * others are validated (PATH_CHALLENGE / PATH_RESPONSE) or answered alongside. A server follows a
+ * client that moves or whose NAT rebinds (MIGRATED with EF_PEER), validating the new address, and
+ * goes back when it does not answer (EF_REVERTED); it offers a preferred address of each family
+ * from config.params. A client probes and moves itself (httpasm_quic_probe, httpasm_quic_migrate)
+ * and, with HTTPASM_QUIC_CF_PREFERRED, follows the server's preferred address. DPLPMTUD raises the
+ * active path's datagrams from 1,200 octets toward config.mtu's (httpasm_quic_max_datagram).
  *
  * Streams (4b): what a stream writes stays in the caller's buffers - referenced, never copied -
  * until an ACKED event says the peer has it; what comes is handed over inside the datagram as
@@ -6702,6 +6723,17 @@ int64_t httpasm_quic_stateless_reset(const uint8_t token[16], size_t received,
 #define HTTPASM_QUIC_CF_SERVER       0x0001  /* config.flags: the server's role */
 #define HTTPASM_QUIC_CF_GREASE_BIT   0x0002  /* advertise grease_quic_bit (RFC 9287); grease our
                                               * QUIC bit once the peer advertised it too */
+#define HTTPASM_QUIC_CF_PREFERRED    0x0004  /* (4c) a client's: once the handshake is confirmed,
+                                              * validate the server's preferred_address of the
+                                              * active path's family and move there when it
+                                              * answers (RFC 9000 9.6); the burst's path then
+                                              * names that address, from the same local one */
+#define HTTPASM_QUIC_IDS_MAX         8       /* (4c) connection IDs each side holds of the other's
+                                              * at most: the active_connection_id_limit we
+                                              * advertise and the IDs we issue */
+#define HTTPASM_QUIC_PATHS           4       /* (4c) paths a connection keeps at once */
+#define HTTPASM_QUIC_MTU_MIN         1228    /* (4c) config.mtu at least: the link MTU that carries
+                                              * a 1,200-octet datagram in IPv4 */
 #define HTTPASM_QUIC_VERSIONS_MAX    4
 #define HTTPASM_QUIC_TOKEN_MAX       1024    /* a token a client keeps, octets at most */
 #define HTTPASM_QUIC_SLOTS_MAX       65536   /* stream slots a connection holds at most: the peer's
@@ -6734,12 +6766,21 @@ typedef struct httpasm_quic_config {
     const httpasm_tls13_server_config *tls_server;  /* a server's (HTTPASM_TLS_QUIC), initialized */
     const httpasm_tls13_client_config *tls_client;  /* a client's (HTTPASM_TLS_QUIC), initialized */
     httpasm_quic_params params;         /* our transport parameters: the connection adds its IDs,
-                                           version_information and (a server) its reset token */
+                                           version_information and (a server) its reset token -
+                                           and (4c) a preferred_address's ID and token: a server
+                                           sets its addresses and ports (an all-zero family is
+                                           none of it) and the present bit, each connection makes
+                                           the ID and token. active_connection_id_limit (2 when
+                                           absent) is how many IDs of the peer's it holds:
+                                           HTTPASM_QUIC_IDS_MAX at most */
     uint32_t versions[HTTPASM_QUIC_VERSIONS_MAX];   /* our preference, 0-ended (all 0: v1 alone):
                                            a server's accepted versions, a client's available */
     uint32_t version;                   /* a client's first flight's (0: version 1, the oldest -
                                            RFC 9368 2.5); one of versions */
-    uint32_t reserved0;
+    uint32_t ids;                       /* (4c) our connection IDs the peer may use at once, the
+                                           handshake's included (0: 4; HTTPASM_QUIC_IDS_MAX at most,
+                                           and no more than the peer's active_connection_id_limit):
+                                           each a route to the connection, and one spent per move */
     httpasm_tls_random_fn random;       /* connection IDs, tokens' nonces */
     void *random_context;
     const uint8_t *reset_key;           /* a server's: 32 octets, its stateless reset tokens' key */
@@ -6759,8 +6800,22 @@ typedef struct httpasm_quic_config {
     uint32_t datagram_room;             /* (4b) octets of DATAGRAM payloads queued to send, each
                                            with 2 more (0: 4,096 when params.max_datagram_frame_size
                                            is set, else none: httpasm_quic_datagram_send refuses) */
-    uint32_t reserved1;
+    uint32_t mtu;                       /* (4c) the local link's MTU, IP octets (0: 1,500;
+                                           HTTPASM_QUIC_MTU_MIN to 65,535): DPLPMTUD searches a path
+                                           up to it less the IP and UDP headers (1,472 IPv4, 1,452
+                                           IPv6) and the peer's max_udp_payload_size. 1,228 keeps
+                                           IPv4 datagrams at 1,200: no search */
     uint64_t memory;                    /* out: a connection's memory, octets */
+    uint32_t steer;                     /* (4c) worker steering: the secret odd multiplier M of the
+                                           server's classic BPF program (0: none, our IDs all
+                                           random; the same M for every worker's configuration,
+                                           a new one at each start) */
+    uint16_t steer_shift;               /* (4c) S, 1-31: an ID names worker (f x M) mod 2^32 >> S,
+                                           f its first four octets as a big-endian integer */
+    uint16_t worker;                    /* (4c) this configuration's worker, below 2^(32 - S): a
+                                           server makes one configuration per worker */
+    uint32_t steer_inverse;             /* out (4c): M's inverse mod 2^32 */
+    uint32_t reserved2;
 } httpasm_quic_config;
 
 #define HTTPASM_QUIC_EVENT_CONNECTED 1   /* the handshake completed: data/length the protocol, a
@@ -6793,6 +6848,28 @@ typedef struct httpasm_quic_config {
 #define HTTPASM_QUIC_EVENT_DATAGRAM  10  /* (4b) a DATAGRAM frame's payload (RFC 9221), data/length;
                                           * flags _EF_EARLY. One that finds no room in the array is
                                           * dropped (RFC 9221 5.3) */
+#define HTTPASM_QUIC_EVENT_NEW_ID    11  /* (4c) a connection ID of ours the peer may address from
+                                          * now on: data/length the ID, a its sequence number. Route
+                                          * datagrams carrying it here: no frame gives it to the
+                                          * peer before this event is told */
+#define HTTPASM_QUIC_EVENT_RETIRED_ID 12 /* (4c) the peer retired an ID of ours (RETIRE_CONNECTION_ID):
+                                          * data/length the ID, a its sequence number - stop routing
+                                          * it here */
+#define HTTPASM_QUIC_EVENT_PATH_VALIDATED 13 /* (4c) a path answered our PATH_CHALLENGE: data/length the
+                                          * path (a httpasm_quic_path) - its address and a 1,200-
+                                          * octet datagram proven (a path first answered in a
+                                          * smaller datagram, as a new client address's limit makes
+                                          * it, is validated again in a full one before this is
+                                          * told: RFC 9000 8.2.1-6) - or, flags _EF_FAILED, did
+                                          * not within its time (RFC 9000 8.2.4): nothing goes there
+                                          * now */
+#define HTTPASM_QUIC_EVENT_MIGRATED  14  /* (4c) the active path changed: data/length the new one
+                                          * (where bursts go now); flags _EF_PEER (the peer's address
+                                          * changed: its move or a NAT rebinding), _EF_REVERTED (back
+                                          * to the last validated path, the new one not answering:
+                                          * RFC 9000 9.3.2), _EF_PREFERRED (a client moved to the
+                                          * server's preferred address); none: the caller's own
+                                          * httpasm_quic_migrate */
 #define HTTPASM_QUIC_EVENTS_RESERVE  4   /* the slots at the array's end kept for CONNECTED, CLOSED,
                                           * NEW_TOKEN and SESSION, given once a call each (a later
                                           * SESSION or NEW_TOKEN replacing the call's earlier one) */
@@ -6809,11 +6886,14 @@ typedef struct httpasm_quic_config {
                                               * (RFC 9001 4.6.2): ours are gone, their buffers the
                                               * caller's again, the IDs start from 0 */
 #define HTTPASM_QUIC_EF_APPLICATION  0x0001  /* CLOSED */
-#define HTTPASM_QUIC_EF_PEER         0x0002
+#define HTTPASM_QUIC_EF_PEER         0x0002  /* CLOSED: the peer closed it; (4c) MIGRATED: the peer moved */
 #define HTTPASM_QUIC_EF_RESET        0x0004
 #define HTTPASM_QUIC_EF_REFUSED      0x0008
 #define HTTPASM_QUIC_EF_FIN          0x0010  /* STREAM, ACKED */
 #define HTTPASM_QUIC_EF_OPENED       0x0020  /* STREAM, STREAM_RESET, STOP_SENDING */
+#define HTTPASM_QUIC_EF_FAILED       0x0040  /* (4c) PATH_VALIDATED */
+#define HTTPASM_QUIC_EF_REVERTED     0x0080  /* (4c) MIGRATED */
+#define HTTPASM_QUIC_EF_PREFERRED    0x0100  /* (4c) MIGRATED */
 
 typedef struct httpasm_quic_event {
     uint32_t kind;
@@ -6830,13 +6910,16 @@ typedef struct httpasm_quic_burst {
     uint64_t count;
     uint64_t length;
     uint32_t ecn;                       /* the ECN codepoint (0 until step 5) */
-    uint32_t reserved;
-    const httpasm_quic_path *path;      /* where to send it */
+    uint32_t flow_label;                /* (4c) an IPv6 path's flow label (RFC 9000 9.7; 20 bits,
+                                           never 0): keyed per connection over the path's peer ID,
+                                           so a new path's is unrelated. 0 on IPv4 */
+    const httpasm_quic_path *path;      /* where to send it: from path->local to path->remote (the
+                                           connection's: valid until its next call) */
     uint64_t release;                   /* the earliest time to send it (the pacer's: step 5) */
 } httpasm_quic_burst;
 
-#define HTTPASM_QUIC_CONNECTION_SIZE 5848
-/* A connection (5,848 octets), opaque; best 16-aligned. Its secrets are secret: httpasm_quic_wipe. */
+#define HTTPASM_QUIC_CONNECTION_SIZE 8088
+/* A connection (8,088 octets), opaque; best 16-aligned. Its secrets are secret: httpasm_quic_wipe. */
 typedef struct httpasm_quic_connection {
     uint64_t opaque[HTTPASM_QUIC_CONNECTION_SIZE / 8];
 } httpasm_quic_connection;
@@ -6854,16 +6937,19 @@ typedef struct httpasm_quic_connection {
  * (max_udp_payload_size 65527, ack_delay_exponent 3, max_ack_delay 25, active_connection_id_limit
  * 2); (4b) streams 0 becomes 16, segments 0 8, reassembly 0 32,768 (any other rounded up to whole
  * HTTPASM_QUIC_POOL_BLOCK blocks), datagram_room 0 4,096 when params.max_datagram_frame_size is
- * set (else it stays 0). Returns 0; -1 for a role without its TLS
- * configuration (or with the other's), a TLS configuration without HTTPASM_TLS_QUIC, an
+ * set (else it stays 0); (4c) ids 0 becomes 4, mtu 0 1,500, steer_inverse M's inverse (0 without
+ * steering), and a preferred_address's ID length cid_length. Returns 0; -1 for a role without its
+ * TLS configuration (or with the other's), a TLS configuration without HTTPASM_TLS_QUIC, an
  * unknown flag, a connection ID length past 20, no random source, versions other than 1 and 2 or
  * a first version not among them, a server without its reset key, a crypto_room under 4,096,
  * parameters httpasm_quic_params_write would refuse from this role or that do not encode within
  * HTTPASM_TLS_QUIC_PARAMS_MAX less 4 octets per HTTPASM_QUIC_VERSIONS_MAX (2,032: a server's 0-RTT
- * context is its parameters, then its version list), or (4b) more than HTTPASM_QUIC_SLOTS_MAX
+ * context is its parameters, then its version list), (4b) more than HTTPASM_QUIC_SLOTS_MAX
  * stream slots in all (initial_max_streams_bidi + initial_max_streams_uni + streams: every stream
  * the peer may have open at once, and ours), segments past 4,096, reassembly past 64 MiB or a
- * datagram_room past 16 MiB. */
+ * datagram_room past 16 MiB, or (4c) ids or params.active_connection_id_limit past
+ * HTTPASM_QUIC_IDS_MAX, an mtu outside HTTPASM_QUIC_MTU_MIN-65,535, an even steer, a steer_shift
+ * outside 1-31, a worker of 2^(32 - steer_shift) or more, or steering with IDs under 4 octets. */
 int httpasm_quic_config_init(httpasm_quic_config *config);
 
 /* Starts a client connection in memory[0..length) (config->memory octets at least) towards the
@@ -6893,23 +6979,32 @@ int httpasm_quic_accept(httpasm_quic_connection *c, const httpasm_quic_config *c
 
 /* Takes one datagram (GRO's segments one call each) that came on path with ECN codepoint ecn,
  * opening its packets in place, and reports what happened in events[0..capacity) - give
- * HTTPASM_QUIC_EVENTS_MIN at least (see it). An event's data points into the datagram (a reason,
- * a token, stream data, a datagram's payload), the connection (the protocol) or its reassembly
- * pool (stream data that waited): valid until the connection's next httpasm_quic_receive or
- * httpasm_quic_expire, and no longer than the datagram's buffer - copy what must outlive them.
- * Returns the events written; -1 when the connection is closed. */
+ * HTTPASM_QUIC_EVENTS_MIN at least (see it). path (4c): the local address it arrived at (family 0
+ * when the caller does not know: it matches any) and the address it came from (NULL: the active
+ * path's). A client drops a datagram from an address it never sent to (RFC 9000 9-6); a server
+ * takes one from a new address once the handshake is confirmed, as a new path. An event's data
+ * points into the datagram (a reason, a token, stream data, a datagram's payload), the connection
+ * (the protocol, an ID, a path) or its reassembly pool (stream data that waited): valid until the
+ * connection's next httpasm_quic_receive or httpasm_quic_expire, and no longer than the datagram's
+ * buffer - copy what must outlive them. Returns the events written; -1 when the connection is
+ * closed. */
 int64_t httpasm_quic_receive(httpasm_quic_connection *c, uint8_t *datagram, size_t size,
                              const httpasm_quic_path *path, uint32_t ecn, uint64_t now,
                              httpasm_quic_event *events, size_t capacity);
 
-/* Writes the packets due now into out[0..capacity) as a burst of equal-sized datagrams (*burst
- * says how). Returns the octets written, 0 when nothing is due (the server's amplification limit
- * included, RFC 9000 8.1), -1 when closed. capacity: 1,200 octets at least for one datagram. */
+/* Writes the packets due now into out[0..capacity) as a burst of equal-sized datagrams on one path
+ * (*burst says how and where). Call it again until it answers 0 (4c: another path's answers, a
+ * DPLPMTUD probe and the active path's data are bursts of their own). Returns the octets written,
+ * 0 when nothing is due (an amplification limit included, RFC 9000 8.1, 9.3.1), -1 when closed.
+ * capacity: 1,200 octets at least for one datagram; the active path's datagrams are its PLPMTU
+ * (httpasm_quic_max_datagram) when capacity holds that. */
 int64_t httpasm_quic_send(httpasm_quic_connection *c, uint8_t *out, size_t capacity, uint64_t now,
                           httpasm_quic_burst *burst);
 
-/* The time the connection next needs httpasm_quic_expire (an ACK owed, the close's end), 0 while
- * events wait that an earlier call's array had no room for, or UINT64_MAX for none. */
+/* The time the connection next needs httpasm_quic_expire (an ACK owed, (4c) a path's validation or
+ * DPLPMTUD timer, the close's end), 0 while events wait that an earlier call's array had no room
+ * for, or UINT64_MAX for none. An ACK an expire made due is no timer: the next httpasm_quic_send
+ * takes it (and while the active path waits for an ID of the peer's, nothing can be sent there). */
 uint64_t httpasm_quic_deadline(const httpasm_quic_connection *c);
 
 /* Runs the timers due at now and gives the events that waited; reports events as
@@ -6931,7 +7026,8 @@ int httpasm_quic_close(httpasm_quic_connection *c, uint64_t error, int applicati
 /* The connection's state (HTTPASM_QUIC_STATE_*). */
 int httpasm_quic_state(const httpasm_quic_connection *c);
 
-/* Our current connection ID (what the peer addresses): *cid and its octets. */
+/* Our handshake's connection ID (sequence 0: the first one the peer addresses; 4c's later IDs come
+ * as NEW_ID events): *cid and its octets. */
 size_t httpasm_quic_scid(const httpasm_quic_connection *c, const uint8_t **cid);
 
 /* A client's: the session of ticket `index` (of a SESSION event's count) with the server's
@@ -7019,9 +7115,35 @@ int httpasm_quic_stream_priority(httpasm_quic_connection *c, uint64_t stream, ui
  * (config.datagram_room) and sent once - lost with its packet, never sent again. Returns its number
  * (0, 1, 2 ... in this connection's order), or -1: no queue, no max_datagram_frame_size from the
  * peer (a client in 0-RTT uses the one it remembers: RFC 9221 3), a frame - type, length and data -
- * larger than that or than a 1,200-octet packet holds, no room left in the queue, or a connection
- * closing or closed. */
+ * larger than that or than a 1-RTT packet of the active path holds whatever the peer's ID (4c: its
+ * PLPMTU less 41 octets - 1,159 at 1,200), no room left in the queue, or a connection closing or
+ * closed. Footgun: one queued for a larger path that the connection then left (a migration starts
+ * the new path at 1,200 octets) is dropped unsent, as RFC 9221 5 lets a sender. */
 int64_t httpasm_quic_datagram_send(httpasm_quic_connection *c, const uint8_t *data, size_t length);
+
+/* (4c) A client validates path - a new local address (another socket) toward the server, or the
+ * server's address from another local one - without moving to it (RFC 9000 9.1): PATH_CHALLENGE
+ * frames go on it, in 1,200-octet datagrams, sent with an ID of the server's not used before; a
+ * PATH_VALIDATED event tells the outcome. A validated path stays ready for httpasm_quic_migrate.
+ * now is the caller's clock, as the other calls take it: the validation's challenges and its end
+ * (three PTOs of an unknown path at least, RFC 9000 8.2.4) are timed from it. Returns 0 (also when it
+ * is validated or being validated already), or -1: a server, a connection not connected with its
+ * handshake confirmed (RFC 9000 9-2), the server using zero-length IDs (9.5-7), a new local address
+ * after the server's disable_active_migration (9-3#1; until the client moved to the server's
+ * preferred address, which frees it: 18.2-4.30.1), no unused ID of the server's (it gives them by
+ * NEW_CONNECTION_ID: 9.5-3), every path slot in use, the active path itself, or NULL. */
+int httpasm_quic_probe(httpasm_quic_connection *c, const httpasm_quic_path *path, uint64_t now);
+
+/* (4c) A client moves to path (RFC 9000 9.2): every packet goes there from now on - bursts name it -
+ * with an ID of the server's not used there before (9.5); the RTT estimate starts again (9.4). A path
+ * not validated yet (httpasm_quic_probe's validated one moves at once) is validated now, timed from
+ * now; its failure moves back to the path left (MIGRATED with EF_REVERTED). Returns 0 (also when path
+ * is the active one), or -1 for what httpasm_quic_probe refuses. */
+int httpasm_quic_migrate(httpasm_quic_connection *c, const httpasm_quic_path *path, uint64_t now);
+
+/* (4c) The largest datagram the active path carries now: DPLPMTUD's PLPMTU (RFC 8899 4.4), 1,200
+ * octets until a probe raises it, config.mtu less the IP and UDP headers at most. */
+size_t httpasm_quic_max_datagram(const httpasm_quic_connection *c);
 
 /* Wipes the connection's secrets (its keys, TLS's, the memory's) and leaves it closed. */
 void httpasm_quic_wipe(httpasm_quic_connection *c);

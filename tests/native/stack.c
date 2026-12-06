@@ -56,7 +56,9 @@
  * of that flight through its Finished sent: the datagram walk, the packet, its frames and the CRYPTO intake above TLS's
  * QUIC mode), and M4 step 4b's streams (a connected server taking a client's stream datagrams last first - octets held
  * past a gap, then told from the pool - and answering on the stream; a connected client opening streams, writing and
- * sending a DATAGRAM: the stream frames' intake, the report pass, the flow frames out) - at v1 and at the best tier:
+ * sending a DATAGRAM: the stream frames' intake, the report pass, the flow frames out), and M4 step 4c's paths (a
+ * connected server taking its client's stream datagrams from another port - a NAT rebinding: the move, the new path's
+ * validation and the old path's poke, each challenge drawn, then a datagram on each path) - at v1 and at the best tier:
  *   - its depth is measured: run on a painted 128 KiB stack, the lowest octet it changed;
  *   - it runs again, in a forked child, on stacks too small for that depth (from 64 octets short
  *     down to 1 KiB, every 1000 octets: the guard page sits at every kind of place in the frame),
@@ -2647,16 +2649,30 @@ static void run_quic_client(void)
     httpasm_quic_wipe(&quic_connection);
 }
 
-/* quic_take: a list of recorded datagrams given to a connection in order (last first when reversed), at a time.
- * Returns the last receive's answer. */
+/* (4c) The path run_quic_server_moved's stream datagrams come on: quic_path's remote port another (a NAT rebinding). */
+static const httpasm_quic_path quic_path_moved = { .local = { .family = 2, .port = 443, .address = { 127, 0, 0, 1 } },
+                                                   .remote = { .family = 2, .port = 50001, .address = { 127, 0, 0, 2 } } };
+
+static int64_t quic_take_on(const httpasm_quic_path *path, uint8_t list[][QUIC_DATAGRAM], const size_t *lengths,
+                            size_t count, int reversed, uint64_t now);
+
+/* quic_take: a list of recorded datagrams given to a connection in order (last first when reversed), at a time, on
+ * quic_path. Returns the last receive's answer. */
 static int64_t quic_take(uint8_t list[][QUIC_DATAGRAM], const size_t *lengths, size_t count, int reversed, uint64_t now)
+{
+    return quic_take_on(&quic_path, list, lengths, count, reversed, now);
+}
+
+/* quic_take_on: (4c) quic_take's datagrams on a path of the caller's. Returns the last receive's answer. */
+static int64_t quic_take_on(const httpasm_quic_path *path, uint8_t list[][QUIC_DATAGRAM], const size_t *lengths,
+                            size_t count, int reversed, uint64_t now)
 {
     httpasm_quic_event events[HTTPASM_QUIC_EVENTS_MIN];
     int64_t n = 0;
     for (size_t k = 0; k < count; k++) {
         size_t i = reversed ? count - 1 - k : k;
         memcpy(quic_datagram, list[i], lengths[i]);
-        n = httpasm_quic_receive(&quic_connection, quic_datagram, lengths[i], &quic_path, 0, now, events, HTTPASM_QUIC_EVENTS_MIN);
+        n = httpasm_quic_receive(&quic_connection, quic_datagram, lengths[i], path, 0, now, events, HTTPASM_QUIC_EVENTS_MIN);
     }
     return n;
 }
@@ -2681,6 +2697,33 @@ static void run_quic_server_streams(void)
     quic_take(quic_finished, quic_finished_n, quic_finished_count, 0, 4000);
     quic_drain(&quic_connection, 4000, NULL, NULL, NULL);
     quic_take(quic_streams, quic_streams_n, quic_streams_count, 1, 5000);
+    httpasm_quic_event events[HTTPASM_QUIC_EVENTS_MIN];
+    httpasm_quic_expire(&quic_connection, 5000, events, HTTPASM_QUIC_EVENTS_MIN);   /* (what waited for an event) */
+    httpasm_quic_stream_write(&quic_connection, 0, quic_response, sizeof quic_response, 1);
+    out_n = 0;
+    result = (long)quic_drain(&quic_connection, 5000, NULL, NULL, NULL);
+    httpasm_quic_wipe(&quic_connection);
+}
+
+/* run_quic_server_moved: (4c) run_quic_server_streams's connection, its client's stream datagrams coming from another
+ * port in order (a NAT rebinding, RFC 9000 9.3): the server moves to that path at once - validating it and poking the
+ * path left, each challenge drawn from the random source - and answers on stream 0: a datagram on the path left (its
+ * challenge alone, 9.1), the rest on the new one. result: the datagrams sent; -2 when accept refused. */
+static void run_quic_server_moved(void)
+{
+    tls_counter = 1000;
+    out_n = 0;
+    memcpy(quic_datagram, quic_from_client[0], quic_from_client_n[0]);
+    if (httpasm_quic_accept(&quic_connection, &quic_server_config, quic_memory, quic_server_config.memory, quic_datagram,
+                            quic_from_client_n[0], &quic_path, 2000) != 0) {
+        result = -2;
+        return;
+    }
+    quic_take(quic_from_client + 1, quic_from_client_n + 1, quic_from_client_count - 1, 0, 2000);
+    quic_drain(&quic_connection, 2000, NULL, NULL, NULL);
+    quic_take(quic_finished, quic_finished_n, quic_finished_count, 0, 4000);
+    quic_drain(&quic_connection, 4000, NULL, NULL, NULL);
+    quic_take_on(&quic_path_moved, quic_streams, quic_streams_n, quic_streams_count, 0, 5000);
     httpasm_quic_event events[HTTPASM_QUIC_EVENTS_MIN];
     httpasm_quic_expire(&quic_connection, 5000, events, HTTPASM_QUIC_EVENTS_MIN);   /* (what waited for an event) */
     httpasm_quic_stream_write(&quic_connection, 0, quic_response, sizeof quic_response, 1);
@@ -2820,6 +2863,11 @@ static int prepare_quic(void)
     run_quic_client_streams();
     if (result <= 0) {
         fprintf(stderr, "stack: the QUIC client's stream run sent nothing (%ld)\n", result);
+        return 1;
+    }
+    run_quic_server_moved();
+    if (result < 2) {
+        fprintf(stderr, "stack: the QUIC server's moved run sent %ld datagrams (2 at least: one on each path)\n", result);
         return 1;
     }
     return 0;
@@ -3213,6 +3261,8 @@ static const stack_call calls[] = {
       run_quic_server_streams },
     { "quic client: streams opened and written, a DATAGRAM, sent (M4 step 4b: the flow frames, STREAM and DATAGRAM out)",
       run_quic_client_streams },
+    { "quic server: a client's stream datagrams from another port, answered on both paths (M4 step 4c: the move, two challenges)",
+      run_quic_server_moved },
 };
 
 /* ---- running a call on a stack of our own ---- */

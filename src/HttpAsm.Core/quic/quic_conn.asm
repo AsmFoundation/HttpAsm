@@ -50,6 +50,16 @@ extern ha_quic_early_rejected
 extern ha_quic_pending
 extern ha_quic_reclaim
 extern ha_quic_report
+extern ha_quic_cid_draw
+extern ha_quic_ids_start
+extern ha_quic_peer_first
+extern ha_quic_peer_token0
+extern ha_quic_peer_preferred
+extern ha_quic_paths_setup
+extern ha_quic_paths_key
+extern ha_quic_paths_expire
+extern ha_quic_paths_deadline
+extern ha_quic_pmtu_start
 
 QT_FRAME            equ 128         ; ha_quic_token_in's frame: the address (20) at 0, the token (83) at 32
 QS_SESSION_MAGIC    equ 0x314E5351  ; "QSN1" as a little-endian dword: a QUIC session's trailer
@@ -352,7 +362,9 @@ ha_quic_layout:
 ;   it in place: cid_length 0 becomes 8, an all-zero version list v1 alone, a client's version 0
 ;   v1, crypto_room 0 4,096 and any other room the next power of two, and the parameters absent
 ;   from params take their defaults' values (max_udp_payload_size 65527, ack_delay_exponent 3,
-;   max_ack_delay 25, active_connection_id_limit 2), their present bits left clear. Returns 0 or -1.
+;   max_ack_delay 25, active_connection_id_limit 2), their present bits left clear; (4c) ids 0
+;   becomes 4, mtu 0 1,500, steer_inverse M's inverse (0 without steering), and a preferred
+;   address's ID length cid_length (each connection makes its own ID). Returns 0 or -1.
 ; -----------------------------------------------------------------------------
 global httpasm_quic_config_init:function (httpasm_quic_config_init.end - httpasm_quic_config_init)
 align 16
@@ -396,6 +408,69 @@ httpasm_quic_config_init:
     ja      .refused
     cmp     qword [r12 + httpasm_quic_config.random], 0
     je      .refused
+    ; (4c) Worker steering: M odd (an inverse exists mod 2^32 only then), S 1-31, the worker below
+    ; 2^(32 - S) (the cBPF program's (f x M) >> S can name no larger one), and IDs of 4 octets at
+    ; least (f is their first four); M's inverse by Newton's iteration (x = x (2 - M x), each step
+    ; doubling the correct low bits from the 3 that x = M gives an odd M: four steps reach 48 - 6, 12,
+    ; 24, 48 - past the 32 the inverse needs).
+    mov     eax, [r12 + httpasm_quic_config.steer]
+    test    eax, eax
+    jz      .unsteered
+    test    eax, 1
+    jz      .refused
+    movzx   ecx, word [r12 + httpasm_quic_config.steer_shift]
+    test    ecx, ecx
+    jz      .refused
+    cmp     ecx, 31
+    ja      .refused
+    movzx   edx, word [r12 + httpasm_quic_config.worker]
+    shl     rdx, cl
+    shr     rdx, 32
+    jnz     .refused                        ; worker << S past 32 bits
+    cmp     dword [r12 + httpasm_quic_config.cid_length], 4
+    jb      .refused
+    mov     ecx, eax                        ; x = M
+    mov     r8d, 4
+.newton:
+    mov     edx, eax
+    imul    edx, ecx                        ; M x
+    neg     edx
+    add     edx, 2                          ; 2 - M x
+    imul    ecx, edx
+    dec     r8d
+    jnz     .newton
+    mov     [r12 + httpasm_quic_config.steer_inverse], ecx
+    jmp     .steered
+.unsteered:
+    mov     dword [r12 + httpasm_quic_config.steer_inverse], 0
+.steered:
+    ; (4c) The IDs we issue (0: 4; HTTPASM_QUIC_IDS_MAX at most) and the link MTU (0: 1,500; at least
+    ; 1,228, which carries a 1,200-octet datagram in IPv4; at most 65,535).
+    mov     eax, [r12 + httpasm_quic_config.ids]
+    test    eax, eax
+    jnz     .ids_given
+    mov     eax, HTTPASM_QUIC_DEFAULT_IDS
+    mov     [r12 + httpasm_quic_config.ids], eax
+.ids_given:
+    cmp     eax, HTTPASM_QUIC_IDS_MAX
+    ja      .refused
+    mov     eax, [r12 + httpasm_quic_config.mtu]
+    test    eax, eax
+    jnz     .mtu_given
+    mov     eax, HTTPASM_QUIC_DEFAULT_MTU
+    mov     [r12 + httpasm_quic_config.mtu], eax
+.mtu_given:
+    cmp     eax, HTTPASM_QUIC_MTU_MIN
+    jb      .refused
+    cmp     eax, 65535
+    ja      .refused
+    ; (4c) A preferred_address's ID and token are each connection's own (sequence 1: ha_quic_ids_start
+    ; makes them); its length stands in here so the writer below judges the rest of it.
+    test    qword [r12 + httpasm_quic_config.params + httpasm_quic_params.present], 1 << HTTPASM_QUIC_TP_PREFERRED_ADDRESS
+    jz      .preferred_done
+    mov     eax, [r12 + httpasm_quic_config.cid_length]
+    mov     [r12 + httpasm_quic_config.params + httpasm_quic_params.preferred_cid_length], al
+.preferred_done:
     ; The versions: 1 and 2 only, each once, 0 ending the list (all 0: v1 alone).
     cmp     dword [r12 + httpasm_quic_config.versions], 0
     jne     .versions
@@ -492,6 +567,10 @@ httpasm_quic_config_init:
     jc      .limit_given
     mov     qword [r12 + httpasm_quic_config.params + httpasm_quic_params.active_connection_id_limit], HTTPASM_QUIC_TP_DEFAULT_CID_LIMIT
 .limit_given:
+    ; (4c) We hold as many of the peer's IDs as our limit lets it give (and twice that retiring):
+    ; HTTPASM_QUIC_IDS_MAX at most.
+    cmp     qword [r12 + httpasm_quic_config.params + httpasm_quic_params.active_connection_id_limit], HTTPASM_QUIC_IDS_MAX
+    ja      .refused
     ; (4b) The streams: ours open at once (0: 16), the writes each keeps (0: 8; 4,096 at most), the
     ; reassembly pool (0: 32,768; up to whole blocks; 64 MiB at most), the DATAGRAM queue (0: 4,096
     ; when we take DATAGRAM frames - an endpoint that does likely sends them too - else none; 16 MiB at
@@ -559,7 +638,8 @@ httpasm_quic_config_init:
 ; -----------------------------------------------------------------------------
 ; ha_quic_setup - a connection's common start: its octets zeroed, the configuration, the memory
 ; carved (the parts that must start at zero zeroed: the caller's memory need not be), the time and
-; the path kept, every space's numbers at "none", the greased QUIC Bit's state drawn.
+; (4c) the path - slot 0 - kept, every space's numbers at "none", the greased QUIC Bit's state and
+; the flow labels' key drawn.
 ;   In: rbx the connection, rdi the configuration, rsi the memory, rdx its octets, rcx the path,
 ;   r8 now. Out: eax 0, or -1 when the memory is too small or the random source fails (the
 ;   connection's octets zeroed, or carved and unused). Clobbers the caller-saved registers.
@@ -591,13 +671,6 @@ ha_quic_setup:
     mov     [rbx + ha_quic_conn.memory_end], rax
     mov     rax, [rsp]
     mov     [rbx + ha_quic_conn.now], rax
-    mov     rsi, r15
-    lea     rdi, [rbx + ha_quic_conn.path]
-    mov     ecx, httpasm_quic_path_size
-    test    rsi, rsi
-    jz      .layout
-    rep     movsb
-.layout:
     mov     rdi, r12
     mov     rsi, r13
     call    ha_quic_layout
@@ -632,14 +705,17 @@ ha_quic_setup:
     jnz     .spaces
     call    ha_quic_streams_setup           ; (4b) the slots free, the index empty, our limits
     ; The greased QUIC Bit's state (RFC 9287 3: unpredictable per packet): eight octets of the
-    ; random source, never zero (xorshift's one fixed point). A source that fails fails the
-    ; connection here, before anything was drawn for its IDs.
+    ; random source - its first draw - never zero (xorshift's one fixed point). A source that fails
+    ; fails the connection here, before anything was drawn for its IDs.
     lea     rsi, [rbx + ha_quic_conn.grease_state]
     mov     edx, 8
     call    ha_quic_random
     test    eax, eax
     jnz     .small
     or      qword [rbx + ha_quic_conn.grease_state], 1
+    ; (4c) The path it starts on, slot 0 and active (nothing drawn: the IDs come next).
+    mov     rsi, r15
+    call    ha_quic_paths_setup
     mov     dword [rbx + ha_quic_conn.state], QC_HANDSHAKE
     xor     eax, eax
 .done:
@@ -681,7 +757,8 @@ ha_quic_random:
 ; the configuration's, plus initial_source_connection_id (our ID, 7.3), version_information (the
 ; version in use as Chosen, the configuration's list as Available: RFC 9368 3), grease_quic_bit
 ; when configured (RFC 9287 3), and a server's original_destination_connection_id, its
-; retry_source_connection_id after a Retry (7.3) and its stateless_reset_token for our ID (10.3).
+; retry_source_connection_id after a Retry (7.3), its stateless_reset_token for our ID (10.3) and
+; (4c) a preferred_address's ID and token, ours of sequence 1.
 ;   In: rbx the connection. Out: eax 0, or -HTTPASM_QUIC_INTERNAL_ERROR (no room: the
 ;   configuration's own parameters were measured at config_init). Clobbers the caller-saved
 ;   registers.
@@ -734,9 +811,22 @@ ha_quic_params_encode:
     lea     rdi, [rsp + httpasm_quic_params.original_dcid]
     rep     movsb
     or      qword [rsp + httpasm_quic_params.present], 1 << HTTPASM_QUIC_TP_ORIGINAL_DCID
-    movdqu  xmm0, [rbx + ha_quic_conn.our_reset_token]
+    movdqu  xmm0, [rbx + ha_quic_conn.our_ids + ha_quic_ourid.token]    ; (sequence 0's: 4c)
     movdqu  [rsp + httpasm_quic_params.stateless_reset_token], xmm0
     or      qword [rsp + httpasm_quic_params.present], 1 << HTTPASM_QUIC_TP_RESET_TOKEN
+    ; (4c) A preferred address: the addresses the configuration's, its ID and token this connection's
+    ; sequence 1 (ha_quic_ids_start made them).
+    test    qword [rsp + httpasm_quic_params.present], 1 << HTTPASM_QUIC_TP_PREFERRED_ADDRESS
+    jz      .preferred_done
+    lea     rsi, [rbx + ha_quic_conn.our_ids + HA_QUIC_ID_SIZE]
+    movzx   ecx, byte [rsi + ha_quic_ourid.length]
+    mov     [rsp + httpasm_quic_params.preferred_cid_length], cl
+    movdqu  xmm0, [rsi + ha_quic_ourid.token]
+    movdqu  [rsp + httpasm_quic_params.preferred_token], xmm0
+    lea     rdi, [rsp + httpasm_quic_params.preferred_cid]
+    add     rsi, ha_quic_ourid.cid
+    rep     movsb
+.preferred_done:
     movzx   ecx, byte [rbx + ha_quic_conn.rscid_length]
     test    dword [rbx + ha_quic_conn.flags], QF_RETRIED
     jz      .write
@@ -801,12 +891,15 @@ httpasm_quic_connect:
     mov     eax, [r12 + httpasm_quic_config.version]
     mov     [rbx + ha_quic_conn.version], eax
     mov     [rbx + ha_quic_conn.original_version], eax
-    ; Our ID and the server's first one.
+    ; Our ID (4c: drawn as every ID of ours is, the table's sequence 0) and the server's first one.
     mov     eax, [r12 + httpasm_quic_config.cid_length]
     mov     [rbx + ha_quic_conn.scid_length], al
+    mov     rdi, r12
     lea     rsi, [rbx + ha_quic_conn.scid]
-    mov     edx, eax
-    call    ha_quic_random
+    call    ha_quic_cid_draw
+    test    eax, eax
+    jnz     .refused
+    call    ha_quic_ids_start
     test    eax, eax
     jnz     .refused
     mov     byte [rbx + ha_quic_conn.dcid_length], 8
@@ -818,6 +911,9 @@ httpasm_quic_connect:
     jnz     .refused
     mov     rax, [rbx + ha_quic_conn.dcid]
     mov     [rbx + ha_quic_conn.odcid], rax
+    call    ha_quic_paths_key               ; (4c) the flow labels' key: after the IDs' draws
+    test    eax, eax
+    jnz     .refused
     ; The Initial keys from it (RFC 9001 5.2).
     mov     esi, [rbx + ha_quic_conn.version]
     lea     rdx, [rbx + ha_quic_conn.dcid]
@@ -1031,6 +1127,7 @@ httpasm_quic_accept:
     pop     rsi
     lea     rdi, [rbx + ha_quic_conn.dcid]
     rep     movsb
+    call    ha_quic_peer_first              ; (4c) the client's sequence 0, the first path's
     ; A token: a Retry's validates the address and names the original IDs; a NEW_TOKEN's validates
     ; the address; an invalid Retry token closes the connection (INVALID_TOKEN, RFC9000-8.1.2-5).
     mov     rdi, rsp
@@ -1045,20 +1142,21 @@ httpasm_quic_accept:
     test    dword [rbx + ha_quic_conn.flags], QF_RETRIED
     jz      .refused
 .id_checked:
-    ; Our ID and its stateless reset token.
+    ; Our ID (4c: steered to this configuration's worker when it asks) and its stateless reset token,
+    ; with a preferred address's ID and token when we offer one: the table's sequences 0 and 1.
     mov     eax, [r12 + httpasm_quic_config.cid_length]
     mov     [rbx + ha_quic_conn.scid_length], al
+    mov     rdi, r12
     lea     rsi, [rbx + ha_quic_conn.scid]
-    mov     edx, eax
-    call    ha_quic_random
+    call    ha_quic_cid_draw
     test    eax, eax
     jnz     .refused
-    mov     rdi, [r12 + httpasm_quic_config.reset_key]
-    mov     esi, 32
-    lea     rdx, [rbx + ha_quic_conn.scid]
-    movzx   ecx, byte [rbx + ha_quic_conn.scid_length]
-    lea     r8, [rbx + ha_quic_conn.our_reset_token]
-    call    httpasm_quic_reset_token
+    call    ha_quic_ids_start
+    test    eax, eax
+    jnz     .refused
+    call    ha_quic_paths_key               ; (4c) the flow labels' key: after the IDs' draws
+    test    eax, eax
+    jnz     .refused
     ; The Initial keys from the packet's Destination ID (after a Retry, the one the Retry named).
     mov     esi, [rbx + ha_quic_conn.version]
     mov     rdx, [rsp + httpasm_quic_header_view.dcid]
@@ -1232,7 +1330,7 @@ ha_quic_token_in:
 .life:
     cmp     rdx, rcx
     ja      .unknown                        ; too old: as without a token
-    or      dword [rbx + ha_quic_conn.flags], QF_VALIDATED
+    or      dword [rbx + ha_quic_conn.paths + ha_quic_pth.flags], PF_VALIDATED  ; (slot 0: the first path)
     jmp     .none
 .retry:
     mov     ecx, [r8 + 1]
@@ -1283,7 +1381,8 @@ ha_quic_token_in:
     lea     rdi, [rbx + ha_quic_conn.rscid]
     mov     ecx, edx
     rep     movsb
-    or      dword [rbx + ha_quic_conn.flags], QF_RETRIED | QF_VALIDATED
+    or      dword [rbx + ha_quic_conn.flags], QF_RETRIED
+    or      dword [rbx + ha_quic_conn.paths + ha_quic_pth.flags], PF_VALIDATED  ; (slot 0: the first path)
 .none:
 .unknown:
     xor     eax, eax
@@ -1306,20 +1405,22 @@ ha_quic_token_in:
 ; -----------------------------------------------------------------------------
 ; ha_quic_token_address - the address a token is bound to, at rdi: the remote address's family (2
 ; octets), then - esi 1, a Retry's - its port (2), then its 16 octets: 20 octets with the port, 18
-; without. In: rbx the connection. Clobbers rax, rcx, rsi.
+; without. The remote address is the active path's (4c: after a migration, the client's new one -
+; the NEW_TOKEN 9.3-7 asks for is bound to it). In: rbx the connection. Clobbers rax, rcx, rdx, rsi.
 ; -----------------------------------------------------------------------------
 align 16
 ha_quic_token_address:
-    movzx   eax, word [rbx + ha_quic_conn.path + httpasm_quic_path.remote + httpasm_quic_address.family]
+    QPATH   rdx
+    movzx   eax, word [rdx + ha_quic_pth.addr + httpasm_quic_path.remote + httpasm_quic_address.family]
     mov     [rdi], ax
     lea     rcx, [rdi + 2]
     test    esi, esi
     jz      .address
-    movzx   eax, word [rbx + ha_quic_conn.path + httpasm_quic_path.remote + httpasm_quic_address.port]
+    movzx   eax, word [rdx + ha_quic_pth.addr + httpasm_quic_path.remote + httpasm_quic_address.port]
     mov     [rcx], ax
     add     rcx, 2
 .address:
-    movdqu  xmm0, [rbx + ha_quic_conn.path + httpasm_quic_path.remote + httpasm_quic_address.address]
+    movdqu  xmm0, [rdx + ha_quic_pth.addr + httpasm_quic_path.remote + httpasm_quic_address.address]
     movdqu  [rcx], xmm0
     ret
 
@@ -1414,17 +1515,18 @@ httpasm_quic_send_retry:
     ja      .refused
     test    r14, r14
     jz      .refused
-    ; The nonce and the new ID, from the random source.
+    ; The nonce, from the random source, and the new ID - (4c) drawn as every ID of ours is,
+    ; steered to this configuration's worker when it asks, so the client's next Initial, sent to
+    ; it, comes back to a worker that knows the token's key.
     mov     rdi, [r12 + httpasm_quic_config.random_context]
     mov     rsi, rsp
     mov     edx, QT_NONCE
     call    [r12 + httpasm_quic_config.random]
     test    eax, eax
     jnz     .refused
-    mov     rdi, [r12 + httpasm_quic_config.random_context]
+    mov     rdi, r12
     lea     rsi, [rsp + 104]
-    mov     edx, [r12 + httpasm_quic_config.cid_length]
-    call    [r12 + httpasm_quic_config.random]
+    call    ha_quic_cid_draw
     test    eax, eax
     jnz     .refused
     ; The content: kind, version, time, the original ID, the new ID.
@@ -1677,6 +1779,9 @@ ha_quic_connected:
 .told:
     mov     dword [rbx + ha_quic_conn.state], QC_CONNECTED
     or      dword [rbx + ha_quic_conn.flags], QF_CONNECTED_TOLD
+    ; (4c) DPLPMTUD from the handshake's completion (RFC 9000 14.3.1), on the path it ran on.
+    QPATH   rdi
+    call    ha_quic_pmtu_start
     lea     rdi, [rbx + ha_quic_conn.tls]
     lea     rsi, [rsp]
     call    httpasm_tls13_alpn
@@ -1908,8 +2013,9 @@ ha_quic_hello_extension:
 ; came, and its ID (7.3-5: TRANSPORT_PARAMETER_ERROR); version_information (a server's, read by a
 ; client: its Chosen Version the version in use and among what the client offered - RFC9368-4-8,
 ; 4-13 -, VERSION_NEGOTIATION_ERROR; missing after a Version Negotiation, the same, 4-8#2; after
-; one, its Available Versions leading to the version taken, 4-9); the peer's stateless reset token
-; kept; grease_quic_bit noted.
+; one, its Available Versions leading to the version taken, 4-9); the server's stateless reset token
+; kept with its sequence 0 and (4c) its preferred address's ID as sequence 1; grease_quic_bit and
+; (4c) disable_active_migration noted.
 ;   In: rbx the connection. Out: eax 0 or -error. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 global ha_quic_peer_params:function hidden (ha_quic_peer_params.end - ha_quic_peer_params)
@@ -2027,12 +2133,25 @@ ha_quic_peer_params:
     cmp     eax, [rbx + ha_quic_conn.version]
     jne     .negotiation_error              ; we would have picked another
 .token:
+    ; (4c) The server's stateless_reset_token is its sequence 0's; its preferred_address gives
+    ; sequence 1 (ha_quic_peer_preferred judges it: 18.2-4.38.1#3).
     test    qword [r12 + httpasm_quic_params.present], 1 << HTTPASM_QUIC_TP_RESET_TOKEN
+    jz      .preferred
+    lea     rsi, [r12 + httpasm_quic_params.stateless_reset_token]
+    call    ha_quic_peer_token0
+.preferred:
+    test    qword [r12 + httpasm_quic_params.present], 1 << HTTPASM_QUIC_TP_PREFERRED_ADDRESS
     jz      .checked
-    movdqu  xmm0, [r12 + httpasm_quic_params.stateless_reset_token]
-    movdqu  [rbx + ha_quic_conn.reset_token], xmm0
-    or      dword [rbx + ha_quic_conn.flags], QF_PEER_TOKEN
+    mov     rsi, r12
+    call    ha_quic_peer_preferred
+    test    eax, eax
+    jnz     .out
 .checked:
+    ; (4c) disable_active_migration: we move to no new local address (9-3#1; a client's own moves).
+    test    qword [r12 + httpasm_quic_params.present], 1 << HTTPASM_QUIC_TP_DISABLE_MIGRATION
+    jz      .migration_done
+    or      dword [rbx + ha_quic_conn.flags], QF_NO_MIGRATION
+.migration_done:
     bt      qword [r12 + httpasm_quic_params.present], HTTPASM_QUIC_TP_GREASE_BIT
     jnc     .grease_done
     or      dword [rbx + ha_quic_conn.flags], QF_PEER_GREASES
@@ -2161,8 +2280,11 @@ httpasm_quic_set_token:
 
 ; -----------------------------------------------------------------------------
 ; uint64_t httpasm_quic_deadline(const httpasm_quic_connection *c)
-;   The earliest of: an ACK owed in the Application space (its max_ack_delay), the closing or
-;   draining state's end; 0 (4b) while events wait to be told; UINT64_MAX for none (or closed).
+;   The earliest of: an ACK owed in the Application space (its max_ack_delay; one an expire made due
+;   is none: the next send takes it), (4c) a path's timer -
+;   a PATH_CHALLENGE to send again, a validation's end, a DPLPMTUD probe's PROBE_TIMER or the
+;   PMTU_RAISE_TIMER -, the closing or draining state's end; 0 (4b) while events wait to be told;
+;   UINT64_MAX for none (or closed).
 ; -----------------------------------------------------------------------------
 global httpasm_quic_deadline:function (httpasm_quic_deadline.end - httpasm_quic_deadline)
 align 16
@@ -2182,10 +2304,18 @@ httpasm_quic_deadline:
     mov     rax, [rdi + ha_quic_conn.close_deadline]
     ret
 .ack:
+    ; (4c) The paths' timers first: validations and DPLPMTUD (UINT64_MAX for none).
+    call    ha_quic_paths_deadline
     mov     rcx, [rdi + ha_quic_conn.spaces + QS_APPLICATION * ha_quic_space_size + ha_quic_space.ack_deadline]
     test    rcx, rcx
     jz      .done
-    mov     rax, rcx
+    ; (4c) An ACK expire made due already is no timer any more: the next send takes it - and while
+    ; the active path waits for an ID of the peer's (9.3-2) no send can, so its passed deadline would
+    ; have the caller expire again and again.
+    test    dword [rdi + ha_quic_conn.spaces + QS_APPLICATION * ha_quic_space_size + ha_quic_space.flags], SF_ACK_NOW
+    jnz     .done
+    cmp     rcx, rax
+    cmovb   rax, rcx
 .done:
     ret
 .end:
@@ -2193,10 +2323,11 @@ httpasm_quic_deadline:
 ; -----------------------------------------------------------------------------
 ; int64_t httpasm_quic_expire(httpasm_quic_connection *c, uint64_t now,
 ;                             httpasm_quic_event *events, size_t capacity)
-;   The timers due at now: an owed ACK becomes due at once (httpasm_quic_send sends it); a closing
-;   or draining state that has run its three PTOs ends, CLOSED (its event given when a close we
-;   made has not told it - a peer's close told it already); (4b) then the report pass, which tells
-;   what an earlier call's array had no room for. Returns the events written; -1 when closed.
+;   The timers due at now: an owed ACK becomes due at once (httpasm_quic_send sends it); (4c) the
+;   paths' timers (ha_quic_paths_expire); a closing or draining state that has run its three PTOs
+;   ends, CLOSED (its event given when a close we made has not told it - a peer's close told it
+;   already); (4b) then the report pass, which tells what an earlier call's array had no room for.
+;   Returns the events written; -1 when closed.
 ; -----------------------------------------------------------------------------
 global httpasm_quic_expire:function (httpasm_quic_expire.end - httpasm_quic_expire)
 align 16
@@ -2222,10 +2353,21 @@ httpasm_quic_expire:
     lea     rcx, [rbx + ha_quic_conn.spaces + QS_APPLICATION * ha_quic_space_size]
     mov     rax, [rcx + ha_quic_space.ack_deadline]
     test    rax, rax
-    jz      .count
+    jz      .paths
     cmp     rsi, rax
-    jb      .count
+    jb      .paths
     or      dword [rcx + ha_quic_space.flags], SF_ACK_NOW
+.paths:
+    ; (4c) The paths' timers: validations sent again or abandoned, DPLPMTUD's probe and raise timers.
+    ; Only a random source that fails a draw fails here (a new validation's challenge, or a challenge
+    ; sent again, each with data of its own: INTERNAL_ERROR).
+    call    ha_quic_paths_expire
+    test    eax, eax
+    jz      .count
+    neg     eax
+    mov     esi, eax
+    xor     edx, edx
+    call    ha_quic_fail
 .count:
     call    ha_quic_report                  ; (4b) what waited for room, and what came since
     mov     rax, [rbx + ha_quic_conn.event_count]

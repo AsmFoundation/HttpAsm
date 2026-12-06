@@ -6708,6 +6708,100 @@ and the approved architecture review of that day, section 1):
           6): 3 MiB echoed on a stream each way with OpenSSL 3.5.9's QUIC stack,
           through both sides' flow control. `tests/native/stack.c`: a connected server taking stream datagrams last
           first and answering 13,928 octets deep at v1, a connected client opening streams and sending 15,728.
+      - **4c, connection IDs, paths, migration and DPLPMTUD** (done 2026-12-06). Each side issues and retires connection
+        IDs as RFC 9000 5.1 has them, keeps up to four paths with one active (no multipath), validates every path it
+        sends on (8.2), follows a NAT rebinding or a client's move as a server, probes and moves as a client - the
+        server's preferred address included (9.6) - starts its RTT estimate again on a move (9.4), gives each IPv6 path
+        an unrelated flow label (9.7), and searches the active path's datagram size with DPLPMTUD (RFC 8899 as RFC 9000
+        14.3 adapts it).
+        - *The API* (`httpasm.h`): `httpasm_quic_probe(c, path, now)` and `httpasm_quic_migrate(c, path, now)` (a
+          client's: validate a path without moving to it, or move; -1 for what RFC 9000 9-2, 9-3, 9.5-3 and 9.5-7
+          refuse, and for a random source that fails, which leaves the connection as it was),
+          `httpasm_quic_max_datagram` (the active path's PLPMTU); every datagram names the path it came on (a local
+          address of family 0 matches any) and every burst the path it goes on, with an IPv6 path's flow label; the
+          events NEW_ID and RETIRED_ID (each told before its frame goes), PATH_VALIDATED (EF_FAILED) and MIGRATED
+          (EF_PEER, EF_REVERTED, EF_PREFERRED); `config.ids` (ours in use at once, 1-8, default 4, never past the peer's
+          limit), `config.mtu` (the link's, 1,228-65,535, default 1,500), worker steering (`steer`, `steer_shift`,
+          `worker`: IDs whose first four octets name the worker to a cBPF program's multiply and shift, the inverse made
+          by config_init), and `HTTPASM_QUIC_CF_PREFERRED`; a connection 8,088 octets.
+        - *The files*: `quic/quic_cid.asm` - our IDs (an 8-entry table: sequence 0 the handshake's, 1 a server's
+          preferred address's; more issued once the handshake is confirmed, up to the target; a reset token each,
+          HMAC-SHA-256 under the static key), the peer's (three times our limit: the active ones and twice as many
+          retiring; the numbers seen in a 64-bit window, so a late repeat of a retired ID's frame brings nothing back),
+          NEW_CONNECTION_ID's and RETIRE_CONNECTION_ID's rules both ways, stateless resets matched in constant time
+          against the tokens of IDs we sent with alone. `quic/quic_path.asm` - the four slots; validation (a fresh
+          challenge in every PATH_CHALLENGE sent, the one before it still answerable; an answer proves its own
+          datagram's size; validated in full is the address and 1,200 octets, a small first validation followed by an
+          expanded one); the moves (a server's on the highest-numbered non-probing packet, a client's by its calls and
+          the preferred address); the way back (PF_OLD), a way back let go that still owes answers (PF_LEAVING: sent
+          before its ID's retirement), an address left by a preferred-address move kept receive-only (PF_ABANDONED: a
+          server drops what comes there newer than the move, a client takes what the server still sends from there);
+          DPLPMTUD; the flow labels. 4c's parts of `quic_send.asm` (another path's probing frames first, their own
+          burst, expanded within its amplification limit; the active path's datagrams of its PLPMTU within its limit; a
+          probe only in a call that had nothing else), `quic_recv.asm` (a datagram's path before its packets; probing
+          frames told apart; a held packet's ID looked up again as it is taken), `quic_ack.asm` (RTT samples of the
+          active path's generation alone; a probe's acknowledgment, matched by its slot's epoch), `quic_flow.asm` (the
+          ID frames first; a DATAGRAM too large for a new path's PLPMTU dropped unsent).
+        - *DPLPMTUD as built*: BASE_PLPMTU 1,200, confirmed by the handshake's datagrams or an expanded validation;
+          MAX_PLPMTU the link MTU less IPv4's 28 or IPv6's 48 octets, no more than the peer's max_udp_payload_size; the
+          first probe tries MAX_PLPMTU, then a binary search below each failure; PROBE_TIMER the larger of 1 second and
+          three PTOs (8899 5.1.1's MUST kept; its SHOULD of more than 15 seconds not taken: QUIC's acknowledgments
+          answer a probe within a PTO, and 15 seconds would hold each failed size that long - the step 12 registry gate
+          records the deviation); MAX_PROBES 3 in a row; a range under 20 octets ends the search; PMTU_RAISE_TIMER 600
+          s; a probe only when data went since the last (4.3-6's MAY); DATAGRAM frames capped by the PLPMTU (the frame
+          at the PLPMTU less 41: payloads of 1,156 at 1,200 and 1,428 at 1,472).
+        - *Found on the way* (each with the test that showed it): the server's first path did not know which of its IDs
+          the handshake addressed, so a NAT rebinding before the client's first 1-RTT packet could not share the
+          client's ID (9.5-4#2) and the server fell silent there, waiting for an ID the client issues only once a
+          HANDSHAKE_DONE that went to the old port confirms it (found by the stack check's new case; now sequence 0 from
+          the start); a 1-RTT packet held for its key was taken naming no ID of ours, so a RETIRE_CONNECTION_ID in it
+          could retire the very ID it was sent to (now looked up again: PROTOCOL_VIOLATION, 19.16-8#2); the report
+          pass's path and ID parts lost their "array full" answer to an `add rsp` after `stc`, so the pass went on past
+          a full array (now `lea`); a probe or move whose draw failed after making again a path left receive-only freed
+          it (now receive-only again); the deadline answered an ACK made due while the active path waited for an ID - a
+          caller expiring at it again and again; a switch's failed draw was swallowed by its caller; probe and migrate
+          dated their validation from the connection's last call (now their own `now`). And in the tests' harness: a
+          datagram forged without a path came on the path a connection started on, so after a migration the forged
+          packets of two tests went unseen (9-6 drops them) and the tests passed without testing - now the active path,
+          and the tests that meant the old one name it. Mutation testing found two more tests short of their word (a
+          probe due during the loop that filled the records, where one sent without a record went unseen; a steering
+          multiplier that needed three of Newton's four steps). And the interop found that OpenSSL 3.5.9's QUIC migrates
+          nowhere - disable_active_migration and max_udp_payload_size 1,200 in both roles - so its case became OpenSSL's
+          client NAT-rebound, and our client refusing the moves RFC 9000 9-3#1 forbids it.
+        - *Proven by* `QuicIdTests`, `QuicMigrationTests`, `QuicPmtuTests` and `QuicPathEdgeTests` (161 cases at every
+          tier): each datagram crossing a simulated network (a NAT that rebinds, a path MTU that drops larger datagrams)
+          or forged under the peer's real keys, every packet read back - and the paths' corners: four slots taken, a way
+          back that still owes answers, every slot held while path news waits for room, a random source failing at every
+          draw a path makes, late answers to probes of a path left, acknowledgments of a slot's former path. Coverage:
+          every block and edge of the two files and of 4c's parts of the others run or listed in
+          `tests/coverage/unreachable.tsv` with its proof (20) or its named condition (10: rooms of a few octets that an
+          amplification limit or a packet's earlier frames leave, a client of zero-length IDs, a server's Initial under
+          its allowance). Mutation testing (286 mutants): 269 caught - 48 of them only once the tests the first run
+          asked for were written (among them a steering multiplier of 3, whose inverse needs all four of Newton's steps;
+          a DATAGRAM one octet past what the new path's packets hold at the longest packet number; a validation's timers
+          run twice before its challenge went; the amplification limit lifted with the address's validation; a poke of
+          the way back kept through another move; a challenge to the address a server left queuing no answer;
+          NEW_CONNECTION_ID as a probing frame; a peer's CONNECTION_CLOSE from a new address moving nothing; a probe
+          never sent without a record) -, 11 equivalent, each documented in the source (the numbers window's edge, where
+          `bt`'s offset wraps to the largest's bit, always set; the ID target's closing test, which no caller reaches; a
+          retirement still to tell, which the count answers for too; the validation start's mask, whose flags every
+          caller finds clear; flags cleared where nothing reads them - PF_MIGRATING on the way back, PF_OLD on the
+          active path, twice; the PF_OLD test on a path never the way back; the search's top kept above a late answer; a
+          released packet's path set as it was), and 6 that need a state the tests cannot make (a packet one octet short
+          of a NEW_CONNECTION_ID's, a RETIRE_CONNECTION_ID's or a PATH_RESPONSE's room; a client of zero-length IDs; two
+          releases of a peer's ID that only a path let go with a shared ID reaches). `tests/fuzz/quic_conn.c` extended:
+          every datagram on one of four paths per role (a NAT rebinding, a new address, IPv6, no local address), a
+          client's application probing and moving, sealed packets to the newest ID told, the ID and path events' rules,
+          bursts judged against DPLPMTUD's sizes and their flow labels; 643,995 inputs in ten minutes, no finding, the
+          corpus merged to 392 inputs. Interop (`quicossl`), 8 of 8 against OpenSSL 3.5.9's QUIC stack, which migrates
+          nowhere itself (it sends disable_active_migration and max_udp_payload_size 1,200 in both roles, so our PLPMTU
+          stays 1,200 there): its client NAT-rebound mid-transfer, which our server follows and validates by OpenSSL's
+          PATH_RESPONSE, and our client refusing every move RFC 9000 9-3#1 forbids it. `tests/native/stack.c`: a
+          connected server taking its client's stream datagrams from another port (the move, two challenges, a datagram
+          on each path), 13,928 octets deep at v1 and 25,504 at the best tier. `tests/native/ct.c`: a stateless Retry's
+          steered ID drawn under the secret multiplier's inverse, memcheck clean at v1, v2 and v3 - its first run found
+          the Retry comparing the new ID with the client's original one, a branch on an ID, which is public by design:
+          declassified where it is made (`HA_DECLASSIFY_MEM`, nothing outside the ConstantTime build).
    5. **Recovery and congestion control,** the simulator, and the default measured.
    6. **The datapath:** UDP sockets, the BPF steering, GRO and GSO, the cmsgs, the timer heap,
       IPv6, both backends.

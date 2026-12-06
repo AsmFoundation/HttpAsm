@@ -41,6 +41,11 @@ default rel
 %include "quic/conn.inc"
 
 extern ha_quic_sendable
+extern ha_quic_ids_reclaim
+extern ha_quic_ids_report
+extern ha_quic_ids_pending
+extern ha_quic_paths_report
+extern ha_quic_paths_pending
 
 ; The stream's layout is what the index arithmetic shifts by (8: 256 octets a slot), and a chunk's
 ; (5: 32 octets); either changed without the shifts would corrupt every lookup.
@@ -807,12 +812,14 @@ ha_quic_chunks_free:
 
 ; -----------------------------------------------------------------------------
 ; ha_quic_reclaim - the chunks told during the previous call (their events pointed into them, valid
-; until this call) back to the pool. Called first by httpasm_quic_receive and _expire.
+; until this call) back to the pool; (4c) the IDs of ours whose RETIRED_ID the previous call told
+; freed likewise. Called first by httpasm_quic_receive and _expire.
 ;   In: rbx the connection. Clobbers rax, rcx, rdx.
 ; -----------------------------------------------------------------------------
 global ha_quic_reclaim:function hidden (ha_quic_reclaim.end - ha_quic_reclaim)
 align 16
 ha_quic_reclaim:
+    call    ha_quic_ids_reclaim
     mov     eax, [rbx + ha_quic_conn.spent_chunks]
     mov     dword [rbx + ha_quic_conn.spent_chunks], 0
 .chunk:
@@ -1557,8 +1564,9 @@ ha_quic_datagram_in:
 ; ha_quic_report - what waits to be told, into the array's free slots (the file's header): STREAMS
 ; when the peer raised our limits, then the news list in order - each stream's held data now in
 ; order, its STREAM_RESET, STOP_SENDING and ACKED - every stream fully told leaving the list (and
-; perhaps its slot). Stops at the first event that finds no room: the rest waits. Nothing once the
-; connection closes (CLOSED told it all).
+; perhaps its slot); then (4c) the paths' MIGRATED and PATH_VALIDATED (quic_path.asm) and the IDs'
+; RETIRED_ID and NEW_ID, new IDs issued as they are told (quic_cid.asm). Stops at the first event
+; that finds no room: the rest waits. Nothing once the connection closes (CLOSED told it all).
 ;   In: rbx the connection (the call's array set). Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 global ha_quic_report:function hidden (ha_quic_report.end - ha_quic_report)
@@ -1584,7 +1592,7 @@ ha_quic_report:
 .stream:
     mov     eax, [rbx + ha_quic_conn.news_head]
     test    eax, eax
-    jz      .done
+    jz      .more
     dec     eax
     shl     rax, HQ_STREAM_SHIFT
     mov     r12, [rbx + ha_quic_conn.streams]
@@ -1667,6 +1675,12 @@ ha_quic_report:
     and     dword [r12 + ha_quic_stream.state], ~SS_LISTED_NEWS
     call    ha_quic_settle
     jmp     .stream
+.more:
+    ; (4c) Every stream told: the paths' and the IDs' news (the IDs last: issuing one draws randomness
+    ; and makes a reset token, the costliest of them).
+    call    ha_quic_paths_report
+    jc      .done
+    call    ha_quic_ids_report
 .done:
     pop     r12
     ret
@@ -1685,7 +1699,18 @@ ha_quic_pending:
     cmp     dword [rdi + ha_quic_conn.news_head], 0
     jne     .yes
     test    dword [rdi + ha_quic_conn.conn_news], CN_STREAMS
-    jz      .done
+    jnz     .yes
+    ; (4c) Path events, and IDs to tell or to issue.
+    push    rcx
+    push    rdx
+    call    ha_quic_paths_pending
+    test    eax, eax
+    jnz     .restore
+    call    ha_quic_ids_pending
+.restore:
+    pop     rdx
+    pop     rcx
+    ret
 .yes:
     mov     eax, 1
 .done:
@@ -2049,8 +2074,15 @@ httpasm_quic_datagram_send:
     jae     .refused
     cmp     dword [rbx + ha_quic_conn.dgram_room], 0
     je      .refused
-    ; The frame - type, length, data - within the peer's maximum (RFC 9221 3-3#2) and a packet's.
-    cmp     r13, HQ_MAX_FRAME_DATAGRAM
+    ; The frame - type, length, data - within the peer's maximum (RFC 9221 3-3#2) and what a 1-RTT
+    ; packet of the active path holds whatever the peer's ID (4c: its PLPMTU - 1,159 at 1,200,
+    ; HQ_MAX_FRAME_DATAGRAM, and more as DPLPMTUD raises it; one left too large by a move to a
+    ; smaller path is dropped unsent: quic_flow.asm).
+    movzx   eax, byte [rbx + ha_quic_conn.active]
+    imul    eax, eax, HA_QUIC_PATH_SIZE
+    mov     r9d, [rbx + ha_quic_conn.paths + rax + ha_quic_pth.mtu]
+    sub     r9d, HTTPASM_QUIC_MIN_DATAGRAM - HQ_MAX_FRAME_DATAGRAM
+    cmp     r13, r9
     ja      .refused
     ; The frame: its type, its Length (one octet to 63, two past it: no payload under the cap
     ; needs more), the payload.
@@ -2062,7 +2094,7 @@ httpasm_quic_datagram_send:
     lea     rax, [rax + r13 + 1]
     cmp     rax, [rbx + ha_quic_conn.datagram_max]
     ja      .refused                        ; (0: none from the peer - 3-3#1 - refuses all)
-    cmp     rax, HQ_MAX_FRAME_DATAGRAM
+    cmp     rax, r9
     ja      .refused
     mov     eax, [rbx + ha_quic_conn.dgram_used]
     lea     rax, [rax + r13 + 2]

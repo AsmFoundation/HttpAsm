@@ -69,7 +69,10 @@
 # same way, pairs our QUIC connections (httpasm_quic_*) with OpenSSL 3.5's own QUIC stack (its
 # client, and 3.5's server: a listener) over a BIO datagram pair, both roles - handshakes, a Retry
 # from each side, and our client following OpenSSL's Version Negotiation and then refusing its
-# parameters, which carry no version_information (RFC 9368 4-7#2). TLS 1.3 alone, as quictls.
+# parameters, which carry no version_information (RFC 9368 4-7#2); (4b) 3 MiB echoed on a stream
+# each way; (4c) OpenSSL's client NAT-rebound mid-transfer, followed by our server, which validates
+# the new address by OpenSSL's PATH_RESPONSE, and our client refusing every move after OpenSSL's
+# disable_active_migration (OpenSSL 3.5.9 migrates nowhere itself). TLS 1.3 alone, as quictls.
 #
 # Usage: tests/interop/run.sh [Release|Debug] [PEER...]   (PEER: curl openssl gnutls bssl rustls
 #   browsers nginx h2o quictls quicossl, default all; and schannel, only when named). HTTPASM_INTEROP_TLS (M3 step

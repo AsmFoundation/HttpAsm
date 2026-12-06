@@ -881,7 +881,9 @@ public sealed unsafe partial class QuicStreamEdgeTests
     /// each the first of flow_out's order that is owed: MAX_DATA (the client consumed past half its 2,000-octet window),
     /// MAX_STREAMS (two of the server's unidirectional streams ended, of 2 allowed), STREAMS_BLOCKED (a unidirectional
     /// open past the server's limit of 1), RESET_STREAM, STOP_SENDING, MAX_STREAM_DATA (past half a 2,000-octet stream
-    /// window), STREAM_DATA_BLOCKED (a write at the limit), DATAGRAM.
+    /// window), STREAM_DATA_BLOCKED (a write at the limit), DATAGRAM; (4c) NEW_CONNECTION_ID (the server retired the
+    /// client's sequence 1: a replacement owed) and RETIRE_CONNECTION_ID (a NEW_CONNECTION_ID whose Retire Prior To retires
+    /// the server's handshake ID).
     /// </summary>
     /// <param name="kind">The frame owed.</param>
     [Theory]
@@ -893,6 +895,8 @@ public sealed unsafe partial class QuicStreamEdgeTests
     [InlineData("max_stream_data")]
     [InlineData("stream_blocked")]
     [InlineData("datagram")]
+    [InlineData("new_id")]
+    [InlineData("retire_id")]
     public void HoldsAnOwedFrameWhileItsRecordsAreFull(string kind)
     {
         Platform.RequireLinuxX64();
@@ -913,6 +917,10 @@ public sealed unsafe partial class QuicStreamEdgeTests
         {
             c->Streams = 33;
             c->Segments = 32;
+            if (kind == "new_id")
+            {
+                c->Ids = 2;                                                 // sequence 1 issued once confirmed
+            }
         });
         using QuicLink link = Connected(server, client);
         var track = new QuicWire.Track();
@@ -955,6 +963,13 @@ public sealed unsafe partial class QuicStreamEdgeTests
             case "datagram":
                 Assert.Equal(0, link.Client.SendDatagram([7, 7, 7]));
                 break;
+            case "new_id":
+                Forge(link, [0x19, 0x01]);                                  // RETIRE_CONNECTION_ID 1: a replacement owed
+                break;
+            case "retire_id":
+                Forge(link, [0x18, 0x01, 0x01, 0x08, .. System.Security.Cryptography.RandomNumberGenerator.GetBytes(8),
+                    .. System.Security.Cryptography.RandomNumberGenerator.GetBytes(16)]);
+                break;
         }
 
         static bool Wanted(string kind, QuicModel.Frame f) => kind switch
@@ -966,6 +981,8 @@ public sealed unsafe partial class QuicStreamEdgeTests
             "stop" => f.Type == 0x05,
             "max_stream_data" => f.Type == 0x11,
             "stream_blocked" => f.Type == 0x15,
+            "new_id" => f.Type == 0x18,
+            "retire_id" => f.Type == 0x19,
             _ => f.Type is 0x30 or 0x31,
         };
 

@@ -27,6 +27,16 @@
 ; number is not recorded - it is never acknowledged (13.1: only a packet whose frames were all
 ; processed is), so the peer sends its frames again. Each call starts by freeing the pool blocks the
 ; previous call's events pointed into, and ends with the report pass (ha_quic_report).
+;
+; (4c) Each datagram's path is found first (quic_path.asm's ha_quic_path_rx: a client drops one
+; from an address it never sent to, a server one from a new address before the handshake is
+; confirmed); a new path takes a slot only once one of its packets opened. The Destination ID must be
+; one of ours in use (quic_cid.asm's table; a server's original and Retry IDs during the handshake),
+; and a datagram none of whose packets opened is matched against the stateless reset tokens of every
+; ID of the peer's we sent with (10.3.1-3). NEW_CONNECTION_ID and RETIRE_CONNECTION_ID go to
+; quic_cid.asm, PATH_CHALLENGE and PATH_RESPONSE to quic_path.asm; after a 1-RTT packet's frames,
+; whether it carried a non-probing frame (9.1: anything but PADDING, PATH_CHALLENGE, PATH_RESPONSE
+; and NEW_CONNECTION_ID) decides the moves of ha_quic_path_packet.
 ; =============================================================================
 default rel
 %include "httpasm_core.inc"
@@ -36,7 +46,6 @@ extern httpasm_quic_header
 extern httpasm_quic_unprotect
 extern httpasm_quic_open
 extern httpasm_quic_retry_verify
-extern httpasm_quic_reset_token_equal
 extern httpasm_quic_frame_read
 extern httpasm_tls13_wipe
 extern httpasm_tls13_quic_client_init
@@ -62,6 +71,18 @@ extern ha_quic_max_stream_data_in
 extern ha_quic_max_streams_in
 extern ha_quic_blocked_in
 extern ha_quic_datagram_in
+extern ha_quic_id_ours
+extern ha_quic_peer_first
+extern ha_quic_new_id_in
+extern ha_quic_retire_id_in
+extern ha_quic_reset_match
+extern ha_quic_path_rx
+extern ha_quic_path_take
+extern ha_quic_path_gate
+extern ha_quic_path_packet
+extern ha_quic_challenge_in
+extern ha_quic_response_in
+extern ha_quic_preferred_start
 
 section .rodata
 ; A level's packet number space: Initial 0, 0-RTT (Application) 2, Handshake 1, 1-RTT 2.
@@ -125,13 +146,17 @@ ha_quic_datagram:
     mov     qword [rbx + ha_quic_conn.event_count], 0
     mov     r12, rdi                        ; the datagram
     mov     r13, rsi                        ; its octets
-    mov     eax, [rbx + ha_quic_conn.state]
-    cmp     eax, QC_DRAINING
+    cmp     dword [rbx + ha_quic_conn.state], QC_DRAINING
     jae     .done                           ; draining or closed: nothing taken (10.2.2)
-    ; A server counts what an unvalidated client sent (8.1-4#2), closing included (10.2.1-7).
-    test    dword [rbx + ha_quic_conn.flags], QF_SERVER
-    jz      .walk
-    add     [rbx + ha_quic_conn.received_octets], r13
+    ; (4c) Its path: a known one counts what came - the amplification limit's, closing included
+    ; (8.1-4#2, 10.2.1-7) -; one a client never sent to, or a server's new one before confirmation
+    ; or while it closes, is dropped.
+    mov     rsi, rdx
+    mov     rdx, r13
+    call    ha_quic_path_rx
+    test    eax, eax
+    jnz     .done
+    mov     eax, [rbx + ha_quic_conn.state]
 .walk:
     cmp     eax, QC_CLOSING
     jne     .packets
@@ -237,17 +262,16 @@ ha_quic_datagram:
     test    eax, eax
     js      .failed
 .reset:
-    ; A datagram none of whose packets opened may be a stateless reset (10.3.1-2#2): its last 16
-    ; octets against the peer's token, in constant time (10.3.1-4).
+    ; A datagram none of whose packets opened may be a stateless reset (10.3.1-2#2) - whatever its
+    ; first octet says (10.3-15#2: another version's long header included): its last 16 octets
+    ; against the tokens of the peer's IDs we sent with and did not retire (10.3.1-3), each in
+    ; constant time (10.3.1-4).
     cmp     qword [rsp + httpasm_quic_header_view_size + 16], 0
     jne     .done
-    test    dword [rbx + ha_quic_conn.flags], QF_PEER_TOKEN
-    jz      .done
     cmp     r13, HTTPASM_QUIC_RESET_MIN
     jb      .done
     lea     rdi, [r12 + r13 - 16]
-    lea     rsi, [rbx + ha_quic_conn.reset_token]
-    call    httpasm_quic_reset_token_equal
+    call    ha_quic_reset_match
     test    eax, eax
     jz      .done
     xor     esi, esi
@@ -265,18 +289,12 @@ ha_quic_datagram:
     pop     r12
     ret
 
-; .ours: ZF set when the first packet's Destination ID (rsi, rcx octets) is one of ours: our ID,
-; or - a server's, for a client's Initial and 0-RTT packets, which carry it until our Initial
-; arrives (7.2) - the client's original Destination ID, or after a Retry the Retry's ID.
+; .ours: ZF set when the first packet's Destination ID (rsi, rcx octets) is one of ours: an ID of
+; ours in use (4c: the table, .rx_id naming its entry), or - a server's, for a client's Initial and
+; 0-RTT packets, which carry it until our Initial arrives (7.2) - the client's original Destination
+; ID, or after a Retry the Retry's ID.
 .ours:
-    cmp     cl, [rbx + ha_quic_conn.scid_length]
-    jne     .ours_original
-    push    rsi
-    push    rcx
-    lea     rdi, [rbx + ha_quic_conn.scid]
-    repe    cmpsb
-    pop     rcx
-    pop     rsi
+    call    ha_quic_id_ours                 ; (keeps rsi, rcx; the frame below is the caller's)
     je      .ours_done
 .ours_original:
     test    dword [rbx + ha_quic_conn.flags], QF_SERVER
@@ -446,6 +464,21 @@ ha_quic_packet:
     call    ha_quic_seen
     test    eax, eax
     jnz     .dropped
+    ; (4c) A new path takes a slot now that a packet of its datagram opened - a 1-RTT one alone: the
+    ; handshake runs on the path it started on - and the address a server left for its preferred
+    ; one drops what comes there newer than the move (9.6.2-4#1).
+    cmp     byte [rbx + ha_quic_conn.rx_path], HA_QUIC_NONE
+    jne     .pathed
+    cmp     r14d, HTTPASM_QUIC_APPLICATION
+    jne     .dropped
+    call    ha_quic_path_take
+    test    eax, eax
+    jnz     .dropped
+.pathed:
+    mov     rdx, [rsp]
+    call    ha_quic_path_gate
+    test    eax, eax
+    jnz     .dropped
     ; A client's first packet from the server: its Source ID becomes our Destination (7.2-8#1).
     test    dword [rbx + ha_quic_conn.flags], QF_SERVER
     jnz     .server_rules
@@ -489,13 +522,16 @@ ha_quic_packet:
     pop     rsi
     lea     rdi, [rbx + ha_quic_conn.iscid]
     rep     movsb
+    call    ha_quic_peer_first              ; (4c) sequence 0 of the server's IDs
     jmp     .take
 .server_rules:
-    ; A server's first Handshake packet: the address validated (8.1) and the Initial keys gone
-    ; (RFC 9001 4.9.1) - the original version's read key with them (RFC9369-4.1-7#2).
+    ; A server's first Handshake packet: the address validated (8.1: the handshake's path, the
+    ; active one) and the Initial keys gone (RFC 9001 4.9.1) - the original version's read key with
+    ; them (RFC9369-4.1-7#2).
     cmp     r14d, HTTPASM_QUIC_HANDSHAKE
     jne     .take
-    or      dword [rbx + ha_quic_conn.flags], QF_VALIDATED
+    QPATH   rax
+    or      dword [rax + ha_quic_pth.flags], PF_VALIDATED
     mov     esi, QS_INITIAL
     call    ha_quic_discard
 .take:
@@ -507,9 +543,26 @@ ha_quic_packet:
     call    ha_quic_frames
     test    eax, eax
     js      .out
+    ; (4c) A 1-RTT packet's path: the ID of ours it addressed, and the moves its being non-probing
+    ; (bit 2) may make (9.3) - not once its frames closed the connection.
+    cmp     r14d, HTTPASM_QUIC_APPLICATION
+    jne     .moved
+    cmp     dword [rbx + ha_quic_conn.state], QC_CLOSING
+    jae     .moved
+    mov     [rsp + 24], eax                 ; (the frames' answer, kept across the call)
+    mov     ecx, eax
+    shr     ecx, 2
+    and     ecx, 1
+    mov     rdx, [rsp]
+    call    ha_quic_path_packet
+    test    eax, eax
+    js      .out
+    mov     eax, [rsp + 24]
+.moved:
     test    eax, 2
     jnz     .unrecorded                     ; (4b) stream data without room: never acknowledged
-    mov     ecx, eax                        ; ack-eliciting
+    mov     ecx, eax
+    and     ecx, 1                          ; ack-eliciting
     mov     esi, r15d
     mov     rdx, [rsp]
     call    ha_quic_received
@@ -637,6 +690,20 @@ ha_quic_release:
     jnz     .free
     jmp     .next
 .take:
+    ; (4c) A held packet came during the handshake, on its path - the active one - addressed to an
+    ; ID its datagram's first packet showed ours. Which ID of ours it addressed is looked up again
+    ; (.rx_id): a RETIRE_CONNECTION_ID in a held 1-RTT packet may not retire that one (19.16-8#2),
+    ; which none would let through. (A held 0-RTT packet addressed to the client's original ID
+    ; leaves .rx_id none: no RETIRE_CONNECTION_ID is taken in 0-RTT, RFC 9000 12.5.) Its .rx_path
+    ; is set for its own sake: the packet whose keys release it came by the active path too, the only
+    ; one before the handshake completes (a server makes none from a new address before confirmation,
+    ; a client takes only the server's).
+    movzx   eax, byte [rbx + ha_quic_conn.active]
+    mov     [rbx + ha_quic_conn.rx_path], al
+    mov     byte [rbx + ha_quic_conn.rx_id], HA_QUIC_NONE
+    mov     rsi, [rsp + httpasm_quic_header_view.dcid]
+    movzx   ecx, byte [rsp + httpasm_quic_header_view.dcid_length]
+    call    ha_quic_id_ours                 ; (.rx_id its entry when one of ours in use)
     lea     rdi, [r12 + 8]
     mov     rsi, rsp
     call    ha_quic_packet                  ; (with its key there it is never held again)
@@ -680,12 +747,15 @@ ha_quic_release:
 ; STOP_SENDING, STREAM, MAX_DATA, MAX_STREAM_DATA, MAX_STREAMS and STREAM_DATA_BLOCKED to
 ; quic_stream.asm (DATA_BLOCKED and STREAMS_BLOCKED ask nothing: ack-eliciting alone); DATAGRAM
 ; without our max_datagram_frame_size, or larger than it, PROTOCOL_VIOLATION (RFC9221-3-3#3, 3-3#4),
-; else told (ha_quic_datagram_in); the frames of 4c-4d taken as ack-eliciting until they come. A
-; payload with no frame is PROTOCOL_VIOLATION (12.4-3#3). A STREAM frame whose data found no room
-; ends the walk: the packet is not to be acknowledged.
+; else told (ha_quic_datagram_in); (4c) NEW_CONNECTION_ID and RETIRE_CONNECTION_ID to quic_cid.asm,
+; PATH_CHALLENGE and PATH_RESPONSE to quic_path.asm; a client's HANDSHAKE_DONE starts its move to the
+; server's preferred address when it follows one (ha_quic_preferred_start). A payload with no frame
+; is PROTOCOL_VIOLATION (12.4-3#3). A STREAM frame whose data found no room ends the walk: the packet
+; is not to be acknowledged.
 ;   In: rbx the connection, rdi the payload, rsi its octets, edx the level, ecx the space.
-;   Out: eax bit 0 ack-eliciting, bit 1 (4b) "do not acknowledge the packet", or -error with
-;   .failed_frame set. Clobbers the caller-saved registers.
+;   Out: eax bit 0 ack-eliciting, bit 1 (4b) "do not acknowledge the packet", bit 2 (4c) a
+;   non-probing frame came (RFC 9000 9.1: any but PADDING, PATH_CHALLENGE, PATH_RESPONSE and
+;   NEW_CONNECTION_ID); or -error with .failed_frame set. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 global ha_quic_frames:function hidden (ha_quic_frames.end - ha_quic_frames)
 align 16
@@ -701,6 +771,7 @@ ha_quic_frames:
     mov     r14d, edx                       ; the level
     mov     r15d, ecx                       ; the space
     xor     ebp, ebp                        ; ack-eliciting
+    mov     qword [rsp + httpasm_quic_frame_size + 8], 0    ; (4c) a non-probing frame came
     test    rsi, rsi
     jz      .violation                      ; no frame at all (12.4-3#3)
 .frame:
@@ -729,6 +800,16 @@ ha_quic_frames:
 .open:
     cmp     rax, HTTPASM_QUIC_FRAME_PADDING
     je      .frame
+    ; (4c) Every other frame but PATH_CHALLENGE, PATH_RESPONSE and NEW_CONNECTION_ID makes the packet
+    ; non-probing (9.1): only such a packet can move a connection to its path (9.3).
+    cmp     rax, HTTPASM_QUIC_FRAME_NEW_CONNECTION_ID
+    je      .probing
+    cmp     rax, HTTPASM_QUIC_FRAME_PATH_CHALLENGE
+    je      .probing
+    cmp     rax, HTTPASM_QUIC_FRAME_PATH_RESPONSE
+    je      .probing
+    mov     byte [rsp + httpasm_quic_frame_size + 8], 1
+.probing:
     cmp     rax, HTTPASM_QUIC_FRAME_ACK_ECN
     jbe     .ack_or_ping
     cmp     rax, HTTPASM_QUIC_FRAME_CRYPTO
@@ -761,6 +842,15 @@ ha_quic_frames:
     je      .close
     cmp     rax, HTTPASM_QUIC_FRAME_HANDSHAKE_DONE
     je      .done_frame
+    ; (4c) Connection IDs and paths.
+    cmp     rax, HTTPASM_QUIC_FRAME_NEW_CONNECTION_ID
+    je      .new_id
+    cmp     rax, HTTPASM_QUIC_FRAME_RETIRE_CONNECTION_ID
+    je      .retire_id
+    cmp     rax, HTTPASM_QUIC_FRAME_PATH_CHALLENGE
+    je      .challenge
+    cmp     rax, HTTPASM_QUIC_FRAME_PATH_RESPONSE
+    je      .response
     cmp     rax, HTTPASM_QUIC_FRAME_DATAGRAM
     jb      .later
     ; DATAGRAM: only when we advertised a size for it (RFC9221-3-3#3), and no larger than that size -
@@ -777,8 +867,25 @@ ha_quic_frames:
     call    ha_quic_datagram_in             ; (4b) told in place, or dropped with no room
     jmp     .frame
 .later:
-    mov     ebp, 1                          ; (4c-4d's frames: ack-eliciting until they come)
+    mov     ebp, 1                          ; (DATA_BLOCKED, STREAMS_BLOCKED: ack-eliciting alone)
     jmp     .frame
+.new_id:
+    mov     rdx, rsp
+    call    ha_quic_new_id_in
+    jmp     .acted
+.retire_id:
+    mov     rdx, rsp
+    call    ha_quic_retire_id_in
+    jmp     .acted
+.challenge:
+    mov     rdx, rsp
+    call    ha_quic_challenge_in
+    xor     eax, eax
+    jmp     .acted
+.response:
+    mov     rdx, rsp
+    call    ha_quic_response_in
+    jmp     .acted
 .stream:
     mov     ebp, 1
     mov     rdx, rsp
@@ -787,7 +894,8 @@ ha_quic_frames:
     test    eax, eax
     js      .failed
     jz      .frame
-    mov     eax, 3                          ; no room to hold its data: ack-eliciting, unrecorded
+    mov     eax, 7                          ; no room to hold its data: ack-eliciting, unrecorded,
+                                            ; non-probing (a STREAM frame)
     jmp     .out
 .reset_stream:
     mov     rdx, rsp
@@ -876,9 +984,14 @@ ha_quic_frames:
     or      dword [rbx + ha_quic_conn.flags], QF_CONFIRMED
     mov     esi, QS_HANDSHAKE
     call    ha_quic_discard                 ; (RFC 9001 4.9.2)
+    call    ha_quic_preferred_start         ; (4c) confirmed: the server's preferred address (9.6.1-3)
+    test    eax, eax
+    jnz     .failed
     jmp     .frame
 .done:
-    mov     eax, ebp
+    movzx   eax, byte [rsp + httpasm_quic_frame_size + 8]
+    shl     eax, 2                          ; (4c) bit 2: non-probing
+    or      eax, ebp
 .out:
     add     rsp, httpasm_quic_frame_size + 16
     pop     rbp

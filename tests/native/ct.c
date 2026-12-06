@@ -62,7 +62,8 @@
  * P-256, P-384 and RSA keys and declined, application data and close_notify both ways); and
  * QUIC's packet protection (quic(), M4 step 2: keys and their next generation from a secret
  * traffic secret, header protection masks, packets sealed with secret payloads, unprotected and
- * opened, a forged one refused, stateless reset tokens and address tokens under secret keys);
+ * opened, a forged one refused, stateless reset tokens and address tokens under secret keys; M4 step
+ * 4c's worker steering: a stateless Retry's new ID drawn under the secret multiplier's inverse);
  * and TLS 1.3's QUIC mode (ct_quic_tls, M4 step 3: both engines through httpasm_tls13_quic_*, every
  * draw and the server's key secret - a full handshake with its tickets, a 0-RTT resumption
  * accepted, a HelloRetryRequest, a level discarded, a forged Finished - each level's secrets
@@ -3693,6 +3694,69 @@ static void *checks(void *unused)
     return NULL;
 }
 
+/* quic_steering_draw: the steering case's random source - a public pattern (the drawn octets become an ID on the
+ * wire, so memcheck may follow them; only the multiplier's inverse is secret there). Always 0. */
+static int quic_steering_draw(void *context, uint8_t *out, size_t length)
+{
+    (void)context;
+    fill(out, length, 935);
+    return 0;
+}
+
+/* quic_steering: (M4 step 4c) worker steering's secret - a stateless Retry's new ID drawn as every ID of ours is
+ * (ha_quic_cid_draw), its first four octets f = M' x ((worker << S) | r) mod 2^32 under the inverse M' of the secret
+ * multiplier M, marked secret: no branch, address or system call may depend on it. The configuration is filled by
+ * hand with the fields httpasm_quic_send_retry reads (config_init's own use of M - its parity test, the rule that an
+ * even M has no inverse, and Newton's iteration - runs once, at configuration, on a value whose parity is public by
+ * that rule). M itself stays defined: an ID's draw only tests whether steering is on. Once the Retry is published,
+ * its ID must name the worker to the classic BPF program's (f x M) >> S. M is 3 mod 8 - right in 3 bits at
+ * Newton's start, so the inverse here takes every step, as config_init's does.
+ *   token_key  the case's address token key (initialized; still secret); tier  the tier's name, for messages. */
+static void quic_steering(const httpasm_aes_gcm_key *token_key, const char *tier)
+{
+    static httpasm_quic_config steered;
+    static httpasm_quic_header_view initial;
+    static uint8_t original_dcid[8], client_scid[8], retry[256];
+    memset(&steered, 0, sizeof steered);
+    steered.flags = HTTPASM_QUIC_CF_SERVER;
+    steered.cid_length = 8;
+    steered.random = quic_steering_draw;
+    steered.token_key = token_key;
+    steered.steer = 0x9E3779B3u;
+    steered.steer_shift = 28;
+    steered.worker = 5;
+    uint32_t inverse = steered.steer;               /* Newton's x = x (2 - M x): 3, 6, 12, 24, 48 correct bits */
+    for (int i = 0; i < 5; i++)
+        inverse *= 2u - steered.steer * inverse;
+    steered.steer_inverse = inverse;
+    secret(&steered.steer_inverse, sizeof steered.steer_inverse);
+    fill(original_dcid, sizeof original_dcid, 933);
+    fill(client_scid, sizeof client_scid, 934);
+    memset(&initial, 0, sizeof initial);
+    initial.version = HTTPASM_QUIC_V1;
+    initial.type = HTTPASM_QUIC_PACKET_INITIAL;
+    initial.dcid_length = sizeof original_dcid;
+    initial.dcid = original_dcid;
+    initial.scid_length = sizeof client_scid;
+    initial.scid = client_scid;
+    httpasm_quic_path from;
+    memset(&from, 0, sizeof from);
+    from.remote.family = 2;
+    from.remote.port = 4433;
+    from.remote.address[0] = 10;
+    from.remote.address[3] = 2;
+    int64_t n = httpasm_quic_send_retry(&steered, &initial, &from, 1000, retry, sizeof retry);
+    expect(n > 0, "quic_send_retry (steered)", tier);
+    public(retry, sizeof retry);
+    public(&steered.steer_inverse, sizeof steered.steer_inverse);
+    if (n > 0) {
+        /* the Retry's first octet, version, the client's ID with its length, then ours with its length */
+        const uint8_t *id = retry + 1 + 4 + 1 + sizeof client_scid + 1;
+        uint32_t f = (uint32_t)id[0] << 24 | (uint32_t)id[1] << 16 | (uint32_t)id[2] << 8 | id[3];
+        expect((f * steered.steer) >> 28 == 5, "the steered ID's worker", tier);
+    }
+}
+
 /* ---- QUIC's packet protection (quic/quic_protect.asm, M4 step 2) -------------------------------
  * A traffic secret of each suite and version marked secret: the keys made from it and its next
  * generation (HKDF-Expand-Label), header protection masks a burst and one at a time over public
@@ -3784,6 +3848,7 @@ static void quic(const char *tier)
     sealed[30] ^= 1;
     expect(httpasm_quic_token_open(&token_key, address, sizeof address, sealed, 52) == -1, "quic_token_open (forged)", tier);
     public(sealed, sizeof sealed);
+    quic_steering(&token_key, tier);
     public(&token_key, sizeof token_key);
 }
 

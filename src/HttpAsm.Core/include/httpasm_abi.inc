@@ -1852,7 +1852,11 @@ endstruc
 HTTPASM_QUIC_CF_SERVER          equ 0x0001  ; config.flags: the server's role (else the client's)
 HTTPASM_QUIC_CF_GREASE_BIT      equ 0x0002  ; advertise grease_quic_bit (RFC 9287) and, once the
                                             ; peer advertised it too, send the QUIC bit greased
-HTTPASM_QUIC_CF_KNOWN           equ 0x0003
+HTTPASM_QUIC_CF_PREFERRED       equ 0x0004  ; (4c) a client's: once the handshake is confirmed,
+                                            ; validate the server's preferred_address of the active
+                                            ; path's family and move there when it answers (RFC 9000
+                                            ; 9.6); without it the client stays where it connected
+HTTPASM_QUIC_CF_KNOWN           equ 0x0007
 HTTPASM_QUIC_VERSIONS_MAX       equ 4       ; config.versions' entries
 HTTPASM_QUIC_DEFAULT_CID        equ 8       ; our connection IDs' octets when config.cid_length is 0
 HTTPASM_QUIC_CRYPTO_ROOM_MIN    equ 4096    ; out-of-order CRYPTO octets kept per level at least (7.5)
@@ -1867,6 +1871,18 @@ HTTPASM_QUIC_DEFAULT_STREAMS    equ 16      ; config.streams when 0
 HTTPASM_QUIC_DEFAULT_SEGMENTS   equ 8       ; config.segments when 0
 HTTPASM_QUIC_DEFAULT_POOL       equ 32768   ; config.reassembly when 0
 HTTPASM_QUIC_DEFAULT_DATAGRAMS  equ 4096    ; config.datagram_room when 0 and DATAGRAM is advertised
+HTTPASM_QUIC_IDS_MAX            equ 8       ; (4c) connection IDs each side holds of the other's at
+                                            ; most: the active_connection_id_limit we advertise
+                                            ; (config_init refuses more) and the IDs we issue
+HTTPASM_QUIC_DEFAULT_IDS        equ 4       ; (4c) config.ids when 0
+HTTPASM_QUIC_PATHS              equ 4       ; (4c) paths a connection keeps at once: the active one,
+                                            ; and up to three it validates or answers probes on
+HTTPASM_QUIC_DEFAULT_MTU        equ 1500    ; (4c) config.mtu when 0: Ethernet's
+HTTPASM_QUIC_MTU_MIN            equ 1228    ; (4c) config.mtu at least: the link MTU that carries
+                                            ; a 1,200-octet datagram in IPv4 (RFC 9000 14: QUIC
+                                            ; needs no less) - so DPLPMTUD searches nothing on such
+                                            ; a link; an IPv6 path's floor stays 1,200 (IPv6's
+                                            ; links carry 1,280)
 
 ; An address: its family (2 AF_INET, 10 AF_INET6), port (host order), IPv6 scope, and octets
 ; (network order; IPv4's in the first four). 24 octets.
@@ -1899,7 +1915,9 @@ struc httpasm_quic_config
                                     ; client's available ones
     .version:           resd 1      ; in (client): its first flight's version (0: v1, the oldest:
                                     ; RFC 9368 2.5); must be among .versions
-    .reserved0:         resd 1
+    .ids:               resd 1      ; in (4c): our connection IDs the peer may use at once, the
+                                    ; handshake's included (0: 4; capped by the peer's
+                                    ; active_connection_id_limit and HTTPASM_QUIC_IDS_MAX)
     .random:            resq 1      ; in: httpasm_tls_random_fn: IDs, tokens' nonces, the greased
                                     ; QUIC bit's seed
     .random_context:    resq 1
@@ -1914,8 +1932,19 @@ struc httpasm_quic_config
     .reassembly:        resd 1      ; in (4b): held stream data's octets, in pool blocks (0: 32,768)
     .datagram_room:     resd 1      ; in (4b): DATAGRAM payloads queued to send, octets (0: 4,096
                                     ; when .params advertises max_datagram_frame_size, else none)
-    .reserved1:         resd 1
+    .mtu:               resd 1      ; in (4c): the local link's MTU, IP octets (0: 1,500): a path's
+                                    ; largest datagram is it less the IP and UDP headers (1,472
+                                    ; IPv4, 1,452 IPv6), and no more than the peer's
+                                    ; max_udp_payload_size - DPLPMTUD searches up to there
     .memory:            resq 1      ; out: the octets a connection's memory needs
+    .steer:             resd 1      ; in (4c): the worker steering's secret odd multiplier M (0:
+                                    ; none - our IDs are all random)
+    .steer_shift:       resw 1      ; in (4c): S, 1-31: the worker an ID names is (f x M) mod 2^32
+                                    ; >> S, f its first four octets as a big-endian integer
+    .worker:            resw 1      ; in (4c): this configuration's worker, below 2^(32 - S)
+    .steer_inverse:     resd 1      ; out (4c): M's inverse mod 2^32 (config_init): an ID's first
+                                    ; four octets are M' x ((worker << S) | random)
+    .reserved2:         resd 1
 endstruc
 
 ; An event httpasm_quic_receive (and _expire) reports (40 octets).
@@ -1938,6 +1967,13 @@ HTTPASM_QUIC_EVENT_ACKED        equ 8       ; (4b) stream a's first b octets ack
                                             ; with the FIN
 HTTPASM_QUIC_EVENT_STREAMS      equ 9       ; (4b) a bidirectional, b unidirectional streams may open
 HTTPASM_QUIC_EVENT_DATAGRAM     equ 10      ; (4b) a DATAGRAM frame's payload, data/length; _EF_EARLY
+HTTPASM_QUIC_EVENT_NEW_ID       equ 11      ; (4c) an ID of ours the peer may address from now on:
+                                            ; data/length the ID, a its sequence number
+HTTPASM_QUIC_EVENT_RETIRED_ID   equ 12      ; (4c) the peer retired an ID of ours: data/length, a
+HTTPASM_QUIC_EVENT_PATH_VALIDATED equ 13    ; (4c) a path answered our PATH_CHALLENGE (data/length the
+                                            ; httpasm_quic_path), or - _EF_FAILED - did not
+HTTPASM_QUIC_EVENT_MIGRATED     equ 14      ; (4c) the active path changed: data/length the new one;
+                                            ; flags _EF_PEER, _EF_REVERTED, _EF_PREFERRED
 HTTPASM_QUIC_EVENTS_RESERVE     equ 4       ; slots at the array's end kept for the four once-a-call
                                             ; kinds (CONNECTED, CLOSED, NEW_TOKEN, SESSION)
 HTTPASM_QUIC_EVENTS_MIN         equ 8       ; the smallest array that delivers stream data: the
@@ -1953,6 +1989,14 @@ HTTPASM_QUIC_EF_PEER            equ 0x0002  ; CLOSED: the peer closed it (its CO
 HTTPASM_QUIC_EF_RESET           equ 0x0004  ; CLOSED: a stateless reset ended it
 HTTPASM_QUIC_EF_REFUSED         equ 0x0008  ; CLOSED: (client) no version in common, or a Retry or
                                             ; Version Negotiation it may not accept
+HTTPASM_QUIC_EF_FAILED          equ 0x0040  ; (4c) PATH_VALIDATED: the validation failed (no answer
+                                            ; within its time): nothing goes to that path now
+HTTPASM_QUIC_EF_REVERTED        equ 0x0080  ; (4c) MIGRATED: back to the last validated path, the new
+                                            ; one having failed to validate (RFC 9000 9.3.2)
+HTTPASM_QUIC_EF_PREFERRED       equ 0x0100  ; (4c) MIGRATED: a client moved to the server's
+                                            ; preferred address (RFC 9000 9.6)
+                                            ; (MIGRATED's _EF_PEER, 0x0002: the peer's address changed
+                                            ; - its migration, or a NAT rebinding)
 
 struc httpasm_quic_event
     .kind:              resd 1
@@ -1970,15 +2014,16 @@ struc httpasm_quic_burst
     .count:             resq 1
     .length:            resq 1
     .ecn:               resd 1      ; the ECN codepoint to send with (0 Not-ECT until ECN: step 5)
-    .reserved:          resd 1
-    .path:              resq 1      ; the path to send on (the connection's)
+    .flow_label:        resd 1      ; (4c) an IPv6 path's flow label (RFC 9000 9.7; 20 bits, never
+                                    ; 0), keyed per connection over its peer's ID; 0 on IPv4
+    .path:              resq 1      ; the path to send on (one of the connection's)
     .release:           resq 1      ; the earliest time (us) to send it: the pacer's (step 5; now)
 endstruc
 
 ; A connection's octets (httpasm_quic_connection, opaque to callers): quic/quic_conn.asm stops
 ; the build unless its layout (include/quic/conn.inc's ha_quic_conn) is exactly this size, and
 ; httpasm_struct_size(92) reports it, so httpasm.h's HTTPASM_QUIC_CONNECTION_SIZE is checked too.
-HTTPASM_QUIC_CONNECTION_SIZE    equ 5848
+HTTPASM_QUIC_CONNECTION_SIZE    equ 8088
 
 ; The handshake messages (RFC 9846 4): their types, the messages an extension may appear in (the
 ; columns of 4.3's table, as bits), and the extensions the library knows, by index into

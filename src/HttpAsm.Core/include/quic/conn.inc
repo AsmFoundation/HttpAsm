@@ -25,7 +25,8 @@ QC_CLOSED           equ 4       ; over: every call refuses
 
 ; .flags
 QF_SERVER           equ 0x00000001  ; the server's role
-QF_VALIDATED        equ 0x00000002  ; the peer's address validated (8.1): no amplification limit
+                                    ; (0x00000002, the handshake address's validation until 4c,
+                                    ; is the path slot's PF_VALIDATED now)
 QF_COMPLETE         equ 0x00000004  ; TLS completed
 QF_CONFIRMED        equ 0x00000008  ; the handshake confirmed (RFC 9001 4.1.2)
 QF_RETRIED          equ 0x00000010  ; a client: it took a Retry (one per attempt, 17.2.5.2)
@@ -34,7 +35,8 @@ QF_RECEIVED         equ 0x00000040  ; a client: it processed a packet from the s
                                     ; Version Negotiation is taken after that: 6.2, 17.2.5.2)
 QF_HANDSHAKE_SENT   equ 0x00000080  ; a client: it sent a Handshake packet (Initial keys go: 4.9.1)
 QF_DONE_OWED        equ 0x00000100  ; a server: HANDSHAKE_DONE to send (RFC 9001 4.1.2)
-QF_PEER_TOKEN       equ 0x00000200  ; .reset_token holds the peer's (its stateless_reset_token)
+                                    ; (0x00000200, the peer's single reset token until 4c: the
+                                    ; peer ID table's PI_TOKEN now)
 QF_PEER_PARAMS      equ 0x00000400  ; the peer's transport parameters read and checked
 QF_GREASE           equ 0x00000800  ; both sides advertised grease_quic_bit: our bit may be 0
 QF_TOKEN_OWED       equ 0x00001000  ; a server: a NEW_TOKEN to send once confirmed
@@ -47,6 +49,7 @@ QF_HELLO_TAKEN      equ 0x00020000  ; a server: the first ClientHello given to T
                                     ; picks the version before TLS builds the flight)
 QF_OLD_INITIAL      equ 0x00040000  ; a server: KS_INITIAL_OLD_RX in use (original-version Initials)
 QF_SWITCHED         equ 0x00080000  ; the version changed by compatible negotiation
+QF_NO_MIGRATION     equ 0x00100000  ; (4c) the peer sent disable_active_migration (RFC 9000 9-3)
 
 ; Packet number spaces (.spaces[]): Initial, Handshake, Application (0-RTT and 1-RTT share it).
 QS_INITIAL          equ 0
@@ -94,6 +97,9 @@ QR_DONE             equ 0x0008      ; it carried HANDSHAKE_DONE
 QR_TOKEN            equ 0x0010      ; it carried NEW_TOKEN
 QR_EARLY            equ 0x0020      ; (4b) a 0-RTT packet (a client's)
 QR_FRAMES           equ 0x0040      ; (4b) .frame_count frame records from .frames (the ring's index)
+QR_PROBE            equ 0x0080      ; (4c) a DPLPMTUD probe of .size octets on path slot .slot: its
+                                    ; acknowledgment raises that path's PLPMTU (RFC 8899 5.2); its
+                                    ; loss is no sign of congestion (RFC9000-14.4-2: step 5)
 QR_ACKED            equ 0x8000      ; the peer acknowledged it: released (it leaves the ring when it
                                     ; reaches the head)
 HA_QUIC_RECORD_SHIFT equ 6
@@ -104,10 +110,16 @@ struc ha_quic_record
     .crypto_length:     resw 1
     .size:              resw 1      ; the packet's octets (bytes in flight)
     .flags:             resw 1
-    .reserved:          resw 1
+    .gen:               resw 1      ; (4c) the path generation it was sent under (.path_gen, low 16
+                                    ; bits): its acknowledgment samples the RTT only when that is
+                                    ; still the active path's (RFC9000-9.4-1)
     .frames:            resd 1      ; (4b) its first frame record (QR_FRAMES), an index into the ring
     .frame_count:       resd 1
-    .reserved2:         resq 3      ; (step 5's: kept zero)
+    .slot:              resb 1      ; (4c) the path slot it went on (bits 0-1) and the slot's epoch
+                                    ; then (bits 2-7: ha_quic_pth.epoch), so an acknowledgment that
+                                    ; comes after the slot was taken for another path is told apart
+    .pad:               resb 7
+    .reserved2:         resq 2      ; (step 5's: kept zero)
 endstruc
 
 ; ---- 4b: streams, flow control, datagrams (quic/quic_stream.asm, quic/quic_flow.asm) ----
@@ -234,6 +246,8 @@ SK_MAX_STREAMS      equ 7           ; .id 0 bidi / 1 uni, .value
 SK_DATA_BLOCKED     equ 8           ; .value
 SK_STREAMS_BLOCKED  equ 9           ; .id 0 bidi / 1 uni, .value
 SK_DATAGRAM         equ 10          ; .value its number, .length
+SK_NEW_ID           equ 11          ; (4c) NEW_CONNECTION_ID: .id its sequence number
+SK_RETIRE_ID        equ 12          ; (4c) RETIRE_CONNECTION_ID: .id the sequence number retired
 SKF_FIN             equ 0x01
 struc ha_quic_sframe
     .id:                resq 1
@@ -311,6 +325,143 @@ QT_NONCE            equ 12
 QT_TAG              equ 16
 QT_TOKEN_MAX        equ QT_NONCE + QT_CONTENT_MAX + QT_TAG
 
+; ---- 4c: connection IDs, paths, DPLPMTUD (quic/quic_cid.asm, quic/quic_path.asm) ----
+
+HA_QUIC_OUR_IDS     equ HTTPASM_QUIC_IDS_MAX        ; our IDs' entries
+HA_QUIC_PEER_IDS    equ 3 * HTTPASM_QUIC_IDS_MAX    ; the peer's: the most our limit lets it give, and
+                                                    ; twice that retiring - each held until its
+                                                    ; RETIRE_CONNECTION_ID is acknowledged (RFC9000-5.1.2-6#2)
+HA_QUIC_RESPONSES   equ 4                           ; PATH_RESPONSEs owed at once (each challenge is
+                                                    ; answered once: 8.2.2-4; past four, the oldest goes)
+HA_QUIC_NONE        equ 0xFF                        ; .rx_path, .rx_id: none
+HA_QUIC_ID_SIZE     equ 48                          ; an ID entry, ours or the peer's
+HA_QUIC_PMTU_STEP   equ 20                          ; DPLPMTUD's search ends when the size left to try is
+                                                    ; this close to the one that holds (RFC8899-5.3.2-1)
+HA_QUIC_MAX_PROBES  equ 3                           ; DPLPMTUD's MAX_PROBES (RFC 8899 5.1.2)
+HA_QUIC_PROBE_FLOOR equ 1000000                     ; PROBE_TIMER at least, us (RFC8899-5.1.1-2.2.1#1)
+HA_QUIC_RAISE_TIME  equ 600000000                   ; PMTU_RAISE_TIMER, us (RFC 8899 5.1.1)
+
+; One of our connection IDs (48 octets: HA_QUIC_ID_SIZE).
+OI_USED             equ 0x01        ; the entry holds an ID
+OI_TELL             equ 0x02        ; NEW_ID to tell the caller (no frame gives it to the peer before)
+OI_OWED             equ 0x04        ; NEW_CONNECTION_ID to send
+OI_RETIRED          equ 0x08        ; the peer retired it: RETIRED_ID to tell, then the entry goes
+OI_SPENT            equ 0x10        ; RETIRED_ID told this call: freed at the next one (the event
+                                    ; points at its octets until then)
+OI_PARAM            equ 0x20        ; a server's preferred address's ID: its transport parameters
+                                    ; carry it, so no NEW_CONNECTION_ID does
+struc ha_quic_ourid
+    .seq:               resq 1
+    .token:             resb 16     ; its stateless reset token
+    .cid:               resb HTTPASM_QUIC_CID_MAX
+    .length:            resb 1
+    .flags:             resb 1      ; OI_*
+    .pad:               resb 2
+endstruc
+
+; One of the peer's connection IDs (48 octets).
+PI_USED             equ 0x01        ; the entry holds an ID
+PI_TOKEN            equ 0x02        ; with a stateless reset token
+PI_SENT             equ 0x04        ; we sent packets with it: its token is a reset's (RFC9000-10.3.1-3)
+PI_TAKEN            equ 0x08        ; given to a path: never given to another (RFC9000-9.5-3, 9.5-4#1)
+PI_RETIRE           equ 0x10        ; retired by us: RETIRE_CONNECTION_ID owed
+PI_RETIRING         equ 0x20        ; RETIRE_CONNECTION_ID sent: freed once acknowledged
+struc ha_quic_peerid
+    .seq:               resq 1
+    .token:             resb 16
+    .cid:               resb HTTPASM_QUIC_CID_MAX
+    .length:            resb 1
+    .flags:             resb 1      ; PI_*
+    .pad:               resb 2
+endstruc
+
+; A path slot's .flags.
+PF_USED             equ 0x0001      ; the slot holds a path
+PF_VALIDATED        equ 0x0002      ; validated: the handshake's address validation (RFC 9000 8.1) or a
+                                    ; PATH_RESPONSE (8.2) - no amplification limit on it
+PF_MTU_OK           equ 0x0004      ; validated by a datagram of 1,200 octets at least: BASE_PLPMTU
+                                    ; holds (8.2.1-6, RFC 8899 5.2's BASE)
+PF_INBOUND          equ 0x0008      ; made by the peer's datagrams: until validated we send at most
+                                    ; three times what came on it (8.1, 9.3.1)
+PF_CHALLENGING      equ 0x0010      ; a validation under way: .challenge its data
+PF_CHALLENGE_OWED   equ 0x0020      ; its PATH_CHALLENGE goes in the next packet on it
+PF_OLD              equ 0x0040      ; the last validated path, kept while the active one validates:
+                                    ; the way back if it fails (9.3.2-2), challenged itself (9.3.3-4)
+PF_PREFERRED        equ 0x0080      ; (client) to the server's preferred address (9.6)
+PF_NONPROBING       equ 0x0100      ; (server) a non-probing packet with a new largest number came on
+                                    ; it at another local address: active once validated (9.6.2-2)
+PF_TELL_OK          equ 0x0200      ; PATH_VALIDATED to tell
+PF_TELL_FAILED      equ 0x0400      ; PATH_VALIDATED with EF_FAILED to tell; the slot goes once told
+PF_EXPANDED         equ 0x0800      ; the current challenge went in a datagram of 1,200 octets at least
+PF_PROBE            equ 0x1000      ; (client) httpasm_quic_probe's: kept validated for a migrate
+PF_MIGRATING        equ 0x2000      ; the active path since a migration, not validated yet: its failure
+                                    ; reverts to the PF_OLD path
+PF_ABANDONED        equ 0x4000      ; a path left by a preferred-address move, kept receive-only (no
+                                    ; ID, nothing sent there): a server's own original local address -
+                                    ; packets on it newer than the move are dropped (9.6.2-4#1), older
+                                    ; ones taken - or, at a client, the server's original address, whose
+                                    ; packets are taken until the server sees the move (9.6.2-2); a
+                                    ; client's probe or migrate there makes the path anew
+PF_EARLIER          equ 0x8000      ; .challenge_earlier holds the PATH_CHALLENGE sent before the current
+                                    ; one: each goes once with data of its own (8.2.1-4), and a late
+                                    ; answer to the one before still validates the path
+PF_EARLIER_EXPANDED equ 0x10000     ; that earlier challenge went in a datagram of 1,200 octets at least:
+                                    ; its answer proves the size (8.2.1-6), the later one's need not
+PF_LEAVING          equ 0x20000     ; let go (the way back once a migration validated) with answers to
+                                    ; PATH_CHALLENGE frames still owed on it: it sends them (8.2.2-1#1 -
+                                    ; the peer's poke of the path we left, 9.3.3-4, is answered), then
+                                    ; the slot is freed; no datagram finds it meanwhile
+
+; DPLPMTUD's states (RFC 8899 5.2) in a path slot's .mtu_state. BASE is confirmed by the handshake's
+; 1,200-octet datagrams on the first path and by an expanded validation on a later one, so a search
+; starts at SEARCHING; ERROR and the black hole's return to BASE need loss detection (step 5).
+MS_DISABLED         equ 0           ; not searching (yet): a path not confirmed at 1,200 octets
+MS_SEARCHING        equ 1           ; probing for a larger PLPMTU
+MS_COMPLETE         equ 2           ; SEARCH_COMPLETE: until the PMTU_RAISE_TIMER
+
+; One path slot (160 octets).
+struc ha_quic_pth
+    .addr:              resb httpasm_quic_path_size     ; its local and remote addresses
+    .flags:             resd 1      ; PF_*
+    .peer_id:           resb 1      ; the peer's ID its packets carry: the entry + 1 (0: none, and
+                                    ; nothing goes on it until one comes)
+    .our_id:            resb 1      ; ours the peer addressed on it last: the entry + 1 (0: none, or
+                                    ; the client's original or a Retry's)
+    .mtu_state:         resb 1      ; MS_*
+    .probe_count:       resb 1      ; DPLPMTUD's PROBE_COUNT: probes in a row not acknowledged
+    .challenge:         resq 1      ; our PATH_CHALLENGE's data (PF_CHALLENGING): the one owed or sent
+                                    ; last - each sent once, the next drawn anew (8.2.1-4)
+    .challenge_earlier: resq 1      ; the one sent before it (PF_EARLIER): its answer still counts
+    .challenge_at:      resq 1      ; when its PATH_CHALLENGE goes again
+    .challenge_gap:     resq 1      ; the wait after the next one (doubling, as an Initial's: 8.2.1-3)
+    .validate_end:      resq 1      ; when the validation is abandoned (8.2.4)
+    .received:          resq 1      ; octets the peer sent on it (the amplification limit's)
+    .sent:              resq 1      ; octets we sent on it before it was validated
+    .used_at:           resq 1      ; the last datagram taken on it (the slot reused is the oldest)
+    .probe_pn:          resq 1      ; the DPLPMTUD probe in flight: its packet number
+    .probe_at:          resq 1      ; SEARCHING: when the next probe may go, or (one in flight) its
+                                    ; PROBE_TIMER; SEARCH_COMPLETE: its PMTU_RAISE_TIMER
+    .mtu:               resd 1      ; PLPMTU: its datagrams' size
+    .mtu_max:           resd 1      ; MAX_PLPMTU
+    .mtu_hi:            resd 1      ; the search's top: MAX_PLPMTU, or a failed size less 1
+    .probed:            resd 1      ; PROBED_SIZE of the probe in flight (0: none)
+    .flow_label:        resd 1      ; its IPv6 flow label (9.7; 0 on IPv4)
+    .label_for:         resb 1      ; the .peer_id the label was made for, + 1 (0: none made yet): a
+                                    ; burst remakes it when the path's ID changed
+    .epoch:             resb 1      ; how often the slot was taken for a path, mod 64: each packet's
+                                    ; record carries it, so a late acknowledgment of a DPLPMTUD probe
+                                    ; sent on the slot's former path raises nothing on its new one
+    .pad:               resb 2
+endstruc
+HA_QUIC_PATH_SIZE   equ 160
+
+; QPATH reg: reg = the active path's slot; rbx the connection. Clobbers nothing else.
+%macro QPATH 1
+    movzx   %1, byte [rbx + ha_quic_conn.active]
+    imul    %1, %1, HA_QUIC_PATH_SIZE
+    lea     %1, [rbx + ha_quic_conn.paths + %1]
+%endmacro
+
 ; The connection (httpasm_quic_connection's octets).
 struc ha_quic_conn
     .tls:               resb httpasm_tls13_connection_size  ; the TLS connection (16-aligned first)
@@ -323,9 +474,10 @@ struc ha_quic_conn
     .version:           resd 1      ; the version our long headers carry and our keys use
     .original_version:  resd 1      ; a client's first flight's (RFC 9368's Original Version)
     .now:               resq 1      ; the time the current call was given (us)
-    .path:              resb httpasm_quic_path_size
-    .scid:              resb HTTPASM_QUIC_CID_MAX   ; ours: what the peer addresses
-    .dcid:              resb HTTPASM_QUIC_CID_MAX   ; the peer's: what we address
+    .scid:              resb HTTPASM_QUIC_CID_MAX   ; ours: what the peer addresses (sequence 0;
+                                    ; 4c's table, .our_ids, holds it and the ones issued after it)
+    .dcid:              resb HTTPASM_QUIC_CID_MAX   ; the peer's: what we address (on the active path:
+                                    ; 4c copies its peer ID here whenever that changes)
     .odcid:             resb HTTPASM_QUIC_CID_MAX   ; the client's first Destination Connection ID
     .rscid:             resb HTTPASM_QUIC_CID_MAX   ; a Retry's Source Connection ID
     .iscid:             resb HTTPASM_QUIC_CID_MAX   ; the peer's first Source Connection ID
@@ -336,8 +488,6 @@ struc ha_quic_conn
     .iscid_length:      resb 1
     .cid_pad:           resb 7      ; (five 20-octet IDs and their lengths: to a multiple of 16, so
                                     ; every quadword after is aligned)
-    .reset_token:       resb 16     ; the peer's stateless reset token for .dcid (QF_PEER_TOKEN)
-    .our_reset_token:   resb 16     ; a server's for .scid
     .spaces:            resb QS_COUNT * ha_quic_space_size
     .crypto:            resb QS_COUNT * ha_quic_crypto_size ; by space: Initial, Handshake, 1-RTT
     .keys_rx:           resq HTTPASM_QUIC_LEVELS    ; by level; 0: none
@@ -348,8 +498,8 @@ struc ha_quic_conn
     .rttvar:            resq 1
     .min_rtt:           resq 1
     .rtt_flags:         resq 1      ; 1: a sample taken
-    .received_octets:   resq 1      ; before validation: what the peer sent us (8.1)
-    .sent_octets:       resq 1      ; and what we sent it
+                                    ; (what the peer sent and we sent before its address was
+                                    ; validated, 8.1, are the path slot's .received and .sent: 4c)
     .peer:              resb httpasm_quic_params_size   ; the peer's parameters (QF_PEER_PARAMS)
     .params:            resq 1      ; ours, encoded, in the caller's memory (TLS keeps the pointer)
     .params_length:     resq 1
@@ -437,6 +587,38 @@ struc ha_quic_conn
                                     ; first, so a frame's blocks tend to lie side by side and are told as one
     .hash_shift:        resd 1      ; the ID index's home: the product's bits from this one up (HQ_HASH_LOW_BITS)
     .pad4b:             resd 1      ; (the size a multiple of 8: httpasm.h's opaque array of uint64_t)
+    ; ---- 4c: connection IDs, paths, DPLPMTUD ----
+    .our_ids:           resb HA_QUIC_OUR_IDS * HA_QUIC_ID_SIZE      ; ha_quic_ourid each
+    .peer_ids:          resb HA_QUIC_PEER_IDS * HA_QUIC_ID_SIZE     ; ha_quic_peerid each
+    .paths:             resb HTTPASM_QUIC_PATHS * HA_QUIC_PATH_SIZE ; ha_quic_pth each
+    .responses:         resq 2 * HA_QUIC_RESPONSES  ; PATH_RESPONSEs owed, oldest first: the
+                                    ; challenge's data, then the path slot it came on
+    .our_next:          resq 1      ; the sequence number our next ID takes
+    .peer_rpt:          resq 1      ; the largest Retire Prior To the peer sent
+    .peer_seen:         resq 1      ; the peer's sequence numbers seen: bit d for .peer_seen_top - 1 -
+                                    ; d - so a NEW_CONNECTION_ID repeated after its ID was retired and
+                                    ; forgotten is not taken again; one 64 or more below the top
+                                    ; counts as seen
+    .peer_seen_top:     resq 1      ; the largest sequence number seen + 1 (0: none)
+    .path_pn:           resq 1      ; the largest non-probing 1-RTT packet number taken (-1: none):
+                                    ; only a higher one moves the active path (RFC9000-9.3-3)
+    .flow_key:          resb 16     ; the flow labels' key (9.7), drawn at the start
+    .our_count:         resd 1      ; our IDs issued and not retired
+    .path_gen:          resd 1      ; the active path's generation: each move that resets the RTT
+                                    ; estimate takes a new one (records carry it: 9.4-1)
+    .path_news:         resd 1      ; MIGRATED to tell: its EF_* flags | HA_PATH_NEWS
+    .active:            resb 1      ; the active path's slot
+    .rx_path:           resb 1      ; the datagram being taken: its path's slot (HA_QUIC_NONE: none
+                                    ; yet - a packet must open before a new path takes a slot)
+    .rx_id:             resb 1      ; its Destination ID: our entry (HA_QUIC_NONE: the client's
+                                    ; original ID or a Retry's, a server's during the handshake)
+    .response_count:    resb 1
+    .pmtu_data:         resb 1      ; an ack-eliciting packet other than a probe went since the last
+                                    ; DPLPMTUD probe: an idle connection sends none (RFC8899-4.3-6#1)
+    .pad4c:             resb 7
+    .rx_size:           resq 1      ; the datagram being taken: its octets (a new path's first count)
+    .rx_addr:           resq 1      ; and the caller's path it came on (a new slot copies it)
 endstruc
+HA_PATH_NEWS        equ 0x80000000  ; .path_news: MIGRATED waits to be told
 
 %endif

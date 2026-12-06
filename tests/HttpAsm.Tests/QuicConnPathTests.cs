@@ -709,7 +709,7 @@ public sealed unsafe class QuicConnPathTests
 
     /// <summary>The offset of the connection's held-packet count (include/quic/conn.inc's ha_quic_conn.held_count, a
     /// dword) - for the white-box checks, which first check the count they expect.</summary>
-    private const int HeldCountOffset = 5372;
+    private const int HeldCountOffset = 5276;
 
     /// <summary>
     /// After a server's first Initial, a client takes long headers from that Source ID alone (RFC 9000 7.2-7): an Initial
@@ -867,13 +867,13 @@ public sealed unsafe class QuicConnPathTests
 
     /// <summary>The offset of the connection's packet number spaces (include/quic/conn.inc's ha_quic_conn.spaces) - for
     /// the white-box tests, which check what they find there before they change it.</summary>
-    private const int SpacesOffset = 4240;
+    private const int SpacesOffset = 4160;
 
     /// <summary>A space's octets (ha_quic_space_size); its .next_pn first, .largest_acked at 8.</summary>
     private const int SpaceSize = 104;
 
     /// <summary>The offset of the write keys by level (ha_quic_conn.keys_tx).</summary>
-    private const int KeysTxOffset = 4800;
+    private const int KeysTxOffset = 4720;
 
     /// <summary>A client and a forged server's flight (the step 3 TLS server behind packets the test seals), its Initial
     /// taken: what the tests that number the server's packets themselves start from.</summary>

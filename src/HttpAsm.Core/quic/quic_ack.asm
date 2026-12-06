@@ -25,6 +25,7 @@ default rel
 extern ha_quic_varint_put
 extern ha_quic_frames_acked
 extern ha_quic_sframes_release
+extern ha_quic_pmtu_acked
 
 
 section .rodata
@@ -431,6 +432,11 @@ ha_quic_ack_in:
     jne     .released
     test    word [r8 + ha_quic_record.flags], QR_ACK_ELICITING
     jz      .released
+    ; (4c) Only a packet sent under the active path's generation samples its RTT: one sent before a
+    ; move that reset the estimate measured the old path (RFC9000-9.4-1).
+    mov     eax, [rbx + ha_quic_conn.path_gen]
+    cmp     ax, [r8 + ha_quic_record.gen]
+    jne     .released
     mov     rax, [rbx + ha_quic_conn.now]
     sub     rax, [r8 + ha_quic_record.time]
     jae     .sample
@@ -444,6 +450,11 @@ ha_quic_ack_in:
     or      word [r8 + ha_quic_record.flags], QR_ACKED
     cmp     ebp, QS_APPLICATION
     jne     .next_record
+    ; (4c) A DPLPMTUD probe acknowledged: its path carries its size (RFC 8899 5.2).
+    test    word [r8 + ha_quic_record.flags], QR_PROBE
+    jz      .frames
+    call    ha_quic_pmtu_acked              ; (r8 kept: it clobbers rax, rcx, rdx alone)
+.frames:
     call    ha_quic_frames_acked            ; (its streams' octets acknowledged; r8 the record)
 .next_record:
     inc     r15d
@@ -668,9 +679,10 @@ ha_quic_rtt:
 ; buffers - so ha_quic_flow_wants sends nothing ack-eliciting there while it is full, and an ACK-only
 ; packet (nothing to release, nothing to resend) goes unrecorded then.
 ;   In: rbx the connection, esi the space, rdx the packet number, ecx its octets, r8d its QR_*
-;   flags, r9 its CRYPTO octets' offset (QR_CRYPTO), r10d their count, r11 (4b, QR_FRAMES) its first
-;   frame record's index in the low half and their count in the high half. Also moves
-;   .largest_sent up. Clobbers rax, rcx, rdx, rsi, r11.
+;   flags in the low 16 bits and (4c) its path slot in bits 16-23, r9 its CRYPTO octets' offset
+;   (QR_CRYPTO), r10d their count, r11 (4b, QR_FRAMES) its first frame record's index in the low
+;   half and their count in the high half. Also moves .largest_sent up; (4c) the record keeps the
+;   path generation it went under. Clobbers rax, rcx, rdx, rsi, r11.
 ; -----------------------------------------------------------------------------
 global ha_quic_sent:function hidden (ha_quic_sent.end - ha_quic_sent)
 align 16
@@ -710,15 +722,19 @@ ha_quic_sent:
     mov     [r11 + ha_quic_record.crypto_length], r10w
     mov     [r11 + ha_quic_record.size], si
     mov     [r11 + ha_quic_record.flags], r8w
-    mov     word [r11 + ha_quic_record.reserved], 0
+    mov     eax, [rbx + ha_quic_conn.path_gen]
+    mov     [r11 + ha_quic_record.gen], ax
     mov     rax, [rsp]                      ; the frame records: index low, count high
     mov     [r11 + ha_quic_record.frames], eax
     shr     rax, 32
     mov     [r11 + ha_quic_record.frame_count], eax
     xor     eax, eax
+    mov     [r11 + ha_quic_record.slot], rax    ; (.slot and .pad's seven octets)
     mov     [r11 + ha_quic_record.reserved2], rax
     mov     [r11 + ha_quic_record.reserved2 + 8], rax
-    mov     [r11 + ha_quic_record.reserved2 + 16], rax
+    mov     eax, r8d
+    shr     eax, 16
+    mov     [r11 + ha_quic_record.slot], al
     inc     dword [r12 + ha_quic_space.sent_count]
 .unrecorded:
     add     rsp, 8

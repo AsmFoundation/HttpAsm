@@ -11,6 +11,17 @@
  * back whole, in order, with the FIN, and neither side refused or closed anything. Until step 5 our side has no loss
  * recovery: the pair's buffers are made large enough that no datagram is dropped.
  *
+ * (4c) Every stream case also requires our side to have issued connection IDs (NEW_ID: OpenSSL's limit lets it), and
+ * prints (a line run.sh does not read) the PLPMTU our DPLPMTUD found from OpenSSL's acknowledgments of its probes and
+ * the IDs issued and retired. OpenSSL 3.5.9 supports no active migration: its channel sends disable_active_migration
+ * whatever its role (ssl/quic/quic_channel.c's transport parameters), and its client never moves on its own. So the
+ * paths are proven the two ways that leaves. OpenSSL's client is NAT-rebound mid-transfer - from then on the pump gives
+ * our server its datagrams as coming from another port (the pair carries no addresses: OpenSSL sees one peer
+ * throughout) - and our server follows it at once (MIGRATED, EF_PEER) and validates the new address by OpenSSL's
+ * PATH_RESPONSE to its PATH_CHALLENGE (PATH_VALIDATED) while the 3 MiB go on (RFC 9000 9.3, 8.2). And our client, told
+ * disable_active_migration, never probes or moves to another local address (httpasm_quic_probe and httpasm_quic_migrate
+ * answer -1 at every try: 9-3#1) through a transfer that completes.
+ *
  * Each case pairs one of our connections with one OpenSSL QUIC object and moves datagrams between them as a network
  * would: what OpenSSL writes into its end of the pair is read from ours and given to our connection (httpasm_quic_accept
  * for a server's first datagram, else httpasm_quic_receive); what our connection sends (httpasm_quic_send's bursts, cut
@@ -182,6 +193,14 @@ static httpasm_quic_config server_config, client_config, client_v2_config;
 /* The path our connections see (the addresses bind our server's tokens; the pair carries none). */
 static const httpasm_quic_path path = { .local = { .family = 2, .port = 443, .address = { 127, 0, 0, 1 } },
                                         .remote = { .family = 2, .port = 4433, .address = { 127, 0, 0, 1 } } };
+/* (4c) The path our client tries to probe and move to in the refusing case: another local port (a label: the pair has
+ * none). */
+static const httpasm_quic_path moved_path = { .local = { .family = 2, .port = 444, .address = { 127, 0, 0, 1 } },
+                                              .remote = { .family = 2, .port = 4433, .address = { 127, 0, 0, 1 } } };
+/* (4c) The path our server sees OpenSSL's client on once its NAT rebinds it in the rebinding case: the client's address
+ * from another port (a label, as path's). */
+static const httpasm_quic_path rebound_path = { .local = { .family = 2, .port = 443, .address = { 127, 0, 0, 1 } },
+                                                .remote = { .family = 2, .port = 4434, .address = { 127, 0, 0, 1 } } };
 
 /* params: our transport parameters - an idle timeout, flow control, three unidirectional streams. */
 static httpasm_quic_params params(void)
@@ -270,6 +289,12 @@ struct ours {
     uint8_t *kept;
     size_t kept_length;
     int echo, fin, refused;
+    /* (4c) The IDs we issued and the peer retired; a path validated (or failed); a move told, and its flags. */
+    int new_ids, retired_ids, validated, path_failed, migrated;
+    uint32_t migrated_flags;
+    /* (4c) The path OpenSSL's datagrams are given to ours on after the first (NULL: path) - the rebinding case moves it
+     * to model the peer's NAT, which the pair itself cannot show. */
+    const httpasm_quic_path *rx_path;
 };
 
 /* our_events: one call's events into the case's record; (4b) each STREAM event's octets kept, consumed at once, and
@@ -286,6 +311,18 @@ static void our_events(struct ours *o, const httpasm_quic_event *events, int64_t
         } else if (events[i].kind == HTTPASM_QUIC_EVENT_CLOSED) {
             o->closed = 1;
             o->error = events[i].a;
+        } else if (events[i].kind == HTTPASM_QUIC_EVENT_NEW_ID) {
+            o->new_ids++;
+        } else if (events[i].kind == HTTPASM_QUIC_EVENT_RETIRED_ID) {
+            o->retired_ids++;
+        } else if (events[i].kind == HTTPASM_QUIC_EVENT_PATH_VALIDATED) {
+            if (events[i].flags & HTTPASM_QUIC_EF_FAILED)
+                o->path_failed = 1;
+            else
+                o->validated = 1;
+        } else if (events[i].kind == HTTPASM_QUIC_EVENT_MIGRATED) {
+            o->migrated = 1;
+            o->migrated_flags = events[i].flags;
         } else if (events[i].kind == HTTPASM_QUIC_EVENT_STREAM) {
             const httpasm_quic_event *e = &events[i];
             int fin = (e->flags & HTTPASM_QUIC_EF_FIN) != 0;
@@ -338,7 +375,8 @@ static int our_take(struct ours *o, uint8_t *datagram, size_t n, BIO *wbio)
             o->closed = 1;
         return 0;
     }
-    int64_t count = httpasm_quic_receive(o->c, datagram, n, &path, 0, now, events, OUR_EVENTS);
+    int64_t count = httpasm_quic_receive(o->c, datagram, n, o->rx_path != NULL ? o->rx_path : &path, 0, now, events,
+                                         OUR_EVENTS);
     if (tracing)
         fprintf(stderr, "  ours: receive of %zu octets (first %02x) answered %lld, state %d\n", n, datagram[0], (long long)count,
                 httpasm_quic_state(o->c));
@@ -583,14 +621,28 @@ static const char *stream_verdict(const struct ours *o, const uint8_t *got, size
                  STREAM_SECONDS);
     else if (memcmp(got, request, REQUEST_LENGTH) != 0)
         snprintf(why, sizeof why, "the octets came back changed");
+    else if (o->new_ids == 0)
+        snprintf(why, sizeof why, "ours issued no connection ID (4c: NEW_ID once confirmed, as OpenSSL's limit lets it)");
     else
         return NULL;
     return why;
 }
 
+/* record_4c: (4c) a stream case's line for the record (not a case line: run.sh reads none of it) - the PLPMTU our
+ * DPLPMTUD found from OpenSSL's acknowledgments, and the IDs issued and retired. */
+static void record_4c(const struct ours *o)
+{
+    if (httpasm_quic_state(o->c) <= HTTPASM_QUIC_STATE_CONNECTED)
+        printf("  4c: our PLPMTU %zu, %d IDs of ours issued, %d retired\n", httpasm_quic_max_datagram(o->c), o->new_ids,
+               o->retired_ids);
+}
+
 /* their_client_stream: OpenSSL's QUIC client to our server, then 3 MiB on a bidirectional stream of OpenSSL's, our
- * server echoing every octet back on it (4b). */
-static void their_client_stream(const char *name)
+ * server echoing every octet back on it (4b); (4c) with rebind set, OpenSSL's client is NAT-rebound once half the
+ * request went - its datagrams reach ours from rebound_path from then on - and the case also requires our server to have
+ * followed it (MIGRATED with EF_PEER alone) and validated the new address (PATH_VALIDATED, no failure: OpenSSL answered
+ * the PATH_CHALLENGE, RFC 9000 8.2.2) - the file's header. */
+static void their_client_stream(const char *name, int rebind)
 {
     struct ours o;
     BIO *theirs_end = NULL, *ours_end = NULL;
@@ -640,6 +692,9 @@ static void their_client_stream(const char *name)
     uint64_t until = now_us() + STREAM_SECONDS * 1000000ull;
     while (st != NULL && failed == NULL && !finished && !o.closed && now_us() < until) {
         size_t n = 0;
+        /* (4c) the NAT's rebinding, mid-transfer: OpenSSL's datagrams come from another port from here on */
+        if (rebind && o.rx_path == NULL && written >= REQUEST_LENGTH / 2)
+            o.rx_path = &rebound_path;
         if (written < REQUEST_LENGTH) {
             size_t chunk = REQUEST_LENGTH - written < 65536 ? REQUEST_LENGTH - written : 65536;
             if (SSL_write_ex(st, request + written, chunk, &n))
@@ -660,7 +715,20 @@ static void their_client_stream(const char *name)
     }
     if (tracing)
         fprintf(stderr, "  theirs: wrote %zu, concluded %d, read %zu, finished %d\n", written, concluded, got, finished);
-    report(name, handshake != NULL ? handshake : stream_verdict(&o, back, got, finished, failed));
+    const char *verdict = handshake != NULL ? handshake : stream_verdict(&o, back, got, finished, failed);
+    char why[256] = "";
+    if (verdict == NULL && rebind) {
+        /* (4c) followed at once as the peer's move, the new address validated by OpenSSL's answer, nothing failed */
+        if (!o.migrated || o.migrated_flags != HTTPASM_QUIC_EF_PEER)
+            snprintf(why, sizeof why, "our server's move: told %d, flags 0x%x", o.migrated, o.migrated_flags);
+        else if (!o.validated || o.path_failed)
+            snprintf(why, sizeof why, "the new address's validation: validated %d, failed %d", o.validated, o.path_failed);
+        if (why[0] != 0)
+            verdict = why;
+    }
+    report(name, verdict);
+    if (handshake == NULL)
+        record_4c(&o);
     SSL_free(st);
     SSL_free(s);
     BIO_free(ours_end);
@@ -669,8 +737,12 @@ static void their_client_stream(const char *name)
 }
 
 /* their_server_stream: our client to OpenSSL's QUIC server, then 3 MiB on a bidirectional stream of ours, OpenSSL's
- * server accepting the stream and echoing what it reads (4b). */
-static void their_server_stream(const char *name)
+ * server accepting the stream and echoing what it reads (4b); (4c) with try_move set, our client tries at every turn of
+ * the transfer to probe moved_path and to move there, and once more after it ended (its handshake confirmed by then:
+ * OpenSSL sends HANDSHAKE_DONE as its handshake completes) - each refused (-1), OpenSSL's server having sent
+ * disable_active_migration (RFC 9000 9-3#1: no new local address toward the handshake's) - and the case also requires
+ * that no try was taken and no path event told (the file's header). */
+static void their_server_stream(const char *name, int try_move)
 {
     struct ours o;
     BIO *theirs_end = NULL, *ours_end = NULL;
@@ -719,12 +791,18 @@ static void their_server_stream(const char *name)
     }
     static uint8_t echo[REQUEST_LENGTH + 1];        /* (one octet past: as their_client_stream's reads) */
     size_t read = 0, echoed = 0;
-    int concluded = 0;
+    int concluded = 0, tries = 0, taken = 0;
     SSL *st = NULL;
     uint64_t until = now_us() + STREAM_SECONDS * 1000000ull;
     while (handshake == NULL && failed == NULL && !o.refused && !o.fin && !o.closed && now_us() < until) {
         SSL_handle_events(listener);
         SSL_handle_events(s);
+        /* (4c) a probe and a move tried at every turn: each must be refused, before confirmation and after it alike */
+        if (try_move) {
+            tries++;
+            if (httpasm_quic_probe(o.c, &moved_path, now_us()) != -1 || httpasm_quic_migrate(o.c, &moved_path, now_us()) != -1)
+                taken++;
+        }
         if (st == NULL) {
             st = SSL_accept_stream(s, SSL_ACCEPT_STREAM_NO_BLOCK);
             if (st != NULL)
@@ -751,7 +829,22 @@ static void their_server_stream(const char *name)
     if (tracing)
         fprintf(stderr, "  theirs: read %zu, echoed %zu, concluded %d; ours got %zu, FIN %d\n", read, echoed, concluded,
                 o.kept_length, o.fin);
-    report(name, handshake != NULL ? handshake : stream_verdict(&o, o.kept, o.kept_length, o.fin, failed));
+    const char *verdict = handshake != NULL ? handshake : stream_verdict(&o, o.kept, o.kept_length, o.fin, failed);
+    char why[256] = "";
+    if (verdict == NULL && try_move) {
+        /* (4c) once more after the transfer - confirmed for certain - then the tally: every try refused, no path event */
+        tries++;
+        if (httpasm_quic_probe(o.c, &moved_path, now_us()) != -1 || httpasm_quic_migrate(o.c, &moved_path, now_us()) != -1)
+            taken++;
+        if (taken != 0 || o.migrated || o.validated || o.path_failed)
+            snprintf(why, sizeof why, "our client moved though told disable_active_migration: %d of %d tries taken, "
+                     "MIGRATED %d, PATH_VALIDATED %d, failed %d", taken, tries, o.migrated, o.validated, o.path_failed);
+        if (why[0] != 0)
+            verdict = why;
+    }
+    report(name, verdict);
+    if (handshake == NULL)
+        record_4c(&o);
     SSL_free(st);
     SSL_free(s);
     SSL_free(listener);
@@ -786,7 +879,13 @@ int main(void)
     their_server("quicossl: our client offering version 2 first to OpenSSL 3.5.9's QUIC server follows its Version "
                  "Negotiation, then refuses its parameters without version_information (RFC 9368 4-7#2)",
                  &client_v2_config, HTTPASM_QUIC_V1, HTTPASM_QUIC_VERSION_NEGOTIATION_ERROR);
-    their_client_stream("quicossl: OpenSSL 3.5.9's QUIC client sends 3 MiB on a stream to our server, which echoes them");
-    their_server_stream("quicossl: our client sends 3 MiB on a stream to OpenSSL 3.5.9's QUIC server, which echoes them");
+    their_client_stream("quicossl: OpenSSL 3.5.9's QUIC client sends 3 MiB on a stream to our server, which echoes them", 0);
+    their_server_stream("quicossl: our client sends 3 MiB on a stream to OpenSSL 3.5.9's QUIC server, which echoes them", 0);
+    /* (4c) OpenSSL 3.5.9 moves nowhere and sends disable_active_migration: its client is moved by a NAT instead, and our
+     * client's tries to move are refused (the file's header) */
+    their_client_stream("quicossl: OpenSSL 3.5.9's QUIC client, NAT-rebound mid-transfer, is followed by our server, which "
+                        "validates its new address by OpenSSL's PATH_RESPONSE (4c: RFC 9000 9.3, 8.2)", 1);
+    their_server_stream("quicossl: our client, told disable_active_migration by OpenSSL 3.5.9's QUIC server, never probes or "
+                        "moves to another local address through its transfer (4c: RFC 9000 9-3#1)", 1);
     return failures != 0 ? 1 : 0;
 }
