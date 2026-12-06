@@ -141,6 +141,27 @@ public sealed unsafe class QuicConnTests
         }
     }
 
+    /// <summary>
+    /// A short header packet is at least our ID's length + 22 octets (RFC 9000 10.3-11#1: a stateless reset, which must
+    /// look like one, then always fits): a client of 20-octet IDs to a server of 4-octet ones - its 1-RTT ACKs, a few
+    /// dozen octets to a 4-octet ID, padded to 42 - and the handshake completes, every datagram judged.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9000-10.3-11#1")]
+    public void PadsShortHeadersToItsOwnIdPlus22()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using var server = new QuicSide(world, true, cidLength: 4);
+        using var client = new QuicSide(world, false, cidLength: 20);
+        using var link = new QuicLink(client, server);
+        link.Run();
+        Assert.True(link.Server is not null && link.Client.State == QuicApi.StateConnected
+            && link.Server.State == QuicApi.StateConnected, link.Describe());
+        List<Seen> wire = Judge(link);
+        Assert.Contains(wire, d => d.FromClient && d.Packets.Any(p => p.Header.Type == 3));
+    }
+
     /// <summary>The server's stateless Retry (httpasm_quic_send_retry) for a client datagram whose Initial carries no
     /// token: a datagram with one goes to accept. Shared with the other connection tests (a link's <see
     /// cref="QuicLink.Gate"/>).</summary>

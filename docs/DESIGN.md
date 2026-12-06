@@ -6582,6 +6582,67 @@ and the approved architecture review of that day, section 1):
           mutated); `tests/native/stack.c` (the Retry builder 7,920 octets deep at v1, 5,832 at the
           best tier). The codecs are measured inside the transport's packet processing at step 10,
           against the rivals' whole stacks.
+      - **4a-2, the connection's handshake** (done 2026-12-06). Sans-I/O like the TLS engine: datagrams in
+        (`httpasm_quic_receive`, opened in place), packets out (`httpasm_quic_send`, a UDP_SEGMENT-shaped burst),
+        one deadline (`httpasm_quic_deadline` / `_expire`); memory, randomness and time are the caller's, and a
+        connection's memory is carved once from `config->memory`. The handshake both ways, versions 1 and 2 with
+        compatible negotiation (RFC 9368, 9369) and Version Negotiation followed, Retry and NEW_TOKEN address
+        tokens (bound to the client's address, sealed under the server's token key), the greased QUIC bit (RFC
+        9287), held packets, closing and draining (10.2), stateless resets. Streams, flow control, paths, the idle
+        timeout and key updates are 4b-4d, retransmission step 5.
+        - *The API* (`httpasm.h`, "The QUIC connection"; struct ids 87-92): `httpasm_quic_config_init`,
+          `_connect`, `_accept`, `_receive`, `_send`, `_deadline`, `_expire`, `_close`, `_state`, `_scid`,
+          `_session_save`, `_send_retry`, `_set_token`, `_wipe`; the connection opaque, 5,424 octets
+          (`HTTPASM_QUIC_CONNECTION_SIZE`, held to `include/quic/conn.inc`'s layout by the build); a call gives each
+          event kind once at most (`HTTPASM_QUIC_EVENTS_MIN`, 4). TLS's tickets carry the QUIC version they were
+          issued under (`httpasm_tls13_quic_version`; RFC9369-5-2).
+        - *The files* (`src/HttpAsm.Core/quic/`): `quic_conn.asm` (the calls, the configuration, the memory walk
+          shared by measure and carve, tokens, the peer's parameters' checks - 7.3 and RFC 9368 4's downgrade check
+          after a Version Negotiation - close, drain, sessions); `quic_recv.asm` (the datagram walk, Version
+          Negotiation and Retry for a client, each packet checked, opened and its frames taken; packets whose keys
+          are not there yet held in four slots, RFC 9001 4.1.4 - without them the first handshake stalled, an
+          ML-KEM ServerHello spanning two datagrams with the Handshake packet behind its first half; while closing,
+          the CONNECTION_CLOSE answering the 1st, 2nd, 4th ... datagram); `quic_send.asm` (bursts of datagrams of
+          1,200 octets at most coalescing a packet per space, each earlier packet leaving 96 octets per later one;
+          a client's Initial datagram padded to 1,200; the amplification limit; the short header's minimum; closing
+          frames by 10.2.3; nothing sent under an AES-GCM key past its 2^23 packets, RFC 9001 6.6); `quic_ack.asm`
+          (ACKs both ways with 32 ranges and a floor, the sent records, RTT by RFC 9002 5); `quic_crypto.asm` (the
+          CRYPTO streams and their rings, a server's ClientHello held whole before TLS takes it and its
+          version_information read first, the TLS pump, keys and discards).
+        - *Found on the way* (each fixed with the test that showed it): the server never checked the client's
+          transport parameters; a NEW_TOKEN token from another version closed the connection (it only leaves the
+          client unvalidated); `httpasm_quic_session_save` took TLS's "no such ticket" for a session; the close's
+          reason was never kept; a server of IDs under 8 octets refused the client's Initial after its own Retry;
+          a DATAGRAM frame past `max_datagram_frame_size` was taken; ACK Delay scaled by exponent 0 before the
+          peer's parameters came (RFC 9000 18.2's default is 3); the 1-RTT CRYPTO room (4,096 octets) overflowed
+          with eight tickets of a ticket store's longest identities (INTERNAL_ERROR after the handshake: now the
+          room of eight); `config_init` judged the parameters within 2,048 octets while accept writes them as the
+          0-RTT context's start in 2,032 (such a server refused every client: now judged within 2,032). And outside
+          M4, CI's fuzzing found the zlib decoder answering -1 where zlib's order gives -2 (a stored block cut short
+          and larger than the room: the room ends first).
+        - *Proven by* `QuicConnTests`, `QuicConnRulesTests`, `QuicConnEdgeTests`, `QuicConnPeerTests`,
+          `QuicConnFrameTests`, `QuicConnPathTests` and `QuicConnHelloTests` (at every tier), every datagram of an
+          exchange opened with the tests' own keys (`QuicWire`: .NET's HKDF and AEADs, the step 2 model's header
+          protection, the 4a-1 model's frames) and judged; a forged peer for every receive rule; a forged server
+          (step 3's TLS server behind packets the tests seal) for every check a client makes of a server's
+          parameters and for the paths only a server choosing its own packet numbers reaches (full ranges and the
+          floor, the record ring, RTT samples, held packets, the CRYPTO ring's gaps and wraps); hellos the tests
+          rewrite for a server's own read of the ClientHello; failure injection at every random draw; crafted
+          tokens under the server's own key for every rule a token is judged by; white-box (guarded) four-octet
+          packet numbers and AES-GCM's limit. Coverage: every block and edge of the five files run or listed in
+          `tests/coverage/unreachable.tsv` with its proof (63) or its named condition (19: rooms of a few octets
+          that only an amplification-limited datagram makes). Mutation testing (103 mutants): 84 caught - 21 of them by tests
+          written for them - and 19 explained (equivalent, unreachable with a compliant client, a rare entry's
+          condition, or waiting for step 5's later samples); the one survivor that showed a fault was a reordered ACK
+          left without its RTT sample (RFC 9002 5.1: the frame's own Largest Acknowledged newly acknowledged is enough),
+          fixed. `tests/fuzz/quic_conn.c`
+          (new: six modes from a connection recorded between our own client and server, then datagrams raw or
+          sealed under the peer's real keys): 733,751 inputs in 10 minutes at every tier, no finding, 225 kept as its
+          corpus. Interop (`tests/interop/quicossl.c`, the peer "quicossl"): OpenSSL 3.5.9's own QUIC stack
+          both ways over a datagram pair - handshakes, a Retry from each side, and our client following OpenSSL's
+          Version Negotiation and then refusing its parameters, which carry no version_information (RFC 9368 4-7#2).
+          `tests/native/stack.c`: a server's accept through its flight 13,416 octets deep at v1, a client's receive of
+          it through its Finished 15,472.
    5. **Recovery and congestion control,** the simulator, and the default measured.
    6. **The datapath:** UDP sockets, the BPF steering, GRO and GSO, the cmsgs, the timer heap,
       IPv6, both backends.

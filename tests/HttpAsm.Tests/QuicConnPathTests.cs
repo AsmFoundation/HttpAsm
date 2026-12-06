@@ -203,13 +203,17 @@ public sealed unsafe class QuicConnPathTests
     }
 
     /// <summary>
-    /// RTT samples (RFC 9002 5) on both sides of the peer's parameters, from a forged server: the first sample (100 ms); a
-    /// later one (120 ms) before the parameters are known, whose ACK Delay of 3,750 is scaled by the default exponent
-    /// (RFC 9000 18.2: 3, so 30 ms) and, since subtracting it would leave 90 ms under min_rtt, is not subtracted (5.3);
-    /// an acknowledgment of an older number after a newer one (no sample: the largest is not newly acknowledged); an
-    /// acknowledgment that arrives before its packet was sent by the caller's clock (a clock that went back: a sample of
-    /// 0, never a wrapped one); and after the handshake a sample under min_rtt (min_rtt falls) whose delay passes the
-    /// sample itself (not subtracted).
+    /// RTT samples (RFC 9002 5) on both sides of the peer's parameters, from a forged server, each estimate read back
+    /// through the close's deadline (three PTOs: smoothed_rtt + max(4 rttvar, 1 ms) + max_ack_delay, 6.2.1) and held to
+    /// <see cref="RttModel"/>, RFC 9002 5.3's arithmetic: the first sample (100 ms); a later one (120 ms) before the
+    /// parameters are known, whose ACK Delay of 3,750 is scaled by the default exponent (RFC 9000 18.2: 3, so 30 ms) and,
+    /// since subtracting it would leave 90 ms under min_rtt, is not subtracted; an acknowledgment of an older number after
+    /// a newer one, whose own Largest Acknowledged is newly acknowledged - a sample too (5.1, A.7; until M4 step 4a-2's
+    /// mutation testing the library also asked the space's largest to move up, and skipped it); an acknowledgment that
+    /// arrives before its packet was sent by the caller's clock (a clock that went back: a sample of 0, never a wrapped
+    /// one); after the handshake a sample under min_rtt (min_rtt falls) whose delay passes the sample itself (not
+    /// subtracted) - in one case a delay field of 2^61 + 1, held to 2^40 before its shift (unheld it would wrap to 8
+    /// microseconds and be subtracted); and an acknowledgment of a packet that was not ack-eliciting (no sample, 5.1).
     /// </summary>
     /// <param name="order">"in order" (0 then 1), "reversed" (1 then 0), or "clock back" (0 acknowledged before t0).</param>
     [Theory]
@@ -257,11 +261,90 @@ public sealed unsafe class QuicConnPathTests
         Assert.Equal(QuicApi.StateConnected, endpoint.State);
         List<byte[]> finished = endpoint.Send(t0 + 130_000);
         Assert.NotEmpty(finished);
-        // its Handshake packet 0 (the Finished) acknowledged 5 ms on, with a delay of 80 ms
+        // its Handshake packet 0 (the Finished) acknowledged 5 ms on, with a delay of 80 ms (10,000 x 8 us) - or, in the
+        // clock's case, a delay field of 2^61 + 1
+        byte[] delay = order == "clock back" ? [0xE0, 0, 0, 0, 0, 0, 0, 0x01] : [0x80, 0x00, 0x27, 0x10];
         endpoint.Receive(QuicWire.Long(2, QuicApi.V1, endpoint.Scid, ForgedServer.Id, [], 1,
-            [0x02, 0x00, 0x80, 0x00, 0x27, 0x10, 0x00, 0x00, .. new byte[16]], suite, write), t0 + 135_000);
+            [0x02, 0x00, .. delay, 0x00, 0x00, .. new byte[16]], suite, write), t0 + 135_000);
+        // a PING the client acknowledges in a Handshake packet of its own that elicits nothing, then that packet
+        // acknowledged: no sample (5.1-7)
+        endpoint.Receive(QuicWire.Long(2, QuicApi.V1, endpoint.Scid, ForgedServer.Id, [], 2, [0x01, .. new byte[20]], suite, write),
+            t0 + 136_000);
+        Assert.NotEmpty(endpoint.Send(t0 + 136_000));
+        endpoint.Receive(QuicWire.Long(2, QuicApi.V1, endpoint.Scid, ForgedServer.Id, [], 3,
+            [0x02, 0x01, 0x00, 0x00, 0x00, .. new byte[16]], suite, write), t0 + 137_000);
         Assert.Equal(QuicApi.StateConnected, endpoint.State);
         Assert.DoesNotContain(endpoint.Events, e => e.Kind == QuicApi.EventClosed);
+        var model = new RttModel();
+        switch (order)
+        {
+            case "in order":
+                model.Sample(100_000, 0);
+                model.Sample(120_000, 3750);
+                model.Sample(5000, 10_000);
+                break;
+            case "reversed":
+                model.Sample(100_000, 0);                       // 1 alone
+                model.Sample(120_000, 0);                       // then 0: its own largest, newly acknowledged
+                model.Sample(5000, 10_000);
+                break;
+            default:
+                model.Sample(0, 0);                             // acknowledged before it was sent: 0
+                model.Sample(120_000, 0);
+                model.Sample(5000, (1UL << 61) + 1);
+                break;
+        }
+
+        ulong closing = t0 + 140_000;
+        endpoint.Expire(closing);
+        Assert.Equal(0, endpoint.Close(7, false));
+        Assert.Equal(closing + model.ClosePeriod(25), endpoint.Deadline());
+    }
+
+    /// <summary>
+    /// RFC 9002 5's estimator as the library keeps it (quic_ack.asm's ha_quic_rtt), in microseconds and integer
+    /// arithmetic: the first sample sets min_rtt and smoothed_rtt to it and rttvar to half; each later one lowers min_rtt,
+    /// takes the peer's ACK Delay (its field held to 2^40, then scaled by the default exponent 3 - the forged server sends
+    /// none of its own - and not capped, the client never confirmed) off the sample when that leaves at least min_rtt, and
+    /// blends: rttvar = (3 rttvar + |smoothed - adjusted|) / 4, smoothed = (7 smoothed + adjusted) / 8, each truncated.
+    /// </summary>
+    private sealed class RttModel
+    {
+        /// <summary>min_rtt.</summary>
+        private ulong min;
+
+        /// <summary>smoothed_rtt.</summary>
+        private ulong smoothed;
+
+        /// <summary>rttvar.</summary>
+        private ulong rttvar;
+
+        /// <summary>Whether a sample came.</summary>
+        private bool any;
+
+        /// <summary>One sample.</summary>
+        /// <param name="latest">latest_rtt, microseconds.</param>
+        /// <param name="delayField">The ACK frame's ACK Delay field, the peer's units.</param>
+        public void Sample(ulong latest, ulong delayField)
+        {
+            if (!any)
+            {
+                (min, smoothed, rttvar, any) = (latest, latest, latest >> 1, true);
+                return;
+            }
+
+            min = Math.Min(min, latest);
+            ulong delay = Math.Min(delayField, 1UL << 40) << 3;
+            ulong adjusted = latest >= delay && latest - delay >= min ? latest - delay : latest;
+            ulong diff = smoothed > adjusted ? smoothed - adjusted : adjusted - smoothed;
+            rttvar = ((3 * rttvar) + diff) >> 2;
+            smoothed = ((7 * smoothed) + adjusted) >> 3;
+        }
+
+        /// <summary>Three PTOs (RFC 9000 10.2: the closing period), the peer's max_ack_delay in milliseconds.</summary>
+        /// <param name="maxAckDelay">The peer's max_ack_delay, ms.</param>
+        /// <returns>The period, microseconds.</returns>
+        public ulong ClosePeriod(ulong maxAckDelay) => 3 * (smoothed + Math.Max(4 * rttvar, 1000UL) + (maxAckDelay * 1000));
     }
 
     /// <summary>
@@ -388,7 +471,10 @@ public sealed unsafe class QuicConnPathTests
             new byte[32]);
         link.Cross(true, [.. flight[0][..1200], .. zeroRtt]);   // the hello's first half, and 0-RTT behind it
         Assert.Equal(QuicApi.StateHandshake, link.Server!.State);
+        int* held = (int*)(link.Server.Connection + HeldCountOffset);
+        Assert.Equal(1, *held);                                 // (the layout's guard: the one 0-RTT packet)
         link.Cross(true, flight[1]);                            // the hello whole: TLS takes it, no early data
+        Assert.Equal(0, *held);                                 // freed unopened: its key can no longer come
         link.Server.Receive([.. flight[1], .. zeroRtt], link.Now);
         Assert.Equal(QuicApi.StateHandshake, link.Server.State);
         link.Client.Receive(QuicWire.Long(1, QuicApi.V1, link.Client.Scid, link.Server.Scid, [], 0, close, QuicProtectTests.Aes128,
@@ -399,8 +485,9 @@ public sealed unsafe class QuicConnPathTests
     }
 
     /// <summary>
-    /// The held packets' limits and passes (RFC 9001 4.1.4; ha_quic_release): a packet longer than a slot is not held, the
-    /// fifth of five is not (four slots), a second goes to the next free slot; a held 1-RTT packet in the slot before a
+    /// The held packets' limits and passes (RFC 9001 4.1.4; ha_quic_release): a client's 0-RTT packets are dropped, not
+    /// held; a packet longer than a slot is not held, the fifth of five is not (four slots), a second goes to the next
+    /// free slot - the Handshake ACK then acknowledges exactly the packets that were held and taken; a held 1-RTT packet in the slot before a
     /// held Handshake packet is taken on a second pass - the Handshake packet's Finished brings its key; and a datagram
     /// that drains the client leaves its held packets unopened.
     /// </summary>
@@ -416,9 +503,16 @@ public sealed unsafe class QuicConnPathTests
         byte[] odcid = QuicModel.ReadHeader(flight[0], 8)!.Dcid;
         using var fake = new ForgedServer(world, TlsQuic.Parameters((0x00, odcid), (0x0f, ForgedServer.Id)));
         fake.Answer(flight, odcid, endpoint.Scid);
-        (byte[] hello, byte[] rest, byte[] write, _, int suite) = fake.Last;
+        (byte[] hello, byte[] rest, byte[] write, byte[] read, int suite) = fake.Last;
         (int answer1, byte[] app, uint appSuite) = TlsQuic.Secret(fake.Tls.ConnectionPointer, 3, 1);
         Assert.True(answer1 > 0);
+        // four 0-RTT packets first, which a client takes none of: dropped, never held (they would fill every slot)
+        for (ulong pn = 0; pn < 4; pn++)
+        {
+            endpoint.Receive(QuicWire.Long(1, QuicApi.V1, endpoint.Scid, ForgedServer.Id, [], pn, [0x01, .. new byte[31]],
+                QuicProtectTests.Aes128, new byte[32]), 1_005_000);
+        }
+
         static byte[] Crypto(byte[] data) => [0x06, 0x00, .. TlsQuic.Varint((ulong)data.Length), .. data];
         byte[] oneRtt = QuicWire.Short(QuicApi.V1, endpoint.Scid, 0, [0x01, .. new byte[31]], (int)appSuite, app[..answer1]);
         byte[] handshake = QuicWire.Long(2, QuicApi.V1, endpoint.Scid, ForgedServer.Id, [], 0, Crypto(rest), suite, write);
@@ -437,6 +531,18 @@ public sealed unsafe class QuicConnPathTests
             initial), 1_020_000);
         Assert.Equal(QuicApi.StateConnected, endpoint.State);
         Assert.NotEqual(ulong.MaxValue, endpoint.Deadline());   // the held 1-RTT PING was taken: an ACK owed
+        // the held Handshake packets taken were the flight (0) and the two PINGs that found slots (20, 21) - not the one
+        // too long for a slot (9) nor the one past the four slots (22)
+        SortedSet<ulong>? acked = null;
+        foreach (byte[] d in endpoint.Send(1_020_000))
+        {
+            foreach ((byte[] packet, QuicModel.Header h) in Packets(d, ForgedServer.Id.Length).Where(x => x.Header.Type == 2))
+            {
+                acked = Acknowledged(Frames(packet, h, 2, suite, read).Frames.Single(f => f.Type == 0x02));
+            }
+        }
+
+        Assert.Equal(new SortedSet<ulong> { 0, 20, 21 }, acked);
 
         using var other = QuicEndpoint.Connect(client, 2_000_000);
         List<byte[]> second = other.Send(2_000_000);
@@ -601,6 +707,164 @@ public sealed unsafe class QuicConnPathTests
         Assert.Equal(8000UL / 8, Delay(7, link.Now + 8000));
     }
 
+    /// <summary>The offset of the connection's held-packet count (include/quic/conn.inc's ha_quic_conn.held_count, a
+    /// dword) - for the white-box checks, which first check the count they expect.</summary>
+    private const int HeldCountOffset = 5372;
+
+    /// <summary>
+    /// After a server's first Initial, a client takes long headers from that Source ID alone (RFC 9000 7.2-7): an Initial
+    /// from an ID of the same length but other octets, carrying a CONNECTION_CLOSE, is dropped unread.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9000-7.2-7")]
+    public void DropsAnInitialFromAnotherIdOfItsLength()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using var client = new QuicSide(world, false);
+        ulong t = 1_000_000;
+        using var forged = new Forged(world, client, t);
+        QuicEndpoint endpoint = forged.Endpoint;
+        endpoint.Receive(forged.Initial(0, Forged.Crypto(0, forged.Server.Last.Initial)), t);
+        byte[] other = [.. ForgedServer.Id[..^1], (byte)(ForgedServer.Id[^1] ^ 1)];
+        endpoint.Receive(QuicWire.Long(0, QuicApi.V1, endpoint.Scid, other, [], 1, [0x1c, 0x0a, 0x00, 0x00, .. new byte[20]],
+            QuicProtectTests.Aes128, forged.InitialSecret), t);
+        Assert.Equal(QuicApi.StateHandshake, endpoint.State);
+        Assert.DoesNotContain(endpoint.Events, e => e.Kind == QuicApi.EventClosed);
+    }
+
+    /// <summary>
+    /// A client discards its Initial keys when it sends its first Handshake packet (RFC 9001 4.9.1): a server Initial
+    /// that comes after - carrying a CONNECTION_CLOSE - is dropped, not read.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9001-4.9.1-2#1")]
+    public void DropsInitialsAfterItsFirstHandshakePacket()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using var client = new QuicSide(world, false);
+        ulong t = 1_000_000;
+        using var forged = new Forged(world, client, t);
+        QuicEndpoint endpoint = forged.Endpoint;
+        (byte[] hello, byte[] rest, _, _, _) = forged.Server.Last;
+        endpoint.Receive([.. forged.Initial(0, Forged.Crypto(0, hello)), .. forged.Handshake(0, Forged.Crypto(0, rest))], t);
+        Assert.Equal(QuicApi.StateConnected, endpoint.State);
+        Assert.Contains(endpoint.Send(t), d => Packets(d, ForgedServer.Id.Length).Any(x => x.Header.Type == 2));
+        endpoint.Receive(forged.Initial(1, [0x1c, 0x0a, 0x00, 0x00, .. new byte[20]]), t);
+        Assert.Equal(QuicApi.StateConnected, endpoint.State);
+        Assert.DoesNotContain(endpoint.Events, e => e.Kind == QuicApi.EventClosed);
+    }
+
+    /// <summary>
+    /// A Version Negotiation whose Supported Versions are not whole four-octet versions (RFC 9000 17.2.1) is discarded:
+    /// one listing version 2 and two octets more neither starts the client again in version 2 nor ends it.
+    /// </summary>
+    [Fact]
+    public void DiscardsAVersionNegotiationOfPartialVersions()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using var client = new QuicSide(world, false, versions: [QuicApi.V1, QuicApi.V2]);
+        using QuicEndpoint endpoint = QuicEndpoint.Connect(client, 1000);
+        QuicModel.Header h = QuicModel.ReadHeader(endpoint.Send(1000)[0], 8)!;
+        byte[] vn = [0xC5, 0, 0, 0, 0, (byte)h.Scid.Length, .. h.Scid, (byte)h.Dcid.Length, .. h.Dcid, 0x6b, 0x33, 0x43, 0xcf, 0x00, 0x00];
+        endpoint.Receive(vn, 2000);
+        Assert.Equal(QuicApi.StateHandshake, endpoint.State);
+        Assert.Empty(endpoint.Events);
+        Assert.All(endpoint.Send(3000), d => Assert.Equal(QuicApi.V1, BinaryPrimitives.ReadUInt32BigEndian(d.AsSpan(1))));
+    }
+
+    /// <summary>
+    /// A server pads only an Initial datagram that carries an ack-eliciting Initial packet (RFC 9000 14.1-1#2): its ACK of
+    /// a ClientHello's first half - the hello held whole before TLS takes it, nothing else to send - goes alone in a
+    /// datagram of a few dozen octets, its amplification allowance (8.1) kept for its flight.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9000-14.1-1#2")]
+    public void PadsOnlyAckElicitingInitialsAtAServer()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using var server = new QuicSide(world, true);
+        using var client = new QuicSide(world, false);
+        using var link = new QuicLink(client, server);
+        List<byte[]> flight = link.Client.Send(link.Now);
+        link.Cross(true, flight[0]);
+        byte[] ack = Assert.Single(link.Server!.Send(link.Now));
+        Assert.InRange(ack.Length, 40, 120);
+        QuicWire.Packet initial = Assert.Single(QuicWire.Read(ack, false, link, link.InitialIds, link.Client.Scid.Length,
+            new QuicWire.Track()));
+        Assert.Equal(0, initial.Header.Type);
+        Assert.All(initial.Frames, f => Assert.True(f.Type is 0x02 or 0x00, $"frame {f.Type}"));
+    }
+
+    /// <summary>
+    /// A server's first datagram coalesces its Initial and Handshake packets (RFC 9000 12.2): the Initial carrying the
+    /// ServerHello (a hybrid share's, over 1,100 octets) leaves the 96 octets a later packet needs, so the flight's first
+    /// Handshake packet goes in the same datagram.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9001-4-3")]
+    public void CoalescesItsFirstFlight()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using var server = new QuicSide(world, true);
+        using var client = new QuicSide(world, false);
+        using var link = new QuicLink(client, server);
+        link.Run();
+        Assert.True(link.Client.State == QuicApi.StateConnected, link.Describe());
+        byte[] first = link.Wire.First(w => !w.FromClient).Datagram;
+        Assert.Equal([0, 2], Packets(first, link.Client.Scid.Length).Select(x => x.Header.Type));
+    }
+
+    /// <summary>
+    /// A server takes no 1-RTT packet before its handshake completes (RFC 9001 5.7-4#1), though TLS gave it the 1-RTT
+    /// read secret with its own flight: a client 1-RTT packet carrying a CONNECTION_CLOSE that comes before the client's
+    /// Finished is held (5.7-4#2), and read once the Finished completes the handshake - the server reports CONNECTED,
+    /// then CLOSED.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9001-5.7-4#1", "RFC9001-5.7-4#2")]
+    public void HoldsOneRttPacketsUntilItsHandshakeCompletes()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using var server = new QuicSide(world, true);
+        using var client = new QuicSide(world, false);
+        using var link = new QuicLink(client, server);
+        foreach (byte[] d in link.Client.Send(link.Now))
+        {
+            link.Cross(true, d);
+        }
+
+        List<byte[]> fromServer = [];
+        for (int round = 0; round < 4; round++)
+        {
+            fromServer.AddRange(link.Server!.Send(link.Now));
+        }
+
+        foreach (byte[] d in fromServer)
+        {
+            link.Cross(false, d);
+        }
+
+        Assert.Equal(QuicApi.StateConnected, link.Client.State);
+        link.Capture();
+        (byte[] secret, int suite) = link.Secrets[(true, 3, true)];
+        byte[] close = QuicWire.Short(QuicApi.V1, link.Server!.Scid, 100, [0x1c, 0x0a, 0x00, 0x00, .. new byte[28]], suite, secret);
+        link.Server.Receive(close, link.Now);
+        Assert.Equal(QuicApi.StateHandshake, link.Server.State);
+        foreach (byte[] d in link.Client.Send(link.Now))
+        {
+            link.Cross(true, d);
+        }
+
+        Assert.Equal([QuicApi.EventConnected, QuicApi.EventClosed], link.Server.Events.Select(e => e.Kind));
+        Assert.Equal(QuicApi.StateDraining, link.Server.State);
+    }
+
     /// <summary>The offset of the connection's packet number spaces (include/quic/conn.inc's ha_quic_conn.spaces) - for
     /// the white-box tests, which check what they find there before they change it.</summary>
     private const int SpacesOffset = 4240;
@@ -675,8 +939,8 @@ public sealed unsafe class QuicConnPathTests
     /// A number below every range when the ranges are full (RFC 9000 13.2.3: a receiver keeps the largest, and may drop
     /// the lowest ranges): a client whose Handshake space holds 32 ranges - a forged server's Handshake packets numbered
     /// 100, 102, ... 162 - takes packet 50, which fits under none: nothing is kept of it but the floor, which rises past
-    /// it; packet 40, under the floor now, is not taken (12.3: not certain it is new - its CONNECTION_CLOSE is not acted
-    /// on). The client's Handshake ACK acknowledges the 32 ranges, and neither 50 nor 40.
+    /// it to 51; packets 40 and 50 again, under the floor now, are not taken (12.3: not certain they are new - their
+    /// CONNECTION_CLOSEs are not acted on). The client's Handshake ACK acknowledges the 32 ranges, and neither 50 nor 40.
     /// </summary>
     [Fact]
     [Requirement("RFC9000-13.2.3-6", "RFC9000-12.3-11#1")]
@@ -698,6 +962,7 @@ public sealed unsafe class QuicConnPathTests
 
         endpoint.Receive(forged.Handshake(50, [0x01, .. new byte[20]]), t);
         endpoint.Receive(forged.Handshake(40, [0x1c, 0x0a, 0x00, 0x00, .. new byte[20]]), t);
+        endpoint.Receive(forged.Handshake(50, [0x1c, 0x0a, 0x00, 0x00, .. new byte[20]]), t);   // 50 again: under the floor
         Assert.Equal(QuicApi.StateConnected, endpoint.State);
         SortedSet<ulong>? acked = null;
         foreach (byte[] d in endpoint.Send(t))
@@ -829,12 +1094,14 @@ public sealed unsafe class QuicConnPathTests
     }
 
     /// <summary>
-    /// The CRYPTO ring (RFC 9000 19.6, 7.5) under a forged server's Handshake flight of about 10 KB - its leaf and a long
+    /// The CRYPTO ring (RFC 9000 19.6, 7.5) under a forged server's Handshake flight of about 15 KB - its leaf and a long
     /// chain - cut into frames sent out of order: a frame stored below a later one already held; a frame that continues
     /// the stream, after which the ring drains up to a gap and stops; a held frame that wraps the 4,096-octet ring's end,
-    /// drained in two runs; a frame of 4,200 octets that continues the stream past what the ring holds while a later frame
-    /// waits in it (its stale copy cleared, the clear capped at the ring). The client takes the flight whole and
-    /// connects.
+    /// drained in two runs; a frame that continues the stream over a held one (the held copy's bits cleared: left set,
+    /// the ring would later read them as the octets of an offset 4,096 on, and give TLS stale octets - here 9,100 to
+    /// 9,196, where a later frame is held up to 9,100); a frame held that ends exactly 4,096 octets past the stream's
+    /// end (the room, taken); a frame of 4,200 octets that continues the stream past what the ring holds while that one
+    /// waits (the clear capped at the ring). The client takes the flight whole and connects.
     /// </summary>
     [Fact]
     [Requirement("RFC9000-7.5-2#1")]
@@ -845,10 +1112,10 @@ public sealed unsafe class QuicConnPathTests
         using var client = new QuicSide(world, false);
         byte[] leaf = QuicWorld.P256.Certificate;
         ulong t = 1_000_000;
-        using var forged = new Forged(world, client, t, Enumerable.Repeat(leaf, (9000 / leaf.Length) + 1).ToArray());
+        using var forged = new Forged(world, client, t, Enumerable.Repeat(leaf, (14_000 / leaf.Length) + 1).ToArray());
         QuicEndpoint endpoint = forged.Endpoint;
         (byte[] hello, byte[] rest, _, _, _) = forged.Server.Last;
-        Assert.True(rest.Length > 8700, $"{rest.Length}");
+        Assert.True(rest.Length > 13_400, $"{rest.Length}");
         endpoint.Receive(forged.Initial(0, Forged.Crypto(0, hello)), t);
         ulong pn = 0;
         void Send(int from, int to) => endpoint.Receive(forged.Handshake(pn++, Forged.Crypto(from, rest[from..to])), t);
@@ -859,9 +1126,13 @@ public sealed unsafe class QuicConnPathTests
         Send(2500, 3000);       // continues: drains 3000..3500
         Send(3600, 4400);       // held across the ring's end (4,096)
         Send(3500, 3600);       // continues: drains the held frame in two runs
-        Send(8000, 8100);       // held
-        Send(4400, 8600);       // continues past the ring's room while 8000..8100 waits in it
-        Send(8600, rest.Length);
+        Send(5000, 5100);       // held (ring 904..1003)
+        Send(4400, 6000);       // continues over it: its bits cleared
+        Send(9000, 9100);       // held (ring 808..907, beside the cleared 908..1003)
+        Send(6000, 9000);       // continues: drains 9000..9100 and stops (908 is clear)
+        Send(13_096, 13_196);   // held, ending at 9,100 + 4,096: exactly the room
+        Send(9100, 13_300);     // 4,200 octets continuing past the ring's room while 13,096..13,196 waits
+        Send(13_300, rest.Length);
         Assert.Equal(QuicApi.StateConnected, endpoint.State);
         Assert.DoesNotContain(endpoint.Events, e => e.Kind == QuicApi.EventClosed);
     }

@@ -347,8 +347,9 @@ ha_quic_ack_write:
 
 ; -----------------------------------------------------------------------------
 ; ha_quic_ack_in - an ACK frame received in a space: each of our packets it names is released, the
-; largest acknowledged moves up, and when that largest is newly acknowledged and was ack-eliciting,
-; an RTT sample is taken (RFC 9002 5.1, 5.3).
+; space's largest acknowledged moves up to the frame's when that is larger, and when the frame's
+; Largest Acknowledged is newly acknowledged and was ack-eliciting, an RTT sample is taken (RFC 9002
+; 5.1, 5.3, A.7) - an ACK of an older number arriving after a newer one's included.
 ;   In: rbx the connection, esi the space, rdx the frame (v1 Largest Acknowledged, v2 ACK Delay, v3
 ;   the count, v4 First ACK Range, data/length the ranges - httpasm_quic_frame_read checked them).
 ;   Out: eax 0, or -HTTPASM_QUIC_PROTOCOL_VIOLATION for an acknowledgment of a packet number we
@@ -371,7 +372,6 @@ ha_quic_ack_in:
     js      .violation                      ; nothing sent in this space
     cmp     r14, rax
     ja      .violation                      ; above anything we sent
-    xor     ebp, ebp                        ; 1: the largest is newly acknowledged
     mov     rax, [r12 + ha_quic_space.largest_acked]
     test    rax, rax
     js      .newly
@@ -379,7 +379,6 @@ ha_quic_ack_in:
     jbe     .release
 .newly:
     mov     [r12 + ha_quic_space.largest_acked], r14
-    mov     ebp, 1
 .release:
     ; Each record whose number lies in a range of the frame is released; the largest's, when
     ; ack-eliciting and newly acknowledged, gives the sample. Records are in sending order (the
@@ -402,10 +401,14 @@ ha_quic_ack_in:
     mov     rdx, [r8 + ha_quic_record.pn]
     call    .acked                          ; CF set: in a range
     jnc     .next_record
+    ; The sample: this frame's Largest Acknowledged newly acknowledged (its record not released
+    ; before - QR_ACKED skipped it above) and ack-eliciting (RFC 9002 5.1, A.7's OnAckReceived) -
+    ; whether or not the space's largest moved: an ACK of an older number that comes after one of a
+    ; newer number samples that older packet (it was asked to wait for the reordering only). Until
+    ; M4 step 4a-2's mutation testing this also asked .largest_acked to move up (ebp), which skipped
+    ; such samples.
     cmp     rdx, r14
     jne     .released
-    test    ebp, ebp
-    jz      .released
     test    word [r8 + ha_quic_record.flags], QR_ACK_ELICITING
     jz      .released
     mov     rax, [rbx + ha_quic_conn.now]

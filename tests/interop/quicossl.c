@@ -1,0 +1,545 @@
+/*
+ * tests/interop/quicossl.c - interop (M4 step 4a-2): HttpAsm's QUIC connection (httpasm_quic_*: the handshake, both
+ * roles, Retry, Version Negotiation) against OpenSSL 3.5's own QUIC stack (OSSL_QUIC_client_method, and 3.5's server:
+ * SSL_new_listener over OSSL_QUIC_server_method) - a QUIC implementation written apart from ours - in one process, the
+ * datagrams carried by a BIO datagram pair.
+ *
+ * Each case pairs one of our connections with one OpenSSL QUIC object and moves datagrams between them as a network
+ * would: what OpenSSL writes into its end of the pair is read from ours and given to our connection (httpasm_quic_accept
+ * for a server's first datagram, else httpasm_quic_receive); what our connection sends (httpasm_quic_send's bursts, cut
+ * into their datagrams) is written into our end for OpenSSL to read. Both clocks are the process's: ours is
+ * CLOCK_MONOTONIC in microseconds, given to every call and to httpasm_quic_expire when the connection's deadline comes;
+ * OpenSSL keeps its own and runs its timers in SSL_handle_events. A case passes when both handshakes complete - ours
+ * reports CONNECTED with h3 and the version expected, OpenSSL's handshake answers 1 with h3 selected - and neither side
+ * closed; or, where a case expects our refusal, when ours closed with that error.
+ *
+ * Usage: quicossl          (prints one line a case: "case <name> ok" or "case <name> fail <why>"; exits 1 when any case
+ *                           failed, 2 when the setup failed)
+ * Built by tests/interop/run.sh (the peer "quicossl") against the Release libhttpasm.so and tests/interop/openssl/
+ * build.sh's static OpenSSL 3.5.9 (its codecs' libraries linked too), as quictls.c.
+ */
+#include <arpa/inet.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <openssl/bio.h>
+#include <openssl/err.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/quic.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
+#include <httpasm.h>
+
+/* The credentials: a P-256 key and its self-signed certificate, made here (OpenSSL's server's and ours). */
+static EVP_PKEY *server_key;
+static X509 *server_cert;
+static uint8_t server_der[2048];
+static size_t server_der_length;
+static httpasm_private_key our_server_key;
+
+/* The protocol both roles speak. */
+static const uint8_t h3[] = { 2, 'h', '3' };
+
+/* Address token and stateless reset keys for our server. */
+static httpasm_aes_gcm_key token_key __attribute__((aligned(16)));
+static uint8_t reset_key[32];
+
+static int failures;
+
+/* With QUICOSSL_TRACE set, every datagram each way and our calls' answers go to stderr (a failing case's story). */
+static int tracing;
+
+/* The addresses the pair's datagrams carry (OpenSSL's QUIC sends to a peer address and answers a datagram's source):
+ * ours, and OpenSSL's side's. Made in main. */
+static BIO_ADDR *our_address, *their_address;
+
+/* address: a loopback address and port (host order). Returns it, or NULL. */
+static BIO_ADDR *address(uint32_t host, uint16_t port)
+{
+    BIO_ADDR *a = BIO_ADDR_new();
+    struct in_addr in = { htonl(host) };
+    if (a != NULL && BIO_ADDR_rawmake(a, AF_INET, &in, sizeof in, htons(port)) != 1) {
+        BIO_ADDR_free(a);
+        return NULL;
+    }
+    return a;
+}
+
+/* pair: a BIO datagram pair whose ends carry source and destination addresses. Returns 1, or 0. */
+static int pair(BIO **theirs_end, BIO **ours_end)
+{
+    uint32_t caps = BIO_DGRAM_CAP_HANDLES_SRC_ADDR | BIO_DGRAM_CAP_HANDLES_DST_ADDR | BIO_DGRAM_CAP_PROVIDES_SRC_ADDR
+                    | BIO_DGRAM_CAP_PROVIDES_DST_ADDR;
+    return BIO_new_bio_dgram_pair(theirs_end, 0, ours_end, 0) == 1 && BIO_dgram_set_caps(*theirs_end, caps) == 1
+           && BIO_dgram_set_caps(*ours_end, caps) == 1 && BIO_dgram_set_local_addr_enable(*ours_end, 1) == 1;
+}
+
+/* send_ours: one of our datagrams into our end, from our address to OpenSSL's side's. Returns 1 when it went. */
+static int send_ours(BIO *ours_end, const uint8_t *octets, size_t n)
+{
+    BIO_MSG msg = { .data = (void *)octets, .data_len = n, .peer = their_address, .local = our_address };
+    size_t sent = 0;
+    return BIO_sendmmsg(ours_end, &msg, sizeof msg, 1, 0, &sent) == 1 && sent == 1;
+}
+
+/* now_us: the process's monotonic clock in microseconds (our connections' time). */
+static uint64_t now_us(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000u + (uint64_t)t.tv_nsec / 1000u;
+}
+
+/* report: one case's verdict line (why: NULL for ok). */
+static void report(const char *name, const char *why)
+{
+    if (why == NULL) {
+        printf("case %s ok\n", name);
+    } else {
+        printf("case %s fail %s\n", name, why);
+        failures++;
+    }
+    fflush(stdout);
+}
+
+/* select_h3: OpenSSL's server takes h3 when offered. */
+static int select_h3(SSL *s, const unsigned char **out, unsigned char *out_length, const unsigned char *in,
+                     unsigned int in_length, void *arg)
+{
+    (void)s;
+    (void)arg;
+    for (unsigned int at = 0; at < in_length; at += 1u + in[at]) {
+        if (in[at] == 2 && at + 3 <= in_length && memcmp(in + at + 1, "h3", 2) == 0) {
+            *out = in + at + 1;
+            *out_length = 2;
+            return SSL_TLSEXT_ERR_OK;
+        }
+    }
+    return SSL_TLSEXT_ERR_ALERT_FATAL;
+}
+
+/* make_credential: a P-256 key and its self-signed certificate (a day either side of now), the DER into der. */
+static int make_credential(EVP_PKEY **key, X509 **cert, uint8_t *der, size_t *der_length, const char *cn)
+{
+    *key = EVP_EC_gen("P-256");
+    *cert = X509_new();
+    if (*key == NULL || *cert == NULL)
+        return -1;
+    X509_set_version(*cert, 2);
+    ASN1_INTEGER_set(X509_get_serialNumber(*cert), 1);
+    X509_gmtime_adj(X509_getm_notBefore(*cert), -86400);
+    X509_gmtime_adj(X509_getm_notAfter(*cert), 86400);
+    X509_set_pubkey(*cert, *key);
+    X509_NAME *name = X509_get_subject_name(*cert);
+    X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, (const unsigned char *)cn, -1, -1, 0);
+    X509_set_issuer_name(*cert, name);
+    if (X509_sign(*cert, *key, EVP_sha256()) == 0)
+        return -1;
+    int n = i2d_X509(*cert, NULL);
+    if (n <= 0 || (size_t)n > sizeof server_der)
+        return -1;
+    uint8_t *p = der;
+    i2d_X509(*cert, &p);
+    *der_length = (size_t)n;
+    return 0;
+}
+
+/* load_ours: our copy of an OpenSSL key, its PKCS#8 PEM read by httpasm_private_key_load. */
+static int load_ours(httpasm_private_key *ours, EVP_PKEY *key)
+{
+    BIO *bio = BIO_new(BIO_s_mem());
+    if (bio == NULL || PEM_write_bio_PrivateKey(bio, key, NULL, NULL, 0, NULL, NULL) == 0)
+        return -1;
+    char *pem;
+    long length = BIO_get_mem_data(bio, &pem);
+    int r = httpasm_private_key_load(ours, (const uint8_t *)pem, (size_t)length);
+    BIO_free(bio);
+    return r > 0 ? 0 : -1;
+}
+
+/* ---- our side ---- */
+
+/* Our configurations (one of each role, made once). */
+static httpasm_tls13_server_config tls_server;
+static httpasm_tls13_client_config tls_client;
+static uint8_t certificate[4096];
+static httpasm_quic_config server_config, client_config, client_v2_config;
+
+/* The path our connections see (the addresses bind our server's tokens; the pair carries none). */
+static const httpasm_quic_path path = { .local = { .family = 2, .port = 443, .address = { 127, 0, 0, 1 } },
+                                        .remote = { .family = 2, .port = 4433, .address = { 127, 0, 0, 1 } } };
+
+/* params: our transport parameters - an idle timeout, flow control, three unidirectional streams. */
+static httpasm_quic_params params(void)
+{
+    httpasm_quic_params p;
+    memset(&p, 0, sizeof p);
+    p.max_idle_timeout = 30000;
+    p.initial_max_data = 1 << 20;
+    p.initial_max_stream_data_bidi_local = 1 << 18;
+    p.initial_max_stream_data_bidi_remote = 1 << 18;
+    p.initial_max_stream_data_uni = 1 << 18;
+    p.initial_max_streams_bidi = 100;
+    p.initial_max_streams_uni = 3;
+    p.present = (1ull << 0x01) | (1ull << 0x04) | (1ull << 0x05) | (1ull << 0x06) | (1ull << 0x07) | (1ull << 0x08) | (1ull << 0x09);
+    return p;
+}
+
+/* our_configs: our TLS and QUIC configurations, both roles (and a client offering version 2 first). Returns 0 or -1. */
+static int our_configs(void)
+{
+    const uint8_t *chain[1] = { server_der };
+    size_t lengths[1] = { server_der_length };
+    tls_server.key = &our_server_key;
+    tls_server.random = httpasm_tls_random;
+    tls_server.time = httpasm_tls_time;
+    tls_server.flags = HTTPASM_TLS_QUIC;
+    tls_server.alpn = h3;
+    tls_server.alpn_length = sizeof h3;
+    if (httpasm_tls13_server_config_init(&tls_server, chain, lengths, 1, certificate, sizeof certificate) != 0)
+        return -1;
+    tls_client.random = httpasm_tls_random;
+    tls_client.time = httpasm_tls_time;
+    tls_client.flags = HTTPASM_TLS_QUIC;
+    tls_client.alpn = h3;
+    tls_client.alpn_length = sizeof h3;
+    if (httpasm_tls13_client_config_init(&tls_client, NULL, NULL, 0, NULL, 0) != 0)
+        return -1;
+    uint8_t token_octets[16];
+    if (httpasm_tls_random(NULL, token_octets, 16) != 0 || httpasm_tls_random(NULL, reset_key, 32) != 0
+        || httpasm_aes_gcm_init(&token_key, token_octets, 16) != 0)
+        return -1;
+    server_config.flags = HTTPASM_QUIC_CF_SERVER;
+    server_config.tls_server = &tls_server;
+    server_config.params = params();
+    server_config.versions[0] = HTTPASM_QUIC_V1;
+    server_config.versions[1] = HTTPASM_QUIC_V2;
+    server_config.random = httpasm_tls_random;
+    server_config.reset_key = reset_key;
+    server_config.token_key = &token_key;
+    client_config.tls_client = &tls_client;
+    client_config.params = params();
+    client_config.versions[0] = HTTPASM_QUIC_V1;
+    client_config.random = httpasm_tls_random;
+    client_v2_config = client_config;
+    client_v2_config.versions[0] = HTTPASM_QUIC_V2;
+    client_v2_config.versions[1] = HTTPASM_QUIC_V1;
+    client_v2_config.version = HTTPASM_QUIC_V2;
+    return httpasm_quic_config_init(&server_config) != 0 || httpasm_quic_config_init(&client_config) != 0
+                   || httpasm_quic_config_init(&client_v2_config) != 0
+               ? -1
+               : 0;
+}
+
+/* One of our connections in a case: the connection, its memory, its role, and what its events said. */
+struct ours {
+    httpasm_quic_connection *c;
+    uint8_t *memory;
+    const httpasm_quic_config *config;
+    int server;
+    int started;                        /* a server's accept took a datagram */
+    int retry;                          /* a server's: answer the first Initial without a token with a Retry */
+    int connected, closed;
+    uint32_t version;                   /* CONNECTED's */
+    char protocol[8];
+    uint64_t error;                     /* CLOSED's */
+};
+
+/* our_events: one call's events into the case's record. */
+static void our_events(struct ours *o, const httpasm_quic_event *events, int64_t count)
+{
+    for (int64_t i = 0; i < count; i++) {
+        if (events[i].kind == HTTPASM_QUIC_EVENT_CONNECTED) {
+            o->connected = 1;
+            o->version = (uint32_t)events[i].a;
+            size_t n = events[i].length < sizeof o->protocol - 1 ? (size_t)events[i].length : sizeof o->protocol - 1;
+            memcpy(o->protocol, events[i].data, n);
+            o->protocol[n] = 0;
+        } else if (events[i].kind == HTTPASM_QUIC_EVENT_CLOSED) {
+            o->closed = 1;
+            o->error = events[i].a;
+        }
+    }
+}
+
+/* our_take: one datagram OpenSSL sent, given to our connection - a server's first to accept (or answered with a Retry
+ * when the case asks for one and it carries no token), the rest to receive. Returns 0, or -1 when accept refused it
+ * (the datagram dropped, as a server does). The Retry, if any, goes into rbio. */
+static int our_take(struct ours *o, uint8_t *datagram, size_t n, BIO *wbio)
+{
+    uint64_t now = now_us();
+    httpasm_quic_event events[HTTPASM_QUIC_EVENTS_MIN];
+    if (o->server && !o->started) {
+        httpasm_quic_header_view view;
+        if (o->retry && httpasm_quic_header(datagram, n, 8, &view) == 0 && view.type == HTTPASM_QUIC_PACKET_INITIAL
+            && view.token_length == 0) {
+            uint8_t retry[512];
+            int64_t r = httpasm_quic_send_retry(o->config, &view, &path, now, retry, sizeof retry);
+            if (r > 0)
+                send_ours(wbio, retry, (size_t)r);
+            return 0;
+        }
+        int answer = httpasm_quic_accept(o->c, o->config, o->memory, o->config->memory, datagram, n, &path, now);
+        if (tracing)
+            fprintf(stderr, "  ours: accept of %zu octets (first %02x) answered %d\n", n, datagram[0], answer);
+        if (answer == -1)
+            return -1;
+        o->started = 1;
+        if (answer == -2)
+            o->closed = 1;
+        return 0;
+    }
+    int64_t count = httpasm_quic_receive(o->c, datagram, n, &path, 0, now, events, HTTPASM_QUIC_EVENTS_MIN);
+    if (tracing)
+        fprintf(stderr, "  ours: receive of %zu octets (first %02x) answered %lld, state %d\n", n, datagram[0], (long long)count,
+                httpasm_quic_state(o->c));
+    our_events(o, events, count);
+    return 0;
+}
+
+/* our_send: what our connection owes now (its timers run first when due), each burst cut into its datagrams and
+ * written into wbio. */
+static void our_send(struct ours *o, BIO *wbio)
+{
+    if (o->server && !o->started)
+        return;
+    uint64_t now = now_us();
+    if (httpasm_quic_deadline(o->c) <= now) {
+        httpasm_quic_event events[HTTPASM_QUIC_EVENTS_MIN];
+        int64_t count = httpasm_quic_expire(o->c, now, events, HTTPASM_QUIC_EVENTS_MIN);
+        our_events(o, events, count);
+    }
+    static uint8_t out[1 << 16];
+    for (int round = 0; round < 64; round++) {
+        httpasm_quic_burst burst;
+        int64_t sent = httpasm_quic_send(o->c, out, sizeof out, now, &burst);
+        if (sent <= 0)
+            break;
+        for (uint64_t at = 0; at < burst.length; at += burst.size) {
+            uint64_t size = burst.length - at < burst.size ? burst.length - at : burst.size;
+            int written = send_ours(wbio, out + at, (size_t)size);
+            if (tracing)
+                fprintf(stderr, "  ours: sent %llu octets (first %02x), written %d\n", (unsigned long long)size, out[at], written);
+        }
+    }
+}
+
+/* our_start: one of our connections: a server waiting for its first datagram, or a client with its first flight
+ * queued. Returns 0, or -1. */
+static int our_start(struct ours *o, const httpasm_quic_config *config, int server)
+{
+    memset(o, 0, sizeof *o);
+    o->config = config;
+    o->server = server;
+    o->c = aligned_alloc(64, (sizeof *o->c + 63) / 64 * 64);
+    o->memory = malloc(config->memory);
+    if (o->c == NULL || o->memory == NULL)
+        return -1;
+    if (server)
+        return 0;
+    httpasm_tls13_client_options options = { .server_name = "localhost", .server_name_length = 9 };
+    if (httpasm_quic_connect(o->c, config, o->memory, config->memory, &path, &options, now_us()) != 0)
+        return -1;
+    o->started = 1;
+    return 0;
+}
+
+/* our_finish: the connection wiped and freed. */
+static void our_finish(struct ours *o)
+{
+    if (o->started)
+        httpasm_quic_wipe(o->c);
+    free(o->c);
+    free(o->memory);
+}
+
+/* ---- the cases ---- */
+
+/* pump: every datagram waiting in rbio (OpenSSL's, read from our end of the pair) given to our connection, then what
+ * ours owes written into it. Returns how many datagrams moved either way. */
+static int pump(struct ours *o, BIO *ours_end)
+{
+    static uint8_t datagram[65536];
+    int moved = 0;
+    for (;;) {
+        int n = BIO_read(ours_end, datagram, sizeof datagram);
+        if (n <= 0)
+            break;
+        our_take(o, datagram, (size_t)n, ours_end);
+        moved++;
+    }
+    size_t before = BIO_ctrl_pending(ours_end);
+    (void)before;
+    our_send(o, ours_end);
+    return moved;
+}
+
+/* check: the case's verdict from both sides. Returns NULL (passed) or why not. */
+static const char *check(const struct ours *o, int theirs_done, SSL *s, uint32_t version)
+{
+    static char why[256];
+    const unsigned char *alpn = NULL;
+    unsigned int alpn_length = 0;
+    if (s != NULL)
+        SSL_get0_alpn_selected(s, &alpn, &alpn_length);
+    if (o->closed) {
+        snprintf(why, sizeof why, "ours closed with 0x%llx", (unsigned long long)o->error);
+    } else if (!o->connected) {
+        snprintf(why, sizeof why, "ours never connected (state %d)", httpasm_quic_state(o->c));
+    } else if (strcmp(o->protocol, "h3") != 0) {
+        snprintf(why, sizeof why, "ours spoke %s", o->protocol);
+    } else if (o->version != version) {
+        snprintf(why, sizeof why, "ours in version 0x%x, expected 0x%x", o->version, version);
+    } else if (!theirs_done) {
+        unsigned long e = ERR_peek_last_error();
+        snprintf(why, sizeof why, "OpenSSL's handshake did not complete (%s)", e != 0 ? ERR_reason_error_string(e) : "no error queued");
+    } else if (alpn_length != 2 || memcmp(alpn, "h3", 2) != 0) {
+        snprintf(why, sizeof why, "OpenSSL's protocol is not h3");
+    } else {
+        return NULL;
+    }
+    return why;
+}
+
+/* their_client: OpenSSL's QUIC client to our server (answering its first Initial with a Retry when asked). */
+static void their_client(const char *name, int retry)
+{
+    struct ours o;
+    BIO *theirs_end = NULL, *ours_end = NULL;
+    SSL_CTX *ctx = SSL_CTX_new(OSSL_QUIC_client_method());
+    if (ctx == NULL || our_start(&o, &server_config, 1) != 0 || !pair(&theirs_end, &ours_end)) {
+        report(name, "the setup");
+        return;
+    }
+    o.retry = retry;
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
+    SSL *s = SSL_new(ctx);
+    SSL_set_bio(s, theirs_end, theirs_end);
+    SSL_set_blocking_mode(s, 0);
+    SSL_set1_initial_peer_addr(s, our_address);
+    SSL_set_alpn_protos(s, h3, sizeof h3);
+    SSL_set_tlsext_host_name(s, "localhost");
+    int done = 0;
+    for (int round = 0; round < 2000 && !(done && o.connected) && !o.closed; round++) {
+        if (!done) {
+            int r = SSL_connect(s);
+            if (r == 1) {
+                done = 1;
+            } else if (SSL_get_error(s, r) != SSL_ERROR_WANT_READ && SSL_get_error(s, r) != SSL_ERROR_WANT_WRITE) {
+                if (tracing) {
+                    fprintf(stderr, "  theirs: SSL_connect %d, error %d\n", r, SSL_get_error(s, r));
+                    ERR_print_errors_fp(stderr);
+                }
+                break;
+            }
+        } else {
+            SSL_handle_events(s);
+        }
+        if (pump(&o, ours_end) == 0) {
+            struct timespec pause = { 0, 200000 };  /* (0.2 ms: OpenSSL's timers run on its own clock) */
+            nanosleep(&pause, NULL);
+        }
+    }
+    report(name, check(&o, done, s, HTTPASM_QUIC_V1));
+    SSL_free(s);
+    BIO_free(ours_end);
+    SSL_CTX_free(ctx);
+    our_finish(&o);
+}
+
+/* their_server: our client (of the configuration given) to OpenSSL's QUIC server, a listener over the pair: the
+ * handshake completes in the version given, or (refusal non-zero) our client closes with that error. */
+static void their_server(const char *name, const httpasm_quic_config *config, uint32_t version, uint64_t refusal)
+{
+    struct ours o;
+    BIO *theirs_end = NULL, *ours_end = NULL;
+    SSL_CTX *ctx = SSL_CTX_new(OSSL_QUIC_server_method());
+    if (ctx == NULL || SSL_CTX_use_certificate(ctx, server_cert) != 1 || SSL_CTX_use_PrivateKey(ctx, server_key) != 1
+        || our_start(&o, config, 0) != 0 || !pair(&theirs_end, &ours_end)) {
+        report(name, "the setup");
+        return;
+    }
+    SSL_CTX_set_alpn_select_cb(ctx, select_h3, NULL);
+    SSL *listener = SSL_new_listener(ctx, 0);
+    if (listener == NULL) {
+        report(name, "OpenSSL's listener");
+        return;
+    }
+    SSL_set_bio(listener, theirs_end, theirs_end);
+    SSL_set_blocking_mode(listener, 0);
+    if (SSL_listen(listener) != 1) {
+        report(name, "OpenSSL's listen");
+        return;
+    }
+    SSL *s = NULL;
+    int done = 0;
+    for (int round = 0; round < 2000 && !(done && o.connected) && !o.closed; round++) {
+        SSL_handle_events(listener);   /* (its timers, and the datagrams our end wrote) */
+        if (s == NULL)
+            s = SSL_accept_connection(listener, SSL_ACCEPT_CONNECTION_NO_BLOCK);
+        if (s != NULL && !done) {
+            int r = SSL_do_handshake(s);
+            if (r == 1) {
+                done = 1;
+            } else if (tracing && SSL_get_error(s, r) != SSL_ERROR_WANT_READ && SSL_get_error(s, r) != SSL_ERROR_WANT_WRITE) {
+                fprintf(stderr, "  theirs: SSL_do_handshake %d, error %d\n", r, SSL_get_error(s, r));
+                ERR_print_errors_fp(stderr);
+            }
+        } else if (s != NULL) {
+            SSL_handle_events(s);
+        }
+        if (pump(&o, ours_end) == 0) {
+            struct timespec pause = { 0, 200000 };
+            nanosleep(&pause, NULL);
+        }
+    }
+    if (tracing) {
+        fprintf(stderr, "  theirs: a connection %s, handshake %s\n", s != NULL ? "accepted" : "never accepted", done ? "done" : "not done");
+        ERR_print_errors_fp(stderr);
+    }
+    static char why[160];
+    if (refusal == 0) {
+        report(name, check(&o, done, s, version));
+    } else if (o.closed && o.error == refusal && !o.connected) {
+        report(name, NULL);
+    } else {
+        snprintf(why, sizeof why, "ours %s (0x%llx), expected a close with 0x%llx", o.closed ? "closed" : "did not close",
+                 (unsigned long long)o.error, (unsigned long long)refusal);
+        report(name, why);
+    }
+    SSL_free(s);
+    SSL_free(listener);
+    BIO_free(ours_end);
+    SSL_CTX_free(ctx);
+    our_finish(&o);
+}
+
+int main(void)
+{
+    tracing = getenv("QUICOSSL_TRACE") != NULL;
+    our_address = address(0x7f000001u, 443);
+    their_address = address(0x7f000002u, 4433);
+    if (our_address == NULL || their_address == NULL) {
+        fprintf(stderr, "quicossl: the addresses\n");
+        return 2;
+    }
+    if (make_credential(&server_key, &server_cert, server_der, &server_der_length, "localhost") != 0
+        || load_ours(&our_server_key, server_key) != 0 || our_configs() != 0) {
+        fprintf(stderr, "quicossl: the credentials or our configurations\n");
+        return 2;
+    }
+    their_client("quicossl: OpenSSL 3.5.9's QUIC client to our server", 0);
+    their_client("quicossl: OpenSSL 3.5.9's QUIC client to our server, which answers with a Retry", 1);
+    their_server("quicossl: our client to OpenSSL 3.5.9's QUIC server (which validates the address with a Retry)", &client_config,
+                 HTTPASM_QUIC_V1, 0);
+    /* OpenSSL 3.5.9 sends no version_information (its parameters stop at 0x10), and RFC 9368 4-7#2 forbids a client
+     * that acted on a Version Negotiation to complete without it: ours follows the Version Negotiation to version 1,
+     * then OpenSSL's Retry, then refuses the server's parameters */
+    their_server("quicossl: our client offering version 2 first to OpenSSL 3.5.9's QUIC server follows its Version "
+                 "Negotiation, then refuses its parameters without version_information (RFC 9368 4-7#2)",
+                 &client_v2_config, HTTPASM_QUIC_V1, HTTPASM_QUIC_VERSION_NEGOTIATION_ERROR);
+    return failures != 0 ? 1 : 0;
+}

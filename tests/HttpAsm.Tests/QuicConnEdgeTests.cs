@@ -211,8 +211,8 @@ public sealed unsafe class QuicConnEdgeTests
     /// <summary>
     /// What a configuration's TLS side must be (httpasm_quic_config_init): a client's without HTTPASM_TLS_QUIC, a server
     /// that carries a client's TLS configuration too, a server without its own, a client that carries a server's, a
-    /// server's TLS without HTTPASM_TLS_QUIC, a client whose first version the library does not speak, a CRYPTO room past
-    /// 2^24 - each refused; parameters given (max_udp_payload_size,
+    /// server's TLS without HTTPASM_TLS_QUIC, a client whose first version the library does not speak, a list naming a
+    /// version it does not speak after one it does, a CRYPTO room past 2^24 - each refused; parameters given (max_udp_payload_size,
     /// ack_delay_exponent, max_ack_delay, active_connection_id_limit present) are kept as given.
     /// </summary>
     /// <param name="what">The fault, or "given" for parameters that are kept.</param>
@@ -223,6 +223,7 @@ public sealed unsafe class QuicConnEdgeTests
     [InlineData("client with server tls")]
     [InlineData("server tls without quic")]
     [InlineData("client version 3")]
+    [InlineData("unknown version listed")]
     [InlineData("room past 2^24")]
     [InlineData("given")]
     public void JudgesAConfigurationsTlsSideAndKeepsGivenParameters(string what)
@@ -260,6 +261,10 @@ public sealed unsafe class QuicConnEdgeTests
                 case "client version 3":
                     c->Versions[0] = QuicApi.V1;
                     c->Version = 3;
+                    break;
+                case "unknown version listed":
+                    c->Versions[0] = QuicApi.V1;
+                    c->Versions[1] = 3;
                     break;
                 case "room past 2^24":
                     c->CryptoRoom = (1u << 24) + 1;
@@ -431,6 +436,9 @@ public sealed unsafe class QuicConnEdgeTests
         BinaryPrimitives.WriteUInt16BigEndian(past.AsSpan(session.Length - 10), 2000);
         byte[] huge = (byte[])session.Clone();
         BinaryPrimitives.WriteUInt16BigEndian(huge.AsSpan(session.Length - 10), 0xFFFF);
+        // as long as its trailer says: 65,535 octets of parameters past the room the connection keeps for them
+        // (HTTPASM_TLS_QUIC_PARAMS_MAX), which must be dropped by their count, never copied
+        byte[] vast = [.. new byte[70_000], 0xFF, 0xFF, .. session[^8..]];
         byte[] v2 = (byte[])session.Clone();
         BinaryPrimitives.WriteUInt32BigEndian(v2.AsSpan(session.Length - 8), QuicApi.V2);
         byte[] magic = (byte[])session.Clone();
@@ -442,7 +450,7 @@ public sealed unsafe class QuicConnEdgeTests
             Assert.Equal(-1, refused.StartAnswer);
         }
 
-        foreach (byte[] broken in new[] { longer, past, huge, v2 })
+        foreach (byte[] broken in new[] { longer, past, huge, vast, v2 })
         {
             using var link = new QuicLink(client, server, now: later, session: broken);
             link.Run();
@@ -584,7 +592,7 @@ public sealed unsafe class QuicConnEdgeTests
     /// Every rule a server judges a client's token by (ha_quic_token_in; RFC 9000 8.1.2-8.1.4), each met by a token sealed
     /// under the server's own key or another's: a NEW_TOKEN token that holds validates the address (the server's first
     /// flight, past three times the client's datagrams, goes out whole); one from another version, from the server's
-    /// future, past its lifetime (a day, at a clock past a day), of an unknown kind (bound to the address alone, or with
+    /// future (under any lifetime: its age would wrap), past its lifetime (a day, at a clock past a day), of an unknown kind (bound to the address alone, or with
     /// its port as a Retry's), too short, not ours (it does not open), or longer than any of ours leaves the client
     /// unvalidated (8.1.3-10#2: no more than three times); a Retry token that does not hold - another
     /// version, the future, past the Retry lifetime, its IDs longer than 20, its fields not exactly there, its Retry ID
@@ -597,6 +605,7 @@ public sealed unsafe class QuicConnEdgeTests
     [InlineData("new token, short life set", "validated")]
     [InlineData("new token, other version", "unvalidated")]
     [InlineData("new token, future", "unvalidated")]
+    [InlineData("new token, future, any life", "unvalidated")]
     [InlineData("new token, too old", "unvalidated")]
     [InlineData("kind 3", "unvalidated")]
     [InlineData("kind 3 with port", "unvalidated")]
@@ -628,6 +637,11 @@ public sealed unsafe class QuicConnEdgeTests
                     c->TokenLifetime = 60_000_000;
                     c->RetryLifetime = 5_000_000;
                 }
+
+                if (what.Contains("any life", StringComparison.Ordinal))
+                {
+                    c->TokenLifetime = ulong.MaxValue;              // (a future token is refused for its time alone)
+                }
             });
         // the client's IDs scripted (setup's grease draw, then its own ID, then the server's first): a Retry token names
         // the Destination ID the Initial carries
@@ -641,7 +655,7 @@ public sealed unsafe class QuicConnEdgeTests
         {
             "new token" or "new token, short life set" => Seal(server, Content(2, QuicApi.V1, now - 30_000_000), false),
             "new token, other version" => Seal(server, Content(2, QuicApi.V2, now - 1000), false),
-            "new token, future" => Seal(server, Content(2, QuicApi.V1, now + 60_000_000), false),
+            "new token, future" or "new token, future, any life" => Seal(server, Content(2, QuicApi.V1, now + 60_000_000), false),
             "new token, too old" => Seal(server, Content(2, QuicApi.V1, now - 86_400_000_001UL - 100_000), false),
             "kind 3" => Seal(server, Content(3, QuicApi.V1, now - 1000), false),
             "kind 3 with port" => Seal(server, Content(3, QuicApi.V1, now - 1000), true),

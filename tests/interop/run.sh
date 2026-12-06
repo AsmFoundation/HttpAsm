@@ -65,8 +65,14 @@
 # case checking that every level's secrets, the transport parameters, the protocol and the suite
 # agree (the program's header). TLS 1.3 alone: it has no TLS 1.2 cases.
 #
+# And (M4 step 4a-2) the QUIC connection - the peer "quicossl": tests/interop/quicossl.c, built the
+# same way, pairs our QUIC connections (httpasm_quic_*) with OpenSSL 3.5's own QUIC stack (its
+# client, and 3.5's server: a listener) over a BIO datagram pair, both roles - handshakes, a Retry
+# from each side, and our client following OpenSSL's Version Negotiation and then refusing its
+# parameters, which carry no version_information (RFC 9368 4-7#2). TLS 1.3 alone, as quictls.
+#
 # Usage: tests/interop/run.sh [Release|Debug] [PEER...]   (PEER: curl openssl gnutls bssl rustls
-#   browsers nginx h2o quictls, default all; and schannel, only when named). HTTPASM_INTEROP_TLS (M3 step
+#   browsers nginx h2o quictls quicossl, default all; and schannel, only when named). HTTPASM_INTEROP_TLS (M3 step
 #   10c) names the versions whose cases run: "1.3 1.2" (default), "1.3" (each peer's peer_*
 #   function) or "1.2" (its tls12_*). HTTPASM_DOTNET_EXE: the schannel cases' dotnet.exe (default
 #   /mnt/c/Program Files/dotnet/dotnet.exe). Output: ~/.cache/httpasm/interop/ (the programs, the
@@ -86,7 +92,7 @@ if [ "${1:-}" = "Release" ] || [ "${1:-}" = "Debug" ]; then
   shift
 fi
 peers=("$@")
-[ "${#peers[@]}" -eq 0 ] && peers=(curl openssl gnutls bssl rustls browsers nginx h2o quictls)
+[ "${#peers[@]}" -eq 0 ] && peers=(curl openssl gnutls bssl rustls browsers nginx h2o quictls quicossl)
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cache="${HTTPASM_CACHE:-$HOME/.cache/httpasm}"
 work="$cache/interop"
@@ -1645,9 +1651,54 @@ peer_quictls() {
 # tls12_quictls: nothing - QUIC is TLS 1.3's alone (RFC 9001 4.2).
 tls12_quictls() { :; }
 
+# ===== (M4 step 4a-2) OpenSSL 3.5's QUIC stack against our QUIC connection
+# peer_quicossl: tests/interop/quicossl.c built as quictls.c is (the Release library, the static
+# OpenSSL 3.5.9 and its codecs' libraries), then run; each "case NAME ok" or "case NAME fail WHY"
+# line it prints is a case's verdict. Skipped when OpenSSL 3.5.9 is not built.
+peer_quicossl() {
+  local prefix="$cache/openssl-3.5.9/prefix" deps="$cache/openssl-3.5.9/deps/lib" ossl_lib log status line rest seen=0
+  ossl_lib="$prefix/lib64"
+  [ -f "$ossl_lib/libssl.a" ] || ossl_lib="$prefix/lib"
+  if [ ! -f "$ossl_lib/libssl.a" ]; then
+    skip "quicossl" "OpenSSL 3.5.9 is not built (tests/interop/openssl/build.sh)"
+    return
+  fi
+  log="$(logname quicossl-build)"
+  if ! cc -O2 -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I "$here/src/HttpAsm/include" -I "$prefix/include" \
+      "$here/tests/interop/quicossl.c" -L "$lib" -l:libhttpasm.so -Wl,-rpath,"$lib" \
+      "$ossl_lib/libssl.a" "$ossl_lib/libcrypto.a" -L "$deps" -lz -lbrotlienc -lbrotlidec -lbrotlicommon -lzstd \
+      -lpthread -ldl -lm -o "$work/quicossl" > "$log" 2>&1; then
+    result "quicossl: the program builds" 1 "$(head -c 300 "$log" | tr '\n' ' ')"
+    return
+  fi
+  log="$(logname quicossl)"
+  "$work/quicossl" > "$log" 2>&1
+  status=$?
+  while IFS= read -r line; do
+    case "$line" in
+      "case "*) ;;
+      *) continue ;;
+    esac
+    seen=$((seen + 1))
+    rest="${line#case }"
+    if [ "${rest% ok}" != "$rest" ]; then
+      result "${rest% ok}" 0
+    else
+      result "${rest%% fail *}" 1 "${rest#* fail }"
+    fi
+  done < "$log"
+  # (no case line at all, or a setup failure after some: the program's own verdict)
+  if [ "$seen" -eq 0 ] || [ "$status" -gt 1 ]; then
+    result "quicossl: the program ran its cases" 1 "exit $status: $(head -c 300 "$log" | tr '\n' ' ')"
+  fi
+}
+
+# tls12_quicossl: nothing - QUIC is TLS 1.3's alone (RFC 9001 4.2).
+tls12_quicossl() { :; }
+
 for p in "${peers[@]}"; do
   case "$p" in
-    curl|openssl|gnutls|bssl|rustls|browsers|nginx|h2o|quictls|schannel) ;;
+    curl|openssl|gnutls|bssl|rustls|browsers|nginx|h2o|quictls|quicossl|schannel) ;;
     *) echo "run.sh: unknown peer $p" >&2; exit 2 ;;
   esac
   # (10c) each peer's TLS 1.3 cases, then its TLS 1.2 cases, as HTTPASM_INTEROP_TLS names them -
