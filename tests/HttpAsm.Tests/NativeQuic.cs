@@ -487,6 +487,63 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_quic_set_token")]
     internal static partial int QuicSetToken(byte* connection, byte* token, nuint length);
 
+    /// <summary>int64_t httpasm_quic_stream_open(c, unidirectional) (4b): a stream of ours.</summary>
+    /// <param name="connection">The connection.</param>
+    /// <param name="unidirectional">Non-zero: unidirectional.</param>
+    /// <returns>Its ID, or -1 (the peer's limit, no slot, closing).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_quic_stream_open")]
+    internal static partial long QuicStreamOpen(byte* connection, int unidirectional);
+
+    /// <summary>int httpasm_quic_stream_write(c, stream, data, length, fin) (4b): data referenced until ACKED.</summary>
+    /// <param name="connection">The connection.</param>
+    /// <param name="stream">The stream.</param>
+    /// <param name="data">The octets (kept by pointer until acknowledged).</param>
+    /// <param name="length">Their count.</param>
+    /// <param name="fin">Non-zero: the stream's FIN after them.</param>
+    /// <returns>0, or -1.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_quic_stream_write")]
+    internal static partial int QuicStreamWrite(byte* connection, ulong stream, byte* data, nuint length, int fin);
+
+    /// <summary>int httpasm_quic_stream_consumed(c, stream, octets) (4b): opens flow control.</summary>
+    /// <param name="connection">The connection.</param>
+    /// <param name="stream">The stream.</param>
+    /// <param name="octets">The octets consumed now.</param>
+    /// <returns>0, or -1.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_quic_stream_consumed")]
+    internal static partial int QuicStreamConsumed(byte* connection, ulong stream, ulong octets);
+
+    /// <summary>int httpasm_quic_stream_reset(c, stream, error) (4b): RESET_STREAM.</summary>
+    /// <param name="connection">The connection.</param>
+    /// <param name="stream">The stream.</param>
+    /// <param name="error">The application error.</param>
+    /// <returns>0, or -1.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_quic_stream_reset")]
+    internal static partial int QuicStreamReset(byte* connection, ulong stream, ulong error);
+
+    /// <summary>int httpasm_quic_stream_stop(c, stream, error) (4b): STOP_SENDING.</summary>
+    /// <param name="connection">The connection.</param>
+    /// <param name="stream">The stream.</param>
+    /// <param name="error">The application error.</param>
+    /// <returns>0, or -1.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_quic_stream_stop")]
+    internal static partial int QuicStreamStop(byte* connection, ulong stream, ulong error);
+
+    /// <summary>int httpasm_quic_stream_priority(c, stream, urgency) (4b).</summary>
+    /// <param name="connection">The connection.</param>
+    /// <param name="stream">The stream, or HTTPASM_QUIC_DATAGRAMS.</param>
+    /// <param name="urgency">0-7.</param>
+    /// <returns>0, or -1.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_quic_stream_priority")]
+    internal static partial int QuicStreamPriority(byte* connection, ulong stream, uint urgency);
+
+    /// <summary>int64_t httpasm_quic_datagram_send(c, data, length) (4b): copied into the queue.</summary>
+    /// <param name="connection">The connection.</param>
+    /// <param name="data">The payload.</param>
+    /// <param name="length">Its octets.</param>
+    /// <returns>Its number, or -1.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_quic_datagram_send")]
+    internal static partial long QuicDatagramSend(byte* connection, byte* data, nuint length);
+
     /// <summary>void httpasm_quic_wipe(c): its secrets wiped, the connection left closed.</summary>
     /// <param name="connection">The connection.</param>
     [LibraryImport(Library, EntryPoint = "httpasm_quic_wipe")]
@@ -522,7 +579,7 @@ internal struct QuicPath
     public QuicAddress Remote;
 }
 
-/// <summary>httpasm_quic_config (httpasm.h, M4 step 4a-2), 384 octets: what a role's connections share, kept by pointer
+/// <summary>httpasm_quic_config (httpasm.h, M4 step 4a-2; 4b's stream fields), 400 octets: what a role's connections share, kept by pointer
 /// while they live.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal unsafe struct QuicConfig
@@ -572,6 +629,18 @@ internal unsafe struct QuicConfig
 
     /// <summary>Out-of-order CRYPTO octets kept per level (0: 4,096).</summary>
     public uint CryptoRoom;
+
+    /// <summary>(4b) Our own streams open at once (0: 16).</summary>
+    public uint Streams;
+
+    /// <summary>(4b) The writes a stream keeps until acknowledged (0: 8; 4,096 at most).</summary>
+    public uint Segments;
+
+    /// <summary>(4b) The reassembly pool's octets, in blocks of 1,024 (0: 32,768; 64 MiB at most).</summary>
+    public uint Reassembly;
+
+    /// <summary>(4b) The DATAGRAM queue's octets (0: 4,096 when the parameters take DATAGRAM frames, else none).</summary>
+    public uint DatagramRoom;
 
     /// <summary>Unused.</summary>
     public uint Reserved1;

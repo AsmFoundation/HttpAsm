@@ -6686,14 +6686,31 @@ int64_t httpasm_quic_stateless_reset(const uint8_t token[16], size_t received,
  * the caller's: a connection's memory is sized by its configuration (config->memory) and never
  * grows; times are microseconds on one monotonic clock. Versions 1 and 2 (RFC 9369) with
  * compatible negotiation between them (RFC 9368), Retry, Version Negotiation, stateless resets,
- * the greased QUIC bit (RFC 9287). 4a-2 carries the handshake: streams, paths, the idle timeout
- * and key updates come with 4b-4d, retransmission with step 5.
+ * the greased QUIC bit (RFC 9287); (4b) streams with flow control and priorities (RFC 9000 2-4),
+ * DATAGRAM frames (RFC 9221). Paths, the idle timeout and key updates come with 4c-4d,
+ * retransmission with step 5: until then a lost packet's frames are never sent again.
+ *
+ * Streams (4b): what a stream writes stays in the caller's buffers - referenced, never copied -
+ * until an ACKED event says the peer has it; what comes is handed over inside the datagram as
+ * STREAM events, in order, a frame's new octets at a time (out-of-order data waits in the
+ * reassembly pool, config.reassembly; when that is full the packet is dropped, unacknowledged, for
+ * the peer to send again: RFC 9000 2.2, 13.1). Flow control opens as the caller reports octets
+ * consumed (httpasm_quic_stream_consumed), not as they arrive: a slow reader holds back its own
+ * stream. Footgun: a stream the caller never consumes to its end, or never finishes writing (FIN
+ * or a reset), keeps its slot - and a slot of the peer's streams is a stream the peer may not open.
  * ------------------------------------------------------------------------------------------ */
 #define HTTPASM_QUIC_CF_SERVER       0x0001  /* config.flags: the server's role */
 #define HTTPASM_QUIC_CF_GREASE_BIT   0x0002  /* advertise grease_quic_bit (RFC 9287); grease our
                                               * QUIC bit once the peer advertised it too */
 #define HTTPASM_QUIC_VERSIONS_MAX    4
 #define HTTPASM_QUIC_TOKEN_MAX       1024    /* a token a client keeps, octets at most */
+#define HTTPASM_QUIC_SLOTS_MAX       65536   /* stream slots a connection holds at most: the peer's
+                                              * (params.initial_max_streams_bidi + _uni) and ours
+                                              * (config.streams) together */
+#define HTTPASM_QUIC_POOL_BLOCK      256     /* config.reassembly's unit: held stream data is kept
+                                              * in blocks of this many octets */
+#define HTTPASM_QUIC_DATAGRAMS       UINT64_MAX  /* httpasm_quic_stream_priority's "stream" for the
+                                              * DATAGRAM frames (RFC 9221 5.1) */
 
 /* An address (24 octets): family 2 (AF_INET) or 10 (AF_INET6), port in host order, the octets
  * in network order (IPv4's in the first four). Address tokens are bound to the remote one. */
@@ -6730,6 +6747,18 @@ typedef struct httpasm_quic_config {
     uint64_t token_lifetime;            /* a NEW_TOKEN token's life, us (0: a day) */
     uint64_t retry_lifetime;            /* a Retry token's life, us (0: 10 seconds) */
     uint32_t crypto_room;               /* out-of-order CRYPTO octets kept per level (0: 4,096) */
+    uint32_t streams;                   /* (4b) our own streams open at once (0: 16). The peer's are
+                                           what params lets it open: initial_max_streams_bidi and
+                                           _uni slots, each raised again (MAX_STREAMS) only as one
+                                           of its streams ends */
+    uint32_t segments;                  /* (4b) writes a stream keeps until acknowledged (0: 8): a
+                                           write past them is refused until ACKED frees one */
+    uint32_t reassembly;                /* (4b) octets of stream data held - out of order, or past a
+                                           full event array - in blocks of HTTPASM_QUIC_POOL_BLOCK
+                                           (0: 32,768; rounded up to a block) */
+    uint32_t datagram_room;             /* (4b) octets of DATAGRAM payloads queued to send, each
+                                           with 2 more (0: 4,096 when params.max_datagram_frame_size
+                                           is set, else none: httpasm_quic_datagram_send refuses) */
     uint32_t reserved1;
     uint64_t memory;                    /* out: a connection's memory, octets */
 } httpasm_quic_config;
@@ -6744,15 +6773,47 @@ typedef struct httpasm_quic_config {
                                           * connection to this server */
 #define HTTPASM_QUIC_EVENT_SESSION   4   /* a client's: tickets came (a of them): each one's
                                           * httpasm_quic_session_save */
-#define HTTPASM_QUIC_EVENTS_MIN      4   /* the most events one call gives: each kind once, a
-                                          * later SESSION or NEW_TOKEN replacing the call's earlier
-                                          * one; a smaller array loses the last ones */
-#define HTTPASM_QUIC_EF_RESUMED      0x0001
-#define HTTPASM_QUIC_EF_EARLY        0x0002
-#define HTTPASM_QUIC_EF_APPLICATION  0x0001
+#define HTTPASM_QUIC_EVENT_STREAM    5   /* (4b) stream data, in order: a the stream, b the offset
+                                          * of data/length, flags _EF_FIN (it ends the stream; the
+                                          * length may be 0), _EF_OPENED (the first event of a
+                                          * stream the peer opened), _EF_EARLY (it came in 0-RTT) */
+#define HTTPASM_QUIC_EVENT_STREAM_RESET 6 /* (4b) the peer reset its side of stream a (RESET_STREAM):
+                                          * b its error, length the final size; flags _EF_OPENED.
+                                          * Nothing more comes on it; data held for it is dropped */
+#define HTTPASM_QUIC_EVENT_STOP_SENDING 7 /* (4b) the peer asked stream a to stop (STOP_SENDING, b its
+                                          * error): its side is reset with that code already (RFC
+                                          * 9000 3.5) and the stream's buffers are the caller's
+                                          * again; flags _EF_OPENED */
+#define HTTPASM_QUIC_EVENT_ACKED     8   /* (4b) stream a's first b octets are acknowledged: the
+                                          * buffers written below that are the caller's again;
+                                          * flags _EF_FIN when the FIN is acknowledged too (the
+                                          * stream's side done) */
+#define HTTPASM_QUIC_EVENT_STREAMS   9   /* (4b) the peer raised MAX_STREAMS: a bidirectional and b
+                                          * unidirectional streams may be opened now */
+#define HTTPASM_QUIC_EVENT_DATAGRAM  10  /* (4b) a DATAGRAM frame's payload (RFC 9221), data/length;
+                                          * flags _EF_EARLY. One that finds no room in the array is
+                                          * dropped (RFC 9221 5.3) */
+#define HTTPASM_QUIC_EVENTS_RESERVE  4   /* the slots at the array's end kept for CONNECTED, CLOSED,
+                                          * NEW_TOKEN and SESSION, given once a call each (a later
+                                          * SESSION or NEW_TOKEN replacing the call's earlier one) */
+#define HTTPASM_QUIC_EVENTS_MIN      8   /* the smallest array that delivers stream data: the
+                                          * reserve and four more. Stream and datagram events take
+                                          * the slots below the reserve; what does not fit waits
+                                          * (httpasm_quic_deadline answers 0 meanwhile: call
+                                          * httpasm_quic_expire for it), stream data copied into the
+                                          * reassembly pool when it must */
+#define HTTPASM_QUIC_EF_RESUMED      0x0001  /* CONNECTED */
+#define HTTPASM_QUIC_EF_EARLY        0x0002  /* CONNECTED: our 0-RTT accepted; STREAM, DATAGRAM:
+                                              * carried in 0-RTT (replayable: RFC 9001 9.2) */
+#define HTTPASM_QUIC_EF_REJECTED     0x0004  /* CONNECTED: our 0-RTT refused - every stream reset
+                                              * (RFC 9001 4.6.2): ours are gone, their buffers the
+                                              * caller's again, the IDs start from 0 */
+#define HTTPASM_QUIC_EF_APPLICATION  0x0001  /* CLOSED */
 #define HTTPASM_QUIC_EF_PEER         0x0002
 #define HTTPASM_QUIC_EF_RESET        0x0004
 #define HTTPASM_QUIC_EF_REFUSED      0x0008
+#define HTTPASM_QUIC_EF_FIN          0x0010  /* STREAM, ACKED */
+#define HTTPASM_QUIC_EF_OPENED       0x0020  /* STREAM, STREAM_RESET, STOP_SENDING */
 
 typedef struct httpasm_quic_event {
     uint32_t kind;
@@ -6774,8 +6835,8 @@ typedef struct httpasm_quic_burst {
     uint64_t release;                   /* the earliest time to send it (the pacer's: step 5) */
 } httpasm_quic_burst;
 
-#define HTTPASM_QUIC_CONNECTION_SIZE 5424
-/* A connection (5,424 octets), opaque; best 16-aligned. Its secrets are secret: httpasm_quic_wipe. */
+#define HTTPASM_QUIC_CONNECTION_SIZE 5848
+/* A connection (5,848 octets), opaque; best 16-aligned. Its secrets are secret: httpasm_quic_wipe. */
 typedef struct httpasm_quic_connection {
     uint64_t opaque[HTTPASM_QUIC_CONNECTION_SIZE / 8];
 } httpasm_quic_connection;
@@ -6791,13 +6852,18 @@ typedef struct httpasm_quic_connection {
  * (any other the next power of two), and the parameters absent from params - not sent, so the
  * peer assumes their defaults - take the defaults' values for the connection's own use
  * (max_udp_payload_size 65527, ack_delay_exponent 3, max_ack_delay 25, active_connection_id_limit
- * 2). Returns 0; -1 for a role without its TLS
+ * 2); (4b) streams 0 becomes 16, segments 0 8, reassembly 0 32,768 (any other rounded up to whole
+ * HTTPASM_QUIC_POOL_BLOCK blocks), datagram_room 0 4,096 when params.max_datagram_frame_size is
+ * set (else it stays 0). Returns 0; -1 for a role without its TLS
  * configuration (or with the other's), a TLS configuration without HTTPASM_TLS_QUIC, an
  * unknown flag, a connection ID length past 20, no random source, versions other than 1 and 2 or
- * a first version not among them, a server without its reset key, a crypto_room under 4,096, or
+ * a first version not among them, a server without its reset key, a crypto_room under 4,096,
  * parameters httpasm_quic_params_write would refuse from this role or that do not encode within
  * HTTPASM_TLS_QUIC_PARAMS_MAX less 4 octets per HTTPASM_QUIC_VERSIONS_MAX (2,032: a server's 0-RTT
- * context is its parameters, then its version list). */
+ * context is its parameters, then its version list), or (4b) more than HTTPASM_QUIC_SLOTS_MAX
+ * stream slots in all (initial_max_streams_bidi + initial_max_streams_uni + streams: every stream
+ * the peer may have open at once, and ours), segments past 4,096, reassembly past 64 MiB or a
+ * datagram_room past 16 MiB. */
 int httpasm_quic_config_init(httpasm_quic_config *config);
 
 /* Starts a client connection in memory[0..length) (config->memory octets at least) towards the
@@ -6827,9 +6893,11 @@ int httpasm_quic_accept(httpasm_quic_connection *c, const httpasm_quic_config *c
 
 /* Takes one datagram (GRO's segments one call each) that came on path with ECN codepoint ecn,
  * opening its packets in place, and reports what happened in events[0..capacity) - give
- * HTTPASM_QUIC_EVENTS_MIN at least: a smaller array loses what does not fit. An event's data
- * points into the datagram (a reason, a token) or the connection (the protocol): copy what must
- * outlive the buffer. Returns the events written; -1 when the connection is closed. */
+ * HTTPASM_QUIC_EVENTS_MIN at least (see it). An event's data points into the datagram (a reason,
+ * a token, stream data, a datagram's payload), the connection (the protocol) or its reassembly
+ * pool (stream data that waited): valid until the connection's next httpasm_quic_receive or
+ * httpasm_quic_expire, and no longer than the datagram's buffer - copy what must outlive them.
+ * Returns the events written; -1 when the connection is closed. */
 int64_t httpasm_quic_receive(httpasm_quic_connection *c, uint8_t *datagram, size_t size,
                              const httpasm_quic_path *path, uint32_t ecn, uint64_t now,
                              httpasm_quic_event *events, size_t capacity);
@@ -6840,11 +6908,12 @@ int64_t httpasm_quic_receive(httpasm_quic_connection *c, uint8_t *datagram, size
 int64_t httpasm_quic_send(httpasm_quic_connection *c, uint8_t *out, size_t capacity, uint64_t now,
                           httpasm_quic_burst *burst);
 
-/* The time the connection next needs httpasm_quic_expire (an ACK owed, the close's end), or
- * UINT64_MAX for none. */
+/* The time the connection next needs httpasm_quic_expire (an ACK owed, the close's end), 0 while
+ * events wait that an earlier call's array had no room for, or UINT64_MAX for none. */
 uint64_t httpasm_quic_deadline(const httpasm_quic_connection *c);
 
-/* Runs the timers due at now; reports events as httpasm_quic_receive does. */
+/* Runs the timers due at now and gives the events that waited; reports events as
+ * httpasm_quic_receive does. */
 int64_t httpasm_quic_expire(httpasm_quic_connection *c, uint64_t now, httpasm_quic_event *events,
                             size_t capacity);
 
@@ -6891,6 +6960,68 @@ int64_t httpasm_quic_send_retry(const httpasm_quic_config *config,
  * before the connection's first httpasm_quic_send. Returns 0, or -1 for a server's connection, a
  * token longer than HTTPASM_QUIC_TOKEN_MAX (1,024) octets, or a connection that sent already. */
 int httpasm_quic_set_token(httpasm_quic_connection *c, const uint8_t *token, size_t length);
+
+/* (4b) Opens a stream of ours - bidirectional, or unidirectional when unidirectional is non-zero -
+ * and returns its ID (RFC 9000 2.1: a client's 0, 4, 8 ... and 2, 6, 10 ...; a server's 1, 5 ...
+ * and 3, 7 ...). The peer learns of it when it is first written to. Returns -1 when the peer's
+ * limit is reached (a STREAMS_BLOCKED goes, and the STREAMS event says when more may open; a
+ * client before the handshake completes knows no limit - 0 - unless it resumes with 0-RTT, which
+ * uses the limits it remembers), when every slot of config.streams is in use, or when the
+ * connection is closing or closed. */
+int64_t httpasm_quic_stream_open(httpasm_quic_connection *c, int unidirectional);
+
+/* (4b) Queues data[0..length) on stream - ours, or a bidirectional one the peer opened - after
+ * what was written before, and a FIN after it when fin is non-zero (nothing may be written after
+ * a FIN). The octets are NOT copied: they must stay as they are until an ACKED event's count
+ * passes them, the stream's side is reset (httpasm_quic_stream_reset, a STOP_SENDING event) or the
+ * connection closes. length may be 0 with fin. Returns 0, or -1: an unknown or ended stream, the
+ * peer's unidirectional stream (receive-only), a FIN or a reset already, every segment in use
+ * (config.segments: an ACKED event frees them), more than 2^62 - 1 octets written in all, length 0
+ * without fin, or a connection closing or closed. */
+int httpasm_quic_stream_write(httpasm_quic_connection *c, uint64_t stream, const uint8_t *data,
+                              size_t length, int fin);
+
+/* (4b) Tells the connection the caller is done with `octets` more of stream's data (in the order
+ * STREAM events gave it). This is what opens flow control: the stream's window and the
+ * connection's move on with what is consumed, not with what arrived (MAX_STREAM_DATA and MAX_DATA
+ * go once half a window is consumed). A stream the peer finished leaves its slot only once
+ * consumed to its end. Once the stream's receiving part was reset (a STREAM_RESET event: the
+ * receive that told it took the reset before the caller saw any of its events) or stopped
+ * (httpasm_quic_stream_stop), every octet of it counts consumed already: a call for it changes
+ * nothing and answers 0 while the stream is known - and such a stream may be gone by the time the
+ * caller looks (its last event told), when the call answers -1. Returns 0, or -1: an unknown or
+ * ended stream, our unidirectional one (send-only), octets past what was delivered, or a
+ * connection closing or closed. */
+int httpasm_quic_stream_consumed(httpasm_quic_connection *c, uint64_t stream, uint64_t octets);
+
+/* (4b) Abandons sending on stream with application error `error` (RESET_STREAM, RFC 9000 3.1,
+ * 19.4): what was not sent is never sent, and every buffer written to it is the caller's again
+ * when this returns. Returns 0, or -1: an unknown stream, the peer's unidirectional one, a side
+ * already reset or whose FIN was acknowledged, an error of 2^62 or more, or a connection closing
+ * or closed. */
+int httpasm_quic_stream_reset(httpasm_quic_connection *c, uint64_t stream, uint64_t error);
+
+/* (4b) Asks the peer to stop sending on stream (STOP_SENDING with application error `error`, RFC
+ * 9000 3.5, 19.5): from now on what comes on it is discarded - its flow control credit given back
+ * - and no more events come for it; its end, by FIN or the peer's reset, ends it quietly. Returns
+ * 0, or -1: an unknown stream, our unidirectional one, one stopped already or whose data all came
+ * or that the peer reset, an error of 2^62 or more, or a connection closing or closed. */
+int httpasm_quic_stream_stop(httpasm_quic_connection *c, uint64_t stream, uint64_t error);
+
+/* (4b) Sets stream's urgency (RFC 9000 2.3; RFC 9218's scale, 0 first to 7 last, 3 by default):
+ * packets carry the most urgent streams with something to send, round-robin among equals.
+ * HTTPASM_QUIC_DATAGRAMS as stream sets the DATAGRAM frames' urgency (RFC 9221 5.1; 3 by default;
+ * at equal urgency datagrams go before streams). Returns 0, or -1 for an unknown stream or an
+ * urgency over 7. */
+int httpasm_quic_stream_priority(httpasm_quic_connection *c, uint64_t stream, uint32_t urgency);
+
+/* (4b) Queues data[0..length) as one DATAGRAM frame (RFC 9221), copied into the connection's queue
+ * (config.datagram_room) and sent once - lost with its packet, never sent again. Returns its number
+ * (0, 1, 2 ... in this connection's order), or -1: no queue, no max_datagram_frame_size from the
+ * peer (a client in 0-RTT uses the one it remembers: RFC 9221 3), a frame - type, length and data -
+ * larger than that or than a 1,200-octet packet holds, no room left in the queue, or a connection
+ * closing or closed. */
+int64_t httpasm_quic_datagram_send(httpasm_quic_connection *c, const uint8_t *data, size_t length);
 
 /* Wipes the connection's secrets (its keys, TLS's, the memory's) and leaves it closed. */
 void httpasm_quic_wipe(httpasm_quic_connection *c);

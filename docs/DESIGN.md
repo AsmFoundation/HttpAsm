@@ -6643,6 +6643,71 @@ and the approved architecture review of that day, section 1):
           Version Negotiation and then refusing its parameters, which carry no version_information (RFC 9368 4-7#2).
           `tests/native/stack.c`: a server's accept through its flight 13,416 octets deep at v1, a client's receive of
           it through its Finished 15,472.
+      - **4b, streams, flow control and datagrams** (done 2026-12-06). Both kinds of stream both ways, opened by
+        either side (a peer's opening every lower one of its kind, RFC 9000 3.2-6), flow control both ways at the
+        stream and the connection (credit opened as the caller consumes, never as data merely arrives), stream
+        limits that rise as streams end, RESET_STREAM and STOP_SENDING both ways with the final size's rules (4.5),
+        DATAGRAM frames (RFC 9221), RFC 9218's eight urgencies, and a client's 0-RTT for all of it. Lost frames are
+        resent at step 5: 4b records every frame sent so that it can.
+        - *The API* (`httpasm.h`): `httpasm_quic_stream_open`, `_write` (the caller's octets referenced, never copied,
+          in a ring of `config.segments` writes per stream, until an ACKED event's count passes them), `_consumed`,
+          `_reset`, `_stop`, `_priority`, `httpasm_quic_datagram_send` (copied into a queue of
+          `config.datagram_room` octets); the events STREAM (the octets in place in the datagram, or in the pool),
+          STREAM_RESET, STOP_SENDING, ACKED, STREAMS (the peer raised our limits) and DATAGRAM, EF_FIN, EF_OPENED and
+          EF_EARLY (octets that came in 0-RTT, kept through the pool) on them; `HTTPASM_QUIC_EVENTS_MIN` 8, of which
+          `HTTPASM_QUIC_EVENTS_RESERVE` (4) are kept for the kinds a call gives once, so CLOSED always fits behind any
+          data; `config.streams` (ours open at once), `config.reassembly` (the pool); a connection 5,848 octets.
+        - *The files*: `quic/quic_stream.asm` - the stream slots (the peer's from what our parameters let it open,
+          ours from the configuration: every slot is carved at the start, nothing is allocated later) found by ID
+          through an index of open addressing with backward-shift deletes (no tombstones, at most half full) whose
+          homes are the ID times the golden ratio - the product's bits 32 and up for an index of up to 8,192 entries
+          (a kind's sequential IDs land in distinct entries: 1.00 probes a lookup at the default 256), its top bits
+          above, where bits 32 and up cluster (measured for windows of sequential IDs at half load: 1.14, 1.68, 2.78
+          and 5.01 probes a lookup from 16,384 to 131,072 entries against the top bits' 1.00-1.35); the
+          receive side (a frame's stream by RFC 9000 2.1/3.2/4.6's rules, the final size's and flow control's checks,
+          octets told in place or held in the pool, the report pass that tells what waited); the calls.
+          `quic/quic_flow.asm` - the send side: the streams listed by urgency (round robin within one), the control
+          frames each stream owes, the connection's, DATAGRAM frames at their own urgency, STREAM frames packed to a
+          packet's last octet, each frame recorded (a ring of 512) for its acknowledgment; acknowledgments (a stream's
+          acknowledged prefix and four ranges above it, the caller's writes released as the prefix passes them);
+          0-RTT's remembered limits, their check (a server that lowers one is a PROTOCOL_VIOLATION, 7.4.1-6, RFC 9221
+          3-6) and a refusal's reset (every stream, the pool, the queue and the counters as at the start, RFC 9001
+          4.6.2).
+        - *The pool* (`config.reassembly`, 32 KiB by default, in 256-octet blocks): octets past a gap and octets that
+          found no event wait there, a block per chunk, taken lowest first from a free map so that a frame's blocks
+          lie side by side - and are told as one event while they follow on. A packet whose octets find no room in it
+          is dropped unacknowledged (the peer resends it), never half taken. Blocks are freed at the next call: an
+          event's octets stay valid until then.
+        - *Found on the way* (each fixed with the test that showed it): DATA_BLOCKED was never sent when the
+          connection's credit ran out with no stream left that could send a FIN alone - nothing woke the send path
+          that owes it; an ACK-only packet of the handshake at the head of the Application ring kept every later
+          record - and the frame records - forever (such a record now leaves once a later packet is acknowledged:
+          RFC 9000 13.2.1 asks no acknowledgment of it); the pool's first form, 1 KiB blocks, held small frames at a
+          quarter of its room (now 256-octet blocks with the free map); a FIN acknowledged before its data told an
+          ACKED of an unchanged count; the caller's consumption of octets told just before a reset or a stop - a
+          receive takes the reset before the caller sees the octets' event - answered -1, the reset having counted
+          them consumed already (found writing the fuzzer's application: now accepted, changing nothing); and the
+          index's homes clustered in large indexes (the measurement above).
+        - *Proven by* `QuicStreamTests`, `QuicStreamRulesTests` and `QuicStreamEdgeTests` (145 cases at every tier),
+          every packet of an exchange opened with the tests' own keys and judged; a forged server for what only a peer
+          choosing its own frames reaches (acknowledgments out of order, the frame records' ring and the Application
+          ring filled, FINs before their octets, resets and data in one packet, 0-RTT accepted with larger limits,
+          lowered ones, or none remembered); a sweep that cuts every kind of frame the client owes at every place by a
+          packet's end; a packing scan of STREAM frames through every room octet by octet; the stream index under churn
+          (119 entries of 256 removed in shuffled orders; an index of 8 with streams chosen by their homes to wrap,
+          collide and shift back every way; an index of 32,768 on its top bits). Coverage: every block and edge of the
+          two files and of 4b's parts of the others run or listed in `tests/coverage/unreachable.tsv` with its proof
+          (19) or its named condition (8: rooms of a few octets that only a packet's earlier frames could leave, IDs and
+          offsets past 2^30, a run of blocks crossing from 0-RTT to 1-RTT octets). Mutation testing (149 mutants): 135
+          caught - 31 of them by tests written for them, 4 by hanging (a stream index filled with stale entries, a
+          round robin that never ends) - and 14 explained: 11 equivalent, 2 that only change how DATAGRAM frames pack
+          (a frame measured one octet larger, never smaller), 1 the run of blocks across 0-RTT and 1-RTT above.
+          `tests/fuzz/quic_conn.c` extended: the stream events' rules checked at every call (offsets, FINs,
+          directions, ACKED counts), an application that consumes, echoes and requests, events arrays of 8 to 16;
+          745,227 inputs in 10 minutes at every tier, no finding, 316 kept as its corpus. Interop (`quicossl`, 6 of
+          6): 3 MiB echoed on a stream each way with OpenSSL 3.5.9's QUIC stack,
+          through both sides' flow control. `tests/native/stack.c`: a connected server taking stream datagrams last
+          first and answering 13,928 octets deep at v1, a connected client opening streams and sending 15,728.
    5. **Recovery and congestion control,** the simulator, and the default measured.
    6. **The datapath:** UDP sockets, the BPF steering, GRO and GSO, the cmsgs, the timer heap,
       IPv6, both backends.

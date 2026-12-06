@@ -1858,6 +1858,15 @@ HTTPASM_QUIC_DEFAULT_CID        equ 8       ; our connection IDs' octets when co
 HTTPASM_QUIC_CRYPTO_ROOM_MIN    equ 4096    ; out-of-order CRYPTO octets kept per level at least (7.5)
 HTTPASM_QUIC_TOKEN_MAX          equ 1024    ; a token a client keeps and sends, octets at most
 HTTPASM_QUIC_MIN_DATAGRAM       equ 1200    ; the smallest maximum datagram size (14)
+HTTPASM_QUIC_SLOTS_MAX          equ 65536   ; (4b) stream slots a connection holds at most, the
+                                            ; peer's (params' initial_max_streams_*) and ours together
+HTTPASM_QUIC_POOL_BLOCK         equ 256     ; (4b) the reassembly pool's block (config.reassembly's unit)
+HTTPASM_QUIC_DATAGRAMS          equ -1      ; (4b) httpasm_quic_stream_priority's "stream" for the
+                                            ; DATAGRAM frames
+HTTPASM_QUIC_DEFAULT_STREAMS    equ 16      ; config.streams when 0
+HTTPASM_QUIC_DEFAULT_SEGMENTS   equ 8       ; config.segments when 0
+HTTPASM_QUIC_DEFAULT_POOL       equ 32768   ; config.reassembly when 0
+HTTPASM_QUIC_DEFAULT_DATAGRAMS  equ 4096    ; config.datagram_room when 0 and DATAGRAM is advertised
 
 ; An address: its family (2 AF_INET, 10 AF_INET6), port (host order), IPv6 scope, and octets
 ; (network order; IPv4's in the first four). 24 octets.
@@ -1900,6 +1909,11 @@ struc httpasm_quic_config
     .token_lifetime:    resq 1      ; in (server): microseconds a NEW_TOKEN token stays good (0: one day)
     .retry_lifetime:    resq 1      ; in (server): microseconds a Retry token stays good (0: 10 s)
     .crypto_room:       resd 1      ; in: out-of-order CRYPTO octets kept per level (0: 4,096)
+    .streams:           resd 1      ; in (4b): our own streams open at once (0: 16)
+    .segments:          resd 1      ; in (4b): writes a stream keeps until acknowledged (0: 8)
+    .reassembly:        resd 1      ; in (4b): held stream data's octets, in pool blocks (0: 32,768)
+    .datagram_room:     resd 1      ; in (4b): DATAGRAM payloads queued to send, octets (0: 4,096
+                                    ; when .params advertises max_datagram_frame_size, else none)
     .reserved1:         resd 1
     .memory:            resq 1      ; out: the octets a connection's memory needs
 endstruc
@@ -1914,10 +1928,26 @@ HTTPASM_QUIC_EVENT_NEW_TOKEN    equ 3       ; a client's: a server's NEW_TOKEN (
                                             ; its next connection to the same server
 HTTPASM_QUIC_EVENT_SESSION      equ 4       ; a client's: tickets came (a of them): each
                                             ; httpasm_quic_session_save's
-HTTPASM_QUIC_EVENTS_MIN         equ 4       ; events a call can give at most: each kind once (a later
-                                            ; SESSION or NEW_TOKEN replaces the call's earlier one)
+HTTPASM_QUIC_EVENT_STREAM       equ 5       ; (4b) stream a's data at offset b, data/length; flags
+                                            ; _EF_FIN, _EF_OPENED, _EF_EARLY
+HTTPASM_QUIC_EVENT_STREAM_RESET equ 6       ; (4b) the peer reset stream a: b its error, length the
+                                            ; final size
+HTTPASM_QUIC_EVENT_STOP_SENDING equ 7       ; (4b) the peer stopped stream a (b its error): our side
+                                            ; reset with that code, its buffers released
+HTTPASM_QUIC_EVENT_ACKED        equ 8       ; (4b) stream a's first b octets acknowledged; _EF_FIN
+                                            ; with the FIN
+HTTPASM_QUIC_EVENT_STREAMS      equ 9       ; (4b) a bidirectional, b unidirectional streams may open
+HTTPASM_QUIC_EVENT_DATAGRAM     equ 10      ; (4b) a DATAGRAM frame's payload, data/length; _EF_EARLY
+HTTPASM_QUIC_EVENTS_RESERVE     equ 4       ; slots at the array's end kept for the four once-a-call
+                                            ; kinds (CONNECTED, CLOSED, NEW_TOKEN, SESSION)
+HTTPASM_QUIC_EVENTS_MIN         equ 8       ; the smallest array that delivers stream data: the
+                                            ; reserve and four more
 HTTPASM_QUIC_EF_RESUMED         equ 0x0001  ; CONNECTED: the session resumed
-HTTPASM_QUIC_EF_EARLY           equ 0x0002  ; CONNECTED: 0-RTT accepted
+HTTPASM_QUIC_EF_EARLY           equ 0x0002  ; CONNECTED: 0-RTT accepted; STREAM, DATAGRAM: in 0-RTT
+HTTPASM_QUIC_EF_REJECTED        equ 0x0004  ; CONNECTED: our 0-RTT refused, every stream reset
+HTTPASM_QUIC_EF_FIN             equ 0x0010  ; STREAM: the chunk ends the stream; ACKED: the FIN too
+HTTPASM_QUIC_EF_OPENED          equ 0x0020  ; STREAM, STREAM_RESET, STOP_SENDING: the first event
+                                            ; of a stream the peer opened
 HTTPASM_QUIC_EF_APPLICATION     equ 0x0001  ; CLOSED: an application's error (else a transport's)
 HTTPASM_QUIC_EF_PEER            equ 0x0002  ; CLOSED: the peer closed it (its CONNECTION_CLOSE)
 HTTPASM_QUIC_EF_RESET           equ 0x0004  ; CLOSED: a stateless reset ended it
@@ -1948,7 +1978,7 @@ endstruc
 ; A connection's octets (httpasm_quic_connection, opaque to callers): quic/quic_conn.asm stops
 ; the build unless its layout (include/quic/conn.inc's ha_quic_conn) is exactly this size, and
 ; httpasm_struct_size(92) reports it, so httpasm.h's HTTPASM_QUIC_CONNECTION_SIZE is checked too.
-HTTPASM_QUIC_CONNECTION_SIZE    equ 5424
+HTTPASM_QUIC_CONNECTION_SIZE    equ 5848
 
 ; The handshake messages (RFC 9846 4): their types, the messages an extension may appear in (the
 ; columns of 4.3's table, as bits), and the extensions the library knows, by index into

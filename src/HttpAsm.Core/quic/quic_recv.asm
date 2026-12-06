@@ -21,6 +21,12 @@
 ; its first Initial gave (7.2-7); a discarded space. (Keys not there yet: held, above.)
 ; After opening: reserved bits set are PROTOCOL_VIOLATION (17.2-8.2.1#2, 17.3.1-4.8.1#2); a
 ; duplicate is dropped (12.3-11, judged only now).
+;
+; (4b) A 0-RTT or 1-RTT packet's stream and flow control frames, and its DATAGRAM frames, are
+; quic_stream.asm's; when a STREAM frame's data finds no room in the reassembly pool the packet's
+; number is not recorded - it is never acknowledged (13.1: only a packet whose frames were all
+; processed is), so the peer sends its frames again. Each call starts by freeing the pool blocks the
+; previous call's events pointed into, and ends with the report pass (ha_quic_report).
 ; =============================================================================
 default rel
 %include "httpasm_core.inc"
@@ -46,6 +52,16 @@ extern ha_quic_event
 extern ha_quic_random
 extern ha_quic_params_encode
 extern ha_quic_pump
+extern ha_quic_reclaim
+extern ha_quic_report
+extern ha_quic_stream_in
+extern ha_quic_reset_in
+extern ha_quic_stop_in
+extern ha_quic_max_data_in
+extern ha_quic_max_stream_data_in
+extern ha_quic_max_streams_in
+extern ha_quic_blocked_in
+extern ha_quic_datagram_in
 
 section .rodata
 ; A level's packet number space: Initial 0, 0-RTT (Application) 2, Handshake 1, 1-RTT 2.
@@ -69,12 +85,20 @@ httpasm_quic_receive:
     cmp     dword [rbx + ha_quic_conn.state], QC_CLOSED
     je      .done
     mov     [rbx + ha_quic_conn.now], r9
+    push    rsi
+    push    rdx
+    push    rcx
+    call    ha_quic_reclaim                 ; (4b) the blocks the last call's events pointed into
+    pop     rcx
+    pop     rdx
+    pop     rsi
     mov     rdi, rsi
     mov     rsi, rdx
     mov     rdx, rcx
     mov     rcx, [rsp + 8 + 8]              ; events (the seventh)
     mov     r8, [rsp + 8 + 16]              ; capacity (the eighth)
     call    ha_quic_datagram
+    call    ha_quic_report                  ; (4b) what waits to be told, into the slots left
     mov     rax, [rbx + ha_quic_conn.event_count]
 .done:
     pop     rbx
@@ -483,6 +507,8 @@ ha_quic_packet:
     call    ha_quic_frames
     test    eax, eax
     js      .out
+    test    eax, 2
+    jnz     .unrecorded                     ; (4b) stream data without room: never acknowledged
     mov     ecx, eax                        ; ack-eliciting
     mov     esi, r15d
     mov     rdx, [rsp]
@@ -498,6 +524,11 @@ ha_quic_packet:
     ret
 .dropped:
     xor     eax, eax
+    jmp     .out
+.unrecorded:
+    ; Opened (so the datagram counts it), its frames before the one that found no room acted on,
+    ; its number kept out of the ranges: the peer, never told, sends its frames again.
+    mov     eax, 1
     jmp     .out
 .violation:
     mov     eax, -HTTPASM_QUIC_PROTOCOL_VIOLATION
@@ -645,13 +676,16 @@ ha_quic_release:
 ; on - PADDING nothing; PING ack-eliciting; ACK to ha_quic_ack_in; CRYPTO to ha_quic_crypto_in;
 ; NEW_TOKEN a client's event (a server's PROTOCOL_VIOLATION, 19.7-7#2); CONNECTION_CLOSE the drain
 ; (10.2.2), taking nothing after it; HANDSHAKE_DONE a client's confirmation - its Handshake keys
-; gone (RFC 9001 4.1.2, 4.9.2) - (a server's PROTOCOL_VIOLATION, 19.20-4#2); DATAGRAM without our
-; max_datagram_frame_size, or larger than it, PROTOCOL_VIOLATION (RFC9221-3-3#3, 3-3#4); the frames
-; of 4b-4d taken as
-; ack-eliciting until they come. A payload with no frame is PROTOCOL_VIOLATION (12.4-3#3).
+; gone (RFC 9001 4.1.2, 4.9.2) - (a server's PROTOCOL_VIOLATION, 19.20-4#2); (4b) RESET_STREAM,
+; STOP_SENDING, STREAM, MAX_DATA, MAX_STREAM_DATA, MAX_STREAMS and STREAM_DATA_BLOCKED to
+; quic_stream.asm (DATA_BLOCKED and STREAMS_BLOCKED ask nothing: ack-eliciting alone); DATAGRAM
+; without our max_datagram_frame_size, or larger than it, PROTOCOL_VIOLATION (RFC9221-3-3#3, 3-3#4),
+; else told (ha_quic_datagram_in); the frames of 4c-4d taken as ack-eliciting until they come. A
+; payload with no frame is PROTOCOL_VIOLATION (12.4-3#3). A STREAM frame whose data found no room
+; ends the walk: the packet is not to be acknowledged.
 ;   In: rbx the connection, rdi the payload, rsi its octets, edx the level, ecx the space.
-;   Out: eax 1 ack-eliciting, 0 not, or -error with .failed_frame set. Clobbers the caller-saved
-;   registers.
+;   Out: eax bit 0 ack-eliciting, bit 1 (4b) "do not acknowledge the packet", or -error with
+;   .failed_frame set. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 global ha_quic_frames:function hidden (ha_quic_frames.end - ha_quic_frames)
 align 16
@@ -701,6 +735,26 @@ ha_quic_frames:
     je      .crypto
     cmp     rax, HTTPASM_QUIC_FRAME_NEW_TOKEN
     je      .token
+    ; (4b) The stream and flow control frames.
+    cmp     rax, HTTPASM_QUIC_FRAME_RESET_STREAM
+    je      .reset_stream
+    cmp     rax, HTTPASM_QUIC_FRAME_STOP_SENDING
+    je      .stop_sending
+    cmp     rax, HTTPASM_QUIC_FRAME_STREAM
+    jb      .not_stream
+    cmp     rax, HTTPASM_QUIC_FRAME_STREAM + 7
+    jbe     .stream
+.not_stream:
+    cmp     rax, HTTPASM_QUIC_FRAME_MAX_DATA
+    je      .max_data
+    cmp     rax, HTTPASM_QUIC_FRAME_MAX_STREAM_DATA
+    je      .max_stream_data
+    cmp     rax, HTTPASM_QUIC_FRAME_MAX_STREAMS_BIDI
+    je      .max_streams
+    cmp     rax, HTTPASM_QUIC_FRAME_MAX_STREAMS_UNI
+    je      .max_streams
+    cmp     rax, HTTPASM_QUIC_FRAME_STREAM_DATA_BLOCKED
+    je      .stream_blocked
     cmp     rax, HTTPASM_QUIC_FRAME_CONNECTION_CLOSE
     je      .close
     cmp     rax, HTTPASM_QUIC_FRAME_APPLICATION_CLOSE
@@ -717,8 +771,53 @@ ha_quic_frames:
     jz      .frame_violation
     cmp     [rsp + httpasm_quic_frame_size], rcx
     ja      .frame_violation
+    mov     ebp, 1
+    mov     rdx, rsp
+    mov     ecx, r14d
+    call    ha_quic_datagram_in             ; (4b) told in place, or dropped with no room
+    jmp     .frame
 .later:
-    mov     ebp, 1                          ; (4b-4d's frames: ack-eliciting until they come)
+    mov     ebp, 1                          ; (4c-4d's frames: ack-eliciting until they come)
+    jmp     .frame
+.stream:
+    mov     ebp, 1
+    mov     rdx, rsp
+    mov     ecx, r14d
+    call    ha_quic_stream_in
+    test    eax, eax
+    js      .failed
+    jz      .frame
+    mov     eax, 3                          ; no room to hold its data: ack-eliciting, unrecorded
+    jmp     .out
+.reset_stream:
+    mov     rdx, rsp
+    call    ha_quic_reset_in
+    jmp     .acted
+.stop_sending:
+    mov     rdx, rsp
+    call    ha_quic_stop_in
+    jmp     .acted
+.max_data:
+    mov     rdx, rsp
+    call    ha_quic_max_data_in
+    jmp     .acted
+.max_stream_data:
+    mov     rdx, rsp
+    call    ha_quic_max_stream_data_in
+    jmp     .acted
+.max_streams:
+    mov     rdx, rsp
+    mov     ecx, eax
+    and     ecx, 1                          ; 0x12 bidi, 0x13 uni
+    call    ha_quic_max_streams_in
+    jmp     .acted
+.stream_blocked:
+    mov     rdx, rsp
+    call    ha_quic_blocked_in
+.acted:
+    mov     ebp, 1
+    test    eax, eax
+    jnz     .failed
     jmp     .frame
 .ack_or_ping:
     cmp     rax, HTTPASM_QUIC_FRAME_PING

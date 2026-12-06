@@ -31,6 +31,13 @@
 ; APPLICATION_ERROR and no reason.
 ;
 ; Keys: a client's first Handshake packet sent discards its Initial keys (RFC 9001 4.9.1).
+;
+; (4b) The Application space's packets carry, after their ACK, HANDSHAKE_DONE, NEW_TOKEN and CRYPTO
+; frames, quic_flow.asm's: control frames owed, DATAGRAM frames, stream data (ha_quic_flow_out),
+; each recorded. A client that holds the 0-RTT key and no 1-RTT key yet sends them in 0-RTT packets
+; (RFC 9000 17.2.3: a long header of type 1 in version 1, 2 in version 2 - RFC 9369 3.2; RFC 9001 5.6:
+; never once it has the 1-RTT key, 5.6-9), which carry no ACK, CRYPTO, HANDSHAKE_DONE or NEW_TOKEN
+; (12.5) - a client has none of them to send there anyway.
 ; =============================================================================
 default rel
 %include "httpasm_core.inc"
@@ -43,6 +50,8 @@ extern ha_quic_ack_write
 extern ha_quic_sent
 extern ha_quic_discard
 extern ha_quic_token_make
+extern ha_quic_flow_wants
+extern ha_quic_flow_out
 
 QS_GCM_LIMIT        equ 1 << 23     ; AES-GCM's confidentiality limit, packets (RFC 9001 6.6; the
                                     ; seal's own QP_GCM_LIMIT)
@@ -63,7 +72,8 @@ PO_SPACE            equ 64          ; the packet number space
 PO_LENGTH_AT        equ 72          ; a long header's Length field's address
 PO_PAYLOAD          equ 80          ; the payload's octets, at the seal (a cursor before)
 PO_SIZE             equ 88          ; the sealed packet's octets
-PO_TOKEN            equ 96          ; a NEW_TOKEN's token (QT_TOKEN_MAX octets)
+PO_FRAMES           equ 96          ; (4b) its frame records: the first's index, their count << 32
+PO_TOKEN            equ 112         ; a NEW_TOKEN's token (QT_TOKEN_MAX octets)
 PO_FRAME            equ PO_TOKEN + ((QT_TOKEN_MAX + 15) & -16)
 
 section .rodata
@@ -72,9 +82,9 @@ section .rodata
 qs_space_level:
     db  HTTPASM_QUIC_INITIAL, HTTPASM_QUIC_HANDSHAKE, HTTPASM_QUIC_APPLICATION
 qs_type_v1:
-    db  0x00, 0x20                          ; Initial 0b00, Handshake 0b10
+    db  0x00, 0x20, 0x10                    ; Initial 0b00, Handshake 0b10, 0-RTT 0b01 (by space)
 qs_type_v2:
-    db  0x10, 0x30                          ; Initial 0b01, Handshake 0b11
+    db  0x10, 0x30, 0x20                    ; Initial 0b01, Handshake 0b11, 0-RTT 0b10
 
 section .text
 
@@ -188,7 +198,16 @@ ha_quic_wants:
     movzx   ecx, byte [rcx + rsi]
     mov     r8, [rbx + ha_quic_conn.keys_tx + rcx * 8]
     test    r8, r8
-    jz      .done                           ; no write key in it (yet, or any more)
+    jnz     .keyed
+    ; (4b) The Application space with no 1-RTT key: a client's 0-RTT key, while it has one.
+    cmp     ecx, HTTPASM_QUIC_APPLICATION
+    jne     .done                           ; no write key in it (yet, or any more)
+    mov     r8, [rbx + ha_quic_conn.keys_tx + HTTPASM_QUIC_EARLY * 8]
+    test    r8, r8
+    jz      .done
+    test    dword [rbx + ha_quic_conn.flags], QF_SERVER
+    jnz     .done                           ; (a server never writes with it: RFC 9001 5.6)
+.keyed:
     ; A key AES-GCM may seal no more packets under (RFC 9001 6.6) sends nothing (the file's header).
     cmp     dword [r8 + httpasm_quic_key.suite], HTTPASM_TLS_CHACHA20_POLY1305_SHA256
     je      .usable
@@ -223,6 +242,17 @@ ha_quic_wants:
     and     ecx, QF_TOKEN_OWED | QF_CONFIRMED
     cmp     ecx, QF_TOKEN_OWED | QF_CONFIRMED
     je      .eliciting                      ; NEW_TOKEN, once confirmed
+    push    rsi
+    push    r8
+    sub     rsp, 8
+    call    ha_quic_flow_wants              ; (4b) control, DATAGRAM or stream frames
+    add     rsp, 8
+    pop     r8
+    pop     rsi
+    imul    r8d, esi, ha_quic_space_size    ; (the space again: the call took r8)
+    lea     r8, [rbx + ha_quic_conn.spaces + r8]
+    test    eax, eax
+    jnz     .eliciting
 .ack:
     xor     eax, eax
     test    dword [r8 + ha_quic_space.flags], SF_ACK_NOW
@@ -368,11 +398,19 @@ ha_quic_packet_out:
     mov     [rsp + PO_FLAGS], rax
     mov     [rsp + PO_CRYPTO_OFFSET], rax
     mov     [rsp + PO_CRYPTO_LENGTH], rax
+    mov     [rsp + PO_FRAMES], rax
     mov     r15d, edx                       ; the room
     imul    eax, esi, ha_quic_space_size
     lea     r14, [rbx + ha_quic_conn.spaces + rax]
     lea     rax, [rel qs_space_level]
     movzx   ebp, byte [rax + rsi]           ; the level
+    cmp     ebp, HTTPASM_QUIC_APPLICATION
+    jne     .leveled
+    cmp     qword [rbx + ha_quic_conn.keys_tx + HTTPASM_QUIC_APPLICATION * 8], 0
+    jne     .leveled
+    mov     ebp, HTTPASM_QUIC_EARLY         ; (4b) a client's 0-RTT packet (ha_quic_wants chose it)
+    or      qword [rsp + PO_FLAGS], QR_EARLY
+.leveled:
     ; The packet number and its octets (17.1: enough for twice the span unacknowledged).
     mov     rdi, [r14 + ha_quic_space.next_pn]
     mov     [rsp + PO_PN], rdi
@@ -488,6 +526,8 @@ ha_quic_packet_out:
     ; The frames.
     test    dword [rbx + ha_quic_conn.flags], QF_CLOSE_OWED
     jnz     .close
+    cmp     ebp, HTTPASM_QUIC_EARLY
+    je      .flow                           ; 0-RTT: no ACK, CRYPTO, HANDSHAKE_DONE or NEW_TOKEN
     ; An ACK when one is owed or a packet came since the last one sent here (13.2.1).
     test    dword [r14 + ha_quic_space.flags], SF_ACK_NOW | SF_NEW
     jz      .acked
@@ -539,7 +579,7 @@ ha_quic_packet_out:
     mov     rax, [r8 + ha_quic_crypto.send_next]
     mov     rcx, [r8 + ha_quic_crypto.send_length]
     sub     rcx, rax                        ; never sent
-    jz      .padding
+    jz      .flow
     mov     rdx, r13
     sub     rdx, rdi
     sub     rdx, 1 + 2 + 1                  ; the type, the length, the offset's first octet
@@ -554,7 +594,7 @@ ha_quic_packet_out:
     sub     rdx, 4                          ; (an offset past 2^30: eight octets)
 .offset_sized:
     test    rdx, rdx
-    jle     .padding                        ; not one octet of data fits
+    jle     .flow                           ; not one octet of data fits
     cmp     rcx, rdx
     jbe     .crypto_cap
     mov     rcx, rdx
@@ -580,6 +620,20 @@ ha_quic_packet_out:
     mov     rax, [rsp + PO_CRYPTO_LENGTH]
     add     [r8 + ha_quic_crypto.send_next], rax
     or      qword [rsp + PO_FLAGS], QR_CRYPTO | QR_ACK_ELICITING | QR_IN_FLIGHT
+.flow:
+    ; (4b) The Application space's frames of quic_flow.asm, each recorded: control frames, DATAGRAM
+    ; frames, stream data (0-RTT and 1-RTT packets; Initial and Handshake ones carry none).
+    cmp     ebp, HTTPASM_QUIC_HANDSHAKE
+    je      .padding
+    cmp     ebp, HTTPASM_QUIC_INITIAL
+    je      .padding
+    call    ha_quic_flow_out                ; (rdi the cursor, r13 the end: rdi moves on)
+    test    eax, eax
+    jz      .padding
+    shl     rax, 32
+    or      rax, rdx
+    mov     [rsp + PO_FRAMES], rax
+    or      qword [rsp + PO_FLAGS], QR_FRAMES | QR_ACK_ELICITING | QR_IN_FLIGHT
     jmp     .padding
 .close:
     ; CONNECTION_CLOSE (19.19): a transport's, 0x1c, with its frame type and reason; an
@@ -705,6 +759,7 @@ ha_quic_packet_out:
     mov     r8, [rsp + PO_FLAGS]
     mov     r9, [rsp + PO_CRYPTO_OFFSET]
     mov     r10, [rsp + PO_CRYPTO_LENGTH]
+    mov     r11, [rsp + PO_FRAMES]
     call    ha_quic_sent
     inc     qword [r14 + ha_quic_space.next_pn]
     ; A client's first Handshake packet sent discards its Initial keys (RFC 9001 4.9.1).

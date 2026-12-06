@@ -1,8 +1,9 @@
 /*
  * quic_conn.c - fuzzes the QUIC connection (M4 step 4a-2: quic/quic_conn.asm, quic_recv.asm, quic_send.asm,
- * quic_ack.asm, quic_crypto.asm), both roles, fed datagrams as a network hands them over (httpasm_quic_accept,
- * httpasm_quic_receive) - a hostile peer's datagrams, raw or sealed under the peer's real keys, after any prefix of a
- * real connection between our client and our server - each followed by the connection's own send and timers.
+ * quic_ack.asm, quic_crypto.asm; step 4b: quic_stream.asm, quic_flow.asm - streams, flow control, DATAGRAM frames),
+ * both roles, fed datagrams as a network hands them over (httpasm_quic_accept, httpasm_quic_receive) - a hostile peer's
+ * datagrams, raw or sealed under the peer's real keys, after any prefix of a real connection between our client and our
+ * server - each followed by the connection's own send and timers, its events taken by an application (below).
  *
  * The input: its first octet names the mode (below, its value mod 6); then segments until the input ends, each one
  * datagram given to the connection under test, after which it sends what it owes and runs its timers. A segment's
@@ -17,6 +18,15 @@
  *   h >= 0xC0         the recorded peer's next datagram (no octets of its own), so a mutation's one octet goes on
  *                     through the real handshake's states.
  * Each datagram arrives 1 ms after the one before; the connection's send gets a guarded 16 KiB, its expire the time.
+ * The calls' events arrays: HTTPASM_QUIC_EVENTS_MIN during the prefix (as setup's recording gave), then 8, 12 or 16 by
+ * the segment's place (each call's data events take all but HTTPASM_QUIC_EVENTS_RESERVE: a small array makes stream
+ * data wait in the pool and news wait for a later call).
+ * The application (4b), the same in setup's recording and in every replay, so a prefix reproduces the recorded states:
+ * a client, once CONNECTED, opens a bidirectional stream with a 300-octet request and its FIN, a unidirectional one with
+ * 100 octets and its FIN, and sends an 8-octet DATAGRAM; every STREAM event's octets are consumed at once; a server
+ * echoes each STREAM event's octets on the client's bidirectional streams back on the same stream (its FIN with them)
+ * and each DATAGRAM back - from an arena of the role's that outlives the connection (the library references what it
+ * is given until it is acknowledged).
  * The modes (the prefix replayed before the segments: setup records a whole connection between our client and our
  * server, each drawing from a counter reset for every connection, and each delivery followed by the receiver's send -
  * so replaying one side's deliveries in order reproduces its states exactly):
@@ -30,9 +40,14 @@
  * clock; its QUIC a reset key, an address token key, versions 1 and 2, grease_quic_bit; the client's versions 1 and 2,
  * its first flight in version 1; both with the tests' usual transport parameters.
  * For every input, at every CPU tier, it requires:
- *   - each receive's answer: -1 exactly when the connection was closed, else the events written (HTTPASM_QUIC_EVENTS_MIN
- *     at most), each of a kind the role gives (a server CONNECTED or CLOSED; a client also NEW_TOKEN and SESSION), and
- *     over the connection's life CONNECTED once at most and CLOSED once at most;
+ *   - each receive's answer: -1 exactly when the connection was closed, else the events written (the array's size at
+ *     most), each of a kind the role gives (NEW_TOKEN and SESSION a client's alone), and over the connection's life
+ *     CONNECTED once at most and CLOSED once at most;
+ *   - (4b) each stream's events by its kind's rules: STREAM never on our own unidirectional stream, each at the offset
+ *     where the stream's octets told so far end (no gap, no octet twice), nothing after its FIN, octets behind a
+ *     non-NULL pointer; STREAM_RESET never on our unidirectional stream, STOP_SENDING and ACKED never on the peer's;
+ *     ACKED's count never going back; a DATAGRAM's payload under max_datagram_frame_size (1,200); the application's
+ *     consumption of octets just told accepted while the connection is open;
  *   - the state within HANDSHAKE..CLOSED and never going back;
  *   - each send's answer: -1 exactly when closed, else at most the room, and its burst saying how: count datagrams of
  *     size octets (1,200 at most), the last one possibly shorter, length in all;
@@ -81,9 +96,11 @@ static const uint8_t reset_key[32] = { 0x52, 0x45, 0x53, 0x45, 0x54, 0x20, 0x6b,
                                        0x7a, 0x7a, 0x69, 0x6e, 0x67, 0x20, 0x6f, 0x6e, 0x6c, 0x79, 0x2e, 0x2e, 0x2e, 0x2e, 0x2e, 0x21 };
 static const uint8_t token_octets[16] = { 't', 'o', 'k', 'e', 'n', 's', ' ', 'f', 'o', 'r', ' ', 'f', 'u', 'z', 'z', '!' };
 
-/* The time setup's connection starts at (microseconds: the QUIC clock), and the step between datagrams. */
+/* The time setup's connection starts at (microseconds: the QUIC clock), and the step between datagrams; (4b) the
+ * largest events array a call gets, an application's arena, the streams a run's checks follow, a DATAGRAM frame's
+ * largest size both sides take. */
 enum { START = 1000000000, STEP = 1000, OUT_ROOM = 16384, RECORDED_MAX = 64, DATAGRAM_MAX = 1500, MIN_DATAGRAM = 1200,
-       SENDS_MAX = 64 };
+       SENDS_MAX = 64, EVENTS_MAX = 16, ARENA = 64 * 1024, SEEN_MAX = 64, DATAGRAM_FRAME_MAX = 1200 };
 
 static httpasm_private_key key;
 static httpasm_tls13_server_config tls_server;
@@ -158,7 +175,8 @@ static const httpasm_quic_path client_path = { .local = { .family = 2, .port = 5
                                                .remote = { .family = 2, .port = 443, .address = { 192, 0, 2, 1 } } };
 
 /* params: the tests' usual transport parameters (QuicSide.DefaultParams: an idle timeout, flow control, three
- * unidirectional streams; the four with defaults left absent). */
+ * unidirectional streams; the four with defaults left absent) and (4b) DATAGRAM frames of up to 1,200 octets, so both
+ * sides take them (and each keeps its default queue of 4,096 octets). */
 static httpasm_quic_params params(void)
 {
     httpasm_quic_params p;
@@ -170,8 +188,81 @@ static httpasm_quic_params params(void)
     p.initial_max_stream_data_uni = 1 << 18;
     p.initial_max_streams_bidi = 100;
     p.initial_max_streams_uni = 3;
-    p.present = (1ull << 0x01) | (1ull << 0x04) | (1ull << 0x05) | (1ull << 0x06) | (1ull << 0x07) | (1ull << 0x08) | (1ull << 0x09);
+    p.max_datagram_frame_size = DATAGRAM_FRAME_MAX;
+    p.present = (1ull << 0x01) | (1ull << 0x04) | (1ull << 0x05) | (1ull << 0x06) | (1ull << 0x07) | (1ull << 0x08) | (1ull << 0x09)
+                | (1ull << 0x20);
     return p;
+}
+
+/* One run's observations, hashed (FNV-1a) for the tiers' comparison. */
+static uint64_t mix(uint64_t h, const void *p, size_t n)
+{
+    const uint8_t *b = p;
+    for (size_t i = 0; i < n; i++)
+        h = (h ^ b[i]) * 0x100000001b3ull;
+    return h;
+}
+
+/* (4b) A role's application (the file's header): its arena, and whether its request went. */
+struct app {
+    uint8_t arena[ARENA];
+    size_t used;
+    int requested;
+};
+static struct app client_app, server_app;           /* setup's recording's */
+static struct app test_app;                         /* the connection under test's, afresh for every run */
+static uint8_t request[300];                        /* the client's request (setup fills it) */
+
+/* act: one call's events as the role's application takes them (the file's header), what it did hashed in.
+ *   c  the connection; a  its application; server  its role; events, count  the call's; h  the hash so far; strict
+ *   check the consumption's answers (the run's; the recording's take whatever comes). Returns the hash. */
+static uint64_t act(httpasm_quic_connection *c, struct app *a, int server, const httpasm_quic_event *events, int64_t count,
+                    uint64_t h, int strict)
+{
+    for (int64_t i = 0; i < count; i++) {
+        const httpasm_quic_event *e = &events[i];
+        if (e->kind == HTTPASM_QUIC_EVENT_CONNECTED && !server && !a->requested) {
+            a->requested = 1;
+            int64_t bidi = httpasm_quic_stream_open(c, 0);
+            int64_t uni = httpasm_quic_stream_open(c, 1);
+            int wrote = bidi < 0 ? -2 : httpasm_quic_stream_write(c, (uint64_t)bidi, request, sizeof request, 1);
+            int wrote_uni = uni < 0 ? -2 : httpasm_quic_stream_write(c, (uint64_t)uni, request, 100, 1);
+            int64_t datagram = httpasm_quic_datagram_send(c, request, 8);
+            h = mix(h, &bidi, 8);
+            h = mix(h, &uni, 8);
+            h = mix(h, &wrote, 4);
+            h = mix(h, &wrote_uni, 4);
+            h = mix(h, &datagram, 8);
+        } else if (e->kind == HTTPASM_QUIC_EVENT_STREAM) {
+            /* Consumed at once: octets just told are the caller's to consume while the connection is open - accepted,
+             * if its receiving part was reset meanwhile, as changing nothing. Not required of an event of none (a FIN
+             * alone may have ended its stream already), nor of a stream a STREAM_RESET later in the same array ended
+             * (the reset is the receive's, before the application's turn: such a stream may be gone already). */
+            int open = httpasm_quic_state(c) <= HTTPASM_QUIC_STATE_CONNECTED;
+            int reset_later = 0;
+            for (int64_t j = i + 1; j < count; j++)
+                reset_later |= events[j].kind == HTTPASM_QUIC_EVENT_STREAM_RESET && events[j].a == e->a;
+            int consumed = httpasm_quic_stream_consumed(c, e->a, e->length);
+            FUZZ_CHECK(!strict || !open || e->length == 0 || reset_later || consumed == 0,
+                       "consuming %llu octets just told on stream %llu: %d", (unsigned long long)e->length,
+                       (unsigned long long)e->a, consumed);
+            h = mix(h, &consumed, 4);
+            /* A server echoes the client's bidirectional streams (ID's low bits 0: client-initiated, bidirectional). */
+            if (server && (e->a & 3) == 0 && a->used + e->length <= ARENA) {
+                uint8_t *copy = a->arena + a->used;
+                if (e->length > 0)
+                    memcpy(copy, e->data, e->length);
+                a->used += e->length;
+                int fin = (e->flags & HTTPASM_QUIC_EF_FIN) != 0;
+                int wrote = e->length == 0 && !fin ? -2 : httpasm_quic_stream_write(c, e->a, copy, e->length, fin);
+                h = mix(h, &wrote, 4);
+            }
+        } else if (e->kind == HTTPASM_QUIC_EVENT_DATAGRAM && server) {
+            int64_t datagram = httpasm_quic_datagram_send(c, e->length == 0 ? request : e->data, e->length);
+            h = mix(h, &datagram, 8);
+        }
+    }
+    return h;
 }
 
 /* split: a send's burst cut into its datagrams, each appended to the recording from that sender at that time.
@@ -206,21 +297,25 @@ static void capture(const httpasm_quic_connection *c, struct peer *p)
     }
 }
 
-/* drive: one connection of a role taking a datagram (accept when it is a server's first), then sending what it owes
- * (its datagrams recorded when asked, else dropped). Returns the receive's answer (accept's for the first). */
+/* drive: one connection of a role taking a datagram (accept when it is a server's first), its application acting on
+ * the events (4b), then sending what it owes (its datagrams recorded when asked, else dropped) and running its timers
+ * (their events acted on too). Returns the receive's answer (accept's for the first). */
 static int64_t drive(httpasm_quic_connection *c, uint8_t *memory, int server, int first, const uint8_t *octets, size_t n,
                      uint64_t time, int record)
 {
     static uint8_t copy[DATAGRAM_MAX];
     static uint8_t burst_out[OUT_ROOM];
     httpasm_quic_event events[HTTPASM_QUIC_EVENTS_MIN];
+    struct app *a = server ? &server_app : &client_app;
     int64_t answer;
     memcpy(copy, octets, n);
-    if (server && first)
+    if (server && first) {
         answer = httpasm_quic_accept(c, &server_config, memory, server_config.memory, copy, n, &server_path, time);
-    else
+    } else {
         answer = httpasm_quic_receive(c, copy, n, server ? &server_path : &client_path, 0, time, events,
                                       HTTPASM_QUIC_EVENTS_MIN);
+        act(c, a, server, events, answer, 0, 0);
+    }
     for (int round = 0; round < SENDS_MAX; round++) {
         httpasm_quic_burst burst;
         int64_t sent = httpasm_quic_send(c, burst_out, sizeof burst_out, time, &burst);
@@ -229,7 +324,8 @@ static int64_t drive(httpasm_quic_connection *c, uint8_t *memory, int server, in
         if (record)
             split(burst_out, &burst, !server, time);
     }
-    httpasm_quic_expire(c, time, events, HTTPASM_QUIC_EVENTS_MIN);   /* (as run's turn does: the same states) */
+    int64_t told = httpasm_quic_expire(c, time, events, HTTPASM_QUIC_EVENTS_MIN);   /* (as run's turn does: the same states) */
+    act(c, a, server, events, told, 0, 0);
     return answer;
 }
 
@@ -243,6 +339,8 @@ static void record_connection(void)
     if (client_memory == NULL || server_memory == NULL)
         abort();
     client_counter = server_counter = 0;
+    client_app.used = server_app.used = 0;          /* (4b) the applications afresh: the client's request goes */
+    client_app.requested = server_app.requested = 0;
     httpasm_tls13_client_options options = { .server_name = "fuzz", .server_name_length = 4 };
     if (httpasm_quic_connect(&client, &client_config, client_memory, client_config.memory, &client_path, &options, START) != 0)
         abort();
@@ -405,6 +503,8 @@ static void setup(void)
     room_size = server_config.memory > client_config.memory ? server_config.memory : client_config.memory;
     memory_room = guarded(room_size);
     out = guarded(OUT_ROOM);
+    for (size_t i = 0; i < sizeof request; i++)
+        request[i] = (uint8_t)(i * 7 + 1);
     record_connection();
     /* the prefixes: by the peer's datagrams delivered - none, the first flight (up to the receiver's first answer),
      * all */
@@ -434,14 +534,12 @@ static void setup(void)
         write_seeds(seeds);
 }
 
-/* One run's observations, hashed (FNV-1a) for the tiers' comparison. */
-static uint64_t mix(uint64_t h, const void *p, size_t n)
-{
-    const uint8_t *b = p;
-    for (size_t i = 0; i < n; i++)
-        h = (h ^ b[i]) * 0x100000001b3ull;
-    return h;
-}
+/* (4b) A stream as the checks follow it: its octets told so far, its FIN, the last ACKED count. */
+struct seen_stream {
+    uint64_t id;
+    uint64_t told, acked;
+    int used, fin;
+};
 
 /* The connection under test's life as the checks follow it. */
 struct life {
@@ -449,21 +547,82 @@ struct life {
     int connected, closed;                          /* the events seen */
     int started;                                    /* a server's accept took its first datagram */
     uint64_t hash;
+    struct seen_stream streams[SEEN_MAX];           /* (4b) the first SEEN_MAX streams events named */
 };
 
+/* seen: the stream's entry, claimed on its first event; NULL once SEEN_MAX streams are followed (later ones go
+ * unchecked: a run rarely names that many).
+ *   l  the life; id  the stream. */
+static struct seen_stream *seen(struct life *l, uint64_t id)
+{
+    for (int i = 0; i < SEEN_MAX; i++) {
+        struct seen_stream *s = &l->streams[i];
+        if (s->used && s->id == id)
+            return s;
+        if (!s->used) {
+            *s = (struct seen_stream){ .id = id, .used = 1 };
+            return s;
+        }
+    }
+    return NULL;
+}
+
+/* stream_rules: (4b) one stream event checked by its kind's rules (the file's header).
+ *   l  the life; server  the role; e  the event. */
+static void stream_rules(struct life *l, int server, const httpasm_quic_event *e)
+{
+    uint64_t id = e->a;                             /* (a stream's ID for STREAM .. ACKED alone: STREAMS and DATAGRAM
+                                                       carry other values there, and claim no entry) */
+    int ours = (int)(id & 1) == server;             /* the initiator bit: 0 a client's, 1 a server's */
+    int uni = (id & 2) != 0;
+    struct seen_stream *s = e->kind <= HTTPASM_QUIC_EVENT_ACKED ? seen(l, id) : NULL;
+    switch (e->kind) {
+    case HTTPASM_QUIC_EVENT_STREAM:
+        FUZZ_CHECK(!(ours && uni), "STREAM on our own unidirectional stream %llu", (unsigned long long)id);
+        FUZZ_CHECK(e->length == 0 || e->data != NULL, "STREAM of %llu octets at NULL", (unsigned long long)e->length);
+        if (s != NULL) {
+            FUZZ_CHECK(!s->fin, "STREAM on stream %llu after its FIN", (unsigned long long)id);
+            FUZZ_CHECK(e->b == s->told, "STREAM on stream %llu at %llu after %llu octets told", (unsigned long long)id,
+                       (unsigned long long)e->b, (unsigned long long)s->told);
+            s->told += e->length;
+            s->fin = (e->flags & HTTPASM_QUIC_EF_FIN) != 0;
+        }
+        break;
+    case HTTPASM_QUIC_EVENT_STREAM_RESET:
+        FUZZ_CHECK(!(ours && uni), "STREAM_RESET on our own unidirectional stream %llu", (unsigned long long)id);
+        break;
+    case HTTPASM_QUIC_EVENT_STOP_SENDING:
+        FUZZ_CHECK(!(!ours && uni), "STOP_SENDING on the peer's unidirectional stream %llu", (unsigned long long)id);
+        break;
+    case HTTPASM_QUIC_EVENT_ACKED:
+        FUZZ_CHECK(!(!ours && uni), "ACKED on the peer's unidirectional stream %llu", (unsigned long long)id);
+        if (s != NULL) {
+            FUZZ_CHECK(e->b >= s->acked, "ACKED on stream %llu went back from %llu to %llu", (unsigned long long)id,
+                       (unsigned long long)s->acked, (unsigned long long)e->b);
+            s->acked = e->b;
+        }
+        break;
+    case HTTPASM_QUIC_EVENT_DATAGRAM:
+        FUZZ_CHECK(e->length < DATAGRAM_FRAME_MAX, "a DATAGRAM of %llu octets", (unsigned long long)e->length);
+        break;
+    }
+}
+
 /* observe: one call's events and the state after it, checked and hashed.
- *   l  the life; server  the role; answer  the call's; events  its events. */
-static void observe(struct life *l, int server, int64_t answer, const httpasm_quic_event *events)
+ *   l  the life; server  the role; answer  the call's; events  its events; capacity  the array's size. */
+static void observe(struct life *l, int server, int64_t answer, const httpasm_quic_event *events, int capacity)
 {
     int state = httpasm_quic_state(&under_test);
     FUZZ_CHECK(state >= HTTPASM_QUIC_STATE_HANDSHAKE && state <= HTTPASM_QUIC_STATE_CLOSED, "state %d", state);
     FUZZ_CHECK(state >= l->state, "the state went back from %d to %d", l->state, state);
-    FUZZ_CHECK(answer >= -1 && answer <= HTTPASM_QUIC_EVENTS_MIN, "an answer of %lld", (long long)answer);
+    FUZZ_CHECK(answer >= -1 && answer <= capacity, "an answer of %lld for %d events", (long long)answer, capacity);
     for (int64_t i = 0; i < answer; i++) {
         uint32_t kind = events[i].kind;
-        FUZZ_CHECK(kind >= HTTPASM_QUIC_EVENT_CONNECTED && kind <= HTTPASM_QUIC_EVENT_SESSION, "event kind %u", kind);
-        FUZZ_CHECK(!server || kind == HTTPASM_QUIC_EVENT_CONNECTED || kind == HTTPASM_QUIC_EVENT_CLOSED,
+        FUZZ_CHECK(kind >= HTTPASM_QUIC_EVENT_CONNECTED && kind <= HTTPASM_QUIC_EVENT_DATAGRAM, "event kind %u", kind);
+        FUZZ_CHECK(!server || (kind != HTTPASM_QUIC_EVENT_NEW_TOKEN && kind != HTTPASM_QUIC_EVENT_SESSION),
                    "a server's event of kind %u", kind);
+        if (kind >= HTTPASM_QUIC_EVENT_STREAM)
+            stream_rules(l, server, &events[i]);
         if (kind == HTTPASM_QUIC_EVENT_CONNECTED) {
             FUZZ_CHECK(!l->connected, "CONNECTED twice");
             l->connected = 1;
@@ -484,9 +643,10 @@ static void observe(struct life *l, int server, int64_t answer, const httpasm_qu
     l->state = state;
 }
 
-/* turn: the connection under test sends what it owes and runs its timers, both checked and hashed.
- *   l  the life; server  the role; time  now. */
-static void turn(struct life *l, int server, uint64_t time)
+/* turn: the connection under test sends what it owes and runs its timers, both checked and hashed, the timers' events
+ * acted on by its application (4b).
+ *   l  the life; server  the role; time  now; capacity  the expire's events array. */
+static void turn(struct life *l, int server, uint64_t time, int capacity)
 {
     for (int round = 0; round < SENDS_MAX; round++) {
         httpasm_quic_burst burst;
@@ -502,20 +662,23 @@ static void turn(struct life *l, int server, uint64_t time)
                    (unsigned long long)burst.size, (unsigned long long)burst.length, (long long)sent);
         l->hash = mix(l->hash, out, (size_t)sent);
     }
-    httpasm_quic_event events[HTTPASM_QUIC_EVENTS_MIN];
+    httpasm_quic_event events[EVENTS_MAX];
     int closed = httpasm_quic_state(&under_test) == HTTPASM_QUIC_STATE_CLOSED;
-    int64_t answer = httpasm_quic_expire(&under_test, time, events, HTTPASM_QUIC_EVENTS_MIN);
+    int64_t answer = httpasm_quic_expire(&under_test, time, events, (size_t)capacity);
     FUZZ_CHECK(closed == (answer == -1), "expire answered %lld (closed: %d)", (long long)answer, closed);
-    observe(l, server, answer, events);
+    observe(l, server, answer, events, capacity);
+    l->hash = act(&under_test, &test_app, server, events, answer, l->hash, 1);
 }
 
-/* deliver: one datagram to the connection under test (accept for a server's first), checked, then its turn.
- *   l  the life; server  the role; octets, n  the datagram; time  now. Returns 0, or -1 when a server's accept refused
- *   it (no connection: the input ends). */
-static int deliver(struct life *l, int server, const uint8_t *octets, size_t n, uint64_t time)
+/* deliver: one datagram to the connection under test (accept for a server's first), checked, its events acted on by
+ * its application (4b), then its turn.
+ *   l  the life; server  the role; octets, n  the datagram; time  now; capacity  the calls' events arrays
+ *   (HTTPASM_QUIC_EVENTS_MIN .. EVENTS_MAX). Returns 0, or -1 when a server's accept refused it (no connection: the
+ *   input ends). */
+static int deliver(struct life *l, int server, const uint8_t *octets, size_t n, uint64_t time, int capacity)
 {
     uint8_t *placed = fuzz_place(octets, n);
-    httpasm_quic_event events[HTTPASM_QUIC_EVENTS_MIN];
+    httpasm_quic_event events[EVENTS_MAX];
     if (server && !l->started) {
         server_counter = 0;
         int answer = httpasm_quic_accept(&under_test, &server_config, memory_room + room_size - server_config.memory,
@@ -525,15 +688,16 @@ static int deliver(struct life *l, int server, const uint8_t *octets, size_t n, 
         if (answer == -1)
             return -1;
         l->started = 1;
-        observe(l, server, 0, events);
+        observe(l, server, 0, events, capacity);
     } else {
         int closed = httpasm_quic_state(&under_test) == HTTPASM_QUIC_STATE_CLOSED;
         int64_t answer = httpasm_quic_receive(&under_test, placed, n, server ? &server_path : &client_path, 0, time, events,
-                                              HTTPASM_QUIC_EVENTS_MIN);
+                                              (size_t)capacity);
         FUZZ_CHECK(closed == (answer == -1), "receive answered %lld (closed: %d)", (long long)answer, closed);
-        observe(l, server, answer, events);
+        observe(l, server, answer, events, capacity);
+        l->hash = act(&under_test, &test_app, server, events, answer, l->hash, 1);
     }
-    turn(l, server, time);
+    turn(l, server, time, capacity);
     return 0;
 }
 
@@ -595,11 +759,15 @@ static uint64_t run(const uint8_t *data, size_t size)
 {
     const struct mode *m = &modes[data[0] % 6];
     const struct peer *p = m->server ? &of_client : &of_server;
-    struct life l = { .state = HTTPASM_QUIC_STATE_HANDSHAKE, .hash = 0xcbf29ce484222325ull };
+    static struct life l;                           /* (static: its stream table is large for a stack frame) */
+    l = (struct life){ .state = HTTPASM_QUIC_STATE_HANDSHAKE, .hash = 0xcbf29ce484222325ull };
     size_t list[RECORDED_MAX];
     size_t count = peer_datagrams(m->server, list);
     uint64_t time = START;
-    /* the prefix: the role's own start, then the peer's recorded datagrams as setup delivered them */
+    /* the prefix: the role's own start, then the peer's recorded datagrams as setup delivered them, the application
+     * afresh as setup's recording began it (the same events, the same actions: the recorded states) */
+    test_app.used = 0;
+    test_app.requested = 0;
     memset(&under_test, 0, sizeof under_test);
     if (!m->server) {
         client_counter = 0;
@@ -618,15 +786,16 @@ static uint64_t run(const uint8_t *data, size_t size)
     for (; next < m->prefix && next < count; next++) {
         const struct datagram *d = &recorded[list[next]];
         time = d->time;
-        if (deliver(&l, m->server, d->octets, d->length, time) != 0)
+        if (deliver(&l, m->server, d->octets, d->length, time, HTTPASM_QUIC_EVENTS_MIN) != 0)
             abort();                                /* the recording's own first datagram refused */
     }
-    /* the segments */
+    /* the segments, each call's events array 8, 12 or 16 by the segment's place (4b: small arrays hold data back) */
     static uint8_t datagram[FUZZ_MAX + 2048];
     size_t at = 1;
-    while (at < size) {
+    for (int segment = 0; at < size; segment++) {
         uint8_t h = data[at++];
         size_t n = 0;
+        int capacity = HTTPASM_QUIC_EVENTS_MIN + (segment % 3) * 4;
         time += STEP;
         if (h >= 0xC0) {
             if (next >= count)
@@ -666,7 +835,7 @@ static uint64_t run(const uint8_t *data, size_t size)
         }
         if (n == 0)
             continue;
-        if (deliver(&l, m->server, datagram, n, time) != 0)
+        if (deliver(&l, m->server, datagram, n, time, capacity) != 0)
             break;
     }
     if (l.started)

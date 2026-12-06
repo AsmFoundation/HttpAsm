@@ -54,7 +54,9 @@
  * M4 step 4a's Retry builder (httpasm_quic_retry's frame above the Retry tag's 5 KiB), and M4 step 4a-2's QUIC
  * connection (a server's accept and receive of a client's first flight through its own flight sent; a client's receive
  * of that flight through its Finished sent: the datagram walk, the packet, its frames and the CRYPTO intake above TLS's
- * QUIC mode) - at v1 and at the best tier:
+ * QUIC mode), and M4 step 4b's streams (a connected server taking a client's stream datagrams last first - octets held
+ * past a gap, then told from the pool - and answering on the stream; a connected client opening streams, writing and
+ * sending a DATAGRAM: the stream frames' intake, the report pass, the flow frames out) - at v1 and at the best tier:
  *   - its depth is measured: run on a painted 128 KiB stack, the lowest octet it changed;
  *   - it runs again, in a forked child, on stacks too small for that depth (from 64 octets short
  *     down to 1 KiB, every 1000 octets: the guard page sits at every kind of place in the frame),
@@ -2542,6 +2544,29 @@ static const uint8_t quic_reset_key[32] = { 's', 't', 'a', 'c', 'k', ' ', 'r', '
                                             '.', '.', '.', '.', '.', '.', '.', '.', '.', '.', '.', '.', '.', '.', '.', '!' };
 static const httpasm_quic_path quic_path = { .local = { .family = 2, .port = 443, .address = { 127, 0, 0, 1 } },
                                              .remote = { .family = 2, .port = 50000, .address = { 127, 0, 0, 2 } } };
+/* (4b) The client's datagrams once connected - its Finished, then its streams' - and what each side writes. */
+static uint8_t quic_finished[QUIC_DATAGRAMS][QUIC_DATAGRAM], quic_streams[QUIC_DATAGRAMS][QUIC_DATAGRAM];
+static size_t quic_finished_n[QUIC_DATAGRAMS], quic_streams_n[QUIC_DATAGRAMS], quic_finished_count, quic_streams_count;
+static uint8_t quic_request[3000], quic_response[1500];
+
+/* quic_params: (4b) both roles' transport parameters - an idle timeout, flow control, 100 bidirectional and 3
+ * unidirectional streams, DATAGRAM frames of up to 1,200 octets (the fuzzer's and the tests' usual ones). */
+static httpasm_quic_params quic_params(void)
+{
+    httpasm_quic_params p;
+    memset(&p, 0, sizeof p);
+    p.max_idle_timeout = 30000;
+    p.initial_max_data = 1 << 20;
+    p.initial_max_stream_data_bidi_local = 1 << 18;
+    p.initial_max_stream_data_bidi_remote = 1 << 18;
+    p.initial_max_stream_data_uni = 1 << 18;
+    p.initial_max_streams_bidi = 100;
+    p.initial_max_streams_uni = 3;
+    p.max_datagram_frame_size = 1200;
+    p.present = (1ull << 0x01) | (1ull << 0x04) | (1ull << 0x05) | (1ull << 0x06) | (1ull << 0x07) | (1ull << 0x08) | (1ull << 0x09)
+                | (1ull << 0x20);
+    return p;
+}
 
 /* quic_drain: every datagram a connection owes now, its bursts cut into datagrams appended to a list (when given) and
  * their octets to out (from out_n on, as far as out holds them). Returns how many datagrams. */
@@ -2622,20 +2647,100 @@ static void run_quic_client(void)
     httpasm_quic_wipe(&quic_connection);
 }
 
+/* quic_take: a list of recorded datagrams given to a connection in order (last first when reversed), at a time.
+ * Returns the last receive's answer. */
+static int64_t quic_take(uint8_t list[][QUIC_DATAGRAM], const size_t *lengths, size_t count, int reversed, uint64_t now)
+{
+    httpasm_quic_event events[HTTPASM_QUIC_EVENTS_MIN];
+    int64_t n = 0;
+    for (size_t k = 0; k < count; k++) {
+        size_t i = reversed ? count - 1 - k : k;
+        memcpy(quic_datagram, list[i], lengths[i]);
+        n = httpasm_quic_receive(&quic_connection, quic_datagram, lengths[i], &quic_path, 0, now, events, HTTPASM_QUIC_EVENTS_MIN);
+    }
+    return n;
+}
+
+/* run_quic_server_streams: (4b) a server connection brought to connected on the recorded handshake (accept, the
+ * client's first flight, its own flight sent, the client's Finished), then taking the client's stream datagrams last
+ * first - a stream's later octets held past the gap, told from the pool once the first datagram comes, the events array
+ * the minimum (4 for data: the rest waits for the report pass) - and answering 1,500 octets with the FIN on stream 0.
+ * result: the datagrams its answer sent; -2 when accept refused. */
+static void run_quic_server_streams(void)
+{
+    tls_counter = 1000;
+    out_n = 0;
+    memcpy(quic_datagram, quic_from_client[0], quic_from_client_n[0]);
+    if (httpasm_quic_accept(&quic_connection, &quic_server_config, quic_memory, quic_server_config.memory, quic_datagram,
+                            quic_from_client_n[0], &quic_path, 2000) != 0) {
+        result = -2;
+        return;
+    }
+    quic_take(quic_from_client + 1, quic_from_client_n + 1, quic_from_client_count - 1, 0, 2000);
+    quic_drain(&quic_connection, 2000, NULL, NULL, NULL);
+    quic_take(quic_finished, quic_finished_n, quic_finished_count, 0, 4000);
+    quic_drain(&quic_connection, 4000, NULL, NULL, NULL);
+    quic_take(quic_streams, quic_streams_n, quic_streams_count, 1, 5000);
+    httpasm_quic_event events[HTTPASM_QUIC_EVENTS_MIN];
+    httpasm_quic_expire(&quic_connection, 5000, events, HTTPASM_QUIC_EVENTS_MIN);   /* (what waited for an event) */
+    httpasm_quic_stream_write(&quic_connection, 0, quic_response, sizeof quic_response, 1);
+    out_n = 0;
+    result = (long)quic_drain(&quic_connection, 5000, NULL, NULL, NULL);
+    httpasm_quic_wipe(&quic_connection);
+}
+
+/* run_quic_client_streams: (4b) a client connection brought to connected on the recorded server flight (its Finished
+ * sent), then opening a bidirectional stream with 3,000 octets and the FIN, a unidirectional one with 100, and sending an
+ * 8-octet DATAGRAM. result: the datagrams sent; -2 when connect refused, -3 when a stream call refused. */
+static void run_quic_client_streams(void)
+{
+    tls_counter = 0;
+    out_n = 0;
+    httpasm_tls13_client_options options = { .server_name = "localhost", .server_name_length = 9 };
+    if (httpasm_quic_connect(&quic_connection, &quic_client_config, quic_memory, quic_client_config.memory, &quic_path, &options,
+                             1000) != 0) {
+        result = -2;
+        return;
+    }
+    quic_drain(&quic_connection, 1000, NULL, NULL, NULL);
+    quic_take(quic_from_server, quic_from_server_n, quic_from_server_count, 0, 3000);
+    quic_drain(&quic_connection, 3000, NULL, NULL, NULL);   /* its Finished */
+    int64_t bidi = httpasm_quic_stream_open(&quic_connection, 0);
+    int64_t uni = httpasm_quic_stream_open(&quic_connection, 1);
+    if (bidi < 0 || uni < 0 || httpasm_quic_stream_write(&quic_connection, (uint64_t)bidi, quic_request, sizeof quic_request, 1) != 0
+        || httpasm_quic_stream_write(&quic_connection, (uint64_t)uni, quic_request, 100, 1) != 0
+        || httpasm_quic_datagram_send(&quic_connection, quic_request, 8) < 0) {
+        result = -3;
+        httpasm_quic_wipe(&quic_connection);
+        return;
+    }
+    out_n = 0;
+    result = (long)quic_drain(&quic_connection, 3000, NULL, NULL, NULL);
+    httpasm_quic_wipe(&quic_connection);
+}
+
 /* prepare_quic: the QUIC configurations over step 3's TLS ones (prepare_tls_quic's), the client's first flight and the
- * server's answer recorded, and the proof that both runs close (the server answers; the client connects). Returns 0, or
- * 1 with the reason printed. */
+ * server's answer recorded, and the proof that both runs close (the server answers; the client connects); (4b) the
+ * client's Finished and stream datagrams recorded, and the proof that both stream runs send. Returns 0, or 1 with the
+ * reason printed. */
 static int prepare_quic(void)
 {
     quic_from_client_count = quic_from_server_count = 0;    /* (prepared again at each tier: recorded afresh) */
+    quic_finished_count = quic_streams_count = 0;
     memset(&quic_server_config, 0, sizeof quic_server_config);
     quic_server_config.flags = HTTPASM_QUIC_CF_SERVER;
     quic_server_config.tls_server = &tls_quic_server_config;
     quic_server_config.random = tls_draw;
     quic_server_config.reset_key = quic_reset_key;
+    quic_server_config.params = quic_params();
     memset(&quic_client_config, 0, sizeof quic_client_config);
     quic_client_config.tls_client = &tls_quic_client_config;
     quic_client_config.random = tls_draw;
+    quic_client_config.params = quic_params();
+    for (size_t i = 0; i < sizeof quic_request; i++)
+        quic_request[i] = (uint8_t)(i * 13 + 5);
+    for (size_t i = 0; i < sizeof quic_response; i++)
+        quic_response[i] = (uint8_t)(i * 3 + 1);
     if (httpasm_quic_config_init(&quic_server_config) != 0 || httpasm_quic_config_init(&quic_client_config) != 0
         || quic_server_config.memory > sizeof quic_memory || quic_client_config.memory > sizeof quic_memory) {
         fprintf(stderr, "stack: the QUIC connection's configurations were refused (or need more memory)\n");
@@ -2678,6 +2783,43 @@ static int prepare_quic(void)
     run_quic_client();
     if (result != 1 || out_n == 0) {
         fprintf(stderr, "stack: the QUIC client did not connect on the server's flight (%ld, %zu octets out)\n", result, out_n);
+        return 1;
+    }
+    /* (4b) the client connected again (its counter at 0: the same flight), its Finished recorded, then its streams' */
+    tls_counter = 0;
+    httpasm_tls13_client_options again = { .server_name = "localhost", .server_name_length = 9 };
+    if (httpasm_quic_connect(&quic_connection, &quic_client_config, quic_memory, quic_client_config.memory, &quic_path, &again,
+                             1000) != 0) {
+        fprintf(stderr, "stack: the QUIC client refused to connect again\n");
+        return 1;
+    }
+    out_n = 0;
+    quic_drain(&quic_connection, 1000, NULL, NULL, NULL);
+    quic_take(quic_from_server, quic_from_server_n, quic_from_server_count, 0, 3000);
+    quic_drain(&quic_connection, 3000, quic_finished, quic_finished_n, &quic_finished_count);
+    int64_t bidi = httpasm_quic_stream_open(&quic_connection, 0);
+    int64_t uni = httpasm_quic_stream_open(&quic_connection, 1);
+    if (bidi != 0 || uni != 2 || httpasm_quic_stream_write(&quic_connection, 0, quic_request, sizeof quic_request, 1) != 0
+        || httpasm_quic_stream_write(&quic_connection, 2, quic_request, 100, 1) != 0
+        || httpasm_quic_datagram_send(&quic_connection, quic_request, 8) < 0) {
+        fprintf(stderr, "stack: the QUIC client's streams were refused (%lld, %lld)\n", (long long)bidi, (long long)uni);
+        return 1;
+    }
+    quic_drain(&quic_connection, 3000, quic_streams, quic_streams_n, &quic_streams_count);
+    httpasm_quic_wipe(&quic_connection);
+    if (quic_finished_count == 0 || quic_streams_count < 3) {
+        fprintf(stderr, "stack: the QUIC client sent %zu datagrams with its Finished and %zu with its streams (3 at least)\n",
+                quic_finished_count, quic_streams_count);
+        return 1;
+    }
+    run_quic_server_streams();
+    if (result <= 0) {
+        fprintf(stderr, "stack: the QUIC server's stream run sent nothing (%ld)\n", result);
+        return 1;
+    }
+    run_quic_client_streams();
+    if (result <= 0) {
+        fprintf(stderr, "stack: the QUIC client's stream run sent nothing (%ld)\n", result);
         return 1;
     }
     return 0;
@@ -3067,6 +3209,10 @@ static const stack_call calls[] = {
       run_quic_server },
     { "quic client: the server's flight through its Finished sent (M4 step 4a-2: the walk, the AEAD, CRYPTO, TLS's QUIC mode)",
       run_quic_client },
+    { "quic server: stream datagrams last first, held and told from the pool, answered (M4 step 4b: intake, report, flow out)",
+      run_quic_server_streams },
+    { "quic client: streams opened and written, a DATAGRAM, sent (M4 step 4b: the flow frames, STREAM and DATAGRAM out)",
+      run_quic_client_streams },
 };
 
 /* ---- running a call on a stack of our own ---- */

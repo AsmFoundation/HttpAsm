@@ -10,7 +10,8 @@
 ; client's remembered parameters and token, the CRYPTO send areas (Initial and Handshake each TLS's
 ; whole output span: a flight fits; 1-RTT the tickets' room), the CRYPTO rings (a server's Initial
 ; one large enough for TLS's largest message: it holds the first ClientHello whole), the received
-; ranges and the sent records.
+; ranges and the sent records, the held packets, and (4b) the stream slots with their segment
+; rings, the ID index, the reassembly pool and its chunks, the frame records, the DATAGRAM queue.
 ;
 ; Tokens (RFC 9000 8.1.2-8.1.4): a server seals what it needs to know again with
 ; httpasm_quic_token_seal under config->token_key, the client's address as associated data (a
@@ -41,6 +42,14 @@ extern ha_quic_initial_keys
 extern ha_quic_pump
 extern ha_quic_discard
 extern ha_quic_datagram
+extern ha_quic_streams_setup
+extern ha_quic_peer_limits
+extern ha_quic_early_limits
+extern ha_quic_early_check
+extern ha_quic_early_rejected
+extern ha_quic_pending
+extern ha_quic_reclaim
+extern ha_quic_report
 
 QT_FRAME            equ 128         ; ha_quic_token_in's frame: the address (20) at 0, the token (83) at 32
 QS_SESSION_MAGIC    equ 0x314E5351  ; "QSN1" as a little-endian dword: a QUIC session's trailer
@@ -82,9 +91,11 @@ ha_quic_pow2:
 ;   carving. Out: rax the octets the memory must hold (each region 16-aligned). When carving it
 ;   sets the connection's pointers: .tls_memory's place (returned in rdx), the key slots, the
 ;   parameters' area, the version list, the remembered parameters, the token, the close's reason
-;   (QC_REASON_MAX octets), the CRYPTO streams'
-;   areas, rings and rooms, the received ranges, the sent rings with their capacities, and the
-;   held packets' slots.
+;   (QC_REASON_MAX octets), the CRYPTO streams' areas, rings and rooms, the received ranges, the
+;   sent rings with their capacities, the held packets' slots, and (4b) the stream slots (.streams,
+;   .slot_count; their segment rings after them), the ID index (.stream_hash, .hash_mask), the
+;   pool, its chunks and their free map (.chunk_map), the frame records, the DATAGRAM queue (.dgram,
+;   .dgram_room).
 ;   Clobbers rcx, rdx, r8-r11.
 ; -----------------------------------------------------------------------------
 global ha_quic_layout:function hidden (ha_quic_layout.end - ha_quic_layout)
@@ -222,7 +233,7 @@ ha_quic_layout:
     mov     [rbx + ha_quic_conn.spaces + r8 + ha_quic_space.sent], r9
     mov     [rbx + ha_quic_conn.spaces + r8 + ha_quic_space.sent_capacity], eax
 .sent_next:
-    shl     eax, 5                          ; (32 octets a record)
+    shl     eax, HA_QUIC_RECORD_SHIFT
     add     r14, rax
     inc     ecx
     cmp     ecx, QS_COUNT
@@ -234,6 +245,99 @@ ha_quic_layout:
     mov     [rbx + ha_quic_conn.held], rax
 .held:
     add     r14, HA_QUIC_HELD * HA_QUIC_HELD_SLOT
+    ; (4b) The stream slots - the peer's bidi and uni ones (our initial_max_streams_*), then ours -
+    ; and their segment rings right after them (ha_quic_streams_setup finds slot i's there).
+    mov     r8, [r12 + httpasm_quic_config.params + httpasm_quic_params.initial_max_streams_bidi]
+    add     r8, [r12 + httpasm_quic_config.params + httpasm_quic_params.initial_max_streams_uni]
+    mov     eax, [r12 + httpasm_quic_config.streams]
+    add     r8, rax                         ; the slots (config_init bounded them)
+    test    r13, r13
+    jz      .slots
+    lea     rax, [r13 + r14]
+    mov     [rbx + ha_quic_conn.streams], rax
+    mov     [rbx + ha_quic_conn.slot_count], r8d
+.slots:
+    mov     rax, r8
+    shl     rax, 8                          ; (256 octets a slot)
+    add     r14, rax
+    mov     eax, [r12 + httpasm_quic_config.segments]
+    shl     rax, 4                          ; (16 octets a segment)
+    imul    rax, r8
+    add     rax, 15
+    and     rax, -16
+    add     r14, rax
+    ; The ID index: dwords, a power of two at least twice the slots (probes stay short, an empty
+    ; entry always ends one).
+    lea     rax, [r8 + r8]
+    call    ha_quic_pow2
+    test    r13, r13
+    jz      .index
+    lea     rcx, [r13 + r14]
+    mov     [rbx + ha_quic_conn.stream_hash], rcx
+    lea     ecx, [rax - 1]
+    mov     [rbx + ha_quic_conn.hash_mask], ecx
+    ; The home's bits (quic_stream.asm's ha_quic_stream_find): the ID times the golden ratio's
+    ; product, bits 32 and up for an index of up to 2^HA_QUIC_HASH_LOW_BITS entries - sequential IDs
+    ; of a kind land in distinct entries there - and its top bits above, where bits 32 and up
+    ; cluster (measured for windows of sequential IDs at half load: 1.00-1.32 probes a lookup both
+    ; ways up to 8,192 entries, then 1.14 / 1.68 / 2.78 / 5.01 against the top bits' 1.00-1.35 at
+    ; 16,384 to 131,072 - scratch hash_window.py of M4 step 4b).
+    bsf     ecx, eax                        ; log2 of the entries (a power of two)
+    mov     edx, 32
+    cmp     ecx, HA_QUIC_HASH_LOW_BITS
+    jbe     .shift_chosen
+    mov     edx, 64
+    sub     edx, ecx
+.shift_chosen:
+    mov     [rbx + ha_quic_conn.hash_shift], edx
+.index:
+    shl     rax, 2
+    add     rax, 15
+    and     rax, -16
+    add     r14, rax
+    ; The reassembly pool's blocks, then a chunk record for each.
+    mov     eax, [r12 + httpasm_quic_config.reassembly]
+    test    r13, r13
+    jz      .pool
+    lea     rcx, [r13 + r14]
+    mov     [rbx + ha_quic_conn.pool], rcx
+    add     rcx, rax
+    mov     [rbx + ha_quic_conn.chunks], rcx
+.pool:
+    add     r14, rax
+    shr     eax, 8                          ; (a chunk per HTTPASM_QUIC_POOL_BLOCK)
+    mov     ecx, eax
+    shl     eax, 5                          ; (32 octets a chunk record)
+    add     r14, rax
+    ; The chunks' free map: a bit a chunk, in whole qwords.
+    test    r13, r13
+    jz      .map
+    lea     rax, [r13 + r14]
+    mov     [rbx + ha_quic_conn.chunk_map], rax
+.map:
+    lea     eax, [rcx + 63]
+    shr     eax, 6
+    shl     eax, 3
+    add     rax, 15
+    and     rax, -16
+    add     r14, rax
+    ; The frame records, then the DATAGRAM queue.
+    test    r13, r13
+    jz      .sframes
+    lea     rcx, [r13 + r14]
+    mov     [rbx + ha_quic_conn.sframes], rcx
+.sframes:
+    add     r14, HA_QUIC_SFRAMES * ha_quic_sframe_size
+    mov     eax, [r12 + httpasm_quic_config.datagram_room]
+    test    r13, r13
+    jz      .datagrams
+    lea     rcx, [r13 + r14]
+    mov     [rbx + ha_quic_conn.dgram], rcx
+    mov     [rbx + ha_quic_conn.dgram_room], eax
+.datagrams:
+    add     rax, 15
+    and     rax, -16
+    add     r14, rax
     mov     rax, r14
     mov     rdx, r13                        ; TLS's memory's place
     pop     r14
@@ -388,6 +492,55 @@ httpasm_quic_config_init:
     jc      .limit_given
     mov     qword [r12 + httpasm_quic_config.params + httpasm_quic_params.active_connection_id_limit], HTTPASM_QUIC_TP_DEFAULT_CID_LIMIT
 .limit_given:
+    ; (4b) The streams: ours open at once (0: 16), the writes each keeps (0: 8; 4,096 at most), the
+    ; reassembly pool (0: 32,768; up to whole blocks; 64 MiB at most), the DATAGRAM queue (0: 4,096
+    ; when we take DATAGRAM frames - an endpoint that does likely sends them too - else none; 16 MiB at
+    ; most); and every slot together - the peer's (what our parameters let it open) and ours - within
+    ; HTTPASM_QUIC_SLOTS_MAX, so the index's dwords and the slots' arithmetic cannot overflow.
+    mov     eax, [r12 + httpasm_quic_config.streams]
+    test    eax, eax
+    jnz     .streams_given
+    mov     eax, HTTPASM_QUIC_DEFAULT_STREAMS
+    mov     [r12 + httpasm_quic_config.streams], eax
+.streams_given:
+    mov     rcx, [r12 + httpasm_quic_config.params + httpasm_quic_params.initial_max_streams_bidi]
+    cmp     rcx, HTTPASM_QUIC_SLOTS_MAX
+    ja      .refused
+    mov     rdx, [r12 + httpasm_quic_config.params + httpasm_quic_params.initial_max_streams_uni]
+    cmp     rdx, HTTPASM_QUIC_SLOTS_MAX
+    ja      .refused
+    add     rcx, rdx
+    add     rcx, rax
+    cmp     rcx, HTTPASM_QUIC_SLOTS_MAX
+    ja      .refused
+    mov     eax, [r12 + httpasm_quic_config.segments]
+    test    eax, eax
+    jnz     .segments_given
+    mov     eax, HTTPASM_QUIC_DEFAULT_SEGMENTS
+    mov     [r12 + httpasm_quic_config.segments], eax
+.segments_given:
+    cmp     eax, 4096
+    ja      .refused
+    mov     eax, [r12 + httpasm_quic_config.reassembly]
+    test    eax, eax
+    jnz     .pool_given
+    mov     eax, HTTPASM_QUIC_DEFAULT_POOL
+.pool_given:
+    cmp     eax, 1 << 26
+    ja      .refused
+    add     eax, HTTPASM_QUIC_POOL_BLOCK - 1
+    and     eax, -HTTPASM_QUIC_POOL_BLOCK
+    mov     [r12 + httpasm_quic_config.reassembly], eax
+    mov     eax, [r12 + httpasm_quic_config.datagram_room]
+    test    eax, eax
+    jnz     .datagrams_given
+    cmp     qword [r12 + httpasm_quic_config.params + httpasm_quic_params.max_datagram_frame_size], 0
+    je      .datagrams_given
+    mov     eax, HTTPASM_QUIC_DEFAULT_DATAGRAMS
+    mov     [r12 + httpasm_quic_config.datagram_room], eax
+.datagrams_given:
+    cmp     eax, 1 << 24
+    ja      .refused
     mov     rdi, r12
     xor     esi, esi
     call    ha_quic_layout
@@ -477,6 +630,7 @@ ha_quic_setup:
     add     rdx, ha_quic_space_size
     dec     ecx
     jnz     .spaces
+    call    ha_quic_streams_setup           ; (4b) the slots free, the index empty, our limits
     ; The greased QUIC Bit's state (RFC 9287 3: unpredictable per packet): eight octets of the
     ; random source, never zero (xorshift's one fixed point). A source that fails fails the
     ; connection here, before anything was drawn for its IDs.
@@ -715,6 +869,17 @@ httpasm_quic_connect:
     call    ha_quic_pump                    ; the ClientHello into the Initial stream; a 0-RTT key
     test    eax, eax
     jnz     .refused
+    ; (4b) 0-RTT is offered when TLS made its key (a session that allows it); then the remembered
+    ; parameters are the limits until the server's own come (RFC 9000 7.4.1).
+    test    dword [rbx + ha_quic_conn.flags], QF_EARLY
+    jz      .started
+    cmp     qword [rbx + ha_quic_conn.keys_tx + HTTPASM_QUIC_EARLY * 8], 0
+    jne     .early
+    and     dword [rbx + ha_quic_conn.flags], ~QF_EARLY
+    jmp     .started
+.early:
+    call    ha_quic_early_limits
+.started:
     xor     eax, eax
 .done:
     pop     r15
@@ -1467,7 +1632,8 @@ ha_quic_drain:
 
 ; -----------------------------------------------------------------------------
 ; ha_quic_connected - TLS's handshake completed (RFC 9001 4.1.1): QF_COMPLETE; a client's
-; peer parameters - authenticated now (RFC 9001 4.1.3) - checked (ha_quic_peer_params); a server's
+; peer parameters - authenticated now (RFC 9001 4.1.3) - checked (ha_quic_peer_params), and (4b) its
+; 0-RTT's outcome acted on (ha_quic_early_check, ha_quic_early_rejected: EF_REJECTED); a server's
 ; handshake confirmed at once (4.1.2), its Handshake keys discarded (4.9.2), HANDSHAKE_DONE and, with
 ; a token key, a NEW_TOKEN owed; CONNECTED given with the protocol and the version.
 ;   In: rbx the connection, edx TLS's CONNECTED flags. Out: eax 0 or -error (the peer's parameters'
@@ -1486,6 +1652,18 @@ ha_quic_connected:
     call    ha_quic_peer_params
     test    eax, eax
     jnz     .out
+    ; (4b) 0-RTT's outcome: accepted - none of the server's limits below what it may have been used
+    ; under; refused - every stream reset (RFC 9001 4.6.2).
+    test    dword [rbx + ha_quic_conn.flags], QF_EARLY
+    jz      .told
+    test    r12d, HTTPASM_TLS_EVENT_EARLY_ACCEPTED
+    jz      .refused_early
+    call    ha_quic_early_check
+    test    eax, eax
+    jnz     .out
+    jmp     .told
+.refused_early:
+    call    ha_quic_early_rejected
     jmp     .told
 .server:
     or      dword [rbx + ha_quic_conn.flags], QF_CONFIRMED | QF_DONE_OWED
@@ -1511,8 +1689,17 @@ ha_quic_connected:
     or      edx, HTTPASM_QUIC_EF_RESUMED
 .early:
     test    r12d, HTTPASM_TLS_EVENT_EARLY_ACCEPTED
-    jz      .event
+    jz      .early_refused
     or      edx, HTTPASM_QUIC_EF_EARLY
+    jmp     .event
+.early_refused:
+    ; (4b) A client's 0-RTT offered and refused: its streams were reset with it. (ecx, not eax: rax
+    ; holds the protocol's length, the event's seventh argument below.)
+    mov     ecx, [rbx + ha_quic_conn.flags]
+    and     ecx, QF_SERVER | QF_EARLY
+    cmp     ecx, QF_EARLY
+    jne     .event
+    or      edx, HTTPASM_QUIC_EF_REJECTED
 .event:
     mov     esi, HTTPASM_QUIC_EVENT_CONNECTED
     mov     ecx, [rbx + ha_quic_conn.version]
@@ -1855,6 +2042,7 @@ ha_quic_peer_params:
     or      dword [rbx + ha_quic_conn.flags], QF_GREASE
 .grease_done:
     or      dword [rbx + ha_quic_conn.flags], QF_PEER_PARAMS
+    call    ha_quic_peer_limits             ; (4b) what we may send, open and how large a DATAGRAM
     xor     eax, eax
 .out:
     add     rsp, 16
@@ -1974,7 +2162,7 @@ httpasm_quic_set_token:
 ; -----------------------------------------------------------------------------
 ; uint64_t httpasm_quic_deadline(const httpasm_quic_connection *c)
 ;   The earliest of: an ACK owed in the Application space (its max_ack_delay), the closing or
-;   draining state's end; UINT64_MAX for none (or closed).
+;   draining state's end; 0 (4b) while events wait to be told; UINT64_MAX for none (or closed).
 ; -----------------------------------------------------------------------------
 global httpasm_quic_deadline:function (httpasm_quic_deadline.end - httpasm_quic_deadline)
 align 16
@@ -1982,6 +2170,13 @@ httpasm_quic_deadline:
     mov     rax, -1
     cmp     dword [rdi + ha_quic_conn.state], QC_CLOSED
     je      .done
+    call    ha_quic_pending                 ; (4b) events an earlier array had no room for: due now
+    test    eax, eax
+    jz      .timers
+    xor     eax, eax
+    ret
+.timers:
+    mov     rax, -1
     cmp     dword [rdi + ha_quic_conn.state], QC_CLOSING
     jb      .ack
     mov     rax, [rdi + ha_quic_conn.close_deadline]
@@ -2000,8 +2195,8 @@ httpasm_quic_deadline:
 ;                             httpasm_quic_event *events, size_t capacity)
 ;   The timers due at now: an owed ACK becomes due at once (httpasm_quic_send sends it); a closing
 ;   or draining state that has run its three PTOs ends, CLOSED (its event given when a close we
-;   made has not told it - a peer's close told it already). Returns the events written; -1 when
-;   closed.
+;   made has not told it - a peer's close told it already); (4b) then the report pass, which tells
+;   what an earlier call's array had no room for. Returns the events written; -1 when closed.
 ; -----------------------------------------------------------------------------
 global httpasm_quic_expire:function (httpasm_quic_expire.end - httpasm_quic_expire)
 align 16
@@ -2015,6 +2210,7 @@ httpasm_quic_expire:
     mov     [rbx + ha_quic_conn.events], rdx
     mov     [rbx + ha_quic_conn.event_capacity], rcx
     mov     qword [rbx + ha_quic_conn.event_count], 0
+    call    ha_quic_reclaim                 ; (4b) the blocks the last call's events pointed into
     cmp     dword [rbx + ha_quic_conn.state], QC_CLOSING
     jb      .ack
     cmp     rsi, [rbx + ha_quic_conn.close_deadline]
@@ -2031,6 +2227,7 @@ httpasm_quic_expire:
     jb      .count
     or      dword [rcx + ha_quic_space.flags], SF_ACK_NOW
 .count:
+    call    ha_quic_report                  ; (4b) what waited for room, and what came since
     mov     rax, [rbx + ha_quic_conn.event_count]
 .done:
     pop     rbx

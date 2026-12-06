@@ -1,8 +1,15 @@
 /*
  * tests/interop/quicossl.c - interop (M4 step 4a-2): HttpAsm's QUIC connection (httpasm_quic_*: the handshake, both
- * roles, Retry, Version Negotiation) against OpenSSL 3.5's own QUIC stack (OSSL_QUIC_client_method, and 3.5's server:
- * SSL_new_listener over OSSL_QUIC_server_method) - a QUIC implementation written apart from ours - in one process, the
- * datagrams carried by a BIO datagram pair.
+ * roles, Retry, Version Negotiation; step 4b: streams and flow control) against OpenSSL 3.5's own QUIC stack
+ * (OSSL_QUIC_client_method, and 3.5's server: SSL_new_listener over OSSL_QUIC_server_method) - a QUIC implementation
+ * written apart from ours - in one process, the datagrams carried by a BIO datagram pair.
+ *
+ * (4b) The stream cases send 3 MiB on a bidirectional stream and get them echoed back on it - past both sides' initial
+ * windows, so each side opens its windows (MAX_DATA, MAX_STREAM_DATA) as the other's octets are consumed: OpenSSL's
+ * client to our server (which echoes every octet a stream tells, from a copy it keeps until acknowledged), and our
+ * client to OpenSSL's server (which accepts the stream and echoes what it reads). A case passes when the octets came
+ * back whole, in order, with the FIN, and neither side refused or closed anything. Until step 5 our side has no loss
+ * recovery: the pair's buffers are made large enough that no datagram is dropped.
  *
  * Each case pairs one of our connections with one OpenSSL QUIC object and moves datagrams between them as a network
  * would: what OpenSSL writes into its end of the pair is read from ours and given to our connection (httpasm_quic_accept
@@ -68,12 +75,16 @@ static BIO_ADDR *address(uint32_t host, uint16_t port)
     return a;
 }
 
+/* The pair's buffer each way (4b): the stream cases' bursts never fill it - until step 5 our side resends nothing, so
+ * a dropped datagram would stall a transfer for good. */
+enum { PAIR_BUFFER = 8 << 20 };
+
 /* pair: a BIO datagram pair whose ends carry source and destination addresses. Returns 1, or 0. */
 static int pair(BIO **theirs_end, BIO **ours_end)
 {
     uint32_t caps = BIO_DGRAM_CAP_HANDLES_SRC_ADDR | BIO_DGRAM_CAP_HANDLES_DST_ADDR | BIO_DGRAM_CAP_PROVIDES_SRC_ADDR
                     | BIO_DGRAM_CAP_PROVIDES_DST_ADDR;
-    return BIO_new_bio_dgram_pair(theirs_end, 0, ours_end, 0) == 1 && BIO_dgram_set_caps(*theirs_end, caps) == 1
+    return BIO_new_bio_dgram_pair(theirs_end, PAIR_BUFFER, ours_end, PAIR_BUFFER) == 1 && BIO_dgram_set_caps(*theirs_end, caps) == 1
            && BIO_dgram_set_caps(*ours_end, caps) == 1 && BIO_dgram_set_local_addr_enable(*ours_end, 1) == 1;
 }
 
@@ -215,6 +226,7 @@ static int our_configs(void)
     server_config.flags = HTTPASM_QUIC_CF_SERVER;
     server_config.tls_server = &tls_server;
     server_config.params = params();
+    server_config.segments = 4096;      /* (4b) the echo writes each event's octets: many writes await their ACKs */
     server_config.versions[0] = HTTPASM_QUIC_V1;
     server_config.versions[1] = HTTPASM_QUIC_V2;
     server_config.random = httpasm_tls_random;
@@ -234,6 +246,12 @@ static int our_configs(void)
                : 0;
 }
 
+/* (4b) The stream cases' octets each way (the file's header), and the pattern main fills them with; the events array
+ * each of our calls gets - room for a burst's STREAM events, as an application gives (with HTTPASM_QUIC_EVENTS_MIN,
+ * 4 for data, most octets of a 3 MiB transfer would wait in the 32 KiB pool, and a full pool drops packets). */
+enum { REQUEST_LENGTH = 3 << 20, OUR_EVENTS = 64 };
+static uint8_t request[REQUEST_LENGTH];
+
 /* One of our connections in a case: the connection, its memory, its role, and what its events said. */
 struct ours {
     httpasm_quic_connection *c;
@@ -246,9 +264,16 @@ struct ours {
     uint32_t version;                   /* CONNECTED's */
     char protocol[8];
     uint64_t error;                     /* CLOSED's */
+    /* (4b) The application: every octet the streams told, kept in order (NULL: the case moves none) - a server echoes
+     * each event's octets back on its stream from here, so they outlive the write (the library references them until
+     * they are acknowledged); the FIN; a stream call refusing what it should have taken. */
+    uint8_t *kept;
+    size_t kept_length;
+    int echo, fin, refused;
 };
 
-/* our_events: one call's events into the case's record. */
+/* our_events: one call's events into the case's record; (4b) each STREAM event's octets kept, consumed at once, and
+ * echoed when the case asks. */
 static void our_events(struct ours *o, const httpasm_quic_event *events, int64_t count)
 {
     for (int64_t i = 0; i < count; i++) {
@@ -261,6 +286,27 @@ static void our_events(struct ours *o, const httpasm_quic_event *events, int64_t
         } else if (events[i].kind == HTTPASM_QUIC_EVENT_CLOSED) {
             o->closed = 1;
             o->error = events[i].a;
+        } else if (events[i].kind == HTTPASM_QUIC_EVENT_STREAM) {
+            const httpasm_quic_event *e = &events[i];
+            int fin = (e->flags & HTTPASM_QUIC_EF_FIN) != 0;
+            if (o->kept == NULL || o->kept_length + e->length > REQUEST_LENGTH) {
+                o->refused = 1;         /* more than the case sent: its stream's octets are not the case's */
+                continue;
+            }
+            uint8_t *at = o->kept + o->kept_length;
+            if (e->length > 0)
+                memcpy(at, e->data, e->length);
+            o->kept_length += e->length;
+            /* Consumed at once (an event of no octets - the FIN alone - may have ended its stream: no answer asked). */
+            if (httpasm_quic_stream_consumed(o->c, e->a, e->length) != 0 && e->length > 0)
+                o->refused = 1;
+            if (o->echo && (e->length > 0 || fin) && httpasm_quic_stream_write(o->c, e->a, at, e->length, fin) != 0)
+                o->refused = 1;
+            if (fin)
+                o->fin = 1;
+            if (tracing)
+                fprintf(stderr, "  ours: STREAM %llu at %llu, %llu octets%s\n", (unsigned long long)e->a,
+                        (unsigned long long)e->b, (unsigned long long)e->length, fin ? ", FIN" : "");
         }
     }
 }
@@ -271,7 +317,7 @@ static void our_events(struct ours *o, const httpasm_quic_event *events, int64_t
 static int our_take(struct ours *o, uint8_t *datagram, size_t n, BIO *wbio)
 {
     uint64_t now = now_us();
-    httpasm_quic_event events[HTTPASM_QUIC_EVENTS_MIN];
+    httpasm_quic_event events[OUR_EVENTS];
     if (o->server && !o->started) {
         httpasm_quic_header_view view;
         if (o->retry && httpasm_quic_header(datagram, n, 8, &view) == 0 && view.type == HTTPASM_QUIC_PACKET_INITIAL
@@ -292,7 +338,7 @@ static int our_take(struct ours *o, uint8_t *datagram, size_t n, BIO *wbio)
             o->closed = 1;
         return 0;
     }
-    int64_t count = httpasm_quic_receive(o->c, datagram, n, &path, 0, now, events, HTTPASM_QUIC_EVENTS_MIN);
+    int64_t count = httpasm_quic_receive(o->c, datagram, n, &path, 0, now, events, OUR_EVENTS);
     if (tracing)
         fprintf(stderr, "  ours: receive of %zu octets (first %02x) answered %lld, state %d\n", n, datagram[0], (long long)count,
                 httpasm_quic_state(o->c));
@@ -308,8 +354,8 @@ static void our_send(struct ours *o, BIO *wbio)
         return;
     uint64_t now = now_us();
     if (httpasm_quic_deadline(o->c) <= now) {
-        httpasm_quic_event events[HTTPASM_QUIC_EVENTS_MIN];
-        int64_t count = httpasm_quic_expire(o->c, now, events, HTTPASM_QUIC_EVENTS_MIN);
+        httpasm_quic_event events[OUR_EVENTS];
+        int64_t count = httpasm_quic_expire(o->c, now, events, OUR_EVENTS);
         our_events(o, events, count);
     }
     static uint8_t out[1 << 16];
@@ -354,6 +400,7 @@ static void our_finish(struct ours *o)
         httpasm_quic_wipe(o->c);
     free(o->c);
     free(o->memory);
+    free(o->kept);                      /* (after the wipe: the echo's writes referenced it until then) */
 }
 
 /* ---- the cases ---- */
@@ -517,9 +564,207 @@ static void their_server(const char *name, const httpasm_quic_config *config, ui
     our_finish(&o);
 }
 
+/* (4b) The stream cases' time limit, from the handshake's end: a transfer that has not finished by then failed. */
+enum { STREAM_SECONDS = 20 };
+
+/* stream_verdict: a stream case's verdict from what came back. Returns NULL (passed) or why not.
+ *   o  ours; got, length  the octets the requester collected; fin  its FIN came; theirs_failed  OpenSSL refused a call. */
+static const char *stream_verdict(const struct ours *o, const uint8_t *got, size_t length, int fin, const char *theirs_failed)
+{
+    static char why[256];
+    if (o->closed)
+        snprintf(why, sizeof why, "ours closed with 0x%llx", (unsigned long long)o->error);
+    else if (o->refused)
+        snprintf(why, sizeof why, "a stream call of ours refused what it should have taken");
+    else if (theirs_failed != NULL)
+        snprintf(why, sizeof why, "OpenSSL's %s failed", theirs_failed);
+    else if (!fin || length != REQUEST_LENGTH)
+        snprintf(why, sizeof why, "%zu of %d octets came back%s within %d s", length, REQUEST_LENGTH, fin ? " with the FIN" : "",
+                 STREAM_SECONDS);
+    else if (memcmp(got, request, REQUEST_LENGTH) != 0)
+        snprintf(why, sizeof why, "the octets came back changed");
+    else
+        return NULL;
+    return why;
+}
+
+/* their_client_stream: OpenSSL's QUIC client to our server, then 3 MiB on a bidirectional stream of OpenSSL's, our
+ * server echoing every octet back on it (4b). */
+static void their_client_stream(const char *name)
+{
+    struct ours o;
+    BIO *theirs_end = NULL, *ours_end = NULL;
+    SSL_CTX *ctx = SSL_CTX_new(OSSL_QUIC_client_method());
+    if (ctx == NULL || our_start(&o, &server_config, 1) != 0 || !pair(&theirs_end, &ours_end)
+        || (o.kept = malloc(REQUEST_LENGTH)) == NULL) {
+        report(name, "the setup");
+        return;
+    }
+    o.echo = 1;
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
+    SSL *s = SSL_new(ctx);
+    SSL_set_bio(s, theirs_end, theirs_end);
+    SSL_set_blocking_mode(s, 0);
+    SSL_set1_initial_peer_addr(s, our_address);
+    SSL_set_alpn_protos(s, h3, sizeof h3);
+    SSL_set_tlsext_host_name(s, "localhost");
+    SSL_set_default_stream_mode(s, SSL_DEFAULT_STREAM_MODE_NONE);   /* (streams by SSL_new_stream alone) */
+    int done = 0;
+    for (int round = 0; round < 2000 && !(done && o.connected) && !o.closed; round++) {
+        if (!done) {
+            int r = SSL_connect(s);
+            if (r == 1)
+                done = 1;
+            else if (SSL_get_error(s, r) != SSL_ERROR_WANT_READ && SSL_get_error(s, r) != SSL_ERROR_WANT_WRITE)
+                break;
+        } else {
+            SSL_handle_events(s);
+        }
+        if (pump(&o, ours_end) == 0) {
+            struct timespec pause = { 0, 200000 };
+            nanosleep(&pause, NULL);
+        }
+    }
+    const char *handshake = check(&o, done, s, HTTPASM_QUIC_V1);
+    /* (one octet past the request: reads go on until the stream's end shows - OpenSSL marks it finished once a read
+     * meets it - and an echo longer than the request shows as a length) */
+    static uint8_t back[REQUEST_LENGTH + 1];
+    size_t written = 0, got = 0;
+    int concluded = 0, finished = 0;
+    const char *failed = NULL;
+    SSL *st = handshake == NULL ? SSL_new_stream(s, 0) : NULL;
+    if (handshake == NULL && st == NULL)
+        failed = "SSL_new_stream";
+    if (st != NULL)
+        SSL_set_mode(st, SSL_MODE_ENABLE_PARTIAL_WRITE);
+    uint64_t until = now_us() + STREAM_SECONDS * 1000000ull;
+    while (st != NULL && failed == NULL && !finished && !o.closed && now_us() < until) {
+        size_t n = 0;
+        if (written < REQUEST_LENGTH) {
+            size_t chunk = REQUEST_LENGTH - written < 65536 ? REQUEST_LENGTH - written : 65536;
+            if (SSL_write_ex(st, request + written, chunk, &n))
+                written += n;
+            else if (SSL_get_error(st, 0) != SSL_ERROR_WANT_WRITE && SSL_get_error(st, 0) != SSL_ERROR_WANT_READ)
+                failed = "SSL_write_ex";
+        } else if (!concluded) {
+            concluded = SSL_stream_conclude(st, 0) == 1;
+        }
+        while (got < sizeof back && SSL_read_ex(st, back + got, sizeof back - got, &n) && n > 0)
+            got += n;
+        finished = SSL_get_stream_read_state(st) == SSL_STREAM_STATE_FINISHED;
+        SSL_handle_events(s);
+        if (pump(&o, ours_end) == 0) {
+            struct timespec pause = { 0, 200000 };
+            nanosleep(&pause, NULL);
+        }
+    }
+    if (tracing)
+        fprintf(stderr, "  theirs: wrote %zu, concluded %d, read %zu, finished %d\n", written, concluded, got, finished);
+    report(name, handshake != NULL ? handshake : stream_verdict(&o, back, got, finished, failed));
+    SSL_free(st);
+    SSL_free(s);
+    BIO_free(ours_end);
+    SSL_CTX_free(ctx);
+    our_finish(&o);
+}
+
+/* their_server_stream: our client to OpenSSL's QUIC server, then 3 MiB on a bidirectional stream of ours, OpenSSL's
+ * server accepting the stream and echoing what it reads (4b). */
+static void their_server_stream(const char *name)
+{
+    struct ours o;
+    BIO *theirs_end = NULL, *ours_end = NULL;
+    SSL_CTX *ctx = SSL_CTX_new(OSSL_QUIC_server_method());
+    if (ctx == NULL || SSL_CTX_use_certificate(ctx, server_cert) != 1 || SSL_CTX_use_PrivateKey(ctx, server_key) != 1
+        || our_start(&o, &client_config, 0) != 0 || !pair(&theirs_end, &ours_end) || (o.kept = malloc(REQUEST_LENGTH)) == NULL) {
+        report(name, "the setup");
+        return;
+    }
+    SSL_CTX_set_alpn_select_cb(ctx, select_h3, NULL);
+    SSL *listener = SSL_new_listener(ctx, 0);
+    if (listener == NULL) {
+        report(name, "OpenSSL's listener");
+        return;
+    }
+    SSL_set_bio(listener, theirs_end, theirs_end);
+    SSL_set_blocking_mode(listener, 0);
+    if (SSL_listen(listener) != 1) {
+        report(name, "OpenSSL's listen");
+        return;
+    }
+    SSL *s = NULL;
+    int done = 0;
+    for (int round = 0; round < 2000 && !(done && o.connected) && !o.closed; round++) {
+        SSL_handle_events(listener);
+        if (s == NULL) {
+            s = SSL_accept_connection(listener, SSL_ACCEPT_CONNECTION_NO_BLOCK);
+            if (s != NULL)
+                SSL_set_incoming_stream_policy(s, SSL_INCOMING_STREAM_POLICY_ACCEPT, 0);
+        }
+        if (s != NULL && !done)
+            done = SSL_do_handshake(s) == 1;
+        else if (s != NULL)
+            SSL_handle_events(s);
+        if (pump(&o, ours_end) == 0) {
+            struct timespec pause = { 0, 200000 };
+            nanosleep(&pause, NULL);
+        }
+    }
+    const char *handshake = check(&o, done, s, HTTPASM_QUIC_V1);
+    const char *failed = NULL;
+    if (handshake == NULL) {
+        int64_t stream = httpasm_quic_stream_open(o.c, 0);
+        if (stream < 0 || httpasm_quic_stream_write(o.c, (uint64_t)stream, request, REQUEST_LENGTH, 1) != 0)
+            o.refused = 1;
+    }
+    static uint8_t echo[REQUEST_LENGTH + 1];        /* (one octet past: as their_client_stream's reads) */
+    size_t read = 0, echoed = 0;
+    int concluded = 0;
+    SSL *st = NULL;
+    uint64_t until = now_us() + STREAM_SECONDS * 1000000ull;
+    while (handshake == NULL && failed == NULL && !o.refused && !o.fin && !o.closed && now_us() < until) {
+        SSL_handle_events(listener);
+        SSL_handle_events(s);
+        if (st == NULL) {
+            st = SSL_accept_stream(s, SSL_ACCEPT_STREAM_NO_BLOCK);
+            if (st != NULL)
+                SSL_set_mode(st, SSL_MODE_ENABLE_PARTIAL_WRITE);
+        }
+        if (st != NULL) {
+            size_t n = 0;
+            while (read < sizeof echo && SSL_read_ex(st, echo + read, sizeof echo - read, &n) && n > 0)
+                read += n;
+            if (echoed < read) {
+                if (SSL_write_ex(st, echo + echoed, read - echoed, &n))
+                    echoed += n;
+                else if (SSL_get_error(st, 0) != SSL_ERROR_WANT_WRITE && SSL_get_error(st, 0) != SSL_ERROR_WANT_READ)
+                    failed = "SSL_write_ex";
+            }
+            if (!concluded && echoed == read && SSL_get_stream_read_state(st) == SSL_STREAM_STATE_FINISHED)
+                concluded = SSL_stream_conclude(st, 0) == 1;
+        }
+        if (pump(&o, ours_end) == 0) {
+            struct timespec pause = { 0, 200000 };
+            nanosleep(&pause, NULL);
+        }
+    }
+    if (tracing)
+        fprintf(stderr, "  theirs: read %zu, echoed %zu, concluded %d; ours got %zu, FIN %d\n", read, echoed, concluded,
+                o.kept_length, o.fin);
+    report(name, handshake != NULL ? handshake : stream_verdict(&o, o.kept, o.kept_length, o.fin, failed));
+    SSL_free(st);
+    SSL_free(s);
+    SSL_free(listener);
+    BIO_free(ours_end);
+    SSL_CTX_free(ctx);
+    our_finish(&o);
+}
+
 int main(void)
 {
     tracing = getenv("QUICOSSL_TRACE") != NULL;
+    for (size_t i = 0; i < REQUEST_LENGTH; i++)
+        request[i] = (uint8_t)(i * 31 + (i >> 11));   /* (a pattern no shifted copy matches) */
     our_address = address(0x7f000001u, 443);
     their_address = address(0x7f000002u, 4433);
     if (our_address == NULL || their_address == NULL) {
@@ -541,5 +786,7 @@ int main(void)
     their_server("quicossl: our client offering version 2 first to OpenSSL 3.5.9's QUIC server follows its Version "
                  "Negotiation, then refuses its parameters without version_information (RFC 9368 4-7#2)",
                  &client_v2_config, HTTPASM_QUIC_V1, HTTPASM_QUIC_VERSION_NEGOTIATION_ERROR);
+    their_client_stream("quicossl: OpenSSL 3.5.9's QUIC client sends 3 MiB on a stream to our server, which echoes them");
+    their_server_stream("quicossl: our client sends 3 MiB on a stream to OpenSSL 3.5.9's QUIC server, which echoes them");
     return failures != 0 ? 1 : 0;
 }

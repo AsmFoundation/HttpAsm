@@ -14,10 +14,15 @@ internal static class QuicApi
     public const uint CfGreaseBit = 0x0002;
 
     /// <summary>HTTPASM_QUIC_CONNECTION_SIZE: a connection's octets.</summary>
-    public const int ConnectionSize = 5424;
+    public const int ConnectionSize = 5848;
 
-    /// <summary>HTTPASM_QUIC_EVENTS_MIN: the most events one call gives.</summary>
-    public const int EventsMin = 4;
+    /// <summary>HTTPASM_QUIC_EVENTS_MIN: the smallest event array that delivers stream data (M4 step 4b: the reserve and
+    /// four more).</summary>
+    public const int EventsMin = 8;
+
+    /// <summary>HTTPASM_QUIC_EVENTS_RESERVE: the slots at an array's end kept for the once-a-call kinds (CONNECTED,
+    /// CLOSED, NEW_TOKEN, SESSION); stream and datagram events never take them.</summary>
+    public const int EventsReserve = 4;
 
     /// <summary>HTTPASM_QUIC_EVENT_CONNECTED.</summary>
     public const uint EventConnected = 1;
@@ -31,11 +36,44 @@ internal static class QuicApi
     /// <summary>HTTPASM_QUIC_EVENT_SESSION.</summary>
     public const uint EventSession = 4;
 
+    /// <summary>HTTPASM_QUIC_EVENT_STREAM (4b): A the stream, B the offset, the data; EF_FIN, EF_OPENED, EF_EARLY.</summary>
+    public const uint EventStream = 5;
+
+    /// <summary>HTTPASM_QUIC_EVENT_STREAM_RESET (4b): A the stream, B the peer's error, the length the final size.</summary>
+    public const uint EventStreamReset = 6;
+
+    /// <summary>HTTPASM_QUIC_EVENT_STOP_SENDING (4b): A the stream, B the peer's error (our side reset with it).</summary>
+    public const uint EventStopSending = 7;
+
+    /// <summary>HTTPASM_QUIC_EVENT_ACKED (4b): A the stream, B its octets acknowledged from 0; EF_FIN with the FIN.</summary>
+    public const uint EventAcked = 8;
+
+    /// <summary>HTTPASM_QUIC_EVENT_STREAMS (4b): A bidirectional and B unidirectional streams we may open now.</summary>
+    public const uint EventStreams = 9;
+
+    /// <summary>HTTPASM_QUIC_EVENT_DATAGRAM (4b): a DATAGRAM frame's payload; EF_EARLY.</summary>
+    public const uint EventDatagram = 10;
+
     /// <summary>HTTPASM_QUIC_EF_RESUMED (CONNECTED).</summary>
     public const uint EfResumed = 0x0001;
 
-    /// <summary>HTTPASM_QUIC_EF_EARLY (CONNECTED).</summary>
+    /// <summary>HTTPASM_QUIC_EF_EARLY (CONNECTED: our 0-RTT accepted; STREAM, DATAGRAM: carried in 0-RTT).</summary>
     public const uint EfEarly = 0x0002;
+
+    /// <summary>HTTPASM_QUIC_EF_REJECTED (CONNECTED, 4b): our 0-RTT refused, every stream reset.</summary>
+    public const uint EfRejected = 0x0004;
+
+    /// <summary>HTTPASM_QUIC_EF_FIN (STREAM: the chunk ends the stream; ACKED: the FIN acknowledged too).</summary>
+    public const uint EfFin = 0x0010;
+
+    /// <summary>HTTPASM_QUIC_EF_OPENED (STREAM, STREAM_RESET, STOP_SENDING: the first event of a peer's stream).</summary>
+    public const uint EfOpened = 0x0020;
+
+    /// <summary>HTTPASM_QUIC_DATAGRAMS: httpasm_quic_stream_priority's "stream" for the DATAGRAM frames.</summary>
+    public const ulong Datagrams = ulong.MaxValue;
+
+    /// <summary>HTTPASM_QUIC_POOL_BLOCK: the reassembly pool's block.</summary>
+    public const int PoolBlock = 256;
 
     /// <summary>HTTPASM_QUIC_EF_APPLICATION (CLOSED).</summary>
     public const uint EfApplication = 0x0001;
@@ -81,7 +119,8 @@ internal static class QuicApi
 /// <param name="A">The first value (CONNECTED's version, CLOSED's error, SESSION's count).</param>
 /// <param name="B">The second (CLOSED's frame type).</param>
 /// <param name="Data">The octets, or null when the event had none.</param>
-internal sealed record QuicSeen(uint Kind, uint Flags, ulong A, ulong B, byte[]? Data);
+/// <param name="Length">The event's length field: the octets' count, or (STREAM_RESET) the final size with no octets.</param>
+internal sealed record QuicSeen(uint Kind, uint Flags, ulong A, ulong B, byte[]? Data, ulong Length = 0);
 
 /// <summary>Changes a QUIC configuration before httpasm_quic_config_init judges it.</summary>
 /// <param name="config">The configuration.</param>
@@ -338,6 +377,10 @@ internal sealed unsafe class QuicEndpoint : IDisposable
     /// <summary>Whether a start call took the connection (then Dispose wipes it).</summary>
     private readonly bool started;
 
+    /// <summary>(4b) The native copies written to streams: the library reads them again until the peer acknowledges
+    /// them, so they live as long as the endpoint (a test judges what arrived, not when buffers came back).</summary>
+    private readonly List<NativeOctets> written = [];
+
     /// <summary>The configuration it was made from.</summary>
     public QuicSide Side { get; }
 
@@ -349,6 +392,10 @@ internal sealed unsafe class QuicEndpoint : IDisposable
 
     /// <summary>The last httpasm_quic_receive's answer.</summary>
     public long ReceiveAnswer { get; private set; }
+
+    /// <summary>(4b) Every STREAM event's octets are reported consumed (httpasm_quic_stream_consumed) right after the
+    /// call that gave them, as a reader that handles data as it comes does - so flow control opens with use.</summary>
+    public bool AutoConsume { get; set; }
 
     /// <summary>The last httpasm_quic_send's answer.</summary>
     public long SendAnswer { get; private set; }
@@ -532,6 +579,12 @@ internal sealed unsafe class QuicEndpoint : IDisposable
     /// <returns>The events it reported.</returns>
     public List<QuicSeen> Expire(ulong now) => Collect(Native.QuicExpire(connection, now, events, EventCapacity));
 
+    /// <summary>httpasm_quic_expire with an array of a chosen size (4b: what waits is told as the room allows).</summary>
+    /// <param name="now">Now, microseconds.</param>
+    /// <param name="capacity">The events' room (at most <see cref="EventCapacity"/>).</param>
+    /// <returns>The events it reported.</returns>
+    public List<QuicSeen> ExpireWith(ulong now, int capacity) => Collect(Native.QuicExpire(connection, now, events, (nuint)capacity));
+
     /// <summary>httpasm_quic_close.</summary>
     /// <param name="error">The error code.</param>
     /// <param name="application">An application's error.</param>
@@ -584,6 +637,83 @@ internal sealed unsafe class QuicEndpoint : IDisposable
         }
     }
 
+    /// <summary>httpasm_quic_stream_open (4b).</summary>
+    /// <param name="unidirectional">A unidirectional stream (else bidirectional).</param>
+    /// <returns>Its ID, or -1.</returns>
+    public long OpenStream(bool unidirectional = false) => Native.QuicStreamOpen(connection, unidirectional ? 1 : 0);
+
+    /// <summary>httpasm_quic_stream_write over a native copy of data that lives as long as the endpoint.</summary>
+    /// <param name="stream">The stream.</param>
+    /// <param name="data">The octets.</param>
+    /// <param name="fin">The stream's FIN after them.</param>
+    /// <returns>Its answer.</returns>
+    public int Write(ulong stream, byte[] data, bool fin = false)
+    {
+        var copy = new NativeOctets(data);
+        written.Add(copy);
+        return Native.QuicStreamWrite(connection, stream, copy.Pointer, (nuint)data.Length, fin ? 1 : 0);
+    }
+
+    /// <summary>httpasm_quic_stream_consumed (4b).</summary>
+    /// <param name="stream">The stream.</param>
+    /// <param name="octets">The octets consumed now.</param>
+    /// <returns>Its answer.</returns>
+    public int Consumed(ulong stream, ulong octets) => Native.QuicStreamConsumed(connection, stream, octets);
+
+    /// <summary>httpasm_quic_stream_reset (4b).</summary>
+    /// <param name="stream">The stream.</param>
+    /// <param name="error">The application error.</param>
+    /// <returns>Its answer.</returns>
+    public int ResetStream(ulong stream, ulong error) => Native.QuicStreamReset(connection, stream, error);
+
+    /// <summary>httpasm_quic_stream_stop (4b).</summary>
+    /// <param name="stream">The stream.</param>
+    /// <param name="error">The application error.</param>
+    /// <returns>Its answer.</returns>
+    public int StopStream(ulong stream, ulong error) => Native.QuicStreamStop(connection, stream, error);
+
+    /// <summary>httpasm_quic_stream_priority (4b).</summary>
+    /// <param name="stream">The stream, or <see cref="QuicApi.Datagrams"/>.</param>
+    /// <param name="urgency">0-7.</param>
+    /// <returns>Its answer.</returns>
+    public int Priority(ulong stream, uint urgency) => Native.QuicStreamPriority(connection, stream, urgency);
+
+    /// <summary>httpasm_quic_datagram_send (4b): the library copies the payload.</summary>
+    /// <param name="data">The payload.</param>
+    /// <returns>Its number, or -1.</returns>
+    public long SendDatagram(byte[] data)
+    {
+        fixed (byte* d = data)
+        {
+            return Native.QuicDatagramSend(connection, data.Length == 0 ? (byte*)1 : d, (nuint)data.Length);
+        }
+    }
+
+    /// <summary>
+    /// What a stream delivered so far, from its STREAM events in order (4b): each event's offset must be where the
+    /// octets before it ended (in order, no gap, no octet twice), and a FIN comes once, last.
+    /// </summary>
+    /// <param name="stream">The stream.</param>
+    /// <returns>The octets and whether the FIN came.</returns>
+    /// <exception cref="InvalidOperationException">The events broke the order (a gap, an overlap, data after a FIN).</exception>
+    public (byte[] Data, bool Fin) Delivered(ulong stream)
+    {
+        List<byte> data = [];
+        bool fin = false;
+        foreach (QuicSeen e in Events.Where(e => e.Kind == QuicApi.EventStream && e.A == stream))
+        {
+            if (fin || e.B != (ulong)data.Count)
+            {
+                throw new InvalidOperationException($"stream {stream}: an event at {e.B} after {data.Count} octets{(fin ? " and the FIN" : "")}");
+            }
+
+            data.AddRange(e.Data ?? []);
+            fin = (e.Flags & QuicApi.EfFin) != 0;
+        }
+
+        return ([.. data], fin);
+    }
+
     /// <summary>TLS's secret of a level and direction as httpasm_tls13_quic_secret gives it now (the connection's TLS
     /// forgets a level's secrets when its keys are discarded).</summary>
     /// <param name="level">1 0-RTT, 2 Handshake, 3 1-RTT.</param>
@@ -605,10 +735,18 @@ internal sealed unsafe class QuicEndpoint : IDisposable
         {
             QuicEvent e = events[i];
             byte[]? data = e.Data is null ? null : new ReadOnlySpan<byte>(e.Data, (int)e.Length).ToArray();
-            seen.Add(new QuicSeen(e.Kind, e.Flags, e.A, e.B, data));
+            seen.Add(new QuicSeen(e.Kind, e.Flags, e.A, e.B, data, e.Length));
         }
 
         Events.AddRange(seen);
+        foreach (QuicSeen e in seen.Where(e => AutoConsume && e.Kind == QuicApi.EventStream && e.Length > 0))
+        {
+            int consumed = Native.QuicStreamConsumed(connection, e.A, e.Length);
+            if (consumed != 0)
+            {
+                throw new InvalidOperationException($"stream {e.A}: {e.Length} octets delivered at {e.B} could not be consumed");
+            }
+        }
         return seen;
     }
 
@@ -627,6 +765,11 @@ internal sealed unsafe class QuicEndpoint : IDisposable
         NativeMemory.Free(events);
         NativeMemory.Free(options);
         foreach (NativeOctets o in kept)
+        {
+            o.Dispose();
+        }
+
+        foreach (NativeOctets o in written)
         {
             o.Dispose();
         }
@@ -675,6 +818,10 @@ internal sealed class QuicLink : IDisposable
 
     /// <summary>Changes a datagram in flight (null: dropped); null: none.</summary>
     public Func<bool, byte[], byte[]?>? Tamper { get; set; }
+
+    /// <summary>(4b) The server's connection consumes its stream data as it comes (<see cref="QuicEndpoint.AutoConsume"/>),
+    /// from its accept on; the client's is set on <see cref="Client"/> itself.</summary>
+    public bool ServerConsumes { get; set; }
 
     /// <summary>The server's stateless gate for a datagram before its connection exists: a datagram to answer with (a
     /// Version Negotiation, a Retry) instead of accepting, or null to accept. Null: accept everything.</summary>
@@ -798,6 +945,7 @@ internal sealed class QuicLink : IDisposable
         }
 
         QuicEndpoint server = QuicEndpoint.Accept(ServerSide, d, Now + Delay);
+        server.AutoConsume = ServerConsumes;
         Accepted.Add(server);
         if (server.StartAnswer != -1)
         {
@@ -960,8 +1108,13 @@ internal sealed unsafe class ForgedServer : IDisposable
     /// <param name="parameters">The transport parameters it sends, encoded (TlsQuic.Parameters).</param>
     /// <param name="chain">Certificates it sends after its leaf (null: none): a long chain makes a Handshake flight a
     /// test can cut into many CRYPTO frames (the client checks no chain in these tests).</param>
-    public ForgedServer(QuicWorld world, byte[] parameters, IReadOnlyList<byte[]>? chain = null) =>
-        Tls = world.Server(parameters: parameters, chain: chain);
+    /// <param name="context">(4b) Its early-data context (null: the world's): a real server's own lets it accept a
+    /// ticket that server issued for 0-RTT - while sending parameters of its own choosing, which a server that keeps
+    /// RFC 9000 7.4.1-6 never does.</param>
+    /// <param name="maxEarlyData">(4b) Its tickets' and its acceptance's 0-RTT allowance (0: none).</param>
+    public ForgedServer(QuicWorld world, byte[] parameters, IReadOnlyList<byte[]>? chain = null, byte[]? context = null,
+        uint maxEarlyData = 0) =>
+        Tls = world.Server(parameters: parameters, chain: chain, context: context, maxEarlyData: maxEarlyData);
 
     /// <summary>The flight's pieces as the last <see cref="Answer"/> took them: the ServerHello's octets, the Handshake
     /// level's (EncryptedExtensions to Finished), and the Handshake secrets (the raw server's write and read) with their
@@ -1198,6 +1351,35 @@ internal static class QuicWire
         }
 
         return Seal([.. h], payload, pn, version, suite, secret);
+    }
+
+    /// <summary>
+    /// The packet number ranges an ACK frame acknowledges (RFC 9000 19.3.1), highest first: its first range below Largest
+    /// Acknowledged, then each Gap and ACK Range Length pair from the frame's raw octets (as the model read them).
+    /// </summary>
+    /// <param name="ack">An ACK or ACK_ECN frame.</param>
+    /// <returns>The [low, high] ranges, inclusive.</returns>
+    /// <exception cref="InvalidOperationException">The ranges' octets do not hold the count the frame names.</exception>
+    public static List<(ulong Low, ulong High)> AckRanges(QuicModel.Frame ack)
+    {
+        List<(ulong, ulong)> ranges = [];
+        ulong high = ack.V1, low = ack.V1 - ack.V4;
+        ranges.Add((low, high));
+        ReadOnlySpan<byte> raw = ack.Data ?? [];
+        int at = 0;
+        for (ulong i = 0; i < ack.V3; i++)
+        {
+            if (!QuicModel.TakeVarint(raw, ref at, out ulong gap) || !QuicModel.TakeVarint(raw, ref at, out ulong length))
+            {
+                throw new InvalidOperationException("an ACK frame's ranges are cut short");
+            }
+
+            high = low - gap - 2;
+            low = high - length;
+            ranges.Add((low, high));
+        }
+
+        return ranges;
     }
 
     /// <summary>RFC 9000 A.3's packet number decoding.</summary>

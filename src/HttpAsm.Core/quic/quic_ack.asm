@@ -2,7 +2,9 @@
 ; quic/quic_ack.asm - the QUIC connection's acknowledgments (M4 step 4a-2; RFC 9000 13.2, 12.3,
 ; 19.3; RFC 9002 5): what we received, kept as ranges per packet number space, and written as ACK
 ; frames; what the peer acknowledged of ours, checked against what we sent and turned into RTT
-; samples; the sent packets' records, which recovery (step 5) will walk for loss.
+; samples; the sent packets' records, which recovery (step 5) will walk for loss - and (4b) the
+; Application packets' frame records (quic_flow.asm), released with their packet: what each carried
+; of the streams acknowledged when it is, and the ring's head moved on when its record leaves.
 ;
 ; Received ranges: [smallest, largest] pairs, the highest first, at most HA_QUIC_RANGES a space.
 ; A packet number already in a range - or below the space's floor, where ranges dropped for room
@@ -21,13 +23,15 @@ default rel
 %include "quic/conn.inc"
 
 extern ha_quic_varint_put
+extern ha_quic_frames_acked
+extern ha_quic_sframes_release
 
 
 section .rodata
-; A sent record is 32 octets (the ring's shifts by 5 below count on it): either difference
-; negative stops the build ("TIMES value is negative"), equal emits nothing.
-    times ha_quic_record_size - 32 db 0
-    times 32 - ha_quic_record_size db 0
+; A sent record is 64 octets (the ring's shifts by HA_QUIC_RECORD_SHIFT below count on it): either
+; difference negative stops the build ("TIMES value is negative"), equal emits nothing.
+    times ha_quic_record_size - (1 << HA_QUIC_RECORD_SHIFT) db 0
+    times (1 << HA_QUIC_RECORD_SHIFT) - ha_quic_record_size db 0
 
 section .text
 
@@ -349,11 +353,15 @@ ha_quic_ack_write:
 ; ha_quic_ack_in - an ACK frame received in a space: each of our packets it names is released, the
 ; space's largest acknowledged moves up to the frame's when that is larger, and when the frame's
 ; Largest Acknowledged is newly acknowledged and was ack-eliciting, an RTT sample is taken (RFC 9002
-; 5.1, 5.3, A.7) - an ACK of an older number arriving after a newer one's included.
+; 5.1, 5.3, A.7) - an ACK of an older number arriving after a newer one's included. (4b) A released
+; Application packet's frames are acknowledged on their streams (ha_quic_frames_acked), and its frame
+; records leave their ring when its record leaves the head of its own.
 ;   In: rbx the connection, esi the space, rdx the frame (v1 Largest Acknowledged, v2 ACK Delay, v3
 ;   the count, v4 First ACK Range, data/length the ranges - httpasm_quic_frame_read checked them).
 ;   Out: eax 0, or -HTTPASM_QUIC_PROTOCOL_VIOLATION for an acknowledgment of a packet number we
-;   never sent (RFC9000-13.1-3: above the largest we sent). Clobbers the caller-saved registers.
+;   never sent (RFC9000-13.1-3: above the largest we sent) or - a client whose 0-RTT the server
+;   refused - of one of its 0-RTT packets (RFC9001-4.6.2-2#2: they were never processed, so no
+;   honest server acknowledges them). Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 global ha_quic_ack_in:function hidden (ha_quic_ack_in.end - ha_quic_ack_in)
 align 16
@@ -363,6 +371,7 @@ ha_quic_ack_in:
     push    r14
     push    r15
     push    rbp
+    mov     ebp, esi                        ; the space
     imul    eax, esi, ha_quic_space_size
     lea     r12, [rbx + ha_quic_conn.spaces + rax]
     mov     r13, rdx                        ; the frame
@@ -372,6 +381,17 @@ ha_quic_ack_in:
     js      .violation                      ; nothing sent in this space
     cmp     r14, rax
     ja      .violation                      ; above anything we sent
+    ; Refused 0-RTT: the Application numbers below .early_end were 0-RTT packets; the frame's lowest
+    ; acknowledged number tells whether it names one.
+    cmp     ebp, QS_APPLICATION
+    jne     .newly_check
+    mov     rax, [rbx + ha_quic_conn.early_end]
+    test    rax, rax
+    jz      .newly_check
+    call    .smallest
+    cmp     rdx, [rbx + ha_quic_conn.early_end]
+    jb      .violation
+.newly_check:
     mov     rax, [r12 + ha_quic_space.largest_acked]
     test    rax, rax
     js      .newly
@@ -393,7 +413,7 @@ ha_quic_ack_in:
     xor     edx, edx
     div     dword [r12 + ha_quic_space.sent_capacity]
     mov     rax, rdx
-    shl     rax, 5                          ; (32 octets a record)
+    shl     rax, HA_QUIC_RECORD_SHIFT
     add     rax, [r12 + ha_quic_space.sent]
     mov     r8, rax                         ; the record
     test    word [r8 + ha_quic_record.flags], QR_ACKED
@@ -422,19 +442,38 @@ ha_quic_ack_in:
     pop     r8
 .released:
     or      word [r8 + ha_quic_record.flags], QR_ACKED
+    cmp     ebp, QS_APPLICATION
+    jne     .next_record
+    call    ha_quic_frames_acked            ; (its streams' octets acknowledged; r8 the record)
 .next_record:
     inc     r15d
     jmp     .record
 .compact:
-    ; Released records at the head leave the ring (holes behind a lost packet wait for step 5).
+    ; Released records at the head leave the ring (holes behind a lost packet wait for step 5) - and
+    ; so does a packet that elicited nothing once a later one is acknowledged: its peer owes it no
+    ; acknowledgment of its own (RFC 9000 13.2.1), may never send one, and it carries nothing to
+    ; release or resend. (Until M4 step 4b's frame records such a record could only age out of a
+    ; ring that drops its oldest; the Application ring keeps every record, and an ACK-only packet of
+    ; the handshake left at its head held every later record - and the frame records - forever.)
     mov     ecx, [r12 + ha_quic_space.sent_count]
     test    ecx, ecx
     jz      .ok
     mov     eax, [r12 + ha_quic_space.sent_head]
-    shl     rax, 5
+    shl     rax, HA_QUIC_RECORD_SHIFT
     add     rax, [r12 + ha_quic_space.sent]
     test    word [rax + ha_quic_record.flags], QR_ACKED
-    jz      .ok
+    jnz     .released_head
+    test    word [rax + ha_quic_record.flags], QR_ACK_ELICITING
+    jnz     .ok
+    mov     rcx, [rax + ha_quic_record.pn]
+    cmp     rcx, [r12 + ha_quic_space.largest_acked]
+    jae     .ok                             ; nothing after it acknowledged yet
+.released_head:
+    test    word [rax + ha_quic_record.flags], QR_FRAMES
+    jz      .leave
+    mov     ecx, [rax + ha_quic_record.frame_count]
+    call    ha_quic_sframes_release         ; (its frames were the ring's oldest: in sending order)
+.leave:
     mov     eax, [r12 + ha_quic_space.sent_head]
     inc     eax
     xor     edx, edx
@@ -454,6 +493,27 @@ ha_quic_ack_in:
 .violation:
     mov     eax, -HTTPASM_QUIC_PROTOCOL_VIOLATION
     jmp     .out
+
+; .smallest: rdx = the frame's (r13) lowest acknowledged packet number: the last range's smallest.
+; Clobbers rax, rcx, r9, r10, r11.
+.smallest:
+    mov     r10, [r13 + httpasm_quic_frame.v1]
+    sub     r10, [r13 + httpasm_quic_frame.v4]         ; the first range's smallest
+    mov     r11, [r13 + httpasm_quic_frame.data]
+    mov     r9, [r13 + httpasm_quic_frame.v3]
+.smallest_range:
+    test    r9, r9
+    jz      .smallest_done
+    call    .take                           ; Gap
+    sub     r10, rax
+    sub     r10, 2                          ; the next range's largest
+    call    .take                           ; ACK Range Length
+    sub     r10, rax
+    dec     r9
+    jmp     .smallest_range
+.smallest_done:
+    mov     rdx, r10
+    ret
 
 ; .acked: CF set when packet number rdx lies in a range of the frame (r13). Keeps rdx, r8, r13,
 ; r14; clobbers rax, rcx, r9, r10, r11.
@@ -602,17 +662,22 @@ ha_quic_rtt:
 .end:
 
 ; -----------------------------------------------------------------------------
-; ha_quic_sent - a packet we sent recorded in its space's ring (the oldest dropped when full:
-; recovery in step 5 sizes the ring by what may be in flight).
+; ha_quic_sent - a packet we sent recorded in its space's ring. Initial and Handshake rings drop
+; their oldest when full (recovery in step 5 sizes them by what may be in flight); the Application
+; ring never does - its records point at frame records whose acknowledgment releases the caller's
+; buffers - so ha_quic_flow_wants sends nothing ack-eliciting there while it is full, and an ACK-only
+; packet (nothing to release, nothing to resend) goes unrecorded then.
 ;   In: rbx the connection, esi the space, rdx the packet number, ecx its octets, r8d its QR_*
-;   flags, r9 its CRYPTO octets' offset (QR_CRYPTO), r10d their count. Also moves .largest_sent
-;   up. Clobbers rax, rcx, rdx, rsi, r11.
+;   flags, r9 its CRYPTO octets' offset (QR_CRYPTO), r10d their count, r11 (4b, QR_FRAMES) its first
+;   frame record's index in the low half and their count in the high half. Also moves
+;   .largest_sent up. Clobbers rax, rcx, rdx, rsi, r11.
 ; -----------------------------------------------------------------------------
 global ha_quic_sent:function hidden (ha_quic_sent.end - ha_quic_sent)
 align 16
 ha_quic_sent:
     push    r12
     push    r13
+    push    r11                             ; its frame records (the record's .frames, .frame_count)
     imul    eax, esi, ha_quic_space_size
     lea     r12, [rbx + ha_quic_conn.spaces + rax]
     mov     [r12 + ha_quic_space.largest_sent], rdx
@@ -621,6 +686,9 @@ ha_quic_sent:
     mov     eax, [r12 + ha_quic_space.sent_count]
     cmp     eax, [r12 + ha_quic_space.sent_capacity]
     jb      .room
+    lea     rax, [rbx + ha_quic_conn.spaces + QS_APPLICATION * ha_quic_space_size]
+    cmp     r12, rax
+    je      .unrecorded                     ; the Application ring keeps every record it has
     mov     eax, [r12 + ha_quic_space.sent_head]    ; full: the oldest goes
     inc     eax
     xor     edx, edx
@@ -633,7 +701,7 @@ ha_quic_sent:
     xor     edx, edx
     div     dword [r12 + ha_quic_space.sent_capacity]
     mov     r11, rdx
-    shl     r11, 5                          ; (32 octets a record)
+    shl     r11, HA_QUIC_RECORD_SHIFT
     add     r11, [r12 + ha_quic_space.sent]
     mov     [r11 + ha_quic_record.pn], r13
     mov     rax, [rbx + ha_quic_conn.now]
@@ -643,7 +711,17 @@ ha_quic_sent:
     mov     [r11 + ha_quic_record.size], si
     mov     [r11 + ha_quic_record.flags], r8w
     mov     word [r11 + ha_quic_record.reserved], 0
+    mov     rax, [rsp]                      ; the frame records: index low, count high
+    mov     [r11 + ha_quic_record.frames], eax
+    shr     rax, 32
+    mov     [r11 + ha_quic_record.frame_count], eax
+    xor     eax, eax
+    mov     [r11 + ha_quic_record.reserved2], rax
+    mov     [r11 + ha_quic_record.reserved2 + 8], rax
+    mov     [r11 + ha_quic_record.reserved2 + 16], rax
     inc     dword [r12 + ha_quic_space.sent_count]
+.unrecorded:
+    add     rsp, 8
     pop     r13
     pop     r12
     ret

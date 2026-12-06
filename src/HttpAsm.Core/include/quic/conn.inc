@@ -85,14 +85,18 @@ struc ha_quic_space
                                     ; full took what was known of them (RFC9000-12.3-11#1)
 endstruc
 
-; One sent packet's record (32 octets): what recovery (step 5) will need of it.
+; One sent packet's record (64 octets: HA_QUIC_RECORD_SHIFT): what recovery (step 5) will need of
+; it, and (4b) the frame records of the stream, control and DATAGRAM frames it carried.
 QR_ACK_ELICITING    equ 0x0001
 QR_IN_FLIGHT        equ 0x0002
 QR_CRYPTO           equ 0x0004      ; it carried CRYPTO octets [.crypto_offset, + .crypto_length)
 QR_DONE             equ 0x0008      ; it carried HANDSHAKE_DONE
 QR_TOKEN            equ 0x0010      ; it carried NEW_TOKEN
+QR_EARLY            equ 0x0020      ; (4b) a 0-RTT packet (a client's)
+QR_FRAMES           equ 0x0040      ; (4b) .frame_count frame records from .frames (the ring's index)
 QR_ACKED            equ 0x8000      ; the peer acknowledged it: released (it leaves the ring when it
                                     ; reaches the head)
+HA_QUIC_RECORD_SHIFT equ 6
 struc ha_quic_record
     .pn:                resq 1
     .time:              resq 1
@@ -101,6 +105,143 @@ struc ha_quic_record
     .size:              resw 1      ; the packet's octets (bytes in flight)
     .flags:             resw 1
     .reserved:          resw 1
+    .frames:            resd 1      ; (4b) its first frame record (QR_FRAMES), an index into the ring
+    .frame_count:       resd 1
+    .reserved2:         resq 3      ; (step 5's: kept zero)
+endstruc
+
+; ---- 4b: streams, flow control, datagrams (quic/quic_stream.asm, quic/quic_flow.asm) ----
+
+; A stream's .state bits.
+SS_LOCAL            equ 0x00000001  ; ours (we opened it)
+SS_UNI              equ 0x00000002  ; unidirectional
+SS_RECV_DONE        equ 0x00000004  ; the receiving part is over and told - or it has none (ours, uni)
+SS_SEND_DONE        equ 0x00000008  ; the sending part is over (its FIN or our reset acknowledged) -
+                                    ; or it has none (the peer's, uni)
+SS_OPEN_TOLD        equ 0x00000010  ; a peer's stream: EF_OPENED given (on its first event)
+SS_FINAL            equ 0x00000020  ; the final size known (.recv_final: a FIN or RESET_STREAM)
+SS_FIN_TOLD         equ 0x00000040  ; the FIN delivered (EF_FIN given)
+SS_RESET_IN         equ 0x00000080  ; the peer reset its side (RESET_STREAM came)
+SS_STOPPED          equ 0x00000100  ; we sent STOP_SENDING: what comes is discarded, no events
+SS_FIN_OUT          equ 0x00000200  ; a FIN written: .send_end is the final size
+SS_FIN_SENT         equ 0x00000400  ; a frame carrying the FIN went
+SS_RESET_OUT        equ 0x00000800  ; our side reset (by the caller, or answering STOP_SENDING):
+                                    ; .send_next is its final size
+SS_FIN_ACKED        equ 0x00001000  ; the frame with the FIN acknowledged
+SS_LISTED_SEND      equ 0x00010000  ; in its urgency's send list
+SS_LISTED_CONTROL   equ 0x00020000  ; in the control list
+SS_LISTED_NEWS      equ 0x00040000  ; in the news list
+
+; A stream's .news (what waits to be told; the report pass tells it in this order).
+SN_DATA             equ 0x01        ; held data now in order
+SN_RESET            equ 0x02        ; STREAM_RESET
+SN_STOP             equ 0x04        ; STOP_SENDING
+SN_ACKED            equ 0x08        ; ACKED (the count moved, or the FIN acknowledged)
+
+; A stream's .owed (control frames to send for it).
+SO_MAX_DATA         equ 0x01        ; MAX_STREAM_DATA
+SO_BLOCKED          equ 0x02        ; STREAM_DATA_BLOCKED
+SO_RESET            equ 0x04        ; RESET_STREAM
+SO_STOP             equ 0x08        ; STOP_SENDING
+
+; The connection's .conn_owed and .conn_news.
+CO_MAX_DATA         equ 0x01
+CO_MAX_STREAMS_BIDI equ 0x02
+CO_MAX_STREAMS_UNI  equ 0x04
+CO_DATA_BLOCKED     equ 0x08
+CO_BLOCKED_BIDI     equ 0x10        ; STREAMS_BLOCKED (bidi)
+CO_BLOCKED_UNI      equ 0x20
+CN_STREAMS          equ 0x01        ; STREAMS: the peer raised MAX_STREAMS
+
+; The slot pools (.free_slots[], .peer_* arrays' index): the peer's bidirectional streams, its
+; unidirectional ones, ours.
+SP_BIDI             equ 0
+SP_UNI              equ 1
+SP_LOCAL            equ 2
+
+HA_QUIC_URGENCIES   equ 8           ; RFC 9218's 0-7
+HA_QUIC_URGENCY     equ 3           ; the default
+HA_QUIC_ACK_RANGES  equ 4           ; acknowledged ranges kept per stream above .send_acked (a full
+                                    ; set only delays the release: see .inflight)
+HA_QUIC_SFRAMES     equ 512         ; frame records (a power of two)
+HA_QUIC_HASH_LOW_BITS equ 13        ; the ID index takes its home from the product's bits 32 and up
+                                    ; up to 2^13 entries, from its top bits above (.hash_shift)
+
+; One stream (256 octets).
+struc ha_quic_stream
+    .id:                resq 1      ; its ID; free slots keep their last
+    .state:             resd 1      ; SS_*
+    .news:              resb 1      ; SN_*
+    .owed:              resb 1      ; SO_*
+    .urgency:           resb 1      ; 0-7
+    .pad0:              resb 1
+    .next_news:         resd 1      ; the lists' links (slot + 1; 0 ends) - the free list uses
+    .next_send:         resd 1      ; .next_news
+    .next_control:      resd 1
+    .held:              resd 1      ; its held chunks (chunk + 1), by ascending offset
+    ; receiving
+    .recv_next:         resq 1      ; delivered from 0 up to here
+    .recv_highest:      resq 1      ; the highest offset received + 1 (what flow control counts)
+    .recv_final:        resq 1      ; the final size (SS_FINAL)
+    .recv_limit:        resq 1      ; the MAX_STREAM_DATA we advertised
+    .recv_window:       resq 1      ; our initial limit for its kind: the window it keeps
+    .consumed:          resq 1      ; the caller's consumed octets
+    .peer_reset:        resq 1      ; the peer's RESET_STREAM error
+    .stop_code:         resq 1      ; our STOP_SENDING's error
+    ; sending
+    .send_limit:        resq 1      ; the peer's MAX_STREAM_DATA
+    .send_next:         resq 1      ; the next offset to send for the first time
+    .send_end:          resq 1      ; written from 0 up to here
+    .send_acked:        resq 1      ; acknowledged from 0 up to here
+    .send_base:         resq 1      ; the oldest kept segment's offset
+    .segments:          resq 1      ; its ring: config.segments of {pointer, length}
+    .seg_head:          resd 1
+    .seg_count:         resd 1
+    .inflight:          resd 1      ; its STREAM frames in packets not acknowledged: none and
+                                    ; everything sent was acknowledged (until step 5's losses)
+    .ack_count:         resd 1      ; ranges in .acks
+    .acks:              resq 2 * HA_QUIC_ACK_RANGES ; [start, end) above .send_acked, ascending
+    .blocked_at:        resq 1      ; STREAM_DATA_BLOCKED sent at this limit, + 1 (0: never)
+    .reset_code:        resq 1      ; our RESET_STREAM's error
+    .peer_stop:         resq 1      ; the peer's STOP_SENDING error (SN_STOP)
+    .told_acked:        resq 1      ; the count the last ACKED event gave
+endstruc
+
+; One held chunk of stream data (32 octets), owning block i of the pool (chunk i): HTTPASM_QUIC_POOL_BLOCK
+; octets, so a frame held takes as many blocks as its octets need (a 1,167-octet frame five, 1,280
+; octets), and a small one a block of its own.
+CF_FIN              equ 0x0001      ; the stream's FIN follows its last octet
+CF_EARLY            equ 0x0002      ; it came in 0-RTT
+struc ha_quic_chunk
+    .offset:            resq 1      ; its first octet's stream offset
+    .stream:            resd 1      ; its stream's slot
+    .length:            resw 1      ; its octets (HTTPASM_QUIC_POOL_BLOCK at most)
+    .flags:             resw 1      ; CF_*
+    .next:              resd 1      ; the stream's next (chunk + 1), or the free and spent lists'
+    .pad:               resd 1
+    .reserved:          resq 1
+endstruc
+
+; One frame record (24 octets): what an Application packet carried that its acknowledgment or loss
+; (step 5) must act on.
+SK_STREAM           equ 1           ; .id, .value its offset, .length, SKF_FIN
+SK_RESET            equ 2           ; RESET_STREAM: .id, .value the final size
+SK_STOP             equ 3           ; STOP_SENDING: .id
+SK_MAX_STREAM_DATA  equ 4           ; .id, .value
+SK_STREAM_BLOCKED   equ 5           ; STREAM_DATA_BLOCKED: .id, .value
+SK_MAX_DATA         equ 6           ; .value
+SK_MAX_STREAMS      equ 7           ; .id 0 bidi / 1 uni, .value
+SK_DATA_BLOCKED     equ 8           ; .value
+SK_STREAMS_BLOCKED  equ 9           ; .id 0 bidi / 1 uni, .value
+SK_DATAGRAM         equ 10          ; .value its number, .length
+SKF_FIN             equ 0x01
+struc ha_quic_sframe
+    .id:                resq 1
+    .value:             resq 1
+    .length:            resd 1
+    .kind:              resb 1      ; SK_*
+    .flags:             resb 1      ; SKF_*
+    .pad:               resw 1
 endstruc
 
 ; One encryption level's CRYPTO stream (72 octets): Initial, Handshake, 1-RTT (.crypto[]).
@@ -242,7 +383,60 @@ struc ha_quic_conn
                                     ; octets), in the caller's memory
     .closing_count:     resd 1      ; datagrams that came while closing: our close answers the 1st,
                                     ; 2nd, 4th, 8th ... (RFC9000-10.2.1-3: the rate limited)
-    .reserved_end:      resd 1      ; (to a multiple of 16)
+    .slot_count:        resd 1      ; (4b) the stream slots in all: the peer's bidi, its uni, ours
+    ; ---- 4b: streams, flow control, datagrams ----
+    .streams:           resq 1      ; the slots (ha_quic_stream each), in the caller's memory
+    .stream_hash:       resq 1      ; the ID index: dwords of slot + 1 (0: empty), .hash_mask + 1
+    .hash_mask:         resd 1
+    .free_slots:        resd 3      ; the free lists (slot + 1) by pool: SP_BIDI, SP_UNI, SP_LOCAL
+    .news_head:         resd 1      ; streams with news, oldest first (slot + 1)
+    .news_tail:         resd 1
+    .control_head:      resd 1      ; streams owing control frames
+    .control_tail:      resd 1
+    .send_head:         resd HA_QUIC_URGENCIES  ; streams with data to send, by urgency
+    .send_tail:         resd HA_QUIC_URGENCIES
+    .conn_owed:         resd 1      ; CO_*
+    .conn_news:         resd 1      ; CN_*
+    .recv_limit:        resq 1      ; the MAX_DATA we advertised
+    .recv_window:       resq 1      ; our initial_max_data: the window it keeps
+    .recv_total:        resq 1      ; every stream's highest offset (its final size) summed
+    .consumed:          resq 1      ; the caller's consumed octets, all streams, with the credit
+                                    ; given back by resets and stops
+    .send_limit:        resq 1      ; the peer's MAX_DATA
+    .send_total:        resq 1      ; the highest offsets we sent, summed
+    .data_blocked_at:   resq 1      ; DATA_BLOCKED sent at this limit, + 1 (0: never)
+    .peer_opened:       resq 2      ; the peer's streams opened (implicitly too): bidi, uni
+    .peer_limit:        resq 2      ; the MAX_STREAMS we advertised
+    .peer_slots:        resq 2      ; their slots: our initial_max_streams_bidi and _uni
+    .retired:           resq 2      ; the peer's streams ended and freed
+    .local_opened:      resq 2      ; ours opened: bidi, uni
+    .local_limit:       resq 2      ; the peer's MAX_STREAMS for ours
+    .blocked_at:        resq 2      ; STREAMS_BLOCKED sent at this limit, + 1 (0: never)
+    .stream_limits:     resq 3      ; the peer's initial limits on what we send: on its bidi streams
+                                    ; (its bidi_local), on our bidi (its bidi_remote), on our uni
+                                    ; (its uni) - in 0-RTT the remembered ones (7.4.1)
+    .datagram_max:      resq 1      ; the peer's max_datagram_frame_size in effect (0: none)
+    .pool:              resq 1      ; the reassembly pool's blocks
+    .chunks:            resq 1      ; their records (ha_quic_chunk each)
+    .chunk_hint:        resd 1      ; the free map's first qword that may hold a free chunk
+    .spent_chunks:      resd 1      ; told during the current call: freed by the next one (chunk + 1)
+    .sframes:           resq 1      ; the frame records' ring (HA_QUIC_SFRAMES)
+    .sframe_head:       resd 1
+    .sframe_count:      resd 1
+    .dgram:             resq 1      ; the DATAGRAM queue: a ring of [length (2)][payload]
+    .dgram_room:        resd 1      ; its octets (0: none)
+    .dgram_head:        resd 1      ; the oldest's offset in it
+    .dgram_used:        resd 1      ; octets queued
+    .dgram_urgency:     resd 1      ; the datagrams' urgency (0-7)
+    .dgram_next:        resq 1      ; the next datagram's number
+    .early_end:         resq 1      ; a client whose 0-RTT was refused: Application packet numbers
+                                    ; below it were 0-RTT (an ACK of one: PROTOCOL_VIOLATION)
+    .dgram_queued:      resd 1      ; datagrams queued (the oldest's number: .dgram_next less them)
+    .segment_slots:     resd 1      ; config.segments, as normalized
+    .chunk_map:         resq 1      ; the pool's free map: a bit a chunk, set while free - taken lowest
+                                    ; first, so a frame's blocks tend to lie side by side and are told as one
+    .hash_shift:        resd 1      ; the ID index's home: the product's bits from this one up (HQ_HASH_LOW_BITS)
+    .pad4b:             resd 1      ; (the size a multiple of 8: httpasm.h's opaque array of uint64_t)
 endstruc
 
 %endif
