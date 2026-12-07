@@ -756,7 +756,44 @@ struc ha_quic_conn
     .rx_ecn:            resb 1      ; the datagram being taken: its ECN mark (HTTPASM_QUIC_ECN_*)
     .tx_ecn:            resb 1      ; the burst being written: its mark (burst.ecn) - each packet of it
                                     ; recorded QR_ECT0 and counted when it is ECT(0)
-    .pad5b:             resb 3
+    .cc_slow_start:     resb 1      ; (5c) the slow start: config.slow_start as config_init normalized it
+                                    ; (HTTPASM_QUIC_SLOW_START_STANDARD or _HYSTART)
+    .pad5b:             resb 2
+    ; ---- (5c) CUBIC (quic/quic_cc.asm; RFC 9438) and HyStart++ (RFC 9406): the active path's, as 5b's - a
+    ; move that starts the controller again starts them again (ha_quic_cc_start). Windows in octets, times
+    ; in microseconds, a segment max_datagram_size (the active path's PLPMTU, as RFC 9002 B.2's).
+    .cubic_wmax:        resq 1      ; W_max (RFC 9438 4.1.2): the window just before the last reduction -
+                                    ; fast convergence lowers it (4.7) -, the plateau the curve climbs
+                                    ; back to; 0 before any congestion event
+    .cubic_prior:       resq 1      ; cwnd_prior: the window when the threshold was last set - before the
+                                    ; last reduction, or as HyStart++ left slow start (4.10) -: W_est's
+                                    ; alpha turns 1 once W_est reaches it (4.3-11)
+    .cubic_k:           resq 1      ; K (4.2), signed: the time from the epoch's start to W_max on the curve
+                                    ; - negative when the epoch began above W_max (Figure 2's cube root of
+                                    ; a negative); |K| below 2^32 (71 minutes)
+    .cubic_epoch:       resq 1      ; t_epoch: when the current congestion avoidance stage began, moved
+                                    ; later by every application-limited stretch inside it (4.2-12); valid
+                                    ; under CB_EPOCH
+    .cubic_west:        resq 1      ; W_est (4.3): Reno's window as it would stand, octets
+    .cubic_west_acked:  resq 1      ; W_est's octets acknowledged toward its next datagram, times 9 (alpha
+                                    ; 9/17) or 17 (alpha 1): a datagram's growth each 17 windows of it
+    .cubic_rem:         resq 1      ; the window's growth short of a whole octet: the remainder of N x
+                                    ; (target - cwnd) / cwnd (4.4, 4.5), in 1/cwnd octets
+    .cc_limited_at:     resq 1      ; when the application-limited state began (CC_APP_LIMITED; valid under
+                                    ; it): its time leaves the curve's t when it ends (4.2-12)
+    .ecn_hold:          resq 1      ; CUBIC at one datagram with ECN-CE persisting: nothing ack-eliciting
+                                    ; goes before this time (4.6-7#2; the gate holds as the pacer does);
+                                    ; 0 none
+    .hs_window_end:     resq 1      ; HyStart++'s windowEnd (RFC 9406 4.2): the Application packet number
+                                    ; whose acknowledgment ends the round (SND.NXT at its start)
+    .hs_last_min:       resq 1      ; lastRoundMinRTT (UINT64_MAX: infinity)
+    .hs_cur_min:        resq 1      ; currentRoundMinRTT (UINT64_MAX: infinity)
+    .hs_baseline:       resq 1      ; cssBaselineMinRtt (UINT64_MAX: infinity)
+    .hs_samples:        resd 1      ; rttSampleCount: the round's RTT samples so far
+    .hs_css_rounds:     resb 1      ; CSS rounds ended since CSS began (CSS_ROUNDS: congestion avoidance)
+    .hs_state:          resb 1      ; HS_*
+    .cubic_flags:       resb 1      ; CB_*
+    .ecn_backoff:       resb 1      ; the ECN hold's doublings so far (4.6-7#2)
 endstruc
 
 ; (5b) .cc_flags.
@@ -769,6 +806,21 @@ CC_FLIGHT           equ 0x08        ; the datagram being written put a packet in
                                     ; ha_quic_loss_sent sets it, quic_send.asm clears it before each datagram):
                                     ; the pacer's bucket pays the datagram's octets - not the change in the
                                     ; bytes in flight, which a space its datagram discards can make negative
+
+; (5c) ha_quic_cc_congestion's edx: what the congestion event is (CUBIC's window goes to one datagram at
+; least for an ECN-CE count, two for a loss: RFC 9438 4.6).
+CC_EVENT_LOSS       equ 0           ; a packet declared lost (RFC 9002 B.8)
+CC_EVENT_ECN        equ 1           ; the peer's ECN-CE count grown (B.7)
+
+; (5c) .cubic_flags.
+CB_EPOCH            equ 0x01        ; a congestion avoidance stage runs: .cubic_epoch, .cubic_k, W_est hold
+CB_RESTART          equ 0x02        ; the next stage starts with K 0 and W_max the window it starts at: after
+                                    ; persistent congestion (RFC 9438 4.8) or HyStart++'s exit without a
+                                    ; loss (4.10-3)
+
+; (5c) .hs_state (RFC 9406 4.2).
+HS_SLOW_START       equ 0           ; standard slow start, the delay increase watched
+HS_CSS              equ 1           ; Conservative Slow Start: a quarter the growth, the RTT watched to fall
 
 ; (5b) .ecn_state (RFC 9000 13.4.2, A.4).
 EC_TESTING          equ 0           ; the path's first packets go marked ECT(0)

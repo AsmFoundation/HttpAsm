@@ -427,6 +427,7 @@ ha_quic_loss_detect:
     mov     rax, [rsp + 8]
     test    rax, rax
     jz      .eventless
+    mov     edx, CC_EVENT_LOSS              ; (5c)
     call    ha_quic_cc_congestion
 .eventless:
     cmp     qword [rsp + 32], 0

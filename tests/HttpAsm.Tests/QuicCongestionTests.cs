@@ -729,9 +729,9 @@ public sealed unsafe partial class QuicCongestionTests
 
     /// <summary>
     /// The controller config.cc names: 0, the default, stands for NewReno (RFC 9002 7's, httpasm.h's HTTPASM_QUIC_CC_NEWRENO
-    /// - until step 5e measures which the default should be) and config_init writes it back; NewReno named is kept; a value
-    /// past the controllers the library has is refused, as config_init refuses every unknown setting. A connection runs the
-    /// controller its configuration named.
+    /// - until step 5e measures which the default should be) and config_init writes it back; NewReno named is kept, and so is
+    /// (5c) CUBIC (HTTPASM_QUIC_CC_CUBIC); a value past the controllers the library has is refused, as config_init refuses
+    /// every unknown setting. A connection runs the controller its configuration named.
     /// </summary>
     /// <param name="cc">config.cc.</param>
     /// <param name="answer">config_init's answer.</param>
@@ -739,7 +739,8 @@ public sealed unsafe partial class QuicCongestionTests
     [Theory]
     [InlineData(0u, 0, 1u)]
     [InlineData(1u, 0, 1u)]
-    [InlineData(2u, -1, 2u)]
+    [InlineData(2u, 0, 2u)]
+    [InlineData(3u, -1, 3u)]
     [InlineData(0xffffffffu, -1, 0xffffffffu)]
     public void ChoosesTheControllerItsConfigurationNames(uint cc, int answer, uint named)
     {

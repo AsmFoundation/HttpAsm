@@ -6693,15 +6693,19 @@ int64_t httpasm_quic_stateless_reset(const uint8_t token[16], size_t received,
  * loss recovery (RFC 9002 5-6): a packet is lost three numbers past the largest acknowledged or 9/8
  * of an RTT after it was sent, the probe timeout covers the rest - and what a lost packet carried
  * is sent again frame by frame (RFC 9000 13.3), stream data before new data, a DATAGRAM never.
- * (5b) Congestion control (RFC 9002 7): a controller chosen by config.cc (NewReno; CUBIC with step
- * 5c) holds the octets in flight to its congestion window - only acknowledgments, PTO probes and a
- * close go past it - and a pacer spreads them at 1.25 windows per smoothed RTT, in bursts no larger
- * than the initial window (7.7), so a call may send less than is due and name the time the rest
- * may go (httpasm_quic_deadline). Losses and the peer's ECN-CE counts start recovery periods that
- * halve the window; persistent congestion takes it to its minimum (7.6); acknowledgments grow it
- * while the application keeps it full (7.8). ECN (RFC 9000 13.4): each path's first ten packets
- * go marked ECT(0) (burst.ecn), and marking goes on only once the peer's ACK_ECN counts proved the
- * path and the peer carry it; the marks that come are counted and reported.
+ * (5b) Congestion control (RFC 9002 7): a controller chosen by config.cc (NewReno, or (5c) CUBIC -
+ * RFC 9438) holds the octets in flight to its congestion window - only acknowledgments, PTO probes
+ * and a close go past it - and a pacer spreads them at 1.25 windows per smoothed RTT, in bursts no
+ * larger than the initial window (7.7), so a call may send less than is due and name the time the
+ * rest may go (httpasm_quic_deadline). Losses and the peer's ECN-CE counts start recovery periods
+ * that cut the window (NewReno halves it; CUBIC keeps 0.7 of it and climbs back along its cubic
+ * curve, Reno's pace at least); persistent congestion takes it to its minimum (7.6);
+ * acknowledgments grow it while the application keeps it full (7.8). (5c) The slow start that opens
+ * a connection, config.slow_start: RFC 9002's (every octet acknowledged) or HyStart++ (RFC 9406:
+ * left early on a rise in the round trip, through a slower Conservative Slow Start that a falling
+ * one undoes). ECN (RFC 9000 13.4): each path's first ten packets go marked ECT(0) (burst.ecn), and
+ * marking goes on only once the peer's ACK_ECN counts proved the path and the peer carry it; the
+ * marks that come are counted and reported.
  *
  * Connection IDs (4c): ours are drawn from the random source - with config.steer, the first four
  * octets name config.worker to a classic BPF program on the server's SO_REUSEPORT group (f = M' x
@@ -6744,6 +6748,22 @@ int64_t httpasm_quic_stateless_reset(const uint8_t token[16], size_t received,
                                               * NewReno until step 5e measures which one it should
                                               * be (config_init writes the one it stands for) */
 #define HTTPASM_QUIC_CC_NEWRENO      1       /* (5b) RFC 9002 7's NewReno */
+#define HTTPASM_QUIC_CC_CUBIC        2       /* (5c) RFC 9438's CUBIC: a cut to 0.7 of the window, then
+                                              * a cubic climb back to where the loss came and past
+                                              * it, never slower than Reno's - for paths with a large
+                                              * bandwidth-delay product */
+#define HTTPASM_QUIC_SLOW_START_DEFAULT  0   /* (5c) config.slow_start: the controller's own - HyStart++
+                                              * for CUBIC (RFC 9438 4.10), RFC 9002 7.3.1's for
+                                              * NewReno - until step 5e measures which it should be
+                                              * (config_init writes the one it stands for) */
+#define HTTPASM_QUIC_SLOW_START_STANDARD 1   /* (5c) every octet acknowledged grows the window until
+                                              * the first loss or ECN-CE (RFC 9002 7.3.1) */
+#define HTTPASM_QUIC_SLOW_START_HYSTART  2   /* (5c) HyStart++ (RFC 9406): the connection's first slow
+                                              * start ends early when a round trip's least RTT rises
+                                              * 4-16 ms over the last one's, through five rounds of
+                                              * Conservative Slow Start (a quarter the growth) that a
+                                              * falling RTT undoes - less overshoot and loss on deep
+                                              * buffers; a later slow start is the standard one */
 #define HTTPASM_QUIC_ECN_NOT_ECT     0       /* (5b) the IP header's ECN field (RFC 3168 5), as */
 #define HTTPASM_QUIC_ECN_ECT1        1       /* httpasm_quic_receive's and _accept's ecn take it */
 #define HTTPASM_QUIC_ECN_ECT0        2       /* from the datagram and burst.ecn asks for it: */
@@ -6837,6 +6857,9 @@ typedef struct httpasm_quic_config {
     uint32_t steer_inverse;             /* out (4c): M's inverse mod 2^32 */
     uint32_t cc;                        /* (5b) the congestion controller, HTTPASM_QUIC_CC_* (0: the
                                            default; config_init writes the one it stands for) */
+    uint32_t slow_start;                /* (5c) the slow start a connection (and each new path) opens
+                                           with, HTTPASM_QUIC_SLOW_START_* (0: the controller's own;
+                                           config_init writes the one it stands for) */
 } httpasm_quic_config;
 
 #define HTTPASM_QUIC_EVENT_CONNECTED 1   /* the handshake completed: data/length the protocol, a
@@ -6949,8 +6972,8 @@ typedef struct httpasm_quic_burst {
                                            httpasm_quic_deadline names when it may */
 } httpasm_quic_burst;
 
-#define HTTPASM_QUIC_CONNECTION_SIZE 8736
-/* A connection (8,736 octets), opaque; best 16-aligned. Its secrets are secret: httpasm_quic_wipe. */
+#define HTTPASM_QUIC_CONNECTION_SIZE 8848
+/* A connection (8,848 octets), opaque; best 16-aligned. Its secrets are secret: httpasm_quic_wipe. */
 typedef struct httpasm_quic_connection {
     uint64_t opaque[HTTPASM_QUIC_CONNECTION_SIZE / 8];
 } httpasm_quic_connection;
@@ -6970,9 +6993,10 @@ typedef struct httpasm_quic_connection {
  * HTTPASM_QUIC_POOL_BLOCK blocks), datagram_room 0 4,096 when params.max_datagram_frame_size is
  * set (else it stays 0); (4c) ids 0 becomes 4, mtu 0 1,500, steer_inverse M's inverse (0 without
  * steering), and a preferred_address's ID length cid_length; (5b) cc 0 the controller the default
- * stands for (HTTPASM_QUIC_CC_NEWRENO). Returns 0; -1 for a role without its
- * TLS configuration (or with the other's), a TLS configuration without HTTPASM_TLS_QUIC, an
- * unknown flag, a connection ID length past 20, no random source, versions other than 1 and 2 or
+ * stands for (HTTPASM_QUIC_CC_NEWRENO); (5c) slow_start 0 the controller's own
+ * (HTTPASM_QUIC_SLOW_START_HYSTART for CUBIC, _STANDARD for NewReno). Returns 0; -1 for a role
+ * without its TLS configuration (or with the other's), a TLS configuration without
+ * HTTPASM_TLS_QUIC, an unknown flag, a connection ID length past 20, no random source, versions other than 1 and 2 or
  * a first version not among them, a server without its reset key, a crypto_room under 4,096,
  * parameters httpasm_quic_params_write would refuse from this role or that do not encode within
  * HTTPASM_TLS_QUIC_PARAMS_MAX less 4 octets per HTTPASM_QUIC_VERSIONS_MAX (2,032: a server's 0-RTT
@@ -6982,7 +7006,7 @@ typedef struct httpasm_quic_connection {
  * datagram_room past 16 MiB, or (4c) ids or params.active_connection_id_limit past
  * HTTPASM_QUIC_IDS_MAX, an mtu outside HTTPASM_QUIC_MTU_MIN-65,535, an even steer, a steer_shift
  * outside 1-31, a worker of 2^(32 - steer_shift) or more, or steering with IDs under 4 octets, or
- * (5b) a cc that names no controller. */
+ * (5b) a cc that names no controller, or (5c) a slow_start that names no slow start. */
 int httpasm_quic_config_init(httpasm_quic_config *config);
 
 /* Starts a client connection in memory[0..length) (config->memory octets at least) towards the

@@ -1860,7 +1860,15 @@ HTTPASM_QUIC_CF_KNOWN           equ 0x0007
 HTTPASM_QUIC_CC_DEFAULT         equ 0       ; (5b) config.cc: the default controller - NewReno until
                                             ; step 5e measures which one it should be
 HTTPASM_QUIC_CC_NEWRENO         equ 1       ; (5b) RFC 9002 7's NewReno
-HTTPASM_QUIC_CC_LAST            equ 1       ; the largest config.cc that names a controller
+HTTPASM_QUIC_CC_CUBIC           equ 2       ; (5c) RFC 9438's CUBIC
+HTTPASM_QUIC_CC_LAST            equ 2       ; the largest config.cc that names a controller
+HTTPASM_QUIC_SLOW_START_DEFAULT equ 0       ; (5c) config.slow_start: the controller's own - HyStart++
+                                            ; for CUBIC (RFC 9438 4.10), RFC 9002 7.3.1's for NewReno -
+                                            ; until step 5e measures which it should be
+HTTPASM_QUIC_SLOW_START_STANDARD equ 1      ; (5c) every octet acknowledged grows the window (RFC 9002
+                                            ; 7.3.1)
+HTTPASM_QUIC_SLOW_START_HYSTART equ 2       ; (5c) HyStart++ (RFC 9406), for the initial slow start
+HTTPASM_QUIC_SLOW_START_LAST    equ 2       ; the largest config.slow_start that names one
 HTTPASM_QUIC_ECN_NOT_ECT        equ 0       ; (5b) the IP header's ECN field (RFC 3168 5), as
 HTTPASM_QUIC_ECN_ECT1           equ 1       ; httpasm_quic_receive's and _accept's ecn take it from
 HTTPASM_QUIC_ECN_ECT0           equ 2       ; the datagram and burst.ecn asks for it: Not-ECT,
@@ -1954,6 +1962,9 @@ struc httpasm_quic_config
                                     ; four octets are M' x ((worker << S) | random)
     .cc:                resd 1      ; in (5b): the congestion controller, HTTPASM_QUIC_CC_* (0: the
                                     ; default - config_init writes the one it stands for)
+    .slow_start:        resd 1      ; in (5c): the slow start, HTTPASM_QUIC_SLOW_START_* (0: the
+                                    ; controller's own - config_init writes the one it stands for)
+    .pad5c:             resd 1      ; (the C struct's tail padding: its size a multiple of 8)
 endstruc
 
 ; An event httpasm_quic_receive (and _expire) reports (40 octets).
@@ -2039,7 +2050,7 @@ endstruc
 ; A connection's octets (httpasm_quic_connection, opaque to callers): quic/quic_conn.asm stops
 ; the build unless its layout (include/quic/conn.inc's ha_quic_conn) is exactly this size, and
 ; httpasm_struct_size(92) reports it, so httpasm.h's HTTPASM_QUIC_CONNECTION_SIZE is checked too.
-HTTPASM_QUIC_CONNECTION_SIZE    equ 8736
+HTTPASM_QUIC_CONNECTION_SIZE    equ 8848
 
 ; The handshake messages (RFC 9846 4): their types, the messages an extension may appear in (the
 ; columns of 4.3's table, as bits), and the extensions the library knows, by index into

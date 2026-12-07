@@ -3,11 +3,12 @@
 namespace HttpAsm.Tests;
 
 /// <summary>
-/// White-box reads of a connection's congestion control (M4 step 5b; include/quic/conn.inc's 5b tail, after 5a's): what
-/// the tests of RFC 9002 7 and RFC 9000 13.4 check beside what goes on the wire - the window and its threshold, the
-/// recovery period's start, the pacer's bucket and its time, the ECN state and its counts. The offsets follow conn.inc's
-/// layout, which the connection's size pins (QuicConnTests checks HTTPASM_QUIC_CONNECTION_SIZE, 8,736: the tail ends
-/// there), so a field added before them moves the size and the tests fail loudly rather than read the wrong octets.
+/// White-box reads of a connection's congestion control (M4 steps 5b and 5c; include/quic/conn.inc's 5b tail, after 5a's,
+/// and 5c's after it): what the tests of RFC 9002 7, RFC 9000 13.4, RFC 9438 and RFC 9406 check beside what goes on the
+/// wire - the window and its threshold, the recovery period's start, the pacer's bucket and its time, the ECN state and its
+/// counts, CUBIC's curve and HyStart++'s rounds. The offsets follow conn.inc's layout, which the connection's size pins
+/// (QuicConnTests checks HTTPASM_QUIC_CONNECTION_SIZE, 8,848: 5c's tail ends there), so a field added before them moves
+/// the size and the tests fail loudly rather than read the wrong octets.
 /// </summary>
 internal static unsafe class QuicCc
 {
@@ -122,6 +123,12 @@ internal static unsafe class QuicCc
     /// <returns>Octets.</returns>
     public static ulong AvoidanceAcked(QuicEndpoint e) => *(ulong*)(e.Connection + AvoidanceAckedAt);
 
+    /// <summary>(5c) Sets congestion avoidance's count (white-box): a case that needs a window's worth of octets acknowledged
+    /// without sending them - the window's ceiling reached by NewReno's congestion avoidance - starts it one octet short.</summary>
+    /// <param name="e">The connection.</param>
+    /// <param name="octets">The count.</param>
+    public static void SetAvoidanceAcked(QuicEndpoint e, ulong octets) => *(ulong*)(e.Connection + AvoidanceAckedAt) = octets;
+
     /// <summary>When the first RTT sample was taken.</summary>
     /// <param name="e">The connection.</param>
     /// <returns>Microseconds (0: none).</returns>
@@ -227,4 +234,189 @@ internal static unsafe class QuicCc
     /// <param name="maxDatagram">max_datagram_size.</param>
     /// <returns>Octets.</returns>
     public static ulong InitialWindow(ulong maxDatagram) => Math.Min(10 * maxDatagram, Math.Max(14_720, 2 * maxDatagram));
+
+    // ---- (5c) CUBIC (RFC 9438) and HyStart++ (RFC 9406): conn.inc's .cc_slow_start (one of 5b's pad octets) and the 5c
+    // tail after 5b's.
+
+    /// <summary>.cc_slow_start: the slow start config_init named.</summary>
+    private const int SlowStartAt = 8733;
+
+    /// <summary>.cubic_wmax: W_max, octets.</summary>
+    private const int WmaxAt = 8736;
+
+    /// <summary>.cubic_prior: cwnd_prior, octets.</summary>
+    private const int PriorAt = 8744;
+
+    /// <summary>.cubic_k: K, signed microseconds.</summary>
+    private const int KAt = 8752;
+
+    /// <summary>.cubic_epoch: t_epoch (meaningful under <see cref="CubicStage"/>).</summary>
+    private const int EpochAt = 8760;
+
+    /// <summary>.cubic_west: W_est, octets.</summary>
+    private const int WestAt = 8768;
+
+    /// <summary>.cubic_west_acked: W_est's octets toward its next datagram, times 9 or 17.</summary>
+    private const int WestAckedAt = 8776;
+
+    /// <summary>.cubic_rem: the window's growth short of a whole octet, in 1/cwnd octets.</summary>
+    private const int RemAt = 8784;
+
+    /// <summary>.cc_limited_at: when the application-limited state began.</summary>
+    private const int LimitedAtAt = 8792;
+
+    /// <summary>.ecn_hold: CUBIC's ECN hold's end (0: none).</summary>
+    private const int EcnHoldAt = 8800;
+
+    /// <summary>.hs_window_end: HyStart++'s windowEnd.</summary>
+    private const int WindowEndAt = 8808;
+
+    /// <summary>.hs_last_min: lastRoundMinRTT (ulong.MaxValue: infinity).</summary>
+    private const int LastMinAt = 8816;
+
+    /// <summary>.hs_cur_min: currentRoundMinRTT.</summary>
+    private const int CurMinAt = 8824;
+
+    /// <summary>.hs_baseline: cssBaselineMinRtt.</summary>
+    private const int BaselineAt = 8832;
+
+    /// <summary>.hs_samples: rttSampleCount.</summary>
+    private const int SamplesAt = 8840;
+
+    /// <summary>.hs_css_rounds: CSS rounds ended.</summary>
+    private const int CssRoundsAt = 8844;
+
+    /// <summary>.hs_state (HS_*).</summary>
+    private const int HyStartStateAt = 8845;
+
+    /// <summary>.cubic_flags (CB_*).</summary>
+    private const int CubicFlagsAt = 8846;
+
+    /// <summary>.ecn_backoff: the ECN hold's doublings.</summary>
+    private const int EcnBackoffAt = 8847;
+
+    /// <summary>The Application space's .largest_acked (4a-2's ha_quic_space, after .next_pn).</summary>
+    private const int ApplicationLargestAckedAt = 4160 + (2 * 104) + 8;
+
+    /// <summary>HTTPASM_QUIC_CC_NEWRENO.</summary>
+    public const uint NewReno = 1;
+
+    /// <summary>HTTPASM_QUIC_CC_CUBIC.</summary>
+    public const uint Cubic = 2;
+
+    /// <summary>HTTPASM_QUIC_SLOW_START_STANDARD: every octet acknowledged grows the window.</summary>
+    public const uint StandardSlowStart = 1;
+
+    /// <summary>HTTPASM_QUIC_SLOW_START_HYSTART: RFC 9406.</summary>
+    public const uint HyStart = 2;
+
+    /// <summary>CB_EPOCH: a congestion avoidance stage runs.</summary>
+    public const int CubicStage = 0x01;
+
+    /// <summary>CB_RESTART: the next stage starts with K 0 and W_max the window.</summary>
+    public const int CubicRestart = 0x02;
+
+    /// <summary>HS_SLOW_START.</summary>
+    public const int SlowStartState = 0;
+
+    /// <summary>HS_CSS: Conservative Slow Start.</summary>
+    public const int CssState = 1;
+
+    /// <summary>QC_WINDOW_MAX: the window's ceiling, any controller's.</summary>
+    public const ulong WindowMax = 1UL << 48;
+
+    /// <summary>The slow start config_init named (HTTPASM_QUIC_SLOW_START_*).</summary>
+    /// <param name="e">The connection.</param>
+    /// <returns>The slow start.</returns>
+    public static int SlowStart(QuicEndpoint e) => e.Connection[SlowStartAt];
+
+    /// <summary>Sets the slow start threshold (white-box), as a congestion event would have.</summary>
+    /// <param name="e">The connection.</param>
+    /// <param name="octets">The threshold (ulong.MaxValue: infinite).</param>
+    public static void SetThreshold(QuicEndpoint e, ulong octets) => *(ulong*)(e.Connection + ThresholdAt) = octets;
+
+    /// <summary>CUBIC's state, as one value for an assertion against <see cref="CubicModel"/>.</summary>
+    /// <param name="e">The connection.</param>
+    /// <returns>The state.</returns>
+    public static CubicModel.State CubicState(QuicEndpoint e) => new(
+        Window(e), Threshold(e), *(ulong*)(e.Connection + WmaxAt), *(ulong*)(e.Connection + PriorAt),
+        *(long*)(e.Connection + KAt), *(ulong*)(e.Connection + EpochAt), *(ulong*)(e.Connection + WestAt),
+        *(ulong*)(e.Connection + WestAckedAt), *(ulong*)(e.Connection + RemAt), e.Connection[CubicFlagsAt]);
+
+    /// <summary>Sets CUBIC's state (white-box): a case starts its controller from a point it chose, as if the connection
+    /// had come there itself - every field <see cref="CubicState"/> reads.</summary>
+    /// <param name="e">The connection.</param>
+    /// <param name="s">The state.</param>
+    public static void SetCubicState(QuicEndpoint e, CubicModel.State s)
+    {
+        SetWindow(e, s.Window);
+        SetThreshold(e, s.Threshold);
+        *(ulong*)(e.Connection + WmaxAt) = s.Wmax;
+        *(ulong*)(e.Connection + PriorAt) = s.Prior;
+        *(long*)(e.Connection + KAt) = s.K;
+        *(ulong*)(e.Connection + EpochAt) = s.Epoch;
+        *(ulong*)(e.Connection + WestAt) = s.West;
+        *(ulong*)(e.Connection + WestAckedAt) = s.WestAcked;
+        *(ulong*)(e.Connection + RemAt) = s.Rem;
+        e.Connection[CubicFlagsAt] = (byte)s.Flags;
+    }
+
+    /// <summary>When the application-limited state began (meaningful under <see cref="AppLimited"/>).</summary>
+    /// <param name="e">The connection.</param>
+    /// <returns>Microseconds.</returns>
+    public static ulong LimitedAt(QuicEndpoint e) => *(ulong*)(e.Connection + LimitedAtAt);
+
+    /// <summary>CUBIC's ECN hold's end and its doublings so far.</summary>
+    /// <param name="e">The connection.</param>
+    /// <returns>The time (0: none) and the count.</returns>
+    public static (ulong Until, int Backoff) EcnHold(QuicEndpoint e) =>
+        (*(ulong*)(e.Connection + EcnHoldAt), e.Connection[EcnBackoffAt]);
+
+    /// <summary>Sets CUBIC's ECN hold (white-box): its end and the doublings counted so far - a case that starts from a run
+    /// of holds already long, or checks that a new path forgets one.</summary>
+    /// <param name="e">The connection.</param>
+    /// <param name="until">The hold's end (0: none).</param>
+    /// <param name="backoff">The doublings.</param>
+    public static void SetEcnHold(QuicEndpoint e, ulong until, int backoff)
+    {
+        *(ulong*)(e.Connection + EcnHoldAt) = until;
+        e.Connection[EcnBackoffAt] = (byte)backoff;
+    }
+
+    /// <summary>HyStart++'s state (RFC 9406 4.2's variables).</summary>
+    /// <param name="e">The connection.</param>
+    /// <returns>windowEnd, lastRoundMinRTT, currentRoundMinRTT, cssBaselineMinRtt (ulong.MaxValue: infinity), rttSampleCount,
+    /// the CSS rounds ended and the state (<see cref="SlowStartState"/>, <see cref="CssState"/>).</returns>
+    public static (ulong WindowEnd, ulong LastMin, ulong CurMin, ulong Baseline, uint Samples, int CssRounds, int State)
+        HyStartState(QuicEndpoint e) => (*(ulong*)(e.Connection + WindowEndAt), *(ulong*)(e.Connection + LastMinAt),
+        *(ulong*)(e.Connection + CurMinAt), *(ulong*)(e.Connection + BaselineAt), *(uint*)(e.Connection + SamplesAt),
+        e.Connection[CssRoundsAt], e.Connection[HyStartStateAt]);
+
+    /// <summary>Sets HyStart++'s round (white-box): a case starts its watch from a point it chose - the round's windowEnd,
+    /// the last round's least RTT, the current round's least RTT and samples so far, and the state with its baseline and
+    /// CSS rounds.</summary>
+    /// <param name="e">The connection.</param>
+    /// <param name="windowEnd">windowEnd.</param>
+    /// <param name="lastMin">lastRoundMinRTT (ulong.MaxValue: infinity).</param>
+    /// <param name="curMin">currentRoundMinRTT.</param>
+    /// <param name="samples">rttSampleCount.</param>
+    /// <param name="state"><see cref="SlowStartState"/> or <see cref="CssState"/>.</param>
+    /// <param name="baseline">cssBaselineMinRtt.</param>
+    /// <param name="cssRounds">The CSS rounds ended.</param>
+    public static void SetHyStartState(QuicEndpoint e, ulong windowEnd, ulong lastMin, ulong curMin, uint samples, int state,
+        ulong baseline = ulong.MaxValue, int cssRounds = 0)
+    {
+        *(ulong*)(e.Connection + WindowEndAt) = windowEnd;
+        *(ulong*)(e.Connection + LastMinAt) = lastMin;
+        *(ulong*)(e.Connection + CurMinAt) = curMin;
+        *(ulong*)(e.Connection + BaselineAt) = baseline;
+        *(uint*)(e.Connection + SamplesAt) = samples;
+        e.Connection[CssRoundsAt] = (byte)cssRounds;
+        e.Connection[HyStartStateAt] = (byte)state;
+    }
+
+    /// <summary>The Application space's largest packet number the peer acknowledged.</summary>
+    /// <param name="e">The connection.</param>
+    /// <returns>The number (-1: none).</returns>
+    public static long LargestAcked(QuicEndpoint e) => *(long*)(e.Connection + ApplicationLargestAckedAt);
 }

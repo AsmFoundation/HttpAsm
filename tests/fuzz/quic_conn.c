@@ -3,11 +3,16 @@
  * quic_ack.asm, quic_crypto.asm; step 4b: quic_stream.asm, quic_flow.asm - streams, flow control, DATAGRAM frames;
  * step 4c: quic_cid.asm, quic_path.asm - connection IDs, paths, migration, DPLPMTUD; step 4d: quic_rekey.asm - the key
  * update both ways, the idle timeout, PING; step 5a: quic_loss.asm - loss detection, the probe timeout, what lost and
- * probed packets carried sent again; step 5b: quic_cc.asm - the congestion window, the pacer, ECN), both roles, fed datagrams as a network hands them over (httpasm_quic_accept, httpasm_quic_receive) - a hostile peer's
- * datagrams, raw or sealed under the peer's real keys, after any prefix of a real connection between our client and our
- * server - each followed by the connection's own send and timers, its events taken by an application (below).
+ * probed packets carried sent again; step 5b: quic_cc.asm - the congestion window, the pacer, ECN; step 5c: CUBIC and
+ * HyStart++), both roles, fed datagrams as a network hands them over (httpasm_quic_accept, httpasm_quic_receive) -
+ * a hostile peer's datagrams, raw or sealed under the peer's real keys, after any prefix of a real connection between
+ * our client and our server - each followed by the connection's own send and timers, its events taken by an
+ * application (below).
  *
- * The input: its first octet names the mode (below, its value mod 6); then segments until the input ends, each one
+ * The input: its first octet names the mode (below, its value mod 6) and (5c) the connection's congestion controller and
+ * slow start (its value / 6, mod 4: 0 NewReno and the standard slow start - the recording's own, so the seeds keep their
+ * meaning -, 1 CUBIC and HyStart++, 2 CUBIC and the standard slow start, 3 NewReno and HyStart++: the prefix replays the
+ * same, no congestion event and no CSS coming before the handshake ends); then segments until the input ends, each one
  * datagram given to the connection under test, after which it sends what it owes and runs its timers. A segment's
  * first octet h says what the datagram is:
  *   h < 0x80          raw: a 2-octet big-endian length and that many octets (cut to what remains); (4c) a length of 0
@@ -78,9 +83,13 @@
  *     conn.inc's offsets, the build failing when HTTPASM_QUIC_CONNECTION_SIZE moves): the bytes in flight the in-flight
  *     records not released, each space's ack-eliciting count its ack-eliciting records not released but DPLPMTUD probes
  *     and another path's probing packets - whatever order acknowledgments, losses, probe timeouts and discards come in;
- *     (5b) the congestion window never under two 1,200-octet datagrams (RFC 9002 7.2-4's floor, at the smallest PLPMTU),
- *     the pacer's bucket never past the initial window at the largest PLPMTU (14,720), ECN's state one of its four, and
- *     each space's validated counts within what was marked (ECT(0) no more than our marked packets, ECT(1) none);
+ *     (5b) the congestion window never under two 1,200-octet datagrams (RFC 9002 7.2-4's floor, at the smallest PLPMTU)
+ *     - (5c) one under CUBIC (RFC 9438 4.6-7#1: an ECN-CE count's cut goes down to one) - and (5c) never past 2^48
+ *     octets, the pacer's bucket never past the initial window at the largest PLPMTU (14,720), ECN's state one of its
+ *     four, and each space's validated counts within what was marked (ECT(0) no more than our marked packets, ECT(1)
+ *     none); (5c) HyStart++'s state slow start or CSS, its CSS rounds under five while it runs (the threshold
+ *     infinite); CUBIC's flags its two, |K| below 2^32 us, W_est never past 2^48 octets, the ECN hold's doublings 30 at
+ *     most;
  *     each burst's mark Not-ECT or ECT(0);
  *   - (4d) httpasm_quic_update_keys answering 0 or -1; httpasm_quic_ping 0 exactly when the connection is connected,
  *     else -1; a CLOSED with EF_IDLE carrying that flag alone, no error and no frame type, the connection closed by
@@ -150,6 +159,16 @@ static httpasm_tls13_ticket_keys ticket_keys;
 static uint8_t certificate[1024];
 static httpasm_aes_gcm_key token_key __attribute__((aligned(16)));
 static httpasm_quic_config server_config, client_config;
+/* (5c) The configurations the connection under test runs, by the input's first octet / 6 mod 4: [0] the recording's
+ * (NewReno, the standard slow start), [1] CUBIC and HyStart++, [2] CUBIC and the standard slow start, [3] NewReno and
+ * HyStart++ - config_init's copies of server_config and client_config (the same memory: congestion control's state is a
+ * connection's whatever the controller). test_config: the current input's, for the role under test. */
+static httpasm_quic_config server_variants[4], client_variants[4];
+static const httpasm_quic_config *test_config;
+static const uint32_t variant_cc[4] = { HTTPASM_QUIC_CC_NEWRENO, HTTPASM_QUIC_CC_CUBIC, HTTPASM_QUIC_CC_CUBIC,
+                                        HTTPASM_QUIC_CC_NEWRENO };
+static const uint32_t variant_slow_start[4] = { HTTPASM_QUIC_SLOW_START_STANDARD, HTTPASM_QUIC_SLOW_START_HYSTART,
+                                                HTTPASM_QUIC_SLOW_START_STANDARD, HTTPASM_QUIC_SLOW_START_HYSTART };
 static uint64_t server_counter, client_counter;     /* each role's draws: reset for every connection */
 static httpasm_quic_connection under_test __attribute__((aligned(16)));
 static uint8_t *memory_room;                        /* the larger role's memory, its end against a guard page */
@@ -480,7 +499,9 @@ static size_t peer_datagrams(int server, size_t *list)
     return n;
 }
 
-/* write_seeds: each mode's recorded continuation as raw segments (and as 0xC0's) into a directory. */
+/* write_seeds: each mode's recorded continuation as raw segments (and as 0xC0's) into a directory - (5c) under the
+ * recording's NewReno and standard slow start, and again under CUBIC with HyStart++ (the first octet the mode + 6:
+ * mode<m>-cubic-*.bin). */
 static void write_seeds(const char *dir)
 {
     if (mkdir(dir, 0755) != 0 && errno != EEXIST)
@@ -489,12 +510,12 @@ static void write_seeds(const char *dir)
     for (int m = 0; m < 6; m++) {
         size_t list[RECORDED_MAX];
         size_t count = peer_datagrams(modes[m].server, list);
-        for (int form = 0; form < 2; form++) {
+        for (int form = 0; form < 4; form++) {      /* (5c) forms 2 and 3: 0 and 1 under CUBIC with HyStart++ */
             size_t n = 0;
-            seed[n++] = (uint8_t)m;
+            seed[n++] = (uint8_t)(m + (form >= 2 ? 6 : 0));
             for (size_t i = modes[m].prefix; i < count; i++) {
                 const struct datagram *d = &recorded[list[i]];
-                if (form == 1) {
+                if (form % 2 == 1) {
                     seed[n++] = 0xC0;
                     continue;
                 }
@@ -505,7 +526,8 @@ static void write_seeds(const char *dir)
                 n += d->length;
             }
             char path[512];
-            snprintf(path, sizeof path, "%s/mode%d-%s.bin", dir, m, form == 0 ? "raw" : "recorded");
+            static const char *const names[4] = { "raw", "recorded", "cubic-raw", "cubic-recorded" };
+            snprintf(path, sizeof path, "%s/mode%d-%s.bin", dir, m, names[form]);
             FILE *f = fopen(path, "wb");
             if (f == NULL || fwrite(seed, 1, n, f) != n || fclose(f) != 0)
                 abort();
@@ -583,6 +605,16 @@ static void setup(void)
     client_config.random_context = &client_counter;
     if (httpasm_quic_config_init(&client_config) != 0)
         abort();
+    /* (5c) each pair's configurations, from the recording's: the same memory, so the room fits every one */
+    for (int v = 0; v < 4; v++) {
+        server_variants[v] = server_config;
+        client_variants[v] = client_config;
+        server_variants[v].cc = client_variants[v].cc = variant_cc[v];
+        server_variants[v].slow_start = client_variants[v].slow_start = variant_slow_start[v];
+        if (httpasm_quic_config_init(&server_variants[v]) != 0 || httpasm_quic_config_init(&client_variants[v]) != 0
+            || server_variants[v].memory != server_config.memory || client_variants[v].memory != client_config.memory)
+            abort();
+    }
     room_size = server_config.memory > client_config.memory ? server_config.memory : client_config.memory;
     memory_room = guarded(room_size);
     out = guarded(OUT_ROOM);
@@ -749,8 +781,13 @@ enum { CONN_SPACES = 4160, SPACE_SIZE = 104, SPACE_SENT = 72, SPACE_HEAD = 80, S
        RECORD_GEN = 30, CONN_PATH_GEN = 8052,
        QR_ACK_ELICITING = 0x0001, QR_IN_FLIGHT = 0x0002, QR_PROBE = 0x0080, QR_ALTERNATE = 0x0400, QR_ACKED = 0x8000,
        /* (5b) conn.inc's 5b tail: the window, the pacer's bucket, ECN's validated counts and our marked packets, its state */
-       CONN_CWND = 8488, CONN_PACE_TOKENS = 8528, CONN_ECN_PEER = 8624, CONN_ECT0_SENT = 8696, CONN_ECN_STATE = 8728 };
-_Static_assert(HTTPASM_QUIC_CONNECTION_SIZE == 8736, "conn.inc's layout moved: update recovery_rules' offsets");
+       CONN_CWND = 8488, CONN_PACE_TOKENS = 8528, CONN_ECN_PEER = 8624, CONN_ECT0_SENT = 8696, CONN_ECN_STATE = 8728,
+       /* (5c) the threshold (5b's), the controller, and conn.inc's 5c tail: K, W_est, HyStart++'s CSS rounds and state,
+        * CUBIC's flags, the ECN hold's doublings; CB_* */
+       CONN_SSTHRESH = 8496, CONN_CC_ALGORITHM = 8730, CONN_SLOW_START = 8733, CONN_CUBIC_K = 8752, CONN_CUBIC_WEST = 8768,
+       CONN_HS_CSS_ROUNDS = 8844, CONN_HS_STATE = 8845, CONN_CUBIC_FLAGS = 8846, CONN_ECN_BACKOFF = 8847,
+       CB_EPOCH = 0x01, CB_RESTART = 0x02 };
+_Static_assert(HTTPASM_QUIC_CONNECTION_SIZE == 8848, "conn.inc's layout moved: update recovery_rules' offsets");
 
 /* recovery_rules: (5a) recovery's counts against the records they count, after a call returned: the bytes in flight
  * exactly the octets of the in-flight records not released - (5b) of those sent under the current path generation: a move
@@ -800,12 +837,34 @@ static void recovery_rules(void)
     memcpy(&tokens, c + CONN_PACE_TOKENS, 8);
     memcpy(peer, c + CONN_ECN_PEER, sizeof peer);
     memcpy(marked, c + CONN_ECT0_SENT, sizeof marked);
-    FUZZ_CHECK(cwnd >= 2 * MIN_DATAGRAM, "a congestion window of %llu octets", (unsigned long long)cwnd);
+    /* (5c) CUBIC's cut for an ECN-CE count goes down to one datagram (RFC 9438 4.6-7#1); NewReno's floor is two; no
+     * controller grows the window past 2^48 octets */
+    int cubic = c[CONN_CC_ALGORITHM] == HTTPASM_QUIC_CC_CUBIC;
+    FUZZ_CHECK(cwnd >= (cubic ? 1u : 2u) * MIN_DATAGRAM && cwnd <= 1ull << 48, "a congestion window of %llu octets (%s)",
+               (unsigned long long)cwnd, cubic ? "CUBIC" : "NewReno");
     FUZZ_CHECK(tokens <= 14720, "a pacer holding %llu octets", (unsigned long long)tokens);
     FUZZ_CHECK(c[CONN_ECN_STATE] <= 3, "ECN state %u", c[CONN_ECN_STATE]);
     for (int s = 0; s < 3; s++)
         FUZZ_CHECK(peer[s * 3] <= marked[s] && peer[s * 3 + 1] == 0, "space %d: ECN counts %llu/%llu validated, %llu marked",
                    s, (unsigned long long)peer[s * 3], (unsigned long long)peer[s * 3 + 1], (unsigned long long)marked[s]);
+    /* (5c) HyStart++'s state (slow start or CSS, under five CSS rounds while it runs - the fifth ends it, the threshold
+     * then finite), CUBIC's (its two flags, |K| below 2^32 us, W_est within the window's ceiling), the ECN hold's
+     * doublings (30 at most); the slow start config_init named */
+    uint64_t ssthresh, west;
+    int64_t k;
+    memcpy(&ssthresh, c + CONN_SSTHRESH, 8);
+    memcpy(&k, c + CONN_CUBIC_K, 8);
+    memcpy(&west, c + CONN_CUBIC_WEST, 8);
+    FUZZ_CHECK(c[CONN_SLOW_START] == test_config->slow_start, "slow start %u, configured %u", c[CONN_SLOW_START],
+               test_config->slow_start);
+    FUZZ_CHECK(c[CONN_HS_STATE] <= 1 && (ssthresh != UINT64_MAX || c[CONN_SLOW_START] != HTTPASM_QUIC_SLOW_START_HYSTART
+                                          || c[CONN_HS_CSS_ROUNDS] < 5),
+               "HyStart++ state %u, %u CSS rounds, threshold %llu", c[CONN_HS_STATE], c[CONN_HS_CSS_ROUNDS],
+               (unsigned long long)ssthresh);
+    FUZZ_CHECK((c[CONN_CUBIC_FLAGS] & ~(CB_EPOCH | CB_RESTART)) == 0 && k > -(1ll << 32) && k < (1ll << 32)
+               && west <= 1ull << 48 && c[CONN_ECN_BACKOFF] <= 30,
+               "CUBIC flags %#x, K %lld, W_est %llu, ECN hold doublings %u", c[CONN_CUBIC_FLAGS], (long long)k,
+               (unsigned long long)west, c[CONN_ECN_BACKOFF]);
 }
 
 /* observe: one call's events and the state after it, checked and hashed; (5a) recovery's counts checked too.
@@ -912,8 +971,8 @@ static int deliver(struct life *l, int server, const uint8_t *octets, size_t n, 
     httpasm_quic_event events[EVENTS_MAX];
     if (server && !l->started) {
         server_counter = 0;
-        int answer = httpasm_quic_accept(&under_test, &server_config, memory_room + room_size - server_config.memory,
-                                         server_config.memory, placed, n, path, ecn, time);
+        int answer = httpasm_quic_accept(&under_test, test_config, memory_room + room_size - test_config->memory,
+                                         test_config->memory, placed, n, path, ecn, time);
         FUZZ_CHECK(answer >= -2 && answer <= 0, "accept answered %d", answer);
         l->hash = mix(l->hash, &answer, 4);
         if (answer == -1)
@@ -1046,6 +1105,8 @@ static size_t seal(const struct peer *p, int to_server, int level, int generatio
 static uint64_t run(const uint8_t *data, size_t size)
 {
     const struct mode *m = &modes[data[0] % 6];
+    int variant = (data[0] / 6) % 4;                /* (5c) the controller and slow start */
+    test_config = m->server ? &server_variants[variant] : &client_variants[variant];
     const struct peer *p = m->server ? &of_client : &of_server;
     static struct life l;                           /* (static: its stream table is large for a stack frame) */
     l = (struct life){ .state = HTTPASM_QUIC_STATE_HANDSHAKE, .hash = 0xcbf29ce484222325ull, .live_id_number = -1 };
@@ -1061,7 +1122,7 @@ static uint64_t run(const uint8_t *data, size_t size)
     if (!m->server) {
         client_counter = 0;
         httpasm_tls13_client_options options = { .server_name = "fuzz", .server_name_length = 4 };
-        if (httpasm_quic_connect(&under_test, &client_config, memory_room + room_size - client_config.memory, client_config.memory,
+        if (httpasm_quic_connect(&under_test, test_config, memory_room + room_size - test_config->memory, test_config->memory,
                                  &client_path, &options, START) != 0)
             abort();
         l.started = 1;

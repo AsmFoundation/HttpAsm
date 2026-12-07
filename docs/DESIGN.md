@@ -7158,6 +7158,116 @@ and the approved architecture review of that day, section 1):
           control handles no secret - and memcheck clean over it at v1, v2 and v3. No benchmark row covers 5b's code:
           the quic suite times packet protection; the controllers are measured in 5e's simulator, and the connection
           whole in step 10.
+      - **5c, CUBIC and HyStart++** (done 2026-12-07). config.cc's second controller (RFC 9438) and config.slow_start's
+        second slow start (RFC 9406), both roles, either with either; NewReno with RFC 9002's slow start stays the
+        default until 5e measures.
+        - *The API* (`httpasm.h`): `HTTPASM_QUIC_CC_CUBIC` (2); `config.slow_start` (`HTTPASM_QUIC_SLOW_START_*`: 0 the
+          controller's own - HyStart++ under CUBIC, RFC 9438 4.10-1#2's SHOULD, RFC 9002 7.3.1's under NewReno -,
+          `_STANDARD` 1, `_HYSTART` 2; config_init writes what 0 stands for and refuses a value past them). The
+          configuration 424 octets; a connection 8,848 octets (conn.inc's 5c tail, `.cc_slow_start` in a pad octet of
+          5b's).
+        - *The files*: `quic/quic_cc.asm` - the interface's entry points dispatch by controller (`ha_quic_cc_acked`'s
+          avoidance, `ha_quic_cc_congestion`'s cut) and by slow start (HyStart++ while the threshold is infinite);
+          `qc_grow`, every controller's growth held to a ceiling of 2^48 octets; `qc_hystart`; CUBIC's `qc_cubic_acked`
+          (W_est, the region, the step toward the target), `qc_cubic_epoch` (a stage's start), `qc_cubic_k` (K, bit by
+          bit), `qc_cube` and `qc_cubic_w` (the curve), `qc_cubic_event` (the cut, fast convergence), `qc_ecn_hold`;
+          `ha_quic_cc_limited` (new: the application-limited state's changes, timed); `qc_pto` (the probe timeout's
+          base, now shared by the persistent congestion period and the ECN hold). 5c's parts of `quic_ack.asm` (an ACK
+          frame tells the controller its space and whether it took an RTT sample), `quic_loss.asm` (the event's kind: a
+          loss), `quic_send.asm` (the application-limited state through `ha_quic_cc_limited`) and `quic_conn.asm` (the
+          slow start normalized and kept).
+        - *CUBIC as built* (windows in octets, times in microseconds, a datagram the active path's PLPMTU, as 5b): a
+          congestion event - after 5b's recovery period test - makes cwnd_prior the window and W_max the window, or 0.85
+          of it when it had not regained the last W_max (fast convergence, 4.7-1); the threshold 0.7 of the window
+          (beta_cubic: the window, not flight_size - RFC 9002 7.8's application-limited rule is the "other measures"
+          4.6-3 and 4.6-4 ask for), two datagrams at least; the window the same product at once (4.6-1#1), two datagrams
+          at least for a loss and one for an ECN-CE count (4.6-7#1), never raised. Congestion avoidance's stage begins
+          with the first acknowledgment that may grow the window (Linux's epoch: outside the recovery period): t_epoch,
+          cwnd_epoch the window, W_est the same, K = cbrt((W_max - cwnd_epoch) / C) by Figure 2 - signed: a stage that
+          begins above W_max starts on the curve's convex side (Figure 2's cube root of a negative, as quiche reads it;
+          Linux takes K 0 there) -, or K 0 and W_max the window after persistent congestion (4.8's timeout) and after
+          HyStart++'s exit without a loss (4.10-3). Each acknowledgment of N octets then grows W_est by whole datagrams
+          (alpha_cubic 9/17, then 1 once W_est reaches cwnd_prior: the octets counted x 9 or x 17 against 17 windows a
+          datagram) and either takes the window to W_est where the curve lies below it (the Reno-friendly region, never
+          lowering the window) or moves it N x (target - cwnd) / cwnd octets toward the target - W_cubic(t + smoothed
+          RTT) held to [cwnd, 1.5 cwnd] and the ceiling -, the division's remainder kept, never past the target. The
+          curve in integers: C = 0.4 datagrams / s^3 is 2 x mds x d^3 / (5 x 10^18) octets for d = |t - K| microseconds,
+          d held below 2^32 (71 minutes; the term then past any window), t below 2^40; K the largest microsecond count
+          with 2 x mds x K^3 <= 5 x 10^18 x |W_max - cwnd_epoch|, below 2^32, found bit by bit once a stage. The time
+          the window went unused is left out of t (4.2-12): `ha_quic_cc_limited` stamps the application-limited state's
+          start and, as it ends, moves t_epoch later by the stretch (never past now). At one datagram, ECN-CE persisting
+          lowers the rate further (4.6-7#2, by RFC 3168 6.1.2's retransmission timer with exponential backoff): nothing
+          new goes for a probe timeout's period (smoothed + max(4 rttvar, 1 ms) + the peer's max_ack_delay, held to 2^32
+          us), doubled for each such event in a row (30 doublings at most), held in the gate as the pacer holds (PTO
+          probes, a close and acknowledgments pass); any other event ends the run.
+        - *HyStart++ as built*: for the initial slow start alone - while the threshold is infinite (4.3-11#1; a new
+          path's slow start is an initial one again) -, under either controller. Rounds are the Application space's
+          packet numbers: windowEnd the number sent next as a round starts, the round ending when the space's largest
+          acknowledged reaches it; each ACK frame of the space that took an RTT sample gives one (latest_rtt, currRTT -
+          frames without one count none: 4.3-6's "RTT samples"). A frame first grows the window by the state it found -
+          every octet in slow start (L infinite: we pace, 4.3-9), a quarter in CSS (CSS_GROWTH_DIVISOR 4, 4.3-7), none
+          while the window goes unused (RFC 9002 7.8) - then the watch: with eight samples or more (N_RTT_SAMPLE), slow
+          start leaves for CSS once the round's least RTT reaches the last round's plus an eighth of it held to 4-16 ms
+          (MIN_RTT_DIVISOR, MIN_RTT_THRESH, MAX_RTT_THRESH: 4.3-1's values; none in the first round, the last round's
+          infinite), and CSS goes back to slow start when it falls below the baseline CSS began at. The frame that ends
+          a round counts its sample in it (as Linux's and quiche's); CSS begun inside a round counts that round; the
+          fifth CSS round ends slow start - the threshold the window, and CUBIC's cwnd_prior with it and its first stage
+          restarted (4.10-3). A loss or a CE count ends HyStart++ through the controller's own cut (its threshold
+          finite: 4.2's "ssthresh = cwnd" taken over by the lower one). The round is watched while the application
+          leaves the window unused (4.3's last paragraph).
+        - *Decided, not taken* (the step 12 registry gate records each): RFC 9438 4.7-5 (fast convergence stays on: a
+          connection cannot tell that it is the only flow); 4.9.1-1#1 and #2 (QUIC has no spurious timeouts - 4.9's own
+          words); 4.9.2-1, 4.9.2-3 and 4.9.2-5 (no spurious-loss restoration: a lost record is released and leaves its
+          ring, so a late acknowledgment of it is not seen) and so 4.9.2-7 (nothing restored to keep); RFC 9406 4.3-3
+          (the constants untuned: 5e's simulator may) and 4.3-11#2 (no HyStart++ after an idle period).
+        - *Found on the way* (each with the test or check that showed it): the interop's key-update cases, whose updates
+          lost packets on OpenSSL's side before 5a, lose none any more - a white-box look at the end of their transfers
+          found every window still in slow start, no congestion event -, so the CUBIC cases lose one of our datagrams in
+          50 on purpose and require that some were (and a white-box look at theirs found W_max set, the threshold
+          finite, one stage running); the coverage gate found the saturation of t + RTT past 2^64 a branch only a clock
+          near 2^64 takes - a saturating add now, as the hold's end; four tests the mutation run could not have told
+          from their absence were folded before it (HyStart++'s explicit test of the first round's infinity - the
+          threshold's sum carries for it -, K's shortcut for a zero difference - the search finds 0 -, the stage test
+          before t_epoch moves - an unread t_epoch -, a push and pop around `qc_grow`, which keeps rdx); and the first
+          mutation run's six survivors that wanted tests got them: a restarted stage's start where the curve and W_est
+          meet (taken on the curve, StartsARestartedStageOnTheCurve), the target's ceiling (only a curve term past it
+          shows it: K at -(2^32 - 1)), K's search keeping an exact cube (a 60-octet difference, K exactly 0.5 s), |t -
+          K|'s hold in the cube (a 4 GB window, so the 1.5-window target no longer hides an unheld square's wrap), an
+          event clearing a restart that persistent congestion left, and the ECN hold's period held to 2^32 us (an
+          acknowledgment two hours late).
+        - *Proven by* `QuicCongestionTests`' 5c files (`.Cubic.cs`, 20 tests; `.HyStart.cs`, 10; 71 cases with their
+          theories' rows - CUBIC: the cut at once and its ratios, fast convergence, the floors for a loss and for
+          ECN-CE, the hold at one datagram and its doublings and their cap, the climb along the curve's concave and
+          convex sides and its plateau near K, C = 0.4, Reno's region and alpha's turn to 1, the application-limited
+          stretches and a clock that went back, the start after persistent congestion and a restarted stage's start on
+          the curve, a stage above W_max (K negative), the target's 1.5 windows, the curve's terms at their ranges'
+          ends, the window's ceiling under every controller and slow start, a new path forgetting it all; HyStart++: the
+          rounds and samples as the connection makes them, the delay threshold at 4, 8 and 16 ms and the first round's
+          infinity, eight samples, the spurious exit, the quarter growth, five CSS rounds under both controllers, the
+          initial slow start alone, the application-limited watch, the Application space's rounds alone, frames without
+          a sample, the round's least RTT; the configuration's choices) with `CubicModel` (RFC 9438's formulas in the
+          library's integer conventions: K by a floating-point cube root corrected to the exact integer, not the
+          library's bit search; every field of the state asserted after each acknowledgment), and earlier steps' tests
+          restated where 5c changed what they saw (the configuration's size, config.cc's 2 accepted). QUIC classes 883,
+          the whole suite 5,466 at v1 and v3. RFC 9438's rows 18 of 25 named by tests, the other 7 decided above; RFC
+          9406's 7 of 9, 2 decided. Coverage: every block and edge of 5c's code run - `quic_cc.asm` 89 of its 89 blocks
+          and 166 of its 168 edges, the two 5b's listed entries -, no entry for 5c; eleven entries of earlier steps
+          dropped, the merged corpus now reaching them (its CUBIC and HyStart++ inputs leave packets a few octets of
+          room after their headers: an ACK frame's fields and counts cut, a connection-level frame's single write,
+          HANDSHAKE_DONE's room, a probe's PING); the test app's three runs at v1, v2 and v3 reaching the same markers.
+          Mutation testing (160 mutants): 148 caught by the first run; of the 12 left, 6 caught once the tests they
+          asked for were written (above), 1 equivalent and 5 rare - each documented in the source.
+          `tests/fuzz/quic_conn.c` extended: the connection under test on one of four controller and slow start pairs,
+          picked by the input's first octet (the seeds' 0 the recording's NewReno and standard slow start, so every
+          earlier input keeps its meaning), CUBIC-with-HyStart++ seeds for every mode, and 5c's invariants checked after
+          every call (the window's floor by controller - one datagram under CUBIC - and its 2^48 ceiling, HyStart++'s
+          state and CSS rounds, CUBIC's flags, |K| and W_est, the hold's doublings); 598,029 inputs in ten minutes, no
+          finding, the corpus merged to 516 inputs. Interop (`quicossl`), 12 of 12 against OpenSSL 3.5.9's QUIC: our
+          server and our client on CUBIC and HyStart++ over a pair that loses one of our datagrams in 50, the 3 MiB back
+          whole. `tests/native/stack.c`: 5a's lossy client again on CUBIC and HyStart++ - 15,744 octets at v1 (16 deeper
+          than NewReno's 15,728), 24,736 at the best tier; the deepest QUIC paths 15,744 and 25,568 as before.
+          `tests/native/ct.c` unchanged - congestion control handles no secret -, and memcheck clean over it at v1, v2
+          and v3. No benchmark row covers 5c's code: the controllers are measured in 5e's simulator.
    6. **The datapath:** UDP sockets, the BPF steering, GRO and GSO, the cmsgs, the timer heap,
       IPv6, both backends.
    7. **HTTP/3:** QPACK, HTTP/3's frames and rules, the engine, Alt-Svc.

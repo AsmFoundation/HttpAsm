@@ -701,6 +701,10 @@ internal unsafe struct QuicConfig
     /// <summary>(5b) The congestion controller, HTTPASM_QUIC_CC_* (0: the default; config_init writes the one it stands
     /// for).</summary>
     public uint Cc;
+
+    /// <summary>(5c) The slow start, HTTPASM_QUIC_SLOW_START_* (0: the controller's own - HyStart++ for CUBIC, the standard
+    /// one for NewReno; config_init writes the one it stands for). The struct's tail padding follows it, as in C.</summary>
+    public uint SlowStart;
 }
 
 /// <summary>httpasm_quic_event (httpasm.h, M4 step 4a-2), 40 octets.</summary>

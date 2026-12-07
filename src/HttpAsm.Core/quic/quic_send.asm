@@ -102,6 +102,7 @@ extern ha_quic_ku_limit
 extern ha_quic_loss_timer
 extern ha_quic_cc_gate
 extern ha_quic_cc_paced
+extern ha_quic_cc_limited
 extern ha_quic_ecn_mark
 extern ha_quic_ecn_sent
 
@@ -317,22 +318,26 @@ httpasm_quic_send:
     ; gives up the one datagram past the window a recovery period's start allowed (CC_ONE_MORE, B.6's
     ; MaybeSendOnePacket: sent as the period starts - RFC 9002 7-7's "when entering recovery" -, not
     ; whenever the application next fills the window); a hold keeps it - only the pacer can hold it
-    ; (ha_quic_cc_gate), and the send its time allows takes it - and so does a stop for room.
+    ; (ha_quic_cc_gate), and the send its time allows takes it - and so does a stop for room. (5c) The state
+    ; changes through ha_quic_cc_limited, which times them: CUBIC's curve leaves the limited time out.
     cmp     qword [rsp + 24], SE_HELD
     je      .held
     and     byte [rbx + ha_quic_conn.cc_flags], ~CC_PACED
     cmp     qword [rsp + 24], SE_NOTHING
     jne     .probe
-    and     byte [rbx + ha_quic_conn.cc_flags], ~(CC_APP_LIMITED | CC_ONE_MORE)
+    and     byte [rbx + ha_quic_conn.cc_flags], ~CC_ONE_MORE
     QPATH   rax
     mov     eax, [rax + ha_quic_pth.mtu]
     add     rax, [rbx + ha_quic_conn.bytes_in_flight]
+    xor     ecx, ecx
     cmp     rax, [rbx + ha_quic_conn.cwnd]
-    ja      .probe                          ; (no full datagram's room left: the window is used)
-    or      byte [rbx + ha_quic_conn.cc_flags], CC_APP_LIMITED
+    mov     eax, CC_APP_LIMITED
+    cmova   eax, ecx                        ; (no full datagram's room left: the window is used)
+    call    ha_quic_cc_limited              ; (5c: its changes timed for CUBIC; rax, rcx)
     jmp     .probe
 .held:
-    and     byte [rbx + ha_quic_conn.cc_flags], ~CC_APP_LIMITED
+    xor     eax, eax
+    call    ha_quic_cc_limited
 .probe:
     ; (4c) A DPLPMTUD probe goes only in a call that had nothing else for the active path: probes
     ; fill idle time and never hold data back. Its own datagram and burst.

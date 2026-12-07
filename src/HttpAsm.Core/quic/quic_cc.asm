@@ -1,10 +1,11 @@
 ; =============================================================================
-; quic/quic_cc.asm - the QUIC connection's congestion control (M4 step 5b; RFC 9002 7 and its
-; appendix B, RFC 9000 13.4 and 9.4): the controller, the pacer, and ECN.
+; quic/quic_cc.asm - the QUIC connection's congestion control (M4 steps 5b and 5c; RFC 9002 7 and
+; its appendix B, RFC 9438, RFC 9406, RFC 9000 13.4 and 9.4): the controllers, the slow starts, the
+; pacer, and ECN.
 ;
-; The controller is RFC 9002 appendix B's NewReno, routine by routine, over conn.inc's 5b tail; its
-; entry points are the interface every controller answers to (CUBIC joins with step 5c, chosen by
-; config.cc - .cc_algorithm):
+; Two controllers answer to one interface, chosen by config.cc (.cc_algorithm): RFC 9002 appendix
+; B's NewReno, routine by routine over conn.inc's 5b tail, and (5c) RFC 9438's CUBIC over its 5c
+; tail. The entry points:
 ;   - ha_quic_cc_start (B.3): the initial values - at the connection's start, and again when a move
 ;     starts the RTT estimate again (RFC 9000 9.4-2#1: quic_path.asm);
 ;   - ha_quic_cc_acked (B.5): octets newly acknowledged that may grow the window - quic_ack.asm's walk
@@ -13,12 +14,40 @@
 ;     once per ACK frame, after the frame's losses (A.7's order: a loss the frame declares starts a
 ;     recovery period its own acknowledgments then do not grow);
 ;   - ha_quic_cc_congestion (B.6): a loss or an ECN-CE increase - a new recovery period unless the
-;     packet was sent in the current one;
-;   - ha_quic_cc_persistent (B.8): persistent congestion - the window at its minimum.
+;     packet was sent in the current one, the window cut by the controller's own rule;
+;   - ha_quic_cc_persistent (B.8): persistent congestion - the window at its minimum;
+;   - (5c) ha_quic_cc_limited: the application-limited state's changes (7.8), which CUBIC's curve
+;     leaves out of its time (RFC 9438 4.2-12).
 ; The window is in octets (B.2); max_datagram_size is the active path's PLPMTU (4c's DPLPMTUD), which
 ; sizes the initial window (7.2: ten datagrams, at most max(14,720, two)) and the minimum (two) each
 ; time either is used - but never raises a live window when the PLPMTU grows (RFC 8899 3-3.7#5's MUST
-; NOT outranks RFC 9002 7.2-2#1's SHOULD).
+; NOT outranks RFC 9002 7.2-2#1's SHOULD). (5c) No controller grows the window past 2^48 octets
+; (QC_WINDOW_MAX: no path has that bandwidth-delay product), which keeps every product CUBIC makes
+; within 64 bits, or 128 where a cube needs them.
+;
+; (5c) CUBIC (RFC 9438): a congestion event keeps 0.7 of the window (beta_cubic, 4.6) - two datagrams
+; at least for a loss, one for an ECN-CE count (4.6-7#1), the threshold two at least -, the window
+; before it W_max, lowered to 0.85 of it when it had not regained the last W_max (fast convergence,
+; 4.7). Congestion avoidance then follows W_cubic(t) = C (t - K)^3 + W_max (C 0.4, K the time back to
+; W_max: 4.2) from the first acknowledgment that may grow the window (t_epoch: outside the recovery
+; period, as Linux's epoch starts), each acknowledgment of N octets moving the window N x (target -
+; cwnd) / cwnd toward W_cubic(t + RTT) held to [cwnd, 1.5 cwnd] (4.4, 4.5), or to Reno's estimate
+; W_est when the curve lies below it (the Reno-friendly region, 4.3: alpha_cubic 9/17, then 1 once
+; W_est reaches cwnd_prior). After persistent congestion (4.8, the timeout's analog: RFC 9002 7.6.2)
+; and after HyStart++ leaves slow start without a loss (4.10-3), the next stage starts with K 0 and
+; W_max the window (CB_RESTART). At one datagram, ECN-CE persisting lowers the rate further (4.6-7#2):
+; nothing new goes until a probe timeout's time passes, doubled for each such event in a row
+; (.ecn_hold - RFC 3168 6.1.2's timer, held in the gate as the pacer holds). NewReno keeps RFC 9002's
+; minimum of two datagrams for every event (7.2-4).
+;
+; (5c) The slow start (config.slow_start, both controllers): RFC 9002 7.3.1's - every octet
+; acknowledged - or HyStart++ (RFC 9406) for the initial one, while the threshold is still infinite
+; (4.3-11#1): rounds of the Application space's packet numbers (one ends when the packet number sent
+; next at its start is acknowledged), the least RTT of each kept; eight samples or more and a least
+; RTT 4-16 ms (an eighth of the last round's) above the last round's begin Conservative Slow Start (a
+; quarter the growth), a least RTT below CSS's baseline goes back to slow start, five CSS rounds end
+; slow start (the threshold the window). L is infinite: we pace (4.3-9). A loss or a CE ends it
+; through the controller's reduction (the threshold then finite).
 ;
 ; quic_send.asm asks ha_quic_cc_gate before each datagram of the active path: the window (7-7: the
 ; octets in flight and the datagram within it - the burst's size, or the window's room when that is less,
@@ -58,6 +87,32 @@ QC_INITIAL_RTT      equ 333000              ; kInitialRtt, microseconds (6.2.2),
 QC_PACE_QUANTUM     equ 1000                ; the pacer's quantum: 1 ms of its rate (see the header)
 QC_RTT_MAX          equ 1 << 40             ; the pacer's RTT at most (12 days): 4 x it and products of it
                                             ; with an elapsed time below it stay within 64 bits
+; (5c) The window's ceiling, any controller's: 2^48 octets (281 TB in flight - a round trip of 37
+; minutes at 1 Tb/s). Below it N (the octets one ACK frame acknowledges: at most what was in flight)
+; stays under 2^49, and CUBIC's products within their registers.
+QC_WINDOW_MAX       equ 1 << 48
+; (5c) CUBIC's constants (RFC 9438), as fractions.
+QC_BETA_NUM         equ 7                   ; beta_cubic 0.7 (4.6-1#2) = 7 / 10
+QC_BETA_DEN         equ 10
+QC_FC_NUM           equ 17                  ; fast convergence's (1 + beta_cubic) / 2 = 0.85 = 17 / 20 (4.7)
+QC_FC_DEN           equ 20
+QC_ALPHA_NUM        equ 9                   ; alpha_cubic = 3 (1 - beta) / (1 + beta) = 0.9 / 1.7 = 9 / 17
+QC_ALPHA_SCALE      equ 17                  ; (4.3) - and 17 / 17 once W_est reaches cwnd_prior (4.3-11)
+QC_CUBE_DEN         equ 5000000000000000000 ; C = 0.4 datagrams / s^3 (5.1-10#2) over microseconds and
+                                            ; octets: C x mds x d^3 / 10^18 = 2 x mds x d^3 / (5 x 10^18)
+QC_T_MAX            equ 1 << 40             ; the curve's t at most, us (12 days)
+QC_D_MAX            equ 0xFFFFFFFF          ; |t - K| and |K| at most, us (71 minutes): the curve's term is
+                                            ; then past the window's ceiling whatever max_datagram_size
+QC_PTO_HOLD_MAX     equ 1 << 32             ; the ECN hold's period before its doubling, us at most (71
+                                            ; minutes; doubled 30 times at most: below 2^62)
+QC_ECN_BACKOFF_MAX  equ 30                  ; the ECN hold's doublings at most (12 days at a 1 ms period)
+; (5c) HyStart++'s constants (RFC 9406 4.3-1: the RECOMMENDED values).
+HS_MIN_RTT_THRESH   equ 4000                ; MIN_RTT_THRESH, us
+HS_MAX_RTT_THRESH   equ 16000               ; MAX_RTT_THRESH, us
+HS_MIN_RTT_SHIFT    equ 3                   ; MIN_RTT_DIVISOR 8
+HS_N_RTT_SAMPLE     equ 8                   ; N_RTT_SAMPLE
+HS_CSS_GROWTH_SHIFT equ 2                   ; CSS_GROWTH_DIVISOR 4 (4.3-7: at least 2)
+HS_CSS_ROUNDS       equ 5                   ; CSS_ROUNDS
 
 section .rodata
 ; The counts' slot (ECT(0) 0, ECT(1) 1, CE 2: the ACK_ECN frame's order) of an IP ECN mark (Not-ECT
@@ -137,6 +192,15 @@ qc_srtt:
 ; then stamps. The recovery period's start: a move's old start lies before every packet the new path
 ; sends, so none of them is in it. Congestion avoidance's count: the threshold is infinite until a
 ; congestion event, which zeroes the count first - avoidance never reads what a move leaves.)
+; (5c) CUBIC's and HyStart++'s state starts too: no congestion avoidance stage and no W_max (the first
+; congestion event's window sets it - an old path's W_max would read as a saturation point to converge
+; from), no ECN hold and its doublings none (RFC 9438); HyStart++'s first round ending with the
+; acknowledgment of the Application packet number sent next, both rounds' least RTTs infinite, its
+; samples none, slow start (RFC 9406 4.2) - the next path's initial slow start is HyStart++'s again
+; (4.3-11#1: the threshold infinite again). The rest of the 5c tail is written before it is read: a
+; stage's start sets t_epoch, K, W_est and its counts; a congestion event or HyStart++'s exit sets
+; cwnd_prior before any stage reads it; CSS's entry sets its baseline and round count; the
+; application-limited state's entry its start.
 ;   In: rbx the connection, rdi the path (ha_quic_pth) the window is for. Clobbers rax, rcx, rdx.
 ; -----------------------------------------------------------------------------
 global ha_quic_cc_start:function hidden (ha_quic_cc_start.end - ha_quic_cc_start)
@@ -159,6 +223,18 @@ ha_quic_cc_start:
     mov     [rbx + ha_quic_conn.ecn_lost], eax
     mov     byte [rbx + ha_quic_conn.ecn_state], EC_TESTING
     mov     byte [rbx + ha_quic_conn.cc_flags], 0
+    ; (5c) CUBIC's and HyStart++'s (see the header).
+    mov     [rbx + ha_quic_conn.cubic_wmax], rax
+    mov     [rbx + ha_quic_conn.ecn_hold], rax
+    mov     [rbx + ha_quic_conn.hs_samples], eax
+    mov     byte [rbx + ha_quic_conn.cubic_flags], 0
+    mov     byte [rbx + ha_quic_conn.ecn_backoff], 0
+    mov     byte [rbx + ha_quic_conn.hs_state], HS_SLOW_START
+    mov     rax, [rbx + ha_quic_conn.spaces + QS_APPLICATION * ha_quic_space_size + ha_quic_space.next_pn]
+    mov     [rbx + ha_quic_conn.hs_window_end], rax
+    mov     rax, -1
+    mov     [rbx + ha_quic_conn.hs_last_min], rax
+    mov     [rbx + ha_quic_conn.hs_cur_min], rax
     ret
 .end:
 
@@ -166,17 +242,31 @@ ha_quic_cc_start:
 ; ha_quic_cc_acked - octets newly acknowledged that may grow the window (RFC 9002 B.5's OnPacketAcked
 ; past the per-packet checks quic_ack.asm's walk made): nothing while the application leaves the
 ; window unused (7.8-1: CC_APP_LIMITED, which httpasm_quic_send judges); else slow start adds them up
-; to the threshold (7.3.1), and congestion avoidance whatever is left - one datagram's size for each
-; window acknowledged (7.3.3-2), by Appropriate Byte Counting (RFC 3465 2.1, B.5's integer
-; alternative: .ca_acked keeps what has not yet made a window). (Mutation testing: the test of 0 octets
-; first is a shortcut - 0 octets change nothing either way: an equivalent mutant drops it.)
-;   In: rbx the connection, rax the octets. Clobbers rax, rcx, rdx.
+; to the threshold (7.3.1), and congestion avoidance whatever is left - NewReno's one datagram's size
+; for each window acknowledged (7.3.3-2), by Appropriate Byte Counting (RFC 3465 2.1, B.5's integer
+; alternative: .ca_acked keeps what has not yet made a window), or (5c) CUBIC's curve (qc_cubic_acked).
+; (5c) While the initial slow start runs HyStart++ (config.slow_start, the threshold still infinite:
+; RFC 9406 4.3-11#1) the frame goes to qc_hystart, which grows the window by its own rule and watches
+; the round - the application-limited state included (its samples count even then). No growth passes
+; QC_WINDOW_MAX. (Mutation testing: the test of 0 octets first is a shortcut for the controllers - 0
+; octets grow nothing; for HyStart++ it keeps frames that acknowledged nothing in flight out of the
+; rounds: such a frame's largest acknowledged elicited nothing, so it took no sample either.)
+;   In: rbx the connection, rax the octets, (5c) esi the frame's space, edx 1 when the frame took an
+;   RTT sample (latest_rtt: RFC 9002 5.1) - HyStart++'s inputs. Clobbers rax, rcx, rdx, rsi, rdi,
+;   r8-r11.
 ; -----------------------------------------------------------------------------
 global ha_quic_cc_acked:function hidden (ha_quic_cc_acked.end - ha_quic_cc_acked)
 align 16
 ha_quic_cc_acked:
     test    rax, rax
     jz      .done
+    ; (5c) HyStart++ while the initial slow start lasts (the threshold infinite until a congestion event
+    ; or HyStart++'s own exit sets it).
+    cmp     qword [rbx + ha_quic_conn.ssthresh], -1
+    jne     .controller
+    cmp     byte [rbx + ha_quic_conn.cc_slow_start], HTTPASM_QUIC_SLOW_START_HYSTART
+    je      qc_hystart                      ; (it returns to our caller)
+.controller:
     test    byte [rbx + ha_quic_conn.cc_flags], CC_APP_LIMITED
     jnz     .done
     mov     rcx, [rbx + ha_quic_conn.cwnd]
@@ -185,16 +275,19 @@ ha_quic_cc_acked:
     jbe     .avoidance                      ; at or above it: congestion avoidance
     cmp     rax, rdx
     ja      .crossed
-    add     [rbx + ha_quic_conn.cwnd], rax  ; slow start: every octet acknowledged
+    jmp     qc_grow                         ; slow start: every octet acknowledged (it returns to our caller)
 .done:
     ret
 .crossed:
     ; The threshold reached within these octets: slow start up to it, the rest toward avoidance (as
     ; Linux's slow start hands its leftover on) - B.5's per-packet test would let the packet that
-    ; crosses add all of its octets.
+    ; crosses add all of its octets. (The window then the threshold, below QC_WINDOW_MAX as every
+    ; threshold is: set from a window, or by HyStart++ to one.)
     add     [rbx + ha_quic_conn.cwnd], rdx
     sub     rax, rdx
 .avoidance:
+    cmp     byte [rbx + ha_quic_conn.cc_algorithm], HTTPASM_QUIC_CC_CUBIC
+    je      qc_cubic_acked                  ; (5c; it returns to our caller)
     add     rax, [rbx + ha_quic_conn.ca_acked]
     push    rax
     call    qc_mds
@@ -205,12 +298,363 @@ ha_quic_cc_acked:
     cmp     rax, rcx
     jb      .kept
     sub     rax, rcx                        ; a whole window acknowledged: one more datagram
-    add     [rbx + ha_quic_conn.cwnd], rdx
+    push    rax
+    mov     rax, rdx
+    call    qc_grow                         ; (5c: held to the ceiling; rax and rcx alone)
+    pop     rax
     jmp     .window
 .kept:
     mov     [rbx + ha_quic_conn.ca_acked], rax
     ret
 .end:
+
+; -----------------------------------------------------------------------------
+; qc_grow - (5c) the window grown by rax octets, held to QC_WINDOW_MAX: no controller grows it past the
+; ceiling (a window there stays there - the ABC loop still spends its octets, a window at a time).
+;   In: rbx the connection, rax the octets. Clobbers rax, rcx.
+; -----------------------------------------------------------------------------
+align 16
+qc_grow:
+    mov     rcx, QC_WINDOW_MAX
+    add     rax, [rbx + ha_quic_conn.cwnd]
+    cmovc   rax, rcx                        ; (a sum past 2^64: past the ceiling too)
+    cmp     rax, rcx
+    cmova   rax, rcx
+    mov     [rbx + ha_quic_conn.cwnd], rax
+    ret
+
+; -----------------------------------------------------------------------------
+; qc_hystart - (5c) an ACK frame in HyStart++'s initial slow start (RFC 9406 4.2), past ha_quic_cc_acked's
+; tests (octets acknowledged in flight; the threshold infinite; config.slow_start HyStart++). First the
+; growth, by the state the frame found: every octet in slow start, a quarter in CSS (CSS_GROWTH_DIVISOR,
+; rounded down) - min(N, L x SMSS) with L infinite: we pace (4.3-9) -, none while the window goes unused
+; (RFC 9002 7.8). Then, for a frame of the Application space - its packet numbers count the rounds -, the
+; watch: a sample taken by the frame (latest_rtt, currRTT) lowers the round's least RTT and counts; with
+; eight samples or more (N_RTT_SAMPLE: 4.3-6#2), slow start leaves for CSS when the round's least RTT
+; reached the last round's plus RttThresh (an eighth of the last round's, held to 4-16 ms) - the last
+; round's must be known: the first round has none -, and CSS goes back to slow start when it fell below
+; the baseline CSS began at (the exit was spurious). The round ends when the Application space's largest
+; acknowledged reaches windowEnd: in CSS that counts a CSS round (the round CSS began in among them), and
+; the fifth ends slow start - the threshold the window (congestion avoidance from here: 4.2's "enter
+; congestion avoidance"), CUBIC's cwnd_prior the window and its first stage K 0, W_max the window (RFC
+; 9438 4.10-3); otherwise the next round starts - its windowEnd the packet number sent next, the least
+; RTT moved to the last round's, the samples none. Only samples count toward N_RTT_SAMPLE (4.3-6: "take
+; at least N_RTT_SAMPLE RTT samples"), not every frame: a frame without one leaves the RTTs as they were,
+; so the checks would answer as at the last sample. (Initial and Handshake frames grow the window and
+; take no part in the rounds.)
+;   In: rbx the connection, rax the octets (not 0), esi the space, edx 1 when the frame took an RTT
+;   sample. Clobbers rax, rcx, rdx.
+; -----------------------------------------------------------------------------
+align 16
+qc_hystart:
+    test    byte [rbx + ha_quic_conn.cc_flags], CC_APP_LIMITED
+    jnz     .watch                          ; (no growth: the window goes unused)
+    cmp     byte [rbx + ha_quic_conn.hs_state], HS_CSS
+    jne     .grow
+    shr     rax, HS_CSS_GROWTH_SHIFT        ; CSS: a quarter
+.grow:
+    call    qc_grow                         ; (rax, rcx: edx kept)
+.watch:
+    cmp     esi, QS_APPLICATION
+    jne     .done
+    test    edx, edx
+    jz      .round                          ; no sample in this frame
+    mov     rax, [rbx + ha_quic_conn.latest_rtt]
+    cmp     rax, [rbx + ha_quic_conn.hs_cur_min]
+    jae     .counted
+    mov     [rbx + ha_quic_conn.hs_cur_min], rax
+.counted:
+    inc     dword [rbx + ha_quic_conn.hs_samples]
+    cmp     dword [rbx + ha_quic_conn.hs_samples], HS_N_RTT_SAMPLE
+    jb      .round
+    mov     rax, [rbx + ha_quic_conn.hs_cur_min]    ; (finite: a sample just counted)
+    cmp     byte [rbx + ha_quic_conn.hs_state], HS_CSS
+    je      .css
+    ; Slow start: the delay increase, against the last round's least RTT - none in the first round (infinite:
+    ; the sum below carries, so no least RTT reaches it).
+    mov     rcx, [rbx + ha_quic_conn.hs_last_min]
+    mov     rdx, rcx
+    shr     rdx, HS_MIN_RTT_SHIFT           ; lastRoundMinRTT / MIN_RTT_DIVISOR ...
+    cmp     rdx, HS_MAX_RTT_THRESH
+    jbe     .below_max
+    mov     edx, HS_MAX_RTT_THRESH          ; ... at most MAX_RTT_THRESH ...
+.below_max:
+    cmp     rdx, HS_MIN_RTT_THRESH
+    jae     .thresh
+    mov     edx, HS_MIN_RTT_THRESH          ; ... and at least MIN_RTT_THRESH: RttThresh
+.thresh:
+    add     rdx, rcx
+    jc      .round                          ; (the first round's infinity, or past the clock's range)
+    cmp     rax, rdx
+    jb      .round
+    mov     [rbx + ha_quic_conn.hs_baseline], rax   ; cssBaselineMinRtt: CSS begins
+    mov     byte [rbx + ha_quic_conn.hs_state], HS_CSS
+    mov     byte [rbx + ha_quic_conn.hs_css_rounds], 0
+    jmp     .round
+.css:
+    cmp     rax, [rbx + ha_quic_conn.hs_baseline]
+    jae     .round
+    mov     qword [rbx + ha_quic_conn.hs_baseline], -1  ; spurious: slow start again, HyStart++ with it
+    mov     byte [rbx + ha_quic_conn.hs_state], HS_SLOW_START
+.round:
+    ; (Mutation testing: an unsigned comparison below is an equivalent mutant - the round is judged only for an
+    ; Application frame that newly acknowledged something, so the space's largest acknowledged is never -1 here;
+    ; signed for the reading.)
+    mov     rax, [rbx + ha_quic_conn.spaces + QS_APPLICATION * ha_quic_space_size + ha_quic_space.largest_acked]
+    cmp     rax, [rbx + ha_quic_conn.hs_window_end]
+    jl      .done                           ; (signed: -1, nothing acknowledged yet)
+    cmp     byte [rbx + ha_quic_conn.hs_state], HS_CSS
+    jne     .next
+    inc     byte [rbx + ha_quic_conn.hs_css_rounds]
+    cmp     byte [rbx + ha_quic_conn.hs_css_rounds], HS_CSS_ROUNDS
+    jb      .next
+    ; CSS_ROUNDS rounds of CSS: congestion avoidance from the window as it stands.
+    mov     rax, [rbx + ha_quic_conn.cwnd]
+    mov     [rbx + ha_quic_conn.ssthresh], rax
+    mov     [rbx + ha_quic_conn.cubic_prior], rax
+    or      byte [rbx + ha_quic_conn.cubic_flags], CB_RESTART
+    ret
+.next:
+    mov     rax, [rbx + ha_quic_conn.hs_cur_min]
+    mov     [rbx + ha_quic_conn.hs_last_min], rax
+    mov     qword [rbx + ha_quic_conn.hs_cur_min], -1
+    mov     dword [rbx + ha_quic_conn.hs_samples], 0
+    mov     rax, [rbx + ha_quic_conn.spaces + QS_APPLICATION * ha_quic_space_size + ha_quic_space.next_pn]
+    mov     [rbx + ha_quic_conn.hs_window_end], rax
+.done:
+    ret
+
+; -----------------------------------------------------------------------------
+; qc_cubic_acked - (5c) CUBIC's congestion avoidance (RFC 9438 4.2-4.5) for octets newly acknowledged
+; (N, past ha_quic_cc_acked's tests: not application-limited, at or past the threshold). The stage
+; starts with the first such acknowledgment (qc_cubic_epoch). t is the stage's time so far - the
+; application-limited stretches left out (ha_quic_cc_limited moved t_epoch: 4.2-12) - and 0 for a clock
+; that went back. W_est grows first (4.3, Figure 4: alpha_cubic x N / cwnd datagrams; whole datagrams,
+; the octets kept x 9 - alpha 9/17 - or x 17 - alpha 1, once W_est reached cwnd_prior: 4.3-11 - against
+; 17 windows a datagram; held to the window's ceiling). Then the region: W_cubic(t) below W_est is the
+; Reno-friendly region - the window W_est, never lowered (an acknowledgment shrinks nothing; 4.3-8);
+; else concave or convex alike (4.4-1, 4.5-3) - the window moves N x (target - cwnd) / cwnd octets
+; toward the target, W_cubic(t + RTT) (RTT: smoothed_rtt, kInitialRtt before a sample - qc_srtt) held
+; below 1.5 windows and the ceiling and then to the window at least (4.2: the increase never faster than
+; slow start's nor slower than none), the division's remainder kept for the next acknowledgment (1/cwnd
+; octets: a slow climb near W_max still adds up), never past the target.
+;   In: rbx the connection, rax N (not 0; below 2^49 - at most what was in flight). Clobbers rax, rcx,
+;   rdx, rsi, rdi, r8-r11.
+; -----------------------------------------------------------------------------
+align 16
+qc_cubic_acked:
+    mov     r8, rax                         ; N
+    test    byte [rbx + ha_quic_conn.cubic_flags], CB_EPOCH
+    jnz     .staged
+    call    qc_cubic_epoch                  ; (r8 kept)
+.staged:
+    mov     rax, [rbx + ha_quic_conn.now]
+    sub     rax, [rbx + ha_quic_conn.cubic_epoch]
+    jae     .t
+    xor     eax, eax                        ; (the clock went back)
+.t:
+    mov     r9, rax                         ; t
+    ; W_est.
+    mov     ecx, QC_ALPHA_NUM
+    mov     rax, [rbx + ha_quic_conn.cubic_west]
+    cmp     rax, [rbx + ha_quic_conn.cubic_prior]
+    jb      .alpha
+    mov     ecx, QC_ALPHA_SCALE             ; alpha_cubic 1
+.alpha:
+    mov     rax, r8
+    imul    rax, rcx                        ; N x 9 or 17 (below 2^54)
+    add     rax, [rbx + ha_quic_conn.cubic_west_acked]
+    mov     rcx, [rbx + ha_quic_conn.cwnd]
+    imul    rcx, rcx, QC_ALPHA_SCALE        ; 17 windows (below 2^53)
+    xor     edx, edx
+    div     rcx                             ; whole datagrams, the rest kept
+    mov     [rbx + ha_quic_conn.cubic_west_acked], rdx
+    mov     rsi, rax
+    call    qc_mds
+    imul    rax, rsi                        ; their octets (below 2^56)
+    add     rax, [rbx + ha_quic_conn.cubic_west]
+    mov     rcx, QC_WINDOW_MAX
+    cmp     rax, rcx
+    cmova   rax, rcx
+    mov     [rbx + ha_quic_conn.cubic_west], rax
+    ; The region.
+    mov     rax, r9
+    call    qc_cubic_w                      ; W_cubic(t) (rcx, rdx, r10, r11)
+    mov     rcx, [rbx + ha_quic_conn.cubic_west]
+    cmp     rax, rcx
+    jae     .curve
+    cmp     rcx, [rbx + ha_quic_conn.cwnd]
+    jbe     .done                           ; (W_est below the window: kept)
+    mov     [rbx + ha_quic_conn.cwnd], rcx  ; Reno-friendly: the window W_est
+.done:
+    ret
+.curve:
+    ; Concave or convex: toward the target. (Mutation testing: the saturation of t + RTT is rare to need - t within
+    ; 2^40 of 2^64: a clock near 2^64.)
+    call    qc_srtt                         ; (rcx)
+    add     rax, r9                         ; t + RTT ...
+    sbb     rcx, rcx
+    or      rax, rcx                        ; ... past 2^64 the clock's end (the curve holds t to 2^40 anyway)
+    call    qc_cubic_w                      ; W_cubic(t + RTT)
+    mov     rcx, [rbx + ha_quic_conn.cwnd]
+    mov     rdx, rcx
+    shr     rdx, 1
+    add     rdx, rcx                        ; 1.5 windows
+    cmp     rax, rdx
+    cmova   rax, rdx
+    mov     rdx, QC_WINDOW_MAX
+    cmp     rax, rdx
+    cmova   rax, rdx
+    cmp     rax, rcx
+    cmovb   rax, rcx                        ; the target, the window at least (last: no difference below 0)
+    mov     rdi, rax
+    sub     rax, rcx                        ; target - cwnd
+    mul     r8                              ; x N (below 2^96)
+    add     rax, [rbx + ha_quic_conn.cubic_rem]
+    adc     rdx, 0
+    div     rcx                             ; / cwnd (a quotient of N / 2 + 1 at most: within 64 bits)
+    mov     [rbx + ha_quic_conn.cubic_rem], rdx
+    add     rax, rcx
+    cmp     rax, rdi
+    cmova   rax, rdi                        ; never past the target
+    mov     [rbx + ha_quic_conn.cwnd], rax
+    ret
+
+; -----------------------------------------------------------------------------
+; qc_cubic_epoch - (5c) a congestion avoidance stage begins (RFC 9438 4.2): t_epoch now, cwnd_epoch the
+; window; W_est cwnd_epoch (4.3; after a timeout 4.8-2's SHOULD, the same) and its count none, the
+; growth's remainder none; K by Figure 2 - cbrt((W_max - cwnd_epoch) / C), the cube root of a negative
+; difference negative (a stage that begins above W_max: the curve's convex side from its start, as
+; Figure 2 reads literally) -, or, after persistent congestion or HyStart++'s exit without a loss
+; (CB_RESTART: 4.8, 4.10-3), K 0 and W_max the window. CB_EPOCH set, CB_RESTART spent.
+;   In: rbx the connection. Clobbers rax, rcx, rdx, rsi, rdi, r9-r11 (r8 kept).
+; -----------------------------------------------------------------------------
+align 16
+qc_cubic_epoch:
+    mov     rax, [rbx + ha_quic_conn.now]
+    mov     [rbx + ha_quic_conn.cubic_epoch], rax
+    mov     rcx, [rbx + ha_quic_conn.cwnd]  ; cwnd_epoch
+    mov     [rbx + ha_quic_conn.cubic_west], rcx
+    xor     eax, eax
+    mov     [rbx + ha_quic_conn.cubic_west_acked], rax
+    mov     [rbx + ha_quic_conn.cubic_rem], rax
+    mov     [rbx + ha_quic_conn.cubic_k], rax
+    test    byte [rbx + ha_quic_conn.cubic_flags], CB_RESTART
+    jz      .k
+    mov     [rbx + ha_quic_conn.cubic_wmax], rcx    ; K 0, W_max the window
+    jmp     .begun
+.k:
+    mov     rax, [rbx + ha_quic_conn.cubic_wmax]
+    sub     rax, rcx                        ; W_max - cwnd_epoch (both below 2^63: signed; 0 makes K 0)
+    mov     rsi, rax                        ; its sign
+    jnc     .magnitude
+    neg     rax
+.magnitude:
+    call    qc_cubic_k                      ; |K| (rcx, rdx, rdi, r9-r11; rsi kept)
+    test    rsi, rsi
+    jns     .positive
+    neg     rax
+.positive:
+    mov     [rbx + ha_quic_conn.cubic_k], rax
+.begun:
+    and     byte [rbx + ha_quic_conn.cubic_flags], ~CB_RESTART
+    or      byte [rbx + ha_quic_conn.cubic_flags], CB_EPOCH
+    ret
+
+; -----------------------------------------------------------------------------
+; qc_cubic_k - (5c) |K| for a difference |W_max - cwnd_epoch| (RFC 9438 Figure 2, C 0.4 datagrams / s^3):
+; the largest K below 2^32 us with 2 x mds x K^3 <= 5 x 10^18 x |difference| - K = cbrt(|difference| /
+; (C x mds)) seconds, floored to the microsecond, found bit by bit (32 steps, once a stage); held below
+; 2^32 us (71 minutes). Floored, the curve starts at cwnd_epoch or just above it (the cube at K never
+; exceeds the difference).
+;   In: rbx the connection, rax the difference's magnitude, octets. Out: rax |K|, us. Clobbers rcx, rdx,
+;   rdi, r9, r10, r11 (rsi and r8 kept).
+; -----------------------------------------------------------------------------
+align 16
+qc_cubic_k:
+    mov     rcx, QC_CUBE_DEN
+    mul     rcx
+    mov     r9, rax
+    mov     r10, rdx                        ; r10:r9, 5 x 10^18 x the difference (below 2^127)
+    call    qc_mds
+    lea     r11, [rax + rax]                ; 2 x mds
+    xor     edi, edi                        ; K so far
+    push    rsi
+    mov     esi, 1 << 31                    ; the bit tried
+.bit:
+    lea     rax, [rdi + rsi]
+    call    qc_cube                         ; (rcx)
+    cmp     rdx, r10
+    ja      .over
+    jb      .under
+    cmp     rax, r9
+    ja      .over
+.under:
+    add     rdi, rsi                        ; within: the bit kept
+.over:
+    shr     esi, 1
+    jnz     .bit
+    pop     rsi
+    mov     rax, rdi
+    ret
+
+; -----------------------------------------------------------------------------
+; qc_cube - (5c) 2 x mds x d^3, the cubic term's numerator (C x mds x d^3 / 10^18 for d in microseconds =
+; it / (5 x 10^18)).
+;   In: rax d (below 2^32), r11 2 x mds (below 2^17). Out: rdx:rax the product (below 2^113). Clobbers rcx.
+; -----------------------------------------------------------------------------
+align 16
+qc_cube:
+    mov     rcx, rax
+    mul     rcx                             ; d^2 (below 2^64: rdx 0)
+    mul     rcx                             ; d^3 (below 2^96)
+    mov     rcx, rdx
+    imul    rcx, r11                        ; its high part x 2 mds (below 2^49)
+    mul     r11                             ; its low part x 2 mds
+    add     rdx, rcx
+    ret
+
+; -----------------------------------------------------------------------------
+; qc_cubic_w - (5c) W_cubic(t) = C (t - K)^3 + W_max (RFC 9438 Figure 1), octets: t held to 2^40 us,
+; |t - K| below 2^32 us (the term then past any window), the term 2 x mds x |t - K|^3 / (5 x 10^18)
+; floored, added past K and taken away before it (none below 0).
+; (Mutation testing: the hold of t to 2^40 matters only for a t past 2^63, whose difference from K would read
+; as negative - below that |t - K|'s own hold gives the same term: a clock past 2^63 microseconds, rare.)
+;   In: rbx the connection, rax t (us since t_epoch). Out: rax the window, octets. Clobbers rcx, rdx,
+;   r10, r11.
+; -----------------------------------------------------------------------------
+align 16
+qc_cubic_w:
+    mov     rcx, QC_T_MAX
+    cmp     rax, rcx
+    cmova   rax, rcx
+    sub     rax, [rbx + ha_quic_conn.cubic_k]   ; t - K (|K| below 2^32: no overflow)
+    mov     r10, rax                        ; (its sign)
+    jns     .magnitude
+    neg     rax
+.magnitude:
+    mov     ecx, QC_D_MAX
+    cmp     rax, rcx
+    cmova   rax, rcx
+    push    rax
+    call    qc_mds
+    lea     r11, [rax + rax]
+    pop     rax
+    call    qc_cube                         ; (rcx)
+    mov     rcx, QC_CUBE_DEN
+    div     rcx                             ; the term (below 2^51: the high part below the divisor)
+    mov     rcx, [rbx + ha_quic_conn.cubic_wmax]
+    test    r10, r10
+    js      .concave
+    add     rax, rcx                        ; past K: W_max + the term (below 2^52)
+    ret
+.concave:
+    sub     rcx, rax                        ; before K: W_max - the term ...
+    jae     .w
+    xor     ecx, ecx                        ; ... none below 0
+.w:
+    mov     rax, rcx
+    ret
 
 ; -----------------------------------------------------------------------------
 ; ha_quic_cc_congestion - a congestion event (RFC 9002 B.6's OnCongestionEvent): a loss, or the peer's
@@ -219,9 +663,13 @@ ha_quic_cc_acked:
 ; kLossReductionFactor), the window the threshold - or the minimum, two datagrams (7.2-4), unless the
 ; window was below that already (a PLPMTU that grew: a reduction never raises it) -, at once (7.3.2-3
 ; MAY: no Proportional Rate Reduction), with the one datagram B.6's MaybeSendOnePacket lets past it
-; (CC_ONE_MORE: it speeds the lost data's resend).
-;   In: rbx the connection, rax the send time of the packet whose loss or mark is the event. Clobbers
-;   rax, rcx, rdx.
+; (CC_ONE_MORE: it speeds the lost data's resend). That is NewReno's cut; (5c) CUBIC's is
+; qc_cubic_event's (RFC 9438 4.6, 4.7), the period and the one datagram the same. Either way the
+; threshold is finite after it: HyStart++, if it ran, is over (RFC 9406 4.2: a loss or an ECN mark ends
+; slow start - its "ssthresh = cwnd" taken over by the controller's own, lower threshold).
+;   In: rbx the connection, rax the send time of the packet whose loss or mark is the event, (5c) edx
+;   the event's kind (CC_EVENT_LOSS, CC_EVENT_ECN: CUBIC's floor differs). Clobbers rax, rcx, rdx, rsi,
+;   rdi, r8, r9.
 ; -----------------------------------------------------------------------------
 global ha_quic_cc_congestion:function hidden (ha_quic_cc_congestion.end - ha_quic_cc_congestion)
 align 16
@@ -230,6 +678,8 @@ ha_quic_cc_congestion:
     jbe     .done                           ; of the current period (B.5's InCongestionRecovery)
     mov     rax, [rbx + ha_quic_conn.now]
     mov     [rbx + ha_quic_conn.recovery_start], rax
+    cmp     byte [rbx + ha_quic_conn.cc_algorithm], HTTPASM_QUIC_CC_CUBIC
+    je      qc_cubic_event                  ; (5c; it returns to our caller)
     mov     rax, [rbx + ha_quic_conn.cwnd]
     mov     rcx, rax                        ; the window before
     shr     rax, 1
@@ -249,13 +699,152 @@ ha_quic_cc_congestion:
 .end:
 
 ; -----------------------------------------------------------------------------
+; qc_cubic_event - (5c) CUBIC's congestion event (RFC 9438 4.6, Figure 5; 4.7), past
+; ha_quic_cc_congestion's recovery period test (which began the period): cwnd_prior the window; W_max
+; the window - or, when the window had not regained the last W_max, (1 + beta_cubic) / 2 of it (fast
+; convergence, 4.7-1: kept on - a connection cannot tell that it is the only flow, which is when 4.7-5
+; would turn it off); the threshold beta_cubic (0.7) x the window, two datagrams at least - the window,
+; not flight_size: RFC 9002 7.8's application-limited rule is the "other measures" 4.6-3 and 4.6-4 ask
+; for (a window the application left unused never grew) -; the window that same product at once
+; (4.6-1#1), at least two datagrams for a loss and one for an ECN-CE count (4.6-7#1: the reductions go
+; on down to one datagram), never raised (a PLPMTU that grew: the minimum could pass it). An ECN-CE
+; count grown while the window was one datagram already (4.6-7#2: the window can go no lower) holds
+; everything new back for a probe timeout's time, doubled for each such event in a row (qc_ecn_hold);
+; any other event ends the run. The stage ends (the next begins at the next acknowledgment that may grow
+; the window: t_epoch outside the recovery period), a restart pending from persistent congestion with it
+; (the stage after this one follows a congestion event: W_max is defined again); the one datagram past
+; the window B.6 allows.
+;   In: rbx the connection, edx the event's kind. Clobbers rax, rcx, rdx, rsi, rdi, r8, r9.
+; -----------------------------------------------------------------------------
+align 16
+qc_cubic_event:
+    mov     esi, edx                        ; the kind
+    mov     rcx, [rbx + ha_quic_conn.cwnd]  ; the window before
+    mov     [rbx + ha_quic_conn.cubic_prior], rcx
+    mov     rax, rcx
+    cmp     rcx, [rbx + ha_quic_conn.cubic_wmax]
+    jae     .wmax
+    imul    rax, rcx, QC_FC_NUM             ; fast convergence (the window below 2^48: below 2^53)
+    xor     edx, edx
+    mov     edi, QC_FC_DEN
+    div     rdi
+.wmax:
+    mov     [rbx + ha_quic_conn.cubic_wmax], rax
+    imul    rax, rcx, QC_BETA_NUM
+    xor     edx, edx
+    mov     edi, QC_BETA_DEN
+    div     rdi
+    mov     r8, rax                         ; beta_cubic x the window
+    call    qc_mds
+    mov     r9, rax                         ; one datagram
+    lea     rdi, [rax + rax]                ; two
+    mov     rdx, rdi                        ; the window's floor: two for a loss ...
+    cmp     esi, CC_EVENT_ECN
+    jne     .floor
+    mov     rdx, r9                         ; ... one for an ECN-CE count
+.floor:
+    cmp     rdx, r8
+    cmovb   rdx, r8                         ; the product, the floor at least
+    cmp     rdx, rcx
+    cmova   rdx, rcx                        ; never raised
+    mov     [rbx + ha_quic_conn.cwnd], rdx
+    cmp     rdi, r8
+    cmovb   rdi, r8                         ; the threshold: the product, two datagrams at least
+    mov     [rbx + ha_quic_conn.ssthresh], rdi
+    cmp     esi, CC_EVENT_ECN
+    jne     .run_ends
+    cmp     rcx, r9
+    ja      .run_ends                       ; (the window was above one datagram)
+    call    qc_ecn_hold                     ; (rax, rcx, rdx)
+    jmp     .ended
+.run_ends:
+    mov     byte [rbx + ha_quic_conn.ecn_backoff], 0
+.ended:
+    and     byte [rbx + ha_quic_conn.cubic_flags], ~(CB_EPOCH | CB_RESTART)
+    or      byte [rbx + ha_quic_conn.cc_flags], CC_ONE_MORE
+    ret
+
+; -----------------------------------------------------------------------------
+; qc_ecn_hold - (5c) CUBIC at one datagram with ECN-CE persisting (RFC 9438 4.6-7#2: the rate "even
+; further" down, "by using a retransmission timer with exponential backoff" - RFC 3168 6.1.2: a new
+; packet only when the timer expires): nothing ack-eliciting goes until now + a probe timeout's period
+; (qc_pto: the RTT parts as they stand - kGranularity and max_ack_delay alone before any sample) held to
+; 2^32 us, doubled once for each hold before it in the run (.ecn_backoff, counted up to 30: below 2^62
+; in all); a time past the clock's range is the clock's end. The gate holds as the pacer does (the
+; deadline names it); PTO probes and a close still pass, and acknowledgments go alone. (Mutation testing:
+; the end's saturation is rare to need - now within 2^62 of 2^64.)
+;   In: rbx the connection. Clobbers rax, rcx, rdx.
+; -----------------------------------------------------------------------------
+align 16
+qc_ecn_hold:
+    call    qc_pto                          ; (rcx, rdx)
+    mov     rcx, QC_PTO_HOLD_MAX
+    cmp     rax, rcx
+    cmova   rax, rcx
+    movzx   ecx, byte [rbx + ha_quic_conn.ecn_backoff]
+    shl     rax, cl                         ; (30 doublings at most: below 2^62)
+    add     rax, [rbx + ha_quic_conn.now]
+    sbb     rcx, rcx
+    or      rax, rcx                        ; (a carry: the clock's end)
+    mov     [rbx + ha_quic_conn.ecn_hold], rax
+    cmp     byte [rbx + ha_quic_conn.ecn_backoff], QC_ECN_BACKOFF_MAX
+    adc     byte [rbx + ha_quic_conn.ecn_backoff], 0    ; (one more, below the most)
+    ret
+
+; -----------------------------------------------------------------------------
+; ha_quic_cc_limited - (5c) the application-limited state (RFC 9002 7.8, CC_APP_LIMITED) as
+; httpasm_quic_send judged it at a call's end: set when nothing more was due and the window kept a
+; datagram's room, cleared when the window or the pacer held something back (quic_send.asm decides; a
+; call that stopped for room leaves it). Entering it stamps when; leaving it moves CUBIC's t_epoch later
+; by the stretch's length, never past now - the curve's t leaves out the time the window went unused
+; (RFC 9438 4.2-12 MUST NOT, 5.8: W_cubic(t) would leap after an idle stretch). The stretch is the
+; flag's: acknowledgments grow nothing under it (ha_quic_cc_acked), so it is exactly the time "cwnd has
+; not been updated due to application-limited behavior". A stage that began inside it cannot be: a stage
+; begins only at an acknowledgment that may grow the window. With no stage running (or under NewReno)
+; t_epoch is moved all the same, unread: the next stage's start sets it afresh. (Mutation testing: the
+; sum's carry is rare to meet - t_epoch and the stretch each below now: a clock past 2^63.)
+;   In: rbx the connection, eax CC_APP_LIMITED (the window went unused) or 0. Clobbers rax, rcx.
+; -----------------------------------------------------------------------------
+global ha_quic_cc_limited:function hidden (ha_quic_cc_limited.end - ha_quic_cc_limited)
+align 16
+ha_quic_cc_limited:
+    movzx   ecx, byte [rbx + ha_quic_conn.cc_flags]
+    and     ecx, CC_APP_LIMITED
+    cmp     ecx, eax
+    je      .done                           ; unchanged
+    xor     byte [rbx + ha_quic_conn.cc_flags], CC_APP_LIMITED
+    mov     rcx, [rbx + ha_quic_conn.now]
+    test    eax, eax
+    jz      .ends
+    mov     [rbx + ha_quic_conn.cc_limited_at], rcx
+    ret
+.ends:
+    mov     rax, rcx
+    sub     rax, [rbx + ha_quic_conn.cc_limited_at]
+    jbe     .done                           ; (none elapsed, or the clock went back)
+    add     rax, [rbx + ha_quic_conn.cubic_epoch]
+    cmovc   rax, rcx
+    cmp     rax, rcx
+    cmova   rax, rcx                        ; never past now
+    mov     [rbx + ha_quic_conn.cubic_epoch], rax
+.done:
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
 ; ha_quic_cc_persistent - persistent congestion declared (RFC 9002 B.8's tail, 7.6.2-6): the window
 ; reduced to its minimum (two datagrams; one below that already - a PLPMTU that grew - stays: "reduced"),
 ; no recovery period - slow start again, up to the threshold the losses set -, nothing toward
 ; avoidance; and min_rtt the newest sample (5.2-5: the path the minimum came from may be gone).
 ; (Mutation testing: avoidance's count is zeroed by the pass's congestion event already, which runs
 ; first - only a pass whose every lost packet was sent in the current recovery period (no event) after
-; congestion avoidance counted octets reads the zero stored here: rare.)
+; congestion avoidance counted octets reads the zero stored here: rare.) (5c) CUBIC (RFC 9438 4.8,
+; "follows Reno to reduce cwnd" - RFC 9002 7.6.2's minimum, as a timeout's loss window in TCP): the
+; stage ends, and the first after this one starts with K 0 and W_max and W_est the window it starts at
+; (CB_RESTART: 4.8-2) - the threshold is the losses' event's, beta_cubic's. NewReno never reads either
+; flag. (Mutation testing: the pass's congestion event ends a running stage first - only a pass whose every
+; lost packet was sent in the current recovery period, so no event, while a stage that began after the
+; period's start runs reads the stage's end here: rare.)
 ;   In: rbx the connection. Clobbers rax.
 ; -----------------------------------------------------------------------------
 global ha_quic_cc_persistent:function hidden (ha_quic_cc_persistent.end - ha_quic_cc_persistent)
@@ -272,6 +861,8 @@ ha_quic_cc_persistent:
     mov     [rbx + ha_quic_conn.ca_acked], rax
     mov     rax, [rbx + ha_quic_conn.latest_rtt]
     mov     [rbx + ha_quic_conn.min_rtt], rax
+    and     byte [rbx + ha_quic_conn.cubic_flags], ~CB_EPOCH  ; (5c)
+    or      byte [rbx + ha_quic_conn.cubic_flags], CB_RESTART
     ret
 .end:
 
@@ -281,12 +872,30 @@ ha_quic_cc_persistent:
 ; peer's max_ack_delay whatever the space (unlike the PTO's). Meaningful once a sample was taken
 ; (quic_loss.asm asks only then: 7.6.2-4). The RTT and its variance are each held to 2^59 first - a
 ; hostile clock can make them anything - so the sum stays under 2^62 and three times it within 64
-; bits; the period itself is held to 2^62 (a time past it reads as never).
+; bits; the period itself is held to 2^62 (a time past it reads as never). (5c: the sum is qc_pto's,
+; which CUBIC's ECN hold shares.)
 ;   In: rbx the connection. Out: rax microseconds. Clobbers rcx, rdx.
 ; -----------------------------------------------------------------------------
 global ha_quic_cc_pc_period:function hidden (ha_quic_cc_pc_period.end - ha_quic_cc_pc_period)
 align 16
 ha_quic_cc_pc_period:
+    call    qc_pto                          ; (rcx, rdx)
+    lea     rax, [rax + rax * 2]            ; x kPersistentCongestionThreshold
+    mov     rdx, 1 << 62
+    cmp     rax, rdx
+    cmova   rax, rdx
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; qc_pto - the probe timeout's period without its backoff (RFC 9002 6.2.1): smoothed_rtt + max(4 rttvar,
+; kGranularity) + the peer's max_ack_delay, whatever the space - the RTT and its variance each held to
+; 2^59 first (a hostile clock can make them anything), so the sum stays below 2^62. ha_quic_cc_pc_period's
+; base (7.6.1), and (5c) CUBIC's ECN hold's.
+;   In: rbx the connection. Out: rax microseconds. Clobbers rcx, rdx.
+; -----------------------------------------------------------------------------
+align 16
+qc_pto:
     mov     rdx, 1 << 59
     mov     rax, [rbx + ha_quic_conn.rttvar]
     cmp     rax, rdx
@@ -301,12 +910,7 @@ ha_quic_cc_pc_period:
     add     rax, rcx
     imul    rcx, [rbx + ha_quic_conn.peer + httpasm_quic_params.max_ack_delay], 1000   ; (2^14 ms at
     add     rax, rcx                        ; most: httpasm_quic_params_read refused more)
-    lea     rax, [rax + rax * 2]            ; x kPersistentCongestionThreshold
-    mov     rdx, 1 << 62
-    cmp     rax, rdx
-    cmova   rax, rdx
     ret
-.end:
 
 ; -----------------------------------------------------------------------------
 ; ha_quic_cc_gate - how large the active path's next datagram may be (quic_send.asm asks before each): a
@@ -316,10 +920,12 @@ ha_quic_cc_pc_period:
 ; a silly window: wait for acknowledgments), or past the window the one datagram a recovery period's
 ; start lets go (CC_ONE_MORE, spent here once the pacer lets it go too: held, it stays owed) -, and the
 ; pacer must hold tokens for the datagram (7.7; filled to now first). One held back by the pacer names
-; when it may go (.pace_next, CC_PACED).
+; when it may go (.pace_next, CC_PACED). (5c) Before the window, CUBIC's ECN hold (RFC 9438 4.6-7#2,
+; qc_ecn_hold): until its time nothing but probes and a close goes - held as the pacer holds, its time
+; named the same way (the hold is the controller's rate, not the application's: 7.8-2).
 ;   In: rbx the connection, rax the datagram's octets at most (the burst's segment size). Out: rax the
-;   octets it may take (0: held back - edx then 1 the window holds it, 2 the pacer does). Clobbers rcx,
-;   rdx, rsi, r8, r9.
+;   octets it may take (0: held back - edx then 1 the window holds it, 2 the pacer or the ECN hold
+;   does). Clobbers rcx, rdx, rsi, r8, r9.
 ; -----------------------------------------------------------------------------
 global ha_quic_cc_gate:function hidden (ha_quic_cc_gate.end - ha_quic_cc_gate)
 align 16
@@ -337,6 +943,9 @@ ha_quic_cc_gate:
     or      cl, [rbx + ha_quic_conn.probes + 2]
     test    ecx, ecx
     jnz     .go                             ; a PTO owes probes: never blocked
+    mov     rcx, [rbx + ha_quic_conn.ecn_hold]
+    cmp     rcx, [rbx + ha_quic_conn.now]
+    ja      .ecn_held                       ; (5c: 0, none, is never past now)
     mov     rcx, [rbx + ha_quic_conn.cwnd]
     sub     rcx, [rbx + ha_quic_conn.bytes_in_flight]
     jbe     .short                          ; nothing left in the window (or past it already)
@@ -371,6 +980,12 @@ ha_quic_cc_gate:
 .window:
     xor     eax, eax
     mov     edx, 1
+    ret
+.ecn_held:
+    mov     [rbx + ha_quic_conn.pace_next], rcx
+    or      byte [rbx + ha_quic_conn.cc_flags], CC_PACED
+    xor     eax, eax
+    mov     edx, 2
     ret
 .go:
     mov     rax, rsi
@@ -634,6 +1249,7 @@ ha_quic_ecn_acked:
     test    rsi, rsi
     jz      .done
     mov     rax, rdx
+    mov     edx, CC_EVENT_ECN               ; (5c: CUBIC's floor is one datagram for it)
     jmp     ha_quic_cc_congestion           ; (B.7: the largest acknowledged's send time)
 .failed:
     mov     byte [rbx + ha_quic_conn.ecn_state], EC_FAILED

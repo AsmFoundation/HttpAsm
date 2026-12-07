@@ -389,8 +389,24 @@ httpasm_quic_config_init:
     ja      .refused
     test    ecx, ecx
     jnz     .controller
-    mov     dword [r12 + httpasm_quic_config.cc], HTTPASM_QUIC_CC_NEWRENO
+    mov     ecx, HTTPASM_QUIC_CC_NEWRENO
+    mov     [r12 + httpasm_quic_config.cc], ecx
 .controller:
+    ; (5c) The slow start: one the library has; 0 becomes the controller's own - HyStart++ for CUBIC
+    ; (RFC 9438 4.10-1#2: it SHOULD), RFC 9002 7.3.1's for NewReno (its own document's) - until step 5e
+    ; measures which it should be. (ecx: the controller as just normalized.)
+    mov     edx, [r12 + httpasm_quic_config.slow_start]
+    cmp     edx, HTTPASM_QUIC_SLOW_START_LAST
+    ja      .refused
+    test    edx, edx
+    jnz     .slow_start
+    mov     edx, HTTPASM_QUIC_SLOW_START_STANDARD
+    cmp     ecx, HTTPASM_QUIC_CC_CUBIC
+    jne     .slow_start_own
+    mov     edx, HTTPASM_QUIC_SLOW_START_HYSTART
+.slow_start_own:
+    mov     [r12 + httpasm_quic_config.slow_start], edx
+.slow_start:
     ; The role's TLS configuration, with HTTPASM_TLS_QUIC, and not the other's.
     test    eax, HTTPASM_QUIC_CF_SERVER
     jz      .client
@@ -735,6 +751,8 @@ ha_quic_setup:
     ; B.3) - the path's PLPMTU, 1,200 octets until DPLPMTUD raises it, sizes the initial window.
     mov     eax, [r12 + httpasm_quic_config.cc]
     mov     [rbx + ha_quic_conn.cc_algorithm], al
+    mov     eax, [r12 + httpasm_quic_config.slow_start]     ; (5c) and its slow start
+    mov     [rbx + ha_quic_conn.cc_slow_start], al
     QPATH   rdi
     call    ha_quic_cc_start
     ; (4d) The idle timer from the start: our max_idle_timeout alone until the peer's parameters

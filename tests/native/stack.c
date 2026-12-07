@@ -63,7 +63,9 @@
  * key, the generation after made for both directions, the write side following - and answering under its new key), and
  * M4 step 5a's recovery (a connected client whose first stream packet was lost taking the server's acknowledgments of
  * the later ones - the loss declared inside the receive, its frames queued again by kind down to the stream's recovery
- * window - then sending those octets again) - at v1 and at the best tier:
+ * window - then sending those octets again), and M4 step 5c's CUBIC and HyStart++ (the same lossy client on CUBIC and
+ * its own slow start: HyStart++'s watch on each acknowledgment, the loss cut by CUBIC inside the receive) - at v1 and at
+ * the best tier:
  *   - its depth is measured: run on a painted 128 KiB stack, the lowest octet it changed;
  *   - it runs again, in a forked child, on stacks too small for that depth (from 64 octets short
  *     down to 1 KiB, every 1000 octets: the guard page sits at every kind of place in the frame),
@@ -2541,6 +2543,10 @@ static int prepare_tls_quic(void)
  * the seal). The client's first flight (its counter at 0) and the server's answer (its counter at 1,000) recorded once;
  * each run replays one side's peer datagrams with its counter reset, so every stack's run writes the same octets. */
 static httpasm_quic_config quic_server_config, quic_client_config;
+/* (5c) The client's configuration on CUBIC (config.cc), its slow start its own (HyStart++); run_quic_client_lost's
+ * configuration (run_quic_client_lost_cubic points it at the CUBIC one for its run). */
+static httpasm_quic_config quic_client_cubic_config;
+static const httpasm_quic_config *quic_lost_config = &quic_client_config;
 static httpasm_quic_connection quic_connection __attribute__((aligned(64)));
 static uint8_t quic_memory[512 * 1024] __attribute__((aligned(64)));
 enum { QUIC_DATAGRAMS = 16, QUIC_DATAGRAM = 1500 };
@@ -2830,7 +2836,7 @@ static void run_quic_client_lost(void)
     tls_counter = 0;
     out_n = 0;
     httpasm_tls13_client_options options = { .server_name = "localhost", .server_name_length = 9 };
-    if (httpasm_quic_connect(&quic_connection, &quic_client_config, quic_memory, quic_client_config.memory, &quic_path, &options,
+    if (httpasm_quic_connect(&quic_connection, quic_lost_config, quic_memory, quic_lost_config->memory, &quic_path, &options,
                              1000) != 0) {
         result = -2;
         return;
@@ -2848,6 +2854,17 @@ static void run_quic_client_lost(void)
     out_n = 0;
     result = (long)quic_drain(&quic_connection, 7000, NULL, NULL, NULL);
     httpasm_quic_wipe(&quic_connection);
+}
+
+/* run_quic_client_lost_cubic: (5c) run_quic_client_lost with the client on CUBIC and HyStart++ - its flight and the
+ * server's acknowledgments the same recording (CUBIC sends as NewReno does until the first congestion event, HyStart++
+ * as the standard slow start before any CSS) - the loss cut by CUBIC inside the receive (qc_cubic_event), HyStart++'s
+ * watch on every acknowledgment before it. result: run_quic_client_lost's. */
+static void run_quic_client_lost_cubic(void)
+{
+    quic_lost_config = &quic_client_cubic_config;
+    run_quic_client_lost();
+    quic_lost_config = &quic_client_config;
 }
 
 /* prepare_quic: the QUIC configurations over step 3's TLS ones (prepare_tls_quic's), the client's first flight and the
@@ -2877,6 +2894,14 @@ static int prepare_quic(void)
     if (httpasm_quic_config_init(&quic_server_config) != 0 || httpasm_quic_config_init(&quic_client_config) != 0
         || quic_server_config.memory > sizeof quic_memory || quic_client_config.memory > sizeof quic_memory) {
         fprintf(stderr, "stack: the QUIC connection's configurations were refused (or need more memory)\n");
+        return 1;
+    }
+    quic_client_cubic_config = quic_client_config;                      /* (5c) on CUBIC, its slow start its own */
+    quic_client_cubic_config.cc = HTTPASM_QUIC_CC_CUBIC;
+    quic_client_cubic_config.slow_start = HTTPASM_QUIC_SLOW_START_DEFAULT;
+    if (httpasm_quic_config_init(&quic_client_cubic_config) != 0
+        || quic_client_cubic_config.slow_start != HTTPASM_QUIC_SLOW_START_HYSTART) {
+        fprintf(stderr, "stack: the QUIC client's CUBIC configuration was refused\n");
         return 1;
     }
     /* the client's first flight */
@@ -3046,6 +3071,12 @@ static int prepare_quic(void)
     if (quic_lossy_acks_count == 0 || result <= 0) {
         fprintf(stderr, "stack: the QUIC server answered the lossy write with %zu datagrams, the client sent %ld again\n",
                 quic_lossy_acks_count, result);
+        return 1;
+    }
+    /* (5c) the same on CUBIC and HyStart++: the lost octets sent again too */
+    run_quic_client_lost_cubic();
+    if (result <= 0) {
+        fprintf(stderr, "stack: the QUIC client on CUBIC sent %ld again after the lossy write's acknowledgments\n", result);
         return 1;
     }
     return 0;
@@ -3445,6 +3476,8 @@ static const stack_call calls[] = {
       run_quic_server_updated },
     { "quic client: acknowledgments past a lost packet, its octets queued again and sent (M4 step 5a: detection, frames_lost)",
       run_quic_client_lost },
+    { "quic client on CUBIC and HyStart++: the same, the loss cut by CUBIC inside the receive (M4 step 5c: qc_cubic_event)",
+      run_quic_client_lost_cubic },
 };
 
 /* ---- running a call on a stack of our own ---- */

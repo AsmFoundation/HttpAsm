@@ -39,6 +39,13 @@
  * a probe timeout, what they held goes again - which the transfer completing shows. (4d spaced the updates 250 ms
  * apart: this case's first run, unspaced, stalled on exactly that loss, nothing being sent again before 5a.)
  *
+ * (5c) Two stream cases run with our side on CUBIC (RFC 9438) and its own slow start, HyStart++ (RFC 9406), over a
+ * lossy pair: once connected, one datagram of ours in 50 is lost on the way (never written into the pair), so our side
+ * declares losses and sends again - congestion events: CUBIC's cut and its climb back along its curve, HyStart++ ended
+ * by the first loss - while the 3 MiB go each way; a case passes as its lossless twin does. (The key-update cases, whose
+ * updates once lost packets on OpenSSL's side, lose none since 5a: a white-box look at the end of those transfers found
+ * every window still in slow start.)
+ *
  * Each case pairs one of our connections with one OpenSSL QUIC object and moves datagrams between them as a network
  * would: what OpenSSL writes into its end of the pair is read from ours and given to our connection (httpasm_quic_accept
  * for a server's first datagram, else httpasm_quic_receive); what our connection sends (httpasm_quic_send's bursts, cut
@@ -103,8 +110,8 @@ static BIO_ADDR *address(uint32_t host, uint16_t port)
     return a;
 }
 
-/* The pair's buffer each way (4b): the stream cases' bursts never fill it - until step 5 our side resends nothing, so
- * a dropped datagram would stall a transfer for good. */
+/* The pair's buffer each way (4b): the stream cases' bursts never fill it - (5c) a case loses datagrams only on purpose
+ * (struct ours' drop), which our recovery (M4 step 5) sends again. */
 enum { PAIR_BUFFER = 8 << 20 };
 
 /* pair: a BIO datagram pair whose ends carry source and destination addresses. Returns 1, or 0. */
@@ -206,6 +213,7 @@ static httpasm_tls13_server_config tls_server;
 static httpasm_tls13_client_config tls_client;
 static uint8_t certificate[4096];
 static httpasm_quic_config server_config, client_config, client_v2_config;
+static httpasm_quic_config server_cubic_config, client_cubic_config;   /* (5c) CUBIC, its own slow start (HyStart++) */
 
 /* The path our connections see (the addresses bind our server's tokens; the pair carries none). */
 static const httpasm_quic_path path = { .local = { .family = 2, .port = 443, .address = { 127, 0, 0, 1 } },
@@ -276,8 +284,13 @@ static int our_configs(void)
     client_v2_config.versions[0] = HTTPASM_QUIC_V2;
     client_v2_config.versions[1] = HTTPASM_QUIC_V1;
     client_v2_config.version = HTTPASM_QUIC_V2;
+    server_cubic_config = server_config;
+    server_cubic_config.cc = HTTPASM_QUIC_CC_CUBIC;
+    client_cubic_config = client_config;
+    client_cubic_config.cc = HTTPASM_QUIC_CC_CUBIC;
     return httpasm_quic_config_init(&server_config) != 0 || httpasm_quic_config_init(&client_config) != 0
-                   || httpasm_quic_config_init(&client_v2_config) != 0
+                   || httpasm_quic_config_init(&client_v2_config) != 0 || httpasm_quic_config_init(&server_cubic_config) != 0
+                   || httpasm_quic_config_init(&client_cubic_config) != 0
                ? -1
                : 0;
 }
@@ -312,6 +325,10 @@ struct ours {
     /* (4c) The path OpenSSL's datagrams are given to ours on after the first (NULL: path) - the rebinding case moves it
      * to model the peer's NAT, which the pair itself cannot show. */
     const httpasm_quic_path *rx_path;
+    /* (5c) One datagram of ours in drop lost on the way once connected (0: none), and ours counted to pick them; how
+     * many went lost. */
+    int drop;
+    uint64_t datagrams, dropped;
 };
 
 /* our_events: one call's events into the case's record; (4b) each STREAM event's octets kept, consumed at once, and
@@ -422,6 +439,10 @@ static void our_send(struct ours *o, BIO *wbio)
             break;
         for (uint64_t at = 0; at < burst.length; at += burst.size) {
             uint64_t size = burst.length - at < burst.size ? burst.length - at : burst.size;
+            if (o->drop != 0 && o->connected && ++o->datagrams % (uint64_t)o->drop == 0) {
+                o->dropped++;                   /* (5c) lost on the way */
+                continue;
+            }
             int written = send_ours(wbio, out + at, (size_t)size);
             if (tracing)
                 fprintf(stderr, "  ours: sent %llu octets (first %02x), written %d\n", (unsigned long long)size, out[at], written);
@@ -664,17 +685,20 @@ static void record_4c(const struct ours *o)
  * the PATH_CHALLENGE, RFC 9000 8.2.2); (4d) with updates set, OpenSSL's client asks for a key update once a quarter of
  * the request went, our server makes one from half on, OpenSSL's client asks again from three quarters on - in that
  * order, each tried at every turn until it is taken ((5a) unspaced: recovery carries what an update loses), the
- * request written 8 KiB a turn with a 2 ms pause - and the case also requires all three taken (the file's header). */
-static void their_client_stream(const char *name, int rebind, int updates)
+ * request written 8 KiB a turn with a 2 ms pause - and the case also requires all three taken (the file's header).
+ * (5c) ours: our server's configuration (its congestion controller and slow start); drop: one datagram of our server's
+ * in drop lost on the way once connected (0: none) - and the case also requires that some were. */
+static void their_client_stream(const char *name, int rebind, int updates, const httpasm_quic_config *ours, int drop)
 {
     struct ours o;
     BIO *theirs_end = NULL, *ours_end = NULL;
     SSL_CTX *ctx = SSL_CTX_new(OSSL_QUIC_client_method());
-    if (ctx == NULL || our_start(&o, &server_config, 1) != 0 || !pair(&theirs_end, &ours_end)
+    if (ctx == NULL || our_start(&o, ours, 1) != 0 || !pair(&theirs_end, &ours_end)
         || (o.kept = malloc(REQUEST_LENGTH)) == NULL) {
         report(name, "the setup");
         return;
     }
+    o.drop = drop;
     o.echo = 1;
     SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
     SSL *s = SSL_new(ctx);
@@ -772,6 +796,8 @@ static void their_client_stream(const char *name, int rebind, int updates)
         snprintf(why, sizeof why, "key updates taken: OpenSSL's client %d of 2, our server %d of 1", theirs_updated, ours_updated);
         verdict = why;
     }
+    if (verdict == NULL && drop != 0 && o.dropped == 0)
+        verdict = "none of our server's datagrams was lost (5c)";
     report(name, verdict);
     if (handshake == NULL)
         record_4c(&o);
@@ -791,17 +817,20 @@ static void their_client_stream(const char *name, int rebind, int updates)
  * server has read a quarter of the request, OpenSSL's server asks for one from half on, our client makes another from
  * three quarters on - in that order, each tried at every turn until it is taken ((5a) unspaced: recovery carries what
  * an update loses), OpenSSL's server reading 8 KiB a turn with a 2 ms pause - and the case also requires all three
- * taken (the file's header). */
-static void their_server_stream(const char *name, int try_move, int updates)
+ * taken (the file's header). (5c) ours: our client's configuration (its congestion controller and slow start); drop:
+ * one datagram of our client's in drop lost on the way once connected (0: none) - and the case also requires that some
+ * were. */
+static void their_server_stream(const char *name, int try_move, int updates, const httpasm_quic_config *ours, int drop)
 {
     struct ours o;
     BIO *theirs_end = NULL, *ours_end = NULL;
     SSL_CTX *ctx = SSL_CTX_new(OSSL_QUIC_server_method());
     if (ctx == NULL || SSL_CTX_use_certificate(ctx, server_cert) != 1 || SSL_CTX_use_PrivateKey(ctx, server_key) != 1
-        || our_start(&o, &client_config, 0) != 0 || !pair(&theirs_end, &ours_end) || (o.kept = malloc(REQUEST_LENGTH)) == NULL) {
+        || our_start(&o, ours, 0) != 0 || !pair(&theirs_end, &ours_end) || (o.kept = malloc(REQUEST_LENGTH)) == NULL) {
         report(name, "the setup");
         return;
     }
+    o.drop = drop;
     SSL_CTX_set_alpn_select_cb(ctx, select_h3, NULL);
     SSL *listener = SSL_new_listener(ctx, 0);
     if (listener == NULL) {
@@ -921,6 +950,8 @@ static void their_server_stream(const char *name, int try_move, int updates)
         snprintf(why, sizeof why, "key updates taken: our client %d of 2, OpenSSL's server %d of 1", ours_updated, theirs_updated);
         verdict = why;
     }
+    if (verdict == NULL && drop != 0 && o.dropped == 0)
+        verdict = "none of our client's datagrams was lost (5c)";
     report(name, verdict);
     if (handshake == NULL)
         record_4c(&o);
@@ -958,18 +989,27 @@ int main(void)
     their_server("quicossl: our client offering version 2 first to OpenSSL 3.5.9's QUIC server follows its Version "
                  "Negotiation, then refuses its parameters without version_information (RFC 9368 4-7#2)",
                  &client_v2_config, HTTPASM_QUIC_V1, HTTPASM_QUIC_VERSION_NEGOTIATION_ERROR);
-    their_client_stream("quicossl: OpenSSL 3.5.9's QUIC client sends 3 MiB on a stream to our server, which echoes them", 0, 0);
-    their_server_stream("quicossl: our client sends 3 MiB on a stream to OpenSSL 3.5.9's QUIC server, which echoes them", 0, 0);
+    their_client_stream("quicossl: OpenSSL 3.5.9's QUIC client sends 3 MiB on a stream to our server, which echoes them", 0, 0,
+                        &server_config, 0);
+    their_server_stream("quicossl: our client sends 3 MiB on a stream to OpenSSL 3.5.9's QUIC server, which echoes them", 0, 0,
+                        &client_config, 0);
     /* (4c) OpenSSL 3.5.9 moves nowhere and sends disable_active_migration: its client is moved by a NAT instead, and our
      * client's tries to move are refused (the file's header) */
     their_client_stream("quicossl: OpenSSL 3.5.9's QUIC client, NAT-rebound mid-transfer, is followed by our server, which "
-                        "validates its new address by OpenSSL's PATH_RESPONSE (4c: RFC 9000 9.3, 8.2)", 1, 0);
+                        "validates its new address by OpenSSL's PATH_RESPONSE (4c: RFC 9000 9.3, 8.2)", 1, 0, &server_config, 0);
     their_server_stream("quicossl: our client, told disable_active_migration by OpenSSL 3.5.9's QUIC server, never probes or "
-                        "moves to another local address through its transfer (4c: RFC 9000 9-3#1)", 1, 0);
+                        "moves to another local address through its transfer (4c: RFC 9000 9-3#1)", 1, 0, &client_config, 0);
     /* (4d) the 1-RTT keys updated mid-transfer, both ways (the file's header) */
     their_client_stream("quicossl: OpenSSL 3.5.9's QUIC client updates its keys twice mid-transfer and our server once, and "
-                        "the 3 MiB come back whole (4d: RFC 9001 6)", 0, 1);
+                        "the 3 MiB come back whole (4d: RFC 9001 6)", 0, 1, &server_config, 0);
     their_server_stream("quicossl: our client updates its keys twice mid-transfer and OpenSSL 3.5.9's QUIC server once, and "
-                        "the 3 MiB come back whole (4d: RFC 9001 6)", 0, 1);
+                        "the 3 MiB come back whole (4d: RFC 9001 6)", 0, 1, &client_config, 0);
+    /* (5c) CUBIC and HyStart++ over a pair that loses one of our datagrams in 50 (the file's header) */
+    their_client_stream("quicossl: OpenSSL 3.5.9's QUIC client sends 3 MiB on a stream to our server on CUBIC and HyStart++, "
+                        "one of whose datagrams in 50 is lost, and gets them back whole (5c: RFC 9438, RFC 9406)", 0, 0,
+                        &server_cubic_config, 50);
+    their_server_stream("quicossl: our client on CUBIC and HyStart++, one of whose datagrams in 50 is lost, sends 3 MiB on a "
+                        "stream to OpenSSL 3.5.9's QUIC server and gets them back whole (5c: RFC 9438, RFC 9406)", 0, 0,
+                        &client_cubic_config, 50);
     return failures != 0 ? 1 : 0;
 }

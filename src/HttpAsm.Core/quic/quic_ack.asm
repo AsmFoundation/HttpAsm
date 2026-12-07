@@ -466,7 +466,9 @@ ha_quic_ack_write:
 ; (5b) The walk sums what may grow the congestion window and counts the marked packets newly
 ; acknowledged; after it, in A.7's order: the ECN counts judged when the frame moved the largest
 ; acknowledged (quic_cc.asm's ha_quic_ecn_acked: B.7, RFC 9000 13.4.2.1-5), the losses (B.8's
-; congestion events: quic_loss.asm), then the window's growth (B.5) by the recovery period those left.
+; congestion events: quic_loss.asm), then the window's growth (B.5) by the recovery period those left -
+; (5c) told the frame's space and whether the frame took an RTT sample (HyStart++'s rounds and samples:
+; RFC 9406 4.2).
 ;   In: rbx the connection, esi the space, rdx the frame (v1 Largest Acknowledged, v2 ACK Delay, v3
 ;   the count, v4 First ACK Range, data/length the ranges - httpasm_quic_frame_read checked them).
 ;   Out: eax 0, or -HTTPASM_QUIC_PROTOCOL_VIOLATION for an acknowledgment of a packet number we
@@ -489,7 +491,8 @@ ha_quic_ack_in:
                                             ; (ECT(0)) packets newly acknowledged; [rsp+32] the latest
                                             ; send time of those newly acknowledged; [rsp+40] 1 when
                                             ; the frame moved the largest acknowledged; [rsp+48] the
-                                            ; recovery period's start before the frame's losses
+                                            ; recovery period's start before the frame's losses; (5c)
+                                            ; [rsp+56] 1 when the frame took an RTT sample (HyStart++'s)
     xor     eax, eax
     mov     [rsp], rax
     mov     [rsp + 8], rax
@@ -497,6 +500,7 @@ ha_quic_ack_in:
     mov     [rsp + 24], rax
     mov     [rsp + 32], rax
     mov     [rsp + 40], rax
+    mov     [rsp + 56], rax
     mov     ebp, esi                        ; the space
     imul    eax, esi, ha_quic_space_size
     lea     r12, [rbx + ha_quic_conn.spaces + rax]
@@ -572,6 +576,7 @@ ha_quic_ack_in:
     push    r8
     call    ha_quic_rtt
     pop     r8
+    mov     qword [rsp + 56], 1             ; (5c) the frame's sample, for HyStart++ (RFC 9406 4.2)
 .released:
     ; (5b) What the controller and ECN make of it: a marked packet counted (RFC 9000 13.4.2.1); its send
     ; time the latest so far (the ring is in sending order: the largest acknowledged's, B.7); and its
@@ -665,6 +670,8 @@ ha_quic_ack_in:
     je      .grow
     mov     rax, [rsp + 16]                 ; persistent congestion reset it: every packet counts
 .grow:
+    mov     esi, ebp                        ; (5c) the space and the sample: HyStart++'s rounds
+    mov     edx, [rsp + 56]
     call    ha_quic_cc_acked
 .compact:
     ; Released records at the head leave the ring (5a: a lost one is released, so a hole behind a lost
