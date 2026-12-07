@@ -76,6 +76,7 @@ The owner's decisions, from the brainstorm of 2026-11-21 to 2026-11-23:
 | 2026-12-05 | **Datagrams find their worker by connection ID:** our CIDs name the worker that owns the connection, and a classic BPF program on the SO_REUSEPORT group steers by them (unprivileged; eBPF would need root); a stray goes to its owner through a per-worker ring. |
 | 2026-12-05 | **M4's architecture approved** in a design review of six pages (the stack, the transport, TLS inside QUIC, recovery and congestion control, the datapath, HTTP/3 with push and the client): section 7, M4. |
 | 2026-12-07 | **The default congestion controller is CUBIC with HyStart++**, by the rule "the default is the one that measures best": M4 step 5e's deterministic network simulator ran every controller and slow start on 216 cells (rate, round trip, loss, queue depth, competition; 2,592 runs) - CUBIC with HyStart++ 0.986 of each cell's best, NewReno 0.857 (section 7, 5e; `benchmarks/results/2026-12-07-1313-quic-cc.md`). The same step made a connection's packets in flight the caller's to size (`config.flight`, 256 by default) once the simulator found the window held at 256 packets. |
+| 2026-12-07 | **The server listens on IPv6** (M4 step 6a; the architecture's "IPv6 for both listeners"): the options' IPv4-only `bind_address` became `address4` beside `address6` and `scope_id`, a hard break. **Which families listen**: the flags `HTTPASM_SERVER_IPV4` / `_IPV6` when either is set; else each family whose address is set; else both on their unspecified addresses, IPv6 left out only where the kernel has none - so a server told 127.0.0.1 never listens on every IPv6 interface, and one told nothing serves both. An unknown flag fails create. |
 
 Documents that moved since the decisions above (RFC Editor, read 2026-11-25):
 - **TLS 1.3 is RFC 9846** (July 2026). It obsoletes RFC 8446, so by the "current documents
@@ -7471,8 +7472,63 @@ and the approved architecture review of that day, section 1):
           names no controller now on CUBIC with HyStart++. `tests/native/stack.c`: the deepest QUIC paths unchanged,
           15,744 octets at v1 and 25,568 at the best tier. `tests/native/ct.c` unchanged - no secret in any of it -,
           memcheck clean over it at v1, v2 and v3.
-   6. **The datapath:** UDP sockets, the BPF steering, GRO and GSO, the cmsgs, the timer heap,
-      IPv6, both backends.
+   6. **The datapath:** UDP sockets, the BPF steering, GRO and GSO, the cmsgs, the timer heap, IPv6, both backends.
+      Built in sub-steps, each its own commit and CI run, as 4's and 5's: 6a the listeners - IPv6 beside IPv4 for the TCP
+      listeners (the options' IPv4-only address a hard break) and the steering program in the core, proven in the kernel;
+      6b the QUIC server on epoll - the UDP sockets and their options, receiving and sending batched (recvmmsg with GRO
+      and the ECN and local-address cmsgs, sendmsg with GSO, sendmmsg), the QUIC driver (the ID table, accepting,
+      routing, the stateless replies, strays between workers), the timer heap, the stop, and the first application over
+      QUIC; 6c io_uring for QUIC, and the default backend measured (as M1 measured it for TCP).
+      - **6a, the listeners** (done 2026-12-07). The server listens on IPv6 beside IPv4, one listener per family per
+        worker on the one port (each family its own SO_REUSEPORT group), and the core makes the steering program the
+        UDP datapath attaches in 6b.
+        - *The options' hard break:* `bind_address`, IPv4 alone, became `address4` beside `address6` and `scope_id`
+          (`httpasm_server_options` 80 to 96 octets; `reserved` is `scope_id`). Which families listen - one rule
+          (httpasm.h, `HTTPASM_SERVER_IPV4`'s): the flags `HTTPASM_SERVER_IPV4` / `_IPV6` when either is set; else each
+          family whose address is set; else both on their unspecified addresses, IPv6 left out where the kernel has
+          none (its socket refused with EAFNOSUPPORT) - so a server told 127.0.0.1 never listens on every IPv6
+          interface, and a server told nothing serves both. Any other failure of a family fails the start (an address
+          no interface holds, a port another socket holds), the families opened before it closed with it.
+          `httpasm_server_listening` tells what listens (0 when not running). An unknown flag now fails create with
+          -EINVAL (silently ignored, it would let a caller built against a later header believe the server does what
+          it never will).
+        - *The listeners:* `open_listener` opens either family's - IPv6's with IPV6_V6ONLY, so IPv4 never reaches it as
+          a mapped address outside IPv4's group -, the first of a start with port 0 taking the kernel's choice for every
+          later one (TCP's ports are one space for both families); `watch_fd` joins epoll under a tag
+          (`HA_TAG_LISTENER6` beside `HA_TAG_LISTENER`); the pause (EMFILE, ENFILE, ENOBUFS, ENOMEM) rests every
+          listener and its end watches every one again; the stop's deregistration, shutdown and close, and a failed
+          start's, take both. Under io_uring each listener's poll is armed once at a time (`arm_listener`,
+          `worker.listen_armed`): with two listeners a pause can begin on one while the other's poll stays armed, and
+          the pause's end arming that one again would leave two polls on it for good, each completion arming one more.
+        - *The steering program* (`quic/quic_steer.asm`, `httpasm_quic_steer_program`): the eleven classic BPF
+          instructions of the architecture's review, M and S in their constants, written as Linux's struct sock_filter
+          for SO_ATTACH_REUSEPORT_CBPF; refused (-1, nothing written) for an even M, an S outside 1-31 or no output.
+          Public: a host that owns its sockets and drives the core needs it as the server does. Classic BPF ends a
+          program whose load passes the datagram's end with 0, so a datagram under 5 octets (a long header's under 10)
+          lands on the group's first socket - documented as the footgun it is (none is a QUIC packet).
+        - *The Kestrel server* follows the break: an IPv4 endpoint sets `address4` and `HTTPASM_SERVER_IPV4` (its IPv6
+          endpoints are its P1's); httpasm-serve's `--bind` takes an IPv6 address too.
+        - *Proven by* `ListenerTests` (10 tests, 23 cases: every case of the rule, each family connected to and the others
+          refused - the IPv6 listener taking no IPv4; HTTP/1.1, HTTP/2 with prior knowledge and HTTPS with both ALPN
+          protocols over IPv6; one port for both families with port 0 across four workers, a stop and a restart; unknown
+          flags; an address no interface holds; a default server whose IPv6 port another socket holds failing with
+          -EADDRINUSE and leaving no IPv4 listener; `scope_id` reaching the bind - fe80::1 refused as not held by the
+          loopback interface with its index, as naming no interface without), on both backends; `QuicSteerTests`
+          (6 tests, 22 cases: the reviewed program byte for byte; its refusals; the program run by a classic BPF interpreter
+          against the steering model on 20,000 random datagrams of every form and length; in the kernel, a real
+          SO_REUSEPORT group of 2, 3, 4 and 8 UDP sockets on loopback, IPv4's and IPv6's - every ID that a server of
+          each worker drew, in short and long headers, landing on that worker's socket; other ID lengths and an index
+          past the group by the kernel's hash, one socket per 4-tuple; the shortest datagrams on the first socket);
+          `tests/native/fallback.c` (a seccomp filter refusing socket(AF_INET6) with EAFNOSUPPORT: a server left to choose
+          serves IPv4 alone and says so, one asked for IPv6 by the flag or by an address fails its start with
+          -EAFNOSUPPORT, its IPv4 listener gone); `tests/native/faults.c` (the scenario's server on both families, so
+          every allocation and system call failed in turn reaches the IPv6 listener's opening; the descriptor exhaustion
+          again with both families on both backends - one listener meeting EMFILE while the other's poll stays armed;
+          `faults exhaustion` runs that part alone); `tests/native/forks.c` (every listener check on both families: a
+          stopped, a restarted and a failed start's listeners held by a child refusing on each, the restart's
+          connections alternating). Coverage: clean - quic_steer.asm 2/2 blocks and 6/6 edges; server.asm nothing unlisted, one entry stale (the old listener check of worker_main's io_uring loop, arm_listener's now) and dropped from tests/coverage/unreachable.tsv. Mutation testing (`mutants6a.py`): 54 mutants - 45 caught by the first run, 5 more by the tests it asked for (BindsTheAddressesItIsGiven: ::1 bound as :: by a half of address6 never stored or read, C9 and W9; FailsOnAnAddressNoInterfaceHolds' 2001:db8::, an address judged set by its last eight octets alone, C5; forks.c judging the stop's IPv6 listener, L9; and R4 once the run's R2 and R3 had shown two clears of server.listening redundant beside httpasm_server_listening's started test - they went), 4 equivalent, documented in the source (arm_listener's two tests, L4 and L12; the stop's poll removal since the shutdown ends listening anyway, L11; listener_interest's test, L13).
+          `tests/native/ct.c`: the steering program made from M secret but for its parity - memcheck clean at v1, v2 and
+          v3. The whole suite 5,614 at v1 and v3 on both backends.
    7. **HTTP/3:** QPACK, HTTP/3's frames and rules, the engine, Alt-Svc.
    8. **Server push,** HTTP/2 and HTTP/3.
    9. **The client:** QUIC and HTTP/3 in the C ABI client - concurrent requests, resumption,
@@ -7582,7 +7638,8 @@ Kestrel's MaxRequestBodySize is 30,000,000), and answers with one whole response
 - **P0, measure:** Kestrel's share of a request (Kestrel against TestServer, the same app), and the
   hand-off rivals on a minimal server.
 - **P1, apps with whole bodies:** the three models, the refusals and the route registry; several
-  listeners per server with IPv6 (a server has one IPv4 address and one port today), a protocol set
+  listeners per server with IPv6 (a server has one port and one address per family today: M4 step 6a
+  gave the library IPv6, the server here still takes IPv4 endpoints alone), a protocol set
   per listener, the local address and a connection id, the Server field, HTTPS from certificates and
   files, the configuration reader, and every feature that needs no streaming.
 - **P2, streaming:** request bodies as they arrive and answers in parts, with back-pressure

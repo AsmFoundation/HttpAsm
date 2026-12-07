@@ -6,8 +6,11 @@
 ; One worker per core (the CPUs this process may run on, unless told otherwise). Each worker
 ; binds its own listening socket to the same port with SO_REUSEPORT, so the kernel spreads new
 ; connections across workers: no accept lock, no hand-off, and a connection never changes
-; thread. A worker sleeps until an event arrives or the earliest idle deadline is due; with no
-; connection it waits without a timeout at all. Nothing ticks.
+; thread. Since M4 step 6a a worker has one listener per address family the server listens on -
+; IPv4 on the options' address4, IPv6 (IPV6_V6ONLY) on address6, each family its own SO_REUSEPORT
+; group on the one port (httpasm.h, HTTPASM_SERVER_IPV4's rule decides which). A worker sleeps
+; until an event arrives or the earliest idle deadline is due; with no connection it waits without
+; a timeout at all. Nothing ticks.
 ;
 ; Waiting and I/O, per worker: through epoll by default (epoll_wait, then recv and send per
 ; ready connection), or through the worker's own io_uring when the options ask for it with
@@ -155,6 +158,10 @@ httpasm_server_create:
     cmp     ecx, 200
     jae     .fail
 .refusal_checked:
+    ; (M4 step 6a) Flags this library knows, only: one it does not would be silently ignored - a
+    ; caller built against a later header asking for something this server never does.
+    test    word [r12 + httpasm_server_options.flags], ~HTTPASM_SERVER_FLAGS & 0xFFFF
+    jnz     .fail
     ; HTTPS: a configuration httpasm_tls13_server_config_init filled (it sizes a connection's
     ; memory; each connection's httpasm_tls13_server_init checks the rest against it again)
     mov     rcx, [r12 + httpasm_server_options.tls]
@@ -188,12 +195,39 @@ httpasm_server_create:
     test    eax, eax
     cmovz   eax, ecx
     mov     [rbx + server.min_rate], eax
-    mov     eax, [r12 + httpasm_server_options.bind_address]
-    mov     [rbx + server.bind_address], eax
+    mov     eax, [r12 + httpasm_server_options.address4]
+    mov     [rbx + server.address4], eax
+    mov     rcx, [r12 + httpasm_server_options.address6]
+    mov     rdx, [r12 + httpasm_server_options.address6 + 8]
+    mov     [rbx + server.address6], rcx
+    mov     [rbx + server.address6 + 8], rdx
+    or      rdx, rcx                        ; kept: 0 when address6 is ::, for the families below
+    mov     eax, [r12 + httpasm_server_options.scope_id]
+    mov     [rbx + server.scope_id], eax
     movzx   eax, word [r12 + httpasm_server_options.port]
     mov     [rbx + server.port], eax
     movzx   eax, word [r12 + httpasm_server_options.flags]
     mov     [rbx + server.flags], eax
+    ; (M4 step 6a) The families that listen (httpasm.h, HTTPASM_SERVER_IPV4's rule): the flags when
+    ; any is set; else each family whose address is set - so a server told an IPv4 loopback never
+    ; listens on every IPv6 interface; else both on their unspecified addresses, IPv6 optional
+    ; (optional6: worker_open leaves it out where the kernel has no IPv6 at all).
+    and     eax, HTTPASM_SERVER_IPV4 | HTTPASM_SERVER_IPV6
+    jnz     .families_set
+    cmp     dword [rbx + server.address4], 0
+    je      .no_address4
+    or      eax, HTTPASM_SERVER_IPV4
+.no_address4:
+    test    rdx, rdx                        ; address6's two halves ORed above: all zero?
+    jz      .no_address6
+    or      eax, HTTPASM_SERVER_IPV6
+.no_address6:
+    test    eax, eax
+    jnz     .families_set
+    mov     eax, HTTPASM_SERVER_IPV4 | HTTPASM_SERVER_IPV6
+    mov     dword [rbx + server.optional6], 1
+.families_set:
+    mov     [rbx + server.families], eax
     mov     rax, [r12 + httpasm_server_options.limits]
     mov     [rbx + server.limits], rax
     mov     rax, [r12 + httpasm_server_options.limits + 8]
@@ -231,6 +265,7 @@ httpasm_server_create:
     mov     [rax + worker.server], rbx
     mov     dword [rax + worker.epfd], -1
     mov     dword [rax + worker.listen_fd], -1
+    mov     dword [rax + worker.listen6_fd], -1
     mov     dword [rax + worker.wake_fd], -1
     ; A second no realtime clock reads, so the worker's first refresh_clock formats the Date
     ; whatever the clock says. calloc's 0 here matched a clock at 1970-01-01T00:00:00Z (a
@@ -333,23 +368,29 @@ httpasm_server_create:
 
 ; -----------------------------------------------------------------------------
 ; worker_open: a worker's epoll instance or, when the options ask for it (HTTPASM_SERVER_URING)
-; and the kernel gives one, its io_uring ring (uring.asm); and its listening socket, bound and
-; listening. Under epoll the listener and the worker's eventfd (made by httpasm_server_create)
-; join the epoll instance here; under io_uring worker_main arms a poll for each instead.
+; and the kernel gives one, its io_uring ring (uring.asm); and its listening sockets - (M4 step
+; 6a) one per family in server.listening, which httpasm_server_start set from server.families -,
+; bound and listening (open_listener). Under epoll the listeners and the worker's eventfd (made by
+; httpasm_server_create) join the epoll instance here; under io_uring worker_main arms a poll for
+; each instead.
 ;   In: rdi = worker. Out: eax = 0, or -errno (what is already open stays for close_worker).
-;   The first worker of a server with port 0 learns the port the kernel chose, and the others
-;   bind that one. The worker's run state starts over (a server may be started again).
+;   The first worker of a server with port 0 learns the port the kernel chose from its first
+;   listener, and every later listener binds that one. IPv6 left to the server's choice (the
+;   default rule: server.optional6) on a kernel without IPv6: the first worker's socket(AF_INET6)
+;   answers EAFNOSUPPORT, and IPv6 leaves server.listening for this start, so the other workers
+;   open IPv4 alone. The worker's run state starts over (a server may be started again).
 ; -----------------------------------------------------------------------------
 align 16
 worker_open:
     push    rbx
     push    r12
-    sub     rsp, 24                         ; sockaddr_in (16) + an int option value
+    sub     rsp, 24                         ; (two pushes and 24: rsp aligned for the calls)
     mov     rbx, rdi
     mov     r12, [rbx + worker.server]
     mov     dword [rbx + worker.stopping], 0
     mov     qword [rbx + worker.stop_deadline], 0
     mov     qword [rbx + worker.accept_resume], 0   ; a new listener is watched from the start
+    mov     dword [rbx + worker.listen_armed], 0    ; (6a) a new ring holds no poll yet
     ; Ring delivery: a ring a stop closed opens again (its taker of this run waits instead of
     ; hearing -ECANCELED). What the last run's taker left in it stays, to be taken.
     mov     rax, [rbx + worker.ring]
@@ -377,91 +418,50 @@ worker_open:
     js      .out
     mov     [rbx + worker.epfd], eax
 .socket:
-    mov     edi, AF_INET
-    mov     esi, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC
-    xor     edx, edx
-    mov     eax, SYS_socket
-    syscall
+    ; The listeners, IPv4's first (its port, when the kernel chooses, is every later listener's),
+    ; each joining the wait under its tag (watch_fd: epoll now, io_uring when worker_main starts).
+    test    dword [r12 + server.listening], HTTPASM_SERVER_IPV4
+    jz      .ipv6
+    mov     rdi, rbx
+    mov     esi, AF_INET
+    call    open_listener
     test    eax, eax
-    js      .out
+    js      .out                            ; nothing left open: open_listener closed its socket
     mov     [rbx + worker.listen_fd], eax
-    mov     dword [rsp + 16], 1
-    mov     edi, eax
-    mov     esi, SOL_SOCKET
-    mov     edx, SO_REUSEADDR
-    lea     r10, [rsp + 16]
-    mov     r8d, 4
-    mov     eax, SYS_setsockopt
-    syscall
+    mov     edx, eax
+    mov     ecx, HA_TAG_LISTENER
+    call    watch_fd
     test    eax, eax
     js      .out
-    mov     edi, [rbx + worker.listen_fd]
-    mov     esi, SOL_SOCKET
-    mov     edx, SO_REUSEPORT
-    lea     r10, [rsp + 16]
-    mov     r8d, 4
-    mov     eax, SYS_setsockopt
-    syscall
+.ipv6:
+    test    dword [r12 + server.listening], HTTPASM_SERVER_IPV6
+    jz      .wake
+    mov     rdi, rbx
+    mov     esi, AF_INET6
+    call    open_listener
     test    eax, eax
-    js      .out
-    ; sockaddr_in: family, port (network order), address (already network order), zero.
-    mov     word [rsp], AF_INET
-    mov     eax, [r12 + server.port]
-    xchg    al, ah
-    mov     [rsp + 2], ax
-    mov     eax, [r12 + server.bind_address]
-    mov     [rsp + 4], eax
-    mov     qword [rsp + 8], 0
-    mov     edi, [rbx + worker.listen_fd]
-    mov     rsi, rsp
-    mov     edx, 16
-    mov     eax, SYS_bind
-    syscall
-    test    eax, eax
-    js      .out
-    mov     edi, [rbx + worker.listen_fd]
-    mov     esi, HA_LISTEN_BACKLOG
-    mov     eax, SYS_listen
-    syscall
-    test    eax, eax
-    js      .out
-    cmp     dword [r12 + server.port], 0
-    jne     .port_known
-    mov     dword [rsp + 16], 16            ; socklen_t
-    mov     edi, [rbx + worker.listen_fd]
-    mov     rsi, rsp
-    lea     rdx, [rsp + 16]
-    mov     eax, SYS_getsockname
-    syscall
-    test    eax, eax
-    js      .out
-    movzx   eax, word [rsp + 2]
-    xchg    al, ah
-    mov     [r12 + server.port], eax
-.port_known:
-    ; The listener and the eventfd join epoll under their tags (io_uring: their polls are
-    ; armed when the worker's loop starts, under the same tags).
-    xor     eax, eax
-    cmp     dword [rbx + worker.uring], 0
+    jns     .ipv6_open
+    ; A kernel without IPv6 (built without it, or booted with ipv6.disable=1) refuses the socket
+    ; itself. Where the server was left to choose (neither flag nor address: server.optional6) it
+    ; serves IPv4 alone, and says so (httpasm_server_listening); where IPv6 was asked for, the
+    ; start fails - the caller named a family the machine cannot serve.
+    cmp     eax, -EAFNOSUPPORT
     jne     .out
-    mov     dword [rsp], EPOLLIN
-    mov     qword [rsp + 4], HA_TAG_LISTENER
-    mov     edi, [rbx + worker.epfd]
-    mov     esi, EPOLL_CTL_ADD
-    mov     edx, [rbx + worker.listen_fd]
-    mov     r10, rsp
-    mov     eax, SYS_epoll_ctl
-    syscall
+    cmp     dword [r12 + server.optional6], 0
+    je      .out
+    and     dword [r12 + server.listening], ~HTTPASM_SERVER_IPV6
+    jmp     .wake
+.ipv6_open:
+    mov     [rbx + worker.listen6_fd], eax
+    mov     edx, eax
+    mov     ecx, HA_TAG_LISTENER6
+    call    watch_fd
     test    eax, eax
     js      .out
-    mov     dword [rsp], EPOLLIN
-    mov     qword [rsp + 4], HA_TAG_WAKE
-    mov     edi, [rbx + worker.epfd]
-    mov     esi, EPOLL_CTL_ADD
+.wake:
     mov     edx, [rbx + worker.wake_fd]
-    mov     r10, rsp
-    mov     eax, SYS_epoll_ctl
-    syscall
+    mov     ecx, HA_TAG_WAKE
+    call    watch_fd
 .out:
     add     rsp, 24
     pop     r12
@@ -469,8 +469,168 @@ worker_open:
     ret
 
 ; -----------------------------------------------------------------------------
-; close_worker: closes the descriptors a worker opened to run (its listener, and its epoll
-; instance or its ring). The eventfd stays: it is the server's, until free_server.
+; watch_fd: under epoll, a descriptor that is no connection's - a listener, the eventfd - joins the
+; worker's epoll instance for EPOLLIN, its tag as the event's data; under io_uring nothing happens
+; here: worker_main arms a poll under the same tag when its loop starts.
+;   In: rbx = worker, edx = the descriptor, ecx = its tag (HA_TAG_*, below 16). Out: eax = 0, or
+;   -errno (ENOMEM, ENOSPC: the user's max_user_watches). Clobbers rax, rcx, rdx, rsi, rdi, r10,
+;   r11.
+; -----------------------------------------------------------------------------
+align 16
+watch_fd:
+    xor     eax, eax
+    cmp     dword [rbx + worker.uring], 0
+    jne     .out
+    sub     rsp, 24                         ; an epoll_event (packed: 12 octets)
+    mov     dword [rsp], EPOLLIN
+    mov     [rsp + 4], rcx                  ; the tag (ecx's write cleared the upper half)
+    mov     edi, [rbx + worker.epfd]
+    mov     esi, EPOLL_CTL_ADD
+    mov     r10, rsp
+    mov     eax, SYS_epoll_ctl
+    syscall
+    add     rsp, 24
+.out:
+    ret
+
+; -----------------------------------------------------------------------------
+; open_listener: one of a worker's listening sockets - (M4 step 6a) AF_INET on the server's
+; address4, or AF_INET6 on its address6 and scope_id with IPV6_V6ONLY (IPv4 never reaches it as a
+; mapped address: IPv4 has its own socket in its own SO_REUSEPORT group, and a dual-stack socket
+; would take IPv4's connections outside that group) - with SO_REUSEADDR and SO_REUSEPORT, bound to
+; the server's port and listening. While that port is 0 (a start's first listener, the options
+; asking for any free port), the port the kernel chose becomes the server's: every later listener
+; binds it, IPv6's included (TCP's ports are one space for both families, so the kernel's choice for
+; one is free for the other).
+;   In: rdi = worker, esi = the family. Out: eax = the descriptor, or -errno - EAFNOSUPPORT from the
+;   socket itself for IPv6 on a kernel without it (worker_open's choice), EADDRINUSE, EADDRNOTAVAIL
+;   from the bind; the socket is closed then, shut first in case it listened already
+;   (close_worker's reason: a fork's copy). Clobbers the caller-saved registers; keeps rbx, rbp,
+;   r12-r15.
+; -----------------------------------------------------------------------------
+LS_ADDRESS  equ 0       ; sockaddr_in (16) or sockaddr_in6 (28)
+LS_VALUE    equ 32      ; an int option value, then getsockname's socklen_t
+LS_FD       equ 36      ; the socket
+LS_ERROR    equ 40      ; -errno, kept across the cleanup
+LS_FAMILY   equ 44
+LS_FRAME    equ 56      ; two pushes and 56: rsp aligned
+
+align 16
+open_listener:
+    push    rbx
+    push    r12
+    sub     rsp, LS_FRAME
+    mov     rbx, rdi
+    mov     r12, [rbx + worker.server]
+    mov     [rsp + LS_FAMILY], esi
+    mov     edi, esi
+    mov     esi, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC
+    xor     edx, edx
+    mov     eax, SYS_socket
+    syscall
+    test    eax, eax
+    js      .out                            ; no socket: nothing to close
+    mov     [rsp + LS_FD], eax
+    mov     dword [rsp + LS_VALUE], 1       ; on, for the three options below
+    mov     edi, eax
+    mov     esi, SOL_SOCKET
+    mov     edx, SO_REUSEADDR
+    lea     r10, [rsp + LS_VALUE]
+    mov     r8d, 4
+    mov     eax, SYS_setsockopt
+    syscall
+    test    eax, eax
+    js      .failed
+    mov     edi, [rsp + LS_FD]
+    mov     esi, SOL_SOCKET
+    mov     edx, SO_REUSEPORT
+    lea     r10, [rsp + LS_VALUE]
+    mov     r8d, 4
+    mov     eax, SYS_setsockopt
+    syscall
+    test    eax, eax
+    js      .failed
+    ; The address: either family's starts with the family and the port in network order.
+    mov     eax, [r12 + server.port]
+    xchg    al, ah
+    cmp     dword [rsp + LS_FAMILY], AF_INET6
+    je      .ipv6
+    mov     word [rsp + LS_ADDRESS], AF_INET
+    mov     [rsp + LS_ADDRESS + 2], ax
+    mov     eax, [r12 + server.address4]    ; already network order
+    mov     [rsp + LS_ADDRESS + 4], eax
+    mov     qword [rsp + LS_ADDRESS + 8], 0
+    mov     edx, 16
+    jmp     .bind
+.ipv6:
+    mov     word [rsp + LS_ADDRESS], AF_INET6
+    mov     [rsp + LS_ADDRESS + 2], ax
+    mov     dword [rsp + LS_ADDRESS + 4], 0 ; the flow information: none
+    mov     rax, [r12 + server.address6]
+    mov     [rsp + LS_ADDRESS + 8], rax
+    mov     rax, [r12 + server.address6 + 8]
+    mov     [rsp + LS_ADDRESS + 16], rax
+    mov     eax, [r12 + server.scope_id]
+    mov     [rsp + LS_ADDRESS + 24], eax
+    mov     edi, [rsp + LS_FD]
+    mov     esi, IPPROTO_IPV6
+    mov     edx, IPV6_V6ONLY
+    lea     r10, [rsp + LS_VALUE]           ; (still 1)
+    mov     r8d, 4
+    mov     eax, SYS_setsockopt
+    syscall
+    test    eax, eax
+    js      .failed
+    mov     edx, SOCKADDR_IN6_SIZE
+.bind:
+    mov     edi, [rsp + LS_FD]
+    lea     rsi, [rsp + LS_ADDRESS]
+    mov     eax, SYS_bind
+    syscall
+    test    eax, eax
+    js      .failed
+    mov     edi, [rsp + LS_FD]
+    mov     esi, HA_LISTEN_BACKLOG
+    mov     eax, SYS_listen
+    syscall
+    test    eax, eax
+    js      .failed
+    cmp     dword [r12 + server.port], 0
+    jne     .opened
+    mov     dword [rsp + LS_VALUE], SOCKADDR_IN6_SIZE   ; room for either family's address
+    mov     edi, [rsp + LS_FD]
+    lea     rsi, [rsp + LS_ADDRESS]
+    lea     rdx, [rsp + LS_VALUE]
+    mov     eax, SYS_getsockname
+    syscall
+    test    eax, eax
+    js      .failed
+    movzx   eax, word [rsp + LS_ADDRESS + 2]    ; the port: at 2 in either family's address
+    xchg    al, ah
+    mov     [r12 + server.port], eax
+.opened:
+    mov     eax, [rsp + LS_FD]
+.out:
+    add     rsp, LS_FRAME
+    pop     r12
+    pop     rbx
+    ret
+.failed:
+    mov     [rsp + LS_ERROR], eax
+    mov     edi, [rsp + LS_FD]              ; (a socket not listening yet answers ENOTCONN: nothing)
+    mov     esi, SHUT_RD
+    mov     eax, SYS_shutdown
+    syscall
+    mov     edi, [rsp + LS_FD]
+    mov     eax, SYS_close
+    syscall
+    mov     eax, [rsp + LS_ERROR]
+    jmp     .out
+
+; -----------------------------------------------------------------------------
+; close_worker: closes the descriptors a worker opened to run (its listeners - (M4 step 6a) one per
+; family -, and its epoll instance or its ring). The eventfd stays: it is the server's, until
+; free_server.
 ;   In: rdi = worker. Clobbers rax, rcx, rdx, rsi, rdi, r11.
 ; -----------------------------------------------------------------------------
 align 16
@@ -492,14 +652,19 @@ close_worker:
     ; port's connections, nobody accepting them - so it stops listening first, as begin_stop's
     ; does. Its registration needs no removal: the epoll instance or the ring goes with the
     ; worker, and no worker waits on it. (A socket not listening yet answers ENOTCONN: nothing.)
-    mov     edi, [rbx + worker.listen_fd]
+%macro SHUT_LISTENER 1
+    mov     edi, [rbx + %1]
     test    edi, edi
-    js      .no_listener
+    js      %%none
     mov     esi, SHUT_RD
     mov     eax, SYS_shutdown
     syscall
-.no_listener:
+%%none:
+%endmacro
+    SHUT_LISTENER worker.listen_fd
+    SHUT_LISTENER worker.listen6_fd
     CLOSE_FD worker.listen_fd
+    CLOSE_FD worker.listen6_fd
     CLOSE_FD worker.epfd
     pop     rbx
     ret
@@ -628,6 +793,10 @@ httpasm_server_start:
     cmp     dword [rbx + server.started], 0
     jne     .out
     mov     dword [rbx + server.stop], 0
+    ; (M4 step 6a) This start's families: create's resolution, less IPv6 when the first worker
+    ; finds no IPv6 in the kernel and the server was left to choose (worker_open).
+    mov     eax, [rbx + server.families]
+    mov     [rbx + server.listening], eax
     mov     r12, [rbx + server.workers]
     mov     r13d, [rbx + server.worker_count]
     xor     r14d, r14d
@@ -1064,6 +1233,27 @@ httpasm_server_io:
 .end:
 
 ; -----------------------------------------------------------------------------
+; uint32_t httpasm_server_listening(const httpasm_server *server)
+;   (M4 step 6a) The address families the running server listens on: HTTPASM_SERVER_IPV4 and
+;   HTTPASM_SERVER_IPV6 bits - create's resolution of the options (httpasm.h, HTTPASM_SERVER_IPV4's
+;   rule), less IPv6 where the server was left to choose and the kernel has none. 0 when not
+;   running: server.listening keeps the last start's families after a stop or a failed start (a
+;   start writes it before its workers open, worker_open may take IPv6 out of it), so only a
+;   started server's is reported - which also hides a start in progress from a racing call.
+;   In: rdi = server. Out: eax. A leaf.
+; -----------------------------------------------------------------------------
+global httpasm_server_listening:function (httpasm_server_listening.end - httpasm_server_listening)
+align 16
+httpasm_server_listening:
+    xor     eax, eax
+    cmp     dword [rdi + server.started], 0
+    je      .out                            ; stopped, failed or still starting: nothing listens yet
+    mov     eax, [rdi + server.listening]
+.out:
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
 ; void httpasm_server_stop(httpasm_server *server)
 ;   Stops accepting, lets in-flight exchanges finish for up to HA_STOP_GRACE_MS, closes every
 ;   connection, and returns when every worker thread has exited. A deferred exchange still
@@ -1179,22 +1369,49 @@ httpasm_server_destroy:
 ; same (it rests 500 ms).
 ;   epoll: the listener's interest becomes 0 (EPOLL_CTL_MOD; a listening socket reports no
 ;   error or hang-up). io_uring: its poll is simply not armed again (worker_main's listener
-;   completion checks worker.accept_resume).
+;   completion checks worker.accept_resume). (M4 step 6a) Every listener of the worker rests
+;   together: the descriptors and the memory that ran out are the process's, whichever family's
+;   connection found them gone.
 ;   In: rbx = worker (its now_ms current). Clobbers rax, rcx, rdx, rsi, rdi, r8-r11.
 ; -----------------------------------------------------------------------------
 align 16
 pause_accept:
+    sub     rsp, 8                          ; aligned for the calls below
     mov     rax, [rbx + worker.now_ms]
     add     rax, HA_ACCEPT_PAUSE_MS
     mov     [rbx + worker.accept_resume], rax
     cmp     dword [rbx + worker.uring], 0
     jne     .out
-    sub     rsp, 24                         ; an epoll_event (no call is made: alignment moot)
-    mov     dword [rsp], 0
-    mov     qword [rsp + 4], HA_TAG_LISTENER
+    mov     edx, [rbx + worker.listen_fd]
+    mov     ecx, HA_TAG_LISTENER
+    xor     esi, esi                        ; no events: resting
+    call    listener_interest
+    mov     edx, [rbx + worker.listen6_fd]
+    mov     ecx, HA_TAG_LISTENER6
+    xor     esi, esi
+    call    listener_interest
+.out:
+    add     rsp, 8
+    ret
+
+; -----------------------------------------------------------------------------
+; listener_interest: under epoll, a listener's interest becomes the events given - EPOLLIN when
+; watched, 0 while it rests (pause_accept) - under its tag.
+;   In: rbx = worker, edx = the listener (below 0: none, nothing done), ecx = its tag (HA_TAG_*),
+;   esi = the events. Clobbers rax, rcx, rdx, rsi, rdi, r10, r11.
+; -----------------------------------------------------------------------------
+align 16
+listener_interest:
+    ; (A family that does not listen asks nothing of the kernel. Without the test the call would
+    ; fail with EBADF, unread: the same outcome - mutation testing's L13, equivalent - one system
+    ; call dearer.)
+    test    edx, edx
+    js      .out
+    sub     rsp, 24                         ; an epoll_event (packed: 12 octets)
+    mov     [rsp], esi
+    mov     [rsp + 4], rcx                  ; the tag (ecx's write cleared the upper half)
     mov     edi, [rbx + worker.epfd]
     mov     esi, EPOLL_CTL_MOD
-    mov     edx, [rbx + worker.listen_fd]
     mov     r10, rsp
     mov     eax, SYS_epoll_ctl
     syscall
@@ -1203,51 +1420,84 @@ pause_accept:
     ret
 
 ; -----------------------------------------------------------------------------
-; resume_accept: a resting listener (pause_accept) is watched again: epoll's interest is EPOLLIN
+; resume_accept: resting listeners (pause_accept) are watched again: epoll's interest is EPOLLIN
 ; again, or io_uring's poll is armed. The backlog that waited is reported at once (a level
-; check), and accept_all takes it; if descriptors are still short, it rests again. A listener
+; check), and accept_all takes it; if descriptors are still short, they rest again. A listener
 ; closed meanwhile (a stop) is not watched: only the pause ends.
 ;   In: rbx = worker. Clobbers every caller-saved register. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 align 16
 resume_accept:
-    sub     rsp, 24                         ; an epoll_event; rsp aligned for the call below
+    sub     rsp, 8                          ; rsp aligned for the calls below
     mov     qword [rbx + worker.accept_resume], 0
-    cmp     dword [rbx + worker.listen_fd], 0
-    jl      .out
     cmp     dword [rbx + worker.uring], 0
     jne     .ring
-    mov     dword [rsp], EPOLLIN
-    mov     qword [rsp + 4], HA_TAG_LISTENER
-    mov     edi, [rbx + worker.epfd]
-    mov     esi, EPOLL_CTL_MOD
     mov     edx, [rbx + worker.listen_fd]
-    mov     r10, rsp
-    mov     eax, SYS_epoll_ctl
-    syscall
+    mov     ecx, HA_TAG_LISTENER
+    mov     esi, EPOLLIN
+    call    listener_interest
+    mov     edx, [rbx + worker.listen6_fd]
+    mov     ecx, HA_TAG_LISTENER6
+    mov     esi, EPOLLIN
+    call    listener_interest
     jmp     .out
 .ring:
-    mov     rdi, rbx
     mov     esi, [rbx + worker.listen_fd]
     mov     edx, HA_TAG_LISTENER
-    call    ha_uring_poll
+    call    arm_listener
+    mov     esi, [rbx + worker.listen6_fd]
+    mov     edx, HA_TAG_LISTENER6
+    call    arm_listener
 .out:
-    add     rsp, 24
+    add     rsp, 8
     ret
 
 ; -----------------------------------------------------------------------------
-; accept_all: accepts every pending connection (a new connection per accept4 until EAGAIN).
-; When accept4 runs out of descriptors or memory, the listener rests (pause_accept).
-;   In: rbx = worker, r12 = server. Keeps rbx, rbp, r12-r15 (r13, r14 saved here). Clobbers
-;   the caller-saved registers.
+; arm_listener: under io_uring, a listener's poll is armed (ha_uring_poll, under its tag) unless it
+; is armed already or the listener is closed. (M4 step 6a) With two listeners a pause can begin on
+; one while the other's poll stays armed (a poll is consumed only by its own completion); its end
+; arms both, and a second poll on the armed one would stay for good - every completion of it
+; arming one more. worker.listen_armed's bit for the tag says which are armed: set here, cleared
+; by the poll's completion (worker_main's .uring_listener). Both tests are for cost, not outcome
+; (mutation testing's L4 and L12, equivalent): a second poll on a listener only doubles its
+; completions, each finding the backlog the first one's accepts emptied; a poll armed on a closed
+; listener's -1 completes at once with EBADF, which .uring_listener drops - but each would be
+; work the worker does for nothing, the second on every turn of a single-family server's pause.
+;   In: rbx = worker, esi = the listener (below 0: closed, nothing done), edx = its tag
+;   (HA_TAG_LISTENER or _LISTENER6). Clobbers every caller-saved register.
 ; -----------------------------------------------------------------------------
+align 16
+arm_listener:
+    test    esi, esi
+    js      .out
+    bt      dword [rbx + worker.listen_armed], edx
+    jc      .out                            ; armed: its completion has not come yet
+    bts     dword [rbx + worker.listen_armed], edx
+    sub     rsp, 8                          ; aligned for the call
+    mov     rdi, rbx
+    call    ha_uring_poll
+    add     rsp, 8
+.out:
+    ret
+
+; -----------------------------------------------------------------------------
+; accept_all: accepts every pending connection of one listener (a new connection per accept4 until
+; EAGAIN). When accept4 runs out of descriptors or memory, the worker's listeners rest
+; (pause_accept).
+;   In: rbx = worker, r12 = server, edi = the listener ((M4 step 6a) either family's: a connection
+;   is the same whatever its family). Keeps rbx, rbp, r12-r15 (r13, r14 saved here). Clobbers the
+;   caller-saved registers.
+; -----------------------------------------------------------------------------
+AA_LISTENER equ 20      ; accept_all's frame: the listener (an epoll_event at 0, an option value at 16)
+
 align 16
 accept_all:
     push    r13
     push    r14
-    sub     rsp, 24                         ; an epoll_event / an option value; rsp aligned
+    sub     rsp, 24                         ; an epoll_event / an option value / the listener; aligned
+    mov     [rsp + AA_LISTENER], edi
 .next:
-    mov     edi, [rbx + worker.listen_fd]
+    mov     edi, [rsp + AA_LISTENER]
     xor     esi, esi
     xor     edx, edx
     mov     r10d, SOCK_NONBLOCK | SOCK_CLOEXEC
@@ -1603,38 +1853,53 @@ refresh_clock:
     ret
 
 ; -----------------------------------------------------------------------------
-; begin_stop: closes the listener and every connection between requests; the rest finish.
+; begin_stop: closes the listeners and every connection between requests; the rest finish.
 ;   In: rbx = worker. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 align 16
 begin_stop:
-    sub     rsp, 8                          ; aligned for the call below
+    sub     rsp, 8                          ; aligned for the calls below
     mov     dword [rbx + worker.stopping], 1
     mov     rax, [rbx + worker.now_ms]
     add     rax, HA_STOP_GRACE_MS
     mov     [rbx + worker.stop_deadline], rax
     cmp     dword [rbx + worker.uring], 0
     je      .epoll
-    ; io_uring: the listener's poll holds its file, so the socket would outlive its descriptor
-    ; (and keep taking connections into its queue through SO_REUSEPORT). The poll goes first,
-    ; submitted at once; its removal completes inside that call.
+    ; io_uring: a listener's poll holds its file, so the socket would outlive its descriptor
+    ; (and keep taking connections into its queue through SO_REUSEPORT). The polls go first,
+    ; submitted at once; their removals complete inside that call. (M4 step 6a: one per family
+    ; that listens; a removal of a tag never armed - a family not listening, a listener resting in
+    ; pause_accept - completes with ENOENT, which nothing reads. Since the shutdown below ends a
+    ; listener's listening whoever holds its file, a removal no longer decides an outcome -
+    ; mutation testing's L11, equivalent: left armed, the shut listener's poll completes with
+    ; POLLHUP and .uring_listener's accept on the closed descriptor fails with EBADF, unread. Kept,
+    ; so the ring holds nothing of a listener once it is closed.)
     mov     rdi, rbx
     mov     esi, HA_TAG_LISTENER
+    call    ha_uring_unpoll
+    mov     rdi, rbx
+    mov     esi, HA_TAG_LISTENER6
     call    ha_uring_unpoll
     mov     rdi, rbx
     call    ha_uring_submit
     jmp     .close_listener
 .epoll:
-    ; epoll: the listener leaves the interest list by hand before its close, as each connection
-    ; does (ha_conn_close says why): a fork's copy of the listener would keep it registered and
+    ; epoll: the listeners leave the interest list by hand before their close, as each connection
+    ; does (ha_conn_close says why): a fork's copy of a listener would keep it registered and
     ; listening, and every connection the kernel queued on that copy would make it readable
     ; again at once - the worker spinning through the stop's grace, accept4 on a closed
     ; descriptor each time (tests/native/forks.c). (A paused listener is registered too: its
-    ; interest is 0, pause_accept.)
+    ; interest is 0, pause_accept. A family not listening has -1: EBADF, nothing.)
     mov     edi, [rbx + worker.epfd]
     mov     esi, EPOLL_CTL_DEL
     mov     edx, [rbx + worker.listen_fd]
     xor     r10d, r10d                      ; no event (DEL takes NULL since Linux 2.6.9)
+    mov     eax, SYS_epoll_ctl
+    syscall
+    mov     edi, [rbx + worker.epfd]
+    mov     esi, EPOLL_CTL_DEL
+    mov     edx, [rbx + worker.listen6_fd]
+    xor     r10d, r10d
     mov     eax, SYS_epoll_ctl
     syscall
 .close_listener:
@@ -1650,14 +1915,22 @@ begin_stop:
     ; interest went first (epoll's DEL, io_uring's poll removal above): the shut socket reports
     ; EPOLLHUP, which a registration still in place would return at every wait.
     ; (tests/native/forks.c, scenarios 2 and 3.) The answer is not looked at: the close follows.
-    mov     edi, [rbx + worker.listen_fd]
+    ; (M4 step 6a: each family's listener; one not listening is -1 and skipped.)
+%macro STOP_LISTENER 1
+    mov     edi, [rbx + %1]
+    test    edi, edi
+    js      %%gone
     mov     esi, SHUT_RD
     mov     eax, SYS_shutdown
     syscall
-    mov     edi, [rbx + worker.listen_fd]
+    mov     edi, [rbx + %1]
     mov     eax, SYS_close
     syscall
-    mov     dword [rbx + worker.listen_fd], -1
+    mov     dword [rbx + %1], -1
+%%gone:
+%endmacro
+    STOP_LISTENER worker.listen_fd
+    STOP_LISTENER worker.listen6_fd
     call    close_idle
     add     rsp, 8
     ret
@@ -1734,12 +2007,15 @@ worker_main:
     call    refresh_clock
     cmp     dword [rbx + worker.uring], 0
     je      .wait
-    ; io_uring: the listener's and the eventfd's polls, armed once here and again after each
-    ; completion (one-shot, as every poll of the ring; level-checked when armed).
-    mov     rdi, rbx
+    ; io_uring: the listeners' and the eventfd's polls, armed once here and again after each
+    ; completion (one-shot, as every poll of the ring; level-checked when armed). (M4 step 6a:
+    ; each family's listener that is open - arm_listener skips one that is not.)
     mov     esi, [rbx + worker.listen_fd]
     mov     edx, HA_TAG_LISTENER
-    call    ha_uring_poll
+    call    arm_listener
+    mov     esi, [rbx + worker.listen6_fd]
+    mov     edx, HA_TAG_LISTENER6
+    call    arm_listener
     mov     rdi, rbx
     mov     esi, [rbx + worker.wake_fd]
     mov     edx, HA_TAG_WAKE
@@ -1829,6 +2105,8 @@ worker_main:
     inc     r15d
     cmp     rdi, HA_TAG_LISTENER
     je      .listener
+    cmp     rdi, HA_TAG_LISTENER6
+    je      .listener6
     cmp     rdi, HA_TAG_WAKE
     je      .wake
     ; A connection closed earlier in this batch (its memory waits for the reap): skip it.
@@ -1855,6 +2133,11 @@ worker_main:
     call    ha_conn_close
     jmp     .event
 .listener:
+    mov     edi, [rbx + worker.listen_fd]
+    call    accept_all
+    jmp     .event
+.listener6:
+    mov     edi, [rbx + worker.listen6_fd]
     call    accept_all
     jmp     .event
 .wake:
@@ -1899,22 +2182,35 @@ worker_main:
 .own:
     cmp     rax, HA_TAG_LISTENER
     je      .uring_listener
+    cmp     rax, HA_TAG_LISTENER6
+    je      .uring_listener
     cmp     rax, HA_TAG_WAKE
     jne     .completion                     ; UD_IGNORE: a poll update's or removal's
     mov     dword [rbx + worker.wake_due], 1
     jmp     .completion
 .uring_listener:
+    ; (M4 step 6a) Either family's listener, by its tag (eax): its descriptor's slot, then the
+    ; same steps for both. The tag stays in r13 (free in the loop: .expire sets it again). The
+    ; poll is consumed, whatever its result: no longer armed (arm_listener).
+    btr     dword [rbx + worker.listen_armed], eax
     test    edx, edx
     js      .completion                     ; removed by the stop (or failed): not armed again
+    mov     r13d, eax
+    mov     edi, [rbx + worker.listen_fd]
+    cmp     eax, HA_TAG_LISTENER
+    je      .uring_accept
+    mov     edi, [rbx + worker.listen6_fd]
+.uring_accept:
     call    accept_all
-    cmp     dword [rbx + worker.listen_fd], 0
-    jl      .completion                     ; closed meanwhile: nothing to arm
     cmp     qword [rbx + worker.accept_resume], 0
     jne     .completion                     ; resting (pause_accept): resume_accept arms it
-    mov     rdi, rbx
     mov     esi, [rbx + worker.listen_fd]
-    mov     edx, HA_TAG_LISTENER
-    call    ha_uring_poll
+    cmp     r13d, HA_TAG_LISTENER
+    je      .uring_rearm
+    mov     esi, [rbx + worker.listen6_fd]
+.uring_rearm:
+    mov     edx, r13d                       ; the tag (arm_listener skips a listener closed meanwhile)
+    call    arm_listener
     jmp     .completion
 .completions_done:
     cmp     dword [rbx + worker.wake_due], 0

@@ -3116,6 +3116,13 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_server_io")]
     internal static partial uint ServerIoUsed(nint server);
 
+    /// <summary>uint32_t httpasm_server_listening(server) (M4 step 6a).</summary>
+    /// <param name="server">The server.</param>
+    /// <returns>The families its listeners serve: <see cref="ServerIo.Ipv4"/> and <see cref="ServerIo.Ipv6"/>
+    /// bits; 0 when it is not running.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_server_listening")]
+    internal static partial uint ServerListening(nint server);
+
     /// <summary>void httpasm_server_stop(server).</summary>
     /// <param name="server">The server.</param>
     [LibraryImport(Library, EntryPoint = "httpasm_server_stop")]

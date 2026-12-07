@@ -843,11 +843,24 @@ internal static class ServerIo
     /// RLIMIT_MEMLOCK running out on a kernel that charges rings to it; see httpasm.h).
     /// </summary>
     public const uint Mixed = 3;
+
+    /// <summary>
+    /// (M4 step 6a) HTTPASM_SERVER_IPV4: listen on <see cref="ServerOptions.Address4"/> - also
+    /// <see cref="Native.ServerListening"/>'s bit for IPv4. Neither family flag: each family whose
+    /// address is set; neither address either: both (IPv6 left out where the kernel has none).
+    /// </summary>
+    public const ushort Ipv4 = 0x0002;
+
+    /// <summary>
+    /// (M4 step 6a) HTTPASM_SERVER_IPV6: listen on <see cref="ServerOptions.Address6"/>
+    /// (IPV6_V6ONLY) - also <see cref="Native.ServerListening"/>'s bit for IPv6.
+    /// </summary>
+    public const ushort Ipv6 = 0x0004;
 }
 
-/// <summary>httpasm_server_options (httpasm.h): 80 octets; zero fields take their defaults.</summary>
+/// <summary>httpasm_server_options (httpasm.h): 96 octets; zero fields take their defaults.</summary>
 [StructLayout(LayoutKind.Sequential)]
-internal struct ServerOptions
+internal unsafe struct ServerOptions
 {
     /// <summary>void (*)(void *context, httpasm_exchange *exchange): one of <see cref="Handler"/> and
     /// <see cref="RingSlots"/>, exactly.</summary>
@@ -865,13 +878,15 @@ internal struct ServerOptions
     /// <summary>The idle and request-head timeout.</summary>
     public uint IdleTimeoutMs;
 
-    /// <summary>IPv4, network byte order.</summary>
-    public uint BindAddress;
+    /// <summary>(M4 step 6a) The IPv4 address to listen on, network byte order (0: 0.0.0.0); whether IPv4
+    /// listens is <see cref="ServerIo.Ipv4"/>'s rule.</summary>
+    public uint Address4;
 
-    /// <summary>0 for any free port.</summary>
+    /// <summary>0 for any free port (every family's).</summary>
     public ushort Port;
 
-    /// <summary>HTTPASM_SERVER_* (<see cref="ServerIo.AskUring"/>).</summary>
+    /// <summary>HTTPASM_SERVER_* (<see cref="ServerIo.AskUring"/>, <see cref="ServerIo.Ipv4"/>,
+    /// <see cref="ServerIo.Ipv6"/>).</summary>
     public ushort Flags;
 
     /// <summary>The heads' limits.</summary>
@@ -880,8 +895,9 @@ internal struct ServerOptions
     /// <summary>Octets a second a transfer must keep to outlive the idle timeout (0: 240).</summary>
     public uint MinDataRate;
 
-    /// <summary>Reserved.</summary>
-    public uint Reserved;
+    /// <summary>(M4 step 6a) <see cref="Address6"/>'s interface index, which a link-local address needs;
+    /// 0 otherwise.</summary>
+    public uint ScopeId;
 
     /// <summary>HTTPS (M2 step 5): const httpasm_tls13_server_config * - every connection TLS 1.3
     /// under it (initialized, outliving the server); 0 for cleartext.</summary>
@@ -898,6 +914,10 @@ internal struct ServerOptions
 
     /// <summary>The full ring's answer's Retry-After, in seconds; 0 sends none.</summary>
     public ushort RefusalRetryAfter;
+
+    /// <summary>(M4 step 6a) The IPv6 address to listen on, network byte order (all zero: ::); whether
+    /// IPv6 listens is <see cref="ServerIo.Ipv6"/>'s rule.</summary>
+    public fixed byte Address6[16];
 }
 
 /// <summary>The constants of httpasm.h that the tests use.</summary>

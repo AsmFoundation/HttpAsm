@@ -374,7 +374,7 @@ static int storm_server(uint16_t flags)
     o.handler = echo;
     o.workers = 2;
     o.flags = flags;
-    o.bind_address = htonl(INADDR_LOOPBACK);
+    o.address4 = htonl(INADDR_LOOPBACK);
     o.max_body = 2 << 20;
     o.limits.max_head = 4 << 20;
     int error = 0;

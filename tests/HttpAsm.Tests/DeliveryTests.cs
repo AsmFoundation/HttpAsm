@@ -56,7 +56,7 @@ public sealed unsafe class DeliveryTests
             RingSlots = slots,
             RefusalStatus = (ushort)refusal,
             Workers = 1,
-            BindAddress = DeliveryServer.Loopback,
+            Address4 = DeliveryServer.Loopback,
         };
         int error = 0;
         nint server = Native.ServerCreate(&options, &error);
@@ -338,7 +338,7 @@ internal sealed unsafe class DeliveryServer : IDisposable
     /// <exception cref="InvalidOperationException">The server could not be created or started.</exception>
     private DeliveryServer(ServerOptions options)
     {
-        options.BindAddress = Loopback;
+        options.Address4 = Loopback;
         options.Flags = TestServer.UringRun ? (ushort)ServerIo.AskUring : (ushort)0;
         int error = 0;
         server = Native.ServerCreate(&options, &error);

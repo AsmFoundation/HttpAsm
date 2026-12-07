@@ -751,7 +751,7 @@ int main(int argc, char **argv)
     memset(&o, 0, sizeof o);
     o.handler = handler;
     o.workers = 1;
-    o.bind_address = htonl(INADDR_LOOPBACK);
+    o.address4 = htonl(INADDR_LOOPBACK);
     o.max_body = 1024;          /* the oversized-uploads flood's limit; no other flood sends a body */
     const char *io = getenv("HTTPASM_TEST_IO");
     if (io != NULL && strcmp(io, "uring") == 0)

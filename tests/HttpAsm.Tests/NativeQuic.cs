@@ -359,6 +359,15 @@ internal static unsafe partial class Native
     internal static partial long QuicStatelessReset(byte* token, nuint received, delegate* unmanaged<void*, byte*, nuint, int> random,
         void* context, byte* output, nuint capacity);
 
+    /// <summary>int httpasm_quic_steer_program(multiplier, shift, out) (M4 step 6a): worker steering's classic BPF
+    /// program, HTTPASM_QUIC_STEER_LENGTH Linux struct sock_filter records.</summary>
+    /// <param name="multiplier">M, the steering's secret odd multiplier.</param>
+    /// <param name="shift">S, 1-31.</param>
+    /// <param name="output">Receives the 11 records (88 octets).</param>
+    /// <returns>11, or -1 (nothing written) for an even M, an S outside 1-31 or a NULL out.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_quic_steer_program")]
+    internal static partial int QuicSteerProgram(uint multiplier, uint shift, void* output);
+
     /// <summary>int httpasm_quic_config_init(config) (M4 step 4a-2): checks a configuration, normalizes it in place (the
     /// defaults filled) and fills its Memory.</summary>
     /// <param name="config">The configuration.</param>

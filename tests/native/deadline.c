@@ -192,7 +192,7 @@ static httpasm_server *start_server(const httpasm_tls13_server_config *tls)
     o.handler = handler;
     o.workers = 2;
     o.max_body = 4 << 20;
-    o.bind_address = htonl(INADDR_LOOPBACK);
+    o.address4 = htonl(INADDR_LOOPBACK);
     o.tls = tls;
     int error = 0;
     httpasm_server *s = httpasm_server_create(&o, &error);

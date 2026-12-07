@@ -30,7 +30,9 @@
  * close (shutdown(SHUT_RD): Linux ends a listener's listening at once, whoever holds it).
  *
  * Each scenario runs one worker on the backend HTTPASM_TEST_IO names (uring: io_uring; anything
- * else: epoll), and holds a child (forked, blocked on a pipe) across the part that matters:
+ * else: epoll) - listening on 127.0.0.1 and ::1 since M4 step 6a, a listener per family, so every
+ * check of a listener's end holds for both families' (a refusal is checked on each) -, and holds a
+ * child (forked, blocked on a pipe) across the part that matters:
  *   1. connection: connection A answered; the child forked (it holds the server's end of A); A
  *      closed by the client and the server's end seen closed (/proc/self/fd); three new
  *      connections answered twice each and kept open (the first is the likeliest to get A's
@@ -177,21 +179,30 @@ static int wait_descriptors(int most)
     }
 }
 
-/* dial: a client socket connected to 127.0.0.1:port, its reads timed out after
- * ANSWER_TIMEOUT_MS (a read that times out fails the check it serves).
- *   port  the server's.
- * Returns the socket, or -1 (printed). */
-static int dial(uint16_t port)
+/* connect_loopback: connects fd to port on the loopback address of a family - 127.0.0.1, or ::1
+ * when ipv6 (M4 step 6a).
+ *   fd  a socket of that family; ipv6  nonzero for IPv6; port  the server's.
+ * Returns connect's answer (0, or -1 with errno set). */
+static int connect_loopback(int fd, int ipv6, uint16_t port)
 {
-    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    struct sockaddr_in6 to6 = { .sin6_family = AF_INET6, .sin6_port = htons(port), .sin6_addr = IN6ADDR_LOOPBACK_INIT };
+    return ipv6 ? connect(fd, (struct sockaddr *)&to6, sizeof to6) : connect(fd, (struct sockaddr *)&to, sizeof to);
+}
+
+/* dial_at: a client socket connected to 127.0.0.1:port, or [::1]:port when ipv6 (M4 step 6a), its
+ * reads timed out after ANSWER_TIMEOUT_MS (a read that times out fails the check it serves).
+ *   ipv6  nonzero for IPv6; port  the server's.
+ * Returns the socket, or -1 (printed). */
+static int dial_at(int ipv6, uint16_t port)
+{
+    int fd = socket(ipv6 ? AF_INET6 : AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) {
         perror("forks: socket");
         return -1;
     }
     struct timeval timeout = { .tv_sec = ANSWER_TIMEOUT_MS / 1000, .tv_usec = 0 };
-    struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
-    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout) != 0
-        || connect(fd, (struct sockaddr *)&to, sizeof to) != 0) {
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout) != 0 || connect_loopback(fd, ipv6, port) != 0) {
         perror("forks: connect");
         close(fd);
         return -1;
@@ -199,32 +210,45 @@ static int dial(uint16_t port)
     return fd;
 }
 
-/* refused: checks that no socket listens on 127.0.0.1:port - a connection to it is refused
- * (ECONNREFUSED), the stopped server's listener included, whatever copies of it the child holds.
- *   port  the stopped server's; what  the check's name, for the message.
+/* dial: dial_at over IPv4. */
+static int dial(uint16_t port)
+{
+    return dial_at(0, port);
+}
+
+/* refused_at: checks that no socket listens on port at one family's loopback address - a
+ * connection to it is refused (ECONNREFUSED), the stopped server's listener included, whatever
+ * copies of it the child holds.
+ *   ipv6  nonzero for ::1, else 127.0.0.1; port  the stopped server's; what  the check's name.
  * Returns 0 when refused; 1 (printed) when the connection was made (a listener took it into its
  * queue, nobody accepting from it) or failed otherwise. */
-static int refused(uint16_t port, const char *what)
+static int refused_at(int ipv6, uint16_t port, const char *what)
 {
-    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    int fd = socket(ipv6 ? AF_INET6 : AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) {
         perror("forks: socket");
         return 1;
     }
-    struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
-    int made = connect(fd, (struct sockaddr *)&to, sizeof to);
+    int made = connect_loopback(fd, ipv6, port);
     int error = errno;                              /* close may change it */
     close(fd);
     if (made == 0) {
-        fprintf(stderr, "forks: %s: a connection to port %u was made - a listener the child's copy keeps listening "
-                "took it, nobody accepting\n", what, port);
+        fprintf(stderr, "forks: %s: a connection to port %u over %s was made - a listener the child's copy keeps "
+                "listening took it, nobody accepting\n", what, port, ipv6 ? "IPv6" : "IPv4");
         return 1;
     }
     if (error != ECONNREFUSED) {
-        fprintf(stderr, "forks: %s: connect failed with %s, not ECONNREFUSED\n", what, strerror(error));
+        fprintf(stderr, "forks: %s: connect over %s failed with %s, not ECONNREFUSED\n", what, ipv6 ? "IPv6" : "IPv4",
+                strerror(error));
         return 1;
     }
     return 0;
+}
+
+/* refused: refused_at on both families (M4 step 6a: the server listens on both). */
+static int refused(uint16_t port, const char *what)
+{
+    return refused_at(0, port, what) | refused_at(1, port, what);
 }
 
 /* send_request: sends one keep-alive GET.
@@ -338,7 +362,8 @@ static int release(pid_t child, int gate)
 }
 
 /* start_server: a server of one worker (every connection on the one epoll instance or ring the
- * scenario looks at) on 127.0.0.1, any port, on HTTPASM_TEST_IO's backend.
+ * scenario looks at) on 127.0.0.1 and ::1 (M4 step 6a: a listener per family), any port, on
+ * HTTPASM_TEST_IO's backend.
  *   uring  nonzero: io_uring, checked to be what the server runs on.
  * Returns the started server, or NULL (printed). */
 static httpasm_server *start_server(int uring)
@@ -347,7 +372,8 @@ static httpasm_server *start_server(int uring)
     memset(&options, 0, sizeof options);
     options.handler = handler;
     options.workers = 1;
-    options.bind_address = htonl(INADDR_LOOPBACK);
+    options.address4 = htonl(INADDR_LOOPBACK);
+    options.address6[15] = 1;                       /* ::1: both addresses, both families */
     options.flags = uring ? HTTPASM_SERVER_URING : 0;
     int error = 0;
     httpasm_server *server = httpasm_server_create(&options, &error);
@@ -501,9 +527,9 @@ static int scenario_listener(int uring)
         httpasm_server_destroy(server);
         return 2;
     }
-    /* the stop closes the listener (the deferred connection is busy: it stays) */
-    if (!wait_descriptors(before - 1)) {
-        fprintf(stderr, "forks: listener: the stopping server never closed its listener (%d descriptors open, "
+    /* the stop closes the listeners, both families' (the deferred connection is busy: it stays) */
+    if (!wait_descriptors(before - 2)) {
+        fprintf(stderr, "forks: listener: the stopping server never closed its two listeners (%d descriptors open, "
                 "%d before the stop)\n", descriptors(), before);
         failed = 1;
     }
@@ -568,7 +594,7 @@ static int scenario_restart(int uring)
     for (int i = 0; i < RESTART_CONNECTIONS && !failed; i++) {
         char what[64];
         snprintf(what, sizeof what, "restart: connection %d after the restart", i + 1);
-        int fd = dial(port);
+        int fd = dial_at(i & 1, port);              /* (6a) the families in turn */
         if (fd < 0 || ask(fd, what) != 0)
             failed = 1;
         if (fd >= 0)
@@ -620,7 +646,8 @@ static int scenario_failed_start(int uring)
     memset(&options, 0, sizeof options);
     options.handler = handler;
     options.workers = 1;
-    options.bind_address = htonl(INADDR_LOOPBACK);
+    options.address4 = htonl(INADDR_LOOPBACK);
+    options.address6[15] = 1;                       /* ::1: both addresses, both families */
     options.flags = uring ? HTTPASM_SERVER_URING : 0;
     int error = 0;
     httpasm_server *server = httpasm_server_create(&options, &error);

@@ -382,7 +382,8 @@ ha_uring_submit:
 ; ha_uring_poll: a one-shot POLL_ADD (readable) for one of the worker's own descriptors, the
 ; listener or the eventfd, queued at once: they outlive any SQE naming them (this file's
 ; header), so the walk's care is not needed. Its completion comes under the tag.
-;   In: rdi = worker, esi = the descriptor, edx = the tag (HA_TAG_LISTENER, HA_TAG_WAKE).
+;   In: rdi = worker, esi = the descriptor, edx = the tag (HA_TAG_LISTENER, (M4 step 6a)
+;   HA_TAG_LISTENER6, HA_TAG_WAKE).
 ;   Clobbers every caller-saved register.
 ; -----------------------------------------------------------------------------
 global ha_uring_poll:function hidden (ha_uring_poll.end - ha_uring_poll)

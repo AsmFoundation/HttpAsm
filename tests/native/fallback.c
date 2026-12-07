@@ -10,9 +10,18 @@
  * answered. The .NET suite cannot do this in its own process (a seccomp filter can never be
  * removed, and the suite's io_uring run needs rings afterwards), hence a program of its own.
  *
+ * Then (M4 step 6a) a kernel without IPv6, the same way: a second filter refuses socket(AF_INET6)
+ * with EAFNOSUPPORT - what a kernel built without IPv6, or booted with ipv6.disable=1, answers.
+ * A server left to choose its families (neither flag nor address: httpasm.h's
+ * HTTPASM_SERVER_IPV4 rule) must start, say IPv4 alone (httpasm_server_listening) and serve over
+ * IPv4; a server asked for IPv6 - by HTTPASM_SERVER_IPV6, or by an IPv6 address - must fail its
+ * start with -EAFNOSUPPORT and listen on nothing (no IPv4 listener of its left running either:
+ * the port answers no connection).
+ *
  * Usage: fallback
- * Exit status: 0 when the server came up on epoll and answered 200 with its body; 1 when not
- * (printed); 2 when the filter could not be installed or did not hold.
+ * Exit status: 0 when both held: the server came up on epoll and answered 200 with its body, and
+ * the IPv6 cases came out as above; 1 when not (printed); 2 when a filter could not be installed
+ * or did not hold.
  * Build: tests/native/build.sh.
  */
 #include <arpa/inet.h>
@@ -62,6 +71,27 @@ static int refuse_io_uring(void)
     return (int)syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &program);
 }
 
+/* refuse_ipv6: (M4 step 6a) installs a second seccomp filter, on every thread of the process, that
+ * makes socket() fail with EAFNOSUPPORT for AF_INET6 (its first argument's low half: the family)
+ * and allows everything else - a kernel without IPv6. Returns 0, or -1 (errno set) when the kernel
+ * refused the filter. PR_SET_NO_NEW_PRIVS was set by refuse_io_uring's. */
+static int refuse_ipv6(void)
+{
+    struct sock_filter filter[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 1, 0),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),                  /* another ABI: untouched */
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_socket, 0, 3),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0])),    /* the family */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_INET6, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EAFNOSUPPORT & SECCOMP_RET_DATA)),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog program = { .len = sizeof filter / sizeof filter[0], .filter = filter };
+    return (int)syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &program);
+}
+
 /* ask: sends one request to 127.0.0.1:port and reads the answer until the server closes.
  *   port  the server's; answer, size  where the answer goes (NUL-terminated).
  * Returns the answer's length, or -1 on a socket error (printed). */
@@ -95,8 +125,83 @@ static ssize_t ask(uint16_t port, char *answer, size_t size)
     return (ssize_t)used;
 }
 
-/* main: refuses io_uring, starts a server that asks for it, and checks it fell back and serves.
- * Returns 0, 1 on a failed check, 2 when the filter could not be installed or did not hold. */
+/* no_ipv6: (M4 step 6a) after refuse_ipv6's filter: a server left to choose its families serves IPv4
+ * alone; one asked for IPv6 - the flag, or an IPv6 address - fails its start with -EAFNOSUPPORT and
+ * leaves nothing listening.
+ * Returns 0, or 1 on a failed check (printed). */
+static int no_ipv6(void)
+{
+    int failed = 0;
+    httpasm_server_options options;
+    memset(&options, 0, sizeof options);
+    options.handler = handler;
+    options.workers = 2;                                /* the second worker follows the first's choice */
+    int error = 0;
+    httpasm_server *server = httpasm_server_create(&options, &error);
+    int started = server == NULL ? -1 : httpasm_server_start(server);
+    if (started != 0) {
+        fprintf(stderr, "fallback: the server left to choose did not start (create error %d, start %d)\n", error, started);
+        httpasm_server_destroy(server);
+        return 1;
+    }
+    uint32_t listening = httpasm_server_listening(server);
+    if (listening != HTTPASM_SERVER_IPV4) {
+        fprintf(stderr, "fallback: httpasm_server_listening says %u without IPv6, not HTTPASM_SERVER_IPV4 alone\n", listening);
+        failed = 1;
+    }
+    char answer[4096];
+    ssize_t length = ask(httpasm_server_port(server), answer, sizeof answer);
+    if (length < 0 || strncmp(answer, "HTTP/1.1 200 ", 13) != 0) {
+        fprintf(stderr, "fallback: no 200 over IPv4 without IPv6; the answer was: %s\n", length < 0 ? "(none)" : answer);
+        failed = 1;
+    }
+    httpasm_server_destroy(server);
+
+    /* Asked for, by the flag (with the IPv4 loopback beside it: neither family may be left running) or by an address. */
+    for (int how = 0; how < 2; how++) {
+        memset(&options, 0, sizeof options);
+        options.handler = handler;
+        options.workers = 2;
+        if (how == 0) {
+            options.address4 = htonl(INADDR_LOOPBACK);
+            options.flags = HTTPASM_SERVER_IPV4 | HTTPASM_SERVER_IPV6;
+        } else {
+            options.address6[15] = 1;                   /* ::1 */
+        }
+        server = httpasm_server_create(&options, &error);
+        if (server == NULL) {
+            fprintf(stderr, "fallback: create refused case %d (%d)\n", how, error);
+            failed = 1;
+            continue;
+        }
+        started = httpasm_server_start(server);
+        if (started != -EAFNOSUPPORT || httpasm_server_listening(server) != 0) {
+            fprintf(stderr, "fallback: IPv6 asked for (case %d) on a kernel without it: start %d, listening %u - not -EAFNOSUPPORT, 0\n",
+                    how, started, httpasm_server_listening(server));
+            failed = 1;
+        }
+        if (how == 0 && httpasm_server_port(server) != 0) {
+            /* the IPv4 listener the start opened first is gone with the failure: its port refuses */
+            int fd = socket(AF_INET, SOCK_STREAM, 0);
+            struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(httpasm_server_port(server)),
+                                      .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+            if (fd >= 0 && connect(fd, (struct sockaddr *)&to, sizeof to) == 0) {
+                fprintf(stderr, "fallback: a failed start left its IPv4 listener accepting on port %u\n", httpasm_server_port(server));
+                failed = 1;
+            }
+            if (fd >= 0)
+                close(fd);
+        }
+        httpasm_server_destroy(server);
+    }
+    if (!failed)
+        printf("fallback: IPv6 refused by seccomp; the server left to choose served IPv4 alone, one asked for IPv6 failed its start\n");
+    return failed;
+}
+
+/* main: refuses io_uring, starts a server that asks for it, and checks it fell back and serves;
+ * then refuses IPv6 and checks the families (no_ipv6).
+ * Returns 0, 1 on a failed check, 2 when a filter could not be installed or did not hold. */
 int main(void)
 {
     if (refuse_io_uring() != 0) {
@@ -114,7 +219,7 @@ int main(void)
     memset(&options, 0, sizeof options);
     options.handler = handler;
     options.workers = 2;
-    options.bind_address = htonl(INADDR_LOOPBACK);
+    options.address4 = htonl(INADDR_LOOPBACK);
     options.flags = HTTPASM_SERVER_URING;
     int error = 0;
     httpasm_server *server = httpasm_server_create(&options, &error);
@@ -137,5 +242,19 @@ int main(void)
     httpasm_server_destroy(server);
     if (!failed)
         printf("fallback: io_uring refused by seccomp; the server ran on epoll and answered 200\n");
-    return failed;
+
+    /* (M4 step 6a) A kernel without IPv6. */
+    if (refuse_ipv6() != 0) {
+        perror("fallback: seccomp (IPv6)");
+        return 2;
+    }
+    errno = 0;
+    int six = socket(AF_INET6, SOCK_STREAM, 0);
+    int four = socket(AF_INET, SOCK_STREAM, 0);
+    if (six >= 0 || errno != EAFNOSUPPORT || four < 0) {
+        fprintf(stderr, "fallback: the IPv6 filter did not hold (AF_INET6 socket %d, errno %d; AF_INET socket %d)\n", six, errno, four);
+        return 2;
+    }
+    close(four);
+    return no_ipv6() | failed;
 }

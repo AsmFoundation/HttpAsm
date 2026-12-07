@@ -89,7 +89,7 @@ internal struct HttpAsmH1Limits
     public uint Reserved;
 }
 
-/// <summary>The server's settings (httpasm_server_options, 80 octets); a zero field takes its default.</summary>
+/// <summary>The server's settings (httpasm_server_options, 96 octets); a zero field takes its default.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal unsafe struct NativeServerOptions
 {
@@ -104,8 +104,9 @@ internal unsafe struct NativeServerOptions
     public uint Workers;
     /// <summary>The idle window in milliseconds; default 60000.</summary>
     public uint IdleTimeoutMs;
-    /// <summary>IPv4 address, network byte order; 0 is 0.0.0.0.</summary>
-    public uint BindAddress;
+    /// <summary>The IPv4 address, network byte order; 0 is 0.0.0.0. (M4 step 6a: which families listen is
+    /// HTTPASM_SERVER_IPV4's rule - <see cref="Native.ServerIpv4"/>.)</summary>
+    public uint Address4;
     /// <summary>The port; 0 lets the kernel choose.</summary>
     public ushort Port;
     /// <summary>HTTPASM_SERVER_* flags.</summary>
@@ -114,8 +115,8 @@ internal unsafe struct NativeServerOptions
     public HttpAsmH1Limits Limits;
     /// <summary>Octets a second a transfer must keep; default 240.</summary>
     public uint MinDataRate;
-    /// <summary>Zero.</summary>
-    public uint Reserved;
+    /// <summary>(M4 step 6a) <see cref="Address6"/>'s interface index, for a link-local address; 0 otherwise.</summary>
+    public uint ScopeId;
     /// <summary>HTTPS: a TLS 1.3 server configuration, or null for cleartext.</summary>
     public void* Tls;
     /// <summary>
@@ -127,6 +128,9 @@ internal unsafe struct NativeServerOptions
     public ushort RefusalStatus;
     /// <summary>The full ring's answer's Retry-After in seconds; 0 sends none.</summary>
     public ushort RefusalRetryAfter;
+    /// <summary>(M4 step 6a) The IPv6 address, network byte order (all zero: ::); listened on only under
+    /// HTTPASM_SERVER_IPV6's rule (P1 serves IPv6 endpoints).</summary>
+    public fixed byte Address6[16];
 }
 
 /// <summary>
@@ -148,6 +152,10 @@ internal static unsafe partial class Native
 
     /// <summary>httpasm_struct_size's ids of the structures mirrored above.</summary>
     internal const uint StructField = 1, StructRequest = 2, StructServerOptions = 7;
+
+    /// <summary>(M4 step 6a) HTTPASM_SERVER_IPV4: listen on <see cref="NativeServerOptions.Address4"/> alone (without
+    /// it, an all-zero address with no IPv6 address listens on both families).</summary>
+    internal const ushort ServerIpv4 = 0x0002;
 
     /// <summary>HTTPASM_REQUEST_* flags the server reads.</summary>
     internal const uint RequestKeepAlive = 0x0001, RequestContentLength = 0x0002, RequestChunked = 0x0004,

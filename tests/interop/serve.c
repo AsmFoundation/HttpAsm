@@ -14,7 +14,8 @@
  *
  * Options (each a word and its value, any order):
  *   --port N           the port (default 4433; 0: any, printed)
- *   --bind A.B.C.D     the address (default 127.0.0.1)
+ *   --bind ADDRESS     the address, IPv4 (A.B.C.D) or IPv6 (::1; M4 step 6a) - the server listens
+ *                      on that family alone (default 127.0.0.1)
  *   --cert FILE        the certificate chain (PEM, the leaf first); with --key: TLS
  *   --key FILE         its private key (PEM or DER)
  *   --client-auth MODE none (default), request (a certificate asked for), require, or post (none
@@ -690,10 +691,17 @@ int main(int argc, char **argv)
     o.port = (uint16_t)opt.port;
     o.flags = opt.uring ? HTTPASM_SERVER_URING : 0;
     o.max_body = 16 << 20;
+    /* (M4 step 6a) An IPv4 or an IPv6 address, and that family's flag: the server listens on the
+     * address it was given and nowhere else (httpasm.h, HTTPASM_SERVER_IPV4's rule). */
     struct in_addr address;
-    if (inet_pton(AF_INET, opt.bind, &address) != 1)
-        usage("--bind takes an IPv4 address");
-    o.bind_address = address.s_addr;
+    if (inet_pton(AF_INET, opt.bind, &address) == 1) {
+        o.address4 = address.s_addr;
+        o.flags |= HTTPASM_SERVER_IPV4;
+    } else if (inet_pton(AF_INET6, opt.bind, o.address6) == 1) {
+        o.flags |= HTTPASM_SERVER_IPV6;
+    } else {
+        usage("--bind takes an IPv4 or an IPv6 address");
+    }
     o.tls = opt.cert != NULL ? &config : NULL;
     int error = 0;
     httpasm_server *s = httpasm_server_create(&o, &error);
@@ -706,7 +714,10 @@ int main(int argc, char **argv)
         httpasm_server_destroy(s);
         return 1;
     }
-    printf("httpasm-serve: listening on %s:%u (%s, %s)\n", opt.bind, httpasm_server_port(s), opt.cert != NULL ? speaks() : "cleartext",
+    /* (an IPv6 address in brackets, as a URL writes it: its colons would run into the port's) */
+    int six = (o.flags & HTTPASM_SERVER_IPV6) != 0;
+    printf("httpasm-serve: listening on %s%s%s:%u (%s, %s)\n", six ? "[" : "", opt.bind, six ? "]" : "", httpasm_server_port(s),
+           opt.cert != NULL ? speaks() : "cleartext",
            httpasm_server_io(s) == HTTPASM_SERVER_IO_NONE ? "?" : opt.uring ? "io_uring asked" : "epoll");
     fflush(stdout);
     while (!stopping)

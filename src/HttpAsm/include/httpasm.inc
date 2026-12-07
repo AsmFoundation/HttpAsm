@@ -13,7 +13,7 @@
 HTTPASM_ABI_VERSION equ 0
 
 ; -----------------------------------------------------------------------------
-; httpasm_server_options (httpasm.h): 72 octets. Zero fields take their defaults.
+; httpasm_server_options (httpasm.h): 96 octets. Zero fields take their defaults.
 ; -----------------------------------------------------------------------------
 struc httpasm_server_options
     .handler:           resq 1  ; void (*)(void *context, httpasm_exchange *exchange)
@@ -21,21 +21,27 @@ struc httpasm_server_options
     .max_body:          resq 1  ; request bodies past this get 413; default 1 MiB
     .workers:           resd 1  ; worker threads; default: the CPUs this process may run on
     .idle_timeout_ms:   resd 1  ; idle and request-head timeout; default 60000
-    .bind_address:      resd 1  ; IPv4 in network order; 0 = 0.0.0.0
-    .port:              resw 1  ; 0: any free port (httpasm_server_port tells which)
+    .address4:          resd 1  ; (6a) IPv4 in network order; 0 = 0.0.0.0 (HTTPASM_SERVER_IPV4's rule)
+    .port:              resw 1  ; 0: any free port (httpasm_server_port tells which), every family's
     .flags:             resw 1  ; HTTPASM_SERVER_*
     .limits:            resb httpasm_h1_limits_size
     .min_data_rate:     resd 1  ; octets a second a transfer keeps to outlive idle_timeout_ms; default 240
-    .reserved:          resd 1
+    .scope_id:          resd 1  ; (6a) address6's interface index (a link-local address's), else 0
     .tls:               resq 1  ; HTTPS (M2 step 5): const httpasm_tls13_server_config *, or 0 for cleartext
     ; How requests reach the caller (httpasm.h): exactly one of .handler and .ring_slots.
     .ring_slots:        resd 1  ; a power of two, 16 to 65536: each worker's ring (httpasm_ring_take)
     .refusal_status:    resw 1  ; a full ring's HTTP/1.1 answer: 0 = 503, or 400-599 (HTTP/2: REFUSED_STREAM)
     .refusal_retry_after: resw 1 ; its Retry-After in seconds; 0: none
+    .address6:          resb 16 ; (6a) IPv6 in network order; all zero = :: (HTTPASM_SERVER_IPV6's rule)
 endstruc
 
 ; httpasm_server_options.flags
 HTTPASM_SERVER_URING        equ 0x0001  ; io_uring per worker, epoll where refused (default: epoll, measured; httpasm.h)
+; (6a) The families that listen (httpasm.h): with neither flag, each family whose address is set; with
+; neither address set either, both (IPv6 left out where the kernel has none).
+HTTPASM_SERVER_IPV4         equ 0x0002  ; listen on address4
+HTTPASM_SERVER_IPV6         equ 0x0004  ; listen on address6 (IPV6_V6ONLY)
+HTTPASM_SERVER_FLAGS        equ HTTPASM_SERVER_URING | HTTPASM_SERVER_IPV4 | HTTPASM_SERVER_IPV6 ; every flag known
 ; httpasm_server_io's answers: what the server's workers wait and do their I/O with (MIXED:
 ; the kernel refused some workers' rings, e.g. past RLIMIT_MEMLOCK on a kernel that charges
 ; rings to it; httpasm.h)
@@ -392,6 +398,7 @@ extern httpasm_quic_header          ; int (datagram, size, cid_length, view): 0,
 extern httpasm_quic_version_negotiation ; int64_t (received, size, versions, count, random, out, capacity): octets, -1
 extern httpasm_quic_retry           ; int64_t (received, scid, scid_length, token, token_length, out, capacity): octets, -1
 extern httpasm_quic_stateless_reset ; int64_t (token[16], received, random, context, out, capacity): octets, -1
+extern httpasm_quic_steer_program   ; int (multiplier, shift, out): HTTPASM_QUIC_STEER_LENGTH, -1 (6a)
 extern httpasm_quic_config_init     ; int (config): 0, -1 (fills config->memory)
 extern httpasm_quic_connect         ; int (c, config, memory, length, path, tls, now): 0, -1
 extern httpasm_quic_accept          ; int (c, config, memory, length, datagram, size, path, now): 0, -1, -2
@@ -410,6 +417,7 @@ extern httpasm_server_create        ; httpasm_server * (options, int *error)
 extern httpasm_server_start         ; int (server)
 extern httpasm_server_port          ; uint16_t (server)
 extern httpasm_server_io            ; uint32_t (server): HTTPASM_SERVER_IO_*
+extern httpasm_server_listening     ; uint32_t (server): HTTPASM_SERVER_IPV4 | _IPV6 listening (6a)
 extern httpasm_server_stop          ; void (server)
 extern httpasm_server_destroy       ; void (server)
 extern httpasm_server_workers       ; uint32_t (server): the workers (one ring each under ring delivery)

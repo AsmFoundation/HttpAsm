@@ -159,7 +159,7 @@ int main(void)
     memset(&options, 0, sizeof options);
     options.handler = handler;
     options.workers = 1;
-    options.bind_address = htonl(INADDR_LOOPBACK);
+    options.address4 = htonl(INADDR_LOOPBACK);
     options.flags = uring ? HTTPASM_SERVER_URING : 0;
     int error = 0;
     httpasm_server *server = httpasm_server_create(&options, &error);

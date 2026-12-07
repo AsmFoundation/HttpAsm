@@ -102,7 +102,7 @@ int LLVMFuzzerInitialize(int *argc, char ***argv)
     options.workers = 1;
     options.max_body = MAX_BODY;
     options.idle_timeout_ms = 2000;
-    options.bind_address = htonl(INADDR_LOOPBACK);
+    options.address4 = htonl(INADDR_LOOPBACK);
 #ifdef FUZZ_TLS
     tls_peer_server_config(&tls_server, &tls_key, tls_server_certificate, sizeof tls_server_certificate, tls_server_protocols,
                            sizeof tls_server_protocols - 1);

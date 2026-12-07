@@ -1907,6 +1907,10 @@ HTTPASM_QUIC_MTU_MIN            equ 1228    ; (4c) config.mtu at least: the link
                                             ; needs no less) - so DPLPMTUD searches nothing on such
                                             ; a link; an IPv6 path's floor stays 1,200 (IPv6's
                                             ; links carry 1,280)
+HTTPASM_QUIC_STEER_LENGTH       equ 11      ; (6a) httpasm_quic_steer_program's instructions: Linux
+                                            ; struct sock_filter records of 8 octets each, for
+                                            ; SO_ATTACH_REUSEPORT_CBPF (quic/quic_steer.asm checks
+                                            ; its table against this at build time)
 
 ; An address: its family (2 AF_INET, 10 AF_INET6), port (host order), IPv6 scope, and octets
 ; (network order; IPv4's in the first four). 24 octets.

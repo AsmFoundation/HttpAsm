@@ -5,8 +5,9 @@
 ;
 ; The driver (docs/DESIGN.md, "Architecture") runs one worker thread per core. Each worker owns
 ; an epoll instance (or, when the options ask for it and the kernel gives one, an io_uring ring:
-; uring.asm), its own listening socket (SO_REUSEPORT: the kernel spreads connections, so no
-; accept lock and no hand-off), an eventfd that wakes it, and every connection it accepted.
+; uring.asm), its own listening sockets - one per address family since M4 step 6a (SO_REUSEPORT:
+; the kernel spreads connections, so no accept lock and no hand-off) -, an eventfd that wakes it,
+; and every connection it accepted.
 ; Nothing is shared between workers but the server's read-only settings, so no request takes a
 ; lock. Workers sleep in epoll_wait (or io_uring_enter) until an event arrives or the nearest
 ; idle deadline is due: no tick, no spin.
@@ -35,6 +36,11 @@ SYS_eventfd2        equ 290
 SYS_epoll_create1   equ 291
 
 AF_INET             equ 2
+AF_INET6            equ 10      ; (M4 step 6a) the IPv6 listeners'
+IPPROTO_IPV6        equ 41
+IPV6_V6ONLY         equ 26      ; an IPv6 socket takes IPv6 alone: IPv4 has its own socket (and group)
+SOCKADDR_IN6_SIZE   equ 28      ; family, port, flow info, the 16 octets, the scope
+EAFNOSUPPORT        equ 97      ; socket(AF_INET6) on a kernel without IPv6
 SOCK_STREAM         equ 1
 SOCK_NONBLOCK       equ 0x800
 SOCK_CLOEXEC        equ 0x80000
@@ -95,9 +101,10 @@ EPOLL_EVENT_SIZE    equ 12
 ; The epoll data of the two descriptors that are not connections. Under io_uring they are the
 ; user_data of their polls; a connection's operations are its address (16-aligned by malloc)
 ; plus a UT_* tag, so values below 16 are never a connection.
-HA_TAG_LISTENER     equ 1
+HA_TAG_LISTENER     equ 1       ; the IPv4 listener (worker.listen_fd)
 HA_TAG_WAKE         equ 2
 UD_IGNORE           equ 3       ; a poll update or removal: its completion means nothing here
+HA_TAG_LISTENER6    equ 4       ; (M4 step 6a) the IPv6 listener (worker.listen6_fd)
 UT_POLL             equ 1       ; the connection's POLL_ADD
 UT_RECV             equ 2       ; its RECV
 UT_SEND             equ 3       ; its SEND
@@ -128,7 +135,7 @@ struc server
     .idle_ms:           resq 1
     .workers:           resq 1  ; worker[worker_count]
     .worker_count:      resd 1
-    .bind_address:      resd 1
+    .address4:          resd 1  ; (M4 step 6a) options.address4: the IPv4 listeners' address, network order
     .port:              resd 1  ; the bound port, host order
     .started:           resd 1
     .stop:              resd 1  ; set by httpasm_server_stop; workers read it when woken
@@ -145,6 +152,15 @@ struc server
     .ring_slots:        resd 1  ; a power of two: each worker's ring (HA_DELIVER_RING)
     .refusal_status:    resd 1  ; a full ring's answer: 503 (the default) or the options' 400-599
     .refusal_retry:     resd 1  ; its Retry-After in seconds; 0: none
+    ; (M4 step 6a) The address families: what create resolved from the options (httpasm.h,
+    ; HTTPASM_SERVER_IPV4's rule) and what the running start opened.
+    .families:          resd 1  ; HTTPASM_SERVER_IPV4 | _IPV6: the listeners each start opens
+    .optional6:         resd 1  ; 1: IPv6 came from the rule's default (neither flag nor address):
+                                ; left out at start where the kernel has no IPv6 at all
+    .listening:         resd 1  ; the families the last start opened (kept past a stop or a failure:
+                                ; httpasm_server_listening reports it only while started)
+    .scope_id:          resd 1  ; options.scope_id: address6's interface (a link-local address's)
+    .address6:          resb 16 ; options.address6: the IPv6 listeners' address, network order
 endstruc
 
 HA_DELIVER_HANDLER  equ 0       ; options.handler, once per request (M1's contract)
@@ -347,7 +363,12 @@ struc worker
     .h2_out:            resq 1  ; a response's field list, lower-cased names and HPACK block
     .h2_out_cap:        resq 1
     .epfd:              resd 1
-    .listen_fd:         resd 1
+    .listen_fd:         resd 1  ; the IPv4 listener, or -1 (not listening on IPv4, or closed)
+    .listen6_fd:        resd 1  ; (M4 step 6a) the IPv6 listener, or -1
+    .listen_armed:      resd 1  ; (6a) io_uring: bit 1 << HA_TAG_LISTENER* while that listener's poll
+                                ; is armed (server.asm's arm_listener) - with two listeners a pause
+                                ; can end while one poll is still armed, and arming it again would
+                                ; leave two polls on one listener for good
     .wake_fd:           resd 1
     .stopping:          resd 1
     ; io_uring (uring.asm): the worker's ring when .uring is 1; epoll (.epfd) otherwise.

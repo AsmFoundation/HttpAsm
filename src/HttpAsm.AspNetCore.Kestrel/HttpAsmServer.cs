@@ -107,8 +107,10 @@ public class HttpAsmServer : IServer
         settings.Context = (void*)GCHandle.ToIntPtr(_handle);
         settings.MaxBody = (ulong)_options.MaxRequestBodySize;
         settings.Workers = (uint)Math.Max(0, _options.Workers);
-        // The library takes the IPv4 address in network order: the octets as they are in memory.
-        settings.BindAddress = BitConverter.ToUInt32(endpoint.Address.GetAddressBytes());
+        // The library takes the IPv4 address in network order: the octets as they are in memory. The
+        // endpoint is IPv4 (P1 adds IPv6): IPv4 alone listens, 0.0.0.0 included, as Kestrel's IPAddress.Any.
+        settings.Address4 = BitConverter.ToUInt32(endpoint.Address.GetAddressBytes());
+        settings.Flags = Native.ServerIpv4;
         settings.Port = (ushort)endpoint.Port;
 
         int error = 0;

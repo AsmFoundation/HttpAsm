@@ -3,8 +3,9 @@
  * exhaustion"): allocations and system calls that fail, one at a time, at every point a whole
  * server's life reaches. No other test can reach these paths: on a healthy machine nothing fails.
  *
- * The scenario: a server created and started (one worker by default, loopback), then on it:
- * an HTTP/1.1 request; a deferred one (answered from another thread); a chunked 40 KB upload
+ * The scenario: a server created and started (one worker by default, loopback - since M4 step 6a
+ * on 127.0.0.1 and ::1 both, each family's listener opened under every failure), then on it: an
+ * HTTP/1.1 request; a deferred one (answered from another thread); a chunked 40 KB upload
  * with a trailer, echoed (the input and the output grow); an HTTP/2 request; an HTTP/2
  * connection carrying a deferred request and an upload whose head continues in a CONTINUATION
  * frame, whose 20 KB body comes in two DATA frames and which ends with trailers; and one asking
@@ -76,10 +77,15 @@
  *      answer the request that waited in the backlog. And a stop that begins while the
  *      listener rests: the stop closes the listener, the rest ends during the stop (a request
  *      in progress holds it), and the resumed watch must not touch the closed listener; the
- *      request is answered and the stop returns.
+ *      request is answered and the stop returns. (M4 step 6a) The exhaustion again with both
+ *      families: the server listens on 127.0.0.1 and ::1, the connections alternate between
+ *      them and the waiting request comes over IPv6 - one listener meets EMFILE while the
+ *      other's poll stays armed (io_uring), every listener rests, and the rest's end arms only
+ *      what is not armed already; the waiting request is answered all the same.
  *
  * Exit status: 0 when every child ended by itself and the exhaustion checks held; 1 with the
- * failing ones listed.
+ * failing ones listed. "faults exhaustion" (M4 step 6a) runs part 3 alone, in seconds: the quick
+ * check of a change to the listeners' resting (mutation testing's).
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -946,7 +952,12 @@ static int cleartext_steps(void)
     o.handler = handler;
     o.workers = scenario_workers;
     o.flags = scenario_flags;
-    o.bind_address = htonl(INADDR_LOOPBACK);
+    o.address4 = htonl(INADDR_LOOPBACK);
+    /* (M4 step 6a) ::1 too: both families listen, so every failure the sweeps make reaches the IPv6
+     * listener's socket, options, bind and listen as well as IPv4's. (No step asks over IPv6: accepting
+     * is the same code for both families, and under a lasting accept4 failure each connection waits its
+     * second - the scenario's waits are already near the child's 20 s alarm.) */
+    o.address6[15] = 1;
     /* Each connection below is a step of its own (step_enter before it): the other threads'
      * allocations are keyed by step and call site (fails), and exchange_raw returns only once
      * the server closed the connection, so a step's allocations never spill into the next. */
@@ -1027,7 +1038,7 @@ static int https_steps(void)
     o.handler = handler;
     o.workers = scenario_workers;
     o.flags = scenario_flags;
-    o.bind_address = htonl(INADDR_LOOPBACK);
+    o.address4 = htonl(INADDR_LOOPBACK);
     o.tls = &tls_server_config;
     step_enter("the HTTPS server's create and start");
     int error = 0;
@@ -1530,17 +1541,20 @@ static int run_parallel(long total, void (*configure)(long), void (*setup)(long)
 #define EXHAUST_CONNECTIONS 12
 
 /* exhaustion_server: the server's process. It starts a server on the backend `flags` asks
- * for (idle_ms: its idle timeout, 0 the default), lowers RLIMIT_NOFILE so only EXHAUST_ROOM more descriptors can be opened, writes the
+ * for (idle_ms: its idle timeout, 0 the default; dual: (M4 step 6a) on ::1 too, both families),
+ * lowers RLIMIT_NOFILE so only EXHAUST_ROOM more descriptors can be opened, writes the
  * port to `out`, then answers commands read from `in`: 'c' writes the process's CPU time so far
  * (microseconds, a uint64_t); anything else, or the parent's end, stops and destroys the server
  * and exits 0. Exits 2 when the server cannot start, 3 when the limit cannot be set. */
-static void exhaustion_server(int in, int out, uint16_t flags, uint32_t idle_ms)
+static void exhaustion_server(int in, int out, uint16_t flags, uint32_t idle_ms, int dual)
 {
     httpasm_server_options o;
     memset(&o, 0, sizeof o);
     o.handler = handler;
     o.workers = 1;
-    o.bind_address = htonl(INADDR_LOOPBACK);
+    o.address4 = htonl(INADDR_LOOPBACK);
+    if (dual)
+        o.address6[15] = 1;                     /* ::1 beside 127.0.0.1: both addresses, both families */
     o.flags = flags;
     o.idle_timeout_ms = idle_ms;
     int error = 0;
@@ -1603,9 +1617,11 @@ static uint64_t server_cpu(int to, int from)
  * through the check and the waiting request must not be answered early. A short one (50 ms)
  * closes them while the listener rests: the earliest deadline then comes before the pause's
  * end (100 ms), which the worker's wait must take first; the waiting request may then be
- * answered at any time, so only the rest (no spin) and the answer are checked.
+ * answered at any time, so only the rest (no spin) and the answer are checked. dual (M4 step
+ * 6a): the server listens on both families, the connections alternate between 127.0.0.1 and
+ * ::1, and the last one - the request that waits - is IPv6's.
  * Returns 0 when it held, else 1 with the failure printed. */
-static int exhaustion(uint16_t flags, const char *backend, uint32_t idle_ms)
+static int exhaustion(uint16_t flags, const char *backend, uint32_t idle_ms, int dual)
 {
     int down[2], up[2];
     if (pipe(down) != 0 || pipe(up) != 0)
@@ -1616,7 +1632,7 @@ static int exhaustion(uint16_t flags, const char *backend, uint32_t idle_ms)
         alarm(30);
         close(down[1]);
         close(up[0]);
-        exhaustion_server(down[0], up[1], flags, idle_ms);
+        exhaustion_server(down[0], up[1], flags, idle_ms, dual);
     }
     close(down[0]);
     close(up[1]);
@@ -1630,11 +1646,15 @@ static int exhaustion(uint16_t flags, const char *backend, uint32_t idle_ms)
         goto done;
     }
     /* Every connect completes (the kernel finishes the handshake into the backlog); the server
-     * takes EXHAUST_ROOM of them, and its next accept4 fails with EMFILE. */
+     * takes EXHAUST_ROOM of them, and its next accept4 fails with EMFILE. With both families
+     * (dual), an odd connection goes to ::1: EXHAUST_CONNECTIONS is even, so the last is IPv6's. */
     struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    struct sockaddr_in6 to6 = { .sin6_family = AF_INET6, .sin6_port = htons(port), .sin6_addr = IN6ADDR_LOOPBACK_INIT };
     for (; made < EXHAUST_CONNECTIONS; made++) {
-        fds[made] = socket(AF_INET, SOCK_STREAM, 0);
-        if (fds[made] < 0 || connect(fds[made], (struct sockaddr *)&to, sizeof to) != 0) {
+        int six = dual && (made & 1);
+        fds[made] = socket(six ? AF_INET6 : AF_INET, SOCK_STREAM, 0);
+        if (fds[made] < 0 || connect(fds[made], six ? (struct sockaddr *)&to6 : (struct sockaddr *)&to,
+                                     six ? (socklen_t)sizeof to6 : (socklen_t)sizeof to) != 0) {
             fprintf(stderr, "faults: exhaustion (%s): connection %d failed: %s\n", backend, made, strerror(errno));
             if (fds[made] >= 0)
                 close(fds[made]);
@@ -1709,7 +1729,7 @@ static int stop_while_resting(uint16_t flags, const char *backend)
         alarm(30);
         close(down[1]);
         close(up[0]);
-        exhaustion_server(down[0], up[1], flags, 0);
+        exhaustion_server(down[0], up[1], flags, 0, 0);
     }
     close(down[0]);
     close(up[1]);
@@ -2182,6 +2202,17 @@ static const struct sweep_entry sweep_entries[] = {
     { SYS_getdents64, EIO, 1, 0, "getdents64 EIO (trust stores first)", 0, 1 },
 };
 
+/* exhaustion_all: part 3 (this file's header) whole - the exhaustion on both backends, with the default and a
+ * 50 ms idle timeout and (M4 step 6a) with both families, and the stop while the listeners rest.
+ * Returns the checks that failed (each printed). */
+static int exhaustion_all(void)
+{
+    return exhaustion(0, "epoll", 0, 0) + exhaustion(HTTPASM_SERVER_URING, "io_uring", 0, 0)
+           + exhaustion(0, "epoll, 50 ms idle", 50, 0) + exhaustion(HTTPASM_SERVER_URING, "io_uring, 50 ms idle", 50, 0)
+           + exhaustion(0, "epoll, both families", 0, 1) + exhaustion(HTTPASM_SERVER_URING, "io_uring, both families", 0, 1)
+           + stop_while_resting(0, "epoll") + stop_while_resting(HTTPASM_SERVER_URING, "io_uring");
+}
+
 int main(int argc, char **argv)
 {
     int failures = 0;
@@ -2243,6 +2274,8 @@ int main(int argc, char **argv)
         printf("faults: %s, call %s failing: %s\n", entry->name, argv[3], r == 0 ? "the child ended by itself" : how);
         return r == 0 ? 0 : 1;
     }
+    if (argc == 2 && strcmp(argv[1], "exhaustion") == 0)
+        return exhaustion_all() == 0 ? 0 : 1;      /* faults exhaustion: part 3 alone (seconds, not minutes) */
     if (argc == 2 && strcmp(argv[1], "sites") == 0) {
         long main_count = 0;
         int r = count_runs(COUNT_RUNS, &main_count);
@@ -2325,8 +2358,6 @@ int main(int argc, char **argv)
            outcomes[0], outcomes[1], outcomes[2], outcomes[3], outcomes[4], outcomes[5], outcomes[6], outcomes[7], outcomes[8],
            outcomes[9], outcomes[10], outcomes[11], outcomes[12], outcomes[13], outcomes[100], child_cpu_most, CHILD_CPU_LIMIT);
 
-    int exhausted = exhaustion(0, "epoll", 0) + exhaustion(HTTPASM_SERVER_URING, "io_uring", 0)
-                    + exhaustion(0, "epoll, 50 ms idle", 50) + exhaustion(HTTPASM_SERVER_URING, "io_uring, 50 ms idle", 50)
-                    + stop_while_resting(0, "epoll") + stop_while_resting(HTTPASM_SERVER_URING, "io_uring");
+    int exhausted = exhaustion_all();
     return failures + syscall_failures + sweep_failures + exhausted == 0 ? 0 : 1;
 }

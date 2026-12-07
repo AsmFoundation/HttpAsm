@@ -163,10 +163,12 @@ internal sealed unsafe class TestServer : IDisposable
     /// (0: the library's default, 240).</param>
     /// <param name="tls">HTTPS (M2 step 5): a TLS server configuration (<see cref="HttpsConfig"/>:
     /// it must outlive the server) for every connection; null: cleartext.</param>
+    /// <param name="edit">(M4 step 6a) Changes the options last, before the create - the listening families and
+    /// addresses (the default listens on 127.0.0.1 alone); null: none.</param>
     /// <exception cref="InvalidOperationException">The server could not be created or started, or an io_uring run
     /// (<see cref="UringRun"/>) that requires io_uring (<see cref="RequireUring"/>) did not get it for every worker.</exception>
     public TestServer(Action<Exchange> handler, uint workers = 2, uint idleMs = 0, ulong maxBody = 0, H1Limits limits = default, ushort flags = 0,
-        uint minDataRate = 0, HttpsConfig? tls = null)
+        uint minDataRate = 0, HttpsConfig? tls = null, OptionsEdit? edit = null)
     {
         Https = tls is not null;
         this.handler = handler;
@@ -178,12 +180,13 @@ internal sealed unsafe class TestServer : IDisposable
             Workers = workers,
             IdleTimeoutMs = idleMs,
             MaxBody = maxBody,
-            BindAddress = Loopback,
+            Address4 = Loopback,
             Limits = limits,
             Flags = (ushort)(flags | (UringRun ? ServerIo.AskUring : 0)),
             MinDataRate = minDataRate,
             Tls = tls?.Pointer ?? 0,
         };
+        edit?.Invoke(ref options);
         int error = 0;
         server = Native.ServerCreate(&options, &error);
         if (server == 0)
@@ -214,8 +217,17 @@ internal sealed unsafe class TestServer : IDisposable
         Port = Native.ServerPort(server);
     }
 
+    /// <summary>Changes a server's options before its create (<see cref="TestServer(Action{Exchange}, uint, uint, ulong,
+    /// H1Limits, ushort, uint, HttpsConfig?, OptionsEdit?)"/>).</summary>
+    /// <param name="options">The options, the harness's defaults already in them.</param>
+    public delegate void OptionsEdit(ref ServerOptions options);
+
     /// <summary>The port the server listens on.</summary>
     public int Port { get; }
+
+    /// <summary>(M4 step 6a) The families its listeners serve now: <see cref="ServerIo.Ipv4"/> and
+    /// <see cref="ServerIo.Ipv6"/> bits, 0 while stopped.</summary>
+    public uint Listening => Native.ServerListening(server);
 
     /// <summary>The native server, for a test that calls the C ABI on it itself (an argument a
     /// handler-delivery server must refuse, say).</summary>

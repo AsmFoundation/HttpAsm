@@ -6679,6 +6679,28 @@ int64_t httpasm_quic_stateless_reset(const uint8_t token[16], size_t received,
                                      httpasm_tls_random_fn random, void *context, uint8_t *out,
                                      size_t capacity);
 
+/* (6a) Worker steering's classic BPF program (docs/DESIGN.md, M4's datapath): for a server that runs
+ * a UDP socket per worker in the port's SO_REUSEPORT group (one group per address family), it maps a
+ * datagram to the socket of index (f x M) mod 2^32 >> S - f the first four octets of a short header's
+ * Destination Connection ID, or of a long header's when that ID is 8 octets (any other length goes by
+ * the kernel's hash of the addresses and ports, as does an index past the group). With the workers'
+ * configurations steering by the same M and S (config.steer, config.steer_shift; each its own
+ * config.worker) and the sockets bound in worker order - the kernel appends each socket to the group at
+ * its bind -, every datagram addressed to one of our IDs reaches the worker that issued it, after a
+ * migration or a NAT rebinding too; a client's first datagrams, which carry its own random ID, reach
+ * one worker every time. Our IDs must then be 8 octets (config.cid_length 0 or 8): a short header
+ * carries no length, and the program reads a long header's only at 8. Writes
+ * HTTPASM_QUIC_STEER_LENGTH records to out, each Linux's struct sock_filter (8 octets: code, jt, jf,
+ * k), for setsockopt(fd, SOL_SOCKET, SO_ATTACH_REUSEPORT_CBPF, &(struct sock_fprog){
+ * HTTPASM_QUIC_STEER_LENGTH, out }, ...) on any socket of the group (no privilege needed). Returns
+ * HTTPASM_QUIC_STEER_LENGTH, or -1 (nothing written) for an even multiplier, a shift outside 1-31,
+ * or a NULL out. Footgun: classic BPF ends a program whose load passes the datagram's end with 0, so a
+ * datagram under 5 octets (a long header's under 10) goes to the group's first socket - none is a QUIC
+ * packet. M hides the worker from an observer (RFC 9000 9.5) but does not encrypt it: draw a new one
+ * at every start, and keep it secret. */
+#define HTTPASM_QUIC_STEER_LENGTH    11
+int httpasm_quic_steer_program(uint32_t multiplier, uint32_t shift, void *out);
+
 /* ------------------------------------------------------------------------------------------
  * The QUIC connection (M4 step 4a-2; docs/DESIGN.md, M4): RFC 9000's transport over TLS 1.3's
  * QUIC mode, sans-I/O as the TLS engine is - the caller reads datagrams and hands each to
@@ -6721,7 +6743,8 @@ int64_t httpasm_quic_stateless_reset(const uint8_t token[16], size_t received,
  * token, as for address validation.
  *
  * Connection IDs (4c): ours are drawn from the random source - with config.steer, the first four
- * octets name config.worker to a classic BPF program on the server's SO_REUSEPORT group (f = M' x
+ * octets name config.worker to a classic BPF program on the server's SO_REUSEPORT group ((6a)
+ * httpasm_quic_steer_program makes it; f = M' x
  * ((worker << S) | random) mod 2^32; (f x M) mod 2^32 >> S = worker), each connection's IDs
  * unrelated to an observer without M - and issued once the handshake gives 1-RTT keys, up to
  * config.ids and the peer's active_connection_id_limit. A server's driver routes by them: each
@@ -7329,7 +7352,9 @@ typedef struct httpasm_exchange httpasm_exchange;   /* one request and its respo
  * connection. */
 typedef void (*httpasm_handler)(void *context, httpasm_exchange *exchange);
 
-/* The server's settings (80 octets). A zero field takes its default. */
+/* The server's settings (96 octets). A zero field takes its default. (M4 step 6a: the IPv4-only
+ * bind_address became address4 beside address6 and scope_id - which families listen is
+ * HTTPASM_SERVER_IPV4's rule, below.) */
 typedef struct httpasm_server_options {
     httpasm_handler handler;    /* one of handler and ring_slots, exactly */
     void *context;              /* passed to the handler */
@@ -7337,13 +7362,16 @@ typedef struct httpasm_server_options {
     uint32_t workers;           /* worker threads; default: the CPUs this process may run on */
     uint32_t idle_timeout_ms;   /* a connection idle, or a request head not complete, this long
                                    is closed; default 60000 (see min_data_rate) */
-    uint32_t bind_address;      /* IPv4, network byte order; 0 is 0.0.0.0 */
-    uint16_t port;              /* 0: any free port (httpasm_server_port tells which) */
+    uint32_t address4;          /* (6a) the IPv4 address to listen on, network byte order (0:
+                                   0.0.0.0); whether IPv4 listens: HTTPASM_SERVER_IPV4 */
+    uint16_t port;              /* 0: any free port (httpasm_server_port tells which); every
+                                   family listens on the same port */
     uint16_t flags;             /* HTTPASM_SERVER_* */
     httpasm_h1_limits limits;   /* the heads' limits */
     uint32_t min_data_rate;     /* octets a second a transfer must keep to outlive the idle
                                    timeout; default 240 (ASP.NET Core Kestrel's) */
-    uint32_t reserved;
+    uint32_t scope_id;          /* (6a) address6's interface index, which a link-local address
+                                   (fe80::/10) needs; 0 otherwise */
     /* HTTPS (M2 step 5): every connection speaks TLS 1.3 under this configuration, initialized
      * by httpasm_tls13_server_config_init (its memory set), outliving the server and left as
      * init made it while the server runs; NULL: cleartext, as before (HTTP/1.1, and HTTP/2 with
@@ -7371,6 +7399,8 @@ typedef struct httpasm_server_options {
     uint16_t refusal_status;    /* a full ring's HTTP/1.1 answer: 0 = 503 (RFC 9110 15.6.4), or
                                    400-599 (429: RFC 6585 4) */
     uint16_t refusal_retry_after; /* its Retry-After field, in seconds; 0: none */
+    uint8_t address6[16];       /* (6a) the IPv6 address to listen on, network byte order (all
+                                   zero: ::); whether IPv6 listens: HTTPASM_SERVER_IPV6 */
 } httpasm_server_options;
 
 /* (ring_slots) Takes up to max exchanges from worker's ring into out, waiting while the ring
@@ -7416,13 +7446,30 @@ uint32_t httpasm_server_workers(const httpasm_server *server);
  * raise the limit (ulimit -l, systemd's LimitMEMLOCK=) for large or many servers, and check
  * httpasm_server_io. */
 #define HTTPASM_SERVER_URING        0x0001
+
+/* (M4 step 6a) The address families the server listens on, every one on the same port, each with
+ * its own socket per worker (an IPv6 one is IPV6_V6ONLY: IPv4 never reaches it as a mapped address).
+ * HTTPASM_SERVER_IPV4 listens on address4, HTTPASM_SERVER_IPV6 on address6. With neither flag, each
+ * family whose address is set (not all zero) listens; with neither address set either, both listen
+ * on their unspecified addresses (0.0.0.0 and ::), IPv6 left out where the kernel has none (its
+ * socket refused with EAFNOSUPPORT: httpasm_server_listening tells). A family that cannot listen
+ * otherwise fails the start (EADDRNOTAVAIL for an address no interface holds, EAFNOSUPPORT ...).
+ * Footgun: naming one family's address (an IPv4 loopback, say) listens on that family alone - so
+ * that a server told 127.0.0.1 never listens on every IPv6 interface; name both addresses, or set
+ * both flags, to serve both families on specific addresses. Unknown flags make create fail
+ * (-EINVAL). */
+#define HTTPASM_SERVER_IPV4         0x0002
+#define HTTPASM_SERVER_IPV6         0x0004
 #define HTTPASM_SERVER_IO_NONE      0   /* httpasm_server_io: not running */
 #define HTTPASM_SERVER_IO_EPOLL     1   /* every worker on epoll */
 #define HTTPASM_SERVER_IO_URING     2   /* every worker on its own io_uring */
 #define HTTPASM_SERVER_IO_MIXED     3   /* some workers on io_uring, the others on epoll */
 
-/* A server with these options, not started. NULL on failure, with *error = -EINVAL (no handler),
- * -ENOMEM, or -EMFILE/-ENFILE (no descriptor left for a worker's eventfd); error may be NULL. */
+/* A server with these options, not started. NULL on failure, with *error = -EINVAL (not exactly one
+ * of handler and ring_slots, ring_slots not a power of two from 16 to 65536, a refusal_status that is
+ * neither 0 nor 400-599, a TLS configuration init has not filled, or (6a) a flag this library does
+ * not know), -ENOMEM, or -EMFILE/-ENFILE (no descriptor left for a worker's eventfd); error may be
+ * NULL. */
 httpasm_server *httpasm_server_create(const httpasm_server_options *options, int *error);
 
 /* Opens every worker's socket and starts its thread. 0, or -errno (EADDRINUSE, ...): on failure
@@ -7437,6 +7484,11 @@ uint16_t httpasm_server_port(const httpasm_server *server);
  * some: see HTTPASM_SERVER_URING's footgun), or HTTPASM_SERVER_IO_NONE when not running. A call
  * racing httpasm_server_stop may see _MIXED as the workers exit. */
 uint32_t httpasm_server_io(const httpasm_server *server);
+
+/* (M4 step 6a) The address families the running server listens on: HTTPASM_SERVER_IPV4 and
+ * HTTPASM_SERVER_IPV6 bits - what the options asked for, less IPv6 where the server was left to
+ * choose and the kernel has none (HTTPASM_SERVER_IPV4's rule); 0 when the server is not running. */
+uint32_t httpasm_server_listening(const httpasm_server *server);
 
 /* Stops accepting, lets exchanges in flight finish for up to 5 seconds (deferred ones too, even
  * when their client is gone), closes every connection, and returns when every worker has

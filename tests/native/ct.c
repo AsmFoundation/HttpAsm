@@ -63,7 +63,8 @@
  * QUIC's packet protection (quic(), M4 step 2: keys and their next generation from a secret
  * traffic secret, header protection masks, packets sealed with secret payloads, unprotected and
  * opened, a forged one refused, stateless reset tokens and address tokens under secret keys; M4 step
- * 4c's worker steering: a stateless Retry's new ID drawn under the secret multiplier's inverse; M4 step
+ * 4c's worker steering: a stateless Retry's new ID drawn under the secret multiplier's inverse, and
+ * (6a) the classic BPF steering program made from the secret multiplier itself; M4 step
  * 4d's key update chained as a connection chains it - generation 2 made from the next secret the
  * first update wrote, a packet sealed and opened under it - the connection's own key update code
  * (quic/quic_rekey.asm) touching its secrets only to copy them and to hand them to this update);
@@ -3713,7 +3714,11 @@ static int quic_steering_draw(void *context, uint8_t *out, size_t length)
  * even M has no inverse, and Newton's iteration - runs once, at configuration, on a value whose parity is public by
  * that rule). M itself stays defined: an ID's draw only tests whether steering is on. Once the Retry is published,
  * its ID must name the worker to the classic BPF program's (f x M) >> S. M is 3 mod 8 - right in 3 bits at
- * Newton's start, so the inverse here takes every step, as config_init's does.
+ * Newton's start, so the inverse here takes every step, as config_init's does. (M4 step 6a) Then the steering
+ * program made from M with every bit secret but its lowest (odd by the rule: memcheck follows definedness bit by
+ * bit, so ORing a defined 1 into the secret value makes that bit alone public): httpasm_quic_steer_program tests the
+ * parity and copies M into its multiply - no other bit may reach a branch or an address; the program, published,
+ * must carry M whole.
  *   token_key  the case's address token key (initialized; still secret); tier  the tier's name, for messages. */
 static void quic_steering(const httpasm_aes_gcm_key *token_key, const char *tier)
 {
@@ -3758,6 +3763,19 @@ static void quic_steering(const httpasm_aes_gcm_key *token_key, const char *tier
         uint32_t f = (uint32_t)id[0] << 24 | (uint32_t)id[1] << 16 | (uint32_t)id[2] << 8 | id[3];
         expect((f * steered.steer) >> 28 == 5, "the steered ID's worker", tier);
     }
+
+    /* (6a) the steering program: M secret but for its parity */
+    static uint8_t program[HTTPASM_QUIC_STEER_LENGTH * 8];
+    static uint32_t multiplier;
+    multiplier = steered.steer;
+    secret(&multiplier, sizeof multiplier);
+    multiplier |= 1u;                               /* the lowest bit defined again (odd: public by the rule) */
+    int written = httpasm_quic_steer_program(multiplier, 28, program);
+    expect(written == HTTPASM_QUIC_STEER_LENGTH, "quic_steer_program", tier);
+    public(program, sizeof program);
+    uint32_t k;
+    memcpy(&k, program + 7 * 8 + 4, sizeof k);      /* the multiply's constant (quic_steer.asm's STEER_MUL) */
+    expect(k == steered.steer, "the steering program's multiplier", tier);
 }
 
 /* ---- QUIC's packet protection (quic/quic_protect.asm, M4 step 2) -------------------------------
