@@ -46,6 +46,20 @@
  * updates once lost packets on OpenSSL's side, lose none since 5a: a white-box look at the end of those transfers found
  * every window still in slow start.)
  *
+ * (5d) Careful Resume (RFC 9959) with OpenSSL's client returning: OpenSSL 3.5.9's QUIC client keeps the newest NEW_TOKEN
+ * token per server address in its SSL_CTX (ssl/quic/quic_impl.c's token store) and puts it in its next connection's
+ * Initial. Two stream cases share one SSL_CTX against our server configured for Careful Resume (and a claims register):
+ * the first echoes 3 MiB - our server observes what its round trips deliver and its NEW_TOKEN tokens carry it -, the
+ * second, the client returning, must be armed by the newest token at accept (our server in the Reconnaissance Phase as
+ * the handshake starts) and echo its 3 MiB whole. Both run over a path with a round trip: our datagrams go into the pair
+ * 20 ms after our send made them (over the bare pair every round trip is one burst of the pacer's - the acknowledgment
+ * of a round's first packet comes back at once - so no round delivers past the initial window and no token carries an
+ * observation: right for a path of no round trip, and no test of the resume). The returning case also requires our
+ * server to have jumped - the Unvalidated Phase among the phases it went through (conn.inc's .cr_phase, read white-box
+ * after each call): over the 20 ms path both connections' least round trips are the delay's, so the jump's judging
+ * (RFC 9959 3.2-6.5.1: within half to ten times of saved_rtt) passes wherever the case runs. The phases, the token the
+ * client's first Initial carried and our observation are printed for the record.
+ *
  * Each case pairs one of our connections with one OpenSSL QUIC object and moves datagrams between them as a network
  * would: what OpenSSL writes into its end of the pair is read from ours and given to our connection (httpasm_quic_accept
  * for a server's first datagram, else httpasm_quic_receive); what our connection sends (httpasm_quic_send's bursts, cut
@@ -214,6 +228,10 @@ static httpasm_tls13_client_config tls_client;
 static uint8_t certificate[4096];
 static httpasm_quic_config server_config, client_config, client_v2_config;
 static httpasm_quic_config server_cubic_config, client_cubic_config;   /* (5c) CUBIC, its own slow start (HyStart++) */
+/* (5d) Our server with Careful Resume, and its claims register (a 0-RTT replay filter's shape, on the connections' clock
+ * in milliseconds - CLOCK_MONOTONIC's: started at 0, its first two generations, which refuse every claim, long gone). */
+static httpasm_quic_config server_resume_config;
+static uint8_t resume_claims[64 + 8 * 64] __attribute__((aligned(64)));
 
 /* The path our connections see (the addresses bind our server's tokens; the pair carries none). */
 static const httpasm_quic_path path = { .local = { .family = 2, .port = 443, .address = { 127, 0, 0, 1 } },
@@ -288,9 +306,14 @@ static int our_configs(void)
     server_cubic_config.cc = HTTPASM_QUIC_CC_CUBIC;
     client_cubic_config = client_config;
     client_cubic_config.cc = HTTPASM_QUIC_CC_CUBIC;
+    server_resume_config = server_config;
+    server_resume_config.flags |= HTTPASM_QUIC_CF_RESUME;
+    server_resume_config.resume_claims = (httpasm_tls13_replay *)resume_claims;
+    if (httpasm_tls13_replay_init((httpasm_tls13_replay *)resume_claims, sizeof resume_claims, 10000, 0) != 0)
+        return -1;
     return httpasm_quic_config_init(&server_config) != 0 || httpasm_quic_config_init(&client_config) != 0
                    || httpasm_quic_config_init(&client_v2_config) != 0 || httpasm_quic_config_init(&server_cubic_config) != 0
-                   || httpasm_quic_config_init(&client_cubic_config) != 0
+                   || httpasm_quic_config_init(&client_cubic_config) != 0 || httpasm_quic_config_init(&server_resume_config) != 0
                ? -1
                : 0;
 }
@@ -329,7 +352,26 @@ struct ours {
      * many went lost. */
     int drop;
     uint64_t datagrams, dropped;
+    /* (5d) Careful Resume's phase right after accept (1: the Reconnaissance Phase - a token armed it), and every phase
+     * seen after a call (bit p: phase p); the token the client's first Initial carried, octets (0: none). */
+    int armed_phase, phases;
+    uint64_t first_token;
+    /* (5d) A one-way delay on our datagrams (0: none): each goes into the pair delay_us after our send made it - a ring of
+     * them, which the pump flushes as each falls due (a full ring writes at once). */
+    uint64_t delay_us;
+    struct held_datagram { uint64_t due; size_t n; uint8_t octets[1500]; } *held;
+    size_t held_head, held_count;
 };
+enum { HELD_MAX = 8192 };                   /* (5d) our datagrams the delay holds at once at most */
+
+/* (5d) Careful Resume's phase, white-box: conn.inc's .cr_phase (0 none, 1 Reconnaissance, 2 Unvalidated, 3 Validating,
+ * 4 Safe Retreat) - the build stops here when the connection's layout moves. */
+enum { CONN_CR_PHASE = 8952, CONN_OBS_CWND = 8936, CONN_OBS_TOLD = 8944 };
+_Static_assert(HTTPASM_QUIC_CONNECTION_SIZE == 8960, "conn.inc's layout moved: update CONN_CR_PHASE");
+static int cr_phase(const httpasm_quic_connection *c)
+{
+    return ((const uint8_t *)c)[CONN_CR_PHASE];
+}
 
 /* our_events: one call's events into the case's record; (4b) each STREAM event's octets kept, consumed at once, and
  * echoed when the case asks. */
@@ -399,6 +441,8 @@ static int our_take(struct ours *o, uint8_t *datagram, size_t n, BIO *wbio)
                 send_ours(wbio, retry, (size_t)r);
             return 0;
         }
+        if (httpasm_quic_header(datagram, n, 8, &view) == 0 && view.type == HTTPASM_QUIC_PACKET_INITIAL)
+            o->first_token = view.token_length;     /* (5d) */
         int answer = httpasm_quic_accept(o->c, o->config, o->memory, o->config->memory, datagram, n, &path,
                                          HTTPASM_QUIC_ECN_NOT_ECT, now);
         if (tracing)
@@ -406,6 +450,8 @@ static int our_take(struct ours *o, uint8_t *datagram, size_t n, BIO *wbio)
         if (answer == -1)
             return -1;
         o->started = 1;
+        o->armed_phase = cr_phase(o->c);    /* (5d) */
+        o->phases |= 1 << o->armed_phase;
         if (answer == -2)
             o->closed = 1;
         return 0;
@@ -416,6 +462,7 @@ static int our_take(struct ours *o, uint8_t *datagram, size_t n, BIO *wbio)
         fprintf(stderr, "  ours: receive of %zu octets (first %02x) answered %lld, state %d\n", n, datagram[0], (long long)count,
                 httpasm_quic_state(o->c));
     our_events(o, events, count);
+    o->phases |= 1 << cr_phase(o->c);       /* (5d) */
     return 0;
 }
 
@@ -443,10 +490,19 @@ static void our_send(struct ours *o, BIO *wbio)
                 o->dropped++;                   /* (5c) lost on the way */
                 continue;
             }
+            if (o->delay_us != 0 && o->held != NULL && o->held_count < HELD_MAX && size <= sizeof o->held[0].octets) {
+                /* (5d) held for the path's delay: the pump writes it when due */
+                struct held_datagram *h = &o->held[(o->held_head + o->held_count++) % HELD_MAX];
+                h->due = now + o->delay_us;
+                h->n = (size_t)size;
+                memcpy(h->octets, out + at, (size_t)size);
+                continue;
+            }
             int written = send_ours(wbio, out + at, (size_t)size);
             if (tracing)
                 fprintf(stderr, "  ours: sent %llu octets (first %02x), written %d\n", (unsigned long long)size, out[at], written);
         }
+        o->phases |= 1 << cr_phase(o->c);   /* (5d) */
     }
 }
 
@@ -478,6 +534,7 @@ static void our_finish(struct ours *o)
     free(o->c);
     free(o->memory);
     free(o->kept);                      /* (after the wipe: the echo's writes referenced it until then) */
+    free(o->held);                      /* (5d) */
 }
 
 /* ---- the cases ---- */
@@ -488,6 +545,14 @@ static int pump(struct ours *o, BIO *ours_end)
 {
     static uint8_t datagram[65536];
     int moved = 0;
+    /* (5d) our datagrams the path's delay held, written as each falls due */
+    uint64_t now = now_us();
+    while (o->held_count > 0 && o->held[o->held_head].due <= now) {
+        send_ours(ours_end, o->held[o->held_head].octets, o->held[o->held_head].n);
+        o->held_head = (o->held_head + 1) % HELD_MAX;
+        o->held_count--;
+        moved++;
+    }
     for (;;) {
         int n = BIO_read(ours_end, datagram, sizeof datagram);
         if (n <= 0)
@@ -687,12 +752,17 @@ static void record_4c(const struct ours *o)
  * order, each tried at every turn until it is taken ((5a) unspaced: recovery carries what an update loses), the
  * request written 8 KiB a turn with a 2 ms pause - and the case also requires all three taken (the file's header).
  * (5c) ours: our server's configuration (its congestion controller and slow start); drop: one datagram of our server's
- * in drop lost on the way once connected (0: none) - and the case also requires that some were. */
-static void their_client_stream(const char *name, int rebind, int updates, const httpasm_quic_config *ours, int drop)
+ * in drop lost on the way once connected (0: none) - and the case also requires that some were. (5d) shared: OpenSSL's
+ * SSL_CTX for the client (its token store: a client returning to our server), kept for the caller - NULL: one of the
+ * case's own; returning: the case also requires our server armed for Careful Resume at accept (the token OpenSSL's
+ * client brought carried an observation) and to have jumped (the Unvalidated Phase seen); with a configuration that
+ * resumes, the path has a 20 ms round trip (the file's header) and the phases our server went through are printed. */
+static void their_client_stream(const char *name, int rebind, int updates, const httpasm_quic_config *ours, int drop,
+                                SSL_CTX *shared, int returning)
 {
     struct ours o;
     BIO *theirs_end = NULL, *ours_end = NULL;
-    SSL_CTX *ctx = SSL_CTX_new(OSSL_QUIC_client_method());
+    SSL_CTX *ctx = shared != NULL ? shared : SSL_CTX_new(OSSL_QUIC_client_method());
     if (ctx == NULL || our_start(&o, ours, 1) != 0 || !pair(&theirs_end, &ours_end)
         || (o.kept = malloc(REQUEST_LENGTH)) == NULL) {
         report(name, "the setup");
@@ -700,6 +770,14 @@ static void their_client_stream(const char *name, int rebind, int updates, const
     }
     o.drop = drop;
     o.echo = 1;
+    if (ours->flags & HTTPASM_QUIC_CF_RESUME) {
+        /* (5d) a path with a round trip (the file's header) */
+        o.delay_us = 20000;
+        if ((o.held = malloc(sizeof *o.held * HELD_MAX)) == NULL) {
+            report(name, "the setup");
+            return;
+        }
+    }
     SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
     SSL *s = SSL_new(ctx);
     SSL_set_bio(s, theirs_end, theirs_end);
@@ -798,13 +876,30 @@ static void their_client_stream(const char *name, int rebind, int updates, const
     }
     if (verdict == NULL && drop != 0 && o.dropped == 0)
         verdict = "none of our server's datagrams was lost (5c)";
+    if (verdict == NULL && returning && o.armed_phase != 1) {
+        snprintf(why, sizeof why, "our server was not armed for Careful Resume at accept (phase %d)", o.armed_phase);
+        verdict = why;
+    } else if (verdict == NULL && returning && !(o.phases & (1 << 2))) {
+        snprintf(why, sizeof why, "our server never jumped (phases seen 0x%02x)", o.phases);
+        verdict = why;
+    }
     report(name, verdict);
     if (handshake == NULL)
         record_4c(&o);
+    if (ours->flags & HTTPASM_QUIC_CF_RESUME) {
+        uint64_t observed, told;
+        memcpy(&observed, (const uint8_t *)o.c + CONN_OBS_CWND, 8);
+        memcpy(&told, (const uint8_t *)o.c + CONN_OBS_TOLD, 8);
+        printf("  5d: the client's token %llu octets, Careful Resume at accept %d, phases seen 0x%02x (bit p: none 0, "
+               "Reconnaissance 1, Unvalidated 2, Validating 3, Safe Retreat 4), observed %llu, told %llu\n",
+               (unsigned long long)o.first_token, o.armed_phase, o.phases, (unsigned long long)observed,
+               (unsigned long long)told);
+    }
     SSL_free(st);
     SSL_free(s);
     BIO_free(ours_end);
-    SSL_CTX_free(ctx);
+    if (shared == NULL)
+        SSL_CTX_free(ctx);
     our_finish(&o);
 }
 
@@ -990,26 +1085,41 @@ int main(void)
                  "Negotiation, then refuses its parameters without version_information (RFC 9368 4-7#2)",
                  &client_v2_config, HTTPASM_QUIC_V1, HTTPASM_QUIC_VERSION_NEGOTIATION_ERROR);
     their_client_stream("quicossl: OpenSSL 3.5.9's QUIC client sends 3 MiB on a stream to our server, which echoes them", 0, 0,
-                        &server_config, 0);
+                        &server_config, 0, NULL, 0);
     their_server_stream("quicossl: our client sends 3 MiB on a stream to OpenSSL 3.5.9's QUIC server, which echoes them", 0, 0,
                         &client_config, 0);
     /* (4c) OpenSSL 3.5.9 moves nowhere and sends disable_active_migration: its client is moved by a NAT instead, and our
      * client's tries to move are refused (the file's header) */
     their_client_stream("quicossl: OpenSSL 3.5.9's QUIC client, NAT-rebound mid-transfer, is followed by our server, which "
-                        "validates its new address by OpenSSL's PATH_RESPONSE (4c: RFC 9000 9.3, 8.2)", 1, 0, &server_config, 0);
+                        "validates its new address by OpenSSL's PATH_RESPONSE (4c: RFC 9000 9.3, 8.2)", 1, 0, &server_config, 0,
+                        NULL, 0);
     their_server_stream("quicossl: our client, told disable_active_migration by OpenSSL 3.5.9's QUIC server, never probes or "
                         "moves to another local address through its transfer (4c: RFC 9000 9-3#1)", 1, 0, &client_config, 0);
     /* (4d) the 1-RTT keys updated mid-transfer, both ways (the file's header) */
     their_client_stream("quicossl: OpenSSL 3.5.9's QUIC client updates its keys twice mid-transfer and our server once, and "
-                        "the 3 MiB come back whole (4d: RFC 9001 6)", 0, 1, &server_config, 0);
+                        "the 3 MiB come back whole (4d: RFC 9001 6)", 0, 1, &server_config, 0, NULL, 0);
     their_server_stream("quicossl: our client updates its keys twice mid-transfer and OpenSSL 3.5.9's QUIC server once, and "
                         "the 3 MiB come back whole (4d: RFC 9001 6)", 0, 1, &client_config, 0);
     /* (5c) CUBIC and HyStart++ over a pair that loses one of our datagrams in 50 (the file's header) */
     their_client_stream("quicossl: OpenSSL 3.5.9's QUIC client sends 3 MiB on a stream to our server on CUBIC and HyStart++, "
                         "one of whose datagrams in 50 is lost, and gets them back whole (5c: RFC 9438, RFC 9406)", 0, 0,
-                        &server_cubic_config, 50);
+                        &server_cubic_config, 50, NULL, 0);
     their_server_stream("quicossl: our client on CUBIC and HyStart++, one of whose datagrams in 50 is lost, sends 3 MiB on a "
                         "stream to OpenSSL 3.5.9's QUIC server and gets them back whole (5c: RFC 9438, RFC 9406)", 0, 0,
                         &client_cubic_config, 50);
+    /* (5d) Careful Resume: one SSL_CTX's client twice to our server, the second bringing the newest token (the file's
+     * header) */
+    SSL_CTX *returning = SSL_CTX_new(OSSL_QUIC_client_method());
+    if (returning == NULL) {
+        report("quicossl: Careful Resume's SSL_CTX", "SSL_CTX_new");
+    } else {
+        their_client_stream("quicossl: OpenSSL 3.5.9's QUIC client sends 3 MiB to our server on Careful Resume, which echoes "
+                            "them and tells its observation in its NEW_TOKEN tokens (5d: RFC 9959 3.1)", 0, 0,
+                            &server_resume_config, 0, returning, 0);
+        their_client_stream("quicossl: OpenSSL 3.5.9's QUIC client returns with our newest token, which arms our server's "
+                            "Careful Resume, and its 3 MiB come back whole (5d: RFC 9959 3.2)", 0, 0, &server_resume_config,
+                            0, returning, 1);
+        SSL_CTX_free(returning);
+    }
     return failures != 0 ? 1 : 0;
 }

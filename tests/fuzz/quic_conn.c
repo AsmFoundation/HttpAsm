@@ -4,7 +4,8 @@
  * step 4c: quic_cid.asm, quic_path.asm - connection IDs, paths, migration, DPLPMTUD; step 4d: quic_rekey.asm - the key
  * update both ways, the idle timeout, PING; step 5a: quic_loss.asm - loss detection, the probe timeout, what lost and
  * probed packets carried sent again; step 5b: quic_cc.asm - the congestion window, the pacer, ECN; step 5c: CUBIC and
- * HyStart++), both roles, fed datagrams as a network hands them over (httpasm_quic_accept, httpasm_quic_receive) -
+ * HyStart++; step 5d: quic_resume.asm - Careful Resume), both roles, fed datagrams as a network hands them over
+ * (httpasm_quic_accept, httpasm_quic_receive) -
  * a hostile peer's datagrams, raw or sealed under the peer's real keys, after any prefix of a real connection between
  * our client and our server - each followed by the connection's own send and timers, its events taken by an
  * application (below).
@@ -12,7 +13,12 @@
  * The input: its first octet names the mode (below, its value mod 6) and (5c) the connection's congestion controller and
  * slow start (its value / 6, mod 4: 0 NewReno and the standard slow start - the recording's own, so the seeds keep their
  * meaning -, 1 CUBIC and HyStart++, 2 CUBIC and the standard slow start, 3 NewReno and HyStart++: the prefix replays the
- * same, no congestion event and no CSS coming before the handshake ends); then segments until the input ends, each one
+ * same, no congestion event and no CSS coming before the handshake ends) - and (5d) with (its value / 24) odd, Careful
+ * Resume: a server configured with HTTPASM_QUIC_CF_RESUME (and a claims register), armed at accept white-box as a NEW_TOKEN
+ * token with an observation would arm it (saved_cwnd 400 datagrams, saved_rtt 1.5 ms, the observation's time the
+ * accept's: the token's own judging - ha_quic_cr_arm - is the C# tests'; the fuzzer's subject is the phases under a
+ * hostile peer), its application writing a 192 KiB response on a stream of its own once CONNECTED, so its window fills
+ * and the jump comes; a client's variant is the same as without; then segments until the input ends, each one
  * datagram given to the connection under test, after which it sends what it owes and runs its timers. A segment's
  * first octet h says what the datagram is:
  *   h < 0x80          raw: a 2-octet big-endian length and that many octets (cut to what remains); (4c) a length of 0
@@ -89,7 +95,10 @@
  *     four, and each space's validated counts within what was marked (ECT(0) no more than our marked packets, ECT(1)
  *     none); (5c) HyStart++'s state slow start or CSS, its CSS rounds under five while it runs (the threshold
  *     infinite); CUBIC's flags its two, |K| below 2^32 us, W_est never past 2^48 octets, the ECN hold's doublings 30 at
- *     most;
+ *     most; (5d) Careful Resume's phase one of its five and its flags its three; without HTTPASM_QUIC_CF_RESUME no phase
+ *     and no observation; the set unchanged while a phase runs; the Unvalidated Phase's window the jump, min(saved_cwnd /
+ *     2, 2^48); PipeSize within the window's ceiling; Safe Retreat's window never raised from one call to the next; the
+ *     value a token last carried none, or four initial windows of the smallest PLPMTU or more (48,000 octets);
  *     each burst's mark Not-ECT or ECT(0);
  *   - (4d) httpasm_quic_update_keys answering 0 or -1; httpasm_quic_ping 0 exactly when the connection is connected,
  *     else -1; a CLOSED with EF_IDLE carrying that flag alone, no error and no frame type, the connection closed by
@@ -104,7 +113,8 @@
  *   - no read past a datagram (each placed against an inaccessible page, copied afresh: packets are opened in place)
  *     and no write past the connection's memory or the output (each ends against an inaccessible page).
  * With HTTPASM_FUZZ_SEEDS set to a directory, setup also writes the seeds there: for each mode its recorded continuation
- * spelled out as raw segments, and its 0xC0 form.
+ * spelled out as raw segments, and its 0xC0 form - (5c) under CUBIC with HyStart++ too, and (5d) the server modes' with
+ * Careful Resume.
  */
 #include "fuzz.h"
 
@@ -162,14 +172,20 @@ static httpasm_quic_config server_config, client_config;
 /* (5c) The configurations the connection under test runs, by the input's first octet / 6 mod 4: [0] the recording's
  * (NewReno, the standard slow start), [1] CUBIC and HyStart++, [2] CUBIC and the standard slow start, [3] NewReno and
  * HyStart++ - config_init's copies of server_config and client_config (the same memory: congestion control's state is a
- * connection's whatever the controller). test_config: the current input's, for the role under test. */
-static httpasm_quic_config server_variants[4], client_variants[4];
+ * connection's whatever the controller) - and (5d) [4] to [7] the same with Careful Resume on the server (first octet / 24
+ * odd). test_config: the current input's, for the role under test. */
+static httpasm_quic_config server_variants[8], client_variants[8];
 static const httpasm_quic_config *test_config;
 static const uint32_t variant_cc[4] = { HTTPASM_QUIC_CC_NEWRENO, HTTPASM_QUIC_CC_CUBIC, HTTPASM_QUIC_CC_CUBIC,
                                         HTTPASM_QUIC_CC_NEWRENO };
 static const uint32_t variant_slow_start[4] = { HTTPASM_QUIC_SLOW_START_STANDARD, HTTPASM_QUIC_SLOW_START_HYSTART,
                                                 HTTPASM_QUIC_SLOW_START_STANDARD, HTTPASM_QUIC_SLOW_START_HYSTART };
 static uint64_t server_counter, client_counter;     /* each role's draws: reset for every connection */
+/* (5d) Careful Resume's claims register (config.resume_claims: a 0-RTT replay filter's shape) - required by config_init with
+ * HTTPASM_QUIC_CF_RESUME, unused by the white-box arming - and the large response its variants' server writes. */
+static uint8_t resume_claims[64 + 8 * 64] __attribute__((aligned(64)));
+static uint8_t response[192 * 1024];
+static int resuming;                                /* the current input's server resumes (its variant's) */
 static httpasm_quic_connection under_test __attribute__((aligned(16)));
 static uint8_t *memory_room;                        /* the larger role's memory, its end against a guard page */
 static size_t room_size;
@@ -304,7 +320,14 @@ static uint64_t act(httpasm_quic_connection *c, struct app *a, int server, const
 {
     for (int64_t i = 0; i < count; i++) {
         const httpasm_quic_event *e = &events[i];
-        if (e->kind == HTTPASM_QUIC_EVENT_CONNECTED && !server && !a->requested) {
+        if (e->kind == HTTPASM_QUIC_EVENT_CONNECTED && server && resuming && !a->requested) {
+            /* (5d) the resuming server's response: its window fills, so a confirmed Reconnaissance jumps */
+            a->requested = 1;
+            int64_t uni = httpasm_quic_stream_open(c, 1);
+            int wrote = uni < 0 ? -2 : httpasm_quic_stream_write(c, (uint64_t)uni, response, sizeof response, 1);
+            h = mix(h, &uni, 8);
+            h = mix(h, &wrote, 4);
+        } else if (e->kind == HTTPASM_QUIC_EVENT_CONNECTED && !server && !a->requested) {
             a->requested = 1;
             int64_t bidi = httpasm_quic_stream_open(c, 0);
             int64_t uni = httpasm_quic_stream_open(c, 1);
@@ -501,7 +524,7 @@ static size_t peer_datagrams(int server, size_t *list)
 
 /* write_seeds: each mode's recorded continuation as raw segments (and as 0xC0's) into a directory - (5c) under the
  * recording's NewReno and standard slow start, and again under CUBIC with HyStart++ (the first octet the mode + 6:
- * mode<m>-cubic-*.bin). */
+ * mode<m>-cubic-*.bin) - and (5d) a server mode's again with Careful Resume (the mode + 24: mode<m>-resume-*.bin). */
 static void write_seeds(const char *dir)
 {
     if (mkdir(dir, 0755) != 0 && errno != EEXIST)
@@ -510,9 +533,12 @@ static void write_seeds(const char *dir)
     for (int m = 0; m < 6; m++) {
         size_t list[RECORDED_MAX];
         size_t count = peer_datagrams(modes[m].server, list);
-        for (int form = 0; form < 4; form++) {      /* (5c) forms 2 and 3: 0 and 1 under CUBIC with HyStart++ */
+        for (int form = 0; form < 6; form++) {      /* (5c) forms 2 and 3: 0 and 1 under CUBIC with HyStart++; (5d) 4
+                                                       and 5 with Careful Resume, a server mode's alone */
+            if (form >= 4 && !modes[m].server)
+                continue;
             size_t n = 0;
-            seed[n++] = (uint8_t)(m + (form >= 2 ? 6 : 0));
+            seed[n++] = (uint8_t)(m + (form >= 4 ? 24 : form >= 2 ? 6 : 0));
             for (size_t i = modes[m].prefix; i < count; i++) {
                 const struct datagram *d = &recorded[list[i]];
                 if (form % 2 == 1) {
@@ -526,7 +552,8 @@ static void write_seeds(const char *dir)
                 n += d->length;
             }
             char path[512];
-            static const char *const names[4] = { "raw", "recorded", "cubic-raw", "cubic-recorded" };
+            static const char *const names[6] = { "raw", "recorded", "cubic-raw", "cubic-recorded", "resume-raw",
+                                                  "resume-recorded" };
             snprintf(path, sizeof path, "%s/mode%d-%s.bin", dir, m, names[form]);
             FILE *f = fopen(path, "wb");
             if (f == NULL || fwrite(seed, 1, n, f) != n || fclose(f) != 0)
@@ -605,16 +632,26 @@ static void setup(void)
     client_config.random_context = &client_counter;
     if (httpasm_quic_config_init(&client_config) != 0)
         abort();
-    /* (5c) each pair's configurations, from the recording's: the same memory, so the room fits every one */
-    for (int v = 0; v < 4; v++) {
+    /* (5c) each pair's configurations, from the recording's: the same memory, so the room fits every one; (5d) the last
+     * four with Careful Resume on the server, its claims register started far before the clock (its first generation,
+     * which refuses everything, long past) */
+    if (httpasm_tls13_replay_init((httpasm_tls13_replay *)resume_claims, sizeof resume_claims, 10000, 0) != 0)
+        abort();
+    for (int v = 0; v < 8; v++) {
         server_variants[v] = server_config;
         client_variants[v] = client_config;
-        server_variants[v].cc = client_variants[v].cc = variant_cc[v];
-        server_variants[v].slow_start = client_variants[v].slow_start = variant_slow_start[v];
+        server_variants[v].cc = client_variants[v].cc = variant_cc[v % 4];
+        server_variants[v].slow_start = client_variants[v].slow_start = variant_slow_start[v % 4];
+        if (v >= 4) {
+            server_variants[v].flags |= HTTPASM_QUIC_CF_RESUME;
+            server_variants[v].resume_claims = (httpasm_tls13_replay *)resume_claims;
+        }
         if (httpasm_quic_config_init(&server_variants[v]) != 0 || httpasm_quic_config_init(&client_variants[v]) != 0
             || server_variants[v].memory != server_config.memory || client_variants[v].memory != client_config.memory)
             abort();
     }
+    for (size_t i = 0; i < sizeof response; i++)
+        response[i] = (uint8_t)(i * 13 + 5);
     room_size = server_config.memory > client_config.memory ? server_config.memory : client_config.memory;
     memory_room = guarded(room_size);
     out = guarded(OUT_ROOM);
@@ -668,6 +705,8 @@ struct life {
     size_t live_id_length;                          /*      its octets (0: none) */
     int64_t live_id_number;
     int generation;                                 /* (4d) the forged peer's 1-RTT key generation (0-3) */
+    int retreat;                                    /* (5d) the last check found Safe Retreat ... */
+    uint64_t retreat_cwnd;                          /*      ... at this window */
 };
 
 /* seen: the stream's entry, claimed on its first event; NULL once SEEN_MAX streams are followed (later ones go
@@ -786,8 +825,13 @@ enum { CONN_SPACES = 4160, SPACE_SIZE = 104, SPACE_SENT = 72, SPACE_HEAD = 80, S
         * CUBIC's flags, the ECN hold's doublings; CB_* */
        CONN_SSTHRESH = 8496, CONN_CC_ALGORITHM = 8730, CONN_SLOW_START = 8733, CONN_CUBIC_K = 8752, CONN_CUBIC_WEST = 8768,
        CONN_HS_CSS_ROUNDS = 8844, CONN_HS_STATE = 8845, CONN_CUBIC_FLAGS = 8846, CONN_ECN_BACKOFF = 8847,
-       CB_EPOCH = 0x01, CB_RESTART = 0x02 };
-_Static_assert(HTTPASM_QUIC_CONNECTION_SIZE == 8848, "conn.inc's layout moved: update recovery_rules' offsets");
+       CB_EPOCH = 0x01, CB_RESTART = 0x02,
+       /* (5d) conn.inc's 5d tail: the set, PipeSize, the observation's told value, the phase and its flags; CR_* */
+       CONN_CR_SAVED_CWND = 8848, CONN_CR_SAVED_RTT = 8856, CONN_CR_SAVED_AT = 8864, CONN_CR_PIPE = 8872,
+       CONN_OBS_ACKED = 8928, CONN_OBS_CWND = 8936, CONN_OBS_TOLD = 8944, CONN_CR_PHASE = 8952, CONN_CR_FLAGS = 8953,
+       CR_NONE = 0, CR_RECON = 1, CR_UNVALIDATED = 2, CR_RETREAT = 4, CR_FLAGS_ALL = 0x07,
+       SAVED_CWND = 400 * MIN_DATAGRAM, SAVED_RTT = 1500 };
+_Static_assert(HTTPASM_QUIC_CONNECTION_SIZE == 8960, "conn.inc's layout moved: update recovery_rules' offsets");
 
 /* recovery_rules: (5a) recovery's counts against the records they count, after a call returned: the bytes in flight
  * exactly the octets of the in-flight records not released - (5b) of those sent under the current path generation: a move
@@ -798,7 +842,7 @@ _Static_assert(HTTPASM_QUIC_CONNECTION_SIZE == 8848, "conn.inc's layout moved: u
  * forgotten with its space) going through ha_quic_record_release once. Read through memcpy: the connection's memory is
  * the library's, its fields at offsets no C struct here declares. Hashes nothing: the counts follow from what the
  * outputs already hash. */
-static void recovery_rules(void)
+static void recovery_rules(struct life *l)
 {
     const uint8_t *c = (const uint8_t *)&under_test;
     uint64_t in_flight = 0, kept_bytes;
@@ -865,13 +909,40 @@ static void recovery_rules(void)
                && west <= 1ull << 48 && c[CONN_ECN_BACKOFF] <= 30,
                "CUBIC flags %#x, K %lld, W_est %llu, ECN hold doublings %u", c[CONN_CUBIC_FLAGS], (long long)k,
                (unsigned long long)west, c[CONN_ECN_BACKOFF]);
+    /* (5d) Careful Resume (the file's header): its phase and flags; nothing of it without the flag; the set kept; the
+     * jump's window; PipeSize's ceiling; Safe Retreat never raising the window; what a token carried */
+    uint64_t saved_cwnd, saved_rtt, pipe, obs_acked, obs_cwnd, told;
+    memcpy(&saved_cwnd, c + CONN_CR_SAVED_CWND, 8);
+    memcpy(&saved_rtt, c + CONN_CR_SAVED_RTT, 8);
+    memcpy(&pipe, c + CONN_CR_PIPE, 8);
+    memcpy(&obs_acked, c + CONN_OBS_ACKED, 8);
+    memcpy(&obs_cwnd, c + CONN_OBS_CWND, 8);
+    memcpy(&told, c + CONN_OBS_TOLD, 8);
+    int phase = c[CONN_CR_PHASE];
+    FUZZ_CHECK(phase <= CR_RETREAT && (c[CONN_CR_FLAGS] & ~CR_FLAGS_ALL) == 0, "Careful Resume phase %d, flags %#x", phase,
+               c[CONN_CR_FLAGS]);
+    if (!(test_config->flags & HTTPASM_QUIC_CF_RESUME))
+        FUZZ_CHECK(phase == CR_NONE && obs_acked == 0 && obs_cwnd == 0 && told == 0,
+                   "Careful Resume without the flag: phase %d, observation %llu (%llu in the round), told %llu", phase,
+                   (unsigned long long)obs_cwnd, (unsigned long long)obs_acked, (unsigned long long)told);
+    FUZZ_CHECK(phase == CR_NONE || (saved_cwnd == SAVED_CWND && saved_rtt == SAVED_RTT),
+               "phase %d with a set of %llu octets, %llu us", phase, (unsigned long long)saved_cwnd,
+               (unsigned long long)saved_rtt);
+    FUZZ_CHECK(phase != CR_UNVALIDATED || cwnd == SAVED_CWND / 2, "an unvalidated window of %llu octets",
+               (unsigned long long)cwnd);
+    FUZZ_CHECK(pipe <= 1ull << 48, "PipeSize %llu", (unsigned long long)pipe);
+    FUZZ_CHECK(!l->retreat || phase != CR_RETREAT || cwnd <= l->retreat_cwnd, "Safe Retreat raised the window from %llu to %llu",
+               (unsigned long long)l->retreat_cwnd, (unsigned long long)cwnd);
+    FUZZ_CHECK(told == 0 || told >= 4 * 10 * MIN_DATAGRAM, "a token carried %llu octets", (unsigned long long)told);
+    l->retreat = phase == CR_RETREAT;
+    l->retreat_cwnd = cwnd;
 }
 
 /* observe: one call's events and the state after it, checked and hashed; (5a) recovery's counts checked too.
  *   l  the life; server  the role; answer  the call's; events  its events; capacity  the array's size. */
 static void observe(struct life *l, int server, int64_t answer, const httpasm_quic_event *events, int capacity)
 {
-    recovery_rules();
+    recovery_rules(l);
     int state = httpasm_quic_state(&under_test);
     FUZZ_CHECK(state >= HTTPASM_QUIC_STATE_HANDSHAKE && state <= HTTPASM_QUIC_STATE_CLOSED, "state %d", state);
     FUZZ_CHECK(state >= l->state, "the state went back from %d to %d", l->state, state);
@@ -923,7 +994,7 @@ static void turn(struct life *l, int server, uint64_t time, int capacity)
         int closed = httpasm_quic_state(&under_test) == HTTPASM_QUIC_STATE_CLOSED;
         int64_t sent = httpasm_quic_send(&under_test, out, OUT_ROOM, time, &burst);
         FUZZ_CHECK(closed ? sent == -1 : sent >= 0, "send answered %lld (closed: %d)", (long long)sent, closed);
-        recovery_rules();                           /* (5a) each packet recorded and counted, or neither */
+        recovery_rules(l);                          /* (5a) each packet recorded and counted, or neither */
         l->hash = mix(l->hash, &sent, 8);
         if (sent <= 0)
             break;
@@ -978,6 +1049,16 @@ static int deliver(struct life *l, int server, const uint8_t *octets, size_t n, 
         if (answer == -1)
             return -1;
         l->started = 1;
+        if (resuming) {
+            /* (5d) armed as a NEW_TOKEN token with an observation arms it (quic_resume.asm's ha_quic_cr_arm): the set, its
+             * time the accept's, the Reconnaissance Phase - written into conn.inc's 5d tail */
+            uint8_t *c = (uint8_t *)&under_test;
+            uint64_t saved_cwnd = SAVED_CWND, saved_rtt = SAVED_RTT;
+            memcpy(c + CONN_CR_SAVED_CWND, &saved_cwnd, 8);
+            memcpy(c + CONN_CR_SAVED_RTT, &saved_rtt, 8);
+            memcpy(c + CONN_CR_SAVED_AT, &time, 8);
+            c[CONN_CR_PHASE] = CR_RECON;
+        }
         observe(l, server, 0, events, capacity);
     } else {
         int closed = httpasm_quic_state(&under_test) == HTTPASM_QUIC_STATE_CLOSED;
@@ -1105,8 +1186,9 @@ static size_t seal(const struct peer *p, int to_server, int level, int generatio
 static uint64_t run(const uint8_t *data, size_t size)
 {
     const struct mode *m = &modes[data[0] % 6];
-    int variant = (data[0] / 6) % 4;                /* (5c) the controller and slow start */
+    int variant = (data[0] / 6) % 4 + ((data[0] / 24) % 2) * 4;    /* (5c) the controller and slow start; (5d) resuming */
     test_config = m->server ? &server_variants[variant] : &client_variants[variant];
+    resuming = m->server && variant >= 4;
     const struct peer *p = m->server ? &of_client : &of_server;
     static struct life l;                           /* (static: its stream table is large for a stack frame) */
     l = (struct life){ .state = HTTPASM_QUIC_STATE_HANDSHAKE, .hash = 0xcbf29ce484222325ull, .live_id_number = -1 };

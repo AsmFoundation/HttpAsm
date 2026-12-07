@@ -7,7 +7,7 @@ namespace HttpAsm.Tests;
 /// and 5c's after it): what the tests of RFC 9002 7, RFC 9000 13.4, RFC 9438 and RFC 9406 check beside what goes on the
 /// wire - the window and its threshold, the recovery period's start, the pacer's bucket and its time, the ECN state and its
 /// counts, CUBIC's curve and HyStart++'s rounds. The offsets follow conn.inc's layout, which the connection's size pins
-/// (QuicConnTests checks HTTPASM_QUIC_CONNECTION_SIZE, 8,848: 5c's tail ends there), so a field added before them moves
+/// (QuicConnTests checks HTTPASM_QUIC_CONNECTION_SIZE, 8,960: 5d's tail ends there), so a field added before them moves
 /// the size and the tests fail loudly rather than read the wrong octets.
 /// </summary>
 internal static unsafe class QuicCc
@@ -139,6 +139,12 @@ internal static unsafe class QuicCc
     /// <param name="e">The connection.</param>
     /// <returns>Microseconds.</returns>
     public static ulong MinRtt(QuicEndpoint e) => *(ulong*)(e.Connection + MinRttAt);
+
+    /// <summary>(5d) Sets min_rtt (white-box): a case puts the least RTT where no clock this side of millennia would - the
+    /// jump's judging against a saved_rtt whose ten times passes 64 bits.</summary>
+    /// <param name="e">The connection.</param>
+    /// <param name="us">The least RTT, microseconds.</param>
+    public static void SetMinRtt(QuicEndpoint e, ulong us) => *(ulong*)(e.Connection + MinRttAt) = us;
 
     /// <summary>The pacer's bucket.</summary>
     /// <param name="e">The connection.</param>
@@ -419,4 +425,189 @@ internal static unsafe class QuicCc
     /// <param name="e">The connection.</param>
     /// <returns>The number (-1: none).</returns>
     public static long LargestAcked(QuicEndpoint e) => *(long*)(e.Connection + ApplicationLargestAckedAt);
+
+    // ---- (5d) Careful Resume (RFC 9959): conn.inc's 5d tail after 5c's.
+
+    /// <summary>.cr_saved_cwnd: saved_cwnd, octets.</summary>
+    private const int SavedCwndAt = 8848;
+
+    /// <summary>.cr_saved_rtt: saved_rtt, microseconds.</summary>
+    private const int SavedRttAt = 8856;
+
+    /// <summary>.cr_saved_at: the observation's time (the token's).</summary>
+    private const int SavedAtAt = 8864;
+
+    /// <summary>.cr_pipe: PipeSize, octets.</summary>
+    private const int PipeAt = 8872;
+
+    /// <summary>.cr_recon_pn: the initial data's last packet.</summary>
+    private const int ReconPnAt = 8880;
+
+    /// <summary>.cr_first_pn: the first unvalidated packet.</summary>
+    private const int FirstPnAt = 8888;
+
+    /// <summary>.cr_last_pn: the last packet sent in the Unvalidated Phase.</summary>
+    private const int LastPnAt = 8896;
+
+    /// <summary>.cr_end_pn: the last packet sent in the Unvalidated or Validating Phase.</summary>
+    private const int EndPnAt = 8904;
+
+    /// <summary>.cr_start: when the Unvalidated Phase began.</summary>
+    private const int ResumeStartAt = 8912;
+
+    /// <summary>.obs_end: the observation round's end (a packet number).</summary>
+    private const int ObservedEndAt = 8920;
+
+    /// <summary>.obs_acked: octets acknowledged in the round.</summary>
+    private const int ObservedAckedAt = 8928;
+
+    /// <summary>.obs_cwnd: the observation.</summary>
+    private const int ObservedAt = 8936;
+
+    /// <summary>.obs_told: what the last token carried (0: a plain token).</summary>
+    private const int ToldAt = 8944;
+
+    /// <summary>.cr_phase (CR_*).</summary>
+    private const int ResumePhaseAt = 8952;
+
+    /// <summary>.cr_flags (CR_FIXED, CR_CONFIRMED, CR_FULL).</summary>
+    private const int ResumeFlagsAt = 8953;
+
+    /// <summary>CR_NONE: not resuming - normal congestion control, and the observation.</summary>
+    public const int NotResuming = 0;
+
+    /// <summary>CR_RECON: the Reconnaissance Phase (RFC 9959 3.2).</summary>
+    public const int Reconnaissance = 1;
+
+    /// <summary>CR_UNVALIDATED: the Unvalidated Phase (3.3).</summary>
+    public const int Unvalidated = 2;
+
+    /// <summary>CR_VALIDATING: the Validating Phase (3.4).</summary>
+    public const int Validating = 3;
+
+    /// <summary>CR_RETREAT: the Safe Retreat Phase (3.5).</summary>
+    public const int SafeRetreat = 4;
+
+    /// <summary>CR_FIXED: the first acknowledgment fixed the initial data's end.</summary>
+    public const int ResumeFixed = 0x01;
+
+    /// <summary>CR_CONFIRMED: the initial data was acknowledged - the jump waits for the window to hold data back.</summary>
+    public const int ResumeConfirmed = 0x02;
+
+    /// <summary>CR_FULL: the observation's round had data held back by the window or the pacer.</summary>
+    public const int RoundFull = 0x04;
+
+    /// <summary>Careful Resume's phase (<see cref="NotResuming"/> ... <see cref="SafeRetreat"/>).</summary>
+    /// <param name="e">The connection.</param>
+    /// <returns>The phase.</returns>
+    public static int ResumePhase(QuicEndpoint e) => e.Connection[ResumePhaseAt];
+
+    /// <summary>Careful Resume's flags (<see cref="ResumeFixed"/>, <see cref="ResumeConfirmed"/>, <see cref="RoundFull"/>).</summary>
+    /// <param name="e">The connection.</param>
+    /// <returns>The flags.</returns>
+    public static int ResumeFlags(QuicEndpoint e) => e.Connection[ResumeFlagsAt];
+
+    /// <summary>Sets Careful Resume's flags (white-box): a case starts the Reconnaissance Phase's confirmation over after a
+    /// handshake that confirmed it - the next packets become the initial data - or keeps the path unconfirmed so its window's
+    /// hold jumps nowhere.</summary>
+    /// <param name="e">The connection.</param>
+    /// <param name="flags">The flags.</param>
+    public static void SetResumeFlags(QuicEndpoint e, int flags) => e.Connection[ResumeFlagsAt] = (byte)flags;
+
+    /// <summary>The set a resume uses: saved_cwnd, saved_rtt and the observation's time (meaningful once armed).</summary>
+    /// <param name="e">The connection.</param>
+    /// <returns>The three.</returns>
+    public static (ulong Cwnd, ulong Rtt, ulong At) Saved(QuicEndpoint e) =>
+        (*(ulong*)(e.Connection + SavedCwndAt), *(ulong*)(e.Connection + SavedRttAt), *(ulong*)(e.Connection + SavedAtAt));
+
+    /// <summary>Sets the set a resume uses (white-box): a case puts the observation, its RTT or its time exactly where a
+    /// bound is, once the handshake made the values they are judged against (min_rtt, the clock).</summary>
+    /// <param name="e">The connection.</param>
+    /// <param name="cwnd">saved_cwnd.</param>
+    /// <param name="rtt">saved_rtt.</param>
+    /// <param name="at">The observation's time.</param>
+    public static void SetSaved(QuicEndpoint e, ulong cwnd, ulong rtt, ulong at)
+    {
+        *(ulong*)(e.Connection + SavedCwndAt) = cwnd;
+        *(ulong*)(e.Connection + SavedRttAt) = rtt;
+        *(ulong*)(e.Connection + SavedAtAt) = at;
+    }
+
+    /// <summary>PipeSize (meaningful from the jump on).</summary>
+    /// <param name="e">The connection.</param>
+    /// <returns>Octets.</returns>
+    public static ulong Pipe(QuicEndpoint e) => *(ulong*)(e.Connection + PipeAt);
+
+    /// <summary>Sets PipeSize (white-box): a case that needs it near the window's ceiling.</summary>
+    /// <param name="e">The connection.</param>
+    /// <param name="octets">PipeSize.</param>
+    public static void SetPipe(QuicEndpoint e, ulong octets) => *(ulong*)(e.Connection + PipeAt) = octets;
+
+    /// <summary>Careful Resume's packet numbers - the initial data's last, the first unvalidated, the last unvalidated, the
+    /// last of Unvalidated or Validating - and when the Unvalidated Phase began.</summary>
+    /// <param name="e">The connection.</param>
+    /// <returns>The four numbers and the time.</returns>
+    public static (ulong Recon, ulong First, ulong Last, ulong End, ulong Start) ResumeMarks(QuicEndpoint e) =>
+        (*(ulong*)(e.Connection + ReconPnAt), *(ulong*)(e.Connection + FirstPnAt), *(ulong*)(e.Connection + LastPnAt),
+        *(ulong*)(e.Connection + EndPnAt), *(ulong*)(e.Connection + ResumeStartAt));
+
+    /// <summary>The observation: its round's end, the octets acknowledged in the round so far, what it observed, and what the
+    /// last token carried.</summary>
+    /// <param name="e">The connection.</param>
+    /// <returns>The four.</returns>
+    public static (ulong End, ulong Acked, ulong Cwnd, ulong Told) Observation(QuicEndpoint e) =>
+        (*(ulong*)(e.Connection + ObservedEndAt), *(ulong*)(e.Connection + ObservedAckedAt), *(ulong*)(e.Connection + ObservedAt),
+        *(ulong*)(e.Connection + ToldAt));
+
+    /// <summary>Sets the observation (white-box): what a token made next carries, as if rounds had measured it.</summary>
+    /// <param name="e">The connection.</param>
+    /// <param name="cwnd">The observation, octets.</param>
+    public static void SetObservation(QuicEndpoint e, ulong cwnd) => *(ulong*)(e.Connection + ObservedAt) = cwnd;
+
+    /// <summary>Sets the whole observation (white-box): a case starts a round where it chose - the round's end (a packet
+    /// number), the octets acknowledged in it so far, the observation, and what the last token carried.</summary>
+    /// <param name="e">The connection.</param>
+    /// <param name="end">The round's end.</param>
+    /// <param name="acked">The octets acknowledged in the round.</param>
+    /// <param name="cwnd">The observation.</param>
+    /// <param name="told">What the last token carried (0: a plain one).</param>
+    public static void SetObservationRound(QuicEndpoint e, ulong end, ulong acked, ulong cwnd, ulong told)
+    {
+        *(ulong*)(e.Connection + ObservedEndAt) = end;
+        *(ulong*)(e.Connection + ObservedAckedAt) = acked;
+        *(ulong*)(e.Connection + ObservedAt) = cwnd;
+        *(ulong*)(e.Connection + ToldAt) = told;
+    }
+}
+
+/// <summary>
+/// A server's Careful Resume claims register (M4 step 5d; config.resume_claims): an httpasm_tls13_replay filter in native
+/// memory, its clock the connections' in milliseconds, started at the clock's zero by default - the tests' clock (1,000 s
+/// on) is then far past its first generation, which refuses everything. Freed after every connection that uses it.
+/// </summary>
+internal sealed unsafe class ResumeClaims : IDisposable
+{
+    /// <summary>The filter's slots: a few lines, plenty for a test's handful of claims.</summary>
+    private const int Slots = 64;
+
+    /// <summary>Makes and starts the filter.</summary>
+    /// <param name="tolerance">Its tolerance, milliseconds: a claim holds two to four of it.</param>
+    /// <param name="start">Its start on its own clock, milliseconds.</param>
+    /// <exception cref="InvalidOperationException">The library refused the filter.</exception>
+    public ResumeClaims(ulong tolerance = 10_000, ulong start = 0)
+    {
+        nuint size = (nuint)(64 + (8 * Slots));
+        Filter = (Replay*)System.Runtime.InteropServices.NativeMemory.AlignedAlloc(size, 64);
+        if (Native.Tls13ReplayInit(Filter, size, tolerance, start) != 0)
+        {
+            System.Runtime.InteropServices.NativeMemory.AlignedFree(Filter);
+            throw new InvalidOperationException("the claims filter was refused");
+        }
+    }
+
+    /// <summary>The filter.</summary>
+    public Replay* Filter { get; }
+
+    /// <summary>Frees the filter.</summary>
+    public void Dispose() => System.Runtime.InteropServices.NativeMemory.AlignedFree(Filter);
 }

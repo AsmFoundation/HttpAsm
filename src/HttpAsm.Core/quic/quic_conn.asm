@@ -18,7 +18,11 @@
 ; Retry's with its port: the same 5-tuple returns; a NEW_TOKEN's without it: a later connection's
 ; port is new) - its kind (1 Retry, 2 NEW_TOKEN), the version (RFC 9369 5-2: a token is good only
 ; for the version it came from), the time it was made, and a Retry's original and Retry connection
-; IDs (7.3's transport parameters need them, and only the token remembers them).
+; IDs (7.3's transport parameters need them, and only the token remembers them). (5d) A NEW_TOKEN token
+; of a server with HTTPASM_QUIC_CF_RESUME also carries what the connection observed of the client's
+; path, when it is worth saving (quic/quic_resume.asm's ha_quic_cr_token), and one that carries it arms
+; Careful Resume at accept (ha_quic_cr_arm): 13 octets of content plain, 47 with an observation - no
+; other length is ours.
 ; =============================================================================
 default rel
 %include "httpasm_core.inc"
@@ -65,9 +69,13 @@ extern ha_quic_pmtu_start
 extern ha_quic_pto
 extern ha_quic_ku_deadline
 extern ha_quic_ku_expire
+extern ha_quic_cr_arm
+extern ha_quic_cr_token
 
 QT_FRAME            equ 128         ; ha_quic_token_in's frame: the address (20) at 0, the token (83) at 32
 QS_SESSION_MAGIC    equ 0x314E5351  ; "QSN1" as a little-endian dword: a QUIC session's trailer
+QC_RESUME_LIFE      equ 300000000   ; (5d) config.resume_lifetime's default, us: five minutes (RFC 9959
+                                    ; 4.3.1-3 quotes RFC 7661's bound on an unvalidated window's life)
 QC_DAY              equ 86400000000 ; microseconds
 QC_RETRY_LIFE       equ 10000000
 QA_FRAME            equ httpasm_quic_header_view_size + 16  ; accept's frame: with six pushes, 16-aligned
@@ -370,7 +378,8 @@ ha_quic_layout:
 ;   max_ack_delay 25, active_connection_id_limit 2), their present bits left clear; (4c) ids 0
 ;   becomes 4, mtu 0 1,500, steer_inverse M's inverse (0 without steering), and a preferred
 ;   address's ID length cid_length (each connection makes its own ID); (5b) cc 0 the controller the
-;   default stands for. Returns 0 or -1.
+;   default stands for; (5c) slow_start 0 the controller's own; (5d) resume_lifetime 0 five minutes.
+;   Returns 0 or -1.
 ; -----------------------------------------------------------------------------
 global httpasm_quic_config_init:function (httpasm_quic_config_init.end - httpasm_quic_config_init)
 align 16
@@ -407,6 +416,22 @@ httpasm_quic_config_init:
 .slow_start_own:
     mov     [r12 + httpasm_quic_config.slow_start], edx
 .slow_start:
+    ; (5d) Careful Resume (RFC 9959): a server's, its observations riding in its NEW_TOKEN tokens (a token
+    ; key) and a claims register keeping one connection at a time per client and server address on a set
+    ; (3.2-6.2.1). The Lifetime 0 becomes five minutes, flag or not.
+    cmp     qword [r12 + httpasm_quic_config.resume_lifetime], 0
+    jne     .resume_life
+    mov     qword [r12 + httpasm_quic_config.resume_lifetime], QC_RESUME_LIFE
+.resume_life:
+    test    eax, HTTPASM_QUIC_CF_RESUME
+    jz      .resume_checked
+    test    eax, HTTPASM_QUIC_CF_SERVER
+    jz      .refused
+    cmp     qword [r12 + httpasm_quic_config.token_key], 0
+    je      .refused
+    cmp     qword [r12 + httpasm_quic_config.resume_claims], 0
+    je      .refused
+.resume_checked:
     ; The role's TLS configuration, with HTTPASM_TLS_QUIC, and not the other's.
     test    eax, HTTPASM_QUIC_CF_SERVER
     jz      .client
@@ -1302,7 +1327,10 @@ httpasm_quic_accept:
 ; gives the original and Retry IDs; a NEW_TOKEN token (its kind, the version, within
 ; config->token_lifetime) validates the address. An empty token, or a NEW_TOKEN token that fails,
 ; changes nothing (8.1.3: proceed as without one); a Retry token that fails answers INVALID_TOKEN
-; (8.1.2-5's SHOULD: the client takes no second Retry, so waiting would only stall it).
+; (8.1.2-5's SHOULD: the client takes no second Retry, so waiting would only stall it). (5d) A
+; NEW_TOKEN token's content is exactly 13 octets, or 47 with an observation (no other length is ours);
+; one with an observation that validated the address goes on to Careful Resume (quic_resume.asm's
+; ha_quic_cr_arm: armed when the configuration resumes and the set holds).
 ;   In: rbx the connection (its .odcid set from the packet), rdi the packet's header view. Out: eax
 ;   0, or -HTTPASM_QUIC_INVALID_TOKEN. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
@@ -1369,6 +1397,11 @@ ha_quic_token_in:
     je      .retry
     cmp     byte [r8], QT_NEW_TOKEN
     jne     .unknown
+    cmp     rax, QT_PLAIN                   ; (5d) plain, or with an observation (rax kept to the end)
+    je      .new_token
+    cmp     rax, QT_RESUME
+    jne     .unknown
+.new_token:
     mov     ecx, [r8 + 1]
     cmp     ecx, [rbx + ha_quic_conn.version]
     jne     .unknown                        ; from another version (RFC9369-5-2)
@@ -1383,6 +1416,13 @@ ha_quic_token_in:
     cmp     rdx, rcx
     ja      .unknown                        ; too old: as without a token
     or      dword [rbx + ha_quic_conn.paths + ha_quic_pth.flags], PF_VALIDATED  ; (slot 0: the first path)
+    ; (5d) Only an observation's content goes on to the arming: a plain one's 13 octets stop here - past them lie
+    ; its tag and the frame's stale octets, which ha_quic_cr_arm would read as a set. (Mutation testing's X9 drops
+    ; this test and survives - rare: the stale octets would have to hold this server's family and address, as a
+    ; token with an observation opened in this frame just before, nothing deeper since, would leave them.)
+    cmp     rax, QT_RESUME
+    jne     .none
+    call    ha_quic_cr_arm                  ; (5d: r8 the content; the caller-saved registers)
     jmp     .none
 .retry:
     mov     ecx, [r8 + 1]
@@ -1478,7 +1518,9 @@ ha_quic_token_address:
 
 ; -----------------------------------------------------------------------------
 ; ha_quic_token_make - a NEW_TOKEN token for this connection's client (RFC 9000 8.1.3): kind 2,
-; the version, the time, sealed under the token key with the client's address (its port left out).
+; the version, the time - and (5d) the connection's observation when it has one worth saving
+; (quic_resume.asm's ha_quic_cr_token: saved_cwnd, saved_rtt, our own address; the token's time is
+; the observation's) -, sealed under the token key with the client's address (its port left out).
 ;   In: rbx the connection (a server with a token key), rdi out (QT_TOKEN_MAX octets of room).
 ;   Out: rax its octets, or -1 when the random source or the seal fails. Clobbers the caller-saved
 ;   registers.
@@ -1488,8 +1530,8 @@ align 16
 ha_quic_token_make:
     push    r12
     push    r13
-    sub     rsp, 72                         ; [rsp] the nonce (12), [rsp+16] the content (13),
-                                            ; [rsp+32] the address (18)
+    sub     rsp, 88                         ; [rsp] the nonce (12), [rsp+16] the content (13, 47
+                                            ; with an observation), [rsp+64] the address (18)
     mov     r12, rdi
     mov     rsi, rsp
     mov     edx, QT_NONCE
@@ -1501,16 +1543,19 @@ ha_quic_token_make:
     mov     [rsp + 17], eax
     mov     rax, [rbx + ha_quic_conn.now]
     mov     [rsp + 21], rax
-    lea     rdi, [rsp + 32]
+    lea     rdi, [rsp + 16 + QT_PLAIN]
+    call    ha_quic_cr_token                ; (5d) rax: 0, or the observation's 34 octets
+    lea     r13, [rax + QT_PLAIN]           ; the content's octets
+    lea     rdi, [rsp + 64]
     xor     esi, esi
     call    ha_quic_token_address
-    mov     r13, [rbx + ha_quic_conn.config]
-    mov     rdi, [r13 + httpasm_quic_config.token_key]
+    mov     rax, [rbx + ha_quic_conn.config]
+    mov     rdi, [rax + httpasm_quic_config.token_key]
     mov     rsi, rsp
-    lea     rdx, [rsp + 32]
+    lea     rdx, [rsp + 64]
     mov     ecx, 18
     lea     r8, [rsp + 16]
-    mov     r9d, 13
+    mov     r9, r13
     push    QT_TOKEN_MAX
     push    r12
     call    httpasm_quic_token_seal
@@ -1519,7 +1564,7 @@ ha_quic_token_make:
 .failed:
     mov     rax, -1
 .done:
-    add     rsp, 72
+    add     rsp, 88
     pop     r13
     pop     r12
     ret

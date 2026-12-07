@@ -1856,7 +1856,11 @@ HTTPASM_QUIC_CF_PREFERRED       equ 0x0004  ; (4c) a client's: once the handshak
                                             ; validate the server's preferred_address of the active
                                             ; path's family and move there when it answers (RFC 9000
                                             ; 9.6); without it the client stays where it connected
-HTTPASM_QUIC_CF_KNOWN           equ 0x0007
+HTTPASM_QUIC_CF_RESUME          equ 0x0008  ; (5d) a server's Careful Resume (RFC 9959): its NEW_TOKEN
+                                            ; tokens carry what it observed of the client's path, and a
+                                            ; connection whose token carries it starts near that rate;
+                                            ; needs .token_key and .resume_claims
+HTTPASM_QUIC_CF_KNOWN           equ 0x000F
 HTTPASM_QUIC_CC_DEFAULT         equ 0       ; (5b) config.cc: the default controller - NewReno until
                                             ; step 5e measures which one it should be
 HTTPASM_QUIC_CC_NEWRENO         equ 1       ; (5b) RFC 9002 7's NewReno
@@ -1964,7 +1968,16 @@ struc httpasm_quic_config
                                     ; default - config_init writes the one it stands for)
     .slow_start:        resd 1      ; in (5c): the slow start, HTTPASM_QUIC_SLOW_START_* (0: the
                                     ; controller's own - config_init writes the one it stands for)
-    .pad5c:             resd 1      ; (the C struct's tail padding: its size a multiple of 8)
+    .pad5c:             resd 1      ; (the C struct's padding: .resume_claims is 8-aligned)
+    .resume_claims:     resq 1      ; in (5d, a server's with HTTPASM_QUIC_CF_RESUME): the claims
+                                    ; register, an httpasm_tls13_replay filter the caller made: one
+                                    ; connection at a time per client and server address resumes
+                                    ; (RFC 9959 3.2-6.2.1), each claim held two to four of its
+                                    ; tolerances
+    .resume_lifetime:   resq 1      ; in (5d): microseconds an observation stays usable (0: five
+                                    ; minutes - config_init writes it)
+    .resume_max_jump:   resq 1      ; in (5d): the resumed window's octets at most (0: no bound but
+                                    ; half the observation and the window's ceiling)
 endstruc
 
 ; An event httpasm_quic_receive (and _expire) reports (40 octets).
@@ -2050,7 +2063,7 @@ endstruc
 ; A connection's octets (httpasm_quic_connection, opaque to callers): quic/quic_conn.asm stops
 ; the build unless its layout (include/quic/conn.inc's ha_quic_conn) is exactly this size, and
 ; httpasm_struct_size(92) reports it, so httpasm.h's HTTPASM_QUIC_CONNECTION_SIZE is checked too.
-HTTPASM_QUIC_CONNECTION_SIZE    equ 8848
+HTTPASM_QUIC_CONNECTION_SIZE    equ 8960
 
 ; The handshake messages (RFC 9846 4): their types, the messages an extension may appear in (the
 ; columns of 4.3's table, as bits), and the extensions the library knows, by index into

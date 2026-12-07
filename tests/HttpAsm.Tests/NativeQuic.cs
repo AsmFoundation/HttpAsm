@@ -703,8 +703,20 @@ internal unsafe struct QuicConfig
     public uint Cc;
 
     /// <summary>(5c) The slow start, HTTPASM_QUIC_SLOW_START_* (0: the controller's own - HyStart++ for CUBIC, the standard
-    /// one for NewReno; config_init writes the one it stands for). The struct's tail padding follows it, as in C.</summary>
+    /// one for NewReno; config_init writes the one it stands for). Four octets of padding follow it, as in C: the pointer
+    /// after it is 8-aligned.</summary>
     public uint SlowStart;
+
+    /// <summary>(5d) A server's Careful Resume claims register (with <see cref="QuicApi.CfResume"/>): an
+    /// httpasm_tls13_replay filter, its clock the connections' now in milliseconds - one connection at a time per client and
+    /// server address resumes (RFC 9959 3.2-6.2.1), each claim held two to four of its tolerances.</summary>
+    public Replay* ResumeClaims;
+
+    /// <summary>(5d) How long an observation stays usable, microseconds (0: five minutes; config_init writes it).</summary>
+    public ulong ResumeLifetime;
+
+    /// <summary>(5d) The resumed window's octets at most (0: no bound but half the observation).</summary>
+    public ulong ResumeMaxJump;
 }
 
 /// <summary>httpasm_quic_event (httpasm.h, M4 step 4a-2), 40 octets.</summary>

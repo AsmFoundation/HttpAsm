@@ -7268,6 +7268,127 @@ and the approved architecture review of that day, section 1):
           than NewReno's 15,728), 24,736 at the best tier; the deepest QUIC paths 15,744 and 25,568 as before.
           `tests/native/ct.c` unchanged - congestion control handles no secret -, and memcheck clean over it at v1, v2
           and v3. No benchmark row covers 5c's code: the controllers are measured in 5e's simulator.
+      - **5d, Careful Resume** (done 2026-12-07). RFC 9959 for a server's sending: a returning client's connection
+        starts near the rate an earlier connection to that client observed, safely - the architecture's "the saved
+        capacity rides in the token or ticket", in the NEW_TOKEN token. Off unless configured; the client needs nothing
+        (it keeps the newest token, as for address validation).
+        - *The API* (`httpasm.h`): `HTTPASM_QUIC_CF_RESUME` (a server's: config_init refuses it for a client, without a
+          token key or without a claims register); `config.resume_claims` (an `httpasm_tls13_replay` filter of the
+          caller's, its clock the connections' in milliseconds: one connection at a time per client address and server
+          address resumes, each claim held two to four of its tolerances - thread-safe across a process's workers);
+          `config.resume_lifetime` (0: five minutes, written by config_init); `config.resume_max_jump` (0: none). A
+          NEW_TOKEN token's content is 13 octets, or 47 with an observation - no other length is ours. The configuration
+          448 octets; a connection 8,960 (conn.inc's 5d tail).
+        - *The files*: `quic/quic_resume.asm` (new) - the arming at accept (`ha_quic_cr_arm`), the observation a token
+          carries (`ha_quic_cr_token`), each packet sent (`ha_quic_cr_sent`), each ACK frame (`ha_quic_cr_acked`), a
+          send that ended held (`ha_quic_cr_held`), a send call's first look (`ha_quic_cr_tick`), a congestion event
+          (`ha_quic_cr_congestion`), HyStart++'s rise (`ha_quic_cr_stop`), and the phases' own moves (the jump, the
+          Unvalidated Phase's end, the retreat, normal again). 5d's parts of `quic_cc.asm` (the pacer's rate by phase,
+          `qc_gain`; the hooks in the controller's start, its congestion event, persistent congestion and HyStart++'s
+          CSS entry; three helpers shared), `quic_send.asm` (the tick before the active path's datagrams; the hold,
+          after which a jump sends on), `quic_loss.asm` (every in-flight packet), `quic_ack.asm` (every frame that newly
+          acknowledged something, its losses acted on first; no growth in the Unvalidated and Safe Retreat Phases) and
+          `quic_conn.asm` (config_init; a token's lengths and the arming; the observation in the tokens made).
+        - *Observing* (3.1; phase none, with the flag): rounds of the Application space's packet numbers (one ends when
+          the number sent next at its start is acknowledged, as HyStart++'s): what a round delivered becomes the
+          observation when the window or the pacer held data back in it, and only raises it otherwise (4.1: rate-limited
+          observations discounted; slow start's rounds deliver about half the window, 4.1's mitigation by itself). A
+          NEW_TOKEN is owed each time the value a token would carry - the observation when four initial windows or more
+          (3.1), else none - moved a quarter from what the last token carried (3.1-3.3.1#2: updated after a later
+          observation); the token carries it, the least RTT (saved_rtt) and the server's own address, its time the
+          observation's. The server keeps no set (3.1-3.3.1#1); a connection that resumes sends a plain token once
+          confirmed, as any connection's first, so the set it used is replaced at the client at once.
+        - *The phases as built* (3): armed at accept by a token with an observation, within the Lifetime (3.2-6.4.1),
+          made from this server address (3.2-6.3.1: the Remote Endpoint's half the token's binding does not carry), and
+          the claim free (3.2-6.2.1; asked last, so a set that fails another test takes none). Reconnaissance: normal CC
+          from the initial window; the Application packets sent before the first Application acknowledgment are the
+          initial data, whose acknowledgment confirms the path (3.2-9.1.1#1); the jump then waits for congestion control
+          to hold data back - the window or the pacer (3.2-9.1.1#2). CR ends there, the controller's own reaction
+          standing (3.2-6.1.1), on a congestion event, persistent congestion, a move to another address, or HyStart++
+          seeing the round trip rise (4.2.1 asks designs to consider it: here the queue building ends it); and at the
+          jump, judged once more, when the set passed its Lifetime, the least RTT is half saved_rtt or less (3.2-6.5.1)
+          or more than ten times it (4.2.1), or the jump is no larger than the window. The jump (3.3-3.2.1):
+          min(saved_cwnd / 2, max_jump, 2^48), PipeSize the flight; Unvalidated: paced at one window per smoothed RTT
+          (3.3-5.1.1, 4.3.2's inter-packet time - not RFC 9002's 1.25), nothing grows, PipeSize adds every octet
+          acknowledged; it retreats on congestion (3.3-7.2.1) or a sample putting the least RTT at half saved_rtt or
+          below (3.3-7.1.1), and ends - the window's room under a datagram after a packet, the first unvalidated packet
+          acknowledged, or a smoothed RTT gone (judged at each send call and acknowledgment) - with a flight under the
+          initial window or no more than PipeSize making the window PipeSize, the initial window at least, and CR over;
+          else the window the flight and Validating (3.3-10). Validating: normal growth; congestion retreats; the last
+          unvalidated packet acknowledged ends CR. Safe Retreat: after the controller's cut, the window no more than
+          PipeSize / 2, two datagrams at least (3.5-3.2.1 with the RFC's own note), never raised, never grown
+          (3.5-5.2.1); the last packet of Unvalidated or Validating acknowledged ends it - the threshold PipeSize x Beta
+          (3.5-6: NewReno's 0.5, CUBIC's 0.7), CUBIC's W_max and cwnd_prior PipeSize (the jump proved too large: the
+          plateau is what it delivered). Persistent congestion (3.6) and a move (RFC 9000 9.4's reset: the new path at
+          the initial window, the old one sent nothing more - more than a retreat would give it, 3.3-7.1.1) end it
+          wherever it stands; the port alone keeps the controller and the Remote Endpoint with it.
+        - *Decided, not taken* (the step 12 registry gate records it): RFC 9959 C.3-1 (BBR's Drain: no BBR - an
+          Internet-Draft, the official-documents rule). Careful Resume for a client's own sending: not built (the
+          approved design is the server's; the RFC is optional per sender). RFC 9002 6.2.2-1#1 stays 5a's.
+        - *Found on the way*: the jump first waited for the window alone to hold data back - and a paced slow start is
+          never held by its window (1.25 windows go each round trip while the window doubles), only by its pacer: the
+          interop's returning OpenSSL client was armed and never jumped. The jump now comes at either hold
+          (3.2-9.1.1#2's "more data ... than would have been normally permitted by the CC algorithm": the pacer's rate
+          is the window's); the C# cases had filled the pacer's bucket white-box, so the window held first and hid it -
+          the confirmation case now shows both holds. Over the interop's bare pair a round trip is one burst of the
+          pacer's (the acknowledgment of a round's first packet comes back at once), so no round delivers past the
+          initial window and no token carries an observation - right for a path of no round trip; the resume cases run
+          over a 20 ms delay. The test link delivers a datagram a delay after it goes, so accept's clock is the link's
+          plus the delay (the Lifetime's bound counts from there). The first coverage run left seven edges of
+          `quic_resume.asm`: one was a dead guard (a hold with no verdict: `quic_send.asm` reports a hold only after the
+          gate's, so the verdict argument went with it), the other six got cases (a frame without a sample, initial data
+          alone before and after a round trip, a clock gone back, saved_rtt x 10 past 64 bits). Mutation planning asked
+          for the bounds the first cases left open: a family that alone differs, a second server address's own claim,
+          the jump's window spent to the octet, Validating's own packets extending the retreat, the observation started
+          over by a move, a token's four initial windows and quarter exactly, the jump's Lifetime, half and ten times at
+          their bounds, the pacer's fill and quantum at the jump's rate, a flight exactly PipeSize, under the initial
+          window but past PipeSize, the retreat's floor and its never raising the window, a server without the flag
+          observing nothing, and a client refused even with a token key. The run itself asked for four more: the
+          handshake's own acknowledgments fixing nothing (K1: the Initial and Handshake ACK frames would have fixed the
+          initial data's end before any Application packet went), the call that was held sending on under the jump (J20,
+          S3: every other case sent with `SendAll`, whose next call hid a call that stopped at the jump), PipeSize held
+          at the ceiling (K4), and a round the application left short after a held one (K33: the case that tells the
+          observation cleared the held mark white-box, so a mark outliving its round went unseen - the new case's second
+          round is limited by the client's stream credit). A test written for N1 found it equivalent instead: a lost
+          Handshake packet is a congestion event (RFC 9002 counts every space) that ends Reconnaissance before the
+          packet goes again, and a probe timeout's datagram carries the Initial, Handshake and Application probes
+          together, the Application space's last, so no Initial or Handshake packet goes in flight after an Application
+          one while Reconnaissance stands.
+        - *Proven by* `QuicCongestionTests.Resume.cs` (25 tests, 67 cases with their theories' rows): the arming and
+          every reason not to arm, one resume at a time per client and server address, the confirmation and the jump on
+          either hold (the confirmation by the Application space alone; the held call sending on under the jump), the
+          jump's size and its judging at every bound, PipeSize at the ceiling, Reconnaissance's ends, the pacing, the
+          Unvalidated Phase's ends and what does not end it, the retreats (both controllers, a loss and an ECN-CE count,
+          from either phase) and their exits, the path's change in the RTT, validation, persistent congestion, a move,
+          HyStart++'s rise, the observation and its tokens at the rules' bounds (a round the application left short
+          after a held one only raising it), a server without the flag, the Lifetime's default and the configuration's
+          refusals - and, over `Flow` (a network of real delay: every datagram arrives a delay after it goes, each side
+          sending whenever something arrives or its deadline passes), a server observing 2 MiB and telling the client,
+          and a returning client's 2 MiB arriving sooner than a cold connection's. QUIC classes 952, the whole suite
+          5,535 at v1 and v3. RFC 9959's rows 18 of 19 named by tests, the 19th decided (C.3-1). Coverage: clean -
+          quic_resume.asm 41/41 blocks and 110/110 edges, every other QUIC file as at 5c, nothing added to
+          unreachable.tsv and nothing stale; the three tiers' runs reach the same markers. Mutation testing (148
+          mutants: 139 caught by the first run, 5 more by the four tests it asked for; 3 equivalent and 1 rare, each
+          documented in the source: N1 - the Application space's test in `ha_quic_cr_sent` -, K7 - a frame without an
+          RTT sample judged for the RTT's change: min_rtt moves only with samples while CR runs - and E4 - Validating's
+          window held to the ceiling: no flight comes near it, the Application ring holding 256 records - equivalent;
+          X9 - a plain token's content going on to the arming: the octets past it are its tag and the frame's stale
+          ones - rare). `tests/fuzz/quic_conn.c` extended: the server's variants with Careful Resume (first octet / 24
+          odd) - armed white-box at accept as a token with an observation would arm it (the token's own judging is the
+          C# cases'), its application writing a 192 KiB response so its window fills and the jump comes -, resume seeds
+          for the server modes, and 5d's invariants after every call (the phase and flags, nothing of it without the
+          flag, the set kept, the jump's window, PipeSize's ceiling, Safe Retreat never raising the window, a token's
+          value none or four initial windows); 818,131 inputs in fifteen minutes and 584,281 in ten more on the final
+          code (the jump at the pacer's hold, the dead guard gone), no finding, the corpus merged to 532 inputs - and
+          the coverage gate run again over it. Interop (`quicossl`), 14 of 14 against OpenSSL 3.5.9's QUIC: its client -
+          whose SSL_CTX keeps the newest NEW_TOKEN per server address - echoes 3 MiB through our server twice over a 20
+          ms path, the first connection's tokens carrying the observation (about 270 KB), the second brought back, armed
+          at accept and jumping (Reconnaissance, Unvalidated, then normal: the echo is rate-limited after the jump, so
+          the window becomes PipeSize). `tests/native/stack.c`: a server with Careful Resume accepting an Initial whose
+          token carries an observation and taking the rest of the first flight - 13,672 octets at v1 (64 deeper than the
+          plain accept's 13,608), 25,248 at the best tier. `tests/native/ct.c` unchanged - Careful Resume handles no
+          secret: the claim's key is SHA-256 of addresses -, and memcheck clean over it at v1, v2 and v3. No benchmark
+          row covers 5d's code: the controllers and the resume are measured in 5e's simulator.
    6. **The datapath:** UDP sockets, the BPF steering, GRO and GSO, the cmsgs, the timer heap,
       IPv6, both backends.
    7. **HTTP/3:** QPACK, HTTP/3's frames and rules, the engine, Alt-Svc.

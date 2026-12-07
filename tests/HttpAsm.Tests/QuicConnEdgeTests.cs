@@ -593,7 +593,9 @@ public sealed unsafe class QuicConnEdgeTests
     /// under the server's own key or another's: a NEW_TOKEN token that holds validates the address (the server's first
     /// flight, past three times the client's datagrams, goes out whole); one from another version, from the server's
     /// future (under any lifetime: its age would wrap), past its lifetime (a day, at a clock past a day), of an unknown kind (bound to the address alone, or with
-    /// its port as a Retry's), too short, not ours (it does not open), or longer than any of ours leaves the client
+    /// its port as a Retry's), too short, (5d) of a length no token of ours has - a NEW_TOKEN token's content is 13 octets,
+    /// or 47 with an observation (Careful Resume's; one validates the address like the plain one, whatever the server's
+    /// configuration) -, not ours (it does not open), or longer than any of ours leaves the client
     /// unvalidated (8.1.3-10#2: no more than three times); a Retry token that does not hold - another
     /// version, the future, past the Retry lifetime, its IDs longer than 20, its fields not exactly there, its Retry ID
     /// not the Initial's Destination ID - closes with INVALID_TOKEN (8.1.2-5: accept's -2).
@@ -610,6 +612,8 @@ public sealed unsafe class QuicConnEdgeTests
     [InlineData("kind 3", "unvalidated")]
     [InlineData("kind 3 with port", "unvalidated")]
     [InlineData("too short", "unvalidated")]
+    [InlineData("new token, other length", "unvalidated")]
+    [InlineData("new token, an observation", "validated")]
     [InlineData("not ours", "unvalidated")]
     [InlineData("too long", "unvalidated")]
     [InlineData("retry kind without port", "unvalidated")]
@@ -660,6 +664,8 @@ public sealed unsafe class QuicConnEdgeTests
             "kind 3" => Seal(server, Content(3, QuicApi.V1, now - 1000), false),
             "kind 3 with port" => Seal(server, Content(3, QuicApi.V1, now - 1000), true),
             "too short" => Seal(server, Content(2, QuicApi.V1, now - 1000)[..12], false),
+            "new token, other length" => Seal(server, [.. Content(2, QuicApi.V1, now - 1000), 0], false),
+            "new token, an observation" => Seal(server, [.. Content(2, QuicApi.V1, now - 1000), .. new byte[34]], false),
             "not ours" => Seal(other, Content(2, QuicApi.V1, now - 1000), false),
             "too long" => [.. Seal(server, Content(2, QuicApi.V1, now - 1000), false), .. new byte[60]],
             "retry kind without port" => Seal(server, Content(1, QuicApi.V1, now - 1000, odcid, dcid), false),

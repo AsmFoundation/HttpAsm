@@ -1,7 +1,7 @@
 ; =============================================================================
-; quic/quic_cc.asm - the QUIC connection's congestion control (M4 steps 5b and 5c; RFC 9002 7 and
+; quic/quic_cc.asm - the QUIC connection's congestion control (M4 steps 5b, 5c and 5d; RFC 9002 7 and
 ; its appendix B, RFC 9438, RFC 9406, RFC 9000 13.4 and 9.4): the controllers, the slow starts, the
-; pacer, and ECN.
+; pacer, and ECN - and the hooks of Careful Resume (RFC 9959), which quic/quic_resume.asm holds.
 ;
 ; Two controllers answer to one interface, chosen by config.cc (.cc_algorithm): RFC 9002 appendix
 ; B's NewReno, routine by routine over conn.inc's 5b tail, and (5c) RFC 9438's CUBIC over its 5c
@@ -40,6 +40,12 @@
 ; (.ecn_hold - RFC 3168 6.1.2's timer, held in the gate as the pacer holds). NewReno keeps RFC 9002's
 ; minimum of two datagrams for every event (7.2-4).
 ;
+; (5d) Careful Resume (quic/quic_resume.asm) rides on either controller: ha_quic_cc_start ends it and starts
+; its observation, a congestion event that began a recovery period hands it the cut window (it ends
+; Reconnaissance, or retreats a jump), persistent congestion ends it, HyStart++'s rise in the round trip ends
+; Reconnaissance, and the pacer goes at one window per smoothed RTT - not 1.25 - while a jump is unvalidated
+; (qc_gain). Its own routines judge the phases at each packet sent, acknowledgment frame and send call.
+;
 ; (5c) The slow start (config.slow_start, both controllers): RFC 9002 7.3.1's - every octet
 ; acknowledged - or HyStart++ (RFC 9406) for the initial one, while the threshold is still infinite
 ; (4.3-11#1): rounds of the Application space's packet numbers (one ends when the packet number sent
@@ -62,7 +68,7 @@
 ; exceed it.
 ;
 ; The pacer (7.7): a bucket of tokens - octets - filled at 1.25 windows per smoothed RTT (kInitialRtt
-; before a sample), up to the initial window (7.7-2#2: bursts no larger), filled lazily as each send
+; before a sample; (5d) 1.0 while a Careful Resume jump is unvalidated: qc_gain), up to the initial window (7.7-2#2: bursts no larger), filled lazily as each send
 ; asks. A datagram in flight takes its octets; ACK-only datagrams none. One held back names the time
 ; the bucket holds the datagram, or 1 ms of the rate if that is more (the quantum - at most the
 ; bucket: a fast connection wakes about a thousand times a second, not once a packet; to be measured
@@ -80,6 +86,10 @@
 default rel
 %include "httpasm_core.inc"
 %include "quic/conn.inc"
+
+extern ha_quic_cr_start
+extern ha_quic_cr_stop
+extern ha_quic_cr_congestion
 
 QC_INITIAL_PACKETS  equ 10                  ; kInitialWindow: ten datagrams (7.2-1) ...
 QC_INITIAL_FLOOR    equ 14720               ; ... held to max(14,720 octets, two datagrams)
@@ -124,25 +134,31 @@ section .text
 
 ; -----------------------------------------------------------------------------
 ; qc_mds - max_datagram_size (RFC 9002 B.2): the active path's PLPMTU (4c's DPLPMTUD; 1,200 octets at
-; least).
+; least). (5d) ha_quic_cc_mds: the same, for quic_resume.asm.
 ;   In: rbx the connection. Out: rax the octets. Clobbers nothing else.
 ; -----------------------------------------------------------------------------
+global ha_quic_cc_mds:function hidden (ha_quic_cc_mds.end - ha_quic_cc_mds)
 align 16
 qc_mds:
+ha_quic_cc_mds:
     movzx   eax, byte [rbx + ha_quic_conn.active]
     imul    eax, eax, HA_QUIC_PATH_SIZE
     mov     eax, [rbx + ha_quic_conn.paths + rax + ha_quic_pth.mtu]
     ret
+.end:
 
 ; -----------------------------------------------------------------------------
 ; qc_initial - kInitialWindow for the active path's datagram size (RFC 9002 7.2-1): ten datagrams, held
 ; to the larger of 14,720 octets and two datagrams. Also the pacer's bucket (7.7-2#2). qc_initial_of:
-; the same for a datagram size given in eax (a path that is not active yet).
+; the same for a datagram size given in eax (a path that is not active yet). (5d) ha_quic_cc_initial:
+; qc_initial, for quic_resume.asm (RFC 9959's IW).
 ;   In: rbx the connection (qc_initial_of: eax the datagram's size). Out: rax the octets. Clobbers rcx,
 ;   rdx.
 ; -----------------------------------------------------------------------------
+global ha_quic_cc_initial:function hidden (ha_quic_cc_initial.end - ha_quic_cc_initial)
 align 16
 qc_initial:
+ha_quic_cc_initial:
     call    qc_mds
 qc_initial_of:
     mov     eax, eax
@@ -154,16 +170,19 @@ qc_initial_of:
     cmp     rax, rcx
     cmova   rax, rcx
     ret
+ha_quic_cc_initial.end:
 
 ; -----------------------------------------------------------------------------
 ; qc_srtt - the RTT the pacer divides by: smoothed_rtt, kInitialRtt before any sample (RFC 9002 7.7's
 ; rate, as the PTO's 6.2.2), at least 1 us (a sample can be 0: an ACK in the microsecond its packet
 ; left) and at most QC_RTT_MAX (an RTT a hostile clock made huge must not overflow the pacer's
-; products).
+; products). (5d) ha_quic_cc_srtt: the same, for quic_resume.asm (the Unvalidated Phase's round trip).
 ;   In: rbx the connection. Out: rax microseconds. Clobbers rcx.
 ; -----------------------------------------------------------------------------
+global ha_quic_cc_srtt:function hidden (ha_quic_cc_srtt.end - ha_quic_cc_srtt)
 align 16
 qc_srtt:
+ha_quic_cc_srtt:
     mov     eax, QC_INITIAL_RTT
     cmp     qword [rbx + ha_quic_conn.rtt_flags], 0
     je      .done
@@ -176,6 +195,7 @@ qc_srtt:
     cmova   rax, rcx
 .done:
     ret
+.end:
 
 ; -----------------------------------------------------------------------------
 ; ha_quic_cc_start - the controller's initial values (RFC 9002 B.3): the window kInitialWindow, the
@@ -200,7 +220,9 @@ qc_srtt:
 ; (4.3-11#1: the threshold infinite again). The rest of the 5c tail is written before it is read: a
 ; stage's start sets t_epoch, K, W_est and its counts; a congestion event or HyStart++'s exit sets
 ; cwnd_prior before any stage reads it; CSS's entry sets its baseline and round count; the
-; application-limited state's entry its start.
+; application-limited state's entry its start. (5d) Careful Resume off and its observation from the start
+; (ha_quic_cr_start): a move ends a resume wherever it stood (RFC 9000 9.4's reset - the new path at the
+; initial window, the old one sent nothing more), and accept arms one only after this.
 ;   In: rbx the connection, rdi the path (ha_quic_pth) the window is for. Clobbers rax, rcx, rdx.
 ; -----------------------------------------------------------------------------
 global ha_quic_cc_start:function hidden (ha_quic_cc_start.end - ha_quic_cc_start)
@@ -235,7 +257,7 @@ ha_quic_cc_start:
     mov     rax, -1
     mov     [rbx + ha_quic_conn.hs_last_min], rax
     mov     [rbx + ha_quic_conn.hs_cur_min], rax
-    ret
+    jmp     ha_quic_cr_start                ; (5d; rax alone - it returns to our caller)
 .end:
 
 ; -----------------------------------------------------------------------------
@@ -341,7 +363,8 @@ qc_grow:
 ; RTT moved to the last round's, the samples none. Only samples count toward N_RTT_SAMPLE (4.3-6: "take
 ; at least N_RTT_SAMPLE RTT samples"), not every frame: a frame without one leaves the RTTs as they were,
 ; so the checks would answer as at the last sample. (Initial and Handshake frames grow the window and
-; take no part in the rounds.)
+; take no part in the rounds.) (5d) CSS's entry ends a Careful Resume still in Reconnaissance
+; (ha_quic_cr_stop: RFC 9959 4.2.1 - the round trip rising before any jump is the queue building).
 ;   In: rbx the connection, rax the octets (not 0), esi the space, edx 1 when the frame took an RTT
 ;   sample. Clobbers rax, rcx, rdx.
 ; -----------------------------------------------------------------------------
@@ -390,6 +413,7 @@ qc_hystart:
     mov     [rbx + ha_quic_conn.hs_baseline], rax   ; cssBaselineMinRtt: CSS begins
     mov     byte [rbx + ha_quic_conn.hs_state], HS_CSS
     mov     byte [rbx + ha_quic_conn.hs_css_rounds], 0
+    call    ha_quic_cr_stop                 ; (5d) the rise ends a Careful Resume's Reconnaissance (rax alone)
     jmp     .round
 .css:
     cmp     rax, [rbx + ha_quic_conn.hs_baseline]
@@ -666,7 +690,9 @@ qc_cubic_w:
 ; (CC_ONE_MORE: it speeds the lost data's resend). That is NewReno's cut; (5c) CUBIC's is
 ; qc_cubic_event's (RFC 9438 4.6, 4.7), the period and the one datagram the same. Either way the
 ; threshold is finite after it: HyStart++, if it ran, is over (RFC 9406 4.2: a loss or an ECN mark ends
-; slow start - its "ssthresh = cwnd" taken over by the controller's own, lower threshold).
+; slow start - its "ssthresh = cwnd" taken over by the controller's own, lower threshold). (5d) Then
+; Careful Resume, the cut made (ha_quic_cr_congestion): Reconnaissance ends - the cut is normal CC's
+; reaction, which stands (RFC 9959 3.2-6.1.1) -, a jump unvalidated or validating retreats.
 ;   In: rbx the connection, rax the send time of the packet whose loss or mark is the event, (5c) edx
 ;   the event's kind (CC_EVENT_LOSS, CC_EVENT_ECN: CUBIC's floor differs). Clobbers rax, rcx, rdx, rsi,
 ;   rdi, r8, r9.
@@ -679,7 +705,10 @@ ha_quic_cc_congestion:
     mov     rax, [rbx + ha_quic_conn.now]
     mov     [rbx + ha_quic_conn.recovery_start], rax
     cmp     byte [rbx + ha_quic_conn.cc_algorithm], HTTPASM_QUIC_CC_CUBIC
-    je      qc_cubic_event                  ; (5c; it returns to our caller)
+    jne     .newreno
+    call    qc_cubic_event                  ; (5c)
+    jmp     ha_quic_cr_congestion           ; (5d; rax, rcx - it returns to our caller)
+.newreno:
     mov     rax, [rbx + ha_quic_conn.cwnd]
     mov     rcx, rax                        ; the window before
     shr     rax, 1
@@ -694,6 +723,7 @@ ha_quic_cc_congestion:
     mov     [rbx + ha_quic_conn.cwnd], rax
     mov     qword [rbx + ha_quic_conn.ca_acked], 0
     or      byte [rbx + ha_quic_conn.cc_flags], CC_ONE_MORE
+    jmp     ha_quic_cr_congestion           ; (5d; rax, rcx - it returns to our caller)
 .done:
     ret
 .end:
@@ -844,7 +874,9 @@ ha_quic_cc_limited:
 ; (CB_RESTART: 4.8-2) - the threshold is the losses' event's, beta_cubic's. NewReno never reads either
 ; flag. (Mutation testing: the pass's congestion event ends a running stage first - only a pass whose every
 ; lost packet was sent in the current recovery period, so no event, while a stage that began after the
-; period's start runs reads the stage's end here: rare.)
+; period's start runs reads the stage's end here: rare.) (5d) Careful Resume ends wherever it stood (RFC 9959
+; 3.6), and the observation starts again (ha_quic_cr_start): the path persistent congestion came on is not the
+; one the rounds so far measured (min_rtt is reset for the same reason, RFC 9002 5.2-5).
 ;   In: rbx the connection. Clobbers rax.
 ; -----------------------------------------------------------------------------
 global ha_quic_cc_persistent:function hidden (ha_quic_cc_persistent.end - ha_quic_cc_persistent)
@@ -863,7 +895,7 @@ ha_quic_cc_persistent:
     mov     [rbx + ha_quic_conn.min_rtt], rax
     and     byte [rbx + ha_quic_conn.cubic_flags], ~CB_EPOCH  ; (5c)
     or      byte [rbx + ha_quic_conn.cubic_flags], CB_RESTART
-    ret
+    jmp     ha_quic_cr_start                ; (5d; rax alone - it returns to our caller)
 .end:
 
 ; -----------------------------------------------------------------------------
@@ -993,10 +1025,26 @@ ha_quic_cc_gate:
 .end:
 
 ; -----------------------------------------------------------------------------
+; qc_gain - (5d) the pacer's rate in quarters of the window per smoothed RTT: 5 (RFC 9002 7.7's N = 1.25),
+; or 4 while a Careful Resume jump is unvalidated (RFC 9959 3.3-5.1.1 and 4.3.2's inter-packet time, RTT x
+; MPS / jump_cwnd: the window per RTT and no faster - with the jump half the observation and the least RTT
+; above half saved_rtt, never past the rate the observation saw). Branchless: one rule, no path to miss.
+;   In: rbx the connection. Out: edx 5 or 4. Clobbers nothing else.
+; -----------------------------------------------------------------------------
+align 16
+qc_gain:
+    xor     edx, edx
+    cmp     byte [rbx + ha_quic_conn.cr_phase], CR_UNVALIDATED
+    setne   dl
+    add     edx, 4
+    ret
+
+; -----------------------------------------------------------------------------
 ; qc_fill - the pacer's bucket filled to now: 1.25 windows per smoothed RTT of elapsed time (RFC 9002
-; 7.7's rate, N = 1.25), up to the initial window. Four RTTs or more fill it whatever the window (at
-; its minimum, two datagrams, they bring ten: the initial window at most), which also keeps the 128-bit
-; product's quotient within 64 bits. A clock that went back only moves the stamp.
+; 7.7's rate, N = 1.25; (5d) 1.0 while a jump is unvalidated - qc_gain), up to the initial window. Four
+; RTTs or more fill it whatever the window (at its minimum, two datagrams, they bring ten: the initial
+; window at most; a jump's window is past the initial one, so its four windows fill it too), which also
+; keeps the 128-bit product's quotient within 64 bits. A clock that went back only moves the stamp.
 ;   In: rbx the connection. Clobbers rax, rcx, rdx, r8, r9.
 ; -----------------------------------------------------------------------------
 align 16
@@ -1018,10 +1066,10 @@ qc_fill:
     lea     rcx, [r9 * 4]
     cmp     rax, rcx
     jae     .full
-    mov     rdx, [rbx + ha_quic_conn.cwnd]
-    lea     rdx, [rdx + rdx * 4]            ; 5 windows (x 1.25 = x 5 / 4)
-    mul     rdx                             ; rdx:rax elapsed x 5 windows
-    div     rcx                             ; / 4 RTTs (elapsed < 4 RTTs: below 5 windows)
+    call    qc_gain                         ; (5d) edx: g quarters - 5 windows (x 1.25 = x 5 / 4), or 4
+    imul    rdx, [rbx + ha_quic_conn.cwnd]  ; g windows (the window at most 2^48: below 2^51)
+    mul     rdx                             ; rdx:rax elapsed x g windows
+    div     rcx                             ; / 4 RTTs (elapsed < 4 RTTs: below g windows)
     add     rax, [rbx + ha_quic_conn.pace_tokens]
     cmp     rax, r8
     jbe     .tokens
@@ -1036,7 +1084,8 @@ qc_fill:
 ; qc_wait - when the pacer lets a datagram of rax octets go (the bucket short of it): when the bucket
 ; holds the datagram, or the quantum - 1 ms of the rate, the bucket's size at most - if that is more;
 ; into .pace_next, CC_PACED set (httpasm_quic_deadline names it). At least 1 us after now (the time is
-; rounded up: the bucket holds enough then).
+; rounded up: the bucket holds enough then). (5d) The rate is qc_gain's: 1.25 windows per RTT, or 1.0
+; while a jump is unvalidated - qc_fill's, so the time named is when the bucket holds it.
 ;   In: rbx the connection, rax the octets. Clobbers rax, rcx, rdx, rsi, r8, r9.
 ; -----------------------------------------------------------------------------
 align 16
@@ -1046,9 +1095,11 @@ qc_wait:
     mov     r9, rax                         ; the RTT
     call    qc_initial
     mov     r8, rax                         ; the bucket's size
-    ; The quantum: 1,000 us x 1.25 windows / RTT = 1,250 windows / RTT, held to the bucket.
+    ; The quantum: 1,000 us x g / 4 windows / RTT = 250 g windows / RTT (1,250; (5d) 1,000 while a jump is
+    ; unvalidated), held to the bucket.
+    call    qc_gain                         ; (5d) edx: g
+    imul    ecx, edx, QC_PACE_QUANTUM / 4
     mov     rax, [rbx + ha_quic_conn.cwnd]
-    mov     ecx, QC_PACE_QUANTUM * 5 / 4
     mul     rcx
     cmp     rdx, r9
     jae     .bucket                         ; (a quotient past 64 bits: past the bucket anyway)
@@ -1062,15 +1113,18 @@ qc_wait:
     cmovb   rax, rsi                        ; the target: the larger
     sub     rax, [rbx + ha_quic_conn.pace_tokens]   ; the octets still to come (the bucket is short of
                                             ; the datagram, so of the target too)
-    ; Their time: octets x 4 RTTs / 5 windows, rounded up.
+    call    qc_gain                         ; (5d) edx: g (rax kept)
+    mov     esi, edx
+    imul    rsi, [rbx + ha_quic_conn.cwnd]  ; g windows: the rate's octets per 4 RTTs (the datagram's size,
+                                            ; which rsi held, is in the target already)
+    ; Their time: octets x 4 RTTs / g windows, rounded up.
     lea     rcx, [r9 * 4]
     mul     rcx
-    mov     rcx, [rbx + ha_quic_conn.cwnd]
-    lea     rcx, [rcx + rcx * 4]
+    mov     rcx, rsi
     add     rax, rcx
     adc     rdx, 0
     sub     rax, 1
-    sbb     rdx, 0                          ; + 5 windows - 1: the division rounds up
+    sbb     rdx, 0                          ; + g windows - 1: the division rounds up
     div     rcx                             ; (octets <= the bucket and 4 RTTs <= 2^42: no overflow)
     add     rax, [rbx + ha_quic_conn.now]
     jnc     .timed

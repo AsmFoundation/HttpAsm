@@ -74,6 +74,11 @@
 ; past the PLPMTU. The burst's ECN mark (burst.ecn) is the active path's (quic_cc.asm's ha_quic_ecn_mark) -
 ; another path's burst and a DPLPMTUD probe's go unmarked -, and every packet of a marked burst is
 ; recorded QR_ECT0 and counted (ha_quic_ecn_sent), recorded or not.
+;
+; (5d) Careful Resume (quic/quic_resume.asm, RFC 9959): before the active path's first datagram a jump left
+; unvalidated past a smoothed RTT ends (ha_quic_cr_tick); a call that ends with data the gate held back tells it
+; (ha_quic_cr_held) - an observing round used its allowance, and a confirmed Reconnaissance that the window or
+; the pacer held jumps there, the loop going on under the jump's window.
 ; =============================================================================
 default rel
 %include "httpasm_core.inc"
@@ -103,6 +108,8 @@ extern ha_quic_loss_timer
 extern ha_quic_cc_gate
 extern ha_quic_cc_paced
 extern ha_quic_cc_limited
+extern ha_quic_cr_tick
+extern ha_quic_cr_held
 extern ha_quic_ecn_mark
 extern ha_quic_ecn_sent
 
@@ -243,6 +250,9 @@ httpasm_quic_send:
     call    ha_quic_ecn_mark
     mov     [rbx + ha_quic_conn.tx_ecn], al
     and     byte [rbx + ha_quic_conn.cc_flags], ~CC_PACED
+    ; (5d) A Careful Resume jump unvalidated for more than a smoothed RTT ends before the window is asked
+    ; (RFC 9959 3.3; quic/quic_resume.asm).
+    call    ha_quic_cr_tick                 ; (rax, rcx, rdx)
 .datagram:
     mov     qword [rsp + 24], SE_ROOM
     mov     rax, r13
@@ -336,6 +346,13 @@ httpasm_quic_send:
     call    ha_quic_cc_limited              ; (5c: its changes timed for CUBIC; rax, rcx)
     jmp     .probe
 .held:
+    ; (5d) Careful Resume (quic/quic_resume.asm) hears of the hold - the gate's, SE_HELD comes after no other: an
+    ; observing round used what it was allowed; a Reconnaissance whose path is confirmed jumps when the window or
+    ; the pacer held the data (RFC 9959 3.2-9.1.1#2: deferred to the moment more is due than normal CC allows) -
+    ; and the burst goes on under the jump's window, paced.
+    call    ha_quic_cr_held                 ; (rax, rcx, rdx)
+    test    eax, eax
+    jnz     .datagram
     xor     eax, eax
     call    ha_quic_cc_limited
 .probe:

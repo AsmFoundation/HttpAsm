@@ -40,6 +40,7 @@ extern ha_quic_record_lost
 extern ha_quic_loss_acked
 extern ha_quic_loss_sent
 extern ha_quic_cc_acked
+extern ha_quic_cr_acked
 extern ha_quic_ecn_acked
 extern ha_quic_ecn_count
 
@@ -663,6 +664,15 @@ ha_quic_ack_in:
 .losses:
     mov     esi, ebp
     call    ha_quic_loss_acked
+    ; (5d) Careful Resume's view of the frame (quic/quic_resume.asm), its losses' events acted on already:
+    ; every octet it newly acknowledged in flight on the active path - PipeSize, the observation's round - and
+    ; the phases' ends; in the Unvalidated and Safe Retreat Phases nothing grows (RFC 9959 3.3, 3.5-5.2.1).
+    mov     esi, ebp
+    mov     rax, [rsp + 16]
+    mov     edx, [rsp + 56]
+    call    ha_quic_cr_acked
+    test    eax, eax
+    jnz     .compact
     mov     rax, [rbx + ha_quic_conn.recovery_start]
     cmp     rax, [rsp + 48]
     ja      .compact                        ; a recovery period began with this frame: nothing grows

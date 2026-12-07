@@ -6705,7 +6705,18 @@ int64_t httpasm_quic_stateless_reset(const uint8_t token[16], size_t received,
  * left early on a rise in the round trip, through a slower Conservative Slow Start that a falling
  * one undoes). ECN (RFC 9000 13.4): each path's first ten packets go marked ECT(0) (burst.ecn), and
  * marking goes on only once the peer's ACK_ECN counts proved the path and the peer carry it; the
- * marks that come are counted and reported.
+ * marks that come are counted and reported. (5d) Careful Resume (RFC 9959), a server's with
+ * HTTPASM_QUIC_CF_RESUME: while it sends, it observes what one round trip delivers to the client and
+ * the least round trip, and its NEW_TOKEN tokens carry the observation (sealed, bound to the client's
+ * address, the server's own address inside) - a new token whenever the observation moves by a
+ * quarter. The client's next connection that brings such a token, within config.resume_lifetime,
+ * from the same address to the same server address, and the first such one at a time
+ * (config.resume_claims), starts at the initial window as any does; once that first flight is
+ * acknowledged without congestion and the round trip still matches, the first time congestion
+ * control (the window or the pacer) holds data back it jumps to half the observation (paced at the
+ * window per round trip), validates the jump by its acknowledgments, and retreats below half of what
+ * was delivered at the first sign of congestion. The client needs nothing: it keeps the newest
+ * token, as for address validation.
  *
  * Connection IDs (4c): ours are drawn from the random source - with config.steer, the first four
  * octets name config.worker to a classic BPF program on the server's SO_REUSEPORT group (f = M' x
@@ -6744,6 +6755,8 @@ int64_t httpasm_quic_stateless_reset(const uint8_t token[16], size_t received,
                                               * active path's family and move there when it
                                               * answers (RFC 9000 9.6); the burst's path then
                                               * names that address, from the same local one */
+#define HTTPASM_QUIC_CF_RESUME       0x0008  /* (5d) a server's Careful Resume (RFC 9959; see above):
+                                              * needs token_key and resume_claims */
 #define HTTPASM_QUIC_CC_DEFAULT      0       /* (5b) config.cc: the default congestion controller -
                                               * NewReno until step 5e measures which one it should
                                               * be (config_init writes the one it stands for) */
@@ -6860,6 +6873,25 @@ typedef struct httpasm_quic_config {
     uint32_t slow_start;                /* (5c) the slow start a connection (and each new path) opens
                                            with, HTTPASM_QUIC_SLOW_START_* (0: the controller's own;
                                            config_init writes the one it stands for) */
+    httpasm_tls13_replay *resume_claims;    /* (5d) a server's with HTTPASM_QUIC_CF_RESUME: the claims
+                                           register - a filter of the caller's
+                                           (httpasm_tls13_replay_init, its clock the connections'
+                                           now in milliseconds: now / 1,000), shared by every
+                                           connection that may resume, which lets one connection at a
+                                           time per client address and server address resume (RFC
+                                           9959 3.2-6.2.1): each claim holds for two to four of its
+                                           tolerances, so a tolerance of a few seconds covers a
+                                           resume's round trips; none in the filter's first two
+                                           tolerances (it cannot know what came before). One filter
+                                           may serve 0-RTT too; its own keeps 0-RTT's tolerance
+                                           apart */
+    uint64_t resume_lifetime;           /* (5d) how long an observation stays usable, us (0: five
+                                           minutes; config_init writes it) - beside the token's own
+                                           token_lifetime, which a token must pass first. Short for
+                                           paths that change, longer only for stable ones nobody
+                                           else shares (RFC 9959 4.3.1) */
+    uint64_t resume_max_jump;           /* (5d) the resumed window's octets at most (0: no bound but
+                                           half the observation; RFC 9959's max_jump) */
 } httpasm_quic_config;
 
 #define HTTPASM_QUIC_EVENT_CONNECTED 1   /* the handshake completed: data/length the protocol, a
@@ -6972,8 +7004,8 @@ typedef struct httpasm_quic_burst {
                                            httpasm_quic_deadline names when it may */
 } httpasm_quic_burst;
 
-#define HTTPASM_QUIC_CONNECTION_SIZE 8848
-/* A connection (8,848 octets), opaque; best 16-aligned. Its secrets are secret: httpasm_quic_wipe. */
+#define HTTPASM_QUIC_CONNECTION_SIZE 8960
+/* A connection (8,960 octets), opaque; best 16-aligned. Its secrets are secret: httpasm_quic_wipe. */
 typedef struct httpasm_quic_connection {
     uint64_t opaque[HTTPASM_QUIC_CONNECTION_SIZE / 8];
 } httpasm_quic_connection;
@@ -6994,7 +7026,8 @@ typedef struct httpasm_quic_connection {
  * set (else it stays 0); (4c) ids 0 becomes 4, mtu 0 1,500, steer_inverse M's inverse (0 without
  * steering), and a preferred_address's ID length cid_length; (5b) cc 0 the controller the default
  * stands for (HTTPASM_QUIC_CC_NEWRENO); (5c) slow_start 0 the controller's own
- * (HTTPASM_QUIC_SLOW_START_HYSTART for CUBIC, _STANDARD for NewReno). Returns 0; -1 for a role
+ * (HTTPASM_QUIC_SLOW_START_HYSTART for CUBIC, _STANDARD for NewReno); (5d) resume_lifetime 0 five
+ * minutes (300,000,000 us). Returns 0; -1 for a role
  * without its TLS configuration (or with the other's), a TLS configuration without
  * HTTPASM_TLS_QUIC, an unknown flag, a connection ID length past 20, no random source, versions other than 1 and 2 or
  * a first version not among them, a server without its reset key, a crypto_room under 4,096,
@@ -7006,7 +7039,8 @@ typedef struct httpasm_quic_connection {
  * datagram_room past 16 MiB, or (4c) ids or params.active_connection_id_limit past
  * HTTPASM_QUIC_IDS_MAX, an mtu outside HTTPASM_QUIC_MTU_MIN-65,535, an even steer, a steer_shift
  * outside 1-31, a worker of 2^(32 - steer_shift) or more, or steering with IDs under 4 octets, or
- * (5b) a cc that names no controller, or (5c) a slow_start that names no slow start. */
+ * (5b) a cc that names no controller, or (5c) a slow_start that names no slow start, or (5d)
+ * HTTPASM_QUIC_CF_RESUME for a client, or without a token_key or resume_claims. */
 int httpasm_quic_config_init(httpasm_quic_config *config);
 
 /* Starts a client connection in memory[0..length) (config->memory octets at least) towards the
@@ -7026,7 +7060,9 @@ int httpasm_quic_connect(httpasm_quic_connection *c, const httpasm_quic_config *
  * datagram as httpasm_quic_receive would - (5b) ecn its ECN mark, as there - (its events are not
  * reported: a close shows as the answer). A token in it is checked (config->token_key): a Retry's validates the address and
  * names the original connection IDs (an invalid one closes with INVALID_TOKEN, 8.1.2); a
- * NEW_TOKEN's validates the address. Returns 0 (the handshake under way: httpasm_quic_send next),
+ * NEW_TOKEN's validates the address - and (5d) with HTTPASM_QUIC_CF_RESUME, one that carries an
+ * observation within resume_lifetime, made for this server address, whose claim is free, starts
+ * Careful Resume. Returns 0 (the handshake under way: httpasm_quic_send next),
  * -1 (no connection: not such a first datagram - drop it, or answer it with
  * httpasm_quic_version_negotiation / httpasm_quic_send_retry), or -2 (started and already
  * closing: send what httpasm_quic_send gives, then wipe it). */

@@ -59,6 +59,7 @@ extern ha_quic_cc_congestion
 extern ha_quic_cc_persistent
 extern ha_quic_cc_pc_period
 extern ha_quic_ecn_lost
+extern ha_quic_cr_sent
 
 QL_PACKET_THRESHOLD equ 3                   ; kPacketThreshold (RFC 9002 6.1.1-1#1: never less than 3)
 QL_GRANULARITY      equ 1000                ; kGranularity, microseconds (6.1.2-6#2: 1 ms)
@@ -83,7 +84,9 @@ section .text
 ;   needed (an idle connection probes nothing: RFC8899-4.3-6#1). Another path's probing packet
 ;   (QR_ALTERNATE) neither: path validation times its own challenges (RFC 9000 8.2.1-3, 8.2.4), and a
 ;   PTO probe on the active path could answer for nothing lost on another. ha_quic_record_release counts
-;   alike.
+;   alike. (5d) Careful Resume's packet numbers follow every in-flight Application packet
+;   (quic/quic_resume.asm's ha_quic_cr_sent: the initial data's end, the jump's last packets), counted in
+;   flight first - a jump's window spent ends the Unvalidated Phase there.
 ;   In: rbx the connection, esi its space (rsi zero-extended: a 32-bit write made it), r8 its record.
 ;   Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
@@ -96,6 +99,8 @@ ha_quic_loss_sent:
     movzx   ecx, word [r8 + ha_quic_record.size]
     add     [rbx + ha_quic_conn.bytes_in_flight], rcx
     or      byte [rbx + ha_quic_conn.cc_flags], CC_FLIGHT   ; (5b) the pacer's: its datagram pays
+    call    ha_quic_cr_sent                 ; (5d; rax, rcx, rdx - rsi and r8 kept)
+    movzx   eax, word [r8 + ha_quic_record.flags]
     ; (Every ack-eliciting packet is in flight - RFC 9002 2 - and quic_send.asm sets both flags together,
     ; so the count is taken inside the in-flight branch.)
     and     eax, QR_ACK_ELICITING | QR_PROBE | QR_ALTERNATE

@@ -364,6 +364,9 @@ QC_REASON_MAX       equ 512         ; a close's reason kept, octets at most (htt
 QT_RETRY            equ 1           ; a token's kind
 QT_NEW_TOKEN        equ 2
 QT_CONTENT_MAX      equ 1 + 4 + 8 + 1 + 20 + 1 + 20
+QT_PLAIN            equ 1 + 4 + 8   ; a NEW_TOKEN token's content: kind, version, time
+QT_RESUME           equ QT_PLAIN + 8 + 8 + 18   ; (5d) and an observation: saved_cwnd, saved_rtt, the
+                                    ; server's own address (family, octets) - quic_resume.asm
 QT_NONCE            equ 12
 QT_TAG              equ 16
 QT_TOKEN_MAX        equ QT_NONCE + QT_CONTENT_MAX + QT_TAG
@@ -794,6 +797,33 @@ struc ha_quic_conn
     .hs_state:          resb 1      ; HS_*
     .cubic_flags:       resb 1      ; CB_*
     .ecn_backoff:       resb 1      ; the ECN hold's doublings so far (4.6-7#2)
+    ; ---- (5d) Careful Resume (quic/quic_resume.asm; RFC 9959): a server's, armed at accept by a NEW_TOKEN token
+    ; that carries an observation, and the observation its own NEW_TOKEN tokens carry. The active path's, as 5b's:
+    ; a move that starts the controller again ends it and starts the observation again (ha_quic_cc_start).
+    ; Packet numbers are the Application space's; octets are what 5a counts in flight.
+    .cr_saved_cwnd:     resq 1      ; saved_cwnd: what one round trip delivered when the token was made
+    .cr_saved_rtt:      resq 1      ; saved_rtt: the least RTT then, microseconds
+    .cr_saved_at:       resq 1      ; when the observation stood (the token's time): its Lifetime counts
+                                    ; from here
+    .cr_pipe:           resq 1      ; PipeSize: the flight at the jump, then every octet acknowledged since
+                                    ; (3.3, 3.4, 3.5): the capacity the jump validated
+    .cr_recon_pn:       resq 1      ; the last packet of the initial data: every Application packet sent
+                                    ; until the first acknowledgment fixes it (CR_FIXED); its
+                                    ; acknowledgment confirms the path (3.2-9.1.1)
+    .cr_first_pn:       resq 1      ; the first packet the jump may send (the first unvalidated packet)
+    .cr_last_pn:        resq 1      ; the last packet sent in the Unvalidated Phase (first - 1: none)
+    .cr_end_pn:         resq 1      ; the last sent in the Unvalidated or the Validating Phase: Safe
+                                    ; Retreat lasts until it is acknowledged (3.5)
+    .cr_start:          resq 1      ; when the Unvalidated Phase began: it lasts one RTT at most (3.3)
+    .obs_end:           resq 1      ; the observation's round: the packet number sent next at its start,
+                                    ; whose acknowledgment ends it (as HyStart++'s windowEnd)
+    .obs_acked:         resq 1      ; octets acknowledged in the round so far
+    .obs_cwnd:          resq 1      ; the observed capacity: what a round delivered (3.1), the
+                                    ; next token's saved_cwnd
+    .obs_told:          resq 1      ; what the last token made carried (0: none - a plain token)
+    .cr_phase:          resb 1      ; CR_*
+    .cr_flags:          resb 1      ; CR_FIXED, CR_CONFIRMED, CR_FULL
+    .pad5d:             resb 6
 endstruc
 
 ; (5b) .cc_flags.
@@ -821,6 +851,22 @@ CB_RESTART          equ 0x02        ; the next stage starts with K 0 and W_max t
 ; (5c) .hs_state (RFC 9406 4.2).
 HS_SLOW_START       equ 0           ; standard slow start, the delay increase watched
 HS_CSS              equ 1           ; Conservative Slow Start: a quarter the growth, the RTT watched to fall
+
+; (5d) .cr_phase (RFC 9959 3): where Careful Resume stands. CR_NONE is normal congestion control - and,
+; on a server with HTTPASM_QUIC_CF_RESUME, the Observing of 3.1.
+CR_NONE             equ 0           ; not resuming (normal CC; observing)
+CR_RECON            equ 1           ; the Reconnaissance Phase (3.2): normal CC, the path confirmed
+CR_UNVALIDATED      equ 2           ; the Unvalidated Phase (3.3): the window the jump, paced, not grown
+CR_VALIDATING       equ 3           ; the Validating Phase (3.4): normal growth until the jump is acknowledged
+CR_RETREAT          equ 4           ; the Safe Retreat Phase (3.5): drained, never grown
+
+; (5d) .cr_flags.
+CR_FIXED            equ 0x01        ; Reconnaissance: the first acknowledgment came - the initial data ends at
+                                    ; .cr_recon_pn
+CR_CONFIRMED        equ 0x02        ; Reconnaissance: the initial data acknowledged - the jump waits for the
+                                    ; window or the pacer to hold data back (3.2-9.1.1#2)
+CR_FULL             equ 0x04        ; Observing: the window or the pacer held data back in the round - its
+                                    ; delivery measures the path, not the application
 
 ; (5b) .ecn_state (RFC 9000 13.4.2, A.4).
 EC_TESTING          equ 0           ; the path's first packets go marked ECT(0)

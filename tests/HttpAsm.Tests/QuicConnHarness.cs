@@ -16,8 +16,13 @@ internal static class QuicApi
     /// <summary>HTTPASM_QUIC_CF_PREFERRED (4c): a client follows the server's preferred_address.</summary>
     public const uint CfPreferred = 0x0004;
 
+    /// <summary>HTTPASM_QUIC_CF_RESUME (5d): a server's Careful Resume (RFC 9959) - its NEW_TOKEN tokens carry what it observed of
+    /// the client's path, and a connection whose token carries it starts near that rate; needs a token key and a claims
+    /// register.</summary>
+    public const uint CfResume = 0x0008;
+
     /// <summary>HTTPASM_QUIC_CONNECTION_SIZE: a connection's octets.</summary>
-    public const int ConnectionSize = 8848;
+    public const int ConnectionSize = 8960;
 
     /// <summary>HTTPASM_QUIC_IDS_MAX (4c): the most connection IDs each side holds of the other's.</summary>
     public const int IdsMax = 8;

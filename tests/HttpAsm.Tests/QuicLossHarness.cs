@@ -6,7 +6,7 @@ namespace HttpAsm.Tests;
 /// White-box reads of a connection's loss recovery state (M4 step 5a; include/quic/conn.inc's tail from .loss_time on, and
 /// the sent records' rings of 4a-2): what the tests of RFC 9002 5-6 check beside what goes on the wire - the loss times,
 /// the PTO's base and backoff, the bytes in flight, the probes owed, each record's flags. The offsets follow conn.inc's
-/// layout, which the connection's size pins (QuicConnTests checks HTTPASM_QUIC_CONNECTION_SIZE, 8,848; 5b's and 5c's tails
+/// layout, which the connection's size pins (QuicConnTests checks HTTPASM_QUIC_CONNECTION_SIZE, 8,960; 5b's, 5c's and 5d's tails
 /// follow 5a's - QuicCc reads them): a field added before them moves the size, and the tests that read them fail loudly
 /// rather than read the wrong octets.
 /// </summary>

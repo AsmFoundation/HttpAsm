@@ -2551,6 +2551,16 @@ static httpasm_quic_connection quic_connection __attribute__((aligned(64)));
 static uint8_t quic_memory[512 * 1024] __attribute__((aligned(64)));
 enum { QUIC_DATAGRAMS = 16, QUIC_DATAGRAM = 1500 };
 static uint8_t quic_from_client[QUIC_DATAGRAMS][QUIC_DATAGRAM], quic_from_server[QUIC_DATAGRAMS][QUIC_DATAGRAM];
+/* (5d) The server's configuration with Careful Resume (HTTPASM_QUIC_CF_RESUME): an address token key and a claims register
+ * (started afresh by each run: a run's claim is the only one it holds); the client's first datagram carrying a token with
+ * an observation sealed under that key (prepare_quic records it). */
+static httpasm_quic_config quic_server_resume_config;
+static httpasm_aes_gcm_key quic_token_key __attribute__((aligned(16)));
+static uint8_t quic_claims[64 + 8 * 64] __attribute__((aligned(64)));
+static uint8_t quic_resume_from_client[QUIC_DATAGRAMS][QUIC_DATAGRAM];
+static size_t quic_resume_from_client_n[QUIC_DATAGRAMS], quic_resume_from_client_count;
+enum { QUIC_CR_PHASE = 8952 };                      /* (5d) conn.inc's .cr_phase: 1, the Reconnaissance Phase */
+_Static_assert(HTTPASM_QUIC_CONNECTION_SIZE == 8960, "conn.inc's layout moved: update QUIC_CR_PHASE");
 static size_t quic_from_client_n[QUIC_DATAGRAMS], quic_from_server_n[QUIC_DATAGRAMS], quic_from_client_count, quic_from_server_count;
 static uint8_t quic_datagram[QUIC_DATAGRAM], quic_burst_out[16384];
 static const uint8_t quic_reset_key[32] = { 's', 't', 'a', 'c', 'k', ' ', 'r', 'e', 's', 'e', 't', ' ', 'k', 'e', 'y', '.',
@@ -2856,6 +2866,32 @@ static void run_quic_client_lost(void)
     httpasm_quic_wipe(&quic_connection);
 }
 
+/* run_quic_server_resumed: (5d) a server configured for Careful Resume accepting the client's first Initial whose token
+ * carries an observation: the token opened under the address token key, then quic_resume.asm's ha_quic_cr_arm - the
+ * set's checks, SHA-256 of the claim's key, the claims register's check (its filter started afresh: the run's claim the
+ * first) - the connection in the Reconnaissance Phase; then the rest of the client's first flight (the token leaves the
+ * ClientHello no room in one datagram) and the server's own, armed. result: Careful Resume's phase after them (1 armed);
+ * -2 when accept refused, -1 when the register refused to start. */
+static void run_quic_server_resumed(void)
+{
+    tls_counter = 1000;
+    out_n = 0;
+    if (httpasm_tls13_replay_init((httpasm_tls13_replay *)quic_claims, sizeof quic_claims, 1, 0) != 0) {
+        result = -1;
+        return;
+    }
+    memcpy(quic_datagram, quic_resume_from_client[0], quic_resume_from_client_n[0]);
+    if (httpasm_quic_accept(&quic_connection, &quic_server_resume_config, quic_memory, quic_server_resume_config.memory,
+                            quic_datagram, quic_resume_from_client_n[0], &quic_path, HTTPASM_QUIC_ECN_NOT_ECT, 2000) != 0) {
+        result = -2;
+        return;
+    }
+    quic_take(quic_resume_from_client + 1, quic_resume_from_client_n + 1, quic_resume_from_client_count - 1, 0, 2000);
+    quic_drain(&quic_connection, 2000, NULL, NULL, NULL);
+    result = ((const uint8_t *)&quic_connection)[QUIC_CR_PHASE];
+    httpasm_quic_wipe(&quic_connection);
+}
+
 /* run_quic_client_lost_cubic: (5c) run_quic_client_lost with the client on CUBIC and HyStart++ - its flight and the
  * server's acknowledgments the same recording (CUBIC sends as NewReno does until the first congestion event, HyStart++
  * as the standard slow start before any CSS) - the loss cut by CUBIC inside the receive (qc_cubic_event), HyStart++'s
@@ -3077,6 +3113,57 @@ static int prepare_quic(void)
     run_quic_client_lost_cubic();
     if (result <= 0) {
         fprintf(stderr, "stack: the QUIC client on CUBIC sent %ld again after the lossy write's acknowledgments\n", result);
+        return 1;
+    }
+    /* (5d) Careful Resume: the server's configuration with a token key and a claims register; a token with an observation
+     * (kind 2, version 1, made at 1 ms, 400 datagrams in 1.5 ms, the server's own address) sealed for the client's address
+     * without its port; the client's first datagram carrying it; and the proof that the server's accept arms on it */
+    static const uint8_t token_octets[16] = { 's', 't', 'a', 'c', 'k', ' ', 't', 'o', 'k', 'e', 'n', ' ', 'k', 'e', 'y', '!' };
+    if (httpasm_aes_gcm_init(&quic_token_key, token_octets, sizeof token_octets) != 0
+        || httpasm_tls13_replay_init((httpasm_tls13_replay *)quic_claims, sizeof quic_claims, 1, 0) != 0) {
+        fprintf(stderr, "stack: the token key or the claims register\n");
+        return 1;
+    }
+    quic_server_resume_config = quic_server_config;
+    quic_server_resume_config.flags |= HTTPASM_QUIC_CF_RESUME;
+    quic_server_resume_config.token_key = &quic_token_key;
+    quic_server_resume_config.resume_claims = (httpasm_tls13_replay *)quic_claims;
+    if (httpasm_quic_config_init(&quic_server_resume_config) != 0 || quic_server_resume_config.memory > sizeof quic_memory) {
+        fprintf(stderr, "stack: the QUIC server's Careful Resume configuration was refused\n");
+        return 1;
+    }
+    uint8_t content[47] = { 2, 1, 0, 0, 0 };
+    uint64_t made = 1000, saved_cwnd = 400 * 1200, saved_rtt = 1500;
+    memcpy(content + 5, &made, 8);
+    memcpy(content + 13, &saved_cwnd, 8);
+    memcpy(content + 21, &saved_rtt, 8);
+    memcpy(content + 29, &quic_path.local.family, 2);
+    memcpy(content + 31, quic_path.local.address, 16);
+    uint8_t bound[18], nonce[12] = { 'r', 'e', 's', 'u', 'm', 'e', ' ', 'n', 'o', 'n', 'c', 'e' }, token[128];
+    memcpy(bound, &quic_path.remote.family, 2);
+    memcpy(bound + 2, quic_path.remote.address, 16);
+    int64_t token_n = httpasm_quic_token_seal(&quic_token_key, nonce, bound, sizeof bound, content, sizeof content, token,
+                                              sizeof token);
+    tls_counter = 0;
+    httpasm_tls13_client_options resuming = { .server_name = "localhost", .server_name_length = 9 };
+    quic_resume_from_client_count = 0;
+    if (token_n <= 0
+        || httpasm_quic_connect(&quic_connection, &quic_client_config, quic_memory, quic_client_config.memory, &quic_path,
+                                &resuming, 1000) != 0
+        || httpasm_quic_set_token(&quic_connection, token, (size_t)token_n) != 0) {
+        fprintf(stderr, "stack: the QUIC client with a token refused to start\n");
+        return 1;
+    }
+    out_n = 0;
+    quic_drain(&quic_connection, 1000, quic_resume_from_client, quic_resume_from_client_n, &quic_resume_from_client_count);
+    httpasm_quic_wipe(&quic_connection);
+    if (quic_resume_from_client_count == 0) {
+        fprintf(stderr, "stack: the QUIC client with a token sent nothing\n");
+        return 1;
+    }
+    run_quic_server_resumed();
+    if (result != 1) {
+        fprintf(stderr, "stack: the QUIC server with Careful Resume was not armed by the token (%ld)\n", result);
         return 1;
     }
     return 0;
@@ -3478,6 +3565,8 @@ static const stack_call calls[] = {
       run_quic_client_lost },
     { "quic client on CUBIC and HyStart++: the same, the loss cut by CUBIC inside the receive (M4 step 5c: qc_cubic_event)",
       run_quic_client_lost_cubic },
+    { "quic server with Careful Resume: an Initial whose token carries an observation, armed, and its first flight (M4 step "
+      "5d: ha_quic_cr_arm's claim - SHA-256, the register - under the token's open)", run_quic_server_resumed },
 };
 
 /* ---- running a call on a stack of our own ---- */
