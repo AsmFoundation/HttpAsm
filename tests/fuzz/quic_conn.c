@@ -3,7 +3,7 @@
  * quic_ack.asm, quic_crypto.asm; step 4b: quic_stream.asm, quic_flow.asm - streams, flow control, DATAGRAM frames;
  * step 4c: quic_cid.asm, quic_path.asm - connection IDs, paths, migration, DPLPMTUD; step 4d: quic_rekey.asm - the key
  * update both ways, the idle timeout, PING; step 5a: quic_loss.asm - loss detection, the probe timeout, what lost and
- * probed packets carried sent again), both roles, fed datagrams as a network hands them over (httpasm_quic_accept, httpasm_quic_receive) - a hostile peer's
+ * probed packets carried sent again; step 5b: quic_cc.asm - the congestion window, the pacer, ECN), both roles, fed datagrams as a network hands them over (httpasm_quic_accept, httpasm_quic_receive) - a hostile peer's
  * datagrams, raw or sealed under the peer's real keys, after any prefix of a real connection between our client and our
  * server - each followed by the connection's own send and timers, its events taken by an application (below).
  *
@@ -32,6 +32,10 @@
  *                     off the recording and never delivered - so the connection sees the peer's later datagrams across
  *                     the gap (their acknowledgments past its packets the lost one acknowledged, their CRYPTO past a
  *                     hole) and its recovery runs: losses declared, probe timeouts, frames sent again.
+ * (5b) Each datagram arrives with an ECN mark (httpasm_quic_receive's and _accept's ecn): a recorded datagram with the
+ * mark its burst asked for (setup's recording ran over an ECN-capable network) - or, when a recorded or a raw segment's
+ * h & 3 is not 0, that mark (1 ECT(1), 2 ECT(0), 3 CE: a path that remarks, a congested router, a peer that lies); a
+ * sealed segment's Not-ECT.
  * (4c) Each datagram comes on the path h's bits 3-4 name, of the role's four: its first path; the peer's other port (a
  * NAT rebinding); a server's: an IPv6 address of the client's, a client's: its own other port (where it probes and
  * moves); the first path with no local address (family 0, matching any).
@@ -74,6 +78,10 @@
  *     conn.inc's offsets, the build failing when HTTPASM_QUIC_CONNECTION_SIZE moves): the bytes in flight the in-flight
  *     records not released, each space's ack-eliciting count its ack-eliciting records not released but DPLPMTUD probes
  *     and another path's probing packets - whatever order acknowledgments, losses, probe timeouts and discards come in;
+ *     (5b) the congestion window never under two 1,200-octet datagrams (RFC 9002 7.2-4's floor, at the smallest PLPMTU),
+ *     the pacer's bucket never past the initial window at the largest PLPMTU (14,720), ECN's state one of its four, and
+ *     each space's validated counts within what was marked (ECT(0) no more than our marked packets, ECT(1) none);
+ *     each burst's mark Not-ECT or ECT(0);
  *   - (4d) httpasm_quic_update_keys answering 0 or -1; httpasm_quic_ping 0 exactly when the connection is connected,
  *     else -1; a CLOSED with EF_IDLE carrying that flag alone, no error and no frame type, the connection closed by
  *     then (an idle timeout ends it at once: no closing or draining); a connection closed only once CLOSED was told
@@ -151,6 +159,7 @@ static uint8_t *out;                                /* the sends' room, against 
 /* The recording (setup's): every datagram in the order it was delivered, its sender, and when. */
 struct datagram {
     int from_client;
+    uint32_t ecn;                                   /* (5b) the mark its burst asked for (burst.ecn) */
     uint64_t time;
     size_t length;
     uint8_t octets[DATAGRAM_MAX];
@@ -331,6 +340,7 @@ static void split(const uint8_t *octets, const httpasm_quic_burst *burst, int fr
             abort();
         struct datagram *d = &recorded[recorded_count++];
         d->from_client = from_client;
+        d->ecn = burst->ecn;
         d->time = time;
         d->length = n;
         memcpy(d->octets, octets + at, n);
@@ -352,11 +362,11 @@ static void capture(const httpasm_quic_connection *c, struct peer *p)
     }
 }
 
-/* drive: one connection of a role taking a datagram (accept when it is a server's first), its application acting on
- * the events (4b), then sending what it owes (its datagrams recorded when asked, else dropped) and running its timers
- * (their events acted on too). Returns the receive's answer (accept's for the first). */
+/* drive: one connection of a role taking a datagram (accept when it is a server's first) with (5b) its ECN mark, its
+ * application acting on the events (4b), then sending what it owes (its datagrams recorded when asked, else dropped)
+ * and running its timers (their events acted on too). Returns the receive's answer (accept's for the first). */
 static int64_t drive(httpasm_quic_connection *c, uint8_t *memory, int server, int first, const uint8_t *octets, size_t n,
-                     uint64_t time, int record)
+                     uint32_t ecn, uint64_t time, int record)
 {
     static uint8_t copy[DATAGRAM_MAX];
     static uint8_t burst_out[OUT_ROOM];
@@ -365,9 +375,9 @@ static int64_t drive(httpasm_quic_connection *c, uint8_t *memory, int server, in
     int64_t answer;
     memcpy(copy, octets, n);
     if (server && first) {
-        answer = httpasm_quic_accept(c, &server_config, memory, server_config.memory, copy, n, &server_path, time);
+        answer = httpasm_quic_accept(c, &server_config, memory, server_config.memory, copy, n, &server_path, ecn, time);
     } else {
-        answer = httpasm_quic_receive(c, copy, n, server ? &server_path : &client_path, 0, time, events,
+        answer = httpasm_quic_receive(c, copy, n, server ? &server_path : &client_path, ecn, time, events,
                                       HTTPASM_QUIC_EVENTS_MIN);
         act(c, a, server, events, answer, 0, 0);
     }
@@ -421,13 +431,13 @@ static void record_connection(void)
         d->time = time;
         if (d->from_client) {
             server_counter = server_started ? server_counter : 0;
-            int64_t a = drive(&server, server_memory, 1, !server_started, d->octets, d->length, time, 1);
+            int64_t a = drive(&server, server_memory, 1, !server_started, d->octets, d->length, d->ecn, time, 1);
             if (!server_started && a != 0)
                 abort();
             server_started = 1;
             capture(&server, &of_server);
         } else {
-            drive(&client, client_memory, 0, 0, d->octets, d->length, time, 1);
+            drive(&client, client_memory, 0, 0, d->octets, d->length, d->ecn, time, 1);
             capture(&client, &of_client);
         }
     }
@@ -735,11 +745,17 @@ static void id_path_rules(struct life *l, int server, const httpasm_quic_event *
  * build then stops here rather than read the wrong octets. */
 enum { CONN_SPACES = 4160, SPACE_SIZE = 104, SPACE_SENT = 72, SPACE_HEAD = 80, SPACE_COUNT = 84, SPACE_CAPACITY = 88,
        RECORD_OCTETS = 64, RECORD_SIZE = 26, RECORD_FLAGS = 28, CONN_BYTES_IN_FLIGHT = 8448, CONN_ELICITING = 8464,
-       QR_ACK_ELICITING = 0x0001, QR_IN_FLIGHT = 0x0002, QR_PROBE = 0x0080, QR_ALTERNATE = 0x0400, QR_ACKED = 0x8000 };
-_Static_assert(HTTPASM_QUIC_CONNECTION_SIZE == 8488, "conn.inc's layout moved: update recovery_rules' offsets");
+       /* (5b) the record's path generation (4c's .gen) and the connection's: the bytes in flight count the current one's */
+       RECORD_GEN = 30, CONN_PATH_GEN = 8052,
+       QR_ACK_ELICITING = 0x0001, QR_IN_FLIGHT = 0x0002, QR_PROBE = 0x0080, QR_ALTERNATE = 0x0400, QR_ACKED = 0x8000,
+       /* (5b) conn.inc's 5b tail: the window, the pacer's bucket, ECN's validated counts and our marked packets, its state */
+       CONN_CWND = 8488, CONN_PACE_TOKENS = 8528, CONN_ECN_PEER = 8624, CONN_ECT0_SENT = 8696, CONN_ECN_STATE = 8728 };
+_Static_assert(HTTPASM_QUIC_CONNECTION_SIZE == 8736, "conn.inc's layout moved: update recovery_rules' offsets");
 
 /* recovery_rules: (5a) recovery's counts against the records they count, after a call returned: the bytes in flight
- * exactly the octets of the in-flight records not released, and each space's ack-eliciting count exactly its
+ * exactly the octets of the in-flight records not released - (5b) of those sent under the current path generation: a move
+ * that starts the congestion controller again zeroes the count, the old path's records leaving without touching it -,
+ * and each space's ack-eliciting count exactly its
  * ack-eliciting records not released, DPLPMTUD probes (QR_PROBE) and another path's probing packets (QR_ALTERNATE) left
  * out as quic_loss.asm leaves them - every way a record leaves flight (acknowledged, lost, pushed out of a full ring,
  * forgotten with its space) going through ha_quic_record_release once. Read through memcpy: the connection's memory is
@@ -749,6 +765,8 @@ static void recovery_rules(void)
 {
     const uint8_t *c = (const uint8_t *)&under_test;
     uint64_t in_flight = 0, kept_bytes;
+    uint32_t generation;
+    memcpy(&generation, c + CONN_PATH_GEN, 4);
     for (int s = 0; s < 3; s++) {
         const uint8_t *space = c + CONN_SPACES + s * SPACE_SIZE;
         const uint8_t *ring;
@@ -760,10 +778,11 @@ static void recovery_rules(void)
         FUZZ_CHECK(count == 0 || (ring != NULL && count <= capacity), "space %d: %u records in a ring of %u", s, count, capacity);
         for (uint32_t i = 0; i < count && ring != NULL && capacity != 0; i++) {
             const uint8_t *r = ring + (size_t)((head + i) % capacity) * RECORD_OCTETS;
-            uint16_t size, flags;
+            uint16_t size, flags, gen;
             memcpy(&size, r + RECORD_SIZE, 2);
             memcpy(&flags, r + RECORD_FLAGS, 2);
-            if ((flags & (QR_IN_FLIGHT | QR_ACKED)) == QR_IN_FLIGHT)
+            memcpy(&gen, r + RECORD_GEN, 2);
+            if ((flags & (QR_IN_FLIGHT | QR_ACKED)) == QR_IN_FLIGHT && gen == (uint16_t)generation)
                 in_flight += size;
             if ((flags & (QR_ACK_ELICITING | QR_ACKED | QR_PROBE | QR_ALTERNATE)) == QR_ACK_ELICITING)
                 eliciting++;
@@ -774,6 +793,19 @@ static void recovery_rules(void)
     memcpy(&kept_bytes, c + CONN_BYTES_IN_FLIGHT, 8);
     FUZZ_CHECK(kept_bytes == in_flight, "%llu bytes in flight counted, its records %llu", (unsigned long long)kept_bytes,
                (unsigned long long)in_flight);
+    /* (5b) The window's floor (RFC 9002 7.2-4: two datagrams, at the smallest PLPMTU), the bucket's ceiling (the initial
+     * window at the largest PLPMTU this harness's MTU allows: 14,720), ECN's state, its validated counts (13.4.2.1). */
+    uint64_t cwnd, tokens, peer[9], marked[3];
+    memcpy(&cwnd, c + CONN_CWND, 8);
+    memcpy(&tokens, c + CONN_PACE_TOKENS, 8);
+    memcpy(peer, c + CONN_ECN_PEER, sizeof peer);
+    memcpy(marked, c + CONN_ECT0_SENT, sizeof marked);
+    FUZZ_CHECK(cwnd >= 2 * MIN_DATAGRAM, "a congestion window of %llu octets", (unsigned long long)cwnd);
+    FUZZ_CHECK(tokens <= 14720, "a pacer holding %llu octets", (unsigned long long)tokens);
+    FUZZ_CHECK(c[CONN_ECN_STATE] <= 3, "ECN state %u", c[CONN_ECN_STATE]);
+    for (int s = 0; s < 3; s++)
+        FUZZ_CHECK(peer[s * 3] <= marked[s] && peer[s * 3 + 1] == 0, "space %d: ECN counts %llu/%llu validated, %llu marked",
+                   s, (unsigned long long)peer[s * 3], (unsigned long long)peer[s * 3 + 1], (unsigned long long)marked[s]);
 }
 
 /* observe: one call's events and the state after it, checked and hashed; (5a) recovery's counts checked too.
@@ -851,6 +883,9 @@ static void turn(struct life *l, int server, uint64_t time, int capacity)
             l->hash = mix(l->hash, &on->remote, sizeof on->remote);
         }
         l->hash = mix(l->hash, &burst.flow_label, 4);
+        /* (5b) its ECN mark: ECT(0) while the path is tested or capable, else Not-ECT - never ECT(1) or CE */
+        FUZZ_CHECK(burst.ecn == HTTPASM_QUIC_ECN_NOT_ECT || burst.ecn == HTTPASM_QUIC_ECN_ECT0, "a burst marked %u", burst.ecn);
+        l->hash = mix(l->hash, &burst.ecn, 4);
     }
     if (httpasm_quic_state(&under_test) != HTTPASM_QUIC_STATE_CLOSED) {
         size_t largest = httpasm_quic_max_datagram(&under_test);
@@ -867,18 +902,18 @@ static void turn(struct life *l, int server, uint64_t time, int capacity)
 
 /* deliver: one datagram to the connection under test (accept for a server's first), checked, its events acted on by
  * its application (4b), then its turn.
- *   l  the life; server  the role; octets, n  the datagram; path  (4c) the path it comes on; time  now; capacity  the
- *   calls' events arrays (HTTPASM_QUIC_EVENTS_MIN .. EVENTS_MAX). Returns 0, or -1 when a server's accept refused it
- *   (no connection: the input ends). */
-static int deliver(struct life *l, int server, const uint8_t *octets, size_t n, const httpasm_quic_path *path, uint64_t time,
-                   int capacity)
+ *   l  the life; server  the role; octets, n  the datagram; path  (4c) the path it comes on; ecn  (5b) its ECN mark;
+ *   time  now; capacity  the calls' events arrays (HTTPASM_QUIC_EVENTS_MIN .. EVENTS_MAX). Returns 0, or -1 when a
+ *   server's accept refused it (no connection: the input ends). */
+static int deliver(struct life *l, int server, const uint8_t *octets, size_t n, const httpasm_quic_path *path, uint32_t ecn,
+                   uint64_t time, int capacity)
 {
     uint8_t *placed = fuzz_place(octets, n);
     httpasm_quic_event events[EVENTS_MAX];
     if (server && !l->started) {
         server_counter = 0;
         int answer = httpasm_quic_accept(&under_test, &server_config, memory_room + room_size - server_config.memory,
-                                         server_config.memory, placed, n, path, time);
+                                         server_config.memory, placed, n, path, ecn, time);
         FUZZ_CHECK(answer >= -2 && answer <= 0, "accept answered %d", answer);
         l->hash = mix(l->hash, &answer, 4);
         if (answer == -1)
@@ -887,7 +922,7 @@ static int deliver(struct life *l, int server, const uint8_t *octets, size_t n, 
         observe(l, server, 0, events, capacity);
     } else {
         int closed = httpasm_quic_state(&under_test) == HTTPASM_QUIC_STATE_CLOSED;
-        int64_t answer = httpasm_quic_receive(&under_test, placed, n, path, 0, time, events, (size_t)capacity);
+        int64_t answer = httpasm_quic_receive(&under_test, placed, n, path, ecn, time, events, (size_t)capacity);
         FUZZ_CHECK(closed == (answer == -1), "receive answered %lld (closed: %d)", (long long)answer, closed);
         observe(l, server, answer, events, capacity);
         l->hash = act(&under_test, &test_app, server, events, answer, l->hash, 1);
@@ -1040,7 +1075,7 @@ static uint64_t run(const uint8_t *data, size_t size)
     for (; next < m->prefix && next < count; next++) {
         const struct datagram *d = &recorded[list[next]];
         time = d->time;
-        if (deliver(&l, m->server, d->octets, d->length, &paths[0], time, HTTPASM_QUIC_EVENTS_MIN) != 0)
+        if (deliver(&l, m->server, d->octets, d->length, &paths[0], d->ecn, time, HTTPASM_QUIC_EVENTS_MIN) != 0)
             abort();                                /* the recording's own first datagram refused */
     }
     /* the segments, each call's events array 8, 12 or 16 by the segment's place (4b: small arrays hold data back) */
@@ -1049,6 +1084,7 @@ static uint64_t run(const uint8_t *data, size_t size)
     for (int segment = 0; at < size; segment++) {
         uint8_t h = data[at++];
         size_t n = 0;
+        uint32_t ecn = HTTPASM_QUIC_ECN_NOT_ECT;            /* (5b) a sealed segment's */
         int capacity = HTTPASM_QUIC_EVENTS_MIN + (segment % 3) * 4;
         const httpasm_quic_path *on = &paths[(h >> 3) & 3];        /* (4c) the first segment's, for a coalesced one */
         time += STEP;
@@ -1060,6 +1096,7 @@ static uint64_t run(const uint8_t *data, size_t size)
                 continue;                           /* (5a) lost on the way: the recording moves on without it */
             memcpy(datagram, d->octets, d->length);
             n = d->length;
+            ecn = (h & 3) != 0 ? (uint32_t)(h & 3) : d->ecn;   /* (5b) remarked, or as its burst asked */
         } else if (h >= 0x80) {
             /* one sealed packet, and with h & 4 the next sealed segment's packet coalesced after it */
             int more = 1;
@@ -1094,12 +1131,13 @@ static uint64_t run(const uint8_t *data, size_t size)
                 n = size - at;
             memcpy(datagram, data + at, n);
             at += n;
+            ecn = h & 3;                            /* (5b) the raw datagram's mark */
             if (n == 0 && l.started)
                 time = act_app(&l, m->server, h, time, capacity);   /* (4c, 4d) the application acting */
         }
         if (n == 0)
             continue;
-        if (deliver(&l, m->server, datagram, n, on, time, capacity) != 0)
+        if (deliver(&l, m->server, datagram, n, on, ecn, time, capacity) != 0)
             break;
     }
     if (l.started)

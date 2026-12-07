@@ -6693,8 +6693,15 @@ int64_t httpasm_quic_stateless_reset(const uint8_t token[16], size_t received,
  * loss recovery (RFC 9002 5-6): a packet is lost three numbers past the largest acknowledged or 9/8
  * of an RTT after it was sent, the probe timeout covers the rest - and what a lost packet carried
  * is sent again frame by frame (RFC 9000 13.3), stream data before new data, a DATAGRAM never.
- * Congestion control (RFC 9002 7 and its successors) comes with step 5b: until then nothing waits
- * on a congestion window.
+ * (5b) Congestion control (RFC 9002 7): a controller chosen by config.cc (NewReno; CUBIC with step
+ * 5c) holds the octets in flight to its congestion window - only acknowledgments, PTO probes and a
+ * close go past it - and a pacer spreads them at 1.25 windows per smoothed RTT, in bursts no larger
+ * than the initial window (7.7), so a call may send less than is due and name the time the rest
+ * may go (httpasm_quic_deadline). Losses and the peer's ECN-CE counts start recovery periods that
+ * halve the window; persistent congestion takes it to its minimum (7.6); acknowledgments grow it
+ * while the application keeps it full (7.8). ECN (RFC 9000 13.4): each path's first ten packets
+ * go marked ECT(0) (burst.ecn), and marking goes on only once the peer's ACK_ECN counts proved the
+ * path and the peer carry it; the marks that come are counted and reported.
  *
  * Connection IDs (4c): ours are drawn from the random source - with config.steer, the first four
  * octets name config.worker to a classic BPF program on the server's SO_REUSEPORT group (f = M' x
@@ -6733,6 +6740,14 @@ int64_t httpasm_quic_stateless_reset(const uint8_t token[16], size_t received,
                                               * active path's family and move there when it
                                               * answers (RFC 9000 9.6); the burst's path then
                                               * names that address, from the same local one */
+#define HTTPASM_QUIC_CC_DEFAULT      0       /* (5b) config.cc: the default congestion controller -
+                                              * NewReno until step 5e measures which one it should
+                                              * be (config_init writes the one it stands for) */
+#define HTTPASM_QUIC_CC_NEWRENO      1       /* (5b) RFC 9002 7's NewReno */
+#define HTTPASM_QUIC_ECN_NOT_ECT     0       /* (5b) the IP header's ECN field (RFC 3168 5), as */
+#define HTTPASM_QUIC_ECN_ECT1        1       /* httpasm_quic_receive's and _accept's ecn take it */
+#define HTTPASM_QUIC_ECN_ECT0        2       /* from the datagram and burst.ecn asks for it: */
+#define HTTPASM_QUIC_ECN_CE          3       /* Not-ECT, ECT(1), ECT(0), CE */
 #define HTTPASM_QUIC_IDS_MAX         8       /* (4c) connection IDs each side holds of the other's
                                               * at most: the active_connection_id_limit we
                                               * advertise and the IDs we issue */
@@ -6820,7 +6835,8 @@ typedef struct httpasm_quic_config {
     uint16_t worker;                    /* (4c) this configuration's worker, below 2^(32 - S): a
                                            server makes one configuration per worker */
     uint32_t steer_inverse;             /* out (4c): M's inverse mod 2^32 */
-    uint32_t reserved2;
+    uint32_t cc;                        /* (5b) the congestion controller, HTTPASM_QUIC_CC_* (0: the
+                                           default; config_init writes the one it stands for) */
 } httpasm_quic_config;
 
 #define HTTPASM_QUIC_EVENT_CONNECTED 1   /* the handshake completed: data/length the protocol, a
@@ -6916,17 +6932,25 @@ typedef struct httpasm_quic_burst {
     uint64_t size;
     uint64_t count;
     uint64_t length;
-    uint32_t ecn;                       /* the ECN codepoint (0 until step 5b) */
+    uint32_t ecn;                       /* (5b) the ECN codepoint to set on its datagrams
+                                           (HTTPASM_QUIC_ECN_*: IP_TOS / IPV6_TCLASS's low bits):
+                                           ECT(0) while the active path's ECN is tested or found
+                                           capable, else Not-ECT (RFC 9000 13.4.2) - never on
+                                           another path's burst or a DPLPMTUD probe's. A caller
+                                           that cannot set it sends Not-ECT: the peer's counts
+                                           then fail the test, and marking stops */
     uint32_t flow_label;                /* (4c) an IPv6 path's flow label (RFC 9000 9.7; 20 bits,
                                            never 0): keyed per connection over the path's peer ID,
                                            so a new path's is unrelated. 0 on IPv4 */
     const httpasm_quic_path *path;      /* where to send it: from path->local to path->remote (the
                                            connection's: valid until its next call) */
-    uint64_t release;                   /* the earliest time to send it (the pacer's: step 5b) */
+    uint64_t release;                   /* the earliest time to send it: the call's now - (5b) the
+                                           pacer holds back what may not go yet instead, and
+                                           httpasm_quic_deadline names when it may */
 } httpasm_quic_burst;
 
-#define HTTPASM_QUIC_CONNECTION_SIZE 8488
-/* A connection (8,488 octets), opaque; best 16-aligned. Its secrets are secret: httpasm_quic_wipe. */
+#define HTTPASM_QUIC_CONNECTION_SIZE 8736
+/* A connection (8,736 octets), opaque; best 16-aligned. Its secrets are secret: httpasm_quic_wipe. */
 typedef struct httpasm_quic_connection {
     uint64_t opaque[HTTPASM_QUIC_CONNECTION_SIZE / 8];
 } httpasm_quic_connection;
@@ -6945,7 +6969,8 @@ typedef struct httpasm_quic_connection {
  * 2); (4b) streams 0 becomes 16, segments 0 8, reassembly 0 32,768 (any other rounded up to whole
  * HTTPASM_QUIC_POOL_BLOCK blocks), datagram_room 0 4,096 when params.max_datagram_frame_size is
  * set (else it stays 0); (4c) ids 0 becomes 4, mtu 0 1,500, steer_inverse M's inverse (0 without
- * steering), and a preferred_address's ID length cid_length. Returns 0; -1 for a role without its
+ * steering), and a preferred_address's ID length cid_length; (5b) cc 0 the controller the default
+ * stands for (HTTPASM_QUIC_CC_NEWRENO). Returns 0; -1 for a role without its
  * TLS configuration (or with the other's), a TLS configuration without HTTPASM_TLS_QUIC, an
  * unknown flag, a connection ID length past 20, no random source, versions other than 1 and 2 or
  * a first version not among them, a server without its reset key, a crypto_room under 4,096,
@@ -6956,7 +6981,8 @@ typedef struct httpasm_quic_connection {
  * the peer may have open at once, and ours), segments past 4,096, reassembly past 64 MiB or a
  * datagram_room past 16 MiB, or (4c) ids or params.active_connection_id_limit past
  * HTTPASM_QUIC_IDS_MAX, an mtu outside HTTPASM_QUIC_MTU_MIN-65,535, an even steer, a steer_shift
- * outside 1-31, a worker of 2^(32 - steer_shift) or more, or steering with IDs under 4 octets. */
+ * outside 1-31, a worker of 2^(32 - steer_shift) or more, or steering with IDs under 4 octets, or
+ * (5b) a cc that names no controller. */
 int httpasm_quic_config_init(httpasm_quic_config *config);
 
 /* Starts a client connection in memory[0..length) (config->memory octets at least) towards the
@@ -6973,8 +6999,8 @@ int httpasm_quic_connect(httpasm_quic_connection *c, const httpasm_quic_config *
  * version of config->versions, the datagram 1,200 octets at least: RFC 9000 14.1, its Destination
  * ID 8 octets at least - RFC 9000 7.2 - unless a Retry of this server gave a shorter one, which the
  * Initial's valid Retry token then names), then takes the
- * datagram as httpasm_quic_receive would (its events are not reported: a close shows as the
- * answer). A token in it is checked (config->token_key): a Retry's validates the address and
+ * datagram as httpasm_quic_receive would - (5b) ecn its ECN mark, as there - (its events are not
+ * reported: a close shows as the answer). A token in it is checked (config->token_key): a Retry's validates the address and
  * names the original connection IDs (an invalid one closes with INVALID_TOKEN, 8.1.2); a
  * NEW_TOKEN's validates the address. Returns 0 (the handshake under way: httpasm_quic_send next),
  * -1 (no connection: not such a first datagram - drop it, or answer it with
@@ -6982,10 +7008,13 @@ int httpasm_quic_connect(httpasm_quic_connection *c, const httpasm_quic_config *
  * closing: send what httpasm_quic_send gives, then wipe it). */
 int httpasm_quic_accept(httpasm_quic_connection *c, const httpasm_quic_config *config,
                         uint8_t *memory, size_t length, const uint8_t *datagram, size_t size,
-                        const httpasm_quic_path *path, uint64_t now);
+                        const httpasm_quic_path *path, uint32_t ecn, uint64_t now);
 
-/* Takes one datagram (GRO's segments one call each) that came on path with ECN codepoint ecn,
- * opening its packets in place, and reports what happened in events[0..capacity) - give
+/* Takes one datagram (GRO's segments one call each) that came on path with ECN codepoint ecn -
+ * (5b) the IP header's ECN field, HTTPASM_QUIC_ECN_* (its low two bits are read): each packet of
+ * it taken counts it in its space, for our ACK_ECN frames (RFC 9000 13.4.1; 0 from a caller that
+ * cannot read it: nothing is counted), and a CE mark on an ack-eliciting packet is acknowledged at
+ * once (13.2.1) - opening its packets in place, and reports what happened in events[0..capacity) - give
  * HTTPASM_QUIC_EVENTS_MIN at least (see it). path (4c): the local address it arrived at (family 0
  * when the caller does not know: it matches any) and the address it came from (NULL: the active
  * path's). A client drops a datagram from an address it never sent to (RFC 9000 9-6); a server
@@ -7014,7 +7043,12 @@ int64_t httpasm_quic_receive(httpasm_quic_connection *c, uint8_t *datagram, size
  * owed again goes first in its space: CRYPTO octets and stream data declared lost (or reclaimed by a
  * probe timeout) before new ones, and a space that owes probe timeout probes sends them - its own
  * content, or a PING when it has none - ack-eliciting, within the amplification limit like any
- * packet. */
+ * packet. (5b) The active path's datagrams stay within the congestion window - one goes only when
+ * the octets in flight and its full size fit, so a call may answer 0 with data waiting, which the
+ * acknowledgments that come let go - and within the pacer's allowance, whose time
+ * httpasm_quic_deadline names while it holds something back; past both go a datagram of ACK frames
+ * alone (RFC 9002 7, 7.7-4), PTO probes (7.5), a close, and the one datagram a recovery period's
+ * start lets past the window (B.6). A DPLPMTUD probe is held to both like data. */
 int64_t httpasm_quic_send(httpasm_quic_connection *c, uint8_t *out, size_t capacity, uint64_t now,
                           httpasm_quic_burst *burst);
 
@@ -7024,7 +7058,9 @@ int64_t httpasm_quic_send(httpasm_quic_connection *c, uint8_t *out, size_t capac
  * that an earlier call's array had no room for, or UINT64_MAX for none. An ACK an expire made due is
  * no timer: the next httpasm_quic_send takes it (and while the active path waits for an ID of the
  * peer's, nothing can be sent there). (5a) A time in the past is due at once - a server whose
- * amplification limit a datagram just lifted may find its probe timeout passed already. */
+ * amplification limit a datagram just lifted may find its probe timeout passed already. (5b) While
+ * the pacer holds something back, the time it lets it go: httpasm_quic_expire has nothing to run
+ * for it, and the httpasm_quic_send after it sends what the pacer now allows. */
 uint64_t httpasm_quic_deadline(const httpasm_quic_connection *c);
 
 /* Runs the timers due at now and gives the events that waited; reports events as

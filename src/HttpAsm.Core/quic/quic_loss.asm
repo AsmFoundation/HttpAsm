@@ -38,9 +38,16 @@
 ; never ACK, PADDING, PING, PATH_CHALLENGE or PATH_RESPONSE (their own timers), DATAGRAM (RFC 9221 5.2)
 ; or CONNECTION_CLOSE.
 ;
-; Persistent congestion (7.6) and everything a lost packet tells the congestion controller are 5b's,
-; with the controllers: 5a detects losses and sends again, and nothing it does is held back by a
-; congestion window yet.
+; (5b) Each loss pass tells the congestion controller (quic_cc.asm) what B.8's OnPacketsLost does: a
+; congestion event at the latest send time among the lost packets that count - in flight, sent under
+; the active path's generation (RFC 9000 9.4-1), neither a DPLPMTUD probe (14.4-2: its size lost it) nor
+; another path's (RFC 9002 7: the controller is the active path's) - and persistent congestion (7.6)
+; when a run of lost ack-eliciting packets sent after the first RTT sample (7.6.2-3, -4), nothing
+; acknowledged between them in any space (7.6.2-5#1: this space by its ring; the others by theirs, as
+; far as they hold records - beyond that 7.6.2-5#2's MAY), spans more than the persistent congestion
+; period (7.6.1). A packet of the path's ECN test declared lost counts toward the test's end (RFC 9000
+; 13.4.2). The losses a full Initial or Handshake ring forces (quic_ack.asm's ha_quic_sent) tell the
+; controller nothing: no network said anything.
 ; =============================================================================
 default rel
 %include "httpasm_core.inc"
@@ -48,6 +55,10 @@ default rel
 
 extern ha_quic_path_room
 extern ha_quic_frames_lost
+extern ha_quic_cc_congestion
+extern ha_quic_cc_persistent
+extern ha_quic_cc_pc_period
+extern ha_quic_ecn_lost
 
 QL_PACKET_THRESHOLD equ 3                   ; kPacketThreshold (RFC 9002 6.1.1-1#1: never less than 3)
 QL_GRANULARITY      equ 1000                ; kGranularity, microseconds (6.1.2-6#2: 1 ms)
@@ -60,7 +71,8 @@ section .text
 
 ; -----------------------------------------------------------------------------
 ; ha_quic_loss_sent - a packet just recorded (RFC 9002 A.5's OnPacketSent): an in-flight one counts in
-; the bytes in flight; an ack-eliciting one in its space's count, its send time the space's PTO base
+; the bytes in flight (the active path's: its record carries the current path generation); an
+; ack-eliciting one in its space's count, its send time the space's PTO base
 ; (6.2.1); then the timer is armed again - an in-flight packet moves it (the PTO's base, or a client's
 ; anti-deadlock timer, which nothing in flight armed). A packet not in flight (an ACK alone, unpadded)
 ; moves nothing: A.5 arms the timer for in-flight packets alone.
@@ -83,6 +95,7 @@ ha_quic_loss_sent:
     jz      .done
     movzx   ecx, word [r8 + ha_quic_record.size]
     add     [rbx + ha_quic_conn.bytes_in_flight], rcx
+    or      byte [rbx + ha_quic_conn.cc_flags], CC_FLIGHT   ; (5b) the pacer's: its datagram pays
     ; (Every ack-eliciting packet is in flight - RFC 9002 2 - and quic_send.asm sets both flags together,
     ; so the count is taken inside the in-flight branch.)
     and     eax, QR_ACK_ELICITING | QR_PROBE | QR_ALTERNATE
@@ -103,7 +116,10 @@ ha_quic_loss_sent:
 ; of the bytes in flight and its space's ack-eliciting count (a DPLPMTUD probe was never in that count:
 ; ha_quic_loss_sent) - every way a record leaves flight comes through here, once (one released already
 ; is left as it is), which is what keeps both counts exact whatever order acknowledgments, losses and
-; discards come in.
+; discards come in. (5b) The bytes in flight are the active path's controller's, started at 0 with it
+; when a move starts it again (ha_quic_cc_start; RFC 9002 B.3): a record sent under an older path
+; generation left them then (RFC 9000 9.4-1), and its release leaves them as they are; the ack-eliciting
+; count is recovery's, whatever the path, and counts it out.
 ;   In: rbx the connection, esi its space (rsi zero-extended), r8 the record. Clobbers rax, rcx.
 ; -----------------------------------------------------------------------------
 global ha_quic_record_release:function hidden (ha_quic_record_release.end - ha_quic_record_release)
@@ -115,8 +131,12 @@ ha_quic_record_release:
     or      word [r8 + ha_quic_record.flags], QR_ACKED
     test    eax, QR_IN_FLIGHT
     jz      .done
+    mov     ecx, [rbx + ha_quic_conn.path_gen]
+    cmp     cx, [r8 + ha_quic_record.gen]
+    jne     .other_path                     ; (5b) an older path's: out of the count since the move
     movzx   ecx, word [r8 + ha_quic_record.size]
     sub     [rbx + ha_quic_conn.bytes_in_flight], rcx
+.other_path:
     and     eax, QR_ACK_ELICITING | QR_PROBE | QR_ALTERNATE
     cmp     eax, QR_ACK_ELICITING
     jne     .done
@@ -263,7 +283,9 @@ ha_quic_peer_validated:
 ; latest 0: A.4), never under kGranularity (6.1.2) -; each other one sets the space's loss time to when it
 ; would be (6.1.2-3: the earliest such). Records above the largest acknowledged are the PTO's (6.2-3:
 ; it declares nothing lost). The space's loss time is cleared first: what is left short of its loss sets
-; it again.
+; it again. (5b) Then the controller hears of the pass's losses (the file's header: B.8's congestion
+; event, then persistent congestion) - the runs of lost packets judged as the walk meets an acknowledged
+; record (it breaks a run: 7.6.2's "none of the packets sent between ... are acknowledged") and at its end.
 ;   In: rbx the connection, esi the space. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 global ha_quic_loss_detect:function hidden (ha_quic_loss_detect.end - ha_quic_loss_detect)
@@ -274,7 +296,15 @@ ha_quic_loss_detect:
     push    r14
     push    r15
     push    rbp
-    sub     rsp, 16                         ; [rsp] the loss delay
+    sub     rsp, 48                         ; [rsp] the loss delay; (5b) [rsp+8] the congestion event's
+                                            ; send time (0: none); [rsp+16] the current run's first lost
+                                            ; packet's send time (0: no run), [rsp+24] its last's;
+                                            ; [rsp+32] 1 once a run spans persistent congestion's
+                                            ; period; [rsp+40] a run's span (.judge's)
+    xor     eax, eax
+    mov     [rsp + 8], rax
+    mov     [rsp + 16], rax
+    mov     [rsp + 32], rax
     mov     ebp, esi
     imul    eax, esi, ha_quic_space_size
     lea     r12, [rbx + ha_quic_conn.spaces + rax]
@@ -311,7 +341,14 @@ ha_quic_loss_detect:
     add     r14, [r12 + ha_quic_space.sent]
     inc     r15d
     test    word [r14 + ha_quic_record.flags], QR_ACKED
-    jnz     .record                         ; released already
+    jz      .unreleased
+    ; Released already: (5b) an acknowledged one - not declared lost - between lost packets ends the run
+    ; persistent congestion is judged over (7.6.2: none sent between them acknowledged).
+    test    word [r14 + ha_quic_record.flags], QR_LOST
+    jnz     .record
+    call    .judge
+    jmp     .record
+.unreleased:
     mov     rax, [r14 + ha_quic_record.pn]
     cmp     rax, r13
     ja      .done                           ; past the largest acknowledged: so is every later record
@@ -333,19 +370,162 @@ ha_quic_loss_detect:
     mov     [rbx + ha_quic_conn.loss_time + rbp * 8], rax
     jmp     .record
 .lost:
+    ; (5b) What the loss tells the controller (B.8), for a packet of the active path's generation alone
+    ; (RFC 9000 9.4-1: the old path's losses say nothing of the new one): a marked packet counts toward
+    ; the ECN test's losses; one in flight - neither a DPLPMTUD probe (14.4-2) nor another path's - moves
+    ; the congestion event's send time up; an ack-eliciting one sent after the first RTT sample (7.6.2-3,
+    ; -4) extends the run of losses persistent congestion is judged over.
+    movzx   eax, word [r14 + ha_quic_record.flags]
+    mov     ecx, [rbx + ha_quic_conn.path_gen]
+    cmp     cx, [r14 + ha_quic_record.gen]
+    jne     .released
+    ; (Mutation testing: while a path's test runs or waits every marked packet precedes every unmarked one,
+    ; so a pass that loses an unmarked packet loses every marked one before it, or one was acknowledged -
+    ; which a frame that moves the largest validates first: counting unmarked losses too differs only for a
+    ; marked packet acknowledged by a frame that did not move the largest, rare.)
+    test    eax, QR_ECT0
+    jz      .unmarked
+    call    ha_quic_ecn_lost                ; (clobbers nothing)
+.unmarked:
+    mov     ecx, eax
+    and     ecx, QR_IN_FLIGHT | QR_PROBE | QR_ALTERNATE
+    cmp     ecx, QR_IN_FLIGHT
+    jne     .released
+    ; (Mutation testing: the walk runs in sending order, so each lost record is the latest so far - the
+    ; "latest" test is for the reading: an equivalent mutant drops it.)
+    mov     rcx, [r14 + ha_quic_record.time]
+    cmp     rcx, [rsp + 8]
+    jbe     .event_kept
+    mov     [rsp + 8], rcx
+.event_kept:
+    ; (Mutation testing: a packet in flight that elicits nothing is a padded Initial of ACK frames alone -
+    ; lost after the first sample within a run only in the handshake's last moments: rare.)
+    test    eax, QR_ACK_ELICITING
+    jz      .released
+    mov     rdx, [rbx + ha_quic_conn.first_sample]
+    ; (Mutation testing: losses before any sample come from a frame that gave none - its largest
+    ; acknowledged packet elicited nothing - before any frame did: rare.)
+    test    rdx, rdx
+    jz      .released                       ; no RTT sample yet (7.6.2-4)
+    cmp     rcx, rdx
+    jbe     .released                       ; sent before it (B.8: lost.time_sent > first_rtt_sample)
+    cmp     qword [rsp + 16], 0
+    jne     .run_on
+    mov     [rsp + 16], rcx                 ; a run starts
+.run_on:
+    mov     [rsp + 24], rcx                 ; its latest packet so far
+.released:
     mov     esi, ebp
     mov     r8, r14
     call    ha_quic_record_lost
     jmp     .record
 .done:
-    add     rsp, 16
+    ; (5b) B.8: the congestion event first, then persistent congestion (the last run judged too). (Mutation
+    ; testing: the walk ends past the largest acknowledged, whose record - released, not lost - closed the
+    ; run already, unless a loss declared that packet before: rare.)
+    call    .judge
+    mov     rax, [rsp + 8]
+    test    rax, rax
+    jz      .eventless
+    call    ha_quic_cc_congestion
+.eventless:
+    cmp     qword [rsp + 32], 0
+    je      .out
+    call    ha_quic_cc_persistent
+.out:
+    add     rsp, 48
     pop     rbp
     pop     r15
     pop     r14
     pop     r13
     pop     r12
     ret
+
+; .judge (called: the frame's slots lie 8 further) - (5b) the current run of lost packets closed and judged
+; (RFC 9002 7.6.2): persistent congestion when its span - its first packet's send time to its last's -
+; exceeds the period (7.6.1) and no other space acknowledged a packet sent within it (ql_acked_between;
+; this space's acknowledged records ended the run as the walk met them). Clobbers rax, rcx, rdx, rdi,
+; rsi, r8-r11.
+.judge:
+    mov     rdi, [rsp + 8 + 16]             ; the run's first (0: none)
+    test    rdi, rdi
+    jz      .judged
+    mov     qword [rsp + 8 + 16], 0         ; closed, whatever the verdict
+    mov     rsi, [rsp + 8 + 24]             ; its last
+    mov     rax, rsi
+    sub     rax, rdi
+    mov     [rsp + 8 + 40], rax             ; the span
+    call    ha_quic_cc_pc_period            ; (rcx, rdx alone: rdi, rsi kept)
+    cmp     [rsp + 8 + 40], rax
+    jbe     .judged                         ; (it must exceed the period: 7.6.2)
+    mov     edx, ebp
+    call    ql_acked_between
+    test    eax, eax
+    jnz     .judged
+    mov     qword [rsp + 8 + 32], 1
+.judged:
+    ret
 .end:
+
+; -----------------------------------------------------------------------------
+; ql_acked_between - (5b) whether a space other than the one given acknowledged a packet sent strictly
+; within a run of losses (RFC 9002 7.6.2-5#1: persistent congestion considers every space): a record its
+; ring still holds, released and not declared lost, its send time inside. Records a ring already dropped
+; (released, at its head) cannot be told apart - acknowledged or lost - and count as neither: 7.6.2-5#2's
+; MAY (state for the acknowledged space alone) for them.
+;   In: rbx the connection, rdi the run's first send time, rsi its last, edx the space to pass over. Out:
+;   eax 1 when such a packet exists, else 0. Clobbers rcx, r8, r9.
+; -----------------------------------------------------------------------------
+align 16
+ql_acked_between:
+    push    r12
+    push    r13
+    push    r14
+    xor     r12d, r12d                      ; the space
+.space:
+    ; (Mutation testing: the run's own space holds no acknowledged record inside it - the walk closed the
+    ; run at each - so passing over it is for the time: an equivalent mutant scans it too.)
+    cmp     r12d, edx
+    je      .space_next
+    imul    eax, r12d, ha_quic_space_size
+    lea     r13, [rbx + ha_quic_conn.spaces + rax]
+    xor     r14d, r14d                      ; the next record's position from the oldest
+.record:
+    cmp     r14d, [r13 + ha_quic_space.sent_count]
+    jae     .space_next
+    mov     eax, [r13 + ha_quic_space.sent_head]
+    add     eax, r14d
+    mov     r9d, edx                        ; (div takes rdx)
+    xor     edx, edx
+    div     dword [r13 + ha_quic_space.sent_capacity]
+    mov     r8, rdx
+    mov     edx, r9d
+    shl     r8, HA_QUIC_RECORD_SHIFT
+    add     r8, [r13 + ha_quic_space.sent]
+    inc     r14d
+    movzx   ecx, word [r8 + ha_quic_record.flags]
+    ; (Mutation testing: another space's record declared lost within the run, still in its ring behind an
+    ; older record in flight there: rare.)
+    and     ecx, QR_ACKED | QR_LOST
+    cmp     ecx, QR_ACKED
+    jne     .record                         ; in flight, or lost: not acknowledged
+    mov     rcx, [r8 + ha_quic_record.time]
+    cmp     rcx, rdi
+    jbe     .record
+    cmp     rcx, rsi
+    jae     .record
+    mov     eax, 1
+    jmp     .out
+.space_next:
+    inc     r12d
+    cmp     r12d, QS_COUNT
+    jb      .space
+    xor     eax, eax
+.out:
+    pop     r14
+    pop     r13
+    pop     r12
+    ret
 
 ; -----------------------------------------------------------------------------
 ; ql_earliest_loss - RFC 9002 A.8's GetLossTimeAndSpace: the earliest of the spaces' loss times that are

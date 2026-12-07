@@ -7041,6 +7041,123 @@ and the approved architecture review of that day, section 1):
           control's secret branch reported as it must be. No benchmark row covers 5a's code: the quic suite times packet
           protection, which 5a leaves as it was (`quic_protect.asm` and `quic_wire.asm` untouched); the connection's
           paths are measured with the controllers in 5e's simulator and whole in step 10.
+      - **5b, the controller, pacing and ECN** (done 2026-12-07). Both roles hold what they send to RFC 9002's NewReno
+        window, pace it, and test and use ECN - the interface every controller answers to (CUBIC joins with 5c).
+        - *The API* (`httpasm.h`): `config.cc` (`HTTPASM_QUIC_CC_*`: 0 the default, NewReno until 5e measures which the
+          default should be; config_init writes the one it stands for and refuses one the library lacks); `burst.ecn`
+          the codepoint to set (`HTTPASM_QUIC_ECN_*`: ECT(0) while the active path's ECN is tested or found capable);
+          `httpasm_quic_receive`'s `ecn` read (its low two bits), and `httpasm_quic_accept` takes one too (the client's
+          first datagram counts its mark); `httpasm_quic_deadline` names the pacer's time while it holds something back;
+          `httpasm_quic_send` may answer less than is due, or 0 with data waiting. A connection 8,736 octets (conn.inc's
+          5b tail).
+        - *The files*: `quic/quic_cc.asm` - RFC 9002 appendix B routine by routine (OnCongestionEvent, OnPacketsAcked,
+          the persistent congestion tail of OnPacketsLost), the gate every active-path datagram asks, the pacer's bucket
+          and its time, and ECN (RFC 9000 13.4, A.4). 5b's parts of `quic_ack.asm` (each packet taken counts its
+          datagram's mark in its space; a CE on an ack-eliciting packet makes the ACK due at once; ACK_ECN frames with
+          the counts once any is non-zero, their octets kept out of the ranges' room; an ACK frame received feeds the
+          controller in A.7's order - its ECN counts when it moved the largest acknowledged, its losses, then the growth
+          by the recovery period those left; the first sample's time), `quic_loss.asm` (the bytes in flight the active
+          path's; each loss pass's congestion event and persistent congestion; a marked packet of the test lost
+          counted), `quic_send.asm` (the gate before each datagram, ACK frames alone when it holds; the
+          application-limited state; DPLPMTUD probes gated; the burst's mark and each marked packet recorded and
+          counted), `quic_conn.asm` (the controller chosen and started; the pacer in the deadline; accept's mark),
+          `quic_recv.asm` (the datagram's mark kept for the call, and beside a held packet's octets), `quic_path.asm` (a
+          move that starts the RTT estimate again starts the controller again, ECN's test with it).
+        - *Congestion control as built*: the window in octets, max_datagram_size the active path's PLPMTU; ten datagrams
+          at the start (held to max(14,720, two)), never under two at a reduction; slow start up to the threshold and
+          congestion avoidance past it - one datagram for each window acknowledged, Appropriate Byte Counting, the
+          octets that carry the window through the threshold split between the two; growth only while the window is used
+          (a call that found nothing due with a datagram's room left marks the sender application-limited; one the
+          window or the pacer held back clears it); a loss or a CE count grown starts a recovery period unless the
+          packet was sent in the current one - the threshold half the window, the window that, at once, and one datagram
+          past it in the send that follows; persistent congestion over runs of lost ack-eliciting packets sent after the
+          first sample with nothing acknowledged between them in any space, spanning more than (smoothed + max(4 rttvar,
+          1 ms) + max_ack_delay) x 3 - the window at its minimum, no recovery period, min_rtt the newest sample. The
+          gate: the bytes in flight and the datagram within the window - the window's room when that is less but 1,200
+          octets or more -, PTO probes, a close and acknowledgments alone past it. The pacer: a bucket filled at 1.25
+          windows per smoothed RTT (kInitialRtt before a sample) up to the initial window, which every datagram that
+          puts a packet in flight spends; a held one names when the bucket holds it, or 1 ms of the rate if that is more
+          (the quantum, measured in 5e). ECN: each path's first ten packets marked ECT(0) (the burst that sends the
+          tenth whole), then none until an ACK frame's counts validate a marked packet newly acknowledged - marking then
+          goes on -, or fail (a frame without counts acknowledging a marked packet; a count that went down; ECT(1);
+          ECT(0) past what we marked; ECT(0) and CE grown by less than the marked packets newly acknowledged) - marking
+          ends on the path, as it does when every marked packet of the test is lost once it ended; only a frame that
+          moves the largest acknowledged is judged. A move to another address (not a port alone) starts the controller
+          and the test again, the old path's packets leaving the count without a word to the new path's controller.
+        - *Decided, not taken* (the step 12 registry gate records each): RFC 9002 7-3 (NewReno is RFC 9002's own: 5c's
+          CUBIC answers it); 7-4 (ACK-only packets' loss adjusts nothing); 7.2-2#1 (the initial window is computed from
+          the PLPMTU whenever the controller starts; a live window never rises with the PLPMTU - RFC 8899 3-3.7#5's MUST
+          NOT outranks the SHOULD); 7.2-2#2 (max_datagram_size never shrinks to complete a handshake: 1,200 from the
+          start); 7.4-1#1 (no loss ignored, so 7.4-1#2 holds - named by a test); 7.6.2-5#2 (taken beyond what the rings
+          hold: a record a ring already dropped is neither); 7.7-2#3 (no larger bursts); 7.8-3 (no RFC 7661 window
+          validation); RFC 9000 13.4.2-6 (no other validation method), 13.4.2.2-2 (no revalidation on a path that
+          failed); RFC 8899 3-3.7#2 (the probes are congestion controlled: #1 taken) and #6 (the window is in octets).
+        - *Found on the way* (each with the test or check that showed it): the pacer's debit first took the change in
+          the bytes in flight across a send, which a space's keys discarded inside the call (a client's first Handshake
+          packet drops its Initial records) made negative - a datagram now pays its own octets, flagged by the in-flight
+          record it made (CC_FLIGHT); the gate first asked for the burst's whole size, so a path whose PLPMTU grew past
+          the window's room never sent again - the window's room goes as one datagram when it is 1,200 octets or more
+          (NeverRaisesTheWindowWithThePlpmtu); B.6's max(ssthresh, kMinimumWindow) raised a 12,000-octet window to
+          18,000 on a 9,000-octet PLPMTU - a reduction now never raises the window, persistent congestion neither
+          (DeclaresPersistentCongestionPastThePeriod's jumbo cases); DPLPMTUD's probes, held to the window, stalled a
+          search that starts at a jumbo link's MTU - a probe the window cannot hold whole goes at its room while that
+          still probes a step past the PLPMTU (ProbesWithinTheWindow; 5a's 65,507-octet case sets its PLPMTU white-box
+          now); the one datagram a recovery period's start allows was spent before the pacer was asked, so a pacer that
+          held it lost it, and a send with nothing due kept it for whenever the application next filled the window - it
+          is spent when it goes and given up when nothing is due (HoldsTheOneMoreDatagramForThePacer,
+          GivesUpTheOneMoreDatagramWithNothingDue); a short datagram ends a burst (its datagrams share one size) but was
+          taken for "nothing more due" - after a loss, the lost octets' tail made the first burst short, and the call
+          marked the sender application-limited and gave up that datagram: the next call judges now
+          (KeepsTheOneMoreDatagramAcrossAShortOne); ECN's test counted ten of the marked packets though the burst that
+          sent the tenth marks its whole tail, so "every marked packet lost" could fail it with marked packets in flight
+          (StopsMarkingWhenEveryTestPacketIsLost); the old path's packets stayed in the bytes in flight after a move,
+          holding the new path's window - a challenge could wait behind a dead path's octets: B.3 starts the count at 0
+          with the controller, the old generation's records leave without touching it, and the tests' and the fuzzer's
+          record checks count alike (LeavesTheOldPathOutOfTheNewPathsController). 5a left the ACK-only records that can
+          leave a loss time behind to 5b: their loss takes no congestion action (they are not in flight), so that stays
+          one timer run that declares nothing. Earlier steps' tests restated: those that read ACK frames take ACK_ECN
+          too (the link carries marks both ways); those whose subject is not congestion control but whose premise is a
+          burst past the initial window move the window and the pacer out of the way for that instant (QuicCc.Unhold,
+          white-box) - 4c's SendsNoProbeWhileItsRecordsAreFull kept passing for the window's reason until it did (the
+          coverage gate showed its ring-full branch no longer run).
+        - *Proven by* `QuicCongestionTests` (72 cases in five files - the window: its start, slow start, a recovery
+          period once each and the one datagram its start allows, congestion avoidance and its count started again, the
+          minimum, the threshold crossed in one acknowledgment, the application-limited state, PTO probes and a close
+          past the window and the pacer, packets out of flight growing nothing; persistent congestion: the period
+          exceeded or not, kGranularity's floor, an acknowledged packet between in this space or another, the first
+          sample, the growth after it; the pacer: its rate and its quantum, kInitialRtt before a sample, an RTT of 0 and
+          one past 2^40, a clock that went back, the bucket of a jumbo datagram, acknowledgments unpaced; ECN: the
+          counts reported at every length, CE acknowledged at once, the first ten packets, validation and each way it
+          fails, only frames that move the largest judged, a CE count's congestion event, the test's losses, each
+          packet's own datagram's mark; the paths: a move's reset - the peer's, a port's, our own -, the old path's
+          packets, the PLPMTU, DPLPMTUD's probes held to the window), and earlier steps' tests restated where 5b changed
+          what they saw. 30 of the 40 rows in 5b's sections (RFC 9002 7, RFC 9000 13.4, and 5a's leftovers RFC 9000
+          13.3-7 and 13.2.1-9, RFC 9002 5.2-5) named by tests, the other 10 decided above; RFC 9000 14.4-2 and RFC 8899
+          3-3.7#1, #3, #4 and #5 named too. Coverage: every block and edge of `quic_cc.asm` and of 5b's parts of the
+          others run or listed in `tests/coverage/unreachable.tsv` (`quic_cc.asm`: 46 of its 46 blocks and 82 of its 84
+          edges run, the two listed; 5b's section 7 entries, all rare - an ACK frame's ECN counts cut short in a
+          datagram of a few octets, a count past 2^30, the pacer's arithmetic at a window of petabytes or a clock near
+          2^64, another space's acknowledged record kept past the run's last loss), and the test app's three runs at v1,
+          v2 and v3 reaching the same markers; three entries of earlier steps dropped - the merged corpus and 5b's paths
+          reach them (the ACK frame left out for its room, a stream's acknowledged ranges merging over a resent piece, a
+          challenge finding its packet's room short) -, 4b's RollsBackAFrameThePacketCannotHold run over a link that
+          carries no ECN marks (an ACK_ECN frame's counts moved every packet's end three octets from where its seeds put
+          them). Mutation testing (196 mutants): 159 caught by the first run; of the 37 left, 15 caught once the tests
+          they asked for were written (a move of our own starting the controller and the test again; the bucket of a
+          jumbo datagram; kInitialRtt before a sample; an RTT of 0; the RTT held to 2^40; avoidance's count zeroed by an
+          event; kGranularity's floor; a CE count going down alone; packets out of flight growing nothing; the pacer's
+          time dropped when the window holds; an acknowledgment alone paying nothing; a probe a step past the PLPMTU at
+          least, and its debit; a close past the window), 12 equivalent and 10 rare, each documented in the source.
+          `tests/fuzz/quic_conn.c` extended: the datagrams' ECN marks recorded and replayed (a raw datagram's from its
+          header octet), and after every call the controller's invariants checked white-box - the window never under two
+          datagrams, the bucket never past the initial window, ECN's state, the validated counts within what was
+          marked - and the bytes in flight counted over the current path generation's records; its seeds regenerated;
+          625,863 inputs in ten minutes, no finding, the corpus merged to 491 inputs. Interop (`quicossl`), 10 of 10
+          against OpenSSL 3.5.9's QUIC with the window and the pacer in force. `tests/native/stack.c`: the deepest QUIC
+          paths unchanged at 15,744 octets at v1 and 25,184 at the best tier. `tests/native/ct.c` unchanged - congestion
+          control handles no secret - and memcheck clean over it at v1, v2 and v3. No benchmark row covers 5b's code:
+          the quic suite times packet protection; the controllers are measured in 5e's simulator, and the connection
+          whole in step 10.
    6. **The datapath:** UDP sockets, the BPF steering, GRO and GSO, the cmsgs, the timer heap,
       IPv6, both backends.
    7. **HTTP/3:** QPACK, HTTP/3's frames and rules, the engine, Alt-Svc.

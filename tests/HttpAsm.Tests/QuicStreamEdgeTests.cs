@@ -21,11 +21,14 @@ public sealed unsafe partial class QuicStreamEdgeTests
     /// count starts again.</summary>
     /// <param name="server">The server's side.</param>
     /// <param name="client">The client's side.</param>
+    /// <param name="ecn">(M4 step 5b) Whether the link carries ECN marks (true: as sent). False clears them on the way, so
+    /// neither side counts a mark and every ACK frame stays a plain one, three octets shorter than an ACK_ECN frame: what a
+    /// test whose packets' ends must fall at chosen places needs - its plans were made for plain frames.</param>
     /// <returns>The link.</returns>
-    private static QuicLink Connected(QuicSide server, QuicSide client)
+    private static QuicLink Connected(QuicSide server, QuicSide client, bool ecn = true)
     {
         forged = 0;
-        var link = new QuicLink(client, server) { ServerConsumes = true };
+        var link = new QuicLink(client, server) { ServerConsumes = true, EcnTamper = ecn ? null : (_, _) => 0 };
         link.Client.AutoConsume = true;
         link.Run();
         Assert.True(link.Client.State == QuicApi.StateConnected && link.Server!.State == QuicApi.StateConnected, link.Describe());
@@ -202,6 +205,7 @@ public sealed unsafe partial class QuicStreamEdgeTests
         using QuicLink link = Connected(server, client);
         Assert.Equal(0, link.Client.OpenStream());
         Assert.Equal(0, link.Client.Write(0, new byte[12_000], fin: true));
+        QuicCc.Unhold(link.Client, link.Now);                           // (5b: eleven packets at once, past the window)
         List<(ulong Pn, ulong Offset, ulong End, bool Fin)> sent = Carried(link, link.Client.Send(link.Now), 0);
         Assert.True(sent.Count == 11 && sent[^1].Fin, string.Join(";", sent));
         ulong[] odd = [.. new[] { 1, 3, 5, 7, 9 }.Select(i => sent[i].Pn)];
@@ -443,10 +447,11 @@ public sealed unsafe partial class QuicStreamEdgeTests
     }
 
     /// <summary>
-    /// The frame records' ring bounds what is in flight to be released: thirty streams writing 20 octets each, round after
+    /// The frame records' ring bounds what is in flight to be released: thirty streams writing 4 octets each, round after
     /// round with nothing acknowledged, fill a packet with thirty frames each round; once the ring's 512 records are taken
     /// the client sends no more of them, though data waits; the forged server's acknowledgment of everything frees the
-    /// ring, and the next burst carries the rest.
+    /// ring, and the next burst carries the rest. (M4 step 5b: 4 octets a write, not 20 - the ring's 512 frames must fit the
+    /// initial congestion window, which would end the bursts first otherwise; the ring checked full white-box.)
     /// </summary>
     [Fact]
     public void StopsSendingFramesWhileTheirRecordsAreFull()
@@ -467,7 +472,7 @@ public sealed unsafe partial class QuicStreamEdgeTests
         {
             foreach (ulong id in ids)
             {
-                Assert.Equal(0, link.Client.Write(id, new byte[20]));
+                Assert.Equal(0, link.Client.Write(id, new byte[4]));
             }
 
             List<byte[]> burst = link.Client.Send(link.Now);
@@ -481,6 +486,7 @@ public sealed unsafe partial class QuicStreamEdgeTests
         }
 
         Assert.True(empty > 0, "the ring never filled");
+        Assert.Equal(512u, QuicLoss.FrameRecords(link.Client));
         Forge(link, Ack([.. pns]));
         var after = new QuicWire.Track();
         List<QuicModel.Frame> next = [.. link.Client.Send(link.Now).SelectMany(d => QuicWire.Read(d, true, link, link.InitialIds, 8, after))
@@ -894,9 +900,10 @@ public sealed unsafe partial class QuicStreamEdgeTests
     }
 
     /// <summary>
-    /// Fills the client's frame records: thirty streams of 20 octets each round, sent with nothing acknowledged, until a
-    /// burst carries no STREAM frame (512 records taken). Every packet number sent is returned, for the acknowledgment
-    /// that frees them.
+    /// Fills the client's frame records: thirty streams of 4 octets each round, sent with nothing acknowledged, until a
+    /// burst carries no STREAM frame - 512 records taken, checked white-box (5b: the 512 frames fit the initial congestion
+    /// window at 4 octets each; at 20 the window ended the bursts first). Every packet number sent is returned, for the
+    /// acknowledgment that frees them.
     /// </summary>
     /// <param name="link">The link (its client configured for 33 streams of ours and 32 segments).</param>
     /// <param name="track">The test's packet-number tracker (every client packet goes through it).</param>
@@ -911,13 +918,14 @@ public sealed unsafe partial class QuicStreamEdgeTests
         {
             foreach (ulong id in ids)
             {
-                Assert.Equal(0, link.Client.Write(id, new byte[20]));
+                Assert.Equal(0, link.Client.Write(id, new byte[4]));
             }
 
             List<QuicWire.Packet> packets = [.. link.Client.Send(link.Now).SelectMany(d => QuicWire.Read(d, true, link, link.InitialIds, 8, track))];
             pns.AddRange(packets.Select(p => p.Pn));
             if (!packets.Any(p => p.Frames.Any(f => f.Type is >= 0x08 and <= 0x0f)))
             {
+                Assert.Equal(512u, QuicLoss.FrameRecords(link.Client));
                 return pns;
             }
         }
@@ -1074,6 +1082,7 @@ public sealed unsafe partial class QuicStreamEdgeTests
         List<ulong> pns = [];
         for (int i = 0; i < 12; i++)
         {
+            QuicCc.Unhold(link.Client, link.Now);                       // (5b: the records' 256 packets, past the window)
             pns.AddRange(Numbers(link, link.Client.Send(link.Now), track));
         }
 
@@ -1090,6 +1099,7 @@ public sealed unsafe partial class QuicStreamEdgeTests
         for (int round = 0; round < 40 && resumed.Count > 0; round++)
         {
             Forge(link, Ack([.. resumed.Select(p => p.Pn)]));
+            QuicCc.Unhold(link.Client, link.Now + 1_000_000);           // (5b: the rest in rounds of the records' room)
             resumed = Drain(link, link.Now + 1_000_000, track);
         }
 

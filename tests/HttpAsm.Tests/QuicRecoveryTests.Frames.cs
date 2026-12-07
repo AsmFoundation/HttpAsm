@@ -287,6 +287,8 @@ public sealed unsafe partial class QuicRecoveryTests
             link.Now += 10_000;
             Forge(link, Ack(sent[3].Pn));
             Assert.Equal(0, c.Write(0, new byte[3000]));
+            // (5b: the loss halves the window; what goes first is this test's subject, so the window lets everything go)
+            QuicCc.Unhold(c, link.Now);
             List<(ulong Pn, ulong Offset, ulong End, bool Fin)> next = Carried(link, Drain(link), 0);
             int firstNew = next.FindIndex(f => f.Offset >= end);
             Assert.True(firstNew > 0, string.Join(";", next));

@@ -6,9 +6,9 @@ namespace HttpAsm.Tests;
 /// White-box reads of a connection's loss recovery state (M4 step 5a; include/quic/conn.inc's tail from .loss_time on, and
 /// the sent records' rings of 4a-2): what the tests of RFC 9002 5-6 check beside what goes on the wire - the loss times,
 /// the PTO's base and backoff, the bytes in flight, the probes owed, each record's flags. The offsets follow conn.inc's
-/// layout, which the connection's size pins (QuicConnTests checks HTTPASM_QUIC_CONNECTION_SIZE, 8,488, and the tail ends
-/// there): a field added before them moves the size, and the tests that read them fail loudly rather than read the wrong
-/// octets.
+/// layout, which the connection's size pins (QuicConnTests checks HTTPASM_QUIC_CONNECTION_SIZE, 8,736; 5b's tail follows
+/// 5a's - QuicCc reads it): a field added before them moves the size, and the tests that read them fail loudly rather than
+/// read the wrong octets.
 /// </summary>
 internal static unsafe class QuicLoss
 {
@@ -64,6 +64,9 @@ internal static unsafe class QuicLoss
     /// <summary>SF_DISCARDED: the space's keys discarded.</summary>
     private const uint SpaceDiscarded = 0x0002;
 
+    /// <summary>.sframe_count (4b): the frame records in use (HA_QUIC_SFRAMES, 512, at most).</summary>
+    private const int FrameRecordsAt = 5684;
+
     /// <summary>ha_quic_space.sent: the records' ring.</summary>
     private const int SentAt = 72;
 
@@ -75,6 +78,9 @@ internal static unsafe class QuicLoss
 
     /// <summary>ha_quic_space.sent_capacity.</summary>
     private const int SentCapacityAt = 88;
+
+    /// <summary>ha_quic_record.gen (4c): the path generation a record was sent under (.path_gen's low 16 bits).</summary>
+    private const int RecordGenerationAt = 30;
 
     /// <summary>QR_ACK_ELICITING.</summary>
     public const int AckEliciting = 0x0001;
@@ -96,6 +102,10 @@ internal static unsafe class QuicLoss
 
     /// <summary>QR_ALTERNATE: probing frames alone on another path.</summary>
     public const int Alternate = 0x0400;
+
+    /// <summary>(5b) QR_ECT0: sent in a burst marked ECT(0) - its acknowledgment must raise the peer's counts (RFC 9000
+    /// 13.4.2.1), and its loss during the path's ECN test counts toward the test's end.</summary>
+    public const int Ect0 = 0x0800;
 
     /// <summary>QR_ACKED: released (acknowledged, lost or forgotten).</summary>
     public const int Released = 0x8000;
@@ -161,6 +171,14 @@ internal static unsafe class QuicLoss
     public static bool Discarded(QuicEndpoint e, int space) =>
         (*(uint*)(e.Connection + SpacesAt + (space * SpaceSize) + SpaceFlagsAt) & SpaceDiscarded) != 0;
 
+    /// <summary>The frame records in use (4b's ring of what each packet's stream, control and DATAGRAM frames were): 512 is
+    /// the ring full - nothing that needs a record goes until an acknowledgment or a loss frees some. (5b) A test that fills
+    /// it checks it filled this way, rather than taking a burst without STREAM frames for proof: the congestion window can
+    /// end a burst first.</summary>
+    /// <param name="e">The connection.</param>
+    /// <returns>The count.</returns>
+    public static uint FrameRecords(QuicEndpoint e) => *(uint*)(e.Connection + FrameRecordsAt);
+
     /// <summary>The latest RTT sample (RFC 9002 5.1).</summary>
     /// <param name="e">The connection.</param>
     /// <returns>Microseconds.</returns>
@@ -204,20 +222,27 @@ internal static unsafe class QuicLoss
         return null;
     }
 
-    /// <summary>The bytes in flight as the records say they should be: every in-flight record not released, in every space -
-    /// what <see cref="BytesInFlight"/> must equal whenever no call is under way.</summary>
+    /// <summary>The bytes in flight as the records say they should be: every in-flight record not released, in every space,
+    /// sent under the current path generation (M4 step 5b: a move that starts the congestion controller again zeroes the count
+    /// - RFC 9002 B.3 - and the old path's records leave without touching it, RFC 9000 9.4-1) - what
+    /// <see cref="BytesInFlight"/> must equal whenever no call is under way.</summary>
     /// <param name="e">The connection.</param>
     /// <returns>Octets.</returns>
     public static ulong CountedInFlight(QuicEndpoint e)
     {
+        ushort generation = (ushort)QuicPaths.PathGeneration(e);
         ulong sum = 0;
         for (int space = Initial; space <= Application; space++)
         {
-            foreach ((ulong _, int flags, int size, ulong _) in Records(e, space))
+            byte* s = e.Connection + SpacesAt + space * SpaceSize;
+            byte* ring = *(byte**)(s + SentAt);
+            uint head = *(uint*)(s + SentHeadAt), count = *(uint*)(s + SentCountAt), capacity = *(uint*)(s + SentCapacityAt);
+            for (uint i = 0; i < count; i++)
             {
-                if ((flags & (InFlight | Released)) == InFlight)
+                byte* r = ring + ((head + i) % capacity) * 64;
+                if ((*(ushort*)(r + 28) & (InFlight | Released)) == InFlight && *(ushort*)(r + RecordGenerationAt) == generation)
                 {
-                    sum += (ulong)size;
+                    sum += *(ushort*)(r + 26);
                 }
             }
         }

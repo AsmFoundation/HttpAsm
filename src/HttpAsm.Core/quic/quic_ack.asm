@@ -18,6 +18,13 @@
 ; or after a gap (13.2.1-7); else within our max_ack_delay (13.2.1-2, the space's .ack_deadline).
 ; ACK Delay reports the time since the largest one arrived, in units of 2 to our
 ; ack_delay_exponent (13.2.5).
+;
+; (5b) Each packet taken counts its datagram's ECN mark in its space (quic_cc.asm's ha_quic_ecn_count,
+; RFC 9000 13.4.1), and a CE mark on an ack-eliciting one asks for an ACK at once (13.2.1-9); once any
+; count is non-zero the space's ACK frames are ACK_ECN (0x03), the three counts after the ranges
+; (13.4.1-2). An ACK frame received feeds the controller in RFC 9002 A.7's order: its ECN counts
+; judged (B.7, when it moved the largest acknowledged: 13.4.2.1-5), its losses (quic_loss.asm), then
+; the window's growth by what it newly acknowledged (B.5) - the walk sums the octets that may grow it.
 ; =============================================================================
 default rel
 %include "httpasm_core.inc"
@@ -32,6 +39,9 @@ extern ha_quic_record_release
 extern ha_quic_record_lost
 extern ha_quic_loss_acked
 extern ha_quic_loss_sent
+extern ha_quic_cc_acked
+extern ha_quic_ecn_acked
+extern ha_quic_ecn_count
 
 
 section .rodata
@@ -78,7 +88,8 @@ ha_quic_seen:
 ; and its time kept, and the ACK it owes scheduled (13.2.1).
 ;   In: rbx the connection, esi the space, rdx the packet number (new: ha_quic_seen answered 0),
 ;   ecx 1 when it was ack-eliciting. The ranges merge where they touch; when full, the lowest range
-;   is dropped and the floor raised past it. Clobbers the caller-saved registers.
+;   is dropped and the floor raised past it. (5b) Its datagram's ECN mark (.rx_ecn) is counted in the
+;   space. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 global ha_quic_received:function hidden (ha_quic_received.end - ha_quic_received)
 align 16
@@ -92,6 +103,15 @@ ha_quic_received:
     mov     r14d, ecx                       ; ack-eliciting
     mov     r11d, esi                       ; the space
     or      dword [r12 + ha_quic_space.flags], SF_NEW
+    ; (5b) Its datagram's ECN mark counted in the space (RFC 9000 13.4.1); a CE mark on an ack-eliciting
+    ; packet asks for an ACK at once (13.2.1-9: the peer's response to congestion waits on it).
+    call    ha_quic_ecn_count               ; (rax, rcx alone: r11 kept)
+    test    eax, eax
+    jz      .marked
+    test    r14d, r14d
+    jz      .marked
+    or      dword [r12 + ha_quic_space.flags], SF_ACK_NOW
+.marked:
     ; Out of order, or after a gap: an ACK at once (13.2.1-7) when it is ack-eliciting.
     mov     rax, [r12 + ha_quic_space.largest_received]
     test    r14d, r14d
@@ -258,7 +278,9 @@ ha_quic_received:
 ; highest range's largest, ACK Delay the time since it came in units of 2^ack_delay_exponent
 ; microseconds (ours; 0 in Initial and Handshake packets, whose delay the peer ignores: RFC 9002
 ; 5.3), as many ranges as fit (the highest first: 13.2.3-7's "containing the largest received
-; packet number" always). Clears what was owed: SF_ACK_NOW, SF_NEW, the count and the deadline.
+; packet number" always) - (5b) an ACK_ECN frame (0x03) once any of the space's ECN counts is non-zero,
+; the three after the ranges (RFC 9000 13.4.1-2, 19.3.2), their octets kept out of the ranges' room.
+; Clears what was owed: SF_ACK_NOW, SF_NEW, the count and the deadline.
 ;   In: rbx the connection, esi the space, rdi the cursor, r13 the room's end. Out: rdi past the
 ;   frame and CF clear; CF set (nothing written) when the space has no range or not even the first
 ;   fits. Clobbers rax, rcx, rdx, rsi, r8-r11.
@@ -278,7 +300,12 @@ ha_quic_ack_write:
     jz      .none
     cmp     rdi, r13
     jae     .none
+    call    .ecn_octets                     ; r11 the ECN counts' octets (0: a plain ACK)
     mov     byte [rdi], HTTPASM_QUIC_FRAME_ACK
+    test    r11, r11
+    jz      .typed
+    mov     byte [rdi], HTTPASM_QUIC_FRAME_ACK_ECN
+.typed:
     inc     rdi
     mov     r8, [r12 + ha_quic_space.ranges]
     mov     rax, [r8 + 8]                   ; Largest Acknowledged
@@ -305,6 +332,12 @@ ha_quic_ack_write:
     dec     r9d                             ; ranges after the first
     mov     rax, r13
     sub     rax, rdi
+    ; (Mutation testing: the counts' octets kept out of the ranges' room matter only when the ranges would
+    ; fill it - 32 ranges at most, 16 octets each, so only a packet whose room after its header and tag is
+    ; a few hundred octets: a datagram the amplification limit cut, or a packet coalesced after others -
+    ; rare: without it the counts find no room and the frame is left out of the packet.)
+    sub     rax, r11                        ; (5b) the ECN counts' octets, written last
+    jb      .first_only
     sub     rax, 9 + 8                      ; the count's and the first range's octets at most
     jbe     .first_only
     shr     rax, 4
@@ -341,6 +374,21 @@ ha_quic_ack_write:
     dec     r9
     jmp     .range
 .written:
+    ; (5b) The ECN counts: ECT(0), ECT(1), CE.
+    test    r11, r11
+    jz      .counted
+    lea     eax, [r15 + r15 * 2]
+    lea     r10, [rbx + ha_quic_conn.ecn_recv + rax * 8]
+    mov     rax, [r10]
+    call    ha_quic_varint_put
+    jc      .none
+    mov     rax, [r10 + 8]
+    call    ha_quic_varint_put
+    jc      .none
+    mov     rax, [r10 + 16]
+    call    ha_quic_varint_put
+    jc      .none
+.counted:
     and     dword [r12 + ha_quic_space.flags], ~(SF_ACK_NOW | SF_NEW)
     mov     dword [r12 + ha_quic_space.ack_eliciting], 0
     mov     qword [r12 + ha_quic_space.ack_deadline], 0
@@ -371,6 +419,38 @@ ha_quic_ack_write:
     mov     rdi, r14
     stc
     jmp     .out
+
+; .ecn_octets: r11 = the octets the space's (r15d) three ECN counts take as variable-length integers;
+; 0 when all three are 0 (nothing came marked: a plain ACK). Clobbers rax, rcx, rdx.
+.ecn_octets:
+    lea     eax, [r15 + r15 * 2]
+    lea     rdx, [rbx + ha_quic_conn.ecn_recv + rax * 8]
+    xor     r11d, r11d
+    mov     rax, [rdx]
+    or      rax, [rdx + 8]
+    or      rax, [rdx + 16]
+    jz      .ecn_none
+    xor     ecx, ecx
+.ecn_count:
+    mov     rax, [rdx + rcx * 8]
+    inc     r11
+    ; (Mutation testing: the sizes past one octet matter only where the room is cut by them - as the
+    ; reservation's entry above says, rare.)
+    cmp     rax, 63
+    jbe     .ecn_next
+    inc     r11
+    cmp     rax, 16383
+    jbe     .ecn_next
+    add     r11, 2
+    cmp     rax, 0x3FFFFFFF
+    jbe     .ecn_next
+    add     r11, 4                          ; (a count never reaches 2^62: one a packet taken)
+.ecn_next:
+    inc     ecx
+    cmp     ecx, 3
+    jb      .ecn_count
+.ecn_none:
+    ret
 .end:
 
 ; -----------------------------------------------------------------------------
@@ -383,6 +463,10 @@ ha_quic_ack_write:
 ; bytes in flight (ha_quic_record_release); a frame that newly acknowledged anything then runs the rest
 ; of A.7's OnAckReceived (ha_quic_loss_acked: the space's losses detected, the PTO's backoff reset, the
 ; timer armed) - before the ring is compacted, so the records it declares lost leave with the rest.
+; (5b) The walk sums what may grow the congestion window and counts the marked packets newly
+; acknowledged; after it, in A.7's order: the ECN counts judged when the frame moved the largest
+; acknowledged (quic_cc.asm's ha_quic_ecn_acked: B.7, RFC 9000 13.4.2.1-5), the losses (B.8's
+; congestion events: quic_loss.asm), then the window's growth (B.5) by the recovery period those left.
 ;   In: rbx the connection, esi the space, rdx the frame (v1 Largest Acknowledged, v2 ACK Delay, v3
 ;   the count, v4 First ACK Range, data/length the ranges - httpasm_quic_frame_read checked them).
 ;   Out: eax 0, or -HTTPASM_QUIC_PROTOCOL_VIOLATION for an acknowledgment of a packet number we
@@ -398,8 +482,21 @@ ha_quic_ack_in:
     push    r14
     push    r15
     push    rbp
-    sub     rsp, 16                         ; [rsp] (5a) 1 once a record was newly acknowledged
-    mov     qword [rsp], 0
+    sub     rsp, 64                         ; [rsp] (5a) 1 once a record was newly acknowledged; (5b)
+                                            ; [rsp+8] the octets newly acknowledged that may grow the
+                                            ; window, sent after the recovery period's start; [rsp+16]
+                                            ; the same whatever their send time; [rsp+24] the marked
+                                            ; (ECT(0)) packets newly acknowledged; [rsp+32] the latest
+                                            ; send time of those newly acknowledged; [rsp+40] 1 when
+                                            ; the frame moved the largest acknowledged; [rsp+48] the
+                                            ; recovery period's start before the frame's losses
+    xor     eax, eax
+    mov     [rsp], rax
+    mov     [rsp + 8], rax
+    mov     [rsp + 16], rax
+    mov     [rsp + 24], rax
+    mov     [rsp + 32], rax
+    mov     [rsp + 40], rax
     mov     ebp, esi                        ; the space
     imul    eax, esi, ha_quic_space_size
     lea     r12, [rbx + ha_quic_conn.spaces + rax]
@@ -428,6 +525,7 @@ ha_quic_ack_in:
     jbe     .release
 .newly:
     mov     [r12 + ha_quic_space.largest_acked], r14
+    mov     qword [rsp + 40], 1             ; (5b) moved: ECN's counts are judged (13.4.2.1-5)
 .release:
     ; Each record whose number lies in a range of the frame is released; the largest's, when
     ; ack-eliciting and newly acknowledged, gives the sample. Records are in sending order (the
@@ -475,6 +573,36 @@ ha_quic_ack_in:
     call    ha_quic_rtt
     pop     r8
 .released:
+    ; (5b) What the controller and ECN make of it: a marked packet counted (RFC 9000 13.4.2.1); its send
+    ; time the latest so far (the ring is in sending order: the largest acknowledged's, B.7); and its
+    ; octets toward the window's growth when it was in flight, sent under the active path's generation
+    ; (RFC 9000 9.4-1: the old path's tell nothing of the new one's) and not another path's probing packet
+    ; - in every case for persistent congestion's reset, and when sent after the recovery period's start
+    ; otherwise (B.5's InCongestionRecovery).
+    movzx   eax, word [r8 + ha_quic_record.flags]
+    test    eax, QR_ECT0
+    jz      .unmarked
+    inc     qword [rsp + 24]
+.unmarked:
+    ; (Mutation testing: the ring is in sending order, so the last record released is the latest - the
+    ; "latest so far" test is for the reading: an equivalent mutant drops it.)
+    mov     rcx, [r8 + ha_quic_record.time]
+    cmp     rcx, [rsp + 32]
+    jbe     .timed
+    mov     [rsp + 32], rcx
+.timed:
+    and     eax, QR_IN_FLIGHT | QR_ALTERNATE
+    cmp     eax, QR_IN_FLIGHT
+    jne     .counted
+    mov     eax, [rbx + ha_quic_conn.path_gen]
+    cmp     ax, [r8 + ha_quic_record.gen]
+    jne     .counted
+    movzx   eax, word [r8 + ha_quic_record.size]
+    add     [rsp + 16], rax
+    cmp     rcx, [rbx + ha_quic_conn.recovery_start]
+    jbe     .counted
+    add     [rsp + 8], rax
+.counted:
     ; (5a) Released: out of the bytes in flight and its space's ack-eliciting count; the frame newly
     ; acknowledged something, so recovery runs after the walk. A HANDSHAKE_DONE acknowledged is owed
     ; no more, whatever copy of it a loss or a PTO queued meanwhile (RFC 9000 13.3-3.16).
@@ -511,11 +639,33 @@ ha_quic_ack_in:
     jmp     .record
 .recovery:
     ; (5a) The rest of RFC 9002 A.7's OnAckReceived, when something was newly acknowledged (A.7 returns
-    ; early otherwise): losses, the backoff, the timer (quic/quic_loss.asm).
+    ; early otherwise): (5b) the ECN counts when the frame moved the largest acknowledged (B.7), then
+    ; losses, the backoff, the timer (quic/quic_loss.asm, its congestion events B.8's), then (5b) the
+    ; window's growth (B.5) by the recovery start those left: unchanged, what was sent after it; started
+    ; by this frame, none - its period began now, after every packet the frame acknowledges was sent;
+    ; reset by persistent congestion (to none), all of it.
     cmp     qword [rsp], 0
     je      .compact
+    mov     rax, [rbx + ha_quic_conn.recovery_start]
+    mov     [rsp + 48], rax
+    cmp     qword [rsp + 40], 0
+    je      .losses
+    mov     esi, ebp
+    mov     rdi, r13
+    mov     ecx, [rsp + 24]
+    mov     rdx, [rsp + 32]
+    call    ha_quic_ecn_acked
+.losses:
     mov     esi, ebp
     call    ha_quic_loss_acked
+    mov     rax, [rbx + ha_quic_conn.recovery_start]
+    cmp     rax, [rsp + 48]
+    ja      .compact                        ; a recovery period began with this frame: nothing grows
+    mov     rax, [rsp + 8]
+    je      .grow
+    mov     rax, [rsp + 16]                 ; persistent congestion reset it: every packet counts
+.grow:
+    call    ha_quic_cc_acked
 .compact:
     ; Released records at the head leave the ring (5a: a lost one is released, so a hole behind a lost
     ; packet goes once loss detection declares it) - and so does a packet that elicited nothing once a
@@ -558,7 +708,7 @@ ha_quic_ack_in:
 .ok:
     xor     eax, eax
 .out:
-    add     rsp, 16
+    add     rsp, 64
     pop     rbp
     pop     r15
     pop     r14
@@ -665,7 +815,8 @@ ha_quic_ack_in:
 ; largest was sent; min_rtt its least; smoothed_rtt and rttvar from it - the first sample sets
 ; them (5.3: smoothed = latest, rttvar = latest / 2), later ones blend in the latest less the
 ; peer's ACK Delay when that leaves at least min_rtt (the delay capped at its max_ack_delay once
-; the handshake is confirmed), 7/8 and 3/4 weights.
+; the handshake is confirmed), 7/8 and 3/4 weights. (5b) The first sample's time is kept (persistent
+; congestion's: RFC 9002 7.6.2-4).
 ;   In: rbx the connection, rax the latest RTT (us), rdx the peer's ACK Delay field (scaled by its
 ;   ack_delay_exponent here). Clobbers rax, rcx, rdx, rsi, rdi.
 ; -----------------------------------------------------------------------------
@@ -681,6 +832,10 @@ ha_quic_rtt:
     shr     rax, 1
     mov     [rbx + ha_quic_conn.rttvar], rax
     mov     qword [rbx + ha_quic_conn.rtt_flags], 1
+    ; (5b) The first sample's time (B.8's first_rtt_sample): persistent congestion counts only packets
+    ; sent after it (RFC 9002 7.6.2-4).
+    mov     rax, [rbx + ha_quic_conn.now]
+    mov     [rbx + ha_quic_conn.first_sample], rax
     ret
 .later:
     cmp     rsi, [rbx + ha_quic_conn.min_rtt]

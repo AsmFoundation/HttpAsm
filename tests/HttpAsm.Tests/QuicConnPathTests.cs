@@ -55,7 +55,7 @@ public sealed unsafe class QuicConnPathTests
                 long n = QuicModel.ReadFrame(opened.Value.Payload.AsSpan(at), 3, out QuicModel.Frame? f);
                 Assert.True(n > 0);
                 at += (int)n;
-                if (f!.Type != 0x02)
+                if (f!.Type is not (0x02 or 0x03))
                 {
                     continue;
                 }
@@ -555,7 +555,7 @@ public sealed unsafe class QuicConnPathTests
         {
             foreach ((byte[] packet, QuicModel.Header h) in Packets(d, ForgedServer.Id.Length).Where(x => x.Header.Type == 2))
             {
-                acked = Acknowledged(Frames(packet, h, 2, suite, read).Frames.Single(f => f.Type == 0x02));
+                acked = Acknowledged(Frames(packet, h, 2, suite, read).Frames.Single(f => f.Type is 0x02 or 0x03));
             }
         }
 
@@ -717,7 +717,7 @@ public sealed unsafe class QuicConnPathTests
             link.Client.Receive(ToClient(link, pn, 0x01), link.Now);
             byte[] datagram = Assert.Single(link.Client.Send(at));
             (byte[] packet, QuicModel.Header h) = Packets(datagram, link.Server!.Scid.Length)[0];
-            return Frames(packet, h, 3, suite, secret).Frames.Single(f => f.Type == 0x02).V2;
+            return Frames(packet, h, 3, suite, secret).Frames.Single(f => f.Type is 0x02 or 0x03).V2;
         }
 
         Assert.Equal(0UL, Delay(5, link.Now - 1000));
@@ -813,7 +813,7 @@ public sealed unsafe class QuicConnPathTests
         QuicWire.Packet initial = Assert.Single(QuicWire.Read(ack, false, link, link.InitialIds, link.Client.Scid.Length,
             new QuicWire.Track()));
         Assert.Equal(0, initial.Header.Type);
-        Assert.All(initial.Frames, f => Assert.True(f.Type is 0x02 or 0x00, $"frame {f.Type}"));
+        Assert.All(initial.Frames, f => Assert.True(f.Type is 0x02 or 0x03 or 0x00, $"frame {f.Type}"));
     }
 
     /// <summary>
@@ -986,7 +986,7 @@ public sealed unsafe class QuicConnPathTests
         {
             foreach ((byte[] packet, QuicModel.Header h) in Packets(d, ForgedServer.Id.Length).Where(x => x.Header.Type == 2))
             {
-                acked = Acknowledged(Frames(packet, h, 2, suite, read).Frames.Single(f => f.Type == 0x02));
+                acked = Acknowledged(Frames(packet, h, 2, suite, read).Frames.Single(f => f.Type is 0x02 or 0x03));
             }
         }
 
@@ -1017,11 +1017,14 @@ public sealed unsafe class QuicConnPathTests
         for (ulong pn = 0; pn < 17; pn++)
         {
             endpoint.Receive(forged.Initial(pn, [0x01, .. new byte[20]]), t + pn);
+            // (M4 step 5b: each answer is a client's Initial, padded to 1,200 octets and so in flight - the forged server
+            // acknowledging none, seventeen of them pass the initial window; the ring is this test's subject, not the window)
+            QuicCc.Unhold(endpoint, t + pn);
             List<byte[]> sent = endpoint.Send(t + pn);
             Assert.NotEmpty(sent);
             (byte[] packet, QuicModel.Header h) = Packets(sent[0], ForgedServer.Id.Length)[0];
             Assert.Equal(0, h.Type);
-            QuicModel.Frame ack = Frames(packet, h, 0, QuicProtectTests.Aes128, clientInitial).Frames.First(f => f.Type == 0x02);
+            QuicModel.Frame ack = Frames(packet, h, 0, QuicProtectTests.Aes128, clientInitial).Frames.First(f => f.Type is 0x02 or 0x03);
             Assert.Equal(pn, ack.V1);
             foreach (byte[] d in sent.Skip(1))
             {
@@ -1095,7 +1098,8 @@ public sealed unsafe class QuicConnPathTests
         Assert.Equal((1UL << 26, 4), (pn, pnLength));
         link.Server.Receive(datagram, link.Now);
         QuicSeen closed = Assert.Single(link.Server.Events, e => e.Kind == QuicApi.EventClosed);
-        Assert.Equal((0x0aUL, 0x02UL), (closed.A, closed.B));
+        // (M4 step 5b: an ACK_ECN frame, 0x03 - the link carried the server's ECT(0) marks, which the client counts)
+        Assert.Equal((0x0aUL, 0x03UL), (closed.A, closed.B));
     }
 
     /// <summary>

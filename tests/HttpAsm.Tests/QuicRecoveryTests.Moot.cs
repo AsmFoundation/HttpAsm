@@ -565,7 +565,7 @@ public sealed unsafe partial class QuicRecoveryTests
             QuicEndpoint c = link.Client;
             Forge(link, [0x01]);
             Forge(link, [0x01]);
-            Assert.Contains(Opened(link, Drain(link)), p => p.Frames.Any(f => f.Type == 0x02));
+            Assert.Contains(Opened(link, Drain(link)), p => p.Frames.Any(f => f.Type is 0x02 or 0x03));
             Assert.Equal(0, c.OpenStream());
             Assert.Equal(4, c.OpenStream());
             Assert.Equal(0, c.Write(0, new byte[3000]));

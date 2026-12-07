@@ -57,6 +57,23 @@
 ; gets a PING (6.2.4-5), every probe being ack-eliciting (6.2.4-1#3); each ack-eliciting packet a space
 ; sends counts one of its probes off. Probes are owed by a count, not built here: what they carry is
 ; what the space has due, the reclaimed content first.
+;
+; (5b) Congestion control (quic/quic_cc.asm): before each datagram of the active path the window and the
+; pacer are asked (ha_quic_cc_gate: RFC 9002 7-7, 7.7) - a close, and a space owing PTO probes, pass
+; both (7.5-1#1) -; a datagram either holds becomes ACK frames alone (DM_ACKS: such packets are not
+; congestion controlled, RFC 9002 7, nor paced, 7.7-4), in the spaces whose ACK is due - a client's
+; Initial, padded to 1,200 octets and so in flight, waits - and the loop ends there. What a datagram put
+; in flight comes out of the pacer's bucket. The loop's end judges the application-limited state (7.8): a
+; call that left a datagram's room in the window with nothing due marks it (acknowledgments grow nothing
+; then), one the window or the pacer held back clears it (7.8-2), one the caller's room, the
+; amplification limit or a short datagram (the burst's end, not the data's) stopped leaves it as it was
+; - the next call judges -; a call that ended with nothing due gives up the one datagram past the window
+; a recovery period's start allowed (B.6: it goes as the period starts, not whenever the application
+; next fills the window). A DPLPMTUD probe is held to both like data (RFC 8899
+; 3-3.7#1) - one the window cannot hold whole goes at the window's room when that still probes a step
+; past the PLPMTU. The burst's ECN mark (burst.ecn) is the active path's (quic_cc.asm's ha_quic_ecn_mark) -
+; another path's burst and a DPLPMTUD probe's go unmarked -, and every packet of a marked burst is
+; recorded QR_ECT0 and counted (ha_quic_ecn_sent), recorded or not.
 ; =============================================================================
 default rel
 %include "httpasm_core.inc"
@@ -83,6 +100,10 @@ extern ha_quic_pmtu_due
 extern ha_quic_pmtu_sent
 extern ha_quic_ku_limit
 extern ha_quic_loss_timer
+extern ha_quic_cc_gate
+extern ha_quic_cc_paced
+extern ha_quic_ecn_mark
+extern ha_quic_ecn_sent
 
 QS_GCM_LIMIT        equ HA_QUIC_GCM_LIMIT   ; AES-GCM's confidentiality limit, packets (RFC 9001 6.6;
                                     ; the seal's own QP_GCM_LIMIT)
@@ -116,6 +137,16 @@ PO_FRAME            equ PO_TOKEN + ((QT_TOKEN_MAX + 15) & -16)
 PM_EXPANDED         equ 1 << 8      ; the datagram reaches 1,200 octets (a challenge in it checks the MTU)
 PM_ALTERNATE        equ 1 << 9      ; a path other than the active one: its path frames alone (9.1)
 PM_PROBE            equ 1 << 10     ; a DPLPMTUD probe: PING and PADDING alone (14.4)
+PM_ACKS             equ 1 << 11     ; (5b) its ACK frame alone: the window or the pacer holds the datagram
+
+; (5b) ha_quic_datagram_out's mode (edx in) and answer (edx out).
+DM_ACKS             equ 1           ; the window or the pacer holds the datagram: ACK frames alone
+DM_HELD             equ 2           ; something more than ACK frames was due and held back
+; (5b) Why httpasm_quic_send's active-path loop stopped ([rsp+24]): what the application-limited state
+; makes of it (RFC 9002 7.8).
+SE_NOTHING          equ 0           ; nothing more was due
+SE_HELD             equ 1           ; the window or the pacer held something back
+SE_ROOM             equ 2           ; the caller's room or the amplification limit
 
 section .rodata
 ; A space's write level (HTTPASM_QUIC_*), and its long header packet type's bits (already in place,
@@ -145,9 +176,11 @@ httpasm_quic_send:
     push    r14
     push    r15
     push    rbp
-    sub     rsp, 24                         ; [rsp] the burst's segment size, [rsp+8] the path slot
+    sub     rsp, 40                         ; [rsp] the burst's segment size, [rsp+8] the path slot
                                             ; it goes on, [rsp+16] a datagram's octets (kept across
-                                            ; a call); 16-aligned for the calls
+                                            ; a call); (5b) [rsp+24] why the active path's loop
+                                            ; stopped (SE_*), [rsp+32] the window's and the pacer's
+                                            ; verdict on the datagram; 16-aligned for the calls
     mov     rbx, rdi
     mov     r12, rsi                        ; out
     mov     r13, rdx                        ; capacity
@@ -164,6 +197,7 @@ httpasm_quic_send:
     mov     [rbx + ha_quic_conn.events], rax
     mov     [rbx + ha_quic_conn.event_capacity], rax
     mov     [rbx + ha_quic_conn.event_count], rax
+    mov     [rbx + ha_quic_conn.tx_ecn], al ; (5b) unmarked unless the active path's burst says so
     movzx   eax, byte [rbx + ha_quic_conn.active]
     mov     [rsp + 8], rax
     mov     qword [rsp], HTTPASM_QUIC_MIN_DATAGRAM
@@ -204,7 +238,12 @@ httpasm_quic_send:
     mov     rax, r13                        ; (1,200 at least: checked above)
 .sized:
     mov     [rsp], rax
+    ; (5b) The burst's ECN mark, the active path's (RFC 9000 13.4.2); the pacer's hold judged afresh.
+    call    ha_quic_ecn_mark
+    mov     [rbx + ha_quic_conn.tx_ecn], al
+    and     byte [rbx + ha_quic_conn.cc_flags], ~CC_PACED
 .datagram:
+    mov     qword [rsp + 24], SE_ROOM
     mov     rax, r13
     sub     rax, r14
     cmp     rax, [rsp]
@@ -220,8 +259,32 @@ httpasm_quic_send:
     jae     .limited
     mov     rsi, rax
 .limited:
+    ; (5b) The window and the pacer: the datagram as large as they allow (the window's room may make it
+    ; smaller than the burst's size); held back by either, ACK frames alone (DM_ACKS).
+    mov     [rsp + 16], rsi
+    mov     rax, [rsp]
+    call    ha_quic_cc_gate                 ; (rcx, rdx, rsi, r8, r9)
+    mov     [rsp + 32], rdx                 ; (the verdict: 0 unless held back)
+    test    rax, rax
+    jz      .held_back
+    cmp     rax, [rsp + 16]
+    jae     .sized_up
+    mov     [rsp + 16], rax                 ; the window's room: a smaller datagram (the burst's last)
+.sized_up:
+    mov     qword [rsp + 32], 0
+.held_back:
+    and     byte [rbx + ha_quic_conn.cc_flags], ~CC_FLIGHT
+    xor     edx, edx
+    cmp     qword [rsp + 32], 0
+    setne   dl                              ; DM_ACKS
+    mov     rsi, [rsp + 16]
     lea     rdi, [r12 + r14]
-    call    ha_quic_datagram_out
+    call    ha_quic_datagram_out            ; (rax its octets; edx DM_HELD when it held something back)
+    mov     qword [rsp + 24], SE_NOTHING
+    test    edx, DM_HELD
+    jz      .judged
+    mov     qword [rsp + 24], SE_HELD
+.judged:
     test    rax, rax
     jz      .data_done
     add     r14, rax
@@ -230,10 +293,47 @@ httpasm_quic_send:
     movzx   edi, byte [rbx + ha_quic_conn.active]
     mov     rsi, rax
     call    ha_quic_path_sent
+    cmp     qword [rsp + 32], 0
+    jne     .data_done                      ; (5b) ACK frames alone went: nothing more until the hold lifts
+    ; (5b) A datagram that put a packet in flight pays its octets from the pacer's bucket (CC_FLIGHT: ACK
+    ; frames alone pay nothing, RFC 9002 7.7-4).
+    test    byte [rbx + ha_quic_conn.cc_flags], CC_FLIGHT
+    jz      .unpaid
+    mov     rax, [rsp + 16]
+    call    ha_quic_cc_paced
+.unpaid:
+    ; (5b) A datagram shorter than the burst's size ends the burst - its datagrams share one size - but
+    ; says nothing of the data due (a stream's recovery tail, a frame the Length field cuts, the window's
+    ; room): the call ends as a stop for room does (SE_ROOM), and the next call judges what is left.
+    mov     qword [rsp + 24], SE_ROOM
     mov     rax, [rsp + 16]
     cmp     rax, [rsp]
     jae     .datagram                       ; a full one: perhaps another behind it
 .data_done:
+    ; (5b) The application-limited state (RFC 9002 7.8): set when nothing more was due and the window has
+    ; a datagram's room left; cleared when the window or the pacer held something back (7.8-2: the pacer's
+    ; delay is not the application's); as it was when the caller's room, the amplification limit or a short
+    ; datagram stopped the loop. The pacer's time stands only while it holds something. Nothing more due also
+    ; gives up the one datagram past the window a recovery period's start allowed (CC_ONE_MORE, B.6's
+    ; MaybeSendOnePacket: sent as the period starts - RFC 9002 7-7's "when entering recovery" -, not
+    ; whenever the application next fills the window); a hold keeps it - only the pacer can hold it
+    ; (ha_quic_cc_gate), and the send its time allows takes it - and so does a stop for room.
+    cmp     qword [rsp + 24], SE_HELD
+    je      .held
+    and     byte [rbx + ha_quic_conn.cc_flags], ~CC_PACED
+    cmp     qword [rsp + 24], SE_NOTHING
+    jne     .probe
+    and     byte [rbx + ha_quic_conn.cc_flags], ~(CC_APP_LIMITED | CC_ONE_MORE)
+    QPATH   rax
+    mov     eax, [rax + ha_quic_pth.mtu]
+    add     rax, [rbx + ha_quic_conn.bytes_in_flight]
+    cmp     rax, [rbx + ha_quic_conn.cwnd]
+    ja      .probe                          ; (no full datagram's room left: the window is used)
+    or      byte [rbx + ha_quic_conn.cc_flags], CC_APP_LIMITED
+    jmp     .probe
+.held:
+    and     byte [rbx + ha_quic_conn.cc_flags], ~CC_APP_LIMITED
+.probe:
     ; (4c) A DPLPMTUD probe goes only in a call that had nothing else for the active path: probes
     ; fill idle time and never hold data back. Its own datagram and burst.
     test    r15, r15
@@ -243,14 +343,32 @@ httpasm_quic_send:
     jz      .told
     cmp     rax, r13
     ja      .told                           ; (the caller's room cannot hold it)
+    ; (5b) In flight like data: the window and the pacer hold it alike (RFC 8899 3-3.7#1's MAY: the
+    ; controller decides when a probe goes - RFC 9002 7-7 kept). One the window cannot hold whole goes at
+    ; the window's room, while that still probes a step past the PLPMTU (else it waits): a search that
+    ; starts at a jumbo link's MTU, past any initial window, would wait for good otherwise - the search
+    ; takes the size probed as it is (ha_quic_pmtu_sent). Unmarked: its loss must tell of its size alone.
+    mov     [rsp + 16], rax
+    call    ha_quic_cc_gate
+    cmp     rax, [rsp + 16]
+    jae     .probe_sized
+    QPATH   rcx
+    mov     ecx, [rcx + ha_quic_pth.mtu]
+    add     ecx, HA_QUIC_PMTU_STEP
+    cmp     rax, rcx
+    jb      .told                           ; held back, or too small to probe anything
+    mov     [rsp + 16], rax
+.probe_sized:
+    mov     byte [rbx + ha_quic_conn.tx_ecn], HTTPASM_QUIC_ECN_NOT_ECT
     mov     rdi, r12
-    mov     esi, eax
+    mov     esi, [rsp + 16]
     call    ha_quic_probe_out
     test    rax, rax
     jz      .told
     mov     r14, rax
     mov     r15d, 1
     mov     [rsp], rax
+    call    ha_quic_cc_paced                ; (the probe's octets: all in flight)
 .told:
     ; (5a) A server not yet sure of the client's address: its loss detection timer was armed as each packet
     ; was recorded, before ha_quic_path_sent counted the packet's datagram against the amplification
@@ -277,7 +395,8 @@ httpasm_quic_send:
     mov     [rbp + httpasm_quic_burst.size], rax
     mov     [rbp + httpasm_quic_burst.count], r15
     mov     [rbp + httpasm_quic_burst.length], r14
-    mov     dword [rbp + httpasm_quic_burst.ecn], 0
+    movzx   eax, byte [rbx + ha_quic_conn.tx_ecn]   ; (5b) the mark its packets were recorded with
+    mov     [rbp + httpasm_quic_burst.ecn], eax
     mov     edi, [rsp + 8]
     call    ha_quic_path_label
     mov     [rbp + httpasm_quic_burst.flow_label], eax
@@ -290,7 +409,7 @@ httpasm_quic_send:
 .written:
     mov     rax, r14
 .out:
-    add     rsp, 24
+    add     rsp, 40
     pop     rbp
     pop     r15
     pop     r14
@@ -544,8 +663,12 @@ ha_quic_wants:
 ; ha_quic_datagram_out - one datagram on the active path: a packet for each space with something
 ; due, the last one padded when the datagram must reach 1,200 octets (14.1) - or (4c) when its 1-RTT
 ; packet carries a PATH_CHALLENGE or PATH_RESPONSE (8.2.1-5, 8.2.2-3#1), as far as the room allows.
-;   In: rbx the connection, rdi where it goes, esi its octets at most. Out: rax its octets (0:
-;   nothing due, or no room for what is). Clobbers the caller-saved registers.
+; (5b) Under DM_ACKS - the window or the pacer holds the datagram - a packet for each space whose ACK is
+; due, its ACK frame alone (PM_ACKS) and nothing padded: a client's Initial, which would be padded to
+; 1,200 octets and so be in flight, waits; and DM_HELD answers that something more was due.
+;   In: rbx the connection, rdi where it goes, esi its octets at most, edx (5b) DM_ACKS or 0. Out: rax
+;   its octets (0: nothing due, or no room for what is), edx (5b) DM_HELD when DM_ACKS held back more
+;   than ACK frames, else 0. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 align 16
 ha_quic_datagram_out:
@@ -556,10 +679,12 @@ ha_quic_datagram_out:
     push    rbp
     sub     rsp, 16                         ; [rsp] the last space that sends, [rsp+4] padding
                                             ; needed (1 an Initial's, 2 path frames'), [rsp+8]
-                                            ; QF_CLOSE_OWED as it came
+                                            ; QF_CLOSE_OWED as it came, [rsp+12] (5b) DM_ACKS as
+                                            ; asked and DM_HELD as found
     mov     r12, rdi                        ; the datagram
     mov     r13d, esi                       ; its room
     xor     r14d, r14d                      ; its octets so far
+    mov     [rsp + 12], edx
     mov     eax, [rbx + ha_quic_conn.flags]
     and     eax, QF_CLOSE_OWED
     mov     [rsp + 8], eax
@@ -573,6 +698,8 @@ ha_quic_datagram_out:
     call    ha_quic_wants
     test    eax, eax
     jz      .want_next
+    test    dword [rsp + 12], DM_ACKS
+    jnz     .acks_only
     bts     ebp, r15d
     test    r15d, r15d
     jnz     .want_path                      ; (only an Initial asks for padding - or path frames)
@@ -593,6 +720,24 @@ ha_quic_datagram_out:
     test    eax, eax
     jz      .want_next
     or      dword [rsp + 4], 2
+    jmp     .want_next
+.acks_only:
+    ; (5b) The window or the pacer holds the datagram: the space sends its ACK alone, when one is due;
+    ; whatever else it had is held back (DM_HELD). A client's Initial is padded to 1,200 octets (14.1-1#1)
+    ; - in flight, so it waits for the window too.
+    test    edx, edx
+    jz      .acks_due
+    or      dword [rsp + 12], DM_HELD
+.acks_due:
+    imul    eax, r15d, ha_quic_space_size
+    test    dword [rbx + ha_quic_conn.spaces + rax + ha_quic_space.flags], SF_ACK_NOW
+    jz      .want_next
+    test    r15d, r15d
+    jnz     .acks_wanted
+    test    dword [rbx + ha_quic_conn.flags], QF_SERVER
+    jz      .want_next
+.acks_wanted:
+    bts     ebp, r15d
 .want_next:
     inc     r15d
     cmp     r15d, QS_COUNT
@@ -638,11 +783,15 @@ ha_quic_datagram_out:
     sub     ecx, r14d
 .packet:
     ; (4c) The active path's packet; a padded datagram reaches 1,200 octets (a challenge in it
-    ; checks the MTU too: PM_EXPANDED).
+    ; checks the MTU too: PM_EXPANDED). (5b) Held by the window or the pacer: its ACK alone (PM_ACKS).
     movzx   r8d, byte [rbx + ha_quic_conn.active]
     cmp     dword [rsp + 4], 0
-    je      .moded
+    je      .expanded
     or      r8d, PM_EXPANDED
+.expanded:
+    test    dword [rsp + 12], DM_ACKS
+    jz      .moded
+    or      r8d, PM_ACKS
 .moded:
     mov     esi, r15d
     lea     rdi, [r12 + r14]
@@ -664,6 +813,8 @@ ha_quic_datagram_out:
 .none:
     xor     eax, eax
 .out:
+    mov     edx, [rsp + 12]
+    and     edx, DM_HELD                    ; (5b) the answer: something held back
     add     rsp, 16
     pop     rbp
     pop     r15
@@ -677,7 +828,8 @@ ha_quic_datagram_out:
 ;   In: rbx the connection, esi the space, rdi where it goes, edx its octets at most, ecx the
 ;   octets it must reach at least (0: none), r8d (4c) the path slot it goes on and its mode (PM_*:
 ;   PM_ALTERNATE a 1-RTT packet of that path's frames alone, PM_PROBE a DPLPMTUD probe of PING and
-;   PADDING, PM_EXPANDED the datagram reaches 1,200 octets). Out: rax its octets; 0 when nothing was
+;   PADDING, PM_EXPANDED the datagram reaches 1,200 octets, (5b) PM_ACKS its ACK frame alone). (5b) In
+;   a burst marked ECT(0) (.tx_ecn) it is recorded QR_ECT0 and counted. Out: rax its octets; 0 when nothing was
 ;   written - no room for its header, the sample's octets and the tag, or nothing due after all -
 ;   and then no state moved. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
@@ -851,6 +1003,8 @@ ha_quic_packet_out:
     mov     rsi, [rsp + PO_SPACE]
     call    ha_quic_ack_write               ; (CF: no range, or no room: then none)
 .acked:
+    test    dword [rsp + PO_MODE], PM_ACKS
+    jnz     .padding                        ; (5b) the window or the pacer holds the rest
     cmp     ebp, HTTPASM_QUIC_APPLICATION
     jne     .crypto
     ; (4c) The active path's answers to PATH_CHALLENGE frames and its own challenge (not
@@ -1153,11 +1307,22 @@ ha_quic_packet_out:
     or      eax, r9d
     shl     eax, 16
     or      r8d, eax
+    ; (5b) A packet of a burst marked ECT(0) is recorded so (its acknowledgment must raise the peer's
+    ; counts: RFC 9000 13.4.2.1) and counted, recorded or not (the peer counts every marked packet it takes).
+    cmp     byte [rbx + ha_quic_conn.tx_ecn], HTTPASM_QUIC_ECN_ECT0
+    jne     .unmarked
+    or      r8d, QR_ECT0
+.unmarked:
     mov     r9, [rsp + PO_CRYPTO_OFFSET]
     mov     r10, [rsp + PO_CRYPTO_LENGTH]
     mov     r11, [rsp + PO_FRAMES]
     call    ha_quic_sent
     inc     qword [r14 + ha_quic_space.next_pn]
+    cmp     byte [rbx + ha_quic_conn.tx_ecn], HTTPASM_QUIC_ECN_ECT0
+    jne     .counted
+    mov     rsi, [rsp + PO_SPACE]
+    call    ha_quic_ecn_sent                ; (clobbers nothing)
+.counted:
     ; (5a) An ack-eliciting packet of a space that owes PTO probes is one of them (RFC 9002 6.2.4) -
     ; recorded or not (an Application packet the full ring left unrecorded still went). DPLPMTUD's
     ; probes and another path's probing packets answer to timers of their own, not to a PTO.

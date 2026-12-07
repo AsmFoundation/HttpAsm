@@ -17,7 +17,7 @@ internal static class QuicApi
     public const uint CfPreferred = 0x0004;
 
     /// <summary>HTTPASM_QUIC_CONNECTION_SIZE: a connection's octets.</summary>
-    public const int ConnectionSize = 8488;
+    public const int ConnectionSize = 8736;
 
     /// <summary>HTTPASM_QUIC_IDS_MAX (4c): the most connection IDs each side holds of the other's.</summary>
     public const int IdsMax = 8;
@@ -533,9 +533,11 @@ internal sealed unsafe class QuicEndpoint : IDisposable
     /// <param name="now">Now, microseconds.</param>
     /// <param name="at">The path it came on (null: <see cref="QuicLink.ServerPath"/>).</param>
     /// <param name="memoryLength">The memory's octets (0: the configuration's).</param>
+    /// <param name="ecn">(5b) The datagram's ECN mark (HTTPASM_QUIC_ECN_*: 0 Not-ECT, 1 ECT(1), 2 ECT(0), 3 CE).</param>
     /// <returns>The connection (its answer in <see cref="StartAnswer"/>).</returns>
-    public static QuicEndpoint Accept(QuicSide side, byte[] datagram, ulong now, QuicPath? at = null, nuint memoryLength = 0) =>
-        new(side, datagram, now, at ?? QuicLink.ServerPath, memoryLength);
+    public static QuicEndpoint Accept(QuicSide side, byte[] datagram, ulong now, QuicPath? at = null, nuint memoryLength = 0,
+        uint ecn = 0) =>
+        new(side, datagram, now, at ?? QuicLink.ServerPath, memoryLength, ecn);
 
     /// <summary>The server's start.</summary>
     /// <param name="side">A server's configuration.</param>
@@ -543,13 +545,16 @@ internal sealed unsafe class QuicEndpoint : IDisposable
     /// <param name="now">Now.</param>
     /// <param name="at">The path.</param>
     /// <param name="memoryLength">The memory's octets (0: the configuration's).</param>
-    private QuicEndpoint(QuicSide side, byte[] datagram, ulong now, QuicPath at, nuint memoryLength) : this(side, at, memoryLength)
+    /// <param name="ecn">(5b) The datagram's ECN mark.</param>
+    private QuicEndpoint(QuicSide side, byte[] datagram, ulong now, QuicPath at, nuint memoryLength, uint ecn)
+        : this(side, at, memoryLength)
     {
         byte* d = (byte*)NativeMemory.Alloc((nuint)Math.Max(1, datagram.Length));
         try
         {
             datagram.CopyTo(new Span<byte>(d, datagram.Length));
-            StartAnswer = Native.QuicAccept(connection, side.Config, memory, MemorySize, d, (nuint)datagram.Length, path, now);
+            StartAnswer = Native.QuicAccept(connection, side.Config, memory, MemorySize, d, (nuint)datagram.Length, path, ecn,
+                now);
         }
         finally
         {
@@ -572,8 +577,10 @@ internal sealed unsafe class QuicEndpoint : IDisposable
     /// (4c) after a migration the path it moved to, so a datagram forged without a path arrives where the connection is,
     /// not from an address a client left, which RFC 9000 9-6 drops unseen).</param>
     /// <param name="capacity">The events' room (at most <see cref="EventCapacity"/>; 0: <see cref="Capacity"/>).</param>
+    /// <param name="ecn">(5b) The datagram's ECN mark (HTTPASM_QUIC_ECN_*: 0 Not-ECT - a forged datagram's unless a test
+    /// marks it -, 1 ECT(1), 2 ECT(0), 3 CE).</param>
     /// <returns>The events it reported.</returns>
-    public List<QuicSeen> Receive(byte[] datagram, ulong now, QuicPath? from = null, int capacity = 0)
+    public List<QuicSeen> Receive(byte[] datagram, ulong now, QuicPath? from = null, int capacity = 0, uint ecn = 0)
     {
         capacity = capacity == 0 ? Capacity : capacity;
         byte* d = (byte*)NativeMemory.Alloc((nuint)Math.Max(1, datagram.Length));
@@ -581,7 +588,7 @@ internal sealed unsafe class QuicEndpoint : IDisposable
         try
         {
             datagram.CopyTo(new Span<byte>(d, datagram.Length));
-            ReceiveAnswer = Native.QuicReceive(connection, d, (nuint)datagram.Length, &p, 0, now, events, (nuint)capacity);
+            ReceiveAnswer = Native.QuicReceive(connection, d, (nuint)datagram.Length, &p, ecn, now, events, (nuint)capacity);
             return Collect(ReceiveAnswer);
         }
         finally
@@ -960,6 +967,11 @@ internal sealed class QuicLink : IDisposable
     /// <summary>Changes a datagram in flight (null: dropped); null: none.</summary>
     public Func<bool, byte[], byte[]?>? Tamper { get; set; }
 
+    /// <summary>(5b) Changes a datagram's ECN mark in flight - given who sent it and its sender's mark, the mark it
+    /// arrives with: 0 a path that clears marks, 3 a congested router's CE; null: marks arrive as sent (ECN-capable
+    /// both ways).</summary>
+    public Func<bool, uint, uint>? EcnTamper { get; set; }
+
     /// <summary>(4b) The server's connection consumes its stream data as it comes (<see cref="QuicEndpoint.AutoConsume"/>),
     /// from its accept on; the client's is set on <see cref="Client"/> itself.</summary>
     public bool ServerConsumes { get; set; }
@@ -1022,7 +1034,7 @@ internal sealed class QuicLink : IDisposable
             foreach (byte[] d in Client.Send(Now))
             {
                 moved = true;
-                Cross(true, d, Client.LastPath);
+                Cross(true, d, Client.LastPath, Client.LastBurst.Ecn);
             }
 
             Capture();
@@ -1032,7 +1044,7 @@ internal sealed class QuicLink : IDisposable
                 foreach (byte[] d in Server.Send(Now))
                 {
                     moved = true;
-                    Cross(false, d, Server.LastPath);
+                    Cross(false, d, Server.LastPath, Server.LastBurst.Ecn);
                 }
             }
 
@@ -1078,7 +1090,9 @@ internal sealed class QuicLink : IDisposable
     /// <param name="fromClient">The client sent it.</param>
     /// <param name="datagram">The datagram.</param>
     /// <param name="sent">The path its sender's burst named (local: where it left from; remote: where it goes).</param>
-    public void Cross(bool fromClient, byte[] datagram, QuicPath sent)
+    /// <param name="ecn">(5b) The ECN mark its sender's burst asked for (burst.ecn; 0: Not-ECT), delivered as
+    /// <see cref="EcnTamper"/> leaves it.</param>
+    public void Cross(bool fromClient, byte[] datagram, QuicPath sent, uint ecn = 0)
     {
         Wire.Add((fromClient, datagram));
         WirePaths.Add(sent);
@@ -1088,17 +1102,18 @@ internal sealed class QuicLink : IDisposable
             return;
         }
 
+        uint mark = EcnTamper is null ? ecn : EcnTamper(fromClient, ecn);
         if (!fromClient)
         {
             QuicPath at = new() { Local = Unmapped(sent.Remote), Remote = sent.Local };
-            Client.Receive(d, Now + Delay, at);
+            Client.Receive(d, Now + Delay, at, ecn: mark);
             return;
         }
 
         QuicPath arrived = new() { Local = sent.Remote, Remote = Mapped(sent.Local) };
         if (Server is not null)
         {
-            Server.Receive(d, Now + Delay, arrived);
+            Server.Receive(d, Now + Delay, arrived, ecn: mark);
             return;
         }
 
@@ -1116,7 +1131,7 @@ internal sealed class QuicLink : IDisposable
             return;
         }
 
-        QuicEndpoint server = QuicEndpoint.Accept(ServerSide, d, Now + Delay, arrived);
+        QuicEndpoint server = QuicEndpoint.Accept(ServerSide, d, Now + Delay, arrived, ecn: mark);
         server.AutoConsume = ServerConsumes;
         Accepted.Add(server);
         if (server.StartAnswer != -1)

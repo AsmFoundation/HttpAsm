@@ -186,7 +186,8 @@ public sealed unsafe class QuicPmtuTests
     /// 1,404, 1,438 and 1,455 all acked - under a step left before the next probe, it ends at 1,455. Ending a step or more
     /// below MAX_PLPMTU keeps the PMTU_RAISE_TIMER (600 s) on, less than that none. A probe goes no sooner than its
     /// predecessor's acknowledgment or timer - at least an RTT apart (3-3.7#2, 8-2) - and no other datagram ever exceeds the
-    /// PLPMTU (3-3.1): only probes are lost to the path's size.
+    /// PLPMTU (3-3.1): only probes are lost to the path's size. (M4 step 5b) And their losses start no recovery period: each
+    /// side's congestion threshold is still infinite at the end (RFC 9000 14.4-2, RFC 8899 3-3.7#3, #4).
     /// </summary>
     /// <param name="pathMtu">The path's MTU.</param>
     /// <param name="sizes">The probes' sizes, in order.</param>
@@ -198,7 +199,7 @@ public sealed unsafe class QuicPmtuTests
     [InlineData(1460, new[] { 1472, 1336, 1404, 1438, 1455 }, 1455u, 1)]
     [InlineData(1200, new[] { 1472, 1336, 1268 }, 1200u, 3)]           // MAX_PROBES with 67 octets still untried
     [Requirement("RFC8899-5.1.1-2.2.1#1", "RFC8899-3-3.7#2", "RFC8899-8-2", "RFC8899-3-3.1", "RFC8899-5.3.2-1", "RFC8899-3-3.4#3",
-        "RFC9000-14.2-3")]
+        "RFC9000-14.2-3", "RFC9000-14.4-2", "RFC8899-3-3.7#3", "RFC8899-3-3.7#4")]
     public void SearchesBelowASmallerPathMtu(int pathMtu, int[] sizes, uint found, int lostEach)
     {
         Platform.RequireLinuxX64();
@@ -224,6 +225,10 @@ public sealed unsafe class QuicPmtuTests
                 }
 
                 Assert.Equal((int)found, e.MaxDatagram);
+                // (M4 step 5b) The probes the path's size lost started no recovery period (RFC 9000 14.4-2, RFC 8899
+                // 3-3.7#3, #4: their loss says "too large", not "congested"): the chatter's own packets are never lost, so a
+                // congestion event could only have come from them - the threshold is still infinite.
+                Assert.Equal((ulong.MaxValue, 0UL), (QuicCc.Threshold(e), QuicCc.RecoveryStart(e)));
                 List<(int Datagram, int Size)> probes = Probes(link, isClient);
                 Assert.Equal(sizes, probes.Select(p => p.Size));
                 for (int i = 1; i < probes.Count; i++)
@@ -554,6 +559,9 @@ public sealed unsafe class QuicPmtuTests
             long a = c.OpenStream(), b = c.OpenStream();
             Assert.Equal(0, c.Write((ulong)a, new byte[200_000], fin: true));
             Assert.Equal(0, c.Write((ulong)b, new byte[200_000], fin: true));
+            // (M4 step 5b) The congestion window and the pacer out of the way: 256 packets at one instant are far past both,
+            // which would hold the data - and the probe with it - long before the records fill; the ring is this test's subject.
+            QuicCc.Unhold(c, link.Now);
             int calls = 0;
             List<byte[]> sent;
             while ((sent = c.Send(link.Now)).Count > 0)

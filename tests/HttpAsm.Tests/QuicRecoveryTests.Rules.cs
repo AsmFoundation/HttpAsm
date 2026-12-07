@@ -425,9 +425,10 @@ public sealed unsafe partial class QuicRecoveryTests
 
     /// <summary>
     /// Data sent again in frames the Length field can say (quic_flow.asm's .resend: 16,383 octets a frame at most, the
-    /// 2-octet Length's reach, whatever the packet's room): on a link whose MTU DPLPMTUD found at 65,507 octets (config.mtu
-    /// 65,535 both sides, a network that carries any datagram), a stream's 40,000 octets go in frames of 16,383 octets at
-    /// most - one a packet: a stream's turn in a packet is one frame - and are lost. The PTO reclaims the two oldest
+    /// 2-octet Length's reach, whatever the packet's room): on a link of 65,507-octet datagrams (config.mtu 65,535 both
+    /// sides, a network that carries any datagram - M4 step 5b: the client's PLPMTU set there white-box, DPLPMTUD's probes
+    /// now staying within the congestion window), a stream's 40,000 octets go in frames of 16,383 octets at most - one a
+    /// packet: a stream's turn in a packet is one frame - and are lost. The PTO reclaims the two oldest
     /// packets, a recovery window of 32,766 octets, more than a frame can say: the probes carry it again in frames of
     /// 16,383, exactly that range.
     /// </summary>
@@ -443,9 +444,15 @@ public sealed unsafe partial class QuicRecoveryTests
         using (link)
         {
             QuicEndpoint c = link.Client;
+            int active = QuicPaths.ActiveSlot(c);
+            Assert.Equal(65507u, QuicPaths.Pmtu(c, active).Max);
+            QuicPaths.SetPlpmtu(c, active, 65507);
             Assert.Equal(65507, c.MaxDatagram);
             Assert.Equal(0, c.OpenStream());
             Assert.Equal(0, c.Write(0, new byte[40_000]));
+            // (5b: the window began at 12,000 octets for 1,200-octet datagrams and a PLPMTU that grew never raises it - RFC
+            // 8899 3-3.7#5 -, so three 65,507-octet datagrams go only past it: the frames' length is this test's subject)
+            QuicCc.Unhold(c, link.Now);
             List<(ulong Pn, ulong Offset, ulong End, bool Fin)> sent = Carried(link, Drain(link), 0);
             Assert.True(sent.Count == 3 && sent.All(f => f.End - f.Offset <= 16383), string.Join(";", sent));
             Assert.Equal([(0UL, 40_000UL)], Spans(sent));

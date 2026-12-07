@@ -46,6 +46,11 @@
 ; frames are taken (ha_quic_ku_read). Every failed open counts toward the integrity limit across the
 ; connection's keys (ha_quic_ku_forged: AEAD_LIMIT_REACHED past it). Every packet taken starts the
 ; idle timer again (RFC 9000 10.1-2).
+;
+; (5b) The datagram's ECN mark (the caller's ecn: the IP header's two bits) is kept for the call
+; (.rx_ecn); each packet taken counts it in its space - coalesced packets once each, duplicates and
+; packets that did not open never (RFC 9000 13.4.1) - in quic_ack.asm's ha_quic_received. A packet
+; held for its keys keeps its datagram's mark beside its octets and counts it when it is taken.
 ; =============================================================================
 default rel
 %include "httpasm_core.inc"
@@ -108,7 +113,8 @@ section .text
 ; int64_t httpasm_quic_receive(httpasm_quic_connection *c, uint8_t *datagram, size_t size,
 ;                              const httpasm_quic_path *path, uint32_t ecn, uint64_t now,
 ;                              httpasm_quic_event *events, size_t capacity)
-;   Takes one datagram (httpasm.h). Returns the events written, or -1 when closed.
+;   Takes one datagram (httpasm.h): (5b) ecn's low two bits its ECN mark. Returns the events written,
+;   or -1 when closed.
 ; -----------------------------------------------------------------------------
 global httpasm_quic_receive:function (httpasm_quic_receive.end - httpasm_quic_receive)
 align 16
@@ -119,6 +125,10 @@ httpasm_quic_receive:
     cmp     dword [rbx + ha_quic_conn.state], QC_CLOSED
     je      .done
     mov     [rbx + ha_quic_conn.now], r9
+    ; (5b) The datagram's ECN mark (the IP header's two bits): each of its packets taken counts it in
+    ; its space (quic_ack.asm's ha_quic_received; RFC 9000 13.4.1).
+    and     r8d, 3
+    mov     [rbx + ha_quic_conn.rx_ecn], r8b
     push    rsi
     push    rdx
     push    rcx
@@ -733,7 +743,12 @@ ha_quic_packet:
     add     rdi, HA_QUIC_HELD_SLOT
     jmp     .hold_slot                      ; (a free one exists: the count is below the slots)
 .hold_free:
-    mov     [rdi], rcx
+    ; Its octets, and (5b) its datagram's ECN mark in bits 32-33 beside them: the packet counts the mark
+    ; it came with when it is taken (RFC 9000 13.4.1), not the one of the datagram that brings its key.
+    movzx   eax, byte [rbx + ha_quic_conn.rx_ecn]
+    shl     rax, 32
+    or      rax, rcx
+    mov     [rdi], rax
     add     rdi, 8
     mov     rsi, r12
     rep     movsb
@@ -782,9 +797,10 @@ ha_quic_release:
 .slot:
     cmp     r13d, HA_QUIC_HELD
     jae     .passed
-    mov     r14, [r12]                      ; its packet's octets (0: free)
+    mov     r14, [r12]                      ; its packet's octets (0: free), (5b) its ECN mark above them
     test    r14, r14
     jz      .next
+    mov     r14d, r14d                      ; (the octets alone: the mark is read again at .take)
     lea     rdi, [r12 + 8]
     mov     rsi, r14
     mov     rax, [rbx + ha_quic_conn.config]
@@ -822,9 +838,18 @@ ha_quic_release:
     mov     rsi, [rsp + httpasm_quic_header_view.dcid]
     movzx   ecx, byte [rsp + httpasm_quic_header_view.dcid_length]
     call    ha_quic_id_ours                 ; (.rx_id its entry when one of ours in use)
+    ; (5b) The packet counts the ECN mark its own datagram came with (kept with it at .hold_free); the
+    ; current datagram's goes back after it.
+    movzx   ebp, byte [rbx + ha_quic_conn.rx_ecn]
+    mov     eax, [r12 + 4]
+    mov     [rbx + ha_quic_conn.rx_ecn], al
     lea     rdi, [r12 + 8]
     mov     rsi, rsp
     call    ha_quic_packet                  ; (with its key there it is never held again)
+    ; (Mutation testing: held packets are taken after the datagram's own (.walked), each setting its own
+    ; mark first, so nothing reads the mark put back here before the next datagram sets its own: kept for
+    ; a caller that takes held packets mid-datagram - an equivalent mutant drops it.)
+    mov     [rbx + ha_quic_conn.rx_ecn], bpl
     mov     qword [r12], 0
     dec     dword [rbx + ha_quic_conn.held_count]
     test    eax, eax

@@ -334,8 +334,11 @@ public sealed unsafe class QuicPathEdgeTests
         Assert.All(QuicPaths.SentBy(link, false, sentFrom), p => Assert.True(QuicPaths.Same(p.Path.Remote, QuicLink.ClientPath.Local)));
         Assert.Equal("moved"u8.ToArray(), s.Delivered((ulong)stream).Data);
 
+        QuicCc.SetWindow(c, 7_000);                                     // (5b: a window the new path's controller made)
         QuicPaths.Drive(link);
         Assert.Contains(QuicPaths.News(c, clientTold), v => v.Kind == QuicApi.EventMigrated && v.Flags == QuicApi.EfReverted);
+        // (M4 step 5b) The way back's controller started again: the failed path's window was the failed path's.
+        Assert.Equal(QuicCc.InitialWindow(1200), QuicCc.Window(c));
         long back = c.OpenStream();
         Assert.Equal(0, c.Write((ulong)back, "back"u8.ToArray(), fin: true));
         QuicPaths.Drive(link);
@@ -1568,6 +1571,7 @@ public sealed unsafe class QuicPathEdgeTests
         received += answer.Length;
         s.Receive(answer, link.Now, QuicPaths.Path(QuicPaths.ServerAddress, rebound));
         mark = link.Wire.Count;
+        QuicCc.Unhold(s, link.Now);                                     // (5b: the limit is the subject, not the window)
         foreach ((byte[] d, QuicPath p) in s.SendAll(link.Now))
         {
             QuicPaths.Lose(link, false, d, p);

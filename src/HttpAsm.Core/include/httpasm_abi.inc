@@ -1857,6 +1857,14 @@ HTTPASM_QUIC_CF_PREFERRED       equ 0x0004  ; (4c) a client's: once the handshak
                                             ; path's family and move there when it answers (RFC 9000
                                             ; 9.6); without it the client stays where it connected
 HTTPASM_QUIC_CF_KNOWN           equ 0x0007
+HTTPASM_QUIC_CC_DEFAULT         equ 0       ; (5b) config.cc: the default controller - NewReno until
+                                            ; step 5e measures which one it should be
+HTTPASM_QUIC_CC_NEWRENO         equ 1       ; (5b) RFC 9002 7's NewReno
+HTTPASM_QUIC_CC_LAST            equ 1       ; the largest config.cc that names a controller
+HTTPASM_QUIC_ECN_NOT_ECT        equ 0       ; (5b) the IP header's ECN field (RFC 3168 5), as
+HTTPASM_QUIC_ECN_ECT1           equ 1       ; httpasm_quic_receive's and _accept's ecn take it from
+HTTPASM_QUIC_ECN_ECT0           equ 2       ; the datagram and burst.ecn asks for it: Not-ECT,
+HTTPASM_QUIC_ECN_CE             equ 3       ; ECT(1), ECT(0), CE
 HTTPASM_QUIC_VERSIONS_MAX       equ 4       ; config.versions' entries
 HTTPASM_QUIC_DEFAULT_CID        equ 8       ; our connection IDs' octets when config.cid_length is 0
 HTTPASM_QUIC_CRYPTO_ROOM_MIN    equ 4096    ; out-of-order CRYPTO octets kept per level at least (7.5)
@@ -1944,7 +1952,8 @@ struc httpasm_quic_config
     .worker:            resw 1      ; in (4c): this configuration's worker, below 2^(32 - S)
     .steer_inverse:     resd 1      ; out (4c): M's inverse mod 2^32 (config_init): an ID's first
                                     ; four octets are M' x ((worker << S) | random)
-    .reserved2:         resd 1
+    .cc:                resd 1      ; in (5b): the congestion controller, HTTPASM_QUIC_CC_* (0: the
+                                    ; default - config_init writes the one it stands for)
 endstruc
 
 ; An event httpasm_quic_receive (and _expire) reports (40 octets).
@@ -2015,17 +2024,22 @@ struc httpasm_quic_burst
     .size:              resq 1
     .count:             resq 1
     .length:            resq 1
-    .ecn:               resd 1      ; the ECN codepoint to send with (0 Not-ECT until ECN: step 5)
+    .ecn:               resd 1      ; (5b) the ECN codepoint to set on its datagrams (HTTPASM_QUIC_ECN_*):
+                                    ; ECT(0) while the active path's ECN is tested or found capable,
+                                    ; else Not-ECT (RFC 9000 13.4.2) - never on another path's burst
+                                    ; or a DPLPMTUD probe's
     .flow_label:        resd 1      ; (4c) an IPv6 path's flow label (RFC 9000 9.7; 20 bits, never
                                     ; 0), keyed per connection over its peer's ID; 0 on IPv4
     .path:              resq 1      ; the path to send on (one of the connection's)
-    .release:           resq 1      ; the earliest time (us) to send it: the pacer's (step 5; now)
+    .release:           resq 1      ; the earliest time (us) to send it: the call's now - (5b) the
+                                    ; pacer holds back what may not go yet instead (httpasm_quic_deadline
+                                    ; names when it may), so every burst is due as it is written
 endstruc
 
 ; A connection's octets (httpasm_quic_connection, opaque to callers): quic/quic_conn.asm stops
 ; the build unless its layout (include/quic/conn.inc's ha_quic_conn) is exactly this size, and
 ; httpasm_struct_size(92) reports it, so httpasm.h's HTTPASM_QUIC_CONNECTION_SIZE is checked too.
-HTTPASM_QUIC_CONNECTION_SIZE    equ 8488
+HTTPASM_QUIC_CONNECTION_SIZE    equ 8736
 
 ; The handshake messages (RFC 9846 4): their types, the messages an extension may appear in (the
 ; columns of 4.3's table, as bits), and the extensions the library knows, by index into

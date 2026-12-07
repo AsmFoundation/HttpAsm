@@ -382,7 +382,8 @@ static int our_take(struct ours *o, uint8_t *datagram, size_t n, BIO *wbio)
                 send_ours(wbio, retry, (size_t)r);
             return 0;
         }
-        int answer = httpasm_quic_accept(o->c, o->config, o->memory, o->config->memory, datagram, n, &path, now);
+        int answer = httpasm_quic_accept(o->c, o->config, o->memory, o->config->memory, datagram, n, &path,
+                                         HTTPASM_QUIC_ECN_NOT_ECT, now);
         if (tracing)
             fprintf(stderr, "  ours: accept of %zu octets (first %02x) answered %d\n", n, datagram[0], answer);
         if (answer == -1)

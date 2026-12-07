@@ -123,6 +123,10 @@ QR_ALTERNATE        equ 0x0400      ; (5a) a packet of probing frames alone on a
                                     ; count - its PATH_CHALLENGE goes again on path validation's own timer
                                     ; (RFC 9000 8.2.1-3, 8.2.4), a PATH_RESPONSE never goes again (8.2.2-4),
                                     ; and a PTO probe on the active path could answer for neither
+QR_ECT0             equ 0x0800      ; (5b) its datagram went marked ECT(0) (burst.ecn): an acknowledgment
+                                    ; of it must raise the peer's ECT(0) and CE counts (RFC 9000
+                                    ; 13.4.2.1), and the loss of every marked packet of a path's test
+                                    ; fails its ECN (13.4.2)
 QR_ACKED            equ 0x8000      ; released: the peer acknowledged it, (5a) it was declared lost, or the
                                     ; ring dropped it (it leaves the ring when it reaches the head)
 
@@ -707,7 +711,9 @@ struc ha_quic_conn
                                     ; one loss sends exactly its range again, two far apart what lies
                                     ; between (spurious, bounded by the flight)
     .bytes_in_flight:   resq 1      ; octets of in-flight records not yet released (acknowledged, lost or
-                                    ; their space discarded): congestion control's (5b)
+                                    ; their space discarded): congestion control's (5b) - the active
+                                    ; path's, of records sent under the current .path_gen (a move that
+                                    ; starts the controller again zeroes it: RFC 9002 B.3, 9000 9.4-1)
     .loss_timer:        resq 1      ; the loss detection timer as RFC 9002 A.8's SetLossDetectionTimer
                                     ; last armed it - a loss by time or the PTO -, kept rather than
                                     ; recomputed at each deadline because the client's anti-deadlock PTO
@@ -719,7 +725,57 @@ struc ha_quic_conn
                                     ; ack-eliciting packets in flight - 6.2.4-2 -, one for a client's
                                     ; anti-deadlock PTO - 6.2.2.1)
     .pad5a:             resb 5
+    ; ---- (5b) congestion control (quic/quic_cc.asm; RFC 9002 7 and B), pacing (7.7), ECN (RFC 9000
+    ; 13.4): one controller and one ECN state for the active path - a move that starts the RTT estimate
+    ; again starts them again (RFC 9000 9.4-2#1, 13.4.2).
+    .cwnd:              resq 1      ; congestion_window, octets (B.2)
+    .ssthresh:          resq 1      ; the slow start threshold, octets (UINT64_MAX: infinite, B.3)
+    .recovery_start:    resq 1      ; congestion_recovery_start_time (B.2): a packet sent at or before it
+                                    ; is of the recovery period - it grows nothing and starts no other;
+                                    ; 0: none
+    .ca_acked:          resq 1      ; congestion avoidance's octets acknowledged since the window last
+                                    ; grew (B.5's integer alternative, RFC 3465 2.1: one datagram's size
+                                    ; added for each window acknowledged)
+    .first_sample:      resq 1      ; when the first RTT sample was taken (B.8's first_rtt_sample): no
+                                    ; persistent congestion from packets sent before it (7.6.2-4); 0
+                                    ; none - and none again when a move starts the estimate again
+    .pace_tokens:       resq 1      ; the pacer's bucket, octets (7.7: up to the initial window)
+    .pace_time:         resq 1      ; when the bucket was last filled
+    .pace_next:         resq 1      ; when the pacer lets what it holds back go (CC_PACED)
+    .ecn_recv:          resq 3 * 3  ; per space, the datagrams' marks of the packets we took: ECT(0),
+                                    ; ECT(1), CE (RFC 9000 13.4.1) - what our ACK_ECN frames report
+    .ecn_peer:          resq 3 * 3  ; per space, the peer's last counts that validated: ECT(0), ECT(1),
+                                    ; CE (13.4.2.1: each ACK frame's are judged against them)
+    .ect0_sent:         resq 3      ; per space, packets we sent marked ECT(0): no count may pass it
+    .ecn_marked:        resd 1      ; packets marked in the path's test: ten, and the tail of the burst
+                                    ; the tenth went in (its datagrams share one mark)
+    .ecn_lost:          resd 1      ; of those, declared lost: all of them lost fails the test
+    .ecn_state:         resb 1      ; EC_*
+    .cc_flags:          resb 1      ; CC_*
+    .cc_algorithm:      resb 1      ; the controller: config.cc as config_init normalized it
+    .rx_ecn:            resb 1      ; the datagram being taken: its ECN mark (HTTPASM_QUIC_ECN_*)
+    .tx_ecn:            resb 1      ; the burst being written: its mark (burst.ecn) - each packet of it
+                                    ; recorded QR_ECT0 and counted when it is ECT(0)
+    .pad5b:             resb 3
 endstruc
+
+; (5b) .cc_flags.
+CC_APP_LIMITED      equ 0x01        ; the last send call left a datagram's room in the window with nothing
+                                    ; due: acknowledgments grow nothing until it is used (RFC 9002 7.8)
+CC_ONE_MORE         equ 0x02        ; a recovery period just began: one datagram may pass the window (B.6's
+                                    ; MaybeSendOnePacket, 7.3.2-3)
+CC_PACED            equ 0x04        ; the pacer holds something back: httpasm_quic_deadline names .pace_next
+CC_FLIGHT           equ 0x08        ; the datagram being written put a packet in flight (quic_loss.asm's
+                                    ; ha_quic_loss_sent sets it, quic_send.asm clears it before each datagram):
+                                    ; the pacer's bucket pays the datagram's octets - not the change in the
+                                    ; bytes in flight, which a space its datagram discards can make negative
+
+; (5b) .ecn_state (RFC 9000 13.4.2, A.4).
+EC_TESTING          equ 0           ; the path's first packets go marked ECT(0)
+EC_UNKNOWN          equ 1           ; the test's packets went; unmarked until an ACK validates
+EC_CAPABLE          equ 2           ; validated: every packet marked
+EC_FAILED           equ 3           ; validation failed: nothing marked again on this path (13.4.2.2-1)
+EC_TEST_PACKETS     equ 10          ; the test's marked packets (13.4.2: "the first ten outgoing packets")
 HA_PATH_NEWS        equ 0x80000000  ; .path_news: MIGRATED waits to be told
 
 ; (4d) .ku_flags:

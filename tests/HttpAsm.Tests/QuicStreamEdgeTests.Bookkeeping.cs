@@ -542,6 +542,7 @@ public sealed unsafe partial class QuicStreamEdgeTests
         using QuicLink link = Connected(server, client);
         Assert.Equal(0, link.Client.OpenStream());
         Assert.Equal(0, link.Client.Write(0, new byte[12_000], fin: true));
+        QuicCc.Unhold(link.Client, link.Now);                           // (5b: eleven packets at once, past the window)
         List<(ulong Pn, ulong Offset, ulong End, bool Fin)> sent = Carried(link, link.Client.Send(link.Now), 0);
         Assert.True(sent.Count >= 10, string.Join(";", sent));
         foreach (int i in new[] { 2, 4, 6, 8 })
@@ -575,6 +576,7 @@ public sealed unsafe partial class QuicStreamEdgeTests
         Assert.Equal(0, link.Client.OpenStream());
         Assert.Equal(0, link.Client.Write(0, new byte[12_001]));
         var track = new QuicWire.Track();
+        QuicCc.Unhold(link.Client, link.Now);                           // (5b: eleven packets at once, past the window)
         List<QuicWire.Packet> packets = [.. Drain(link, link.Now, track), .. Drain(link, link.Now, track)];
         List<QuicWire.Packet> data = [.. packets.Where(p => p.Frames.Any(f => f.Type is >= 0x08 and <= 0x0f))];
         Assert.True(data.Count >= 10, $"{data.Count} packets of data");

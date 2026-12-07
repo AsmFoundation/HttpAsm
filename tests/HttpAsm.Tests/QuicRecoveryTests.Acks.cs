@@ -82,9 +82,9 @@ public sealed unsafe partial class QuicRecoveryTests
             link.Now = at + mad;
             c.Expire(link.Now);
             QuicWire.Packet only = Assert.Single(Opened(link, Drain(link)));
-            QuicModel.Frame ack = Assert.Single(only.Frames, f => f.Type == 0x02);
+            QuicModel.Frame ack = Assert.Single(only.Frames, f => f.Type is 0x02 or 0x03);
             Assert.Equal((pn, mad >> (int)exponent), (ack.V1, ack.V2));
-            Assert.All(only.Frames, f => Assert.True(f.Type is 0x00 or 0x02, f.ToString()));
+            Assert.All(only.Frames, f => Assert.True(f.Type is 0x00 or 0x02 or 0x03, f.ToString()));
             for (int i = 0; i < 4; i++)
             {
                 link.Now += 4 * mad;
@@ -118,10 +118,10 @@ public sealed unsafe partial class QuicRecoveryTests
             }
 
             QuicWire.Packet only = Assert.Single(Opened(link, Drain(link)));
-            QuicModel.Frame ack = Assert.Single(only.Frames, f => f.Type == 0x02);
+            QuicModel.Frame ack = Assert.Single(only.Frames, f => f.Type is 0x02 or 0x03);
             Assert.Equal((pn + 2, 0UL), (ack.V1, ack.V3));
             Assert.True(AcknowledgedBy(ack).IsSupersetOf([pn, pn + 1, pn + 2]));
-            Assert.All(only.Frames, f => Assert.True(f.Type is 0x00 or 0x02, f.ToString()));
+            Assert.All(only.Frames, f => Assert.True(f.Type is 0x00 or 0x02 or 0x03, f.ToString()));
         }
     }
 
@@ -154,7 +154,7 @@ public sealed unsafe partial class QuicRecoveryTests
             Assert.Equal(0, c.Write(0, new byte[10]));
             List<QuicWire.Packet> sent = Opened(link, Drain(link));
             QuicWire.Packet data = Assert.Single(sent, p => p.Frames.Any(f => f.Type is >= 0x08 and <= 0x0f));
-            QuicModel.Frame ack = Assert.Single(data.Frames, f => f.Type == 0x02);
+            QuicModel.Frame ack = Assert.Single(data.Frames, f => f.Type is 0x02 or 0x03);
             Assert.Equal(pn + 4, ack.V1);
             Assert.True(AcknowledgedBy(ack).IsSupersetOf([pn, pn + 4]));
         }
@@ -180,11 +180,11 @@ public sealed unsafe partial class QuicRecoveryTests
             ulong mad = client.Config->Params.MaxAckDelay * 1000;
             ulong pn = QuicPaths.LargestReceived(c) + 1;
             ForgeAt(link, pn + 1, [0x01]);
-            QuicModel.Frame ack = Opened(link, Drain(link)).SelectMany(p => p.Frames).Single(f => f.Type == 0x02);
+            QuicModel.Frame ack = Opened(link, Drain(link)).SelectMany(p => p.Frames).Single(f => f.Type is 0x02 or 0x03);
             Assert.Equal(pn + 1, ack.V1);
             Assert.DoesNotContain(pn, AcknowledgedBy(ack));
             ForgeAt(link, pn, [0x01]);
-            ack = Opened(link, Drain(link)).SelectMany(p => p.Frames).Single(f => f.Type == 0x02);
+            ack = Opened(link, Drain(link)).SelectMany(p => p.Frames).Single(f => f.Type is 0x02 or 0x03);
             Assert.Equal(pn + 1, ack.V1);
             Assert.True(AcknowledgedBy(ack).IsSupersetOf([pn, pn + 1]));
             ForgeAt(link, pn + 2, [0x01]);
@@ -218,7 +218,7 @@ public sealed unsafe partial class QuicRecoveryTests
             Assert.Equal(0, c.Write(0, new byte[10]));
             QuicWire.Packet data = Assert.Single(Opened(link, Drain(link)));
             Assert.Contains(data.Frames, f => f.Type is >= 0x08 and <= 0x0f);
-            Assert.Equal(pn, Assert.Single(data.Frames, f => f.Type == 0x02).V1);
+            Assert.Equal(pn, Assert.Single(data.Frames, f => f.Type is 0x02 or 0x03).V1);
             link.Now = at + mad;
             c.Expire(link.Now);
             Assert.Empty(Drain(link));
@@ -256,7 +256,7 @@ public sealed unsafe partial class QuicRecoveryTests
             Forge(link, [0x01]);
             Forge(link, [0x01]);
             QuicWire.Packet alone = Assert.Single(Opened(link, Drain(link)));
-            Assert.All(alone.Frames, f => Assert.True(f.Type is 0x00 or 0x02, f.ToString()));
+            Assert.All(alone.Frames, f => Assert.True(f.Type is 0x00 or 0x02 or 0x03, f.ToString()));
             link.Now += 50_000;
             Forge(link, Ack(alone.Pn));
             Assert.Equal(30_000UL, QuicLoss.LatestRtt(c));

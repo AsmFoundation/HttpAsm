@@ -388,6 +388,21 @@ internal static unsafe class QuicPaths
         return (s[PathMtuStateAt], *(uint*)(s + PathMtuAt), *(uint*)(s + PathMtuMaxAt), *(ulong*)(s + PathProbeAtAt));
     }
 
+    /// <summary>Sets a slot's PLPMTU and ends its search (white-box: SEARCH_COMPLETE, no raise timer): what a test whose
+    /// subject needs datagrams of a size DPLPMTUD cannot reach in it starts from - (5b) the search's probes stay within the
+    /// congestion window, so an idle connection's 12,000-octet window keeps a jumbo link's search far below its MTU. The
+    /// caller checks the slot is the active one and the size within MAX_PLPMTU.</summary>
+    /// <param name="e">The connection.</param>
+    /// <param name="slot">The slot.</param>
+    /// <param name="mtu">The PLPMTU.</param>
+    public static void SetPlpmtu(QuicEndpoint e, int slot, uint mtu)
+    {
+        byte* s = e.Connection + PathsAt + slot * PathSize;
+        *(uint*)(s + PathMtuAt) = mtu;
+        s[PathMtuStateAt] = 2;
+        *(ulong*)(s + PathProbeAtAt) = ulong.MaxValue;
+    }
+
     /// <summary>The Application space's next packet number: one past the largest 1-RTT (or 0-RTT) number sent.</summary>
     /// <param name="e">The connection.</param>
     /// <returns>The number.</returns>

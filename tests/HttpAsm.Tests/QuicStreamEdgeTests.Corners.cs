@@ -449,7 +449,9 @@ public sealed unsafe partial class QuicStreamEdgeTests
         small.InitialMaxData = 1 << 22;
         using var server = new QuicSide(world, true, parameters: wide);
         using var client = new QuicSide(world, false, parameters: small, configure: c => c->Streams = 300);
-        using QuicLink link = Connected(server, client);
+        // (M4 step 5b) A link that carries no ECN marks: the client's ACK frames stay plain - an ACK_ECN frame's counts would
+        // move every packet's end three octets, and the seeds' plans put the ends at every place of every frame for plain ones.
+        using QuicLink link = Connected(server, client, ecn: false);
         var random = new Random(seed);
         ulong[] codes = [5, 300, 70_000, 1UL << 40];
         List<(ulong Id, int Kind, ulong Code, int Size)> plan = [];
@@ -570,6 +572,7 @@ public sealed unsafe partial class QuicStreamEdgeTests
             byte[] two = Pattern(30, n + 1);
             Assert.Equal(0, link.Client.Write((ulong)first, one, fin: true));
             Assert.Equal(0, link.Client.Write((ulong)second, two, fin: true));
+            QuicCc.Unhold(link.Client, link.Now);                       // (5b: 81 rounds at one instant, the pacer's bucket)
             List<QuicWire.Packet> packets = Drain(link, link.Now, track);
             foreach ((long id, byte[] data) in new[] { (first, one), (second, two) })
             {

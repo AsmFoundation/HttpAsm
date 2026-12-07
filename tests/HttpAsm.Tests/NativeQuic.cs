@@ -380,8 +380,8 @@ internal static unsafe partial class Native
     internal static partial int QuicConnect(byte* connection, QuicConfig* config, byte* memory, nuint length, QuicPath* path,
         TlsClientOptions* tls, ulong now);
 
-    /// <summary>int httpasm_quic_accept(c, config, memory, length, datagram, size, path, now): a server connection from a
-    /// client's first datagram, which it then takes.</summary>
+    /// <summary>int httpasm_quic_accept(c, config, memory, length, datagram, size, path, ecn, now): a server connection
+    /// from a client's first datagram, which it then takes.</summary>
     /// <param name="connection">The connection's octets (16-aligned).</param>
     /// <param name="config">An initialized server configuration, kept by pointer while the connection lives.</param>
     /// <param name="memory">The connection's memory, kept likewise.</param>
@@ -389,12 +389,13 @@ internal static unsafe partial class Native
     /// <param name="datagram">The datagram (its packets opened in place).</param>
     /// <param name="size">Its octets.</param>
     /// <param name="path">The path it came on (copied).</param>
+    /// <param name="ecn">(5b) The datagram's ECN mark (HTTPASM_QUIC_ECN_*): its packets count it as a receive's do.</param>
     /// <param name="now">Now, microseconds.</param>
     /// <returns>0 (under way), -1 (no connection: drop it, or answer with Version Negotiation or a Retry), -2 (started
     /// and already closing).</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_quic_accept")]
     internal static partial int QuicAccept(byte* connection, QuicConfig* config, byte* memory, nuint length, byte* datagram,
-        nuint size, QuicPath* path, ulong now);
+        nuint size, QuicPath* path, uint ecn, ulong now);
 
     /// <summary>int64_t httpasm_quic_receive(c, datagram, size, path, ecn, now, events, capacity).</summary>
     /// <param name="connection">The connection.</param>
@@ -697,8 +698,9 @@ internal unsafe struct QuicConfig
     /// <summary>Out (4c): M's inverse mod 2^32.</summary>
     public uint SteerInverse;
 
-    /// <summary>Unused.</summary>
-    public uint Reserved2;
+    /// <summary>(5b) The congestion controller, HTTPASM_QUIC_CC_* (0: the default; config_init writes the one it stands
+    /// for).</summary>
+    public uint Cc;
 }
 
 /// <summary>httpasm_quic_event (httpasm.h, M4 step 4a-2), 40 octets.</summary>
@@ -738,7 +740,8 @@ internal unsafe struct QuicBurst
     /// <summary>The octets in all.</summary>
     public ulong Length;
 
-    /// <summary>The ECN codepoint (0 until step 5).</summary>
+    /// <summary>(5b) The ECN codepoint to set on its datagrams (HTTPASM_QUIC_ECN_*): ECT(0) while the active path's ECN
+    /// is tested or found capable, else Not-ECT.</summary>
     public uint Ecn;
 
     /// <summary>(4c) An IPv6 path's flow label (0 on IPv4).</summary>
@@ -747,7 +750,8 @@ internal unsafe struct QuicBurst
     /// <summary>The path to send on (one of the connection's).</summary>
     public QuicPath* Path;
 
-    /// <summary>The earliest time to send, microseconds.</summary>
+    /// <summary>The earliest time to send, microseconds: the call's now (5b: the pacer holds back what may not go
+    /// yet instead).</summary>
     public ulong Release;
 }
 

@@ -71,6 +71,7 @@ default rel
 %include "httpasm_core.inc"
 %include "quic/conn.inc"
 
+extern ha_quic_cc_start
 extern httpasm_quic_reset_token
 extern ha_quic_random
 extern ha_quic_event_data
@@ -671,8 +672,8 @@ ha_quic_path_switch:
     je      .out
     QSLOT   r12, r14
     QSLOT   r13, r15
-    ; ---- The RTT estimate (and, from step 5, the congestion state) starts again (9.4-2#1) - unless
-    ; the peer moved its port alone (9.4-2#2: a NAT rebinding's usual mark).
+    ; ---- The RTT estimate and (5b) the congestion controller start again (9.4-2#1) - unless the peer
+    ; moved its port alone (9.4-2#2: a NAT rebinding's usual mark).
     test    ebp, HTTPASM_QUIC_EF_PEER
     jz      .reset
     lea     rsi, [r12 + ha_quic_pth.addr + httpasm_quic_path.local]
@@ -700,6 +701,12 @@ ha_quic_path_switch:
     mov     [rbx + ha_quic_conn.smoothed_rtt], rax
     mov     [rbx + ha_quic_conn.rttvar], rax
     mov     [rbx + ha_quic_conn.min_rtt], rax
+    ; (5b) The controller's initial values for the new path, its window sized by that path's PLPMTU
+    ; (RFC 9002 B.3), and its ECN tested again (RFC 9000 13.4.2: "on active connection migration to a
+    ; new path"); the old path's packets still in flight leave as they are acknowledged or lost, their
+    ; generation the old one (9.4-1: they grow nothing and start no recovery here).
+    mov     rdi, r12
+    call    ha_quic_cc_start                ; (rax, rcx, rdx alone)
 .estimated:
     ; Validated in full - its address and 1,200 octets (ha_quic_path_validated): a path whose second,
     ; expanded validation is still under way is no way back yet, nor a path to move to without one.
@@ -1178,7 +1185,8 @@ ha_quic_path_failed:
 
 ; -----------------------------------------------------------------------------
 ; ha_quic_path_switch_back - a failed migration's return to the way back (slot esi, validated): the
-; RTT estimate starts again (the failed path's samples were its own), the failed active path's ID
+; RTT estimate and (5b) the congestion controller start again (the failed path's samples and window
+; were its own), the failed active path's ID
 ; retired unless shared (its slot stays until its PATH_VALIDATED is told), the way back active,
 ; MIGRATED told with edx's flags, DPLPMTUD restarting there.
 ;   In: rbx the connection, esi the slot, edx the flags. Out: eax 0. Clobbers the caller-saved
@@ -1207,6 +1215,10 @@ ha_quic_path_switch_back:
     mov     byte [r12 + ha_quic_pth.peer_id], 0     ; (released first: the way back may share it)
     call    ha_quic_peer_release
     mov     [rbx + ha_quic_conn.active], r13b
+    ; (5b) The controller starts again too, for the way back (its window sized by that path's PLPMTU),
+    ; its ECN tested again: the failed path's state was the failed path's.
+    QPATH   rdi
+    call    ha_quic_cc_start
     call    ha_quic_path_dcid
     or      r14d, HA_PATH_NEWS
     mov     [rbx + ha_quic_conn.path_news], r14d

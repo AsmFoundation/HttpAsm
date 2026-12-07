@@ -2616,7 +2616,7 @@ static void run_quic_server(void)
     out_n = 0;
     memcpy(quic_datagram, quic_from_client[0], quic_from_client_n[0]);
     if (httpasm_quic_accept(&quic_connection, &quic_server_config, quic_memory, quic_server_config.memory, quic_datagram,
-                            quic_from_client_n[0], &quic_path, 2000) != 0) {
+                            quic_from_client_n[0], &quic_path, HTTPASM_QUIC_ECN_NOT_ECT, 2000) != 0) {
         result = -2;
         return;
     }
@@ -2701,7 +2701,7 @@ static void run_quic_server_streams(void)
     out_n = 0;
     memcpy(quic_datagram, quic_from_client[0], quic_from_client_n[0]);
     if (httpasm_quic_accept(&quic_connection, &quic_server_config, quic_memory, quic_server_config.memory, quic_datagram,
-                            quic_from_client_n[0], &quic_path, 2000) != 0) {
+                            quic_from_client_n[0], &quic_path, HTTPASM_QUIC_ECN_NOT_ECT, 2000) != 0) {
         result = -2;
         return;
     }
@@ -2728,7 +2728,7 @@ static void run_quic_server_moved(void)
     out_n = 0;
     memcpy(quic_datagram, quic_from_client[0], quic_from_client_n[0]);
     if (httpasm_quic_accept(&quic_connection, &quic_server_config, quic_memory, quic_server_config.memory, quic_datagram,
-                            quic_from_client_n[0], &quic_path, 2000) != 0) {
+                            quic_from_client_n[0], &quic_path, HTTPASM_QUIC_ECN_NOT_ECT, 2000) != 0) {
         result = -2;
         return;
     }
@@ -2757,7 +2757,7 @@ static void run_quic_server_updated(void)
     out_n = 0;
     memcpy(quic_datagram, quic_from_client[0], quic_from_client_n[0]);
     if (httpasm_quic_accept(&quic_connection, &quic_server_config, quic_memory, quic_server_config.memory, quic_datagram,
-                            quic_from_client_n[0], &quic_path, 2000) != 0) {
+                            quic_from_client_n[0], &quic_path, HTTPASM_QUIC_ECN_NOT_ECT, 2000) != 0) {
         result = -2;
         return;
     }
@@ -2895,7 +2895,7 @@ static int prepare_quic(void)
     memcpy(quic_datagram, quic_from_client[0], quic_from_client_n[0]);
     if (quic_from_client_count == 0
         || httpasm_quic_accept(&quic_connection, &quic_server_config, quic_memory, quic_server_config.memory, quic_datagram,
-                               quic_from_client_n[0], &quic_path, 2000) != 0) {
+                               quic_from_client_n[0], &quic_path, HTTPASM_QUIC_ECN_NOT_ECT, 2000) != 0) {
         fprintf(stderr, "stack: the QUIC server refused the client's first datagram\n");
         return 1;
     }
@@ -2966,7 +2966,7 @@ static int prepare_quic(void)
     tls_counter = 1000;
     memcpy(quic_datagram, quic_from_client[0], quic_from_client_n[0]);
     if (httpasm_quic_accept(&quic_connection, &quic_server_config, quic_memory, quic_server_config.memory, quic_datagram,
-                            quic_from_client_n[0], &quic_path, 2000) != 0) {
+                            quic_from_client_n[0], &quic_path, HTTPASM_QUIC_ECN_NOT_ECT, 2000) != 0) {
         fprintf(stderr, "stack: the QUIC server refused the client's first datagram (4d's recording)\n");
         return 1;
     }
@@ -3029,7 +3029,7 @@ static int prepare_quic(void)
     memcpy(quic_datagram, quic_from_client[0], quic_from_client_n[0]);
     if (quic_lossy_count < 5
         || httpasm_quic_accept(&quic_connection, &quic_server_config, quic_memory, quic_server_config.memory, quic_datagram,
-                               quic_from_client_n[0], &quic_path, 2000) != 0) {
+                               quic_from_client_n[0], &quic_path, HTTPASM_QUIC_ECN_NOT_ECT, 2000) != 0) {
         fprintf(stderr, "stack: the QUIC client's write took %zu datagrams (5 at least: the lost one, three past it and "
                 "the last), or the server refused its first (5a's recording)\n", quic_lossy_count);
         return 1;

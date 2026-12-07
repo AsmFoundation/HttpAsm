@@ -384,7 +384,7 @@ public sealed unsafe partial class QuicRecoveryTests
             Assert.Empty(Drain(link));
             link.Now = Math.Max(lossTime, link.Now + mad);
             c.Expire(link.Now);
-            Assert.Contains(Opened(link, Drain(link)), p => p.Frames.Any(f => f.Type == 0x02));
+            Assert.Contains(Opened(link, Drain(link)), p => p.Frames.Any(f => f.Type is 0x02 or 0x03));
             QuicLoss.AssertCounts(c);
         }
     }

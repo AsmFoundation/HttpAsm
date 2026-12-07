@@ -332,7 +332,7 @@ public sealed unsafe partial class QuicRecoveryTests
             link.Now += link.Delay + (mad * 1000);              // (it came a delay on: its ACK is due max_ack_delay after)
             c.Expire(link.Now);
             List<QuicWire.Packet> answer = Opened(link, Drain(link));
-            Assert.Contains(answer, p => p.Frames.Any(f => f.Type == 0x02));
+            Assert.Contains(answer, p => p.Frames.Any(f => f.Type is 0x02 or 0x03));
             Assert.All(answer, p => Assert.DoesNotContain(p.Frames, f => f.Type is not (0x00 or 0x02 or 0x03)));
             Assert.Equal(0UL, QuicLoss.Timer(c));
             QuicLoss.AssertCounts(c);

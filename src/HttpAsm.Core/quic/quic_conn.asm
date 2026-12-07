@@ -42,6 +42,7 @@ extern ha_quic_initial_keys
 extern ha_quic_pump
 extern ha_quic_discard
 extern ha_quic_loss_expire
+extern ha_quic_cc_start
 extern ha_quic_datagram
 extern ha_quic_streams_setup
 extern ha_quic_peer_limits
@@ -368,7 +369,8 @@ ha_quic_layout:
 ;   from params take their defaults' values (max_udp_payload_size 65527, ack_delay_exponent 3,
 ;   max_ack_delay 25, active_connection_id_limit 2), their present bits left clear; (4c) ids 0
 ;   becomes 4, mtu 0 1,500, steer_inverse M's inverse (0 without steering), and a preferred
-;   address's ID length cid_length (each connection makes its own ID). Returns 0 or -1.
+;   address's ID length cid_length (each connection makes its own ID); (5b) cc 0 the controller the
+;   default stands for. Returns 0 or -1.
 ; -----------------------------------------------------------------------------
 global httpasm_quic_config_init:function (httpasm_quic_config_init.end - httpasm_quic_config_init)
 align 16
@@ -380,6 +382,15 @@ httpasm_quic_config_init:
     mov     eax, [r12 + httpasm_quic_config.flags]
     test    eax, ~HTTPASM_QUIC_CF_KNOWN
     jnz     .refused
+    ; (5b) The congestion controller: one the library has (0, the default, becomes the one it stands for -
+    ; NewReno until step 5e measures which it should be).
+    mov     ecx, [r12 + httpasm_quic_config.cc]
+    cmp     ecx, HTTPASM_QUIC_CC_LAST
+    ja      .refused
+    test    ecx, ecx
+    jnz     .controller
+    mov     dword [r12 + httpasm_quic_config.cc], HTTPASM_QUIC_CC_NEWRENO
+.controller:
     ; The role's TLS configuration, with HTTPASM_TLS_QUIC, and not the other's.
     test    eax, HTTPASM_QUIC_CF_SERVER
     jz      .client
@@ -643,7 +654,7 @@ httpasm_quic_config_init:
 ; ha_quic_setup - a connection's common start: its octets zeroed, the configuration, the memory
 ; carved (the parts that must start at zero zeroed: the caller's memory need not be), the time and
 ; (4c) the path - slot 0 - kept, every space's numbers at "none", the greased QUIC Bit's state and
-; the flow labels' key drawn.
+; the flow labels' key drawn, (5b) the congestion controller started.
 ;   In: rbx the connection, rdi the configuration, rsi the memory, rdx its octets, rcx the path,
 ;   r8 now. Out: eax 0, or -1 when the memory is too small or the random source fails (the
 ;   connection's octets zeroed, or carved and unused). Clobbers the caller-saved registers.
@@ -720,6 +731,12 @@ ha_quic_setup:
     ; (4c) The path it starts on, slot 0 and active (nothing drawn: the IDs come next).
     mov     rsi, r15
     call    ha_quic_paths_setup
+    ; (5b) The congestion controller config_init named, at its initial values for that path (RFC 9002
+    ; B.3) - the path's PLPMTU, 1,200 octets until DPLPMTUD raises it, sizes the initial window.
+    mov     eax, [r12 + httpasm_quic_config.cc]
+    mov     [rbx + ha_quic_conn.cc_algorithm], al
+    QPATH   rdi
+    call    ha_quic_cc_start
     ; (4d) The idle timer from the start: our max_idle_timeout alone until the peer's parameters
     ; come (RFC 9000 10.1) - a handshake that stalls ends the same way.
     mov     rax, [r12 + httpasm_quic_config.params + httpasm_quic_params.max_idle_timeout]
@@ -1050,7 +1067,7 @@ ha_quic_session_split:
 ; -----------------------------------------------------------------------------
 ; int httpasm_quic_accept(httpasm_quic_connection *c, const httpasm_quic_config *config,
 ;                         uint8_t *memory, size_t length, const uint8_t *datagram, size_t size,
-;                         const httpasm_quic_path *path, uint64_t now)
+;                         const httpasm_quic_path *path, uint32_t ecn, uint64_t now)
 ;   A server connection from a client's first datagram (httpasm.h). The first packet must be an
 ;   Initial in a version the configuration accepts, in a datagram of 1,200 octets or more
 ;   (RFC9000-14.1-4#1: smaller ones are discarded), its Destination Connection ID of 8 octets or
@@ -1111,10 +1128,16 @@ httpasm_quic_accept:
     mov     rsi, r13
     mov     rdx, r14
     mov     rcx, [rsp + QA_FRAME + 6 * 8 + 8]     ; the path (seventh)
-    mov     r8, [rsp + QA_FRAME + 6 * 8 + 16]     ; now (eighth)
+    mov     r8, [rsp + QA_FRAME + 6 * 8 + 24]     ; now (ninth)
     call    ha_quic_setup
     test    eax, eax
     jnz     .refused_early
+    ; (5b) The datagram's ECN mark (the eighth): its packets count it as httpasm_quic_receive's do - the
+    ; client's first Initial went marked ECT(0) when its path test began, and the counts our first ACK
+    ; reports must hold it, or the client's validation fails (RFC 9000 13.4.2.1).
+    mov     eax, [rsp + QA_FRAME + 6 * 8 + 16]
+    and     eax, 3
+    mov     [rbx + ha_quic_conn.rx_ecn], al
     or      dword [rbx + ha_quic_conn.flags], QF_SERVER
     mov     eax, [rsp + httpasm_quic_header_view.version]
     mov     [rbx + ha_quic_conn.version], eax
@@ -2347,8 +2370,9 @@ httpasm_quic_set_token:
 ;   is none: the next send takes it), (4c) a path's timer -
 ;   a PATH_CHALLENGE to send again, a validation's end, a DPLPMTUD probe's PROBE_TIMER or the
 ;   PMTU_RAISE_TIMER -, (4d) the idle timeout's end and the previous read generation's (the key
-;   update's), (5a) the loss detection timer (a loss by time or the PTO: quic_loss.asm), the closing
-;   or draining state's end; 0 (4b) while events wait to be told; UINT64_MAX for none (or closed).
+;   update's), (5a) the loss detection timer (a loss by time or the PTO: quic_loss.asm), (5b) the
+;   pacer's time while it holds something back, the closing or draining state's end; 0 (4b) while
+;   events wait to be told; UINT64_MAX for none (or closed).
 ; -----------------------------------------------------------------------------
 global httpasm_quic_deadline:function (httpasm_quic_deadline.end - httpasm_quic_deadline)
 align 16
@@ -2388,6 +2412,14 @@ httpasm_quic_deadline:
     cmp     rcx, rax
     cmovb   rax, rcx
 .lossless:
+    ; (5b) The pacer's time, while it holds something back (quic_cc.asm): no timer of expire's - the
+    ; send after it sends what the bucket then allows.
+    test    byte [rdi + ha_quic_conn.cc_flags], CC_PACED
+    jz      .unpaced
+    mov     rcx, [rdi + ha_quic_conn.pace_next]
+    cmp     rcx, rax
+    cmovb   rax, rcx
+.unpaced:
     mov     rcx, [rdi + ha_quic_conn.spaces + QS_APPLICATION * ha_quic_space_size + ha_quic_space.ack_deadline]
     test    rcx, rcx
     jz      .done

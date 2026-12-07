@@ -635,6 +635,7 @@ public sealed unsafe class QuicStreamTests
         byte[] data = Pattern(30_000, 30);
         Assert.Equal(0, link.Client.OpenStream());
         Assert.Equal(0, link.Client.Write(0, data, fin: true));
+        QuicCc.Unhold(link.Client, link.Now);                           // (5b: 30,000 octets at once, past the window)
         List<byte[]> datagrams = link.Client.Send(link.Now);
         Assert.True(datagrams.Count >= 5, $"{datagrams.Count} datagrams");
         int[] order = [0, 2, 3, 1, .. Enumerable.Range(4, datagrams.Count - 4)];
