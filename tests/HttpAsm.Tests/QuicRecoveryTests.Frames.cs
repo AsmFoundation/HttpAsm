@@ -295,4 +295,60 @@ public sealed unsafe partial class QuicRecoveryTests
             Assert.Equal([(sent[0].Offset, sent[0].End)], Spans(next.Take(firstNew)));
         }
     }
+    /// <summary>
+    /// An acknowledged range that the acknowledged prefix passes whole is dropped (4b's acknowledged ranges, quic_flow.asm's
+    /// ha_quic_stream_acked; M4 step 5e: with CUBIC the default, no lossy test's timing led there any more): three packets
+    /// of a stream, 100 octets each, unanswered until the probe timeout, whose probe carries the oldest packets' octets
+    /// again from the stream's start (RFC 9002 6.2-3: reclaimed, nothing declared lost); then the second packet's own
+    /// acknowledgment keeps its range above the prefix, and the probe's moves the prefix past that range at once - dropped
+    /// whole. That acknowledgment also takes the first and the third for lost (sent a probe timeout before): the third's
+    /// octets go again, and with every packet acknowledged the stream's octets all are - its ACKED event names 300.
+    /// </summary>
+    [Fact]
+    public void DropsAnAcknowledgedRangeThePrefixPassesWhole()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        (QuicLink link, QuicSide server, QuicSide client) = Connected(world);
+        using (server)
+        using (client)
+        using (link)
+        {
+            QuicEndpoint c = link.Client;
+            Assert.Equal(0, c.OpenStream());
+
+            // 100 octets written and sent: one packet, its frame
+            (ulong Pn, ulong Offset, ulong End, bool Fin) Hundred()
+            {
+                Assert.Equal(0, c.Write(0, new byte[100]));
+                return Assert.Single(Carried(link, Drain(link), 0));
+            }
+
+            var first = Hundred();
+            var second = Hundred();
+            var third = Hundred();
+            Assert.Equal((0UL, 100UL, 200UL, 300UL), (first.Offset, second.Offset, third.Offset, third.End));
+            for (int i = 0; i < 8 && QuicLoss.PtoCount(c) == 0; i++)
+            {
+                link.Now = Math.Max(link.Now, c.Deadline());
+                c.Expire(link.Now);
+            }
+
+            List<(ulong Pn, ulong Offset, ulong End, bool Fin)> probes = Carried(link, Drain(link), 0);
+            var probe = probes.First(f => f.Offset == 0);
+            Assert.True(probe.End >= 200, string.Join(";", probes));   // (past the second packet's range)
+            link.Now += 1_000;
+            Forge(link, Ack(second.Pn));
+            Assert.DoesNotContain(c.Events, e => e.Kind == QuicApi.EventAcked && e.A == 0);    // (kept above the prefix)
+            Forge(link, Ack(second.Pn, probe.Pn));
+            Assert.Equal(probe.End, c.Events.Where(e => e.Kind == QuicApi.EventAcked && e.A == 0).Max(e => e.B));
+            // the first and the third, sent a probe timeout before, were lost by the time threshold with that
+            // acknowledgment: the third's octets go again, and every packet in flight is acknowledged
+            Assert.NotEmpty(Carried(link, Drain(link), 0));
+            link.Now += 1_000;
+            Forge(link, Ack([second.Pn, probe.Pn, .. QuicLoss.Records(c, QuicLoss.Application).Select(r => r.Pn)]));
+            Assert.Equal(300UL, c.Events.Where(e => e.Kind == QuicApi.EventAcked && e.A == 0).Max(e => e.B));
+            QuicLoss.AssertCounts(c);
+        }
+    }
 }

@@ -61,8 +61,12 @@
 ; of 1 second (8899 5.1.1's MUST) and three PTOs - runs out; three failures in a row (MAX_PROBES) or a
 ; range under 20 octets end the search (SEARCH_COMPLETE), until the PMTU_RAISE_TIMER (600 s) starts
 ; another. An idle connection probes nothing (4.3-6#1). The probe's interval is an acknowledgment or a
-; PROBE_TIMER at least, so never under one RTT (8899 3-3.7#2, 8-2). Black holes and the ERROR state
-; need loss detection: step 5.
+; PROBE_TIMER at least, so never under one RTT (8899 3-3.7#2, 8-2). (5e) A black hole - the path no
+; longer carrying the PLPMTU: the second probe timeout in a row with nothing acknowledged
+; (quic_loss.asm) - returns the PLPMTU to BASE_PLPMTU and starts the search again below the size that
+; vanished (ha_quic_pmtu_black_hole). 8899 5.2's ERROR state - BASE_PLPMTU itself gone - is a dead path
+; to QUIC: the probe timeouts go on at 1,200 octets until the idle timeout ends the connection (RFC
+; 9000 14.2-4#2's MAY).
 ;
 ; Flow labels (9.7): an IPv6 path's label is HMAC-SHA-256 of its peer ID under a key drawn per
 ; connection (.flow_key), 20 bits, never 0 - a new ID gives an unrelated label (9.7-2).
@@ -1975,6 +1979,43 @@ ha_quic_pmtu_acked:
     mov     rdi, rcx
     call    ha_quic_pmtu_complete
     pop     rdi
+.done:
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_quic_pmtu_black_hole - (5e) the second probe timeout in a row (quic_loss.asm's ha_quic_loss_expire):
+; nothing of ours acknowledged for that long reads, on an active path whose PLPMTU is above BASE_PLPMTU,
+; as a black hole - the path no longer carries the datagrams DPLPMTUD confirmed (RFC 8899 4.3's third
+; indicator, excessive loss of data sent at one size; 3-5.3: robust to a path change since its last
+; confirmation). The PLPMTU returns to BASE_PLPMTU (5.2's "black hole detected"; 4.6.2-6.6.1.1: "to avoid
+; unnecessary packet loss when a black hole is encountered"), so the probes the timeout owes, and
+; everything after, go at 1,200 octets and get through. The search starts again below the size that
+; vanished - its top that size less 1, so it never probes the lost size first -, its first probe a
+; PROBE_TIMER away (the path just lost a stretch), and a probe in flight is forgotten as a probe of this
+; search (its record keeps QR_PROBE: its loss says nothing; a late acknowledgment still proves its size,
+; as any probe's does). A path at BASE_PLPMTU already is left as it is: there is no smaller size (5.2's
+; ERROR state is a dead path to QUIC). A false alarm - two timeouts from loss alone, on a path that still
+; carries the PLPMTU - costs the larger datagrams until the search finds them again (in idle time: probes
+; never hold data back).
+;   In: rbx the connection. Clobbers rcx, rdx.
+; -----------------------------------------------------------------------------
+global ha_quic_pmtu_black_hole:function hidden (ha_quic_pmtu_black_hole.end - ha_quic_pmtu_black_hole)
+align 16
+ha_quic_pmtu_black_hole:
+    QPATH   rcx
+    mov     edx, [rcx + ha_quic_pth.mtu]
+    cmp     edx, HTTPASM_QUIC_MIN_DATAGRAM
+    jbe     .done                           ; (BASE_PLPMTU: nothing smaller to fall to)
+    dec     edx
+    mov     [rcx + ha_quic_pth.mtu_hi], edx ; the search's top: under the size that vanished
+    mov     dword [rcx + ha_quic_pth.mtu], HTTPASM_QUIC_MIN_DATAGRAM
+    mov     dword [rcx + ha_quic_pth.probed], 0
+    mov     byte [rcx + ha_quic_pth.probe_count], 0
+    mov     byte [rcx + ha_quic_pth.mtu_state], MS_SEARCHING
+    mov     rdx, [rbx + ha_quic_conn.now]
+    add     rdx, HA_QUIC_PROBE_FLOOR
+    mov     [rcx + ha_quic_pth.probe_at], rdx
 .done:
     ret
 .end:

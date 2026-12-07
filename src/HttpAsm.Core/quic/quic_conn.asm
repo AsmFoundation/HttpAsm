@@ -248,7 +248,7 @@ ha_quic_layout:
 .sent_initial:
     cmp     ecx, QS_APPLICATION
     jne     .sent_size
-    mov     eax, HA_QUIC_SENT_APPLICATION
+    mov     eax, [r12 + httpasm_quic_config.flight]     ; (5e) the flight the caller sized
 .sent_size:
     test    r13, r13
     jz      .sent_next
@@ -344,13 +344,23 @@ ha_quic_layout:
     add     rax, 15
     and     rax, -16
     add     r14, rax
-    ; The frame records, then the DATAGRAM queue.
+    ; The frame records - (5e) the next power of two at or above twice config.flight: each packet in
+    ; flight takes a record per frame of ours it carries, and the ring's indexes are masked -, then
+    ; the DATAGRAM queue.
+    mov     ecx, [r12 + httpasm_quic_config.flight]
+    lea     ecx, [rcx * 2 - 1]
+    bsr     ecx, ecx
+    mov     eax, 2
+    shl     eax, cl                         ; 2^(bsr(2 flight - 1) + 1): 512 for 256
     test    r13, r13
     jz      .sframes
     lea     rcx, [r13 + r14]
     mov     [rbx + ha_quic_conn.sframes], rcx
+    lea     ecx, [rax - 1]
+    mov     [rbx + ha_quic_conn.sframe_mask], ecx
 .sframes:
-    add     r14, HA_QUIC_SFRAMES * ha_quic_sframe_size
+    imul    rax, rax, ha_quic_sframe_size
+    add     r14, rax
     mov     eax, [r12 + httpasm_quic_config.datagram_room]
     test    r13, r13
     jz      .datagrams
@@ -378,8 +388,8 @@ ha_quic_layout:
 ;   max_ack_delay 25, active_connection_id_limit 2), their present bits left clear; (4c) ids 0
 ;   becomes 4, mtu 0 1,500, steer_inverse M's inverse (0 without steering), and a preferred
 ;   address's ID length cid_length (each connection makes its own ID); (5b) cc 0 the controller the
-;   default stands for; (5c) slow_start 0 the controller's own; (5d) resume_lifetime 0 five minutes.
-;   Returns 0 or -1.
+;   default stands for; (5c) slow_start 0 the controller's own; (5d) resume_lifetime 0 five minutes;
+;   (5e) flight 0 256. Returns 0 or -1.
 ; -----------------------------------------------------------------------------
 global httpasm_quic_config_init:function (httpasm_quic_config_init.end - httpasm_quic_config_init)
 align 16
@@ -392,18 +402,19 @@ httpasm_quic_config_init:
     test    eax, ~HTTPASM_QUIC_CF_KNOWN
     jnz     .refused
     ; (5b) The congestion controller: one the library has (0, the default, becomes the one it stands for -
-    ; NewReno until step 5e measures which it should be).
+    ; (5e) CUBIC: the network simulator's grid of 2,592 runs scored it 0.986 of each cell's best with
+    ; HyStart++, NewReno 0.857 - DESIGN.md's 5e has the numbers).
     mov     ecx, [r12 + httpasm_quic_config.cc]
     cmp     ecx, HTTPASM_QUIC_CC_LAST
     ja      .refused
     test    ecx, ecx
     jnz     .controller
-    mov     ecx, HTTPASM_QUIC_CC_NEWRENO
+    mov     ecx, HTTPASM_QUIC_CC_CUBIC
     mov     [r12 + httpasm_quic_config.cc], ecx
 .controller:
     ; (5c) The slow start: one the library has; 0 becomes the controller's own - HyStart++ for CUBIC
-    ; (RFC 9438 4.10-1#2: it SHOULD), RFC 9002 7.3.1's for NewReno (its own document's) - until step 5e
-    ; measures which it should be. (ecx: the controller as just normalized.)
+    ; (RFC 9438 4.10-1#2: it SHOULD), RFC 9002 7.3.1's for NewReno (its own document's) - (5e) each
+    ; controller measured best with its own. (ecx: the controller as just normalized.)
     mov     edx, [r12 + httpasm_quic_config.slow_start]
     cmp     edx, HTTPASM_QUIC_SLOW_START_LAST
     ja      .refused
@@ -626,6 +637,19 @@ httpasm_quic_config_init:
     ; (4c) We hold as many of the peer's IDs as our limit lets it give (and twice that retiring):
     ; HTTPASM_QUIC_IDS_MAX at most.
     cmp     qword [r12 + httpasm_quic_config.params + httpasm_quic_params.active_connection_id_limit], HTTPASM_QUIC_IDS_MAX
+    ja      .refused
+    ; (5e) The flight: the Application space's packets in flight at once - its sent records - 0
+    ; becoming 256; 16 at least (the initial window's ten datagrams and the probes beside them),
+    ; 65,536 at most (the frame ring's indexes within 17 bits).
+    mov     eax, [r12 + httpasm_quic_config.flight]
+    test    eax, eax
+    jnz     .flight_given
+    mov     eax, HTTPASM_QUIC_DEFAULT_FLIGHT
+    mov     [r12 + httpasm_quic_config.flight], eax
+.flight_given:
+    cmp     eax, HTTPASM_QUIC_FLIGHT_MIN
+    jb      .refused
+    cmp     eax, HTTPASM_QUIC_FLIGHT_MAX
     ja      .refused
     ; (4b) The streams: ours open at once (0: 16), the writes each keeps (0: 8; 4,096 at most), the
     ; reassembly pool (0: 32,768; up to whole blocks; 64 MiB at most), the DATAGRAM queue (0: 4,096

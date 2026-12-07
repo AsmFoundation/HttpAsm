@@ -193,8 +193,8 @@ public sealed unsafe partial class QuicCongestionTests
     {
         Platform.RequireLinuxX64();
         using var world = new QuicWorld();
-        using QuicSide server = QuicPaths.Side(world, true);
-        using QuicSide client = QuicPaths.Side(world, false);
+        using QuicSide server = QuicPaths.Side(world, true, more: x => x->Cc = QuicCc.NewReno);      // (5e: the default is CUBIC)
+        using QuicSide client = QuicPaths.Side(world, false, more: x => x->Cc = QuicCc.NewReno);
         using var link = new QuicLink(client, server) { ServerConsumes = true };
         ulong start = link.Now;
         int lost = 0;
@@ -246,7 +246,7 @@ public sealed unsafe partial class QuicCongestionTests
     {
         Platform.RequireLinuxX64();
         using var world = new QuicWorld();
-        using var side = new QuicSide(world, false);
+        using var side = new QuicSide(world, false, configure: x => x->Cc = QuicCc.NewReno);    // (5e: the default is CUBIC)
         using var endpoint = QuicEndpoint.Connect(side, 1_000_000);
         List<byte[]> flight = endpoint.Send(1_000_000);
         byte[] odcid = QuicModel.ReadHeader(flight[0], 8)!.Dcid;

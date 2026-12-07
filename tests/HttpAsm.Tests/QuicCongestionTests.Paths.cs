@@ -108,8 +108,8 @@ public sealed unsafe partial class QuicCongestionTests
     {
         Platform.RequireLinuxX64();
         using var world = new QuicWorld();
-        (QuicLink link, QuicSide server, QuicSide client) = Connected(world, QuicPaths.Side(world, true, mtu: 1500),
-            QuicPaths.Side(world, false, mtu: 1500), pathMtu: 1350);
+        (QuicLink link, QuicSide server, QuicSide client) = Connected(world, QuicPaths.Side(world, true, mtu: 1500, more: x => x->Cc = QuicCc.NewReno),
+            QuicPaths.Side(world, false, mtu: 1500, more: x => x->Cc = QuicCc.NewReno), pathMtu: 1350);
         using (server)
         using (client)
         using (link)
@@ -202,8 +202,8 @@ public sealed unsafe partial class QuicCongestionTests
     {
         Platform.RequireLinuxX64();
         using var world = new QuicWorld();
-        (QuicLink link, QuicSide server, QuicSide client) = Connected(world, QuicPaths.Side(world, true, mtu: 1500),
-            QuicPaths.Side(world, false, mtu: 1500));
+        (QuicLink link, QuicSide server, QuicSide client) = Connected(world, QuicPaths.Side(world, true, mtu: 1500, more: x => x->Cc = QuicCc.NewReno),
+            QuicPaths.Side(world, false, mtu: 1500, more: x => x->Cc = QuicCc.NewReno));
         using (server)
         using (client)
         using (link)
@@ -249,8 +249,8 @@ public sealed unsafe partial class QuicCongestionTests
     {
         Platform.RequireLinuxX64();
         using var world = new QuicWorld();
-        (QuicLink link, QuicSide server, QuicSide client) = Connected(world, QuicPaths.Side(world, true, mtu: 1500),
-            QuicPaths.Side(world, false, mtu: 1500), pathMtu: 1350);
+        (QuicLink link, QuicSide server, QuicSide client) = Connected(world, QuicPaths.Side(world, true, mtu: 1500, more: x => x->Cc = QuicCc.NewReno),
+            QuicPaths.Side(world, false, mtu: 1500, more: x => x->Cc = QuicCc.NewReno), pathMtu: 1350);
         using (server)
         using (client)
         using (link)
@@ -288,8 +288,8 @@ public sealed unsafe partial class QuicCongestionTests
     {
         Platform.RequireLinuxX64();
         using var world = new QuicWorld();
-        (QuicLink link, QuicSide server, QuicSide client) = Connected(world, QuicPaths.Side(world, true, mtu: 65535),
-            QuicPaths.Side(world, false, mtu: 65535));
+        (QuicLink link, QuicSide server, QuicSide client) = Connected(world, QuicPaths.Side(world, true, mtu: 65535, more: x => x->Cc = QuicCc.NewReno),
+            QuicPaths.Side(world, false, mtu: 65535, more: x => x->Cc = QuicCc.NewReno));
         using (server)
         using (client)
         using (link)

@@ -907,8 +907,9 @@ ha_quic_ids_out:
     and     al, OI_OWED | OI_TELL
     cmp     al, OI_OWED
     jne     .ours_next
-    cmp     dword [rbx + ha_quic_conn.sframe_count], HA_QUIC_SFRAMES
-    jae     .done                           ; no record left: the rest goes later
+    mov     eax, [rbx + ha_quic_conn.sframe_mask]
+    cmp     [rbx + ha_quic_conn.sframe_count], eax
+    ja      .done                           ; no record left (count > mask): the rest goes later
     ; Its octets: type, number, Retire Prior To (one), the length (one), the ID, the token.
     mov     rax, [r12 + ha_quic_ourid.seq]
     call    .size
@@ -948,8 +949,9 @@ ha_quic_ids_out:
 .theirs:
     test    byte [r12 + ha_quic_peerid.flags], PI_RETIRE
     jz      .theirs_next
-    cmp     dword [rbx + ha_quic_conn.sframe_count], HA_QUIC_SFRAMES
-    jae     .done
+    mov     eax, [rbx + ha_quic_conn.sframe_mask]
+    cmp     [rbx + ha_quic_conn.sframe_count], eax
+    ja      .done                           ; (count > mask: the ring full)
     mov     rax, [r12 + ha_quic_peerid.seq]
     call    .size
     inc     ecx                             ; (the type)

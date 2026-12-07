@@ -18,7 +18,9 @@
  * token with an observation would arm it (saved_cwnd 400 datagrams, saved_rtt 1.5 ms, the observation's time the
  * accept's: the token's own judging - ha_quic_cr_arm - is the C# tests'; the fuzzer's subject is the phases under a
  * hostile peer), its application writing a 192 KiB response on a stream of its own once CONNECTED, so its window fills
- * and the jump comes; a client's variant is the same as without; then segments until the input ends, each one
+ * and the jump comes; a client's variant is the same as without - and (5e) with (its value / 48) odd, a flight of 16
+ * (config.flight: the Application space's ring of 16 sent records, its frame ring of 32, full again and again, every
+ * release path wrapping them); then segments until the input ends, each one
  * datagram given to the connection under test, after which it sends what it owes and runs its timers. A segment's
  * first octet h says what the datagram is:
  *   h < 0x80          raw: a 2-octet big-endian length and that many octets (cut to what remains); (4c) a length of 0
@@ -173,8 +175,9 @@ static httpasm_quic_config server_config, client_config;
  * (NewReno, the standard slow start), [1] CUBIC and HyStart++, [2] CUBIC and the standard slow start, [3] NewReno and
  * HyStart++ - config_init's copies of server_config and client_config (the same memory: congestion control's state is a
  * connection's whatever the controller) - and (5d) [4] to [7] the same with Careful Resume on the server (first octet / 24
- * odd). test_config: the current input's, for the role under test. */
-static httpasm_quic_config server_variants[8], client_variants[8];
+ * odd), and (5e) [8] to [15] the first eight with a flight of 16 (first octet / 48 odd: less memory - the room holds it).
+ * test_config: the current input's, for the role under test. */
+static httpasm_quic_config server_variants[16], client_variants[16];
 static const httpasm_quic_config *test_config;
 static const uint32_t variant_cc[4] = { HTTPASM_QUIC_CC_NEWRENO, HTTPASM_QUIC_CC_CUBIC, HTTPASM_QUIC_CC_CUBIC,
                                         HTTPASM_QUIC_CC_NEWRENO };
@@ -524,7 +527,8 @@ static size_t peer_datagrams(int server, size_t *list)
 
 /* write_seeds: each mode's recorded continuation as raw segments (and as 0xC0's) into a directory - (5c) under the
  * recording's NewReno and standard slow start, and again under CUBIC with HyStart++ (the first octet the mode + 6:
- * mode<m>-cubic-*.bin) - and (5d) a server mode's again with Careful Resume (the mode + 24: mode<m>-resume-*.bin). */
+ * mode<m>-cubic-*.bin) - and (5d) a server mode's again with Careful Resume (the mode + 24: mode<m>-resume-*.bin), and
+ * (5e) again with a flight of 16 (the mode + 48: mode<m>-flight-*.bin). */
 static void write_seeds(const char *dir)
 {
     if (mkdir(dir, 0755) != 0 && errno != EEXIST)
@@ -533,12 +537,13 @@ static void write_seeds(const char *dir)
     for (int m = 0; m < 6; m++) {
         size_t list[RECORDED_MAX];
         size_t count = peer_datagrams(modes[m].server, list);
-        for (int form = 0; form < 6; form++) {      /* (5c) forms 2 and 3: 0 and 1 under CUBIC with HyStart++; (5d) 4
-                                                       and 5 with Careful Resume, a server mode's alone */
-            if (form >= 4 && !modes[m].server)
+        for (int form = 0; form < 8; form++) {      /* (5c) forms 2 and 3: 0 and 1 under CUBIC with HyStart++; (5d) 4
+                                                       and 5 with Careful Resume, a server mode's alone; (5e) 6 and 7 with
+                                                       a flight of 16 */
+            if ((form == 4 || form == 5) && !modes[m].server)
                 continue;
             size_t n = 0;
-            seed[n++] = (uint8_t)(m + (form >= 4 ? 24 : form >= 2 ? 6 : 0));
+            seed[n++] = (uint8_t)(m + (form >= 6 ? 48 : form >= 4 ? 24 : form >= 2 ? 6 : 0));
             for (size_t i = modes[m].prefix; i < count; i++) {
                 const struct datagram *d = &recorded[list[i]];
                 if (form % 2 == 1) {
@@ -552,8 +557,8 @@ static void write_seeds(const char *dir)
                 n += d->length;
             }
             char path[512];
-            static const char *const names[6] = { "raw", "recorded", "cubic-raw", "cubic-recorded", "resume-raw",
-                                                  "resume-recorded" };
+            static const char *const names[8] = { "raw", "recorded", "cubic-raw", "cubic-recorded", "resume-raw",
+                                                  "resume-recorded", "flight-raw", "flight-recorded" };
             snprintf(path, sizeof path, "%s/mode%d-%s.bin", dir, m, names[form]);
             FILE *f = fopen(path, "wb");
             if (f == NULL || fwrite(seed, 1, n, f) != n || fclose(f) != 0)
@@ -621,6 +626,10 @@ static void setup(void)
     server_config.random_context = &server_counter;
     server_config.reset_key = reset_key;
     server_config.token_key = &token_key;
+    /* (5e) the recording's pair named: NewReno and the standard slow start, as it was made (the default became CUBIC with
+     * HyStart++; the corpus's inputs name the recording's datagrams, so it must not change) */
+    server_config.cc = client_config.cc = HTTPASM_QUIC_CC_NEWRENO;
+    server_config.slow_start = client_config.slow_start = HTTPASM_QUIC_SLOW_START_STANDARD;
     if (httpasm_quic_config_init(&server_config) != 0)
         abort();
     client_config.tls_client = &tls_client;
@@ -637,17 +646,22 @@ static void setup(void)
      * which refuses everything, long past) */
     if (httpasm_tls13_replay_init((httpasm_tls13_replay *)resume_claims, sizeof resume_claims, 10000, 0) != 0)
         abort();
-    for (int v = 0; v < 8; v++) {
+    for (int v = 0; v < 16; v++) {
         server_variants[v] = server_config;
         client_variants[v] = client_config;
         server_variants[v].cc = client_variants[v].cc = variant_cc[v % 4];
         server_variants[v].slow_start = client_variants[v].slow_start = variant_slow_start[v % 4];
-        if (v >= 4) {
+        if (v & 4) {
             server_variants[v].flags |= HTTPASM_QUIC_CF_RESUME;
             server_variants[v].resume_claims = (httpasm_tls13_replay *)resume_claims;
         }
+        if (v & 8)                                  /* (5e) the small flight: the rings full again and again */
+            server_variants[v].flight = client_variants[v].flight = 16;
+        /* the default flight's variants take the recording's memory exactly; a small flight's less (the room holds it) */
         if (httpasm_quic_config_init(&server_variants[v]) != 0 || httpasm_quic_config_init(&client_variants[v]) != 0
-            || server_variants[v].memory != server_config.memory || client_variants[v].memory != client_config.memory)
+            || ((v & 8) == 0 && (server_variants[v].memory != server_config.memory
+                                 || client_variants[v].memory != client_config.memory))
+            || server_variants[v].memory > server_config.memory || client_variants[v].memory > client_config.memory)
             abort();
     }
     for (size_t i = 0; i < sizeof response; i++)
@@ -1186,9 +1200,10 @@ static size_t seal(const struct peer *p, int to_server, int level, int generatio
 static uint64_t run(const uint8_t *data, size_t size)
 {
     const struct mode *m = &modes[data[0] % 6];
-    int variant = (data[0] / 6) % 4 + ((data[0] / 24) % 2) * 4;    /* (5c) the controller and slow start; (5d) resuming */
+    /* (5c) the controller and slow start; (5d) resuming; (5e) the small flight */
+    int variant = (data[0] / 6) % 4 + ((data[0] / 24) % 2) * 4 + ((data[0] / 48) % 2) * 8;
     test_config = m->server ? &server_variants[variant] : &client_variants[variant];
-    resuming = m->server && variant >= 4;
+    resuming = m->server && (variant & 4) != 0;
     const struct peer *p = m->server ? &of_client : &of_server;
     static struct life l;                           /* (static: its stream table is large for a stack frame) */
     l = (struct life){ .state = HTTPASM_QUIC_STATE_HANDSHAKE, .hash = 0xcbf29ce484222325ull, .live_id_number = -1 };

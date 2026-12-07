@@ -37,7 +37,9 @@ public sealed unsafe partial class QuicCongestionTests
     /// <summary>A client and a server of the library on the IPv4 link MTU (no DPLPMTUD search), connected and quiet; both
     /// consume as data comes. The forged packets' count starts again.</summary>
     /// <param name="world">The world.</param>
-    /// <param name="server">The server's side (null: <see cref="QuicPaths.Side"/>'s), disposed by the caller.</param>
+    /// <param name="server">The server's side (null: <see cref="QuicPaths.Side"/>'s on NewReno - (M4 step 5e) the library's
+    /// default became CUBIC, and the cases that take these sides are RFC 9002's NewReno, its window arithmetic; CUBIC's,
+    /// HyStart++'s and Careful Resume's cases name their own), disposed by the caller.</param>
     /// <param name="client">The client's side, likewise.</param>
     /// <param name="ecn">What the network does to the ECN marks from the start (<see cref="QuicLink.EcnTamper"/>; null:
     /// they arrive as sent - an ECN-capable path both ways, so each side's test passes during the handshake).</param>
@@ -50,8 +52,8 @@ public sealed unsafe partial class QuicCongestionTests
         QuicSide? client = null, Func<bool, uint, uint>? ecn = null, ulong delay = 0, int pathMtu = 0)
     {
         forged = 0;
-        QuicSide s = server ?? QuicPaths.Side(world, true);
-        QuicSide c = client ?? QuicPaths.Side(world, false);
+        QuicSide s = server ?? QuicPaths.Side(world, true, more: x => x->Cc = QuicCc.NewReno);
+        QuicSide c = client ?? QuicPaths.Side(world, false, more: x => x->Cc = QuicCc.NewReno);
         var link = new QuicLink(c, s) { ServerConsumes = true, EcnTamper = ecn, PathMtu = pathMtu };
         if (delay != 0)
         {
@@ -728,16 +730,16 @@ public sealed unsafe partial class QuicCongestionTests
     }
 
     /// <summary>
-    /// The controller config.cc names: 0, the default, stands for NewReno (RFC 9002 7's, httpasm.h's HTTPASM_QUIC_CC_NEWRENO
-    /// - until step 5e measures which the default should be) and config_init writes it back; NewReno named is kept, and so is
-    /// (5c) CUBIC (HTTPASM_QUIC_CC_CUBIC); a value past the controllers the library has is refused, as config_init refuses
-    /// every unknown setting. A connection runs the controller its configuration named.
+    /// The controller config.cc names: 0, the default, stands for CUBIC (httpasm.h's HTTPASM_QUIC_CC_CUBIC - since M4 step
+    /// 5e, which measured it the best across the network simulator's grid; NewReno, RFC 9002 7's, until then) and
+    /// config_init writes it back; NewReno named is kept, and so is (5c) CUBIC; a value past the controllers the library has
+    /// is refused, as config_init refuses every unknown setting. A connection runs the controller its configuration named.
     /// </summary>
     /// <param name="cc">config.cc.</param>
     /// <param name="answer">config_init's answer.</param>
     /// <param name="named">config.cc after it.</param>
     [Theory]
-    [InlineData(0u, 0, 1u)]
+    [InlineData(0u, 0, 2u)]
     [InlineData(1u, 0, 1u)]
     [InlineData(2u, 0, 2u)]
     [InlineData(3u, -1, 3u)]

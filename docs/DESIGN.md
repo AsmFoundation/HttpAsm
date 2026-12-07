@@ -75,6 +75,7 @@ The owner's decisions, from the brainstorm of 2026-11-21 to 2026-11-23:
 | 2026-12-05 | **The datapath: the kernel's UDP, batched** (GSO and GRO, packet protection a burst at a time, pacing, ECN, DPLPMTUD), **then AF_XDP as M4's last step**: an opt-in path that needs root, measured on the worker's NIC. The flagship goal: HTTP/3 at or below HTTP/2 over TLS's CPU per octet. |
 | 2026-12-05 | **Datagrams find their worker by connection ID:** our CIDs name the worker that owns the connection, and a classic BPF program on the SO_REUSEPORT group steers by them (unprivileged; eBPF would need root); a stray goes to its owner through a per-worker ring. |
 | 2026-12-05 | **M4's architecture approved** in a design review of six pages (the stack, the transport, TLS inside QUIC, recovery and congestion control, the datapath, HTTP/3 with push and the client): section 7, M4. |
+| 2026-12-07 | **The default congestion controller is CUBIC with HyStart++**, by the rule "the default is the one that measures best": M4 step 5e's deterministic network simulator ran every controller and slow start on 216 cells (rate, round trip, loss, queue depth, competition; 2,592 runs) - CUBIC with HyStart++ 0.986 of each cell's best, NewReno 0.857 (section 7, 5e; `benchmarks/results/2026-12-07-1313-quic-cc.md`). The same step made a connection's packets in flight the caller's to size (`config.flight`, 256 by default) once the simulator found the window held at 256 packets. |
 
 Documents that moved since the decisions above (RFC Editor, read 2026-11-25):
 - **TLS 1.3 is RFC 9846** (July 2026). It obsoletes RFC 8446, so by the "current documents
@@ -7389,6 +7390,87 @@ and the approved architecture review of that day, section 1):
           plain accept's 13,608), 25,248 at the best tier. `tests/native/ct.c` unchanged - Careful Resume handles no
           secret: the claim's key is SHA-256 of addresses -, and memcheck clean over it at v1, v2 and v3. No benchmark
           row covers 5d's code: the controllers and the resume are measured in 5e's simulator.
+      - **5e, the simulator and the default measured** (done 2026-12-07). The architecture's "a deterministic network
+        simulator (virtual clock, a seed: loss, reordering, duplication, corruption, bandwidth, NAT rebinding, MTU black
+        holes) tests it all and measures the controllers; the default is the best across the grid of bandwidth, round
+        trip, loss and competing traffic" - built, run, and what it found fixed: DPLPMTUD's black hole (4c's step 5
+        leftover), the window's ceiling of 256 packets (now `config.flight`); the default controller CUBIC by the rule
+        fixed before the grid ran; the pacer's quantum measured and kept.
+        - *The simulator* (`tests/HttpAsm.Tests/QuicNet.cs`): flows of the library's clients and servers on a dumbbell -
+          one link each way, every flow's datagrams through it -, one event queue on a microsecond clock; a seed makes
+          every draw (the network's from `System.Random`, each side's library draws from a seeded `RandomScript`), so a
+          run is the same in every process: tests are fixed points and the controllers meet identical networks. A link:
+          its MTU (settable mid-run: a black hole), a bottleneck's rate and drop-tail queue (CE marks above a depth),
+          independent and Gilbert-Elliott burst losses, the propagation delay, reordering, duplication, a flipped bit.
+          Endpoints run as an event loop would: at an arrival or a deadline the timers expire, then every burst goes
+          onto the link, the next deadline an event of its own. Applications send a stream of a prime-period pattern
+          (one native buffer written again and again, `QuicEndpoint.WriteNative`: no copy) and the receiver checks every
+          octet and its offset in place (`KeepEvents` false, `Observe`: nothing kept), so a transfer of any size costs
+          no memory. NAT rebinding is the address the server sees; a flow may share one server's configuration (a
+          returning client's token is sealed under it) and name its host.
+        - *Tests it all* (`QuicNetTests.cs`, 13 tests, 24 cases): a bottleneck's 4 MiB within a second of the link's
+          rate, each controller; every impairment both ways, a download and an upload - 2% loss, bursts, 5% reordered
+          past the packet threshold, 5% duplicated, 2% corrupted -, whole and in order, recovery's counts exact; a NAT
+          rebinding mid-transfer followed; an MTU black hole survived; two flows sharing a bottleneck, neither under a
+          fifth; a flight of 16 through 2% loss, its rings wrapping; Careful Resume's returning client beating a cold
+          one over 20 Mbit/s and 80 ms; the same seed running the same.
+        - *Found by it, fixed*: (1) DPLPMTUD's black hole - 4c left "black holes and the ERROR state need loss
+          detection: step 5" and 5a-5d never took it; the simulator's download stalled at 2.2 of 8 MiB once the path's
+          MTU fell under the PLPMTU (every datagram sized to it lost, every probe timeout's probes too). Now the second
+          probe timeout in a row (`quic_loss.asm`, `QL_BLACK_HOLE` 2: the first is often a lost tail alone) returns an
+          active path above BASE_PLPMTU to it before the probes owed are built (`quic_path.asm`'s
+          `ha_quic_pmtu_black_hole`: RFC 8899 4.3's third indicator, 5.2's "black hole detected", 4.6.2-6.6.1.1's
+          BASE_PLPMTU; 3-5.3), the search starting again below the size that vanished, its first probe a PROBE_TIMER
+          away, a probe in flight forgotten as the search's; 5.2's ERROR state - BASE_PLPMTU itself gone - is a dead
+          path the idle timeout ends. 4c's TakesAnAnswerAfterTheSearchEnded restated: its dead stretch is a black hole
+          now (the PLPMTU ends at 1,200 before the late answer raises it to 1,353). (2) The ring of sent records, fixed
+          at 256 for the Application space: no window passed 256 packets whatever the controller (307,200 octets: 30
+          Mbit/s over 80 ms; the quick grid's 50 Mbit/s at 80 ms gave 29.5 Mbit/s to every controller, 48.2 once sized).
+          Now `config.flight` (in the configuration's padding after `slow_start`: 448 octets still): the Application
+          space's packets in flight - its sent records - 0 for 256, 16 to 65,536; the frame-record ring the next power
+          of two at or above twice it, its mask `.sframe_mask` in 5d's spare octets (the connection 8,960 still), every
+          index masked by it (`quic_flow.asm`, `quic_cid.asm`). Each packet costs a connection 64 octets and two frame
+          records of 24.
+        - *Found by it, recorded*: the reassembly pool's default of 32 KiB drops what arrives past a loss beyond it -
+          the quick grid's overhead fell from 7-14% to 5% with 16 MiB; a memory-against-throughput default, left to step
+          10 (the simulator's flows size it). HyStart++ under pacing sees a rise a round late (a paced round's least RTT
+          comes before the queue builds), so with a queue of one BDP it saves less than with four.
+        - *The measurement* (`QuicNetGrid.cs`, on demand: `HTTPASM_QUIC_GRID=<dir>`; report
+          `benchmarks/results/2026-12-07-1313-quic-cc.md`): rate 5/20/100 Mbit/s x round trip 10/40/160 ms x loss
+          0/0.1/1% x queue 1/4 BDP x competition (alone, a pair, against NewReno, against CUBIC), three seeds - 2,592
+          runs in 527 s; flight 16,384, reassembly 16 MiB. The rule, fixed before the run (in the step's notes): the
+          highest geometric mean of goodput relative to the cell's best, guarded by shares of 0.2-0.8 against either
+          controller and pairs' fairness of 0.9; within 1% the queueing delay, then the overhead. Scores: CUBIC with
+          HyStart++ 0.9858, CUBIC with the standard slow start 0.9846, NewReno 0.8574, NewReno with HyStart++ 0.8451;
+          within 1%, the queue decided (55.0 ms against 58.4); shares 0.611 and 0.574, fairness 0.927. **`config.cc` 0
+          is CUBIC**; `config.slow_start` 0 stays the controller's own (each measured best with its own). CUBIC's lead
+          over NewReno grows with the rate (1.11-1.18x) and the round trip (1.07-1.28x), largest at 0.1% loss (1.28x);
+          HyStart++ cut slow start's drops in deep queues by three quarters (CUBIC 855 a run to 179).
+        - *The pacer's quantum* (5b: "measured in 5e"): libraries built with 0.2, 0.5, 1, 2 and 4 ms on the grid's
+          pacing set (10 and 100 Mbit/s, 10 and 40 ms, a queue of 16 datagrams or one BDP, alone and in pairs): no score
+          moved by more than 0.004 nor a queueing delay by more than 0.6 ms, and the sender's timer wakeups stayed at 33
+          a second at most at any quantum - a bulk sender is acknowledgment-clocked. 1 ms stays.
+        - *The tests the default moved*: 5b's NewReno cases name NewReno (`Connected`'s sides, and the sides five cases
+          make themselves); the configuration cases state CUBIC for 0 (and HyStart++ for its slow start); the fuzzer's
+          recording names NewReno and the standard slow start, so its corpus keeps its meaning.
+        - *Proven by* QuicNetTests (13 tests, 24 cases), QuicPmtuTests' black-hole cases (FallsToBaseInABlackHole,
+          KeepsOrRestartsTheSearchInABlackHole: two cases), QuicCongestionTests.Flight.cs (NormalizesAndBoundsTheFlight,
+          KeepsTheFlightItWasGiven: three flights), QuicRecoveryTests' DropsAnAcknowledgedRangeThePrefixPassesWhole,
+          QUIC classes 985, the whole suite 5,569 at v1 and v3. Coverage: clean - every QUIC file's markers run or
+          listed; the black hole's PROBE_TIMER wait made a branch of ha_quic_pmtu_due listed unreachable reachable (its
+          entry dropped), and 4b's acknowledged-range merge, which no lossy test's timing reached once CUBIC was the
+          default, got QuicRecoveryTests' DropsAnAcknowledgedRangeThePrefixPassesWhole (a probe timeout's reclaimed
+          octets acknowledged past a kept range); the three tiers' runs reach the same markers. Mutation testing
+          (`mutants5e.py`, 33 mutants: 28 caught by the first run, 4 more by the tests it asked for - a packet's frame
+          records walked past the ring's end when acknowledged and when lost (W6, W7:
+          WalksAPacketsFramesAcrossTheRingsEnd), connection-ID frames in the ring's last record (C1, C2:
+          SendsAnIdFrameInTheRingsLastRecord) -, 1 equivalent, documented in the source: W5, the ring's head stored
+          unmasked - read only as head plus count under the mask). `tests/fuzz/quic_conn.c`: (first octet / 48) odd runs
+          a flight of 16 (its rings full again and again), seeds for it; 581,444 inputs in ten minutes, no finding, the
+          corpus merged to 542 inputs. Interop (`quicossl`), 14 of 14 against OpenSSL 3.5.9's QUIC, every case that
+          names no controller now on CUBIC with HyStart++. `tests/native/stack.c`: the deepest QUIC paths unchanged,
+          15,744 octets at v1 and 25,568 at the best tier. `tests/native/ct.c` unchanged - no secret in any of it -,
+          memcheck clean over it at v1, v2 and v3.
    6. **The datapath:** UDP sockets, the BPF steering, GRO and GSO, the cmsgs, the timer heap,
       IPv6, both backends.
    7. **HTTP/3:** QPACK, HTTP/3's frames and rules, the engine, Alt-Svc.

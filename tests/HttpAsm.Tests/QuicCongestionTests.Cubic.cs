@@ -164,7 +164,7 @@ public sealed unsafe partial class QuicCongestionTests
         Platform.RequireLinuxX64();
         using var world = new QuicWorld();
         (QuicLink link, QuicSide server, QuicSide client) =
-            Connected(world, client: cubic ? CubicSide(world) : QuicPaths.Side(world, false));
+            Connected(world, client: cubic ? CubicSide(world) : QuicPaths.Side(world, false, more: x => x->Cc = QuicCc.NewReno));
         using (server)
         using (client)
         using (link)
@@ -261,7 +261,7 @@ public sealed unsafe partial class QuicCongestionTests
         Platform.RequireLinuxX64();
         using var world = new QuicWorld();
         (QuicLink link, QuicSide server, QuicSide client) =
-            Connected(world, client: cubic ? CubicSide(world) : QuicPaths.Side(world, false));
+            Connected(world, client: cubic ? CubicSide(world) : QuicPaths.Side(world, false, more: x => x->Cc = QuicCc.NewReno));
         using (server)
         using (client)
         using (link)
@@ -580,7 +580,8 @@ public sealed unsafe partial class QuicCongestionTests
 
     /// <summary>
     /// config.slow_start names the slow start (M4 step 5c): 0, the controller's own, stands for HyStart++ under CUBIC (RFC
-    /// 9438 4.10-1#2: it SHOULD use it) and for RFC 9002 7.3.1's under NewReno, and config_init writes it back; either may be
+    /// 9438 4.10-1#2: it SHOULD use it) - so for the default controller too, CUBIC since step 5e - and for RFC 9002 7.3.1's
+    /// under NewReno, and config_init writes it back; either may be
     /// named for either controller (4.10-1#3: CUBIC MAY use Reno's slow start); a value past the two is refused, as
     /// config_init refuses every unknown setting. A connection runs the slow start its configuration named.
     /// </summary>
@@ -589,7 +590,7 @@ public sealed unsafe partial class QuicCongestionTests
     /// <param name="answer">config_init's answer.</param>
     /// <param name="named">config.slow_start after it.</param>
     [Theory]
-    [InlineData(0u, 0u, 0, 1u)]
+    [InlineData(0u, 0u, 0, 2u)]
     [InlineData(1u, 0u, 0, 1u)]
     [InlineData(2u, 0u, 0, 2u)]
     [InlineData(1u, 2u, 0, 2u)]
@@ -641,8 +642,12 @@ public sealed unsafe partial class QuicCongestionTests
         using var world = new QuicWorld();
         bool cubic = mode.StartsWith("cubic", StringComparison.Ordinal);
         QuicSide side = mode.StartsWith("hystart", StringComparison.Ordinal)
-            ? QuicPaths.Side(world, false, more: c => c->SlowStart = QuicCc.HyStart)
-            : cubic ? CubicSide(world) : QuicPaths.Side(world, false);
+            ? QuicPaths.Side(world, false, more: c =>
+            {
+                c->Cc = QuicCc.NewReno;                             // (NewReno's: the default became CUBIC in step 5e)
+                c->SlowStart = QuicCc.HyStart;
+            })
+            : cubic ? CubicSide(world) : QuicPaths.Side(world, false, more: x => x->Cc = QuicCc.NewReno);
         (QuicLink link, QuicSide server, QuicSide client) = Connected(world, client: side);
         using (server)
         using (client)

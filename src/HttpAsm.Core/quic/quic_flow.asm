@@ -58,7 +58,6 @@ extern ha_quic_ids_lost
 extern ha_quic_loss_forget
 
 HF_SHIFT_STREAM     equ HA_QUIC_STREAM_SHIFT ; (512 octets a stream since M4 step 5a: conn.inc, quic_stream.asm's check)
-HF_SFRAME_MASK      equ HA_QUIC_SFRAMES - 1
 
 ; The ring's records are 24 octets: an index i's record at sframes + i * 24.
 %macro SFRAME 2                             ; %1 = the record of index %2 (a 64-bit register whose
@@ -142,8 +141,9 @@ global ha_quic_flow_wants:function hidden (ha_quic_flow_wants.end - ha_quic_flow
 align 16
 ha_quic_flow_wants:
     xor     eax, eax
-    cmp     dword [rbx + ha_quic_conn.sframe_count], HA_QUIC_SFRAMES
-    jae     .done
+    mov     ecx, [rbx + ha_quic_conn.sframe_mask]
+    cmp     [rbx + ha_quic_conn.sframe_count], ecx
+    ja      .done                           ; (5e) count > mask: the ring full
     lea     rcx, [rbx + ha_quic_conn.spaces + QS_APPLICATION * ha_quic_space_size]
     mov     edx, [rcx + ha_quic_space.sent_count]
     cmp     edx, [rcx + ha_quic_space.sent_capacity]
@@ -214,7 +214,7 @@ align 16
 ha_quic_sframe_add:
     mov     eax, [rbx + ha_quic_conn.sframe_head]
     add     eax, [rbx + ha_quic_conn.sframe_count]
-    and     eax, HF_SFRAME_MASK
+    and     eax, [rbx + ha_quic_conn.sframe_mask]
     SFRAME  rax, rax
     mov     [rax + ha_quic_sframe.id], rsi
     mov     [rax + ha_quic_sframe.value], rdx
@@ -246,7 +246,7 @@ ha_quic_flow_out:
                                             ; first this pass (slot + 1)
     mov     eax, [rbx + ha_quic_conn.sframe_head]
     add     eax, [rbx + ha_quic_conn.sframe_count]
-    and     eax, HF_SFRAME_MASK
+    and     eax, [rbx + ha_quic_conn.sframe_mask]
     mov     [rsp], rax
     mov     qword [rsp + 8], 0
     ; A packet that may go unrecorded - the Application space's records full, as when it carries only
@@ -630,8 +630,10 @@ ha_quic_flow_out:
 
 ; .ring: CF set when the frame ring is full (the packet's frames stop). Keeps everything.
 .ring:
-    cmp     dword [rbx + ha_quic_conn.sframe_count], HA_QUIC_SFRAMES
-    cmc                                     ; (CF set: count >= capacity)
+    push    rax
+    mov     eax, [rbx + ha_quic_conn.sframe_mask]
+    cmp     eax, [rbx + ha_quic_conn.sframe_count]  ; (CF set: mask < count - (5e) the ring full)
+    pop     rax                             ; (pop keeps the flags)
     ret
 
 ; .single: a frame of type cl and one integer, rax, written whole or not at all (CF set, rdi kept).
@@ -1108,7 +1110,9 @@ align 16
 ha_quic_sframes_release:
     mov     eax, [rbx + ha_quic_conn.sframe_head]
     add     eax, ecx
-    and     eax, HF_SFRAME_MASK
+    ; (Kept an index. Unmasked it would change nothing: the head is read only as (head + count) masked, and
+    ; the ring's size, a power of two below 2^32, divides the dword's wrap - mutation testing's W5, equivalent.)
+    and     eax, [rbx + ha_quic_conn.sframe_mask]
     mov     [rbx + ha_quic_conn.sframe_head], eax
     sub     [rbx + ha_quic_conn.sframe_count], ecx
     ret
@@ -1172,7 +1176,7 @@ ha_quic_frames_acked:
     call    ha_quic_ids_acked
 .next:
     inc     r13d
-    and     r13d, HF_SFRAME_MASK
+    and     r13d, [rbx + ha_quic_conn.sframe_mask]
     dec     r14d
     jmp     .frame
 .done:
@@ -1549,7 +1553,7 @@ ha_quic_frames_lost:
     call    ha_quic_ids_lost
 .next:
     inc     r13d
-    and     r13d, HF_SFRAME_MASK
+    and     r13d, [rbx + ha_quic_conn.sframe_mask]
     dec     r14d
     jmp     .frame
 .done:

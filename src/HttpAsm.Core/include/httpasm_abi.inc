@@ -1861,14 +1861,14 @@ HTTPASM_QUIC_CF_RESUME          equ 0x0008  ; (5d) a server's Careful Resume (RF
                                             ; connection whose token carries it starts near that rate;
                                             ; needs .token_key and .resume_claims
 HTTPASM_QUIC_CF_KNOWN           equ 0x000F
-HTTPASM_QUIC_CC_DEFAULT         equ 0       ; (5b) config.cc: the default controller - NewReno until
-                                            ; step 5e measures which one it should be
+HTTPASM_QUIC_CC_DEFAULT         equ 0       ; (5b) config.cc: the default controller - (5e) CUBIC, the
+                                            ; best across the simulator's grid
 HTTPASM_QUIC_CC_NEWRENO         equ 1       ; (5b) RFC 9002 7's NewReno
 HTTPASM_QUIC_CC_CUBIC           equ 2       ; (5c) RFC 9438's CUBIC
 HTTPASM_QUIC_CC_LAST            equ 2       ; the largest config.cc that names a controller
 HTTPASM_QUIC_SLOW_START_DEFAULT equ 0       ; (5c) config.slow_start: the controller's own - HyStart++
-                                            ; for CUBIC (RFC 9438 4.10), RFC 9002 7.3.1's for NewReno -
-                                            ; until step 5e measures which it should be
+                                            ; for CUBIC (RFC 9438 4.10), RFC 9002 7.3.1's for NewReno:
+                                            ; (5e) the grid measured each controller best with its own
 HTTPASM_QUIC_SLOW_START_STANDARD equ 1      ; (5c) every octet acknowledged grows the window (RFC 9002
                                             ; 7.3.1)
 HTTPASM_QUIC_SLOW_START_HYSTART equ 2       ; (5c) HyStart++ (RFC 9406), for the initial slow start
@@ -1890,6 +1890,10 @@ HTTPASM_QUIC_DATAGRAMS          equ -1      ; (4b) httpasm_quic_stream_priority'
 HTTPASM_QUIC_DEFAULT_STREAMS    equ 16      ; config.streams when 0
 HTTPASM_QUIC_DEFAULT_SEGMENTS   equ 8       ; config.segments when 0
 HTTPASM_QUIC_DEFAULT_POOL       equ 32768   ; config.reassembly when 0
+HTTPASM_QUIC_DEFAULT_FLIGHT     equ 256     ; (5e) config.flight when 0
+HTTPASM_QUIC_FLIGHT_MIN         equ 16      ; (5e) config.flight at least: the initial window's ten
+                                            ; datagrams and the probes beside them
+HTTPASM_QUIC_FLIGHT_MAX         equ 65536   ; (5e) config.flight at most (the frame ring's 2^17 records)
 HTTPASM_QUIC_DEFAULT_DATAGRAMS  equ 4096    ; config.datagram_room when 0 and DATAGRAM is advertised
 HTTPASM_QUIC_IDS_MAX            equ 8       ; (4c) connection IDs each side holds of the other's at
                                             ; most: the active_connection_id_limit we advertise
@@ -1968,7 +1972,10 @@ struc httpasm_quic_config
                                     ; default - config_init writes the one it stands for)
     .slow_start:        resd 1      ; in (5c): the slow start, HTTPASM_QUIC_SLOW_START_* (0: the
                                     ; controller's own - config_init writes the one it stands for)
-    .pad5c:             resd 1      ; (the C struct's padding: .resume_claims is 8-aligned)
+    .flight:            resd 1      ; in (5e): the Application space's packets in flight at once - its
+                                    ; sent records (0: 256; 16 to 65,536): the window's ceiling in
+                                    ; packets (the frame records the next power of two at or above
+                                    ; twice it)
     .resume_claims:     resq 1      ; in (5d, a server's with HTTPASM_QUIC_CF_RESUME): the claims
                                     ; register, an httpasm_tls13_replay filter the caller made: one
                                     ; connection at a time per client and server address resumes

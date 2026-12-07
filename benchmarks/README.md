@@ -272,6 +272,28 @@ LIB_B=/path/to/before ROUNDS=5 benchmarks/tls.sh 10   # the A/B: the tree agains
 
 ## Results
 
+**2026-12-07: the congestion controllers on the network simulator (M4 step 5e).** Not a timing: a decision's evidence,
+from `tests/HttpAsm.Tests/QuicNetGrid.cs` on the deterministic simulator `QuicNet.cs` (virtual time, seeded draws - the
+same build gives the same numbers on any machine), full report in
+[results/2026-12-07-1313-quic-cc.md](results/2026-12-07-1313-quic-cc.md). Every pair of controller and slow start on
+216 cells - rate 5 / 20 / 100 Mbit/s, round trip 10 / 40 / 160 ms, loss 0 / 0.1% / 1%, a drop-tail queue of 1 or 4
+bandwidth-delay products, alone, in a pair, against NewReno, against CUBIC - three seeds each (2,592 runs, 527 s). The
+score, fixed before the run: the geometric mean over the cells of the goodput relative to the cell's best:
+
+| Configuration | Score | 1 MiB startup vs best | Fairness in a pair | Share vs NewReno | Share vs CUBIC | Queue delay | Overhead |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| NewReno | 0.857 | 0.915 | 0.937 | 0.551 | 0.517 | 40.5 ms | 1.073 |
+| NewReno + HyStart++ | 0.845 | 0.920 | 0.940 | 0.537 | 0.498 | 41.8 ms | 1.066 |
+| CUBIC, standard slow start | 0.985 | 0.986 | 0.931 | 0.615 | 0.582 | 58.4 ms | 1.089 |
+| **CUBIC + HyStart++** | **0.986** | **0.994** | 0.927 | 0.611 | 0.574 | 55.0 ms | 1.072 |
+
+CUBIC with HyStart++ became the default (`config.cc` 0): the two CUBIC rows lie within 1% and the rule's tiebreak, the
+queueing delay, chose HyStart++. CUBIC's lead over NewReno grows with the rate (1.11x at 5 Mbit/s, 1.18x at 100) and the
+round trip (1.07x at 10 ms, 1.28x at 160), and is largest at 0.1% loss (1.28x). HyStart++ cut slow start's drops in deep
+queues by three quarters (CUBIC: 855 a run to 179). The pacer's quantum, 0.2 to 4 ms, changed no score by more than
+0.004: 1 ms stays. Before the grid could measure anything above 30 Mbit/s over 80 ms, the simulator found the ring of
+sent records fixed at 256 packets (every controller held at 307,200 octets in flight): `config.flight` sizes it now.
+
 **2026-12-06: TLS 1.3's QUIC mode (M4 step 3).** `tls/quic_handshake/*` (new in `suite_tls.c`), 41 rounds,
 one thread pinned to one core: a whole QUIC handshake, client and server, as QUIC stacks drive TLS - our
 `httpasm_tls13_quic_*` against the pinned OpenSSL 3.5.9's interface for third-party QUIC stacks

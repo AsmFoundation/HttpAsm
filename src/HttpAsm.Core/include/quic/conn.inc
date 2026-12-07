@@ -208,7 +208,8 @@ HA_QUIC_URGENCIES   equ 8           ; RFC 9218's 0-7
 HA_QUIC_URGENCY     equ 3           ; the default
 HA_QUIC_ACK_RANGES  equ 4           ; acknowledged ranges kept per stream above .send_acked (a full
                                     ; set only delays the release: see .inflight)
-HA_QUIC_SFRAMES     equ 512         ; frame records (a power of two)
+HA_QUIC_SFRAMES     equ 512         ; frame records of the default flight (a power of two: twice 256);
+                                    ; (5e) a connection's own are .sframe_mask + 1, by config.flight
 HA_QUIC_HASH_LOW_BITS equ 13        ; the ID index takes its home from the product's bits 32 and up
                                     ; up to 2^13 entries, from its top bits above (.hash_shift)
 
@@ -344,7 +345,7 @@ HA_QUIC_KEYS        equ 11
 HA_QUIC_RANGES      equ 32          ; received ranges kept per space
 HA_QUIC_SENT_INITIAL equ 16         ; sent records: Initial
 HA_QUIC_SENT_HANDSHAKE equ 32       ; Handshake
-HA_QUIC_SENT_APPLICATION equ 256    ; Application
+HA_QUIC_SENT_APPLICATION equ 256    ; Application by default ((5e) config.flight: HTTPASM_QUIC_DEFAULT_FLIGHT)
 HA_QUIC_TICKET_ROOM equ HTTPASM_TLS_TICKETS_MAX * (4 + 4 + 4 + 2 + 2 + HTTPASM_TLS_IDENTITY_MAX + 2 + 8)
                                     ; 1-RTT CRYPTO octets kept to send: a server's tickets, the most a
                                     ; handshake gives (8), each NewSessionTicket at its largest - its
@@ -460,7 +461,9 @@ PF_LEAVING          equ 0x20000     ; let go (the way back once a migration vali
 
 ; DPLPMTUD's states (RFC 8899 5.2) in a path slot's .mtu_state. BASE is confirmed by the handshake's
 ; 1,200-octet datagrams on the first path and by an expanded validation on a later one, so a search
-; starts at SEARCHING; ERROR and the black hole's return to BASE need loss detection (step 5).
+; starts at SEARCHING; (5e) a black hole returns the PLPMTU to BASE_PLPMTU and the slot to SEARCHING
+; (quic_path.asm's ha_quic_pmtu_black_hole: BASE needs no confirming - every datagram of the handshake
+; had its size); ERROR - BASE_PLPMTU itself gone - is a dead path, which the idle timeout ends.
 MS_DISABLED         equ 0           ; not searching (yet): a path not confirmed at 1,200 octets
 MS_SEARCHING        equ 1           ; probing for a larger PLPMTU
 MS_COMPLETE         equ 2           ; SEARCH_COMPLETE: until the PMTU_RAISE_TIMER
@@ -616,7 +619,7 @@ struc ha_quic_conn
     .chunks:            resq 1      ; their records (ha_quic_chunk each)
     .chunk_hint:        resd 1      ; the free map's first qword that may hold a free chunk
     .spent_chunks:      resd 1      ; told during the current call: freed by the next one (chunk + 1)
-    .sframes:           resq 1      ; the frame records' ring (HA_QUIC_SFRAMES)
+    .sframes:           resq 1      ; the frame records' ring ((5e) .sframe_mask + 1 records)
     .sframe_head:       resd 1
     .sframe_count:      resd 1
     .dgram:             resq 1      ; the DATAGRAM queue: a ring of [length (2)][payload]
@@ -823,7 +826,9 @@ struc ha_quic_conn
     .obs_told:          resq 1      ; what the last token made carried (0: none - a plain token)
     .cr_phase:          resb 1      ; CR_*
     .cr_flags:          resb 1      ; CR_FIXED, CR_CONFIRMED, CR_FULL
-    .pad5d:             resb 6
+    .pad5d:             resb 2
+    ; ---- (5e) the frame ring's size by config.flight (in 5d's padding: the connection stays 8,960)
+    .sframe_mask:       resd 1      ; the frame records less 1 (a power of two less 1: indexes are masked)
 endstruc
 
 ; (5b) .cc_flags.

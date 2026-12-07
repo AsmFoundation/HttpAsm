@@ -6693,11 +6693,13 @@ int64_t httpasm_quic_stateless_reset(const uint8_t token[16], size_t received,
  * loss recovery (RFC 9002 5-6): a packet is lost three numbers past the largest acknowledged or 9/8
  * of an RTT after it was sent, the probe timeout covers the rest - and what a lost packet carried
  * is sent again frame by frame (RFC 9000 13.3), stream data before new data, a DATAGRAM never.
- * (5b) Congestion control (RFC 9002 7): a controller chosen by config.cc (NewReno, or (5c) CUBIC -
- * RFC 9438) holds the octets in flight to its congestion window - only acknowledgments, PTO probes
- * and a close go past it - and a pacer spreads them at 1.25 windows per smoothed RTT, in bursts no
- * larger than the initial window (7.7), so a call may send less than is due and name the time the
- * rest may go (httpasm_quic_deadline). Losses and the peer's ECN-CE counts start recovery periods
+ * (5b) Congestion control (RFC 9002 7): a controller chosen by config.cc ((5c) CUBIC - RFC 9438 -,
+ * (5e) the default: measured the best across a network simulator's grid of rates, round trips,
+ * losses, queues and competition; or NewReno) holds the octets in flight to its congestion window
+ * and (5e) to config.flight packets - only acknowledgments, PTO probes and a close go past it - and
+ * a pacer spreads them at 1.25 windows per smoothed RTT, in bursts no larger than the initial window
+ * (7.7), so a call may send less than is due and name the time the rest may go
+ * (httpasm_quic_deadline). Losses and the peer's ECN-CE counts start recovery periods
  * that cut the window (NewReno halves it; CUBIC keeps 0.7 of it and climbs back along its cubic
  * curve, Reno's pace at least); persistent congestion takes it to its minimum (7.6);
  * acknowledgments grow it while the application keeps it full (7.8). (5c) The slow start that opens
@@ -6736,7 +6738,10 @@ int64_t httpasm_quic_stateless_reset(const uint8_t token[16], size_t received,
  * goes back when it does not answer (EF_REVERTED); it offers a preferred address of each family
  * from config.params. A client probes and moves itself (httpasm_quic_probe, httpasm_quic_migrate)
  * and, with HTTPASM_QUIC_CF_PREFERRED, follows the server's preferred address. DPLPMTUD raises the
- * active path's datagrams from 1,200 octets toward config.mtu's (httpasm_quic_max_datagram).
+ * active path's datagrams from 1,200 octets toward config.mtu's (httpasm_quic_max_datagram) - its
+ * probes only in a call with nothing else to send - and (5e) a black hole brings them back: the second
+ * probe timeout in a row with the active path above 1,200 octets returns it to 1,200 and searches
+ * again below the size that vanished (RFC 8899 4.3).
  *
  * Streams (4b): what a stream writes stays in the caller's buffers - referenced, never copied -
  * until an ACKED event says the peer has it; what comes is handed over inside the datagram as
@@ -6758,8 +6763,10 @@ int64_t httpasm_quic_stateless_reset(const uint8_t token[16], size_t received,
 #define HTTPASM_QUIC_CF_RESUME       0x0008  /* (5d) a server's Careful Resume (RFC 9959; see above):
                                               * needs token_key and resume_claims */
 #define HTTPASM_QUIC_CC_DEFAULT      0       /* (5b) config.cc: the default congestion controller -
-                                              * NewReno until step 5e measures which one it should
-                                              * be (config_init writes the one it stands for) */
+                                              * (5e) CUBIC, measured the best across the network
+                                              * simulator's grid of rates, round trips, losses,
+                                              * queues and competition (config_init writes the one
+                                              * it stands for) */
 #define HTTPASM_QUIC_CC_NEWRENO      1       /* (5b) RFC 9002 7's NewReno */
 #define HTTPASM_QUIC_CC_CUBIC        2       /* (5c) RFC 9438's CUBIC: a cut to 0.7 of the window, then
                                               * a cubic climb back to where the loss came and past
@@ -6767,8 +6774,9 @@ int64_t httpasm_quic_stateless_reset(const uint8_t token[16], size_t received,
                                               * bandwidth-delay product */
 #define HTTPASM_QUIC_SLOW_START_DEFAULT  0   /* (5c) config.slow_start: the controller's own - HyStart++
                                               * for CUBIC (RFC 9438 4.10), RFC 9002 7.3.1's for
-                                              * NewReno - until step 5e measures which it should be
-                                              * (config_init writes the one it stands for) */
+                                              * NewReno: (5e) the simulator's grid measured each
+                                              * controller best with its own (config_init writes the
+                                              * one it stands for) */
 #define HTTPASM_QUIC_SLOW_START_STANDARD 1   /* (5c) every octet acknowledged grows the window until
                                               * the first loss or ECN-CE (RFC 9002 7.3.1) */
 #define HTTPASM_QUIC_SLOW_START_HYSTART  2   /* (5c) HyStart++ (RFC 9406): the connection's first slow
@@ -6794,6 +6802,8 @@ int64_t httpasm_quic_stateless_reset(const uint8_t token[16], size_t received,
                                               * (config.streams) together */
 #define HTTPASM_QUIC_POOL_BLOCK      256     /* config.reassembly's unit: held stream data is kept
                                               * in blocks of this many octets */
+#define HTTPASM_QUIC_FLIGHT_MIN      16      /* (5e) config.flight at least */
+#define HTTPASM_QUIC_FLIGHT_MAX      65536   /* (5e) config.flight at most */
 #define HTTPASM_QUIC_DATAGRAMS       UINT64_MAX  /* httpasm_quic_stream_priority's "stream" for the
                                               * DATAGRAM frames (RFC 9221 5.1) */
 
@@ -6873,6 +6883,15 @@ typedef struct httpasm_quic_config {
     uint32_t slow_start;                /* (5c) the slow start a connection (and each new path) opens
                                            with, HTTPASM_QUIC_SLOW_START_* (0: the controller's own;
                                            config_init writes the one it stands for) */
+    uint32_t flight;                    /* (5e) the Application space's packets in flight at once -
+                                           the records a connection keeps of them (0: 256;
+                                           HTTPASM_QUIC_FLIGHT_MIN to _MAX): the window's ceiling in
+                                           packets, whatever the controller - 256 datagrams of 1,200
+                                           octets carry 30 Mbit/s over an 80 ms round trip at most.
+                                           Each packet costs a connection 64 octets of memory and its
+                                           frame records 2 x 24 (the frame ring the next power of two
+                                           at or above twice the flight): size it to the paths' bandwidth
+                                           times round trip, plus the bottleneck's queue */
     httpasm_tls13_replay *resume_claims;    /* (5d) a server's with HTTPASM_QUIC_CF_RESUME: the claims
                                            register - a filter of the caller's
                                            (httpasm_tls13_replay_init, its clock the connections'
@@ -7025,9 +7044,9 @@ typedef struct httpasm_quic_connection {
  * HTTPASM_QUIC_POOL_BLOCK blocks), datagram_room 0 4,096 when params.max_datagram_frame_size is
  * set (else it stays 0); (4c) ids 0 becomes 4, mtu 0 1,500, steer_inverse M's inverse (0 without
  * steering), and a preferred_address's ID length cid_length; (5b) cc 0 the controller the default
- * stands for (HTTPASM_QUIC_CC_NEWRENO); (5c) slow_start 0 the controller's own
+ * stands for ((5e) HTTPASM_QUIC_CC_CUBIC); (5c) slow_start 0 the controller's own
  * (HTTPASM_QUIC_SLOW_START_HYSTART for CUBIC, _STANDARD for NewReno); (5d) resume_lifetime 0 five
- * minutes (300,000,000 us). Returns 0; -1 for a role
+ * minutes (300,000,000 us); (5e) flight 0 256. Returns 0; -1 for a role
  * without its TLS configuration (or with the other's), a TLS configuration without
  * HTTPASM_TLS_QUIC, an unknown flag, a connection ID length past 20, no random source, versions other than 1 and 2 or
  * a first version not among them, a server without its reset key, a crypto_room under 4,096,
@@ -7040,7 +7059,8 @@ typedef struct httpasm_quic_connection {
  * HTTPASM_QUIC_IDS_MAX, an mtu outside HTTPASM_QUIC_MTU_MIN-65,535, an even steer, a steer_shift
  * outside 1-31, a worker of 2^(32 - steer_shift) or more, or steering with IDs under 4 octets, or
  * (5b) a cc that names no controller, or (5c) a slow_start that names no slow start, or (5d)
- * HTTPASM_QUIC_CF_RESUME for a client, or without a token_key or resume_claims. */
+ * HTTPASM_QUIC_CF_RESUME for a client, or without a token_key or resume_claims, or (5e) a flight
+ * outside HTTPASM_QUIC_FLIGHT_MIN-_MAX. */
 int httpasm_quic_config_init(httpasm_quic_config *config);
 
 /* Starts a client connection in memory[0..length) (config->memory octets at least) towards the
@@ -7268,7 +7288,8 @@ int httpasm_quic_probe(httpasm_quic_connection *c, const httpasm_quic_path *path
 int httpasm_quic_migrate(httpasm_quic_connection *c, const httpasm_quic_path *path, uint64_t now);
 
 /* (4c) The largest datagram the active path carries now: DPLPMTUD's PLPMTU (RFC 8899 4.4), 1,200
- * octets until a probe raises it, config.mtu less the IP and UDP headers at most. */
+ * octets until a probe raises it - (5e) and again after a black hole -, config.mtu less the IP and
+ * UDP headers at most. */
 size_t httpasm_quic_max_datagram(const httpasm_quic_connection *c);
 
 /* (4d) Our key update (RFC 9001 6): from the next packet on, 1-RTT packets go under the next

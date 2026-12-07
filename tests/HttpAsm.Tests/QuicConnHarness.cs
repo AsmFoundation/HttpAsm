@@ -445,6 +445,18 @@ internal sealed unsafe class QuicEndpoint : IDisposable
     /// call that gave them, as a reader that handles data as it comes does - so flow control opens with use.</summary>
     public bool AutoConsume { get; set; }
 
+    /// <summary>(5e) Whether each call's events are copied and kept in <see cref="Events"/> (the default). False - the
+    /// network simulator's transfers of hundreds of megabytes - copies and keeps nothing: <see cref="Observe"/> sees each
+    /// event in place, <see cref="AutoConsume"/> still reports stream octets consumed, and the calls answer empty lists.
+    /// Footgun: <see cref="Events"/> and <see cref="Delivered"/> then know nothing of what came.</summary>
+    public bool KeepEvents { get; set; } = true;
+
+    /// <summary>(5e) Called with every event as the library wrote it, before it is copied (when kept) and before its octets
+    /// are reported consumed (null: none) - the simulator's applications read and check stream data in place. Footgun: an
+    /// event's Data points into the connection or the datagram, valid during the callback alone; a callback may write to
+    /// streams, but must not call back into the connection's receive, send or expire.</summary>
+    public Action<QuicEvent>? Observe { get; set; }
+
     /// <summary>The last httpasm_quic_send's answer.</summary>
     public long SendAnswer { get; private set; }
 
@@ -756,6 +768,21 @@ internal sealed unsafe class QuicEndpoint : IDisposable
         return Native.QuicStreamWrite(connection, stream, copy.Pointer, (nuint)data.Length, fin ? 1 : 0);
     }
 
+    /// <summary>
+    /// (5e) httpasm_quic_stream_write over the caller's own native octets, with no copy - the simulator's senders write one
+    /// pattern buffer again and again, which a copy per write (<see cref="Write"/>) would turn into gigabytes kept until the
+    /// endpoint goes.
+    /// </summary>
+    /// <remarks>Footgun: the octets must stay valid and unchanged until the library reports them acknowledged
+    /// (HTTPASM_QUIC_EVENT_ACKED) or the endpoint is disposed - the library reads them again for every retransmission.</remarks>
+    /// <param name="stream">The stream.</param>
+    /// <param name="data">The octets.</param>
+    /// <param name="length">Their count.</param>
+    /// <param name="fin">The stream's FIN after them.</param>
+    /// <returns>Its answer: 0, or the library's refusal (a full segment ring among them: config.segments).</returns>
+    public int WriteNative(ulong stream, byte* data, nuint length, bool fin = false) =>
+        Native.QuicStreamWrite(connection, stream, data, length, fin ? 1 : 0);
+
     /// <summary>httpasm_quic_stream_consumed (4b).</summary>
     /// <param name="stream">The stream.</param>
     /// <param name="octets">The octets consumed now.</param>
@@ -875,15 +902,36 @@ internal sealed unsafe class QuicEndpoint : IDisposable
         return answer > 0 ? (secret[..answer], (int)suite) : null;
     }
 
-    /// <summary>Copies the call's events out (their octets too) and keeps them in <see cref="Events"/>.</summary>
+    /// <summary>Copies the call's events out (their octets too) and keeps them in <see cref="Events"/> - or, (5e) with
+    /// <see cref="KeepEvents"/> false, only shows each to <see cref="Observe"/> - and reports stream octets consumed when
+    /// <see cref="AutoConsume"/> asks.</summary>
     /// <param name="answer">The call's answer: the events written, or -1.</param>
     /// <returns>The events.</returns>
     private List<QuicSeen> Collect(long answer)
     {
+        if (!KeepEvents)
+        {
+            // (5e) Lean: each event seen in place, then its octets consumed as AutoConsume asks - nothing copied or kept,
+            // so a transfer of any size costs no memory here.
+            for (long i = 0; i < answer; i++)
+            {
+                QuicEvent e = events[i];
+                Observe?.Invoke(e);
+                if (AutoConsume && e.Kind == QuicApi.EventStream && e.Length > 0
+                    && Native.QuicStreamConsumed(connection, e.A, e.Length) != 0)
+                {
+                    throw new InvalidOperationException($"stream {e.A}: {e.Length} octets delivered at {e.B} could not be consumed");
+                }
+            }
+
+            return [];
+        }
+
         List<QuicSeen> seen = [];
         for (long i = 0; i < answer; i++)
         {
             QuicEvent e = events[i];
+            Observe?.Invoke(e);
             byte[]? data = e.Data is null ? null : new ReadOnlySpan<byte>(e.Data, (int)e.Length).ToArray();
             seen.Add(new QuicSeen(e.Kind, e.Flags, e.A, e.B, data, e.Length));
         }

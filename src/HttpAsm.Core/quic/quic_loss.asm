@@ -48,6 +48,11 @@
 ; period (7.6.1). A packet of the path's ECN test declared lost counts toward the test's end (RFC 9000
 ; 13.4.2). The losses a full Initial or Handshake ring forces (quic_ack.asm's ha_quic_sent) tell the
 ; controller nothing: no network said anything.
+;
+; (5e) The second probe timeout in a row - nothing acknowledged for twice the backed-off period - is
+; DPLPMTUD's black hole when the active path's datagrams are larger than BASE_PLPMTU (RFC 8899 4.3's
+; third indicator): quic_path.asm's ha_quic_pmtu_black_hole returns the PLPMTU to 1,200 octets before
+; the probes the timeout owes are built, so they get through a path that lost its larger MTU.
 ; =============================================================================
 default rel
 %include "httpasm_core.inc"
@@ -60,6 +65,7 @@ extern ha_quic_cc_persistent
 extern ha_quic_cc_pc_period
 extern ha_quic_ecn_lost
 extern ha_quic_cr_sent
+extern ha_quic_pmtu_black_hole
 
 QL_PACKET_THRESHOLD equ 3                   ; kPacketThreshold (RFC 9002 6.1.1-1#1: never less than 3)
 QL_GRANULARITY      equ 1000                ; kGranularity, microseconds (6.1.2-6#2: 1 ms)
@@ -67,6 +73,9 @@ QL_INITIAL_RTT      equ 333000              ; kInitialRtt, microseconds (6.2.2-1
 QL_PTO_PROBES       equ 2                   ; probes in the space whose PTO ran out (6.2.4-1#2: up to two
                                             ; datagrams, so one loss cannot make the next PTO expire too)
 QL_PERIOD_MAX       equ 1 << 62             ; a backed-off period saturates here rather than wrap
+QL_BLACK_HOLE       equ 2                   ; (5e) the probe timeouts in a row that read as a black hole when
+                                            ; the PLPMTU is above BASE_PLPMTU (the first is often a lost
+                                            ; tail alone; the second, nothing acknowledged for three periods)
 
 section .text
 
@@ -773,6 +782,12 @@ ha_quic_loss_expire:
     jb      .space
 .backoff:
     inc     dword [rbx + ha_quic_conn.pto_count]
+    ; (5e) The second timeout in a row on a path above BASE_PLPMTU: a black hole - the PLPMTU falls to
+    ; 1,200 octets before quic_send.asm builds the probes owed (a client's anti-deadlock timeout comes
+    ; before any search: its path is at BASE_PLPMTU, and the call changes nothing).
+    cmp     dword [rbx + ha_quic_conn.pto_count], QL_BLACK_HOLE
+    jb      .armed
+    call    ha_quic_pmtu_black_hole         ; (rcx, rdx)
 .armed:
     pop     r14
     pop     r13

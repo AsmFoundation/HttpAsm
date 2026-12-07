@@ -64,8 +64,11 @@ internal static unsafe class QuicLoss
     /// <summary>SF_DISCARDED: the space's keys discarded.</summary>
     private const uint SpaceDiscarded = 0x0002;
 
-    /// <summary>.sframe_count (4b): the frame records in use (HA_QUIC_SFRAMES, 512, at most).</summary>
+    /// <summary>.sframe_count (4b): the frame records in use (.sframe_mask + 1 at most: 512 for the default flight).</summary>
     private const int FrameRecordsAt = 5684;
+
+    /// <summary>(5e) .sframe_mask: the frame ring's records less 1 (in 5d's padding, after .cr_flags).</summary>
+    private const int FrameMaskAt = 8956;
 
     /// <summary>ha_quic_space.sent: the records' ring.</summary>
     private const int SentAt = 72;
@@ -178,6 +181,24 @@ internal static unsafe class QuicLoss
     /// <param name="e">The connection.</param>
     /// <returns>The count.</returns>
     public static uint FrameRecords(QuicEndpoint e) => *(uint*)(e.Connection + FrameRecordsAt);
+
+    /// <summary>(5e) The frame ring's size less 1: the next power of two at or above twice config.flight, less 1 (511 for
+    /// the default 256).</summary>
+    /// <param name="e">The connection.</param>
+    /// <returns>The mask.</returns>
+    public static uint FrameMask(QuicEndpoint e) => *(uint*)(e.Connection + FrameMaskAt);
+
+    /// <summary>(5e) The frame ring's head: the index of its oldest record in use (.sframe_head, before .sframe_count).</summary>
+    /// <param name="e">The connection.</param>
+    /// <returns>The index.</returns>
+    public static uint FrameHead(QuicEndpoint e) => *(uint*)(e.Connection + FrameRecordsAt - 4);
+
+    /// <summary>(5e) A space's ring of sent records: its capacity (the Application space's is config.flight).</summary>
+    /// <param name="e">The connection.</param>
+    /// <param name="space">The space.</param>
+    /// <returns>The records it holds at most.</returns>
+    public static uint SentCapacity(QuicEndpoint e, int space) =>
+        *(uint*)(e.Connection + SpacesAt + (space * SpaceSize) + SentCapacityAt);
 
     /// <summary>The latest RTT sample (RFC 9002 5.1).</summary>
     /// <param name="e">The connection.</param>

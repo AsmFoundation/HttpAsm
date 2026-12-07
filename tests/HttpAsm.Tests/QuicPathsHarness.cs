@@ -283,6 +283,15 @@ internal static unsafe class QuicPaths
     /// <summary>A slot's DPLPMTUD timer: the next probe's time, its PROBE_TIMER, or the PMTU_RAISE_TIMER.</summary>
     private const int PathProbeAtAt = 128;
 
+    /// <summary>(5e) A slot's .probe_count: DPLPMTUD's PROBE_COUNT, probes in a row not acknowledged.</summary>
+    private const int PathProbeCountAt = 55;
+
+    /// <summary>(5e) A slot's .mtu_hi: the search's top - MAX_PLPMTU, or a failed size less 1.</summary>
+    private const int PathMtuTopAt = 144;
+
+    /// <summary>(5e) A slot's .probed: PROBED_SIZE of the probe in flight (0: none).</summary>
+    private const int PathProbedAt = 148;
+
     /// <summary>The Application space's next packet number (the spaces at 4160, 104 octets each, next_pn first).</summary>
     private const int ApplicationNextPnAt = 4160 + 2 * 104;
 
@@ -386,6 +395,32 @@ internal static unsafe class QuicPaths
     {
         byte* s = e.Connection + PathsAt + slot * PathSize;
         return (s[PathMtuStateAt], *(uint*)(s + PathMtuAt), *(uint*)(s + PathMtuMaxAt), *(ulong*)(s + PathProbeAtAt));
+    }
+
+    /// <summary>(5e) A slot's search beyond <see cref="Pmtu"/>: its top (MAX_PLPMTU, or a failed size less 1), the probe in
+    /// flight's size (0: none) and PROBE_COUNT.</summary>
+    /// <param name="e">The connection.</param>
+    /// <param name="slot">The slot.</param>
+    /// <returns>The three.</returns>
+    public static (uint Top, uint Probed, int Count) PmtuSearch(QuicEndpoint e, int slot)
+    {
+        byte* s = e.Connection + PathsAt + slot * PathSize;
+        return (*(uint*)(s + PathMtuTopAt), *(uint*)(s + PathProbedAt), s[PathProbeCountAt]);
+    }
+
+    /// <summary>(5e) Puts a slot in mid-search (white-box: SEARCHING, a probe of <paramref name="probed"/> octets in flight,
+    /// <paramref name="count"/> failures in a row) - the state a black hole can find a search in, which a test cannot time
+    /// a probe timeout into otherwise. The caller keeps the values consistent with the slot's PLPMTU and MAX_PLPMTU.</summary>
+    /// <param name="e">The connection.</param>
+    /// <param name="slot">The slot.</param>
+    /// <param name="probed">PROBED_SIZE (0: none in flight).</param>
+    /// <param name="count">PROBE_COUNT.</param>
+    public static void SetPmtuSearch(QuicEndpoint e, int slot, uint probed, int count)
+    {
+        byte* s = e.Connection + PathsAt + slot * PathSize;
+        s[PathMtuStateAt] = 1;
+        *(uint*)(s + PathProbedAt) = probed;
+        s[PathProbeCountAt] = (byte)count;
     }
 
     /// <summary>Sets a slot's PLPMTU and ends its search (white-box: SEARCH_COMPLETE, no raise timer): what a test whose

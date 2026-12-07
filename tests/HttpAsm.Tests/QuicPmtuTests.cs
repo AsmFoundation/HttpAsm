@@ -814,7 +814,10 @@ public sealed unsafe class QuicPmtuTests
     /// still holds the probe in flight raises the PLPMTU (RFC 8899 3-5.5: the path carried that size after all) and starts
     /// nothing: the search stays ended. The link chatters until the search's last probe went; from that round on nothing
     /// of the server's reaches the client - no acknowledgment past the probe, so recovery declares it lost by neither
-    /// threshold (M4 step 5a: detection needs one) - and the client's timers run until the probe's timer ends the search.
+    /// threshold (M4 step 5a: detection needs one) - and the client's timers run until the search ends. (M4 step 5e: a
+    /// stretch with nothing acknowledged is a black hole to the client - at its second probe timeout in a row its PLPMTU
+    /// fell from 1,336 to BASE_PLPMTU and its search ran again below 1,336, every probe lost, ending at 1,200; the late
+    /// answer still raises the PLPMTU past both, to the probe's 1,353.)
     /// </summary>
     [Fact]
     [Requirement("RFC8899-3-5.5")]
@@ -880,7 +883,7 @@ public sealed unsafe class QuicPmtuTests
                 }
             }
 
-            Assert.Equal((Complete, 1336u), (Pmtu(c).State, Pmtu(c).Mtu));
+            Assert.Equal((Complete, 1200u), (Pmtu(c).State, Pmtu(c).Mtu));                      // (5e: the black hole)
             Assert.Equal(0, QuicLoss.Record(c, QuicLoss.Application, probe)!.Value.Flags & QuicLoss.Released);   // (in flight)
             c.Receive(QuicPaths.ToClient(link, 900, AckOne(probe)), link.Now);
             Assert.Equal((Complete, 1353u), (Pmtu(c).State, Pmtu(c).Mtu));
@@ -1067,6 +1070,120 @@ public sealed unsafe class QuicPmtuTests
             Assert.Equal([1336], sent.Select(x => x.Datagram.Length));  // the probe alone
             Assert.Equal(1UL, key->Sealed);                             // the next generation's first packet
             Assert.Equal(1, QuicKeys.WritePhase(c));
+        }
+    }
+
+    /// <summary>
+    /// A black hole (M4 step 5e; RFC 8899 4.3's third indicator, 3-5.3): a client that found 1,472 sends 20,000 octets into
+    /// a path whose MTU has dropped to 1,280 - every datagram it sends vanishes. Its first probe timeout leaves the PLPMTU at
+    /// 1,472 (a lost tail alone could bring one); the second in a row - nothing acknowledged for three periods - takes the
+    /// path for a black hole: the PLPMTU returns to BASE_PLPMTU (8899 5.2; 4.6.2-6.6.1.1: "to avoid unnecessary packet loss
+    /// when a black hole is encountered") before the probes owed are built, the search starts again with its top under the
+    /// size that vanished (1,471), its first probe a PROBE_TIMER away. The probes then go in 1,200-octet datagrams, the
+    /// server answers, and the 20,000 octets arrive; the search, run in the idle time after, ends under 1,280.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC8899-3-5.3")]
+    public void FallsToBaseInABlackHole()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        (QuicLink link, QuicSide client, QuicSide server) = Linked(world, 1500);
+        using (client)
+        using (server)
+        using (link)
+        {
+            QuicEndpoint c = link.Client;
+            int slot = QuicPaths.ActiveSlot(c);
+            Assert.Equal((Complete, 1472u), (Pmtu(c).State, Pmtu(c).Mtu));
+            link.PathMtu = 1280;
+            long stream = c.OpenStream();
+            Assert.Equal(0, c.Write((ulong)stream, new byte[20_000], fin: true));
+            for (int i = 0; i < 64 && QuicLoss.PtoCount(c) < 2; i++)
+            {
+                foreach ((byte[] d, QuicPath p) in c.SendAll(link.Now))
+                {
+                    Assert.True(d.Length > 1280, $"{d.Length}");        // (sized to the old PLPMTU: all lost)
+                    link.Cross(true, d, p);
+                }
+
+                link.Now = Math.Max(link.Now, c.Deadline());
+                c.Expire(link.Now);
+                if (QuicLoss.PtoCount(c) == 1)
+                {
+                    Assert.Equal((Complete, 1472u), (Pmtu(c).State, Pmtu(c).Mtu));
+                }
+            }
+
+            Assert.Equal(2u, QuicLoss.PtoCount(c));
+            Assert.Equal((Searching, 1200u, 1472u, link.Now + 1_000_000), Pmtu(c));
+            Assert.Equal((1471u, 0u, 0), QuicPaths.PmtuSearch(c, slot));
+            List<(byte[] Datagram, QuicPath Path)> probes = c.SendAll(link.Now);
+            Assert.NotEmpty(probes);
+            Assert.All(probes, x => Assert.True(x.Datagram.Length <= 1200, $"{x.Datagram.Length}"));
+            foreach ((byte[] d, QuicPath p) in probes)
+            {
+                link.Cross(true, d, p);
+            }
+
+            link.Run(rounds: 512);
+            Assert.Equal(20_000, link.Server!.Delivered((ulong)stream).Data.Length);
+            Assert.InRange(Pmtu(c).Mtu, 1200u, 1280u);
+        }
+    }
+
+    /// <summary>
+    /// What a black hole leaves as it is, and what it takes (M4 step 5e): a path at BASE_PLPMTU already keeps its state
+    /// through any number of probe timeouts - there is no smaller size (8899 5.2's ERROR state is a dead path to QUIC, which
+    /// the idle timeout ends); a search caught with a probe in flight and two failures behind it starts over - the probe
+    /// forgotten as this search's (PROBED_SIZE 0), PROBE_COUNT 0 - its top under the PLPMTU that vanished.
+    /// </summary>
+    /// <param name="at">The case: "base" or "probe in flight".</param>
+    [Theory]
+    [InlineData("base")]
+    [InlineData("probe in flight")]
+    [Requirement("RFC8899-3-5.3")]
+    public void KeepsOrRestartsTheSearchInABlackHole(string at)
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        (QuicLink link, QuicSide client, QuicSide server) = Linked(world, at == "base" ? QuicApi.MtuMin : 1500u);
+        using (client)
+        using (server)
+        using (link)
+        {
+            QuicEndpoint c = link.Client;
+            int slot = QuicPaths.ActiveSlot(c);
+            (int State, uint Mtu, uint Max, ulong At) before = Pmtu(c);
+            if (at != "base")
+            {
+                QuicPaths.SetPmtuSearch(c, slot, 1472, 2);
+                before = Pmtu(c);
+            }
+
+            Assert.Equal(0, c.Write((ulong)c.OpenStream(), new byte[5_000], fin: true));
+            for (int i = 0; i < 64 && QuicLoss.PtoCount(c) < 3; i++)
+            {
+                foreach ((byte[] d, QuicPath p) in c.SendAll(link.Now))
+                {
+                    QuicPaths.Lose(link, true, d, p);
+                }
+
+                link.Now = Math.Max(link.Now, c.Deadline());
+                c.Expire(link.Now);
+            }
+
+            Assert.Equal(3u, QuicLoss.PtoCount(c));
+            if (at == "base")
+            {
+                Assert.Equal(before, Pmtu(c));
+                Assert.Equal((Complete, 1200u), (Pmtu(c).State, Pmtu(c).Mtu));
+            }
+            else
+            {
+                Assert.Equal((Searching, 1200u), (Pmtu(c).State, Pmtu(c).Mtu));
+                Assert.Equal((1471u, 0u, 0), QuicPaths.PmtuSearch(c, slot));
+            }
         }
     }
 }
