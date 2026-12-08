@@ -897,7 +897,10 @@ free_server:
 ; (ha_h2_completion drops the answer). Until 2026-12-07 the first answer freed the zombie: the
 ; next one read the freed connection and freed it again, and the detached streams were lost
 ; (ServerTests.FreesAnHttp2ZombieOnceAfterItsLastAnswerAtDestroy, under run-linux.sh's checked
-; allocator: the plain one let the double free pass).
+; allocator: the plain one let the double free pass). (M4 step 8) Taken in posting order, as
+; handle_completions takes them: a promise (EK_H2_PROMISE) must come before its promised exchange's
+; answer, posted after it - newest first, the answer would find its stream neither counted nor
+; detached, and be written to a zombie whose HTTP/2 state is gone.
 ;   In: rdi = server (stopped). Clobbers every caller-saved register.
 ; -----------------------------------------------------------------------------
 align 16
@@ -917,7 +920,16 @@ drain_queues:
     imul    rcx, r13, worker_size
     xor     eax, eax
     xchg    rax, [r12 + rcx + worker.queue] ; atomic: a late answer may still be pushing
+    ; The stack is newest first: reversed into posting order (handle_completions' loop).
+    xor     r14d, r14d
+.reverse:
+    test    rax, rax
+    jz      .completion
+    mov     rcx, [rax + completion.next]
+    mov     [rax + completion.next], r14
     mov     r14, rax
+    mov     rax, rcx
+    jmp     .reverse
 .completion:
     test    r14, r14
     jz      .next_worker
@@ -928,10 +940,24 @@ drain_queues:
     ; HTTP/3's through h3.asm alike.
     cmp     dword [r15 + completion.kind], EK_QUIC
     je      .hq
+    cmp     dword [r15 + completion.kind], EK_H2_PROMISE
+    je      .promise
     cmp     dword [r15 + completion.kind], EK_H3
     jne     .tcp
     mov     rdi, r15
     call    ha_h3_drop
+    jmp     .free_completion
+.promise:
+    ; (M4 step 8) An HTTP/2 promise posted after the stop (httpasm_exchange_push on an exchange
+    ; deferred across it) is no answer: nothing owed is counted down. ha_h2_promised counts the
+    ; promised exchange's own answer up and, the connection being a zombie (every connection that
+    ; owes an answer at the drain is one), detaches the promised stream - so its answer, when it
+    ; is in this queue too, frees the stream (ha_h2_completion) and counts down as any. Taken for an
+    ; answer, the promise counted the zombie's owed answers down one too many: the zombie was freed
+    ; while the answer it still owed waited behind, which then read it and freed it again.
+    mov     rdi, [r15 + completion.conn]
+    mov     rsi, r15
+    call    ha_h2_promised
     jmp     .free_completion
 .hq:
     mov     rdi, r15
@@ -2122,7 +2148,9 @@ read_ready:
 
 ; -----------------------------------------------------------------------------
 ; handle_completions: takes every response other threads posted for deferred exchanges, in
-; posting order, and answers with each.
+; posting order, and answers with each - (M4 step 8) and every HTTP/2 promise they posted
+; (EK_H2_PROMISE: ha_h2_promised), in that same order, so a promise goes before any answer
+; posted after it.
 ;   In: rbx = worker. Keeps rbx, rbp, r12-r15 (r13-r15 saved here). Clobbers the caller-saved
 ;   registers.
 ; -----------------------------------------------------------------------------
@@ -2156,6 +2184,8 @@ handle_completions:
     je      .quic
     cmp     dword [r15 + completion.kind], EK_H3
     je      .h3
+    cmp     dword [r15 + completion.kind], EK_H2_PROMISE
+    je      .promise
     mov     r13, [r15 + completion.conn]
     dec     dword [r13 + conn.deferred]     ; one answer fewer outstanding on its connection
     cmp     qword [r15 + completion.stream], 0
@@ -2225,6 +2255,22 @@ handle_completions:
     call    ha_h3_completion                ; (likewise)
     mov     rdi, r15
     call    free wrt ..plt
+    jmp     .reversed
+.promise:
+    ; (M4 step 8) An HTTP/2 promise posted from another thread (httpasm_exchange_push after a
+    ; defer): no answer, so nothing is counted down - the promised exchange's own answer is owed
+    ; from now on (ha_h2_promised counts it up). The PUSH_PROMISE leaves with the connection's
+    ; output; a zombie's promise is detached instead, its client gone.
+    mov     r13, [r15 + completion.conn]
+    mov     rdi, r13
+    mov     rsi, r15
+    call    ha_h2_promised
+    mov     rdi, r15
+    call    free wrt ..plt
+    test    dword [r13 + conn.flags], C_ZOMBIE
+    jnz     .reversed
+    mov     rdi, r13
+    call    ha_conn_drive
     jmp     .reversed
 .out:
     pop     r15

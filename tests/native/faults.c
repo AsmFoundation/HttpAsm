@@ -15,7 +15,9 @@
  * carrying a deferred request and an upload whose head continues in a CONTINUATION frame, whose
  * 20 KB body comes in two DATA frames and which ends with trailers; and one asking for an answer
  * whose 64 KB head takes CONTINUATION frames and for a 256 KiB answer past its stream's first
- * window (the rest waits, copied, for the WINDOW_UPDATE that follows). (Since 7c QUIC comes
+ * window (the rest waits, copied, for the WINDOW_UPDATE that follows); (M4 step 8) and one asking
+ * for pushes: two promised in its handler (one answered at once, one from a thread), one promised
+ * from a thread after a defer (the promise posted to the worker). (Since 7c QUIC comes
  * before HTTP/2: the worker's decoding scratch, which HTTP/2 and HTTP/3 share, is made by the
  * worker's first connection of either - here HTTP/3's, so its allocations fail in turn there,
  * and HTTP/2's on the HTTPS server below, whose HTTP/2 over TLS is its first.) Then the
@@ -511,6 +513,34 @@ static void *answer_big_later(void *exchange)
     return NULL;
 }
 
+/* (M4 step 8) The promised requests: GET of each path (the authority and scheme the exchange's own). */
+static const httpasm_request pushed = { .method = (const uint8_t *)"GET", .method_length = 3,
+                                        .target = (const uint8_t *)"/pushed", .target_length = 7 };
+static const httpasm_request pushed_later = { .method = (const uint8_t *)"GET", .method_length = 3,
+                                              .target = (const uint8_t *)"/pushed-later", .target_length = 13 };
+static const httpasm_request pushed_posted = { .method = (const uint8_t *)"GET", .method_length = 3,
+                                               .target = (const uint8_t *)"/pushed-posted", .target_length = 14 };
+/* (M4 step 8) A promise whose field block outgrows everything the worker framed before it (/large-head's 64 KB head
+ * included): its encoding grows the worker's scratch and its PUSH_PROMISE and CONTINUATIONs the connection's output, so
+ * both allocations are h2_promise's own and fail in turn (set up by build_messages: the field's value). */
+static uint8_t push_large_value[80000];
+static const httpasm_field push_large_field = { (const uint8_t *)"x-large", push_large_value, 7, sizeof push_large_value, 0, 0, 0 };
+static const httpasm_request pushed_large = { .method = (const uint8_t *)"GET", .method_length = 3,
+                                              .target = (const uint8_t *)"/pushed-large", .target_length = 13,
+                                              .fields = (httpasm_field *)&push_large_field, .field_count = 1 };
+
+/* push_later: (M4 step 8) from a thread of its own, a deferred exchange pushes /pushed-posted - the promise posted to the
+ * worker (h2.asm's ha_h2_push off the worker) - and answers the promise, then the exchange (respond_later, both). A push
+ * refused under injection (NULL) leaves the exchange answerable: it is answered all the same. Returns NULL. */
+static void *push_later(void *exchange)
+{
+    httpasm_exchange *promise = httpasm_exchange_push(exchange, &pushed_posted);
+    if (promise != NULL)
+        respond_later(promise, NULL, 0, (const uint8_t *)"posted", 6);
+    respond_later(exchange, NULL, 0, (const uint8_t *)"ok", 2);
+    return NULL;
+}
+
 /* target_is: whether the request-target (or :path) is exactly path. */
 static int target_is(const httpasm_request *r, const char *path)
 {
@@ -549,6 +579,31 @@ static void handler(void *context, httpasm_exchange *exchange)
     } else if (target_is(r, "/large-head")) {
         static const httpasm_field large = { (const uint8_t *)"x-large", large_value, 7, sizeof large_value, 0, 0, 0 };
         httpasm_exchange_respond(exchange, 200, &large, 1, (const uint8_t *)"ok", 2);
+    } else if (target_is(r, "/push")) {
+        /* (M4 step 8) Three pushes in the handler - /pushed and /pushed-large (an 80 KB promise) answered at once,
+         * /pushed-later deferred and answered from a thread of its own (inline when none can be made) - then the page:
+         * a refused push (NULL) changes nothing. */
+        httpasm_exchange *now = httpasm_exchange_push(exchange, &pushed);
+        if (now != NULL)
+            httpasm_exchange_respond(now, 200, NULL, 0, (const uint8_t *)"pushed", 6);
+        httpasm_exchange *large = httpasm_exchange_push(exchange, &pushed_large);
+        if (large != NULL)
+            httpasm_exchange_respond(large, 200, NULL, 0, (const uint8_t *)"large", 5);
+        httpasm_exchange *promise = httpasm_exchange_push(exchange, &pushed_later);
+        if (promise != NULL && httpasm_exchange_defer(promise) == 0) {
+            pthread_t t;
+            if (pthread_create(&t, NULL, answer_later, promise) == 0)
+                pthread_detach(t);
+            else
+                answer_later(promise);
+        }
+        httpasm_exchange_respond(exchange, 200, NULL, 0, (const uint8_t *)"ok", 2);
+    } else if (target_is(r, "/push-later") && httpasm_exchange_defer(exchange) == 0) {
+        pthread_t t;                            /* (M4 step 8) the push from another thread: push_later */
+        if (pthread_create(&t, NULL, push_later, exchange) == 0)
+            pthread_detach(t);
+        else
+            push_later(exchange);
     } else if (later != NULL && httpasm_exchange_defer(exchange) == 0) {
         pthread_t t;
         if (pthread_create(&t, NULL, later, exchange) == 0)
@@ -603,6 +658,8 @@ static unsigned char h2_more[21 << 10];
 static size_t h2_more_length;
 static unsigned char h2_window[256];
 static size_t h2_window_length;
+static unsigned char h2_push[256];          /* (M4 step 8) the HTTP/2 connection that asks for pushes */
+static size_t h2_push_length;
 
 /* put_frame_into: appends an HTTP/2 frame (RFC 9113 4.1) to a message being built.
  *   message, length  the message and its length so far (advanced past the frame);
@@ -705,6 +762,8 @@ static void build_messages(void)
      * lets the rest of /big go. */
     for (size_t i = 0; i < sizeof large_value; i++)
         large_value[i] = 'l';
+    for (size_t i = 0; i < sizeof push_large_value; i++)
+        push_large_value[i] = 'p';
     static const unsigned char raise[] = { 0x00, 0x10, 0x00, 0x00 };              /* 1 MiB */
     memcpy(h2_window, preface, sizeof preface - 1);
     h2_window_length = sizeof preface - 1;
@@ -715,6 +774,17 @@ static void build_messages(void)
     static const unsigned char big[] = { 0x82, 0x86, 0x04, 4, '/', 'b', 'i', 'g', 0xbe };
     put_frame_into(h2_window, &h2_window_length, 1, 0x05, 3, big, sizeof big);      /* HEADERS, END_STREAM */
     put_frame_into(h2_window, &h2_window_length, 8, 0, 3, raise, sizeof raise);     /* WINDOW_UPDATE, stream 3 */
+
+    /* (M4 step 8) The HTTP/2 connection that asks for pushes: stream 1 GET /push (two promises made in the handler, the
+     * second answered from a thread), stream 3 GET /push-later (deferred; its promise posted from a thread). Push is on:
+     * the SETTINGS names none, and SETTINGS_ENABLE_PUSH starts at 1. */
+    memcpy(h2_push, preface, sizeof preface - 1);
+    h2_push_length = sizeof preface - 1;
+    put_frame_into(h2_push, &h2_push_length, 4, 0, 0, "", 0);                       /* SETTINGS */
+    static const unsigned char push[] = { 0x82, 0x86, 0x04, 5, '/', 'p', 'u', 's', 'h', 0x41, 1, 'a' };
+    put_frame_into(h2_push, &h2_push_length, 1, 0x05, 1, push, sizeof push);        /* HEADERS, END_STREAM */
+    static const unsigned char push_later_head[] = { 0x82, 0x86, 0x04, 11, '/', 'p', 'u', 's', 'h', '-', 'l', 'a', 't', 'e', 'r', 0xbe };
+    put_frame_into(h2_push, &h2_push_length, 1, 0x05, 3, push_later_head, sizeof push_later_head); /* HEADERS */
 }
 
 /* ---- HTTPS (M2 step 5): the TLS layers under the same failures. */
@@ -1121,7 +1191,14 @@ static int cleartext_steps(void)
     step_enter("HTTP/2 /defer, a CONTINUATION, DATA and trailers");
     exchange_raw(port, h2_more, h2_more_length);
     step_enter("HTTP/2 /large-head and /big past its window");
-    exchange_raw(port, h2_window, h2_window_length);
+    ssize_t windowed = exchange_raw(port, h2_window, h2_window_length);
+    /* (M4 step 8; entered whatever came before, so the steps after keep their numbers) Run only when the step before it
+     * was answered: under a failure that keeps the server from answering - accept4's EMFILE, lasting - its connection
+     * would wait its whole second too, and the scenario's waits are what the child's 20 s alarm allows already (the
+     * push step's second was what first passed it). */
+    step_enter("HTTP/2 /push and /push-later: promises in the handler and from a thread");
+    if (windowed > 0)
+        exchange_raw(port, h2_push, h2_push_length);
     step_enter("the client's requests");
     int result = 0;
     httpasm_client *c = httpasm_client_connect(htonl(INADDR_LOOPBACK), port, 3000, &error);

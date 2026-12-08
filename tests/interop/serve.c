@@ -10,6 +10,9 @@
  *                     came in 0-RTT): what a person in a browser checks;
  *   GET /bytes/N      N octets of 'x' (16 MiB at most): throughput;
  *   POST /echo        the body back;
+ *   GET /push         (M4 step 8) server push: /pushed.css promised first (HTTP/2 and HTTP/3; nothing
+ *                     where the version has no push or the client refuses it) and answered with
+ *                     "body{}", then a line saying whether it was;
  *   anything else     the small page.
  *
  * Options (each a word and its value, any order):
@@ -296,6 +299,19 @@ static void handler(void *context, httpasm_exchange *exchange)
         size_t length = 0;
         const uint8_t *body = httpasm_exchange_body(exchange, &length);
         httpasm_exchange_respond(exchange, 200, NULL, 0, body, length);
+        return;
+    }
+    if (target_starts(r, "/push", &n) && r->target_length == n) {
+        /* (M4 step 8) A stylesheet promised before the page and answered at once; the page says whether it went (a
+           version without push, or a client refusing it, gets NULL: nothing promised). */
+        static const httpasm_request style = { .method = (const uint8_t *)"GET", .method_length = 3,
+                                               .target = (const uint8_t *)"/pushed.css", .target_length = 11 };
+        static const httpasm_field css = { (const uint8_t *)"content-type", (const uint8_t *)"text/css", 12, 8, 0, 0, 0 };
+        httpasm_exchange *promise = httpasm_exchange_push(exchange, &style);
+        if (promise != NULL)
+            httpasm_exchange_respond(promise, 200, &css, 1, (const uint8_t *)"body{}", 6);
+        const char *said = promise != NULL ? "pushed /pushed.css\n" : "pushed nothing\n";
+        httpasm_exchange_respond(exchange, 200, NULL, 0, (const uint8_t *)said, strlen(said));
         return;
     }
     /* the page: what this connection negotiated */

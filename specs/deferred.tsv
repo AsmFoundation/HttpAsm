@@ -42,13 +42,22 @@ RFC9113-9.2.2-2			option	no Appendix A suite is ever negotiated - the engine imp
 RFC9113-9.2.3-*			M2	HTTP/2's TLS 1.3 rules come with TLS 1.3
 RFC9113-A-1			option	as 9.2.2-2: none of the suites listed is ever negotiated (the engine implements none of them)
 RFC9113-10.6-3#*			design	the library compresses no content (no content coding of its own); HPACK keeps credentials out of its tables (RFC 7541 7.1, HpackTests)
-RFC9113-5.1-7.4.*			M4	the reserved stream states exist only with server push
-RFC9113-5.1-7.6.*			M4	the reserved stream states exist only with server push
-RFC9113-6.5.2-2.4.1#*			M4	SETTINGS_ENABLE_PUSH matters with server push: sent from M4, received by the HTTP/2 client (M5)
+RFC9113-5.1-7.6.*			M5	"reserved (remote)" is a push's client side: the HTTP/2 client that receives pushes comes with the HttpClient handler (M5); the server's side is M4 step 8's (H2PushTests)
+RFC9113-6.5.2-2.4.1#2			M5	a client that disabled push refuses a PUSH_PROMISE once acknowledged: the HTTP/2 client that receives pushes comes with the HttpClient handler (M5); the server's side is M4 step 8's (H2PushTests)
 RFC9113-6.5.2-2.4.3#4			M5	a client's view of a server's SETTINGS_ENABLE_PUSH: the HTTP/2 client comes with the HttpClient handler
-RFC9113-6.6-*			M4	PUSH_PROMISE is server push: sent from M4, received by the HTTP/2 client (M5); a client's PUSH_PROMISE is already refused (Http2FrameTests.RefusesMalformedFrames)
-RFC9113-8.4*			M4	server push: sent from M4, received by the HTTP/2 client (M5); a client's PUSH_PROMISE is already refused
-RFC9113-10.4-*			M4	the authority of pushed responses: server push
+RFC9113-6.6-4.8#2			M5	a PUSH_PROMISE's padding judged by its receiver: the HTTP/2 client that receives pushes comes with the HttpClient handler (M5); the server's side is M4 step 8's (H2PushTests)
+RFC9113-6.6-6.4.2#2			M5	a PUSH_PROMISE's field block interrupted, judged by its receiver: the HTTP/2 client that receives pushes comes with the HttpClient handler (M5); the server's side is M4 step 8's (H2PushTests)
+RFC9113-6.6-9#2			M5	an endpoint that disabled push refuses a PUSH_PROMISE (the server sets no SETTINGS_ENABLE_PUSH, and refuses every PUSH_PROMISE: RFC9113-8.4-10): the HTTP/2 client that receives pushes comes with the HttpClient handler (M5); the server's side is M4 step 8's (H2PushTests)
+RFC9113-6.6-12#*			M5	a PUSH_PROMISE's stream judged by its receiver: the HTTP/2 client that receives pushes comes with the HttpClient handler (M5); the server's side is M4 step 8's (H2PushTests)
+RFC9113-6.6-13			M5	a promised stream id judged by its receiver: the HTTP/2 client that receives pushes comes with the HttpClient handler (M5); the server's side is M4 step 8's (H2PushTests)
+RFC9113-6.6-14			M5	a PUSH_PROMISE's padding length judged by its recipient: the HTTP/2 client that receives pushes comes with the HttpClient handler (M5); the server's side is M4 step 8's (H2PushTests)
+RFC9113-8.4-7#*			M6	what an HTTP cache stores of a pushed response is a cache's rule: caches are among M6's roles (HttpAsm keeps none)
+RFC9113-8.4-5#2			M5	a promised request judged by the client: the HTTP/2 client that receives pushes comes with the HttpClient handler (M5); the server's side is M4 step 8's (H2PushTests)
+RFC9113-8.4-8#2			M5	a promise's authority judged by the client: the HTTP/2 client that receives pushes comes with the HttpClient handler (M5); the server's side is M4 step 8's (H2PushTests)
+RFC9113-8.4.1-4#3			M5	a promised request judged by the client: the HTTP/2 client that receives pushes comes with the HttpClient handler (M5); the server's side is M4 step 8's (H2PushTests)
+RFC9113-8.4.2-*			M5	a pushed response taken by the client: the HTTP/2 client that receives pushes comes with the HttpClient handler (M5); the server's side is M4 step 8's (H2PushTests)
+RFC9113-10.4-3			app	a multi-tenant server bounds its tenants' pushes: the library promises for the authority its caller names (by default the request's own, httpasm.h), so which tenant may name which authority is the application's
+RFC9113-10.4-4			M5	pushed responses an origin is not authoritative for are a client's to refuse: the HTTP/2 client that receives pushes comes with the HttpClient handler (M5); the server's side is M4 step 8's (H2PushTests)
 RFC9113-10.5-2			M5	a client that accepts pushes limits them: the HTTP/2 client comes with the HttpClient handler
 RFC9113-9.1.1-1			M5	reusing a connection for several authorities is a client's choice: the HTTP/2 client comes with the HttpClient handler
 RFC9113-8.3.1-2.3.3#3			M6	"other servers" than origin servers are intermediaries; an origin server may compare :authority and Host as it likes

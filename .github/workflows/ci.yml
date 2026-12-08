@@ -223,10 +223,10 @@ jobs:
         # over the sixteen server configurations: a script that fails fails the step
         run: bash tests/tlsfuzzer/run.sh Release
 
-      - name: Interop peers - the system's (GnuTLS, nginx, h2o; ninja for BoringSSL's bssl)
+      - name: Interop peers - the system's (GnuTLS, nginx, h2o, nghttp; ninja for BoringSSL's bssl)
         # (installing nginx and h2o starts their services on ports 80 and 443; the cases run their
-        # own instances on free ports)
-        run: sudo apt-get update -q && sudo apt-get install -y -q gnutls-bin nginx h2o ninja-build
+        # own instances on free ports; (M4 step 8) nghttp2-client's nghttp takes HTTP/2 pushes)
+        run: sudo apt-get update -q && sudo apt-get install -y -q gnutls-bin nginx h2o ninja-build nghttp2-client
 
       - name: Interop peers' builds (BoringSSL's bssl, rustls's examples, Playwright's browsers), cached by their pins
         # tests/interop/run.sh builds each only when its output is missing; the cache keeps them,

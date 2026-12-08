@@ -68,6 +68,8 @@ HTTPASM_REQUEST_UPGRADE         equ 0x0040  ; an Upgrade field was present (Http
 HTTPASM_REQUEST_CLOSE           equ 0x0080  ; Connection: close was present
 HTTPASM_REQUEST_EARLY_DATA      equ 0x0100  ; (HTTPS, M2 step 5) the request's head began in TLS 0-RTT
                                             ; data: replayable (RFC 8470: 425 unless harmless twice)
+HTTPASM_REQUEST_PUSHED          equ 0x0200  ; (M4 step 8) a request the server promised itself (server push:
+                                            ; httpasm_exchange_push) - its exchange answers a PUSH_PROMISE
 
 ; httpasm_request.method_id: the methods of RFC 9110 section 9.3, and PATCH (RFC 5789)
 HTTPASM_METHOD_GET              equ 1

@@ -710,6 +710,37 @@ httpasm_exchange_refuse:
     ret
 .end:
 
+; -----------------------------------------------------------------------------
+; httpasm_exchange *httpasm_exchange_push(httpasm_exchange *exchange, const httpasm_request *promised)
+;   (M4 step 8) Server push (httpasm.h): the promise goes out on the exchange's stream, and the
+;   promised exchange comes back to be answered. HTTP/2's side is h2.asm's (ha_h2_push: in the
+;   handler at once, after a defer posted to the worker). NULL for no promised request, for an
+;   exchange neither in its handler nor deferred (answered, or its answer posted: its stream may
+;   be ending), and where the version has no push: HTTP/1.1, hq-interop.
+;   Called from the exchange's own thread: its state is the caller's to read here (ha_h2_push
+;   claims a deferred one before posting).
+; -----------------------------------------------------------------------------
+global httpasm_exchange_push:function (httpasm_exchange_push.end - httpasm_exchange_push)
+align 16
+httpasm_exchange_push:
+    test    rsi, rsi
+    jz      .none
+    mov     eax, [rdi + exchange.state]
+    cmp     eax, X_IN_HANDLER
+    je      .answerable
+    cmp     eax, X_DEFERRED
+    jne     .none
+.answerable:
+    cmp     dword [rdi + exchange.kind], EK_TCP
+    jne     .none                           ; hq-interop (EK_QUIC) has no push; HTTP/3's is 8b's
+    cmp     qword [rdi + exchange.stream], 0
+    je      .none                           ; HTTP/1.1 has no push
+    jmp     ha_h2_push                      ; (a tail call: its answer is ours)
+.none:
+    xor     eax, eax
+    ret
+.end:
+
 section .rodata
 ; An HTTP/1.1 refusal's fields (httpasm_exchange_refuse), spelled as connection.asm's own refusals.
 s_content_type: db "Content-Type"

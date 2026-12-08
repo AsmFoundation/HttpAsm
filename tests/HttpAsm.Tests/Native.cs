@@ -3353,6 +3353,15 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_exchange_refuse")]
     internal static partial int ExchangeRefuse(nint exchange, ushort status, uint retryAfter);
 
+    /// <summary>(M4 step 8) httpasm_exchange *httpasm_exchange_push(exchange, promised): server push - a promise on the
+    /// exchange's stream, the promised exchange back to be answered (httpasm.h).</summary>
+    /// <param name="exchange">The exchange pushed on.</param>
+    /// <param name="promised">The promised request (method, target, authority, scheme, fields; the rest unread), or
+    /// null.</param>
+    /// <returns>The promised exchange, or 0 when nothing was promised.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_exchange_push")]
+    internal static partial nint ExchangePush(nint exchange, HttpRequest* promised);
+
     /// <summary>const httpasm_tls13_connection *httpasm_exchange_tls(const httpasm_exchange
     /// *exchange): HTTPS's state of the exchange's connection, or NULL on cleartext.</summary>
     /// <param name="exchange">The exchange.</param>

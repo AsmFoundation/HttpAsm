@@ -62,6 +62,7 @@ default rel
 %include "h2/h2.inc"
 %include "internal/driver.inc"
 %include "internal/keep.inc"                ; (M4 step 7c) h2_keep_head and h2_keep_tail: one text with HTTP/3's
+extern ha_notify_worker                     ; server.asm: (rdi = worker) (M4 step 8) a posted promise's wake
 
 
 section .rodata
@@ -74,6 +75,11 @@ s_content_length:   db "content-length"
 s_alt_svc:          db "alt-svc"        ; (M4 step 7d) the server's HTTP/3 advertisement (ha_h2_respond)
 s_content_type:     db "content-type"   ; the server's own answers explain themselves in
 s_text_plain:       db "text/plain"     ; plain text (h2_error_response)
+; (M4 step 8) A promised request's pseudo-fields (h2_push_stream: its records name these).
+s_method:           db ":method"
+s_scheme:           db ":scheme"
+s_authority:        db ":authority"
+s_path:             db ":path"
 
 section .text
 
@@ -498,6 +504,27 @@ h2_closed_how:
     ret
 
 ; -----------------------------------------------------------------------------
+; h2_idle: whether a stream id names an idle stream (RFC 9113 5.1: never opened, so any frame on
+; it but HEADERS or PRIORITY is a connection error PROTOCOL_ERROR): an odd id past the last one
+; the client opened, or (M4 step 8) an even one at or past the next this side would promise - ids
+; only rise (5.1.1), so every lower even id was promised once and is reserved, open or closed.
+; Before step 8 every even id counted as "closed" below the client's last stream: no frame of the
+; client's could name a stream this side opened, as none was.
+;   In: r12 = h2, edi = id (not 0). Out: CF set when idle. Clobbers eax and the other flags.
+; -----------------------------------------------------------------------------
+align 16
+h2_idle:
+    test    edi, 1
+    jz      .even
+    cmp     [r12 + h2.last_stream], edi     ; below the id: idle (CF)
+    ret
+.even:
+    mov     eax, [r12 + h2.next_push]       ; 2 or more: the last promised id is next_push - 2
+    dec     eax
+    cmp     eax, edi                        ; next_push - 1 below the id, i.e. the id at or past
+    ret                                     ; next_push: idle (CF)
+
+; -----------------------------------------------------------------------------
 ; h2_free_stream: frees a stream and everything it owns. In: rdi = stream.
 ;   Clobbers every caller-saved register.
 ; -----------------------------------------------------------------------------
@@ -541,6 +568,10 @@ h2_close:
     mov     edx, [r12 + h2.ids + rcx * 4]
     mov     [r12 + h2.ids + rax * 4], edx
     mov     [r12 + h2.stream_count], ecx
+    ; (M4 step 8) A promised stream gives its room back: one more push may be promised.
+    test    dword [r13 + h2stream.flags], HSF_PUSHED
+    jz      .removed
+    dec     dword [r12 + h2.pushes]
 .removed:
     test    dword [r13 + h2stream.flags], HSF_DEFERRED | HSF_IN_HANDLER
     jz      .free
@@ -918,6 +949,11 @@ ha_h2_start:
     mov     qword [r12 + h2.recv_window], HA_H2_CONNECTION_WINDOW
     mov     dword [r12 + h2.peer_window], H2_DEFAULT_WINDOW
     mov     dword [r12 + h2.peer_frame], H2_MIN_FRAME_SIZE
+    ; (M4 step 8) Push, as RFC 9113 6.5.2 has a client's settings before its SETTINGS say:
+    ; ENABLE_PUSH 1, no limit on concurrent streams; the first promised id is 2.
+    mov     dword [r12 + h2.push_enabled], 1
+    mov     dword [r12 + h2.peer_streams], 0xFFFFFFFF
+    mov     dword [r12 + h2.next_push], 2
     mov     dword [r12 + h2.state], H2S_PREFACE
     mov     qword [r12 + h2.glitch_tokens], HA_H2_GLITCH_BURST * 1000  ; the whole burst
     mov     rax, [rbx + conn.worker]
@@ -1307,6 +1343,8 @@ h2_settings:
     je      .initial_window
     cmp     eax, H2_SETTINGS_MAX_FRAME_SIZE
     je      .max_frame
+    cmp     eax, H2_SETTINGS_MAX_CONCURRENT_STREAMS
+    je      .max_streams
     jmp     .parameter                      ; others (and unknown ones) need nothing here
 .table_size:
     mov     rdi, [r12 + h2.encoder]         ; the encoder follows, and signals it next block
@@ -1316,6 +1354,17 @@ h2_settings:
 .enable_push:
     cmp     r15d, 1
     ja      .protocol_error                 ; 0 or 1 only (RFC9113-6.5.2-2.4.1)
+    ; (M4 step 8) Kept: 0 stops this side's promises from the frame on (h2_promise) - applied
+    ; before this frame's ACK goes, so no PUSH_PROMISE ever follows the ACK of a 0, after which
+    ; the client may take one as a connection error (RFC9113-6.5.2-2.4.1, 6.6). Promises made
+    ; before stand: their streams are answered as promised (the client resets those it wants not).
+    mov     [r12 + h2.push_enabled], r15d
+    jmp     .parameter
+.max_streams:
+    ; (M4 step 8) The client's limit on the streams this side opens - pushed ones (RFC 9113
+    ; 5.1.2, 8.4.2): new promises stop at it (h2_promise counts the promised ones too); a lower
+    ; value than the streams open closes none (5.1.2: they finish).
+    mov     [r12 + h2.peer_streams], r15d
     jmp     .parameter
 .initial_window:
     cmp     r15d, H2_MAX_WINDOW
@@ -1533,13 +1582,21 @@ h2_rst_stream:
     test    rax, rax
     jnz     .active
     mov     edi, [r12 + h2.frame_stream]
-    cmp     edi, [r12 + h2.last_stream]
-    ja      .protocol_error                 ; idle: never opened (RFC 9113 5.1)
+    call    h2_idle
+    jc      .protocol_error                 ; idle: never opened (RFC 9113 5.1)
     jmp     .out                            ; closed already: nothing to do
 .active:
+    ; (M4 step 8) A client's reset of a stream this side promised is its refusal of the push
+    ; (RFC 9113 8.4.2: CANCEL or REFUSED_STREAM, e.g. for a resource it holds already): what
+    ; clients do, no flood - it frees a slot of this side's pushes, never one of the client's
+    ; own streams, so the rapid-reset rule does not count it.
+    mov     ecx, [rax + h2stream.flags]
+    mov     [rsp], ecx                      ; (read before the close: the stream may be freed)
     mov     rdi, rax
     mov     esi, H2C_PEER_RESET
     call    h2_close
+    test    dword [rsp], HSF_PUSHED
+    jnz     .out
     call    h2_count_reset                  ; ENHANCE_YOUR_CALM past the rule: nothing follows
     jmp     .out
 .protocol_error:
@@ -1589,8 +1646,8 @@ h2_window_update_frame:
     test    rax, rax
     jnz     .active
     mov     edi, [r12 + h2.frame_stream]
-    cmp     edi, [r12 + h2.last_stream]
-    ja      .protocol_error                 ; idle (RFC 9113 5.1)
+    call    h2_idle                         ; (keeps esi, the increment)
+    jc      .protocol_error                 ; idle (RFC 9113 5.1)
     jmp     .out                            ; closed: frames in flight are fine
 .active:
     mov     edi, [rax + h2stream.id]
@@ -1708,8 +1765,12 @@ h2_headers:
     test    dword [r12 + h2.flags], H2F_GOAWAY_RECEIVED
     jnz     .classified
     mov     r14d, H2K_REFUSE
-    cmp     dword [r12 + h2.stream_count], HA_H2_MAX_STREAMS
-    jae     .classified                     ; past MAX_CONCURRENT_STREAMS (RFC 9113 5.1.2)
+    ; Past MAX_CONCURRENT_STREAMS (RFC 9113 5.1.2), the client's own streams counted: (M4 step 8)
+    ; the streams this side promised share the table, in room of their own (HA_H2_PUSHES).
+    mov     eax, [r12 + h2.stream_count]
+    sub     eax, [r12 + h2.pushes]
+    cmp     eax, HA_H2_MAX_STREAMS
+    jae     .classified
     mov     edi, r13d
     call    h2_new_stream
     test    rax, rax
@@ -2126,7 +2187,7 @@ h2_data:
     jz      .not_active
     mov     r13, rax
     test    dword [r13 + h2stream.flags], HSF_END_RECEIVED
-    jnz     .stream_closed                  ; half-closed (remote): STREAM_CLOSED (RFC 9113 5.1)
+    jnz     .ended                          ; half-closed (remote): STREAM_CLOSED (RFC 9113 5.1)
     mov     eax, [r12 + h2.frame_length]
     cmp     rax, [r13 + h2stream.recv_window]
     ja      .stream_flow_control_error
@@ -2188,8 +2249,8 @@ h2_data:
     jmp     .out
 .not_active:
     mov     edi, [r12 + h2.frame_stream]
-    cmp     edi, [r12 + h2.last_stream]
-    ja      .protocol_error                 ; idle (RFC 9113 5.1)
+    call    h2_idle                         ; (keeps edi)
+    jc      .protocol_error                 ; idle (RFC 9113 5.1)
     call    h2_closed_how
     cmp     eax, H2C_RESET
     je      .out                            ; this side reset it: in flight, ignored
@@ -2203,6 +2264,15 @@ h2_data:
     mov     esi, H2_STREAM_CLOSED
     call    h2_peer_stream_error
     jmp     .out
+.ended:
+    ; (M4 step 8) A stream this side promised and has not answered yet is "reserved (local)" -
+    ; DATA on it is a connection error PROTOCOL_ERROR (RFC 9113 5.1) -; once its HEADERS went it
+    ; is half-closed (remote), as a finished request's stream: STREAM_CLOSED below. (The client
+    ; never sends DATA on a pushed stream: RFC 9113 8.4.2.)
+    mov     eax, [r13 + h2stream.flags]
+    and     eax, HSF_PUSHED | HSF_HEADERS_SENT
+    cmp     eax, HSF_PUSHED
+    je      .protocol_error
 .stream_closed:
     mov     edi, [r13 + h2stream.id]        ; DATA after END_STREAM: the stream may be at its
     mov     esi, H2_STREAM_CLOSED           ; handler (CVE-2025-8671 provokes exactly this)
@@ -2320,11 +2390,19 @@ h2_dispatch:
     mov     rdi, [r15 + server.context]
     mov     rsi, r14
     call    [r15 + server.handler]
+    ; (M4 step 8) The streams the handler promised (httpasm_exchange_push in the handler), each
+    ; settled as this exchange is below: answered, deferred, or - left neither - cancelled.
+    cmp     qword [r12 + h2.promises], 0
+    je      .settled
+    call    h2_settle
+.settled:
     mov     eax, [r14 + exchange.state]
     cmp     eax, X_DEFERRED
     je      .deferred
     cmp     eax, X_POSTED                   ; answered from another thread before returning
     je      .deferred
+    cmp     eax, X_PUSHING                  ; (M4 step 8) deferred, and another thread is pushing
+    je      .deferred                       ; on it as the handler returns (a race: X_PUSHING's own)
     cmp     eax, X_RESPONDED
     je      .answered
     ; No answer: 500, for this stream only. HSF_IN_HANDLER is still set, so a stream this
@@ -3120,14 +3198,670 @@ ha_h2_completion:
     jmp     .reset
 .refused:
     ; Refused unprocessed (overload): RST_STREAM(REFUSED_STREAM), which tells the client no
-    ; part of the request was acted on, so it may send it again (RFC 9113 8.7).
+    ; part of the request was acted on, so it may send it again (RFC 9113 8.7). (M4 step 8) A
+    ; promised stream's refusal cancels the push instead (CANCEL): the client asked for nothing
+    ; it could send again, and fetches the resource itself when it wants it.
     mov     esi, H2_REFUSED_STREAM
+    test    dword [r13 + h2stream.flags], HSF_PUSHED
+    jz      .reset
+    mov     esi, H2_CANCEL
 .reset:
     mov     r12, [rbx + conn.h2]
     test    r12, r12
     jz      .out
     mov     edi, [r13 + h2stream.id]
     call    h2_stream_error
+.out:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+.end:
+
+; =============================================================================
+; (M4 step 8) Server push (RFC 9113 8.4): httpasm_exchange_push's HTTP/2 side. A promised stream
+; is made on the calling thread (h2_push_stream: the promised request copied and held to HTTP/2's
+; request rules), then promised on the worker (h2_promise: PUSH_PROMISE on the stream pushed on,
+; the promised stream "reserved (local)" under the next even id) - at once in the handler
+; (ha_h2_push), or through a posted completion after a defer (ha_h2_promised). A promised stream
+; is answered as any stream (ha_h2_respond: HEADERS on its id, then DATA), the client reading it
+; half-closed from its HEADERS on; the client refuses one with RST_STREAM (h2_rst_stream).
+; =============================================================================
+
+; -----------------------------------------------------------------------------
+; h2_settle: the streams the handler just run promised (h2.promises), each settled as h2_dispatch
+; settles the exchange it ran: one the handler answered (X_RESPONDED) needs nothing more - freed
+; now if it finished while the handler held it (HSF_CANCELLED: h2_close only detaches a stream
+; whose handler runs); one it deferred, or deferred and had answered at once from another thread
+; (X_DEFERRED, X_POSTED), is owed an answer (HSF_DEFERRED; conn.deferred, which the connection
+; waits on); one left neither is cancelled - the promise will not be kept: RST_STREAM CANCEL on it
+; (RFC 9113 8.4.2's own way to end a push), its exchange answered for good (X_RESPONDED: a late
+; httpasm_exchange_respond on it is refused, as on any exchange whose handler returned).
+;   In: rbx = conn, r12 = h2 (h2.promises not empty). Clobbers every caller-saved register; keeps
+;   rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+align 16
+h2_settle:
+    push    r13
+    push    r14
+    sub     rsp, 8                          ; two pushes + 8: aligned for the calls
+    mov     r13, [r12 + h2.promises]
+    mov     qword [r12 + h2.promises], 0    ; taken whole: nothing is added while settling
+.next:
+    test    r13, r13
+    jz      .out
+    mov     r14, [r13 + h2stream.promised]  ; the next, read before this one may be freed
+    and     dword [r13 + h2stream.flags], ~HSF_IN_HANDLER
+    mov     eax, [r13 + h2stream.exchange + exchange.state]
+    cmp     eax, X_RESPONDED
+    je      .answered
+    cmp     eax, X_IN_HANDLER
+    je      .cancel
+    ; X_DEFERRED or X_POSTED (a promised exchange is never pushed on: never X_PUSHING).
+    or      dword [r13 + h2stream.flags], HSF_DEFERRED
+    inc     dword [rbx + conn.deferred]
+    jmp     .advance
+.cancel:
+    mov     dword [r13 + h2stream.exchange + exchange.state], X_RESPONDED
+    mov     edi, [r13 + h2stream.id]
+    mov     esi, H2_CANCEL
+    call    h2_stream_error                 ; RST_STREAM; h2_close frees it (held by no one now)
+    jmp     .advance
+.answered:
+    test    dword [r13 + h2stream.flags], HSF_CANCELLED
+    jz      .advance
+    mov     rdi, r13
+    call    h2_free_stream
+.advance:
+    mov     r13, r14
+    jmp     .next
+.out:
+    add     rsp, 8
+    pop     r14
+    pop     r13
+    ret
+
+; -----------------------------------------------------------------------------
+; h2_push_stream: a promised stream, made on the calling thread (any: of the worker's it reads
+; only the exchange's request, which its caller holds). One calloc'd h2stream; its request - the four
+; pseudo-fields, then the caller's fields with their names lower-cased - copied into one block
+; (.head, .head_count records), which HTTP/2's request rules then check and view
+; (httpasm_h2_request: a promised request is held to every rule a client's is - RFC9113-8.4.1-4#1,
+; "a valid and complete set of request header fields"), then push's own: GET or HEAD (safe and
+; cacheable, RFC9113-8.4-5#1 and 8.4.1-4#2), no Content-Length and no Expect: 100-continue (each
+; announces content, and a promised request has none, RFC 9113 8.4; another expectation the rules
+; refuse already, as a client's). Its exchange is set
+; up as h2_dispatch's (no body, no trailers: valid empty pointers); flags HSF_PUSHED |
+; HSF_END_RECEIVED | HSF_DISPATCHED. It has no id, no send window and no slot until h2_promise.
+;   In: rdi = the exchange pushed on (its connection; its request's authority and scheme, when the
+;   promised request names none), rsi = the promised httpasm_request. Out: rax = the stream, or 0 (refused,
+;   or no memory: nothing kept). Clobbers every caller-saved register; keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+PS_SCHEME       equ 0       ; the scheme's octets
+PS_SCHEME_LEN   equ 8       ;   their count
+PS_AUTH         equ 16      ; the authority's octets
+PS_AUTH_LEN     equ 24      ;   their count
+PS_RECORDS      equ 32      ; the block's records: the four pseudo-fields and the caller's fields
+PS_CONN         equ 40      ; the connection
+PS_STREAM       equ 48      ; the stream, once allocated
+PS_FRAME        equ 56      ; six pushes + 56: aligned for the calls
+
+align 16
+h2_push_stream:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, PS_FRAME
+    mov     r12, rsi                        ; the promised request
+    mov     rax, [rdi + exchange.conn]
+    mov     [rsp + PS_CONN], rax
+    ; The method and the target: given, and not empty (the rules judge them further).
+    cmp     qword [r12 + httpasm_request.method], 0
+    je      .refused
+    cmp     dword [r12 + httpasm_request.method_length], 0
+    je      .refused
+    cmp     qword [r12 + httpasm_request.target], 0
+    je      .refused
+    cmp     dword [r12 + httpasm_request.target_length], 0
+    je      .refused
+    ; The authority: the caller's, else the request pushed on's - one the client itself took this
+    ; server to be authoritative for (RFC9113-8.4-8#1: a promise names such an authority). Empty
+    ; is none: an empty :authority names no origin.
+    mov     rax, [r12 + httpasm_request.authority]
+    mov     ecx, [r12 + httpasm_request.authority_length]
+    test    rax, rax
+    jnz     .authority
+    mov     rdx, [rdi + exchange.request]
+    mov     rax, [rdx + httpasm_request.authority]
+    mov     ecx, [rdx + httpasm_request.authority_length]
+    test    rax, rax
+    jz      .refused
+.authority:
+    test    ecx, ecx
+    jz      .refused
+    mov     [rsp + PS_AUTH], rax
+    mov     [rsp + PS_AUTH_LEN], rcx
+    ; The scheme: the caller's, else the request pushed on's - the client's own :scheme for this
+    ; connection ("https" over TLS, "http" in the clear). A request with none (CONNECT's) names no
+    ; origin to push from: the caller must name the scheme.
+    mov     rax, [r12 + httpasm_request.scheme]
+    mov     ecx, [r12 + httpasm_request.scheme_length]
+    test    rax, rax
+    jnz     .scheme
+    mov     rdx, [rdi + exchange.request]
+    mov     rax, [rdx + httpasm_request.scheme]
+    mov     ecx, [rdx + httpasm_request.scheme_length]
+    test    rax, rax
+    jz      .refused
+.scheme:
+    test    ecx, ecx
+    jz      .refused
+    mov     [rsp + PS_SCHEME], rax
+    mov     [rsp + PS_SCHEME_LEN], rcx
+    ; The caller's fields: a count with no records is refused.
+    mov     r13d, [r12 + httpasm_request.field_count]
+    mov     r14, [r12 + httpasm_request.fields]
+    test    r13d, r13d
+    jz      .counted
+    test    r14, r14
+    jz      .refused
+.counted:
+    ; The block's octets: the records, then every string they name but the pseudo-fields' names
+    ; (those stay in .rodata: they live as long as the library).
+    lea     eax, [r13 + 4]
+    mov     [rsp + PS_RECORDS], rax
+    mov     rdi, rax
+    shl     rdi, 5
+    mov     eax, [r12 + httpasm_request.method_length]
+    add     rdi, rax
+    mov     eax, [r12 + httpasm_request.target_length]
+    add     rdi, rax
+    add     rdi, [rsp + PS_AUTH_LEN]
+    add     rdi, [rsp + PS_SCHEME_LEN]
+    mov     ecx, r13d
+    mov     rdx, r14
+.size:
+    test    ecx, ecx
+    jz      .sized
+    mov     eax, [rdx + httpasm_field.name_length]
+    add     rdi, rax
+    mov     eax, [rdx + httpasm_field.value_length]
+    add     rdi, rax
+    add     rdx, httpasm_field_size
+    dec     ecx
+    jmp     .size
+.sized:
+    call    malloc wrt ..plt
+    test    rax, rax
+    jz      .refused
+    mov     r15, rax                        ; the block
+    mov     edi, 1
+    mov     esi, h2stream_size
+    call    calloc wrt ..plt
+    test    rax, rax
+    jz      .no_stream
+    mov     [rsp + PS_STREAM], rax
+
+    ; The records (rbx), the strings after them (rbp): the pseudo-fields in RFC 9113 8.3.1's
+    ; order, then the caller's fields.
+    mov     rbx, r15
+    mov     rax, [rsp + PS_RECORDS]
+    shl     rax, 5
+    lea     rbp, [r15 + rax]
+    lea     rsi, [rel s_method]
+    mov     ecx, 7
+    mov     rdx, [r12 + httpasm_request.method]
+    mov     r8d, [r12 + httpasm_request.method_length]
+    call    .pseudo
+    lea     rsi, [rel s_scheme]
+    mov     ecx, 7
+    mov     rdx, [rsp + PS_SCHEME]
+    mov     r8d, [rsp + PS_SCHEME_LEN]
+    call    .pseudo
+    lea     rsi, [rel s_authority]
+    mov     ecx, 10
+    mov     rdx, [rsp + PS_AUTH]
+    mov     r8d, [rsp + PS_AUTH_LEN]
+    call    .pseudo
+    lea     rsi, [rel s_path]
+    mov     ecx, 5
+    mov     rdx, [r12 + httpasm_request.target]
+    mov     r8d, [r12 + httpasm_request.target_length]
+    call    .pseudo
+.field:
+    ; A caller's field: its name lower-cased into the block (HTTP/2's names are lower case, RFC
+    ; 9113 8.2.1, as ha_h2_respond writes an answer's), its value as it is, its flags kept
+    ; (NEVER_INDEXED and NO_INDEX reach HPACK's encoder, as an answer's do).
+    test    r13d, r13d
+    jz      .copied
+    mov     [rbx + httpasm_field.name], rbp
+    mov     ecx, [r14 + httpasm_field.name_length]
+    mov     [rbx + httpasm_field.name_length], ecx
+    mov     rsi, [r14 + httpasm_field.name]
+.lower:
+    test    ecx, ecx
+    jz      .lowered
+    movzx   eax, byte [rsi]
+    lea     edx, [rax - 'A']
+    cmp     edx, 'Z' - 'A'
+    ja      .as_is
+    or      eax, 0x20
+.as_is:
+    mov     [rbp], al
+    inc     rsi
+    inc     rbp
+    dec     ecx
+    jmp     .lower
+.lowered:
+    mov     [rbx + httpasm_field.value], rbp
+    mov     ecx, [r14 + httpasm_field.value_length]
+    mov     [rbx + httpasm_field.value_length], ecx
+    mov     rsi, [r14 + httpasm_field.value]
+    mov     rdi, rbp
+    rep     movsb
+    mov     rbp, rdi
+    mov     word [rbx + httpasm_field.id], 0
+    mov     ax, [r14 + httpasm_field.flags]
+    mov     [rbx + httpasm_field.flags], ax
+    mov     dword [rbx + httpasm_field.reserved], 0
+    add     rbx, httpasm_field_size
+    add     r14, httpasm_field_size
+    dec     r13d
+    jmp     .field
+.copied:
+    ; The rules: the copied records held to a client's request's (httpasm_h2_request writes the
+    ; view into the stream: method, target, authority and scheme pointing into the block, the
+    ; regular fields after the pseudo-fields in the same array).
+    mov     rdi, r15
+    mov     esi, [rsp + PS_RECORDS]
+    mov     rdx, [rsp + PS_STREAM]
+    add     rdx, h2stream.request
+    call    httpasm_h2_request
+    test    eax, eax
+    jnz     .not_a_request
+    mov     rax, [rsp + PS_STREAM]
+    movzx   ecx, word [rax + h2stream.request + httpasm_request.method_id]
+    cmp     ecx, HTTPASM_METHOD_GET
+    je      .safe
+    cmp     ecx, HTTPASM_METHOD_HEAD
+    jne     .not_a_request                  ; not safe and cacheable (RFC9113-8.4-5#1)
+.safe:
+    ; Content announced - a Content-Length (even 0), or Expect: 100-continue, which waits to send
+    ; it - is no promise: a promised request has none (RFC 9113 8.4).
+    test    dword [rax + h2stream.request + httpasm_request.flags], HTTPASM_REQUEST_CONTENT_LENGTH | HTTPASM_REQUEST_EXPECT_CONTINUE
+    jnz     .not_a_request
+    or      dword [rax + h2stream.request + httpasm_request.flags], HTTPASM_REQUEST_PUSHED
+    mov     [rax + h2stream.head], r15
+    mov     ecx, [rsp + PS_RECORDS]
+    mov     [rax + h2stream.head_count], ecx
+    mov     rcx, [rsp + PS_CONN]
+    mov     [rax + h2stream.conn], rcx
+    mov     qword [rax + h2stream.recv_window], HA_H2_WINDOW
+    mov     dword [rax + h2stream.flags], HSF_PUSHED | HSF_END_RECEIVED | HSF_DISPATCHED
+    ; Its exchange, as h2_dispatch sets one up (kind EK_TCP, lengths and counts 0: calloc's).
+    mov     [rax + h2stream.exchange + exchange.conn], rcx
+    mov     [rax + h2stream.exchange + exchange.stream], rax
+    lea     rcx, [rax + h2stream.request]
+    mov     [rax + h2stream.exchange + exchange.request], rcx
+    lea     rcx, [rax + h2stream.body]      ; (0: an empty body's valid pointer)
+    mov     [rax + h2stream.exchange + exchange.body], rcx
+    lea     rcx, [rax + h2stream.tail]      ; (0: no trailers, a valid pointer)
+    mov     [rax + h2stream.exchange + exchange.trailers], rcx
+    jmp     .out
+.not_a_request:
+    mov     rdi, [rsp + PS_STREAM]
+    call    free wrt ..plt
+.no_stream:
+    mov     rdi, r15
+    call    free wrt ..plt
+.refused:
+    xor     eax, eax
+.out:
+    add     rsp, PS_FRAME
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+; .pseudo: one pseudo-field's record at rbx - its name rsi (ecx octets, in .rodata), its value
+; copied from rdx (r8d octets) to rbp - then rbx at the next record and rbp past the copy. A local
+; routine (reads nothing of the frame). Clobbers rax, rcx, rsi, rdi.
+.pseudo:
+    mov     [rbx + httpasm_field.name], rsi
+    mov     [rbx + httpasm_field.name_length], ecx
+    mov     [rbx + httpasm_field.value], rbp
+    mov     [rbx + httpasm_field.value_length], r8d
+    mov     word [rbx + httpasm_field.id], 0
+    mov     word [rbx + httpasm_field.flags], 0
+    mov     dword [rbx + httpasm_field.reserved], 0
+    mov     rdi, rbp
+    mov     rsi, rdx
+    mov     ecx, r8d
+    rep     movsb
+    mov     rbp, rdi
+    add     rbx, httpasm_field_size
+    ret
+
+; -----------------------------------------------------------------------------
+; h2_promise: on the worker, promises stream rsi on stream rdi - PUSH_PROMISE (RFC 9113 6.6: the
+; promised stream's id, then its request's field block from the connection's HPACK encoder;
+; CONTINUATIONs past the client's frame size, on the same stream) - and makes the promised stream
+; active, "reserved (local)" (5.1): the next even id (5.1.1: even, and above every id promised
+; before), a send window from the client's SETTINGS_INITIAL_WINDOW_SIZE, a slot among this side's
+; pushes. Refused - nothing written, nothing changed - when the connection is ending or stopping
+; (H2F_CLOSING; a GOAWAY received, after which no new stream opens, RFC 9113 6.8; a graceful
+; stop's notice); when the client disabled push (SETTINGS_ENABLE_PUSH 0: 6.6's MUST NOT); when the
+; stream promised on is gone (detached), was promised itself, or saw our END_STREAM (6.6: only on a
+; stream "open" or "half-closed (remote)"); when the client's SETTINGS_MAX_CONCURRENT_STREAMS or
+; this side's HA_H2_PUSHES is reached - the promised streams counted, as each turns half-closed at
+; its HEADERS (8.4.2 lets a client hold pushes off with its limit); when the even ids are spent; or
+; without memory. Every frame's room in the output is reserved before the block is encoded, so a
+; refusal never leaves the encoder's table ahead of what the client saw.
+;   In: rbx = conn, r12 = h2, rdi = the stream promised on, rsi = the promised stream (from
+;   h2_push_stream). Out: eax = 0 when promised, else 1 (refused: the promised stream untouched).
+;   Clobbers every caller-saved register; keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+align 16
+h2_promise:
+    push    rbp
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 8                          ; four pushes + 8: aligned for the calls
+    mov     r13, rdi                        ; the stream promised on
+    mov     r14, rsi                        ; the promised stream
+    test    dword [r12 + h2.flags], H2F_CLOSING | H2F_GOAWAY_RECEIVED | H2F_NOTICE
+    jnz     .refused
+    cmp     dword [r12 + h2.push_enabled], 0
+    je      .refused
+    test    dword [r13 + h2stream.flags], HSF_CANCELLED | HSF_END_SENT | HSF_PUSHED
+    jnz     .refused
+    mov     eax, [r12 + h2.pushes]
+    cmp     eax, HA_H2_PUSHES
+    jae     .refused
+    cmp     eax, [r12 + h2.peer_streams]
+    jae     .refused
+    cmp     dword [r12 + h2.next_push], 0x7FFFFFFE
+    ja      .refused                        ; the even ids are spent (2^31 - 2 the last)
+    ; The payload's bound: the promised id, then the block.
+    mov     rdi, [r14 + h2stream.head]
+    mov     esi, [r14 + h2stream.head_count]
+    call    httpasm_hpack_encode_bound
+    lea     r15, [rax + 4]
+    ; Every frame's room in the output first: the payload and a frame header for each frame -
+    ; one for every whole SETTINGS_MAX_FRAME_SIZE of it, and one more.
+    mov     rax, r15
+    xor     edx, edx
+    mov     ecx, [r12 + h2.peer_frame]
+    div     rcx
+    lea     rsi, [rax + rax * 8 + H2_FRAME_HEADER]
+    add     rsi, r15
+    mov     rdi, rbx
+    call    ha_output_reserve
+    test    eax, eax
+    jnz     .refused
+    ; The worker's h2_out holds the payload while it is framed (ha_h2_respond's scratch too).
+    mov     rdi, [rbx + conn.worker]
+    cmp     r15, [rdi + worker.h2_out_cap]
+    jbe     .room
+    mov     [rdi + worker.h2_out_cap], r15
+    mov     rdi, [rdi + worker.h2_out]
+    mov     rsi, r15
+    call    realloc wrt ..plt
+    test    rax, rax
+    jz      .no_out
+    mov     rdi, [rbx + conn.worker]
+    mov     [rdi + worker.h2_out], rax
+.room:
+    mov     rdi, [rbx + conn.worker]
+    mov     rbp, [rdi + worker.h2_out]
+    mov     eax, [r12 + h2.next_push]
+    bswap   eax
+    mov     [rbp], eax                      ; the promised id (its reserved bit 0)
+    mov     rdi, [r12 + h2.encoder]
+    mov     rsi, [r14 + h2stream.head]
+    mov     edx, [r14 + h2stream.head_count]
+    lea     rcx, [rbp + 4]
+    lea     r8, [r15 - 4]                   ; the room: the block's bound
+    call    httpasm_hpack_encode
+    test    rax, rax
+    jz      .broken                         ; cannot happen: the room is the bound
+    lea     r15, [rax + 4]                  ; the payload's octets
+    ; PUSH_PROMISE, then CONTINUATIONs, each at most the client's frame size; END_HEADERS on the
+    ; last (RFC 9113 6.6, 6.10). The room was reserved: no frame can fail for memory now.
+    mov     ecx, [r12 + h2.peer_frame]
+    mov     r8, r15
+    cmp     r8, rcx
+    cmova   r8, rcx
+    xor     esi, esi
+    cmp     r8, r15
+    jne     .first
+    mov     esi, H2_FLAG_END_HEADERS
+.first:
+    mov     [rsp], r8
+    mov     edi, H2_PUSH_PROMISE
+    mov     edx, [r13 + h2stream.id]
+    mov     rcx, rbp
+    call    h2_frame
+    test    eax, eax
+    jnz     .broken
+    mov     r8, [rsp]
+    add     rbp, r8
+    sub     r15, r8
+.continuation:
+    test    r15, r15
+    jz      .sent
+    mov     ecx, [r12 + h2.peer_frame]
+    mov     r8, r15
+    cmp     r8, rcx
+    cmova   r8, rcx
+    xor     esi, esi
+    cmp     r8, r15
+    jne     .middle
+    mov     esi, H2_FLAG_END_HEADERS
+.middle:
+    mov     [rsp], r8
+    mov     edi, H2_CONTINUATION
+    mov     edx, [r13 + h2stream.id]
+    mov     rcx, rbp
+    call    h2_frame
+    test    eax, eax
+    jnz     .broken
+    mov     r8, [rsp]
+    add     rbp, r8
+    sub     r15, r8
+    jmp     .continuation
+.sent:
+    ; The promised stream: reserved (local), active.
+    mov     eax, [r12 + h2.next_push]
+    mov     [r14 + h2stream.id], eax
+    add     dword [r12 + h2.next_push], 2
+    mov     eax, [r12 + h2.peer_window]
+    mov     [r14 + h2stream.send_window], rax
+    mov     rax, [rbx + conn.worker]
+    mov     rax, [rax + worker.now_ms]
+    mov     [r14 + h2stream.moved_since], rax   ; its first window starts now (ha_h2_sweep)
+    mov     ecx, [r12 + h2.stream_count]
+    mov     [r12 + h2.streams + rcx * 8], r14
+    mov     eax, [r14 + h2stream.id]
+    mov     [r12 + h2.ids + rcx * 4], eax   ; h2_slot finds it by this
+    inc     ecx
+    mov     [r12 + h2.stream_count], ecx
+    inc     dword [r12 + h2.pushes]
+    xor     eax, eax
+    jmp     .out
+.no_out:
+    mov     rdi, [rbx + conn.worker]
+    mov     qword [rdi + worker.h2_out_cap], 0  ; the old buffer stays, its size unknown here
+    jmp     .refused
+.broken:
+    ; The encoder took the block, and the client will never see it: their tables disagree from
+    ; now on, and every later block would be read wrong (RFC 9113 4.3) - the connection ends.
+    mov     edi, H2_INTERNAL_ERROR
+    call    h2_connection_error
+.refused:
+    mov     eax, 1
+.out:
+    add     rsp, 8
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     rbp
+    ret
+
+; -----------------------------------------------------------------------------
+; ha_h2_push: httpasm_exchange_push for an HTTP/2 exchange (httpasm.h). The promised stream is made
+; on the calling thread (h2_push_stream). In the handler (the exchange X_IN_HANDLER: the worker's
+; thread) it is promised at once (h2_promise) and joins the handler's promises (h2.promises,
+; settled when the handler returns: h2_settle), its exchange in the handler too. After a defer
+; (X_DEFERRED: any thread) the promise is posted as a completion (EK_H2_PROMISE) while the
+; exchange pushed on is held X_PUSHING - an answer or a push racing it from another thread fails
+; rather than slip in first (the worker takes completions in posting order: the promise goes
+; before any answer posted after it, its stream's own included) - and the promised exchange comes
+; back deferred; the worker then promises it, or detaches it (ha_h2_promised). Nothing of the
+; worker's is read off the worker: its HTTP/2 state is freed under a closing connection
+; (ha_h2_free), so the posting thread judges only what it holds.
+;   In: rdi = the exchange (an HTTP/2 stream's; X_IN_HANDLER or X_DEFERRED when called), rsi = the
+;   promised httpasm_request. Out: rax = the promised exchange, or 0. Clobbers every caller-saved
+;   register; keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+global ha_h2_push:function hidden (ha_h2_push.end - ha_h2_push)
+align 16
+ha_h2_push:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15                             ; five pushes: rsp aligned for the calls
+    mov     r13, rdi                        ; the exchange pushed on
+    mov     r14, rsi                        ; the promised request
+    mov     rax, [r13 + exchange.stream]
+    test    dword [rax + h2stream.flags], HSF_PUSHED
+    jnz     .none                           ; only a client's request pushes (RFC 9113 8.4.1)
+    cmp     dword [r13 + exchange.state], X_IN_HANDLER
+    je      .now
+    ; Any thread: the exchange held while its promise posts.
+    mov     eax, X_DEFERRED
+    mov     ecx, X_PUSHING
+    lock cmpxchg [r13 + exchange.state], ecx
+    jnz     .none                           ; answered, or another push posting: nothing
+    mov     rdi, r13
+    mov     rsi, r14
+    call    h2_push_stream
+    test    rax, rax
+    jz      .release
+    mov     r15, rax                        ; the promised stream
+    mov     edi, completion_size
+    call    malloc wrt ..plt
+    test    rax, rax
+    jz      .no_completion
+    mov     rbx, rax
+    mov     rcx, [r13 + exchange.stream]
+    mov     [r15 + h2stream.parent], rcx    ; deferred: it outlives the wait for the worker
+    or      dword [r15 + h2stream.flags], HSF_DEFERRED
+    mov     dword [r15 + h2stream.exchange + exchange.state], X_DEFERRED
+    mov     rdx, [r13 + exchange.conn]
+    mov     [rbx + completion.conn], rdx
+    mov     [rbx + completion.stream], r15
+    mov     dword [rbx + completion.kind], EK_H2_PROMISE
+    xor     ecx, ecx                        ; the rest says nothing for a promise
+    mov     [rbx + completion.length], rcx
+    mov     [rbx + completion.fields], rcx
+    mov     [rbx + completion.body], rcx
+    mov     [rbx + completion.body_length], rcx
+    mov     [rbx + completion.close], ecx
+    mov     [rbx + completion.status], ecx
+    mov     [rbx + completion.field_count], ecx
+    mov     rdi, [rdx + conn.worker]
+.post:
+    mov     rax, [rdi + worker.queue]
+    mov     [rbx + completion.next], rax
+    lock cmpxchg [rdi + worker.queue], rbx
+    jnz     .post
+    call    ha_notify_worker                ; rings only a sleeping worker (rdi = the worker)
+    mov     dword [r13 + exchange.state], X_DEFERRED    ; posted: answerable again
+    lea     rax, [r15 + h2stream.exchange]
+    jmp     .out
+.no_completion:
+    mov     rdi, r15
+    call    h2_free_stream
+.release:
+    mov     dword [r13 + exchange.state], X_DEFERRED
+.none:
+    xor     eax, eax
+    jmp     .out
+.now:
+    ; The worker's thread, in the handler: promised now.
+    mov     rdi, r13
+    mov     rsi, r14
+    call    h2_push_stream
+    test    rax, rax
+    jz      .none
+    mov     r15, rax
+    mov     rbx, [r13 + exchange.conn]
+    mov     r12, [rbx + conn.h2]
+    mov     rdi, [r13 + exchange.stream]
+    mov     rsi, r15
+    call    h2_promise
+    test    eax, eax
+    jnz     .refused
+    or      dword [r15 + h2stream.flags], HSF_IN_HANDLER
+    mov     dword [r15 + h2stream.exchange + exchange.state], X_IN_HANDLER
+    mov     rax, [r12 + h2.promises]
+    mov     [r15 + h2stream.promised], rax
+    mov     [r12 + h2.promises], r15
+    lea     rax, [r15 + h2stream.exchange]
+    jmp     .out
+.refused:
+    mov     rdi, r15
+    call    h2_free_stream
+    xor     eax, eax
+.out:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_h2_promised: a promise posted from another thread (EK_H2_PROMISE), on the worker, in posting
+; order: before any answer posted after it, the promised exchange's own included. That answer is
+; owed from now on (conn.deferred, which its completion counts down, as any deferred answer's: the
+; connection waits for it). The promise is made (h2_promise) unless the connection is closing - a
+; zombie: its HTTP/2 state is freed (ha_conn_close; it is a zombie, never freed, while the stream
+; promised on is owed its own answer, which comes after this promise) - or h2_promise refuses (the
+; stream promised on detached meanwhile among its reasons); then the promised stream is detached
+; (HSF_CANCELLED): its answer, when it comes, is dropped and frees it (ha_h2_completion).
+;   In: rdi = conn, rsi = the completion (the caller frees it). Clobbers every caller-saved
+;   register; keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+global ha_h2_promised:function hidden (ha_h2_promised.end - ha_h2_promised)
+align 16
+ha_h2_promised:
+    push    rbx
+    push    r12
+    push    r13                             ; three pushes: rsp aligned for the call
+    mov     rbx, rdi
+    mov     r13, [rsi + completion.stream]
+    inc     dword [rbx + conn.deferred]
+    mov     rdi, [r13 + h2stream.parent]
+    mov     qword [r13 + h2stream.parent], 0
+    test    dword [rbx + conn.flags], C_ZOMBIE
+    jnz     .detach
+    mov     r12, [rbx + conn.h2]
+    mov     rsi, r13
+    call    h2_promise
+    test    eax, eax
+    jz      .out
+.detach:
+    or      dword [r13 + h2stream.flags], HSF_CANCELLED
 .out:
     pop     r13
     pop     r12

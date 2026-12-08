@@ -8004,6 +8004,15 @@ and the approved architecture review of that day, section 1):
           and the worker by the connection's kind. `TriesAnotherPortWhenTheUdpSideIsTaken` (12645a97): a squatter's
           bind after a stop on io_uring - the stopped worker's UDP socket outlives its close until the kernel's
           asynchronous ring teardown cancels its receive.
+        - *Seen once by CI run 48148525124, not reproduced:* `TakesABodyPastTheFlowControlWindows` (a 1 MiB + 1 upload
+          over HTTP/3) stalled in one of eight suite runs (v2, epoll): connected, 202 of the server's datagrams taken -
+          near the upload's end: a lossless one takes 235-273 - then nothing for 20 s. Not reproduced in 12 whole suites
+          pinned to four CPUs as CI's runner is, nor in 140 runs of the test alone. The upload is proven through losses
+          (`TakesABodyPastTheFlowControlWindowsThroughLosses`: every 2nd to 31st datagram either way or both;
+          `...ThroughABurstOfLosses`: 4, 8 and 16 in a row); bursts of 40 and more stall by design - each probe timeout
+          doubles (RFC 9002 6.2.1, no cap), and some 20 in a row push the next past half a minute. The pump's timeout
+          now reports the client's recovery state (probe backoff, octets and packets in flight, the loss timer and the
+          deadline it waited for), so a recurrence says where it stood.
       - **7d, Alt-Svc** (done 2026-12-08): how clients learn of HTTP/3 (RFC 9114 3.1.1, RFC 7838). A server that serves
         it - `options.quic` with "h3" among its QUIC TLS configuration's ALPN names - and speaks TLS on TCP advertises it
         on the first final answer of each of its HTTPS connections, HTTP/1.1's and HTTP/2's:
@@ -8070,7 +8079,73 @@ and the approved architecture review of that day, section 1):
         - *For step 10 (the flagship):* HPACK's encoder compares names and values with `repe cmpsb` (dynamic table and
           static entries alike): every HTTP/2 answer's indexed fields pay it (the date's 29 octets each second's
           answers) - a vector compare is a measured candidate there.
-   8. **Server push,** HTTP/2 and HTTP/3.
+   8. **Server push,** HTTP/2 and HTTP/3: `httpasm_exchange_push`, the approved API (one call for both versions). In
+      parts: 8a HTTP/2's (`h2.asm`), 8b HTTP/3's (`h3.asm`: push IDs under MAX_PUSH_ID, push streams, CANCEL_PUSH),
+      8c the proof (fuzzing, faults, coverage, mutation, interop: nghttp for HTTP/2, a push-capable HTTP/3 client).
+      - **8a, HTTP/2 push** (done 2026-12-08). `httpasm_exchange_push(exchange, promised)`, the approved API: a
+        PUSH_PROMISE carrying the promised request goes out on the exchange's stream (RFC 9113 6.6, 8.4), and the
+        promised exchange comes back to be answered like any other - its answer on the promised stream, a new even
+        stream of the server's.
+        - *The promised request* (`h2_push_stream`, on the calling thread): the four pseudo-fields in RFC 9113 8.3.1's
+          order - :method (GET or HEAD: safe and cacheable, 8.4), :scheme and :authority the caller's or, when it names
+          none, the request pushed on's (an authority the client itself took the server for, 8.4-8), :path - then the
+          caller's fields with their names lower-cased, copied into one block and held to HTTP/2's own request rules
+          (`httpasm_h2_request`: a promise is held to every rule a client's request is, 8.4.1-4) and to push's: no
+          Content-Length, no Expect: 100-continue (a promised request has no content). The promised exchange's view is
+          that request (version 20, `HTTPASM_REQUEST_PUSHED`, no body, no trailers).
+        - *The promise* (`h2_promise`, on the worker): refused - nothing written - when the client disabled push
+          (SETTINGS_ENABLE_PUSH 0, kept from the frame on: no PUSH_PROMISE ever follows the ACK of a 0), when a GOAWAY
+          came or went or the server stops, when the stream promised on is gone, was itself promised, or saw our
+          END_STREAM (6.6: "open" or "half-closed (remote)" alone), when the client's SETTINGS_MAX_CONCURRENT_STREAMS or
+          this side's own limit (`HA_H2_PUSHES`, 32 promised streams a connection) is reached - promised streams not
+          answered yet counted, since each turns half-closed at its HEADERS -, or when the even ids are spent. The
+          output's room for every frame is reserved before the block is encoded: a refusal never leaves the HPACK
+          encoder ahead of what the client saw. PUSH_PROMISE then CONTINUATIONs past the client's frame size; the
+          promised stream "reserved (local)" under the next even id, its window the client's initial one.
+        - *Threads, as httpasm_exchange_respond's:* in the handler the promise is written at once and the promised
+          exchange is in the handler too until it returns (`h2.promises`, settled by `h2_settle` as `h2_dispatch`
+          settles the exchange it ran: answered, deferred, or - left neither - cancelled with RST_STREAM CANCEL). After
+          a defer, from any thread: the promise is posted (completion kind `EK_H2_PROMISE`, `ha_h2_promised` on the
+          worker) in posting order, so it goes before any answer posted after it, the promised exchange's own and the
+          page's included; the promised exchange comes back deferred; the worker cancels a promise the client refused
+          meanwhile (its answer then dropped, as a reset stream's). The exchange pushed on is held `X_PUSHING` while its
+          promise posts: an answer or another push racing it from a second thread fails instead of slipping in first -
+          an answer posted before the promise could end and free the stream the promise names.
+        - *The client's frames on promised streams* (RFC 9113 5.1): "reserved (local)" takes WINDOW_UPDATE, PRIORITY
+          and RST_STREAM, DATA there is a connection error PROTOCOL_ERROR; once answered, DATA is a stream error
+          STREAM_CLOSED; an even id at or past the next promise is idle (`h2_idle`: frames there but HEADERS and
+          PRIORITY are connection errors - before push every even id below the client's last stream passed as
+          "closed"). A client's RST_STREAM of a push is its refusal (8.4.2), no flood: the rapid-reset rule counts the
+          client's own streams' resets alone. `httpasm_exchange_refuse` on a promised exchange cancels the push (CANCEL:
+          REFUSED_STREAM's "send it again" means nothing for a request the client never sent).
+        - *Room:* the stream table holds the client's 100 streams and 32 promised ones apart (`HA_H2_PUSHES`): a client
+          within its own limit is never refused for a push's slot.
+        - *At destroy* (`drain_queues`): a promise posted after the stop - an exchange deferred across it, pushed on
+          then - waits in the stopped worker's queue with the answers posted after it. The drain now takes the queue in
+          posting order, as `handle_completions` does, and a promise as `ha_h2_promised` takes a zombie's: its answer
+          counted owed, its stream detached, so the answer frees it. Found while 8b traced the completion paths: the
+          drain took the promise for an answer (one owed answer counted down too many: the zombie freed while two
+          answers still waited, which read it and freed it again) and took the queue newest first (a promised answer
+          before its promise). `H2PushTests.DrainsAPromiseMadeAfterTheStop` crashed a build without the fix under the
+          checked allocator on both backends (exit 139) and passes with it.
+        - *Proved by:* `H2PushTests` (31: the promise before the answer and its request octet for octet, ids even and
+          rising, ENABLE_PUSH 0 from the start and mid-connection, the client's concurrency limit of 1 and 0, the own
+          limit beside 100 client streams, the client's GOAWAY in the handler and from a thread, 17 refused promises and
+          a HEAD taken, promises with no origin to borrow or records missing, the caller's authority and scheme, a
+          promise answered from a thread, a push from a thread before the page's answer, an invalid promise from a
+          thread, promises whose stream the client reset or whose client left, an unanswered promise cancelled,
+          refusals in the handler and from a thread, the client's resets - 200 of them, no flood -, DATA on reserved and
+          answering streams, frames on idle even streams, a pushed body under flow control, a promise in
+          CONTINUATIONs, a client's PUSH_PROMISE, HTTP/1.1 and hq-interop without push, a promise drained at destroy);
+          `H2Connection` holds every server frame to push's sending rules (a PUSH_PROMISE only on a client's stream the
+          server has not ended, never after an acknowledged ENABLE_PUSH 0, its promised id even and rising; nothing but
+          HEADERS on a reserved stream; pushed streams within the client's limit); h2spec on both backends; the fault
+          program's push step (every allocation behind two promises in the handler, an 80 KB one and one posted from a
+          thread failed in turn); the server fuzzer's "/p" targets; nghttp taking pushes over TLS 1.3, TLS 1.2 and in
+          the clear (`tests/interop/run.sh`); the coverage gate (its local preview: every push edge run but the even
+          ids' exhaustion, the encoder and framer failures the reserved room rules out, and three races - listed); the
+          registry: the server's rows proven, the client's (M5), a cache's (M6) and a multi-tenant server's (app)
+          deferred by name.
    9. **The client:** QUIC and HTTP/3 in the C ABI client - concurrent requests, resumption,
       0-RTT.
    10. **The flagship:** the batched paths measured and tuned against our HTTP/2 over TLS.

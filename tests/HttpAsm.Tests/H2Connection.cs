@@ -195,6 +195,44 @@ internal sealed class H2Connection : IDisposable
     /// <summary>The server's SETTINGS, from the handshake.</summary>
     public IReadOnlyDictionary<int, uint> ServerSettings { get; private set; } = new Dictionary<int, uint>();
 
+    /// <summary>(M4 step 8) Each SETTINGS frame this side sent and the server has not acknowledged yet, oldest first:
+    /// its SETTINGS_ENABLE_PUSH value, or null when it named none. The server acknowledges SETTINGS in the order they
+    /// came (RFC 9113 6.5.3), so each ACK takes the oldest - one taking a 0 means the server applied push's refusal.</summary>
+    private readonly Queue<uint?> settingsSent = [];
+
+    /// <summary>(M4 step 8) Whether the server acknowledged a SETTINGS_ENABLE_PUSH of 0 (and no 1 since): a PUSH_PROMISE
+    /// from now on breaks RFC9113-6.5.2-2.4.1#1.</summary>
+    private bool pushOffAcknowledged;
+
+    /// <summary>(M4 step 8) The highest stream id the server promised, 0 before any: a promise names a higher even one
+    /// (RFC 9113 5.1.1, 6.6).</summary>
+    private int lastPromised;
+
+    /// <summary>(M4 step 8) The promised stream whose PUSH_PROMISE field block is still open - CONTINUATIONs follow on
+    /// the associated stream -, or 0.</summary>
+    private int promiseBlock;
+
+    /// <summary>(M4 step 8) The largest SETTINGS_MAX_CONCURRENT_STREAMS this side announced (null: none, no limit): the
+    /// server may not yet have applied a later, smaller one, so the largest is what it can be held to.</summary>
+    private uint? clientMaxStreams;
+
+    /// <summary>(M4 step 8) The pushed streams the server opened - its HEADERS sent - and has not ended or reset: never
+    /// more than this side's limit (RFC9113-5.1.2-3#1).</summary>
+    private readonly HashSet<int> openPushes = [];
+
+    /// <summary>(M4 step 8) Every promised stream the server sent HEADERS on: one not in it is "reserved (local)" for the
+    /// server, which sends nothing on it but HEADERS, RST_STREAM or PRIORITY (RFC9113-5.1-7.4.4).</summary>
+    private readonly HashSet<int> pushedHeaders = [];
+
+    /// <summary>(M4 step 8) Each promised stream's request: its PUSH_PROMISE's field block, decoded.</summary>
+    public Dictionary<int, IReadOnlyList<HpackField>> Promised { get; } = [];
+
+    /// <summary>(M4 step 8) Each promised stream's associated stream: the client's stream its PUSH_PROMISE came on.</summary>
+    public Dictionary<int, int> PromisedOn { get; } = [];
+
+    /// <summary>(M4 step 8) The promised stream ids, in the order their PUSH_PROMISE frames came.</summary>
+    public List<int> PromiseOrder { get; } = [];
+
     /// <summary>Writes octets as they are.</summary>
     /// <param name="octets">The octets.</param>
     public void SendRaw(ReadOnlySpan<byte> octets) => socket.Send(octets);
@@ -211,6 +249,7 @@ internal sealed class H2Connection : IDisposable
             opened.Add(stream & 0x7FFFFFFF);       // the server may answer (or reset) it from now on
         }
 
+        NoteSettings(type, flags, payload);
         byte[] frame = new byte[9 + payload.Length];
         frame[0] = (byte)(payload.Length >> 16);
         frame[1] = (byte)(payload.Length >> 8);
@@ -238,6 +277,7 @@ internal sealed class H2Connection : IDisposable
                 opened.Add(stream & 0x7FFFFFFF);   // the server may answer (or reset) it from now on
             }
 
+            NoteSettings(type, flags, payload);
             byte[] header = new byte[9];
             header[0] = (byte)(payload.Length >> 16);
             header[1] = (byte)(payload.Length >> 8);
@@ -267,9 +307,42 @@ internal sealed class H2Connection : IDisposable
                 // (it may not have applied a later, smaller one yet; none can go below 16384).
                 maxFrame = Math.Max(maxFrame, (int)settings[i].Value);
             }
+
+            if (settings[i].Id == 3)
+            {
+                // (M4 step 8) SETTINGS_MAX_CONCURRENT_STREAMS, as SETTINGS_MAX_FRAME_SIZE above: the largest announced
+                // is what the server can be held to.
+                clientMaxStreams = Math.Max(clientMaxStreams ?? 0, settings[i].Value);
+            }
         }
 
         SendFrame(Settings, 0, 0, payload);
+    }
+
+    /// <summary>(M4 step 8) Notes a SETTINGS frame this side sends (not an ACK), raw or built: its SETTINGS_ENABLE_PUSH
+    /// value (the last in the frame stands), or null when it names none, queued for the server's ACK of it
+    /// (<see cref="settingsSent"/>). A payload that is not whole 6-octet settings draws no ACK (a FRAME_SIZE_ERROR):
+    /// nothing is queued for it.</summary>
+    /// <param name="type">The frame's type.</param>
+    /// <param name="flags">Its flags.</param>
+    /// <param name="payload">Its payload.</param>
+    private void NoteSettings(int type, int flags, ReadOnlySpan<byte> payload)
+    {
+        if (type != Settings || (flags & Ack) != 0 || payload.Length % 6 != 0)
+        {
+            return;
+        }
+
+        uint? push = null;
+        for (int i = 0; i < payload.Length; i += 6)
+        {
+            if (BinaryPrimitives.ReadUInt16BigEndian(payload[i..]) == 2)
+            {
+                push = BinaryPrimitives.ReadUInt32BigEndian(payload[(i + 2)..]);
+            }
+        }
+
+        settingsSent.Enqueue(push);
     }
 
     /// <summary>A frame whose payload is one 32-bit value (RST_STREAM, WINDOW_UPDATE).</summary>
@@ -344,17 +417,39 @@ internal sealed class H2Connection : IDisposable
                 SendFrame(Ping, Ack, 0, frame.Payload);
             }
         }
-        if (frame.Type is Headers or Continuation)
+        if (frame.Type is Headers or Continuation or PushPromise)
         {
-            block.AddRange(frame.Type == Headers ? Fragment(frame) : frame.Payload);
+            if (frame.Type == PushPromise)
+            {
+                // (M4 step 8) A promise's block follows the promised stream's id (no padding: CheckSendingRules refuses
+                // any), and completes as a HEADERS block does; it decodes in the order it came, through the same table.
+                promiseBlock = (int)(BinaryPrimitives.ReadUInt32BigEndian(frame.Payload) & 0x7FFFFFFF);
+                PromisedOn[promiseBlock] = frame.Stream;
+                PromiseOrder.Add(promiseBlock);
+                block.AddRange(frame.Payload[4..]);
+            }
+            else
+            {
+                block.AddRange(frame.Type == Headers ? Fragment(frame) : frame.Payload);
+            }
+
             if ((frame.Flags & EndHeaders) != 0)
             {
                 HpackDecoded decoded = decoder.Decode([.. block]);
                 block.Clear();
                 if (decoded.Result == 0)
                 {
-                    Decoded[frame.Stream] = decoded.Fields;
+                    if (promiseBlock != 0)
+                    {
+                        Promised[promiseBlock] = decoded.Fields;
+                    }
+                    else
+                    {
+                        Decoded[frame.Stream] = decoded.Fields;
+                    }
                 }
+
+                promiseBlock = 0;
             }
         }
 
@@ -373,8 +468,12 @@ internal sealed class H2Connection : IDisposable
     /// (RFC9113-4.1-4.6.2#2); this server pads nothing, so its padding octets are trivially zero
     /// (RFC9113-6.1-5.6#1, 6.2-4.12#1); SETTINGS, PING and GOAWAY on stream 0, DATA, HEADERS,
     /// PRIORITY, RST_STREAM and CONTINUATION never (6.1-9#1, 6.2-8#1, 6.4-6#1, 6.10-7#1); no
-    /// PUSH_PROMISE and no stream this side did not open (the server opens none, so it never
-    /// exceeds this side's stream limit, 5.1.2-3#1, and never resets an idle stream, 6.4-7#1);
+    /// frame on a stream this side did not open or the server did not promise (never a reset of an
+    /// idle stream, 6.4-7#1); (M4 step 8) a PUSH_PROMISE only on a stream this side opened and the
+    /// server has not ended (6.6-7#1), never after this side's ENABLE_PUSH 0 was acknowledged
+    /// (6.5.2-2.4.1#1), its promised id even and above every one before (6.6-4.4), and the pushed
+    /// streams the server opened (sent HEADERS on) within this side's SETTINGS_MAX_CONCURRENT_STREAMS
+    /// (5.1.2-3#1);
     /// nothing after its own RST_STREAM on a stream (5.4.2: the last frame; at most one,
     /// 5.4.2-4#1); no HEADERS or DATA after its END_STREAM (half-closed (local), 5.1); field
     /// blocks contiguous (4.3-10, 6.2-6.6.2#1); frames within this side's SETTINGS_MAX_FRAME_SIZE
@@ -405,7 +504,7 @@ internal sealed class H2Connection : IDisposable
             Settings or Ping => Ack,
             Continuation => EndHeaders,
             Priority or RstStream or GoAway or WindowUpdate => 0,
-            PushPromise => Broken2("HttpAsm's design (no server push before M4)", "a PUSH_PROMISE"),
+            PushPromise => EndHeaders | Padded,     // (M4 step 8: server push)
             _ => Broken2("RFC 9113 5.5 (no extension frame this side did not negotiate)", $"frame type {frame.Type}"),
         };
         if ((frame.Flags & ~defined) != 0)
@@ -413,7 +512,7 @@ internal sealed class H2Connection : IDisposable
             Broken("RFC9113-4.1-4.6.2#2", "a flag its type does not define is set");
         }
 
-        if ((frame.Flags & Padded) != 0 && frame.Type is Data or Headers)
+        if ((frame.Flags & Padded) != 0 && frame.Type is Data or Headers or PushPromise)
         {
             Broken("HttpAsm's design", "padding (h2.asm writes none)");
         }
@@ -440,6 +539,12 @@ internal sealed class H2Connection : IDisposable
             {
                 Broken("RFC 9113 5.1 (half-closed (local) sends no HEADERS or DATA)", "HEADERS or DATA after its END_STREAM on the stream");
             }
+
+            if (frame.Type == PushPromise && serverEnded.Contains(frame.Stream))
+            {
+                // (M4 step 8) A promise goes on a stream "open" or "half-closed (remote)" for the server alone.
+                Broken("RFC9113-6.6-7#1", "a PUSH_PROMISE after the server's END_STREAM on the stream");
+            }
         }
 
         if (serverBlock != 0 && (frame.Type != Continuation || frame.Stream != serverBlock))
@@ -456,20 +561,83 @@ internal sealed class H2Connection : IDisposable
         {
             case Headers or Continuation:
                 serverBlock = (frame.Flags & EndHeaders) != 0 ? 0 : frame.Stream;
+                if (frame.Type == Headers && frame.Stream % 2 == 0)
+                {
+                    pushedHeaders.Add(frame.Stream);
+                }
+
+                if (frame.Type == Headers && frame.Stream % 2 == 0 && openPushes.Add(frame.Stream)
+                    && clientMaxStreams is uint max && openPushes.Count > max)
+                {
+                    // (M4 step 8) A pushed stream opens at its HEADERS: the streams the server opened at once stay within
+                    // this side's SETTINGS_MAX_CONCURRENT_STREAMS (a reserved one does not count, 8.4.2).
+                    Broken("RFC9113-5.1.2-3#1", $"{openPushes.Count} pushed streams open past this side's limit of {max}");
+                }
+
                 if (frame.Type == Headers && (frame.Flags & EndStream) != 0)
                 {
                     serverEnded.Add(frame.Stream);
+                    openPushes.Remove(frame.Stream);
                 }
 
                 break;
+            case Data when frame.Stream % 2 == 0 && !pushedHeaders.Contains(frame.Stream):
+                // (M4 step 8) DATA on a promised stream before its HEADERS: the stream is still "reserved (local)".
+                Broken("RFC9113-5.1-7.4.4", "DATA on a promised stream before its HEADERS");
+                break;
             case Data when (frame.Flags & EndStream) != 0:
                 serverEnded.Add(frame.Stream);
+                openPushes.Remove(frame.Stream);
                 break;
             case RstStream:
                 serverReset.Add(frame.Stream);
+                openPushes.Remove(frame.Stream);
+                break;
+            case PushPromise:
+                // (M4 step 8) Server push: never after this side's ENABLE_PUSH 0 took effect, only on a stream this side
+                // opened (odd), naming a new stream of the server's - even, above every one it promised (5.1.1, 6.6).
+                if (frame.Payload.Length < 4)
+                {
+                    Broken("RFC 9113 6.6", "a PUSH_PROMISE shorter than its promised stream's id");
+                }
+
+                if (pushOffAcknowledged)
+                {
+                    Broken("RFC9113-6.5.2-2.4.1#1", "a PUSH_PROMISE after this side's SETTINGS_ENABLE_PUSH 0 was acknowledged");
+                }
+
+                if (frame.Stream % 2 == 0)
+                {
+                    Broken("RFC9113-6.6-7#1", "a PUSH_PROMISE on a stream the server opened");
+                }
+
+                uint promisedWord = BinaryPrimitives.ReadUInt32BigEndian(frame.Payload);
+                int promised = (int)(promisedWord & 0x7FFFFFFF);
+                if (promisedWord >> 31 != 0)
+                {
+                    Broken("RFC 9113 6.6 (the promised stream id's reserved bit, unset when sending)", "the reserved bit is set");
+                }
+
+                if (promised == 0 || promised % 2 != 0 || promised <= lastPromised)
+                {
+                    Broken("RFC9113-6.6-4.4", $"promised stream {promised} after {lastPromised} (a server's new stream is even, above every one before)");
+                }
+
+                lastPromised = promised;
+                opened.Add(promised);                   // the server may answer (or reset) it from now on
+                serverBlock = (frame.Flags & EndHeaders) != 0 ? 0 : frame.Stream;
                 break;
             case Settings when (frame.Flags & Ack) != 0 && frame.Payload.Length != 0:
                 Broken("RFC9113-6.5-6.2#1", "a SETTINGS ACK with a payload");
+                break;
+            case Settings when (frame.Flags & Ack) != 0:
+                // (M4 step 8) The ACK of this side's oldest SETTINGS not acknowledged yet: an ENABLE_PUSH it carried is in
+                // force at the server from now on.
+                if (settingsSent.TryDequeue(out uint? push) && push is uint value)
+                {
+                    pushOffAcknowledged = value == 0;
+                }
+
                 break;
             case GoAway:
                 uint last = BinaryPrimitives.ReadUInt32BigEndian(frame.Payload) & 0x7FFFFFFF;
@@ -642,6 +810,53 @@ internal sealed class H2Connection : IDisposable
             if (frame.Type is Headers or Data && (frame.Flags & EndStream) != 0 && status != 0)
             {
                 return new H2Response(status, fields, [.. body]);
+            }
+        }
+    }
+
+    /// <summary>
+    /// (M4 step 8) Reads until a frame of a type comes on one stream, as <see cref="ReadResponse"/> reads: the frames it
+    /// kept for that stream come first (<see cref="pending"/>), and other streams' frames read on the way are kept for
+    /// their own reads - where <see cref="Expect"/> reads only frames not read yet and drops every other one, so a test
+    /// that read one stream's response could never <see cref="Expect"/> a frame of another stream that came during it
+    /// (a pushed stream's DATA, say). The stream's own frames before the one asked for are dropped.
+    /// </summary>
+    /// <param name="type">The frame type.</param>
+    /// <param name="stream">The stream (not 0).</param>
+    /// <returns>The frame.</returns>
+    /// <exception cref="IOException">The connection closed first.</exception>
+    public H2Frame ExpectOn(int type, int stream)
+    {
+        while (true)
+        {
+            H2Frame frame;
+            if (pending.TryGetValue(stream, out var kept) && kept.Count > 0)
+            {
+                frame = kept.Dequeue().Frame;
+            }
+            else
+            {
+                frame = ReadFrame() ?? throw new IOException($"The server closed before a frame of type {type} on stream {stream}.");
+                if (frame.Stream != stream)
+                {
+                    if (frame.Stream != 0)
+                    {
+                        IReadOnlyList<HpackField>? decoded = frame.Type == Headers && Decoded.TryGetValue(frame.Stream, out var block) ? block : null;
+                        if (!pending.TryGetValue(frame.Stream, out var queue))
+                        {
+                            pending[frame.Stream] = queue = new Queue<(H2Frame, IReadOnlyList<HpackField>?)>();
+                        }
+
+                        queue.Enqueue((frame, decoded));
+                    }
+
+                    continue;
+                }
+            }
+
+            if (frame.Type == type)
+            {
+                return frame;
             }
         }
     }

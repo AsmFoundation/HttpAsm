@@ -121,6 +121,59 @@ internal sealed unsafe class Exchange
     /// <returns>0, or the library's negative error.</returns>
     public int Refuse(int status, uint retryAfter = 0) => Native.ExchangeRefuse(pointer, (ushort)status, retryAfter);
 
+    /// <summary>(M4 step 8) Promises a response to a request the client did not send (httpasm_exchange_push): in the
+    /// handler, or after <see cref="Defer"/> from any thread. The promised exchange comes back - its request the promised
+    /// one - to be answered like any other (in the handler: answered or deferred before the handler returns, else the
+    /// library cancels it).</summary>
+    /// <param name="method">The promised :method (null: none given - refused).</param>
+    /// <param name="target">The promised :path (null: none given - refused).</param>
+    /// <param name="authority">The promised :authority; null: the exchange's own request's.</param>
+    /// <param name="scheme">The promised :scheme; null: the exchange's own request's.</param>
+    /// <param name="fields">The promised request's fields (names as given: the library lower-cases them).</param>
+    /// <returns>The promised exchange, or null when nothing was promised.</returns>
+    public Exchange? Push(string? method, string? target, string? authority = null, string? scheme = null, params (string, string)[] fields)
+    {
+        nint promised = PushRaw(method, target, authority, scheme, fields);
+        return promised == 0 ? null : new Exchange(promised);
+    }
+
+    /// <summary>(M4 step 8) <see cref="Push"/>'s native call alone: the promised exchange's pointer (0: nothing promised),
+    /// for a test that hands it on unread (another thread answers it) or reads nothing of it.</summary>
+    /// <param name="method">The promised :method, or null.</param>
+    /// <param name="target">The promised :path, or null.</param>
+    /// <param name="authority">The promised :authority, or null.</param>
+    /// <param name="scheme">The promised :scheme, or null.</param>
+    /// <param name="fields">The promised request's fields.</param>
+    /// <returns>The promised exchange, or 0.</returns>
+    public nint PushRaw(string? method, string? target, string? authority = null, string? scheme = null, params (string, string)[] fields)
+    {
+        byte[]? m = method is null ? null : Encoding.Latin1.GetBytes(method);
+        byte[]? t = target is null ? null : Encoding.Latin1.GetBytes(target);
+        byte[]? a = authority is null ? null : Encoding.Latin1.GetBytes(authority);
+        byte[]? s = scheme is null ? null : Encoding.Latin1.GetBytes(scheme);
+        using var native = new NativeFields(fields);
+        fixed (byte* mp = m, tp = t, ap = a, sp = s)
+        {
+            // A string given empty still gets a non-NULL pointer (fixed gives null for an empty array): "" is a value, null
+            // is none - the library tells them apart.
+            byte empty = 0;
+            var request = new HttpRequest
+            {
+                Method = m is null ? null : m.Length == 0 ? &empty : mp,
+                MethodLength = (uint)(m?.Length ?? 0),
+                Target = t is null ? null : t.Length == 0 ? &empty : tp,
+                TargetLength = (uint)(t?.Length ?? 0),
+                Authority = a is null ? null : a.Length == 0 ? &empty : ap,
+                AuthorityLength = (uint)(a?.Length ?? 0),
+                Scheme = s is null ? null : s.Length == 0 ? &empty : sp,
+                SchemeLength = (uint)(s?.Length ?? 0),
+                Fields = native.Count == 0 ? null : native.Pointer,
+                FieldCount = native.Count,
+            };
+            return Native.ExchangePush(pointer, &request);
+        }
+    }
+
     /// <summary>
     /// The native exchange, for a test that calls the C ABI itself (a NULL argument, say).
     /// </summary>

@@ -6,7 +6,8 @@
 #   httpasm-serve (tests/interop/serve.c: the server, HTTP/1.1 and HTTP/2) against the clients:
 #     curl (its OpenSSL), OpenSSL's s_client (the system's 3.0 and, when built, the pinned
 #     3.5.9), GnuTLS's gnutls-cli, BoringSSL's bssl client, rustls's tlsclient-mio, and the
-#     browsers' engines - Chromium (BoringSSL) and Firefox (NSS) through Playwright;
+#     browsers' engines - Chromium (BoringSSL) and Firefox (NSS) through Playwright - and (M4 step
+#     8) nghttp (nghttp2's client: server push over HTTP/2, taken and refused);
 #   httpasm-peer (tests/interop/peer.c: the client, the engine over a socket) against the
 #     servers: OpenSSL's s_server, GnuTLS's gnutls-serv, BoringSSL's bssl server, rustls's
 #     tlsserver-mio, nginx and h2o (both on the system's OpenSSL).
@@ -115,7 +116,7 @@ if [ "${1:-}" = "Release" ] || [ "${1:-}" = "Debug" ]; then
   shift
 fi
 peers=("$@")
-[ "${#peers[@]}" -eq 0 ] && peers=(curl openssl gnutls bssl rustls browsers nginx h2o quictls quicossl hqossl h3ossl)
+[ "${#peers[@]}" -eq 0 ] && peers=(curl openssl gnutls bssl rustls browsers nginx h2o quictls quicossl hqossl h3ossl nghttp)
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cache="${HTTPASM_CACHE:-$HOME/.cache/httpasm}"
 work="$cache/interop"
@@ -309,6 +310,60 @@ peer_fails() {
     grep -qx -- "$kv" "$log" || { result "$name" 1 "no $kv in: $(tr '\n' ' ' < "$log" | head -c 400)"; return; }
   done
   [ "$status" = 1 ]; result "$name" $? "exit $status: $(tr '\n' ' ' < "$log" | head -c 400)"
+}
+
+# ===== (M4 step 8) nghttp (nghttp2's client) against httpasm-serve: server push over HTTP/2
+# nghttp_push NAME URL ARGS...: nghttp -nv against httpasm-serve's /push, passing when its account of the frames shows
+# the promise - a PUSH_PROMISE (END_HEADERS) on its request's stream naming promised stream 2 and the promised :path -
+# and the pushed response on stream 2 (200, its content-type and 6 octets of DATA ending the stream), then - nghttp
+# without -v printing the bodies it took, the pushed one first and the page's after it on the same line - "body{}" and
+# the page saying "pushed /pushed.css".
+nghttp_push() {
+  local name="$1" url="$2" log
+  shift 2
+  log="$(logname "$name")"
+  timeout 20 nghttp -nv "$@" "$url" > "$log" 2>&1
+  timeout 20 nghttp "$@" "$url" >> "$log" 2>&1
+  grep -qE "recv PUSH_PROMISE frame <length=[0-9]+, flags=0x04, stream_id=[0-9]+>" "$log" \
+    && grep -q "promised_stream_id=2)" "$log" && grep -q ":path: /pushed.css" "$log" \
+    && grep -q "recv (stream_id=2) :status: 200" "$log" && grep -q "recv (stream_id=2) content-type: text/css" "$log" \
+    && grep -q "recv DATA frame <length=6, flags=0x01, stream_id=2>" "$log" && grep -qx "body{}pushed /pushed.css" "$log"
+  result "$name" $? "$(grep -E 'PUSH_PROMISE|stream_id=2|pushed' "$log" | head -c 500 | tr '\n' ' ')"
+}
+
+# nghttp_no_push NAME URL: nghttp --no-push (SETTINGS_ENABLE_PUSH 0) against /push: no PUSH_PROMISE, and the page says
+# "pushed nothing" (RFC9113-6.5.2-2.4.1#1: the server promised nothing once it applied the setting).
+nghttp_no_push() {
+  local log
+  log="$(logname "$1")"
+  timeout 20 nghttp -nv --no-push "$2" > "$log" 2>&1
+  timeout 20 nghttp --no-push "$2" >> "$log" 2>&1
+  ! grep -q "PUSH_PROMISE" "$log" && grep -q "SETTINGS_ENABLE_PUSH(0x02):0" "$log" && grep -qx "pushed nothing" "$log"
+  result "$1" $? "$(head -c 400 "$log" | tr '\n' ' ')"
+}
+
+peer_nghttp() {
+  command -v nghttp >/dev/null || { skip nghttp "nghttp is not installed (nghttp2-client)"; return; }
+  start_serve --cert "$pki/rsa.crt" --key "$pki/rsa.key"
+  [ -n "$serve_port" ] || { result "nghttp: httpasm-serve started" 1; return; }
+  nghttp_push "nghttp: a push over HTTP/2 over TLS 1.3" "https://localhost:$serve_port/push"
+  nghttp_no_push "nghttp: no push once it is refused, over TLS 1.3" "https://localhost:$serve_port/push"
+  stop_serve
+  start_serve
+  [ -n "$serve_port" ] || { result "nghttp: httpasm-serve started in the clear" 1; return; }
+  nghttp_push "nghttp: a push over HTTP/2 in the clear (prior knowledge)" "http://127.0.0.1:$serve_port/push"
+  nghttp_no_push "nghttp: no push once it is refused, in the clear" "http://127.0.0.1:$serve_port/push"
+  stop_serve
+}
+
+# tls12_nghttp: (M4 step 8) push over HTTP/2 on TLS 1.2 - httpasm-serve held to TLS 1.2 (--versions 1.2): push is
+# HTTP/2's, whatever carries it.
+tls12_nghttp() {
+  command -v nghttp >/dev/null || { skip "nghttp TLS 1.2" "nghttp is not installed (nghttp2-client)"; return; }
+  start_serve --cert "$pki/rsa.crt" --key "$pki/rsa.key" --versions 1.2
+  [ -n "$serve_port" ] || { result "nghttp: httpasm-serve started at TLS 1.2" 1; return; }
+  nghttp_push "nghttp: a push over HTTP/2 over TLS 1.2" "https://localhost:$serve_port/push"
+  stop_serve
 }
 
 # ===== curl against httpasm-serve: HTTP/1.1 and HTTP/2, every suite and group its OpenSSL has
@@ -1880,7 +1935,7 @@ tls12_h3ossl() { :; }
 
 for p in "${peers[@]}"; do
   case "$p" in
-    curl|openssl|gnutls|bssl|rustls|browsers|nginx|h2o|quictls|quicossl|hqossl|h3ossl|schannel) ;;
+    curl|openssl|gnutls|bssl|rustls|browsers|nginx|h2o|quictls|quicossl|hqossl|h3ossl|nghttp|schannel) ;;
     *) echo "run.sh: unknown peer $p" >&2; exit 2 ;;
   esac
   # (10c) each peer's TLS 1.3 cases, then its TLS 1.2 cases, as HTTPASM_INTEROP_TLS names them -

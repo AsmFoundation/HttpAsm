@@ -7,7 +7,9 @@
  *
  * The servers (LLVMFuzzerInitialize): two, one worker each, one on epoll and one asking for
  * io_uring (the input's bit 1 picks), loopback, a 4 KiB body limit (413 is
- * reachable), a handler that answers 200 with "<method> <target> <body octets>". Its code is
+ * reachable), a handler that answers 200 with "<method> <target> <body octets>" - and (M4 step 8)
+ * for a target beginning "/p" pushes first (HTTP/2): a promise of the target with a "p" added,
+ * answered with the same text, or for "/pu" left for the library to cancel. Its code is
  * linked into this program from the Fuzz objects, so its blocks steer the fuzzer like the core's.
  *
  * The input: its first octet's bit 0 chooses HTTP/1.1 (0: the rest is sent as is) or HTTP/2 (1:
@@ -87,6 +89,25 @@ static void handler(void *context, httpasm_exchange *exchange)
     httpasm_exchange_body(exchange, &length);
     int n = snprintf(text, sizeof text, "%.*s %.*s %zu", (int)q->method_length, (const char *)q->method,
                      (int)(q->target_length < 8192 ? q->target_length : 8192), (const char *)q->target, length);
+    /* (M4 step 8) Push: a target beginning "/p" promises a GET of the same target with a "p" added (HTTP/2's alone has
+     * push: elsewhere the call answers NULL), answered with the same text - but for "/pu", whose promise is left
+     * unanswered, for the library to cancel when the handler returns - so the client's frames meet promised streams
+     * reserved, answering and cancelled. A target the request rules refuse in a :path is promised nothing. */
+    if (q->target_length >= 2 && q->target[0] == '/' && q->target[1] == 'p') {
+        uint8_t path[64];
+        size_t m = q->target_length < sizeof path - 1 ? q->target_length : sizeof path - 1;
+        memcpy(path, q->target, m);
+        path[m++] = 'p';
+        httpasm_request promised;
+        memset(&promised, 0, sizeof promised);
+        promised.method = (const uint8_t *)"GET";
+        promised.method_length = 3;
+        promised.target = path;
+        promised.target_length = (uint32_t)m;
+        httpasm_exchange *promise = httpasm_exchange_push(exchange, &promised);
+        if (promise != NULL && !(q->target_length >= 3 && q->target[2] == 'u'))
+            httpasm_exchange_respond(promise, 200, NULL, 0, (const uint8_t *)text, (size_t)n);
+    }
     if (httpasm_exchange_respond(exchange, 200, NULL, 0, (const uint8_t *)text, (size_t)n) != 0)
         httpasm_exchange_respond(exchange, 501, NULL, 0, NULL, 0);
 }

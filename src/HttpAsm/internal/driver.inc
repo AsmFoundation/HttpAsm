@@ -248,12 +248,24 @@ EK_QUIC             equ 1       ; an application over QUIC: .conn the qconn, .st
 EK_H3               equ 2       ; (M4 step 7c) HTTP/3: .conn the qconn, .stream the h3stream (h3.asm); its answers
                                 ; are HTTP/2's in rules and posting (fields and body copied), QPACK-encoded by the
                                 ; worker
+EK_H2_PROMISE       equ 3       ; (M4 step 8) a completion's kind alone, never an exchange's: an HTTP/2 promise
+                                ; posted from another thread (httpasm_exchange_push after a defer) - .conn the
+                                ; connection, .stream the promised h2stream (its .parent the stream it goes on).
+                                ; The worker writes the PUSH_PROMISE, or refuses the push (the promised stream
+                                ; then detached), before any answer posted after it (handle_completions keeps
+                                ; the posting order)
 
 X_IDLE              equ 0       ; no request
 X_IN_HANDLER        equ 1       ; the handler runs: respond writes straight into the output
 X_DEFERRED          equ 2       ; the handler deferred: respond posts the response to the worker
 X_RESPONDED         equ 3       ; answered
 X_POSTED            equ 4       ; a deferred response was posted; the worker has not taken it yet
+X_PUSHING           equ 5       ; (M4 step 8) deferred, and a push from another thread is posting its promise
+                                ; on it (ha_h2_push): X_DEFERRED again once posted. An answer or a push from a
+                                ; second thread meanwhile fails (-EINVAL, NULL) instead of slipping between - an
+                                ; answer posted before the promise could end and free the stream the promise
+                                ; names. A handler that deferred its exchange may return while another thread
+                                ; pushes: its dispatcher takes this state for deferred.
 
 ; -----------------------------------------------------------------------------
 ; A connection.
@@ -545,6 +557,13 @@ endstruc
 ; HTTP/2 (h2.asm): what this side advertises, and the engine's state.
 ; -----------------------------------------------------------------------------
 HA_H2_MAX_STREAMS       equ 100         ; SETTINGS_MAX_CONCURRENT_STREAMS
+; (M4 step 8) The streams this side promised (server push) that one connection holds at once, in
+; the stream table beside the client's own (room of their own: a client within its
+; HA_H2_MAX_STREAMS is never refused for a push's slot). A push past it - or past the client's
+; SETTINGS_MAX_CONCURRENT_STREAMS - is refused to the caller (httpasm_exchange_push: NULL), as
+; the client then fetches the resource itself. 32: a page's critical resources rarely number
+; more, and the table's lookup costs per active stream (h2_slot).
+HA_H2_PUSHES            equ 32
 HA_H2_WINDOW            equ 262144      ; SETTINGS_INITIAL_WINDOW_SIZE: each stream's receive window
 HA_H2_CONNECTION_WINDOW equ 16777216    ; the connection's receive window (a WINDOW_UPDATE at start)
 HA_H2_TABLE             equ 4096        ; SETTINGS_HEADER_TABLE_SIZE: the default, so not sent
@@ -592,12 +611,25 @@ struc h2
     .resets:            resd 1  ; active streams reset: by the peer, or by this side because of
                                 ; the peer's frames (h2_count_reset)
     .closed_next:       resd 1  ; the ring's next slot
+    ; (M4 step 8) Server push (RFC 9113 8.4; ha_h2_push, h2_promise).
+    .promises:          resq 1  ; the streams the running handler promised, newest first (linked by
+                                ; h2stream.promised), settled when it returns (h2_dispatch); else 0
+    .push_enabled:      resd 1  ; the client's SETTINGS_ENABLE_PUSH: 1 (its initial value) or 0
+    .peer_streams:      resd 1  ; the client's SETTINGS_MAX_CONCURRENT_STREAMS (no limit until it
+                                ; says: 0xFFFFFFFF) - the streams this side may have open at once,
+                                ; promised ones counted too (h2_promise: a reserved stream turns
+                                ; half-closed at its HEADERS, which must not pass the limit)
+    .pushes:            resd 1  ; the active streams this side promised (in .streams)
+    .next_push:         resd 1  ; the next promised stream's id: 2, 4, ... (RFC 9113 5.1.1: even and
+                                ; rising; an even id at or past it is idle)
     .closed:            resq HA_H2_CLOSED_RING  ; id | H2C_* << 32
-    .streams:           resq HA_H2_MAX_STREAMS  ; the active streams, unordered
+    ; The active streams, unordered: the client's (HA_H2_MAX_STREAMS at most, h2_headers) and
+    ; (M4 step 8) the ones this side promised (HA_H2_PUSHES at most, h2_promise).
+    .streams:           resq HA_H2_MAX_STREAMS + HA_H2_PUSHES
     ; Each active stream's id, in the same slot as .streams: h2_slot compares four per SSE2
     ; instruction from this one array instead of following every stream's pointer. Slots past
     ; stream_count hold stale ids (or 0), and the 4 past the last slot pad its 16-octet loads.
-    .ids:               resd HA_H2_MAX_STREAMS + 4
+    .ids:               resd HA_H2_MAX_STREAMS + HA_H2_PUSHES + 4
 endstruc
 
 H2S_PREFACE         equ 0       ; the client's preface is next
@@ -648,6 +680,15 @@ struc h2stream
     .conn:              resq 1
     .moved:             resq 1  ; DATA octets in either direction since .moved_since (ha_h2_sweep)
     .moved_since:       resq 1  ; monotonic ms the stream's current window began
+    ; (M4 step 8) A stream this side promised (HSF_PUSHED):
+    .promised:          resq 1  ; promised by the running handler: the next of h2.promises' list (0 at
+                                ; its end) - read once, when the handler returns
+    .parent:            resq 1  ; its promise posted from another thread (EK_H2_PROMISE): the stream it
+                                ; is promised on, until the worker writes the promise or refuses it (0
+                                ; after) - that stream is deferred, so it outlives the wait
+    .head_count:        resd 1  ; its request's records in .head, the four pseudo-fields first: what the
+                                ; PUSH_PROMISE's field block encodes
+    .pad8:              resd 1
     .id:                resd 1
     .flags:             resd 1  ; HSF_*
     .trailer_count:     resd 1
@@ -666,6 +707,12 @@ HSF_CANCELLED       equ 0x0020  ; detached while deferred (reset, or the connect
 HSF_IN_HANDLER      equ 0x0040  ; the handler runs: a finished stream is freed after it returns
 HSF_ANSWERED        equ 0x0080  ; a final response was given (also an early error response)
 HSF_CONTINUE_SENT   equ 0x0100  ; 100 (Continue) went out
+HSF_PUSHED          equ 0x0200  ; (M4 step 8) a stream this side promised (server push): an even id, its
+                                ; request the server's own (.head, .head_count). HSF_END_RECEIVED from
+                                ; the start - the client never sends on it (RFC 9113 8.4.2) - and
+                                ; "reserved (local)" until its HEADERS (HSF_HEADERS_SENT): a frame
+                                ; but RST_STREAM, PRIORITY or WINDOW_UPDATE on it then is a connection
+                                ; error, STREAM_CLOSED after (RFC 9113 5.1)
 
 ; -----------------------------------------------------------------------------
 ; (M4 step 6b) QUIC on UDP beside TCP: the UDP datapath (udp.asm), the QUIC driver
@@ -1035,6 +1082,9 @@ extern ha_h2_start          ; (rdi = conn) -> eax 0 or -ENOMEM: the connection s
 extern ha_h2_process        ; (rdi = conn) -> eax 1 when back-pressure stopped it: frames in the input
 extern ha_h2_respond        ; (rdi = conn, rsi = stream, edx = status, rcx = fields, r8d = count, r9 = body, [rsp+8] = length)
 extern ha_h2_completion     ; (rdi = conn, rsi = completion): a deferred stream's answer arrived
+extern ha_h2_push           ; (rdi = exchange, rsi = promised request) -> rax the promised exchange or 0 (M4
+                            ;   step 8: httpasm_exchange_push's HTTP/2 side, any thread)
+extern ha_h2_promised       ; (rdi = conn, rsi = completion): a promise posted from another thread (EK_H2_PROMISE)
 extern ha_h2_free           ; (rdi = conn): frees the HTTP/2 state; deferred streams are detached
 extern ha_h2_goodbye        ; (rdi = conn): GOAWAY(NO_ERROR) and one best-effort send, before a close
 extern ha_h2_notice         ; (rdi = conn) -> eax 1 if closed: a graceful stop's GOAWAY(2^31 - 1), flushed

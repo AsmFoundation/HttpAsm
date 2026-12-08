@@ -92,6 +92,10 @@ typedef struct httpasm_request {
  * 8470 5.2) unless acting on the request twice is harmless; the client then sends it again after
  * the handshake. */
 #define HTTPASM_REQUEST_EARLY_DATA      0x0100
+/* (M4 step 8) A request the server promised itself (server push: httpasm_exchange_push): the client
+ * never sent it, and its exchange answers a PUSH_PROMISE. Set on the promised exchange's request
+ * view alone. */
+#define HTTPASM_REQUEST_PUSHED          0x0200
 
 /* Methods of RFC 9110 section 9.3, and PATCH (RFC 5789). Methods are case-sensitive. */
 #define HTTPASM_METHOD_GET      1
@@ -7990,6 +7994,46 @@ int httpasm_exchange_respond(httpasm_exchange *exchange, uint16_t status,
  * that is guaranteed, and the client may send it again; once the application touched the request,
  * answer 503 with httpasm_exchange_respond instead. */
 int httpasm_exchange_refuse(httpasm_exchange *exchange, uint16_t status, uint32_t retry_after);
+
+/* (M4 step 8) Server push (RFC 9113 8.4, RFC 9114 4.6): promises the client a response to a
+ * request it did not send - a PUSH_PROMISE carrying `promised` goes out on the exchange's stream -
+ * and returns the promised exchange, to answer like any other: httpasm_exchange_respond (its body
+ * and fields copied as always), or httpasm_exchange_refuse, which cancels the push (HTTP/2
+ * RST_STREAM CANCEL, HTTP/3 CANCEL_PUSH) whatever its status. Its request view is the promised one
+ * (HTTPASM_REQUEST_PUSHED set, version 20 or 30, no body, no trailers).
+ *   promised: method "GET" or "HEAD" - a promised request is safe and cacheable and has no content
+ *   (RFC 9113 8.4) -, target (its :path), authority (NULL: the exchange's own request's, which the
+ *   client already took this server to be authoritative for), scheme (NULL: the exchange's own
+ *   request's; CONNECT's names none, so a push on it names its own), fields and field_count (names
+ *   lower-cased, as an answer's are). The
+ *   whole is checked by the request rules of the exchange's version - a promised request is held
+ *   to every rule a client's is (no connection-specific field, :path's octets, :authority's form)
+ *   - and has no Content-Length or Expect. The rest of the record is not read. Everything is copied
+ *   before this returns.
+ * Threads, as httpasm_exchange_respond: in the handler (the worker's thread) the PUSH_PROMISE is
+ * written now, and the promised exchange is in the handler too until the handler returns - answer
+ * it in the handler, or httpasm_exchange_defer it and answer later from any thread; one left
+ * neither when the handler returns is cancelled. After httpasm_exchange_defer, from any thread:
+ * the promise is posted, the worker writing it before any answer posted after it, and the promised
+ * exchange comes back deferred already. Either way a promised exchange is owed an answer, as a
+ * deferred one is: its connection waits for it (a stop too).
+ * NULL - nothing promised - on HTTP/1.1 and hq-interop (no push); on a promised exchange (only a
+ * client's request pushes); for an exchange already answered (or whose answer was posted), or one
+ * whose stream is gone; for a promised request the rules refuse, or a missing method, target or
+ * authority; without memory; and, in the handler, whenever the client refuses it: HTTP/2's
+ * SETTINGS_ENABLE_PUSH 0 (its initial value is 1) or its SETTINGS_MAX_CONCURRENT_STREAMS reached
+ * (promised streams not answered yet counted too), HTTP/3 before the client's MAX_PUSH_ID or past
+ * it, or the unidirectional streams it allows taken; this side's own limit (32 promised streams a
+ * connection at once); a GOAWAY either way, or the server stopping; or our END_STREAM sent on the
+ * exchange's stream (HTTP/2: a promise goes only on a stream "open" or "half-closed (remote)").
+ * From another thread NULL covers its own failures alone: the client's refusals are the worker's
+ * to see - it cancels a promise refused meanwhile, and that exchange's answer is then dropped, as
+ * a reset stream's is.
+ * Footgun: browsers removed push (Chrome 106 for HTTP/2; none ever took HTTP/3's); it serves the
+ * clients that still ask for it - and a push of what the client already holds wastes the bandwidth
+ * it was to save. Push before answering the exchange: a client that reads the answer first may
+ * already have asked for the resource (RFC 9113 8.4.1's SHOULD). */
+httpasm_exchange *httpasm_exchange_push(httpasm_exchange *exchange, const httpasm_request *promised);
 
 /* HTTPS (M2 step 5): the TLS state of the exchange's connection, or NULL on a cleartext
  * connection - for the handler to read what the handshake established: the client's
