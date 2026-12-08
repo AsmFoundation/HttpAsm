@@ -241,6 +241,32 @@ public sealed class Http2FrameTests
         Assert.Equal(200, c.ReadResponse(5).Status);
     }
 
+    /// <summary>(M4 step 7d) ALTSVC frames (RFC 7838 4, type 0x0a) a client sends are ignored, as a server must ignore
+    /// them (4-p13: the frame is a client's to take) - one on stream 0 naming an origin, one on a request's stream naming
+    /// none, sent between its HEADERS and its DATA, and the two shapes 4-p14 makes invalid (stream 0 with an empty
+    /// origin; a request's stream naming one), which must be ignored all the more: the connection works on and the
+    /// request is answered whole.</summary>
+    [Fact]
+    [Requirement("RFC7838-4-p13", "RFC7838-4-p14#1", "RFC7838-4-p14#2")]
+    public void IgnoresAltSvcFrames()
+    {
+        Platform.RequireLinuxX64();
+        using var server = NewServer();
+        using var c = new H2Connection(server.Port);
+
+        byte[] origin = "https://example.com"u8.ToArray();
+        byte[] value = "h3=\":443\"; ma=60"u8.ToArray();
+        c.SendFrame(0x0A, 0, 0, [(byte)(origin.Length >> 8), (byte)origin.Length, .. origin, .. value]);
+        c.SendFrame(0x0A, 0, 0, [0, 0, .. value]);                     // invalid: stream 0, no origin (4-p14#1)
+        c.SendRequest(1, endStream: false, "POST", "/echo");
+        c.SendFrame(0x0A, 0, 1, [0, 0, .. value]);
+        c.SendFrame(0x0A, 0, 1, [(byte)(origin.Length >> 8), (byte)origin.Length, .. origin, .. value]);  // invalid (4-p14#2)
+        c.SendFrame(Data, EndStream, 1, [1, 2, 3]);
+        H2Response r = c.ReadResponse(1);
+        Assert.Equal(200, r.Status);
+        Assert.Equal(new byte[] { 1, 2, 3 }, r.Body);
+    }
+
     /// <summary>A DATA frame of 2^14 octets (the size every endpoint must take) is accepted; one
     /// octet more is a FRAME_SIZE_ERROR, a connection error for HEADERS (it would alter the
     /// connection's state) and here for DATA too.</summary>

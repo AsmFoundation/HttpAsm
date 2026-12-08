@@ -85,15 +85,16 @@ internal static unsafe class H1Messages
     /// <param name="close">Whether the connection closes after.</param>
     /// <param name="date">The Date value, or null.</param>
     /// <param name="capacity">The output's size.</param>
+    /// <param name="altSvc">(M4 step 7d) The Alt-Svc value the writer is given (null: none).</param>
     /// <returns>The result, the head's text, and the flags the writer reported.</returns>
     public static (long Result, string Text, uint Flags) WriteResponse(
         int status, (string, string)[]? fields = null, long? length = null, int version = 11, int method = 1,
-        bool close = false, string? date = Date, int capacity = 4096)
+        bool close = false, string? date = Date, int capacity = 4096, string? altSvc = null)
     {
         byte[] output = new byte[capacity];
         fixed (byte* o = output)
         {
-            long result = WriteResponseInto(o, capacity, status, out uint flags, fields, length, version, method, close, date);
+            long result = WriteResponseInto(o, capacity, status, out uint flags, fields, length, version, method, close, date, altSvc);
             string text = result > 0 ? Encoding.Latin1.GetString(o, (int)result) : "";
             return (result, text, flags);
         }
@@ -114,15 +115,18 @@ internal static unsafe class H1Messages
     /// <param name="method">The request's method id.</param>
     /// <param name="close">Whether the connection closes after.</param>
     /// <param name="date">The Date value, or null.</param>
+    /// <param name="altSvc">(M4 step 7d) The Alt-Svc value the writer is given (null or empty: length 0, none).</param>
     /// <returns>httpasm_h1_write_response's result: the head's length, 0 when it did not fit,
     /// or -HTTPASM_ERROR_*.</returns>
     public static long WriteResponseInto(
         byte* output, int capacity, int status, out uint flags, (string, string)[]? fields = null, long? length = null,
-        int version = 11, int method = 1, bool close = false, string? date = Date)
+        int version = 11, int method = 1, bool close = false, string? date = Date, string? altSvc = null)
     {
         using var native = new NativeFields(fields ?? []);
         byte[]? dateBytes = date is null ? null : Encoding.ASCII.GetBytes(date);
+        byte[]? altSvcBytes = altSvc is null ? null : Encoding.Latin1.GetBytes(altSvc);
         fixed (byte* d = dateBytes)
+        fixed (byte* a = altSvcBytes)
         {
             var response = new HttpResponse
             {
@@ -134,6 +138,8 @@ internal static unsafe class H1Messages
                 RequestMethod = (byte)method,
                 ContentLength = (ulong)(length ?? 0),
                 Flags = (length.HasValue ? Abi.ResponseLength : 0) | (close ? Abi.ResponseClose : 0),
+                AltSvc = a,
+                AltSvcLength = (uint)(altSvcBytes?.Length ?? 0),
             };
             long result = Native.H1WriteResponse(output, (nuint)capacity, &response);
             flags = response.Flags;

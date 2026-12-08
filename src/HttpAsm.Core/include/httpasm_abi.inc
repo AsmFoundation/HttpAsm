@@ -165,8 +165,9 @@ struc httpasm_response
     .status:            resw 1  ; 100-599
     .request_version:   resb 1  ; 10 or 11: the request's version decides chunked or close
     .request_method:    resb 1  ; HTTPASM_METHOD_*: HEAD and CONNECT change the framing
-    .reserved:          resd 1
-    .reserved2:         resq 1
+    .alt_svc_length:    resd 1  ; (M4 step 7d) .alt_svc's octets; 0: none (was .reserved)
+    .alt_svc:           resq 1  ; (M4 step 7d) const uint8_t *: an Alt-Svc field value (RFC 7838) the
+                                ; writer adds to a final response whose fields carry none (was .reserved2)
 endstruc
 
 HTTPASM_RESPONSE_LENGTH         equ 0x0001  ; in: content_length is the body's length

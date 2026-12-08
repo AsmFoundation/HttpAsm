@@ -71,6 +71,7 @@ s_stop_ping:        db "HAstop!", 0 ; the graceful stop's PING payload (8 octets
 s_status:           db ":status"
 s_date:             db "date"
 s_content_length:   db "content-length"
+s_alt_svc:          db "alt-svc"        ; (M4 step 7d) the server's HTTP/3 advertisement (ha_h2_respond)
 s_content_type:     db "content-type"   ; the server's own answers explain themselves in
 s_text_plain:       db "text/plain"     ; plain text (h2_error_response)
 
@@ -2532,8 +2533,12 @@ h2_bad_request:
 ;   The fields are checked with HTTP/1.1's response rules plus Upgrade (the core's
 ;   ha_check_fields): one set of rules for every version. Names go out lower-cased (RFC
 ;   9113 8.2), their flags kept (a NEVER_INDEXED field goes as HPACK's never-indexed literal,
-;   RFC 7541 6.2.3). The library adds :status, date (unless given) and content-length (except for
-;   1xx, 204 and 304). HEAD and the bodiless statuses end the stream on HEADERS.
+;   RFC 7541 6.2.3). The library adds :status, date (unless given), content-length (except for
+;   1xx, 204 and 304) and (M4 step 7d) on an HTTPS connection's first final answer the server's
+;   HTTP/3 advertisement, alt-svc (server.alt_svc: RFC 7838 3, RFC 9114 3.1.1), unless the caller
+;   gives its own - theirs stands, as in HTTP/1.1's writer (a "clear" must not meet an alternative
+;   in one list), and counts as the connection's. h2c, an http origin's, gets none. HEAD and the
+;   bodiless statuses end the stream on HEADERS.
 ;   In: rdi = conn, rsi = stream, edx = status (200-599), rcx = fields, r8d = count, r9 = body,
 ;   [rsp + 8] = the body's length. Out: eax = 0 (also when the stream is gone: the answer is
 ;   dropped), -(HTTPASM_ERROR_RULE + the rule's HTTPASM_ERROR_*) (nothing sent; STATUS's also for
@@ -2596,19 +2601,21 @@ ha_h2_respond:
     neg     eax
     jmp     .out
 .fields_ok:
-    mov     r15d, ecx                       ; 1: the caller gave a Date
+    mov     r15d, ecx                       ; bit 0: the caller gave a Date
+    lea     r15d, [r15 + rdx * 2]           ; (M4 step 7d) bit 1: an Alt-Svc of its own
 
-    ; Room in the worker's h2_out: the list (count + 3 records), lower-cased names, the block.
+    ; Room in the worker's h2_out: the list (count + 4 records: (M4 step 7d) alt-svc the fourth of
+    ; the library's), lower-cased names, the block.
     mov     eax, [rsp + R_COUNT]
-    add     eax, 3
+    add     eax, 4
     shl     rax, 5
     mov     r14, rax                        ; the list's octets
     mov     rdi, [rsp + R_FIELDS]
     mov     esi, [rsp + R_COUNT]
     call    httpasm_hpack_encode_bound
-    ; The block's bound with the three added fields (each 18 + its strings: :status 7 + 3,
-    ; date 4 + 29, content-length 14 + 20 = 131), rounded up.
-    lea     rbp, [rax + 160]
+    ; The block's bound with the four added fields (each 18 + its strings: :status 7 + 3,
+    ; date 4 + 29, content-length 14 + 20, (7d) alt-svc 7 + ALT_SVC_ROOM's 32 = 202), rounded up.
+    lea     rbp, [rax + 224]
     mov     ecx, [rsp + R_COUNT]
     mov     rdx, [rsp + R_FIELDS]
 .name_room:
@@ -2661,7 +2668,7 @@ ha_h2_respond:
     xor     r9d, r9d                        ; the library's own fields carry no flags
     call    .item
     ; date, the worker's (unless the caller gave one).
-    test    r15d, r15d
+    test    r15d, 1
     jnz     .dated
     lea     rsi, [rel s_date]
     mov     ecx, 4
@@ -2671,6 +2678,33 @@ ha_h2_respond:
     xor     r9d, r9d
     call    .item
 .dated:
+    ; (M4 step 7d) alt-svc: the server's HTTP/3 advertisement (written at its start: 0 octets when it
+    ; makes none), on an HTTPS connection alone - h2c is an http origin's -, on its first final answer:
+    ; a client caches it for the origin (ma), and every answer carrying it measured 0.04-0.06 us more
+    ; each (HPACK's dynamic table, searched for it with repe cmpsb: docs/DESIGN.md, 7d), so the answers
+    ; after the first go without it (H2F_ADVERTISED, this worker's alone). A caller's own (bit 1) stands
+    ; in its place, and counts as the connection's.
+    test    dword [r12 + h2.flags], H2F_ADVERTISED
+    jnz     .advertised
+    test    r15d, 2
+    jnz     .callers_own
+    cmp     qword [rbx + conn.tls], 0
+    je      .advertised
+    mov     rdx, [rbx + conn.worker]
+    mov     rdx, [rdx + worker.server]
+    mov     r8d, [rdx + server.alt_svc_length]
+    test    r8d, r8d
+    jz      .advertised
+    lea     rdx, [rdx + server.alt_svc]
+    lea     rsi, [rel s_alt_svc]
+    mov     ecx, 7
+    xor     r9d, r9d
+    call    .item
+.callers_own:
+    ; (Marked when the item goes in: an answer that fails after this - no memory for its block - leaves its
+    ; connection without the advertisement until its client's next connection, which offers it again.)
+    or      dword [r12 + h2.flags], H2F_ADVERTISED
+.advertised:
     ; Bodiless statuses, and HEAD (which keeps content-length: what GET would send).
     mov     eax, [rsp + R_STATUS]
     cmp     eax, 204

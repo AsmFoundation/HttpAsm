@@ -969,6 +969,51 @@ drain_queues:
     ret
 
 ; -----------------------------------------------------------------------------
+; alt_svc_write: (M4 step 7d) this start's HTTP/3 advertisement (RFC 7838 3, RFC 9114 3.1.1) into server.alt_svc -
+; h3=":<port>"; ma=86400, the port this start bound (a restart may bind another: written at each) and RFC 7838's
+; default lifetime written out - when the server offers "h3" over QUIC (server.h3_context_length: create writes the
+; context only then) and speaks TLS on TCP (server.tls: the HTTPS answers that carry it), unless
+; HTTPASM_SERVER_NO_ALT_SVC; otherwise its length 0, and no answer carries one. Built backwards from the room's end
+; (the port's digits, however many, need no count first), then moved to its start.
+;   In: rdi = the server, its port bound. Clobbers rax, rcx, rdx, rsi, rdi, r8.
+; -----------------------------------------------------------------------------
+align 16
+alt_svc_write:
+    mov     dword [rdi + server.alt_svc_length], 0
+    cmp     dword [rdi + server.h3_context_length], 0
+    je      .done
+    cmp     qword [rdi + server.tls], 0
+    je      .done
+    test    dword [rdi + server.flags], HTTPASM_SERVER_NO_ALT_SVC
+    jnz     .done
+    lea     r8, [rdi + server.alt_svc + ALT_SVC_ROOM - 11]
+    mov     dword [r8], '"; m'              ; the tail: "; ma=86400 (11 octets)
+    mov     dword [r8 + 4], 'a=86'
+    mov     word [r8 + 8], '40'
+    mov     byte [r8 + 10], '0'
+    mov     eax, [rdi + server.port]
+    mov     ecx, 10
+.digit:
+    xor     edx, edx
+    div     ecx
+    add     dl, '0'
+    dec     r8
+    mov     [r8], dl
+    test    eax, eax
+    jnz     .digit
+    sub     r8, 5
+    mov     dword [r8], 'h3="'              ; the head: h3=": (5 octets)
+    mov     byte [r8 + 4], ':'
+    lea     rcx, [rdi + server.alt_svc + ALT_SVC_ROOM]
+    sub     rcx, r8                         ; the value's octets (21 at most: a 5-digit port)
+    mov     [rdi + server.alt_svc_length], ecx
+    mov     rsi, r8
+    lea     rdi, [rdi + server.alt_svc]
+    rep     movsb                           ; (down to the room's start: ascending, so the overlap is safe)
+.done:
+    ret
+
+; -----------------------------------------------------------------------------
 ; int httpasm_server_start(httpasm_server *server)
 ;   Opens every worker's sockets and starts its thread. Returns 0, or -errno (EADDRINUSE, ...);
 ;   on failure nothing is left running or open. Starting twice returns -EINVAL.
@@ -1063,6 +1108,10 @@ httpasm_server_start:
     test    eax, eax
     js      .open_failed
 .threads:
+    ; (M4 step 7d) This start's HTTP/3 advertisement - its port final now, every socket bound - written before
+    ; any worker runs: the workers and the threads answering deferred exchanges read it without a lock.
+    mov     rdi, rbx
+    call    alt_svc_write
     xor     r14d, r14d
 .thread:
     cmp     r14d, r13d

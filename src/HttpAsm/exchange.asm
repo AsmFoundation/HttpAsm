@@ -241,9 +241,24 @@ httpasm_exchange_respond:
     or      eax, HTTPASM_RESPONSE_CLOSE
 .persists:
     mov     [rsp + httpasm_response.flags], eax
+    ; (M4 step 7d) The server's HTTP/3 advertisement on an HTTPS connection's first final answer, as ha_conn_respond
+    ; gives it (read on this thread: the start wrote it before any worker ran, and nothing writes it while the server
+    ; runs). conn.advertised is read here, off the worker: an HTTP/1.1 connection has one deferred answer at most, so
+    ; the worker writes no answer of its own meanwhile, and a stale 0 would only advertise once more.
     xor     eax, eax
-    mov     [rsp + httpasm_response.reserved], eax
-    mov     [rsp + httpasm_response.reserved2], rax
+    mov     [rsp + httpasm_response.alt_svc_length], eax
+    mov     [rsp + httpasm_response.alt_svc], rax
+    cmp     qword [rcx + conn.tls], 0
+    je      .advertised
+    cmp     dword [rcx + conn.advertised], 0
+    jne     .advertised
+    mov     rax, [rcx + conn.worker]
+    mov     rax, [rax + worker.server]
+    mov     edx, [rax + server.alt_svc_length]
+    mov     [rsp + httpasm_response.alt_svc_length], edx
+    lea     rax, [rax + server.alt_svc]
+    mov     [rsp + httpasm_response.alt_svc], rax
+.advertised:
 
     ; Serialize into a completion: its header, the response head, the body. The head's size is
     ; not known before writing it: start with 1 KiB and double until it fits.
@@ -267,6 +282,16 @@ httpasm_exchange_respond:
 .written:
     js      .refused
     mov     r14, rax                        ; the head's length
+    ; (M4 step 7d) The advertisement went with this answer (the server's, or the handler's own in its place): the
+    ; connection's next answers go without it - a store of 1 to its own dword, which the worker only ever stores 1 to.
+    ; Not after a 1xx (a handler may answer with one here): the writer left the value out of the interim answer.
+    cmp     dword [rsp + httpasm_response.alt_svc_length], 0
+    je      .marked
+    cmp     word [rsp + httpasm_response.status], 200
+    jb      .marked
+    mov     rax, [rbx + exchange.conn]
+    mov     dword [rax + conn.advertised], 1
+.marked:
     test    dword [rsp + httpasm_response.flags], HTTPASM_RESPONSE_NO_BODY
     jnz     .no_body
     lea     rdi, [r13 + completion_size + r14]

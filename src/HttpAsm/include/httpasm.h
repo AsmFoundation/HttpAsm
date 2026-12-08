@@ -202,8 +202,16 @@ typedef struct httpasm_response {
     uint16_t status;                /* 100-599 */
     uint8_t request_version;        /* the request's: 10 or 11 */
     uint8_t request_method;         /* the request's HTTPASM_METHOD_*: HEAD and CONNECT matter */
-    uint32_t reserved;
-    uint64_t reserved2;
+    uint32_t alt_svc_length;        /* (M4 step 7d) alt_svc's octets; 0: none (was reserved) */
+    const uint8_t *alt_svc;         /* (M4 step 7d) an Alt-Svc field value (RFC 7838), written as
+                                       "Alt-Svc: <value>" into a final response (not a 1xx) unless
+                                       fields carry an Alt-Svc of their own - the caller's wins, so a
+                                       handler's "clear" never meets an advertisement in one list,
+                                       which RFC 7838 3 makes invalid. Checked as any field value (no
+                                       CTL but HTAB, no whitespace at either end): a bad one, or
+                                       NULL with a length, is HTTPASM_ERROR_FIELD_VALUE. The server
+                                       sets it on HTTPS answers while it serves HTTP/3 (was
+                                       reserved2) */
 } httpasm_response;
 
 #define HTTPASM_RESPONSE_LENGTH   0x0001  /* in: content_length is the body's length */
@@ -7873,6 +7881,25 @@ uint32_t httpasm_server_workers(const httpasm_server *server);
 #define HTTPASM_SERVER_QUIC_RETRY   0x0008  /* every new QUIC connection proves its address with a
                                               * Retry first (RFC 9000 8.1.2): a round trip more for
                                               * every client; needs quic->token_key */
+
+/* (M4 step 7d) How clients learn of HTTP/3 (RFC 9114 3.1.1, RFC 7838): a server that serves it - quic
+ * set, "h3" among quic->tls_server's ALPN names - and speaks TLS on TCP (tls set) advertises it on the
+ * first final answer of each of its HTTPS connections, HTTP/1.1's and HTTP/2's: the field Alt-Svc:
+ * h3=":<port>"; ma=86400 - the server's port (its UDP side shares it: RFC 9114 3.1-5's explicit port),
+ * cached by the client a day (RFC 7838's default, written out). A client that takes it opens HTTP/3 for
+ * the origin's next requests; it caches the advertisement for the origin, so the connection's later
+ * answers go without it (each carrying it cost an HTTP/2 answer 4-8% more server CPU: docs/DESIGN.md,
+ * 7d). Footgun: a connection that coalesces several origins advertises on its first answer, so the other
+ * origins learn of HTTP/3 on connections of their own. Cleartext answers carry none (an http origin's:
+ * RFC 9114 3.1.2), nor do HTTP/3's own. An answer whose fields carry an Alt-Svc of the handler's goes
+ * with that one alone (its "clear" or its alternatives: one list holding both would be invalid, RFC 7838
+ * 3) - on the connection's first answer, in the advertisement's place. Over HTTP/2 the field goes as a
+ * header field, not RFC 7838 4's ALTSVC frame (3's SHOULD): every client of RFC 7838 reads the field,
+ * and curl reads nothing else - its HTTP/2 code takes no ALTSVC frame (curl 8.5's alt-svc cache, in
+ * tests/interop/run.sh's curl cases, holds the advertisement after either version's answer).
+ * HTTPASM_SERVER_NO_ALT_SVC: no advertisement - a caller that advertises otherwise (another port,
+ * behind a balancer) or wants no client to move. */
+#define HTTPASM_SERVER_NO_ALT_SVC   0x0010
 #define HTTPASM_SERVER_IO_NONE      0   /* httpasm_server_io: not running */
 #define HTTPASM_SERVER_IO_EPOLL     1   /* every worker on epoll */
 #define HTTPASM_SERVER_IO_URING     2   /* every worker on its own io_uring */

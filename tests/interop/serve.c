@@ -64,6 +64,13 @@
  *                      to a hello offering 1.3, with no sentinel - a 1.3-capable client checks that,
  *                      which is what the interop cases held to it prove; a hello offering 1.3
  *                      alone refused with protocol_version). Init refuses 1.2 beside --ech-config
+ *   --h3 on            (M4 step 7d; with --cert and --key, not with --versions 1.2 or --echo) HTTP/3 over QUIC
+ *                      on the port's UDP side too, under the same key and chain (a configuration of its own:
+ *                      QUIC's TLS offers "h3" alone); the HTTPS answers of HTTP/1.1 and HTTP/2 then advertise it
+ *                      (Alt-Svc: h3=":PORT"; ma=86400, httpasm.h) - how curl's alt-svc cache and the browsers
+ *                      learn of it - and the page names HTTP/3 when it came over it
+ *   --alt-svc off      (M4 step 7d, with --h3 on) no advertisement (HTTPASM_SERVER_NO_ALT_SVC): what it costs is
+ *                      measured against the same build with it
  *
  * It prints "httpasm-serve: listening on ADDR:PORT ..." once it serves, then waits for a signal.
  * Exit status: 0 after a clean stop; 2 for a bad option or file; 1 when the server would not
@@ -112,6 +119,8 @@ static struct {
     const char *ech_config, *ech_key, *ech_list;
     const char *client_trust;           /* (6f) the anchors clients' chains are validated against */
     uint32_t version_flags;             /* (10c) --versions: 0 (both), HTTPASM_TLS_TLS13_ONLY or _TLS12_ONLY */
+    int h3;                             /* (M4 step 7d) --h3: HTTP/3 over QUIC on the port's UDP side too */
+    int no_alt_svc;                     /* (M4 step 7d) --alt-svc off: HTTPASM_SERVER_NO_ALT_SVC */
 } opt = { .port = 4433, .bind = "127.0.0.1", .alpn = "h2,http/1.1", .tickets = 2 };
 
 /* usage: the bad option's message and exit 2.
@@ -293,7 +302,7 @@ static void handler(void *context, httpasm_exchange *exchange)
     char page[1024];
     int len;
     const httpasm_tls13_connection *tls = httpasm_exchange_tls(exchange);
-    const char *version = r->version == 20 ? "HTTP/2" : r->version == 10 ? "HTTP/1.0" : "HTTP/1.1";
+    const char *version = r->version == 30 ? "HTTP/3" : r->version == 20 ? "HTTP/2" : r->version == 10 ? "HTTP/1.0" : "HTTP/1.1";
     if (tls != NULL) {
         uint32_t suite = 0, group = 0, scheme = 0;
         httpasm_tls13_negotiated(tls, &suite, &group, &scheme);
@@ -561,6 +570,10 @@ int main(int argc, char **argv)
             opt.ech_list = value;
         else if (strcmp(name, "--key-update") == 0)
             opt.key_update = strcmp(value, "on") == 0;
+        else if (strcmp(name, "--h3") == 0)
+            opt.h3 = strcmp(value, "on") == 0;
+        else if (strcmp(name, "--alt-svc") == 0)
+            opt.no_alt_svc = strcmp(value, "off") == 0;
         else if (strcmp(name, "--versions") == 0)
             /* (10c) an unknown value is a usage error, never "both": a case meant to hold the server to one
                version must not pass by speaking both */
@@ -666,6 +679,70 @@ int main(int argc, char **argv)
         }
     }
 
+    /* (M4 step 7d) --h3: HTTP/3 over QUIC beside TCP - a TLS configuration of QUIC's own (HTTPASM_TLS_QUIC, "h3" alone:
+     * QUIC is TLS 1.3's, RFC 9001 4.2) under the same key and chain, and the server's QUIC configuration with the
+     * transport parameters a real endpoint sends (hqossl.c's, HTTP/3's three unidirectional streams among them: RFC
+     * 9114 6.2), a random reset key and token key - all static: the server keeps them by pointer for its life. */
+    static httpasm_tls13_server_config quic_tls;
+    static httpasm_quic_config quic;
+    static httpasm_aes_gcm_key token_key __attribute__((aligned(16)));
+    static uint8_t reset_key[32];
+    if (opt.h3) {
+        static const uint8_t h3_alpn[] = { 2, 'h', '3' };
+        if (opt.cert == NULL || opt.echo || opt.version_flags == HTTPASM_TLS_TLS12_ONLY)
+            usage("--h3 needs --cert and --key, and neither --echo nor --versions 1.2");
+        quic_tls.key = key;
+        quic_tls.random = httpasm_tls_random;
+        quic_tls.time = httpasm_tls_time;
+        quic_tls.flags = HTTPASM_TLS_QUIC;
+        quic_tls.alpn = h3_alpn;
+        quic_tls.alpn_length = sizeof h3_alpn;
+        size_t chain_length;
+        uint8_t *chain_text = read_file(opt.cert, &chain_length);
+        size_t capacity = 0, count = 0;
+        httpasm_pem_certificates(chain_text, chain_length, NULL, &capacity, NULL, NULL, &count);
+        static const uint8_t *quic_certificates[16];
+        static size_t quic_lengths[16];
+        uint8_t *der = malloc(capacity);
+        count = 16;
+        if (der == NULL
+            || httpasm_pem_certificates(chain_text, chain_length, der, &capacity, quic_certificates, quic_lengths, &count) != 0)
+            usage("the certificate file does not read");
+        int r = httpasm_tls13_server_config_init(&quic_tls, quic_certificates, quic_lengths, count, NULL, 0);
+        if (r == -3) {
+            uint8_t *buffer = malloc(quic_tls.certificate_length);
+            r = buffer == NULL ? -1
+                               : httpasm_tls13_server_config_init(&quic_tls, quic_certificates, quic_lengths, count, buffer,
+                                                                   quic_tls.certificate_length);
+        }
+        uint8_t token_octets[16];
+        if (r != 0 || httpasm_tls_random(NULL, token_octets, 16) != 0 || httpasm_tls_random(NULL, reset_key, 32) != 0
+            || httpasm_aes_gcm_init(&token_key, token_octets, 16) != 0) {
+            fprintf(stderr, "httpasm-serve: QUIC's TLS configuration or keys were refused (%d)\n", r);
+            return 2;
+        }
+        quic.flags = HTTPASM_QUIC_CF_SERVER;
+        quic.tls_server = &quic_tls;
+        quic.params.max_idle_timeout = 30000;
+        quic.params.initial_max_data = 16 << 20;
+        quic.params.initial_max_stream_data_bidi_local = 1 << 20;
+        quic.params.initial_max_stream_data_bidi_remote = 1 << 20;
+        quic.params.initial_max_stream_data_uni = 1 << 20;
+        quic.params.initial_max_streams_bidi = 128;
+        quic.params.initial_max_streams_uni = 3;
+        quic.params.present = (1ull << 0x01) | (1ull << 0x04) | (1ull << 0x05) | (1ull << 0x06) | (1ull << 0x07)
+                              | (1ull << 0x08) | (1ull << 0x09);
+        quic.versions[0] = HTTPASM_QUIC_V1;
+        quic.versions[1] = HTTPASM_QUIC_V2;
+        quic.random = httpasm_tls_random;
+        quic.reset_key = reset_key;
+        quic.token_key = &token_key;
+        if (httpasm_quic_config_init(&quic) != 0) {
+            fprintf(stderr, "httpasm-serve: the QUIC configuration was refused\n");
+            return 2;
+        }
+    }
+
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_handler = on_signal;                  /* (no SA_RESTART: accept and pause return) */
@@ -703,6 +780,12 @@ int main(int argc, char **argv)
         usage("--bind takes an IPv4 or an IPv6 address");
     }
     o.tls = opt.cert != NULL ? &config : NULL;
+    o.quic = opt.h3 ? &quic : NULL;             /* (7d) */
+    if (opt.no_alt_svc) {
+        if (!opt.h3)
+            usage("--alt-svc off needs --h3 on (without HTTP/3 there is no advertisement to turn off)");
+        o.flags |= HTTPASM_SERVER_NO_ALT_SVC;
+    }
     int error = 0;
     httpasm_server *s = httpasm_server_create(&o, &error);
     if (s == NULL) {
@@ -716,8 +799,8 @@ int main(int argc, char **argv)
     }
     /* (an IPv6 address in brackets, as a URL writes it: its colons would run into the port's) */
     int six = (o.flags & HTTPASM_SERVER_IPV6) != 0;
-    printf("httpasm-serve: listening on %s%s%s:%u (%s, %s)\n", six ? "[" : "", opt.bind, six ? "]" : "", httpasm_server_port(s),
-           opt.cert != NULL ? speaks() : "cleartext",
+    printf("httpasm-serve: listening on %s%s%s:%u (%s%s, %s)\n", six ? "[" : "", opt.bind, six ? "]" : "", httpasm_server_port(s),
+           opt.cert != NULL ? speaks() : "cleartext", opt.h3 ? ", HTTP/3 on UDP" : "",
            httpasm_server_io(s) == HTTPASM_SERVER_IO_NONE ? "?" : opt.uring ? "io_uring asked" : "epoll");
     fflush(stdout);
     while (!stopping)

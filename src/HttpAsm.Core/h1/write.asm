@@ -20,6 +20,9 @@
 ;   - A body of unknown length: chunked for HTTP/1.1. HTTP/1.0 never gets Transfer-Encoding
 ;     (RFC9112-6.1-13#2), so the body runs to the connection's close instead.
 ;   - Date on final responses when the caller supplies the clock's value (RFC 9110 6.6.1).
+;   - (M4 step 7d) Alt-Svc on final responses when the caller supplies a value (the server's HTTP/3
+;     advertisement, RFC 7838 3 and RFC 9114 3.1.1) and the caller's fields carry none: a field list
+;     holding both an alternative and "clear" would be invalid (RFC 7838 3), so the caller's wins.
 ;   - Connection: close when the connection closes after the response (RFC9112-9.6-1,
 ;     RFC9112-9.6-6#2); keep-alive for a persisting HTTP/1.0 connection.
 ;   - Field values are sent as valid field-value: no CTL but HTAB, no leading or trailing
@@ -40,6 +43,8 @@ s_request_tail: db " HTTP/1.1", 13, 10
 s_request_tail_len equ $ - s_request_tail
 s_date:         db "Date: "
 s_date_len      equ $ - s_date
+s_alt_svc:      db "Alt-Svc: "                  ; (M4 step 7d)
+s_alt_svc_len   equ $ - s_alt_svc
 s_length:       db "Content-Length: "
 s_length_len    equ $ - s_length
 s_chunked:      db "Transfer-Encoding: chunked", 13, 10
@@ -197,7 +202,9 @@ wr_hex:
 ;   In: rdi = fields, esi = count, edx = WR_RESPONSE, WR_REQUEST, WR_TRAILER or WR_H2_RESPONSE.
 ;   Out: eax = 0, or HTTPASM_ERROR_FIELD_NAME (not a token), _FIELD_VALUE (a CTL, or whitespace
 ;   at an end), _FRAMING_FIELD (an id the writer owns); ecx = 1 when a Date field is among
-;   them. Clobbers rdx, rsi, rdi, r8-r11, xmm0-xmm6 and the flags. Keeps rbx, rbp, r12-r15.
+;   them, (M4 step 7d) edx = 1 when an Alt-Svc field is (both meaningful with eax 0 alone: a
+;   writer leaves out its own of either then). Clobbers rsi, rdi, r8-r11, xmm0-xmm6 and the
+;   flags. Keeps rbx, rbp, r12-r15.
 ;   One rule set for every version's responses: a field HTTP/1.1 would refuse to send is
 ;   refused in HTTP/2 too, so a handler cannot behave differently per version by accident.
 ; -----------------------------------------------------------------------------
@@ -213,7 +220,7 @@ wr_check_fields:
     mov     r12, rdi                        ; the record
     mov     r13d, esi                       ; the records left
     mov     r14d, edx                       ; the kind of message
-    xor     r15d, r15d                      ; a Date field seen
+    xor     r15d, r15d                      ; bit 0: a Date field seen; (7d) bit 1: an Alt-Svc field
 .field:
     test    r13d, r13d
     jz      .ok
@@ -227,8 +234,12 @@ wr_check_fields:
     jne     .bad_name
     call    ha_field_lookup                 ; eax = the id (rdi, rsi kept)
     cmp     eax, HA_FIELD_DATE
+    jne     .not_date
+    or      r15d, 1
+.not_date:
+    cmp     eax, HA_FIELD_ALT_SVC           ; (M4 step 7d: the caller's own advertisement, or its "clear")
     jne     .owned
-    mov     r15d, 1
+    or      r15d, 2
 .owned:
     cmp     eax, HA_FIELD_CONTENT_LENGTH
     je      .framing
@@ -289,6 +300,9 @@ wr_check_fields:
 .ok:
     xor     eax, eax
     mov     ecx, r15d
+    and     ecx, 1                          ; Date
+    mov     edx, r15d
+    shr     edx, 1                          ; Alt-Svc
     jmp     .out
 .bad_name:
     mov     eax, HTTPASM_ERROR_FIELD_NAME
@@ -348,9 +362,13 @@ wr_fields:
 ;   connection will close. The writer adds HTTPASM_RESPONSE_CHUNKED (send the body with
 ;   httpasm_h1_write_chunk and _last_chunk), HTTPASM_RESPONSE_NO_BODY (send nothing after the
 ;   head), or HTTPASM_RESPONSE_CLOSE (an HTTP/1.0 body of unknown length ends at the close).
-;   A 1xx is an interim response: its status-line and the caller's fields only.
+;   A 1xx is an interim response: its status-line and the caller's fields only. (M4 step 7d) A
+;   final response gets "Alt-Svc: " response->alt_svc when alt_svc_length is not 0 and the caller's
+;   fields hold no Alt-Svc of their own (theirs stands: the server's HTTP/3 advertisement never
+;   meets a handler's "clear" in one list).
 ;   Returns the head's length, 0 if cap is too small, or -HTTPASM_ERROR_STATUS /
-;   _FIELD_NAME / _FIELD_VALUE / _FRAMING_FIELD / _CONTENT_LENGTH (a length past 2^63 - 1).
+;   _FIELD_NAME / _FIELD_VALUE (a caller's field, or (7d) the Alt-Svc value: a CTL, whitespace at
+;   an end, or NULL with a length) / _FRAMING_FIELD / _CONTENT_LENGTH (a length past 2^63 - 1).
 ;   In: rdi, rsi, rdx. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 global httpasm_h1_write_response:function (httpasm_h1_write_response.end - httpasm_h1_write_response)
@@ -383,7 +401,32 @@ httpasm_h1_write_response:
     call    wr_check_fields
     test    eax, eax
     jnz     .refused
-    mov     r15d, ecx                       ; the caller sent its own Date
+    mov     r15d, ecx                       ; bit 0: the caller sent its own Date
+    lea     r15d, [r15 + rdx * 2]           ; (M4 step 7d) bit 1: its own Alt-Svc
+    ; (M4 step 7d) The Alt-Svc value given, checked as any field value is (wr_check_fields' rule: no CTL but
+    ; HTAB, no whitespace at either end) before anything is written, so a refusal leaves the output untouched;
+    ; a length with no octets to read is refused alike. Checked even when the caller's own Alt-Svc will stand in
+    ; its place: a bad input is refused whether or not this answer would have carried it.
+    mov     esi, [r14 + httpasm_response.alt_svc_length]
+    test    esi, esi
+    jz      .alt_svc_checked
+    mov     rdi, [r14 + httpasm_response.alt_svc]
+    test    rdi, rdi
+    jz      .bad_alt_svc
+    movzx   eax, byte [rdi]
+    cmp     al, ' '
+    je      .bad_alt_svc
+    cmp     al, 9
+    je      .bad_alt_svc
+    movzx   eax, byte [rdi + rsi - 1]
+    cmp     al, ' '
+    je      .bad_alt_svc
+    cmp     al, 9
+    je      .bad_alt_svc
+    HA_FIELD_VALUE_SCAN rdi, rsi, rax, rcx, ecx, rdx, xmm0, xmm1, xmm2, xmm3, xmm4, xmm5
+    cmp     rax, rsi
+    jne     .bad_alt_svc
+.alt_svc_checked:
     ; A length past 2^63 - 1 is refused: HttpAsm's own readers refuse one (lengths live in
     ; signed 64-bit offsets; RFC 9110 8.6 asks recipients to guard against such overflow), and
     ; a writer must never send what its library would refuse to read. tests/fuzz/h1_write found
@@ -468,7 +511,7 @@ httpasm_h1_write_response:
     cmp     word [r14 + httpasm_response.status], 200
     jb      .caller_fields                  ; an interim response: no framing, no Date
 
-    test    r15d, r15d
+    test    r15d, 1                         ; (bit 0: the caller's own Date; bit 1 is Alt-Svc's, below)
     jnz     .no_date
     mov     rax, [r14 + httpasm_response.date]
     test    rax, rax
@@ -513,12 +556,33 @@ httpasm_h1_write_response:
     mov     edx, s_close_len
     call    wr_put
     jc      .full
-    jmp     .caller_fields
+    jmp     .alt_svc
 .keep_alive:
     cmp     byte [r14 + httpasm_response.request_version], 10
-    jne     .caller_fields
+    jne     .alt_svc
     lea     rsi, [rel s_keep_alive]
     mov     edx, s_keep_alive_len
+    call    wr_put
+    jc      .full
+.alt_svc:
+    ; (M4 step 7d) The Alt-Svc value given (checked above), on a final response alone - an interim one went
+    ; straight to its fields - unless the caller's fields carry their own (bit 1 of r15d): two in one list could
+    ; mix the caller's "clear" with an alternative, which RFC 7838 3 makes an invalid reply.
+    mov     edx, [r14 + httpasm_response.alt_svc_length]
+    test    edx, edx
+    jz      .caller_fields
+    test    r15d, 2
+    jnz     .caller_fields
+    lea     rsi, [rel s_alt_svc]
+    mov     edx, s_alt_svc_len
+    call    wr_put
+    jc      .full
+    mov     rsi, [r14 + httpasm_response.alt_svc]
+    mov     edx, [r14 + httpasm_response.alt_svc_length]
+    call    wr_put
+    jc      .full
+    lea     rsi, [rel s_crlf]
+    mov     edx, 2
     call    wr_put
     jc      .full
 
@@ -543,6 +607,9 @@ httpasm_h1_write_response:
     jmp     .return
 .bad_length:
     mov     eax, HTTPASM_ERROR_CONTENT_LENGTH
+    jmp     .refused
+.bad_alt_svc:
+    mov     eax, HTTPASM_ERROR_FIELD_VALUE  ; (M4 step 7d) the Alt-Svc value given
     jmp     .refused
 .bad_status:
     mov     eax, HTTPASM_ERROR_STATUS

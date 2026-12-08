@@ -137,6 +137,92 @@ public sealed class H1MessageTests
         Assert.Equal(-(long)error, result);
     }
 
+    /// <summary>
+    /// (M4 step 7d) The Alt-Svc value the writer is given - the server's HTTP/3 advertisement - goes into every final
+    /// response as "Alt-Svc: value", after the writer's own fields and before the caller's, whatever the status (RFC
+    /// 7838 3: any response may carry it) or the request's version; not into an interim response (100 Continue gets its
+    /// status-line and the caller's fields alone); and not when the caller's fields carry an Alt-Svc of their own -
+    /// theirs stands alone, so a handler's "clear" never shares a list with an alternative (RFC 7838 3: invalid). What
+    /// the writer wrote, the response parser reads back.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC7838-3-p18")]
+    public void WritesTheAltSvcItIsGiven()
+    {
+        Platform.RequireLinuxX64();
+        const string Value = "h3=\":443\"; ma=86400";
+        var (result, text, _) = H1Messages.WriteResponse(200, [("Content-Type", "text/plain")], length: 5, altSvc: Value);
+        Assert.Equal("HTTP/1.1 200 OK\r\nDate: Sun, 06 Nov 1994 08:49:37 GMT\r\nContent-Length: 5\r\nAlt-Svc: h3=\":443\"; ma=86400\r\n"
+            + "Content-Type: text/plain\r\n\r\n", text);
+        Assert.Equal(text.Length, result);
+        ParsedResponse read = H1Messages.ParseResponse(text, Abi.Methods["GET"]);
+        Assert.Equal(Value, read.Field("Alt-Svc"));
+        foreach ((int status, int version, bool close) in new[] { (404, 11, false), (204, 11, false), (304, 11, false), (500, 10, true) })
+        {
+            string head = H1Messages.WriteResponse(status, length: status is 204 or 304 ? null : 0, version: version, close: close,
+                altSvc: Value).Text;
+            Assert.Contains("\r\nAlt-Svc: " + Value + "\r\n", head);
+        }
+
+        string interim = H1Messages.WriteResponse(100, altSvc: Value).Text;
+        Assert.Equal("HTTP/1.1 100 Continue\r\n\r\n", interim);
+        string own = H1Messages.WriteResponse(200, [("alt-svc", "clear")], length: 0, altSvc: Value).Text;
+        Assert.Single(own.Split("\r\n"), line => line.StartsWith("alt-svc:", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains("\r\nalt-svc: clear\r\n", own);
+        Assert.DoesNotContain(Value, own);
+        string none = H1Messages.WriteResponse(200, length: 0, altSvc: "").Text;
+        Assert.DoesNotContain("Alt-Svc", none);
+    }
+
+    /// <summary>(M4 step 7d) An Alt-Svc value the writer cannot send is refused as a caller's field value is - a CTL but
+    /// HTAB, whitespace at either end - and so is a length with no octets to read (a NULL value), before anything is
+    /// written; also when the caller's own Alt-Svc would have stood in its place.</summary>
+    /// <param name="value">The value (null: a NULL pointer with a length of 5).</param>
+    /// <param name="own">The caller's fields carry an Alt-Svc of their own.</param>
+    [Theory]
+    [InlineData("a\r\nInjected: yes", false)]
+    [InlineData(" h3=\":443\"", false)]
+    [InlineData("\th3=\":443\"", false)]
+    [InlineData("h3=\":443\" ", false)]
+    [InlineData("h3=\":443\"\t", false)]
+    [InlineData("h3=\0", false)]
+    [InlineData("h3=\":443\"\x7f", true)]
+    [InlineData(null, false)]
+    [Requirement("RFC9110-2.2-5#1")]
+    public unsafe void RefusesAnAltSvcItCannotSend(string? value, bool own)
+    {
+        Platform.RequireLinuxX64();
+        byte[] output = new byte[512];
+        Array.Fill(output, (byte)0xEE);
+        long result;
+        if (value is not null)
+        {
+            fixed (byte* o = output)
+            {
+                result = H1Messages.WriteResponseInto(o, output.Length, 200, out _, own ? [("Alt-Svc", "clear")] : null, 0, altSvc: value);
+            }
+        }
+        else
+        {
+            var response = new HttpResponse
+            {
+                Status = 200,
+                RequestVersion = 11,
+                RequestMethod = 1,
+                Flags = Abi.ResponseLength,
+                AltSvc = null,
+                AltSvcLength = 5,
+            };
+            fixed (byte* o = output)
+            {
+                result = Native.H1WriteResponse(o, (nuint)output.Length, &response);
+            }
+        }
+
+        Assert.Equal(-(long)ParseError.FieldValue, result);
+        Assert.All(output, b => Assert.Equal(0xEE, b));                // nothing written
+    }
+
     /// <summary>The caller's own Date replaces the writer's; a full output returns 0.</summary>
     [Fact]
     public void HonorsACallersDateAndReportsAFullOutput()
@@ -539,6 +625,8 @@ public sealed class H1MessageTests
             ("a 299 (no phrase) with chunked framing", (o, c) => H1Messages.WriteResponseInto((byte*)o, c, 299, out _)),
             ("an HTTP/1.0 response without a length", (o, c) => H1Messages.WriteResponseInto((byte*)o, c, 200, out _, version: 10)),
             ("a 103 with a field", (o, c) => H1Messages.WriteResponseInto((byte*)o, c, 103, out _, [("Link", "</s.css>; rel=preload")])),
+            ("(M4 step 7d) a 200 with an Alt-Svc value and a field: the output ending inside its name, value or CRLF",
+                (o, c) => H1Messages.WriteResponseInto((byte*)o, c, 200, out _, [("X-A", "1")], length: 5, altSvc: "h3=\":443\"; ma=86400")),
             ("a POST with a length, Expect, close and a field",
                 (o, c) => H1Messages.WriteRequestInto((byte*)o, c, "POST", "/upload?x=1", "example.com:8080", [("Accept", "*/*")],
                     contentLength | expect | close, 10)),

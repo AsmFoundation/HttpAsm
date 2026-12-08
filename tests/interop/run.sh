@@ -338,6 +338,29 @@ peer_curl() {
     curl_page "curl: group ${group%%:*}" "group ${group#*:}" --tlsv1.3 --curves "${group%%:*}" "$url/"
   done
   stop_serve
+  # (M4 step 7d) The HTTP/3 advertisement as a real client takes it: httpasm-serve serving HTTP/3 too (--h3 on)
+  # advertises it on its HTTPS answers (Alt-Svc: h3=":PORT"; ma=86400), and curl - built with alt-svc (its
+  # --version's Features), which records an h3 alternative whether or not it speaks HTTP/3 - saves what it parsed
+  # into its alt-svc cache file (--alt-svc FILE): a line naming the origin's protocol, host and port, then "h3", the
+  # same host and port. Over HTTP/1.1 and over HTTP/2: curl reads the header field on both (its HTTP/2 code takes
+  # no ALTSVC frame, RFC 7838 4 - why the server sends the field there too, httpasm.h).
+  if curl --version | grep -q -w alt-svc; then
+    start_serve --cert "$pki/rsa.crt" --key "$pki/rsa.key" --h3 on
+    [ -n "$serve_port" ] || { result "curl: httpasm-serve started with HTTP/3" 1; return; }
+    local version alpn cache
+    for version in http1.1:h1 http2:h2; do
+      alpn="${version#*:}"
+      cache="$work/altsvc-$alpn.txt"
+      rm -f "$cache"
+      curl -sk "--${version%%:*}" --alt-svc "$cache" "https://localhost:$serve_port/" -o /dev/null 2>/dev/null
+      grep -q "^$alpn localhost $serve_port h3 localhost $serve_port " "$cache" 2>/dev/null
+      result "curl: the HTTP/3 advertisement taken from an ${version%%:*} answer (its alt-svc cache)" $? \
+        "the cache held: $(head -c 300 "$cache" 2>/dev/null | tr '\n' ' ')"
+    done
+    stop_serve
+  else
+    skip "curl: the HTTP/3 advertisement" "curl is built without alt-svc"
+  fi
 }
 
 # tls12_curl: (M3 step 10c) curl held to TLS 1.2 (--tlsv1.2 --tls-max 1.2) against httpasm-serve

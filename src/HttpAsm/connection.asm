@@ -713,9 +713,24 @@ ha_conn_respond:
     mov     rax, [rbx + conn.worker]
     lea     rax, [rax + worker.date]
     mov     [rsp + httpasm_response.date], rax
+    ; (M4 step 7d) The server's HTTP/3 advertisement on an HTTPS connection's first final answer (its length 0 when
+    ; the server makes none: the writer adds nothing then); a cleartext connection's answers - an http origin's -
+    ; carry none. Once per connection: a client caches it for the origin (ma), and every answer carrying it measured
+    ; about 0.03 us more each over TLS (docs/DESIGN.md, 7d) - the answers after the first go without it.
     xor     eax, eax
-    mov     [rsp + httpasm_response.reserved], eax
-    mov     [rsp + httpasm_response.reserved2], rax
+    mov     [rsp + httpasm_response.alt_svc_length], eax
+    mov     [rsp + httpasm_response.alt_svc], rax
+    cmp     qword [rbx + conn.tls], 0
+    je      .advertised
+    cmp     dword [rbx + conn.advertised], 0
+    jne     .advertised
+    mov     rax, [rbx + conn.worker]
+    mov     rax, [rax + worker.server]
+    mov     ecx, [rax + server.alt_svc_length]
+    mov     [rsp + httpasm_response.alt_svc_length], ecx
+    lea     rax, [rax + server.alt_svc]
+    mov     [rsp + httpasm_response.alt_svc], rax
+.advertised:
     ; The request's version and method; an unparsed head answers as HTTP/1.1.
     movzx   eax, byte [rbx + conn.request + httpasm_request.version]
     mov     ecx, 11
@@ -755,6 +770,16 @@ ha_conn_respond:
     jmp     .write_head
 .head_written:
     add     [rbx + conn.wlen], rax
+    ; (M4 step 7d) A final answer offered the advertisement: it went - the server's, or the handler's own Alt-Svc in
+    ; its place (the writer chose) - so the connection's next answers go without it. Marked only once written: a head
+    ; the writer refused never left, and the next answer offers it again. A 1xx takes no Alt-Svc, so it marks none: a
+    ; handler's 103 reaches here (HTTP/1.1's exchange lets a 1xx through; 100 Continue goes by send_continue alone).
+    cmp     dword [rsp + httpasm_response.alt_svc_length], 0
+    je      .marked
+    cmp     word [rsp + httpasm_response.status], 200
+    jb      .marked
+    mov     dword [rbx + conn.advertised], 1
+.marked:
     test    dword [rsp + httpasm_response.flags], HTTPASM_RESPONSE_CLOSE
     jz      .body
     or      dword [rbx + conn.flags], C_CLOSE_AFTER

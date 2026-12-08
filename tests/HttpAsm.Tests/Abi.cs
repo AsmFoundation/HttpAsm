@@ -138,11 +138,12 @@ internal unsafe struct HttpResponse
     /// <summary>The request's HTTPASM_METHOD_*.</summary>
     public byte RequestMethod;
 
-    /// <summary>Unused.</summary>
-    public uint Reserved;
+    /// <summary>(M4 step 7d) <see cref="AltSvc"/>'s octets; 0: none (was reserved).</summary>
+    public uint AltSvcLength;
 
-    /// <summary>Unused.</summary>
-    public ulong Reserved2;
+    /// <summary>(M4 step 7d) An Alt-Svc field value the writer adds to a final response whose fields carry none (was
+    /// reserved2): checked as any field value, a bad one refused with HTTPASM_ERROR_FIELD_VALUE.</summary>
+    public byte* AltSvc;
 }
 
 /// <summary>httpasm_response_head (httpasm.h): a response's head as a client reads it, 64 octets.</summary>

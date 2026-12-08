@@ -46,7 +46,8 @@ HTTPASM_SERVER_URING        equ 0x0001  ; io_uring per worker, epoll where refus
 HTTPASM_SERVER_IPV4         equ 0x0002  ; listen on address4
 HTTPASM_SERVER_IPV6         equ 0x0004  ; listen on address6 (IPV6_V6ONLY)
 HTTPASM_SERVER_QUIC_RETRY   equ 0x0008  ; (6b) every new QUIC connection proves its address with a Retry first
-HTTPASM_SERVER_FLAGS        equ HTTPASM_SERVER_URING | HTTPASM_SERVER_IPV4 | HTTPASM_SERVER_IPV6 | HTTPASM_SERVER_QUIC_RETRY ; every flag known
+HTTPASM_SERVER_NO_ALT_SVC   equ 0x0010  ; (7d) no Alt-Svc advertisement of HTTP/3 on HTTPS answers (httpasm.h)
+HTTPASM_SERVER_FLAGS        equ HTTPASM_SERVER_URING | HTTPASM_SERVER_IPV4 | HTTPASM_SERVER_IPV6 | HTTPASM_SERVER_QUIC_RETRY | HTTPASM_SERVER_NO_ALT_SVC ; every flag known
 ; httpasm_server_io's answers: what the server's workers wait and do their I/O with (MIXED:
 ; the kernel refused some workers' rings, e.g. past RLIMIT_MEMLOCK on a kernel that charges
 ; rings to it; httpasm.h)

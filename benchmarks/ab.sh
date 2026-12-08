@@ -9,7 +9,7 @@
 # Environment: SERVER_CPUS (default 0-3), CLIENT_CPUS (default 8-15), WORKERS (default 4),
 # HELLO_IO_A and HELLO_IO_B (each tree's backend: epoll, the default, or uring), SCENARIOS (the
 # scenarios below to run, default "h1 h1-pipelined"; add h1-close for a change to connection
-# setup or teardown). Needs wrk and h2load (nghttp2-client).
+# setup or teardown, h2 for one to HTTP/2's path). Needs wrk and h2load (nghttp2-client).
 #
 # A tree is a checkout whose samples/Hello and src/HttpAsm are built in Release: typically the
 # commit before a change (git worktree add --detach ../before <commit>) and the working tree.
@@ -19,6 +19,9 @@
 #   h1-pipelined  h2load --h1 -c256 -m16: 16 requests in flight per connection
 #   h1-close      wrk -t8 -c256 with "Connection: close": a connection per request, so each
 #                 request pays an accept, a registration and a close (not run by default)
+#   h2            h2load -c64 -m32: HTTP/2 in the clear with prior knowledge (the server takes
+#                 the client preface on any connection), 32 streams in flight per connection -
+#                 HPACK, the frames and the streams' path (not run by default; M4 step 7d)
 # Per run: requests per second, and the server's CPU time per request (utime + stime from
 # /proc, which stays meaningful when the load generator or the machine is the limit).
 #
@@ -44,7 +47,7 @@ client_cpus="${CLIENT_CPUS:-8-15}"
 workers="${WORKERS:-4}"
 scenarios="${SCENARIOS:-h1 h1-pipelined}"
 for scenario in $scenarios; do
-  case "$scenario" in h1|h1-pipelined|h1-close) ;; *) echo "ab.sh: no scenario $scenario (h1, h1-pipelined, h1-close)" >&2; exit 2;; esac
+  case "$scenario" in h1|h1-pipelined|h1-close|h2) ;; *) echo "ab.sh: no scenario $scenario (h1, h1-pipelined, h1-close, h2)" >&2; exit 2;; esac
 done
 
 for tree in "$tree_a" "$tree_b"; do
@@ -103,6 +106,12 @@ run() {
     text="$(taskset -c "$client_cpus" wrk -t8 -c256 -d"${seconds}s" -H "Connection: close" "http://127.0.0.1:$2/")"
     rps="$(echo "$text" | awk '/Requests\/sec/ {print $2}')"
     n="$(echo "$text" | awk '/requests in/ {print $1}')"
+  elif [ "$1" = h2 ]; then
+    # (h2load without --h1 on an http URI speaks HTTP/2 with prior knowledge; n is the answers
+    # that succeeded, as in the pipelined run below)
+    text="$(taskset -c "$client_cpus" h2load -t8 -c64 -m32 -D "$seconds" "http://127.0.0.1:$2/")"
+    rps="$(echo "$text" | awk '/^finished in/ {print $4}')"
+    n="$(echo "$text" | awk '/^requests:/ {print $8}')"
   else
     text="$(taskset -c "$client_cpus" h2load --h1 -t8 -c256 -m16 -D "$seconds" "http://127.0.0.1:$2/")"
     rps="$(echo "$text" | awk '/^finished in/ {print $4}')"

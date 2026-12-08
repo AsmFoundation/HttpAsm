@@ -131,6 +131,7 @@ UT_MASK             equ 15
 ; -----------------------------------------------------------------------------
 H3_CONTEXT_ROOM equ 32          ; (M4 step 7c) server.h3_context's room: a SETTINGS frame of three settings is 16
                                 ; octets at most (type, length, three identifiers of one octet, values of 2, 8, 1)
+ALT_SVC_ROOM    equ 32          ; (M4 step 7d) server.alt_svc's room: h3=":65535"; ma=86400 is 22 octets
 struc server
     .handler:           resq 1
     .context:           resq 1
@@ -181,7 +182,14 @@ struc server
     ; same settings), written at create - the copies point here for the server's life.
     .h3_context:        resb H3_CONTEXT_ROOM
     .h3_context_length: resd 1  ; its octets; 0: the server offers no "h3" (no context)
-    .pad7c:             resd 1
+    ; (M4 step 7d) The HTTP/3 advertisement (RFC 7838 3, RFC 9114 3.1.1), h3=":<port>"; ma=86400, written at
+    ; each start (the port known then: a restart may bind another) by a server that offers "h3" over QUIC
+    ; and speaks TLS on TCP, unless HTTPASM_SERVER_NO_ALT_SVC; each HTTPS connection's first final answer,
+    ; HTTP/1.1's or HTTP/2's, carries it as its Alt-Svc field (connection.asm, exchange.asm, h2.asm:
+    ; conn.advertised, H2F_ADVERTISED). Workers read it while they run: written before they start, never
+    ; during.
+    .alt_svc_length:    resd 1  ; its octets; 0: no advertisement
+    .alt_svc:           resb ALT_SVC_ROOM
 endstruc
 
 HA_DELIVER_HANDLER  equ 0       ; options.handler, once per request (M1's contract)
@@ -285,7 +293,11 @@ struc conn
                                 ; memory outlives a close until it is 0 (ha_conn_reap)
     .uflags:            resd 1  ; U_*
     .ring_gen:          resd 1  ; the ring the counts above belong to (worker.ring_gen at accept)
-    .upad:              resd 1
+    .advertised:        resd 1  ; (M4 step 7d; was upad) 1 once a final answer of this HTTPS connection offered
+                                ; the server's HTTP/3 advertisement (Alt-Svc): the next ones go without it. A
+                                ; dword of its own, stored 1 by the worker (ha_conn_respond) or by a thread posting a
+                                ; deferred answer (exchange.asm): two stores of 1 cannot conflict, and conn.flags,
+                                ; which the worker changes by read-modify-write, is never touched from outside
     .tls:               resq 1  ; HTTPS: the connection's TLS layer (struc tlsc, tls.asm), or 0.
                                 ; With it the socket's octets are records: reads land in tlsc.tin
                                 ; and sends leave from tlsc.tout, while rbuf and wbuf keep the
@@ -602,6 +614,9 @@ H2F_NOTICE_ACKED    equ 0x08    ; the PING sent after that GOAWAY came back: eve
 H2F_CONN_BLOCKED    equ 0x10    ; a body may wait for the connection's window (h2_send_out found it
                                 ; spent): only then does a WINDOW_UPDATE on stream 0 walk the
                                 ; streams (h2_resume); otherwise the frame costs nothing more
+H2F_ADVERTISED      equ 0x20    ; (M4 step 7d) a final answer on this connection carried an Alt-Svc - the
+                                ; server's HTTP/3 advertisement or the handler's own: the next ones go without
+                                ; the server's (ha_h2_respond)
 
 ; How a remembered stream closed: what a later frame on it means (RFC 9113 5.1).
 H2C_NORMAL          equ 1       ; both sides ended it: DATA or HEADERS are a connection error STREAM_CLOSED

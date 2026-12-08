@@ -510,9 +510,10 @@ ha_qd_create:
     test    r13, r13
     jnz     .quic
     ; TCP alone. QUIC's options without a configuration would be ignored silently - a caller asking for a Retry or a
-    ; connection cap that never applies - so they are refused, as a flag this library does not know is.
+    ; connection cap that never applies - so they are refused, as a flag this library does not know is; (M4 step 7d)
+    ; HTTPASM_SERVER_NO_ALT_SVC with them: with no HTTP/3 there is no advertisement to turn off.
     xor     eax, eax
-    test    dword [rbx + server.flags], HTTPASM_SERVER_QUIC_RETRY
+    test    dword [rbx + server.flags], HTTPASM_SERVER_QUIC_RETRY | HTTPASM_SERVER_NO_ALT_SVC
     jnz     .no_quic
     mov     ecx, [r12 + httpasm_server_options.quic_connections]
     or      ecx, [r12 + httpasm_server_options.quic_retry_above]
@@ -590,6 +591,16 @@ ha_qd_create:
     ; be overwritten, or - with no "h3" - carried into 0-RTT's judgement by no rule of this server's, so it is refused.
     cmp     dword [r13 + httpasm_quic_config.context_length], 0
     jne     .out
+    ; (M4 step 7d) HTTPASM_SERVER_NO_ALT_SVC turns off an advertisement that would go otherwise: "h3" offered (its
+    ; context written above) and TLS on TCP (the HTTPS answers that carry it). Without either there is none to turn
+    ; off, and the flag - ignored - is refused, as QUIC's options are without QUIC.
+    test    dword [rbx + server.flags], HTTPASM_SERVER_NO_ALT_SVC
+    jz      .alt_svc_judged
+    cmp     dword [rbx + server.h3_context_length], 0
+    je      .out
+    cmp     qword [rbx + server.tls], 0
+    je      .out
+.alt_svc_judged:
     ; The trial: a copy initialized as a worker's will be (steered by a valid M and S when there are several
     ; workers, so a configuration the steering refuses - IDs under 4 octets - is refused here, not at a start), its
     ; context the one the workers' will carry (config_init takes its octets from the parameters' room).

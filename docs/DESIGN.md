@@ -79,6 +79,7 @@ The owner's decisions, from the brainstorm of 2026-11-21 to 2026-11-23:
 | 2026-12-08 | **epoll stays the default backend with QUIC** (M4 step 6c, by measurement: `benchmarks/quic.sh`, new; `benchmarks/results/2026-12-08-0335-quic-backends.md`): QUIC's small requests cost the same on epoll and io_uring; its 1 MiB answers cost io_uring 7-12% less of the server's own work (the load spinning) and 21-25% less on loopback with a load that sleeps - most of that the load's wake-ups, charged on loopback to the sender's system time (the load slept three times as often against epoll; all of the gap was system time, with the same system calls and the same datagrams sent) - while TCP stays 6-9% cheaper on epoll. A server whose traffic is mostly large answers over QUIC asks for io_uring. **io_uring with operations** (a RECVMSG kept armed on each receive slot, one system call a turn instead of three) **lost by 38-47%** - a submission and a completion a GRO message cost more than recvmmsg's batch - and was not kept; multishot receives into provided buffers need Linux 6.0, newer than the measuring machine's 5.15, and stay to be measured. |
 | 2026-12-08 | **QPACK's encoder writes the static table alone by default** (M4 step 7a): every section stands by itself, never blocks a stream, and the encoder stream says nothing; the dynamic table (`HTTPASM_QPACK_DYNAMIC`, within the peer's settings), Huffman strings and indexing the fields that rarely repeat are the caller's flags. **QPACK's decoder refuses what no correct encoder writes**: a Required Insert Count larger than its section needs (RFC 9204 2.2.1's MAY, taken - nghttp3 does not), with the RFC's own refusals; a prefixed integer past 62 bits in a section is a stream error of its own (`QPACK_TOO_LARGE`: the stream reset, the decoder goes on). A full decoder-stream queue answers `QPACK_LIMIT` with nothing done, so no acknowledgment is ever dropped. |
 | 2026-12-08 | **HTTP/3's stream reader reads a stream from its first octet** (M4 step 7b): a unidirectional stream's type too, then the rules of what it is (control, push, QPACK, an unknown type dropped), so the codec itself judges a stream's header and its end; its errors are the negated HTTP/3 codes, as QUIC's frame codec returns QUIC's. **HTTP/2's and HTTP/3's request rules are one text** (`include/semantics/request.inc`), each version assembling its own copy: HTTP/2's object code compared identical after the move, and RFC 9114 4.3.1's two rules (an http(s) request names its authority; a Host is never empty) assembled into HTTP/3's copy alone. |
+| 2026-12-08 | **A server that serves HTTP/3 over QUIC and speaks TLS on TCP advertises it on each HTTPS connection's first final answer, by measurement** (M4 step 7d): `Alt-Svc: h3=":PORT"; ma=86400` on HTTP/1.1's and HTTP/2's (RFC 7838 3, RFC 9114 3.1.1); on every answer it cost each HTTPS answer 4-8% more server CPU (HTTP/2's share HPACK's dynamic-table search), once per connection nothing an A/A control tells apart - a client caches it for the origin. HTTP/2 sends the field, not RFC 7838's ALTSVC frame (3's SHOULD, deviated from: curl reads only the field). `HTTPASM_SERVER_NO_ALT_SVC` turns it off. |
 | 2026-12-08 | **io_uring removes a connection's poll with an asynchronous cancel, and sends it again when the kernel answers -EALREADY** (found beside M4 step 7a, by measurement on a stress rig of 640 runs at a time, Linux 5.15.153): IORING_OP_POLL_REMOVE, its answer never read, gave up while a wakeup held a writer's multishot poll and left it armed - 15 of 640 runs then kept a closed connection's socket open with no FIN until the ring closed; with the answer read and the removal sent again, 20 such answers and no failure; IORING_OP_ASYNC_CANCEL, which marks the poll cancelled whoever holds it, never answered -EALREADY and no run failed. The cancel is used, the retry kept for a kernel whose cancel can still refuse. |
 | 2026-12-07 | **hq-interop is the server's first application over QUIC** (M4 step 6b): a request "GET /path" on a client's bidirectional stream reaches the handler as HTTP/0.9 (version 9); a 2xx answer is its body and the stream's FIN, any other status the stream's reset with the status as its code. It proves the datapath end to end before HTTP/3 (step 7), through the same handler, deferral and ring delivery as HTTP/1.1 and HTTP/2, and it is what the QUIC interop runner speaks in every transport case but "http3" (step 12). |
 | 2026-12-07 | **QUIC's server options need a QUIC configuration** (M4 step 6b): `HTTPASM_SERVER_QUIC_RETRY`, `quic_connections` and `quic_retry_above` without `options.quic` fail create with -EINVAL - ignored, they would let a caller believe a Retry or a cap is in force. A server created with port 0 whose start finds the kernel's TCP port taken on the UDP side (TCP's choice never looks at UDP) closes everything and starts again from port 0, up to 8 times; a port the caller named is never changed. |
@@ -8003,6 +8004,72 @@ and the approved architecture review of that day, section 1):
           and the worker by the connection's kind. `TriesAnotherPortWhenTheUdpSideIsTaken` (12645a97): a squatter's
           bind after a stop on io_uring - the stopped worker's UDP socket outlives its close until the kernel's
           asynchronous ring teardown cancels its receive.
+      - **7d, Alt-Svc** (done 2026-12-08): how clients learn of HTTP/3 (RFC 9114 3.1.1, RFC 7838). A server that serves
+        it - `options.quic` with "h3" among its QUIC TLS configuration's ALPN names - and speaks TLS on TCP advertises it
+        on the first final answer of each of its HTTPS connections, HTTP/1.1's and HTTP/2's:
+        `Alt-Svc: h3=":PORT"; ma=86400`.
+        - *The value* (`server.alt_svc`, written by each start once every socket is bound, before any worker runs: a
+          restart may bind another port): the server's own port - its UDP side shares it - always explicit (RFC
+          9114 3.1-5), and RFC 7838's default lifetime written out (2-p18: every alternative has one). "h3" needs no
+          percent-encoding (3-p5 to 3-p8 hold trivially).
+        - *Once per connection, measured.* On every answer, the advertisement cost each HTTPS answer more server CPU
+          (13-octet answers, h2load over TLS 1.3, 5 interleaved rounds with an A/A control; medians, us a request, on
+          / off / A/A): HTTP/1.1 pipelined 0.605 / 0.577 / 0.604 (+4.9%), HTTP/2 0.890 / 0.826 / 0.869 (+5-8%); with 1
+          KiB answers HTTP/1.1 one request at a time 5.548 / 5.490 / 5.506 (+1%, near the A/A gap) and HTTP/2 1.201 /
+          1.155 / 1.193 (+4%, off cheaper in every round). HTTP/2's share is HPACK's: its encoder finds the indexed
+          entry by searching the dynamic table with `repe cmpsb` (name and value: about 110 cycles). A client caches
+          the advertisement for the origin (ma), so a connection's later answers need not repeat it: each connection's
+          first final answer carries it (`conn.advertised`, a dword of its own that the worker and a deferred answer's
+          thread only ever store 1 to; HTTP/2's `H2F_ADVERTISED`, the worker's alone). Then, the same runs again:
+          13 octets HTTP/1.1 0.590 / 0.582 / 0.591 and HTTP/2 0.847 / 0.844 / 0.866, 1 KiB 5.618 / 5.644 / 5.554 and
+          1.196 / 1.164 / 1.156 - nothing the A/A control tells apart: the A/A process (the round's last, advertising)
+          against the one without differs by either sign from round to round in every scenario (HTTP/2's 1 KiB: -0.016
+          to +0.007), and the gap of the round's first process (HTTP/2's 1 KiB: +3% on both others) is the order's, as
+          its A/A twin shows. Footgun, documented: a connection that coalesces several origins advertises on its first
+          answer only.
+        - *Where:* HTTP/1.1's answers through the core writer (`httpasm_response.alt_svc`/`alt_svc_length`, which were
+          `reserved2`/`reserved`: unreleased, a hard break), after the writer's own fields, on final responses alone;
+          HTTP/2's as a field of `ha_h2_respond`'s list (indexable). Answers in the clear carry none (an http origin's:
+          RFC 9114 3.1.2 - and curl, too, takes an advertisement over a secure transport alone), nor do HTTP/3's own.
+        - *A handler's own Alt-Svc* (its alternatives, or "clear") goes alone: the field checker reports it as it
+          reports a Date of the caller's, and the writers leave theirs out - one list holding "clear" and an
+          alternative would be invalid (RFC 7838 3); on a connection's first answer it takes the advertisement's
+          place, counting as the connection's.
+        - *HTTP/2: the field, not RFC 7838 4's ALTSVC frame* - 3-p23's SHOULD, deviated from: every client of RFC 7838
+          reads the field (section 3 is its mechanism), and curl reads nothing else (its `http2.c` takes no ALTSVC
+          frame; its alt-svc cache, in the interop cases, holds the advertisement after either version's answer).
+        - *`HTTPASM_SERVER_NO_ALT_SVC`* turns it off - a caller that advertises otherwise (another port, behind a
+          balancer) or wants no client to move; refused (-EINVAL) where there is nothing to turn off (no QUIC, no
+          "h3", or no TLS on TCP), as QUIC's options are without QUIC.
+        - *Received ALTSVC frames* are ignored, as a server must (4-p13): the HTTP/2 server ignores unknown frame
+          types, and a test sends it one on stream 0 and one on a request's stream, and the two shapes 4-p14 makes
+          invalid (ignored all the more).
+        - *Measured on the path every answer takes, the advertisement made nowhere* (cleartext, no QUIC):
+          `benchmarks/ab.sh` against 13d7ac3b with its new `h2` scenario (HTTP/2 with prior knowledge, 64 connections
+          of 32 streams: `SCENARIOS="h1 h1-pipelined h2"`), 5 rounds of 10 s with the A/A control, server CPU a request
+          (before / 7d / A/A): HTTP/1.1 keep-alive 4.00 / 4.06 / 4.02, pipelined 0.48 / 0.49 / 0.48, HTTP/2 0.79 /
+          0.80 / 0.79 - the A/A process within 0.02 of the old build in each, the rounds' differences of either sign:
+          no difference; and the writer alone (`bench.sh ab 13d7ac3b`, parsers/h1_write_response, 6 fields): 0.970x /
+          0.986x / 0.985x over three processes at the best tier, "not proven" (they disagree), no difference at v1 (its
+          per-field compare for Alt-Svc beside Date's).
+        - *Proved by:* `AltSvcTests` (9: HTTP/1.1's octets over TLS on one kept-alive connection - the first answer
+          alone, a later deferred one without -, first answers that are a 404, deferred, or a handler's "clear" (the
+          next one then without), a handler's 103 on the worker and deferred - HTTP/1.1's exchange lets a 1xx through
+          - carrying none and leaving the advertisement to the connection's first final answer, both versions through
+          HttpClient - which parses Alt-Svc itself, dropping the default lifetime -, a fresh connection whose first
+          answer is the handler's; none on HTTP/3's own answers;
+          none in the clear, over hq-interop alone, without QUIC or turned off; the flag refused where it would be
+          ignored), `H1MessageTests` (the writer: placement, every final status, none on a 1xx, the caller's own
+          standing, a bad value or a NULL refused before anything is written, every capacity up to the head's length
+          on a guarded page), `Http2FrameTests.IgnoresAltSvcFrames`, the `h1_write` fuzzer (an Alt-Svc value of any
+          octets, or NULL with a length: refused, or read back once on a final response whose caller gave none;
+          177,311 inputs in 60 s, no finding), and interop: curl 8.5 (built with alt-svc) records the h3 alternative
+          from an HTTP/1.1 answer and from an HTTP/2 answer of httpasm-serve (`--h3 on`: HTTP/3 beside TCP).
+        - *Client side, step 9's:* the Alt-Svc parser and cache (3-p24 to 3-p27, 3.1, 2.2 to 2.4, 6), Alt-Used (5),
+          ALTSVC frames received (4-p4, 4-p14), 421 - the client speaks HTTP/1.1 alone today.
+        - *For step 10 (the flagship):* HPACK's encoder compares names and values with `repe cmpsb` (dynamic table and
+          static entries alike): every HTTP/2 answer's indexed fields pay it (the date's 29 octets each second's
+          answers) - a vector compare is a measured candidate there.
    8. **Server push,** HTTP/2 and HTTP/3.
    9. **The client:** QUIC and HTTP/3 in the C ABI client - concurrent requests, resumption,
       0-RTT.

@@ -17,7 +17,9 @@
  *   - a response head reads back (httpasm_h1_parse_response, the request's method) as exactly
  *     one head with the caller's status and fields in order, the framing the writer reported
  *     (Content-Length and its value, chunked, no body, or to the close) and the persistence it
- *     reported;
+ *     reported; (M4 step 7d) with the Alt-Svc value given (any octets, or NULL with a length:
+ *     refused) once on a final response whose caller gave no Alt-Svc of its own, and otherwise
+ *     the caller's alone;
  *   - a request head reads back (httpasm_h1_parse_request) with the caller's method, target,
  *     Host (first) and fields in order, and the framing, close and Expect the flags asked for;
  *   - chunks and the last chunk with trailers decode back (httpasm_h1_chunked_decode,
@@ -211,12 +213,23 @@ static void fuzz_response(reader *r)
     uint64_t top = byte(r), mid = byte(r), bottom = byte(r);
     resp.content_length = flags & 8 ? top << 56 | mid << 24 | bottom : bottom;
     size_t small = 16 + (size_t)byte(r) * 4;
+    /* (M4 step 7d) An Alt-Svc value (flags bit 4): any octets, a bad value refused like a bad field's; or (bit 5) NULL
+     * with a length, which must be refused. An input with neither bit reads as it did before. */
+    if (flags & 16) {
+        size_t al = byte(r) % 48;
+        resp.alt_svc = take(r, &al);
+        resp.alt_svc_length = (uint32_t)al;
+    } else if (flags & 32) {
+        resp.alt_svc = NULL;
+        resp.alt_svc_length = 1u + (flags >> 6);
+    }
     resp.field_count = fields(r, given, MAX_FIELDS);
     resp.fields = given;
     httpasm_response asked = resp;
 
     uint8_t *out;
     int64_t n = write_twice(call_response, &resp, small, response_refusal, &out);
+    FUZZ_CHECK(n < 0 || asked.alt_svc != NULL || asked.alt_svc_length == 0, "an Alt-Svc length with no value was taken");
     if (n < 0)
         return;
     httpasm_response_head h;
@@ -226,8 +239,33 @@ static void fuzz_response(reader *r)
     int64_t back = httpasm_h1_parse_response(out, (size_t)n, &scan, &limits, asked.request_method, &h, read);
     FUZZ_CHECK(back == n, "the head (%lld octets) reads back as %lld (error %u)", (long long)n, (long long)back, h.error);
     FUZZ_CHECK(h.status == asked.status && h.version == 11, "status %u version %u, asked %u", h.status, h.version, asked.status);
-    static const char *const own[] = { "content-length", "transfer-encoding", "connection", "date" };
-    check_fields(read, h.field_count, given, asked.field_count, own, asked.date ? 4 : 3);
+    /* The writer's own fields: Date when given, and (7d) Alt-Svc when given - check_fields takes a caller's own of
+     * either, standing in for the writer's, as the caller's. */
+    const char *own[6] = { "content-length", "transfer-encoding", "connection" };
+    size_t nown = 3;
+    if (asked.date)
+        own[nown++] = "date";
+    if (asked.alt_svc_length > 0)
+        own[nown++] = "alt-svc";
+    check_fields(read, h.field_count, given, asked.field_count, own, nown);
+
+    /* (7d) Alt-Svc: the value given, once, on a final response whose caller gave none of its own; otherwise only the
+     * caller's own (an interim response gets the caller's fields alone, h1/write.asm). */
+    uint32_t callers = 0, seen = 0;
+    const httpasm_field *alt = NULL;
+    for (uint32_t i = 0; i < asked.field_count; i++)
+        callers += (uint32_t)is_name(&given[i], "alt-svc");
+    for (uint32_t i = 0; i < h.field_count; i++)
+        if (is_name(&read[i], "alt-svc")) {
+            seen++;
+            alt = &read[i];
+        }
+    if (asked.status >= 200 && asked.alt_svc_length > 0 && callers == 0)
+        FUZZ_CHECK(seen == 1 && alt->value_length == asked.alt_svc_length
+                       && memcmp(alt->value, asked.alt_svc, asked.alt_svc_length) == 0,
+                   "the Alt-Svc given (%u octets) reads back %u times", asked.alt_svc_length, seen);
+    else
+        FUZZ_CHECK(seen == callers, "%u Alt-Svc fields read back, the caller gave %u (and the writer none)", seen, callers);
 
     /* The framing the writer reported is the framing that reads back. */
     uint32_t framing = h.flags & ~HTTPASM_RESPONSE_HEAD_KEEP_ALIVE;
