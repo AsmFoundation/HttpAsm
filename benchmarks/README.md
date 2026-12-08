@@ -9,7 +9,7 @@ kept.
   llhttp and nghttp2. This is where a change to the code is proven faster, or not.
 - **Whole servers, `run.sh` and `ab.sh`:** HttpAsm against nginx and h2o, its HTTP/1.1-only
   build and its two backends; and what a change costs per request. `tls.sh` does the same over
-  HTTPS.
+  HTTPS, and `quic.sh` (M4 step 6c) over QUIC.
 
 ## The framework: `bench.sh`
 
@@ -270,7 +270,53 @@ ROUNDS=5 benchmarks/tls.sh 10                         # 5 rounds of 10 s
 LIB_B=/path/to/before ROUNDS=5 benchmarks/tls.sh 10   # the A/B: the tree against another build
 ```
 
+### QUIC: `quic.sh`
+
+`quic.sh` (M4 step 6c) is `ab.sh`'s measurement over QUIC: three servers - build A, build B and build B again in another
+process (the A/A control) - their CPU time per request read from /proc, rounds interleaved. No load generator speaks
+the server's QUIC application yet (hq-interop until HTTP/3), so `quic/quicbench.c` is both ends: `quicbench serve` a
+server with `options.quic` (tests/native/quic_peer.h's configuration) answering every request with a fixed number of
+octets, and `quicbench load` threads of the library's own QUIC client, each holding connections with requests kept in
+flight. `QUIC_IO_A` and `QUIC_IO_B` choose each build's backend.
+
+| Scenario | Load | What it shows |
+|---|---|---|
+| `small` | 4 threads x 16 connections x 8 requests in flight, 13-octet answers | a request's own cost: packets in and out, the handler |
+| `large` | 4 threads x 2 connections x 1 request, 1 MiB answers | an octet's cost: GSO trains, acknowledgments, the pacer and the window |
+
+Each run also gives the server's sleeps a request (its threads' voluntary context switches) and the load's (from its
+own rusage). Read them together: on loopback a send that wakes a sleeping receiver is paid in the sender's system time,
+so how often the load sleeps moves the server's cost - `QUICBENCH_SPIN=1` makes the load never sleep, which takes that
+coupling out and leaves the server's own work.
+
+```bash
+dotnet build src/HttpAsm/HttpAsm.asmproj -c Release
+QUIC_IO_A=epoll QUIC_IO_B=uring benchmarks/quic.sh . . 5 10                   # the backends on one build
+QUICBENCH_SPIN=1 QUIC_IO_A=epoll QUIC_IO_B=uring benchmarks/quic.sh . . 5 10  # the server's own work
+benchmarks/quic.sh ../before . 5 10                                         # a change, against the commit before
+```
+
 ## Results
+
+**2026-12-08: the QUIC server's backend (M4 step 6c).** Full report in
+[results/2026-12-08-0335-quic-backends.md](results/2026-12-08-0335-quic-backends.md): `quic.sh` on 61d38523, 4 workers,
+5 rounds of 10 s, i9-13900K under WSL2's Linux 5.15. Medians, CPU of the server a request:
+
+| Scenario | epoll | io_uring (b, b2) | io_uring with RECVMSG operations (prototype) |
+|---|---:|---:|---:|
+| small, the load sleeping | 1.04 µs | 1.08, 1.02 µs | - |
+| small, the load spinning | 0.83 µs | 0.84, 0.83 µs | 1.05, 1.10 µs (epoll 0.76 in that run) |
+| large, the load sleeping | 1,914 µs | 1,505, 1,441 µs | - |
+| large, the load spinning | 1,533 µs | 1,426, 1,429 µs | 1,899, 1,948 µs (epoll 1,294 in that run) |
+
+**epoll stays the default.** QUIC's small requests cost the same on both; its bulk answers cost io_uring 7-12% less
+of the server's own work and 21-25% less on loopback with a load that sleeps - against epoll the load slept about three
+times as often (23.7 against 8.8 and 7.9 times a 1 MiB answer), and each sleep is a wake-up the server's send pays
+for, all of the gap system time (epoll 1,296 µs, io_uring 896). TCP on the same build: epoll 6-9% cheaper (4.30 against
+4.67 and 4.58 µs keep-alive, 0.53 against 0.57 and 0.56 pipelined), as M1 found. io_uring with a RECVMSG operation
+armed on each receive slot - the design 6c set out to try, one system call a turn instead of three - lost by 38-47%: a
+submission and a completion a GRO message cost more than recvmmsg's batch of 32. Not the wait's precision either:
+epoll builds waiting in milliseconds, or rounded up to 4 ms, kept their cost.
 
 **2026-12-07: the congestion controllers on the network simulator (M4 step 5e).** Not a timing: a decision's evidence,
 from `tests/HttpAsm.Tests/QuicNetGrid.cs` on the deterministic simulator `QuicNet.cs` (virtual time, seeded draws - the

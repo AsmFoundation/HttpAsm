@@ -13,6 +13,18 @@
 ; pay; multishot polls, registered descriptors, and on newer kernels DEFER_TASKRUN, multishot
 ; RECV into provided buffers and zero-copy SEND are the levers to measure next.
 ;
+; (M4 step 6c, 2026-12-08: the choice measured again with QUIC - benchmarks/quic.sh,
+; benchmarks/results/2026-12-08-0335-quic-backends.md.) QUIC's small requests cost the same on
+; both backends (1.04 us epoll, 1.08 and 1.02 here); its 1 MiB answers cost this backend 7-12%
+; less of the server's own work, and 21-25% less on loopback with a load that sleeps - most of
+; that the load's wake-ups, which loopback charges to the sender's system time; TCP stays 6-9%
+; cheaper on epoll. So epoll stays the default, and a server serving mostly large answers over
+; QUIC asks for this one. The UDP sockets go through it as the listeners do - a one-shot poll,
+; then recvmmsg and sendmmsg as under epoll (server.asm's .uring_udp): a RECVMSG operation
+; kept armed on each receive slot instead, one system call a turn where this makes three, was
+; prototyped and lost by 38-47% - a submission and a completion a GRO message cost more than
+; recvmmsg's batch. Multishot receives (Linux 6.0) stay to be measured on a newer kernel.
+;
 ; How it works. Readiness stays level-triggered, as under epoll: one POLL_ADD per connection,
 ; one-shot, armed with the events ha_interest_mask gives; when they change while it is armed,
 ; it is removed and armed anew on its completion. One exception: a writer's poll (OUT alone) is

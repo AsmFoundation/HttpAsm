@@ -76,6 +76,7 @@ The owner's decisions, from the brainstorm of 2026-11-21 to 2026-11-23:
 | 2026-12-05 | **Datagrams find their worker by connection ID:** our CIDs name the worker that owns the connection, and a classic BPF program on the SO_REUSEPORT group steers by them (unprivileged; eBPF would need root); a stray goes to its owner through a per-worker ring. |
 | 2026-12-05 | **M4's architecture approved** in a design review of six pages (the stack, the transport, TLS inside QUIC, recovery and congestion control, the datapath, HTTP/3 with push and the client): section 7, M4. |
 | 2026-12-07 | **The default congestion controller is CUBIC with HyStart++**, by the rule "the default is the one that measures best": M4 step 5e's deterministic network simulator ran every controller and slow start on 216 cells (rate, round trip, loss, queue depth, competition; 2,592 runs) - CUBIC with HyStart++ 0.986 of each cell's best, NewReno 0.857 (section 7, 5e; `benchmarks/results/2026-12-07-1313-quic-cc.md`). The same step made a connection's packets in flight the caller's to size (`config.flight`, 256 by default) once the simulator found the window held at 256 packets. |
+| 2026-12-08 | **epoll stays the default backend with QUIC** (M4 step 6c, by measurement: `benchmarks/quic.sh`, new; `benchmarks/results/2026-12-08-0335-quic-backends.md`): QUIC's small requests cost the same on epoll and io_uring; its 1 MiB answers cost io_uring 7-12% less of the server's own work (the load spinning) and 21-25% less on loopback with a load that sleeps - most of that the load's wake-ups, charged on loopback to the sender's system time (the load slept three times as often against epoll; all of the gap was system time, with the same system calls and the same datagrams sent) - while TCP stays 6-9% cheaper on epoll. A server whose traffic is mostly large answers over QUIC asks for io_uring. **io_uring with operations** (a RECVMSG kept armed on each receive slot, one system call a turn instead of three) **lost by 38-47%** - a submission and a completion a GRO message cost more than recvmmsg's batch - and was not kept; multishot receives into provided buffers need Linux 6.0, newer than the measuring machine's 5.15, and stay to be measured. |
 | 2026-12-07 | **hq-interop is the server's first application over QUIC** (M4 step 6b): a request "GET /path" on a client's bidirectional stream reaches the handler as HTTP/0.9 (version 9); a 2xx answer is its body and the stream's FIN, any other status the stream's reset with the status as its code. It proves the datapath end to end before HTTP/3 (step 7), through the same handler, deferral and ring delivery as HTTP/1.1 and HTTP/2, and it is what the QUIC interop runner speaks in every transport case but "http3" (step 12). |
 | 2026-12-07 | **QUIC's server options need a QUIC configuration** (M4 step 6b): `HTTPASM_SERVER_QUIC_RETRY`, `quic_connections` and `quic_retry_above` without `options.quic` fail create with -EINVAL - ignored, they would let a caller believe a Retry or a cap is in force. A server created with port 0 whose start finds the kernel's TCP port taken on the UDP side (TCP's choice never looks at UDP) closes everything and starts again from port 0, up to 8 times; a port the caller named is never changed. |
 | 2026-12-07 | **A UDP socket leaves its SO_REUSEPORT group before it closes** (M4 step 6b): bound to an interface index that does not exist (`SO_BINDTOIFINDEX`, unprivileged), it is rehashed out of the group and matches no datagram - a fork holding a copy of it would otherwise keep a share of the port's datagrams after the server stopped, and the next start's steering would name the wrong sockets. **The workers' structs are whole cache lines, their array 64-aligned**: at 1,100 octets the odd workers' qwords sat 4 off an 8-octet boundary (LeakSanitizer could not see their pointers; their `lock cmpxchg` split cache lines). |
@@ -366,6 +367,13 @@ stays only if the difference is within noise.
      becomes the default only when a design of it measures faster; the levers to measure are
      multishot polls, registered descriptors, and on newer kernels DEFER_TASKRUN, multishot
      receives into provided buffers and zero-copy sends.
+     (M4 step 6c, 2026-12-08, the same machine and kernel, `benchmarks/quic.sh`.) With QUIC the
+     choice was measured again and epoll kept: QUIC's small requests cost the same on both
+     (1.04 µs against 1.08 and 1.02), its 1 MiB answers cost io_uring 7-12% less of the server's
+     own work and 21-25% less on loopback with a load that sleeps - most of that the load's
+     wake-ups, which loopback charges to the sender - while TCP stays 6-9% cheaper on epoll
+     (4.30 µs against 4.67 and 4.58). io_uring with a RECVMSG operation kept armed on each
+     receive slot lost by 38-47% (`benchmarks/results/2026-12-08-0335-quic-backends.md`).
 5. *The isolation measurement (done, `benchmarks/`):* the same sources built without HTTP/2
    (the `H1Only` configuration) against the full build, with an A/A control (the full build
    twice) as the noise floor. On 2026-11-23 (f75c380): 4.11 and 4.13 µs of CPU per HTTP/1.1
@@ -7659,6 +7667,32 @@ and the approved architecture review of that day, section 1):
           apart as the two builds, so nothing to credit to 6b. `tests/native/ct.c` (no secret reached a branch, an
           address or a system call at v1, v2 and v3) and `stack.c` (every depth as before: 6b adds no core entry point)
           clean. The whole suite, 5,694 tests, passed at v1 and v3 on both backends.
+      - **6c, io_uring for QUIC and the default backend, measured** (done 2026-12-08). No load generator spoke the
+        server's QUIC application, so the measurement brought its own: `benchmarks/quic/quicbench.c` - a server with
+        `options.quic` answering every request with a fixed number of octets, and a load of the library's own QUIC
+        client, threads holding connections with requests kept in flight - and `benchmarks/quic.sh`, `ab.sh`'s method
+        over it (three servers interleaved, build B twice for the noise, the server's CPU a request from /proc, its sleeps
+        and the load's). On 6b's build (Decisions, 2026-12-08; `benchmarks/results/2026-12-08-0335-quic-backends.md`):
+        - *Small requests* cost the same on both backends: 1.04 µs on epoll against 1.08 and 1.02 on io_uring, 0.83
+          against 0.84 and 0.83 with the load spinning.
+        - *1 MiB answers* cost io_uring less: 1,505 and 1,441 µs against epoll's 1,914 with the load sleeping, 1,426 and
+          1,429 against 1,533 with it spinning. The gap was all system time (epoll 1,296 µs, io_uring 896; user time
+          alike), with the same system calls a request (strace: about 40 each of the wait, recvmmsg and sendmmsg) and the
+          same datagrams sent (an instrumented build: 731 a 1 MiB answer, about 10 to a GSO message). What differed was
+          the load: it slept 22 to 24 times a request against epoll and 8 to 9 against io_uring, and on loopback each of
+          those sleeps is a wake-up the server's send pays for. Not the wait's precision: epoll builds waiting in
+          milliseconds, or rounded up to 4 ms, kept their cost.
+        - *io_uring with operations* - each of the receive area's 32 slots a RECVMSG kept armed (single-shot: multishot
+          receives need Linux 6.0), one system call a turn instead of three - was prototyped outside the tree and lost
+          by 38-47% (1,899 and 1,948 µs a 1 MiB answer against epoll's 1,294 in that run, 1.05 and 1.10 µs a small
+          request against 0.76): a submission and a completion a GRO message cost more than recvmmsg's batch. Not kept;
+          SENDMSG operations, a submission a message against sendmmsg's one call, were not built.
+        - *TCP*, again on the same build: epoll 4.30 µs a keep-alive request against io_uring's 4.67 and 4.58, 0.53
+          against 0.57 and 0.56 pipelined.
+
+        **epoll stays the default**: it is the cheaper backend for TCP, the same for QUIC's small requests, and only
+        bulk QUIC answers favor io_uring, by 7-12% of the server's own work. `uring.asm`'s header records the QUIC
+        numbers beside M1's. Nothing in the library changed for it.
    7. **HTTP/3:** QPACK, HTTP/3's frames and rules, the engine, Alt-Svc.
    8. **Server push,** HTTP/2 and HTTP/3.
    9. **The client:** QUIC and HTTP/3 in the C ABI client - concurrent requests, resumption,
