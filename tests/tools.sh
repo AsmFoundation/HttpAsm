@@ -99,6 +99,19 @@ fetch mlkem-native-2.1.0.tar.gz \
 fetch nghttp2-1.71.0.tar.xz \
   https://github.com/nghttp2/nghttp2/releases/download/v1.71.0/nghttp2-1.71.0.tar.xz \
   c0f55121d88650e4b9227aec28cebaf664d2417ca60fe70be0f8d38829f52116
+#   nghttp3 1.19.0 (2026-11-02), the release tarball (the hash its checksums.txt asset publishes):
+#   its QPACK (lib/nghttp3_qpack*.c and what they need), tests/fuzz/qpack_nghttp3.c's reference
+#   (M4 step 7a) - curl's and ngtcp2's HTTP/3.
+fetch nghttp3-1.19.0.tar.xz \
+  https://github.com/ngtcp2/nghttp3/releases/download/v1.19.0/nghttp3-1.19.0.tar.xz \
+  228e17f5cc3d4de7bfced9912bd09de30e7f45741cc47503cf88d3fa9209e155
+#   QPACK's interop corpus (github.com/qpackers/qifs, MIT) at commit da52cd9 (2021-01-27, its last): the QIFs and
+#   the files six encoders wrote from them, which QpackInteropTests decodes (M4 step 7a). Its 1,140 files are too many
+#   to fetch one by one, so the commit's archive is pinned instead: GitHub builds it on demand and does not promise its
+#   octets, so if they ever change this fetch fails rather than test anything else - re-pin then.
+fetch qifs-da52cd9.tar.gz \
+  https://codeload.github.com/qpackers/qifs/tar.gz/da52cd936b3e34dac7ac12aa8066fc57676af106 \
+  2c0c04bab6ff5b8c93a6a7ce1a4fdda5f6ef158b2e1ad112e7dbca26125f3f47
 llhttp=https://raw.githubusercontent.com/nodejs/llhttp/816485216511b86459b2e6478190e14c38c14891
 mkdir -p "$tools/llhttp-9.4.4" "$tools/picohttpparser-dd573d8"
 fetch llhttp-9.4.4/llhttp.h "$llhttp/include/llhttp.h" 52a7011f979b31f761403c1a333bf7fc26dc70f5745d8488eed1609c92097100

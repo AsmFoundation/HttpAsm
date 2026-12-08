@@ -46,6 +46,9 @@ default rel
 
 section .rodata
 %include "generated/hpack.inc"          ; ha_hpack_static, ha_hpack_by_id(_list), ha_hpack_text
+; (M4 step 7a) The code's tables are QPACK's encoder's too (qpack/qpack.asm: the same code, RFC 9204 4.1.2).
+global ha_huff_code:data hidden
+global ha_huff_length:data hidden
 %include "generated/huffman.inc"        ; ha_huff_code, ha_huff_length, ha_huff_decode
 
 section .text
@@ -413,6 +416,9 @@ hp_int:
 ;     v3  the same decoder with BMI2's shlx for the window's shifts (.huffman_v3): shl by cl
 ;         merges the flags on Intel cores, so each lookup's shift waited for the compare before
 ;         it; shlx touches no flags. 3.5-5% faster than v2 in the same build.
+;   (M4 step 7a) Also QPACK's strings (qpack/qpack.asm): the same octets after a length of up to
+;   62 bits, read by QPACK's own integer reader, which joins this body at .length through
+;   ha_hpack_string_at (below) - HPACK's own path unchanged.
 ; -----------------------------------------------------------------------------
 align 16
 hp_string:
@@ -421,6 +427,7 @@ hp_string:
     movzx   r10d, byte [r12]                ; H: bit 7
     mov     ecx, 127
     call    hp_int
+.length:
     test    rax, rax
     js      .out
     mov     rdx, r13
@@ -719,6 +726,23 @@ hp_string:
 
     H2_DECODER .huffman_v2, 0
     H2_DECODER .huffman_v3, 1
+
+; -----------------------------------------------------------------------------
+; ha_hpack_string_at: (M4 step 7a) a string literal's octets, its length already read - QPACK's strings (RFC 9204
+; 4.1.2), whose lengths have prefixes of 3, 5 or 7 bits and up to 62 bits of value (RFC9204-4.1.1-2), where HPACK's own
+; reader stops at 32 (hp_int). One body for both: the octets are checked against the input's end, then copied (raw) or
+; decoded (Huffman) by hp_string's code from its .length on, every CPU tier included.
+;   In: rax = the length (0 to 2^62 - 1), r12 = the string's first octet after its length, r13 = the input's end,
+;   r10d = 0x80 for a Huffman string (hp_string's H), else 0; rdi, r9 as hp_string's.
+;   Out: rax = the decoded length (past r9: only r9 octets written), r12 past the string; or
+;   -HTTPASM_ERROR_HPACK_TRUNCATED (the string passes r13) or -HTTPASM_ERROR_HPACK_HUFFMAN. Clobbers and memory: as
+;   hp_string's.
+; -----------------------------------------------------------------------------
+global ha_hpack_string_at:function hidden (ha_hpack_string_at.end - ha_hpack_string_at)
+align 16
+ha_hpack_string_at:
+    jmp     hp_string.length                ; (hp_string's ret is the caller's)
+.end:
 
 ; -----------------------------------------------------------------------------
 ; int64_t httpasm_hpack_decode(httpasm_hpack *table, const uint8_t *block, size_t length,

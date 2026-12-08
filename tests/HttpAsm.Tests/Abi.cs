@@ -1104,6 +1104,30 @@ internal static class Abi
     /// <summary>HTTPASM_HPACK_INDEX_ALL.</summary>
     public const uint HpackIndexAll = 0x0002;
 
+    /// <summary>HTTPASM_QPACK_MAX_CAPACITY: the largest maximum table capacity a QPACK decoder takes (16 MiB).</summary>
+    public const uint QpackMaxCapacity = 0x1000000;
+
+    /// <summary>HTTPASM_QPACK_MAX_BLOCKED: the most blocked streams a QPACK decoder takes.</summary>
+    public const uint QpackMaxBlocked = 0x10000;
+
+    /// <summary>HTTPASM_QPACK_BLOCKED: httpasm_qpack_decode's answer for a section that waits for inserts.</summary>
+    public const long QpackBlocked = 2;
+
+    /// <summary>HTTPASM_QPACK_DRAIN_MIN: the room httpasm_qpack_decoder_drain needs (its queue and an increment).</summary>
+    public const int QpackDrainMin = 266;
+
+    /// <summary>HTTPASM_QPACK_MAX_SECTIONS: the most outstanding field sections an encoder tracks.</summary>
+    public const uint QpackMaxSections = 0x10000;
+
+    /// <summary>HTTPASM_QPACK_HUFFMAN: the encoder Huffman-codes a string unless that is longer.</summary>
+    public const uint QpackHuffman = 0x0001;
+
+    /// <summary>HTTPASM_QPACK_DYNAMIC: the encoder uses the dynamic table, within the peer's settings.</summary>
+    public const uint QpackDynamic = 0x0002;
+
+    /// <summary>HTTPASM_QPACK_INDEX_ALL: the encoder inserts the fields that rarely repeat too.</summary>
+    public const uint QpackIndexAll = 0x0004;
+
     /// <summary>HTTPASM_REQUEST_KEEP_ALIVE.</summary>
     public const uint RequestKeepAlive = 0x0001;
 
@@ -1287,6 +1311,21 @@ public enum ParseError
 
     /// <summary>HTTP/2: :authority empty or not uri-host [ ":" port ], a CONNECT's without a port of 1-65535, or a Host naming another authority.</summary>
     H2Authority = 37,
+
+    /// <summary>QPACK: a field section that cannot be decoded (QPACK_DECOMPRESSION_FAILED, a connection error).</summary>
+    QpackDecompression = 38,
+
+    /// <summary>QPACK: an encoder instruction refused (QPACK_ENCODER_STREAM_ERROR).</summary>
+    QpackEncoderStream = 39,
+
+    /// <summary>QPACK: a decoder instruction refused (QPACK_DECODER_STREAM_ERROR).</summary>
+    QpackDecoderStream = 40,
+
+    /// <summary>QPACK: a capacity or blocked count past its maximum, memory too small, or an undrained queue.</summary>
+    QpackLimit = 41,
+
+    /// <summary>QPACK: an integer past 62 bits, or a section of 2 GiB or more - one stream's error, the table intact.</summary>
+    QpackTooLarge = 42,
 }
 
 /// <summary>

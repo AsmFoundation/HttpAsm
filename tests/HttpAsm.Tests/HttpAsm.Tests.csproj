@@ -86,6 +86,9 @@
     <None Include="../../specs/rfc/rfc9000.xml" Link="specs/rfc/rfc9000.xml" CopyToOutputDirectory="PreserveNewest" />
     <None Include="../../specs/rfc/rfc9001.xml" Link="specs/rfc/rfc9001.xml" CopyToOutputDirectory="PreserveNewest" />
     <None Include="../../specs/rfc/rfc9369.xml" Link="specs/rfc/rfc9369.xml" CopyToOutputDirectory="PreserveNewest" />
+    <!-- RFC 9204 itself (M4 step 7a): QpackDecoderTests replay Appendix B's encoder stream, field sections and
+         decoder stream, and hold the table to the RFC's box after each block (Qpack.cs, Rfc9204). -->
+    <None Include="../../specs/rfc/rfc9204.xml" Link="specs/rfc/rfc9204.xml" CopyToOutputDirectory="PreserveNewest" />
     <!-- The PKCS #12 and PKCS #8 files OpenSSL, Windows and Java wrote (data/pkcs12/make-*: run
          once, committed), which Pkcs12Tests open. -->
     <None Include="data/pkcs12/*.p12;data/pkcs12/*.pfx;data/pkcs12/*.crt;data/pkcs12/*.pem;data/pkcs12/*.der" CopyToOutputDirectory="PreserveNewest" />

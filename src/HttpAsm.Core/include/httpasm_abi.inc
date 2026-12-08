@@ -127,6 +127,14 @@ HTTPASM_ERROR_H2_PSEUDO             equ 34  ; a pseudo-field unknown, repeated, 
 HTTPASM_ERROR_H2_MISSING            equ 35  ; :method, :scheme or :path (CONNECT: :authority) missing or empty
 HTTPASM_ERROR_H2_CONNECTION_FIELD   equ 36  ; Connection, Keep-Alive, Proxy-Connection, Transfer-Encoding, Upgrade; TE other than "trailers"
 HTTPASM_ERROR_H2_AUTHORITY          equ 37  ; :authority empty, not uri-host [ ":" port ], a CONNECT's without a port of 1-65535, or Host naming another authority
+; (M4 step 7a) QPACK (RFC 9204): each names the HTTP/3 connection error it stands for; after any of the first three the
+; table no longer matches the peer's and must not be used again.
+HTTPASM_ERROR_QPACK_DECOMPRESSION   equ 38  ; a field section that cannot be decoded: QPACK_DECOMPRESSION_FAILED (0x200)
+HTTPASM_ERROR_QPACK_ENCODER_STREAM  equ 39  ; an encoder instruction refused: QPACK_ENCODER_STREAM_ERROR (0x201)
+HTTPASM_ERROR_QPACK_DECODER_STREAM  equ 40  ; a decoder instruction refused: QPACK_DECODER_STREAM_ERROR (0x202)
+HTTPASM_ERROR_QPACK_LIMIT           equ 41  ; init: a capacity or blocked count past the maximum, or memory too small; an undrained queue
+HTTPASM_ERROR_QPACK_TOO_LARGE       equ 42  ; a field section holds an integer past 62 bits, or is 2 GiB or more: a stream error
+                                            ; QPACK_DECOMPRESSION_FAILED (RFC 9204 7.4), the table intact
 
 ; HTTPS clients (M2 step 5): a TLS failure as an error code. httpasm_client_connect_tls and
 ; httpasm_client_send answer -(HTTPASM_ERROR_TLS_ALERT + the alert's description), plus
@@ -664,6 +672,17 @@ HTTPASM_HPACK_HUFFMAN           equ 0x0001  ; encoder: Huffman-code a string unl
 HTTPASM_HPACK_INDEX_ALL         equ 0x0002
 
 HTTPASM_HPACK_MAX_LIMIT         equ 0x1000000   ; the largest table limit (16 MiB) httpasm_hpack_init takes
+
+; (M4 step 7a) QPACK (RFC 9204)
+HTTPASM_QPACK_MAX_CAPACITY      equ 0x1000000   ; the largest SETTINGS_QPACK_MAX_TABLE_CAPACITY a table takes (16 MiB)
+HTTPASM_QPACK_MAX_BLOCKED       equ 0x10000     ; the most SETTINGS_QPACK_BLOCKED_STREAMS a decoder takes
+HTTPASM_QPACK_BLOCKED           equ 2           ; httpasm_qpack_decode: the section waits for the encoder's inserts
+HTTPASM_QPACK_DRAIN_MIN         equ 266         ; the room httpasm_qpack_decoder_drain needs: the queue and an increment
+HTTPASM_QPACK_MAX_SECTIONS      equ 0x10000     ; the most outstanding field sections an encoder tracks
+; httpasm_qpack_encoder_init's flags
+HTTPASM_QPACK_HUFFMAN           equ 0x0001      ; Huffman-code a string unless that is longer
+HTTPASM_QPACK_DYNAMIC           equ 0x0002      ; use the dynamic table, within the peer's settings (else static only)
+HTTPASM_QPACK_INDEX_ALL         equ 0x0004      ; (with DYNAMIC) insert the fields that rarely repeat too (HPACK's rule)
 HA_HPACK_INITIAL_SIZE           equ 4096        ; SETTINGS_HEADER_TABLE_SIZE's initial value (RFC 9113 6.5.2)
 
 ; -----------------------------------------------------------------------------

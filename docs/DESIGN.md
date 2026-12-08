@@ -77,6 +77,7 @@ The owner's decisions, from the brainstorm of 2026-11-21 to 2026-11-23:
 | 2026-12-05 | **M4's architecture approved** in a design review of six pages (the stack, the transport, TLS inside QUIC, recovery and congestion control, the datapath, HTTP/3 with push and the client): section 7, M4. |
 | 2026-12-07 | **The default congestion controller is CUBIC with HyStart++**, by the rule "the default is the one that measures best": M4 step 5e's deterministic network simulator ran every controller and slow start on 216 cells (rate, round trip, loss, queue depth, competition; 2,592 runs) - CUBIC with HyStart++ 0.986 of each cell's best, NewReno 0.857 (section 7, 5e; `benchmarks/results/2026-12-07-1313-quic-cc.md`). The same step made a connection's packets in flight the caller's to size (`config.flight`, 256 by default) once the simulator found the window held at 256 packets. |
 | 2026-12-08 | **epoll stays the default backend with QUIC** (M4 step 6c, by measurement: `benchmarks/quic.sh`, new; `benchmarks/results/2026-12-08-0335-quic-backends.md`): QUIC's small requests cost the same on epoll and io_uring; its 1 MiB answers cost io_uring 7-12% less of the server's own work (the load spinning) and 21-25% less on loopback with a load that sleeps - most of that the load's wake-ups, charged on loopback to the sender's system time (the load slept three times as often against epoll; all of the gap was system time, with the same system calls and the same datagrams sent) - while TCP stays 6-9% cheaper on epoll. A server whose traffic is mostly large answers over QUIC asks for io_uring. **io_uring with operations** (a RECVMSG kept armed on each receive slot, one system call a turn instead of three) **lost by 38-47%** - a submission and a completion a GRO message cost more than recvmmsg's batch - and was not kept; multishot receives into provided buffers need Linux 6.0, newer than the measuring machine's 5.15, and stay to be measured. |
+| 2026-12-08 | **QPACK's encoder writes the static table alone by default** (M4 step 7a): every section stands by itself, never blocks a stream, and the encoder stream says nothing; the dynamic table (`HTTPASM_QPACK_DYNAMIC`, within the peer's settings), Huffman strings and indexing the fields that rarely repeat are the caller's flags. **QPACK's decoder refuses what no correct encoder writes**: a Required Insert Count larger than its section needs (RFC 9204 2.2.1's MAY, taken - nghttp3 does not), with the RFC's own refusals; a prefixed integer past 62 bits in a section is a stream error of its own (`QPACK_TOO_LARGE`: the stream reset, the decoder goes on). A full decoder-stream queue answers `QPACK_LIMIT` with nothing done, so no acknowledgment is ever dropped. |
 | 2026-12-07 | **hq-interop is the server's first application over QUIC** (M4 step 6b): a request "GET /path" on a client's bidirectional stream reaches the handler as HTTP/0.9 (version 9); a 2xx answer is its body and the stream's FIN, any other status the stream's reset with the status as its code. It proves the datapath end to end before HTTP/3 (step 7), through the same handler, deferral and ring delivery as HTTP/1.1 and HTTP/2, and it is what the QUIC interop runner speaks in every transport case but "http3" (step 12). |
 | 2026-12-07 | **QUIC's server options need a QUIC configuration** (M4 step 6b): `HTTPASM_SERVER_QUIC_RETRY`, `quic_connections` and `quic_retry_above` without `options.quic` fail create with -EINVAL - ignored, they would let a caller believe a Retry or a cap is in force. A server created with port 0 whose start finds the kernel's TCP port taken on the UDP side (TCP's choice never looks at UDP) closes everything and starts again from port 0, up to 8 times; a port the caller named is never changed. |
 | 2026-12-07 | **A UDP socket leaves its SO_REUSEPORT group before it closes** (M4 step 6b): bound to an interface index that does not exist (`SO_BINDTOIFINDEX`, unprivileged), it is rehashed out of the group and matches no datagram - a fork holding a copy of it would otherwise keep a share of the port's datagrams after the server stopped, and the next start's steering would name the wrong sockets. **The workers' structs are whole cache lines, their array 64-aligned**: at 1,100 octets the odd workers' qwords sat 4 off an 8-octet boundary (LeakSanitizer could not see their pointers; their `lock cmpxchg` split cache lines). |
@@ -7693,7 +7694,77 @@ and the approved architecture review of that day, section 1):
         **epoll stays the default**: it is the cheaper backend for TCP, the same for QUIC's small requests, and only
         bulk QUIC answers favor io_uring, by 7-12% of the server's own work. `uring.asm`'s header records the QUIC
         numbers beside M1's. Nothing in the library changed for it.
-   7. **HTTP/3:** QPACK, HTTP/3's frames and rules, the engine, Alt-Svc.
+   7. **HTTP/3:** QPACK, HTTP/3's frames and rules, the engine, Alt-Svc. In four parts: 7a QPACK, 7b HTTP/3's frames
+      and request rules (`h3/`), 7c the engine (`h3.asm` beside `h2.asm`), 7d Alt-Svc.
+      - **7a, QPACK** (done 2026-12-08). `qpack/qpack.asm` (core, sans-I/O, about 2,650 lines): RFC 9204's decoder
+        and encoder on HPACK's parts - the prefixed integers (widened to 62 bits), the Huffman code's tables
+        (`ha_huff_code`, `ha_huff_length`, now shared) and its string reader (`ha_hpack_string_at`) - and the static
+        table generated from Appendix A (`generated/qpack.inc`). Both live in the caller's memory, sized by their
+        settings, and never allocate.
+        - *The decoder* (`httpasm_qpack_decoder_*`; about 3.25 x capacity + 16 x blocked streams + 470 octets): the
+          dynamic table a ring of entries; the encoder stream fed in any pieces, each instruction measured whole before
+          any of it is decoded (`qf_whole`: one cut across feeds waits, its octets reported untaken, so a long one is
+          never parsed twice), a string that could never fit refused before it comes; sections decoded into the
+          caller's fields and space (past either, the rest only measured: the section still checked whole); blocked
+          streams as records of (stream, Required Insert Count), counted only while they wait (a stream whose entries
+          arrived is pruned when the next one blocks; one that blocks again waits for its newest section's count);
+          what the decoder must say - Section Acknowledgment, Stream Cancellation, Insert Count Increment - queued, and
+          drained by the caller onto its decoder stream by whole instructions.
+        - *Its refusals:* RFC 9204 6's three codes as connection errors (QPACK_DECOMPRESSION_FAILED for a section, the
+          encoder stream's and the decoder stream's errors); a Required Insert Count larger than the section needs
+          (RFC9204-2.2.1-3#2's MAY, taken: a section that claims more than it references comes from a broken encoder
+          or a probe; nghttp3 does not refuse it); a prefixed integer past 62 bits in a section is a stream error of its
+          own (`QPACK_TOO_LARGE`: the stream reset, the decoder goes on, RFC9204-7.4-3); a section that would need an
+          acknowledgment while the queue cannot take one returns `-QPACK_LIMIT` with nothing done (drain, then again).
+        - *The encoder* (`httpasm_qpack_encoder_*`; about 4.25 x capacity + 24 x sections + 260 octets): **the static
+          table by default** - every section stands by itself, never blocks a stream, and the encoder stream carries
+          nothing; `HTTPASM_QPACK_DYNAMIC` a dynamic table within the peer's settings (RFC 9204 4.5.1.1's MaxEntries
+          from the peer's SETTINGS_QPACK_MAX_TABLE_CAPACITY), `HTTPASM_QPACK_HUFFMAN` Huffman strings unless longer,
+          `HTTPASM_QPACK_INDEX_ALL` the fields that rarely repeat inserted too (HPACK's rule, as is "nothing over 3/4 of
+          the table"). An entry is evicted only once acknowledged and referenced by no outstanding section (2.1.1); the
+          sections that may block are counted by section, never more than the peer's SETTINGS_QPACK_BLOCKED_STREAMS
+          (2.1.2: conservative - a stream with two such sections counts twice); outstanding sections in records of the
+          caller's number (24 octets each; with every record taken a section references nothing dynamic); credentials
+          (authorization, proxy-authorization, a cookie under 20 octets) and fields flagged never-indexed go as
+          literals with the 'N' bit, NO_INDEX fields as literals, none inserted; the encoder stream drains by whole
+          instructions within the room the caller gives - HTTP/3's flow-control credit (2.1.3).
+        - *Tests:* `QpackDecoderTests` and `QpackEncoderTests` (157 cases): RFC 9204 Appendix B replayed both
+          ways from the RFC's own text (the decoder through every block and box, B.4 delayed and cancelled; the encoder
+          writes B.1 and B.2 octet for octet), every representation and instruction, refusal and limit, a model of the
+          table, random connections end to end. `QpackInteropTests`: the qifs corpus (github.com/qpackers/qifs at
+          da52cd9, pinned by `tests/tools.sh`) - six implementations' encoders (f5, ls-qpack, nghttp3, proxygen,
+          qthingey, quinn), 528 files, 137,984 field sections, 3.37 MB of encoder streams - decoded to every QIF's
+          lists exactly. Its files predate RFC 9204 3.2.2's "the initial capacity of the dynamic table is zero" (their
+          encoders sent no Set Dynamic Table Capacity): each decoder is given one first. The corpus's draft examples are
+          left out, their encoding and their QIF from different drafts.
+        - *Fuzzing:* `qpack` (the decoder on any input at every CPU tier, and each section's fields through an encoder
+          and a second decoder: 8,380,157 inputs in 15 minutes, no finding; 190 kept) and `qpack_nghttp3` (both ways
+          against nghttp3 1.19.0, the HTTP/3 library of curl and ngtcp2: its encoder to both decoders, our decoder
+          stream to its encoder, our encoder to a second nghttp3 decoder and its stream back: 1,964,504 inputs in 15
+          minutes, no finding; 873 kept). Its two earlier findings were both the harness's use of nghttp3, each shown by
+          nghttp3's own decoder refusing nghttp3's own encoder: a Huffman name longer than 160 octets passes nghttp3's
+          decode estimate of 256 (names capped at 160), and nghttp3's encoder takes MaxEntries from the hard maximum it
+          was created with, where RFC 9204 4.5.1.1 takes the decoder's setting (created now with the decoder's setting).
+          The second is nghttp3's own: its HTTP/3 connection creates the encoder with its local
+          `qpack_encoder_max_dtable_capacity` (4,096 by default) and only lowers the working capacity on the peer's
+          SETTINGS, so against a decoder that advertises another non-zero capacity its Required Insert Count prefixes go
+          wrong once insertions pass twice the smaller maximum / 32 - measured with nghttp3's public API alone: 4,096
+          against a decoder's 16,384, nghttp3's own decoder refused the section with Required Insert Count 256; against
+          2,048, at 128; equal settings, 600 sections decoded. Not reported upstream (the owner's call). For step 7c:
+          advertising 4,096, nghttp3's default, or 0 keeps default nghttp3 clients - curl's HTTP/3 - correct.
+        - *Coverage:* `qpack.asm` 230 of 230 blocks and 506 of 506 branch edges. *Mutation testing* (`mutants7a.py`, 173
+          mutants judged by the two unit classes, both fuzzers' replays and the interop class): 168 caught, 5 equivalent.
+          The first run caught 152; its 21 survivors became 16 caught by new tests and cases - the decoder stream's
+          integers in their shortest form, the queue's last fitting instruction, the largest settings, a Delta Base
+          equal to the count, a stream that blocks again, a closed output's untouched space, a reference at the count
+          where nothing is inserted yet (it read a slot never written, and crashed), Huffman at equal length, the
+          20-octet cookie, NO_INDEX, the 3/4 rule's boundary, the room left exactly, an evictable entry's whole size, a
+          section known received, a known name's static spelling - and 5 equivalent, each explained in the source (an
+          emptied table's data area starting over, a decoded stream's record removed before its pruning would, a
+          refusal `.reference` repeats, two shortcuts).
+        - RFC 9204's 48 rows: 32 proven by these tests; the other 16 are HTTP/3's - the encoder and decoder streams
+          (4.2-*), a blocked stream's flow-control window (2.2.1-2), the 0-RTT setting (3.2.3-2#*), what an
+          intermediary forwards (4.5.4-3#2, 7.1.3-3#*) and the limits HTTP/3 configures (7.4-2) - step 7c's.
    8. **Server push,** HTTP/2 and HTTP/3.
    9. **The client:** QUIC and HTTP/3 in the C ABI client - concurrent requests, resumption,
       0-RTT.

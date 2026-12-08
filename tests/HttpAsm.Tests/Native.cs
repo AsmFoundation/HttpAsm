@@ -2875,6 +2875,152 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_hpack_entry")]
     internal static partial int HpackEntry(byte* table, uint index, HttpField* field);
 
+    /// <summary>size_t httpasm_qpack_decoder_size(uint32_t capacity, uint32_t blocked) (M4 step 7a).</summary>
+    /// <param name="capacity">The SETTINGS_QPACK_MAX_TABLE_CAPACITY this side advertises.</param>
+    /// <param name="blocked">The SETTINGS_QPACK_BLOCKED_STREAMS it advertises.</param>
+    /// <returns>The octets the decoder's memory needs; 0 past either maximum.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_qpack_decoder_size")]
+    internal static partial nuint QpackDecoderSize(uint capacity, uint blocked);
+
+    /// <summary>int httpasm_qpack_decoder_init(void *memory, size_t size, uint32_t capacity, uint32_t blocked).</summary>
+    /// <param name="memory">The decoder's memory.</param>
+    /// <param name="size">Its octets.</param>
+    /// <param name="capacity">The maximum table capacity (the encoder sets the capacity itself, up to this).</param>
+    /// <param name="blocked">The most streams that may wait at once.</param>
+    /// <returns>0, or -HTTPASM_ERROR_QPACK_LIMIT (memory untouched).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_qpack_decoder_init")]
+    internal static partial int QpackDecoderInit(byte* memory, nuint size, uint capacity, uint blocked);
+
+    /// <summary>int64_t httpasm_qpack_decoder_feed(decoder, in, length): the peer's encoder stream.</summary>
+    /// <param name="decoder">The decoder.</param>
+    /// <param name="input">The encoder stream's octets.</param>
+    /// <param name="length">Their count.</param>
+    /// <returns>The octets taken (whole instructions; the rest is given again with more), or
+    /// -HTTPASM_ERROR_QPACK_ENCODER_STREAM.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_qpack_decoder_feed")]
+    internal static partial long QpackDecoderFeed(byte* decoder, byte* input, nuint length);
+
+    /// <summary>int64_t httpasm_qpack_decode(decoder, stream, section, length, output).</summary>
+    /// <param name="decoder">The decoder.</param>
+    /// <param name="stream">The stream the section came on (acknowledgments and blocking name it).</param>
+    /// <param name="section">The field section (a HEADERS frame's payload).</param>
+    /// <param name="length">Its octets.</param>
+    /// <param name="output">Where the fields go (HPACK's output record).</param>
+    /// <returns>0; 1 when the output ran out; HTTPASM_QPACK_BLOCKED; -HTTPASM_ERROR_QPACK_DECOMPRESSION,
+    /// -HTTPASM_ERROR_QPACK_TOO_LARGE or -HTTPASM_ERROR_QPACK_LIMIT.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_qpack_decode")]
+    internal static partial long QpackDecode(byte* decoder, ulong stream, byte* section, nuint length, HpackOutput* output);
+
+    /// <summary>int httpasm_qpack_decoder_cancel(decoder, stream): a stream reset or abandoned.</summary>
+    /// <param name="decoder">The decoder.</param>
+    /// <param name="stream">The stream.</param>
+    /// <returns>0, or -HTTPASM_ERROR_QPACK_LIMIT (the queue full).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_qpack_decoder_cancel")]
+    internal static partial int QpackDecoderCancel(byte* decoder, ulong stream);
+
+    /// <summary>size_t httpasm_qpack_decoder_drain(decoder, out, cap): the decoder stream's octets.</summary>
+    /// <param name="decoder">The decoder.</param>
+    /// <param name="output">Where they go.</param>
+    /// <param name="cap">Its room (HTTPASM_QPACK_DRAIN_MIN at least, or nothing moves).</param>
+    /// <returns>The octets written.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_qpack_decoder_drain")]
+    internal static partial nuint QpackDecoderDrain(byte* decoder, byte* output, nuint cap);
+
+    /// <summary>uint32_t httpasm_qpack_decoder_table(decoder, capacity, inserted, first): the table now.</summary>
+    /// <param name="decoder">The decoder.</param>
+    /// <param name="capacity">Receives the capacity, or null.</param>
+    /// <param name="inserted">Receives the Insert Count, or null.</param>
+    /// <param name="first">Receives the oldest live entry's absolute index, or null.</param>
+    /// <returns>The table's size (RFC 9204 3.2.1).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_qpack_decoder_table")]
+    internal static partial uint QpackDecoderTable(byte* decoder, uint* capacity, ulong* inserted, ulong* first);
+
+    /// <summary>int httpasm_qpack_decoder_entry(decoder, index, field): a live entry by absolute index.</summary>
+    /// <param name="decoder">The decoder.</param>
+    /// <param name="index">The absolute index.</param>
+    /// <param name="field">Receives the entry (pointing into the decoder's memory).</param>
+    /// <returns>0, or -HTTPASM_ERROR_QPACK_DECOMPRESSION when no live entry has the index.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_qpack_decoder_entry")]
+    internal static partial int QpackDecoderEntry(byte* decoder, ulong index, HttpField* field);
+
+    /// <summary>size_t httpasm_qpack_encoder_size(uint32_t capacity, uint32_t sections) (M4 step 7a).</summary>
+    /// <param name="capacity">The most dynamic table this side will use (0: static only).</param>
+    /// <param name="sections">The outstanding field sections it can track.</param>
+    /// <returns>The octets the encoder's memory needs; 0 past either maximum.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_qpack_encoder_size")]
+    internal static partial nuint QpackEncoderSize(uint capacity, uint sections);
+
+    /// <summary>int httpasm_qpack_encoder_init(memory, size, capacity, sections, flags).</summary>
+    /// <param name="memory">The encoder's memory.</param>
+    /// <param name="size">Its octets.</param>
+    /// <param name="capacity">The most dynamic table it will use.</param>
+    /// <param name="sections">The outstanding sections it can track.</param>
+    /// <param name="flags">HTTPASM_QPACK_HUFFMAN, _DYNAMIC, _INDEX_ALL.</param>
+    /// <returns>0, or -HTTPASM_ERROR_QPACK_LIMIT (memory untouched).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_qpack_encoder_init")]
+    internal static partial int QpackEncoderInit(byte* memory, nuint size, uint capacity, uint sections, uint flags);
+
+    /// <summary>int httpasm_qpack_encoder_settings(encoder, max_capacity, blocked): the peer's settings, once.</summary>
+    /// <param name="encoder">The encoder.</param>
+    /// <param name="maxCapacity">The peer's SETTINGS_QPACK_MAX_TABLE_CAPACITY.</param>
+    /// <param name="blocked">The peer's SETTINGS_QPACK_BLOCKED_STREAMS.</param>
+    /// <returns>0, or -HTTPASM_ERROR_QPACK_LIMIT for a second call.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_qpack_encoder_settings")]
+    internal static partial int QpackEncoderSettings(byte* encoder, ulong maxCapacity, ulong blocked);
+
+    /// <summary>size_t httpasm_qpack_encode_bound(fields, count).</summary>
+    /// <param name="fields">The fields.</param>
+    /// <param name="count">How many.</param>
+    /// <returns>The most octets the section can take.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_qpack_encode_bound")]
+    internal static partial nuint QpackEncodeBound(HttpField* fields, uint count);
+
+    /// <summary>int64_t httpasm_qpack_encode(encoder, stream, fields, count, out, cap).</summary>
+    /// <param name="encoder">The encoder.</param>
+    /// <param name="stream">The stream the section goes on.</param>
+    /// <param name="fields">The fields.</param>
+    /// <param name="count">How many.</param>
+    /// <param name="output">Where the section goes.</param>
+    /// <param name="cap">Its room.</param>
+    /// <returns>The section's length; 0 when cap is below the bound; -HTTPASM_ERROR_QPACK_DECODER_STREAM once
+    /// broken.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_qpack_encode")]
+    internal static partial long QpackEncode(byte* encoder, ulong stream, HttpField* fields, uint count, byte* output, nuint cap);
+
+    /// <summary>int64_t httpasm_qpack_encoder_feed(encoder, in, length): the peer's decoder stream.</summary>
+    /// <param name="encoder">The encoder.</param>
+    /// <param name="input">The decoder stream's octets.</param>
+    /// <param name="length">Their count.</param>
+    /// <returns>The octets taken, or -HTTPASM_ERROR_QPACK_DECODER_STREAM.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_qpack_encoder_feed")]
+    internal static partial long QpackEncoderFeed(byte* encoder, byte* input, nuint length);
+
+    /// <summary>size_t httpasm_qpack_encoder_drain(encoder, out, cap): whole encoder-stream instructions.</summary>
+    /// <param name="encoder">The encoder.</param>
+    /// <param name="output">Where they go.</param>
+    /// <param name="cap">Its room.</param>
+    /// <returns>The octets written.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_qpack_encoder_drain")]
+    internal static partial nuint QpackEncoderDrain(byte* encoder, byte* output, nuint cap);
+
+    /// <summary>uint32_t httpasm_qpack_encoder_table(encoder, capacity, inserted, first, known): the table now.</summary>
+    /// <param name="encoder">The encoder.</param>
+    /// <param name="capacity">Receives the capacity, or null.</param>
+    /// <param name="inserted">Receives the Insert Count, or null.</param>
+    /// <param name="first">Receives the oldest live entry's absolute index, or null.</param>
+    /// <param name="known">Receives the Known Received Count, or null.</param>
+    /// <returns>The table's size.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_qpack_encoder_table")]
+    internal static partial uint QpackEncoderTable(byte* encoder, uint* capacity, ulong* inserted, ulong* first, ulong* known);
+
+    /// <summary>int httpasm_qpack_encoder_entry(encoder, index, field): a live entry by absolute index.</summary>
+    /// <param name="encoder">The encoder.</param>
+    /// <param name="index">The absolute index.</param>
+    /// <param name="field">Receives the entry.</param>
+    /// <returns>0, or -HTTPASM_ERROR_QPACK_DECOMPRESSION when no live entry has the index.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_qpack_encoder_entry")]
+    internal static partial int QpackEncoderEntry(byte* encoder, ulong index, HttpField* field);
+
     /// <summary>httpasm_client *httpasm_client_connect(address, port, timeout_ms, int *error).</summary>
     /// <param name="address">IPv4, network byte order.</param>
     /// <param name="port">The port.</param>

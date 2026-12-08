@@ -53,6 +53,34 @@ nghttp2_objects() {
   done
 }
 
+# nghttp3_objects: (M4 step 7a) nghttp3 1.19.0's QPACK sources and what they need, compiled once;
+# prints the objects. The tarball is unpacked here, on Linux, beside its objects; its
+# lib/includes/nghttp3/version.h comes generated in the release, and no config.h is needed (none
+# of the sources includes it unless HAVE_CONFIG_H is defined). NGHTTP3_DEFS are what nghttp3's
+# configure finds on glibc Linux, so it is built as its own Linux build is: without them
+# nghttp3_conv.h includes neither <arpa/inet.h> nor <endian.h>, and clang refuses
+# nghttp3_qpack_huffman.c's then-undeclared htonl (an error since clang 16, whatever -w says) -
+# which, inside the process substitution below, cut the object list short and failed the link.
+NGHTTP3_DEFS=(-DHAVE_ARPA_INET_H -DHAVE_NETINET_IN_H -DHAVE_BYTESWAP_H -DHAVE_ENDIAN_H -DHAVE_UNISTD_H
+              -DHAVE_DECL_BE64TOH=1 -DHAVE_DECL_BSWAP_64=1)
+nghttp3_objects() {
+  local dir="$work/refs/nghttp3-1.19.0" src obj
+  if [ ! -d "$dir/lib" ]; then
+    mkdir -p "$dir"
+    tar -xJf "$repo/tests/.tools/nghttp3-1.19.0.tar.xz" -C "$dir" --strip-components=1
+  fi
+  mkdir -p "$dir/obj"
+  for src in nghttp3_qpack nghttp3_qpack_huffman nghttp3_qpack_huffman_data nghttp3_rcbuf nghttp3_map nghttp3_ksl \
+             nghttp3_pq nghttp3_buf nghttp3_ringbuf nghttp3_str nghttp3_debug nghttp3_mem nghttp3_unreachable \
+             nghttp3_balloc nghttp3_objalloc nghttp3_opl nghttp3_err; do
+    obj="$dir/obj/$src.o"
+    if [ ! -f "$obj" ]; then
+      clang "${refcflags[@]}" "${NGHTTP3_DEFS[@]}" -I "$dir/lib/includes" -I "$dir/lib" -c "$dir/lib/$src.c" -o "$obj" >&2
+    fi
+    printf '%s\n' "$obj"
+  done
+}
+
 # source_objects DIR NAME SOURCES...: the pinned sources tests/.tools/DIR/SOURCE.c compiled once
 # into WORK/refs/NAME/; prints the objects.
 source_objects() {
@@ -84,6 +112,11 @@ case "$name" in
     mapfile -t refs < <(nghttp2_objects)
     includes=(-I "$work/refs/nghttp2-1.71.0/lib/includes")
     twin=hpack
+    ;;
+  qpack_nghttp3)
+    # (M4 step 7a) Its own input format (field lists): its own seeds.
+    mapfile -t refs < <(nghttp3_objects)
+    includes=(-I "$work/refs/nghttp3-1.19.0/lib/includes")
     ;;
   h1_request_diff)
     mapfile -t refs < <(source_objects llhttp-9.4.4 llhttp-9.4.4 llhttp api http; source_objects picohttpparser-dd573d8 picohttpparser-dd573d8 picohttpparser)

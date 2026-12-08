@@ -374,6 +374,23 @@ extern httpasm_hpack_encode         ; int64_t (table, fields, count, out, cap)
 extern httpasm_hpack_encoder_limit  ; void (table, limit)
 extern httpasm_hpack_table_size     ; uint32_t (table, uint32_t *max_size)
 extern httpasm_hpack_entry          ; int (table, index, field)
+extern httpasm_qpack_decoder_size   ; size_t (uint32_t capacity, uint32_t blocked)
+extern httpasm_qpack_decoder_init   ; int (memory, size, capacity, blocked)
+extern httpasm_qpack_decoder_feed   ; int64_t (decoder, in, length): octets taken
+extern httpasm_qpack_decode         ; int64_t (decoder, stream, section, length, output)
+extern httpasm_qpack_decoder_cancel ; int (decoder, stream)
+extern httpasm_qpack_decoder_drain  ; size_t (decoder, out, cap)
+extern httpasm_qpack_decoder_table  ; uint32_t (decoder, uint32_t *capacity, uint64_t *inserted, uint64_t *first)
+extern httpasm_qpack_decoder_entry  ; int (decoder, uint64_t index, field)
+extern httpasm_qpack_encoder_size   ; size_t (uint32_t capacity, uint32_t sections)
+extern httpasm_qpack_encoder_init   ; int (memory, size, capacity, sections, flags)
+extern httpasm_qpack_encoder_settings ; int (encoder, uint64_t max_capacity, uint64_t blocked)
+extern httpasm_qpack_encode_bound   ; size_t (fields, count)
+extern httpasm_qpack_encode         ; int64_t (encoder, stream, fields, count, out, cap)
+extern httpasm_qpack_encoder_feed   ; int64_t (encoder, in, length): octets taken
+extern httpasm_qpack_encoder_drain  ; size_t (encoder, out, cap): whole instructions
+extern httpasm_qpack_encoder_table  ; uint32_t (encoder, *capacity, *inserted, *first, *known)
+extern httpasm_qpack_encoder_entry  ; int (encoder, uint64_t index, field)
 extern httpasm_h2_request           ; int (fields, count, request)
 extern httpasm_h2_trailers          ; int (fields, count)
 extern httpasm_quic_varint_read     ; int64_t (in, length, uint64_t *value): octets taken, 0 short
