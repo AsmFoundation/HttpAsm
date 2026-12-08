@@ -1098,17 +1098,22 @@ static int cleartext_steps(void)
      * thread: every allocation of HTTP/3's engine on the way (the connection's state, the streams, a section, the body,
      * the kept head and trailers, the encoder stream's tail, the decoder stream's chunk, the answer's block and the
      * posted answer) failed in turn by the sweeps - the worker's decoding scratch too: this is the worker's first
-     * HTTP/2-or-3 connection (the HTTP/2 steps come after), so ha_h3_open makes it, and its two allocations fail here. */
+     * HTTP/2-or-3 connection (the HTTP/2 steps come after), so ha_h3_open makes it, and its two allocations fail here.
+     * The GET's encoder stream comes before its request, so its first decoder stream chunk is made at that instruction's
+     * flush; the POST's request comes first (qp_h3's request_first), so its chunk is made at the flush after its HEADERS'
+     * decode - failed there, the connection's failure must keep the decoded request from going on (h3_section_done's
+     * H3C_FAILED test: no other test can fail an allocation, and no other order makes that flush the one that
+     * allocates). */
     static uint8_t h3_upload[3000];
     if (h3_upload[0] == 0)
         memset(h3_upload, 'u', sizeof h3_upload);
     long h3 = -1;
     step_enter("HTTP/3 GET a 300-octet target over IPv4");
     if (quic == (long)sizeof big_body)
-        h3 = qp_h3(0, port, long_target, NULL, 0, quic_answer, sizeof quic_answer, QUIC_STEP_MS, NULL);
+        h3 = qp_h3(0, port, long_target, NULL, 0, quic_answer, sizeof quic_answer, QUIC_STEP_MS, NULL, 0);
     step_enter("HTTP/3 POST /defer-big with trailers over IPv6");
     if (h3 == 2)
-        h3 = qp_h3(1, port, "/defer-big", h3_upload, sizeof h3_upload, quic_answer, sizeof quic_answer, QUIC_STEP_MS, NULL);
+        h3 = qp_h3(1, port, "/defer-big", h3_upload, sizeof h3_upload, quic_answer, sizeof quic_answer, QUIC_STEP_MS, NULL, 1);
     /* (reported after the steps below, which run whatever QUIC did: their outcomes stay the TCP side's) */
     int quic_result = quic == (long)sizeof big_body && h3 == (long)sizeof big_body ? 0 : 14;
     step_enter("HTTP/2 GET /");

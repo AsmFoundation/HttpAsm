@@ -435,13 +435,17 @@ static long qp_h3_frames(const uint8_t *raw, size_t length, uint8_t *body, size_
 
 /* qp_h3: one HTTP/3 request on a new connection of its own to 127.0.0.1 (or ::1) at port, as qp_get's: at the handshake's
  * end the control stream, the encoder stream's first part, then the request - HEADERS, and with request_body its DATA
- * and a trailer section ("x-t: 1") - with the FIN; the encoder stream's rest in the next datagram. The answer's stream is
- * read to its FIN (its octets kept, up to qp_raw's room) and its DATA copied into body. Returns the body's length, or
- * QP_* (QP_RESET with the reset's code in *reset). (Unused by the programs that make hq-interop requests alone - forks.c,
- * fallback.c - whose -Werror would refuse an unused static function otherwise.) */
+ * and a trailer section ("x-t: 1") - with the FIN; the encoder stream's rest in the next datagram. With request_first the
+ * request is written before the other two (the core sends streams in the order their data was written), so the
+ * server decodes its HEADERS before any encoder instruction comes: the section's acknowledgment flush is then the
+ * connection's first, the one that makes the server's decoder stream chunk (M4 step 7c: the fault program fails that
+ * allocation there, where the connection's failure must stop the request it decoded - h3_section_done's H3C_FAILED
+ * test). The answer's stream is read to its FIN (its octets kept, up to qp_raw's room) and its DATA copied into body.
+ * Returns the body's length, or QP_* (QP_RESET with the reset's code in *reset). (Unused by the programs that make
+ * hq-interop requests alone - forks.c, fallback.c - whose -Werror would refuse an unused static function otherwise.) */
 __attribute__((unused))
 static long qp_h3(int ipv6, uint16_t port, const char *target, const uint8_t *request_body, size_t request_length,
-                  uint8_t *body, size_t capacity, int timeout_ms, uint64_t *reset)
+                  uint8_t *body, size_t capacity, int timeout_ms, uint64_t *reset, int request_first)
 {
     static uint8_t in[65536];
     static uint8_t request[4096];
@@ -553,10 +557,12 @@ static long qp_h3(int ipv6, uint16_t port, const char *target, const uint8_t *re
                     int64_t control = httpasm_quic_stream_open(c, 1);
                     encoder = httpasm_quic_stream_open(c, 1);
                     stream = httpasm_quic_stream_open(c, 0);
+                    /* (the request's write first when asked: write order is the order the core sends the streams in) */
                     if (control < 0 || encoder < 0 || stream < 0
+                        || (request_first && httpasm_quic_stream_write(c, (uint64_t)stream, request, request_used, 1) != 0)
                         || httpasm_quic_stream_write(c, (uint64_t)control, qp_h3_control, sizeof qp_h3_control, 0) != 0
                         || httpasm_quic_stream_write(c, (uint64_t)encoder, qp_h3_encoder_first, sizeof qp_h3_encoder_first, 0) != 0
-                        || httpasm_quic_stream_write(c, (uint64_t)stream, request, request_used, 1) != 0)
+                        || (!request_first && httpasm_quic_stream_write(c, (uint64_t)stream, request, request_used, 1) != 0))
                         ended = 1;
                 } else if (e->kind == HTTPASM_QUIC_EVENT_CLOSED) {
                     ended = 1;

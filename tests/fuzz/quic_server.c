@@ -347,7 +347,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     }
     /* the server still serves: a request on a new connection, answered whole - in the protocol the input spoke */
     static uint8_t answer[64];
-    long got = h3 ? qp_h3(0, port, "/alive", NULL, 0, answer, sizeof answer, TIMEOUT_MS, NULL)
+    long got = h3 ? qp_h3(0, port, "/alive", NULL, 0, answer, sizeof answer, TIMEOUT_MS, NULL, 0)
                   : qp_get(0, port, "/alive", answer, sizeof answer, TIMEOUT_MS, NULL);
     FUZZ_CHECK(got == 9 && memcmp(answer, "ok /alive", 9) == 0, "the server (%s) no longer serves over QUIC (%s: %ld)",
                which ? "io_uring" : "epoll", h3 ? "HTTP/3" : "hq-interop", got);

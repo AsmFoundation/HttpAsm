@@ -8,6 +8,7 @@ namespace HttpAsm.Tests;
 /// unrecorded. Found by CI run 48102622921, whose OpenSSL 3.5.9 client in tests/interop/hqossl.c dropped one PTO of the
 /// server's packets - exactly the server's 256 records - under keys it was not yet taking (its second key update soon after
 /// its first), and the server then sent PINGs at a doubling interval for ten minutes while OpenSSL acknowledged each one.
+/// The rule is the Application space's alone: an Initial or Handshake acknowledgment of nothing new still changes nothing.
 /// </summary>
 public sealed unsafe partial class QuicRecoveryTests
 {
@@ -102,5 +103,45 @@ public sealed unsafe partial class QuicRecoveryTests
             Assert.Empty(QuicLoss.Records(c, QuicLoss.Application));
             QuicLoss.AssertCounts(c);
         }
+    }
+
+    /// <summary>
+    /// The rule's other side: outside the Application space an acknowledgment that newly acknowledges nothing returns
+    /// early, as A.7's OnAckReceived does - the Initial and Handshake rings record every packet they send (dropping
+    /// their oldest when full, as lost), so there a frame naming no record newly acknowledges nothing. A client of a
+    /// forged server that never confirms the handshake keeps its Handshake space: the server's Handshake packet that
+    /// acknowledges the client's Finished releases it; a second packet with the same ACK frame - a new packet, so the
+    /// frame is read - changes nothing: the records, the bytes in flight, the backoff and the timer as they were.
+    /// </summary>
+    [Fact]
+    public void TakesAHandshakeAcknowledgmentOfNothingNewForNothing()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using var side = new QuicSide(world, false);
+        using var endpoint = QuicEndpoint.Connect(side, 1_000_000);
+        List<byte[]> flight = endpoint.Send(1_000_000);
+        byte[] odcid = QuicModel.ReadHeader(flight[0], 8)!.Dcid;
+        using var forgedServer = new ForgedServer(world, TlsQuic.Parameters((0x00, odcid), (0x0f, ForgedServer.Id),
+            (0x01, TlsQuic.Varint(30_000)), (0x04, TlsQuic.Varint(1 << 20))));
+        endpoint.Receive(forgedServer.Answer(flight, odcid, endpoint.Scid), 1_030_000);
+        Assert.Equal(QuicApi.StateConnected, endpoint.State);
+        var (_, _, write, _, suite) = forgedServer.Last;
+        Assert.NotEmpty(endpoint.Send(1_031_000));                      // the Finished
+        ulong finished = QuicLoss.Records(endpoint, QuicLoss.Handshake).Last(r => (r.Flags & QuicLoss.AckEliciting) != 0).Pn;
+
+        // A Handshake packet of the forged server numbered pn: an ACK frame of the Finished alone, padded.
+        byte[] AckOfFinished(ulong pn) => QuicWire.Long(2, QuicApi.V1, endpoint.Scid, ForgedServer.Id, [], pn,
+            [0x02, .. TlsQuic.Varint(finished), 0x00, 0x00, 0x00, .. new byte[16]], suite, write);
+
+        endpoint.Receive(AckOfFinished(1), 1_032_000);
+        Assert.DoesNotContain(QuicLoss.Records(endpoint, QuicLoss.Handshake), r => r.Pn == finished && (r.Flags & QuicLoss.Released) == 0);
+        var before = (QuicLoss.PtoCount(endpoint), QuicLoss.Timer(endpoint), QuicLoss.BytesInFlight(endpoint),
+            QuicLoss.Records(endpoint, QuicLoss.Handshake).Count);
+        endpoint.Receive(AckOfFinished(2), 1_033_000);
+        Assert.Equal(before, (QuicLoss.PtoCount(endpoint), QuicLoss.Timer(endpoint), QuicLoss.BytesInFlight(endpoint),
+            QuicLoss.Records(endpoint, QuicLoss.Handshake).Count));
+        Assert.Equal(QuicApi.StateConnected, endpoint.State);
+        QuicLoss.AssertCounts(endpoint);
     }
 }
