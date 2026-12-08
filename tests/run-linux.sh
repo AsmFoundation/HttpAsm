@@ -33,6 +33,10 @@
 #      multi-version routine at every tier in one process, against oracles and guard pages;
 #      natively, and under Intel SDE as a Sapphire Rapids (AVX-512) when the CPU has no AVX-512
 #      of its own.
+#   (M4 step 6b) Between them, the tests tagged Heap=checked - answers and zombie connections
+#   left to a stop, a restart or a destroy - once more on each backend under glibc's checked
+#   allocator (run_heap: libc_malloc_debug.so, MALLOC_CHECK_=3), where a double free or a free
+#   of a pointer the allocator never gave aborts the run instead of corrupting the heap quietly.
 #
 # Why Linux at all: libhttpasm.so is a Linux ELF file. The native tests skip themselves
 # elsewhere, and HTTPASM_REQUIRE_LINUX=1 makes such a skip a failure here, so this run can only
@@ -161,6 +165,26 @@ run_suite() {
   esac
 }
 
+# run_heap IO: (M4 step 6b) the tests tagged Heap=checked once more, at the first tier, servers
+# on IO ("epoll" or "uring"), under glibc's checked allocator: libc_malloc_debug.so preloaded with
+# MALLOC_CHECK_=3, so every free is checked and a misuse aborts the process. The plain allocator
+# lets a double free pass with the heap corrupted and the test green: drain_queues freed an
+# HTTP/2 zombie at the first of its two queued answers - the second read the freed connection
+# and freed it again - and the suite passed so until 2026-12-07 (ServerTests.FreesAnHttp2Zombie-
+# OnceAfterItsLastAnswerAtDestroy). The tagged tests are the ones whose server frees what a
+# teardown left: the answers that outlived a stop and the zombies they were for. Native and WSL
+# runners only (docker's run is incomplete already, and its image's C library is not this one's);
+# a Linux side without the checked allocator fails the run rather than skip it.
+run_heap() {
+  local io="$1" test_io="" dotnet=dotnet first="${cpus%% *}"
+  if [ "$io" = uring ]; then test_io=uring; fi
+  if [ "$runner" = wsl ]; then dotnet='$HOME/.dotnet/dotnet'; fi
+  echo "run-linux.sh: the Heap=checked tests at $first under glibc's checked allocator, servers on $io" >&2
+  on_linux "$linux_env m=''; for f in /lib/x86_64-linux-gnu/libc_malloc_debug.so.0 /usr/lib/x86_64-linux-gnu/libc_malloc_debug.so.0 /usr/lib64/libc_malloc_debug.so.0; do [ -f \$f ] && m=\$f && break; done; \
+    if [ -z \"\$m\" ]; then echo 'run-linux.sh: no libc_malloc_debug.so.0 (glibc 2.34 or later) on the Linux side' >&2; exit 1; fi; \
+    cd '$(lpath "$out")' && LD_PRELOAD=\$m MALLOC_CHECK_=3 HTTPASM_CPU=$first HTTPASM_REQUIRE_LINUX=1 HTTPASM_REQUIRE_URING=1 HTTPASM_TEST_IO=$test_io DOTNET_NOLOGO=1 $dotnet HttpAsm.Tests.dll -trait Heap=checked"
+}
+
 # run_native: the native programs. tests/native/fallback (a seccomp filter refuses io_uring;
 # a server asking for it must run on epoll and serve), then tests/native/tiers natively, and
 # under SDE when the CPU has no AVX-512. The SDE run must report v4 among its tiers, or it
@@ -245,6 +269,8 @@ if [ "$runner" = docker ]; then
   echo "run-linux.sh: INCOMPLETE - the docker runner has no C compiler or SDE for tests/native; use the wsl or native runner" >&2
   [ "$status" -ne 0 ] || status=3
 else
+  run_heap epoll || note
+  run_heap uring || note
   run_native || note
 fi
 exit "$status"

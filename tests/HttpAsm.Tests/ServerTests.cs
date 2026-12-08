@@ -21,7 +21,7 @@ public sealed class ServerTests
     public void OptionsMatchTheLibrary()
     {
         Platform.RequireLinuxX64();
-        Assert.Equal(96, Unsafe.SizeOf<ServerOptions>());          // (M4 step 6a: address6 added)
+        Assert.Equal(112, Unsafe.SizeOf<ServerOptions>());         // (M4 step 6a: address6 added; 6b: quic and its limits)
         Assert.Equal((uint)Unsafe.SizeOf<ServerOptions>(), Native.StructSize(7));
     }
 
@@ -1570,6 +1570,7 @@ public sealed class ServerTests
     /// </summary>
     /// <returns>A task.</returns>
     [Fact]
+    [Trait("Heap", "checked")]                                  // again under glibc's checked allocator (run_heap)
     public async Task ForcesTheStopOnceItsGraceEnds()
     {
         Platform.RequireLinuxX64();
@@ -1593,6 +1594,55 @@ public sealed class ServerTests
     }
 
     /// <summary>
+    /// An HTTP/2 connection owing two answers when the stop's grace ends is closed and kept as one
+    /// zombie for both streams; answered only after the stop, both answers wait in the worker's
+    /// queue, and destroying the server frees each detached stream with its answer and the zombie
+    /// once, after the last of them (drain_queues counts conn.deferred down, as the worker's
+    /// handle_completions does).
+    /// </summary>
+    /// <remarks>
+    /// Until 2026-12-07 drain_queues freed a TCP zombie at its first queued answer: the second
+    /// answer then read the freed connection and freed it again - the process aborted on glibc's
+    /// double-free check, or went on with its heap corrupted - and neither detached stream was
+    /// freed. No test had left two answers of one connection to the destroy (ForcesTheStopOnce-
+    /// ItsGraceEnds leaves one HTTP/1.1 answer). Found in M4 step 6b, reading drain_queues for
+    /// the QUIC answers it hands to hq.asm.
+    /// </remarks>
+    /// <returns>A task.</returns>
+    [Fact]
+    [Trait("Heap", "checked")]                                  // again under glibc's checked allocator (run_heap)
+    public async Task FreesAnHttp2ZombieOnceAfterItsLastAnswerAtDestroy()
+    {
+        Platform.RequireLinuxX64();
+        var ct = TestContext.Current.CancellationToken;
+        var held = new System.Collections.Concurrent.ConcurrentQueue<Exchange>();
+        var server = new TestServer(x =>
+        {
+            held.Enqueue(x);
+            x.Defer();
+        }, workers: 1);
+        try
+        {
+            using var c = new H2Connection(server.Port);
+            c.SendRequest(1, path: "/first");
+            c.SendRequest(3, path: "/second");
+            Assert.True(SpinWait.SpinUntil(() => held.Count == 2, 5000), "both streams deferred");
+            Pause.AtLeast(50);                                       // their handlers' Defer returned
+
+            await Task.Run(server.Stop, ct).WaitAsync(TimeSpan.FromSeconds(15), ct);
+
+            foreach (Exchange x in held)
+            {
+                Assert.Equal(0, x.Respond(200, "after the stop"));   // both queued: no worker runs
+            }
+        }
+        finally
+        {
+            server.Dispose();                                       // drain_queues: both answers, then the zombie
+        }
+    }
+
+    /// <summary>
     /// An exchange the stop forced closed (after its 5 s grace) and answered only after the
     /// stop is taken by the workers of the next start: the answer waits in its worker's queue
     /// through the restart, the new worker finds it, and its connection (a zombie since the
@@ -1602,6 +1652,7 @@ public sealed class ServerTests
     /// </summary>
     /// <returns>A task.</returns>
     [Fact]
+    [Trait("Heap", "checked")]                                  // again under glibc's checked allocator (run_heap)
     public async Task ReleasesAnAnswerThatOutlivedTheStopAtTheNextStart()
     {
         Platform.RequireLinuxX64();

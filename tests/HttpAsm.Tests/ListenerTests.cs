@@ -167,13 +167,15 @@ public sealed class ListenerTests
 
     /// <summary>
     /// A flag this library does not know makes create fail with -EINVAL - silently ignored, it would leave a caller built
-    /// against a later header believing the server does what it never will. The three known flags pass.
+    /// against a later header believing the server does what it never will. The three TCP flags pass. (M4 step 6b:
+    /// 0x0008 is HTTPASM_SERVER_QUIC_RETRY now, refused without a QUIC configuration for the same reason -
+    /// QuicServerTests.RefusesQuicOptionsWithoutAConfiguration - so the first unknown flag here is 0x0010.)
     /// </summary>
     /// <param name="flags">The flags.</param>
     /// <param name="known">Every flag is known.</param>
     [Theory]
     [InlineData((ushort)0x0007, true)]
-    [InlineData((ushort)0x0008, false)]
+    [InlineData((ushort)0x0010, false)]
     [InlineData((ushort)0x8000, false)]
     [InlineData((ushort)0x0102, false)]
     public unsafe void RefusesFlagsItDoesNotKnow(ushort flags, bool known)

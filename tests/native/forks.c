@@ -57,6 +57,17 @@
  *      first call - the first worker's thread, after every worker opened - and fails with
  *      EAGAIN); a connection to the port refused (the failed start's listeners shut before
  *      their close, held by the child or not); the child released, the next start serves.
+ *   5. (M4 step 6b) QUIC restart: a QUIC server of two workers (a UDP socket per worker and
+ *      family, the steering program on each family's SO_REUSEPORT group) serving a request
+ *      (quic_peer.h: the library's own QUIC client); the child forked (it holds every UDP
+ *      socket); the stop and the start again on the same port; then 16 QUIC connections in a row,
+ *      each a handshake and a request answered. A UDP socket's close() keeps it in its group too
+ *      while a copy lives, and shutdown() does nothing for one: kept, the old sockets would lead
+ *      the groups the restart's join, and the steering program, which names a worker by its index
+ *      in the group, would send every datagram to them - no handshake would complete. The server
+ *      binds each UDP socket to an interface index no interface has before its close
+ *      (close_worker's detach: the rehash takes it out of the group; Linux 5.7+ allows it
+ *      unprivileged), so the child's copies take nothing.
  *
  * Usage: forks            (HTTPASM_TEST_IO=uring: the server on io_uring)
  * Exit status: 0 when every check held; 1 when one did not (printed); 2 when the setup failed.
@@ -81,6 +92,7 @@
 #include <unistd.h>
 
 #include "httpasm.h"
+#include "quic_peer.h"                              /* (M4 step 6b) scenario 5's QUIC server and client */
 
 /* The handler's one answer body: read_answer expects exactly these octets after each head. */
 static const char body[] = "forked";
@@ -693,9 +705,87 @@ static int scenario_failed_start(int uring)
     return failed;
 }
 
-/* main: the four scenarios on HTTPASM_TEST_IO's backend, after finding the C library's
+/* scenario_quic_restart: scenario 5 (the file's header): (M4 step 6b) a QUIC server of QUIC_WORKERS workers (each a UDP
+ * socket per family in the port's SO_REUSEPORT groups, the steering program on them), a request served; the child forked
+ * (it holds every UDP socket); the stop, and the start again on the same port; then QUIC_RESTART_CONNECTIONS connections,
+ * one after another, each a handshake and a request answered within QUIC_RESTART_MS. With the stopped start's sockets
+ * kept in the groups by the child's copies, the new sockets would join those groups behind them, and the steering
+ * program - which names a worker by its index in the group - would send every datagram to the old sockets: no handshake
+ * would complete. The server takes each UDP socket out of its group before the close (close_worker's detach), so the
+ * child's copies take nothing.
+ *   uring  the backend.
+ * Returns 0, 1 when a check failed (printed), 2 when the setup failed. */
+#define QUIC_WORKERS 2
+#define QUIC_RESTART_CONNECTIONS 16
+#define QUIC_RESTART_MS 3000
+
+static int scenario_quic_restart(int uring)
+{
+    if (qp_setup() != 0) {
+        fprintf(stderr, "forks: quic restart: the QUIC configurations were refused\n");
+        return 2;
+    }
+    httpasm_server_options options;
+    memset(&options, 0, sizeof options);
+    options.handler = handler;
+    options.workers = QUIC_WORKERS;
+    options.address4 = htonl(INADDR_LOOPBACK);
+    options.address6[15] = 1;                       /* ::1: both families' groups */
+    options.flags = uring ? HTTPASM_SERVER_URING : 0;
+    options.quic = qp_server_config();
+    int error = 0;
+    httpasm_server *server = httpasm_server_create(&options, &error);
+    if (server == NULL || httpasm_server_start(server) != 0) {
+        fprintf(stderr, "forks: quic restart: the server did not start (error %d)\n", error);
+        if (server != NULL)
+            httpasm_server_destroy(server);
+        return 2;
+    }
+    uint16_t port = httpasm_server_port(server);
+    uint8_t answer[64];
+    if (qp_get(0, port, "/", answer, sizeof answer, QUIC_RESTART_MS, NULL) != (long)(sizeof body - 1)) {
+        fprintf(stderr, "forks: quic restart: the first request was not answered\n");
+        httpasm_server_destroy(server);
+        return 2;
+    }
+    int gate = -1;
+    pid_t child = hold(&gate);
+    if (child < 0) {
+        httpasm_server_destroy(server);
+        return 2;
+    }
+
+    int failed = 0;
+    httpasm_server_stop(server);
+    int started = httpasm_server_start(server);
+    if (started != 0 || httpasm_server_port(server) != port) {
+        fprintf(stderr, "forks: quic restart: the server did not start again on its port (%d, port %u, was %u)\n", started,
+                httpasm_server_port(server), port);
+        release(child, gate);
+        httpasm_server_destroy(server);
+        return 2;
+    }
+    for (int i = 0; i < QUIC_RESTART_CONNECTIONS && !failed; i++) {
+        double start = monotonic_ms();
+        long got = qp_get(i & 1, port, "/", answer, sizeof answer, QUIC_RESTART_MS, NULL);   /* the families in turn */
+        if (got != (long)(sizeof body - 1) || memcmp(answer, body, sizeof body - 1) != 0) {
+            fprintf(stderr, "forks: quic restart: connection %d after the restart (IPv%d) got %ld after %.0f ms: its "
+                    "datagrams went to a socket the child kept\n", i + 1, i & 1 ? 6 : 4, got, monotonic_ms() - start);
+            failed = 1;
+        }
+    }
+    if (release(child, gate) != 0)
+        failed = 1;
+    httpasm_server_destroy(server);
+    if (!failed)
+        printf("forks: quic restart (%s): a QUIC server of %d workers stopped while a child held its UDP sockets: all %d "
+               "connections to its restart served\n", uring ? "io_uring" : "epoll", QUIC_WORKERS, QUIC_RESTART_CONNECTIONS);
+    return failed;
+}
+
+/* main: the five scenarios on HTTPASM_TEST_IO's backend, after finding the C library's
  * pthread_create for the interposed one. Returns 0, 1 when a check failed, 2 when the setup
- * failed (the worst of the four). */
+ * failed (the worst of the five). */
 int main(void)
 {
     /* POSIX's way of taking a function's address from dlsym (a void * cast to a function pointer
@@ -707,10 +797,10 @@ int main(void)
     }
     const char *io = getenv("HTTPASM_TEST_IO");
     int uring = io != NULL && strcmp(io, "uring") == 0;
-    int results[4] = { scenario_connection(uring), scenario_listener(uring), scenario_restart(uring),
-                       scenario_failed_start(uring) };
+    int results[5] = { scenario_connection(uring), scenario_listener(uring), scenario_restart(uring),
+                       scenario_failed_start(uring), scenario_quic_restart(uring) };
     int worst = 0;
-    for (int i = 0; i < 4; i++)
+    for (int i = 0; i < 5; i++)
         if (results[i] > worst)
             worst = results[i];
     return worst;

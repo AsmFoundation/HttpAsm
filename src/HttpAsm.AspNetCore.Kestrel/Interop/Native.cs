@@ -89,7 +89,8 @@ internal struct HttpAsmH1Limits
     public uint Reserved;
 }
 
-/// <summary>The server's settings (httpasm_server_options, 96 octets); a zero field takes its default.</summary>
+/// <summary>The server's settings (httpasm_server_options, 112 octets since M4 step 6b's QUIC fields); a zero field
+/// takes its default.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal unsafe struct NativeServerOptions
 {
@@ -131,6 +132,15 @@ internal unsafe struct NativeServerOptions
     /// <summary>(M4 step 6a) The IPv6 address, network byte order (all zero: ::); listened on only under
     /// HTTPASM_SERVER_IPV6's rule (P1 serves IPv6 endpoints).</summary>
     public fixed byte Address6[16];
+    /// <summary>(M4 step 6b) A QUIC server configuration (httpasm_quic_config) for HTTP over QUIC beside TCP, or null:
+    /// TCP alone. This server leaves it null until it serves HTTP/3 (M4 step 7, its P-steps after).</summary>
+    public void* Quic;
+    /// <summary>(M4 step 6b) QUIC connections a worker holds at once at most; 0: 1024. Unused while <see cref="Quic"/>
+    /// is null.</summary>
+    public uint QuicConnections;
+    /// <summary>(M4 step 6b) Handshakes in progress per worker past which a new QUIC connection is asked for a Retry
+    /// first; 0: never. Unused while <see cref="Quic"/> is null.</summary>
+    public uint QuicRetryAbove;
 }
 
 /// <summary>

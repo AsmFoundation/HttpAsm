@@ -74,8 +74,18 @@
 # the new address by OpenSSL's PATH_RESPONSE, and our client refusing every move after OpenSSL's
 # disable_active_migration (OpenSSL 3.5.9 migrates nowhere itself). TLS 1.3 alone, as quictls.
 #
+# And (M4 step 6b) the server over QUIC - the peer "hqossl": tests/interop/hqossl.c, built the same
+# way, runs our server in its process (options.quic: a UDP socket per worker and family, steered,
+# with hq-interop, HTTP/0.9 over QUIC, as its application) and OpenSSL 3.5.9's QUIC client
+# (OSSL_QUIC_client_method, blocking) against it over real UDP sockets on loopback: a request, 32 MiB
+# on one stream (its rate printed as a "record" line, not judged), 64 streams at once, statuses
+# other than 2xx read as stream resets with the status as their code, answers from another
+# thread, OpenSSL's key updates mid-transfer, a server asking for a Retry, IPv6, 32 connections at
+# once across four workers, an ALPN no server protocol matches, and an idle connection closed by
+# the server's stop. TLS 1.3 alone, as quictls.
+#
 # Usage: tests/interop/run.sh [Release|Debug] [PEER...]   (PEER: curl openssl gnutls bssl rustls
-#   browsers nginx h2o quictls quicossl, default all; and schannel, only when named). HTTPASM_INTEROP_TLS (M3 step
+#   browsers nginx h2o quictls quicossl hqossl, default all; and schannel, only when named). HTTPASM_INTEROP_TLS (M3 step
 #   10c) names the versions whose cases run: "1.3 1.2" (default), "1.3" (each peer's peer_*
 #   function) or "1.2" (its tls12_*). HTTPASM_DOTNET_EXE: the schannel cases' dotnet.exe (default
 #   /mnt/c/Program Files/dotnet/dotnet.exe). Output: ~/.cache/httpasm/interop/ (the programs, the
@@ -95,7 +105,7 @@ if [ "${1:-}" = "Release" ] || [ "${1:-}" = "Debug" ]; then
   shift
 fi
 peers=("$@")
-[ "${#peers[@]}" -eq 0 ] && peers=(curl openssl gnutls bssl rustls browsers nginx h2o quictls quicossl)
+[ "${#peers[@]}" -eq 0 ] && peers=(curl openssl gnutls bssl rustls browsers nginx h2o quictls quicossl hqossl)
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cache="${HTTPASM_CACHE:-$HOME/.cache/httpasm}"
 work="$cache/interop"
@@ -1699,9 +1709,56 @@ peer_quicossl() {
 # tls12_quicossl: nothing - QUIC is TLS 1.3's alone (RFC 9001 4.2).
 tls12_quicossl() { :; }
 
+# ===== (M4 step 6b) OpenSSL 3.5's QUIC client against our server's datapath and hq-interop
+# peer_hqossl: tests/interop/hqossl.c built as quicossl.c is (the Release library, the static
+# OpenSSL 3.5.9 and its codecs' libraries), then run; each "case NAME ok" or "case NAME fail WHY"
+# line it prints is a case's verdict, and its "record" lines (a transfer's rate, the workers that
+# answered) are copied to the run's output. Skipped when OpenSSL 3.5.9 is not built.
+peer_hqossl() {
+  local prefix="$cache/openssl-3.5.9/prefix" deps="$cache/openssl-3.5.9/deps/lib" ossl_lib log status line rest seen=0
+  ossl_lib="$prefix/lib64"
+  [ -f "$ossl_lib/libssl.a" ] || ossl_lib="$prefix/lib"
+  if [ ! -f "$ossl_lib/libssl.a" ]; then
+    skip "hqossl" "OpenSSL 3.5.9 is not built (tests/interop/openssl/build.sh)"
+    return
+  fi
+  log="$(logname hqossl-build)"
+  if ! cc -O2 -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I "$here/src/HttpAsm/include" -I "$prefix/include" \
+      "$here/tests/interop/hqossl.c" -L "$lib" -l:libhttpasm.so -Wl,-rpath,"$lib" \
+      "$ossl_lib/libssl.a" "$ossl_lib/libcrypto.a" -L "$deps" -lz -lbrotlienc -lbrotlidec -lbrotlicommon -lzstd \
+      -lpthread -ldl -lm -o "$work/hqossl" > "$log" 2>&1; then
+    result "hqossl: the program builds" 1 "$(head -c 300 "$log" | tr '\n' ' ')"
+    return
+  fi
+  log="$(logname hqossl)"
+  "$work/hqossl" > "$log" 2>&1
+  status=$?
+  while IFS= read -r line; do
+    case "$line" in
+      "case "*) ;;
+      "record "*) echo "interop: $line"; continue ;;
+      *) continue ;;
+    esac
+    seen=$((seen + 1))
+    rest="${line#case }"
+    if [ "${rest% ok}" != "$rest" ]; then
+      result "${rest% ok}" 0
+    else
+      result "${rest%% fail *}" 1 "${rest#* fail }"
+    fi
+  done < "$log"
+  # (no case line at all, or a setup failure after some: the program's own verdict)
+  if [ "$seen" -eq 0 ] || [ "$status" -gt 1 ]; then
+    result "hqossl: the program ran its cases" 1 "exit $status: $(head -c 300 "$log" | tr '\n' ' ')"
+  fi
+}
+
+# tls12_hqossl: nothing - QUIC is TLS 1.3's alone (RFC 9001 4.2).
+tls12_hqossl() { :; }
+
 for p in "${peers[@]}"; do
   case "$p" in
-    curl|openssl|gnutls|bssl|rustls|browsers|nginx|h2o|quictls|quicossl|schannel) ;;
+    curl|openssl|gnutls|bssl|rustls|browsers|nginx|h2o|quictls|quicossl|hqossl|schannel) ;;
     *) echo "run.sh: unknown peer $p" >&2; exit 2 ;;
   esac
   # (10c) each peer's TLS 1.3 cases, then its TLS 1.2 cases, as HTTPASM_INTEROP_TLS names them -

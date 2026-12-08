@@ -7352,9 +7352,9 @@ typedef struct httpasm_exchange httpasm_exchange;   /* one request and its respo
  * connection. */
 typedef void (*httpasm_handler)(void *context, httpasm_exchange *exchange);
 
-/* The server's settings (96 octets). A zero field takes its default. (M4 step 6a: the IPv4-only
+/* The server's settings (112 octets). A zero field takes its default. (M4 step 6a: the IPv4-only
  * bind_address became address4 beside address6 and scope_id - which families listen is
- * HTTPASM_SERVER_IPV4's rule, below.) */
+ * HTTPASM_SERVER_IPV4's rule, below; 6b: quic and its two limits.) */
 typedef struct httpasm_server_options {
     httpasm_handler handler;    /* one of handler and ring_slots, exactly */
     void *context;              /* passed to the handler */
@@ -7365,7 +7365,13 @@ typedef struct httpasm_server_options {
     uint32_t address4;          /* (6a) the IPv4 address to listen on, network byte order (0:
                                    0.0.0.0); whether IPv4 listens: HTTPASM_SERVER_IPV4 */
     uint16_t port;              /* 0: any free port (httpasm_server_port tells which); every
-                                   family listens on the same port */
+                                   family listens on the same port - and (6b) QUIC's UDP side on
+                                   it too. With 0, a start whose port the kernel chose for one
+                                   socket turns out taken for another (the UDP side held by
+                                   another program, or IPv6's beside IPv4's) closes everything and
+                                   tries another, up to 8 times; a restart tries the last start's
+                                   port first. A port given here is never changed: such a start
+                                   fails with -EADDRINUSE */
     uint16_t flags;             /* HTTPASM_SERVER_* */
     httpasm_h1_limits limits;   /* the heads' limits */
     uint32_t min_data_rate;     /* octets a second a transfer must keep to outlive the idle
@@ -7401,6 +7407,24 @@ typedef struct httpasm_server_options {
     uint16_t refusal_retry_after; /* its Retry-After field, in seconds; 0: none */
     uint8_t address6[16];       /* (6a) the IPv6 address to listen on, network byte order (all
                                    zero: ::); whether IPv6 listens: HTTPASM_SERVER_IPV6 */
+    /* (M4 step 6b) QUIC on UDP beside TCP: the same port and families, a UDP socket per worker and
+     * family (HTTP over QUIC, below). A server configuration (HTTPASM_QUIC_CF_SERVER) whose TLS
+     * configuration has HTTPASM_TLS_QUIC and the protocols the server speaks over QUIC in its ALPN
+     * ("hq-interop" for now; "h3" with M4 step 7), its random source, reset key and - for Retry -
+     * token key set, and cid_length 0 or 8 (the steering program reads 8-octet IDs); kept by pointer
+     * and left as it is while the server runs, its steer, steer_shift and worker left 0: each start
+     * copies it per worker and steers each copy's IDs to that worker. NULL: TCP alone - and then
+     * QUIC's options (HTTPASM_SERVER_QUIC_RETRY, quic_connections, quic_retry_above) must be 0:
+     * create refuses them (-EINVAL), as it refuses a flag it does not know. */
+    const httpasm_quic_config *quic;
+    uint32_t quic_connections;  /* (6b) QUIC connections a worker holds at once at most (0: 1024):
+                                   each takes quic->memory and about 9 KiB; a client's first
+                                   datagram past it is dropped (the client tries again) */
+    uint32_t quic_retry_above;  /* (6b) handshakes in progress on a worker past which a new
+                                   connection whose first Initial carries no token is asked to
+                                   prove its address with a Retry first (RFC 9000 8.1.2: a flood of
+                                   spoofed Initials then costs the server no state); 0: never -
+                                   HTTPASM_SERVER_QUIC_RETRY asks every one. Needs quic->token_key */
 } httpasm_server_options;
 
 /* (ring_slots) Takes up to max exchanges from worker's ring into out, waiting while the ring
@@ -7460,6 +7484,37 @@ uint32_t httpasm_server_workers(const httpasm_server *server);
  * (-EINVAL). */
 #define HTTPASM_SERVER_IPV4         0x0002
 #define HTTPASM_SERVER_IPV6         0x0004
+
+/* (M4 step 6b) HTTP over QUIC (options.quic): each worker has a UDP socket per family the server
+ * listens on, beside its TCP listener, on the same port, in the port's SO_REUSEPORT group with the
+ * steering program attached (httpasm_quic_steer_program: each start draws a new secret multiplier,
+ * and every connection ID a worker issues names it, so a client's datagrams reach the worker that
+ * owns its connection after a migration or a NAT rebinding too; a datagram that still reaches
+ * another worker - its 4-tuple coalesced with another connection's, say - is handed over to its
+ * owner). Datagrams are read a batch at a time (recvmmsg, each message a GRO batch of one flow's
+ * datagrams), with their ECN marks and the local address they came to (the reply's source), and
+ * each connection's bursts are sent as one datagram train each (UDP_SEGMENT), several connections'
+ * in one sendmmsg; the IP layer's own path-MTU discovery is off (IP_PMTUDISC_PROBE): the
+ * transport's DPLPMTUD sizes datagrams. A client's first datagram starts a connection (a Version
+ * Negotiation answers a version the configuration does not accept; a Retry comes first under
+ * HTTPASM_SERVER_QUIC_RETRY or past quic_retry_above), a short header for no connection a stateless
+ * reset (both rate-limited), each connection's timers in the worker's microsecond timer heap.
+ * The application is chosen by ALPN. "hq-interop" (HTTP/0.9 over QUIC, the QUIC interop runner's):
+ * each request a client's bidirectional stream carrying "GET /path\r\n", which reaches the handler
+ * as a request of version 9 (HTTP/0.9: method GET, the path, no fields, no body) - deferred and
+ * ring delivery included - and whose answer's body goes back on the stream with its FIN (HTTP/0.9
+ * has no status or fields: a status other than 2xx resets the stream with the status as its error).
+ * A stop closes every QUIC connection (CONNECTION_CLOSE, NO_ERROR) once its exchanges are answered
+ * or the grace ends. The UDP sockets stay open until their workers exit, and are then taken out of
+ * the port's SO_REUSEPORT group before their close (bound to an interface index no interface has:
+ * Linux 5.7+ allows it unprivileged), so a fork's copy - a child that has not exec'd yet - takes no
+ * share of the port's datagrams and moves no worker of a restart off its index; on an older kernel
+ * such a copy keeps its place until it closes. Footgun: one server per port - another process's
+ * SO_REUSEPORT UDP socket on the port, under the same user, joins the group and receives a share
+ * of the datagrams the steering program sends by index. */
+#define HTTPASM_SERVER_QUIC_RETRY   0x0008  /* every new QUIC connection proves its address with a
+                                              * Retry first (RFC 9000 8.1.2): a round trip more for
+                                              * every client; needs quic->token_key */
 #define HTTPASM_SERVER_IO_NONE      0   /* httpasm_server_io: not running */
 #define HTTPASM_SERVER_IO_EPOLL     1   /* every worker on epoll */
 #define HTTPASM_SERVER_IO_URING     2   /* every worker on its own io_uring */

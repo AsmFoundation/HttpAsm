@@ -1,0 +1,2135 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+
+namespace HttpAsm.Tests;
+
+/// <summary>
+/// (M4 step 6b) The server's QUIC datapath end to end: a server with options.quic on loopback, its UDP sockets beside its
+/// TCP listeners, and clients of the library's own QUIC connection over real UDP sockets (<see cref="QuicUdpClient"/>)
+/// speaking hq-interop - HTTP/0.9 over QUIC, the first application the server runs: a request reaches the handler as a
+/// request of version 9, and its answer's body comes back on the stream with its FIN, any other status as the stream's
+/// reset with the status as its code. Every test runs on both backends (tests/run-linux.sh: epoll, then io_uring).
+/// </summary>
+public sealed class QuicServerTests
+{
+    /// <summary>-EINVAL.</summary>
+    private const int Einval = -22;
+
+    /// <summary>-EADDRINUSE.</summary>
+    private const int Eaddrinuse = -98;
+
+    /// <summary>hq.asm's HQ_ERROR: the code a malformed request's stream is reset with (H3_GENERAL_PROTOCOL_ERROR's value).</summary>
+    private const ulong HqError = 0x100;
+
+    /// <summary>hq.asm's HQ_CANCELLED: the code the server's side is reset with when the client reset its request
+    /// (H3_REQUEST_CANCELLED's value).</summary>
+    private const ulong HqCancelled = 0x10c;
+
+    /// <summary>CRYPTO_ERROR(no_application_protocol): a connection whose ALPN chose a protocol the server does not run.</summary>
+    private const ulong NoApplicationProtocol = 0x100 + 120;
+
+    /// <summary>Whether <see cref="ScriptedRandom"/> fails every draw (the start-refusal test's switch; the class's tests run
+    /// one at a time).</summary>
+    private static volatile bool randomFails;
+
+    /// <summary>The library's random source (httpasm_tls_random), which <see cref="ScriptedRandom"/> draws from.</summary>
+    private static unsafe delegate* unmanaged<void*, byte*, nuint, int> libraryRandom;
+
+    /// <summary>A client world speaking hq-interop (dispose it after the clients made with it).</summary>
+    /// <returns>The world.</returns>
+    internal static QuicWorld HqWorld() => new(Protocols.List(QuicServerConfig.HqInterop));
+
+    /// <summary>A client configuration whose max_ack_delay is 8 seconds: the server's probe timeout for that connection is
+    /// then at least that (RFC 9002 6.2.1 adds the peer's max_ack_delay), so any datagram of the server's lost on the way
+    /// shows as a wait of seconds - and a closing period (3 PTOs) as half a minute. A test that must see nothing lost, or
+    /// no closing period waited out, takes it.</summary>
+    /// <param name="c">The client's QUIC configuration, before its init.</param>
+    private static unsafe void LongAckDelay(QuicConfig* c)
+    {
+        c->Params.MaxAckDelay = 8000;
+        c->Params.Present |= 1UL << 0x0b;                           // (max_ack_delay's present bit: its ID)
+    }
+
+    /// <summary><see cref="LongAckDelay"/> as a delegate, for an async test: converting the method group names a pointer
+    /// type, which only an unsafe context may (CS0214), and an async method's body cannot be one; the delegate itself is a
+    /// safe type to pass.</summary>
+    private static readonly unsafe QuicConfigSetter LongAckDelaySetter = LongAckDelay;
+
+    /// <summary>A request is answered: the handler sees HTTP/0.9's request (GET, the target, version 9, no fields, no body,
+    /// no authority or scheme), and the client the body with the stream's FIN.</summary>
+    [Fact]
+    public void Get_AnswersTheBodyWithTheFin()
+    {
+        Platform.RequireLinuxX64();
+        using var quic = new QuicServerConfig();
+        Assert.Equal(0, quic.Answer);
+        Exchange? seen = null;
+        using var server = new TestServer(x =>
+        {
+            seen = x;
+            x.Respond(200, "hello " + x.Target);
+        }, workers: 1, edit: quic.Options());
+        using var world = HqWorld();
+        using var client = new QuicUdpClient(world, server.Port);
+        Assert.True(client.Connect());
+        (byte[] body, bool fin, ulong? reset) = client.Get("/x");
+        Assert.Null(reset);
+        Assert.True(fin);
+        Assert.Equal("hello /x", Encoding.ASCII.GetString(body));
+        Assert.NotNull(seen);
+        Assert.Equal("GET", seen!.Method);
+        Assert.Equal("/x", seen.Target);
+        Assert.Equal(9, seen.Version);
+        Assert.Null(seen.Authority);
+        Assert.Null(seen.Scheme);
+        Assert.Empty(seen.Fields);
+        Assert.Empty(seen.Body);
+        Assert.Empty(seen.Trailers);
+        client.Close();
+    }
+
+    /// <summary>The TCP side is unchanged beside QUIC: the same server answers HTTP/1.1 on its TCP listener and hq-interop
+    /// on its UDP socket, on the one port.</summary>
+    /// <returns>A task.</returns>
+    [Fact]
+    public async Task ServesTcpAndQuicOnOnePort()
+    {
+        Platform.RequireLinuxX64();
+        using var quic = new QuicServerConfig();
+        using var server = new TestServer(x => x.Respond(200, $"{x.Version} {x.Target}"), workers: 2, edit: quic.Options());
+        using var http = new HttpClient { BaseAddress = server.Address };
+        Assert.Equal("11 /tcp", await http.GetStringAsync("/tcp", TestContext.Current.CancellationToken));
+        using var world = HqWorld();
+        using var client = new QuicUdpClient(world, server.Port);
+        Assert.True(client.Connect());
+        Assert.Equal("9 /udp", Encoding.ASCII.GetString(client.Get("/udp").Body));
+    }
+
+    /// <summary>A status other than 2xx has no status line to go in (HTTP/0.9): the stream is reset with the status as
+    /// its code - a 404, a refusal's 503 - and so is a request whose handler returned without an answer (500). An interim
+    /// status, or one past 599, is refused as HTTP/2's later path refuses it, and the exchange may be answered again.</summary>
+    [Fact]
+    public void ResetsTheStreamWithAStatusOtherThan2xx()
+    {
+        Platform.RequireLinuxX64();
+        using var quic = new QuicServerConfig();
+        var answers = new ConcurrentDictionary<string, int>();
+        using var server = new TestServer(x =>
+        {
+            switch (x.Target)
+            {
+                case "/missing":
+                    x.Respond(404, "not here");
+                    break;
+                case "/refused":
+                    answers["refuse"] = x.Refuse(503, 7);
+                    break;
+                case "/interim":
+                    answers["100"] = x.Respond(100);
+                    answers["600"] = x.Respond(600);
+                    answers["204"] = x.Respond(204);
+                    break;
+                case "/nothing":
+                    break;                                          // returns unanswered: reset with 500
+                default:
+                    x.Respond(201, "created");
+                    break;
+            }
+        }, workers: 1, edit: quic.Options());
+        using var world = HqWorld();
+        using var client = new QuicUdpClient(world, server.Port);
+        Assert.True(client.Connect());
+        Assert.Equal(404UL, client.Get("/missing").Reset);
+        Assert.Equal(503UL, client.Get("/refused").Reset);
+        Assert.Equal(0, answers["refuse"]);
+        Assert.Equal(500UL, client.Get("/nothing").Reset);
+        (byte[] body, bool fin, ulong? reset) = client.Get("/interim");
+        Assert.Null(reset);
+        Assert.True(fin);
+        Assert.Empty(body);                                         // 204: a 2xx, its empty body and the FIN
+        int rule = ErrorRule.Of(ParseError.Status);
+        Assert.Equal(rule, answers["100"]);
+        Assert.Equal(rule, answers["600"]);
+        Assert.Equal(0, answers["204"]);
+        Assert.Equal("created", Encoding.ASCII.GetString(client.Get("/made").Body));
+    }
+
+    /// <summary>A request line that is not "GET /target" - another method, no target, a target with a control octet - is
+    /// no request to dispatch: its stream is reset with HQ_ERROR (and asked to stop when its FIN has not come), and the
+    /// handler never sees it; the connection goes on serving.</summary>
+    /// <param name="line">The malformed line.</param>
+    [Theory]
+    [InlineData("POST /x\r\n")]
+    [InlineData("GET\r\n")]
+    [InlineData("GET x\r\n")]
+    [InlineData("GETS /x\r\n")]
+    [InlineData("GEXX/x\r\n")]
+    [InlineData("GET\t/x\r\n")]
+    [InlineData("GET /a b\r\n")]
+    [InlineData("get /x\r\n")]
+    [InlineData("\r\n")]
+    public void RefusesAMalformedRequestLine(string line)
+    {
+        Platform.RequireLinuxX64();
+        using var quic = new QuicServerConfig();
+        int calls = 0;
+        using var server = new TestServer(x =>
+        {
+            Interlocked.Increment(ref calls);
+            x.Respond(200, "ok");
+        }, workers: 1, edit: quic.Options());
+        using var world = HqWorld();
+        using var client = new QuicUdpClient(world, server.Port);
+        Assert.True(client.Connect());
+        long stream = client.Connection.OpenStream();
+        Assert.Equal(0, client.Connection.Write((ulong)stream, Encoding.ASCII.GetBytes(line), fin: true));
+        client.Pump(() => client.Answered((ulong)stream), what: "the reset");
+        Assert.Equal(HqError, client.Answer((ulong)stream).Reset);
+        Assert.Equal(0, calls);
+        Assert.Equal("ok", Encoding.ASCII.GetString(client.Get("/next").Body));
+    }
+
+    /// <summary>A request line arriving in pieces (one octet a write, the FIN after the line), ending with a lone LF, or
+    /// ended by the FIN without any line end, is gathered whole; octets after the line until the FIN are ignored (HTTP/0.9
+    /// has no request body). A line that outgrows the stream's own room (HQ_INLINE, 192 octets) after its first piece is
+    /// carried into the grown buffer whole; octets on a unidirectional stream of the client's are taken and ignored (only
+    /// a client's bidirectional stream carries a request).</summary>
+    [Fact]
+    public void GathersARequestLineAcrossWrites()
+    {
+        Platform.RequireLinuxX64();
+        using var quic = new QuicServerConfig();
+        var seen = new ConcurrentQueue<string>();
+        using var server = new TestServer(x =>
+        {
+            seen.Enqueue(x.Target);
+            x.Respond(200, x.Target);
+        }, workers: 1, edit: quic.Options());
+        using var world = HqWorld();
+        using var client = new QuicUdpClient(world, server.Port);
+        Assert.True(client.Connect());
+        long uni = client.Connection.OpenStream(unidirectional: true);
+        Assert.Equal(0, client.Connection.Write((ulong)uni, "GET /never-a-request\r\n"u8.ToArray(), fin: true));
+        client.Flush();
+        string grown = "/" + new string('g', 299);
+        long pieces = client.Connection.OpenStream();
+        Assert.Equal(0, client.Connection.Write((ulong)pieces, Encoding.ASCII.GetBytes("GET " + grown[..100])));
+        client.Flush();
+        client.Run(50);                                             // the first piece taken into the stream's own room
+        Assert.Equal(0, client.Connection.Write((ulong)pieces, Encoding.ASCII.GetBytes(grown[100..] + "\r\n"), fin: true));
+        client.Pump(() => client.Answered((ulong)pieces), what: "the grown line's answer");
+        Assert.Equal(grown, Encoding.ASCII.GetString(client.Answer((ulong)pieces).Body));
+        long stream = client.Connection.OpenStream();
+        foreach (byte b in "GET /pieces\r\nignored after the line"u8.ToArray())
+        {
+            Assert.Equal(0, client.Connection.Write((ulong)stream, [b]));
+            client.Flush();
+        }
+
+        Assert.Equal(0, client.Connection.Write((ulong)stream, [], fin: true));
+        client.Pump(() => client.Answered((ulong)stream), what: "the answer");
+        Assert.Equal("/pieces", Encoding.ASCII.GetString(client.Answer((ulong)stream).Body));
+
+        long lf = client.Connection.OpenStream();
+        Assert.Equal(0, client.Connection.Write((ulong)lf, "GET /lf\n"u8.ToArray(), fin: true));
+        long bare = client.Connection.OpenStream();
+        Assert.Equal(0, client.Connection.Write((ulong)bare, "GET /fin-ended"u8.ToArray(), fin: true));
+        client.Pump(() => client.Answered((ulong)lf) && client.Answered((ulong)bare), what: "both answers");
+        Assert.Equal("/lf", Encoding.ASCII.GetString(client.Answer((ulong)lf).Body));
+        Assert.Equal("/fin-ended", Encoding.ASCII.GetString(client.Answer((ulong)bare).Body));
+        Assert.DoesNotContain("/never-a-request", seen);            // the unidirectional stream's line: no request
+    }
+
+    /// <summary>A request line of 8,196 octets (a target of 8,192) is taken - past the stream's inline room, so its buffer
+    /// grows - and one octet more is refused as too long (reset with HQ_ERROR).</summary>
+    [Fact]
+    public void TakesALongLineAndRefusesOneTooLong()
+    {
+        Platform.RequireLinuxX64();
+        using var quic = new QuicServerConfig();
+        using var server = new TestServer(x => x.Respond(200, x.Target.Length.ToString()), workers: 1, edit: quic.Options());
+        using var world = HqWorld();
+        using var client = new QuicUdpClient(world, server.Port);
+        Assert.True(client.Connect());
+        string target = "/" + new string('a', 8191);
+        Assert.Equal("8192", Encoding.ASCII.GetString(client.Get(target).Body));
+        Assert.Equal(HqError, client.Get(target + "aaaaa").Reset);
+    }
+
+    /// <summary>Many requests at once on one connection, each on its own stream, all answered with their own bodies.</summary>
+    [Fact]
+    public void AnswersManyStreamsAtOnce()
+    {
+        Platform.RequireLinuxX64();
+        using var quic = new QuicServerConfig();
+        using var server = new TestServer(x => x.Respond(200, "answer " + x.Target), workers: 1, edit: quic.Options());
+        using var world = HqWorld();
+        using var client = new QuicUdpClient(world, server.Port);
+        Assert.True(client.Connect());
+        ulong[] streams = [.. Enumerable.Range(0, 50).Select(i => client.Request($"/s{i}"))];
+        client.Pump(() => streams.All(client.Answered), timeoutMs: 10000, what: "50 answers");
+        for (int i = 0; i < streams.Length; i++)
+        {
+            Assert.Equal($"answer /s{i}", Encoding.ASCII.GetString(client.Answer(streams[i]).Body));
+        }
+    }
+
+    /// <summary>A large answer (4 MiB) crosses whole: the connection's congestion window and pacer, the server's datagram
+    /// trains (UDP_SEGMENT), and flow control opened by the client as it consumes.</summary>
+    [Fact]
+    public void SendsALargeAnswerWhole()
+    {
+        Platform.RequireLinuxX64();
+        byte[] big = new byte[4 << 20];
+        new Random(6).NextBytes(big);
+        using var quic = new QuicServerConfig();
+        using var server = new TestServer(x => x.Respond(200, big), workers: 1, edit: quic.Options());
+        using var world = HqWorld();
+        using var client = new QuicUdpClient(world, server.Port);
+        Assert.True(client.Connect());
+        (byte[] body, bool fin, ulong? reset) = client.Get("/big", timeoutMs: 30000);
+        Assert.Null(reset);
+        Assert.True(fin);
+        Assert.True(big.AsSpan().SequenceEqual(body));
+    }
+
+    /// <summary>A deferred exchange is answered from another thread: the answer is posted to the connection's worker and
+    /// written there; answering again is refused (-EINVAL).</summary>
+    /// <returns>A task.</returns>
+    [Fact]
+    public async Task AnswersADeferredExchangeFromAnotherThread()
+    {
+        Platform.RequireLinuxX64();
+        using var quic = new QuicServerConfig();
+        var deferred = new TaskCompletionSource<Exchange>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var server = new TestServer(x =>
+        {
+            Assert.Equal(0, x.Defer());
+            deferred.SetResult(x);
+        }, workers: 1, edit: quic.Options());
+        using var world = HqWorld();
+        using var client = new QuicUdpClient(world, server.Port);
+        Assert.True(client.Connect());
+        ulong stream = client.Request("/later");
+        client.Pump(() => deferred.Task.IsCompleted, what: "the deferral");
+        Exchange held = await deferred.Task;
+        int[] answers = await Task.Run(() => new[] { held.Respond(200, "from another thread"), held.Respond(200, "twice") },
+            TestContext.Current.CancellationToken);
+        Assert.Equal(0, answers[0]);
+        Assert.Equal(Einval, answers[1]);
+        client.Pump(() => client.Answered(stream), what: "the answer");
+        Assert.Equal("from another thread", Encoding.ASCII.GetString(client.Answer(stream).Body));
+    }
+
+    /// <summary>A deferred exchange whose client reset its stream meanwhile: the answer, when it comes, is dropped (the
+    /// stream was detached), and the connection serves on - its other exchange still owed among them, so that a stop then
+    /// waits for it (the dropped answer's stream, off the connection's list since its reset, leaves the list as it was)
+    /// and closes the connection once it is answered.</summary>
+    /// <returns>A task.</returns>
+    [Fact]
+    public async Task DropsTheAnswerOfAStreamTheClientAbandoned()
+    {
+        Platform.RequireLinuxX64();
+        var ct = TestContext.Current.CancellationToken;
+        using var quic = new QuicServerConfig();
+        var deferred = new ConcurrentDictionary<string, Exchange>();
+        using var server = new TestServer(x =>
+        {
+            if (x.Target is "/abandoned" or "/owed")
+            {
+                x.Defer();
+                deferred[x.Target] = x;
+                return;
+            }
+
+            x.Respond(200, "still serving");
+        }, workers: 1, edit: quic.Options());
+        using var world = HqWorld();
+        using var client = new QuicUdpClient(world, server.Port);
+        Assert.True(client.Connect());
+        ulong stream = client.Request("/abandoned");
+        ulong owed = client.Request("/owed");
+        client.Pump(() => deferred.Count == 2, what: "both deferrals");
+        // No answer wanted: STOP_SENDING, which the server's core answers with its side reset - which our client, having
+        // stopped the stream itself, does not report (its part just ends) - so the client runs a while to let it land.
+        Assert.Equal(0, client.Connection.StopStream(stream, 9));
+        client.Run(300);
+        Assert.Equal(0, await Task.Run(() => deferred["/abandoned"].Respond(200, "too late"), ct));   // dropped
+        Assert.Equal("still serving", Encoding.ASCII.GetString(client.Get("/next").Body));
+        Assert.Empty(client.Connection.Delivered(stream).Data);
+
+        Task stop = Task.Run(server.Stop, ct);
+        client.Run(300);
+        Assert.Null(client.Closed);                                 // held for the exchange still owed
+        Assert.Equal(0, await Task.Run(() => deferred["/owed"].Respond(200, "owed"), ct));
+        client.Pump(() => client.Answered(owed) && client.Closed is not null, what: "the owed answer, then the close");
+        Assert.Equal("owed", Encoding.ASCII.GetString(client.Answer(owed).Body));
+        await stop.WaitAsync(TimeSpan.FromSeconds(10), ct);
+    }
+
+    /// <summary>A client that resets its request (RESET_STREAM) while the answer is owed by another thread gets the server's
+    /// side reset too, with HQ_CANCELLED (H3_REQUEST_CANCELLED's value): nothing more goes on the stream, the answer that
+    /// comes later is dropped, and the connection serves on.</summary>
+    /// <returns>A task.</returns>
+    [Fact]
+    public async Task ResetsItsSideWhenTheClientResetsTheRequest()
+    {
+        Platform.RequireLinuxX64();
+        using var quic = new QuicServerConfig();
+        var deferred = new TaskCompletionSource<Exchange>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var server = new TestServer(x =>
+        {
+            if (x.Target == "/cancelled")
+            {
+                x.Defer();
+                deferred.SetResult(x);
+                return;
+            }
+
+            x.Respond(200, "still serving");
+        }, workers: 1, edit: quic.Options());
+        using var world = HqWorld();
+        using var client = new QuicUdpClient(world, server.Port);
+        Assert.True(client.Connect());
+        // The line whole but no FIN: dispatched at its LF, and the request side still the client's to reset.
+        long stream = client.Connection.OpenStream();
+        Assert.Equal(0, client.Connection.Write((ulong)stream, "GET /cancelled\r\n"u8.ToArray()));
+        client.Pump(() => deferred.Task.IsCompleted, what: "the deferral");
+        Assert.Equal(0, client.Connection.ResetStream((ulong)stream, 5));
+        client.Pump(() => client.Answered((ulong)stream), what: "the server's reset");
+        Assert.Equal(HqCancelled, client.Answer((ulong)stream).Reset);
+        Exchange held = await deferred.Task;
+        Assert.Equal(0, held.Respond(200, "dropped"));
+        Assert.Equal("still serving", Encoding.ASCII.GetString(client.Get("/next").Body));
+    }
+
+    /// <summary>A client that resets its request while a large answer is on its way: the server stops it - its side reset
+    /// with HQ_CANCELLED, so the answer's copy goes only once the core gave its buffers back - the client gets less than
+    /// the whole answer and the reset, and the connection serves on.</summary>
+    [Fact]
+    public void StopsAnAnswerInFlightWhenTheClientResetsTheRequest()
+    {
+        Platform.RequireLinuxX64();
+        byte[] big = new byte[8 << 20];
+        using var quic = new QuicServerConfig();
+        using var server = new TestServer(x => x.Respond(200, x.Target == "/big" ? big : "small"u8.ToArray()), workers: 1,
+            edit: quic.Options());
+        using var world = HqWorld();
+        using var client = new QuicUdpClient(world, server.Port);
+        Assert.True(client.Connect());
+        long stream = client.Connection.OpenStream();
+        Assert.Equal(0, client.Connection.Write((ulong)stream, "GET /big\r\n"u8.ToArray()));
+        client.Pump(() => client.Connection.Delivered((ulong)stream).Data.Length >= 64 << 10, what: "the answer's start");
+        Assert.Equal(0, client.Connection.ResetStream((ulong)stream, 5));
+        client.Pump(() => client.Answered((ulong)stream), timeoutMs: 10000, what: "the server's reset");
+        (byte[] body, bool fin, ulong? reset) = client.Answer((ulong)stream);
+        Assert.Equal(HqCancelled, reset);
+        Assert.False(fin);
+        Assert.True(body.Length < big.Length);
+        Assert.Equal("small", Encoding.ASCII.GetString(client.Get("/next").Body));
+    }
+
+    /// <summary>Deferred exchanges whose connection ended meanwhile (the client closed): the connection stays as a zombie
+    /// until the last answer comes - the first answer of two leaves it held for the second -, each answer dropped, the last
+    /// freeing it; the server serves new connections as before.</summary>
+    /// <returns>A task.</returns>
+    [Fact]
+    [Trait("Heap", "checked")]                                  // again under glibc's checked allocator (run_heap)
+    public async Task FreesAZombieConnectionWhenItsAnswerComes()
+    {
+        Platform.RequireLinuxX64();
+        using var quic = new QuicServerConfig();
+        var held = new ConcurrentQueue<Exchange>();
+        using var server = new TestServer(x =>
+        {
+            if (x.Target.StartsWith("/held", StringComparison.Ordinal))
+            {
+                x.Defer();
+                held.Enqueue(x);
+                return;
+            }
+
+            x.Respond(200, "new");
+        }, workers: 1, edit: quic.Options());
+        using var world = HqWorld();
+        using (var client = new QuicUdpClient(world, server.Port))
+        {
+            Assert.True(client.Connect());
+            client.Request("/held1");
+            client.Request("/held2");
+            client.Pump(() => held.Count == 2, what: "both deferrals");
+            client.Close();
+        }
+
+        Pause.AtLeast(300);                                         // the server's draining ends its connection
+        Exchange[] owed = [.. held];
+        Assert.Equal(0, await Task.Run(() => owed[0].Respond(200, "for nobody"), TestContext.Current.CancellationToken));
+        Pause.AtLeast(50);                                          // taken: the zombie still owed the second
+        Assert.Equal(0, await Task.Run(() => owed[1].Respond(200, "for nobody"), TestContext.Current.CancellationToken));
+        using var next = new QuicUdpClient(world, server.Port);
+        Assert.True(next.Connect());
+        Assert.Equal("new", Encoding.ASCII.GetString(next.Get("/").Body));
+    }
+
+    /// <summary>httpasm_exchange_tls of a QUIC exchange is the QUIC connection's TLS state: ALPN reads "hq-interop".</summary>
+    [Fact]
+    public unsafe void GivesTheExchangeTheConnectionsTls()
+    {
+        Platform.RequireLinuxX64();
+        using var quic = new QuicServerConfig();
+        string? alpn = null;
+        using var server = new TestServer(x =>
+        {
+            nint tls = Native.ExchangeTls(x.Pointer);
+            if (tls != 0)
+            {
+                byte* name = null;
+                nuint n = Native.Tls13Alpn((TlsConnection*)tls, &name);
+                alpn = Encoding.ASCII.GetString(name, (int)n);
+            }
+
+            x.Respond(200, "ok");
+        }, workers: 1, edit: quic.Options());
+        using var world = HqWorld();
+        using var client = new QuicUdpClient(world, server.Port);
+        Assert.True(client.Connect());
+        Assert.Equal("ok", Encoding.ASCII.GetString(client.Get("/").Body));
+        Assert.Equal("hq-interop", alpn);
+    }
+
+    /// <summary>Ring delivery serves QUIC as it serves TCP: each request deferred by the worker and published into its
+    /// ring, taken and answered by the taker thread.</summary>
+    [Fact]
+    public void DeliversQuicRequestsThroughTheRing()
+    {
+        Platform.RequireLinuxX64();
+        using var quic = new QuicServerConfig();
+        using var server = DeliveryServer.Ringed(16, edit: quic.Options());
+        Thread taker = server.StartTaker(x => x.Respond(200, $"ring {x.Version} {x.Target}"));
+        using var world = HqWorld();
+        using (var client = new QuicUdpClient(world, server.Port))
+        {
+            Assert.True(client.Connect());
+            ulong[] streams = [.. Enumerable.Range(0, 10).Select(i => client.Request($"/r{i}"))];
+            client.Pump(() => streams.All(client.Answered), what: "10 answers");
+            for (int i = 0; i < streams.Length; i++)
+            {
+                Assert.Equal($"ring 9 /r{i}", Encoding.ASCII.GetString(client.Answer(streams[i]).Body));
+            }
+
+            client.Close();
+        }
+
+        server.Stop();
+        Assert.True(taker.Join(5000));
+    }
+
+    /// <summary>A request that finds its worker's ring full is refused at once as the ring refuses: over hq-interop its
+    /// stream is reset with the refusal's status; the requests the ring took are answered once the taker runs.</summary>
+    [Fact]
+    public void RefusesQuicRequestsPastAFullRing()
+    {
+        Platform.RequireLinuxX64();
+        using var quic = new QuicServerConfig();
+        using var server = DeliveryServer.Ringed(16, refusalStatus: 429, edit: quic.Options());
+        using var world = HqWorld();
+        using var client = new QuicUdpClient(world, server.Port);
+        Assert.True(client.Connect());
+        ulong[] streams = [.. Enumerable.Range(0, 20).Select(i => client.Request($"/f{i}"))];
+        client.Pump(() => streams.Count(client.Answered) >= 4, what: "the refusals");
+        Assert.Equal(4, streams.Count(s => client.Answer(s).Reset == 429));
+        Thread taker = server.StartTaker(x => x.Respond(200, "taken"));
+        client.Pump(() => streams.All(client.Answered), what: "the rest");
+        Assert.Equal(16, streams.Count(s => Encoding.ASCII.GetString(client.Answer(s).Body) == "taken"));
+        client.Close();
+        server.Stop();
+        Assert.True(taker.Join(5000));
+    }
+
+    /// <summary>Many clients at once on a server of four workers: each connection's IDs name the worker that owns it, the
+    /// steering program sends each client's datagrams there, and every request is answered - on more than one worker.</summary>
+    [Fact]
+    public void ServesManyConnectionsAcrossWorkers()
+    {
+        Platform.RequireLinuxX64();
+        using var quic = new QuicServerConfig();
+        var threads = new ConcurrentDictionary<int, byte>();
+        using var server = new TestServer(x =>
+        {
+            threads[Environment.CurrentManagedThreadId] = 0;
+            x.Respond(200, x.Target);
+        }, workers: 4, edit: quic.Options());
+        using var world = HqWorld();
+        var clients = Enumerable.Range(0, 24).Select(_ => new QuicUdpClient(world, server.Port)).ToList();
+        try
+        {
+            for (int i = 0; i < clients.Count; i++)
+            {
+                Assert.True(clients[i].Connect());
+                Assert.Equal($"/c{i}", Encoding.ASCII.GetString(clients[i].Get($"/c{i}").Body));
+            }
+
+            Assert.True(threads.Count > 1, $"every connection on one worker ({threads.Count})");
+        }
+        finally
+        {
+            clients.ForEach(c => c.Dispose());
+        }
+    }
+
+    /// <summary>
+    /// A datagram that reaches a worker other than its connection's owner is handed over. Two connections on one client
+    /// socket (one 4-tuple), owned by different workers (each's first request tells its worker's thread): a request of the
+    /// second rides in a UDP_SEGMENT train behind a datagram of the first, so the SO_REUSEPORT group gives the whole train
+    /// to the first's worker - which finds no connection for the second's ID, sees it names another worker, and hands it
+    /// over. The second's answer then comes from its own worker without the client ever sending the request again (its
+    /// timers stopped: nothing is retransmitted), which only the hand-over can explain. The train also exercises the
+    /// receive side's GRO split (one message, its segment size in a cmsg). Then a flood of 1,071 datagrams for the second
+    /// while its worker is busy in a handler: QD_STRAYS (1,024) wait for it, the rest dropped (qd_hand_over's bound), and
+    /// once free it takes them (noise: none opens) and serves on.
+    /// </summary>
+    [Fact]
+    public void HandsADatagramForAnotherWorkersConnectionOver()
+    {
+        Platform.RequireLinuxX64();
+        using var quic = new QuicServerConfig();
+        var threads = new ConcurrentDictionary<string, int>();
+        using var entered = new ManualResetEventSlim();
+        using var server = new TestServer(x =>
+        {
+            threads[x.Target[..Math.Min(x.Target.Length, 16)]] = Environment.CurrentManagedThreadId;
+            if (x.Target == "/block")
+            {
+                entered.Set();
+                Thread.Sleep(300);                                  // the worker busy: it takes no hand-over meanwhile
+            }
+
+            x.Respond(200, x.Target[..Math.Min(x.Target.Length, 16)]);
+        }, workers: 2, edit: quic.Options());
+        using var world = HqWorld();
+        using var mux = new QuicUdpMux(server.Port);
+        // Connections until two have different owners (each lands on worker 0 or 1 by its ID: 2^-n odds of all on one).
+        QuicUdpClient? first = null, second = null;
+        for (int i = 0; i < 32 && second is null; i++)
+        {
+            QuicUdpClient c = mux.Add(world);
+            mux.Pump(() => c.Connected, what: $"connection {i}'s handshake");
+            ulong s = c.Request($"/who{i}");
+            mux.Pump(() => c.Answered(s), what: $"connection {i}'s first answer");
+            int owner = threads[$"/who{i}"];
+            if (first is null)
+            {
+                first = c;
+                continue;
+            }
+
+            if (owner != threads["/who0"])
+            {
+                second = c;
+            }
+        }
+
+        Assert.NotNull(second);
+        int secondIndex = mux.Clients.IndexOf(second!);
+        // The first's datagram: a long request line, so it is the larger and leads the train; the second's after it.
+        ulong big = first!.Request("/" + new string('a', 1000));
+        ulong small = second!.Request("/handed-over");
+        List<byte[]> a = first.Due();
+        List<byte[]> b = second.Due();
+        Assert.NotEmpty(a);
+        Assert.NotEmpty(b);
+        foreach (byte[] d in a[..^1].Concat(b[..^1]))
+        {
+            mux.Socket.SendTo(d, mux.Server);                        // anything else due: sent alone
+        }
+
+        Assert.True(b[^1].Length <= a[^1].Length, $"{b[^1].Length} > {a[^1].Length}");
+        Assert.True(GsoTrain.Send(mux.Socket, mux.Server, [a[^1], b[^1]]) > 0);
+        mux.Pump(() => first.Answered(big) && second.Answered(small), what: "both answers through the train", timers: false);
+        Assert.Equal("/handed-over", Encoding.ASCII.GetString(second.Answer(small).Body));
+        Assert.Equal(threads[$"/who{secondIndex}"], threads["/handed-over"]);   // on the second's own worker
+
+        // A flood for the second's connection behind trains the first's ID leads, while the second's worker is busy (its
+        // handler asleep): the first's worker hands datagrams over until QD_STRAYS (1,024) wait there and drops the rest;
+        // the second's worker takes them once free - noise under its ID, none opens - and serves on.
+        byte[] firstId = a[^1][1..9], secondId = b[^1][1..9];      // short headers: the server's IDs after the first octet
+        ulong blocked = second.Request("/block");
+        mux.Pump(() => entered.IsSet, what: "the second's worker in its handler");
+        for (int t = 0; t < 17; t++)
+        {
+            List<byte[]> train = [[0x41, .. firstId, .. RandomBytes(91)]];
+            for (int i = 0; i < 63; i++)
+            {
+                train.Add([0x41, .. secondId, .. RandomBytes(91)]);
+            }
+
+            Assert.True(GsoTrain.Send(mux.Socket, mux.Server, train) > 0);
+        }
+
+        mux.Pump(() => second.Answered(blocked), timeoutMs: 10000, what: "the busy worker's answer");
+        ulong after = second.Request("/after-the-flood");
+        mux.Pump(() => second.Answered(after), what: "an answer after the flood");
+        Assert.Equal("/after-the-flood", Encoding.ASCII.GetString(second.Answer(after).Body));
+    }
+
+    /// <summary>IPv6 beside IPv4: a server listening on both families serves a QUIC client over ::1 and one over 127.0.0.1
+    /// (each family its own UDP socket per worker, its own SO_REUSEPORT group, steered alike).</summary>
+    [Fact]
+    public unsafe void ServesQuicOverBothFamilies()
+    {
+        Platform.RequireLinuxX64();
+        using var quic = new QuicServerConfig();
+        TestServer.OptionsEdit quicEdit = quic.Options();
+        using var server = new TestServer(x => x.Respond(200, x.Target), workers: 2, edit: (ref ServerOptions o) =>
+        {
+            quicEdit(ref o);
+            o.Flags |= ServerIo.Ipv4 | ServerIo.Ipv6;
+            o.Address6[15] = 1;                                      // ::1
+        });
+        using var world = HqWorld();
+        using var six = new QuicUdpClient(world, server.Port, ipv6: true);
+        Assert.True(six.Connect());
+        Assert.Equal("/over6", Encoding.ASCII.GetString(six.Get("/over6").Body));
+        using var four = new QuicUdpClient(world, server.Port);
+        Assert.True(four.Connect());
+        Assert.Equal("/over4", Encoding.ASCII.GetString(four.Get("/over4").Body));
+    }
+
+    /// <summary>HTTPASM_SERVER_QUIC_RETRY: every new connection is sent a Retry first (a long header of type 3 as the
+    /// server's first datagram), then connects with its token and is served. An Initial whose Destination ID is under 8
+    /// octets - no client's first (RFC 9000 7.2) - gets no Retry (httpasm_quic_send_retry refuses it) and nothing else.</summary>
+    [Fact]
+    public void AsksEveryClientForARetryWhenTold()
+    {
+        Platform.RequireLinuxX64();
+        using var quic = new QuicServerConfig();
+        using var server = new TestServer(x => x.Respond(200, "after retry"), workers: 1, flags: ServerIo.QuicRetry,
+            edit: quic.Options());
+        using var world = HqWorld();
+        using var client = new QuicUdpClient(world, server.Port);
+        Assert.True(client.Connect());
+        Assert.True(IsRetry(client.Received[0]), $"the first datagram is {client.Received[0][0]:x2}");
+        Assert.Equal("after retry", Encoding.ASCII.GetString(client.Get("/").Body));
+        using var raw = new RawUdp(server.Port);
+        raw.Send(LongHeader(0xC0, QuicApi.V1, [1, 2, 3, 4, 5], 1200));    // an Initial, its ID 5 octets
+        Assert.Empty(raw.Receive(300));
+    }
+
+    /// <summary>A long header packet of a type and version with this Destination Connection ID, no Source ID, an empty token
+    /// (an Initial's), its Length field naming the rest of the datagram, padded to a size: octets the server's header
+    /// reading takes (httpasm_quic_header reads no further) though no key opens them.</summary>
+    /// <param name="first">The first octet: 0xC0 an Initial, 0xE0 a Handshake (the long form, the fixed bit, the type).</param>
+    /// <param name="version">The version.</param>
+    /// <param name="dcid">The Destination Connection ID (0-20 octets for versions 1 and 2).</param>
+    /// <param name="size">The datagram's octets (at least the header's and 2 more).</param>
+    /// <returns>The datagram.</returns>
+    private static byte[] LongHeader(byte first, uint version, byte[] dcid, int size)
+    {
+        byte[] d = new byte[size];
+        int at = 0;
+        d[at++] = first;
+        d[at++] = (byte)(version >> 24);
+        d[at++] = (byte)(version >> 16);
+        d[at++] = (byte)(version >> 8);
+        d[at++] = (byte)version;
+        d[at++] = (byte)dcid.Length;
+        dcid.CopyTo(d, at);
+        at += dcid.Length;
+        d[at++] = 0;                                                // no Source ID
+        if ((first & 0x30) == 0)
+        {
+            d[at++] = 0;                                            // an Initial's token: none
+        }
+
+        int rest = size - at - 2;                                   // the Length field's 2 octets, then the rest
+        d[at++] = (byte)(0x40 | (rest >> 8));
+        d[at++] = (byte)rest;
+        RandomBytes(size - at).CopyTo(d, at);                       // the packet number and payload: noise
+        return d;
+    }
+
+    /// <summary>options.quic_retry_above: with one handshake in progress on the worker and a limit of 1, the next client's
+    /// first Initial gets a Retry (the first got none), and both connect; their handshakes over, the count is back at 0,
+    /// and a third client gets no Retry.</summary>
+    [Fact]
+    public void AsksForARetryPastTheHandshakesAllowed()
+    {
+        Platform.RequireLinuxX64();
+        using var quic = new QuicServerConfig();
+        using var server = new TestServer(x => x.Respond(200, "ok"), workers: 1, edit: quic.Options(retryAbove: 1));
+        using var world = HqWorld();
+        using var pending = new QuicUdpClient(world, server.Port);
+        // Its first Initial alone, and the server's answer left unread: the server's handshake stays in progress (the
+        // client's Finished never goes), so the worker holds one handshake when the next client comes.
+        pending.Flush();
+        Assert.True(pending.Socket.Poll(2_000_000, SelectMode.SelectRead), "the server answered no Initial");
+        using var next = new QuicUdpClient(world, server.Port);
+        Assert.True(next.Connect());
+        Assert.True(IsRetry(next.Received[0]));
+        Assert.True(pending.Connect());
+        Assert.False(IsRetry(pending.Received[0]));
+        Assert.Equal("ok", Encoding.ASCII.GetString(next.Get("/").Body));
+        Assert.Equal("ok", Encoding.ASCII.GetString(pending.Get("/").Body));
+        // both handshakes over, the worker holds none in progress: the third client gets no Retry
+        using var third = new QuicUdpClient(world, server.Port);
+        Assert.True(third.Connect());
+        Assert.False(IsRetry(third.Received[0]));
+    }
+
+    /// <summary>Whether a datagram is a version 1 Retry: a long header (0x80), the fixed bit, type 3.</summary>
+    /// <param name="datagram">The datagram.</param>
+    /// <returns>True for a Retry.</returns>
+    private static bool IsRetry(byte[] datagram) => (datagram[0] & 0xF0) == 0xF0;
+
+    /// <summary>options.quic_connections caps a worker's connections: past it a client's first datagram is dropped (the
+    /// client hears nothing and tries again), and it connects once a connection has gone.</summary>
+    [Fact]
+    public void DropsFirstDatagramsPastTheConnectionCap()
+    {
+        Platform.RequireLinuxX64();
+        using var quic = new QuicServerConfig();
+        using var server = new TestServer(x => x.Respond(200, "ok"), workers: 1, edit: quic.Options(connections: 1));
+        using var world = HqWorld();
+        using var held = new QuicUdpClient(world, server.Port);
+        Assert.True(held.Connect());
+        using var refused = new QuicUdpClient(world, server.Port);
+        Assert.Throws<TimeoutException>(() => refused.Pump(() => refused.Received.Count > 0, timeoutMs: 700));
+        held.Close();
+        Assert.True(refused.Connect(timeoutMs: 10000));
+        Assert.Equal("ok", Encoding.ASCII.GetString(refused.Get("/").Body));
+    }
+
+    /// <summary>A long header of a version the server does not accept, in a datagram of 1,200 octets, gets a Version
+    /// Negotiation: version 0, the IDs swapped, the server's versions listed; a shorter one gets nothing (RFC 9000 6.1).</summary>
+    [Fact]
+    public void NegotiatesAnUnknownVersion()
+    {
+        Platform.RequireLinuxX64();
+        using var quic = new QuicServerConfig();
+        using var server = new TestServer(x => x.Respond(200, "ok"), workers: 1, edit: quic.Options());
+        using var raw = new RawUdp(server.Port);
+        byte[] dcid = [1, 2, 3, 4, 5, 6, 7, 8];
+        byte[] scid = [9, 10, 11, 12];
+        raw.Send(UnknownVersion(dcid, scid, 1199));
+        Assert.Empty(raw.Receive(300));
+        raw.Send(UnknownVersion(dcid, scid, 1200));
+        List<byte[]> answers = raw.Receive();
+        byte[] vn = Assert.Single(answers);
+        Assert.NotEqual(0, vn[0] & 0x80);
+        Assert.Equal(0u, (uint)(vn[1] << 24 | vn[2] << 16 | vn[3] << 8 | vn[4]));
+        Assert.Equal(scid.Length, vn[5]);
+        Assert.Equal(scid, vn[6..(6 + scid.Length)]);
+        int at = 6 + scid.Length;
+        Assert.Equal(dcid.Length, vn[at]);
+        Assert.Equal(dcid, vn[(at + 1)..(at + 1 + dcid.Length)]);
+        var versions = new List<uint>();
+        for (int i = at + 1 + dcid.Length; i + 4 <= vn.Length; i += 4)
+        {
+            versions.Add((uint)(vn[i] << 24 | vn[i + 1] << 16 | vn[i + 2] << 8 | vn[i + 3]));
+        }
+
+        Assert.Contains(QuicApi.V1, versions);
+    }
+
+    /// <summary>A long header of version 0x1a2a3a4a (reserved for negotiation) with these IDs, padded to a size.</summary>
+    /// <param name="dcid">The Destination Connection ID.</param>
+    /// <param name="scid">The Source Connection ID.</param>
+    /// <param name="size">The datagram's octets.</param>
+    /// <returns>The datagram.</returns>
+    private static byte[] UnknownVersion(byte[] dcid, byte[] scid, int size)
+    {
+        byte[] d = new byte[size];
+        d[0] = 0xC0;
+        d[1] = 0x1A;
+        d[2] = 0x2A;
+        d[3] = 0x3A;
+        d[4] = 0x4A;
+        d[5] = (byte)dcid.Length;
+        dcid.CopyTo(d, 6);
+        d[6 + dcid.Length] = (byte)scid.Length;
+        scid.CopyTo(d, 7 + dcid.Length);
+        return d;
+    }
+
+    /// <summary>A short header for no connection gets a stateless reset (RFC 9000 10.3): smaller than what it answers,
+    /// looking like a short header, ending with the token the reset key gives the ID it named (httpasm_quic_reset_token) -
+    /// and none for a datagram too small to answer with a smaller one.</summary>
+    [Fact]
+    public unsafe void ResetsAShortHeaderForNoConnection()
+    {
+        Platform.RequireLinuxX64();
+        using var quic = new QuicServerConfig();
+        using var server = new TestServer(x => x.Respond(200, "ok"), workers: 1, edit: quic.Options());
+        using var raw = new RawUdp(server.Port);
+        byte[] dcid = [0xD1, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8];
+        byte[] tiny = [0x40, .. dcid, .. new byte[12]];             // 21 octets: no reset can be smaller and still pass
+        raw.Send(tiny);
+        Assert.Empty(raw.Receive(300));
+        byte[] datagram = [0x41, .. dcid, .. RandomBytes(100)];
+        raw.Send(datagram);
+        byte[] reset = Assert.Single(raw.Receive());
+        Assert.InRange(reset.Length, 21, datagram.Length - 1);
+        Assert.Equal(0x40, reset[0] & 0xC0);
+        byte[] token = new byte[16];
+        fixed (byte* key = quic.ResetKeyOctets)
+        fixed (byte* id = dcid)
+        fixed (byte* t = token)
+        {
+            Native.QuicResetToken(key, 32, id, 8, t);
+        }
+
+        Assert.Equal(token, reset[^16..]);
+    }
+
+    /// <summary>Stateless replies come from a bucket (QD_REPLY_BURST, refilled at QD_REPLY_RATE a second): a flood of
+    /// datagrams that each would get a Version Negotiation gets no more than the bucket and its refill allow, so a
+    /// spoofed flood makes the server no amplifier.</summary>
+    [Fact]
+    public void LimitsStatelessRepliesToTheBucket()
+    {
+        Platform.RequireLinuxX64();
+        using var quic = new QuicServerConfig();
+        using var server = new TestServer(x => x.Respond(200, "ok"), workers: 1, edit: quic.Options());
+        using var raw = new RawUdp(server.Port);
+        var clock = Stopwatch.StartNew();
+        for (int i = 0; i < 150; i++)
+        {
+            raw.Send(UnknownVersion([(byte)i, 2, 3, 4, 5, 6, 7, 8], [9], 1200));
+        }
+
+        long sending = clock.ElapsedMilliseconds;
+        int replies = raw.Receive(500).Count;
+        Assert.InRange(replies, 1, 64 + (int)sending + 50);
+        Assert.True(replies < 150, $"{replies} replies to 150 datagrams in {sending} ms");
+
+        // Refilled since (the half second above: about 500 tokens earned, the bucket full again at 64): a flood of short
+        // headers for no connection drains it as the resets go; 20 ms later 40 more datagrams find the bucket holding what
+        // those 20 ms earned - fewer than its burst, so it is not full - and get replies from that: the flood and the late
+        // datagrams together get no more than a bucket, its refill and the time they took allow.
+        clock.Restart();
+        byte[] dcid = [0xE1, 0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8];
+        for (int i = 0; i < 150; i++)
+        {
+            raw.Send([0x41, .. dcid, .. RandomBytes(60)]);
+        }
+
+        Pause.AtLeast(20);
+        for (int i = 0; i < 40; i++)
+        {
+            raw.Send(UnknownVersion([(byte)i, 9, 8, 7, 6, 5, 4, 3], [9], 1200));
+        }
+
+        sending = clock.ElapsedMilliseconds;
+        List<byte[]> later = raw.Receive(500);
+        Assert.InRange(later.Count, 2, 64 + (int)sending + 50);
+        Assert.True(later.Count < 190, $"{later.Count} replies to 190 datagrams in {sending} ms");
+        Assert.Contains(later, d => (d[0] & 0x80) == 0);           // stateless resets (short headers) among them
+        Assert.Contains(later, d => (d[0] & 0x80) != 0);           // and Version Negotiations from the refill
+    }
+
+    /// <summary>A stop closes an idle QUIC connection at once: the client hears CONNECTION_CLOSE with NO_ERROR, and the stop
+    /// returns without waiting out the grace - nor the connection's closing period, which a stopping server never waits
+    /// out (the client's max_ack_delay of 8 s makes that period about half a minute: 3 PTOs).</summary>
+    /// <remarks>The connection is idle only once its answer is acknowledged (a stop lets an answer still unacknowledged
+    /// finish), and the same max_ack_delay lets the client hold the acknowledgment of a lone ack-eliciting packet that
+    /// long: so the client sends a PING first, whose packet carries the acknowledgment at once.</remarks>
+    /// <returns>A task.</returns>
+    [Fact]
+    public async Task ClosesAnIdleConnectionWhenStopping()
+    {
+        Platform.RequireLinuxX64();
+        var ct = TestContext.Current.CancellationToken;
+        using var quic = new QuicServerConfig();
+        using var server = new TestServer(x => x.Respond(200, "ok"), workers: 1, edit: quic.Options());
+        using var world = HqWorld();
+        using var client = new QuicUdpClient(world, server.Port, configure: LongAckDelaySetter);
+        Assert.True(client.Connect());
+        Assert.Equal("ok", Encoding.ASCII.GetString(client.Get("/").Body));
+        Assert.Equal(0, client.Connection.Ping());
+        client.Flush();
+        client.Run(100);                                            // the acknowledgment taken: nothing left in flight
+        var clock = Stopwatch.StartNew();
+        Task stop = Task.Run(server.Stop, ct);
+        client.Pump(() => client.Closed is not null, what: "the server's close");
+        await stop.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        Assert.True(clock.ElapsedMilliseconds < 3000, $"the stop took {clock.ElapsedMilliseconds} ms");
+        QuicSeen closed = client.Closed!;
+        Assert.Equal(0UL, closed.A);
+        Assert.NotEqual(0U, closed.Flags & QuicApi.EfPeer);
+    }
+
+    /// <summary>A stop lets an exchange in progress finish: the deferred answer that comes during the grace is written, then
+    /// the connection is closed (NO_ERROR) and the stop returns. A client that comes during the grace hears nothing: a
+    /// stopping worker starts no connection.</summary>
+    /// <returns>A task.</returns>
+    [Fact]
+    public async Task LetsAnExchangeInProgressFinishWhenStopping()
+    {
+        Platform.RequireLinuxX64();
+        var ct = TestContext.Current.CancellationToken;
+        using var quic = new QuicServerConfig();
+        var deferred = new TaskCompletionSource<Exchange>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var server = new TestServer(x =>
+        {
+            x.Defer();
+            deferred.SetResult(x);
+        }, workers: 1, edit: quic.Options());
+        using var world = HqWorld();
+        using var client = new QuicUdpClient(world, server.Port);
+        Assert.True(client.Connect());
+        ulong stream = client.Request("/in-progress");
+        client.Pump(() => deferred.Task.IsCompleted, what: "the deferral");
+        Task stop = Task.Run(server.Stop, ct);
+        client.Run(300);
+        Assert.Null(client.Closed);                                 // kept open for its exchange
+        Assert.False(stop.IsCompleted);
+        using (var late = new QuicUdpClient(world, server.Port))
+        {
+            // a stopping worker starts no connection: the newcomer's Initial is dropped, its socket still read
+            Assert.Throws<TimeoutException>(() => late.Pump(() => late.Received.Count > 0, timeoutMs: 400));
+        }
+
+        Exchange held = await deferred.Task;
+        var clock = Stopwatch.StartNew();
+        Assert.Equal(0, held.Respond(200, "finished during the stop"));
+        client.Pump(() => client.Answered(stream) && client.Closed is not null, what: "the answer, then the close");
+        Assert.Equal("finished during the stop", Encoding.ASCII.GetString(client.Answer(stream).Body));
+        Assert.Equal(0UL, client.Closed!.A);
+        await stop.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        // closed as soon as its exchange ended (the stop's turn-by-turn settle), not at the grace's end 5 s after the stop
+        Assert.True(clock.ElapsedMilliseconds < 2500, $"closed {clock.ElapsedMilliseconds} ms after the answer");
+    }
+
+    /// <summary>
+    /// A stop waits HA_STOP_GRACE_MS (5 s) for an exchange in progress; one never answered is then given up: the client
+    /// hears the close (NO_ERROR) and the stop returns. Answered after the stop, the answer waits in the worker's queue for
+    /// a worker that is gone; the next start's worker takes it (dropped: its connection a zombie since the stop, freed
+    /// now) and QUIC serves on, its steering drawn anew.
+    /// </summary>
+    /// <returns>A task.</returns>
+    [Fact]
+    [Trait("Heap", "checked")]                                  // again under glibc's checked allocator (run_heap)
+    public async Task GivesUpAnUnansweredExchangeAtTheGracesEnd()
+    {
+        Platform.RequireLinuxX64();
+        var ct = TestContext.Current.CancellationToken;
+        using var quic = new QuicServerConfig();
+        var deferred = new TaskCompletionSource<Exchange>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var server = new TestServer(x =>
+        {
+            if (x.Target == "/held")
+            {
+                x.Defer();
+                deferred.SetResult(x);
+                return;
+            }
+
+            x.Respond(200, "served");
+        }, workers: 2, edit: quic.Options());
+        using var world = HqWorld();
+        using (var client = new QuicUdpClient(world, server.Port))
+        {
+            Assert.True(client.Connect());
+            client.Request("/held");
+            client.Pump(() => deferred.Task.IsCompleted, what: "the deferral");
+            var clock = Stopwatch.StartNew();
+            Task stop = Task.Run(server.Stop, ct);
+            client.Pump(() => client.Closed is not null, timeoutMs: 15000, what: "the close at the grace's end");
+            await stop.WaitAsync(TimeSpan.FromSeconds(15), ct);
+            Assert.InRange(clock.ElapsedMilliseconds, 4500, 12000);
+            Assert.Equal(0UL, client.Closed!.A);
+        }
+
+        Exchange held = await deferred.Task;
+        Assert.Equal(0, held.Respond(200, "late"));                 // queued: no worker runs
+        Assert.Equal(0, server.Start());
+        using var next = new QuicUdpClient(world, server.Port);
+        Assert.True(next.Connect());
+        Assert.Equal("served", Encoding.ASCII.GetString(next.Get("/").Body));
+    }
+
+    /// <summary>Answers that outlive the stop and are never taken by another start are freed with their zombie connection
+    /// when the server is destroyed (drain_queues: hq.asm's drop) - two of one connection: the first leaves the zombie for
+    /// the second, which frees it.</summary>
+    /// <returns>A task.</returns>
+    [Fact]
+    [Trait("Heap", "checked")]                                  // again under glibc's checked allocator (run_heap)
+    public async Task FreesAnAnswerLeftAfterTheStopAtDestroy()
+    {
+        Platform.RequireLinuxX64();
+        var ct = TestContext.Current.CancellationToken;
+        using var quic = new QuicServerConfig();
+        var held = new ConcurrentQueue<Exchange>();
+        var server = new TestServer(x =>
+        {
+            x.Defer();
+            held.Enqueue(x);
+        }, workers: 1, edit: quic.Options());
+        try
+        {
+            using var world = HqWorld();
+            using var client = new QuicUdpClient(world, server.Port);
+            Assert.True(client.Connect());
+            client.Request("/held1");
+            client.Request("/held2");
+            client.Pump(() => held.Count == 2, what: "both deferrals");
+            client.Close();
+            await Task.Run(server.Stop, ct).WaitAsync(TimeSpan.FromSeconds(15), ct);
+            foreach (Exchange x in held)
+            {
+                Assert.Equal(0, x.Respond(200, "to the queue"));     // both queued: no worker runs
+            }
+        }
+        finally
+        {
+            server.Dispose();                                       // drain_queues frees both answers, then the zombie
+        }
+    }
+
+    /// <summary>Stopped and started again, the server serves QUIC on the same port (a start with steering drawn anew, every
+    /// worker's ID table emptied and keyed again).</summary>
+    [Fact]
+    public void ServesQuicAgainAfterARestart()
+    {
+        Platform.RequireLinuxX64();
+        using var quic = new QuicServerConfig();
+        using var server = new TestServer(x => x.Respond(200, x.Target), workers: 3, edit: quic.Options());
+        using var world = HqWorld();
+        for (int round = 0; round < 3; round++)
+        {
+            if (round > 0)
+            {
+                server.Stop();
+                Assert.Equal(0, server.Start());
+                Assert.Equal(server.Port, Native.ServerPort(server.Pointer));
+            }
+
+            using var client = new QuicUdpClient(world, server.Port);
+            Assert.True(client.Connect());
+            Assert.Equal($"/round{round}", Encoding.ASCII.GetString(client.Get($"/round{round}").Body));
+        }
+    }
+
+    /// <summary>
+    /// A server created with port 0 whose UDP side of the kernel's port is taken (another program's UDP socket on it,
+    /// which TCP's choice never looks at) closes everything and tries another port: the restart lands on a new one, and
+    /// QUIC serves there. A port the caller named is never changed: such a start fails with -EADDRINUSE.
+    /// </summary>
+    [Fact]
+    public void TriesAnotherPortWhenTheUdpSideIsTaken()
+    {
+        Platform.RequireLinuxX64();
+        using var quic = new QuicServerConfig();
+        using var server = new TestServer(x => x.Respond(200, "moved"), workers: 2, edit: quic.Options());
+        int first = server.Port;
+        server.Stop();
+        using (var squatter = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp))
+        {
+            squatter.Bind(new IPEndPoint(IPAddress.Loopback, first));    // no SO_REUSEPORT: the port's UDP side is taken
+            Assert.Equal(0, server.Start());
+            int now = Native.ServerPort(server.Pointer);
+            Assert.NotEqual(first, now);
+            using var world = HqWorld();
+            using var client = new QuicUdpClient(world, now);
+            Assert.True(client.Connect());
+            Assert.Equal("moved", Encoding.ASCII.GetString(client.Get("/").Body));
+
+            // The same squatter against a port the caller names: the start fails, and nothing is left open.
+            TestServer.OptionsEdit quicEdit = quic.Options();
+            var named = Assert.Throws<InvalidOperationException>(() => new TestServer(x => x.Respond(200, "never"), workers: 1,
+                edit: (ref ServerOptions o) =>
+                {
+                    quicEdit(ref o);
+                    o.Port = (ushort)first;
+                }));
+            Assert.Contains($"httpasm_server_start: {Eaddrinuse}", named.Message);
+        }
+    }
+
+    /// <summary>Create refuses (-EINVAL) a QUIC configuration a server cannot run: a client's, one without a TLS
+    /// configuration, IDs other than the steering's 8 octets, steering already set, a Retry asked for - always or past a
+    /// number of handshakes - without a token key, and one httpasm_quic_config_init refuses (version 3: create's trial
+    /// init of a worker's copy); and takes 8-octet IDs and the default alike - a length of 0 too, as a caller that never
+    /// ran httpasm_quic_config_init hands it (each worker's copy takes 8).</summary>
+    /// <param name="flaw">Which flaw the configuration has ("none": none).</param>
+    [Theory]
+    [InlineData("client")]
+    [InlineData("no-tls")]
+    [InlineData("cid-4")]
+    [InlineData("steered")]
+    [InlineData("retry-no-key")]
+    [InlineData("retry-above-no-key")]
+    [InlineData("version-3")]
+    [InlineData("cid-8")]
+    [InlineData("cid-default")]
+    [InlineData("none")]
+    public unsafe void RefusesAQuicConfigurationAServerCannotRun(string flaw)
+    {
+        Platform.RequireLinuxX64();
+        using var quic = new QuicServerConfig(tokenKey: !flaw.StartsWith("retry", StringComparison.Ordinal), configure: c =>
+        {
+            switch (flaw)
+            {
+                case "cid-4":
+                    c->CidLength = 4;
+                    break;
+                case "cid-8":
+                    c->CidLength = 8;
+                    break;
+            }
+        });
+        // flaws the configuration's own init would take, made after it: create judges what it is handed
+        using var world = HqWorld();
+        using var clientSide = new QuicSide(world, server: false);
+        switch (flaw)
+        {
+            case "client":
+                // a client's whole configuration, initialized as one - with the server's TLS configuration beside it,
+                // so that its role alone is what refuses it (the client's own init takes it as a client's)
+                TlsServerConfig* serverTls = quic.Config->TlsServer;
+                *quic.Config = *clientSide.Config;
+                quic.Config->TlsServer = serverTls;
+                break;
+            case "no-tls":
+                quic.Config->TlsServer = null;
+                break;
+            case "steered":
+                quic.Config->Steer = 3;
+                break;
+            case "version-3":
+                quic.Config->Versions[0] = 3;                       // a version the library does not speak
+                break;
+            case "cid-default":
+                quic.Config->CidLength = 0;                         // as before any httpasm_quic_config_init
+                break;
+        }
+
+        TestServer.OptionsEdit quicEdit = quic.Options(retryAbove: flaw == "retry-above-no-key" ? 4u : 0u);
+        ushort flags = flaw == "retry-no-key" ? ServerIo.QuicRetry : (ushort)0;
+        if (flaw is "none" or "cid-8" or "cid-default")
+        {
+            using var server = new TestServer(x => x.Respond(200, "ok"), workers: 2, flags: flags, edit: quicEdit);
+            using var client = new QuicUdpClient(world, server.Port);
+            Assert.True(client.Connect());
+            return;
+        }
+
+        var refused = Assert.Throws<InvalidOperationException>(() =>
+            new TestServer(x => x.Respond(200, "never"), workers: 2, flags: flags, edit: quicEdit));
+        Assert.Contains($"httpasm_server_create: {Einval}", refused.Message);
+    }
+
+    /// <summary>QUIC's options without a QUIC configuration - the Retry flag, a connection cap, a Retry threshold - would
+    /// be ignored, so create refuses them (-EINVAL) as it refuses a flag it does not know; with all of them 0 a TCP server
+    /// is made as before.</summary>
+    /// <param name="option">Which option is set ("none": none).</param>
+    [Theory]
+    [InlineData("retry-flag")]
+    [InlineData("connections")]
+    [InlineData("retry-above")]
+    [InlineData("none")]
+    public unsafe void RefusesQuicOptionsWithoutAConfiguration(string option)
+    {
+        Platform.RequireLinuxX64();
+        var options = new ServerOptions
+        {
+            Handler = DeliveryServer.NoHandler,
+            Workers = 1,
+            Address4 = DeliveryServer.Loopback,
+            Flags = option == "retry-flag" ? ServerIo.QuicRetry : (ushort)0,
+            QuicConnections = option == "connections" ? 8u : 0u,
+            QuicRetryAbove = option == "retry-above" ? 2u : 0u,
+        };
+        int error = 0;
+        nint server = Native.ServerCreate(&options, &error);
+        try
+        {
+            Assert.Equal(option == "none", server != 0);
+            Assert.Equal(option == "none" ? 0 : Einval, error);
+        }
+        finally
+        {
+            Native.ServerDestroy(server);                           // never started; NULL does nothing
+        }
+    }
+
+    /// <summary>A handshake whose ALPN chose a protocol the server's TLS configuration offers but the server does not run
+    /// over QUIC ("h3" before M4 step 7, one as long as "hq-interop" that differs from it in an octet, or one that begins
+    /// with all of "hq-interop" and goes on - which only the length compare tells apart: mutation testing's E4 of step
+    /// 6b) is closed with CRYPTO_ERROR(no_application_protocol) - also when the client's first request comes in the
+    /// datagram that finishes its handshake (its STREAM event finds no application either); one offering only
+    /// "hq-interop" is served.</summary>
+    /// <param name="protocol">The protocol the server offers beside "hq-interop", and the client alone.</param>
+    [Theory]
+    [InlineData("h3")]
+    [InlineData("hq-interoq")]
+    [InlineData("hq-interop-2")]
+    public void ClosesAConnectionWhoseProtocolItDoesNotRun(string protocol)
+    {
+        Platform.RequireLinuxX64();
+        using var quic = new QuicServerConfig(protocols: [protocol, "hq-interop"]);
+        using var server = new TestServer(x => x.Respond(200, "hq"), workers: 1, edit: quic.Options());
+        using (var other = new QuicWorld(Protocols.List([protocol])))
+        {
+            using (var client = new QuicUdpClient(other, server.Port))
+            {
+                client.Pump(() => client.Closed is not null, what: "the close");
+                Assert.Equal(NoApplicationProtocol, client.Closed!.A);
+            }
+
+            using (var eager = new QuicUdpClient(other, server.Port))
+            {
+                ulong stream = RequestWithFinished(eager, "/eager");
+                eager.Pump(() => eager.Closed is not null, what: "the close");
+                Assert.Equal(NoApplicationProtocol, eager.Closed!.A);
+                Assert.False(eager.Answered(stream));
+            }
+        }
+
+        using var world = HqWorld();
+        using var hq = new QuicUdpClient(world, server.Port);
+        Assert.True(hq.Connect());
+        Assert.Equal("hq", Encoding.ASCII.GetString(hq.Get("/").Body));
+    }
+
+    /// <summary>A request that leaves in the datagram finishing the client's handshake: the client's first flight sent, the
+    /// server's flight taken without the client sending anything back (its Finished made, not sent), the request written,
+    /// then one flush - the Handshake packet with Finished and the 1-RTT packet with the request coalesced.</summary>
+    /// <param name="client">A client whose handshake has not begun.</param>
+    /// <param name="target">The request target.</param>
+    /// <returns>The request's stream.</returns>
+    /// <exception cref="TimeoutException">The server's flight did not come in two seconds.</exception>
+    private static ulong RequestWithFinished(QuicUdpClient client, string target)
+    {
+        client.Flush();                                             // the Initial
+        byte[] buffer = new byte[65536];
+        long end = Environment.TickCount64 + 2000;
+        // the server's flight: until the client holds 1-RTT keys and the server's parameters (a stream can open)
+        while (client.Connection.State < QuicApi.StateConnected && Environment.TickCount64 < end)
+        {
+            if (client.Socket.Poll(50_000, SelectMode.SelectRead))
+            {
+                while (client.Socket.Available > 0)
+                {
+                    int n = client.Socket.Receive(buffer);
+                    client.Take(buffer[..n]);
+                }
+            }
+        }
+
+        if (client.Connection.State < QuicApi.StateConnected)
+        {
+            throw new TimeoutException($"the server's flight did not come (state {client.Connection.State})");
+        }
+
+        ulong stream = client.Request(target);
+        client.Flush();                                             // Finished and the request, coalesced
+        return stream;
+    }
+
+    /// <summary>A request that comes in the datagram finishing the client's handshake - its Finished and the request
+    /// coalesced, so the server's one call reports CONNECTED, then the request's STREAM - is answered.</summary>
+    [Fact]
+    public void TakesARequestThatComesWithTheClientsFinished()
+    {
+        Platform.RequireLinuxX64();
+        using var quic = new QuicServerConfig();
+        using var server = new TestServer(x => x.Respond(200, x.Target), workers: 1, edit: quic.Options());
+        using var world = HqWorld();
+        using var client = new QuicUdpClient(world, server.Port);
+        ulong stream = RequestWithFinished(client, "/with-finished");
+        client.Pump(() => client.Answered(stream), what: "the answer");
+        Assert.Equal("/with-finished", Encoding.ASCII.GetString(client.Answer(stream).Body));
+    }
+
+    /// <summary>More requests in one datagram than one call reports (QD_EVENTS, 64: 80 requests written before the client
+    /// sends, packed into its first datagram) - the core keeps the rest waiting (httpasm_quic_deadline answers 0) and the
+    /// driver expires it at once for them - are all answered.</summary>
+    [Fact]
+    public void TakesMoreRequestsThanOneCallReports()
+    {
+        Platform.RequireLinuxX64();
+        using var quic = new QuicServerConfig();
+        using var server = new TestServer(x => x.Respond(200, x.Target), workers: 1, edit: quic.Options());
+        using var world = HqWorld();
+        using var client = new QuicUdpClient(world, server.Port);
+        Assert.True(client.Connect());
+        ulong[] streams = [.. Enumerable.Range(0, 80).Select(i => client.Request($"/r{i}"))];
+        client.Pump(() => streams.All(client.Answered), timeoutMs: 10000, what: "80 answers");
+        for (int i = 0; i < streams.Length; i++)
+        {
+            Assert.Equal($"/r{i}", Encoding.ASCII.GetString(client.Answer(streams[i]).Body));
+        }
+    }
+
+    /// <summary>
+    /// Datagrams for no connection get what their kind calls for, on a server of three workers (one connection live, the
+    /// cap at 1: its worker's ID table 16 slots, so lookups meet its IDs): Handshake packets - IDs of 9 octets (no
+    /// worker's: the steering reads 8) and of none - are dropped; a version the server does not accept with a 21-octet ID
+    /// (the invariants allow 255; no table holds one) gets a Version Negotiation echoing it; short headers with random IDs
+    /// get a stateless reset when the ID names one of the three workers, and none when the steering names no worker by it
+    /// (an index past the group) - 60 random IDs land on both kinds, sent in UDP_SEGMENT trains so that most reach a worker
+    /// their IDs do not name, which hands them to the one they do: a datagram handed over is answered there as that
+    /// worker's own, never handed on again.
+    /// </summary>
+    [Fact]
+    public void DropsOrAnswersDatagramsForNoConnection()
+    {
+        Platform.RequireLinuxX64();
+        using var quic = new QuicServerConfig();
+        using var server = new TestServer(x => x.Respond(200, "live"), workers: 3, edit: quic.Options(connections: 1));
+        using var world = HqWorld();
+        using var client = new QuicUdpClient(world, server.Port);
+        Assert.True(client.Connect());
+        Assert.Equal("live", Encoding.ASCII.GetString(client.Get("/").Body));
+        using var raw = new RawUdp(server.Port);
+        for (int i = 0; i < 100; i++)
+        {
+            raw.Send(LongHeader(0xE0, QuicApi.V1, RandomBytes(9), 1200));
+        }
+
+        raw.Send(LongHeader(0xE0, QuicApi.V1, [], 1200));
+        Assert.Empty(raw.Receive(300));
+
+        byte[] longId = RandomBytes(21);
+        raw.Send(UnknownVersion(longId, [7], 1200));
+        byte[] vn = Assert.Single(raw.Receive());
+        Assert.Equal(0u, (uint)(vn[1] << 24 | vn[2] << 16 | vn[3] << 8 | vn[4]));
+        Assert.Equal(1, vn[5]);                                     // its Destination ID: the datagram's Source ID
+        Assert.Equal(21, vn[7]);                                    // its Source ID: the datagram's 21-octet Destination ID
+        Assert.Equal(longId, vn[8..29]);
+
+        // (sent as UDP_SEGMENT trains of 10: each train reaches the worker its first ID names, which hands the others over
+        // to the workers theirs name - and those, finding no connection either, answer them as their own: never handed on)
+        for (int t = 0; t < 6; t++)
+        {
+            List<byte[]> train = [.. Enumerable.Range(0, 10).Select(_ => (byte[])[0x41, .. RandomBytes(8), .. RandomBytes(60)])];
+            Assert.True(GsoTrain.Send(raw.Socket, raw.Server, train) > 0);
+        }
+
+        int resets = raw.Receive().Count;
+        Assert.InRange(resets, 1, 59);
+        Assert.Equal("live", Encoding.ASCII.GetString(client.Get("/still").Body));
+    }
+
+    /// <summary>A client speaking QUIC version 2 (RFC 9369) is served by a server that accepts versions 1 and 2, in version
+    /// 2 - its Initial's version, the second the server lists.</summary>
+    [Fact]
+    public unsafe void ServesAVersion2Client()
+    {
+        Platform.RequireLinuxX64();
+        using var quic = new QuicServerConfig(configure: c =>
+        {
+            c->Versions[0] = QuicApi.V1;
+            c->Versions[1] = QuicApi.V2;
+        });
+        using var server = new TestServer(x => x.Respond(200, "over v2"), workers: 1, edit: quic.Options());
+        using var world = HqWorld();
+        using var client = new QuicUdpClient(world, server.Port, configure: c =>
+        {
+            c->Versions[0] = QuicApi.V2;
+            c->Version = QuicApi.V2;
+        });
+        Assert.True(client.Connect());
+        Assert.Equal(QuicApi.V2, VersionOf(client.Received[0]));
+        Assert.Equal("over v2", Encoding.ASCII.GetString(client.Get("/").Body));
+    }
+
+    /// <summary>A client whose first Initial is version 2, offering version 1 too, reaches a server that accepts version 1
+    /// alone: the server answers with a Version Negotiation listing version 1 (RFC 9000 6.1) - one for each datagram of
+    /// the client's first flight, which its ClientHello may fill two of -, and the client connects in version 1 and is
+    /// served.</summary>
+    [Fact]
+    public unsafe void NegotiatesAVersion2ClientDownToVersion1()
+    {
+        Platform.RequireLinuxX64();
+        using var quic = new QuicServerConfig();
+        using var server = new TestServer(x => x.Respond(200, "over v1"), workers: 1, edit: quic.Options());
+        using var world = HqWorld();
+        using var client = new QuicUdpClient(world, server.Port, configure: c =>
+        {
+            c->Versions[0] = QuicApi.V2;
+            c->Versions[1] = QuicApi.V1;
+            c->Version = QuicApi.V2;
+        });
+        Assert.True(client.Connect());
+        Assert.Equal(0u, VersionOf(client.Received[0]));           // the Version Negotiation first
+        Assert.Equal(QuicApi.V1, VersionOf(client.Received.First(d => VersionOf(d) != 0)));   // (one VN per v2 Initial)
+        Assert.Equal("over v1", Encoding.ASCII.GetString(client.Get("/").Body));
+    }
+
+    /// <summary>A long header's version (octets 1-4, big-endian).</summary>
+    /// <param name="datagram">A datagram whose first packet has a long header.</param>
+    /// <returns>The version.</returns>
+    private static uint VersionOf(byte[] datagram) =>
+        (uint)(datagram[1] << 24 | datagram[2] << 16 | datagram[3] << 8 | datagram[4]);
+
+    /// <summary>A QUIC configuration's random source that fails while <see cref="randomFails"/> is set and draws from the
+    /// library's otherwise. Thread-safe as the library's is: every worker draws through it.</summary>
+    /// <param name="context">The configuration's random_context.</param>
+    /// <param name="octets">Where the draw goes.</param>
+    /// <param name="length">Its octets.</param>
+    /// <returns>0, or -1 (failed).</returns>
+    [System.Runtime.InteropServices.UnmanagedCallersOnly]
+    private static unsafe int ScriptedRandom(void* context, byte* octets, nuint length) =>
+        randomFails ? -1 : libraryRandom(context, octets, length);
+
+    /// <summary>
+    /// A start whose QUIC side cannot begin fails with -EINVAL and leaves nothing running: the random source failing the
+    /// steering's multiplier (two workers draw one), and a configuration edited after create so that a worker's copy is
+    /// refused (version 3). Each is the start's to report (httpasm_server_start's -EINVAL); with both put right the next
+    /// start serves QUIC.
+    /// </summary>
+    [Fact]
+    public unsafe void RefusesAStartWhoseQuicSideCannotBegin()
+    {
+        Platform.RequireLinuxX64();
+        nint library = System.Runtime.InteropServices.NativeLibrary.Load("httpasm", typeof(Native).Assembly, null);
+        libraryRandom = (delegate* unmanaged<void*, byte*, nuint, int>)System.Runtime.InteropServices.NativeLibrary.GetExport(
+            library, "httpasm_tls_random");
+        randomFails = false;
+        using var quic = new QuicServerConfig(configure: c => c->Random = &ScriptedRandom);
+        using var server = new TestServer(x => x.Respond(200, "begun"), workers: 2, edit: quic.Options());
+        server.Stop();
+        try
+        {
+            randomFails = true;
+            Assert.Equal(Einval, server.Start());
+        }
+        finally
+        {
+            randomFails = false;
+        }
+
+        quic.Config->Versions[0] = 3;
+        Assert.Equal(Einval, server.Start());
+        quic.Config->Versions[0] = QuicApi.V1;
+        Assert.Equal(0, server.Start());
+        using var world = HqWorld();
+        using var client = new QuicUdpClient(world, Native.ServerPort(server.Pointer));
+        Assert.True(client.Connect());
+        Assert.Equal("begun", Encoding.ASCII.GetString(client.Get("/").Body));
+    }
+
+    /// <summary>A client whose ALPN names no protocol the server offers is closed with TLS's no_application_protocol
+    /// (CRYPTO_ERROR 0x178, RFC 9001 8.1): the TLS layer lets the handshake complete with no protocol agreed, and the
+    /// driver, finding none to run at CONNECTED, closes it at once; the server serves the next client.</summary>
+    [Fact]
+    public void RefusesAClientWithNoCommonProtocol()
+    {
+        Platform.RequireLinuxX64();
+        using var quic = new QuicServerConfig();
+        using var server = new TestServer(x => x.Respond(200, "hq"), workers: 1, edit: quic.Options());
+        using (var none = new QuicWorld(Protocols.List(["nope"])))
+        using (var client = new QuicUdpClient(none, server.Port))
+        {
+            client.Pump(() => client.Closed is not null, what: "the refusal");
+            Assert.Equal(NoApplicationProtocol, client.Closed!.A);
+        }
+
+        using var world = HqWorld();
+        using var hq = new QuicUdpClient(world, server.Port);
+        Assert.True(hq.Connect());
+        Assert.Equal("hq", Encoding.ASCII.GetString(hq.Get("/").Body));
+    }
+
+    /// <summary>
+    /// A client that moves to a new port twice (connection migration, RFC 9000 9.2) is followed: each move takes a new ID
+    /// of the server's and retires the one the path it left used, and the server - its ID table taking each retired ID out
+    /// (RETIRED_ID: qd_remove, and the connection's own list: qd_forget, the second one found past another) and the
+    /// replacements in (NEW_ID) - answers on the new path each time.
+    /// </summary>
+    [Fact]
+    public unsafe void FollowsAClientThatMovesTwice()
+    {
+        Platform.RequireLinuxX64();
+        using var quic = new QuicServerConfig();
+        using var server = new TestServer(x => x.Respond(200, x.Target), workers: 1, edit: quic.Options());
+        using var world = HqWorld();
+        // IDs to spare both ways: the client issues its own (the harness's clients keep one by default, and a server without
+        // an unused ID of the client's sends nothing on a new path: RFC 9000 9.3-2), and holds four of the server's (its
+        // active_connection_id_limit), so the second move retires an ID that is not the first the server listed
+        using var client = new QuicUdpClient(world, server.Port, configure: c =>
+        {
+            c->Ids = 4;
+            c->Params.ActiveConnectionIdLimit = 4;
+            c->Params.Present |= 1UL << 0x0e;                       // (active_connection_id_limit's present bit)
+        });
+        Assert.True(client.Connect());
+        Assert.Equal("/before", Encoding.ASCII.GetString(client.Get("/before").Body));
+        using var raw = new RawUdp(server.Port);
+        for (int move = 1; move <= 2; move++)
+        {
+            byte[] left = client.LastDatagram![1..9];               // the server's ID the path left used
+            client.Move();
+            Assert.Equal($"/after{move}", Encoding.ASCII.GetString(client.Get($"/after{move}").Body));
+            client.Run(100);                                        // the retirement reaches the server
+            // the retired ID routes nothing now: a short header to it is answered as one for no connection
+            raw.Send([0x41, .. left, .. RandomBytes(60)]);
+            Assert.Single(raw.Receive(300));
+        }
+
+        Assert.Equal("/settled", Encoding.ASCII.GetString(client.Get("/settled").Body));
+    }
+
+    /// <summary>The client's original Destination ID routes to its connection until the handshake completes (its Initials
+    /// may come again with it), and nothing after: a short header to it is then answered as one for no connection - a
+    /// stateless reset.</summary>
+    [Fact]
+    public void ForgetsTheClientsOriginalIdOnceConnected()
+    {
+        Platform.RequireLinuxX64();
+        using var quic = new QuicServerConfig();
+        using var server = new TestServer(x => x.Respond(200, "ok"), workers: 1, edit: quic.Options());
+        using var world = HqWorld();
+        using var client = new QuicUdpClient(world, server.Port);
+        Assert.True(client.Connect());
+        Assert.Equal("ok", Encoding.ASCII.GetString(client.Get("/").Body));
+        byte[] first = client.FirstDatagram!;
+        byte[] original = first[6..(6 + first[5])];
+        using var raw = new RawUdp(server.Port);
+        raw.Send([0x41, .. original, .. RandomBytes(60)]);
+        Assert.Single(raw.Receive(300));
+        Assert.Equal("ok", Encoding.ASCII.GetString(client.Get("/still").Body));
+    }
+
+    /// <summary>
+    /// A stop closes at once a connection whose answers are all sent and acknowledged even though the client never ended
+    /// its side of a request stream (a request line answered before its stream's FIN: hq.asm answers at the line's end) -
+    /// that stream holds no exchange in progress. Its client resetting the other such stream after the answer finds the
+    /// server's side ended already: nothing more is sent on it.
+    /// </summary>
+    /// <returns>A task.</returns>
+    [Fact]
+    public async Task ClosesAConnectionWhoseAnswersAreDoneWhenStopping()
+    {
+        Platform.RequireLinuxX64();
+        var ct = TestContext.Current.CancellationToken;
+        using var quic = new QuicServerConfig();
+        using var server = new TestServer(x => x.Respond(200, x.Target), workers: 1, edit: quic.Options());
+        using var world = HqWorld();
+        using var client = new QuicUdpClient(world, server.Port);
+        Assert.True(client.Connect());
+        long open = client.Connection.OpenStream();
+        Assert.Equal(0, client.Connection.Write((ulong)open, "GET /left-open\r\n"u8.ToArray()));      // no FIN
+        long reset = client.Connection.OpenStream();
+        Assert.Equal(0, client.Connection.Write((ulong)reset, "GET /then-reset\r\n"u8.ToArray()));    // no FIN
+        client.Pump(() => client.Answered((ulong)open) && client.Answered((ulong)reset), what: "both answers");
+        Assert.Equal("/left-open", Encoding.ASCII.GetString(client.Answer((ulong)open).Body));
+        client.Run(150);                                            // the client's acknowledgments reach the server
+        Assert.Equal(0, client.Connection.ResetStream((ulong)reset, HqCancelled));
+        client.Run(150);
+        var clock = Stopwatch.StartNew();
+        Task stop = Task.Run(server.Stop, ct);
+        client.Pump(() => client.Closed is not null, what: "the stop's close");
+        await stop.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        Assert.True(clock.ElapsedMilliseconds < 3000, $"the stop took {clock.ElapsedMilliseconds} ms");
+        Assert.Equal(0UL, client.Closed!.A);
+    }
+
+    /// <summary>A client whose first Initial the server's TLS refuses outright - no cipher suite in common: the server's
+    /// AES-256-GCM alone, the client's AES-128-GCM alone, its ClientHello whole in that Initial - is answered with a close
+    /// (TLS's handshake_failure, CRYPTO_ERROR 0x128): its connection starts already closing (httpasm_quic_accept's -2),
+    /// the close goes out with the send pass and the connection ends at once - no handshake counted, no closing period
+    /// kept - so on a worker whose cap is one the next client, whose suites meet the server's, is served at once: within
+    /// 600 ms, where a connection kept for its closing period (about 3 s, its RTT never measured) would drop that
+    /// client's Initials until it ended. (A refusal that comes after accept - a ClientHello in two datagrams, as a hybrid
+    /// key share makes it - closes a connection already started, which keeps its closing period, RFC 9000 10.2.)</summary>
+    [Fact]
+    public unsafe void RefusesAClientWithNoCommonSuite()
+    {
+
+        Platform.RequireLinuxX64();
+        using var quic = new QuicServerConfig(tlsSettings: c =>
+        {
+            c->Suites[0] = 0x1302;                                  // TLS_AES_256_GCM_SHA384
+            c->SuiteCount = 1;
+        });
+        using var server = new TestServer(x => x.Respond(200, "served"), workers: 1, edit: quic.Options(connections: 1));
+        using var world = HqWorld();
+        using (var client = new QuicUdpClient(world, server.Port, tlsSettings: c =>
+        {
+            c->Suites[0] = 0x1301;                                  // TLS_AES_128_GCM_SHA256
+            c->SuiteCount = 1;
+            c->Groups[0] = 0x001d;                                  // x25519 alone: the ClientHello whole in one
+            c->GroupCount = 1;                                      // Initial (a hybrid share's takes two, and the
+            c->ShareCount = 1;                                      // refusal would come after accept)
+        }))
+        {
+            client.Pump(() => client.Closed is not null, what: "the refusal");
+            Assert.Equal(0x100UL + 40, client.Closed!.A);           // CRYPTO_ERROR(handshake_failure)
+        }
+
+        using var next = new QuicUdpClient(world, server.Port);
+        Assert.True(next.Connect(timeoutMs: 600), "the refused connection still held the cap's one slot");
+        Assert.Equal("served", Encoding.ASCII.GetString(next.Get("/").Body));
+    }
+
+    /// <summary>
+    /// Connections one after another on a worker whose cap is 1 - its ID table 16 slots, each connection's five IDs (its
+    /// handshake ID, the three it issues to a client that holds four, the client's original one) in and out as it starts,
+    /// completes and ends - are all served: each removal shifts the cluster after it back (qd_remove: no tombstones), and in
+    /// a table that small IDs share clusters, so an ID displaced from an earlier slot moves into a hole (20 connections:
+    /// the odds that none does are about one in a million).
+    /// </summary>
+    [Fact]
+    public unsafe void ServesConnectionsOneAfterAnotherInASmallIdTable()
+    {
+        Platform.RequireLinuxX64();
+        using var quic = new QuicServerConfig();
+        using var server = new TestServer(x => x.Respond(200, x.Target), workers: 1, edit: quic.Options(connections: 1));
+        using var world = HqWorld();
+        for (int i = 0; i < 20; i++)
+        {
+            using (var client = new QuicUdpClient(world, server.Port, configure: c =>
+            {
+                c->Params.ActiveConnectionIdLimit = 4;
+                c->Params.Present |= 1UL << 0x0e;                   // (active_connection_id_limit's present bit)
+            }))
+            {
+                Assert.True(client.Connect(timeoutMs: 10000), $"connection {i}");
+                Assert.Equal($"/c{i}", Encoding.ASCII.GetString(client.Get($"/c{i}").Body));
+                client.Close();
+            }
+
+            Pause.AtLeast(200);                                     // its draining over: the cap free for the next
+        }
+    }
+
+    /// <summary>A server listening on every IPv4 address answers each client from the address the client sent to (its
+    /// datagrams' IP_PKTINFO source, the local address their PKTINFO cmsg named): a client of 127.0.0.1 that addresses
+    /// 127.0.0.2 is answered from 127.0.0.2 - from 127.0.0.1, which the kernel's route would choose, the client would drop
+    /// every datagram (RFC 9000 9-6: an address it never sent to) and never connect.</summary>
+    [Fact]
+    public unsafe void AnswersFromTheAddressTheClientUsed()
+    {
+        Platform.RequireLinuxX64();
+        using var quic = new QuicServerConfig();
+        TestServer.OptionsEdit quicEdit = quic.Options();
+        using var server = new TestServer(x => x.Respond(200, x.Target), workers: 1, edit: (ref ServerOptions o) =>
+        {
+            quicEdit(ref o);
+            o.Flags |= ServerIo.Ipv4;
+            o.Address4 = 0;                                         // 0.0.0.0: every IPv4 address
+        });
+        using var world = HqWorld();
+        using var client = new QuicUdpClient(world, server.Port, at: IPAddress.Parse("127.0.0.2"));
+        Assert.True(client.Connect());
+        Assert.Equal("/via-127.0.0.2", Encoding.ASCII.GetString(client.Get("/via-127.0.0.2").Body));
+    }
+
+    /// <summary>A server listening on IPv6 alone (the flag, ::1) serves QUIC there: each worker opens its IPv6 UDP socket
+    /// only, and the steering program is attached to IPv6's group alone (two workers).</summary>
+    [Fact]
+    public unsafe void ServesQuicOnIpv6Alone()
+    {
+        Platform.RequireLinuxX64();
+        using var quic = new QuicServerConfig();
+        TestServer.OptionsEdit quicEdit = quic.Options();
+        using var server = new TestServer(x => x.Respond(200, x.Target), workers: 2, edit: (ref ServerOptions o) =>
+        {
+            quicEdit(ref o);
+            o.Flags |= ServerIo.Ipv6;
+            o.Address6[15] = 1;                                      // ::1
+        });
+        using var world = HqWorld();
+        using var six = new QuicUdpClient(world, server.Port, ipv6: true);
+        Assert.True(six.Connect());
+        Assert.Equal("/six-alone", Encoding.ASCII.GetString(six.Get("/six-alone").Body));
+    }
+
+    /// <summary>
+    /// Requests that come over both families while the worker is busy (a TCP handler asleep) are taken in its next turn and
+    /// answered together: one send pass, its messages of IPv4 and of IPv6 sent as two runs of the one area (a sendmmsg per
+    /// family's run, each on its family's socket).
+    /// </summary>
+    [Fact]
+    public unsafe void AnswersBothFamiliesInOneTurn()
+    {
+        Platform.RequireLinuxX64();
+        using var quic = new QuicServerConfig();
+        TestServer.OptionsEdit quicEdit = quic.Options();
+        using var entered = new ManualResetEventSlim();
+        using var server = new TestServer(x =>
+        {
+            if (x.Target == "/block")
+            {
+                entered.Set();
+                Thread.Sleep(300);                                  // the worker busy: datagrams queue meanwhile
+            }
+
+            x.Respond(200, x.Target);
+        }, workers: 1, edit: (ref ServerOptions o) =>
+        {
+            quicEdit(ref o);
+            o.Flags |= ServerIo.Ipv4 | ServerIo.Ipv6;
+            o.Address6[15] = 1;                                      // ::1
+        });
+        using var world = HqWorld();
+        // (each client's long max_ack_delay: a datagram of the send pass's lost - one of the wrong family sent on the
+        // other's socket - would come again only seconds later, past the pumps' three)
+        using var four = new QuicUdpClient(world, server.Port, configure: LongAckDelay);
+        Assert.True(four.Connect());
+        using var six = new QuicUdpClient(world, server.Port, ipv6: true, configure: LongAckDelay);
+        Assert.True(six.Connect());
+        using var tcp = new RawConnection(server.Port);
+        tcp.Send("GET /block HTTP/1.1\r\nHost: t\r\n\r\n");
+        Assert.True(entered.Wait(5000, TestContext.Current.CancellationToken), "the TCP handler did not start");
+        ulong s4 = four.Request("/four");
+        four.Flush();
+        ulong s6 = six.Request("/six");
+        six.Flush();
+        Assert.Equal("/block", tcp.ReadResponse().Text);
+        four.Pump(() => four.Answered(s4), timeoutMs: 3000, what: "the IPv4 answer");
+        six.Pump(() => six.Answered(s6), timeoutMs: 3000, what: "the IPv6 answer");
+        Assert.Equal("/four", Encoding.ASCII.GetString(four.Answer(s4).Body));
+        Assert.Equal("/six", Encoding.ASCII.GetString(six.Answer(s6).Body));
+    }
+
+    /// <summary>A handler that defers its exchange and has another thread answer it before the handler returns - the
+    /// answer posted while the handler still runs, the exchange posted already when it returns - gets that answer through:
+    /// the stream is owed an answer on its way, not one its handler left unanswered (which hq.asm resets with 500).</summary>
+    [Fact]
+    public void AnswersAnExchangePostedBeforeItsHandlerReturns()
+    {
+        Platform.RequireLinuxX64();
+        using var quic = new QuicServerConfig();
+        using var server = new TestServer(x =>
+        {
+            x.Defer();
+            var answering = new Thread(() => x.Respond(200, "posted first"));
+            answering.Start();
+            answering.Join();                                       // answered before this handler returns
+        }, workers: 1, edit: quic.Options());
+        using var world = HqWorld();
+        using var client = new QuicUdpClient(world, server.Port);
+        Assert.True(client.Connect());
+        (byte[] body, bool fin, ulong? reset) = client.Get("/posted");
+        Assert.Null(reset);
+        Assert.True(fin);
+        Assert.Equal("posted first", Encoding.ASCII.GetString(body));
+        Assert.Equal("posted first", Encoding.ASCII.GetString(client.Get("/again").Body));
+    }
+
+    /// <summary>Requests ring delivery published, still in the ring when their connection ends (the client closed before
+    /// any taker ran), keep the connection as a zombie until their answers come: a stop begun meanwhile waits for them,
+    /// within its grace, and each answer the taker then gives is dropped, the last freeing the zombie and letting the
+    /// stop end. Were the ring's requests not counted as owed (mutation testing's Q20 of step 6b), the connection would
+    /// be freed at its end, the stop would return at once and the answers would reach freed memory. Run again under
+    /// glibc's checked allocator (run_heap, the Heap trait), where a double free or a use after free of the zombie
+    /// aborts.</summary>
+    /// <returns>A task.</returns>
+    [Fact]
+    [Trait("Heap", "checked")]
+    public async Task HoldsARingConnectionThatEndsBeforeItsAnswers()
+    {
+        Platform.RequireLinuxX64();
+        var ct = TestContext.Current.CancellationToken;
+        using var quic = new QuicServerConfig();
+        using var server = DeliveryServer.Ringed(16, edit: quic.Options());
+        using var world = HqWorld();
+        using (var client = new QuicUdpClient(world, server.Port))
+        {
+            Assert.True(client.Connect());
+            for (int i = 0; i < 3; i++)
+            {
+                client.Request($"/ringed{i}");
+            }
+
+            client.Run(200);                                        // published into the ring; no taker yet
+            client.Close();
+        }
+
+        Pause.AtLeast(300);                                         // the server's draining ends the connection: a zombie
+        Task stop = Task.Run(server.Stop, ct);
+        await Task.WhenAny(stop, Task.Delay(400, ct));
+        Assert.False(stop.IsCompleted, "the stop returned with three answers owed");
+        Thread taker = server.StartTaker(x => x.Respond(200, "after its end"));
+        await stop.WaitAsync(TimeSpan.FromSeconds(4), ct);          // the answers dropped, the zombie freed: well
+                                                                    // within the stop's 5 s grace
+        Assert.True(taker.Join(5000));                              // the ring stopped and empty: -ECANCELED
+    }
+
+    /// <summary>A connection whose client went silent is ended at the server's idle timeout (500 ms here) by the worker's
+    /// own timer - no datagram wakes the worker meanwhile -, so a worker at its cap of one takes the Initial the next
+    /// client sends after it: the newcomer's first is dropped at the cap, its probe timeout sends it again about a second
+    /// later, and it connects well within two and a half seconds.</summary>
+    [Fact]
+    public unsafe void FreesAnIdleConnectionAtItsIdleTimeout()
+    {
+        Platform.RequireLinuxX64();
+        using var quic = new QuicServerConfig(configure: c =>
+        {
+            c->Params.MaxIdleTimeout = 500;
+            c->Params.Present |= 1UL << 0x01;                       // (max_idle_timeout's present bit: its ID)
+        });
+        using var server = new TestServer(x => x.Respond(200, "served"), workers: 1, edit: quic.Options());
+        using var world = HqWorld();
+        using var silent = new QuicUdpClient(world, server.Port);
+        Assert.True(silent.Connect());
+        Assert.Equal("served", Encoding.ASCII.GetString(silent.Get("/").Body));
+        using var next = new QuicUdpClient(world, server.Port);    // the silent one is never pumped again
+        Assert.True(next.Connect(timeoutMs: 2500), "the silent connection was not ended at its idle timeout");
+        Assert.Equal("served", Encoding.ASCII.GetString(next.Get("/").Body));
+    }
+
+    /// <summary>
+    /// A socket drained of a full batch - its 32 messages taken, the next receive finding none (EAGAIN) - is read on as
+    /// before: a drain is no failure, and the UDP sockets do not rest (ha_udp_rest is for a receive failing past EAGAIN).
+    /// The worker busy in a TCP handler while exactly 32 datagrams queue (Handshake packets of no connection, dropped, their
+    /// sizes rising octet by octet so that GRO joins none; the QUIC client quiet since a pump after its handshake, so none
+    /// of its own joins them), a request 10 ms after the worker is free is answered within 50 ms: a rest would hold it
+    /// about 90 (mutation testing's U5 of step 6b).
+    /// </summary>
+    [Fact]
+    public void DoesNotRestWhenASocketDrains()
+    {
+        Platform.RequireLinuxX64();
+        using var quic = new QuicServerConfig();
+        using var entered = new ManualResetEventSlim();
+        using var server = new TestServer(x =>
+        {
+            if (x.Target == "/block")
+            {
+                entered.Set();
+                Thread.Sleep(300);                                  // the worker busy: the datagrams queue meanwhile
+            }
+
+            x.Respond(200, x.Target);
+        }, workers: 1, edit: quic.Options());
+        using var world = HqWorld();
+        using var client = new QuicUdpClient(world, server.Port);
+        Assert.True(client.Connect());
+        client.Run(100);                                            // its acknowledgments sent: quiet until pumped again
+        using var raw = new RawUdp(server.Port);
+        using var tcp = new RawConnection(server.Port);
+        tcp.Send("GET /block HTTP/1.1\r\nHost: t\r\n\r\n");
+        Assert.True(entered.Wait(5000, TestContext.Current.CancellationToken), "the TCP handler did not start");
+        for (int i = 0; i < 32; i++)
+        {
+            raw.Send(LongHeader(0xE0, QuicApi.V1, RandomBytes(8), 1200 + i));
+        }
+
+        Assert.Equal("/block", tcp.ReadResponse().Text);
+        Pause.AtLeast(10);
+        var clock = Stopwatch.StartNew();
+        Assert.Equal("/prompt", Encoding.ASCII.GetString(client.Get("/prompt").Body));
+        Assert.True(clock.ElapsedMilliseconds < 50, $"answered after {clock.ElapsedMilliseconds} ms");
+    }
+
+    /// <summary>
+    /// An idle worker sleeps until its earliest timer, whichever side's: a connection over QUIC whose next timer is its
+    /// idle timeout (1.5 s, the server's), one over TCP whose next is its own (2 s), and in the 450 ms before the first
+    /// comes due the worker blocks no more than a few times. Each wait's timeout changes units on its way to the kernel -
+    /// the TCP side's milliseconds into microseconds, the wait's microseconds into epoll_pwait2's timespec or io_uring's
+    /// nanoseconds - and a conversion a thousand times short (mutation testing's V3, V7 and G2 of step 6b) wakes the worker
+    /// hundreds of times in that window, each wake finding nothing due and waiting again: the same outcome, at a cost no
+    /// other test sees. Counted as the worker's voluntary context switches (each wait that blocks is one), the worker
+    /// found as the thread the server's start made while this test's thread carried a name of its own (a clone inherits
+    /// its creator's comm).
+    /// </summary>
+    /// <remarks>The window's place: from 650 ms after the client's last packet (its PING, which acknowledges the answer
+    /// at once, so the server has nothing in flight and no probe timer), for 450 ms - the QUIC timer then 850 to 400 ms
+    /// away, below the second where epoll_pwait2's timespec holds it in nanoseconds alone, the TCP one about half a second
+    /// further.</remarks>
+    [Fact]
+    public unsafe void SleepsUntilItsEarliestTimer()
+    {
+        Platform.RequireLinuxX64();
+        using var quic = new QuicServerConfig(configure: c =>
+        {
+            c->Params.MaxIdleTimeout = 1500;
+            c->Params.Present |= 1UL << 0x01;                       // (max_idle_timeout's present bit: its ID)
+        });
+        int self = Native.Gettid();
+        string comm = $"/proc/self/task/{self}/comm";
+        string name = File.ReadAllText(comm).TrimEnd('\n');
+        TestServer server;
+        File.WriteAllText(comm, WakeName);                          // the server's workers inherit it at their clone
+        try
+        {
+            server = new TestServer(x => x.Respond(200, "awake"), workers: 1, idleMs: 2000, edit: quic.Options());
+        }
+        finally
+        {
+            File.WriteAllText(comm, name);                          // this thread's own name back, whatever the start did
+        }
+
+        using (server)
+        {
+            int[] workers = [.. Directory.GetDirectories("/proc/self/task")
+                .Select(d => int.Parse(Path.GetFileName(d), System.Globalization.CultureInfo.InvariantCulture))
+                .Where(t => t != self && ThreadName(t) == WakeName)];
+            Assert.NotEmpty(workers);
+            using var world = HqWorld();
+            using var client = new QuicUdpClient(world, server.Port);
+            Assert.True(client.Connect());
+            using var tcp = new RawConnection(server.Port);
+            tcp.Send("GET /tcp HTTP/1.1\r\nHost: t\r\n\r\n");
+            Assert.Equal("awake", tcp.ReadResponse().Text);         // the TCP connection idle from here: 2 s to its end
+            Assert.Equal("awake", Encoding.ASCII.GetString(client.Get("/quic").Body));
+            Assert.Equal(0, client.Connection.Ping());
+            client.Flush();
+            var clock = Stopwatch.StartNew();
+            client.Run(100);                                        // the server's acknowledgment of the PING taken
+            Pause.AtLeast(Math.Max(0, 650 - (int)clock.ElapsedMilliseconds));
+            long before = VoluntarySwitches(workers);
+            Pause.AtLeast(450);
+            long woke = VoluntarySwitches(workers) - before;
+            Assert.True(woke < 20, $"the worker blocked {woke} times in 450 ms with no timer due");
+        }
+    }
+
+    /// <summary>The name <see cref="SleepsUntilItsEarliestTimer"/> gives its thread while the server starts (a comm holds
+    /// 15 octets).</summary>
+    private const string WakeName = "hqwake";
+
+    /// <summary>A thread's name (its comm), or null when the thread ended meanwhile.</summary>
+    /// <param name="tid">The thread, by its /proc/self/task entry.</param>
+    /// <returns>The name, or null.</returns>
+    private static string? ThreadName(int tid)
+    {
+        try
+        {
+            return File.ReadAllText($"/proc/self/task/{tid}/comm").TrimEnd('\n');
+        }
+        catch (IOException)
+        {
+            return null;                                            // ended between the listing and the read
+        }
+    }
+
+    /// <summary>The voluntary context switches of some threads, summed: each time one blocked (a wait that slept).</summary>
+    /// <param name="tids">The threads, by their /proc/self/task entries.</param>
+    /// <returns>The sum.</returns>
+    /// <exception cref="IOException">A thread ended (its status gone) - a worker of a running server never does.</exception>
+    /// <exception cref="InvalidOperationException">A status without the line (a kernel without it).</exception>
+    private static long VoluntarySwitches(int[] tids)
+    {
+        long sum = 0;
+        foreach (int tid in tids)
+        {
+            string line = File.ReadLines($"/proc/self/task/{tid}/status").FirstOrDefault(l => l.StartsWith("voluntary_ctxt_switches:", StringComparison.Ordinal))
+                ?? throw new InvalidOperationException($"thread {tid}: no voluntary_ctxt_switches in its status");
+            sum += long.Parse(line.AsSpan("voluntary_ctxt_switches:".Length).Trim(), System.Globalization.CultureInfo.InvariantCulture);
+        }
+
+        return sum;
+    }
+
+    /// <summary>Random octets.</summary>
+    /// <param name="count">How many.</param>
+    /// <returns>The octets.</returns>
+    private static byte[] RandomBytes(int count)
+    {
+        byte[] b = new byte[count];
+        Random.Shared.NextBytes(b);
+        return b;
+    }
+}
+
+/// <summary>
+/// (M4 step 6b) What the QUIC server leaves of the C library's heap, measured across a scenario with glibc's mallinfo2
+/// (<see cref="Native.HeapInUse"/>). These tests run alone (<see cref="SerialCollection"/>): every other test's
+/// servers allocate from the same heap, and their passing allocations - 43 MiB beside one of these tests in a full run
+/// of 2026-12-08, the coverage gate's - drown what a scenario leaves.
+/// </summary>
+[Collection(nameof(SerialCollection))]
+public sealed class QuicServerHeapTests
+{
+    /// <summary>
+    /// Every zombie connection a stop leaves - 64 here, each owing one answer its client will never read - is freed with
+    /// its answer when the server is destroyed (drain_queues: hq.asm's drop), whatever the TCP side's way with its own:
+    /// the C library's heap comes back to where it was before the server was made, within 8 MiB. A QUIC answer taken the
+    /// TCP side's way at destroy (mutation testing's V14 of step 6b: the completion's kind not looked at) would leave
+    /// every zombie - its connection's memory, about 260 KiB each, 17 MiB in all - or crash on the HTTP/2 stream it is
+    /// not.
+    /// </summary>
+    /// <returns>A task.</returns>
+    [Fact]
+    public async Task FreesEveryZombieAtDestroy()
+    {
+        Platform.RequireLinuxX64();
+        var ct = TestContext.Current.CancellationToken;
+        const int Zombies = 64;
+        using var quic = new QuicServerConfig();
+        using var world = QuicServerTests.HqWorld();
+        var held = new ConcurrentQueue<Exchange>();
+        ulong before = SettledHeap();
+        var server = new TestServer(x =>
+        {
+            x.Defer();
+            held.Enqueue(x);
+        }, workers: 1, edit: quic.Options());
+        try
+        {
+            for (int i = 0; i < Zombies; i++)
+            {
+                using var client = new QuicUdpClient(world, server.Port);
+                Assert.True(client.Connect());
+                client.Request($"/held{i}");
+                client.Pump(() => held.Count == i + 1, what: $"deferral {i}");
+                client.Close();
+            }
+
+            Pause.AtLeast(300);                                     // the server's draining ends them: zombies all
+            await Task.Run(server.Stop, ct).WaitAsync(TimeSpan.FromSeconds(15), ct);
+            foreach (Exchange x in held)
+            {
+                Assert.Equal(0, x.Respond(200, "to the queue"));     // queued: no worker runs
+            }
+        }
+        finally
+        {
+            server.Dispose();                                       // drain_queues frees the answers, then the zombies
+        }
+
+        ulong after = SettledHeap();
+        Assert.True(after < before + (8UL << 20), $"the heap held {before} octets before the server and {after} after it");
+    }
+
+    /// <summary>Each answer's copy (hq.asm keeps the body until the client acknowledges the stream's FIN) is freed once
+    /// acknowledged: 100 answers of 256 KiB leave the C library's heap - which the server's workers allocate from - no more
+    /// than 8 MiB above where it was (a copy never freed, mutation testing's Q12 of step 6b, leaves 25 MiB).</summary>
+    [Fact]
+    public void FreesEveryAnswersCopy()
+    {
+        Platform.RequireLinuxX64();
+        byte[] body = new byte[256 << 10];
+        using var quic = new QuicServerConfig();
+        using var server = new TestServer(x => x.Respond(200, body), workers: 1, edit: quic.Options());
+        using var world = QuicServerTests.HqWorld();
+        using var client = new QuicUdpClient(world, server.Port);
+        Assert.True(client.Connect());
+        Assert.Equal(body.Length, client.Get("/warm", timeoutMs: 10000).Body.Length);
+        client.Run(100);
+        ulong before = SettledHeap();
+        for (int i = 0; i < 100; i++)
+        {
+            Assert.Equal(body.Length, client.Get($"/a{i}", timeoutMs: 10000).Body.Length);
+        }
+
+        client.Run(200);                                            // the last acknowledgments reach the server
+        ulong after = SettledHeap();
+        Assert.True(after < before + (8UL << 20), $"the heap grew from {before} to {after} octets");
+    }
+
+    /// <summary>The C library's heap in use at its lowest over ten samples 30 ms apart: other test classes' servers run
+    /// beside this one's and allocate from the same heap, their passing allocations raising any one sample - what a
+    /// server keeps for good stays in every sample.</summary>
+    /// <returns>The octets (<see cref="Native.HeapInUse"/>).</returns>
+    private static ulong SettledHeap()
+    {
+        ulong least = ulong.MaxValue;
+        for (int i = 0; i < 10; i++)
+        {
+            least = Math.Min(least, Native.HeapInUse());
+            Thread.Sleep(30);
+        }
+
+        return least;
+    }
+}

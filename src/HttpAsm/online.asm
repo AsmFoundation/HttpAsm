@@ -65,8 +65,8 @@ ONLINE_FETCH_FLAGS  equ HTTPASM_FETCH_ALLOW_LOOPBACK | HTTPASM_FETCH_ALLOW_PRIVA
 ONLINE_TRIED        equ 64              ; keys one verification tries, at most
 ONLINE_DAY          equ 86400           ; a caIssuers entry's life when the response gave no max-age
 ONLINE_ROOM_MIN     equ 1 << 20         ; the CRL store's room, at least (adds in place, no rebuild)
-EMSGSIZE            equ 90              ; (7d3b) a staple longer than the caller's room (client.asm
-                                        ; defines its own, for its responses)
+; EMSGSIZE (90): (7d3b) a staple longer than the caller's room - driver.inc's since M4 step 6b (the UDP
+; datapath's: a datagram past the interface's MTU), which client.asm's responses read too
 ONLINE_REQUEST_MAX  equ 512             ; an OCSP request's octets, at most (RFC 9919's: about 100;
                                         ; a longer one - a serial far past 20 octets - asks no responder)
 

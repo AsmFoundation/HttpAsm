@@ -335,11 +335,14 @@ internal sealed unsafe class DeliveryServer : IDisposable
     /// <summary>Creates and starts a server.</summary>
     /// <param name="options">The options, with the ring set; the address and the backend are
     /// filled here (no context: the worker never calls back).</param>
+    /// <param name="edit">(M4 step 6b) Changes the options last, before the create - a QUIC
+    /// configuration (<see cref="QuicServerConfig.Options"/>); null: none.</param>
     /// <exception cref="InvalidOperationException">The server could not be created or started.</exception>
-    private DeliveryServer(ServerOptions options)
+    private DeliveryServer(ServerOptions options, TestServer.OptionsEdit? edit = null)
     {
         options.Address4 = Loopback;
         options.Flags = TestServer.UringRun ? (ushort)ServerIo.AskUring : (ushort)0;
+        edit?.Invoke(ref options);
         int error = 0;
         server = Native.ServerCreate(&options, &error);
         if (server == 0)
@@ -374,9 +377,13 @@ internal sealed unsafe class DeliveryServer : IDisposable
     /// <param name="workers">Worker threads (each with its ring).</param>
     /// <param name="refusalStatus">A full ring's answer (0: 503).</param>
     /// <param name="retryAfter">Its Retry-After, in seconds (0: none).</param>
+    /// <param name="edit">(M4 step 6b) Changes the options last (a QUIC configuration); null: none.</param>
     /// <returns>The running server.</returns>
-    public static DeliveryServer Ringed(uint slots, uint workers = 1, ushort refusalStatus = 0, ushort retryAfter = 0) =>
-        new(new ServerOptions { RingSlots = slots, Workers = workers, RefusalStatus = refusalStatus, RefusalRetryAfter = retryAfter });
+    /// <exception cref="InvalidOperationException">The server could not be created or started.</exception>
+    public static DeliveryServer Ringed(uint slots, uint workers = 1, ushort refusalStatus = 0, ushort retryAfter = 0,
+        TestServer.OptionsEdit? edit = null) =>
+        new(new ServerOptions { RingSlots = slots, Workers = workers, RefusalStatus = refusalStatus, RefusalRetryAfter = retryAfter },
+            edit);
 
     /// <summary>Takes from a worker's ring (httpasm_ring_take), as its one taker.</summary>
     /// <param name="worker">The worker.</param>

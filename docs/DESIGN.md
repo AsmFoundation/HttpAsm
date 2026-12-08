@@ -76,6 +76,10 @@ The owner's decisions, from the brainstorm of 2026-11-21 to 2026-11-23:
 | 2026-12-05 | **Datagrams find their worker by connection ID:** our CIDs name the worker that owns the connection, and a classic BPF program on the SO_REUSEPORT group steers by them (unprivileged; eBPF would need root); a stray goes to its owner through a per-worker ring. |
 | 2026-12-05 | **M4's architecture approved** in a design review of six pages (the stack, the transport, TLS inside QUIC, recovery and congestion control, the datapath, HTTP/3 with push and the client): section 7, M4. |
 | 2026-12-07 | **The default congestion controller is CUBIC with HyStart++**, by the rule "the default is the one that measures best": M4 step 5e's deterministic network simulator ran every controller and slow start on 216 cells (rate, round trip, loss, queue depth, competition; 2,592 runs) - CUBIC with HyStart++ 0.986 of each cell's best, NewReno 0.857 (section 7, 5e; `benchmarks/results/2026-12-07-1313-quic-cc.md`). The same step made a connection's packets in flight the caller's to size (`config.flight`, 256 by default) once the simulator found the window held at 256 packets. |
+| 2026-12-07 | **hq-interop is the server's first application over QUIC** (M4 step 6b): a request "GET /path" on a client's bidirectional stream reaches the handler as HTTP/0.9 (version 9); a 2xx answer is its body and the stream's FIN, any other status the stream's reset with the status as its code. It proves the datapath end to end before HTTP/3 (step 7), through the same handler, deferral and ring delivery as HTTP/1.1 and HTTP/2, and it is what the QUIC interop runner speaks in every transport case but "http3" (step 12). |
+| 2026-12-07 | **QUIC's server options need a QUIC configuration** (M4 step 6b): `HTTPASM_SERVER_QUIC_RETRY`, `quic_connections` and `quic_retry_above` without `options.quic` fail create with -EINVAL - ignored, they would let a caller believe a Retry or a cap is in force. A server created with port 0 whose start finds the kernel's TCP port taken on the UDP side (TCP's choice never looks at UDP) closes everything and starts again from port 0, up to 8 times; a port the caller named is never changed. |
+| 2026-12-07 | **A UDP socket leaves its SO_REUSEPORT group before it closes** (M4 step 6b): bound to an interface index that does not exist (`SO_BINDTOIFINDEX`, unprivileged), it is rehashed out of the group and matches no datagram - a fork holding a copy of it would otherwise keep a share of the port's datagrams after the server stopped, and the next start's steering would name the wrong sockets. **The workers' structs are whole cache lines, their array 64-aligned**: at 1,100 octets the odd workers' qwords sat 4 off an 8-octet boundary (LeakSanitizer could not see their pointers; their `lock cmpxchg` split cache lines). |
+| 2026-12-07 | **Teardown is tested under glibc's checked allocator** (M4 step 6b): `tests/run-linux.sh`'s `run_heap` runs the tests tagged `Heap=checked` - answers and zombie connections left to a stop, a restart or a destroy - again on both backends with `libc_malloc_debug.so` and `MALLOC_CHECK_=3`, where a double free aborts instead of corrupting the heap quietly. It was found by `drain_queues` freeing an HTTP/2 zombie at the first of its two queued answers, which the plain allocator let pass with the suite green. |
 | 2026-12-07 | **The server listens on IPv6** (M4 step 6a; the architecture's "IPv6 for both listeners"): the options' IPv4-only `bind_address` became `address4` beside `address6` and `scope_id`, a hard break. **Which families listen**: the flags `HTTPASM_SERVER_IPV4` / `_IPV6` when either is set; else each family whose address is set; else both on their unspecified addresses, IPv6 left out only where the kernel has none - so a server told 127.0.0.1 never listens on every IPv6 interface, and one told nothing serves both. An unknown flag fails create. |
 
 Documents that moved since the decisions above (RFC Editor, read 2026-11-25):
@@ -7529,6 +7533,132 @@ and the approved architecture review of that day, section 1):
           connections alternating). Coverage: clean - quic_steer.asm 2/2 blocks and 6/6 edges; server.asm nothing unlisted, one entry stale (the old listener check of worker_main's io_uring loop, arm_listener's now) and dropped from tests/coverage/unreachable.tsv. Mutation testing (`mutants6a.py`): 54 mutants - 45 caught by the first run, 5 more by the tests it asked for (BindsTheAddressesItIsGiven: ::1 bound as :: by a half of address6 never stored or read, C9 and W9; FailsOnAnAddressNoInterfaceHolds' 2001:db8::, an address judged set by its last eight octets alone, C5; forks.c judging the stop's IPv6 listener, L9; and R4 once the run's R2 and R3 had shown two clears of server.listening redundant beside httpasm_server_listening's started test - they went), 4 equivalent, documented in the source (arm_listener's two tests, L4 and L12; the stop's poll removal since the shutdown ends listening anyway, L11; listener_interest's test, L13).
           `tests/native/ct.c`: the steering program made from M secret but for its parity - memcheck clean at v1, v2 and
           v3. The whole suite 5,614 at v1 and v3 on both backends.
+      - **6b, the QUIC server on epoll** (done 2026-12-08). A server given a QUIC configuration (`options.quic`) serves
+        QUIC beside TCP on the same port: each worker opens a UDP socket per family beside its listeners, reads datagrams
+        in batches, routes each to its connection by Destination Connection ID, starts connections, answers what belongs
+        to none, keeps every connection's timers in one heap and sends each turn's output in batches - and runs the first
+        application over QUIC, hq-interop, through the same handler, exchange, deferral and ring delivery as HTTP/1.1 and
+        HTTP/2.
+        - *The options:* `quic` (a `httpasm_quic_config` in the server role over a QUIC TLS configuration), `quic_connections`
+          (each worker's cap, 0: 1,024), `quic_retry_above` (a Retry first once that many handshakes are in progress) and
+          the flag `HTTPASM_SERVER_QUIC_RETRY` (a Retry first always); `httpasm_server_options` 96 to 112 octets. Create
+          refuses (-EINVAL) any of the three without `quic`, and a configuration a server cannot run: a client's, one
+          without its TLS configuration, IDs other than 8 octets (the steering reads 8; 0, the default, is 8), steering set
+          by the caller, a Retry asked for without a token key, and one `httpasm_quic_config_init` refuses in a trial
+          worker's copy. Each start copies it per worker with this start's steering (a new secret odd multiplier) and the
+          worker's index, and draws each worker's ID-table key; a start whose random source fails or whose configuration
+          was edited since create into one the core refuses fails with -EINVAL, nothing left open.
+        - *The UDP sockets* (`udp.asm`): per worker and family, on the listeners' port, SO_REUSEPORT (one group per family),
+          IPV6_V6ONLY, UDP_GRO, the ECN mark's and the local address's cmsgs, and DF with the kernel's path-MTU cache left
+          out (IP_PMTUDISC_PROBE: DPLPMTUD sizes the datagrams); the steering program (6a) attached to worker 0's sockets once
+          every worker's are bound. Receiving: recvmmsg into the worker's receive area (32 messages of 64 KiB), each GRO
+          batch split at its segment size, the local address and ECN mark read from the cmsgs, up to 8 calls a readiness
+          (the rest at the next wait: no family starves another). Sending: each burst the core writes (`httpasm_quic_send`)
+          becomes one message of the worker's send area - UDP_SEGMENT when it holds several datagrams, the ECN codepoint,
+          the source address - and one sendmmsg goes per run of one family. A full buffer (EAGAIN, ENOBUFS) drops the run's
+          rest, as a network drops what its queue cannot hold (QUIC's recovery sends it again); a short count sends the rest
+          again; a route that cannot segment (EIO) gets that message's datagrams one by one and the worker asks for no
+          segmentation for the rest of the start (a burst is then one datagram's room); EMSGSIZE drops the one message (a
+          DPLPMTUD probe past the link). A receive that fails past EAGAIN (ENOMEM) rests both sockets for 100 ms, as the
+          listeners rest: watched again at once, they would wake the worker again and again.
+        - *The driver* (`quic_driver.asm`): the ID table holds every ID of every connection the worker holds - its
+          handshake ID, each one it issued (NEW_ID in, RETIRED_ID out), the client's original one until CONNECTED - keyed by
+          SipHash-1-3 under the start's key (a client chooses its original ID), linear probing with backward-shift deletion,
+          sized at create to twice what the cap can hold. A datagram for no connection: an 8-octet ID another worker's
+          (this start's steering names it) is handed to that worker (a lock-free stack, at most 1,024 waiting, the owner
+          woken; never handed on again); a version the configuration does not accept gets a Version Negotiation (from 1,200
+          octets); a client's Initial of 1,200 octets starts a connection, or gets a Retry first; a short header whose ID
+          one of the workers could have issued gets a stateless reset; Version Negotiations and resets come from a bucket
+          (64, refilled at 1,000 a second), so the server is no amplifier; anything else is dropped. A turn's QUIC work is
+          split around its TCP work: the clock, the handed-over datagrams and the due timers before ring delivery; the
+          sends and the flush after the ring's answers. An ended connection is freed once its closing or draining period
+          is over, or kept as a zombie while answers are owed.
+        - *The timer heap* (`timers.asm`): a binary min-heap of connections by deadline, in microseconds, sized to the cap;
+          the timer pass takes a due connection out before expiring it and only the send pass puts it back (a pacer's
+          deadline at now means "send", which expire cannot do).
+        - *The wait:* to the microsecond - epoll_pwait2's timespec (Linux 5.11), the earlier of TCP's deadline and the
+          heap's top - falling back to epoll_wait in milliseconds, rounded up, when the kernel refuses it (ENOSYS, or EPERM
+          from a seccomp filter); io_uring's wait takes the timespec as it is.
+        - *The stop:* no new connection; one with no exchange in progress is closed at once (CONNECTION_CLOSE, NO_ERROR),
+          the others when their exchanges end or at the grace's end; a closing connection is freed once its close went
+          out. Each UDP socket leaves its SO_REUSEPORT group before its close (Decisions: a fork's copy would keep a share
+          of the port's datagrams).
+        - *hq-interop* (`hq.asm`, ALPN "hq-interop"): a request "GET /path" ending in CRLF or LF reaches the handler as
+          version 9, answered at the line's end; a 2xx answer is its body and the stream's FIN, any other status resets the
+          stream with the status as its code; a malformed or overlong line (past 8,200 octets) resets it with HQ_ERROR
+          (0x100); a client's RESET_STREAM resets our side with HQ_CANCELLED (0x10c), a deferred answer then dropped when
+          it comes; octets on any other stream are taken and ignored. A protocol the TLS configuration offers that the
+          server does not run closes with CRYPTO_ERROR(no_application_protocol).
+        - *Found on the way:* the workers' array (Decisions: 64-aligned); an ID table indexed by 32 for slots of 36 octets
+          (now 40); a connection wiped after `httpasm_quic_accept` answered -1, which writes nothing (the QUIC fuzzer, in its
+          first minutes); a client's reset leaving our side open - its stream credit and the answer's copy held for good;
+          a burst of several datagrams that segmentation off would have sent as one datagram its peer cannot read (now
+          never: one datagram's room a burst, and UDP_SEGMENT whatever the flag says); and in M1's `drain_queues`, an
+          HTTP/2 zombie owed two answers after a stop freed at the first - the second read the freed connection and freed
+          it again, silently under the plain allocator: fixed, and `run_heap` added (Decisions). The coverage gate found
+          two more: a connection `httpasm_quic_accept` started already closing (-2: the client's first Initial refused,
+          no cipher suite in common) was counted as a handshake, routed and kept for its whole closing period, about 3 s,
+          holding a slot of the cap - the list's head had gone through the register that held accept's answer, so the
+          test for -2 never held (now the next client of a cap of one is served within 600 ms); and a core branch listed
+          as unreachable since 4b - an acknowledged RESET_STREAM whose stream is gone - is reached when a probe's copy
+          of the frame is acknowledged after the first copy ended the stream (the code was right, the proof was not: a
+          test of the core's now reaches it every run). And the QUIC server tests' clients now acknowledge what they took
+          before they go: a stop otherwise waited its whole grace for the acknowledgment of an answer that never came -
+          `QuicServerTests` ran in 36 s instead of about 200.
+        - *Proven by* `QuicServerTests` (54 tests, 76 cases) and `QuicServerHeapTests` (2, run alone: their measure is
+          the whole process's heap) over the core's own client on real UDP sockets
+          (`QuicServerHarness`: clients that migrate, several connections on one socket, UDP_SEGMENT trains, raw datagrams)
+          - requests answered, deferred, ring-delivered and refused; resets both ways; migration twice; versions 1 and 2
+          and negotiation between them; Retry always and past a count of handshakes; the cap, and connections one after
+          another in a 16-slot ID table; the reply bucket and its refill; datagrams for no connection, handed over or not;
+          strays handed over and their bound; more requests in one datagram than a call reports; a request coalesced with
+          the client's Finished; clients refused for no common protocol or suite, or for a protocol that only begins with
+          "hq-interop"; the stop's three cases and the destroy; restarts and the port retry; IPv6 alone and both families
+          in one send pass; every refusal of create and start; an answer posted before its handler returned; a ring's
+          requests outliving their connection, its zombie holding a stop until the taker answers; a silent connection
+          ended by its idle timeout, its cap slot free again; a socket drained of a full batch read on, not rested; every
+          answer's copy freed (the heap's growth bounded over 100 answers of 256 KiB); and the idle worker asleep until
+          its earliest timer, QUIC's or TCP's (its voluntary context switches counted: a unit a thousand times short in
+          any of the wait's conversions wakes it hundreds of times); 64 zombie connections freed with their answers at
+          destroy (the heap back where it was before the server) -, on both backends; `ServerTests`'s HTTP/2
+          zombie under the checked allocator; `tests/native/forks.c` (a restart while a fork holds the UDP sockets: every
+          connection served, both backends); `tests/native/fallback.c` (epoll_pwait2 refused: 1 MiB whole over QUIC, the
+          idle worker's CPU under 60 ms in 300 ms); `tests/native/faults.c` (the scenario's QUIC requests over IPv4 and IPv6:
+          every allocation and system call failed in turn reaches the datapath, and its transient failures must leave QUIC
+          serving; its new part 5: a route that cannot segment - every GSO send refused with EIO by a supervisor that reads
+          the messages -, a full send buffer and a partly taken run on it, and every deferred answer's first call refused
+          for memory; the send-path children also read every message's ECN field: ECT(0) marked, never CE, ECT(1) or a
+          DSCP bit); interop against OpenSSL 3.5.9's QUIC client (`hqossl`, 11 of 11: a request; 32 MiB on one
+          stream, every octet checked, about 160 MB/s; 64 streams at once; statuses as resets; deferred answers; OpenSSL's
+          key update in a 16 MiB transfer; a Retry followed; IPv6; 32 connections over four workers; a refused protocol;
+          the stop's close); the fuzzers `quic_server` (raw
+          datagrams and scripted clients against a real server: 7,876 inputs in 30 minutes, 140 kept, no finding) and
+          `quic_heap` (the heap against a model: 259,728 inputs in two minutes) and `quic_table` (the ID table against a
+          model after every insert, removal and lookup, through hidden test entry points, with two pairs no random pool
+          holds: two 8-octet IDs whose keyed hashes agree in their low 32 bits, and a 7-octet ID and the 8-octet one it
+          begins, hashes agreeing too - searched once offline, about 2^32 draws -, so the octet compare and the length
+          compare each decide a probe: 4.2 million inputs in ten minutes, the last 1.9 million with the second pair, 80
+          kept, no finding). Coverage: the gate clean for every file 6b touched (`quic_driver.asm` 157 of 160 blocks and
+          281 of 302 branch edges, `udp.asm` 56/57 and 116/130, `hq.asm` 68/68 and 117/122, `timers.asm` all of them,
+          `server.asm` 238/242 and 529/550, `uring.asm` 58/62 and 106/126): every marker run or listed - 54 entries,
+          32 unreachable with their proofs, 11 rare with their odds or conditions, 11 races between threads. Mutation testing
+          (`mutants6b.py`): 137 mutants, 119 caught - the 137th the accept regression below, put back and caught by
+          its test. The first run's 45 survivors became 27 caught - by new tests (an
+          answer posted before its handler returned; a ring's zombie holding a stop; the idle timeout freeing a cap's
+          slot; a drained socket read on, not rested; every answer's copy freed; the worker's sleep counted; 64 zombies
+          freed at destroy) and new cases (a protocol that begins with "hq-interop", a migration's retired IDs, a client's
+          original ID forgotten, a third client past the handshakes allowed), the faults ECN rule, and the table fuzzer's
+          two pairs - and 18 explained in the source: 9 equivalent, 4 a cost no test sees (the receive budget's fairness,
+          the steering program's hand-overs, the fallback's rounding, the RTT samples' clock), 2 rare (a restart inside a
+          rest's 100 ms; our ID drawn equal to the client's, about 2^-62) and 3 races (a hand-over between the turn's take
+          and the sleep's announcement; strays handed over after a last turn; an owed answer in the turn whose timers end
+          its connection). TCP unchanged by it (`benchmarks/ab.sh` against 6a, d0d0d6e5: four workers, five rounds of
+          10 s, CPU µs a request, 6a then 6b): epoll 3.96 and 3.93 (keep-alive), 0.47 and 0.47 (pipelined), 17.22 and 17.06
+          (a connection a request); io_uring 4.25 and 4.22, 0.50 and 0.49, 26.29 and 26.79 - whose rerun of eight rounds
+          put 6b's second process at 26.76 beside 6a's 26.79 (its first at 27.37): the same build's two processes as far
+          apart as the two builds, so nothing to credit to 6b. `tests/native/ct.c` (no secret reached a branch, an
+          address or a system call at v1, v2 and v3) and `stack.c` (every depth as before: 6b adds no core entry point)
+          clean. The whole suite, 5,694 tests, passed at v1 and v3 on both backends.
    7. **HTTP/3:** QPACK, HTTP/3's frames and rules, the engine, Alt-Svc.
    8. **Server push,** HTTP/2 and HTTP/3.
    9. **The client:** QUIC and HTTP/3 in the C ABI client - concurrent requests, resumption,

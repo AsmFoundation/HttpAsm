@@ -856,9 +856,17 @@ internal static class ServerIo
     /// (IPV6_V6ONLY) - also <see cref="Native.ServerListening"/>'s bit for IPv6.
     /// </summary>
     public const ushort Ipv6 = 0x0004;
+
+    /// <summary>
+    /// (M4 step 6b) HTTPASM_SERVER_QUIC_RETRY: every new QUIC connection proves its address with a
+    /// Retry first (RFC 9000 8.1.2) - a round trip more for every client; needs the QUIC
+    /// configuration's token key (create refuses it without one).
+    /// </summary>
+    public const ushort QuicRetry = 0x0008;
 }
 
-/// <summary>httpasm_server_options (httpasm.h): 96 octets; zero fields take their defaults.</summary>
+/// <summary>httpasm_server_options (httpasm.h): 112 octets since M4 step 6b's QUIC fields; zero fields
+/// take their defaults.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal unsafe struct ServerOptions
 {
@@ -918,6 +926,20 @@ internal unsafe struct ServerOptions
     /// <summary>(M4 step 6a) The IPv6 address to listen on, network byte order (all zero: ::); whether
     /// IPv6 listens is <see cref="ServerIo.Ipv6"/>'s rule.</summary>
     public fixed byte Address6[16];
+
+    /// <summary>(M4 step 6b) const httpasm_quic_config *: a QUIC server configuration (initialized,
+    /// outliving the server, its steering fields 0) for HTTP over QUIC on UDP beside TCP - the same port
+    /// and families; 0: TCP alone.</summary>
+    public nint Quic;
+
+    /// <summary>(M4 step 6b) QUIC connections a worker holds at once at most (0: 1024); a client's first
+    /// datagram past it is dropped.</summary>
+    public uint QuicConnections;
+
+    /// <summary>(M4 step 6b) Handshakes in progress per worker past which a new connection whose first
+    /// Initial has no token is sent a Retry first (0: never; <see cref="ServerIo.QuicRetry"/> asks every
+    /// one). Needs the configuration's token key.</summary>
+    public uint QuicRetryAbove;
 }
 
 /// <summary>The constants of httpasm.h that the tests use.</summary>

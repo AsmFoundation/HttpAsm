@@ -383,7 +383,8 @@ ha_uring_submit:
 ; listener or the eventfd, queued at once: they outlive any SQE naming them (this file's
 ; header), so the walk's care is not needed. Its completion comes under the tag.
 ;   In: rdi = worker, esi = the descriptor, edx = the tag (HA_TAG_LISTENER, (M4 step 6a)
-;   HA_TAG_LISTENER6, HA_TAG_WAKE).
+;   HA_TAG_LISTENER6, HA_TAG_WAKE, (M4 step 6b) HA_TAG_UDP4, HA_TAG_UDP6 - a UDP socket lives
+;   until close_worker, after the ring is closed, so it outlives its polls as the others do).
 ;   Clobbers every caller-saved register.
 ; -----------------------------------------------------------------------------
 global ha_uring_poll:function hidden (ha_uring_poll.end - ha_uring_poll)
@@ -665,20 +666,35 @@ uring_conn_work:
 ;   In: rdi = worker (with a ring), rsi = the timeout in ms, or -1 for none.
 ;   Out: nothing; -ETIME, -EINTR and -EBUSY (completions waiting) all mean "handle what came".
 ;   Clobbers every caller-saved register.
+; ha_uring_enter_us: (M4 step 6b) the same with the timeout in microseconds - a worker with QUIC, whose timers (a
+;   pacer's next send, an acknowledgment's delay) are often well under a millisecond away. The two differ only in the
+;   timeout's unit, which each entry hands the common body (uring_enter) in eax and ecx.
 ; -----------------------------------------------------------------------------
 E_TS        equ 0       ; struct __kernel_timespec
 E_ARG       equ 16      ; struct io_uring_getevents_arg: sigmask, sigmask_sz + pad, ts
 E_TIMEOUT   equ 40
+E_UNITS     equ 48      ; (6b) the timeout's units to the second: 1,000 (ms) or 1,000,000 (us)
+E_NS        equ 52      ; (6b) nanoseconds a unit: 1,000,000 or 1,000
 E_FRAME     equ 56      ; two pushes + 56: aligned
 
-global ha_uring_enter:function hidden (ha_uring_enter.end - ha_uring_enter)
+global ha_uring_enter:function hidden (uring_enter.end - ha_uring_enter)      ; (both run through uring_enter's
+global ha_uring_enter_us:function hidden (uring_enter.end - ha_uring_enter_us)  ; body: its .end ends them)
 align 16
 ha_uring_enter:
+    mov     eax, 1000                       ; milliseconds: a thousand to the second,
+    mov     ecx, 1000000                    ; a million nanoseconds each
+    jmp     uring_enter
+ha_uring_enter_us:
+    mov     eax, 1000000                    ; microseconds: a million to the second,
+    mov     ecx, 1000                       ; a thousand nanoseconds each
+uring_enter:
     push    rbx
     push    r12
     sub     rsp, E_FRAME
     mov     rbx, rdi
     mov     [rsp + E_TIMEOUT], rsi
+    mov     [rsp + E_UNITS], eax
+    mov     [rsp + E_NS], ecx
 .walk:
     ; A connection on the list has a reference (uops) that keeps it allocated until here.
     mov     r12, [rbx + worker.pending]
@@ -700,10 +716,11 @@ ha_uring_enter:
     cmp     rax, -1
     je      .no_timeout
     xor     edx, edx
-    mov     ecx, 1000
-    div     rcx                             ; rax = seconds, rdx = the ms left
+    mov     ecx, [rsp + E_UNITS]
+    div     rcx                             ; rax = seconds, rdx = the units left (ms or us)
     mov     [rsp + E_TS], rax
-    imul    rdx, rdx, 1000000
+    mov     eax, [rsp + E_NS]
+    imul    rdx, rax                        ; their nanoseconds (under a billion)
     mov     [rsp + E_TS + 8], rdx
     lea     rax, [rsp + E_TS]
     mov     [rsp + E_ARG + 16], rax

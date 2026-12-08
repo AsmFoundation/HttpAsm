@@ -13,7 +13,7 @@
 HTTPASM_ABI_VERSION equ 0
 
 ; -----------------------------------------------------------------------------
-; httpasm_server_options (httpasm.h): 96 octets. Zero fields take their defaults.
+; httpasm_server_options (httpasm.h): 112 octets. Zero fields take their defaults.
 ; -----------------------------------------------------------------------------
 struc httpasm_server_options
     .handler:           resq 1  ; void (*)(void *context, httpasm_exchange *exchange)
@@ -33,6 +33,10 @@ struc httpasm_server_options
     .refusal_status:    resw 1  ; a full ring's HTTP/1.1 answer: 0 = 503, or 400-599 (HTTP/2: REFUSED_STREAM)
     .refusal_retry_after: resw 1 ; its Retry-After in seconds; 0: none
     .address6:          resb 16 ; (6a) IPv6 in network order; all zero = :: (HTTPASM_SERVER_IPV6's rule)
+    ; (6b) QUIC on UDP beside TCP (httpasm.h): the configuration (0: TCP alone) and its limits.
+    .quic:              resq 1  ; const httpasm_quic_config *: a server's, TLS with HTTPASM_TLS_QUIC
+    .quic_connections:  resd 1  ; per worker at most (0: 1024)
+    .quic_retry_above:  resd 1  ; handshakes in progress per worker past which a Retry comes first (0: never)
 endstruc
 
 ; httpasm_server_options.flags
@@ -41,7 +45,8 @@ HTTPASM_SERVER_URING        equ 0x0001  ; io_uring per worker, epoll where refus
 ; neither address set either, both (IPv6 left out where the kernel has none).
 HTTPASM_SERVER_IPV4         equ 0x0002  ; listen on address4
 HTTPASM_SERVER_IPV6         equ 0x0004  ; listen on address6 (IPV6_V6ONLY)
-HTTPASM_SERVER_FLAGS        equ HTTPASM_SERVER_URING | HTTPASM_SERVER_IPV4 | HTTPASM_SERVER_IPV6 ; every flag known
+HTTPASM_SERVER_QUIC_RETRY   equ 0x0008  ; (6b) every new QUIC connection proves its address with a Retry first
+HTTPASM_SERVER_FLAGS        equ HTTPASM_SERVER_URING | HTTPASM_SERVER_IPV4 | HTTPASM_SERVER_IPV6 | HTTPASM_SERVER_QUIC_RETRY ; every flag known
 ; httpasm_server_io's answers: what the server's workers wait and do their I/O with (MIXED:
 ; the kernel refused some workers' rings, e.g. past RLIMIT_MEMLOCK on a kernel that charges
 ; rings to it; httpasm.h)
@@ -412,6 +417,19 @@ extern httpasm_quic_scid            ; size_t (c, const uint8_t **cid): its octet
 extern httpasm_quic_session_save    ; int64_t (c, index, out, capacity): octets, -1
 extern httpasm_quic_send_retry      ; int64_t (config, received, path, now, out, capacity): octets, -1
 extern httpasm_quic_set_token       ; int (c, token, length): 0, -1
+extern httpasm_quic_stream_open     ; int64_t (c, unidirectional): the stream's ID, -1 (6b: from here on the
+                                    ; whole connection API is declared - hq-interop writes its streams)
+extern httpasm_quic_stream_write    ; int (c, stream, data, length, fin): 0, -1 (data not copied: kept until ACKED)
+extern httpasm_quic_stream_consumed ; int (c, stream, octets): 0, -1 (opens flow control)
+extern httpasm_quic_stream_reset    ; int (c, stream, error): 0, -1
+extern httpasm_quic_stream_stop     ; int (c, stream, error): 0, -1
+extern httpasm_quic_stream_priority ; int (c, stream, urgency): 0, -1
+extern httpasm_quic_datagram_send   ; int64_t (c, data, length): 0, -1
+extern httpasm_quic_probe           ; int (c, path, now): 0, -1
+extern httpasm_quic_migrate         ; int (c, path, now): 0, -1
+extern httpasm_quic_max_datagram    ; size_t (c): the active path's datagram octets
+extern httpasm_quic_update_keys     ; int (c, now): 0, -1
+extern httpasm_quic_ping            ; int (c): 0, -1
 extern httpasm_quic_wipe            ; void (c)
 extern httpasm_server_create        ; httpasm_server * (options, int *error)
 extern httpasm_server_start         ; int (server)

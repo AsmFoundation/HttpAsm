@@ -371,6 +371,45 @@ public sealed unsafe partial class QuicRecoveryTests
     }
 
     /// <summary>
+    /// A RESET_STREAM acknowledged in both of its copies: the second acknowledgment finds the stream ended and asks
+    /// nothing (quic_flow.asm's ha_quic_frames_acked: the stream no longer found). The client resets a unidirectional
+    /// stream of its own whose data was acknowledged; at the PTO its RESET_STREAM's packet is reclaimed and a probe
+    /// carries a second copy; the forged server acknowledges the first copy - the stream's only part over, its slot
+    /// freed - and then the probe's. Nothing of the stream goes again, and the counts recovery keeps still agree. (Until
+    /// M4 step 6b's coverage run the branch was listed as unreachable, on the reasoning that a reset stream ends only at
+    /// its RESET_STREAM's acknowledgment - true of the first copy's alone: the QUIC server's tests reached it when a
+    /// probe's copy came back acknowledged too.)
+    /// </summary>
+    [Fact]
+    public void TakesAResetsSecondAcknowledgmentAfterItsStreamEnded()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        (QuicLink link, QuicSide server, QuicSide client) = Connected(world);
+        using (server)
+        using (client)
+        using (link)
+        {
+            QuicEndpoint c = link.Client;
+            long u = c.OpenStream(unidirectional: true);
+            Assert.Equal(2, u);
+            Assert.Equal(0, c.Write((ulong)u, new byte[100]));
+            Forge(link, Ack([.. Opened(link, Drain(link)).Select(p => p.Pn)]));
+            Assert.Equal(0, c.ResetStream((ulong)u, 5));
+            ulong first = Assert.Single(Carrying(Opened(link, Drain(link)), 0x04));
+            link.Now = QuicLoss.Timer(c);
+            c.Expire(link.Now);
+            ulong second = Assert.Single(Carrying(Opened(link, Drain(link)), 0x04));
+            Assert.NotEqual(first, second);
+            Forge(link, Ack(first));                                // the stream's sending part over: it ends
+            Forge(link, Ack([first, second]));                      // the probe's copy: its stream no longer found
+            Assert.DoesNotContain(Opened(link, Drain(link)).SelectMany(p => p.Frames),
+                f => (f.Type is (>= 0x08 and <= 0x0f) or 0x04) && f.V1 == (ulong)u);
+            QuicLoss.AssertCounts(c);
+        }
+    }
+
+    /// <summary>
     /// A reclaimed packet's later loss sends none of its control frames again (quic_loss.asm: FL_COUNT alone - the probe
     /// that carried them holds them): the client stops the forged server's stream, then PINGs once; at the PTO both packets
     /// are reclaimed and a probe carries STOP_SENDING again. The forged server acknowledges the PING and the second probe:

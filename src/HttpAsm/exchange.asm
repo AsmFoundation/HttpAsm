@@ -1,6 +1,8 @@
 ; =============================================================================
 ; exchange.asm - the C ABI a handler uses: the request, its body and trailers, and the answer,
 ; either at once (inside the handler) or later from any thread (after httpasm_exchange_defer).
+; (M4 step 6b) A third kind of exchange, EK_QUIC (exchange.kind): an application's over QUIC
+; (hq-interop's), whose answers hq.asm writes on the worker's thread or posts to it from another.
 ;
 ; At once: the response is written straight into the connection's output buffer, on the
 ; worker's thread. Later: the caller's thread serializes the response itself (the writer is
@@ -14,6 +16,8 @@ default rel
 %include "internal/driver.inc"
 
 extern ha_notify_worker
+extern ha_hq_respond                        ; hq.asm (M4 step 6b): an hq-interop answer on the worker's thread
+extern ha_hq_post                           ; hq.asm: one from another thread, posted to the worker
 
 section .text
 
@@ -41,7 +45,14 @@ global httpasm_exchange_tls:function (httpasm_exchange_tls.end - httpasm_exchang
 align 16
 httpasm_exchange_tls:
     mov     rax, [rdi + exchange.conn]      ; the HTTP/1.1 connection's, or an HTTP/2 stream's
+    cmp     dword [rdi + exchange.kind], EK_QUIC
+    je      .quic
     mov     rax, [rax + conn.tls]
+    ret
+.quic:
+    ; (M4 step 6b) Over QUIC the TLS state is the QUIC connection's own: its first member. A deferred
+    ; exchange whose connection ended reads a wiped one (zeros) - the connection's secrets went with it.
+    mov     rax, [rax + qconn.quic]
     ret
 .end:
 
@@ -138,6 +149,8 @@ httpasm_exchange_respond:
     jmp     .out
 
 .answerable:
+    cmp     dword [rbx + exchange.kind], EK_QUIC
+    je      .quic
     ; A 2xx to CONNECT would make the connection (HTTP/1.1) or the stream (HTTP/2) a tunnel,
     ; which this driver cannot carry until tunnels come (DESIGN.md, M6): its next octets would
     ; be parsed as requests. Refused like an invalid status, before anything is written, so the
@@ -256,6 +269,7 @@ httpasm_exchange_respond:
     add     r14, rbp
 .no_body:
     mov     [r13 + completion.length], r14
+    mov     dword [r13 + completion.kind], EK_TCP   ; (6b: its kind, beside .stream)
     mov     qword [r13 + completion.stream], 0  ; HTTP/1.1 (malloc'd: every field the worker
     mov     rax, [rbx + exchange.conn]          ; reads is set, this one decides the path)
     mov     [r13 + completion.conn], rax
@@ -328,6 +342,7 @@ httpasm_exchange_respond:
     mov     [rdx + completion.conn], rax
     mov     rax, [rbx + exchange.stream]
     mov     [rdx + completion.stream], rax
+    mov     dword [rdx + completion.kind], EK_TCP   ; (6b: its kind, beside .stream)
     mov     qword [rdx + completion.length], 0
     mov     dword [rdx + completion.close], 0
     mov     [rdx + completion.status], r12d
@@ -389,6 +404,46 @@ httpasm_exchange_respond:
     mov     dword [rbx + exchange.state], X_DEFERRED   ; the caller may answer again, correctly
     jmp     .out
 
+.quic:
+    ; (M4 step 6b) An exchange over QUIC (hq-interop: HTTP/0.9 has no status line, no fields): a
+    ; 2xx's body goes on the stream with its FIN, any other status resets the stream with the status
+    ; as its code (hq.asm); 200-599 alone - no interim answers, as HTTP/2's later path refuses them.
+    ; Inside the handler it is written now; after a deferral it is posted, claimed as every answer.
+    lea     eax, [r12 - 200]
+    cmp     eax, 400
+    jae     .quic_status
+    cmp     dword [rbx + exchange.state], X_IN_HANDLER
+    jne     .quic_later
+    mov     rdi, rbx
+    mov     esi, r12d
+    mov     rdx, r15
+    mov     rcx, rbp
+    call    ha_hq_respond
+    test    eax, eax
+    jnz     .out                            ; -ENOMEM: nothing written, answerable again
+    mov     dword [rbx + exchange.state], X_RESPONDED
+    jmp     .out
+.quic_later:
+    mov     eax, X_DEFERRED
+    mov     ecx, X_POSTED
+    lock cmpxchg [rbx + exchange.state], ecx
+    jz      .quic_claimed
+    mov     eax, -EINVAL                    ; answered already, or never deferred
+    jmp     .out
+.quic_claimed:
+    mov     rdi, rbx
+    mov     esi, r12d
+    mov     rdx, r15
+    mov     rcx, rbp
+    call    ha_hq_post
+    test    eax, eax
+    jz      .out
+    mov     dword [rbx + exchange.state], X_DEFERRED   ; nothing posted: it may be answered again
+    jmp     .out
+.quic_status:
+    mov     eax, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_STATUS)
+    jmp     .out
+
 .no_memory:
     mov     dword [rbx + exchange.state], X_DEFERRED
     mov     eax, -ENOMEM
@@ -438,6 +493,8 @@ httpasm_exchange_refuse:
     lea     eax, [rsi - 400]
     cmp     eax, 200
     jae     .invalid                        ; not a client or server error: no refusal
+    cmp     dword [rbx + exchange.kind], EK_QUIC
+    je      .quic
     cmp     qword [rbx + exchange.stream], 0
     jne     .h2
     ; HTTP/1.1: an ordinary answer, so httpasm_exchange_respond decides the rest (now or posted,
@@ -511,6 +568,7 @@ httpasm_exchange_refuse:
     test    rax, rax
     jz      .no_memory
     ; The refusal's completion: status 0 (no answer has it), nothing else to carry.
+    mov     dword [rax + completion.kind], EK_TCP   ; (6b: its kind, beside .stream)
     mov     rcx, [rbx + exchange.conn]
     mov     [rax + completion.conn], rcx
     mov     rcx, [rbx + exchange.stream]
@@ -541,6 +599,17 @@ httpasm_exchange_refuse:
     mov     eax, [rsp + XR_STATE]
     mov     [rbx + exchange.state], eax
     mov     eax, -ENOMEM
+    jmp     .out
+.quic:
+    ; (M4 step 6b) Over QUIC (hq-interop) a refusal is an answer of its status: the stream reset with
+    ; it as the code (hq.asm) - HTTP/0.9 has nothing else to say it with. httpasm_exchange_respond
+    ; decides now or posted, and the states. (esi: the status still.)
+    mov     rdi, rbx
+    xor     edx, edx                        ; no fields
+    xor     ecx, ecx
+    xor     r8d, r8d                        ; no body
+    xor     r9d, r9d
+    call    httpasm_exchange_respond
     jmp     .out
 .invalid:
     mov     eax, -EINVAL

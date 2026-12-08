@@ -44,11 +44,11 @@ extern ha_method_lookup
 extern httpasm_tls13_alpn                ; (the rest of the engine's: httpasm.inc)
 
 SYS_connect         equ 42
-SYS_sendmsg         equ 46
+; SYS_sendmsg (46): driver.inc's since M4 step 6b, which the UDP datapath shares
 SYS_poll            equ 7       ; an interrupted connect is waited for with these
 SYS_getsockopt      equ 55
 SYS_clock_gettime   equ 228
-CLOCK_MONOTONIC     equ 1
+; CLOCK_MONOTONIC (1): driver.inc's since M4 step 6b (QUIC's clock)
 POLLOUT             equ 4
 SO_ERROR            equ 4
 SO_RCVTIMEO         equ 20
@@ -59,7 +59,8 @@ ECONNRESET          equ 104
 ETIMEDOUT           equ 110
 EINPROGRESS         equ 115         ; a blocking connect whose SO_SNDTIMEO passed: read as ETIMEDOUT
 EPROTO              equ 71          ; the server sent octets no request asked for
-EMSGSIZE            equ 90          ; a response past httpasm_client_limit's bound
+; EMSGSIZE (90: a response past httpasm_client_limit's bound): driver.inc's since M4 step 6b (a datagram
+; past the interface's MTU there)
 POLLIN              equ 1           ; (httpasm_client_limit's deadline waits with poll)
 
 HA_CLIENT_BUFFER    equ 16384   ; the input to start with (it grows as a response needs)

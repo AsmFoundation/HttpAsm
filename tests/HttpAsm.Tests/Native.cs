@@ -3317,6 +3317,76 @@ internal static unsafe partial class Native
     /// </remarks>
     [LibraryImport(Libc, EntryPoint = "setrlimit", SetLastError = true)]
     internal static partial int SetRlimit(int resource, in Rlimit limit);
+
+    /// <summary>ssize_t sendmsg(int fd, const struct msghdr *msg, int flags) - (M4 step 6b) what .NET's Socket cannot
+    /// send: a UDP_SEGMENT train (GSO), several datagrams in one send that the kernel cuts, which reaches a socket with
+    /// UDP_GRO whole, its first datagram deciding the SO_REUSEPORT group's choice for all of them (the server's hand-over
+    /// tests).</summary>
+    /// <param name="fd">The socket's descriptor (Socket.Handle).</param>
+    /// <param name="message">struct msghdr (56 octets on x86-64): the name, the iovecs, the control.</param>
+    /// <param name="flags">MSG_* (0).</param>
+    /// <returns>The octets sent, or -1 with errno set (EINVAL: segments the kernel refuses - more than 64, or one but the
+    /// last shorter than the segment size).</returns>
+    [LibraryImport(Libc, EntryPoint = "sendmsg", SetLastError = true)]
+    internal static partial nint SendMessage(int fd, byte* message, int flags);
+
+    /// <summary>struct mallinfo2 mallinfo2(void) (glibc 2.33) - (M4 step 6b) the C library's heap in use, every arena's
+    /// (the server's workers allocate from arenas of their own): a test that bounds what a server keeps after it answered
+    /// reads it before and after.</summary>
+    /// <returns>The counters.</returns>
+    [LibraryImport(Libc, EntryPoint = "mallinfo2")]
+    internal static partial Mallinfo2 MallocInfo();
+
+    /// <summary>The octets the C library's heap holds in use: allocated chunks of every arena (uordblks) and the mapped
+    /// ones (hblkhd: allocations past the mmap threshold).</summary>
+    /// <returns>The octets.</returns>
+    internal static ulong HeapInUse()
+    {
+        Mallinfo2 m = MallocInfo();
+        return (ulong)m.Uordblks + (ulong)m.Hblkhd;
+    }
+
+    /// <summary>pid_t gettid(void) (glibc 2.30) - (M4 step 6b) the calling thread's kernel ID, its /proc/self/task entry:
+    /// a test that names its thread for a moment (its comm, which threads it creates inherit) finds the server's workers
+    /// by that name, and itself by this.</summary>
+    /// <returns>The thread's ID.</returns>
+    [LibraryImport(Libc, EntryPoint = "gettid")]
+    internal static partial int Gettid();
+}
+
+/// <summary>glibc's struct mallinfo2 (malloc.h, 2.33): ten size_t counters.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct Mallinfo2
+{
+    /// <summary>Octets the arenas took from the system (sbrk and their mappings).</summary>
+    public nuint Arena;
+
+    /// <summary>Free chunks.</summary>
+    public nuint Ordblks;
+
+    /// <summary>Free fastbin chunks.</summary>
+    public nuint Smblks;
+
+    /// <summary>Mapped chunks.</summary>
+    public nuint Hblks;
+
+    /// <summary>Octets in mapped chunks.</summary>
+    public nuint Hblkhd;
+
+    /// <summary>Unused (always 0).</summary>
+    public nuint Usmblks;
+
+    /// <summary>Octets in free fastbin chunks.</summary>
+    public nuint Fsmblks;
+
+    /// <summary>Octets in allocated chunks.</summary>
+    public nuint Uordblks;
+
+    /// <summary>Octets in free chunks.</summary>
+    public nuint Fordblks;
+
+    /// <summary>The top chunk's releasable octets.</summary>
+    public nuint Keepcost;
 }
 
 /// <summary>struct rlimit on Linux x64: the soft limit, then the hard one (RLIM_INFINITY = ~0).</summary>

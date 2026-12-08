@@ -10,7 +10,10 @@
  * connection carrying a deferred request and an upload whose head continues in a CONTINUATION
  * frame, whose 20 KB body comes in two DATA frames and which ends with trailers; and one asking
  * for an answer whose 64 KB head takes CONTINUATION frames and for a 256 KiB answer past its
- * stream's first window (the rest waits, copied, for the WINDOW_UPDATE that follows); then the
+ * stream's first window (the rest waits, copied, for the WINDOW_UPDATE that follows); (M4 step
+ * 6b) then HTTP over QUIC on the same server's UDP side (options.quic; quic_peer.h's client of the
+ * library's own QUIC connection): an hq-interop request over IPv4, and a deferred one answered
+ * with 256 KiB from another thread over IPv6 (outcome 14 when QUIC did not serve); then the
  * httpasm client's own requests (a small answer, one whose 64 KB head outgrows the client's
  * input, a 256 KiB one, and one whose own 5 KB head outgrows its output), the stop and the
  * destroy. Then HTTPS (M2 step 5): a second server under a TLS configuration (tickets issued),
@@ -83,9 +86,30 @@
  *      other's poll stays armed (io_uring), every listener rests, and the rest's end arms only
  *      what is not armed already; the waiting request is answered all the same.
  *
+ * (M4 step 6b) The scenario ends with two QUIC requests (IPv4, then IPv6; outcome 14 when either
+ * goes unserved). A failure QUIC recovers from - one send the kernel refused, one receive
+ * interrupted or out of memory, the microsecond wait missing for good - must leave them served:
+ * there outcome 14 fails the child as a hang does (quic_must_serve), where elsewhere it is the
+ * evidence that the failure reached the datapath.
+ *   5. (M4 step 6b) The datapath's own rules, under the conditions they answer, each in one child
+ *      that must serve the scenario whole: a route that cannot segment (the supervisor reads each
+ *      sendmmsg call's messages and refuses every one asking for GSO with EIO, as the kernel does
+ *      on a device without checksum offload: the worker must send them datagram by datagram and
+ *      ask for no segmentation after the flush that met the refusal); a full send buffer on such
+ *      a route (one run of messages refused with EAGAIN: its rest dropped, not sent from its next
+ *      message; the next run taken in part: its rest sent again from its next message); and
+ *      every deferred answer's first call refused for memory (the exchange
+ *      answerable again: a second call must succeed, over HTTP/1.1, HTTP/2 and QUIC). The
+ *      send-path children also read every message's ECN field (its IP_TOS or IPV6_TCLASS cmsg):
+ *      never CE - a sender never marks it (RFC 3168 5) - nor ECT(1) or any DSCP bit (the server
+ *      marks ECT(0) alone), and ECT(0) at least once (the server's ECN testing, RFC 9000 13.4.2).
+ *
  * Exit status: 0 when every child ended by itself and the exhaustion checks held; 1 with the
  * failing ones listed. "faults exhaustion" (M4 step 6a) runs part 3 alone, in seconds: the quick
- * check of a change to the listeners' resting (mutation testing's).
+ * check of a change to the listeners' resting (mutation testing's). (M4 step 6b) "faults sweep
+ * NAME" runs one entry of part 4 whole and "faults lasting NAME" one call of part 2, by the names
+ * the reports print: a mutation run's judges of one datapath's failures; "faults gso", "faults
+ * eagain" and "faults defer-nomem" run part 5's checks one by one.
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -117,7 +141,19 @@
 
 #include "httpasm.h"
 #include "online_pki.h"
+#include "quic_peer.h"                  /* (M4 step 6b) the scenario's QUIC client, and the server's QUIC configuration */
 #include "revocation.h"
+
+/* (M4 step 6b) A QUIC step's whole time (quic_peer.h's qp_get): a loopback handshake and request take milliseconds;
+ * under a lasting failure that keeps QUIC from serving, each step waits this long, within the child's 20 s. */
+#define QUIC_STEP_MS 2000
+
+#ifndef SYS_epoll_pwait2
+#define SYS_epoll_pwait2 441                /* (Linux 5.11; older C library headers lack its name) */
+#endif
+#ifndef UDP_SEGMENT
+#define UDP_SEGMENT 103                     /* (M4 step 6b) GSO's cmsg type at IPPROTO_UDP (linux/udp.h; Linux 4.18) */
+#endif
 
 /* ---- 1. The allocator: glibc's own entry points, with a countdown. */
 extern void *__libc_malloc(size_t);
@@ -187,6 +223,12 @@ static int fail_step = -1;
 static uintptr_t fail_site;
 static long fail_call;
 
+/* fail_next_here: (M4 step 6b) non-zero when this thread's next allocation is to fail, once -
+ * armed by respond_later around a deferred answer's first call (part 5), cleared by the failure
+ * or by respond_later after the call. Thread-local: only the answering thread's own allocation
+ * fails, whatever the worker allocates meanwhile. */
+static _Thread_local int fail_next_here;
+
 /* site_call: counts one call from the return address `address` in step s's table, and returns
  * which call of that site this is (1-based), or 0 when the table is full. Lock-free: the worker
  * and an answering thread allocate at once. A slot is claimed by compare-and-swap from 0, so
@@ -219,6 +261,12 @@ static long site_call(int s, uintptr_t address)
 static int fails(const void *caller)
 {
     atomic_fetch_add(&allocations, 1);
+    if (fail_next_here) {
+        /* (M4 step 6b) part 5's deferred answer: its thread's next allocation fails, once (respond_later) */
+        fail_next_here = 0;
+        errno = ENOMEM;
+        return 1;
+    }
     if (main_thread) {
         if (++main_allocations != main_fail_at)
             return 0;
@@ -408,13 +456,45 @@ static uint16_t scenario_flags;
 /* /big's answer: large enough that the output grows and the client's input does too. */
 static uint8_t big_body[256 << 10];
 
+/* defer_nomem: (M4 step 6b) non-zero in part 5's deferred-answer check (defer_check): every
+ * deferred answer's first call meets an allocation failure, and an answer refused for memory is
+ * given again (respond_later). Set in the parent before the child's fork, inherited. */
+static int defer_nomem;
+
+/* defer_counts: (M4 step 6b) in memory shared with the parent during defer_check: [0] the
+ * deferred answers refused for memory, [1] those the second call then gave. */
+static _Atomic long *defer_counts;
+
+/* respond_later: a deferred exchange's answer of 200, from its own thread (answer_later,
+ * answer_big_later). Its result is ignored: under injection the answer may be refused, and the
+ * connection then ends with the server. (M4 step 6b) Under defer_nomem the call's first
+ * allocation fails (fail_next_here), and an answer refused for memory (-ENOMEM) is given again,
+ * as a pool that retries would: a refusal that posted nothing must leave the exchange answerable
+ * (exchange.asm), so the second call must succeed - defer_check counts both.
+ *   exchange  the deferred exchange; fields, count  its fields; body, length  its body. */
+static void respond_later(httpasm_exchange *exchange, const httpasm_field *fields, size_t count, const uint8_t *body,
+                          size_t length)
+{
+    if (!defer_nomem) {
+        httpasm_exchange_respond(exchange, 200, fields, count, body, length);
+        return;
+    }
+    fail_next_here = 1;
+    int r = httpasm_exchange_respond(exchange, 200, fields, count, body, length);
+    fail_next_here = 0;                         /* (a call that allocated nothing leaves it armed) */
+    if (r != -ENOMEM)
+        return;
+    atomic_fetch_add(&defer_counts[0], 1);
+    if (httpasm_exchange_respond(exchange, 200, fields, count, body, length) == 0)
+        atomic_fetch_add(&defer_counts[1], 1);
+}
+
 /* answer_later: answers a deferred exchange from this thread, with a field, as a handler's
- * worker pool would. Its result is ignored: under injection the answer may be refused, and the
- * connection then ends with the server. Returns NULL. */
+ * worker pool would (respond_later). Returns NULL. */
 static void *answer_later(void *exchange)
 {
     static const httpasm_field field = { (const uint8_t *)"x-later", (const uint8_t *)"yes", 7, 3, 0, 0, 0 };
-    httpasm_exchange_respond(exchange, 200, &field, 1, (const uint8_t *)"later", 5);
+    respond_later(exchange, &field, 1, (const uint8_t *)"later", 5);
     return NULL;
 }
 
@@ -422,7 +502,7 @@ static void *answer_later(void *exchange)
  * output when the worker appends it. Returns NULL. */
 static void *answer_big_later(void *exchange)
 {
-    httpasm_exchange_respond(exchange, 200, NULL, 0, big_body, sizeof big_body);
+    respond_later(exchange, NULL, 0, big_body, sizeof big_body);
     return NULL;
 }
 
@@ -958,6 +1038,9 @@ static int cleartext_steps(void)
      * is the same code for both families, and under a lasting accept4 failure each connection waits its
      * second - the scenario's waits are already near the child's 20 s alarm.) */
     o.address6[15] = 1;
+    /* (M4 step 6b) QUIC beside TCP: every failure the sweeps make reaches the UDP sockets' opening, the steering
+     * program's attach, the QUIC state's allocations, the datagrams' receives and sends, and the microsecond waits too. */
+    o.quic = qp_server_config();
     /* Each connection below is a step of its own (step_enter before it): the other threads'
      * allocations are keyed by step and call site (fails), and exchange_raw returns only once
      * the server closed the connection, so a step's allocations never spill into the next. */
@@ -992,6 +1075,25 @@ static int cleartext_steps(void)
     exchange_raw(port, h2_more, h2_more_length);
     step_enter("HTTP/2 /large-head and /big past its window");
     exchange_raw(port, h2_window, h2_window_length);
+    /* (M4 step 6b) HTTP over QUIC (hq-interop), the same server's UDP side (quic_peer.h's client): a request answered
+     * at once over IPv4, then - only when that one was served, as the online steps below: under a failure that keeps QUIC
+     * from serving, each would wait its whole QUIC_STEP_MS within the child's 20 s - one deferred and answered with
+     * big_body from another thread over IPv6 (the answer posted to the worker, sent past the initial window). */
+    static uint8_t quic_answer[sizeof big_body];
+    /* (the IPv4 request's target is 300 octets, past a QUIC stream's own room for its request line - HQ_INLINE, 192 -,
+     * so its buffer grows (hq.asm): an allocation the sweeps fail in turn, as every other; answered "ok" as "/" is) */
+    static char long_target[301];
+    if (long_target[0] == 0) {
+        long_target[0] = '/';
+        memset(long_target + 1, 'q', sizeof long_target - 2);
+    }
+    step_enter("QUIC GET a 300-octet target over IPv4");
+    long quic = qp_get(0, port, long_target, quic_answer, sizeof quic_answer, QUIC_STEP_MS, NULL);
+    step_enter("QUIC GET /defer-big over IPv6");
+    if (quic == 2)
+        quic = qp_get(1, port, "/defer-big", quic_answer, sizeof quic_answer, QUIC_STEP_MS, NULL);
+    /* (reported after the steps below, which run whatever QUIC did: their outcomes stay the TCP side's) */
+    int quic_result = quic == (long)sizeof big_body ? 0 : 14;
     step_enter("the client's requests");
     int result = 0;
     httpasm_client *c = httpasm_client_connect(htonl(INADDR_LOOPBACK), port, 3000, &error);
@@ -1019,7 +1121,7 @@ static int cleartext_steps(void)
     step_enter("the server's stop and destroy");
     httpasm_server_stop(s);
     httpasm_server_destroy(s);
-    return result;
+    return result != 0 ? result : quic_result;
 }
 
 /* https_steps: the scenario's HTTPS half (this file's header): a server under
@@ -1297,7 +1399,7 @@ static int fail_syscall(int nr, int err)
 /* outcomes[k]: how many children ended with scenario() returning k (0: the whole scenario,
  * 1-4: the cleartext step whose API reported the failure, 5-8: the HTTPS step's, 9-10: the trust
  * stores' load and load_system, 11: the CRL store's load, 12: a fetch, 13: an online
- * verification, 100: the filter could not be installed) - the evidence that the injected failures reach the library
+ * verification, 14: (M4 step 6b) a QUIC request, 100: the filter could not be installed) - the evidence that the injected failures reach the library
  * rather than passing unnoticed. SCENARIO_PARTIAL (99) is never counted: judge fails it. */
 static long outcomes[101];
 
@@ -1310,8 +1412,17 @@ static long outcomes[101];
 /* child_cpu_most: the most CPU seconds any child used, reported as the margin under the limit. */
 static double child_cpu_most;
 
+/* quic_must_serve: (M4 step 6b) non-zero while the children being judged fail a call QUIC must
+ * recover from - a sweep entry's or a lasting call's quic (a send the kernel refused once, a
+ * receive interrupted, the microsecond wait missing): a child whose QUIC steps then went unserved
+ * (outcome 14) fails, as a hang does, where any other run counts outcome 14 as the evidence
+ * that its failure reached the datapath. Set by sweep(), the lasting loop and "faults call"; the
+ * one reader is judge(). */
+static int quic_must_serve;
+
 /* judge: a child's end, from wait4. Returns 0 when it ended by itself (any exit status but
- * SCENARIO_PARTIAL, counted in outcomes) within the CPU limit, else -1 with *how describing it. */
+ * SCENARIO_PARTIAL, counted in outcomes; outcome 14 only while quic_must_serve is clear) within
+ * the CPU limit, else -1 with *how describing it. */
 static int judge(int status, const struct rusage *usage, char *how, size_t how_size)
 {
     if (WIFSIGNALED(status)) {
@@ -1327,6 +1438,11 @@ static int judge(int status, const struct rusage *usage, char *how, size_t how_s
         child_cpu_most = cpu;
     if (cpu > CHILD_CPU_LIMIT) {
         snprintf(how, how_size, "spun: %.2f s of CPU (the limit is %.1f s)", cpu, CHILD_CPU_LIMIT);
+        return -1;
+    }
+    /* (M4 step 6b) a failure QUIC recovers from must leave its steps served (quic_must_serve) */
+    if (quic_must_serve && WEXITSTATUS(status) == 14) {
+        snprintf(how, how_size, "QUIC did not recover from the failure: its steps went unserved (outcome 14)");
         return -1;
     }
     if (WEXITSTATUS(status) <= 100)
@@ -1817,6 +1933,162 @@ static _Atomic long *notify_seen;           /* a counting run's calls, in memory
                                                parent (failing runs run side by side, so each
                                                counts in its own notify_calls) */
 
+/* (M4 step 6b) Part 5's send-path checks: the supervisor answers sendmmsg by a rule instead of by
+ * count. notify_gso: a call whose first message carries UDP_SEGMENT fails with EIO, as a route
+ * that cannot segment refuses it (the kernel's udp_send_skb: a device without checksum offload,
+ * or IPsec), and a call holding such a message further on sends the messages before it - the
+ * supervisor makes that call itself, for its caller, as the kernel sends what precedes a refused
+ * message and returns their count. notify_eagain (with notify_gso): the first call of two
+ * messages or more that the GSO rule lets through fails with EAGAIN instead, as a full socket
+ * buffer refuses a run; and the next such call (none asking for GSO) is taken in part - its first
+ * message alone, as by a buffer that fills after it. */
+static int notify_gso;
+static int notify_eagain;
+
+/* gso_counts: in memory shared with the parent during a send-path check (datapath_check), by
+ * GSO_*: the calls refused for GSO; those refused once the send area had been flushed again since
+ * the first refusal (a worker that kept asking for segmentation); the runs refused with EAGAIN;
+ * the calls made inside a run refused with EAGAIN (its rest sent, not dropped); the runs the
+ * kernel took in part (notify_eagain's second run of two messages or more: its first message
+ * alone); the calls after such a partial send that did not go on from the next message (the
+ * run's rest not sent again); and, over every message of every call whatever its answer, those
+ * whose ECN cmsg asks for ECT(0), and those asking for anything but ECT(0) or Not-ECT (ecn_of). */
+enum { GSO_REFUSED, GSO_LATE, GSO_EAGAIN, GSO_INSIDE, GSO_PARTIAL, GSO_RESUMED_ELSEWHERE, GSO_ECT0, GSO_ECN_WRONG,
+       GSO_COUNTS };
+static _Atomic long *gso_counts;
+
+/* The GSO rule's memory of the calls before, the supervisor's alone (one thread answers them all,
+ * in order): the last call's message vector (the library's flush sends its send area's messages
+ * in order, every call past the one before, so a call at or below the last one's address begins a
+ * new flush - and the first refusal's flush over, gso_settled is set: from then on the worker has
+ * seen the refusal and must ask for no segmentation); and the EAGAIN-refused run's vector, from
+ * eagain_from to eagain_to, while the call after it is still to be judged (eagain_open). */
+static uintptr_t gso_last_vec;
+static int gso_settled;
+static uintptr_t eagain_from, eagain_to;
+static int eagain_open;
+/* (and the partially sent run's next message, where the call after it must begin, while that call is still to be
+ * judged: partial_open) */
+static uintptr_t partial_next;
+static int partial_open;
+
+/* carries_segment: whether a message's control holds a UDP_SEGMENT cmsg (a GSO send). Reads the
+ * caller's memory directly: the supervisor is a thread of the process whose call it answers, and
+ * that call waits for the answer, so its messages stay as they are.
+ *   m  the message's header. Returns 1 when it asks for segmentation, else 0. */
+static int carries_segment(struct msghdr *m)
+{
+    for (struct cmsghdr *c = CMSG_FIRSTHDR(m); c != NULL; c = CMSG_NXTHDR(m, c))
+        if (c->cmsg_level == IPPROTO_UDP && c->cmsg_type == UDP_SEGMENT)
+            return 1;
+    return 0;
+}
+
+/* ecn_of: the TOS / traffic class a message's control asks for - its IP_TOS or IPV6_TCLASS cmsg's
+ * int, whose low two bits are the datagram's ECN field (RFC 3168 5: 0 Not-ECT, 2 ECT(0), 1 ECT(1),
+ * 3 CE) and whose other six the DSCP. Reads the caller's memory directly, as carries_segment does.
+ *   m  the message's header. Returns the int whole, or -1 when the message carries neither cmsg
+ *      (the socket's own TOS then: udp.asm writes one into every message, so none is expected). */
+static int ecn_of(struct msghdr *m)
+{
+    for (struct cmsghdr *c = CMSG_FIRSTHDR(m); c != NULL; c = CMSG_NXTHDR(m, c)) {
+        if ((c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_TOS)
+            || (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == IPV6_TCLASS)) {
+            int value;
+            memcpy(&value, CMSG_DATA(c), sizeof value);     /* (CMSG_DATA need not be aligned for an int) */
+            return value;
+        }
+    }
+    return -1;
+}
+
+/* gso_answer: the supervisor's answer to one sendmmsg call under notify_gso (and notify_eagain),
+ * written into *response (its id already set): EIO for a first message asking for GSO, EAGAIN for
+ * the one run notify_eagain refuses, the count the supervisor's own call sent for the messages
+ * before one asking for GSO, else the call let through (SECCOMP_USER_NOTIF_FLAG_CONTINUE). Counts
+ * into gso_counts, and judges each call against the ones before (the flush rule, the run's rest).
+ *   request  the notification (args: the socket, the vector, its length, the flags). */
+static void gso_answer(const struct seccomp_notif *request, struct seccomp_notif_resp *response)
+{
+    struct mmsghdr *vec = (struct mmsghdr *)(uintptr_t)request->data.args[1];
+    unsigned vlen = (unsigned)request->data.args[2];
+    uintptr_t at = (uintptr_t)vec;
+    /* every message's ECN field, read before any answer: a refused call's messages are built as the others are, and a
+     * mark the kernel would never send is still the worker's choice (the U7 survivor of step 6b's mutation run marked
+     * every datagram CE, and loopback carried it to a client whose congestion response only slowed the tests) */
+    for (unsigned i = 0; i < vlen; i++) {
+        int tos = ecn_of(&vec[i].msg_hdr);
+        if (tos == 2)
+            atomic_fetch_add(&gso_counts[GSO_ECT0], 1);
+        else if (tos != 0 && tos != -1)
+            atomic_fetch_add(&gso_counts[GSO_ECN_WRONG], 1);    /* CE, ECT(1), or a DSCP bit */
+    }
+    if (atomic_load(&gso_counts[GSO_REFUSED]) > 0 && at <= gso_last_vec)
+        gso_settled = 1;                        /* a flush after the first refusal's */
+    if (eagain_open) {
+        /* the call after the refused run: the flush must go on past the run (ha_udp_flush's .drop_run), not
+         * from the run's next message */
+        if (at > eagain_from && at < eagain_to)
+            atomic_fetch_add(&gso_counts[GSO_INSIDE], 1);
+        eagain_open = 0;
+    }
+    if (partial_open) {
+        /* the call after a run the kernel took in part: the rest of that run, from its next message (ha_udp_flush
+         * sends again what a short count left) */
+        if (at != partial_next)
+            atomic_fetch_add(&gso_counts[GSO_RESUMED_ELSEWHERE], 1);
+        partial_open = 0;
+    }
+    gso_last_vec = at;
+    unsigned first = vlen;
+    for (unsigned i = 0; i < vlen; i++) {
+        if (carries_segment(&vec[i].msg_hdr)) {
+            first = i;
+            break;
+        }
+    }
+    if (first == 0) {
+        atomic_fetch_add(&gso_counts[GSO_REFUSED], 1);
+        if (gso_settled)
+            atomic_fetch_add(&gso_counts[GSO_LATE], 1);
+        response->error = -EIO;
+        return;
+    }
+    if (notify_eagain && vlen >= 2 && atomic_load(&gso_counts[GSO_EAGAIN]) == 0) {
+        atomic_fetch_add(&gso_counts[GSO_EAGAIN], 1);
+        eagain_from = at;
+        eagain_to = at + (uintptr_t)vlen * sizeof *vec;
+        eagain_open = 1;
+        response->error = -EAGAIN;
+        return;
+    }
+    if (notify_eagain && vlen >= 2 && first == vlen && atomic_load(&gso_counts[GSO_PARTIAL]) == 0) {
+        /* the next run of two messages or more: the kernel takes its first message alone (the buffer full after it) -
+         * the supervisor's own call sends it and the count answers */
+        int sent = sendmmsg((int)request->data.args[0], vec, 1, (int)request->data.args[3]);
+        if (sent < 0) {
+            response->error = -errno;
+            return;
+        }
+        atomic_fetch_add(&gso_counts[GSO_PARTIAL], 1);
+        partial_next = at + sizeof *vec;
+        partial_open = 1;
+        response->val = sent;
+        return;
+    }
+    if (first < vlen) {
+        /* the messages before the one asking for GSO go, as the kernel sends them before its refusal: this thread
+         * is not under the filter (start_supervised), so its own call reaches the kernel */
+        int sent = sendmmsg((int)request->data.args[0], vec, first, (int)request->data.args[3]);
+        if (sent < 0)
+            response->error = -errno;
+        else
+            response->val = sent;
+        return;
+    }
+    response->flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
+}
+
 /* supervise: the supervisor's loop: waits for the listener (installing the filter takes
  * nothing from this thread), then answers every notification until the listener ends with the
  * process. Its two records are static: an allocation here would be counted with the
@@ -1857,7 +2129,9 @@ static void *supervise(void *unused)
             atomic_store(notify_seen, k);           /* counting: the parent reads it */
         memset(response, 0, sizes.seccomp_notif_resp);
         response->id = request->id;
-        if (k == notify_fail_at)
+        if (notify_gso)
+            gso_answer(request, response);          /* (M4 step 6b) part 5: by the send-path rule */
+        else if (k == notify_fail_at)
             response->error = -notify_err;
         else
             response->flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
@@ -1905,7 +2179,11 @@ static void start_supervised(long unused)
  * leaves a server partly started; the CPU count with workers 0; io_uring's calls on a server
  * asking for io_uring), whether the HTTPS steps run first (https: a call the cleartext
  * steps make more than SWEEP_LIMIT times would otherwise never fail inside the TLS layers), and
- * whether the trust stores' step does (trust: their file reads are read's calls too). */
+ * whether the trust stores' step does (trust: their file reads are read's calls too); (M4 step
+ * 6b) and whether the QUIC steps must still be served under the failure (quic: a transient
+ * failure of the UDP datapath - a send the kernel refused, a receive interrupted - is QUIC's to
+ * recover from, by its retransmissions or the server's own retry: a child whose QUIC steps then
+ * failed - outcome 14 - fails the sweep, as a hang does). */
 struct sweep_entry {
     int nr;
     int err;
@@ -1914,6 +2192,7 @@ struct sweep_entry {
     const char *name;
     int https;
     int trust;
+    int quic;
 };
 
 /* The entry sweep() is running, and its count: for configure_call and report_call. */
@@ -1935,7 +2214,8 @@ static void report_call(long i, const char *how)
 
 /* sweep: counts entry's calls in one supervised run, then fails each of the first
  * SWEEP_LIMIT in a run of its own (run_parallel). Returns the runs whose child did not end by
- * itself (each printed), and adds the runs made to *runs. */
+ * itself (each printed; with the entry's quic set, one whose QUIC steps went unserved too), and
+ * adds the runs made to *runs. */
 static int sweep(const struct sweep_entry *entry, long *runs)
 {
     char how[128];
@@ -1943,6 +2223,8 @@ static int sweep(const struct sweep_entry *entry, long *runs)
     scenario_flags = entry->flags;
     scenario_https_first = entry->https;
     scenario_trust_first = entry->trust;
+    /* the counting run fails nothing, so its QUIC steps must be served whatever the entry */
+    quic_must_serve = entry->quic;
     notify_nr = entry->nr;
     notify_err = entry->err;
     notify_fail_at = 0;
@@ -1962,6 +2244,7 @@ static int sweep(const struct sweep_entry *entry, long *runs)
     scenario_flags = 0;
     scenario_https_first = 0;
     scenario_trust_first = 0;
+    quic_must_serve = 0;
     return failed;
 }
 
@@ -2139,67 +2422,127 @@ static void print_sites(int runs)
  *   "faults alloc-main N"              the N-th allocation of the scenario's thread fails;
  *   "faults alloc-other STEP SITE N"   call N from SITE (OBJECT+OFFSET) in step STEP fails,
  *                                      as a failing child's report names it;
- *   "faults sites"                     the count runs' step sites, with their calls. */
+ *   "faults sites"                     the count runs' step sites, with their calls.
+ * Modes that run children as the whole run does, one part's piece alone:
+ *   "faults call NAME K"               part 4's entry NAME with its K-th call failing;
+ *   "faults sweep NAME"                (M4 step 6b) part 4's entry NAME whole;
+ *   "faults lasting NAME"              (M4 step 6b) part 2's call NAME;
+ *   "faults gso", "faults eagain"      (M4 step 6b) part 5's send-path checks;
+ *   "faults defer-nomem"               (M4 step 6b) part 5's deferred-answer check;
+ *   "faults exhaustion"                (M4 step 6a) part 3 whole. */
 /* sweep_entries: section 4 of main's run, the k-th call of each system call the server, the
  * client and the scenario make, with the errnos those calls can see: the transient ones (EINTR,
  * EAGAIN, a peer gone) as well as the lasting ones section 2 tries. At file scope so that
  * `faults call NAME K` (main) can repeat one of their runs by its name. */
 static const struct sweep_entry sweep_entries[] = {
-    { SYS_socket, EMFILE, 1, 0, "socket EMFILE", 0, 0 },
-    { SYS_setsockopt, ENOMEM, 1, 0, "setsockopt ENOMEM", 0, 0 },
-    { SYS_bind, EADDRINUSE, 1, 0, "bind EADDRINUSE", 0, 0 },
-    { SYS_listen, ENOBUFS, 1, 0, "listen ENOBUFS", 0, 0 },
-    { SYS_getsockname, ENOBUFS, 1, 0, "getsockname ENOBUFS", 0, 0 },
-    { SYS_epoll_create1, EMFILE, 1, 0, "epoll_create1 EMFILE", 0, 0 },
-    { SYS_epoll_ctl, ENOMEM, 1, 0, "epoll_ctl ENOMEM", 0, 0 },
-    { SYS_epoll_wait, EINTR, 1, 0, "epoll_wait EINTR", 0, 0 },
-    { SYS_eventfd2, EMFILE, 1, 0, "eventfd2 EMFILE", 0, 0 },
-    { SYS_accept4, ECONNABORTED, 1, 0, "accept4 ECONNABORTED", 0, 0 },
-    { SYS_accept4, EINTR, 1, 0, "accept4 EINTR", 0, 0 },
-    { SYS_accept4, ENFILE, 1, 0, "accept4 ENFILE", 0, 0 },
-    { SYS_accept4, ENOBUFS, 1, 0, "accept4 ENOBUFS", 0, 0 },
-    { SYS_accept4, ENOMEM, 1, 0, "accept4 ENOMEM", 0, 0 },
-    { SYS_recvfrom, EINTR, 1, 0, "recvfrom EINTR", 0, 0 },
-    { SYS_recvfrom, EAGAIN, 1, 0, "recvfrom EAGAIN", 0, 0 },
-    { SYS_recvfrom, ECONNRESET, 1, 0, "recvfrom ECONNRESET", 0, 0 },
-    { SYS_sendto, EINTR, 1, 0, "sendto EINTR", 0, 0 },
-    { SYS_sendto, EAGAIN, 1, 0, "sendto EAGAIN", 0, 0 },
-    { SYS_sendto, EPIPE, 1, 0, "sendto EPIPE", 0, 0 },
-    { SYS_sendmsg, EINTR, 1, 0, "sendmsg EINTR", 0, 0 },
-    { SYS_sendmsg, EAGAIN, 1, 0, "sendmsg EAGAIN", 0, 0 },
-    { SYS_sendmsg, EPIPE, 1, 0, "sendmsg EPIPE", 0, 0 },
-    { SYS_connect, ECONNREFUSED, 1, 0, "connect ECONNREFUSED", 0, 0 },
-    { SYS_poll, EINTR, 1, 0, "poll EINTR", 0, 0 },
-    { SYS_poll, ENOMEM, 1, 0, "poll ENOMEM", 0, 0 },
-    { SYS_clock_gettime, EINVAL, 1, 0, "clock_gettime EINVAL (the system call: the library's deadlines)", 0, 0 },
-    { SYS_getsockopt, ENOBUFS, 1, 0, "getsockopt ENOBUFS", 0, 0 },
-    { SYS_shutdown, ENOTCONN, 1, 0, "shutdown ENOTCONN", 0, 0 },
-    { SYS_read, EAGAIN, 1, 0, "read EAGAIN", 0, 0 },
-    { SYS_clone3, EAGAIN, 2, 0, "clone3 EAGAIN (two workers)", 0, 0 },
-    { SYS_sched_getaffinity, EINVAL, 0, 0, "sched_getaffinity EINVAL (one worker per CPU)", 0, 0 },
-    { SYS_io_uring_setup, ENOMEM, 1, HTTPASM_SERVER_URING, "io_uring_setup ENOMEM", 0, 0 },
-    { SYS_io_uring_setup, ENOMEM, 2, HTTPASM_SERVER_URING, "io_uring_setup ENOMEM (two workers: one on epoll)", 0, 0 },
-    { SYS_mmap, ENOMEM, 1, HTTPASM_SERVER_URING, "mmap ENOMEM (io_uring)", 0, 0 },
+    { SYS_socket, EMFILE, 1, 0, "socket EMFILE", 0, 0, 0 },
+    { SYS_setsockopt, ENOMEM, 1, 0, "setsockopt ENOMEM", 0, 0, 0 },
+    { SYS_bind, EADDRINUSE, 1, 0, "bind EADDRINUSE", 0, 0, 0 },
+    { SYS_listen, ENOBUFS, 1, 0, "listen ENOBUFS", 0, 0, 0 },
+    { SYS_getsockname, ENOBUFS, 1, 0, "getsockname ENOBUFS", 0, 0, 0 },
+    { SYS_epoll_create1, EMFILE, 1, 0, "epoll_create1 EMFILE", 0, 0, 0 },
+    { SYS_epoll_ctl, ENOMEM, 1, 0, "epoll_ctl ENOMEM", 0, 0, 0 },
+    { SYS_epoll_wait, EINTR, 1, 0, "epoll_wait EINTR", 0, 0, 0 },
+    { SYS_eventfd2, EMFILE, 1, 0, "eventfd2 EMFILE", 0, 0, 0 },
+    { SYS_accept4, ECONNABORTED, 1, 0, "accept4 ECONNABORTED", 0, 0, 0 },
+    { SYS_accept4, EINTR, 1, 0, "accept4 EINTR", 0, 0, 0 },
+    { SYS_accept4, ENFILE, 1, 0, "accept4 ENFILE", 0, 0, 0 },
+    { SYS_accept4, ENOBUFS, 1, 0, "accept4 ENOBUFS", 0, 0, 0 },
+    { SYS_accept4, ENOMEM, 1, 0, "accept4 ENOMEM", 0, 0, 0 },
+    { SYS_recvfrom, EINTR, 1, 0, "recvfrom EINTR", 0, 0, 0 },
+    { SYS_recvfrom, EAGAIN, 1, 0, "recvfrom EAGAIN", 0, 0, 0 },
+    { SYS_recvfrom, ECONNRESET, 1, 0, "recvfrom ECONNRESET", 0, 0, 0 },
+    { SYS_sendto, EINTR, 1, 0, "sendto EINTR", 0, 0, 0 },
+    { SYS_sendto, EAGAIN, 1, 0, "sendto EAGAIN", 0, 0, 0 },
+    { SYS_sendto, EPIPE, 1, 0, "sendto EPIPE", 0, 0, 0 },
+    { SYS_sendmsg, EINTR, 1, 0, "sendmsg EINTR", 0, 0, 0 },
+    { SYS_sendmsg, EAGAIN, 1, 0, "sendmsg EAGAIN", 0, 0, 0 },
+    { SYS_sendmsg, EPIPE, 1, 0, "sendmsg EPIPE", 0, 0, 0 },
+    { SYS_connect, ECONNREFUSED, 1, 0, "connect ECONNREFUSED", 0, 0, 0 },
+    { SYS_poll, EINTR, 1, 0, "poll EINTR", 0, 0, 0 },
+    { SYS_poll, ENOMEM, 1, 0, "poll ENOMEM", 0, 0, 0 },
+    { SYS_clock_gettime, EINVAL, 1, 0, "clock_gettime EINVAL (the system call: the library's deadlines)", 0, 0, 0 },
+    { SYS_getsockopt, ENOBUFS, 1, 0, "getsockopt ENOBUFS", 0, 0, 0 },
+    { SYS_shutdown, ENOTCONN, 1, 0, "shutdown ENOTCONN", 0, 0, 0 },
+    { SYS_read, EAGAIN, 1, 0, "read EAGAIN", 0, 0, 0 },
+    { SYS_clone3, EAGAIN, 2, 0, "clone3 EAGAIN (two workers)", 0, 0, 0 },
+    { SYS_sched_getaffinity, EINVAL, 0, 0, "sched_getaffinity EINVAL (one worker per CPU)", 0, 0, 0 },
+    { SYS_io_uring_setup, ENOMEM, 1, HTTPASM_SERVER_URING, "io_uring_setup ENOMEM", 0, 0, 0 },
+    { SYS_io_uring_setup, ENOMEM, 2, HTTPASM_SERVER_URING, "io_uring_setup ENOMEM (two workers: one on epoll)", 0, 0, 0 },
+    { SYS_mmap, ENOMEM, 1, HTTPASM_SERVER_URING, "mmap ENOMEM (io_uring)", 0, 0, 0 },
+    /* (M4 step 6b) QUIC's datapath: the UDP sockets' batched receives and sends (udp.asm: EINTR retried, EAGAIN the
+     * socket drained or full, ENOBUFS a full queue dropped, EIO a route without GSO - its message sent again datagram
+     * by datagram and segmentation off for the start -, EMSGSIZE one message dropped), the workers' microsecond waits
+     * (EINTR no events, ENOSYS epoll_wait from then on), and two workers' steering program attached to their groups */
+    { SYS_recvmmsg, EINTR, 1, 0, "recvmmsg EINTR", 0, 0, 1 },
+    { SYS_recvmmsg, EAGAIN, 1, 0, "recvmmsg EAGAIN", 0, 0, 1 },
+    { SYS_recvmmsg, ENOMEM, 1, 0, "recvmmsg ENOMEM", 0, 0, 1 },
+    { SYS_sendmmsg, EINTR, 1, 0, "sendmmsg EINTR", 0, 0, 1 },
+    { SYS_sendmmsg, EAGAIN, 1, 0, "sendmmsg EAGAIN", 0, 0, 1 },
+    { SYS_sendmmsg, ENOBUFS, 1, 0, "sendmmsg ENOBUFS", 0, 0, 1 },
+    { SYS_sendmmsg, EIO, 1, 0, "sendmmsg EIO (a route without GSO)", 0, 0, 1 },
+    { SYS_sendmmsg, EMSGSIZE, 1, 0, "sendmmsg EMSGSIZE", 0, 0, 1 },
+    { SYS_epoll_pwait2, EINTR, 1, 0, "epoll_pwait2 EINTR", 0, 0, 1 },
+    { SYS_epoll_pwait2, ENOSYS, 1, 0, "epoll_pwait2 ENOSYS (a kernel before 5.11)", 0, 0, 1 },
+    { SYS_setsockopt, ENOMEM, 2, 0, "setsockopt ENOMEM (two workers: the steering program)", 0, 0, 0 },
+    { SYS_recvmmsg, EINTR, 1, HTTPASM_SERVER_URING, "recvmmsg EINTR (io_uring)", 0, 0, 1 },
+    { SYS_recvmmsg, ENOMEM, 1, HTTPASM_SERVER_URING, "recvmmsg ENOMEM (io_uring)", 0, 0, 1 },
     /* HTTPS first: the TLS layers' own calls among each one's first SWEEP_LIMIT (records read
      * into tlsc.tin and the client's, sent from tout and the engine's output, close_notify's
      * shutdown, the handshakes' draws) */
-    { SYS_recvfrom, EINTR, 1, 0, "recvfrom EINTR (HTTPS first)", 1, 0 },
-    { SYS_recvfrom, EAGAIN, 1, 0, "recvfrom EAGAIN (HTTPS first)", 1, 0 },
-    { SYS_recvfrom, ECONNRESET, 1, 0, "recvfrom ECONNRESET (HTTPS first)", 1, 0 },
-    { SYS_sendto, EINTR, 1, 0, "sendto EINTR (HTTPS first)", 1, 0 },
-    { SYS_sendto, EAGAIN, 1, 0, "sendto EAGAIN (HTTPS first)", 1, 0 },
-    { SYS_sendto, EPIPE, 1, 0, "sendto EPIPE (HTTPS first)", 1, 0 },
-    { SYS_shutdown, ENOTCONN, 1, 0, "shutdown ENOTCONN (HTTPS first)", 1, 0 },
-    { SYS_getrandom, EINTR, 1, 0, "getrandom EINTR", 1, 0 },
-    { SYS_getrandom, EIO, 1, 0, "getrandom EIO", 1, 0 },
-    { SYS_recvfrom, EINTR, 1, HTTPASM_SERVER_URING, "recvfrom EINTR (HTTPS first, io_uring)", 1, 0 },
+    { SYS_recvfrom, EINTR, 1, 0, "recvfrom EINTR (HTTPS first)", 1, 0, 0 },
+    { SYS_recvfrom, EAGAIN, 1, 0, "recvfrom EAGAIN (HTTPS first)", 1, 0, 0 },
+    { SYS_recvfrom, ECONNRESET, 1, 0, "recvfrom ECONNRESET (HTTPS first)", 1, 0, 0 },
+    { SYS_sendto, EINTR, 1, 0, "sendto EINTR (HTTPS first)", 1, 0, 0 },
+    { SYS_sendto, EAGAIN, 1, 0, "sendto EAGAIN (HTTPS first)", 1, 0, 0 },
+    { SYS_sendto, EPIPE, 1, 0, "sendto EPIPE (HTTPS first)", 1, 0, 0 },
+    { SYS_shutdown, ENOTCONN, 1, 0, "shutdown ENOTCONN (HTTPS first)", 1, 0, 0 },
+    { SYS_getrandom, EINTR, 1, 0, "getrandom EINTR", 1, 0, 0 },
+    { SYS_getrandom, EIO, 1, 0, "getrandom EIO", 1, 0, 0 },
+    { SYS_recvfrom, EINTR, 1, HTTPASM_SERVER_URING, "recvfrom EINTR (HTTPS first, io_uring)", 1, 0, 0 },
     /* the trust stores' loaders (M3 step 6b), their step first */
-    { SYS_openat, EMFILE, 1, 0, "openat EMFILE (trust stores first)", 0, 1 },
-    { SYS_openat, ENOENT, 1, 0, "openat ENOENT (trust stores first)", 0, 1 },
-    { SYS_read, EINTR, 1, 0, "read EINTR (trust stores first)", 0, 1 },
-    { SYS_read, EIO, 1, 0, "read EIO (trust stores first)", 0, 1 },
-    { SYS_getdents64, EINTR, 1, 0, "getdents64 EINTR (trust stores first)", 0, 1 },
-    { SYS_getdents64, EIO, 1, 0, "getdents64 EIO (trust stores first)", 0, 1 },
+    { SYS_openat, EMFILE, 1, 0, "openat EMFILE (trust stores first)", 0, 1, 0 },
+    { SYS_openat, ENOENT, 1, 0, "openat ENOENT (trust stores first)", 0, 1, 0 },
+    { SYS_read, EINTR, 1, 0, "read EINTR (trust stores first)", 0, 1, 0 },
+    { SYS_read, EIO, 1, 0, "read EIO (trust stores first)", 0, 1, 0 },
+    { SYS_getdents64, EINTR, 1, 0, "getdents64 EINTR (trust stores first)", 0, 1, 0 },
+    { SYS_getdents64, EIO, 1, 0, "getdents64 EIO (trust stores first)", 0, 1, 0 },
+};
+
+/* lasting_call: one system call failed on every call for a whole child's scenario (part 2 of
+ * the run): nr and err as sweep_entry's, name as the report prints it, and (M4 step 6b) quic
+ * non-zero when QUIC must still be served under it (quic_must_serve) - a datapath that cannot
+ * read or send at all ends the QUIC steps unserved, and outcome 14 is then the evidence - and
+ * flags the scenario's server options (HTTPASM_SERVER_URING: the call under io_uring). */
+struct lasting_call {
+    int nr;
+    int err;
+    const char *name;
+    int quic;
+    uint16_t flags;
+};
+
+/* lasting_calls: part 2's list, at file scope so "faults lasting NAME" can run one alone. */
+static const struct lasting_call lasting_calls[] = {
+    { SYS_socket, EMFILE, "socket EMFILE", 0, 0 },         { SYS_bind, EADDRINUSE, "bind EADDRINUSE", 0, 0 },
+    { SYS_listen, ENOBUFS, "listen ENOBUFS", 0, 0 },       { SYS_setsockopt, ENOMEM, "setsockopt ENOMEM", 0, 0 },
+    { SYS_epoll_create1, EMFILE, "epoll_create1 EMFILE", 0, 0 }, { SYS_epoll_ctl, ENOMEM, "epoll_ctl ENOMEM", 0, 0 },
+    { SYS_eventfd2, EMFILE, "eventfd2 EMFILE", 0, 0 },     { SYS_accept4, EMFILE, "accept4 EMFILE", 0, 0 },
+    { SYS_recvfrom, ENOMEM, "recvfrom ENOMEM", 0, 0 },     { SYS_sendto, ENOBUFS, "sendto ENOBUFS", 0, 0 },
+    { SYS_sendmsg, ENOBUFS, "sendmsg ENOBUFS", 0, 0 },     { SYS_connect, ECONNREFUSED, "connect ECONNREFUSED", 0, 0 },
+    { SYS_clone3, EAGAIN, "clone3 EAGAIN", 0, 0 },         { SYS_clone, EAGAIN, "clone EAGAIN", 0, 0 },
+    { SYS_shutdown, ENOTCONN, "shutdown ENOTCONN", 0, 0 }, { SYS_timerfd_create, EMFILE, "timerfd_create EMFILE", 0, 0 },
+    { SYS_poll, ENOMEM, "poll ENOMEM", 0, 0 },             { SYS_clock_gettime, EINVAL, "clock_gettime EINVAL", 0, 0 },
+    { SYS_getrandom, ENOSYS, "getrandom ENOSYS (no TLS handshake can draw)", 0, 0 },
+    { SYS_openat, EACCES, "openat EACCES (no trust store reads)", 0, 0 },
+    { SYS_getdents64, EIO, "getdents64 EIO (no directory lists)", 0, 0 },
+    /* (M4 step 6b) QUIC's: no datagram ever read, none ever sent (both end the QUIC steps unserved), and no
+     * microsecond wait - epoll_wait in milliseconds instead, under which QUIC must still be served. The reads
+     * again under io_uring, whose polls a resting socket must not arm (worker_main's .uring_udp): one armed
+     * at once would complete at once, its read fail at once, a core spun for the whole scenario */
+    { SYS_recvmmsg, ENOMEM, "recvmmsg ENOMEM", 0, 0 },     { SYS_sendmmsg, ENOBUFS, "sendmmsg ENOBUFS", 0, 0 },
+    { SYS_epoll_pwait2, ENOSYS, "epoll_pwait2 ENOSYS", 1, 0 },
+    { SYS_recvmmsg, ENOMEM, "recvmmsg ENOMEM (io_uring)", 0, HTTPASM_SERVER_URING },
 };
 
 /* exhaustion_all: part 3 (this file's header) whole - the exhaustion on both backends, with the default and a
@@ -2213,6 +2556,145 @@ static int exhaustion_all(void)
            + stop_while_resting(0, "epoll") + stop_while_resting(HTTPASM_SERVER_URING, "io_uring");
 }
 
+/* shared_longs: count longs in memory this process shares with the children it forks after (a
+ * check's counts, written by a child's threads, read here once it ended). Returns them zeroed, or
+ * NULL (printed) when the kernel refuses the mapping. */
+static _Atomic long *shared_longs(int count)
+{
+    void *p = mmap(NULL, sizeof(_Atomic long) * (size_t)count, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) {
+        perror("faults: mmap");
+        return NULL;
+    }
+    return p;                                   /* (an anonymous mapping starts zeroed) */
+}
+
+/* datapath_check: (M4 step 6b) part 5's send-path check: the scenario whole in one supervised
+ * child whose sendmmsg calls meet a route that cannot segment (notify_gso: every message asking
+ * for GSO refused with EIO, as the kernel refuses it) - and with eagain, one run of two messages
+ * or more refused with EAGAIN as a full socket buffer refuses it, and the next taken in part
+ * (notify_eagain). Every step must be served all the same (udp.asm sends a refused message's
+ * datagrams one by one, QUIC's recovery sends a dropped run again), the worker must stop asking
+ * for segmentation once it met the refusal (QW_GSO_OFF: only messages already queued in that
+ * flush may meet it after), a refused run's rest must be dropped, not sent from its next message
+ * (.drop_run: the rest would meet the same full buffer), and a partly taken run's rest sent again
+ * from its next message. Needs notify_seen mapped (the supervisor counts into it).
+ *   eagain  non-zero: the full buffer's run too. Returns 0 when it held, else -1 (printed). */
+static int datapath_check(int eagain)
+{
+    char how[128];
+    const char *name = eagain ? "a full send buffer on a route that cannot segment" : "a route that cannot segment";
+    gso_counts = shared_longs(GSO_COUNTS);
+    if (gso_counts == NULL)
+        return -1;
+    notify_nr = SYS_sendmmsg;
+    notify_err = 0;
+    notify_fail_at = 0;
+    atomic_store(notify_seen, 0);
+    notify_gso = 1;
+    notify_eagain = eagain;
+    quic_must_serve = 1;
+    long whole = outcomes[0];
+    int r = in_child(start_supervised, 0, how, sizeof how);
+    notify_gso = 0;
+    notify_eagain = 0;
+    quic_must_serve = 0;
+    notify_nr = -1;
+    long refused = atomic_load(&gso_counts[GSO_REFUSED]), late = atomic_load(&gso_counts[GSO_LATE]);
+    long runs = atomic_load(&gso_counts[GSO_EAGAIN]), inside = atomic_load(&gso_counts[GSO_INSIDE]);
+    long partial = atomic_load(&gso_counts[GSO_PARTIAL]), elsewhere = atomic_load(&gso_counts[GSO_RESUMED_ELSEWHERE]);
+    long ect0 = atomic_load(&gso_counts[GSO_ECT0]), wrong_ecn = atomic_load(&gso_counts[GSO_ECN_WRONG]);
+    munmap((void *)gso_counts, sizeof(_Atomic long) * GSO_COUNTS);
+    gso_counts = NULL;
+    if (r != 0) {
+        fprintf(stderr, "faults: %s: %s\n", name, how);
+        return -1;
+    }
+    if (outcomes[0] == whole) {
+        fprintf(stderr, "faults: %s: the scenario did not run whole\n", name);
+        return -1;
+    }
+    if (refused == 0) {
+        fprintf(stderr, "faults: %s: no send asked for GSO - nothing was tried\n", name);
+        return -1;
+    }
+    if (late != 0) {
+        fprintf(stderr, "faults: %s: %ld of the %ld sends refused for GSO came in a later flush than the first refusal's "
+                "(the worker kept asking for segmentation)\n", name, late, refused);
+        return -1;
+    }
+    if (eagain && runs == 0) {
+        fprintf(stderr, "faults: %s: no send of two messages or more - no run was refused\n", name);
+        return -1;
+    }
+    if (inside != 0) {
+        fprintf(stderr, "faults: %s: the flush went on inside the run refused with EAGAIN (its rest sent, not dropped)\n",
+                name);
+        return -1;
+    }
+    if (eagain && partial == 0) {
+        fprintf(stderr, "faults: %s: no second send of two messages or more - no run was taken in part\n", name);
+        return -1;
+    }
+    if (elsewhere != 0) {
+        fprintf(stderr, "faults: %s: the send after a run the kernel took in part did not go on from its next message "
+                "(the run's rest not sent again)\n", name);
+        return -1;
+    }
+    if (wrong_ecn != 0) {
+        fprintf(stderr, "faults: %s: %ld messages asked for an ECN field other than Not-ECT or ECT(0), or for DSCP bits "
+                "(a sender never marks CE, RFC 3168 5; the server marks ECT(0) alone)\n", name, wrong_ecn);
+        return -1;
+    }
+    if (ect0 == 0) {
+        fprintf(stderr, "faults: %s: no message asked for ECT(0) - the server's ECN testing (RFC 9000 13.4.2) never "
+                "marked\n", name);
+        return -1;
+    }
+    printf("faults: %s: the scenario served whole; %ld sends refused for GSO, all in the flush that met the first%s; "
+           "%ld messages marked ECT(0), none CE, ECT(1) or DSCP\n", name, refused,
+           eagain ? "; one run refused with EAGAIN, its rest dropped; one taken in part, its rest sent again" : "", ect0);
+    return 0;
+}
+
+/* defer_check: (M4 step 6b) part 5's deferred-answer check: the scenario whole in one child
+ * whose every deferred answer's first call meets an allocation failure and is given again
+ * (defer_nomem, respond_later) - HTTP/1.1's, HTTP/2's and QUIC's /defer and /defer-big. A refusal
+ * that posted nothing must leave the exchange answerable (exchange.asm), so every second call must
+ * succeed and every step be served. Returns 0 when it held, else -1 (printed). */
+static int defer_check(void)
+{
+    char how[128];
+    defer_counts = shared_longs(2);
+    if (defer_counts == NULL)
+        return -1;
+    defer_nomem = 1;
+    quic_must_serve = 1;
+    long whole = outcomes[0];
+    int r = in_child(configure_nothing, 0, how, sizeof how);
+    defer_nomem = 0;
+    quic_must_serve = 0;
+    long refused = atomic_load(&defer_counts[0]), answered = atomic_load(&defer_counts[1]);
+    munmap((void *)defer_counts, sizeof(_Atomic long) * 2);
+    defer_counts = NULL;
+    if (r != 0) {
+        fprintf(stderr, "faults: deferred answers refused for memory: %s\n", how);
+        return -1;
+    }
+    if (outcomes[0] == whole) {
+        fprintf(stderr, "faults: deferred answers refused for memory: the scenario did not run whole\n");
+        return -1;
+    }
+    if (refused == 0 || answered != refused) {
+        fprintf(stderr, "faults: deferred answers refused for memory: %ld refused, %ld of them answered by a second call\n",
+                refused, answered);
+        return -1;
+    }
+    printf("faults: deferred answers refused for memory: the scenario served whole; %ld refused, each answered by a second "
+           "call\n", refused);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     int failures = 0;
@@ -2221,6 +2703,11 @@ int main(int argc, char **argv)
     build_messages();
     if (build_tls() != 0) {
         fprintf(stderr, "faults: the library refused the HTTPS configurations\n");
+        return 1;
+    }
+    /* (M4 step 6b) QUIC's configurations, once, before any count (children inherit them as made) */
+    if (qp_setup() != 0) {
+        fprintf(stderr, "faults: the library refused the QUIC configurations\n");
         return 1;
     }
     if (build_trust() != 0)
@@ -2267,6 +2754,7 @@ int main(int argc, char **argv)
         scenario_flags = entry->flags;
         scenario_https_first = entry->https;
         scenario_trust_first = entry->trust;
+        quic_must_serve = entry->quic;     /* judged as the sweep judges it */
         notify_nr = entry->nr;
         notify_err = entry->err;
         notify_fail_at = atol(argv[3]);
@@ -2274,6 +2762,62 @@ int main(int argc, char **argv)
         printf("faults: %s, call %s failing: %s\n", entry->name, argv[3], r == 0 ? "the child ended by itself" : how);
         return r == 0 ? 0 : 1;
     }
+    if (argc == 3 && strcmp(argv[1], "sweep") == 0) {
+        /* faults sweep NAME: (M4 step 6b) one entry of the sweep (section 4) whole - its count, then
+         * each of its first SWEEP_LIMIT calls failing in a run of its own - and nothing else: a
+         * mutation run's judge of one datapath's failures, seconds instead of the whole program's
+         * minutes. Exit 0 when every child ended by itself (and served QUIC, for a quic entry). */
+        const struct sweep_entry *entry = NULL;
+        for (size_t i = 0; i < sizeof sweep_entries / sizeof sweep_entries[0]; i++)
+            if (strcmp(sweep_entries[i].name, argv[2]) == 0)
+                entry = &sweep_entries[i];
+        if (entry == NULL) {
+            fprintf(stderr, "faults: no sweep entry is named '%s'\n", argv[2]);
+            return 1;
+        }
+        notify_seen = mmap(NULL, sizeof *notify_seen, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+        if (notify_seen == MAP_FAILED) {
+            perror("faults: mmap");
+            return 1;
+        }
+        long runs = 0;
+        int failed = sweep(entry, &runs);
+        printf("faults: %s swept (%ld runs): %d children did not end by themselves; QUIC requests unserved: %ld\n", entry->name,
+               runs, failed, outcomes[14]);
+        return failed == 0 ? 0 : 1;
+    }
+    if (argc == 3 && strcmp(argv[1], "lasting") == 0) {
+        /* faults lasting NAME: (M4 step 6b) one call of part 2 by its name, failing on every call
+         * for a whole child's scenario, judged as part 2 judges it. Exit 0 when the child ended by
+         * itself (and served QUIC, for a quic call); the child's outcome is printed. */
+        const struct lasting_call *call = NULL;
+        for (size_t i = 0; i < sizeof lasting_calls / sizeof lasting_calls[0]; i++)
+            if (strcmp(lasting_calls[i].name, argv[2]) == 0)
+                call = &lasting_calls[i];
+        if (call == NULL) {
+            fprintf(stderr, "faults: no lasting call is named '%s'\n", argv[2]);
+            return 1;
+        }
+        quic_must_serve = call->quic;
+        scenario_flags = call->flags;
+        int r = in_child(set_syscall, (long)call->nr << 16 | call->err, how, sizeof how);
+        int outcome = -1;
+        for (int k = 0; k <= 100; k++)
+            if (outcomes[k] != 0)
+                outcome = k;
+        printf("faults: %s failing on every call: %s (the scenario's outcome: %d)\n", call->name,
+               r == 0 ? "the child ended by itself" : how, outcome);
+        return r == 0 ? 0 : 1;
+    }
+    if (argc == 2 && (strcmp(argv[1], "gso") == 0 || strcmp(argv[1], "eagain") == 0)) {
+        /* faults gso, faults eagain: (M4 step 6b) part 5's send-path checks alone */
+        notify_seen = shared_longs(1);
+        if (notify_seen == NULL)
+            return 1;
+        return datapath_check(strcmp(argv[1], "eagain") == 0) == 0 ? 0 : 1;
+    }
+    if (argc == 2 && strcmp(argv[1], "defer-nomem") == 0)
+        return defer_check() == 0 ? 0 : 1;     /* (M4 step 6b) part 5's deferred-answer check alone */
     if (argc == 2 && strcmp(argv[1], "exhaustion") == 0)
         return exhaustion_all() == 0 ? 0 : 1;      /* faults exhaustion: part 3 alone (seconds, not minutes) */
     if (argc == 2 && strcmp(argv[1], "sites") == 0) {
@@ -2305,29 +2849,19 @@ int main(int argc, char **argv)
     printf("faults: each of %ld allocations of the scenario's thread failed in turn, and each of %ld calls from the others' "
            "%ld step sites: %d children did not end by themselves\n", main_allocation_count, planned, seen_count, failures);
 
-    static const struct { int nr; int err; const char *name; } calls[] = {
-        { SYS_socket, EMFILE, "socket EMFILE" },         { SYS_bind, EADDRINUSE, "bind EADDRINUSE" },
-        { SYS_listen, ENOBUFS, "listen ENOBUFS" },       { SYS_setsockopt, ENOMEM, "setsockopt ENOMEM" },
-        { SYS_epoll_create1, EMFILE, "epoll_create1 EMFILE" }, { SYS_epoll_ctl, ENOMEM, "epoll_ctl ENOMEM" },
-        { SYS_eventfd2, EMFILE, "eventfd2 EMFILE" },     { SYS_accept4, EMFILE, "accept4 EMFILE" },
-        { SYS_recvfrom, ENOMEM, "recvfrom ENOMEM" },     { SYS_sendto, ENOBUFS, "sendto ENOBUFS" },
-        { SYS_sendmsg, ENOBUFS, "sendmsg ENOBUFS" },     { SYS_connect, ECONNREFUSED, "connect ECONNREFUSED" },
-        { SYS_clone3, EAGAIN, "clone3 EAGAIN" },         { SYS_clone, EAGAIN, "clone EAGAIN" },
-        { SYS_shutdown, ENOTCONN, "shutdown ENOTCONN" }, { SYS_timerfd_create, EMFILE, "timerfd_create EMFILE" },
-        { SYS_poll, ENOMEM, "poll ENOMEM" },             { SYS_clock_gettime, EINVAL, "clock_gettime EINVAL" },
-        { SYS_getrandom, ENOSYS, "getrandom ENOSYS (no TLS handshake can draw)" },
-        { SYS_openat, EACCES, "openat EACCES (no trust store reads)" },
-        { SYS_getdents64, EIO, "getdents64 EIO (no directory lists)" },
-    };
     int syscall_failures = 0;
-    for (size_t i = 0; i < sizeof calls / sizeof calls[0]; i++) {
-        if (in_child(set_syscall, (long)calls[i].nr << 16 | calls[i].err, how, sizeof how) != 0) {
-            fprintf(stderr, "faults: %s: %s\n", calls[i].name, how);
+    for (size_t i = 0; i < sizeof lasting_calls / sizeof lasting_calls[0]; i++) {
+        quic_must_serve = lasting_calls[i].quic;
+        scenario_flags = lasting_calls[i].flags;
+        if (in_child(set_syscall, (long)lasting_calls[i].nr << 16 | lasting_calls[i].err, how, sizeof how) != 0) {
+            fprintf(stderr, "faults: %s: %s\n", lasting_calls[i].name, how);
             syscall_failures++;
         }
     }
-    printf("faults: %zu system calls failed in turn: %d children did not end by themselves\n", sizeof calls / sizeof calls[0],
-           syscall_failures);
+    quic_must_serve = 0;
+    scenario_flags = 0;
+    printf("faults: %zu system calls failed in turn: %d children did not end by themselves\n",
+           sizeof lasting_calls / sizeof lasting_calls[0], syscall_failures);
     /* 4. The k-th call of each system call (sweep_entries). */
     /* Not swept, measured 2026-11-26: io_uring_enter, whose completions run as the caller's
      * task work, which the notification's wait holds back - even a counting run, failing
@@ -2350,14 +2884,18 @@ int main(int argc, char **argv)
         fprintf(stderr, "faults: %ld supervised children could not install the filter\n", outcomes[100] - before_sweep);
         sweep_failures++;
     }
+    /* 5. (M4 step 6b) The datapath's own rules under the conditions they answer: a route that cannot segment,
+     * a full send buffer, a deferred answer refused for memory. */
+    int datapath_failures = (datapath_check(0) != 0) + (datapath_check(1) != 0) + (defer_check() != 0);
 
     printf("faults: the children's scenarios: %ld whole, %ld refused at create, %ld at start, %ld at the client's connect, "
            "%ld at its send; HTTPS: %ld at create, %ld at start, %ld at the client's TLS connect, %ld at its send; trust "
-           "stores: %ld at load, %ld at load_system; CRL stores: %ld at load; fetches: %ld; online verifications: %ld; %ld "
-           "without a filter; the most CPU a child used: %.2f s (the limit is %.1f s)\n",
+           "stores: %ld at load, %ld at load_system; CRL stores: %ld at load; fetches: %ld; online verifications: %ld; QUIC "
+           "requests: %ld; %ld without a filter; the most CPU a child used: %.2f s (the limit is %.1f s)\n",
            outcomes[0], outcomes[1], outcomes[2], outcomes[3], outcomes[4], outcomes[5], outcomes[6], outcomes[7], outcomes[8],
-           outcomes[9], outcomes[10], outcomes[11], outcomes[12], outcomes[13], outcomes[100], child_cpu_most, CHILD_CPU_LIMIT);
+           outcomes[9], outcomes[10], outcomes[11], outcomes[12], outcomes[13], outcomes[14], outcomes[100], child_cpu_most,
+           CHILD_CPU_LIMIT);
 
     int exhausted = exhaustion_all();
-    return failures + syscall_failures + sweep_failures + exhausted == 0 ? 0 : 1;
+    return failures + syscall_failures + sweep_failures + datapath_failures + exhausted == 0 ? 0 : 1;
 }

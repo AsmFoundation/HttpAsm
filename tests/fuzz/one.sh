@@ -94,13 +94,16 @@ case "$name" in
     mapfile -t refs < <(codec_objects "$name" "$work/refs" clang "${refcflags[@]}")
     includes=(-I "$(codec_include "$name" "$work/refs")")
     ;;
-  server|client|server_tls|client_tls|fetch|crl_load|online)
+  server|client|server_tls|client_tls|fetch|crl_load|online|quic_server|quic_heap|quic_table)
     # The whole library, not only cpu_abi.o: the drivers (server.c), the client (client.c), the
     # fetcher over it and the CRL file loader (fetch.c, crl_load.c: M3 step 7d), the online
     # verification over the fetcher (online.c: 7d's second part) are what these fuzzers are for. The SDK's
     # libc stubs (asm/stubs/) stay out: the real libc is linked. The HTTPS twins (M2 step 5:
     # server.c and client.c compiled with FUZZ_TLS) take their cleartext twin's seeds and
-    # dictionary: the inputs are the same plaintext, the first octet's two more bits aside.
+    # dictionary: the inputs are the same plaintext, the first octet's two more bits aside. (M4 step 6b)
+    # quic_server, the server's QUIC datapath through a UDP socket, as server's is through TCP; quic_heap,
+    # the driver's timer heap called directly (timers.o: internal to the library); quic_table, the driver's
+    # connection ID table through its hidden test entry points (quic_driver.o).
     mapfile -t refs < <(find src/HttpAsm/obj/Fuzz -name '*.o' -not -path '*/stubs/*' -not -name 'cpu_abi.o' | sort)
     case "$name" in server_tls) twin=server ;; client_tls) twin=client ;; esac
     ;;

@@ -2076,6 +2076,14 @@ endstruc
 ; httpasm_struct_size(92) reports it, so httpasm.h's HTTPASM_QUIC_CONNECTION_SIZE is checked too.
 HTTPASM_QUIC_CONNECTION_SIZE    equ 8960
 
+; httpasm_quic_state's answers (httpasm.h's HTTPASM_QUIC_STATE_*; the core's conn.inc names them QC_*): the
+; driver (M4 step 6b) frees a connection once it is CLOSED.
+HTTPASM_QUIC_STATE_HANDSHAKE    equ 0
+HTTPASM_QUIC_STATE_CONNECTED    equ 1
+HTTPASM_QUIC_STATE_CLOSING      equ 2       ; we closed: our CONNECTION_CLOSE answers what comes
+HTTPASM_QUIC_STATE_DRAINING     equ 3       ; the peer closed: nothing is sent
+HTTPASM_QUIC_STATE_CLOSED       equ 4
+
 ; The handshake messages (RFC 9846 4): their types, the messages an extension may appear in (the
 ; columns of 4.3's table, as bits), and the extensions the library knows, by index into
 ; httpasm_tls_extensions (tls/extensions.asm's table maps each type to its index).

@@ -515,8 +515,14 @@ internal static class QuicPump
 /// </summary>
 internal sealed unsafe class QuicWorld : IDisposable
 {
+    /// <summary>A world whose roles configure "h3" - every test before M4 step 6b - or the protocols given.</summary>
+    /// <param name="protocols">(M4 step 6b) A ProtocolNameList's contents (<see cref="Protocols.List"/>) both roles
+    /// configure instead of "h3": the server's datapath tests speak "hq-interop", the first application the server runs
+    /// over QUIC; null: "h3".</param>
+    public QuicWorld(byte[]? protocols = null) => Alpn = new NativeOctets(protocols ?? TlsQuic.H3);
+
     /// <summary>The protocols both roles configure.</summary>
-    public NativeOctets Alpn { get; } = new(TlsQuic.H3);
+    public NativeOctets Alpn { get; }
 
     /// <summary>The resumption world.</summary>
     public TlsTickets Tickets { get; } = new();

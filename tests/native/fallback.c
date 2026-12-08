@@ -18,6 +18,12 @@
  * start with -EAFNOSUPPORT and listen on nothing (no IPv4 listener of its left running either:
  * the port answers no connection).
  *
+ * Then (M4 step 6b) a kernel without epoll_pwait2 (before Linux 5.11, or a seccomp profile that does not know it): a
+ * third filter refuses it with ENOSYS. A QUIC server - whose workers wait with epoll_pwait2 for QUIC's microsecond timers
+ * - must take the refusal as epoll_wait in milliseconds for the rest of its start: a 1 MiB answer over QUIC (quic_peer.h's
+ * client), which its pacer's timers let out, must come whole, and the idle server must sleep, not retry the refused call
+ * at every turn (its CPU over a quiet window).
+ *
  * Usage: fallback
  * Exit status: 0 when both held: the server came up on epoll and answered 200 with its body, and
  * the IPv6 cases came out as above; 1 when not (printed); 2 when a filter could not be installed
@@ -40,15 +46,101 @@
 #include <unistd.h>
 
 #include "httpasm.h"
+#include "quic_peer.h"                                  /* (M4 step 6b) the epoll_pwait2 case's QUIC server and client */
 
 static const char body[] = "served on epoll";
 
-/* handler: answers every request 200 with `body`, at once.
+/* (M4 step 6b) The large answer the epoll_pwait2 case asks for over QUIC: 1 MiB, more than an initial window, so the
+ * server's pacer and congestion window hold it back and its timers - waited for in milliseconds once epoll_pwait2 is
+ * refused - must bring the rest. */
+#define BIG_ANSWER (1 << 20)
+static uint8_t big_answer[BIG_ANSWER];
+
+/* handler: answers every request 200 with `body`, at once - (6b) a request for /big with big_answer.
  *   context  unused; exchange  the request. */
 static void handler(void *context, httpasm_exchange *exchange)
 {
     (void)context;
+    const httpasm_request *request = httpasm_exchange_request(exchange);
+    if (request->target_length == 4 && memcmp(request->target, "/big", 4) == 0) {
+        httpasm_exchange_respond(exchange, 200, NULL, 0, big_answer, sizeof big_answer);
+        return;
+    }
     httpasm_exchange_respond(exchange, 200, NULL, 0, (const uint8_t *)body, sizeof body - 1);
+}
+
+/* refuse_epoll_pwait2: (M4 step 6b) installs a third seccomp filter, on every thread of the process, that makes
+ * epoll_pwait2 fail with ENOSYS - a kernel before Linux 5.11, or a seccomp profile that does not know the call - and
+ * allows everything else. Returns 0, or -1 (errno set) when the kernel refused the filter. */
+static int refuse_epoll_pwait2(void)
+{
+    struct sock_filter filter[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 1, 0),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),                  /* another ABI: untouched */
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 441, 0, 1),                /* epoll_pwait2 (__NR_ may be missing from old headers) */
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (ENOSYS & SECCOMP_RET_DATA)),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog program = { .len = sizeof filter / sizeof filter[0], .filter = filter };
+    return (int)syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &program);
+}
+
+/* cpu_ms: the process's CPU time in milliseconds (every thread's: the server's workers too). */
+static double cpu_ms(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t);
+    return (double)t.tv_sec * 1e3 + (double)t.tv_nsec / 1e6;
+}
+
+/* no_pwait2: (M4 step 6b) after refuse_epoll_pwait2's filter: a QUIC server on epoll - whose workers wait with
+ * epoll_pwait2 for QUIC's microsecond timers - takes the refusal as epoll_wait in milliseconds, rounded up, for the rest
+ * of its start: a 1 MiB answer over QUIC, which its timers pace out, comes whole, and the idle server then sleeps (a
+ * worker retrying the refused call at every turn would spin a core: its CPU over a quiet window says).
+ * Returns 0, or 1 on a failed check (printed). */
+static int no_pwait2(void)
+{
+    if (qp_setup() != 0) {
+        fprintf(stderr, "fallback: the QUIC configurations were refused\n");
+        return 1;
+    }
+    memset(big_answer, 'x', sizeof big_answer);
+    httpasm_server_options options;
+    memset(&options, 0, sizeof options);
+    options.handler = handler;
+    options.workers = 1;
+    options.address4 = htonl(INADDR_LOOPBACK);          /* IPv4 alone (the IPv6 filter is still in place) */
+    options.quic = qp_server_config();
+    int error = 0;
+    httpasm_server *server = httpasm_server_create(&options, &error);
+    if (server == NULL || httpasm_server_start(server) != 0) {
+        fprintf(stderr, "fallback: the QUIC server did not start without epoll_pwait2 (create error %d)\n", error);
+        httpasm_server_destroy(server);
+        return 1;
+    }
+    int failed = 0;
+    static uint8_t got[BIG_ANSWER];
+    long n = qp_get(0, httpasm_server_port(server), "/big", got, sizeof got, 15000, NULL);
+    if (n != BIG_ANSWER || memcmp(got, big_answer, sizeof got) != 0) {
+        fprintf(stderr, "fallback: the 1 MiB QUIC answer without epoll_pwait2 did not come whole (%ld)\n", n);
+        failed = 1;
+    }
+    double before = cpu_ms();
+    struct timespec quiet = { 0, 300000000L };
+    nanosleep(&quiet, NULL);
+    double used = cpu_ms() - before;
+    if (used > 60) {
+        fprintf(stderr, "fallback: the idle QUIC server ran %.1f ms of a 300 ms quiet window without epoll_pwait2 (a worker "
+                "retrying the refused call)\n", used);
+        failed = 1;
+    }
+    httpasm_server_destroy(server);
+    if (!failed)
+        printf("fallback: epoll_pwait2 refused by seccomp; the QUIC server waited in milliseconds, sent 1 MiB whole, and "
+               "slept when idle (%.1f ms of CPU in 300 ms)\n", used);
+    return failed;
 }
 
 /* refuse_io_uring: installs a seccomp filter, on every thread of the process (TSYNC), that
@@ -256,5 +348,18 @@ int main(void)
         return 2;
     }
     close(four);
-    return no_ipv6() | failed;
+    failed |= no_ipv6();
+
+    /* (M4 step 6b) A kernel without epoll_pwait2. */
+    if (refuse_epoll_pwait2() != 0) {
+        perror("fallback: seccomp (epoll_pwait2)");
+        return 2;
+    }
+    errno = 0;
+    long pwait2 = syscall(441, -1, NULL, 0, NULL, NULL, 0);
+    if (pwait2 >= 0 || errno != ENOSYS) {
+        fprintf(stderr, "fallback: the epoll_pwait2 filter did not hold (it returned %ld, errno %d)\n", pwait2, errno);
+        return 2;
+    }
+    return no_pwait2() | failed;
 }

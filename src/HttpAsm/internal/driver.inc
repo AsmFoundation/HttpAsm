@@ -161,6 +161,18 @@ struc server
                                 ; httpasm_server_listening reports it only while started)
     .scope_id:          resd 1  ; options.scope_id: address6's interface (a link-local address's)
     .address6:          resb 16 ; options.address6: the IPv6 listeners' address, network order
+    ; (M4 step 6b) QUIC on UDP beside TCP (quic_driver.asm): the caller's configuration (0: TCP
+    ; alone; kept by pointer, each start copies it into every worker's quicw), the limits, and
+    ; this start's worker steering (one secret odd multiplier for every worker's IDs).
+    .quic:              resq 1  ; const httpasm_quic_config *, or 0
+    .quic_connections:  resd 1  ; per worker at most (options.quic_connections, or QD_CONNECTIONS)
+    .quic_retry_above:  resd 1  ; handshakes in progress past which a Retry comes first (0: never)
+    .steer:             resd 1  ; this start's M (odd; 0 with one worker: no steering)
+    .steer_shift:       resd 1  ; S = 32 - the bits that name the workers
+    .port_asked:        resd 1  ; (6b) the options' port: 0 (any) lets a start whose socket finds the
+                                ; kernel's choice taken (EADDRINUSE: UDP's side, IPv6's) try another
+                                ; (HA_PORT_TRIES); a port the caller named is never changed
+    .pad6b:             resd 1
 endstruc
 
 HA_DELIVER_HANDLER  equ 0       ; options.handler, once per request (M1's contract)
@@ -206,8 +218,15 @@ struc exchange
     .body_length:       resq 1
     .trailers:          resq 1  ; httpasm_field[trailer_count]
     .request:           resq 1  ; httpasm_request * (the connection's, or the stream's)
-    .stream:            resq 1  ; HTTP/2: the h2stream; 0 for HTTP/1.1
+    .stream:            resq 1  ; HTTP/2: the h2stream; 0 for HTTP/1.1; (6b) QUIC: the hqstream
+    .kind:              resd 1  ; (M4 step 6b) EK_*: whose exchange - .stream alone no longer tells
+    .pad:               resd 1
 endstruc
+
+; exchange.kind (M4 step 6b): HTTP/1.1 and HTTP/2 kept their test of .stream; a QUIC exchange is
+; told apart first (exchange.asm, server.asm's handle_completions).
+EK_TCP              equ 0       ; HTTP/1.1 or HTTP/2 (.stream says which)
+EK_QUIC             equ 1       ; an application over QUIC: .conn the qconn, .stream the hqstream
 
 X_IDLE              equ 0       ; no request
 X_IN_HANDLER        equ 1       ; the handler runs: respond writes straight into the output
@@ -392,10 +411,22 @@ struc worker
     .pending:           resq 1  ; connections with work for the next submission (conn.u_next)
     .accept_resume:     resq 1  ; monotonic ms when a resting listener is watched again (accept4
                                 ; ran out of descriptors or memory: pause_accept); 0: watched
+    .quic:              resq 1  ; (M4 step 6b) the worker's QUIC state (struc quicw), or 0 without QUIC
     .date:              resb 32 ; IMF-fixdate, 29 octets
     .events:            resb HA_EVENTS * EPOLL_EVENT_SIZE
     .pad:               resd 1
+    ; (M4 step 6b) A whole number of cache lines, the workers' array 64-aligned (httpasm_server_create):
+    ; each worker starts a line of its own, so every qword field is 8-aligned in every worker - the
+    ; size was 1,100 octets until then, which left the odd workers' qwords 4 off: LeakSanitizer could
+    ; not see their pointers (the QUIC fuzzer's first run reported their quicw leaked), and the atomic
+    ; ones split cache lines in some workers (.queue's lock cmpxchg from the threads that post
+    ; answers: a split lock, which locks the bus and which kernels with split-lock detection
+    ; slow down on purpose) - and no two workers' hot fields share a line.
+    alignb 64
 endstruc
+    ; (a whole number of cache lines: the assembler refuses a negative count - never %if over a struc's
+    ; size, which the coverage build's preprocess-only pass cannot evaluate)
+    times -(worker_size % 64 != 0) db 0
 
 ; -----------------------------------------------------------------------------
 ; HTTPS (M2 step 5, tls.asm): a connection's TLS layer, between its socket and the HTTP layers.
@@ -476,8 +507,11 @@ struc completion
     .body_length:       resq 1
     .close:             resd 1  ; HTTP/1.1: the response closes the connection
     .status:            resd 1  ; HTTP/2: the status; 0: httpasm_exchange_refuse's REFUSED_STREAM
+                                ; (6b) QUIC: the status (hq: 2xx sends the body, any other resets)
     .field_count:       resd 1
-    .pad:               resd 1
+    .kind:              resd 1  ; (M4 step 6b) EK_*: a QUIC exchange's answer (.conn the qconn,
+                                ; .stream the hqstream, .body/.body_length the copy) is told apart
+                                ; by it; every completion sets it (they are malloc'd)
 endstruc
 
 ; -----------------------------------------------------------------------------
@@ -603,6 +637,206 @@ HSF_IN_HANDLER      equ 0x0040  ; the handler runs: a finished stream is freed a
 HSF_ANSWERED        equ 0x0080  ; a final response was given (also an early error response)
 HSF_CONTINUE_SENT   equ 0x0100  ; 100 (Continue) went out
 
+; -----------------------------------------------------------------------------
+; (M4 step 6b) QUIC on UDP beside TCP: the UDP datapath (udp.asm), the QUIC driver
+; (quic_driver.asm), the timer heap (timers.asm) and hq-interop, the first application over QUIC
+; (hq.asm). docs/DESIGN.md section 7, M4 step 6.
+; -----------------------------------------------------------------------------
+SYS_sendmsg         equ 46
+SYS_recvmmsg        equ 299
+SYS_sendmmsg        equ 307
+SYS_epoll_pwait2    equ 441     ; Linux 5.11: epoll_wait with a timespec (QUIC's microsecond timers)
+SOCK_DGRAM          equ 2
+IPPROTO_IP          equ 0
+SOL_UDP             equ 17
+UDP_SEGMENT         equ 103     ; a send's segment size: one sendmsg, many datagrams (GSO)
+UDP_GRO             equ 104     ; receive one flow's datagrams as one message, their size in a cmsg
+IP_TOS              equ 1       ; the ECN field's carrier (its low two bits): a send's cmsg, a receive's
+IP_PKTINFO          equ 8       ; the local address a datagram came to / goes from
+IP_MTU_DISCOVER     equ 10
+IP_RECVTOS          equ 13
+IP_PMTUDISC_PROBE   equ 3       ; DF set, the kernel's path-MTU cache not used: DPLPMTUD decides
+IPV6_MTU_DISCOVER   equ 23
+IPV6_RECVPKTINFO    equ 49
+IPV6_PKTINFO        equ 50
+IPV6_RECVTCLASS     equ 66
+IPV6_TCLASS         equ 67
+IPV6_PMTUDISC_PROBE equ 3
+SO_ATTACH_REUSEPORT_CBPF equ 51
+MSG_TRUNC           equ 0x20
+EADDRINUSE          equ 98
+EMSGSIZE            equ 90
+EIO                 equ 5
+CLOCK_MONOTONIC     equ 1       ; QUIC's clock (microseconds; the coarse one ticks in milliseconds)
+SO_BINDTOIFINDEX    equ 62      ; Linux 5.0: bind a socket to an interface by index (close_worker's detach)
+HA_UNBOUND_IFINDEX  equ 0x7FFFFFFF  ; an interface index no interface has: a UDP socket bound to it matches no datagram
+HA_PORT_TRIES       equ 8       ; starts' attempts at a free port when the options asked for any (port 0) and the
+                                ; kernel's choice for one socket was taken for another (UDP's side, IPv6's)
+
+HA_TAG_UDP4         equ 5       ; the worker's IPv4 UDP socket (quicw.udp4)
+HA_TAG_UDP6         equ 6       ; its IPv6 one (quicw.udp6)
+
+; Tunables.
+QD_CONNECTIONS      equ 1024    ; QUIC connections a worker holds at once when the options say 0
+QD_BATCH            equ 32      ; messages one recvmmsg takes
+QD_BUFFER           equ 65536   ; one message's room: a GRO batch is 64 KiB at most
+QD_SENDS            equ 16      ; messages one sendmmsg sends: a burst of one connection each
+QD_SEND_ROOM        equ 65535   ; a burst's room (UDP's largest payload: GSO's whole train)
+QD_SEGMENTS         equ 64      ; datagrams one UDP_SEGMENT send carries at most (UDP_MAX_SEGMENTS)
+QD_EVENTS           equ 64      ; events one receive or expire reports at most
+QD_CONTROL          equ 96      ; a message's control room: GRO/GSO, TOS/TCLASS, PKTINFO cmsgs
+QD_NAME             equ 32      ; a message's address room (sockaddr_in6: 28)
+QD_RECEIVE_BUDGET   equ 8       ; recvmmsg calls a socket's readiness takes before the turn goes on
+QD_STRAYS           equ 1024    ; datagrams handed to a worker at once at most (more are dropped)
+QD_REPLY_BURST      equ 64      ; stateless replies (VN, reset) a worker sends at once at most...
+QD_REPLY_RATE       equ 1000    ; ...refilled at this many a second
+
+; mmsghdr (64 octets): a msghdr (56) and the octets the call moved.
+MMSG_NAME           equ 0
+MMSG_NAMELEN        equ 8
+MMSG_IOV            equ 16
+MMSG_IOVLEN         equ 24
+MMSG_CONTROL        equ 32
+MMSG_CONTROLLEN     equ 40
+MMSG_FLAGS          equ 48
+MMSG_LEN            equ 56
+MMSG_SIZE           equ 64
+
+; The timer heap (timers.asm): a 4-ary min-heap of the worker's connections by qconn.deadline.
+struc qheap
+    .items:             resq 1  ; qconn *[capacity]
+    .count:             resd 1
+    .capacity:          resd 1  ; the worker's connection cap: an insert never grows it
+endstruc
+HA_HEAP_NONE        equ 0xFFFFFFFF      ; qconn.heap_index when not in the heap
+
+; A worker's QUIC state (one allocation per worker, made at create when the options carry a QUIC
+; configuration, freed with the server). The receive and send areas are separate allocations
+; large enough that the C library maps them (pages committed only as they are touched).
+struc quicw
+    .config:            resb httpasm_quic_config_size   ; this worker's copy for this start
+    .table:             resq 1  ; the ID table: qslot[table_mask + 1]
+    .table_mask:        resq 1
+    .table_key:         resq 2  ; SipHash-1-3's key, drawn at each start (client IDs are attacker-chosen)
+    .heap:              resb qheap_size     ; the timer heap (timers.asm)
+    .now:               resq 1  ; CLOCK_MONOTONIC in microseconds, refreshed after every wait
+    .pending:           resq 1  ; connections with something to send this turn (qconn.pending_next)
+    .all:               resq 1  ; every connection the worker holds (qconn.all_next), zombies not
+    .strays:            resq 1  ; datagrams other workers handed over (a lock-free stack of struc stray)
+    .refilled:          resq 1  ; us the reply bucket was last refilled
+    .resume:            resq 1  ; monotonic ms when the UDP sockets are watched again after a receive failed past
+                                ; EAGAIN (ENOMEM: ha_udp_rest), as a resting listener's accept_resume; 0: watched
+    .rx:                resq 1  ; the receive area (QD_BATCH messages: headers, names, controls, buffers)
+    .tx:                resq 1  ; the send area (QD_SENDS messages)
+    .udp4:              resd 1  ; the IPv4 UDP socket, or -1
+    .udp6:              resd 1  ; the IPv6 UDP socket, or -1
+    .conns:             resd 1  ; QUIC connections held
+    .handshakes:        resd 1  ; of them, not CONNECTED yet (quic_retry_above's count)
+    .stray_count:       resd 1  ; strays handed over and not taken yet (atomic; QD_STRAYS at most)
+    .tokens:            resd 1  ; the stateless replies' bucket
+    .tx_count:          resd 1  ; messages queued in the send area
+    .flags:             resd 1  ; QW_*
+    .table_count:       resd 1  ; IDs in the table (kept under three quarters of its slots)
+    .index:             resd 1  ; this worker's index (the one its IDs name under steering)
+    .events:            resb QD_EVENTS * httpasm_quic_event_size
+endstruc
+
+QW_GSO_OFF          equ 0x01    ; a UDP_SEGMENT send failed (EIO: no checksum offload on the route): one
+                                ; datagram a message from then on, for this start
+QW_NO_PWAIT2        equ 0x02    ; epoll_pwait2 was refused (a kernel before 5.11, a seccomp profile without
+                                ; it): epoll_wait's milliseconds, rounded up, for the rest of this start
+
+; An ID table slot (40 octets): linear probing, a removal shifting the cluster back (no tombstones).
+; A slot is indexed as index x 40 (QSLOT_SIZE, checked below against the struc): a QUIC ID's 20 octets,
+; its length and hash, and the 8-aligned pointer need more than 32 - the first draft's 32-octet stride
+; let each slot's pointer overlap the next slot's ID (QuicServerTests found it: a route left to a
+; connection's ID read the neighbour's octets as a qconn).
+struc qslot
+    .id:                resb 20
+    .length:            resb 1  ; the ID's octets; 0: the slot is empty
+    .pad:               resb 3
+    .hash:              resd 1  ; the ID's hash (its low bits are its home slot)
+    .pad2:              resd 1  ; keeps .conn 8-aligned
+    .conn:              resq 1  ; the qconn it routes to
+endstruc
+QSLOT_SIZE          equ 40      ; the stride: index x 5 x 8 (two LEAs), never a shift
+    times -(qslot_size != QSLOT_SIZE) db 0  ; (every index computation in quic_driver.asm assumes it)
+
+QCONN_IDS           equ HTTPASM_QUIC_IDS_MAX + 1    ; our IDs in the table at once at most (the handshake's, issued ones)
+QCONN_ID            equ 24      ; one remembered ID: its length (1), 3 spare, the octets (20)
+
+; A QUIC connection the driver holds: this header, then (64-aligned) the core's connection, then
+; its memory (the configuration's .memory octets). One allocation, freed when the core says CLOSED
+; and no answer from another thread is still owed (a zombie until then).
+struc qconn
+    .worker:            resq 1
+    .quic:              resq 1  ; httpasm_quic_connection *, inside this allocation
+    .deadline:          resq 1  ; the heap's key, us (UINT64_MAX: not in the heap)
+    .pending_next:      resq 1  ; the worker's send list
+    .all_next:          resq 1  ; every connection of the worker (quicw.all): what a stop closes
+    .all_prev:          resq 1
+    .app:               resq 1  ; the application's state (hq.asm's hqconn), or 0 before CONNECTED
+    .heap_index:        resd 1  ; HA_HEAP_NONE when not in the heap
+    .flags:             resd 1  ; QF_*
+    .deferred:          resd 1  ; exchanges whose answers other threads still owe
+    .id_count:          resd 1  ; .ids in use
+    .odcid_length:      resd 1  ; the client's original Destination ID, routed until CONNECTED (0: none)
+    .pad:               resd 1
+    .odcid:             resb 24
+    .ids:               resb QCONN_IDS * QCONN_ID
+endstruc
+QCONN_SIZE          equ (qconn_size + 63) / 64 * 64     ; the core's connection follows, 64-aligned
+
+QF_PENDING          equ 0x01    ; on the worker's send list
+QF_HANDSHAKE        equ 0x02    ; counted in quicw.handshakes (not CONNECTED yet)
+QF_ENDED            equ 0x04    ; the core reported the end (CLOSED, or a closed answer): freed once CLOSED
+QF_ZOMBIE           equ 0x08    ; out of every table and list, its memory kept for answers still owed
+QF_CLOSING          equ 0x10    ; the driver closed it (a stop): nothing new is dispatched
+QF_DISCARD          equ 0x20    ; ended once its close went out (started closing, or closed by force)
+
+; A datagram one worker hands to another (its connection's owner): one allocation, the octets after.
+struc stray
+    .next:              resq 1
+    .path:              resb httpasm_quic_path_size
+    .ecn:               resd 1
+    .size:              resd 1
+endstruc
+
+; hq-interop (hq.asm): a connection's streams, and each request's.
+HQ_INLINE           equ 192     ; a request line's room inside its stream (a longer one grows a buffer)
+
+struc hqconn
+    .streams:           resq 1  ; the streams with a request in progress or an answer unacknowledged
+    .count:             resd 1
+    .pad:               resd 1
+endstruc
+
+struc hqstream
+    .next:              resq 1
+    .prev:              resq 1
+    .conn:              resq 1  ; the qconn
+    .id:                resq 1  ; the QUIC stream
+    .line:              resq 1  ; the request line gathered so far (.inline, or a grown buffer)
+    .line_length:       resd 1
+    .line_capacity:     resd 1
+    .flags:             resd 1  ; HQS_*
+    .status:            resd 1  ; a deferred answer's status, kept until it is written
+    .body:              resq 1  ; the answer's body (a copy, ours until its FIN is acknowledged), or 0
+    .body_length:       resq 1
+    .request:           resb httpasm_request_size
+    .exchange:          resb exchange_size
+    .inline:            resb HQ_INLINE
+endstruc
+
+HQS_DISPATCHED      equ 0x0001  ; the request went to the handler
+HQS_IN_HANDLER      equ 0x0002  ; the handler runs
+HQS_DEFERRED        equ 0x0004  ; an answer from another thread is owed
+HQS_ANSWERED        equ 0x0008  ; the answer was written (or the stream reset)
+HQS_FIN_RECEIVED    equ 0x0010  ; the request's side ended
+HQS_DONE_SENDING    equ 0x0020  ; our side's FIN acknowledged, or our side reset
+HQS_CANCELLED       equ 0x0040  ; detached while deferred (reset, stopped, or the connection gone)
+HQS_REFUSED         equ 0x0080  ; the request was refused unread (a bad line): nothing to dispatch
+
 ; ---- functions shared between the driver's files ----
 extern ha_date_format       ; (rdi = 32-octet buffer) -> the current IMF-fixdate, rax = its second
 extern ha_conn_process      ; (rdi = conn) -> eax 1 when back-pressure stopped it: parse, dispatch, answer
@@ -623,6 +857,7 @@ extern ha_uring_close       ; (rdi = worker): unmaps and closes the ring; .uring
 extern ha_uring_sqe         ; (rdi = worker) -> rax: a zeroed SQE in the ring, submitted next
 extern ha_uring_pending     ; (rdi = conn): onto the pending list (work for the next submission)
 extern ha_uring_enter       ; (rdi = worker, rsi = timeout ms or -1): submit, then wait for a CQE
+extern ha_uring_enter_us    ; (rdi = worker, rsi = timeout us or -1): the same, to the microsecond (6b: QUIC's timers)
 extern ha_uring_conn        ; (rdi = conn, esi = UT_*, edx = res): one completion of a connection
 extern ha_uring_submit      ; (rdi = worker): the SQEs written go to the kernel now, no wait
 extern ha_uring_poll        ; (rdi = worker, esi = fd, edx = tag): POLL_ADD for the listener or eventfd

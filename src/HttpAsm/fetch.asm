@@ -46,7 +46,7 @@ HA_CC_TCHAR         equ 0x01            ; RFC 9110 5.6.2 tchar
 HA_CC_WS            equ 0x08            ; SP or HTAB
 
 ETIMEDOUT           equ 110
-EMSGSIZE            equ 90
+; EMSGSIZE (90): driver.inc's since M4 step 6b (the UDP datapath's)
 
 ; struct addrinfo (glibc, x86-64): the fields the resolver reads
 AI_FAMILY           equ 4

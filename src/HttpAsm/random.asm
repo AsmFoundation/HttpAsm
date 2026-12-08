@@ -15,7 +15,7 @@ default rel
 %include "internal/driver.inc"
 
 SYS_getrandom   equ 318
-EIO             equ 5
+; EIO (5): driver.inc's since M4 step 6b (the UDP datapath's: a route that cannot segment)
 
 section .text
 

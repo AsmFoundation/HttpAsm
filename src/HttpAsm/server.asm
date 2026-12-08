@@ -40,10 +40,42 @@
 ; runs: a deferred exchange may be answered by another thread at any time, also after a stop.
 ; Its response then waits on the queue (the eventfd stays valid to ring) until the next start
 ; handles it, or httpasm_server_destroy frees it.
+;
+; QUIC (M4 step 6b): when the options carry a QUIC configuration, each worker also has a UDP
+; socket per family beside its TCP listener, on the same port (udp.asm), and its QUIC state
+; (quic_driver.asm). Its loop then waits to the microsecond (epoll_pwait2, or io_uring's own
+; timespec): QUIC's timers - a pacer's next send, an acknowledgment's delay - are often well under
+; a millisecond away. A turn's QUIC work comes in two halves: the input (the datagrams other
+; workers handed over, the timers that came due) after the events, the output (every connection
+; with something to send, the turn's answers included, then one sendmmsg per family) after the
+; answers. A stop closes the QUIC connections as the TCP ones: at once when nothing is in progress
+; on them, else when their exchanges end or the grace does; the UDP sockets stay open until the
+; worker exits (the connections' closes leave on them), and are then detached from their
+; SO_REUSEPORT group before their close (close_worker), so a fork's copy keeps no share of the
+; port's datagrams. Without a configuration nothing of this runs: worker.quic is 0, and the TCP
+; side's waits, events and turns are what they were.
 ; =============================================================================
 default rel
 %include "httpasm.inc"
 %include "internal/driver.inc"
+
+; (M4 step 6b) QUIC: the driver, the UDP datapath and hq-interop's answers (worker_main, the life's steps).
+extern ha_qd_create                         ; (rdi = server, rsi = options) -> eax 0, -EINVAL, -ENOMEM
+extern ha_qd_free                           ; (rdi = worker): its QUIC state freed
+extern ha_qd_start                          ; (rdi = server) -> eax 0, -EINVAL: steering drawn, configurations made
+extern ha_qd_now                            ; (rbx = worker): the microsecond clock read
+extern ha_qd_input                          ; (rbx = worker): handed-over datagrams, due timers
+extern ha_qd_output                         ; (rbx = worker): the sends, then the flush
+extern ha_qd_timeout                        ; (rbx = worker) -> rax: us to the next timer, 0 now, -1 none
+extern ha_qd_stop                           ; (rbx = worker): the stop begins - idle connections close
+extern ha_qd_settle                         ; (rbx = worker): connections whose exchanges ended close
+extern ha_qd_force                          ; (rbx = worker): the grace is over - every connection closes
+extern ha_qd_held                           ; (rbx = worker) -> eax: QUIC connections still held
+extern ha_udp_open                          ; (rdi = worker, esi = family) -> eax = the socket, or -errno
+extern ha_udp_steer                         ; (edi = socket, esi = M, edx = S) -> eax 0 or -errno
+extern ha_udp_receive                       ; (rbx = worker, edi = socket, esi = family): its datagrams
+extern ha_hq_completion                     ; (rbx = worker, rdi = completion): a QUIC exchange's answer
+extern ha_hq_drop                           ; (rdi = completion): one that came after the stop
 
 section .text
 
@@ -112,8 +144,12 @@ cpu_count:
 ;   A server with these options, not started. NULL on failure with *error = -errno (EINVAL: not
 ;   exactly one of handler and ring_slots, ring_slots not a power of two from 16 to 65536,
 ;   refusal_status neither 0 nor 400-599, or a TLS configuration init has not filled - its memory
-;   0; ENOMEM; EMFILE/ENFILE: no descriptor for a worker's eventfd). error may be NULL. See
-;   httpasm.h for the options' defaults.
+;   0; (M4 step 6b) or a QUIC configuration the server cannot run - not a server's, no TLS
+;   configuration, IDs other than 8 octets, steering already set, a Retry asked for (the flag or
+;   quic_retry_above) without a token key, or one httpasm_quic_config_init refuses -, or QUIC's
+;   options (HTTPASM_SERVER_QUIC_RETRY, quic_connections, quic_retry_above) without one; ENOMEM;
+;   EMFILE/ENFILE: no descriptor for a worker's eventfd). error may be NULL. See httpasm.h for the
+;   options' defaults.
 ; -----------------------------------------------------------------------------
 global httpasm_server_create:function (httpasm_server_create.end - httpasm_server_create)
 align 16
@@ -254,11 +290,25 @@ httpasm_server_create:
     call    cpu_count
 .count_set:
     mov     [rbx + server.worker_count], eax
-    mov     edi, eax
-    mov     esi, worker_size
-    call    calloc wrt ..plt
-    test    rax, rax
-    jz      .no_memory_free
+    ; (M4 step 6b) The workers' array 64-aligned - each worker a whole number of cache lines from
+    ; there (driver.inc's struc worker says why: no qword of any worker 4 off, no atomic splitting a
+    ; line) - and zeroed, as the calloc it replaces left it: every field's default is 0.
+    sub     rsp, 16                         ; posix_memalign's answer, and the octets (rsp stays aligned)
+    mov     ecx, eax
+    imul    rdx, rcx, worker_size           ; (a 32-bit count times the size: no overflow in 64 bits)
+    mov     [rsp + 8], rdx
+    mov     rdi, rsp
+    mov     esi, 64
+    call    posix_memalign wrt ..plt
+    mov     rdi, [rsp]                      ; the array (unset when it failed: not used then)
+    mov     rcx, [rsp + 8]
+    add     rsp, 16
+    test    eax, eax
+    jnz     .no_memory_free                 ; ENOMEM (the alignment, a power of two, is valid)
+    mov     rdx, rdi
+    xor     eax, eax
+    rep     stosb
+    mov     rax, rdx
     mov     [rbx + server.workers], rax
     mov     ecx, [rbx + server.worker_count]
 .worker:
@@ -275,6 +325,18 @@ httpasm_server_create:
     add     rax, worker_size
     dec     ecx
     jnz     .worker
+    ; (M4 step 6b) QUIC, when the options carry a configuration: checked (a server's, its IDs the
+    ; steering's 8 octets, a trial init accepting it) and each worker's QUIC state made - its
+    ; receive and send areas, its ID table and timer heap (quic_driver.asm). Here, while r12 still
+    ; holds the options. A refusal frees what was made (free_server's ha_qd_free; no eventfd yet).
+    ; The options' port is kept too: 0 (any) lets a start try another (httpasm_server_start).
+    movzx   eax, word [r12 + httpasm_server_options.port]
+    mov     [rbx + server.port_asked], eax
+    mov     rdi, rbx
+    mov     rsi, r12
+    call    ha_qd_create
+    test    eax, eax
+    jnz     .quic_failed
     ; Each worker's eventfd, for the server's whole life (this file's header says why).
     xor     r12d, r12d                      ; the options are copied: r12 counts workers now
 .eventfd:
@@ -292,7 +354,10 @@ httpasm_server_create:
     inc     r12d
     jmp     .eventfd
 .eventfd_failed:
-    mov     r12d, eax                       ; -errno, kept across the cleanup
+.quic_failed:
+    ; (-errno either way: an eventfd refused, or QUIC's -EINVAL / -ENOMEM - kept across the cleanup;
+    ; the workers' eventfds are -1 until made, so free_server closes only those that were.)
+    mov     r12d, eax
     mov     rdi, rbx
     call    free_server                     ; closes the eventfds made so far, frees the rest
     mov     eax, r12d
@@ -370,9 +435,10 @@ httpasm_server_create:
 ; worker_open: a worker's epoll instance or, when the options ask for it (HTTPASM_SERVER_URING)
 ; and the kernel gives one, its io_uring ring (uring.asm); and its listening sockets - (M4 step
 ; 6a) one per family in server.listening, which httpasm_server_start set from server.families -,
-; bound and listening (open_listener). Under epoll the listeners and the worker's eventfd (made by
-; httpasm_server_create) join the epoll instance here; under io_uring worker_main arms a poll for
-; each instead.
+; bound and listening (open_listener); (M4 step 6b) with QUIC, a UDP socket per such family too
+; (ha_udp_open, into the worker's quicw). Under epoll the listeners, the UDP sockets and the
+; worker's eventfd (made by httpasm_server_create) join the epoll instance here; under io_uring
+; worker_main arms a poll for each instead.
 ;   In: rdi = worker. Out: eax = 0, or -errno (what is already open stays for close_worker).
 ;   The first worker of a server with port 0 learns the port the kernel chose from its first
 ;   listener, and every later listener binds that one. IPv6 left to the server's choice (the
@@ -435,7 +501,7 @@ worker_open:
     js      .out
 .ipv6:
     test    dword [r12 + server.listening], HTTPASM_SERVER_IPV6
-    jz      .wake
+    jz      .udp
     mov     rdi, rbx
     mov     esi, AF_INET6
     call    open_listener
@@ -450,11 +516,49 @@ worker_open:
     cmp     dword [r12 + server.optional6], 0
     je      .out
     and     dword [r12 + server.listening], ~HTTPASM_SERVER_IPV6
-    jmp     .wake
+    jmp     .udp
 .ipv6_open:
     mov     [rbx + worker.listen6_fd], eax
     mov     edx, eax
     mov     ecx, HA_TAG_LISTENER6
+    call    watch_fd
+    test    eax, eax
+    js      .out
+.udp:
+    ; (M4 step 6b) QUIC: a UDP socket per family the TCP listeners opened, on their port (known by
+    ; now: this start's first TCP listener bound it), each joining the wait under its tag as a
+    ; listener does (udp.asm). Every worker binds its own in worker order, which is the order of
+    ; the family's SO_REUSEPORT group - the steering program names a worker by that index
+    ; (httpasm_server_start attaches it once all are bound). A port whose UDP side is taken fails
+    ; with EADDRINUSE: the start's to retry when the port was the kernel's choice.
+    cmp     qword [rbx + worker.quic], 0
+    je      .wake
+    test    dword [r12 + server.listening], HTTPASM_SERVER_IPV4
+    jz      .udp6
+    mov     rdi, rbx
+    mov     esi, AF_INET
+    call    ha_udp_open
+    test    eax, eax
+    js      .out                            ; nothing left open: ha_udp_open closed its socket
+    mov     rcx, [rbx + worker.quic]
+    mov     [rcx + quicw.udp4], eax
+    mov     edx, eax
+    mov     ecx, HA_TAG_UDP4
+    call    watch_fd
+    test    eax, eax
+    js      .out
+.udp6:
+    test    dword [r12 + server.listening], HTTPASM_SERVER_IPV6
+    jz      .wake
+    mov     rdi, rbx
+    mov     esi, AF_INET6
+    call    ha_udp_open
+    test    eax, eax
+    js      .out
+    mov     rcx, [rbx + worker.quic]
+    mov     [rcx + quicw.udp6], eax
+    mov     edx, eax
+    mov     ecx, HA_TAG_UDP6
     call    watch_fd
     test    eax, eax
     js      .out
@@ -629,9 +733,9 @@ open_listener:
 
 ; -----------------------------------------------------------------------------
 ; close_worker: closes the descriptors a worker opened to run (its listeners - (M4 step 6a) one per
-; family -, and its epoll instance or its ring). The eventfd stays: it is the server's, until
-; free_server.
-;   In: rdi = worker. Clobbers rax, rcx, rdx, rsi, rdi, r11.
+; family -, its epoll instance or its ring, and (M4 step 6b) its UDP sockets, detached from their
+; group first). The eventfd stays: it is the server's, until free_server.
+;   In: rdi = worker. Clobbers rax, rcx, rdx, rsi, rdi, r8, r10, r11.
 ; -----------------------------------------------------------------------------
 align 16
 close_worker:
@@ -666,13 +770,62 @@ close_worker:
     CLOSE_FD worker.listen_fd
     CLOSE_FD worker.listen6_fd
     CLOSE_FD worker.epfd
+    ; (M4 step 6b) The UDP sockets, which a stop leaves open until the worker exits (its QUIC
+    ; connections' closes leave on them). A fork's copy of one would otherwise keep it in the
+    ; port's SO_REUSEPORT group after the close: a share of the port's datagrams - new clients'
+    ; Initials by the kernel's hash, and whatever the steering program sends to its index - would
+    ; queue on it unread, and the next start's sockets, joining that same group, would no longer
+    ; sit at their workers' indices. shutdown() does not help a UDP socket (it stays hashed), but a
+    ; rehash detaches it from its group: binding it to an interface index no interface has
+    ; (SO_BINDTOIFINDEX, Linux 5.0; unprivileged on a socket bound to none since 5.7) rehashes it,
+    ; out of the group, and from then on it matches no datagram at all. The answer is not looked at
+    ; (an older kernel refuses: the close alone, as before); the close follows either way.
+    mov     rax, [rbx + worker.quic]
+    test    rax, rax
+    jz      .tcp_alone
+    mov     edi, [rax + quicw.udp4]
+    call    detach_udp
+    mov     rax, [rbx + worker.quic]
+    mov     edi, [rax + quicw.udp6]
+    call    detach_udp
+    mov     rax, [rbx + worker.quic]
+    mov     dword [rax + quicw.udp4], -1
+    mov     dword [rax + quicw.udp6], -1
+.tcp_alone:
     pop     rbx
     ret
 
 ; -----------------------------------------------------------------------------
-; free_server: closes every worker's eventfd and frees the workers (their HTTP/2 scratch, and
-; ring delivery's lists and rings) and the server. The server must not run, no
-; completion may wait on a queue (drain_queues), and no thread may be in httpasm_ring_take.
+; detach_udp: (M4 step 6b) one of a worker's UDP sockets leaves its SO_REUSEPORT group and matches no
+; datagram (bound to HA_UNBOUND_IFINDEX: close_worker says why), then is closed. -1 (never opened)
+; does nothing.
+;   In: edi = the socket. Clobbers rax, rcx, rdx, rsi, rdi, r8, r10, r11.
+; -----------------------------------------------------------------------------
+align 16
+detach_udp:
+    test    edi, edi
+    js      .out
+    sub     rsp, 24                         ; the option's value (an int), and the socket kept
+    mov     dword [rsp], HA_UNBOUND_IFINDEX
+    mov     [rsp + 4], edi
+    mov     esi, SOL_SOCKET
+    mov     edx, SO_BINDTOIFINDEX
+    mov     r10, rsp
+    mov     r8d, 4
+    mov     eax, SYS_setsockopt
+    syscall
+    mov     edi, [rsp + 4]
+    mov     eax, SYS_close
+    syscall
+    add     rsp, 24
+.out:
+    ret
+
+; -----------------------------------------------------------------------------
+; free_server: closes every worker's eventfd and frees the workers (their HTTP/2 scratch, ring
+; delivery's lists and rings, and (M4 step 6b) their QUIC state) and the server. The server must
+; not run, no completion may wait on a queue (drain_queues), and no thread may be in
+; httpasm_ring_take.
 ;   In: rdi = server (its workers array may be NULL). Clobbers every caller-saved register.
 ; -----------------------------------------------------------------------------
 align 16
@@ -712,6 +865,11 @@ free_server:
     imul    rcx, r13, worker_size
     mov     rdi, [r12 + rcx + worker.ring]
     call    free wrt ..plt
+    ; (M4 step 6b) Its QUIC state - areas, ID table, heap, datagrams still handed to it - when it
+    ; has one (ha_qd_free does nothing for a worker without).
+    imul    rdi, r13, worker_size
+    add     rdi, r12
+    call    ha_qd_free
 .next:
     inc     r13d
     jmp     .worker
@@ -729,7 +887,15 @@ free_server:
 ; -----------------------------------------------------------------------------
 ; drain_queues: frees the responses that wait on the workers' queues after the workers
 ; stopped (deferred exchanges answered after a stop), and the zombie connections they were for
-; (every deferred connection a stopping worker closed is a zombie; nothing else references it).
+; (every deferred connection a stopping worker closed is a zombie; nothing else references it) -
+; (M4 step 6b) a QUIC exchange's through hq.asm (ha_hq_drop), its connection being QUIC's.
+; A TCP zombie is freed once its last owed answer is taken, as handle_completions releases it:
+; conn.deferred counts one per answer owed - an HTTP/2 connection one per deferred stream -, and
+; an HTTP/2 stream's answer frees its stream, detached when the connection closed
+; (ha_h2_completion drops the answer). Until 2026-12-07 the first answer freed the zombie: the
+; next one read the freed connection and freed it again, and the detached streams were lost
+; (ServerTests.FreesAnHttp2ZombieOnceAfterItsLastAnswerAtDestroy, under run-linux.sh's checked
+; allocator: the plain one let the double free pass).
 ;   In: rdi = server (stopped). Clobbers every caller-saved register.
 ; -----------------------------------------------------------------------------
 align 16
@@ -755,9 +921,27 @@ drain_queues:
     jz      .next_worker
     mov     r15, r14
     mov     r14, [r15 + completion.next]
+    ; (M4 step 6b) A QUIC exchange's answer: its .conn is a QUIC connection, not a TCP one - hq.asm
+    ; frees its stream, and the connection when this was a zombie's last owed answer.
+    cmp     dword [r15 + completion.kind], EK_QUIC
+    jne     .tcp
+    mov     rdi, r15
+    call    ha_hq_drop
+    jmp     .free_completion
+.tcp:
     mov     rdi, [r15 + completion.conn]
+    mov     [rsp], rdi                      ; (the connection, across the stream's call)
+    dec     dword [rdi + conn.deferred]     ; one answer fewer owed on it
+    cmp     qword [r15 + completion.stream], 0
+    je      .owed
+    mov     rsi, r15                        ; HTTP/2: the stream detached at the close is freed,
+    call    ha_h2_completion                ; its answer dropped (rdi = the connection)
+    mov     rdi, [rsp]
+.owed:
     test    dword [rdi + conn.flags], C_ZOMBIE
     jz      .free_completion
+    cmp     dword [rdi + conn.deferred], 0
+    jne     .free_completion                ; other streams' answers still owed: it stays
     call    ha_conn_free
 .free_completion:
     mov     rdi, r15
@@ -779,6 +963,14 @@ drain_queues:
 ; int httpasm_server_start(httpasm_server *server)
 ;   Opens every worker's sockets and starts its thread. Returns 0, or -errno (EADDRINUSE, ...);
 ;   on failure nothing is left running or open. Starting twice returns -EINVAL.
+;   (M4 step 6b) With QUIC: each start draws its steering anew and makes every worker's
+;   configuration copy before any socket opens (-EINVAL when that fails: the random source, or a
+;   configuration changed since create), opens the UDP sockets beside the listeners, and attaches
+;   the steering program once all are bound. A server created with port 0 (any) whose start finds
+;   the kernel's choice taken for another of its sockets (EADDRINUSE: the port's UDP side held by
+;   another program - TCP's choice never looks at UDP - or IPv6's beside IPv4's) closes everything
+;   and tries again from port 0, up to HA_PORT_TRIES starts; a port the caller named is never
+;   changed.
 ; -----------------------------------------------------------------------------
 global httpasm_server_start:function (httpasm_server_start.end - httpasm_server_start)
 align 16
@@ -788,21 +980,31 @@ httpasm_server_start:
     push    r13
     push    r14
     push    r15
+    sub     rsp, 16                         ; (6b) the port's attempts left; rsp stays aligned for the calls
     mov     rbx, rdi
     mov     eax, -EINVAL
     cmp     dword [rbx + server.started], 0
     jne     .out
     mov     dword [rbx + server.stop], 0
+    mov     dword [rsp], HA_PORT_TRIES
+.attempt:
     ; (M4 step 6a) This start's families: create's resolution, less IPv6 when the first worker
     ; finds no IPv6 in the kernel and the server was left to choose (worker_open).
     mov     eax, [rbx + server.families]
     mov     [rbx + server.listening], eax
+    ; (M4 step 6b) QUIC's part (nothing without QUIC): this start's steering - a new secret
+    ; multiplier -, each worker's configuration copy made from it, its ID table emptied and keyed
+    ; anew (quic_driver.asm). Before any socket opens, so a refusal leaves nothing to close.
+    mov     rdi, rbx
+    call    ha_qd_start
+    test    eax, eax
+    jnz     .out
     mov     r12, [rbx + server.workers]
     mov     r13d, [rbx + server.worker_count]
     xor     r14d, r14d
 .open:
     cmp     r14d, r13d
-    jae     .threads
+    jae     .steer
     imul    rdi, r14, worker_size
     add     rdi, r12
     call    worker_open
@@ -821,6 +1023,36 @@ httpasm_server_start:
     call    close_worker
     inc     r14d
     jmp     .close_all
+.steer:
+    ; (M4 step 6b) Every worker's UDP sockets are bound: the steering program goes on each family's
+    ; SO_REUSEPORT group through the first worker's socket (any member carries it for the whole
+    ; group, whose order is the bind order: worker w at index w). Without it every connection's
+    ; datagrams would land on workers by the kernel's hash and be handed over one by one, so a
+    ; refusal fails the start rather than run that way unnoticed. One worker steers nothing. (The
+    ; program is for cost, not outcome: without it a datagram the kernel's hash puts on another
+    ; worker reaches its connection through one hand-over - qd_named still names the owner - which
+    ; no test sees: mutation testing's V17 of step 6b, equivalent in every test.)
+    cmp     dword [rbx + server.steer], 0
+    je      .threads
+    mov     rax, [r12 + worker.quic]
+    mov     edi, [rax + quicw.udp4]
+    test    edi, edi
+    js      .steer6                         ; IPv4 does not listen
+    mov     esi, [rbx + server.steer]
+    mov     edx, [rbx + server.steer_shift]
+    call    ha_udp_steer
+    test    eax, eax
+    js      .open_failed
+.steer6:
+    mov     rax, [r12 + worker.quic]
+    mov     edi, [rax + quicw.udp6]
+    test    edi, edi
+    js      .threads                        ; IPv6 does not listen
+    mov     esi, [rbx + server.steer]
+    mov     edx, [rbx + server.steer_shift]
+    call    ha_udp_steer
+    test    eax, eax
+    js      .open_failed
 .threads:
     xor     r14d, r14d
 .thread:
@@ -867,12 +1099,26 @@ httpasm_server_start:
     xor     r14d, r14d
     jmp     .close_all
 .failed:
+    ; (M4 step 6b) Everything is closed. A port the kernel chose and found taken for another of the
+    ; server's sockets is tried again from 0 when the options asked for any port - a bounded number
+    ; of times, each attempt's sockets all closed before the next. A port the caller named, and any
+    ; other failure (a thread's included: pthread's errors are never EADDRINUSE), are final.
+    cmp     r15d, -EADDRINUSE
+    jne     .final
+    cmp     dword [rbx + server.port_asked], 0
+    jne     .final
+    dec     dword [rsp]
+    jz      .final
+    mov     dword [rbx + server.port], 0
+    jmp     .attempt
+.final:
     mov     eax, r15d
     jmp     .out
 .started:
     mov     dword [rbx + server.started], 1
     xor     eax, eax
 .out:
+    add     rsp, 16
     pop     r15
     pop     r14
     pop     r13
@@ -1396,7 +1642,8 @@ pause_accept:
 
 ; -----------------------------------------------------------------------------
 ; listener_interest: under epoll, a listener's interest becomes the events given - EPOLLIN when
-; watched, 0 while it rests (pause_accept) - under its tag.
+; watched, 0 while it rests (pause_accept; (M4 step 6b) a UDP socket's too: ha_udp_rest) - under
+; its tag.
 ;   In: rbx = worker, edx = the listener (below 0: none, nothing done), ecx = its tag (HA_TAG_*),
 ;   esi = the events. Clobbers rax, rcx, rdx, rsi, rdi, r10, r11.
 ; -----------------------------------------------------------------------------
@@ -1453,6 +1700,82 @@ resume_accept:
     ret
 
 ; -----------------------------------------------------------------------------
+; ha_udp_rest: (M4 step 6b) both of the worker's UDP sockets rest for HA_ACCEPT_PAUSE_MS: a receive failed
+; past EAGAIN (udp.asm: ENOMEM, the kernel's memory short). The datagrams stay queued and the
+; sockets readable, so watched again at once - epoll's level-triggered interest, or a poll armed
+; again - they would wake the worker again and again, a core at full CPU for as long as memory
+; stays short; pause_accept's reasoning, and its time. epoll: each socket's interest becomes 0;
+; io_uring: worker_main's .uring_udp arms no poll again while quicw.resume is set. Both are watched
+; again once the rest is over (udp_resume); a second failure during the rest changes nothing. That
+; test is for the rest's length, not outcome (mutation testing's V23, equivalent): a second failure
+; comes in the same turn under epoll (the other socket's event of the same wait: the same now_ms,
+; so the same end), or under io_uring from the other socket's poll, armed before the rest began -
+; without the test it would only move the end later, by the time between the two failures.
+;   In: rbx = worker (with QUIC; its now_ms current). Clobbers rax, rcx, rdx, rsi, rdi, r8-r11.
+; -----------------------------------------------------------------------------
+global ha_udp_rest:function hidden (ha_udp_rest.end - ha_udp_rest)
+align 16
+ha_udp_rest:
+    mov     rax, [rbx + worker.quic]
+    cmp     qword [rax + quicw.resume], 0
+    jne     .out                            ; resting already: its end stays
+    mov     rcx, [rbx + worker.now_ms]
+    add     rcx, HA_ACCEPT_PAUSE_MS
+    mov     [rax + quicw.resume], rcx
+    cmp     dword [rbx + worker.uring], 0
+    jne     .out
+    sub     rsp, 8                          ; aligned for the calls below
+    mov     edx, [rax + quicw.udp4]
+    mov     ecx, HA_TAG_UDP4
+    xor     esi, esi                        ; no events: resting
+    call    listener_interest               ; (-1, a family not listening: nothing)
+    mov     rax, [rbx + worker.quic]
+    mov     edx, [rax + quicw.udp6]
+    mov     ecx, HA_TAG_UDP6
+    xor     esi, esi
+    call    listener_interest
+    add     rsp, 8
+.out:
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; udp_resume: (M4 step 6b) the resting UDP sockets (ha_udp_rest) are watched again: epoll's interest
+; is EPOLLIN again, or io_uring's poll is armed (arm_listener: not twice - a poll still armed when
+; the rest began stays the one). What waited in their queues is reported at once (a level check)
+; and read; if memory is still short, they rest again.
+;   In: rbx = worker (with QUIC). Clobbers every caller-saved register. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+align 16
+udp_resume:
+    sub     rsp, 8                          ; rsp aligned for the calls below
+    mov     rax, [rbx + worker.quic]
+    mov     qword [rax + quicw.resume], 0
+    cmp     dword [rbx + worker.uring], 0
+    jne     .ring
+    mov     edx, [rax + quicw.udp4]
+    mov     ecx, HA_TAG_UDP4
+    mov     esi, EPOLLIN
+    call    listener_interest
+    mov     rax, [rbx + worker.quic]
+    mov     edx, [rax + quicw.udp6]
+    mov     ecx, HA_TAG_UDP6
+    mov     esi, EPOLLIN
+    call    listener_interest
+    jmp     .out
+.ring:
+    mov     esi, [rax + quicw.udp4]
+    mov     edx, HA_TAG_UDP4
+    call    arm_listener
+    mov     rax, [rbx + worker.quic]
+    mov     esi, [rax + quicw.udp6]
+    mov     edx, HA_TAG_UDP6
+    call    arm_listener
+.out:
+    add     rsp, 8
+    ret
+
+; -----------------------------------------------------------------------------
 ; arm_listener: under io_uring, a listener's poll is armed (ha_uring_poll, under its tag) unless it
 ; is armed already or the listener is closed. (M4 step 6a) With two listeners a pause can begin on
 ; one while the other's poll stays armed (a poll is consumed only by its own completion); its end
@@ -1463,8 +1786,10 @@ resume_accept:
 ; completions, each finding the backlog the first one's accepts emptied; a poll armed on a closed
 ; listener's -1 completes at once with EBADF, which .uring_listener drops - but each would be
 ; work the worker does for nothing, the second on every turn of a single-family server's pause.
+; (M4 step 6b) The UDP sockets' polls go through here too (HA_TAG_UDP4, _UDP6: bits 5 and 6): their
+; rest (ha_udp_rest) can end while one's poll is still armed, as a listener's pause can.
 ;   In: rbx = worker, esi = the listener (below 0: closed, nothing done), edx = its tag
-;   (HA_TAG_LISTENER or _LISTENER6). Clobbers every caller-saved register.
+;   (HA_TAG_LISTENER, _LISTENER6, (6b) _UDP4 or _UDP6). Clobbers every caller-saved register.
 ; -----------------------------------------------------------------------------
 align 16
 arm_listener:
@@ -1765,6 +2090,12 @@ handle_completions:
     jz      .out
     mov     r15, r14
     mov     r14, [r15 + completion.next]
+    ; (M4 step 6b) A QUIC exchange's answer (hq-interop's): its .conn is a QUIC connection, whose
+    ; count of owed answers, stream and zombie state hq.asm keeps - none of the TCP steps below
+    ; applies. Its stream is written (or the answer dropped, the stream gone), and the connection
+    ; sends in this turn's QUIC output.
+    cmp     dword [r15 + completion.kind], EK_QUIC
+    je      .quic
     mov     r13, [r15 + completion.conn]
     dec     dword [r13 + conn.deferred]     ; one answer fewer outstanding on its connection
     cmp     qword [r15 + completion.stream], 0
@@ -1823,6 +2154,12 @@ handle_completions:
     mov     rdi, r13
     call    ha_conn_close
     jmp     .reversed
+.quic:
+    mov     rdi, r15
+    call    ha_hq_completion                ; (rbx = the worker; the completion stays ours to free)
+    mov     rdi, r15
+    call    free wrt ..plt
+    jmp     .reversed
 .out:
     pop     r15
     pop     r14
@@ -1830,7 +2167,9 @@ handle_completions:
     ret
 
 ; -----------------------------------------------------------------------------
-; refresh_clock: the worker's monotonic now, and its Date value when the second changed.
+; refresh_clock: the worker's monotonic now, and its Date value when the second changed; (M4 step
+; 6b) with QUIC, its microsecond clock too (ha_qd_now): the datagrams the turn's events bring are
+; handed to their connections with it (an acknowledgment's arrival time, an RTT sample's end).
 ;   In: rbx = worker. Clobbers caller-saved registers. The 24-octet frame aligns rsp for the
 ;   calls (entered with rsp 8 past a 16-octet boundary).
 ; -----------------------------------------------------------------------------
@@ -1844,16 +2183,21 @@ refresh_clock:
     call    clock_gettime wrt ..plt
     mov     rax, [rsp]
     cmp     rax, [rbx + worker.date_second]
-    je      .out
+    je      .dated
     lea     rdi, [rbx + worker.date]
     call    ha_date_format
     mov     [rbx + worker.date_second], rax
+.dated:
+    cmp     qword [rbx + worker.quic], 0
+    je      .out
+    call    ha_qd_now
 .out:
     add     rsp, 24
     ret
 
 ; -----------------------------------------------------------------------------
-; begin_stop: closes the listeners and every connection between requests; the rest finish.
+; begin_stop: closes the listeners and every connection between requests - (M4 step 6b) QUIC's
+; with nothing in progress too -; the rest finish.
 ;   In: rbx = worker. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 align 16
@@ -1932,6 +2276,18 @@ begin_stop:
     STOP_LISTENER worker.listen_fd
     STOP_LISTENER worker.listen6_fd
     call    close_idle
+    ; (M4 step 6b) QUIC: no connection starts from now on (quic_driver.asm reads worker.stopping),
+    ; and every connection with nothing in progress closes (CONNECTION_CLOSE with NO_ERROR, sent in
+    ; this turn's output); the others close as their exchanges end (worker_main's .expired) or at
+    ; the grace's end. The UDP sockets stay open: the closes leave on them, and the connections
+    ; still finishing answer on them until the worker exits (close_worker closes them then). The
+    ; call says the stop's moment: the same pass (ha_qd_settle, one body) runs again at this
+    ; turn's end, so without it the closes would leave one turn later, at once (mutation testing's
+    ; V12 of step 6b: equivalent in outcome).
+    cmp     qword [rbx + worker.quic], 0
+    je      .out
+    call    ha_qd_stop
+.out:
     add     rsp, 8
     ret
 
@@ -2020,6 +2376,19 @@ worker_main:
     mov     esi, [rbx + worker.wake_fd]
     mov     edx, HA_TAG_WAKE
     call    ha_uring_poll
+    ; (M4 step 6b) Each UDP socket's poll too (one-shot as the others: armed again after each
+    ; completion, .uring_udp), through arm_listener: a rest's end (udp_resume) arms them as a
+    ; pause's end arms the listeners, never twice. (A family not listening is -1: skipped.)
+    mov     rax, [rbx + worker.quic]
+    test    rax, rax
+    jz      .wait
+    mov     esi, [rax + quicw.udp4]
+    mov     edx, HA_TAG_UDP4
+    call    arm_listener
+    mov     rax, [rbx + worker.quic]
+    mov     esi, [rax + quicw.udp6]
+    mov     edx, HA_TAG_UDP6
+    call    arm_listener
 
 .wait:
     ; The timeout: the earliest deadline, or none at all; a resting listener's return
@@ -2047,6 +2416,24 @@ worker_main:
 .take_pause:
     mov     rdx, rax
 .accepting:
+    ; (M4 step 6b) Resting UDP sockets' return (ha_udp_rest), as a resting listener's.
+    mov     rax, [rbx + worker.quic]
+    test    rax, rax
+    jz      .receiving
+    mov     rax, [rax + quicw.resume]
+    test    rax, rax
+    jz      .receiving
+    sub     rax, [rbx + worker.now_ms]
+    jns     .rest_left
+    xor     eax, eax
+.rest_left:
+    cmp     rdx, -1
+    je      .take_rest
+    cmp     rax, rdx
+    jae     .receiving
+.take_rest:
+    mov     rdx, rax
+.receiving:
     cmp     dword [rbx + worker.stopping], 0
     je      .timeout_set
     mov     rax, [rbx + worker.stop_deadline]
@@ -2077,8 +2464,11 @@ worker_main:
     je      .sleep
     xor     edx, edx
 .sleep:
+    cmp     qword [rbx + worker.quic], 0
+    jne     .quic_wait                      ; (M4 step 6b) to the microsecond
     cmp     dword [rbx + worker.uring], 0
     jne     .uring_wait
+.epoll_wait:
     mov     edi, [rbx + worker.epfd]
     lea     rsi, [rbx + worker.events]
     mov     r10d, edx
@@ -2103,12 +2493,12 @@ worker_main:
     mov     eax, [rcx]                      ; the events
     mov     rdi, [rcx + 4]                  ; the data
     inc     r15d
-    cmp     rdi, HA_TAG_LISTENER
-    je      .listener
-    cmp     rdi, HA_TAG_LISTENER6
-    je      .listener6
-    cmp     rdi, HA_TAG_WAKE
-    je      .wake
+    ; (M4 step 6b) One of the worker's own descriptors - a listener, the eventfd, a UDP socket - has
+    ; a tag below 16, which no connection's address is (driver.inc): one test sends them all to
+    ; .tagged, so a connection's event, the common one, passes a single comparison however many
+    ; tags there are.
+    cmp     rdi, 16
+    jb      .tagged
     ; A connection closed earlier in this batch (its memory waits for the reap): skip it.
     test    dword [rdi + conn.flags], C_CLOSED | C_ZOMBIE
     jnz     .event
@@ -2131,6 +2521,30 @@ worker_main:
     jmp     .event
 .error_event:
     call    ha_conn_close
+    jmp     .event
+.tagged:
+    cmp     edi, HA_TAG_LISTENER
+    je      .listener
+    cmp     edi, HA_TAG_LISTENER6
+    je      .listener6
+    cmp     edi, HA_TAG_WAKE
+    je      .wake
+    cmp     edi, HA_TAG_UDP4
+    je      .udp4
+    cmp     edi, HA_TAG_UDP6
+    jne     .event                          ; (no other tag is ever registered)
+    ; (M4 step 6b) A UDP socket is readable: its datagrams go to the QUIC driver (udp.asm, up to
+    ; its receive budget; epoll's level-triggered interest reports what is left at the next wait).
+    mov     rax, [rbx + worker.quic]
+    mov     edi, [rax + quicw.udp6]
+    mov     esi, AF_INET6
+    call    ha_udp_receive
+    jmp     .event
+.udp4:
+    mov     rax, [rbx + worker.quic]
+    mov     edi, [rax + quicw.udp4]
+    mov     esi, AF_INET
+    call    ha_udp_receive
     jmp     .event
 .listener:
     mov     edi, [rbx + worker.listen_fd]
@@ -2156,6 +2570,88 @@ worker_main:
     call    begin_stop
     jmp     .event
 
+.quic_wait:
+    ; (M4 step 6b) A worker with QUIC waits to the microsecond (this file's header). The timeout is
+    ; the TCP side's (rdx: ms, -1 for none, 0 when answers wait) or the QUIC timers'
+    ; (ha_qd_timeout: us, -1 for none, 0 when datagrams were handed over or a connection has
+    ; something to send), whichever comes first. ha_qd_timeout looks at the hand-overs after the
+    ; sleep's announcement above: a worker handing one over rings this one's eventfd only while it
+    ; is announced asleep (ha_notify_worker), so - as with the answers' queue - either the
+    ; hand-over is seen here or the ring ends the wait.
+    mov     r13, rdx                        ; ms (0x7FFFFFFF at most), or -1
+    call    ha_qd_timeout                   ; rax: us, 0, or -1 (clobbers rcx, rdx, rdi)
+    cmp     r13, -1
+    je      .quic_timeout
+    imul    r13, r13, 1000                  ; the TCP side's, in us
+.quic_timeout:
+    cmp     rax, r13
+    jae     .quic_earliest                  ; unsigned: -1 (none) is the latest of all
+    mov     r13, rax
+.quic_earliest:
+    cmp     dword [rbx + worker.uring], 0
+    jne     .quic_uring_wait
+    mov     rax, [rbx + worker.quic]
+    test    dword [rax + quicw.flags], QW_NO_PWAIT2
+    jnz     .quic_ms
+    ; epoll_pwait2 (Linux 5.11): epoll_wait with a timespec, NULL for none.
+    sub     rsp, 16                         ; the timespec (only a system call follows: no alignment needed)
+    xor     r10d, r10d
+    cmp     r13, -1
+    je      .pwait
+    mov     rax, r13
+    xor     edx, edx
+    mov     ecx, 1000000
+    div     rcx
+    mov     [rsp], rax                      ; seconds
+    imul    rdx, rdx, 1000
+    mov     [rsp + 8], rdx                  ; nanoseconds
+    mov     r10, rsp
+.pwait:
+    mov     edi, [rbx + worker.epfd]
+    lea     rsi, [rbx + worker.events]
+    mov     edx, HA_EVENTS
+    xor     r8d, r8d                        ; no signal mask of its own
+    xor     r9d, r9d
+    mov     eax, SYS_epoll_pwait2
+    syscall
+    add     rsp, 16
+    mov     ebp, eax
+    test    ebp, ebp
+    jns     .woken
+    xor     ebp, ebp                        ; no events
+    cmp     eax, -EINTR
+    je      .woken
+    ; Refused - ENOSYS before Linux 5.11, or EPERM / ENOSYS from a seccomp profile that does not
+    ; know the call: epoll_wait's milliseconds for the rest of this start (QW_NO_PWAIT2). This wait
+    ; ends as one with no events; the next waits the other way.
+    mov     rax, [rbx + worker.quic]
+    or      dword [rax + quicw.flags], QW_NO_PWAIT2
+    jmp     .woken
+.quic_ms:
+    ; epoll_wait's milliseconds: rounded up - a timer met early would wake the worker for nothing,
+    ; and again - and at most 0x7FFFFFFF, as the TCP side's. Rounded down instead, a wait under a
+    ; millisecond would be 0: polls for at most that millisecond before each timer, the timers on
+    ; time all the same (mutation testing's V6 of step 6b: a cost tests/native/fallback.c's quiet
+    ; window cannot tell from its own noise, the fallback's timers few and far apart).
+    mov     rdx, r13
+    cmp     r13, -1
+    je      .epoll_wait
+    lea     rax, [r13 + 999]
+    xor     edx, edx
+    mov     ecx, 1000
+    div     rcx
+    mov     rdx, rax
+    cmp     rdx, 0x7FFFFFFF
+    jbe     .epoll_wait
+    mov     edx, 0x7FFFFFFF
+    jmp     .epoll_wait
+.quic_uring_wait:
+    ; io_uring's wait takes its timespec from microseconds alike (uring.asm).
+    mov     rdi, rbx
+    mov     rsi, r13                        ; us, or -1
+    call    ha_uring_enter_us
+    jmp     .uring_entered
+
 .uring_wait:
     ; io_uring (uring.asm): the pending connections' work is submitted and the worker waits, in
     ; one io_uring_enter; then every completion is handled in order. The eventfd's only notes
@@ -2164,6 +2660,7 @@ worker_main:
     mov     rdi, rbx
     mov     rsi, rdx                        ; the timeout: ms, or -1 for none (0: answers wait)
     call    ha_uring_enter
+.uring_entered:
     mov     dword [rbx + worker.sleeping], 0    ; awake: as after epoll_wait
     call    refresh_clock
 .completion:
@@ -2184,9 +2681,41 @@ worker_main:
     je      .uring_listener
     cmp     rax, HA_TAG_LISTENER6
     je      .uring_listener
+    cmp     rax, HA_TAG_UDP4
+    je      .uring_udp
+    cmp     rax, HA_TAG_UDP6
+    je      .uring_udp
     cmp     rax, HA_TAG_WAKE
     jne     .completion                     ; UD_IGNORE: a poll update's or removal's
     mov     dword [rbx + worker.wake_due], 1
+    jmp     .completion
+.uring_udp:
+    ; (M4 step 6b) A UDP socket's poll: its datagrams go to the QUIC driver (udp.asm), and the poll
+    ; is armed again - level-checked when armed, so datagrams left past the receive budget complete
+    ; it at once - unless the sockets rest (ha_udp_rest: a receive failed; udp_resume arms it when
+    ; the rest is over). The poll is consumed whatever its result (no longer armed: arm_listener's
+    ; bit cleared); one that failed or was cancelled (the ring's close at the exit) is not armed
+    ; again. The tag stays in r13 and the socket in r14 (free in the loop, as .uring_listener's).
+    btr     dword [rbx + worker.listen_armed], eax
+    test    edx, edx
+    js      .completion
+    mov     r13d, eax
+    mov     rcx, [rbx + worker.quic]
+    mov     edi, [rcx + quicw.udp4]
+    mov     esi, AF_INET
+    cmp     eax, HA_TAG_UDP4
+    je      .uring_datagrams
+    mov     edi, [rcx + quicw.udp6]
+    mov     esi, AF_INET6
+.uring_datagrams:
+    mov     r14d, edi
+    call    ha_udp_receive
+    mov     rax, [rbx + worker.quic]
+    cmp     qword [rax + quicw.resume], 0
+    jne     .completion                     ; resting: udp_resume arms it
+    mov     esi, r14d
+    mov     edx, r13d
+    call    arm_listener
     jmp     .completion
 .uring_listener:
     ; (M4 step 6a) Either family's listener, by its tag (eax): its descriptor's slot, then the
@@ -2235,6 +2764,15 @@ worker_main:
     call    begin_stop
 
 .events_done:
+    ; (M4 step 6b) QUIC's input half (quic_driver.asm): the datagrams other workers handed over,
+    ; then the timers that came due - before ring delivery, so a request either completes is
+    ; published with the turn's. (The loop back here after the answers runs it again: what was
+    ; handed over meanwhile is taken; no timer of the first pass is due twice, each out of the
+    ; heap until its connection's send.)
+    cmp     qword [rbx + worker.quic], 0
+    je      .quic_input_done
+    call    ha_qd_input
+.quic_input_done:
     ; Ring delivery: the turn's deferred requests are published together, before the queue is
     ; taken, so the ring's refusals (posted like answers) leave in this turn.
     cmp     dword [rbx + worker.batch_count], 0
@@ -2253,6 +2791,22 @@ worker_main:
     cmp     dword [rbx + worker.batch_count], 0
     jne     .events_done
 .answers_taken:
+    ; (M4 step 6b) QUIC's output half: every connection with something to send sends - the
+    ; answers just taken included - its next deadline back in the heap, then the send area goes to
+    ; the kernel (one sendmmsg per family's run).
+    cmp     qword [rbx + worker.quic], 0
+    je      .quic_output_done
+    call    ha_qd_output
+    ; Resting UDP sockets (ha_udp_rest) whose rest is over are watched again (udp_resume): what
+    ; waited in their queues is reported by the next wait.
+    mov     rax, [rbx + worker.quic]
+    mov     rax, [rax + quicw.resume]
+    test    rax, rax
+    jz      .quic_output_done
+    cmp     rax, [rbx + worker.now_ms]
+    ja      .quic_output_done
+    call    udp_resume
+.quic_output_done:
     ; A resting listener (pause_accept) whose pause is over is watched again; its backlog is
     ; reported by the next wait.
     mov     rax, [rbx + worker.accept_resume]
@@ -2282,8 +2836,19 @@ worker_main:
     cmp     dword [rbx + worker.stopping], 0
     je      .reap
     call    close_idle
+    ; (M4 step 6b) QUIC connections whose exchanges have ended close now - their closes leave in
+    ; the next turn's output, which comes at once (ha_qd_timeout is 0 while a connection has
+    ; something to send) - and the worker exits only once it holds none (ha_qd_held: 0 without
+    ; QUIC). Their zombies count in worker.zombies with the TCP side's.
+    cmp     qword [rbx + worker.quic], 0
+    je      .quic_settled
+    call    ha_qd_settle
+.quic_settled:
     cmp     qword [rbx + worker.conn_count], 0
     jne     .grace
+    call    ha_qd_held
+    test    eax, eax
+    jnz     .grace
     cmp     qword [rbx + worker.zombies], 0
     je      .exit                           ; nothing in flight: done
 .grace:
@@ -2293,9 +2858,16 @@ worker_main:
 .force:                                     ; the grace is over: close everything left
     mov     rdi, [rbx + worker.lru_head]
     test    rdi, rdi
-    jz      .exit
+    jz      .forced
     call    ha_conn_close
     jmp     .force
+.forced:
+    ; (M4 step 6b) Every QUIC connection still held closes too (NO_ERROR, its close sent at once,
+    ; then it ends; an answer still owed finds a zombie, as a TCP connection's does).
+    cmp     qword [rbx + worker.quic], 0
+    je      .exit
+    call    ha_qd_force
+    jmp     .exit
 .reap:
     ; The batch is done: no event can name the connections closed in it any more.
     mov     rdi, rbx
