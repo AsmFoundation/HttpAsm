@@ -300,7 +300,14 @@ static void finish(SSL *s)
 {
     if (s == NULL)
         return;
-    for (int i = 0; i < 100 && SSL_shutdown(s) == 0; i++)
+    /* (M4 step 7c) Rapid, no stream flush: the CONNECTION_CLOSE goes and the connection is done, without OpenSSL's
+     * terminating wait of 3 PTOs - which a test's own pattern makes long. OpenSSL's blocking client runs a connection
+     * only inside its calls, so a connection the case leaves unread while it works another (hq workers: 32 answers read
+     * one after the other, then 32 closes) processes the server's acknowledgments seconds late and takes that for its
+     * round-trip time: OpenSSL's frames showed a 6.6 s RTT sample, then a 21.7 s close; each close lengthening the next
+     * connection's wait, the case took 192 s here and hung CI run 48024418258 past its job's 120 minutes. Every answer
+     * a case waits for has come by its finish, so nothing of the streams' is still owed the server. */
+    for (int i = 0; i < 100 && SSL_shutdown_ex(s, SSL_SHUTDOWN_FLAG_RAPID | SSL_SHUTDOWN_FLAG_NO_STREAM_FLUSH, NULL, 0) == 0; i++)
         ;
     SSL_free(s);
 }

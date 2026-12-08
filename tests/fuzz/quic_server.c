@@ -1,8 +1,9 @@
 /*
  * quic_server.c - (M4 step 6b) fuzzes the server's QUIC side end to end: two running servers (one on epoll, one asking
  * for io_uring; two workers each, so the steering program and the hand-over between workers are in play) with
- * options.quic and hq-interop as the application, on loopback - the drivers (quic_driver.asm, udp.asm, hq.asm,
- * timers.asm, server.asm) linked from the Fuzz objects, so their blocks steer the fuzzer like the core's. The parser
+ * options.quic and hq-interop - and (M4 step 7c) HTTP/3 - as the applications, on loopback - the drivers
+ * (quic_driver.asm, udp.asm, hq.asm, h3.asm, timers.asm, server.asm) linked from the Fuzz objects, so their blocks steer
+ * the fuzzer like the core's. The parser
  * fuzzers prove each codec alone (quic_codec, quic_conn); this one proves what a peer reaches through a UDP socket:
  * datagrams no connection owns, a connection's streams in any order and shape, requests whole, in pieces or broken,
  * resets and stops at any point, connections ended under requests in progress - and that no input stops the server.
@@ -18,8 +19,15 @@
  *      a reset, a stop, another stream, a well-formed request, a pause that takes what the server sent, a key update),
  *      after which the connection closes - or, with bit 3, is abandoned with no close (the server's idle side ends it).
  *   2, 3  both: up to eight raw datagrams of the list, then the script on the octets after them.
- * For every input it requires the server still serves: an hq-interop request on a new connection answered whole within
- * TIMEOUT_MS, after every input (quic_peer.h's qp_get), so a finding names the input that broke it.
+ * Bit 4 (M4 step 7c): the script's client speaks HTTP/3 ("h3", quic_peer.h's qp_client_h3) instead of hq-interop - its
+ * streams go to h3.asm: operation 0 with the argument's top bit opens a unidirectional stream (the input writes its type
+ * octet and what follows: a control stream, QPACK's, a push stream, a reserved type), and operation 6 is an HTTP/3
+ * request, a HEADERS frame of QPACK's static table for GET /<argument> and its FIN, the client's control stream (an
+ * empty SETTINGS) opened before the script's first such request. The input writes every frame else: SETTINGS,
+ * GOAWAY, encoder instructions, frames out of order, sections QPACK must refuse.
+ * For every input it requires the server still serves: a request on a new connection answered whole within TIMEOUT_MS
+ * after every input - hq-interop's (quic_peer.h's qp_get), or HTTP/3's (qp_h3) after an input that spoke it - so a
+ * finding names the input that broke it.
  *
  * Nondeterministic as server.c is (worker threads, the library's random source): the corpus steers, the invariant
  * judges.
@@ -197,22 +205,25 @@ static void pump(struct client *k, int ms)
     }
 }
 
-/* script: the client connects to the port, runs the operations in[0..n) - each an operation octet (its low three bits)
- * and an argument octet:
- *   0 open a bidirectional stream (the current one from then on); 1 write the next (argument) octets of the input on
+/* script: the client connects to the port - speaking HTTP/3 when h3 is set, hq-interop otherwise - and runs the
+ * operations in[0..n) - each an operation octet (its low three bits) and an argument octet:
+ *   0 open a bidirectional stream (the current one from then on; (h3) a unidirectional one when the argument's top
+ *   bit is set); 1 write the next (argument) octets of the input on
  *   the current stream; 2 its FIN; 3 reset it with the argument as the code; 4 stop it (STOP_SENDING) likewise; 5 make
- *   stream (argument modulo the streams opened) current; 6 a request "GET /<argument>\r\n" and its FIN on a new stream;
+ *   stream (argument modulo the streams opened) current; 6 a request "GET /<argument>\r\n" and its FIN on a new stream
+ *   ((h3) HTTP/3's GET /<argument>: HEADERS of QPACK's static table and the FIN, the control stream opened first once);
  *   7 a pause of (argument modulo 8) ms that takes what the server sent (with the argument's top bit, a key update
  *   asked for first) -
  * then pumps a while and closes the connection (abandoned with no close when told). The writes point into the input
  * (the library keeps them until acknowledged): the connection is wiped before the input goes. */
-static void script(uint16_t port, const uint8_t *in, size_t n, int abandon)
+static void script(uint16_t port, const uint8_t *in, size_t n, int abandon, int h3)
 {
+    const httpasm_quic_config *config = h3 ? &qp_client_h3 : &qp_client;
     struct client k;
     memset(&k, 0, sizeof k);
     k.fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
     k.c = aligned_alloc(16, sizeof *k.c);
-    k.memory = malloc(qp_client.memory);
+    k.memory = malloc(config->memory);
     FUZZ_CHECK(k.fd >= 0 && k.c != NULL && k.memory != NULL, "the client's socket or memory");
     k.server.sin_family = AF_INET;
     k.server.sin_port = htons(port);
@@ -228,21 +239,24 @@ static void script(uint16_t port, const uint8_t *in, size_t n, int abandon)
     memcpy(k.path.local.address, &loopback, 4);
     memcpy(k.path.remote.address, &loopback, 4);
     memset(k.c, 0, sizeof *k.c);
-    FUZZ_CHECK(httpasm_quic_connect(k.c, &qp_client, k.memory, qp_client.memory, &k.path, NULL, qp_now()) == 0,
+    FUZZ_CHECK(httpasm_quic_connect(k.c, config, k.memory, config->memory, &k.path, NULL, qp_now()) == 0,
                "the client's start");
     uint64_t deadline = qp_now() + TIMEOUT_MS * 1000u;
     while (!k.connected && !k.ended && qp_now() < deadline)
         pump(&k, 20);
     FUZZ_CHECK(k.connected, "the handshake did not complete (the server's datapath stopped answering)");
     static char lines[512][16];
+    /* (7c) HTTP/3's requests: each HEADERS frame kept until the connection is wiped (the core reads written octets until
+     * they are acknowledged), as the hq-interop lines are */
+    static uint8_t heads[512][64];
     int64_t streams[STREAMS_MAX];
-    int opened = 0, current = -1, requests = 0;
+    int opened = 0, current = -1, requests = 0, control = 0;
     for (size_t at = 0; at < n && !k.ended; at += 2) {
         uint8_t op = in[at] & 7, arg = at + 1 < n ? in[at + 1] : 0;
         int64_t s = current >= 0 ? streams[current] : -1;
         switch (op) {
         case 0:
-            if (opened < STREAMS_MAX && (s = httpasm_quic_stream_open(k.c, 0)) >= 0) {
+            if (opened < STREAMS_MAX && (s = httpasm_quic_stream_open(k.c, h3 && (arg & 0x80) ? 1 : 0)) >= 0) {
                 streams[opened] = s;
                 current = opened++;
             }
@@ -277,11 +291,24 @@ static void script(uint16_t port, const uint8_t *in, size_t n, int abandon)
                 current = arg % opened;
             break;
         case 6:
+            if (h3 && !control) {
+                /* the client's control stream, its empty SETTINGS (quic_peer.h's constant), before its first request */
+                int64_t u = httpasm_quic_stream_open(k.c, 1);
+                if (u >= 0)
+                    (void)httpasm_quic_stream_write(k.c, (uint64_t)u, qp_h3_control, sizeof qp_h3_control, 0);
+                control = 1;
+            }
             if (opened < STREAMS_MAX && requests < 512 && (s = httpasm_quic_stream_open(k.c, 0)) >= 0) {
                 int length = snprintf(lines[requests], sizeof lines[requests], "GET /%u\r\n", arg);
                 streams[opened] = s;
                 current = opened++;
-                (void)httpasm_quic_stream_write(k.c, (uint64_t)s, (const uint8_t *)lines[requests++], (size_t)length, 1);
+                if (h3) {
+                    lines[requests][length - 2] = 0;    /* the target alone: "/<argument>", after "GET " */
+                    size_t head = qp_h3_head(heads[requests], lines[requests] + 4, 0);
+                    (void)httpasm_quic_stream_write(k.c, (uint64_t)s, heads[requests++], head, 1);
+                } else {
+                    (void)httpasm_quic_stream_write(k.c, (uint64_t)s, (const uint8_t *)lines[requests++], (size_t)length, 1);
+                }
             }
             break;
         default:
@@ -306,22 +333,23 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     if (size < 1 || size > FUZZ_MAX)
         return 0;
     uint8_t *in = fuzz_place(data, size);
-    int which = in[0] & 1, mode = (in[0] >> 1) & 3, flag = (in[0] >> 3) & 1;
+    int which = in[0] & 1, mode = (in[0] >> 1) & 3, flag = (in[0] >> 3) & 1, h3 = (in[0] >> 4) & 1;
     uint16_t port = ports[which];
     const uint8_t *rest = in + 1;
     size_t n = size - 1;
     if (mode == 0) {
         raw(port, rest, n, 64, flag);
     } else if (mode == 1) {
-        script(port, rest, n, flag);
+        script(port, rest, n, flag, h3);
     } else {
         size_t used = raw(port, rest, n, 8, flag);
-        script(port, rest + used, n - used, 0);
+        script(port, rest + used, n - used, 0, h3);
     }
-    /* the server still serves: a request on a new connection, answered whole */
+    /* the server still serves: a request on a new connection, answered whole - in the protocol the input spoke */
     static uint8_t answer[64];
-    long got = qp_get(0, port, "/alive", answer, sizeof answer, TIMEOUT_MS, NULL);
-    FUZZ_CHECK(got == 9 && memcmp(answer, "ok /alive", 9) == 0, "the server (%s) no longer serves over QUIC (%ld)",
-               which ? "io_uring" : "epoll", got);
+    long got = h3 ? qp_h3(0, port, "/alive", NULL, 0, answer, sizeof answer, TIMEOUT_MS, NULL)
+                  : qp_get(0, port, "/alive", answer, sizeof answer, TIMEOUT_MS, NULL);
+    FUZZ_CHECK(got == 9 && memcmp(answer, "ok /alive", 9) == 0, "the server (%s) no longer serves over QUIC (%s: %ld)",
+               which ? "io_uring" : "epoll", h3 ? "HTTP/3" : "hq-interop", got);
     return 0;
 }

@@ -84,8 +84,17 @@
 # once across four workers, an ALPN no server protocol matches, and an idle connection closed by
 # the server's stop. TLS 1.3 alone, as quictls.
 #
+# And (M4 step 7c) the server's HTTP/3 - the peer "h3ossl": tests/interop/h3ossl.c runs our server
+# in its process with "h3" as its application and nghttp3 1.19.0 (tests/tools.sh's pinned release:
+# an HTTP/3 and QPACK of its own) over OpenSSL 3.5.9's QUIC client against it, joined by the
+# program's own non-blocking glue (after OpenSSL's demos/http3 binding, whose reads wait on any
+# stream with nothing to read): a request, 16 MiB on one stream, 64 streams at once, an upload echoed, 40 requests whose
+# repeated fields nghttp3's encoder puts in the dynamic table our SETTINGS allow, an answer's fields
+# through nghttp3's QPACK decoder, 404 and 204, answers from another thread, and the stop's GOAWAY
+# and close (H3_NO_ERROR). TLS 1.3 alone, as quictls.
+#
 # Usage: tests/interop/run.sh [Release|Debug] [PEER...]   (PEER: curl openssl gnutls bssl rustls
-#   browsers nginx h2o quictls quicossl hqossl, default all; and schannel, only when named). HTTPASM_INTEROP_TLS (M3 step
+#   browsers nginx h2o quictls quicossl hqossl h3ossl, default all; and schannel, only when named). HTTPASM_INTEROP_TLS (M3 step
 #   10c) names the versions whose cases run: "1.3 1.2" (default), "1.3" (each peer's peer_*
 #   function) or "1.2" (its tls12_*). HTTPASM_DOTNET_EXE: the schannel cases' dotnet.exe (default
 #   /mnt/c/Program Files/dotnet/dotnet.exe). Output: ~/.cache/httpasm/interop/ (the programs, the
@@ -105,13 +114,17 @@ if [ "${1:-}" = "Release" ] || [ "${1:-}" = "Debug" ]; then
   shift
 fi
 peers=("$@")
-[ "${#peers[@]}" -eq 0 ] && peers=(curl openssl gnutls bssl rustls browsers nginx h2o quictls quicossl hqossl)
+[ "${#peers[@]}" -eq 0 ] && peers=(curl openssl gnutls bssl rustls browsers nginx h2o quictls quicossl hqossl h3ossl)
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cache="${HTTPASM_CACHE:-$HOME/.cache/httpasm}"
 work="$cache/interop"
 lib="$here/src/HttpAsm/bin/$config/libc/linux-x64"
 [ -f "$lib/libhttpasm.so" ] || { echo "run.sh: $lib/libhttpasm.so is missing: build $config first" >&2; exit 2; }
 require="${HTTPASM_REQUIRE_INTEROP:-0}"
+# (M4 step 7c) The longest a server-in-process QUIC program (hqossl, h3ossl) may run before it is killed as hung: each
+# takes some 10-20 s here (their transfers, a stop's grace at most); 600 s leaves CI's slower runners room many times
+# over, and is still a tenth of what one hang cost a CI run before (its whole job: 120 minutes).
+QUIC_PEER_SECONDS="${HTTPASM_QUIC_PEER_SECONDS:-600}"
 # (10c) the versions whose cases run; anything but 1.3 and 1.2 in it is a usage error (a typo must
 # not run no case and pass)
 tls_versions="${HTTPASM_INTEROP_TLS:-1.3 1.2}"
@@ -1731,7 +1744,9 @@ peer_hqossl() {
     return
   fi
   log="$(logname hqossl)"
-  "$work/hqossl" > "$log" 2>&1
+  # (a hang is killed after QUIC_PEER_SECONDS - CI run 48024418258 spent its job's last 75 minutes in this program,
+  # timed out with no case named - and the case lines before it read as usual: the case after the last is the one hung)
+  timeout -s KILL "$QUIC_PEER_SECONDS" "$work/hqossl" > "$log" 2>&1
   status=$?
   while IFS= read -r line; do
     case "$line" in
@@ -1747,8 +1762,11 @@ peer_hqossl() {
       result "${rest%% fail *}" 1 "${rest#* fail }"
     fi
   done < "$log"
-  # (no case line at all, or a setup failure after some: the program's own verdict)
-  if [ "$seen" -eq 0 ] || [ "$status" -gt 1 ]; then
+  # (killed as hung: its last line says where; no case line at all, or a setup failure after some: the program's own
+  # verdict)
+  if [ "$status" -eq 137 ]; then
+    result "hqossl: the program ended by itself" 1 "killed after $QUIC_PEER_SECONDS s; its last line: $(tail -n 1 "$log" | head -c 200)"
+  elif [ "$seen" -eq 0 ] || [ "$status" -gt 1 ]; then
     result "hqossl: the program ran its cases" 1 "exit $status: $(head -c 300 "$log" | tr '\n' ' ')"
   fi
 }
@@ -1756,9 +1774,89 @@ peer_hqossl() {
 # tls12_hqossl: nothing - QUIC is TLS 1.3's alone (RFC 9001 4.2).
 tls12_hqossl() { :; }
 
+# ===== (M4 step 7c) nghttp3 over OpenSSL 3.5's QUIC client against our server's HTTP/3
+# NGHTTP3_DEFS: what nghttp3's configure finds on glibc Linux (tests/fuzz/one.sh's, which says why
+# they matter: without them nghttp3_conv.h declares no htonl).
+NGHTTP3_DEFS=(-DHAVE_ARPA_INET_H -DHAVE_NETINET_IN_H -DHAVE_BYTESWAP_H -DHAVE_ENDIAN_H -DHAVE_UNISTD_H
+              -DHAVE_DECL_BE64TOH=1 -DHAVE_DECL_BSWAP_64=1)
+
+# peer_h3ossl: nghttp3 1.19.0's library - every lib/*.c of tests/tools.sh's pinned release and its
+# bundled lib/sfparse/sfparse.c (the Structured Fields parser its priority header needs), compiled
+# once into the work folder as its Linux build compiles them (its release carries the generated
+# version.h; no config.h is read) - and tests/interop/h3ossl.c (nghttp3 on OpenSSL's QUIC client
+# by a glue of its own), built as hqossl.c is, then run; its "case" and "record" lines read as
+# hqossl's. Skipped when OpenSSL 3.5.9 is not built or nghttp3's archive is missing (tests/tools.sh).
+peer_h3ossl() {
+  local prefix="$cache/openssl-3.5.9/prefix" deps="$cache/openssl-3.5.9/deps/lib"
+  local archive="$here/tests/.tools/nghttp3-1.19.0.tar.xz"
+  local ng="$work/nghttp3-1.19.0" ossl_lib log status line rest seen=0 src obj objects=()
+  ossl_lib="$prefix/lib64"
+  [ -f "$ossl_lib/libssl.a" ] || ossl_lib="$prefix/lib"
+  if [ ! -f "$ossl_lib/libssl.a" ]; then
+    skip "h3ossl" "OpenSSL 3.5.9 is not built (tests/interop/openssl/build.sh)"
+    return
+  fi
+  if [ ! -f "$archive" ]; then
+    skip "h3ossl" "nghttp3 1.19.0's archive is missing (tests/tools.sh)"
+    return
+  fi
+  log="$(logname h3ossl-build)"
+  : > "$log"
+  if [ ! -d "$ng/lib" ]; then
+    mkdir -p "$ng"
+    tar -xJf "$archive" -C "$ng" --strip-components=1 >> "$log" 2>&1
+  fi
+  mkdir -p "$ng/obj"
+  for src in "$ng"/lib/*.c "$ng"/lib/sfparse/sfparse.c; do
+    obj="$ng/obj/$(basename "$src" .c).o"
+    if [ ! -f "$obj" ] && ! cc -O2 -std=c11 -D_DEFAULT_SOURCE "${NGHTTP3_DEFS[@]}" -I "$ng/lib/includes" -I "$ng/lib" \
+        -I "$ng/lib/sfparse" -c "$src" -o "$obj" >> "$log" 2>&1; then
+      result "h3ossl: nghttp3 builds" 1 "$(tail -c 300 "$log" | tr '\n' ' ')"
+      return
+    fi
+    objects+=("$obj")
+  done
+  if ! cc -O2 -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I "$here/src/HttpAsm/include" -I "$prefix/include" \
+      -I "$ng/lib/includes" "$here/tests/interop/h3ossl.c" "${objects[@]}" \
+      -L "$lib" -l:libhttpasm.so -Wl,-rpath,"$lib" \
+      "$ossl_lib/libssl.a" "$ossl_lib/libcrypto.a" -L "$deps" -lz -lbrotlienc -lbrotlidec -lbrotlicommon -lzstd \
+      -lpthread -ldl -lm -o "$work/h3ossl" >> "$log" 2>&1; then
+    result "h3ossl: the program builds" 1 "$(head -c 300 "$log" | tr '\n' ' ')"
+    return
+  fi
+  log="$(logname h3ossl)"
+  # (a hang killed after QUIC_PEER_SECONDS, as hqossl's)
+  timeout -s KILL "$QUIC_PEER_SECONDS" "$work/h3ossl" > "$log" 2>&1
+  status=$?
+  while IFS= read -r line; do
+    case "$line" in
+      "case "*) ;;
+      "record "*) echo "interop: $line"; continue ;;
+      *) continue ;;
+    esac
+    seen=$((seen + 1))
+    rest="${line#case }"
+    if [ "${rest% ok}" != "$rest" ]; then
+      result "${rest% ok}" 0
+    else
+      result "${rest%% fail *}" 1 "${rest#* fail }"
+    fi
+  done < "$log"
+  # (killed as hung: its last line says where; no case line at all, or a setup failure after some: the program's own
+  # verdict)
+  if [ "$status" -eq 137 ]; then
+    result "h3ossl: the program ended by itself" 1 "killed after $QUIC_PEER_SECONDS s; its last line: $(tail -n 1 "$log" | head -c 200)"
+  elif [ "$seen" -eq 0 ] || [ "$status" -gt 1 ]; then
+    result "h3ossl: the program ran its cases" 1 "exit $status: $(head -c 300 "$log" | tr '\n' ' ')"
+  fi
+}
+
+# tls12_h3ossl: nothing - QUIC is TLS 1.3's alone (RFC 9001 4.2).
+tls12_h3ossl() { :; }
+
 for p in "${peers[@]}"; do
   case "$p" in
-    curl|openssl|gnutls|bssl|rustls|browsers|nginx|h2o|quictls|quicossl|hqossl|schannel) ;;
+    curl|openssl|gnutls|bssl|rustls|browsers|nginx|h2o|quictls|quicossl|hqossl|h3ossl|schannel) ;;
     *) echo "run.sh: unknown peer $p" >&2; exit 2 ;;
   esac
   # (10c) each peer's TLS 1.3 cases, then its TLS 1.2 cases, as HTTPASM_INTEROP_TLS names them -
