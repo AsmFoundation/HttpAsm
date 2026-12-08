@@ -195,8 +195,18 @@ internal sealed unsafe class QuicUdpClient : IDisposable
     /// <summary>The socket.</summary>
     public Socket Socket => socket;
 
-    /// <summary>Every datagram the server sent this client, in arrival order (a test reads what came: a Retry first, say).</summary>
+    /// <summary>Every datagram the server sent this client, in arrival order (a test reads what came: a Retry first, say) -
+    /// those from the server's address and port alone (<see cref="Strays"/> counts the rest).</summary>
     public List<byte[]> Received { get; } = [];
+
+    /// <summary>
+    /// Datagrams that came to this client's socket from anywhere but the server: the connection was given them (its own
+    /// rules drop them: RFC 9000 9), <see cref="Received"/> was not. The socket's port is the kernel's choice and may have
+    /// been another test's a moment before, whose server can still be sending to it - its stop's CONNECTION_CLOSE to a
+    /// client it outlived: a test that waits for the server's silence counted such a datagram as the server's (CI run
+    /// 47967025909).
+    /// </summary>
+    public int Strays { get; private set; }
 
     /// <summary>Whether the handshake completed (CONNECTED came).</summary>
     public bool Connected => Connection.Events.Any(e => e.Kind == QuicApi.EventConnected);
@@ -309,7 +319,17 @@ internal sealed unsafe class QuicUdpClient : IDisposable
     /// <param name="path">The path it came on.</param>
     public void Take(byte[] datagram, QuicPath path)
     {
-        Received.Add(datagram);
+        // Recorded only when it came from the server's own address and port; the connection takes it either way.
+        byte[] address = server.Address.GetAddressBytes();
+        if (path.Remote.Port == server.Port && new ReadOnlySpan<byte>(path.Remote.Address, address.Length).SequenceEqual(address))
+        {
+            Received.Add(datagram);
+        }
+        else
+        {
+            Strays++;
+        }
+
         Connection.Receive(datagram, Now, path);
     }
 
@@ -336,7 +356,7 @@ internal sealed unsafe class QuicUdpClient : IDisposable
             ulong now = Now;
             if (now >= end)
             {
-                throw new TimeoutException($"{what} did not come within {timeoutMs} ms (state {Connection.State}, {Received.Count} datagrams in)");
+                throw new TimeoutException($"{what} did not come within {timeoutMs} ms (state {Connection.State}, {Received.Count} datagrams in, {Strays} strays)");
             }
 
             ulong deadline = Connection.TimerDeadline();

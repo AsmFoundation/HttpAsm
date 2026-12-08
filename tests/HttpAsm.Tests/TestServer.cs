@@ -248,23 +248,49 @@ internal sealed unsafe class TestServer : IDisposable
     /// <summary>How many requests the handler threw on (answered 500 by the harness).</summary>
     public int HandlerFailures;
 
-    /// <summary>Stops the server (the workers finish what is in flight) and frees it.</summary>
+    /// <summary>
+    /// Serializes the calls that change the server's life - <see cref="Start"/>, <see cref="Stop"/>, <see cref="Dispose"/>
+    /// - so a test that fails while a stop it began on another thread still runs (<c>Task.Run(server.Stop)</c>, waiting
+    /// out a grace) has its <c>using</c> wait for that stop instead of freeing the server under it: the stopping thread
+    /// would then wait on freed memory, glibc would print "The futex facility returned an unexpected error code" and
+    /// abort the whole test process, hiding every other result (CI run 47967025909). The library's contract is the
+    /// same: no call on a server while httpasm_server_destroy runs.
+    /// </summary>
+    private readonly Lock life = new();
+
+    /// <summary>Stops the server (the workers finish what is in flight) and frees it - after any stop still running on
+    /// another thread (<see cref="life"/>).</summary>
     public void Dispose()
     {
-        if (server != 0)
+        lock (life)
         {
-            Native.ServerDestroy(server);
-            server = 0;
-            self.Free();
+            if (server != 0)
+            {
+                Native.ServerDestroy(server);
+                server = 0;
+                self.Free();
+            }
         }
     }
 
     /// <summary>Stops the server without freeing it (in-flight exchanges finish first).</summary>
-    public void Stop() => Native.ServerStop(server);
+    public void Stop()
+    {
+        lock (life)
+        {
+            Native.ServerStop(server);
+        }
+    }
 
     /// <summary>Starts the server again after <see cref="Stop"/>, on the same port.</summary>
     /// <returns>0, or -errno: -EINVAL when it runs already.</returns>
-    public int Start() => Native.ServerStart(server);
+    public int Start()
+    {
+        lock (life)
+        {
+            return Native.ServerStart(server);
+        }
+    }
 
     /// <summary>The native handler: finds this server and runs the managed one.</summary>
     /// <param name="context">The GCHandle.</param>

@@ -1156,17 +1156,45 @@ public sealed class QuicServerTests
     /// which TCP's choice never looks at) closes everything and tries another port: the restart lands on a new one, and
     /// QUIC serves there. A port the caller named is never changed: such a start fails with -EADDRINUSE.
     /// </summary>
+    /// <remarks>The port a stop frees may be the kernel's choice at once for another test's server (port 0 there too,
+    /// tests running in parallel): the squatter's bind then finds it taken (CI run 47967025909, at v4 on io_uring), and
+    /// the test takes another server's port, up to five times - the squatter must be this test's own.</remarks>
     [Fact]
     public void TriesAnotherPortWhenTheUdpSideIsTaken()
     {
         Platform.RequireLinuxX64();
         using var quic = new QuicServerConfig();
+        for (int attempt = 1; ; attempt++)
+        {
+            if (Squats(quic, attempt < 5))
+            {
+                return;
+            }
+        }
+    }
+
+    /// <summary>One attempt of <see cref="TriesAnotherPortWhenTheUdpSideIsTaken"/>: a server, stopped, its port squatted, the
+    /// restart and the named port checked.</summary>
+    /// <param name="quic">The QUIC configuration.</param>
+    /// <param name="mayRetry">Whether a squatter that cannot bind (another test took the port) returns false rather than
+    /// failing.</param>
+    /// <returns>Whether the attempt ran (false: the port was taken before the squatter came).</returns>
+    private static bool Squats(QuicServerConfig quic, bool mayRetry)
+    {
         using var server = new TestServer(x => x.Respond(200, "moved"), workers: 2, edit: quic.Options());
         int first = server.Port;
         server.Stop();
         using (var squatter = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp))
         {
-            squatter.Bind(new IPEndPoint(IPAddress.Loopback, first));    // no SO_REUSEPORT: the port's UDP side is taken
+            try
+            {
+                squatter.Bind(new IPEndPoint(IPAddress.Loopback, first));    // no SO_REUSEPORT: the port's UDP side is taken
+            }
+            catch (SocketException e) when (mayRetry && e.SocketErrorCode == SocketError.AddressAlreadyInUse)
+            {
+                return false;                                               // another test's server took it meanwhile
+            }
+
             Assert.Equal(0, server.Start());
             int now = Native.ServerPort(server.Pointer);
             Assert.NotEqual(first, now);
@@ -1185,6 +1213,8 @@ public sealed class QuicServerTests
                 }));
             Assert.Contains($"httpasm_server_start: {Eaddrinuse}", named.Message);
         }
+
+        return true;
     }
 
     /// <summary>Create refuses (-EINVAL) a QUIC configuration a server cannot run: a client's, one without a TLS
