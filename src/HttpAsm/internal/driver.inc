@@ -103,11 +103,12 @@ EPOLL_EVENT_SIZE    equ 12
 ; plus a UT_* tag, so values below 16 are never a connection.
 HA_TAG_LISTENER     equ 1       ; the IPv4 listener (worker.listen_fd)
 HA_TAG_WAKE         equ 2
-UD_IGNORE           equ 3       ; a poll update or removal: its completion means nothing here
+UD_IGNORE           equ 3       ; a listener poll's removal (ha_uring_unpoll): its completion means nothing here
 HA_TAG_LISTENER6    equ 4       ; (M4 step 6a) the IPv6 listener (worker.listen6_fd)
 UT_POLL             equ 1       ; the connection's POLL_ADD
 UT_RECV             equ 2       ; its RECV
 UT_SEND             equ 3       ; its SEND
+UT_UNPOLL           equ 4       ; the removal of its poll: an -EALREADY answer sends another (uring.asm)
 UT_MASK             equ 15
 
 ; -----------------------------------------------------------------------------

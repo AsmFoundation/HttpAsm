@@ -47,6 +47,11 @@
 ;     closed connection is freed only at 0 (ha_conn_reap): the walk removes its armed poll, and
 ;     that poll's completion is its last reference. A multishot poll counts once, however many
 ;     completions it posts: only its last (no IORING_CQE_F_MORE) drops the reference.
+;   - A poll's removal is an asynchronous cancel whose own completion comes back to its
+;     connection (UT_UNPOLL, counted too): one that could not disarm the poll (-EALREADY) is sent
+;     again, so no poll outlives its connection's close - an armed poll holds the socket's file,
+;     and the close sends no FIN for as long as it stays (uring_conn_work's .remove has the
+;     measurement, ha_uring_conn's .unpoll the retry).
 ;   - Completions are handled in submission order (a connection's SEND before its RECV, queued
 ;     so), and deferred answers only after all of a batch's completions (the eventfd's poll only
 ;     sets .wake_due), so nothing moves a buffer between an operation and its completion's
@@ -73,10 +78,12 @@ URING_FEATURES          equ IORING_FEAT_SINGLE_MMAP | IORING_FEAT_NODROP | IORIN
 IORING_ENTER_GETEVENTS  equ 1
 IORING_ENTER_EXT_ARG    equ 8
 IORING_OP_POLL_ADD      equ 6
-IORING_OP_POLL_REMOVE   equ 7
+IORING_OP_POLL_REMOVE   equ 7       ; the listeners' one-shot polls only (ha_uring_unpoll)
+IORING_OP_ASYNC_CANCEL  equ 14      ; a connection's poll removal (uring_conn_work's .remove says why)
 IORING_OP_SEND          equ 26
 IORING_OP_RECV          equ 27
 ENOSYS                  equ 38
+EALREADY                equ 114     ; a removal that found its poll but could not disarm it (.unpoll)
 ; The ring's size is a budget. Linux 6.14 to 7.2 charge every page of a ring (the SQ and CQ
 ; rings, the SQE array) to the user's RLIMIT_MEMLOCK, shared by all of that user's processes
 ; (8 MiB by default on Ubuntu 24.04), unless the kernel carries upstream commit b59cabf9b4ac
@@ -120,6 +127,10 @@ SQE_OPFLAGS     equ 28      ; msg_flags (SEND, RECV), poll32_events (POLL_ADD)
 ; conn.pad under io_uring: the events of the armed poll, or this while its removal is on its way
 ; (a bit no event uses): the walk sends one removal and waits for the poll's completion.
 POLL_REMOVING   equ 0x80000000
+; conn.pad again: the removal came back -EALREADY with the poll still armed (ha_uring_conn's
+; .unpoll), so the walk sends another - a bit no event uses either (EPOLLONESHOT's, which
+; ha_interest_mask never asks for), so no wanted set ever matches it.
+POLL_RETRY      equ 0x40000000
 SQE_USER_DATA   equ 32
 ; A writer's poll is multishot (SQE_LEN holds POLL_ADD's flags): it stays armed across its
 ; completions, each of which says so with IORING_CQE_F_MORE (struct io_uring_cqe's flags, at
@@ -642,21 +653,35 @@ uring_conn_work:
     ; poll completes (-ECANCELED, or ready, if it fired first: ha_uring_conn arms again either
     ; way). Not updated in place (IORING_POLL_UPDATE_EVENTS): an update that does not take
     ; (5.15 refuses some, racing a completion) would leave a connection waiting for readability
-    ; while its client only reads, and a removal's outcome is certain. The changes are on the
-    ; slow paths only (a full socket, a deferral): a poll that fires is armed anew anyway.
+    ; while its client only reads, and a removal's outcome is made certain (.remove: a cancel
+    ; that could not disarm its poll is sent again). The changes are on the slow paths only (a
+    ; full socket, a deferral): a poll that fires is armed anew anyway.
     cmp     esi, [rbx + conn.pad]
     je      .out                            ; armed as wanted
 .remove:
+    ; The removal: an asynchronous cancel of the poll by its user_data, whose own completion
+    ; comes back to the connection (UT_UNPOLL, counted in conn.uops: it reads the memory). Not
+    ; POLL_REMOVE, which gives up with -EALREADY while a wakeup holds the poll and leaves a
+    ; multishot (writer's) poll armed: measured on Linux 5.15.153 with 16 runs at once of
+    ; Http2FrameTests.ClosesAsTheLastDeferredAnswerLeavesAFullSocket beside 16 busy CPUs
+    ; (2026-12-08), 15 of 640 runs saw a removal answer -EALREADY, whose closed connection then
+    ; relied on it ("on its way") and kept its socket open with no FIN until the ring closed -
+    ; the client's 5 s wait timed out, as in CI on 2026-12-06. Sent again on -EALREADY, POLL_REMOVE
+    ; needed it 20 times in 640 runs (none failed); an asynchronous cancel, which marks the poll
+    ; cancelled whoever holds it, answered -EALREADY in none of 640. The retry stays for a kernel
+    ; whose cancel can still refuse (ha_uring_conn's .unpoll).
     cmp     dword [rbx + conn.pad], POLL_REMOVING
     je      .out                            ; its removal is on its way already
     mov     dword [rbx + conn.pad], POLL_REMOVING
     mov     rdi, r12
     call    ha_uring_sqe
-    mov     byte [rax + SQE_OPCODE], IORING_OP_POLL_REMOVE
-    mov     dword [rax + SQE_FD], -1
+    mov     byte [rax + SQE_OPCODE], IORING_OP_ASYNC_CANCEL
+    mov     dword [rax + SQE_FD], -1        ; (by user_data alone: no IORING_ASYNC_CANCEL_FD)
     lea     rcx, [rbx + UT_POLL]
     mov     [rax + SQE_ADDR], rcx           ; the poll, by its user_data
-    mov     qword [rax + SQE_USER_DATA], UD_IGNORE
+    lea     rcx, [rbx + UT_UNPOLL]
+    mov     [rax + SQE_USER_DATA], rcx      ; the answer, to the connection (.unpoll)
+    inc     dword [rbx + conn.uops]         ; whose memory that completion reads
     jmp     .out
 
 .closed:
@@ -756,7 +781,13 @@ uring_enter:
 ; ha_uring_conn: one completion of a connection's operation. Its reference (uops) is dropped
 ; first, unless it is a multishot poll's that leaves the poll armed (IORING_CQE_F_MORE: the
 ; poll keeps its reference until its last completion); a closed connection's completions do
-; nothing more (the reap frees it at 0).
+; nothing more (the reap frees it at 0), but for a removal's that must be sent again.
+;   UNPOLL: the removal of the connection's poll answered (uring_conn_work's .remove). 0 or
+;     -ENOENT: the poll's own completion comes, or came, and decides the rest. -EALREADY: it
+;     found the poll and could not disarm it, so a multishot poll is still armed: unless the
+;     poll's completion came meanwhile (U_POLL clear) or a later removal is already on its way,
+;     the walk sends another (POLL_RETRY), whether the connection closed or not - a closed
+;     one's armed poll would hold its socket open, no FIN, until the ring closes.
 ;   POLL: an error or a hang-up closes, as under epoll. Writable: the output goes on (a SEND).
 ;     Readable, or the peer's end: a RECV is queued; on a deferred connection only the peer's
 ;     end is noted, as under epoll; a full input is processed first. A poll its removal
@@ -789,6 +820,8 @@ ha_uring_conn:
     je      .poll
     cmp     r12d, UT_RECV
     je      .recv
+    cmp     r12d, UT_UNPOLL
+    je      .unpoll
 
     ; ---- SEND
     and     dword [rbx + conn.uflags], ~U_SEND
@@ -895,6 +928,20 @@ ha_uring_conn:
     or      dword [rbx + conn.uflags], U_WANT_RECV
     mov     rdi, rbx
     call    ha_uring_pending
+    jmp     .out
+
+    ; ---- UNPOLL (this function's header): no closed check, on purpose - a closed connection's
+    ; poll is the one that must not stay armed.
+.unpoll:
+    cmp     r13, -EALREADY
+    jne     .out                            ; 0 or -ENOENT: the poll's completion decides
+    test    dword [rbx + conn.uflags], U_POLL
+    jz      .out                            ; its completion came first: nothing is armed
+    cmp     dword [rbx + conn.pad], POLL_REMOVING
+    jne     .out                            ; (only this removal is ever on its way: always equal)
+    mov     dword [rbx + conn.pad], POLL_RETRY
+    mov     rdi, rbx
+    call    ha_uring_pending                ; the walk sends another (.remove: RETRY is not REMOVING)
     jmp     .out
 
     ; ---- POLL
