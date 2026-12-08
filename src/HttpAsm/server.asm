@@ -898,9 +898,10 @@ free_server:
 ; next one read the freed connection and freed it again, and the detached streams were lost
 ; (ServerTests.FreesAnHttp2ZombieOnceAfterItsLastAnswerAtDestroy, under run-linux.sh's checked
 ; allocator: the plain one let the double free pass). (M4 step 8) Taken in posting order, as
-; handle_completions takes them: a promise (EK_H2_PROMISE) must come before its promised exchange's
-; answer, posted after it - newest first, the answer would find its stream neither counted nor
-; detached, and be written to a zombie whose HTTP/2 state is gone.
+; handle_completions takes them: a promise (EK_H2_PROMISE; 8b EK_H3_PROMISE) must come before its
+; promised exchange's answer, posted after it - newest first, the answer would find its stream
+; neither counted nor detached, and be written to a zombie whose HTTP/2 state is gone (HTTP/3's
+; would count a zombie's owed answers down past its last and free it early).
 ;   In: rdi = server (stopped). Clobbers every caller-saved register.
 ; -----------------------------------------------------------------------------
 align 16
@@ -942,10 +943,18 @@ drain_queues:
     je      .hq
     cmp     dword [r15 + completion.kind], EK_H2_PROMISE
     je      .promise
+    cmp     dword [r15 + completion.kind], EK_H3_PROMISE
+    je      .h3_promise
     cmp     dword [r15 + completion.kind], EK_H3
     jne     .tcp
     mov     rdi, r15
     call    ha_h3_drop
+    jmp     .free_completion
+.h3_promise:
+    ; (M4 step 8b) HTTP/3's promise, as HTTP/2's below: its connection a zombie, ha_h3_promised counts the promised
+    ; answer owed and detaches its stream, which that answer's ha_h3_drop then frees - reading nothing of the worker.
+    mov     rdi, r15
+    call    ha_h3_promised
     jmp     .free_completion
 .promise:
     ; (M4 step 8) An HTTP/2 promise posted after the stop (httpasm_exchange_push on an exchange
@@ -2149,8 +2158,8 @@ read_ready:
 ; -----------------------------------------------------------------------------
 ; handle_completions: takes every response other threads posted for deferred exchanges, in
 ; posting order, and answers with each - (M4 step 8) and every HTTP/2 promise they posted
-; (EK_H2_PROMISE: ha_h2_promised), in that same order, so a promise goes before any answer
-; posted after it.
+; (EK_H2_PROMISE: ha_h2_promised), (8b) every HTTP/3 one (EK_H3_PROMISE: ha_h3_promised), in that
+; same order, so a promise goes before any answer posted after it.
 ;   In: rbx = worker. Keeps rbx, rbp, r12-r15 (r13-r15 saved here). Clobbers the caller-saved
 ;   registers.
 ; -----------------------------------------------------------------------------
@@ -2186,6 +2195,8 @@ handle_completions:
     je      .h3
     cmp     dword [r15 + completion.kind], EK_H2_PROMISE
     je      .promise
+    cmp     dword [r15 + completion.kind], EK_H3_PROMISE
+    je      .h3_promise
     mov     r13, [r15 + completion.conn]
     dec     dword [r13 + conn.deferred]     ; one answer fewer outstanding on its connection
     cmp     qword [r15 + completion.stream], 0
@@ -2271,6 +2282,16 @@ handle_completions:
     jnz     .reversed
     mov     rdi, r13
     call    ha_conn_drive
+    jmp     .reversed
+.h3_promise:
+    ; (M4 step 8b) An HTTP/3 promise posted from another thread: as HTTP/2's, nothing is counted down - the promised
+    ; exchange's answer is owed from now on (ha_h3_promised counts it up). Its PUSH_PROMISE joins its request stream's
+    ; frames, written now or carried by the answer, and the connection sends in this turn's QUIC output (h3.asm pends
+    ; it); a zombie's promise is detached instead, its client gone.
+    mov     rdi, r15
+    call    ha_h3_promised                  ; (rbx = the worker; the completion stays ours to free)
+    mov     rdi, r15
+    call    free wrt ..plt
     jmp     .reversed
 .out:
     pop     r15

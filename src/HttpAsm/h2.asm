@@ -75,11 +75,6 @@ s_content_length:   db "content-length"
 s_alt_svc:          db "alt-svc"        ; (M4 step 7d) the server's HTTP/3 advertisement (ha_h2_respond)
 s_content_type:     db "content-type"   ; the server's own answers explain themselves in
 s_text_plain:       db "text/plain"     ; plain text (h2_error_response)
-; (M4 step 8) A promised request's pseudo-fields (h2_push_stream: its records name these).
-s_method:           db ":method"
-s_scheme:           db ":scheme"
-s_authority:        db ":authority"
-s_path:             db ":path"
 
 section .text
 
@@ -3283,207 +3278,51 @@ h2_settle:
 
 ; -----------------------------------------------------------------------------
 ; h2_push_stream: a promised stream, made on the calling thread (any: of the worker's it reads
-; only the exchange's request, which its caller holds). One calloc'd h2stream; its request - the four
-; pseudo-fields, then the caller's fields with their names lower-cased - copied into one block
-; (.head, .head_count records), which HTTP/2's request rules then check and view
+; only the exchange's request, which its caller holds). Its request - the four pseudo-fields, then
+; the caller's fields with their names lower-cased - is copied into one block by ha_push_block
+; (exchange.asm: HTTP/3's push makes its promised request with the same text, M4 step 8b), which
+; becomes the stream's .head (.head_count records); HTTP/2's request rules then check and view it
 ; (httpasm_h2_request: a promised request is held to every rule a client's is - RFC9113-8.4.1-4#1,
 ; "a valid and complete set of request header fields"), then push's own: GET or HEAD (safe and
 ; cacheable, RFC9113-8.4-5#1 and 8.4.1-4#2), no Content-Length and no Expect: 100-continue (each
 ; announces content, and a promised request has none, RFC 9113 8.4; another expectation the rules
-; refuse already, as a client's). Its exchange is set
-; up as h2_dispatch's (no body, no trailers: valid empty pointers); flags HSF_PUSHED |
-; HSF_END_RECEIVED | HSF_DISPATCHED. It has no id, no send window and no slot until h2_promise.
+; refuse already, as a client's). One calloc'd h2stream; its exchange is set up as h2_dispatch's
+; (no body, no trailers: valid empty pointers); flags HSF_PUSHED | HSF_END_RECEIVED |
+; HSF_DISPATCHED. It has no id, no send window and no slot until h2_promise.
 ;   In: rdi = the exchange pushed on (its connection; its request's authority and scheme, when the
-;   promised request names none), rsi = the promised httpasm_request. Out: rax = the stream, or 0 (refused,
-;   or no memory: nothing kept). Clobbers every caller-saved register; keeps rbx, rbp, r12-r15.
+;   promised request names none), rsi = the promised httpasm_request. Out: rax = the stream, or 0
+;   (refused, or no memory: nothing kept). Clobbers every caller-saved register; keeps rbx, rbp,
+;   r12-r15.
 ; -----------------------------------------------------------------------------
-PS_SCHEME       equ 0       ; the scheme's octets
-PS_SCHEME_LEN   equ 8       ;   their count
-PS_AUTH         equ 16      ; the authority's octets
-PS_AUTH_LEN     equ 24      ;   their count
-PS_RECORDS      equ 32      ; the block's records: the four pseudo-fields and the caller's fields
-PS_CONN         equ 40      ; the connection
-PS_STREAM       equ 48      ; the stream, once allocated
-PS_FRAME        equ 56      ; six pushes + 56: aligned for the calls
-
 align 16
 h2_push_stream:
     push    rbx
-    push    rbp
     push    r12
     push    r13
     push    r14
-    push    r15
-    sub     rsp, PS_FRAME
-    mov     r12, rsi                        ; the promised request
-    mov     rax, [rdi + exchange.conn]
-    mov     [rsp + PS_CONN], rax
-    ; The method and the target: given, and not empty (the rules judge them further).
-    cmp     qword [r12 + httpasm_request.method], 0
-    je      .refused
-    cmp     dword [r12 + httpasm_request.method_length], 0
-    je      .refused
-    cmp     qword [r12 + httpasm_request.target], 0
-    je      .refused
-    cmp     dword [r12 + httpasm_request.target_length], 0
-    je      .refused
-    ; The authority: the caller's, else the request pushed on's - one the client itself took this
-    ; server to be authoritative for (RFC9113-8.4-8#1: a promise names such an authority). Empty
-    ; is none: an empty :authority names no origin.
-    mov     rax, [r12 + httpasm_request.authority]
-    mov     ecx, [r12 + httpasm_request.authority_length]
+    sub     rsp, 8                          ; four pushes + 8: aligned for the calls
+    mov     rbx, rdi                        ; the exchange pushed on
+    call    ha_push_block                   ; (rdi, rsi as given)
     test    rax, rax
-    jnz     .authority
-    mov     rdx, [rdi + exchange.request]
-    mov     rax, [rdx + httpasm_request.authority]
-    mov     ecx, [rdx + httpasm_request.authority_length]
-    test    rax, rax
-    jz      .refused
-.authority:
-    test    ecx, ecx
-    jz      .refused
-    mov     [rsp + PS_AUTH], rax
-    mov     [rsp + PS_AUTH_LEN], rcx
-    ; The scheme: the caller's, else the request pushed on's - the client's own :scheme for this
-    ; connection ("https" over TLS, "http" in the clear). A request with none (CONNECT's) names no
-    ; origin to push from: the caller must name the scheme.
-    mov     rax, [r12 + httpasm_request.scheme]
-    mov     ecx, [r12 + httpasm_request.scheme_length]
-    test    rax, rax
-    jnz     .scheme
-    mov     rdx, [rdi + exchange.request]
-    mov     rax, [rdx + httpasm_request.scheme]
-    mov     ecx, [rdx + httpasm_request.scheme_length]
-    test    rax, rax
-    jz      .refused
-.scheme:
-    test    ecx, ecx
-    jz      .refused
-    mov     [rsp + PS_SCHEME], rax
-    mov     [rsp + PS_SCHEME_LEN], rcx
-    ; The caller's fields: a count with no records is refused.
-    mov     r13d, [r12 + httpasm_request.field_count]
-    mov     r14, [r12 + httpasm_request.fields]
-    test    r13d, r13d
-    jz      .counted
-    test    r14, r14
-    jz      .refused
-.counted:
-    ; The block's octets: the records, then every string they name but the pseudo-fields' names
-    ; (those stay in .rodata: they live as long as the library).
-    lea     eax, [r13 + 4]
-    mov     [rsp + PS_RECORDS], rax
-    mov     rdi, rax
-    shl     rdi, 5
-    mov     eax, [r12 + httpasm_request.method_length]
-    add     rdi, rax
-    mov     eax, [r12 + httpasm_request.target_length]
-    add     rdi, rax
-    add     rdi, [rsp + PS_AUTH_LEN]
-    add     rdi, [rsp + PS_SCHEME_LEN]
-    mov     ecx, r13d
-    mov     rdx, r14
-.size:
-    test    ecx, ecx
-    jz      .sized
-    mov     eax, [rdx + httpasm_field.name_length]
-    add     rdi, rax
-    mov     eax, [rdx + httpasm_field.value_length]
-    add     rdi, rax
-    add     rdx, httpasm_field_size
-    dec     ecx
-    jmp     .size
-.sized:
-    call    malloc wrt ..plt
-    test    rax, rax
-    jz      .refused
-    mov     r15, rax                        ; the block
+    jz      .out                            ; refused, or no memory: rax = 0, nothing kept
+    mov     r12, rax                        ; the block
+    mov     r13d, edx                       ; its records
     mov     edi, 1
     mov     esi, h2stream_size
     call    calloc wrt ..plt
     test    rax, rax
     jz      .no_stream
-    mov     [rsp + PS_STREAM], rax
-
-    ; The records (rbx), the strings after them (rbp): the pseudo-fields in RFC 9113 8.3.1's
-    ; order, then the caller's fields.
-    mov     rbx, r15
-    mov     rax, [rsp + PS_RECORDS]
-    shl     rax, 5
-    lea     rbp, [r15 + rax]
-    lea     rsi, [rel s_method]
-    mov     ecx, 7
-    mov     rdx, [r12 + httpasm_request.method]
-    mov     r8d, [r12 + httpasm_request.method_length]
-    call    .pseudo
-    lea     rsi, [rel s_scheme]
-    mov     ecx, 7
-    mov     rdx, [rsp + PS_SCHEME]
-    mov     r8d, [rsp + PS_SCHEME_LEN]
-    call    .pseudo
-    lea     rsi, [rel s_authority]
-    mov     ecx, 10
-    mov     rdx, [rsp + PS_AUTH]
-    mov     r8d, [rsp + PS_AUTH_LEN]
-    call    .pseudo
-    lea     rsi, [rel s_path]
-    mov     ecx, 5
-    mov     rdx, [r12 + httpasm_request.target]
-    mov     r8d, [r12 + httpasm_request.target_length]
-    call    .pseudo
-.field:
-    ; A caller's field: its name lower-cased into the block (HTTP/2's names are lower case, RFC
-    ; 9113 8.2.1, as ha_h2_respond writes an answer's), its value as it is, its flags kept
-    ; (NEVER_INDEXED and NO_INDEX reach HPACK's encoder, as an answer's do).
-    test    r13d, r13d
-    jz      .copied
-    mov     [rbx + httpasm_field.name], rbp
-    mov     ecx, [r14 + httpasm_field.name_length]
-    mov     [rbx + httpasm_field.name_length], ecx
-    mov     rsi, [r14 + httpasm_field.name]
-.lower:
-    test    ecx, ecx
-    jz      .lowered
-    movzx   eax, byte [rsi]
-    lea     edx, [rax - 'A']
-    cmp     edx, 'Z' - 'A'
-    ja      .as_is
-    or      eax, 0x20
-.as_is:
-    mov     [rbp], al
-    inc     rsi
-    inc     rbp
-    dec     ecx
-    jmp     .lower
-.lowered:
-    mov     [rbx + httpasm_field.value], rbp
-    mov     ecx, [r14 + httpasm_field.value_length]
-    mov     [rbx + httpasm_field.value_length], ecx
-    mov     rsi, [r14 + httpasm_field.value]
-    mov     rdi, rbp
-    rep     movsb
-    mov     rbp, rdi
-    mov     word [rbx + httpasm_field.id], 0
-    mov     ax, [r14 + httpasm_field.flags]
-    mov     [rbx + httpasm_field.flags], ax
-    mov     dword [rbx + httpasm_field.reserved], 0
-    add     rbx, httpasm_field_size
-    add     r14, httpasm_field_size
-    dec     r13d
-    jmp     .field
-.copied:
+    mov     r14, rax
     ; The rules: the copied records held to a client's request's (httpasm_h2_request writes the
     ; view into the stream: method, target, authority and scheme pointing into the block, the
     ; regular fields after the pseudo-fields in the same array).
-    mov     rdi, r15
-    mov     esi, [rsp + PS_RECORDS]
-    mov     rdx, [rsp + PS_STREAM]
-    add     rdx, h2stream.request
+    mov     rdi, r12
+    mov     esi, r13d
+    lea     rdx, [r14 + h2stream.request]
     call    httpasm_h2_request
     test    eax, eax
     jnz     .not_a_request
-    mov     rax, [rsp + PS_STREAM]
-    movzx   ecx, word [rax + h2stream.request + httpasm_request.method_id]
+    movzx   ecx, word [r14 + h2stream.request + httpasm_request.method_id]
     cmp     ecx, HTTPASM_METHOD_GET
     je      .safe
     cmp     ecx, HTTPASM_METHOD_HEAD
@@ -3491,60 +3330,39 @@ h2_push_stream:
 .safe:
     ; Content announced - a Content-Length (even 0), or Expect: 100-continue, which waits to send
     ; it - is no promise: a promised request has none (RFC 9113 8.4).
-    test    dword [rax + h2stream.request + httpasm_request.flags], HTTPASM_REQUEST_CONTENT_LENGTH | HTTPASM_REQUEST_EXPECT_CONTINUE
+    test    dword [r14 + h2stream.request + httpasm_request.flags], HTTPASM_REQUEST_CONTENT_LENGTH | HTTPASM_REQUEST_EXPECT_CONTINUE
     jnz     .not_a_request
-    or      dword [rax + h2stream.request + httpasm_request.flags], HTTPASM_REQUEST_PUSHED
-    mov     [rax + h2stream.head], r15
-    mov     ecx, [rsp + PS_RECORDS]
-    mov     [rax + h2stream.head_count], ecx
-    mov     rcx, [rsp + PS_CONN]
-    mov     [rax + h2stream.conn], rcx
-    mov     qword [rax + h2stream.recv_window], HA_H2_WINDOW
-    mov     dword [rax + h2stream.flags], HSF_PUSHED | HSF_END_RECEIVED | HSF_DISPATCHED
+    or      dword [r14 + h2stream.request + httpasm_request.flags], HTTPASM_REQUEST_PUSHED
+    mov     [r14 + h2stream.head], r12
+    mov     [r14 + h2stream.head_count], r13d
+    mov     rcx, [rbx + exchange.conn]
+    mov     [r14 + h2stream.conn], rcx
+    mov     qword [r14 + h2stream.recv_window], HA_H2_WINDOW
+    mov     dword [r14 + h2stream.flags], HSF_PUSHED | HSF_END_RECEIVED | HSF_DISPATCHED
     ; Its exchange, as h2_dispatch sets one up (kind EK_TCP, lengths and counts 0: calloc's).
-    mov     [rax + h2stream.exchange + exchange.conn], rcx
-    mov     [rax + h2stream.exchange + exchange.stream], rax
-    lea     rcx, [rax + h2stream.request]
-    mov     [rax + h2stream.exchange + exchange.request], rcx
-    lea     rcx, [rax + h2stream.body]      ; (0: an empty body's valid pointer)
-    mov     [rax + h2stream.exchange + exchange.body], rcx
-    lea     rcx, [rax + h2stream.tail]      ; (0: no trailers, a valid pointer)
-    mov     [rax + h2stream.exchange + exchange.trailers], rcx
+    mov     [r14 + h2stream.exchange + exchange.conn], rcx
+    mov     [r14 + h2stream.exchange + exchange.stream], r14
+    lea     rcx, [r14 + h2stream.request]
+    mov     [r14 + h2stream.exchange + exchange.request], rcx
+    lea     rcx, [r14 + h2stream.body]      ; (0: an empty body's valid pointer)
+    mov     [r14 + h2stream.exchange + exchange.body], rcx
+    lea     rcx, [r14 + h2stream.tail]      ; (0: no trailers, a valid pointer)
+    mov     [r14 + h2stream.exchange + exchange.trailers], rcx
+    mov     rax, r14
     jmp     .out
 .not_a_request:
-    mov     rdi, [rsp + PS_STREAM]
+    mov     rdi, r14
     call    free wrt ..plt
 .no_stream:
-    mov     rdi, r15
+    mov     rdi, r12
     call    free wrt ..plt
-.refused:
     xor     eax, eax
 .out:
-    add     rsp, PS_FRAME
-    pop     r15
+    add     rsp, 8
     pop     r14
     pop     r13
     pop     r12
-    pop     rbp
     pop     rbx
-    ret
-; .pseudo: one pseudo-field's record at rbx - its name rsi (ecx octets, in .rodata), its value
-; copied from rdx (r8d octets) to rbp - then rbx at the next record and rbp past the copy. A local
-; routine (reads nothing of the frame). Clobbers rax, rcx, rsi, rdi.
-.pseudo:
-    mov     [rbx + httpasm_field.name], rsi
-    mov     [rbx + httpasm_field.name_length], ecx
-    mov     [rbx + httpasm_field.value], rbp
-    mov     [rbx + httpasm_field.value_length], r8d
-    mov     word [rbx + httpasm_field.id], 0
-    mov     word [rbx + httpasm_field.flags], 0
-    mov     dword [rbx + httpasm_field.reserved], 0
-    mov     rdi, rbp
-    mov     rsi, rdx
-    mov     ecx, r8d
-    rep     movsb
-    mov     rbp, rdi
-    add     rbx, httpasm_field_size
     ret
 
 ; -----------------------------------------------------------------------------

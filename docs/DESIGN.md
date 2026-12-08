@@ -8081,7 +8081,9 @@ and the approved architecture review of that day, section 1):
           answers) - a vector compare is a measured candidate there.
    8. **Server push,** HTTP/2 and HTTP/3: `httpasm_exchange_push`, the approved API (one call for both versions). In
       parts: 8a HTTP/2's (`h2.asm`), 8b HTTP/3's (`h3.asm`: push IDs under MAX_PUSH_ID, push streams, CANCEL_PUSH),
-      8c the proof (fuzzing, faults, coverage, mutation, interop: nghttp for HTTP/2, a push-capable HTTP/3 client).
+      8c the proof (the coverage gate and mutation testing over both, fuzzing campaigns, and what push's checks cost
+      the paths every answer takes, measured). Each of 8a and 8b brought its own tests, fault steps, fuzzer routes
+      and interop peer (nghttp for HTTP/2, aioquic for HTTP/3).
       - **8a, HTTP/2 push** (done 2026-12-08). `httpasm_exchange_push(exchange, promised)`, the approved API: a
         PUSH_PROMISE carrying the promised request goes out on the exchange's stream (RFC 9113 6.6, 8.4), and the
         promised exchange comes back to be answered like any other - its answer on the promised stream, a new even
@@ -8146,6 +8148,70 @@ and the approved architecture review of that day, section 1):
           ids' exhaustion, the encoder and framer failures the reserved room rules out, and three races - listed); the
           registry: the server's rows proven, the client's (M5), a cache's (M6) and a multi-tenant server's (app)
           deferred by name.
+      - **8b, HTTP/3 push** (done 2026-12-09). The same call over HTTP/3 (RFC 9114 4.6): a PUSH_PROMISE with the next
+        push ID on the exchange's request stream, the promised exchange answered on a push stream of its own (type 0x01,
+        the push ID, then HEADERS and DATA with the FIN, one write).
+        - *One promised request for both versions:* 8a's construction moved from `h2_push_stream` into exchange.asm's
+          `ha_push_block` as it was - the pseudo-fields, the caller's or the request's origin, names lower-cased - and
+          each version's push stream holds the block to its own request rules (`httpasm_h2_request`,
+          `httpasm_h3_request`) and to push's (GET or HEAD, no content).
+        - *The promise* (`h3_promise`): push IDs 0, 1, 2 ... (4.6-3#1), within the client's MAX_PUSH_ID (7.2.5-5#1), none
+          before it came; refused - nothing written, no ID taken - after the client's GOAWAY (5.2-3#1) or our stop, on a
+          request stream answered, reset, stopped or detached (a PUSH_PROMISE goes before the stream's FIN) or on a push
+          stream, past `HA_H3_PUSHES` (32), past the client's SETTINGS_MAX_FIELD_SECTION_SIZE (4.2.2-2's SHOULD NOT,
+          counted as an answer's), or when no push stream can open. The push stream opens at the promise
+          (`httpasm_quic_stream_open`): the caller learns at once that the client's unidirectional streams (or
+          `config.streams`) are taken, and a promise made always has its stream. The section comes from the
+          connection's static-table QPACK encoder, which keeps no state per section, so a refused promise needs no undo.
+        - *Where the PUSH_PROMISE goes - measured by segments, not time:* the frames gather in the request stream's
+          `.promising` chunk and never take a write each - the answer carries them before its HEADERS (one write:
+          4.6-12's order), or they go as one write when the handler returns deferred, or when posted; one such write in
+          flight at a time (`.promise_out`, freed by its acknowledgment, which writes the next). So a request stream
+          keeps three writes at most (100 Continue, promises, the answer) whatever `config.segments` allows -
+          `H3PushTests.GathersPromisesWithinTwoWritesAStream` posts ten promises on a server of two segments a stream.
+        - *Cancelling* (7.2.3): a promise the server will not keep - its handler left it neither answered nor deferred,
+          `httpasm_exchange_refuse` on it, its answer failed, or its request stream's side ended unfinished - gets
+          CANCEL_PUSH on our control stream (7.2.3-3) and its push stream reset with H3_REQUEST_CANCELLED (a stream that
+          carried nothing yet is reset untyped, which 6.2-10 makes the client tolerate; the reset gives the slot back).
+          CANCEL_PUSH frames gather as promises do (`.cancelling`, `.cancels`: one write in flight), so the control
+          stream keeps three writes at most and the stop's GOAWAY always finds a segment; the GOAWAY's end is now an
+          offset past everything written there (`.control_sent`). The client's CANCEL_PUSH of an ID at or past the next
+          one - past MAX_PUSH_ID (7.2.3-7) or never promised (7.2.3-8) - is H3_ID_ERROR; of a promised one it ends the
+          push (our side reset unless over, 7.2.3-2#2/#3; its answer dropped); its STOP_SENDING on a push stream
+          likewise (7.2.3-4#2); its GOAWAY rejects every push at or past its ID (5.2: reset, no CANCEL_PUSH).
+        - *Events on our own streams* are told by ID: a push stream's by lookup once any push was promised (none
+          paid on other connections), the control and decoder streams' by their IDs - no longer by elimination. An
+          event of ours that is none of them belongs to a push stream an earlier event of the same batch freed (the
+          core queues a batch's events before the engine reads any: an acknowledgment of a pushed answer can come
+          behind the CANCEL_PUSH that ended it); taken for the control stream's, its count would have freed CANCEL_PUSH
+          chunks or taken the GOAWAY for acknowledged against another stream's offsets. It is ignored. Found reviewing
+          the event path after the tests passed.
+        - *A request stream's pushes are tied to it* (`.parent`, `H3Q_PROMISED`) until its answer is acknowledged whole:
+          a reset or stop of its side before then cancels them all - a written PUSH_PROMISE is not a delivered one (the
+          reset abandons what was not acknowledged), and a client that stopped the request wants its pushes no more.
+          Found while writing the test for a refused page: tying pushes only to unwritten frames left a push whose
+          PUSH_PROMISE the reset abandoned in flight with no CANCEL_PUSH.
+        - *Threads, as 8a's:* in the handler the promise is made at once and the promised exchange held there
+          (`h3conn.promises`, `H3Q_IN_HANDLER`: never freed while the handler holds it, then settled as `h2_settle`
+          settles: answered, deferred, or cancelled); from another thread after a defer the promise is posted
+          (`EK_H3_PROMISE`, `ha_h3_promised`) behind X_PUSHING, in posting order; `h3_dispatch` takes X_PUSHING for
+          deferred. At destroy `drain_queues` takes an HTTP/3 promise as a zombie's (counted, detached), as 8a's.
+        - *Proved by:* `H3PushTests` (25 on each backend: the promise before the HEADERS in one write and its request
+          field by field, push IDs from 0 across requests and each push stream naming its own, nothing before
+          MAX_PUSH_ID or past it, nothing after the client's GOAWAY and pushes at or past it reset, an unanswered
+          promise and a refused one cancelled (in the handler and from a thread), the client's CANCEL_PUSH of an owed
+          push and of an answered one, CANCEL_PUSH of no promise H3_ID_ERROR, the client's STOP_SENDING on a push
+          stream, the own limit of 32, the client's three unidirectional streams, 17 refused promises and a HEAD
+          taken, the caller's authority, promises answered from a thread and pushes from a thread, promises written
+          when the handler defers, the client's field section limit, the pushes of a refused and of a stopped request
+          cancelled, a stopping server promising nothing, ten posted promises within two writes a stream, a promise
+          drained at destroy - checked heap); the fault program's HTTP/3 push step (every allocation behind three
+          promises in a handler and one posted, on clients that allow pushes: quic_peer.h's `qp_h3_push`); the QUIC
+          server fuzzer's bit 5 (MAX_PUSH_ID 63; /100-/199 pushed, from /150 left for the library to cancel); interop:
+          aioquic 1.7.2's HTTP/3 client - the last aioquic whose client takes pushes (1.8.0 removed them; nghttp3, the
+          h3ossl peer's, removed push long before) - takes two pushes from httpasm-serve, its own HTTP/3 and QPACK
+          reading every PUSH_PROMISE, push stream and pushed answer (`tests/interop/h3push.py`, run.sh's peer
+          `aioquic`); every class beside on both backends, 14 tests under glibc's checked allocator.
    9. **The client:** QUIC and HTTP/3 in the C ABI client - concurrent requests, resumption,
       0-RTT.
    10. **The flagship:** the batched paths measured and tuned against our HTTP/2 over TLS.

@@ -8010,11 +8010,13 @@ int httpasm_exchange_refuse(httpasm_exchange *exchange, uint16_t status, uint32_
  *   to every rule a client's is (no connection-specific field, :path's octets, :authority's form)
  *   - and has no Content-Length or Expect. The rest of the record is not read. Everything is copied
  *   before this returns.
- * Threads, as httpasm_exchange_respond: in the handler (the worker's thread) the PUSH_PROMISE is
- * written now, and the promised exchange is in the handler too until the handler returns - answer
+ * Threads, as httpasm_exchange_respond: in the handler (the worker's thread) the promise is made
+ * now - HTTP/2 writes its PUSH_PROMISE at once; (8b) HTTP/3 gathers the handler's and sends them
+ * in the exchange's answer, before its HEADERS, or as one write when the handler returns without
+ * answering - and the promised exchange is in the handler too until the handler returns - answer
  * it in the handler, or httpasm_exchange_defer it and answer later from any thread; one left
  * neither when the handler returns is cancelled. After httpasm_exchange_defer, from any thread:
- * the promise is posted, the worker writing it before any answer posted after it, and the promised
+ * the promise is posted, the worker making it before any answer posted after it, and the promised
  * exchange comes back deferred already. Either way a promised exchange is owed an answer, as a
  * deferred one is: its connection waits for it (a stop too).
  * NULL - nothing promised - on HTTP/1.1 and hq-interop (no push); on a promised exchange (only a
@@ -8023,12 +8025,18 @@ int httpasm_exchange_refuse(httpasm_exchange *exchange, uint16_t status, uint32_
  * authority; without memory; and, in the handler, whenever the client refuses it: HTTP/2's
  * SETTINGS_ENABLE_PUSH 0 (its initial value is 1) or its SETTINGS_MAX_CONCURRENT_STREAMS reached
  * (promised streams not answered yet counted too), HTTP/3 before the client's MAX_PUSH_ID or past
- * it, or the unidirectional streams it allows taken; this side's own limit (32 promised streams a
- * connection at once); a GOAWAY either way, or the server stopping; or our END_STREAM sent on the
- * exchange's stream (HTTP/2: a promise goes only on a stream "open" or "half-closed (remote)").
+ * it, the unidirectional streams it allows taken (a push stream opens with its promise, within
+ * config.streams too), or a promised request past its SETTINGS_MAX_FIELD_SECTION_SIZE; this side's
+ * own limit (32 promised streams a connection at once); a GOAWAY either way, or the server
+ * stopping; or our END_STREAM sent on the exchange's stream (HTTP/2: a promise goes only on a
+ * stream "open" or "half-closed (remote)").
  * From another thread NULL covers its own failures alone: the client's refusals are the worker's
  * to see - it cancels a promise refused meanwhile, and that exchange's answer is then dropped, as
- * a reset stream's is.
+ * a reset stream's is. (8b) Over HTTP/3 a promise also ends when the client cancels it
+ * (CANCEL_PUSH, STOP_SENDING on its push stream), when the client's GOAWAY names a push ID at or
+ * below its own, and when the exchange it was made on is reset - refused, its answer failed - or
+ * stopped by the client before its answer was acknowledged whole (its PUSH_PROMISE may never have
+ * arrived): the server cancels it (CANCEL_PUSH) and its answer is dropped.
  * Footgun: browsers removed push (Chrome 106 for HTTP/2; none ever took HTTP/3's); it serves the
  * clients that still ask for it - and a push of what the client already holds wastes the bandwidth
  * it was to save. Push before answering the exchange: a client that reads the answer first may

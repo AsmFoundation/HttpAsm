@@ -254,6 +254,10 @@ EK_H2_PROMISE       equ 3       ; (M4 step 8) a completion's kind alone, never a
                                 ; The worker writes the PUSH_PROMISE, or refuses the push (the promised stream
                                 ; then detached), before any answer posted after it (handle_completions keeps
                                 ; the posting order)
+EK_H3_PROMISE       equ 4       ; (M4 step 8b) HTTP/3's, as EK_H2_PROMISE: .conn the qconn, .stream the promised
+                                ; h3stream (its .parent the request stream it goes on). The worker adds the
+                                ; PUSH_PROMISE to that stream's frames (h3.asm's ha_h3_promised), or refuses the
+                                ; push (the promised stream then detached); drain_queues detaches it at destroy
 
 X_IDLE              equ 0       ; no request
 X_IN_HANDLER        equ 1       ; the handler runs: respond writes straight into the output
@@ -261,7 +265,7 @@ X_DEFERRED          equ 2       ; the handler deferred: respond posts the respon
 X_RESPONDED         equ 3       ; answered
 X_POSTED            equ 4       ; a deferred response was posted; the worker has not taken it yet
 X_PUSHING           equ 5       ; (M4 step 8) deferred, and a push from another thread is posting its promise
-                                ; on it (ha_h2_push): X_DEFERRED again once posted. An answer or a push from a
+                                ; on it (ha_h2_push; 8b ha_h3_push): X_DEFERRED again once posted. An answer or a push from a
                                 ; second thread meanwhile fails (-EINVAL, NULL) instead of slipping between - an
                                 ; answer posted before the promise could end and free the stream the promise
                                 ; names. A handler that deferred its exchange may return while another thread
@@ -934,6 +938,14 @@ H3_CHUNK_ROOM       equ 512     ; a decoder-stream chunk's first room: above HTT
                                 ; needs free
 H3_HOLD             equ 16      ; the peer's decoder-stream instruction not whole yet: one not whole is at most 10
                                 ; octets (its prefix octet and nine continuation octets: QPACK refuses a tenth)
+HA_H3_PUSHES        equ 32      ; (M4 step 8b) push streams a connection holds at once (promised, not done yet) - as
+                                ; HTTP/2's HA_H2_PUSHES: each holds its promised request and, once answered, its
+                                ; answer until acknowledged; the client's own limits (MAX_PUSH_ID, its
+                                ; unidirectional streams) and config.streams may stop pushes sooner
+H3_PROMISE_ROOM     equ 17      ; (8b) a PUSH_PROMISE's head at most: its type's octet, its Length (8) and its push
+                                ; ID (8), written before the field section it carries
+H3_CANCEL_ROOM      equ 64      ; (8b) the CANCEL_PUSH chunk's first room (six frames of 10 octets at most), grown
+                                ; by as much whenever a frame would not fit
 
 struc h3conn
     .streams:           resq 1  ; the request streams (h3stream): being read, with the handler, or answered and waiting
@@ -970,6 +982,18 @@ struc h3conn
     .pending:           resq 1  ; our decoder stream's octets not written yet (an h3chunk being filled: the stream took
                                 ; no write - every segment in use - or nothing was drained into it), or 0
     .decoder_sent:      resq 1  ; the octets written on our decoder stream so far (its next write's offset)
+    ; (M4 step 8b) Server push (RFC 9114 4.6; h3.asm's ha_h3_push, h3_promise).
+    .next_push:         resq 1  ; the next push ID: 0, 1, 2 ... (RFC9114-4.6-3#1); 0 also says no push was ever
+                                ; promised (no stream of ours but the control and decoder streams)
+    .promises:          resq 1  ; the push streams the running handler promised (h3stream.promised links), settled
+                                ; when it returns (h3_settle_promises); 0 outside a handler
+    .cancels:           resq 1  ; our control stream's CANCEL_PUSH frames written and not acknowledged (an h3chunk,
+                                ; its .end the stream's offset past them): one such write at a time, or 0
+    .cancelling:        resq 1  ; CANCEL_PUSH frames not written yet (an h3chunk being filled), or 0
+    .control_sent:      resq 1  ; the octets written on our control stream: the opening, CANCEL_PUSH chunks, the
+                                ; GOAWAY - the next write's offset, which its acknowledgment is judged against
+    .pushes:            resd 1  ; push streams on .streams (HA_H3_PUSHES at most)
+    .pad0:              resd 1
     .held:              resd 1  ; .hold's octets
     .opening_length:    resd 1  ; .opening's octets
     .hold:              resb H3_HOLD    ; the peer's decoder-stream instruction not whole yet (our encoder's input)
@@ -1018,9 +1042,26 @@ struc h3stream
     .fields:            resq 1  ; the request's records and their strings (h3_keep_head's block), or 0
     .trailers:          resq 1  ; the trailers' records and strings (h3_keep_tail's block), or 0
     .trailer_count:     resd 1
-    .pad1:              resd 1
+    .head_count:        resd 1  ; (M4 step 8b) a push stream's: the records in .fields (ha_push_block's block: the
+                                ; four pseudo-fields and the caller's), which its PUSH_PROMISE encodes
     .answer:            resq 1  ; the answer's block - HEADERS, DATA's head, the body - ours until its FIN is
                                 ; acknowledged or our side is reset, or 0
+    ; (M4 step 8b) Server push. A push stream (H3Q_PUSHED) is ours, unidirectional, opened at its promise: .id its
+    ; QUIC stream, .fields its promised request's block (ha_push_block), its reading over from the start.
+    .push_id:           resq 1  ; a push stream's push ID
+    .parent:            resq 1  ; a push stream's request stream (the one its PUSH_PROMISE goes on) until that stream is
+                                ; settled - its answer acknowledged whole, every promise on it with it - or its side
+                                ; ends unfinished, which cancels the push (h3_promises_dropped: its PUSH_PROMISE may
+                                ; never have reached the client); else 0. Compared, never followed, but by
+                                ; ha_h3_promised (a posted one's: alive behind X_PUSHING until the worker takes it)
+    .promised:          resq 1  ; the next of h3conn.promises (the handler's), or 0
+    .promising:         resq 1  ; a request stream's PUSH_PROMISE frames not written yet (an h3chunk being filled),
+                                ; or 0: carried by its answer, or written as one chunk
+    .promise_out:       resq 1  ; a request stream's PUSH_PROMISE chunk written and not acknowledged (its .end the
+                                ; stream's offset past it), or 0: one at a time, so a request stream keeps three
+                                ; writes at most (100 Continue, promises, the answer) whatever config.segments is
+    .sent:              resq 1  ; the octets written on a request stream before its answer (100 Continue, promise
+                                ; chunks): the next chunk's offset
     .request:           resb httpasm_request_size
     .exchange:          resb exchange_size
 endstruc
@@ -1044,6 +1085,12 @@ H3Q_DATA            equ 0x1000  ; a DATA frame began: the body has begun (100 Co
 H3Q_CONTINUE_SENT   equ 0x2000  ; 100 (Continue) went
 H3Q_MALFORMED       equ 0x4000  ; the head broke HTTP/3's rules: the 400 that answers it stops the request's
                                 ; reading with H3_MESSAGE_ERROR, not H3_NO_ERROR (RFC9114-4.1.2-4#2)
+H3Q_PUSHED          equ 0x8000  ; (M4 step 8b) a push stream: ours, its request the promised one, its answer led by
+                                ; the push stream's type and push ID
+H3Q_IN_HANDLER      equ 0x10000 ; (8b) a push stream the running handler promised (on h3conn.promises): never freed
+                                ; until h3_settle_promises settles it after the handler, as the handler holds it
+H3Q_PROMISED        equ 0x20000 ; (8b) a request stream pushes were promised on: some push stream's .parent names it,
+                                ; released when it settles, cancelled when its side ends unfinished
 
 ; ---- functions shared between the driver's files ----
 extern ha_date_format       ; (rdi = 32-octet buffer) -> the current IMF-fixdate, rax = its second
@@ -1085,6 +1132,12 @@ extern ha_h2_completion     ; (rdi = conn, rsi = completion): a deferred stream'
 extern ha_h2_push           ; (rdi = exchange, rsi = promised request) -> rax the promised exchange or 0 (M4
                             ;   step 8: httpasm_exchange_push's HTTP/2 side, any thread)
 extern ha_h2_promised       ; (rdi = conn, rsi = completion): a promise posted from another thread (EK_H2_PROMISE)
+extern ha_push_block        ; (rdi = exchange, rsi = promised request) -> rax its records' block or 0, edx their
+                            ;   count (M4 step 8b, exchange.asm: one promised request for HTTP/2 and HTTP/3)
+extern ha_h3_push           ; (rdi = exchange, rsi = promised request) -> rax the promised exchange or 0 (M4
+                            ;   step 8b: httpasm_exchange_push's HTTP/3 side, any thread)
+extern ha_h3_promised       ; (rdi = completion): an HTTP/3 promise posted from another thread (EK_H3_PROMISE),
+                            ;   on the worker - or at destroy (drain_queues), its connection a zombie
 extern ha_h2_free           ; (rdi = conn): frees the HTTP/2 state; deferred streams are detached
 extern ha_h2_goodbye        ; (rdi = conn): GOAWAY(NO_ERROR) and one best-effort send, before a close
 extern ha_h2_notice         ; (rdi = conn) -> eax 1 if closed: a graceful stop's GOAWAY(2^31 - 1), flushed

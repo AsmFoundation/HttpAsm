@@ -25,6 +25,9 @@
  * request, a HEADERS frame of QPACK's static table for GET /<argument> and its FIN, the client's control stream (an
  * empty SETTINGS) opened before the script's first such request. The input writes every frame else: SETTINGS,
  * GOAWAY, encoder instructions, frames out of order, sections QPACK must refuse.
+ * Bit 5 (M4 step 8b): that control stream also carries MAX_PUSH_ID 63, so the server may push - a request for /100 to
+ * /199 is pushed on first (handler()): from /150 on its promise is left unanswered, for the library to cancel - and the
+ * input's own frames meet push streams opened, answered and cancelled (its CANCEL_PUSH, GOAWAY, STOP_SENDING among them).
  * For every input it requires the server still serves: a request on a new connection answered whole within TIMEOUT_MS
  * after every input - hq-interop's (quic_peer.h's qp_get), or HTTP/3's (qp_h3) after an input that spoke it - so a
  * finding names the input that broke it.
@@ -49,12 +52,25 @@ static httpasm_server *servers[2];
 static uint16_t ports[2];
 
 /* handler: "/404" answers 404 (the stream reset with it), "/big" 100,000 octets (past the initial window), anything
- * else "ok " and the target - at once. */
+ * else "ok " and the target - at once. (M4 step 8b) An HTTP/3 request for /100 to /199 is pushed on first - /pushed, a
+ * GET of the request's own origin - the promise answered "pushed" for /100 to /149 and left unanswered from /150 on
+ * (the library cancels it: CANCEL_PUSH); a refused push (no MAX_PUSH_ID, past it, no stream) changes nothing else. */
 static void handler(void *context, httpasm_exchange *exchange)
 {
     (void)context;
     static uint8_t big[100000];
     const httpasm_request *q = httpasm_exchange_request(exchange);
+    if (q->version == 30 && q->target_length == 4 && q->target[1] == '1') {
+        httpasm_request promised;
+        memset(&promised, 0, sizeof promised);
+        promised.method = (const uint8_t *)"GET";
+        promised.method_length = 3;
+        promised.target = (const uint8_t *)"/pushed";
+        promised.target_length = 7;
+        httpasm_exchange *p = httpasm_exchange_push(exchange, &promised);
+        if (p != NULL && q->target[2] < '5')
+            httpasm_exchange_respond(p, 200, NULL, 0, (const uint8_t *)"pushed", 6);
+    }
     if (q->target_length == 4 && memcmp(q->target, "/404", 4) == 0) {
         httpasm_exchange_respond(exchange, 404, NULL, 0, NULL, 0);
     } else if (q->target_length == 4 && memcmp(q->target, "/big", 4) == 0) {
@@ -215,8 +231,9 @@ static void pump(struct client *k, int ms)
  *   7 a pause of (argument modulo 8) ms that takes what the server sent (with the argument's top bit, a key update
  *   asked for first) -
  * then pumps a while and closes the connection (abandoned with no close when told). The writes point into the input
- * (the library keeps them until acknowledged): the connection is wiped before the input goes. */
-static void script(uint16_t port, const uint8_t *in, size_t n, int abandon, int h3)
+ * (the library keeps them until acknowledged): the connection is wiped before the input goes. (M4 step 8b) With push
+ * set, the control stream (h3) allows pushes (MAX_PUSH_ID 63) right after its SETTINGS. */
+static void script(uint16_t port, const uint8_t *in, size_t n, int abandon, int h3, int push)
 {
     const httpasm_quic_config *config = h3 ? &qp_client_h3 : &qp_client;
     struct client k;
@@ -294,8 +311,14 @@ static void script(uint16_t port, const uint8_t *in, size_t n, int abandon, int 
             if (h3 && !control) {
                 /* the client's control stream, its empty SETTINGS (quic_peer.h's constant), before its first request */
                 int64_t u = httpasm_quic_stream_open(k.c, 1);
-                if (u >= 0)
+                if (u >= 0) {
                     (void)httpasm_quic_stream_write(k.c, (uint64_t)u, qp_h3_control, sizeof qp_h3_control, 0);
+                    /* (8b) and MAX_PUSH_ID 63 when the input's bit 5 asks (a constant: the core reads it until it is
+                     * acknowledged) */
+                    static const uint8_t allow_pushes[] = { 0x0d, 0x01, 0x3f };
+                    if (push)
+                        (void)httpasm_quic_stream_write(k.c, (uint64_t)u, allow_pushes, sizeof allow_pushes, 0);
+                }
                 control = 1;
             }
             if (opened < STREAMS_MAX && requests < 512 && (s = httpasm_quic_stream_open(k.c, 0)) >= 0) {
@@ -333,17 +356,18 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     if (size < 1 || size > FUZZ_MAX)
         return 0;
     uint8_t *in = fuzz_place(data, size);
-    int which = in[0] & 1, mode = (in[0] >> 1) & 3, flag = (in[0] >> 3) & 1, h3 = (in[0] >> 4) & 1;
+    int which = in[0] & 1, mode = (in[0] >> 1) & 3, flag = (in[0] >> 3) & 1, h3 = (in[0] >> 4) & 1,
+        push = (in[0] >> 5) & 1;
     uint16_t port = ports[which];
     const uint8_t *rest = in + 1;
     size_t n = size - 1;
     if (mode == 0) {
         raw(port, rest, n, 64, flag);
     } else if (mode == 1) {
-        script(port, rest, n, flag, h3);
+        script(port, rest, n, flag, h3, push);
     } else {
         size_t used = raw(port, rest, n, 8, flag);
-        script(port, rest + used, n - used, 0, h3);
+        script(port, rest + used, n - used, 0, h3, push);
     }
     /* the server still serves: a request on a new connection, answered whole - in the protocol the input spoke */
     static uint8_t answer[64];

@@ -48,10 +48,28 @@
 ; the stream for the peer's encoder (RFC 9204 4.4.2). httpasm_exchange_refuse resets our side with
 ; H3_REQUEST_REJECTED (RFC9114-4.1.1-3). Connection errors close the connection with the HTTP/3 code (h3_fail).
 ;
+; Server push (M4 step 8b; RFC 9114 4.6, 6.2.2, 7.2.3, 7.2.5, 7.2.7): httpasm_exchange_push on a request's exchange
+; (ha_h3_push), in its handler or from any thread after a defer, as HTTP/2's. The promised request is built by the
+; text both versions share (exchange.asm's ha_push_block), held to HTTP/3's request rules and push's own (h3_push_stream);
+; the promise (h3_promise) takes the next push ID (0, 1, 2 ...) within the client's MAX_PUSH_ID and opens its push
+; stream then - refused, nothing sent, before any MAX_PUSH_ID or past it, after the client's GOAWAY or our stop, on a
+; request stream answered, reset or stopped, past HA_H3_PUSHES or the unidirectional streams the client and
+; config.streams allow, or past the client's SETTINGS_MAX_FIELD_SECTION_SIZE. Its PUSH_PROMISE waits in the request
+; stream's .promising: the answer carries the frames before its HEADERS (RFC9114-4.6-12), or they go as one write when
+; the handler returns deferred, or when posted - one such write in flight at a time, so a request stream keeps three
+; writes at most. The promised exchange is answered on its push stream (h3_answer: the stream's type and push ID, then
+; HEADERS and DATA, one write with the FIN). A promise the server will not keep (left unanswered by its handler,
+; refused, or its request stream's side ended before its answer was acknowledged whole, so the PUSH_PROMISE may never
+; have arrived) gets CANCEL_PUSH on our control stream (RFC9114-7.2.3-3;
+; .cancelling, .cancels: one write in flight, as the promises') and its push stream reset with H3_REQUEST_CANCELLED;
+; the client's CANCEL_PUSH (an ID no PUSH_PROMISE named, or past MAX_PUSH_ID: H3_ID_ERROR), its STOP_SENDING on a push
+; stream, and its GOAWAY (every push at or past its ID rejected) end the push stream likewise, its answer dropped.
+;
 ; Lifetimes. A request stream lives until both sides are over - its request read (FIN, reset, or its reading stopped)
 ; and our side done (the answer's FIN acknowledged, or our side reset) - and while an answer is owed by another thread
-; (deferred: detached, H3Q_CANCELLED, when the stream ends first; freed when the answer comes). The connection's end
-; (ha_h3_end) frees the rest.
+; (deferred: detached, H3Q_CANCELLED, when the stream ends first; freed when the answer comes). (8b) A push stream lives
+; as a request stream whose request was read whole from the start, on the same list; while the handler that promised it
+; runs it is never freed (H3Q_IN_HANDLER). The connection's end (ha_h3_end) frees the rest.
 ;
 ; Registers: the driver's convention (hq.asm's) - rbx the worker in the event path, r13 the connection (qconn); inside,
 ; r12 the HTTP/3 state (h3conn) and r14 the stream. A function that needs the worker takes it from qconn.worker: an
@@ -66,8 +84,10 @@ extern ha_qd_pend                           ; quic_driver.asm: (rdi = qconn) to 
 extern ha_qd_release                        ; quic_driver.asm: (rdi = qconn) a zombie's memory, freed
 extern ha_notify_worker                     ; server.asm: (rdi = worker) a posted answer's wake
 
-H3_HEAD_ROOM        equ 16      ; the answer block's room before its field section: HEADERS' head (its type's octet and
-                                ; a length of up to 8) is written just before the section, whose length it carries
+H3_HEAD_ROOM        equ 24      ; the answer block's room before its field section: HEADERS' head (its type's octet and
+                                ; a length of up to 8) is written just before the section, whose length it carries -
+                                ; (M4 step 8b) and, on a push stream, the stream's type and push ID (9 octets at most)
+                                ; just before that: 18 at most
 H3_QPACK_DECOMPRESSION_FAILED equ 0x200     ; RFC 9204 6's error codes, on the wire as they are
 H3_QPACK_ENCODER_STREAM_ERROR equ 0x201
 H3_QPACK_DECODER_STREAM_ERROR equ 0x202
@@ -211,6 +231,9 @@ ha_h3_open:
     call    httpasm_h3_write_settings       ; (34 octets at most, valid identifiers: it cannot refuse)
     inc     eax                             ; and the stream's type before it
     mov     [r12 + h3conn.opening_length], eax
+    ; (M4 step 8b) The control stream's octets so far: the opening, written below. A CANCEL_PUSH chunk's end and the
+    ; GOAWAY's are offsets past it, which the stream's acknowledgments are judged against.
+    mov     [r12 + h3conn.control_sent], rax
 
     ; The control stream, then the QPACK decoder stream. A fresh stream takes its first write: only a stream_open can
     ; fail here. (The first refusal is judged for its own sake: the decoder stream's open below fails whenever this one
@@ -535,9 +558,33 @@ ha_h3_event:
     jz      .request_event
     cmp     eax, 2
     je      .uni_event
-    ; Ours: STOP_SENDING or ACKED (they have no receiving part). A STOP_SENDING asks us to close a critical stream,
-    ; which RFC9114-6.2.1-2#5 and RFC9204-4.2-4#2 forbid the peer, and closed it (the core reset our side): the
-    ; connection cannot go on (H3_CLOSED_CRITICAL_STREAM, RFC9114-6.2.1-2#6).
+    ; Ours: STOP_SENDING or ACKED (they have no receiving part). (M4 step 8b) A push stream's first, once any push was
+    ; promised (none before: ours are then the control and decoder streams alone, and no lookup is paid): its ACKED is
+    ; a request stream's answer side's, its STOP_SENDING the client's refusal of the push (RFC9114-7.2.3-4#2: the core
+    ; reset our side; its answer is dropped as a stopped request stream's).
+    cmp     qword [r12 + h3conn.next_push], 0
+    je      .not_a_push
+    call    h3_find                         ; (rdi = the stream ID, kept)
+    test    rax, rax
+    jz      .not_a_push
+    mov     r14, rax
+    cmp     dword [r15 + httpasm_quic_event.kind], HTTPASM_QUIC_EVENT_ACKED
+    je      .acked
+    jmp     .stopped
+.not_a_push:
+    ; (M4 step 8b) The decoder stream's or the control stream's, told by ID - not by elimination: an event of ours that
+    ; is neither belongs to a push stream this side holds nothing of any more, freed or detached by an earlier event of
+    ; the same batch (the core queued the batch's events before the engine read any: an acknowledgment of a push
+    ; stream's answer may come behind the CANCEL_PUSH that ended it). Taken for the control stream's, its count would
+    ; free CANCEL_PUSH chunks, or take the GOAWAY for acknowledged, against another stream's offsets.
+    cmp     rdi, [r12 + h3conn.qpack_decoder]
+    je      .critical_stream
+    cmp     rdi, [r12 + h3conn.control]
+    jne     .out
+.critical_stream:
+    ; A STOP_SENDING asks us to close a critical stream, which RFC9114-6.2.1-2#5 and RFC9204-4.2-4#2 forbid the peer,
+    ; and closed it (the core reset our side): the connection cannot go on (H3_CLOSED_CRITICAL_STREAM,
+    ; RFC9114-6.2.1-2#6).
     cmp     dword [r15 + httpasm_quic_event.kind], HTTPASM_QUIC_EVENT_STOP_SENDING
     je      .critical
     cmp     rdi, [r12 + h3conn.qpack_decoder]
@@ -546,8 +593,23 @@ ha_h3_event:
     call    h3_acked
     jmp     .out
 .control_acked:
-    ; The control stream's octets live as long as the connection; only its GOAWAY's acknowledgment means something:
-    ; the client knows it, and a stopping server may close once the exchanges end (ha_h3_busy).
+    ; (M4 step 8b) A CANCEL_PUSH chunk acknowledged whole is freed, and the frames that waited for it written (one
+    ; such write at a time: h3_control_flush).
+    mov     rdi, [r12 + h3conn.cancels]
+    test    rdi, rdi
+    jz      .cancels_done
+    mov     rax, [r15 + httpasm_quic_event.b]
+    cmp     [rdi + h3chunk.end], rax
+    ja      .cancels_done                   ; not all of it acknowledged yet
+    mov     qword [r12 + h3conn.cancels], 0
+    call    free wrt ..plt
+.cancels_done:
+    cmp     qword [r12 + h3conn.cancelling], 0
+    je      .goaway_acked
+    call    h3_control_flush
+.goaway_acked:
+    ; The control stream's opening lives as long as the connection; its GOAWAY's acknowledgment means something: the
+    ; client knows it, and a stopping server may close once the exchanges end (ha_h3_busy).
     mov     rax, [r15 + httpasm_quic_event.b]
     cmp     rax, [r12 + h3conn.goaway_end]
     jb      .out
@@ -576,6 +638,22 @@ ha_h3_event:
     call    h3_request_stopped
     jmp     .out
 .acked:
+    ; (M4 step 8b) A request stream's PUSH_PROMISE chunk acknowledged whole is freed, and the frames that waited for it
+    ; written (one such write at a time: h3_promise_flush) - or, when it was refused (no segment free, the 100 Continue
+    ; holding one), tried again.
+    mov     rdi, [r14 + h3stream.promise_out]
+    test    rdi, rdi
+    jz      .promises_done
+    mov     rax, [r15 + httpasm_quic_event.b]
+    cmp     [rdi + h3chunk.end], rax
+    ja      .promises_done                  ; not all of it acknowledged yet
+    mov     qword [r14 + h3stream.promise_out], 0
+    call    free wrt ..plt
+.promises_done:
+    cmp     qword [r14 + h3stream.promising], 0
+    je      .answer_acked
+    call    h3_promise_flush
+.answer_acked:
     ; The peer has the answer's first b octets; with the FIN, all of it: the block goes, our side is over.
     test    dword [r15 + httpasm_quic_event.flags], HTTPASM_QUIC_EF_FIN
     jz      .out
@@ -614,8 +692,10 @@ h3_find:
     ret
 
 ; -----------------------------------------------------------------------------
-; h3_unlink: a request stream leaves the connection's list (its memory stays).
-;   In: r12 = the state, rdi = the stream. A leaf: clobbers rax, rcx.
+; h3_unlink: a request stream - (M4 step 8b) or a push stream - leaves the connection's list (its memory stays); a push
+; stream's slot among HA_H3_PUSHES is free from then on, detached or freed.
+;   In: r12 = the state, rdi = the stream (on the list: a second unlink would take the list's head with it). A leaf:
+;   clobbers rax, rcx.
 ; -----------------------------------------------------------------------------
 align 16
 h3_unlink:
@@ -633,13 +713,19 @@ h3_unlink:
     mov     [rax + h3stream.prev], rcx
 .counted:
     dec     dword [r12 + h3conn.count]
+    test    dword [rdi + h3stream.flags], H3Q_PUSHED
+    jz      .uncounted
+    dec     dword [r12 + h3conn.pushes]
+.uncounted:
     mov     qword [rdi + h3stream.next], 0
     mov     qword [rdi + h3stream.prev], 0
     ret
 
 ; -----------------------------------------------------------------------------
-; h3_free: a request stream's memory - its section, body, kept head and trailers, its answer's block - and the stream.
-; Only once the core reads none of it: the answer's FIN acknowledged or our side reset, or the connection gone.
+; h3_free: a request stream's memory - its section, body, kept head and trailers, its answer's block, (M4 step 8b) its
+; PUSH_PROMISE chunks, written or not; a push stream's promised request is its .fields - and the stream. Only once the
+; core reads none of it: the answer's FIN acknowledged (every octet before it too: a written promise chunk's) or our side
+; reset, or the connection gone.
 ;   In: rdi = the stream (on no list). Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 align 16
@@ -656,6 +742,10 @@ h3_free:
     call    free wrt ..plt
     mov     rdi, [rbx + h3stream.answer]
     call    free wrt ..plt
+    mov     rdi, [rbx + h3stream.promising]
+    call    free wrt ..plt
+    mov     rdi, [rbx + h3stream.promise_out]
+    call    free wrt ..plt
     mov     rdi, rbx
     call    free wrt ..plt
     pop     rbx
@@ -663,7 +753,8 @@ h3_free:
 
 ; -----------------------------------------------------------------------------
 ; h3_settle: a request stream whose both sides are over - its request read (or its reading stopped, or reset) and our
-; side done (the answer's FIN acknowledged, or reset) - and that owes no answer leaves the list and is freed.
+; side done (the answer's FIN acknowledged, or reset) - and that owes no answer leaves the list and is freed. (M4 step
+; 8b) A push stream likewise (its request read from the start), but never while the handler that promised it runs.
 ;   In: r12 = the state, rdi = the stream. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 align 16
@@ -672,12 +763,21 @@ h3_settle:
     ; The rule where a stream is freed: never while another thread owes its answer. No path breaks it today - our
     ; side is done only once the answer was written or reset, which happens after ha_h3_completion cleared DEFERRED,
     ; and h3_request_stopped detaches a deferred stream instead of settling it - so the test below would never match
-    ; one without this check either: mutation testing's T1 of step 7c, equivalent.
-    test    eax, H3Q_DEFERRED
-    jnz     .out                            ; an answer is still to come from another thread
+    ; one without this check either: mutation testing's T1 of step 7c, equivalent. (M4 step 8b) Nor while a running
+    ; handler holds it (H3Q_IN_HANDLER): a push stream reset during its handler - its PUSH_PROMISE dropped with the
+    ; request stream's answer - stays on h3conn.promises, which h3_settle_promises walks when the handler returns.
+    test    eax, H3Q_DEFERRED | H3Q_IN_HANDLER
+    jnz     .out                            ; an answer is still to come, or the handler still holds it
+    mov     ecx, eax
     and     eax, H3Q_FIN_RECEIVED | H3Q_DONE_SENDING
     cmp     eax, H3Q_FIN_RECEIVED | H3Q_DONE_SENDING
     jne     .out
+    ; (M4 step 8b) Pushes promised on it are tied to it no more (its side is done: acknowledged whole, or reset - which
+    ; cancelled them first, clearing H3Q_PROMISED).
+    test    ecx, H3Q_PROMISED
+    jz      .unlink
+    call    h3_promises_released            ; (rdi kept: a leaf of rax)
+.unlink:
     push    rdi
     call    h3_unlink
     pop     rdi
@@ -1143,6 +1243,10 @@ h3_continue_owed:
     mov     ecx, H3_CONTINUE_LENGTH
     xor     r8d, r8d
     call    httpasm_quic_stream_write       ; (a fresh side takes it; a closing connection's refusal loses nothing)
+    ; (M4 step 8b) Its octets come before any PUSH_PROMISE chunk on the stream: a chunk's end, the offset its
+    ; acknowledgment is judged against, counts them. (Counted even when a closing connection refused the write: such a
+    ; stream writes nothing more, and its end frees whatever it holds.)
+    add     qword [r14 + h3stream.sent], H3_CONTINUE_LENGTH
     mov     rdi, r13
     call    ha_qd_pend
     add     rsp, 8
@@ -1213,8 +1317,11 @@ h3_stop_reading:
     ret
 
 ; -----------------------------------------------------------------------------
-; h3_stream_fail: a stream error before the handler had the request (RFC 9114 8): our side reset and - while the
-; request is still being read - its reading stopped, both with the code; nothing is dispatched.
+; h3_stream_fail: a stream error before the handler had the request (RFC 9114 8) - or after it, when even the server's
+; own 500 could not go (h3_error_response) -: our side reset and - while the request is still being read - its reading
+; stopped, both with the code; nothing is dispatched. (M4 step 8b) A push stream's promise will not be kept: CANCEL_PUSH
+; says so first (RFC9114-7.2.3-3: its stream carried nothing yet, so the reset alone names no push to the client); a
+; request stream's PUSH_PROMISE frames not written yet are lost with its side, their pushes cancelled.
 ;   In: r12 = the state, r13 = the connection, r14 = the stream (not answered), edi = the code. Keeps rbx, rbp, r12-r15.
 ;   Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
@@ -1222,6 +1329,11 @@ align 16
 h3_stream_fail:
     push    r15
     mov     r15d, edi
+    test    dword [r14 + h3stream.flags], H3Q_PUSHED
+    jz      .reset
+    mov     rsi, [r14 + h3stream.push_id]
+    call    h3_cancel_push
+.reset:
     or      dword [r14 + h3stream.flags], H3Q_REFUSED | H3Q_DONE_SENDING
     mov     rdi, [r13 + qconn.quic]
     mov     rsi, [r14 + h3stream.id]
@@ -1232,6 +1344,10 @@ h3_stream_fail:
     mov     edx, r15d
     call    h3_stop_reading
 .pend:
+    test    dword [r14 + h3stream.flags], H3Q_PROMISED
+    jz      .pended
+    call    h3_promises_dropped
+.pended:
     mov     rdi, r13
     call    ha_qd_pend
     pop     r15
@@ -1335,11 +1451,19 @@ h3_dispatch:
     mov     rdi, [rax + server.context]
     mov     rsi, r15
     call    [rax + server.handler]
+    ; (M4 step 8b) The push streams the handler promised (httpasm_exchange_push in the handler), each settled as this
+    ; exchange is below: answered, deferred, or - left neither - cancelled.
+    cmp     qword [r12 + h3conn.promises], 0
+    je      .settled
+    call    h3_settle_promises
+.settled:
     mov     eax, [r15 + exchange.state]
     cmp     eax, X_DEFERRED
     je      .deferred
     cmp     eax, X_POSTED                   ; answered from another thread before the handler returned
     je      .deferred
+    cmp     eax, X_PUSHING                  ; (M4 step 8b) deferred, and another thread is pushing on it as the
+    je      .deferred                       ; handler returns (a race: X_PUSHING's own)
     cmp     eax, X_RESPONDED
     je      .out
     mov     dword [r15 + exchange.state], X_RESPONDED
@@ -1349,6 +1473,11 @@ h3_dispatch:
 .deferred:
     or      dword [r14 + h3stream.flags], H3Q_DEFERRED
     inc     dword [r13 + qconn.deferred]
+    ; (M4 step 8b) PUSH_PROMISE frames the handler made and no answer carried: written now, as one write (an answer
+    ; given in the handler carries them before its HEADERS instead, h3_answer).
+    cmp     qword [r14 + h3stream.promising], 0
+    je      .out
+    call    h3_promise_flush
     jmp     .out
 .collect:
     ; Ring delivery: deferred by the worker itself and published with the turn's others (ha_collect). (Counted as the
@@ -1399,9 +1528,11 @@ h3_request_reset:
 ; h3_request_stopped: the client asked our side to stop (STOP_SENDING): the core reset it already, and the answer's
 ; block is ours again. A request still being read is abandoned too (its reading stopped with H3_REQUEST_CANCELLED, its
 ; section cancelled): its answer could go nowhere. An answer another thread owes is detached (H3Q_CANCELLED: dropped
-; when it comes, the stream freed then).
-;   In: r12 = the state, r13 = the connection, r14 = the stream. Keeps rbx, rbp, r12-r15. Clobbers the caller-saved
-;   registers.
+; when it comes, the stream freed then). (M4 step 8b) PUSH_PROMISE frames not written yet go with the side: their
+; pushes are cancelled (h3_promises_dropped). A push stream's side ends here too - the client's STOP_SENDING, or our own
+; reset of it (h3_push_end) - its request read from the start.
+;   In: r12 = the state, r13 = the connection, r14 = the stream (on the list). Keeps rbx, rbp, r12-r15. Clobbers the
+;   caller-saved registers.
 ; -----------------------------------------------------------------------------
 align 16
 h3_request_stopped:
@@ -1410,6 +1541,10 @@ h3_request_stopped:
     mov     rdi, [r14 + h3stream.answer]
     mov     qword [r14 + h3stream.answer], 0
     call    free wrt ..plt
+    test    dword [r14 + h3stream.flags], H3Q_PROMISED
+    jz      .promised
+    call    h3_promises_dropped
+.promised:
     test    dword [r14 + h3stream.flags], H3Q_FIN_RECEIVED
     jnz     .read
     or      dword [r14 + h3stream.flags], H3Q_REFUSED
@@ -1442,7 +1577,10 @@ h3_request_stopped:
 ; against the static table - then, unless HEAD, 204, 304 or an empty body, DATA with the body: one block (.answer),
 ; which the core reads until the FIN is acknowledged. A request still being read (the server's early answer) has its
 ; reading stopped: H3_NO_ERROR (RFC9114-4.1-15#2), or H3_MESSAGE_ERROR after a malformed head. A connection closing
-; takes no write: the block goes, and our side counts as over.
+; takes no write: the block goes, and our side counts as over. (M4 step 8b) The block begins with a push stream's type
+; and push ID on a push stream (RFC 9114 6.2.2: the stream's first octets), or with the request stream's PUSH_PROMISE
+; frames not written yet (.promising: each before the HEADERS that may name its resource, RFC9114-4.6-12) - their
+; pushes no longer wait once it is written, and are cancelled when it is refused.
 ;   In: r12 = the state, r13 = the connection, r14 = the stream, edx = the status, rcx = the fields, r8d = their count,
 ;   r9 = the body, [rsp + 8] = its length. On the worker's thread (its date, its scratch h2_out).
 ;   Out: eax = 0; or nothing sent and the stream untouched: -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_STATUS) for a status
@@ -1466,7 +1604,9 @@ A_BLOCK     equ 96      ; the block (malloc'd)
 A_SECTION   equ 104     ; the section's room, then its length
 A_DATED     equ 112     ; 1: the caller gave a Date
 A_LEFT      equ 116     ; the caller's fields not listed yet
-A_FRAME     equ 120     ; two pushes and 120: rsp aligned for the calls
+A_PENDING   equ 120     ; (M4 step 8b) the request stream's PUSH_PROMISE octets not written yet, which the block
+                        ; carries first (0: none, and always 0 on a push stream)
+A_FRAME     equ 136     ; two pushes and 136: rsp aligned for the calls
 
 align 16
 h3_answer:
@@ -1638,15 +1778,24 @@ h3_answer:
     mov     rax, [rsp + A_SIZE]
     cmp     rax, [r12 + h3conn.peer_field_limit]
     ja      .too_large
-    ; The block: HEADERS' head room, the section (its bound), DATA's head (16 at most), the body. (The 16 keep the
-    ; block's size true by itself: the bound counts 20 for the section's prefix, which the static-table encoder writes in
-    ; 2, so DATA's head - 9 octets at most - would fit in the bound's slack anyway: mutation testing's AN17 of step 7c,
-    ; equivalent.)
+    ; (M4 step 8b) The PUSH_PROMISE octets the block carries first (a push stream never has any).
+    xor     eax, eax
+    mov     rcx, [r14 + h3stream.promising]
+    test    rcx, rcx
+    jz      .no_promises
+    mov     eax, [rcx + h3chunk.length]
+.no_promises:
+    mov     [rsp + A_PENDING], rax
+    ; The block: those promises, HEADERS' head room, the section (its bound), DATA's head (16 at most), the body. (The
+    ; 16 keep the block's size true by itself: the bound counts 20 for the section's prefix, which the static-table
+    ; encoder writes in 2, so DATA's head - 9 octets at most - would fit in the bound's slack anyway: mutation
+    ; testing's AN17 of step 7c, equivalent.)
     mov     rdi, [rsp + A_LIST]
     mov     esi, [rsp + A_ITEMS]
     call    httpasm_qpack_encode_bound
     mov     [rsp + A_SECTION], rax
     lea     rdi, [rax + H3_HEAD_ROOM + 16]
+    add     rdi, [rsp + A_PENDING]
     cmp     dword [rsp + A_NOBODY], 0
     jne     .sized
     add     rdi, [rsp + A_LENGTH]
@@ -1659,7 +1808,9 @@ h3_answer:
     mov     rsi, [r14 + h3stream.id]
     mov     rdx, [rsp + A_LIST]
     mov     ecx, [rsp + A_ITEMS]
-    lea     r8, [rax + H3_HEAD_ROOM]
+    mov     r8, rax
+    add     r8, [rsp + A_PENDING]
+    add     r8, H3_HEAD_ROOM                ; the section's place: after the promises' room and the heads'
     mov     r9, [rsp + A_SECTION]
     call    httpasm_qpack_encode            ; (the bound's room, the static table: it neither falls short nor refuses)
     mov     [rsp + A_SECTION], rax
@@ -1669,6 +1820,7 @@ h3_answer:
     mov     rcx, rax
     call    httpasm_h3_write_head           ; (2 to 9 octets)
     mov     r15, [rsp + A_BLOCK]
+    add     r15, [rsp + A_PENDING]
     add     r15, H3_HEAD_ROOM
     sub     r15, rax                        ; the write's start: the head just before the section
     mov     rdi, r15
@@ -1677,6 +1829,32 @@ h3_answer:
     mov     rbp, rax
     rep     movsb
     add     rbp, [rsp + A_SECTION]          ; the octets to write so far
+    ; (M4 step 8b) Before the HEADERS: a push stream's type and push ID (RFC 9114 6.2.2: the stream's first octets),
+    ; or the request stream's PUSH_PROMISE frames not written yet - the write's start moving back over them.
+    test    dword [r14 + h3stream.flags], H3Q_PUSHED
+    jnz     .push_head
+    mov     rcx, [rsp + A_PENDING]
+    test    rcx, rcx
+    jz      .heads_done
+    sub     r15, rcx
+    add     rbp, rcx
+    mov     rdi, r15
+    mov     rsi, [r14 + h3stream.promising]
+    add     rsi, h3chunk_size
+    rep     movsb
+    jmp     .heads_done
+.push_head:
+    mov     rdi, [r14 + h3stream.push_id]
+    call    httpasm_quic_varint_size        ; (1, 2, 4 or 8: push IDs stay far below 2^62)
+    lea     rcx, [rax + 1]
+    sub     r15, rcx
+    add     rbp, rcx
+    mov     byte [r15], HTTPASM_H3_STREAM_PUSH
+    lea     rdi, [r15 + 1]
+    mov     esi, 8
+    mov     rdx, [r14 + h3stream.push_id]
+    call    httpasm_quic_varint_write       ; (room for any varint: it cannot refuse)
+.heads_done:
     cmp     dword [rsp + A_NOBODY], 0
     jne     .write
     cmp     qword [rsp + A_LENGTH], 0
@@ -1703,6 +1881,11 @@ h3_answer:
     jnz     .refused
     mov     rax, [rsp + A_BLOCK]
     mov     [r14 + h3stream.answer], rax
+    ; (M4 step 8b) The PUSH_PROMISE frames it carried are in the block now: their chunk goes (the pushes stay tied to
+    ; the stream until the block is acknowledged whole, h3_settle).
+    mov     rdi, [r14 + h3stream.promising]
+    mov     qword [r14 + h3stream.promising], 0
+    call    free wrt ..plt                  ; (free(NULL) does nothing)
     jmp     .written
 .refused:
     ; (The core refuses an answer's write only on a connection already closing - a side the peer stopped was marked
@@ -1712,6 +1895,11 @@ h3_answer:
     mov     rdi, [rsp + A_BLOCK]
     call    free wrt ..plt
     or      dword [r14 + h3stream.flags], H3Q_DONE_SENDING
+    ; (M4 step 8b) The pushes promised on it go with it, cancelled (each push stream's .parent cleared too, so none names
+    ; this stream once it is freed).
+    test    dword [r14 + h3stream.flags], H3Q_PROMISED
+    jz      .written
+    call    h3_promises_dropped
 .written:
     or      dword [r14 + h3stream.flags], H3Q_ANSWERED
     test    dword [r14 + h3stream.flags], H3Q_FIN_RECEIVED
@@ -1932,10 +2120,11 @@ ha_h3_post:
 
 ; -----------------------------------------------------------------------------
 ; ha_h3_completion: an answer another thread owed came to the connection's worker (handle_completions): written to its
-; stream (h3_answer) - or, status 0, httpasm_exchange_refuse's refusal: our side reset with H3_REQUEST_REJECTED - unless
-; the stream was detached meanwhile (reset, stopped, the connection gone): then the answer is dropped and the stream
-; freed. An answer that cannot go (no memory, a field section past the peer's limit) is replaced by 500, and that,
-; failing too, by the stream's reset (h3_error_response). A zombie connection whose last owed answer this was is freed.
+; stream (h3_answer) - or, status 0, httpasm_exchange_refuse's refusal: our side reset with H3_REQUEST_REJECTED, (M4
+; step 8b) or a promised exchange's push cancelled (h3_push_cancel) - unless the stream was detached meanwhile (reset,
+; stopped, the push cancelled, the connection gone): then the answer is dropped and the stream freed. An answer that
+; cannot go (no memory, a field section past the peer's limit) is replaced by 500, and that, failing too, by the
+; stream's reset (h3_error_response). A zombie connection whose last owed answer this was is freed.
 ;   In: rbx = the worker, rdi = the completion (EK_H3; the caller frees it). Keeps rbx, rbp, r12-r15. Clobbers the
 ;   caller-saved registers.
 ; -----------------------------------------------------------------------------
@@ -1978,6 +2167,8 @@ ha_h3_completion:
     call    h3_error_response
     jmp     .settle
 .refuse:
+    test    dword [r14 + h3stream.flags], H3Q_PUSHED
+    jnz     .cancel_push
     mov     rdi, [r13 + qconn.quic]
     mov     rsi, [r14 + h3stream.id]
     mov     edx, HTTPASM_H3_REQUEST_REJECTED
@@ -1985,6 +2176,19 @@ ha_h3_completion:
     or      dword [r14 + h3stream.flags], H3Q_ANSWERED | H3Q_DONE_SENDING
     mov     rdi, r13
     call    ha_qd_pend
+    ; (M4 step 8b) The pushes promised on it go with the reset side, cancelled.
+    test    dword [r14 + h3stream.flags], H3Q_PROMISED
+    jz      .settle
+    call    h3_promises_dropped
+    jmp     .settle
+.cancel_push:
+    ; (M4 step 8b) A promised exchange refused: the promise will not be kept - CANCEL_PUSH, our side of its push stream
+    ; reset with H3_REQUEST_CANCELLED (REQUEST_REJECTED's "send it again" means nothing for a request the client never
+    ; sent). h3_push_cancel settles it: freed, as its answer is owed no more.
+    or      dword [r14 + h3stream.flags], H3Q_ANSWERED
+    mov     rdi, r14
+    call    h3_push_cancel
+    jmp     .out
 .settle:
     mov     rdi, r14
     call    h3_settle
@@ -1999,6 +2203,779 @@ ha_h3_completion:
     jne     .out
     mov     rdi, r13
     call    ha_qd_release
+.out:
+    add     rsp, 8
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    ret
+.end:
+
+; =============================================================================
+; (M4 step 8b) Server push (RFC 9114 4.6): httpasm_exchange_push's HTTP/3 side. A push stream is made on the calling
+; thread (h3_push_stream: the promised request built by ha_push_block, held to HTTP/3's request rules), then promised on
+; the worker (h3_promise: the next push ID, its push stream opened, its PUSH_PROMISE added to the request stream's
+; .promising) - at once in the handler (ha_h3_push), or through a posted completion after a defer (ha_h3_promised). A
+; push stream is answered as a request stream is (h3_answer: its type and push ID first). A promise the server will not
+; keep is cancelled (h3_push_cancel: CANCEL_PUSH, our side reset); the client ends one with CANCEL_PUSH
+; (h3_push_withdrawn), STOP_SENDING (h3_request_stopped) or its GOAWAY (h3_pushes_rejected).
+; =============================================================================
+
+; -----------------------------------------------------------------------------
+; h3_push_stream: a push stream, made on the calling thread (any: of the worker's it reads only the exchange's request,
+; which its caller holds). Its promised request is ha_push_block's block (exchange.asm: HTTP/2's push builds its own
+; with the same text), kept as the stream's .fields (.head_count records) and held to HTTP/3's request rules
+; (httpasm_h3_request: a promise is a request a client could have sent - RFC 9114 4.6, RFC9114-4.6-9#1's authority
+; among them), then push's own: GET or HEAD (safe and cacheable, RFC9114-4.6-7), no Content-Length and no Expect:
+; 100-continue (each announces content, and a promised request has none, RFC 9114 4.6). One calloc'd h3stream; its
+; exchange set up as h3_dispatch's (no body, no trailers: valid empty pointers); flags H3Q_PUSHED | H3Q_FIN_RECEIVED
+; (there is nothing to read: the stream is ours, one-way) | H3Q_DISPATCHED. It has no stream, no push ID and no place on
+; the connection's list until h3_promise.
+;   In: rdi = the exchange pushed on (its connection; its request's authority and scheme, when the promised request
+;   names none), rsi = the promised httpasm_request. Out: rax = the stream, or 0 (refused, or no memory: nothing kept).
+;   Clobbers every caller-saved register; keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+align 16
+h3_push_stream:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    sub     rsp, 8                          ; four pushes + 8: aligned for the calls
+    mov     rbx, rdi                        ; the exchange pushed on
+    call    ha_push_block                   ; (rdi, rsi as given)
+    test    rax, rax
+    jz      .out                            ; refused, or no memory: rax = 0, nothing kept
+    mov     r12, rax                        ; the block
+    mov     r13d, edx                       ; its records
+    mov     edi, 1
+    mov     esi, h3stream_size
+    call    calloc wrt ..plt
+    test    rax, rax
+    jz      .no_stream
+    mov     r14, rax
+    ; The rules: the copied records held to a client's request's (httpasm_h3_request writes the view into the stream:
+    ; method, target, authority and scheme pointing into the block, the regular fields after the pseudo-fields).
+    mov     rdi, r12
+    mov     esi, r13d
+    lea     rdx, [r14 + h3stream.request]
+    call    httpasm_h3_request
+    test    eax, eax
+    jnz     .not_a_request
+    movzx   ecx, word [r14 + h3stream.request + httpasm_request.method_id]
+    cmp     ecx, HTTPASM_METHOD_GET
+    je      .safe
+    cmp     ecx, HTTPASM_METHOD_HEAD
+    jne     .not_a_request                  ; not safe and cacheable (RFC9114-4.6-7)
+.safe:
+    ; Content announced - a Content-Length (even 0), or Expect: 100-continue, which waits to send it - is no promise:
+    ; a promised request has none (RFC 9114 4.6).
+    test    dword [r14 + h3stream.request + httpasm_request.flags], HTTPASM_REQUEST_CONTENT_LENGTH | HTTPASM_REQUEST_EXPECT_CONTINUE
+    jnz     .not_a_request
+    or      dword [r14 + h3stream.request + httpasm_request.flags], HTTPASM_REQUEST_PUSHED
+    mov     [r14 + h3stream.fields], r12    ; (h3_free frees it with the stream)
+    mov     [r14 + h3stream.head_count], r13d
+    mov     rcx, [rbx + exchange.conn]
+    mov     [r14 + h3stream.conn], rcx
+    mov     dword [r14 + h3stream.flags], H3Q_PUSHED | H3Q_FIN_RECEIVED | H3Q_DISPATCHED
+    ; Its exchange, as h3_dispatch sets one up (lengths and counts 0: calloc's).
+    lea     rdx, [r14 + h3stream.exchange]
+    mov     [rdx + exchange.conn], rcx
+    mov     [rdx + exchange.stream], r14
+    mov     dword [rdx + exchange.kind], EK_H3
+    lea     rax, [r14 + h3stream.request]
+    mov     [rdx + exchange.request], rax
+    lea     rax, [rel h3_empty]             ; no body, no trailers: valid pointers
+    mov     [rdx + exchange.body], rax
+    mov     [rdx + exchange.trailers], rax
+    mov     rax, r14
+    jmp     .out
+.not_a_request:
+    mov     rdi, r14
+    call    free wrt ..plt
+.no_stream:
+    mov     rdi, r12
+    call    free wrt ..plt
+    xor     eax, eax
+.out:
+    add     rsp, 8
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; -----------------------------------------------------------------------------
+; h3_promise: on the worker, promises push stream rsi on request stream rdi: the next push ID (RFC9114-4.6-3#1: 0, 1,
+; 2 ...), its push stream opened (httpasm_quic_stream_open: a stream of ours, one-way), its PUSH_PROMISE - the push ID,
+; then the promised request's field section from the connection's QPACK encoder (static table alone: the section stands
+; by itself, so encoding it changes no state the client must share) - added to the request stream's .promising, which
+; its answer carries or a write of its own sends (h3_promise_flush); the push stream joins the connection's list,
+; tied to the request stream (.parent, H3Q_PROMISED). Refused - nothing written, no ID taken, no stream opened - when the
+; connection failed or stops (our GOAWAY sent: nothing new begins), after the client's GOAWAY (RFC9114-5.2-3#1), before
+; the client's MAX_PUSH_ID or past it (RFC9114-7.2.5-5#1: the push ID may not pass it), when the stream promised on is
+; a push stream, answered or reset (a PUSH_PROMISE goes before the stream's FIN), stopped by the client or detached,
+; when HA_H3_PUSHES push streams are in progress, when the promised request's field section passes the client's
+; SETTINGS_MAX_FIELD_SECTION_SIZE (RFC9114-4.2.2-2's SHOULD NOT: counted as an answer's is, each field's name, value and
+; 32), when no stream can open (the client's unidirectional streams, or config.streams, all in use), or without memory.
+;   In: r12 = the state, r13 = the connection, rdi = the request stream promised on, rsi = the push stream (from
+;   h3_push_stream). Out: eax = 0 when promised, else 1 (refused: the push stream untouched - the request stream's
+;   .promising may have grown, its frames as they were). Clobbers every caller-saved register; keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+PR_BOUND    equ 0       ; the section's bound
+PR_SIZE     equ 8       ; the chunk's new room, then the section's octets
+PR_HEAD     equ 16      ; the PUSH_PROMISE's head, made here first (24)
+PR_FRAME    equ 48      ; three pushes and 48 (8 spare): rsp aligned for the calls
+
+align 16
+h3_promise:
+    push    r14
+    push    r15
+    push    rbp
+    sub     rsp, PR_FRAME
+    mov     r14, rdi                        ; the request stream
+    mov     r15, rsi                        ; the push stream
+    test    dword [r12 + h3conn.flags], H3C_FAILED | H3C_STOPPING
+    jnz     .refused
+    cmp     qword [r12 + h3conn.peer_goaway], -1
+    jne     .refused                        ; the client's GOAWAY came: no new push (RFC9114-5.2-3#1)
+    test    dword [r12 + h3conn.flags], H3C_MAX_PUSH
+    jz      .refused                        ; no MAX_PUSH_ID yet: the server cannot push (RFC 9114 4.6)
+    mov     rax, [r12 + h3conn.next_push]
+    cmp     rax, [r12 + h3conn.max_push]
+    ja      .refused                        ; past MAX_PUSH_ID (RFC9114-7.2.5-5#1)
+    test    dword [r14 + h3stream.flags], H3Q_PUSHED | H3Q_ANSWERED | H3Q_DONE_SENDING | H3Q_CANCELLED
+    jnz     .refused
+    cmp     dword [r12 + h3conn.pushes], HA_H3_PUSHES
+    jae     .refused
+    ; The promised request's field section, as RFC 9114 4.2.2 counts it, within the client's limit.
+    mov     rsi, [r15 + h3stream.fields]
+    mov     ecx, [r15 + h3stream.head_count]
+    xor     eax, eax
+.size:
+    test    ecx, ecx
+    jz      .sized
+    mov     edx, [rsi + httpasm_field.name_length]
+    add     rax, rdx
+    mov     edx, [rsi + httpasm_field.value_length]
+    add     rax, rdx
+    add     rax, 32
+    add     rsi, httpasm_field_size
+    dec     ecx
+    jmp     .size
+.sized:
+    cmp     rax, [r12 + h3conn.peer_field_limit]
+    ja      .refused
+    ; The frame's room in .promising: its head (H3_PROMISE_ROOM at most) and the section's bound - a new chunk, or the
+    ; chunk grown (H3_CHUNK_ROOM more, so the next promise seldom grows it again). The room is a chunk's dword: a
+    ; section past 2 GiB is refused here (no request of that size is anything but a mistake).
+    mov     rdi, [r15 + h3stream.fields]
+    mov     esi, [r15 + h3stream.head_count]
+    call    httpasm_qpack_encode_bound
+    mov     [rsp + PR_BOUND], rax
+    add     rax, H3_PROMISE_ROOM            ; what the frame needs at most
+    cmp     rax, 0x7FFFFFFF - H3_CHUNK_ROOM
+    ja      .refused
+    mov     rbp, [r14 + h3stream.promising]
+    test    rbp, rbp
+    jz      .new_chunk
+    mov     ecx, [rbp + h3chunk.capacity]
+    sub     ecx, [rbp + h3chunk.length]
+    cmp     rax, rcx
+    jbe     .room
+    mov     ecx, [rbp + h3chunk.length]
+    lea     rsi, [rcx + rax + H3_CHUNK_ROOM]
+    mov     [rsp + PR_SIZE], rsi
+    mov     rdi, rbp
+    add     rsi, h3chunk_size
+    call    realloc wrt ..plt
+    test    rax, rax
+    jz      .refused                        ; (the old chunk stays, its frames whole)
+    mov     rbp, rax
+    mov     [r14 + h3stream.promising], rbp
+    mov     rax, [rsp + PR_SIZE]
+    mov     [rbp + h3chunk.capacity], eax
+    jmp     .room
+.new_chunk:
+    lea     rsi, [rax + H3_CHUNK_ROOM]
+    mov     [rsp + PR_SIZE], rsi
+    lea     rdi, [rsi + h3chunk_size]
+    call    malloc wrt ..plt
+    test    rax, rax
+    jz      .refused
+    mov     rbp, rax
+    mov     [r14 + h3stream.promising], rbp
+    mov     qword [rbp + h3chunk.next], 0   ; (a request stream's promise chunks are one at a time: never listed)
+    mov     dword [rbp + h3chunk.length], 0
+    mov     rax, [rsp + PR_SIZE]
+    mov     [rbp + h3chunk.capacity], eax
+.room:
+    ; The push stream: opened last, once nothing else can fail - so a refusal never leaves a stream opened.
+    mov     rdi, [r13 + qconn.quic]
+    mov     esi, 1
+    call    httpasm_quic_stream_open
+    test    rax, rax
+    js      .refused                        ; the client's unidirectional streams, or config.streams, all in use
+    mov     [r15 + h3stream.id], rax
+    ; The section after the head's room; the head made apart (its Length counts the push ID and the section), then
+    ; copied to the frame's start and the section moved down to just after it.
+    mov     eax, [rbp + h3chunk.length]
+    lea     r8, [rbp + h3chunk_size + rax + H3_PROMISE_ROOM]
+    mov     rdi, [r12 + h3conn.encoder]
+    mov     rsi, [r14 + h3stream.id]
+    mov     rdx, [r15 + h3stream.fields]
+    mov     ecx, [r15 + h3stream.head_count]
+    mov     r9, [rsp + PR_BOUND]
+    call    httpasm_qpack_encode            ; (the bound's room, the static table: it neither falls short nor refuses)
+    mov     [rsp + PR_SIZE], rax            ; the section's octets
+    lea     rdi, [rsp + PR_HEAD]
+    mov     esi, 24
+    mov     rdx, [r12 + h3conn.next_push]
+    mov     rcx, rax
+    call    httpasm_h3_write_promise        ; (3 to 17 octets, values below 2^62: it cannot refuse)
+    mov     ecx, [rbp + h3chunk.length]
+    lea     rdi, [rbp + h3chunk_size + rcx] ; the frame's start
+    lea     rsi, [rsp + PR_HEAD]
+    mov     rcx, rax
+    rep     movsb                           ; the head (rdi now just after it)
+    mov     ecx, [rbp + h3chunk.length]
+    lea     rsi, [rbp + h3chunk_size + rcx + H3_PROMISE_ROOM]
+    mov     rcx, [rsp + PR_SIZE]
+    rep     movsb                           ; (forward: the head is at most H3_PROMISE_ROOM, so the copy moves down)
+    add     rax, [rsp + PR_SIZE]
+    add     [rbp + h3chunk.length], eax
+    ; The push stream: its push ID, tied to the request stream (until it settles, or its side ends unfinished), on the
+    ; connection's list.
+    mov     rax, [r12 + h3conn.next_push]
+    mov     [r15 + h3stream.push_id], rax
+    inc     rax
+    mov     [r12 + h3conn.next_push], rax
+    mov     [r15 + h3stream.parent], r14
+    or      dword [r14 + h3stream.flags], H3Q_PROMISED
+    mov     rcx, [r12 + h3conn.streams]
+    mov     [r15 + h3stream.next], rcx
+    mov     qword [r15 + h3stream.prev], 0
+    test    rcx, rcx
+    jz      .first
+    mov     [rcx + h3stream.prev], r15
+.first:
+    mov     [r12 + h3conn.streams], r15
+    inc     dword [r12 + h3conn.count]
+    inc     dword [r12 + h3conn.pushes]
+    xor     eax, eax
+    jmp     .out
+.refused:
+    mov     eax, 1
+.out:
+    add     rsp, PR_FRAME
+    pop     rbp
+    pop     r15
+    pop     r14
+    ret
+
+; -----------------------------------------------------------------------------
+; h3_promise_flush: a request stream's PUSH_PROMISE frames not written yet (.promising), written as one write - unless
+; a chunk written before is not acknowledged yet (.promise_out: one at a time, its acknowledgment writes the next, so
+; a request stream keeps three writes at most: 100 Continue, promises, the answer), or the core refuses it (a closing
+; connection, or no segment free - config.segments under three, the 100 Continue holding one: an acknowledgment tries
+; again). The pushes stay tied to the stream (.parent) until it settles: a written frame is not a delivered one.
+;   In: r12 = the state, r13 = the connection, r14 = the request stream (its answer not written: an answer carries the
+;   frames itself). Keeps rbx, rbp, r12-r15. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+h3_promise_flush:
+    push    r15
+    mov     r15, [r14 + h3stream.promising]
+    test    r15, r15
+    jz      .out
+    cmp     qword [r14 + h3stream.promise_out], 0
+    jne     .out                            ; one chunk at a time: the next goes when it is acknowledged
+    mov     rdi, [r13 + qconn.quic]
+    mov     rsi, [r14 + h3stream.id]
+    lea     rdx, [r15 + h3chunk_size]
+    mov     ecx, [r15 + h3chunk.length]
+    xor     r8d, r8d
+    call    httpasm_quic_stream_write
+    test    eax, eax
+    jnz     .out                            ; closing, or no segment free: it waits
+    ; Its end is an offset on the stream: what was written before it (100 Continue, earlier chunks) and its octets.
+    mov     eax, [r15 + h3chunk.length]
+    add     rax, [r14 + h3stream.sent]
+    mov     [r14 + h3stream.sent], rax
+    mov     [r15 + h3chunk.end], rax
+    mov     [r14 + h3stream.promise_out], r15
+    mov     qword [r14 + h3stream.promising], 0
+    mov     rdi, r13
+    call    ha_qd_pend
+.out:
+    pop     r15
+    ret
+
+; -----------------------------------------------------------------------------
+; h3_promises_released: a request stream pushes were promised on settles - its answer acknowledged whole, so every
+; PUSH_PROMISE on it reached the client -: its push streams are tied to it no more (.parent cleared - nothing names the
+; request stream once it is freed, so a later stream at the same address is never taken for it).
+;   In: r12 = the state, rdi = the request stream. A leaf: clobbers rax.
+; -----------------------------------------------------------------------------
+align 16
+h3_promises_released:
+    mov     rax, [r12 + h3conn.streams]
+.next:
+    test    rax, rax
+    jz      .out
+    cmp     [rax + h3stream.parent], rdi
+    jne     .skip
+    mov     qword [rax + h3stream.parent], 0
+.skip:
+    mov     rax, [rax + h3stream.next]
+    jmp     .next
+.out:
+    ret
+
+; -----------------------------------------------------------------------------
+; h3_promises_dropped: a request stream pushes were promised on ends unfinished - its side reset (a refusal, a failed
+; answer), stopped by the client, or its answer refused on a closing connection - before its answer was acknowledged
+; whole: a PUSH_PROMISE on it may never reach the client (one not written yet, one written and lost with the reset, one
+; in the abandoned answer), and a client that stopped the request wants its pushes no more. The frames not written yet
+; are freed, and every push tied to the stream is cancelled (h3_push_cancel: the client may learn its push ID only from
+; the CANCEL_PUSH - RFC9114-7.2.3-3 - and tolerates one for an ID no PUSH_PROMISE named, which reordering brings anyway).
+;   In: r12 = the state, r13 = the connection, r14 = the request stream (H3Q_PROMISED). Keeps rbx, rbp, r12-r15.
+;   Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+h3_promises_dropped:
+    push    r15
+    push    rbx
+    sub     rsp, 8                          ; two pushes + 8: aligned for the calls
+    and     dword [r14 + h3stream.flags], ~H3Q_PROMISED     ; (once: every push tied to it is cancelled below)
+    mov     rdi, [r14 + h3stream.promising]
+    mov     qword [r14 + h3stream.promising], 0
+    call    free wrt ..plt                  ; (free(NULL) does nothing)
+    mov     r15, [r12 + h3conn.streams]
+.next:
+    test    r15, r15
+    jz      .out
+    mov     rbx, [r15 + h3stream.next]      ; read first: the cancel may free the stream (never another)
+    cmp     [r15 + h3stream.parent], r14
+    jne     .skip
+    mov     qword [r15 + h3stream.parent], 0
+    mov     rdi, r15
+    call    h3_push_cancel
+.skip:
+    mov     r15, rbx
+    jmp     .next
+.out:
+    add     rsp, 8
+    pop     rbx
+    pop     r15
+    ret
+
+; -----------------------------------------------------------------------------
+; h3_settle_promises: the push streams the handler just run promised (h3conn.promises), each settled as h3_dispatch
+; settles the exchange it ran: one the handler answered (X_RESPONDED) needs nothing more - freed now if its side ended
+; while the handler held it (h3_settle: a refused write, or its push cancelled); one it deferred, or deferred and had
+; answered at once from another thread (X_DEFERRED, X_POSTED), is owed an answer (H3Q_DEFERRED; qconn.deferred, which
+; the connection waits on); one left neither is cancelled - the promise will not be kept: CANCEL_PUSH and its stream
+; reset (h3_push_cancel, RFC9114-7.2.3-3), its exchange answered for good (X_RESPONDED: a late httpasm_exchange_respond
+; on it is refused, as on any exchange whose handler returned).
+;   In: r12 = the state, r13 = the connection (h3conn.promises not empty). Keeps rbx, rbp, r12-r15. Clobbers the
+;   caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+h3_settle_promises:
+    push    r14
+    push    r15
+    sub     rsp, 8                          ; two pushes + 8: aligned for the calls
+    mov     r14, [r12 + h3conn.promises]
+    mov     qword [r12 + h3conn.promises], 0    ; taken whole: nothing is added while settling
+.next:
+    test    r14, r14
+    jz      .out
+    mov     r15, [r14 + h3stream.promised]  ; the next, read before this one may be freed
+    mov     qword [r14 + h3stream.promised], 0
+    and     dword [r14 + h3stream.flags], ~H3Q_IN_HANDLER
+    mov     eax, [r14 + h3stream.exchange + exchange.state]
+    cmp     eax, X_RESPONDED
+    je      .answered
+    cmp     eax, X_IN_HANDLER
+    je      .cancel
+    ; X_DEFERRED or X_POSTED (a promised exchange is never pushed on: never X_PUSHING).
+    or      dword [r14 + h3stream.flags], H3Q_DEFERRED
+    inc     dword [r13 + qconn.deferred]
+    jmp     .advance
+.cancel:
+    mov     dword [r14 + h3stream.exchange + exchange.state], X_RESPONDED
+    mov     rdi, r14
+    call    h3_push_cancel
+    jmp     .advance
+.answered:
+    mov     rdi, r14
+    call    h3_settle
+.advance:
+    mov     r14, r15
+    jmp     .next
+.out:
+    add     rsp, 8
+    pop     r15
+    pop     r14
+    ret
+
+; -----------------------------------------------------------------------------
+; h3_push_cancel: the server will not keep a promise (its handler left it unanswered, httpasm_exchange_refuse on it, or
+; its request stream's side ended unfinished, h3_promises_dropped): CANCEL_PUSH says so on our control stream
+; (RFC9114-7.2.3-3:
+; whether or not its push stream carried anything - it carries nothing before the answer, so its reset alone names no
+; push) - unless the push stream's side is over already (its answer acknowledged whole; or reset, by an earlier cancel,
+; which said so, or by the client's own STOP_SENDING) - then its side ends (h3_push_end).
+;   In: r12 = the state, r13 = the connection, rdi = the push stream (on the list). Keeps rbx, rbp, r12-r15. Clobbers
+;   the caller-saved registers. The push stream may be freed (or detached, its answer owed) when this returns.
+; -----------------------------------------------------------------------------
+align 16
+h3_push_cancel:
+    push    r14                             ; one push: rsp aligned for the calls
+    mov     r14, rdi
+    test    dword [r14 + h3stream.flags], H3Q_DONE_SENDING
+    jnz     .ended
+    mov     rsi, [r14 + h3stream.push_id]
+    call    h3_cancel_push
+.ended:
+    call    h3_push_end
+    pop     r14
+    ret
+
+; -----------------------------------------------------------------------------
+; h3_push_end: a push stream's side ends unfinished: reset with H3_REQUEST_CANCELLED unless it is over already (the core
+; refuses a side reset or acknowledged whole) - the abort RFC9114-7.2.3-2#2 asks of a server for a push the client
+; cancelled, and 7.2.3-3's for one the server cancels; it also gives the stream's slot back, the push stream having
+; been opened at its promise (a stream that carried nothing yet is reset untyped, which the client tolerates:
+; RFC9114-6.2-10) - then as h3_request_stopped: its answer's block freed, detached when another thread owes its answer
+; (dropped when it comes), else settled.
+;   In: r12 = the state, r13 = the connection, r14 = the push stream (on the list). Keeps rbx, rbp, r12-r15. Clobbers
+;   the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+h3_push_end:
+    sub     rsp, 8
+    test    dword [r14 + h3stream.flags], H3Q_DONE_SENDING
+    jnz     .stopped
+    mov     rdi, [r13 + qconn.quic]
+    mov     rsi, [r14 + h3stream.id]
+    mov     edx, HTTPASM_H3_REQUEST_CANCELLED
+    call    httpasm_quic_stream_reset       ; (a closing connection refuses it: nothing more goes anyway)
+    mov     rdi, r13
+    call    ha_qd_pend
+.stopped:
+    add     rsp, 8
+    jmp     h3_request_stopped              ; (a tail call)
+
+; -----------------------------------------------------------------------------
+; h3_push_withdrawn: the client's CANCEL_PUSH for a push ID promised already (h3_control_frame judged it): the push it
+; names ends (h3_push_end: our side reset unless over - RFC9114-7.2.3-2#2, #3's choice to abort even a push stream that
+; ended, when its answer is not acknowledged whole yet - its answer dropped, or detached when owed). A push no longer on
+; the list (done, or detached) needs nothing.
+;   In: r12 = the state, r13 = the connection, rsi = the push ID. Keeps rbx, rbp, r12-r15. Clobbers the caller-saved
+;   registers.
+; -----------------------------------------------------------------------------
+align 16
+h3_push_withdrawn:
+    push    r14                             ; one push: rsp aligned for the calls
+    mov     r14, [r12 + h3conn.streams]
+.find:
+    test    r14, r14
+    jz      .out
+    test    dword [r14 + h3stream.flags], H3Q_PUSHED
+    jz      .next
+    cmp     [r14 + h3stream.push_id], rsi
+    je      .found
+.next:
+    mov     r14, [r14 + h3stream.next]
+    jmp     .find
+.found:
+    call    h3_push_end
+.out:
+    pop     r14
+    ret
+
+; -----------------------------------------------------------------------------
+; h3_pushes_rejected: the client's GOAWAY named push ID rsi: every push at or past it is rejected - the client will not
+; process it (RFC 9114 5.2) - so each still on the list ends here (h3_push_end; no CANCEL_PUSH: the client said it
+; first). Pushes below it go on.
+;   In: r12 = the state, r13 = the connection, rsi = the push ID. Keeps rbx, rbp, r12-r15. Clobbers the caller-saved
+;   registers.
+; -----------------------------------------------------------------------------
+align 16
+h3_pushes_rejected:
+    push    r14
+    push    r15
+    push    rbx                             ; three pushes: rsp aligned for the calls
+    mov     rbx, rsi
+    mov     r14, [r12 + h3conn.streams]
+.next:
+    test    r14, r14
+    jz      .out
+    mov     r15, [r14 + h3stream.next]      ; read first: the end may free the stream (never another)
+    test    dword [r14 + h3stream.flags], H3Q_PUSHED
+    jz      .skip
+    cmp     [r14 + h3stream.push_id], rbx
+    jb      .skip
+    call    h3_push_end
+.skip:
+    mov     r14, r15
+    jmp     .next
+.out:
+    pop     rbx
+    pop     r15
+    pop     r14
+    ret
+
+; -----------------------------------------------------------------------------
+; h3_cancel_push: a CANCEL_PUSH for push ID rsi joins our control stream's frames not written yet (.cancelling: a chunk
+; made at H3_CANCEL_ROOM, grown by as much), written now unless one written before is not acknowledged yet
+; (h3_control_flush: one at a time, so the control stream keeps three writes at most - its opening, CANCEL_PUSH frames,
+; the GOAWAY - and the stop's GOAWAY always finds a segment). Without memory the frame is not sent: the client then
+; waits for the push until it fetches the resource itself (7.2.3-3 is a SHOULD; the connection goes on).
+;   In: r12 = the state, r13 = the connection, rsi = the push ID. Keeps rbx, rbp, r12-r15. Clobbers the caller-saved
+;   registers.
+; -----------------------------------------------------------------------------
+align 16
+h3_cancel_push:
+    push    r15
+    push    rbx
+    sub     rsp, 8                          ; two pushes + 8: aligned for the calls
+    mov     rbx, rsi                        ; the push ID
+    mov     r15, [r12 + h3conn.cancelling]
+    test    r15, r15
+    jnz     .room
+    mov     edi, h3chunk_size + H3_CANCEL_ROOM
+    call    malloc wrt ..plt
+    test    rax, rax
+    jz      .out
+    mov     r15, rax
+    mov     [r12 + h3conn.cancelling], r15
+    mov     qword [r15 + h3chunk.next], 0
+    mov     dword [r15 + h3chunk.length], 0
+    mov     dword [r15 + h3chunk.capacity], H3_CANCEL_ROOM
+.room:
+    mov     eax, [r15 + h3chunk.capacity]
+    sub     eax, [r15 + h3chunk.length]
+    cmp     eax, 10
+    jae     .write                          ; a CANCEL_PUSH is 10 octets at most
+    mov     esi, [r15 + h3chunk.capacity]
+    add     esi, H3_CANCEL_ROOM
+    mov     [rsp], esi
+    mov     rdi, r15
+    add     rsi, h3chunk_size
+    call    realloc wrt ..plt
+    test    rax, rax
+    jz      .out                            ; (the old chunk stays, its frames whole)
+    mov     r15, rax
+    mov     [r12 + h3conn.cancelling], r15
+    mov     eax, [rsp]
+    mov     [r15 + h3chunk.capacity], eax
+.write:
+    mov     eax, [r15 + h3chunk.length]
+    lea     rdi, [r15 + h3chunk_size + rax]
+    mov     esi, 10
+    mov     edx, HTTPASM_H3_FRAME_CANCEL_PUSH
+    mov     rcx, rbx
+    call    httpasm_h3_write_value          ; (3 to 10 octets, a push ID below 2^62: it cannot refuse)
+    add     [r15 + h3chunk.length], eax
+    call    h3_control_flush
+.out:
+    add     rsp, 8
+    pop     rbx
+    pop     r15
+    ret
+
+; -----------------------------------------------------------------------------
+; h3_control_flush: our control stream's CANCEL_PUSH frames not written yet (.cancelling), written as one write -
+; unless a chunk written before is not acknowledged yet (.cancels: one at a time; its acknowledgment writes the next),
+; or the core refuses it (a closing connection; or no segment free - config.segments under three - which an
+; acknowledgment tries again).
+;   In: r12 = the state, r13 = the connection. Keeps rbx, rbp, r12-r15. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+h3_control_flush:
+    push    r15                             ; one push: rsp aligned for the calls
+    mov     r15, [r12 + h3conn.cancelling]
+    test    r15, r15
+    jz      .out
+    cmp     qword [r12 + h3conn.cancels], 0
+    jne     .out                            ; one chunk at a time: the next goes when it is acknowledged
+    mov     rdi, [r13 + qconn.quic]
+    mov     rsi, [r12 + h3conn.control]
+    lea     rdx, [r15 + h3chunk_size]
+    mov     ecx, [r15 + h3chunk.length]
+    xor     r8d, r8d
+    call    httpasm_quic_stream_write
+    test    eax, eax
+    jnz     .out                            ; closing, or no segment free: it waits
+    ; Its end is an offset on the stream: everything written there before it (the opening, earlier chunks, a GOAWAY)
+    ; and its octets.
+    mov     eax, [r15 + h3chunk.length]
+    add     rax, [r12 + h3conn.control_sent]
+    mov     [r12 + h3conn.control_sent], rax
+    mov     [r15 + h3chunk.end], rax
+    mov     [r12 + h3conn.cancels], r15
+    mov     qword [r12 + h3conn.cancelling], 0
+    mov     rdi, r13
+    call    ha_qd_pend
+.out:
+    pop     r15
+    ret
+
+; -----------------------------------------------------------------------------
+; ha_h3_push: httpasm_exchange_push for an HTTP/3 exchange (httpasm.h). The push stream is made on the calling thread
+; (h3_push_stream). In the handler (the exchange X_IN_HANDLER: the worker's thread) it is promised at once (h3_promise)
+; and joins the handler's promises (h3conn.promises, settled when the handler returns: h3_settle_promises), its
+; exchange in the handler too (H3Q_IN_HANDLER: never freed meanwhile). After a defer (X_DEFERRED: any thread) the
+; promise is posted as a completion (EK_H3_PROMISE) while the exchange pushed on is held X_PUSHING - an answer or a push
+; racing it from another thread fails rather than slip in first (the worker takes completions in posting order: the
+; promise goes before any answer posted after it, its stream's own included, so the request stream it names is alive
+; when it is taken) - and the promised exchange comes back deferred; the worker then promises it, or detaches it
+; (ha_h3_promised). Nothing of the worker's is read off the worker.
+;   In: rdi = the exchange (an HTTP/3 stream's; X_IN_HANDLER or X_DEFERRED when called), rsi = the promised
+;   httpasm_request. Out: rax = the promised exchange, or 0. Clobbers every caller-saved register; keeps rbx, rbp,
+;   r12-r15.
+; -----------------------------------------------------------------------------
+global ha_h3_push:function hidden (ha_h3_push.end - ha_h3_push)
+align 16
+ha_h3_push:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15                             ; five pushes: rsp aligned for the calls
+    mov     r14, rdi                        ; the exchange pushed on
+    mov     r15, rsi                        ; the promised request
+    mov     rax, [r14 + exchange.stream]
+    test    dword [rax + h3stream.flags], H3Q_PUSHED
+    jnz     .none                           ; only a client's request pushes (a PUSH_PROMISE goes on a request stream)
+    cmp     dword [r14 + exchange.state], X_IN_HANDLER
+    je      .now
+    ; Any thread: the exchange held while its promise posts.
+    mov     eax, X_DEFERRED
+    mov     ecx, X_PUSHING
+    lock cmpxchg [r14 + exchange.state], ecx
+    jnz     .none                           ; answered, or another push posting: nothing
+    mov     rdi, r14
+    mov     rsi, r15
+    call    h3_push_stream
+    test    rax, rax
+    jz      .release
+    mov     rbx, rax                        ; the push stream
+    mov     edi, completion_size
+    call    malloc wrt ..plt
+    test    rax, rax
+    jz      .no_completion
+    mov     r12, rax                        ; the completion
+    mov     rcx, [r14 + exchange.stream]
+    mov     [rbx + h3stream.parent], rcx    ; its request stream: alive behind the post until the worker takes it
+    or      dword [rbx + h3stream.flags], H3Q_DEFERRED
+    mov     dword [rbx + h3stream.exchange + exchange.state], X_DEFERRED
+    mov     rdx, [r14 + exchange.conn]
+    mov     [r12 + completion.conn], rdx
+    mov     [r12 + completion.stream], rbx
+    mov     dword [r12 + completion.kind], EK_H3_PROMISE
+    xor     ecx, ecx                        ; the rest says nothing for a promise
+    mov     [r12 + completion.length], rcx
+    mov     [r12 + completion.fields], rcx
+    mov     [r12 + completion.body], rcx
+    mov     [r12 + completion.body_length], rcx
+    mov     [r12 + completion.close], ecx
+    mov     [r12 + completion.status], ecx
+    mov     [r12 + completion.field_count], ecx
+    mov     rdi, [rdx + qconn.worker]
+.post:
+    mov     rax, [rdi + worker.queue]
+    mov     [r12 + completion.next], rax
+    lock cmpxchg [rdi + worker.queue], r12
+    jnz     .post
+    call    ha_notify_worker                ; rings only a sleeping worker (rdi = the worker)
+    mov     dword [r14 + exchange.state], X_DEFERRED    ; posted: answerable again
+    lea     rax, [rbx + h3stream.exchange]
+    jmp     .out
+.no_completion:
+    mov     rdi, rbx
+    call    h3_free                         ; (on no list: its promised request goes with it)
+.release:
+    mov     dword [r14 + exchange.state], X_DEFERRED
+.none:
+    xor     eax, eax
+    jmp     .out
+.now:
+    ; The worker's thread, in the handler: promised now.
+    mov     rdi, r14
+    mov     rsi, r15
+    call    h3_push_stream
+    test    rax, rax
+    jz      .none
+    mov     rbx, rax
+    mov     r13, [r14 + exchange.conn]
+    mov     r12, [r13 + qconn.app]
+    mov     rdi, [r14 + exchange.stream]
+    mov     rsi, rbx
+    call    h3_promise
+    test    eax, eax
+    jnz     .refused
+    or      dword [rbx + h3stream.flags], H3Q_IN_HANDLER
+    mov     dword [rbx + h3stream.exchange + exchange.state], X_IN_HANDLER
+    mov     rax, [r12 + h3conn.promises]
+    mov     [rbx + h3stream.promised], rax
+    mov     [r12 + h3conn.promises], rbx
+    lea     rax, [rbx + h3stream.exchange]
+    jmp     .out
+.refused:
+    mov     rdi, rbx
+    call    h3_free
+    xor     eax, eax
+.out:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_h3_promised: a promise posted from another thread (EK_H3_PROMISE), taken in posting order: before any answer posted
+; after it, the promised exchange's own included. That answer is owed from now on (qconn.deferred, which its completion
+; counts down, as any deferred answer's: the connection waits for it). The promise is made (h3_promise, then written at
+; once unless a promise chunk is in flight: h3_promise_flush) unless the connection is gone or ending - a zombie (its
+; HTTP/3 state freed by its end; the stream promised on, owed its own answer, which comes after this promise, detached
+; then) or ended this very turn - or h3_promise refuses (the stream promised on stopped or answered meanwhile among its
+; reasons); then the push stream is detached (H3Q_CANCELLED): its answer, when it comes, is dropped and frees it
+; (ha_h3_completion). At destroy (drain_queues) the connection is always a zombie, so nothing of the worker's is read.
+;   In: rdi = the completion (the caller frees it); on the worker, rbx = the worker (unused here). Clobbers the
+;   caller-saved registers; keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+global ha_h3_promised:function hidden (ha_h3_promised.end - ha_h3_promised)
+align 16
+ha_h3_promised:
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 8                          ; four pushes + 8: aligned for the calls
+    mov     r13, [rdi + completion.conn]
+    mov     r15, [rdi + completion.stream]  ; the push stream
+    inc     dword [r13 + qconn.deferred]    ; its answer is owed from now on
+    mov     r14, [r15 + h3stream.parent]    ; the request stream promised on (alive: its answer comes after)
+    test    dword [r13 + qconn.flags], QF_ZOMBIE | QF_ENDED
+    jnz     .detach
+    mov     r12, [r13 + qconn.app]
+    mov     rdi, r14
+    mov     rsi, r15
+    call    h3_promise
+    test    eax, eax
+    jnz     .detach
+    call    h3_promise_flush                ; (r14 the request stream: written now unless a chunk is in flight)
+    jmp     .out
+.detach:
+    mov     qword [r15 + h3stream.parent], 0
+    or      dword [r15 + h3stream.flags], H3Q_CANCELLED
 .out:
     add     rsp, 8
     pop     r15
@@ -2249,9 +3226,11 @@ h3_uni_reset:
 ; -----------------------------------------------------------------------------
 ; h3_control_frame: a frame on the peer's control stream that is whole in its header - GOAWAY, MAX_PUSH_ID,
 ; CANCEL_PUSH: one varint - or SETTINGS beginning (its settings follow as SETTING events). A client's GOAWAY names a
-; push ID, never larger than its last (RFC9114-5.2-7#3); MAX_PUSH_ID never falls (RFC9114-7.2.7-6); no push was ever
-; promised (push is M4 step 8's), so every CANCEL_PUSH names one no PUSH_PROMISE mentioned (RFC9114-7.2.3-8): each
-; breach is H3_ID_ERROR.
+; push ID, never larger than its last (RFC9114-5.2-7#3); MAX_PUSH_ID never falls (RFC9114-7.2.7-6); (M4 step 8b) a
+; CANCEL_PUSH names a push ID promised already - at or past the next one it names an ID past MAX_PUSH_ID
+; (RFC9114-7.2.3-7) or one no PUSH_PROMISE mentioned (7.2.3-8) -: each breach is H3_ID_ERROR. A GOAWAY rejects every
+; push at or past its ID (RFC 9114 5.2: the client will not process them), and no push is promised after it (5.2-3#1,
+; h3_promise); a CANCEL_PUSH ends its push (h3_push_withdrawn).
 ;   In: r12 = the state, r13 = the connection, rdi = the frame's type, rsi = its value. Keeps rbx, rbp, r12-r15.
 ;   Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
@@ -2263,11 +3242,17 @@ h3_control_frame:
     je      .max_push
     cmp     rdi, HTTPASM_H3_FRAME_SETTINGS
     je      .out
-    jmp     .id_error                       ; CANCEL_PUSH
+    ; CANCEL_PUSH (the reader reports no other frame whole in its header here). A push ID at or past the next one was
+    ; never promised: past MAX_PUSH_ID, or not yet (no push ID is promised past MAX_PUSH_ID, so one test judges both).
+    cmp     rsi, [r12 + h3conn.next_push]
+    jae     .id_error
+    jmp     h3_push_withdrawn               ; (a tail call)
 .goaway:
     cmp     rsi, [r12 + h3conn.peer_goaway]
     ja      .id_error
     mov     [r12 + h3conn.peer_goaway], rsi
+    cmp     rsi, [r12 + h3conn.next_push]
+    jb      h3_pushes_rejected              ; (a tail call: pushes at or past it were promised)
     ret
 .max_push:
     test    dword [r12 + h3conn.flags], H3C_MAX_PUSH
@@ -2499,9 +3484,10 @@ h3_decoder_input:
 ; =============================================================================
 
 ; -----------------------------------------------------------------------------
-; ha_h3_end: the connection ended: every request stream is freed but those whose answers other threads still owe,
-; which are detached (H3Q_CANCELLED: freed when their answers come); the peer's unidirectional streams, our decoder
-; stream's chunks and the encoder stream's tail go; then the state.
+; ha_h3_end: the connection ended: every request stream - (M4 step 8b) and push stream - is freed but those whose
+; answers other threads still owe, which are detached (H3Q_CANCELLED: freed when their answers come); the peer's
+; unidirectional streams, our decoder stream's chunks, the encoder stream's tail and (8b) our control stream's CANCEL_PUSH
+; chunks go; then the state. (No handler runs at the end, so h3conn.promises is empty.)
 ;   In: rbx = the worker, r13 = the connection. Keeps rbx, rbp, r12-r15. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 global ha_h3_end:function hidden (ha_h3_end.end - ha_h3_end)
@@ -2556,6 +3542,10 @@ ha_h3_end:
     call    free wrt ..plt
     mov     rdi, [r12 + h3conn.tail]
     call    free wrt ..plt
+    mov     rdi, [r12 + h3conn.cancels]     ; (M4 step 8b) the control stream's CANCEL_PUSH chunks
+    call    free wrt ..plt
+    mov     rdi, [r12 + h3conn.cancelling]
+    call    free wrt ..plt
     mov     rdi, r12
     ; (Nothing reads qconn.app once the end ran - a zombie's late answers are judged by the stream's CANCELLED and the
     ; connection's flags first, and the driver calls no hook on an ended connection - so the store only keeps a stale
@@ -2599,9 +3589,12 @@ ha_h3_goaway:
     ; (The GOAWAY's own octets count. Without them an acknowledgment of the opening that came after the stop began
     ; would pass for the GOAWAY's, and the stop could close before the client had it - which matters only when that
     ; GOAWAY is lost too and the close beats its retransmission: an order no test can make the client produce,
-    ; mutation testing's GW3 of step 7c, rare.)
+    ; mutation testing's GW3 of step 7c, rare.) (M4 step 8b) Its offset on the stream is past everything written
+    ; there before it - the opening and any CANCEL_PUSH chunks - though its octets sit right after the opening's.
+    mov     rcx, [r12 + h3conn.control_sent]
     add     rcx, rax
     mov     [r12 + h3conn.goaway_end], rcx  ; the stream's octets with it: its acknowledgment reaches here
+    mov     [r12 + h3conn.control_sent], rcx
     mov     rcx, rax
     mov     rdi, [r13 + qconn.quic]
     mov     rsi, [r12 + h3conn.control]

@@ -132,6 +132,7 @@ static int qp_setup(void)
     qp_client.random = httpasm_tls_random;
     qp_client_h3 = qp_client;
     qp_client_h3.tls_client = &qp_tls_client_h3;
+    qp_client_h3.params.initial_max_streams_uni = 16;   /* (M4 step 8b) room for the server's push streams */
     if (httpasm_quic_config_init(&qp_server) != 0 || httpasm_quic_config_init(&qp_client) != 0
         || httpasm_quic_config_init(&qp_client_h3) != 0)
         return -1;
@@ -323,6 +324,11 @@ out_free:
  * rest of it waiting (the tail h3.asm grows) until the second datagram completes it. Constants: the core reads written
  * octets until they are acknowledged. */
 static const uint8_t qp_h3_control[] = { 0x00, 0x04, 0x00 };
+/* (M4 step 8b) qp_h3's clients allow pushes while qp_h3_push is set: MAX_PUSH_ID 63 (this constant) after the control
+ * stream's SETTINGS. The server's push streams then come too, consumed unread as its control and decoder streams are;
+ * the request stream's PUSH_PROMISE frames are skipped as every frame but DATA is (qp_h3_frames). */
+static const uint8_t qp_h3_max_push[] = { 0x0d, 0x01, 0x3f };
+static int qp_h3_push;
 static const uint8_t qp_h3_encoder_first[] = { 0x02, 0x3F };
 static const uint8_t qp_h3_encoder_rest[] = { 0xE1, 0x1F };
 
@@ -561,6 +567,7 @@ static long qp_h3(int ipv6, uint16_t port, const char *target, const uint8_t *re
                     if (control < 0 || encoder < 0 || stream < 0
                         || (request_first && httpasm_quic_stream_write(c, (uint64_t)stream, request, request_used, 1) != 0)
                         || httpasm_quic_stream_write(c, (uint64_t)control, qp_h3_control, sizeof qp_h3_control, 0) != 0
+                        || (qp_h3_push && httpasm_quic_stream_write(c, (uint64_t)control, qp_h3_max_push, sizeof qp_h3_max_push, 0) != 0)
                         || httpasm_quic_stream_write(c, (uint64_t)encoder, qp_h3_encoder_first, sizeof qp_h3_encoder_first, 0) != 0
                         || (!request_first && httpasm_quic_stream_write(c, (uint64_t)stream, request, request_used, 1) != 0))
                         ended = 1;

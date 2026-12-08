@@ -95,8 +95,13 @@
 # through nghttp3's QPACK decoder, 404 and 204, answers from another thread, and the stop's GOAWAY
 # and close (H3_NO_ERROR). TLS 1.3 alone, as quictls.
 #
+# And (M4 step 8b) server push over HTTP/3 - the peer "aioquic": aioquic's HTTP/3 client (its Python package at the pin
+# below, the last that takes pushes; tests/interop/h3push.py) against httpasm-serve --h3 on - two GET /push on one
+# connection, each promise and pushed answer read by aioquic's own HTTP/3 and QPACK. (nghttp3, h3ossl's, removed push:
+# its client never sends MAX_PUSH_ID.)
+#
 # Usage: tests/interop/run.sh [Release|Debug] [PEER...]   (PEER: curl openssl gnutls bssl rustls
-#   browsers nginx h2o quictls quicossl hqossl h3ossl, default all; and schannel, only when named). HTTPASM_INTEROP_TLS (M3 step
+#   browsers nginx h2o quictls quicossl hqossl h3ossl nghttp aioquic, default all; and schannel, only when named). HTTPASM_INTEROP_TLS (M3 step
 #   10c) names the versions whose cases run: "1.3 1.2" (default), "1.3" (each peer's peer_*
 #   function) or "1.2" (its tls12_*). HTTPASM_DOTNET_EXE: the schannel cases' dotnet.exe (default
 #   /mnt/c/Program Files/dotnet/dotnet.exe). Output: ~/.cache/httpasm/interop/ (the programs, the
@@ -108,6 +113,8 @@ set -uo pipefail
 
 rustls_version=v/0.23.46                     # rustls's examples, a release tag
 playwright_version=1.56.0                    # Playwright's Python package (and its browser builds)
+aioquic_version=1.7.2                        # (M4 step 8b) the last aioquic whose client takes server push (1.8.0
+                                             # removed it: its client sends no MAX_PUSH_ID and refuses push streams)
 boringssl_commit=e9c7cc6aa4d3b755410958b2b9432b3e1e770956     # tests/bogo/run.sh's pin
 
 config="Release"
@@ -116,7 +123,7 @@ if [ "${1:-}" = "Release" ] || [ "${1:-}" = "Debug" ]; then
   shift
 fi
 peers=("$@")
-[ "${#peers[@]}" -eq 0 ] && peers=(curl openssl gnutls bssl rustls browsers nginx h2o quictls quicossl hqossl h3ossl nghttp)
+[ "${#peers[@]}" -eq 0 ] && peers=(curl openssl gnutls bssl rustls browsers nginx h2o quictls quicossl hqossl h3ossl nghttp aioquic)
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cache="${HTTPASM_CACHE:-$HOME/.cache/httpasm}"
 work="$cache/interop"
@@ -363,6 +370,33 @@ tls12_nghttp() {
   start_serve --cert "$pki/rsa.crt" --key "$pki/rsa.key" --versions 1.2
   [ -n "$serve_port" ] || { result "nghttp: httpasm-serve started at TLS 1.2" 1; return; }
   nghttp_push "nghttp: a push over HTTP/2 over TLS 1.2" "https://localhost:$serve_port/push"
+  stop_serve
+}
+
+# ===== (M4 step 8b) aioquic's HTTP/3 client against httpasm-serve: server push over HTTP/3
+# peer_aioquic: aioquic at the pin above in a venv of the cache (installed when missing, as Playwright's is), then
+# tests/interop/h3push.py against httpasm-serve --h3 on: two GET /push on one connection - each page answered, each
+# promise taken (a PUSH_PROMISE on the page's stream, push IDs 0 then 1 within aioquic's MAX_PUSH_ID of 8, naming GET
+# https://localhost:PORT/pushed.css) and each push stream read (200, text/css, "body{}"). aioquic's own HTTP/3 and QPACK
+# read every frame of ours: the promise's section, the push stream's type and push ID, the pushed answer.
+peer_aioquic() {
+  local venv="$cache/aioquic-venv" log status line
+  if [ ! -x "$venv/bin/python" ] || ! "$venv/bin/pip" show aioquic 2>/dev/null | grep -qx "Version: $aioquic_version"; then
+    { [ -x "$venv/bin/python" ] || python3 -m venv "$venv"; } >/dev/null 2>&1 \
+      && "$venv/bin/pip" install -q "aioquic==$aioquic_version" >/dev/null 2>&1 \
+      || { skip aioquic "aioquic $aioquic_version could not be installed (python3 -m venv, pip)"; return; }
+  fi
+  start_serve --cert "$pki/rsa.crt" --key "$pki/rsa.key" --h3 on
+  [ -n "$serve_port" ] || { result "aioquic: httpasm-serve started with HTTP/3" 1; return; }
+  log="$(logname "aioquic: two pushes over HTTP/3")"
+  timeout 60 "$venv/bin/python" "$here/tests/interop/h3push.py" 127.0.0.1 "$serve_port" "$pki/ca.crt" > "$log" 2>&1
+  status=$?
+  for line in "page 1: 200 pushed /pushed.css" "promise 0 on page 1: GET https localhost:$serve_port /pushed.css" \
+      "push 0: 200 text/css body{}" "page 2: 200 pushed /pushed.css" \
+      "promise 1 on page 2: GET https localhost:$serve_port /pushed.css" "push 1: 200 text/css body{}"; do
+    grep -qx -- "$line" "$log" || { status=1; break; }
+  done
+  result "aioquic: two pushes over HTTP/3, push IDs 0 and 1" "$status" "$(tr '\n' ' ' < "$log" | head -c 500)"
   stop_serve
 }
 
@@ -1933,9 +1967,12 @@ peer_h3ossl() {
 # tls12_h3ossl: nothing - QUIC is TLS 1.3's alone (RFC 9001 4.2).
 tls12_h3ossl() { :; }
 
+# tls12_aioquic: (M4 step 8b) nothing - its cases are QUIC's, TLS 1.3's alone (RFC 9001 4.2).
+tls12_aioquic() { :; }
+
 for p in "${peers[@]}"; do
   case "$p" in
-    curl|openssl|gnutls|bssl|rustls|browsers|nginx|h2o|quictls|quicossl|hqossl|h3ossl|nghttp|schannel) ;;
+    curl|openssl|gnutls|bssl|rustls|browsers|nginx|h2o|quictls|quicossl|hqossl|h3ossl|nghttp|aioquic|schannel) ;;
     *) echo "run.sh: unknown peer $p" >&2; exit 2 ;;
   esac
   # (10c) each peer's TLS 1.3 cases, then its TLS 1.2 cases, as HTTPASM_INTEROP_TLS names them -

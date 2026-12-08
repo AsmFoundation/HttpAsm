@@ -11,7 +11,9 @@
  * connection): an hq-interop request over IPv4, and a deferred one answered with 256 KiB from
  * another thread over IPv6, then (M4 step 7c) the same two over HTTP/3 - a GET whose encoder
  * stream's instruction comes cut, a POST with a body and trailers deferred and answered with
- * 256 KiB (outcome 14 when QUIC did not serve); then an HTTP/2 request; an HTTP/2 connection
+ * 256 KiB (outcome 14 when QUIC did not serve) - and (M4 step 8b) HTTP/3's pushes on clients that
+ * allow them, as HTTP/2's below (three promised in a handler, one posted from a thread); then an
+ * HTTP/2 request; an HTTP/2 connection
  * carrying a deferred request and an upload whose head continues in a CONTINUATION frame, whose
  * 20 KB body comes in two DATA frames and which ends with trailers; and one asking for an answer
  * whose 64 KB head takes CONTINUATION frames and for a 256 KiB answer past its stream's first
@@ -1184,6 +1186,20 @@ static int cleartext_steps(void)
     step_enter("HTTP/3 POST /defer-big with trailers over IPv6");
     if (h3 == 2)
         h3 = qp_h3(1, port, "/defer-big", h3_upload, sizeof h3_upload, quic_answer, sizeof quic_answer, QUIC_STEP_MS, NULL, 1);
+    /* (M4 step 8b) HTTP/3's pushes, on clients that allow them (MAX_PUSH_ID): /push - three promises in its handler, one
+     * answered at once, an 80 KB one (its PUSH_PROMISE grows the request stream's promise chunk past its first room), one
+     * deferred and answered from a thread - then /push-later, whose promise is posted from a thread after a defer: every
+     * allocation behind them failed in turn (the promised requests' blocks and streams, the promise chunk, a push
+     * stream's answer, the posted promise's completion, a cancelled promise's CANCEL_PUSH chunk). Only when the step
+     * before was served, as the HTTP/3 POST is (the answers are not judged: a refused push changes nothing they carry,
+     * and a failure that keeps HTTP/3 from serving was the steps before's to report). */
+    step_enter("HTTP/3 /push and /push-later: promises in the handler and from a thread");
+    if (h3 == (long)sizeof big_body) {
+        qp_h3_push = 1;
+        (void)qp_h3(0, port, "/push", NULL, 0, quic_answer, sizeof quic_answer, QUIC_STEP_MS, NULL, 0);
+        (void)qp_h3(0, port, "/push-later", NULL, 0, quic_answer, sizeof quic_answer, QUIC_STEP_MS, NULL, 0);
+        qp_h3_push = 0;
+    }
     /* (reported after the steps below, which run whatever QUIC did: their outcomes stay the TCP side's) */
     int quic_result = quic == (long)sizeof big_body && h3 == (long)sizeof big_body ? 0 : 14;
     step_enter("HTTP/2 GET /");

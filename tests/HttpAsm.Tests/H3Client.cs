@@ -135,8 +135,34 @@ internal sealed class H3Client : IDisposable
     /// (a resumed connection's streams open on the limits it remembers).</summary>
     /// <param name="settings">The SETTINGS' pairs.</param>
     /// <exception cref="InvalidOperationException">The stream could not be opened or written.</exception>
-    public void OpenControl(params (ulong Id, ulong Value)[] settings) =>
-        Control = OpenUni([.. H3Wire.Varint(H3.ControlStream), .. H3Wire.Settings(settings)]);
+    public void OpenControl(params (ulong Id, ulong Value)[] settings)
+    {
+        byte[] opening = [.. H3Wire.Varint(H3.ControlStream), .. H3Wire.Settings(settings)];
+        Control = OpenUni(opening);
+        ControlWritten = (ulong)opening.Length;
+    }
+
+    /// <summary>(M4 step 8b) The octets written on our control stream so far (<see cref="AwaitControlTaken"/> waits for the
+    /// server's acknowledgment of them all).</summary>
+    public ulong ControlWritten { get; private set; }
+
+    /// <summary>(M4 step 8b) Writes a frame on our control stream, counted in <see cref="ControlWritten"/>.</summary>
+    /// <param name="frame">The frame.</param>
+    /// <exception cref="InvalidOperationException">No control stream is open, or it took no write.</exception>
+    public void WriteControl(byte[] frame)
+    {
+        Write(Control ?? throw new InvalidOperationException("no control stream"), frame);
+        ControlWritten += (ulong)frame.Length;
+    }
+
+    /// <summary>(M4 step 8b) Pumps until the server acknowledged every octet of our control stream (or the connection
+    /// ended): the server acknowledges a packet only after handling it, so the frames written there - a MAX_PUSH_ID, a
+    /// GOAWAY, a CANCEL_PUSH - are in force for whatever the client sends next, with no wait guessed.</summary>
+    /// <param name="timeoutMs">How long it may take.</param>
+    /// <exception cref="TimeoutException">The acknowledgment did not come in time.</exception>
+    public void AwaitControlTaken(int timeoutMs = 5000) =>
+        Quic.Pump(() => Closed is not null || Quic.Connection.Events.Any(e => e.Kind == QuicApi.EventAcked && e.A == Control
+            && e.B >= ControlWritten), timeoutMs, "the server's acknowledgment of the control stream");
 
     /// <summary>Opens a unidirectional stream and writes octets on it - none (no octet, no FIN) leaves it opened on this
     /// side alone, for a test that resets it before its first octet.</summary>
@@ -331,7 +357,19 @@ internal sealed class H3Client : IDisposable
     {
         (byte[] data, bool fin) = Quic.Connection.Delivered(stream);
         using var reader = new H3Reader(H3.ReadRequest | H3.FromServer);
-        H3Outcome outcome = reader.Feed(data);
+        return Read(stream, reader.Feed(data), fin);
+    }
+
+    /// <summary>An answer from the reader's events over a stream's octets - a request stream's, or (M4 step 8) a push
+    /// stream's after its header: HEADERS' sections decoded (heads), DATA's octets joined (body), a PUSH_PROMISE's section
+    /// left to <see cref="Promises"/>.</summary>
+    /// <param name="stream">The stream (its sections decoded for it).</param>
+    /// <param name="outcome">The reader's events and error.</param>
+    /// <param name="fin">Whether the stream's FIN came.</param>
+    /// <returns>The answer.</returns>
+    /// <exception cref="InvalidOperationException">A section did not decode.</exception>
+    private H3Answer Read(ulong stream, H3Outcome outcome, bool fin)
+    {
         List<IReadOnlyList<HpackField>> heads = [];
         List<byte> body = [];
         List<ulong> frames = [];
@@ -352,6 +390,8 @@ internal sealed class H3Client : IDisposable
                 case H3.EventPayload when current == H3.Headers:
                     heads.Add(Decode(stream, Convert.FromHexString(e.Data)));
                     break;
+                case H3.EventPayload when current == H3.PushPromise:
+                    break;                              // (M4 step 8) a promise: Promises reads it
                 case H3.EventPayload:
                     body.AddRange(Convert.FromHexString(e.Data));
                     break;
@@ -361,6 +401,124 @@ internal sealed class H3Client : IDisposable
         ulong? reset = Quic.Connection.Events.FirstOrDefault(e => e.Kind == QuicApi.EventStreamReset && e.A == stream)?.B;
         ulong? stopped = Quic.Connection.Events.FirstOrDefault(e => e.Kind == QuicApi.EventStopSending && e.A == stream)?.B;
         return new H3Answer(heads, [.. body], fin, reset, stopped, frames, outcome.Error);
+    }
+
+    /// <summary>(M4 step 8) Allows the server to push (RFC 9114 7.2.7): MAX_PUSH_ID on the control stream, naming the
+    /// largest push ID it may use. A later one may not be smaller (the server's connection error, H3_ID_ERROR).</summary>
+    /// <param name="maxPushId">The largest push ID allowed.</param>
+    /// <exception cref="InvalidOperationException">No control stream is open, or it took no write.</exception>
+    public void AllowPushes(ulong maxPushId) => WriteControl(H3Wire.Frame(H3.MaxPushId, H3Wire.Varint(maxPushId)));
+
+    /// <summary>(M4 step 8) Refuses a promise (RFC 9114 7.2.3): CANCEL_PUSH on the control stream.</summary>
+    /// <param name="pushId">The promise's push ID.</param>
+    /// <exception cref="InvalidOperationException">No control stream is open, or it took no write.</exception>
+    public void CancelPush(ulong pushId) => WriteControl(H3Wire.Frame(H3.CancelPush, H3Wire.Varint(pushId)));
+
+    /// <summary>(M4 step 8b) The client's GOAWAY (RFC 9114 5.2): on the control stream, naming the first push ID it will
+    /// not process - every push at or past it is rejected, and none may be promised after it.</summary>
+    /// <param name="pushId">The push ID.</param>
+    /// <exception cref="InvalidOperationException">No control stream is open, or it took no write.</exception>
+    public void Goaway(ulong pushId) => WriteControl(H3Wire.Frame(H3.Goaway, H3Wire.Varint(pushId)));
+
+    /// <summary>(M4 step 8b) The CANCEL_PUSH frames on the server's control stream so far (RFC9114-7.2.3-3): the push IDs
+    /// whose promises the server will not keep, in the order sent.</summary>
+    /// <returns>The push IDs.</returns>
+    /// <exception cref="InvalidOperationException">No control stream came from the server.</exception>
+    public List<ulong> ServerCancels() =>
+        [.. ServerControl().Events.Where(e => e.Event == H3.EventFrame && e.Type == H3.CancelPush).Select(e => e.Value)];
+
+    /// <summary>(M4 step 8b) The code the server reset one of its streams with (a push stream's: what it ended a push
+    /// with), or null while it did not.</summary>
+    /// <param name="stream">The stream.</param>
+    /// <returns>The code, or null.</returns>
+    public ulong? ResetOf(ulong stream) =>
+        Quic.Connection.Events.FirstOrDefault(e => e.Kind == QuicApi.EventStreamReset && e.A == stream)?.B;
+
+    /// <summary>(M4 step 8) The promises that came on a request stream so far (RFC 9114 4.6, 7.2.5): each PUSH_PROMISE's
+    /// push ID and its promised request, decoded, in the order they came.</summary>
+    /// <param name="stream">The request stream.</param>
+    /// <returns>The promises.</returns>
+    /// <exception cref="InvalidOperationException">A promised request's section did not decode.</exception>
+    public List<(ulong PushId, IReadOnlyList<HpackField> Request)> Promises(ulong stream)
+    {
+        (byte[] data, _) = Quic.Connection.Delivered(stream);
+        using var reader = new H3Reader(H3.ReadRequest | H3.FromServer);
+        List<(ulong, IReadOnlyList<HpackField>)> promises = [];
+        ulong current = ulong.MaxValue, pushId = 0;
+        foreach (H3Seen e in reader.Feed(data).Events)
+        {
+            if (e.Event == H3.EventFrame)
+            {
+                current = e.Type;
+                pushId = e.Id;
+                if (e.Type == H3.PushPromise && e.Value == 0)
+                {
+                    promises.Add((pushId, Decode(stream, [])));
+                }
+            }
+            else if (e.Event == H3.EventPayload && current == H3.PushPromise)
+            {
+                promises.Add((pushId, Decode(stream, Convert.FromHexString(e.Data))));
+            }
+        }
+
+        return promises;
+    }
+
+    /// <summary>(M4 step 8) The push streams that came (RFC 9114 4.6, 6.2.2): the server's unidirectional streams of type
+    /// 0x01 whose push ID has come, by push ID.</summary>
+    /// <returns>The push streams' IDs by push ID.</returns>
+    public Dictionary<ulong, ulong> PushStreams()
+    {
+        Dictionary<ulong, ulong> streams = [];
+        foreach ((ulong id, byte[] octets) in ServerStreams())
+        {
+            if (octets.Length == 0 || octets[0] != H3.PushStream)
+            {
+                continue;
+            }
+
+            using var reader = new H3Reader(H3.ReadUni | H3.FromServer);
+            H3Seen? header = reader.Feed(octets).Events.FirstOrDefault(e => e.Event == H3.EventStream);
+            if (header is not null)
+            {
+                streams[header.Id] = id;
+            }
+        }
+
+        return streams;
+    }
+
+    /// <summary>(M4 step 8) A pushed answer: what came on a promise's push stream after its header, read as a request
+    /// stream's answer is (<see cref="H3Answer"/>), or null before the stream came.</summary>
+    /// <param name="pushId">The promise's push ID.</param>
+    /// <returns>The answer, or null.</returns>
+    /// <exception cref="InvalidOperationException">A section did not decode.</exception>
+    public H3Answer? PushAnswer(ulong pushId)
+    {
+        if (!PushStreams().TryGetValue(pushId, out ulong stream))
+        {
+            return null;
+        }
+
+        (byte[] data, bool fin) = Quic.Connection.Delivered(stream);
+        using var reader = new H3Reader(H3.ReadUni | H3.FromServer);
+        return Read(stream, reader.Feed(data), fin);
+    }
+
+    /// <summary>(M4 step 8) Pumps until a promise's pushed answer is over - its push stream's FIN or reset came - or the
+    /// connection ended, then reads it.</summary>
+    /// <param name="pushId">The promise's push ID.</param>
+    /// <param name="timeoutMs">How long it may take.</param>
+    /// <returns>The answer.</returns>
+    /// <exception cref="TimeoutException">Neither came in time.</exception>
+    /// <exception cref="InvalidOperationException">A section did not decode, or the connection ended without the
+    /// stream.</exception>
+    public H3Answer AwaitPush(ulong pushId, int timeoutMs = 5000)
+    {
+        Quic.Pump(() => Closed is not null || PushStreams().TryGetValue(pushId, out ulong s) && Answered(s), timeoutMs,
+            $"the pushed answer of push {pushId}");
+        return PushAnswer(pushId) ?? throw new InvalidOperationException($"no push stream for push {pushId}");
     }
 
     /// <summary>One section of the server's, decoded.</summary>

@@ -714,11 +714,12 @@ httpasm_exchange_refuse:
 ; httpasm_exchange *httpasm_exchange_push(httpasm_exchange *exchange, const httpasm_request *promised)
 ;   (M4 step 8) Server push (httpasm.h): the promise goes out on the exchange's stream, and the
 ;   promised exchange comes back to be answered. HTTP/2's side is h2.asm's (ha_h2_push: in the
-;   handler at once, after a defer posted to the worker). NULL for no promised request, for an
-;   exchange neither in its handler nor deferred (answered, or its answer posted: its stream may
-;   be ending), and where the version has no push: HTTP/1.1, hq-interop.
-;   Called from the exchange's own thread: its state is the caller's to read here (ha_h2_push
-;   claims a deferred one before posting).
+;   handler at once, after a defer posted to the worker), (8b) HTTP/3's h3.asm's (ha_h3_push, the
+;   same two ways). NULL for no promised request, for an exchange neither in its handler nor
+;   deferred (answered, or its answer posted: its stream may be ending), and where the version has
+;   no push: HTTP/1.1, hq-interop.
+;   Called from the exchange's own thread: its state is the caller's to read here (ha_h2_push and
+;   ha_h3_push claim a deferred one before posting).
 ; -----------------------------------------------------------------------------
 global httpasm_exchange_push:function (httpasm_exchange_push.end - httpasm_exchange_push)
 align 16
@@ -731,8 +732,10 @@ httpasm_exchange_push:
     cmp     eax, X_DEFERRED
     jne     .none
 .answerable:
+    cmp     dword [rdi + exchange.kind], EK_H3
+    je      ha_h3_push                      ; (a tail call: its answer is ours)
     cmp     dword [rdi + exchange.kind], EK_TCP
-    jne     .none                           ; hq-interop (EK_QUIC) has no push; HTTP/3's is 8b's
+    jne     .none                           ; hq-interop (EK_QUIC) has no push
     cmp     qword [rdi + exchange.stream], 0
     je      .none                           ; HTTP/1.1 has no push
     jmp     ha_h2_push                      ; (a tail call: its answer is ours)
@@ -741,8 +744,234 @@ httpasm_exchange_push:
     ret
 .end:
 
+; -----------------------------------------------------------------------------
+; ha_push_block: (M4 step 8b) a promised request's records, for HTTP/2's push and HTTP/3's alike
+; (h2.asm's h2_push_stream, h3.asm's h3_push_stream) - one text, so a promise is the same request
+; in both versions; moved here from 8a's h2_push_stream as it was. Made on the calling thread (any:
+; of the worker's it reads only the exchange's request, which its caller holds). The four
+; pseudo-fields in RFC 9113 8.3.1's order (RFC 9114 4.3.1's too) - :method; :scheme and :authority
+; the caller's or, when it names none, the request pushed on's (the client's own :scheme for this
+; connection, and an authority the client itself took this server to be authoritative for:
+; RFC9113-8.4-8#1, RFC9114-4.6-9#1); :path - then the caller's fields with their names lower-cased
+; (both versions' names are: RFC 9113 8.2.1, RFC9114-4.2-2#1), their values as given, their flags
+; kept (NEVER_INDEXED and NO_INDEX reach the field encoder, as an answer's do); all copied into one
+; malloc'd block, the records first and their strings after them (the pseudo-fields' names stay
+; in .rodata: they live as long as the library). The version's request rules then judge and view
+; the block (httpasm_h2_request, httpasm_h3_request), and push's own (GET or HEAD, no content).
+;   In: rdi = the exchange pushed on, rsi = the promised httpasm_request. Out: rax = the block (the
+;   caller's to free), edx = its records (the four and the caller's); or rax = 0 - nothing kept -
+;   when the promise names no method or target (NULL or empty), no origin (an empty authority or
+;   scheme, or none in the promise nor on the request pushed on: CONNECT's names no scheme), a
+;   field count without its records, or no memory. Clobbers every caller-saved register; keeps rbx,
+;   rbp, r12-r15.
+; -----------------------------------------------------------------------------
+PB_SCHEME       equ 0       ; the scheme's octets
+PB_SCHEME_LEN   equ 8       ;   their count
+PB_AUTH         equ 16      ; the authority's octets
+PB_AUTH_LEN     equ 24      ;   their count
+PB_RECORDS      equ 32      ; the block's records: the four pseudo-fields and the caller's fields
+PB_FRAME        equ 40      ; entered at 8 past 16, six pushes + 40: aligned for the calls
+
+global ha_push_block:function hidden (ha_push_block.end - ha_push_block)
+align 16
+ha_push_block:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, PB_FRAME
+    mov     r12, rsi                        ; the promised request
+    ; The method and the target: given, and not empty (the rules judge them further).
+    cmp     qword [r12 + httpasm_request.method], 0
+    je      .refused
+    cmp     dword [r12 + httpasm_request.method_length], 0
+    je      .refused
+    cmp     qword [r12 + httpasm_request.target], 0
+    je      .refused
+    cmp     dword [r12 + httpasm_request.target_length], 0
+    je      .refused
+    ; The authority: the caller's, else the request pushed on's - one the client itself took this
+    ; server to be authoritative for (RFC9113-8.4-8#1, RFC9114-4.6-9#1: a promise names such an
+    ; authority). Empty is none: an empty :authority names no origin.
+    mov     rax, [r12 + httpasm_request.authority]
+    mov     ecx, [r12 + httpasm_request.authority_length]
+    test    rax, rax
+    jnz     .authority
+    mov     rdx, [rdi + exchange.request]
+    mov     rax, [rdx + httpasm_request.authority]
+    mov     ecx, [rdx + httpasm_request.authority_length]
+    test    rax, rax
+    jz      .refused
+.authority:
+    test    ecx, ecx
+    jz      .refused
+    mov     [rsp + PB_AUTH], rax
+    mov     [rsp + PB_AUTH_LEN], rcx
+    ; The scheme: the caller's, else the request pushed on's - the client's own :scheme for this
+    ; connection ("https" over TLS and QUIC, "http" in the clear). A request with none (CONNECT's)
+    ; names no origin to push from: the caller must name the scheme.
+    mov     rax, [r12 + httpasm_request.scheme]
+    mov     ecx, [r12 + httpasm_request.scheme_length]
+    test    rax, rax
+    jnz     .scheme
+    mov     rdx, [rdi + exchange.request]
+    mov     rax, [rdx + httpasm_request.scheme]
+    mov     ecx, [rdx + httpasm_request.scheme_length]
+    test    rax, rax
+    jz      .refused
+.scheme:
+    test    ecx, ecx
+    jz      .refused
+    mov     [rsp + PB_SCHEME], rax
+    mov     [rsp + PB_SCHEME_LEN], rcx
+    ; The caller's fields: a count with no records is refused.
+    mov     r13d, [r12 + httpasm_request.field_count]
+    mov     r14, [r12 + httpasm_request.fields]
+    test    r13d, r13d
+    jz      .counted
+    test    r14, r14
+    jz      .refused
+.counted:
+    ; The block's octets: the records, then every string they name but the pseudo-fields' names
+    ; (those stay in .rodata: they live as long as the library).
+    lea     eax, [r13 + 4]
+    mov     [rsp + PB_RECORDS], rax
+    mov     rdi, rax
+    shl     rdi, 5
+    mov     eax, [r12 + httpasm_request.method_length]
+    add     rdi, rax
+    mov     eax, [r12 + httpasm_request.target_length]
+    add     rdi, rax
+    add     rdi, [rsp + PB_AUTH_LEN]
+    add     rdi, [rsp + PB_SCHEME_LEN]
+    mov     ecx, r13d
+    mov     rdx, r14
+.size:
+    test    ecx, ecx
+    jz      .sized
+    mov     eax, [rdx + httpasm_field.name_length]
+    add     rdi, rax
+    mov     eax, [rdx + httpasm_field.value_length]
+    add     rdi, rax
+    add     rdx, httpasm_field_size
+    dec     ecx
+    jmp     .size
+.sized:
+    call    malloc wrt ..plt
+    test    rax, rax
+    jz      .refused
+    mov     r15, rax                        ; the block
+    ; The records (rbx), the strings after them (rbp): the pseudo-fields in RFC 9113 8.3.1's
+    ; order, then the caller's fields.
+    mov     rbx, r15
+    mov     rax, [rsp + PB_RECORDS]
+    shl     rax, 5
+    lea     rbp, [r15 + rax]
+    lea     rsi, [rel s_method]
+    mov     ecx, 7
+    mov     rdx, [r12 + httpasm_request.method]
+    mov     r8d, [r12 + httpasm_request.method_length]
+    call    .pseudo
+    lea     rsi, [rel s_scheme]
+    mov     ecx, 7
+    mov     rdx, [rsp + PB_SCHEME]
+    mov     r8d, [rsp + PB_SCHEME_LEN]
+    call    .pseudo
+    lea     rsi, [rel s_authority]
+    mov     ecx, 10
+    mov     rdx, [rsp + PB_AUTH]
+    mov     r8d, [rsp + PB_AUTH_LEN]
+    call    .pseudo
+    lea     rsi, [rel s_path]
+    mov     ecx, 5
+    mov     rdx, [r12 + httpasm_request.target]
+    mov     r8d, [r12 + httpasm_request.target_length]
+    call    .pseudo
+.field:
+    ; A caller's field: its name lower-cased into the block (HTTP/2's and HTTP/3's names are lower
+    ; case, as their answers' are written), its value as it is, its flags kept (NEVER_INDEXED and
+    ; NO_INDEX reach the field encoder, as an answer's do).
+    test    r13d, r13d
+    jz      .copied
+    mov     [rbx + httpasm_field.name], rbp
+    mov     ecx, [r14 + httpasm_field.name_length]
+    mov     [rbx + httpasm_field.name_length], ecx
+    mov     rsi, [r14 + httpasm_field.name]
+.lower:
+    test    ecx, ecx
+    jz      .lowered
+    movzx   eax, byte [rsi]
+    lea     edx, [rax - 'A']
+    cmp     edx, 'Z' - 'A'
+    ja      .as_is
+    or      eax, 0x20
+.as_is:
+    mov     [rbp], al
+    inc     rsi
+    inc     rbp
+    dec     ecx
+    jmp     .lower
+.lowered:
+    mov     [rbx + httpasm_field.value], rbp
+    mov     ecx, [r14 + httpasm_field.value_length]
+    mov     [rbx + httpasm_field.value_length], ecx
+    mov     rsi, [r14 + httpasm_field.value]
+    mov     rdi, rbp
+    rep     movsb
+    mov     rbp, rdi
+    mov     word [rbx + httpasm_field.id], 0
+    mov     ax, [r14 + httpasm_field.flags]
+    mov     [rbx + httpasm_field.flags], ax
+    mov     dword [rbx + httpasm_field.reserved], 0
+    add     rbx, httpasm_field_size
+    add     r14, httpasm_field_size
+    dec     r13d
+    jmp     .field
+.copied:
+    mov     rax, r15
+    mov     edx, [rsp + PB_RECORDS]
+    jmp     .out
+.refused:
+    xor     eax, eax
+.out:
+    add     rsp, PB_FRAME
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+; .pseudo: one pseudo-field's record at rbx - its name rsi (ecx octets, in .rodata), its value
+; copied from rdx (r8d octets) to rbp - then rbx at the next record and rbp past the copy. A local
+; routine (reads nothing of the frame). Clobbers rax, rcx, rsi, rdi.
+.pseudo:
+    mov     [rbx + httpasm_field.name], rsi
+    mov     [rbx + httpasm_field.name_length], ecx
+    mov     [rbx + httpasm_field.value], rbp
+    mov     [rbx + httpasm_field.value_length], r8d
+    mov     word [rbx + httpasm_field.id], 0
+    mov     word [rbx + httpasm_field.flags], 0
+    mov     dword [rbx + httpasm_field.reserved], 0
+    mov     rdi, rbp
+    mov     rsi, rdx
+    mov     ecx, r8d
+    rep     movsb
+    mov     rbp, rdi
+    add     rbx, httpasm_field_size
+    ret
+.end:
+
 section .rodata
 ; An HTTP/1.1 refusal's fields (httpasm_exchange_refuse), spelled as connection.asm's own refusals.
 s_content_type: db "Content-Type"
 s_text_plain:   db "text/plain"
 s_retry_after:  db "Retry-After"
+; (M4 step 8) A promised request's pseudo-fields (ha_push_block: its records name these, in HTTP/2's
+; promises and HTTP/3's alike).
+s_method:       db ":method"
+s_scheme:       db ":scheme"
+s_authority:    db ":authority"
+s_path:         db ":path"
