@@ -1157,8 +1157,12 @@ public sealed class QuicServerTests
     /// QUIC serves there. A port the caller named is never changed: such a start fails with -EADDRINUSE.
     /// </summary>
     /// <remarks>The port a stop frees may be the kernel's choice at once for another test's server (port 0 there too,
-    /// tests running in parallel): the squatter's bind then finds it taken (CI run 47967025909, at v4 on io_uring), and
-    /// the test takes another server's port, up to five times - the squatter must be this test's own.</remarks>
+    /// tests running in parallel): the squatter's bind then finds it taken, and the test takes another server's port, up
+    /// to five times - the squatter must be this test's own. Under io_uring the port is not free the moment the stop
+    /// returns either: the worker's ring is closed with its receive still armed on the UDP socket, and the kernel tears a
+    /// ring down asynchronously - the socket, detached from its group, stays bound until then - so the squatter tries
+    /// for a while before it counts the port as another's (<see cref="BindFreed"/>). Both failures of this test on CI
+    /// (runs 47967025909 at v4 and 48012625490 at v2) were on io_uring, the second five attempts in a row.</remarks>
     [Fact]
     public void TriesAnotherPortWhenTheUdpSideIsTaken()
     {
@@ -1186,11 +1190,7 @@ public sealed class QuicServerTests
         server.Stop();
         using (var squatter = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp))
         {
-            try
-            {
-                squatter.Bind(new IPEndPoint(IPAddress.Loopback, first));    // no SO_REUSEPORT: the port's UDP side is taken
-            }
-            catch (SocketException e) when (mayRetry && e.SocketErrorCode == SocketError.AddressAlreadyInUse)
+            if (!BindFreed(squatter, first, mayRetry))
             {
                 return false;                                               // another test's server took it meanwhile
             }
@@ -1215,6 +1215,40 @@ public sealed class QuicServerTests
         }
 
         return true;
+    }
+
+    /// <summary>
+    /// Binds the squatter to the port a stop just freed - no SO_REUSEPORT, so it takes the port's UDP side whole - trying
+    /// again every 10 ms for up to 3 seconds while the port is still taken: under io_uring the stopped worker's UDP socket
+    /// lives until the kernel's asynchronous teardown of its ring cancels the receive armed on it (a few milliseconds,
+    /// longer under the suite's load), on epoll its close frees the port at once. A port still taken after that is held
+    /// by a live socket - another test's server, the kernel's choice of port 0 there too.
+    /// </summary>
+    /// <param name="squatter">The squatter's socket (IPv4 UDP, unbound).</param>
+    /// <param name="port">The port the stop freed.</param>
+    /// <param name="mayRetry">Whether a port that stays taken returns false (the caller tries another server's port) rather
+    /// than failing the test.</param>
+    /// <returns>Whether the squatter holds the port.</returns>
+    /// <exception cref="SocketException">The bind failed otherwise, or the port stayed taken and no retry is left.</exception>
+    private static bool BindFreed(Socket squatter, int port, bool mayRetry)
+    {
+        long end = Environment.TickCount64 + 3000;
+        while (true)
+        {
+            try
+            {
+                squatter.Bind(new IPEndPoint(IPAddress.Loopback, port));
+                return true;
+            }
+            catch (SocketException e) when (e.SocketErrorCode == SocketError.AddressAlreadyInUse && Environment.TickCount64 < end)
+            {
+                Thread.Sleep(10);                                           // the ring's teardown has not released it yet
+            }
+            catch (SocketException e) when (mayRetry && e.SocketErrorCode == SocketError.AddressAlreadyInUse)
+            {
+                return false;
+            }
+        }
     }
 
     /// <summary>Create refuses (-EINVAL) a QUIC configuration a server cannot run: a client's, one without a TLS
