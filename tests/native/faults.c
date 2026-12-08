@@ -522,6 +522,10 @@ static const httpasm_request pushed_later = { .method = (const uint8_t *)"GET", 
                                               .target = (const uint8_t *)"/pushed-later", .target_length = 13 };
 static const httpasm_request pushed_posted = { .method = (const uint8_t *)"GET", .method_length = 3,
                                                .target = (const uint8_t *)"/pushed-posted", .target_length = 14 };
+/* (M4 step 8c) A promise /push's handler leaves unanswered, for the library to cancel - HTTP/2's RST_STREAM CANCEL,
+ * HTTP/3's CANCEL_PUSH (whose chunk's allocation the sweeps then fail in turn too). */
+static const httpasm_request pushed_dropped = { .method = (const uint8_t *)"GET", .method_length = 3,
+                                                .target = (const uint8_t *)"/pushed-dropped", .target_length = 15 };
 /* (M4 step 8) A promise whose field block outgrows everything the worker framed before it (/large-head's 64 KB head
  * included): its encoding grows the worker's scratch and its PUSH_PROMISE and CONTINUATIONs the connection's output, so
  * both allocations are h2_promise's own and fail in turn (set up by build_messages: the field's value). */
@@ -583,8 +587,10 @@ static void handler(void *context, httpasm_exchange *exchange)
         httpasm_exchange_respond(exchange, 200, &large, 1, (const uint8_t *)"ok", 2);
     } else if (target_is(r, "/push")) {
         /* (M4 step 8) Three pushes in the handler - /pushed and /pushed-large (an 80 KB promise) answered at once,
-         * /pushed-later deferred and answered from a thread of its own (inline when none can be made) - then the page:
-         * a refused push (NULL) changes nothing. */
+         * /pushed-later deferred and answered from a thread of its own (inline when none can be made) - (8c) and a
+         * fourth, /pushed-dropped, left neither, which the library cancels when the handler returns; then the page: a
+         * refused push (NULL) changes nothing. */
+        (void)httpasm_exchange_push(exchange, &pushed_dropped);
         httpasm_exchange *now = httpasm_exchange_push(exchange, &pushed);
         if (now != NULL)
             httpasm_exchange_respond(now, 200, NULL, 0, (const uint8_t *)"pushed", 6);

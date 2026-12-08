@@ -19,7 +19,11 @@
  *       (their waits poll): on loopback a send that wakes a sleeping receiver is paid in the sender's system time, so a
  *       load that sleeps more often makes the server's sends dearer - 22 sleeps a 1 MiB answer against an epoll server
  *       and 8 against an io_uring one were measured on 2026-12-08, the server's system time following; spinning
- *       takes the generator's sleeps out of the server's cost.
+ *       takes the generator's sleeps out of the server's cost. With QUICBENCH_H3=1 (M4 step 8c) the load speaks HTTP/3
+ *       instead (the server offers "h3" beside hq-interop: quic_peer.h's configuration): each connection opens its
+ *       control stream (an empty SETTINGS) once connected, and each request is a HEADERS frame of QPACK's static table
+ *       - GET / - with the stream's FIN (quic_peer.h's qp_h3_head); the answer's octets counted are its frames'. What
+ *       the server's HTTP/3 engine adds to a request is then the difference against the same load over hq-interop.
  *
  * Exit status: 0; 1 on a failure (printed: a connection that could not start or ended, a request reset); 2 on a usage
  * error. Linux only (epoll, UDP on loopback); built by benchmarks/quic.sh against a tree's libhttpasm.so.
@@ -156,14 +160,23 @@ static pthread_barrier_t connected_barrier;
 /* The request every stream carries, with the stream's FIN. */
 static const char request_line[] = "GET /\r\n";
 
-/* load_request: a new stream on c with the request and its FIN. Returns 0, or -1 when no stream opened (the peer's
- * stream limit: the next answer's end lets one open). */
+/* (M4 step 8c) QUICBENCH_H3=1: the load speaks HTTP/3 (this file's header) - h3_request is its request, GET / as one
+ * HEADERS frame, made once by load() before any thread starts and read by all (the library reads written octets until
+ * they are acknowledged: a buffer no one changes is safe to share). */
+static int h3_mode;
+static uint8_t h3_request[256];
+static size_t h3_request_length;
+
+/* load_request: a new stream on c with the request and its FIN - hq-interop's line, or HTTP/3's HEADERS frame. Returns 0,
+ * or -1 when no stream opened (the peer's stream limit: the next answer's end lets one open). */
 static int load_request(load_conn *k)
 {
     int64_t s = httpasm_quic_stream_open(k->c, 0);
     if (s < 0)
         return -1;
-    if (httpasm_quic_stream_write(k->c, (uint64_t)s, (const uint8_t *)request_line, sizeof request_line - 1, 1) != 0)
+    const uint8_t *octets = h3_mode ? h3_request : (const uint8_t *)request_line;
+    size_t length = h3_mode ? h3_request_length : sizeof request_line - 1;
+    if (httpasm_quic_stream_write(k->c, (uint64_t)s, octets, length, 1) != 0)
         return -1;
     k->dirty = 1;
     return 0;
@@ -195,6 +208,16 @@ static int load_events(load_thread *t, load_conn *k, httpasm_quic_event *events,
         switch (e->kind) {
         case HTTPASM_QUIC_EVENT_CONNECTED:
             k->connected = 1;
+            if (h3_mode) {
+                /* (8c) HTTP/3's control stream first, its empty SETTINGS (a constant: read until acknowledged) */
+                int64_t control = httpasm_quic_stream_open(k->c, 1);
+                if (control < 0
+                    || httpasm_quic_stream_write(k->c, (uint64_t)control, qp_h3_control, sizeof qp_h3_control, 0) != 0) {
+                    snprintf(t->failure, sizeof t->failure, "the HTTP/3 control stream could not open");
+                    return -1;
+                }
+                k->dirty = 1;
+            }
             break;
         case HTTPASM_QUIC_EVENT_STREAM:
             if (e->length > 0) {
@@ -235,13 +258,15 @@ static void *load_main(void *arg)
     struct sockaddr_in server = { .sin_family = AF_INET, .sin_port = htons(t->port),
                                   .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
     int failed = ep < 0;
+    /* (8c) HTTP/3's client configuration offers "h3" alone (quic_peer.h's qp_client_h3; its memory its own) */
+    const httpasm_quic_config *config = h3_mode ? &qp_client_h3 : &qp_client;
     for (int i = 0; i < t->connections && !failed; i++) {
         load_conn *k = &t->conns[i];
         struct sockaddr_in local;
         socklen_t length = sizeof local;
         k->fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
         k->c = aligned_alloc(16, sizeof *k->c);
-        k->memory = malloc(qp_client.memory);
+        k->memory = malloc(config->memory);
         if (k->fd < 0 || k->c == NULL || k->memory == NULL
             || connect(k->fd, (struct sockaddr *)&server, sizeof server) != 0
             || getsockname(k->fd, (struct sockaddr *)&local, &length) != 0) {
@@ -259,7 +284,7 @@ static void *load_main(void *arg)
         memcpy(k->path.remote.address, &loopback, 4);
         memset(k->c, 0, sizeof *k->c);
         struct epoll_event e = { .events = EPOLLIN, .data.ptr = k };
-        if (httpasm_quic_connect(k->c, &qp_client, k->memory, qp_client.memory, &k->path, NULL, qp_now()) != 0
+        if (httpasm_quic_connect(k->c, config, k->memory, config->memory, &k->path, NULL, qp_now()) != 0
             || epoll_ctl(ep, EPOLL_CTL_ADD, k->fd, &e) != 0) {
             failed = 1;
             break;
@@ -381,6 +406,10 @@ static int load(char **argv)
     if (t == NULL || pthread_barrier_init(&connected_barrier, NULL, (unsigned)threads) != 0)
         return 1;
     const char *spin = getenv("QUICBENCH_SPIN");
+    const char *h3 = getenv("QUICBENCH_H3");
+    h3_mode = h3 != NULL && strcmp(h3, "1") == 0;
+    if (h3_mode)
+        h3_request_length = qp_h3_head(h3_request, "/", 0);   /* (before any thread: they share it, read-only) */
     for (long i = 0; i < threads; i++) {
         t[i].port = (uint16_t)port;
         t[i].spin = spin != NULL && strcmp(spin, "1") == 0;

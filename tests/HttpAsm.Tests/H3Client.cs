@@ -434,31 +434,36 @@ internal sealed class H3Client : IDisposable
     public ulong? ResetOf(ulong stream) =>
         Quic.Connection.Events.FirstOrDefault(e => e.Kind == QuicApi.EventStreamReset && e.A == stream)?.B;
 
-    /// <summary>(M4 step 8) The promises that came on a request stream so far (RFC 9114 4.6, 7.2.5): each PUSH_PROMISE's
-    /// push ID and its promised request, decoded, in the order they came.</summary>
+    /// <summary>(M4 step 8) The promises that came whole on a request stream so far (RFC 9114 4.6, 7.2.5): each
+    /// PUSH_PROMISE's push ID and its promised request, decoded, in the order they came. A promise is read only once its
+    /// frame ended (the reader's END): its section gathered from every payload span first - a large one comes across
+    /// many packets, and half a section decoded would be QPACK's decompression failure - so a test may poll this while
+    /// the frames arrive.</summary>
     /// <param name="stream">The request stream.</param>
     /// <returns>The promises.</returns>
-    /// <exception cref="InvalidOperationException">A promised request's section did not decode.</exception>
+    /// <exception cref="InvalidOperationException">A promised request's whole section did not decode.</exception>
     public List<(ulong PushId, IReadOnlyList<HpackField> Request)> Promises(ulong stream)
     {
         (byte[] data, _) = Quic.Connection.Delivered(stream);
         using var reader = new H3Reader(H3.ReadRequest | H3.FromServer);
         List<(ulong, IReadOnlyList<HpackField>)> promises = [];
         ulong current = ulong.MaxValue, pushId = 0;
+        List<byte> section = [];
         foreach (H3Seen e in reader.Feed(data).Events)
         {
             if (e.Event == H3.EventFrame)
             {
                 current = e.Type;
                 pushId = e.Id;
-                if (e.Type == H3.PushPromise && e.Value == 0)
-                {
-                    promises.Add((pushId, Decode(stream, [])));
-                }
+                section.Clear();
             }
             else if (e.Event == H3.EventPayload && current == H3.PushPromise)
             {
-                promises.Add((pushId, Decode(stream, Convert.FromHexString(e.Data))));
+                section.AddRange(Convert.FromHexString(e.Data));
+            }
+            else if (e.Event == H3.EventEnd && current == H3.PushPromise)
+            {
+                promises.Add((pushId, Decode(stream, [.. section])));
             }
         }
 

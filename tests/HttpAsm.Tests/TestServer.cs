@@ -147,11 +147,38 @@ internal sealed unsafe class Exchange
     /// <returns>The promised exchange, or 0.</returns>
     public nint PushRaw(string? method, string? target, string? authority = null, string? scheme = null, params (string, string)[] fields)
     {
+        using var native = new NativeFields(fields);
+        return PushNative(method, target, authority, scheme, native);
+    }
+
+    /// <summary>(M4 step 8c) <see cref="Push"/> with fields that carry HTTPASM_FIELD_FLAG_* - NEVER_INDEXED, which the
+    /// promise's field encoder (HPACK, QPACK) must keep in the PUSH_PROMISE's representation, as an answer's.</summary>
+    /// <param name="method">The promised :method.</param>
+    /// <param name="target">The promised :path.</param>
+    /// <param name="fields">The promised request's fields with their flags (names as given: the library lower-cases them).</param>
+    /// <returns>The promised exchange, or null when nothing was promised.</returns>
+    public Exchange? PushFlagged(string method, string target, params (string Name, string Value, ushort Flags)[] fields)
+    {
+        using var native = new NativeFields(fields);
+        nint promised = PushNative(method, target, null, null, native);
+        return promised == 0 ? null : new Exchange(promised);
+    }
+
+    /// <summary>httpasm_exchange_push with a promised request of these parts (<see cref="PushRaw"/>'s and
+    /// <see cref="PushFlagged"/>'s one text).</summary>
+    /// <param name="method">The promised :method, or null.</param>
+    /// <param name="target">The promised :path, or null.</param>
+    /// <param name="authority">The promised :authority, or null.</param>
+    /// <param name="scheme">The promised :scheme, or null.</param>
+    /// <param name="native">The promised request's field records (the caller disposes them after the call: the library
+    /// copies everything before it returns).</param>
+    /// <returns>The promised exchange, or 0.</returns>
+    private nint PushNative(string? method, string? target, string? authority, string? scheme, NativeFields native)
+    {
         byte[]? m = method is null ? null : Encoding.Latin1.GetBytes(method);
         byte[]? t = target is null ? null : Encoding.Latin1.GetBytes(target);
         byte[]? a = authority is null ? null : Encoding.Latin1.GetBytes(authority);
         byte[]? s = scheme is null ? null : Encoding.Latin1.GetBytes(scheme);
-        using var native = new NativeFields(fields);
         fixed (byte* mp = m, tp = t, ap = a, sp = s)
         {
             // A string given empty still gets a non-NULL pointer (fixed gives null for an empty array): "" is a value, null

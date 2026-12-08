@@ -2453,13 +2453,12 @@ h3_promise:
     mov     [r12 + h3conn.next_push], rax
     mov     [r15 + h3stream.parent], r14
     or      dword [r14 + h3stream.flags], H3Q_PROMISED
+    ; The list is never empty here: the request stream promised on is on it (a detached one - H3Q_CANCELLED - was
+    ; refused above), so its first stream always gets a predecessor.
     mov     rcx, [r12 + h3conn.streams]
     mov     [r15 + h3stream.next], rcx
     mov     qword [r15 + h3stream.prev], 0
-    test    rcx, rcx
-    jz      .first
     mov     [rcx + h3stream.prev], r15
-.first:
     mov     [r12 + h3conn.streams], r15
     inc     dword [r12 + h3conn.count]
     inc     dword [r12 + h3conn.pushes]
@@ -2481,14 +2480,13 @@ h3_promise:
 ; connection, or no segment free - config.segments under three, the 100 Continue holding one: an acknowledgment tries
 ; again). The pushes stay tied to the stream (.parent) until it settles: a written frame is not a delivered one.
 ;   In: r12 = the state, r13 = the connection, r14 = the request stream (its answer not written: an answer carries the
-;   frames itself). Keeps rbx, rbp, r12-r15. Clobbers the caller-saved registers.
+;   frames itself; .promising set - every caller sees to it: ha_h3_promised after h3_promise added a frame, h3_dispatch
+;   and an acknowledgment after testing it). Keeps rbx, rbp, r12-r15. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 align 16
 h3_promise_flush:
     push    r15
     mov     r15, [r14 + h3stream.promising]
-    test    r15, r15
-    jz      .out
     cmp     qword [r14 + h3stream.promise_out], 0
     jne     .out                            ; one chunk at a time: the next goes when it is acknowledged
     mov     rdi, [r13 + qconn.quic]
@@ -2793,14 +2791,13 @@ h3_cancel_push:
 ; unless a chunk written before is not acknowledged yet (.cancels: one at a time; its acknowledgment writes the next),
 ; or the core refuses it (a closing connection; or no segment free - config.segments under three - which an
 ; acknowledgment tries again).
-;   In: r12 = the state, r13 = the connection. Keeps rbx, rbp, r12-r15. Clobbers the caller-saved registers.
+;   In: r12 = the state, r13 = the connection (.cancelling set - every caller sees to it: h3_cancel_push after adding a
+;   frame, an acknowledgment after testing it). Keeps rbx, rbp, r12-r15. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 align 16
 h3_control_flush:
     push    r15                             ; one push: rsp aligned for the calls
     mov     r15, [r12 + h3conn.cancelling]
-    test    r15, r15
-    jz      .out
     cmp     qword [r12 + h3conn.cancels], 0
     jne     .out                            ; one chunk at a time: the next goes when it is acknowledged
     mov     rdi, [r13 + qconn.quic]

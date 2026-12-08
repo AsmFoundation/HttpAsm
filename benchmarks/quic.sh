@@ -13,7 +13,9 @@
 # scenarios below, default "small large"), THREADS (load threads, default 4), QUICBENCH_SPIN (1:
 # the load threads never sleep - on loopback the server pays, in system time, every wake-up its
 # sends give a sleeping load thread, so how often the load sleeps moves the server's cost:
-# quicbench.c's header has the measurement).
+# quicbench.c's header has the measurement), QUICBENCH_H3 (1, M4 step 8c: the load speaks HTTP/3
+# instead of hq-interop - each tree's quicbench.c must have the mode: copy the newer file into an
+# older tree before measuring it).
 #   small   13-octet answers ("Hello, World!"'s length), 16 connections a load thread, 8 requests
 #           in flight on each: a request's own cost - packets in, packets out, the handler
 #   large   1 MiB answers, 2 connections a load thread, 1 request in flight on each: the cost of

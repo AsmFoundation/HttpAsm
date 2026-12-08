@@ -464,6 +464,50 @@ internal sealed unsafe class QuicUdpClient : IDisposable
         }
     }
 
+    /// <summary>
+    /// (M4 step 8c) Takes the server's datagrams as they come until <paramref name="done"/> holds, sending nothing - not
+    /// even the acknowledgments the connection then owes, which go with whatever the test writes next, in one packet, at
+    /// the next <see cref="Flush"/> or <see cref="Pump"/> (the core adds an ACK to any packet once a packet came since its
+    /// last one). For a test that needs the server to meet an acknowledgment and a frame of the client's own in one
+    /// packet, the ACK first (the core's order). The client's timers do not run meanwhile: a wait past the server's probe
+    /// timeout (some 26 ms on loopback, its max_ack_delay mostly) brings the server's probes, which are taken too.
+    /// </summary>
+    /// <param name="done">The condition, judged before each wait.</param>
+    /// <param name="timeoutMs">How long it may take.</param>
+    /// <param name="what">What is waited for, for the timeout's message.</param>
+    /// <exception cref="InvalidOperationException">The client moved: two sockets would need reading (use
+    /// <see cref="Pump"/>).</exception>
+    /// <exception cref="TimeoutException">The condition did not hold in time.</exception>
+    public void TakeUntil(Func<bool> done, int timeoutMs = 5000, string what = "the condition")
+    {
+        if (left is not null)
+        {
+            throw new InvalidOperationException("a moved client reads two sockets: Pump reads both");
+        }
+
+        ulong end = Now + (ulong)timeoutMs * 1000;
+        EndPoint from = new IPEndPoint(server.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any, 0);
+        while (!done())
+        {
+            ulong now = Now;
+            if (now >= end)
+            {
+                throw new TimeoutException($"{what} did not come within {timeoutMs} ms, taking without sending "
+                    + $"({Received.Count} datagrams in, {Strays} strays, {Dropped} dropped)");
+            }
+
+            // Socket.Poll's timeout is in microseconds, as Now is.
+            if (socket.Poll((int)Math.Min(end - now, int.MaxValue), SelectMode.SelectRead))
+            {
+                while (socket.Available > 0)
+                {
+                    int n = socket.ReceiveFrom(buffer, ref from);
+                    TakeRead(buffer[..n], MakePath((IPEndPoint)socket.LocalEndPoint!, (IPEndPoint)from));
+                }
+            }
+        }
+    }
+
     /// <summary>Pumps until the handshake completes (CONNECTED) or the connection ends.</summary>
     /// <param name="timeoutMs">How long it may take.</param>
     /// <returns>Whether it is connected.</returns>

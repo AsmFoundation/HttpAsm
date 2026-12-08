@@ -957,6 +957,60 @@ public sealed class H2PushTests
         Assert.Equal(200, next.ReadResponse(1).Status);
     }
 
+    /// <summary>A promised request's field flagged NEVER_INDEXED keeps HPACK's never-indexed literal in the PUSH_PROMISE's
+    /// field block (RFC 7541 6.2.3: a sensitive value an intermediary must not index), as an answer's does; its neighbour
+    /// without the flag has none. (Mutation testing of step 8c: ha_push_block's flags copy had no test.)</summary>
+    [Fact]
+    [Requirement("RFC7541-6.2.3-p6#1")]
+    public void KeepsTheNeverIndexedFlagOfAPromisedField()
+    {
+        Platform.RequireLinuxX64();
+        using var server = new TestServer(x =>
+        {
+            x.PushFlagged("GET", "/secret", ("X-Secret", "s3cr3t", (ushort)Abi.FieldNeverIndexed), ("X-Plain", "plain", (ushort)0))
+                ?.Respond(200, "secret");
+            x.Respond(200, "page");
+        }, workers: 1);
+        using var c = new H2Connection(server.Port);
+
+        c.SendRequest(1);
+        Assert.Equal(200, c.ReadResponse(1).Status);
+        IReadOnlyList<HpackField> promised = c.Promised[2];
+        Assert.Equal(Abi.FieldNeverIndexed, promised.Single(f => f.Name == "x-secret").Flags & Abi.FieldNeverIndexed);
+        Assert.Equal(0, promised.Single(f => f.Name == "x-plain").Flags & Abi.FieldNeverIndexed);
+        Assert.Equal("secret", Encoding.UTF8.GetString(c.ReadResponse(2).Body));
+    }
+
+    /// <summary>The client's RST_STREAM of a promise posted from another thread, before its answer: the promised stream -
+    /// owed an answer from the post on - is detached, not freed, and its answer, given after, is dropped and frees it; the
+    /// page is answered as ever.</summary>
+    /// <remarks>Tagged Heap=checked: a posted promise not held as owed would be freed by the reset, and its answer would
+    /// then write to freed memory - which the checked allocator sees.</remarks>
+    [Fact]
+    [Trait("Heap", "checked")]
+    public void TakesTheClientsResetOfAPostedPromise()
+    {
+        Platform.RequireLinuxX64();
+        Exchange? page = null;
+        using var server = new TestServer(x =>
+        {
+            Assert.Equal(0, x.Defer());
+            page = x;
+        }, workers: 1);
+        using var c = new H2Connection(server.Port);
+
+        c.SendRequest(1);
+        Assert.True(SpinWait.SpinUntil(() => page is not null, TimeSpan.FromSeconds(10)));
+        Exchange? promise = page!.Push("GET", "/posted");
+        Assert.NotNull(promise);
+        c.ExpectOn(PushPromise, 1);
+        c.SendU32(RstStream, 2, Cancel);
+        Pause.AtLeast(100);                             // the reset taken: the promised stream detached
+        Assert.Equal(0, promise.Respond(200, "dropped"));
+        Assert.Equal(0, page.Respond(200, "page"));
+        Assert.Equal("page", Encoding.UTF8.GetString(c.ReadResponse(1).Body));
+    }
+
     /// <summary>
     /// A push made after the stop, on an exchange deferred across it: the stop's grace ended with the page owed, so the
     /// connection is a zombie, and the worker is gone - the promise, the promised exchange's answer and the page's answer
