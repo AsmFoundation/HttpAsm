@@ -313,6 +313,29 @@ internal sealed unsafe class QuicUdpClient : IDisposable
         }
     }
 
+    /// <summary>(M4 step 7c) Judges each datagram <see cref="Pump"/> reads before the connection takes it: true drops it, as
+    /// the network would have (counted in <see cref="Dropped"/>) - a test's loss, placed by what the connection received
+    /// so far (the predicate runs before each datagram is taken, so it sees everything the ones before it brought). Null:
+    /// nothing is dropped.</summary>
+    public Func<byte[], bool>? DropIncoming { get; set; }
+
+    /// <summary>The datagrams <see cref="DropIncoming"/> dropped.</summary>
+    public int Dropped { get; private set; }
+
+    /// <summary>Gives the connection a datagram <see cref="Pump"/> read, unless <see cref="DropIncoming"/> drops it.</summary>
+    /// <param name="datagram">Its octets.</param>
+    /// <param name="path">The path it came on.</param>
+    private void TakeRead(byte[] datagram, QuicPath path)
+    {
+        if (DropIncoming?.Invoke(datagram) == true)
+        {
+            Dropped++;
+            return;
+        }
+
+        Take(datagram, path);
+    }
+
     /// <summary>Gives the connection a datagram that came from the server to the current socket.</summary>
     /// <param name="datagram">Its octets.</param>
     public void Take(byte[] datagram) => Take(datagram, Path);
@@ -374,7 +397,7 @@ internal sealed unsafe class QuicUdpClient : IDisposable
                         // the path the datagram really came on - its sender as it is, so a datagram from an address the
                         // client never sent to is the connection's to drop (RFC 9000 9-6), not this harness's to mend
                         int n = socket.ReceiveFrom(buffer, ref from);
-                        Take(buffer[..n], MakePath((IPEndPoint)socket.LocalEndPoint!, (IPEndPoint)from));
+                        TakeRead(buffer[..n], MakePath((IPEndPoint)socket.LocalEndPoint!, (IPEndPoint)from));
                     }
                 }
             }
@@ -388,7 +411,7 @@ internal sealed unsafe class QuicUdpClient : IDisposable
                     while (s.Available > 0)
                     {
                         int n = s.ReceiveFrom(buffer, ref from);
-                        Take(buffer[..n], MakePath((IPEndPoint)s.LocalEndPoint!, (IPEndPoint)from));
+                        TakeRead(buffer[..n], MakePath((IPEndPoint)s.LocalEndPoint!, (IPEndPoint)from));
                     }
                 }
             }

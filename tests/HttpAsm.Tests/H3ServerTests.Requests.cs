@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Runtime.InteropServices;
 using System.Text;
 
 namespace HttpAsm.Tests;
@@ -52,6 +53,7 @@ public sealed partial class H3ServerTests
         H3Answer answer = client.Await(stream);
         Assert.Equal(400, answer.Code);
         Assert.Equal("Bad Request", answer.Text);
+        Assert.Equal("text/plain", answer.Field("content-type"));  // the explanation's type (ER1 of step 7c cut it)
         Assert.True(answer.Fin);
         if (!ended)
         {
@@ -66,8 +68,10 @@ public sealed partial class H3ServerTests
 
     /// <summary>The server's own early answers: an expectation it cannot meet (417), a declared body past max_body (413 at
     /// the head), a body that passes max_body as it comes (413 at the DATA frame that would), a HEADERS frame past twice
-    /// max_head (431, unread), a decoded head past max_fields (431) - each a whole answer explaining itself, and the
-    /// request's reading stopped with H3_NO_ERROR (RFC9114-4.1-15#1, #2) while the client's side is open.</summary>
+    /// max_head (431, unread), a decoded head past max_fields (431) - each a whole answer explaining itself (its reason
+    /// phrase as text/plain, RFC9110-15.5-1#1), and the request's reading stopped with H3_NO_ERROR (RFC9114-4.1-15#1, #2)
+    /// while the client's side is open - its reading abandoned, the stream cancelled for the client's encoder on the
+    /// server's decoder stream (RFC 9204 4.4.2; mutation testing's SR2 of step 7c dropped it).</summary>
     /// <param name="flaw">What the request does.</param>
     /// <param name="status">The answer's status.</param>
     [Theory]
@@ -107,9 +111,17 @@ public sealed partial class H3ServerTests
         client.Write(stream, octets);                               // the client's side stays open
         H3Answer answer = client.Await(stream);
         Assert.Equal(status, answer.Code);
+        Assert.Equal(status switch
+        {
+            417 => "Expectation Failed",
+            413 => "Content Too Large",
+            _ => "Request Header Fields Too Large",
+        }, answer.Text);
+        Assert.Equal("text/plain", answer.Field("content-type"));
         Assert.True(answer.Fin);
         client.Quic.Pump(() => client.Answer(stream).Stopped is not null, what: "the STOP_SENDING");
         Assert.Equal((ulong)H3Codes.NoError, client.Answer(stream).Stopped);
+        AwaitCancellation(client, stream);
         Assert.Equal(0, calls);
         Assert.Equal(200, client.Exchange(H3Client.Request("GET", "/next")).Code);
     }
@@ -146,17 +158,86 @@ public sealed partial class H3ServerTests
         Assert.Equal(200, client.Exchange(H3Client.Request("GET", "/next")).Code);   // the connection serves on
     }
 
+    /// <summary>A HEADERS frame's section is gathered whole before it is decoded, and held to twice max_head (RFC9204-7.4-2:
+    /// the limits are what the server accepts): Huffman can make a section longer than the fields it decodes to (a '\'
+    /// is 19 bits), so the section's own cap allows twice what the decoded fields may use. A section of exactly 4,096
+    /// octets - twice the 2,048 of max_head - whose fields decode within max_head reaches the handler whole; one octet
+    /// more is refused unread (431). (Mutation testing's RF10 of step 7c capped the section at max_head, RF11 refused
+    /// exactly twice it.)</summary>
+    /// <param name="size">The section's octets.</param>
+    /// <param name="status">The answer's status.</param>
+    [Theory]
+    [InlineData(4096, 200)]
+    [InlineData(4097, 431)]
+    [Requirement("RFC9204-7.4-2")]
+    public void TakesASectionUpToTwiceItsMaxHead(int size, int status)
+    {
+        Platform.RequireLinuxX64();
+        using var quic = H3Config();
+        using var server = new TestServer(x => x.Respond(200, $"{x.Field("x-big")?.Length}"), workers: 1,
+            limits: new H1Limits { MaxHead = 2048 }, edit: quic.Options());
+        using var client = new H3Client(server.Port);
+        Assert.True(client.Connect());
+        byte[] section = SectionOfLength(size, out int bigLength);
+        ulong stream = client.NewStream();
+        client.Write(stream, H3Wire.Frame(H3.Headers, section), fin: true);
+        H3Answer answer = client.Await(stream);
+        Assert.Equal(status, answer.Code);
+        if (status == 200)
+        {
+            Assert.Equal($"{bigLength}", answer.Text);
+        }
+
+        Assert.Equal(200, client.Exchange(H3Client.Request("GET", "/next")).Code);   // the connection serves on
+    }
+
+    /// <summary>A GET's field section of exactly the octets asked, built by hand: the static table's :method GET, :scheme
+    /// https and :path /, :authority localhost by its static name, then "x-big" - as many '\' as fit, Huffman-coded (19
+    /// bits each: the encoding 2.375 times the value) - and "x-fill", whose plain value of a few octets makes the length
+    /// exact.</summary>
+    /// <param name="size">The section's length.</param>
+    /// <param name="bigLength">The x-big value's octets.</param>
+    /// <returns>The section.</returns>
+    /// <exception cref="InvalidOperationException">No filler length hits the size (it cannot: each filler octet adds one).</exception>
+    private static byte[] SectionOfLength(int size, out int bigLength)
+    {
+        byte[] start = H3Wire.Join(QpackWire.Prefix(0, false, 0), QpackWire.Indexed(true, 17), QpackWire.Indexed(true, 23),
+            QpackWire.Indexed(true, 1), QpackWire.LiteralNameReference(false, true, 0, "localhost"));
+        const int leastFill = 8;                                    // its first octet, "x-fill", an empty value's length
+        int n = 0;
+        while (start.Length + QpackWire.LiteralLiteralName(false, "x-big", new string('\\', n + 1), huffmanValue: true).Length + leastFill <= size)
+        {
+            n++;
+        }
+
+        byte[] big = QpackWire.LiteralLiteralName(false, "x-big", new string('\\', n), huffmanValue: true);
+        for (int k = 0; k < 64; k++)
+        {
+            byte[] section = H3Wire.Join(start, big, QpackWire.LiteralLiteralName(false, "x-fill", new string('f', k)));
+            if (section.Length == size)
+            {
+                bigLength = n;
+                return section;
+            }
+        }
+
+        throw new InvalidOperationException($"no section of {size} octets");
+    }
+
     /// <summary>A body and its declared content-length must agree (RFC 9114 4.1.2): DATA past it, or a FIN short of it,
     /// is malformed - the stream reset with H3_MESSAGE_ERROR (and, still being read, its reading stopped); trailers with
-    /// a pseudo-field are malformed alike (RFC9114-4.3-3#3). A body exactly at max_body is taken.</summary>
+    /// a pseudo-field are malformed alike (RFC9114-4.3-3#3). A body exactly at max_body is taken. The reset stream is
+    /// over on both sides, so it holds no stop: the connection closes as soon as its GOAWAY is acknowledged (mutation
+    /// testing's SF1 of step 7c left a stream error's stream counted, the stop waiting out its grace).</summary>
     /// <param name="flaw">What the request does.</param>
+    /// <returns>A task.</returns>
     [Theory]
     [InlineData("past")]
     [InlineData("short")]
     [InlineData("pseudo-trailer")]
     [Requirement("RFC9114-4.1.2-4#2")]
     [Requirement("RFC9114-4.3-3#3")]
-    public void ResetsAMalformedBody(string flaw)
+    public async Task ResetsAMalformedBody(string flaw)
     {
         Platform.RequireLinuxX64();
         using var quic = H3Config();
@@ -186,6 +267,7 @@ public sealed partial class H3ServerTests
         // A body of exactly max_body, its length declared, in two frames: taken.
         H3Answer full = client.Exchange(H3Client.Request("POST", "/", ("content-length", "1000")), new byte[1000]);
         Assert.Equal("1000", full.Text);
+        await StopPromptly(server, client, TestContext.Current.CancellationToken);
     }
 
     /// <summary>HTTP/3's frame order on a request stream (RFC9114-4.1-7: HEADERS, DATA any number, trailers once, nothing
@@ -252,10 +334,15 @@ public sealed partial class H3ServerTests
     }
 
     /// <summary>Expect: 100-continue gets 100 (Continue) once the head came and before the body began (RFC 9110 10.1.1),
-    /// then the final answer; none when the body began in the head's own octets, nor when the head came with the
-    /// FIN.</summary>
+    /// then the final answer - and once: an event between them that neither ends the request nor begins its body (a
+    /// reserved frame, ignored: RFC 9114 9) sends no second one (mutation testing's CO2 of step 7c sent one each such
+    /// event). None when the body began in the head's own octets - those octets an event of their own, no FIN with them,
+    /// so the server judges a request whose body began (RF3's mutant forgot the body began and sent 100; written with the
+    /// FIN, the case never reached that judgement) - nor when the head came with the FIN, nor without the expectation
+    /// (CO3's mutant sent 100 to any head that came alone).</summary>
     [Fact]
     [Requirement("RFC9114-4.1-12")]
+    [Requirement("RFC9114-9-4#1")]
     public void AnswersAnExpectationWithContinue()
     {
         Platform.RequireLinuxX64();
@@ -263,20 +350,26 @@ public sealed partial class H3ServerTests
         using var server = new TestServer(x => x.Respond(200, Encoding.ASCII.GetString(x.Body)), workers: 1, edit: quic.Options());
         using var client = new H3Client(server.Port);
         Assert.True(client.Connect());
-        // The head alone: 100 comes, then the body is sent and the final answer follows.
+        // The head alone: 100 comes; a reserved frame alone changes nothing; then the body is sent and the final answer
+        // follows.
         ulong waiting = client.NewStream();
         client.Write(waiting, client.Headers(waiting, H3Client.Request("POST", "/", ("expect", "100-continue"))));
         client.Quic.Pump(() => client.Answer(waiting).Heads.Count > 0, what: "100 (Continue)");
         Assert.Equal([100], client.Answer(waiting).Interim);
+        client.Write(waiting, H3Wire.Frame(H3.Grease(2), "nothing"u8));
+        client.Quic.Flush();
+        client.Quic.Run(30);
         client.Write(waiting, H3Wire.Frame(H3.Data, "body"u8), fin: true);
         H3Answer answer = client.Await(waiting);
         Assert.Equal([100], answer.Interim);
         Assert.Equal(200, answer.Code);
         Assert.Equal("body", answer.Text);
-        // The body began with the head: no 100. The head with the FIN: no 100.
+        // The body began with the head, in an event without the FIN: no 100. The head with the FIN: no 100.
         ulong eager = client.NewStream();
         client.Write(eager, H3Wire.Join(client.Headers(eager, H3Client.Request("POST", "/", ("expect", "100-continue"))),
             H3Wire.Frame(H3.Data, "eager"u8)));
+        client.Quic.Flush();
+        client.Quic.Run(30);
         client.Write(eager, [], fin: true);
         H3Answer eagerAnswer = client.Await(eager);
         Assert.Empty(eagerAnswer.Interim);
@@ -284,6 +377,15 @@ public sealed partial class H3ServerTests
         H3Answer ended = client.Exchange(H3Client.Request("GET", "/", ("expect", "100-continue")));
         Assert.Empty(ended.Interim);
         Assert.Equal(200, ended.Code);
+        // No expectation, the head alone, then its body: no 100.
+        ulong unasked = client.NewStream();
+        client.Write(unasked, client.Headers(unasked, H3Client.Request("POST", "/")));
+        client.Quic.Flush();
+        client.Quic.Run(30);
+        client.Write(unasked, H3Wire.Frame(H3.Data, "plain"u8), fin: true);
+        H3Answer plain = client.Await(unasked);
+        Assert.Empty(plain.Interim);
+        Assert.Equal("plain", plain.Text);
     }
 
     /// <summary>A request written an octet at a time - every frame header, varint and section cut at every octet, each a
@@ -317,6 +419,7 @@ public sealed partial class H3ServerTests
         client.Write(stream, [], fin: true);                        // the FIN alone
         H3Answer answer = client.Await(stream);
         Assert.Equal(200, answer.Code);
+        Assert.Empty(answer.Interim);                               // no expectation: no 100, though the head came alone
         Assert.NotNull(seen);
         Assert.Equal("PUT", seen!.Method);
         Assert.Equal(300, seen.Body.Length);
@@ -349,10 +452,20 @@ public sealed partial class H3ServerTests
         Assert.True(taker.Join(5000));
     }
 
+    /// <summary>A field name of every kind of token character (RFC 9110 5.6.2's tchar): upper-case letters at both ends
+    /// of A-Z, lower-case ones, digits, and every symbol a token allows - among them '^', '_' and '`', the three just past
+    /// 'Z' in ASCII.</summary>
+    private const string MixedName = "X-AZaz09!#$%&'*+-.^_`|~";
+
     /// <summary>The answer's checks, inside the handler and from another thread alike (ha_h3_post checks before it posts):
-    /// a status outside 200-599, a 205 with a body and a field HTTP/1.1's writer refuses are refused with the rule's code
-    /// and nothing sent - the exchange may be answered again; a handler that gives no answer gets 500; a 2xx to CONNECT is
-    /// refused (no tunnels before M6). The caller's Date is kept (no second one), its names lower-cased.</summary>
+    /// a status outside 200-599 - 99 and 600 on both threads (mutation testing's PO1 of step 7c let a posted 600 through)
+    /// - a 205 with a body and a field HTTP/1.1's writer refuses are refused with the rule's code and nothing sent - the
+    /// exchange may be answered again; a handler that gives no answer gets 500, explaining itself (text/plain); a 2xx to
+    /// CONNECT is refused (no tunnels before M6). The caller's Date is kept (no second one), its names lower-cased: a name
+    /// of every kind of token character, both ends of A-Z among them (AN13 left a 'Z'), and '^', '_' and '`' just past
+    /// 'Z', which stay as they are. (The answering thread records the 201's own result after its Respond returns - by
+    /// then the worker may have written the answer and the client read it, as CI's io_uring runs did at every tier, run
+    /// 48053362150 - so the test waits for that result before it judges them.)</summary>
     /// <returns>A task.</returns>
     [Fact]
     [Requirement("RFC9114-4.2-2#1")]
@@ -384,7 +497,7 @@ public sealed partial class H3ServerTests
                     codes.Enqueue(x.Respond(600));
                     codes.Enqueue(x.Respond(205, "not empty"));
                     codes.Enqueue(x.Respond(200, "", ("bad name", "v")));
-                    codes.Enqueue(x.Respond(200, "now", ("Date", "Mon, 01 Jan 2024 00:00:00 GMT"), ("X-Mixed-Case", "v")));
+                    codes.Enqueue(x.Respond(200, "now", ("Date", "Mon, 01 Jan 2024 00:00:00 GMT"), (MixedName, "v")));
                     break;
             }
         }, workers: 1, edit: quic.Options());
@@ -393,6 +506,7 @@ public sealed partial class H3ServerTests
             foreach (Exchange x in later.GetConsumingEnumerable())
             {
                 codes.Enqueue(x.Respond(99));
+                codes.Enqueue(x.Respond(600));
                 codes.Enqueue(x.Respond(205, "not empty"));
                 codes.Enqueue(x.Respond(200, "", ("bad name", "v")));
                 codes.Enqueue(x.Respond(201, "later"));
@@ -405,15 +519,20 @@ public sealed partial class H3ServerTests
             Assert.Equal(200, now.Code);
             Assert.Equal("now", now.Text);
             Assert.Equal("Mon, 01 Jan 2024 00:00:00 GMT", Assert.Single(now.Head!, f => f.Name == "date").Value);
-            Assert.Equal("v", now.Field("x-mixed-case"));
+            Assert.Equal("v", now.Field(MixedName.ToLowerInvariant()));
+            Assert.Equal("x-azaz09!#$%&'*+-.^_`|~", MixedName.ToLowerInvariant());
             int status = Rule((int)ParseError.Status);
             int fieldName = Rule((int)ParseError.FieldName);
             Assert.Equal([status, status, status, fieldName, 0], codes.ToArray());
             codes.Clear();
-            Assert.Equal(500, client.Exchange(H3Client.Request("GET", "/silent")).Code);
+            H3Answer silent = client.Exchange(H3Client.Request("GET", "/silent"));
+            Assert.Equal(500, silent.Code);
+            Assert.Equal("Internal Server Error", silent.Text);
+            Assert.Equal("text/plain", silent.Field("content-type"));
             H3Answer deferred = client.Exchange(H3Client.Request("GET", "/later"));
             Assert.Equal(201, deferred.Code);
-            Assert.Equal([status, status, fieldName, 0], codes.ToArray());
+            Assert.True(SpinWait.SpinUntil(() => codes.Count == 5, 5000), "the answering thread's last result");
+            Assert.Equal([status, status, status, fieldName, 0], codes.ToArray());
             codes.Clear();
             H3Answer connect = client.Exchange([new(":method", "CONNECT"), new(":authority", "example.com:443")]);
             Assert.Equal(501, connect.Code);
@@ -427,7 +546,10 @@ public sealed partial class H3ServerTests
     /// <summary>An answer whose field section is past the client's SETTINGS_MAX_FIELD_SECTION_SIZE is refused to the
     /// handler (RFC9114-4.2.2-2: the client would refuse it) with HEAD_TOO_LARGE's rule code, and a smaller one goes; from
     /// another thread - which cannot judge the client's limit - the worker answers 500 in its place; and when even the
-    /// server's own answer cannot fit (a limit of a few octets), the stream is reset (H3_INTERNAL_ERROR).</summary>
+    /// server's own answer cannot fit (a limit of a few octets), the stream is reset (H3_INTERNAL_ERROR). At the edge, by
+    /// RFC 9114 4.2.2's count (name + value + 32 a field): "small" with no fields of the caller's is :status 42, date 65
+    /// and content-length 47 - 154 octets - which a limit of 154 takes and one of 153 refuses (mutation testing's AN16 of
+    /// step 7c refused an answer exactly at the limit, AN23 counted 31 a field).</summary>
     /// <returns>A task.</returns>
     [Fact]
     [Requirement("RFC9114-4.2.2-2")]
@@ -444,6 +566,12 @@ public sealed partial class H3ServerTests
             {
                 Assert.Equal(0, x.Defer());
                 later.Add(x);
+                return;
+            }
+
+            if (x.Target == "/edge")
+            {
+                codes.Enqueue(x.Respond(200, "small"));             // refused: no answer, the 500 does not fit either
                 return;
             }
 
@@ -479,6 +607,26 @@ public sealed partial class H3ServerTests
             Assert.Equal((ulong)H3Codes.InternalError, reset.Reset);
         }
 
+        foreach ((ulong limit, bool fits) in new[] { (154UL, true), (153UL, false) })
+        {
+            codes.Clear();
+            using var edge = new H3Client(server.Port);
+            Assert.True(edge.Connect((H3.MaxFieldSectionSize, limit)));
+            edge.AwaitSettings();
+            edge.Quic.Run(50);                                      // the client's SETTINGS reach the server first
+            H3Answer answer = edge.Exchange(H3Client.Request("GET", "/edge"));
+            if (fits)
+            {
+                Assert.Equal("small", answer.Text);
+                Assert.Equal([0], codes.ToArray());
+            }
+            else
+            {
+                Assert.Equal((ulong)H3Codes.InternalError, answer.Reset);
+                Assert.Equal([Rule((int)ParseError.HeadTooLarge)], codes.ToArray());
+            }
+        }
+
         later.CompleteAdding();
         await answering;
     }
@@ -500,12 +648,15 @@ public sealed partial class H3ServerTests
     }
 
     /// <summary>A client's reset of a request still being read is answered by our side's reset with H3_REQUEST_REJECTED
-    /// (nothing was processed: RFC9114-4.1.1-5#2); a stream reset before its first octet holds nothing to answer; the
-    /// handler never sees either.</summary>
+    /// (nothing was processed: RFC9114-4.1.1-5#2) and cancelled for the client's encoder (RFC 9204 4.4.2: a stream reset
+    /// before its sections were all processed - mutation testing's RR2 of step 7c dropped it); a stream reset before its
+    /// first octet holds nothing to answer; the handler never sees either. The reset stream is over, so it holds no stop
+    /// (RR1 left it unmarked done, RR4 never settled it: either way the stop waited out its grace).</summary>
+    /// <returns>A task.</returns>
     [Fact]
     [Requirement("RFC9114-4.1.1-5#2")]
     [Requirement("RFC9114-4.1.1-2")]
-    public void RejectsARequestTheClientResets()
+    public async Task RejectsARequestTheClientResets()
     {
         Platform.RequireLinuxX64();
         using var quic = H3Config();
@@ -523,22 +674,30 @@ public sealed partial class H3ServerTests
         Assert.Equal(0, client.Quic.Connection.ResetStream(stream, H3Codes.RequestCancelled));
         H3Answer answer = client.Await(stream);
         Assert.Equal((ulong)H3Codes.RequestRejected, answer.Reset);
+        AwaitCancellation(client, stream);
         ulong empty = client.NewStream();
         Assert.Equal(0, client.Quic.Connection.ResetStream(empty, H3Codes.RequestCancelled));
         client.Quic.Run(50);
         Assert.Equal(200, client.Exchange(H3Client.Request("GET", "/next")).Code);
         Assert.Equal(1, calls);
+        await StopPromptly(server, client, TestContext.Current.CancellationToken);
     }
 
     /// <summary>A client's STOP_SENDING (RFC 9000 3.5: the core reset our side with its code) - while its request is still
     /// being read, the request is abandoned too: its reading stopped with H3_REQUEST_CANCELLED; while an answer is owed by
-    /// another thread, that answer is dropped when it comes; after the answer went, nothing more happens.</summary>
+    /// another thread, the stream is detached and that answer dropped when it comes - another request being read meanwhile
+    /// is served whole (mutation testing's ST7 and CM3 of step 7c settled the detached stream when its answer came,
+    /// unlinking it from no list: the list lost, the other request's next octets read as a new stream's); after the
+    /// answer went, nothing more happens. Every stream the client stopped is over for the server - one whose answer is
+    /// still owed too (the client wants none) - so none holds the stop (ST1 left a stopped stream unmarked done; ST5 kept
+    /// the owed one listed, the stop waiting out its grace).</summary>
     /// <returns>A task.</returns>
     [Fact]
     [Requirement("RFC9114-4.1.1-4#2")]
     public async Task AbandonsARequestTheClientStops()
     {
         Platform.RequireLinuxX64();
+        var ct = TestContext.Current.CancellationToken;
         using var quic = H3Config();
         var later = new BlockingCollection<Exchange>();
         var answered = new ConcurrentQueue<int>();
@@ -562,15 +721,23 @@ public sealed partial class H3ServerTests
         Assert.Equal(0, client.Quic.Connection.StopStream(reading, H3Codes.RequestCancelled));
         client.Quic.Pump(() => client.Answer(reading).Stopped is not null, what: "the server's STOP_SENDING");
         Assert.Equal((ulong)H3Codes.RequestCancelled, client.Answer(reading).Stopped);
-        // Owed by another thread: stopped, then answered - the answer goes nowhere.
+        // Owed by another thread: stopped, then answered while another request is being read - the answer goes nowhere,
+        // and the other request, its head taken and its body coming after the answer, is served.
         ulong owed = client.Send(H3Client.Request("GET", "/later"));
         client.Quic.Pump(() => later.Count > 0, what: "the deferral");
         Assert.Equal(0, client.Quic.Connection.StopStream(owed, H3Codes.RequestCancelled));
         client.Quic.Run(100);
-        Exchange x = later.Take(TestContext.Current.CancellationToken);
+        ulong pending = client.NewStream();
+        client.Write(pending, client.Headers(pending, H3Client.Request("POST", "/pending")));
+        client.Quic.Flush();
+        client.Quic.Run(50);                                        // its head read, its body still to come
+        Exchange x = later.Take(ct);
         answered.Enqueue(x.Respond(200, "late"));
         client.Quic.Run(100);
         Assert.Equal(0, client.Answer(owed).Code);
+        client.Write(pending, H3Wire.Frame(H3.Data, "its body"u8), fin: true);
+        Assert.Equal(200, client.Await(pending).Code);
+        Assert.Null(client.Closed);
         // In flight: a large answer stopped as it comes.
         ulong flowing = client.Send(H3Client.Request("GET", "/big"));
         client.Quic.Pump(() => client.Answer(flowing).Heads.Count > 0, what: "the answer's head");
@@ -578,7 +745,14 @@ public sealed partial class H3ServerTests
         client.Quic.Run(200);
         Assert.Equal(200, client.Exchange(H3Client.Request("GET", "/next"), [1]).Code);
         Assert.Equal([0], answered.ToArray());
-        await Task.CompletedTask;
+        // Owed again and stopped, its answer not come yet: the stop closes the connection all the same, the answer's
+        // coming afterwards releasing the zombie the connection became for it - which the stop itself waits for.
+        ulong unwanted = client.Send(H3Client.Request("GET", "/later"));
+        client.Quic.Pump(() => later.Count > 0, what: "the second deferral");
+        Assert.Equal(0, client.Quic.Connection.StopStream(unwanted, H3Codes.RequestCancelled));
+        client.Quic.Run(100);
+        Exchange stillOwed = later.Take(ct);
+        await StopPromptly(server, client, ct, () => Assert.Equal(0, stillOwed.Respond(200, "after the close")));
     }
 
     /// <summary>Fifty requests at once on one connection, answered in any order: the engine's list of streams takes them
@@ -624,6 +798,113 @@ public sealed partial class H3ServerTests
         Assert.True(client.Connect());
         Assert.Equal(200, client.Exchange(H3Client.Request("GET", "/")).Code);
         Assert.Equal("h3", alpn);
+    }
+
+    /// <summary>A field the handler flags HTTPASM_FIELD_FLAG_NEVER_INDEXED keeps QPACK's 'N' bit in the answer (RFC 9204
+    /// 4.5.4: never to be put in a dynamic table - an intermediary passing it on keeps it a literal), which the client's
+    /// decoder reports as the same flag; a field without the flag comes without it. (Mutation testing's AN15 of step 7c
+    /// dropped the caller's flags.)</summary>
+    [Fact]
+    [Requirement("RFC9204-4.5.4-3#1")]
+    public void KeepsTheNeverIndexedFlag()
+    {
+        Platform.RequireLinuxX64();
+        using var quic = H3Config();
+        using var server = new TestServer(x => x.RespondFlagged(200, "ok"u8.ToArray(),
+            ("X-Secret", "s3cr3t", (ushort)Abi.FieldNeverIndexed), ("X-Plain", "plain", (ushort)0)), workers: 1, edit: quic.Options());
+        using var client = new H3Client(server.Port);
+        Assert.True(client.Connect());
+        H3Answer answer = client.Exchange(H3Client.Request("GET", "/"));
+        Assert.Equal(200, answer.Code);
+        HpackField secret = Assert.Single(answer.Head!, f => f.Name == "x-secret");
+        HpackField plain = Assert.Single(answer.Head!, f => f.Name == "x-plain");
+        Assert.Equal("s3cr3t", secret.Value);
+        Assert.Equal(Abi.FieldNeverIndexed, secret.Flags & Abi.FieldNeverIndexed);
+        Assert.Equal(0, plain.Flags & Abi.FieldNeverIndexed);
+    }
+
+    /// <summary>An answer posted from another thread is copied before httpasm_exchange_respond returns (httpasm.h: "The
+    /// fields and body are copied before it returns"), so the caller may reuse its memory at once. The worker is held in
+    /// another request's handler meanwhile - it takes the posted answer only once the test has overwritten every octet it
+    /// passed - and the client still gets the answer as it was given. (Mutation testing's PO5 and PO6 of step 7c left the
+    /// posted field's name and value pointing at the caller's memory.)</summary>
+    [Fact]
+    public unsafe void CopiesAPostedAnswerBeforeItReturns()
+    {
+        Platform.RequireLinuxX64();
+        using var quic = H3Config();
+        var deferred = new ConcurrentQueue<Exchange>();
+        using var entered = new ManualResetEventSlim(false);
+        using var gate = new ManualResetEventSlim(false);
+        using var server = new TestServer(x =>
+        {
+            if (x.Target == "/later")
+            {
+                Assert.Equal(0, x.Defer());
+                deferred.Enqueue(x);
+                return;
+            }
+
+            entered.Set();                                          // the worker waits here until the gate opens
+            Assert.True(gate.Wait(10_000));
+            x.Respond(200, "held");
+        }, workers: 1, edit: quic.Options());
+        using var client = new H3Client(server.Port);
+        Assert.True(client.Connect());
+        ulong later = client.Send(H3Client.Request("GET", "/later"));
+        client.Quic.Pump(() => !deferred.IsEmpty, what: "the deferral");
+        Assert.True(deferred.TryPeek(out Exchange? owed));
+        ulong held = client.Send(H3Client.Request("GET", "/hold"));
+        client.Quic.Pump(() => entered.IsSet, what: "the worker inside the held handler");
+        // Posted while the worker cannot take it, from this test's own memory - every octet of which is overwritten as soon
+        // as the call returns.
+        using (var fields = new NativeFields(("X-Posted", "posted value")))
+        {
+            byte[] text = "posted body"u8.ToArray();
+            byte* body = (byte*)NativeMemory.Alloc((nuint)text.Length);
+            try
+            {
+                text.CopyTo(new Span<byte>(body, text.Length));
+                Assert.Equal(0, Native.ExchangeRespond(owed.Pointer, 200, fields.Pointer, fields.Count, body, (nuint)text.Length));
+                new Span<byte>(body, text.Length).Fill((byte)'Q');
+                for (int i = 0; i < fields.Count; i++)
+                {
+                    new Span<byte>(fields.Pointer[i].Name, (int)fields.Pointer[i].NameLength).Fill((byte)'Q');
+                    new Span<byte>(fields.Pointer[i].Value, (int)fields.Pointer[i].ValueLength).Fill((byte)'Q');
+                }
+            }
+            finally
+            {
+                NativeMemory.Free(body);
+            }
+        }
+
+        gate.Set();
+        H3Answer answer = client.Await(later);
+        Assert.Equal(200, answer.Code);
+        Assert.Equal("posted body", answer.Text);
+        Assert.Equal("posted value", answer.Field("x-posted"));
+        Assert.Equal("held", client.Await(held).Text);
+    }
+
+    /// <summary>A body past both of the flow control windows the server gives - 256 KiB a stream and 1 MiB the connection
+    /// (the tests' transport parameters) - comes whole: every octet the engine takes is consumed at once
+    /// (httpasm_quic_stream_consumed), so the core keeps returning credit as it goes - MAX_STREAM_DATA and MAX_DATA (RFC
+    /// 9000 4.1, 4.2). (Mutation testing's E1 of step 7c consumed nothing: the upload stalled at the stream's first 256
+    /// KiB.)</summary>
+    [Fact]
+    public void TakesABodyPastTheFlowControlWindows()
+    {
+        Platform.RequireLinuxX64();
+        using var quic = H3Config();
+        using var server = new TestServer(x => x.Respond(200, $"{x.Body.Length} {x.Body[^1]}"), workers: 1, maxBody: 4 << 20,
+            edit: quic.Options());
+        using var client = new H3Client(server.Port);
+        Assert.True(client.Connect());
+        byte[] body = [.. Enumerable.Range(0, (1 << 20) + 1).Select(i => (byte)(i * 13))];
+        H3Answer answer = client.Await(client.Send(H3Client.Request("POST", "/up", ("content-length", $"{body.Length}")), body), 20000);
+        Assert.Equal(200, answer.Code);
+        Assert.Equal($"{body.Length} {body[^1]}", answer.Text);
     }
 
     /// <summary>The rule's code as httpasm_exchange_respond returns it: -(HTTPASM_ERROR_RULE + the rule).</summary>

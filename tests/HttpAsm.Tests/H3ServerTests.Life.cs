@@ -75,9 +75,17 @@ public sealed partial class H3ServerTests
         Task stop = server.StopInBackground(ct);
         client.Quic.Pump(() => client.ServerControl().Events.Any(e => e.Type == H3.Goaway), what: "the GOAWAY");
         Assert.Equal(held + 4, client.ServerControl().Events.Single(e => e.Type == H3.Goaway).Value);
-        ulong late = client.Send(H3Client.Request("GET", "/late"));
+        // A request past the GOAWAY, its body still to come (its head without the FIN): refused both ways - our side reset
+        // and its sending stopped, each with H3_REQUEST_REJECTED (RFC9114-4.1.1-3; a whole request's stop the core sends no
+        // more, which is why this one's head comes alone: mutation testing's P6 of step 7c dropped the stop) - and
+        // cancelled for the client's encoder, nothing of it decoded (RFC 9204 4.4.2: P7 dropped the cancellation).
+        ulong late = client.NewStream();
+        client.Write(late, client.Headers(late, H3Client.Request("POST", "/late")));
         H3Answer rejected = client.Await(late);
         Assert.Equal((ulong)H3Codes.RequestRejected, rejected.Reset);
+        client.Quic.Pump(() => client.Answer(late).Stopped is not null, what: "the STOP_SENDING");
+        Assert.Equal((ulong)H3Codes.RequestRejected, client.Answer(late).Stopped);
+        AwaitCancellation(client, late);
         Assert.Null(client.Closed);                                 // kept open for its exchange
         Assert.Equal(0, (await deferred.Task).Respond(200, "finished during the stop"));
         client.Quic.Pump(() => client.Answered(held) && client.Closed is not null, what: "the answer, then the close");
@@ -422,35 +430,66 @@ public sealed partial class H3ServerTests
     }
 
     /// <summary>What comes after a connection error in the same datagram is ignored: a second STREAM event (two second
-    /// control streams), a second STOP_SENDING (on both the server's critical streams).</summary>
-    /// <param name="stops">STOP_SENDINGs (else STREAM frames).</param>
+    /// control streams), a second STOP_SENDING (on both the server's critical streams) - and, above all, a request: one
+    /// whole GET after the error's frame (the core sends the streams in the order their data came, so the error's comes
+    /// first) reaches no handler; nor does one whose own trailers break the connection - a section that would block,
+    /// QPACK_DECOMPRESSION_FAILED - with its FIN in the same event: its head was taken and the reader sits at a frame's
+    /// end, yet nothing is ended or dispatched once the connection failed (mutation testing's D3 of step 7c ended and
+    /// dispatched it; the same check stops the GET of E2's mutant, which hands the event on).</summary>
+    /// <param name="what">What the datagram carries: "streams", "stops", "request" or "trailers".</param>
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public unsafe void IgnoresWhatFollowsAConnectionError(bool stops)
+    [InlineData("streams")]
+    [InlineData("stops")]
+    [InlineData("request")]
+    [InlineData("trailers")]
+    public unsafe void IgnoresWhatFollowsAConnectionError(string what)
     {
         Platform.RequireLinuxX64();
         using var quic = H3Config(c => c->Params.InitialMaxStreamsUni = 8);
-        using var server = new TestServer(x => x.Respond(200), workers: 1, edit: quic.Options());
+        int calls = 0;
+        using var server = new TestServer(x =>
+        {
+            Interlocked.Increment(ref calls);
+            x.Respond(200);
+        }, workers: 1, edit: quic.Options());
         using var client = new H3Client(server.Port, configure: c => c->Params.InitialMaxStreamsUni = 8);
         Assert.True(client.Connect());
         client.AwaitSettings();
         client.Quic.Run(30);
-        if (stops)
+        int code = H3Codes.StreamCreationError;
+        switch (what)
         {
-            foreach (ulong ours in client.ServerStreams().Keys)
-            {
-                Assert.Equal(0, client.Quic.Connection.StopStream(ours, H3Codes.NoError));
-            }
-        }
-        else
-        {
-            client.OpenUni(H3Wire.Join(H3Wire.Varint(H3.ControlStream), H3Wire.Settings()));
-            client.OpenUni(H3Wire.Join(H3Wire.Varint(H3.ControlStream), H3Wire.Settings()));
+            case "stops":
+                foreach (ulong ours in client.ServerStreams().Keys)
+                {
+                    Assert.Equal(0, client.Quic.Connection.StopStream(ours, H3Codes.NoError));
+                }
+
+                code = H3Codes.ClosedCriticalStream;
+                break;
+            case "streams":
+                client.OpenUni(H3Wire.Join(H3Wire.Varint(H3.ControlStream), H3Wire.Settings()));
+                client.OpenUni(H3Wire.Join(H3Wire.Varint(H3.ControlStream), H3Wire.Settings()));
+                break;
+            case "request":
+                client.OpenUni(H3Wire.Join(H3Wire.Varint(H3.ControlStream), H3Wire.Settings()));
+                client.Send(H3Client.Request("GET", "/after-the-error"));
+                break;
+            default:
+                // A head, a body, then trailers whose section's prefix asks for an insertion the server never had
+                // (Required Insert Count 1: encoded 2 against 128 entries' range) - it would block - and the FIN, all one
+                // STREAM event.
+                ulong stream = client.NewStream();
+                client.Write(stream, H3Wire.Join(client.Headers(stream, H3Client.Request("POST", "/with-trailers")),
+                    H3Wire.Frame(H3.Data, "body"u8),
+                    H3Wire.Frame(H3.Headers, H3Wire.Join(QpackWire.Prefix(2, false, 0), QpackWire.Indexed(false, 0)))), fin: true);
+                code = H3Codes.QpackDecompressionFailed;
+                break;
         }
 
         client.Quic.Flush();                                        // one datagram
-        Assert.Equal((ulong)(stops ? H3Codes.ClosedCriticalStream : H3Codes.StreamCreationError), client.AwaitClose().A);
+        Assert.Equal((ulong)code, client.AwaitClose().A);
+        Assert.Equal(0, Volatile.Read(ref calls));
     }
 
     /// <summary>A request in 0-RTT (a resumed connection's early data, RFC 9001 4.6) reaches the handler marked

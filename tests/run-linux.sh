@@ -174,7 +174,11 @@ run_suite() {
 # OnceAfterItsLastAnswerAtDestroy). The tagged tests are the ones whose server frees what a
 # teardown left: the answers that outlived a stop and the zombies they were for. Native and WSL
 # runners only (docker's run is incomplete already, and its image's C library is not this one's);
-# a Linux side without the checked allocator fails the run rather than skip it.
+# a Linux side without the checked allocator fails the run rather than skip it. (M4 step 7c) Freed
+# memory is also filled with MALLOC_PERTURB_'s octet (165, 0xA5), so what reads memory after its
+# free reads that, not the old contents a large freed block keeps: the QUIC core sends a lost
+# write again from the caller's memory, and an HTTP/3 decoder stream chunk freed before all its
+# octets were acknowledged would go out as 0xA5s (H3ServerTests' loss test; mutation testing's A1).
 run_heap() {
   local io="$1" test_io="" dotnet=dotnet first="${cpus%% *}"
   if [ "$io" = uring ]; then test_io=uring; fi
@@ -182,7 +186,7 @@ run_heap() {
   echo "run-linux.sh: the Heap=checked tests at $first under glibc's checked allocator, servers on $io" >&2
   on_linux "$linux_env m=''; for f in /lib/x86_64-linux-gnu/libc_malloc_debug.so.0 /usr/lib/x86_64-linux-gnu/libc_malloc_debug.so.0 /usr/lib64/libc_malloc_debug.so.0; do [ -f \$f ] && m=\$f && break; done; \
     if [ -z \"\$m\" ]; then echo 'run-linux.sh: no libc_malloc_debug.so.0 (glibc 2.34 or later) on the Linux side' >&2; exit 1; fi; \
-    cd '$(lpath "$out")' && LD_PRELOAD=\$m MALLOC_CHECK_=3 HTTPASM_CPU=$first HTTPASM_REQUIRE_LINUX=1 HTTPASM_REQUIRE_URING=1 HTTPASM_TEST_IO=$test_io DOTNET_NOLOGO=1 $dotnet HttpAsm.Tests.dll -trait Heap=checked"
+    cd '$(lpath "$out")' && LD_PRELOAD=\$m MALLOC_CHECK_=3 MALLOC_PERTURB_=165 HTTPASM_CPU=$first HTTPASM_REQUIRE_LINUX=1 HTTPASM_REQUIRE_URING=1 HTTPASM_TEST_IO=$test_io DOTNET_NOLOGO=1 $dotnet HttpAsm.Tests.dll -trait Heap=checked"
 }
 
 # run_native: the native programs. tests/native/fallback (a seccomp filter refuses io_uring;

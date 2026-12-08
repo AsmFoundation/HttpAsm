@@ -28,9 +28,15 @@ public sealed partial class Http2Tests
         Platform.RequireLinuxX64();
         var ct = TestContext.Current.CancellationToken;
         Exchange? seen = null;
+        bool? getPointers = null;
         using var server = new TestServer(x =>
         {
             seen = x;
+            if (x.Method == "GET")
+            {
+                getPointers = ExchangeTests.PointsAtBodyAndTrailers(x);   // no body, no trailers: still valid pointers
+            }
+
             x.Respond(200, x.Method + " " + x.Target + " " + Encoding.UTF8.GetString(x.Body), ("Content-Type", "text/plain"), ("X-Version", x.Version.ToString(System.Globalization.CultureInfo.InvariantCulture)));
         });
         using var client = NewClient();
@@ -42,6 +48,7 @@ public sealed partial class Http2Tests
         Assert.Equal("text/plain", get.Content.Headers.ContentType?.MediaType);
         Assert.NotNull(get.Headers.Date);
         Assert.Equal($"127.0.0.1:{server.Port}", seen?.Authority);
+        Assert.True(getPointers);
 
         using var post = await client.PostAsync(server.Address, new StringContent("hello h2"), ct);
         Assert.Equal("POST / hello h2", await post.Content.ReadAsStringAsync(ct));

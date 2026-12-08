@@ -22,7 +22,8 @@
  *   - "h3 get": a connection, one request, the status and body checked;
  *   - "h3 large": 16 MiB on one stream, every octet checked (the rate printed as a record, not judged);
  *   - "h3 streams": 64 requests at once on one connection, each its own size, each body checked;
- *   - "h3 post": 300,000 octets uploaded and echoed whole;
+ *   - "h3 post": 3,000,000 octets uploaded - past the server's 1 MiB stream window, so sent only as the server returns
+ *     credit - and echoed whole;
  *   - "h3 qpack": 40 requests on one connection repeating an 80-octet x-token and a user-agent - nghttp3's encoder
  *     inserts them into the 4,096 octets our SETTINGS allow and references them - each answered with the token as
  *     our decoder read it;
@@ -220,6 +221,7 @@ static httpasm_server *start_server(uint32_t workers, uint16_t *port)
     o.address4 = htonl(INADDR_LOOPBACK);
     o.address6[15] = 1;                             /* ::1 */
     o.flags = HTTPASM_SERVER_IPV4 | HTTPASM_SERVER_IPV6;
+    o.max_body = 8u << 20;                          /* "h3 post"'s 3,000,000 octets (the default would be 1 MiB) */
     o.quic = &quic_config;
     int error = 0;
     httpasm_server *s = httpasm_server_create(&o, &error);
@@ -811,9 +813,12 @@ static void case_streams(SSL_CTX *ctx, uint16_t port)
         free(q[i].body);
 }
 
+/* case_post: an upload past the server's stream window (1 MiB, start_server's parameters) - nghttp3 can send it only
+ * as the server returns credit, which the engine does by consuming every octet it takes (mutation testing's E1 of M4
+ * step 7c consumed nothing: the upload stalled at the window) - echoed whole, every octet checked. */
 static void case_post(SSL_CTX *ctx, uint16_t port)
 {
-    enum { SIZE = 300000 };
+    enum { SIZE = 3000000 };
     static uint8_t upload[SIZE];
     for (size_t i = 0; i < SIZE; i++)
         upload[i] = pattern(i);

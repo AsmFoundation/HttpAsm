@@ -7854,6 +7854,136 @@ and the approved architecture review of that day, section 1):
         harness now begins such a stop on a thread of its own (`StopInBackground`), and a stop or start after the
         disposal refuses (ObjectDisposedException); with that guard taken out, its regression test kills the process
         exactly as CI saw.
+      - **7c, the HTTP/3 engine** (in progress 2026-12-08). `h3.asm` (about 2,700 lines) beside `h2.asm` and `hq.asm`,
+        opened when ALPN chooses "h3" (`qd_open_application`; `qconn.app_kind` says which application a connection runs,
+        for every hook after). Requests reach the same handler, exchange and ring delivery as HTTP/1.1's and HTTP/2's
+        (`httpasm_request.version` 30, exchange kind `EK_H3`), through HTTP/2's request rules (7b), their answers checked
+        by the same field rules (`ha_check_fields`).
+        - *The connection:* our control stream first, with SETTINGS - QPACK's table of 4,096 octets (nghttp3's default:
+          7a's finding makes any other non-zero capacity wrong for default nghttp3 clients) and no blocked stream, the
+          server's max_head as the field section's limit (as HTTP/2's MAX_HEADER_LIST_SIZE), one reserved setting of
+          random identifier and value (RFC9114-7.2.4.1-3#1) - then our QPACK decoder stream. Our encoder uses the static
+          table alone, so no encoder stream (RFC9204-4.2-5). A peer that allows fewer than our two unidirectional
+          streams gets H3_GENERAL_PROTOCOL_ERROR (RFC9114-6.2-5#1 asks for three).
+        - *The peer's streams:* read from their first octet by 7b's reader. The control stream's SETTINGS (the field
+          section limit our answers keep - an answer past it is refused to the handler with HEAD_TOO_LARGE's rule code,
+          RFC9114-4.2.2-2 - and our encoder's settings), GOAWAY never rising, MAX_PUSH_ID never falling, CANCEL_PUSH an
+          error until push (step 8); the QPACK encoder stream fed to our decoder (an instruction not whole waits in a
+          tail, which the decoder keeps small), its decoder stream to our encoder (one not whole in a 16-octet hold:
+          an unfinished instruction is at most 10 octets). A second control or QPACK stream is H3_STREAM_CREATION_ERROR,
+          a critical stream's FIN or reset H3_CLOSED_CRITICAL_STREAM, as is a STOP_SENDING on ours; a stream of an
+          unknown or reserved type is stopped with H3_STREAM_CREATION_ERROR and forgotten.
+        - *A request* is read whole before the handler runs, as HTTP/2's: its HEADERS' section gathered at its frame's
+          length (past twice max_head: 431 unread - QPACK's state lives in the encoder stream, so unlike HPACK nothing
+          falls out of step, and the stream is cancelled for the peer's encoder), decoded into the worker's scratch
+          (shared with HTTP/2) and kept in the stream (`internal/keep.inc`: h2.asm's code moved into macros, HTTP/2's
+          object identical, cookies joined for both); DATA within max_body and the declared content-length; trailers;
+          then at the FIN the handler. Frames out of order are H3_FRAME_UNEXPECTED (4.1-7). Every octet is consumed at
+          once: memory stays within max_head and max_body a stream.
+        - *Refusals:* the server's own early answers (413, 417, 431) are whole answers, then the request's reading
+          stopped with H3_NO_ERROR (4.1-15); a malformed head gets 400 and its reading stopped with H3_MESSAGE_ERROR
+          (4.1.2-5#1: a response, then closing - a reset would discard the 400); a malformed body or trailers, and a
+          value QPACK cannot decode (RFC9204-7.4-3), reset the stream and stop its reading; a stream ending before its
+          head is reset H3_REQUEST_INCOMPLETE (4.1-14#2). A client's reset of a request being read gets ours with
+          H3_REQUEST_REJECTED (4.1.1-5#2); its STOP_SENDING abandons the request's reading (H3_REQUEST_CANCELLED).
+          httpasm_exchange_refuse resets our side H3_REQUEST_REJECTED, posted as HTTP/2's REFUSED_STREAM is.
+        - *The answer* is one block written once with the FIN: HEADERS (:status, date, content-length, the caller's
+          fields lower-cased, their flags kept) QPACK-encoded, then DATA; the core reads it until the FIN is
+          acknowledged. 100 (Continue) for Expect: 100-continue before the body begins: a constant frame.
+        - *Our decoder stream's writes* are kept until acknowledged (h3chunk); one the stream refuses (every segment in
+          use) waits in a pending chunk, grown as more comes, and goes when an acknowledgment frees a segment.
+        - *0-RTT under the same settings* (RFC9114-7.2.4.2-7; 8#2: an accepted 0-RTT's SETTINGS reduce no limit). The
+          core's QUIC configuration takes an application context (`config.context`, `context_length`: 256 octets at
+          most, a server's alone, its octets taken out of the parameters' room), which its accept appends to the
+          parameters and versions it already hashes into every ticket; a ticket's 0-RTT is accepted only under the same
+          hash. At create a server that offers "h3" writes HTTP/3's three settings (`ha_h3_context`: the same records
+          its SETTINGS open with, the random reserved one left out) as every worker's context, so a server whose
+          max_head changed across a restart under the same ticket keys refuses the early data its clients' remembered
+          settings shaped (the client falls back to 1-RTT). A context of the caller's is refused there: the server sets
+          it.
+        - *Create's checks* (RFC9114-6.2-5#1, #2): a server that offers "h3" must let the client open its three
+          unidirectional streams with 1,024 octets of credit each - both parameters sent, each at least that - or
+          create refuses it (-EINVAL), rather than every connection idling out; the ALPN list is walked with its bounds
+          checked ("h3" after another two-octet name counts, a draft's "h3-29" does not).
+        - *Found by 7c's tests: a saved session's lifetime.* `httpasm_quic_session_save` reads the ticket where the
+          datagram that carried it lies: saved after that datagram's memory went, the session's ticket was garbage, and
+          the server refused its 0-RTT (`ha_tls_ticket_open` -1). Four core tests had saved sessions that way, reading
+          freed memory; the harness now saves each session at its SESSION event, and both headers say when a session
+          must be saved.
+        - *Tests:* `H3ServerTests` (52 methods, 108 cases on each backend): every frame and stream rule above against
+          the tests' own HTTP/3 client (`H3Client`: QPACK's encoder and decoder of 7a's tests, the dynamic table used), the
+          answers' fields and limits, each refusal's codes on both sides of the stream, deferral, rings, the stop's GOAWAY
+          and its acknowledgment, 0-RTT marked and refused under changed settings; the core's context tests
+          (`BindsEarlyDataToTheApplicationsContext`, the configuration's refusals, the parameters' room).
+        - *Interop:* `tests/interop/h3ossl.c` - our server in the program's process and nghttp3 1.19.0 over OpenSSL
+          3.5.9's QUIC client, joined by the program's own non-blocking glue (OpenSSL's demo binding blocks on a stream
+          with nothing to read, and never resumes one it blocked): a request, 16 MiB on one stream, 64 streams at once,
+          3,000,000 octets uploaded (past the server's 1 MiB stream window) and echoed, nghttp3's encoder inserting into
+          our table and referencing it (our
+          decoder stream's Section Acknowledgments parsed), an answer's fields through nghttp3's decoder, 404 and 204,
+          answers from another thread, the stop's GOAWAY and close.
+        - *Fuzzing:* the QUIC server fuzzer speaks HTTP/3 when an input asks (its client's control stream, GETs of the
+          static table, unidirectional streams the input writes; ten seeds).
+        - *Faults:* the fault program's QUIC steps come before HTTP/2's, so HTTP/3's engine makes the worker's decoding
+          scratch; a GET and a deferred POST with trailers fail every allocation of the engine in turn.
+        - *Found beside 7c: the hq interop's hang.* CI run 48024418258 spent its job's last 75 minutes in `hqossl`:
+          OpenSSL's blocking QUIC client runs a connection only inside its calls, so each of 32 connections read the
+          server's acknowledgments seconds late, took that for its round-trip time, and closed after three PTOs of it.
+          `finish()` now shuts down rapidly (every answer a case waits for has come), and `run.sh` kills a QUIC program
+          that runs past `QUIC_PEER_SECONDS` (600), naming its last case.
+        - *Mutation testing* (`mutants7c.py`: `h3.asm` whole, the driver's HTTP/3 hooks and create checks, the exchange's
+          and the completions' EK_H3 paths, the core's application context; judged by `H3ServerTests`, the checked
+          allocator's tests, the h3ossl interop, the fault program for the no-memory paths and the core's context
+          tests): 263 mutants, 205 caught by the first run. Of the 58 survivors, 33 asked for tests - written, and each
+          caught when run again (two more first thought to, E2 and DI7, proved equivalent on the re-run). What they found
+          missing, by kind:
+          - *streams left counted* - a refusal's, a reset's, a stopped one's, our side never marked done or the stream
+            never settled (SF1, RR1, RR4, ST1, ST5, CM7): no test stopped the server after one, and a stop then waits
+            out its grace; each such test now ends with a stop whose close must come within half the grace;
+          - *QPACK's Stream Cancellations* when a request is refused past the GOAWAY, answered early or reset by the
+            client (P7, SR2, RR2; RFC 9204 4.4.2), now read off the server's decoder stream; and the GOAWAY refusal's
+            STOP_SENDING, which the core never sends for a request already whole (P6: the test's request now comes
+            without its FIN);
+          - *nothing dispatched after a connection error* - a request whose own trailers break the connection with its
+            FIN in the same event (D3), and a whole request after the error in the same datagram;
+          - *flow control*: no upload passed the server's windows (E1): a 1 MiB + 1 body now does, and h3ossl's echo;
+          - *100 (Continue)*: once, and not after the body began, nor without the expectation (CO2, RF3, CO3) - the
+            "body began" case had come with its FIN, which never reaches the judgement;
+          - *the section's cap of twice max_head* (RF10, RF11): a hand-built section of exactly 4,096 octets (a '\'
+            Huffman-coded is 19 bits) is decoded, 4,097 refused unread;
+          - *the answer*: the server's own answers' content-type (ER1), a field name of every token character - both
+            ends of A-Z lowered, '^' '_' '`' kept (AN13), NEVER_INDEXED kept as QPACK's 'N' bit (AN15), the client's
+            field section limit at its edge, 154 taken and 153 refused by RFC 9114 4.2.2's count (AN16, AN23), a posted
+            600 refused (PO1), a posted answer copied before it returns - the worker held while the test overwrites
+            what it posted (PO5, PO6), an answer posted before its handler returns (DS4);
+          - *detached streams*: a stopped stream's late answer while another request is being read (ST7, CM3: the
+            mutants unlinked it twice, losing the list);
+          - *an unknown stream type* with its octets and FIN in one event (UD3: read on after its free, freed twice);
+          - *QPACK's decoder side*: an Insert Count Increment for insertions no request references (EI4); and
+            decoder-stream errors cut across events, though their mutant (DI7) proved equivalent;
+          - *a decoder stream chunk under loss* (A1): a chunk of 2,000 octets in two datagrams, the second dropped by the
+            client (`QuicUdpClient.DropIncoming`) and the first acknowledged, sent again whole - run under
+            `MALLOC_PERTURB_`, which `run_heap` now sets, so a chunk freed early would go out as 0xA5s;
+          - *the body's and trailers' pointers* are never NULL on any version (DS1, DS2): httpasm.h now promises it and
+            each version's GET test holds it.
+          Seventeen survivors are equivalent and say why beside their code (O11, F3, L7, E2, E4, T1, D2, D6, AN17, AN20,
+          CM4, UD8, UT7, DI3, DI7, EN3, GW4 - E2 because the request path's own checks stop a request after a failure,
+          DI7 because the QPACK encoder keeps a refusal and refuses the next feed unread); six are rare - loss-only or no-memory-only orders no test can produce, said beside
+          their code (O10, L5, SD13, SD14, GW3, QD18); two are memory errors no judge of the suite observes, said beside
+          their code and open below (EN2, a leak; DS9, a write after free). The stores of H3Q_DISPATCHED, H3Q_ANSWERED
+          and H3Q_REFUSED, which no rule reads, were left out (driver.inc says so).
+        - *Open, from the mutation testing:* a leak judge - the fault program interposes the allocator by call site;
+          counting what the library still holds after `httpasm_server_destroy` would see EN2's class and the frees
+          mutation testing leaves out; and a memcheck judge - valgrind's memcheck sees reads and writes of freed memory in
+          hand-written assembly (the ct program already runs under it): native HTTP/3 scenarios under it would see DS9,
+          and the loss-only frees (O10, L5) in a scenario that loses packets.
+        - *Found beside 7c, not 7c's:* HTTP/2 drops a caller's NEVER_INDEXED - `ha_h2_respond`'s field records write a
+          dword of 0 over the id and the flags together - fixed in a commit of its own.
+        - *Found beside 7c:* `httpasm_exchange_refuse` would have posted an HTTP/3 refusal through HTTP/2's path - which
+          reads the worker at a TCP connection's offset - crashing at its first test; the refusal now names its kind
+          and the worker by the connection's kind. `TriesAnotherPortWhenTheUdpSideIsTaken` (12645a97): a squatter's
+          bind after a stop on io_uring - the stopped worker's UDP socket outlives its close until the kernel's
+          asynchronous ring teardown cancels its receive.
    8. **Server push,** HTTP/2 and HTTP/3.
    9. **The client:** QUIC and HTTP/3 in the C ABI client - concurrent requests, resumption,
       0-RTT.

@@ -1714,6 +1714,10 @@ qd_open_application:
     cmp     word [rsi], H3_ALPN
     jne     .unknown                        ; two octets, not "h3"
     call    ha_h3_open                      ; (rbx, r13): 0 (open, or closing: the peer allows too few streams), or -ENOMEM
+    ; (Ignored, -ENOMEM would leave the connection open with no application: the next event tries to open it again,
+    ; the events before it dropped unanswered. Under the fault program's single failed allocation the retry succeeds
+    ; or the client's step times out - outcomes it accepts, as it judges that each failure is survived, not what it
+    ; answers: mutation testing's QD18 of step 7c, rare. The close says at once what happened.)
     test    eax, eax
     jnz     .no_memory
     mov     dword [r13 + qconn.app_kind], QA_H3

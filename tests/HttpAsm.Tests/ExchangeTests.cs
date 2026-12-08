@@ -15,6 +15,53 @@ public sealed unsafe class ExchangeTests
     private const int Einval = -22;
 
     /// <summary>
+    /// Whether an exchange's body and trailers pointers are both set (httpasm.h: never NULL, on every
+    /// version - with no body, or no trailers, each still points at valid memory, so a caller may hand it
+    /// to memcpy as it is). Each version's GET test records it inside its handler: HTTP/1.1's here,
+    /// HTTP/2's (Http2Tests), hq-interop's (QuicServerTests) and HTTP/3's (H3ServerTests - mutation
+    /// testing's DS1 and DS2 of M4 step 7c gave its empty body and absent trailers NULL).
+    /// </summary>
+    /// <param name="x">The exchange, inside its handler.</param>
+    /// <returns>Whether both pointers are set.</returns>
+    internal static bool PointsAtBodyAndTrailers(Exchange x)
+    {
+        nuint length;
+        uint count;
+        return Native.ExchangeBody(x.Pointer, &length) != null && Native.ExchangeTrailers(x.Pointer, &count) != null;
+    }
+
+    /// <summary>
+    /// A GET with no body and no trailers still gets valid pointers for both (HTTP/1.1's: the input
+    /// after the head, the field records' end), each with its length or count 0.
+    /// </summary>
+    [Fact]
+    public void PointsAtTheBodyAndTrailersOfABodilessRequest()
+    {
+        Platform.RequireLinuxX64();
+        bool pointers = false;
+        nuint length = 1;
+        uint count = 1;
+        using var server = new TestServer(x =>
+        {
+            pointers = PointsAtBodyAndTrailers(x);
+            nuint bodyLength;
+            uint trailerCount;
+            Native.ExchangeBody(x.Pointer, &bodyLength);
+            Native.ExchangeTrailers(x.Pointer, &trailerCount);
+            (length, count) = (bodyLength, trailerCount);
+            x.Respond(200);
+        });
+        using var c = new RawConnection(server.Port);
+
+        c.Send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+
+        Assert.Equal(200, c.ReadResponse().Status);
+        Assert.True(pointers);
+        Assert.Equal(0u, length);
+        Assert.Equal(0u, count);
+    }
+
+    /// <summary>
     /// httpasm_exchange_body and httpasm_exchange_trailers take NULL for the length or count:
     /// the pointer is still returned, the same as with the out-argument.
     /// </summary>

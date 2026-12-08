@@ -93,6 +93,22 @@ internal sealed unsafe class Exchange
         }
     }
 
+    /// <summary>Answers with fields that carry HTTPASM_FIELD_FLAG_* - NEVER_INDEXED, say, which the writers must keep in
+    /// the wire's representation (HPACK's and QPACK's never-indexed literals). A name of its own: as an overload of
+    /// <see cref="Respond(int, byte[], (string, string)[])"/> a call with no fields would be ambiguous.</summary>
+    /// <param name="status">The status.</param>
+    /// <param name="body">The body.</param>
+    /// <param name="fields">The fields, each with its flags.</param>
+    /// <returns>0, or the library's negative error.</returns>
+    public int RespondFlagged(int status, byte[] body, params (string Name, string Value, ushort Flags)[] fields)
+    {
+        using var native = new NativeFields(fields);
+        fixed (byte* b = body)
+        {
+            return Native.ExchangeRespond(pointer, (ushort)status, native.Pointer, native.Count, b, (nuint)body.Length);
+        }
+    }
+
     /// <summary>Defers the answer: the handler returns, and <see cref="Respond(int, string, (string, string)[])"/> comes later.</summary>
     /// <returns>0, or -EINVAL outside the handler.</returns>
     public int Defer() => Native.ExchangeDefer(pointer);

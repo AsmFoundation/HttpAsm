@@ -93,7 +93,10 @@ public sealed partial class H3ServerTests
 
     /// <summary>Unidirectional streams of unknown or reserved types (RFC 9114 6.2, 6.2.3) are no error (6.2-7#3): each is
     /// stopped with H3_STREAM_CREATION_ERROR (6.2-7#1, #2) and forgotten; one that ends or is reset before its type came
-    /// is tolerated (6.2-10); requests are served all along.</summary>
+    /// is tolerated (6.2-10); requests are served all along. One whose type, the octets after it and its FIN come in a
+    /// single STREAM event is forgotten at its type, the rest of the event with it - nothing is read on (its reader went
+    /// with it: reading on and taking its FIN would free it twice, mutation testing's UD3 of step 7c, which glibc's
+    /// double-free check turns into an abort); its stop the core sends no more, every octet having come.</summary>
     [Fact]
     [Requirement("RFC9114-6.2-7#1")]
     [Requirement("RFC9114-6.2-7#2")]
@@ -112,6 +115,8 @@ public sealed partial class H3ServerTests
         ulong unknown = client.OpenUni(H3Wire.Varint(0x1234, 4));
         ulong endsEarly = client.OpenUni([0x40], fin: true);          // the first octet of a two-octet type, then its FIN
         ulong resetEarly = client.OpenUni([]);
+        ulong whole = client.OpenUni(H3Wire.Join(H3Wire.Varint(H3.Grease(5)), "its type, these octets and its FIN at once"u8.ToArray()),
+            fin: true);
         client.Quic.Flush();
         Assert.Equal(0, client.Quic.Connection.ResetStream(resetEarly, 0x21));
         client.Quic.Pump(() => new[] { reserved, unknown }.All(s => client.Quic.Connection.Events.Any(e =>
@@ -125,6 +130,33 @@ public sealed partial class H3ServerTests
         Assert.Equal(200, client.Exchange(H3Client.Request("GET", "/")).Code);
         Assert.Null(client.Closed);
         _ = endsEarly;
+        _ = whole;
+    }
+
+    /// <summary>The server's decoder stream tells the client's encoder of its insertions at once (RFC 9204 2.2.2.3's
+    /// timeliest feedback: an Insert Count Increment after each event of the encoder stream, RFC 9204 4.4.3) - not only
+    /// when a section referencing them is acknowledged: two insertions no request references raise the increments to 2
+    /// with no request sent. (Mutation testing's EI4 of step 7c held the increment back until the next section's
+    /// decode: every other test referenced its entries, and a Section Acknowledgment tells the encoder as much.)</summary>
+    [Fact]
+    [Requirement("RFC9204-4.2-6")]
+    public void AcknowledgesInsertionsAtOnce()
+    {
+        Platform.RequireLinuxX64();
+        using var quic = H3Config();
+        using var server = new TestServer(x => x.Respond(200), workers: 1, edit: quic.Options());
+        using var client = new H3Client(server.Port);
+        Assert.True(client.Connect());
+        client.AwaitSettings();
+        client.OpenUni(H3Wire.Join(H3Wire.Varint(H3.EncoderStream), QpackWire.SetCapacity(4096),
+            QpackWire.InsertLiteralName("x-first", "one"), QpackWire.InsertLiteralName("x-second", "two")));
+        client.Quic.Flush();
+        client.Quic.Pump(() => ServerDecoderStream(client).Increments >= 2, what: "the insertions' Insert Count Increment");
+        (List<ulong> acknowledged, List<ulong> cancelled, ulong increments) = ServerDecoderStream(client);
+        Assert.Equal(2UL, increments);
+        Assert.Empty(acknowledged);
+        Assert.Empty(cancelled);
+        Assert.Null(client.Closed);
     }
 
     /// <summary>The control stream's frames (RFC 9114 7.2): its first must be SETTINGS (H3_MISSING_SETTINGS, 6.2.1-2#2),
@@ -274,12 +306,16 @@ public sealed partial class H3ServerTests
 
     /// <summary>The client's decoder stream, to the server's encoder (RFC 9204 4.4): the server's sections reference no
     /// dynamic entry, so a Stream Cancellation - even one cut among STREAM events - changes nothing, while a Section
-    /// Acknowledgment (RFC9204-4.4.1-4) or an Insert Count Increment (4.4.3-3) is QPACK_DECODER_STREAM_ERROR.</summary>
+    /// Acknowledgment (RFC9204-4.4.1-4) or an Insert Count Increment (4.4.3-3) is QPACK_DECODER_STREAM_ERROR - also one
+    /// cut after its first octet (its prefix full, so more must come), which the encoder refuses only once it is whole:
+    /// from the hold, the octets that completed it in the next event.</summary>
     /// <param name="instruction">What the decoder stream carries after the cancellations.</param>
     [Theory]
     [InlineData("none")]
     [InlineData("acknowledgment")]
     [InlineData("increment")]
+    [InlineData("acknowledgment-cut")]
+    [InlineData("increment-cut")]
     [Requirement("RFC9204-4.4.1-4")]
     [Requirement("RFC9204-4.4.3-3")]
     [Requirement("RFC9204-2.2.2.2-1")]
@@ -313,6 +349,20 @@ public sealed partial class H3ServerTests
         if (instruction == "none")
         {
             Assert.Equal(200, client.Exchange(H3Client.Request("GET", "/")).Code);
+            return;
+        }
+
+        if (instruction.EndsWith("-cut", StringComparison.Ordinal))
+        {
+            // The first octet alone - a Section Acknowledgment's 7-bit prefix full (127 and more), an Insert Count
+            // Increment's 6-bit one (63 and more) - held, the connection alive; then its last octet in an event of its own.
+            bool acknowledgment = instruction == "acknowledgment-cut";
+            client.Write(decoder, [acknowledgment ? (byte)0xFF : (byte)0x3F]);
+            client.Quic.Flush();
+            client.Quic.Run(30);
+            Assert.Null(client.Closed);
+            client.Write(decoder, [acknowledgment ? (byte)0x00 : (byte)0x05]);
+            Assert.Equal((ulong)H3Codes.QpackDecoderStreamError, client.AwaitClose().A);
             return;
         }
 
@@ -484,27 +534,137 @@ public sealed partial class H3ServerTests
         // twice as it grew and waited (the warm-up's section referenced nothing: the server allows no blocked stream, so
         // its own insertions could not be referenced yet - only an Insert Count Increment answered them).
         List<ulong> acknowledged = [];
-        int cancelled = 0;
+        List<ulong> cancelled = [];
         client.Quic.Pump(() =>
         {
             client.FeedServerDecoderStream();
-            (acknowledged, cancelled) = DecoderInstructions(client.ServerStreams().Values.First(o => o.Length > 0 && o[0] == H3.DecoderStream)[1..]);
+            (acknowledged, cancelled, _) = ServerDecoderStream(client);
             return acknowledged.Count >= streams.Length;
         }, what: "every section's acknowledgment");
-        Assert.Equal(0, cancelled);
+        Assert.Empty(cancelled);
         Assert.Equal(streams.Order(), acknowledged.Order());
     }
 
+    /// <summary>A decoder stream write is kept until every octet of it is acknowledged - the core sends a lost write again
+    /// from the engine's memory (RFC 9000 13.3). Seven hundred deferred requests referencing the client's table pile their
+    /// acknowledgments behind the server's two segments into one chunk of some 2,000 octets, which goes out in two
+    /// datagrams once the client acknowledges the first writes; the client drops the second datagram - and whatever comes
+    /// in the 150 ms after - and acknowledges the first, so the server holds a chunk whose first octets are acknowledged
+    /// and whose last are lost. Its retransmission must carry the same octets: every section acknowledged, each once.
+    /// Run again under glibc's checked allocator with MALLOC_PERTURB_ (run_heap), where a chunk freed at the partial
+    /// acknowledgment - mutation testing's A1 of step 7c - would go out as the perturb octet's 0xA5s.</summary>
+    /// <remarks>Run again under glibc's checked allocator (run_heap: the "Heap" trait).</remarks>
+    [Fact]
+    [Trait("Heap", "checked")]
+    [Requirement("RFC9204-2.2.2.1-1")]
+    public unsafe void KeepsItsDecoderStreamUntilEveryOctetIsAcknowledged()
+    {
+        Platform.RequireLinuxX64();
+        const int count = 700;
+        using var quic = H3Config(c =>
+        {
+            c->Segments = 2;
+            c->Params.InitialMaxStreamsBidi = count + 100;
+        });
+        var owed = new ConcurrentQueue<Exchange>();
+        using var server = new TestServer(x =>
+        {
+            if (x.Field("x-n") == "warm")
+            {
+                x.Respond(200, "warm");
+                return;
+            }
+
+            Assert.Equal(0, x.Defer());                             // no answer data beside the decoder stream's
+            owed.Enqueue(x);
+        }, workers: 1, edit: quic.Options());
+        using var client = new H3Client(server.Port, dynamicTable: 4096, sections: count + 100, configure: c =>
+        {
+            c->Segments = 4096;
+            c->Streams = count + 200;
+        });
+        Assert.True(client.Connect());
+        client.AwaitSettings();
+        client.Encoder.Settings(4096, 0);
+        Assert.Equal(200, client.Exchange(H3Client.Request("GET", "/", ("x-n", "warm"), ("x-shared", "one"))).Code);
+        client.Quic.Pump(() => { client.FeedServerDecoderStream(); return client.Encoder.Table().Known > 0; }, what: "the insertions' acknowledgment");
+        ulong decoder = client.ServerStreams().First(s => s.Value.Length > 0 && s.Value[0] == H3.DecoderStream).Key;
+        ulong[] streams = [.. Enumerable.Range(0, count).Select(i => client.Send(H3Client.Request("GET", "/", ("x-n", $"{i}"), ("x-shared", "one"))))];
+        for (int i = 0; i < 60; i++)
+        {
+            client.Quic.Flush();                                    // sent as the pacer lets it, nothing read
+            Thread.Sleep(2);
+        }
+
+        // The loss: the datagram after the one that brought the big chunk's first part (400 octets of the decoder stream
+        // or more at once - the small writes before bring a few each), and all that comes in the 150 ms after it.
+        int before = client.Quic.Connection.Delivered(decoder).Data.Length;
+        long dropUntil = 0;
+        client.Quic.DropIncoming = _ =>
+        {
+            if (dropUntil != 0)
+            {
+                return System.Diagnostics.Stopwatch.GetTimestamp() < dropUntil;
+            }
+
+            if (client.Quic.Connection.Delivered(decoder).Data.Length - before < 400)
+            {
+                return false;
+            }
+
+            dropUntil = System.Diagnostics.Stopwatch.GetTimestamp() + System.Diagnostics.Stopwatch.Frequency * 150 / 1000;
+            return true;
+        };
+        List<ulong> acknowledged = [];
+        List<ulong> cancelled = [];
+        client.Quic.Pump(() =>
+        {
+            client.FeedServerDecoderStream();
+            (acknowledged, cancelled, _) = ServerDecoderStream(client);
+            return acknowledged.Count >= count;
+        }, 20000, "every section's acknowledgment, through the loss");
+        Assert.True(client.Quic.Dropped > 0, "nothing was dropped: the chunk never came in more than one datagram");
+        Assert.Empty(cancelled);
+        Assert.Equal(streams.Order(), acknowledged.Order());
+        client.Quic.DropIncoming = null;
+        foreach (Exchange x in owed)
+        {
+            Assert.Equal(0, x.Respond(200, "late"));
+        }
+
+        client.Quic.Pump(() => streams.All(client.Answered), 20000, "the answers");
+    }
+
+    /// <summary>The server's QPACK decoder stream as it came so far, read back (<see cref="DecoderInstructions"/>):
+    /// nothing until the stream came.</summary>
+    /// <param name="client">The client.</param>
+    /// <returns>The acknowledged streams, the cancelled streams, and the insert count increments' total.</returns>
+    private static (List<ulong> Acknowledged, List<ulong> Cancelled, ulong Increments) ServerDecoderStream(H3Client client)
+    {
+        byte[]? octets = client.ServerStreams().Values.FirstOrDefault(o => o.Length > 0 && o[0] == H3.DecoderStream);
+        return octets is null ? ([], [], 0) : DecoderInstructions(octets.AsSpan(1));
+    }
+
+    /// <summary>Pumps until the server's decoder stream cancelled a stream for the client's encoder (RFC 9204 4.4.2: a
+    /// stream reset before its sections were all processed, or one whose reading the server abandoned): mutation
+    /// testing's P7, SR2 and RR2 of step 7c each dropped one such cancellation.</summary>
+    /// <param name="client">The client.</param>
+    /// <param name="stream">The stream.</param>
+    /// <exception cref="TimeoutException">No cancellation of it came within the pump's 5 s.</exception>
+    private static void AwaitCancellation(H3Client client, ulong stream) =>
+        client.Quic.Pump(() => ServerDecoderStream(client).Cancelled.Contains(stream), what: $"stream {stream}'s Stream Cancellation");
+
     /// <summary>A QPACK decoder stream's instructions (RFC 9204 4.4) read back: the stream IDs of its Section
-    /// Acknowledgments (1, a 7-bit prefix), in order, and how many Stream Cancellations (01, a 6-bit prefix) it holds; Insert
-    /// Count Increments (00, a 6-bit prefix) are passed over. An instruction cut at the octets' end is left unread (more of
-    /// the stream may come).</summary>
+    /// Acknowledgments (1, a 7-bit prefix), in order; those of its Stream Cancellations (01, a 6-bit prefix), in order; and
+    /// the total its Insert Count Increments (00, a 6-bit prefix) add. An instruction cut at the octets' end is left unread
+    /// (more of the stream may come).</summary>
     /// <param name="octets">The stream's octets after its type.</param>
-    /// <returns>The acknowledged streams and the cancellations' count.</returns>
-    private static (List<ulong> Acknowledged, int Cancelled) DecoderInstructions(ReadOnlySpan<byte> octets)
+    /// <returns>The acknowledged streams, the cancelled streams, and the increments' total.</returns>
+    private static (List<ulong> Acknowledged, List<ulong> Cancelled, ulong Increments) DecoderInstructions(ReadOnlySpan<byte> octets)
     {
         List<ulong> acknowledged = [];
-        int cancelled = 0;
+        List<ulong> cancelled = [];
+        ulong increments = 0;
         int at = 0;
         while (at < octets.Length)
         {
@@ -521,7 +681,7 @@ public sealed partial class H3ServerTests
                 {
                     if (next >= octets.Length)
                     {
-                        return (acknowledged, cancelled);      // cut: the rest has not come yet
+                        return (acknowledged, cancelled, increments);  // cut: the rest has not come yet
                     }
 
                     byte b = octets[next++];
@@ -540,12 +700,16 @@ public sealed partial class H3ServerTests
             }
             else if ((first & 0x40) != 0)
             {
-                cancelled++;
+                cancelled.Add(value);
+            }
+            else
+            {
+                increments += value;
             }
 
             at = next;
         }
 
-        return (acknowledged, cancelled);
+        return (acknowledged, cancelled, increments);
     }
 }

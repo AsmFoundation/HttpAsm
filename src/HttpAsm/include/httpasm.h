@@ -7924,10 +7924,15 @@ void httpasm_server_destroy(httpasm_server *server);
 /* The request: valid until the exchange is answered. */
 const httpasm_request *httpasm_exchange_request(const httpasm_exchange *exchange);
 
-/* The request's body, decoded (no chunked framing), *length octets; valid until answered. */
+/* The request's body, decoded (no chunked framing), *length octets; valid until answered. Never
+ * NULL, on every version: with no body (*length 0) it still points at valid memory, so the caller
+ * may hand it to memcpy and the like as it is (C makes a NULL there undefined, even for 0 octets).
+ * length may be NULL when the caller needs only the pointer. */
 const uint8_t *httpasm_exchange_body(const httpasm_exchange *exchange, size_t *length);
 
-/* The trailer fields of a chunked request (*count, 0 when none), kept apart from the header. */
+/* The trailer fields (HTTP/1.1's chunked trailers, HTTP/2's and HTTP/3's trailing HEADERS), *count
+ * of them (0 when none), kept apart from the header. Never NULL, on every version: with none it
+ * still points at valid memory, as the body's pointer does. count may be NULL. */
 const httpasm_field *httpasm_exchange_trailers(const httpasm_exchange *exchange, uint32_t *count);
 
 /* In the handler: answer later, from any thread. The connection waits; later requests on it

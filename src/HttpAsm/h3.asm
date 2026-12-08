@@ -213,7 +213,9 @@ ha_h3_open:
     mov     [r12 + h3conn.opening_length], eax
 
     ; The control stream, then the QPACK decoder stream. A fresh stream takes its first write: only a stream_open can
-    ; fail here.
+    ; fail here. (The first refusal is judged for its own sake: the decoder stream's open below fails whenever this one
+    ; did - the same limit, no input between - and takes the same .refused, so skipping this check would only write to
+    ; no stream first, which the core refuses: mutation testing's O11 of step 7c, equivalent.)
     mov     rdi, [r13 + qconn.quic]
     mov     esi, 1
     call    httpasm_quic_stream_open
@@ -238,6 +240,11 @@ ha_h3_open:
     mov     ecx, 1
     xor     r8d, r8d
     call    httpasm_quic_stream_write
+    ; The type's octet counts: every chunk's end (h3_flush) is an offset on the stream, and h3_acked frees a chunk once
+    ; the peer has every octet below its end. (Counted one short - mutation testing's O10 of step 7c, rare - each chunk
+    ; would be freed when the peer had all but its last octet: different only when a packet ends exactly one octet
+    ; before a chunk's end and that octet is then lost, so the core sends it again from freed memory - a boundary the
+    ; core places, which no test can.)
     mov     qword [r12 + h3conn.decoder_sent], 1
     xor     eax, eax
     jmp     .out
@@ -329,6 +336,9 @@ h3_fail:
     mov     edx, 1                          ; an application's error
     xor     ecx, ecx                        ; no reason phrase
     xor     r8d, r8d
+    ; The pend after the close is for a caller outside the driver's event path. Every caller today is inside it (a
+    ; datagram's or a timer's events, after which the driver pends the connection) or under h3_answer (which pends at
+    ; its end), so leaving it out changes nothing yet: mutation testing's F3 of step 7c, equivalent.
     call    httpasm_quic_close              ; (-1 when closing already: the first close stands)
     mov     rdi, r13
     call    ha_qd_pend
@@ -398,6 +408,9 @@ h3_flush:
     mov     eax, [r14 + h3chunk.length]
     add     rax, [r12 + h3conn.decoder_sent]
     mov     [r12 + h3conn.decoder_sent], rax
+    ; The end times the chunk's free alone (h3_acked). Without loss every octet of it went before any acknowledgment
+    ; came, so a wrong end - mutation testing's L5 of step 7c, rare - shows only under loss: one too small frees the
+    ; chunk before the core sends its lost octets again, one too large holds it until the connection's end.
     mov     [r14 + h3chunk.end], rax
     mov     qword [r14 + h3chunk.next], 0
     mov     qword [r12 + h3conn.pending], 0
@@ -409,6 +422,8 @@ h3_flush:
 .first:
     mov     [r12 + h3conn.chunks], r14
 .linked:
+    ; (The pend: as h3_fail's - every caller of h3_flush runs in the driver's event path or under h3_answer, which
+    ; pend the connection themselves: mutation testing's L7 of step 7c, equivalent.)
     mov     [r12 + h3conn.chunks_last], r14
     mov     rdi, r13
     call    ha_qd_pend
@@ -493,6 +508,10 @@ ha_h3_event:
 .consumed:
     test    dword [r12 + h3conn.flags], H3C_FAILED
     jnz     .out
+    ; (The data after a failure is dropped here, though the request path would stop it anyway: h3_request_input judges
+    ; the failure after each frame and h3_request_data after the input, so no request ends or reaches a handler - only
+    ; its stream's state and first frame's room would be made for nothing: mutation testing's E2 of step 7c,
+    ; equivalent; those later checks are D3's test.)
     ; A server gets octets on the client's streams alone - 0 mod 4 a request, 2 mod 4 one of its unidirectional
     ; streams: a STREAM frame on one of ours is the peer's STREAM_STATE_ERROR, which the core refuses (RFC 9000 19.8).
     ; So bit 1 alone tells them apart.
@@ -506,6 +525,10 @@ ha_h3_event:
 .not_data:
     test    dword [r12 + h3conn.flags], H3C_FAILED
     jnz     .out
+    ; (After a failure every event below would only reset, stop, free or fail again - a request's reset or
+    ; STOP_SENDING writes the closing core refuses and frees now what the end would; an ACKED frees a block or chunks
+    ; early; a STOP_SENDING on ours fails again, the first close standing - nothing a peer or a handler sees. The check
+    ; spares the work: mutation testing's E4 of step 7c, equivalent, as the STREAM event's above is (E2).)
     mov     rdi, [r15 + httpasm_quic_event.a]
     mov     eax, edi
     and     eax, 3
@@ -646,6 +669,10 @@ h3_free:
 align 16
 h3_settle:
     mov     eax, [rdi + h3stream.flags]
+    ; The rule where a stream is freed: never while another thread owes its answer. No path breaks it today - our
+    ; side is done only once the answer was written or reset, which happens after ha_h3_completion cleared DEFERRED,
+    ; and h3_request_stopped detaches a deferred stream instead of settling it - so the test below would never match
+    ; one without this check either: mutation testing's T1 of step 7c, equivalent.
     test    eax, H3Q_DEFERRED
     jnz     .out                            ; an answer is still to come from another thread
     and     eax, H3Q_FIN_RECEIVED | H3Q_DONE_SENDING
@@ -680,6 +707,9 @@ h3_request_data:
     ; Octets of the head that came in 0-RTT make the request replayable (RFC 8470): the handler is told.
     test    dword [r15 + httpasm_quic_event.flags], HTTPASM_QUIC_EF_EARLY
     jz      .input
+    ; (Only the head's octets count. H3Q_EARLY's one reader is h3_section_done's head path, which has run once
+    ; H3Q_HEADERS is set, so a mark after it would change nothing: mutation testing's D2 of step 7c, equivalent - the
+    ; check keeps the flag meaning what it says.)
     test    dword [r14 + h3stream.flags], H3Q_HEADERS
     jnz     .input
     or      dword [r14 + h3stream.flags], H3Q_EARLY
@@ -699,6 +729,10 @@ h3_request_data:
     call    h3_request_end
     test    dword [r12 + h3conn.flags], H3C_FAILED
     jnz     .out
+    ; (h3_request_end fails the connection only when the reader refuses the FIN - FIN_RECEIVED still unset, so the
+    ; settle below would keep the stream - or, after the dispatch, through an answer's flush out of memory - the stream
+    ; then settling only once both sides are over, freed now instead of by the end. Settling anyway changes nothing:
+    ; mutation testing's D6 of step 7c, equivalent; the check above, after h3_request_input, is not - D3's test.)
 .settle:
     mov     rdi, r14
     call    h3_settle
@@ -1022,6 +1056,10 @@ h3_section_done:
     jz      .not_early
     or      dword [r14 + h3stream.request + httpasm_request.flags], HTTPASM_REQUEST_EARLY_DATA
 .not_early:
+    ; (No memory for the copy resets the stream: the records still point into the worker's scratch, which its next
+    ; decode overwrites - a deferred handler reading its fields after that would read another request's. Dispatching
+    ; anyway answers right in every scenario of the fault program, which judges that each failed allocation is
+    ; survived, not what it answers: mutation testing's SD13 of step 7c, rare - SD14 likewise for the trailers.)
     lea     rdi, [rsp + SD_OUTPUT]
     mov     rsi, r14
     call    h3_keep_head                    ; into the stream's own memory, cookies joined
@@ -1313,7 +1351,12 @@ h3_dispatch:
     inc     dword [r13 + qconn.deferred]
     jmp     .out
 .collect:
-    ; Ring delivery: deferred by the worker itself and published with the turn's others (ha_collect).
+    ; Ring delivery: deferred by the worker itself and published with the turn's others (ha_collect). (Counted as the
+    ; handler's deferral is: uncounted, a connection ending while the taker owes the answer would be freed at its end
+    ; instead of kept as a zombie, and the answer's completion would then decrement a counter in the freed block and
+    ; read its flags - a write after free the suite's judges cannot see (the checked allocator checks a block's edges,
+    ; MALLOC_PERTURB_'s flags only take another exit): mutation testing's DS9 of step 7c; DESIGN.md's open items say
+    ; how a memcheck judge would.)
     mov     dword [r15 + exchange.state], X_DEFERRED
     or      dword [r14 + h3stream.flags], H3Q_DEFERRED
     inc     dword [r13 + qconn.deferred]
@@ -1595,7 +1638,10 @@ h3_answer:
     mov     rax, [rsp + A_SIZE]
     cmp     rax, [r12 + h3conn.peer_field_limit]
     ja      .too_large
-    ; The block: HEADERS' head room, the section (its bound), DATA's head (16 at most), the body.
+    ; The block: HEADERS' head room, the section (its bound), DATA's head (16 at most), the body. (The 16 keep the
+    ; block's size true by itself: the bound counts 20 for the section's prefix, which the static-table encoder writes in
+    ; 2, so DATA's head - 9 octets at most - would fit in the bound's slack anyway: mutation testing's AN17 of step 7c,
+    ; equivalent.)
     mov     rdi, [rsp + A_LIST]
     mov     esi, [rsp + A_ITEMS]
     call    httpasm_qpack_encode_bound
@@ -1659,6 +1705,10 @@ h3_answer:
     mov     [r14 + h3stream.answer], rax
     jmp     .written
 .refused:
+    ; (The core refuses an answer's write only on a connection already closing - a side the peer stopped was marked
+    ; done by h3_request_stopped first, and detached when its answer was owed - and a closing connection's stop skips
+    ; it, its end freeing the stream either way: leaving our side unmarked here changes nothing, mutation testing's AN20
+    ; of step 7c, equivalent.)
     mov     rdi, [rsp + A_BLOCK]
     call    free wrt ..plt
     or      dword [r14 + h3stream.flags], H3Q_DONE_SENDING
@@ -1906,7 +1956,9 @@ ha_h3_completion:
     jnz     .drop
     ; A connection the core ended in this very turn (a CLOSED event of the turn's timers, before the turn's output
     ; ends it) still lists the stream: its end frees it now that no answer is owed (hq.asm's ha_hq_completion says
-    ; why the race is a turn wide).
+    ; why the race is a turn wide). (A zombie's streams were all detached by ha_h3_end, so only that same-turn case
+    ; gets here; its state still whole, writing the answer instead would be refused by the ended core and settle the
+    ; stream now rather than at the end - nothing differs: mutation testing's CM4 of step 7c, equivalent.)
     test    dword [r13 + qconn.flags], QF_ZOMBIE | QF_ENDED
     jnz     .zombie
     mov     r12, [r13 + qconn.app]
@@ -2092,6 +2144,10 @@ h3_uni_data:
     mov     rsi, [rsp + UD_EVENT + httpasm_h3_event.value]
     call    h3_control_frame
 .judged:
+    ; (After a connection error, what a peer's control or QPACK stream carries on would only change state the closing
+    ; connection never uses again - its settings, IDs, the QPACK tables - or fail it again, a broken reader reporting
+    ; its error each call and the first close standing; no request comes from these streams. So reading on would
+    ; change nothing: mutation testing's UD8 of step 7c, equivalent.)
     test    dword [r12 + h3conn.flags], H3C_FAILED
     jz      .read
     jmp     .out
@@ -2149,6 +2205,8 @@ h3_uni_type:
     mov     rdi, r13
     call    ha_qd_pend
     mov     eax, 1
+    ; (The pend, as h3_fail's: h3_uni_type runs in the driver's event path, after which the driver pends the
+    ; connection anyway - mutation testing's UT7 of step 7c, equivalent.)
     jmp     .out
 .critical:
     cmp     qword [rax], -1
@@ -2386,6 +2444,9 @@ h3_decoder_input:
     mov     rsi, r14
     mov     rcx, rbp
     rep     movsb
+    ; (A refusal of the held instruction is judged here for its own sake. The encoder keeps a refusal - QD_BROKEN:
+    ; every later feed refused unread - so taking it for a length, the direct feed below would be refused the same
+    ; and close the connection with the same code: mutation testing's DI7 of step 7c, equivalent.)
     mov     rdi, [r12 + h3conn.encoder]
     lea     rsi, [r12 + h3conn.hold]
     mov     edx, [r12 + h3conn.held]
@@ -2395,6 +2456,11 @@ h3_decoder_input:
     js      .error
     cmp     eax, [r12 + h3conn.held]
     jae     .completed
+    ; (Counted short, the octets just joined would be lost from the middle of one instruction - which still ends
+    ; where it ends, its last octet coming later, only its value changed. The one instruction the static-table
+    ; encoder takes is a Stream Cancellation, whose stream ID it ignores (it keeps no reference to cancel), and the
+    ; other two are errors whatever their value: no difference yet - mutation testing's DI3 of step 7c, equivalent
+    ; while our encoder uses the static table alone; a dynamic one would read the ID, and this would need a test.)
     add     [r12 + h3conn.held], ebp        ; still not whole: every octet joined the hold (all the event's)
     jmp     .out
 .completed:
@@ -2454,6 +2520,9 @@ ha_h3_end:
     mov     qword [r14 + h3stream.prev], 0
     test    dword [r14 + h3stream.flags], H3Q_DEFERRED
     jz      .free_stream
+    ; (Unmarked, its answer would find a zombie and skip the drop: the stream's memory never freed. A leak, which no
+    ; judge of the suite observes - the checked allocator sees double frees and bad pointers, not memory kept:
+    ; mutation testing's EN2 of step 7c; DESIGN.md's open items say how a leak judge would see it.)
     or      dword [r14 + h3stream.flags], H3Q_CANCELLED
     jmp     .next_stream
 .free_stream:
@@ -2488,6 +2557,9 @@ ha_h3_end:
     mov     rdi, [r12 + h3conn.tail]
     call    free wrt ..plt
     mov     rdi, r12
+    ; (Nothing reads qconn.app once the end ran - a zombie's late answers are judged by the stream's CANCELLED and the
+    ; connection's flags first, and the driver calls no hook on an ended connection - so the store only keeps a stale
+    ; pointer from being there: mutation testing's EN3 of step 7c, equivalent.)
     mov     qword [r13 + qconn.app], 0
     call    free wrt ..plt
     pop     r15
@@ -2524,6 +2596,10 @@ ha_h3_goaway:
     call    httpasm_h3_write_value
     mov     ecx, [r12 + h3conn.opening_length]
     lea     rdx, [r12 + h3conn.opening + rcx]
+    ; (The GOAWAY's own octets count. Without them an acknowledgment of the opening that came after the stop began
+    ; would pass for the GOAWAY's, and the stop could close before the client had it - which matters only when that
+    ; GOAWAY is lost too and the close beats its retransmission: an order no test can make the client produce,
+    ; mutation testing's GW3 of step 7c, rare.)
     add     rcx, rax
     mov     [r12 + h3conn.goaway_end], rcx  ; the stream's octets with it: its acknowledgment reaches here
     mov     rcx, rax
@@ -2533,6 +2609,10 @@ ha_h3_goaway:
     call    httpasm_quic_stream_write
     test    eax, eax
     jz      .sent
+    ; (A connection already closing - a connection error's close - is the only one whose GOAWAY the core refuses; its
+    ; closing period ends it by itself, and the stop waits for every connection's end either way, so leaving it
+    ; "busy" here changes nothing but a second close the stop would not send: mutation testing's GW4 of step 7c,
+    ; equivalent.)
     or      dword [r12 + h3conn.flags], H3C_GOAWAY_ACKED    ; it cannot go (failed, closing): nothing to wait for
     jmp     .out
 .sent:

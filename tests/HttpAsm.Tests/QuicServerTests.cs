@@ -67,15 +67,18 @@ public sealed class QuicServerTests
         using var quic = new QuicServerConfig();
         Assert.Equal(0, quic.Answer);
         Exchange? seen = null;
+        bool pointers = false;
         using var server = new TestServer(x =>
         {
             seen = x;
+            pointers = ExchangeTests.PointsAtBodyAndTrailers(x);    // hq-interop has neither: still valid pointers
             x.Respond(200, "hello " + x.Target);
         }, workers: 1, edit: quic.Options());
         using var world = HqWorld();
         using var client = new QuicUdpClient(world, server.Port);
         Assert.True(client.Connect());
         (byte[] body, bool fin, ulong? reset) = client.Get("/x");
+        Assert.True(pointers);
         Assert.Null(reset);
         Assert.True(fin);
         Assert.Equal("hello /x", Encoding.ASCII.GetString(body));

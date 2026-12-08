@@ -12,9 +12,18 @@ internal sealed unsafe class NativeFields : IDisposable
     /// <summary>The records followed by their text.</summary>
     private readonly byte* block;
 
-    /// <summary>Lays out the fields.</summary>
+    /// <summary>Lays out the fields, none flagged.</summary>
     /// <param name="fields">(name, value) pairs, as Latin-1 text.</param>
     public NativeFields(params (string Name, string Value)[] fields)
+        : this(fields.Select(f => (f.Name, f.Value, (ushort)0)).ToArray())
+    {
+    }
+
+    /// <summary>Lays out the fields with their HTTPASM_FIELD_FLAG_* (a test of what a writer does with a field's flags:
+    /// NEVER_INDEXED, say, which HPACK and QPACK must carry into the wire's representation). Not a params overload: a
+    /// call with no fields stays the unflagged one's, unambiguous.</summary>
+    /// <param name="fields">(name, value, flags) triples, the text as Latin-1.</param>
+    public NativeFields((string Name, string Value, ushort Flags)[] fields)
     {
         Count = (uint)fields.Length;
         int text = fields.Sum(f => f.Name.Length + f.Value.Length);
@@ -29,6 +38,7 @@ internal sealed unsafe class NativeFields : IDisposable
             Pointer[i].Value = cursor;
             Pointer[i].ValueLength = (uint)Encoding.Latin1.GetBytes(fields[i].Value, new Span<byte>(cursor, fields[i].Value.Length));
             cursor += fields[i].Value.Length;
+            Pointer[i].Flags = fields[i].Flags;
         }
     }
 

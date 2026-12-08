@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text;
 
 namespace HttpAsm.Tests;
@@ -18,8 +19,35 @@ public sealed partial class H3ServerTests
     /// <returns>The configuration.</returns>
     private static QuicServerConfig H3Config(QuicConfigSetter? configure = null) => new(protocols: ["h3", "hq-interop"], configure: configure);
 
+    /// <summary>Stops the server while the client answers it, and holds the stop to its promise for a connection whose
+    /// exchanges are all over: closed (H3_NO_ERROR) once its GOAWAY is acknowledged - a round trip on loopback - well
+    /// inside the stop's grace (about 5 s). A stream the engine never settled - refused, reset or stopped, our side or
+    /// the client's done but the stream still counted (ha_h3_busy) - holds the connection open for the whole grace
+    /// instead: what mutation testing's SF1, RR1, RR4, ST1, ST5 and CM7 of step 7c left a stream like. The close is what
+    /// is timed: the stop itself also waits for every answer other threads still owe (worker.zombies - a connection
+    /// closed with answers owed is kept as a zombie for them), which <paramref name="afterTheClose"/> may give.</summary>
+    /// <param name="server">The server.</param>
+    /// <param name="client">Its client, pumped meanwhile (it acknowledges the GOAWAY).</param>
+    /// <param name="ct">The test's cancellation.</param>
+    /// <param name="afterTheClose">Runs once the close came and before the stop is awaited - the owed answers a zombie
+    /// waits for (null: none are owed).</param>
+    /// <returns>A task.</returns>
+    /// <exception cref="TimeoutException">No close came within the pump's 5 s, or the stop did not end within 10 s.</exception>
+    private static async Task StopPromptly(TestServer server, H3Client client, CancellationToken ct, Action? afterTheClose = null)
+    {
+        var clock = Stopwatch.StartNew();
+        Task stop = server.StopInBackground(ct);
+        client.Quic.Pump(() => client.Closed is not null, what: "the stop's close");
+        long closed = clock.ElapsedMilliseconds;
+        afterTheClose?.Invoke();
+        await stop.WaitAsync(TimeSpan.FromSeconds(10), ct);
+        Assert.Equal((ulong)H3Codes.NoError, client.Closed!.A);
+        Assert.True(closed < 2500, $"the close took {closed} ms: a stream held it");
+    }
+
     /// <summary>A GET is answered: the handler sees HTTP/3's request (version 30, the method, :path as the target,
-    /// :authority, :scheme, the regular fields; no body or trailers), and the client a HEADERS frame - :status, date,
+    /// :authority, :scheme, the regular fields; no body or trailers - their pointers still valid, never NULL: httpasm.h's
+    /// promise, which mutation testing's DS1 and DS2 of step 7c broke), and the client a HEADERS frame - :status, date,
     /// content-length, the handler's fields lower-cased - then the body in one DATA frame, and the FIN.</summary>
     [Fact]
     [Requirement("RFC9114-4.1-13#3")]
@@ -29,9 +57,11 @@ public sealed partial class H3ServerTests
         Platform.RequireLinuxX64();
         using var quic = H3Config();
         Exchange? seen = null;
+        bool pointers = false;
         using var server = new TestServer(x =>
         {
             seen = x;
+            pointers = ExchangeTests.PointsAtBodyAndTrailers(x);
             x.Respond(200, "hello " + x.Target, ("X-Answer", "yes"));
         }, workers: 1, edit: quic.Options());
         using var client = new H3Client(server.Port);
@@ -55,6 +85,7 @@ public sealed partial class H3ServerTests
         Assert.Equal("*/*", seen.Field("accept"));
         Assert.Empty(seen.Body);
         Assert.Empty(seen.Trailers);
+        Assert.True(pointers);
     }
 
     /// <summary>The server's control stream opens first with SETTINGS (RFC 9114 6.2.1): its QPACK table of 4,096 octets
@@ -130,14 +161,18 @@ public sealed partial class H3ServerTests
         Assert.Equal([H3.Headers], none.Frames);
     }
 
-    /// <summary>An answer from another thread (after the handler deferred) is written by the worker; a refusal resets
-    /// the server's side with H3_REQUEST_REJECTED (RFC9114-4.1.1-3), inside the handler and after a deferral alike.</summary>
+    /// <summary>An answer from another thread (after the handler deferred) is written by the worker - also one posted
+    /// before the handler returned (the exchange already X_POSTED when the engine looks: still an answer owed, not a
+    /// handler that gave none, mutation testing's DS4 of step 7c); a refusal resets the server's side with
+    /// H3_REQUEST_REJECTED (RFC9114-4.1.1-3), inside the handler and after a deferral alike - and the refused streams
+    /// are over, so a stop then closes the connection at once (CM7's: a refusal's reset left counted holds it).</summary>
     /// <returns>A task.</returns>
     [Fact]
     [Requirement("RFC9114-4.1.1-3")]
     public async Task AnswersFromAnotherThreadAndRefusesWithRequestRejected()
     {
         Platform.RequireLinuxX64();
+        var ct = TestContext.Current.CancellationToken;
         using var quic = H3Config();
         var later = new System.Collections.Concurrent.BlockingCollection<Exchange>();
         using var server = new TestServer(x =>
@@ -146,6 +181,16 @@ public sealed partial class H3ServerTests
             {
                 case "/refuse":
                     Assert.Equal(0, x.Refuse(503));
+                    break;
+                case "/posted-early":
+                    // Answered by a thread of its own, which this handler waits for: the answer is posted - the worker
+                    // busy here, it waits in the queue - before the handler returns.
+                    Assert.Equal(0, x.Defer());
+                    int posted = -1;
+                    var poster = new Thread(() => posted = x.Respond(202, "early", ("x-early", "yes")));
+                    poster.Start();
+                    poster.Join();
+                    Assert.Equal(0, posted);
                     break;
                 default:
                     Assert.Equal(0, x.Defer());
@@ -174,10 +219,15 @@ public sealed partial class H3ServerTests
             Assert.Equal(201, deferred.Code);
             Assert.Equal("later", deferred.Text);
             Assert.Equal("other", deferred.Field("x-thread"));
+            H3Answer early = client.Exchange(H3Client.Request("GET", "/posted-early"));
+            Assert.Equal(202, early.Code);
+            Assert.Equal("early", early.Text);
+            Assert.Equal("yes", early.Field("x-early"));
             H3Answer refused = client.Exchange(H3Client.Request("GET", "/refuse"));
             Assert.Equal((ulong)H3Codes.RequestRejected, refused.Reset);
             H3Answer refusedLater = client.Exchange(H3Client.Request("GET", "/refuse-later"));
             Assert.Equal((ulong)H3Codes.RequestRejected, refusedLater.Reset);
+            await StopPromptly(server, client, ct);
         }
 
         later.CompleteAdding();
