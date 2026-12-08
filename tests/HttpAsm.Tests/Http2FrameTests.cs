@@ -913,7 +913,7 @@ public sealed class Http2FrameTests
         using var c = new H2Connection(server.Port);
         c.SendRequest(1, path: "/slow");                            // keeps the connection busy for a second
 
-        Task stop = Task.Run(server.Stop, ct);
+        Task stop = server.StopInBackground(ct);
 
         (uint first, uint code, _) = c.ReadGoAway();
         Assert.Equal((0x7FFFFFFFu, NoError), (first, code));
@@ -948,7 +948,7 @@ public sealed class Http2FrameTests
         using var server = NewServer();
         using var c = new H2Connection(server.Port) { AnswerPings = false };
 
-        Task stop = Task.Run(server.Stop, ct);
+        Task stop = server.StopInBackground(ct);
 
         (uint first, uint code, _) = c.ReadGoAway();
         Assert.Equal((0x7FFFFFFFu, NoError), (first, code));

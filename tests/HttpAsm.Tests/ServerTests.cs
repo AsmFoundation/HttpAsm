@@ -1082,7 +1082,7 @@ public sealed class ServerTests
         busy.Send("GET /slow HTTP/1.1\r\nHost: t\r\n\r\n");
         Assert.True(started.Wait(5000, ct));
 
-        Task stop = Task.Run(server.Stop, ct);
+        Task stop = server.StopInBackground(ct);
 
         Assert.True(idle.ServerClosed());
         Assert.Equal("late", busy.ReadResponse().Text);
@@ -1136,7 +1136,7 @@ public sealed class ServerTests
         holding.Send("GET /hold HTTP/1.1\r\nHost: t\r\n\r\n");
         Assert.True(entered.Wait(5000, ct));
 
-        Task stop = Task.Run(server.Stop, ct);
+        Task stop = server.StopInBackground(ct);
         await Task.Delay(100, ct);                  // the stop's wake is written (then it joins the worker)
         idle.Send("GET /late HTTP/1.1\r\nHost: t\r\n\r\n");
         await Task.Delay(100, ct);                  // the request is in the socket, ready behind the wake
@@ -1442,7 +1442,7 @@ public sealed class ServerTests
 
         c.Send("POST / HTTP/1.1\r\nHost: t\r\nContent-Length: 10\r\n\r\nhello");
         Pause.AtLeast(100);                                          // the head is read; the body waits
-        Task stop = Task.Run(server.Stop, ct);
+        Task stop = server.StopInBackground(ct);
         Pause.AtLeast(100);
         c.Send("world");
 
@@ -1586,7 +1586,7 @@ public sealed class ServerTests
         Pause.AtLeast(100);                                          // the handler has deferred it
         var clock = Stopwatch.StartNew();
 
-        await Task.Run(server.Stop, ct).WaitAsync(TimeSpan.FromSeconds(15), ct);
+        await server.StopInBackground(ct).WaitAsync(TimeSpan.FromSeconds(15), ct);
 
         Assert.InRange(clock.ElapsedMilliseconds, 4500, 10000);
         Assert.True(c.ServerClosed(1000));
@@ -1629,7 +1629,7 @@ public sealed class ServerTests
             Assert.True(SpinWait.SpinUntil(() => held.Count == 2, 5000), "both streams deferred");
             Pause.AtLeast(50);                                       // their handlers' Defer returned
 
-            await Task.Run(server.Stop, ct).WaitAsync(TimeSpan.FromSeconds(15), ct);
+            await server.StopInBackground(ct).WaitAsync(TimeSpan.FromSeconds(15), ct);
 
             foreach (Exchange x in held)
             {
@@ -1673,7 +1673,7 @@ public sealed class ServerTests
         {
             c.Send("GET /held HTTP/1.1\r\nHost: t\r\n\r\n");
             Pause.AtLeast(100);                                      // the handler has deferred it
-            await Task.Run(server.Stop, ct).WaitAsync(TimeSpan.FromSeconds(15), ct);
+            await server.StopInBackground(ct).WaitAsync(TimeSpan.FromSeconds(15), ct);
             Assert.True(c.ServerClosed(1000));
         }
 

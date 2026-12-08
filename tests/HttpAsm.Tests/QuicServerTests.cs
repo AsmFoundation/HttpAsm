@@ -399,7 +399,7 @@ public sealed class QuicServerTests
         Assert.Equal("still serving", Encoding.ASCII.GetString(client.Get("/next").Body));
         Assert.Empty(client.Connection.Delivered(stream).Data);
 
-        Task stop = Task.Run(server.Stop, ct);
+        Task stop = server.StopInBackground(ct);
         client.Run(300);
         Assert.Null(client.Closed);                                 // held for the exchange still owed
         Assert.Equal(0, await Task.Run(() => deferred["/owed"].Respond(200, "owed"), ct));
@@ -990,7 +990,7 @@ public sealed class QuicServerTests
         client.Flush();
         client.Run(100);                                            // the acknowledgment taken: nothing left in flight
         var clock = Stopwatch.StartNew();
-        Task stop = Task.Run(server.Stop, ct);
+        Task stop = server.StopInBackground(ct);
         client.Pump(() => client.Closed is not null, what: "the server's close");
         await stop.WaitAsync(TimeSpan.FromSeconds(5), ct);
         Assert.True(clock.ElapsedMilliseconds < 3000, $"the stop took {clock.ElapsedMilliseconds} ms");
@@ -1020,7 +1020,7 @@ public sealed class QuicServerTests
         Assert.True(client.Connect());
         ulong stream = client.Request("/in-progress");
         client.Pump(() => deferred.Task.IsCompleted, what: "the deferral");
-        Task stop = Task.Run(server.Stop, ct);
+        Task stop = server.StopInBackground(ct);
         client.Run(300);
         Assert.Null(client.Closed);                                 // kept open for its exchange
         Assert.False(stop.IsCompleted);
@@ -1074,7 +1074,7 @@ public sealed class QuicServerTests
             client.Request("/held");
             client.Pump(() => deferred.Task.IsCompleted, what: "the deferral");
             var clock = Stopwatch.StartNew();
-            Task stop = Task.Run(server.Stop, ct);
+            Task stop = server.StopInBackground(ct);
             client.Pump(() => client.Closed is not null, timeoutMs: 15000, what: "the close at the grace's end");
             await stop.WaitAsync(TimeSpan.FromSeconds(15), ct);
             Assert.InRange(clock.ElapsedMilliseconds, 4500, 12000);
@@ -1115,7 +1115,7 @@ public sealed class QuicServerTests
             client.Request("/held2");
             client.Pump(() => held.Count == 2, what: "both deferrals");
             client.Close();
-            await Task.Run(server.Stop, ct).WaitAsync(TimeSpan.FromSeconds(15), ct);
+            await server.StopInBackground(ct).WaitAsync(TimeSpan.FromSeconds(15), ct);
             foreach (Exchange x in held)
             {
                 Assert.Equal(0, x.Respond(200, "to the queue"));     // both queued: no worker runs
@@ -1691,7 +1691,7 @@ public sealed class QuicServerTests
         Assert.Equal(0, client.Connection.ResetStream((ulong)reset, HqCancelled));
         client.Run(150);
         var clock = Stopwatch.StartNew();
-        Task stop = Task.Run(server.Stop, ct);
+        Task stop = server.StopInBackground(ct);
         client.Pump(() => client.Closed is not null, what: "the stop's close");
         await stop.WaitAsync(TimeSpan.FromSeconds(5), ct);
         Assert.True(clock.ElapsedMilliseconds < 3000, $"the stop took {clock.ElapsedMilliseconds} ms");
@@ -1912,7 +1912,7 @@ public sealed class QuicServerTests
         }
 
         Pause.AtLeast(300);                                         // the server's draining ends the connection: a zombie
-        Task stop = Task.Run(server.Stop, ct);
+        Task stop = server.StopInBackground(ct);
         await Task.WhenAny(stop, Task.Delay(400, ct));
         Assert.False(stop.IsCompleted, "the stop returned with three answers owed");
         Thread taker = server.StartTaker(x => x.Respond(200, "after its end"));
@@ -2144,7 +2144,7 @@ public sealed class QuicServerHeapTests
             }
 
             Pause.AtLeast(300);                                     // the server's draining ends them: zombies all
-            await Task.Run(server.Stop, ct).WaitAsync(TimeSpan.FromSeconds(15), ct);
+            await server.StopInBackground(ct).WaitAsync(TimeSpan.FromSeconds(15), ct);
             foreach (Exchange x in held)
             {
                 Assert.Equal(0, x.Respond(200, "to the queue"));     // queued: no worker runs

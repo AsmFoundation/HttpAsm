@@ -250,11 +250,14 @@ internal sealed unsafe class TestServer : IDisposable
 
     /// <summary>
     /// Serializes the calls that change the server's life - <see cref="Start"/>, <see cref="Stop"/>, <see cref="Dispose"/>
-    /// - so a test that fails while a stop it began on another thread still runs (<c>Task.Run(server.Stop)</c>, waiting
-    /// out a grace) has its <c>using</c> wait for that stop instead of freeing the server under it: the stopping thread
-    /// would then wait on freed memory, glibc would print "The futex facility returned an unexpected error code" and
-    /// abort the whole test process, hiding every other result (CI run 47967025909). The library's contract is the
-    /// same: no call on a server while httpasm_server_destroy runs.
+    /// - so a test that fails while a stop it began on another thread still runs (<see cref="StopInBackground"/>,
+    /// waiting out a grace) has its <c>using</c> wait for that stop instead of freeing the server under it: the stopping
+    /// thread would then wait on freed memory, glibc would print "The futex facility returned an unexpected error code"
+    /// and abort the whole test process, hiding every other result (CI run 47967025909). The library's contract is the
+    /// same: no call on a server while httpasm_server_destroy runs. A stop that comes only after the disposal - one that
+    /// had not begun yet - finds <see cref="server"/> 0 under the lock and refuses (<see cref="ObjectDisposedException"/>):
+    /// it used to stop NULL (CI runs 47975165979 and 47996798084, and a local run: httpasm_server_stop's first read of
+    /// its argument, a segmentation fault that killed the test process before its failure was printed).
     /// </summary>
     private readonly Lock life = new();
 
@@ -274,20 +277,37 @@ internal sealed unsafe class TestServer : IDisposable
     }
 
     /// <summary>Stops the server without freeing it (in-flight exchanges finish first).</summary>
+    /// <exception cref="ObjectDisposedException">The server was disposed first (<see cref="life"/>): nothing is stopped.</exception>
     public void Stop()
     {
         lock (life)
         {
+            ObjectDisposedException.ThrowIf(server == 0, this);
             Native.ServerStop(server);
         }
     }
 
+    /// <summary>
+    /// Begins <see cref="Stop"/> on a thread of its own and returns its task, for a test that watches the stop from its own
+    /// thread (a grace waited out, an exchange finished during it). The stop begins at once whatever the thread pool's
+    /// load: queued on the pool (<c>Task.Run</c>), it could wait seconds behind threads other tests block, so a test that
+    /// counted on the server stopping - a newcomer refused within 400 ms, say - saw it still serving, failed, and disposed
+    /// the server before the stop even began (CI runs 47975165979 and 47996798084: LetsAnExchangeInProgressFinishWhenStopping
+    /// at 73 s into the suite, then the late stop on NULL; see <see cref="life"/>).
+    /// </summary>
+    /// <param name="ct">The test's cancellation: a stop not begun by then never begins (the disposal stops the server).</param>
+    /// <returns>The stop's task (faulted with <see cref="ObjectDisposedException"/> if the server was disposed first).</returns>
+    public Task StopInBackground(CancellationToken ct) =>
+        Task.Factory.StartNew(Stop, ct, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+
     /// <summary>Starts the server again after <see cref="Stop"/>, on the same port.</summary>
     /// <returns>0, or -errno: -EINVAL when it runs already.</returns>
+    /// <exception cref="ObjectDisposedException">The server was disposed first: nothing is started.</exception>
     public int Start()
     {
         lock (life)
         {
+            ObjectDisposedException.ThrowIf(server == 0, this);
             return Native.ServerStart(server);
         }
     }

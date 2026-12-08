@@ -430,20 +430,51 @@ internal sealed unsafe class DeliveryServer : IDisposable
         return thread;
     }
 
+    /// <summary>Serializes <see cref="Start"/>, <see cref="Stop"/> and <see cref="Dispose"/>, for <see cref="TestServer"/>'s
+    /// reasons (its <c>life</c>): a disposal waits for a stop still running on another thread, and a stop or start that
+    /// comes after the disposal refuses instead of calling the library on NULL.</summary>
+    private readonly Lock life = new();
+
     /// <summary>Stops the server (in-flight exchanges finish first; each ring closes).</summary>
-    public void Stop() => Native.ServerStop(server);
+    /// <exception cref="ObjectDisposedException">The server was disposed first: nothing is stopped.</exception>
+    public void Stop()
+    {
+        lock (life)
+        {
+            ObjectDisposedException.ThrowIf(server == 0, this);
+            Native.ServerStop(server);
+        }
+    }
+
+    /// <summary>Begins <see cref="Stop"/> on a thread of its own, whatever the thread pool's load
+    /// (<see cref="TestServer.StopInBackground"/> says why), and returns its task.</summary>
+    /// <param name="ct">The test's cancellation: a stop not begun by then never begins.</param>
+    /// <returns>The stop's task (faulted with <see cref="ObjectDisposedException"/> if the server was disposed first).</returns>
+    public Task StopInBackground(CancellationToken ct) =>
+        Task.Factory.StartNew(Stop, ct, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 
     /// <summary>Starts the server again after <see cref="Stop"/>, on the same port.</summary>
     /// <returns>0, or -errno.</returns>
-    public int Start() => Native.ServerStart(server);
+    /// <exception cref="ObjectDisposedException">The server was disposed first: nothing is started.</exception>
+    public int Start()
+    {
+        lock (life)
+        {
+            ObjectDisposedException.ThrowIf(server == 0, this);
+            return Native.ServerStart(server);
+        }
+    }
 
-    /// <summary>Stops the server and frees it.</summary>
+    /// <summary>Stops the server and frees it - after any stop still running on another thread (<see cref="life"/>).</summary>
     public void Dispose()
     {
-        if (server != 0)
+        lock (life)
         {
-            Native.ServerDestroy(server);
-            server = 0;
+            if (server != 0)
+            {
+                Native.ServerDestroy(server);
+                server = 0;
+            }
         }
     }
 
