@@ -338,12 +338,19 @@ public sealed partial class H3ServerTests
         Assert.Equal((ulong)H3Codes.GeneralProtocolError, client.AwaitClose().A);
     }
 
+    /// <summary>A 0-RTT context of the caller's own, for <see cref="RefusesAConfigurationWithoutRoomForTheClientsStreams"/>'s
+    /// "own-context": pinned, because the QUIC configuration keeps its address (a connection's accept copies the octets
+    /// from it) and the configuration's init accepts it - create alone refuses it, for being there at all; its content
+    /// is no matter.</summary>
+    private static readonly byte[] OwnContext = GC.AllocateArray<byte>(8, pinned: true);
+
     /// <summary>The server's own side of the same rule: a server that offers HTTP/3 must let the client open its three
     /// unidirectional streams - control, QPACK encoder, QPACK decoder (RFC9114-6.2-5#1) - with 1,024 octets of credit
     /// each (#2). Create refuses (-EINVAL) parameters that allow fewer streams or less credit, or that leave either
     /// parameter out (the client then reads 0); it takes exactly 3 and 1,024 (and HTTP/3 runs on them), and anything from
-    /// a server that offers no "h3" (hq-interop alone). The ALPN list is read whole: "h3" after a two-octet name that is not
-    /// it still counts.</summary>
+    /// a server that offers no "h3" - hq-interop alone, or a draft's "h3-29", whose first two octets are not the name.
+    /// The ALPN list is read whole: "h3" after a two-octet name that is not it still counts. And the 0-RTT context is
+    /// the server's to set (its HTTP/3 settings): a configuration carrying a context of the caller's is refused.</summary>
     /// <param name="variant">What the configuration does.</param>
     /// <param name="accepted">Whether create takes it.</param>
     [Theory]
@@ -352,8 +359,10 @@ public sealed partial class H3ServerTests
     [InlineData("credit-1023", false)]
     [InlineData("credit-absent", false)]
     [InlineData("after-h2", false)]
+    [InlineData("own-context", false)]
     [InlineData("least", true)]
     [InlineData("hq-only", true)]
+    [InlineData("h3-draft", true)]
     [Requirement("RFC9114-6.2-5#1")]
     [Requirement("RFC9114-6.2-5#2")]
     public unsafe void RefusesAConfigurationWithoutRoomForTheClientsStreams(string variant, bool accepted)
@@ -363,14 +372,19 @@ public sealed partial class H3ServerTests
         {
             "hq-only" => ["hq-interop"],
             "after-h2" => ["h2", "h3"],
+            "h3-draft" => ["h3-29"],
             _ => ["h3"],
         };
         using var quic = new QuicServerConfig(protocols: protocols, configure: c =>
         {
             switch (variant)
             {
-                case "streams-2" or "after-h2" or "hq-only":
+                case "streams-2" or "after-h2" or "hq-only" or "h3-draft":
                     c->Params.InitialMaxStreamsUni = 2;
+                    break;
+                case "own-context":
+                    c->Context = (byte*)System.Runtime.InteropServices.Marshal.UnsafeAddrOfPinnedArrayElement(OwnContext, 0);
+                    c->ContextLength = (uint)OwnContext.Length;
                     break;
                 case "streams-absent":
                     c->Params.Present &= ~(1UL << 0x09);                // initial_max_streams_uni not sent
@@ -397,6 +411,17 @@ public sealed partial class H3ServerTests
         }
 
         using var server = new TestServer(x => x.Respond(200, "ok"), workers: 1, edit: quic.Options());
+        if (variant == "h3-draft")
+        {
+            // Served as far as the server goes: its ALPN chooses "h3-29" for a client offering it, and the connection is
+            // closed with CRYPTO_ERROR(no_application_protocol) - no application of the server's runs it - so create had
+            // nothing of HTTP/3's to hold the configuration to.
+            using var world = new QuicWorld(Protocols.List("h3-29"));
+            using var draft = new QuicUdpClient(world, server.Port);
+            draft.Pump(() => draft.Closed is not null, what: "the close");
+            Assert.Equal(0x100UL + 120, draft.Closed!.A);
+        }
+
         if (variant == "least")
         {
             using var client = new H3Client(server.Port, dynamicTable: 4096);

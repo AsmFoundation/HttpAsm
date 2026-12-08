@@ -963,6 +963,10 @@ struc h3stream
     .exchange:          resb exchange_size
 endstruc
 
+; (H3Q_DISPATCHED, H3Q_ANSWERED and H3Q_REFUSED are the stream's history, written where each happens and read by no rule:
+; what a debugger or a core dump shows of a stream. The rules read the other flags - FIN_RECEIVED stops a refused
+; request's reading, so nothing dispatches it, and an answer goes once because the exchange's state allows one - so a
+; change to these three changes nothing a peer or a handler sees: mutation testing leaves them out, M4 step 7c.)
 H3Q_HEADERS         equ 0x0001  ; the request's head came whole and was taken: DATA and trailers may follow
 H3Q_TRAILERS        equ 0x0002  ; its trailers' HEADERS began: only the FIN may follow them (RFC 9114 4.1)
 H3Q_FIN_RECEIVED    equ 0x0004  ; the request's side is over: its FIN read, its reset taken, or its reading stopped
