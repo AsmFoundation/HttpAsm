@@ -907,6 +907,96 @@ public sealed partial class H3ServerTests
         Assert.Equal($"{body.Length} {body[^1]}", answer.Text);
     }
 
+    /// <summary>
+    /// The same upload with every <paramref name="every"/>th datagram lost one way or both - the server's
+    /// acknowledgments and the credit its MAX_STREAM_DATA and MAX_DATA frames carry, the client's data: a limit lost is
+    /// sent again (RFC 9000 13.3: the current one, in a new frame), lost data too, and the upload comes whole. (CI run
+    /// 48148525124 saw TakesABodyPastTheFlowControlWindows stall once in eight suite runs: the client got 202 datagrams,
+    /// then nothing for 20 s.)
+    /// </summary>
+    /// <param name="every">Which datagrams are lost: every this many.</param>
+    /// <param name="ways">"in" (the server's), "out" (the client's) or "both".</param>
+    [Theory]
+    [InlineData(2, "in")]
+    [InlineData(3, "in")]
+    [InlineData(7, "in")]
+    [InlineData(31, "in")]
+    [InlineData(3, "out")]
+    [InlineData(7, "out")]
+    [InlineData(31, "out")]
+    [InlineData(5, "both")]
+    [InlineData(17, "both")]
+    public void TakesABodyPastTheFlowControlWindowsThroughLosses(int every, string ways)
+    {
+        Platform.RequireLinuxX64();
+        using var quic = H3Config();
+        using var server = new TestServer(x => x.Respond(200, $"{x.Body.Length} {x.Body[^1]}"), workers: 1, maxBody: 4 << 20,
+            edit: quic.Options());
+        using var client = new H3Client(server.Port);
+        Assert.True(client.Connect());
+        int seenIn = 0, seenOut = 0;
+        if (ways != "out")
+        {
+            client.Quic.DropIncoming = _ => ++seenIn % every == 0;
+        }
+
+        if (ways != "in")
+        {
+            client.Quic.DropOutgoing = _ => ++seenOut % every == 0;
+        }
+
+        byte[] body = [.. Enumerable.Range(0, (1 << 20) + 1).Select(i => (byte)(i * 13))];
+        H3Answer answer = client.Await(client.Send(H3Client.Request("POST", "/up", ("content-length", $"{body.Length}")), body), 30000);
+        Assert.Equal(200, answer.Code);
+        Assert.Equal($"{body.Length} {body[^1]}", answer.Text);
+    }
+
+    /// <summary>
+    /// The same upload through a burst of losses - <paramref name="count"/> datagrams in a row, from the
+    /// <paramref name="from"/>th on, one way: a receive buffer overflowing under load (CI's runner: four CPUs, the suite's
+    /// classes in parallel) drops such a run, whole flights of the client's data or a stretch of the server's
+    /// acknowledgments and credit. Recovery declares them lost and the upload comes whole.
+    /// </summary>
+    /// <param name="ways">"in" (the server's datagrams) or "out" (the client's).</param>
+    /// <param name="from">The first lost datagram's number, counted from the first after the handshake (1).</param>
+    /// <param name="count">How many are lost in a row.</param>
+    [Theory]
+    [InlineData("out", 1, 4)]
+    [InlineData("out", 1, 8)]
+    [InlineData("out", 1, 16)]
+    [InlineData("in", 1, 4)]
+    [InlineData("in", 1, 8)]
+    [InlineData("in", 1, 16)]
+    public void TakesABodyPastTheFlowControlWindowsThroughABurstOfLosses(string ways, int from, int count)
+    {
+        Platform.RequireLinuxX64();
+        using var quic = H3Config();
+        using var server = new TestServer(x => x.Respond(200, $"{x.Body.Length} {x.Body[^1]}"), workers: 1, maxBody: 4 << 20,
+            edit: quic.Options());
+        using var client = new H3Client(server.Port);
+        Assert.True(client.Connect());
+        int seen = 0;
+        bool Lost(byte[] _)
+        {
+            seen++;
+            return seen >= from && seen < from + count;
+        }
+
+        if (ways == "in")
+        {
+            client.Quic.DropIncoming = Lost;
+        }
+        else
+        {
+            client.Quic.DropOutgoing = Lost;
+        }
+
+        byte[] body = [.. Enumerable.Range(0, (1 << 20) + 1).Select(i => (byte)(i * 13))];
+        H3Answer answer = client.Await(client.Send(H3Client.Request("POST", "/up", ("content-length", $"{body.Length}")), body), 30000);
+        Assert.Equal(200, answer.Code);
+        Assert.Equal($"{body.Length} {body[^1]}", answer.Text);
+    }
+
     /// <summary>The rule's code as httpasm_exchange_respond returns it: -(HTTPASM_ERROR_RULE + the rule).</summary>
     /// <param name="rule">The rule (HTTPASM_ERROR_*).</param>
     /// <returns>The code.</returns>

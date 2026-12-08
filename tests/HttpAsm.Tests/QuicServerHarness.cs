@@ -245,13 +245,31 @@ internal sealed unsafe class QuicUdpClient : IDisposable
     /// <summary>Datagrams this client sent so far (a test that expects silence, or a retransmission, counts them).</summary>
     public int Sent { get; private set; }
 
+    /// <summary>(M4 step 8's fix of a 7c flake) Judges each datagram <see cref="Flush"/> sends: true loses it - counted as
+    /// sent (the connection made it, as one the network then lost), never written to the socket - a test's loss of the
+    /// client's own datagrams, as <see cref="DropIncoming"/> loses the server's. Null: nothing is lost.</summary>
+    public Func<byte[], bool>? DropOutgoing { get; set; }
+
+    /// <summary>The datagrams <see cref="DropOutgoing"/> lost.</summary>
+    public int Lost { get; private set; }
+
     /// <summary>Sends every burst due now, each datagram on its own (the kernel's own datagram per send), from the socket
-    /// of the path the connection sends it on: the path a <see cref="Move"/> left goes from the socket it left.</summary>
+    /// of the path the connection sends it on: the path a <see cref="Move"/> left goes from the socket it left. A datagram
+    /// <see cref="DropOutgoing"/> loses is made and counted, and not written.</summary>
     public void Flush()
     {
         foreach ((byte[] datagram, QuicPath path) in Connection.SendAll(Now))
         {
             Socket from = left is not null && path.Local.Port == ((IPEndPoint)left.LocalEndPoint!).Port ? left : socket;
+            if (DropOutgoing?.Invoke(datagram) == true)
+            {
+                Lost++;
+                FirstDatagram ??= datagram;
+                LastDatagram = datagram;
+                Sent++;
+                continue;
+            }
+
             from.SendTo(datagram, server);
             FirstDatagram ??= datagram;
             LastDatagram = datagram;
@@ -383,7 +401,15 @@ internal sealed unsafe class QuicUdpClient : IDisposable
             ulong now = Now;
             if (now >= end)
             {
-                throw new TimeoutException($"{what} did not come within {timeoutMs} ms (state {Connection.State}, {Received.Count} datagrams in, {Strays} strays)");
+                // (M4 step 8, for CI run 48148525124's stalled upload) What the client's recovery held when the wait ended:
+                // a stall that cannot be reproduced at will is read from these - the probe backoff (pto), the octets and
+                // ack-eliciting packets in flight per space, the loss timer, the deadline the pump waited for (MaxValue:
+                // none but the idle timeout), and the datagrams made, lost on purpose and dropped.
+                throw new TimeoutException($"{what} did not come within {timeoutMs} ms (state {Connection.State}, {Received.Count} datagrams in, "
+                    + $"{Strays} strays; {Sent} sent, {Lost} lost, {Dropped} dropped; pto {QuicLoss.PtoCount(Connection)}, "
+                    + $"in flight {QuicLoss.BytesInFlight(Connection)} octets, eliciting {QuicLoss.ElicitingCount(Connection, 0)}/"
+                    + $"{QuicLoss.ElicitingCount(Connection, 1)}/{QuicLoss.ElicitingCount(Connection, 2)}, loss timer "
+                    + $"{QuicLoss.Timer(Connection)}, deadline {Connection.TimerDeadline()}, now {now})");
             }
 
             ulong deadline = Connection.TimerDeadline();
