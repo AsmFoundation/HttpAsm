@@ -21,6 +21,9 @@
  *   - "hq status": a 404 and a 503 read as OpenSSL's stream resets with those codes, a 204 as an empty body with the FIN;
  *   - "hq deferred": requests answered from another thread after their handlers returned;
  *   - "hq key update": OpenSSL's client updates its keys (SSL_key_update) during a 16 MiB transfer, which completes;
+ *   - "hq key updates back to back": the same with the second update as soon as OpenSSL takes it, which makes OpenSSL
+ *     drop a whole flight of ours for a PTO (M4 step 7c: the hang CI run 48102622921 met, case_key_updates_back_to_back);
+ *     each read of either waits 20 s at most, so a transfer that stops fails its case;
  *   - "hq retry": a server that asks every client for a Retry (HTTPASM_SERVER_QUIC_RETRY): OpenSSL follows it;
  *   - "hq ipv6": a server listening on both families, the client over ::1;
  *   - "hq workers": 32 connections at once to a server of four workers, each request answered, on more than one worker;
@@ -42,6 +45,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 #include <openssl/bio.h>
@@ -252,6 +256,34 @@ static SSL *request(SSL *s, const char *target)
         return NULL;
     }
     return st;
+}
+
+/* read_by: what a stream has, waited for until `deadline` (now_ms's clock) - SSL_poll processing OpenSSL's events
+ * meanwhile, as a blocking read does - so a transfer that stops fails its case at the deadline instead of holding the
+ * program until run.sh kills it (M4 step 7c: CI run 48102622921 lost 600 s so, in the key update case). Returns 1 with
+ * *n octets read; 0 at the stream's FIN or reset, or the connection's end (SSL_get_error and the stream's state tell
+ * which); -1 when nothing came by the deadline. */
+static int read_by(SSL *s, SSL *st, uint8_t *buffer, size_t capacity, size_t *n, uint64_t deadline)
+{
+    for (;;) {
+        uint64_t now = now_ms();
+        if (now >= deadline)
+            return -1;
+        /* The stream readable (data or the FIN) or reset, or the connection ended: either wakes the wait. */
+        SSL_POLL_ITEM items[2];
+        memset(items, 0, sizeof items);
+        items[0].desc = SSL_as_poll_descriptor(st);
+        items[0].events = SSL_POLL_EVENT_R | SSL_POLL_EVENT_ER;
+        items[1].desc = SSL_as_poll_descriptor(s);
+        items[1].events = SSL_POLL_EVENT_EC;
+        struct timeval wait = { (time_t)((deadline - now) / 1000), (suseconds_t)((deadline - now) % 1000 * 1000) };
+        size_t ready = 0;
+        if (SSL_poll(items, 2, sizeof items[0], &wait, 0, &ready) != 1 || (items[1].revents & SSL_POLL_EVENT_EC) != 0)
+            return 0;
+        if (items[0].revents != 0)
+            return SSL_read_ex(st, buffer, capacity, n) == 1 ? 1 : 0;
+        /* (nothing yet: the wait timed out or woke for nothing of ours - the deadline decides) */
+    }
 }
 
 /* answer: reads a stream to its end into a buffer of capacity octets. Returns the octets (*fin 1 at the FIN), or -1 with
@@ -469,43 +501,73 @@ static void case_deferred(SSL_CTX *ctx, uint16_t port)
     finish(s);
 }
 
-static void case_key_update(SSL_CTX *ctx, uint16_t port)
+/* key_updates: a key update case (`name`) - a 16 MiB transfer, read in pieces of 64 KiB at most, each waited for 20 s at
+ * most (read_by), during which OpenSSL's client updates its keys twice (SSL_key_update): first a quarter of the way in,
+ * then once `second` octets came - asked again on every read until OpenSSL takes it, as it refuses an update before the
+ * last one's first packet is acknowledged (RFC 9001 6.1-5#2), each refusal's error cleared (a later SSL_get_error would
+ * read it as the stream's). The transfer completes, every octet checked, the FIN after them. */
+static void key_updates(SSL_CTX *ctx, uint16_t port, const char *name, size_t second)
 {
     const char *why = "no connection";
     enum { SIZE = 16 << 20 };
+    static char stalled[128];
     SSL *s = client(ctx, 0, port, hq_interop, sizeof hq_interop);
     if (s != NULL) {
         char target[32];
         snprintf(target, sizeof target, "/size/%d", SIZE);
         SSL *st = request(s, target);
         size_t got = 0;
-        int updates = 0;
+        int updates = 0, fin = 0;
         why = st ? NULL : "no stream";
-        /* read in pieces; at a quarter and at three quarters of the way, an update asked for */
-        while (why == NULL && got < SIZE) {
-            size_t n = 0;
-            if (SSL_read_ex(st, big + got, SIZE - got < 65536 ? SIZE - got : 65536, &n) != 1) {
-                why = "the transfer failed";
-                break;
-            }
-            got += n;
-            if ((updates == 0 && got >= SIZE / 4) || (updates == 1 && got >= SIZE * 3 / 4)) {
-                if (SSL_key_update(s, SSL_KEY_UPDATE_REQUESTED) == 1)
-                    updates++;
+        while (why == NULL && !fin) {
+            /* the body's next piece; past its end one octet more, which must be the FIN */
+            size_t n = 0, room = SIZE - got < 65536 ? SIZE - got : 65536;
+            int r = read_by(s, st, big + got, room ? room : 1, &n, now_ms() + 20000);
+            if (r < 0) {
+                snprintf(stalled, sizeof stalled, "the transfer stalled 20 s after %zu octets, %d update%s taken", got,
+                         updates, updates == 1 ? "" : "s");
+                why = stalled;
+            } else if (r == 0) {
+                if (SSL_get_error(st, 0) == SSL_ERROR_ZERO_RETURN)
+                    fin = 1;
+                else
+                    why = "the transfer failed";
+            } else if (room == 0) {
+                why = "more than the body";
+            } else {
+                got += n;
+                if ((updates == 0 && got >= SIZE / 4) || (updates == 1 && got >= second)) {
+                    if (SSL_key_update(s, SSL_KEY_UPDATE_REQUESTED) == 1)
+                        updates++;
+                    else
+                        ERR_clear_error();
+                }
             }
         }
-        int fin = 0;
-        uint64_t reset;
-        if (why == NULL && answer(st, big + got, 0, &fin, &reset) != 0)
-            why = "no FIN after the body";
         if (why == NULL)
             why = check_size((long long)got, SIZE, fin, big);
         if (why == NULL && updates < 2)
             why = "OpenSSL took fewer than two key updates";
         SSL_free(st);
     }
-    report("hq key update", why);
+    report(name, why);
     finish(s);
+}
+
+/* The key update cases: the second update three quarters of the way in (the first's long acknowledged, both sides'
+ * previous keys long gone), and back to back - the second as soon as OpenSSL takes it, our answer to the first barely
+ * sent. Back to back, OpenSSL 3.5.9 still waits one PTO before it takes the keys of a third generation (its RX key update
+ * state UPDATING), so it drops our answer to its second update for that long: the whole flight our records hold, lost.
+ * Until M4 step 7c's fix (quic_ack.asm) the server then sent PINGs alone forever, their acknowledgments counted for
+ * nothing - CI run 48102622921 met it in the first case, its second update come soon by chance. */
+static void case_key_update(SSL_CTX *ctx, uint16_t port)
+{
+    key_updates(ctx, port, "hq key update", (16u << 20) / 4 * 3);
+}
+
+static void case_key_updates_back_to_back(SSL_CTX *ctx, uint16_t port)
+{
+    key_updates(ctx, port, "hq key updates back to back", 0);
 }
 
 static void case_retry(SSL_CTX *ctx)
@@ -749,6 +811,7 @@ int main(void)
     case_status(ctx, port);
     case_deferred(ctx, port);
     case_key_update(ctx, port);
+    case_key_updates_back_to_back(ctx, port);
     case_alpn(ctx, port);
     httpasm_server_destroy(server);
     case_retry(ctx);

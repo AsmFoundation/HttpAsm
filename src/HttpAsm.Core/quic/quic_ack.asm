@@ -469,7 +469,11 @@ ha_quic_ack_write:
 ; acknowledged (quic_cc.asm's ha_quic_ecn_acked: B.7, RFC 9000 13.4.2.1-5), the losses (B.8's
 ; congestion events: quic_loss.asm), then the window's growth (B.5) by the recovery period those left -
 ; (5c) told the frame's space and whether the frame took an RTT sample (HyStart++'s rounds and samples:
-; RFC 9406 4.2).
+; RFC 9406 4.2). (M4 step 7c) A frame that moved the Application space's largest acknowledged to a
+; packet with no record - one the full ring let go unrecorded, a PTO's PING above all - newly
+; acknowledged that packet as surely as a recorded one, and runs the same rest of A.7: with nothing
+; else to count it, the probe that proves every packet before it lost would leave those packets in
+; flight forever (the hang below .recovery tells).
 ;   In: rbx the connection, esi the space, rdx the frame (v1 Largest Acknowledged, v2 ACK Delay, v3
 ;   the count, v4 First ACK Range, data/length the ranges - httpasm_quic_frame_read checked them).
 ;   Out: eax 0, or -HTTPASM_QUIC_PROTOCOL_VIOLATION for an acknowledgment of a packet number we
@@ -651,7 +655,29 @@ ha_quic_ack_in:
     ; by this frame, none - its period began now, after every packet the frame acknowledges was sent;
     ; reset by persistent congestion (to none), all of it.
     cmp     qword [rsp], 0
+    jne     .newly_acked
+    ; (M4 step 7c) Nothing recorded newly acknowledged, yet the frame moved the Application space's largest
+    ; acknowledged: that packet has no record. Its record, had it one, is still in the ring unreleased - every way
+    ; out of this ring releases a record first (acknowledged, or lost: always below the largest acknowledged
+    ; then), and a refused 0-RTT's dropped records were refused above (.early_end) - so the walk would have
+    ; released it. It went while the ring was full (ha_quic_sent's .unrecorded): when every record is a packet the
+    ; peer never got, the only ack-eliciting packets left to send are the PTO's PINGs, unrecorded. A.7 counts
+    ; such a packet newly acknowledged like any other (largest_acked moved with it above), so recovery runs:
+    ; the losses against the new largest acknowledged - the whole ring's, the records freed and their frames
+    ; queued again -, the PTO's backoff reset, the timer armed. Without this the sender sent nothing but PINGs
+    ; at a doubling interval while the peer acknowledged each one, forever: OpenSSL 3.5.9's QUIC client in
+    ; tests/interop/hqossl.c's key update case, its second update soon after its first, dropped one PTO of our
+    ; packets (256: the whole ring) under keys it was not yet taking - CI run 48102622921 hung there 600 s.
+    ; What the packet cannot give stays untaken: no RTT sample (no send time), no octets for the window, no
+    ; marked packet for ECN's count (its counts are judged by what is known: a CE grown at send time 0 is
+    ; inside any recovery period, no event). The Initial and Handshake rings drop their oldest record when
+    ; full (taken for lost even above the largest acknowledged), so there a record missing may be one dropped -
+    ; A.7 ignores a late acknowledgment of a packet declared lost, and so does this, by the space.
+    cmp     ebp, QS_APPLICATION
+    jne     .compact
+    cmp     qword [rsp + 40], 0
     je      .compact
+.newly_acked:
     mov     rax, [rbx + ha_quic_conn.recovery_start]
     mov     [rsp + 48], rax
     cmp     qword [rsp + 40], 0

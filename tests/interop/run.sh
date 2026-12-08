@@ -80,8 +80,9 @@
 # (OSSL_QUIC_client_method, blocking) against it over real UDP sockets on loopback: a request, 32 MiB
 # on one stream (its rate printed as a "record" line, not judged), 64 streams at once, statuses
 # other than 2xx read as stream resets with the status as their code, answers from another
-# thread, OpenSSL's key updates mid-transfer, a server asking for a Retry, IPv6, 32 connections at
-# once across four workers, an ALPN no server protocol matches, and an idle connection closed by
+# thread, OpenSSL's key updates mid-transfer - spaced, and (M4 step 7c) back to back, which makes
+# OpenSSL drop a whole flight of ours for a PTO -, a server asking for a Retry, IPv6, 32 connections
+# at once across four workers, an ALPN no server protocol matches, and an idle connection closed by
 # the server's stop. TLS 1.3 alone, as quictls.
 #
 # And (M4 step 7c) the server's HTTP/3 - the peer "h3ossl": tests/interop/h3ossl.c runs our server

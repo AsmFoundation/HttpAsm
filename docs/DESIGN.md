@@ -7979,6 +7979,25 @@ and the approved architecture review of that day, section 1):
           and the loss-only frees (O10, L5) in a scenario that loses packets.
         - *Found beside 7c, not 7c's:* HTTP/2 drops a caller's NEVER_INDEXED - `ha_h2_respond`'s field records write a
           dword of 0 over the id and the flags together - fixed in a commit of its own.
+        - *Found by 7c's CI run, not 7c's: a whole flight lost hung the sender for good.* CI run 48102622921 hung 600 s in
+          hqossl's "hq key update". OpenSSL 3.5.9's client takes its second key update as soon as the first one's packet
+          is acknowledged, but takes the keys of a third generation only one PTO after it saw the second's (its RX key
+          update state UPDATING); until then it drops what we send under them - our answer to its update, the whole
+          flight. Here that was 256 packets, the Application ring's every record. The PTO's probes then went
+          unrecorded (`ha_quic_sent`: the ring keeps every record it has), PINGs alone, and their acknowledgment counted
+          for nothing: `ha_quic_ack_in` ran A.7's rest only for a record newly acknowledged, so no loss was ever
+          declared, no record freed, and the backoff never reset - PINGs every 26 ms, 52, 104 ... 6.7 s while OpenSSL
+          acknowledged each one and the connection never idled out. Any loss of a whole flight would have done the same.
+          The fix: a frame that moves the Application space's largest acknowledged to a packet without a record newly
+          acknowledged that packet (no record can have left that ring unreleased), so the losses, the backoff's reset
+          and the timer follow, as RFC 9002 A.7 has them for every packet sent; no RTT sample (no send time). Reproduced
+          here by bringing the second update closer (3 of 3 runs hung at gaps of 0 to 2 MiB; CI's runner had met it at
+          the usual 8 MiB by chance); with the fix 300 of 300 cases passed at gaps of 0 to 8 MiB, the back-to-back
+          ones in 120-140 ms (one PTO of loss and slow start again) against about 100. Proved by
+          `QuicRecoveryTests.ResumesOnceAnUnrecordedProbeIsAcknowledged` (a flight of 16 lost, 1 or 3 PTOs, the
+          probes acknowledged: the ring declared lost, the stream's octets sent again and acknowledged to the FIN; its
+          backoff stays 1 and 3 on the old code) and hqossl's new "hq key updates back to back" (it stalls on the old
+          code, then fails at its 20 s read deadline: no read in hqossl's key update cases waits longer now).
         - *Found beside 7c:* `httpasm_exchange_refuse` would have posted an HTTP/3 refusal through HTTP/2's path - which
           reads the worker at a TCP connection's offset - crashing at its first test; the refusal now names its kind
           and the worker by the connection's kind. `TriesAnotherPortWhenTheUdpSideIsTaken` (12645a97): a squatter's
