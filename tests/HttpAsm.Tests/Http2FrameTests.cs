@@ -2326,6 +2326,12 @@ public sealed class Http2FrameTests
     /// octets moves exactly 1,000 octets in all - the resume stops when the window is spent,
     /// whichever stream it reached - and a large one lets both finish, intact.
     /// </summary>
+    /// <remarks>
+    /// Each count waits for its octets first (<see cref="ReadDataUpTo"/>), then for a silence:
+    /// counting only what came before the first silence took a server slowed past it - a loaded
+    /// machine, a collection's pause - for one that sent nothing (Expected 65535, Actual 0: a
+    /// full suite run on io_uring, 2026-12-08).
+    /// </remarks>
     [Fact]
     [Requirement("RFC9113-6.9.1-2#1", "RFC9113-6.9-11")]
     public void SharesTheConnectionWindowBetweenWaitingAnswers()
@@ -2336,17 +2342,15 @@ public sealed class Http2FrameTests
         c.SendRequest(1, path: "/big");
         c.SendRequest(3, path: "/big");
 
-        // Everything the server sends until it falls silent: both heads, and DATA up to the
-        // connection's window (the other stream's HEADERS can come after the last DATA).
-        int received = c.FramesWithin(300).Where(f => f.Type == Data).Sum(f => f.Payload.Length);
+        // Both heads and DATA up to the connection's window, then nothing more until the
+        // server falls silent (the other stream's HEADERS can come after the last DATA).
+        int received = ReadDataUpTo(c, 65535);
+        received += c.FramesWithin(300).Where(f => f.Type == Data).Sum(f => f.Payload.Length);
 
         Assert.Equal(65535, received);
         c.SendU32(WindowUpdate, 0, 1000);
-        int moved = 0;
-        foreach (H2Frame frame in c.FramesWithin(200))
-        {
-            moved += frame.Type == Data ? frame.Payload.Length : 0;
-        }
+        int moved = ReadDataUpTo(c, 1000);
+        moved += c.FramesWithin(200).Where(f => f.Type == Data).Sum(f => f.Payload.Length);
 
         Assert.Equal(1000, moved);
         c.SendU32(WindowUpdate, 0, 0x7FFF0000);
@@ -2451,5 +2455,32 @@ public sealed class Http2FrameTests
     {
         c.Expect(Headers, stream);
         return int.Parse(c.Decoded[stream].First(f => f.Name == ":status").Value, System.Globalization.CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>
+    /// Reads frames until their DATA carries at least the octets given, and returns the DATA
+    /// octets read: a wait that ends with the data, bounded by the client's receive timeout, not
+    /// with a silence - so a server slowed by a loaded machine is not taken for one that sent
+    /// nothing. Frames of other types are read and checked as every frame is, and not counted.
+    /// </summary>
+    /// <remarks>
+    /// Footgun: it stops at a frame's end, not at the octet - the frame that reaches the count is
+    /// read whole, so more than asked comes back when a frame crosses it (a server that overruns
+    /// a window shows up so, in the caller's count).
+    /// </remarks>
+    /// <param name="c">The connection.</param>
+    /// <param name="octets">The DATA octets to wait for.</param>
+    /// <returns>The DATA octets read: at least octets, unless the server closed first.</returns>
+    /// <exception cref="System.Net.Sockets.SocketException">Nothing arrived within the client's receive timeout (5 s).</exception>
+    /// <exception cref="InvalidDataException">A frame broke a sending rule.</exception>
+    private static int ReadDataUpTo(H2Connection c, int octets)
+    {
+        int read = 0;
+        while (read < octets && c.ReadFrame() is H2Frame frame)
+        {
+            read += frame.Type == Data ? frame.Payload.Length : 0;
+        }
+
+        return read;
     }
 }
