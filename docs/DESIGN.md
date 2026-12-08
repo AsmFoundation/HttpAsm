@@ -7613,7 +7613,7 @@ and the approved architecture review of that day, section 1):
           test of the core's now reaches it every run). And the QUIC server tests' clients now acknowledge what they took
           before they go: a stop otherwise waited its whole grace for the acknowledgment of an answer that never came -
           `QuicServerTests` ran in 36 s instead of about 200.
-        - *Proven by* `QuicServerTests` (54 tests, 76 cases) and `QuicServerHeapTests` (2, run alone: their measure is
+        - *Proven by* `QuicServerTests` (55 tests, 77 cases) and `QuicServerHeapTests` (2, run alone: their measure is
           the whole process's heap) over the core's own client on real UDP sockets
           (`QuicServerHarness`: clients that migrate, several connections on one socket, UDP_SEGMENT trains, raw datagrams)
           - requests answered, deferred, ring-delivered and refused; resets both ways; migration twice; versions 1 and 2

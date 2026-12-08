@@ -324,6 +324,44 @@ public sealed class QuicServerTests
         Assert.Equal("from another thread", Encoding.ASCII.GetString(client.Answer(stream).Body));
     }
 
+    /// <summary>A request whose FIN comes after its line, in a frame of its own, while the exchange is deferred: the FIN
+    /// is taken and the stream kept for the answer still to come (hq.asm's hq_settle leaves a stream owed an answer -
+    /// HQS_DEFERRED - where it is), and the answer, when it comes, is written with its FIN. The client writes the line
+    /// with no FIN, waits until the handler deferred it, then writes the FIN alone. (Reached by chance before, when a
+    /// client's FIN happened to leave in a datagram after its line's - which a coverage run may or may not see.)</summary>
+    /// <returns>A task.</returns>
+    [Fact]
+    public async Task WaitsForADeferredAnswerWhenTheFinComesAfterTheLine()
+    {
+        Platform.RequireLinuxX64();
+        using var quic = new QuicServerConfig();
+        var deferred = new TaskCompletionSource<Exchange>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var server = new TestServer(x =>
+        {
+            Assert.Equal(0, x.Defer());
+            deferred.SetResult(x);
+        }, workers: 1, edit: quic.Options());
+        using var world = HqWorld();
+        using var client = new QuicUdpClient(world, server.Port);
+        Assert.True(client.Connect());
+        long opened = client.Connection.OpenStream();
+        Assert.True(opened >= 0);
+        ulong stream = (ulong)opened;
+        Assert.Equal(0, client.Connection.Write(stream, Encoding.ASCII.GetBytes("GET /fin-later\r\n")));
+        client.Flush();
+        client.Pump(() => deferred.Task.IsCompleted, what: "the deferral");
+        Assert.Equal(0, client.Connection.Write(stream, [], fin: true));   // the FIN alone, the exchange deferred
+        client.Flush();
+        client.Run(100);                                            // taken by the server: the stream kept, still owed
+        Exchange held = await deferred.Task;
+        Assert.Equal(0, await Task.Run(() => held.Respond(200, "after the fin"), TestContext.Current.CancellationToken));
+        client.Pump(() => client.Answered(stream), what: "the answer");
+        (byte[] body, bool fin, ulong? reset) = client.Answer(stream);
+        Assert.Null(reset);
+        Assert.True(fin);
+        Assert.Equal("after the fin", Encoding.ASCII.GetString(body));
+    }
+
     /// <summary>A deferred exchange whose client reset its stream meanwhile: the answer, when it comes, is dropped (the
     /// stream was detached), and the connection serves on - its other exchange still owed among them, so that a stop then
     /// waits for it (the dropped answer's stream, off the connection's list since its reset, leaves the list as it was)
