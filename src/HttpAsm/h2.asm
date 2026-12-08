@@ -2531,7 +2531,8 @@ h2_bad_request:
 ; the rest waits on the stream (a copy) for WINDOW_UPDATE or a SETTINGS change.
 ;   The fields are checked with HTTP/1.1's response rules plus Upgrade (the core's
 ;   ha_check_fields): one set of rules for every version. Names go out lower-cased (RFC
-;   9113 8.2). The library adds :status, date (unless given) and content-length (except for
+;   9113 8.2), their flags kept (a NEVER_INDEXED field goes as HPACK's never-indexed literal,
+;   RFC 7541 6.2.3). The library adds :status, date (unless given) and content-length (except for
 ;   1xx, 204 and 304). HEAD and the bodiless statuses end the stream on HEADERS.
 ;   In: rdi = conn, rsi = stream, edx = status (200-599), rcx = fields, r8d = count, r9 = body,
 ;   [rsp + 8] = the body's length. Out: eax = 0 (also when the stream is gone: the answer is
@@ -2657,6 +2658,7 @@ ha_h2_respond:
     mov     ecx, 7
     lea     rdx, [rsp + R_DIGITS]
     mov     r8d, 3
+    xor     r9d, r9d                        ; the library's own fields carry no flags
     call    .item
     ; date, the worker's (unless the caller gave one).
     test    r15d, r15d
@@ -2666,6 +2668,7 @@ ha_h2_respond:
     mov     rdx, [rbx + conn.worker]
     lea     rdx, [rdx + worker.date]
     mov     r8d, 29
+    xor     r9d, r9d
     call    .item
 .dated:
     ; Bodiless statuses, and HEAD (which keeps content-length: what GET would send).
@@ -2695,6 +2698,7 @@ ha_h2_respond:
     mov     rdx, rdi
     lea     rsi, [rel s_content_length]
     mov     ecx, 14
+    xor     r9d, r9d
     call    .item
     jmp     .caller_fields
 .bodiless:
@@ -2731,6 +2735,7 @@ ha_h2_respond:
     add     rbp, rcx
     mov     rdx, [r15 + httpasm_field.value]
     mov     r8d, [r15 + httpasm_field.value_length]
+    movzx   r9d, word [r15 + httpasm_field.flags]   ; the caller's flags: NEVER_INDEXED and NO_INDEX reach the encoder
     call    .item
     add     r15, httpasm_field_size
     dec     r14d
@@ -2848,7 +2853,12 @@ ha_h2_respond:
     pop     rbx
     ret
 ; .item: one more record in the list: rsi = name, ecx = its length, rdx = value, r8d = its
-; length (a local routine of ha_h2_respond: rsp is 8 below its frame). Clobbers rax, rdi.
+; length, r9w = its flags (a local routine of ha_h2_respond: rsp is 8 below its frame). The
+; flags are the caller's own (0 for the library's fields): HPACK's encoder writes a
+; NEVER_INDEXED field as a never-indexed literal (RFC 7541 6.2.3) and keeps a NO_INDEX one out
+; of the table. (Until M4 step 7c's mutation testing found it, a dword of 0 went over the id
+; and the flags together, and every caller's NEVER_INDEXED was dropped - HTTP/3's twin,
+; h3_answer's .item, kept them.) Clobbers rax, rdi.
 .item:
     mov     eax, [rsp + 8 + R_ITEMS]
     mov     rdi, rax
@@ -2858,7 +2868,8 @@ ha_h2_respond:
     mov     [rdi + httpasm_field.value], rdx
     mov     [rdi + httpasm_field.name_length], ecx
     mov     [rdi + httpasm_field.value_length], r8d
-    mov     dword [rdi + httpasm_field.id], 0
+    mov     word [rdi + httpasm_field.id], 0
+    mov     [rdi + httpasm_field.flags], r9w
     mov     dword [rdi + httpasm_field.reserved], 0
     inc     dword [rsp + 8 + R_ITEMS]
     ret

@@ -191,6 +191,34 @@ public sealed class Http2FrameTests
     }
 
     /// <summary>
+    /// A field the handler flags HTTPASM_FIELD_FLAG_NEVER_INDEXED goes out as HPACK's never-indexed
+    /// literal (RFC 7541 6.2.3), which the client's decoder reports as the same flag - on a second
+    /// answer too, the field never having entered the table; a field without the flag comes without
+    /// it. (Until M4 step 7c, ha_h2_respond wrote a dword of 0 over each record's id and flags, and
+    /// every caller's NEVER_INDEXED was dropped: found beside the HTTP/3 engine's mutation testing,
+    /// whose answers kept the flag.)
+    /// </summary>
+    [Fact]
+    [Requirement("RFC7541-6.2.3-p6#1")]
+    public void KeepsTheNeverIndexedFlag()
+    {
+        Platform.RequireLinuxX64();
+        using var server = new TestServer(x => x.RespondFlagged(200, "ok"u8.ToArray(),
+            ("X-Secret", "s3cr3t", (ushort)Abi.FieldNeverIndexed), ("X-Plain", "plain", (ushort)0)));
+        using var c = new H2Connection(server.Port);
+        foreach (int stream in new[] { 1, 3 })
+        {
+            c.SendRequest(stream);
+            H2Response response = c.ReadResponse(stream);
+            Assert.Equal(200, response.Status);
+            HpackField secret = Assert.Single(response.Fields, f => f.Name == "x-secret");
+            Assert.Equal("s3cr3t", secret.Value);
+            Assert.Equal(Abi.FieldNeverIndexed, secret.Flags & Abi.FieldNeverIndexed);
+            Assert.Equal(0, Assert.Single(response.Fields, f => f.Name == "x-plain").Flags & Abi.FieldNeverIndexed);
+        }
+    }
+
+    /// <summary>
     /// Unknown frame types are discarded, unknown flags and the reserved bit are ignored, and
     /// unknown error codes trigger nothing special: the connection works on.
     /// </summary>
