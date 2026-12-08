@@ -123,6 +123,85 @@ public sealed partial class H3ServerTests
         Assert.Equal(0UL, (pairs[3].Id - 0x21) % 0x1f);
     }
 
+    /// <summary>
+    /// Cookies split over several field lines (RFC 9114 4.2.1: allowed, for compression) reach the handler as one field,
+    /// joined with "; " where the first one stood - a context other than HTTP/2 or HTTP/3 gets one byte string
+    /// (RFC9114-4.2.1-2#2) -, the other fields kept around it in their order; one cookie stays as it came. (M4 step 7c's
+    /// coverage gate found the join, keep.inc's - HTTP/2's since M1, shared with HTTP/3 since 7c -, never run for HTTP/3:
+    /// no test of it had split a cookie.)
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9114-4.2.1-2#2")]
+    public void JoinsSplitCookies()
+    {
+        Platform.RequireLinuxX64();
+        using var quic = H3Config();
+        Exchange? seen = null;
+        using var server = new TestServer(x =>
+        {
+            seen = x;
+            x.Respond(200, "ok");
+        }, workers: 1, edit: quic.Options());
+        using var client = new H3Client(server.Port);
+        Assert.True(client.Connect());
+        Assert.Equal(200, client.Exchange(H3Client.Request("GET", "/", ("cookie", "a=1"), ("x-mid", "m"), ("cookie", "b=2"),
+            ("cookie", "c=3"))).Code);
+        Assert.Equal([("cookie", "a=1; b=2; c=3"), ("x-mid", "m")], seen!.Fields.Select(f => (f.Name, f.Value)));
+        Assert.Equal(200, client.Exchange(H3Client.Request("GET", "/", ("cookie", "solo"), ("x-after", "z"))).Code);
+        Assert.Equal([("cookie", "solo"), ("x-after", "z")], seen!.Fields.Select(f => (f.Name, f.Value)));
+    }
+
+    /// <summary>
+    /// Trailers whose field lines are QPACK static table references - cache-control: no-cache, name and value both the
+    /// table's text (RFC 9204 Appendix A) - reach the handler as they came, beside a literal one: the copy into the
+    /// stream's own memory moves the pointers into the worker's scratch and keeps those into the table's text
+    /// (keep.inc's REBASE_TAIL, both sides; M4 step 7c's coverage gate found the keeping side never run for HTTP/3: every
+    /// trailer of its tests had been a literal).
+    /// </summary>
+    [Fact]
+    public void KeepsTrailersFromTheStaticTable()
+    {
+        Platform.RequireLinuxX64();
+        using var quic = H3Config();
+        Exchange? seen = null;
+        using var server = new TestServer(x =>
+        {
+            seen = x;
+            x.Respond(200, "ok");
+        }, workers: 1, edit: quic.Options());
+        using var client = new H3Client(server.Port);
+        Assert.True(client.Connect());
+        H3Answer answer = client.Exchange(H3Client.Request("POST", "/up"), "body"u8.ToArray(),
+            [new("cache-control", "no-cache"), new("x-sum", "42")]);
+        Assert.Equal(200, answer.Code);
+        Assert.Equal([("cache-control", "no-cache"), ("x-sum", "42")], seen!.Trailers.Select(t => (t.Name, t.Value)));
+    }
+
+    /// <summary>
+    /// A request whose scheme has no mandatory authority component and names none carries neither :authority nor Host
+    /// (RFC9114-4.3.1-4#4: it must not), and is taken: the handler sees its scheme and no authority (null), the kept
+    /// head's authority pointer left NULL - the one of keep.inc's request pointers that may be (the method and the
+    /// target never are; the scheme is, for CONNECT). (M4 step 7c's coverage gate found that skip never run for HTTP/3.)
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9114-4.3.1-4#4")]
+    public void TakesARequestWithNoAuthority()
+    {
+        Platform.RequireLinuxX64();
+        using var quic = H3Config();
+        Exchange? seen = null;
+        using var server = new TestServer(x =>
+        {
+            seen = x;
+            x.Respond(200, "ok");
+        }, workers: 1, edit: quic.Options());
+        using var client = new H3Client(server.Port);
+        Assert.True(client.Connect());
+        H3Answer answer = client.Exchange([new(":method", "GET"), new(":scheme", "foo"), new(":path", "/no-authority")]);
+        Assert.Equal(200, answer.Code);
+        Assert.Equal(("foo", (string?)null, "/no-authority"), (seen!.Scheme, seen.Authority, seen.Target));
+    }
+
     /// <summary>A POST's body in several DATA frames and its trailers reach the handler whole (content-length kept); a
     /// HEAD's answer keeps content-length and carries no DATA; 204 carries neither.</summary>
     [Fact]
