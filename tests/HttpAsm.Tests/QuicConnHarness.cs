@@ -34,6 +34,10 @@ internal static class QuicApi
     /// configurations take unless a test sets another, so DPLPMTUD searches nothing on their IPv4 paths.</summary>
     public const uint MtuMin = 1228;
 
+    /// <summary>HTTPASM_QUIC_CONTEXT_MAX (M4 step 7c): a server configuration's application context, octets at
+    /// most.</summary>
+    public const uint ContextMax = 256;
+
     /// <summary>HTTPASM_QUIC_EVENT_NEW_ID (4c): an ID of ours the peer may address now; A its sequence number.</summary>
     public const uint EventNewId = 11;
 
@@ -726,7 +730,20 @@ internal sealed unsafe class QuicEndpoint : IDisposable
         }
     }
 
-    /// <summary>httpasm_quic_session_save of one ticket.</summary>
+    /// <summary>
+    /// (M4 step 7c) Every session a client's tickets made, saved as their SESSION event came - httpasm_quic_session_save of
+    /// each of the event's tickets, in order, inside the call that reported it - and the one a test resumes with. The
+    /// pending tickets' octets lie in the datagram that carried them (or TLS's reassembly of CRYPTO data), and
+    /// <see cref="Receive(byte[], ulong, QuicPath?, int, uint)"/> frees its native copy of a datagram as the call returns:
+    /// a <see cref="SaveSession"/> made after it reads freed memory, which holds the ticket only until the allocator gives
+    /// it out again (the HTTP/3 0-RTT test's first connection took a few datagrams more before its save, and resumed with a
+    /// ticket of another allocation's octets: the server could not open it, and the handshake went full).
+    /// </summary>
+    public List<byte[]> Sessions { get; } = [];
+
+    /// <summary>httpasm_quic_session_save of one ticket, now. Footgun: after the call that reported the SESSION event has
+    /// returned, the ticket's octets are freed memory (<see cref="Sessions"/>): only the refusals - an index past the
+    /// count, a server connection, too little room, none of which reads the ticket - are safe to test this way later.</summary>
     /// <param name="index">The ticket's index.</param>
     /// <param name="capacity">The room given.</param>
     /// <returns>The session, or null when refused.</returns>
@@ -916,6 +933,7 @@ internal sealed unsafe class QuicEndpoint : IDisposable
             for (long i = 0; i < answer; i++)
             {
                 QuicEvent e = events[i];
+                KeepSessions(e);
                 Observe?.Invoke(e);
                 if (AutoConsume && e.Kind == QuicApi.EventStream && e.Length > 0
                     && Native.QuicStreamConsumed(connection, e.A, e.Length) != 0)
@@ -931,6 +949,7 @@ internal sealed unsafe class QuicEndpoint : IDisposable
         for (long i = 0; i < answer; i++)
         {
             QuicEvent e = events[i];
+            KeepSessions(e);
             Observe?.Invoke(e);
             byte[]? data = e.Data is null ? null : new ReadOnlySpan<byte>(e.Data, (int)e.Length).ToArray();
             seen.Add(new QuicSeen(e.Kind, e.Flags, e.A, e.B, data, e.Length));
@@ -946,6 +965,30 @@ internal sealed unsafe class QuicEndpoint : IDisposable
             }
         }
         return seen;
+    }
+
+    /// <summary>(7c) A SESSION event's tickets saved into <see cref="Sessions"/> while the call that reported it still holds
+    /// the datagram they lie in (the event's a is how many: TLS forgets earlier ones as each CRYPTO chunk comes, so every
+    /// event's tickets are new). A ticket the library refuses to save adds nothing - a test of such a ticket reads the
+    /// refusal from <see cref="SaveSession"/> itself. Any other event: nothing.</summary>
+    /// <param name="e">The event as the library wrote it.</param>
+    private void KeepSessions(QuicEvent e)
+    {
+        if (e.Kind != QuicApi.EventSession)
+        {
+            return;
+        }
+
+        for (ulong i = 0; i < e.A; i++)
+        {
+            // 128 KiB: room for the largest ticket a NewSessionTicket carries (2^16 - 1 octets) with the session's header
+            // and the server's transport parameters - so no room is never why a ticket is missing here
+            byte[]? session = SaveSession((int)i, capacity: 1 << 17);
+            if (session is not null)
+            {
+                Sessions.Add(session);
+            }
+        }
     }
 
     /// <summary>Wipes a started connection and frees everything.</summary>

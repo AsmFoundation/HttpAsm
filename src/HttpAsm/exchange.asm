@@ -3,6 +3,9 @@
 ; either at once (inside the handler) or later from any thread (after httpasm_exchange_defer).
 ; (M4 step 6b) A third kind of exchange, EK_QUIC (exchange.kind): an application's over QUIC
 ; (hq-interop's), whose answers hq.asm writes on the worker's thread or posts to it from another.
+; (M4 step 7c) A fourth, EK_H3: HTTP/3's, answered as HTTP/2's are - checked by the same rules, written by
+; h3.asm on the worker's thread, or posted to it with copies of the fields and body (its QPACK encoder is
+; the connection's, the worker's alone).
 ;
 ; At once: the response is written straight into the connection's output buffer, on the
 ; worker's thread. Later: the caller's thread serializes the response itself (the writer is
@@ -18,6 +21,8 @@ default rel
 extern ha_notify_worker
 extern ha_hq_respond                        ; hq.asm (M4 step 6b): an hq-interop answer on the worker's thread
 extern ha_hq_post                           ; hq.asm: one from another thread, posted to the worker
+extern ha_h3_respond                        ; h3.asm (M4 step 7c): an HTTP/3 answer on the worker's thread
+extern ha_h3_post                           ; h3.asm: one from another thread, checked, then posted to the worker
 
 section .text
 
@@ -46,7 +51,7 @@ align 16
 httpasm_exchange_tls:
     mov     rax, [rdi + exchange.conn]      ; the HTTP/1.1 connection's, or an HTTP/2 stream's
     cmp     dword [rdi + exchange.kind], EK_QUIC
-    je      .quic
+    jae     .quic                           ; (EK_QUIC and EK_H3: both over QUIC)
     mov     rax, [rax + conn.tls]
     ret
 .quic:
@@ -164,6 +169,8 @@ httpasm_exchange_respond:
     mov     eax, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_STATUS)
     jmp     .out
 .dispatch:
+    cmp     dword [rbx + exchange.kind], EK_H3
+    je      .h3                             ; (M4 step 7c: past the CONNECT rule, which HTTP/3 shares)
     cmp     dword [rbx + exchange.state], X_IN_HANDLER
     jne     .later
 
@@ -444,6 +451,43 @@ httpasm_exchange_respond:
     mov     eax, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_STATUS)
     jmp     .out
 
+.h3:
+    ; (M4 step 7c) HTTP/3: inside the handler the answer is written now (h3.asm's ha_h3_respond: HTTP/2's rules, its
+    ; errors the caller's to fix), else claimed as every answer is and posted (ha_h3_post checks it on this thread
+    ; first, so its errors come back here too, and the exchange may be answered again).
+    cmp     dword [rbx + exchange.state], X_IN_HANDLER
+    jne     .h3_later
+    mov     rdi, rbx
+    movzx   esi, r12w
+    mov     rdx, r13
+    mov     ecx, r14d
+    mov     r8, r15
+    mov     r9, rbp
+    call    ha_h3_respond
+    test    eax, eax
+    jnz     .out                            ; nothing written: answerable again
+    mov     dword [rbx + exchange.state], X_RESPONDED
+    jmp     .out
+.h3_later:
+    mov     eax, X_DEFERRED
+    mov     ecx, X_POSTED
+    lock cmpxchg [rbx + exchange.state], ecx
+    jz      .h3_claimed
+    mov     eax, -EINVAL                    ; answered already, or never deferred
+    jmp     .out
+.h3_claimed:
+    mov     rdi, rbx
+    movzx   esi, r12w
+    mov     rdx, r13
+    mov     ecx, r14d
+    mov     r8, r15
+    mov     r9, rbp
+    call    ha_h3_post
+    test    eax, eax
+    jz      .out
+    mov     dword [rbx + exchange.state], X_DEFERRED   ; nothing posted: it may be answered again
+    jmp     .out
+
 .no_memory:
     mov     dword [rbx + exchange.state], X_DEFERRED
     mov     eax, -ENOMEM
@@ -466,7 +510,9 @@ httpasm_exchange_respond:
 ;   refusals are - its reason phrase as text/plain (RFC9110-15.5-1#1, 15.6-1#1, RFC6585-4-p2#1)
 ;   - and, when retry_after is not 0, Retry-After: retry_after seconds (RFC 9110 10.2.3); HTTP/2
 ;   resets the stream with REFUSED_STREAM (RFC 9113 8.7: not processed, so the client may retry
-;   it, a POST included), whatever the status - a status would tell the client it was handled.
+;   it, a POST included), whatever the status - a status would tell the client it was handled;
+;   (M4 step 7c) HTTP/3 likewise resets our side of the stream with H3_REQUEST_REJECTED
+;   (RFC9114-4.1.1-3), posted as HTTP/2's is.
 ;   Inside the handler or after httpasm_exchange_defer, from any thread; once, as an answer is.
 ;   HTTP/2's reset is posted, inside the handler too (the stream's state is the worker's: it
 ;   resets the stream at its turn's end, ha_h2_completion reading status 0 as the refusal), so a
@@ -481,7 +527,9 @@ httpasm_exchange_respond:
 XR_FIELDS   equ 0       ; httpasm_field[2] (64): Content-Type when the status has a phrase, Retry-After
 XR_DIGITS   equ 64      ; Retry-After's value: up to 10 digits (a uint32_t), ending at XR_DIGITS + 10
 XR_STATE    equ 76      ; HTTP/2: the state the claim found, restored if no memory is left
-XR_FRAME    equ 80      ; entered at 8 past 16, one push: 80 more leaves rsp aligned for the calls
+XR_KIND     equ 80      ; (M4 step 7c) the posted refusal's completion.kind: EK_TCP (HTTP/2) or EK_H3
+XR_WORKER   equ 88      ; (7c) the worker it is posted to: its connection's, by the connection's kind
+XR_FRAME    equ 96      ; entered at 8 past 16, one push: 96 more leaves rsp aligned for the calls
 
 global httpasm_exchange_refuse:function (httpasm_exchange_refuse.end - httpasm_exchange_refuse)
 align 16
@@ -495,6 +543,8 @@ httpasm_exchange_refuse:
     jae     .invalid                        ; not a client or server error: no refusal
     cmp     dword [rbx + exchange.kind], EK_QUIC
     je      .quic
+    cmp     dword [rbx + exchange.kind], EK_H3
+    je      .h3
     cmp     qword [rbx + exchange.stream], 0
     jne     .h2
     ; HTTP/1.1: an ordinary answer, so httpasm_exchange_respond decides the rest (now or posted,
@@ -551,7 +601,23 @@ httpasm_exchange_refuse:
     call    httpasm_exchange_respond        ; esi, ecx, r8, r9 as set; its answer is this function's
     jmp     .out
 
+.h3:
+    ; (M4 step 7c) HTTP/3 refuses as HTTP/2 does, its completion of its own kind: the worker resets
+    ; our side of the stream with H3_REQUEST_REJECTED (h3.asm's ha_h3_completion: RFC 9114 4.1.1's
+    ; code for a request nothing processed, which the client may send again). Its .conn is a QUIC
+    ; connection (qconn), whose worker sits where a TCP connection's does not: each kind names its
+    ; worker here, and the post below takes it from the frame.
+    mov     dword [rsp + XR_KIND], EK_H3
+    mov     rax, [rbx + exchange.conn]
+    mov     rax, [rax + qconn.worker]
+    mov     [rsp + XR_WORKER], rax
+    jmp     .claim
 .h2:
+    mov     dword [rsp + XR_KIND], EK_TCP
+    mov     rax, [rbx + exchange.conn]
+    mov     rax, [rax + conn.worker]
+    mov     [rsp + XR_WORKER], rax
+.claim:
     ; Claimed first, as an answer is, so a refusal cannot race another thread's answer: from
     ; X_DEFERRED (any thread) or X_IN_HANDLER (only the handler's own thread holds that state).
     mov     eax, X_DEFERRED
@@ -568,7 +634,8 @@ httpasm_exchange_refuse:
     test    rax, rax
     jz      .no_memory
     ; The refusal's completion: status 0 (no answer has it), nothing else to carry.
-    mov     dword [rax + completion.kind], EK_TCP   ; (6b: its kind, beside .stream)
+    mov     ecx, [rsp + XR_KIND]
+    mov     [rax + completion.kind], ecx    ; (6b: its kind, beside .stream; 7c: HTTP/3's own)
     mov     rcx, [rbx + exchange.conn]
     mov     [rax + completion.conn], rcx
     mov     rcx, [rbx + exchange.stream]
@@ -582,8 +649,7 @@ httpasm_exchange_refuse:
     mov     [rax + completion.status], ecx
     mov     [rax + completion.field_count], ecx
     mov     rdx, rax
-    mov     rcx, [rbx + exchange.conn]
-    mov     rdi, [rcx + conn.worker]
+    mov     rdi, [rsp + XR_WORKER]
 .push:
     ; Posted as every answer is: onto the worker's lock-free stack, ringing it only if it sleeps.
     mov     rax, [rdi + worker.queue]

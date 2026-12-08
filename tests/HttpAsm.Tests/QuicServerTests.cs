@@ -1359,14 +1359,16 @@ public sealed class QuicServerTests
     }
 
     /// <summary>A handshake whose ALPN chose a protocol the server's TLS configuration offers but the server does not run
-    /// over QUIC ("h3" before M4 step 7, one as long as "hq-interop" that differs from it in an octet, or one that begins
-    /// with all of "hq-interop" and goes on - which only the length compare tells apart: mutation testing's E4 of step
-    /// 6b) is closed with CRYPTO_ERROR(no_application_protocol) - also when the client's first request comes in the
-    /// datagram that finishes its handshake (its STREAM event finds no application either); one offering only
-    /// "hq-interop" is served.</summary>
+    /// over QUIC (one as long as "hq-interop" that differs from it in an octet, or one that begins with all of
+    /// "hq-interop" and goes on - which only the length compare tells apart: mutation testing's E4 of step 6b; and since
+    /// M4 step 7c, which serves "h3", one of h3's two octets that is not "h3" - HTTP/2's "h2", which never runs over QUIC
+    /// - or one that begins with "h3" and goes on, a draft's "h3-29") is closed with CRYPTO_ERROR(no_application_protocol)
+    /// - also when the client's first request comes in the datagram that finishes its handshake (its STREAM event finds no
+    /// application either); one offering only "hq-interop" is served.</summary>
     /// <param name="protocol">The protocol the server offers beside "hq-interop", and the client alone.</param>
     [Theory]
-    [InlineData("h3")]
+    [InlineData("h2")]
+    [InlineData("h3-29")]
     [InlineData("hq-interoq")]
     [InlineData("hq-interop-2")]
     public void ClosesAConnectionWhoseProtocolItDoesNotRun(string protocol)

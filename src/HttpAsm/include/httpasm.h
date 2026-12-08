@@ -5711,7 +5711,8 @@ size_t httpasm_tls13_peer_delegated(const httpasm_tls13_connection *c, const uin
 uint32_t httpasm_tls13_compression(const httpasm_tls13_connection *c, uint32_t *sent, uint32_t *received);
 
 /* A client's session (4e) from the index-th ticket the last TICKET event reported (event.length
- * of them; valid until the next httpasm_tls13_receive): HTTPASM_TLS_SESSION_HEADER octets (the
+ * of them; valid until the next httpasm_tls13_receive, and only while the input that call was
+ * given stays as it was: a ticket's octets may lie there): HTTPASM_TLS_SESSION_HEADER octets (the
  * suite, the ticket's lifetime, age_add and 0-RTT allowance, when it came, its PSK, the server
  * leaf certificate's SHA-256, when the full handshake behind it authenticated the server, and -
  * 6f - whether the engine validated that server's chain and the hash of the reference identity it
@@ -7149,6 +7150,7 @@ int httpasm_quic_steer_program(uint32_t multiplier, uint32_t shift, void *out);
                                               * in blocks of this many octets */
 #define HTTPASM_QUIC_FLIGHT_MIN      16      /* (5e) config.flight at least */
 #define HTTPASM_QUIC_FLIGHT_MAX      65536   /* (5e) config.flight at most */
+#define HTTPASM_QUIC_CONTEXT_MAX     256     /* (M4 step 7c) config.context's octets at most */
 #define HTTPASM_QUIC_DATAGRAMS       UINT64_MAX  /* httpasm_quic_stream_priority's "stream" for the
                                               * DATAGRAM frames (RFC 9221 5.1) */
 
@@ -7256,6 +7258,19 @@ typedef struct httpasm_quic_config {
                                            else shares (RFC 9959 4.3.1) */
     uint64_t resume_max_jump;           /* (5d) the resumed window's octets at most (0: no bound but
                                            half the observation; RFC 9959's max_jump) */
+    const uint8_t *context;             /* (M4 step 7c) a server's: the application's part of the
+                                           early-data context - what its 0-RTT relies on beside the
+                                           transport (HTTP/3's settings, RFC 9114 7.2.4.2), in any
+                                           encoding kept stable - which each accept appends to the
+                                           parameters and versions it hashes into the tickets: 0-RTT
+                                           is accepted only under a ticket of the same context, so
+                                           an application whose settings changed refuses the early
+                                           data its clients' remembered settings shaped. Kept by
+                                           pointer. httpasm_server_create sets it on its workers'
+                                           copies (a server offering "h3"): leave it 0 there */
+    uint32_t context_length;            /* (7c) its octets: 0 none, HTTPASM_QUIC_CONTEXT_MAX at most,
+                                           and taken from the parameters' room (config_init) */
+    uint32_t reserved0;                 /* zero (unread) */
 } httpasm_quic_config;
 
 #define HTTPASM_QUIC_EVENT_CONNECTED 1   /* the handshake completed: data/length the protocol, a
@@ -7396,8 +7411,10 @@ typedef struct httpasm_quic_connection {
  * HTTPASM_TLS_QUIC, an unknown flag, a connection ID length past 20, no random source, versions other than 1 and 2 or
  * a first version not among them, a server without its reset key, a crypto_room under 4,096,
  * parameters httpasm_quic_params_write would refuse from this role or that do not encode within
- * HTTPASM_TLS_QUIC_PARAMS_MAX less 4 octets per HTTPASM_QUIC_VERSIONS_MAX (2,032: a server's 0-RTT
- * context is its parameters, then its version list), (4b) more than HTTPASM_QUIC_SLOTS_MAX
+ * HTTPASM_TLS_QUIC_PARAMS_MAX less 4 octets per HTTPASM_QUIC_VERSIONS_MAX and less context_length
+ * (2,032 without a context: a server's 0-RTT context is its parameters, then its version list, then
+ * (7c) the application's context), (7c) a context_length past HTTPASM_QUIC_CONTEXT_MAX, one without
+ * its context, or a client's context (a client sends none), (4b) more than HTTPASM_QUIC_SLOTS_MAX
  * stream slots in all (initial_max_streams_bidi + initial_max_streams_uni + streams: every stream
  * the peer may have open at once, and ours), segments past 4,096, reassembly past 64 MiB or a
  * datagram_room past 16 MiB, or (4c) ids or params.active_connection_id_limit past
@@ -7524,8 +7541,12 @@ size_t httpasm_quic_scid(const httpasm_quic_connection *c, const uint8_t **cid);
 /* A client's: the session of ticket `index` (of a SESSION event's count) with the server's
  * transport parameters and version - what 0-RTT must remember (RFC 9000 7.4.1) - into
  * out[0..capacity), for a later httpasm_quic_connect's tls->session. The tickets are TLS's
- * pending ones (httpasm_tls13_session_save): kept until the connection takes more CRYPTO data,
- * so save each when its SESSION event comes. Returns its octets; -1 for no such ticket, a server
+ * pending ones (httpasm_tls13_session_save), forgotten when the connection takes more CRYPTO
+ * data. Footgun: a ticket's octets are read where they came - in the datagram the SESSION event's
+ * httpasm_quic_receive was given (or the connection's own reassembly of CRYPTO data) - so save
+ * each when its SESSION event comes, before that datagram's memory is reused or freed: saved
+ * later, the session carries whatever that memory holds by then, a ticket no server opens (the
+ * handshake goes full, its 0-RTT refused). Returns its octets; -1 for no such ticket, a server
  * connection, or no room. Footgun: the session holds a PSK, a secret: keep it as you keep keys. */
 int64_t httpasm_quic_session_save(const httpasm_quic_connection *c, size_t index, uint8_t *out,
                                   size_t capacity);
@@ -7732,7 +7753,14 @@ typedef struct httpasm_server_options {
     /* (M4 step 6b) QUIC on UDP beside TCP: the same port and families, a UDP socket per worker and
      * family (HTTP over QUIC, below). A server configuration (HTTPASM_QUIC_CF_SERVER) whose TLS
      * configuration has HTTPASM_TLS_QUIC and the protocols the server speaks over QUIC in its ALPN
-     * ("hq-interop" for now; "h3" with M4 step 7), its random source, reset key and - for Retry -
+     * ("hq-interop", and (M4 step 7c) "h3": HTTP/3 - for which params must let the client open its
+     * three unidirectional streams with 1,024 octets each, initial_max_streams_uni 3 or more and
+     * initial_max_stream_data_uni 1,024 or more, both present: RFC 9114 6.2; create refuses less,
+     * -EINVAL - and whose 0-RTT the server then binds to its HTTP/3 settings: each worker's copy
+     * carries them as its context, so a ticket issued under other settings - another max_head,
+     * across a restart under the same ticket keys - resumes without its early data, RFC 9114
+     * 7.2.4.2), its context left 0 (the server's to set: create refuses one), its random source,
+     * reset key and - for Retry -
      * token key set, and cid_length 0 or 8 (the steering program reads 8-octet IDs); kept by pointer
      * and left as it is while the server runs, its steer, steer_shift and worker left 0: each start
      * copies it per worker and steers each copy's IDs to that worker. NULL: TCP alone - and then
@@ -7826,8 +7854,16 @@ uint32_t httpasm_server_workers(const httpasm_server *server);
  * as a request of version 9 (HTTP/0.9: method GET, the path, no fields, no body) - deferred and
  * ring delivery included - and whose answer's body goes back on the stream with its FIN (HTTP/0.9
  * has no status or fields: a status other than 2xx resets the stream with the status as its error).
+ * (M4 step 7c) "h3" (HTTP/3, RFC 9114, its fields in QPACK, RFC 9204): the server opens its control
+ * stream (SETTINGS: a QPACK table of 4,096 octets, no blocked stream, max_head as the field
+ * section's limit) and its QPACK decoder stream first; each request is a client's bidirectional
+ * stream - HEADERS, DATA, trailers - read whole before the handler runs, as HTTP/2's are (HTTP/2's
+ * field rules, version 30, deferred and ring delivery included; requests that came in 0-RTT carry
+ * HTTPASM_REQUEST_EARLY_DATA), its answer HEADERS (the static table alone) and DATA with the FIN;
+ * httpasm_exchange_refuse resets the stream with H3_REQUEST_REJECTED. No server push yet.
  * A stop closes every QUIC connection (CONNECTION_CLOSE, NO_ERROR) once its exchanges are answered
- * or the grace ends. The UDP sockets stay open until their workers exit, and are then taken out of
+ * or the grace ends - an HTTP/3 one after its GOAWAY (naming the first request it did not take)
+ * is acknowledged, with H3_NO_ERROR. The UDP sockets stay open until their workers exit, and are then taken out of
  * the port's SO_REUSEPORT group before their close (bound to an interface index no interface has:
  * Linux 5.7+ allows it unprivileged), so a fork's copy - a child that has not exec'd yet - takes no
  * share of the port's datagrams and moves no worker of a restart off its index; on an older kernel
@@ -7844,9 +7880,10 @@ uint32_t httpasm_server_workers(const httpasm_server *server);
 
 /* A server with these options, not started. NULL on failure, with *error = -EINVAL (not exactly one
  * of handler and ring_slots, ring_slots not a power of two from 16 to 65536, a refusal_status that is
- * neither 0 nor 400-599, a TLS configuration init has not filled, or (6a) a flag this library does
- * not know), -ENOMEM, or -EMFILE/-ENFILE (no descriptor left for a worker's eventfd); error may be
- * NULL. */
+ * neither 0 nor 400-599, a TLS configuration init has not filled, (6a) a flag this library does
+ * not know, or (6b) a QUIC configuration options.quic says create refuses - (7c) one offering "h3"
+ * with too few unidirectional streams or too little credit for them among it), -ENOMEM, or
+ * -EMFILE/-ENFILE (no descriptor left for a worker's eventfd); error may be NULL. */
 httpasm_server *httpasm_server_create(const httpasm_server_options *options, int *error);
 
 /* Opens every worker's socket and starts its thread. 0, or -errno (EADDRINUSE, ...): on failure

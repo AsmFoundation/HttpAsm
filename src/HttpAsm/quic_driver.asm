@@ -2,7 +2,8 @@
 ; quic_driver.asm - the QUIC driver (M4 step 6b; docs/DESIGN.md, M4's datapath): a worker's QUIC connections over its
 ; UDP sockets (udp.asm) - routing each datagram to its connection, starting connections, the stateless replies, the
 ; timers (timers.asm), handing datagrams to the worker that owns them, sending, and the stop. The application over a
-; connection is chosen by ALPN (hq.asm: hq-interop).
+; connection is chosen by ALPN (h3.asm: HTTP/3, M4 step 7c; hq.asm: hq-interop), and qconn.app_kind says which for
+; every hook after (events, busy, end).
 ;
 ; Routing. Every datagram's first packet header is read by the core (httpasm_quic_header) and its Destination
 ; Connection ID looked up in the worker's ID table: every ID of every connection the worker holds - its handshake ID,
@@ -32,7 +33,7 @@
 ;
 ; The end. When the core reports a connection ended (CLOSED, or a call answering -1), the driver keeps it until the
 ; core's state is CLOSED (its closing or draining period answering what comes), then takes its IDs out of the table,
-; ends its application (hq.asm: exchanges still owed by other threads detached) and frees it - or, while answers are
+; ends its application (h3.asm's or hq.asm's: exchanges still owed by other threads detached) and frees it - or, while answers are
 ; still owed (qconn.deferred), keeps its memory as a zombie for them (ha_qd_release frees it after the last).
 ;
 ; The stop (ha_qd_stop): no new connections; a connection with no exchange in progress is closed at once
@@ -54,6 +55,12 @@ extern ha_hq_open
 extern ha_hq_event
 extern ha_hq_end
 extern ha_hq_busy
+extern ha_h3_open                           ; h3.asm (M4 step 7c): HTTP/3's own hooks, called by qconn.app_kind
+extern ha_h3_event
+extern ha_h3_end
+extern ha_h3_busy
+extern ha_h3_goaway                         ; (the stop: GOAWAY first)
+extern ha_h3_context                        ; (create: HTTP/3's settings as the 0-RTT context)
 extern ha_notify_worker
 extern httpasm_tls13_alpn                   ; (c, &name): the protocol ALPN chose, its octets
 
@@ -67,6 +74,7 @@ QD_STREAMS_ROOM     equ 1500    ; a send's room when GSO is off: one datagram (a
 section .rodata
 hq_interop:         db "hq-interop"
 HQ_INTEROP_LENGTH   equ $ - hq_interop
+H3_ALPN             equ 'h3'        ; (M4 step 7c) HTTP/3's ALPN token (RFC 9114 3.1, 11.1), its two octets as one word
 
 section .text
 
@@ -474,8 +482,11 @@ section .text
 
 ; -----------------------------------------------------------------------------
 ; ha_qd_create: the server's QUIC side at create (httpasm_server_create), when the options carry a configuration: it
-; is checked - a server's, with its TLS configuration, 8-octet IDs or the default, steering left to the server, and a
-; trial httpasm_quic_config_init of a copy (steered, when there are workers to steer to) that must accept it - and each
+; is checked - a server's, with its TLS configuration, 8-octet IDs or the default, steering left to the server, (M4 step
+; 7c) when it offers "h3", parameters that let the client open HTTP/3's three unidirectional streams with 1,024 octets
+; each (RFC 9114 6.2) - its settings then written as the workers' early-data context (server.h3_context) -, no
+; application context of the caller's (the server sets it), and a trial httpasm_quic_config_init of a copy (steered,
+; when there are workers to steer to, and with that context) that must accept it - and each
 ; worker gets its state: the quicw, its receive and send areas, the ID table and the heap's array, sized to the
 ; connection cap. A Retry asked for needs the token key. Without a configuration, QUIC's own options (the Retry flag,
 ; quic_connections, quic_retry_above) are refused: they would be ignored.
@@ -535,12 +546,61 @@ ha_qd_create:
     cmp     qword [r13 + httpasm_quic_config.token_key], 0
     je      .out
 .key_ok:
+    ; (M4 step 7c) A server that offers HTTP/3 - "h3" among its TLS configuration's ALPN names - must let the client open
+    ; its three unidirectional streams, the control stream and QPACK's two (RFC9114-6.2-5#1), with 1,024 octets of credit
+    ; each (#2, a SHOULD this server keeps by refusing less): both parameters sent (present), each at least that. Refused
+    ; here, where the caller learns it at once, rather than met at every connection - a client that cannot open its
+    ; control stream gets nowhere, and its connection idles out. The names are walked with their bounds checked
+    ; (whatever the list holds, nothing past its end is read: the TLS configuration's own init checks its syntax, but
+    ; this runs before anything proves that init ran); eax stays -EINVAL for the refusals.
+    mov     rcx, [r13 + httpasm_quic_config.tls_server]
+    mov     rsi, [rcx + httpasm_tls13_server_config.alpn]
+    mov     edx, [rcx + httpasm_tls13_server_config.alpn_length]
+    add     rdx, rsi                        ; the list's end
+.protocol:
+    lea     rcx, [rsi + 3]
+    cmp     rcx, rdx
+    ja      .h3_ready                       ; under three octets left: no "h3" fits (its length octet and two)
+    movzx   ecx, byte [rsi]                 ; a name's octets
+    cmp     ecx, 2
+    jne     .next_protocol
+    cmp     word [rsi + 1], H3_ALPN
+    je      .h3_offered
+.next_protocol:
+    lea     rsi, [rsi + rcx + 1]
+    jmp     .protocol
+.h3_offered:
+    mov     rcx, [r13 + httpasm_quic_config.params + httpasm_quic_params.present]
+    and     ecx, (1 << HTTPASM_QUIC_TP_UNI) | (1 << HTTPASM_QUIC_TP_STREAMS_UNI)
+    cmp     ecx, (1 << HTTPASM_QUIC_TP_UNI) | (1 << HTTPASM_QUIC_TP_STREAMS_UNI)
+    jne     .out                            ; one not sent: the client reads 0 for it
+    cmp     qword [r13 + httpasm_quic_config.params + httpasm_quic_params.initial_max_streams_uni], 3
+    jb      .out
+    cmp     qword [r13 + httpasm_quic_config.params + httpasm_quic_params.initial_max_stream_data_uni], 1024
+    jb      .out
+    ; Its settings become the early-data context every worker's copy carries (ha_h3_context: 0-RTT only under a
+    ; ticket of the same settings, RFC9114-7.2.4.2-7).
+    mov     rdi, rbx
+    lea     rsi, [rbx + server.h3_context]
+    call    ha_h3_context
+    mov     [rbx + server.h3_context_length], eax
+    mov     eax, -EINVAL                    ; (the refusals' answer again, for the one below)
+.h3_ready:
+    ; The application's context is the server's to set (the copies get HTTP/3's, or none): one of the caller's would
+    ; be overwritten, or - with no "h3" - carried into 0-RTT's judgement by no rule of this server's, so it is refused.
+    cmp     dword [r13 + httpasm_quic_config.context_length], 0
+    jne     .out
     ; The trial: a copy initialized as a worker's will be (steered by a valid M and S when there are several
-    ; workers, so a configuration the steering refuses - IDs under 4 octets - is refused here, not at a start).
+    ; workers, so a configuration the steering refuses - IDs under 4 octets - is refused here, not at a start), its
+    ; context the one the workers' will carry (config_init takes its octets from the parameters' room).
     lea     rdi, [rsp + QC_TRIAL]
     mov     rsi, r13
     mov     ecx, httpasm_quic_config_size
     rep     movsb
+    lea     rax, [rbx + server.h3_context]
+    mov     [rsp + QC_TRIAL + httpasm_quic_config.context], rax
+    mov     eax, [rbx + server.h3_context_length]
+    mov     [rsp + QC_TRIAL + httpasm_quic_config.context_length], eax
     mov     dword [rsp + QC_TRIAL + httpasm_quic_config.cid_length], HTTPASM_QUIC_DEFAULT_CID
     cmp     dword [rbx + server.worker_count], 1
     jbe     .trial
@@ -688,7 +748,8 @@ ha_qd_free:
 ; -----------------------------------------------------------------------------
 ; ha_qd_start: each start's QUIC setup, before the workers open: a new secret odd multiplier M (when there are workers
 ; to steer to; one worker steers nothing) and shift S = 32 - b, b the bits that name the workers; each worker's copy of
-; the configuration (its IDs 8 octets, steered to it) initialized; each worker's table key drawn, its table and heap
+; the configuration (its IDs 8 octets, steered to it, (M4 step 7c) its early-data context the server's HTTP/3
+; settings, server.h3_context) initialized; each worker's table key drawn, its table and heap
 ; emptied, its counters reset. The random source is the configuration's.
 ;   In: rdi = the server. Out: eax 0, or -EINVAL (the random source failed, or a copy refused: the configuration was
 ;   edited after create). Keeps rbx, rbp, r12-r15.
@@ -743,6 +804,11 @@ ha_qd_start:
     mov     rsi, r13
     mov     ecx, httpasm_quic_config_size
     rep     movsb
+    ; (M4 step 7c) The server's application context (HTTP/3's settings, written at create; 0 octets: none).
+    lea     rax, [rbx + server.h3_context]
+    mov     [r12 + quicw.config + httpasm_quic_config.context], rax
+    mov     eax, [rbx + server.h3_context_length]
+    mov     [r12 + quicw.config + httpasm_quic_config.context_length], eax
     mov     dword [r12 + quicw.config + httpasm_quic_config.cid_length], HTTPASM_QUIC_DEFAULT_CID
     mov     eax, [rbx + server.steer]
     mov     [r12 + quicw.config + httpasm_quic_config.steer], eax
@@ -1548,7 +1614,12 @@ qd_events:
     cmp     qword [r13 + qconn.app], 0
     je      .event                          ; none could open: the connection closes
 .application:
+    cmp     dword [r13 + qconn.app_kind], QA_H3
+    je      .h3
     call    ha_hq_event                     ; (rbx, r13, rdi the event)
+    jmp     .event
+.h3:
+    call    ha_h3_event                     ; (M4 step 7c; rbx, r13, rdi the event)
     jmp     .event
 .new_id:
     test    dword [r13 + qconn.flags], QF_ENDED
@@ -1602,10 +1673,10 @@ qd_events:
     ret
 
 ; -----------------------------------------------------------------------------
-; qd_open_application: the application for the protocol the handshake chose (ALPN): hq-interop (hq.asm). Any other -
-; one the TLS configuration offers that this server does not run yet - closes the connection with TLS's
-; no_application_protocol (CRYPTO_ERROR 0x100 + 120, RFC 9001 8.1), as no memory for the application closes it with
-; INTERNAL_ERROR.
+; qd_open_application: the application for the protocol the handshake chose (ALPN): HTTP/3 for "h3" (h3.asm, M4 step
+; 7c), hq-interop for "hq-interop" (hq.asm) - qconn.app_kind then says which, for every hook after. Any other - one the
+; TLS configuration offers that this server does not run - closes the connection with TLS's no_application_protocol
+; (CRYPTO_ERROR 0x100 + 120, RFC 9001 8.1), as no memory for the application closes it with INTERNAL_ERROR.
 ;   In: rbx, r12, r13 as qd_receive's. Keeps rbx, rbp, r12-r15. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 OA_NAME     equ 0
@@ -1619,6 +1690,8 @@ qd_open_application:
     mov     rdi, [r13 + qconn.quic]         ; its TLS connection is its first member
     lea     rsi, [rsp + OA_NAME]
     call    httpasm_tls13_alpn
+    cmp     rax, 2
+    je      .h3
     cmp     rax, HQ_INTEROP_LENGTH
     jne     .unknown
     mov     rsi, [rsp + OA_NAME]
@@ -1633,7 +1706,19 @@ qd_open_application:
     jb      .compare
     call    ha_hq_open                      ; (rbx, r13): 0, or -ENOMEM
     test    eax, eax
-    jz      .out
+    jnz     .no_memory
+    mov     dword [r13 + qconn.app_kind], QA_HQ
+    jmp     .out
+.h3:
+    mov     rsi, [rsp + OA_NAME]
+    cmp     word [rsi], H3_ALPN
+    jne     .unknown                        ; two octets, not "h3"
+    call    ha_h3_open                      ; (rbx, r13): 0 (open, or closing: the peer allows too few streams), or -ENOMEM
+    test    eax, eax
+    jnz     .no_memory
+    mov     dword [r13 + qconn.app_kind], QA_H3
+    jmp     .out
+.no_memory:
     mov     esi, 0x01                       ; INTERNAL_ERROR
     jmp     .close
 .unknown:
@@ -1756,7 +1841,12 @@ qd_end:
 .application:
     cmp     qword [r13 + qconn.app], 0
     je      .counted
+    cmp     dword [r13 + qconn.app_kind], QA_H3
+    je      .h3_end
     call    ha_hq_end                       ; (rbx, r13): streams freed or detached; app 0
+    jmp     .counted
+.h3_end:
+    call    ha_h3_end                       ; (M4 step 7c; likewise)
 .counted:
     test    dword [r13 + qconn.flags], QF_HANDSHAKE
     jz      .handshake_counted
@@ -1898,9 +1988,31 @@ ha_qd_timeout:
 .end:
 
 ; -----------------------------------------------------------------------------
+; qd_close: a connection the driver closes (the stop's): an HTTP/3 connection with H3_NO_ERROR as the application's
+; error (RFC9114-5.2-11#2: a graceful shutdown ends so; M4 step 7c), any other with QUIC's NO_ERROR.
+;   In: r13 = the connection. Out: eax the core's answer (-1 when closing already: its close goes out anyway). Clobbers
+;   the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+qd_close:
+    mov     rdi, [r13 + qconn.quic]
+    xor     esi, esi                        ; NO_ERROR
+    xor     edx, edx                        ; QUIC's own (CONNECTION_CLOSE 0x1c)
+    cmp     dword [r13 + qconn.app_kind], QA_H3
+    jne     .close
+    mov     esi, HTTPASM_H3_NO_ERROR
+    mov     edx, 1                          ; the application's (0x1d)
+.close:
+    xor     ecx, ecx
+    xor     r8d, r8d
+    jmp     httpasm_quic_close              ; (a tail call)
+
+; -----------------------------------------------------------------------------
 ; ha_qd_stop: the stop begins for the worker's QUIC side (begin_stop): no connection starts from now on
 ; (qd_start_connection reads worker.stopping); every connection with no exchange in progress closes at once (NO_ERROR),
-; the others as their exchanges end (ha_qd_settle) or at the grace's end (ha_qd_force).
+; the others as their exchanges end (ha_qd_settle) or at the grace's end (ha_qd_force). (M4 step 7c) An HTTP/3
+; connection first gets GOAWAY (ha_h3_goaway: requests past it rejected from then on), and closes - H3_NO_ERROR (qd_close)
+; - once the client acknowledged it and its exchanges ended.
 ;   In: rbx = the worker (with QUIC). Keeps rbx, rbp, r12-r15. Clobbers the caller-saved registers.
 ; ha_qd_settle: the same pass, called on every turn of the stop (worker_main's .expired) - one body, two names, so
 ;   each call site says which moment it is.
@@ -1923,17 +2035,19 @@ ha_qd_settle:
     jnz     .next
     cmp     qword [r13 + qconn.app], 0
     je      .close                          ; no application yet: nothing in progress
+    cmp     dword [r13 + qconn.app_kind], QA_H3
+    je      .h3_busy
     call    ha_hq_busy                      ; (r13) eax 1 while an exchange is in progress
+    jmp     .busy_known
+.h3_busy:
+    call    ha_h3_goaway                    ; (M4 step 7c: the stop's first turn sends it; later ones find it sent)
+    call    ha_h3_busy                      ; (r13) eax 1 until the GOAWAY is acknowledged and no exchange remains
+.busy_known:
     test    eax, eax
     jnz     .next
 .close:
     or      dword [r13 + qconn.flags], QF_CLOSING
-    mov     rdi, [r13 + qconn.quic]
-    xor     esi, esi                        ; NO_ERROR
-    xor     edx, edx
-    xor     ecx, ecx
-    xor     r8d, r8d
-    call    httpasm_quic_close
+    call    qd_close
     call    qd_pend
 .next:
     mov     r13, r14
@@ -1946,8 +2060,8 @@ ha_qd_settle:
 .end:
 
 ; -----------------------------------------------------------------------------
-; ha_qd_force: the stop's grace is over: every connection still held closes (NO_ERROR, its exchanges abandoned - their
-; answers, when they come, are dropped), sends its close and ends at once. QF_DISCARD says that end for this caller
+; ha_qd_force: the stop's grace is over: every connection still held closes (qd_close: NO_ERROR, an HTTP/3 one's
+; H3_NO_ERROR; its exchanges abandoned - their answers, when they come, are dropped), sends its close and ends at once. QF_DISCARD says that end for this caller
 ; outright: qd_send ends a closing connection anyway while its worker stops (worker.stopping, set before any grace
 ; begins), so the flag writes the rule where it acts (mutation testing's P6 of step 6b: equivalent).
 ;   In: rbx = the worker (with QUIC). Keeps rbx, rbp, r12-r15. Clobbers the caller-saved registers.
@@ -1973,12 +2087,7 @@ ha_qd_force:
     mov     r13, [r12 + quicw.all]
     test    r13, r13
     jz      .flush
-    mov     rdi, [r13 + qconn.quic]
-    xor     esi, esi
-    xor     edx, edx
-    xor     ecx, ecx
-    xor     r8d, r8d
-    call    httpasm_quic_close              ; (-1 when closing already: its close goes out anyway)
+    call    qd_close                        ; (-1 when closing already: its close goes out anyway)
     or      dword [r13 + qconn.flags], QF_DISCARD
     call    qd_send                         ; its close, then its end (QF_DISCARD): off quicw.all
     jmp     .connection

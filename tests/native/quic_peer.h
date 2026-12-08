@@ -1,13 +1,16 @@
 /*
  * quic_peer.h - (M4 step 6b) both ends of HTTP over QUIC for the native test programs (forks.c, fallback.c, faults.c):
- * a server QUIC configuration for httpasm_server_options.quic (hq-interop, the test credential, the library's
- * thread-safe random source and clock), and a minimal client - the library's own QUIC connection (httpasm_quic_connect)
- * on a UDP socket on loopback - that makes one hq-interop request ("GET target\r\n" on a bidirectional stream) and reads
- * its answer, its own timers met by poll's timeout. Deterministic enough for a test: every wait is bounded, every
- * failure an answer (never an abort), so a program sweeping failures through the server (faults.c) sees the client end.
+ * a server QUIC configuration for httpasm_server_options.quic (hq-interop and - M4 step 7c - HTTP/3, the test
+ * credential, the library's thread-safe random source and clock), and a minimal client - the library's own QUIC
+ * connection (httpasm_quic_connect) on a UDP socket on loopback - that makes one request and reads its answer, its own
+ * timers met by poll's timeout: hq-interop's ("GET target\r\n" on a bidirectional stream, qp_get) or HTTP/3's (qp_h3:
+ * its control stream, a QPACK encoder stream whose one instruction comes cut across two datagrams, and the request -
+ * HEADERS encoded against QPACK's static table by hand, optionally DATA and trailers - its answer's frames read for the
+ * DATA). Deterministic enough for a test: every wait is bounded, every failure an answer (never an abort), so a program
+ * sweeping failures through the server (faults.c) sees the client end.
  *
- * Use: qp_setup() once (it builds both configurations; 0 or -1), then qp_server_config() for the options and qp_get()
- * for each request. Single-threaded on the client's side (qp_get's static buffers).
+ * Use: qp_setup() once (it builds the configurations; 0 or -1), then qp_server_config() for the options and qp_get() or
+ * qp_h3() for each request. Single-threaded on the client's side (the static buffers).
  */
 #ifndef HTTPASM_QUIC_PEER_H
 #define HTTPASM_QUIC_PEER_H
@@ -55,15 +58,17 @@ static const uint8_t qp_cert_der[312] = {
     0xc7, 0x1e, 0xed, 0xc8, 0x82, 0x0c, 0x5b, 0x0b,
 };
 
-/* hq-interop, the protocol both ends offer. */
+/* hq-interop, the protocol qp_get's client offers; (M4 step 7c) "h3", qp_h3's; the server offers both, "h3" first. */
 static const uint8_t qp_alpn[] = { 10, 'h', 'q', '-', 'i', 'n', 't', 'e', 'r', 'o', 'p' };
+static const uint8_t qp_alpn_h3[] = { 2, 'h', '3' };
+static const uint8_t qp_alpn_server[] = { 2, 'h', '3', 10, 'h', 'q', '-', 'i', 'n', 't', 'e', 'r', 'o', 'p' };
 
 /* The configurations (built by qp_setup, read-only after it: a forked child inherits them as they are). */
 static httpasm_private_key qp_key;
 static httpasm_tls13_server_config qp_tls_server;
-static httpasm_tls13_client_config qp_tls_client;
+static httpasm_tls13_client_config qp_tls_client, qp_tls_client_h3;
 static uint8_t qp_certificate[400];
-static httpasm_quic_config qp_server, qp_client;
+static httpasm_quic_config qp_server, qp_client, qp_client_h3;
 static httpasm_aes_gcm_key qp_token_key __attribute__((aligned(16)));
 static uint8_t qp_reset_key[32];
 
@@ -100,15 +105,19 @@ static int qp_setup(void)
     qp_tls_server.random = httpasm_tls_random;
     qp_tls_server.time = httpasm_tls_time;
     qp_tls_server.flags = HTTPASM_TLS_QUIC;
-    qp_tls_server.alpn = qp_alpn;
-    qp_tls_server.alpn_length = sizeof qp_alpn;
+    qp_tls_server.alpn = qp_alpn_server;
+    qp_tls_server.alpn_length = sizeof qp_alpn_server;
     qp_tls_client.random = httpasm_tls_random;
     qp_tls_client.time = httpasm_tls_time;
     qp_tls_client.flags = HTTPASM_TLS_QUIC;
     qp_tls_client.alpn = qp_alpn;
     qp_tls_client.alpn_length = sizeof qp_alpn;
+    qp_tls_client_h3 = qp_tls_client;
+    qp_tls_client_h3.alpn = qp_alpn_h3;
+    qp_tls_client_h3.alpn_length = sizeof qp_alpn_h3;
     if (httpasm_tls13_server_config_init(&qp_tls_server, chain, lengths, 1, qp_certificate, sizeof qp_certificate) != 0
         || httpasm_tls13_client_config_init(&qp_tls_client, NULL, NULL, 0, NULL, 0) != 0
+        || httpasm_tls13_client_config_init(&qp_tls_client_h3, NULL, NULL, 0, NULL, 0) != 0
         || httpasm_tls_random(NULL, token_octets, 16) != 0 || httpasm_tls_random(NULL, qp_reset_key, 32) != 0
         || httpasm_aes_gcm_init(&qp_token_key, token_octets, 16) != 0)
         return -1;
@@ -121,7 +130,10 @@ static int qp_setup(void)
     qp_client.tls_client = &qp_tls_client;
     qp_client.params = qp_params();
     qp_client.random = httpasm_tls_random;
-    if (httpasm_quic_config_init(&qp_server) != 0 || httpasm_quic_config_init(&qp_client) != 0)
+    qp_client_h3 = qp_client;
+    qp_client_h3.tls_client = &qp_tls_client_h3;
+    if (httpasm_quic_config_init(&qp_server) != 0 || httpasm_quic_config_init(&qp_client) != 0
+        || httpasm_quic_config_init(&qp_client_h3) != 0)
         return -1;
     ready = 1;
     return 0;
@@ -294,6 +306,289 @@ static long qp_get(int ipv6, uint16_t port, const char *target, uint8_t *body, s
         }
     }
     if (httpasm_quic_close(c, 0, 0, NULL, 0) == 0)
+        qp_send(fd, c, (struct sockaddr *)&server, server_length);
+    httpasm_quic_wipe(c);
+out_free:
+    if (fd >= 0)
+        close(fd);
+    free(memory);
+    free(c);
+    return result;
+}
+
+/* (M4 step 7c) HTTP/3's client side. The control stream's octets: its type (0x00) and an empty SETTINGS frame (every
+ * setting at its default: QPACK's table 0, so the server's sections are the static table's - which is all it writes). The
+ * encoder stream's: its type (0x02), then Set Dynamic Table Capacity 4,096 (001 and a 5-bit prefix: 0x3F, 4,065 in two
+ * continuation octets) - the stream's one instruction, cut after its first octet so the server's decoder keeps the
+ * rest of it waiting (the tail h3.asm grows) until the second datagram completes it. Constants: the core reads written
+ * octets until they are acknowledged. */
+static const uint8_t qp_h3_control[] = { 0x00, 0x04, 0x00 };
+static const uint8_t qp_h3_encoder_first[] = { 0x02, 0x3F };
+static const uint8_t qp_h3_encoder_rest[] = { 0xE1, 0x1F };
+
+/* qp_varint: a QUIC variable-length integer (RFC 9000 16) of value at out, shortest; returns its octets. */
+static size_t qp_varint(uint8_t *out, uint64_t value)
+{
+    if (value < 64) {
+        out[0] = (uint8_t)value;
+        return 1;
+    }
+    if (value < 16384) {
+        out[0] = (uint8_t)(0x40 | (value >> 8));
+        out[1] = (uint8_t)value;
+        return 2;
+    }
+    out[0] = (uint8_t)(0x80 | (value >> 24));
+    out[1] = (uint8_t)(value >> 16);
+    out[2] = (uint8_t)(value >> 8);
+    out[3] = (uint8_t)value;
+    return 4;                                       /* (the tests' frames are under 2^30) */
+}
+
+/* qp_prefixed: a QPACK prefixed integer (RFC 9204 4.1.1) with an N-bit prefix under the given high bits; returns its
+ * octets. */
+static size_t qp_prefixed(uint8_t *out, uint64_t value, int prefix, uint8_t high)
+{
+    uint64_t max = (1u << prefix) - 1;
+    if (value < max) {
+        out[0] = (uint8_t)(high | value);
+        return 1;
+    }
+    size_t n = 0;
+    out[n++] = (uint8_t)(high | max);
+    value -= max;
+    while (value >= 128) {
+        out[n++] = (uint8_t)(0x80 | (value & 0x7F));
+        value >>= 7;
+    }
+    out[n++] = (uint8_t)value;
+    return n;
+}
+
+/* qp_h3_head: a HEADERS frame of a request against QPACK's static table alone (prefix 00 00): :method (GET 17, POST 20:
+ * indexed), :scheme https (23), :authority "localhost" and :path target (literals with the static name references 0 and
+ * 1), and for a body its content-length (name reference 4). Returns the frame's octets at out. */
+static size_t qp_h3_head(uint8_t *out, const char *target, size_t body_length)
+{
+    static uint8_t section[1024];
+    size_t n = 0;
+    section[n++] = 0x00;                            /* Required Insert Count 0 */
+    section[n++] = 0x00;                            /* Base 0 */
+    section[n++] = body_length > 0 ? 0xD4 : 0xD1;   /* :method POST / GET (1, T = 1, the index) */
+    section[n++] = 0xD7;                            /* :scheme https */
+    section[n++] = 0x50;                            /* :authority (01, N = 0, T = 1, index 0), then the value */
+    n += qp_prefixed(section + n, 9, 7, 0x00);
+    memcpy(section + n, "localhost", 9);
+    n += 9;
+    size_t target_length = strlen(target);
+    section[n++] = 0x51;                            /* :path (index 1) */
+    n += qp_prefixed(section + n, target_length, 7, 0x00);
+    memcpy(section + n, target, target_length);
+    n += target_length;
+    if (body_length > 0) {
+        char digits[24];
+        int d = snprintf(digits, sizeof digits, "%zu", body_length);
+        section[n++] = 0x54;                        /* content-length (index 4) */
+        n += qp_prefixed(section + n, (uint64_t)d, 7, 0x00);
+        memcpy(section + n, digits, (size_t)d);
+        n += (size_t)d;
+    }
+    size_t at = 0;
+    out[at++] = 0x01;                               /* HEADERS */
+    at += qp_varint(out + at, n);
+    memcpy(out + at, section, n);
+    return at + n;
+}
+
+/* qp_h3_frames: the DATA frames' payloads of an HTTP/3 answer's whole stream (raw[0..length)) copied into body (capacity
+ * octets at most); every other frame - HEADERS, an unknown type - skipped. Returns the body's length, QP_ROOM, or
+ * QP_ANSWER for a stream that does not end on a frame's end. */
+static long qp_h3_frames(const uint8_t *raw, size_t length, uint8_t *body, size_t capacity)
+{
+    size_t at = 0, got = 0;
+    while (at < length) {
+        uint64_t field[2];
+        for (int f = 0; f < 2; f++) {
+            if (at >= length)
+                return QP_ANSWER;
+            size_t size = (size_t)1 << (raw[at] >> 6);
+            if (at + size > length)
+                return QP_ANSWER;
+            uint64_t v = raw[at] & 0x3F;
+            for (size_t i = 1; i < size; i++)
+                v = (v << 8) | raw[at + i];
+            field[f] = v;
+            at += size;
+        }
+        if (field[1] > length - at)
+            return QP_ANSWER;
+        if (field[0] == 0x00) {
+            if (field[1] > capacity - got)
+                return QP_ROOM;
+            memcpy(body + got, raw + at, (size_t)field[1]);
+            got += (size_t)field[1];
+        }
+        at += (size_t)field[1];
+    }
+    return (long)got;
+}
+
+/* qp_h3: one HTTP/3 request on a new connection of its own to 127.0.0.1 (or ::1) at port, as qp_get's: at the handshake's
+ * end the control stream, the encoder stream's first part, then the request - HEADERS, and with request_body its DATA
+ * and a trailer section ("x-t: 1") - with the FIN; the encoder stream's rest in the next datagram. The answer's stream is
+ * read to its FIN (its octets kept, up to qp_raw's room) and its DATA copied into body. Returns the body's length, or
+ * QP_* (QP_RESET with the reset's code in *reset). (Unused by the programs that make hq-interop requests alone - forks.c,
+ * fallback.c - whose -Werror would refuse an unused static function otherwise.) */
+__attribute__((unused))
+static long qp_h3(int ipv6, uint16_t port, const char *target, const uint8_t *request_body, size_t request_length,
+                  uint8_t *body, size_t capacity, int timeout_ms, uint64_t *reset)
+{
+    static uint8_t in[65536];
+    static uint8_t request[4096];
+    static uint8_t raw[(1u << 20) + 4096];          /* the answer's stream: HEADERS, DATA's heads, the body */
+    httpasm_quic_event events[64];
+    int family = ipv6 ? AF_INET6 : AF_INET;
+    struct sockaddr_storage local, server;
+    socklen_t local_length = sizeof local, server_length;
+    memset(&server, 0, sizeof server);
+    if (ipv6) {
+        struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)&server;
+        s6->sin6_family = AF_INET6;
+        s6->sin6_port = htons(port);
+        s6->sin6_addr = in6addr_loopback;
+        server_length = sizeof *s6;
+    } else {
+        struct sockaddr_in *s4 = (struct sockaddr_in *)&server;
+        s4->sin_family = AF_INET;
+        s4->sin_port = htons(port);
+        s4->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        server_length = sizeof *s4;
+    }
+    /* The request's octets: HEADERS, then (with a body) DATA and the trailers' HEADERS ("x-t: 1": a literal with a
+     * literal name, 001 N H and a 3-bit length, then the value). */
+    size_t request_used = qp_h3_head(request, target, request_length);
+    if (request_length > 0) {
+        if (request_length > sizeof request - request_used - 32)
+            return QP_SETUP;
+        request[request_used++] = 0x00;             /* DATA */
+        request_used += qp_varint(request + request_used, request_length);
+        memcpy(request + request_used, request_body, request_length);
+        request_used += request_length;
+        static const uint8_t trailers[] = { 0x01, 0x08, 0x00, 0x00, 0x23, 'x', '-', 't', 0x01, '1' };
+        memcpy(request + request_used, trailers, sizeof trailers);
+        request_used += sizeof trailers;
+    }
+    int fd = socket(family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    httpasm_quic_connection *c = aligned_alloc(16, sizeof *c);
+    uint8_t *memory = malloc(qp_client_h3.memory);
+    long result = QP_SETUP;
+    if (fd < 0 || c == NULL || memory == NULL
+        || connect(fd, (struct sockaddr *)&server, server_length) != 0
+        || getsockname(fd, (struct sockaddr *)&local, &local_length) != 0)
+        goto out_free;
+    httpasm_quic_path path;
+    memset(&path, 0, sizeof path);
+    path.local.family = path.remote.family = (uint16_t)family;
+    path.remote.port = port;
+    if (ipv6) {
+        path.local.port = ntohs(((struct sockaddr_in6 *)&local)->sin6_port);
+        memcpy(path.local.address, &in6addr_loopback, 16);
+        memcpy(path.remote.address, &in6addr_loopback, 16);
+    } else {
+        uint32_t loopback = htonl(INADDR_LOOPBACK);
+        path.local.port = ntohs(((struct sockaddr_in *)&local)->sin_port);
+        memcpy(path.local.address, &loopback, 4);
+        memcpy(path.remote.address, &loopback, 4);
+    }
+    memset(c, 0, sizeof *c);
+    if (httpasm_quic_connect(c, &qp_client_h3, memory, qp_client_h3.memory, &path, NULL, qp_now()) != 0)
+        goto out_free;
+    uint64_t end = qp_now() + (uint64_t)timeout_ms * 1000u;
+    int connected = 0, ended = 0, done = 0, encoder_rest = 0;
+    int64_t stream = -1, encoder = -1;
+    size_t got = 0;
+    result = QP_HANDSHAKE;
+    while (!done && !ended) {
+        qp_send(fd, c, (struct sockaddr *)&server, server_length);
+        if (encoder >= 0 && !encoder_rest) {
+            /* the encoder stream's instruction completed in a datagram of its own, after the one that cut it */
+            encoder_rest = 1;
+            if (httpasm_quic_stream_write(c, (uint64_t)encoder, qp_h3_encoder_rest, sizeof qp_h3_encoder_rest, 0) != 0)
+                ended = 1;
+            continue;
+        }
+        uint64_t now = qp_now();
+        if (now >= end)
+            break;
+        uint64_t deadline = httpasm_quic_deadline(c);
+        uint64_t until = deadline < end ? deadline : end;
+        int wait_ms = until > now ? (int)((until - now + 999) / 1000) : 0;
+        struct pollfd p = { .fd = fd, .events = POLLIN };
+        int ready = poll(&p, 1, wait_ms);
+        if (ready < 0 && errno != EINTR)
+            break;
+        int64_t count = 0;
+        for (;;) {
+            if (ready <= 0) {
+                if (qp_now() < httpasm_quic_deadline(c))
+                    break;
+                count = httpasm_quic_expire(c, qp_now(), events, sizeof events / sizeof events[0]);
+            } else {
+                ssize_t n = recv(fd, in, sizeof in, 0);
+                if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+                    ended = 1;
+                if (n <= 0)
+                    break;
+                count = httpasm_quic_receive(c, in, (size_t)n, &path, 0, qp_now(), events, sizeof events / sizeof events[0]);
+            }
+            if (count < 0) {
+                ended = 1;
+                break;
+            }
+            for (int64_t i = 0; i < count; i++) {
+                httpasm_quic_event *e = &events[i];
+                if (e->kind == HTTPASM_QUIC_EVENT_CONNECTED && !connected) {
+                    connected = 1;
+                    result = QP_ANSWER;
+                    int64_t control = httpasm_quic_stream_open(c, 1);
+                    encoder = httpasm_quic_stream_open(c, 1);
+                    stream = httpasm_quic_stream_open(c, 0);
+                    if (control < 0 || encoder < 0 || stream < 0
+                        || httpasm_quic_stream_write(c, (uint64_t)control, qp_h3_control, sizeof qp_h3_control, 0) != 0
+                        || httpasm_quic_stream_write(c, (uint64_t)encoder, qp_h3_encoder_first, sizeof qp_h3_encoder_first, 0) != 0
+                        || httpasm_quic_stream_write(c, (uint64_t)stream, request, request_used, 1) != 0)
+                        ended = 1;
+                } else if (e->kind == HTTPASM_QUIC_EVENT_CLOSED) {
+                    ended = 1;
+                } else if (e->kind == HTTPASM_QUIC_EVENT_STREAM && (int64_t)e->a == stream) {
+                    if (e->length > sizeof raw - got) {
+                        result = QP_ROOM;
+                        ended = 1;
+                        break;
+                    }
+                    if (e->length > 0) {
+                        memcpy(raw + got, e->data, e->length);
+                        got += e->length;
+                        (void)httpasm_quic_stream_consumed(c, e->a, e->length);
+                    }
+                    if (e->flags & HTTPASM_QUIC_EF_FIN) {
+                        result = qp_h3_frames(raw, got, body, capacity);
+                        done = 1;
+                    }
+                } else if (e->kind == HTTPASM_QUIC_EVENT_STREAM_RESET && (int64_t)e->a == stream) {
+                    if (reset != NULL)
+                        *reset = e->b;
+                    result = QP_RESET;
+                    done = 1;
+                } else if (e->kind == HTTPASM_QUIC_EVENT_STREAM && e->length > 0) {
+                    (void)httpasm_quic_stream_consumed(c, e->a, e->length);   /* the server's control and decoder streams */
+                }
+            }
+            if (ready <= 0 || done || ended)
+                break;
+        }
+    }
+    if (httpasm_quic_close(c, 0x100, 1, NULL, 0) == 0)     /* H3_NO_ERROR */
         qp_send(fd, c, (struct sockaddr *)&server, server_length);
     httpasm_quic_wipe(c);
 out_free:

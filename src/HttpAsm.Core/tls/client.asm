@@ -3642,7 +3642,8 @@ ha_tls_client_message:
 ;                                    uint8_t *out, size_t capacity)
 ;   A client's session (4e) made from the index-th ticket the last TICKET event reported (its
 ;   length field: how many; valid until the next httpasm_tls13_receive, which also forgets
-;   them): HTTPASM_TLS_SESSION_HEADER octets - the suite, the ticket's lifetime, ticket_age_add
+;   them, and only while that call's input stays as it was: a pending ticket's .ticket may point
+;   into it): HTTPASM_TLS_SESSION_HEADER octets - the suite, the ticket's lifetime, ticket_age_add
 ;   and 0-RTT allowance, when it came, its PSK, the server's leaf certificate's SHA-256 (this
 ;   connection's, or the session it resumed carried), and 4f's server_name and protocol hashes
 ;   and the server's record_size_limit, and 6f's validation (HTTPASM_TLS_TICKET_VERIFIED in the

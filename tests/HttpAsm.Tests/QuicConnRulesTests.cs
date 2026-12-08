@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Runtime.InteropServices;
 
 namespace HttpAsm.Tests;
 
@@ -606,9 +607,10 @@ public sealed unsafe class QuicConnRulesTests
             first.Run();
             Assert.True(first.Client.State == QuicApi.StateConnected, first.Describe());
             Assert.True(Assert.Single(first.Client.Events, e => e.Kind == QuicApi.EventSession).A >= 1);
-            session = first.Client.SaveSession(0)!;
+            // (7c) the session saved as its ticket came: the ticket's octets lie in the datagram that carried it
+            session = first.Client.Sessions[0];
             Assert.NotNull(session);
-            Assert.Null(first.Client.SaveSession(99));
+            Assert.Null(first.Client.SaveSession(99));                         // (refused before any ticket is read)
             Assert.Null(first.Server!.SaveSession(0));
             later = first.Now + 1_000_000;
         }
@@ -631,10 +633,75 @@ public sealed unsafe class QuicConnRulesTests
     }
 
     /// <summary>
+    /// (M4 step 7c) A server's 0-RTT is bound to its application context too (config.context: what its 0-RTT relies on
+    /// beside the transport, HTTP/3's settings - RFC9114-7.2.4.2-7): a ticket issued under one context resumes a server
+    /// of another - the same keys, the same parameters - without its early data (RESUMED, the client's 0-RTT REJECTED),
+    /// and a server of the same context takes it (RESUMED and EARLY both sides). The octets count, not where they lie.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9114-7.2.4.2-7")]
+    public void BindsEarlyDataToTheApplicationsContext()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        byte* first = (byte*)NativeMemory.Alloc(16), same = (byte*)NativeMemory.Alloc(16), changed = (byte*)NativeMemory.Alloc(16);
+        try
+        {
+            "h3 settings 4096"u8.CopyTo(new Span<byte>(first, 16));
+            "h3 settings 4096"u8.CopyTo(new Span<byte>(same, 16));
+            "h3 settings 2048"u8.CopyTo(new Span<byte>(changed, 16));
+            QuicConfigSetter Context(byte* octets) => c =>
+            {
+                c->Context = octets;
+                c->ContextLength = 16;
+            };
+
+            using var issuing = new QuicSide(world, true, maxEarlyData: 16384, configure: Context(first));
+            using var client = new QuicSide(world, false);
+            byte[] session;
+            ulong later;
+            using (var link = new QuicLink(client, issuing))
+            {
+                link.Run();
+                Assert.True(link.Client.State == QuicApi.StateConnected, link.Describe());
+                session = link.Client.Sessions[0];
+                later = link.Now + 1_000_000;
+            }
+
+            world.Tickets.Server.Now += 1000;
+            world.Tickets.Client.Now += 1000;
+            using (var other = new QuicSide(world, true, maxEarlyData: 16384, configure: Context(changed)))
+            using (var resumed = new QuicLink(client, other, now: later, session: session, early: true))
+            {
+                resumed.Run();
+                Assert.True(resumed.Client.State == QuicApi.StateConnected, resumed.Describe());
+                Assert.Equal(QuicApi.EfResumed | QuicApi.EfRejected, Assert.Single(resumed.Client.Events, e => e.Kind == QuicApi.EventConnected).Flags);
+                Assert.Equal(QuicApi.EfResumed, Assert.Single(resumed.Server!.Events, e => e.Kind == QuicApi.EventConnected).Flags);
+            }
+
+            using (var again = new QuicSide(world, true, maxEarlyData: 16384, configure: Context(same)))
+            using (var resumed = new QuicLink(client, again, now: later + 1_000_000, session: session, early: true))
+            {
+                resumed.Run();
+                Assert.True(resumed.Client.State == QuicApi.StateConnected, resumed.Describe());
+                Assert.Equal(QuicApi.EfResumed | QuicApi.EfEarly, Assert.Single(resumed.Client.Events, e => e.Kind == QuicApi.EventConnected).Flags);
+                Assert.Equal(QuicApi.EfResumed | QuicApi.EfEarly, Assert.Single(resumed.Server!.Events, e => e.Kind == QuicApi.EventConnected).Flags);
+            }
+        }
+        finally
+        {
+            NativeMemory.Free(first);
+            NativeMemory.Free(same);
+            NativeMemory.Free(changed);
+        }
+    }
+
+    /// <summary>
     /// A configuration httpasm_quic_config_init refuses (httpasm.h's list): no role's TLS configuration, both, an unknown
     /// flag, an ID longer than 20, no random source, a version the library does not speak, one twice or after the list's
     /// end, a client's first version not among its versions, a server without its reset key, a CRYPTO room under 4,096,
-    /// a server-only parameter in a client's.
+    /// a server-only parameter in a client's; (M4 step 7c) a server's application context past HTTPASM_QUIC_CONTEXT_MAX
+    /// octets, a context length without its octets, and a client's context (a client sends none).
     /// </summary>
     /// <param name="what">The fault.</param>
     [Theory]
@@ -650,12 +717,15 @@ public sealed unsafe class QuicConnRulesTests
     [InlineData("no reset key")]
     [InlineData("room")]
     [InlineData("server parameter")]
+    [InlineData("context past max")]
+    [InlineData("context without octets")]
+    [InlineData("client context")]
     public void RefusesAConfiguration(string what)
     {
         Platform.RequireLinuxX64();
         using var world = new QuicWorld();
         using var other = new QuicSide(world, true);
-        bool server = what is "no reset key" or "both tls";
+        bool server = what is "no reset key" or "both tls" or "context past max" or "context without octets";
         using var side = new QuicSide(world, server, configure: c =>
         {
             switch (what)
@@ -700,11 +770,27 @@ public sealed unsafe class QuicConnRulesTests
                 case "server parameter":
                     c->Params.Present |= 1UL << 0x02;     // stateless_reset_token
                     break;
+                case "context past max":
+                    c->Context = (byte*)Marshal.UnsafeAddrOfPinnedArrayElement(ContextOctets, 0);
+                    c->ContextLength = QuicApi.ContextMax + 1;
+                    break;
+                case "context without octets":
+                    c->Context = null;
+                    c->ContextLength = 1;
+                    break;
+                case "client context":
+                    c->Context = (byte*)Marshal.UnsafeAddrOfPinnedArrayElement(ContextOctets, 0);
+                    c->ContextLength = 1;
+                    break;
             }
         });
         Assert.Equal(0, side.TlsAnswer);
         Assert.Equal(-1, side.Answer);
     }
+
+    /// <summary>(M4 step 7c) Octets for a configuration's application context: pinned for the process's life (a
+    /// configuration keeps the pointer), one past HTTPASM_QUIC_CONTEXT_MAX long.</summary>
+    private static readonly byte[] ContextOctets = GC.AllocateArray<byte>((int)QuicApi.ContextMax + 1, pinned: true);
 
     /// <summary>
     /// What httpasm_quic_config_init fills in: an ID length of 8 for 0, version 1 alone for no list, a client's first

@@ -143,10 +143,14 @@ internal sealed unsafe class QuicUdpClient : IDisposable
     /// <param name="tlsSettings">Changes the client's TLS configuration after the world's (null: none) - its suites, say.</param>
     /// <param name="at">The server's address (null: the loopback address of the family): 127.0.0.2 reaches a server
     /// listening on every IPv4 address through an address the client's own socket (127.0.0.1) is not on.</param>
+    /// <param name="session">(M4 step 7c) A session an earlier connection saved (httpasm_quic_session_save) to resume with
+    /// (null: a full handshake).</param>
+    /// <param name="early">(7c) Offer 0-RTT with the session: what the test writes before the handshake completes goes in
+    /// 0-RTT packets.</param>
     /// <exception cref="InvalidOperationException">The client's configuration was refused, or httpasm_quic_connect
     /// refused to start the connection.</exception>
     public QuicUdpClient(QuicWorld world, int port, bool ipv6 = false, QuicConfigSetter? configure = null, Socket? socket = null,
-        ClientConfigSetter? tlsSettings = null, IPAddress? at = null)
+        ClientConfigSetter? tlsSettings = null, IPAddress? at = null, byte[]? session = null, bool early = false)
     {
         // Room for the tests' many requests at once (the library's 16 streams and 8 unacknowledged writes a stream are a
         // core test's defaults; a client here opens 50 streams, or writes a request one octet at a time), then the test's.
@@ -171,7 +175,7 @@ internal sealed unsafe class QuicUdpClient : IDisposable
 
         server = new IPEndPoint(at ?? loopback, port);
         Path = MakePath((IPEndPoint)this.socket.LocalEndPoint!, server);
-        Connection = QuicEndpoint.Connect(side, Now, Path);
+        Connection = QuicEndpoint.Connect(side, Now, Path, session: session, early: early);
         if (Connection.StartAnswer != 0)
         {
             throw new InvalidOperationException($"httpasm_quic_connect: {Connection.StartAnswer}");

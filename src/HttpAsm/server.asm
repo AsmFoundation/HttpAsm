@@ -76,6 +76,8 @@ extern ha_udp_steer                         ; (edi = socket, esi = M, edx = S) -
 extern ha_udp_receive                       ; (rbx = worker, edi = socket, esi = family): its datagrams
 extern ha_hq_completion                     ; (rbx = worker, rdi = completion): a QUIC exchange's answer
 extern ha_hq_drop                           ; (rdi = completion): one that came after the stop
+extern ha_h3_completion                     ; (M4 step 7c) HTTP/3's (EK_H3): the same two, through h3.asm
+extern ha_h3_drop
 
 section .text
 
@@ -922,9 +924,16 @@ drain_queues:
     mov     r15, r14
     mov     r14, [r15 + completion.next]
     ; (M4 step 6b) A QUIC exchange's answer: its .conn is a QUIC connection, not a TCP one - hq.asm
-    ; frees its stream, and the connection when this was a zombie's last owed answer.
+    ; frees its stream, and the connection when this was a zombie's last owed answer; (M4 step 7c)
+    ; HTTP/3's through h3.asm alike.
     cmp     dword [r15 + completion.kind], EK_QUIC
+    je      .hq
+    cmp     dword [r15 + completion.kind], EK_H3
     jne     .tcp
+    mov     rdi, r15
+    call    ha_h3_drop
+    jmp     .free_completion
+.hq:
     mov     rdi, r15
     call    ha_hq_drop
     jmp     .free_completion
@@ -2093,9 +2102,11 @@ handle_completions:
     ; (M4 step 6b) A QUIC exchange's answer (hq-interop's): its .conn is a QUIC connection, whose
     ; count of owed answers, stream and zombie state hq.asm keeps - none of the TCP steps below
     ; applies. Its stream is written (or the answer dropped, the stream gone), and the connection
-    ; sends in this turn's QUIC output.
+    ; sends in this turn's QUIC output. (M4 step 7c) HTTP/3's (EK_H3) likewise, through h3.asm.
     cmp     dword [r15 + completion.kind], EK_QUIC
     je      .quic
+    cmp     dword [r15 + completion.kind], EK_H3
+    je      .h3
     mov     r13, [r15 + completion.conn]
     dec     dword [r13 + conn.deferred]     ; one answer fewer outstanding on its connection
     cmp     qword [r15 + completion.stream], 0
@@ -2157,6 +2168,12 @@ handle_completions:
 .quic:
     mov     rdi, r15
     call    ha_hq_completion                ; (rbx = the worker; the completion stays ours to free)
+    mov     rdi, r15
+    call    free wrt ..plt
+    jmp     .reversed
+.h3:
+    mov     rdi, r15
+    call    ha_h3_completion                ; (likewise)
     mov     rdi, r15
     call    free wrt ..plt
     jmp     .reversed

@@ -6,14 +6,19 @@
  * The scenario: a server created and started (one worker by default, loopback - since M4 step 6a
  * on 127.0.0.1 and ::1 both, each family's listener opened under every failure), then on it: an
  * HTTP/1.1 request; a deferred one (answered from another thread); a chunked 40 KB upload
- * with a trailer, echoed (the input and the output grow); an HTTP/2 request; an HTTP/2
- * connection carrying a deferred request and an upload whose head continues in a CONTINUATION
- * frame, whose 20 KB body comes in two DATA frames and which ends with trailers; and one asking
- * for an answer whose 64 KB head takes CONTINUATION frames and for a 256 KiB answer past its
- * stream's first window (the rest waits, copied, for the WINDOW_UPDATE that follows); (M4 step
- * 6b) then HTTP over QUIC on the same server's UDP side (options.quic; quic_peer.h's client of the
- * library's own QUIC connection): an hq-interop request over IPv4, and a deferred one answered
- * with 256 KiB from another thread over IPv6 (outcome 14 when QUIC did not serve); then the
+ * with a trailer, echoed (the input and the output grow); (M4 step 6b) then HTTP over QUIC on the
+ * same server's UDP side (options.quic; quic_peer.h's client of the library's own QUIC
+ * connection): an hq-interop request over IPv4, and a deferred one answered with 256 KiB from
+ * another thread over IPv6, then (M4 step 7c) the same two over HTTP/3 - a GET whose encoder
+ * stream's instruction comes cut, a POST with a body and trailers deferred and answered with
+ * 256 KiB (outcome 14 when QUIC did not serve); then an HTTP/2 request; an HTTP/2 connection
+ * carrying a deferred request and an upload whose head continues in a CONTINUATION frame, whose
+ * 20 KB body comes in two DATA frames and which ends with trailers; and one asking for an answer
+ * whose 64 KB head takes CONTINUATION frames and for a 256 KiB answer past its stream's first
+ * window (the rest waits, copied, for the WINDOW_UPDATE that follows). (Since 7c QUIC comes
+ * before HTTP/2: the worker's decoding scratch, which HTTP/2 and HTTP/3 share, is made by the
+ * worker's first connection of either - here HTTP/3's, so its allocations fail in turn there,
+ * and HTTP/2's on the HTTPS server below, whose HTTP/2 over TLS is its first.) Then the
  * httpasm client's own requests (a small answer, one whose 64 KB head outgrows the client's
  * input, a 256 KiB one, and one whose own 5 KB head outgrows its output), the stop and the
  * destroy. Then HTTPS (M2 step 5): a second server under a TLS configuration (tickets issued),
@@ -86,8 +91,8 @@
  *      other's poll stays armed (io_uring), every listener rests, and the rest's end arms only
  *      what is not armed already; the waiting request is answered all the same.
  *
- * (M4 step 6b) The scenario ends with two QUIC requests (IPv4, then IPv6; outcome 14 when either
- * goes unserved). A failure QUIC recovers from - one send the kernel refused, one receive
+ * (M4 step 6b) The cleartext server takes two QUIC requests (IPv4, then IPv6), and (M4 step 7c) two
+ * HTTP/3 ones the same way (outcome 14 when any goes unserved). A failure QUIC recovers from - one send the kernel refused, one receive
  * interrupted or out of memory, the microsecond wait missing for good - must leave them served:
  * there outcome 14 fails the child as a hang does (quic_must_serve), where elsewhere it is the
  * evidence that the failure reached the datapath.
@@ -1069,12 +1074,6 @@ static int cleartext_steps(void)
     exchange_raw(port, too_large, too_large_length);
     step_enter("HTTP/1.1 a chunked upload");
     exchange_raw(port, chunked_upload, chunked_upload_length);
-    step_enter("HTTP/2 GET /");
-    exchange_raw(port, h2, sizeof h2 - 1);
-    step_enter("HTTP/2 /defer, a CONTINUATION, DATA and trailers");
-    exchange_raw(port, h2_more, h2_more_length);
-    step_enter("HTTP/2 /large-head and /big past its window");
-    exchange_raw(port, h2_window, h2_window_length);
     /* (M4 step 6b) HTTP over QUIC (hq-interop), the same server's UDP side (quic_peer.h's client): a request answered
      * at once over IPv4, then - only when that one was served, as the online steps below: under a failure that keeps QUIC
      * from serving, each would wait its whole QUIC_STEP_MS within the child's 20 s - one deferred and answered with
@@ -1092,8 +1091,32 @@ static int cleartext_steps(void)
     step_enter("QUIC GET /defer-big over IPv6");
     if (quic == 2)
         quic = qp_get(1, port, "/defer-big", quic_answer, sizeof quic_answer, QUIC_STEP_MS, NULL);
+    /* (M4 step 7c) HTTP/3 on the same UDP side (quic_peer.h's qp_h3), only when hq-interop was served (as above: under
+     * a failure that keeps QUIC from serving each would wait its whole QUIC_STEP_MS): a GET of the 300-octet target -
+     * its control stream and an encoder-stream instruction cut across two datagrams, its :path past QPACK's one-octet
+     * lengths - then a POST of 3,000 octets with trailers to /defer-big over IPv6, answered with big_body from another
+     * thread: every allocation of HTTP/3's engine on the way (the connection's state, the streams, a section, the body,
+     * the kept head and trailers, the encoder stream's tail, the decoder stream's chunk, the answer's block and the
+     * posted answer) failed in turn by the sweeps - the worker's decoding scratch too: this is the worker's first
+     * HTTP/2-or-3 connection (the HTTP/2 steps come after), so ha_h3_open makes it, and its two allocations fail here. */
+    static uint8_t h3_upload[3000];
+    if (h3_upload[0] == 0)
+        memset(h3_upload, 'u', sizeof h3_upload);
+    long h3 = -1;
+    step_enter("HTTP/3 GET a 300-octet target over IPv4");
+    if (quic == (long)sizeof big_body)
+        h3 = qp_h3(0, port, long_target, NULL, 0, quic_answer, sizeof quic_answer, QUIC_STEP_MS, NULL);
+    step_enter("HTTP/3 POST /defer-big with trailers over IPv6");
+    if (h3 == 2)
+        h3 = qp_h3(1, port, "/defer-big", h3_upload, sizeof h3_upload, quic_answer, sizeof quic_answer, QUIC_STEP_MS, NULL);
     /* (reported after the steps below, which run whatever QUIC did: their outcomes stay the TCP side's) */
-    int quic_result = quic == (long)sizeof big_body ? 0 : 14;
+    int quic_result = quic == (long)sizeof big_body && h3 == (long)sizeof big_body ? 0 : 14;
+    step_enter("HTTP/2 GET /");
+    exchange_raw(port, h2, sizeof h2 - 1);
+    step_enter("HTTP/2 /defer, a CONTINUATION, DATA and trailers");
+    exchange_raw(port, h2_more, h2_more_length);
+    step_enter("HTTP/2 /large-head and /big past its window");
+    exchange_raw(port, h2_window, h2_window_length);
     step_enter("the client's requests");
     int result = 0;
     httpasm_client *c = httpasm_client_connect(htonl(INADDR_LOOPBACK), port, 3000, &error);

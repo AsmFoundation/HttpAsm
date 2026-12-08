@@ -1991,6 +1991,7 @@ HTTPASM_QUIC_DEFAULT_FLIGHT     equ 256     ; (5e) config.flight when 0
 HTTPASM_QUIC_FLIGHT_MIN         equ 16      ; (5e) config.flight at least: the initial window's ten
                                             ; datagrams and the probes beside them
 HTTPASM_QUIC_FLIGHT_MAX         equ 65536   ; (5e) config.flight at most (the frame ring's 2^17 records)
+HTTPASM_QUIC_CONTEXT_MAX        equ 256     ; (M4 step 7c) config.context's octets at most
 HTTPASM_QUIC_DEFAULT_DATAGRAMS  equ 4096    ; config.datagram_room when 0 and DATAGRAM is advertised
 HTTPASM_QUIC_IDS_MAX            equ 8       ; (4c) connection IDs each side holds of the other's at
                                             ; most: the active_connection_id_limit we advertise
@@ -2086,6 +2087,13 @@ struc httpasm_quic_config
                                     ; minutes - config_init writes it)
     .resume_max_jump:   resq 1      ; in (5d): the resumed window's octets at most (0: no bound but
                                     ; half the observation and the window's ceiling)
+    .context:           resq 1      ; in (M4 step 7c, a server's): the application's part of the
+                                    ; early-data context - what its 0-RTT relies on beside the
+                                    ; transport, HTTP/3's settings (RFC 9114 7.2.4.2) - each accept
+                                    ; appending it to the parameters and versions; kept by pointer
+    .context_length:    resd 1      ; in (7c): its octets (0: none; HTTPASM_QUIC_CONTEXT_MAX at most,
+                                    ; and with the parameters' encoding within the context's room)
+    .reserved0:         resd 1      ; zero (unread: the struct's 8-octet alignment)
 endstruc
 
 ; An event httpasm_quic_receive (and _expire) reports (40 octets).

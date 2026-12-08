@@ -286,15 +286,28 @@ public sealed unsafe class QuicConnEdgeTests
     /// The configuration's parameters within the room a server's 0-RTT context gives them (httpasm_quic_config_init): a
     /// server's parameters - grown here by a version_information of the caller's, 4 octets a version (the connection
     /// writes its own in their place) - that encode in at most 2,032 octets (HTTPASM_TLS_QUIC_PARAMS_MAX less the 16 of
-    /// the version list the context ends with) pass, and a server of them accepts a client and completes its handshake;
+    /// the version list the context goes on with) pass, and a server of them accepts a client and completes its handshake;
     /// 4 octets more are refused at config_init. The check took the whole 2,048 until M4 step 4a-2's part 3, and a
-    /// server of 2,033 to 2,048 octets then refused every client at accept.
+    /// server of 2,033 to 2,048 octets then refused every client at accept. (M4 step 7c) An application context
+    /// (config.context, HTTP/3's settings) ends the 0-RTT context and takes its octets from the same room: with
+    /// HTTPASM_QUIC_CONTEXT_MAX of them, parameters of 2,032 less it pass - the accept writing all three into the 2,048 -
+    /// and 4 octets more are refused.
     /// </summary>
-    [Fact]
-    public void BoundsItsParametersByTheEarlyDataContext()
+    /// <param name="context">The server's application context's octets (0: none).</param>
+    [Theory]
+    [InlineData(0u)]
+    [InlineData(QuicApi.ContextMax)]
+    public void BoundsItsParametersByTheEarlyDataContext(uint context)
     {
         Platform.RequireLinuxX64();
         using var world = new QuicWorld();
+        byte* octets = (byte*)System.Runtime.InteropServices.NativeMemory.Alloc(QuicApi.ContextMax);
+        new Span<byte>(octets, (int)QuicApi.ContextMax).Fill(0xC7);
+        QuicConfigSetter withContext = c =>
+        {
+            c->Context = context > 0 ? octets : null;
+            c->ContextLength = context;
+        };
         uint* versions = (uint*)System.Runtime.InteropServices.NativeMemory.Alloc(4 * 600);
         try
         {
@@ -321,18 +334,19 @@ public sealed unsafe class QuicConnEdgeTests
             }
 
             uint fits = 1;
-            while (Length(fits + 1) <= 2032)
+            long room = 2032 - context;
+            while (Length(fits + 1) <= room)
             {
                 fits++;
             }
 
-            Assert.InRange(Length(fits + 1), 2033L, 2048L);           // the old check's room took it
-            using (var refused = new QuicSide(world, true, parameters: With(fits + 1)))
+            Assert.InRange(Length(fits + 1), room + 1, room + 16);     // the room without the list (or the context) took it
+            using (var refused = new QuicSide(world, true, parameters: With(fits + 1), configure: withContext))
             {
                 Assert.Equal(-1, refused.Answer);
             }
 
-            using var server = new QuicSide(world, true, parameters: With(fits));
+            using var server = new QuicSide(world, true, parameters: With(fits), configure: withContext);
             Assert.Equal(0, server.Answer);
             using var client = new QuicSide(world, false);
             using var link = new QuicLink(client, server);
@@ -343,6 +357,7 @@ public sealed unsafe class QuicConnEdgeTests
         finally
         {
             System.Runtime.InteropServices.NativeMemory.Free(versions);
+            System.Runtime.InteropServices.NativeMemory.Free(octets);
         }
     }
 
@@ -423,9 +438,10 @@ public sealed unsafe class QuicConnEdgeTests
         using (var first = new QuicLink(client, server))
         {
             first.Run();
-            session = first.Client.SaveSession(0)!;
+            // (7c) the session saved as its ticket came: the ticket's octets lie in the datagram that carried it
+            session = first.Client.Sessions[0];
             Assert.NotNull(session);
-            Assert.Null(first.Client.SaveSession(0, capacity: session.Length - 1));
+            Assert.Null(first.Client.SaveSession(0, capacity: session.Length - 1));   // (refused before the ticket is read)
             later = first.Now + 1_000_000;
         }
 
@@ -881,8 +897,8 @@ public sealed unsafe class QuicConnEdgeTests
 
         Assert.Equal(Enumerable.Repeat(TlsEngine.IdentityMax, TlsEngine.TicketsMax), identities);
         Assert.True(link.Client.Events.Where(e => e.Kind == QuicApi.EventSession).Max(e => e.A) >= 1);
-        byte[]? session = link.Client.SaveSession(0);
-        Assert.NotNull(session);
-        Assert.True(session.Length > TlsEngine.IdentityMax);
+        // (7c) the sessions saved as their tickets came: each ticket's octets lie in the datagram that carried it
+        Assert.NotEmpty(link.Client.Sessions);
+        Assert.All(link.Client.Sessions, session => Assert.True(session.Length > TlsEngine.IdentityMax));
     }
 }

@@ -730,6 +730,17 @@ internal unsafe struct QuicConfig
 
     /// <summary>(5d) The resumed window's octets at most (0: no bound but half the observation).</summary>
     public ulong ResumeMaxJump;
+
+    /// <summary>(M4 step 7c) A server's application part of the early-data context (HTTP/3's settings), appended by each
+    /// accept to the parameters and versions whose hash the tickets carry: 0-RTT only under the same one. Kept by
+    /// pointer.</summary>
+    public byte* Context;
+
+    /// <summary>(7c) <see cref="Context"/>'s octets (0: none; <see cref="QuicApi.ContextMax"/> at most).</summary>
+    public uint ContextLength;
+
+    /// <summary>Zero (unread: the struct's 8-octet alignment).</summary>
+    public uint Reserved0;
 }
 
 /// <summary>httpasm_quic_event (httpasm.h, M4 step 4a-2), 40 octets.</summary>

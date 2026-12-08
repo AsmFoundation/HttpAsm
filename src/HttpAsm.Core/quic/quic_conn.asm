@@ -389,7 +389,8 @@ ha_quic_layout:
 ;   becomes 4, mtu 0 1,500, steer_inverse M's inverse (0 without steering), and a preferred
 ;   address's ID length cid_length (each connection makes its own ID); (5b) cc 0 the controller the
 ;   default stands for; (5c) slow_start 0 the controller's own; (5d) resume_lifetime 0 five minutes;
-;   (5e) flight 0 256. Returns 0 or -1.
+;   (5e) flight 0 256. (7c) A server's application context is judged (its length, its pointer)
+;   and taken from the parameters' room. Returns 0 or -1.
 ; -----------------------------------------------------------------------------
 global httpasm_quic_config_init:function (httpasm_quic_config_init.end - httpasm_quic_config_init)
 align 16
@@ -600,16 +601,32 @@ httpasm_quic_config_init:
     ja      .refused                        ; (no handshake needs more; a size the walk can hold)
     call    ha_quic_pow2
     mov     [r12 + httpasm_quic_config.crypto_room], eax
+    ; (M4 step 7c) The application's part of a server's 0-RTT context (HTTP/3's settings): its length
+    ; HTTPASM_QUIC_CONTEXT_MAX at most, never without its octets, and a server's alone - a client
+    ; sends no context, so one set there would be ignored, which an unknown flag is refused for too.
+    ; Its octets come out of the parameters' room just below (the context: they, the versions, it).
+    mov     ecx, HTTPASM_TLS_QUIC_PARAMS_MAX - 4 * HTTPASM_QUIC_VERSIONS_MAX
+    mov     eax, [r12 + httpasm_quic_config.context_length]
+    test    eax, eax
+    jz      .context_judged
+    cmp     qword [r12 + httpasm_quic_config.context], 0
+    je      .refused
+    test    dword [r12 + httpasm_quic_config.flags], HTTPASM_QUIC_CF_SERVER
+    jz      .refused
+    cmp     eax, HTTPASM_QUIC_CONTEXT_MAX
+    ja      .refused
+    sub     ecx, eax
+.context_judged:
     ; Our parameters must be what we may send as this role, within the room every later write of
     ; them has: a server's accept encodes them as its 0-RTT context's start, in
-    ; HTTPASM_TLS_QUIC_PARAMS_MAX less the version list the context ends with (4 octets a
-    ; version). Judged by the full 2,048 instead, parameters of 2,033 to 2,048 octets (a long
-    ; version_information of the caller's) passed here and failed every accept.
+    ; HTTPASM_TLS_QUIC_PARAMS_MAX less the version list the context goes on with (4 octets a
+    ; version) and the application's part after that (ecx, from above). Judged by the full 2,048
+    ; instead, parameters of 2,033 to 2,048 octets (a long version_information of the caller's)
+    ; passed here and failed every accept.
     lea     rdi, [r12 + httpasm_quic_config.params]
     mov     esi, [r12 + httpasm_quic_config.flags]
     and     esi, HTTPASM_QUIC_CF_SERVER
     mov     rdx, rsp
-    mov     ecx, HTTPASM_TLS_QUIC_PARAMS_MAX - 4 * HTTPASM_QUIC_VERSIONS_MAX
     call    httpasm_quic_params_write
     test    rax, rax
     js      .refused
@@ -1275,7 +1292,9 @@ httpasm_quic_accept:
     test    eax, eax
     jnz     .refused
     ; TLS, its early-data context the configuration's own parameters (stable across connections:
-    ; what 0-RTT relies on, RFC 9000 7.4.1) and its version list.
+    ; what 0-RTT relies on, RFC 9000 7.4.1), its version list, and (M4 step 7c) the application's
+    ; part (its settings: RFC 9114 7.2.4.2) - config_init kept the three within the area's
+    ; HTTPASM_TLS_QUIC_PARAMS_MAX octets, the parameters' room less the other two.
     lea     rdi, [r12 + httpasm_quic_config.params]
     mov     esi, 1
     mov     rdx, [rbx + ha_quic_conn.version_list]
@@ -1291,6 +1310,10 @@ httpasm_quic_accept:
     mov     ecx, 4 * HTTPASM_QUIC_VERSIONS_MAX
     rep     movsb
     add     r14, 4 * HTTPASM_QUIC_VERSIONS_MAX
+    mov     ecx, [r12 + httpasm_quic_config.context_length]
+    mov     rsi, [r12 + httpasm_quic_config.context]
+    add     r14, rcx
+    rep     movsb                           ; (rdi past the versions; 0 octets copy nothing)
     lea     rdi, [rbx + ha_quic_conn.tls]
     mov     rsi, [r12 + httpasm_quic_config.tls_server]
     mov     rdx, [rbx + ha_quic_conn.memory]
@@ -2685,6 +2708,10 @@ httpasm_quic_ping:
 ;                                   size_t capacity)
 ;   A client's ticket `index` (httpasm.h): TLS's session, then the server's parameters as they
 ;   came, their 2-octet length, the version (4 octets), "QSN1". Returns its octets, or -1.
+;   Footgun (7c): the ticket's octets are TLS's pending entry's, read where they came - often the
+;   datagram the SESSION event's receive was given - so the caller saves at the event, before
+;   it reuses that datagram's memory (the tests' harness once saved after it, and resumed with
+;   another allocation's octets for a ticket).
 ; -----------------------------------------------------------------------------
 global httpasm_quic_session_save:function (httpasm_quic_session_save.end - httpasm_quic_session_save)
 align 16

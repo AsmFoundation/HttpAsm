@@ -129,6 +129,8 @@ UT_MASK             equ 15
 ; -----------------------------------------------------------------------------
 ; The server: the options it was created with, and its workers.
 ; -----------------------------------------------------------------------------
+H3_CONTEXT_ROOM equ 32          ; (M4 step 7c) server.h3_context's room: a SETTINGS frame of three settings is 16
+                                ; octets at most (type, length, three identifiers of one octet, values of 2, 8, 1)
 struc server
     .handler:           resq 1
     .context:           resq 1
@@ -174,6 +176,12 @@ struc server
                                 ; kernel's choice taken (EADDRINUSE: UDP's side, IPv6's) try another
                                 ; (HA_PORT_TRIES); a port the caller named is never changed
     .pad6b:             resd 1
+    ; (M4 step 7c) A server that offers "h3": HTTP/3's settings as its workers' QUIC configurations'
+    ; application context (config.context, h3.asm's ha_h3_context: 0-RTT only under tickets of the
+    ; same settings), written at create - the copies point here for the server's life.
+    .h3_context:        resb H3_CONTEXT_ROOM
+    .h3_context_length: resd 1  ; its octets; 0: the server offers no "h3" (no context)
+    .pad7c:             resd 1
 endstruc
 
 HA_DELIVER_HANDLER  equ 0       ; options.handler, once per request (M1's contract)
@@ -219,7 +227,8 @@ struc exchange
     .body_length:       resq 1
     .trailers:          resq 1  ; httpasm_field[trailer_count]
     .request:           resq 1  ; httpasm_request * (the connection's, or the stream's)
-    .stream:            resq 1  ; HTTP/2: the h2stream; 0 for HTTP/1.1; (6b) QUIC: the hqstream
+    .stream:            resq 1  ; HTTP/2: the h2stream; 0 for HTTP/1.1; (6b) QUIC: the hqstream; (7c) HTTP/3: the
+                                ; h3stream
     .kind:              resd 1  ; (M4 step 6b) EK_*: whose exchange - .stream alone no longer tells
     .pad:               resd 1
 endstruc
@@ -228,6 +237,9 @@ endstruc
 ; told apart first (exchange.asm, server.asm's handle_completions).
 EK_TCP              equ 0       ; HTTP/1.1 or HTTP/2 (.stream says which)
 EK_QUIC             equ 1       ; an application over QUIC: .conn the qconn, .stream the hqstream
+EK_H3               equ 2       ; (M4 step 7c) HTTP/3: .conn the qconn, .stream the h3stream (h3.asm); its answers
+                                ; are HTTP/2's in rules and posting (fields and body copied), QPACK-encoded by the
+                                ; worker
 
 X_IDLE              equ 0       ; no request
 X_IN_HANDLER        equ 1       ; the handler runs: respond writes straight into the output
@@ -512,7 +524,9 @@ struc completion
     .field_count:       resd 1
     .kind:              resd 1  ; (M4 step 6b) EK_*: a QUIC exchange's answer (.conn the qconn,
                                 ; .stream the hqstream, .body/.body_length the copy) is told apart
-                                ; by it; every completion sets it (they are malloc'd)
+                                ; by it; every completion sets it (they are malloc'd). (7c) EK_H3:
+                                ; .stream the h3stream, .fields and .body copies as HTTP/2's, .status
+                                ; 0 httpasm_exchange_refuse's (our side reset: H3_REQUEST_REJECTED)
 endstruc
 
 ; -----------------------------------------------------------------------------
@@ -782,7 +796,8 @@ struc qconn
     .deferred:          resd 1  ; exchanges whose answers other threads still owe
     .id_count:          resd 1  ; .ids in use
     .odcid_length:      resd 1  ; the client's original Destination ID, routed until CONNECTED (0: none)
-    .pad:               resd 1
+    .app_kind:          resd 1  ; (M4 step 7c) QA_*: which application .app is - the driver's hooks call its
+                                ; functions by it (hq.asm's or h3.asm's); 0 before one opened
     .odcid:             resb 24
     .ids:               resb QCONN_IDS * QCONN_ID
 endstruc
@@ -794,6 +809,10 @@ QF_ENDED            equ 0x04    ; the core reported the end (CLOSED, or a closed
 QF_ZOMBIE           equ 0x08    ; out of every table and list, its memory kept for answers still owed
 QF_CLOSING          equ 0x10    ; the driver closed it (a stop): nothing new is dispatched
 QF_DISCARD          equ 0x20    ; ended once its close went out (started closing, or closed by force)
+
+; qconn.app_kind (M4 step 7c): the application ALPN chose.
+QA_HQ               equ 1       ; hq-interop (hq.asm)
+QA_H3               equ 2       ; HTTP/3 (h3.asm)
 
 ; A datagram one worker hands to another (its connection's owner): one allocation, the octets after.
 struc stray
@@ -837,6 +856,128 @@ HQS_FIN_RECEIVED    equ 0x0010  ; the request's side ended
 HQS_DONE_SENDING    equ 0x0020  ; our side's FIN acknowledged, or our side reset
 HQS_CANCELLED       equ 0x0040  ; detached while deferred (reset, stopped, or the connection gone)
 HQS_REFUSED         equ 0x0080  ; the request was refused unread (a bad line): nothing to dispatch
+
+; HTTP/3 (h3.asm, M4 step 7c): a connection's state, the peer's unidirectional streams, each request's stream, and our
+; QPACK decoder stream's writes.
+H3_QPACK_CAPACITY   equ 4096    ; our SETTINGS_QPACK_MAX_TABLE_CAPACITY: nghttp3 1.19.0's own encoder maximum - its
+                                ; encoder writes every Required Insert Count against that maximum, so against a peer
+                                ; advertising another non-zero capacity its sections are refused (M4 step 7a's finding,
+                                ; DESIGN.md); 4,096 is also RFC 9204's example and what most stacks advertise
+H3_QPACK_BLOCKED    equ 0       ; our SETTINGS_QPACK_BLOCKED_STREAMS: no field section ever waits for an insertion, so
+                                ; a section that would is a connection error (RFC9204-2.1.2-4#2) and no request holds
+                                ; memory waiting for the encoder stream
+H3_OPENING          equ 64      ; our control stream's octets' room: its type, then SETTINGS of four settings (at most
+                                ; 1 + 1 + 1 + (1 + 2) + (1 + 8) + (1 + 1) + (8 + 8) = 34 octets)
+H3_CHUNK_ROOM       equ 512     ; a decoder-stream chunk's first room: above HTTPASM_QPACK_DRAIN_MIN, which every drain
+                                ; needs free
+H3_HOLD             equ 16      ; the peer's decoder-stream instruction not whole yet: one not whole is at most 10
+                                ; octets (its prefix octet and nine continuation octets: QPACK refuses a tenth)
+
+struc h3conn
+    .streams:           resq 1  ; the request streams (h3stream): being read, with the handler, or answered and waiting
+                                ; for the answer's acknowledgment
+    .unis:              resq 1  ; the peer's unidirectional streams being read (h3uni)
+    .count:             resd 1  ; request streams on .streams
+    .flags:             resd 1  ; H3C_*
+    .control:           resq 1  ; our control stream's ID
+    .qpack_decoder:     resq 1  ; our QPACK decoder stream's ID
+    .peer_control:      resq 1  ; the peer's control stream's ID, -1 before it came (one alone: RFC9114-6.2.1-2#3)
+    .peer_encoder:      resq 1  ; the peer's QPACK encoder stream's ID, -1 before (one alone: RFC9204-4.2-3#2)
+    .peer_decoder:      resq 1  ; the peer's QPACK decoder stream's ID, -1 before
+    .peer_field_limit:  resq 1  ; the peer's SETTINGS_MAX_FIELD_SECTION_SIZE: an answer's field section above it is
+                                ; refused (RFC9114-4.2.2-2); UINT64_MAX until its SETTINGS say (unlimited by default)
+    .peer_table:        resq 1  ; the peer's SETTINGS_QPACK_MAX_TABLE_CAPACITY, kept until its SETTINGS end
+    .peer_blocked:      resq 1  ; the peer's SETTINGS_QPACK_BLOCKED_STREAMS, likewise
+    .peer_goaway:       resq 1  ; the ID of the peer's last GOAWAY (a client's: a push ID), UINT64_MAX before one:
+                                ; a later one may not be larger (RFC9114-5.2-7#3)
+    .max_push:          resq 1  ; the peer's MAX_PUSH_ID (with H3C_MAX_PUSH): a later one may not be smaller
+                                ; (RFC9114-7.2.7-6); push itself is M4 step 8's
+    .goaway:            resq 1  ; (the stop) our GOAWAY's ID: the first request stream not processed - every request
+                                ; stream at or past it is rejected (RFC9114-5.2-2#1); UINT64_MAX while none went
+    .next_request:      resq 1  ; the request stream past the highest one opened (its ID + 4): what a GOAWAY names
+    .goaway_end:        resq 1  ; our control stream's offset past the GOAWAY: its acknowledgment there tells the stop
+                                ; the client knows it (UINT64_MAX while none went)
+    .decoder:           resq 1  ; our QPACK decoder (H3_QPACK_CAPACITY, H3_QPACK_BLOCKED), in this allocation
+    .encoder:           resq 1  ; our QPACK encoder (the static table alone, Huffman), in this allocation
+    .tail:              resq 1  ; the peer's encoder-stream octets our decoder did not take yet - an instruction not
+                                ; whole (malloc'd, grown), or 0
+    .tail_length:       resd 1
+    .tail_capacity:     resd 1
+    .chunks:            resq 1  ; our decoder stream's writes not acknowledged yet (h3chunk, oldest first)
+    .chunks_last:       resq 1  ; its last
+    .pending:           resq 1  ; our decoder stream's octets not written yet (an h3chunk being filled: the stream took
+                                ; no write - every segment in use - or nothing was drained into it), or 0
+    .decoder_sent:      resq 1  ; the octets written on our decoder stream so far (its next write's offset)
+    .held:              resd 1  ; .hold's octets
+    .opening_length:    resd 1  ; .opening's octets
+    .hold:              resb H3_HOLD    ; the peer's decoder-stream instruction not whole yet (our encoder's input)
+    .opening:           resb H3_OPENING ; our control stream's octets: its type and SETTINGS, which the core reads until
+                                ; they are acknowledged (the control stream never ends: RFC9114-6.2.1-2#4)
+endstruc
+
+H3C_STOPPING        equ 0x0002  ; (the stop) our GOAWAY went: request streams at or past .goaway are rejected
+H3C_FAILED          equ 0x0004  ; a connection error closed it: nothing more is read or written
+H3C_MAX_PUSH        equ 0x0008  ; a MAX_PUSH_ID came (.max_push)
+H3C_GOAWAY_ACKED    equ 0x0010  ; (the stop) the client acknowledged our GOAWAY (or it could not be sent: nothing to wait
+                                ; for) - the connection may close once its exchanges end
+
+; One write on our decoder stream: this header, then its octets - filled as .pending, then written and kept until the
+; peer acknowledges its last octet (the core reads the octets again until then: it never copies them).
+struc h3chunk
+    .next:              resq 1
+    .end:               resq 1  ; the stream offset just past its octets (set as it is written)
+    .length:            resd 1  ; its octets
+    .capacity:          resd 1  ; its room
+endstruc
+
+; A unidirectional stream the peer opened, read from its first octet: its type, then what the type carries.
+struc h3uni
+    .next:              resq 1
+    .id:                resq 1
+    .type:              resq 1  ; HTTPASM_H3_STREAM_* once its type came, -1 before
+    .reader:            resb HTTPASM_H3_READER_SIZE
+endstruc
+
+; A request stream: a client's bidirectional stream, its request read whole before the handler runs, its answer
+; written whole at once (HEADERS, DATA, the FIN in one write).
+struc h3stream
+    .next:              resq 1
+    .prev:              resq 1
+    .conn:              resq 1  ; the qconn
+    .id:                resq 1  ; the QUIC stream
+    .flags:             resd 1  ; H3Q_*
+    .pad0:              resd 1
+    .reader:            resb HTTPASM_H3_READER_SIZE
+    .section:           resq 1  ; a HEADERS frame's field section, gathered (malloc'd at its frame's length), or 0
+    .section_length:    resq 1  ; its octets so far
+    .body:              resq 1  ; the request's body (malloc'd, grown frame by frame up to max_body), or 0
+    .body_length:       resq 1
+    .body_capacity:     resq 1
+    .fields:            resq 1  ; the request's records and their strings (h3_keep_head's block), or 0
+    .trailers:          resq 1  ; the trailers' records and strings (h3_keep_tail's block), or 0
+    .trailer_count:     resd 1
+    .pad1:              resd 1
+    .answer:            resq 1  ; the answer's block - HEADERS, DATA's head, the body - ours until its FIN is
+                                ; acknowledged or our side is reset, or 0
+    .request:           resb httpasm_request_size
+    .exchange:          resb exchange_size
+endstruc
+
+H3Q_HEADERS         equ 0x0001  ; the request's head came whole and was taken: DATA and trailers may follow
+H3Q_TRAILERS        equ 0x0002  ; its trailers' HEADERS began: only the FIN may follow them (RFC 9114 4.1)
+H3Q_FIN_RECEIVED    equ 0x0004  ; the request's side is over: its FIN read, its reset taken, or its reading stopped
+H3Q_DISPATCHED      equ 0x0008  ; the request went to the handler
+H3Q_DEFERRED        equ 0x0020  ; an answer from another thread is owed
+H3Q_ANSWERED        equ 0x0040  ; the answer was written (or the stream reset)
+H3Q_DONE_SENDING    equ 0x0080  ; our side is over: the answer's FIN acknowledged, or our side reset
+H3Q_CANCELLED       equ 0x0100  ; detached while an answer was owed (reset, stopped, or the connection gone)
+H3Q_REFUSED         equ 0x0200  ; refused before the handler (malformed, too large, no memory): nothing to dispatch
+H3Q_SECTION         equ 0x0400  ; a HEADERS frame's payload is being gathered into .section
+H3Q_EARLY           equ 0x0800  ; octets of the request's head came in 0-RTT (HTTPASM_REQUEST_EARLY_DATA)
+H3Q_DATA            equ 0x1000  ; a DATA frame began: the body has begun (100 Continue is moot then)
+H3Q_CONTINUE_SENT   equ 0x2000  ; 100 (Continue) went
+H3Q_MALFORMED       equ 0x4000  ; the head broke HTTP/3's rules: the 400 that answers it stops the request's
+                                ; reading with H3_MESSAGE_ERROR, not H3_NO_ERROR (RFC9114-4.1.2-4#2)
 
 ; ---- functions shared between the driver's files ----
 extern ha_date_format       ; (rdi = 32-octet buffer) -> the current IMF-fixdate, rax = its second

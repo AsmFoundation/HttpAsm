@@ -1465,7 +1465,8 @@ public sealed unsafe class QuicPathEdgeTests
         {
             first.Run();
             Assert.Equal(QuicApi.StateConnected, first.Client.State);
-            session = first.Client.SaveSession(0)!;
+            // (7c) the session saved as its ticket came: the ticket's octets lie in the datagram that carried it
+            session = first.Client.Sessions[0];
             world.Tickets.Server.Now += 1000;
             world.Tickets.Client.Now += 1000;
             later = first.Now + 1_000_000;
