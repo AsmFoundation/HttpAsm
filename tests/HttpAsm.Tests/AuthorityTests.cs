@@ -4,15 +4,16 @@ namespace HttpAsm.Tests;
 
 /// <summary>
 /// One authority rule for every entry point (semantics/authority.inc and semantics/ipv6.asm).
-/// Each authority of <see cref="Authorities"/> goes to all nine entry points: HTTP/1.1's Host,
+/// Each authority of <see cref="Authorities"/> goes to all twelve entry points: HTTP/1.1's Host,
 /// absolute-form target and CONNECT target, as parsed and as written, HTTP/2's :authority
-/// (a GET's and a CONNECT's) and Host, and the URI reader the fetcher uses (M3 step 7d's
+/// (a GET's and a CONNECT's) and Host, HTTP/3's same three (M4 step 7b: its own copy of the
+/// request rules, semantics/request.inc), and the URI reader the fetcher uses (M3 step 7d's
 /// httpasm_url_read). Each must give the verdict of RFC 3986's uri-host [ ":" port ], plus
 /// only that entry point's own documented rule:
 /// <list type="bullet">
 /// <item>an http(s) URI's host may not be empty (RFC 9110 4.2.1);</item>
 /// <item>CONNECT needs a host and a port of 1 to 65535 (RFC 9112 3.2.3);</item>
-/// <item>HTTP/2's :authority may not be empty;</item>
+/// <item>HTTP/2's and HTTP/3's :authority may not be empty, nor HTTP/3's Host (RFC 9114 4.3.1);</item>
 /// <item>the URI reader needs a host and a port of 1 to 65535 when one is given, and passes
 /// over (-2, not -1) a host it cannot reach: an IP-literal, or one with a pct-encoding.</item>
 /// </list>
@@ -138,6 +139,7 @@ public sealed unsafe class AuthorityTests
         { "a]b", false, false },
         { "%4", false, false },
         { "%zz", false, false },
+        { "a%4z", false, false },                   // a pct-encoding whose second HEXDIG is not one
         { "h:8x", false, false },
         { "h:-1", false, false },
         { "a\tb", false, false },
@@ -201,6 +203,9 @@ public sealed unsafe class AuthorityTests
         Expect("HTTP/2 :authority", host && authority.Length > 0, Http2([(":method", "GET"), (":scheme", "http"), (":path", "/"), (":authority", authority)]));
         Expect("HTTP/2 CONNECT :authority", connect, Http2([(":method", "CONNECT"), (":authority", authority)]));
         Expect("HTTP/2 Host", host, Http2([(":method", "GET"), (":scheme", "http"), (":path", "/"), ("host", authority)]));
+        Expect("HTTP/3 :authority", host && authority.Length > 0, Http3([(":method", "GET"), (":scheme", "http"), (":path", "/"), (":authority", authority)]));
+        Expect("HTTP/3 CONNECT :authority", connect, Http3([(":method", "CONNECT"), (":authority", authority)]));
+        Expect("HTTP/3 Host", host && authority.Length > 0, Http3([(":method", "GET"), (":scheme", "http"), (":path", "/"), ("host", authority)]));
 
         Assert.True(verdicts.Count == 0, $"\"{authority}\":\n" + string.Join("\n", verdicts));
     }
@@ -262,5 +267,15 @@ public sealed unsafe class AuthorityTests
         using var native = new NativeFields(fields);
         HttpRequest request = default;
         return Native.H2Request(native.Pointer, native.Count, &request) == 0;
+    }
+
+    /// <summary>Whether httpasm_h3_request takes a decoded request head (M4 step 7b).</summary>
+    /// <param name="fields">The fields, pseudo-fields first.</param>
+    /// <returns>True when it returns 0.</returns>
+    private static bool Http3((string, string)[] fields)
+    {
+        using var native = new NativeFields(fields);
+        HttpRequest request = default;
+        return Native.H3Request(native.Pointer, native.Count, &request) == 0;
     }
 }

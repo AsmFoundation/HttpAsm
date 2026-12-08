@@ -393,6 +393,15 @@ extern httpasm_qpack_encoder_table  ; uint32_t (encoder, *capacity, *inserted, *
 extern httpasm_qpack_encoder_entry  ; int (encoder, uint64_t index, field)
 extern httpasm_h2_request           ; int (fields, count, request)
 extern httpasm_h2_trailers          ; int (fields, count)
+extern httpasm_h3_request           ; int (fields, count, request): HTTP/2's rules, version 30, and RFC 9114 4.3.1's
+extern httpasm_h3_trailers          ; int (fields, count)
+extern httpasm_h3_reader_init       ; int (reader, uint32_t kind): 0, or -1 for an unknown kind
+extern httpasm_h3_read              ; int64_t (reader, in, length, event): octets taken, or -HTTPASM_H3_*
+extern httpasm_h3_reader_end        ; int (reader): the stream's clean end - 0, or -HTTPASM_H3_*
+extern httpasm_h3_write_head        ; size_t (out, cap, type, length): DATA's, HEADERS' or an extension's head
+extern httpasm_h3_write_value       ; size_t (out, cap, type, value): CANCEL_PUSH, GOAWAY, MAX_PUSH_ID
+extern httpasm_h3_write_promise     ; size_t (out, cap, push_id, section_length): PUSH_PROMISE's head
+extern httpasm_h3_write_settings    ; size_t (out, cap, settings, count): a SETTINGS frame
 extern httpasm_quic_varint_read     ; int64_t (in, length, uint64_t *value): octets taken, 0 short
 extern httpasm_quic_varint_size     ; size_t (value): 1, 2, 4, 8, or 0 past 2^62 - 1
 extern httpasm_quic_varint_write    ; size_t (out, capacity, value): octets written, 0 refused

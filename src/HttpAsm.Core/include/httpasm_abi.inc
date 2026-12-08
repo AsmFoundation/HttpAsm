@@ -683,6 +683,84 @@ HTTPASM_QPACK_MAX_SECTIONS      equ 0x10000     ; the most outstanding field sec
 HTTPASM_QPACK_HUFFMAN           equ 0x0001      ; Huffman-code a string unless that is longer
 HTTPASM_QPACK_DYNAMIC           equ 0x0002      ; use the dynamic table, within the peer's settings (else static only)
 HTTPASM_QPACK_INDEX_ALL         equ 0x0004      ; (with DYNAMIC) insert the fields that rarely repeat too (HPACK's rule)
+
+; (M4 step 7b) HTTP/3 (RFC 9114): the wire's numbers - frame types (7.2), unidirectional stream types (6.2), the
+; settings this side knows (7.2.4.1, RFC 9204 5) and the error codes (8.1) - and httpasm_h3_read's own: the kinds of
+; stream a reader reads and the events it reports (h3/h3_frame.asm says what each means).
+HTTPASM_H3_FRAME_DATA           equ 0x00
+HTTPASM_H3_FRAME_HEADERS        equ 0x01
+HTTPASM_H3_FRAME_CANCEL_PUSH    equ 0x03
+HTTPASM_H3_FRAME_SETTINGS       equ 0x04
+HTTPASM_H3_FRAME_PUSH_PROMISE   equ 0x05
+HTTPASM_H3_FRAME_GOAWAY         equ 0x07
+HTTPASM_H3_FRAME_MAX_PUSH_ID    equ 0x0d
+HTTPASM_H3_STREAM_CONTROL       equ 0x00        ; a unidirectional stream's type (its first varint)
+HTTPASM_H3_STREAM_PUSH          equ 0x01
+HTTPASM_H3_STREAM_QPACK_ENCODER equ 0x02        ; RFC 9204 4.2
+HTTPASM_H3_STREAM_QPACK_DECODER equ 0x03
+HTTPASM_H3_SETTING_QPACK_MAX_TABLE_CAPACITY equ 0x01    ; RFC 9204 5
+HTTPASM_H3_SETTING_MAX_FIELD_SECTION_SIZE   equ 0x06
+HTTPASM_H3_SETTING_QPACK_BLOCKED_STREAMS    equ 0x07    ; RFC 9204 5
+HTTPASM_H3_NO_ERROR             equ 0x0100      ; the error codes (8.1), on the wire as they are
+HTTPASM_H3_GENERAL_PROTOCOL_ERROR equ 0x0101
+HTTPASM_H3_INTERNAL_ERROR       equ 0x0102
+HTTPASM_H3_STREAM_CREATION_ERROR equ 0x0103
+HTTPASM_H3_CLOSED_CRITICAL_STREAM equ 0x0104
+HTTPASM_H3_FRAME_UNEXPECTED     equ 0x0105
+HTTPASM_H3_FRAME_ERROR          equ 0x0106
+HTTPASM_H3_EXCESSIVE_LOAD       equ 0x0107
+HTTPASM_H3_ID_ERROR             equ 0x0108
+HTTPASM_H3_SETTINGS_ERROR       equ 0x0109
+HTTPASM_H3_MISSING_SETTINGS     equ 0x010a
+HTTPASM_H3_REQUEST_REJECTED     equ 0x010b
+HTTPASM_H3_REQUEST_CANCELLED    equ 0x010c
+HTTPASM_H3_REQUEST_INCOMPLETE   equ 0x010d
+HTTPASM_H3_MESSAGE_ERROR        equ 0x010e
+HTTPASM_H3_CONNECT_ERROR        equ 0x010f
+HTTPASM_H3_VERSION_FALLBACK     equ 0x0110
+; httpasm_h3_reader_init's kinds: the stream a reader reads from its first octet, or'ed with who sends it
+HTTPASM_H3_READ_REQUEST         equ 0           ; a request stream (the bidirectional one a request and its answer take)
+HTTPASM_H3_READ_UNI             equ 1           ; a unidirectional stream the peer opened: its type first (6.2), then
+                                                ; the control stream's frames, a push stream's (after its push ID), a
+                                                ; QPACK stream's octets in place, or an unknown type's discarded
+HTTPASM_H3_READ_FROM_SERVER     equ 0x100       ; the peer is the server: this side is the client
+; httpasm_h3_read's events (httpasm_h3_event.event)
+HTTPASM_H3_EVENT_NONE           equ 0           ; every octet given was taken, nothing more to report: give more
+HTTPASM_H3_EVENT_FRAME          equ 1           ; a frame this side acts on begins (or, one varint long, is whole)
+HTTPASM_H3_EVENT_PAYLOAD        equ 2           ; DATA's, HEADERS' or PUSH_PROMISE's octets (or a QPACK stream's), in
+                                                ; place in the input
+HTTPASM_H3_EVENT_END            equ 3           ; the frame's payload is complete
+HTTPASM_H3_EVENT_SETTING        equ 4           ; one setting of the peer's SETTINGS this side knows
+HTTPASM_H3_EVENT_STREAM         equ 5           ; a unidirectional stream's type (and a push stream's push ID) is known
+HTTPASM_H3_SETTINGS_MAX         equ 64          ; httpasm_h3_write_settings: the most settings one frame takes (it
+                                                ; compares every identifier with every other, refusing a duplicate)
+HTTPASM_H3_READER_SIZE          equ 48          ; a reader's octets (httpasm_h3_reader: opaque; h3/h3_frame.asm stops
+                                                ; the build unless its layout is exactly this, and httpasm_struct_size(95)
+                                                ; reports it)
+
+; What one httpasm_h3_read call found (48 octets): the fields an event does not name are 0.
+;   FRAME    type; value: DATA's, HEADERS' or SETTINGS' payload length, PUSH_PROMISE's field section's length, or
+;            CANCEL_PUSH's, GOAWAY's or MAX_PUSH_ID's one value (the frame then whole: no END follows); id:
+;            PUSH_PROMISE's push ID
+;   PAYLOAD  type (the frame's, or a QPACK stream's type); data/size: octets in place in the input (never 0)
+;   END      type: the frame whose payload is complete (DATA, HEADERS, SETTINGS, PUSH_PROMISE)
+;   SETTING  type SETTINGS; id: the setting's identifier (one of the three HTTPASM_H3_SETTING_*); value its value
+;   STREAM   type: the unidirectional stream's type; id: a push stream's push ID
+struc httpasm_h3_event
+    .event:             resd 1      ; HTTPASM_H3_EVENT_*
+    .reserved:          resd 1      ; 0
+    .type:              resq 1
+    .value:             resq 1
+    .id:                resq 1
+    .data:              resq 1
+    .size:              resq 1
+endstruc
+
+; One setting for httpasm_h3_write_settings (16 octets).
+struc httpasm_h3_setting
+    .id:                resq 1      ; the identifier: not one of HTTP/2's reserved ones (0x00, 0x02-0x05)
+    .value:             resq 1
+endstruc
 HA_HPACK_INITIAL_SIZE           equ 4096        ; SETTINGS_HEADER_TABLE_SIZE's initial value (RFC 9113 6.5.2)
 
 ; -----------------------------------------------------------------------------

@@ -2828,6 +2828,14 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_h2_request")]
     internal static partial int H2Request(HttpField* fields, uint count, HttpRequest* request);
 
+    /// <summary>int httpasm_h2_trailers(fields, count): HTTP/2's rules for a request's trailer section (M4 step 7b's
+    /// tests hold HTTP/3's copy to it).</summary>
+    /// <param name="fields">The decoded trailer fields; ids and the TRAILER flag are set by the call.</param>
+    /// <param name="count">How many.</param>
+    /// <returns>0, or -HTTPASM_ERROR_H2_PSEUDO, -FIELD_NAME, -FIELD_VALUE.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_h2_trailers")]
+    internal static partial int H2Trailers(HttpField* fields, uint count);
+
     /// <summary>int64_t httpasm_hpack_decode(table, block, length, output).</summary>
     /// <param name="table">The decoder's table.</param>
     /// <param name="block">The header block.</param>

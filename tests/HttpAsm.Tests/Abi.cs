@@ -74,7 +74,7 @@ internal unsafe struct HttpRequest
     /// <summary>HTTPASM_METHOD_*.</summary>
     public ushort MethodId;
 
-    /// <summary>10, 11 or 20.</summary>
+    /// <summary>10, 11, 20 or 30.</summary>
     public byte Version;
 
     /// <summary>HTTPASM_TARGET_*.</summary>

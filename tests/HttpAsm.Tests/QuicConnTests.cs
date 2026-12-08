@@ -218,7 +218,7 @@ public sealed unsafe class QuicConnTests
         Assert.Equal(48u, Native.StructSize(91));
         Assert.Equal((uint)sizeof(QuicBurst), Native.StructSize(91));
         Assert.Equal((uint)QuicApi.ConnectionSize, Native.StructSize(92));
-        Assert.Equal(0u, Native.StructSize(93));
+        Assert.NotEqual(0u, Native.StructSize(93));                 // M4 step 7b's ids follow (H3FrameTests: 93-95, 96 none)
     }
 
     /// <summary>

@@ -78,6 +78,7 @@ The owner's decisions, from the brainstorm of 2026-11-21 to 2026-11-23:
 | 2026-12-07 | **The default congestion controller is CUBIC with HyStart++**, by the rule "the default is the one that measures best": M4 step 5e's deterministic network simulator ran every controller and slow start on 216 cells (rate, round trip, loss, queue depth, competition; 2,592 runs) - CUBIC with HyStart++ 0.986 of each cell's best, NewReno 0.857 (section 7, 5e; `benchmarks/results/2026-12-07-1313-quic-cc.md`). The same step made a connection's packets in flight the caller's to size (`config.flight`, 256 by default) once the simulator found the window held at 256 packets. |
 | 2026-12-08 | **epoll stays the default backend with QUIC** (M4 step 6c, by measurement: `benchmarks/quic.sh`, new; `benchmarks/results/2026-12-08-0335-quic-backends.md`): QUIC's small requests cost the same on epoll and io_uring; its 1 MiB answers cost io_uring 7-12% less of the server's own work (the load spinning) and 21-25% less on loopback with a load that sleeps - most of that the load's wake-ups, charged on loopback to the sender's system time (the load slept three times as often against epoll; all of the gap was system time, with the same system calls and the same datagrams sent) - while TCP stays 6-9% cheaper on epoll. A server whose traffic is mostly large answers over QUIC asks for io_uring. **io_uring with operations** (a RECVMSG kept armed on each receive slot, one system call a turn instead of three) **lost by 38-47%** - a submission and a completion a GRO message cost more than recvmmsg's batch - and was not kept; multishot receives into provided buffers need Linux 6.0, newer than the measuring machine's 5.15, and stay to be measured. |
 | 2026-12-08 | **QPACK's encoder writes the static table alone by default** (M4 step 7a): every section stands by itself, never blocks a stream, and the encoder stream says nothing; the dynamic table (`HTTPASM_QPACK_DYNAMIC`, within the peer's settings), Huffman strings and indexing the fields that rarely repeat are the caller's flags. **QPACK's decoder refuses what no correct encoder writes**: a Required Insert Count larger than its section needs (RFC 9204 2.2.1's MAY, taken - nghttp3 does not), with the RFC's own refusals; a prefixed integer past 62 bits in a section is a stream error of its own (`QPACK_TOO_LARGE`: the stream reset, the decoder goes on). A full decoder-stream queue answers `QPACK_LIMIT` with nothing done, so no acknowledgment is ever dropped. |
+| 2026-12-08 | **HTTP/3's stream reader reads a stream from its first octet** (M4 step 7b): a unidirectional stream's type too, then the rules of what it is (control, push, QPACK, an unknown type dropped), so the codec itself judges a stream's header and its end; its errors are the negated HTTP/3 codes, as QUIC's frame codec returns QUIC's. **HTTP/2's and HTTP/3's request rules are one text** (`include/semantics/request.inc`), each version assembling its own copy: HTTP/2's object code compared identical after the move, and RFC 9114 4.3.1's two rules (an http(s) request names its authority; a Host is never empty) assembled into HTTP/3's copy alone. |
 | 2026-12-08 | **io_uring removes a connection's poll with an asynchronous cancel, and sends it again when the kernel answers -EALREADY** (found beside M4 step 7a, by measurement on a stress rig of 640 runs at a time, Linux 5.15.153): IORING_OP_POLL_REMOVE, its answer never read, gave up while a wakeup held a writer's multishot poll and left it armed - 15 of 640 runs then kept a closed connection's socket open with no FIN until the ring closed; with the answer read and the removal sent again, 20 such answers and no failure; IORING_OP_ASYNC_CANCEL, which marks the poll cancelled whoever holds it, never answered -EALREADY and no run failed. The cancel is used, the retry kept for a kernel whose cancel can still refuse. |
 | 2026-12-07 | **hq-interop is the server's first application over QUIC** (M4 step 6b): a request "GET /path" on a client's bidirectional stream reaches the handler as HTTP/0.9 (version 9); a 2xx answer is its body and the stream's FIN, any other status the stream's reset with the status as its code. It proves the datapath end to end before HTTP/3 (step 7), through the same handler, deferral and ring delivery as HTTP/1.1 and HTTP/2, and it is what the QUIC interop runner speaks in every transport case but "http3" (step 12). |
 | 2026-12-07 | **QUIC's server options need a QUIC configuration** (M4 step 6b): `HTTPASM_SERVER_QUIC_RETRY`, `quic_connections` and `quic_retry_above` without `options.quic` fail create with -EINVAL - ignored, they would let a caller believe a Retry or a cap is in force. A server created with port 0 whose start finds the kernel's TCP port taken on the UDP side (TCP's choice never looks at UDP) closes everything and starts again from port 0, up to 8 times; a port the caller named is never changed. |
@@ -7784,6 +7785,75 @@ and the approved architecture review of that day, section 1):
         `SharesTheConnectionWindowBetweenWaitingAnswers` failed for a reason of its own - it counted the DATA that came
         before the first 300 ms of silence, and a server slowed past that sent nothing in time - and now waits for its
         octets first.
+      - **7b, HTTP/3's frames and request rules** (done 2026-12-08). Two parts of the core, sans-I/O:
+        - *The stream reader* (`h3/h3_frame.asm`, `include/h3/h3.inc`; `httpasm_h3_reader_init`, `httpasm_h3_read`,
+          `httpasm_h3_reader_end`): one reader per stream, 48 octets of the caller's memory, fed the stream's octets
+          in pieces of any size - as QUIC hands them over, a STREAM frame's new octets at a time, gone after the call -
+          and reporting one event a call: FRAME (DATA's, HEADERS' and SETTINGS' payload length, PUSH_PROMISE's push ID
+          and field section's length, CANCEL_PUSH's, GOAWAY's and MAX_PUSH_ID's one value), PAYLOAD (in place: nothing
+          is copied but a header or a varint cut between pieces, kept inside the reader), END, SETTING (the three
+          settings this side knows), STREAM (a unidirectional stream's type, and a push stream's push ID). It reads a
+          stream from its first octet - a request stream, or a unidirectional one whose type it reads first
+          (RFC9114-6.2-8) and then follows: the control stream's frames (SETTINGS first and once), a push stream's
+          (after its push ID; only from a server, RFC9114-6.2.2-3), a QPACK stream's octets handed over, an unknown
+          type's dropped without an error (RFC9114-6.2-7). Each frame type is placed by stream and side from one
+          table of RFC 9114's Table 1 and its sections (H3_FRAME_UNEXPECTED decided from the header, before any
+          payload); HTTP/2's reserved types and settings are refused, unknown and reserved ones ignored; a one-value
+          frame is exactly its varint (H3_FRAME_ERROR as soon as it is not); a server's GOAWAY names a
+          client-initiated bidirectional stream (H3_ID_ERROR). The stream's end is judged too: inside a frame
+          H3_FRAME_ERROR (RFC9114-7.1-6), the control stream or a QPACK stream H3_CLOSED_CRITICAL_STREAM, before a
+          unidirectional stream's header nothing (RFC9114-6.2-10). Errors come back as the negated HTTP/3 code, as
+          QUIC's frame codec returns QUIC's, and every later call reports the error again. What needs the
+          connection's state - push IDs allowed, GOAWAY's IDs only falling, one control stream per peer, the order of
+          HEADERS and DATA in a message (4.1) - is 7c's.
+        - *The writers* (`httpasm_h3_write_head`, `_value`, `_promise`, `_settings`): every integer in its shortest
+          encoding; each refuses what the reader refuses - HTTP/2's reserved frame types and settings, an identifier
+          given twice - so no frame this side writes is one its own reader would refuse.
+        - *The request rules, one source* (`include/semantics/request.inc`; `h2/h2_request.asm` and `h3/h3_request.asm`
+          each assemble their own copy; `httpasm_h3_request`, `httpasm_h3_trailers`): HTTP/2's rules moved whole into
+          macros - its object code compared identical after the move, section for section and relocation for
+          relocation - and HTTP/3's copy assembles version 30 and RFC 9114 4.3.1's two rules of its own, inside
+          `%if` at assembly: an http(s) request names its authority (RFC9114-4.3.1-4#1), a Host present is not empty
+          (RFC9114-4.3.1-4#2). The answers are HTTP/2's codes; each but EXPECT is H3_MESSAGE_ERROR (4.1.2).
+        - *Tests:* `H3FrameTests` (292 cases): every frame type on every stream from each side, each refusal from its
+          header alone, SETTINGS' known, unknown, reserved and repeated identifiers, every one-value frame at every
+          varint length and every way its payload can disagree, PUSH_PROMISE, every unidirectional stream type, each
+          stream's end, the writers against the tests' own encoder, random streams of every kind - and every stream fed
+          every way QUIC could cut it (whole, an octet at a time, at every cut, in random pieces with empty calls),
+          each piece in a buffer poisoned once its calls end: every way gives the same events. `H3RequestTests`:
+          HTTP/3's answer held to HTTP/2's over a corpus of 18,526 requests (16,305 refused) that reaches every rule
+          both ways, HTTP/3's two rules derived exactly (13 cases); `AuthorityTests` gains HTTP/3's three entry points and
+          an authority whose pct-encoding's second octet is no HEXDIG (103 cases).
+        - *Fuzzing:* `h3_frame` (the reader against a reference written in the harness from RFC 9114's text, whole and
+          cut three ways at every CPU tier, and every frame written again by the writers, held to the reference's
+          shortest encoding and read back: 1,414,221 inputs in 5 minutes, no finding; 194 kept) and `h3_request`
+          (HTTP/3's answer held to HTTP/2's derived one, both trailers' checks alike: 21,922,527 inputs in 5 minutes, no
+          finding; 181 kept).
+        - *Coverage:* `h3_frame.asm` 77 of 77 blocks and 172 of 172 branch edges; `request.inc` 125 of 125 blocks and 378
+          of 382 edges, the four listed - each copy's empty-name check and fold compare, which no caller can reach - and
+          HTTP/3's two authority expansions four more (the empty range and '@' its own checks refused before).
+        - *Mutation testing* (`mutants7b.py`: `h3_frame.asm`'s reader, gathering, placement table, end and writers,
+          and HTTP/3's own rules in `request.inc`, judged by the unit classes then the fuzzers' replays): 109 mutants, 106
+          caught in the first round. Of the three survivors, two became a test - a SETTINGS payload of 63 and of 64
+          octets, the edge where its Length takes a second octet, written into exactly its room and refused one octet
+          short - and one was dead code (the store of a kind no path read before a stream's type replaced it),
+          removed: 108 of 108 caught. Two checks written first were redundant (a cap below 3 in `_value`, a push ID past
+          2^62 - 1 in `_promise`: the varint writer refuses both) and were removed before the run.
+      - **Found beside 7b: the test process's crash on CI** (fixed 2026-12-08, the test harness: bbde5d33). Since step 6b
+        CI lost suite runs to a segmentation fault about 73 s in (two of eight in each of runs 47975165979 and
+        47996798084; a glibc futex abort in 47967025909), with no failure printed; 18 diagnostic suite runs on CI and ten
+        local ones never repeated it. Run again and again pinned to four CPUs, as CI's runner has, with .NET's crash
+        report on, the 17th local suite crashed: dotnet-dump named the frame - a thread-pool worker in the harness's
+        `TestServer.Stop`, inside its call of `httpasm_server_stop` - and gdb, through the signal frame, the fault: the
+        function's first read of its argument, NULL. Sixteen tests began a stop with `Task.Run(server.Stop)`; on a pool
+        whose threads other tests block, the stop waited seconds before it began, the test failed for want of it
+        (`LetsAnExchangeInProgressFinishWhenStopping`'s newcomer answered; `ClosesAnIdleConnectionWhenStopping`'s stop
+        "took 3793 ms"), disposed its server, and the stop then ran on the pointer the disposal had cleared - killing
+        the process before xunit printed the failure. A diagnostic CI run (48002873665) caught it the same way, its
+        crash report in `httpasm_server_stop`, the failure printed this time. The library was never at fault: the
+        harness now begins such a stop on a thread of its own (`StopInBackground`), and a stop or start after the
+        disposal refuses (ObjectDisposedException); with that guard taken out, its regression test kills the process
+        exactly as CI saw.
    8. **Server push,** HTTP/2 and HTTP/3.
    9. **The client:** QUIC and HTTP/3 in the C ABI client - concurrent requests, resumption,
       0-RTT.
