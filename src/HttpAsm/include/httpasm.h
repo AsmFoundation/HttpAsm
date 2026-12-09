@@ -8190,8 +8190,15 @@ void httpasm_client_limit(httpasm_client *client, size_t max_response, uint32_t 
  * reference identity of a validating configuration (6f's rules, as httpasm_client_connect_tls's
  * options.server_name), and every request's :authority unless the request names its own.
  * session (NULL: none): httpasm_client_session's from an earlier QUIC client of this server,
- * read during the call - one the engine cannot offer (expired, another name's) is dropped and
- * the handshake goes on in full; 0-RTT is not used yet. timeout_ms bounds the handshake, then
+ * copied - one the engine cannot offer (expired, another name's) is dropped and the handshake goes
+ * on in full. (9c) A session whose ticket allows early data makes it 0-RTT (RFC 9001 4.6): the
+ * connect returns as soon as its first flight and the control stream went, before the handshake
+ * completes, and the next call's safe requests (GET, HEAD, OPTIONS, TRACE) go in 0-RTT - before
+ * anything of the server's is read; any other method waits for the handshake (replayable data:
+ * RFC 8470's advice, which RFC 9114 10.9 makes HTTP/3's). A server that refuses the 0-RTT has every
+ * such request sent over in 1-RTT (RFC 9001 4.6.2); a 425 (Too Early) answer is the caller's, whose
+ * retry then goes in 1-RTT. Footgun: with 0-RTT the handshake's failures - the server's
+ * certificate, its protocol - fail that next call, not the connect. timeout_ms bounds the handshake, then
  * each later wait for the server: no datagram from it for that long fails a send with -ETIMEDOUT
  * (0: QUIC's idle timeout alone, 30 s of silence). NULL on failure with *error (error may be
  * NULL): -EINVAL (no address or configuration, one init did not fill, one QUIC refuses - without

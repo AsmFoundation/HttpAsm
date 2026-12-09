@@ -109,6 +109,8 @@ QC_FAILED           equ 0x0008      ; we closed it (the server broke a rule; a p
 QC_PROGRESS         equ 0x0010      ; a request settled, or a stream may open now (STREAMS, ACKED): an exchange's wait
                                     ; ends to open what it can and to count what is left
 QC_REFUSED          equ 0x0040      ; the socket reported an ICMP error (ECONNREFUSED) since qc_run last looked
+QC_REJECTED         equ 0x0080      ; (9c) the server refused our 0-RTT: every stream was reset, and the exchange in
+                                    ; flight opens its requests again in 1-RTT (qc_rejected, qc_exchange)
 QC_OVER             equ QC_ENDED | QC_FAILED    ; what ends every wait: no more comes on the connection
 
 ; A response's reading (qcslot.state).
@@ -188,12 +190,16 @@ struc qclient
     .slot_count:        resq 1      ; how many opened
     .first_stream:      resq 1      ; slot 0's stream
     .unsettled:         resq 1      ; opened slots whose outcome is not known yet
+    .resume:            resq 1      ; (9c) the connect's session, copied (malloc'd; a secret: wiped before it is freed):
+                                    ; TLS reads it again for a HelloRetryRequest's second hello, which may come after a
+                                    ; 0-RTT connect returned
+    .resume_length:     resq 1
     .name_length:       resd 1
     .enc_tail_length:   resd 1
     .dec_tail_length:   resd 1
     .flags:             resd 1      ; QC_*
     .error:             resd 1      ; the connection's end as the client's -errno (0 while it lives)
-    .reserved0:         resd 1
+    .opening_length:    resd 1      ; our control stream's octets (0 until made: qc_open_control)
     alignb 64
     .in:                resb QC_DATAGRAM    ; a datagram read (the core opens its packets in place)
     .out:               resb QC_OUT         ; a burst written; a session saved (qc_save_session's scratch)
@@ -503,8 +509,26 @@ httpasm_client_connect_quic:
     mov     r8d, HTTPASM_QPACK_HUFFMAN      ; strings Huffman-coded where that is shorter
     call    httpasm_qpack_encoder_init      ; (likewise)
 
+    ; (9c) The session, copied: TLS reads it again for a HelloRetryRequest's second hello, which may come after a 0-RTT
+    ; connect returned - the caller's copy is theirs again by then.
+    mov     rsi, [rsp + CQ_SESSION]
+    test    rsi, rsi
+    jz      .start
+    mov     rdi, [rsp + CQ_SESSION_LENGTH]
+    test    rdi, rdi
+    jz      .start
+    call    malloc wrt ..plt
+    test    rax, rax
+    jz      .no_memory_client
+    mov     [r12 + qclient.resume], rax
+    mov     rcx, [rsp + CQ_SESSION_LENGTH]
+    mov     [r12 + qclient.resume_length], rcx
+    mov     rdi, rax
+    mov     rsi, [rsp + CQ_SESSION]
+    rep     movsb
 .start:
-    ; TLS's options: the server name (the block's copy), the session.
+    ; TLS's options: the server name (the block's copy), the session (ours), and 0-RTT offered with it (the engine
+    ; offers early data only when the session allows it).
     lea     rdi, [rsp + CQ_OPTIONS]
     xor     eax, eax
     mov     ecx, httpasm_tls13_client_options_size / 8
@@ -516,10 +540,14 @@ httpasm_client_connect_quic:
     mov     [rsp + CQ_OPTIONS + httpasm_tls13_client_options.server_name], rax
     mov     [rsp + CQ_OPTIONS + httpasm_tls13_client_options.server_name_length], rcx
 .no_name:
-    mov     rax, [rsp + CQ_SESSION]
+    mov     rax, [r12 + qclient.resume]
+    test    rax, rax
+    jz      .options_made
     mov     [rsp + CQ_OPTIONS + httpasm_tls13_client_options.session], rax
-    mov     rax, [rsp + CQ_SESSION_LENGTH]
+    mov     rax, [r12 + qclient.resume_length]
     mov     [rsp + CQ_OPTIONS + httpasm_tls13_client_options.session_length], rax
+    mov     dword [rsp + CQ_OPTIONS + httpasm_tls13_client_options.flags], HTTPASM_TLS_RESUME_EARLY_DATA
+.options_made:
     call    qc_clock_us
     lea     rdi, [r12 + qclient.conn]
     lea     rsi, [r12 + qclient.config]
@@ -533,15 +561,35 @@ httpasm_client_connect_quic:
     add     rsp, 16
     test    eax, eax
     jz      .started
-    ; A session the engine cannot offer (expired, made for another name or version) fails the start: it is dropped and
-    ; the handshake goes on in full, as the TCP client drops one (connect_tls's -2). Without one the refusal stands.
-    cmp     qword [rsp + CQ_SESSION], 0
-    je      .refused
-    mov     qword [rsp + CQ_SESSION], 0
-    mov     qword [rsp + CQ_SESSION_LENGTH], 0
+    ; A session the engine cannot offer (expired, made for another name or version) fails the start: it is dropped -
+    ; zeroed, a secret, before it is freed - and the handshake goes on in full, as the TCP client drops one
+    ; (connect_tls's -2). Without one the refusal stands.
+    mov     rdi, [r12 + qclient.resume]
+    test    rdi, rdi
+    jz      .refused
+    mov     rcx, [r12 + qclient.resume_length]
+    xor     eax, eax
+    rep     stosb
+    mov     rdi, [r12 + qclient.resume]
+    call    free wrt ..plt
+    xor     eax, eax
+    mov     [r12 + qclient.resume], rax
+    mov     [r12 + qclient.resume_length], rax
     jmp     .start
 .started:
     or      dword [r12 + qclient.flags], QC_STARTED
+    ; (9c) 0-RTT: our control stream opens at once when the connection knows stream limits before its handshake - the
+    ; ones a 0-RTT session remembers (RFC 9000 7.4.1; a full handshake knows none yet). Then the connect returns now,
+    ; its first flight and the control stream's 0-RTT packet sent: the first call's safe requests go in 0-RTT too, and
+    ; the handshake completes while it runs (a failure of it fails that call).
+    call    qc_open_control
+    test    eax, eax
+    jnz     .full
+    call    qc_flush
+    mov     dword [rbx + client.open], 1
+    mov     rax, rbx
+    jmp     .out
+.full:
     ; The handshake within timeout_ms (0: QUIC's idle timeout alone bounds it).
     mov     rsi, -1
     test    r14d, r14d
@@ -641,6 +689,15 @@ ha_qc_free:
     jmp     .blocks
 .session:
     call    qc_drop_session
+    mov     rdi, [r12 + qclient.resume]     ; (9c) the connect's copy of a session: a secret too
+    test    rdi, rdi
+    jz      .block
+    mov     rcx, [r12 + qclient.resume_length]
+    xor     eax, eax
+    rep     stosb
+    mov     rdi, [r12 + qclient.resume]
+    call    free wrt ..plt
+.block:
     mov     rdi, r12
     call    free wrt ..plt
     mov     qword [rbx + client.quic], 0
@@ -1028,39 +1085,74 @@ qc_events:
     ret
 
 ; -----------------------------------------------------------------------------
-; qc_connected: the handshake completed (CONNECTED, its data/length the protocol ALPN chose). QC_CONNECTED first, so
-;   the connect's wait ends whatever follows. The protocol must be "h3": another the configuration offered is a
-;   connection error of no_application_protocol (0x0178: RFC9001-8.1-2#2, 8.1-3#4 - this client cannot speak it), and the
-;   connect fails with -EPROTO, as the TCP client refuses a protocol other than http/1.1. Then our control stream opens
-;   with SETTINGS (this file's
-;   header): its octets stay in the block, which the core reads until they are acknowledged. A server that allows us no
-;   unidirectional stream leaves HTTP/3 no control stream (RFC 9114 6.2.1): H3_GENERAL_PROTOCOL_ERROR, as the server's
-;   engine answers a client that does the same (h3.asm's ha_h3_open).
+; qc_connected: the handshake completed (CONNECTED, its data/length the protocol ALPN chose, its flags 0-RTT's outcome).
+;   QC_CONNECTED first, so the connect's wait ends whatever follows (and QC_PROGRESS, so an exchange whose requests waited
+;   for the handshake - those not safe to send in 0-RTT - opens them). The protocol must be "h3": another the
+;   configuration offered is a connection error of no_application_protocol (0x0178: RFC9001-8.1-2#2, 8.1-3#4 - this
+;   client cannot speak it), and the call that waits fails with -EPROTO, as the TCP client refuses a protocol other than
+;   http/1.1. Then our control stream: opened now (qc_open_control) - unless it opened in 0-RTT already, when an
+;   accepted 0-RTT (EF_EARLY) needs nothing more and a refused one (EF_REJECTED: the core reset every stream, RFC 9001
+;   4.6.2) starts HTTP/3 over (qc_rejected). A server that allows us no unidirectional stream leaves HTTP/3 no control
+;   stream (RFC 9114 6.2.1): H3_GENERAL_PROTOCOL_ERROR, as the server's engine answers a client that does the same
+;   (h3.asm's ha_h3_open).
 ;   In: rbx, r12, r15 = the event; called with rsp 16-aligned. Keeps rbx, rbp, r12-r15. Clobbers the caller-saved
 ;   registers.
+; -----------------------------------------------------------------------------
+align 16
+qc_connected:
+    sub     rsp, 8
+    or      dword [r12 + qclient.flags], QC_CONNECTED | QC_PROGRESS
+    cmp     qword [r15 + httpasm_quic_event.length], 2
+    jne     .not_h3
+    mov     rax, [r15 + httpasm_quic_event.data]
+    cmp     word [rax], 'h3'
+    jne     .not_h3
+    test    dword [r15 + httpasm_quic_event.flags], HTTPASM_QUIC_EF_REJECTED
+    jz      .control
+    call    qc_rejected                     ; everything HTTP/3 had on the connection starts again
+.control:
+    cmp     qword [r12 + qclient.control], -1
+    jne     .out                            ; opened in 0-RTT, and the server took it (or qc_rejected opened it again)
+    call    qc_open_control
+    test    eax, eax
+    jz      .out
+    mov     edi, HTTPASM_H3_GENERAL_PROTOCOL_ERROR
+    call    qc_fail
+    jmp     .out
+.not_h3:
+    mov     edi, -EPROTO
+    mov     esi, QUIC_NO_APPLICATION_PROTOCOL
+    call    qc_abandon
+.out:
+    add     rsp, 8
+    ret
+
+; -----------------------------------------------------------------------------
+; qc_open_control: our control stream opened and its opening written - the stream's type, then SETTINGS: the field
+;   section's limit, then a reserved setting (identifier 0x1f * N + 0x21 for a random 32-bit N, far below 2^62; value
+;   random too: a fixed one would let a server learn to skip only it; a draw that fails leaves the zeros: 0x21 = 0 is
+;   still reserved, and the setting has no meaning to protect). The opening is made once and kept in the block, which the
+;   core reads until it is acknowledged - a rejected 0-RTT's new control stream carries the same octets. Before the
+;   handshake the stream opens only within the limits a 0-RTT session remembers (RFC 9000 7.4.1): the connect's sign
+;   that its requests may go in 0-RTT.
+;   In: rbx, r12; called with rsp 16-aligned. Out: eax 0, or -1 (no unidirectional stream now: nothing done). Keeps rbx,
+;   rbp, r12-r15. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 CN_SETTINGS         equ 0       ; httpasm_h3_setting[2]
 CN_RANDOM           equ 32      ; the reserved setting's random octets (8)
 CN_FRAME            equ 40      ; the return address + 40: aligned for the calls
 
 align 16
-qc_connected:
+qc_open_control:
     sub     rsp, CN_FRAME
-    or      dword [r12 + qclient.flags], QC_CONNECTED
-    cmp     qword [r15 + httpasm_quic_event.length], 2
-    jne     .not_h3
-    mov     rax, [r15 + httpasm_quic_event.data]
-    cmp     word [rax], 'h3'
-    jne     .not_h3
     lea     rdi, [r12 + qclient.conn]
     mov     esi, 1
     call    httpasm_quic_stream_open
     test    rax, rax
-    js      .no_stream
+    js      .none
     mov     [r12 + qclient.control], rax
-    ; SETTINGS: the field section's limit, then a reserved setting - identifier 0x1f * N + 0x21 for a random 32-bit N
-    ; (far below 2^62), value random too: a fixed one would let a server learn to skip only it. A draw that fails
-    ; leaves the zeros: 0x21 = 0 is still reserved, and the setting has no meaning to protect.
+    cmp     dword [r12 + qclient.opening_length], 0
+    jne     .write
     mov     qword [rsp + CN_SETTINGS + httpasm_h3_setting.id], HTTPASM_H3_SETTING_MAX_FIELD_SECTION_SIZE
     mov     qword [rsp + CN_SETTINGS + httpasm_h3_setting.value], QC_FIELD_SECTION
     mov     qword [rsp + CN_RANDOM], 0
@@ -1079,23 +1171,59 @@ qc_connected:
     lea     rdx, [rsp + CN_SETTINGS]
     mov     ecx, 2
     call    httpasm_h3_write_settings       ; (two valid identifiers, values below 2^62: 23 octets, it cannot refuse)
-    lea     rcx, [rax + 1]                  ; and the stream's type before it
+    inc     eax                             ; and the stream's type before it
+    mov     [r12 + qclient.opening_length], eax
+.write:
     lea     rdi, [r12 + qclient.conn]
     mov     rsi, [r12 + qclient.control]
     lea     rdx, [r12 + qclient.opening]
+    mov     ecx, [r12 + qclient.opening_length]
     xor     r8d, r8d                        ; never a FIN: the control stream lasts as long as the connection
     call    httpasm_quic_stream_write       ; (a fresh stream takes its first write)
+    xor     eax, eax
     jmp     .out
-.not_h3:
-    mov     edi, -EPROTO
-    mov     esi, QUIC_NO_APPLICATION_PROTOCOL
-    call    qc_abandon
-    jmp     .out
-.no_stream:
-    mov     edi, HTTPASM_H3_GENERAL_PROTOCOL_ERROR
-    call    qc_fail
+.none:
+    mov     eax, -1
 .out:
     add     rsp, CN_FRAME
+    ret
+
+; -----------------------------------------------------------------------------
+; qc_rejected: the server refused our 0-RTT (CONNECTED's EF_REJECTED): the core reset every stream - its numbering
+;   included, the buffers written to them the caller's again (httpasm.h, EF_REJECTED) - so HTTP/3 starts over, as RFC 9001 4.6.2
+;   asks of a client ("reset the state of all streams, including application state bound to those streams"): every
+;   request block freed, the stream numbering back at 0, the server's unidirectional streams forgotten (none of theirs
+;   was read: 1-RTT data comes after the handshake), the QPACK streams' tails emptied, our control stream to be opened
+;   again (qc_connected does, with the same octets), and QC_REJECTED for the exchange in flight, which opens its
+;   requests again in 1-RTT from the first (QC_PROGRESS ends its wait).
+;   In: rbx, r12; called with rsp 16-aligned. Keeps rbx, rbp, r12-r15. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+qc_rejected:
+    sub     rsp, 8
+.blocks:
+    mov     rdi, [r12 + qclient.blocks]
+    test    rdi, rdi
+    jz      .state
+    mov     rax, [rdi + QB_NEXT]
+    mov     [r12 + qclient.blocks], rax
+    call    free wrt ..plt
+    jmp     .blocks
+.state:
+    xor     eax, eax
+    mov     [r12 + qclient.next_request], rax
+    mov     [r12 + qclient.enc_tail_length], eax
+    mov     [r12 + qclient.dec_tail_length], eax
+    lea     rdi, [r12 + qclient.unis]
+    mov     ecx, QC_UNIS * qcuni_size / 8
+    rep     stosq                           ; every slot free (id 0)
+    mov     rax, -1
+    mov     [r12 + qclient.control], rax
+    mov     [r12 + qclient.peer_control], rax
+    mov     [r12 + qclient.peer_encoder], rax
+    mov     [r12 + qclient.peer_decoder], rax
+    or      dword [r12 + qclient.flags], QC_REJECTED | QC_PROGRESS
+    add     rsp, 8
     ret
 
 ; -----------------------------------------------------------------------------
@@ -1754,12 +1882,20 @@ qc_exchange:
     add     rax, rcx
     mov     [rsp + EX_DEADLINE], rax
 .no_deadline:
-    ; What came while idle (the -ETIMEDOUT that ends the round is its end, no failure).
+    ; What came while idle (the -ETIMEDOUT that ends the round is its end, no failure). (9c) A 0-RTT the server refused
+    ; in it asks nothing more of this exchange: no request opened yet, and the slots' numbering starts after it. (9c)
+    ; Before the handshake completed (a 0-RTT connect's first call) there is no round: no close or GOAWAY of the
+    ; server's can have come yet, and the safe requests go out in 0-RTT before anything is read - a round first would
+    ; take the server's handshake and send them in 1-RTT, 0-RTT's time lost.
+    test    dword [r12 + qclient.flags], QC_CONNECTED
+    jz      .slots
     xor     edi, edi
     xor     esi, esi
     call    qc_run
+    and     dword [r12 + qclient.flags], ~QC_REJECTED
     test    dword [r12 + qclient.flags], QC_OVER
     jnz     .connection_over
+.slots:
     ; The slots: one a request at most.
     mov     rdi, [rsp + EX_COUNT]
     mov     esi, qcslot_size
@@ -1801,6 +1937,14 @@ qc_exchange:
     jnz     .expired
     test    dword [r12 + qclient.flags], QC_OVER
     jnz     .connection_over
+    test    dword [r12 + qclient.flags], QC_REJECTED
+    jz      .round
+    ; (9c) The server refused our 0-RTT (RFC 9001 4.6.2): the requests sent in it are gone with their streams, the
+    ; numbering back at 0 (qc_rejected) - every one opens again, in 1-RTT, from the first.
+    and     dword [r12 + qclient.flags], ~QC_REJECTED
+    mov     rdi, [rsp + EX_COUNT]
+    call    qc_restart
+    mov     qword [rsp + EX_NEXT], 0
     jmp     .round
 .goaway:
     ; Past the GOAWAY's ID the server takes nothing (RFC 9114 5.2): every request not opened goes unsent (-ECONNRESET:
@@ -2120,6 +2264,21 @@ qc_open:
     call    httpasm_h3_request
     test    eax, eax
     jnz     .request_rule
+    ; (9c) Before the handshake completes a stream goes in 0-RTT, replayable: only a safe method's request is sent so
+    ; (GET, HEAD, OPTIONS, TRACE: RFC 9110 9.2.1 - RFC 8470's advice, which RFC 9114 10.9 makes HTTP/3's); any other
+    ; waits for the handshake, as one waits for a stream (CONNECTED's QC_PROGRESS opens it).
+    test    dword [r12 + qclient.flags], QC_CONNECTED
+    jnz     .may_open
+    mov     eax, [rsp + OP_METHOD]
+    cmp     eax, HTTPASM_METHOD_GET
+    je      .may_open
+    cmp     eax, HTTPASM_METHOD_HEAD
+    je      .may_open
+    cmp     eax, HTTPASM_METHOD_OPTIONS
+    je      .may_open
+    cmp     eax, HTTPASM_METHOD_TRACE
+    jne     .no_stream
+.may_open:
     ; The stream: none now leaves everything as it was (the exchange waits for one, then builds the list again).
     lea     rdi, [r12 + qclient.conn]
     xor     esi, esi
@@ -2424,6 +2583,50 @@ qc_release:
     mov     [r12 + qclient.slots], rax
     mov     [r12 + qclient.slot_count], rax
     mov     [r12 + qclient.unsettled], rax
+    pop     r15
+    pop     r14
+    pop     r13
+    ret
+
+; -----------------------------------------------------------------------------
+; qc_restart: (9c) an exchange's slots emptied so its requests open again (a refused 0-RTT reset their streams, the
+;   numbering back at 0: qc_rejected): each slot's buffers freed - nothing of a response comes before the handshake, so
+;   they hold at most a section's room -, the slots zeroed, none opened, slot 0 the next stream (qclient.next_request).
+;   The responses' results are written again as their requests open or are refused anew.
+;   In: rbx, r12, rdi = the slots' room (the exchange's requests); called with rsp 16-aligned. Keeps rbx, rbp, r12-r15.
+;   Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+qc_restart:
+    push    r13
+    push    r14
+    push    r15                             ; three pushes: aligned for the calls
+    mov     r15, rdi
+    mov     r13, [r12 + qclient.slots]
+    mov     r14, [r12 + qclient.slot_count]
+.slot:
+    test    r14, r14
+    jz      .zero
+    mov     rdi, [r13 + qcslot.body]
+    call    free wrt ..plt                  ; (free(NULL) does nothing)
+    mov     rdi, [r13 + qcslot.section]
+    call    free wrt ..plt
+    mov     rdi, [r13 + qcslot.head]
+    call    free wrt ..plt
+    mov     rdi, [r13 + qcslot.trailers]
+    call    free wrt ..plt
+    add     r13, qcslot_size
+    dec     r14
+    jmp     .slot
+.zero:
+    mov     rdi, [r12 + qclient.slots]
+    imul    rcx, r15, qcslot_size
+    xor     eax, eax
+    rep     stosb
+    mov     [r12 + qclient.slot_count], rax
+    mov     [r12 + qclient.unsettled], rax
+    mov     rax, [r12 + qclient.next_request]
+    mov     [r12 + qclient.first_stream], rax
     pop     r15
     pop     r14
     pop     r13

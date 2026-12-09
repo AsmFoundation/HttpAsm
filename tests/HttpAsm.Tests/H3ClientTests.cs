@@ -53,13 +53,74 @@ public sealed class H3ClientTests
     }
 
     /// <summary>A QUIC server configuration offering the protocols, with ticket keys (a session to resume) on real time.</summary>
-    /// <param name="tickets">The resumption world (its ticket keys and clock).</param>
+    /// <param name="tickets">The resumption world (its ticket keys, replay filter and clock).</param>
     /// <param name="protocols">The server's protocols in its order (null: "h3").</param>
+    /// <param name="maxEarlyData">(9c) Non-zero: its tickets allow 0-RTT (QUIC's 0xffffffff).</param>
     /// <returns>The configuration (it must outlive the server).</returns>
-    internal static QuicServerConfig ServerConfig(TlsTickets tickets, IReadOnlyList<string>? protocols = null)
+    internal static QuicServerConfig ServerConfig(TlsTickets tickets, IReadOnlyList<string>? protocols = null, uint maxEarlyData = 0)
     {
         tickets.UseRealTime();
-        return new QuicServerConfig(protocols: protocols ?? H3, tlsSettings: tickets.ServerSettings());
+        return new QuicServerConfig(protocols: protocols ?? H3, tlsSettings: tickets.ServerSettings(maxEarlyData));
+    }
+
+    /// <summary>
+    /// (M4 step 9c) 0-RTT. A session whose ticket allows early data lets the next connect return before its handshake
+    /// completes: its control stream and its first call's safe requests go in 0-RTT - the handler sees the GET marked
+    /// HTTPASM_REQUEST_EARLY_DATA -, while a POST in the same call waits for the handshake and comes unmarked (replayable
+    /// data: RFC 8470's advice, which RFC 9114 10.9 makes HTTP/3's). The same session offered to a server of the same
+    /// ticket keys that allows no early data - the resumption stands, its 0-RTT is refused - has its 0-RTT request sent
+    /// over in 1-RTT (RFC 9001 4.6.2: the client starts its streams, and HTTP/3 on them, over): answered, unmarked, and
+    /// the connection serves the next request.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9001-4.6.2-3")]
+    [Requirement("RFC9114-10.9-1")]
+    public unsafe void SendsSafeRequestsIn0Rtt()
+    {
+        Platform.RequireLinuxX64();
+        using var tickets = new TlsTickets();
+        using QuicServerConfig quic = ServerConfig(tickets, maxEarlyData: 0xFFFFFFFF);
+        var seen = new System.Collections.Concurrent.ConcurrentDictionary<string, uint>();
+        using var server = new TestServer(x =>
+        {
+            seen[x.Target] = x.Flags;
+            Echo(x);
+        }, workers: 1, edit: quic.Options());
+        using HttpsClientConfig config = ClientConfig();
+        byte[]? session;
+        using (AsmClient first = Connect(server.Port, config))
+        {
+            Assert.Equal(0, first.Send("GET", "/first").Result);
+            session = HttpsClientTests.Session(first);
+            Assert.NotNull(session);
+        }
+
+        (string, string)[] none = [];
+        using (AsmClient early = Connect(server.Port, config, session))
+        {
+            (int result, ClientResult[] answers) = early.SendMany([("GET", "/early", 0u, none), ("POST", "/later", 0u, none)]);
+            Assert.Equal(0, result);
+            Assert.All(answers, a => Assert.Equal(200, a.Status));
+            Assert.Equal(2, Native.Tls13Resumed(Native.ClientTls(early.Handle), null));
+        }
+
+        Assert.NotEqual(0u, seen["/early"] & 0x0100);                      // HTTPASM_REQUEST_EARLY_DATA
+        Assert.Equal(0u, seen["/later"] & 0x0100);
+        using QuicServerConfig noEarly = ServerConfig(tickets);            // the same ticket keys, no early data
+        using var strict = new TestServer(x =>
+        {
+            seen[x.Target] = x.Flags;
+            Echo(x);
+        }, workers: 1, edit: noEarly.Options());
+        using (AsmClient refused = Connect(strict.Port, config, session))
+        {
+            ClientResult again = refused.Send("GET", "/again");
+            Assert.Equal((0, 200), (again.Result, again.Status));
+            Assert.Equal(2, Native.Tls13Resumed(Native.ClientTls(refused.Handle), null));   // resumed all the same
+            Assert.Equal(0, refused.Send("GET", "/after").Result);
+        }
+
+        Assert.Equal(0u, seen["/again"] & 0x0100);                          // refused in 0-RTT, sent over in 1-RTT
     }
 
     /// <summary>A client configuration of HTTP/3: HTTPASM_TLS_QUIC, "h3" offered (or the protocols given).</summary>

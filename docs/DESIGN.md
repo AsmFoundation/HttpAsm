@@ -8411,6 +8411,29 @@ and the approved architecture review of that day, section 1):
           answer, a malformed head, a rejection, a reset, a refusal before sending, a request the time cancelled - its
           STOP_SENDING seen by the server), `LeavesWhatAGoawayPassesUnprocessed`, and five requests in one call on a
           server allowing one stream at a time.
+      - **9c, resumption's 0-RTT** (2026-12-09). "A session from httpasm_client_session resumes it, with 0-RTT where the
+        ticket allows."
+        - *When:* a session is offered with early data (`HTTPASM_TLS_RESUME_EARLY_DATA`); the engine offers it only when
+          the ticket allows. The connect's sign that 0-RTT is in force is the control stream opening before the
+          handshake: only a 0-RTT session's remembered limits allow a stream then (RFC 9000 7.4.1). Then the connect
+          returns as soon as its first flight and the control stream went.
+        - *What goes in it:* the next call's safe requests (GET, HEAD, OPTIONS, TRACE). Any other method waits for the
+          handshake (replayable data: RFC 8470's advice, which RFC 9114 10.9 makes HTTP/3's), as a request waits for a
+          stream. An exchange made before the handshake completed skips the idle round: it would read the server's
+          handshake first and send the requests in 1-RTT, 0-RTT's time lost (the test's first run found exactly that,
+          by timing); no close or GOAWAY can have come before the handshake anyway.
+        - *Refused:* CONNECTED with `EF_REJECTED` means the core reset every stream, numbering included (RFC 9001 4.6.2:
+          "reset the state of all streams, including application state"). `qc_rejected` frees every request block,
+          forgets the server's streams and the QPACK tails, and opens the control stream again with the same octets.
+          The exchange in flight opens every request again in 1-RTT from the first (`qc_restart`). A 425 (Too Early) is
+          the caller's to see: its retry goes in 1-RTT, the handshake being complete by then.
+        - *The session is copied:* a HelloRetryRequest's second hello names it again, possibly after a 0-RTT connect
+          returned. The copy is zeroed before it is freed.
+        - *Tests:* `H3ClientTests.SendsSafeRequestsIn0Rtt`. The handler sees the GET marked
+          `HTTPASM_REQUEST_EARLY_DATA` and the POST of the same call unmarked. A server of the same ticket keys without
+          early data refuses the 0-RTT (the resumption stands): the request is sent over in 1-RTT and answered unmarked.
+          It passed 20 runs on both backends beside two CPU hogs. A reused session is no replay to the server's filter
+          (each ClientHello is fresh), so the refusal is made by configuration.
    10. **The flagship:** the batched paths measured and tuned against our HTTP/2 over TLS.
    11. **AF_XDP:** the opt-in path, measured on the worker's NIC.
    12. **Proof:** the registry gate (`specs/deferred-m4.tsv`); the QUIC interop runner's 18
