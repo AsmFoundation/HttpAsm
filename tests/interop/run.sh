@@ -100,8 +100,23 @@
 # connection, each promise and pushed answer read by aioquic's own HTTP/3 and QPACK. (nghttp3, h3ossl's, removed push:
 # its client never sends MAX_PUSH_ID.)
 #
+# And (M4 step 9d) the client's HTTP/3 - httpasm-h3get (tests/interop/h3get.c: httpasm_client_connect_quic, _send,
+# _send_many and _session as a program, one KEY=VALUE line per request) against two HTTP/3 servers written apart from
+# ours. The peer "aioquic_server": aioquic's HTTP/3 server at the pin below (tests/interop/h3serve.py) - bodies of 0 to
+# 3,000,000 octets with every octet checked, HEAD, 204 and trailers on one connection, 100 requests in one
+# httpasm_client_send_many, 3,000,000 octets POSTed and echoed, and a second connection resuming the first's session
+# with 0-RTT, which aioquic's server reports accepted. The peer "ossl_server": OpenSSL 3.5.9's own demo HTTP/3 server
+# (demos/http3/ossl-nghttp3-demo-server.c from tests/tools.sh's pinned archive: OpenSSL's QUIC server with nghttp3
+# 1.19.0's HTTP/3 - its control and QPACK streams, its encoder's sections), built here like h3ossl, serving the
+# pattern's files: one request per connection - the demo serves one; a second request on a connection meets an
+# assert(0) of its own stream bookkeeping (set_id_status) - and its answer to HEAD, which carries the file's octets
+# against RFC 9110 9.3.2 (the demo never reads the method), refused as malformed (H3_MESSAGE_ERROR on the stream,
+# -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_CONTENT_LENGTH) to the caller: a HEAD's answer has no content, as nghttp2 holds
+# it). TLS 1.3 alone, as quictls.
+#
 # Usage: tests/interop/run.sh [Release|Debug] [PEER...]   (PEER: curl openssl gnutls bssl rustls
-#   browsers nginx h2o quictls quicossl hqossl h3ossl nghttp aioquic, default all; and schannel, only when named). HTTPASM_INTEROP_TLS (M3 step
+#   browsers nginx h2o quictls quicossl hqossl h3ossl nghttp aioquic aioquic_server ossl_server, default all; and
+#   schannel, only when named). HTTPASM_INTEROP_TLS (M3 step
 #   10c) names the versions whose cases run: "1.3 1.2" (default), "1.3" (each peer's peer_*
 #   function) or "1.2" (its tls12_*). HTTPASM_DOTNET_EXE: the schannel cases' dotnet.exe (default
 #   /mnt/c/Program Files/dotnet/dotnet.exe). Output: ~/.cache/httpasm/interop/ (the programs, the
@@ -123,7 +138,8 @@ if [ "${1:-}" = "Release" ] || [ "${1:-}" = "Debug" ]; then
   shift
 fi
 peers=("$@")
-[ "${#peers[@]}" -eq 0 ] && peers=(curl openssl gnutls bssl rustls browsers nginx h2o quictls quicossl hqossl h3ossl nghttp aioquic)
+[ "${#peers[@]}" -eq 0 ] && peers=(curl openssl gnutls bssl rustls browsers nginx h2o quictls quicossl hqossl h3ossl nghttp aioquic
+                                   aioquic_server ossl_server)
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cache="${HTTPASM_CACHE:-$HOME/.cache/httpasm}"
 work="$cache/interop"
@@ -173,6 +189,9 @@ cc -O2 -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I "$here/src/HttpAsm/in
   "$here/tests/interop/serve.c" -L "$lib" -l:libhttpasm.so -Wl,-rpath,"$lib" -lpthread -o "$work/serve" || exit 2
 cc -O2 -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I "$here/src/HttpAsm/include" \
   "$here/tests/interop/peer.c" -L "$lib" -l:libhttpasm.so -Wl,-rpath,"$lib" -o "$work/peer" || exit 2
+# (M4 step 9d) and the HTTP/3 client's program, httpasm-h3get
+cc -O2 -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I "$here/src/HttpAsm/include" \
+  "$here/tests/interop/h3get.c" -L "$lib" -l:libhttpasm.so -Wl,-rpath,"$lib" -o "$work/h3get" || exit 2
 
 # ---- the test PKI: a CA, and per kind a key and a certificate it issued, for "localhost" (made once)
 pki="$work/pki"
@@ -1970,9 +1989,171 @@ tls12_h3ossl() { :; }
 # tls12_aioquic: (M4 step 8b) nothing - its cases are QUIC's, TLS 1.3's alone (RFC 9001 4.2).
 tls12_aioquic() { :; }
 
+# ===== (M4 step 9d) httpasm-h3get, our HTTP/3 client, against HTTP/3 servers written apart from ours
+# h3get_case NAME STATUS LINE... -- ARGS...: httpasm-h3get with ARGS against the running server peer; passes when it
+# exits STATUS (0: every request answered; 1: one was not) and its output holds every LINE as a whole line of it.
+h3get_case() {
+  local name="$1" want="$2" log status line lines=()
+  shift 2
+  while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do lines+=("$1"); shift; done
+  shift
+  log="$(logname "$name")"
+  timeout 120 "$work/h3get" "$@" > "$log" 2>&1
+  status=$?
+  if [ "$status" -ne "$want" ]; then
+    result "$name" 1 "exit $status, not $want: $(tr '\n' ' ' < "$log" | head -c 400)"
+    return
+  fi
+  for line in "${lines[@]}"; do
+    grep -qx -- "$line" "$log" || { result "$name" 1 "no line \"$line\": $(tr '\n' ' ' < "$log" | head -c 400)"; return; }
+  done
+  result "$name" 0
+}
+
+# udp_listening PORT: until something has a UDP socket bound to PORT (10 s at most). Returns 0 when it does.
+udp_listening() {
+  local i
+  for i in $(seq 1 200); do
+    ss -Hulpn "sport = :$1" 2>/dev/null | grep -q . && return 0
+    sleep 0.05
+  done
+  return 1
+}
+
+# peer_aioquic_server: aioquic's HTTP/3 server (tests/interop/h3serve.py, in the venv peer_aioquic installs at the pin)
+# against httpasm-h3get: bodies of 0 to 3,000,000 octets on one connection, each octet checked (the session saved);
+# HEAD, 204 and trailers; 100 requests in one httpasm_client_send_many; 3,000,000 octets POSTed and echoed past both
+# sides' windows; and a second connection resuming the first's session with 0-RTT - its GET /early sent before the
+# server's handshake is read, which aioquic's server answers "early=1" when it accepted the early data, the resumption
+# reported by httpasm_tls13_resumed (2: the session carried the server's leaf).
+peer_aioquic_server() {
+  local venv="$cache/aioquic-venv" port out="$work/h3serve.out" session="$work/aioquic_server.session" i
+  local common=()
+  if [ ! -x "$venv/bin/python" ] || ! "$venv/bin/pip" show aioquic 2>/dev/null | grep -qx "Version: $aioquic_version"; then
+    { [ -x "$venv/bin/python" ] || python3 -m venv "$venv"; } >/dev/null 2>&1 \
+      && "$venv/bin/pip" install -q "aioquic==$aioquic_version" >/dev/null 2>&1 \
+      || { skip aioquic_server "aioquic $aioquic_version could not be installed (python3 -m venv, pip)"; return; }
+  fi
+  port="$(free_port)"
+  "$venv/bin/python" "$here/tests/interop/h3serve.py" 127.0.0.1 "$port" "$pki/rsa.crt" "$pki/rsa.key" > "$out" 2>&1 &
+  peer_pid=$!
+  for i in $(seq 1 200); do grep -q "^ready " "$out" && break; sleep 0.05; done
+  grep -q "^ready " "$out" || { result "aioquic_server: h3serve.py started" 1 "$(head -c 300 "$out" | tr '\n' ' ')"; return; }
+  common=(--port "$port" --trust "$pki/ca.crt")
+  rm -f "$session"
+  h3get_case "aioquic_server: GET of 0 to 3,000,000 octets on one connection, every octet checked" 0 "connect=0" \
+    "request=0 method=GET path=/size/0 result=0 status=200 length=0 pattern=- text=- trailers=0" \
+    "request=1 method=GET path=/size/1 result=0 status=200 length=1 pattern=ok text=- trailers=0" \
+    "request=2 method=GET path=/size/1000 result=0 status=200 length=1000 pattern=ok text=- trailers=0" \
+    "request=3 method=GET path=/size/100000 result=0 status=200 length=100000 pattern=ok text=- trailers=0" \
+    "request=4 method=GET path=/size/3000000 result=0 status=200 length=3000000 pattern=ok text=- trailers=0" \
+    "resumed=0" \
+    -- "${common[@]}" --get /size/0 --get /size/1 --get /size/1000 --get /size/100000 --get /size/3000000 \
+    --session-out "$session"
+  h3get_case "aioquic_server: HEAD, 204 and trailers" 0 \
+    "request=0 method=HEAD path=/size/5000 result=0 status=200 length=0 pattern=- text=- trailers=0" \
+    "request=1 method=GET path=/status/204 result=0 status=204 length=0 pattern=- text=- trailers=0" \
+    "request=2 method=GET path=/trailers result=0 status=200 length=13 pattern=no text=with_trailers trailers=1" \
+    -- "${common[@]}" --head /size/5000 --get /status/204 --get /trailers
+  h3get_case "aioquic_server: 100 requests in one httpasm_client_send_many, each answer its own" 0 \
+    "answered=100 of=100 patterns=100" \
+    -- "${common[@]}" --get /size/1000 --get /size/70000 --repeat 50 --many on
+  h3get_case "aioquic_server: 3,000,000 octets POSTed and echoed" 0 \
+    "request=0 method=POST path=/echo result=0 status=200 length=3000000 pattern=ok text=- trailers=0" \
+    -- "${common[@]}" --post /echo:3000000
+  if [ -s "$session" ]; then
+    h3get_case "aioquic_server: the session resumed with 0-RTT, accepted" 0 \
+      "request=0 method=GET path=/early result=0 status=200 length=7 pattern=no text=early=1 trailers=0" "resumed=2" \
+      -- "${common[@]}" --session-in "$session" --get /early
+  else
+    result "aioquic_server: the session resumed with 0-RTT, accepted" 1 "the first case saved no session"
+  fi
+  rm -f "$session"
+  stop_peer
+}
+
+# tls12_aioquic_server: (M4 step 9d) nothing - QUIC is TLS 1.3's alone (RFC 9001 4.2).
+tls12_aioquic_server() { :; }
+
+# peer_ossl_server: OpenSSL 3.5.9's demo HTTP/3 server - demos/http3/ossl-nghttp3-demo-server.c, taken from
+# tests/tools.sh's pinned archive: OpenSSL's QUIC server (SSL_new_listener) with nghttp3 1.19.0's HTTP/3 (its control
+# and QPACK streams, its encoder's sections) - built against the static OpenSSL and nghttp3's objects (compiled as
+# peer_h3ossl compiles them, into the same folder: whichever peer runs first builds them; its own warnings are its
+# own: no -Werror), serving files of the pattern from a folder (FILEPREFIX), against httpasm-h3get. One request per
+# connection: the demo serves one - a second request on a connection meets an assert(0) of its own stream bookkeeping
+# (set_id_status). Its answer to HEAD carries the file's octets (the demo never reads the method; RFC 9110 9.3.2: no
+# content), which our client refuses as malformed: -(HTTPASM_ERROR_RULE 0x3000 + HTTPASM_ERROR_CONTENT_LENGTH 18) =
+# -12306, the stream reset with H3_MESSAGE_ERROR - a HEAD's answer has no content, as nghttp2 holds it too.
+peer_ossl_server() {
+  local prefix="$cache/openssl-3.5.9/prefix" deps="$cache/openssl-3.5.9/deps/lib"
+  local archive="$here/tests/.tools/nghttp3-1.19.0.tar.xz" ossl_archive="$here/tests/.tools/openssl-3.5.9.tar.gz"
+  local ng="$work/nghttp3-1.19.0" demo="$work/ossl-demo" www="$work/ossl-www" ossl_lib log src obj objects=() port n
+  local common=()
+  ossl_lib="$prefix/lib64"
+  [ -f "$ossl_lib/libssl.a" ] || ossl_lib="$prefix/lib"
+  if [ ! -f "$ossl_lib/libssl.a" ]; then
+    skip "ossl_server" "OpenSSL 3.5.9 is not built (tests/interop/openssl/build.sh)"
+    return
+  fi
+  if [ ! -f "$archive" ] || [ ! -f "$ossl_archive" ]; then
+    skip "ossl_server" "nghttp3 1.19.0's or OpenSSL 3.5.9's archive is missing (tests/tools.sh)"
+    return
+  fi
+  log="$(logname ossl_server-build)"
+  : > "$log"
+  if [ ! -d "$ng/lib" ]; then
+    mkdir -p "$ng"
+    tar -xJf "$archive" -C "$ng" --strip-components=1 >> "$log" 2>&1
+  fi
+  mkdir -p "$ng/obj" "$demo" "$www"
+  for src in "$ng"/lib/*.c "$ng"/lib/sfparse/sfparse.c; do
+    obj="$ng/obj/$(basename "$src" .c).o"
+    if [ ! -f "$obj" ] && ! cc -O2 -std=c11 -D_DEFAULT_SOURCE "${NGHTTP3_DEFS[@]}" -I "$ng/lib/includes" -I "$ng/lib" \
+        -I "$ng/lib/sfparse" -c "$src" -o "$obj" >> "$log" 2>&1; then
+      result "ossl_server: nghttp3 builds" 1 "$(tail -c 300 "$log" | tr '\n' ' ')"
+      return
+    fi
+    objects+=("$obj")
+  done
+  if ! tar -xzf "$ossl_archive" -C "$demo" --strip-components=3 openssl-3.5.9/demos/http3/ossl-nghttp3-demo-server.c \
+      >> "$log" 2>&1 \
+    || ! cc -O2 -std=c11 -D_DEFAULT_SOURCE -D_GNU_SOURCE -I "$prefix/include" -I "$ng/lib/includes" \
+      "$demo/ossl-nghttp3-demo-server.c" "${objects[@]}" "$ossl_lib/libssl.a" "$ossl_lib/libcrypto.a" -L "$deps" -lz \
+      -lbrotlienc -lbrotlidec -lbrotlicommon -lzstd -lpthread -ldl -lm -o "$work/ossl-h3-server" >> "$log" 2>&1; then
+    result "ossl_server: OpenSSL's demo server builds" 1 "$(tail -c 300 "$log" | tr '\n' ' ')"
+    return
+  fi
+  for n in 1 1000 100000 3000000; do
+    "$work/h3get" --make "$www/size$n" "$n" || { result "ossl_server: the pattern's files" 1; return; }
+  done
+  printf 'hello' > "$www/index.html"
+  port="$(free_port)"
+  (cd "$www" && FILEPREFIX="$www/" exec "$work/ossl-h3-server" "$port" "$pki/rsa.crt" "$pki/rsa.key") \
+    > "$work/ossl-h3-server.out" 2>&1 &
+  peer_pid=$!
+  udp_listening "$port" || { result "ossl_server: the demo server listens" 1 "$(tail -c 300 "$work/ossl-h3-server.out")"; return; }
+  common=(--port "$port" --trust "$pki/ca.crt")
+  for n in 1 1000 100000 3000000; do
+    h3get_case "ossl_server: GET of $n octets, every octet checked (a connection each)" 0 \
+      "request=0 method=GET path=/size$n result=0 status=200 length=$n pattern=ok text=- trailers=0" \
+      -- "${common[@]}" --get "/size$n"
+  done
+  h3get_case "ossl_server: GET / (its index.html)" 0 \
+    "request=0 method=GET path=/ result=0 status=200 length=5 pattern=no text=hello trailers=0" \
+    -- "${common[@]}" --get /
+  h3get_case "ossl_server: its HEAD answer, carrying the file's octets, refused as malformed" 1 \
+    "request=0 method=HEAD path=/size1000 result=-12306 status=0 length=0 pattern=- text=- trailers=0" \
+    -- "${common[@]}" --head /size1000
+  stop_peer
+}
+
+# tls12_ossl_server: (M4 step 9d) nothing - QUIC is TLS 1.3's alone (RFC 9001 4.2).
+tls12_ossl_server() { :; }
+
 for p in "${peers[@]}"; do
   case "$p" in
-    curl|openssl|gnutls|bssl|rustls|browsers|nginx|h2o|quictls|quicossl|hqossl|h3ossl|nghttp|aioquic|schannel) ;;
+    curl|openssl|gnutls|bssl|rustls|browsers|nginx|h2o|quictls|quicossl|hqossl|h3ossl|nghttp|aioquic|aioquic_server) ;;
+    ossl_server|schannel) ;;
     *) echo "run.sh: unknown peer $p" >&2; exit 2 ;;
   esac
   # (10c) each peer's TLS 1.3 cases, then its TLS 1.2 cases, as HTTPASM_INTEROP_TLS names them -

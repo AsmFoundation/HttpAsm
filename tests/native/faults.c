@@ -24,8 +24,10 @@
  * worker's first connection of either - here HTTP/3's, so its allocations fail in turn there,
  * and HTTP/2's on the HTTPS server below, whose HTTP/2 over TLS is its first.) Then the
  * httpasm client's own requests (a small answer, one whose 64 KB head outgrows the client's
- * input, a 256 KiB one, and one whose own 5 KB head outgrows its output), the stop and the
- * destroy. Then HTTPS (M2 step 5): a second server under a TLS configuration (tickets issued),
+ * input, a 256 KiB one, and one whose own 5 KB head outgrows its output), (M4 step 9d) the same
+ * client over HTTP/3 (h3_client_steps: httpasm_client_connect_quic, a POST echoed, three requests in
+ * one httpasm_client_send_many, a request whose 4,100 fields outgrow its list's room; outcome 15 when
+ * it went unanswered), the stop and the destroy. Then HTTPS (M2 step 5): a second server under a TLS configuration (tickets issued),
  * the httpasm client's same four requests over TLS (httpasm_client_connect_tls: the handshake,
  * the records both ways, the sessions its tickets give), an HTTP/2 request over TLS through the
  * engine as a client of its own (ALPN h2), an HTTP/1.1 request in the clear on the HTTPS port
@@ -844,6 +846,13 @@ static const uint8_t tls_h2_protocols[] = "\x02h2";
  * choice: a system call's first SWEEP_LIMIT calls then include the TLS layers' own). */
 static int scenario_https_first;
 
+/* scenario_h3_client_first: (M4 step 9d) 1 runs the HTTP/3 client's step (h3_client_steps) right after the cleartext
+ * server started, before its other steps (a sweep entry's choice, as scenario_https_first: the client's own system calls
+ * - its socket's, its poll's, its datagrams' recvfrom and sendto - come late in a whole scenario, past a call's first
+ * SWEEP_LIMIT, which then hold them). Its step's place in the order is the only change: the step after the others runs
+ * as before. */
+static int scenario_h3_client_first;
+
 /* build_tls: the key loaded, the ticket key added, the three configurations initialized.
  * Returns 0, or -1 when the library refused one (the program cannot test HTTPS then). */
 static int build_tls(void)
@@ -1094,6 +1103,78 @@ static int client_get_padded(httpasm_client *c)
     return httpasm_client_send(c, &q, NULL, 0, &r);
 }
 
+/* h3_request: (M4 step 9d) one request of h3_client_steps: method and target, no fields. */
+static httpasm_request h3_request(const char *method, const char *target)
+{
+    httpasm_request q;
+    memset(&q, 0, sizeof q);
+    q.method = (const uint8_t *)method;
+    q.method_length = (uint32_t)strlen(method);
+    q.target = (const uint8_t *)target;
+    q.target_length = (uint32_t)strlen(target);
+    return q;
+}
+
+/* h3_client_steps: (M4 step 9d) the httpasm client over HTTP/3 (httpasm_client_connect_quic, quic_peer.h's client
+ * configuration offering "h3") against the cleartext server's UDP side: the handshake - offered a session the engine
+ * cannot offer (octets no session_save wrote: copied, then dropped at the start, the handshake going on in full), so
+ * the copy's allocation is swept too -; the server's tickets saved as they come (main gives quic_peer.h's server
+ * configuration ticket keys); a POST of 3,000 octets to /echo
+ * (the request's block carrying its body, the answer's body grown from nothing); three requests in one
+ * httpasm_client_send_many - GET /big (256 KiB: the body's room doubled from 16 KiB again and again), GET /large-head (a
+ * 64,000-octet field: the section's room, its decoded block), HEAD /big (no body whatever the head says); a GET whose
+ * 4,100 fields outgrow the client's request list (its room grown past the first 128 KiB), refused unsent for the server's
+ * 64 KiB SETTINGS_MAX_FIELD_SECTION_SIZE; the session asked for (none: this server issues no tickets); the close. Every
+ * allocation on the way (the client, its QUIC state and scratch, the slots, each request's block, a section's room and
+ * its kept block, the body's growth, the list's growth) and every system call (the socket, its connect, the datagrams'
+ * sends and receives, the polls) failed in turn by the sweeps: each must fail the call that met it, never the process.
+ * Returns 0 when every answer was the one a healthy run gives, else 15. */
+static int h3_client_steps(uint16_t port)
+{
+    static uint8_t upload[3000];
+    static httpasm_field many[4100];
+    memset(upload, 'e', sizeof upload);
+    for (size_t i = 0; i < sizeof many / sizeof many[0]; i++) {
+        many[i] = (httpasm_field){ 0 };
+        many[i].name = (const uint8_t *)"a";
+        many[i].name_length = 1;
+        many[i].value = (const uint8_t *)"1";
+        many[i].value_length = 1;
+    }
+    httpasm_quic_address address;
+    memset(&address, 0, sizeof address);
+    address.family = AF_INET;
+    address.port = port;
+    uint32_t loopback = htonl(INADDR_LOOPBACK);
+    memcpy(address.address, &loopback, 4);
+    static uint8_t nonsense[64];
+    for (size_t i = 0; i < sizeof nonsense; i++)
+        nonsense[i] = (uint8_t)(i * 37 + 11);
+    int error = 0;
+    httpasm_client *c = httpasm_client_connect_quic(&address, QUIC_STEP_MS, &qp_tls_client_h3, "fuzz", nonsense,
+                                                    sizeof nonsense, &error);
+    if (c == NULL)
+        return 15;
+    httpasm_client_limit(c, 0, QUIC_STEP_MS);
+    int whole = 1;
+    httpasm_client_response response;
+    httpasm_request echo = h3_request("POST", "/echo");
+    whole &= httpasm_client_send(c, &echo, upload, sizeof upload, &response) == 0 && response.head.status == 200
+             && response.body_length == sizeof upload;
+    httpasm_request three[3] = { h3_request("GET", "/big"), h3_request("GET", "/large-head"), h3_request("HEAD", "/big") };
+    httpasm_client_response answers[3];
+    whole &= httpasm_client_send_many(c, three, 3, answers) == 0 && answers[0].body_length == sizeof big_body
+             && answers[1].body_length == 2 && answers[2].body_length == 0;
+    httpasm_request crowded = h3_request("GET", "/");
+    crowded.fields = many;
+    crowded.field_count = sizeof many / sizeof many[0];
+    whole &= httpasm_client_send(c, &crowded, NULL, 0, &response) == -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_HEAD_TOO_LARGE);
+    uint8_t session[1024];
+    (void)httpasm_client_session(c, session, sizeof session);
+    httpasm_client_close(c);
+    return whole ? 0 : 15;
+}
+
 /* cleartext_steps: the scenario's first half, a cleartext server's whole life (this file's
  * header lists its steps). Returns how far it got: 0 all of it, 1-4 the step that reported a
  * failure (an API's failure, which is an acceptable outcome under injection). The raw
@@ -1138,6 +1219,13 @@ static int cleartext_steps(void)
     }
     uint16_t port = httpasm_server_port(s);
     (void)httpasm_server_io(s);                     /* what the workers run on: MIXED under some failures */
+    /* (M4 step 9d) the HTTP/3 client's step first when a sweep entry asks (scenario_h3_client_first): its own system
+     * calls then among each one's first SWEEP_LIMIT; its answer is reported where the step after the others reports it */
+    int h3_client_first = 0;
+    if (scenario_h3_client_first) {
+        step_enter("HTTP/3: the client's requests, first (httpasm_client_connect_quic)");
+        h3_client_first = h3_client_steps(port);
+    }
     step_enter("HTTP/1.1 GET /");
     exchange_raw(port, h1, sizeof h1 - 1);
     step_enter("HTTP/1.1 GET /defer");
@@ -1234,6 +1322,11 @@ static int cleartext_steps(void)
             result = 4;
         httpasm_client_close(c);
     }
+    /* (M4 step 9d) The client over HTTP/3 (h3_client_steps), only when QUIC served the steps above: under a failure that
+     * keeps QUIC from serving, its connect would wait its whole QUIC_STEP_MS within the child's 20 s. Outcome 15 when it
+     * went unanswered, reported after the TCP side's outcomes as QUIC's 14 is. */
+    step_enter("HTTP/3: the client's requests (httpasm_client_connect_quic)");
+    int h3_client = scenario_h3_client_first ? h3_client_first : quic_result == 0 ? h3_client_steps(port) : 0;
     step_enter("the fetches");
     if (fetch_steps(port) != 0 && result == 0)
         result = 12;
@@ -1248,7 +1341,7 @@ static int cleartext_steps(void)
     step_enter("the server's stop and destroy");
     httpasm_server_stop(s);
     httpasm_server_destroy(s);
-    return result != 0 ? result : quic_result;
+    return result != 0 ? result : quic_result != 0 ? quic_result : h3_client;
 }
 
 /* https_steps: the scenario's HTTPS half (this file's header): a server under
@@ -1526,7 +1619,8 @@ static int fail_syscall(int nr, int err)
 /* outcomes[k]: how many children ended with scenario() returning k (0: the whole scenario,
  * 1-4: the cleartext step whose API reported the failure, 5-8: the HTTPS step's, 9-10: the trust
  * stores' load and load_system, 11: the CRL store's load, 12: a fetch, 13: an online
- * verification, 14: (M4 step 6b) a QUIC request, 100: the filter could not be installed) - the evidence that the injected failures reach the library
+ * verification, 14: (M4 step 6b) a QUIC request, 15: (M4 step 9d) the HTTP/3 client's step, 100: the filter could not
+ * be installed) - the evidence that the injected failures reach the library
  * rather than passing unnoticed. SCENARIO_PARTIAL (99) is never counted: judge fails it. */
 static long outcomes[101];
 
@@ -1567,9 +1661,14 @@ static int judge(int status, const struct rusage *usage, char *how, size_t how_s
         snprintf(how, how_size, "spun: %.2f s of CPU (the limit is %.1f s)", cpu, CHILD_CPU_LIMIT);
         return -1;
     }
-    /* (M4 step 6b) a failure QUIC recovers from must leave its steps served (quic_must_serve) */
+    /* (M4 step 6b) a failure QUIC recovers from must leave its steps served (quic_must_serve) - (M4 step 9d) the HTTP/3
+     * client's too: the same failures meet its own socket and connection */
     if (quic_must_serve && WEXITSTATUS(status) == 14) {
         snprintf(how, how_size, "QUIC did not recover from the failure: its steps went unserved (outcome 14)");
+        return -1;
+    }
+    if (quic_must_serve && WEXITSTATUS(status) == 15) {
+        snprintf(how, how_size, "the HTTP/3 client did not recover from the failure: its step went unanswered (outcome 15)");
         return -1;
     }
     if (WEXITSTATUS(status) <= 100)
@@ -2310,7 +2409,9 @@ static void start_supervised(long unused)
  * 6b) and whether the QUIC steps must still be served under the failure (quic: a transient
  * failure of the UDP datapath - a send the kernel refused, a receive interrupted - is QUIC's to
  * recover from, by its retransmissions or the server's own retry: a child whose QUIC steps then
- * failed - outcome 14 - fails the sweep, as a hang does). */
+ * failed - outcome 14 - fails the sweep, as a hang does); (M4 step 9d) and whether the HTTP/3
+ * client's step runs first (h3client: scenario_h3_client_first - its own calls among each one's
+ * first SWEEP_LIMIT; with quic set its step must then be answered too, outcome 15 failing the child). */
 struct sweep_entry {
     int nr;
     int err;
@@ -2320,6 +2421,7 @@ struct sweep_entry {
     int https;
     int trust;
     int quic;
+    int h3client;
 };
 
 /* The entry sweep() is running, and its count: for configure_call and report_call. */
@@ -2350,6 +2452,7 @@ static int sweep(const struct sweep_entry *entry, long *runs)
     scenario_flags = entry->flags;
     scenario_https_first = entry->https;
     scenario_trust_first = entry->trust;
+    scenario_h3_client_first = entry->h3client;
     /* the counting run fails nothing, so its QUIC steps must be served whatever the entry */
     quic_must_serve = entry->quic;
     notify_nr = entry->nr;
@@ -2371,6 +2474,7 @@ static int sweep(const struct sweep_entry *entry, long *runs)
     scenario_flags = 0;
     scenario_https_first = 0;
     scenario_trust_first = 0;
+    scenario_h3_client_first = 0;
     quic_must_serve = 0;
     return failed;
 }
@@ -2562,78 +2666,93 @@ static void print_sites(int runs)
  * EAGAIN, a peer gone) as well as the lasting ones section 2 tries. At file scope so that
  * `faults call NAME K` (main) can repeat one of their runs by its name. */
 static const struct sweep_entry sweep_entries[] = {
-    { SYS_socket, EMFILE, 1, 0, "socket EMFILE", 0, 0, 0 },
-    { SYS_setsockopt, ENOMEM, 1, 0, "setsockopt ENOMEM", 0, 0, 0 },
-    { SYS_bind, EADDRINUSE, 1, 0, "bind EADDRINUSE", 0, 0, 0 },
-    { SYS_listen, ENOBUFS, 1, 0, "listen ENOBUFS", 0, 0, 0 },
-    { SYS_getsockname, ENOBUFS, 1, 0, "getsockname ENOBUFS", 0, 0, 0 },
-    { SYS_epoll_create1, EMFILE, 1, 0, "epoll_create1 EMFILE", 0, 0, 0 },
-    { SYS_epoll_ctl, ENOMEM, 1, 0, "epoll_ctl ENOMEM", 0, 0, 0 },
-    { SYS_epoll_wait, EINTR, 1, 0, "epoll_wait EINTR", 0, 0, 0 },
-    { SYS_eventfd2, EMFILE, 1, 0, "eventfd2 EMFILE", 0, 0, 0 },
-    { SYS_accept4, ECONNABORTED, 1, 0, "accept4 ECONNABORTED", 0, 0, 0 },
-    { SYS_accept4, EINTR, 1, 0, "accept4 EINTR", 0, 0, 0 },
-    { SYS_accept4, ENFILE, 1, 0, "accept4 ENFILE", 0, 0, 0 },
-    { SYS_accept4, ENOBUFS, 1, 0, "accept4 ENOBUFS", 0, 0, 0 },
-    { SYS_accept4, ENOMEM, 1, 0, "accept4 ENOMEM", 0, 0, 0 },
-    { SYS_recvfrom, EINTR, 1, 0, "recvfrom EINTR", 0, 0, 0 },
-    { SYS_recvfrom, EAGAIN, 1, 0, "recvfrom EAGAIN", 0, 0, 0 },
-    { SYS_recvfrom, ECONNRESET, 1, 0, "recvfrom ECONNRESET", 0, 0, 0 },
-    { SYS_sendto, EINTR, 1, 0, "sendto EINTR", 0, 0, 0 },
-    { SYS_sendto, EAGAIN, 1, 0, "sendto EAGAIN", 0, 0, 0 },
-    { SYS_sendto, EPIPE, 1, 0, "sendto EPIPE", 0, 0, 0 },
-    { SYS_sendmsg, EINTR, 1, 0, "sendmsg EINTR", 0, 0, 0 },
-    { SYS_sendmsg, EAGAIN, 1, 0, "sendmsg EAGAIN", 0, 0, 0 },
-    { SYS_sendmsg, EPIPE, 1, 0, "sendmsg EPIPE", 0, 0, 0 },
-    { SYS_connect, ECONNREFUSED, 1, 0, "connect ECONNREFUSED", 0, 0, 0 },
-    { SYS_poll, EINTR, 1, 0, "poll EINTR", 0, 0, 0 },
-    { SYS_poll, ENOMEM, 1, 0, "poll ENOMEM", 0, 0, 0 },
-    { SYS_clock_gettime, EINVAL, 1, 0, "clock_gettime EINVAL (the system call: the library's deadlines)", 0, 0, 0 },
-    { SYS_getsockopt, ENOBUFS, 1, 0, "getsockopt ENOBUFS", 0, 0, 0 },
-    { SYS_shutdown, ENOTCONN, 1, 0, "shutdown ENOTCONN", 0, 0, 0 },
-    { SYS_read, EAGAIN, 1, 0, "read EAGAIN", 0, 0, 0 },
-    { SYS_clone3, EAGAIN, 2, 0, "clone3 EAGAIN (two workers)", 0, 0, 0 },
-    { SYS_sched_getaffinity, EINVAL, 0, 0, "sched_getaffinity EINVAL (one worker per CPU)", 0, 0, 0 },
-    { SYS_io_uring_setup, ENOMEM, 1, HTTPASM_SERVER_URING, "io_uring_setup ENOMEM", 0, 0, 0 },
-    { SYS_io_uring_setup, ENOMEM, 2, HTTPASM_SERVER_URING, "io_uring_setup ENOMEM (two workers: one on epoll)", 0, 0, 0 },
-    { SYS_mmap, ENOMEM, 1, HTTPASM_SERVER_URING, "mmap ENOMEM (io_uring)", 0, 0, 0 },
+    { SYS_socket, EMFILE, 1, 0, "socket EMFILE", 0, 0, 0, 0 },
+    { SYS_setsockopt, ENOMEM, 1, 0, "setsockopt ENOMEM", 0, 0, 0, 0 },
+    { SYS_bind, EADDRINUSE, 1, 0, "bind EADDRINUSE", 0, 0, 0, 0 },
+    { SYS_listen, ENOBUFS, 1, 0, "listen ENOBUFS", 0, 0, 0, 0 },
+    { SYS_getsockname, ENOBUFS, 1, 0, "getsockname ENOBUFS", 0, 0, 0, 0 },
+    { SYS_epoll_create1, EMFILE, 1, 0, "epoll_create1 EMFILE", 0, 0, 0, 0 },
+    { SYS_epoll_ctl, ENOMEM, 1, 0, "epoll_ctl ENOMEM", 0, 0, 0, 0 },
+    { SYS_epoll_wait, EINTR, 1, 0, "epoll_wait EINTR", 0, 0, 0, 0 },
+    { SYS_eventfd2, EMFILE, 1, 0, "eventfd2 EMFILE", 0, 0, 0, 0 },
+    { SYS_accept4, ECONNABORTED, 1, 0, "accept4 ECONNABORTED", 0, 0, 0, 0 },
+    { SYS_accept4, EINTR, 1, 0, "accept4 EINTR", 0, 0, 0, 0 },
+    { SYS_accept4, ENFILE, 1, 0, "accept4 ENFILE", 0, 0, 0, 0 },
+    { SYS_accept4, ENOBUFS, 1, 0, "accept4 ENOBUFS", 0, 0, 0, 0 },
+    { SYS_accept4, ENOMEM, 1, 0, "accept4 ENOMEM", 0, 0, 0, 0 },
+    { SYS_recvfrom, EINTR, 1, 0, "recvfrom EINTR", 0, 0, 0, 0 },
+    { SYS_recvfrom, EAGAIN, 1, 0, "recvfrom EAGAIN", 0, 0, 0, 0 },
+    { SYS_recvfrom, ECONNRESET, 1, 0, "recvfrom ECONNRESET", 0, 0, 0, 0 },
+    { SYS_sendto, EINTR, 1, 0, "sendto EINTR", 0, 0, 0, 0 },
+    { SYS_sendto, EAGAIN, 1, 0, "sendto EAGAIN", 0, 0, 0, 0 },
+    { SYS_sendto, EPIPE, 1, 0, "sendto EPIPE", 0, 0, 0, 0 },
+    { SYS_sendmsg, EINTR, 1, 0, "sendmsg EINTR", 0, 0, 0, 0 },
+    { SYS_sendmsg, EAGAIN, 1, 0, "sendmsg EAGAIN", 0, 0, 0, 0 },
+    { SYS_sendmsg, EPIPE, 1, 0, "sendmsg EPIPE", 0, 0, 0, 0 },
+    { SYS_connect, ECONNREFUSED, 1, 0, "connect ECONNREFUSED", 0, 0, 0, 0 },
+    { SYS_poll, EINTR, 1, 0, "poll EINTR", 0, 0, 0, 0 },
+    { SYS_poll, ENOMEM, 1, 0, "poll ENOMEM", 0, 0, 0, 0 },
+    { SYS_clock_gettime, EINVAL, 1, 0, "clock_gettime EINVAL (the system call: the library's deadlines)", 0, 0, 0, 0 },
+    { SYS_getsockopt, ENOBUFS, 1, 0, "getsockopt ENOBUFS", 0, 0, 0, 0 },
+    { SYS_shutdown, ENOTCONN, 1, 0, "shutdown ENOTCONN", 0, 0, 0, 0 },
+    { SYS_read, EAGAIN, 1, 0, "read EAGAIN", 0, 0, 0, 0 },
+    { SYS_clone3, EAGAIN, 2, 0, "clone3 EAGAIN (two workers)", 0, 0, 0, 0 },
+    { SYS_sched_getaffinity, EINVAL, 0, 0, "sched_getaffinity EINVAL (one worker per CPU)", 0, 0, 0, 0 },
+    { SYS_io_uring_setup, ENOMEM, 1, HTTPASM_SERVER_URING, "io_uring_setup ENOMEM", 0, 0, 0, 0 },
+    { SYS_io_uring_setup, ENOMEM, 2, HTTPASM_SERVER_URING, "io_uring_setup ENOMEM (two workers: one on epoll)", 0, 0, 0, 0 },
+    { SYS_mmap, ENOMEM, 1, HTTPASM_SERVER_URING, "mmap ENOMEM (io_uring)", 0, 0, 0, 0 },
     /* (M4 step 6b) QUIC's datapath: the UDP sockets' batched receives and sends (udp.asm: EINTR retried, EAGAIN the
      * socket drained or full, ENOBUFS a full queue dropped, EIO a route without GSO - its message sent again datagram
      * by datagram and segmentation off for the start -, EMSGSIZE one message dropped), the workers' microsecond waits
      * (EINTR no events, ENOSYS epoll_wait from then on), and two workers' steering program attached to their groups */
-    { SYS_recvmmsg, EINTR, 1, 0, "recvmmsg EINTR", 0, 0, 1 },
-    { SYS_recvmmsg, EAGAIN, 1, 0, "recvmmsg EAGAIN", 0, 0, 1 },
-    { SYS_recvmmsg, ENOMEM, 1, 0, "recvmmsg ENOMEM", 0, 0, 1 },
-    { SYS_sendmmsg, EINTR, 1, 0, "sendmmsg EINTR", 0, 0, 1 },
-    { SYS_sendmmsg, EAGAIN, 1, 0, "sendmmsg EAGAIN", 0, 0, 1 },
-    { SYS_sendmmsg, ENOBUFS, 1, 0, "sendmmsg ENOBUFS", 0, 0, 1 },
-    { SYS_sendmmsg, EIO, 1, 0, "sendmmsg EIO (a route without GSO)", 0, 0, 1 },
-    { SYS_sendmmsg, EMSGSIZE, 1, 0, "sendmmsg EMSGSIZE", 0, 0, 1 },
-    { SYS_epoll_pwait2, EINTR, 1, 0, "epoll_pwait2 EINTR", 0, 0, 1 },
-    { SYS_epoll_pwait2, ENOSYS, 1, 0, "epoll_pwait2 ENOSYS (a kernel before 5.11)", 0, 0, 1 },
-    { SYS_setsockopt, ENOMEM, 2, 0, "setsockopt ENOMEM (two workers: the steering program)", 0, 0, 0 },
-    { SYS_recvmmsg, EINTR, 1, HTTPASM_SERVER_URING, "recvmmsg EINTR (io_uring)", 0, 0, 1 },
-    { SYS_recvmmsg, ENOMEM, 1, HTTPASM_SERVER_URING, "recvmmsg ENOMEM (io_uring)", 0, 0, 1 },
+    { SYS_recvmmsg, EINTR, 1, 0, "recvmmsg EINTR", 0, 0, 1, 0 },
+    { SYS_recvmmsg, EAGAIN, 1, 0, "recvmmsg EAGAIN", 0, 0, 1, 0 },
+    { SYS_recvmmsg, ENOMEM, 1, 0, "recvmmsg ENOMEM", 0, 0, 1, 0 },
+    { SYS_sendmmsg, EINTR, 1, 0, "sendmmsg EINTR", 0, 0, 1, 0 },
+    { SYS_sendmmsg, EAGAIN, 1, 0, "sendmmsg EAGAIN", 0, 0, 1, 0 },
+    { SYS_sendmmsg, ENOBUFS, 1, 0, "sendmmsg ENOBUFS", 0, 0, 1, 0 },
+    { SYS_sendmmsg, EIO, 1, 0, "sendmmsg EIO (a route without GSO)", 0, 0, 1, 0 },
+    { SYS_sendmmsg, EMSGSIZE, 1, 0, "sendmmsg EMSGSIZE", 0, 0, 1, 0 },
+    { SYS_epoll_pwait2, EINTR, 1, 0, "epoll_pwait2 EINTR", 0, 0, 1, 0 },
+    { SYS_epoll_pwait2, ENOSYS, 1, 0, "epoll_pwait2 ENOSYS (a kernel before 5.11)", 0, 0, 1, 0 },
+    { SYS_setsockopt, ENOMEM, 2, 0, "setsockopt ENOMEM (two workers: the steering program)", 0, 0, 0, 0 },
+    { SYS_recvmmsg, EINTR, 1, HTTPASM_SERVER_URING, "recvmmsg EINTR (io_uring)", 0, 0, 1, 0 },
+    { SYS_recvmmsg, ENOMEM, 1, HTTPASM_SERVER_URING, "recvmmsg ENOMEM (io_uring)", 0, 0, 1, 0 },
     /* HTTPS first: the TLS layers' own calls among each one's first SWEEP_LIMIT (records read
      * into tlsc.tin and the client's, sent from tout and the engine's output, close_notify's
      * shutdown, the handshakes' draws) */
-    { SYS_recvfrom, EINTR, 1, 0, "recvfrom EINTR (HTTPS first)", 1, 0, 0 },
-    { SYS_recvfrom, EAGAIN, 1, 0, "recvfrom EAGAIN (HTTPS first)", 1, 0, 0 },
-    { SYS_recvfrom, ECONNRESET, 1, 0, "recvfrom ECONNRESET (HTTPS first)", 1, 0, 0 },
-    { SYS_sendto, EINTR, 1, 0, "sendto EINTR (HTTPS first)", 1, 0, 0 },
-    { SYS_sendto, EAGAIN, 1, 0, "sendto EAGAIN (HTTPS first)", 1, 0, 0 },
-    { SYS_sendto, EPIPE, 1, 0, "sendto EPIPE (HTTPS first)", 1, 0, 0 },
-    { SYS_shutdown, ENOTCONN, 1, 0, "shutdown ENOTCONN (HTTPS first)", 1, 0, 0 },
-    { SYS_getrandom, EINTR, 1, 0, "getrandom EINTR", 1, 0, 0 },
-    { SYS_getrandom, EIO, 1, 0, "getrandom EIO", 1, 0, 0 },
-    { SYS_recvfrom, EINTR, 1, HTTPASM_SERVER_URING, "recvfrom EINTR (HTTPS first, io_uring)", 1, 0, 0 },
+    { SYS_recvfrom, EINTR, 1, 0, "recvfrom EINTR (HTTPS first)", 1, 0, 0, 0 },
+    { SYS_recvfrom, EAGAIN, 1, 0, "recvfrom EAGAIN (HTTPS first)", 1, 0, 0, 0 },
+    { SYS_recvfrom, ECONNRESET, 1, 0, "recvfrom ECONNRESET (HTTPS first)", 1, 0, 0, 0 },
+    { SYS_sendto, EINTR, 1, 0, "sendto EINTR (HTTPS first)", 1, 0, 0, 0 },
+    { SYS_sendto, EAGAIN, 1, 0, "sendto EAGAIN (HTTPS first)", 1, 0, 0, 0 },
+    { SYS_sendto, EPIPE, 1, 0, "sendto EPIPE (HTTPS first)", 1, 0, 0, 0 },
+    { SYS_shutdown, ENOTCONN, 1, 0, "shutdown ENOTCONN (HTTPS first)", 1, 0, 0, 0 },
+    { SYS_getrandom, EINTR, 1, 0, "getrandom EINTR", 1, 0, 0, 0 },
+    { SYS_getrandom, EIO, 1, 0, "getrandom EIO", 1, 0, 0, 0 },
+    { SYS_recvfrom, EINTR, 1, HTTPASM_SERVER_URING, "recvfrom EINTR (HTTPS first, io_uring)", 1, 0, 0, 0 },
     /* the trust stores' loaders (M3 step 6b), their step first */
-    { SYS_openat, EMFILE, 1, 0, "openat EMFILE (trust stores first)", 0, 1, 0 },
-    { SYS_openat, ENOENT, 1, 0, "openat ENOENT (trust stores first)", 0, 1, 0 },
-    { SYS_read, EINTR, 1, 0, "read EINTR (trust stores first)", 0, 1, 0 },
-    { SYS_read, EIO, 1, 0, "read EIO (trust stores first)", 0, 1, 0 },
-    { SYS_getdents64, EINTR, 1, 0, "getdents64 EINTR (trust stores first)", 0, 1, 0 },
-    { SYS_getdents64, EIO, 1, 0, "getdents64 EIO (trust stores first)", 0, 1, 0 },
+    { SYS_openat, EMFILE, 1, 0, "openat EMFILE (trust stores first)", 0, 1, 0, 0 },
+    { SYS_openat, ENOENT, 1, 0, "openat ENOENT (trust stores first)", 0, 1, 0, 0 },
+    { SYS_read, EINTR, 1, 0, "read EINTR (trust stores first)", 0, 1, 0, 0 },
+    { SYS_read, EIO, 1, 0, "read EIO (trust stores first)", 0, 1, 0, 0 },
+    { SYS_getdents64, EINTR, 1, 0, "getdents64 EINTR (trust stores first)", 0, 1, 0, 0 },
+    { SYS_getdents64, EIO, 1, 0, "getdents64 EIO (trust stores first)", 0, 1, 0, 0 },
+    /* (M4 step 9d) The HTTP/3 client's own calls (client_quic.asm), its step first: its socket's opening (socket,
+     * setsockopt's don't-fragment, connect, getsockname: each a connect's failure, -errno), its waits (poll EINTR made
+     * again; ENOMEM ends the wait with its error), its datagrams' reads (recvfrom EINTR read again; ENOMEM gives the
+     * connection up: the socket would stay readable) and sends (sendto EINTR sent again; ENOBUFS a datagram lost, which
+     * QUIC sends again). The transient ones must leave its step answered (quic 1). */
+    { SYS_socket, EMFILE, 1, 0, "socket EMFILE (the HTTP/3 client first)", 0, 0, 0, 1 },
+    { SYS_setsockopt, ENOMEM, 1, 0, "setsockopt ENOMEM (the HTTP/3 client first)", 0, 0, 0, 1 },
+    { SYS_connect, ENETUNREACH, 1, 0, "connect ENETUNREACH (the HTTP/3 client first)", 0, 0, 0, 1 },
+    { SYS_getsockname, ENOBUFS, 1, 0, "getsockname ENOBUFS (the HTTP/3 client first)", 0, 0, 0, 1 },
+    { SYS_poll, EINTR, 1, 0, "poll EINTR (the HTTP/3 client first)", 0, 0, 1, 1 },
+    { SYS_poll, ENOMEM, 1, 0, "poll ENOMEM (the HTTP/3 client first)", 0, 0, 0, 1 },
+    { SYS_recvfrom, EINTR, 1, 0, "recvfrom EINTR (the HTTP/3 client first)", 0, 0, 1, 1 },
+    { SYS_recvfrom, ENOMEM, 1, 0, "recvfrom ENOMEM (the HTTP/3 client first)", 0, 0, 0, 1 },
+    { SYS_sendto, EINTR, 1, 0, "sendto EINTR (the HTTP/3 client first)", 0, 0, 1, 1 },
+    { SYS_sendto, ENOBUFS, 1, 0, "sendto ENOBUFS (the HTTP/3 client first)", 0, 0, 1, 1 },
 };
 
 /* lasting_call: one system call failed on every call for a whole child's scenario (part 2 of
@@ -2832,6 +2951,19 @@ int main(int argc, char **argv)
         fprintf(stderr, "faults: the library refused the HTTPS configurations\n");
         return 1;
     }
+    /* (M4 step 9d) Tickets from the QUIC server's TLS configuration - quic_peer.h's, given its keys before qp_setup
+     * initializes it (qp_setup sets every other field it reads): the HTTP/3 client's step then saves a session as each
+     * ticket comes (qc_save_session's copy among the allocations swept). The other QUIC steps' clients take the tickets
+     * and keep nothing. */
+    static httpasm_tls13_ticket_keys quic_ticket_keys;
+    uint8_t ticket_name[16], ticket_secret[32];
+    if (httpasm_tls_random(NULL, ticket_name, sizeof ticket_name) != 0
+        || httpasm_tls_random(NULL, ticket_secret, sizeof ticket_secret) != 0
+        || httpasm_tls13_ticket_keys_add(&quic_ticket_keys, ticket_name, ticket_secret) != 0) {
+        fprintf(stderr, "faults: the QUIC server's ticket key was refused\n");
+        return 1;
+    }
+    qp_tls_server.ticket_keys = &quic_ticket_keys;
     /* (M4 step 6b) QUIC's configurations, once, before any count (children inherit them as made) */
     if (qp_setup() != 0) {
         fprintf(stderr, "faults: the library refused the QUIC configurations\n");
@@ -2881,6 +3013,7 @@ int main(int argc, char **argv)
         scenario_flags = entry->flags;
         scenario_https_first = entry->https;
         scenario_trust_first = entry->trust;
+        scenario_h3_client_first = entry->h3client;
         quic_must_serve = entry->quic;     /* judged as the sweep judges it */
         notify_nr = entry->nr;
         notify_err = entry->err;
@@ -2909,8 +3042,8 @@ int main(int argc, char **argv)
         }
         long runs = 0;
         int failed = sweep(entry, &runs);
-        printf("faults: %s swept (%ld runs): %d children did not end by themselves; QUIC requests unserved: %ld\n", entry->name,
-               runs, failed, outcomes[14]);
+        printf("faults: %s swept (%ld runs): %d children did not end by themselves; QUIC requests unserved: %ld; (M4 step 9d) "
+               "the HTTP/3 client's step unanswered: %ld\n", entry->name, runs, failed, outcomes[14], outcomes[15]);
         return failed == 0 ? 0 : 1;
     }
     if (argc == 3 && strcmp(argv[1], "lasting") == 0) {
@@ -3018,10 +3151,11 @@ int main(int argc, char **argv)
     printf("faults: the children's scenarios: %ld whole, %ld refused at create, %ld at start, %ld at the client's connect, "
            "%ld at its send; HTTPS: %ld at create, %ld at start, %ld at the client's TLS connect, %ld at its send; trust "
            "stores: %ld at load, %ld at load_system; CRL stores: %ld at load; fetches: %ld; online verifications: %ld; QUIC "
-           "requests: %ld; %ld without a filter; the most CPU a child used: %.2f s (the limit is %.1f s)\n",
+           "requests: %ld; (M4 step 9d) the HTTP/3 client: %ld; %ld without a filter; the most CPU a child used: %.2f s (the "
+           "limit is %.1f s)\n",
            outcomes[0], outcomes[1], outcomes[2], outcomes[3], outcomes[4], outcomes[5], outcomes[6], outcomes[7], outcomes[8],
-           outcomes[9], outcomes[10], outcomes[11], outcomes[12], outcomes[13], outcomes[14], outcomes[100], child_cpu_most,
-           CHILD_CPU_LIMIT);
+           outcomes[9], outcomes[10], outcomes[11], outcomes[12], outcomes[13], outcomes[14], outcomes[15], outcomes[100],
+           child_cpu_most, CHILD_CPU_LIMIT);
 
     int exhausted = exhaustion_all();
     return failures + syscall_failures + sweep_failures + datapath_failures + exhausted == 0 ? 0 : 1;

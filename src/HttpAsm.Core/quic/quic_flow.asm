@@ -20,7 +20,9 @@
 ; segments is step 10's measurement). What a stream may send: its octets below the peer's limit for
 ; it, within the connection's (RFC 9000 4.1-3, 2.2-6); a FIN once every octet went (4.5-4). Blocked
 ; by either, it owes STREAM_DATA_BLOCKED or DATA_BLOCKED once per limit (4.1-10#1, 19.12-1, 19.13-1);
-; a stream blocked by its own limit leaves its list until MAX_STREAM_DATA brings it back.
+; a stream blocked by its own limit leaves its list until MAX_STREAM_DATA brings it back. A BLOCKED
+; frame of any of the three kinds - STREAMS_BLOCKED too - whose limit rose between its owing and its
+; packet is dropped there, never written at the new limit: each names a limit its sender is blocked at.
 ;
 ; Acknowledgment (ha_quic_stream_acked): a STREAM frame's range joins the stream's acknowledged
 ; prefix or its small set of ranges above it; the stream's frames in flight are counted, and when none
@@ -306,9 +308,19 @@ ha_quic_flow_out:
     inc     r12d
     cmp     r12d, 2
     jb      .max_streams_kind
-    ; DATA_BLOCKED at the connection's limit (19.12).
+    ; DATA_BLOCKED at the connection's limit (19.12) - unless the limit rose since it was owed: the frame
+    ; names the limit as this packet is written, and a MAX_DATA read between the send that found no credit
+    ; and this one (a full frame ring, a full window or a burst's end delays the frame to a later call) would
+    ; have it name a limit the connection is not blocked at (19.12-1: sent "when it wishes to send data but
+    ; is unable to do so due to connection-level flow control"; 13.3: "only while the sender is blocked").
+    ; The moot frame is dropped as STREAM_DATA_BLOCKED's is (.stream_blocked_moot), .data_blocked_at left
+    ; as it was: a block at the new limit owes the frame again. ha_quic_frames_lost's own check of a lost
+    ; one leans on this: a recorded DATA_BLOCKED always went with send_total at its value.
     test    dword [rbx + ha_quic_conn.conn_owed], CO_DATA_BLOCKED
     jz      .streams_blocked
+    mov     rax, [rbx + ha_quic_conn.send_total]
+    cmp     rax, [rbx + ha_quic_conn.send_limit]
+    jb      .data_blocked_moot
     call    .ring
     jc      .done
     mov     rbp, [rbx + ha_quic_conn.send_limit]
@@ -323,6 +335,9 @@ ha_quic_flow_out:
     mov     rdx, rbp
     mov     r8d, SK_DATA_BLOCKED
     call    .record
+    jmp     .streams_blocked
+.data_blocked_moot:
+    and     dword [rbx + ha_quic_conn.conn_owed], ~CO_DATA_BLOCKED
 .streams_blocked:
     xor     r12d, r12d
 .streams_blocked_kind:
@@ -334,6 +349,14 @@ ha_quic_flow_out:
     test    [rbx + ha_quic_conn.conn_owed], eax
     jz      .streams_blocked_next
     mov     r15d, eax
+    ; Moot when the peer's limit rose since httpasm_quic_stream_open refused a stream at it (a MAX_STREAMS
+    ; read between that call and this packet): the frame would name the new limit, which no open was
+    ; refused at (19.14-1; 13.3: "only while the sender is blocked"). Dropped, .blocked_at left as it was:
+    ; an open refused at the new limit owes the frame again. ha_quic_frames_lost's check of a lost one
+    ; leans on this: a recorded STREAMS_BLOCKED always went with local_opened at its value.
+    mov     rax, [rbx + ha_quic_conn.local_opened + r12 * 8]
+    cmp     rax, [rbx + ha_quic_conn.local_limit + r12 * 8]
+    jb      .streams_blocked_moot
     call    .ring
     jc      .done
     mov     rbp, [rbx + ha_quic_conn.local_limit + r12 * 8]
@@ -349,6 +372,10 @@ ha_quic_flow_out:
     mov     rdx, rbp
     mov     r8d, SK_STREAMS_BLOCKED
     call    .record
+    jmp     .streams_blocked_next
+.streams_blocked_moot:
+    not     r15d
+    and     [rbx + ha_quic_conn.conn_owed], r15d
 .streams_blocked_next:
     inc     r12d
     cmp     r12d, 2

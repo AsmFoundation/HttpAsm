@@ -113,6 +113,103 @@ public sealed unsafe partial class QuicStreamEdgeTests
     }
 
     /// <summary>
+    /// A DATA_BLOCKED whose limit rose before it could go is dropped, not written at the new limit (RFC 9000 19.12-1: sent
+    /// when the sender "is unable" to send; 13.3: "only while the sender is blocked"): <see
+    /// cref="HoldsDataBlockedWhileItsRecordsAreFull"/>'s client, DATA_BLOCKED owed at 100 while its frame records are full;
+    /// then the server's acknowledgment of those packets comes with MAX_DATA 300, so the records free and the limit rises
+    /// in one read. The next burst carries the 100 octets that waited and no DATA_BLOCKED - neither at 100, which the
+    /// connection left, nor at 300, which it is not blocked at (the frame took the limit as its packet was written, and so
+    /// went at 300 before the fix). Then 200 octets more block the stream at 300, and DATA_BLOCKED goes there, once: the
+    /// dropped frame marked no limit as told.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9000-19.12-1")]
+    public void DropsADataBlockedItsLimitOutgrew()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        QuicParams narrow = QuicSide.DefaultParams();
+        narrow.InitialMaxData = 100;
+        narrow.MaxDatagramFrameSize = 1200;
+        narrow.Present |= 1UL << 0x20;
+        QuicParams datagrams = QuicSide.DefaultParams();
+        datagrams.MaxDatagramFrameSize = 1200;
+        datagrams.Present |= 1UL << 0x20;
+        using var server = new QuicSide(world, true, parameters: narrow);
+        using var client = new QuicSide(world, false, parameters: datagrams);
+        using QuicLink link = Connected(server, client);
+        Assert.Equal(0, link.Client.Priority(QuicApi.Datagrams, 7));
+        Assert.Equal(0, link.Client.OpenStream());
+        Assert.Equal(0, link.Client.Write(0, new byte[200]));
+        for (int i = 0; i < 600; i++)
+        {
+            Assert.True(link.Client.SendDatagram([(byte)i]) >= 0);
+        }
+
+        var track = new QuicWire.Track();
+        List<QuicWire.Packet> sent = Drain(link, link.Now, track);
+        List<QuicModel.Frame> frames = [.. sent.SelectMany(p => p.Frames)];
+        // (as in HoldsDataBlockedWhileItsRecordsAreFull: the records ran out with DATA_BLOCKED owed and not written)
+        Assert.Equal(512, frames.Count(f => f.Type is (>= 0x08 and <= 0x0f) or 0x30 or 0x31));
+        Assert.Equal(100, frames.Where(f => f.Type is >= 0x08 and <= 0x0f).Sum(f => f.Data?.Length ?? 0));
+        Assert.DoesNotContain(frames, f => f.Type == 0x14);
+        Forge(link, [.. Ack([.. sent.Select(p => p.Pn)]), .. Frame(0x10, 300)]);
+        List<QuicModel.Frame> after = [.. Drain(link, link.Now, track).SelectMany(p => p.Frames)];
+        Assert.Equal(100, after.Where(f => f.Type is >= 0x08 and <= 0x0f && f.V1 == 0).Sum(f => f.Data?.Length ?? 0));
+        Assert.DoesNotContain(after, f => f.Type == 0x14);
+        Assert.Equal(0, link.Client.Write(0, new byte[200]));
+        List<QuicModel.Frame> blocked = [.. Drain(link, link.Now, track).SelectMany(p => p.Frames)];
+        Assert.Equal(100, blocked.Where(f => f.Type is >= 0x08 and <= 0x0f && f.V1 == 0).Sum(f => f.Data?.Length ?? 0));
+        Assert.Single(blocked, f => f.Type == 0x14 && f.V1 == 300);
+    }
+
+    /// <summary>
+    /// A STREAMS_BLOCKED whose limit rose before it could go is dropped, not written at the new limit (RFC 9000 19.14-1:
+    /// sent when the sender "is unable to" open a stream; 13.3: "only while the sender is blocked"): the server allows the
+    /// client one stream of the kind; the client opens it, and a second open is refused there (STREAMS_BLOCKED owed at 1);
+    /// before the client sends anything the server's MAX_STREAMS raises the limit to 2. The burst that follows carries no
+    /// STREAMS_BLOCKED - at 1 the client is no longer, at 2 it never was refused (the frame took the limit as its packet
+    /// was written, and so went at 2 before the fix). The second stream opens now; a third is refused at 2, and
+    /// STREAMS_BLOCKED goes there, once: the dropped frame marked no limit as told.
+    /// </summary>
+    /// <param name="unidirectional">The kind: the unidirectional streams' frames (MAX_STREAMS 0x13, STREAMS_BLOCKED 0x17)
+    /// or the bidirectional ones' (0x12, 0x16).</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [Requirement("RFC9000-19.14-1")]
+    public void DropsAStreamsBlockedItsLimitOutgrew(bool unidirectional)
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        QuicParams one = QuicSide.DefaultParams();
+        if (unidirectional)
+        {
+            one.InitialMaxStreamsUni = 1;
+        }
+        else
+        {
+            one.InitialMaxStreamsBidi = 1;
+        }
+
+        using var server = new QuicSide(world, true, parameters: one);
+        using var client = new QuicSide(world, false);
+        using QuicLink link = Connected(server, client);
+        ulong blockedType = unidirectional ? 0x17UL : 0x16UL;
+        // the client's streams of the kind: 0, 4, ... bidirectional; 2, 6, ... unidirectional (RFC 9000 2.1)
+        long first = unidirectional ? 2 : 0;
+        Assert.Equal(first, link.Client.OpenStream(unidirectional));
+        Assert.Equal(-1, link.Client.OpenStream(unidirectional));       // refused at 1: STREAMS_BLOCKED owed
+        Forge(link, Frame(unidirectional ? 0x13UL : 0x12UL, 2));
+        var track = new QuicWire.Track();
+        Assert.DoesNotContain(Drain(link, link.Now, track).SelectMany(p => p.Frames), f => f.Type == blockedType);
+        Assert.Equal(first + 4, link.Client.OpenStream(unidirectional));
+        Assert.Equal(-1, link.Client.OpenStream(unidirectional));       // refused at 2
+        QuicModel.Frame told = Assert.Single(Drain(link, link.Now, track).SelectMany(p => p.Frames), f => f.Type == blockedType);
+        Assert.Equal(2UL, told.V1);
+    }
+
+    /// <summary>
     /// STREAM_DATA_BLOCKED once per limit (RFC 9000 4.1-10, 19.13): the server lets the client's streams take 100 octets;
     /// 150 written on stream 0 send 100 and owe it at 100; 10 more written while the stream waits at the same limit owe
     /// nothing again; MAX_STREAM_DATA of 400 sends the 60 waiting; a raise to 500 with nothing waiting lists nothing, and

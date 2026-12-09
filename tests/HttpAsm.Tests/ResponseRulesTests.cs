@@ -220,6 +220,9 @@ public sealed unsafe class ResponseRulesTests
         Refused([(":status", "200"), ("content-length", "5a")], ParseError.ContentLength);
         Refused([(":status", "200"), ("content-length", "-1")], ParseError.ContentLength);
         Refused([(":status", "200"), ("content-length", "9223372036854775808")], ParseError.ContentLength);
+        // (M4 step 9d) twenty digits: refused before the multiplication could overflow (the value past 2^63 / 10 with a
+        // digit still to come), where 2^63 above is refused by its sign after it
+        Refused([(":status", "200"), ("content-length", "99999999999999999999")], ParseError.ContentLength);
         Refused([(":status", "200"), ("content-length", "5"), ("content-length", "6")], ParseError.ContentLength);
         View same = Both([(":status", "200"), ("content-length", "5"), ("content-length", "5")]);
         Assert.Equal(0, same.Result);

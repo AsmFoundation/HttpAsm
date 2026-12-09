@@ -63,10 +63,10 @@ for name in "${names[@]}"; do
   # The library: cpu_abi.o (the tiers) for the codec fuzzers, every object but the SDK's libc
   # stubs for the server's, the client's, the fetcher's (M3 step 7d), the online
   # verification's (7d's second part), the QUIC server's, its timer heap's and its ID table's (M4 step
-  # 6b); and coverage_rt.o whenever the build has it (Coverage).
+  # 6b), the HTTP/3 client's (M4 step 9d); and coverage_rt.o whenever the build has it (Coverage).
   if [ "$name" = server ] || [ "$name" = client ] || [ "$name" = server_tls ] || [ "$name" = client_tls ] || [ "$name" = fetch ] \
     || [ "$name" = crl_load ] || [ "$name" = online ] || [ "$name" = quic_server ] || [ "$name" = quic_heap ] \
-    || [ "$name" = quic_table ]; then
+    || [ "$name" = quic_table ] || [ "$name" = quic_client ]; then
     mapfile -t lib < <(find "src/HttpAsm/obj/$config" -name '*.o' -not -path '*/stubs/*' | sort)
   else
     mapfile -t lib < <(find "src/HttpAsm/obj/$config" \( -name 'cpu_abi.o' -o -name 'coverage_rt.o' \) | sort)

@@ -92,15 +92,18 @@ internal sealed unsafe class H3ScriptServer : IDisposable
     /// own making, a QPACK stream, a push stream - go there. Null: nothing.</param>
     /// <param name="early">Hand each request to the script as soon as its HEADERS frame came whole (its body may still be
     /// coming: the request's Body holds the DATA whole so far), not at its FIN - a server's early answer.</param>
+    /// <param name="protocols">(M4 step 9d) The protocols the server's TLS chooses from, in its order (null: "h3") - a
+    /// test of the client's refusal of another one.</param>
     /// <exception cref="InvalidOperationException">The library refused the server's TLS or QUIC configuration.</exception>
     public H3ScriptServer(Action<H3ScriptServer, H3ScriptRequest> answer, (ulong Id, ulong Value)[]? settings = null,
-        QuicParams? parameters = null, Action<H3ScriptServer>? connected = null, bool early = false)
+        QuicParams? parameters = null, Action<H3ScriptServer>? connected = null, bool early = false,
+        IReadOnlyList<string>? protocols = null)
     {
         this.answer = answer;
         this.settings = settings;
         this.connected = connected;
         this.early = early;
-        world = new QuicWorld(Protocols.List(H3ClientTests.H3));
+        world = new QuicWorld(Protocols.List([.. protocols ?? H3ClientTests.H3]));
         side = new QuicSide(world, server: true, parameters: parameters, configure: c =>
         {
             c->Streams = 64;
@@ -189,6 +192,65 @@ internal sealed unsafe class H3ScriptServer : IDisposable
         if (answered != 0)
         {
             throw new InvalidOperationException($"httpasm_quic_stream_write({stream}): {answered}");
+        }
+    }
+
+    /// <summary>(M4 step 9d) Sends what the connection has due now, from the script: the writes made so far go in
+    /// datagrams of their own, so the client meets them as a STREAM event apart from the writes after (an instruction cut
+    /// in two, a stream's type before its reset). On the server's thread (a script's): the loop sends the rest as
+    /// always.</summary>
+    public void Flush()
+    {
+        foreach ((byte[] datagram, QuicPath _) in Connection.SendAll(Now))
+        {
+            socket.SendTo(datagram, client!);
+        }
+    }
+
+    /// <summary>(M4 step 9d) Sends one datagram of the test's own to the client, from the server's socket and address - a
+    /// datagram no packet is in (an empty one), which the client's socket hands over all the same.</summary>
+    /// <param name="datagram">The datagram's octets (empty: a datagram of none).</param>
+    public void SendRaw(byte[] datagram) => socket.SendTo(datagram, client!);
+
+    /// <summary>(M4 step 9d) A stateless reset of the connection (RFC 9000 10.3), sent to the client now: the token of the
+    /// server's handshake connection ID under its reset key (httpasm_quic_reset_token - the one its transport parameters
+    /// told the client), at the end of 43 unpredictable octets (httpasm_quic_stateless_reset answering a 44-octet
+    /// datagram). The server's own connection goes on as if nothing were sent; a client that knows the token ends its
+    /// connection (EF_RESET).</summary>
+    /// <exception cref="InvalidOperationException">The library refused to make the reset.</exception>
+    public void SendStatelessReset()
+    {
+        byte[] cid = Connection.Scid;
+        byte[] token = new byte[16];
+        byte[] reset = new byte[64];
+        long n;
+        fixed (byte* k = side.ResetKeyOctets)
+        fixed (byte* i = cid)
+        fixed (byte* t = token)
+        fixed (byte* r = reset)
+        {
+            Native.QuicResetToken(k, 32, i, (nuint)cid.Length, t);
+            n = Native.QuicStatelessReset(t, 44, side.Config->Random, side.Config->RandomContext, r, 64);
+        }
+
+        if (n <= 0)
+        {
+            throw new InvalidOperationException($"httpasm_quic_stateless_reset: {n}");
+        }
+
+        SendRaw(reset[..(int)n]);
+    }
+
+    /// <summary>(M4 step 9d) Runs a test's own work on the connection from the test's thread, between the client's calls
+    /// (a close the client then finds while idle): under the lock the server's thread holds for every call it makes, so
+    /// the two never touch the connection at once. A <see cref="Flush"/> in it sends at once; else the thread's next
+    /// round does.</summary>
+    /// <param name="work">The work (the server as its argument, as a script's).</param>
+    public void Do(Action<H3ScriptServer> work)
+    {
+        lock (gate)
+        {
+            work(this);
         }
     }
 

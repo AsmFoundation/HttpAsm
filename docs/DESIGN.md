@@ -8434,6 +8434,41 @@ and the approved architecture review of that day, section 1):
           early data refuses the 0-RTT (the resumption stands): the request is sent over in 1-RTT and answered unmarked.
           It passed 20 runs on both backends beside two CPU hogs. A reused session is no replay to the server's filter
           (each ClientHello is fresh), so the refusal is made by configuration.
+      - **9d, the proof** (2026-12-09). The coverage gate, a client fuzzer, interop against servers written apart from
+        ours, the fault program's sweeps, mutation testing.
+        - *A client fuzzer* (`tests/fuzz/quic_client.c`): a hostile server in the fuzzer's process - the library's own QUIC
+          connection in the server's role on a UDP socket - completes the handshake with the real client, then runs the
+          input's script on that connection: well-formed answers, any octets on any request stream, its own
+          unidirectional streams of every type with any octets, resets, stops, pauses, GOAWAYs, a close. The input also
+          picks the calls (send with a body, send_many of up to 8), each request's shape, the server's SETTINGS,
+          resumption with 0-RTT accepted or refused, and the client's bounds. Its oracle: an answer 0 must agree with the
+          octets the server wrote on that stream, read by the library's own reader, QPACK decoder and response rules in
+          RFC 9114's order; every request the server saw must be one the harness asked for, once, valid, carrying what
+          was asked; LeakSanitizer per input. 22,145 inputs in 22 minutes, no finding; corpus 256 inputs.
+        - *Interop:* `tests/interop/h3get.c` (httpasm-h3get, the client as a program) against aioquic 1.7.2's HTTP/3
+          server (`tests/interop/h3serve.py`: sizes to 3,000,000 octets, HEAD/204/trailers, 100 requests in one
+          send_many, a 3,000,000-octet POST echoed, resumption with 0-RTT accepted: 5/5) and OpenSSL 3.5.9's own demo
+          HTTP/3 server (OpenSSL's QUIC with nghttp3 1.19.0: 6/6). That demo serves one request per connection (a second
+          hits its own assert) and answers HEAD with the file's octets, which our client refuses as malformed - a case of
+          its own.
+        - *The fault program* gained the client over HTTP/3 (step 19: a session the engine drops, the server's tickets
+          saved, a POST, three requests at once, a list past the client's room), and sweeps of the client's own system
+          calls with its step first (socket, setsockopt, connect, getsockname; poll, recvfrom and sendto interrupted or
+          failing): no child failed to end by itself, and under the failures QUIC recovers from the step was answered.
+        - *The edges the gate found* (`H3ClientEdgesTests`, 25 cases): request shapes the earlier tests never sent, the
+          connect's edges, 0-RTT for each safe method, the server's own streams reset and its QPACK instructions in
+          pieces, a HEADERS after the trailers, our control stream stopped, closes of every kind (a stateless reset and
+          a Version Negotiation of no version in common among them), a server gone without a word, a slow answer within
+          each wait's bound, places freed by streams that end, a session forgotten after an alert. What no test reaches
+          is listed in `tests/coverage/unreachable.tsv` (M4 step 9's section) with its proof, or its condition named.
+        - *A defect of step 4b's the client found:* its coverage run took a branch step 4b had listed as unreachable -
+          a lost STREAMS_BLOCKED whose stream count was below the limit it named. The connection's DATA_BLOCKED and
+          STREAMS_BLOCKED took their limit as their packet was written, not as the block happened, so a MAX_DATA or
+          MAX_STREAMS read between the two had them name a limit the sender was not blocked at (RFC 9000 19.12-1,
+          19.14-1; 13.3: "only while the sender is blocked"). STREAM_DATA_BLOCKED already dropped such a frame; now
+          all three do (`quic_flow.asm`'s `.data_blocked_moot`, `.streams_blocked_moot`), and the listed proofs stand.
+          `QuicStreamEdgeTests.DropsADataBlockedItsLimitOutgrew` and `DropsAStreamsBlockedItsLimitOutgrew` (both
+          kinds) fail without the fix and pass with it.
    10. **The flagship:** the batched paths measured and tuned against our HTTP/2 over TLS.
    11. **AF_XDP:** the opt-in path, measured on the worker's NIC.
    12. **Proof:** the registry gate (`specs/deferred-m4.tsv`); the QUIC interop runner's 18

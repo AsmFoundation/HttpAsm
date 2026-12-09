@@ -59,8 +59,13 @@ internal sealed unsafe class AsmClient : IDisposable
     public nint Handle => client;
 
     /// <summary>Every request's authority (HTTP/1.1's Host, HTTP/3's :authority): 127.0.0.1 by default; null sends none
-    /// (NULL, length 0) - (M4 step 9) a QUIC client then names the connect's server_name.</summary>
+    /// (NULL, length 0) - (M4 step 9) a QUIC client then names the connect's server_name. (M4 step 9d) "" sends a pointer
+    /// with length 0 - not NULL: the C ABI's other way of giving none, which the client must read the same.</summary>
     public string? Authority { get; set; } = "127.0.0.1";
+
+    /// <summary>(M4 step 9d) Every request's scheme (httpasm_request.scheme: HTTP/3's :scheme): null sends none (NULL) -
+    /// the client's default, https; "" a pointer with length 0, which must mean the same.</summary>
+    public string? Scheme { get; set; }
 
     /// <summary>
     /// HTTPS (M2 step 5): httpasm_client_connect_tls to 127.0.0.1 - the connect and the whole
@@ -160,17 +165,20 @@ internal sealed unsafe class AsmClient : IDisposable
     {
         using var native = new NativeFields(fields);
         byte[] m = Encoding.Latin1.GetBytes(method), t = Encoding.Latin1.GetBytes(target);
-        byte[] a = Authority is null ? [] : Encoding.Latin1.GetBytes(Authority);
+        // (M4 step 9d) The authority and the scheme in memory of their own, which is never NULL (one octet of room at
+        // least): an empty string must reach the client as a pointer with length 0, and fixed over an empty array would
+        // give NULL.
+        using NativeOctets? a = Authority is null ? null : new NativeOctets(Encoding.Latin1.GetBytes(Authority));
+        using NativeOctets? s = Scheme is null ? null : new NativeOctets(Encoding.Latin1.GetBytes(Scheme));
         fixed (byte* mp = m)
         fixed (byte* tp = t)
-        fixed (byte* ap = a)
         fixed (byte* bp = body)
         {
             var request = new HttpRequest
             {
                 Method = mp, MethodLength = (uint)m.Length, Target = tp, TargetLength = (uint)t.Length,
-                Authority = Authority is null ? null : ap, AuthorityLength = (uint)a.Length, Fields = native.Pointer,
-                FieldCount = native.Count, Flags = flags,
+                Authority = a is null ? null : a.Pointer, AuthorityLength = (uint)(a?.Length ?? 0), Fields = native.Pointer,
+                FieldCount = native.Count, Flags = flags, Scheme = s is null ? null : s.Pointer, SchemeLength = (uint)(s?.Length ?? 0),
             };
             ClientResponse response;
             int result = Native.ClientSend(client, &request, bp, (nuint)body.Length, &response);
@@ -221,13 +229,15 @@ internal sealed unsafe class AsmClient : IDisposable
             {
                 NativeOctets m = Keep(requests[i].Method), t = Keep(requests[i].Target);
                 NativeOctets? a = Authority is null ? null : Keep(Authority);
+                NativeOctets? s = Scheme is null ? null : Keep(Scheme);     // (9d) never NULL when given, as above
                 var f = new NativeFields(requests[i].Fields);
                 fields.Add(f);
                 native[i] = new HttpRequest
                 {
                     Method = m.Pointer, MethodLength = (uint)m.Length, Target = t.Pointer, TargetLength = (uint)t.Length,
                     Authority = a is null ? null : a.Pointer, AuthorityLength = (uint)(a?.Length ?? 0), Fields = f.Pointer,
-                    FieldCount = f.Count, Flags = requests[i].Flags,
+                    FieldCount = f.Count, Flags = requests[i].Flags, Scheme = s is null ? null : s.Pointer,
+                    SchemeLength = (uint)(s?.Length ?? 0),
                 };
             }
 
