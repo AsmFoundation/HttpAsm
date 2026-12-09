@@ -6551,6 +6551,24 @@ int httpasm_h3_request(httpasm_field *fields, uint32_t count, httpasm_request *r
 /* HTTP/3's trailer section (RFC 9114 4.3: no pseudo-field), as httpasm_h2_trailers checks it. */
 int httpasm_h3_trailers(httpasm_field *fields, uint32_t count);
 
+/* (M4 step 9) Checks a response's decoded header list - what a client takes from a server (RFC 9113 8.2, 8.3, 8.3.2;
+ * RFC 9114 4.2, 4.3, 4.3.2): lower-case token names and valid values, as a request's; the pseudo-field first and once,
+ * and only :status (a request's pseudo-fields and undefined ones are malformed); :status present, three digits of 100
+ * to 599 (RFC 9110 15); no connection-specific field - Connection, Keep-Alive, Proxy-Connection, Transfer-Encoding,
+ * Upgrade, and TE, whose one exception is a request's; Content-Length 1*DIGIT (repeated only with the same value) - and
+ * fills head: status, version 20, flags (KEEP_ALIVE always; CONTENT_LENGTH with content_length; NO_BODY for 1xx, 204
+ * and 304 - a response to HEAD has none either, which only the caller knows), and fields/field_count: the regular
+ * fields, after the pseudo-field in the same array. reason and head_length stay 0. 0, or -HTTPASM_ERROR_* with
+ * head->error set - H2_PSEUDO, H2_MISSING, STATUS, H2_CONNECTION_FIELD, FIELD_NAME, FIELD_VALUE, CONTENT_LENGTH - each
+ * a malformed response (a stream error PROTOCOL_ERROR: RFC 9113 8.1.1), which a client must not accept. Footgun: that
+ * the DATA matches Content-Length is the caller's to check. */
+int httpasm_h2_response(httpasm_field *fields, uint32_t count, httpasm_response_head *head);
+
+/* (M4 step 9) HTTP/3's response view (RFC 9114 4.2-4.3.2): httpasm_h2_response's rules - one source, so a client of
+ * either version refuses what the other refuses - with version 30. Every failure is a malformed response:
+ * H3_MESSAGE_ERROR on its stream (RFC 9114 4.1.2), which a client MUST NOT accept (RFC9114-4.1.2-5#2). */
+int httpasm_h3_response(httpasm_field *fields, uint32_t count, httpasm_response_head *head);
+
 /* ------------------------------------------------------------------------------------------
  * QUIC's integers and packet protection (M4 step 2; docs/DESIGN.md, M4): the variable-length
  * integers every frame uses (RFC 9000 16), packet numbers on the wire (RFC 9000 17.1, A.2, A.3),

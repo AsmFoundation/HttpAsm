@@ -30,6 +30,7 @@ default rel
 %include "httpasm_core.inc"
 %include "h2/h2.inc"
 %include "semantics/request.inc"
+%include "semantics/response.inc"
 
 HA_REQUEST_RULES                            ; the strings and helpers, this object's own
 
@@ -39,3 +40,9 @@ HA_REQUEST_VIEW httpasm_h2_request, 20
 
 ; int httpasm_h2_trailers(httpasm_field *fields, uint32_t count): HA_REQUEST_TRAILERS.
 HA_REQUEST_TRAILERS httpasm_h2_trailers
+
+; (M4 step 9) int httpasm_h2_response(httpasm_field *fields, uint32_t count, httpasm_response_head *head): a
+; response's field section into the response view (version 20) - semantics/response.inc's HA_RESPONSE_VIEW says what
+; it checks and fills - on this object's helpers: the HTTP/2 client's rules, the other version's text too.
+HA_RESPONSE_RULES
+HA_RESPONSE_VIEW httpasm_h2_response, 20

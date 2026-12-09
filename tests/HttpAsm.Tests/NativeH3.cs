@@ -16,6 +16,24 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_h3_request")]
     internal static partial int H3Request(HttpField* fields, uint count, HttpRequest* request);
 
+    /// <summary>(M4 step 9) int httpasm_h2_response(fields, count, head): HTTP/2's rules for a decoded response head
+    /// (semantics/response.inc, version 20).</summary>
+    /// <param name="fields">The decoded fields, the pseudo-field first; ids are set by the call.</param>
+    /// <param name="count">How many.</param>
+    /// <param name="head">Filled: status, version 20, flags, content_length, the regular fields.</param>
+    /// <returns>0, or -HTTPASM_ERROR_* (malformed: a stream error PROTOCOL_ERROR).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_h2_response")]
+    internal static partial int H2Response(HttpField* fields, uint count, ResponseHead* head);
+
+    /// <summary>(M4 step 9) int httpasm_h3_response(fields, count, head): HTTP/3's response view - the same rules,
+    /// version 30.</summary>
+    /// <param name="fields">The decoded fields, the pseudo-field first; ids are set by the call.</param>
+    /// <param name="count">How many.</param>
+    /// <param name="head">Filled: status, version 30, flags, content_length, the regular fields.</param>
+    /// <returns>0, or -HTTPASM_ERROR_* (malformed: H3_MESSAGE_ERROR).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_h3_response")]
+    internal static partial int H3Response(HttpField* fields, uint count, ResponseHead* head);
+
     /// <summary>int httpasm_h3_trailers(fields, count): a request's trailer section.</summary>
     /// <param name="fields">The decoded trailer fields; ids and the TRAILER flag are set by the call.</param>
     /// <param name="count">How many.</param>

@@ -14,6 +14,7 @@
 default rel
 %include "httpasm_core.inc"
 %include "semantics/request.inc"
+%include "semantics/response.inc"
 
 HA_REQUEST_RULES                            ; the strings and helpers, this object's own
 
@@ -24,3 +25,9 @@ HA_REQUEST_VIEW httpasm_h3_request, 30
 ; int httpasm_h3_trailers(httpasm_field *fields, uint32_t count): HA_REQUEST_TRAILERS - no pseudo-field in a trailer
 ; section (RFC9114-4.3-3#3), names and values as in the header section.
 HA_REQUEST_TRAILERS httpasm_h3_trailers
+
+; (M4 step 9) int httpasm_h3_response(httpasm_field *fields, uint32_t count, httpasm_response_head *head): a
+; response's field section into the response view (version 30) - semantics/response.inc's HA_RESPONSE_VIEW says what
+; it checks and fills - on this object's helpers: the HTTP/3 client's rules, the other version's text too.
+HA_RESPONSE_RULES
+HA_RESPONSE_VIEW httpasm_h3_response, 30
