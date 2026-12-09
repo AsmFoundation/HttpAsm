@@ -190,6 +190,154 @@ internal static unsafe class QuicLoss
     /// <returns>Probe timeouts in a row.</returns>
     public static uint PtoCount(QuicEndpoint e) => *(uint*)(e.Connection + PtoCountAt);
 
+    /// <summary>(M4 step 9d, the HTTP/3 upload stall) Offsets of conn.inc's fields <see cref="Describe"/> reads besides
+    /// the recovery's above: the state, the key update's (4d), the connection's flow control (4b), its Destination ID.
+    /// Taken from libhttpasm.so's absolute symbols (scratch syms.sh) - this layout's, pinned like the others by the
+    /// connection's size.</summary>
+    private const int StateAt = 0xfb8;
+
+    /// <summary>.dcid and .dcid_length: the ID the connection's packets carry now.</summary>
+    private const int DcidAt = 0xfe4, DcidLengthAt = 0x1035;
+
+    /// <summary>.recv_limit and .recv_total: what we let the peer send in all (MAX_DATA) and what it sent.</summary>
+    private const int RecvLimitAt = 0x1548, RecvTotalAt = 0x1558;
+
+    /// <summary>.rx_first_pn and .tx_first_pn: the numbers that began the current read and write generations.</summary>
+    private const int RxFirstPnAt = 0x2058, TxFirstPnAt = 0x2060;
+
+    /// <summary>.forged_total: the peer's packets that failed to open, under every key.</summary>
+    private const int ForgedTotalAt = 0x2090;
+
+    /// <summary>.rx_phase, .tx_phase and .ku_flags: the key phases and the update's flags.</summary>
+    private const int RxPhaseAt = 0x2098, TxPhaseAt = 0x2099, KuFlagsAt = 0x209a;
+
+    /// <summary>(M4 step 9d, the HTTP/3 upload stall) The reassembly pool's and the streams' fields <see cref="Pool"/>
+    /// reads: .chunk_map (a set bit a free chunk), .chunks, .streams, .slot_count, .news_head; a stream's slot is 512
+    /// octets (HA_QUIC_STREAM_SHIFT 9), a chunk's record 32.</summary>
+    private const int ChunkMapAt = 0x1668, ChunksAt = 0x1618, StreamsAt = 0x14d0, SlotCountAt = 0x14cc, NewsHeadAt = 0x14f0;
+
+    /// <summary>A stream's .id, .state, .news, .held (its first held chunk + 1), .recv_next (delivered up to),
+    /// .recv_highest and .consumed.</summary>
+    private const int StreamIdAt = 0, StreamStateAt = 8, StreamNewsAt = 12, StreamHeldAt = 0x1c, StreamRecvNextAt = 0x20,
+        StreamRecvHighestAt = 0x28, StreamConsumedAt = 0x48;
+
+    /// <summary>
+    /// (M4 step 9d, the HTTP/3 upload stall) The reassembly pool as it stands, read white-box: its free chunks out of the
+    /// map's (the default 32,768 octets: 128 blocks of 256, two qwords of the map), the news list's head, and every
+    /// stream slot that holds data or has news - its ID, delivered offset, highest offset received, octets consumed,
+    /// news bits (SN_DATA 1: held data in order and untold), state, and its held chunks: how many and where the first
+    /// starts. A stall where the pool stays full shows here as no free chunk and a stream whose first held chunk lies
+    /// past its delivered offset - a gap nothing fills.
+    /// </summary>
+    /// <param name="c">The connection's memory.</param>
+    /// <returns>The line.</returns>
+    public static string Pool(byte* c)
+    {
+        ulong* map = *(ulong**)(c + ChunkMapAt);
+        int free = map is null ? -1 : System.Numerics.BitOperations.PopCount(map[0]) + System.Numerics.BitOperations.PopCount(map[1]);
+        byte* chunks = *(byte**)(c + ChunksAt);
+        byte* streams = *(byte**)(c + StreamsAt);
+        uint slots = *(uint*)(c + SlotCountAt);
+        var line = new System.Text.StringBuilder($"pool: {free} of 128 chunks free, news head {*(uint*)(c + NewsHeadAt)}");
+        for (uint i = 0; streams is not null && i < slots; i++)
+        {
+            byte* s = streams + ((nint)i << 9);
+            uint held = *(uint*)(s + StreamHeldAt);
+            byte news = s[StreamNewsAt];
+            if (held == 0 && news == 0)
+            {
+                continue;
+            }
+
+            int count = 0;
+            ulong first = 0;
+            for (uint h = held; h != 0 && count < 1000; count++)
+            {
+                byte* chunk = chunks + ((nint)(h - 1) << 5);
+                if (count == 0)
+                {
+                    first = *(ulong*)chunk;
+                }
+
+                h = *(uint*)(chunk + 16);
+            }
+
+            line.Append($"; stream {*(ulong*)(s + StreamIdAt)}: delivered {*(ulong*)(s + StreamRecvNextAt)}, highest "
+                + $"{*(ulong*)(s + StreamRecvHighestAt)}, consumed {*(ulong*)(s + StreamConsumedAt)}, news 0x{news:x}, state "
+                + $"0x{*(uint*)(s + StreamStateAt):x}, {count} held from {(count == 0 ? "-" : first.ToString())}");
+        }
+
+        return line.ToString();
+    }
+
+    /// <summary>A stream's send side (conn.inc): .send_limit (the peer's MAX_STREAM_DATA), .send_next (the next new
+    /// octet), .send_end (written up to), .send_acked (acknowledged from 0 up to), .ack_count and .acks (acknowledged
+    /// ranges above it, [start, end) pairs), .rec_next and .rec_end (the recovery window: sent, some of it lost).</summary>
+    private const int SendLimitAt = 0x60, SendNextAt = 0x68, SendEndAt = 0x70, SendAckedAt = 0x78, AckCountAt = 0x9c,
+        AcksAt = 0xa0, RecNextAt = 0x100, RecEndAt = 0x108;
+
+    /// <summary>
+    /// (M4 step 9d, the HTTP/3 upload stall) The streams' send sides, read white-box: each slot with octets written and
+    /// not all acknowledged - its ID, the peer's limit, the next new octet, the end written, what is acknowledged from 0
+    /// and above it (the ranges), and the recovery window. A sender stalled on a gap shows what it thinks it owes: the
+    /// window it resends from, or nothing owed while the receiver still lacks octets.
+    /// </summary>
+    /// <param name="c">The connection's memory.</param>
+    /// <returns>The line.</returns>
+    public static string Sends(byte* c)
+    {
+        byte* streams = *(byte**)(c + StreamsAt);
+        uint slots = *(uint*)(c + SlotCountAt);
+        var line = new System.Text.StringBuilder("sends:");
+        for (uint i = 0; streams is not null && i < slots; i++)
+        {
+            byte* s = streams + ((nint)i << 9);
+            ulong end = *(ulong*)(s + SendEndAt), acked = *(ulong*)(s + SendAckedAt);
+            if (end == acked)
+            {
+                continue;
+            }
+
+            uint count = *(uint*)(s + AckCountAt);
+            var ranges = new System.Text.StringBuilder();
+            for (uint r = 0; r < Math.Min(count, 4u); r++)
+            {
+                ranges.Append($" [{*(ulong*)(s + AcksAt + r * 16)}, {*(ulong*)(s + AcksAt + r * 16 + 8)})");
+            }
+
+            line.Append($" stream {*(ulong*)(s + StreamIdAt)}: limit {*(ulong*)(s + SendLimitAt)}, next {*(ulong*)(s + SendNextAt)}, "
+                + $"end {end}, acked {acked} +{count}{ranges}, recovery [{*(ulong*)(s + RecNextAt)}, {*(ulong*)(s + RecEndAt)}), "
+                + $"state 0x{*(uint*)(s + StreamStateAt):x};");
+        }
+
+        return line.ToString();
+    }
+
+    /// <summary>
+    /// (M4 step 9d, the HTTP/3 upload stall) A connection's state in one line, read white-box from its memory - for a
+    /// failure message when the connection is not a <see cref="QuicEndpoint"/> (the C client's, inside its client) or is
+    /// one: its state, probe backoff and octets in flight; the Application space's numbers (<see cref="SpaceState"/>);
+    /// the keys - both phases, the update's flags, where each generation began - and how many of the peer's packets
+    /// failed to open; the connection-level flow control (received of allowed); and the Destination ID it sends to now. A
+    /// stall where one side's datagrams come but no packet of them opens shows here as failed opens or a phase apart.
+    /// </summary>
+    /// <param name="c">The connection's memory (httpasm_quic_connection).</param>
+    /// <param name="now">Now, the connection's clock (microseconds).</param>
+    /// <returns>The line.</returns>
+    public static string Describe(byte* c, ulong now)
+    {
+        byte* s = c + SpacesAt + Application * SpaceSize;
+        long largestReceived = *(long*)(s + 24);
+        ulong receivedTime = *(ulong*)(s + 32);
+        string opened = largestReceived < 0 || receivedTime == 0 ? "never" : $"{(long)(now - receivedTime)} µs ago";
+        return $"state {*(uint*)(c + StateAt)}, pto {*(uint*)(c + PtoCountAt)}, in flight {*(ulong*)(c + BytesInFlightAt)}; "
+            + $"application: next {*(long*)s}, acked {*(long*)(s + 8)}, sent {*(long*)(s + 16)}, opened {largestReceived} "
+            + $"({opened}); keys: rx phase {c[RxPhaseAt]} from {*(long*)(c + RxFirstPnAt)}, tx phase {c[TxPhaseAt]} from "
+            + $"{*(long*)(c + TxFirstPnAt)}, flags 0x{c[KuFlagsAt]:x}, failed opens {*(ulong*)(c + ForgedTotalAt)}; flow: "
+            + $"received {*(ulong*)(c + RecvTotalAt)} of {*(ulong*)(c + RecvLimitAt)}; dcid "
+            + Convert.ToHexString(new ReadOnlySpan<byte>(c + DcidAt, Math.Min((int)c[DcidLengthAt], 20)));
+    }
+
     /// <summary>Sets the PTO's backoff (white-box): what a test of the period's saturation starts from - the dozens of
     /// timeouts in a row it takes otherwise span years of the clock. The caller checks it read what it expected first.</summary>
     /// <param name="e">The connection.</param>

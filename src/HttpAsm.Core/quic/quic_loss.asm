@@ -66,6 +66,7 @@ extern ha_quic_cc_pc_period
 extern ha_quic_ecn_lost
 extern ha_quic_cr_sent
 extern ha_quic_pmtu_black_hole
+extern ha_quic_flow_heads
 
 QL_PACKET_THRESHOLD equ 3                   ; kPacketThreshold (RFC 9002 6.1.1-1#1: never less than 3)
 QL_GRANULARITY      equ 1000                ; kGranularity, microseconds (6.1.2-6#2: 1 ms)
@@ -728,7 +729,10 @@ ha_quic_loss_timer:
 ; octets (6.2.2.1-3#2, #3) -; else two probes in the space whose PTO ran out and one in every other space
 ; with ack-eliciting packets in flight (6.2.4-1, 6.2.4-2), each space's oldest unreleased packets'
 ; content queued again to fill them (ql_reclaim: they stay in flight - a PTO declares nothing lost,
-; 6.2-3); a probe left with nothing to carry is a PING (quic_send.asm: 6.2.4-5). Then the backoff
+; 6.2-3) - and (M4 step 9d) from the second PTO in a row, in the Application space, each stream's head of
+; line too, its first octets not acknowledged (quic_flow.asm's ha_quic_flow_heads: what a receiver with a
+; full reassembly pool still takes) -; a probe left with nothing to carry is a PING (quic_send.asm:
+; 6.2.4-5). Then the backoff
 ; doubles (6.2.1-9) and the timer is armed again. Probes are owed as counts (.probes): quic_send.asm
 ; sends them before anything else of their space and counts each ack-eliciting packet off.
 ;   In: rbx the connection. Clobbers the caller-saved registers.
@@ -776,6 +780,17 @@ ha_quic_loss_expire:
     mov     esi, r13d
     mov     ecx, r14d
     call    ql_reclaim
+    ; (M4 step 9d, the HTTP/3 upload stall) From the second PTO in a row, the Application space's probes also
+    ; carry each stream's head of line (quic_flow.asm's ha_quic_flow_heads says why): the oldest packets the
+    ; first PTO reclaimed went unanswered, and they may all carry octets past a gap that a receiver with a full
+    ; reassembly pool drops, unacknowledged, every time. (.pto_count is this expiry's backoff before its own
+    ; increment below: 0 at the first PTO, whose probes stay the oldest packets' - msquic's way, the likeliest
+    ; lost.)
+    cmp     r13d, QS_APPLICATION
+    jne     .space_next
+    cmp     dword [rbx + ha_quic_conn.pto_count], 0
+    je      .space_next
+    call    ha_quic_flow_heads              ; (caller-saved alone: r12-r14 kept)
 .space_next:
     inc     r13d
     cmp     r13d, QS_COUNT

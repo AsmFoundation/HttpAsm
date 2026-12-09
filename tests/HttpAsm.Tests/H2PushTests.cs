@@ -1221,30 +1221,37 @@ public sealed class H2PushTests
     /// and an invalid promise (POST) answers NULL with the exchange left answerable: neither posts anything for the worker
     /// to refuse later. HTTP/3's twin is H3PushTests.RefusesPushesFromAnotherThreadAtOnce; mutation testing's PU1 dropped
     /// ha_h2_push's first check, and the nested promise was posted, its caller told it was made.</summary>
+    /// <remarks>(M4 step 9d's CI run 48320160478, twice on io_uring) The page's answer can reach the client before the
+    /// thread that gave it returns from Respond and records it: the results are read once that thread ended.</remarks>
+    /// <returns>A task.</returns>
+    /// <exception cref="TimeoutException">The thread that answered was not started, or did not end, within 5 s.</exception>
     [Fact]
-    public void RefusesPushesFromAnotherThreadAtOnce()
+    public async Task RefusesPushesFromAnotherThreadAtOnce()
     {
         Platform.RequireLinuxX64();
         var ct = TestContext.Current.CancellationToken;
         var results = new ConcurrentQueue<string>();
+        var side = new TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously);
         using var server = new TestServer(x =>
         {
             Exchange? p = x.Push("GET", "/style.css");
             Assert.NotNull(p);
             Assert.Equal(0, p.Defer());
             Assert.Equal(0, x.Defer());
-            _ = Task.Factory.StartNew(() =>
+            side.TrySetResult(Task.Factory.StartNew(() =>
             {
                 results.Enqueue("nested " + (p.PushRaw("GET", "/nested") == 0 ? "null" : "taken"));
                 results.Enqueue("post " + (x.PushRaw("POST", "/no") == 0 ? "null" : "taken"));
                 results.Enqueue("promised answered " + p.Respond(200, "body{}"));
                 results.Enqueue("page answered " + x.Respond(200, "page"));
-            }, ct, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            }, ct, TaskCreationOptions.LongRunning, TaskScheduler.Default));
         }, workers: 1);
         using var c = new H2Connection(server.Port);
         c.SendRequest(1);
         Assert.Equal("page", Encoding.UTF8.GetString(c.ReadResponse(1).Body));
         Assert.Equal("body{}", Encoding.UTF8.GetString(c.ReadResponse(2).Body));
+        Task answering = await side.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        await answering.WaitAsync(TimeSpan.FromSeconds(5), ct);
         Assert.Equal(["nested null", "post null", "promised answered 0", "page answered 0"], results);
         Assert.Equal([2], c.PromiseOrder);
     }

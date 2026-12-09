@@ -26,14 +26,30 @@ public sealed class H3ClientMemoryTests
         Assert.True(connected is not null, $"httpasm_client_connect_quic: {error}");
         using AsmClient client = connected;
         byte[] body = new byte[2 << 20];
-        Assert.Equal(0, client.Send("POST", "/first", body).Result);
+        // (the HTTP/3 upload stall: CI run 48320160478 saw the first POST end -ETIMEDOUT) A failed POST says what the
+        // server's side held then (H3ScriptServer.Describe): which side went quiet, and why.
+        int first = client.Send("POST", "/first", body).Result;
+        Assert.True(first == 0, $"the first POST: {first}; {server.Describe()}; client: {ClientCore(client)}");
         long before = Native.MallocInUse();
         for (int i = 0; i < 16; i++)
         {
-            Assert.Equal(0, client.Send("POST", "/next", body).Result);
+            int next = client.Send("POST", "/next", body).Result;
+            Assert.True(next == 0, $"POST {i + 2}: {next}; {server.Describe()}; client: {ClientCore(client)}");
         }
 
         long grown = Native.MallocInUse() - before;
         Assert.True(grown < 8 << 20, $"malloc'd memory grew by {grown} octets over sixteen 2 MiB requests");
+    }
+
+    /// <summary>(The HTTP/3 upload stall) The C client's QUIC connection, read white-box for a failure message: driver.inc's
+    /// struc client keeps its QUIC block's address at .quic (0x90, libhttpasm.so's absolute symbol client.quic), and the
+    /// block begins with the connection (client_quic.asm's struc qclient, .conn at 0). Read after the client's call
+    /// returned, so nothing runs in the client meanwhile.</summary>
+    /// <param name="client">The client.</param>
+    /// <returns>The connection's line (<see cref="QuicLoss.Describe"/>), or why there is none.</returns>
+    private static unsafe string ClientCore(AsmClient client)
+    {
+        byte* block = *(byte**)((byte*)client.Handle + 0x90);
+        return block is null ? "no QUIC block" : $"{QuicLoss.Describe(block, QuicUdpClient.Now)}; {QuicLoss.Sends(block)}";
     }
 }

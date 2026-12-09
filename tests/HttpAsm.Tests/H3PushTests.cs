@@ -1256,26 +1256,31 @@ public sealed class H3PushTests
     /// <summary>From another thread, a push on a promised exchange - one deferred in its handler - answers NULL at once
     /// (only a client's request pushes), and an invalid promise (POST) answers NULL with the exchange left answerable:
     /// neither posts anything for the worker to refuse later.</summary>
+    /// <returns>A task.</returns>
+    /// <exception cref="TimeoutException">The thread that answered was not started, or did not end, within 5 s.</exception>
     [Fact]
-    public void RefusesPushesFromAnotherThreadAtOnce()
+    public async Task RefusesPushesFromAnotherThreadAtOnce()
     {
         Platform.RequireLinuxX64();
         var ct = TestContext.Current.CancellationToken;
         using QuicServerConfig quic = PushConfig();
         var results = new ConcurrentQueue<string>();
+        // (M4 step 9d's CI run 48320160478: the HTTP/2 twin, twice on io_uring) The page's answer can reach the client
+        // before the thread that gave it returns from Respond and records it: the results are read once it ended.
+        var side = new TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously);
         using var server = new TestServer(x =>
         {
             Exchange? p = x.Push("GET", "/style.css");
             Assert.NotNull(p);
             Assert.Equal(0, p.Defer());
             Assert.Equal(0, x.Defer());
-            _ = Task.Factory.StartNew(() =>
+            side.TrySetResult(Task.Factory.StartNew(() =>
             {
                 results.Enqueue("nested " + (p.PushRaw("GET", "/nested") == 0 ? "null" : "taken"));
                 results.Enqueue("post " + (x.PushRaw("POST", "/no") == 0 ? "null" : "taken"));
                 results.Enqueue("promised answered " + p.Respond(200, "body{}"));
                 results.Enqueue("page answered " + x.Respond(200, "page"));
-            }, ct, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            }, ct, TaskCreationOptions.LongRunning, TaskScheduler.Default));
         }, workers: 1, edit: quic.Options());
         using H3Client client = PushClient(server.Port);
         Ready(client, 9);
@@ -1283,6 +1288,8 @@ public sealed class H3PushTests
         ulong stream = client.Send(H3Client.Request("GET", "/"));
         Assert.Equal("page", client.Await(stream).Text);
         Assert.Equal("body{}", client.AwaitPush(0).Text);
+        Task answering = await side.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        await answering.WaitAsync(TimeSpan.FromSeconds(5), ct);
         Assert.Equal(["nested null", "post null", "promised answered 0", "page answered 0"], results);
         Assert.Equal([0UL], client.Promises(stream).Select(p => p.PushId));
     }

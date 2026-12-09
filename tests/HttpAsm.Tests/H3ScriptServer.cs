@@ -83,6 +83,18 @@ internal sealed unsafe class H3ScriptServer : IDisposable
     /// <summary>The connection's events handled so far (an index into its Events).</summary>
     private int handled;
 
+    /// <summary>(M4 step 9d, the HTTP/3 upload stall) Datagrams the socket took and gave the connection.</summary>
+    private int datagramsIn;
+
+    /// <summary>(9d) Datagrams the server sent - the loop's bursts, a script's Flush and SendRaw.</summary>
+    private int datagramsOut;
+
+    /// <summary>(9d) When the last datagram came, the connection's clock (0: none yet).</summary>
+    private ulong lastIn;
+
+    /// <summary>(9d) When the last datagram went (0: none yet).</summary>
+    private ulong lastOut;
+
     /// <summary>Starts the server: the socket bound, the thread waiting for a client.</summary>
     /// <param name="answer">The script: called on the server's thread with each request taken whole.</param>
     /// <param name="settings">The control stream's SETTINGS pairs (empty: an empty SETTINGS); null: no control stream.</param>
@@ -207,14 +219,48 @@ internal sealed unsafe class H3ScriptServer : IDisposable
     {
         foreach ((byte[] datagram, QuicPath _) in Connection.SendAll(Now))
         {
-            socket.SendTo(datagram, client!);
+            SendOne(datagram);
         }
     }
 
     /// <summary>(M4 step 9d) Sends one datagram of the test's own to the client, from the server's socket and address - a
     /// datagram no packet is in (an empty one), which the client's socket hands over all the same.</summary>
     /// <param name="datagram">The datagram's octets (empty: a datagram of none).</param>
-    public void SendRaw(byte[] datagram) => socket.SendTo(datagram, client!);
+    public void SendRaw(byte[] datagram) => SendOne(datagram);
+
+    /// <summary>(M4 step 9d, the HTTP/3 upload stall) What the server's side held, for a test's failure message: the
+    /// connection's state, the datagrams that came and went and how long ago the last of each did, its recovery (probe
+    /// backoff, octets in flight, the Application space's numbers - what it acknowledged and opened last), its timer
+    /// deadline against now, and what ended the server's thread, if anything did (a script's exception, or the
+    /// connection's - an event a stream could not consume).</summary>
+    /// <returns>The description.</returns>
+    public string Describe()
+    {
+        lock (gate)
+        {
+            ulong now = Now;
+            string ago(ulong at) => at == 0 ? "never" : $"{(long)(now - at)} µs ago";
+            if (connection is null)
+            {
+                return $"server: no connection yet; thread {(thread.IsAlive ? "running" : "ended")}; failure: {Failure?.ToString() ?? "none"}";
+            }
+
+            return $"server: {datagramsIn} datagrams in (last {ago(lastIn)}), {datagramsOut} out (last {ago(lastOut)}); "
+                + $"{QuicLoss.Describe(connection.Connection, now)}; {QuicLoss.Pool(connection.Connection)}; deadline "
+                + $"{connection.TimerDeadline()}, now {now}; events "
+                + $"{connection.Events.Count}, handled {handled}; thread {(thread.IsAlive ? "running" : "ended")}; failure: "
+                + (Failure?.ToString() ?? "none");
+        }
+    }
+
+    /// <summary>Sends one datagram to the client and counts it (<see cref="Describe"/>).</summary>
+    /// <param name="datagram">The datagram.</param>
+    private void SendOne(byte[] datagram)
+    {
+        socket.SendTo(datagram, client!);
+        datagramsOut++;
+        lastOut = Now;
+    }
 
     /// <summary>(M4 step 9d) A stateless reset of the connection (RFC 9000 10.3), sent to the client now: the token of the
     /// server's handshake connection ID under its reset key (httpasm_quic_reset_token - the one its transport parameters
@@ -313,7 +359,7 @@ internal sealed unsafe class H3ScriptServer : IDisposable
                 {
                     foreach ((byte[] datagram, QuicPath _) in connection.SendAll(Now))
                     {
-                        socket.SendTo(datagram, client!);
+                        SendOne(datagram);
                     }
 
                     Handle();
@@ -335,6 +381,8 @@ internal sealed unsafe class H3ScriptServer : IDisposable
                         int n = socket.ReceiveFrom(buffer, ref from);
                         lock (gate)
                         {
+                            datagramsIn++;
+                            lastIn = Now;
                             connection.Receive(buffer[..n], Now);
                         }
                     }

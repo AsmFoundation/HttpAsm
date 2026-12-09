@@ -1655,6 +1655,82 @@ ha_quic_stream_lost:
 .end:
 
 ; -----------------------------------------------------------------------------
+; ha_quic_flow_heads - (M4 step 9d, the HTTP/3 upload stall) a PTO's probes carry each stream's head of line
+; again: its first octets sent and not acknowledged - from the acknowledged prefix (.send_acked) up to the first
+; acknowledged range above it, or to .send_next with none - QF_HEAD_OCTETS at most a stream, into its recovery
+; window as a loss puts them there (ha_quic_stream_lost, FL_QUEUE: the window widened to take them, the stream
+; back in its send list; a sending part reset or over takes nothing). quic_loss.asm's ha_quic_loss_expire calls
+; it from the second Application PTO in a row on, beside ql_reclaim's oldest packets (the first PTO's probes
+; carry those alone: the likeliest lost, msquic's way).
+; Why: a receiver whose reassembly pool is full drops every packet whose data lies past its gap, unacknowledged
+; (quic_stream.asm's design: the peer sends its frames again), and ql_reclaim's probes carry the oldest packets in
+; flight. When the gap's own retransmission was lost too - a burst that overflowed the receiver's socket -, the
+; oldest packets in flight were originals sent above the gap: each probe carried them and was dropped, no
+; acknowledgment came that could declare the retransmission lost, every reclaimed packet was passed over at the
+; next expiry, and the transfer stalled for good (CI runs 48148525124 and 48320160478; reproduced by
+; scratch upload-stress-par.sh: the receiver's pool full, its delivered offset the sender's prefix, the sender's
+; window empty, twenty-three times of twenty-three). The head never needs the receiver's pool - its octets lie
+; at or below the receiver's delivered offset, the rest of them told at once - so the packet that carries it is
+; taken and acknowledged, and the acknowledgment clock runs again: loss detection then finds the rest (RFC 9002
+; 6.2.4-4#3: "Implementations MAY use alternative strategies for determining the content of probe packets,
+; including sending new or retransmitted data based on the application's priorities").
+;   In: rbx the connection. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+QF_HEAD_OCTETS      equ 1200        ; a stream's head of line a PTO queues again, at most: a minimal datagram's
+                                    ; worth (HTTPASM_QUIC_MIN_DATAGRAM) - one packet of it restarts the
+                                    ; acknowledgment clock, the rest of the gap follows by loss detection once its
+                                    ; acknowledgment comes, and two probes reach two streams' heads
+
+global ha_quic_flow_heads:function hidden (ha_quic_flow_heads.end - ha_quic_flow_heads)
+align 16
+ha_quic_flow_heads:
+    push    r12
+    push    r13
+    sub     rsp, 8                          ; (two pushes and 8: aligned for the calls)
+    mov     r12, [rbx + ha_quic_conn.streams]
+    mov     r13d, [rbx + ha_quic_conn.slot_count]
+.stream:
+    test    r13d, r13d
+    jz      .done
+    mov     rax, [r12 + ha_quic_stream.send_next]
+    cmp     rax, [r12 + ha_quic_stream.send_acked]
+    jbe     .next                           ; nothing sent past the prefix (a never-used slot's are both 0)
+    ; A slot in use: the index finds it under its ID. A freed slot keeps its counters - ha_quic_stream_free
+    ; zeroes its state alone - and one our reset ended may have had octets unacknowledged: taken here, its
+    ; state 0 passing every test of ha_quic_stream_lost, it would go into a send list as no stream (the first
+    ; build of this did, and the suite crashed). (rcx, rdx, r8, r9 and rax clobbered: reloaded below.)
+    mov     rsi, [r12 + ha_quic_stream.id]
+    call    ha_quic_stream_find
+    cmp     rax, r12
+    jne     .next
+    mov     rdx, [r12 + ha_quic_stream.send_acked]
+    mov     rax, [r12 + ha_quic_stream.send_next]
+    ; The head's end: the first acknowledged range above the prefix starts it, when there is one (the ranges
+    ; are ascending, each above the prefix and of octets sent: its start below .send_next, so the head is
+    ; never empty).
+    cmp     dword [r12 + ha_quic_stream.ack_count], 0
+    je      .sized
+    mov     rax, [r12 + ha_quic_stream.acks]
+.sized:
+    sub     rax, rdx                        ; the head's octets (positive: a range starts above the prefix)
+    mov     ecx, QF_HEAD_OCTETS
+    cmp     rax, rcx
+    cmovb   ecx, eax
+    xor     r8d, r8d                        ; octets alone: a FIN lost is its own record's to owe again
+    mov     r9d, FL_QUEUE
+    call    ha_quic_stream_lost             ; (rax, rcx, rdx; r12 the stream, kept)
+.next:
+    add     r12, ha_quic_stream_size
+    dec     r13d
+    jmp     .stream
+.done:
+    add     rsp, 8
+    pop     r13
+    pop     r12
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
 ; ha_quic_peer_limits - the peer's parameters (.peer, checked) as our sending limits: the
 ; connection's credit, the initial limit for each kind of stream we send on (its bidi_local for its
 ; streams, its bidi_remote and uni for ours: RFC 9000 18.2), how many streams we may open, its

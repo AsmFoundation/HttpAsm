@@ -84,6 +84,133 @@ public sealed unsafe partial class QuicRecoveryTests
     }
 
     /// <summary>
+    /// (M4 step 9d, the HTTP/3 upload stall: CI runs 48148525124, 48320160478) From the second probe timeout in a row, the
+    /// probes carry each stream's head of line too (quic_flow.asm's ha_quic_flow_heads): a stream's first packet is lost
+    /// and the three after it acknowledged, so the first is lost by the packet threshold and its octets go again - and
+    /// that copy is lost too; the rest is never answered, as a receiver whose reassembly pool is full drops every packet
+    /// past its gap, unacknowledged. The first PTO's probes carry the oldest packets in flight - originals past the gap,
+    /// none of the head -; the second's carry the head of line, the stream's first unacknowledged octets, which such a
+    /// receiver takes (they need none of its pool). Before the fix every probe carried the next oldest packets past the
+    /// gap, no acknowledgment ever came, and the stream stalled for good (reproduced against the tests' scripted HTTP/3
+    /// server: its pool full, its delivered offset the client's acknowledged prefix, the client's window empty).
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9002-6.2.4-4#3")]
+    public void ProbesTheHeadOfLineFromTheSecondTimeout()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        (QuicLink link, QuicSide server, QuicSide client) = Connected(world);
+        using (server)
+        using (client)
+        using (link)
+        {
+            QuicEndpoint c = link.Client;
+            Assert.Equal(0, c.OpenStream());
+            Assert.Equal(0, c.Write(0, new byte[20_000]));
+            QuicCc.Unhold(c, link.Now);                                 // (the whole stream at once: no window, no pacer)
+            List<(ulong Pn, ulong Offset, ulong End, bool Fin)> sent = Carried(link, Drain(link), 0);
+            Assert.True(sent.Count >= 8 && sent[0].Offset == 0, string.Join(";", sent));
+
+            // The first packet lost, the next three acknowledged: the first lost by the packet threshold, its octets sent
+            // again (the window the loss halved held open again) - the copy this test then loses as well.
+            link.Now += 1_000;
+            Forge(link, Ack(sent[1].Pn, sent[2].Pn, sent[3].Pn));
+            QuicCc.Unhold(c, link.Now);
+            List<(ulong Pn, ulong Offset, ulong End, bool Fin)> again = Carried(link, Drain(link), 0);
+            Assert.Contains(again, f => f.Offset == 0);
+
+            // The first PTO: the oldest packets in flight, originals past the gap.
+            link.Now = QuicLoss.Timer(c);
+            c.Expire(link.Now);
+            List<(ulong Pn, ulong Offset, ulong End, bool Fin)> first = Carried(link, Drain(link), 0);
+            Assert.True(first.Count > 0 && first.All(f => f.Offset >= sent[1].Offset), string.Join(";", first));
+
+            // The second PTO in a row: the head of line too - from the acknowledged prefix, offset 0.
+            link.Now = QuicLoss.Timer(c);
+            c.Expire(link.Now);
+            List<(ulong Pn, ulong Offset, ulong End, bool Fin)> second = Carried(link, Drain(link), 0);
+            Assert.True(second.Any(f => f.Offset == 0), string.Join(";", second));
+            QuicLoss.AssertCounts(c);
+
+            // Its acknowledgment runs the clock again: what was sent before it is lost by the packet threshold, sent again,
+            // and with every packet acknowledged as it goes the stream's 20,000 octets all are.
+            for (int round = 0; round < 64; round++)
+            {
+                List<QuicWire.Packet> going = Opened(link, Drain(link));
+                ulong[] pns = [.. second.Select(f => f.Pn), .. going.Select(p => p.Pn)];
+                second = [];
+                if (pns.Length == 0)
+                {
+                    break;
+                }
+
+                link.Now += 1_000;
+                Forge(link, Ack(pns));
+                QuicCc.Unhold(c, link.Now);
+            }
+
+            Assert.Equal(20_000UL, c.Events.Where(e => e.Kind == QuicApi.EventAcked && e.A == 0).Max(e => e.B));
+            QuicLoss.AssertCounts(c);
+        }
+    }
+
+    /// <summary>
+    /// (M4 step 9d) The head of line is a live stream's alone: a slot freed keeps its counters (ha_quic_stream_free zeroes
+    /// its state alone), so one whose octets went unacknowledged before our reset ended it would look like a stream with a
+    /// head to send - and, its state 0 passing every test, go into a send list as no stream (the first build of the fix
+    /// did, and the whole suite crashed). Stream 0's octets go first and stay unanswered (its slot taken first: our
+    /// streams share one pool of slots, so the freed one must not be the next one opened); our unidirectional stream's
+    /// octets go, then our RESET_STREAM, which is acknowledged - its slot freed, its octets never acknowledged. Stream
+    /// 0's octets keep the probe timeouts coming, and at the second the probes carry its head: nothing of the freed
+    /// stream, and the counts hold.
+    /// </summary>
+    [Fact]
+    public void LeavesAFreedStreamOutOfTheHeadsOfLine()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        (QuicLink link, QuicSide server, QuicSide client) = Connected(world);
+        using (server)
+        using (client)
+        using (link)
+        {
+            QuicEndpoint c = link.Client;
+            Assert.Equal(0, c.OpenStream());
+            Assert.Equal(0, c.Write(0, new byte[3000]));
+            QuicCc.Unhold(c, link.Now);
+            Assert.NotEmpty(Carried(link, Drain(link), 0));
+            long uni = c.OpenStream(unidirectional: true);
+            Assert.True(uni >= 0, $"{uni}");
+            Assert.Equal(0, c.Write((ulong)uni, new byte[3000]));
+            QuicCc.Unhold(c, link.Now);
+            Assert.NotEmpty(Carried(link, Drain(link), (ulong)uni));    // its octets, never acknowledged
+            Assert.Equal(0, c.ResetStream((ulong)uni, 7));
+            List<QuicWire.Packet> reset = Opened(link, Drain(link));
+            Assert.Contains(reset, p => p.Frames.Any(f => f.Type == 0x04 && f.V1 == (ulong)uni));
+            link.Now += 1_000;
+            Forge(link, Ack([.. reset.Select(p => p.Pn)]));            // the reset acknowledged: the slot freed
+            QuicCc.Unhold(c, link.Now);
+            Drain(link);                                                // (what the acknowledgment's losses owe again)
+            // The expiries until the second PTO in a row (a loss time due first declares losses, no PTO): each one's
+            // sends checked, the last one's the heads of line's.
+            List<QuicWire.Packet> probes = [];
+            for (int expiry = 0; expiry < 8 && QuicLoss.PtoCount(c) < 2; expiry++)
+            {
+                link.Now = QuicLoss.Timer(c);
+                c.Expire(link.Now);
+                probes = Opened(link, Drain(link));
+                Assert.DoesNotContain(probes, p => p.Frames.Any(f => f.Type is >= 0x08 and <= 0x0f && f.V1 == (ulong)uni));
+                QuicLoss.AssertCounts(c);
+            }
+
+            Assert.Equal(2u, QuicLoss.PtoCount(c));
+            // the second PTO's probes: the live stream's head, from its offset 0
+            Assert.Contains(probes, p => p.Frames.Any(f => f.Type is >= 0x08 and <= 0x0f && f.V1 == 0 && f.V2 == 0));
+        }
+    }
+
+    /// <summary>
     /// A probe's frames count in flight beside the packet they were reclaimed from (quic_flow.asm's FL_COUNT: a reclaim moves
     /// no stream's count - the reclaimed packet is still in flight): a stream's two packets of 2,000 octets with the FIN are
     /// lost; the PTO's probes carry them again. The original first packet and the probe that carried its octets are then
