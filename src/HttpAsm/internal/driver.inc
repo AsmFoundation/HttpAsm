@@ -782,6 +782,10 @@ EIO                 equ 5
 CLOCK_MONOTONIC     equ 1       ; QUIC's clock (microseconds; the coarse one ticks in milliseconds)
 SO_BINDTOIFINDEX    equ 62      ; Linux 5.0: bind a socket to an interface by index (close_worker's detach)
 HA_UNBOUND_IFINDEX  equ 0x7FFFFFFF  ; an interface index no interface has: a UDP socket bound to it matches no datagram
+HA_PROBE_IFINDEX    equ 1           ; (M4 step 9d's suite) udp.asm's port probe's device: the loopback interface (Linux's
+                                    ; LOOPBACK_IFINDEX, the first of every network namespace) - a real one, since an IPv6
+                                    ; bind to a given address fails with ENODEV on a device no interface is; never
+                                    ; HA_UNBOUND_IFINDEX, so a socket a stop detached is no conflict for the probe
 HA_PORT_TRIES       equ 8       ; starts' attempts at a free port when the options asked for any (port 0) and the
                                 ; kernel's choice for one socket was taken for another (UDP's side, IPv6's)
 

@@ -928,6 +928,10 @@ public sealed class QuicServerTests
     /// <summary>Stateless replies come from a bucket (QD_REPLY_BURST, refilled at QD_REPLY_RATE a second): a flood of
     /// datagrams that each would get a Version Negotiation gets no more than the bucket and its refill allow, so a
     /// spoofed flood makes the server no amplifier.</summary>
+    /// <remarks>(M4 step 9d's suite) A flood proves the bucket only once it outran it: more datagrams than the burst and
+    /// its refill over the flood's own time can answer. Each flood here goes on until that holds by a margin of 100
+    /// (<see cref="Outran"/>), 150 datagrams at least: a fixed 150 took 100 ms on a loaded machine, in which time the
+    /// bucket earned enough to answer every one of them, and the test failed with the server right.</remarks>
     [Fact]
     public void LimitsStatelessRepliesToTheBucket()
     {
@@ -936,15 +940,16 @@ public sealed class QuicServerTests
         using var server = new TestServer(x => x.Respond(200, "ok"), workers: 1, edit: quic.Options());
         using var raw = new RawUdp(server.Port);
         var clock = Stopwatch.StartNew();
-        for (int i = 0; i < 150; i++)
+        int sent = 0;
+        for (; !Outran(sent, clock); sent++)
         {
-            raw.Send(UnknownVersion([(byte)i, 2, 3, 4, 5, 6, 7, 8], [9], 1200));
+            raw.Send(UnknownVersion([(byte)sent, (byte)(sent >> 8), 3, 4, 5, 6, 7, 8], [9], 1200));
         }
 
         long sending = clock.ElapsedMilliseconds;
         int replies = raw.Receive(500).Count;
         Assert.InRange(replies, 1, 64 + (int)sending + 50);
-        Assert.True(replies < 150, $"{replies} replies to 150 datagrams in {sending} ms");
+        Assert.True(replies < sent, $"{replies} replies to {sent} datagrams in {sending} ms");
 
         // Refilled since (the half second above: about 500 tokens earned, the bucket full again at 64): a flood of short
         // headers for no connection drains it as the resets go; 20 ms later 40 more datagrams find the bucket holding what
@@ -952,7 +957,8 @@ public sealed class QuicServerTests
         // datagrams together get no more than a bucket, its refill and the time they took allow.
         clock.Restart();
         byte[] dcid = [0xE1, 0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8];
-        for (int i = 0; i < 150; i++)
+        int flood = 0;
+        for (; !Outran(flood, clock); flood++)
         {
             raw.Send([0x41, .. dcid, .. RandomBytes(60)]);
         }
@@ -966,10 +972,26 @@ public sealed class QuicServerTests
         sending = clock.ElapsedMilliseconds;
         List<byte[]> later = raw.Receive(500);
         Assert.InRange(later.Count, 2, 64 + (int)sending + 50);
-        Assert.True(later.Count < 190, $"{later.Count} replies to 190 datagrams in {sending} ms");
+        // When the flood ended, it and the 40 to come were 140 past what the burst and the refill could answer - 90 past
+        // the bound with its 50 of slack. The pause and the 40 then add 20 ms and more, each a reply the bound grants:
+        // past 90 ms of them (a starved sender's pause) answering all would no longer break the bound, and the count
+        // proves nothing more than the bound did.
+        Assert.True(later.Count < flood + 40 || flood + 40 <= 64 + sending + 50,
+            $"{later.Count} replies to {flood + 40} datagrams in {sending} ms");
         Assert.Contains(later, d => (d[0] & 0x80) == 0);           // stateless resets (short headers) among them
         Assert.Contains(later, d => (d[0] & 0x80) != 0);           // and Version Negotiations from the refill
     }
+
+    /// <summary>Whether a flood of <see cref="LimitsStatelessRepliesToTheBucket"/> outran the reply bucket: 150 datagrams
+    /// at least, and 100 more than the burst (64) and the refill (one a millisecond) over the flood's time so far could
+    /// answer - the 50 the test's bound allows past them, and 50 more, so that answering all would break it. A sender
+    /// starved by a loaded machine sends on until it holds; one datagram takes microseconds, the refill a millisecond, so
+    /// any sender gets there (the cap, 20,000, only ends a flood that never could).</summary>
+    /// <param name="sent">The datagrams sent so far.</param>
+    /// <param name="clock">The flood's clock, started at its first datagram.</param>
+    /// <returns>Whether the flood may end.</returns>
+    private static bool Outran(int sent, Stopwatch clock) =>
+        sent >= 20_000 || (sent >= 150 && sent > 64 + clock.ElapsedMilliseconds + 100);
 
     /// <summary>A stop closes an idle QUIC connection at once: the client hears CONNECTION_CLOSE with NO_ERROR, and the stop
     /// returns without waiting out the grace - nor the connection's closing period, which a stopping server never waits
@@ -1251,6 +1273,143 @@ public sealed class QuicServerTests
             {
                 return false;
             }
+        }
+    }
+
+    /// <summary>
+    /// (M4 step 9d's suite, where H3ServerTests.GivesUpAnUnansweredExchangeAtTheGracesEnd once found its first connect's
+    /// handshake unanswered for 5 s, "0 datagrams in") A stopping server keeps its UDP sockets in their port's SO_REUSEPORT
+    /// group through the stop's grace - its exchanges in progress answer on them - while its TCP listener closes at once.
+    /// A server started on that port then - the kernel's choice for another test's port 0, or the port named, as here -
+    /// would join the group under the same user, and the kernel's hash would hand a share of new clients' datagrams to
+    /// the stopping one, which takes no new connection: before the fix, 4 of 8 clients' handshakes went unanswered (both
+    /// backends). Such a start fails with -EADDRINUSE now (udp.asm's udp_port_taken; one that chose its port tries
+    /// another, as <see cref="TriesAnotherPortWhenTheUdpSideIsTaken"/> does), and once the stop is over the stopped
+    /// server starts on its port again - under io_uring its detached sockets outlive the stop for a while, which the
+    /// probe must not count (<see cref="ServesQuicAgainAfterARestart"/> holds that too).
+    /// </summary>
+    /// <returns>A task.</returns>
+    [Fact]
+    public async Task RefusesThePortOfAServerStillStopping()
+    {
+        Platform.RequireLinuxX64();
+        var ct = TestContext.Current.CancellationToken;
+        using var quic = new QuicServerConfig();
+        var deferred = new TaskCompletionSource<Exchange>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var first = new TestServer(x =>
+        {
+            if (x.Target == "/held")
+            {
+                x.Defer();
+                deferred.TrySetResult(x);
+                return;
+            }
+
+            x.Respond(200, "first");
+        }, workers: 1, edit: quic.Options());
+        int port = first.Port;
+        using var world = HqWorld();
+        using (var held = new QuicUdpClient(world, port))
+        {
+            Assert.True(held.Connect());
+            ulong stream = held.Request("/held");
+            held.Pump(() => deferred.Task.IsCompleted, what: "the deferral");
+            Task stop = first.StopInBackground(ct);
+            AwaitListenerClosed(port);
+            TestServer.OptionsEdit quicEdit = quic.Options();
+            var refused = Assert.Throws<InvalidOperationException>(() => new TestServer(x => x.Respond(200, "second"), workers: 1,
+                edit: (ref ServerOptions o) =>
+                {
+                    quicEdit(ref o);
+                    o.Port = (ushort)port;
+                }));
+            Assert.Contains($"httpasm_server_start: {Eaddrinuse}", refused.Message);
+            Assert.Equal(0, (await deferred.Task).Respond(200, "late"));
+            held.Pump(() => held.Answered(stream) || held.Closed is not null, what: "the held answer");
+            await stop.WaitAsync(TimeSpan.FromSeconds(15), ct);
+        }
+
+        Assert.Equal(0, first.Start());
+        Assert.Equal(port, Native.ServerPort(first.Pointer));
+        using var client = new QuicUdpClient(world, port);
+        Assert.True(client.Connect());
+        Assert.Equal("first", Encoding.ASCII.GetString(client.Get("/").Body));
+    }
+
+    /// <summary>
+    /// The probe of <see cref="RefusesThePortOfAServerStillStopping"/> for each family, without a server stopping: a UDP
+    /// socket of this process with SO_REUSEPORT on the port - a group of the same user, which the server's own sockets
+    /// would join - stands for another server's, on 127.0.0.1 or (V6ONLY) on ::1, a server listening on both families
+    /// then. A server named to that port fails to start with -EADDRINUSE: its IPv4 side free in the IPv6 case, so the
+    /// IPv6 socket's own probe finds it (a device it binds the probe to must be a real one there: udp.asm's
+    /// HA_PROBE_IFINDEX). Before the probe either start succeeded, the server's sockets in the stand-in's group. The port
+    /// is one no UDP socket held a moment before (a plain bind's choice; the group's SO_REUSEPORT bind to port 0 could have
+    /// shared a live server's).
+    /// </summary>
+    /// <param name="ipv6">The stand-in's family: IPv6 (and the server on both families), or IPv4.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public unsafe void RefusesAPortAnotherServersUdpGroupHolds(bool ipv6)
+    {
+        Platform.RequireLinuxX64();
+        using var quic = new QuicServerConfig();
+        IPAddress loopback = ipv6 ? IPAddress.IPv6Loopback : IPAddress.Loopback;
+        int port;
+        using (var plain = new Socket(loopback.AddressFamily, SocketType.Dgram, ProtocolType.Udp))
+        {
+            plain.Bind(new IPEndPoint(loopback, 0));
+            port = ((IPEndPoint)plain.LocalEndPoint!).Port;
+        }
+
+        using var group = new Socket(loopback.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
+        if (ipv6)
+        {
+            group.DualMode = false;                                     // IPV6_V6ONLY, as the server's own
+        }
+
+        group.SetRawSocketOption(1, 15, BitConverter.GetBytes(1));     // SOL_SOCKET, SO_REUSEPORT: before the bind
+        group.Bind(new IPEndPoint(loopback, port));
+        TestServer.OptionsEdit quicEdit = quic.Options();
+        var refused = Assert.Throws<InvalidOperationException>(() => new TestServer(x => x.Respond(200, "never"), workers: 1,
+            edit: (ref ServerOptions o) =>
+            {
+                quicEdit(ref o);
+                o.Port = (ushort)port;
+                if (ipv6)
+                {
+                    o.Flags |= ServerIo.Ipv4 | ServerIo.Ipv6;
+                    o.Address6[15] = 1;                                 // ::1
+                }
+            }));
+        Assert.Contains($"httpasm_server_start: {Eaddrinuse}", refused.Message);
+    }
+
+    /// <summary>Waits until a stopping server's TCP listener on 127.0.0.1 is closed (a connect refused): its stop began,
+    /// so its UDP sockets are held for the grace alone.</summary>
+    /// <param name="port">The server's port.</param>
+    /// <exception cref="TimeoutException">The listener still took connections after 3 s.</exception>
+    private static void AwaitListenerClosed(int port)
+    {
+        long end = Environment.TickCount64 + 3000;
+        while (true)
+        {
+            using var tcp = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+            try
+            {
+                tcp.Connect(new IPEndPoint(IPAddress.Loopback, port));
+            }
+            catch (SocketException)
+            {
+                return;                                                     // refused: the listener is closed
+            }
+
+            if (Environment.TickCount64 > end)
+            {
+                throw new TimeoutException($"the stopping server's listener on {port} still took connections after 3 s");
+            }
+
+            Pause.AtLeast(10);
         }
     }
 

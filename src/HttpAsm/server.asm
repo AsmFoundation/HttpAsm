@@ -1057,7 +1057,9 @@ alt_svc_write:
 ;   configuration changed since create), opens the UDP sockets beside the listeners, and attaches
 ;   the steering program once all are bound. A server created with port 0 (any) whose start finds
 ;   the kernel's choice taken for another of its sockets (EADDRINUSE: the port's UDP side held by
-;   another program - TCP's choice never looks at UDP - or IPv6's beside IPv4's) closes everything
+;   another program - TCP's choice never looks at UDP - or IPv6's beside IPv4's; (M4 step 9d) or by
+;   another server's SO_REUSEPORT group - one still in its stop's grace above all - which the first
+;   worker's UDP socket would otherwise join: udp.asm's udp_port_taken) closes everything
 ;   and tries again from port 0, up to HA_PORT_TRIES starts; a port the caller named is never
 ;   changed.
 ; -----------------------------------------------------------------------------

@@ -142,16 +142,20 @@ ha_udp_areas:
 ; -----------------------------------------------------------------------------
 ; ha_udp_open: one of a worker's UDP sockets - AF_INET on the server's address4, or AF_INET6 (IPV6_V6ONLY) on its
 ; address6 and scope_id - bound to the server's port with SO_REUSEPORT and the datapath's options (this file's header).
-; The port is the TCP listeners' (known by now: a TCP listener of this start bound it first).
+; The port is the TCP listeners' (known by now: a TCP listener of this start bound it first). (M4 step 9d's suite) The
+; first worker's socket of each family probes the port first (udp_port_taken): a live socket on it bound to no device -
+; a stopping server's above all - fails the open with EADDRINUSE rather than let this server join that socket's group.
 ;   In: rdi = worker, esi = the family. Out: eax = the descriptor, or -errno (the socket closed then): EADDRINUSE when
-;   another socket holds the port's UDP side without SO_REUSEPORT (a start that chose its port retries another),
-;   EAFNOSUPPORT for IPv6 on a kernel without it. Clobbers the caller-saved registers; keeps rbx, rbp, r12-r15.
+;   another socket holds the port's UDP side - without SO_REUSEPORT, or with it but another server's (a start that
+;   chose its port retries another), EAFNOSUPPORT for IPv6 on a kernel without it. Clobbers the caller-saved registers;
+;   keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 UO_ADDRESS  equ 0       ; sockaddr_in (16) or sockaddr_in6 (28)
 UO_VALUE    equ 32      ; an int option value
 UO_FD       equ 36
 UO_ERROR    equ 40
 UO_FAMILY   equ 44
+UO_LENGTH   equ 48      ; (9d) the address's length, kept across the probe
 UO_FRAME    equ 56      ; two pushes and 56: rsp aligned
 
 %macro UDP_OPTION 3     ; level, name, value: setsockopt(fd, level, name, &value, 4); a failure ends the open
@@ -216,6 +220,18 @@ ha_udp_open:
     UDP_OPTION IPPROTO_IPV6, IPV6_MTU_DISCOVER, IPV6_PMTUDISC_PROBE
     mov     edx, SOCKADDR_IN6_SIZE
 .bind:
+    ; (M4 step 9d's suite) The first worker's socket forms this server's group for the family: the port is probed first
+    ; (udp_port_taken says why). The other workers' sockets join that group, which the probe would meet - none probes.
+    cmp     rbx, [r12 + server.workers]
+    jne     .bind_own
+    mov     [rsp + UO_LENGTH], edx
+    lea     rsi, [rsp + UO_ADDRESS]
+    mov     ecx, [rsp + UO_FAMILY]
+    call    udp_port_taken
+    test    eax, eax
+    js      .failed                         ; -EADDRINUSE: another socket's port
+    mov     edx, [rsp + UO_LENGTH]
+.bind_own:
     mov     edi, [rsp + UO_FD]
     lea     rsi, [rsp + UO_ADDRESS]
     mov     eax, SYS_bind
@@ -236,6 +252,91 @@ ha_udp_open:
     mov     eax, [rsp + UO_ERROR]
     jmp     .out
 .end:
+
+; -----------------------------------------------------------------------------
+; udp_port_taken: (M4 step 9d's suite) whether a live socket bound to no device holds the UDP port and address a
+; server's first socket of a family is about to bind. A stopping server's above all: its UDP sockets stay in their
+; port's SO_REUSEPORT group through the stop's grace (its exchanges in progress answer on them), while its TCP
+; listeners close at once - so another server could take that TCP port (the kernel's choice for port 0, which never
+; looks at UDP, or the same port named) and, binding its own UDP sockets with SO_REUSEPORT under the same user, join
+; that group. The kernel's hash then hands a share of new clients' datagrams to the stopping server, which takes no
+; new connection: their handshakes go unanswered until its grace ends (measured: 4 of 8 clients on both backends; the
+; whole suite's rare "the handshake did not come within 5000 ms ... 0 datagrams in"). A probe socket without
+; SO_REUSEPORT, bound to the loopback device (HA_PROBE_IFINDEX), binds the same address and port: the kernel refuses it
+; (EADDRINUSE) for any socket there bound to no device - a live group's, or any program's: a device-bound socket
+; conflicts with an unbound one whatever its device - and not for one a stop detached, bound to HA_UNBOUND_IFINDEX (a
+; device the probe's is not), which under io_uring outlives the stop until its ring's teardown and must not fail a
+; restart. A real device, not another index no interface has: an IPv6 bind to a given address (::1, a global one)
+; looks its socket's device up and fails with ENODEV without one; an IPv4 bind, or IPv6's to ::, would take either.
+; IPv6's probe is IPV6_V6ONLY, as the socket it stands for: dual-stack it would meet this server's own IPv4 socket on
+; the port. A probe that cannot tell - no socket, the device refused (before Linux 5.7 an unprivileged process may not
+; bind to one), its bind refused for another reason - says the port is free: the real bind decides then, as it did
+; without the probe.
+;   In: rsi = the address (sockaddr_in or sockaddr_in6, as the real socket binds it), edx = its length, ecx = the
+;   family. Out: eax = 0 (free, or the probe could not tell), or -EADDRINUSE. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+UP_VALUE    equ 0       ; an int option value
+UP_FD       equ 4       ; the probe socket
+UP_ADDRESS  equ 8       ; the address's pointer
+UP_LENGTH   equ 16      ; its length
+UP_FAMILY   equ 20
+UP_ANSWER   equ 24      ; what the probe found
+UP_FRAME    equ 40      ; entered at 8 past 16: 40 more is 16-aligned (system calls alone: kept for any later call)
+
+align 16
+udp_port_taken:
+    sub     rsp, UP_FRAME
+    mov     [rsp + UP_ADDRESS], rsi
+    mov     [rsp + UP_LENGTH], edx
+    mov     [rsp + UP_FAMILY], ecx
+    mov     dword [rsp + UP_ANSWER], 0
+    mov     edi, ecx
+    mov     esi, SOCK_DGRAM | SOCK_CLOEXEC
+    xor     edx, edx
+    mov     eax, SYS_socket
+    syscall
+    test    eax, eax
+    js      .out                            ; no socket: the probe cannot tell
+    mov     [rsp + UP_FD], eax
+    cmp     dword [rsp + UP_FAMILY], AF_INET6
+    jne     .device
+    mov     dword [rsp + UP_VALUE], 1
+    mov     edi, [rsp + UP_FD]
+    mov     esi, IPPROTO_IPV6
+    mov     edx, IPV6_V6ONLY
+    lea     r10, [rsp + UP_VALUE]
+    mov     r8d, 4
+    mov     eax, SYS_setsockopt
+    syscall
+    test    eax, eax
+    js      .close                          ; dual-stack it would meet our own IPv4 socket: no probe
+.device:
+    mov     dword [rsp + UP_VALUE], HA_PROBE_IFINDEX
+    mov     edi, [rsp + UP_FD]
+    mov     esi, SOL_SOCKET
+    mov     edx, SO_BINDTOIFINDEX
+    lea     r10, [rsp + UP_VALUE]
+    mov     r8d, 4
+    mov     eax, SYS_setsockopt
+    syscall
+    test    eax, eax
+    js      .close                          ; refused the index: the probe cannot tell
+    mov     edi, [rsp + UP_FD]
+    mov     rsi, [rsp + UP_ADDRESS]
+    mov     edx, [rsp + UP_LENGTH]
+    mov     eax, SYS_bind
+    syscall
+    cmp     eax, -EADDRINUSE
+    jne     .close                          ; bound (free), or refused otherwise: the real bind decides
+    mov     dword [rsp + UP_ANSWER], -EADDRINUSE
+.close:
+    mov     edi, [rsp + UP_FD]
+    mov     eax, SYS_close
+    syscall
+.out:
+    mov     eax, [rsp + UP_ANSWER]
+    add     rsp, UP_FRAME
+    ret
 
 ; -----------------------------------------------------------------------------
 ; ha_udp_steer: attaches the steering program (httpasm_quic_steer_program, the start's M and S) to a UDP socket's

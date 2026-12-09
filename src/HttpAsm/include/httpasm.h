@@ -7744,7 +7744,12 @@ typedef struct httpasm_server_options {
                                    another program, or IPv6's beside IPv4's) closes everything and
                                    tries another, up to 8 times; a restart tries the last start's
                                    port first. A port given here is never changed: such a start
-                                   fails with -EADDRINUSE */
+                                   fails with -EADDRINUSE. (M4 step 9d) "Held" includes another
+                                   server's SO_REUSEPORT sockets, of this process or one of the
+                                   same user: a server still in its stop's grace keeps its UDP
+                                   side until the stop ends, and a server started on that port
+                                   meanwhile fails rather than share it (the kernel would hand a
+                                   share of its new clients to the stopping one) */
     uint16_t flags;             /* HTTPASM_SERVER_* */
     httpasm_h1_limits limits;   /* the heads' limits */
     uint32_t min_data_rate;     /* octets a second a transfer must keep to outlive the idle
@@ -7936,8 +7941,10 @@ uint32_t httpasm_server_workers(const httpasm_server *server);
  * -EMFILE/-ENFILE (no descriptor left for a worker's eventfd); error may be NULL. */
 httpasm_server *httpasm_server_create(const httpasm_server_options *options, int *error);
 
-/* Opens every worker's socket and starts its thread. 0, or -errno (EADDRINUSE, ...): on failure
- * nothing is left running. -EINVAL when already running. */
+/* Opens every worker's socket and starts its thread. 0, or -errno (EADDRINUSE, ... - with QUIC
+ * also when a live socket of anyone's holds the port's UDP side, another server's still stopping
+ * included: httpasm_server_options.port): on failure nothing is left running. -EINVAL when
+ * already running. */
 int httpasm_server_start(httpasm_server *server);
 
 /* The port the server listens on (the kernel's choice for port 0, once started). */
