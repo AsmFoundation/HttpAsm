@@ -1,0 +1,402 @@
+using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
+
+namespace HttpAsm.Tests;
+
+/// <summary>(M4 step 9) One request an <see cref="H3ScriptServer"/> took whole: its stream, its head as decoded, its
+/// body.</summary>
+/// <param name="Stream">The request's stream.</param>
+/// <param name="Fields">The HEADERS' fields, pseudo-fields first, as the client encoded them.</param>
+/// <param name="Body">Its DATA frames' payloads, joined.</param>
+internal sealed record H3ScriptRequest(ulong Stream, IReadOnlyList<HpackField> Fields, byte[] Body)
+{
+    /// <summary>The request's :path, or "" without one.</summary>
+    public string Path => Fields.FirstOrDefault(f => f.Name == ":path")?.Value ?? "";
+
+    /// <summary>The first field of a name, or null.</summary>
+    /// <param name="name">The name.</param>
+    /// <returns>Its value.</returns>
+    public string? Field(string name) => Fields.FirstOrDefault(f => f.Name == name)?.Value;
+}
+
+/// <summary>
+/// (M4 step 9) A scripted HTTP/3 server for the C client's tests: the library's own QUIC connection (a
+/// <see cref="QuicEndpoint"/> accepted from the client's first datagram) on a real UDP socket on loopback, run on a thread
+/// of its own - the client's calls block in native code meanwhile - which opens the control stream once the handshake
+/// completes (SETTINGS as the test gives them, or no control stream at all) and hands each request, once it came whole
+/// (its FIN), to the test's script. The script answers with whatever octets it likes - well-formed frames or not, a FIN
+/// or none, a reset, a close - which is what the client's refusals are judged against: what a sound server never sends.
+/// The script and every call it makes run on the server's thread; the test reads what the server saw
+/// (<see cref="Seen"/>) once the client's call returned.
+/// </summary>
+internal sealed unsafe class H3ScriptServer : IDisposable
+{
+    /// <summary>Guards the connection between the server's thread and the test's reads.</summary>
+    private readonly Lock gate = new();
+
+    /// <summary>The socket, bound to a loopback port the kernel chose.</summary>
+    private readonly Socket socket;
+
+    /// <summary>The protocols ("h3") and the resumption world.</summary>
+    private readonly QuicWorld world;
+
+    /// <summary>The server's configuration.</summary>
+    private readonly QuicSide side;
+
+    /// <summary>The script: each request taken whole.</summary>
+    private readonly Action<H3ScriptServer, H3ScriptRequest> answer;
+
+    /// <summary>The control stream's SETTINGS (null: no control stream at all).</summary>
+    private readonly (ulong Id, ulong Value)[]? settings;
+
+    /// <summary>The test's own work at the handshake's end (null: none).</summary>
+    private readonly Action<H3ScriptServer>? connected;
+
+    /// <summary>Whether requests go to the script at their HEADERS rather than their FIN.</summary>
+    private readonly bool early;
+
+    /// <summary>The requests handed to the script already (an early server's: once each).</summary>
+    private readonly HashSet<ulong> answered = [];
+
+    /// <summary>The server's QPACK encoder: the static table alone, strings as they are (a test reads its sections).</summary>
+    private readonly QpackEncoder encoder = new(0, 0);
+
+    /// <summary>The server's QPACK decoder for the requests: no table (the client never inserts).</summary>
+    private readonly QpackDecoder decoder = new(0, 0);
+
+    /// <summary>Each request stream's octets so far.</summary>
+    private readonly Dictionary<ulong, List<byte>> requests = [];
+
+    /// <summary>The thread that runs the connection.</summary>
+    private readonly Thread thread;
+
+    /// <summary>Set by <see cref="Dispose"/>: the thread ends.</summary>
+    private volatile bool stopping;
+
+    /// <summary>The connection, once the client's first datagram came.</summary>
+    private QuicEndpoint? connection;
+
+    /// <summary>The client's address (its first datagram's).</summary>
+    private IPEndPoint? client;
+
+    /// <summary>The connection's events handled so far (an index into its Events).</summary>
+    private int handled;
+
+    /// <summary>Starts the server: the socket bound, the thread waiting for a client.</summary>
+    /// <param name="answer">The script: called on the server's thread with each request taken whole.</param>
+    /// <param name="settings">The control stream's SETTINGS pairs (empty: an empty SETTINGS); null: no control stream.</param>
+    /// <param name="parameters">The server's transport parameters (null: <see cref="QuicSide.DefaultParams"/>).</param>
+    /// <param name="connected">Runs on the server's thread once the handshake completed, after the control stream opened
+    /// (when <paramref name="settings"/> asks for one): a test's own unidirectional streams - a control stream of its
+    /// own making, a QPACK stream, a push stream - go there. Null: nothing.</param>
+    /// <param name="early">Hand each request to the script as soon as its HEADERS frame came whole (its body may still be
+    /// coming: the request's Body holds the DATA whole so far), not at its FIN - a server's early answer.</param>
+    /// <exception cref="InvalidOperationException">The library refused the server's TLS or QUIC configuration.</exception>
+    public H3ScriptServer(Action<H3ScriptServer, H3ScriptRequest> answer, (ulong Id, ulong Value)[]? settings = null,
+        QuicParams? parameters = null, Action<H3ScriptServer>? connected = null, bool early = false)
+    {
+        this.answer = answer;
+        this.settings = settings;
+        this.connected = connected;
+        this.early = early;
+        world = new QuicWorld(Protocols.List(H3ClientTests.H3));
+        side = new QuicSide(world, server: true, parameters: parameters, configure: c =>
+        {
+            c->Streams = 64;
+            c->Segments = 64;
+            c->Mtu = 1500;
+        });
+        if (side.TlsAnswer != 0 || side.Answer != 0)
+        {
+            throw new InvalidOperationException($"the server's configuration: TLS {side.TlsAnswer}, QUIC {side.Answer}");
+        }
+
+        socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+        socket.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        Port = ((IPEndPoint)socket.LocalEndPoint!).Port;
+        thread = new Thread(Run) { IsBackground = true, Name = "h3-script-server" };
+        thread.Start();
+    }
+
+    /// <summary>The server's UDP port.</summary>
+    public int Port { get; }
+
+    /// <summary>What the server's thread threw (it ended then), or null.</summary>
+    public Exception? Failure { get; private set; }
+
+    /// <summary>The control stream (null until the handshake completed, or without one).</summary>
+    public ulong? Control { get; private set; }
+
+    /// <summary>The connection, for the script's own calls (on the server's thread only).</summary>
+    public QuicEndpoint Connection => connection ?? throw new InvalidOperationException("no connection yet");
+
+    /// <summary>The process's monotonic clock in microseconds (the connection's).</summary>
+    private static ulong Now => QuicUdpClient.Now;
+
+    /// <summary>A copy of every event the server's connection reported so far (none before a client came).</summary>
+    /// <returns>The events.</returns>
+    public List<QuicSeen> Seen()
+    {
+        lock (gate)
+        {
+            return connection is null ? [] : [.. connection.Events];
+        }
+    }
+
+    /// <summary>Waits until the server's events hold one the condition takes (the client's STOP_SENDING, a close).</summary>
+    /// <param name="condition">The condition.</param>
+    /// <param name="what">What is waited for, for the timeout's message.</param>
+    /// <param name="timeoutMs">How long it may take.</param>
+    /// <returns>The first event it took.</returns>
+    /// <exception cref="TimeoutException">None came in time.</exception>
+    public QuicSeen Await(Func<QuicSeen, bool> condition, string what, int timeoutMs = 5000)
+    {
+        var clock = Stopwatch.StartNew();
+        while (true)
+        {
+            QuicSeen? seen = Seen().FirstOrDefault(condition);
+            if (seen is not null)
+            {
+                return seen;
+            }
+
+            if (clock.ElapsedMilliseconds > timeoutMs || Failure is not null)
+            {
+                throw new TimeoutException($"{what} did not come within {timeoutMs} ms (server failure: {Failure?.Message})");
+            }
+
+            Pause.AtLeast(5);
+        }
+    }
+
+    /// <summary>A HEADERS frame of the fields (names as given: a test's malformed ones too), encoded against the static
+    /// table for the stream.</summary>
+    /// <param name="stream">The stream.</param>
+    /// <param name="fields">The fields, in order.</param>
+    /// <returns>The frame.</returns>
+    public byte[] Head(ulong stream, params (string Name, string Value)[] fields) =>
+        H3Wire.Frame(H3.Headers, encoder.Encode(stream, [.. fields.Select(f => new HpackField(f.Name, f.Value))]));
+
+    /// <summary>Writes octets on a stream (the core reads them until acknowledged: the endpoint keeps its copies).</summary>
+    /// <param name="stream">The stream.</param>
+    /// <param name="octets">The octets.</param>
+    /// <param name="fin">Whether its FIN follows them.</param>
+    /// <exception cref="InvalidOperationException">The connection refused the write.</exception>
+    public void Write(ulong stream, byte[] octets, bool fin = true)
+    {
+        int answered = Connection.Write(stream, octets, fin);
+        if (answered != 0)
+        {
+            throw new InvalidOperationException($"httpasm_quic_stream_write({stream}): {answered}");
+        }
+    }
+
+    /// <summary>Opens a unidirectional stream of the server's and writes octets on it.</summary>
+    /// <param name="octets">The octets (its type first, as the test wants it).</param>
+    /// <param name="fin">Whether its FIN follows them.</param>
+    /// <returns>The stream.</returns>
+    /// <exception cref="InvalidOperationException">No stream could be opened or written.</exception>
+    public ulong OpenUni(byte[] octets, bool fin = false)
+    {
+        long stream = Connection.OpenStream(unidirectional: true);
+        if (stream < 0)
+        {
+            throw new InvalidOperationException($"no unidirectional stream: {stream}");
+        }
+
+        Write((ulong)stream, octets, fin);
+        return (ulong)stream;
+    }
+
+    /// <summary>The thread: the client's first datagram accepted, then the connection run - its bursts sent, datagrams
+    /// taken as they come, timers expired when due, events handled - until <see cref="Dispose"/>.</summary>
+    private void Run()
+    {
+        byte[] buffer = new byte[65536];
+        try
+        {
+            while (!stopping)
+            {
+                if (connection is null)
+                {
+                    if (!socket.Poll(20_000, SelectMode.SelectRead))
+                    {
+                        continue;
+                    }
+
+                    EndPoint from = new IPEndPoint(IPAddress.Any, 0);
+                    int n = socket.ReceiveFrom(buffer, ref from);
+                    client = (IPEndPoint)from;
+                    QuicPath path = QuicUdpClient.MakePath((IPEndPoint)socket.LocalEndPoint!, client);
+                    lock (gate)
+                    {
+                        connection = QuicEndpoint.Accept(side, buffer[..n], Now, path);
+                        if (connection.StartAnswer == -1)
+                        {
+                            throw new InvalidOperationException("httpasm_quic_accept refused the client's first datagram");
+                        }
+
+                        connection.AutoConsume = true;
+                    }
+
+                    continue;
+                }
+
+                lock (gate)
+                {
+                    foreach ((byte[] datagram, QuicPath _) in connection.SendAll(Now))
+                    {
+                        socket.SendTo(datagram, client!);
+                    }
+
+                    Handle();
+                }
+
+                ulong deadline;
+                lock (gate)
+                {
+                    deadline = connection.TimerDeadline();
+                }
+
+                ulong now = Now;
+                int waitUs = deadline <= now ? 0 : (int)Math.Min(deadline - now, 20_000);
+                if (socket.Poll(waitUs, SelectMode.SelectRead))
+                {
+                    while (socket.Available > 0)
+                    {
+                        EndPoint from = new IPEndPoint(IPAddress.Any, 0);
+                        int n = socket.ReceiveFrom(buffer, ref from);
+                        lock (gate)
+                        {
+                            connection.Receive(buffer[..n], Now);
+                        }
+                    }
+                }
+                else if (Now >= deadline)
+                {
+                    lock (gate)
+                    {
+                        connection.Expire(Now);
+                    }
+                }
+            }
+        }
+        catch (Exception e) when (e is InvalidOperationException or SocketException or ObjectDisposedException or TimeoutException)
+        {
+            Failure = e;
+        }
+    }
+
+    /// <summary>The events not handled yet: the handshake's end opens the control stream; a request stream's octets are
+    /// gathered, and its FIN hands the request to the script.</summary>
+    private void Handle()
+    {
+        List<QuicSeen> events = connection!.Events;
+        for (; handled < events.Count; handled++)
+        {
+            QuicSeen e = events[handled];
+            if (e.Kind == QuicApi.EventConnected)
+            {
+                if (settings is not null)
+                {
+                    Control = OpenUni([.. H3Wire.Varint(H3.ControlStream), .. H3Wire.Settings(settings)]);
+                }
+
+                connected?.Invoke(this);
+            }
+            else if (e.Kind == QuicApi.EventStream && e.A % 4 == 0)
+            {
+                if (!requests.TryGetValue(e.A, out List<byte>? octets))
+                {
+                    octets = [];
+                    requests[e.A] = octets;
+                }
+
+                octets.AddRange(e.Data ?? []);
+                if (answered.Contains(e.A))
+                {
+                    continue;
+                }
+
+                H3ScriptRequest request = Parse(e.A, [.. octets]);
+                if ((e.Flags & QuicApi.EfFin) != 0 || (early && request.Fields.Count > 0))
+                {
+                    answered.Add(e.A);
+                    answer(this, request);
+                }
+            }
+        }
+    }
+
+    /// <summary>A request's octets so far as frames: its HEADERS decoded, its DATA joined (other frames skipped), up to the
+    /// first frame not whole yet (an early server's request is read before its FIN). The decoder sees each HEADERS once
+    /// it is whole; with no table, decoding a section again changes nothing.</summary>
+    /// <param name="stream">The stream.</param>
+    /// <param name="octets">What came on it so far.</param>
+    /// <returns>The request (no fields until its HEADERS is whole).</returns>
+    private H3ScriptRequest Parse(ulong stream, byte[] octets)
+    {
+        List<HpackField> fields = [];
+        List<byte> body = [];
+        int at = 0;
+        while (TryReadVarint(octets, ref at, out ulong type) && TryReadVarint(octets, ref at, out ulong length)
+            && (ulong)(octets.Length - at) >= length)
+        {
+            byte[] payload = octets[at..(at + (int)length)];
+            at += (int)length;
+            if (type == H3.Headers && fields.Count == 0)
+            {
+                fields.AddRange(decoder.Decode(stream, payload).Fields);
+            }
+            else if (type == H3.Data)
+            {
+                body.AddRange(payload);
+            }
+        }
+
+        return new H3ScriptRequest(stream, fields, [.. body]);
+    }
+
+    /// <summary>A variable-length integer (RFC 9000 16) at octets[at], at advanced past it - when it is whole there.</summary>
+    /// <param name="octets">The octets.</param>
+    /// <param name="at">Where it begins (unchanged when it is not whole).</param>
+    /// <param name="value">Its value (0 when it is not whole).</param>
+    /// <returns>Whether it was whole.</returns>
+    private static bool TryReadVarint(byte[] octets, ref int at, out ulong value)
+    {
+        value = 0;
+        if (at >= octets.Length)
+        {
+            return false;
+        }
+
+        int length = 1 << (octets[at] >> 6);
+        if (octets.Length - at < length)
+        {
+            return false;
+        }
+
+        value = (ulong)(octets[at] & 0x3F);
+        for (int i = 1; i < length; i++)
+        {
+            value = (value << 8) | octets[at + i];
+        }
+
+        at += length;
+        return true;
+    }
+
+    /// <summary>Stops the thread and frees the connection, the socket and the configurations.</summary>
+    public void Dispose()
+    {
+        stopping = true;
+        thread.Join();
+        connection?.Dispose();
+        socket.Dispose();
+        encoder.Dispose();
+        decoder.Dispose();
+        side.Dispose();
+        world.Dispose();
+    }
+}

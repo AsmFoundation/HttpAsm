@@ -62,9 +62,14 @@ httpasm_random:
 ;   httpasm_random as the TLS engine's random source (httpasm_tls_random_fn: the core makes no
 ;   system call, so a configuration carries its source; this is the library's). context is not
 ;   used. Returns 0, or httpasm_random's -errno (the handshake then ends with internal_error).
+;   (M4 step 9) ha_tls_random is the same entry, hidden: the library's own code takes its address
+;   PC-relatively (client_quic.asm's QUIC configuration), which an exported - preemptible - symbol's
+;   cannot be in a shared object.
 ; -----------------------------------------------------------------------------
 global httpasm_tls_random:function (httpasm_tls_random.end - httpasm_tls_random)
+global ha_tls_random:function hidden (httpasm_tls_random.end - ha_tls_random)
 align 16
+ha_tls_random:
 httpasm_tls_random:
     mov     rdi, rsi
     mov     rsi, rdx

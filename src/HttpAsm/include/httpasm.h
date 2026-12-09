@@ -8076,8 +8076,9 @@ const httpasm_tls13_connection *httpasm_exchange_tls(const httpasm_exchange *exc
 /* ------------------------------------------------------------------------------------------
  * The client (Linux): one blocking HTTP/1.1 connection, requests answered in order, in the
  * clear (httpasm_client_connect) or over TLS (httpasm_client_connect_tls: TLS 1.3, or 1.2 to a server
- * that speaks no more). Not thread-safe:
- * one thread at a time per client.
+ * that speaks no more) - or (M4 step 9) one HTTP/3 connection over QUIC
+ * (httpasm_client_connect_quic), one request at a time, driven by the calling thread. Not
+ * thread-safe: one thread at a time per client.
  * ------------------------------------------------------------------------------------------ */
 
 typedef struct httpasm_client httpasm_client;       /* opaque */
@@ -8120,13 +8121,40 @@ httpasm_client *httpasm_client_connect(uint32_t address, uint16_t port, uint32_t
  * Unsolicited octets are never read as a response (RFC 9112 9.2): octets after a response
  * close the connection once it is returned; octets that came while idle fail the next send
  * with -EPROTO, and an idle connection the server closed with -ECONNRESET, before anything is
- * sent (so that request can safely be retried on a new connection). */
+ * sent (so that request can safely be retried on a new connection).
+ * (M4 step 9) Over HTTP/3 (httpasm_client_connect_quic's client): one request on a new stream -
+ * HEADERS (:method; :scheme, the request's or "https"; :authority, the request's or the connect's
+ * server_name; :path; content-length as HTTP/1.1's framing; expect: 100-continue when asked; the
+ * fields' names lower-cased), DATA with the body, the FIN - its response read whole: interim
+ * answers skipped (101 malformed), the final head held to the response rules
+ * (httpasm_h3_response), DATA within its content-length (none for HEAD, 204, 304), trailers kept
+ * apart (response->trailers). The request is held to HTTP/1.1's writer's field rules, to
+ * HTTP/3's request rules (httpasm_h3_request: an https request needs an authority) and to the
+ * server's SETTINGS_MAX_FIELD_SECTION_SIZE (HTTPASM_ERROR_HEAD_TOO_LARGE): refused,
+ * -(HTTPASM_ERROR_RULE + rule), nothing sent. A malformed response - its head's rule, DATA past or
+ * short of content-length or where none may come (HTTPASM_ERROR_CONTENT_LENGTH), a section past
+ * 64 KiB, 128 fields or QPACK's integers - fails the request alone, -(HTTPASM_ERROR_RULE + rule):
+ * the stream is stopped and reset (H3_MESSAGE_ERROR, RFC 9114 4.1.2; H3_EXCESSIVE_LOAD past the
+ * limits) and the connection goes on; so does a request past max_response (-EMSGSIZE) or past
+ * total_ms or the connect's timeout_ms without a datagram (-ETIMEDOUT), its stream cancelled
+ * (H3_REQUEST_CANCELLED). -EAGAIN: the server did not process it (H3_REQUEST_REJECTED, or past its
+ * GOAWAY) - safe to retry; -ECONNRESET: it reset the stream otherwise, or ended it before a final
+ * answer. The connection's end fails the call and closes the client (-ENOTCONN after): the
+ * server's close (-ECONNRESET - while idle too, found before anything is sent: safe to retry), a
+ * GOAWAY that leaves the next request unprocessed (-ECONNRESET, nothing sent), a breach of HTTP/3's
+ * or QUIC's rules (-EPROTO: the connection closed with its code, frames out of order
+ * H3_FRAME_UNEXPECTED ...), the idle timeout (-ETIMEDOUT). Footgun: between calls nothing runs a
+ * QUIC client - what the server sends waits in the socket and acknowledgments owed wait for the
+ * next call - so one left idle past its idle timeout (30 s, or the server's shorter one) finds its
+ * connection over at the next send. */
 int httpasm_client_send(httpasm_client *client, const httpasm_request *request,
                         const uint8_t *body, size_t length, httpasm_client_response *response);
 
 /* Closes the connection and frees the client. NULL does nothing. HTTPS: close_notify goes
  * first (best effort: a full socket drops it rather than block the close), then the TLS state's
- * secrets and the saved session are wiped. */
+ * secrets and the saved session are wiped. (M4 step 9) QUIC: CONNECTION_CLOSE with H3_NO_ERROR
+ * (once, best effort: nothing waits for the server), then the connection's secrets and the saved
+ * session are wiped. */
 void httpasm_client_close(httpasm_client *client);
 
 /* Bounds each later httpasm_client_send (M3 step 7d; HTTPS too): max_response octets of input -
@@ -8140,8 +8168,43 @@ void httpasm_client_close(httpasm_client *client);
  * ends a send. Footgun: without them the server sets the cost - the input grows as
  * long as octets come, and timeout_ms bounds each wait, not their sum, so a server sending one
  * octet per wait holds a send for as long as it likes. Any client talking to a server it does not
- * trust (a URI from a certificate: httpasm_fetch sets both) wants them. */
+ * trust (a URI from a certificate: httpasm_fetch sets both) wants them. (M4 step 9) Over HTTP/3
+ * max_response counts every frame's payload of the response as it begins (HEADERS' sections,
+ * DATA), and either bound fails the request alone: its stream is cancelled, the connection goes
+ * on. */
 void httpasm_client_limit(httpasm_client *client, size_t max_response, uint32_t total_ms);
+
+/* (M4 step 9) HTTP/3 over QUIC (RFC 9114, RFC 9000): a client on one QUIC connection to address
+ * (IPv4 or IPv6, its port in host order) from a connected UDP socket, the handshake complete before
+ * it returns - QUIC version 1 first with version 2 offered (RFC 9368), ALPN "h3" - and its control
+ * stream written: SETTINGS_MAX_FIELD_SECTION_SIZE 65536 and a reserved setting. Its decoder's
+ * QPACK table is 0 octets and its encoder uses the static table alone, so it opens no QPACK
+ * stream (RFC 9204 4.2). httpasm_client_send, _close, _limit, _tls and _session work on it.
+ * tls: initialized by httpasm_tls13_client_config_init with HTTPASM_TLS_QUIC and ALPN offering
+ * "h3" - kept by pointer, it outlives the client; a server choosing another protocol the
+ * configuration offered is closed with no_application_protocol (0x0178, RFC 9001 8.1) and the
+ * connect fails with -EPROTO. server_name (NUL-terminated, NULL: none): TLS's server_name, the
+ * reference identity of a validating configuration (6f's rules, as httpasm_client_connect_tls's
+ * options.server_name), and every request's :authority unless the request names its own.
+ * session (NULL: none): httpasm_client_session's from an earlier QUIC client of this server,
+ * read during the call - one the engine cannot offer (expired, another name's) is dropped and
+ * the handshake goes on in full; 0-RTT is not used yet. timeout_ms bounds the handshake, then
+ * each later wait for the server: no datagram from it for that long fails a send with -ETIMEDOUT
+ * (0: QUIC's idle timeout alone, 30 s of silence). NULL on failure with *error (error may be
+ * NULL): -EINVAL (no address or configuration, one init did not fill, one QUIC refuses - without
+ * HTTPASM_TLS_QUIC -, a server_name past 253 octets), -EAFNOSUPPORT (a family other than AF_INET
+ * and AF_INET6), -ENOMEM, the socket's -errno, -ETIMEDOUT, -ECONNREFUSED (nothing listens - an
+ * ICMP port unreachable - or no QUIC version in common), -ECONNRESET (the server closed, or reset
+ * statelessly), -EPROTO (it broke QUIC's or HTTP/3's rules, or chose another protocol), or the TLS
+ * failure, -(HTTPASM_ERROR_TLS_ALERT + alert [+ HTTPASM_ERROR_TLS_PEER]). Footgun: WITHOUT a trust
+ * store in tls, the engine proves the server holds its certificate's key, not who it is - check
+ * httpasm_tls13_peer_certificates on httpasm_client_tls before sending what the wrong server must
+ * not see (as httpasm_client_connect_tls's footgun says). */
+httpasm_client *httpasm_client_connect_quic(const httpasm_quic_address *address,
+                                            uint32_t timeout_ms,
+                                            const httpasm_tls13_client_config *tls,
+                                            const char *server_name, const uint8_t *session,
+                                            size_t session_length, int *error);
 
 /* HTTPS (M2 step 5): httpasm_client_connect, then a TLS 1.3 handshake - or (M3 step 9d) a TLS
  * 1.2 one with a server that speaks no more (the hello offers 1.2 beside 1.3 unless config is
@@ -8195,7 +8258,9 @@ httpasm_client *httpasm_client_connect_tls(uint32_t address, uint16_t port, uint
  * validated them (httpasm_tls13_peer_verified: with a trust store in the configuration, 6f), the
  * protocol (httpasm_tls13_alpn), the suite and group (httpasm_tls13_negotiated), whether it resumed
  * (httpasm_tls13_resumed). Valid until httpasm_client_close. Footgun: read only - sending,
- * receiving, updating keys or wiping through it breaks the client's records. */
+ * receiving, updating keys or wiping through it breaks the client's records. (M4 step 9) A QUIC
+ * client's is its QUIC connection's TLS state (the connection's first member), read the same way;
+ * resumed, httpasm_tls13_resumed answers 2 (the session carries the server's leaf). */
 const httpasm_tls13_connection *httpasm_client_tls(const httpasm_client *client);
 
 /* The newest session the server's tickets (NewSessionTicket) gave this connection, saved as it
@@ -8213,7 +8278,10 @@ const httpasm_tls13_connection *httpasm_client_tls(const httpasm_client *client)
  * RFC 9846 6: its ticket PSKs "SHOULD be discarded"); the server's close_notify, or a close
  * without one, keeps it. Footgun: a session holds the resumption secret - keep it as a secret
  * (memory others cannot read; wiped when done); one copied out before a later failure is yours
- * to drop. */
+ * to drop. (M4 step 9) A QUIC client's is httpasm_quic_session_save's - TLS's session with the
+ * server's transport parameters and version, for the next httpasm_client_connect_quic of this
+ * server - saved as each ticket comes (a session past 64 KiB is not kept); a connection a TLS
+ * alert ended forgets it as over TCP. */
 int64_t httpasm_client_session(const httpasm_client *client, uint8_t *session, size_t capacity);
 
 /* ------------------------------------------------------------------------------------------

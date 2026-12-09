@@ -35,6 +35,12 @@
 ; (-EPROTO), and close_notify or a FIN is the server closing (-ECONNRESET). A FIN without
 ; close_notify ends a body delimited by the close as a truncation (-ECONNRESET: RFC 9112 9.8),
 ; never as its end. Closing sends close_notify first (RFC 9846 6.1), best effort.
+;
+; HTTP/3 over QUIC (M4 step 9, client_quic.asm's httpasm_client_connect_quic): a third kind of client, its .quic set.
+; httpasm_client_send hands such a client to ha_qc_send before anything of HTTP/1.1's runs, free_client closes and wipes
+; its connection through ha_qc_free while the socket is still open (its CONNECTION_CLOSE goes on it), and
+; httpasm_client_tls answers its QUIC connection's TLS state; httpasm_client_limit and httpasm_client_session read the
+; same fields for every kind.
 ; =============================================================================
 default rel
 %include "httpasm.inc"
@@ -42,6 +48,8 @@ default rel
 
 extern ha_method_lookup
 extern httpasm_tls13_alpn                ; (the rest of the engine's: httpasm.inc)
+extern ha_qc_send                        ; client_quic.asm: httpasm_client_send for a QUIC client (the same arguments)
+extern ha_qc_free                        ; client_quic.asm: (rdi = client) its QUIC block closed, wiped and freed
 
 SYS_connect         equ 42
 ; SYS_sendmsg (46): driver.inc's since M4 step 6b, which the UDP datapath shares
@@ -79,29 +87,7 @@ HA_CLIENT_FIELDS    equ HTTPASM_CLIENT_FIELDS ; response field records: the head
     times (HA_CLIENT_FIELDS > HA_H1_DEFAULT_MAX_FIELDS) - 1 resb 1
 __SECT__
 
-struc client
-    .rbuf:              resq 1
-    .rcap:              resq 1
-    .rlen:              resq 1
-    .consumed:          resq 1  ; the last response's octets: they leave the input next call
-    .wbuf:              resq 1
-    .wcap:              resq 1
-    .fields:            resq 1  ; httpasm_field[HA_CLIENT_FIELDS]
-    .fd:                resd 1
-    .open:              resd 1  ; 1 while the connection may carry another request
-    .chunked:           resb httpasm_h1_chunked_size
-    .tls:               resq 1  ; HTTPS: the TLS block (driver.inc's struc tlsc: the engine, then
-                                ; its memory, then tin; tout unused - records leave as sealed),
-                                ; or 0 on a cleartext client
-    .session:           resq 1  ; the newest session the server's tickets gave (malloc'd, exactly
-                                ; .session_length octets; a secret: wiped before it is freed)
-    .session_length:    resq 1
-    .max_input:         resq 1  ; httpasm_client_limit's bound on the input's octets (0: none)
-    .deadline:          resq 1  ; the current send's end, CLOCK_MONOTONIC milliseconds (0: none)
-    .total:             resd 1  ; httpasm_client_limit's milliseconds for each send (0: none)
-    .timeout:           resd 1  ; the connect's timeout_ms: each wait's bound (0: none), which a
-                                ; deadline's poll keeps as SO_RCVTIMEO and SO_SNDTIMEO do
-endstruc
+; (struc client: internal/driver.inc's since M4 step 9, which client_quic.asm shares)
 
 section .text
 
@@ -327,12 +313,22 @@ httpasm_client_connect:
 ; free_client: closes the socket if it is open and frees the client's memory. HTTPS: an open
 ;   connection says close_notify first (client_hangup), then the engine's secrets are wiped
 ;   (httpasm_tls13_wipe) and its block freed, and the saved session - a secret too - is zeroed
-;   before it is freed.
+;   before it is freed. (M4 step 9) QUIC: the block goes first (ha_qc_free: the connection closed
+;   with H3_NO_ERROR on the socket, still open then, its secrets and the session wiped).
+;   ha_client_free is the same entry for client_quic.asm, whose connect frees a client it could not
+;   finish (hidden: the library's own).
 ;   In: rdi = client. Clobbers every caller-saved register.
+global ha_client_free:function hidden
 align 16
+ha_client_free:
 free_client:
     push    rbx
     mov     rbx, rdi
+    cmp     qword [rbx + client.quic], 0
+    je      .tls
+    mov     rdi, rbx
+    call    ha_qc_free                      ; (one push: rsp aligned for the call)
+.tls:
     cmp     qword [rbx + client.tls], 0
     je      .socket
     call    client_hangup                   ; close_notify (best effort) and the close
@@ -633,6 +629,10 @@ S_FRAME     equ 296     ; six pushes + 296 + the return address: aligned
 global httpasm_client_send:function (httpasm_client_send.end - httpasm_client_send)
 align 16
 httpasm_client_send:
+    ; (M4 step 9) A QUIC client's request is HTTP/3's: client_quic.asm takes the call as it came (a tail call, every
+    ; argument in its register), before anything of HTTP/1.1's runs.
+    cmp     qword [rdi + client.quic], 0
+    jne     ha_qc_send
     push    rbx
     push    rbp
     push    r12
@@ -1406,6 +1406,9 @@ httpasm_client_connect_tls:
 ;   engine's: httpasm_tls13_peer_verified, M3 6f), the protocol, the suite, whether it resumed.
 ;   Read only (sending or receiving through it breaks the client's records); valid until
 ;   httpasm_client_close, the handshake's results also after the connection closed.
+;   (M4 step 9) A QUIC client's is its connection's TLS state: the QUIC block's first member is the
+;   connection, whose first member is its TLS connection (client_quic.asm checks the first when it
+;   is assembled; the core's conn.inc places the second), so the block's address is the answer.
 ; -----------------------------------------------------------------------------
 global httpasm_client_tls:function (httpasm_client_tls.end - httpasm_client_tls)
 align 16
@@ -1414,6 +1417,9 @@ httpasm_client_tls:
     test    rdi, rdi
     jz      .out
     mov     rax, [rdi + client.tls]
+    test    rax, rax
+    jnz     .out
+    mov     rax, [rdi + client.quic]        ; (0 for a cleartext client: NULL as before)
 .out:
     ret
 .end:

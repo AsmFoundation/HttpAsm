@@ -533,6 +533,37 @@ TC_PEER_CLOSED      equ 0x10    ; the peer's close_notify came: it sends nothing
 TC_EARLY            equ 0x20    ; the plaintext .pt holds is 0-RTT data
 
 ; -----------------------------------------------------------------------------
+; The C ABI's client (client.asm; httpasm_client): one connection, blocking, one thread at a time - HTTP/1.1
+; over TCP, in the clear or over TLS (.tls), or (M4 step 9) HTTP/3 over QUIC (.quic: client_quic.asm). Kept
+; here since step 9 so both files read the same record.
+; -----------------------------------------------------------------------------
+struc client
+    .rbuf:              resq 1
+    .rcap:              resq 1
+    .rlen:              resq 1
+    .consumed:          resq 1  ; the last response's octets: they leave the input next call
+    .wbuf:              resq 1
+    .wcap:              resq 1
+    .fields:            resq 1  ; httpasm_field[HA_CLIENT_FIELDS]
+    .fd:                resd 1
+    .open:              resd 1  ; 1 while the connection may carry another request
+    .chunked:           resb httpasm_h1_chunked_size
+    .tls:               resq 1  ; HTTPS: the TLS block (driver.inc's struc tlsc: the engine, then
+                                ; its memory, then tin; tout unused - records leave as sealed),
+                                ; or 0 on a cleartext client
+    .session:           resq 1  ; the newest session the server's tickets gave (malloc'd, exactly
+                                ; .session_length octets; a secret: wiped before it is freed)
+    .session_length:    resq 1
+    .max_input:         resq 1  ; httpasm_client_limit's bound on the input's octets (0: none)
+    .deadline:          resq 1  ; the current send's end, CLOCK_MONOTONIC milliseconds (0: none)
+    .total:             resd 1  ; httpasm_client_limit's milliseconds for each send (0: none)
+    .timeout:           resd 1  ; the connect's timeout_ms: each wait's bound (0: none), which a
+                                ; deadline's poll keeps as SO_RCVTIMEO and SO_SNDTIMEO do
+    .quic:              resq 1  ; (M4 step 9) the QUIC block (struc qclient, client_quic.asm): the client speaks
+                                ; HTTP/3 over it, .fd its UDP socket; 0: a TCP client
+endstruc
+
+; -----------------------------------------------------------------------------
 ; A response posted from another thread to a deferred exchange's worker. HTTP/1.1's is
 ; serialized by the answering thread (the writer is pure). HTTP/2's cannot be: its HPACK
 ; encoder belongs to the connection, so the completion carries copies of the fields and the
@@ -1169,6 +1200,8 @@ extern ha_tls_early         ; (rdi = conn, rsi = offset) -> eax 1 when that inpu
 
 ; ha_check_fields' modes (the core's h1/write.asm WR_*)
 HA_CHECK_RESPONSE       equ 0
+HA_CHECK_REQUEST        equ 1       ; (M4 step 9) a client's request fields: HTTP/3's client holds them to HTTP/1.1's
+                                    ; writer's rules (the client's own fields - Host, Expect, the framing - refused)
 HA_CHECK_H2_RESPONSE    equ 3
 
 ; ---- the C library ----

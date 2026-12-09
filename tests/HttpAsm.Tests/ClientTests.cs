@@ -58,6 +58,10 @@ internal sealed unsafe class AsmClient : IDisposable
     /// httpasm_client_session). 0 once disposed.</summary>
     public nint Handle => client;
 
+    /// <summary>Every request's authority (HTTP/1.1's Host, HTTP/3's :authority): 127.0.0.1 by default; null sends none
+    /// (NULL, length 0) - (M4 step 9) a QUIC client then names the connect's server_name.</summary>
+    public string? Authority { get; set; } = "127.0.0.1";
+
     /// <summary>
     /// HTTPS (M2 step 5): httpasm_client_connect_tls to 127.0.0.1 - the connect and the whole
     /// handshake - reported rather than thrown, so the tests of its refusals use it too.
@@ -100,6 +104,41 @@ internal sealed unsafe class AsmClient : IDisposable
         }
     }
 
+    /// <summary>
+    /// (M4 step 9) HTTP/3 over QUIC: httpasm_client_connect_quic to the loopback address of a family - the handshake and
+    /// the control stream - reported rather than thrown, so the tests of its refusals use it too.
+    /// </summary>
+    /// <param name="port">The server's UDP port.</param>
+    /// <param name="config">The client configuration: HTTPASM_TLS_QUIC, offering "h3" (it must outlive the client); null
+    /// passes NULL.</param>
+    /// <param name="serverName">The server name (null: none; NUL-terminated here).</param>
+    /// <param name="session">A session to offer (null: none).</param>
+    /// <param name="timeoutMs">The handshake's bound and each later wait's.</param>
+    /// <param name="ipv6">Over ::1 (else 127.0.0.1).</param>
+    /// <param name="family">The address's family as given (null: the one <paramref name="ipv6"/> names) - a refusal
+    /// test's.</param>
+    /// <param name="noAddress">Pass a NULL address (the other address parameters then unused).</param>
+    /// <returns>The client (null on failure) and the error the call reported (0 on success).</returns>
+    public static (AsmClient? Client, int Error) ConnectQuic(int port, HttpsClientConfig? config, string? serverName = "localhost",
+        byte[]? session = null, uint timeoutMs = 10000, bool ipv6 = false, ushort? family = null, bool noAddress = false)
+    {
+        var address = new QuicAddress { Family = family ?? (ushort)(ipv6 ? 10 : 2), Port = (ushort)port };
+        byte[] loopback = (ipv6 ? IPAddress.IPv6Loopback : IPAddress.Loopback).GetAddressBytes();
+        loopback.CopyTo(new Span<byte>(address.Address, 16));
+        byte[] name = serverName is null ? [] : [.. Encoding.ASCII.GetBytes(serverName), 0];
+        byte[] saved = session ?? [];
+        fixed (byte* n = name)
+        fixed (byte* s = saved)
+        {
+            // the name and the session live through the call only: the client copies the name, and its handshake - the
+            // one reader of the session - ends before it returns
+            int error = 0;
+            nint handle = Native.ClientConnectQuic(noAddress ? null : &address, timeoutMs, config is null ? null : config.Pointer,
+                serverName is null ? null : n, session is null ? null : s, (nuint)saved.Length, &error);
+            return (handle == 0 ? null : new AsmClient(handle), error);
+        }
+    }
+
     /// <summary>Sends a request and reads its response.</summary>
     /// <param name="method">The method.</param>
     /// <param name="target">The request-target.</param>
@@ -120,7 +159,8 @@ internal sealed unsafe class AsmClient : IDisposable
     public ClientResult Send(string method, string target, byte[] body, uint flags = 0, params (string, string)[] fields)
     {
         using var native = new NativeFields(fields);
-        byte[] m = Encoding.Latin1.GetBytes(method), t = Encoding.Latin1.GetBytes(target), a = "127.0.0.1"u8.ToArray();
+        byte[] m = Encoding.Latin1.GetBytes(method), t = Encoding.Latin1.GetBytes(target);
+        byte[] a = Authority is null ? [] : Encoding.Latin1.GetBytes(Authority);
         fixed (byte* mp = m)
         fixed (byte* tp = t)
         fixed (byte* ap = a)
@@ -129,7 +169,8 @@ internal sealed unsafe class AsmClient : IDisposable
             var request = new HttpRequest
             {
                 Method = mp, MethodLength = (uint)m.Length, Target = tp, TargetLength = (uint)t.Length,
-                Authority = ap, AuthorityLength = (uint)a.Length, Fields = native.Pointer, FieldCount = native.Count, Flags = flags,
+                Authority = Authority is null ? null : ap, AuthorityLength = (uint)a.Length, Fields = native.Pointer,
+                FieldCount = native.Count, Flags = flags,
             };
             ClientResponse response;
             int result = Native.ClientSend(client, &request, bp, (nuint)body.Length, &response);

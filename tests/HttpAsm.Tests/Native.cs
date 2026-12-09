@@ -3244,6 +3244,22 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_client_session")]
     internal static partial long ClientSession(nint client, byte* session, nuint capacity);
 
+    /// <summary>(M4 step 9) httpasm_client *httpasm_client_connect_quic(address, timeout_ms, tls, server_name, session,
+    /// session_length, int *error): HTTP/3 over QUIC - the handshake complete and the control stream written before it
+    /// returns (client_quic.asm).</summary>
+    /// <param name="address">The server's address (family, host-order port, scope, octets), or null.</param>
+    /// <param name="timeoutMs">The handshake's bound and each later wait's for the server (0: QUIC's idle timeout).</param>
+    /// <param name="tls">A client configuration with HTTPASM_TLS_QUIC offering "h3" (kept by pointer: it outlives the
+    /// client), or null.</param>
+    /// <param name="serverName">The server's DNS name, NUL-terminated, or null.</param>
+    /// <param name="session">A session an earlier QUIC client saved (httpasm_client_session), or null.</param>
+    /// <param name="sessionLength">Its octets.</param>
+    /// <param name="error">Receives -errno or -(HTTPASM_ERROR_TLS_ALERT + alert [+ _PEER]) on failure (null allowed).</param>
+    /// <returns>The client, or 0.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_client_connect_quic")]
+    internal static partial nint ClientConnectQuic(QuicAddress* address, uint timeoutMs, TlsClientConfig* tls, byte* serverName,
+        byte* session, nuint sessionLength, int* error);
+
     /// <summary>httpasm_server *httpasm_server_create(options, int *error).</summary>
     /// <param name="options">The options.</param>
     /// <param name="error">Receives -errno on failure.</param>

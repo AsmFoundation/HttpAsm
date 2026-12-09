@@ -8337,7 +8337,53 @@ and the approved architecture review of that day, section 1):
           three; HTTP/3's 13-octet answers (each acknowledgment's two new flag tests) 1.465, 1.465 and 1.47 over ten
           rounds; HTTP/1.1 keep-alive, the layout control, 3.87, 3.82 and 3.83 - nothing to see.
    9. **The client:** QUIC and HTTP/3 in the C ABI client - concurrent requests, resumption,
-      0-RTT.
+      0-RTT. The approved API: `httpasm_client_connect_quic` and `httpasm_client_send_many`, with
+      `httpasm_client_send` working over it too ("M4's client is what the interop runner and h3spec need; the full
+      client - pools, redirects, retries - stays M5's"). In parts: 9a the connection and one request at a time, 9b
+      `httpasm_client_send_many`, 9c resumption's 0-RTT, 9d the proof (the coverage gate, mutation testing, a client
+      fuzzer, interop against other servers).
+      - **9a, the connection and one request at a time** (2026-12-09). `src/HttpAsm/client_quic.asm`, beside the TCP
+        client in `client.asm`, which hands a client whose `.quic` is set to it (`client` moved to
+        `internal/driver.inc` for both files).
+        - *The API as built:* `httpasm_client_connect_quic(address, timeout_ms, tls, server_name, session,
+          session_length, int *error)`. The approved sketch named `httpasm_address`: the library's type is
+          `httpasm_quic_address` (family, port in host order, scope, octets), so no new type. It had no error
+          out-parameter: the trailing `int *error` is the family's convention (`httpasm_client_connect`,
+          `_connect_tls`), the only way a NULL return can say why.
+        - *Response rules first* (part 1, 23e36bab): `httpasm_h2_response` and `httpasm_h3_response`, the rules a
+          client holds a response to, one text for both versions (`semantics/response.inc`, beside the request rules).
+        - *The connection:* a connected UDP socket (the kernel filters other senders, and an ICMP port unreachable
+          comes back as ECONNREFUSED, which fails a connect at once); QUIC v1 first with v2 offered (RFC 9368);
+          the transport parameters a client needs (16 MiB connection window, 4 MiB a response, eight unidirectional
+          streams of the server's, none bidirectional); the handshake complete before the call returns; ALPN "h3"
+          required (another protocol the configuration offered closes with no_application_protocol, 0x0178: RFC
+          9001 8.1); then our control stream with SETTINGS (the 64 KiB field section limit HTTP/1.1's client reads,
+          and a reserved setting). No QPACK stream opens: our decoder's table is 0 octets and our encoder uses the
+          static table alone (RFC 9204 4.2's MAYs), so neither stream would ever carry an instruction.
+        - *The server's streams:* read by the core's reader from their first octet: SETTINGS kept (the request side
+          keeps the field section limit, RFC 9114 4.2.2), GOAWAY's IDs never rising, a push stream, PUSH_PROMISE or
+          CANCEL_PUSH an H3_ID_ERROR (no MAX_PUSH_ID is ever sent), the QPACK streams fed through a tail to our
+          decoder (any insertion refused) and encoder (any acknowledgment refused), reserved stream types stopped.
+        - *A request:* HEADERS from the request (`:scheme` https by default, `:authority` the request's or the
+          connect's server name, names lower-cased) held to HTTP/1.1's writer's field rules, to HTTP/3's own request
+          rules (`httpasm_h3_request`, the server's: nothing a server would refuse is sent) and to the server's
+          field section limit; one block (head, DATA with the body copied, FIN) kept until its FIN is acknowledged.
+          The response: interim answers dropped, the final head held to `httpasm_h3_response`, DATA within its
+          content-length, trailers apart. A malformed response is the request's error alone (H3_MESSAGE_ERROR on
+          the stream, -(HTTPASM_ERROR_RULE + rule) to the caller) and the connection goes on; frames out of order and
+          broken critical streams close it with their codes (-EPROTO). H3_REQUEST_REJECTED and a GOAWAY past the
+          request answer -EAGAIN: safe to retry.
+        - *Time:* the connection's clock is CLOCK_MONOTONIC in microseconds; `timeout_ms` bounds the handshake and
+          then each wait without a datagram from the server (as SO_RCVTIMEO bounds the TCP client's reads);
+          `httpasm_client_limit` bounds a send whole and its answer's octets. A request either bound ends is
+          cancelled and the connection goes on. Between calls nothing runs the connection (the C ABI client is
+          blocking, with no thread of its own): a connection left idle past its idle timeout is found over at the
+          next send, -ECONNRESET with nothing sent - documented as httpasm.h's footgun.
+        - *Tests:* `H3ClientTests` (8, against our own server on both backends: sizes to 3 MiB both ways, HEAD,
+          204/304, 100-continue, close, IPv6, authority, Retry, stop and GOAWAY, resumption, limits, every connect
+          refusal) and `H3ClientRulesTests` (25, against `H3ScriptServer`, a scripted server on the library's QUIC
+          connection over UDP: malformed heads and bodies, broken answers and streams of the server's, resets, an
+          early answer, stream credit, the connection's end, field sections past the limits).
    10. **The flagship:** the batched paths measured and tuned against our HTTP/2 over TLS.
    11. **AF_XDP:** the opt-in path, measured on the worker's NIC.
    12. **Proof:** the registry gate (`specs/deferred-m4.tsv`); the QUIC interop runner's 18

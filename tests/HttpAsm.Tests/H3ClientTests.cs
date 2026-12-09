@@ -1,0 +1,406 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+
+namespace HttpAsm.Tests;
+
+/// <summary>
+/// (M4 step 9) The C client over QUIC - HTTP/3 (client_quic.asm: httpasm_client_connect_quic, and httpasm_client_send,
+/// _close, _limit, _tls and _session on such a client) - against our own HTTP/3 server on both backends
+/// (tests/run-linux.sh: epoll, then io_uring): requests of every shape and their answers, the server's settings, Retry
+/// and stop, resumption, the client's bounds, and every refusal of the connect and of a request.
+/// </summary>
+public sealed class H3ClientTests
+{
+    /// <summary>The protocol an HTTP/3 client offers.</summary>
+    internal static readonly string[] H3 = ["h3"];
+
+    /// <summary>HTTPASM_ERROR_TLS_ALERT.</summary>
+    private const int TlsAlert = 0x1000;
+
+    /// <summary>HTTPASM_ERROR_TLS_PEER.</summary>
+    private const int TlsPeer = 0x0100;
+
+    /// <summary>HTTPASM_ERROR_RULE.</summary>
+    internal const int Rule = 0x3000;
+
+    /// <summary>HTTPASM_REQUEST_EXPECT_CONTINUE.</summary>
+    private const uint ExpectContinue = 0x0008;
+
+    /// <summary>HTTPASM_REQUEST_CLOSE.</summary>
+    private const uint Close = 0x0080;
+
+    /// <summary>The handler the tests share: GET and HEAD answer n octets of a pattern (?n=...; HEAD the same head and no
+    /// body: the server's rule), anything else answers its body back; every answer says the version, scheme and
+    /// authority the request came with.</summary>
+    /// <param name="x">The exchange.</param>
+    internal static void Echo(Exchange x)
+    {
+        (string, string)[] said =
+        [
+            ("x-version", x.Version.ToString(CultureInfo.InvariantCulture)), ("x-scheme", x.Scheme ?? ""), ("x-authority", x.Authority ?? ""),
+        ];
+        if (x.Method is "GET" or "HEAD")
+        {
+            int n = x.Target.StartsWith("/?n=", StringComparison.Ordinal) ? int.Parse(x.Target[4..], CultureInfo.InvariantCulture) : 5;
+            x.Respond(200, HttpsServerTests.Pattern(n), said);
+            return;
+        }
+
+        x.Respond(200, x.Body, said);
+    }
+
+    /// <summary>A QUIC server configuration offering the protocols, with ticket keys (a session to resume) on real time.</summary>
+    /// <param name="tickets">The resumption world (its ticket keys and clock).</param>
+    /// <param name="protocols">The server's protocols in its order (null: "h3").</param>
+    /// <returns>The configuration (it must outlive the server).</returns>
+    internal static QuicServerConfig ServerConfig(TlsTickets tickets, IReadOnlyList<string>? protocols = null)
+    {
+        tickets.UseRealTime();
+        return new QuicServerConfig(protocols: protocols ?? H3, tlsSettings: tickets.ServerSettings());
+    }
+
+    /// <summary>A client configuration of HTTP/3: HTTPASM_TLS_QUIC, "h3" offered (or the protocols given).</summary>
+    /// <param name="protocols">The protocols (null: "h3").</param>
+    /// <returns>The configuration.</returns>
+    internal static HttpsClientConfig ClientConfig(IReadOnlyList<string>? protocols = null) =>
+        new(protocols ?? H3, flags: TlsEngine.Quic);
+
+    /// <summary>A connect that must succeed.</summary>
+    /// <param name="port">The server's port.</param>
+    /// <param name="config">The client configuration.</param>
+    /// <param name="session">A session to offer, or null.</param>
+    /// <param name="ipv6">Over ::1.</param>
+    /// <returns>The client.</returns>
+    internal static AsmClient Connect(int port, HttpsClientConfig config, byte[]? session = null, bool ipv6 = false)
+    {
+        (AsmClient? client, int error) = AsmClient.ConnectQuic(port, config, session: session, ipv6: ipv6);
+        Assert.True(client is not null, $"httpasm_client_connect_quic: {error}");
+        Assert.Equal(0, error);
+        return client;
+    }
+
+    /// <summary>
+    /// The client against our HTTP/3 server: answers of 0 octets to 3 MiB, around a packet's size and across many, and
+    /// bodies of up to 1 MiB echoed back (flow control both ways), all on one connection; HEAD's answer keeps its
+    /// content-length and brings no body; the request reaches the handler as HTTP/3's (version 30, :scheme https, the
+    /// request's authority), its field names lower-cased; ALPN chose "h3", and httpasm_client_tls answers the QUIC
+    /// connection's TLS state.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9114-4.2-2#1")]
+    [Requirement("RFC9114-4.1-13#1")]
+    public unsafe void SpeaksHttp3ToOurServer()
+    {
+        Platform.RequireLinuxX64();
+        using var tickets = new TlsTickets();
+        using QuicServerConfig quic = ServerConfig(tickets);
+        string? seenName = null;
+        using var server = new TestServer(x =>
+        {
+            seenName = x.Fields.FirstOrDefault(f => f.Name.StartsWith("x-", StringComparison.Ordinal))?.Name;
+            Echo(x);
+        }, workers: 1, maxBody: 4 << 20, edit: quic.Options());
+        using HttpsClientConfig config = ClientConfig();
+        using AsmClient client = Connect(server.Port, config);
+        byte* name;
+        nuint length = Native.Tls13Alpn(Native.ClientTls(client.Handle), &name);
+        Assert.Equal("h3", Encoding.ASCII.GetString(name, (int)length));
+        foreach (int n in new[] { 0, 1, 100, 1_200, 16_383, 16_384, 100_000, 3 << 20 })
+        {
+            ClientResult r = client.Send("GET", $"/?n={n}");
+            Assert.True(r.Result == 0, $"GET {n}: {r.Result}");
+            Assert.Equal(200, r.Status);
+            Assert.Equal(("30", "https", "127.0.0.1"), (r.Field("x-version"), r.Field("x-scheme"), r.Field("x-authority")));
+            Assert.Equal(HttpsServerTests.Pattern(n), r.Body);
+            Assert.Equal(n.ToString(CultureInfo.InvariantCulture), r.Field("content-length"));
+        }
+
+        foreach (int n in new[] { 1, 1_200, 16_385, 70_000, 1 << 20 })
+        {
+            byte[] body = HttpsServerTests.Pattern(n);
+            ClientResult r = client.Send("POST", "/", body, 0, ("X-Mixed-Case", "kept"));
+            Assert.True(r.Result == 0, $"POST {n}: {r.Result}");
+            Assert.Equal(body, r.Body);
+        }
+
+        Assert.Equal("x-mixed-case", seenName);
+        ClientResult head = client.Send("HEAD", "/?n=777");
+        Assert.Equal(0, head.Result);
+        Assert.Equal("777", head.Field("content-length"));
+        Assert.Empty(head.Body);
+        Assert.NotEqual(0u, head.Flags & 0x0008);                          // HTTPASM_RESPONSE_HEAD_NO_BODY
+    }
+
+    /// <summary>A request without an authority of its own goes with the connect's server_name as its :authority (RFC 9114
+    /// 4.3.1: an https request names its authority, by :authority rather than Host); one with an authority sends that;
+    /// without a server name either, the request is refused before anything is sent (H2_MISSING: the server's own rule),
+    /// the connection unchanged. Over IPv6 as over IPv4.</summary>
+    [Fact]
+    [Requirement("RFC9114-4.3.1-2.12.1#2")]
+    [Requirement("RFC9114-4.3.1-4#1")]
+    public void NamesItsAuthority()
+    {
+        Platform.RequireLinuxX64();
+        using var tickets = new TlsTickets();
+        using QuicServerConfig quic = ServerConfig(tickets);
+        TestServer.OptionsEdit quicEdit = quic.Options();
+        using var server = new TestServer(Echo, workers: 1, edit: (ref ServerOptions o) =>
+        {
+            quicEdit(ref o);
+            o.Flags |= ServerIo.Ipv4 | ServerIo.Ipv6;
+            unsafe
+            {
+                o.Address6[15] = 1;                                         // ::1
+            }
+        });
+        using HttpsClientConfig config = ClientConfig();
+        using (AsmClient six = Connect(server.Port, config, ipv6: true))
+        {
+            six.Authority = null;
+            ClientResult r = six.Send("GET", "/");
+            Assert.Equal(0, r.Result);
+            Assert.Equal("localhost", r.Field("x-authority"));
+            six.Authority = "example.test:8443";
+            Assert.Equal("example.test:8443", six.Send("GET", "/").Field("x-authority"));
+        }
+
+        (AsmClient? nameless, int error) = AsmClient.ConnectQuic(server.Port, config, serverName: null);
+        using (nameless)
+        {
+            Assert.Equal(0, error);
+            nameless!.Authority = null;
+            Assert.Equal(-(Rule + 35), nameless.Send("GET", "/").Result); // HTTPASM_ERROR_H2_MISSING: nothing sent
+            nameless.Authority = "127.0.0.1";
+            Assert.Equal(0, nameless.Send("GET", "/").Result);            // the connection goes on
+        }
+    }
+
+    /// <summary>
+    /// What the client refuses before its handshake - no address or configuration, a configuration init never filled or
+    /// one without HTTPASM_TLS_QUIC (the QUIC layer's refusal), a family other than IPv4's and IPv6's, a server name past
+    /// a DNS name's 253 octets - and what ends it: nothing listening (the ICMP error, -ECONNREFUSED), no protocol in
+    /// common (the server's no_application_protocol), a protocol other than h3 chosen (the client closes with
+    /// no_application_protocol's 0x0178 itself: -EPROTO), a server that never answers (-ETIMEDOUT within the timeout).
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9001-8.1-2#2")]
+    [Requirement("RFC9001-8.1-3#4")]
+    public unsafe void RefusesWhatItMust()
+    {
+        Platform.RequireLinuxX64();
+        using var tickets = new TlsTickets();
+        using QuicServerConfig quic = ServerConfig(tickets);
+        using var server = new TestServer(Echo, workers: 1, edit: quic.Options());
+        using HttpsClientConfig config = ClientConfig();
+        Assert.Equal(-22, AsmClient.ConnectQuic(server.Port, null).Error);
+        Assert.Equal(-22, AsmClient.ConnectQuic(server.Port, config, noAddress: true).Error);
+        int error = 0;
+        var address = new QuicAddress { Family = 2, Port = (ushort)server.Port };
+        TlsClientConfig empty = default;
+        Assert.Equal(0, Native.ClientConnectQuic(&address, 1000, &empty, null, null, 0, &error));
+        Assert.Equal(-22, error);
+        Assert.Equal(0, Native.ClientConnectQuic(&address, 1000, &empty, null, null, 0, null));   // error may be NULL
+        using (HttpsClientConfig tcpOnly = new(H3))
+        {
+            Assert.Equal(-22, AsmClient.ConnectQuic(server.Port, tcpOnly).Error);                  // no HTTPASM_TLS_QUIC
+        }
+
+        Assert.Equal(-97, AsmClient.ConnectQuic(server.Port, config, family: 1).Error);            // -EAFNOSUPPORT
+        Assert.Equal(-22, AsmClient.ConnectQuic(server.Port, config, serverName: new string('a', 254)).Error);
+        Assert.Equal(0, AsmClient.ConnectQuic(server.Port, config, serverName: new string('a', 63)).Error);
+        // Port 1 on loopback: nothing listens (a test cannot bind below 1024), so the kernel answers the first Initial
+        // with an ICMP port unreachable, which the connected socket reports.
+        var clock = Stopwatch.StartNew();
+        Assert.Equal(-111, AsmClient.ConnectQuic(1, config, timeoutMs: 5000).Error);              // -ECONNREFUSED
+        Assert.True(clock.ElapsedMilliseconds < 2000, $"the refusal took {clock.ElapsedMilliseconds} ms");
+
+        using (QuicServerConfig hqOnly = ServerConfig(tickets, QuicServerConfig.HqInterop))
+        using (var hq = new TestServer(Echo, workers: 1, edit: hqOnly.Options()))
+        {
+            Assert.Equal(-(TlsAlert + TlsPeer + 120), AsmClient.ConnectQuic(hq.Port, config).Error);  // no_application_protocol
+            using HttpsClientConfig offersBoth = ClientConfig(["hq-interop", "h3"]);
+            Assert.Equal(-71, AsmClient.ConnectQuic(hq.Port, offersBoth).Error);                      // -EPROTO
+        }
+
+        // A socket held bound and never read: the client's Initials go unanswered.
+        using var silent = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+        silent.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        clock.Restart();
+        Assert.Equal(-110, AsmClient.ConnectQuic(((IPEndPoint)silent.LocalEndPoint!).Port, config, timeoutMs: 300).Error);
+        Assert.InRange(clock.ElapsedMilliseconds, 250, 3000);
+    }
+
+    /// <summary>
+    /// A request the client refuses before anything is sent, the connection unchanged: a field it owns (Host: the
+    /// :authority is the request's; Content-Length: the body's), a field name that is no token, a field section past the
+    /// server's SETTINGS_MAX_FIELD_SECTION_SIZE (RFC 9114 4.2.2) once those settings came, a target of octets no
+    /// :path may hold (the server's own request rule). A request of ours after each is answered.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9114-4.2.2-2")]
+    public void RefusesARequestItCannotSend()
+    {
+        Platform.RequireLinuxX64();
+        using var tickets = new TlsTickets();
+        using QuicServerConfig quic = ServerConfig(tickets);
+        using var server = new TestServer(Echo, workers: 1, limits: new H1Limits { MaxHead = 1024 }, edit: quic.Options());
+        using HttpsClientConfig config = ClientConfig();
+        using AsmClient client = Connect(server.Port, config);
+        Assert.Equal(0, client.Send("GET", "/").Result);                   // the server's SETTINGS come by now
+        Assert.Equal(-(Rule + 24), client.Send("GET", "/", "", 0, ("Host", "elsewhere")).Result);       // FRAMING_FIELD
+        Assert.Equal(-(Rule + 24), client.Send("POST", "/", "x", 0, ("Content-Length", "1")).Result);
+        Assert.Equal(-(Rule + 10), client.Send("GET", "/", "", 0, ("bad name", "x")).Result);          // FIELD_NAME
+        Assert.Equal(-(Rule + 13), client.Send("GET", "/", "", 0, ("x-big", new string('v', 1100))).Result);   // HEAD_TOO_LARGE
+        Assert.Equal(-(Rule + 4), client.Send("GET", "/a b").Result);                                   // TARGET
+        ClientResult after = client.Send("GET", "/?n=3");
+        Assert.Equal(0, after.Result);
+        Assert.Equal(HttpsServerTests.Pattern(3), after.Body);
+    }
+
+    /// <summary>
+    /// The server's interim answer is skipped: a request asking 100-continue (its body sent at once all the same: RFC 9110
+    /// 10.1.1's MAY) gets the server's 100 first, then its final answer, which the client returns; answers without
+    /// content (204, 304) come with none; a request that asks to close (HTTPASM_REQUEST_CLOSE) gets its answer, and the
+    /// client takes no more (-ENOTCONN).
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9114-4.1-12")]
+    public void ReadsTheAnswersItWaitsFor()
+    {
+        Platform.RequireLinuxX64();
+        using var tickets = new TlsTickets();
+        using QuicServerConfig quic = ServerConfig(tickets);
+        using var server = new TestServer(x =>
+        {
+            switch (x.Target)
+            {
+                case "/204": x.Respond(204); break;
+                case "/304": x.Respond(304); break;
+                default: Echo(x); break;
+            }
+        }, workers: 1, edit: quic.Options());
+        using HttpsClientConfig config = ClientConfig();
+        using AsmClient client = Connect(server.Port, config);
+        ClientResult r = client.Send("POST", "/", HttpsServerTests.Pattern(5000), ExpectContinue);
+        Assert.Equal(0, r.Result);
+        Assert.Equal(200, r.Status);
+        Assert.Equal(HttpsServerTests.Pattern(5000), r.Body);
+        foreach (int status in new[] { 204, 304 })
+        {
+            ClientResult none = client.Send("GET", $"/{status}");
+            Assert.Equal((0, status), (none.Result, none.Status));
+            Assert.Empty(none.Body);
+            Assert.NotEqual(0u, none.Flags & 0x0008);                      // NO_BODY
+        }
+
+        Assert.Equal(0, client.Send("GET", "/", "", Close).Result);
+        Assert.Equal(-107, client.Send("GET", "/").Result);              // -ENOTCONN
+    }
+
+    /// <summary>
+    /// The session the server's ticket gave (httpasm_client_session) resumes a later QUIC client of the server
+    /// (httpasm_tls13_resumed on its TLS state: 2, the session carrying the server's leaf); a session the server cannot
+    /// take - another server's tickets - leaves the handshake a full one.
+    /// </summary>
+    [Fact]
+    public unsafe void ResumesWithItsSession()
+    {
+        Platform.RequireLinuxX64();
+        using var tickets = new TlsTickets();
+        using QuicServerConfig quic = ServerConfig(tickets);
+        using var server = new TestServer(Echo, workers: 1, edit: quic.Options());
+        using HttpsClientConfig config = ClientConfig();
+        byte[]? session;
+        using (AsmClient first = Connect(server.Port, config))
+        {
+            Assert.Equal(0, Native.Tls13Resumed(Native.ClientTls(first.Handle), null));
+            Assert.Equal(0, first.Send("GET", "/").Result);
+            session = HttpsClientTests.Session(first);
+            Assert.NotNull(session);
+        }
+
+        using (AsmClient resumed = Connect(server.Port, config, session))
+        {
+            // 2: resumed, the session carrying the server's leaf (a client's resumption always does)
+            Assert.Equal(2, Native.Tls13Resumed(Native.ClientTls(resumed.Handle), null));
+            Assert.Equal(0, resumed.Send("GET", "/?n=10").Result);
+        }
+
+        using (var otherTickets = new TlsTickets())
+        using (QuicServerConfig other = ServerConfig(otherTickets))
+        using (var stranger = new TestServer(Echo, workers: 1, edit: other.Options()))
+        using (AsmClient full = Connect(stranger.Port, config, session))
+        {
+            Assert.Equal(0, Native.Tls13Resumed(Native.ClientTls(full.Handle), null));
+            Assert.Equal(0, full.Send("GET", "/").Result);
+        }
+
+        // Octets that are no session at all: the engine refuses to start with them, and the connect starts again
+        // without them - a full handshake.
+        using AsmClient fresh = Connect(server.Port, config, [.. Enumerable.Repeat((byte)0x5A, 64)]);
+        Assert.Equal(0, Native.Tls13Resumed(Native.ClientTls(fresh.Handle), null));
+        Assert.Equal(0, fresh.Send("GET", "/").Result);
+    }
+
+    /// <summary>
+    /// httpasm_client_limit over HTTP/3: an answer past max_response fails (-EMSGSIZE) - at its content-length, before its
+    /// octets come -, a send past total_ms fails (-ETIMEDOUT: a handler that never answers), each request's stream
+    /// cancelled and the connection going on: the next request is answered.
+    /// </summary>
+    [Fact]
+    public void BoundsAnAnswer()
+    {
+        Platform.RequireLinuxX64();
+        using var tickets = new TlsTickets();
+        using QuicServerConfig quic = ServerConfig(tickets);
+        using var server = new TestServer(x =>
+        {
+            if (x.Target == "/never")
+            {
+                x.Defer();                                                  // never answered: the stop drops it
+                return;
+            }
+
+            Echo(x);
+        }, workers: 1, edit: quic.Options());
+        using HttpsClientConfig config = ClientConfig();
+        using AsmClient client = Connect(server.Port, config);
+        client.Limit(1000, 0);
+        Assert.Equal(-90, client.Send("GET", "/?n=5000").Result);         // -EMSGSIZE
+        Assert.Equal(0, client.Send("GET", "/?n=500").Result);
+        client.Limit(0, 300);
+        var clock = Stopwatch.StartNew();
+        Assert.Equal(-110, client.Send("GET", "/never").Result);          // -ETIMEDOUT
+        Assert.InRange(clock.ElapsedMilliseconds, 250, 3000);
+        ClientResult after = client.Send("GET", "/?n=20");
+        Assert.Equal(0, after.Result);
+        Assert.Equal(HttpsServerTests.Pattern(20), after.Body);
+    }
+
+    /// <summary>
+    /// A server that asks every client for a Retry first (HTTPASM_SERVER_QUIC_RETRY) is connected to all the same (the
+    /// core answers the Retry); a server that stops says GOAWAY and closes: the client, idle meanwhile, learns of it at its
+    /// next send, which fails before anything is sent (-ECONNRESET: safe to retry on a new connection), and the client
+    /// takes no more (-ENOTCONN).
+    /// </summary>
+    [Fact]
+    public async Task FollowsTheServersRetryAndStop()
+    {
+        Platform.RequireLinuxX64();
+        using var tickets = new TlsTickets();
+        using QuicServerConfig quic = ServerConfig(tickets);
+        using var server = new TestServer(Echo, workers: 1, flags: ServerIo.QuicRetry, edit: quic.Options());
+        using HttpsClientConfig config = ClientConfig();
+        using AsmClient client = Connect(server.Port, config);
+        Assert.Equal(0, client.Send("GET", "/").Result);
+        Task stop = server.StopInBackground(TestContext.Current.CancellationToken);
+        await Task.Delay(300, TestContext.Current.CancellationToken);       // its GOAWAY sent (nobody reads it yet)
+        int result = client.Send("GET", "/").Result;
+        Assert.True(result == -104, $"the send after the stop: {result}");  // -ECONNRESET
+        Assert.Equal(-107, client.Send("GET", "/").Result);
+        await stop.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+    }
+}

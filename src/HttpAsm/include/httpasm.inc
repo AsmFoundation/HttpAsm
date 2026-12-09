@@ -396,6 +396,8 @@ extern httpasm_h2_request           ; int (fields, count, request)
 extern httpasm_h2_trailers          ; int (fields, count)
 extern httpasm_h3_request           ; int (fields, count, request): HTTP/2's rules, version 30, and RFC 9114 4.3.1's
 extern httpasm_h3_trailers          ; int (fields, count)
+extern httpasm_h2_response          ; int (fields, count, head): a response's rules, version 20 (M4 step 9)
+extern httpasm_h3_response          ; int (fields, count, head): the same rules, version 30 (M4 step 9)
 extern httpasm_h3_reader_init       ; int (reader, uint32_t kind): 0, or -1 for an unknown kind
 extern httpasm_h3_read              ; int64_t (reader, in, length, event): octets taken, or -HTTPASM_H3_*
 extern httpasm_h3_reader_end        ; int (reader): the stream's clean end - 0, or -HTTPASM_H3_*
@@ -479,6 +481,11 @@ extern httpasm_client_connect       ; httpasm_client * (address, port, timeout_m
 extern httpasm_client_send          ; int (client, request, body, length, response)
 extern httpasm_client_close         ; void (client)
 extern httpasm_client_limit         ; void (client, size_t max_response, uint32_t total_ms) (M3 step 7d)
+extern httpasm_client_connect_tls   ; httpasm_client * (address, port, timeout_ms, config, options, int *error) (M2 step 5)
+extern httpasm_client_tls           ; const httpasm_tls13_connection * (client): its TLS state, or 0
+extern httpasm_client_session       ; int64_t (client, session, capacity): the newest session's octets, 0, or -needed
+extern httpasm_client_connect_quic  ; httpasm_client * (const httpasm_quic_address *, timeout_ms, tls, server_name,
+                                    ;  session, session_length, int *error): HTTP/3 over QUIC (M4 step 9)
 
 ; -----------------------------------------------------------------------------
 ; Fetching what certificates name (M3 step 7d, fetch.asm; httpasm.h has the rules)
