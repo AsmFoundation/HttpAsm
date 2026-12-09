@@ -30,10 +30,13 @@ public sealed class H3PushTests
     /// <summary>A server configuration offering "h3", with room for pushes: 64 streams of its own at once (its control and
     /// decoder streams and the push streams), and the writes a stream may keep unacknowledged.</summary>
     /// <param name="segments">config.segments (0: the library's 8).</param>
+    /// <param name="streams">config.streams: the streams of its own the core holds at once - a push stream reset (its
+    /// push cancelled) among them until the client acknowledges the reset (M4 step 8c: 64 left a second wave of 32
+    /// pushes, promised while the first wave's resets were unacknowledged, two streams short).</param>
     /// <returns>The configuration.</returns>
-    private static unsafe QuicServerConfig PushConfig(uint segments = 0) => new(protocols: ["h3"], configure: c =>
+    private static unsafe QuicServerConfig PushConfig(uint segments = 0, uint streams = 64) => new(protocols: ["h3"], configure: c =>
     {
-        c->Streams = 64;
+        c->Streams = streams;
         if (segments != 0)
         {
             c->Segments = segments;
@@ -44,9 +47,19 @@ public sealed class H3PushTests
     /// push streams.</summary>
     /// <param name="port">The server's port.</param>
     /// <param name="uni">The unidirectional streams the server may open at once (3: its two, and one push stream).</param>
+    /// <param name="window">(M4 step 8c) The octets the server may send on a request stream before the client gives
+    /// more credit (initial_max_stream_data_bidi_local; 0: the harness's own): a small one makes a long write go - and
+    /// be acknowledged - in parts.</param>
     /// <returns>The client (not connected).</returns>
-    private static unsafe H3Client PushClient(int port, ulong uni = 64) =>
-        new(port, configure: c => c->Params.InitialMaxStreamsUni = uni);
+    private static unsafe H3Client PushClient(int port, ulong uni = 64, ulong window = 0) =>
+        new(port, configure: c =>
+        {
+            c->Params.InitialMaxStreamsUni = uni;
+            if (window != 0)
+            {
+                c->Params.InitialMaxStreamDataBidiLocal = window;
+            }
+        });
 
     /// <summary>Connects and allows pushes up to a push ID, waiting until the server took the MAX_PUSH_ID (its
     /// acknowledgment), so the next request may be pushed on.</summary>
@@ -1004,9 +1017,17 @@ public sealed class H3PushTests
     }
 
     /// <summary>A large posted promise - a 30,000-octet field, so its PUSH_PROMISE chunk crosses many packets and is
-    /// acknowledged in parts - is held in flight until acknowledged whole, the small promise posted after it waiting
-    /// meanwhile and written by that last acknowledgment; both arrive before the page, and both pushes are answered.</summary>
+    /// acknowledged in parts - is held in flight until acknowledged whole, the promise posted after it waiting meanwhile
+    /// and written by that last acknowledgment - a large one too since M4 step 8c (a 20,000-octet field), so that the
+    /// second chunk is acknowledged in parts as well: the client takes 16 KiB of the stream before it gives more credit
+    /// (else the window the first chunk grew takes the second whole); both arrive before the page, and both pushes are
+    /// answered.</summary>
+    /// <remarks>(M4 step 8c) Tagged Heap=checked: a chunk freed before its last octets are acknowledged - mutation
+    /// testing's E6 (any acknowledgment freeing it) and QF2 (a later chunk's end counted from 0, below the octets already
+    /// acknowledged) - has its later bursts read from freed memory, which the plain allocator leaves mostly whole and the
+    /// checked allocator's MALLOC_PERTURB_ turns to 0xA5: the promises' sections no longer decode.</remarks>
     [Fact]
+    [Trait("Heap", "checked")]
     [Requirement("RFC9114-4.6-12")]
     public void WritesALargePostedPromiseInParts()
     {
@@ -1015,6 +1036,7 @@ public sealed class H3PushTests
         using QuicServerConfig quic = PushConfig();
         Exchange? page = null;
         string large = new('L', 30000);
+        string second = new('S', 20000);
         using var server = new TestServer(x =>
         {
             Assert.Equal(0, x.Defer());
@@ -1022,28 +1044,41 @@ public sealed class H3PushTests
             _ = Task.Factory.StartNew(() =>
             {
                 x.Push("GET", "/large", fields: ("x-large", large))?.Respond(200, "large");
-                x.Push("GET", "/small")?.Respond(200, "small");
+                x.Push("GET", "/second", fields: ("x-second", second))?.Respond(200, "second");
             }, ct, TaskCreationOptions.LongRunning, TaskScheduler.Default);
         }, workers: 1, edit: quic.Options());
-        using H3Client client = PushClient(server.Port);
+        using H3Client client = PushClient(server.Port, window: 1 << 14);
         Ready(client, 9);
 
         ulong stream = client.Send(H3Client.Request("GET", "/"));
         client.Quic.Pump(() => client.Promises(stream).Count == 2, what: "both promises before the page");
         var promises = client.Promises(stream);
         Assert.Equal(large, promises[0].Request.Single(f => f.Name == "x-large").Value);
-        Assert.Equal("/small", promises[1].Request.Single(f => f.Name == ":path").Value);
+        Assert.Equal(second, promises[1].Request.Single(f => f.Name == "x-second").Value);
+        Assert.Equal("/second", promises[1].Request.Single(f => f.Name == ":path").Value);
         Assert.False(client.Answered(stream));
         Assert.Equal(0, page!.Respond(200, "page"));
         Assert.Equal("page", client.Await(stream).Text);
         Assert.Equal("large", client.AwaitPush(0).Text);
-        Assert.Equal("small", client.AwaitPush(1).Text);
+        Assert.Equal("second", client.AwaitPush(1).Text);
     }
 
     /// <summary>A stopping server closes a connection once its exchanges end - its pushes among them: one answered whole
     /// (its answer acknowledged), one the client stopped (STOP_SENDING: the core reset our side, and the engine let the
-    /// push go) - well inside the stop's grace (H3ServerTests' StopPromptly measure: under 2.5 s). A push stream the
-    /// engine kept would hold the connection open for the whole grace.</summary>
+    /// push go), and since M4 step 8c one its handler deferred and one posted from another thread onto a deferred page,
+    /// each answered later (owed answers the connection counts: qconn.deferred) - well inside the stop's grace
+    /// (H3ServerTests' StopPromptly measure: under 2.5 s), and the stop ends as promptly. A push stream the engine kept
+    /// would hold the connection open for the whole grace; a count its answers took below 0 would leave the ended
+    /// connection a zombie no answer releases, the worker waiting out the grace. And no push stream is ever
+    /// cancelled on our QPACK
+    /// decoder stream: the server decoded nothing on one (the client's encoder uses the static table alone, so that
+    /// stream carries no instruction at all here).</summary>
+    /// <remarks>(M4 step 8c) The deferred push is mutation testing's QT3 (h3_settle_promises not counting it), the posted
+    /// one QM1 (ha_h3_promised not counting it): each answer then took the count below 0, and the stop waited out its
+    /// grace for the zombie - after a prompt close, so both mutants passed until the stop's own time was measured too
+    /// (their second run). The decoder stream's check is
+    /// QS5's (a push stream made without H3Q_FIN_RECEIVED read as a request still being read: its answer stopped "its
+    /// reading", cancelling it for the client's encoder).</remarks>
     /// <returns>A task.</returns>
     [Fact]
     public async Task ClosesPromptlyOnceItsPushesEnd()
@@ -1052,12 +1087,22 @@ public sealed class H3PushTests
         var ct = TestContext.Current.CancellationToken;
         using QuicServerConfig quic = PushConfig();
         byte[] big = new byte[1 << 20];                              // past the push stream's window: it waits for credit
+        Exchange? held = null, later = null;
         using var server = new TestServer(x =>
         {
             if (x.Target == "/")
             {
                 x.Push("GET", "/small")?.Respond(200, "small");
                 x.Push("GET", "/big")?.Respond(200, big);
+                held = x.Push("GET", "/held");                       // deferred in its handler, answered later
+                Assert.NotNull(held);
+                Assert.Equal(0, held.Defer());
+            }
+            else if (x.Target == "/later")
+            {
+                Assert.Equal(0, x.Defer());                         // a page a push is posted onto
+                later = x;
+                return;
             }
 
             x.Respond(200, "page");
@@ -1070,14 +1115,32 @@ public sealed class H3PushTests
         client.Quic.Pump(() => client.PushStreams().ContainsKey(1), what: "push 1's stream");
         Assert.Equal(0, client.Quic.Connection.StopStream(PushStream(1), H3Codes.RequestCancelled));
         Assert.Equal(200, client.Exchange(H3Client.Request("GET", "/ping")).Code);    // the stop taken meanwhile
+        Assert.Equal(0, held!.Respond(200, "held"));                // posted from this thread
+        Assert.Equal("held", client.AwaitPush(2).Text);
+        ulong laterStream = client.Send(H3Client.Request("GET", "/later"));
+        client.Quic.Pump(() => later is not null, what: "/later's handler");
+        Exchange? posted = later!.Push("GET", "/posted");           // posted from this thread
+        Assert.NotNull(posted);
+        Assert.Equal(0, posted.Respond(200, "posted"));
+        Assert.Equal("posted", client.AwaitPush(3).Text);
+        Assert.Equal(0, later.Respond(200, "later"));
+        Assert.Equal("later", client.Await(laterStream).Text);
 
         var clock = System.Diagnostics.Stopwatch.StartNew();
         Task stop = server.StopInBackground(ct);
         client.Quic.Pump(() => client.Closed is not null, what: "the stop's close");
         long closed = clock.ElapsedMilliseconds;
         await stop.WaitAsync(TimeSpan.FromSeconds(10), ct);
+        long stopped = clock.ElapsedMilliseconds;
         Assert.Equal((ulong)H3Codes.NoError, client.Closed!.A);
         Assert.True(closed < 2500, $"the close took {closed} ms: a push stream held it");
+
+        // The stop itself as prompt: the worker exits once it holds no connection and no zombie - a connection that
+        // ended owing answers, freed when the last comes. An owed answer's count taken below 0 (an answer counted
+        // that was never owed: mutation testing's QT3 and QM1) left the ended connection a zombie no answer would
+        // release, and the worker waited out the stop's grace (5 s) - after a prompt close, which the client saw.
+        Assert.True(stopped < 2500, $"the stop took {stopped} ms: a zombie connection held the worker");
+        Assert.Empty(H3ServerTests.ServerDecoderStream(client).Cancelled);
     }
 
     /// <summary>A push posted after the client stopped the request it names is no promise: the request stream's side is
@@ -1525,6 +1588,394 @@ public sealed class H3PushTests
         client.Quic.Pump(() => client.Closed is not null, what: "the stop's close");
         await stop.WaitAsync(TimeSpan.FromSeconds(10), ct);
         Assert.Equal((ulong)H3Codes.NoError, client.Closed!.A);
+    }
+
+    /// <summary>
+    /// (M4 step 8c) A push outlives the request stream it was promised on: once a page's answer is acknowledged whole the
+    /// page's stream settles and is freed, its pushes tied to it no more (h3_promises_released clears each push's .parent).
+    /// A later request whose side ends unfinished then cancels its own pushes - and only those. Twenty-four rounds: page
+    /// A_i pushes /kept_i, deferred (still owed), and answers; once A_i's answer is acknowledged (its acknowledgment alone),
+    /// request B_i pushes /dropped_i, deferred, and defers itself; the client stops B_i, and B_i's push alone is cancelled.
+    /// Then every /kept_i is answered and arrives whole.
+    /// </summary>
+    /// <remarks>Mutation testing's T2 (the release skipped) and QR1 (the .parent left) keep A_i's push naming A_i's freed
+    /// address, so a B_j the allocator puts at that address cancels A_i's push with its own. Where a stream lands is the
+    /// allocator's: streams are calloc'd, and glibc 2.39's calloc takes nothing from the thread cache, so a stream freed
+    /// while the cache for its size has room is never the next one made - once seven frees filled it, a freed A_i goes to
+    /// a bin the next calloc of its size takes from, and B_i gets its address. One round, as this test first was, never
+    /// got there: both mutants survived it.</remarks>
+    [Fact]
+    [Requirement("RFC9114-7.2.3-3")]
+    public void KeepsEveryPushWhoseRequestSettledWhenLaterRequestsDropTheirOwn()
+    {
+        Platform.RequireLinuxX64();
+        const int Rounds = 24;
+        using QuicServerConfig quic = PushConfig();
+        var kept = new ConcurrentDictionary<int, Exchange>();
+        var dropped = new ConcurrentDictionary<int, Exchange>();
+        var held = new ConcurrentDictionary<int, Exchange>();
+        using var server = new TestServer(x =>
+        {
+            if (x.Target.StartsWith("/a", StringComparison.Ordinal) || x.Target.StartsWith("/b", StringComparison.Ordinal))
+            {
+                int i = int.Parse(x.Target.AsSpan(2), System.Globalization.CultureInfo.InvariantCulture);
+                bool page = x.Target[1] == 'a';
+                Exchange? promised = x.Push("GET", (page ? "/kept" : "/dropped") + i);
+                Assert.NotNull(promised);
+                Assert.Equal(0, promised.Defer());                  // owed either way: answered by the test
+                if (page)
+                {
+                    kept[i] = promised;
+                    x.Respond(200, "a");
+                }
+                else
+                {
+                    dropped[i] = promised;
+                    Assert.Equal(0, x.Defer());
+                    held[i] = x;
+                }
+
+                return;
+            }
+
+            x.Respond(200, "pong");
+        }, workers: 1, edit: quic.Options());
+        using H3Client client = PushClient(server.Port);
+        Ready(client, 2 * Rounds);
+        var cancelled = new List<ulong>();
+        var keptIds = new List<ulong>();
+        for (int i = 0; i < Rounds; i++)
+        {
+            ulong a = client.Send(H3Client.Request("GET", "/a" + i));
+            Assert.Equal("a", client.Await(a).Text);
+            keptIds.Add(Assert.Single(client.Promises(a)).PushId);
+            client.Quic.Run(60);                                    // A_i's acknowledgment alone: A_i settles, freed
+            ulong b = client.Send(H3Client.Request("GET", "/b" + i));
+            client.Quic.Pump(() => held.ContainsKey(i) && client.Promises(b).Count == 1, what: $"B_{i}'s handler and promise");
+            cancelled.Add(client.Promises(b)[0].PushId);
+            Assert.Equal(0, client.Quic.Connection.StopStream(b, H3Codes.RequestCancelled));
+            client.Quic.Pump(() => client.ServerCancels().Count >= cancelled.Count, what: $"B_{i}'s push cancelled");
+        }
+
+        Assert.Equal(200, client.Exchange(H3Client.Request("GET", "/ping")).Code);     // anything more would have come
+        Assert.Equal(cancelled, client.ServerCancels().Order());
+        for (int i = 0; i < Rounds; i++)
+        {
+            Assert.Equal(0, kept[i].Respond(200, "kept" + i));
+            H3Answer pushed = client.AwaitPush(keptIds[i]);
+            Assert.Null(pushed.Reset);
+            Assert.Equal("kept" + i, pushed.Text);
+            Assert.Equal(0, dropped[i].Respond(200, "dropped"));    // owed still: dropped, its detached stream freed
+            Assert.Equal(0, held[i].Respond(200, "b"));             // B_i stopped: dropped likewise
+        }
+    }
+
+    /// <summary>
+    /// (M4 step 8c) The stop's GOAWAY is known to the client only once its own octets are acknowledged - past a
+    /// CANCEL_PUSH chunk written before it on the control stream: the client acknowledges the chunk (it came) while the
+    /// GOAWAY's first sending is lost, and the server, not taking that for the GOAWAY's acknowledgment, sends it again
+    /// before it closes (RFC 9114 5.2: the client learns which requests were processed).
+    /// </summary>
+    /// <remarks>Mutation testing's G1 (the GOAWAY's end counted from the opening alone, as before 8b) and QL2 (the
+    /// control stream's offset reset to each chunk's length) put the GOAWAY's end inside what came before it: the chunk's
+    /// acknowledgment passed for the GOAWAY's, and the stop closed with the GOAWAY never seen. Step 7c's twin (GW3) was
+    /// rare - "an order no test can make the client produce"; QuicUdpClient.TakeUntil/TakeFor and DropIncoming make it.
+    /// </remarks>
+    /// <returns>A task.</returns>
+    [Fact]
+    [Requirement("RFC9114-5.2-1")]
+    public async Task SendsItsGoawayAgainWhenOnlyTheCancelBeforeItWasAcknowledged()
+    {
+        Platform.RequireLinuxX64();
+        var ct = TestContext.Current.CancellationToken;
+        using QuicServerConfig quic = PushConfig();
+        using var server = new TestServer(x =>
+        {
+            Assert.NotNull(x.Push("GET", "/forgotten"));            // left unanswered: CANCEL_PUSH 0 at the handler's return
+            x.Respond(200, "page");
+        }, workers: 1, edit: quic.Options());
+        using H3Client client = PushClient(server.Port);
+        Ready(client, 9);
+        client.AwaitSettings();
+        ulong stream = client.Send(H3Client.Request("GET", "/"));
+        client.Quic.Flush();
+        client.Quic.TakeUntil(() => client.Answered(stream) && client.ServerCancels().Count == 1,
+            what: "the page and the CANCEL_PUSH, nothing acknowledged");
+        Task stop = server.StopInBackground(ct);
+
+        // Everything the server sends for 300 ms is lost: the GOAWAY the stop writes at once (some milliseconds), and the
+        // probes that follow it. The client has acknowledged nothing since the page came, so its next packet acknowledges
+        // the page and the CANCEL_PUSH chunk - and not the GOAWAY, which only a later sending can bring.
+        int dropped = client.Quic.Dropped;
+        client.Quic.DropIncoming = _ => true;
+        client.Quic.TakeFor(300);
+        client.Quic.DropIncoming = null;
+        Assert.True(client.Quic.Dropped > dropped, "the server sent nothing in 300 ms after the stop began");
+        Assert.DoesNotContain(client.ServerControl().Events, e => e.Event == H3.EventFrame && e.Type == H3.Goaway);
+        client.Quic.Pump(() => client.Closed is not null, what: "the stop's close");    // acknowledging the chunk, not it
+        Assert.Single(client.ServerControl().Events, e => e.Event == H3.EventFrame && e.Type == H3.Goaway);
+        await stop.WaitAsync(TimeSpan.FromSeconds(10), ct);
+        Assert.Equal((ulong)H3Codes.NoError, client.Closed!.A);
+    }
+
+    /// <summary>
+    /// (M4 step 8c) Sixty-four CANCEL_PUSH frames behind one in flight: two requests in one flight, each handler leaving
+    /// 32 pushes unanswered - the first wave's pushes freed at their resets, so the second wave fits the server's own
+    /// limit (32 at once), and 100 streams of the server's own, so the core, holding the first wave's reset push streams
+    /// until their resets are acknowledged, has room for the second's - while the client acknowledges nothing
+    /// (TakeUntil): CANCEL_PUSH 0 goes at once and 63 frames gather behind it (189 octets: the gathering chunk grows
+    /// from 64 to 128 to 192), written when it is acknowledged. Every push ID is cancelled once, and every handler
+    /// made all its promises.
+    /// </summary>
+    /// <remarks>Tagged Heap=checked: mutation testing's QK3 left the grown room unstored, so the chunk stayed 128 octets
+    /// while the room check, wrapping, let frames past it - 189 octets into 128, which the checked allocator sees. One
+    /// request's 32 promises (CancelsThirtyTwoPromisesLeftUnanswered) gather 93 octets alone, within it.</remarks>
+    [Fact]
+    [Trait("Heap", "checked")]
+    [Requirement("RFC9114-7.2.3-3")]
+    public void CancelsSixtyFourPromisesBehindOneInFlight()
+    {
+        Platform.RequireLinuxX64();
+        using QuicServerConfig quic = PushConfig(streams: 100);
+        using var server = new TestServer(x =>
+        {
+            if (x.Target is "/a" or "/b")
+            {
+                for (int i = 0; i < OwnPushLimit; i++)
+                {
+                    Assert.NotNull(x.Push("GET", $"{x.Target}/forgotten{i}"));
+                }
+            }
+
+            x.Respond(200, "page");
+        }, workers: 1, edit: quic.Options());
+        using H3Client client = PushClient(server.Port, uni: 100);
+        Ready(client, 99);
+        ulong a = client.Send(H3Client.Request("GET", "/a"));
+        ulong b = client.Send(H3Client.Request("GET", "/b"));
+        client.Quic.Flush();                                        // both requests in one flight
+        client.Quic.TakeUntil(() => client.Answered(a) && client.Answered(b) && client.ServerCancels().Count >= 1,
+            what: "both pages and the first CANCEL_PUSH, nothing acknowledged");
+        client.Quic.Pump(() => client.ServerCancels().Count == 2 * OwnPushLimit, what: "every cancellation");
+        Assert.Equal(Enumerable.Range(0, 2 * OwnPushLimit).Select(i => (ulong)i), client.ServerCancels().Order());
+        Assert.Equal(200, client.Exchange(H3Client.Request("GET", "/after")).Code);
+        Assert.Null(client.Closed);
+        Assert.Equal(0, server.HandlerFailures);                   // no promise refused: a refusal throws in the handler
+    }
+
+    /// <summary>
+    /// (M4 step 8c) The stop's GOAWAY always finds a segment of our control stream once three are allowed (config.segments
+    /// 3: the opening, one CANCEL_PUSH write in flight, the GOAWAY - 8b's promise): 32 promises cancelled while the client
+    /// acknowledges nothing (CANCEL_PUSH 0 in flight, 31 frames gathered behind it), then the stop - and the GOAWAY
+    /// arrives with the client still acknowledging nothing. Then everything is acknowledged: every cancellation, the close.
+    /// </summary>
+    /// <remarks>Mutation testing's QL1 dropped h3_control_flush's one-write-in-flight rule: each CANCEL_PUSH chunk took a
+    /// segment of its own, three filled them, and the GOAWAY could not go until the client acknowledged one.</remarks>
+    /// <returns>A task.</returns>
+    [Fact]
+    [Requirement("RFC9114-5.2-1")]
+    public async Task SendsItsGoawayAtOnceWhateverItCancelled()
+    {
+        Platform.RequireLinuxX64();
+        var ct = TestContext.Current.CancellationToken;
+        using QuicServerConfig quic = PushConfig(segments: 3);
+        using var server = new TestServer(x =>
+        {
+            if (x.Target == "/")
+            {
+                for (int i = 0; i < OwnPushLimit; i++)
+                {
+                    Assert.NotNull(x.Push("GET", "/forgotten" + i));
+                }
+            }
+
+            x.Respond(200, "page");
+        }, workers: 1, edit: quic.Options());
+        using H3Client client = PushClient(server.Port);
+        Ready(client, 100);
+        client.AwaitSettings();                                     // the opening came: acknowledged with the next flush
+        Assert.Equal(200, client.Exchange(H3Client.Request("GET", "/ping")).Code);
+        ulong stream = client.Send(H3Client.Request("GET", "/"));
+        client.Quic.Flush();
+        client.Quic.TakeUntil(() => client.Answered(stream) && client.ServerCancels().Count >= 1,
+            what: "the page and the first CANCEL_PUSH, nothing acknowledged");
+        Task stop = server.StopInBackground(ct);
+        client.Quic.TakeUntil(() => client.ServerControl().Events.Any(e => e.Event == H3.EventFrame && e.Type == H3.Goaway),
+            what: "the GOAWAY, nothing acknowledged");
+        client.Quic.Pump(() => client.ServerCancels().Count == OwnPushLimit && client.Closed is not null,
+            what: "every cancellation and the close");
+        Assert.Equal(Enumerable.Range(0, OwnPushLimit).Select(i => (ulong)i), client.ServerCancels().Order());
+        await stop.WaitAsync(TimeSpan.FromSeconds(10), ct);
+    }
+
+    /// <summary>
+    /// (M4 step 8c, a bug found by mutation testing's T1) On a server of one segment a stream (config.segments 1) a
+    /// request that asked for 100 (Continue) holds its stream's segment with the 100 until the client acknowledges it, and
+    /// the answer its handler gives meanwhile waits for that acknowledgment - then comes. Until 8c the core's refusal of
+    /// that write was read as a closing connection's: the answer was dropped, its side marked done, and the client never
+    /// answered. Once the answer's FIN is acknowledged the stream settles, so a stop then closes at once.
+    /// </summary>
+    /// <remarks>The stop's close is mutation testing's W4 of step 8c: the flag of an answer waiting left set once it was
+    /// written, its FIN's acknowledgment went to write it again - refused - and the stream never settled, the stop
+    /// waiting out its grace.</remarks>
+    /// <returns>A task.</returns>
+    [Fact]
+    [Requirement("RFC9114-4.1-13#3")]
+    public async Task AnswersBehindItsContinueOnOneSegment()
+    {
+        Platform.RequireLinuxX64();
+        var ct = TestContext.Current.CancellationToken;
+        using QuicServerConfig quic = PushConfig(segments: 1);
+        int handled = 0;
+        using var server = new TestServer(x =>
+        {
+            Interlocked.Increment(ref handled);
+            x.Respond(200, "answered");
+        }, workers: 1, edit: quic.Options());
+        using H3Client client = PushClient(server.Port);
+        Ready(client, 9);
+
+        // The head alone, then the body in a datagram of its own: 100 (Continue) is owed only before the body begins.
+        ulong stream = client.NewStream();
+        client.Write(stream, client.Headers(stream, H3Client.Request("POST", "/upload", ("expect", "100-continue"))));
+        client.Quic.Flush();
+        client.Write(stream, H3Wire.Frame(H3.Data, "body"u8.ToArray()), fin: true);
+        client.Quic.Flush();
+        client.Quic.TakeUntil(() => Volatile.Read(ref handled) == 1 && client.Answer(stream).Interim.Count == 1,
+            what: "the 100 and the handler, nothing acknowledged");
+        client.Quic.TakeFor(50);                                    // the answer waits behind the 100: nothing more comes
+        Assert.Equal([H3.Headers], client.Answer(stream).Frames);
+        H3Answer answer = client.Await(stream);                      // the 100's acknowledgment writes the answer
+        Assert.Equal([100], answer.Interim);
+        Assert.Equal("answered", answer.Text);
+        Assert.True(answer.Fin);
+
+        client.Quic.Run(50);                                        // the answer's acknowledgment: the stream settles
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        Task stop = server.StopInBackground(ct);
+        client.Quic.Pump(() => client.Closed is not null, what: "the stop's close");
+        long closed = clock.ElapsedMilliseconds;
+        await stop.WaitAsync(TimeSpan.FromSeconds(10), ct);
+        Assert.True(closed < 2500, $"the close took {closed} ms: the answered stream never settled");
+    }
+
+    /// <summary>
+    /// (M4 step 8c, the same bug) On one segment a stream, a posted promise's chunk holds the page's stream's segment
+    /// until the client acknowledges it, and the page's answer, posted meanwhile, waits for that acknowledgment - its
+    /// push's answer going on a stream of its own - then comes after the PUSH_PROMISE.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9114-4.6-12")]
+    public void AnswersAPostedPageBehindItsPromiseOnOneSegment()
+    {
+        Platform.RequireLinuxX64();
+        using QuicServerConfig quic = PushConfig(segments: 1);
+        Exchange? page = null;
+        using var server = new TestServer(x =>
+        {
+            Assert.Equal(0, x.Defer());
+            page = x;
+        }, workers: 1, edit: quic.Options());
+        using H3Client client = PushClient(server.Port);
+        Ready(client, 9);
+        ulong stream = client.Send(H3Client.Request("GET", "/"));
+        client.Quic.Pump(() => page is not null, what: "the page's handler");
+        Exchange? promise = page!.Push("GET", "/style.css");          // posted: its chunk takes the stream's one segment
+        Assert.NotNull(promise);
+        client.Quic.TakeUntil(() => client.Promises(stream).Count == 1, what: "the PUSH_PROMISE, nothing acknowledged");
+        Assert.Equal(0, page.Respond(200, "page"));                 // posted: no segment free - it waits
+        Assert.Equal(0, promise.Respond(200, "body{}"));            // posted after it: its own stream's segment
+        client.Quic.TakeUntil(() => client.PushAnswer(0) is { Fin: true }, what: "the push's answer");
+        Assert.False(client.Answered(stream));                      // the page still waits behind the promise
+        H3Answer answer = client.Await(stream);                      // the promise's acknowledgment writes it
+        Assert.Equal([H3.PushPromise, H3.Headers, H3.Data], answer.Frames);
+        Assert.Equal("page", answer.Text);
+    }
+
+    /// <summary>
+    /// (M4 step 8c) On one segment a stream, a page's answer waits behind a large posted promise - a 30,000-octet field,
+    /// its chunk crossing many packets - through every acknowledgment of a part of it (each frees no segment: the answer's
+    /// write is refused again and waits on), and is written by the one that acknowledges the chunk whole; the promise
+    /// comes whole before the page, the push answered on its own stream.
+    /// </summary>
+    /// <remarks>Run under the checked allocator too: the waiting answer is the stream's .answer block through those
+    /// acknowledgments, freed only with its own FIN's.</remarks>
+    [Fact]
+    [Trait("Heap", "checked")]
+    [Requirement("RFC9114-4.6-12")]
+    public void AnswersAPostedPageBehindALargePromiseOnOneSegment()
+    {
+        Platform.RequireLinuxX64();
+        using QuicServerConfig quic = PushConfig(segments: 1);
+        Exchange? page = null;
+        string large = new('L', 30000);
+        using var server = new TestServer(x =>
+        {
+            Assert.Equal(0, x.Defer());
+            page = x;
+        }, workers: 1, edit: quic.Options());
+        using H3Client client = PushClient(server.Port);
+        Ready(client, 9);
+        ulong stream = client.Send(H3Client.Request("GET", "/"));
+        client.Quic.Pump(() => page is not null, what: "the page's handler");
+
+        // Posted in this order, taken in it: the promise's chunk takes the stream's one segment; the page's answer finds
+        // none and waits; the push's answer goes on its own stream.
+        Exchange? promise = page!.Push("GET", "/large", fields: ("x-large", large));
+        Assert.NotNull(promise);
+        Assert.Equal(0, page.Respond(200, "page"));
+        Assert.Equal(0, promise.Respond(200, "large"));
+        H3Answer answer = client.Await(stream);
+        Assert.Equal([H3.PushPromise, H3.Headers, H3.Data], answer.Frames);
+        Assert.Equal("page", answer.Text);
+        Assert.Equal(large, Assert.Single(client.Promises(stream)).Request.Single(f => f.Name == "x-large").Value);
+        Assert.Equal("large", client.AwaitPush(0).Text);
+    }
+
+    /// <summary>
+    /// (M4 step 8c, the same bug on the control stream) On one segment a stream, a CANCEL_PUSH chunk in flight holds the
+    /// control stream's segment, so the stop's GOAWAY waits for its acknowledgment - and then goes, before the close,
+    /// which its own acknowledgment brings at once (judged against its end as written then: well within the stop's 5 s
+    /// grace). Until 8c the refused GOAWAY was taken for a closing connection's ("it cannot go: nothing to wait for")
+    /// and never sent: the client saw the close with no GOAWAY.
+    /// </summary>
+    /// <returns>A task.</returns>
+    [Fact]
+    [Requirement("RFC9114-5.2-1")]
+    public async Task SendsItsGoawayBehindACancelPushOnOneSegment()
+    {
+        Platform.RequireLinuxX64();
+        var ct = TestContext.Current.CancellationToken;
+        using QuicServerConfig quic = PushConfig(segments: 1);
+        using var server = new TestServer(x =>
+        {
+            if (x.Target == "/")
+            {
+                Assert.NotNull(x.Push("GET", "/forgotten"));        // left unanswered: CANCEL_PUSH 0 at the handler's return
+            }
+
+            x.Respond(200, "page");
+        }, workers: 1, edit: quic.Options());
+        using H3Client client = PushClient(server.Port);
+        Ready(client, 9);
+        client.AwaitSettings();
+        Assert.Equal(200, client.Exchange(H3Client.Request("GET", "/ping")).Code);    // the opening acknowledged
+        ulong stream = client.Send(H3Client.Request("GET", "/"));
+        client.Quic.Flush();
+        client.Quic.TakeUntil(() => client.Answered(stream) && client.ServerCancels().Count == 1,
+            what: "the page and the CANCEL_PUSH, nothing acknowledged");
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        Task stop = server.StopInBackground(ct);
+        client.Quic.TakeFor(100);                                   // the chunk holds the segment: no GOAWAY yet
+        Assert.DoesNotContain(client.ServerControl().Events, e => e.Event == H3.EventFrame && e.Type == H3.Goaway);
+        client.Quic.Pump(() => client.Closed is not null, what: "the stop's close");
+        long closed = clock.ElapsedMilliseconds;
+        Assert.Single(client.ServerControl().Events, e => e.Event == H3.EventFrame && e.Type == H3.Goaway);
+        await stop.WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+        // Promptly: the GOAWAY's acknowledgment, judged against its own end once it is written, closes the connection -
+        // not the stop's grace (5 s), which an end counted wrong (never reached) would leave to close it.
+        Assert.True(closed < 2500, $"the close took {closed} ms: the GOAWAY's acknowledgment was not taken for it");
     }
 
     /// <summary>

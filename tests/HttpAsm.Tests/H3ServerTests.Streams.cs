@@ -636,10 +636,11 @@ public sealed partial class H3ServerTests
     }
 
     /// <summary>The server's QPACK decoder stream as it came so far, read back (<see cref="DecoderInstructions"/>):
-    /// nothing until the stream came.</summary>
+    /// nothing until the stream came. (Internal since M4 step 8c: H3PushTests holds push streams to it - a push stream
+    /// has no section of the client's to cancel.)</summary>
     /// <param name="client">The client.</param>
     /// <returns>The acknowledged streams, the cancelled streams, and the insert count increments' total.</returns>
-    private static (List<ulong> Acknowledged, List<ulong> Cancelled, ulong Increments) ServerDecoderStream(H3Client client)
+    internal static (List<ulong> Acknowledged, List<ulong> Cancelled, ulong Increments) ServerDecoderStream(H3Client client)
     {
         byte[]? octets = client.ServerStreams().Values.FirstOrDefault(o => o.Length > 0 && o[0] == H3.DecoderStream);
         return octets is null ? ([], [], 0) : DecoderInstructions(octets.AsSpan(1));

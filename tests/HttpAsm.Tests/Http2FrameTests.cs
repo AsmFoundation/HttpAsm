@@ -1392,24 +1392,41 @@ public sealed class Http2FrameTests
     /// Frames that cost the server work and move no request forward are glitches, which the
     /// server tracks and limits (RFC9113-10.5-6). These are PRIORITY (CVE-2019-9513 shuffled
     /// priorities endlessly), empty DATA that ends nothing (CVE-2019-9518), and frames of a type
-    /// the server does not know. The budget is 10,000 at once, refilled at 330 a second
-    /// (nghttp2 1.71's defaults). 9,000 glitches pass, and the connection still answers a PING;
-    /// 2,000 more end it with ENHANCE_YOUR_CALM.
+    /// the server does not know - and (M4 step 8c) the frames of a body past max_body sent to a
+    /// request answered early, each as the 413 it earned before 8c, when it was answered again
+    /// (Http2FrameTests.AnswersAStreamAnsweredEarlyOnce): a client that keeps sending what it was
+    /// told is too large - the early answer's body held back by a window it never opens - must not
+    /// send forever. The budget is 10,000 at once, refilled at 330 a second (nghttp2 1.71's
+    /// defaults). 9,000 glitches pass, and the connection still answers a PING; 2,000 more end it
+    /// with ENHANCE_YOUR_CALM.
     /// </summary>
     /// <param name="kind">Which glitch floods.</param>
     [Theory]
     [InlineData("priority")]
     [InlineData("empty-data")]
     [InlineData("unknown-type")]
+    [InlineData("refused-body")]
     [Requirement("RFC9113-10.5-6#1", "RFC9113-10.5-6#2")]
     public void RefusesGlitchFloods(string kind)
     {
         Platform.RequireLinuxX64();
         using var server = NewServer();
-        using var c = new H2Connection(server.Port);
+        using var c = kind == "refused-body" ? new H2Connection(server.Port, true, (4, 0u)) : new H2Connection(server.Port);
         if (kind == "empty-data")
         {
             c.SendRequest(1, endStream: false, "POST", "/echo");    // an open stream for the DATA
+        }
+        else if (kind == "refused-body")
+        {
+            // Answered early (417, its body held back by the window of 0), then its body's first 1 MiB - max_body,
+            // within it: no glitch - before the one-octet frames past it.
+            c.SendRequest(1, endStream: false, "POST", "/echo", ("expect", "something-else"));
+            c.Expect(Headers, 1);
+            byte[] piece = new byte[16384];
+            for (int i = 0; i < 64; i++)
+            {
+                c.SendFrame(Data, 0, 1, piece);
+            }
         }
 
         Glitches(c, kind, 9_000);
@@ -1581,6 +1598,7 @@ public sealed class Http2FrameTests
         {
             "priority" => (Priority, 3, new byte[] { 0, 0, 0, 0, 15 }),
             "empty-data" => (Data, 1, []),
+            "refused-body" => (Data, 1, "x"u8.ToArray()),
             "unknown-type" => (0xFE, 0, []),
             _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, "not a glitch this test knows"),
         };
@@ -2239,6 +2257,93 @@ public sealed class Http2FrameTests
         c.SendRequest(3, path: "/no-content");                     // 204: no DATA, whatever the window
         Assert.Equal(204, c.ReadResponse(3).Status);
         Assert.DoesNotContain(c.FramesWithin(100), f => f.Type == RstStream);
+    }
+
+    /// <summary>
+    /// (M4 step 8c, the finding of 8c's two-hour run of the server fuzzer) A stream answered early - 417 for an
+    /// expectation the server cannot meet, its body held back by the client's window (SETTINGS_INITIAL_WINDOW_SIZE 0) -
+    /// is answered once, whatever the client sends after it: a trailer section past max_head (1 KiB here) with
+    /// END_STREAM ends the request; the same without END_STREAM breaks it (trailers must end the stream: RST_STREAM
+    /// PROTOCOL_ERROR); DATA past max_body (1 MiB) is taken unread, then its END_STREAM ends the request; DATA past the
+    /// content-length the request declared - two frames of 3 octets against 4, each within it alone - is malformed
+    /// whoever answered (RFC9113-8.1.1-3: RST_STREAM PROTOCOL_ERROR). None is
+    /// answered 431 or 413 again. Until 8c each was: a second final HEADERS on the stream (RFC 9113 8.1 allows one), and
+    /// the first answer's waiting body - a copy - overwritten and lost, the leak LeakSanitizer reported at the end of
+    /// the run (one input: SETTINGS_INITIAL_WINDOW_SIZE 1, then two field sections past max_head on one stream). Once
+    /// the client opens the window, the 417's body ends the stream; the connection serves on.
+    /// </summary>
+    /// <param name="after">What the client sends after the 417: "trailers", "trailers-unended", "data" or
+    /// "data-past-length".</param>
+    [Theory]
+    [InlineData("trailers")]
+    [InlineData("trailers-unended")]
+    [InlineData("data")]
+    [InlineData("data-past-length")]
+    [Requirement("RFC9113-8.1-9", "RFC9113-8.1.1-5", "RFC9113-8.1.1-3#2")]
+    public void AnswersAStreamAnsweredEarlyOnce(string after)
+    {
+        Platform.RequireLinuxX64();
+        using var server = NewServer(limits: new H1Limits { MaxHead = 1024 });
+        using var c = new H2Connection(server.Port, true, (4, 0u));
+
+        // "data-past-length" declares 4 octets, before the expectation: the rules keep the length when they refuse it.
+        (string, string)[] fields = after == "data-past-length"
+            ? [("content-length", "4"), ("expect", "something-else")]
+            : [("expect", "something-else")];
+        c.SendRequest(1, endStream: false, "POST", "/echo", fields);
+        c.Expect(Headers, 1);
+        Assert.Equal("417", c.Decoded[1].Single(f => f.Name == ":status").Value);
+        switch (after)
+        {
+            case "trailers":
+                c.SendFrame(Headers, EndHeaders | EndStream, 1, c.Block(("x-big", new string('t', 2000))));
+                break;
+            case "trailers-unended":
+                c.SendFrame(Headers, EndHeaders, 1, c.Block(("x-big", new string('t', 2000))));
+                break;
+            case "data-past-length":
+                c.SendFrame(Data, 0, 1, "abc"u8);
+                c.SendFrame(Data, 0, 1, "def"u8);
+                break;
+            default:
+                byte[] piece = new byte[16384];
+                for (int i = 0; i < 65; i++)                        // 1,064,960 octets: past 1 MiB
+                {
+                    c.SendFrame(Data, 0, 1, piece);
+                }
+
+                c.SendFrame(Data, EndStream, 1, piece);
+                break;
+        }
+
+        List<H2Frame> frames = c.FramesWithin(150);
+        Assert.DoesNotContain(frames, f => f.Type == Headers && f.Stream == 1);
+        if (after is "trailers-unended" or "data-past-length")
+        {
+            H2Frame reset = Assert.Single(frames, f => f.Stream == 1);
+            Assert.Equal(RstStream, reset.Type);
+            Assert.Equal(ProtocolError, BinaryPrimitives.ReadUInt32BigEndian(reset.Payload));
+        }
+        else
+        {
+            // The request ended; the 417's body still waits for the window: nothing on stream 1 yet but the window's
+            // updates for the DATA taken unread.
+            Assert.DoesNotContain(frames, f => f.Stream == 1 && f.Type != WindowUpdate);
+            c.SendU32(WindowUpdate, 1, 1 << 16);
+            H2Frame body = c.ExpectOn(Data, 1);
+            Assert.NotEqual(0, body.Flags & EndStream);
+            Assert.Equal("Expectation Failed", Encoding.ASCII.GetString(body.Payload));
+
+            // Its END_STREAM taken (the request's end, though not its content), the stream closes with the 417's: no
+            // RST_STREAM after it - the NO_ERROR reset that asks a client still sending to stop (RFC9113-8.1-11#1) would
+            // be a frame on a closed stream here. (Mutation testing's H2E5 and H2E7 of step 8c dropped that end - the
+            // DATA's and the trailers' - and the reset came; read here, before another stream's read keeps it aside.)
+            Assert.DoesNotContain(c.FramesWithin(100), f => f.Stream == 1);
+        }
+
+        c.SendRequest(3, path: "/no-content");                     // 204: no DATA, whatever the window
+        Assert.Equal(204, c.ReadResponse(3).Status);
+        Assert.DoesNotContain(c.FramesWithin(100), f => f.Type == RstStream || (f.Type == Headers && f.Stream == 1));
     }
 
     /// <summary>

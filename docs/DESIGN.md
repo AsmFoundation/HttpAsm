@@ -7855,7 +7855,7 @@ and the approved architecture review of that day, section 1):
         harness now begins such a stop on a thread of its own (`StopInBackground`), and a stop or start after the
         disposal refuses (ObjectDisposedException); with that guard taken out, its regression test kills the process
         exactly as CI saw.
-      - **7c, the HTTP/3 engine** (in progress 2026-12-08). `h3.asm` (about 2,700 lines) beside `h2.asm` and `hq.asm`,
+      - **7c, the HTTP/3 engine** (done 2026-12-08). `h3.asm` (about 2,700 lines) beside `h2.asm` and `hq.asm`,
         opened when ALPN chooses "h3" (`qd_open_application`; `qconn.app_kind` says which application a connection runs,
         for every hook after). Requests reach the same handler, exchange and ring delivery as HTTP/1.1's and HTTP/2's
         (`httpasm_request.version` 30, exchange kind `EK_H3`), through HTTP/2's request rules (7b), their answers checked
@@ -8169,12 +8169,16 @@ and the approved architecture review of that day, section 1):
           flight at a time (`.promise_out`, freed by its acknowledgment, which writes the next). So a request stream
           keeps three writes at most (100 Continue, promises, the answer) whatever `config.segments` allows -
           `H3PushTests.GathersPromisesWithinTwoWritesAStream` posts ten promises on a server of two segments a stream.
+          (Under three segments a write can still find none free; 8c's mutation testing found the answer's refusal
+          then read as a closing connection's and the answer lost - it now waits for the stream's next
+          acknowledgment, as the chunks do: 8c.)
         - *Cancelling* (7.2.3): a promise the server will not keep - its handler left it neither answered nor deferred,
           `httpasm_exchange_refuse` on it, its answer failed, or its request stream's side ended unfinished - gets
           CANCEL_PUSH on our control stream (7.2.3-3) and its push stream reset with H3_REQUEST_CANCELLED (a stream that
           carried nothing yet is reset untyped, which 6.2-10 makes the client tolerate; the reset gives the slot back).
           CANCEL_PUSH frames gather as promises do (`.cancelling`, `.cancels`: one write in flight), so the control
-          stream keeps three writes at most and the stop's GOAWAY always finds a segment; the GOAWAY's end is now an
+          stream keeps three writes at most and the stop's GOAWAY always finds a segment once three are allowed (under
+          three it waits for the control stream's next acknowledgment: 8c); the GOAWAY's end is now an
           offset past everything written there (`.control_sent`). The client's CANCEL_PUSH of an ID at or past the next
           one - past MAX_PUSH_ID (7.2.3-7) or never promised (7.2.3-8) - is H3_ID_ERROR; of a promised one it ends the
           push (our side reset unless over, 7.2.3-2#2/#3; its answer dropped); its STOP_SENDING on a push stream
@@ -8212,6 +8216,126 @@ and the approved architecture review of that day, section 1):
           h3ossl peer's, removed push long before) - takes two pushes from httpasm-serve, its own HTTP/3 and QPACK
           reading every PUSH_PROMISE, push stream and pushed answer (`tests/interop/h3push.py`, run.sh's peer
           `aioquic`); every class beside on both backends, 14 tests under glibc's checked allocator.
+      - **8c, the proof** (done 2026-12-09). Push held to the gates every step's code is held to, in two commits
+        (7a2f146b: the coverage gate's answers; then mutation testing's and the fuzzing campaign's, and two bugs fixed).
+        - *The coverage gate:* 8a's and 8b's CI runs passed every suite and failed only the gate - one marker of 7d's
+          (the writer skips an empty Alt-Svc value before the field-value scan, so the scan's empty-value branch never
+          runs there: listed, e3a81be4) and 23 HTTP/3 push markers. Every one a test can reach now runs - 13 HTTP/3 push
+          tests more and 2 HTTP/2 ones - four of them built on `QuicUdpClient.TakeUntil`: the client takes the server's
+          datagrams and sends nothing, so its next packet carries the acknowledgments it owes with the test's own frame,
+          the ACK first (the core writes it first in every packet).
+          - The late event of 8b's events-by-ID fix, which no test had run: one client packet acknowledges, in sending
+            order, a request stream's posted PUSH_PROMISE and its push's whole answer, then stops the request. The core
+            walks acknowledged packets in sending order and tells news per stream in the order streams joined its list,
+            and the driver runs the engine after each datagram: the request's STOP_SENDING comes first and cancels the
+            push (its parent ended unfinished; its stream freed), and the push's ACKED, queued before the engine read
+            either, names nothing - ignored. Negative control: with the branch gone (the event taken for the control
+            stream's, as 8b first read our streams' events), the test fails under the checked allocator on both backends
+            - the CANCEL_PUSH chunk freed in flight goes again as MALLOC_PERTURB_'s 0xA5 octets once the test loses the
+            server's datagrams for 20 ms - and passes under the plain one (the freed octets survive): hence
+            Heap=checked, and mutation testing's heap judge for it.
+          - `h3_stream_fail`'s push branches: a client limit of 190 octets (RFC 9114 4.2.2's count) admits a promise
+            (176) and a small answer (154) but no 500 (209), so an answer and the 500 standing in for it both refused
+            fail the stream - a request's pushes are cancelled with it, and a push fails as a request does, CANCEL_PUSH
+            before its reset.
+          - The writes the core refuses for want of a segment (`config.segments` 1): a posted promise behind an
+            unacknowledged 100 Continue, a CANCEL_PUSH behind the stop's unacknowledged GOAWAY - each written by that
+            acknowledgment.
+          Three checks no caller can make true were removed (`h3_promise`'s empty stream list, `h3_promise_flush`'s and
+          `h3_control_flush`'s empty chunk; each function states the precondition its callers keep). Listed: three races
+          worded as their HTTP/2 twins (h3_dispatch's X_PUSHING, ha_h3_push's compare-exchange and queue retry - two of
+          them ran on CI's runner and not locally), three rare (an acknowledgment ending inside the CANCEL_PUSH chunk in
+          flight, a 2 GiB promise, the cancel chunk's realloc failure).
+        - *Mutation testing* (`mutants8.py`; 161 mutants over 8a's and 8b's code - h2.asm's push, h3.asm's,
+          exchange.asm's `httpasm_exchange_push` and `ha_push_block`, server.asm's completions and drain - each judged
+          by the push tests on both backends, then the HTTP/2 or HTTP/3 suites, every Heap=checked test under the
+          checked allocator, the fault program, nghttp2's and aioquic's clients): 125 caught at once. Of the 36 that
+          survived, 19 were gaps that tests now close - among them a push that outlives its settled request stream, the
+          GOAWAY sent again when only the CANCEL_PUSH chunk before it was acknowledged, 64 CANCEL_PUSH frames gathered
+          behind one in flight (a latent overflow the checked allocator sees), the GOAWAY's segment with three allowed,
+          HTTP/2's sweep of a stalled push, a FIN that closes a connection whose promises are answered, a push on a
+          promised exchange from another thread; 11 are equivalent and 3 rare, each explained beside its code (HT4,
+          PR14; X5, B1, B2, B4, B6, B11, B12; E4, CO1, QD3, QT6, QC1). Three (T1, QT5, QH7: a push stream's side ending
+          inside its handler) led to a bug:
+          - *An HTTP/3 answer refused for want of a segment was lost.* The core refuses a write with the same -1 on a
+            connection closing and on a stream whose writes are all unacknowledged (`config.segments`, no minimum); 7c's
+            `h3_answer` read every refusal as the first - the block freed, our side marked done, the client never
+            answered. The default 8 never meets it (a request stream makes three writes at most); 1 or 2 did, behind an
+            unacknowledged 100 Continue or PUSH_PROMISE chunk. The stop's GOAWAY had the same flaw behind a CANCEL_PUSH
+            chunk: taken for "cannot go", never sent. Now the connection's state (`httpasm_quic_state`) tells them
+            apart: an open connection's answer waits whole for the stream's next acknowledgment (`H3Q_ANSWER_WAITING`,
+            `h3_answer_flush`), its GOAWAY for the control stream's (`H3C_GOAWAY_WAITING`, `h3_goaway_flush`, its end
+            counted when it is written, before the CANCEL_PUSH frames gathered meanwhile); a closing connection's keeps
+            7c's path. `H3PushTests.AnswersBehindItsContinueOnOneSegment`,
+            `AnswersAPostedPageBehindItsPromiseOnOneSegment`
+             and `SendsItsGoawayBehindACancelPushOnOneSegment` (one segment a stream, the client holding its
+            acknowledgments) show each write waiting, then going - and the stream or the stop then settling at once.
+          A second run took the 19 gaps' mutants, T1, QT5 and QH7, and 22 new ones over the fixes' own paths (W: the
+          waiting answer; G2-G9: the waiting GOAWAY; H2E: HTTP/2's early answer, below). Eight survived tests that had
+          missed their premise; the tests were strengthened until those mutants failed them:
+          - *T2 and QR1* (a push keeping its settled request stream's address) show only when a later stream is made at
+            that address. Streams are calloc'd, and glibc 2.39's calloc takes nothing from the thread cache: a freed
+            stream is never the next one made while that cache has room. The test now runs 24 rounds, so seven frees
+            fill the cache and later streams land where settled ones were
+            (`KeepsEveryPushWhoseRequestSettledWhenLaterRequestsDropTheirOwn`).
+          - *QF2* (a later PUSH_PROMISE chunk's end counted from 0) shows only when that chunk is acknowledged in parts;
+            the congestion window the first chunk grew took the second whole. Its client now takes 16 KiB of a stream
+            before it gives more credit.
+          - *QT3 and QM1* (a deferred or posted push not counted as owed) took the owed-answer count below 0: the close
+            stayed prompt, but the ended connection stayed a zombie no answer releases, and the stop waited out its 5 s
+            grace for it. The stop's own time is measured now, and so is W4's (a written answer's flag left set: its
+            FIN's acknowledgment went to write it again, and the stream never settled).
+          - *H2E5 and H2E7* (an answered-early request's END_STREAM dropped) sent RST_STREAM NO_ERROR after the early
+            answer's END_STREAM, a frame on a closed stream - which another stream's read had kept aside; it is read
+            first now.
+          The rest of the new ones change no run - W2 and G3 (a closing connection's refusal kept waiting: nothing
+          acknowledges, its end frees all), W6 (a stopped stream's flag: it settles at once), G7 (the GOAWAY's end left
+          in place: nothing passes the GOAWAY while it waits) equivalent, G5 rare (CO1's twin) - and T1, QT5 and QH7 are
+          rare now: only a connection closing inside a handler ends a push's side there. Two more came with the early
+          answer's glitch charge (below): H2E8 (the charge skipped) caught, H2E9 (going on after the spent budget's
+          GOAWAY: a window a closing connection's peer cannot use) equivalent. In all, 185 mutants: 162 caught, 16
+          equivalent, 7 rare - each of the 23 explained beside its code.
+        - *Fuzzing* (two hours each at once on CPUs of their own, 2026-12-09): the server fuzzer (HTTP/2 push: its "/p"
+          targets pushed, "/pu" left to cancel) ran 38.6 million inputs and ended with LeakSanitizer's report: 47,063
+          objects of about 30 octets from `h2_send_out`'s copy of an answer's waiting body. One input of the 2,202 in
+          its corpora leaked alone - SETTINGS_INITIAL_WINDOW_SIZE 1, then two field sections past max_head on one
+          stream.
+          - *M1's HTTP/2 answered a stream answered early again.* The first section gets 431 (an early answer: the
+            request never reaches a handler), its body waiting on the window of 1; the second, on the same stream, is
+            its trailer section - and a trailer section past max_head was answered 431 too: a second final HEADERS (RFC
+            9113 8.1 allows one), its body replacing the first's waiting copy, which leaked. DATA did the same: past
+            max_body a stream answered early (413, 417, 431) got 413 again, once a frame. Now such a stream takes the
+            rest of its body unread - counted still against a declared content-length, past which it is malformed
+            whoever answered (RFC9113-8.1.1-3) - and its trailers end it, or without END_STREAM break it
+            (PROTOCOL_ERROR): never a second answer. Past max_body each such frame is a glitch, as its 413 was: a client
+            that keeps sending a body it was told is too large - the early answer's own body held back by a window it
+            never opens - ends its connection with ENHANCE_YOUR_CALM once the budget is spent
+            (`Http2FrameTests.RefusesGlitchFloods`' "refused-body"), as it did before.
+            `Http2FrameTests.AnswersAStreamAnsweredEarlyOnce` (trailers past the limit with and without END_STREAM, DATA
+            past max_body, DATA past the content-length) failed in all three of its first cases before; the input is a
+            seed (`tests/fuzz/seeds/server/h2-answered-early-twice`), and none of the 2,209 corpus inputs leaks now.
+            HTTP/3 never had it: its early answer stops the request's reading.
+          The QUIC server fuzzer (bit 5's MAX_PUSH_ID 63, /100-/199 pushed, from /150 left to cancel) ran 26,258
+          connections - three a second, each a handshake and its exchanges on loopback - and found nothing. Both corpora
+          minimized into the committed ones: the server's 300 inputs became 524, the QUIC server's 163 became 291.
+        - *What push costs every answer, measured* (`benchmarks/ab.sh` and `benchmarks/quic.sh`, 2026-12-09: 006549ff -
+          7d, the last commit before push touched the library - against 8c's first part; the server's CPU time a
+          request, paired rounds of 10 s with the A/A twin, the new build's second process): HTTP/2 in the clear (h2load
+          -c64 -m32), the path push changed for every answer, 0.77 µs against 0.80 before, the twin 0.79 - not dearer.
+          HTTP/1.1 keep-alive, a path push never touched (the layout control), 3.94 against 3.90, the twin 3.96: the
+          build's layout alone moves both of the new build's processes by about 1%. HTTP/3 13-octet answers (quicbench's
+          new `QUICBENCH_H3=1` load: HTTP/3 instead of hq-interop) over ten more rounds 1.48 against 1.46, the twin 1.47
+          - the twin as far from the old build as the new build is (per-round medians +1.0% and +0.7%, the twins' own
+          rounds ±6% apart), the same shift as HTTP/1.1's. 1 MiB answers 1,815 against 1,767, the twin 1,669: an A/A gap
+          of 9% hides any difference there. What push put on every answer's path is a handful of tests a request
+          (`h3_answer`'s `.promising`, the acknowledgment's `promise_out` and `promising`, `h3_settle`'s PROMISED,
+          `h3_unlink`'s PUSHED, `ha_h3_event`'s `next_push` on our own streams' events; HTTP/2's promise-list test after
+          each handler) - some 0.1% of a request's 4,300 cycles, below what the machine resolves. The second part's
+          fixes, measured the same way (`ab-8c2`/`quic-8c2`: 49a101a4 against them, the server's CPU time a request,
+          medians, a b b2): HTTP/2 with a 1 KiB body on every request (`ab.sh`'s new h2-post scenario: one DATA frame
+          each, the frame's new HSF_ANSWERED test) 1.39 µs in all three, five rounds; HTTP/2 without bodies 0.78 in all
+          three; HTTP/3's 13-octet answers (each acknowledgment's two new flag tests) 1.465, 1.465 and 1.47 over ten
+          rounds; HTTP/1.1 keep-alive, the layout control, 3.87, 3.82 and 3.83 - nothing to see.
    9. **The client:** QUIC and HTTP/3 in the C ABI client - concurrent requests, resumption,
       0-RTT.
    10. **The flagship:** the batched paths measured and tuned against our HTTP/2 over TLS.

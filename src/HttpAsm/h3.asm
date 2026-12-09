@@ -594,7 +594,10 @@ ha_h3_event:
     jmp     .out
 .control_acked:
     ; (M4 step 8b) A CANCEL_PUSH chunk acknowledged whole is freed, and the frames that waited for it written (one
-    ; such write at a time: h3_control_flush).
+    ; such write at a time: h3_control_flush). (Only an acknowledgment that ends inside the chunk keeps it - the
+    ; coverage gate lists that branch rare: a chunk of a few hundred octets at most goes in one packet, and no test
+    ; places it at a packet's edge - so dropping the test below changes no run: mutation testing's E4 of step 8c, rare;
+    ; the PUSH_PROMISE chunk's twin is run whole by H3PushTests.WritesALargePostedPromiseInParts.)
     mov     rdi, [r12 + h3conn.cancels]
     test    rdi, rdi
     jz      .cancels_done
@@ -604,6 +607,12 @@ ha_h3_event:
     mov     qword [r12 + h3conn.cancels], 0
     call    free wrt ..plt
 .cancels_done:
+    ; (M4 step 8c) The stop's GOAWAY waiting for a segment (H3C_GOAWAY_WAITING) goes first - this acknowledgment may
+    ; have freed one - before the CANCEL_PUSH frames gathered meanwhile.
+    test    dword [r12 + h3conn.flags], H3C_GOAWAY_WAITING
+    jz      .cancelling
+    call    h3_goaway_flush
+.cancelling:
     cmp     qword [r12 + h3conn.cancelling], 0
     je      .goaway_acked
     call    h3_control_flush
@@ -654,6 +663,14 @@ ha_h3_event:
     je      .answer_acked
     call    h3_promise_flush
 .answer_acked:
+    ; (M4 step 8c) An answer that waits for a segment (H3Q_ANSWER_WAITING): this acknowledgment may have freed one - it
+    ; is written now (h3_answer_flush; refused again, it waits for the next). This acknowledgment cannot carry its FIN:
+    ; nothing of the answer went yet.
+    test    dword [r14 + h3stream.flags], H3Q_ANSWER_WAITING
+    jz      .answer_written
+    call    h3_answer_flush
+    jmp     .out
+.answer_written:
     ; The peer has the answer's first b octets; with the FIN, all of it: the block goes, our side is over.
     test    dword [r15 + httpasm_quic_event.flags], HTTPASM_QUIC_EF_FIN
     jz      .out
@@ -766,6 +783,8 @@ h3_settle:
     ; one without this check either: mutation testing's T1 of step 7c, equivalent. (M4 step 8b) Nor while a running
     ; handler holds it (H3Q_IN_HANDLER): a push stream reset during its handler - its PUSH_PROMISE dropped with the
     ; request stream's answer - stays on h3conn.promises, which h3_settle_promises walks when the handler returns.
+    ; (Since 8c only a connection closing inside the handler resets one there - an answer refused for want of a
+    ; segment waits - so no test meets it: mutation testing's T1 of step 8c, rare.)
     test    eax, H3Q_DEFERRED | H3Q_IN_HANDLER
     jnz     .out                            ; an answer is still to come, or the handler still holds it
     mov     ecx, eax
@@ -1245,7 +1264,10 @@ h3_continue_owed:
     call    httpasm_quic_stream_write       ; (a fresh side takes it; a closing connection's refusal loses nothing)
     ; (M4 step 8b) Its octets come before any PUSH_PROMISE chunk on the stream: a chunk's end, the offset its
     ; acknowledgment is judged against, counts them. (Counted even when a closing connection refused the write: such a
-    ; stream writes nothing more, and its end frees whatever it holds.)
+    ; stream writes nothing more, and its end frees whatever it holds. Left out, a chunk's end comes 4 octets early,
+    ; which only an acknowledgment ending in the chunk's last 4 octets meets - a packet's edge there; a chunk of a few
+    ; dozen octets goes in one packet, a large one's last packet carries far more: mutation testing's CO1 of step 8c,
+    ; rare.)
     add     qword [r14 + h3stream.sent], H3_CONTINUE_LENGTH
     mov     rdi, r13
     call    ha_qd_pend
@@ -1530,7 +1552,11 @@ h3_request_reset:
 ; section cancelled): its answer could go nowhere. An answer another thread owes is detached (H3Q_CANCELLED: dropped
 ; when it comes, the stream freed then). (M4 step 8b) PUSH_PROMISE frames not written yet go with the side: their
 ; pushes are cancelled (h3_promises_dropped). A push stream's side ends here too - the client's STOP_SENDING, or our own
-; reset of it (h3_push_end) - its request read from the start.
+; reset of it (h3_push_end) - its request read from the start. (M4 step 8c) An answer waiting for a segment goes with
+; the block, never written (H3Q_ANSWER_WAITING cleared: no acknowledgment comes after the core's reset to write it).
+; (Left set, nothing differs: an answer is only given once the request was read whole, so such a stream settles
+; here at once and no later event finds it - mutation testing's W6 of step 8c, equivalent; cleared for the flags'
+; truth.)
 ;   In: r12 = the state, r13 = the connection, r14 = the stream (on the list). Keeps rbx, rbp, r12-r15. Clobbers the
 ;   caller-saved registers.
 ; -----------------------------------------------------------------------------
@@ -1538,6 +1564,7 @@ align 16
 h3_request_stopped:
     sub     rsp, 8
     or      dword [r14 + h3stream.flags], H3Q_DONE_SENDING
+    and     dword [r14 + h3stream.flags], ~H3Q_ANSWER_WAITING
     mov     rdi, [r14 + h3stream.answer]
     mov     qword [r14 + h3stream.answer], 0
     call    free wrt ..plt
@@ -1888,10 +1915,31 @@ h3_answer:
     call    free wrt ..plt                  ; (free(NULL) does nothing)
     jmp     .written
 .refused:
-    ; (The core refuses an answer's write only on a connection already closing - a side the peer stopped was marked
-    ; done by h3_request_stopped first, and detached when its answer was owed - and a closing connection's stop skips
-    ; it, its end freeing the stream either way: leaving our side unmarked here changes nothing, mutation testing's AN20
-    ; of step 7c, equivalent.)
+    ; (M4 step 8c) The core refuses a write on a connection closing or closed - and, the connection open, when every
+    ; segment of the stream is in use (config.segments: writes not acknowledged yet, the 100 Continue's or a
+    ; PUSH_PROMISE chunk's; a request stream makes three writes at most, so only under three segments). Until 8c both
+    ; were read as the closing connection's: the answer was lost, its side marked done, the client never answered.
+    ; Now an open connection's answer waits whole for the stream's next acknowledgment, which writes it
+    ; (h3_answer_flush) - as the PUSH_PROMISE and CANCEL_PUSH chunks wait - the PUSH_PROMISE frames it carries with it.
+    mov     rdi, [r13 + qconn.quic]
+    call    httpasm_quic_state              ; (rbp and r15, the write's length and start, kept: callee-saved)
+    cmp     eax, HTTPASM_QUIC_STATE_CLOSING
+    jae     .closing
+    mov     rax, [rsp + A_BLOCK]
+    mov     [r14 + h3stream.answer], rax
+    mov     [r14 + h3stream.answer_start], r15
+    mov     [r14 + h3stream.answer_length], rbp
+    or      dword [r14 + h3stream.flags], H3Q_ANSWER_WAITING
+    mov     rdi, [r14 + h3stream.promising]
+    mov     qword [r14 + h3stream.promising], 0
+    call    free wrt ..plt                  ; (its frames are in the block now; free(NULL) does nothing)
+    jmp     .written
+.closing:
+    ; (A closing connection's - a side the peer stopped was marked done by h3_request_stopped first, and detached when
+    ; its answer was owed - and a closing connection's stop skips it, its end freeing the stream either way: leaving our
+    ; side unmarked here changes nothing, mutation testing's AN20 of step 7c, equivalent. Kept waiting instead, as a
+    ; full stream's answer, it would change nothing either: no acknowledgment comes on a closing connection, and its end
+    ; frees the stream and the block - mutation testing's W2 of step 8c, equivalent.)
     mov     rdi, [rsp + A_BLOCK]
     call    free wrt ..plt
     or      dword [r14 + h3stream.flags], H3Q_DONE_SENDING
@@ -1944,6 +1992,34 @@ h3_answer:
     add     rax, r8                         ; (r8 holds the length zero-extended: every caller wrote r8d, or a
     add     rax, 32                         ; small difference into r8)
     add     [rsp + 8 + A_SIZE], rax
+    ret
+
+; -----------------------------------------------------------------------------
+; h3_answer_flush: (M4 step 8c) an answer that waits for a segment (H3Q_ANSWER_WAITING: h3_answer found every segment of
+; the stream in use - the 100 Continue's and a PUSH_PROMISE chunk's writes not acknowledged, config.segments under
+; three) written now, with the FIN: the stream's acknowledgments call it, one of which freed a segment. Its block stays
+; .answer, freed when its FIN is acknowledged as any answer's. Refused again, it waits for the next acknowledgment: a
+; closing connection sends nothing more and none comes - its end frees the stream and the block (as h3_answer leaves
+; a closing connection's answer to it: mutation testing's AN20 of step 7c).
+;   In: r12 = the state, r13 = the connection, r14 = the stream (H3Q_ANSWER_WAITING). Keeps rbx, rbp, r12-r15. Clobbers
+;   the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+h3_answer_flush:
+    sub     rsp, 8
+    mov     rdi, [r13 + qconn.quic]
+    mov     rsi, [r14 + h3stream.id]
+    mov     rdx, [r14 + h3stream.answer_start]
+    mov     rcx, [r14 + h3stream.answer_length]
+    mov     r8d, 1                          ; the FIN
+    call    httpasm_quic_stream_write
+    test    eax, eax
+    jnz     .out                            ; still no segment free: the next acknowledgment tries again
+    and     dword [r14 + h3stream.flags], ~H3Q_ANSWER_WAITING
+    mov     rdi, r13
+    call    ha_qd_pend
+.out:
+    add     rsp, 8
     ret
 
 ; -----------------------------------------------------------------------------
@@ -2546,6 +2622,9 @@ h3_promises_dropped:
     push    r15
     push    rbx
     sub     rsp, 8                          ; two pushes + 8: aligned for the calls
+    ; (Cleared, the flag spares its later readers a second walk - which would find no frames left and no push tied to
+    ; the stream, each .parent cleared as it is cancelled below, and no new push can be tied to a stream whose side
+    ; ended: mutation testing's QD3 of step 8c, equivalent.)
     and     dword [r14 + h3stream.flags], ~H3Q_PROMISED     ; (once: every push tied to it is cancelled below)
     mov     rdi, [r14 + h3stream.promising]
     mov     qword [r14 + h3stream.promising], 0
@@ -2603,10 +2682,16 @@ h3_settle_promises:
     inc     dword [r13 + qconn.deferred]
     jmp     .advance
 .cancel:
+    ; (h3_push_cancel frees the stream at once - H3Q_IN_HANDLER cleared above, its request read from the start, its
+    ; side done by the reset - so nothing reads this state after the store: mutation testing's QT6 of step 8c,
+    ; equivalent; kept for the meaning, as h2_settle's.)
     mov     dword [r14 + h3stream.exchange + exchange.state], X_RESPONDED
     mov     rdi, r14
     call    h3_push_cancel
     jmp     .advance
+    ; .answered: (a push its handler answered is still sending - the settle frees nothing then, its acknowledgment's
+    ; does - unless its side ended inside the handler, which since 8c only a connection closing there brings:
+    ; mutation testing's QT5 of step 8c, rare.)
 .answered:
     mov     rdi, r14
     call    h3_settle
@@ -2633,6 +2718,9 @@ align 16
 h3_push_cancel:
     push    r14                             ; one push: rsp aligned for the calls
     mov     r14, rdi
+    ; (A push whose side is over is freed or detached at once, so only a handler's list can still hold one - its side
+    ; ended inside the handler, which only a connection closing then brings - where the CANCEL_PUSH's write is refused
+    ; anyway: dropping this skip changes no run, mutation testing's QC1 of step 8c, equivalent.)
     test    dword [r14 + h3stream.flags], H3Q_DONE_SENDING
     jnz     .ended
     mov     rsi, [r14 + h3stream.push_id]
@@ -2916,6 +3004,9 @@ ha_h3_push:
     call    h3_promise
     test    eax, eax
     jnz     .refused
+    ; (Held by the handler until it returns: h3_settle frees no stream so marked. It matters only when the push's
+    ; side ends inside the handler, which since 8c only a connection closing there brings - mutation testing's QH7
+    ; of step 8c, rare; PU7, HTTP/2's twin, whose streams end inside a handler more ways, is caught.)
     or      dword [rbx + h3stream.flags], H3Q_IN_HANDLER
     mov     dword [rbx + h3stream.exchange + exchange.state], X_IN_HANDLER
     mov     rax, [r12 + h3conn.promises]
@@ -3561,7 +3652,8 @@ ha_h3_end:
 ; 5.2-1), every request at or past it rejected from now on (h3_open_stream: RFC9114-5.2-2#1, #2). The frame sits in
 ; the control stream's own room after the opening (the core reads it until acknowledged); its acknowledgment tells the
 ; stop the client knows which requests were processed (RFC 9114 5.2), before the connection closes. A connection that
-; cannot send it (failed, closing) has nothing to wait for.
+; cannot send it (failed, closing) has nothing to wait for. (M4 step 8c) One whose control stream has no segment free
+; (config.segments under three) keeps it made and writes it at the stream's next acknowledgment (h3_goaway_flush).
 ;   In: r13 = the connection (its HTTP/3 state open). Keeps rbx, rbp, r12-r15. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 global ha_h3_goaway:function hidden (ha_h3_goaway.end - ha_h3_goaway)
@@ -3581,6 +3673,7 @@ ha_h3_goaway:
     mov     edx, HTTPASM_H3_FRAME_GOAWAY
     mov     rcx, rax
     call    httpasm_h3_write_value
+    mov     [r12 + h3conn.goaway_length], eax   ; (M4 step 8c) kept for a write that must wait (h3_goaway_flush)
     mov     ecx, [r12 + h3conn.opening_length]
     lea     rdx, [r12 + h3conn.opening + rcx]
     ; (The GOAWAY's own octets count. Without them an acknowledgment of the opening that came after the stop began
@@ -3599,10 +3692,28 @@ ha_h3_goaway:
     call    httpasm_quic_stream_write
     test    eax, eax
     jz      .sent
-    ; (A connection already closing - a connection error's close - is the only one whose GOAWAY the core refuses; its
-    ; closing period ends it by itself, and the stop waits for every connection's end either way, so leaving it
-    ; "busy" here changes nothing but a second close the stop would not send: mutation testing's GW4 of step 7c,
-    ; equivalent.)
+    ; (M4 step 8c) Refused with the connection open: every segment of our control stream is in use (config.segments
+    ; under three: the opening not acknowledged yet, a CANCEL_PUSH chunk in flight) - until 8c this was taken for the
+    ; closing connection's refusal below and the GOAWAY never went (RFC 9114 5.2's notice lost). It waits for the
+    ; control stream's next acknowledgment (H3C_GOAWAY_WAITING: h3_goaway_flush), its offsets taken back until it goes -
+    ; .goaway_end none meanwhile, so no acknowledgment passes for the GOAWAY's. (An end left in place would be reached by
+    ; none either: nothing passes the GOAWAY on the stream while it waits, so an acknowledgment reaches only octets
+    ; written before it - mutation testing's G7 of step 8c, equivalent; none says so plainly.)
+    mov     rdi, [r13 + qconn.quic]
+    call    httpasm_quic_state
+    cmp     eax, HTTPASM_QUIC_STATE_CLOSING
+    jae     .cannot_go
+    mov     eax, [r12 + h3conn.goaway_length]
+    sub     [r12 + h3conn.control_sent], rax
+    mov     qword [r12 + h3conn.goaway_end], -1
+    or      dword [r12 + h3conn.flags], H3C_GOAWAY_WAITING
+    jmp     .out
+.cannot_go:
+    ; (A connection already closing - a connection error's close - has its closing period end it by itself, and the stop
+    ; waits for every connection's end either way, so leaving it "busy" here changes nothing but a second close the stop
+    ; would not send: mutation testing's GW4 of step 7c, equivalent. Kept waiting as a full stream's GOAWAY would
+    ; change nothing either - no acknowledgment comes on a closing connection to write it, and its end ends the wait:
+    ; mutation testing's G3 of step 8c, equivalent.)
     or      dword [r12 + h3conn.flags], H3C_GOAWAY_ACKED    ; it cannot go (failed, closing): nothing to wait for
     jmp     .out
 .sent:
@@ -3612,6 +3723,41 @@ ha_h3_goaway:
     pop     r12
     ret
 .end:
+
+; -----------------------------------------------------------------------------
+; h3_goaway_flush: (M4 step 8c) the stop's GOAWAY that waits for a segment of our control stream (H3C_GOAWAY_WAITING:
+; ha_h3_goaway found every one in use) written now - its octets still after the opening's in .opening - with its end on
+; the stream counted from everything written there before it (CANCEL_PUSH chunks that went first included), which its
+; acknowledgment is judged against. Refused again, it waits for the next acknowledgment: a closing connection sends
+; nothing more and none comes - its end frees it, and the stop waits for every connection's end either way (as
+; ha_h3_goaway's own refusal there, mutation testing's GW4 of step 7c). Its octets counted on the stream (.control_sent)
+; place the CANCEL_PUSH chunks written after it: left out, their ends come the GOAWAY's few octets early, which only an
+; acknowledgment ending within a chunk's last octets meets - mutation testing's G5 of step 8c, rare (CO1's twin).
+;   In: r12 = the state, r13 = the connection (H3C_GOAWAY_WAITING). Keeps rbx, rbp, r12-r15. Clobbers the caller-saved
+;   registers.
+; -----------------------------------------------------------------------------
+align 16
+h3_goaway_flush:
+    sub     rsp, 8
+    mov     rdi, [r13 + qconn.quic]
+    mov     rsi, [r12 + h3conn.control]
+    mov     eax, [r12 + h3conn.opening_length]
+    lea     rdx, [r12 + h3conn.opening + rax]
+    mov     ecx, [r12 + h3conn.goaway_length]
+    xor     r8d, r8d
+    call    httpasm_quic_stream_write
+    test    eax, eax
+    jnz     .out                            ; still no segment free: the next acknowledgment tries again
+    and     dword [r12 + h3conn.flags], ~H3C_GOAWAY_WAITING
+    mov     eax, [r12 + h3conn.goaway_length]
+    add     rax, [r12 + h3conn.control_sent]
+    mov     [r12 + h3conn.goaway_end], rax  ; the stream's octets with it: its acknowledgment reaches here
+    mov     [r12 + h3conn.control_sent], rax
+    mov     rdi, r13
+    call    ha_qd_pend
+.out:
+    add     rsp, 8
+    ret
 
 ; -----------------------------------------------------------------------------
 ; ha_h3_busy: whether a stopping connection must stay open - its GOAWAY not acknowledged yet (ha_h3_goaway), or an

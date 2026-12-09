@@ -993,7 +993,8 @@ struc h3conn
     .control_sent:      resq 1  ; the octets written on our control stream: the opening, CANCEL_PUSH chunks, the
                                 ; GOAWAY - the next write's offset, which its acknowledgment is judged against
     .pushes:            resd 1  ; push streams on .streams (HA_H3_PUSHES at most)
-    .pad0:              resd 1
+    .goaway_length:     resd 1  ; (M4 step 8c) the GOAWAY's octets in .opening after the opening's, while its write
+                                ; waits for a segment (H3C_GOAWAY_WAITING)
     .held:              resd 1  ; .hold's octets
     .opening_length:    resd 1  ; .opening's octets
     .hold:              resb H3_HOLD    ; the peer's decoder-stream instruction not whole yet (our encoder's input)
@@ -1006,6 +1007,10 @@ H3C_FAILED          equ 0x0004  ; a connection error closed it: nothing more is 
 H3C_MAX_PUSH        equ 0x0008  ; a MAX_PUSH_ID came (.max_push)
 H3C_GOAWAY_ACKED    equ 0x0010  ; (the stop) the client acknowledged our GOAWAY (or it could not be sent: nothing to wait
                                 ; for) - the connection may close once its exchanges end
+H3C_GOAWAY_WAITING  equ 0x0020  ; (M4 step 8c) the stop's GOAWAY is made (.goaway_length octets after the opening's) and
+                                ; its write waits for a segment of our control stream - every one in use, config.segments
+                                ; under three; the control stream's next acknowledgment writes it, before any
+                                ; CANCEL_PUSH frames that gathered meanwhile
 
 ; One write on our decoder stream: this header, then its octets - filled as .pending, then written and kept until the
 ; peer acknowledges its last octet (the core reads the octets again until then: it never copies them).
@@ -1046,6 +1051,8 @@ struc h3stream
                                 ; four pseudo-fields and the caller's), which its PUSH_PROMISE encodes
     .answer:            resq 1  ; the answer's block - HEADERS, DATA's head, the body - ours until its FIN is
                                 ; acknowledged or our side is reset, or 0
+    .answer_start:      resq 1  ; (M4 step 8c) while the answer waits for a segment (H3Q_ANSWER_WAITING): where in
+    .answer_length:     resq 1  ; .answer its write begins (after the block's head room) and its octets
     ; (M4 step 8b) Server push. A push stream (H3Q_PUSHED) is ours, unidirectional, opened at its promise: .id its
     ; QUIC stream, .fields its promised request's block (ha_push_block), its reading over from the start.
     .push_id:           resq 1  ; a push stream's push ID
@@ -1059,7 +1066,9 @@ struc h3stream
                                 ; or 0: carried by its answer, or written as one chunk
     .promise_out:       resq 1  ; a request stream's PUSH_PROMISE chunk written and not acknowledged (its .end the
                                 ; stream's offset past it), or 0: one at a time, so a request stream keeps three
-                                ; writes at most (100 Continue, promises, the answer) whatever config.segments is
+                                ; writes at most (100 Continue, promises, the answer); under three segments
+                                ; (config.segments) a write that finds none free waits for an acknowledgment - a
+                                ; chunk's (h3_promise_flush) and, since M4 step 8c, the answer's (H3Q_ANSWER_WAITING)
     .sent:              resq 1  ; the octets written on a request stream before its answer (100 Continue, promise
                                 ; chunks): the next chunk's offset
     .request:           resb httpasm_request_size
@@ -1091,6 +1100,11 @@ H3Q_IN_HANDLER      equ 0x10000 ; (8b) a push stream the running handler promise
                                 ; until h3_settle_promises settles it after the handler, as the handler holds it
 H3Q_PROMISED        equ 0x20000 ; (8b) a request stream pushes were promised on: some push stream's .parent names it,
                                 ; released when it settles, cancelled when its side ends unfinished
+H3Q_ANSWER_WAITING  equ 0x40000 ; (M4 step 8c) the answer is made (.answer, .answer_start, .answer_length) and its write
+                                ; waits for a segment - every one of the stream's in use by writes not acknowledged yet
+                                ; (100 Continue, a PUSH_PROMISE chunk: config.segments under three); the stream's next
+                                ; acknowledgment writes it (h3_answer_flush). Before 8c such a refusal was read as a
+                                ; closing connection's and the answer was lost
 
 ; ---- functions shared between the driver's files ----
 extern ha_date_format       ; (rdi = 32-octet buffer) -> the current IMF-fixdate, rax = its second

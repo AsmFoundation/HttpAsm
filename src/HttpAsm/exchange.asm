@@ -726,6 +726,9 @@ align 16
 httpasm_exchange_push:
     test    rsi, rsi
     jz      .none
+    ; Answerable: in its handler, or deferred. (Off the handler ha_h2_push and ha_h3_push compare-and-exchange
+    ; X_DEFERRED for X_PUSHING before they act, so every other state is refused there too; this answers first, before
+    ; the version's code reads the exchange's stream - mutation testing's X5 of step 8c, equivalent.)
     mov     eax, [rdi + exchange.state]
     cmp     eax, X_IN_HANDLER
     je      .answerable
@@ -783,7 +786,11 @@ ha_push_block:
     push    r15
     sub     rsp, PB_FRAME
     mov     r12, rsi                        ; the promised request
-    ; The method and the target: given, and not empty (the rules judge them further).
+    ; The method and the target: given, and not empty (the rules judge them further). (The emptiness
+    ; tests here, the authority's and the scheme's below only refuse sooner, before the block is
+    ; copied: the version's request rules refuse an empty :method, :path, :authority or :scheme as
+    ; well - mutation testing's B1, B2, B4 and B6 of step 8c, equivalent. The NULL tests are not:
+    ; a copy from NULL.)
     cmp     qword [r12 + httpasm_request.method], 0
     je      .refused
     cmp     dword [r12 + httpasm_request.method_length], 0
@@ -794,7 +801,10 @@ ha_push_block:
     je      .refused
     ; The authority: the caller's, else the request pushed on's - one the client itself took this
     ; server to be authoritative for (RFC9113-8.4-8#1, RFC9114-4.6-9#1: a promise names such an
-    ; authority). Empty is none: an empty :authority names no origin.
+    ; authority). Empty is none: an empty :authority names no origin. (A request's NULL authority
+    ; comes with a length of 0, which .authority's length test refuses too - the pointer test names
+    ; the case and keeps the length from being read alone: mutation testing's B11 of step 8c,
+    ; equivalent; the scheme's twin below, B12, likewise.)
     mov     rax, [r12 + httpasm_request.authority]
     mov     ecx, [r12 + httpasm_request.authority_length]
     test    rax, rax

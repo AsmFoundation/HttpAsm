@@ -472,7 +472,8 @@ internal sealed unsafe class QuicUdpClient : IDisposable
     /// packet, the ACK first (the core's order). The client's timers do not run meanwhile: a wait past the server's probe
     /// timeout (some 26 ms on loopback, its max_ack_delay mostly) brings the server's probes, which are taken too.
     /// </summary>
-    /// <param name="done">The condition, judged before each wait.</param>
+    /// <param name="done">The condition, judged before each wait - and at least every 5 ms, so a condition on what
+    /// another thread does (a handler that ran) is seen even when no datagram comes after it.</param>
     /// <param name="timeoutMs">How long it may take.</param>
     /// <param name="what">What is waited for, for the timeout's message.</param>
     /// <exception cref="InvalidOperationException">The client moved: two sockets would need reading (use
@@ -496,8 +497,9 @@ internal sealed unsafe class QuicUdpClient : IDisposable
                     + $"({Received.Count} datagrams in, {Strays} strays, {Dropped} dropped)");
             }
 
-            // Socket.Poll's timeout is in microseconds, as Now is.
-            if (socket.Poll((int)Math.Min(end - now, int.MaxValue), SelectMode.SelectRead))
+            // Socket.Poll's timeout is in microseconds, as Now is. A wait of 5 ms at most: the condition may turn on a
+            // handler's thread after the last datagram came, and the next one may be the server's probe, or none.
+            if (socket.Poll((int)Math.Min(end - now, 5_000), SelectMode.SelectRead))
             {
                 while (socket.Available > 0)
                 {
@@ -505,6 +507,23 @@ internal sealed unsafe class QuicUdpClient : IDisposable
                     TakeRead(buffer[..n], MakePath((IPEndPoint)socket.LocalEndPoint!, (IPEndPoint)from));
                 }
             }
+        }
+    }
+
+    /// <summary>(M4 step 8c) Takes the server's datagrams for a while, sending nothing (<see cref="TakeUntil"/> with no
+    /// condition but the time): a test that shows something the server does NOT send while the client acknowledges
+    /// nothing - a write that waits for a segment - or that loses a stretch of the server's datagrams on purpose
+    /// (<see cref="DropIncoming"/> judges each).</summary>
+    /// <param name="ms">How long.</param>
+    public void TakeFor(int ms)
+    {
+        try
+        {
+            TakeUntil(() => false, ms, "nothing");
+        }
+        catch (TimeoutException)
+        {
+            // the time is up: what was waited for was the time itself
         }
     }
 

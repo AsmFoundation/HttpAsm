@@ -39,7 +39,14 @@ public sealed class H2PushTests
     /// rules hold the rest: no padding, so its octets are trivially zero (6.6-4.8#1); nothing but HEADERS on the promised
     /// stream until its HEADERS went (5.1-7.4.4: "reserved (local)").)
     /// </summary>
+    /// <remarks>(M4 step 8c) Tagged Heap=checked: its handler answers the promise at once, which closes the promised
+    /// stream while the handler still runs (a promised stream has no request to wait for: HSF_END_RECEIVED from its
+    /// making), and HSF_IN_HANDLER makes that close detach it for h2_settle to free after the handler. Mutation testing's
+    /// PU7 left the stream unmarked: freed at once, still on h2.promises, which h2_settle then walked - freed memory that
+    /// only the checked allocator's MALLOC_PERTURB_ makes visible (a fault, or a second free). Exchange copies the
+    /// request when it is made, so nothing this test reads afterwards is the library's.</remarks>
     [Fact]
+    [Trait("Heap", "checked")]
     [Requirement("RFC9113-8.4-5#1", "RFC9113-8.4-8#1", "RFC9113-8.4.1-4#1", "RFC9113-8.4.1-4#2", "RFC9113-8.4.1-5",
         "RFC9113-8.4.1-8", "RFC9113-6.6-4.4", "RFC9113-6.6-4.8#1", "RFC9113-6.6-7#1", "RFC9113-6.6-11#1", "RFC9113-6.6-11#2",
         "RFC9113-5.1.1-1#2", "RFC9113-5.1.1-2#1", "RFC9113-5.1-7.4.4")]
@@ -646,7 +653,10 @@ public sealed class H2PushTests
     /// Frames on an even stream the server never promised are on an idle stream (RFC 9113 5.1: ids only rise, so every
     /// even id at or past the next promise is idle): WINDOW_UPDATE and RST_STREAM there are connection errors
     /// PROTOCOL_ERROR (5.1-7.2.4#1), as they were before push for every even id past the client's last stream - and a
-    /// HEADERS on an even id is the client opening a server's stream, a PROTOCOL_ERROR too (5.1.1-1#1).
+    /// HEADERS on an even id is the client opening a server's stream, a PROTOCOL_ERROR too (5.1.1-1#1). An even stream
+    /// promised and closed since is no idle one: its WINDOW_UPDATE and RST_STREAM are a closed stream's, nothing - which
+    /// a PING's answer proves before the idle stream's frame goes (M4 step 8c: mutation testing's HI3 inverted the even
+    /// ids' rule, so stream 2's frames drew the GOAWAY, and the last GOAWAY this test reads passed it all the same).
     /// </summary>
     /// <param name="frame">Which frame on the idle even stream.</param>
     [Theory]
@@ -670,6 +680,9 @@ public sealed class H2PushTests
         Assert.Equal(200, c.ReadResponse(1).Status);
         Assert.Equal("one", Encoding.UTF8.GetString(c.ReadResponse(2).Body));
         c.SendU32(WindowUpdate, 2, 100);                // a closed promised stream: frames in flight are fine
+        c.SendU32(RstStream, 2, Cancel);
+        c.SendFrame(Ping, 0, 0, new byte[8]);           // the connection goes on: the PING's answer comes, no GOAWAY first
+        Assert.NotEqual(0, c.Expect(Ping, 0).Flags & Ack);
         switch (frame)
         {
             case "window":
@@ -783,8 +796,13 @@ public sealed class H2PushTests
         Assert.Equal([false], pushed);
     }
 
-    /// <summary>hq-interop (HTTP/0.9 over QUIC) has no push either, and a call with no promised request is refused on any
-    /// version (NULL).</summary>
+    /// <summary>hq-interop (HTTP/0.9 over QUIC) has no push either - whether the promise borrows the request's origin (an
+    /// hq-interop request names none, so that one has nothing to borrow) or names its own, when only the version can
+    /// refuse it - and a call with no promised request is refused on any version (NULL). Over HTTP/2 both promises are
+    /// made, and both, left unanswered, are cancelled (RST_STREAM CANCEL on streams 2 and 4).</summary>
+    /// <remarks>(M4 step 8c) The promise naming its own origin is mutation testing's X3: without httpasm_exchange_push's
+    /// version check an hq-interop exchange went on to HTTP/2's push - its hq stream read as an HTTP/2 stream, its QUIC
+    /// connection as a TCP one - which the borrowed-origin promise never reached (ha_push_block refused it first).</remarks>
     [Fact]
     public unsafe void PushesNothingOverHqInteropOrWithoutARequest()
     {
@@ -794,6 +812,7 @@ public sealed class H2PushTests
         using var server = new TestServer(x =>
         {
             pushed.Enqueue(x.PushRaw("GET", "/style.css") != 0);
+            pushed.Enqueue(x.PushRaw("GET", "/style.css", "localhost", "http") != 0);
             pushed.Enqueue(Native.ExchangePush(x.Pointer, null) != 0);
             x.Respond(200, "page");
         }, workers: 1, edit: quic.Options());
@@ -808,8 +827,19 @@ public sealed class H2PushTests
         using var c = new H2Connection(server.Port);
         c.SendRequest(1);
         Assert.Equal(200, c.ReadResponse(1).Status);
-        Assert.Equal([false, false, true, false], pushed);
-        Assert.Equal(Cancel, BinaryPrimitives.ReadUInt32BigEndian(c.ExpectOn(RstStream, 2).Payload)); // the HTTP/2 push: unanswered
+        Assert.Equal([false, false, false, true, true, false], pushed);
+        var reset = new HashSet<int>();                             // the HTTP/2 pushes: unanswered, both cancelled
+        while (reset.Count < 2)
+        {
+            H2Frame frame = c.ReadFrame() ?? throw new IOException("the server closed before both pushes' resets");
+            if (frame.Type == RstStream)
+            {
+                Assert.Equal(Cancel, BinaryPrimitives.ReadUInt32BigEndian(frame.Payload));
+                reset.Add(frame.Stream);
+            }
+        }
+
+        Assert.Equal([2, 4], reset.Order());
     }
 
     /// <summary>
@@ -1056,5 +1086,166 @@ public sealed class H2PushTests
         {
             server.Dispose();                                       // drain_queues: the promise, both answers, the zombie
         }
+    }
+
+    /// <summary>
+    /// (M4 step 8c) A promise owed an answer counts as one the connection owes (conn.deferred), as a deferred page does -
+    /// one its handler deferred ("handler") and one posted from another thread onto a deferred page ("thread"): once
+    /// every answer went, the count is back to 0, so the client's FIN ends the connection - GOAWAY (NO_ERROR, last
+    /// stream 1), then the close. Mutation testing's HT3 (h2_settle) and PM1 (ha_h2_promised) dropped the count: the
+    /// answers took it below 0, and the connection stayed open after the FIN for good - which the GOAWAY's read tells,
+    /// its socket's timeout ending it.
+    /// </summary>
+    /// <param name="where">"handler" or "thread": where the promise is made.</param>
+    [Theory]
+    [InlineData("handler")]
+    [InlineData("thread")]
+    public void ClosesAfterTheClientsFinOnceItsPromisesAreAnswered(string where)
+    {
+        Platform.RequireLinuxX64();
+        Exchange? page = null, promise = null;
+        using var server = new TestServer(x =>
+        {
+            if (where == "handler")
+            {
+                promise = x.Push("GET", "/later");
+                Assert.NotNull(promise);
+                Assert.Equal(0, promise.Defer());
+                x.Respond(200, "page");
+            }
+            else
+            {
+                Assert.Equal(0, x.Defer());
+            }
+
+            page = x;
+        }, workers: 1);
+        using var c = new H2Connection(server.Port);
+        c.SendRequest(1);
+        if (where == "handler")
+        {
+            Assert.Equal(200, c.ReadResponse(1).Status);
+        }
+        else
+        {
+            Assert.True(SpinWait.SpinUntil(() => page is not null, 5000), "the page's handler");
+            promise = page!.Push("GET", "/later");                  // posted from this thread
+            Assert.NotNull(promise);
+        }
+
+        Assert.Equal(0, promise!.Respond(200, "later"));            // from this thread: posted
+        Assert.Equal("later", Encoding.UTF8.GetString(c.ReadResponse(2).Body));
+        if (where == "thread")
+        {
+            Assert.Equal(0, page!.Respond(200, "page"));
+            Assert.Equal(200, c.ReadResponse(1).Status);
+        }
+
+        c.ShutdownSend();                                           // the client's FIN: nothing more comes
+        Assert.Equal((1u, NoError, 8), c.ReadGoAway());
+        Assert.Null(c.ReadFrame());                                 // then the close
+    }
+
+    /// <summary>
+    /// (M4 step 8c) A pushed answer is judged by the sweep as any answer is (Http2FrameTests.CancelsAnswersStuckOnTheir-
+    /// Windows, RFC9113-10.5-6#1): while the client opens promised stream 2's window step by step - 20,000 octets every
+    /// 100 ms, far past the 240 a second a stream must keep - it is never reset across several 300 ms windows; once the
+    /// client stops opening it, it is reset CANCEL within a few. Requests of another target keep the connection busy, so
+    /// the sweep runs (h2_touch). Mutation testing's PR13 left a promised stream's first window starting at the clock's 0
+    /// (judged stuck at the first sweep, however fast it moved); HT5 left it marked as in its handler after the handler
+    /// returned (the sweep passed it over for good - a client that never reads its pushes would pin the server's copies of
+    /// their bodies).
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9113-10.5-6#1")]
+    public void SweepsAPushOnlyOnceItStalls()
+    {
+        Platform.RequireLinuxX64();
+        byte[] big = new byte[400_000];
+        using var server = new TestServer(x =>
+        {
+            if (x.Target == "/")
+            {
+                x.Push("GET", "/big")?.Respond(200, big);
+            }
+
+            x.Respond(200, "page");
+        }, workers: 1, idleMs: 300);
+        using var c = new H2Connection(server.Port);
+        c.SendRequest(1);
+        c.SendU32(WindowUpdate, 0, 0x7FFF0000);                    // the connection's window is never the limit
+        int id = 3, pushed = 0;
+        bool reset = false;
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        while (clock.ElapsedMilliseconds < 1000)                    // moving: about ten steps of 20,000 octets
+        {
+            c.SendU32(WindowUpdate, 2, 20_000);
+            c.SendRequest(id, path: "/busy");
+            id += 2;
+            foreach (H2Frame frame in c.FramesWithin(100))
+            {
+                if (frame.Stream == 2 && frame.Type == Data)
+                {
+                    pushed += frame.Payload.Length;
+                }
+                else if (frame.Stream == 2 && frame.Type == RstStream)
+                {
+                    reset = true;
+                }
+            }
+        }
+
+        Assert.False(reset, "a moving push was reset");
+        Assert.True(pushed > 65_535, $"the push moved {pushed} octets");
+        Assert.True(pushed < big.Length, "the push ended before it could stall");
+        var stalled = System.Diagnostics.Stopwatch.StartNew();
+        while (!reset && stalled.ElapsedMilliseconds < 3000)        // stalled: its window opened no more
+        {
+            c.SendRequest(id, path: "/busy");
+            id += 2;
+            foreach (H2Frame frame in c.FramesWithin(50))
+            {
+                if (frame.Stream == 2 && frame.Type == RstStream)
+                {
+                    Assert.Equal(Cancel, BinaryPrimitives.ReadUInt32BigEndian(frame.Payload));
+                    reset = true;
+                }
+            }
+        }
+
+        Assert.True(reset, "the stalled push was never reset");
+    }
+
+    /// <summary>(M4 step 8c) From another thread, a push on a promised exchange - one deferred in its handler - answers
+    /// NULL at once (only a client's request pushes: a PUSH_PROMISE goes on a stream the client opened, RFC9113-8.4.1-1),
+    /// and an invalid promise (POST) answers NULL with the exchange left answerable: neither posts anything for the worker
+    /// to refuse later. HTTP/3's twin is H3PushTests.RefusesPushesFromAnotherThreadAtOnce; mutation testing's PU1 dropped
+    /// ha_h2_push's first check, and the nested promise was posted, its caller told it was made.</summary>
+    [Fact]
+    public void RefusesPushesFromAnotherThreadAtOnce()
+    {
+        Platform.RequireLinuxX64();
+        var ct = TestContext.Current.CancellationToken;
+        var results = new ConcurrentQueue<string>();
+        using var server = new TestServer(x =>
+        {
+            Exchange? p = x.Push("GET", "/style.css");
+            Assert.NotNull(p);
+            Assert.Equal(0, p.Defer());
+            Assert.Equal(0, x.Defer());
+            _ = Task.Factory.StartNew(() =>
+            {
+                results.Enqueue("nested " + (p.PushRaw("GET", "/nested") == 0 ? "null" : "taken"));
+                results.Enqueue("post " + (x.PushRaw("POST", "/no") == 0 ? "null" : "taken"));
+                results.Enqueue("promised answered " + p.Respond(200, "body{}"));
+                results.Enqueue("page answered " + x.Respond(200, "page"));
+            }, ct, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        }, workers: 1);
+        using var c = new H2Connection(server.Port);
+        c.SendRequest(1);
+        Assert.Equal("page", Encoding.UTF8.GetString(c.ReadResponse(1).Body));
+        Assert.Equal("body{}", Encoding.UTF8.GetString(c.ReadResponse(2).Body));
+        Assert.Equal(["nested null", "post null", "promised answered 0", "page answered 0"], results);
+        Assert.Equal([2], c.PromiseOrder);
     }
 }

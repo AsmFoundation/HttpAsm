@@ -7872,7 +7872,8 @@ uint32_t httpasm_server_workers(const httpasm_server *server);
  * stream - HEADERS, DATA, trailers - read whole before the handler runs, as HTTP/2's are (HTTP/2's
  * field rules, version 30, deferred and ring delivery included; requests that came in 0-RTT carry
  * HTTPASM_REQUEST_EARLY_DATA), its answer HEADERS (the static table alone) and DATA with the FIN;
- * httpasm_exchange_refuse resets the stream with H3_REQUEST_REJECTED. No server push yet.
+ * httpasm_exchange_refuse resets the stream with H3_REQUEST_REJECTED. (M4 step 8b) Server push:
+ * httpasm_exchange_push, PUSH_PROMISE on the request stream and the answer on a push stream.
  * A stop closes every QUIC connection (CONNECTION_CLOSE, NO_ERROR) once its exchanges are answered
  * or the grace ends - an HTTP/3 one after its GOAWAY (naming the first request it did not take)
  * is acknowledged, with H3_NO_ERROR. The UDP sockets stay open until their workers exit, and are then taken out of

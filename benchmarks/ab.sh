@@ -9,7 +9,8 @@
 # Environment: SERVER_CPUS (default 0-3), CLIENT_CPUS (default 8-15), WORKERS (default 4),
 # HELLO_IO_A and HELLO_IO_B (each tree's backend: epoll, the default, or uring), SCENARIOS (the
 # scenarios below to run, default "h1 h1-pipelined"; add h1-close for a change to connection
-# setup or teardown, h2 for one to HTTP/2's path). Needs wrk and h2load (nghttp2-client).
+# setup or teardown, h2 for one to HTTP/2's path, h2-post for one to its request bodies). Needs
+# wrk and h2load (nghttp2-client).
 #
 # A tree is a checkout whose samples/Hello and src/HttpAsm are built in Release: typically the
 # commit before a change (git worktree add --detach ../before <commit>) and the working tree.
@@ -22,6 +23,9 @@
 #   h2            h2load -c64 -m32: HTTP/2 in the clear with prior knowledge (the server takes
 #                 the client preface on any connection), 32 streams in flight per connection -
 #                 HPACK, the frames and the streams' path (not run by default; M4 step 7d)
+#   h2-post       h2 with a 1 KiB body on every request (h2load -d): POST's HEADERS, then one
+#                 DATA frame with END_STREAM - the request body's path, h2_data's (not run by
+#                 default; M4 step 8c)
 # Per run: requests per second, and the server's CPU time per request (utime + stime from
 # /proc, which stays meaningful when the load generator or the machine is the limit).
 #
@@ -47,7 +51,7 @@ client_cpus="${CLIENT_CPUS:-8-15}"
 workers="${WORKERS:-4}"
 scenarios="${SCENARIOS:-h1 h1-pipelined}"
 for scenario in $scenarios; do
-  case "$scenario" in h1|h1-pipelined|h1-close|h2) ;; *) echo "ab.sh: no scenario $scenario (h1, h1-pipelined, h1-close, h2)" >&2; exit 2;; esac
+  case "$scenario" in h1|h1-pipelined|h1-close|h2|h2-post) ;; *) echo "ab.sh: no scenario $scenario (h1, h1-pipelined, h1-close, h2, h2-post)" >&2; exit 2;; esac
 done
 
 for tree in "$tree_a" "$tree_b"; do
@@ -62,8 +66,12 @@ pids=()
 cleanup() {
   for p in "${pids[@]}"; do kill -TERM "$p" 2>/dev/null || true; done
   wait 2>/dev/null || true
+  rm -f "${post_body:-}"
 }
 trap cleanup EXIT
+# h2-post's body: 1 KiB of one octet, the same on every run (made here, removed by cleanup).
+post_body="$(mktemp)"
+head -c 1024 /dev/zero | tr '\0' 'x' > "$post_body"
 
 # start TREE PORT IO: one Hello server of that tree's build, in the background; $! names it
 # afterwards (taskset execs the server, so the process id is the server's). Called directly,
@@ -106,6 +114,11 @@ run() {
     text="$(taskset -c "$client_cpus" wrk -t8 -c256 -d"${seconds}s" -H "Connection: close" "http://127.0.0.1:$2/")"
     rps="$(echo "$text" | awk '/Requests\/sec/ {print $2}')"
     n="$(echo "$text" | awk '/requests in/ {print $1}')"
+  elif [ "$1" = h2-post ]; then
+    # (as h2, every request a POST carrying post_body: HEADERS, then a DATA frame with END_STREAM)
+    text="$(taskset -c "$client_cpus" h2load -t8 -c64 -m32 -D "$seconds" -d "$post_body" "http://127.0.0.1:$2/")"
+    rps="$(echo "$text" | awk '/^finished in/ {print $4}')"
+    n="$(echo "$text" | awk '/^requests:/ {print $8}')"
   elif [ "$1" = h2 ]; then
     # (h2load without --h1 on an http URI speaks HTTP/2 with prior knowledge; n is the answers
     # that succeeded, as in the pipelined run below)

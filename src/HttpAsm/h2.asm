@@ -2052,7 +2052,7 @@ h2_block_done:
 
 .trailers:
     test    rbp, rbp
-    jnz     .too_large
+    jnz     .trailers_too_large
     test    dword [rsp + B_FLAGS], H2_FLAG_END_STREAM
     jz      .malformed                      ; a second HEADERS must end the stream
     mov     rdi, [rsp + B_OUTPUT + httpasm_hpack_output.fields]
@@ -2070,6 +2070,22 @@ h2_block_done:
     call    h2_body_ended
     jmp     .out
 
+.trailers_too_large:
+    ; (M4 step 8c) A trailer section past max_head on a stream answered early (413, 417, 431 went out before the
+    ; request ended: HSF_ANSWERED - nothing is dispatched before END_STREAM, so an answered stream still reading is
+    ; an early one) is not answered 431 again: a second final HEADERS breaks RFC 9113 8.1, and the second answer's
+    ; body replaced the first's waiting copy, which was lost - the leak LeakSanitizer found at the end of 8c's
+    ; two-hour run of the server fuzzer. It ends the request (END_STREAM: h2_body_ended closes the stream once the
+    ; early answer is out too) or breaks it (no END_STREAM: malformed, as any trailers without it), dropped either
+    ; way: its block was decoded, so the tables stay in step.
+    test    dword [r13 + h2stream.flags], HSF_ANSWERED
+    jz      .too_large
+    test    dword [rsp + B_FLAGS], H2_FLAG_END_STREAM
+    jz      .malformed
+    or      dword [r13 + h2stream.flags], HSF_END_RECEIVED
+    mov     rdi, r13
+    call    h2_body_ended
+    jmp     .out
 .too_large:
     mov     esi, 431                        ; the field section past max_head (RFC9113-10.5.1-4)
     jmp     .refusal
@@ -2137,7 +2153,9 @@ HA_KEEP_TAIL h2_keep_tail, h2stream.trailer_count, h2stream.tail
 ; -----------------------------------------------------------------------------
 ; h2_data: DATA (RFC 9113 6.1): a request's body. The whole frame, padding included, counts
 ; against both receive windows; the octets go back with WINDOW_UPDATE once half a window was
-; consumed. A frame on a stream that cannot take it is still counted on the connection.
+; consumed. A frame on a stream that cannot take it is still counted on the connection. (M4
+; step 8c) A stream answered early takes the rest of its body unread, counted, never answered
+; again - each frame past max_body a glitch, as the 413 it earned before (.unread).
 ;   In: rbx = conn, r12 = h2. Clobbers every caller-saved register.
 ; -----------------------------------------------------------------------------
 align 16
@@ -2193,6 +2211,8 @@ h2_data:
     ; Onto the body, within max_body (413 beyond, RFC 9110 15.5.14).
     mov     rax, [r13 + h2stream.body_length]
     add     rax, r15
+    test    dword [r13 + h2stream.flags], HSF_ANSWERED
+    jnz     .unread                         ; (M4 step 8c) answered early: the rest is taken unread
     mov     rcx, [rbx + conn.worker]
     mov     rcx, [rcx + worker.server]
     cmp     rax, [rcx + server.max_body]
@@ -2241,6 +2261,39 @@ h2_data:
     mov     qword [r13 + h2stream.recv_unacked], 0
     mov     edi, [r13 + h2stream.id]
     call    h2_window_update
+    jmp     .out
+.unread:
+    ; (M4 step 8c) A stream answered early (413, 417, 431 before its request ended: HSF_ANSWERED - nothing is
+    ; dispatched before END_STREAM) takes the rest of its body unread: the refusal needs none of it, and a body past
+    ; max_body must not be answered 413 again - until 8c each DATA frame past it was: another final HEADERS on the
+    ; stream (RFC 9113 8.1 allows one), the first answer's waiting body (a copy) replaced and lost, the leak 8c's
+    ; server fuzzer found. Counted still against a declared content-length (more is malformed whoever answered,
+    ; RFC9113-8.1.1-3); its window given back as a kept body's is, so the client can reach its END_STREAM, which ends
+    ; the request (h2_body_ended closes the stream once the early answer is out too).
+    test    dword [r13 + h2stream.request + httpasm_request.flags], HTTPASM_REQUEST_CONTENT_LENGTH
+    jz      .unread_counted
+    cmp     rax, [r13 + h2stream.request + httpasm_request.content_length]
+    ja      .malformed
+.unread_counted:
+    mov     [r13 + h2stream.body_length], rax
+    ; Past max_body each frame is a glitch (h2_glitch), as the 413 it no longer earns was: a client that keeps sending a
+    ; body it was told is too large - the window given back each time, the early answer's own held back by the window
+    ; it never opens - ends its connection with ENHANCE_YOUR_CALM once the budget is spent, instead of sending forever.
+    ; (Going on after the spent budget's GOAWAY would only give a closing connection's peer a window it cannot use:
+    ; mutation testing's H2E9 of step 8c, equivalent.)
+    mov     rcx, [rbx + conn.worker]
+    mov     rcx, [rcx + worker.server]
+    cmp     rax, [rcx + server.max_body]
+    jbe     .unread_kept
+    call    h2_glitch
+    test    eax, eax
+    jnz     .out                            ; the budget is spent: the connection is ending
+.unread_kept:
+    test    dword [r12 + h2.frame_flags], H2_FLAG_END_STREAM
+    jz      .more_to_come
+    or      dword [r13 + h2stream.flags], HSF_END_RECEIVED
+    mov     rdi, r13
+    call    h2_body_ended
     jmp     .out
 .not_active:
     mov     edi, [r12 + h2.frame_stream]
@@ -2311,14 +2364,16 @@ h2_data:
 
 ; -----------------------------------------------------------------------------
 ; h2_body_ended: the request ended (END_STREAM on DATA or trailers): its content-length must
-; equal the DATA received (RFC9113-8.1.1-3), then the handler gets it.
+; equal the DATA received (RFC9113-8.1.1-3), then the handler gets it - unless the stream was
+; answered early (413, 417, 431): then it closes once that answer is out too, its body unread
+; ((M4 step 8c) h2_data's .unread and h2_block_done's .trailers_too_large end it here too).
 ;   In: rbx = conn, r12 = h2, rdi = stream. Clobbers every caller-saved register.
 ; -----------------------------------------------------------------------------
 align 16
 h2_body_ended:
     sub     rsp, 8
     test    dword [rdi + h2stream.flags], HSF_ANSWERED
-    jnz     .answered                       ; an early answer (413, 417) already went out
+    jnz     .answered                       ; an early answer (413, 417, 431) already went out
     test    dword [rdi + h2stream.request + httpasm_request.flags], HTTPASM_REQUEST_CONTENT_LENGTH
     jz      .dispatch
     mov     rax, [rdi + h2stream.body_length]
@@ -3257,6 +3312,9 @@ h2_settle:
     inc     dword [rbx + conn.deferred]
     jmp     .advance
 .cancel:
+    ; (The state stored first means nothing to anyone: h2_close frees the stream at once, HSF_IN_HANDLER cleared above,
+    ; and no reader of exchange.state comes between - mutation testing's HT4 of step 8c, equivalent; kept for the
+    ; meaning, as h3_settle_promises' store, whose push stream may outlive it.)
     mov     dword [r13 + h2stream.exchange + exchange.state], X_RESPONDED
     mov     edi, [r13 + h2stream.id]
     mov     esi, H2_CANCEL
@@ -3412,7 +3470,11 @@ h2_promise:
     call    httpasm_hpack_encode_bound
     lea     r15, [rax + 4]
     ; Every frame's room in the output first: the payload and a frame header for each frame -
-    ; one for every whole SETTINGS_MAX_FRAME_SIZE of it, and one more.
+    ; one for every whole SETTINGS_MAX_FRAME_SIZE of it, and one more. (Without the refusal
+    ; below a failed reservation shows only when a frame's own growth fails next - two allocation
+    ; failures in a row; after one, the first frame grows the output and the promise is made
+    ; where it is refused here: both answers the API allows, and the fault program fails one
+    ; allocation a run - mutation testing's PR14 of step 8c, rare.)
     mov     rax, r15
     xor     edx, edx
     mov     ecx, [r12 + h2.peer_frame]
