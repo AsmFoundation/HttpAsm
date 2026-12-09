@@ -683,6 +683,19 @@ public sealed partial class H3ServerTests
         await StopPromptly(server, client, TestContext.Current.CancellationToken);
     }
 
+    /// <summary>
+    /// (M4 step 8c, for CI run 48189454009) A client whose request streams take 16 KiB of an answer before the server needs
+    /// more credit (initial_max_stream_data_bidi_local; the harness's default is 256 KiB, past a 200,000-octet answer): such
+    /// an answer cannot all arrive in the pump that brings its head, so a stop as it comes is a stop of a stream still
+    /// receiving - which the core takes (0). With the default window the whole answer, its FIN included, could come in
+    /// that one pump on a fast machine, and the core then refuses the stop of a stream it has read whole (-1): CI's v2
+    /// io_uring suite met that once in eight runs.
+    /// </summary>
+    /// <param name="port">The server's port.</param>
+    /// <returns>The client (not connected).</returns>
+    private static unsafe H3Client NarrowWindowClient(int port) =>
+        new(port, configure: c => c->Params.InitialMaxStreamDataBidiLocal = 1 << 14);
+
     /// <summary>A client's STOP_SENDING (RFC 9000 3.5: the core reset our side with its code) - while its request is still
     /// being read, the request is abandoned too: its reading stopped with H3_REQUEST_CANCELLED; while an answer is owed by
     /// another thread, the stream is detached and that answer dropped when it comes - another request being read meanwhile
@@ -712,7 +725,7 @@ public sealed partial class H3ServerTests
 
             x.Respond(200, new byte[200_000]);
         }, workers: 1, edit: quic.Options());
-        using var client = new H3Client(server.Port);
+        using var client = NarrowWindowClient(server.Port);         // the large answer below always still coming
         Assert.True(client.Connect());
         // Still being read.
         ulong reading = client.NewStream();
