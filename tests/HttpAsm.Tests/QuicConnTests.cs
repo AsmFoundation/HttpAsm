@@ -321,6 +321,225 @@ public sealed unsafe class QuicConnTests
             p => Assert.Equal(QuicApi.V2, p.Header.Version));
     }
 
+    /// <summary>
+    /// (M4 step 9d, found by mutation testing's C4 through the HTTP/3 client, whose control stream would not open) After
+    /// a compatible switch to version 2 (as <see cref="SwitchesToTheServersPreferredVersion"/>), each side takes the
+    /// other's transport parameters as a version 1 handshake does: the client opens a bidirectional and a unidirectional
+    /// stream within the server's limits, the server one of its own, and every stream's octets arrive.
+    /// </summary>
+    [Fact]
+    public void OpensStreamsAfterSwitchingVersions()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using var server = new QuicSide(world, true, versions: [QuicApi.V2, QuicApi.V1]);
+        using var client = new QuicSide(world, false, versions: [QuicApi.V1, QuicApi.V2], version: QuicApi.V1);
+        using var link = new QuicLink(client, server) { ServerConsumes = true };
+        link.Client.AutoConsume = true;
+        link.Run();
+        Assert.True(link.Server is not null && link.Client.State == QuicApi.StateConnected
+            && link.Server.State == QuicApi.StateConnected, link.Describe());
+        Assert.Equal(QuicApi.V2, Assert.Single(link.Client.Events, e => e.Kind == QuicApi.EventConnected).A);
+        long bidi = link.Client.OpenStream();
+        long uni = link.Client.OpenStream(unidirectional: true);
+        long served = link.Server!.OpenStream(unidirectional: true);
+        Assert.Equal((0L, 2L, 3L), (bidi, uni, served));
+        Assert.Equal(0, link.Client.Write((ulong)bidi, "bidi"u8.ToArray(), fin: true));
+        Assert.Equal(0, link.Client.Write((ulong)uni, "uni"u8.ToArray(), fin: true));
+        Assert.Equal(0, link.Server.Write((ulong)served, "served"u8.ToArray(), fin: true));
+        link.Run();
+        Assert.Equal("bidi"u8.ToArray(), link.Server.Delivered(0).Data);
+        Assert.Equal("uni"u8.ToArray(), link.Server.Delivered(2).Data);
+        Assert.Equal("served"u8.ToArray(), link.Client.Delivered(3).Data);
+    }
+
+    /// <summary>
+    /// (M4 step 9d) The HTTP/3 client's own moment: a client configured as httpasm_client_connect_quic configures its
+    /// connection (versions 1 and 2 offered, no version named - the first is used) opens its unidirectional control
+    /// stream right after the receive that reported CONNECTED, before it sends again - here after a compatible switch to
+    /// version 2 and, as the control, in version 1 - against a server configured as the tests' scripted HTTP/3 server is
+    /// (64 streams and segments, a 1,500-octet MTU). (Written while a switch over that server's real UDP socket failed,
+    /// which this in-memory link does not reproduce: DESIGN.md's 9d record keeps that open.)
+    /// </summary>
+    /// <param name="preferred">The version the server prefers: 2 (the switch) or 1 (none).</param>
+    [Theory]
+    [InlineData(2u)]
+    [InlineData(1u)]
+    public unsafe void OpensAStreamAtTheConnectAfterSwitchingVersions(uint preferred)
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        uint[] order = preferred == 2 ? [QuicApi.V2, QuicApi.V1] : [QuicApi.V1, QuicApi.V2];
+        using var server = new QuicSide(world, true, versions: order, configure: c =>
+        {
+            c->Streams = 64;
+            c->Segments = 64;
+            c->Mtu = 1500;
+        });
+        using var client = new QuicSide(world, false, versions: [QuicApi.V1, QuicApi.V2]);
+        using var link = new QuicLink(client, server) { ServerConsumes = true };
+        long uni = long.MinValue;
+        for (int round = 0; round < 32 && uni == long.MinValue; round++)
+        {
+            link.Run(rounds: 1);
+            if (link.Client.Events.Any(e => e.Kind == QuicApi.EventConnected))
+            {
+                uni = link.Client.OpenStream(unidirectional: true);
+            }
+        }
+
+        Assert.True(uni >= 0, $"the control stream at CONNECTED: {uni}; {link.Describe()}");
+        Assert.Equal(preferred == 2 ? QuicApi.V2 : QuicApi.V1, Assert.Single(link.Client.Events, e => e.Kind == QuicApi.EventConnected).A);
+    }
+
+    /// <summary>
+    /// (M4 step 9d) A compatible switch to version 2 whose server answers the client's first datagram before the second
+    /// came - as over a real socket, where the scripted HTTP/3 server's switch stalled: the first datagram holds part of
+    /// the ClientHello, so the server cannot choose the version yet and acknowledges it in version 1 (no CRYPTO frame);
+    /// RFC 9369 4: "The client learns the negotiated version by observing the first long header Version field that
+    /// differs from the original version. If the client receives a CRYPTO frame from the server in the original version,
+    /// it indicates that the negotiated version is equal to the original version" - an acknowledgment alone in version 1
+    /// decides nothing. The second datagram then comes, the server switches, and the handshake completes in version 2.
+    /// </summary>
+    [Fact]
+    public void SwitchesVersionsWhenTheServerAnswersTheFirstDatagramAlone()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using var server = new QuicSide(world, true, versions: [QuicApi.V2, QuicApi.V1]);
+        using var client = new QuicSide(world, false, versions: [QuicApi.V1, QuicApi.V2], version: QuicApi.V1);
+        using var link = new QuicLink(client, server);
+        ulong now = link.Now;
+        List<byte[]> flight = link.Client.Send(now);
+        Assert.True(flight.Count >= 2, $"the client's first flight is {flight.Count} datagram(s): the case needs two");
+        QuicEndpoint s = QuicEndpoint.Accept(server, flight[0], now, QuicLink.ServerPath);
+        Assert.NotEqual(-1, s.StartAnswer);
+        // each datagram's first long header's version and type, for the failure's message: who sent what in which version
+        var wire = new List<string>();
+        string Describe(bool fromClient, byte[] d) =>
+            $"{(fromClient ? "c" : "s")}:{((d[0] & 0x80) != 0 ? $"{System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(d.AsSpan(1)):x8}/{(d[0] >> 4) & 3}" : "short")}";
+        try
+        {
+            wire.AddRange(flight.Select(d => Describe(true, d)));
+            foreach (byte[] d in s.Send(now))
+            {
+                wire.Add(Describe(false, d));
+                link.Client.Receive(d, now);
+            }
+
+            foreach (byte[] d in flight.Skip(1))
+            {
+                s.Receive(d, now, QuicLink.ServerPath);
+            }
+
+            for (int round = 0; round < 32 && !(link.Client.State == QuicApi.StateConnected && s.State == QuicApi.StateConnected); round++)
+            {
+                now += 10_000;
+                foreach (byte[] d in s.Send(now))
+                {
+                    wire.Add(Describe(false, d));
+                    link.Client.Receive(d, now);
+                }
+
+                foreach (byte[] d in link.Client.Send(now))
+                {
+                    wire.Add(Describe(true, d));
+                    s.Receive(d, now, QuicLink.ServerPath);
+                }
+
+                link.Client.Expire(now);
+                s.Expire(now);
+            }
+
+            Assert.True(link.Client.State == QuicApi.StateConnected, $"client {link.Client.State}, server {s.State}; wire: "
+                + string.Join(" ", wire.Take(40)) + "; client events: "
+                + string.Join(",", link.Client.Events.Select(e => $"{e.Kind}/{e.A:x}")) + "; server events: "
+                + string.Join(",", s.Events.Select(e => $"{e.Kind}/{e.A:x}")));
+            Assert.Equal(QuicApi.StateConnected, link.Client.State);
+            Assert.Equal(QuicApi.StateConnected, s.State);
+            Assert.Equal(QuicApi.V2, Assert.Single(link.Client.Events, e => e.Kind == QuicApi.EventConnected).A);
+        }
+        finally
+        {
+            s.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// (M4 step 9d) The other half of RFC 9369 4's rule: "If the client receives a CRYPTO frame from the server in the
+    /// original version, it indicates that the negotiated version is equal to the original version". A server preferring
+    /// version 1 answers the whole first flight in version 1, its ServerHello in a CRYPTO frame; an Initial in version 2
+    /// after that - anyone can make Initial keys: this one, under version 2's keys from the client's first ID, carries a
+    /// CONNECTION_CLOSE - is dropped unopened, and the handshake completes in version 1. The switch that
+    /// <see cref="SwitchesVersionsWhenTheServerAnswersTheFirstDatagramAlone"/> makes after an acknowledgment alone is
+    /// refused here: the CRYPTO frame settled the version (quic_recv.asm's QF_VERSION_SET, set by .crypto).
+    /// </summary>
+    [Fact]
+    public void KeepsTheVersionTheServersCryptoSettled()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using var server = new QuicSide(world, true, versions: [QuicApi.V1, QuicApi.V2]);
+        using var client = new QuicSide(world, false, versions: [QuicApi.V1, QuicApi.V2], version: QuicApi.V1);
+        using var link = new QuicLink(client, server);
+        ulong now = link.Now;
+        List<byte[]> flight = link.Client.Send(now);
+        byte[] original = QuicModel.ReadHeader(flight[0], 0)!.Dcid;
+        QuicEndpoint s = QuicEndpoint.Accept(server, flight[0], now, QuicLink.ServerPath);
+        Assert.NotEqual(-1, s.StartAnswer);
+        try
+        {
+            // the whole ClientHello first, so the server's answer carries its ServerHello: a CRYPTO frame in version 1
+            foreach (byte[] d in flight.Skip(1))
+            {
+                s.Receive(d, now, QuicLink.ServerPath);
+            }
+
+            List<byte[]> answer = s.Send(now);
+            Assert.NotEmpty(answer);
+            Assert.All(answer, d => Assert.Equal(QuicApi.V1, System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(d.AsSpan(1))));
+            foreach (byte[] d in answer)
+            {
+                link.Client.Receive(d, now);
+            }
+
+            // The client holds its Initial keys still (it has sent no Handshake packet yet: RFC 9001 4.9.1), so an
+            // Initial would be read - and this one, were the version still open, would switch it and close it. Its state
+            // (the handshake, or connected already: the server's whole flight came) stays as it was.
+            var before = link.Client.State;
+            byte[] close = [0x1c, 0x0a, 0x00, 0x00, .. new byte[28]];
+            byte[] forged = QuicWire.Long(0, QuicApi.V2, link.Client.Scid, s.Scid, [], 9, close, QuicProtectTests.Aes128,
+                QuicWire.InitialSecrets(QuicApi.V2, original).Server);
+            link.Client.Receive([.. forged, .. new byte[1200 - forged.Length]], now);
+            Assert.Equal(before, link.Client.State);
+            for (int round = 0; round < 32 && !(link.Client.State == QuicApi.StateConnected && s.State == QuicApi.StateConnected); round++)
+            {
+                now += 10_000;
+                foreach (byte[] d in link.Client.Send(now))
+                {
+                    s.Receive(d, now, QuicLink.ServerPath);
+                }
+
+                foreach (byte[] d in s.Send(now))
+                {
+                    link.Client.Receive(d, now);
+                }
+
+                link.Client.Expire(now);
+                s.Expire(now);
+            }
+
+            Assert.Equal(QuicApi.StateConnected, link.Client.State);
+            Assert.Equal(QuicApi.StateConnected, s.State);
+            Assert.Equal(QuicApi.V1, Assert.Single(link.Client.Events, e => e.Kind == QuicApi.EventConnected).A);
+            Assert.DoesNotContain(link.Client.Events, e => e.Kind == QuicApi.EventClosed);
+        }
+        finally
+        {
+            s.Dispose();
+        }
+    }
+
     /// <summary>A server that accepts version 2 but prefers version 1 keeps a version 1 client's version (RFC 9368 2.3:
     /// the server picks by its own preference among the client's).</summary>
     [Fact]

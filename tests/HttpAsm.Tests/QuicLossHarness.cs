@@ -52,6 +52,11 @@ internal static unsafe class QuicLoss
     /// <summary>.latest_rtt (4a-2), right before .smoothed_rtt.</summary>
     private const int LatestRttAt = 4760;
 
+    /// <summary>(M4 step 9d) .conn_owed: the connection's control frames owed (conn.inc's CO_*: MAX_DATA 0x01, MAX_STREAMS
+    /// 0x02 and 0x04, DATA_BLOCKED 0x08, STREAMS_BLOCKED 0x10 and 0x20) - 0x1540, as quic_flow.asm's ha_quic_flow_out
+    /// tests it.</summary>
+    private const int ConnOwedAt = 5440;
+
     /// <summary>The spaces (ha_quic_space, 104 octets each).</summary>
     private const int SpacesAt = 4160;
 
@@ -147,6 +152,15 @@ internal static unsafe class QuicLoss
             + $"ranges {*(uint*)(s + 48)}/{*(uint*)(s + 52)}, records {*(uint*)(s + SentCountAt)}/{*(uint*)(s + 88)}, "
             + $"floor {*(long*)(s + 96)}";
     }
+
+    /// <summary>
+    /// (M4 step 9d, mutation testing's BL3 and BL6) The connection's owed control frames (CO_* bits). A BLOCKED frame
+    /// dropped as moot must leave its bit clear: one left set has ha_quic_flow_wants answer that something waits to be sent,
+    /// for packets that then carry nothing - work for every send, and pacer wake-ups for none.
+    /// </summary>
+    /// <param name="e">The connection.</param>
+    /// <returns>The bits.</returns>
+    public static uint ConnOwed(QuicEndpoint e) => *(uint*)(e.Connection + ConnOwedAt);
 
     /// <summary>A space's CRYPTO recovery window.</summary>
     /// <param name="e">The connection.</param>

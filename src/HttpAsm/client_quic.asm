@@ -909,6 +909,8 @@ qc_run:
     syscall
     cmp     rax, -EINTR
     je      .drain
+    ; (Mutation testing's R10 went to .next here instead: the budget's other reads find nothing too and end at .top
+    ; all the same, so only reads of nothing are added - no state, no event, no datagram differs: equivalent.)
     cmp     rax, -EAGAIN
     je      .top                            ; all taken
     cmp     rax, -ECONNREFUSED
@@ -1241,6 +1243,9 @@ align 16
 qc_closed:
     sub     rsp, 8
     or      dword [r12 + qclient.flags], QC_ENDED
+    ; (Mutation testing's CL5 dropped this jne: the CLOSED's end would replace the one our failure named. Rare, as
+    ; tests/coverage/unreachable.tsv's entry for it says: our failure ends every wait, so a CLOSED after it is read only
+    ; when the server's CONNECTION_CLOSE came in the very receive that held the packet we failed on.)
     cmp     dword [r12 + qclient.error], 0
     jne     .out
     mov     ecx, [r15 + httpasm_quic_event.flags]
@@ -1398,6 +1403,11 @@ qc_save_session:
     lea     rsi, [r12 + qclient.out]
     mov     rcx, r13
     rep     movsb
+    ; (Mutation testing's S2 dropped this call: the session before would leak. Rare to meet: a session is saved per
+    ; SESSION event, the core gives one a receive (a call's latest), and a server sends its tickets together right
+    ; after the handshake - eight of ours fit one packet (the client fuzzer's refusing server sends eight) - so a second
+    ; save on one connection takes a server that issues a ticket later in it, which TLS 1.3 allows (RFC 8446 4.6.1) and
+    ; no server here does.)
     call    qc_drop_session                 ; the one before: zeroed, then freed
     mov     [rbx + client.session], r14
     mov     [rbx + client.session_length], r13
@@ -1571,6 +1581,9 @@ qc_uni_data:
     jmp     .read
 .judged:
     ; After a connection error nothing on these streams matters: the closing connection never uses their state again.
+    ; (Mutation testing's U12 read on regardless: the stream's later instructions and frames then change only that
+    ; unused state - a second failure names nothing, the first end standing - so it is equivalent; the stop is kept as
+    ; it saves the work.)
     test    dword [r12 + qclient.flags], QC_FAILED
     jz      .read
     jmp     .out
@@ -2447,6 +2460,9 @@ qc_open:
 align 16
 qc_slot_find:
     mov     rax, rdi
+    ; (Mutation testing's SL4 dropped the jb: equivalent - below this exchange's first the difference wraps past 2^62,
+    ; far beyond slot_count, so the bound check below refuses it all the same; and tests/coverage/unreachable.tsv proves
+    ; no such stream reaches here at all.)
     sub     rax, [r12 + qclient.first_stream]
     jb      .none                           ; before this exchange's first
     test    al, 3
@@ -2625,6 +2641,10 @@ qc_restart:
     rep     stosb
     mov     [r12 + qclient.slot_count], rax
     mov     [r12 + qclient.unsettled], rax
+    ; (Mutation testing's SL3 kept the exchange's old first stream here. Rare: the exchange the refusal restarts is the
+    ; connection's first, whose first stream is 0 already, unless an earlier call ended - its total_ms - before the
+    ; handshake did, which only a server slower than a caller's whole bound makes; then the restarted streams, from 0,
+    ; would fall below a stale first and find no slot.)
     mov     rax, [r12 + qclient.next_request]
     mov     [r12 + qclient.first_stream], rax
     pop     r15
@@ -2735,6 +2755,10 @@ qc_request_data:
     test    rax, rax
     jz      .out
     mov     r13, rax                        ; the slot
+    ; (Mutation testing's D12 read a settled request on. Rare to meet: settling stops the stream's reading and resets
+    ; it (qc_slot_fail), and the core drops what comes on it after; only an event the same receive reported after the
+    ; settling one reaches here - the stream's octets told in two events of one call, which takes out-of-order octets
+    ; the pool held, as a loopback never reorders. H3ClientEdgesTests.ReadsASettledRequestNoMore holds the rest.)
     cmp     dword [r13 + qcslot.settled], 0
     jne     .out
     mov     r14, [r15 + httpasm_quic_event.data]

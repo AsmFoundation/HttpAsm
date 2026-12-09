@@ -273,10 +273,28 @@ public sealed class H3ClientTests
         Assert.Equal(-22, AsmClient.ConnectQuic(server.Port, config, serverName: new string('a', 254)).Error);
         Assert.Equal(0, AsmClient.ConnectQuic(server.Port, config, serverName: new string('a', 63)).Error);
         // Port 1 on loopback: nothing listens (a test cannot bind below 1024), so the kernel answers the first Initial
-        // with an ICMP port unreachable, which the connected socket reports.
+        // with an ICMP port unreachable, which the connected socket reports - to the read that follows the poll it wakes
+        // (qc_run's .icmp). (M4 step 9d, mutation testing's R1) Within 500 ms: the first PTO's two probes come about a
+        // second later (kInitialRtt's three), and their second send would meet the error its first one caused - a
+        // client that let the read's report pass would still answer -ECONNREFUSED, but only then.
         var clock = Stopwatch.StartNew();
         Assert.Equal(-111, AsmClient.ConnectQuic(1, config, timeoutMs: 5000).Error);              // -ECONNREFUSED
-        Assert.True(clock.ElapsedMilliseconds < 2000, $"the refusal took {clock.ElapsedMilliseconds} ms");
+        Assert.True(clock.ElapsedMilliseconds < 500, $"the refusal took {clock.ElapsedMilliseconds} ms");
+        // That first flight is two datagrams (the default key shares make the ClientHello pass 1,200 octets), so the
+        // second's sendto meets the error the first caused (qc_flush's QC_REFUSED). One of X25519 alone fits one: then
+        // only the read after the poll reports it (qc_run's .icmp) - mutation testing's R1, which let that report pass
+        // and so answered only at the first PTO's second probe, a second later.
+        using (HttpsClientConfig small = new(H3, flags: TlsEngine.Quic, configure: c =>
+        {
+            c->Groups[0] = TlsEngine.X25519;
+            c->GroupCount = 1;
+            c->ShareCount = 1;
+        }))
+        {
+            clock.Restart();
+            Assert.Equal(-111, AsmClient.ConnectQuic(1, small, timeoutMs: 5000).Error);           // -ECONNREFUSED
+            Assert.True(clock.ElapsedMilliseconds < 500, $"the one-datagram flight's refusal took {clock.ElapsedMilliseconds} ms");
+        }
 
         using (QuicServerConfig hqOnly = ServerConfig(tickets, QuicServerConfig.HqInterop))
         using (var hq = new TestServer(Echo, workers: 1, edit: hqOnly.Options()))

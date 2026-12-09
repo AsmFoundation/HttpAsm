@@ -415,8 +415,16 @@ ha_quic_packet:
 .other_version:
     test    dword [rbx + ha_quic_conn.flags], QF_SERVER
     jnz     .server_version
-    ; A client: the version a server's first Initial carries, when it offered it (RFC 9368 2.3).
-    test    dword [rbx + ha_quic_conn.flags], QF_RECEIVED
+    ; A client: the version a server's Initial carries, when it offered it (RFC 9368 2.3), until the
+    ; version is settled (QF_VERSION_SET: RFC 9369 4 - "The client learns the negotiated version by
+    ; observing the first long header Version field that differs from the original version"; a
+    ; CRYPTO frame in the original version settles it there). (M4 step 9d) Not only the server's
+    ; first packet: QF_RECEIVED stopped it before, so a server that acknowledged the first datagram
+    ; of a two-datagram first flight in the original version - before the rest came, so before it
+    ; could choose - and then switched had every packet of the new version dropped, and the
+    ; handshake stalled (the tests' scripted HTTP/3 server over its socket; QuicConnTests'
+    ; SwitchesVersionsWhenTheServerAnswersTheFirstDatagramAlone).
+    test    dword [rbx + ha_quic_conn.flags], QF_VERSION_SET
     jnz     .dropped
     test    r14d, r14d
     jnz     .dropped                        ; (only an Initial tells it)
@@ -424,11 +432,11 @@ ha_quic_packet:
     jne     .dropped
     ; A candidate read key under it, in the slot a client never uses otherwise: the switch is
     ; made only once the packet opened with it (.commit) - Initial keys are anyone's to make, so
-    ; a packet that does not open must change nothing.
+    ; a packet that does not open must change nothing. From the ID our Initials' keys come from
+    ; (.initial_base), not .dcid: a packet before this one may have replaced that already.
     mov     [rsp + 16], eax                 ; the candidate version
     mov     esi, eax
-    lea     rdx, [rbx + ha_quic_conn.dcid]
-    movzx   ecx, byte [rbx + ha_quic_conn.dcid_length]
+    call    .initial_base
     QKEY    r8, KS_INITIAL_OLD_RX
     xor     r9d, r9d
     call    ha_quic_initial_keys
@@ -574,20 +582,19 @@ ha_quic_packet:
     call    ha_quic_path_gate
     test    eax, eax
     jnz     .dropped
-    ; A client's first packet from the server: its Source ID becomes our Destination (7.2-8#1).
+    ; A client: the switch a server's Initial asked for, then its first packet's IDs.
     test    dword [rbx + ha_quic_conn.flags], QF_SERVER
     jnz     .server_rules
-    test    dword [rbx + ha_quic_conn.flags], QF_RECEIVED
-    jnz     .take
-    or      dword [rbx + ha_quic_conn.flags], QF_RECEIVED
     mov     eax, [rsp + 16]
     test    eax, eax
-    jz      .first_ids
-    ; The switch the server's Initial asked for, committed now that it opened (RFC 9368 2.3): the
-    ; version, the candidate read key, a write key under it - from our current Destination ID,
-    ; before the server's Source ID replaces it (Initial keys come from the client's ID).
+    jz      .first_packet
+    ; The switch the server's Initial asked for, committed now that it opened (RFC 9368 2.3) - on
+    ; the server's first packet, or (M4 step 9d, RFC 9369 4) a later one when those before it
+    ; settled nothing: the version, the candidate read key, a write key under it - from the ID our
+    ; Initials' keys come from (.initial_base: the server's first packet may have replaced .dcid
+    ; already) - and the version settled.
     mov     [rbx + ha_quic_conn.version], eax
-    or      dword [rbx + ha_quic_conn.flags], QF_SWITCHED
+    or      dword [rbx + ha_quic_conn.flags], QF_SWITCHED | QF_VERSION_SET
     QKEY    rsi, KS_INITIAL_OLD_RX
     QKEY    rdi, KS_INITIAL_RX
     mov     ecx, httpasm_quic_key_size
@@ -597,13 +604,17 @@ ha_quic_packet:
     mov     ecx, httpasm_quic_key_size
     rep     stosb                           ; (the candidate's slot wiped)
     mov     esi, [rbx + ha_quic_conn.version]
-    lea     rdx, [rbx + ha_quic_conn.dcid]
-    movzx   ecx, byte [rbx + ha_quic_conn.dcid_length]
+    call    .initial_base
     xor     r8d, r8d
     QKEY    r9, KS_INITIAL_TX
     call    ha_quic_initial_keys
     test    eax, eax
     jnz     .failed
+.first_packet:
+    ; The server's first packet: its Source ID becomes our Destination (7.2-8#1).
+    test    dword [rbx + ha_quic_conn.flags], QF_RECEIVED
+    jnz     .take
+    or      dword [rbx + ha_quic_conn.flags], QF_RECEIVED
 .first_ids:
     movzx   ecx, byte [r13 + httpasm_quic_header_view.scid_length]
     mov     [rbx + ha_quic_conn.dcid_length], cl
@@ -769,6 +780,21 @@ ha_quic_packet:
 .offered_not:
     cmp     esp, 0
 .offered_done:
+    ret
+
+; .initial_base: (M4 step 9d) the ID a client's Initial keys come from (RFC 9001 5.2) - its first
+; Destination ID, or after a Retry the Retry's Source ID (17.2.5.3), as quic_conn.asm's switch for a
+; server computes it (a Version Negotiation's new attempt drew a new first ID: .odcid holds it) -
+; into rdx (its octets) and ecx (its length). Not .dcid: the server's first packet replaces that
+; with its own Source ID, and a switch may come on a later packet. A leaf: clobbers nothing else.
+.initial_base:
+    lea     rdx, [rbx + ha_quic_conn.odcid]
+    movzx   ecx, byte [rbx + ha_quic_conn.odcid_length]
+    test    dword [rbx + ha_quic_conn.flags], QF_RETRIED
+    jz      .initial_based
+    lea     rdx, [rbx + ha_quic_conn.rscid]
+    movzx   ecx, byte [rbx + ha_quic_conn.rscid_length]
+.initial_based:
     ret
 .end:
 
@@ -1084,6 +1110,11 @@ ha_quic_frames:
     jmp     .frame
 .crypto:
     mov     ebp, 1
+    ; (M4 step 9d) A client's version is settled by the server's CRYPTO data in it (RFC 9369 4: "If
+    ; the client receives a CRYPTO frame from the server in the original version, it indicates that
+    ; the negotiated version is equal to the original version") - after this no packet of another
+    ; version switches it (.other_version). (A server's flag, set too, is read by nothing.)
+    or      dword [rbx + ha_quic_conn.flags], QF_VERSION_SET
     mov     esi, r15d
     mov     rdx, rsp
     call    ha_quic_crypto_in

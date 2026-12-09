@@ -8469,6 +8469,43 @@ and the approved architecture review of that day, section 1):
           all three do (`quic_flow.asm`'s `.data_blocked_moot`, `.streams_blocked_moot`), and the listed proofs stand.
           `QuicStreamEdgeTests.DropsADataBlockedItsLimitOutgrew` and `DropsAStreamsBlockedItsLimitOutgrew` (both
           kinds) fail without the fix and pass with it.
+        - *Mutation testing* (part 2): 138 mutants - the client (`client_quic.asm`, `client.asm`'s hand-overs) and the
+          BLOCKED fix above (six) -, each judged by the client's xunit classes on both backends, the client fuzzer's
+          replay, the whole fault program or the interop peers, in two worktrees side by side. 114 caught at once. Of
+          the 24 that survived, 17 are caught by tests written for them: the client's offer of version 2 (by our server
+          speaking version 2 alone, and one preferring it), a head as large as the client allows, the close a freed
+          client and a request that asks to close each send at once, a refusal the read after the poll reports (a
+          first flight of one datagram), the client's own system calls failing for good (three lasting entries of the
+          fault program with its step first - the mutant spun 2.07 s of CPU against the child's 1.5 s), a request's
+          block freed at its FIN's acknowledgment (`mallinfo2` over sixteen 2 MiB POSTs), the control stream opened
+          again after a refused 0-RTT (the fuzzer's server now requires it once a request was answered), HTTP/3's
+          closes as the application's, a reset stream's place freed, max_response for an answer without
+          content-length and at a head whose content-length is past it, the call returning as its last answer comes,
+          the moot BLOCKED frames' owed bits cleared (read white-box). Seven are explained beside their code: three
+          equivalent (a drain loop's extra reads of nothing; reading on after our own failure; a bound check the
+          one before already covers) and four rare (a CLOSED in the receive that failed; a refused 0-RTT on a
+          connection's second exchange; a second ticket later in a connection - eight of ours fit one packet; a
+          settled request's second event in one receive, which takes reordering).
+        - *A defect the mutants led to:* chasing version 2's survivor through the tests' scripted server, the client's
+          switch stalled whenever the server acknowledged the first datagram of the client's two-datagram first flight
+          (the ClientHello's key shares pass 1,200 octets) before the second came - as a server over a real socket
+          does, unable to choose a version before the whole ClientHello. The client took any server packet as
+          settling the version (`QF_RECEIVED`) and dropped every version 2 packet after that acknowledgment; RFC 9369
+          4 settles it only by "the first long header Version field that differs from the original version", or a
+          CRYPTO frame in the original one. Fixed in `quic_recv.asm` (`QF_VERSION_SET`, set by the switch and by the
+          server's CRYPTO data; the switch's keys from the ID the client's Initials' keys come from - its first
+          Destination ID, or a Retry's - since the server's first packet replaced `.dcid`).
+          `QuicConnTests.SwitchesVersionsWhenTheServerAnswersTheFirstDatagramAlone` fails without the fix (the wire:
+          the client's version 1 Initials repeated under the server's version 2 ones) and passes with it, as
+          `H3ClientEdgesTests.FollowsAServerThatSwitchesAfterAcknowledging` does over a socket;
+          `QuicConnTests.KeepsTheVersionTheServersCryptoSettled` holds the rule's other half (a version 2 Initial after
+          the server's CRYPTO frame in version 1 is dropped unopened). The in-memory link of the earlier version tests
+          delivered both datagrams before the server sent anything, which hid it.
+        - *The tests' harness, after part 1's CI run* (48292673837): a timing test raced a loaded runner (its pieces
+          now timed from the moment the script took the request), and its failure crashed the whole test process - the
+          test's `AsmClient` freed under a send still waiting on another thread; `AsmClient.Dispose` now waits for the
+          calls in it. The scripted server parsed each request's octets again on every datagram (quadratic: a 2 MiB
+          upload took seconds); and a test that measures the whole process's `malloc` runs in the serial collection.
    10. **The flagship:** the batched paths measured and tuned against our HTTP/2 over TLS.
    11. **AF_XDP:** the opt-in path, measured on the worker's NIC.
    12. **Proof:** the registry gate (`specs/deferred-m4.tsv`); the QUIC interop runner's 18

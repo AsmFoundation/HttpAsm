@@ -50,12 +50,16 @@ public sealed class H3ClientEdgesTests
         Assert.Equal((0, 200, "ok"), (ok.Result, ok.Status, ok.Text));
     }
 
-    /// <summary>The client's CONNECTION_CLOSE as the server took it.</summary>
+    /// <summary>The client's CONNECTION_CLOSE as the server took it: from the peer, of the code, and an application's
+    /// close (frame 0x1d, EF_APPLICATION) - HTTP/3's codes are the application's (RFC 9114 8.1); (M4 step 9d, mutation
+    /// testing's FA2) a transport close of the same number would be another error, as 0x0100-0x01ff are CRYPTO_ERROR's
+    /// there.</summary>
     /// <param name="server">The server.</param>
-    /// <param name="code">The code.</param>
+    /// <param name="code">The code (an HTTP/3 code: H3Codes).</param>
+    /// <exception cref="TimeoutException">No such close came within the wait.</exception>
     private static void AssertClosedWith(H3ScriptServer server, int code) =>
-        server.Await(e => e.Kind == QuicApi.EventClosed && e.A == (ulong)code && (e.Flags & QuicApi.EfPeer) != 0,
-            $"the client's close with 0x{code:x}");
+        server.Await(e => e.Kind == QuicApi.EventClosed && e.A == (ulong)code && (e.Flags & QuicApi.EfPeer) != 0
+                          && (e.Flags & QuicApi.EfApplication) != 0, $"the client's application close with 0x{code:x}");
 
     /// <summary>A connect to the scripted server that must succeed.</summary>
     /// <param name="server">The server.</param>
@@ -478,8 +482,11 @@ public sealed class H3ClientEdgesTests
 
     /// <summary>
     /// timeout_ms bounds each wait for a datagram, not a call or an answer (httpasm.h: "no datagram from it for that
-    /// long"): an answer whose DATA comes in five pieces 150 ms apart, 750 ms in all, completes under a timeout of 300 ms
-    /// - every piece starts the wait again - and one whose pieces stop is cut off by it (-ETIMEDOUT).
+    /// long"): an answer whose DATA comes in five pieces 300 ms apart, 1,500 ms in all, completes under a timeout of
+    /// 1,000 ms - every piece starts the wait again - and one whose pieces stop is cut off by it (-ETIMEDOUT). Each
+    /// answer's pieces are timed from the moment the script took its request (<see cref="AwaitRequest"/>), and each gap
+    /// leaves 700 ms of the timeout to spare: CI run 48292673837 timed 150 ms gaps under a 300 ms timeout from the send's
+    /// start, and on a loaded runner the request had not reached the script by the first piece.
     /// </summary>
     [Fact]
     public async Task WaitsForEachPieceOfASlowAnswer()
@@ -498,42 +505,75 @@ public sealed class H3ClientEdgesTests
             slow = r.Stream;
         }, settings: []);
         using HttpsClientConfig config = H3ClientTests.ClientConfig();
-        using AsmClient client = Connect(server, config, timeoutMs: 300);
+        using AsmClient client = Connect(server, config, timeoutMs: 1000);
         AssertOk(client);
         Task<ClientResult> answer = Task.Run(() => client.Send("GET", "/slow"));
+        ulong stream = AwaitRequest(server, () => slow);
         for (int i = 0; i < 5; i++)
         {
-            Pause.AtLeast(150);
+            Pause.AtLeast(300);
             server.Do(s =>
             {
-                Assert.NotNull(slow);
-                s.Write(slow!.Value, H3Wire.Frame(H3.Data, [(byte)('a' + i)]), fin: i == 4);
+                s.Write(stream, H3Wire.Frame(H3.Data, [(byte)('a' + i)]), fin: i == 4);
                 s.Flush();
             });
         }
 
         ClientResult whole = await answer;
         Assert.Equal((0, 200, "abcde"), (whole.Result, whole.Status, whole.Text));
-        slow = null;
+        server.Do(_ => slow = null);
         Task<ClientResult> cut = Task.Run(() => client.Send("GET", "/stops"));
-        Pause.AtLeast(150);
+        stream = AwaitRequest(server, () => slow);
+        Pause.AtLeast(300);
         server.Do(s =>
         {
-            s.Write(slow!.Value, H3Wire.Frame(H3.Data, "a"u8), fin: false);
+            s.Write(stream, H3Wire.Frame(H3.Data, "a"u8), fin: false);
             s.Flush();
         });
         Assert.Equal(Etimedout, (await cut).Result);
+    }
+
+    /// <summary>Waits until the script took a request whose stream it records - the record read under the server's lock,
+    /// as the script sets it on the server's thread.</summary>
+    /// <param name="server">The server.</param>
+    /// <param name="stream">Reads the script's record (null until the request came).</param>
+    /// <returns>The request's stream.</returns>
+    /// <exception cref="TimeoutException">No request reached the script within 5 s.</exception>
+    private static ulong AwaitRequest(H3ScriptServer server, Func<ulong?> stream)
+    {
+        long giveUp = Environment.TickCount64 + 5000;
+        while (true)
+        {
+            ulong? seen = null;
+            server.Do(_ => seen = stream());
+            if (seen is not null)
+            {
+                return seen.Value;
+            }
+
+            if (Environment.TickCount64 > giveUp)
+            {
+                throw new TimeoutException("no request reached the script within 5 s");
+            }
+
+            Pause.AtLeast(2);
+        }
     }
 
     /// <summary>
     /// Each of the server's unidirectional streams that ends gives its place back (qc_uni_data's slot, one of eight -
     /// our initial_max_streams_uni): sixteen streams of half a type each, ended (a stream that ends before its type is
     /// whole is tolerated: RFC 9114 6.2-10), four with each of four answers - more than eight in all, possible only as
-    /// the client's MAX_STREAMS returns the credit of those that ended - and the connection serves throughout.
+    /// the client's MAX_STREAMS returns the credit of those that ended - and the connection serves throughout. (M4 step
+    /// 9d, mutation testing's U10) Ended by their FIN, or reset after their octet arrived (flushed first: a stream's first
+    /// octets and its reset in one datagram arrive as the reset alone, which no slot was made for) - each way frees it.
     /// </summary>
-    [Fact]
+    /// <param name="reset">The streams end by RESET_STREAM (else by their FIN).</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     [Requirement("RFC9114-6.2-10")]
-    public void FreesThePlaceOfEachStreamThatEnds()
+    public void FreesThePlaceOfEachStreamThatEnds(bool reset)
     {
         Platform.RequireLinuxX64();
         using var server = new H3ScriptServer((s, r) =>
@@ -542,7 +582,16 @@ public sealed class H3ClientEdgesTests
             {
                 for (int i = 0; i < 4; i++)
                 {
-                    s.OpenUni([0x40], fin: true);
+                    if (reset)
+                    {
+                        ulong stream = s.OpenUni([0x40]);
+                        s.Flush();
+                        Assert.Equal(0, s.Connection.ResetStream(stream, H3Codes.NoError));
+                    }
+                    else
+                    {
+                        s.OpenUni([0x40], fin: true);
+                    }
                 }
             }
 
@@ -720,5 +769,231 @@ public sealed class H3ClientEdgesTests
         Assert.Equal(Eproto, AsmClient.ConnectQuic(server.Port, config).Error);
         server.Await(e => e.Kind == QuicApi.EventClosed && (e.Flags & QuicApi.EfPeer) != 0
                           && (e.A == H3Codes.GeneralProtocolError || e.A == 0x0c), "the client's close");
+    }
+
+    /// <summary>
+    /// (Mutation testing's C4) The client offers QUIC version 2 beside version 1 (RFC 9369), against our server: one that
+    /// speaks version 2 alone answers the client's version 1 Initial with Version Negotiation (RFC 9000 6), which the client
+    /// follows only because version 2 is among its own - a client of version 1 alone would find no version in common and
+    /// give up (-ECONNREFUSED) -; one that prefers version 2 takes the connection there by a compatible switch (RFC 9368,
+    /// its version_information read). Either way the connection serves the request.
+    /// </summary>
+    /// <param name="v1Too">Whether the server takes version 1 too, after 2 (the compatible switch); else 2 alone (Version
+    /// Negotiation).</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public unsafe void OffersVersionTwo(bool v1Too)
+    {
+        Platform.RequireLinuxX64();
+        using var tickets = new TlsTickets();
+        tickets.UseRealTime();
+        using var quic = new QuicServerConfig(protocols: H3ClientTests.H3, tlsSettings: tickets.ServerSettings(0), configure: c =>
+        {
+            c->Versions[0] = QuicApi.V2;
+            c->Versions[1] = v1Too ? QuicApi.V1 : 0;
+        });
+        Assert.Equal(0, quic.Answer);
+        using var server = new TestServer(x => x.Respond(200, "ok"u8.ToArray()), workers: 1, edit: quic.Options());
+        using HttpsClientConfig config = H3ClientTests.ClientConfig();
+        (AsmClient? connected, int error) = AsmClient.ConnectQuic(server.Port, config, timeoutMs: 5000);
+        Assert.True(connected is not null, $"httpasm_client_connect_quic: {error}");
+        using AsmClient client = connected;
+        ClientResult r = client.Send("GET", "/");
+        Assert.Equal((0, 200, "ok"), (r.Result, r.Status, r.Text));
+    }
+
+    /// <summary>
+    /// (M4 step 9d, found by mutation testing's C4) A server preferring version 2, over a real socket: it acknowledges the
+    /// client's first datagram in version 1 before the second datagram of the client's first flight came - it cannot
+    /// choose a version before it has the whole ClientHello - and then switches; the client switches with it (RFC 9369
+    /// 4: an acknowledgment alone in the original version settles nothing; the core's QF_VERSION_SET) and the handshake
+    /// completes in version 2, as the server's CONNECTED names it. Before the fix the client dropped every version 2
+    /// packet after that acknowledgment, and the connect timed out.
+    /// </summary>
+    [Fact]
+    public void FollowsAServerThatSwitchesAfterAcknowledging()
+    {
+        Platform.RequireLinuxX64();
+        using var server = new H3ScriptServer(Ok, settings: [], versions: [QuicApi.V2, QuicApi.V1]);
+        using HttpsClientConfig config = H3ClientTests.ClientConfig();
+        using AsmClient client = Connect(server, config, timeoutMs: 5000);
+        AssertOk(client);
+        Assert.Equal(QuicApi.V2, server.Await(e => e.Kind == QuicApi.EventConnected, "the server's CONNECTED").A);
+    }
+
+    /// <summary>
+    /// (Mutation testing's C11) A response head as large as the client allows (its SETTINGS_MAX_FIELD_SECTION_SIZE, 64
+    /// KiB): a field of 60,000 octets is decoded into the client's room for a head's strings - made at the connect for a
+    /// section of that size, and never grown on the way in - and handed back whole. A smaller room refuses such a head as
+    /// too large, a refusal the server's own limit never asked for.
+    /// </summary>
+    [Fact]
+    public void TakesAHeadAsLargeAsItAllows()
+    {
+        Platform.RequireLinuxX64();
+        string large = new('v', 60000);
+        using var server = new H3ScriptServer((s, r) => s.Write(r.Stream,
+            [.. s.Head(r.Stream, (":status", "200"), ("x-large", large), ("content-length", "2")), .. H3Wire.Frame(H3.Data, "ok"u8)]),
+            settings: []);
+        using HttpsClientConfig config = H3ClientTests.ClientConfig();
+        using AsmClient client = Connect(server, config);
+        ClientResult r = client.Send("GET", "/large");
+        Assert.Equal((0, 200, "ok"), (r.Result, r.Status, r.Text));
+        Assert.Equal(large, r.Field("x-large"));
+    }
+
+    /// <summary>
+    /// (Mutation testing's F1, F2) A client freed while its connection is sound closes it first (httpasm_client_free):
+    /// its CONNECTION_CLOSE - H3_NO_ERROR, an application's close - is flushed before the client's memory goes, so the
+    /// server learns of the end at once, not from its idle timeout (30 s) - which, as the close would come from the server
+    /// itself, would not carry the peer's flag this waits for.
+    /// </summary>
+    [Fact]
+    public void ClosesItsConnectionWhenFreed()
+    {
+        Platform.RequireLinuxX64();
+        using var server = new H3ScriptServer(Ok, settings: []);
+        using HttpsClientConfig config = H3ClientTests.ClientConfig();
+        AsmClient client = Connect(server, config);
+        AssertOk(client);
+        client.Dispose();
+        AssertClosedWith(server, H3Codes.NoError);
+    }
+
+    /// <summary>
+    /// (Mutation testing's SL5) The call returns as its last request settles: a request's outcome ends the exchange's wait
+    /// itself (qc_slot_settle's QC_PROGRESS), not the next event that happens to come. An answer of 100,000 octets spans
+    /// many packets; the server acknowledges the request with the first, so the packet that completes the answer brings
+    /// no acknowledgment of ours - nothing else would end the wait before the connect's per-wait bound (10 s here) ran out,
+    /// and the call must return well within it.
+    /// </summary>
+    [Fact]
+    public void ReturnsOnceItsLastAnswerCame()
+    {
+        Platform.RequireLinuxX64();
+        using var server = new H3ScriptServer((s, r) =>
+        {
+            byte[] body = new byte[100000];
+            s.Write(r.Stream, [.. s.Head(r.Stream, (":status", "200"), ("content-length", "100000")), .. H3Wire.Frame(H3.Data, body)]);
+        }, settings: []);
+        using HttpsClientConfig config = H3ClientTests.ClientConfig();
+        using AsmClient client = Connect(server, config, timeoutMs: 10000);
+        Assert.Equal(0, client.Send("GET", "/warm").Result);                 // (the handshake's own work out of the way)
+        var clock = Stopwatch.StartNew();
+        ClientResult r = client.Send("GET", "/big");
+        Assert.Equal((0, 200, 100000), (r.Result, r.Status, r.Body.Length));
+        Assert.True(clock.ElapsedMilliseconds < 3000, $"the call took {clock.ElapsedMilliseconds} ms");
+    }
+
+    /// <summary>
+    /// (Written for mutation testing's D12, which it does not reach: see client_quic.asm's note at qc_request_data's
+    /// settled check.) A request settled is read no more: what its stream brings after - here a valid head and body
+    /// behind the malformed head that failed it, in datagrams of their own - is dropped (the stream stopped and reset at
+    /// the failure, the core drops its octets after), so it can neither settle the request twice - one fewer to wait for
+    /// than there are - nor fail the connection for frames after the end. The other request of the call, answered after
+    /// those frames came, is answered as itself.
+    /// </summary>
+    [Fact]
+    public void ReadsASettledRequestNoMore()
+    {
+        Platform.RequireLinuxX64();
+        using var server = new H3ScriptServer((s, r) =>
+        {
+            if (r.Path == "/bad")
+            {
+                s.Write(r.Stream, s.Head(r.Stream, ("x-only", "1")), fin: false);       // no :status: malformed
+                s.Flush();
+                s.Write(r.Stream, [.. s.Head(r.Stream, (":status", "200"), ("content-length", "2")), .. H3Wire.Frame(H3.Data, "no"u8)]);
+                s.Flush();
+                return;
+            }
+
+            Ok(s, r);
+        }, settings: []);
+        using HttpsClientConfig config = H3ClientTests.ClientConfig();
+        using AsmClient client = Connect(server, config);
+        (string, string)[] none = [];
+        (int result, ClientResult[] answers) = client.SendMany([("GET", "/bad", 0u, none), ("GET", "/ok", 0u, none)]);
+        Assert.Equal([-(Rule + 35), 0], answers.Select(a => a.Result));
+        Assert.Equal(-(Rule + 35), result);
+        Assert.Equal((200, "ok"), (answers[1].Status, answers[1].Text));
+        AssertOk(client);
+    }
+
+    /// <summary>
+    /// (Mutation testing's D9) httpasm_client_limit's max_response bounds an answer that names no content-length too:
+    /// each frame's payload is counted as it begins (qc_request_data's .count) - a head of :status alone, then DATA
+    /// frames of 600 octets -, and the second DATA, which takes the answer past 1,000 octets, fails the request
+    /// (-EMSGSIZE, its stream cancelled) before its octets are kept; the connection serves the next request.
+    /// </summary>
+    [Fact]
+    public void BoundsAnAnswerThatNamesNoLength()
+    {
+        Platform.RequireLinuxX64();
+        using var server = new H3ScriptServer((s, r) =>
+        {
+            if (r.Path == "/long")
+            {
+                byte[] data = H3Wire.Frame(H3.Data, new byte[600]);
+                s.Write(r.Stream, [.. s.Head(r.Stream, (":status", "200")), .. data, .. data, .. data]);
+                return;
+            }
+
+            Ok(s, r);
+        }, settings: []);
+        using HttpsClientConfig config = H3ClientTests.ClientConfig();
+        using AsmClient client = Connect(server, config);
+        client.Limit(1000, 0);
+        Assert.Equal(-90, client.Send("GET", "/long").Result);              // -EMSGSIZE
+        AssertOk(client);
+    }
+
+    /// <summary>
+    /// (Mutation testing's B8) An answer whose content-length passes max_response fails at its head (qc_section_done:
+    /// -EMSGSIZE, its stream cancelled) - before any of its octets is sent, not when its first DATA begins: here the
+    /// server sends the head alone and never the body, and the call answers at once, well within total_ms (2 s), which a
+    /// client that waited for the body to count it would spend whole and answer -ETIMEDOUT.
+    /// </summary>
+    [Fact]
+    public void RefusesAnAnswerAtItsHeadWhenItsLengthIsPastTheBound()
+    {
+        Platform.RequireLinuxX64();
+        using var server = new H3ScriptServer((s, r) =>
+        {
+            if (r.Path == "/promise")
+            {
+                s.Write(r.Stream, s.Head(r.Stream, (":status", "200"), ("content-length", "5000")), fin: false);
+                return;
+            }
+
+            Ok(s, r);
+        }, settings: []);
+        using HttpsClientConfig config = H3ClientTests.ClientConfig();
+        using AsmClient client = Connect(server, config);
+        client.Limit(1000, 2000);
+        var clock = Stopwatch.StartNew();
+        Assert.Equal(-90, client.Send("GET", "/promise").Result);           // -EMSGSIZE
+        Assert.True(clock.ElapsedMilliseconds < 1000, $"the refusal took {clock.ElapsedMilliseconds} ms");
+        client.Limit(0, 0);
+        AssertOk(client);
+    }
+
+    /// <summary>
+    /// (Mutation testing's FA4) A request that asks to close (HTTPASM_REQUEST_CLOSE) closes the connection once its answer
+    /// came, at once (qc_goodbye: H3_NO_ERROR, flushed before the call returns): the server learns of the end while the
+    /// client is still held - not when it is freed, nor from its idle timeout.
+    /// </summary>
+    [Fact]
+    public void ClosesAtOnceWhenARequestAsksTo()
+    {
+        Platform.RequireLinuxX64();
+        using var server = new H3ScriptServer(Ok, settings: []);
+        using HttpsClientConfig config = H3ClientTests.ClientConfig();
+        using AsmClient client = Connect(server, config);
+        ClientResult r = client.Send("GET", "/ok", "", 0x0080);                 // HTTPASM_REQUEST_CLOSE
+        Assert.Equal((0, 200, "ok"), (r.Result, r.Status, r.Text));
+        AssertClosedWith(server, H3Codes.NoError);
+        Assert.Equal(Enotconn, client.Send("GET", "/ok").Result);
     }
 }

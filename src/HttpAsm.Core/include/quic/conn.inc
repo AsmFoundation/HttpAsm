@@ -59,6 +59,12 @@ QF_CLOSED_OWED      equ 0x00800000  ; (4d) a failure in a call with no events ar
 QF_DONE_ACKED       equ 0x01000000  ; (5a) a server: a packet with HANDSHAKE_DONE was acknowledged - a copy
                                     ; declared lost or reclaimed by a PTO later owes none again (RFC 9000
                                     ; 13.3-3.16: sent again "until it is acknowledged", and no further)
+QF_VERSION_SET      equ 0x02000000  ; (M4 step 9d) a client: the version is settled - the server's first long
+                                    ; header in another version switched it, or a CRYPTO frame came in ours
+                                    ; (RFC 9369 4). Until then a server's packet in another version it offered
+                                    ; may switch it, however many packets came first: an acknowledgment alone
+                                    ; (a server's of the first datagram of a two-datagram first flight, sent
+                                    ; before the rest came and so before it could choose) settles nothing
 
 ; Packet number spaces (.spaces[]): Initial, Handshake, Application (0-RTT and 1-RTT share it).
 QS_INITIAL          equ 0

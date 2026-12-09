@@ -3421,6 +3421,62 @@ internal static unsafe partial class Native
     [LibraryImport(Libc, EntryPoint = "munmap", SetLastError = true)]
     internal static partial int Munmap(nint addr, nuint length);
 
+    /// <summary>
+    /// (M4 step 9d) glibc's struct mallinfo2 (glibc 2.33 and later; CI's Ubuntu and WSL have 2.39): the allocator's
+    /// statistics, each a size_t. A test of memory the library must give back reads <see cref="MallocInUse"/>, not this.
+    /// </summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct MallInfo2
+    {
+        /// <summary>Octets of the heaps' arenas (sbrk and mmap'd heaps).</summary>
+        public nuint Arena;
+
+        /// <summary>Free chunks.</summary>
+        public nuint Ordblks;
+
+        /// <summary>Free fastbin blocks.</summary>
+        public nuint Smblks;
+
+        /// <summary>Blocks of their own (mmap'd: allocations past the mmap threshold).</summary>
+        public nuint Hblks;
+
+        /// <summary>Octets in those blocks.</summary>
+        public nuint Hblkhd;
+
+        /// <summary>Unused (always 0).</summary>
+        public nuint Usmblks;
+
+        /// <summary>Octets in free fastbin blocks.</summary>
+        public nuint Fsmblks;
+
+        /// <summary>Octets in use from the heaps.</summary>
+        public nuint Uordblks;
+
+        /// <summary>Octets free in the heaps.</summary>
+        public nuint Fordblks;
+
+        /// <summary>Octets the heap's top could give back.</summary>
+        public nuint Keepcost;
+    }
+
+    /// <summary>struct mallinfo2 mallinfo2(void): every arena's statistics summed (glibc walks them all).</summary>
+    /// <returns>The statistics.</returns>
+    [LibraryImport(Libc, EntryPoint = "mallinfo2")]
+    internal static partial MallInfo2 MallInfo2Now();
+
+    /// <summary>
+    /// (M4 step 9d) The octets the process's malloc handed out and has not taken back: the heaps' in-use octets plus the
+    /// blocks of their own - large allocations go to mmap'd blocks first, and to the heaps once glibc's threshold rose
+    /// past them, so either alone would miss some. Every thread's allocations count, the test host's own included: a
+    /// test compares two readings around work whose memory it bounds, with a margin for the runtime's.
+    /// </summary>
+    /// <returns>The octets.</returns>
+    internal static long MallocInUse()
+    {
+        MallInfo2 m = MallInfo2Now();
+        return (long)(m.Uordblks + m.Hblkhd);
+    }
+
     /// <summary>uint64_t httpasm_cpu_found(void).</summary>
     /// <returns>The HTTPASM_CPU_* bits the CPU and the OS offer.</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_cpu_found")]

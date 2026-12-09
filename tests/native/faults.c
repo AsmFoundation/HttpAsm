@@ -73,7 +73,10 @@
  *      2026-11-26. "faults sites" prints the steps' sites, with their calls over three runs.
  *   2. System-call failures, lasting. For each system call the server and the client make, a
  *      child installs a seccomp filter that fails every call of it with an errno (EMFILE,
- *      ENOMEM, ENOBUFS, ...), then runs the scenario; again it must end by itself.
+ *      ENOMEM, ENOBUFS, ...), then runs the scenario; again it must end by itself. (M4 step 9d)
+ *      Three of them with the HTTP/3 client's step first, so its own reads, polls and sends meet
+ *      them (lasting_call's h3client): a client that polled again after a read it cannot take
+ *      would spin past the child's CPU limit.
  *   4. System-call failures, one at a time. A filter that fails every call reaches only the
  *      first site that makes it. Here a seccomp user-notification filter (SECCOMP_RET_USER_NOTIF)
  *      hands each call of one system call to a supervisor thread of the child, which lets every
@@ -2766,29 +2769,39 @@ struct lasting_call {
     const char *name;
     int quic;
     uint16_t flags;
+    int h3client; /* (M4 step 9d part 2) 1: the HTTP/3 client's step first (scenario_h3_client_first), so its own
+                   * calls are the ones the failure meets: the scenario's earlier steps would otherwise end it first */
 };
 
 /* lasting_calls: part 2's list, at file scope so "faults lasting NAME" can run one alone. */
 static const struct lasting_call lasting_calls[] = {
-    { SYS_socket, EMFILE, "socket EMFILE", 0, 0 },         { SYS_bind, EADDRINUSE, "bind EADDRINUSE", 0, 0 },
-    { SYS_listen, ENOBUFS, "listen ENOBUFS", 0, 0 },       { SYS_setsockopt, ENOMEM, "setsockopt ENOMEM", 0, 0 },
-    { SYS_epoll_create1, EMFILE, "epoll_create1 EMFILE", 0, 0 }, { SYS_epoll_ctl, ENOMEM, "epoll_ctl ENOMEM", 0, 0 },
-    { SYS_eventfd2, EMFILE, "eventfd2 EMFILE", 0, 0 },     { SYS_accept4, EMFILE, "accept4 EMFILE", 0, 0 },
-    { SYS_recvfrom, ENOMEM, "recvfrom ENOMEM", 0, 0 },     { SYS_sendto, ENOBUFS, "sendto ENOBUFS", 0, 0 },
-    { SYS_sendmsg, ENOBUFS, "sendmsg ENOBUFS", 0, 0 },     { SYS_connect, ECONNREFUSED, "connect ECONNREFUSED", 0, 0 },
-    { SYS_clone3, EAGAIN, "clone3 EAGAIN", 0, 0 },         { SYS_clone, EAGAIN, "clone EAGAIN", 0, 0 },
-    { SYS_shutdown, ENOTCONN, "shutdown ENOTCONN", 0, 0 }, { SYS_timerfd_create, EMFILE, "timerfd_create EMFILE", 0, 0 },
-    { SYS_poll, ENOMEM, "poll ENOMEM", 0, 0 },             { SYS_clock_gettime, EINVAL, "clock_gettime EINVAL", 0, 0 },
-    { SYS_getrandom, ENOSYS, "getrandom ENOSYS (no TLS handshake can draw)", 0, 0 },
-    { SYS_openat, EACCES, "openat EACCES (no trust store reads)", 0, 0 },
-    { SYS_getdents64, EIO, "getdents64 EIO (no directory lists)", 0, 0 },
+    { SYS_socket, EMFILE, "socket EMFILE", 0, 0, 0 },         { SYS_bind, EADDRINUSE, "bind EADDRINUSE", 0, 0, 0 },
+    { SYS_listen, ENOBUFS, "listen ENOBUFS", 0, 0, 0 },       { SYS_setsockopt, ENOMEM, "setsockopt ENOMEM", 0, 0, 0 },
+    { SYS_epoll_create1, EMFILE, "epoll_create1 EMFILE", 0, 0, 0 }, { SYS_epoll_ctl, ENOMEM, "epoll_ctl ENOMEM", 0, 0, 0 },
+    { SYS_eventfd2, EMFILE, "eventfd2 EMFILE", 0, 0, 0 },     { SYS_accept4, EMFILE, "accept4 EMFILE", 0, 0, 0 },
+    { SYS_recvfrom, ENOMEM, "recvfrom ENOMEM", 0, 0, 0 },     { SYS_sendto, ENOBUFS, "sendto ENOBUFS", 0, 0, 0 },
+    { SYS_sendmsg, ENOBUFS, "sendmsg ENOBUFS", 0, 0, 0 },     { SYS_connect, ECONNREFUSED, "connect ECONNREFUSED", 0, 0, 0 },
+    { SYS_clone3, EAGAIN, "clone3 EAGAIN", 0, 0, 0 },         { SYS_clone, EAGAIN, "clone EAGAIN", 0, 0, 0 },
+    { SYS_shutdown, ENOTCONN, "shutdown ENOTCONN", 0, 0, 0 }, { SYS_timerfd_create, EMFILE, "timerfd_create EMFILE", 0, 0, 0 },
+    { SYS_poll, ENOMEM, "poll ENOMEM", 0, 0, 0 },             { SYS_clock_gettime, EINVAL, "clock_gettime EINVAL", 0, 0, 0 },
+    { SYS_getrandom, ENOSYS, "getrandom ENOSYS (no TLS handshake can draw)", 0, 0, 0 },
+    { SYS_openat, EACCES, "openat EACCES (no trust store reads)", 0, 0, 0 },
+    { SYS_getdents64, EIO, "getdents64 EIO (no directory lists)", 0, 0, 0 },
     /* (M4 step 6b) QUIC's: no datagram ever read, none ever sent (both end the QUIC steps unserved), and no
      * microsecond wait - epoll_wait in milliseconds instead, under which QUIC must still be served. The reads
      * again under io_uring, whose polls a resting socket must not arm (worker_main's .uring_udp): one armed
      * at once would complete at once, its read fail at once, a core spun for the whole scenario */
-    { SYS_recvmmsg, ENOMEM, "recvmmsg ENOMEM", 0, 0 },     { SYS_sendmmsg, ENOBUFS, "sendmmsg ENOBUFS", 0, 0 },
-    { SYS_epoll_pwait2, ENOSYS, "epoll_pwait2 ENOSYS", 1, 0 },
-    { SYS_recvmmsg, ENOMEM, "recvmmsg ENOMEM (io_uring)", 0, HTTPASM_SERVER_URING },
+    { SYS_recvmmsg, ENOMEM, "recvmmsg ENOMEM", 0, 0, 0 },     { SYS_sendmmsg, ENOBUFS, "sendmmsg ENOBUFS", 0, 0, 0 },
+    { SYS_epoll_pwait2, ENOSYS, "epoll_pwait2 ENOSYS", 1, 0, 0 },
+    { SYS_recvmmsg, ENOMEM, "recvmmsg ENOMEM (io_uring)", 0, HTTPASM_SERVER_URING, 0 },
+    /* (M4 step 9d part 2, mutation testing's R4) The HTTP/3 client's own calls, its step first: a datagram it can
+     * never take (recvfrom ENOMEM: the socket stays readable, so polling again would spin - it must give the
+     * connection up, qc_run's .socket_failed), a poll that always fails, sends the kernel always refuses (each loss
+     * to QUIC: the client's timers end the connect). The client's step unanswered is no failure here (quic 0):
+     * that it ended, within the child's CPU limit, is what each must show. */
+    { SYS_recvfrom, ENOMEM, "recvfrom ENOMEM (the HTTP/3 client first)", 0, 0, 1 },
+    { SYS_poll, ENOMEM, "poll ENOMEM (the HTTP/3 client first)", 0, 0, 1 },
+    { SYS_sendto, ENOBUFS, "sendto ENOBUFS (the HTTP/3 client first)", 0, 0, 1 },
 };
 
 /* exhaustion_all: part 3 (this file's header) whole - the exhaustion on both backends, with the default and a
@@ -3060,7 +3073,9 @@ int main(int argc, char **argv)
         }
         quic_must_serve = call->quic;
         scenario_flags = call->flags;
+        scenario_h3_client_first = call->h3client;
         int r = in_child(set_syscall, (long)call->nr << 16 | call->err, how, sizeof how);
+        scenario_h3_client_first = 0;
         int outcome = -1;
         for (int k = 0; k <= 100; k++)
             if (outcomes[k] != 0)
@@ -3113,6 +3128,7 @@ int main(int argc, char **argv)
     for (size_t i = 0; i < sizeof lasting_calls / sizeof lasting_calls[0]; i++) {
         quic_must_serve = lasting_calls[i].quic;
         scenario_flags = lasting_calls[i].flags;
+        scenario_h3_client_first = lasting_calls[i].h3client;
         if (in_child(set_syscall, (long)lasting_calls[i].nr << 16 | lasting_calls[i].err, how, sizeof how) != 0) {
             fprintf(stderr, "faults: %s: %s\n", lasting_calls[i].name, how);
             syscall_failures++;
@@ -3120,6 +3136,7 @@ int main(int argc, char **argv)
     }
     quic_must_serve = 0;
     scenario_flags = 0;
+    scenario_h3_client_first = 0;
     printf("faults: %zu system calls failed in turn: %d children did not end by themselves\n",
            sizeof lasting_calls / sizeof lasting_calls[0], syscall_failures);
     /* 4. The k-th call of each system call (sweep_entries). */

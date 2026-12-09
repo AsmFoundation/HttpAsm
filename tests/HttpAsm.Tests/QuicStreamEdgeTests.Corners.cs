@@ -157,6 +157,7 @@ public sealed unsafe partial class QuicStreamEdgeTests
         List<QuicModel.Frame> after = [.. Drain(link, link.Now, track).SelectMany(p => p.Frames)];
         Assert.Equal(100, after.Where(f => f.Type is >= 0x08 and <= 0x0f && f.V1 == 0).Sum(f => f.Data?.Length ?? 0));
         Assert.DoesNotContain(after, f => f.Type == 0x14);
+        Assert.Equal(0u, QuicLoss.ConnOwed(link.Client) & 0x08);                 // its debt gone with it (CO_DATA_BLOCKED)
         Assert.Equal(0, link.Client.Write(0, new byte[200]));
         List<QuicModel.Frame> blocked = [.. Drain(link, link.Now, track).SelectMany(p => p.Frames)];
         Assert.Equal(100, blocked.Where(f => f.Type is >= 0x08 and <= 0x0f && f.V1 == 0).Sum(f => f.Data?.Length ?? 0));
@@ -203,6 +204,7 @@ public sealed unsafe partial class QuicStreamEdgeTests
         Forge(link, Frame(unidirectional ? 0x13UL : 0x12UL, 2));
         var track = new QuicWire.Track();
         Assert.DoesNotContain(Drain(link, link.Now, track).SelectMany(p => p.Frames), f => f.Type == blockedType);
+        Assert.Equal(0u, QuicLoss.ConnOwed(link.Client) & 0x30);                 // its debt gone with it (CO_BLOCKED_*)
         Assert.Equal(first + 4, link.Client.OpenStream(unidirectional));
         Assert.Equal(-1, link.Client.OpenStream(unidirectional));       // refused at 2
         QuicModel.Frame told = Assert.Single(Drain(link, link.Now, track).SelectMany(p => p.Frames), f => f.Type == blockedType);

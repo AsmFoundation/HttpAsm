@@ -94,17 +94,21 @@ internal sealed unsafe class H3ScriptServer : IDisposable
     /// coming: the request's Body holds the DATA whole so far), not at its FIN - a server's early answer.</param>
     /// <param name="protocols">(M4 step 9d) The protocols the server's TLS chooses from, in its order (null: "h3") - a
     /// test of the client's refusal of another one.</param>
+    /// <param name="versions">(M4 step 9d) The QUIC versions the server takes, in its order of preference (null: the
+    /// library's default) - one preferring version 2 moves a version 1 client there (RFC 9368), its CONNECTED event
+    /// naming the version; over this server's socket it acknowledges the client's first datagram before the rest of a
+    /// two-datagram first flight comes, which is how a client's switch once stalled.</param>
     /// <exception cref="InvalidOperationException">The library refused the server's TLS or QUIC configuration.</exception>
     public H3ScriptServer(Action<H3ScriptServer, H3ScriptRequest> answer, (ulong Id, ulong Value)[]? settings = null,
         QuicParams? parameters = null, Action<H3ScriptServer>? connected = null, bool early = false,
-        IReadOnlyList<string>? protocols = null)
+        IReadOnlyList<string>? protocols = null, uint[]? versions = null)
     {
         this.answer = answer;
         this.settings = settings;
         this.connected = connected;
         this.early = early;
         world = new QuicWorld(Protocols.List([.. protocols ?? H3ClientTests.H3]));
-        side = new QuicSide(world, server: true, parameters: parameters, configure: c =>
+        side = new QuicSide(world, server: true, versions: versions, parameters: parameters, configure: c =>
         {
             c->Streams = 64;
             c->Segments = 64;
@@ -381,8 +385,18 @@ internal sealed unsafe class H3ScriptServer : IDisposable
                     continue;
                 }
 
+                // Only a FIN hands a request over, unless the server answers early: parsing a request's octets so far on
+                // every event copied and walked them all again each time - quadratic in its body (a 2 MiB upload's 1,500
+                // datagrams copied 1.5 GB, every copy a large-object allocation), which under the whole suite's load
+                // outlasted the client's 10 s wait.
+                bool fin = (e.Flags & QuicApi.EfFin) != 0;
+                if (!fin && !early)
+                {
+                    continue;
+                }
+
                 H3ScriptRequest request = Parse(e.A, [.. octets]);
-                if ((e.Flags & QuicApi.EfFin) != 0 || (early && request.Fields.Count > 0))
+                if (fin || (early && request.Fields.Count > 0))
                 {
                     answered.Add(e.A);
                     answer(this, request);

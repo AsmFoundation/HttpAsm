@@ -36,6 +36,13 @@ internal sealed unsafe class AsmClient : IDisposable
     /// <summary>The native client.</summary>
     private nint client;
 
+    /// <summary>(M4 step 9d) The calls in the client now, from any thread - a send and the copying of its answer out of the
+    /// client's buffers. <see cref="Dispose"/> waits for them: a test whose assertion failed while a send it started on
+    /// another thread (Task.Run) was still waiting once freed the client under that call, and the use after free took
+    /// the whole test process down (CI run 48292673837: SIGSEGV after H3ClientEdgesTests.WaitsForEachPieceOfASlowAnswer
+    /// failed).</summary>
+    private int calls;
+
     /// <summary>Connects.</summary>
     /// <param name="port">The server's port.</param>
     /// <param name="timeoutMs">The connect and I/O timeout.</param>
@@ -181,25 +188,35 @@ internal sealed unsafe class AsmClient : IDisposable
                 FieldCount = native.Count, Flags = flags, Scheme = s is null ? null : s.Pointer, SchemeLength = (uint)(s?.Length ?? 0),
             };
             ClientResponse response;
-            int result = Native.ClientSend(client, &request, bp, (nuint)body.Length, &response);
-            if (result != 0)
+            // (9d) Counted in until the answer is copied out: the response points into the client's buffers, which a
+            // Dispose on another thread would free.
+            Interlocked.Increment(ref calls);
+            try
             {
-                return new ClientResult(result, 0, [], [], [], 0);
-            }
+                int result = Native.ClientSend(client, &request, bp, (nuint)body.Length, &response);
+                if (result != 0)
+                {
+                    return new ClientResult(result, 0, [], [], [], 0);
+                }
 
-            var head = new List<ParsedField>();
-            for (int i = 0; i < response.Head.FieldCount; i++)
+                var head = new List<ParsedField>();
+                for (int i = 0; i < response.Head.FieldCount; i++)
+                {
+                    head.Add(Copy(response.Head.Fields[i]));
+                }
+
+                var trailers = new List<ParsedField>();
+                for (int i = 0; i < response.TrailerCount; i++)
+                {
+                    trailers.Add(Copy(response.Trailers[i]));
+                }
+
+                return new ClientResult(0, response.Head.Status, head, new ReadOnlySpan<byte>(response.Body, (int)response.BodyLength).ToArray(), trailers, response.Head.Flags);
+            }
+            finally
             {
-                head.Add(Copy(response.Head.Fields[i]));
+                Interlocked.Decrement(ref calls);
             }
-
-            var trailers = new List<ParsedField>();
-            for (int i = 0; i < response.TrailerCount; i++)
-            {
-                trailers.Add(Copy(response.Trailers[i]));
-            }
-
-            return new ClientResult(0, response.Head.Status, head, new ReadOnlySpan<byte>(response.Body, (int)response.BodyLength).ToArray(), trailers, response.Head.Flags);
         }
     }
 
@@ -216,6 +233,9 @@ internal sealed unsafe class AsmClient : IDisposable
         var fields = new List<NativeFields>();
         var native = new HttpRequest[Math.Max(requests.Count, 1)];
         var responses = new ClientResponse[Math.Max(requests.Count, 1)];
+        // (9d) Counted in for the whole call, the answers' copying included (they point into the client's buffers): a
+        // Dispose on another thread waits for it.
+        Interlocked.Increment(ref calls);
         try
         {
             NativeOctets Keep(string s)
@@ -280,6 +300,7 @@ internal sealed unsafe class AsmClient : IDisposable
         {
             strings.ForEach(s => s.Dispose());
             fields.ForEach(f => f.Dispose());
+            Interlocked.Decrement(ref calls);
         }
     }
 
@@ -289,9 +310,26 @@ internal sealed unsafe class AsmClient : IDisposable
     /// <param name="totalMs">Each send's milliseconds (0: none).</param>
     public void Limit(nuint maxResponse, uint totalMs) => Native.ClientLimit(client, maxResponse, totalMs);
 
-    /// <summary>Closes the client.</summary>
+    /// <summary>
+    /// Closes the client - once no call is in it (<see cref="calls"/>): a test that failed while a send of its own was
+    /// still waiting on another thread disposes the client as it unwinds, and that send ends by itself within its
+    /// timeout_ms of silence. One still in after a minute never ends; the client is then left unfreed rather than freed
+    /// under the call, which would take the whole test process down with the failure unreported.
+    /// </summary>
     public void Dispose()
     {
+        long giveUp = Environment.TickCount64 + 60_000;
+        while (Volatile.Read(ref calls) != 0)
+        {
+            if (Environment.TickCount64 > giveUp)
+            {
+                client = 0;
+                return;
+            }
+
+            Pause.AtLeast(5);
+        }
+
         Native.ClientClose(client);
         client = 0;
     }

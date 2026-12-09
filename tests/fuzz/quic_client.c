@@ -21,7 +21,8 @@
  *   bit 7     the connect offers the session the last connection saved (resumption, with 0-RTT where its ticket allows:
  *             the first call's safe requests then go before the server's handshake is read).
  * Its second octet - bit 0: the server accepts early data (its configuration's max_early_data; else it refuses the 0-RTT
- * while the resumption stands, and the client sends every request over in 1-RTT); bits 1-2: httpasm_client_limit's
+ * while the resumption stands, and the client sends every request over in 1-RTT - and, after a full handshake, sends
+ * eight tickets rather than two); bits 1-2: httpasm_client_limit's
  * max_response (none, 64, 1,000, 100,000 octets); bit 3: total_ms 300 rather than 1,000; bit 4: one shape octet per
  * request follows (bits 0-2 the method; bit 3 a :scheme of "https" given, bit 4 an empty one given - the client's
  * default then; bit 5 an :authority of "fuzz:443" given, bit 6 an empty one given; bit 7 the field X-Fuzz: 1 - a name
@@ -196,6 +197,7 @@ struct hreq {
 };
 static struct hreq hreqs[REQUESTS_MAX];
 static unsigned hcount;
+static int answered_any;                                    /* (9d part 2) this input answered a request (record(): 0) */
 static uint8_t body_octets[BODY];
 static uint8_t session[1 << 16];
 static size_t session_length;
@@ -782,8 +784,13 @@ static void check_request(unsigned k)
 }
 
 /* check_client_streams: the client's unidirectional streams - one at most, its control stream, read by the library's
- * reader without an error (SETTINGS first). */
-static void check_client_streams(void)
+ * reader without an error (SETTINGS first) - and (M4 step 9d part 2, mutation testing's J2) one at least once a request
+ * was answered: the client opens and writes its control stream before any request, at the handshake's end or in 0-RTT
+ * (RFC 9114 6.2.1: "Each side MUST initiate a single control stream at the beginning of the connection"), so a server
+ * that answered one has it - after a refused 0-RTT too, which discards the 0-RTT one: the client opens it again in
+ * 1-RTT (qc_rejected). A server that allows no unidirectional stream, or stops the control stream, fails the requests.
+ *   answered  1 when some request of the input was answered (0). */
+static void check_client_streams(int answered)
 {
     int open = 0;
     for (int i = 0; i < CLIENT_UNIS_MAX; i++) {
@@ -808,6 +815,7 @@ static void check_client_streams(void)
         }
     }
     FUZZ_CHECK(open <= 1, "the client opened %d unidirectional streams", open);
+    FUZZ_CHECK(open == 1 || !answered, "a request was answered, yet the client opened no control stream");
 }
 
 /* documented: whether a request's answer is one httpasm.h names for it. */
@@ -826,6 +834,7 @@ static void record(unsigned j, int answer, const httpasm_client_response *respon
     struct hreq *h = &hreqs[j];
     FUZZ_CHECK(documented(answer), "request %s answered %d", h->path, answer);
     h->result = answer;
+    answered_any |= answer == 0;                /* (shape's zeroing leaves a request never sent at 0 too: not this) */
     if (answer != 0)
         return;
     h->status = response->head.status;
@@ -904,6 +913,11 @@ int LLVMFuzzerInitialize(int *argc, char ***argv)
         tls[i]->ticket_keys = &ticket_keys;
         tls[i]->replay = (httpasm_tls13_replay *)replay_memory;
         tls[i]->max_early_data = i == 0 ? 0xFFFFFFFFu : 0;
+        /* (M4 step 9d part 2) The refusing configuration sends the most tickets a full handshake may (8, where the
+         * default is 2): the client's SESSION event then counts eight. (Written to make the client save a session over
+         * another - mutation testing's S2 -, which it does not: eight of ours still fit one 1-RTT packet, told as one
+         * event; client_quic.asm says what a second save would take.) */
+        tls[i]->tickets = i == 0 ? 0 : 8;
         FUZZ_CHECK(httpasm_tls13_server_config_init(tls[i], chain, lengths, 1, certificates[i], 400) == 0,
                    "the server's TLS configuration %d was refused", i);
         quic[i]->flags = HTTPASM_QUIC_CF_SERVER;
@@ -946,6 +960,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 
     /* The requests: the first call's, and the second call's GET of /s. */
     hcount = 0;
+    answered_any = 0;
     for (unsigned j = 0; j < count; j++)
         shape(hcount++, (h0 & 8) != 0, shapes, count == 1 ? BODY : 0);
     int second = (h0 & 0x40) != 0;
@@ -1025,7 +1040,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     for (unsigned k = 0; k < REQUESTS_MAX; k++)
         if (sreqs[k].open)
             check_request(k);
-    check_client_streams();
+    check_client_streams(answered_any);
     for (unsigned j = 0; j < hcount; j++) {
         struct hreq *h = &hreqs[j];
         if (h->result != 0)
