@@ -25,19 +25,23 @@
 ; critical stream's end or reset H3_CLOSED_CRITICAL_STREAM - each a connection error; a stream of another type is
 ; stopped (H3_STREAM_CREATION_ERROR) and forgotten.
 ;
-; A request (ha_qc_send, for httpasm_client_send): one at a time, each on a new bidirectional stream: HEADERS (:method;
-; :scheme, the request's or "https"; :authority, the request's or the connect's server_name; :path; content-length
-; when there is a body or the method defines one; expect: 100-continue when asked; then the caller's fields
-; lower-cased, RFC9114-4.2-2#1), QPACK-encoded against the static table, then DATA with the body, then the FIN - one
-; block, the body copied into it, which the core reads until its FIN is acknowledged (.blocks). The request is held to
-; the caller's field rules (ha_check_fields, HTTP/1.1's writer's), to HTTP/3's own request rules (httpasm_h3_request:
-; the server's) and to the server's field section limit before anything goes: what a server would refuse is never
-; sent. The response: interim heads (1xx) dropped, 101 malformed (HTTP/3 has no Upgrade); the final head held to the
-; response rules (httpasm_h3_response); DATA within its content-length (none for HEAD, 204, 304); trailers
-; (httpasm_h3_trailers); the FIN. Frames out of HTTP/3's order are a connection error (H3_FRAME_UNEXPECTED); a malformed
-; response a stream error (H3_MESSAGE_ERROR): the request fails, the connection goes on. Every pointer the caller gets
-; points into the client's buffers - the body into rbuf, the heads' names and values into wbuf, the records into
-; fields - and stays valid until the next call on the client.
+; An exchange (qc_exchange: httpasm_client_send's one request with its body - ha_qc_send -, or (9b)
+; httpasm_client_send_many's requests without bodies): every request opened in order on a new bidirectional stream as
+; the server's limits allow (qc_open) - HEADERS (:method; :scheme, the request's or "https"; :authority, the request's
+; or the connect's server_name; :path; content-length when there is a body or the method defines one; expect:
+; 100-continue when asked; then the caller's fields lower-cased, RFC9114-4.2-2#1), QPACK-encoded against the static
+; table, then DATA with the body, then the FIN: one block, the body copied into it, which the core reads until its FIN
+; is acknowledged (.blocks) - and the call returns once every request settled. A request is held to the caller's field
+; rules (ha_check_fields, HTTP/1.1's writer's), to HTTP/3's own request rules (httpasm_h3_request: the server's) and to
+; the server's field section limit before anything goes: what a server would refuse is never sent. Each opened request
+; is a slot (qcslot: the call's k-th stream is slot k): its response read through its own reader - interim heads (1xx)
+; dropped, 101 malformed (HTTP/3 has no Upgrade); the final head held to the response rules (httpasm_h3_response); DATA
+; within its content-length (none for HEAD, 204, 304); trailers (httpasm_h3_trailers); the FIN. Frames out of HTTP/3's
+; order are a connection error (H3_FRAME_UNEXPECTED); a malformed response a stream error (H3_MESSAGE_ERROR): that
+; request fails, the connection and the others go on. Each response keeps buffers of its own - its body, and a block per
+; field section (its records, then its names and values, decoded in the client's scratch - fields and wbuf - and copied
+; out) - so concurrent answers never share one; every pointer the caller gets points into them and stays valid until
+; the next call on the client, which frees them (qc_release).
 ;
 ; Time: a QUIC connection's clock is CLOCK_MONOTONIC in microseconds (qc_clock_us). The connect's timeout_ms bounds
 ; the handshake, then each wait for the server - the time without a datagram from it, as SO_RCVTIMEO bounds a TCP
@@ -87,6 +91,8 @@ QC_WINDOW           equ 16 << 20    ; initial_max_data: the connection's receive
 QC_STREAM_WINDOW    equ 4 << 20     ; initial_max_stream_data_bidi_local: each response's
 QC_UNI_WINDOW       equ 65536       ; initial_max_stream_data_uni: the server's control and QPACK streams
 QC_REASSEMBLY       equ 1 << 20     ; config.reassembly: out-of-order octets held (a lost packet's followers)
+QC_STREAMS          equ 128         ; config.streams: our own streams open at once - the control stream and up to 127
+                                    ; requests of an exchange in flight (the server's MAX_STREAMS is the other bound)
 QC_PARAMS_PRESENT   equ (1 << HTTPASM_QUIC_TP_MAX_IDLE_TIMEOUT) | (1 << HTTPASM_QUIC_TP_MAX_DATA) | (1 << HTTPASM_QUIC_TP_BIDI_LOCAL) | (1 << HTTPASM_QUIC_TP_UNI) | (1 << HTTPASM_QUIC_TP_STREAMS_UNI)
 QPACK_DECOMPRESSION_FAILED  equ 0x200   ; RFC 9204 6's error codes, on the wire as they are
 QPACK_ENCODER_STREAM_ERROR  equ 0x201
@@ -100,12 +106,12 @@ QC_STARTED          equ 0x0001      ; httpasm_quic_connect took the connection: 
 QC_CONNECTED        equ 0x0002      ; CONNECTED came
 QC_ENDED            equ 0x0004      ; the connection is over (CLOSED came, or the core answered -1)
 QC_FAILED           equ 0x0008      ; we closed it (the server broke a rule; a protocol other than h3; a socket error)
-QC_DONE             equ 0x0010      ; the request in flight is settled (.request_error says how)
-QC_CREDIT           equ 0x0020      ; a STREAMS or ACKED event came: a stream may open now
+QC_PROGRESS         equ 0x0010      ; a request settled, or a stream may open now (STREAMS, ACKED): an exchange's wait
+                                    ; ends to open what it can and to count what is left
 QC_REFUSED          equ 0x0040      ; the socket reported an ICMP error (ECONNREFUSED) since qc_run last looked
 QC_OVER             equ QC_ENDED | QC_FAILED    ; what ends every wait: no more comes on the connection
 
-; The response's reading (qclient.state).
+; A response's reading (qcslot.state).
 QR_HEAD             equ 0           ; waiting for the final head (interim ones dropped)
 QR_BODY             equ 1           ; the final head came: DATA, the trailers or the end may follow
 QR_TRAILERS         equ 2           ; the trailers came: only the end may follow
@@ -123,6 +129,31 @@ struc qcuni
     .reader:            resb HTTPASM_H3_READER_SIZE
 endstruc
 
+; One request of an exchange that opened its stream (qclient.slots: the call's k-th stream opened, first_stream + 4k,
+; is slot k - the core gives a client's bidirectional streams in order and we open no others, so a stream's slot is
+; found by arithmetic). Its buffers are the caller's answer until the next call on the client, which frees them.
+struc qcslot
+    .response:          resq 1      ; the caller's httpasm_client_response: its head written at the final head, its
+                                    ; result at the outcome, the rest when the call ends
+    .stream:            resq 1      ; the stream
+    .body:              resq 1      ; the body's buffer (malloc'd, grown as DATA comes; 0 until some does)
+    .body_length:       resq 1
+    .body_cap:          resq 1
+    .section:           resq 1      ; a HEADERS frame's section being gathered (malloc'd at its frame's length)
+    .section_length:    resq 1
+    .gathered:          resq 1
+    .input:             resq 1      ; the response's octets so far (frames' payloads): max_response's count
+    .head:              resq 1      ; the final head's block: its records, then its names' and values' octets
+    .trailers:          resq 1      ; the trailers' block, likewise (0: none)
+    .reader:            resb HTTPASM_H3_READER_SIZE
+    .state:             resd 1      ; QR_*
+    .head_records:      resd 1      ; the final head's records (:status and its fields)
+    .trailer_records:   resd 1
+    .method_id:         resd 1      ; the request's HTTPASM_METHOD_* (HEAD's answer has no content)
+    .settled:           resd 1      ; 1 once the outcome is known (response->result)
+    .reserved:          resd 1
+endstruc
+
 ; The QUIC block (client.quic): everything the connection is, allocated 64-aligned and zeroed at the connect.
 struc qclient
     .conn:              resb HTTPASM_QUIC_CONNECTION_SIZE   ; first: httpasm_client_tls answers its TLS state - the
@@ -134,7 +165,6 @@ struc qclient
     .output:            resb httpasm_hpack_output_size      ; the QPACK decoder's output record
     .events:            resb QC_EVENTS * httpasm_quic_event_size
     .unis:              resb QC_UNIS * qcuni_size           ; the server's unidirectional streams
-    .reader:            resb HTTPASM_H3_READER_SIZE         ; the response's (the request in flight's stream)
     .opening:           resb QC_OPENING                     ; our control stream's octets: read until acknowledged
     .enc_tail:          resb QC_TAIL                        ; the server's encoder stream's instruction not yet whole
     .dec_tail:          resb QC_TAIL                        ; its decoder stream's
@@ -153,26 +183,20 @@ struc qclient
     .peer_blocked:      resq 1      ; its SETTINGS_QPACK_BLOCKED_STREAMS (0 until said)
     .goaway:            resq 1      ; its GOAWAY's stream ID (UINT64_MAX until one came)
     .next_request:      resq 1      ; the stream the next request opens (0, 4, 8 ...: the core's order)
-    .stream:            resq 1      ; the request in flight's stream (-1: none)
-    .response:          resq 1      ; the caller's httpasm_client_response, while a send runs
-    .section_length:    resq 1      ; the HEADERS frame's section being gathered: its octets
-    .gathered:          resq 1      ; how many came so far
-    .input:             resq 1      ; the response's octets so far (frames' payloads): max_response's count
-    .space_used:        resq 1      ; wbuf's octets the final head's names and values took
+    .slots:             resq 1      ; the last exchange's requests that opened a stream (qcslot[], calloc'd), kept
+                                    ; with their buffers until the next call (the caller's answers point into them)
+    .slot_count:        resq 1      ; how many opened
+    .first_stream:      resq 1      ; slot 0's stream
+    .unsettled:         resq 1      ; opened slots whose outcome is not known yet
     .name_length:       resd 1
     .enc_tail_length:   resd 1
     .dec_tail_length:   resd 1
     .flags:             resd 1      ; QC_*
     .error:             resd 1      ; the connection's end as the client's -errno (0 while it lives)
-    .state:             resd 1      ; QR_*
-    .request_error:     resd 1      ; with QC_DONE: 0, or the send's answer
-    .head_records:      resd 1      ; the final head's records (:status and its fields)
-    .trailer_records:   resd 1      ; the trailers' records
-    .method_id:         resd 1      ; the request's HTTPASM_METHOD_* (HEAD's answer has no content)
+    .reserved0:         resd 1
     alignb 64
     .in:                resb QC_DATAGRAM    ; a datagram read (the core opens its packets in place)
     .out:               resb QC_OUT         ; a burst written; a session saved (qc_save_session's scratch)
-    .section:           resb QC_SECTION     ; a HEADERS frame's field section, gathered
 endstruc
 
 ; httpasm_client_tls answers client.quic for a QUIC client: the block's start must be the connection's, whose first
@@ -190,6 +214,8 @@ s_https:            db "https"
 s_content_length:   db "content-length"
 s_expect:           db "expect"
 s_100_continue:     db "100-continue"
+align 8
+qc_empty:           dq 0            ; an empty body's valid pointer (a response with no DATA)
 
 section .text
 
@@ -315,15 +341,9 @@ httpasm_client_connect_quic:
     mov     [r12 + qclient.peer_decoder], rax
     mov     [r12 + qclient.peer_field_limit], rax   ; unlimited until the server's SETTINGS say (RFC 9114 7.2.4.1)
     mov     [r12 + qclient.goaway], rax             ; no GOAWAY: every stream may still be processed
-    mov     [r12 + qclient.stream], rax             ; no request in flight
-    ; The client's buffers: the body (rbuf, grown as it arrives), the decoded heads' names and values (wbuf: the
-    ; head's, then the trailers'; a request's field list before them), the field records.
-    mov     edi, QC_BUFFER
-    call    malloc wrt ..plt
-    mov     [rbx + client.rbuf], rax
-    mov     qword [rbx + client.rcap], QC_BUFFER
-    test    rax, rax
-    jz      .no_memory_client
+    ; The client's scratch: wbuf for a request's field list, then for a section's decoded names and values; fields for
+    ; its records (each request's own blocks keep what it answers: qc_section_done). rbuf stays 0: every response's
+    ; body has a buffer of its own (qcslot.body).
     mov     edi, QC_SPACE
     call    malloc wrt ..plt
     mov     [rbx + client.wbuf], rax
@@ -432,6 +452,7 @@ httpasm_client_connect_quic:
     mov     dword [r12 + qclient.config + httpasm_quic_config.versions], HTTPASM_QUIC_V1
     mov     dword [r12 + qclient.config + httpasm_quic_config.versions + 4], HTTPASM_QUIC_V2
     mov     dword [r12 + qclient.config + httpasm_quic_config.reassembly], QC_REASSEMBLY
+    mov     dword [r12 + qclient.config + httpasm_quic_config.streams], QC_STREAMS
     lea     rdi, [r12 + qclient.config + httpasm_quic_config.params]
     mov     qword [rdi + httpasm_quic_params.max_idle_timeout], QC_IDLE_MS
     mov     qword [rdi + httpasm_quic_params.initial_max_data], QC_WINDOW
@@ -576,8 +597,9 @@ httpasm_client_connect_quic:
 ; ha_qc_free: (client.asm's free_client, before the socket closes) a QUIC client's block gone: a connection still open
 ;   closed with H3_NO_ERROR - an application's close (RFC 9114 5.2: the client is done) - its CONNECTION_CLOSE sent once,
 ;   best effort (the closing period is the server's to keep; nothing waits here); the connection's secrets wiped
-;   (httpasm_quic_wipe: its keys, TLS's, the memory it was given); every buffer freed, the requests' blocks the server
-;   never acknowledged whole among them; the saved session - a secret - zeroed before it is freed. A block whose
+;   (httpasm_quic_wipe: its keys, TLS's, the memory it was given); every buffer freed - the last exchange's answers
+;   (qc_release), the requests' blocks the server never acknowledged whole -; the saved session - a secret - zeroed
+;   before it is freed. A block whose
 ;   connection never started (a connect that failed before) is freed with nothing to close or wipe.
 ;   In: rdi = the client (client.quic set). Out: client.quic 0. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
@@ -604,6 +626,7 @@ ha_qc_free:
     lea     rdi, [r12 + qclient.conn]
     call    httpasm_quic_wipe
 .memory:
+    call    qc_release                      ; the last exchange's answers: their bodies and blocks
     mov     rdi, [r12 + qclient.memory]
     call    free wrt ..plt
     mov     rdi, [r12 + qclient.qpack]
@@ -951,7 +974,7 @@ qc_events:
     call    qc_connected
     jmp     .skip
 .credit:
-    or      dword [r12 + qclient.flags], QC_CREDIT
+    or      dword [r12 + qclient.flags], QC_PROGRESS    ; more streams may open: an exchange waiting for one goes on
     jmp     .skip
 .acked:
     call    qc_acked
@@ -1312,8 +1335,8 @@ qc_uni_find:
 ;   connection error (the reader's H3_CLOSED_CRITICAL_STREAM), any other's frees the slot. A reader's error is a
 ;   connection error. The slots never run out: the server may open QC_UNIS unidirectional streams at once (our
 ;   initial_max_streams_uni, raised only as they end), and each holds a slot only while it lives.
-;   GOAWAY (RFC 9114 5.2): its ID never rises (H3_ID_ERROR), and a request in flight at or past it will not be
-;   processed - it fails at once with -EAGAIN (safe to retry, on another connection).
+;   GOAWAY (RFC 9114 5.2): its ID never rises (H3_ID_ERROR), and every request in flight at or past it will not be
+;   processed - each fails at once with -EAGAIN (safe to retry, on another connection; qc_goaway_slots).
 ;   In: rbx, r12, r15 = the event; called with rsp 16-aligned. Keeps rbx, rbp, r12-r15. Clobbers the caller-saved
 ;   registers.
 ; -----------------------------------------------------------------------------
@@ -1416,16 +1439,7 @@ qc_uni_data:
     cmp     rsi, [r12 + qclient.goaway]
     ja      .id_error                       ; rising (RFC 9114 5.2)
     mov     [r12 + qclient.goaway], rsi
-    mov     rax, [r12 + qclient.stream]
-    cmp     rax, -1
-    je      .read                           ; no request in flight
-    test    dword [r12 + qclient.flags], QC_DONE
-    jnz     .read
-    cmp     rax, rsi
-    jb      .read                           ; below it: the server goes on with it
-    mov     edi, -EAGAIN
-    mov     esi, HTTPASM_H3_REQUEST_CANCELLED
-    call    qc_request_fail
+    call    qc_goaway_slots                 ; the requests in flight at or past it
     jmp     .read
 .judged:
     ; After a connection error nothing on these streams matters: the closing connection never uses their state again.
@@ -1630,94 +1644,321 @@ qc_qpack_input:
     ret
 
 ; =============================================================================
-; The request
+; The requests
 ; =============================================================================
 
 ; -----------------------------------------------------------------------------
-; ha_qc_send: httpasm_client_send for a QUIC client (client.asm hands it over, the same arguments): one request on a
-;   new bidirectional stream, its response read whole (this file's header).
-;   In: rdi = the client, rsi = the request, rdx = the body, rcx = its length, r8 = the response.
-;   Out: eax = 0, the response filled (its pointers into the client's buffers, valid until the next call); or
-;   -ENOTCONN (closed: before, or by a connection's end, a GOAWAY, a request that asked to close); -(HTTPASM_ERROR_RULE +
-;   rule) for a request refused before anything was sent - the caller's fields (ha_check_fields), HTTP/3's request rules
-;   (httpasm_h3_request: no :authority for an https request, a target or authority not of their grammar ...), a field
-;   section past the server's SETTINGS_MAX_FIELD_SECTION_SIZE (HEAD_TOO_LARGE) - the connection unchanged; for a
-;   malformed response - its head (httpasm_h3_response's rule; 101's STATUS), its DATA (none may come, or past or short
-;   of its content-length: CONTENT_LENGTH), its trailers, a section past our limits (HEAD_TOO_LARGE, TOO_MANY_FIELDS),
-;   a section QPACK cannot hold (QPACK_TOO_LARGE) - the stream stopped and reset, the connection going on; -EAGAIN for a
-;   request the server did not process (H3_REQUEST_REJECTED, or past its GOAWAY: safe to retry); -ECONNRESET for one it
-;   reset otherwise, or ended before a final head; -EMSGSIZE past httpasm_client_limit's max_response and -ETIMEDOUT
-;   past its total_ms or the connect's timeout_ms without a datagram (the stream cancelled, the connection going on);
-;   -ENOMEM; and the connection's end (-ECONNRESET: the server closed it - while idle too, before anything was sent;
-;   -EPROTO: it broke HTTP/3's or QUIC's rules; -ETIMEDOUT: the idle timeout), after which the client is closed.
-;   Clobbers the caller-saved registers.
+; ha_qc_send: httpasm_client_send for a QUIC client (client.asm hands it over with the same arguments): an exchange of
+;   one request and its body (qc_exchange), its answer the call's.
+;   In: rdi = the client, rsi = the request, rdx = the body, rcx = its length, r8 = the response. Out: eax as
+;   qc_exchange's. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
-SQ_VIEW             equ 0       ; httpasm_request (96): our request as httpasm_h3_request reads it
-SQ_DIGITS           equ 96      ; content-length's digits (24: written backwards from SQ_DIGITS + 24)
-SQ_HEAD             equ 120     ; HEADERS' head, made here first (16)
-SQ_BLOCK            equ 136     ; the request's block
-SQ_SECTION          equ 144     ; the encoder's bound, then the section's octets
-SQ_SIZE             equ 152     ; the field section's size as RFC 9114 4.2.2 counts it: name + value + 32 a field
-SQ_DEADLINE         equ 160     ; the send's end (us; -1: none)
-SQ_RESPONSE         equ 168     ; the caller's response
-SQ_ITEMS            equ 176     ; the list's records
-SQ_NAMES            equ 184     ; where the next lower-cased name goes
-SQ_START            equ 192     ; the write's first octet
-SQ_FIELD            equ 200     ; the caller's next field
-SQ_FRAME            equ 216     ; six pushes + 216 + the return address: aligned
-    times -(SQ_FRAME % 16 != 8) db 0    ; (48 + 8 + SQ_FRAME a multiple of 16: the calls aligned)
-
 global ha_qc_send:function hidden (ha_qc_send.end - ha_qc_send)
 align 16
 ha_qc_send:
+    mov     r9, r8                          ; the responses: this one
+    mov     r8, rcx                         ; the body's length
+    mov     rcx, rdx                        ; the body
+    mov     edx, 1                          ; one request
+    jmp     qc_exchange                     ; (a tail call: rdi and rsi as they came)
+.end:
+
+; -----------------------------------------------------------------------------
+; int httpasm_client_send_many(httpasm_client *client, const httpasm_request *requests, size_t count,
+;                              httpasm_client_response *responses)
+;   (M4 step 9b) HTTP/3's concurrent requests: every request at once, one stream each, as the server's limits allow
+;   (MAX_STREAMS: the rest open as earlier ones end), and the call returns once every one settled - its answer whole, or
+;   its failure - or the time ends (httpasm_client_limit's total_ms: the whole call's; the connect's timeout_ms without a
+;   datagram). Every request goes without content (the approved call carries none: a request with a body is
+;   httpasm_client_send's; POST, PUT and PATCH go with content-length 0, as HTTP/1.1's framing has it). Each response is
+;   what httpasm_client_send would have filled, its .result that call's answer for this request alone; the call returns
+;   0 when every one was answered, else the first failure's answer in the requests' order. count 0 returns 0 and reads
+;   nothing. Every pointer stays valid until the next call on the client.
+;   In: rdi = the client (NULL: -EINVAL), rsi = the requests, rdx = their count, rcx = the responses (count of each).
+;   Out: eax = 0, a request's failure, or -EINVAL / -EOPNOTSUPP (a client of HTTP/1.1: no streams to send them on).
+;   Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+EOPNOTSUPP          equ 95
+
+global httpasm_client_send_many:function (httpasm_client_send_many.end - httpasm_client_send_many)
+align 16
+httpasm_client_send_many:
+    mov     eax, -EINVAL
+    test    rdi, rdi
+    jz      .out
+    mov     eax, -EOPNOTSUPP
+    cmp     qword [rdi + client.quic], 0
+    je      .out
+    mov     r9, rcx                         ; the responses
+    xor     ecx, ecx                        ; no body
+    xor     r8d, r8d
+    jmp     qc_exchange                     ; (a tail call: rdi, rsi, rdx as they came)
+.out:
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; qc_exchange: count requests on the connection, each opened on a stream of its own (qc_open, in order: the call's k-th
+;   stream is slot k) as the server's limits and ours allow, each response read as it comes (qc_events' handlers), until
+;   every request settled. First the last exchange's answers go (qc_release: their pointers were valid until this call),
+;   then what came while the client was idle is taken - one round that waits for nothing: a server that closed shows
+;   now (every request answers the connection's end, nothing sent: -ECONNRESET for the server's close, safe to retry),
+;   and a GOAWAY leaves every request at or past its ID unsent (-ECONNRESET, the connection closed with H3_NO_ERROR: the
+;   server takes no more). When nothing more can open, the wait is for progress (QC_PROGRESS: a request settled, a
+;   stream freed) within the exchange's time; past it every open request is cancelled (H3_REQUEST_CANCELLED) and every
+;   one unopened fails unsent, all answering -ETIMEDOUT (or poll's own error). The connection's end settles every request
+;   left with it and closes the client. A request that asked to close (HTTPASM_REQUEST_CLOSE) closes the connection after
+;   the exchange, as HTTP/1.1's.
+;   In: rdi = the client, rsi = the requests, rdx = their count, rcx = the body (0: none; count 1 alone gives one), r8 =
+;   its length, r9 = the responses. Out: eax = 0 when every request was answered, else the first failure's .result in
+;   the requests' order. Keeps rbx, rbp, r12-r15. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+EX_DEADLINE         equ 0       ; the exchange's end (us; -1: none)
+EX_RESPONSES        equ 8       ; the caller's responses
+EX_COUNT            equ 16      ; the requests
+EX_NEXT             equ 24      ; the next request to open (its index)
+EX_FRAME            equ 40      ; six pushes + 40 + the return address: aligned
+    times -(EX_FRAME % 16 != 8) db 0    ; (48 + 8 + EX_FRAME a multiple of 16: the calls aligned)
+
+align 16
+qc_exchange:
     push    rbx
     push    rbp
     push    r12
     push    r13
     push    r14
     push    r15
-    sub     rsp, SQ_FRAME
+    sub     rsp, EX_FRAME
     mov     rbx, rdi
     mov     r12, [rbx + client.quic]
-    mov     r13, rsi                        ; the request
-    mov     r14, rdx                        ; the body
-    mov     r15, rcx                        ; its length
-    mov     [rsp + SQ_RESPONSE], r8
-    mov     eax, -ENOTCONN
+    mov     r13, rsi                        ; the requests
+    mov     [rsp + EX_COUNT], rdx
+    mov     r14, rcx                        ; the body
+    mov     r15, r8                         ; its length
+    mov     [rsp + EX_RESPONSES], r9
+    mov     qword [rsp + EX_NEXT], 0
+    call    qc_release
+    mov     ebp, -ENOTCONN
     cmp     dword [rbx + client.open], 0
+    je      .unopened                       ; every request answers it, nothing sent
+    xor     eax, eax
+    cmp     qword [rsp + EX_COUNT], 0
     je      .out
-    ; httpasm_client_limit's total: this send's end on the connection's clock (-1: none).
-    mov     qword [rsp + SQ_DEADLINE], -1
+    ; httpasm_client_limit's total: the exchange's end on the connection's clock (-1: none).
+    mov     qword [rsp + EX_DEADLINE], -1
     cmp     dword [rbx + client.total], 0
     je      .no_deadline
     call    qc_clock_us
     mov     ecx, [rbx + client.total]
     imul    rcx, rcx, 1000
     add     rax, rcx
-    mov     [rsp + SQ_DEADLINE], rax
+    mov     [rsp + EX_DEADLINE], rax
 .no_deadline:
-    ; The last response leaves the client's buffers (its body; its strings in wbuf are written over from the start).
-    mov     qword [rbx + client.rlen], 0
-    ; What came while the client was idle is taken first - one round that waits for nothing (the -ETIMEDOUT that ends
-    ; it is its end, no failure): a server that closed the connection, or sent GOAWAY, shows now, before anything goes.
+    ; What came while idle (the -ETIMEDOUT that ends the round is its end, no failure).
     xor     edi, edi
     xor     esi, esi
     call    qc_run
     test    dword [r12 + qclient.flags], QC_OVER
     jnz     .connection_over
+    ; The slots: one a request at most.
+    mov     rdi, [rsp + EX_COUNT]
+    mov     esi, qcslot_size
+    call    calloc wrt ..plt
+    mov     ebp, -ENOMEM
+    test    rax, rax
+    jz      .unopened
+    mov     [r12 + qclient.slots], rax
+    mov     rax, [r12 + qclient.next_request]
+    mov     [r12 + qclient.first_stream], rax
+.round:
+    mov     rax, [rsp + EX_NEXT]
+    cmp     rax, [rsp + EX_COUNT]
+    jae     .all_opened
+    ; A GOAWAY takes no request from here on (RFC 9114 5.2): the rest go unsent and the connection closes.
+    mov     rcx, [r12 + qclient.next_request]
+    cmp     rcx, [r12 + qclient.goaway]
+    jae     .goaway
+    imul    rsi, rax, httpasm_request_size
+    add     rsi, r13
+    imul    rdx, rax, httpasm_client_response_size
+    add     rdx, [rsp + EX_RESPONSES]
+    mov     rcx, r14
+    mov     r8, r15
+    call    qc_open
+    test    eax, eax
+    js      .wait                           ; no stream now: progress first
+    inc     qword [rsp + EX_NEXT]
+    jmp     .round
+.all_opened:
+    cmp     qword [r12 + qclient.unsettled], 0
+    je      .done
+.wait:
+    and     dword [r12 + qclient.flags], ~QC_PROGRESS
+    mov     edi, QC_PROGRESS
+    mov     rsi, [rsp + EX_DEADLINE]
+    call    qc_run
+    test    eax, eax
+    jnz     .expired
+    test    dword [r12 + qclient.flags], QC_OVER
+    jnz     .connection_over
+    jmp     .round
+.goaway:
+    ; Past the GOAWAY's ID the server takes nothing (RFC 9114 5.2): every request not opened goes unsent (-ECONNRESET:
+    ; safe to retry on a new connection), those in flight below it are waited for, and the connection closes at the end.
+    mov     ebp, -ECONNRESET
+    call    .fail_unopened
+    jmp     .all_opened
+.expired:
+    ; The time ran out (or poll failed): every request still open cancelled, every one unopened unsent.
+    mov     ebp, eax
+    mov     r15, [r12 + qclient.slots]
+    mov     r14, [r12 + qclient.slot_count]
+.cancel:
+    test    r14, r14
+    jz      .unopened
+    cmp     dword [r15 + qcslot.settled], 0
+    jne     .cancelled
+    mov     rdi, r15
+    mov     esi, ebp
+    mov     edx, HTTPASM_H3_REQUEST_CANCELLED
+    call    qc_slot_fail
+.cancelled:
+    add     r15, qcslot_size
+    dec     r14
+    jmp     .cancel
+.connection_over:
+    ; The connection's end answers every request left; the client takes no more.
+    mov     dword [rbx + client.open], 0
+    mov     ebp, [r12 + qclient.error]
+    mov     r15, [r12 + qclient.slots]
+    mov     r14, [r12 + qclient.slot_count]
+.over:
+    test    r14, r14
+    jz      .unopened
+    cmp     dword [r15 + qcslot.settled], 0
+    jne     .over_next
+    mov     rdi, r15
+    mov     esi, ebp
+    call    qc_slot_settle                  ; (no stream to stop or reset: nothing more is sent)
+.over_next:
+    add     r15, qcslot_size
+    dec     r14
+    jmp     .over
+.unopened:
+    call    .fail_unopened
+.done:
+    ; What the exchange's end queued goes now, not at the next call: a cancelled request's STOP_SENDING and
+    ; RESET_STREAM (the server would go on working on it meanwhile), acknowledgments due. (A connection over sends nothing.)
+    call    qc_flush
+    ; The connection closes after the exchange when a request asked it to, or a GOAWAY left the next request
+    ; unprocessed (the server takes no more: closing says we are done too, H3_NO_ERROR).
+    cmp     dword [rbx + client.open], 0
+    je      .answer
+    mov     rax, [r12 + qclient.next_request]
+    cmp     rax, [r12 + qclient.goaway]
+    jae     .close
+    xor     ecx, ecx
+.close_asked:
+    cmp     rcx, [rsp + EX_COUNT]
+    jae     .answer
+    imul    rax, rcx, httpasm_request_size
+    inc     rcx
+    test    dword [r13 + rax + httpasm_request.flags], HTTPASM_REQUEST_CLOSE
+    jz      .close_asked
+.close:
+    call    qc_goodbye
+.answer:
+    ; The call's answer: the first failure in the requests' order, else 0.
+    mov     rdx, [rsp + EX_RESPONSES]
+    mov     rcx, [rsp + EX_COUNT]
+    xor     eax, eax
+.first:
+    test    rcx, rcx
+    jz      .out
+    mov     eax, [rdx + httpasm_client_response.result]
+    test    eax, eax
+    jnz     .out
+    add     rdx, httpasm_client_response_size
+    dec     rcx
+    jmp     .first
+.out:
+    add     rsp, EX_FRAME
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+; .fail_unopened: every request from EX_NEXT on answers ebp, unsent, and EX_NEXT reaches the count. A local leaf (rsp 8
+; below qc_exchange's frame). Clobbers rax, rdx.
+.fail_unopened:
+    mov     rax, [rsp + 8 + EX_NEXT]
+    cmp     rax, [rsp + 8 + EX_COUNT]
+    jae     .unopened_done
+    imul    rdx, rax, httpasm_client_response_size
+    add     rdx, [rsp + 8 + EX_RESPONSES]
+    mov     [rdx + httpasm_client_response.result], ebp
+    inc     qword [rsp + 8 + EX_NEXT]
+    jmp     .fail_unopened
+.unopened_done:
+    ret
 
-    ; The field list, in wbuf: the records, then the caller's names lower-cased. The caller's fields first, held to the
-    ; request writer's rules (ha_check_fields: tokens, valid values, none of the fields the client owns - Content-Length,
-    ; Host, Expect, Upgrade, the connection's own, TE - as HTTP/1.1's writer refuses them).
+; -----------------------------------------------------------------------------
+; qc_open: one request of an exchange opened - its HEADERS (:method; :scheme, the request's or https: HTTP/3 is secured,
+;   RFC 9114 3.1; :authority, the request's or the connect's server_name; :path; content-length when there is a body or
+;   the method defines content - POST, PUT and PATCH get 0, RFC9110-8.6-5#1, as HTTP/1.1's client frames them; expect:
+;   100-continue when asked (the body goes at once anyway: RFC 9110 10.1.1's MAY); then the caller's fields, names
+;   lower-cased, RFC9114-4.2-2#1, flags kept) held to the caller's field rules (ha_check_fields: HTTP/1.1's writer's -
+;   none of the fields the client owns), to the server's field section limit (RFC 9114 4.2.2) and to HTTP/3's own request
+;   rules (httpasm_h3_request: the server's - an https request without an authority is H2_MISSING), then a stream, the
+;   block (HEADERS QPACK-encoded against the static table, DATA with the body copied, the FIN) written once and listed
+;   until its FIN is acknowledged (.blocks), and the next slot taken with its reader made ready. A request the rules
+;   refuse settles unsent (its response's result -(HTTPASM_ERROR_RULE + rule)); one whose block finds no memory settles
+;   -ENOMEM, its stream reset (the slot still taken: stream first_stream + 4k is slot k).
+;   In: rbx, r12, rsi = the request, rdx = its response, rcx = the body (0: none), r8 = its length; called with rsp
+;   16-aligned. Out: eax = 0 (opened, or settled), -1 (no stream now - the server's MAX_STREAMS, or our slots: nothing
+;   done). Keeps rbx, rbp, r12-r15. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+OP_VIEW             equ 0       ; httpasm_request (96): the request as httpasm_h3_request reads it
+OP_DIGITS           equ 96      ; content-length's digits (24: written backwards from OP_DIGITS + 24)
+OP_HEAD             equ 120     ; HEADERS' head, made here first (16)
+OP_BLOCK            equ 136     ; the block
+OP_SECTION          equ 144     ; the encoder's bound, then the section's octets
+OP_SIZE             equ 152     ; the field section's size as RFC 9114 4.2.2 counts it: name + value + 32 a field
+OP_RESPONSE         equ 160     ; the response
+OP_ITEMS            equ 168     ; the list's records
+OP_NAMES            equ 176     ; where the next lower-cased name goes
+OP_START            equ 184     ; the write's first octet
+OP_FIELD            equ 192     ; the caller's next field
+OP_METHOD           equ 200     ; the request's HTTPASM_METHOD_*
+OP_FRAME            equ 216     ; six pushes + 216 + the return address: aligned
+    times -(OP_FRAME % 16 != 8) db 0
+
+align 16
+qc_open:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, OP_FRAME
+    mov     r13, rsi                        ; the request
+    mov     [rsp + OP_RESPONSE], rdx
+    mov     r14, rcx                        ; the body
+    mov     r15, r8                         ; its length
+    ; The caller's fields, held to the request writer's rules.
     mov     rdi, [r13 + httpasm_request.fields]
     mov     esi, [r13 + httpasm_request.field_count]
     mov     edx, HA_CHECK_REQUEST
     call    ha_check_fields
     test    eax, eax
     jnz     .caller_rule
+    ; Room in wbuf: the records (the caller's and six of ours at most), then the names' copies.
     mov     eax, [r13 + httpasm_request.field_count]
     lea     rbp, [rax + 6]
-    shl     rbp, 5                          ; the records: the caller's and ours (six at most)
+    shl     rbp, 5
     mov     rdx, [r13 + httpasm_request.fields]
     mov     ecx, [r13 + httpasm_request.field_count]
 .name_room:
@@ -1735,7 +1976,7 @@ ha_qc_send:
     mov     rsi, rbp
     call    realloc wrt ..plt
     test    rax, rax
-    jz      .no_memory                      ; (the old room stays the client's)
+    jz      .no_memory_unsent               ; (the old room stays the client's)
     mov     [rbx + client.wbuf], rax
     mov     [rbx + client.wcap], rbp
 .room:
@@ -1743,22 +1984,21 @@ ha_qc_send:
     mov     esi, [r13 + httpasm_request.method_length]
     call    ha_method_lookup
     movzx   eax, ax
-    mov     [r12 + qclient.method_id], eax
+    mov     [rsp + OP_METHOD], eax
     xor     eax, eax
-    mov     [rsp + SQ_ITEMS], eax
-    mov     [rsp + SQ_SIZE], rax
+    mov     [rsp + OP_ITEMS], eax
+    mov     [rsp + OP_SIZE], rax
     mov     eax, [r13 + httpasm_request.field_count]
     add     eax, 6
     shl     rax, 5
     add     rax, [rbx + client.wbuf]
-    mov     [rsp + SQ_NAMES], rax
+    mov     [rsp + OP_NAMES], rax
     lea     rsi, [rel s_method]
     mov     ecx, 7
     mov     rdx, [r13 + httpasm_request.method]
     mov     r8d, [r13 + httpasm_request.method_length]
     xor     r9d, r9d
     call    .item
-    ; :scheme, the request's - or https: HTTP/3 is secured (RFC 9114 3.1).
     mov     rdx, [r13 + httpasm_request.scheme]
     mov     r8d, [r13 + httpasm_request.scheme_length]
     test    rdx, rdx
@@ -1773,8 +2013,6 @@ ha_qc_send:
     mov     ecx, 7
     xor     r9d, r9d
     call    .item
-    ; :authority, the request's - or the connect's server_name; without either none goes, and HTTP/3's rules refuse
-    ; the request below (an https request names its authority: RFC 9114 4.3.1).
     mov     rdx, [r13 + httpasm_request.authority]
     mov     r8d, [r13 + httpasm_request.authority_length]
     test    rdx, rdx
@@ -1798,11 +2036,9 @@ ha_qc_send:
     mov     r8d, [r13 + httpasm_request.target_length]
     xor     r9d, r9d
     call    .item
-    ; content-length: the body's octets when there is one, or when the method defines content - POST, PUT and PATCH
-    ; get 0 (RFC9110-8.6-5#1), as HTTP/1.1's client frames them; others send none (8.6-5#2).
     test    r15, r15
     jnz     .length
-    mov     eax, [r12 + qclient.method_id]
+    mov     eax, [rsp + OP_METHOD]
     cmp     eax, HTTPASM_METHOD_POST
     je      .length
     cmp     eax, HTTPASM_METHOD_PUT
@@ -1811,7 +2047,7 @@ ha_qc_send:
     jne     .expect
 .length:
     mov     rax, r15
-    lea     rdi, [rsp + SQ_DIGITS + 24]
+    lea     rdi, [rsp + OP_DIGITS + 24]
     mov     ecx, 10
 .digit:
     xor     edx, edx
@@ -1821,7 +2057,7 @@ ha_qc_send:
     mov     [rdi], dl
     test    rax, rax
     jnz     .digit
-    lea     r8, [rsp + SQ_DIGITS + 24]
+    lea     r8, [rsp + OP_DIGITS + 24]
     sub     r8, rdi
     mov     rdx, rdi
     lea     rsi, [rel s_content_length]
@@ -1829,8 +2065,6 @@ ha_qc_send:
     xor     r9d, r9d
     call    .item
 .expect:
-    ; expect: 100-continue when asked (RFC 9110 10.1.1). The body goes at once anyway - a client need not wait for the
-    ; 100 (10.1.1's MAY), as HTTP/1.1's sends head and body together - and the 100 is an interim answer, dropped.
     test    dword [r13 + httpasm_request.flags], HTTPASM_REQUEST_EXPECT_CONTINUE
     jz      .caller_fields
     lea     rsi, [rel s_expect]
@@ -1840,18 +2074,16 @@ ha_qc_send:
     xor     r9d, r9d
     call    .item
 .caller_fields:
-    ; The caller's fields, names lower-cased (RFC9114-4.2-2#1; ha_check_fields found them tokens), flags kept (a
-    ; NEVER_INDEXED field keeps QPACK's 'N' bit).
     mov     ebp, [r13 + httpasm_request.field_count]
     mov     rax, [r13 + httpasm_request.fields]
-    mov     [rsp + SQ_FIELD], rax
+    mov     [rsp + OP_FIELD], rax
 .caller_field:
     test    ebp, ebp
     jz      .listed
-    mov     rax, [rsp + SQ_FIELD]
+    mov     rax, [rsp + OP_FIELD]
     mov     rsi, [rax + httpasm_field.name]
     mov     ecx, [rax + httpasm_field.name_length]
-    mov     rdi, [rsp + SQ_NAMES]
+    mov     rdi, [rsp + OP_NAMES]
 .lower:
     test    ecx, ecx
     jz      .lowered
@@ -1867,229 +2099,158 @@ ha_qc_send:
     dec     ecx
     jmp     .lower
 .lowered:
-    mov     rax, [rsp + SQ_FIELD]
-    mov     rsi, [rsp + SQ_NAMES]           ; the copy
+    mov     rax, [rsp + OP_FIELD]
+    mov     rsi, [rsp + OP_NAMES]           ; the copy
     mov     ecx, [rax + httpasm_field.name_length]
-    add     [rsp + SQ_NAMES], rcx
+    add     [rsp + OP_NAMES], rcx
     mov     rdx, [rax + httpasm_field.value]
     mov     r8d, [rax + httpasm_field.value_length]
     movzx   r9d, word [rax + httpasm_field.flags]
     call    .item
-    add     qword [rsp + SQ_FIELD], httpasm_field_size
+    add     qword [rsp + OP_FIELD], httpasm_field_size
     dec     ebp
     jmp     .caller_field
 .listed:
-    ; The section against the server's limit (RFC 9114 4.2.2: it would refuse a larger one).
-    mov     rax, [rsp + SQ_SIZE]
+    mov     rax, [rsp + OP_SIZE]
     cmp     rax, [r12 + qclient.peer_field_limit]
     ja      .too_large
-    ; Our request as a server reads one: HTTP/3's request rules, the server's own (httpasm_h3_request) - what it would
-    ; refuse is never sent.
     mov     rdi, [rbx + client.wbuf]
-    mov     esi, [rsp + SQ_ITEMS]
-    lea     rdx, [rsp + SQ_VIEW]
+    mov     esi, [rsp + OP_ITEMS]
+    lea     rdx, [rsp + OP_VIEW]
     call    httpasm_h3_request
     test    eax, eax
     jnz     .request_rule
-
-.open:
-    ; A request the server's GOAWAY leaves unprocessed (RFC 9114 5.2) is not sent: the connection closes, and the
-    ; caller retries on a new one.
-    mov     rax, [r12 + qclient.next_request]
-    cmp     rax, [r12 + qclient.goaway]
-    jae     .goaway
-    ; The stream: when the server's limit (or our slots) leaves none, a STREAMS or ACKED event may free one - waited
-    ; for within the send's time, the GOAWAY judged again after.
+    ; The stream: none now leaves everything as it was (the exchange waits for one, then builds the list again).
     lea     rdi, [r12 + qclient.conn]
     xor     esi, esi
     call    httpasm_quic_stream_open
     test    rax, rax
-    jns     .opened
-    and     dword [r12 + qclient.flags], ~QC_CREDIT
-    mov     edi, QC_CREDIT
-    mov     rsi, [rsp + SQ_DEADLINE]
-    call    qc_run
-    test    eax, eax
-    jnz     .out                            ; the time ran out (or poll failed): nothing was sent
-    test    dword [r12 + qclient.flags], QC_OVER
-    jnz     .connection_over
-    jmp     .open
-.opened:
-    mov     [r12 + qclient.stream], rax
-    add     rax, 4
-    mov     [r12 + qclient.next_request], rax
+    js      .no_stream
+    mov     rcx, rax
+    add     rcx, 4
+    mov     [r12 + qclient.next_request], rcx
+    ; Slot k: stream first_stream + 4k (the core's order), taken now whatever follows, so the arithmetic holds.
+    mov     rbp, [r12 + qclient.slot_count]
+    imul    rbp, rbp, qcslot_size
+    add     rbp, [r12 + qclient.slots]
+    inc     qword [r12 + qclient.slot_count]
+    inc     qword [r12 + qclient.unsettled]
+    mov     [rbp + qcslot.stream], rax
+    mov     rcx, [rsp + OP_RESPONSE]
+    mov     [rbp + qcslot.response], rcx
+    mov     dword [rcx + httpasm_client_response.result], 0
+    mov     ecx, [rsp + OP_METHOD]
+    mov     [rbp + qcslot.method_id], ecx
+    lea     rdi, [rbp + qcslot.reader]
+    mov     esi, HTTPASM_H3_READ_REQUEST | HTTPASM_H3_READ_FROM_SERVER
+    call    httpasm_h3_reader_init
     ; The block: its link and stream, HEADERS' head room, the section (its bound), DATA's head (16 at most), the body.
     mov     rdi, [rbx + client.wbuf]
-    mov     esi, [rsp + SQ_ITEMS]
+    mov     esi, [rsp + OP_ITEMS]
     call    httpasm_qpack_encode_bound
-    mov     [rsp + SQ_SECTION], rax
+    mov     [rsp + OP_SECTION], rax
     lea     rdi, [rax + QB_DATA + 16]
     add     rdi, r15
     call    malloc wrt ..plt
     test    rax, rax
     jz      .no_memory_opened
-    mov     [rsp + SQ_BLOCK], rax
+    mov     [rsp + OP_BLOCK], rax
     mov     rdi, [r12 + qclient.encoder]
-    mov     rsi, [r12 + qclient.stream]
+    mov     rsi, [rbp + qcslot.stream]
     mov     rdx, [rbx + client.wbuf]
-    mov     ecx, [rsp + SQ_ITEMS]
+    mov     ecx, [rsp + OP_ITEMS]
     lea     r8, [rax + QB_DATA]
-    mov     r9, [rsp + SQ_SECTION]
+    mov     r9, [rsp + OP_SECTION]
     call    httpasm_qpack_encode            ; (the bound's room, the static table: it neither falls short nor refuses)
-    mov     [rsp + SQ_SECTION], rax
-    lea     rdi, [rsp + SQ_HEAD]
+    mov     [rsp + OP_SECTION], rax
+    lea     rdi, [rsp + OP_HEAD]
     mov     esi, 16
     mov     edx, HTTPASM_H3_FRAME_HEADERS
     mov     rcx, rax
     call    httpasm_h3_write_head           ; (2 to 9 octets)
-    mov     rdi, [rsp + SQ_BLOCK]
+    mov     rdi, [rsp + OP_BLOCK]
     add     rdi, QB_DATA
     sub     rdi, rax                        ; the head just before the section
-    mov     [rsp + SQ_START], rdi
-    lea     rsi, [rsp + SQ_HEAD]
+    mov     [rsp + OP_START], rdi
+    lea     rsi, [rsp + OP_HEAD]
     mov     rcx, rax
-    mov     rbp, rax
+    mov     rdx, rax
     rep     movsb
-    add     rbp, [rsp + SQ_SECTION]         ; the octets so far
+    add     rdx, [rsp + OP_SECTION]         ; the octets so far
+    mov     [rsp + OP_SIZE], rdx            ; (OP_SIZE's count was judged: the slot holds the write's length now)
     test    r15, r15
     jz      .write                          ; no body: no DATA (a content-length, when sent, says 0)
-    mov     rdi, [rsp + SQ_START]
-    add     rdi, rbp
+    mov     rdi, [rsp + OP_START]
+    add     rdi, rdx
     mov     esi, 16
     xor     edx, edx                        ; HTTPASM_H3_FRAME_DATA
     mov     rcx, r15
     call    httpasm_h3_write_head
-    add     rbp, rax
-    mov     rdi, [rsp + SQ_START]
-    add     rdi, rbp
+    add     [rsp + OP_SIZE], rax
+    mov     rdi, [rsp + OP_START]
+    add     rdi, [rsp + OP_SIZE]
     mov     rsi, r14
     mov     rcx, r15
-    add     rbp, rcx
+    add     [rsp + OP_SIZE], rcx
     rep     movsb
 .write:
-    ; The response's reading, made ready before anything can come.
-    lea     rdi, [r12 + qclient.reader]
-    mov     esi, HTTPASM_H3_READ_REQUEST | HTTPASM_H3_READ_FROM_SERVER
-    call    httpasm_h3_reader_init
-    xor     eax, eax
-    mov     [r12 + qclient.state], eax
-    mov     [r12 + qclient.request_error], eax
-    mov     [r12 + qclient.head_records], eax
-    mov     [r12 + qclient.trailer_records], eax
-    mov     [r12 + qclient.input], rax
-    mov     [r12 + qclient.space_used], rax
-    and     dword [r12 + qclient.flags], ~QC_DONE
-    mov     rax, [rsp + SQ_RESPONSE]
-    mov     [r12 + qclient.response], rax
-    ; One write with the FIN; the block listed until its FIN is acknowledged or our side is reset (the core reads it
-    ; until then).
     lea     rdi, [r12 + qclient.conn]
-    mov     rsi, [r12 + qclient.stream]
-    mov     rdx, [rsp + SQ_START]
-    mov     rcx, rbp
-    mov     r8d, 1
+    mov     rsi, [rbp + qcslot.stream]
+    mov     rdx, [rsp + OP_START]
+    mov     rcx, [rsp + OP_SIZE]
+    mov     r8d, 1                          ; the FIN with it
     call    httpasm_quic_stream_write
     test    eax, eax
     jnz     .write_refused
-    mov     rax, [rsp + SQ_BLOCK]
-    mov     rcx, [r12 + qclient.stream]
+    mov     rax, [rsp + OP_BLOCK]
+    mov     rcx, [rbp + qcslot.stream]
     mov     [rax + QB_STREAM], rcx
     mov     rcx, [r12 + qclient.blocks]
     mov     [rax + QB_NEXT], rcx
     mov     [r12 + qclient.blocks], rax
-    ; The response.
-    mov     edi, QC_DONE
-    mov     rsi, [rsp + SQ_DEADLINE]
-    call    qc_run
-    test    eax, eax
-    jnz     .abandon
-    test    dword [r12 + qclient.flags], QC_DONE
-    jz      .connection_over                ; the connection ended first
-    ; Settled: a response that came whole stands even when the connection ended with it (the next call: -ENOTCONN).
-    test    dword [r12 + qclient.flags], QC_OVER
-    jz      .settled
-    mov     dword [rbx + client.open], 0
-.settled:
-    mov     eax, [r12 + qclient.request_error]
-    test    eax, eax
-    jnz     .finished
-    mov     rdx, [rsp + SQ_RESPONSE]
-    mov     rax, [rbx + client.rbuf]
-    mov     [rdx + httpasm_client_response.body], rax
-    mov     rax, [rbx + client.rlen]
-    mov     [rdx + httpasm_client_response.body_length], rax
-    mov     qword [rdx + httpasm_client_response.trailers], 0
-    mov     ecx, [r12 + qclient.trailer_records]
-    mov     [rdx + httpasm_client_response.trailer_count], ecx
-    mov     dword [rdx + httpasm_client_response.reserved], 0
-    test    ecx, ecx
-    jz      .close_asked
-    mov     eax, [r12 + qclient.head_records]
-    shl     rax, 5
-    add     rax, [rbx + client.fields]
-    mov     [rdx + httpasm_client_response.trailers], rax
-.close_asked:
-    ; A request that asked to close (HTTPASM_REQUEST_CLOSE): the connection closes after its response, as HTTP/1.1's.
-    test    dword [r13 + httpasm_request.flags], HTTPASM_REQUEST_CLOSE
-    jz      .success
-    cmp     dword [rbx + client.open], 0
-    je      .success                        ; over already
-    call    qc_goodbye
-.success:
     xor     eax, eax
-.finished:
-    mov     qword [r12 + qclient.stream], -1
     jmp     .out
-.abandon:
-    ; The time ran out (or poll failed) before the response settled: the request is cancelled - its reading stopped,
-    ; our side reset (RFC 9114 4.1.1: H3_REQUEST_CANCELLED) - and the connection goes on.
-    mov     edi, eax
-    mov     esi, HTTPASM_H3_REQUEST_CANCELLED
-    call    qc_request_fail
-    mov     eax, [r12 + qclient.request_error]
-    jmp     .finished
 .write_refused:
-    ; (The core refuses the first write of a fresh stream only on a connection closing or closed, which the idle round
-    ; found over before - so this is the guard of a case that cannot come.) The block goes, the stream's slot is freed.
-    mov     rdi, [rsp + SQ_BLOCK]
+    ; (The core refuses a fresh stream's first write only on a connection closing or closed - which the exchange's
+    ; rounds find over before they open anything - so this guards a case that cannot come.) The block goes; the stream
+    ; is reset and its request fails as the connection's end would fail it.
+    mov     rdi, [rsp + OP_BLOCK]
     call    free wrt ..plt
-    lea     rdi, [r12 + qclient.conn]
-    mov     rsi, [r12 + qclient.stream]
+    mov     rdi, rbp
+    mov     esi, -ECONNRESET
     mov     edx, HTTPASM_H3_REQUEST_CANCELLED
-    call    httpasm_quic_stream_reset
-    mov     qword [r12 + qclient.stream], -1
-    mov     eax, -ECONNRESET
+    call    qc_slot_fail
+    xor     eax, eax
     jmp     .out
 .no_memory_opened:
-    ; Opened, nothing written: our side reset frees the stream's slot (the server learns of it by the reset alone).
-    lea     rdi, [r12 + qclient.conn]
-    mov     rsi, [r12 + qclient.stream]
+    ; Opened, nothing written: our side reset frees the stream (the server learns of it by the reset alone).
+    mov     rdi, rbp
+    mov     esi, -ENOMEM
     mov     edx, HTTPASM_H3_REQUEST_CANCELLED
-    call    httpasm_quic_stream_reset
-    mov     qword [r12 + qclient.stream], -1
-.no_memory:
+    call    qc_slot_fail
+    xor     eax, eax
+    jmp     .out
+.no_stream:
+    mov     eax, -1
+    jmp     .out
+.no_memory_unsent:
     mov     eax, -ENOMEM
-    jmp     .out
-.goaway:
-    call    qc_goodbye
-    mov     eax, -ECONNRESET
-    jmp     .out
-.connection_over:
-    mov     dword [rbx + client.open], 0
-    mov     qword [r12 + qclient.stream], -1
-    mov     eax, [r12 + qclient.error]
-    jmp     .out
+    jmp     .unsent
 .caller_rule:
     add     eax, HTTPASM_ERROR_RULE         ; ha_check_fields' rule: -(HTTPASM_ERROR_RULE + rule)
     neg     eax
-    jmp     .out
+    jmp     .unsent
 .request_rule:
     sub     eax, HTTPASM_ERROR_RULE         ; httpasm_h3_request's -rule: -(HTTPASM_ERROR_RULE + rule)
-    jmp     .out
+    jmp     .unsent
 .too_large:
     mov     eax, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_HEAD_TOO_LARGE)
+.unsent:
+    mov     rcx, [rsp + OP_RESPONSE]
+    mov     [rcx + httpasm_client_response.result], eax
+    xor     eax, eax
 .out:
-    add     rsp, SQ_FRAME
+    add     rsp, OP_FRAME
     pop     r15
     pop     r14
     pop     r13
@@ -2098,9 +2259,9 @@ ha_qc_send:
     pop     rbx
     ret
 ; .item: one more record in the list - rsi = the name, ecx = its octets, rdx = the value, r8d = its octets, r9d = its
-; flags - and its size counted (a local routine: rsp is 8 below ha_qc_send's frame). Clobbers rax, rdx, rdi.
+; flags - and its size counted (a local routine: rsp is 8 below qc_open's frame). Clobbers rax, rdx, rdi.
 .item:
-    mov     eax, [rsp + 8 + SQ_ITEMS]
+    mov     eax, [rsp + 8 + OP_ITEMS]
     mov     rdi, rax
     shl     rdi, 5
     add     rdi, [rbx + client.wbuf]
@@ -2111,48 +2272,168 @@ ha_qc_send:
     mov     word [rdi + httpasm_field.id], 0
     mov     [rdi + httpasm_field.flags], r9w
     mov     dword [rdi + httpasm_field.reserved], 0
-    inc     dword [rsp + 8 + SQ_ITEMS]
+    inc     dword [rsp + 8 + OP_ITEMS]
     mov     eax, ecx
     mov     edx, r8d
     add     rax, rdx
     add     rax, 32
-    add     [rsp + 8 + SQ_SIZE], rax
+    add     [rsp + 8 + OP_SIZE], rax
     ret
-.end:
 
 ; -----------------------------------------------------------------------------
-; qc_request_fail: the request in flight settles as failed (QC_DONE, .request_error = edi): its reading stopped and our
-;   side reset, each with the code esi - what the server sends on it from now is dropped, what we had not sent never goes
-;   (each refused when its side is over already: a response the server finished, a request it has whole and
-;   acknowledged; both over is all that matters) - and its block freed (a reset releases it; an acknowledged FIN freed it
-;   already). The connection goes on.
-;   In: rbx, r12, edi = the send's answer, esi = the HTTP/3 code; called with rsp 16-aligned. Keeps rbx, rbp, r12-r15.
-;   Clobbers the caller-saved registers.
+; qc_slot_find: the slot of an exchange's stream, or 0 (a stream of an earlier exchange, or of none). Slot k is stream
+;   first_stream + 4k; the slot's own stream is checked too, so no arithmetic ever names a slot that is not the stream's.
+;   In: r12, rdi = the stream. Out: rax. A leaf: clobbers rcx, rdx.
 ; -----------------------------------------------------------------------------
 align 16
-qc_request_fail:
-    push    r13                             ; one push: aligned for the calls
-    mov     [r12 + qclient.request_error], edi
-    or      dword [r12 + qclient.flags], QC_DONE
-    mov     r13d, esi
+qc_slot_find:
+    mov     rax, rdi
+    sub     rax, [r12 + qclient.first_stream]
+    jb      .none                           ; before this exchange's first
+    test    al, 3
+    jnz     .none
+    shr     rax, 2
+    cmp     rax, [r12 + qclient.slot_count]
+    jae     .none
+    imul    rax, rax, qcslot_size
+    add     rax, [r12 + qclient.slots]
+    cmp     [rax + qcslot.stream], rdi
+    je      .out
+.none:
+    xor     eax, eax
+.out:
+    ret
+
+; -----------------------------------------------------------------------------
+; qc_slot_settle: a request's outcome known: its response's result (0, or the failure the call answers for it), the slot
+;   settled, one fewer to wait for, and the exchange's wait ended (QC_PROGRESS: it opens what it can and counts what is
+;   left). In: r12, rdi = the slot (not settled), esi = the result. A leaf.
+; -----------------------------------------------------------------------------
+align 16
+qc_slot_settle:
+    mov     rax, [rdi + qcslot.response]
+    mov     [rax + httpasm_client_response.result], esi
+    mov     dword [rdi + qcslot.settled], 1
+    dec     qword [r12 + qclient.unsettled]
+    or      dword [r12 + qclient.flags], QC_PROGRESS
+    ret
+
+; -----------------------------------------------------------------------------
+; qc_slot_fail: a request settles as failed (esi, the call's answer for it): its reading stopped and our side reset, each
+;   with the HTTP/3 code edx - what the server sends on it from now is dropped, what we had not sent never goes (each
+;   refused when its side is over already: a response the server finished, a request it has whole and acknowledged;
+;   both over is all that matters) - and its block freed (a reset releases it; an acknowledged FIN freed it already).
+;   The connection goes on.
+;   In: rbx, r12, rdi = the slot (not settled), esi = the answer, edx = the HTTP/3 code; called with rsp 16-aligned.
+;   Keeps rbx, rbp, r12-r15. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+qc_slot_fail:
+    push    r13
+    push    r14
+    push    r15                             ; three pushes: aligned for the calls
+    mov     r13, rdi
+    mov     r14d, esi
+    mov     r15d, edx
     lea     rdi, [r12 + qclient.conn]
-    mov     rsi, [r12 + qclient.stream]
-    mov     edx, r13d
+    mov     rsi, [r13 + qcslot.stream]
+    mov     edx, r15d
     call    httpasm_quic_stream_stop
     lea     rdi, [r12 + qclient.conn]
-    mov     rsi, [r12 + qclient.stream]
-    mov     edx, r13d
+    mov     rsi, [r13 + qcslot.stream]
+    mov     edx, r15d
     call    httpasm_quic_stream_reset
-    mov     rdi, [r12 + qclient.stream]
+    mov     rdi, [r13 + qcslot.stream]
     call    qc_block_free
+    mov     rdi, r13
+    mov     esi, r14d
+    call    qc_slot_settle
+    pop     r15
+    pop     r14
+    pop     r13
+    ret
+
+; -----------------------------------------------------------------------------
+; qc_goaway_slots: a GOAWAY came (qclient.goaway its ID): every request in flight at or past it will not be processed
+;   (RFC 9114 5.2) - each fails at once with -EAGAIN (safe to retry, on another connection), cancelled. Requests below it
+;   go on. In: rbx, r12; called with rsp 16-aligned. Keeps rbx, rbp, r12-r15. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+qc_goaway_slots:
+    push    r13
+    push    r14
+    push    r15                             ; three pushes: aligned for the calls
+    mov     r13, [r12 + qclient.slots]
+    mov     r14, [r12 + qclient.slot_count]
+.slot:
+    test    r14, r14
+    jz      .out
+    cmp     dword [r13 + qcslot.settled], 0
+    jne     .next
+    mov     rax, [r13 + qcslot.stream]
+    cmp     rax, [r12 + qclient.goaway]
+    jb      .next                           ; below it: the server goes on with it
+    mov     rdi, r13
+    mov     esi, -EAGAIN
+    mov     edx, HTTPASM_H3_REQUEST_CANCELLED
+    call    qc_slot_fail
+.next:
+    add     r13, qcslot_size
+    dec     r14
+    jmp     .slot
+.out:
+    pop     r15
+    pop     r14
+    pop     r13
+    ret
+
+; -----------------------------------------------------------------------------
+; qc_release: the last exchange's answers freed - each slot's body, section, head and trailers blocks - and the slots
+;   with them (the caller's pointers into them were valid until this call). Late events of those streams then find no
+;   slot (qc_slot_find) and are dropped. In: rbx, r12; called with rsp 16-aligned. Keeps rbx, rbp, r12-r15. Clobbers the
+;   caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+qc_release:
+    push    r13
+    push    r14
+    push    r15                             ; three pushes: aligned for the calls
+    mov     r13, [r12 + qclient.slots]
+    test    r13, r13
+    jz      .none
+    mov     r14, [r12 + qclient.slot_count]
+.slot:
+    test    r14, r14
+    jz      .slots
+    mov     rdi, [r13 + qcslot.body]
+    call    free wrt ..plt                  ; (free(NULL) does nothing)
+    mov     rdi, [r13 + qcslot.section]
+    call    free wrt ..plt
+    mov     rdi, [r13 + qcslot.head]
+    call    free wrt ..plt
+    mov     rdi, [r13 + qcslot.trailers]
+    call    free wrt ..plt
+    add     r13, qcslot_size
+    dec     r14
+    jmp     .slot
+.slots:
+    mov     rdi, [r12 + qclient.slots]
+    call    free wrt ..plt
+.none:
+    xor     eax, eax
+    mov     [r12 + qclient.slots], rax
+    mov     [r12 + qclient.slot_count], rax
+    mov     [r12 + qclient.unsettled], rax
+    pop     r15
+    pop     r14
     pop     r13
     ret
 
 ; -----------------------------------------------------------------------------
 ; qc_block_free: the block written to stream rdi leaves the list and is freed (none listed: nothing). The list is singly
 ;   linked (QB_NEXT is a block's first qword, as qclient.blocks is the list's): the link that points at it is made to
-;   point past it. In: r12, rdi = the stream; called with rsp 8 below 16-aligned (free's tail call takes it as it is).
-;   Clobbers the caller-saved registers.
+;   point past it. In: r12, rdi = the stream; called with rsp 16-aligned (free's tail call then finds it as a call
+;   would). Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 align 16
 qc_block_free:
@@ -2175,13 +2456,13 @@ qc_block_free:
 
 ; -----------------------------------------------------------------------------
 ; qc_acked: the server acknowledged a stream's octets (ACKED: a the stream, b the octets, EF_FIN with the FIN). A
-;   request's FIN acknowledged frees its block (the core reads it no more); any acknowledgment may free a stream's slot
-;   (QC_CREDIT: a send waiting to open one tries again). In: r12, r15 = the event; called with rsp 16-aligned. Clobbers
-;   the caller-saved registers.
+;   request's FIN acknowledged frees its block (the core reads it no more); any acknowledgment may free a stream's slot,
+;   so the exchange's wait ends (QC_PROGRESS: it tries to open again). In: r12, r15 = the event; called with rsp
+;   16-aligned. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 align 16
 qc_acked:
-    or      dword [r12 + qclient.flags], QC_CREDIT
+    or      dword [r12 + qclient.flags], QC_PROGRESS
     test    dword [r15 + httpasm_quic_event.flags], HTTPASM_QUIC_EF_FIN
     jz      .out
     mov     rdi, [r15 + httpasm_quic_event.a]
@@ -2193,8 +2474,8 @@ qc_acked:
 
 ; -----------------------------------------------------------------------------
 ; qc_request_stopped: the server stopped one of our request streams (STOP_SENDING: the core reset our side with its
-;   code and gave its buffers back): the block goes. The response may still come - a server that answered early asks
-;   the rest of the request to stop with H3_NO_ERROR (RFC 9114 4.1) -, and the stream's reading decides the request.
+;   code and gave its buffers back): the block goes. The response may still come - a server that answered early asks the
+;   rest of the request to stop with H3_NO_ERROR (RFC 9114 4.1) -, and the stream's reading decides the request.
 ;   In: r12, r15 = the event; called with rsp 16-aligned. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 align 16
@@ -2206,36 +2487,38 @@ qc_request_stopped:
     ret
 
 ; -----------------------------------------------------------------------------
-; qc_request_reset: the server reset the response's stream (STREAM_RESET: b its code) before the request settled:
+; qc_request_reset: the server reset a response's stream (STREAM_RESET: b its code) before the request settled:
 ;   H3_REQUEST_REJECTED says it was not processed (RFC 9114 4.1.1: safe to retry, -EAGAIN), any other code ends the
-;   exchange (-ECONNRESET). Our side is reset too (qc_request_fail). A stream no longer in flight changes nothing.
+;   exchange (-ECONNRESET). Our side is reset too (qc_slot_fail). A stream of no slot, or settled, changes nothing.
 ;   In: rbx, r12, r15 = the event; called with rsp 16-aligned. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 align 16
 qc_request_reset:
-    mov     rax, [r15 + httpasm_quic_event.a]
-    cmp     rax, [r12 + qclient.stream]
+    mov     rdi, [r15 + httpasm_quic_event.a]
+    call    qc_slot_find
+    test    rax, rax
+    jz      .out
+    cmp     dword [rax + qcslot.settled], 0
     jne     .out
-    test    dword [r12 + qclient.flags], QC_DONE
-    jnz     .out
-    mov     edi, -ECONNRESET
+    mov     rdi, rax
+    mov     esi, -ECONNRESET
     mov     eax, -EAGAIN
     cmp     qword [r15 + httpasm_quic_event.b], HTTPASM_H3_REQUEST_REJECTED
-    cmove   edi, eax
-    mov     esi, HTTPASM_H3_REQUEST_CANCELLED
-    jmp     qc_request_fail                 ; (a tail call)
+    cmove   esi, eax
+    mov     edx, HTTPASM_H3_REQUEST_CANCELLED
+    jmp     qc_slot_fail                    ; (a tail call)
 .out:
     ret
 
 ; -----------------------------------------------------------------------------
-; qc_request_data: octets of the response (a STREAM event on the request's stream), through its reader: HEADERS'
+; qc_request_data: octets of a response (a STREAM event on a request's stream), through its slot's reader: HEADERS'
 ;   sections gathered whole (QC_SECTION at most: a larger one is refused unread, HEAD_TOO_LARGE) and decoded
-;   (qc_section_done); DATA appended to rbuf (qc_body_append), within the head's content-length and none where none may
-;   come (HEAD, 204, 304); a PUSH_PROMISE, which no MAX_PUSH_ID of ours allowed, H3_ID_ERROR; frames out of HTTP/3's
-;   order - DATA before the final head, anything after the trailers - H3_FRAME_UNEXPECTED (RFC 9114 4.1). Every frame's
-;   payload is counted against httpasm_client_limit's max_response as it begins. At the FIN: no final head is an
-;   exchange the server ended (-ECONNRESET), a body short of its content-length malformed, else the request is done.
-;   Octets of a stream no longer in flight, or of a request settled already, are dropped (qc_events consumes them).
+;   (qc_section_done); DATA appended to the slot's body (qc_body_append), within the head's content-length and none
+;   where none may come (HEAD, 204, 304); a PUSH_PROMISE, which no MAX_PUSH_ID of ours allowed, H3_ID_ERROR; frames out of
+;   HTTP/3's order - DATA before the final head, anything after the trailers - H3_FRAME_UNEXPECTED (RFC 9114 4.1). Every
+;   frame's payload is counted against httpasm_client_limit's max_response as it begins. At the FIN: no final head is an
+;   exchange the server ended (-ECONNRESET), a body short of its content-length malformed, else the request is answered
+;   (qc_answered). Octets of a stream of no slot, or of a request settled already, are dropped (qc_events consumes them).
 ;   In: rbx, r12, r15 = the event; called with rsp 16-aligned. Keeps rbx, rbp, r12-r15. Clobbers the caller-saved
 ;   registers.
 ; -----------------------------------------------------------------------------
@@ -2244,23 +2527,25 @@ qc_request_data:
     push    rbp
     push    r13
     push    r14                             ; three pushes: aligned for the calls
-    mov     rax, [r15 + httpasm_quic_event.a]
-    cmp     rax, [r12 + qclient.stream]
+    mov     rdi, [r15 + httpasm_quic_event.a]
+    call    qc_slot_find
+    test    rax, rax
+    jz      .out
+    mov     r13, rax                        ; the slot
+    cmp     dword [r13 + qcslot.settled], 0
     jne     .out
-    test    dword [r12 + qclient.flags], QC_DONE
-    jnz     .out
-    mov     r13, [r15 + httpasm_quic_event.data]
-    mov     r14, [r15 + httpasm_quic_event.length]
+    mov     r14, [r15 + httpasm_quic_event.data]
+    mov     rbp, [r15 + httpasm_quic_event.length]
 .read:
-    lea     rdi, [r12 + qclient.reader]
-    mov     rsi, r13
-    mov     rdx, r14
+    lea     rdi, [r13 + qcslot.reader]
+    mov     rsi, r14
+    mov     rdx, rbp
     lea     rcx, [r12 + qclient.h3event]
     call    httpasm_h3_read
     test    rax, rax
     js      .connection_error
-    add     r13, rax
-    sub     r14, rax
+    add     r14, rax
+    sub     rbp, rax
     mov     eax, [r12 + qclient.h3event + httpasm_h3_event.event]
     cmp     eax, HTTPASM_H3_EVENT_NONE
     je      .taken
@@ -2269,11 +2554,13 @@ qc_request_data:
     cmp     eax, HTTPASM_H3_EVENT_FRAME
     je      .frame
     ; END (a request stream reports no SETTING or STREAM): a section complete is decoded; DATA's end needs nothing.
-    test    dword [r12 + qclient.state], QR_SECTION
+    test    dword [r13 + qcslot.state], QR_SECTION
     jz      .read
-    and     dword [r12 + qclient.state], ~QR_SECTION
+    and     dword [r13 + qcslot.state], ~QR_SECTION
     call    qc_section_done
-    test    dword [r12 + qclient.flags], QC_DONE | QC_OVER
+    cmp     dword [r13 + qcslot.settled], 0
+    jne     .out
+    test    dword [r12 + qclient.flags], QC_OVER
     jz      .read
     jmp     .out
 .frame:
@@ -2288,28 +2575,34 @@ qc_request_data:
     call    qc_fail
     jmp     .out
 .headers:
-    cmp     dword [r12 + qclient.state], QR_TRAILERS
+    cmp     dword [r13 + qcslot.state], QR_TRAILERS
     je      .unexpected                     ; nothing follows the trailers
     call    .count
     jc      .out
     cmp     rdx, QC_SECTION
     ja      .head_too_large
-    mov     [r12 + qclient.section_length], rdx
-    mov     qword [r12 + qclient.gathered], 0
-    or      dword [r12 + qclient.state], QR_SECTION
+    ; The section's room, at its frame's length (QC_SECTION at most: one past it was refused above).
+    mov     [r13 + qcslot.section_length], rdx
+    mov     qword [r13 + qcslot.gathered], 0
+    lea     rdi, [rdx + 1]                  ; (an empty section still gets a room: malloc(0) may answer NULL)
+    call    malloc wrt ..plt
+    test    rax, rax
+    jz      .no_memory
+    mov     [r13 + qcslot.section], rax
+    or      dword [r13 + qcslot.state], QR_SECTION
     jmp     .read
 .data:
-    cmp     dword [r12 + qclient.state], QR_BODY
+    cmp     dword [r13 + qcslot.state], QR_BODY
     jne     .unexpected                     ; before the final head, or after the trailers
     test    rdx, rdx
     jz      .read                           ; an empty DATA carries no content
-    mov     rax, [r12 + qclient.response]
+    mov     rax, [r13 + qcslot.response]
     test    dword [rax + httpasm_client_response.head + httpasm_response_head.flags], HTTPASM_RESPONSE_HEAD_NO_BODY
     jnz     .malformed_length
     test    dword [rax + httpasm_client_response.head + httpasm_response_head.flags], HTTPASM_RESPONSE_HEAD_CONTENT_LENGTH
     jz      .data_counted
     mov     rcx, [rax + httpasm_client_response.head + httpasm_response_head.content_length]
-    sub     rcx, [rbx + client.rlen]        ; what content-length leaves
+    sub     rcx, [r13 + qcslot.body_length] ; what content-length leaves
     cmp     rdx, rcx
     ja      .malformed_length
 .data_counted:
@@ -2319,59 +2612,65 @@ qc_request_data:
 .payload:
     mov     rsi, [r12 + qclient.h3event + httpasm_h3_event.data]
     mov     rcx, [r12 + qclient.h3event + httpasm_h3_event.size]
-    test    dword [r12 + qclient.state], QR_SECTION
+    test    dword [r13 + qcslot.state], QR_SECTION
     jz      .body
-    ; A section's octets (the reader never gives more than the frame's length, which .headers bounded).
-    lea     rdi, [r12 + qclient.section]
-    add     rdi, [r12 + qclient.gathered]
-    add     [r12 + qclient.gathered], rcx
+    ; A section's octets (the reader never gives more than the frame's length, the room's size).
+    mov     rdi, [r13 + qcslot.section]
+    add     rdi, [r13 + qcslot.gathered]
+    add     [r13 + qcslot.gathered], rcx
     rep     movsb
     jmp     .read
 .body:
+    mov     rdi, r13
     call    qc_body_append
     test    eax, eax
     jz      .read
-    mov     edi, eax
-    mov     esi, HTTPASM_H3_REQUEST_CANCELLED
-    call    qc_request_fail
+.no_memory:
+    mov     rdi, r13
+    mov     esi, -ENOMEM
+    mov     edx, HTTPASM_H3_REQUEST_CANCELLED
+    call    qc_slot_fail
     jmp     .out
 .taken:
     test    dword [r15 + httpasm_quic_event.flags], HTTPASM_QUIC_EF_FIN
     jz      .out
-    lea     rdi, [r12 + qclient.reader]
+    lea     rdi, [r13 + qcslot.reader]
     call    httpasm_h3_reader_end
     test    eax, eax
     jnz     .connection_error               ; the stream ended inside a frame (H3_FRAME_ERROR)
-    cmp     dword [r12 + qclient.state], QR_HEAD
+    cmp     dword [r13 + qcslot.state], QR_HEAD
     je      .incomplete
-    mov     rax, [r12 + qclient.response]
+    mov     rax, [r13 + qcslot.response]
     test    dword [rax + httpasm_client_response.head + httpasm_response_head.flags], HTTPASM_RESPONSE_HEAD_NO_BODY
     jnz     .complete
     test    dword [rax + httpasm_client_response.head + httpasm_response_head.flags], HTTPASM_RESPONSE_HEAD_CONTENT_LENGTH
     jz      .complete
     mov     rcx, [rax + httpasm_client_response.head + httpasm_response_head.content_length]
-    cmp     rcx, [rbx + client.rlen]
+    cmp     rcx, [r13 + qcslot.body_length]
     jne     .malformed_length               ; short of its content-length (RFC 9114 4.1.2)
 .complete:
-    mov     dword [r12 + qclient.request_error], 0
-    or      dword [r12 + qclient.flags], QC_DONE
+    mov     rdi, r13
+    call    qc_answered
     jmp     .out
 .incomplete:
     ; The server ended the stream before a final response: the exchange is over unanswered (as HTTP/1.1's client
     ; answers a close before a whole head).
-    mov     edi, -ECONNRESET
-    mov     esi, HTTPASM_H3_REQUEST_CANCELLED
-    call    qc_request_fail
+    mov     rdi, r13
+    mov     esi, -ECONNRESET
+    mov     edx, HTTPASM_H3_REQUEST_CANCELLED
+    call    qc_slot_fail
     jmp     .out
 .malformed_length:
-    mov     edi, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_CONTENT_LENGTH)
-    mov     esi, HTTPASM_H3_MESSAGE_ERROR
-    call    qc_request_fail
+    mov     rdi, r13
+    mov     esi, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_CONTENT_LENGTH)
+    mov     edx, HTTPASM_H3_MESSAGE_ERROR
+    call    qc_slot_fail
     jmp     .out
 .head_too_large:
-    mov     edi, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_HEAD_TOO_LARGE)
-    mov     esi, HTTPASM_H3_EXCESSIVE_LOAD
-    call    qc_request_fail
+    mov     rdi, r13
+    mov     esi, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_HEAD_TOO_LARGE)
+    mov     edx, HTTPASM_H3_EXCESSIVE_LOAD
+    call    qc_slot_fail
     jmp     .out
 .unexpected:
     mov     edi, HTTPASM_H3_FRAME_UNEXPECTED
@@ -2386,22 +2685,23 @@ qc_request_data:
     pop     r13
     pop     rbp
     ret
-; .count: rdx more octets of the response (a frame's payload, as it begins) counted against max_response: CF set when
-; past it - the request then failed (-EMSGSIZE, the stream cancelled). A local routine (rsp 8 below qc_request_data's
+; .count: rdx more octets of the slot's response (a frame's payload, as it begins) counted against max_response: CF set
+; when past it - the request then failed (-EMSGSIZE, the stream cancelled). A local routine (rsp 8 below qc_request_data's
 ; pushes: 8 more aligns it for the call). Keeps rdx. Clobbers the caller-saved registers but rdx.
 .count:
-    mov     rax, [r12 + qclient.input]
+    mov     rax, [r13 + qcslot.input]
     add     rax, rdx
-    mov     [r12 + qclient.input], rax
+    mov     [r13 + qcslot.input], rax
     mov     rcx, [rbx + client.max_input]
     test    rcx, rcx
     jz      .counted
     cmp     rax, rcx
     jbe     .counted
     sub     rsp, 8
-    mov     edi, -EMSGSIZE
-    mov     esi, HTTPASM_H3_REQUEST_CANCELLED
-    call    qc_request_fail
+    mov     rdi, r13
+    mov     esi, -EMSGSIZE
+    mov     edx, HTTPASM_H3_REQUEST_CANCELLED
+    call    qc_slot_fail
     add     rsp, 8
     stc
     ret
@@ -2410,103 +2710,139 @@ qc_request_data:
     ret
 
 ; -----------------------------------------------------------------------------
-; qc_body_append: DATA's octets appended to the body (rbuf), which grows to twice its room or what they need: memory
-;   taken as octets arrive, never as a content-length promises (a 60-octet response naming 5 GB costs 60). In: rbx,
-;   r12, rsi = the octets, rcx = their count; called with rsp 16-aligned. Out: eax 0, or -ENOMEM (nothing appended).
-;   Keeps rbx, rbp, r12-r15. Clobbers the caller-saved registers.
+; qc_answered: a request's response came whole (the FIN after its final head and body): the caller's response gets the
+;   body (the slot's buffer, or a valid empty one), the trailers (the slot's trailers block's records, NULL without), and
+;   result 0 - its head was written at the final head - and the slot settles. The buffers stay the slot's, freed at the
+;   next call. In: r12, rdi = the slot. A leaf but for qc_slot_settle's tail.
+; -----------------------------------------------------------------------------
+align 16
+qc_answered:
+    mov     rdx, [rdi + qcslot.response]
+    mov     rax, [rdi + qcslot.body]
+    test    rax, rax
+    jnz     .bodied
+    lea     rax, [rel qc_empty]             ; no DATA came: an empty body is a valid pointer all the same
+.bodied:
+    mov     [rdx + httpasm_client_response.body], rax
+    mov     rax, [rdi + qcslot.body_length]
+    mov     [rdx + httpasm_client_response.body_length], rax
+    mov     qword [rdx + httpasm_client_response.trailers], 0
+    mov     ecx, [rdi + qcslot.trailer_records]
+    mov     [rdx + httpasm_client_response.trailer_count], ecx
+    test    ecx, ecx
+    jz      .settle
+    mov     rax, [rdi + qcslot.trailers]
+    mov     [rdx + httpasm_client_response.trailers], rax
+.settle:
+    xor     esi, esi
+    jmp     qc_slot_settle                  ; (a tail call)
+
+; -----------------------------------------------------------------------------
+; qc_body_append: DATA's octets appended to the slot's body, whose buffer grows to twice its room or what they need
+;   (16 KiB at first): memory taken as octets arrive, never as a content-length promises (a 60-octet response naming 5 GB
+;   costs 60). In: rbx, r12, rdi = the slot, rsi = the octets, rcx = their count; called with rsp 16-aligned. Out: eax 0,
+;   or -ENOMEM (nothing appended). Keeps rbx, rbp, r12-r15. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 align 16
 qc_body_append:
     push    r13
     push    r14
-    sub     rsp, 8                          ; two pushes + 8: aligned for the call
+    push    r15                             ; three pushes: aligned for the call
+    mov     r15, rdi
     mov     r13, rsi
     mov     r14, rcx
-    mov     rax, [rbx + client.rlen]
+    mov     rax, [r15 + qcslot.body_length]
     add     rax, r14                        ; the room needed
-    cmp     rax, [rbx + client.rcap]
+    cmp     rax, [r15 + qcslot.body_cap]
     jbe     .copy
-    mov     rsi, [rbx + client.rcap]
+    mov     rsi, [r15 + qcslot.body_cap]
     shl     rsi, 1
+    mov     ecx, QC_BUFFER
+    cmp     rsi, rcx
+    jae     .doubled
+    mov     rsi, rcx                        ; the first room
+.doubled:
     cmp     rsi, rax
     jae     .grow
     mov     rsi, rax
 .grow:
-    mov     [rsp], rsi
-    mov     rdi, [rbx + client.rbuf]
-    call    realloc wrt ..plt
+    push    rsi
+    push    rsi                             ; (two: the call stays aligned; the room kept across it)
+    mov     rdi, [r15 + qcslot.body]
+    call    realloc wrt ..plt               ; (realloc(NULL, n) allocates)
+    pop     rsi
+    pop     rsi
     test    rax, rax
-    jz      .no_memory                      ; (the old room stays the client's)
-    mov     [rbx + client.rbuf], rax
-    mov     rax, [rsp]
-    mov     [rbx + client.rcap], rax
+    jz      .no_memory                      ; (the old room stays the slot's)
+    mov     [r15 + qcslot.body], rax
+    mov     [r15 + qcslot.body_cap], rsi
 .copy:
-    mov     rdi, [rbx + client.rbuf]
-    add     rdi, [rbx + client.rlen]
+    mov     rdi, [r15 + qcslot.body]
+    add     rdi, [r15 + qcslot.body_length]
     mov     rsi, r13
     mov     rcx, r14
     rep     movsb
-    add     [rbx + client.rlen], r14
+    add     [r15 + qcslot.body_length], r14
     xor     eax, eax
     jmp     .out
 .no_memory:
     mov     eax, -ENOMEM
 .out:
-    add     rsp, 8
+    pop     r15
     pop     r14
     pop     r13
     ret
 
 ; -----------------------------------------------------------------------------
-; qc_section_done: a HEADERS frame's section gathered whole, decoded (httpasm_qpack_decode) - a head's into the field
-;   records from the start and wbuf's strings from the start, trailers' after the final head's records and strings -
-;   and judged. A head: HTTP/3's response rules (httpasm_h3_response, into the caller's response head); 1xx is interim
-;   and dropped (the next head decodes from the start again), but 101 malformed (no Upgrade in HTTP/3); the final one
-;   keeps its records and strings, HEAD's answer gets NO_BODY whatever it says (RFC 9110 9.3.2), and a content-length
-;   past max_response fails now, before its octets come. Trailers: their rules (httpasm_h3_trailers). A section past
-;   our SETTINGS_MAX_FIELD_SECTION_SIZE, or past the records or the strings' room, is refused (H3_EXCESSIVE_LOAD); one
-;   QPACK cannot decode is a connection error (QPACK_DECOMPRESSION_FAILED), unless only an integer is too large for it
-;   - that stream's error alone (RFC 9204 7.4).
-;   In: rbx, r12 (qclient.state: QR_HEAD or QR_BODY); called with rsp 16-aligned. Keeps rbx, rbp, r12-r15. Clobbers the
+; qc_section_done: a HEADERS frame's section gathered whole (the slot's .section), decoded (httpasm_qpack_decode) into
+;   the client's scratch - the records into fields, the names and values into wbuf - then kept in a block of its own
+;   (qc_keep_section: the records, then the strings, pointers moved with them), so every response of an exchange keeps
+;   its own while others decode. A head: HTTP/3's response rules (httpasm_h3_response, into the caller's response head);
+;   1xx is interim and dropped (its block freed), but 101 malformed (no Upgrade in HTTP/3); the final one keeps its block,
+;   HEAD's answer gets NO_BODY whatever it says (RFC 9110 9.3.2), and a content-length past max_response fails now,
+;   before its octets come. Trailers: their rules (httpasm_h3_trailers), their block kept apart. A section past our
+;   SETTINGS_MAX_FIELD_SECTION_SIZE, or past the records or the scratch's room, is refused (H3_EXCESSIVE_LOAD); one QPACK
+;   cannot decode is a connection error (QPACK_DECOMPRESSION_FAILED), unless only an integer is too large for it - that
+;   stream's error alone (RFC 9204 7.4). The section's room is freed whatever comes.
+;   In: rbx, r12, r13 = the slot (QR_HEAD or QR_BODY); called with rsp 16-aligned. Keeps rbx, rbp, r12-r15. Clobbers the
 ;   caller-saved registers.
 ; -----------------------------------------------------------------------------
 align 16
 qc_section_done:
-    push    r13
-    sub     rsp, 16                         ; one push + 16: aligned for the calls
-    ; Where it goes: a head from the start, the trailers after the final head.
-    xor     r13d, r13d
+    push    r14
+    push    r15
+    sub     rsp, 8                          ; two pushes + 8: aligned for the calls
+    ; The scratch: a head may take QC_HEAD_RECORDS records, the trailers what the final head left of
+    ; HTTPASM_CLIENT_FIELDS; the strings the whole of wbuf.
     mov     ecx, QC_HEAD_RECORDS
-    xor     eax, eax
-    cmp     dword [r12 + qclient.state], QR_HEAD
+    cmp     dword [r13 + qcslot.state], QR_HEAD
     je      .room
-    mov     r13d, [r12 + qclient.head_records]
     mov     ecx, HTTPASM_CLIENT_FIELDS
-    sub     ecx, r13d
-    mov     rax, [r12 + qclient.space_used]
+    sub     ecx, [r13 + qcslot.head_records]
 .room:
     lea     rdx, [r12 + qclient.output]
-    mov     rdi, r13
-    shl     rdi, 5
-    add     rdi, [rbx + client.fields]
-    mov     [rdx + httpasm_hpack_output.fields], rdi
-    mov     rdi, [rbx + client.wbuf]
-    add     rdi, rax
-    mov     [rdx + httpasm_hpack_output.space], rdi
-    mov     rdi, [rbx + client.wcap]
-    sub     rdi, rax
-    mov     [rdx + httpasm_hpack_output.space_size], rdi
+    mov     rax, [rbx + client.fields]
+    mov     [rdx + httpasm_hpack_output.fields], rax
+    mov     rax, [rbx + client.wbuf]
+    mov     [rdx + httpasm_hpack_output.space], rax
+    mov     rax, [rbx + client.wcap]
+    mov     [rdx + httpasm_hpack_output.space_size], rax
     mov     [rdx + httpasm_hpack_output.max_fields], ecx
     xor     eax, eax
     mov     [rdx + httpasm_hpack_output.space_used], rax
     mov     [rdx + httpasm_hpack_output.list_size], rax
     mov     [rdx + httpasm_hpack_output.count], eax
     mov     rdi, [r12 + qclient.decoder]
-    mov     rsi, [r12 + qclient.stream]
-    lea     rdx, [r12 + qclient.section]
-    mov     rcx, [r12 + qclient.gathered]
+    mov     rsi, [r13 + qcslot.stream]
+    mov     rdx, [r13 + qcslot.section]
+    mov     rcx, [r13 + qcslot.gathered]
     lea     r8, [r12 + qclient.output]
     call    httpasm_qpack_decode
+    mov     r14, rax                        ; (kept while the room is freed)
+    mov     rdi, [r13 + qcslot.section]
+    call    free wrt ..plt
+    mov     qword [r13 + qcslot.section], 0
+    mov     rax, r14
     test    rax, rax
     js      .refused
     ; 1: fields or strings ran out. (2, HTTPASM_QPACK_BLOCKED, never: our table is empty, so a section needing an entry
@@ -2514,29 +2850,35 @@ qc_section_done:
     jnz     .no_room
     cmp     qword [r12 + qclient.output + httpasm_hpack_output.list_size], QC_FIELD_SECTION
     ja      .too_large                      ; past what we advertised
-    cmp     dword [r12 + qclient.state], QR_HEAD
+    call    qc_keep_section
+    test    rax, rax
+    jz      .no_memory
+    mov     r14, rax                        ; the block: its records first
+    mov     r15d, [r12 + qclient.output + httpasm_hpack_output.count]
+    cmp     dword [r13 + qcslot.state], QR_HEAD
     jne     .trailers
-    mov     rdi, [rbx + client.fields]
-    mov     esi, [r12 + qclient.output + httpasm_hpack_output.count]
-    mov     rdx, [r12 + qclient.response]   ; (its head is its first member)
+    mov     rdi, r14
+    mov     esi, r15d
+    mov     rdx, [r13 + qcslot.response]    ; (its head is its first member)
     call    httpasm_h3_response
     test    eax, eax
-    jnz     .malformed
-    mov     rax, [r12 + qclient.response]
+    jnz     .malformed_block
+    mov     rax, [r13 + qcslot.response]
     movzx   ecx, word [rax + httpasm_client_response.head + httpasm_response_head.status]
     cmp     ecx, 200
     jae     .final
-    cmp     ecx, 101
+    mov     r15d, ecx                       ; (the status, kept across the free)
+    mov     rdi, r14
+    call    free wrt ..plt                  ; an interim answer's block goes with it
+    cmp     r15d, 101
     jne     .out                            ; interim (RFC 9110 15.2): dropped, the next head from the start
     mov     eax, -HTTPASM_ERROR_STATUS
     jmp     .malformed
 .final:
-    mov     ecx, [r12 + qclient.output + httpasm_hpack_output.count]
-    mov     [r12 + qclient.head_records], ecx
-    mov     rcx, [r12 + qclient.output + httpasm_hpack_output.space_used]
-    mov     [r12 + qclient.space_used], rcx
-    mov     dword [r12 + qclient.state], QR_BODY
-    cmp     dword [r12 + qclient.method_id], HTTPASM_METHOD_HEAD
+    mov     [r13 + qcslot.head], r14
+    mov     [r13 + qcslot.head_records], r15d
+    mov     dword [r13 + qcslot.state], QR_BODY
+    cmp     dword [r13 + qcslot.method_id], HTTPASM_METHOD_HEAD
     jne     .bodied
     or      dword [rax + httpasm_client_response.head + httpasm_response_head.flags], HTTPASM_RESPONSE_HEAD_NO_BODY
 .bodied:
@@ -2547,56 +2889,138 @@ qc_section_done:
     mov     rcx, [rbx + client.max_input]
     test    rcx, rcx
     jz      .out
-    mov     rdx, [r12 + qclient.input]
+    mov     rdx, [r13 + qcslot.input]
     add     rdx, [rax + httpasm_client_response.head + httpasm_response_head.content_length]
     jc      .too_long
     cmp     rdx, rcx
     jbe     .out
 .too_long:
-    mov     edi, -EMSGSIZE
-    mov     esi, HTTPASM_H3_REQUEST_CANCELLED
-    call    qc_request_fail
+    mov     rdi, r13
+    mov     esi, -EMSGSIZE
+    mov     edx, HTTPASM_H3_REQUEST_CANCELLED
+    call    qc_slot_fail
     jmp     .out
 .trailers:
-    mov     rdi, [r12 + qclient.output + httpasm_hpack_output.fields]
-    mov     esi, [r12 + qclient.output + httpasm_hpack_output.count]
+    mov     rdi, r14
+    mov     esi, r15d
     call    httpasm_h3_trailers
     test    eax, eax
-    jnz     .malformed
-    mov     ecx, [r12 + qclient.output + httpasm_hpack_output.count]
-    mov     [r12 + qclient.trailer_records], ecx
-    mov     dword [r12 + qclient.state], QR_TRAILERS
+    jnz     .malformed_block
+    mov     [r13 + qcslot.trailers], r14
+    mov     [r13 + qcslot.trailer_records], r15d
+    mov     dword [r13 + qcslot.state], QR_TRAILERS
     jmp     .out
+.malformed_block:
+    mov     r15d, eax
+    mov     rdi, r14
+    call    free wrt ..plt                  ; refused: its block goes
+    mov     eax, r15d
 .malformed:
-    ; eax = -rule: the send answers -(HTTPASM_ERROR_RULE + rule), the stream H3_MESSAGE_ERROR (RFC 9114 4.1.2).
+    ; eax = -rule: the request answers -(HTTPASM_ERROR_RULE + rule), its stream H3_MESSAGE_ERROR (RFC 9114 4.1.2).
     sub     eax, HTTPASM_ERROR_RULE
-    mov     edi, eax
-    mov     esi, HTTPASM_H3_MESSAGE_ERROR
-    call    qc_request_fail
+    mov     esi, eax
+    mov     rdi, r13
+    mov     edx, HTTPASM_H3_MESSAGE_ERROR
+    call    qc_slot_fail
+    jmp     .out
+.no_memory:
+    mov     rdi, r13
+    mov     esi, -ENOMEM
+    mov     edx, HTTPASM_H3_REQUEST_CANCELLED
+    call    qc_slot_fail
     jmp     .out
 .no_room:
-    mov     edi, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_TOO_MANY_FIELDS)
+    mov     esi, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_TOO_MANY_FIELDS)
     mov     ecx, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_HEAD_TOO_LARGE)
     cmp     qword [r12 + qclient.output + httpasm_hpack_output.list_size], QC_FIELD_SECTION
-    cmova   edi, ecx                        ; the strings, not the records, ran out
+    cmova   esi, ecx                        ; the strings, not the records, ran out
     jmp     .excessive
 .too_large:
-    mov     edi, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_HEAD_TOO_LARGE)
+    mov     esi, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_HEAD_TOO_LARGE)
 .excessive:
-    mov     esi, HTTPASM_H3_EXCESSIVE_LOAD
-    call    qc_request_fail
+    mov     rdi, r13
+    mov     edx, HTTPASM_H3_EXCESSIVE_LOAD
+    call    qc_slot_fail
     jmp     .out
 .refused:
     cmp     eax, -HTTPASM_ERROR_QPACK_TOO_LARGE
     jne     .decompression
-    mov     edi, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_QPACK_TOO_LARGE)
-    mov     esi, QPACK_DECOMPRESSION_FAILED
-    call    qc_request_fail
+    mov     rdi, r13
+    mov     esi, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_QPACK_TOO_LARGE)
+    mov     edx, QPACK_DECOMPRESSION_FAILED
+    call    qc_slot_fail
     jmp     .out
 .decompression:
     mov     edi, QPACK_DECOMPRESSION_FAILED
     call    qc_fail
 .out:
-    add     rsp, 16
+    add     rsp, 8
+    pop     r15
+    pop     r14
+    ret
+
+; -----------------------------------------------------------------------------
+; qc_keep_section: the section just decoded into the scratch (qclient.output: count records in fields, space_used
+;   octets of strings in wbuf) copied into a block of its own - the records, then the strings - and every record's name
+;   and value that pointed into the scratch moved to the copy (the static table's point at constant text and stay).
+;   In: rbx, r12; called with rsp 16-aligned. Out: rax = the block (malloc'd), or 0 (no memory). Keeps rbx, rbp,
+;   r12-r15. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+qc_keep_section:
+    push    r13
+    push    r14
+    push    r15                             ; three pushes: aligned for the call
+    mov     r14d, [r12 + qclient.output + httpasm_hpack_output.count]
+    shl     r14, 5                          ; the records' octets
+    mov     r15, [r12 + qclient.output + httpasm_hpack_output.space_used]
+    lea     rdi, [r14 + r15 + 1]            ; (+1: never malloc(0))
+    call    malloc wrt ..plt
+    test    rax, rax
+    jz      .out
+    mov     r13, rax
+    mov     rdi, r13
+    mov     rsi, [rbx + client.fields]
+    mov     rcx, r14
+    rep     movsb                           ; the records
+    lea     rdi, [r13 + r14]
+    mov     rsi, [rbx + client.wbuf]
+    mov     rcx, r15
+    rep     movsb                           ; the strings
+    ; Pointers into the scratch [wbuf, wbuf + space_used] move by the copy's distance - its end included: an empty
+    ; string written last points there, and moves to the copy's end (the block's spare octet: still a valid pointer).
+    mov     rsi, [rbx + client.wbuf]
+    lea     r8, [rsi + r15]                 ; the scratch's end
+    lea     r9, [r13 + r14]
+    sub     r9, rsi                         ; the distance
+    mov     rdi, r13
+    mov     ecx, [r12 + qclient.output + httpasm_hpack_output.count]
+.record:
+    test    ecx, ecx
+    jz      .kept
+    mov     rax, [rdi + httpasm_field.name]
+    cmp     rax, rsi
+    jb      .value
+    cmp     rax, r8
+    ja      .value
+    add     rax, r9
+    mov     [rdi + httpasm_field.name], rax
+.value:
+    mov     rax, [rdi + httpasm_field.value]
+    cmp     rax, rsi
+    jb      .next
+    cmp     rax, r8
+    ja      .next
+    add     rax, r9
+    mov     [rdi + httpasm_field.value], rax
+.next:
+    add     rdi, httpasm_field_size
+    dec     ecx
+    jmp     .record
+.kept:
+    mov     rax, r13
+.out:
+    pop     r15
+    pop     r14
     pop     r13
     ret

@@ -634,8 +634,9 @@ internal unsafe struct ClientResponse
     /// <summary>How many.</summary>
     public uint TrailerCount;
 
-    /// <summary>Reserved.</summary>
-    public uint Reserved;
+    /// <summary>(M4 step 9b) This response's answer: 0, or what httpasm_client_send would answer for its request alone
+    /// (httpasm_client_send_many's per request).</summary>
+    public int Result;
 }
 
 /// <summary>httpasm_hpack_output (httpasm.h): 48 octets.</summary>

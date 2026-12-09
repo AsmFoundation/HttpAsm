@@ -195,6 +195,84 @@ internal sealed unsafe class AsmClient : IDisposable
         }
     }
 
+    /// <summary>
+    /// (M4 step 9b) httpasm_client_send_many: the requests at once (no bodies), each response copied out of the client's
+    /// buffers as <see cref="Send(string, string, byte[], uint, (string, string)[])"/> copies one - a failed request's
+    /// as its result alone (status 0, nothing else).
+    /// </summary>
+    /// <param name="requests">Each request's method, target, flags and fields (every one with <see cref="Authority"/>).</param>
+    /// <returns>The call's answer, and each request's result in order.</returns>
+    public (int Result, ClientResult[] Responses) SendMany(IReadOnlyList<(string Method, string Target, uint Flags, (string, string)[] Fields)> requests)
+    {
+        var strings = new List<NativeOctets>();
+        var fields = new List<NativeFields>();
+        var native = new HttpRequest[Math.Max(requests.Count, 1)];
+        var responses = new ClientResponse[Math.Max(requests.Count, 1)];
+        try
+        {
+            NativeOctets Keep(string s)
+            {
+                var o = new NativeOctets(Encoding.Latin1.GetBytes(s));
+                strings.Add(o);
+                return o;
+            }
+
+            for (int i = 0; i < requests.Count; i++)
+            {
+                NativeOctets m = Keep(requests[i].Method), t = Keep(requests[i].Target);
+                NativeOctets? a = Authority is null ? null : Keep(Authority);
+                var f = new NativeFields(requests[i].Fields);
+                fields.Add(f);
+                native[i] = new HttpRequest
+                {
+                    Method = m.Pointer, MethodLength = (uint)m.Length, Target = t.Pointer, TargetLength = (uint)t.Length,
+                    Authority = a is null ? null : a.Pointer, AuthorityLength = (uint)(a?.Length ?? 0), Fields = f.Pointer,
+                    FieldCount = f.Count, Flags = requests[i].Flags,
+                };
+            }
+
+            int result;
+            fixed (HttpRequest* r = native)
+            fixed (ClientResponse* p = responses)
+            {
+                result = Native.ClientSendMany(client, r, (nuint)requests.Count, p);
+            }
+
+            var copied = new ClientResult[requests.Count];
+            for (int i = 0; i < requests.Count; i++)
+            {
+                ClientResponse response = responses[i];
+                if (response.Result != 0)
+                {
+                    copied[i] = new ClientResult(response.Result, 0, [], [], [], 0);
+                    continue;
+                }
+
+                var head = new List<ParsedField>();
+                for (int j = 0; j < response.Head.FieldCount; j++)
+                {
+                    head.Add(Copy(response.Head.Fields[j]));
+                }
+
+                var trailers = new List<ParsedField>();
+                for (int j = 0; j < response.TrailerCount; j++)
+                {
+                    trailers.Add(Copy(response.Trailers[j]));
+                }
+
+                copied[i] = new ClientResult(0, response.Head.Status, head,
+                    new ReadOnlySpan<byte>(response.Body, (int)response.BodyLength).ToArray(), trailers, response.Head.Flags);
+            }
+
+            return (result, copied);
+        }
+        finally
+        {
+            strings.ForEach(s => s.Dispose());
+            fields.ForEach(f => f.Dispose());
+        }
+    }
+
     /// <summary>httpasm_client_limit (M3 step 7d): bounds each later send - the response's octets as they arrive
     /// (-EMSGSIZE past them) and the send's whole time (-ETIMEDOUT past it).</summary>
     /// <param name="maxResponse">The octets of input, at most (0: no bound).</param>

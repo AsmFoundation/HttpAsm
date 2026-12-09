@@ -8091,14 +8091,16 @@ typedef struct httpasm_client httpasm_client;       /* opaque */
 #define HTTPASM_CLIENT_FIELDS 256
 
 /* What httpasm_client_send reads (96 octets). Every pointer is valid until the next call on the
- * client (they point into its input buffer). */
+ * client (they point into its input buffer - or, M4 step 9, a QUIC client's own buffers). */
 typedef struct httpasm_client_response {
     httpasm_response_head head;     /* status, reason, fields, flags (HTTPASM_RESPONSE_HEAD_*) */
     const uint8_t *body;            /* the decoded body (chunked framing removed) */
     size_t body_length;
     const httpasm_field *trailers;  /* a chunked body's trailer fields (kept apart), or NULL */
     uint32_t trailer_count;
-    uint32_t reserved;
+    int32_t result;                 /* (M4 step 9b) this response's answer: 0, or what httpasm_client_send would
+                                       answer for its request alone - httpasm_client_send_many's per request
+                                       (httpasm_client_send sets 0 on success) */
 } httpasm_client_response;
 
 /* Connects to an IPv4 address (network byte order) and port; timeout_ms bounds the connect and
@@ -8139,11 +8141,12 @@ httpasm_client *httpasm_client_connect(uint32_t address, uint16_t port, uint32_t
  * total_ms or the connect's timeout_ms without a datagram (-ETIMEDOUT), its stream cancelled
  * (H3_REQUEST_CANCELLED). -EAGAIN: the server did not process it (H3_REQUEST_REJECTED, or past its
  * GOAWAY) - safe to retry; -ECONNRESET: it reset the stream otherwise, or ended it before a final
- * answer. The connection's end fails the call and closes the client (-ENOTCONN after): the
+ * answer. A GOAWAY that leaves the next request unprocessed closes the client once the call it
+ * came in ends (-ENOTCONN after); one found before anything is sent fails the call with
+ * -ECONNRESET, nothing sent. The connection's end fails the call and closes the client: the
  * server's close (-ECONNRESET - while idle too, found before anything is sent: safe to retry), a
- * GOAWAY that leaves the next request unprocessed (-ECONNRESET, nothing sent), a breach of HTTP/3's
- * or QUIC's rules (-EPROTO: the connection closed with its code, frames out of order
- * H3_FRAME_UNEXPECTED ...), the idle timeout (-ETIMEDOUT). Footgun: between calls nothing runs a
+ * breach of HTTP/3's or QUIC's rules (-EPROTO: the connection closed with its code, frames out of
+ * order H3_FRAME_UNEXPECTED ...), the idle timeout (-ETIMEDOUT). Footgun: between calls nothing runs a
  * QUIC client - what the server sends waits in the socket and acknowledgments owed wait for the
  * next call - so one left idle past its idle timeout (30 s, or the server's shorter one) finds its
  * connection over at the next send. */
@@ -8205,6 +8208,27 @@ httpasm_client *httpasm_client_connect_quic(const httpasm_quic_address *address,
                                             const httpasm_tls13_client_config *tls,
                                             const char *server_name, const uint8_t *session,
                                             size_t session_length, int *error);
+
+/* (M4 step 9b) HTTP/3's concurrent requests on a QUIC client (httpasm_client_connect_quic's):
+ * every request at once, one stream each, in order, as the server's MAX_STREAMS and the
+ * connection's own limit allow - the rest open as earlier ones end -, and returns once every one
+ * settled: its answer whole, or its failure. Every request goes without content (a request with a
+ * body is httpasm_client_send's; POST, PUT and PATCH go with content-length 0, HTTP/1.1's
+ * framing), each held to the rules httpasm_client_send holds one to. responses[i] is what
+ * httpasm_client_send would have filled for requests[i], and responses[i].result that call's
+ * answer: 0, a rule's refusal (nothing sent for it), a malformed answer's rule, -EAGAIN (not
+ * processed: H3_REQUEST_REJECTED, or past a GOAWAY - safe to retry), -ECONNRESET (reset, ended
+ * unanswered, or not sent: past a GOAWAY that came before it opened), -EMSGSIZE (past max_response),
+ * -ETIMEDOUT (httpasm_client_limit's total_ms - the whole call's here -, or the connect's timeout_ms
+ * without a datagram: every request still open is cancelled, every one unopened fails unsent),
+ * -ENOMEM, or the connection's end. Returns 0 when every request was answered, else the first
+ * failure's answer in the requests' order; count 0 returns 0 and reads nothing. The connection
+ * closes after the call when a request asked to (HTTPASM_REQUEST_CLOSE) or a GOAWAY left the next
+ * request unprocessed - every later call then -ENOTCONN, as after the connection's end. Every
+ * pointer stays valid until the next call on the client. -EINVAL for a NULL client;
+ * -EOPNOTSUPP for an HTTP/1.1 client (no streams: httpasm_client_send, one at a time). */
+int httpasm_client_send_many(httpasm_client *client, const httpasm_request *requests,
+                             size_t count, httpasm_client_response *responses);
 
 /* HTTPS (M2 step 5): httpasm_client_connect, then a TLS 1.3 handshake - or (M3 step 9d) a TLS
  * 1.2 one with a server that speaks no more (the hello offers 1.2 beside 1.3 unless config is

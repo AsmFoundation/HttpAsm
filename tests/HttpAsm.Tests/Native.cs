@@ -3260,6 +3260,16 @@ internal static unsafe partial class Native
     internal static partial nint ClientConnectQuic(QuicAddress* address, uint timeoutMs, TlsClientConfig* tls, byte* serverName,
         byte* session, nuint sessionLength, int* error);
 
+    /// <summary>(M4 step 9b) int httpasm_client_send_many(client, requests, count, responses): HTTP/3's requests at once,
+    /// one stream each, every one settled before it returns.</summary>
+    /// <param name="client">A QUIC client (0: -EINVAL; an HTTP/1.1 client: -EOPNOTSUPP).</param>
+    /// <param name="requests">The requests (no bodies).</param>
+    /// <param name="count">How many.</param>
+    /// <param name="responses">One each: its result the request's answer.</param>
+    /// <returns>0 when every request was answered, else the first failure's answer in order.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_client_send_many")]
+    internal static partial int ClientSendMany(nint client, HttpRequest* requests, nuint count, ClientResponse* responses);
+
     /// <summary>httpasm_server *httpasm_server_create(options, int *error).</summary>
     /// <param name="options">The options.</param>
     /// <param name="error">Receives -errno on failure.</param>

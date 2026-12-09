@@ -381,6 +381,64 @@ public sealed class H3ClientTests
     }
 
     /// <summary>
+    /// (M4 step 9b) httpasm_client_send_many against our server: 300 requests at once - more than the server's 100
+    /// streams and our 127, so the rest open as earlier ones end (MAX_STREAMS, our slots) - answered with 0 octets to
+    /// 256 KiB each, every response its own (its body and head kept apart, all of them valid together until the next
+    /// call); HEAD's among them (its content-length, no body), and a POST's (content-length 0: the call carries no
+    /// bodies). count 0 answers 0 and reads nothing; a NULL client -EINVAL; an HTTP/1.1 client -EOPNOTSUPP (no streams).
+    /// A single request after the exchange is answered too.
+    /// </summary>
+    [Fact]
+    public unsafe void SendsManyAtOnce()
+    {
+        Platform.RequireLinuxX64();
+        using var tickets = new TlsTickets();
+        using QuicServerConfig quic = ServerConfig(tickets);
+        using var server = new TestServer(Echo, workers: 2, edit: quic.Options());
+        using HttpsClientConfig config = ClientConfig();
+        using AsmClient client = Connect(server.Port, config);
+        (string, string)[] none = [];
+        int Size(int i) => i * 877 % 262_144;
+        var requests = Enumerable.Range(0, 300).Select(i => i switch
+        {
+            7 => ("HEAD", "/?n=777", 0u, none),
+            9 => ("POST", "/", 0u, none),
+            _ => ("GET", $"/?n={Size(i)}", 0u, new[] { ("x-index", i.ToString(CultureInfo.InvariantCulture)) }),
+        }).ToList();
+        (int result, ClientResult[] answers) = client.SendMany(requests);
+        Assert.Equal(0, result);
+        for (int i = 0; i < answers.Length; i++)
+        {
+            ClientResult a = answers[i];
+            Assert.True(a.Result == 0 && a.Status == 200, $"request {i}: {a.Result}, {a.Status}");
+            switch (i)
+            {
+                case 7:
+                    Assert.Empty(a.Body);
+                    Assert.Equal("777", a.Field("content-length"));
+                    break;
+                case 9:
+                    Assert.Empty(a.Body);
+                    break;
+                default:
+                    Assert.Equal(HttpsServerTests.Pattern(Size(i)), a.Body);
+                    break;
+            }
+        }
+
+        Assert.Equal(0, client.SendMany([]).Result);
+        Assert.Equal(-22, Native.ClientSendMany(0, null, 0, null));
+        using (var tcp = new TestServer(Echo))
+        using (var plain = new AsmClient(tcp.Port))
+        {
+            Assert.Equal(-95, Native.ClientSendMany(plain.Handle, null, 1, null));
+        }
+
+        ClientResult after = client.Send("GET", "/?n=9");
+        Assert.Equal(HttpsServerTests.Pattern(9), after.Body);
+    }
+
+    /// <summary>
     /// A server that asks every client for a Retry first (HTTPASM_SERVER_QUIC_RETRY) is connected to all the same (the
     /// core answers the Retry); a server that stops says GOAWAY and closes: the client, idle meanwhile, learns of it at its
     /// next send, which fails before anything is sent (-ECONNRESET: safe to retry on a new connection), and the client

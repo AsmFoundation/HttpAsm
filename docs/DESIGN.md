@@ -8384,6 +8384,33 @@ and the approved architecture review of that day, section 1):
           refusal) and `H3ClientRulesTests` (25, against `H3ScriptServer`, a scripted server on the library's QUIC
           connection over UDP: malformed heads and bodies, broken answers and streams of the server's, resets, an
           early answer, stream credit, the connection's end, field sections past the limits).
+      - **9b, `httpasm_client_send_many`** (2026-12-09). The approved call: every request at once, one stream each,
+        returning once every one settled.
+        - *As built:* the approved signature carries no bodies, so every request goes without content (POST, PUT and
+          PATCH with content-length 0, HTTP/1.1's framing); a request with a body is `httpasm_client_send`'s. Each
+          request needs its own answer, so `httpasm_client_response.reserved` became `result` (int32): that request's
+          answer, what `httpasm_client_send` would answer for it alone; the call returns 0 when every one was
+          answered, else the first failure's answer in the requests' order. A hard rename (nothing is released). An
+          HTTP/1.1 client answers -EOPNOTSUPP: it has no streams.
+        - *One exchange for both calls:* `httpasm_client_send` became the exchange of one request with its body. A
+          request opens its stream when the server's MAX_STREAMS and our slots (`config.streams` 128 now) allow, in
+          order; the call's k-th stream is slot k (`qcslot`, found by arithmetic: the core gives a client's
+          bidirectional streams in order and the client opens no others). Each slot reads its own response - its own
+          reader, body buffer, and a block per field section (decoded in the client's scratch, then its records and
+          strings copied out with their pointers moved) - so concurrent answers never share a buffer; the next call
+          frees them (`qc_release`). A request that fails - malformed, rejected, reset, past `max_response` - fails
+          alone; the time's end cancels every request still open and fails every one unopened (-ETIMEDOUT); a GOAWAY
+          fails the requests at or past its ID (-EAGAIN), lets those below it finish, and the client closes the
+          connection after the exchange; the connection's end answers every request left.
+        - *A bug the tests found:* a request cancelled when the time ran out queued its STOP_SENDING and RESET_STREAM,
+          and the call returned without sending them - the server went on working on it until the next call. Every
+          exchange now flushes at its end.
+        - *Tests:* `H3ClientTests.SendsManyAtOnce` (300 requests against our server, past its 100 streams and our
+          127: every answer its own, all valid together; HEAD and POST among them; count 0, a NULL client, an
+          HTTP/1.1 client), and against the scripted server `AnswersEachRequestOfMany` (every outcome in one call: an
+          answer, a malformed head, a rejection, a reset, a refusal before sending, a request the time cancelled - its
+          STOP_SENDING seen by the server), `LeavesWhatAGoawayPassesUnprocessed`, and five requests in one call on a
+          server allowing one stream at a time.
    10. **The flagship:** the batched paths measured and tuned against our HTTP/2 over TLS.
    11. **AF_XDP:** the opt-in path, measured on the worker's NIC.
    12. **Proof:** the registry gate (`specs/deferred-m4.tsv`); the QUIC interop runner's 18

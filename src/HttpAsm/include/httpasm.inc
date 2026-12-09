@@ -66,7 +66,8 @@ struc httpasm_client_response
     .body_length:       resq 1
     .trailers:          resq 1  ; a chunked body's trailer fields, or NULL
     .trailer_count:     resd 1
-    .reserved:          resd 1
+    .result:            resd 1  ; (M4 step 9b) int32: this response's answer - 0, or what httpasm_client_send would
+                                ; answer for its request alone (httpasm_client_send_many's per request)
 endstruc
 
 extern httpasm_abi_version          ; uint32_t (void)
@@ -486,6 +487,7 @@ extern httpasm_client_tls           ; const httpasm_tls13_connection * (client):
 extern httpasm_client_session       ; int64_t (client, session, capacity): the newest session's octets, 0, or -needed
 extern httpasm_client_connect_quic  ; httpasm_client * (const httpasm_quic_address *, timeout_ms, tls, server_name,
                                     ;  session, session_length, int *error): HTTP/3 over QUIC (M4 step 9)
+extern httpasm_client_send_many     ; int (client, requests, count, responses): HTTP/3's requests at once (M4 step 9b)
 
 ; -----------------------------------------------------------------------------
 ; Fetching what certificates name (M3 step 7d, fetch.asm; httpasm.h has the rules)

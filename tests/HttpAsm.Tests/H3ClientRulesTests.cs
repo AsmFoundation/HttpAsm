@@ -359,8 +359,9 @@ public sealed class H3ClientRulesTests
     /// <summary>
     /// The server's resets and refusals: H3_REQUEST_REJECTED (not processed: -EAGAIN, safe to retry, RFC 9114 4.1.1),
     /// another code (-ECONNRESET), a stream ended with no final answer - none at all, or an interim one alone
-    /// (-ECONNRESET); a GOAWAY that leaves the request in flight past it (-EAGAIN at once) and then the next one unsent
-    /// (-ECONNRESET, the client closed: RFC9114-5.2-3#1); each request's failure leaving the connection to the next.
+    /// (-ECONNRESET); a GOAWAY that leaves the request in flight past it (-EAGAIN at once), after which the client
+    /// closes the connection (H3_NO_ERROR) and sends nothing more (-ENOTCONN: RFC9114-5.2-3#1); each request's failure
+    /// before it leaving the connection to the next.
     /// </summary>
     [Fact]
     [Requirement("RFC9114-5.2-3#1")]
@@ -400,7 +401,89 @@ public sealed class H3ClientRulesTests
         Assert.Equal(-104, client.Send("GET", "/interim-only").Result);
         AssertOk(client);
         Assert.Equal(-11, client.Send("GET", "/goaway").Result);
-        Assert.Equal(-104, client.Send("GET", "/").Result);               // not sent: the server takes no more
+        Assert.Equal(Enotconn, client.Send("GET", "/").Result);          // closed: the server takes no more
+        AssertClosedWith(server, H3Codes.NoError);
+    }
+
+    /// <summary>
+    /// (M4 step 9b) httpasm_client_send_many's outcomes, each its own and in its response's result: answered, a malformed
+    /// head (its rule), rejected (-EAGAIN), reset (-ECONNRESET), refused before it was sent (a Host field: its rule - the
+    /// requests after it still find their streams), a request the time left unanswered (-ETIMEDOUT, its stream cancelled
+    /// with H3_REQUEST_CANCELLED) - and the call's answer the first failure in the requests' order; the connection goes
+    /// on to the next call.
+    /// </summary>
+    [Fact]
+    public void AnswersEachRequestOfMany()
+    {
+        Platform.RequireLinuxX64();
+        using var server = new H3ScriptServer((s, r) =>
+        {
+            switch (r.Path)
+            {
+                case "/malformed":
+                    s.Write(r.Stream, s.Head(r.Stream, ("x-only", "1")), fin: false);
+                    break;
+                case "/rejected":
+                    s.Connection.ResetStream(r.Stream, H3Codes.RequestRejected);
+                    break;
+                case "/reset":
+                    s.Connection.ResetStream(r.Stream, H3Codes.InternalError);
+                    break;
+                case "/stuck":
+                    break;                                                  // never answered
+                default:
+                    Ok(s, r);
+                    break;
+            }
+        }, settings: []);
+        using HttpsClientConfig config = H3ClientTests.ClientConfig();
+        using AsmClient client = H3ClientTests.Connect(server.Port, config);
+        client.Limit(0, 1000);
+        (string, string)[] none = [];
+        (int result, ClientResult[] answers) = client.SendMany(
+        [
+            ("GET", "/ok", 0u, none), ("GET", "/malformed", 0u, none), ("GET", "/ok", 0u, none), ("GET", "/rejected", 0u, none),
+            ("GET", "/ok", 0u, [("Host", "elsewhere")]), ("GET", "/reset", 0u, none), ("GET", "/stuck", 0u, none),
+            ("GET", "/ok", 0u, none),
+        ]);
+        Assert.Equal([0, -(Rule + 35), 0, -11, -(Rule + 24), -104, -110, 0], answers.Select(a => a.Result));
+        Assert.Equal(-(Rule + 35), result);
+        Assert.All(answers.Where(a => a.Result == 0), a => Assert.Equal((200, "ok"), (a.Status, a.Text)));
+        // /stuck took the sixth stream (the Host request opened none): 4 * 5
+        server.Await(e => e.Kind == QuicApi.EventStopSending && e.A == 20 && e.B == H3Codes.RequestCancelled,
+            "/stuck's STOP_SENDING");
+        client.Limit(0, 0);
+        AssertOk(client);
+    }
+
+    /// <summary>
+    /// (M4 step 9b) A GOAWAY in the middle of an exchange: the requests below its ID are answered, the one at it and those
+    /// past it fail at once with -EAGAIN (not processed: RFC 9114 5.2), the call answers the first of them, and the client
+    /// closes the connection after (H3_NO_ERROR) and sends nothing more (-ENOTCONN).
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9114-5.2-3#1")]
+    public void LeavesWhatAGoawayPassesUnprocessed()
+    {
+        Platform.RequireLinuxX64();
+        using var server = new H3ScriptServer((s, r) =>
+        {
+            if (r.Path == "/c")
+            {
+                s.Write(s.Control!.Value, H3Wire.Value(H3.Goaway, r.Stream), fin: false);
+            }
+            else if (r.Path is "/a" or "/b")
+            {
+                Ok(s, r);
+            }
+        }, settings: []);
+        using HttpsClientConfig config = H3ClientTests.ClientConfig();
+        using AsmClient client = H3ClientTests.Connect(server.Port, config);
+        (string, string)[] none = [];
+        (int result, ClientResult[] answers) = client.SendMany(
+            [.. new[] { "/a", "/b", "/c", "/d", "/e", "/f" }.Select(p => ("GET", p, 0u, none))]);
+        Assert.Equal([0, 0, -11, -11, -11, -11], answers.Select(a => a.Result));
+        Assert.Equal(-11, result);
         Assert.Equal(Enotconn, client.Send("GET", "/").Result);
         AssertClosedWith(server, H3Codes.NoError);
     }
@@ -436,7 +519,8 @@ public sealed class H3ClientRulesTests
     /// <summary>
     /// A server that lets one request stream open at a time (initial_max_streams_bidi 1): each request after the first
     /// waits for the credit the server gives as the one before ends (MAX_STREAMS: the client's STREAMS event), within its
-    /// time, and is answered.
+    /// time, and is answered - one call at a time, and (9b) five in one httpasm_client_send_many, which opens each as the
+    /// one before frees its stream.
     /// </summary>
     [Fact]
     public void WaitsForTheServersStreamCredit()
@@ -451,6 +535,11 @@ public sealed class H3ClientRulesTests
         {
             AssertOk(client);
         }
+
+        (string, string)[] none = [];
+        (int result, ClientResult[] answers) = client.SendMany([.. Enumerable.Range(0, 5).Select(i => ("GET", $"/{i}", 0u, none))]);
+        Assert.Equal(0, result);
+        Assert.All(answers, a => Assert.Equal((0, 200, "ok"), (a.Result, a.Status, a.Text)));
     }
 
     /// <summary>

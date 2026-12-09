@@ -864,7 +864,7 @@ httpasm_client_send:
 .final:
     mov     qword [r15 + httpasm_client_response.trailers], 0
     mov     dword [r15 + httpasm_client_response.trailer_count], 0
-    mov     dword [r15 + httpasm_client_response.reserved], 0
+    mov     dword [r15 + httpasm_client_response.result], 0   ; (M4 step 9b: the answer's own; 0 when it stands)
     mov     eax, [r15 + httpasm_client_response.head + httpasm_response_head.flags]
     ; TUNNEL first: the parser gives a 2xx to CONNECT NO_BODY as well (the head ends the
     ; message), and taking it for a plain bodiless answer kept the connection for the next
