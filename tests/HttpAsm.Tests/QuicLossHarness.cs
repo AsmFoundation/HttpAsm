@@ -125,6 +125,29 @@ internal static unsafe class QuicLoss
     /// <returns>Microseconds.</returns>
     public static ulong ElicitingTime(QuicEndpoint e, int space) => *(ulong*)(e.Connection + ElicitingTimeAt + space * 8);
 
+    /// <summary>
+    /// (M4 step 8c, for the HTTP/3 upload stall of CI runs 48148525124 and 48194778843) A space's packet numbers and
+    /// rings as one line, for a timeout's message: the next number we send, the largest the peer acknowledged and the
+    /// largest we sent (a gap that stays is a peer that stopped acknowledging - or acknowledgments that stopped counting),
+    /// the largest we opened and when (the peer still sending, or not), the ranges we keep of what we received, and the
+    /// sent records in use against the ring's room (a full ring records no more packets). Offsets of conn.inc's
+    /// ha_quic_space (104 octets, at .spaces), which QuicConnTests' size check pins.
+    /// </summary>
+    /// <param name="e">The connection.</param>
+    /// <param name="space">The space.</param>
+    /// <param name="now">The clock now (µs), to tell how long ago the largest packet we opened came.</param>
+    /// <returns>The line.</returns>
+    public static string SpaceState(QuicEndpoint e, int space, ulong now)
+    {
+        byte* s = e.Connection + SpacesAt + space * SpaceSize;
+        long largestReceived = *(long*)(s + 24);
+        ulong receivedTime = *(ulong*)(s + 32);
+        return $"next {*(long*)s}, acked {*(long*)(s + 8)}, sent {*(long*)(s + 16)}, opened {largestReceived} "
+            + $"({(largestReceived < 0 || receivedTime == 0 ? "never" : $"{(long)(now - receivedTime)} µs ago")}), "
+            + $"ranges {*(uint*)(s + 48)}/{*(uint*)(s + 52)}, records {*(uint*)(s + SentCountAt)}/{*(uint*)(s + 88)}, "
+            + $"floor {*(long*)(s + 96)}";
+    }
+
     /// <summary>A space's CRYPTO recovery window.</summary>
     /// <param name="e">The connection.</param>
     /// <param name="space">The space.</param>

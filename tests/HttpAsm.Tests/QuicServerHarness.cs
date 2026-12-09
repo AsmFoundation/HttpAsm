@@ -340,6 +340,10 @@ internal sealed unsafe class QuicUdpClient : IDisposable
     /// <summary>The datagrams <see cref="DropIncoming"/> dropped.</summary>
     public int Dropped { get; private set; }
 
+    /// <summary>(M4 step 8c) When the connection last took a datagram (<see cref="Now"/>, µs; 0: never) - a timeout's
+    /// message tells how long ago, so a stall shows whether the server stopped sending or only stopped helping.</summary>
+    public ulong LastTaken { get; private set; }
+
     /// <summary>Gives the connection a datagram <see cref="Pump"/> read, unless <see cref="DropIncoming"/> drops it.</summary>
     /// <param name="datagram">Its octets.</param>
     /// <param name="path">The path it came on.</param>
@@ -365,6 +369,7 @@ internal sealed unsafe class QuicUdpClient : IDisposable
     public void Take(byte[] datagram, QuicPath path)
     {
         // Recorded only when it came from the server's own address and port; the connection takes it either way.
+        LastTaken = Now;
         byte[] address = server.Address.GetAddressBytes();
         if (path.Remote.Port == server.Port && new ReadOnlySpan<byte>(path.Remote.Address, address.Length).SequenceEqual(address))
         {
@@ -405,11 +410,16 @@ internal sealed unsafe class QuicUdpClient : IDisposable
                 // a stall that cannot be reproduced at will is read from these - the probe backoff (pto), the octets and
                 // ack-eliciting packets in flight per space, the loss timer, the deadline the pump waited for (MaxValue:
                 // none but the idle timeout), and the datagrams made, lost on purpose and dropped.
+                // (M4 step 8c, the same stall's second sighting: 178 packets in flight, none acknowledged for ten probe
+                // timeouts) The Application space's numbers too - whether the server's acknowledgments stopped coming or
+                // stopped counting, and whether the server still sent anything - and when the last datagram came.
                 throw new TimeoutException($"{what} did not come within {timeoutMs} ms (state {Connection.State}, {Received.Count} datagrams in, "
                     + $"{Strays} strays; {Sent} sent, {Lost} lost, {Dropped} dropped; pto {QuicLoss.PtoCount(Connection)}, "
                     + $"in flight {QuicLoss.BytesInFlight(Connection)} octets, eliciting {QuicLoss.ElicitingCount(Connection, 0)}/"
                     + $"{QuicLoss.ElicitingCount(Connection, 1)}/{QuicLoss.ElicitingCount(Connection, 2)}, loss timer "
-                    + $"{QuicLoss.Timer(Connection)}, deadline {Connection.TimerDeadline()}, now {now})");
+                    + $"{QuicLoss.Timer(Connection)}, deadline {Connection.TimerDeadline()}, now {now}; application space: "
+                    + $"{QuicLoss.SpaceState(Connection, QuicLoss.Application, now)}; last datagram "
+                    + $"{(LastTaken == 0 ? "never" : $"{(long)(now - LastTaken)} µs ago")})");
             }
 
             ulong deadline = Connection.TimerDeadline();
