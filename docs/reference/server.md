@@ -1,0 +1,505 @@
+# The server
+
+The server (Linux): one worker thread per core, each with its own listening socket (SO\_REUSEPORT), io\_uring ring (or epoll, where io\_uring is refused or not wanted), and connections. Handlers run on the worker that read the request.
+
+**In this section:** [`httpasm_server`](#httpasm_server) · [`httpasm_exchange`](#httpasm_exchange) · [`httpasm_handler`](#httpasm_handler) · [`httpasm_server_options`](#httpasm_server_options) · [`httpasm_ring_take`](#httpasm_ring_take) · [`httpasm_server_workers`](#httpasm_server_workers) · [`httpasm_server_create`](#httpasm_server_create) · [`httpasm_server_start`](#httpasm_server_start) · [`httpasm_server_port`](#httpasm_server_port) · [`httpasm_server_io`](#httpasm_server_io) · [`httpasm_server_listening`](#httpasm_server_listening) · [`httpasm_server_stop`](#httpasm_server_stop) · [`httpasm_server_destroy`](#httpasm_server_destroy) · [`httpasm_exchange_request`](#httpasm_exchange_request) · [`httpasm_exchange_body`](#httpasm_exchange_body) · [`httpasm_exchange_trailers`](#httpasm_exchange_trailers) · [`httpasm_exchange_defer`](#httpasm_exchange_defer) · [`httpasm_exchange_respond`](#httpasm_exchange_respond) · [`httpasm_exchange_refuse`](#httpasm_exchange_refuse) · [`httpasm_exchange_push`](#httpasm_exchange_push) · [`httpasm_exchange_tls`](#httpasm_exchange_tls)
+
+> [!NOTE]
+> The declarations and their comments below are `httpasm.h`'s own. A label such as `(M4 step 6a)` names the
+> development step that added what follows it.
+
+<a id="httpasm_server"></a>
+<a id="httpasm_exchange"></a>
+
+### `httpasm_server`, `httpasm_exchange`
+
+```c
+typedef struct httpasm_server httpasm_server;       /* opaque */
+typedef struct httpasm_exchange httpasm_exchange;   /* one request and its response; opaque */
+```
+
+<a id="httpasm_handler"></a>
+
+### `httpasm_handler`
+
+```c
+/* Called on a worker thread for each complete request (head, body, trailers). The handler
+ * answers with httpasm_exchange_respond before returning, or calls httpasm_exchange_defer and
+ * answers later from any thread. It must not block the worker for long: every connection of
+ * that worker waits meanwhile. A handler that returns without either answers 500 and closes the
+ * connection. */
+typedef void (*httpasm_handler)(void *context, httpasm_exchange *exchange);
+```
+
+<a id="httpasm_server_options"></a>
+
+### `httpasm_server_options`
+
+```c
+/* The server's settings (112 octets). A zero field takes its default. (M4 step 6a: the IPv4-only
+ * bind_address became address4 beside address6 and scope_id - which families listen is
+ * HTTPASM_SERVER_IPV4's rule, below; 6b: quic and its two limits.) */
+typedef struct httpasm_server_options {
+    httpasm_handler handler;    /* one of handler and ring_slots, exactly */
+    void *context;              /* passed to the handler */
+    uint64_t max_body;          /* request bodies past this get 413; default 1 MiB */
+    uint32_t workers;           /* worker threads; default: the CPUs this process may run on */
+    uint32_t idle_timeout_ms;   /* a connection idle, or a request head not complete, this long
+                                   is closed; default 60000 (see min_data_rate) */
+    uint32_t address4;          /* (6a) the IPv4 address to listen on, network byte order (0:
+                                   0.0.0.0); whether IPv4 listens: HTTPASM_SERVER_IPV4 */
+    uint16_t port;              /* 0: any free port (httpasm_server_port tells which); every
+                                   family listens on the same port - and (6b) QUIC's UDP side on
+                                   it too. With 0, a start whose port the kernel chose for one
+                                   socket turns out taken for another (the UDP side held by
+                                   another program, or IPv6's beside IPv4's) closes everything and
+                                   tries another, up to 8 times; a restart tries the last start's
+                                   port first. A port given here is never changed: such a start
+                                   fails with -EADDRINUSE. (M4 step 9d) "Held" includes another
+                                   server's SO_REUSEPORT sockets, of this process or one of the
+                                   same user: a server still in its stop's grace keeps its UDP
+                                   side until the stop ends, and a server started on that port
+                                   meanwhile fails rather than share it (the kernel would hand a
+                                   share of its new clients to the stopping one) */
+    uint16_t flags;             /* HTTPASM_SERVER_* */
+    httpasm_h1_limits limits;   /* the heads' limits */
+    uint32_t min_data_rate;     /* octets a second a transfer must keep to outlive the idle
+                                   timeout; default 240 (ASP.NET Core Kestrel's) */
+    uint32_t scope_id;          /* (6a) address6's interface index, which a link-local address
+                                   (fe80::/10) needs; 0 otherwise */
+    /* HTTPS (M2 step 5): every connection speaks TLS 1.3 under this configuration, initialized
+     * by httpasm_tls13_server_config_init (its memory set), outliving the server and left as
+     * init made it while the server runs; NULL: cleartext, as before (HTTP/1.1, and HTTP/2 with
+     * prior knowledge). Its alpn decides the protocol: "h2" chosen - HTTP/2, the connection
+     * opening with HTTP/2's preface (RFC 9113 3.4: anything else closes it); "http/1.1" chosen,
+     * or no ALPN - HTTP/1.1 (no HTTP/2 over TLS without ALPN: RFC 9113 3.3). Offer
+     * "\x02h2\x08http/1.1" to serve both. Each connection holds the configuration's memory and
+     * about 34 KiB of records besides. The configuration's callbacks (random, time, SNI,
+     * tickets, key log) run on every worker thread at once: they must be thread-safe
+     * (httpasm_tls_random and httpasm_tls_time are). 0-RTT is the configuration's choice
+     * (max_early_data); the requests that came in it carry HTTPASM_REQUEST_EARLY_DATA.
+     * A handshake counts as a request head against idle_timeout_ms (slowloris), and a TLS
+     * failure closes the connection after its alert. */
+    const httpasm_tls13_server_config *tls;
+    /* Ring delivery, instead of a handler (the ASP.NET Core server's SinglethreadDecoupled,
+     * measured in its P0): a power of two from 16 to 65536. Every
+     * request is deferred by its worker and, at the end of the worker's turn (at once when 64 have
+     * gathered), published into the worker's ring of this many slots, for one thread per worker
+     * to take with httpasm_ring_take; the worker never calls the caller, so nothing the caller
+     * does (a GC, a blocked thread) holds up accepting, handshakes, parsing or refusals. A request
+     * that finds its worker's ring full is refused at once (httpasm_exchange_refuse: HTTP/1.1 with
+     * refusal_status and refusal_retry_after, HTTP/2 with REFUSED_STREAM), never reaching the
+     * caller. */
+    uint32_t ring_slots;
+    uint16_t refusal_status;    /* a full ring's HTTP/1.1 answer: 0 = 503 (RFC 9110 15.6.4), or
+                                   400-599 (429: RFC 6585 4) */
+    uint16_t refusal_retry_after; /* its Retry-After field, in seconds; 0: none */
+    uint8_t address6[16];       /* (6a) the IPv6 address to listen on, network byte order (all
+                                   zero: ::); whether IPv6 listens: HTTPASM_SERVER_IPV6 */
+    /* (M4 step 6b) QUIC on UDP beside TCP: the same port and families, a UDP socket per worker and
+     * family (HTTP over QUIC, below). A server configuration (HTTPASM_QUIC_CF_SERVER) whose TLS
+     * configuration has HTTPASM_TLS_QUIC and the protocols the server speaks over QUIC in its ALPN
+     * ("hq-interop", and (M4 step 7c) "h3": HTTP/3 - for which params must let the client open its
+     * three unidirectional streams with 1,024 octets each, initial_max_streams_uni 3 or more and
+     * initial_max_stream_data_uni 1,024 or more, both present: RFC 9114 6.2; create refuses less,
+     * -EINVAL - and whose 0-RTT the server then binds to its HTTP/3 settings: each worker's copy
+     * carries them as its context, so a ticket issued under other settings - another max_head,
+     * across a restart under the same ticket keys - resumes without its early data, RFC 9114
+     * 7.2.4.2), its context left 0 (the server's to set: create refuses one), its random source,
+     * reset key and - for Retry -
+     * token key set, and cid_length 0 or 8 (the steering program reads 8-octet IDs); kept by pointer
+     * and left as it is while the server runs, its steer, steer_shift and worker left 0: each start
+     * copies it per worker and steers each copy's IDs to that worker. NULL: TCP alone - and then
+     * QUIC's options (HTTPASM_SERVER_QUIC_RETRY, quic_connections, quic_retry_above) must be 0:
+     * create refuses them (-EINVAL), as it refuses a flag it does not know. */
+    const httpasm_quic_config *quic;
+    uint32_t quic_connections;  /* (6b) QUIC connections a worker holds at once at most (0: 1024):
+                                   each takes quic->memory and about 9 KiB; a client's first
+                                   datagram past it is dropped (the client tries again) */
+    uint32_t quic_retry_above;  /* (6b) handshakes in progress on a worker past which a new
+                                   connection whose first Initial carries no token is asked to
+                                   prove its address with a Retry first (RFC 9000 8.1.2: a flood of
+                                   spoofed Initials then costs the server no state); 0: never -
+                                   HTTPASM_SERVER_QUIC_RETRY asks every one. Needs quic->token_key */
+} httpasm_server_options;
+```
+
+<a id="httpasm_ring_take"></a>
+
+### `httpasm_ring_take`
+
+```c
+/* (ring_slots) Takes up to max exchanges from worker's ring into out, waiting while the ring
+ * is empty: up to timeout_ms milliseconds (0: not at all; -1: until one comes). Each exchange is
+ * deferred: answer it from any thread. One thread per ring may take (the ring has one consumer).
+ * Returns how many were taken (0: the time ran out), -ECANCELED once the server stopped and the
+ * ring is empty (its taker can end), or -EINVAL (no ring delivery, a worker past the count, no
+ * out, max 0). Footgun: the wait is in the kernel - a .NET caller makes it a normal P/Invoke
+ * (never SuppressGCTransition), so a GC does not wait for it. */
+int httpasm_ring_take(httpasm_server *server, uint32_t worker, httpasm_exchange **out, uint32_t max,
+                      int32_t timeout_ms);
+```
+
+<a id="httpasm_server_workers"></a>
+
+### `httpasm_server_workers`
+
+```c
+/* How many workers the server has (each with its ring under ring delivery). */
+uint32_t httpasm_server_workers(const httpasm_server *server);
+```
+
+```c
+/* Timeouts. idle_timeout_ms is a window, judged when it ends:
+ * - A connection with nothing in progress closes: HTTP/1.1 between requests or within a request
+ *   head (a head must be whole within one window: slowloris), HTTP/2 with no active stream.
+ *   Control frames are no activity: an HTTP/2 connection that only PINGs closes, with GOAWAY.
+ * - A transfer in progress - a request body arriving, an answer being sent - gets another
+ *   window when it moved at least min_data_rate octets a second over the one that ended; below
+ *   that the connection closes (slow-POST/RUDY, slow reads: a client that holds an answer's
+ *   memory by reading it a few octets at a time). So a large transfer takes as long as it
+ *   needs, at any pace a real client keeps.
+ * - An HTTP/2 stream is judged on its own too, so busy connections cannot hide stuck streams: one
+ *   whose request stopped arriving is answered 408 and reset; one whose answer stopped leaving
+ *   (its window never opened) is reset with CANCEL.
+ * - A deferred exchange (httpasm_exchange_defer) holds its connection open: the handler decides.
+ * Footgun: min_data_rate counts octets the kernel took; a client with a large receive buffer
+ * takes the first megabytes of an answer at once, and is then judged on how it reads the rest. */
+```
+
+```c
+/* The workers wait and do their I/O through epoll, unless HTTPASM_SERVER_URING asks each worker
+ * for its own io_uring (Linux 5.13 or later) instead; a worker whose ring the kernel refuses
+ * runs on epoll all the same (seccomp profiles such as Docker's default refuse every ring).
+ * epoll is the default because it measured as cheap or cheaper (Linux 5.15):
+ * 4.99 us of server CPU per HTTP/1.1 keep-alive request against 5.10-5.46 on io_uring, the same
+ * pipelined and over HTTP/2.
+ * Footgun: Linux 6.14 to 7.2 charge each worker's ring to the user's RLIMIT_MEMLOCK (84 KiB, up
+ * to 144 KiB while the kernel rounds its allocation up), unless the kernel carries upstream
+ * commit b59cabf9b4ac (2026-10-06), which reverts that 6.14 regression and is backported to
+ * stable kernels. The limit is shared by all of the user's processes (8 MiB by default on
+ * Ubuntu 24.04: at least 57 rings); a worker past it silently runs on epoll. On such kernels,
+ * raise the limit (ulimit -l, systemd's LimitMEMLOCK=) for large or many servers, and check
+ * httpasm_server_io. */
+#define HTTPASM_SERVER_URING        0x0001
+```
+
+```c
+/* (M4 step 6a) The address families the server listens on, every one on the same port, each with
+ * its own socket per worker (an IPv6 one is IPV6_V6ONLY: IPv4 never reaches it as a mapped address).
+ * HTTPASM_SERVER_IPV4 listens on address4, HTTPASM_SERVER_IPV6 on address6. With neither flag, each
+ * family whose address is set (not all zero) listens; with neither address set either, both listen
+ * on their unspecified addresses (0.0.0.0 and ::), IPv6 left out where the kernel has none (its
+ * socket refused with EAFNOSUPPORT: httpasm_server_listening tells). A family that cannot listen
+ * otherwise fails the start (EADDRNOTAVAIL for an address no interface holds, EAFNOSUPPORT ...).
+ * Footgun: naming one family's address (an IPv4 loopback, say) listens on that family alone - so
+ * that a server told 127.0.0.1 never listens on every IPv6 interface; name both addresses, or set
+ * both flags, to serve both families on specific addresses. Unknown flags make create fail
+ * (-EINVAL). */
+#define HTTPASM_SERVER_IPV4         0x0002
+#define HTTPASM_SERVER_IPV6         0x0004
+```
+
+```c
+/* (M4 step 6b) HTTP over QUIC (options.quic): each worker has a UDP socket per family the server
+ * listens on, beside its TCP listener, on the same port, in the port's SO_REUSEPORT group with the
+ * steering program attached (httpasm_quic_steer_program: each start draws a new secret multiplier,
+ * and every connection ID a worker issues names it, so a client's datagrams reach the worker that
+ * owns its connection after a migration or a NAT rebinding too; a datagram that still reaches
+ * another worker - its 4-tuple coalesced with another connection's, say - is handed over to its
+ * owner). Datagrams are read a batch at a time (recvmmsg, each message a GRO batch of one flow's
+ * datagrams), with their ECN marks and the local address they came to (the reply's source), and
+ * each connection's bursts are sent as one datagram train each (UDP_SEGMENT), several connections'
+ * in one sendmmsg; the IP layer's own path-MTU discovery is off (IP_PMTUDISC_PROBE): the
+ * transport's DPLPMTUD sizes datagrams. A client's first datagram starts a connection (a Version
+ * Negotiation answers a version the configuration does not accept; a Retry comes first under
+ * HTTPASM_SERVER_QUIC_RETRY or past quic_retry_above), a short header for no connection a stateless
+ * reset (both rate-limited), each connection's timers in the worker's microsecond timer heap.
+ * The application is chosen by ALPN. "hq-interop" (HTTP/0.9 over QUIC, the QUIC interop runner's):
+ * each request a client's bidirectional stream carrying "GET /path\r\n", which reaches the handler
+ * as a request of version 9 (HTTP/0.9: method GET, the path, no fields, no body) - deferred and
+ * ring delivery included - and whose answer's body goes back on the stream with its FIN (HTTP/0.9
+ * has no status or fields: a status other than 2xx resets the stream with the status as its error).
+ * (M4 step 7c) "h3" (HTTP/3, RFC 9114, its fields in QPACK, RFC 9204): the server opens its control
+ * stream (SETTINGS: a QPACK table of 4,096 octets, no blocked stream, max_head as the field
+ * section's limit) and its QPACK decoder stream first; each request is a client's bidirectional
+ * stream - HEADERS, DATA, trailers - read whole before the handler runs, as HTTP/2's are (HTTP/2's
+ * field rules, version 30, deferred and ring delivery included; requests that came in 0-RTT carry
+ * HTTPASM_REQUEST_EARLY_DATA), its answer HEADERS (the static table alone) and DATA with the FIN;
+ * httpasm_exchange_refuse resets the stream with H3_REQUEST_REJECTED. (M4 step 8b) Server push:
+ * httpasm_exchange_push, PUSH_PROMISE on the request stream and the answer on a push stream.
+ * A stop closes every QUIC connection (CONNECTION_CLOSE, NO_ERROR) once its exchanges are answered
+ * or the grace ends - an HTTP/3 one after its GOAWAY (naming the first request it did not take)
+ * is acknowledged, with H3_NO_ERROR. The UDP sockets stay open until their workers exit, and are then taken out of
+ * the port's SO_REUSEPORT group before their close (bound to an interface index no interface has:
+ * Linux 5.7+ allows it unprivileged), so a fork's copy - a child that has not exec'd yet - takes no
+ * share of the port's datagrams and moves no worker of a restart off its index; on an older kernel
+ * such a copy keeps its place until it closes. Footgun: one server per port - another process's
+ * SO_REUSEPORT UDP socket on the port, under the same user, joins the group and receives a share
+ * of the datagrams the steering program sends by index. */
+#define HTTPASM_SERVER_QUIC_RETRY   0x0008  /* every new QUIC connection proves its address with a
+                                              * Retry first (RFC 9000 8.1.2): a round trip more for
+                                              * every client; needs quic->token_key */
+```
+
+```c
+/* (M4 step 7d) How clients learn of HTTP/3 (RFC 9114 3.1.1, RFC 7838): a server that serves it - quic
+ * set, "h3" among quic->tls_server's ALPN names - and speaks TLS on TCP (tls set) advertises it on the
+ * first final answer of each of its HTTPS connections, HTTP/1.1's and HTTP/2's: the field Alt-Svc:
+ * h3=":<port>"; ma=86400 - the server's port (its UDP side shares it: RFC 9114 3.1-5's explicit port),
+ * cached by the client a day (RFC 7838's default, written out). A client that takes it opens HTTP/3 for
+ * the origin's next requests; it caches the advertisement for the origin, so the connection's later
+ * answers go without it (each carrying it cost an HTTP/2 answer 4-8% more server CPU: M4 step
+ * 7d). Footgun: a connection that coalesces several origins advertises on its first answer, so the other
+ * origins learn of HTTP/3 on connections of their own. Cleartext answers carry none (an http origin's:
+ * RFC 9114 3.1.2), nor do HTTP/3's own. An answer whose fields carry an Alt-Svc of the handler's goes
+ * with that one alone (its "clear" or its alternatives: one list holding both would be invalid, RFC 7838
+ * 3) - on the connection's first answer, in the advertisement's place. Over HTTP/2 the field goes as a
+ * header field, not RFC 7838 4's ALTSVC frame (3's SHOULD): every client of RFC 7838 reads the field,
+ * and curl reads nothing else - its HTTP/2 code takes no ALTSVC frame (curl 8.5's alt-svc cache, in
+ * tests/interop/run.sh's curl cases, holds the advertisement after either version's answer).
+ * HTTPASM_SERVER_NO_ALT_SVC: no advertisement - a caller that advertises otherwise (another port,
+ * behind a balancer) or wants no client to move. */
+#define HTTPASM_SERVER_NO_ALT_SVC   0x0010
+#define HTTPASM_SERVER_IO_NONE      0   /* httpasm_server_io: not running */
+#define HTTPASM_SERVER_IO_EPOLL     1   /* every worker on epoll */
+#define HTTPASM_SERVER_IO_URING     2   /* every worker on its own io_uring */
+#define HTTPASM_SERVER_IO_MIXED     3   /* some workers on io_uring, the others on epoll */
+```
+
+<a id="httpasm_server_create"></a>
+
+### `httpasm_server_create`
+
+```c
+/* A server with these options, not started. NULL on failure, with *error = -EINVAL (not exactly one
+ * of handler and ring_slots, ring_slots not a power of two from 16 to 65536, a refusal_status that is
+ * neither 0 nor 400-599, a TLS configuration init has not filled, (6a) a flag this library does
+ * not know, or (6b) a QUIC configuration options.quic says create refuses - (7c) one offering "h3"
+ * with too few unidirectional streams or too little credit for them among it), -ENOMEM, or
+ * -EMFILE/-ENFILE (no descriptor left for a worker's eventfd); error may be NULL. */
+httpasm_server *httpasm_server_create(const httpasm_server_options *options, int *error);
+```
+
+<a id="httpasm_server_start"></a>
+
+### `httpasm_server_start`
+
+```c
+/* Opens every worker's socket and starts its thread. 0, or -errno (EADDRINUSE, ... - with QUIC
+ * also when a live socket of anyone's holds the port's UDP side, another server's still stopping
+ * included: httpasm_server_options.port): on failure nothing is left running. -EINVAL when
+ * already running. */
+int httpasm_server_start(httpasm_server *server);
+```
+
+<a id="httpasm_server_port"></a>
+
+### `httpasm_server_port`
+
+```c
+/* The port the server listens on (the kernel's choice for port 0, once started). */
+uint16_t httpasm_server_port(const httpasm_server *server);
+```
+
+<a id="httpasm_server_io"></a>
+
+### `httpasm_server_io`
+
+```c
+/* What the running server's workers use: HTTPASM_SERVER_IO_URING (all of them), _EPOLL (all),
+ * _MIXED (asked for io_uring, each worker makes its ring on its own, and the kernel refused
+ * some: see HTTPASM_SERVER_URING's footgun), or HTTPASM_SERVER_IO_NONE when not running. A call
+ * racing httpasm_server_stop may see _MIXED as the workers exit. */
+uint32_t httpasm_server_io(const httpasm_server *server);
+```
+
+<a id="httpasm_server_listening"></a>
+
+### `httpasm_server_listening`
+
+```c
+/* (M4 step 6a) The address families the running server listens on: HTTPASM_SERVER_IPV4 and
+ * HTTPASM_SERVER_IPV6 bits - what the options asked for, less IPv6 where the server was left to
+ * choose and the kernel has none (HTTPASM_SERVER_IPV4's rule); 0 when the server is not running. */
+uint32_t httpasm_server_listening(const httpasm_server *server);
+```
+
+<a id="httpasm_server_stop"></a>
+
+### `httpasm_server_stop`
+
+```c
+/* Stops accepting, lets exchanges in flight finish for up to 5 seconds (deferred ones too, even
+ * when their client is gone), closes every connection, and returns when every worker has
+ * exited. A deferred exchange may still be answered after that (its answer is dropped, freed by
+ * the next start or by httpasm_server_destroy). The server may be started again.
+ * The listeners stop listening at once (shut before they are closed), even where another process
+ * holds copies of their descriptors - a child between its fork and its exec (Process.Start, a
+ * tool a test runs), or one that never execs: connections to the port are refused from then on,
+ * or taken by a restart's listeners alone, never queued on a listener nobody accepts from (the
+ * port's SO_REUSEPORT group would otherwise give it a share of them, reset when the copy goes).
+ * Connections the kernel had queued but no worker had accepted yet are reset, as by a close. */
+void httpasm_server_stop(httpasm_server *server);
+```
+
+<a id="httpasm_server_destroy"></a>
+
+### `httpasm_server_destroy`
+
+```c
+/* Stops the server if it runs, and frees it with every answer still waiting for it. Every
+ * deferred exchange must be answered before this: an answer after it uses freed memory, and an
+ * exchange never answered leaks its connection's memory. */
+void httpasm_server_destroy(httpasm_server *server);
+```
+
+<a id="httpasm_exchange_request"></a>
+
+### `httpasm_exchange_request`
+
+```c
+/* The request: valid until the exchange is answered. */
+const httpasm_request *httpasm_exchange_request(const httpasm_exchange *exchange);
+```
+
+<a id="httpasm_exchange_body"></a>
+
+### `httpasm_exchange_body`
+
+```c
+/* The request's body, decoded (no chunked framing), *length octets; valid until answered. Never
+ * NULL, on every version: with no body (*length 0) it still points at valid memory, so the caller
+ * may hand it to memcpy and the like as it is (C makes a NULL there undefined, even for 0 octets).
+ * length may be NULL when the caller needs only the pointer. */
+const uint8_t *httpasm_exchange_body(const httpasm_exchange *exchange, size_t *length);
+```
+
+<a id="httpasm_exchange_trailers"></a>
+
+### `httpasm_exchange_trailers`
+
+```c
+/* The trailer fields (HTTP/1.1's chunked trailers, HTTP/2's and HTTP/3's trailing HEADERS), *count
+ * of them (0 when none), kept apart from the header. Never NULL, on every version: with none it
+ * still points at valid memory, as the body's pointer does. count may be NULL. */
+const httpasm_field *httpasm_exchange_trailers(const httpasm_exchange *exchange, uint32_t *count);
+```
+
+<a id="httpasm_exchange_defer"></a>
+
+### `httpasm_exchange_defer`
+
+```c
+/* In the handler: answer later, from any thread. The connection waits; later requests on it
+ * too (responses leave in request order). 0, or -EINVAL outside the handler. */
+int httpasm_exchange_defer(httpasm_exchange *exchange);
+```
+
+<a id="httpasm_exchange_respond"></a>
+
+### `httpasm_exchange_respond`
+
+```c
+/* Answers the exchange: status, the caller's fields (the library adds Date, Content-Length or
+ * chunked, Connection), and the body (left out for HEAD, 1xx, 204, 304). In the handler, or
+ * after httpasm_exchange_defer from any thread; once. The fields and body are copied before it
+ * returns. 0; -(HTTPASM_ERROR_RULE + the rule's HTTPASM_ERROR_*) when the status or a field is
+ * refused (nothing sent: answer again); -EINVAL when already answered; -ENOMEM - apart since M3
+ * step 7d: the rules alone shared errno's numbers (-12 FIELD_VALUE and ENOMEM). Footgun: a 2xx to
+ * CONNECT is refused (STATUS's code), because it would start a tunnel the server cannot carry
+ * yet; answer CONNECT with a 4xx or 5xx (501, 405). */
+int httpasm_exchange_respond(httpasm_exchange *exchange, uint16_t status,
+                             const httpasm_field *fields, uint32_t count, const uint8_t *body,
+                             size_t length);
+```
+
+<a id="httpasm_exchange_refuse"></a>
+
+### `httpasm_exchange_refuse`
+
+```c
+/* Refuses the request unprocessed (overload), the way its version refuses: HTTP/1.1 answers status
+ * (400-599: 503 for an overloaded server, RFC 9110 15.6.4; 429 for a client asking too much, RFC
+ * 6585 4) with no content and, when retry_after is not 0, Retry-After: retry_after seconds; HTTP/2
+ * resets the stream with REFUSED_STREAM (RFC 9113 8.7: not processed, so the client may retry it,
+ * a POST included), whatever the status. In the handler, or after httpasm_exchange_defer from any
+ * thread; once, as an answer. HTTP/2's reset happens at the worker's turn's end, inside the
+ * handler too. 0; -EINVAL when the status is not 400-599, or the exchange was answered already or
+ * never deferred outside its handler; -ENOMEM (nothing sent: refuse or answer again). Footgun: only
+ * for a request nothing acted on - RFC 9113 8.7 forbids saying a stream was not processed unless
+ * that is guaranteed, and the client may send it again; once the application touched the request,
+ * answer 503 with httpasm_exchange_respond instead. */
+int httpasm_exchange_refuse(httpasm_exchange *exchange, uint16_t status, uint32_t retry_after);
+```
+
+<a id="httpasm_exchange_push"></a>
+
+### `httpasm_exchange_push`
+
+```c
+/* (M4 step 8) Server push (RFC 9113 8.4, RFC 9114 4.6): promises the client a response to a
+ * request it did not send - a PUSH_PROMISE carrying `promised` goes out on the exchange's stream -
+ * and returns the promised exchange, to answer like any other: httpasm_exchange_respond (its body
+ * and fields copied as always), or httpasm_exchange_refuse, which cancels the push (HTTP/2
+ * RST_STREAM CANCEL, HTTP/3 CANCEL_PUSH) whatever its status. Its request view is the promised one
+ * (HTTPASM_REQUEST_PUSHED set, version 20 or 30, no body, no trailers).
+ *   promised: method "GET" or "HEAD" - a promised request is safe and cacheable and has no content
+ *   (RFC 9113 8.4) -, target (its :path), authority (NULL: the exchange's own request's, which the
+ *   client already took this server to be authoritative for), scheme (NULL: the exchange's own
+ *   request's; CONNECT's names none, so a push on it names its own), fields and field_count (names
+ *   lower-cased, as an answer's are). The
+ *   whole is checked by the request rules of the exchange's version - a promised request is held
+ *   to every rule a client's is (no connection-specific field, :path's octets, :authority's form)
+ *   - and has no Content-Length or Expect. The rest of the record is not read. Everything is copied
+ *   before this returns.
+ * Threads, as httpasm_exchange_respond: in the handler (the worker's thread) the promise is made
+ * now - HTTP/2 writes its PUSH_PROMISE at once; (8b) HTTP/3 gathers the handler's and sends them
+ * in the exchange's answer, before its HEADERS, or as one write when the handler returns without
+ * answering - and the promised exchange is in the handler too until the handler returns - answer
+ * it in the handler, or httpasm_exchange_defer it and answer later from any thread; one left
+ * neither when the handler returns is cancelled. After httpasm_exchange_defer, from any thread:
+ * the promise is posted, the worker making it before any answer posted after it, and the promised
+ * exchange comes back deferred already. Either way a promised exchange is owed an answer, as a
+ * deferred one is: its connection waits for it (a stop too).
+ * NULL - nothing promised - on HTTP/1.1 and hq-interop (no push); on a promised exchange (only a
+ * client's request pushes); for an exchange already answered (or whose answer was posted), or one
+ * whose stream is gone; for a promised request the rules refuse, or a missing method, target or
+ * authority; without memory; and, in the handler, whenever the client refuses it: HTTP/2's
+ * SETTINGS_ENABLE_PUSH 0 (its initial value is 1) or its SETTINGS_MAX_CONCURRENT_STREAMS reached
+ * (promised streams not answered yet counted too), HTTP/3 before the client's MAX_PUSH_ID or past
+ * it, the unidirectional streams it allows taken (a push stream opens with its promise, within
+ * config.streams too), or a promised request past its SETTINGS_MAX_FIELD_SECTION_SIZE; this side's
+ * own limit (32 promised streams a connection at once); a GOAWAY either way, or the server
+ * stopping; or our END_STREAM sent on the exchange's stream (HTTP/2: a promise goes only on a
+ * stream "open" or "half-closed (remote)").
+ * From another thread NULL covers its own failures alone: the client's refusals are the worker's
+ * to see - it cancels a promise refused meanwhile, and that exchange's answer is then dropped, as
+ * a reset stream's is. (8b) Over HTTP/3 a promise also ends when the client cancels it
+ * (CANCEL_PUSH, STOP_SENDING on its push stream), when the client's GOAWAY names a push ID at or
+ * below its own, and when the exchange it was made on is reset - refused, its answer failed - or
+ * stopped by the client before its answer was acknowledged whole (its PUSH_PROMISE may never have
+ * arrived): the server cancels it (CANCEL_PUSH) and its answer is dropped.
+ * Footgun: browsers removed push (Chrome 106 for HTTP/2; none ever took HTTP/3's); it serves the
+ * clients that still ask for it - and a push of what the client already holds wastes the bandwidth
+ * it was to save. Push before answering the exchange: a client that reads the answer first may
+ * already have asked for the resource (RFC 9113 8.4.1's SHOULD). */
+httpasm_exchange *httpasm_exchange_push(httpasm_exchange *exchange, const httpasm_request *promised);
+```
+
+<a id="httpasm_exchange_tls"></a>
+
+### `httpasm_exchange_tls`
+
+```c
+/* HTTPS (M2 step 5): the TLS state of the exchange's connection, or NULL on a cleartext
+ * connection - for the handler to read what the handshake established: the client's
+ * certificates under client authentication (httpasm_tls13_peer_certificates; validated by the
+ * engine when the configuration has a trust store - httpasm_tls13_peer_verified - else whether
+ * to trust them is the handler's), the server name (httpasm_tls13_server_name),
+ * the protocol (httpasm_tls13_alpn), the suite and group (httpasm_tls13_negotiated), the
+ * compression used (httpasm_tls13_compression). Valid while the exchange is (a deferred one's
+ * too). Footgun: read only - a handler that sends, receives, updates keys or wipes through it
+ * breaks the connection's records under the server. */
+const httpasm_tls13_connection *httpasm_exchange_tls(const httpasm_exchange *exchange);
+```
