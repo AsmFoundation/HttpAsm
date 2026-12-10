@@ -1,0 +1,115 @@
+# Serving HTTP
+
+A server is made from options, started, and stopped:
+
+```c
+httpasm_server_options options;
+memset(&options, 0, sizeof options);        /* a zero field takes its default */
+options.handler = handler;
+options.port = 8080;
+
+int error = 0;
+httpasm_server *server = httpasm_server_create(&options, &error);
+httpasm_server_start(server);               /* binds, starts the workers */
+/* ... */
+httpasm_server_stop(server);                /* stops accepting, lets exchanges finish (5 s), joins the workers */
+httpasm_server_destroy(server);
+```
+
+[A first server](../examples/hello.md) is the whole program.
+
+## The options
+
+| Field | Default | What it sets |
+|---|---|---|
+| `handler`, `context` | - | the function called for each request, and its first argument; exactly one of `handler` and `ring_slots` |
+| `ring_slots` | - | ring delivery instead of a handler: each worker's ring, a power of two from 16 to 65,536 |
+| `port` | any free port | every family's port, TCP and UDP; `httpasm_server_port` tells which the kernel chose |
+| `address4`, `address6`, `scope_id`, `flags` | both families, unspecified addresses | which families listen and on what (below) |
+| `workers` | one per CPU the process may run on | the worker threads |
+| `max_body` | 1 MiB | a request body past it is answered 413 |
+| `idle_timeout_ms` | 60,000 | a connection idle, or a head not complete, this long is closed |
+| `min_data_rate` | 240 octets a second | a transfer slower than this is closed at its window's end |
+| `limits` | 65,536-octet heads, 8,192-octet targets, 128 fields | HTTP's head limits (431, 414) |
+| `refusal_status`, `refusal_retry_after` | 503, none | a full ring's answer over HTTP/1.1 |
+| `tls` | cleartext | HTTPS (see [HTTPS](https.md)) |
+| `quic`, `quic_connections`, `quic_retry_above` | no QUIC | HTTP/3 (see [HTTP/3](http3.md)) |
+| `flags` | - | `HTTPASM_SERVER_URING`, `_IPV4`, `_IPV6`, `_QUIC_RETRY`, `_NO_ALT_SVC` |
+
+An unknown flag, or an option without what it needs, fails `httpasm_server_create` with `-EINVAL` rather than
+be ignored.
+
+## Handling requests
+
+The handler runs on the worker that read the request, with the request whole: its head (`httpasm_exchange_request`),
+its body decoded (`httpasm_exchange_body`), its trailers (`httpasm_exchange_trailers`). Every pointer stays valid
+until the exchange is answered.
+
+The `httpasm_request` view is the same on every version: the method and its id, the target and its form, the
+authority, the scheme, the version (10 or 11, 20, 30; 9 for hq-interop), the fields with their known-field ids,
+and flags - keep-alive,
+`Expect: 100-continue`, a request that came in 0-RTT, a pushed one.
+
+It then does one of three things:
+
+| Call | When |
+|---|---|
+| `httpasm_exchange_respond(exchange, status, fields, count, body, length)` | the answer is ready: it is written into the connection's output at once |
+| `httpasm_exchange_defer(exchange)` | the answer will come later, from any thread (see [Answering later](../examples/defer.md)) |
+| `httpasm_exchange_refuse(exchange, status, retry_after)` | overload: refused unprocessed - HTTP/1.1 503 or 429, HTTP/2 REFUSED_STREAM, HTTP/3 H3_REQUEST_REJECTED |
+
+A handler that returns without answering or deferring answers 500 and closes the connection. **A handler must not
+block:** every connection of its worker waits meanwhile.
+
+**Answers:** the library writes Date, Content-Length or chunked framing and Connection; the caller gives the status,
+its own fields and the body, all copied before `respond` returns. A status or field the rules refuse fails the call
+with nothing sent, so the caller may answer again. **A 2xx to CONNECT is refused:** the server does not carry
+tunnels; answer CONNECT with 501 or 405.
+
+## Rings
+
+With `ring_slots` set instead of a handler, the workers never call the program: each defers its requests and
+publishes them into its own ring, and one thread per worker takes them with `httpasm_ring_take` and answers them
+from any thread. See [Rings](../examples/rings.md).
+
+## Server push
+
+`httpasm_exchange_push(exchange, &promised)` promises the client the answer to a GET or HEAD it did not send, over
+HTTP/2 and HTTP/3, and returns the promised exchange to answer like any other; NULL when the client refuses pushes,
+the version has none, or the limits are reached. Push before answering the exchange. See
+[Server push](../architecture/http/push.md).
+
+## Addresses
+
+| Set | The server listens on |
+|---|---|
+| nothing | both families, `0.0.0.0` and `::` (IPv6 left out where the kernel has none) |
+| `address4` alone | that IPv4 address alone |
+| `address6` alone | that IPv6 address alone (`scope_id` for a link-local one) |
+| `HTTPASM_SERVER_IPV4` and/or `_IPV6` | the families named, on their addresses |
+
+**Footgun:** naming one family's address listens on that family alone, so a server told 127.0.0.1 never listens on
+IPv6 - name both, or set both flags. `httpasm_server_listening` tells what listens.
+
+## Ports
+
+- **Port 0** asks the kernel. A start whose port turns out taken on the other transport or family tries another, up
+  to 8 times; a restart tries the last port first.
+- **A named port is never changed:** a start where it is taken fails with `-EADDRINUSE`, and nothing is left
+  running.
+- **One server per port:** a server still in its stop's grace keeps its UDP side, so a new server on that port fails
+  until the stop ends.
+
+## Backends
+
+Workers wait on epoll by default. `HTTPASM_SERVER_URING` gives each worker its own io_uring (Linux 5.13 and later),
+and a worker whose ring the kernel refuses runs on epoll all the same: `httpasm_server_io` tells what the workers
+use. epoll measured as cheap or cheaper for TCP; io_uring cost 7-12% less of the server's work for 1 MiB answers
+over QUIC. See [epoll and io_uring](../architecture/engine/backends.md).
+
+## Stopping
+
+`httpasm_server_stop` stops the listeners at once, closes idle connections, lets exchanges in flight - deferred ones
+too - finish for 5 seconds, then closes the rest and returns when every worker has exited. The server may be
+started again. **Every deferred exchange must be answered before `httpasm_server_destroy`:** an answer after the stop
+is dropped and freed by the destroy; one never given leaks its connection's memory.

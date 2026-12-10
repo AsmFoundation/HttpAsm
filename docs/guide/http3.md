@@ -1,0 +1,54 @@
+# HTTP/3
+
+A server serves HTTP/3 when its options carry a QUIC configuration: a UDP socket per worker and family joins each
+TCP listener, on the same port. [An HTTP/3 server and client](../examples/http3.md) is a whole program.
+
+## What it takes
+
+1. **A TLS configuration of QUIC's own:** `HTTPASM_TLS_QUIC` in its flags, `h3` as its protocol - the same key and
+   chain as the HTTPS one.
+2. **A QUIC configuration:** the server's role, that TLS configuration, the transport parameters, the versions,
+   the random source, and two secret keys - the stateless reset key (32 random octets) and the address-token key
+   (an AES-GCM key) - initialized by `httpasm_quic_config_init`.
+3. **`options.quic`** pointing at it, beside `options.tls`.
+
+The transport parameters must let a client open HTTP/3's three unidirectional streams - `initial_max_streams_uni`
+3 or more and `initial_max_stream_data_uni` 1,024 or more, both present - or `httpasm_server_create` refuses the
+configuration.
+
+## How clients find it
+
+The first answer of each HTTPS connection carries `Alt-Svc: h3=":PORT"; ma=86400`, and a client that reads it uses
+HTTP/3 for the origin's next requests. `HTTPASM_SERVER_NO_ALT_SVC` turns it off - for a server advertised otherwise,
+behind a balancer, say. See [Alt-Svc](../architecture/http/alt-svc.md).
+
+## Options that matter
+
+| Option | Default | When to change it |
+|---|---|---|
+| `quic_connections` | 1,024 per worker | more concurrent QUIC clients per worker; each takes the configuration's memory and about 9 KiB |
+| `quic_retry_above` | never | a number of handshakes in progress past which new clients prove their address first: cheap insurance against spoofed floods |
+| `HTTPASM_SERVER_QUIC_RETRY` | off | every new client proves its address: a round trip more for each |
+| `HTTPASM_SERVER_URING` | epoll | servers whose traffic is mostly large answers over QUIC: io_uring measured 7-12% less of the server's work for 1 MiB answers |
+| `config.cc`, `config.slow_start` | CUBIC with HyStart++ | the default measured best across 216 simulated networks |
+| `config.flight` | 256 packets | paths whose bandwidth times round trip passes what 256 datagrams carry (about 30 Mbit/s at 80 ms) |
+| `HTTPASM_QUIC_CF_RESUME` | off | Careful Resume: returning clients start near the rate they had |
+
+## What the server does over HTTP/3
+
+The same handlers, deferral and rings as HTTP/1.1 and HTTP/2, with `version` 30; push with `httpasm_exchange_push`;
+0-RTT for clients whose ticket allows it, bound to the server's HTTP/3 settings. The server's QPACK encoder uses
+the static table alone, so its answers never block a stream.
+
+## The client
+
+`httpasm_client_connect_quic` makes an HTTP/3 client: the handshake done before it returns, version 1 with version
+2 offered, many requests at once with `httpasm_client_send_many`, 0-RTT with a saved session. See
+[Fetching with the client](client.md).
+
+## Footguns
+
+- **One server per port:** another program's SO_REUSEPORT UDP socket on the port, under the same user, joins the group
+  and takes a share of the datagrams.
+- **A fork keeps a copy of the UDP sockets** until it execs; HttpAsm takes its sockets out of the port's group when it
+  stops, on Linux 5.7 and later.

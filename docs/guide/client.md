@@ -1,0 +1,73 @@
+# Fetching with the client
+
+HttpAsm's client is one connection, driven by the calling thread: simple, blocking, bounded.
+
+| Connect with | Speaks |
+|---|---|
+| `httpasm_client_connect(address, port, timeout_ms, &error)` | HTTP/1.1 in the clear, to an IPv4 address |
+| `httpasm_client_connect_tls(address, port, timeout_ms, &config, &options, &error)` | HTTP/1.1 over TLS 1.3, or 1.2 to a server that has no more |
+| `httpasm_client_connect_quic(&address, timeout_ms, &config, server_name, session, length, &error)` | HTTP/3 over QUIC, IPv4 or IPv6 |
+
+Then the same calls for all three: `httpasm_client_send` (one request, its answer read whole), `httpasm_client_limit`,
+`httpasm_client_session`, `httpasm_client_close`. Over HTTP/3, `httpasm_client_send_many` sends many requests at
+once. [A client](../examples/client.md) and [an HTTP/3 client](../examples/http3.md) are whole programs.
+
+## A request
+
+```c
+httpasm_request request;
+memset(&request, 0, sizeof request);
+request.method = (const uint8_t *)"GET";
+request.method_length = 3;
+request.target = (const uint8_t *)"/index.html";
+request.target_length = 11;
+request.authority = (const uint8_t *)"example.com";   /* Host; over HTTP/3, NULL uses the server name */
+request.authority_length = 11;
+
+httpasm_client_response response;
+int result = httpasm_client_send(client, &request, body, body_length, &response);
+```
+
+The client adds the framing (Content-Length when there is a body). `response` holds the status, the fields, the body
+decoded and the trailers apart - every pointer valid until the client's next call.
+
+## Results
+
+| Result | Means |
+|---|---|
+| 0 | the answer, whole |
+| `-(HTTPASM_ERROR_RULE + rule)` | the request broke a rule (nothing sent), or the answer did (the connection closed) |
+| `-ETIMEDOUT`, `-EMSGSIZE` | a bound ran out (below) |
+| `-ECONNRESET` | the server closed an idle connection - before anything was sent, so the request can be retried on a new one |
+| `-EPROTO` | octets came while idle that no request asked for |
+| TLS codes | `-(HTTPASM_ERROR_TLS_ALERT + alert)`, plus `HTTPASM_ERROR_TLS_PEER` when the server sent the alert |
+| `-EAGAIN` (HTTP/3) | the server did not process the request (H3_REQUEST_REJECTED, or past a GOAWAY): safe to retry |
+
+## Bound it
+
+`timeout_ms` bounds the connect and each wait, not their sum. **Without `httpasm_client_limit`, the server sets the
+cost:** a server sending one octet per wait holds a send as long as it likes, and an answer grows as long as octets
+come. A client talking to a server it does not trust sets both bounds:
+
+```c
+httpasm_client_limit(client, 16 << 20, 10000);   /* 16 MiB of answer, 10 s per request, at most */
+```
+
+## Who the server is
+
+With a trust store in the TLS configuration (`config.trust`) and a server name, the client validates the server's
+chain and holds it to the name before the connect returns. **Without a store, the engine proves only that the
+server holds its certificate's key, not who it is:** check `httpasm_tls13_peer_certificates` on
+`httpasm_client_tls(client)` - pin the leaf, or validate the chain - before sending anything the wrong server must
+not see. See [Validating certificates](certificates.md).
+
+## Sessions and 0-RTT
+
+`httpasm_client_session` saves the session a server's ticket gave; giving it to the next connect resumes. Over HTTP/3
+a session that allows early data sends the next call's safe requests (GET, HEAD, OPTIONS, TRACE) in 0-RTT, before
+anything of the server's arrives. **Footgun:** with 0-RTT, the handshake's failures fail that call, not the connect.
+The HTTPS client does not send 0-RTT.
+
+## Threads
+
+One thread at a time per client. Many requests at once over HTTP/1.1 means many clients.

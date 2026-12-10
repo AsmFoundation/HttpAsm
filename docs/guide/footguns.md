@@ -1,0 +1,63 @@
+# Footguns
+
+`httpasm.h` marks 79 behaviors that could surprise a caller with `Footgun:`, beside the calls they belong to (see the
+[Reference](../reference/index.md)). These are the ones most programs meet.
+
+## The server
+
+- **A handler must not block.** Every connection of its worker waits meanwhile. Defer the request and answer from
+  another thread instead ([Answering later](../examples/defer.md)).
+- **Every deferred exchange must be answered before `httpasm_server_destroy`.** An exchange never answered leaks its
+  connection's memory; an answer after the destroy uses freed memory.
+- **Naming one family's address listens on that family alone.** A server told 127.0.0.1 never listens on IPv6.
+- **One server per port.** Another process's SO_REUSEPORT socket on the port, under the same user, joins the group and
+  takes a share of the connections or datagrams.
+- **`min_data_rate` counts what the kernel took.** A client with a large receive buffer takes the first megabytes at
+  once and is judged on how it reads the rest.
+- **On Linux 6.14 to 7.2, io_uring's rings are charged to `RLIMIT_MEMLOCK`,** and a worker past it silently runs on
+  epoll: check `httpasm_server_io`.
+- **`httpasm_exchange_refuse` is only for a request nothing acted on:** HTTP/2's REFUSED_STREAM tells the client it may
+  send it again. Once the program touched it, answer 503.
+- **A 2xx answer to CONNECT is refused:** the server carries no tunnels.
+- **Push before answering the exchange,** or the client may already have asked for the resource.
+
+## TLS
+
+- **Without a trust store, the engine proves only that the peer holds its certificate's key** - not who the peer is.
+- **The configuration's callbacks run on every worker at once:** they must be thread-safe.
+- **A stapled OCSP response expires:** refresh the configuration before nextUpdate.
+- **The default revocation rule judges every certificate, hard:** with stapling alone, judge the end entity alone.
+- **Ticket keys:** rotate no faster than the ticket lifetime, and never reuse a secret under two names.
+- **`HTTPASM_TLS_TLS12_ONLY` gives up TLS 1.3's protections** for every client.
+- **A client clock floored to milliseconds makes 0-RTT fail at random** if the configuration claims it is exact.
+- **The key log** lets whoever reads it read and forge every logged connection.
+
+## The client
+
+- **Without `httpasm_client_limit`, the server sets the cost:** `timeout_ms` bounds each wait, not their sum.
+- **With 0-RTT, the handshake's failures fail the next call,** not the connect.
+- **Every pointer in an answer dies at the client's next call.**
+
+## QUIC
+
+- **A stream never consumed to its end, or never finished, keeps its slot** - and a slot of the peer's is a stream it
+  may not open.
+- **An idle connection stays only by sending** (`httpasm_quic_ping`), never by calling more often.
+- **A datagram queued for a larger path that the connection left is dropped unsent.**
+- **`httpasm_quic_open_ct` leaves the plaintext 4 octets past the packet number's start,** not where
+  `httpasm_quic_open` leaves it.
+- **Decide a packet is a duplicate only after it opened,** never from its number alone.
+
+## Certificates and fetching
+
+- **What online verification fetches is chosen by the peer's certificates;** its address policy, fetch count and body
+  bounds are the defense.
+- **A CRL in the online cache is consulted until its own nextUpdate,** whatever max-age says.
+- **`httpasm_trust_store_load_system` reads the files on every call:** load once.
+- **`httpasm_trust_store_free` frees only a store the library loaded.**
+
+## Memory
+
+- **Deep frames:** RSA signing (about 48 KiB), loading a private key (90 KiB), a PKCS #12 file (125 KiB), Brotli
+  certificates (60 KiB more) need that much of the calling thread's stack.
+- **Structures that hold secrets are the caller's to wipe:** a private key, an AES-GCM key, a QUIC packet key.

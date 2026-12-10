@@ -1,0 +1,50 @@
+# Troubleshooting
+
+## The server
+
+| Symptom | Cause | What to do |
+|---|---|---|
+| `httpasm_server_create` fails with `-EINVAL` | not exactly one of `handler` and `ring_slots`; a `ring_slots` that is not a power of two from 16 to 65,536; an unknown flag; a TLS or QUIC configuration init did not fill; QUIC options without a QUIC configuration; an HTTP/3 configuration with too few unidirectional streams | fix the option it names |
+| `httpasm_server_start` fails with `-EADDRINUSE` (-98) | the named port is taken - on TCP or, with QUIC, on UDP, a server still in its stop's grace included | wait for the other server's stop to end, choose another port, or pass 0 |
+| io_uring was asked for and `httpasm_server_io` says epoll or mixed | the kernel refused the ring: Docker's default seccomp profile, an old kernel, `io_uring_disabled`, or `RLIMIT_MEMLOCK` on Linux 6.14 to 7.2 | raise the memory-lock limit, or run on epoll: it serves the same |
+| Requests answered 500 and the connection closed | the handler returned without answering or deferring | answer or defer in every path of the handler |
+| Requests answered 503 or reset with REFUSED_STREAM | a full ring (ring delivery), or the program refused them | more takers' speed, a larger `ring_slots`, or less load |
+| 413, 414, 431 | the body, the target or the head passed its limit | raise `max_body` or `limits` if the requests are legitimate |
+| Slow clients disconnected | a transfer below `min_data_rate` (240 octets a second) at its window's end, or idle past `idle_timeout_ms` | raise the timeout or lower the rate for such clients |
+| An HTTP/2 connection that only PINGs is closed with GOAWAY | control frames are no activity | expected: a connection with nothing in progress closes at its idle timeout |
+| ENHANCE_YOUR_CALM | a peer passed HTTP/2's reset or glitch budget | expected for floods; a real client never comes near (10,000 glitches at once, 330 a second) |
+
+## TLS
+
+| Alert, or result | Cause |
+|---|---|
+| `bad_certificate` | the chain names another server, breaks a rule, or uses a refused algorithm (SHA-1) |
+| `unknown_ca` | no path to the trust store's anchors: an intermediate missing, or the wrong store |
+| `certificate_expired` | a certificate outside its validity at the configuration's clock's time |
+| `certificate_unknown` | revocation undetermined - the default judges every certificate, and only the leaf was stapled: see [Validating certificates](certificates.md) |
+| `bad_certificate_status_response` | the server stapled an expired or unauthorized OCSP response |
+| `no_application_protocol` | no protocol in common by ALPN; over QUIC, ALPN is required |
+| `protocol_version` | TLS 1.0 or 1.1 offered, or a configuration held to one version the peer does not speak |
+| `-EPROTO` at a client's connect | the server chose a protocol the client did not expect (h2 to the HTTP/1.1 client) |
+| `httpasm_tls13_server_config_init` answers -2 | a certificate that does not parse, or a leaf whose key is not the configuration's |
+| -3 from an init | the buffer is too small: the configuration's `certificate_length` holds the size needed |
+
+A client's connect returns `-(HTTPASM_ERROR_TLS_ALERT + alert)`, with `HTTPASM_ERROR_TLS_PEER` added when the server
+sent the alert - it refused something of the client's - rather than the client's engine.
+
+## QUIC and HTTP/3
+
+| Symptom | Cause |
+|---|---|
+| Clients never use HTTP/3 | they did not see Alt-Svc - it rides HTTPS answers only, not cleartext ones - or a firewall drops UDP |
+| A client's first datagram unanswered | the worker holds `quic_connections` connections already (the client retries), or it is under 1,200 octets |
+| `httpasm_client_connect_quic` fails `-ECONNREFUSED` | nothing listens on the UDP port, or no QUIC version in common |
+| Answers time out under loss | see [Loss recovery](../architecture/quic/loss-recovery.md); `-ETIMEDOUT` comes after `timeout_ms` of silence |
+
+## The tests
+
+| Symptom | Cause |
+|---|---|
+| `tests/run-linux.sh` fails at once in Docker | Docker's image has no C compiler or SDE, so the tier program cannot run: the run says so and fails rather than pass by skipping it |
+| A native test "skipped" makes the run fail | `HTTPASM_REQUIRE_LINUX=1`: nothing passes by not running |
+| h2spec or vector tests fail to start | run `tests/tools.sh` to fetch the pinned tools and vectors |

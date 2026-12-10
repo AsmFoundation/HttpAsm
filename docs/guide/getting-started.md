@@ -1,0 +1,74 @@
+# Getting started
+
+## What you need
+
+- **To build:** the .NET 10 SDK, on Windows, Linux or macOS. [AsmSdk](https://asmfoundation.github.io/AsmSdk/)
+  - the `AsmFoundation.Sdk` package, which `global.json` pins - brings its own NASM and lld from NuGet, so nothing
+  else is installed: the build assembles and links `libhttpasm.so` for Linux x64 on any of the three.
+- **To run:** Linux x64 - a machine, a container, or WSL2 on Windows. The library is a Linux ELF shared object.
+- **To build your own C programs against it:** a C compiler on that Linux side.
+
+## Build
+
+From the repository's root:
+
+```sh
+dotnet build HttpAsm.slnx -c Release
+```
+
+That builds the core, the library and the tests. The library lands in
+`src/HttpAsm/bin/Release/libc/linux-x64/libhttpasm.so`, and its headers are in `src/HttpAsm/include/`:
+`httpasm.h` and `httpasm_fields.h` for C, `httpasm.inc` for NASM.
+
+Every NASM warning and every C# warning is an error, so a build that succeeds has none.
+
+## Test
+
+```sh
+bash tests/run-linux.sh Release
+```
+
+`tests/run-linux.sh` runs the .NET suite at every CPU tier the machine has, on epoll and on io_uring, then the
+native programs (the tier program natively and under Intel SDE, stacks, signals, forks, fallbacks), from any
+host: on Linux itself, in WSL2, or in Docker (`HTTPASM_RUNNER=native|wsl|docker`). On Windows, WSL2 needs the
+.NET 10 runtime in `~/.dotnet` and a C compiler. A run that cannot do a part fails rather than skip it.
+
+`tests/tools.sh` fetches the external tools the tests use - h2spec, Intel SDE, the crypto's official vectors -
+each pinned by its SHA-256.
+
+## A first server
+
+[A first server](../examples/hello.md) is a whole program. Built against the headers and the library:
+
+```sh
+gcc -O2 -I src/HttpAsm/include hello.c \
+    -L src/HttpAsm/bin/Release/libc/linux-x64 -lhttpasm \
+    -Wl,-rpath,src/HttpAsm/bin/Release/libc/linux-x64 -o hello
+./hello 8080 &
+curl http://127.0.0.1:8080/
+curl --http2-prior-knowledge http://127.0.0.1:8080/
+```
+
+## Check the ABI you run against
+
+A program compiled against one header and run against another library breaks in ways nothing reports. Check
+once, at start:
+
+```c
+if (httpasm_abi_version() != HTTPASM_ABI_VERSION)
+    return 1;                               /* another header's library */
+```
+
+A binding in another language checks its copies of the structures with `httpasm_struct_size(id)`.
+
+## The repository
+
+| Folder | What it holds |
+|---|---|
+| `src/HttpAsm.Core/` | the protocol core: no I/O, no allocation |
+| `src/HttpAsm/` | `libhttpasm.so`: the C ABI, the server, the client, the Linux drivers; `include/` the headers |
+| `src/HttpAsm.AspNetCore.Kestrel/` | the ASP.NET Core server |
+| `specs/` | the pinned documents, the requirement registry, the table generators |
+| `tests/` | the .NET suite, the native programs, the fuzzers, the conformance and interop harnesses |
+| `benchmarks/` | the benchmark harness and its recorded results |
+| `docs/` | this knowledge base |
