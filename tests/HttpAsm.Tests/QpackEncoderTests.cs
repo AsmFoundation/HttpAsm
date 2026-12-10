@@ -87,6 +87,50 @@ public sealed class QpackEncoderTests
     }
 
     /// <summary>
+    /// (M4 step 12a) A field that arrived as a literal with the 'N' bit keeps a literal form when it is forwarded (RFC 9204
+    /// 4.5.4, 7.1.3) - this library as an intermediary's codecs, the forwarding itself the caller's, which keeps the form
+    /// by passing the decoded records on: decoded, the field carries HTTPASM_FIELD_FLAG_NEVER_INDEXED; re-encoded by a
+    /// QPACK encoder that inserts every field it may (dynamic, index-all), it goes as a literal with the 'N' bit and enters
+    /// no table, where the field beside it without the bit is inserted; re-encoded by HPACK, it goes as the never-indexed
+    /// literal (RFC 7541 6.2.3), and enters no table either. Each is decoded again on the far side, the flag still set.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9204-4.5.4-3#2", "RFC9204-7.1.3-3#1", "RFC9204-7.1.3-3#2", "RFC9204-7.1.3-3#3")]
+    public void ForwardsANeverIndexedFieldAsALiteral()
+    {
+        Platform.RequireLinuxX64();
+        using var upstream = new QpackDecoder(0);
+        byte[] incoming = [.. QpackWire.Prefix(0, false, 0), .. QpackWire.LiteralLiteralName(true, "x-token", "secret"),
+            .. QpackWire.LiteralLiteralName(false, "x-plain", "v")];
+        HpackDecoded decoded = upstream.Decode(0, incoming);
+        Assert.Equal(0, decoded.Result);
+        Assert.Equal(new[] { Abi.FieldNeverIndexed, 0 }, decoded.Fields.Select(f => f.Flags));
+
+        // QPACK, every field it may inserted: the plain one is, the flagged one goes as a literal with N.
+        using var encoder = new QpackEncoder(4096, flags: Abi.QpackDynamic | Abi.QpackIndexAll);
+        Assert.Equal(0, encoder.Settings(4096, 16));
+        byte[] section = encoder.Encode(4, decoded.Fields);
+        byte[] instructions = encoder.Drain();
+        Assert.Equal(new[] { "x-plain" }, encoder.Entries().Select(e => e.Field.Name));
+        using var downstream = new QpackDecoder(4096);
+        Assert.Equal(instructions.Length, downstream.Feed(instructions));
+        HpackDecoded forwarded = downstream.Decode(4, section);
+        Assert.Equal(0, forwarded.Result);
+        Assert.Equal(new[] { ("x-token", "secret", Abi.FieldNeverIndexed), ("x-plain", "v", 0) },
+            forwarded.Fields.Select(f => (f.Name, f.Value, f.Flags)));
+
+        // HPACK: the never-indexed literal, outside the table; the plain field indexed as usual.
+        using var hpack = new HpackTable(4096);
+        byte[] block = hpack.Encode(decoded.Fields);
+        using var peer = new HpackTable(4096);
+        HpackDecoded overHttp2 = peer.Decode(block);
+        Assert.Equal(0, overHttp2.Result);
+        Assert.Equal(new[] { ("x-token", "secret", Abi.FieldNeverIndexed), ("x-plain", "v", 0) },
+            overHttp2.Fields.Select(f => (f.Name, f.Value, f.Flags)));
+        Assert.Equal(0x10, block[0] & 0xF0);                       // 0001: the never-indexed literal, a new name
+    }
+
+    /// <summary>
     /// The static mode's forms: an exact static match indexed; a static name with a literal value; a literal name; the
     /// 'N' bit and the literal form for a field flagged never-indexed and for credentials - authorization,
     /// proxy-authorization, a cookie shorter than 20 octets - even when the static table holds the field exactly; and

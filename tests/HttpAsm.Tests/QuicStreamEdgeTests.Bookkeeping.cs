@@ -499,12 +499,14 @@ public sealed unsafe partial class QuicStreamEdgeTests
     /// <summary>
     /// DATAGRAM frames go at their own urgency (RFC 9218 and the library's HTTPASM_QUIC_DATAGRAMS): datagrams at urgency 7
     /// after a stream at 0 - the STREAM frame comes first in the packet; datagrams at 0 before a stream at 7 - the DATAGRAM
-    /// frame comes first.
+    /// frame comes first. (M4 step 12a) The API RFC 9221 5.1 asks for - the datagrams' priority against each stream's -,
+    /// and a DATAGRAM frame coalesced with others in one packet (5's MAY).
     /// </summary>
     /// <param name="datagramsFirst">The datagrams' urgency is 0 and the stream's 7 (else the other way).</param>
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    [Requirement("RFC9221-5.1-4", "RFC9221-5-1#2")]
     public void SendsDatagramsAtTheirUrgency(bool datagramsFirst)
     {
         Platform.RequireLinuxX64();

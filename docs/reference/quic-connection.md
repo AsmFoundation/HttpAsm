@@ -10,8 +10,10 @@ The QUIC connection (M4 step 4a-2): RFC 9000's transport over TLS 1.3's QUIC mod
 
 ```c
 #define HTTPASM_QUIC_CF_SERVER       0x0001  /* config.flags: the server's role */
-#define HTTPASM_QUIC_CF_GREASE_BIT   0x0002  /* advertise grease_quic_bit (RFC 9287); grease our
-                                              * QUIC bit once the peer advertised it too */
+#define HTTPASM_QUIC_CF_GREASE_BIT   0x0002  /* advertise grease_quic_bit (RFC 9287): take the
+                                              * peer's packets with the QUIC bit 0. Whatever this
+                                              * flag, our own bit is greased once the peer
+                                              * advertised it (3.1's SHOULD; since M4 step 12a) */
 #define HTTPASM_QUIC_CF_PREFERRED    0x0004  /* (4c) a client's: once the handshake is confirmed,
                                               * validate the server's preferred_address of the
                                               * active path's family and move there when it

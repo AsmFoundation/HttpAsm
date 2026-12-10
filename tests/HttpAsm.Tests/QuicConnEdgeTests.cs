@@ -614,7 +614,10 @@ public sealed unsafe class QuicConnEdgeTests
     /// configuration) -, not ours (it does not open), or longer than any of ours leaves the client
     /// unvalidated (8.1.3-10#2: no more than three times); a Retry token that does not hold - another
     /// version, the future, past the Retry lifetime, its IDs longer than 20, its fields not exactly there, its Retry ID
-    /// not the Initial's Destination ID - closes with INVALID_TOKEN (8.1.2-5: accept's -2).
+    /// not the Initial's Destination ID - closes with INVALID_TOKEN (8.1.2-5: accept's -2). (M4 step 12a) A Retry token
+    /// carries the version (RFC 9369 4.1's MAY, taken): a client that switched versions after a Retry presents one of
+    /// another version, and its connection ends with INVALID_TOKEN - 8.1.2-5's answer to a Retry token that does not hold,
+    /// where 4.1 would have the packet dropped: the client takes no second Retry, so it would only wait.
     /// </summary>
     /// <param name="what">The token's case.</param>
     /// <param name="expected">"validated", "unvalidated" or "invalid".</param>
@@ -643,7 +646,7 @@ public sealed unsafe class QuicConnEdgeTests
     [InlineData("retry, extra octet", "invalid")]
     [InlineData("retry, other length", "invalid")]
     [InlineData("retry, other id", "invalid")]
-    [Requirement("RFC9000-8.1.3-10#1", "RFC9000-8.1.3-10#2", "RFC9000-8.1.2-5", "RFC9000-8.1.4-4#2", "RFC9369-5-2")]
+    [Requirement("RFC9000-8.1.3-10#1", "RFC9000-8.1.3-10#2", "RFC9000-8.1.2-5", "RFC9000-8.1.4-4#2", "RFC9369-5-2", "RFC9369-4.1-2#3")]
     public void JudgesAClientsTokenByEveryRule(string what, string expected)
     {
         Platform.RequireLinuxX64();

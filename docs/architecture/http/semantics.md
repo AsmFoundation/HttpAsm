@@ -62,7 +62,7 @@ Upgrade, `Connection: close`, early data (0-RTT), pushed. A parse that fails say
 The library writes what it owns in an answer - Date, Content-Length or chunked framing, Connection - and
 checks the caller's status and fields by the same rules it reads with: an answer with an invalid field is
 refused, nothing sent. A 2xx answer to CONNECT is refused, because it would start a tunnel the server does
-not carry.
+not carry; over HTTP/1.1 the error that answers it closes the connection (RFC 9931 8).
 
 ## URLs
 

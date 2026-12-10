@@ -453,10 +453,12 @@ public sealed unsafe class QuicConnRulesTests
     /// A forged Version Negotiation that leaves out a version both sides speak (RFC 9368 4: a downgrade) is caught: the
     /// client, which prefers 1, is sent to version 2 by a Version Negotiation listing 2 alone; the server it then reaches
     /// speaks both (preferring 2, so it keeps 2) and lists both in its version_information - from that list the client
-    /// would have taken 1 - so the client closes with VERSION_NEGOTIATION_ERROR (4-9#2).
+    /// would have taken 1 - so the client closes with VERSION_NEGOTIATION_ERROR (4-9#2). (M4 step 12a) That is how the
+    /// client authenticates what a Version Negotiation said once it attempted another version on its word (RFC 8999 7):
+    /// the server's own list, under the handshake's keys, against the one the packet gave.
     /// </summary>
     [Fact]
-    [Requirement("RFC9368-4-9#1", "RFC9368-4-9#2")]
+    [Requirement("RFC9368-4-9#1", "RFC9368-4-9#2", "RFC8999-7-3")]
     public void CatchesADowngradeByVersionNegotiation()
     {
         Platform.RequireLinuxX64();
@@ -633,6 +635,72 @@ public sealed unsafe class QuicConnRulesTests
         other.Run();
         Assert.True(other.Client.State == QuicApi.StateConnected, other.Describe());
         Assert.Equal(0u, Assert.Single(other.Client.Events, e => e.Kind == QuicApi.EventConnected).Flags & QuicApi.EfResumed);
+    }
+
+    /// <summary>
+    /// (M4 step 12a) 0-RTT stays in the original version through a compatible switch (RFC 9369 4.1): a version 1
+    /// session, resumed with 0-RTT toward a server that prefers version 2, 2,000 octets written on a stream before the
+    /// handshake. The client's first flight carries them in 0-RTT, version 1; the server switches the connection to 2
+    /// (and, the ticket being version 1's, resumes nothing: RFC 9369 5); every 0-RTT packet the client sent is version 1 -
+    /// its 0-RTT keys are the original version's alone, never the negotiated one's.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9369-4.1-9")]
+    public void KeepsZeroRttInTheOriginalVersion()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using var v1Server = new QuicSide(world, true, versions: [QuicApi.V1], maxEarlyData: 16384);
+        using var client = new QuicSide(world, false, versions: [QuicApi.V1, QuicApi.V2]);
+        byte[] session;
+        ulong later;
+        using (var first = new QuicLink(client, v1Server))
+        {
+            first.Run();
+            Assert.True(first.Client.State == QuicApi.StateConnected, first.Describe());
+            session = first.Client.Sessions[0];
+            later = first.Now + 1_000_000;
+        }
+
+        world.Tickets.Server.Now += 1000;
+        world.Tickets.Client.Now += 1000;
+        using var v2Server = new QuicSide(world, true, versions: [QuicApi.V2, QuicApi.V1], maxEarlyData: 16384);
+        using var resumed = new QuicLink(client, v2Server, now: later, session: session, early: true);
+        Assert.Equal(0, resumed.Client.OpenStream());              // something for the 0-RTT packets to carry
+        Assert.Equal(0, resumed.Client.Write(0, new byte[2000]));
+        resumed.Run();
+        Assert.True(resumed.Client.State == QuicApi.StateConnected, resumed.Describe());
+        Assert.Equal(QuicApi.V2, Assert.Single(resumed.Client.Events, e => e.Kind == QuicApi.EventConnected).A);
+        // Every packet of every client datagram, walked by its long header's Length (no key needed): the 0-RTT ones'
+        // versions.
+        var zeroRtt = new List<uint>();
+        var seen = new List<string>();
+        foreach ((bool fromClient, byte[] d) in resumed.Wire)
+        {
+            if (!fromClient)
+            {
+                continue;
+            }
+
+            fixed (byte* p = d)
+            {
+                nuint at = 0;
+                QuicHeaderView view;
+                while (at < (nuint)d.Length && (p[at] & 0x80) != 0 && Native.QuicHeader(p + at, (nuint)d.Length - at, 8, &view) == 0)
+                {
+                    seen.Add($"{view.Type}/{view.Version:x}/{view.Length}");
+                    if (view.Type == 1)
+                    {
+                        zeroRtt.Add(view.Version);
+                    }
+
+                    at += (nuint)view.Length;
+                }
+            }
+        }
+
+        Assert.True(zeroRtt.Count > 0, $"no 0-RTT packet among the client's: {string.Join(" ", seen)}; {resumed.Describe()}");
+        Assert.All(zeroRtt, v => Assert.Equal(QuicApi.V1, v));
     }
 
     /// <summary>

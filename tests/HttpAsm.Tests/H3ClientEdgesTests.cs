@@ -776,13 +776,15 @@ public sealed class H3ClientEdgesTests
     /// speaks version 2 alone answers the client's version 1 Initial with Version Negotiation (RFC 9000 6), which the client
     /// follows only because version 2 is among its own - a client of version 1 alone would find no version in common and
     /// give up (-ECONNREFUSED) -; one that prefers version 2 takes the connection there by a compatible switch (RFC 9368,
-    /// its version_information read). Either way the connection serves the request.
+    /// its version_information read). Either way the connection serves the request - an HTTP/3 server of more than one
+    /// QUIC version (RFC 9369 4's SHOULD), and a client of more than one.
     /// </summary>
     /// <param name="v1Too">Whether the server takes version 1 too, after 2 (the compatible switch); else 2 alone (Version
     /// Negotiation).</param>
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    [Requirement("RFC9369-4-1")]
     public unsafe void OffersVersionTwo(bool v1Too)
     {
         Platform.RequireLinuxX64();

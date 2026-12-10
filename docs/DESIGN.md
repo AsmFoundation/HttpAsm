@@ -9010,6 +9010,33 @@ and the approved architecture review of that day, section 1):
        stacks in both roles; h3spec; Chromium and Firefox; curl; OpenSSL 3.5's QUIC; the fuzzing
        campaign; the benchmarks against quiche, ngtcp2, msquic, OpenSSL, nginx and h2o. Then the
        pause.
+      - **12a, the registry gate** (begun 2026-12-10): M4's 19 documents hold 1,386 rows, of which 742 were named by
+        tests when it began and 644 were open. Each open row is read against the code: proven by a test that names it
+        (an existing one that shows it, or one written for it), or deferred in `specs/deferred-m4.tsv` with its reason
+        (M3's kinds and rules: the first match speaks, stale and idle rules fail), or - where the row shows the code
+        departing from it - the code fixed and a test that fails without the fix. RegistryTests' M4 gate comes with
+        the last part, when no row is left open.
+        - **The first part** (13 documents: RFC 8999, 9204, 9287, 9369, 9406, 9438, 9221, 9959, 9931, and the
+          certificate profile updates RFC 5756, 8813, 9295; 768 rows proven, 51 deferred, 567 open - RFC 9000, 9114,
+          8899, 9001, 7838, 9368 and 9002 left). Two departures, fixed:
+          - *RFC 9931 8* (optimistic transitions in HTTP/1.1): a server rejecting a CONNECT MUST close the connection;
+            ours answered every CONNECT with an error (a 2xx, a tunnel, is refused) and read on, so octets a client
+            sent behind its CONNECT before any answer - a tunnel's - were read as the next request, a smuggled one past
+            whatever forwarded the CONNECT. A CONNECT's connection never persists now (`h1/request.asm`'s persistence
+            rule); `ServerTests.RefusesToStartATunnel`, which held the old behavior, now sends a request in the
+            CONNECT's own write and sees it never answered, over HTTP/1.1 and over HTTP/1.0 asking keep-alive.
+          - *RFC 9287 3.1* (greasing the QUIC bit): an endpoint that receives grease_quic_bit SHOULD send its QUIC
+            bit unpredictable; ours did so only when its own configuration advertised the parameter too
+            (`HTTPASM_QUIC_CF_GREASE_BIT`, which no default sets), so a peer that asked for greasing never got it.
+            The peer's advertisement alone decides it now (`ha_quic_peer_params`); the flag is our own advertisement
+            - taking the peer's bit at 0 - and nothing else. The greasing test covers all four advertisement pairs,
+            and a new one shows a server's next connection, from a client that does not advertise, ungreased.
+          - *Tests written for rows no test showed:* a Version Negotiation acted on whatever its seven unused bits
+            hold (RFC 8999 6); a version switch after a Retry, the Retry's IDs still in the server's parameters (RFC
+            9369 4.1-3); 0-RTT kept in the original version through a switch (4.1-9); a field decoded never-indexed and
+            forwarded through QPACK and HPACK keeping a literal form (RFC 9204 4.5.4, 7.1.3); a DATAGRAM-only packet's
+            acknowledgment delayed (RFC 9221 5.2), DATAGRAM frames past the event array dropped (5.3) and held by the
+            congestion window (5.4); a lowered max_datagram_frame_size refusing 0-RTT (3-6#2).
 
 **After M3, in order:**
 - **M4:** QUIC + HTTP/3 + QPACK (RFC 9000, 9001, 9002, 9114, 9204), and server push, built

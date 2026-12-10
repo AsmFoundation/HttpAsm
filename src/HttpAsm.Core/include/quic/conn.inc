@@ -38,12 +38,13 @@ QF_DONE_OWED        equ 0x00000100  ; a server: HANDSHAKE_DONE to send (RFC 9001
                                     ; (0x00000200, the peer's single reset token until 4c: the
                                     ; peer ID table's PI_TOKEN now)
 QF_PEER_PARAMS      equ 0x00000400  ; the peer's transport parameters read and checked
-QF_GREASE           equ 0x00000800  ; both sides advertised grease_quic_bit: our bit may be 0
+QF_GREASE           equ 0x00000800  ; the peer advertised grease_quic_bit: our bit drawn (RFC 9287 3.1)
 QF_TOKEN_OWED       equ 0x00001000  ; a server: a NEW_TOKEN to send once confirmed
 QF_CLOSE_OWED       equ 0x00002000  ; CONNECTION_CLOSE to send (closing)
 QF_EARLY            equ 0x00004000  ; 0-RTT offered (client) or accepted (server)
 QF_CONNECTED_TOLD   equ 0x00008000  ; the CONNECTED event was given
-QF_PEER_GREASES     equ 0x00010000  ; the peer advertised grease_quic_bit: accept its bit at 0
+QF_PEER_GREASES     equ 0x00010000  ; the peer advertised grease_quic_bit (set with QF_GREASE; the peer's
+                                    ; own bit at 0 is taken by our advertisement, CF_GREASE_BIT, alone)
 QF_HELLO_TAKEN      equ 0x00020000  ; a server: the first ClientHello given to TLS (until then the
                                     ; Initial CRYPTO stream is held whole: its version_information
                                     ; picks the version before TLS builds the flight)

@@ -489,16 +489,25 @@ public sealed class ServerTests
     /// <summary>
     /// CONNECT reaches the handler, but a 2xx answer, which would turn the connection into a
     /// tunnel this server cannot carry yet, is refused (-HTTPASM_ERROR_STATUS, nothing sent);
-    /// the handler answers otherwise (501), and the connection goes on. The writer itself never
-    /// frames a 2xx to CONNECT (H1MessageTests.LeavesOutImpossibleBodies); this keeps the server
-    /// from sending one at all.
+    /// the handler answers otherwise (501) - and (M4 step 12a) that rejection closes the
+    /// connection (RFC 9931 8): a client may send a tunnel's octets right behind its CONNECT,
+    /// before any answer, and read as the next request they would smuggle one past whoever
+    /// forwarded the CONNECT. Here a request rides in the CONNECT's own write: it is never
+    /// answered, the handler never sees it, and the 501 says "Connection: close" before the close.
+    /// An HTTP/1.0 CONNECT asking keep-alive is closed alike. The writer itself never frames a 2xx
+    /// to CONNECT (H1MessageTests.LeavesOutImpossibleBodies); this keeps the server from sending
+    /// one at all. (Before step 12a the connection went on, and this test held it to that.)
     /// </summary>
-    [Fact]
-    [Requirement("RFC9110-9.3.6-6")]
-    public void RefusesToStartATunnel()
+    /// <param name="version">The CONNECT's HTTP version.</param>
+    /// <param name="keepAlive">Its persistence field: HTTP/1.0 asks for keep-alive.</param>
+    [Theory]
+    [InlineData("HTTP/1.1", "")]
+    [InlineData("HTTP/1.0", "Connection: keep-alive\r\n")]
+    [Requirement("RFC9110-9.3.6-6", "RFC9931-8-5")]
+    public void RefusesToStartATunnel(string version, string keepAlive)
     {
         Platform.RequireLinuxX64();
-        int refused = 0;
+        int refused = 0, smuggled = 0;
         using var server = new TestServer(x =>
         {
             if (x.Method == "CONNECT")
@@ -508,15 +517,18 @@ public sealed class ServerTests
                 return;
             }
 
+            Interlocked.Increment(ref smuggled);
             x.Respond(200, "after");
         });
         using var c = new RawConnection(server.Port);
 
-        c.Send("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n");
-        Assert.Equal(501, c.ReadResponse().Status);
-        c.Send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+        c.Send($"CONNECT example.com:443 {version}\r\nHost: example.com:443\r\n{keepAlive}\r\nGET /smuggled HTTP/1.1\r\nHost: t\r\n\r\n");
+        RawResponse response = c.ReadResponse();
 
-        Assert.Equal("after", c.ReadResponse().Text);
+        Assert.Equal(501, response.Status);
+        Assert.Equal("close", response.Field("Connection"));
+        Assert.True(c.ServerClosed(), "the connection outlived a rejected CONNECT");
+        Assert.Equal(0, Volatile.Read(ref smuggled));
         Assert.Equal(ErrorRule.Of(ParseError.Status), refused);    // STATUS's rule code
     }
 
@@ -530,7 +542,7 @@ public sealed class ServerTests
     [Theory]
     [InlineData("HTTP/1.1")]
     [InlineData("HTTP/1.0")]
-    [Requirement("RFC9110-7.8-2#2", "RFC9110-7.8-14#2")]
+    [Requirement("RFC9110-7.8-2#2", "RFC9110-7.8-14#2", "RFC9931-3-5.1")]
     public void IgnoresUpgrades(string version)
     {
         Platform.RequireLinuxX64();

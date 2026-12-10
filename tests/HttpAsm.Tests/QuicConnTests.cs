@@ -560,17 +560,32 @@ public sealed unsafe class QuicConnTests
     /// Incompatible version negotiation (RFC 9000 6, RFC 9368 4): a server that speaks version 2 alone answers a version 1
     /// Initial with Version Negotiation; the client, which offered 2 too, starts again in version 2 and connects, its
     /// check of the server's version_information passing (RFC 9368 4: the server's Available Versions lead to 2).
+    /// (M4 step 12a) Whatever the Version Negotiation's seven unused bits hold (RFC 8999 6: ignored on receipt) - as the
+    /// builder drew them, all 0 (the QUIC bit too), all 1 - the client acts on it the same.
     /// </summary>
-    [Fact]
-    [Requirement("RFC9368-4-9#1")]
-    public void FollowsVersionNegotiation()
+    /// <param name="first">The Version Negotiation's first octet as sent: 0 keeps the builder's.</param>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(0x80)]
+    [InlineData(0xff)]
+    [Requirement("RFC9368-4-9#1", "RFC8999-6-4")]
+    public void FollowsVersionNegotiation(int first)
     {
         Platform.RequireLinuxX64();
         using var world = new QuicWorld();
         using var server = new QuicSide(world, true, versions: [QuicApi.V2]);
         using var client = new QuicSide(world, false, versions: [QuicApi.V1, QuicApi.V2], version: QuicApi.V1);
         using var link = new QuicLink(client, server);
-        link.Gate = d => VersionGate(d, QuicApi.V2);
+        link.Gate = d =>
+        {
+            byte[]? vn = VersionGate(d, QuicApi.V2);
+            if (vn is not null && first != 0)
+            {
+                vn[0] = (byte)first;
+            }
+
+            return vn;
+        };
         link.Run();
         Assert.True(link.Server is not null && link.Client.State == QuicApi.StateConnected
             && link.Server.State == QuicApi.StateConnected, link.Describe());
@@ -639,6 +654,33 @@ public sealed unsafe class QuicConnTests
         static byte[] Hello(IEnumerable<QuicWire.Packet> packets) => packets.SelectMany(p => p.Frames).Where(f => f.Type == 0x06)
             .OrderBy(f => f.V1).SelectMany(f => f.Data!).ToArray();
         Assert.Equal(Hello(before), Hello(after.Take(before.Count)));
+    }
+
+    /// <summary>
+    /// (M4 step 12a) A Retry, then a compatible switch (RFC 9369 4.1): the server prefers version 2, the client starts in
+    /// version 1 offering 2 too. The Retry comes in version 1, the client's Initial goes again in version 1 with its token,
+    /// and the server switches to version 2 - and still names the Retry and the original IDs in its transport parameters
+    /// (RFC 9000 7.3), which the client checks against the Retry it took: it connects, in version 2, the wire holding the
+    /// Retry and version 2 packets after it.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9369-4.1-3")]
+    public void SwitchesVersionAfterARetry()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using var server = new QuicSide(world, true, versions: [QuicApi.V2, QuicApi.V1]);
+        using var client = new QuicSide(world, false, versions: [QuicApi.V1, QuicApi.V2], version: QuicApi.V1);
+        using var link = new QuicLink(client, server);
+        link.Gate = d => RetryGate(link, d);
+        link.Run();
+        Assert.True(link.Server is not null && link.Client.State == QuicApi.StateConnected
+            && link.Server.State == QuicApi.StateConnected, link.Describe());
+        Assert.Equal(QuicApi.V2, Assert.Single(link.Client.Events, e => e.Kind == QuicApi.EventConnected).A);
+        List<Seen> wire = Judge(link, validated: true);
+        int retry = wire.FindIndex(d => !d.FromClient && QuicModel.ReadHeader(d.Datagram, 8)!.Type == 4);
+        Assert.True(retry > 0, link.Describe());
+        Assert.Contains(wire.Skip(retry + 1), d => !d.FromClient && QuicModel.ReadHeader(d.Datagram, 8)!.Version == QuicApi.V2);
     }
 
     /// <summary>
@@ -880,11 +922,14 @@ public sealed unsafe class QuicConnTests
     }
 
     /// <summary>
-    /// The greased QUIC bit (RFC 9287): with both sides advertising grease_quic_bit, each side's packets from the moment
-    /// it knows the peer's parameters carry the bit its own generator draws - xorshift64 from the eight octets its setup
-    /// drew (scripted here, so the test knows them), one step a packet, bit 38 - and every packet before that moment the
-    /// bit 1 (3: an endpoint MUST NOT clear it before it knows); the peer takes them all (3-2). A side whose peer did not
-    /// advertise it keeps the bit 1 throughout.
+    /// The greased QUIC bit (RFC 9287): a side whose peer advertised grease_quic_bit carries, from the moment it knows the
+    /// peer's parameters, the bit its own generator draws - xorshift64 from the eight octets its setup drew (scripted here,
+    /// so the test knows them), one step a packet, bit 38: unpredictable to anyone else (3.1-1) - and every packet before
+    /// that moment the bit 1 (3.1-6: not cleared before it knows; a server's packets, then, until it has processed the
+    /// client's parameters, 3.1-5; a client's Initials, Handshake and 0-RTT packets, which no token of ours ever lets
+    /// clear it, 3.1-3); the peer takes them all (3-2: it advertised taking them). A side whose peer did not advertise it
+    /// keeps the bit 1 throughout, whatever it advertised itself. (M4 step 12a: greasing waited for the side's own
+    /// advertisement too - CF_GREASE_BIT, off by default - before RFC 9287 3.1-1 was read row by row.)
     /// </summary>
     /// <param name="clientGreases">The client advertises grease_quic_bit.</param>
     /// <param name="serverGreases">The server does.</param>
@@ -892,8 +937,9 @@ public sealed unsafe class QuicConnTests
     [InlineData(true, true)]
     [InlineData(true, false)]
     [InlineData(false, true)]
-    [Requirement("RFC9287-3-2")]
-    public void GreasesTheQuicBitWhenBothAdvertiseIt(bool clientGreases, bool serverGreases)
+    [InlineData(false, false)]
+    [Requirement("RFC9287-3-2", "RFC9287-3.1-1", "RFC9287-3.1-6", "RFC9287-3.1-5#1", "RFC9287-3.1-3#2")]
+    public void GreasesTheQuicBitWhenThePeerAdvertisesIt(bool clientGreases, bool serverGreases)
     {
         Platform.RequireLinuxX64();
         // a seed whose first draw clears the bit (found by walking seeds from 1: deterministic), each side's own
@@ -928,11 +974,12 @@ public sealed unsafe class QuicConnTests
         Assert.True(link.Client.State == QuicApi.StateConnected && link.Server!.State == QuicApi.StateConnected, link.Describe());
         Assert.Equal(8, client.Random.Lengths[0]);              // the setup's draw came first: the seed
         Assert.Equal(8, server.Random.Lengths[0]);
-        List<Seen> wire = Judge(link, greased: clientGreases && serverGreases);
+        List<Seen> wire = Judge(link, greased: clientGreases || serverGreases);
         foreach (bool fromClient in new[] { true, false })
         {
             List<int> bits = wire.Where(d => d.FromClient == fromClient).SelectMany(d => d.Packets).Select(p => p.First & 0x40).ToList();
-            if (!(clientGreases && serverGreases))
+            bool peerAdvertised = fromClient ? serverGreases : clientGreases;
+            if (!peerAdvertised)
             {
                 Assert.All(bits, b => Assert.Equal(0x40, b));
                 continue;
@@ -949,5 +996,48 @@ public sealed unsafe class QuicConnTests
             Assert.True(found >= 0, $"{(fromClient ? "client" : "server")} bits {string.Join("", bits.Select(b => b == 0 ? '0' : '1'))}");
             Assert.Contains(0, bits);
         }
+    }
+
+    /// <summary>
+    /// (M4 step 12a) A server greases a connection's QUIC bit by that connection's parameters alone (RFC 9287 3.1-5): after
+    /// a connection whose client advertised grease_quic_bit - the server's bits drawn there, its first draw scripted to
+    /// clear the bit -, the same server's next connection, from a client that does not advertise it, keeps every bit 1.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9287-3.1-5#2")]
+    public void GreasesByEachConnectionsOwnParameters()
+    {
+        Platform.RequireLinuxX64();
+        // a seed whose first xorshift64 step clears bit 38 (the greasing test's search)
+        ulong seed = 1;
+        while (true)
+        {
+            ulong x = seed | 1;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            if (((x >> 32) & 0x40) == 0)
+            {
+                break;
+            }
+
+            seed++;
+        }
+
+        using var world = new QuicWorld();
+        using var server = new QuicSide(world, true, random: new RandomScript().Then(BitConverter.GetBytes(seed)));
+        using var greasing = new QuicSide(world, false, flags: QuicApi.CfGreaseBit);
+        using (var first = new QuicLink(greasing, server))
+        {
+            first.Run();
+            Assert.True(first.Client.State == QuicApi.StateConnected, first.Describe());
+            Assert.Contains(Judge(first, greased: true).Where(d => !d.FromClient).SelectMany(d => d.Packets), p => (p.First & 0x40) == 0);
+        }
+
+        using var plain = new QuicSide(world, false);
+        using var second = new QuicLink(plain, server);
+        second.Run();
+        Assert.True(second.Client.State == QuicApi.StateConnected, second.Describe());
+        Assert.All(Judge(second).Where(d => !d.FromClient).SelectMany(d => d.Packets), p => Assert.Equal(0x40, p.First & 0x40));
     }
 }

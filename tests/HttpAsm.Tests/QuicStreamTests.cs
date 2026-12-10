@@ -430,10 +430,10 @@ public sealed unsafe class QuicStreamTests
     /// DATAGRAM frames (RFC 9221): both sides take frames of up to 1,200 octets; the client's five datagrams - empty, small,
     /// the largest a packet holds - arrive in order as DATAGRAM events (5-2), in 1-RTT packets (5-3, 6-1), numbered 0 to 4
     /// by the sender; one larger than the server's max_datagram_frame_size is refused (3-3#2); a side whose peer took none
-    /// refuses them all (3-3#1).
+    /// refuses them all (3-3#1). Each goes at the client's next send (5-1: as soon as the window allows).
     /// </summary>
     [Fact]
-    [Requirement("RFC9221-3-3#1", "RFC9221-3-3#2", "RFC9221-5-2", "RFC9221-5-3", "RFC9221-6-1")]
+    [Requirement("RFC9221-3-3#1", "RFC9221-3-3#2", "RFC9221-5-2", "RFC9221-5-3", "RFC9221-6-1", "RFC9221-5-1#1")]
     public void SendsDatagramsTheyTake()
     {
         Platform.RequireLinuxX64();
@@ -462,6 +462,112 @@ public sealed unsafe class QuicStreamTests
         using var plain = new QuicSide(world, true);
         using QuicLink none = Connected(plain, client);
         Assert.Equal(-1, none.Client.SendDatagram("y"u8.ToArray()));
+    }
+
+    /// <summary>
+    /// (M4 step 12a) A packet of DATAGRAM frames alone is acknowledged as any ack-eliciting packet is, which RFC 9221 5.2
+    /// asks receivers to support delaying: one such packet, on an idle connection, draws no ACK from the server at once -
+    /// its send is empty - and one within the server's max_ack_delay (25 ms) of its arrival.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9221-5.2-1")]
+    public void DelaysTheAcknowledgmentOfDatagramsAlone()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        QuicParams datagrams = QuicSide.DefaultParams();
+        datagrams.MaxDatagramFrameSize = 1200;
+        datagrams.Present |= 1UL << 0x20;
+        using var server = new QuicSide(world, true, parameters: datagrams);
+        using var client = new QuicSide(world, false, parameters: datagrams);
+        using QuicLink link = Connected(server, client);
+        Assert.Equal(0, link.Client.SendDatagram("alone"u8.ToArray()));
+        byte[] packet = Assert.Single(link.Client.Send(link.Now));
+        link.Server!.Receive(packet, link.Now);
+        Assert.Single(link.Server.Events, e => e.Kind == QuicApi.EventDatagram);
+        Assert.Empty(link.Server.Send(link.Now));                  // not at once
+        ulong due = link.Server.TimerDeadline();
+        Assert.InRange(due, link.Now + 1, link.Now + 25_000);       // the delayed acknowledgment's timer
+        link.Server.Expire(due);
+        byte[] answer = Assert.Single(link.Server.Send(due));       // the acknowledgment: nothing else is owed
+        link.Client.Receive(answer, due);
+        Assert.Equal(QuicApi.StateConnected, link.Client.State);
+    }
+
+    /// <summary>
+    /// (M4 step 12a) A DATAGRAM frame that finds no room in the receive call's event array is dropped (RFC 9221 5.3: a
+    /// receiver MAY drop what it cannot process): six datagrams in one packet, taken with the smallest array the library
+    /// asks for (HTTPASM_QUIC_EVENTS_MIN, 8: its reserve of four kept for the connection's own events) - four come in the
+    /// slots below the reserve, two are dropped, and the connection goes on (the next datagram taken).
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9221-5.3-2")]
+    public void DropsDatagramsPastTheEventsRoom()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        QuicParams datagrams = QuicSide.DefaultParams();
+        datagrams.MaxDatagramFrameSize = 1200;
+        datagrams.Present |= 1UL << 0x20;
+        using var server = new QuicSide(world, true, parameters: datagrams);
+        using var client = new QuicSide(world, false, parameters: datagrams);
+        using QuicLink link = Connected(server, client);
+        for (int i = 0; i < 6; i++)
+        {
+            Assert.Equal(i, link.Client.SendDatagram([(byte)i]));
+        }
+
+        byte[] packet = Assert.Single(link.Client.Send(link.Now));
+        List<QuicSeen> taken = link.Server!.Receive(packet, link.Now, capacity: 8);
+        Assert.True(taken.Count(e => e.Kind == QuicApi.EventDatagram) == 4,
+            $"events: {string.Join(", ", taken.Select(e => $"{e.Kind}/{e.Flags}"))}");
+        Assert.Equal(new byte[][] { [0], [1], [2], [3] }, taken.Where(e => e.Kind == QuicApi.EventDatagram).Select(e => e.Data!));
+        Assert.Equal(QuicApi.StateConnected, link.Server.State);
+        Assert.Equal(6, link.Client.SendDatagram([6]));
+        link.Run();
+        Assert.Contains(link.Server.Events, e => e.Kind == QuicApi.EventDatagram && e.Data is [6]);
+        Assert.DoesNotContain(link.Server.Events, e => e.Kind == QuicApi.EventDatagram && e.Data is [4] or [5]);
+        Assert.Equal(QuicApi.StateConnected, link.Client.State);
+    }
+
+    /// <summary>
+    /// (M4 step 12a) DATAGRAM frames wait for the congestion window like data (RFC 9221 5.4): the client fills its window
+    /// with a stream's data, none of it acknowledged, and queues a datagram - its next send holds it, and the datagram
+    /// goes only once the server's acknowledgments open the window, arriving after all.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9221-5.4-1#1")]
+    public void HoldsDatagramsForTheCongestionWindow()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        QuicParams datagrams = QuicSide.DefaultParams();
+        datagrams.MaxDatagramFrameSize = 1200;
+        datagrams.Present |= 1UL << 0x20;
+        using var server = new QuicSide(world, true, parameters: datagrams);
+        using var client = new QuicSide(world, false, parameters: datagrams);
+        using QuicLink link = Connected(server, client);
+        link.ServerConsumes = true;
+        Assert.Equal(0, link.Client.OpenStream());
+        Assert.Equal(0, link.Client.Write(0, new byte[200_000]));
+        var held = new List<byte[]>();
+        for (List<byte[]> more = link.Client.Send(link.Now); more.Count > 0; more = link.Client.Send(link.Now))
+        {
+            held.AddRange(more);
+        }
+
+        Assert.NotEmpty(held);                                      // the window's worth, then nothing more
+        Assert.Equal(0, link.Client.SendDatagram("waits"u8.ToArray()));
+        Assert.Empty(link.Client.Send(link.Now));                   // the window is full: the datagram waits too
+        foreach (byte[] d in held)
+        {
+            link.Cross(true, d);
+        }
+
+        Assert.DoesNotContain(link.Server!.Events, e => e.Kind == QuicApi.EventDatagram);
+        link.Run();
+        Assert.Contains(link.Server.Events, e => e.Kind == QuicApi.EventDatagram && e.Data is not null
+            && e.Data.AsSpan().SequenceEqual("waits"u8));
     }
 
     /// <summary>A first connection that leaves the client a session allowing 0-RTT (its server's tickets carry
@@ -546,20 +652,37 @@ public sealed unsafe class QuicStreamTests
     /// session but refuses the early data, processing none of it (4.6.2-2#1); the client's
     /// CONNECTED says REJECTED, and every stream it opened is gone - reset with its state (4.6.2-3): a write to stream 0
     /// is refused, and the next stream it opens is stream 0 again, whose data then reaches the server in 1-RTT; nothing
-    /// more goes in 0-RTT (5.6-7).
+    /// more goes in 0-RTT (5.6-7). (M4 step 12a) Raised initial_max_data, or a max_datagram_frame_size lowered from 1,200
+    /// to 1,000: either refuses - a server accepts 0-RTT only with every parameter the ticket's connection sent, so the
+    /// datagram size it then sends is never below that one's (RFC 9221 3).
     /// </summary>
-    [Fact]
-    [Requirement("RFC9001-4.6.2-3", "RFC9001-4.6.2-2#1", "RFC9001-5.6-7", "RFC9000-7.4.1-6#2", "RFC9000-7.4.1-11")]
-    public void ResetsEveryStreamWhen0RttIsRefused()
+    /// <param name="changed">Which parameter the second server has otherwise.</param>
+    [Theory]
+    [InlineData("initial_max_data")]
+    [InlineData("max_datagram_frame_size")]
+    [Requirement("RFC9001-4.6.2-3", "RFC9001-4.6.2-2#1", "RFC9001-5.6-7", "RFC9000-7.4.1-6#2", "RFC9000-7.4.1-11", "RFC9221-3-6#2")]
+    public void ResetsEveryStreamWhen0RttIsRefused(string changed)
     {
         Platform.RequireLinuxX64();
         using var world = new QuicWorld();
-        using var server = new QuicSide(world, true, maxEarlyData: 16384);
+        QuicParams first = QuicSide.DefaultParams();
+        QuicParams second = QuicSide.DefaultParams();
+        if (changed == "initial_max_data")
+        {
+            second.InitialMaxData = 2 << 20;
+        }
+        else
+        {
+            first.MaxDatagramFrameSize = 1200;
+            first.Present |= 1UL << 0x20;
+            second.MaxDatagramFrameSize = 1000;
+            second.Present |= 1UL << 0x20;
+        }
+
+        using var server = new QuicSide(world, true, maxEarlyData: 16384, parameters: first);
         using var client = new QuicSide(world, false);
         (byte[] session, ulong later) = Session(world, server, client);
-        QuicParams changed = QuicSide.DefaultParams();
-        changed.InitialMaxData = 2 << 20;
-        using var other = new QuicSide(world, true, maxEarlyData: 16384, parameters: changed);
+        using var other = new QuicSide(world, true, maxEarlyData: 16384, parameters: second);
         using var link = new QuicLink(client, other, now: later, session: session, early: true) { ServerConsumes = true };
         link.Client.AutoConsume = true;
         Assert.Equal(0, link.Client.OpenStream());

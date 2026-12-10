@@ -1,0 +1,53 @@
+# deferred-m4.tsv - the requirement rows milestone 4 does not prove, and why.
+#
+# RegistryTests.AccountsForEveryM4Row is the gate of M4's documents (docs/DESIGN.md, M4 step 12a): every row of
+# every document specs/documents.json assigns to M4 - QUIC (RFC 9000, 9001, 9002, 8999, 9369, 9368, 9287, 9221),
+# its congestion control (RFC 9438 CUBIC, RFC 9406 HyStart++, RFC 9959 Careful Resume) and path MTU discovery
+# (RFC 8899), HTTP/3 and QPACK (RFC 9114, 9204), Alt-Svc (RFC 7838), RFC 9931's optimistic transitions in
+# HTTP/1.1, and three certificate profile updates pinned with them (RFC 5756, 8813, 9295) - is either named by a
+# test ([Requirement]) or matched by a rule here. The rules' semantics are deferred.tsv's: the first match wins,
+# so narrow rules come before broad ones; stale rules fail the gate (an exact id a test proves; a rule that is the
+# first match of no unproven row).
+#
+# Columns (tab-separated): match (a row id, or a glob with * over ids), actor (empty: any),
+# keyword (empty: any), milestone (where the work belongs), reason.
+#
+# Milestones and kinds as in deferred.tsv: M5 (the .NET interfaces), M6 (what "complete" is decided to include -
+# here WebSocket, MASQUE's CONNECT-UDP and CONNECT-IP, CONNECT tunnels), option (a MAY/OPTIONAL or a mechanism
+# this library does not take; the reason says what it does instead), design (met by construction, nothing a test
+# could observe), spec (addressed to specification authors), app (the caller's - or, for a certificate's content,
+# its issuer's: this library issues no certificates).
+#
+# match	actor	keyword	milestone	reason
+# ---- RFC 9931 (security considerations for optimistic protocol transitions in HTTP/1.1)
+RFC9931-6.2-2.1			M6	a WebSocket client's rule: the client opens no WebSocket (RFC 6455's upgrade, RFC 8441, RFC 9220 are M6's)
+RFC9931-6.3-*			M6	a connect-udp client's (MASQUE, RFC 9298): the client proxies no UDP yet - M6's
+RFC9931-8-2			M6	a proxy client's: the client sends no CONNECT on anyone's behalf (CONNECT tunnels are M6's)
+RFC9931-8-7			option	the mitigation is never disabled: a CONNECT's connection never persists (h1/request.asm), since the server cannot know a client waits for a 2xx before it sends a tunnel's octets
+# ---- RFC 9438 (CUBIC), RFC 9406 (HyStart++), RFC 9959 (Careful Resume): decided in M4 step 5c/5d (docs/DESIGN.md)
+RFC9438-4.7-5			option	fast convergence stays on: a connection cannot tell that it is the only flow on its path, and one wrongly off yields bandwidth slower when others come
+RFC9438-4.9.1-1#*			option	QUIC has no spurious timeouts to detect (RFC 9438 4.9's own words): its probe timeout sends probes and declares nothing lost, so nothing is undone
+RFC9438-4.9.2-1			option	spurious losses are not detected: a packet declared lost releases its record and leaves the ring (quic_loss.asm), so a late acknowledgment of it is not seen
+RFC9438-4.9.2-3			option	nothing is saved for a restoration (4.9.2-1's detection is not taken)
+RFC9438-4.9.2-5			option	no restoration: spurious losses are not detected (4.9.2-1)
+RFC9438-4.9.2-7			option	no restoration, so no values kept to continue with (4.9.2-1)
+RFC9406-4.3-3			option	the constants are RFC 9406 4.3's own (MIN_RTT_THRESH 4 ms, MAX_RTT_THRESH 16 ms, MIN_RTT_DIVISOR 8, N_RTT_SAMPLE 8, CSS_GROWTH_DIVISOR 4, CSS_ROUNDS 5), untuned: the simulator of step 5e measures the controllers with them
+RFC9406-4.3-11#2			option	no HyStart++ after an idle period: it runs for the initial slow start alone (4.3-11#1, a new path's included)
+RFC9959-C.3-1			option	BBR's rule: the controllers are NewReno and CUBIC (RFC 9002, 9438); there is no BBR, and no Drain state to measure rates in
+# ---- RFC 5756 (RSAES-OAEP and RSASSA-PSS parameters), RFC 8813 (ECC public keys), RFC 9295 (Ed25519, Ed448, X25519,
+# X448): updates of certificate profiles, pinned with M4 - their CAs' rules as RFC 4055's own (deferred-m2.tsv)
+RFC5756-2-p7#2			app	a CA's choice (an end entity's id-RSASSA-PSS key with or without parameters); the reader takes both (CertificateVerifyTests.ReadsPssPublicKeysAndTheirParameters)
+RFC5756-2-p*			app	CAs' rules for issuing PSS-signed certificates and CRLs (the parameters they publish and sign under): the library issues neither; it validates them (a PSS signatureAlgorithm without parameters refused: 2-p6, RFC 4055 3.1-p1#2)
+RFC5756-3-p*			option	id-RSAES-OAEP keys are not used: their public key infos are refused (CertificateTests.RefusesPublicKeyInfosThatBreakARule), so neither a CA's OAEP parameters nor a user's defaults apply
+RFC5756-4-p*			option	id-RSAES-OAEP is not used (see RFC5756-3-p*): the library encrypts with no RSA key, and refuses OAEP public keys
+RFC8813-3-*			app	addressed to CAs (an EC key's keyUsage bits); the library holds the bits it uses: a TLS leaf's digitalSignature (TlsValidationTests.EndsTheHandshakeWithEachReasonsAlert), a CA's keyCertSign (PathTests.RequiresKeyCertSign), a CRL issuer's cRLSign (CrlTests)
+RFC9295-3-*			app	addressed to CAs (the keyUsage bits of X25519, X448, Ed25519 and Ed448 keys); the library holds the bits it uses: a TLS leaf's digitalSignature, a CA's keyCertSign (PathTests.RequiresKeyCertSign), a CRL issuer's cRLSign (CrlTests) - and takes no X25519 or X448 key in a certificate (keys.asm: they sign nothing)
+# ---- RFC 9221 (unreliable datagrams)
+RFC9221-3-5			app	each side's max_datagram_frame_size is its own configuration's (params.max_datagram_frame_size): an application that wants datagrams one way sets it on one side
+RFC9221-3-7			spec	addressed to application protocols that use datagrams; HTTP/3 uses none in M4 (HTTP Datagrams, RFC 9297, are M6's)
+RFC9221-5.2-3			option	not taken: a datagram is sent once and lost with its packet (httpasm_quic_datagram_send), and no event tells the application of the loss
+RFC9221-5.2-4			option	not taken: no event tells the application that a datagram was acknowledged
+RFC9221-5.4-1#2			option	not taken: a datagram held by the congestion window waits in its queue (RFC9221-5.4-1#1's first choice), never dropped there, so there is nothing to notify
+# ---- RFC 9287 (greasing the QUIC bit)
+RFC9287-3.1-3#1			option	not taken: a client keeps the QUIC bit 1 until it has the server's parameters in this connection, whatever token it holds
+RFC9287-3.2-2			spec	addressed to the authors of extensions that give the bit a meaning; none is implemented

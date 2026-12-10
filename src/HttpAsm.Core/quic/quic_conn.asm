@@ -2334,13 +2334,13 @@ ha_quic_peer_params:
     jz      .migration_done
     or      dword [rbx + ha_quic_conn.flags], QF_NO_MIGRATION
 .migration_done:
+    ; grease_quic_bit from the peer: our QUIC bit unpredictable from now on (RFC 9287 3.1's SHOULD), whether or not we
+    ; advertised it ourselves - that only says whether we take the peer's bit at 0 (quic_recv.asm). (M4 step 12a:
+    ; greasing waited for our own HTTPASM_QUIC_CF_GREASE_BIT too, which nothing set by default - so a peer that asked
+    ; for it never got it.)
     bt      qword [r12 + httpasm_quic_params.present], HTTPASM_QUIC_TP_GREASE_BIT
     jnc     .grease_done
-    or      dword [rbx + ha_quic_conn.flags], QF_PEER_GREASES
-    mov     rax, [rbx + ha_quic_conn.config]
-    test    dword [rax + httpasm_quic_config.flags], HTTPASM_QUIC_CF_GREASE_BIT
-    jz      .grease_done
-    or      dword [rbx + ha_quic_conn.flags], QF_GREASE
+    or      dword [rbx + ha_quic_conn.flags], QF_PEER_GREASES | QF_GREASE
 .grease_done:
     ; (4d) The idle timeout both announced: the smaller of the non-zero ones (RFC 9000 10.1) - ours
     ; stays when the peer's is 0, the peer's is taken when ours is.

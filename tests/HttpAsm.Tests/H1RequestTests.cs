@@ -402,7 +402,7 @@ public sealed class H1RequestTests
     [InlineData("OPTIONS * HTTP/1.1", true)]
     [InlineData("GET * HTTP/1.1", false)]
     [InlineData("OPTIONS *x HTTP/1.1", false)]
-    [Requirement("RFC9112-3.2-2", "RFC9112-3.2.3-2", "RFC9112-3.2.4-2", "RFC9110-9.3.6-4", "RFC9110-7.1-6")]
+    [Requirement("RFC9112-3.2-2", "RFC9112-3.2.3-2", "RFC9112-3.2.4-2", "RFC9110-9.3.6-4", "RFC9110-7.1-6", "RFC9931-3-7.1")]
     public void MatchesTheTargetFormToTheMethod(string line, bool accepted)
     {
         Platform.RequireLinuxX64();

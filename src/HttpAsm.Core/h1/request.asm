@@ -43,7 +43,10 @@
 ;     501 (RFC 9112 6.1).
 ;   - Expect: 100-continue is flagged; any other expectation is 417 (RFC 9110 10.1.1 MAY).
 ;   - Persistence (RFC 9112 9.3): HTTP/1.1 persists unless Connection: close; HTTP/1.0 only with
-;     keep-alive.
+;     keep-alive. (M4 step 12a) Never after CONNECT: the server answers every CONNECT with an
+;     error (a 2xx, a tunnel, is refused: exchange.asm), and a server rejecting a CONNECT closes the
+;     connection (RFC 9931 8) - a client may have sent a tunnel's octets after it optimistically,
+;     which read as the next request would smuggle one past whoever forwarded the CONNECT.
 ; Every refusal answers with its status and closes the connection; httpasm_request.error says
 ; which rule refused it.
 ; =============================================================================
@@ -1462,6 +1465,10 @@ httpasm_h1_parse_request:
     or      edx, HTTPASM_REQUEST_CLOSE
     jmp     .persistence_done               ; close wins over everything (RFC 9112 9.6)
 .f5:
+    ; (M4 step 12a) A CONNECT's connection never persists (RFC 9931 8; the file's header says why): its answer, always
+    ; an error, closes it, and nothing after the request's head is read as another request.
+    cmp     word [r14 + httpasm_request.method_id], HTTPASM_METHOD_CONNECT
+    je      .persistence_done
     ; Persistence (RFC 9112 9.3): HTTP/1.1 persists; HTTP/1.0 only with keep-alive.
     cmp     ecx, 11
     je      .persists

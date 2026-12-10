@@ -367,7 +367,7 @@ public sealed unsafe class CertificateVerifyTests
     /// <summary>
     /// What breaks an algorithm's rules answers -1 (never 0, never -4), over signatures that would
     /// otherwise verify: ECDSA with parameters (RFC 5758 3.2: absent), PKCS #1 with parameters other
-    /// than NULL, PSS without parameters (RFC 4055 3.1: present) or with parameters that are not its
+    /// than NULL, PSS without parameters (RFC 4055 3.1, as RFC 5756 2 restates it: present) or with parameters that are not its
     /// SEQUENCE - fields out of order, twice, numbered past [3], primitive, holding two elements, a
     /// negative, nine-octet or malformed salt, a trailerField other than 1 (0, 2, 256), followed by more
     /// or malformed, a hash with parameters other than NULL, MGF1 without its HashAlgorithm, the
@@ -384,7 +384,7 @@ public sealed unsafe class CertificateVerifyTests
     /// </summary>
     [Fact]
     [Requirement("RFC8017-C-p14#2", "RFC8017-C-p15#2", "RFC8017-C-p19#2", "RFC4055-6-p16#2", "RFC4055-6-p18#2", "RFC4055-3.1-p1#2",
-        "RFC4055-5-p14#1", "RFC8410-6-p3", "RFC9846-4.3.3-7.10.1#3", "RFC8017-C-p29#2", "RFC4055-6-p22#2")]
+        "RFC4055-5-p14#1", "RFC8410-6-p3", "RFC9846-4.3.3-7.10.1#3", "RFC8017-C-p29#2", "RFC4055-6-p22#2", "RFC5756-2-p6")]
     public void RefusesMalformedAlgorithmsAndSignatures()
     {
         Platform.RequireLinuxX64();

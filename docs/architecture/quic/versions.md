@@ -31,9 +31,11 @@ its connect.
 
 ## Greasing the QUIC bit
 
-RFC 9287 lets endpoints that both advertise `grease_quic_bit` send packets with the QUIC bit - the second bit
-of every header, fixed to 1 in RFC 9000 - set at random, so middleboxes cannot come to rely on it.
-`HTTPASM_QUIC_CF_GREASE_BIT` advertises it, and greases our packets once the peer advertised it too.
+RFC 9287 lets an endpoint that advertises `grease_quic_bit` take packets whose QUIC bit - the second bit of
+every header, fixed to 1 in RFC 9000 - is 0, and asks its peer to set that bit at random, so middleboxes cannot
+come to rely on it. Our packets carry a random bit from the moment the peer's parameters say it advertised it, and
+a 1 before that and toward any peer that did not. `HTTPASM_QUIC_CF_GREASE_BIT` is our own advertisement: with it,
+the connection takes the peer's packets whose bit is 0.
 
 ## The invariants
 

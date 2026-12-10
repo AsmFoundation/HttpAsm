@@ -1471,9 +1471,9 @@ ha_quic_packet_out:
     pop     r12
     ret
 
-; .grease: al the first octet. When the QUIC Bit is greased (both sides advertised
-; grease_quic_bit: RFC 9287 3), its 0x40 drawn from the connection's xorshift64 state, a fresh
-; value per packet so that no observer can count on it. Clobbers rcx, rdx.
+; .grease: al the first octet. When the QUIC Bit is greased (the peer advertised grease_quic_bit:
+; RFC 9287 3.1), its 0x40 drawn from the connection's xorshift64 state, a fresh value per packet
+; so that no observer can count on it. Clobbers rcx, rdx.
 .grease:
     test    dword [rbx + ha_quic_conn.flags], QF_GREASE
     jz      .greased

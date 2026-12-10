@@ -45,7 +45,9 @@ and a v2 version SSE4.2 (see [CPU tiers](../cpu-tiers.md)).
   behind it: answers leave in order.
 - **Back-pressure:** while more than 1 MiB of output waits to be sent, the connection is not read.
 - **Persistence:** a connection stays open after an answer unless the request asked to close it, or is
-  HTTP/1.0 without keep-alive (RFC 9112 9.3).
+  HTTP/1.0 without keep-alive (RFC 9112 9.3), or is a CONNECT: every CONNECT is answered with an error, and a
+  server that rejects one closes the connection (RFC 9931 8), so octets a client sent behind it - a tunnel's,
+  before any answer - are never read as the next request.
 - **A 505** says which versions the server speaks - "HTTP/1.1, and HTTP/2 with prior knowledge" - not only
   that it refused one.
 
