@@ -312,6 +312,50 @@ public sealed unsafe class XdpFrameTests
         Assert.Equal(0, Parse(built).Status);
     }
 
+    /// <summary>
+    /// The carries the sums add back, forced: the IPv6 pseudo-header's four address qwords are summed with every carry
+    /// out of 64 bits added back, and so are UDP's words after them - carries random addresses meet about once in 2^32
+    /// datagrams, where a lost one is a checksum one off. Four paths: every address qword all ones (each add of the
+    /// pseudo-header's chain carries; built only - such addresses are multicast, which the parser refuses); qwords just
+    /// under 2^64 (each add carries, the addresses unicast: built and read back); a pseudo-header that sums to just under
+    /// 2^64 before UDP's words (the ports' add carries, in the builder, and the length's in the parser); and one solved
+    /// so the builder's last add - the pseudo-header's length word - is the one that carries: the sum S before UDP's
+    /// words is 2^64 - P - 2L, P the ports' dword (443 to 50000: 0x50C3BB01 read little-endian) and L the length's word
+    /// (108 octets: 0x6C00), so S + P and S + P + L stay under 2^64 and S + P + 2L reaches it. Each frame is the model's
+    /// octet for octet, and the unicast ones read back to their path.
+    /// </summary>
+    /// <param name="local">The sender's address qwords, little-endian.</param>
+    /// <param name="remote">The receiver's.</param>
+    /// <param name="unicast">Whether the parser must take it back (not for the all-ones multicast addresses).</param>
+    [Theory]
+    [InlineData(new[] { ulong.MaxValue, ulong.MaxValue }, new[] { ulong.MaxValue, ulong.MaxValue }, false)]
+    [InlineData(new[] { 0xFFFFFFFFFFFFFFEFul, ulong.MaxValue }, new[] { 0xFFFFFFFFFFFFFFFEul, ulong.MaxValue }, true)]
+    [InlineData(new[] { ulong.MaxValue - 0x1113, 1ul }, new[] { 1ul, 1ul }, true)]
+    [InlineData(new[] { 0xFFFFFFFFAF3B5BFCul, 1ul }, new[] { 1ul, 1ul }, true)]
+    public void BuildsAndReadsChecksumsWhoseSumsCarry(ulong[] local, ulong[] remote, bool unicast)
+    {
+        Platform.RequireLinuxX64();
+        var sender = new Ends(Qwords(local), 443, Qwords(remote), 50000);
+        byte[] payload = Seeded(100, 9);
+        byte[] built = Build(sender, SenderMac, ReceiverMac, payload, 0);
+        Assert.Equal(Convert.ToHexString(Model(sender, SenderMac, ReceiverMac, payload, 0)), Convert.ToHexString(built));
+        if (unicast)
+        {
+            (int status, XdpFrameView view) = Parse(built);
+            Assert.Equal(0, status);
+            AssertView(view, sender, SenderMac, ReceiverMac, 0, Ipv6Headers, payload.Length);
+        }
+
+        // An IPv6 address from its two qwords, little-endian (the order the sums read them in).
+        static IPAddress Qwords(ulong[] q)
+        {
+            byte[] octets = new byte[16];
+            BinaryPrimitives.WriteUInt64LittleEndian(octets, q[0]);
+            BinaryPrimitives.WriteUInt64LittleEndian(octets.AsSpan(8), q[1]);
+            return new IPAddress(octets);
+        }
+    }
+
     /// <summary>The refusal cases' names, for <see cref="RefusesMalformedFrames"/>.</summary>
     /// <returns>Every name of <see cref="Refusals"/>.</returns>
     public static TheoryData<string> RefusalNames()

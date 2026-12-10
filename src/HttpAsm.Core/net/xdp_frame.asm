@@ -337,29 +337,35 @@ httpasm_xdp_frame_parse:
     ret
 .end:
 
-; XF_UDP_HEADER: the UDP header at r9 - the path's (r10) local port as its source, remote port as its destination,
-; r11d (the datagram's octets) as its length, the checksum 0 until XF_UDP_CHECKSUM fills it. Clobbers eax, ecx.
-%macro XF_UDP_HEADER 0
-    movzx   eax, word [r10 + httpasm_quic_path.local + httpasm_quic_address.port]
-    rol     ax, 8
-    movzx   ecx, word [r10 + httpasm_quic_path.remote + httpasm_quic_address.port]
+; XF_UDP: the UDP header at r9 written and its checksum computed - the path's (r10) local port as the source, its
+; remote port as the destination, r11d (the datagram's octets) as the length - over rax (the pseudo-header's addresses
+; and protocol, summed by the caller), the length twice (the header's word and the pseudo-header's: the same two
+; octets), the ports, and the payload (r8d octets at r9 + 8: the caller's, stored long before this call). The header's
+; own words are summed from the registers that write them, never loaded back: a qword load of the two dwords just
+; stored spans two pending stores, which the store buffer cannot forward, and waits for both to reach the cache (step
+; 11a measured the builder at 88.5 ns over IPv4 and 78.8 over IPv6 against the parser's 60 that way - 11a's second
+; part, this, removed it). A computed 0 goes as all ones (RFC 768: 0 says none was computed; all ones is the same sum,
+; so the receiver's check holds). Clobbers rax, rcx, rdx, rsi and the flags.
+%macro XF_UDP 0
+    movzx   ecx, word [r10 + httpasm_quic_path.local + httpasm_quic_address.port]
     rol     cx, 8
-    shl     ecx, 16
-    or      eax, ecx
-    mov     [r9], eax
-    mov     eax, r11d
-    rol     ax, 8
-    movzx   eax, ax
-    mov     [r9 + 4], eax
-%endmacro
-
-; XF_UDP_CHECKSUM: rax (the pseudo-header's partial sum) plus the UDP header and payload at r9 (r11d octets), folded
-; and complemented into the header's checksum field - all ones in place of a computed 0 (RFC 768: 0 means none was
-; computed; all ones is the same value in ones'-complement, so the receiver's check still holds). Clobbers rax, rcx,
-; rdx, rsi and the flags.
-%macro XF_UDP_CHECKSUM 0
-    mov     rsi, r9
+    movzx   edx, word [r10 + httpasm_quic_path.remote + httpasm_quic_address.port]
+    rol     dx, 8
+    shl     edx, 16
+    or      ecx, edx
+    mov     [r9], ecx                       ; the source port (ours), the destination port (the peer's)
+    add     rax, rcx                        ; (each add's carry added back: IPv6's pseudo-header sum may be near 2^64)
+    adc     rax, 0
     mov     ecx, r11d
+    rol     cx, 8
+    movzx   ecx, cx
+    mov     [r9 + 4], ecx                   ; the length, then the checksum's 0 until it is known
+    add     rax, rcx                        ; the header's length word,
+    adc     rax, 0
+    add     rax, rcx                        ; and the pseudo-header's
+    adc     rax, 0
+    lea     rsi, [r9 + 8]                   ; the payload (8 is even: its words keep their place in the datagram's)
+    mov     ecx, r8d
     call    xf_sum
     XF_FOLD
     not     eax
@@ -417,38 +423,35 @@ httpasm_xdp_frame_build:
     and     r9d, 3                          ; the ECN field
     cmp     eax, XF_AF_INET6
     je      .ipv6
+    ; IPv4's header, its checksum summed from the registers that write it (XF_UDP says why) - its words as little-
+    ; endian dwords, the fold's 2^16 = 1 taking each dword as its two words: the first (version, IHL, TOS) from the dword
+    ; that also writes the EtherType, then total length and identification, flags and TTL and protocol, both addresses.
     mov     eax, r9d                        ; the EtherType (08 00), version 4 and IHL 5 (0x45), then DSCP 0 with
     shl     eax, 24                         ; ECN in the TOS octet's low two bits
     or      eax, 0x00450008
     mov     [rdi + 12], eax
-    lea     eax, [r11 + 20]                 ; the total length, big-endian, then identification 0
-    rol     ax, 8
-    movzx   eax, ax
-    mov     [rdi + XF_ETH + 2], eax
-    mov     eax, (XF_UDP << 24) | (64 << 16) | 0x0040   ; 40 00: don't fragment, offset 0; TTL 64; UDP
-    mov     [rdi + XF_ETH + 6], eax
-    xor     eax, eax
-    mov     [rdi + XF_ETH + 10], ax         ; the checksum, 0 while it is computed
-    mov     eax, [r10 + httpasm_quic_path.local + httpasm_quic_address.address]
-    mov     [rdi + XF_ETH + 12], eax        ; the source: ours
-    mov     eax, [r10 + httpasm_quic_path.remote + httpasm_quic_address.address]
-    mov     [rdi + XF_ETH + 16], eax        ; the destination: the peer's
-    lea     rsi, [rdi + XF_ETH]
-    mov     ecx, 20
-    xor     eax, eax
-    call    xf_sum
-    XF_FOLD
+    shr     eax, 16                         ; the header's first word: the sum starts there
+    lea     ecx, [r11 + 20]                 ; the total length, big-endian, then identification 0
+    rol     cx, 8
+    movzx   ecx, cx
+    mov     [rdi + XF_ETH + 2], ecx
+    add     eax, ecx
+    mov     ecx, (XF_UDP << 24) | (64 << 16) | 0x0040   ; 40 00: don't fragment, offset 0; TTL 64; UDP
+    mov     [rdi + XF_ETH + 6], ecx
+    add     rax, rcx
+    mov     ecx, [r10 + httpasm_quic_path.local + httpasm_quic_address.address]
+    mov     [rdi + XF_ETH + 12], ecx        ; the source: ours
+    add     rax, rcx
+    mov     edx, [r10 + httpasm_quic_path.remote + httpasm_quic_address.address]
+    mov     [rdi + XF_ETH + 16], edx        ; the destination: the peer's
+    add     rax, rdx                        ; (five values under 2^32: no carry out of 64 bits)
+    lea     rsi, [rcx + rdx + XF_PSEUDO_PROTO]  ; the pseudo-header's sum (both addresses, the zero and protocol
+    XF_FOLD                                 ; octets), kept past the fold, which takes edx
     not     eax
     mov     [rdi + XF_ETH + 10], ax         ; (IPv4's header checksum may be 0: no special value there)
     lea     r9, [rdi + XF_ETH + 20]
-    XF_UDP_HEADER
-    mov     eax, [rdi + XF_ETH + 12]        ; the pseudo-header: both addresses (zero-extended: no carry out),
-    mov     ecx, [rdi + XF_ETH + 16]        ; the zero and protocol octets, UDP's length
-    add     rax, rcx
-    add     rax, XF_PSEUDO_PROTO
-    movzx   ecx, word [r9 + 4]
-    add     rax, rcx
-    XF_UDP_CHECKSUM
+    mov     rax, rsi
+    XF_UDP
     mov     eax, HTTPASM_XDP_IPV4_HEADERS
     ret
 .ipv6:
@@ -462,26 +465,23 @@ httpasm_xdp_frame_build:
     mov     [rdi + XF_ETH + 2], eax
     mov     eax, (64 << 8) | XF_UDP         ; the next header, UDP; the hop limit, 64
     mov     [rdi + XF_ETH + 6], ax
+    ; Both addresses copied from the path, and summed as they go for the pseudo-header (four qwords, every carry
+    ; added back: the movs between the adds leave the flags alone).
     mov     rax, [r10 + httpasm_quic_path.local + httpasm_quic_address.address]
     mov     [rdi + XF_ETH + 8], rax         ; the source: ours
-    mov     rax, [r10 + httpasm_quic_path.local + httpasm_quic_address.address + 8]
-    mov     [rdi + XF_ETH + 16], rax
-    mov     rax, [r10 + httpasm_quic_path.remote + httpasm_quic_address.address]
-    mov     [rdi + XF_ETH + 24], rax        ; the destination: the peer's
-    mov     rax, [r10 + httpasm_quic_path.remote + httpasm_quic_address.address + 8]
-    mov     [rdi + XF_ETH + 32], rax
-    lea     r9, [rdi + XF_ETH + 40]
-    XF_UDP_HEADER
-    mov     rax, [rdi + XF_ETH + 8]         ; the pseudo-header: both addresses (four qwords, the carries back),
-    add     rax, [rdi + XF_ETH + 16]        ; the zeros and next header, UDP's length
-    adc     rax, [rdi + XF_ETH + 24]
-    adc     rax, [rdi + XF_ETH + 32]
-    adc     rax, XF_PSEUDO_PROTO
-    adc     rax, 0
-    movzx   ecx, word [r9 + 4]
+    mov     rcx, [r10 + httpasm_quic_path.local + httpasm_quic_address.address + 8]
+    mov     [rdi + XF_ETH + 16], rcx
     add     rax, rcx
+    mov     rcx, [r10 + httpasm_quic_path.remote + httpasm_quic_address.address]
+    mov     [rdi + XF_ETH + 24], rcx        ; the destination: the peer's
+    adc     rax, rcx
+    mov     rcx, [r10 + httpasm_quic_path.remote + httpasm_quic_address.address + 8]
+    mov     [rdi + XF_ETH + 32], rcx
+    adc     rax, rcx
+    adc     rax, XF_PSEUDO_PROTO            ; the zeros and next header
     adc     rax, 0
-    XF_UDP_CHECKSUM
+    lea     r9, [rdi + XF_ETH + 40]
+    XF_UDP
     mov     eax, HTTPASM_XDP_IPV6_HEADERS
     ret
 .refuse:

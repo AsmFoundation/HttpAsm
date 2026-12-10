@@ -319,6 +319,23 @@ QUICBENCH_GRO=1 PAIRS=4 benchmarks/flagship-ab.sh ../before . 3 10             #
 
 ## Results
 
+**2026-12-10: AF_XDP's frame builder sums from registers (M4 step 11a, its second part).** The builder's checksums are
+summed from the registers that write the headers instead of read back from header fields just stored (the store
+buffer cannot forward a load that spans several pending stores: the entry below). `bench.sh ab ba924416 --filter
+'quic/xdp_frame*'`, three processes of 41 rounds, one thread pinned to CPU 26; the parser did not change, so its rows
+are the controls. ns, fastest; paired, ba924416 against the tree (under 1: the old builder slower):
+
+| Case, 1,200-octet payload | ba924416 | now | paired, the three processes |
+|---|---:|---:|---|
+| `xdp_frame_build`, IPv4 | 88.48 | 56.38 | 0.638x, 0.704x, 0.732x: slower |
+| `xdp_frame_build`, IPv6 | 78.81 | 55.24 | 0.709x, 0.772x, 0.775x: slower |
+| `xdp_frame_parse`, IPv4 (control) | 59.92 | 59.83 | 1.004x, 1.012x, 0.975x: noise |
+| `xdp_frame_parse`, IPv6 (control) | 59.04 | 58.33 | 0.998x, 0.966x, 1.027x: noise |
+
+The second and third processes ran on a busier machine (their medians 68-98 ns where the first's were 57-91), which
+narrowed their ratios; every verdict agreed. The builder is now a little faster than the parser: it reads only the
+payload, the parser the whole datagram, and the parser checks every field besides.
+
 **2026-12-10: AF_XDP's frame codec (M4 step 11a).** `quic/xdp_frame_parse` and `quic/xdp_frame_build` (new in
 `suite_quic.c`): a frame carrying a 1,200-octet UDP payload read by `httpasm_xdp_frame_parse` (every length and
 address, IPv4's header checksum, UDP's over the whole datagram) and its headers written by `httpasm_xdp_frame_build`

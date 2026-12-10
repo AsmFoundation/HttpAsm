@@ -8858,6 +8858,16 @@ and the approved architecture review of that day, section 1):
           60 ns in either family (20 octets a ns: the sum over the datagram is nearly all of it), a build 88.5 ns over
           IPv4 and 78.8 over IPv6 - its checksums read back as qwords the header fields it has just stored as dwords
           and words, which the store buffer cannot forward (three such loads over IPv4, one over IPv6).
+        - **Its second part, the same day:** the builder sums its checksums from the registers that write the headers -
+          IPv4's header as it is written, UDP's ports and length from their registers, the IPv6 addresses as they are
+          copied - and reads only the payload. A/B against 11a (`bench.sh ab`, three processes): 88.5 to 56.4 ns over
+          IPv4 and 78.8 to 55.2 over IPv6 (fastest; 1.57x and 1.43x), the old builder slower in every process, the
+          parser's rows (unchanged) noise. The frames are the same octet for octet. A new test forces the sums' rare
+          carries (random addresses meet one about once in 2^32 datagrams): IPv6 addresses whose qwords sum to the
+          edge of 2^64, one of them solved so the builder's very last add is the one that carries. Mutation: 32 mutants
+          of the new builder (each word it sums, each carry, the payload's start and length, the complement, the
+          all-ones rule, and 11a's builder mutants on the text it kept), all caught - the three that drop a carry only
+          by the forced carries.
    12. **Proof:** the registry gate (`specs/deferred-m4.tsv`); the QUIC interop runner's 18
        stacks in both roles; h3spec; Chromium and Firefox; curl; OpenSSL 3.5's QUIC; the fuzzing
        campaign; the benchmarks against quiche, ngtcp2, msquic, OpenSSL, nginx and h2o. Then the
