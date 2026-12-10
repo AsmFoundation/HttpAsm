@@ -592,9 +592,78 @@ public sealed unsafe class QuicProtectTests
     }
 
     /// <summary>
+    /// (M4 step 10e) The length-oblivious open owes nothing to the stack's leftovers. The move's last blocks go through a
+    /// buffer on its frame whose octets past the ciphertext must be zeros - they become the octets after the moved
+    /// ciphertext, which the tag's last blocks hash - so a stack left full of 0xA5 by managed recursion right before
+    /// httpasm_quic_open_ct, where the open's frames then sit, must open every packet as a clean one does. (Mutation
+    /// testing's M10, the buffer's zeroing removed, survived every other test: the stack there held zeros that earlier
+    /// calls' wipes left.) Every suite; numbers of 2 to 4 octets, so s is at least 1; payloads of 0 to 80 octets, every
+    /// share of the last blocks.
+    /// </summary>
+    /// <param name="suite">The suite.</param>
+    [Theory]
+    [MemberData(nameof(Suites))]
+    [Requirement("RFC9001-9.5-1")]
+    public void OpensWhateverTheStackHeld(int suite)
+    {
+        Platform.RequireLinuxX64();
+        var random = new Random(980 + suite);
+        byte[] secret = RandomBytes(random, suite == Aes256 ? 48 : 32);
+        QuicKey sealer = NewKey(1, suite, secret);
+        QuicKey opener = NewKey(1, suite, secret);
+        const int pnOffset = 9;
+        for (int pnLength = 2; pnLength <= 4; pnLength++)
+        {
+            for (int wanted = 0; wanted <= 80; wanted++)
+            {
+                int payload = Math.Max(wanted, 4 - pnLength);
+                int total = pnOffset + pnLength + payload + 16;
+                byte[] packet = RandomBytes(random, total);
+                packet[0] = (byte)(0x40 | (packet[0] & 0x3C) | (pnLength - 1));
+                ulong pn = (ulong)random.NextInt64(1L << 20) + 300;
+                PutPn(packet, pnOffset, pnLength, pn);
+                byte[] plain = (byte[])packet.Clone();
+                long opened;
+                int dirt;
+                fixed (byte* p = packet)
+                {
+                    sealer.Sealed = 0;
+                    Assert.Equal(total, Native.QuicSeal(&sealer, p, (nuint)(pnOffset + pnLength), (nuint)payload, pn));
+                    ulong got = 0;
+                    uint length = 0;
+                    Assert.Equal(0, Native.QuicUnprotectCt(&opener, p, (nuint)total, pnOffset, (long)pn - 1, &got, &length));
+                    dirt = DirtyTheStack(16);                    // no other call between it and the open
+                    opened = Native.QuicOpenCt(&opener, p, (nuint)total, pnOffset, length, got);
+                }
+
+                Assert.NotEqual(0, dirt);
+                string what = $"suite {suite:x}, number {pnLength}, payload {payload}";
+                Assert.True(opened == payload, $"{what}: {opened}");
+                Assert.True(Hex(plain.AsSpan(pnOffset + pnLength, payload)) == Hex(packet.AsSpan(pnOffset + 4, payload)), what);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Fills a KiB of stack a level, depth + 1 levels deep, with 0xA5 - the leftovers a native call made right after it
+    /// finds in its frames - and returns a sum of octets it wrote, so the fills cannot be optimized away.
+    /// </summary>
+    /// <param name="depth">The levels below this one.</param>
+    /// <returns>The sum (never 0).</returns>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static int DirtyTheStack(int depth)
+    {
+        Span<byte> junk = stackalloc byte[1024];
+        junk.Fill(0xA5);
+        int sum = junk[depth] + junk[1023 - depth];
+        return depth > 0 ? sum + DirtyTheStack(depth - 1) : sum;
+    }
+
+    /// <summary>
     /// (M4 step 10e) httpasm_quic_unprotect_ct unmasks as httpasm_quic_unprotect does - the same first octet, the same
     /// number octets, the same full number - and gives the number's length besides; a packet too short for the sample is
-    /// refused by both, nothing changed (RFC9001-5.4.2-3).
+    /// refused by both, nothing changed (RFC9001-5.4.2-3), and by httpasm_quic_open_ct too - called on it directly with
+    /// each number length, it answers -1 without touching the packet or counting a forgery.
     /// </summary>
     [Fact]
     [Requirement("RFC9001-5.4.2-3")]
@@ -626,6 +695,17 @@ public sealed unsafe class QuicProtectTests
                 {
                     Assert.Equal((-1L, -1), (hl, ub));
                     Assert.Equal(Hex(packet), Hex(b));
+                    ulong forged = k.Forged;
+                    for (uint pnLength = 1; pnLength <= 4; pnLength++)
+                    {
+                        fixed (byte* pb = b)
+                        {
+                            Assert.Equal(-1L, Native.QuicOpenCt(&k, pb, (nuint)total, (nuint)pnOffset, pnLength, 0));
+                        }
+                    }
+
+                    Assert.Equal(Hex(packet), Hex(b));
+                    Assert.Equal(forged, k.Forged);
                     continue;
                 }
 

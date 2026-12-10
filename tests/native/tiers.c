@@ -3662,6 +3662,23 @@ static int hpack_tiers(long randoms)
  * (M4 step 10e) and through the length-oblivious pair at every tier, the packet's last octet
  * against the guard page, a forged tag refused. */
 
+/* dirty_vectors: (M4 step 10e) every XMM register's low half set to all ones right before a call, so a routine that
+ * reads a vector register it never set sees ones rather than the zeros earlier calls often leave (GCM's drivers end with
+ * vzeroall): mutation testing's G11 - the YMM verifier's accumulator left unset - survived every test that came from
+ * C#. SSE2's pcmpeqb alone, so the older CPUs SDE presents run it too. The registers are named clobbered: the compiler
+ * keeps nothing of its own in them across it, and the call that follows passes its arguments in general registers. */
+static inline __attribute__((always_inline)) void dirty_vectors(void)
+{
+    __asm__ volatile("pcmpeqb %%xmm0, %%xmm0\n\tpcmpeqb %%xmm1, %%xmm1\n\tpcmpeqb %%xmm2, %%xmm2\n\t"
+                     "pcmpeqb %%xmm3, %%xmm3\n\tpcmpeqb %%xmm4, %%xmm4\n\tpcmpeqb %%xmm5, %%xmm5\n\t"
+                     "pcmpeqb %%xmm6, %%xmm6\n\tpcmpeqb %%xmm7, %%xmm7\n\tpcmpeqb %%xmm8, %%xmm8\n\t"
+                     "pcmpeqb %%xmm9, %%xmm9\n\tpcmpeqb %%xmm10, %%xmm10\n\tpcmpeqb %%xmm11, %%xmm11\n\t"
+                     "pcmpeqb %%xmm12, %%xmm12\n\tpcmpeqb %%xmm13, %%xmm13\n\tpcmpeqb %%xmm14, %%xmm14\n\t"
+                     "pcmpeqb %%xmm15, %%xmm15"
+                     ::: "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10",
+                         "xmm11", "xmm12", "xmm13", "xmm14", "xmm15");
+}
+
 /* quic_secret: a random secret of the suite hash's length into s; returns that length. */
 static size_t quic_secret(int suite, uint8_t s[48])
 {
@@ -3765,15 +3782,21 @@ static int quic_tiers(long randoms)
         /* (M4 step 10e) the length-oblivious pair at every tier, v1 included, on the packet v1 sealed - its last octet
          * against the guard page, so a read past the packet faults (the move's direct blocks, the verifiers' whole
          * associated-data loads): the same header, number and length as the reference's, and the payload at
-         * pn_offset + 4; then the packet with its last tag octet flipped, refused (-1) at every tier */
+         * pn_offset + 4; then the packet with its last tag octet flipped, refused (-1) at every tier. Each call entered
+         * with every vector register dirty (dirty_vectors): nothing may lean on what earlier calls left in them. */
         for (size_t t = 0; t < TIERS; t++) {
             uint64_t features = httpasm_cpu_limit(caps[t]);
             uint8_t *edge = page_end - total;
             memcpy(edge, sealed_v1, total);
             uint64_t recovered = 0;
             uint32_t length = 0;
+            dirty_vectors();
             int ub = httpasm_quic_unprotect_ct(&key, edge, total, before, (int64_t)pn - 1, &recovered, &length);
-            int64_t pl = ub == 0 ? httpasm_quic_open_ct(&key, edge, total, before, length, recovered) : -1;
+            int64_t pl = -1;
+            if (ub == 0) {
+                dirty_vectors();
+                pl = httpasm_quic_open_ct(&key, edge, total, before, length, recovered);
+            }
             if (ub != 0 || recovered != pn || length != pn_length || pl != (int64_t)payload
                 || memcmp(edge, plain, header_length) != 0 || memcmp(edge + before + 4, plain + header_length, payload) != 0) {
                 fprintf(stderr, "httpasm_quic_unprotect_ct/open_ct at %s (features %#llx), suite %#x: %d, pn %llu, length %u, "
@@ -3783,7 +3806,10 @@ static int quic_tiers(long randoms)
             }
             memcpy(edge, sealed_v1, total);
             edge[total - 1] ^= 0x80;
+            dirty_vectors();
             ub = httpasm_quic_unprotect_ct(&key, edge, total, before, (int64_t)pn - 1, &recovered, &length);
+            if (ub == 0)
+                dirty_vectors();
             if (ub != 0 || httpasm_quic_open_ct(&key, edge, total, before, length, recovered) != -1) {
                 fprintf(stderr, "httpasm_quic_open_ct at %s (features %#llx), suite %#x: a forged tag not refused\n",
                         cap_names[t], (unsigned long long)features, suite);

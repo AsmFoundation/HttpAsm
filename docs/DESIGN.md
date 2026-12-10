@@ -8635,7 +8635,18 @@ and the approved architecture review of that day, section 1):
           every tier); `tiers.c` (the pair at every tier, the packet's last octet against a guard page: no read past
           it); `stack.c` (AES-GCM's pair 3,072 octets deep at v1 and 1,624 at the best tier, ChaCha20-Poly1305's 1,752
           and 1,872; the whole server's deepest unchanged); `tests/fuzz/quic_protect.c` (the pair beside the step-by-step
-          one on hostile and sealed packets, against an inaccessible page), every QUIC fuzzer's corpus replayed.
+          one on hostile and sealed packets, against an inaccessible page: 15.6 million inputs in 10 minutes, no
+          finding), every QUIC fuzzer's corpus replayed.
+        - *Mutation testing* (45 mutants on e0a3efe4 in a worktree of its own: the move's counts, masks and each
+          tier's carry, unprotect's length, open's s, c_hi, refusal and re-zeroing, both verifiers' masks, gates,
+          selects and lengths, the YMM bulk's stride and count, J0, each counter mode's first counter, stride and tail,
+          ChaCha20's pair and decryption, the receive path's payload place and number length; code a single tier runs
+          judged at that tier): all 45 caught, two by checks written for them. M10 (the move's tail buffer left
+          unzeroed) survived every test because earlier calls' wipes left zeros where it sits -
+          `QuicProtectTests.OpensWhateverTheStackHeld` fills the stack with 0xA5 by managed recursion right before the
+          open. G11 (the YMM verifier's accumulator left unset) survived because earlier calls (GCM's drivers end with
+          vzeroall) left xmm14 zero - `tests/native/tiers.c` now enters the pair with every vector register dirty
+          (`dirty_vectors`), which no C# test can do.
    11. **AF_XDP:** the opt-in path, measured on the worker's NIC.
    12. **Proof:** the registry gate (`specs/deferred-m4.tsv`); the QUIC interop runner's 18
        stacks in both roles; h3spec; Chromium and Firefox; curl; OpenSSL 3.5's QUIC; the fuzzing

@@ -2338,9 +2338,11 @@ gcm_ctr_v1:
     lea     rsi, [rsp + CV_KEYS]
     call    ha_aes_ct_expand                ; rdi: the key
     mov     r14d, 2                         ; the first counter: J0 + 1 = nonce || 2
+    ; No test for octets left at the batch's top: the loop comes back here only with octets left (an
+    ; exact end leaves by .block's jz), and the caller's length is 1 or more (httpasm_quic_open_ct's
+    ; region: 3 at least) - a length of 0 would make one batch for nothing and write nothing (.partial
+    ; copies 0 octets). (The coverage gate found the test there never taken.)
 .batch:
-    test    r13, r13
-    jz      .done
     GCM_V1_BATCH                            ; eight keystream blocks into CV_CTR; r14d += 8
     xor     r8d, r8d                        ; the batch's next block
 .block:
