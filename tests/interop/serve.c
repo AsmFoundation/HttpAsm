@@ -13,12 +13,23 @@
  *   GET /push         (M4 step 8) server push: /pushed.css promised first (HTTP/2 and HTTP/3; nothing
  *                     where the version has no push or the client refuses it) and answered with
  *                     "body{}", then a line saying whether it was;
+ *   GET /later/MS     (M4 step 11c) "later", answered MS milliseconds (1 to 10,000; else 400) after the
+ *                     request by a thread of serve's own (httpasm_exchange_defer, then httpasm_exchange_respond
+ *                     from that thread): an answer that leaves at a send pass no arriving datagram starts -
+ *                     what tests/native/xdp.sh's later case holds AF_XDP's flush to; the process waits for
+ *                     such answers before it restarts or ends the server (an answer into a destroyed server
+ *                     would touch freed memory);
  *   anything else     the small page.
  *
  * Options (each a word and its value, any order):
  *   --port N           the port (default 4433; 0: any, printed)
  *   --bind ADDRESS     the address, IPv4 (A.B.C.D) or IPv6 (::1; M4 step 6a) - the server listens
- *                      on that family alone (default 127.0.0.1)
+ *                      on that family alone (default 127.0.0.1); (M4 step 11c) an IPv6 one with its
+ *                      scope after a % (fe80::1%eth0: options.scope_id), as a link-local one needs
+ *   --other-address A  (M4 step 11c) an address of the other family, written into the options
+ *                      (address4 or address6) without that family's flag: a caller that fills every
+ *                      field - the server must still serve --bind's family alone, and AF_XDP's
+ *                      program take no frame sent to A (tests/native/xdp.sh's family case)
  *   --cert FILE        the certificate chain (PEM, the leaf first); with --key: TLS
  *   --key FILE         its private key (PEM or DER)
  *   --client-auth MODE none (default), request (a certificate asked for), require, or post (none
@@ -74,13 +85,28 @@
  *                      learn of it - and the page names HTTP/3 when it came over it
  *   --alt-svc off      (M4 step 7d, with --h3 on) no advertisement (HTTPASM_SERVER_NO_ALT_SVC): what it costs is
  *                      measured against the same build with it
+ *   --xdp IFNAME       (M4 step 11c, with --h3 on; root) HTTP/3's datagrams on IFNAME's own rings through AF_XDP
+ *                      (options.xdp_ifindex); the stop then prints "httpasm-serve: xdp received R handed H refused F
+ *                      sent S fallbacks B sockets N zero-copy Z" (httpasm_server_xdp_stats) before it stops the server
+ *   --xdp-copy on      (with --xdp) copy mode allowed where the NIC has no zero-copy (HTTPASM_SERVER_XDP_COPY:
+ *                      tests only - veth, virtio-net)
+ *   --restart on       (M4 step 11c) one restart of the same server object in the same process: the first SIGINT
+ *                      or SIGTERM stops the server (httpasm_server_stop; its xdp line first) and prints
+ *                      "httpasm-serve: stopped", the process kept - so a test sees what the stop itself undid
+ *                      (AF_XDP's program detached), not what an exit's closes would; SIGUSR1 then starts it again
+ *                      (httpasm_server_start: "httpasm-serve: listening again on port PORT"), and the next SIGINT
+ *                      or SIGTERM ends it as usual. A SIGINT or SIGTERM while stopped ends it without the restart.
+ *                      --restart now: the same, but started again at once after the stop, no signal between - a
+ *                      start on the heels of a stop, which meets what the kernel releases late (AF_XDP's queues)
  *
- * It prints "httpasm-serve: listening on ADDR:PORT ..." once it serves, then waits for a signal.
+ * It prints "httpasm-serve: listening on ADDR:PORT ..." once it serves, then waits for a signal (checking every
+ * 100 ms as well: a signal's handler may run on one of the library's threads, which pause() would never see).
  * Exit status: 0 after a clean stop; 2 for a bad option or file; 1 when the server would not
  * start.
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
+#include <net/if.h>
 #include <errno.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -90,6 +116,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "httpasm.h"
@@ -124,7 +151,13 @@ static struct {
     uint32_t version_flags;             /* (10c) --versions: 0 (both), HTTPASM_TLS_TLS13_ONLY or _TLS12_ONLY */
     int h3;                             /* (M4 step 7d) --h3: HTTP/3 over QUIC on the port's UDP side too */
     int no_alt_svc;                     /* (M4 step 7d) --alt-svc off: HTTPASM_SERVER_NO_ALT_SVC */
-} opt = { .port = 4433, .bind = "127.0.0.1", .alpn = "h2,http/1.1", .tickets = 2 };
+    const char *xdp;                    /* (M4 step 11c) --xdp: the interface for AF_XDP, or NULL */
+    int xdp_copy;                       /* (M4 step 11c) --xdp-copy on: HTTPASM_SERVER_XDP_COPY */
+    int restart;                        /* (M4 step 11c) --restart on (1): one stop and start in the same process,
+                                           SIGUSR1 between; now (2): the start at once after the stop */
+    const char *other_address;          /* (M4 step 11c) --other-address: the other family's address, set in the
+                                           options without its flag, or NULL */
+} opt ={ .port = 4433, .bind = "127.0.0.1", .alpn = "h2,http/1.1", .tickets = 2 };
 
 /* usage: the bad option's message and exit 2.
  *   what  what was wrong. */
@@ -279,13 +312,102 @@ static int target_starts(const httpasm_request *r, const char *prefix, size_t *n
     return r->target_length >= *n && memcmp(r->target, prefix, *n) == 0;
 }
 
-/* handler: the routes in this file's header. Synchronous: every answer goes at once.
+/* (M4 step 11c) /later/MS: one deferred exchange and its delay, handed to answer_later's thread (which frees it). */
+struct later {
+    httpasm_exchange *exchange;
+    unsigned ms;
+};
+
+/* later_pending: /later/MS's threads that have not answered yet, under later_lock - the process waits for them
+ * (later_drain) before it starts the server again or destroys it, since a deferred exchange is freed by either. */
+static pthread_mutex_t later_lock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned later_pending;
+
+/* later_count: later_pending moved by delta (+1 before a thread is made, -1 once it answered or was never made). */
+static void later_count(int delta)
+{
+    pthread_mutex_lock(&later_lock);
+    later_pending += (unsigned)delta;
+    pthread_mutex_unlock(&later_lock);
+}
+
+/* later_drain: returns once every /later/MS thread has answered, checking every 10 ms for 11 s at most (a delay is
+ * 10 s at most, and an answer takes a moment more). Called before httpasm_server_start runs again and before
+ * httpasm_server_destroy: an answer after either would touch an exchange the library freed. */
+static void later_drain(void)
+{
+    for (int tries = 0; tries < 1100; tries++) {
+        pthread_mutex_lock(&later_lock);
+        unsigned left = later_pending;
+        pthread_mutex_unlock(&later_lock);
+        if (left == 0)
+            return;
+        struct timespec nap = { 0, 10 * 1000000L };
+        nanosleep(&nap, NULL);
+    }
+}
+
+/* answer_later: /later/MS's thread - sleeps MS milliseconds (again for what is left after a signal's interruption),
+ * then answers the deferred exchange "later" and frees its record. The library hands the answer to the worker that
+ * owns the exchange and wakes it; that worker's send pass sends it - with nothing arriving from the client, which
+ * waits in silence, so under AF_XDP's copy mode only the flush's wake of the kernel puts its frames on the wire.
+ *   arg  the struct later. Returns NULL. */
+static void *answer_later(void *arg)
+{
+    struct later *later = arg;
+    struct timespec nap = { .tv_sec = later->ms / 1000, .tv_nsec = (long)(later->ms % 1000) * 1000000L };
+    while (nanosleep(&nap, &nap) != 0 && errno == EINTR) {
+    }
+    httpasm_exchange_respond(later->exchange, 200, NULL, 0, (const uint8_t *)"later", 5);
+    free(later);
+    later_count(-1);
+    return NULL;
+}
+
+/* handler: the routes in this file's header. Synchronous - every answer goes at once - but /later/MS's, which a
+ * thread of serve's own gives (answer_later).
  *   context  unused; exchange  the request's. */
 static void handler(void *context, httpasm_exchange *exchange)
 {
     (void)context;
     const httpasm_request *r = httpasm_exchange_request(exchange);
     size_t n;
+    if (target_starts(r, "/later/", &n)) {
+        /* (M4 step 11c) the delay's digits, 1 to 10,000 ms and nothing after them (else 400); deferred, then handed
+           to a detached thread - one that cannot be made, or memory that cannot be had, answers 503 here at once (a
+           deferred exchange may be answered from any thread, this one too) */
+        unsigned long ms = 0;
+        size_t i = n;
+        for (; i < r->target_length && r->target[i] >= '0' && r->target[i] <= '9' && ms <= 10000; i++)
+            ms = ms * 10 + (unsigned long)(r->target[i] - '0');
+        if (i == n || i != r->target_length || ms < 1 || ms > 10000) {
+            httpasm_exchange_respond(exchange, 400, NULL, 0, NULL, 0);
+            return;
+        }
+        struct later *later = malloc(sizeof *later);
+        if (later == NULL || httpasm_exchange_defer(exchange) != 0) {
+            free(later);
+            httpasm_exchange_respond(exchange, 503, NULL, 0, NULL, 0);
+            return;
+        }
+        later->exchange = exchange;
+        later->ms = (unsigned)ms;
+        later_count(1);                         /* counted before the thread exists: its answer counts it down */
+        pthread_attr_t attr;
+        pthread_t thread;
+        int made = pthread_attr_init(&attr) == 0;
+        if (made) {
+            pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+            made = pthread_create(&thread, &attr, answer_later, later) == 0;
+            pthread_attr_destroy(&attr);
+        }
+        if (!made) {
+            free(later);
+            later_count(-1);
+            httpasm_exchange_respond(exchange, 503, NULL, 0, NULL, 0);
+        }
+        return;
+    }
     if (target_starts(r, "/bytes/", &n)) {
         unsigned long size = 0;
         for (size_t i = n; i < r->target_length && r->target[i] >= '0' && r->target[i] <= '9' && size <= sizeof x16m; i++)
@@ -345,6 +467,7 @@ static void handler(void *context, httpasm_exchange *exchange)
 /* ---- The program. */
 
 static volatile sig_atomic_t stopping;
+static volatile sig_atomic_t resuming;  /* (M4 step 11c) --restart on: SIGUSR1 came while stopped */
 
 /* ---- --echo: a raw TLS echo server on the engine itself. */
 
@@ -494,11 +617,49 @@ static int run_echo(uint32_t address, const httpasm_tls13_server_config *config)
     return 0;
 }
 
-/* on_signal: SIGINT and SIGTERM end the wait. */
+/* on_signal: SIGINT and SIGTERM end the wait.
+ *   sig  the signal (unused: both mean the same). */
 static void on_signal(int sig)
 {
     (void)sig;
     stopping = 1;
+}
+
+/* on_resume: (M4 step 11c) SIGUSR1, under --restart on: the stopped server is to start again.
+ *   sig  the signal (unused). */
+static void on_resume(int sig)
+{
+    (void)sig;
+    resuming = 1;
+}
+
+/* wait_for: (M4 step 11c) sleeps until *flag or stopping is set by a signal handler - checked every 100 ms as well
+ * as at each signal this thread takes. pause() alone can sleep for good: the kernel may run a process's signal's
+ * handler on any thread that does not block it (the library's workers block none), and pause() returns only for one
+ * this thread takes - as it does not for one landing between the check and the call. Blocking the signals around the
+ * check (sigsuspend) would only send them to a worker more often; the flags are the process's, so a short sleep
+ * sees them whichever thread set them.
+ *   flag  the flag to wait for besides stopping (stopping itself to wait for it alone). */
+static void wait_for(volatile sig_atomic_t *flag)
+{
+    while (!*flag && !stopping) {
+        struct timespec nap = { 0, 100 * 1000 * 1000 };
+        nanosleep(&nap, NULL);
+    }
+}
+
+/* print_xdp: (M4 step 11c) the "httpasm-serve: xdp ..." line (httpasm_server_xdp_stats) when the server runs AF_XDP,
+ * read while the workers still run (the stop frees the sockets): what went each way since this start.
+ *   s  the running server. */
+static void print_xdp(httpasm_server *s)
+{
+    httpasm_xdp_stats x;
+    if (opt.xdp != NULL && httpasm_server_xdp_stats(s, &x) == 0)
+        printf("httpasm-serve: xdp received %llu handed %llu refused %llu sent %llu fallbacks %llu sockets %u"
+               " zero-copy %u\n",
+               (unsigned long long)x.received, (unsigned long long)x.handed, (unsigned long long)x.refused,
+               (unsigned long long)x.sent, (unsigned long long)x.fallbacks, x.sockets, x.zero_copy);
+    fflush(stdout);
 }
 
 /* alpn_list: a comma-separated protocol list into a ProtocolNameList's contents. Returns its
@@ -590,6 +751,14 @@ int main(int argc, char **argv)
             opt.h3 = strcmp(value, "on") == 0;
         else if (strcmp(name, "--alt-svc") == 0)
             opt.no_alt_svc = strcmp(value, "off") == 0;
+        else if (strcmp(name, "--xdp") == 0)
+            opt.xdp = value;
+        else if (strcmp(name, "--xdp-copy") == 0)
+            opt.xdp_copy = strcmp(value, "on") == 0;
+        else if (strcmp(name, "--restart") == 0)
+            opt.restart = strcmp(value, "on") == 0 ? 1 : strcmp(value, "now") == 0 ? 2 : 0;
+        else if (strcmp(name, "--other-address") == 0)
+            opt.other_address = value;
         else if (strcmp(name, "--versions") == 0)
             /* (10c) an unknown value is a usage error, never "both": a case meant to hold the server to one
                version must not pass by speaking both */
@@ -764,10 +933,17 @@ int main(int argc, char **argv)
     sa.sa_handler = on_signal;                  /* (no SA_RESTART: accept and pause return) */
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
+    if (opt.restart) {
+        /* (M4 step 11c) SIGUSR1 starts a stopped server again (its default action would end the process) */
+        sa.sa_handler = on_resume;
+        sigaction(SIGUSR1, &sa, NULL);
+    }
     if (opt.pha && (!opt.echo || opt.auth_flags == 0))
         usage("--pha needs --echo and --client-auth (the request needs the chain's span)");
     if (opt.key_update && !opt.echo)
         usage("--key-update needs --echo");
+    if (opt.restart && opt.echo)
+        usage("--restart needs the HTTP server (--echo's loop has no stop to restart from)");
     if (opt.echo) {
         struct in_addr echo_address;
         if (opt.cert == NULL)
@@ -786,14 +962,43 @@ int main(int argc, char **argv)
     o.max_body = 16 << 20;
     /* (M4 step 6a) An IPv4 or an IPv6 address, and that family's flag: the server listens on the
      * address it was given and nowhere else (httpasm.h, HTTPASM_SERVER_IPV4's rule). */
+    /* (M4 step 11c) An IPv6 address may name its scope after a '%' (fe80::1%eth0: the interface, by name or index) -
+     * a link-local address means nothing without its link: options.scope_id */
     struct in_addr address;
-    if (inet_pton(AF_INET, opt.bind, &address) == 1) {
+    char bind[INET6_ADDRSTRLEN + IF_NAMESIZE + 2];
+    snprintf(bind, sizeof bind, "%s", opt.bind);
+    char *scope = strchr(bind, '%');
+    if (scope != NULL)
+        *scope++ = '\0';
+    if (scope == NULL && inet_pton(AF_INET, bind, &address) == 1) {
         o.address4 = address.s_addr;
         o.flags |= HTTPASM_SERVER_IPV4;
-    } else if (inet_pton(AF_INET6, opt.bind, o.address6) == 1) {
+    } else if (inet_pton(AF_INET6, bind, o.address6) == 1) {
         o.flags |= HTTPASM_SERVER_IPV6;
+        if (scope != NULL) {
+            char *end;
+            o.scope_id = if_nametoindex(scope);
+            if (o.scope_id == 0)
+                o.scope_id = (uint32_t)strtoul(scope, &end, 10);
+            if (o.scope_id == 0)
+                usage("--bind's scope (after the %) names no interface");
+        }
     } else {
-        usage("--bind takes an IPv4 or an IPv6 address");
+        usage("--bind takes an IPv4 or an IPv6 address (an IPv6 one with %SCOPE when link-local)");
+    }
+    if (opt.other_address != NULL) {
+        /* (M4 step 11c) the other family's address filled in too, its flag not set - as a caller that fills every
+           field and names its families by the flags alone: the server must serve neither it nor (AF_XDP's program)
+           any frame sent to it */
+        int taken = 0;
+        if ((o.flags & HTTPASM_SERVER_IPV4) != 0) {
+            taken = inet_pton(AF_INET6, opt.other_address, o.address6) == 1;     /* written in place */
+        } else if (inet_pton(AF_INET, opt.other_address, &address) == 1) {
+            o.address4 = address.s_addr;
+            taken = 1;
+        }
+        if (!taken)
+            usage("--other-address takes an address of the family --bind's is not");
     }
     o.tls = opt.cert != NULL ? &config : NULL;
     o.quic = opt.h3 ? &quic : NULL;             /* (7d) */
@@ -802,14 +1007,28 @@ int main(int argc, char **argv)
             usage("--alt-svc off needs --h3 on (without HTTP/3 there is no advertisement to turn off)");
         o.flags |= HTTPASM_SERVER_NO_ALT_SVC;
     }
+    if (opt.xdp != NULL) {
+        /* (M4 step 11c) AF_XDP: QUIC's datagrams alone, so --h3 is needed; the interface by name, as a person types it */
+        if (!opt.h3)
+            usage("--xdp needs --h3 on (AF_XDP carries QUIC's datagrams alone)");
+        o.xdp_ifindex = if_nametoindex(opt.xdp);
+        if (o.xdp_ifindex == 0)
+            usage("--xdp names no interface");
+        if (opt.xdp_copy)
+            o.flags |= HTTPASM_SERVER_XDP_COPY;
+    } else if (opt.xdp_copy) {
+        usage("--xdp-copy on needs --xdp");
+    }
     int error = 0;
     httpasm_server *s = httpasm_server_create(&o, &error);
     if (s == NULL) {
         fprintf(stderr, "httpasm-serve: httpasm_server_create: %d\n", error);
         return 1;
     }
-    if (httpasm_server_start(s) != 0) {
-        fprintf(stderr, "httpasm-serve: httpasm_server_start failed\n");
+    int started = httpasm_server_start(s);
+    if (started != 0) {
+        /* the error number too: AF_XDP's refusals (EOPNOTSUPP, EPERM, ENODEV, EBUSY) are told apart by it */
+        fprintf(stderr, "httpasm-serve: httpasm_server_start failed: %d\n", started);
         httpasm_server_destroy(s);
         return 1;
     }
@@ -819,9 +1038,35 @@ int main(int argc, char **argv)
            opt.cert != NULL ? speaks() : "cleartext", opt.h3 ? ", HTTP/3 on UDP" : "",
            httpasm_server_io(s) == HTTPASM_SERVER_IO_NONE ? "?" : opt.uring ? "io_uring asked" : "epoll");
     fflush(stdout);
-    while (!stopping)
-        pause();
+    wait_for(&stopping);
+    print_xdp(s);
     httpasm_server_stop(s);
+    if (opt.restart) {
+        /* (M4 step 11c) the server stopped, the process kept: said, then SIGUSR1 starts the same object again (every
+         * part the stop undid made anew) and the next SIGINT or SIGTERM ends it; one of those now ends it at once */
+        stopping = 0;
+        printf("httpasm-serve: stopped\n");
+        fflush(stdout);
+        if (opt.restart == 2)
+            resuming = 1;                       /* --restart now: no wait - the start on the stop's heels */
+        wait_for(&resuming);
+        if (resuming && !stopping) {
+            later_drain();                      /* the start frees the stop's deferred exchanges: none answered after */
+            started = httpasm_server_start(s);
+            if (started != 0) {
+                fprintf(stderr, "httpasm-serve: the restart's httpasm_server_start failed: %d\n", started);
+                later_drain();
+                httpasm_server_destroy(s);
+                return 1;
+            }
+            printf("httpasm-serve: listening again on port %u\n", httpasm_server_port(s));
+            fflush(stdout);
+            wait_for(&stopping);
+            print_xdp(s);
+            httpasm_server_stop(s);
+        }
+    }
+    later_drain();                              /* no /later/MS answer into a destroyed server */
     httpasm_server_destroy(s);
     if (key != NULL)
         memset(key, 0, sizeof *key);

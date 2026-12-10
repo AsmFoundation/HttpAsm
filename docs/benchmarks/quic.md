@@ -78,6 +78,24 @@ epoll stays the default: small requests cost the same, and TCP stays 6-9% cheape
 sleeping load slept about three times as often (23.7 against 8.8 and 7.9 times a 1 MiB answer), each sleep a wake-up
 the server's send pays for.
 
+## AF_XDP's copy mode
+
+**2026-12-10** (`xdp.sh`, 15 paired rounds) - on another machine than this section's others: a VM of 16 vCPUs on a
+Xeon with AVX-512, Debian 13, Linux 6.12, as root. The server (4 workers) and 8 HTTP/3 loads of 4 x 16 MB, each in a
+network namespace of its own over a veth pair; the server's CPU time an octet of the answers, with its AF_XDP datapath
+in copy mode (the only mode veth has) and without it.
+
+| Path | Server CPU, ns an octet (median) | MB/s (median) |
+|---|---:|---:|
+| The kernel's UDP | 4.32 | 496 |
+| AF_XDP, copy mode | 4.98 | 415 |
+
+The paired median: copy mode costs 1.10x the kernel's path, 14 rounds of 15 above 1 (two runs minutes before: 1.35x
+and 1.24x). So copy mode stays a test switch, and the datapath is for cards with AF_XDP zero-copy alone - whose speed is
+unmeasured, since no machine here has one on a spare port. Measured before the datapath was written, bare datagram
+sends in copy mode cost 5.5 times the kernel's CPU an octet, GSO's trains lost; serving HTTP/3, the QUIC stack's own
+work is most of an octet's cost either way.
+
 ## Congestion control
 
 **2026-12-07:** not a timing - the deterministic simulator's 216 cells (rate 5, 20 or 100 Mbit/s; round trip 10, 40 or

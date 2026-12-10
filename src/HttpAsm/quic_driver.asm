@@ -15,7 +15,9 @@
 ;
 ; A datagram for no connection: an 8-octet ID that names another worker under this start's steering (the classic BPF
 ; program sent it here anyway - coalesced by GRO with another connection's, a group a restart reordered) is handed to
-; that worker (a lock-free stack per worker, the worker woken as answers wake it); a long header of a version the
+; that worker (a lock-free stack per worker, the worker woken as answers wake it) - except (M4 step 11b) an Initial
+; that came off an AF_XDP socket's ring (QD_XSK_BIT), which starts its connection where it came: the NIC's hash keeps
+; the flow on that socket's queue, and only a peer that moves is handed over after; a long header of a version the
 ; configuration does not accept gets a Version Negotiation (from a datagram of 1,200 octets or more); a client's
 ; Initial (1,200 octets at least) starts a connection - or, under HTTPASM_SERVER_QUIC_RETRY or past quic_retry_above
 ; handshakes, without a token, gets a Retry first (RFC 9000 8.1.2); a short header whose ID could be ours gets a
@@ -77,6 +79,11 @@ HQ_INTEROP_LENGTH   equ $ - hq_interop
 H3_ALPN             equ 'h3'        ; (M4 step 7c) HTTP/3's ALPN token (RFC 9114 3.1, 11.1), its two octets as one word
 
 section .text
+
+; (M4 step 11b) ha_qd_datagram's ecx carries the ECN mark (its two low bits), QD_STRAY_BIT and QD_XSK_BIT (driver.inc):
+; none may overlap. Checked when assembling (a negative count fails the build), not by %if: the coverage build
+; preprocesses each source alone, where an %if over equ symbols cannot be evaluated and the file would go unmarked.
+    times -(((QD_STRAY_BIT & QD_XSK_BIT) | (QD_XSK_BIT & 3) | (QD_STRAY_BIT & 3)) != 0) db 0
 
 ; -----------------------------------------------------------------------------
 ; SIPROUND: one SipHash round over v0-v3 in r8-r11.
@@ -972,8 +979,11 @@ qd_named:
 ; ha_qd_datagram: one datagram from the network (udp.asm), or one another worker handed over (ecx's QD_STRAY_BIT): to
 ; its connection, to the worker that owns it, a stateless reply, a new connection, or nowhere (this file's header).
 ;   In: rbx = the worker (with QUIC), rdi = the datagram (opened in place: its octets are the connection's to change),
-;   esi = its octets, rdx = the path it came on, ecx = its ECN mark (low two bits; QD_STRAY_BIT when handed over).
-;   Keeps rbx, rbp, r12-r15. Clobbers the caller-saved registers.
+;   esi = its octets, rdx = the path it came on, ecx = its ECN mark (low two bits; QD_STRAY_BIT when handed over;
+;   (M4 step 11b) QD_XSK_BIT when it came off an AF_XDP socket: an Initial for no connection then starts one here).
+;   Out: (M4 step 11b) eax 1 when the datagram went to another worker (qd_hand_over: copied there, or dropped with its
+;   stack full), else 0 - AF_XDP's count of datagrams its queues brought to the wrong worker (xsk.handed); udp.asm's
+;   caller ignores it. Keeps rbx, rbp, r12-r15. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 DG_VIEW     equ 0       ; httpasm_quic_header_view (56)
 DG_DATA     equ 56
@@ -1036,6 +1046,16 @@ ha_qd_datagram:
     ; turn's receives, QD_RECEIVE_BUDGET x QD_BATCH = 256 a socket, cannot fill QD_STRAYS alone).
     test    dword [rsp + DG_ECN], QD_STRAY_BIT
     jnz     .ours
+    ; (M4 step 11b) An Initial off an AF_XDP socket's ring is this worker's, whatever its client-chosen ID names: the
+    ; NIC's hash brought the flow to this socket's queue and keeps it there, so the connection's IDs will name this
+    ; worker and its datagrams come straight to it (QD_XSK_BIT's note, driver.inc). Only the Initial: every later
+    ; packet carries an ID this worker issued, and a Handshake or short header for no connection still goes by name
+    ; (a peer that moved to another queue - its connection's owner is the worker its ID names).
+    test    dword [rsp + DG_ECN], QD_XSK_BIT
+    jz      .named
+    cmp     byte [rsp + DG_VIEW + httpasm_quic_header_view.type], HTTPASM_QUIC_PACKET_INITIAL
+    je      .ours
+.named:
     cmp     eax, -1
     je      .ours
     cmp     eax, [r12 + quicw.index]
@@ -1048,7 +1068,8 @@ ha_qd_datagram:
     mov     rcx, [rsp + DG_PATH]
     mov     r8d, [rsp + DG_ECN]
     call    qd_hand_over
-    jmp     .done
+    mov     eax, 1                          ; (M4 step 11b) another worker's: AF_XDP counts it (xsk.handed)
+    jmp     .out
 .ours:
     movzx   eax, byte [rsp + DG_VIEW + httpasm_quic_header_view.type]
     cmp     eax, HTTPASM_QUIC_PACKET_1RTT
@@ -1162,6 +1183,8 @@ ha_qd_datagram:
     mov     esi, eax
     call    ha_udp_commit
 .done:
+    xor     eax, eax                        ; (M4 step 11b) this worker's, whatever became of it
+.out:
     add     rsp, DG_FRAME
     pop     rbp
     pop     r15
@@ -1960,8 +1983,11 @@ ha_qd_output:
     call    qd_send
     jmp     .sends
 .flush:
-    cmp     dword [r12 + quicw.tx_count], 0
-    je      .out
+    ; (M4 step 11b) The send area's messages, or the frames an AF_XDP socket queued (they add no message): either
+    ; asks for the flush.
+    mov     eax, [r12 + quicw.tx_count]
+    or      eax, [r12 + quicw.xsk_pending]
+    jz      .out
     call    ha_udp_flush
 .out:
     add     rsp, 8
@@ -2107,8 +2133,11 @@ ha_qd_force:
     call    qd_send                         ; its close, then its end (QF_DISCARD): off quicw.all
     jmp     .connection
 .flush:
-    cmp     dword [r12 + quicw.tx_count], 0
-    je      .out
+    ; (M4 step 11b) The send area's messages, or the frames an AF_XDP socket queued (they add no message): either
+    ; asks for the flush.
+    mov     eax, [r12 + quicw.tx_count]
+    or      eax, [r12 + quicw.xsk_pending]
+    jz      .out
     call    ha_udp_flush
 .out:
     add     rsp, 8

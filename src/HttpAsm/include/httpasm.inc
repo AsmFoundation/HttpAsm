@@ -37,6 +37,9 @@ struc httpasm_server_options
     .quic:              resq 1  ; const httpasm_quic_config *: a server's, TLS with HTTPASM_TLS_QUIC
     .quic_connections:  resd 1  ; per worker at most (0: 1024)
     .quic_retry_above:  resd 1  ; handshakes in progress per worker past which a Retry comes first (0: never)
+    ; (M4 step 11b) AF_XDP's datapath (httpasm.h): the interface whose NIC's rings QUIC's datagrams use (0: none).
+    .xdp_ifindex:       resd 1
+    .pad_xdp:           resd 1  ; (C's padding to the struct's 8-octet alignment, named here)
 endstruc
 
 ; httpasm_server_options.flags
@@ -47,7 +50,19 @@ HTTPASM_SERVER_IPV4         equ 0x0002  ; listen on address4
 HTTPASM_SERVER_IPV6         equ 0x0004  ; listen on address6 (IPV6_V6ONLY)
 HTTPASM_SERVER_QUIC_RETRY   equ 0x0008  ; (6b) every new QUIC connection proves its address with a Retry first
 HTTPASM_SERVER_NO_ALT_SVC   equ 0x0010  ; (7d) no Alt-Svc advertisement of HTTP/3 on HTTPS answers (httpasm.h)
-HTTPASM_SERVER_FLAGS        equ HTTPASM_SERVER_URING | HTTPASM_SERVER_IPV4 | HTTPASM_SERVER_IPV6 | HTTPASM_SERVER_QUIC_RETRY | HTTPASM_SERVER_NO_ALT_SVC ; every flag known
+HTTPASM_SERVER_XDP_COPY     equ 0x0020  ; (11b) AF_XDP in copy mode where zero-copy is refused: for tests (httpasm.h)
+HTTPASM_SERVER_FLAGS        equ HTTPASM_SERVER_URING | HTTPASM_SERVER_IPV4 | HTTPASM_SERVER_IPV6 | HTTPASM_SERVER_QUIC_RETRY | HTTPASM_SERVER_NO_ALT_SVC | HTTPASM_SERVER_XDP_COPY ; every flag known
+; (M4 step 11b) httpasm_server_xdp_stats's answer: the AF_XDP datapath's counts since the start, every worker's summed.
+struc httpasm_xdp_stats
+    .received:          resq 1  ; frames taken from the NIC's rings and handed to QUIC
+    .handed:            resq 1  ; of those, datagrams handed to another worker (a peer that moved queues)
+    .refused:           resq 1  ; frames the parser refused: dropped, as the kernel drops them
+    .sent:              resq 1  ; datagrams sent as frames on the NIC's rings
+    .fallbacks:         resq 1  ; bursts sent on the kernel's UDP socket instead (no MAC known yet, no frame free,
+                                ; a datagram larger than a frame)
+    .sockets:           resd 1  ; workers with an AF_XDP socket (the NIC's queues, the workers' count at most)
+    .zero_copy:         resd 1  ; 1: every socket is zero-copy; 0: some run in copy mode (HTTPASM_SERVER_XDP_COPY)
+endstruc
 ; httpasm_server_io's answers: what the server's workers wait and do their I/O with (MIXED:
 ; the kernel refused some workers' rings, e.g. past RLIMIT_MEMLOCK on a kernel that charges
 ; rings to it; httpasm.h)
@@ -439,6 +454,7 @@ extern httpasm_quic_stateless_reset ; int64_t (token[16], received, random, cont
 extern httpasm_quic_steer_program   ; int (multiplier, shift, out): HTTPASM_QUIC_STEER_LENGTH, -1 (6a)
 extern httpasm_xdp_frame_parse      ; int (frame, length, view): 0, -1 (M4 step 11: AF_XDP's frames)
 extern httpasm_xdp_frame_build      ; int64_t (frame, path, local_mac, remote_mac, payload_length, ecn, flow_label): headers' octets, -1
+extern httpasm_xdp_program          ; int (port, address4, address6, map_fd, out): HTTPASM_XDP_PROGRAM_LENGTH, -1 (M4 step 11b)
 extern httpasm_quic_config_init     ; int (config): 0, -1 (fills config->memory)
 extern httpasm_quic_connect         ; int (c, config, memory, length, path, tls, now): 0, -1
 extern httpasm_quic_accept          ; int (c, config, memory, length, datagram, size, path, now): 0, -1, -2
@@ -471,6 +487,7 @@ extern httpasm_server_start         ; int (server)
 extern httpasm_server_port          ; uint16_t (server)
 extern httpasm_server_io            ; uint32_t (server): HTTPASM_SERVER_IO_*
 extern httpasm_server_listening     ; uint32_t (server): HTTPASM_SERVER_IPV4 | _IPV6 listening (6a)
+extern httpasm_server_xdp_stats     ; int (server, stats): 0, -1 not running on AF_XDP (M4 step 11b)
 extern httpasm_server_stop          ; void (server)
 extern httpasm_server_destroy       ; void (server)
 extern httpasm_server_workers       ; uint32_t (server): the workers (one ring each under ring delivery)

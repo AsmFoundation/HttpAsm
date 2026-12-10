@@ -10,7 +10,11 @@
 #   race:         taken only by a race (between threads, or the worker and the kernel's
 #                 completions): exempt from going stale, it may run in any one run;
 #   kernel:       reached on some kernels and not others (the gate runs on WSL's 5.15 and on
-#                 CI's runner kernel): exempt likewise.
+#                 CI's runner kernel): exempt likewise;
+#   root:         (M4 step 11c) reached only by the privileged tests (tests/native/xdp.sh, as
+#                 root, where the kernel has AF_XDP: AF_XDP's datapath): required to run in a
+#                 run where any root: marker ran (those tests ran: CI's), exempt in one where none
+#                 did (WSL2's kernel has no AF_XDP) - report.cs's header.
 # Markers alike in key (two "jz .out" of one function) are a multiset: one line each, and all
 # of a key's lines exempt or none. Started from report.cs --write-unreachable's draft.
 # file	kind	scope	text	reason
@@ -698,7 +702,7 @@ src/HttpAsm.Core/quic/quic_flow.asm	fall	ha_quic_flow_out	jae .credit	unreachabl
 src/HttpAsm.Core/quic/quic_flow.asm	fall	ha_quic_flow_out	jne .nothing_left	unreachable: .length_fits sets the FIN (r10d) exactly when one was written and not sent and the frame reaches send_end, so after a frame without it (.more) either octets remain (jb .more_octets) or no FIN waits: a FIN waiting with send_next at send_end cannot be
 src/HttpAsm.Core/quic/quic_flow.asm	fall	ha_quic_flow_out	jbe .size4	rare: a STREAM frame's ID or offset past 2^30 - 1 (an 8-octet varint): a stream past 1 GiB of octets, or our 2^28th stream of a kind (an ID is its sequence times 4); the tests' streams stay under both
 src/HttpAsm.Core/quic/quic_flow.asm	taken	ha_quic_frames_acked	jz .next	unreachable: a RESET_STREAM record's stream has SS_RESET_OUT: ha_quic_flow_out writes the frame only for SO_RESET, which ha_quic_reset_out owes as it sets that bit, nothing clears it, and an ID names one stream for the connection's life (ha_quic_stream_find by ID; IDs are never used twice)
-src/HttpAsm.Core/quic/quic_flow.asm	taken	ha_quic_stream_acked	jbe .absorbed	unreachable: until step 5 resends lost octets every octet goes in one STREAM frame, once, so no two acknowledged ranges overlap: a new range reaches the pair after it only by touching that pair's start, whose end lies past the range's - never inside the widened pair
+src/HttpAsm.Core/quic/quic_flow.asm	taken	ha_quic_stream_acked	jbe .absorbed	race: a new range past the next pair's end - two acknowledged ranges overlapping. Listed unreachable at step 4b (every octet went in one STREAM frame, once); since step 5 octets can go twice - a lost frame's again, joined with the octets owed beside it, and a stream's head of line in a probe - and when both copies are acknowledged the later range can span ranges acknowledged before it. It ran in step 11b's coverage preview (the QUIC classes, the machine loaded) and in no CI run before: a timing the tests reach in some runs, not in others
 src/HttpAsm.Core/quic/quic_recv.asm	taken	ha_quic_frames	jb .not_stream	unreachable: every frame type below STREAM's 0x08 was dispatched above: PADDING 0x00, PING and ACK 0x01-0x03 (jbe .ack_or_ping), RESET_STREAM 0x04, STOP_SENDING 0x05, CRYPTO 0x06, NEW_TOKEN 0x07
 src/HttpAsm.Core/quic/quic_send.asm	taken	ha_quic_wants	jnz .done	unreachable: a server never holds a 0-RTT write key - its key table (quic_crypto.asm's qc_server_keys) installs the 0-RTT key for reading only - so the early branch leaves at jz .done above on a server; kept so that RFC 9001 5.6's rule stays explicit (a server never writes 0-RTT)
 src/HttpAsm.Core/quic/quic_stream.asm	taken	ha_quic_stream_new	jz .none	unreachable: every caller checks the pool first: httpasm_quic_stream_open refuses when SP_LOCAL's free list is empty, and ha_quic_stream_for opens a peer's stream only below its limit, which never passes its retired streams plus its pool's slots (the initial limit is the pool's size; MAX_STREAMS advertises retired + slots), so its live streams never outnumber their pool
@@ -857,3 +861,240 @@ src/HttpAsm/client_quic.asm	fall	qc_gone	jne .out	unreachable: qc_gone never run
 src/HttpAsm/client_quic.asm	taken	qc_fail	jne .close	unreachable: qc_fail runs from an event's handler, and after the first failure (QC_FAILED) qc_events hands over CLOSED alone; the other ends named before (qc_closed, qc_gone) come with the connection's own end, after which the core tells no event (CLOSED is its array's last: a draining connection drops what comes)
 src/HttpAsm/client_quic.asm	taken	qc_abandon	jne .close	rare: a second end in one round - the socket's ICMP error (before the handshake completed) or a failed read after the server's close was told in the same drain, its end named first
 src/HttpAsm/client_quic.asm	fall	qc_save_session	jg .saved	rare: a ticket that makes a session past QC_OUT (64 KiB; httpasm_quic_session_save then answers -1): a server's ticket identity may be 65,535 octets (RFC 8446 4.6.1), the library's own are 100 or so - no test makes one that large
+# (M4 step 11b/11c) AF_XDP's datapath: root: its markers only tests/native/xdp.sh reaches (as root); the rest no test reaches
+internal/driver.inc	block	ha_xdp_commit	..@.copied	root: COPY_OCTETS in ha_xdp_commit, a datagram copied into its frame (tests/native/xdp.sh, as root)
+internal/driver.inc	fall	ha_xdp_commit	jz ..@.copied	root: COPY_OCTETS in ha_xdp_commit, a datagram copied into its frame (tests/native/xdp.sh, as root)
+src/HttpAsm/quic_driver.asm	fall	ha_qd_datagram	je .ours	root: a datagram off an AF_XDP socket's ring (QD_XSK_BIT): an Initial for no connection kept by the worker whose queue it came on (tests/native/xdp.sh, as root)
+src/HttpAsm/quic_driver.asm	fall	ha_qd_datagram	jz .named	root: a datagram off an AF_XDP socket's ring (QD_XSK_BIT): an Initial for no connection kept by the worker whose queue it came on (tests/native/xdp.sh, as root)
+src/HttpAsm/quic_driver.asm	taken	ha_qd_datagram	je .ours	root: a datagram off an AF_XDP socket's ring (QD_XSK_BIT): an Initial for no connection kept by the worker whose queue it came on (tests/native/xdp.sh, as root)
+src/HttpAsm/server.asm	block	worker_main	.uring_xsk	root: the server's AF_XDP sockets - their epoll watch, their io_uring poll and its completion, the start's steps past ha_xdp_start (tests/native/xdp.sh, as root)
+src/HttpAsm/server.asm	block	worker_main	.xsk	root: the server's AF_XDP sockets - their epoll watch, their io_uring poll and its completion, the start's steps past ha_xdp_start (tests/native/xdp.sh, as root)
+src/HttpAsm/server.asm	block	xdp_watch	.done	root: the server's AF_XDP sockets - their epoll watch, their io_uring poll and its completion, the start's steps past ha_xdp_start (tests/native/xdp.sh, as root)
+src/HttpAsm/server.asm	block	xdp_watch	.next	root: the server's AF_XDP sockets - their epoll watch, their io_uring poll and its completion, the start's steps past ha_xdp_start (tests/native/xdp.sh, as root)
+src/HttpAsm/server.asm	block	xdp_watch	.out	root: the server's AF_XDP sockets - their epoll watch, their io_uring poll and its completion, the start's steps past ha_xdp_start (tests/native/xdp.sh, as root)
+src/HttpAsm/server.asm	block	xdp_watch	.worker	root: the server's AF_XDP sockets - their epoll watch, their io_uring poll and its completion, the start's steps past ha_xdp_start (tests/native/xdp.sh, as root)
+src/HttpAsm/server.asm	block	xdp_watch	xdp_watch	root: the server's AF_XDP sockets - their epoll watch, their io_uring poll and its completion, the start's steps past ha_xdp_start (tests/native/xdp.sh, as root)
+src/HttpAsm/server.asm	fall	httpasm_server_start	js .open_failed	root: the server's AF_XDP sockets - their epoll watch, their io_uring poll and its completion, the start's steps past ha_xdp_start (tests/native/xdp.sh, as root)
+src/HttpAsm/server.asm	fall	httpasm_server_start	js .open_failed	root: the server's AF_XDP sockets - their epoll watch, their io_uring poll and its completion, the start's steps past ha_xdp_start (tests/native/xdp.sh, as root)
+src/HttpAsm/server.asm	fall	worker_main	js .completion	root: the server's AF_XDP sockets - their epoll watch, their io_uring poll and its completion, the start's steps past ha_xdp_start (tests/native/xdp.sh, as root)
+src/HttpAsm/server.asm	fall	worker_main	jz .wait	root: the server's AF_XDP sockets - their epoll watch, their io_uring poll and its completion, the start's steps past ha_xdp_start (tests/native/xdp.sh, as root)
+src/HttpAsm/server.asm	fall	xdp_watch	jae .done	root: the server's AF_XDP sockets - their epoll watch, their io_uring poll and its completion, the start's steps past ha_xdp_start (tests/native/xdp.sh, as root)
+src/HttpAsm/server.asm	fall	xdp_watch	js .out	root: the server's AF_XDP sockets - their epoll watch, their io_uring poll and its completion, the start's steps past ha_xdp_start (tests/native/xdp.sh, as root)
+src/HttpAsm/server.asm	fall	xdp_watch	jz .next	root: the server's AF_XDP sockets - their epoll watch, their io_uring poll and its completion, the start's steps past ha_xdp_start (tests/native/xdp.sh, as root)
+src/HttpAsm/server.asm	taken	worker_main	je .uring_xsk	root: the server's AF_XDP sockets - their epoll watch, their io_uring poll and its completion, the start's steps past ha_xdp_start (tests/native/xdp.sh, as root)
+src/HttpAsm/server.asm	taken	worker_main	je .xsk	root: the server's AF_XDP sockets - their epoll watch, their io_uring poll and its completion, the start's steps past ha_xdp_start (tests/native/xdp.sh, as root)
+src/HttpAsm/server.asm	taken	xdp_watch	jae .done	root: the server's AF_XDP sockets - their epoll watch, their io_uring poll and its completion, the start's steps past ha_xdp_start (tests/native/xdp.sh, as root)
+src/HttpAsm/server.asm	taken	xdp_watch	jz .next	root: the server's AF_XDP sockets - their epoll watch, their io_uring poll and its completion, the start's steps past ha_xdp_start (tests/native/xdp.sh, as root)
+src/HttpAsm/udp.asm	block	ha_udp_commit	.message_again	root: the UDP send path's AF_XDP branches - a burst offered to the worker's socket, the kernel's message when it cannot take it, the flush (tests/native/xdp.sh, as root)
+src/HttpAsm/udp.asm	fall	ha_udp_commit	je .message	root: the UDP send path's AF_XDP branches - a burst offered to the worker's socket, the kernel's message when it cannot take it, the flush (tests/native/xdp.sh, as root)
+src/HttpAsm/udp.asm	fall	ha_udp_commit	jnz .message_again	root: the UDP send path's AF_XDP branches - a burst offered to the worker's socket, the kernel's message when it cannot take it, the flush (tests/native/xdp.sh, as root)
+src/HttpAsm/udp.asm	fall	ha_udp_flush	je .flushed	root: the UDP send path's AF_XDP branches - a burst offered to the worker's socket, the kernel's message when it cannot take it, the flush (tests/native/xdp.sh, as root)
+src/HttpAsm/udp.asm	taken	ha_udp_commit	jnz .message_again	root: the UDP send path's AF_XDP branches - a burst offered to the worker's socket, the kernel's message when it cannot take it, the flush (tests/native/xdp.sh, as root)
+src/HttpAsm/xdp.asm	block	ha_xdp_commit	.datagram	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	block	ha_xdp_commit	.fallback	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	block	ha_xdp_commit	.headers	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	block	ha_xdp_commit	.out	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	block	ha_xdp_commit	.room	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	block	ha_xdp_commit	ha_xdp_commit	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	block	ha_xdp_flush	.out	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	block	ha_xdp_flush	.reclaim	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	block	ha_xdp_flush	.send	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	block	ha_xdp_flush	ha_xdp_flush	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	block	ha_xdp_receive	.batch	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	block	ha_xdp_receive	.deliver	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	block	ha_xdp_receive	.frame	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	block	ha_xdp_receive	.mac_ours	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	block	ha_xdp_receive	.other_mac	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	block	ha_xdp_receive	.out	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	block	ha_xdp_receive	.publish	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	block	ha_xdp_receive	.recycle	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	block	ha_xdp_receive	.refused	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	block	ha_xdp_receive	ha_xdp_receive	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	block	ha_xdp_start	.attach	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	block	ha_xdp_start	.no_ipv4	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	block	ha_xdp_start	.no_ipv6	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	block	ha_xdp_start	.socket	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	block	ha_xdp_stop	.record	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	block	httpasm_server_xdp_stats	.done	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	block	httpasm_server_xdp_stats	.next	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	block	httpasm_server_xdp_stats	.worker	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	block	xdp_learn	.claim	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	block	xdp_learn	.out	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	block	xdp_learn	xdp_learn	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	block	xdp_learnt	.miss	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	block	xdp_learnt	xdp_learnt	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	block	xneigh_slot	xneigh_slot	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	block	xo_bind	.out	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	block	xo_bind	.try	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	block	xo_bind	xo_bind	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	block	xo_setsockopt	xo_setsockopt	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	block	xring_map	.out	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	block	xring_map	xring_map	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	block	xs_unmap_ring	.out	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	block	xs_unmap_ring	xs_unmap_ring	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	block	xsk_open	.fill	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	block	xsk_open	.free	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	block	xsk_open	.out	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	block	xsk_open	xsk_open	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	block	xsk_reclaim	.out	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	block	xsk_reclaim	.take	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	block	xsk_reclaim	xsk_reclaim	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	ha_xdp_commit	ja .fallback	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	ha_xdp_commit	jb .datagram	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	ha_xdp_commit	jne .fallback	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	ha_xdp_commit	jne .headers	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	ha_xdp_commit	jz .fallback	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	ha_xdp_flush	je .reclaim	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	ha_xdp_flush	jne .reclaim	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	ha_xdp_flush	jz .out	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	ha_xdp_flush	jz .reclaim	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	ha_xdp_receive	jbe .batch	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	ha_xdp_receive	je .mac_ours	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	ha_xdp_receive	je .publish	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	ha_xdp_receive	jne .deliver	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	ha_xdp_receive	jne .deliver	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	ha_xdp_receive	jne .other_mac	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	ha_xdp_receive	jnz .refused	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	ha_xdp_receive	jz .out	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	ha_xdp_receive	jz .refused	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	ha_xdp_start	jae .attach	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	ha_xdp_start	js .failed	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	ha_xdp_start	js .failed	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	ha_xdp_start	js .failed	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	ha_xdp_start	js .failed	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	ha_xdp_start	js .failed	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	ha_xdp_start	js .failed	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	ha_xdp_start	jz .no_ipv4	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	ha_xdp_start	jz .no_ipv6	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	ha_xdp_start	jz .no_memory	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	ha_xdp_stop	jz .next	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	ha_xdp_stop	jz .record	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	httpasm_server_xdp_stats	jae .done	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	httpasm_server_xdp_stats	jl .out	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	httpasm_server_xdp_stats	jz .next	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	httpasm_server_xdp_stats	jz .next	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	xdp_learn	je .out	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	xdp_learn	jne .claim	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	xdp_learn	jne .claim	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	xdp_learn	jne .claim	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	xdp_learn	jne .claim	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	xdp_learn	jne .out	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	xdp_learn	jnz .out	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	xdp_learnt	jne .miss	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	xdp_learnt	jne .miss	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	xdp_learnt	jne .miss	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	xdp_learnt	jne .torn	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	xdp_learnt	jnz .miss	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	xo_bind	jne .out	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	xo_bind	jz .out	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	xring_map	ja .out	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	xs_close_fd	js .out	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	xs_unmap_ring	jz .out	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	xsk_open	ja .out	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	xsk_open	jb .fill	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	xsk_open	jb .free	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	xsk_open	jne .out	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	xsk_open	jne .out	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	xsk_open	js .out	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	xsk_open	js .out	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	xsk_open	js .out	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	xsk_open	js .out	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	xsk_open	js .out	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	xsk_open	js .out	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	xsk_open	js .out	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	xsk_open	js .out	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	xsk_open	js .out	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	xsk_open	js .out	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	xsk_open	js .out	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	xsk_open	js .out	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	xsk_open	jz .no_memory	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	xsk_open	jz .out	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	xsk_reclaim	je .out	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	fall	xsk_reclaim	jne .take	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	taken	ha_xdp_commit	jae .room	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	taken	ha_xdp_commit	jb .datagram	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	taken	ha_xdp_commit	jne .headers	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	taken	ha_xdp_commit	jz .fallback	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	taken	ha_xdp_flush	je .reclaim	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	taken	ha_xdp_flush	jne .reclaim	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	taken	ha_xdp_flush	jnz .send	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	taken	ha_xdp_receive	jbe .batch	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	taken	ha_xdp_receive	je .mac_ours	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	taken	ha_xdp_receive	je .publish	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	taken	ha_xdp_receive	jne .deliver	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	taken	ha_xdp_receive	jne .deliver	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	taken	ha_xdp_receive	jne .other_mac	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	taken	ha_xdp_receive	jnz .refused	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	taken	ha_xdp_receive	jz .out	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	taken	ha_xdp_receive	jz .refused	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	taken	ha_xdp_start	jae .attach	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	taken	ha_xdp_start	js .failed	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	taken	ha_xdp_start	js .failed	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	taken	ha_xdp_start	js .queues	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	taken	ha_xdp_start	jz .no_ipv4	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	taken	ha_xdp_start	jz .no_ipv6	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	taken	ha_xdp_start	jz .queues	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	taken	httpasm_server_xdp_stats	jae .done	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	taken	httpasm_server_xdp_stats	jz .next	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	taken	xdp_learn	je .out	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	taken	xdp_learn	jne .claim	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	taken	xdp_learn	jne .claim	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	taken	xdp_learnt	jne .miss	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	taken	xo_bind	jne .out	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	taken	xo_bind	jz .out	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	taken	xsk_open	jb .fill	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	taken	xsk_open	jb .free	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	taken	xsk_open	jne .out	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	taken	xsk_open	jz .out	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	taken	xsk_reclaim	je .out	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+src/HttpAsm/xdp.asm	taken	xsk_reclaim	jne .take	root: AF_XDP's datapath, reached as root where the kernel has AF_XDP (tests/native/xdp.sh: CI's runners and VM 920; WSL2's 5.15 has none)
+internal/driver.inc	taken	ha_xdp_commit	jz ..@.copied	unreachable: an empty datagram in a burst - the core never sends a datagram of 0 octets
+src/HttpAsm/xdp.asm	block	ha_xdp_start	.no_memory	rare: the neighbour table's calloc (128 KiB) failing, as root past the probe: the faults program's allocation failures run unprivileged and stop at the probe
+src/HttpAsm/xdp.asm	block	xdp_learnt	.torn	race: the entry rewritten between the reader's two reads of its sequence - a worker learning a peer's new MAC while another reads it
+src/HttpAsm/xdp.asm	block	xsk_open	.no_memory	rare: a worker's socket record's calloc (8.4 KiB) failing as root past the probe: the faults program's allocation failures stop at the probe
+src/HttpAsm/xdp.asm	fall	ha_xdp_commit	jae .room	rare: fewer free send frames than a burst needs - one send pass queueing more than the free stack's 1,024 (many connections' bursts in one worker's turn), which none of the tests' loads reaches (copy mode completes each frame within the flush)
+src/HttpAsm/xdp.asm	fall	ha_xdp_commit	jb .fallback	rare: enough frames once the completion ring's are taken back - a send pass past 1,024 frames, as above
+src/HttpAsm/xdp.asm	fall	ha_xdp_flush	jnz .send	rare: the send call answering EAGAIN XSK_KICKS (34) times in one flush - copy mode sends 32 frames a call, so more than the ring's 1,024 pending, or a device that stays busy
+src/HttpAsm/xdp.asm	fall	ha_xdp_receive	jz .out	rare: the fill ring's need-wakeup flag set - zero-copy drivers set it when they run out of frames; copy mode (the tests' only mode: veth and virtio-net refuse zero-copy) never does
+src/HttpAsm/xdp.asm	taken	ha_xdp_commit	ja .fallback	rare: a datagram past a frame with its headers (2,048 octets) - DPLPMTUD's probes on a link whose MTU passes 2,048 (jumbo frames); the tests' veth has 1,500
+src/HttpAsm/xdp.asm	taken	ha_xdp_commit	jb .fallback	rare: still short of frames after taking back the completion ring's - a send pass past 1,024 frames whose earlier frames the NIC has not finished
+src/HttpAsm/xdp.asm	taken	ha_xdp_commit	jne .fallback	unreachable: a path whose two ends differ in family - every path the server sends on came from a datagram it received (the core's, each a datagram's two ends; a stateless reply's, the datagram's own)
+src/HttpAsm/xdp.asm	taken	ha_xdp_flush	jz .out	unreachable: a worker without an AF_XDP socket - udp.asm's ha_udp_flush calls the flush only when quicw.xsk is set
+src/HttpAsm/xdp.asm	taken	ha_xdp_flush	jz .reclaim	rare: a send ring that needs no wakeup - a zero-copy driver polling it clears the flag; copy mode (the tests' only mode: veth and virtio-net refuse zero-copy) keeps it set from the ring's making
+src/HttpAsm/xdp.asm	taken	ha_xdp_receive	jz .out	unreachable: a readiness with no frame waiting - epoll and io_uring's poll report the socket readable only while its receive ring holds frames (xsk_poll), and the worker alone consumes the ring
+src/HttpAsm/xdp.asm	taken	ha_xdp_start	js .close_socket	race: SIOCGIFHWADDR refused for the interface SIOCGIFNAME has just named - only one removed between the two calls (ENODEV); SIOCGIFNAME's own refusal is taken (StartRefusesAnInterfaceItCannotServe)
+src/HttpAsm/xdp.asm	taken	ha_xdp_start	js .failed	rare: BPF_MAP_CREATE refused for the XSKMAP as root past the probe - memory (and before Linux 5.11 RLIMIT_MEMLOCK's charge, which root's limit covers)
+src/HttpAsm/xdp.asm	taken	ha_xdp_start	js .failed	unreachable: BPF_PROG_LOAD refused - the verifier accepts this program on every kernel the datapath runs on (each xdp.sh case loads it; XdpProgramTests holds its octets to the reviewed listing), so only memory could, under exhaustion
+src/HttpAsm/xdp.asm	taken	ha_xdp_start	js .failed	unreachable: BPF_MAP_UPDATE_ELEM refused for a queue below the map's own size with the socket just opened (its descriptor valid, its type the map's): only memory could
+src/HttpAsm/xdp.asm	taken	ha_xdp_start	js .out	rare: the interface's datagram socket (socket(AF_INET, SOCK_DGRAM)) refused - no descriptor (EMFILE, ENFILE) or no memory, at a start's end, where no test exhausts them
+src/HttpAsm/xdp.asm	taken	ha_xdp_start	jz .no_memory	rare: the neighbour table's calloc (128 KiB) failing, as root past the probe: the faults program's allocation failures run unprivileged and stop at the probe
+src/HttpAsm/xdp.asm	taken	ha_xdp_stop	jz .record	rare: a socket record whose UMEM was never mapped - xsk_open failed between its record and its UMEM (socket(AF_XDP) refused after the probe, itself rare)
+src/HttpAsm/xdp.asm	taken	httpasm_server_xdp_stats	jz .next	unreachable: a worker without QUIC state on a server with AF_XDP - create refuses xdp_ifindex without a QUIC configuration, and every worker of a QUIC server has its state (the other jz .next, a worker without a socket, is taken)
+src/HttpAsm/xdp.asm	taken	xdp_learn	jne .claim	rare: an entry holding another peer of the same family in the slot (the address's first eight octets differ) - two peers whose addresses' hashes meet, which none of the tests' few peers do
+src/HttpAsm/xdp.asm	taken	xdp_learn	jne .claim	rare: an entry holding another IPv6 peer that shares the first eight octets (the last eight differ) - two such peers in one slot, which no test has
+src/HttpAsm/xdp.asm	taken	xdp_learn	jne .out	race: the claim's lock cmpxchg lost to another writer of the same entry
+src/HttpAsm/xdp.asm	taken	xdp_learn	jnz .out	race: an entry another worker is writing (an odd sequence) - two workers learning peers of one slot at once
+src/HttpAsm/xdp.asm	taken	xdp_learnt	jne .miss	rare: the slot holding another peer of the same family (the address's first eight octets differ) - two peers in one slot, which no test has
+src/HttpAsm/xdp.asm	taken	xdp_learnt	jne .miss	rare: the slot holding another IPv6 peer sharing the first eight octets - two such peers in one slot, which no test has
+src/HttpAsm/xdp.asm	taken	xdp_learnt	jne .torn	race: the entry rewritten between the reader's two reads of its sequence - a worker learning a peer's new MAC while another reads it
+src/HttpAsm/xdp.asm	taken	xdp_learnt	jnz .miss	race: an entry being written (an odd sequence) when another worker reads it
+src/HttpAsm/xdp.asm	taken	xring_map	ja .out	rare: a ring's mmap refused - no memory
+src/HttpAsm/xdp.asm	taken	xs_unmap_ring	jz .out	rare: a ring never mapped - xsk_open failed before its four rings were (the UMEM's or a ring's setup refused, each rare or unreachable above)
+src/HttpAsm/xdp.asm	taken	xsk_open	ja .out	rare: the UMEM's anonymous mmap (4 MiB, populated) refused - no memory
+src/HttpAsm/xdp.asm	taken	xsk_open	jne .out	unreachable: XDP_MMAP_OFFSETS answering other than 128 octets - only kernels before 5.4 (no rings' flags), where the datapath could not run anyway: its BPF link needs 5.9
+src/HttpAsm/xdp.asm	taken	xsk_open	js .out	rare: socket(AF_XDP) refused after the probe's succeeded - no descriptor (EMFILE) or no memory
+src/HttpAsm/xdp.asm	taken	xsk_open	js .out	rare: XDP_UMEM_REG refused - no memory to pin the 4 MiB, or RLIMIT_MEMLOCK where CAP_IPC_LOCK is missing (root has it)
+src/HttpAsm/xdp.asm	taken	xsk_open	js .out	unreachable: XDP_UMEM_FILL_RING's size refused - XSK_RING (1,024) is a power of two the kernel takes, set once on a socket of its own
+src/HttpAsm/xdp.asm	taken	xsk_open	js .out	unreachable: XDP_UMEM_COMPLETION_RING's size refused - XSK_RING (1,024) is a power of two the kernel takes, set once on a socket of its own
+src/HttpAsm/xdp.asm	taken	xsk_open	js .out	unreachable: XDP_RX_RING's size refused - XSK_RING (1,024) is a power of two the kernel takes, set once on a socket of its own
+src/HttpAsm/xdp.asm	taken	xsk_open	js .out	unreachable: XDP_TX_RING's size refused - XSK_RING (1,024) is a power of two the kernel takes, set once on a socket of its own
+src/HttpAsm/xdp.asm	taken	xsk_open	js .out	unreachable: getsockopt(XDP_MMAP_OFFSETS) refused on a socket whose four rings are sized - the kernel answers it whole
+src/HttpAsm/xdp.asm	taken	xsk_open	js .out	rare: the receive ring's mmap refused (xring_map: no memory)
+src/HttpAsm/xdp.asm	taken	xsk_open	js .out	rare: the send ring's mmap refused (xring_map: no memory)
+src/HttpAsm/xdp.asm	taken	xsk_open	js .out	rare: the fill ring's mmap refused (xring_map: no memory)
+src/HttpAsm/xdp.asm	taken	xsk_open	js .out	rare: the completion ring's mmap refused (xring_map: no memory)
+src/HttpAsm/xdp.asm	taken	xsk_open	js .out	rare: copy mode's bind refused after zero-copy's answered EOPNOTSUPP on the same queue - another socket taking the queue between the two binds (a queue already held answers EBUSY to the first, which returns it; xo_bind tries an EBUSY again for a second)
+src/HttpAsm/xdp.asm	taken	xsk_open	jz .no_memory	rare: a worker's socket record's calloc (8.4 KiB) failing as root past the probe: the faults program's allocation failures stop at the probe
+src/HttpAsm/server.asm	taken	xdp_watch	js .out	rare: epoll_ctl refusing an AF_XDP socket (ENOMEM, or ENOSPC past fs.epoll.max_user_watches) at a start, which no test provokes
+src/HttpAsm/server.asm	taken	httpasm_server_start	js .open_failed	rare: xdp_watch's refusal (epoll_ctl: ENOMEM, ENOSPC) failing a start with AF_XDP, which no test provokes
+src/HttpAsm/server.asm	taken	worker_main	js .completion	unreachable: the AF_XDP socket's poll - never removed while the worker runs (the stop closes the sockets after the workers exit), it completes with the socket's readiness; the ring's close at the exit cancels what is armed, and no completion is reaped after

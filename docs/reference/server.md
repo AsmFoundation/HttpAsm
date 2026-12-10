@@ -2,7 +2,7 @@
 
 The server (Linux): one worker thread per core, each with its own listening socket (SO\_REUSEPORT), io\_uring ring (or epoll, where io\_uring is refused or not wanted), and connections. Handlers run on the worker that read the request.
 
-**In this section:** [`httpasm_server`](#httpasm_server) · [`httpasm_exchange`](#httpasm_exchange) · [`httpasm_handler`](#httpasm_handler) · [`httpasm_server_options`](#httpasm_server_options) · [`httpasm_ring_take`](#httpasm_ring_take) · [`httpasm_server_workers`](#httpasm_server_workers) · [`httpasm_server_create`](#httpasm_server_create) · [`httpasm_server_start`](#httpasm_server_start) · [`httpasm_server_port`](#httpasm_server_port) · [`httpasm_server_io`](#httpasm_server_io) · [`httpasm_server_listening`](#httpasm_server_listening) · [`httpasm_server_stop`](#httpasm_server_stop) · [`httpasm_server_destroy`](#httpasm_server_destroy) · [`httpasm_exchange_request`](#httpasm_exchange_request) · [`httpasm_exchange_body`](#httpasm_exchange_body) · [`httpasm_exchange_trailers`](#httpasm_exchange_trailers) · [`httpasm_exchange_defer`](#httpasm_exchange_defer) · [`httpasm_exchange_respond`](#httpasm_exchange_respond) · [`httpasm_exchange_refuse`](#httpasm_exchange_refuse) · [`httpasm_exchange_push`](#httpasm_exchange_push) · [`httpasm_exchange_tls`](#httpasm_exchange_tls)
+**In this section:** [`httpasm_server`](#httpasm_server) · [`httpasm_exchange`](#httpasm_exchange) · [`httpasm_handler`](#httpasm_handler) · [`httpasm_server_options`](#httpasm_server_options) · [`httpasm_ring_take`](#httpasm_ring_take) · [`httpasm_server_workers`](#httpasm_server_workers) · [`httpasm_server_create`](#httpasm_server_create) · [`httpasm_server_start`](#httpasm_server_start) · [`httpasm_server_port`](#httpasm_server_port) · [`httpasm_server_io`](#httpasm_server_io) · [`httpasm_server_listening`](#httpasm_server_listening) · [`httpasm_xdp_stats`](#httpasm_xdp_stats) · [`httpasm_server_xdp_stats`](#httpasm_server_xdp_stats) · [`httpasm_server_stop`](#httpasm_server_stop) · [`httpasm_server_destroy`](#httpasm_server_destroy) · [`httpasm_exchange_request`](#httpasm_exchange_request) · [`httpasm_exchange_body`](#httpasm_exchange_body) · [`httpasm_exchange_trailers`](#httpasm_exchange_trailers) · [`httpasm_exchange_defer`](#httpasm_exchange_defer) · [`httpasm_exchange_respond`](#httpasm_exchange_respond) · [`httpasm_exchange_refuse`](#httpasm_exchange_refuse) · [`httpasm_exchange_push`](#httpasm_exchange_push) · [`httpasm_exchange_tls`](#httpasm_exchange_tls)
 
 > [!NOTE]
 > The declarations and their comments below are `httpasm.h`'s own. A label such as `(M4 step 6a)` names the
@@ -121,6 +121,35 @@ typedef struct httpasm_server_options {
                                    prove its address with a Retry first (RFC 9000 8.1.2: a flood of
                                    spoofed Initials then costs the server no state); 0: never -
                                    HTTPASM_SERVER_QUIC_RETRY asks every one. Needs quic->token_key */
+    /* (M4 step 11b) AF_XDP: the interface index whose NIC's own rings carry QUIC's datagrams, past the kernel's
+     * IP and UDP layers (0: none - the kernel's UDP sockets alone). Needs quic set; the server's own addresses -
+     * every family it listens on with its address (address4, address6) set, never 0.0.0.0 or ::, which create
+     * refuses (-EINVAL): the datapath takes the frames to those addresses alone, as sockets bound to them are
+     * given them, and leaves the rest - a forwarding host's datagrams for others - to the kernel; root
+     * (CAP_NET_ADMIN, CAP_BPF and CAP_NET_RAW), an Ethernet interface, and a driver with native XDP and AF_XDP
+     * zero-copy - mlx5, ice,
+     * i40e and their like: a start on any other fails with -EOPNOTSUPP (copy mode measured 5.5 times the kernel
+     * UDP's CPU an octet on sends) unless HTTPASM_SERVER_XDP_COPY allows it (tests). Each start attaches an XDP
+     * program to the interface - its frames for the server's UDP port, IPv4 without options and not a fragment,
+     * IPv6 with UDP next, go to the AF_XDP socket of the queue they came on, and everything else to the kernel as
+     * before - and gives each worker a socket on the queue of its index, up to the NIC's queues. A connection is
+     * the worker's whose queue its first Initial came on (the NIC's hash keeps a flow on one queue, so its
+     * datagrams need no hand-over between workers): a worker past the NIC's queues takes none of the
+     * interface's, and a NIC's queues past the workers' stay the kernel's - give the NIC as many queues as the
+     * server has workers (ethtool -L DEV combined N). The UDP sockets stay too: the program leaves them what it
+     * does not take, and a peer whose MAC the server has not seen yet is answered on them. Each socket's UMEM, 4
+     * MiB, is locked memory (RLIMIT_MEMLOCK, unless CAP_IPC_LOCK). The stop detaches the program first.
+     * httpasm_server_xdp_stats counts what went each way. A start checks the interface first (-ENODEV, and
+     * -EOPNOTSUPP for one that is not Ethernet: no privilege needed), then AF_XDP itself (-EAFNOSUPPORT: a kernel
+     * built without it; -EPERM: no privilege); Linux 5.9 or later (the program is attached through a BPF link).
+     * Footguns: replies go to the MAC the peer's frames came from (the peer's, or its router's) - with asymmetric
+     * routing (another gateway for the way back) leave this 0; a frame forged on the link teaches the server a MAC
+     * as ARP does; the interface's other XDP program, if any, must be detached first (the attach fails with
+     * -EBUSY). A queue another AF_XDP socket holds is waited for, up to a second: the kernel lets go of a closed
+     * socket's queue a moment after its close (a stop then a start meet it), and a server started while another
+     * still holds the interface takes it over when that one stops within the second; held past it, the start
+     * fails with -EBUSY. */
+    uint32_t xdp_ifindex;
 } httpasm_server_options;
 ```
 
@@ -261,6 +290,12 @@ uint32_t httpasm_server_workers(const httpasm_server *server);
  * HTTPASM_SERVER_NO_ALT_SVC: no advertisement - a caller that advertises otherwise (another port,
  * behind a balancer) or wants no client to move. */
 #define HTTPASM_SERVER_NO_ALT_SVC   0x0010
+```
+
+```c
+/* (M4 step 11b) AF_XDP in copy mode where the NIC refuses zero-copy: for tests only (options.xdp_ifindex says
+ * why - copy mode costs more than the kernel's own UDP). Without xdp_ifindex, create refuses it (-EINVAL). */
+#define HTTPASM_SERVER_XDP_COPY     0x0020
 #define HTTPASM_SERVER_IO_NONE      0   /* httpasm_server_io: not running */
 #define HTTPASM_SERVER_IO_EPOLL     1   /* every worker on epoll */
 #define HTTPASM_SERVER_IO_URING     2   /* every worker on its own io_uring */
@@ -323,6 +358,40 @@ uint32_t httpasm_server_io(const httpasm_server *server);
  * HTTPASM_SERVER_IPV6 bits - what the options asked for, less IPv6 where the server was left to
  * choose and the kernel has none (HTTPASM_SERVER_IPV4's rule); 0 when the server is not running. */
 uint32_t httpasm_server_listening(const httpasm_server *server);
+```
+
+<a id="httpasm_xdp_stats"></a>
+
+### `httpasm_xdp_stats`
+
+```c
+/* (M4 step 11b) AF_XDP's counts since the start (options.xdp_ifindex), every worker's summed: frames taken from
+ * the NIC's rings and handed to QUIC; of those, datagrams handed to another worker (copied: a connection is the
+ * worker's whose queue its Initial came on, and the NIC's hash keeps a flow on one queue, so this counts peers that
+ * moved - a NAT's rebinding, a migration - and stays near 0 otherwise; a count that grows with the traffic says the
+ * NIC spreads one flow over queues); frames refused (dropped, as the kernel drops them: httpasm_xdp_frame_parse's
+ * rules); datagrams sent as frames; bursts sent on the kernel's UDP socket instead (a peer whose MAC is not known
+ * yet, no frame free, a datagram larger than a frame); the workers with a socket; and whether every socket is
+ * zero-copy. Each count is read while the workers run, so the sum is a moment's, not a snapshot. */
+typedef struct httpasm_xdp_stats {
+    uint64_t received;
+    uint64_t handed;                    /* of received: handed to the worker that owns the connection */
+    uint64_t refused;
+    uint64_t sent;
+    uint64_t fallbacks;
+    uint32_t sockets;                   /* workers with an AF_XDP socket */
+    uint32_t zero_copy;                 /* 1: every socket zero-copy; 0: copy mode (HTTPASM_SERVER_XDP_COPY) */
+} httpasm_xdp_stats;
+```
+
+<a id="httpasm_server_xdp_stats"></a>
+
+### `httpasm_server_xdp_stats`
+
+```c
+/* Fills stats (above). Returns 0, or -1 (stats untouched) when the server is not running, or runs without
+ * AF_XDP. */
+int httpasm_server_xdp_stats(const httpasm_server *server, httpasm_xdp_stats *stats);
 ```
 
 <a id="httpasm_server_stop"></a>

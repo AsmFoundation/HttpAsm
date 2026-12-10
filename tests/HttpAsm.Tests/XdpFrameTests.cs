@@ -70,7 +70,8 @@ public sealed unsafe class XdpFrameTests
 
     /// <summary>
     /// The ABI: httpasm_xdp_frame_view registered as struct id 97, 72 octets as the C# mirror lays them out (the MACs at
-    /// 48 and 54, the ECN at 60, the payload's offset and length at 64 and 68); id 98 answers 0.
+    /// 48 and 54, the ECN at 60, the payload's offset and length at 64 and 68); 11b's id follows it (98:
+    /// XdpProgramTests.StatsMatchTheLibrary, which checks that 99 answers 0).
     /// </summary>
     [Fact]
     public void ViewMatchesTheLibrary()
@@ -78,7 +79,7 @@ public sealed unsafe class XdpFrameTests
         Platform.RequireLinuxX64();
         Assert.Equal(72u, Native.StructSize(97));
         Assert.Equal((uint)sizeof(XdpFrameView), Native.StructSize(97));
-        Assert.Equal(0u, Native.StructSize(98));
+        Assert.NotEqual(0u, Native.StructSize(98));
         Assert.Equal(48, (int)Marshal.OffsetOf<XdpFrameView>(nameof(XdpFrameView.LocalMac)));
         Assert.Equal(54, (int)Marshal.OffsetOf<XdpFrameView>(nameof(XdpFrameView.RemoteMac)));
         Assert.Equal(60, (int)Marshal.OffsetOf<XdpFrameView>(nameof(XdpFrameView.Ecn)));

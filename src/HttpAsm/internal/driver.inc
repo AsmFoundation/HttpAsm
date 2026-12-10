@@ -190,6 +190,18 @@ struc server
     ; during.
     .alt_svc_length:    resd 1  ; its octets; 0: no advertisement
     .alt_svc:           resb ALT_SVC_ROOM
+    ; (M4 step 11b) AF_XDP's datapath (xdp.asm): the options' interface (0: none) and what each start made on it -
+    ; the descriptors are -1 when not open (create sets them so: 0 is a descriptor), the table 0 when not made.
+    alignb 8
+    .xdp_ifindex:       resd 1  ; options.xdp_ifindex
+    .xdp_queues:        resd 1  ; the queues this start serves: min(the NIC's, the workers'): workers past it have
+                                ; no AF_XDP socket (their share of the traffic stays the kernel's)
+    .xdp_map:           resd 1  ; the XSKMAP: queue -> its worker's socket
+    .xdp_prog:          resd 1  ; the XDP program
+    .xdp_link:          resd 1  ; the BPF link that attaches it (its close detaches it)
+    .xdp_copy:          resd 1  ; 1: some socket runs in copy mode (HTTPASM_SERVER_XDP_COPY allowed it)
+    .xdp_mac:           resb 8  ; the interface's MAC (6 octets): every frame's source
+    .xdp_neigh:         resq 1  ; the neighbour table (XDP_NEIGH_SLOTS xneigh records), or 0
 endstruc
 
 HA_DELIVER_HANDLER  equ 0       ; options.handler, once per request (M1's contract)
@@ -791,6 +803,57 @@ HA_PORT_TRIES       equ 8       ; starts' attempts at a free port when the optio
 
 HA_TAG_UDP4         equ 5       ; the worker's IPv4 UDP socket (quicw.udp4)
 HA_TAG_UDP6         equ 6       ; its IPv6 one (quicw.udp6)
+HA_TAG_XSK          equ 7       ; (M4 step 11b) its AF_XDP socket (quicw.xsk's xsk.fd)
+
+; (M4 step 11b) ha_qd_datagram's ecx: the datagram came off an AF_XDP socket's ring (xdp.asm). An Initial for no
+; connection then starts one at this worker, whatever worker the client's own ID names: the NIC's hash keeps the
+; flow's 4-tuple on this socket's queue, so every later datagram of it comes to this worker too. Left to the name, the
+; connection would sit at a worker the queue does not feed - each of its datagrams copied over to it (the first VM
+; run: 8 workers on 4 queues, every answer of a connection named past the queues sent through the kernel's UDP, a
+; worker there having no socket of its own). Above the ECN mark's two bits, apart from QD_STRAY_BIT (0x100,
+; quic_driver.asm, which checks the two never meet).
+QD_XSK_BIT          equ 0x200
+
+; (M4 step 11b) AF_XDP (xdp.asm). One ring of an AF_XDP socket as this side keeps it: the kernel's mapping and the
+; places in it (the producer and consumer indices are u32s the two sides share; flags carries XDP_RING_NEED_WAKEUP),
+; and this side's own index - the producer for a ring it fills (fill, send), the consumer for one it drains (receive,
+; completion) - published with a plain store after the descriptors it covers (x86's store order is the release).
+struc xring
+    .map:               resq 1  ; the mapping's start (munmap's), 0 when not mapped
+    .map_size:          resq 1
+    .producer:          resq 1  ; -> u32
+    .consumer:          resq 1  ; -> u32
+    .flags:             resq 1  ; -> u32
+    .descs:             resq 1  ; the descriptors: u64 addresses (fill, completion) or xdp_desc (receive, send)
+    .cached:            resd 1  ; this side's index
+    .pad:               resd 1
+endstruc
+XSK_RING            equ 1024    ; every ring's entries (a power of two): the fill ring holds every receive frame
+XSK_FRAME           equ 2048    ; a UMEM chunk: a received frame lands 256 octets in (XDP_PACKET_HEADROOM), so 1,792
+                                ; octets are left - a 1,500-octet MTU's frames; a sent frame may use all 2,048
+XSK_RX_FRAMES       equ 1024    ; the receive half of the UMEM (the fill ring's): frames XSK_FRAME apart from 0
+XSK_TX_FRAMES       equ 1024    ; the send half, after it
+XSK_UMEM            equ (XSK_RX_FRAMES + XSK_TX_FRAMES) * XSK_FRAME     ; 4 MiB a worker, locked (RLIMIT_MEMLOCK)
+; A worker's AF_XDP socket (calloc'd at the start, freed at the stop): its descriptor, the UMEM, the four rings, the
+; send half's free frames, and its counters (read by httpasm_server_xdp_stats from another thread: each an aligned
+; qword, a torn read impossible).
+struc xsk
+    .fd:                resd 1  ; -1 until the socket is open
+    .pad_fd:            resd 1  ; (the qwords after it aligned)
+    .umem:              resq 1  ; the UMEM's mapping, 0 when not mapped
+    .rx:                resb xring_size
+    .tx:                resb xring_size
+    .fill:              resb xring_size
+    .comp:              resb xring_size
+    .free_count:        resd 1  ; send frames free: .free[0 .. free_count)
+    .pad:               resd 1
+    .received:          resq 1  ; frames the parser took, handed to the driver
+    .handed:            resq 1  ; of those, datagrams the driver handed to another worker (a peer that moved queues)
+    .refused:           resq 1  ; frames it refused: dropped
+    .sent:              resq 1  ; datagrams sent as frames
+    .fallbacks:         resq 1  ; bursts left to the kernel's UDP socket (no MAC, no frames free, too large)
+    .free:              resq XSK_TX_FRAMES  ; the send half's free frames: their UMEM addresses
+endstruc
 
 ; Tunables.
 QD_CONNECTIONS      equ 1024    ; QUIC connections a worker holds at once when the options say 0
@@ -844,6 +907,7 @@ struc quicw
                                 ; EAGAIN (ENOMEM: ha_udp_rest), as a resting listener's accept_resume; 0: watched
     .rx:                resq 1  ; the receive area (QD_BATCH messages: headers, names, controls, buffers)
     .tx:                resq 1  ; the send area (QD_SENDS messages)
+    .xsk:               resq 1  ; (M4 step 11b) this worker's AF_XDP socket (struc xsk), or 0: none this start
     .udp4:              resd 1  ; the IPv4 UDP socket, or -1
     .udp6:              resd 1  ; the IPv6 UDP socket, or -1
     .conns:             resd 1  ; QUIC connections held
@@ -854,6 +918,9 @@ struc quicw
     .flags:             resd 1  ; QW_*
     .table_count:       resd 1  ; IDs in the table (kept under three quarters of its slots)
     .index:             resd 1  ; this worker's index (the one its IDs name under steering)
+    .xsk_pending:       resd 1  ; (M4 step 11b) frames queued on the AF_XDP socket's send ring since the last flush:
+                                ; the send pass flushes when this or tx_count is not 0 (an AF_XDP send adds no message)
+    .xsk_pad:           resd 1  ; keeps .events 8-aligned
     .events:            resb QD_EVENTS * httpasm_quic_event_size
 endstruc
 

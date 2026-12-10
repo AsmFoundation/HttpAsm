@@ -13,8 +13,8 @@ No compiler instruments NASM, so HttpAsm does it itself:
    marks.
 2. **`tests/coverage/coverage_rt.asm`** writes the marks out when a process exits.
 3. **Everything the tests run, runs against that build:** the .NET suite at every CPU tier on both I/O
-   backends, the io_uring fallback program, the tier program natively and under Intel SDE, and the
-   fuzzers' replays of every input they kept.
+   backends, the io_uring fallback program, the tier program natively and under Intel SDE, the fuzzers'
+   replays of every input they kept, and AF_XDP's tests as root.
 4. **`tests/coverage/report.cs`** sums the marks per file, lists every mark that did not run, and applies
    the gate.
 
@@ -31,13 +31,14 @@ Each reason starts with its kind:
 
 | Kind | Meaning | Entries today |
 |---|---|---:|
-| `unreachable` | A proof, from the code, that nothing reaches it: each caller's checks, an invariant, the kernel's guarantees | 648 |
-| `rare` | Reachable, under conditions no test provokes yet, named in the entry | 106 |
-| `race` | Taken only by a race between threads, or between a worker and the kernel's completions: it may run in any one run, so it is exempt from going stale | 53 |
+| `unreachable` | A proof, from the code, that nothing reaches it: each caller's checks, an invariant, the kernel's guarantees | 661 |
+| `rare` | Reachable, under conditions no test provokes yet, named in the entry | 136 |
+| `race` | Taken only by a race between threads, or between a worker and the kernel's completions, or by a timing the tests meet in some runs: it may run in any one run, so it is exempt from going stale | 60 |
 | `kernel` | Reached on some kernels and not on others (the gate runs on WSL's 5.15 and on CI's newer kernel): exempt likewise | 5 |
+| `root` | Reached only by AF_XDP's tests, which need root and a kernel with AF_XDP: where they ran (CI), each such mark must run like any other; where they cannot run (WSL's kernel has no AF_XDP), it is exempt | 186 |
 
-812 marks are listed in all: 651 taken edges, 87 fall-through edges and 74 blocks. Every other mark of the
-library runs under the tests.
+1,048 marks are listed in all: 737 taken edges, 176 fall-through edges and 135 blocks. Every other mark of
+the library runs under the tests.
 
 CI runs the gate on every push, and writes the report to the run's summary.
 

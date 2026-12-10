@@ -10,7 +10,7 @@ A step that fails fails the run, and `main` moves only once a run passes.
 | Proven constants | The crypto circuits, DES, the string preparation tables, every curve's constants and fixed-base table, FFDHE's primes and Brotli's dictionary are proven again and match the committed code (see [Generated and proven tables](generated.md)) |
 | Build | The core, `libhttpasm.so` and the tests, with every NASM and C# warning an error |
 | The runner's CPU | Printed, so each run says which tiers it could test natively |
-| Tests | The .NET suite at every CPU tier the runner has (v1, v2, v3, and v4 with AVX-512), each on epoll and then with every server asking for io_uring; the tier program natively and under Intel SDE; the native checks; every input the fuzzers kept, replayed; h2spec's 146 cases |
+| Tests | The .NET suite at every CPU tier the runner has (v1, v2, v3, and v4 with AVX-512), each on epoll and then with every server asking for io_uring; the tier program natively and under Intel SDE; the native checks, AF_XDP's datapath as root among them; every input the fuzzers kept, replayed; h2spec's 146 cases |
 | BoGo | BoringSSL's TLS test runner against the shim: every test that runs passes |
 | tlsfuzzer | Its TLS 1.3 and 1.2 scripts against the test server: every script passes |
 | Interop | Our server and client against curl, OpenSSL, GnuTLS, BoringSSL, rustls, nginx, h2o, Chromium and Firefox over TLS 1.3 and 1.2: every case passes, and a missing peer fails the run |
@@ -23,6 +23,8 @@ A step that fails fails the run, and `main` moves only once a run passes.
 - `HTTPASM_REQUIRE_LINUX=1`: a native test that would skip fails instead.
 - `HTTPASM_REQUIRE_URING=1`: the runner's kernel has io_uring, so a server that asks for it and silently
   falls back to epoll fails the run.
+- `HTTPASM_REQUIRE_XDP=1`: AF_XDP's tests run as root through `sudo`, on a kernel with AF_XDP; a skip fails
+  the run.
 - A missing interop peer fails the run.
 - h2spec's 146 cases are required, not merely run.
 

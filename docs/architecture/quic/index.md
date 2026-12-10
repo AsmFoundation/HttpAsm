@@ -35,7 +35,7 @@ datagrams, connection IDs to route, path changes, and the end (CLOSED, with the 
 | [Congestion control](congestion-control.md) | RFC 9002 7; RFC 9438; RFC 9406; RFC 9959 | `quic_cc.asm`, `quic_resume.asm` |
 | [Packet protection](packet-protection.md) | RFC 9001 5, 6, 9.5 | `quic_protect.asm`, `quic_rekey.asm` |
 | [Closing, idling and key updates](lifetime.md) | RFC 9000 10; RFC 9001 6 | `quic_conn.asm`, `quic_rekey.asm` |
-| [The datapath](datapath.md) | - | the library's `udp.asm`, `quic_driver.asm`; `quic_steer.asm` |
+| [The datapath](datapath.md) | - | the library's `udp.asm`, `quic_driver.asm`, `xdp.asm` (AF_XDP); `quic_steer.asm`, `xdp_frame.asm`, `xdp_program.asm` |
 | [Versions](versions.md) | RFC 8999; RFC 9368; RFC 9369; RFC 9287 | `quic_packet.asm`, `quic_conn.asm` |
 
 ## The configuration
@@ -48,5 +48,5 @@ whole and writes the defaults it stands for, so a caller reads back what a zero 
 
 ## Not built
 
-Multipath QUIC (RFC 10069) is out of this milestone; so is AF_XDP, the opt-in datapath decided as
-milestone 4's last step. The QUIC interop runner's cases and h3spec run as milestone 4's last step too.
+Multipath QUIC (RFC 10069) is out of this milestone. The QUIC interop runner's cases and h3spec run as
+milestone 4's last step.

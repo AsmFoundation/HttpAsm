@@ -31,7 +31,8 @@
  * serves); --post PATH:N sends N octets of it as the body (an echo comes back as the same pattern).
  *
  * Options (each a word and its value, any order; --get and --post repeat, up to 256 requests in all):
- *   --host A.B.C.D|IPV6    the server's address (default 127.0.0.1)
+ *   --host A.B.C.D|IPV6    the server's address (default 127.0.0.1); (M4 step 11c) an IPv6 one with its scope after
+ *                          a % (fe80::1%eth0), as a link-local one needs
  *   --port N               its UDP port (required)
  *   --server-name NAME     TLS's server_name and every request's :authority (default "localhost")
  *   --trust FILE           a PEM bundle of trust anchors: the server's chain is validated against them and held to
@@ -50,6 +51,7 @@
  * Never in production: the trust is whatever --trust names, and the session file is a secret written in the clear.
  */
 #include <arpa/inet.h>
+#include <net/if.h>
 #include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -254,16 +256,31 @@ int main(int argc, char **argv)
         if (opt.many && opt.requests[j].body_length > 0)
             usage("--many sends no bodies: a POST of N octets is httpasm_client_send's");
 
-    /* The address: IPv4 when it parses as one, else IPv6. */
+    /* The address: IPv4 when it parses as one, else IPv6 - (M4 step 11c) with its scope after a '%' (fe80::1%eth0:
+     * the interface by name or index), which a link-local address needs to say which link it is on. */
     httpasm_quic_address address;
     memset(&address, 0, sizeof address);
     address.port = (uint16_t)opt.port;
-    if (inet_pton(AF_INET, opt.host, address.address) == 1)
+    char host[INET6_ADDRSTRLEN + IF_NAMESIZE + 2];
+    snprintf(host, sizeof host, "%s", opt.host);
+    char *scope = strchr(host, '%');
+    if (scope != NULL)
+        *scope++ = '\0';
+    if (scope == NULL && inet_pton(AF_INET, host, address.address) == 1) {
         address.family = AF_INET;
-    else if (inet_pton(AF_INET6, opt.host, address.address) == 1)
+    } else if (inet_pton(AF_INET6, host, address.address) == 1) {
         address.family = AF_INET6;
-    else
-        usage("--host is no IPv4 or IPv6 address");
+        if (scope != NULL) {
+            char *end;
+            address.scope_id = if_nametoindex(scope);
+            if (address.scope_id == 0)
+                address.scope_id = (uint32_t)strtoul(scope, &end, 10);
+            if (address.scope_id == 0)
+                usage("--host's scope (after the %) names no interface");
+        }
+    } else {
+        usage("--host is no IPv4 or IPv6 address (an IPv6 one with %SCOPE when link-local)");
+    }
 
     /* TLS's configuration in QUIC's mode offering "h3"; the anchors (the library's own loader) when --trust names
      * them, so the server's chain is validated and held to the server name. */

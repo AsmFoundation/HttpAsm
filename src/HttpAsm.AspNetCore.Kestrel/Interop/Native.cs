@@ -89,8 +89,8 @@ internal struct HttpAsmH1Limits
     public uint Reserved;
 }
 
-/// <summary>The server's settings (httpasm_server_options, 112 octets since M4 step 6b's QUIC fields); a zero field
-/// takes its default.</summary>
+/// <summary>The server's settings (httpasm_server_options, 120 octets since M4 step 11b's xdp_ifindex; 112 from 6b's
+/// QUIC fields); a zero field takes its default.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal unsafe struct NativeServerOptions
 {
@@ -141,6 +141,9 @@ internal unsafe struct NativeServerOptions
     /// <summary>(M4 step 6b) Handshakes in progress per worker past which a new QUIC connection is asked for a Retry
     /// first; 0: never. Unused while <see cref="Quic"/> is null.</summary>
     public uint QuicRetryAbove;
+    /// <summary>(M4 step 11b) The interface for AF_XDP's datapath (QUIC's datagrams on the NIC's rings); 0: none. This
+    /// server leaves it 0 (it has no QUIC yet). The 4 octets after it are C's padding: 120 octets in all.</summary>
+    public uint XdpIfindex;
 }
 
 /// <summary>

@@ -1,7 +1,7 @@
 # Reference
 
 The C ABI of `libhttpasm.so`, section by section, as `httpasm.h` declares it: every function, structure and callback
-with its contract - what it takes, what it returns, what it refuses, its footguns - in the header's own words. 468 functions and 116 types in 57 sections.
+with its contract - what it takes, what it returns, what it refuses, its footguns - in the header's own words. 470 functions and 117 types in 57 sections.
 
 > [!NOTE]
 > **Not released yet.** The ABI's version is 0 (`httpasm_abi_version`), and nothing is promised before the first
@@ -44,7 +44,7 @@ with its contract - what it takes, what it returns, what it refuses, its footgun
 
 | Section | Declares |
 |---|---|
-| [The server](server.md) | 17 functions, 4 types |
+| [The server](server.md) | 18 functions, 5 types |
 | [The client](client.md) | 9 functions, 2 types |
 
 ## QUIC
@@ -53,7 +53,7 @@ with its contract - what it takes, what it returns, what it refuses, its footgun
 |---|---|
 | [QUIC: integers and packet protection](quic-protection.md) | 22 functions, 2 types |
 | [QUIC: codecs](quic-codecs.md) | 9 functions, 3 types |
-| [QUIC: the connection](quic-connection.md) | 28 functions, 7 types |
+| [QUIC: the connection](quic-connection.md) | 29 functions, 7 types |
 
 ## TLS
 

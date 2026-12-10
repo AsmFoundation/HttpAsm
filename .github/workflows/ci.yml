@@ -44,7 +44,13 @@
 #        more, a stopped listener (or a failed start's) refuses connections and a restart's
 #        takes them all, on epoll and on io_uring;
 #      - tests/fuzz/replay.sh: every input the fuzzers kept (seeds, minimized corpora),
-#        replayed with every check of theirs against the Release objects.
+#        replayed with every check of theirs against the Release objects;
+#      - (M4 step 11c) tests/native/xdp.sh, as root through sudo: AF_XDP's datapath end to end,
+#        httpasm-serve with --xdp (copy mode: veth has no zero-copy) and httpasm-h3get in two
+#        network namespaces over veth - every datagram through the XDP program and the sockets
+#        (the namespace's kernel UDP counters unmoved), none handed between workers, the
+#        refusals (no zero-copy, an interface already held); HTTPASM_REQUIRE_XDP=1 makes a skip
+#        a failure.
 #      HTTPASM_REQUIRE_LINUX=1: a native test that would skip fails instead, so nothing passes
 #      by not running. h2spec and Intel SDE come from tests/tools.sh, pinned by version and
 #      SHA-256; h2spec's 146 cases are required. The interop peers too: Go's ECH peer, and
@@ -79,6 +85,9 @@
 #      gate: every marker of libhttpasm.so runs under the tests or is listed, with its reason,
 #      in tests/coverage/unreachable.tsv, and no listed one runs (bar the races and the
 #      kernel-dependent ones, which may run or not); code the build could not mark fails it.
+#      (M4 step 11c) tests/native/xdp.sh runs here as root too, so the root: entries - the
+#      markers only it reaches, AF_XDP's datapath - must each run (a run without it, WSL2's,
+#      exempts them).
 #   5. tests/ct/run.sh: constant time. The ConstantTime build (HA_DECLASSIFY's few sites of
 #      values public by design marked defined) runs every function of the C ABI that takes a
 #      secret (tests/native/ct.c, at every tier valgrind's CPU offers) under valgrind's memcheck
@@ -137,6 +146,9 @@ jobs:
     timeout-minutes: 120
     env:
       HTTPASM_REQUIRE_LINUX: "1"
+      # (M4 step 11c) tests/native/xdp.sh (run by tests/run-linux.sh, so in the tests and the coverage run) may not
+      # skip: the runner has passwordless sudo and a kernel with AF_XDP and veth's native XDP
+      HTTPASM_REQUIRE_XDP: "1"
       DOTNET_NOLOGO: "1"
       DOTNET_CLI_TELEMETRY_OPTOUT: "1"
     steps:
@@ -202,6 +214,13 @@ jobs:
         with:
           path: ~/.cache/httpasm/openssl-3.5.9
           key: openssl-3.5.9-${{ hashFiles('tests/tools.sh', 'tests/interop/openssl/build.sh') }}
+
+      - name: AF_XDP's test tools (ethtool and tcpdump, for tests/native/xdp.sh)
+        # (M4 step 11c) the script turns the client veth's checksum offload off with ethtool (veth would otherwise
+        # hand the server's AF_XDP sockets frames whose UDP checksum is unfilled) and checks the frames the server
+        # built on the wire with tcpdump; each installed when the image lacks it
+        run: |
+          command -v ethtool && command -v tcpdump || { sudo apt-get update -q && sudo apt-get install -y -q ethtool tcpdump; }
 
       - name: Tests - every CPU tier on both backends; the tier program natively and under Intel SDE
         env:

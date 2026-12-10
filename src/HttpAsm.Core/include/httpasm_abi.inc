@@ -2053,6 +2053,8 @@ endstruc
 HTTPASM_XDP_IPV4_HEADERS        equ 42      ; Ethernet 14, IPv4 20 (no options), UDP 8: what
                                             ; httpasm_xdp_frame_build writes before an IPv4 payload
 HTTPASM_XDP_IPV6_HEADERS        equ 62      ; Ethernet 14, IPv6 40, UDP 8
+HTTPASM_XDP_PROGRAM_LENGTH      equ 43      ; (11b) httpasm_xdp_program's eBPF instructions, 8 octets each
+                                            ; (net/xdp_program.asm checks its table against this at build time)
 
 ; A connection's configuration, shared by every connection made from it (kept by pointer while
 ; they live). httpasm_quic_config_init checks it and fills .memory.

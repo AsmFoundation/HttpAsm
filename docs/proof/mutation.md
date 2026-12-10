@@ -42,6 +42,10 @@ where the code could be wrong and the suite would stay green.
 | The HTTP/3 client | `client_quic.asm`, the client's hand-overs | 138 | 114 caught at once, 17 by tests written for them, 3 equivalent, 4 rare |
 | The flagship's first levers | Per-packet hints, the burst gate, batched header protection | 27 | 26 caught (2 by tests written for them), 1 equivalent |
 | The length-oblivious open | `httpasm_quic_unprotect_ct`, `httpasm_quic_open_ct`: the move, the tag checks, the counter modes | 45 | All caught, 2 by checks written for them (the move's tail buffer checked against a stack filled with 0xA5; the AVX2 verifier entered with dirty vector registers) |
+| AF_XDP's frame codec | `xdp_frame.asm`: the frame reader and builder | 80 | 78 caught, 2 equivalent |
+| The frame builder's sums | Its checksums summed from the registers that write the headers | 32 | All caught |
+| IPv6's flow label | The builder's label argument | 7 | All caught |
+| AF_XDP's datapath | `xdp.asm`, `xdp_program.asm`, and the hooks in the driver, the UDP send path and the server, judged as root over veth | 147 | 126 caught at once, 8 by cases written for them, 6 equivalent, 7 rare; 1 retired with the code it mutated |
 
 ## What the mutants found
 
@@ -57,3 +61,14 @@ Beyond the tests they asked for, rounds found defects the suite had not:
   second came. The client had taken any server packet as settling the version; RFC 9369 4 settles it
   only by a long header in another version, or by a CRYPTO frame in the original one. Fixed, with a test
   that fails without the fix.
+
+Some rounds found what the tests could not see, though the code was right:
+
+- **AF_XDP's datapath:** in copy mode, the only mode the tests' veth pairs have, the kernel sends what waits
+  on an AF_XDP socket whenever an arriving datagram polls it, so a send path that never woke the kernel
+  passed every case; and QUIC sends a lost datagram again, so frames shared between the receive and send
+  halves of the socket's memory passed too. The send path's own exception for copy mode, which kept the
+  tests from ever reading the send ring's flag, went (the kernel keeps that flag set in copy mode), and
+  cases were written for each blind spot: an answer made 300 ms after its request, which only the wake
+  carries; the receive ring filled while the server is stopped, with answers written while its frames wait;
+  and an address of a family the server does not listen on, filled in its options all the same.

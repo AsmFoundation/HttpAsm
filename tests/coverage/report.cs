@@ -24,7 +24,18 @@
 //     behavior a kernel release changed: io_uring reporting POLLRDHUP to a poll for room
 //     before 2026-10-29). The gate runs on WSL's 5.15 here and on CI's runner kernel there,
 //     and an entry that is right for one must not fail the other.
+// (M4 step 11c) A third kind is exempt or not by the run: "root:" names a marker only the
+// privileged tests reach (tests/native/xdp.sh, as root, where the kernel has AF_XDP: AF_XDP's
+// datapath). A run in which any "root:" marker ran is one in which those tests ran, and there
+// every "root:" entry is set aside - each of its markers must run, as an unlisted one must; a
+// run in which none ran (WSL2's kernel has no AF_XDP; a machine whose sudo asks a password skips
+// them) exempts them all, as "kernel:" entries are. So CI, which runs them, holds the datapath
+// to the whole rule, and a run that cannot does not fail for it.
 // A key's markers alike are one multiset entry, so all of a key's lines must be exempt, or none.
+// A key may hold root: lines beside plain ones (three "js .failed" of one function: one taken
+// unprivileged, one only as root, one never): its plain lines' count is what must stay unrun in
+// every run, and its root: lines' count may stay unrun beside it only where the privileged
+// tests did not run.
 // The gate also fails on a source the build assembled without markers when its object holds
 // instructions (instrument.cs records how many octets): that code would be invisible to every
 // rule above. A source of tables only is listed and passes.
@@ -166,9 +177,10 @@ internal static partial class Coverage
         string listPath = Path.Combine(repo, "tests/coverage/unreachable.tsv");
         Dictionary<string, int> listed;
         HashSet<string> races;
+        Dictionary<string, int> root;
         try
         {
-            (listed, races) = ReadList(listPath);
+            (listed, races, root) = ReadList(listPath);
         }
         catch (InvalidDataException e)
         {
@@ -176,24 +188,44 @@ internal static partial class Coverage
             return 2;
         }
         var notRunKeys = notRun.GroupBy(m => m.Key).ToDictionary(g => g.Key, g => g.Count());
-        var unlisted = notRunKeys.Where(p => p.Value > listed.GetValueOrDefault(p.Key)).ToList();
+        // (M4 step 11c) The privileged tests ran when any "root:" marker ran: fewer of a root key's
+        // markers unrun than its lines list (were it a plain line's marker that ran instead, the
+        // gate fails on it as stale all the same). A key may hold plain lines and root: lines (one
+        // "js .failed" of a function never taken, another only as root): its plain lines' count
+        // is what must stay unrun in every run; its root: lines' count may stay unrun only where
+        // the privileged tests did not run (the header says why).
+        bool privileged = root.Any(p => notRunKeys.GetValueOrDefault(p.Key) < listed[p.Key]);
+        int Allowed(string key) => listed.GetValueOrDefault(key) - (privileged ? root.GetValueOrDefault(key) : 0);
+        int Plain(string key) => listed.GetValueOrDefault(key) - root.GetValueOrDefault(key);
+        Console.WriteLine();
+        Console.WriteLine(root.Count == 0
+            ? "The privileged tests: no root: entries."
+            : privileged
+                ? $"The privileged tests ran: the root: entries' {root.Values.Sum()} markers ({root.Count} keys) are required to run."
+                : $"The privileged tests did not run: the root: entries' {root.Values.Sum()} markers ({root.Count} keys) are exempt.");
+        var unlisted = notRunKeys.Where(p => p.Value > Allowed(p.Key)).ToList();
         // An exempt entry (race:, kernel:) may have run this time (it is not stale for that), but
         // it must still name markers the build has: one that no longer exists is stale like any.
+        // A root: line is stale only when its markers no longer exist (where the privileged tests
+        // ran its markers must run; where they did not, it may run or not); a plain line is stale
+        // when its key's markers ran past what the root: lines beside it allow.
         var allKeys = maps.Values.SelectMany(m => m.Markers).GroupBy(m => m.Key).ToDictionary(g => g.Key, g => g.Count());
         var stale = listed.Where(p => races.Contains(p.Key)
             ? p.Value > allKeys.GetValueOrDefault(p.Key)
-            : p.Value > notRunKeys.GetValueOrDefault(p.Key)).ToList();
+            : root.ContainsKey(p.Key)
+                ? p.Value > allKeys.GetValueOrDefault(p.Key) || Plain(p.Key) > notRunKeys.GetValueOrDefault(p.Key)
+                : p.Value > notRunKeys.GetValueOrDefault(p.Key)).ToList();
         // Code assembled without markers is outside every rule above, so it fails the gate on
         // its own: the fix is to make the source preprocess alone (an assembly-time check in
         // place of an %if over equ symbols, as client.asm's), not to list anything.
         int hidden = Uninstrumented.Count(u => u.Code > 0);
         Console.WriteLine();
-        Console.WriteLine($"Gate: {notRun.Count} markers did not run; {unlisted.Sum(p => p.Value - listed.GetValueOrDefault(p.Key))} of them are not in tests/coverage/unreachable.tsv; {stale.Count} listed entries ran or no longer exist; {hidden} sources with code are not instrumented.");
+        Console.WriteLine($"Gate: {notRun.Count} markers did not run; {unlisted.Sum(p => p.Value - Allowed(p.Key))} of them are not in tests/coverage/unreachable.tsv; {stale.Count} listed entries ran or no longer exist; {hidden} sources with code are not instrumented.");
         // Each failing key by name, under the gate's line: the end of a CI log is all a failure
         // shows, and the "Not run" list above mixes the listed markers with the rest.
         foreach (var (key, count) in unlisted)
         {
-            Console.WriteLine($"- unlisted: {key.Replace('\t', ' ')} ({count - listed.GetValueOrDefault(key)} more than listed)");
+            Console.WriteLine($"- unlisted: {key.Replace('\t', ' ')} ({count - Allowed(key)} more than listed)");
         }
 
         foreach (var (key, _) in stale)
@@ -370,22 +402,26 @@ internal static partial class Coverage
     }
 
     /// <summary>
-    /// Reads unreachable.tsv as a multiset of marker keys (a missing file is empty), and the
-    /// keys whose reason makes them exempt from staying unrun: a race ("race: ...") or a
-    /// kernel's behavior ("kernel: ..."), which may run or not in a given run.
+    /// Reads unreachable.tsv as a multiset of marker keys (a missing file is empty), the keys
+    /// whose reason makes them exempt from staying unrun - a race ("race: ...") or a kernel's
+    /// behavior ("kernel: ..."), which may run or not in a given run - and (M4 step 11c) the keys
+    /// only the privileged tests reach ("root: ..."), whose exemption the run decides (the
+    /// header).
     /// </summary>
     /// <param name="path">The file.</param>
-    /// <returns>Each key and how many markers it covers; and the exempt keys.</returns>
+    /// <returns>Each key and how many markers it covers; the exempt keys; each key with root:
+    /// lines and how many (the key's other lines are plain).</returns>
     /// <exception cref="InvalidDataException">A line without its five fields, a reason left
     /// "TODO", or one key listed both as exempt and not.</exception>
-    private static (Dictionary<string, int> Listed, HashSet<string> Races) ReadList(string path)
+    private static (Dictionary<string, int> Listed, HashSet<string> Races, Dictionary<string, int> Root) ReadList(string path)
     {
         var listed = new Dictionary<string, int>(StringComparer.Ordinal);
         var races = new HashSet<string>(StringComparer.Ordinal);
+        var root = new Dictionary<string, int>(StringComparer.Ordinal);
         var plain = new HashSet<string>(StringComparer.Ordinal);
         if (!File.Exists(path))
         {
-            return (listed, races);
+            return (listed, races, root);
         }
 
         foreach (string line in File.ReadAllLines(path))
@@ -404,18 +440,30 @@ internal static partial class Coverage
             string key = string.Join('\t', f[..4]);
             listed[key] = listed.GetValueOrDefault(key) + 1;
             bool exempt = f[4].StartsWith("race:", StringComparison.Ordinal) || f[4].StartsWith("kernel:", StringComparison.Ordinal);
-            (exempt ? races : plain).Add(key);
+            if (exempt)
+            {
+                races.Add(key);
+            }
+            else if (f[4].StartsWith("root:", StringComparison.Ordinal))
+            {
+                root[key] = root.GetValueOrDefault(key) + 1;   // counted: a key may hold plain lines too
+            }
+            else
+            {
+                plain.Add(key);
+            }
         }
 
         // Markers alike in their key are one multiset entry: an exemption covers all of them,
-        // so the same key may not also be listed as plainly unreachable (or rare).
-        string? both = races.FirstOrDefault(plain.Contains);
+        // so the same key may not also be listed as plainly unreachable (or rare), nor as root:.
+        // A root: line and a plain one may share a key: the gate counts each kind (the header).
+        string? both = races.FirstOrDefault(k => plain.Contains(k) || root.ContainsKey(k));
         if (both is not null)
         {
             throw new InvalidDataException($"{path}: listed both as exempt (race:, kernel:) and not: {both.Replace('\t', ' ')}");
         }
 
-        return (listed, races);
+        return (listed, races, root);
     }
 
     /// <summary>A path relative to the repository, with forward slashes.</summary>

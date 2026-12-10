@@ -73,6 +73,9 @@ extern ha_qd_force                          ; (rbx = worker): the grace is over 
 extern ha_qd_held                           ; (rbx = worker) -> eax: QUIC connections still held
 extern ha_udp_open                          ; (rdi = worker, esi = family) -> eax = the socket, or -errno
 extern ha_udp_steer                         ; (edi = socket, esi = M, edx = S) -> eax 0 or -errno
+extern ha_xdp_start                         ; xdp.asm (M4 step 11b): (rdi = server) -> eax 0 or -errno, nothing left made
+extern ha_xdp_stop                          ; (rdi = server): every AF_XDP part undone (none: nothing)
+extern ha_xdp_receive                       ; (rbx = worker): the AF_XDP socket's frames to the QUIC driver
 extern ha_udp_receive                       ; (rbx = worker, edi = socket, esi = family): its datagrams
 extern ha_hq_completion                     ; (rbx = worker, rdi = completion): a QUIC exchange's answer
 extern ha_hq_drop                           ; (rdi = completion): one that came after the stop
@@ -149,7 +152,9 @@ cpu_count:
 ;   0; (M4 step 6b) or a QUIC configuration the server cannot run - not a server's, no TLS
 ;   configuration, IDs other than 8 octets, steering already set, a Retry asked for (the flag or
 ;   quic_retry_above) without a token key, or one httpasm_quic_config_init refuses -, or QUIC's
-;   options (HTTPASM_SERVER_QUIC_RETRY, quic_connections, quic_retry_above) without one; ENOMEM;
+;   options (HTTPASM_SERVER_QUIC_RETRY, quic_connections, quic_retry_above) without one; (M4 step
+;   11b) xdp_ifindex without a QUIC configuration or with a family listening on its unspecified address (0.0.0.0,
+;   ::), or HTTPASM_SERVER_XDP_COPY without xdp_ifindex; ENOMEM;
 ;   EMFILE/ENFILE: no descriptor for a worker's eventfd). error may be NULL. See httpasm.h for the
 ;   options' defaults.
 ; -----------------------------------------------------------------------------
@@ -200,6 +205,42 @@ httpasm_server_create:
     ; caller built against a later header asking for something this server never does.
     test    word [r12 + httpasm_server_options.flags], ~HTTPASM_SERVER_FLAGS & 0xFFFF
     jnz     .fail
+    ; (M4 step 11b) AF_XDP carries QUIC's datagrams alone: an interface without a QUIC configuration has nothing to
+    ; carry, and copy mode's test flag without an interface asks for nothing - each a caller's mistake, refused.
+    cmp     dword [r12 + httpasm_server_options.xdp_ifindex], 0
+    je      .no_xdp
+    cmp     qword [r12 + httpasm_server_options.quic], 0
+    je      .fail
+    ; The server's own addresses, every family it listens on (HTTPASM_SERVER_IPV4's rule) with its address set: the
+    ; datapath's program takes the frames to those alone (xdp_program.asm), as the server's sockets bound to them
+    ; would be given them. An unspecified one would take every datagram to the port - a forwarding host's traffic
+    ; for others, answered from their addresses - so it is refused. Families named by the flags: each one's address;
+    ; none named: the families are those with an address, so one set is enough (neither set listens on both
+    ; unspecified addresses). (eax stays -EINVAL throughout: .fail answers it.)
+    movzx   r8d, word [r12 + httpasm_server_options.flags]
+    mov     ecx, [r12 + httpasm_server_options.address4]
+    mov     rdx, [r12 + httpasm_server_options.address6]
+    or      rdx, [r12 + httpasm_server_options.address6 + 8]   ; 0: address6 is ::
+    test    r8d, HTTPASM_SERVER_IPV4 | HTTPASM_SERVER_IPV6
+    jnz     .xdp_families
+    or      rdx, rcx
+    jz      .fail                           ; neither address: both families on their unspecified addresses
+    jmp     .xdp_checked
+.xdp_families:
+    test    r8d, HTTPASM_SERVER_IPV4
+    jz      .xdp_six
+    test    ecx, ecx
+    jz      .fail                           ; IPv4 on 0.0.0.0
+.xdp_six:
+    test    r8d, HTTPASM_SERVER_IPV6
+    jz      .xdp_checked
+    test    rdx, rdx
+    jz      .fail                           ; IPv6 on ::
+    jmp     .xdp_checked
+.no_xdp:
+    test    word [r12 + httpasm_server_options.flags], HTTPASM_SERVER_XDP_COPY
+    jnz     .fail
+.xdp_checked:
     ; HTTPS: a configuration httpasm_tls13_server_config_init filled (it sizes a connection's
     ; memory; each connection's httpasm_tls13_server_init checks the rest against it again)
     mov     rcx, [r12 + httpasm_server_options.tls]
@@ -266,6 +307,13 @@ httpasm_server_create:
     mov     dword [rbx + server.optional6], 1
 .families_set:
     mov     [rbx + server.families], eax
+    ; (M4 step 11b) AF_XDP's interface (checked above), and its descriptors marked closed until a start opens them
+    ; (calloc's 0 is a descriptor: ha_xdp_stop would close it).
+    mov     eax, [r12 + httpasm_server_options.xdp_ifindex]
+    mov     [rbx + server.xdp_ifindex], eax
+    mov     dword [rbx + server.xdp_map], -1
+    mov     dword [rbx + server.xdp_prog], -1
+    mov     dword [rbx + server.xdp_link], -1
     mov     rax, [r12 + httpasm_server_options.limits]
     mov     [rbx + server.limits], rax
     mov     rax, [r12 + httpasm_server_options.limits + 8]
@@ -570,6 +618,45 @@ worker_open:
     call    watch_fd
 .out:
     add     rsp, 24
+    pop     r12
+    pop     rbx
+    ret
+
+; -----------------------------------------------------------------------------
+; xdp_watch: (M4 step 11b) each worker's AF_XDP socket joins its epoll instance under HA_TAG_XSK (watch_fd: nothing
+; for a worker on io_uring, whose loop arms a poll for it as it does for the UDP sockets). Called by the start after
+; ha_xdp_start, before any worker runs.
+;   In: rdi = server. Out: eax = 0, or watch_fd's -errno (ENOMEM, ENOSPC). Keeps rbx, rbp, r12-r15. Clobbers the
+;   caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+xdp_watch:
+    push    rbx
+    push    r12
+    push    r13                             ; three pushes: rsp aligned for the calls
+    mov     r12, rdi
+    xor     r13d, r13d
+.worker:
+    cmp     r13d, [r12 + server.worker_count]
+    jae     .done
+    imul    rbx, r13, worker_size
+    add     rbx, [r12 + server.workers]
+    mov     rax, [rbx + worker.quic]
+    mov     rax, [rax + quicw.xsk]
+    test    rax, rax
+    jz      .next                           ; a worker past the NIC's queues: no socket
+    mov     edx, [rax + xsk.fd]
+    mov     ecx, HA_TAG_XSK
+    call    watch_fd
+    test    eax, eax
+    js      .out
+.next:
+    inc     r13d
+    jmp     .worker
+.done:
+    xor     eax, eax
+.out:
+    pop     r13
     pop     r12
     pop     rbx
     ret
@@ -1145,6 +1232,21 @@ httpasm_server_start:
     test    eax, eax
     js      .open_failed
 .threads:
+    ; (M4 step 11b) AF_XDP's parts (xdp.asm): the program redirects this start's port, final now that every socket
+    ; is bound; made before any worker runs, so no worker sees half of them. Each worker's socket then joins its
+    ; epoll instance (io_uring's poll is armed by worker_main, as the UDP sockets' are). A refusal fails the start
+    ; with every socket closed (.open_failed, then .failed undoes the AF_XDP parts too).
+    cmp     dword [rbx + server.xdp_ifindex], 0
+    je      .xdp_done
+    mov     rdi, rbx
+    call    ha_xdp_start
+    test    eax, eax
+    js      .open_failed
+    mov     rdi, rbx
+    call    xdp_watch
+    test    eax, eax
+    js      .open_failed
+.xdp_done:
     ; (M4 step 7d) This start's HTTP/3 advertisement - its port final now, every socket bound - written before
     ; any worker runs: the workers and the threads answering deferred exchanges read it without a lock.
     mov     rdi, rbx
@@ -1194,6 +1296,10 @@ httpasm_server_start:
     xor     r14d, r14d
     jmp     .close_all
 .failed:
+    ; (M4 step 11b) AF_XDP's parts, whatever this attempt made of them, undone (ha_xdp_stop skips what was not made:
+    ; a server without AF_XDP, or one that failed before it, has none).
+    mov     rdi, rbx
+    call    ha_xdp_stop
     ; (M4 step 6b) Everything is closed. A port the kernel chose and found taken for another of the
     ; server's sockets is tried again from 0 when the options asked for any port - a bounded number
     ; of times, each attempt's sockets all closed before the next. A port the caller named, and any
@@ -1669,6 +1775,10 @@ httpasm_server_stop:
     jmp     .close
 .stopped:
     mov     dword [rbx + server.started], 0
+    ; (M4 step 11b) AF_XDP's parts, once no worker runs: the program detached first (the link's close), then each
+    ; socket, the map, the program, the neighbour table (none without AF_XDP: ha_xdp_stop skips them).
+    mov     rdi, rbx
+    call    ha_xdp_stop
 .out:
     pop     r13
     pop     r12
@@ -2524,6 +2634,15 @@ worker_main:
     mov     esi, [rax + quicw.udp6]
     mov     edx, HA_TAG_UDP6
     call    arm_listener
+    ; (M4 step 11b) The AF_XDP socket's poll, when the worker has one: armed as the UDP sockets' are, and again after
+    ; each completion (.uring_xsk).
+    mov     rax, [rbx + worker.quic]
+    mov     rax, [rax + quicw.xsk]
+    test    rax, rax
+    jz      .wait
+    mov     esi, [rax + xsk.fd]
+    mov     edx, HA_TAG_XSK
+    call    arm_listener
 
 .wait:
     ; The timeout: the earliest deadline, or none at all; a resting listener's return
@@ -2666,6 +2785,8 @@ worker_main:
     je      .wake
     cmp     edi, HA_TAG_UDP4
     je      .udp4
+    cmp     edi, HA_TAG_XSK
+    je      .xsk
     cmp     edi, HA_TAG_UDP6
     jne     .event                          ; (no other tag is ever registered)
     ; (M4 step 6b) A UDP socket is readable: its datagrams go to the QUIC driver (udp.asm, up to
@@ -2680,6 +2801,11 @@ worker_main:
     mov     edi, [rax + quicw.udp4]
     mov     esi, AF_INET
     call    ha_udp_receive
+    jmp     .event
+.xsk:
+    ; (M4 step 11b) The AF_XDP socket's receive ring has frames: to the QUIC driver (xdp.asm, up to its budget;
+    ; epoll's level-triggered interest reports what is left at the next wait).
+    call    ha_xdp_receive
     jmp     .event
 .listener:
     mov     edi, [rbx + worker.listen_fd]
@@ -2820,6 +2946,8 @@ worker_main:
     je      .uring_udp
     cmp     rax, HA_TAG_UDP6
     je      .uring_udp
+    cmp     rax, HA_TAG_XSK
+    je      .uring_xsk
     cmp     rax, HA_TAG_WAKE
     jne     .completion                     ; UD_IGNORE: a poll update's or removal's
     mov     dword [rbx + worker.wake_due], 1
@@ -2850,6 +2978,20 @@ worker_main:
     jne     .completion                     ; resting: udp_resume arms it
     mov     esi, r14d
     mov     edx, r13d
+    call    arm_listener
+    jmp     .completion
+.uring_xsk:
+    ; (M4 step 11b) The AF_XDP socket's poll: its frames go to the QUIC driver (xdp.asm), and the poll is armed again
+    ; (level-checked when armed: frames left past the budget complete it at once). Consumed whatever its result; one
+    ; that failed or was cancelled (the ring's close at the exit) is not armed again.
+    btr     dword [rbx + worker.listen_armed], eax
+    test    edx, edx
+    js      .completion
+    call    ha_xdp_receive
+    mov     rax, [rbx + worker.quic]
+    mov     rax, [rax + quicw.xsk]
+    mov     esi, [rax + xsk.fd]
+    mov     edx, HA_TAG_XSK
     call    arm_listener
     jmp     .completion
 .uring_listener:

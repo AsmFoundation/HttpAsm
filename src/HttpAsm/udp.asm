@@ -33,6 +33,8 @@ default rel
 %include "internal/driver.inc"
 
 extern ha_qd_datagram                       ; quic_driver.asm: (rbx = worker, rdi = datagram, esi = size, rdx = path, ecx = ecn)
+extern ha_xdp_commit                        ; xdp.asm (M4 step 11b): (rbx = worker, rdi = burst, esi = octets, rdx = them) -> 0 taken, -1
+extern ha_xdp_flush                         ; (rbx = worker): the AF_XDP socket's queued frames out, the done ones back
 extern ha_udp_rest                          ; server.asm: (rbx = worker) both UDP sockets rest (a receive failed)
 
 ; The receive area's layout (quicw.rx): the headers and their rooms first, the buffers page-aligned after them.
@@ -621,7 +623,9 @@ ha_udp_slot:
 ; -----------------------------------------------------------------------------
 ; ha_udp_commit: the burst written into the slot ha_udp_slot gave becomes a message: its length, the address it goes
 ; to, and its cmsgs - UDP_SEGMENT with the datagram size when it holds more than one datagram (GSO), the ECN codepoint,
-; and the source address when the path names one.
+; and the source address when the path names one. (M4 step 11b) A worker with an AF_XDP socket offers the burst to it
+; first (ha_xdp_commit: its datagrams into frames on the NIC's send ring); what that socket cannot take - a peer whose
+; MAC it has not seen, no frame free, a datagram past a frame - becomes the message as before.
 ;   In: rbx = worker, rdi = the burst (httpasm_quic_burst: size, count, length, ecn, path), esi = its octets. Keeps
 ;   rbx, rbp, r12-r15. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
@@ -629,6 +633,29 @@ global ha_udp_commit:function hidden (ha_udp_commit.end - ha_udp_commit)
 align 16
 ha_udp_commit:
     mov     r8, [rbx + worker.quic]
+    cmp     qword [r8 + quicw.xsk], 0
+    je      .message
+    ; The burst's octets: the slot ha_udp_slot gave, at tx_count (not counted up: a burst the socket takes leaves
+    ; the slot to the next burst). (Rare: tx_count above 0 here - a send pass in which a burst went to the kernel's
+    ; socket before this one: a peer whose MAC the table lost to another peer of its slot, or a datagram past a frame.
+    ; No test's pass mixes the two; mutation testing's U2 of step 11b, reading slot 0, passed every case for that.)
+    mov     ecx, [r8 + quicw.tx_count]
+    imul    rcx, rcx, QD_BUFFER
+    mov     rdx, [r8 + quicw.tx]
+    lea     rdx, [rdx + TX_BUFFERS + rcx]
+    push    rdi                             ; the burst and its octets, kept for the message (two pushes and
+    push    rsi                             ; the 8 below: rsp aligned for the call)
+    sub     rsp, 8
+    call    ha_xdp_commit
+    add     rsp, 8
+    pop     rsi
+    pop     rdi
+    test    eax, eax
+    jnz     .message_again                  ; the kernel's: the message as before
+    ret
+.message_again:
+    mov     r8, [rbx + worker.quic]
+.message:
     mov     r9, [r8 + quicw.tx]
     mov     ecx, [r8 + quicw.tx_count]
     inc     dword [r8 + quicw.tx_count]
@@ -823,6 +850,12 @@ ha_udp_flush:
     jmp     .run
 .done:
     mov     dword [r12 + quicw.tx_count], 0
+    ; (M4 step 11b) The frames this pass queued on the AF_XDP socket go out too (the kernel woken when it must), and
+    ; the frames the NIC is done with come back (ha_xdp_flush: nothing without a socket).
+    cmp     qword [r12 + quicw.xsk], 0
+    je      .flushed
+    call    ha_xdp_flush                    ; (rbx = worker; rsp aligned: five pushes)
+.flushed:
     pop     rbp
     pop     r15
     pop     r14

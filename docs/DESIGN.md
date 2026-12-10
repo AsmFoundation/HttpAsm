@@ -8873,6 +8873,139 @@ and the approved architecture review of that day, section 1):
           own, but on AF_XDP the server writes the header, so the builder takes the label as a seventh argument (its low
           20 bits; IPv4 ignores it) - an API change before any release. The kernel's IPv6 frames are now rebuilt whole,
           the labels the kernel drew included; 8 cases more (176), 7 mutants all caught, and no measurable cost (`bench.sh ab`, three processes: noise).
+      - **11b, the datapath** (2026-12-10; `xdp.asm`, `net/xdp_program.asm`, and the driver's, the UDP send path's and
+        the server's parts; `httpasm_server_options.xdp_ifindex`, `HTTPASM_SERVER_XDP_COPY`, `httpasm_server_xdp_stats`
+        with struct id 98, `httpasm_xdp_program`). Each start, once every UDP socket is bound: the interface's name, MAC
+        and queues (`ETHTOOL_GCHANNELS`: the queues both directions have, the workers' count at most); AF_XDP itself
+        probed; the neighbour table; the XSKMAP; the program loaded (`BPF_PROG_LOAD`, its name `httpasm_xdp`); each
+        worker's socket on the queue of its index (a UMEM of 2,048-octet frames, 1,024 to receive and 1,024 to send;
+        four rings of 1,024; bound with `XDP_ZEROCOPY | XDP_USE_NEED_WAKEUP`, copy mode only under the test flag) and its
+        map entry; then the program attached through a BPF link in the driver's own mode, last, so frames reach the
+        sockets only once every one is in the map; the stop undoes it all, the link first. Linux 5.9 or later.
+        - **Built otherwise than planned, four times, each found by a test:**
+          - *A connection is the worker's whose queue its first Initial came on* (`QD_XSK_BIT`: an Initial off an
+            AF_XDP socket's ring starts its connection where it came, whatever its client-chosen ID names), not the
+            worker its ID names with every datagram handed over. The first VM run, 8 workers on 4 queues: a connection
+            named past the queues answered through the kernel's UDP (a worker there has no socket), and on 4 workers
+            three datagrams in four were copied from worker to worker. The NIC's hash keeps a flow on one queue, so
+            only a peer that moves is handed over now; `handed` counts them (0 in every case but `strays`).
+          - *The program takes only the server's own addresses.* Planned as the codec's port filter alone; but a host
+            that forwards - a router, a container host - sees others' datagrams to the port, and the datapath would
+            have answered them from those hosts' addresses. The program compares each frame's destination with the
+            address the server listens on (43 instructions where 33 were; `BPF_JMP32`'s 32-bit compares, since a
+            64-bit compare sign-extends its constant and an address whose load has its top bit set would never
+            match - the tests' addresses are chosen so), a family the server does not serve gets the unspecified
+            address (whose frames the codec refuses), and create refuses AF_XDP for a server on `0.0.0.0` or `::`
+            (-EINVAL). The receive path refuses a frame to another station's unicast MAC, as the kernel drops
+            `PACKET_OTHERHOST`, and takes a group address's, as the kernel does.
+          - *AF_XDP is probed before the map.* On WSL2's 5.15 (`CONFIG_XDP_SOCKETS` unset) the XSKMAP's creation
+            answered only `-EINVAL`; a `socket(AF_XDP)` after the interface's checks (which need no privilege) now
+            answers `-EAFNOSUPPORT` there and `-EPERM` without `CAP_NET_RAW`, as documented.
+          - *A bind meeting a held queue tries again for a second.* The kernel lets go of a closed socket's queue only
+            in deferred work (its buffer pool's release, a workqueue taking the RTNL): found when the restart test's
+            `ethtool -L` right after a stop was refused for "existing zerocopy AF_XDP sockets" - and a start right
+            after a stop could meet the same, as `EBUSY`. So `EBUSY` is tried again every millisecond for a second;
+            a server started while another still holds the interface also takes it over when that one stops within
+            the second (a blue-green restart), and one held past it fails the start with `-EBUSY`.
+        - **Receiving:** up to 64 frames a readiness (epoll's, or io_uring's poll), each read by the codec and held to
+          the MAC rule, its peer's MAC learnt, its datagram handed to the QUIC driver in place (IPv6's scopes named as
+          the kernel's path names them: the interface for the local end, and for a link-local peer), then the frame
+          back to the fill ring. **Sending:** a burst copied frame by frame after its headers' room, the headers built
+          (the burst's ECN mark and flow label, to the MAC the peer's frames came from), the send ring's producer
+          published; the send pass's flush wakes the kernel when the send ring's flags ask (`XDP_RING_NEED_WAKEUP`,
+          which the kernel sets when it makes the ring and only a zero-copy driver clears: copy mode, whose frames go
+          only in that call, 32 a call, is woken at every flush) and takes back the frames the NIC is done with. The kernel's UDP socket sends what the datapath cannot: a peer
+          whose MAC is not known yet, a datagram larger than a frame (`fallbacks`). The neighbour table is the
+          server's (4,096 entries, a seqlock each): the worker that answers a moved peer is not the one that learnt it.
+      - **11c, the privileged tests** (2026-12-10; `tests/native/xdp.sh`, run by `tests/run-linux.sh` as root through
+        sudo when sudo needs no password - CI with `HTTPASM_REQUIRE_XDP=1`, so it cannot pass by skipping). Two network
+        namespaces over veth (4 queues each way), httpasm-serve with `--xdp` (copy mode) against httpasm-h3get, 23
+        cases, under a minute in VM 920: both families and io_uring, each with a connection of 3 MB down and 2 MB echoed (more
+        than a ring's 1,024 frames through one socket each way: every ring's index wraps); 8 workers on 4 queues; 2
+        workers on 4 (a connection steered by XPS to a queue no socket holds goes through the kernel both ways, its
+        answers fallbacks; one steered to a socket's queue goes through AF_XDP); asymmetric queues (4 receive, 2 send:
+        2 sockets); a restart in one process (`serve --restart on`: the stop detaches the program while the process
+        lives; the queues cut to 2 between the runs, the second start makes 2 sockets), and a start on a stop's heels
+        (`--restart now`); a second server taking the interface over from a first stopped during its start; a link-local server and
+        client; a client whose MAC changes; frames to another address (left to the kernel), under another station's
+        MAC (refused) and under the broadcast MAC (taken); 100 datagrams waiting at one wakeup (the server stopped
+        with SIGSTOP while they came); the receive ring full - 1,100 datagrams of 1,400 octets at a stopped server
+        of one worker, the ring's 1,024 read (the rest the kernel's to drop), none overwritten by the stateless resets
+        written while 960 still waited (refused 0), then 100 more taken (the fill ring's frames the kernel's again);
+        an answer made 300 ms after its request by another thread (`serve`'s `/later/MS`, deferred), while the client
+        waits in silence - only the flush's wake of the kernel sends it, copy mode sending nothing on its own but at a
+        poll of the socket, which an arrival makes; a TAP device (its channels read 0) and a bridge (no channel query, no
+        native XDP: -95); `--bind ::` and `0.0.0.0` refused; a server of one family whose options carry the other
+        family's address too, its flag unset (`serve --other-address`), both ways - no frame to that address taken;
+        stray datagrams handed to their named workers and
+        answered by stateless resets through those workers' sockets, to the MAC another worker learnt; 4 frames with
+        unfilled checksums refused; a NIC without zero-copy refused (-95); an interface held throughout (-16). Each
+        serving case checks the program attached is the server's, in the driver's mode; every request answered; the
+        stop's counts; the namespace's kernel UDP counters unmoved (a control case without AF_XDP shows them move);
+        and in two cases the frames themselves, captured at the client's end: from the server's MAC to the client's,
+        no bad checksum, ECT(0) marks, IPv6 flow labels. A server that does not stop within 20 s is a failure. The
+        unprivileged parts are `XdpProgramTests`: the program in an interpreter of its eBPF (one that refuses what the
+        verifier would) against a model, fifty thousand mutated frames, every family served or not, create's and
+        start's refusals, the probe's answer on the machine's own Ethernet interface.
+        - **What the tests found besides:** veth hands its peer frames with UDP's checksum unfilled while its send
+          offload is on (`CHECKSUM_PARTIAL`, trusted by the receiving kernel), which the codec rightly refuses - the
+          tests turn the client end's offload off, as a real NIC's wire always carries the sum; `grep -q` at a pipe's
+          end under `pipefail` kills the grep feeding it, and the pipe's status then says the opposite (it failed the
+          flow label check on frames that had labels, and could have passed the MAC check on a frame that had not);
+          an `%if` over `equ` symbols in `quic_driver.asm` left the whole file unmarked in the coverage build, which
+          preprocesses each source alone (an assembly-time check now).
+        - **The coverage gate's new kind, `root:`:** a marker only the privileged tests reach is required where they
+          ran (CI) and exempt where they cannot (WSL2's kernel has no AF_XDP) - `tests/coverage/report.cs`. A key may
+          hold `root:` lines beside plain ones (one `js .failed` taken unprivileged, one only as root, one never).
+          The step's entries: 236 - 186 `root:` (the datapath's markers only `xdp.sh` reaches: `xdp.asm`'s, the
+          server's AF_XDP watch and dispatch, the UDP send path's branches, the driver's Initial-off-a-ring path,
+          `COPY_OCTETS` in the commit) and 50 others (14 unreachable, 30 rare, 6 race), from a preview over the
+          Coverage build: the step's classes at v1-v3, the native programs and replays in WSL, and `xdp.sh` as root
+          in VM 920 against the instrumented library (`xdp.asm` 62 of 65 blocks, 131 of 174 edges; `xdp_program.asm`
+          all). Run both ways - every process's marks (the privileged tests ran: the `root:` entries required) and
+          the WSL processes' alone (exempt) - the step's files show nothing unlisted or stale. The preview also ran
+          an entry of step 4b's (`quic_flow.asm`'s `ha_quic_stream_acked` `jbe .absorbed`, two acknowledged ranges
+          overlapping) listed unreachable before step 5 made octets go twice: relisted `race:`, a timing the QUIC
+          classes reach in some runs.
+        - **Mutation testing** (147 mutants of `xdp.asm`, `xdp_program.asm` and the step's hooks in the driver, the
+          UDP send path and the server, in the worktree `HttpAsm.wt-mut9b`; judged by `XdpProgramTests` at v3 and by
+          `xdp.sh` as root in VM 920, which stops at its first failure under `HTTPASM_XDP_FAIL_FAST=1` - a broken
+          datapath otherwise sat out every case's timeouts, up to ten minutes a mutant): 134 caught - 126 at once,
+          8 by cases written for them -, 6 equivalent, 7 rare, 1 retired with the code it mutated. Each survivor is
+          explained beside its code.
+          - *What the first pass let through:* frames shared between the receive and the send half (O7, O10), and a
+            fill ring whose producer lags the kernel's consumer (O8), passed every case - a frame overwritten while it
+            waits, or a send frame overwritten before it went, is only a lost datagram to QUIC, which sends it again.
+            The `full` case catches all three (27 and 53 frames refused; the second wave dropped).
+          - *The flush's copy-mode exception, removed:* copy mode's frames go at a send call or at a poll of the
+            socket, and an arriving datagram polls it - so every answer made on an arrival went out whether the flush
+            woke the kernel or not, and under the exception the tests never read the send ring's flag at all: a wrong
+            pointer to it (M3) passed every case, where a zero-copy NIC's sends would have waited. The flush now asks
+            the flag in both modes - read on Linux 6.12 with a probe of the rings in copy mode: the send ring's flag
+            set when the ring is made, after the bind and after a send; the fill ring's 0 throughout - and the `later`
+            case sends an answer that only the flush's wake carries (M3, F1, F3 and U3 caught; O15, the exception's
+            own store, retired with it).
+          - *An address of a family the server does not listen on:* the program is written with the unspecified
+            address for it, but no case filled one in, so the listening test before each address (X17, and its IPv4
+            mirror X18 added for it) passed; the `family` case gives the options the other family's address too, with
+            serve's new `--other-address`.
+          - *Equivalent:* X10 (the program's expected attach type: the kernel checks only devmap's and cpumap's at a
+            device), R12 and K1 (a chunk's start: the kernel takes a fill address as its chunk, and every send
+            descriptor names one), F2 (the pending count left: a later flush for nothing), F6 (no taking back at the
+            flush: the commit takes frames back when short), F7 (a wake at every flush: the flag never clears in copy
+            mode).
+          - *Rare:* X2 (the combined channels' add: veth reports receive and send counts, tun none - no test device has
+            the combined channels real NICs report; netdevsim, which does, is not in VM 920's cloud kernel), R6 and R7 (IPv6 scopes: they matter only for a connection whose datagrams come both ways), R16 (the
+            fill ring's wake: zero-copy drivers alone set its flag), C5 (a send pass past the free stack's 1,024
+            frames), F5 (one send call a flush: what it leaves goes at the socket's next poll, which the peer's
+            acknowledgments bring), U2 (a send pass that leaves one burst to the kernel's socket before another goes to
+            the ring).
+      - **11d, copy mode's measure** (2026-12-10; `benchmarks/xdp.sh`, `benchmarks/results/2026-12-10-1331-xdp-copy.md`;
+        nothing claimed): the datapath as built, in VM 920, 4 workers serving 8 HTTP/3 loads of 4 x 16 MB over veth,
+        15 paired rounds - copy mode 4.98 ns of server CPU an octet against the kernel UDP's 4.32 (paired median 1.10x,
+        14 rounds of 15 above 1), 415 MB/s against 496. Two runs minutes before: 1.35x and 1.24x. A tenth to a third
+        more, not the prototype's 5.5x: that measured bare sends, where here the QUIC stack's own work is most of an
+        octet's cost either way.
    12. **Proof:** the registry gate (`specs/deferred-m4.tsv`); the QUIC interop runner's 18
        stacks in both roles; h3spec; Chromium and Firefox; curl; OpenSSL 3.5's QUIC; the fuzzing
        campaign; the benchmarks against quiche, ngtcp2, msquic, OpenSSL, nginx and h2o. Then the

@@ -192,7 +192,7 @@ run_heap() {
 # run_native: the native programs. tests/native/fallback (a seccomp filter refuses io_uring;
 # a server asking for it must run on epoll and serve), then tests/native/tiers natively, and
 # under SDE when the CPU has no AVX-512. The SDE run must report v4 among its tiers, or it
-# proved nothing about the AVX-512 versions.
+# proved nothing about the AVX-512 versions. Last (M4 step 11c), tests/native/xdp.sh as root.
 run_native() {
   # The status is kept by hand: run_native runs as "run_native || note", where bash ignores
   # set -e inside the function, and a function's status is its last command's. Before this,
@@ -255,6 +255,20 @@ run_native() {
   # the Coverage configuration their share of the coverage report.
   echo "run-linux.sh: tests/fuzz/replay.sh: every fuzzer's seeds and corpus, against the $config objects" >&2
   on_linux "$linux_env bash '$repo/tests/fuzz/replay.sh' $config $replay" || { c=$?; [ "$code" -ne 0 ] || code=$c; }
+  # (M4 step 11c) tests/native/xdp.sh: AF_XDP's datapath end to end - two network namespaces over veth, the server's
+  # XDP program and sockets, built above as serve and h3get - which needs root: run as root, or through sudo when
+  # sudo asks no password (CI's runners; a WSL distribution's default user too). Else said and skipped - unless
+  # HTTPASM_REQUIRE_XDP=1 (CI), which fails the run instead, as the script itself does for a kernel without AF_XDP
+  # (WSL2's 5.15 has none). The coverage run's HTTPASM_COVERAGE_DIR goes through sudo with it, so the datapath's
+  # blocks are counted (its processes write their marks as root; the report only reads them) - and only when set:
+  # an instrumented library given the variable empty would write its marks to "/cov-...", as root.
+  echo "run-linux.sh: tests/native/xdp.sh: AF_XDP's datapath over veth between two network namespaces, as root" >&2
+  on_linux "$linux_env b=$bin; r='${HTTPASM_REQUIRE_XDP:-}'; \
+    if [ \"\$(id -u)\" = 0 ]; then s=; elif sudo -n true 2>/dev/null; then s='sudo -n'; \
+    elif [ \"\$r\" = 1 ]; then echo 'run-linux.sh: tests/native/xdp.sh needs root, and sudo asks a password (HTTPASM_REQUIRE_XDP=1)' >&2; exit 1; \
+    else echo 'run-linux.sh: tests/native/xdp.sh skipped: not root, and sudo asks a password'; exit 0; fi; \
+    \$s env HTTPASM_REQUIRE_XDP=\"\$r\" \${HTTPASM_COVERAGE_DIR:+HTTPASM_COVERAGE_DIR=\$HTTPASM_COVERAGE_DIR} bash '$repo/tests/native/xdp.sh' \$b" \
+    || { c=$?; [ "$code" -ne 0 ] || code=$c; }
   return "$code"
 }
 

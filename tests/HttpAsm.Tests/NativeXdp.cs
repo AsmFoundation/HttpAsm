@@ -34,6 +34,56 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_xdp_frame_build")]
     internal static partial long XdpFrameBuild(byte* frame, QuicPath* path, byte* localMac, byte* remoteMac, uint payloadLength,
         uint ecn, uint flowLabel);
+
+    /// <summary>int httpasm_xdp_program(port, address4, address6, map_fd, out) (M4 step 11b): the AF_XDP datapath's XDP
+    /// program, HTTPASM_XDP_PROGRAM_LENGTH eBPF instructions of 8 octets.</summary>
+    /// <param name="port">The server's UDP port (not 0).</param>
+    /// <param name="address4">The server's IPv4 address as the options hold it (network order in memory), or 0: no
+    /// IPv4.</param>
+    /// <param name="address6">The server's IPv6 address (16 octets), or null: no IPv6.</param>
+    /// <param name="mapFd">The XSKMAP's descriptor (not negative).</param>
+    /// <param name="output">Receives the 43 instructions (344 octets).</param>
+    /// <returns>43, or -1 (nothing written) for port 0, a negative map_fd or a NULL out.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_xdp_program")]
+    internal static partial int XdpProgram(ushort port, uint address4, byte* address6, int mapFd, void* output);
+
+    /// <summary>int httpasm_server_xdp_stats(server, stats) (M4 step 11b): the AF_XDP datapath's counts since the
+    /// start.</summary>
+    /// <param name="server">The server.</param>
+    /// <param name="stats">Receives the counts.</param>
+    /// <returns>0, or -1 (stats untouched) when the server is not running or runs without AF_XDP.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_server_xdp_stats")]
+    internal static partial int ServerXdpStats(nint server, XdpStats* stats);
+}
+
+/// <summary>
+/// httpasm_xdp_stats (httpasm.h, M4 step 11b; struct id 98), 48 octets: the AF_XDP datapath's counts since the start,
+/// every worker's summed.
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct XdpStats
+{
+    /// <summary>Frames taken from the NIC's rings and handed to QUIC.</summary>
+    public ulong Received;
+
+    /// <summary>Of those, datagrams handed to another worker: a connection is the worker's whose queue its Initial
+    /// came on, so only a peer that moved queues (a NAT's rebinding, a migration) is counted here.</summary>
+    public ulong Handed;
+
+    /// <summary>Frames the parser refused: dropped.</summary>
+    public ulong Refused;
+
+    /// <summary>Datagrams sent as frames.</summary>
+    public ulong Sent;
+
+    /// <summary>Bursts sent on the kernel's UDP socket instead.</summary>
+    public ulong Fallbacks;
+
+    /// <summary>Workers with an AF_XDP socket.</summary>
+    public uint Sockets;
+
+    /// <summary>1: every socket zero-copy; 0: copy mode.</summary>
+    public uint ZeroCopy;
 }
 
 /// <summary>

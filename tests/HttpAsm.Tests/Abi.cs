@@ -865,10 +865,16 @@ internal static class ServerIo
     /// configuration's token key (create refuses it without one).
     /// </summary>
     public const ushort QuicRetry = 0x0008;
+
+    /// <summary>
+    /// (M4 step 11b) HTTPASM_SERVER_XDP_COPY: AF_XDP in copy mode where the NIC refuses zero-copy (veth, virtio-net) -
+    /// for tests only; create refuses it without <see cref="ServerOptions.XdpIfindex"/>.
+    /// </summary>
+    public const ushort XdpCopy = 0x0020;
 }
 
-/// <summary>httpasm_server_options (httpasm.h): 112 octets since M4 step 6b's QUIC fields; zero fields
-/// take their defaults.</summary>
+/// <summary>httpasm_server_options (httpasm.h): 120 octets since M4 step 11b's xdp_ifindex (112 from 6b's QUIC
+/// fields); zero fields take their defaults.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal unsafe struct ServerOptions
 {
@@ -942,6 +948,11 @@ internal unsafe struct ServerOptions
     /// Initial has no token is sent a Retry first (0: never; <see cref="ServerIo.QuicRetry"/> asks every
     /// one). Needs the configuration's token key.</summary>
     public uint QuicRetryAbove;
+
+    /// <summary>(M4 step 11b) The interface whose NIC's rings carry QUIC's datagrams through AF_XDP (0: none). Needs
+    /// <see cref="Quic"/> and root; <see cref="ServerIo.XdpCopy"/> lets a NIC without zero-copy run in copy mode (tests
+    /// only). The struct's last 4 octets after it are C's padding (120 octets in all).</summary>
+    public uint XdpIfindex;
 }
 
 /// <summary>The constants of httpasm.h that the tests use.</summary>

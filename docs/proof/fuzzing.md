@@ -1,7 +1,7 @@
 # Fuzzing
 
 Every parser in HttpAsm takes bytes from the network, a file or a peer it does not trust. Each one has a
-fuzzer, and so do the whole server and client: 62 fuzzers in `tests/fuzz/`.
+fuzzer, and so do the whole server and client: 63 fuzzers in `tests/fuzz/`.
 
 ## How a fuzzer runs
 
@@ -33,6 +33,7 @@ Some fuzzers hold HttpAsm to an implementation written apart from it, input by i
 | `hpack_nghttp2` | nghttp2 1.71.0's HPACK decoder |
 | `qpack_nghttp3` | nghttp3 1.19.0's QPACK |
 | `zlib`, `brotli`, `zstd` | zlib 1.3.1, Brotli's and Zstandard's reference libraries: every stream decoded by both |
+| `xdp_frame` | A frame reader written in the harness from RFC 791, 768, 8200 and 1071: the same verdict on every input, the same view of every frame taken, and each frame built again from that view read back the same |
 
 ## The fuzzers
 
@@ -42,6 +43,7 @@ Some fuzzers hold HttpAsm to an implementation written apart from it, input by i
 | HTTP/2 and HPACK | `h2_request`, `hpack`, `hpack_nghttp2` |
 | HTTP/3 and QPACK | `h3_frame`, `h3_request`, `qpack`, `qpack_nghttp3` |
 | QUIC | `quic_codec`, `quic_protect`, `quic_conn`, `quic_heap`, `quic_table`, `quic_server`, `quic_client` |
+| AF_XDP | `xdp_frame` (the Ethernet, IP and UDP headers the datapath reads and writes) |
 | TLS | `tls_record`, `tls_messages`, `tls_server`, `tls_client`, `tls_session`, `tls_post`, `tls_quic`, `tls12_record`, `tls12_post`, `ech`, `delegated`, `hpke`, `certcomp`, `server_tls`, `client_tls` |
 | Certificates | `asn1`, `pem`, `key`, `x509`, `x509ext`, `x500`, `certsig`, `path`, `chain`, `identity`, `crl`, `crl_load`, `revocation`, `ocsp`, `ocsp_path`, `online`, `fetch`, `uri`, `store`, `transparency`, `pkcs7`, `pkcs12` |
 | Codecs | `zlib`, `brotli`, `zstd` |

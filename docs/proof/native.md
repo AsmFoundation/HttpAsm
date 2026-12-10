@@ -22,5 +22,7 @@ that interrupts a system call, a kernel that refuses io_uring. Each of those has
 | `faults` | Every allocation and system call failed in turn: see [Faults](faults.md) |
 | `floods` | HTTP/2's published floods: see [Floods and smuggling](floods.md) |
 | `ct` | Constant time under valgrind: see [Constant time](constant-time.md) |
+| `xdp.sh` | AF_XDP's datapath end to end, as root - a script around the test server (`--xdp`, copy mode) and the HTTP/3 client, each in a network namespace of its own over a veth pair, so every datagram crosses the server's XDP program and its AF_XDP sockets. 23 cases: both families and io_uring, with transfers that wrap every ring's index; more workers than queues, and fewer; uneven queues; a restart in one process, and a start on a stop's heels; a link-local server and client; a client whose MAC changes; frames for another address or another station's MAC; the receive ring filled while the server was stopped; an answer made later, with nothing arriving to carry it; devices without channels or native XDP; an address of a family the server does not listen on, filled in its options all the same (no frame to it taken); refusals - an unspecified address, no zero-copy, a queue another server holds. Each checks the program attached is the server's, the datapath's counts, the namespace's kernel UDP counters unmoved, and in two cases the frames on the wire |
 
-`HTTPASM_REQUIRE_LINUX=1` makes a native test that would skip fail instead, so nothing passes by not running.
+`HTTPASM_REQUIRE_LINUX=1` makes a native test that would skip fail instead, so nothing passes by not running;
+`HTTPASM_REQUIRE_XDP=1` does the same for `xdp.sh`, which skips without root or a kernel with AF_XDP.

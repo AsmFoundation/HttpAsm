@@ -82,7 +82,33 @@ Internet", WWW '24) found HTTP/3 up to 45.2% below HTTP/2's throughput on fast l
 answers (2026-12-10), HttpAsm's HTTP/3 cost 1.70 to 2.06 times HTTP/2's server CPU per octet, from 3.72 to
 3.93 before milestone 4's step 10 (see [Benchmarks](../../benchmarks/quic.md)). The goal is not reached yet.
 
-## Not built
+## AF_XDP
 
-AF_XDP, decided as milestone 4's last step: an opt-in path that needs root, to be measured on the worker
-machine's network card.
+An opt-in datapath for a server (`httpasm_server_options.xdp_ifindex`): a network card's own receive and send
+rings carry the server's QUIC datagrams, past the kernel's IP and UDP layers. The kernel's UDP sockets stay
+beside it.
+
+- **For zero-copy NICs only.** A start on a driver without AF_XDP zero-copy fails with `-EOPNOTSUPP`. Copy
+  mode, the only mode veth and virtio-net have, is the tests' alone (`HTTPASM_SERVER_XDP_COPY`): measured
+  before it was written, bare datagram sends cost 5.5 times the kernel UDP's CPU per octet, because GSO's
+  trains are lost; the datapath as built, serving HTTP/3 in copy mode, cost 1.10 times the kernel path's
+  server CPU per octet at 0.84 times its throughput (15 paired rounds in a VM: the QUIC stack's own work is
+  most of an octet's cost either way). Its speed with zero-copy is unmeasured, since no machine here has
+  such a card on a spare port, and nothing is claimed for it.
+- **What it takes.** An XDP program the library writes (43 eBPF instructions) hands each frame for the server's
+  UDP port and its own address (IPv4 without options and not a fragment, IPv6 with UDP next) to the AF_XDP
+  socket of the queue it came on. Every other frame goes to the kernel, so a host that forwards traffic keeps
+  routing others' datagrams, and create refuses AF_XDP for a server on `0.0.0.0` or `::`. Each frame is then
+  read with every length, address and checksum checked, as the kernel's UDP would; a frame addressed to
+  another station's MAC is dropped, as the kernel drops it.
+- **Which worker owns a connection:** the one whose queue its first Initial came on. The card's hash keeps a
+  flow on one queue, so the connection's datagrams come straight to its worker. Only a peer that moves (a NAT
+  rebinding, a migration) is handed to the owner, copied.
+- **Sending.** Each datagram is copied into a frame of the socket's own memory and its Ethernet, IP and UDP
+  headers written (both checksums, the ECN mark, IPv6's flow label), addressed to the MAC the peer's frames
+  came from. The kernel's UDP socket sends instead for a peer not seen yet, or for a datagram larger than a
+  frame.
+- **What it needs:** root, Linux 5.9 or later, the server's own addresses, and as many card queues as workers
+  for every connection to use it (a worker past the queues serves through the kernel).
+- **Counted** by `httpasm_server_xdp_stats`: frames received, handed to another worker and refused; datagrams
+  sent; bursts left to the kernel; the sockets; whether every one is zero-copy.

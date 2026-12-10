@@ -37,6 +37,8 @@
 #   serve     tests/interop/serve.c (M2 step 6): httpasm-serve, the server as a program for
 #             tlsfuzzer, interop with curl and browsers, and the benchmarks (built here so the
 #             C ABI it uses is compiled with every build of these programs)
+#   h3get     tests/interop/h3get.c (M4 step 9d): httpasm-h3get, the HTTP/3 client as a program -
+#             (M4 step 11c) here beside serve, the two tests/native/xdp.sh runs as root
 # (The benchmarks build apart, with their rivals: benchmarks/bench.sh.)
 #
 # Usage: tests/native/build.sh [Debug|Release] [output dir]   (default Release, tests/native/bin)
@@ -54,7 +56,7 @@ lib="$here/src/HttpAsm/bin/$config/libc/linux-x64"
 [ -f "$lib/libhttpasm.so" ] || { echo "build.sh: $lib/libhttpasm.so is missing: build $config first" >&2; exit 2; }
 mkdir -p "$out"
 
-for source in tests/native/tiers.c tests/native/fallback.c tests/native/signals.c tests/native/cpu.c tests/native/faults.c tests/native/floods.c tests/native/dates.c tests/native/random.c tests/native/stack.c tests/native/forks.c tests/native/keylog.c tests/native/resolve.c tests/native/deadline.c tests/native/registers.c tests/interop/serve.c; do
+for source in tests/native/tiers.c tests/native/fallback.c tests/native/signals.c tests/native/cpu.c tests/native/faults.c tests/native/floods.c tests/native/dates.c tests/native/random.c tests/native/stack.c tests/native/forks.c tests/native/keylog.c tests/native/resolve.c tests/native/deadline.c tests/native/registers.c tests/interop/serve.c tests/interop/h3get.c; do
   program="$(basename "$source" .c)"
   cc -O2 -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror \
     -I "$here/src/HttpAsm/include" \

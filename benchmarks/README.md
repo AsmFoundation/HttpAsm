@@ -317,7 +317,35 @@ QUICBENCH_GRO=1 SCENARIOS=large benchmarks/flagship.sh . 3 10                  #
 QUICBENCH_GRO=1 PAIRS=4 benchmarks/flagship-ab.sh ../before . 3 10             # a change, paired
 ```
 
+### AF_XDP's copy mode: `xdp.sh`
+
+What the library's own AF_XDP datapath costs in copy mode against the kernel's UDP (M4 step 11d). Copy mode is the
+only mode veth and virtio-net have, and the tests' alone - a NIC without zero-copy is refused - so nothing is claimed
+from it; it documents why copy mode stays a test switch. As root (namespaces, veth, the XDP program), in VM 920 and never
+on a machine whose NIC carries its link: httpasm-serve serving HTTP/3 from one network namespace over a veth pair of 4
+queues, with `--xdp --xdp-copy on` or without, to httpasm-h3get loads in another; rounds paired, the two modes' order
+alternating; the server's CPU time from /proc per octet of the answers' bodies; the figure is the median of the rounds'
+own ratios.
+
+```bash
+sudo benchmarks/xdp.sh tests/native/bin 15        # BIN holds serve and h3get (tests/native/build.sh)
+```
+
 ## Results
+
+**2026-12-10: AF_XDP's copy mode against the kernel's UDP (M4 step 11d).** `xdp.sh`, 15 paired rounds in VM 920
+(kernel 6.12, 16 vCPUs): 4 workers serving 8 HTTP/3 loads of 4 x 16,000,000 octets over veth. Nothing claimed: copy
+mode is the tests' alone.
+
+| | the kernel's UDP | AF_XDP, copy mode | paired |
+|---|---:|---:|---|
+| server CPU, ns an octet (median) | 4.316 | 4.980 | 1.10x (rounds 0.89x-1.51x, 14 of 15 above 1) |
+| throughput, MB/s (median) | 496 | 415 | 0.84x |
+
+Two earlier runs minutes before (5 and 10 rounds) had paired medians of 1.35x and 1.24x. A tenth to a third more CPU an
+octet, not step 11's prototype's 5.5x: that measured bare datagram sends, where here the QUIC stack's own work
+(protection, framing, acknowledgments) is most of an octet's cost either way, and copy mode adds a copy and a send call
+each 32 frames where the kernel's path sends a GSO train. The run: [results/2026-12-10-1331-xdp-copy.md](results/2026-12-10-1331-xdp-copy.md).
 
 **2026-12-10: AF_XDP's frame builder sums from registers (M4 step 11a, its second part).** The builder's checksums are
 summed from the registers that write the headers instead of read back from header fields just stored (the store
