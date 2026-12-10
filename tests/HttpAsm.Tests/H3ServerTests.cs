@@ -92,7 +92,9 @@ public sealed partial class H3ServerTests
     /// and no blocked stream (RFC 9204 5), the field section's limit (the server's max_head) and one reserved setting
     /// (0x1f * N + 0x21) the reader skips; its QPACK decoder stream opens too (type 0x03), and no encoder stream (the
     /// static table alone): one decoder stream at most, no encoder stream (RFC9204-4.2-3#1). The server sends them
-    /// before any request comes (RFC9114-7.2.4.2-3#1).</summary>
+    /// before any request comes (RFC9114-7.2.4.2-3#1). (M4 step 12a) SETTINGS first on the control stream (7.2.4-2#1),
+    /// sent as soon as the connection can carry them (7.2.4.2-3#2), and the decoder stream's type before the server knows
+    /// anything of the client (6.2-9#1's MAY, taken).</summary>
     [Fact]
     [Requirement("RFC9114-3.2-4")]
     [Requirement("RFC9114-6.2.1-2#1")]
@@ -101,6 +103,7 @@ public sealed partial class H3ServerTests
     [Requirement("RFC9114-6.2-6")]
     [Requirement("RFC9204-4.2-5")]
     [Requirement("RFC9204-4.2-3#1")]
+    [Requirement("RFC9114-7.2.4-2#1", "RFC9114-7.2.4.2-3#2", "RFC9114-6.2-9#1")]
     public void SendsItsSettingsAndDecoderStreamAtOnce()
     {
         Platform.RequireLinuxX64();

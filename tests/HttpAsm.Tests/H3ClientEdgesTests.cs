@@ -131,9 +131,10 @@ public sealed class H3ClientEdgesTests
     /// a hello with - a trust store and no server name to hold the chain to - is refused before anything is sent
     /// (-EINVAL: there is no session to drop and try again without); a server choosing another two-octet protocol from
     /// the client's offer ("h2" beside "h3") is closed with no_application_protocol by the client (-EPROTO, RFC 9001 8.1).
+    /// (M4 step 12a) Offering "h2" beside "h3" in the same handshake is RFC 9114 3.2-3's MAY.
     /// </summary>
     [Fact]
-    [Requirement("RFC9001-8.1-3#4")]
+    [Requirement("RFC9001-8.1-3#4", "RFC9114-3.2-3")]
     public unsafe void ConnectsAtTheEdgesOfItsArguments()
     {
         Platform.RequireLinuxX64();

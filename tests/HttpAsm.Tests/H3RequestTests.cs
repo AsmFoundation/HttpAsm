@@ -270,8 +270,12 @@ public sealed unsafe class H3RequestTests(ITestOutputHelper output)
     }
 
     /// <summary>Every request of the corpus gets HTTP/3's answer derived from HTTP/2's: the same result and error and
-    /// the same request view at version 30, apart from HTTP/3's own two rules.</summary>
+    /// the same request view at version 30, apart from HTTP/3's own two rules. (M4 step 12a) Among them RFC 9114 10.3's
+    /// two (a field name of any flaw, a value of a character it may not hold: malformed) and 4.1-11's (a Transfer-Encoding
+    /// field, with the other connection-specific ones: malformed), and 4.3.1's empty :path (an https request's:
+    /// refused).</summary>
     [Fact]
+    [Requirement("RFC9114-10.3-1", "RFC9114-10.3-2", "RFC9114-4.1-11", "RFC9114-4.3.1-2.16.1#1")]
     [Requirement("RFC9114-4.2-2#2", "RFC9114-4.2-3#2", "RFC9114-4.2-4#2", "RFC9114-4.3-3#2", "RFC9114-4.3-3#4", "RFC9114-4.3-4#2",
         "RFC9114-4.3.1-3", "RFC9114-4.3.1-2.10.1", "RFC9114-4.3.1-2.16.1#2", "RFC9114-4.4-3", "RFC9114-4.1.2-4#2")]
     public void AnswersEveryRequestAsHttp2DoesButForItsOwnRules()

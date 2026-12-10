@@ -209,7 +209,8 @@ public sealed unsafe class H3FrameTests
 
     /// <summary>Where each frame type may come on the control stream (after its SETTINGS), by who sends it:
     /// CANCEL_PUSH and GOAWAY from either side, MAX_PUSH_ID only from a client; DATA, HEADERS, PUSH_PROMISE and a second
-    /// SETTINGS never; HTTP/2's reserved types never; the rest skipped.</summary>
+    /// SETTINGS never; HTTP/2's reserved types never; the rest skipped. (M4 step 12a) DATA there belongs to no request or
+    /// response (RFC 9114 7.2.1-2#1): H3_FRAME_UNEXPECTED.</summary>
     /// <param name="type">The frame's type.</param>
     /// <param name="fromServer">Whether the peer is the server.</param>
     /// <param name="error">The connection error it must be, or 0 when it is taken.</param>
@@ -243,12 +244,13 @@ public sealed unsafe class H3FrameTests
     [InlineData(0x0ful, true, 0)]
     [InlineData(0x3ffful, true, 0)]
     [Requirement("RFC9114-7.2.1-2#2", "RFC9114-7.2.2-3", "RFC9114-7.2.4-2#3", "RFC9114-7.2.5-8",
-        "RFC9114-7.2.5-9#2", "RFC9114-7.2.7-3#2", "RFC9114-7.2.8-3#2", "RFC9114-9-4#1")]
+        "RFC9114-7.2.5-9#2", "RFC9114-7.2.7-3#2", "RFC9114-7.2.8-3#2", "RFC9114-9-4#1", "RFC9114-7.2.1-2#1")]
     public void PlacesEachFrameOnTheControlStream(ulong type, bool fromServer, int error) =>
         Place(H3.ReadUni | (fromServer ? H3.FromServer : 0), ControlOpening, ControlOpened, type, error);
 
     /// <summary>Where each frame type may come on a push stream (a server's, after its push ID): DATA and HEADERS; the
-    /// control frames and PUSH_PROMISE never; HTTP/2's reserved types never; the rest skipped.</summary>
+    /// control frames and PUSH_PROMISE never; HTTP/2's reserved types never; the rest skipped. (M4 step 12a) A pushed
+    /// response's PUSH_PROMISE is RFC 9114 4.1-8#2's H3_FRAME_UNEXPECTED.</summary>
     /// <param name="type">The frame's type.</param>
     /// <param name="error">The connection error it must be, or 0 when it is taken.</param>
     [Theory]
@@ -266,7 +268,8 @@ public sealed unsafe class H3FrameTests
     [InlineData(H3.MaxPushId, H3.FrameUnexpected)]
     [InlineData(0x0eul, 0)]
     [InlineData(0x52ul, 0)]
-    [Requirement("RFC9114-7.2.3-5", "RFC9114-7.2.4-3#2", "RFC9114-7.2.6-5", "RFC9114-7.2.7-2", "RFC9114-7.2.8-3#2")]
+    [Requirement("RFC9114-7.2.3-5", "RFC9114-7.2.4-3#2", "RFC9114-7.2.6-5", "RFC9114-7.2.7-2", "RFC9114-7.2.8-3#2",
+        "RFC9114-4.1-8#2")]
     public void PlacesEachFrameOnAPushStream(ulong type, int error) =>
         Place(H3.ReadUni | H3.FromServer, H3Wire.Join(H3Wire.Varint(H3.PushStream), H3Wire.Varint(9)),
             [H3Seen.Stream(H3.PushStream, 9)], type, error);

@@ -9078,6 +9078,14 @@ and the approved architecture review of that day, section 1):
             suites the server does not take answered all the same (5.3-3); 0-RTT used only when the application asks
             (5.6-2); and the rows RFC 7838 addresses to clients deferred to M5's full client, which M4's client - one
             the caller points at HTTP/3 itself - does not need.
+        - **The third part** (RFC 9114 accounted for: 835 rows proven, 311 deferred, 240 open - RFC 9000 and RFC 9001
+          9.5-2 left). No departure: every row is shown by a test (named now where one already showed it - frames on
+          the wrong streams, the request corpus's names, values, Transfer-Encoding and empty :path, the client's
+          cancellations, resets, early answers and connection ends, the server's SETTINGS and GOAWAY), met by
+          construction, or not the M4 client's: it connects where its caller says and takes no push (it never sends
+          MAX_PUSH_ID), so the rows of pushes received, connection pools, other origins, Alt-Svc and TCP fallback are the
+          full client's (M5) or options not taken. One test case added: a reset with an error code HTTP/3 does not
+          define is taken as one with H3_NO_ERROR (RFC 9114 8-5) - the request's end alone, the connection going on.
 
 **After M3, in order:**
 - **M4:** QUIC + HTTP/3 + QPACK (RFC 9000, 9001, 9002, 9114, 9204), and server push, built

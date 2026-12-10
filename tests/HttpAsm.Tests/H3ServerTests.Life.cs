@@ -12,7 +12,7 @@ public sealed partial class H3ServerTests
     /// <summary>A stop sends GOAWAY first, naming the first request stream not processed (RFC9114-5.2-6; the stream past
     /// the highest one served), and once the client acknowledged it - no exchange left - closes the connection with
     /// H3_NO_ERROR as the application's error (RFC9114-5.2-11#2); a connection that served nothing names stream 0
-    /// (5.2-1).</summary>
+    /// (5.2-1). (M4 step 12a) The GOAWAY before the close is RFC 9114 5.3-2's MAY, taken.</summary>
     /// <param name="served">Whether a request was served before the stop.</param>
     /// <returns>A task.</returns>
     [Theory]
@@ -22,6 +22,7 @@ public sealed partial class H3ServerTests
     [Requirement("RFC9114-5.2-1")]
     [Requirement("RFC9114-5.2-6")]
     [Requirement("RFC9114-5.2-11#1")]
+    [Requirement("RFC9114-5.3-2")]
     [Requirement("RFC9114-5.2-11#2")]
     public async Task SendsGoawayThenClosesWhenStopping(bool served)
     {

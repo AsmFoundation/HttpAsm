@@ -96,11 +96,14 @@ public sealed class H3ClientRulesTests
     /// A malformed body refused likewise - DATA past content-length, DATA short of it at the FIN, DATA in a 204 or in
     /// HEAD's answer (none may come), a pseudo-field in the trailers - and what a sound answer may hold taken: trailers
     /// (returned apart from the head), an interim answer before the final one (103 dropped), empty DATA frames, a frame
-    /// of a reserved type (skipped), a body without content-length.
+    /// of a reserved type (skipped), a body without content-length. (M4 step 12a) A second response after the final one
+    /// is RFC 9114 4.1-3's malformed message: a HEADERS frame after the final answer's head is its trailers, and a
+    /// :status there is the pseudo-field the trailers may not hold.
     /// </summary>
     [Fact]
     [Requirement("RFC9114-4.1.2-4#2")]
     [Requirement("RFC9114-4.1-12")]
+    [Requirement("RFC9114-4.1-3")]
     public void JudgesBodiesAndTrailers()
     {
         Platform.RequireLinuxX64();
@@ -324,6 +327,8 @@ public sealed class H3ClientRulesTests
     /// reserved type (stopped with H3_STREAM_CREATION_ERROR, no connection error: RFC9114-6.2-7), QPACK streams whose
     /// instructions are allowed against our empty table and static encoder (a capacity of 0; a Stream Cancellation),
     /// delivered an octet at a time across datagrams, and a stream that ends before its type (tolerated: RFC9114-6.2-10).
+    /// (M4 step 12a) The requests keep the server's field section limit from its SETTINGS on: RFC 9114 7.2.4.2-1 (nothing
+    /// the peer's settings make invalid is sent) and 7.2.4.2-6#4 (the server's new settings complied with).
     /// </summary>
     [Fact]
     [Requirement("RFC9114-6.2-7#1")]
@@ -332,6 +337,7 @@ public sealed class H3ClientRulesTests
     [Requirement("RFC9114-6.2-10")]
     [Requirement("RFC9114-7.2.4.1-3#2")]
     [Requirement("RFC9204-4.2-7")]
+    [Requirement("RFC9114-7.2.4.2-1", "RFC9114-7.2.4.2-6#4")]
     public void TakesTheServersOwnStreams()
     {
         Platform.RequireLinuxX64();
@@ -361,10 +367,14 @@ public sealed class H3ClientRulesTests
     /// another code (-ECONNRESET), a stream ended with no final answer - none at all, or an interim one alone
     /// (-ECONNRESET); a GOAWAY that leaves the request in flight past it (-EAGAIN at once), after which the client
     /// closes the connection (H3_NO_ERROR) and sends nothing more (-ENOTCONN: RFC9114-5.2-3#1); each request's failure
-    /// before it leaving the connection to the next.
+    /// before it leaving the connection to the next. (M4 step 12a) A response the server's reset cut short - after an
+    /// interim answer alone - is never used (RFC 9114 4.1.1-6#2); a reset with an error code HTTP/3 does not define is
+    /// taken as one with H3_NO_ERROR (RFC 9114 8-5): the request's end alone (-ECONNRESET, as for H3_NO_ERROR itself),
+    /// nothing more - the connection serves the next.
     /// </summary>
     [Fact]
     [Requirement("RFC9114-5.2-3#1")]
+    [Requirement("RFC9114-4.1.1-6#2", "RFC9114-8-5")]
     public void FollowsTheServersResetsAndGoaway()
     {
         Platform.RequireLinuxX64();
@@ -377,6 +387,12 @@ public sealed class H3ClientRulesTests
                     break;
                 case "/internal":
                     s.Connection.ResetStream(r.Stream, H3Codes.InternalError);
+                    break;
+                case "/no-error":
+                    s.Connection.ResetStream(r.Stream, 0x100);                  // H3_NO_ERROR
+                    break;
+                case "/unknown":
+                    s.Connection.ResetStream(r.Stream, 0x7f7f);                 // no code of HTTP/3's, nor a reserved one
                     break;
                 case "/fin-only":
                     s.Write(r.Stream, []);
@@ -397,6 +413,9 @@ public sealed class H3ClientRulesTests
         Assert.Equal(-11, client.Send("GET", "/rejected").Result);       // -EAGAIN
         AssertOk(client);
         Assert.Equal(-104, client.Send("GET", "/internal").Result);      // -ECONNRESET
+        Assert.Equal(-104, client.Send("GET", "/no-error").Result);
+        Assert.Equal(-104, client.Send("GET", "/unknown").Result);       // as H3_NO_ERROR's
+        AssertOk(client);
         Assert.Equal(-104, client.Send("GET", "/fin-only").Result);
         Assert.Equal(-104, client.Send("GET", "/interim-only").Result);
         AssertOk(client);
@@ -410,9 +429,11 @@ public sealed class H3ClientRulesTests
     /// head (its rule), rejected (-EAGAIN), reset (-ECONNRESET), refused before it was sent (a Host field: its rule - the
     /// requests after it still find their streams), a request the time left unanswered (-ETIMEDOUT, its stream cancelled
     /// with H3_REQUEST_CANCELLED) - and the call's answer the first failure in the requests' order; the connection goes
-    /// on to the next call.
+    /// on to the next call. (M4 step 12a) The client's own cancellation (RFC 9114 4.1.1-1#1's MAY) with the code 4.1.1-5#1
+    /// asks for.
     /// </summary>
     [Fact]
+    [Requirement("RFC9114-4.1.1-1#1", "RFC9114-4.1.1-5#1")]
     public void AnswersEachRequestOfMany()
     {
         Platform.RequireLinuxX64();
@@ -491,10 +512,11 @@ public sealed class H3ClientRulesTests
     /// <summary>
     /// A server's early answer (RFC 9114 4.1): it stops reading a large request at its head (STOP_SENDING with
     /// H3_NO_ERROR) and answers it whole; the client keeps the complete answer (RFC9114-4.1-15#3) - its own sending of the
-    /// body abandoned, the block it was written from freed - and the next request is answered.
+    /// body abandoned, the block it was written from freed - and the next request is answered. (M4 step 12a) Its stream
+    /// cancelled after a complete response, the client uses the response (RFC 9114 4.1.1-6#1's MAY, taken).
     /// </summary>
     [Fact]
-    [Requirement("RFC9114-4.1-15#3")]
+    [Requirement("RFC9114-4.1-15#3", "RFC9114-4.1.1-6#1")]
     public void KeepsAnEarlyAnswer()
     {
         Platform.RequireLinuxX64();
@@ -545,9 +567,11 @@ public sealed class H3ClientRulesTests
     /// <summary>
     /// The connection's end mid-request: the server's close instead of an answer (-ECONNRESET), and the idle timeout of a
     /// server that never answers (its max_idle_timeout 300 ms: -ETIMEDOUT from the connection's end, not from a wait's
-    /// bound - so the client is closed after it, -ENOTCONN).
+    /// bound - so the client is closed after it, -ENOTCONN). (M4 step 12a) A connection that ends without a GOAWAY leaves
+    /// its requests as ones that may have been processed (RFC 9114 5.4-2): -ECONNRESET, never -EAGAIN's safe to retry.
     /// </summary>
     [Fact]
+    [Requirement("RFC9114-5.4-2")]
     public void ReportsTheConnectionsEnd()
     {
         Platform.RequireLinuxX64();

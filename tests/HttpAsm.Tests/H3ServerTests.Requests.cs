@@ -11,7 +11,8 @@ public sealed partial class H3ServerTests
     /// <summary>A head that breaks HTTP/3's request rules (the core's httpasm_h3_request: an upper-case name, a missing
     /// :path, a connection-specific field, TE other than "trailers", an http URI naming no authority) is answered 400 -
     /// a whole answer with the FIN (RFC9114-4.1.2-5#1) - and, when the client's side is still open, its reading stopped
-    /// with H3_MESSAGE_ERROR (RFC9114-4.1.2-4#2); the handler never sees it.</summary>
+    /// with H3_MESSAGE_ERROR (RFC9114-4.1.2-4#2); the handler never sees it. (M4 step 12a) The upper-case name is RFC 9114
+    /// 10.3-1's invalid field name.</summary>
     /// <param name="flaw">The head's flaw.</param>
     /// <param name="ended">Whether the client's side ended with the head (its FIN).</param>
     [Theory]
@@ -25,6 +26,7 @@ public sealed partial class H3ServerTests
     [Requirement("RFC9114-4.1.2-5#1")]
     [Requirement("RFC9114-4.2-2#2")]
     [Requirement("RFC9114-4.2-3#2")]
+    [Requirement("RFC9114-10.3-1")]
     [Requirement("RFC9114-4.2-4#2")]
     [Requirement("RFC9114-4.3.1-3")]
     [Requirement("RFC9114-4.3.1-4#1")]
