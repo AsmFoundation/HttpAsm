@@ -396,6 +396,57 @@ public sealed partial class HpackTests
         AssertSameTables(encoder, decoder);
     }
 
+    /// <summary>
+    /// (M4 step 10f) The encoder's table search compares a field's value with every entry's of its length - eight octets
+    /// a compare since step 10f (ha_octets_equal: qwords, the last one overlapping the one before it; two dwords under
+    /// eight; octet by octet under four). At every length class it finds an exact match - a field the second time is
+    /// one octet, its index - and refuses an entry one octet off anywhere: at the start, in the middle and at the end
+    /// (the overlapping last compare's octets), so that field goes out as a literal naming the entry, and the field
+    /// after it is still found behind the new entry. Lengths 1 to 3, 4 to 7, exactly 8 and 16, and the ones that end
+    /// in an overlap. Every block decodes to its fields, and both tables stay entry for entry the same. And the empty
+    /// value, which every compare must call equal to an empty one: a field with an empty value is the static table's
+    /// entry with that name and no value (user-agent: index 58, one octet) and, in the dynamic table, its own entry
+    /// the second time (mutation testing's Q7 - the empty case sent to the octet loop, which then read on past both
+    /// strings - survived every round trip: a missed match only costs a literal).
+    /// </summary>
+    [Fact]
+    public void MatchesTableEntriesOctetForOctetAtEveryLength()
+    {
+        Platform.RequireLinuxX64();
+        using (var encoder = new HpackTable(4096))
+        {
+            Assert.Equal([0xBA], encoder.Encode([new HpackField("user-agent", "")]));   // static 58: user-agent, ""
+            Assert.True(encoder.Encode([new HpackField("x-t", "")]).Length > 1);        // inserted
+            Assert.Equal([0xBE], encoder.Encode([new HpackField("x-t", "")]));          // found: the newest entry
+        }
+
+        var random = new Random(1010);
+        foreach (int length in new[] { 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 23, 29, 64, 100 })
+        {
+            using var encoder = new HpackTable(4096);
+            using var decoder = new HpackTable(4096);
+            HpackField field = new("x-t", RandomText(random, length, lower: false));
+            Assert.Equal(0, decoder.Decode(encoder.Encode([field])).Result);        // into both tables
+            byte[] again = encoder.Encode([field]);
+            Assert.Equal([0xBE], again);                                            // indexed: 62, the newest entry
+            Assert.Equal(field.ToString(), Assert.Single(decoder.Decode(again).Fields).ToString());
+            foreach (int at in new[] { 0, length / 2, length - 1 }.Distinct())
+            {
+                char[] octets = field.Value.ToCharArray();
+                octets[at] = octets[at] == 'a' ? 'b' : 'a';
+                HpackField off = new("x-t", new string(octets));
+                byte[] block = encoder.Encode([off]);
+                Assert.True(block.Length > 1, $"length {length}, octet {at}: one octet off, yet indexed as an entry");
+                Assert.Equal(off.ToString(), Assert.Single(decoder.Decode(block).Fields).ToString());
+                byte[] back = encoder.Encode([field]);                              // behind the new entry now
+                Assert.True(back.Length == 1, $"length {length}, octet {at}: the field's own entry not found");
+                Assert.Equal(field.ToString(), Assert.Single(decoder.Decode(back).Fields).ToString());
+            }
+
+            AssertSameTables(encoder, decoder);
+        }
+    }
+
     /// <summary>Encode writes nothing and leaves the table alone when the buffer is below the bound.</summary>
     [Fact]
     public void EncodeRefusesABufferBelowTheBound()

@@ -47,6 +47,7 @@ default rel
 %include "qpack/qpack.inc"
 
 extern ha_hpack_string_at                   ; hpack/hpack.asm: a string literal's octets after its length
+extern ha_octets_equal                      ; hpack/hpack.asm: repe cmpsb's ZF, eight octets a compare (M4 step 10f)
 extern ha_huff_code                         ; hpack/hpack.asm's generated/huffman.inc: each symbol's code (dd)
 extern ha_huff_length                       ; ... and its length in bits (db)
 
@@ -1906,8 +1907,7 @@ httpasm_qpack_encode:
     lea     rax, [rel ha_qpack_text]
     add     rsi, rax
     mov     rdi, [r12 + httpasm_field.value]
-    test    rcx, rcx                        ; ZF = 1 for empty values, which repe leaves alone
-    repe    cmpsb
+    call    ha_octets_equal                 ; (10f) ZF: the same octets (an empty value too)
     jne     .static_next
     movzx   eax, byte [r8]
     inc     eax
@@ -1950,8 +1950,7 @@ httpasm_qpack_encode:
     ; below would refuse the pair anyway - mutation testing's E22 of step 7a, without it, chose the same entries.)
 .compare_octets:
     mov     rdi, [r12 + httpasm_field.name]
-    test    rcx, rcx
-    repe    cmpsb                           ; (keeps rdx, r8)
+    call    ha_octets_equal                 ; (keeps rdx, r8)
     jne     .dynamic_next
 .same_name:
     cmp     qword [rsp + X_DNAME], 0
@@ -1964,8 +1963,7 @@ httpasm_qpack_encode:
     mov     rsi, rdx
     mov     rdi, [r12 + httpasm_field.value]
     mov     ecx, r8d
-    test    rcx, rcx
-    repe    cmpsb
+    call    ha_octets_equal
     jne     .dynamic_next
     mov     rax, [rsp + X_SCAN]
     mov     [rsp + X_DEXACT], rax

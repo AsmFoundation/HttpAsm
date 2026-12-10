@@ -166,6 +166,35 @@ static void hpack_encode(const bench_build *b, const bench_case *c, long calls)
     bench_sink = total;
 }
 
+/* (M4 step 10f) An HTTP/2 answer's fields, indexed (no NO_INDEX): after the first call every one is
+ * in the dynamic table, so each later call finds each field there - the table search's compares of
+ * names and values (the date's 29 octets among them), which the browser case above (NO_INDEX: an
+ * empty dynamic table) never reaches. Its own table (answer_key), so the browser case's stays
+ * empty. */
+static const char *const answer_pairs[][2] = {
+    { ":status", "200" }, { "date", "Thu, 10 Dec 2026 07:30:00 GMT" }, { "content-type", "text/html; charset=utf-8" },
+    { "server", "httpasm" }, { "cache-control", "public, max-age=3600" }, { "vary", "accept-encoding" },
+    { "content-encoding", "br" },
+};
+#define ANSWER_FIELDS (sizeof answer_pairs / sizeof answer_pairs[0])
+static httpasm_field answer_fields[ANSWER_FIELDS];
+static const char answer_key;
+
+/* hpack_encode_answer: httpasm_hpack_encode of the answer's seven fields, `calls` times, with a table
+ * of the build's own that holds them after the first call. */
+static void hpack_encode_answer(const bench_build *b, const bench_case *c, long calls)
+{
+    (void)c;
+    static uint8_t block[1024];
+    httpasm_hpack *table = bench_state(b, &answer_key, b->api.httpasm_hpack_size(4096), encoder_init);
+    if (table == NULL)
+        return;
+    size_t total = 0;
+    for (long i = 0; i < calls; i++)
+        total += (size_t)b->api.httpasm_hpack_encode(table, answer_fields, (uint32_t)ANSWER_FIELDS, block, sizeof block);
+    bench_sink = total;
+}
+
 /* h2_request: httpasm_h2_request on the browser fields, `calls` times. It may write into the
  * field records (their ids and flags), so each call starts from a copy of the pristine list
  * (18 records: the copy is part of every contender's sample alike). */
@@ -231,6 +260,14 @@ void bench_suite_parsers(void)
         browser_fields[i].value_length = (uint32_t)strlen(browser_pairs[i][1]);
         browser_fields[i].flags = HTTPASM_FIELD_FLAG_NO_INDEX;
     }
+    for (size_t i = 0; i < ANSWER_FIELDS; i++) {
+        memset(&answer_fields[i], 0, sizeof answer_fields[i]);
+        answer_fields[i].name = (const uint8_t *)answer_pairs[i][0];
+        answer_fields[i].name_length = (uint32_t)strlen(answer_pairs[i][0]);
+        answer_fields[i].value = (const uint8_t *)answer_pairs[i][1];
+        answer_fields[i].value_length = (uint32_t)strlen(answer_pairs[i][1]);
+    }
     add("hpack_encode", "browser request's 18 fields", NULL, 0, 0, hpack_encode);
+    add("hpack_encode", "an answer's 7 fields, indexed", NULL, 0, 0, hpack_encode_answer);
     add("h2_request", "browser request's 18 fields", NULL, 0, 0, h2_request);
 }

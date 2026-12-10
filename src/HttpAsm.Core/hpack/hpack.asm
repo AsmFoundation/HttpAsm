@@ -1427,8 +1427,7 @@ httpasm_hpack_encode:
     lea     rax, [rel ha_hpack_text]
     add     rsi, rax
     mov     rdi, [r15 + httpasm_field.value]
-    test    rcx, rcx                        ; ZF = 1 for empty values, which repe leaves alone
-    repe    cmpsb
+    call    ha_octets_equal                 ; (10f) ZF: the same octets (an empty value too)
     jne     .static_next
     movzx   eax, byte [r8]
     mov     [rsp + E_EXACT], eax
@@ -1480,8 +1479,7 @@ httpasm_hpack_encode:
 .compare_octets:                            ; ecx: the name's length, the entry's too
     lea     rsi, [r10 + HA_HPACK_ENTRY_HEADER]
     mov     rdi, [r15 + httpasm_field.name]
-    test    rcx, rcx
-    repe    cmpsb
+    call    ha_octets_equal                 ; (keeps r9, r10)
     jne     .dynamic_next
 .same_name:
     cmp     dword [rsp + E_NAME_INDEX], 0
@@ -1495,8 +1493,7 @@ httpasm_hpack_encode:
     mov     esi, [r10]
     lea     rsi, [r10 + rsi + HA_HPACK_ENTRY_HEADER]
     mov     rdi, [r15 + httpasm_field.value]
-    test    rcx, rcx
-    repe    cmpsb
+    call    ha_octets_equal
     jne     .dynamic_next
     lea     eax, [r9 + HA_HPACK_STATIC_COUNT]
     mov     [rsp + E_EXACT], eax
@@ -1618,4 +1615,65 @@ httpasm_hpack_encode:
     pop     rbp
     pop     rbx
     ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_octets_equal: whether rsi[0..rcx) and rdi[0..rcx) hold the same octets - repe cmpsb's answer
+; (ZF), eight octets a compare (M4 step 10f). The table searches of HPACK's encoder (above) and
+; QPACK's (qpack/qpack.asm) ask it of every entry whose name or value has the field's length,
+; newest first: an HTTP/2 answer's date (29 octets) against each second's entry, every field of a
+; request against its table. repe cmpsb is microcoded on the cores this library runs on - a
+; start-up of tens of cycles, then about a cycle or two an octet; these are a few loads: qwords
+; from the start, the last one overlapping the qword before it (no octet-by-octet tail), two
+; dwords - the first four and the last four - under eight, octet by octet under four. Nothing is
+; read before either start or past either end (a value may end at a page's end). It stops at the
+; first qword that differs, as repe cmpsb stops at the first octet: what it compares - a header
+; field's name or value against the table's - is nothing this library keeps secret in time (the
+; fields that are sensitive are never indexed, so never compared: RFC 7541 7.1.3, E_NEVER).
+;   In: rsi, rdi = the two strings, rcx = their length (any; 0: equal).
+;   Out: ZF = 1 when equal, 0 when not - a compare's flags, as repe cmpsb leaves them for the jne
+;   after it. Clobbers rax, rcx, rsi, rdi (moved on, as repe cmpsb moves them) and the flags;
+;   keeps every other register.
+; -----------------------------------------------------------------------------
+global ha_octets_equal:function hidden (ha_octets_equal.end - ha_octets_equal)
+align 16
+ha_octets_equal:
+    cmp     rcx, 8
+    jb      .short
+.qword:                                     ; rcx: the octets left from rsi, 8 or more
+    mov     rax, [rsi]
+    cmp     rax, [rdi]
+    jne     .done
+    sub     rcx, 8
+    jz      .done                           ; ZF = 1: every octet matched (an early exit only: past it,
+    add     rsi, 8                          ; the overlapping compare below would compare this qword
+    add     rdi, 8                          ; again and give the same answer - mutation testing's Q2)
+    cmp     rcx, 8
+    jae     .qword                          ; (exactly 8 left: the overlapping compare reads the same
+                                            ; qword as another turn would - Q3, the same answer too)
+    mov     rax, [rsi + rcx - 8]            ; 1 to 7 left: the last eight octets, overlapping the
+    cmp     rax, [rdi + rcx - 8]            ; qword just compared (rsi moved on by 8 at least)
+.done:
+    ret
+.short:
+    cmp     ecx, 4
+    jb      .octets
+    mov     eax, [rsi]                      ; 4 to 7: the first four, then the last four
+    cmp     eax, [rdi]
+    jne     .done
+    mov     eax, [rsi + rcx - 4]
+    cmp     eax, [rdi + rcx - 4]
+    ret
+.octets:
+    test    ecx, ecx
+    jz      .done                           ; ZF = 1: no octets, equal
+.octet:
+    mov     al, [rsi]
+    cmp     al, [rdi]
+    jne     .done
+    inc     rsi
+    inc     rdi
+    dec     ecx
+    jnz     .octet
+    ret                                     ; ZF = 1, from the dec that reached 0
 .end:

@@ -319,6 +319,17 @@ QUICBENCH_GRO=1 PAIRS=4 benchmarks/flagship-ab.sh ../before . 3 10             #
 
 ## Results
 
+**2026-12-10: HPACK's and QPACK's table compares (M4 step 10f).** `repe cmpsb` gave way to `ha_octets_equal`, eight
+octets a compare. `parsers/hpack_encode/an answer's 7 fields, indexed` is new (`suite_parsers.c`: an HTTP/2 answer's
+:status, date, content-type, server, cache-control, vary and content-encoding through a table that holds them after the
+first call - the compares' own case; the browser request's case flags its fields NO_INDEX, so its dynamic table stays
+empty). `bench.sh ab 124fdda6 --filter 'parsers/hpack_encode/*'`, 3 processes x 41 rounds:
+
+| Case | 124fdda6, best | this build, best | the three processes (best) | v1 |
+|---|---:|---:|---|---|
+| an answer's 7 fields, indexed | 104.7 | 86.4 | 1.218x, 1.237x, 1.209x: faster | 1.068x, 1.088x, 1.064x: faster |
+| browser request's 18 fields | 917.0 | 927.5 | 1.004x, 1.004x, 0.996x: no difference | 1.003x, 1.043x, 1.017x: not proven |
+
 **2026-12-10: AES-GCM's ends (M4 step 10c).** One GHASH batch for the tail's blocks, the lengths block and (under one
 step of text) the AAD's last block; a seal's last full step hashed during the tail's rounds; the tail hashed from its
 own buffer - in both carry-less drivers. `bench.sh ab 83eed0d5 --filter '*aes_*_gcm_*'` and `--filter 'quic/*aes128*'`,

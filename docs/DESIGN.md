@@ -8086,7 +8086,8 @@ and the approved architecture review of that day, section 1):
           ALTSVC frames received (4-p4, 4-p14), 421 - the client speaks HTTP/1.1 alone today.
         - *For step 10 (the flagship):* HPACK's encoder compares names and values with `repe cmpsb` (dynamic table and
           static entries alike): every HTTP/2 answer's indexed fields pay it (the date's 29 octets each second's
-          answers) - a vector compare is a measured candidate there.
+          answers) - a vector compare is a measured candidate there. *Done at step 10f:* eight octets a compare
+          (`ha_octets_equal`, in QPACK's encoder too), an answer's indexed fields 1.21-1.24x faster.
    8. **Server push,** HTTP/2 and HTTP/3: `httpasm_exchange_push`, the approved API (one call for both versions). In
       parts: 8a HTTP/2's (`h2.asm`), 8b HTTP/3's (`h3.asm`: push IDs under MAX_PUSH_ID, push streams, CANCEL_PUSH),
       8c the proof (the coverage gate and mutation testing over both, fuzzing campaigns, and what push's checks cost
@@ -8721,6 +8722,36 @@ and the approved architecture review of that day, section 1):
           shift by 15 instead of 14, which texts of all zeros or all ones cannot show (every limb the same either way).
           Not run, equivalent by construction: the threshold and the tier of the hook (the same tag, only the time
           moves) and the wipes.
+      - **10f, the table compares** (2026-12-10; step 7d's note): HPACK's and QPACK's encoders compared a field's name
+        and value with each table entry's of the same length by `repe cmpsb` - microcoded, a start-up of tens of cycles
+        and a cycle or two an octet. `ha_octets_equal` (hpack/hpack.asm, the six call sites in hpack.asm and
+        qpack.asm) gives the same flags eight octets a compare: qwords, the last one overlapping the qword before it,
+        two dwords - the first four and the last four - under eight, octet by octet under four, nothing read before
+        either start or past either end. Not a vector compare: a header field's name or value is short (the date's 29
+        octets: four qword compares), so a few scalar loads, with no vector register to save, are the measure's
+        candidate. It stops at the first qword that differs, as `repe cmpsb` stops at the first octet; the octets it
+        compares are not the library's secrets in time (sensitive fields are never indexed, so never compared: RFC
+        7541 7.1.3). Measured first on `parsers/hpack_encode/browser request's 18 fields`, the suite's case: no
+        difference (0.996-1.004x) - its fields are NO_INDEX, so the dynamic table stays empty and the compares it
+        reaches are a few static entries'. The compares' own case is an answer's fields in the dynamic table: a new
+        case, `parsers/hpack_encode/an answer's 7 fields, indexed` (:status, date, content-type, server, cache-control,
+        vary, content-encoding; each call finds every field there): `bench.sh ab 124fdda6`, three processes, 1.218x,
+        1.237x, 1.209x faster at the best tier (104.7 to 86.4 ns a block), 1.064-1.088x at v1; the browser case no
+        difference. *Proof:* `HpackTests.MatchesTableEntriesOctetForOctetAtEveryLength` and
+        `QpackEncoderTests.MatchesTableEntriesOctetForOctetAtEveryLength` (lengths 1 to 3, 4 to 7, exactly 8 and 16,
+        and the ones that end in an overlap: the same field found again - one octet, or no new insertion - and one
+        octet off at the start, the middle or the end not taken for it, the first then found behind the new entry), the
+        whole suite at v3, HPACK, QPACK, HTTP/2 and HTTP/3 at v1, the corpora of hpack, hpack_nghttp2, qpack,
+        qpack_nghttp3, h2_request and h3_request replayed. *Mutation testing* (on 124fdda6 with the change, in a
+        worktree of its own, judged by `HpackTests` and `QpackEncoderTests` at v3): the first round's nine - the stride,
+        the exact end's exit, the loop's condition, the last qword's place, the first dword's compare, the last dword's
+        place, the empty case, the octet loop's count, QPACK's value compare given the name's length - caught six; Q2
+        (the exact end's exit removed) and Q3 (exactly 8 left taking the overlapping compare) are equivalent - the
+        overlapping compare reads the same qword and answers the same - and are said beside the code; Q7 (the empty case
+        sent into the octet loop, which then read on past both strings) survived because a missed match costs only a
+        literal: the tests now ask both tables for an empty value's index (HPACK's static user-agent, 58; each dynamic
+        table's own entry). The second round - Q2b (16 octets struck off a step), Q3b (the loop taken with 7 left) and
+        Q7 - caught all three.
    11. **AF_XDP:** the opt-in path, measured on the worker's NIC.
    12. **Proof:** the registry gate (`specs/deferred-m4.tsv`); the QUIC interop runner's 18
        stacks in both roles; h3spec; Chromium and Firefox; curl; OpenSSL 3.5's QUIC; the fuzzing

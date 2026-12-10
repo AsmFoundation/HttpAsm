@@ -196,6 +196,59 @@ public sealed class QpackEncoderTests
         Assert.Equal(fields.Select(f => f.ToString()), decoded.Fields.Select(f => f.ToString()));
     }
 
+    /// <summary>
+    /// (M4 step 10f) The encoder's dynamic-table search compares a field's value with every entry's of its length - eight
+    /// octets a compare since step 10f (hpack.asm's ha_octets_equal: qwords, the last one overlapping; two dwords under
+    /// eight; octet by octet under four). At every length class the same field a second time inserts nothing (the
+    /// entry found), and a field one octet off anywhere - start, middle, end - is inserted as an entry of its own, after
+    /// which the first is still found behind it. Lengths 0 (the empty value, which every compare must call equal to an
+    /// empty one: mutation testing's Q7 sent it to the octet loop, which read on past both strings), 1 to 3, 4 to 7,
+    /// exactly 8 and 16, and the ones that end in an overlap; the decoder takes the encoder stream and gets every
+    /// section's field back.
+    /// </summary>
+    [Fact]
+    public void MatchesTableEntriesOctetForOctetAtEveryLength()
+    {
+        Platform.RequireLinuxX64();
+        var random = new Random(1011);
+        foreach (int length in new[] { 0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 23, 29, 64, 100 })
+        {
+            using var encoder = new QpackEncoder(4096, flags: Abi.QpackDynamic);
+            using var decoder = new QpackDecoder(4096, 10);
+            Assert.Equal(0, encoder.Settings(4096, 10));
+            char[] text = new char[length];
+            for (int i = 0; i < length; i++)
+            {
+                text[i] = (char)random.Next(0x21, 0x7F);
+            }
+
+            HpackField field = new("x-t", new string(text));
+            ulong stream = 0;
+            void Section(HpackField f, ulong inserted)
+            {
+                byte[] section = encoder.Encode(stream, [f]);
+                Assert.True(encoder.Table().Inserted == inserted, $"length {length}, {f}: {encoder.Table().Inserted} inserted");
+                byte[] instructions = encoder.Drain();
+                Assert.Equal(instructions.Length, decoder.Feed(instructions));
+                HpackDecoded decoded = decoder.Decode(stream, section);
+                Assert.Equal(0, decoded.Result);
+                Assert.Equal(f.ToString(), Assert.Single(decoded.Fields).ToString());
+                stream += 4;
+            }
+
+            Section(field, 1);                                              // inserted
+            Section(field, 1);                                              // found: nothing more inserted
+            ulong expected = 1;
+            foreach (int at in length == 0 ? [] : new[] { 0, length / 2, length - 1 }.Distinct())
+            {
+                char[] octets = field.Value.ToCharArray();
+                octets[at] = octets[at] == 'a' ? 'b' : 'a';
+                Section(new HpackField("x-t", new string(octets)), ++expected); // one octet off: an entry of its own
+                Section(field, expected);                                   // the first still found behind it
+            }
+        }
+    }
+
     /// <summary>httpasm_qpack_encoder_table takes NULL for any of its outputs.</summary>
     [Fact]
     public unsafe void ReportsItsTableThroughAnyOfItsOutputs()
